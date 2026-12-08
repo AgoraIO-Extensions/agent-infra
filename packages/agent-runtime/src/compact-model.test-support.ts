@@ -4,6 +4,7 @@ import { MetadataTransport } from "./compact-transport.test-support.js";
 // 8d06's real 0.153.0 sequence: empty ACK, Turn/item start, model HTTP,
 // then item/Turn completion. The model must cross the real protected transport.
 export class CompactModelTransport extends MetadataTransport {
+	override status = { type: "idle" };
 	readonly modelStatuses: number[] = [];
 	rpcMode: "normal" | "nonempty" | "timeout" | "disconnect" = "normal";
 	completionMode: "both" | "item-only" | "turn-only" | "failed" = "both";

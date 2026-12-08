@@ -9,7 +9,10 @@ import {
 	fileBridgeProbeOrigin,
 	fileBridgeProbeRequiredChecks,
 } from "../../tests/support/runtime-file-bridge-probe.mjs";
-import { safeRuntimeProbeFailure } from "../../tests/support/runtime-probe-diagnostics.mjs";
+import {
+	safeRuntimeProbeFailure,
+	safeRuntimeProbeReport,
+} from "../../tests/support/runtime-probe-diagnostics.mjs";
 export { safeRuntimeProbeFailure } from "../../tests/support/runtime-probe-diagnostics.mjs";
 
 import { runCommand } from "./run-command.mjs";
@@ -87,12 +90,25 @@ const requiredChecks = [
 	"http-failures-redacted",
 	"stream-failures-redacted",
 	"cancellation-aborts-upstream",
-	"native-shell-sandboxed-within-conversation",
-	"native-code-mode-sandboxed-within-conversation",
-	"native-apply-patch-no-outside-effects",
+	"host-protected-open-denied",
 	"recursive-native-storage-redacted",
 	"personal-configuration-isolated",
 ];
+
+const containerBoundaryToolChecks = [
+	"native-shell-sandboxed-within-conversation",
+	"native-code-mode-sandboxed-within-conversation",
+	"native-apply-patch-no-outside-effects",
+];
+
+function validProcessAccess(result) {
+	return hasKeys(result, "code-mode,shell") && Object.values(result).every((entry) =>
+		hasKeys(entry, "driverPipeLinkAccess,hostCredentialAccess,modelLoopbackEnvironmentPermission,syntheticEnvironmentCanaryMatched,syntheticPipeCanaryMatched") &&
+		entry.hostCredentialAccess === "denied" &&
+		entry.syntheticEnvironmentCanaryMatched === true && entry.syntheticPipeCanaryMatched === true &&
+		[entry.driverPipeLinkAccess, entry.modelLoopbackEnvironmentPermission].every((mode) => mode === "permitted" || mode === "denied"),
+	);
+}
 
 export function validateRuntimeProbe(result, releaseBytes, architecture) {
 	let release;
@@ -103,12 +119,18 @@ export function validateRuntimeProbe(result, releaseBytes, architecture) {
 		throw new Error("Codex runtime image probe evidence is invalid");
 	}
 	const artifact = release.artifacts[architecture];
+	const tools = result?.containerBoundaryTools;
+	const passed = hasKeys(tools, "environment,mode,policy,status") &&
+		tools.status === "passed" && validProcessAccess(result.processAccess);
+	const unavailable = hasKeys(tools, "environment,mode,policy,reason,status") &&
+		tools.status === "unavailable" && tools.reason === "namespace-denied" && result.processAccess === null;
+	const expectedChecks = passed ? [...requiredChecks, ...containerBoundaryToolChecks] : requiredChecks;
 	if (
-		result?.schemaVersion !== 1 ||
+		result?.schemaVersion !== 2 ||
 		result.status !== "passed" ||
 		result.capability !== "official-model-only" ||
 		Object.keys(result).sort().join(",") !==
-			"capability,checks,codexVersion,configVersion,configurationSchemaVersion,installation,schemaVersion,status" ||
+			"capability,checks,codexVersion,configVersion,configurationSchemaVersion,containerBoundaryTools,installation,processAccess,schemaVersion,status" ||
 		result.codexVersion !== release.provenance.codexVersion ||
 		!hasKeys(
 			result.installation,
@@ -121,9 +143,11 @@ export function validateRuntimeProbe(result, releaseBytes, architecture) {
 		result.installation.executableSha256 !== artifact.executableSha256 ||
 		result.configurationSchemaVersion !== 2 ||
 		result.configVersion !== "synthetic-active-v2" ||
+		(!passed && !unavailable) ||
+		tools.mode !== "container-boundary" || tools.policy !== "workspace-write" || tools.environment !== "docker" ||
 		!Array.isArray(result.checks) ||
-		result.checks.length !== requiredChecks.length ||
-		!requiredChecks.every((check) => result.checks.includes(check))
+		result.checks.length !== expectedChecks.length ||
+		!expectedChecks.every((check) => result.checks.includes(check))
 	) {
 		throw new Error("Codex runtime image probe evidence is invalid");
 	}
@@ -477,11 +501,12 @@ export async function probeRuntimeImage({
 	}
 	const role = runtimeImageRole(inspection.Config?.Labels);
 	const labels = sessionLabels();
-	const run = (mounts = [], args = []) =>
+	const run = (mounts = [], args = [], detached = false) =>
 		command(
 			[
 				"run",
 				"--rm",
+				...(detached ? ["--detach"] : []),
 				...labels,
 				"--pull=never",
 				"--network=none",
@@ -501,24 +526,38 @@ export async function probeRuntimeImage({
 			],
 			"Native Codex HTTP/SSE image probe",
 			180_000,
-			(stderr) => {
-				const detail = safeRuntimeProbeFailure(stderr);
-				if (detail)
-					throw new RuntimeProbeFailure(
-						`Native Codex HTTP/SSE image probe failed: ${detail}`,
-					);
+			(_stderr, failure) => {
+				throw new RuntimeProbeFailure(
+					`Native Codex HTTP/SSE image probe failed: ${JSON.stringify(safeRuntimeProbeReport(failure))}`,
+				);
 			},
 		);
+	const peerId = run([], ["--peer-hold"], true);
+	if (!/^[a-f0-9]{64}$/.test(peerId))
+		throw new Error("Independent Runtime workspace container is invalid");
+	const checkPeer = (operation) => {
+		const proof = JSON.parse(command(
+			["exec", peerId, "node", "/probe/runtime-image-probe.mjs", operation],
+			"Independent Runtime workspace readback",
+		));
+		if (!hasKeys(proof, "check,status") || proof.check !== "peer-workspace" || proof.status !== "passed")
+			throw new Error("Independent Runtime workspace probe failed");
+	};
 	let result;
+	let stage = "peer-workspace";
 	try {
-		result = validateRuntimeProbe(
-			JSON.parse(run()),
-			releaseBytes,
-			inspection.Architecture,
-		);
+		checkPeer("--peer-workspace");
+		stage = "native-http-sse-run";
+		const nativeOutput = run([], ["--report-progress"]);
+		stage = "native-evidence-validation";
+		result = validateRuntimeProbe(JSON.parse(nativeOutput), releaseBytes, inspection.Architecture);
+		stage = "peer-workspace-readback";
+		checkPeer("--verify-peer-workspace");
 	} catch (error) {
 		if (error instanceof RuntimeProbeFailure) throw error;
-		throw new Error("Native Codex HTTP/SSE image probe failed");
+		throw new Error(`Native Codex HTTP/SSE image probe failed: ${stage}`);
+	} finally {
+		command(["rm", "--force", peerId], "Independent Runtime workspace cleanup");
 	}
 	try {
 		const rejection = JSON.parse(

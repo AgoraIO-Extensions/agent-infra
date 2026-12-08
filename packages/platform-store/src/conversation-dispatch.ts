@@ -89,6 +89,10 @@ import {
 } from "./observability-snapshot.js";
 import postgres from "./observed-postgres.js";
 import {
+	type SessionRecoveryWriterStateV1,
+	startSessionRecoveryWriterObservationV1,
+} from "./session-recovery-writer-observations.js";
+import {
 	isSessionSandboxCapacityCurrentV1,
 	isSessionSandboxPolicyCurrentV1,
 	readSessionSandboxRuntimeState,
@@ -107,6 +111,7 @@ import {
 	type SessionSandboxClaimWaitReasonV1,
 	transitionSandboxExecutorInstance,
 } from "./session-sandbox-reconciliation.js";
+import { PostgresSessionSandboxReserveStoreV1 } from "./session-sandbox-reserves.js";
 import { readLegacyControlRecoveryInTransaction } from "./task-authorization-migration.ts";
 import {
 	decodePersistedWorkloadStateV1,
@@ -219,6 +224,30 @@ export class PostgresConversationDispatchStoreV1
 			// #3447：发现查询的相关子查询让估算成本超过 jit_above_cost，每次轮询 JIT 编译约 1.9 s，
 			// 执行本身只要几十毫秒；这个 Store 只做短事务，JIT 没有收益。
 			{ connection: { jit: "off" } },
+		);
+	}
+
+	openSessionReserveStore(
+		options: ConstructorParameters<
+			typeof PostgresSessionSandboxReserveStoreV1
+		>[0],
+	) {
+		return new PostgresSessionSandboxReserveStoreV1(options, this.#client);
+	}
+
+	observeSessionComputeRecovery(
+		writer: {
+			podUid: string;
+			leaseOwner: string;
+			configurationSha256: string;
+			scopedConfigurationSha256?: string;
+		},
+		readState: () => SessionRecoveryWriterStateV1,
+	) {
+		return startSessionRecoveryWriterObservationV1(
+			this.#client,
+			{ ...writer, component: "platform-worker" },
+			readState,
 		);
 	}
 

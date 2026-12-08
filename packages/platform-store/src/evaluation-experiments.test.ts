@@ -141,20 +141,28 @@ const configuration = {
 	actions: [],
 	actionSetRevision: "actions_1",
 };
+const modelScorer = {
+	...scorer,
+	scorerId: "model",
+	implementation: {
+		kind: "model",
+		endpointId: "score-endpoint",
+		modelId: "score-model",
+		catalogRevision: "score-catalog",
+		maxOutputTokens: 256,
+		inputCategories: ["output", "rubric"],
+	},
+};
+const workloadModelScorer = {
+	...modelScorer,
+	version: "2",
+	// The workload scenario makes the retry due after revoking Agent access.
+	retryDelayMs: 60_000,
+};
 const extraScorers = [
 	{ ...scorer, scorerId: "human", implementation: { kind: "human" } },
-	{
-		...scorer,
-		scorerId: "model",
-		implementation: {
-			kind: "model",
-			endpointId: "score-endpoint",
-			modelId: "score-model",
-			catalogRevision: "score-catalog",
-			maxOutputTokens: 256,
-			inputCategories: ["output", "rubric"],
-		},
-	},
+	modelScorer,
+	workloadModelScorer,
 ].map((value) => ({
 	...value,
 	configurationDigest: createHash("sha256")
@@ -644,7 +652,12 @@ it("processes a frozen Agent Relay binding through deployed Workload scoring", a
 	const command = await dataset();
 	const experiment = await core.create(request("runner"), randomUUID(), {
 		...command,
-		scorerRefs: [{ scorerId: "model", version: "1" }],
+		scorerRefs: [
+			{
+				scorerId: workloadModelScorer.scorerId,
+				version: workloadModelScorer.version,
+			},
+		],
 	});
 	await data.grant(request("admin"), randomUUID(), command.datasetId, {
 		expectedRevision: 4,
@@ -665,9 +678,10 @@ it("processes a frozen Agent Relay binding through deployed Workload scoring", a
 				status: string;
 				outbox: string;
 				variant: string;
+				scorer: unknown;
 				binding: RelayKeyBindingV1 | null;
 			}[]
-		>`select i.id,i.status,o.status as outbox,s.binding->>'variantId' as variant,i.data->'keyBinding' as binding from platform.evaluation_score_intents i join platform.evaluation_sample_tasks s on s.id=i.sample_task_id join platform.outbox_items o on o.scope_id=i.id::text and o.operation='evaluation.score.v1' where s.experiment_id=${experiment.experimentId} order by variant`;
+		>`select i.id,i.status,o.status as outbox,s.binding->>'variantId' as variant,i.data->'scorer' as scorer,i.data->'keyBinding' as binding from platform.evaluation_score_intents i join platform.evaluation_sample_tasks s on s.id=i.sample_task_id join platform.outbox_items o on o.scope_id=i.id::text and o.operation='evaluation.score.v1' where s.experiment_id=${experiment.experimentId} order by variant`;
 	const rejectedId = (await readScores()).find(
 		(row) => row.variant === "candidate",
 	)?.id;
@@ -958,6 +972,7 @@ it("processes a frozen Agent Relay binding through deployed Workload scoring", a
 			]);
 			expect(modelCalls).toEqual([true]);
 			for (const score of scores) {
+				expect(score.scorer).toMatchObject(workloadModelScorer);
 				expect(score.binding).toMatchObject({
 					purpose: "agent-default",
 					subjectId: configuration.agentId,
@@ -971,7 +986,7 @@ it("processes a frozen Agent Relay binding through deployed Workload scoring", a
 			}
 			await worker.stop();
 			await sql`update platform.agent_principal_grants set revoked_at=clock_timestamp() where agent_id=${configuration.agentId} and principal_type='user' and principal_id='runner' and grant_type='use'`;
-			await sql`update platform.outbox_items set available_at=clock_timestamp() where scope_id=${rejectedId}`;
+			await sql`update platform.outbox_items set available_at=clock_timestamp() where operation='evaluation.score.v1' and scope_id=${rejectedId}`;
 			worker = createPlatformWorkloadWorkerV1(options);
 			worker.start();
 			await vi.waitFor(

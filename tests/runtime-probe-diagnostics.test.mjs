@@ -3,9 +3,99 @@ import test from "node:test";
 import { runCommand } from "../deploy/release/run-command.mjs";
 import { safeRuntimeProbeFailure } from "../deploy/release/runtime-probe.mjs";
 import {
+	nativePatchBoundaryDenied,
+	nativePatchToolOffered,
+	nativeToolProbeOutput,
+	ownedRuntimeHost,
+	workspaceWriteQualification,
+} from "./runtime-image-probe.mjs";
+import {
 	ProbeStepFailure,
 	probeStep,
+	runtimeProbeProgressRecord,
+	safeRuntimeProbeReport,
 } from "./support/runtime-probe-diagnostics.mjs";
+
+test("native image patch proof requires the advertised custom tool and a filesystem refusal", () => {
+	const tool = { type: "custom", name: "apply_patch" };
+	assert.equal(
+		nativePatchToolOffered({ model: "gpt-5.4", tools: [tool] }),
+		true,
+	);
+	for (const request of [
+		{ model: "synthetic-relay-model", tools: [tool] },
+		{ model: "gpt-5.4" },
+		{ model: "gpt-5.4", tools: [{ ...tool, type: "function" }] },
+	])
+		assert.equal(nativePatchToolOffered(request), false);
+	for (const output of [
+		"patch rejected: writing outside of the project; rejected by user approval settings",
+		"Failed to write file: Read-only file system (os error 30)",
+		"Failed to write file: Permission denied (os error 13)",
+	])
+		assert.equal(nativePatchBoundaryDenied(output), true);
+	for (const output of [
+		"unsupported custom tool call: apply_patch",
+		"apply_patch verification failed: invalid patch",
+		"Failed to create namespace: Permission denied",
+		"Success. Updated the following files:",
+	])
+		assert.equal(nativePatchBoundaryDenied(output), false);
+});
+
+test("native image probe uses only the current tool call's result type and ID", () => {
+	const oldDenial =
+		"patch rejected: writing outside of the project; rejected by user approval settings";
+	const history = [
+		{
+			type: "function_call_output",
+			call_id: "synthetic-runtime-tool",
+			output: "historical shell",
+		},
+		{
+			type: "custom_tool_call_output",
+			call_id: "synthetic-runtime-tool-old-patch",
+			output: oldDenial,
+		},
+		{
+			type: "function_call_output",
+			call_id: "synthetic-runtime-tool-apply-patch",
+			output: oldDenial,
+		},
+	];
+	assert.equal(nativeToolProbeOutput(history, "apply-patch"), undefined);
+	const present = [
+		...history,
+		{
+			type: "custom_tool_call_output",
+			call_id: "synthetic-runtime-tool-apply-patch",
+			output: "unsupported custom tool call: apply_patch",
+		},
+		{
+			type: "function_call_output",
+			call_id: "synthetic-runtime-tool-shell",
+			output: "current shell",
+		},
+		{
+			type: "custom_tool_call_output",
+			call_id: "synthetic-runtime-tool-code-mode",
+			output: "current code-mode",
+		},
+	];
+	assert.equal(
+		nativeToolProbeOutput(present, "apply-patch"),
+		"unsupported custom tool call: apply_patch",
+	);
+	assert.equal(
+		nativePatchBoundaryDenied(nativeToolProbeOutput(present, "apply-patch")),
+		false,
+	);
+	assert.equal(nativeToolProbeOutput(present, "shell"), "current shell");
+	assert.equal(
+		nativeToolProbeOutput(present, "code-mode"),
+		"current code-mode",
+	);
+});
 
 test("probe diagnostic only retains bounded permitted fields", () => {
 	assert.deepEqual(
@@ -132,6 +222,167 @@ test("command timeout and startup failures retain bounded runner diagnostics", (
 		/Startup command could not start/,
 	);
 	assert.match(startupDiagnostic, /ENOENT/);
+});
+
+test("native probe timeout retains the last permitted stage without copying stderr", () => {
+	let detail;
+	assert.throws(
+		() =>
+			runCommand(
+				process.execPath,
+				[
+					"-e",
+					'console.error("RUNTIME_PROBE_STAGE default-turn");console.error("RUNTIME_PROBE_STAGE synthetic-credential");setTimeout(() => {}, 10000)',
+				],
+				{
+					name: "Native command",
+					timeoutMs: 1000,
+					onFailure: (_stderr, failure) => {
+						detail = safeRuntimeProbeReport(failure);
+					},
+				},
+			),
+		/Native command timed out/,
+	);
+	assert.deepEqual(detail, { runnerOutcome: "timeout", stage: "default-turn" });
+});
+
+test("native probe runner reports one sanitized failure after stage progress", () => {
+	assert.equal(runtimeProbeProgressRecord("synthetic-credential"), undefined);
+	assert.deepEqual(
+		safeRuntimeProbeReport({
+			outcome: "exit",
+			exitStatus: 1,
+			stderr: [
+				runtimeProbeProgressRecord("default-turn"),
+				runtimeProbeProgressRecord("native-sandbox-tools"),
+				JSON.stringify({
+					status: "failed",
+					stage: "native-sandbox-tools",
+					responseCode: "synthetic-credential",
+					httpStatus: 503,
+				}),
+			].join("\n"),
+		}),
+		{
+			runnerOutcome: "exit",
+			exitStatus: 1,
+			status: "failed",
+			stage: "native-sandbox-tools",
+			httpStatus: 503,
+		},
+	);
+});
+
+test("native probe timeout retains the actual qualification failure and cleanup progress", () => {
+	assert.deepEqual(
+		safeRuntimeProbeReport({
+			outcome: "timeout",
+			stderr: [
+				runtimeProbeProgressRecord("native-workspace-write-qualification"),
+				JSON.stringify({
+					status: "failed",
+					stage: "native-workspace-write-qualification",
+					qualificationOutcome: "unexpected-exit",
+				}),
+				runtimeProbeProgressRecord("probe-cleanup"),
+			].join("\n"),
+		}),
+		{
+			runnerOutcome: "timeout",
+			status: "failed",
+			stage: "native-workspace-write-qualification",
+			qualificationOutcome: "unexpected-exit",
+			lastProgressStage: "probe-cleanup",
+		},
+	);
+	assert.equal(
+		JSON.parse(
+			safeRuntimeProbeFailure(
+				JSON.stringify({
+					status: "failed",
+					stage: "native-workspace-write-qualification",
+					qualificationOutcome: "synthetic-private-qualification-output",
+				}),
+			),
+		).qualificationOutcome,
+		undefined,
+	);
+});
+
+test("workspace-write qualification distinguishes observed denial from other child outcomes", () => {
+	const marker = "synthetic-provider-workspace-write-ready";
+	for (const [result, outcome] of [
+		[{ status: 0, stdout: marker }, "available"],
+		[
+			{ status: 1, stderr: "bwrap: No permissions to create new namespace" },
+			"namespace-denied",
+		],
+		[
+			{ error: { code: "ETIMEDOUT" }, status: null, signal: "SIGKILL" },
+			"timeout",
+		],
+		[{ error: { code: "ENOENT" } }, "command-error"],
+		[{ status: null, signal: "SIGKILL" }, "signal"],
+		[{ status: 1, stderr: "synthetic-private-output" }, "unexpected-exit"],
+		[{ status: 0, stdout: "synthetic-private-output" }, "unexpected-output"],
+	]) {
+		assert.equal(workspaceWriteQualification(result, marker), outcome);
+	}
+});
+
+test("identifies a MainThread Host by its unique parent, fixed argv and start tick", async () => {
+	const parent = 700;
+	const pid = 731;
+	const argv = [
+		"/usr/local/bin/node",
+		"--disable-sigusr1",
+		"dist/index.mjs",
+		"",
+	].join("\0");
+	const proc =
+		({
+			candidatePid = pid,
+			children = String(candidatePid),
+			parentPid = parent,
+			startTicks = "93521",
+			state = "S",
+			command = argv,
+		} = {}) =>
+		async (path) => {
+			const fields = Array(20).fill("0");
+			fields[0] = state;
+			fields[1] = String(parentPid);
+			fields[19] = startTicks;
+			const files = {
+				[`/proc/${parent}/task/${parent}/children`]: children,
+				[`/proc/${candidatePid}/stat`]: `${candidatePid} (MainThread) ${fields.join(" ")}\n`,
+				[`/proc/${candidatePid}/cmdline`]: command,
+			};
+			assert.ok(path in files);
+			return files[path];
+		};
+	const previous = await ownedRuntimeHost(parent, { read: proc() });
+	assert.deepEqual(previous, { pid, startTicks: "93521" });
+	assert.deepEqual(
+		await ownedRuntimeHost(parent, { previous, read: proc() }),
+		previous,
+	);
+	for (const options of [
+		{ children: "" },
+		{ children: `${pid} 732` },
+		{ candidatePid: 732 },
+		{ parentPid: 701 },
+		{ startTicks: "93522" },
+		{ state: "Z" },
+		{ command: argv.replace("/usr/local/bin/node", "/tmp/node") },
+		{ command: argv.replace("dist/index.mjs", "other.mjs") },
+	]) {
+		await assert.rejects(
+			ownedRuntimeHost(parent, { previous, read: proc(options) }),
+			/owned Runtime Host identity/i,
+		);
+	}
 });
 
 test("cancellation diagnostic distinguishes order from terminal result without copying arbitrary status", () => {

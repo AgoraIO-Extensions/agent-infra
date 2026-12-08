@@ -1626,7 +1626,7 @@ test("returning to ECI covers a still-active ACS Worker until its Pod drains", a
 	assert.equal(h.assemble().gate, "passed");
 });
 
-test("a changed immutable Worker image can prove its own unchanged network renderer", async () => {
+test("an unpublished historical Worker cannot use a matching library proof", async () => {
 	const renderedManifest = renderedEnforcementManifest(
 		namespace,
 		{ architecture: "amd64", compute: "acs", legacyUnplaced: "reject" },
@@ -1652,12 +1652,14 @@ test("a changed immutable Worker image can prove its own unchanged network rende
 	});
 	for (const entry of h.plan.run.nodes) await h.runNode(entry.index);
 	const bin = join(h.directory, "docker");
+	const rendererLog = join(h.directory, "renderer-called");
 	const originalPath = process.env.PATH;
 	await writeFile(
 		bin,
 		`#!/usr/bin/env node
 const {spawnSync} = require("node:child_process");
 const fs = require("node:fs");
+fs.writeFileSync(${JSON.stringify(rendererLog)}, "renderer called");
 const args = process.argv.slice(2);
 if (!args.includes("--network=none") || !args.includes("--read-only") || !args.includes(${JSON.stringify(worker.containers[0].image)})) process.exit(2);
 const nodeArgs = args.slice(args.indexOf("--input-type=module"));
@@ -1669,16 +1671,11 @@ process.stdout.write(child.stdout); process.exit(child.status);
 	);
 	try {
 		process.env.PATH = h.directory + ":" + originalPath;
-		assert.equal(h.assemble().gate, "passed");
-		const config = networkPolicyDeploymentConfig();
-		config.egress.modelEgress[0].port = 8443;
-		h.world.state.workerSecret.data["configuration.mjs"] = Buffer.from(
-			workerConfigurationSource(config),
-		).toString("base64");
 		assert.equal(
 			code(() => h.assemble()),
-			"ACS_WORKER_NETWORK_TEMPLATE_MISMATCH",
+			"ACS_WORKER_SOURCE_UNPROVEN",
 		);
+		await assert.rejects(readFile(rendererLog), { code: "ENOENT" });
 	} finally {
 		process.env.PATH = originalPath;
 	}

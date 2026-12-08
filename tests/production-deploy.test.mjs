@@ -4484,6 +4484,12 @@ test("#5229 a forced retained target with legacy-only unknown fails the cutover 
 		/patch secret production-(?:preflight-results|secret-baseline)/u,
 	);
 	assert.equal(h.resultSecret().data["measurement-attempts.v1.gz"], attempts);
+	assert.equal(
+		existsSync(
+			join(h.env().RUNNER_TEMP, "deploy-executor", "preflight-protection.json"),
+		),
+		false,
+	);
 });
 
 test("full capacity changes remeasure current and retained profiles before final diff and deploy", (t) => {

@@ -46,7 +46,6 @@ describe("published Workload readiness contract", () => {
 		);
 		expect(readiness.openapi).toBe("3.1.0");
 		expect(Object.keys(readiness.paths).sort()).toEqual([
-			"/internal/runtime/v1/core-pod-admission",
 			"/internal/runtime/v1/readiness",
 		]);
 		expect(readiness.security).toEqual([{ RuntimeServiceBearer: [] }]);

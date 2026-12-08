@@ -1016,6 +1016,7 @@ describe("#4199 C2 publication contract on the Session Host", () => {
 	};
 	const proven = (contract?: string): PvcSessionSandboxAllocation => ({
 		...allocation,
+		runtime: sdkCodexRuntime,
 		connectionInstallBootstrap: {
 			...connectionInstallBootstrap,
 			...(contract === undefined ? {} : { publicationContract: contract }),
@@ -1768,7 +1769,7 @@ describe("Session Host OAuth provisioning", () => {
 		expect(executor?.env?.some((e) => e.name.includes("OAUTH"))).toBe(false);
 	});
 	it("observes provisioning drift while retaining original control and cleanup", async () => {
-		const selected = oauthAllocation();
+		const selected = { ...oauthAllocation(), runtime: sdkCodexRuntime };
 		const client = api();
 		const adapter = createSessionSandboxWorkloadAdapterV1({ client });
 		await adapter.apply(selected);

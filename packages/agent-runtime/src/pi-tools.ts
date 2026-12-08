@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 
-/** Names shipped by the pinned Pi release; shell is replaced by our launcher. */
+/** Workspace tools with a supported execution boundary. */
 export const piWorkspaceToolNames: readonly string[] = Object.freeze([
 	"read",
 	"write",
@@ -8,8 +8,6 @@ export const piWorkspaceToolNames: readonly string[] = Object.freeze([
 	"find",
 	"grep",
 	"ls",
-	"sandbox_bash",
-	"powershell",
 ]);
 
 const piToolIds: Readonly<Record<string, string>> = Object.freeze({
@@ -19,7 +17,6 @@ const piToolIds: Readonly<Record<string, string>> = Object.freeze({
 	find: "Find",
 	grep: "Grep",
 	ls: "List",
-	sandbox_bash: "Bash",
 });
 
 const nativeToolName = /^[A-Za-z][A-Za-z0-9_.:-]{0,119}$/;

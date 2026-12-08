@@ -12,9 +12,7 @@ const script = new URL(
 for (const scenario of [
 	"passed",
 	"runtime-class",
-	"unsupported",
-	"landlock-unavailable",
-	"landlock-denied",
+	"missing-runtime-class",
 	"runtime-class-enosys",
 	"kernel-unavailable",
 	"kernel-timeout",
@@ -50,11 +48,9 @@ if(args.includes('exec')) {
    process.stderr.write('RAW_SECRET_SENTINEL\\n');
    process.exitCode=1;
   } else process.stdout.write('5.10.134-18.0.13.lifsea8.x86_64\\n' + (scenario === 'invalid-kernel-release' ? 'RAW_SECRET_SENTINEL\\n' : ''));
- } else if(['landlock-unavailable', 'landlock-denied', 'runtime-class-enosys', 'unsupported'].includes(scenario)) {
+ } else if(scenario === 'runtime-class-enosys') {
   process.stdout.write('RAW_SECRET_SENTINEL\\n');
-  process.stderr.write((scenario === 'unsupported'
-   ? 'setpriv: failed to execute /bin/true: Function not implemented'
-   : 'setpriv: landlock_create_ruleset failed: ' + (scenario === 'landlock-denied' ? 'Operation not permitted' : 'Function not implemented')) + '\\nRAW_SECRET_SENTINEL\\n');
+  process.stderr.write('namespace unavailable\\nRAW_SECRET_SENTINEL\\n');
   process.exitCode=127;
  }
 }
@@ -73,7 +69,7 @@ if(args.includes('exec')) {
 							? "runtime:latest"
 							: `registry.example.test/runtime@sha256:${"a".repeat(64)}`,
 					ACK_RUNTIME_DRIVER: "codex",
-					ACK_RUNTIME_CLASS: scenario.startsWith("runtime-class") ? "runv" : "",
+					ACK_RUNTIME_CLASS: scenario === "missing-runtime-class" ? "" : "runv",
 					ACK_RUNTIME_PLACEMENT_FILE: "",
 					KUBECTL_BIN: binary,
 					PROBE_TEST_LOG: log,
@@ -97,7 +93,10 @@ if(args.includes('exec')) {
 				(result.stdout + result.stderr).includes("RAW_SECRET_SENTINEL"),
 				false,
 			);
-			if (scenario === "invalid-image") {
+			if (
+				scenario === "invalid-image" ||
+				scenario === "missing-runtime-class"
+			) {
 				await assert.rejects(readFile(log), { code: "ENOENT" });
 				return;
 			}
@@ -119,41 +118,24 @@ if(args.includes('exec')) {
 				pod.spec.containers[0].securityContext.allowPrivilegeEscalation,
 				false,
 			);
-			assert.equal(
-				pod.spec.runtimeClassName,
-				scenario.startsWith("runtime-class") ? "runv" : undefined,
-			);
+			assert.equal(pod.spec.runtimeClassName, "runv");
 			if (scenario !== "ownership-changed") {
-				const execute = calls.find(
-					(args) => args.includes("setpriv") || args.includes("bwrap"),
-				);
-				assert.deepEqual(
-					execute.slice(execute.indexOf("--") + 1),
-					scenario.startsWith("runtime-class")
-						? [
-								"bwrap",
-								"--unshare-user",
-								"--unshare-pid",
-								"--unshare-net",
-								"--die-with-parent",
-								"--ro-bind",
-								"/",
-								"/",
-								"--proc",
-								"/proc",
-								"--dev",
-								"/dev",
-								"/bin/true",
-							]
-						: [
-								"setpriv",
-								"--no-new-privs",
-								"--landlock-access",
-								"fs:ioctl-dev",
-								"--",
-								"/bin/true",
-							],
-				);
+				const execute = calls.find((args) => args.includes("bwrap"));
+				assert.deepEqual(execute.slice(execute.indexOf("--") + 1), [
+					"bwrap",
+					"--unshare-user",
+					"--unshare-pid",
+					"--unshare-net",
+					"--die-with-parent",
+					"--ro-bind",
+					"/",
+					"/",
+					"--proc",
+					"/proc",
+					"--dev",
+					"/dev",
+					"/bin/true",
+				]);
 			}
 			if (scenario === "passed")
 				assert.equal(
@@ -161,34 +143,14 @@ if(args.includes('exec')) {
 						.businessConversationVerified,
 					false,
 				);
-			if (scenario === "landlock-unavailable") {
+			if (scenario === "runtime-class-enosys") {
 				const failure = JSON.parse(result.stderr.trim());
 				assert.equal(failure.status, "failed");
-				assert.equal(failure.stage, "landlock-installation");
-				assert.equal(failure.reason, "landlock_unavailable");
+				assert.equal(failure.stage, "native-namespace");
 				assert.equal(failure.exitCode, 127);
 				assert.equal(failure.kernelRelease, "5.10.134-18.0.13.lifsea8.x86_64");
 				assert.equal(failure.node, "controlled-node");
 				assert.equal(failure.podUid, "11111111-2222-4333-8444-555555555555");
-				assert.equal(
-					result.stderr.includes("landlock_create_ruleset failed"),
-					false,
-				);
-			}
-			if (
-				["unsupported", "landlock-denied", "runtime-class-enosys"].includes(
-					scenario,
-				)
-			) {
-				const failure = JSON.parse(result.stderr.trim());
-				assert.equal(
-					failure.stage,
-					scenario === "runtime-class-enosys"
-						? "native-namespace"
-						: "landlock-installation",
-				);
-				assert.equal(failure.exitCode, 127);
-				assert.equal(failure.reason, undefined);
 			}
 			if (
 				[

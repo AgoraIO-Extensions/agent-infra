@@ -227,6 +227,7 @@ it("automatically dispatches lawful Core admissions through two packaged Worker 
 	]);
 	const policy = {
 		...workloadTestPolicy,
+		codexContainerBoundaryEnabled: true,
 		connectionConsumerSnapshot,
 		connectionInstallationRevision,
 		runtimeAuth: {
@@ -776,6 +777,23 @@ modelCatalog:{load:async()=>({})}, runtimeFetch: (url, init)=> fetch(${JSON.stri
 							and status = 'ready' and resource_observation is not null`
 				)[0]?.count === 2,
 			"production Session Sandbox receipts",
+		);
+		const sessionScopes = [...fake.resources.values()]
+			.filter((resource): resource is V1Pod => resource.kind === "Pod")
+			.flatMap(
+				(pod) =>
+					pod.spec?.containers
+						.find(({ name }) => name === "runtime")
+						?.env?.filter(
+							({ name }) =>
+								name === "AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_SCOPE",
+						)
+						.map(({ value }) => value) ?? [],
+			);
+		expect(sessionScopes.sort()).toEqual(
+			[firstConversationId, secondConversationId]
+				.map((id) => `${desired.agentId}:${id}`)
+				.sort(),
 		);
 		const first = await accept("first", firstConversationId);
 		const second = await accept("second", secondConversationId);

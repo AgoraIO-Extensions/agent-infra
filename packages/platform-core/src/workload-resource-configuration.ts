@@ -71,6 +71,91 @@ export interface WorkloadResourceConfigurationV1 {
 	readonly workspaceSnapshotEgress?: unknown;
 }
 
+type CapacityTemplate = {
+	readonly templateId: string;
+	readonly imageDigest: string;
+	readonly driver?: string;
+	readonly transport?: string;
+};
+type SessionCapacityConfiguration = {
+	readonly policy: WorkloadResourceConfigurationV1 & {
+		readonly agentWorkloadPlacement?: { readonly compute?: "eci" | "acs" };
+	};
+	readonly executionCapacityProfiles?: readonly WorkloadExecutionCapacityV1[];
+};
+
+export function matchingWorkloadExecutionCapacityV1(
+	options: SessionCapacityConfiguration,
+	imageDigest: string,
+	profileRefs: readonly (string | undefined)[],
+) {
+	const profiles = options.executionCapacityProfiles ?? [];
+	if (!Array.isArray(profiles))
+		throw new TypeError("Workload execution capacity is invalid");
+	const hash = workloadResourceConfigurationHashV1(options.policy);
+	const matches = profiles
+		.map(parseWorkloadExecutionCapacityV1)
+		.filter(
+			(profile) =>
+				profile.imageDigest === imageDigest &&
+				profileRefs.includes(profile.resourceProfileRef) &&
+				profile.resourceConfigurationHash === hash,
+		);
+	if (matches.length > 1)
+		throw new TypeError("Workload execution capacity is ambiguous");
+	return matches[0];
+}
+
+export function resolveWorkloadCapacityForTemplateV1(
+	options: SessionCapacityConfiguration,
+	imageDigest: string,
+	binding?: CapacityTemplate,
+) {
+	const base = options.policy.resourceProfileRef;
+	const companion =
+		binding?.templateId === "opencode" &&
+		binding.driver === "acp" &&
+		binding.transport === "paseo-sdk-pod" &&
+		binding.imageDigest === imageDigest
+			? openCodeCompanionResourceProfileRefV1(base)
+			: undefined;
+	return matchingWorkloadExecutionCapacityV1(options, imageDigest, [
+		base,
+		companion,
+	]);
+}
+
+/** The same selected compute and measured profile gate at runtime and in protected release readback. */
+export function resolveNewSessionCapacityV1(
+	options: SessionCapacityConfiguration,
+	imageDigest: string,
+	binding: CapacityTemplate | undefined,
+	deployedBindings: readonly CapacityTemplate[],
+) {
+	const { sessionRuntimePlacement, ...eciPolicy } = options.policy;
+	if (!sessionRuntimePlacement)
+		return resolveWorkloadCapacityForTemplateV1(options, imageDigest, binding);
+	if (!binding || binding.imageDigest !== imageDigest) return undefined;
+	const supportsAcs = (entry: CapacityTemplate) =>
+		entry.templateId === "codex" &&
+		entry.driver === "codex" &&
+		entry.transport === "paseo-sdk-pod";
+	if (supportsAcs(binding))
+		return options.policy.codexSessionExecutor === undefined
+			? resolveWorkloadCapacityForTemplateV1(options, imageDigest, binding)
+			: undefined;
+	if (
+		options.policy.agentWorkloadPlacement?.compute === "acs" ||
+		(binding.templateId === "codex" && !deployedBindings.some(supportsAcs))
+	)
+		return undefined;
+	return resolveWorkloadCapacityForTemplateV1(
+		{ ...options, policy: eciPolicy },
+		imageDigest,
+		binding,
+	);
+}
+
 /** Provider annotations must identify one instance of the requested compute type. */
 export function observedComputeInstanceIdV1(
 	compute: "eci" | "acs",
