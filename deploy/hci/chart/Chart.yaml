@@ -1,0 +1,7 @@
+apiVersion: v2
+appVersion: 2.2.0
+description: Self-hosted Agents Anywhere server (FastAPI API + Web console) with PostgreSQL
+  and Redis.
+name: agents-anywhere
+type: application
+version: 0.2.8

@@ -74,13 +74,15 @@ Issue 认领、交接和 Issue Gate 的会话一致性规则见[工作流 Spec �
 - 外部方的交付或回复，例如其他团队的接口、材料或权限。Codex 服务端拒绝（例如安全策略 403、请求被拦截）不是外部方，
   不登记人工事项：记在本地状态，继续其他可执行的工作。
 
-属于其中一种时，按 [deliver 第 5 步](.agents/skills/deliver/SKILL.md#5-卡住)登记人工事项，写明谁、做什么、原因，由巡检推送给用户；
-只在自己的对话里问，用户收不到。已关闭 Issue 上现场 AC 的人工步骤不是卡点，不登记人工事项，由 Daily 验收会话每天汇总给用户。
+属于其中一种时，按 [deliver 第 5 步](.agents/skills/deliver/SKILL.md#5-卡住)登记人工事项，由巡检推送给用户；只在自己的对话里问，
+用户收不到。人工事项的写法、外部依赖与答复期限按 [ADR-0064](docs/adr/0064-human-asks-are-written-for-the-user.md)：外部方的依赖先问用户
+是否保留，用户保留后才登记外部方事项。用户在对话里做的决定，当轮写进该 Issue 正文的「已定 / 不做」一节。已关闭 Issue 上现场 AC 的人工步骤不是卡点，不登记人工事项，由 Daily 验收会话每天汇总给用户。
 不属于时自己继续：问之前先查过仓库文档、Issue 与 PR、用户级共享信息和本地状态；
 自己选的方案带来的审批、证明或改造条件撤回，沿原路继续；评审第 2 轮仍不通过由主会话决定，见 deliver 第 4 步。
 
 主会话及其派出的 Agent 不以用户名义联系任何人：不给他人发企微、邮件或即时消息，不在 Jira 等外部工单里向他人提问或催办。
-需要外部方时登记外部方人工事项，由用户联系。本仓库与部署仓库的 Issue、PR 和评审评论，以及给用户本人的通知不受此限。
+需要外部方时按 [deliver 第 5 步](.agents/skills/deliver/SKILL.md#5-卡住)先问用户是否保留这个依赖，保留后再登记外部方人工事项，
+由用户联系。本仓库与部署仓库的 Issue、PR 和评审评论，以及给用户本人的通知不受此限。
 
 ## Repository Layout
 
@@ -145,7 +147,6 @@ pnpm check-types
 pnpm test
 pnpm build
 pnpm smoke
-pnpm docker:build
 npx --yes markdownlint-cli2@0.23.2 README.md AGENTS.md ".github/**/*.md" "docs/**/*.md"
 npx --yes --package=markdown-link-check@3.15.0 -c \
   "node .github/scripts/check-markdown-links.mjs \"\$(command -v markdown-link-check)\""
@@ -153,6 +154,9 @@ node .github/scripts/verify-workflow-policy.mjs
 .github/scripts/run-actionlint.sh
 git diff --check
 ```
+
+部署镜像以 CI 构建为准：CI heavy validation 在 PR head 上构建受影响的部署镜像（「Build deployment images」），
+PR Gate 要求它通过。本地 `pnpm docker:build` 只用于排查镜像问题，不是提交前的必跑项。
 
 ## Local E2E Harness
 

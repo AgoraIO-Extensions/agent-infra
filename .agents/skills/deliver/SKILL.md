@@ -30,6 +30,8 @@ description: 推进一个 Issue 或一张地图到合入、部署与验收，或
 ## 2. 计算 frontier
 
 1. 展开地图：逐层读取 sub-issue，子项本身有 sub-issue 时继续展开。入口地图不参与分类，下层地图与其他子 Issue 一样分类。
+   先读每个子 Issue 正文的「已定 / 不做」一节，按 [ADR-0064](../../../docs/adr/0064-human-asks-are-written-for-the-user.md)
+   处理：已答复的决定不再提出；「不做」的方案不再列为前置；用户保留的依赖仍按它的等待条件跟踪。
 2. 给每个子 Issue 分类，按下列顺序取第一个命中的结果：
    - **已关闭**：以 not planned 关闭的单独记下。
    - **等依赖**：`gh api repos/{owner}/{repo}/issues/<n>/dependencies/blocked_by` 中有未关闭项。
@@ -91,7 +93,11 @@ description: 推进一个 Issue 或一张地图到合入、部署与验收，或
    其他仓库的 PR 用 `event`。等部署的 Issue 登记 `deployed:`，不挂在 `deploy-<目标>` 上：后者只是发布 Agent 排查部署链的记录。自然触发到复查时间时巡检叫回本会话核对（规则见
    [开发 Harness](../../../docs/agents/development-harness.md#codex-hooks)）：已发生就 resolved，仍在等就带新的 `--check-at` 重新登记。
    说不出等待条件的不是卡点，由本会话继续处理。
-3. 人工事项：只有 AGENTS.md「何时停下来问人」的四种原因可以等人。登记时写明谁、做什么、原因：
+3. 人工事项：只有 AGENTS.md「何时停下来问人」的四种原因可以等人，内容按
+   [ADR-0064](../../../docs/adr/0064-human-asks-are-written-for-the-user.md) 写给用户本人。外部方的依赖先登记为用户的决定
+   （`--who user --reason scope`，请求写“是否保留对 <外部方> 的依赖”），用户保留后再登记外部方事项。满足 ADR-0064
+   到期按推荐执行的三个条件时写明答复期限，到期按推荐执行；缺任一条件写明没有期限。登记时写明谁、做什么、原因，
+   `--action` 写那句业务语言的请求；推荐答案、不做会怎样、考虑过的绕过方式、是否可回退与答复期限写进该 Issue 的评论：
 
    ```bash
    node scripts/dev-agents/state.mjs blocker open human-<n> --agent main --issue <n> \
@@ -100,6 +106,7 @@ description: 推进一个 Issue 或一张地图到合入、部署与验收，或
      --who "<外部方>" --action "<外部方要交付或回复什么>" --reason external
    ```
 
+   用户答复后，当轮把答复写进该 Issue 正文的「已定 / 不做」一节，再把人工事项标为 resolved。
    缺项或原因不符时登记被拒，这件事由本会话自己处理。巡检把登记的事项推送给用户，不需要本会话另行汇报；到复查时间
    （可用 `--check-at` 指定）叫回本会话核对。处理完后 `state.mjs blocker update human-<n> resolved --conclusion "<结果>"`。
    已关闭 Issue 上现场 AC 的人工步骤不登记，由 Daily 验收会话汇总给用户。
@@ -117,7 +124,7 @@ description: 推进一个 Issue 或一张地图到合入、部署与验收，或
 - 缺口在地图 Scope 内：按 to-tickets 新建子 Issue，正文结构按
   [Issue 工作指导](../../../docs/agents/issue-work-guidance.md#通用执行顺序)，来源标签与 provenance 按
   [Issue Tracker](../../../docs/agents/issue-tracker.md#agent-provenance)；挂到地图，补原生依赖，回到第 2 步。
-- 缺口超出地图 Scope：在地图下评论记录，问用户。
+- 缺口超出地图 Scope：在地图下评论记录，按第 5 步登记一个改范围的人工事项问用户（`--reason scope`）。
 
 完成条件：缺口已成为子 Issue，或已记录并交给用户决定。
 
