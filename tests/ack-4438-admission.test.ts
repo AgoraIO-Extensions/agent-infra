@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import type { IncomingMessage } from "node:http";
+import { request } from "node:https";
 import test, { type TestContext } from "node:test";
 import { setTimeout } from "node:timers/promises";
 import {
@@ -189,6 +191,71 @@ type StoredPolicy = {
 	};
 };
 
+function policyPatchClient(connection: string[], server: string, name: string) {
+	assert.match(server, /^https:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}$/u);
+	const config = resultJson<{
+		clusters: {
+			cluster: { server: string; "certificate-authority-data": string };
+		}[];
+		users: {
+			user: { "client-certificate-data": string; "client-key-data": string };
+		}[];
+	}>(
+		kubectl(connection, [
+			"config",
+			"view",
+			"--minify",
+			"--flatten",
+			"--raw",
+			"-o",
+			"json",
+		]),
+	);
+	const { cluster } = config.clusters[0];
+	const { user } = config.users[0];
+	assert.equal(cluster.server, server);
+	assert.ok(
+		cluster["certificate-authority-data"] &&
+			user["client-certificate-data"] &&
+			user["client-key-data"],
+		"Isolated Kind fixture requires a CA and client certificate",
+	);
+	const url = new URL(
+		`/apis/admissionregistration.k8s.io/v1/validatingadmissionpolicies/${name}`,
+		server,
+	);
+	const tls = {
+		ca: Buffer.from(cluster["certificate-authority-data"], "base64"),
+		cert: Buffer.from(user["client-certificate-data"], "base64"),
+		key: Buffer.from(user["client-key-data"], "base64"),
+	};
+	return async (patch: ReturnType<typeof deploymentPolicyPatch>) => {
+		const payload = JSON.stringify(patch);
+		const response = await new Promise<IncomingMessage>((resolve, reject) => {
+			const req = request(
+				url,
+				{
+					...tls,
+					method: "PATCH",
+					signal: AbortSignal.timeout(10_000),
+					headers: {
+						"content-type": "application/json-patch+json",
+						"content-length": Buffer.byteLength(payload),
+						accept: "application/json",
+					},
+				},
+				resolve,
+			);
+			req.on("error", reject);
+			req.end(payload);
+		});
+		response.setEncoding("utf8");
+		let body = "";
+		for await (const chunk of response) body += chunk;
+		return { code: response.statusCode, body: JSON.parse(body) };
+	};
+}
+
 async function observedPolicy(connection: string[], written: StoredPolicy) {
 	const end = Date.now() + 60_000;
 	do {
@@ -314,33 +381,72 @@ test("the observed Deployment Policy fixes both Kubernetes CEL warnings and enfo
 	);
 	assert.ok(desired && "spec" in desired);
 	assert.equal(desired.spec.failurePolicy, "Fail");
-	const patch = (uid: string, rv: string) =>
-		kubectl(connection, [
-			"patch",
-			"validatingadmissionpolicy",
-			name,
-			"--type=json",
-			`--patch=${JSON.stringify(deploymentPolicyPatch(uid, rv, desired.spec))}`,
-			"-o",
-			"json",
-		]);
-	const stale = patch(old.metadata.uid, legacyWrite.metadata.resourceVersion);
-	assert.equal(stale.status, 1, stale.stderr);
-	assert.match(
-		stale.stderr,
-		/testing value \/metadata\/resourceVersion failed/u,
+	const patch = policyPatchClient(connection, server.stdout, name);
+	const staleRv = legacyWrite.metadata.resourceVersion;
+	const wrongUid = "00000000-0000-0000-0000-000000000001";
+	assert.notEqual(staleRv, old.metadata.resourceVersion);
+	assert.notEqual(wrongUid, old.metadata.uid);
+	assert.notDeepEqual(old.spec, desired.spec);
+	for (const [precondition, uid, rv] of [
+		["stale resourceVersion", old.metadata.uid, staleRv],
+		["wrong UID", wrongUid, old.metadata.resourceVersion],
+	]) {
+		const rejected = await patch(deploymentPolicyPatch(uid, rv, desired.spec));
+		assert.equal(rejected.code, 422, precondition);
+		const { apiVersion, kind, status, reason, code } = rejected.body;
+		assert.deepEqual(
+			{ apiVersion, kind, status, reason, code },
+			{
+				apiVersion: "v1",
+				kind: "Status",
+				status: "Failure",
+				reason: "Invalid",
+				code: 422,
+			},
+			precondition,
+		);
+		const unchanged = resultJson<StoredPolicy>(
+			kubectl(connection, [
+				"get",
+				"validatingadmissionpolicy",
+				name,
+				"-o",
+				"json",
+			]),
+		);
+		assert.equal(unchanged.metadata.uid, old.metadata.uid, precondition);
+		assert.equal(
+			unchanged.metadata.resourceVersion,
+			old.metadata.resourceVersion,
+			precondition,
+		);
+		assert.equal(
+			unchanged.metadata.generation,
+			old.metadata.generation,
+			precondition,
+		);
+		assert.deepEqual(unchanged.spec, old.spec, precondition);
+	}
+	console.log(
+		"Stale resourceVersion and wrong UID each returned HTTP 422 Invalid; the stored Policy was unchanged",
 	);
-	const wrongUid = patch(
-		"00000000-0000-0000-0000-000000000001",
+
+	const accepted = await patch(
+		deploymentPolicyPatch(
+			old.metadata.uid,
+			old.metadata.resourceVersion,
+			desired.spec,
+		),
+	);
+	assert.equal(accepted.code, 200);
+	const replaced: StoredPolicy = accepted.body;
+	assert.equal(replaced.metadata.uid, old.metadata.uid);
+	assert.notEqual(
+		replaced.metadata.resourceVersion,
 		old.metadata.resourceVersion,
 	);
-	assert.equal(wrongUid.status, 1, wrongUid.stderr);
-	assert.match(wrongUid.stderr, /testing value \/metadata\/uid failed/u);
-	const replaced = resultJson<StoredPolicy>(
-		patch(old.metadata.uid, old.metadata.resourceVersion),
-	);
-	assert.equal(replaced.metadata.uid, old.metadata.uid);
 	assert.equal(replaced.metadata.generation, old.metadata.generation + 1);
+	assert.deepEqual(replaced.spec, desired.spec);
 	const checked = await observedPolicy(connection, replaced);
 	assert.deepEqual(checked.status?.typeChecking?.expressionWarnings ?? [], []);
 	console.log(
