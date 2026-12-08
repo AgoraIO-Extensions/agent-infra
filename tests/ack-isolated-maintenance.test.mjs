@@ -1558,12 +1558,11 @@ describe("protected recovery qualification", () => {
 		);
 	}
 
-	test("protected maintenance advances from a failed fourth qualification to the approved fifth", {
-		timeout: 60_000,
-	}, async (t) => {
+	test("protected maintenance advances from a failed fourth qualification to the approved fifth", async (t) => {
 		let fourth;
 		await t.test(
 			"the fourth claim stays unknown after preflight fails",
+			{ timeout: 60_000 },
 			async (t) => {
 				fourth = await exerciseRecoveryQualification(
 					t,
@@ -1575,6 +1574,7 @@ describe("protected recovery qualification", () => {
 		if (fourth === undefined) return;
 		await t.test(
 			"the fifth claim passes and leaves all four earlier records intact",
+			{ timeout: 60_000 },
 			(t) =>
 				exerciseRecoveryQualification(t, "follow-up:intent-success", {
 					later: true,
