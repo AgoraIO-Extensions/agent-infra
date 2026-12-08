@@ -867,8 +867,10 @@ crane、gh 从官方 API 的固定 release asset 下载，并按固定 SHA-256 �
 2. 按[本章 Release Candidate 合同](#10-安全与验证)和 [Daily Gate](#722-daily-gate-与回归样本)，
    把 Adapter 作为本次发布的 App，绑定其 exact source SHA、镜像 digest 和发布回执、合入 PR 的 head
    和检查回执，以及同一 App SHA 的成功 Daily 回执。复用现行同源验证，缺回执时等待该 SHA 验证通过。
-   计划同时绑定执行器 SHA、已评审的私有配置 commit、Chart Git repo/path/commit 与发布包摘要、Portal
-   主体和完整目标、现行 Helm revision、具名材料版本与对象身份、允许的差异和候选摘要。
+   计划同时绑定执行器 SHA、已评审的私有配置 commit、Chart Git repo/branch/path/commit、Chart 版本、
+   OCI manifest 与发布包摘要、Portal 主体和完整目标、现行 Helm revision、具名材料版本与对象身份、
+   允许的差异和候选摘要。首次候选须采用[工程 Spec §21.2.2](SPEC-agent-infra-M1-engineering-architecture.md#2122-agents-anywhere-供应方部署)
+   所列版本的真实发布回执。回执与执行器或私有候选的绑定缺失时，不进入 task 创建。
    首次核对时的现场基线为 Chart 0.2.5 / revision 23，每次计划以实时回读为准。先持久保存计划、
    排他窗口和分配的 task ID。在窗口内首次 POST 前查原 ID，只有按现场确认的查询合同取得明确不存在的
    结果才可创建。ID 已存在或无法确认时按当前候选持久记录对账，不覆盖旧任务。
