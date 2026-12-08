@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { readdirSync, readFileSync } from "node:fs";
+import { readdirSync, readFileSync, statSync } from "node:fs";
 import {
 	chmod,
 	mkdir,
@@ -52,7 +52,8 @@ async function freePortPair() {
 }
 
 // The PID files platform.sh wrote under `directory`, with the number each
-// names. A directory that is already gone (close() ran before) has none.
+// names and when the file was last written. A directory that is already gone
+// (close() ran before) has none.
 function pidFiles(directory) {
 	let names;
 	try {
@@ -65,8 +66,10 @@ function pidFiles(directory) {
 	for (const name of names.filter((item) => item.endsWith(".pid"))) {
 		const file = join(directory, name);
 		let text;
+		let written;
 		try {
 			text = readFileSync(file, "utf8");
+			written = statSync(file).mtimeMs;
 		} catch (error) {
 			if (error?.code === "ENOENT") continue;
 			throw error;
@@ -75,6 +78,7 @@ function pidFiles(directory) {
 		files.push({
 			file,
 			pid: Number.isSafeInteger(pid) && pid > 1 ? pid : null,
+			written,
 		});
 	}
 	return files;
@@ -113,40 +117,71 @@ function processTable() {
 	return rows.length > 0 ? rows : null;
 }
 
-// recordStarted() adds to `records` each process group platform.sh started
-// since the last call: a PID file naming a group leader that runs one of the
-// fixture's commands. A group is known by its leader's PID and start time, so
-// a reused PID is never taken for it.
-function recordStarted(directory, records, table = processTable) {
+// recordStarted() adds to `records` each process group a platform.sh command
+// started: a PID file the command wrote (absent from, or changed since,
+// `before`, the PID files read just before the command began at
+// `before.since`) that names a group leader running one of the fixture's
+// commands and started no earlier than the command (ps start times have whole
+// seconds). A PID file changed before the command, as before a read-only
+// `status`, is not a launch. A group is known by its leader's PID and start
+// time, and by the members seen while that leader ran, so a reused PID is
+// never taken for it.
+function recordStarted(directory, records, before, table = processTable) {
 	const rows = table() ?? table();
 	if (!rows) throw new Error("fixture 记录后台进程失败：进程查询失败");
-	for (const { pid } of pidFiles(directory)) {
-		if (pid === null || records.some((record) => record.pgid === pid)) continue;
+	const second = Math.floor(before.since / 1000) * 1000;
+	for (const { file, pid, written } of pidFiles(directory)) {
+		const earlier = before.files.find((item) => item.file === file);
+		if (
+			pid === null ||
+			(earlier?.pid === pid && earlier.written === written) ||
+			records.some((record) => record.pgid === pid)
+		)
+			continue;
 		const leader = rows.find((row) => row.pid === pid);
 		if (
 			leader?.pgid === pid &&
+			Date.parse(leader.started) >= second &&
 			FIXTURE_COMMANDS.some((marker) => leader.command.includes(marker))
 		)
-			records.push({ pgid: pid, started: leader.started });
+			records.push({ pgid: pid, started: leader.started, members: [] });
 	}
+	for (const record of records) noteMembers(rows, record);
+}
+
+// noteMembers() records the members of a group while its recorded leader runs.
+function noteMembers(rows, record) {
+	const members = rows.filter((row) => row.pgid === record.pgid);
+	const leader = members.find((row) => row.pid === record.pgid);
+	if (leader?.started === record.started)
+		record.members = members.map(({ pid, started }) => ({ pid, started }));
 }
 
 // Where a recorded group stands in `rows`: gone once it has no members; ours
 // while its leader still has the recorded start time, or after the leader
-// exited while members remain (the system does not hand out a group's ID
-// again while it has members); otherwise the PID now names another process.
+// exited while every member left is one seen in the group while the leader
+// ran; otherwise the ID now names another group (the system hands out a
+// group's ID again only once it has no members).
 function groupState(rows, record) {
 	const members = rows.filter((row) => row.pgid === record.pgid);
 	if (members.length === 0) return "gone";
 	const leader = members.find((row) => row.pid === record.pgid);
-	return !leader || leader.started === record.started ? "ours" : "foreign";
+	if (leader) return leader.started === record.started ? "ours" : "foreign";
+	return members.every((row) =>
+		record.members.some(
+			(seen) => seen.pid === row.pid && seen.started === row.started,
+		),
+	)
+		? "ours"
+		: "foreign";
 }
 
 // stopFixtureProcesses() ends the process groups this fixture recorded and
-// waits until they are gone, then removes the PID files that named them. A
-// group whose PID now names another process, a PID file naming a live process
-// the fixture did not start, a signal that fails or a process query that fails
-// is reported, nothing is signalled for it, and its PID file is kept.
+// waits until they are gone, then removes the PID files that named them and
+// forgets them, so a retry does not signal a group ID that may be reused. A
+// group whose ID now names another group, a PID file naming a live process the
+// fixture did not start, a signal that fails or a process query that fails is
+// reported, nothing is signalled for it, and its PID file is kept.
 async function stopFixtureProcesses(
 	directory,
 	records,
@@ -169,10 +204,11 @@ async function stopFixtureProcesses(
 		}
 		if (state === "foreign") {
 			problems.push(
-				`进程组 ${record.pgid} 的组长已不是本 fixture 启动的进程，未发信号`,
+				`进程组 ${record.pgid} 已不是本 fixture 启动的进程组，未发信号`,
 			);
 			continue;
 		}
+		noteMembers(rows, record);
 		try {
 			kill(-record.pgid, "SIGTERM");
 		} catch (error) {
@@ -189,13 +225,14 @@ async function stopFixtureProcesses(
 			const current = table();
 			after = current ? groupState(current, record) : "unknown";
 			if (after !== "ours") break;
+			noteMembers(current, record);
 			await new Promise((resolve) => setTimeout(resolve, 50));
 		}
 		if (after === "gone") ended.add(record.pgid);
 		else if (after === "unknown")
 			problems.push(`进程查询失败，无法确认进程组 ${record.pgid} 已退出`);
 		else if (after === "foreign")
-			problems.push(`进程组 ${record.pgid} 的组长已不是本 fixture 启动的进程`);
+			problems.push(`进程组 ${record.pgid} 已不是本 fixture 启动的进程组`);
 		else problems.push(`进程组 ${record.pgid} 在 ${timeoutMs} ms 内没有退出`);
 	}
 	const rows = table();
@@ -215,6 +252,8 @@ async function stopFixtureProcesses(
 			problems.push(`${file}: 进程 ${pid} 不是本 fixture 启动的，未发信号`);
 		else await rm(file, { force: true });
 	}
+	for (let index = records.length - 1; index >= 0; index -= 1)
+		if (ended.has(records[index].pgid)) records.splice(index, 1);
 	if (problems.length > 0)
 		throw new Error(`fixture 清理不一致：\n${problems.join("\n")}`);
 }
@@ -300,23 +339,43 @@ test("fixture cleanup ends the groups it started and signals nothing else", asyn
 			].sort(),
 			"both groups platform.sh started are recorded",
 		);
-		// The proxy's PID file now names a process the fixture did not start.
+		// The proxy's PID file now names a process the fixture did not start,
+		// and a read-only command runs before cleanup.
 		other = await impostor(f);
 		await writeFile(proxyFile, String(other.pid));
-		const error = await f.close().then(
-			() => assert.fail("close() accepted a foreign PID file"),
-			(caught) => caught,
+		run("status", env);
+		assert.deepEqual(
+			f
+				.started()
+				.map((record) => record.pgid)
+				.sort(),
+			[...started].sort(),
+			"status records nothing",
 		);
+		const sent = [];
+		const error = await f
+			.close({
+				kill: (pid, signal) => {
+					sent.push(pid);
+					return process.kill(pid, signal);
+				},
+			})
+			.then(
+				() => assert.fail("close() accepted a foreign PID file"),
+				(caught) => caught,
+			);
+		// close() returned only after both groups the fixture started exited,
+		// and signalled those groups only.
+		for (const pgid of started)
+			assert.equal(groupGone(pgid), true, `group ${pgid}`);
+		assert.deepEqual([...sent].sort(), started.map((pgid) => -pgid).sort());
 		assert.match(error.message, /进程 \d+ 不是本 fixture 启动的，未发信号/);
 		assert.doesNotMatch(error.message, /secret-value|native-metadata-proxy/);
-		// It got no signal at all, and its PID file is kept.
+		// It got no signal at all, and its PID file is kept; the forward's PID
+		// file, which still named its group, is gone.
 		await new Promise((resolve) => setTimeout(resolve, 300));
 		assert.equal(await other.signals(), "");
 		assert.equal(Number(await readFile(proxyFile, "utf8")), other.pid);
-		// Both groups the fixture started have exited, and the forward's PID
-		// file, which still named its group, is gone.
-		for (const pgid of started)
-			assert.equal(groupGone(pgid), true, `group ${pgid}`);
 		await assert.rejects(readFile(forwardFile), { code: "ENOENT" });
 	} finally {
 		await other?.end();
@@ -372,6 +431,71 @@ test("fixture cleanup keeps PID files when it cannot confirm a group has exited"
 			/进程查询失败，无法确认进程组 \d+ 已退出/,
 		);
 		assert.equal(await files(), 2);
+	} finally {
+		await f.close();
+	}
+});
+
+test("fixture cleanup signals no group whose ID may now name another group", async () => {
+	const f = await fixture();
+	const env = nativeMetadataEnv(f);
+	const state = join(env.PLATFORM_LOCAL_STATE_DIRECTORY, "agent-infra-verify");
+	const proxyFile = join(state, "native-metadata-worker-proxy.pid");
+	try {
+		const up = run("up", env);
+		assert.equal(
+			up.status,
+			0,
+			`${up.stderr}\n${await readFile(f.log, "utf8")}`,
+		);
+		const proxy = Number(await readFile(proxyFile, "utf8"));
+		const forward = f
+			.started()
+			.map((record) => record.pgid)
+			.find((pgid) => pgid !== proxy);
+		const sent = [];
+		const record = (refuse) => (pid, signal) => {
+			sent.push(pid);
+			if (pid === refuse)
+				throw Object.assign(new Error("not permitted"), { code: "EPERM" });
+			return process.kill(pid, signal);
+		};
+		// The proxy's leader is missing from the process list and its group has
+		// a member never seen in it: it is not taken for the fixture's group.
+		const stranger = (rows) => [
+			...rows.filter((row) => row.pid !== proxy),
+			{ pid: 2 ** 22 + 7, pgid: proxy, started: "Thu Jan 1 00:00:00 2026" },
+		];
+		await assert.rejects(
+			f.close({
+				table: () => {
+					const rows = processTable();
+					return rows && stranger(rows);
+				},
+				kill: record(-forward),
+			}),
+			new RegExp(`进程组 ${proxy} 已不是本 fixture 启动的进程组，未发信号`),
+		);
+		assert.deepEqual(sent, [-forward]);
+		assert.equal(groupGone(proxy), false);
+		// The proxy's group ends; the forward's signal fails, so close() fails.
+		sent.length = 0;
+		await assert.rejects(f.close({ kill: record(-forward) }), /EPERM/);
+		assert.deepEqual([...sent].sort(), [-proxy, -forward].sort());
+		assert.equal(groupGone(proxy), true);
+		await assert.rejects(readFile(proxyFile), { code: "ENOENT" });
+		// The retry skips the ended proxy group even when its ID names a group
+		// again whose leader exited, and ends the forward's.
+		sent.length = 0;
+		await f.close({
+			table: () => {
+				const rows = processTable();
+				return rows && stranger(rows);
+			},
+			kill: record(null),
+		});
+		assert.deepEqual(sent, [-forward]);
+		assert.equal(groupGone(forward), true);
 	} finally {
 		await f.close();
 	}
@@ -785,9 +909,11 @@ fi`,
 		nativeMetadataRecord,
 		manifest,
 		directory,
-		// Records the groups platform.sh started since the last call; run()
-		// calls it after each command.
-		record: () => recordStarted(localState, records),
+		// The PID files before a platform.sh command, and when it began; run()
+		// passes them to record() after the command, which records the groups
+		// the command started.
+		snapshot: () => ({ since: Date.now(), files: pidFiles(localState) }),
+		record: (before) => recordStarted(localState, records, before),
 		started: () => records.map((record) => ({ ...record })),
 		async close(options = {}) {
 			// The forward supervisor and the host proxy outlive their caller by
@@ -816,12 +942,14 @@ function fileExchangeEnv(f, overrides = {}) {
 }
 
 function run(command, env, args = []) {
+	const f = fixtures.get(env?.PLATFORM_LOCAL_STATE_DIRECTORY);
+	const before = f?.snapshot();
 	const result = spawnSync("bash", [script, command, ...args], {
 		cwd: process.cwd(),
 		env,
 		encoding: "utf8",
 	});
-	fixtures.get(env?.PLATFORM_LOCAL_STATE_DIRECTORY)?.record();
+	f?.record(before);
 	return result;
 }
 
@@ -1246,6 +1374,7 @@ test("local native metadata forward and proxy outlive the caller's process group
 			PLATFORM_LOCAL_NATIVE_METADATA_WORKER_BIND_ADDRESS: f.nativeBindAddress,
 		};
 		// 在独立进程组里运行 up；返回后整组终止，模拟终端关闭或执行器清理进程树。
+		const before = f.snapshot();
 		const caller = spawn("bash", [script, "up"], {
 			cwd: process.cwd(),
 			env,
@@ -1257,7 +1386,7 @@ test("local native metadata forward and proxy outlive the caller's process group
 			stderr += chunk;
 		});
 		const status = await new Promise((resolve) => caller.once("exit", resolve));
-		f.record();
+		f.record(before);
 		assert.equal(status, 0, `${stderr}\n${await readFile(f.log, "utf8")}`);
 		try {
 			process.kill(-caller.pid, "SIGTERM");
