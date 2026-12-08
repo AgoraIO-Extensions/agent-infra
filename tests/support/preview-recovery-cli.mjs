@@ -27,6 +27,40 @@ export function servePreviewRecovery(path) {
 	const ns = live.metadata.name;
 	const key = "agent-infra.agora.io/";
 	const namespacePath = "/api/v1/namespaces/" + ns;
+	const retained = (name, uid) => ({
+		metadata: { namespace: ns, name, uid, resourceVersion: "10" },
+	});
+	const configMap = retained(
+		"kube-root-ca.crt",
+		"20164df3-4fed-48e8-8a69-7b3b343d9103",
+	);
+	const serviceAccount = retained(
+		"default",
+		"fef13494-04e2-4745-8d27-390988e1c406",
+	);
+	const pullSecret = {
+		...retained("harbor-pull", "2529fa67-d25d-46dd-ad90-15ebbc0041ee"),
+		type: "kubernetes.io/dockerconfigjson",
+		data: {
+			".dockerconfigjson": Buffer.from("fixture-pull-credential").toString(
+				"base64",
+			),
+		},
+	};
+	Object.assign(pullSecret.metadata, {
+		labels: { "app.kubernetes.io/managed-by": "Helm" },
+		annotations: {
+			"meta.helm.sh/release-name": "agent-infra",
+			"meta.helm.sh/release-namespace": ns,
+		},
+	});
+	const occupied = {
+		daemonsets: {
+			template: { spec: { nodeSelector: { fixture: "no-match" } } },
+		},
+		cronjobs: { suspend: true },
+		replicationcontrollers: { replicas: 0 },
+	};
 	let admissions = 0;
 	let uncertain = false;
 
@@ -68,7 +102,30 @@ export function servePreviewRecovery(path) {
 			}
 			const resource = name.split("/").at(-1);
 			assert(listKinds[resource]);
-			const items = resource === "secrets" ? [marker, installation] : [];
+			if (mode === "forbidden-" + resource) throw new Error("Forbidden");
+			const items =
+				{
+					secrets: [marker, installation, pullSecret],
+					configmaps: [configMap],
+					serviceaccounts: [serviceAccount],
+				}[resource] ?? [];
+			if (admissions === 2) {
+				if (resource === "secrets" && mode === "late-pull-deleted") items.pop();
+				if (resource === "secrets" && mode === "late-pull-replaced") {
+					pullSecret.metadata.uid = "34e1a0c1-8326-4c1c-88f4-9f824442d090";
+				}
+				if (resource === "secrets" && mode === "late-pull-updated")
+					pullSecret.metadata.resourceVersion = "11";
+				if (resource === "configmaps" && mode === "late-configmap")
+					configMap.metadata.resourceVersion = "11";
+				if (resource === "serviceaccounts" && mode === "late-serviceaccount")
+					items.pop();
+			}
+			if (mode === "occupied-" + resource)
+				items.push({
+					metadata: { name: "held", namespace: ns },
+					spec: occupied[resource],
+				});
 			if (
 				resource === "persistentvolumeclaims" &&
 				(mode === "occupied" || (mode === "late-pvc" && admissions === 2))
@@ -77,7 +134,7 @@ export function servePreviewRecovery(path) {
 			}
 			return {
 				kind: listKinds[resource] + "List",
-				metadata: { resourceVersion: "1000" },
+				metadata: { resourceVersion: String(1000 + admissions) },
 				items,
 			};
 		}

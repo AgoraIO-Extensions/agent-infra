@@ -96,9 +96,11 @@ Apply attempt。如果重跑替换或沿用了制品，以同一派发的原生 
 实际制品生产 attempt 已终态失败。本次候选 SHA 由原部署流程独立验证。
 已有 Helm 记录、已部署 revision、销毁或替换意图、活跃 writer、业务对象、具名业务 Role 或 RoleBinding、PVC、计划中的集群对象占用、绑定漂移，
 以及必查项不可读或列表不完整均使准入失败。检查范围为所选槽位及计划中的具名集群对象，全局 PV 不在读取权限内。
+预览身份须能列出该槽位的 DaemonSet、CronJob 和 ReplicationController。即使这些控制器没有 Pod 或 Job，也算槽位被占用。
 
 准入只读，保持原状态 Secret 和 `freshDestroy=false`。在正常部署首次写入原槽位前重核完整证据，并用原 namespace
-UID 和 resourceVersion 限定首笔正常写入。已有 namespace、卷、Helm 历史及材料不会因恢复被删除、接管或重建。
+UID 和 resourceVersion 限定首笔正常写入。保留的 CA ConfigMap、默认 ServiceAccount 和镜像拉取 Secret 也须匹配首次读取的存在状态、UID 和 resourceVersion。
+回执只记录这些对象的身份和版本。已有 namespace、卷、Helm 历史及材料不会因恢复被删除、接管或重建。
 如写入响应未知或已发生部分写入，先查证同一目标和原运行，待结果清楚后再决定是否重新派发。
 
 摘要中的 `preview-recovery-admission` 回执记录 `admitted` 或 `not-admitted`，同时列出本次 run、attempt、公私来源和目标。

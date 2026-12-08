@@ -13,6 +13,7 @@ import { previewRun, previewSource } from "./preview-status.ts";
 
 const invalid = "PREVIEW_RECOVERY_TARGET_INVALID";
 const occupied = "PREVIEW_RECOVERY_OCCUPIED";
+const unreadable = "PREVIEW_RECOVERY_INVENTORY_UNREADABLE";
 const statusSecret = "preview-slot-status";
 const materialSecret = "preview-installation-material";
 const key = "agent-infra.agora.io/";
@@ -93,11 +94,13 @@ export function admitPreviewRecovery(
 	const failedSource = verifyFailedSource(failed, selected, branchSha256, env);
 
 	const list = (path: string, kind: string) => {
-		const value = read(path);
+		let value;
+		try { value = read(path); }
+		catch { throw new Error(unreadable); }
 		assert(value?.kind === `${kind}List` && typeof value.metadata?.resourceVersion === "string" &&
 			value.metadata.resourceVersion && [undefined, ""].includes(value.metadata.continue) && Array.isArray(value.items) &&
 			value.items.every((item: any) => typeof item?.metadata?.name === "string" &&
-				item.metadata.namespace === namespace), "PREVIEW_RECOVERY_INVENTORY_UNREADABLE");
+				item.metadata.namespace === namespace), unreadable);
 		return value.items as any[];
 	};
 	const plan = field("plannedObjects");
@@ -113,9 +116,9 @@ export function admitPreviewRecovery(
 		}
 	}
 	for (const [api, group] of [
-		["/api/v1", { pods: "Pod", services: "Service", persistentvolumeclaims: "PersistentVolumeClaim", resourcequotas: "ResourceQuota" }],
-		["/apis/apps/v1", { deployments: "Deployment", statefulsets: "StatefulSet", replicasets: "ReplicaSet" }],
-		["/apis/batch/v1", { jobs: "Job" }],
+		["/api/v1", { pods: "Pod", services: "Service", persistentvolumeclaims: "PersistentVolumeClaim", resourcequotas: "ResourceQuota", replicationcontrollers: "ReplicationController" }],
+		["/apis/apps/v1", { deployments: "Deployment", statefulsets: "StatefulSet", replicasets: "ReplicaSet", daemonsets: "DaemonSet" }],
+		["/apis/batch/v1", { jobs: "Job", cronjobs: "CronJob" }],
 		["/apis/networking.k8s.io/v1", { ingresses: "Ingress", networkpolicies: "NetworkPolicy" }],
 		["/apis/cert-manager.io/v1", { certificates: "Certificate" }],
 	] as const) {
@@ -123,8 +126,10 @@ export function admitPreviewRecovery(
 			assert(list(`${api}/namespaces/${namespace}/${resource}`, kind).length === 0, occupied);
 		}
 	}
-	assert(list(`${namespacePath}/configmaps`, "ConfigMap").every(item => item.metadata.name === "kube-root-ca.crt") &&
-		list(`${namespacePath}/serviceaccounts`, "ServiceAccount").every(item => item.metadata.name === "default"), occupied);
+	const configMaps = list(`${namespacePath}/configmaps`, "ConfigMap");
+	const serviceAccounts = list(`${namespacePath}/serviceaccounts`, "ServiceAccount");
+	assert(configMaps.every(item => item.metadata.name === "kube-root-ca.crt") &&
+		serviceAccounts.every(item => item.metadata.name === "default"), occupied);
 	const secrets = list(`${namespacePath}/secrets`, "Secret");
 	const install = secrets.find(item => item.metadata.name === materialSecret);
 	assert(install?.type === "Opaque" && install.immutable === true && !install.metadata.deletionTimestamp && namespaceOwner(install) &&
@@ -138,6 +143,18 @@ export function admitPreviewRecovery(
 			item.metadata.annotations?.["meta.helm.sh/release-name"] === "agent-infra" &&
 			item.metadata.annotations?.["meta.helm.sh/release-namespace"] === namespace;
 	}), occupied);
+	const retainedVersion = (items: any[]) => {
+		assert(items.length <= 1, unreadable);
+		if (items.length === 0) return null;
+		const { name, uid, resourceVersion, deletionTimestamp } = items[0].metadata;
+		assert(typeof uid === "string" && uid && typeof resourceVersion === "string" && resourceVersion && !deletionTimestamp, unreadable);
+		return { name: name as string, uid, resourceVersion };
+	};
+	// Compare the retained object versions without recording Secret contents or unrelated list versions.
+	const retainedObjects = {
+		configMap: retainedVersion(configMaps), serviceAccount: retainedVersion(serviceAccounts),
+		pullSecret: retainedVersion(secrets.filter(item => item.metadata.name === lane.images.pullSecret)),
+	};
 	assert(isDeepStrictEqual(read(namespacePath).metadata, meta) && isDeepStrictEqual(read(markerPath), before), invalid);
 
 	return {
@@ -146,6 +163,7 @@ export function admitPreviewRecovery(
 		namespaceResourceVersion: meta.resourceVersion as string, clusterUid: system.metadata.uid as string,
 		installationId: installation.installationId as string, materialSha256, failedWriter: { ...failed, ...failedSource },
 		materialSecretUid: install.metadata.uid as string, materialSecretResourceVersion: install.metadata.resourceVersion as string,
+		retainedObjects,
 	};
 }
 

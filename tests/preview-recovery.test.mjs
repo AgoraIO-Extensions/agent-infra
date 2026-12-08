@@ -174,6 +174,9 @@ function fixture(t) {
 		deployments: "Deployment",
 		statefulsets: "StatefulSet",
 		replicasets: "ReplicaSet",
+		daemonsets: "DaemonSet",
+		cronjobs: "CronJob",
+		replicationcontrollers: "ReplicationController",
 		jobs: "Job",
 		ingresses: "Ingress",
 		networkpolicies: "NetworkPolicy",
@@ -253,6 +256,11 @@ test("recovery admits the original failed first install using read-only scope an
 	assert.equal(receipt.runId, f.env.GITHUB_RUN_ID);
 	assert.equal(receipt.attempt, f.env.GITHUB_RUN_ATTEMPT);
 	assert.equal(receipt.installationId, installationId);
+	assert.deepEqual(receipt.retainedObjects, {
+		configMap: null,
+		serviceAccount: null,
+		pullSecret: null,
+	});
 	assert(f.calls.every(([name]) => ["get", "auth"].includes(name)));
 	assert(
 		!f.calls.some((args) =>
@@ -614,8 +622,21 @@ test("the real preview CLI rechecks recovery before the original first write and
 	for (const [mode, error, reads] of [
 		["ordinary", "PREVIEW_SLOT_HISTORY_INVALID", 0],
 		["occupied", "PREVIEW_RECOVERY_OCCUPIED", 1],
+		...["daemonsets", "cronjobs", "replicationcontrollers"].flatMap(
+			(resource) => [
+				["occupied-" + resource, "PREVIEW_RECOVERY_OCCUPIED", 1],
+				["forbidden-" + resource, "PREVIEW_RECOVERY_INVENTORY_UNREADABLE", 1],
+			],
+		),
 		["late-marker", "PREVIEW_RECOVERY_TARGET_INVALID", 1],
 		["late-pvc", "PREVIEW_RECOVERY_OCCUPIED", 2],
+		...[
+			"pull-deleted",
+			"pull-replaced",
+			"pull-updated",
+			"configmap",
+			"serviceaccount",
+		].map((object) => ["late-" + object, "PREVIEW_RECOVERY_TARGET_INVALID", 2]),
 		["normal", "", 2],
 		["lost-committed", "", 2],
 		["lost-unreadable", "PREVIEW_RECOVERY_FIRST_WRITE_UNKNOWN", 2],
@@ -711,6 +732,11 @@ test("the real preview CLI rechecks recovery before the original first write and
 			.trim()
 			.split("\n")
 			.map((row) => JSON.parse(row));
+		assert(
+			!run.stdout.includes("fixture-pull-credential") &&
+				!run.stdout.includes(encode("fixture-pull-credential")),
+			mode,
+		);
 		assert.equal(receipts.at(-1).passed, !error, mode);
 		assert.deepEqual(
 			readFileSync(file + ".summary", "utf8")
@@ -719,7 +745,7 @@ test("the real preview CLI rechecks recovery before the original first write and
 				.map((row) => JSON.parse(row)),
 			receipts,
 		);
-		if (mode === "ordinary" || reads < 2 || mode === "late-pvc") {
+		if (error && error !== "PREVIEW_RECOVERY_FIRST_WRITE_UNKNOWN") {
 			assert.deepEqual(
 				writes,
 				mode === "ordinary"
@@ -735,6 +761,15 @@ test("the real preview CLI rechecks recovery before the original first write and
 		assert.equal(receipts[0].kind, "preview-recovery-admission", mode);
 		assert.equal(receipts[0].outcome, "admitted", mode);
 		assert.equal(receipts[0].sourceSha, inputs.source_sha, mode);
+		assert.deepEqual(
+			receipts[0].retainedObjects.pullSecret,
+			{
+				name: "harbor-pull",
+				uid: "2529fa67-d25d-46dd-ad90-15ebbc0041ee",
+				resourceVersion: "10",
+			},
+			mode,
+		);
 		assert.deepEqual(
 			receipts[0].failedWriter,
 			{
