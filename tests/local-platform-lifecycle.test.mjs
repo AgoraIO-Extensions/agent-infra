@@ -50,10 +50,16 @@ async function freePortPair() {
 }
 
 // The processes platform.sh started in the background, by their PID files.
+// A directory that is already gone (close() ran before) has none.
 async function startedProcesses(directory) {
-	const files = (await readdir(directory, { recursive: true })).filter((name) =>
-		name.endsWith(".pid"),
-	);
+	let names;
+	try {
+		names = await readdir(directory, { recursive: true });
+	} catch (error) {
+		if (error?.code === "ENOENT") return [];
+		throw error;
+	}
+	const files = names.filter((name) => name.endsWith(".pid"));
 	const started = [];
 	for (const name of files) {
 		const file = join(directory, name);
@@ -72,27 +78,43 @@ const FIXTURE_COMMANDS = [
 	"native-metadata-proxy.mjs",
 ];
 
-function fixtureProcess(pid, forwardPort, read = processInfo) {
-	const info = read(pid);
-	if (!info) return { alive: false, own: false };
-	const own =
-		info.pgid === pid &&
-		FIXTURE_COMMANDS.some((marker) => info.command.includes(marker)) &&
-		new RegExp(`(^|[^0-9])${forwardPort}([^0-9]|$)`).test(info.command);
-	return { alive: true, own, command: info.command };
-}
-
-function processInfo(pid) {
+// The members of process group `pgid` (the leader included while it runs),
+// each with its command line.
+function groupMembers(pgid) {
 	const result = spawnSync(
 		"ps",
-		["-p", String(pid), "-o", "pgid=", "-o", "command="],
+		["-A", "-o", "pid=", "-o", "pgid=", "-o", "command="],
 		{
 			encoding: "utf8",
 		},
 	);
-	const match = /^\s*(\d+)\s+(.*)$/s.exec(result.stdout ?? "");
-	if (result.status !== 0 || !match) return null;
-	return { pgid: Number(match[1]), command: match[2].trim() };
+	const members = [];
+	for (const line of String(result.stdout ?? "").split("\n")) {
+		const match = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line);
+		if (match && Number(match[2]) === pgid)
+			members.push({ pid: Number(match[1]), command: match[3].trim() });
+	}
+	return members;
+}
+
+// A process group platform.sh started for this fixture: it still has
+// members, and the leader (or, once the leader has exited, a remaining
+// member) names the forward supervisor or the host proxy together with this
+// fixture's forward port. The group id is the leader's PID, which the system
+// does not hand out again while the group has members.
+function fixtureGroup(pgid, forwardPort, members = groupMembers) {
+	const found = members(pgid);
+	if (found.length === 0) return { alive: false, own: false };
+	const port = new RegExp(`(^|[^0-9])${forwardPort}([^0-9]|$)`);
+	const leader = found.find((member) => member.pid === pgid);
+	const named = (command) =>
+		port.test(command) &&
+		(FIXTURE_COMMANDS.some((marker) => command.includes(marker)) ||
+			/\bport-forward\b/.test(command));
+	const own = leader
+		? named(leader.command)
+		: found.some((m) => named(m.command));
+	return { alive: true, own };
 }
 
 const groupAlive = (pid, kill) => {
@@ -111,19 +133,20 @@ const groupAlive = (pid, kill) => {
 async function stopFixtureProcesses(
 	directory,
 	forwardPort,
-	{ kill = process.kill, read = processInfo, timeoutMs = 5_000 } = {},
+	{ kill = process.kill, members = groupMembers, timeoutMs = 5_000 } = {},
 ) {
 	const problems = [];
 	for (const { pid, file } of await startedProcesses(directory)) {
-		const { alive, own, command } = fixtureProcess(pid, forwardPort, read);
+		// The group, not only its leader: a forwarded kubectl can outlive it.
+		const { alive, own } = fixtureGroup(pid, forwardPort, members);
 		if (!alive) {
 			await rm(file, { force: true });
 			continue;
 		}
 		if (!own) {
-			problems.push(
-				`${file}: PID ${pid} 不是本 fixture 启动的进程（${command}），未发信号`,
-			);
+			// Another process's command line may carry credentials: only the
+			// PID is reported.
+			problems.push(`${file}: 进程组 ${pid} 不是本 fixture 启动的，未发信号`);
 			continue;
 		}
 		try {
@@ -137,9 +160,10 @@ async function stopFixtureProcesses(
 			}
 		}
 		const deadline = Date.now() + timeoutMs;
-		while (groupAlive(pid, kill) && Date.now() < deadline)
+		const remaining = () => groupAlive(pid, kill) && members(pid).length > 0;
+		while (remaining() && Date.now() < deadline)
 			await new Promise((resolve) => setTimeout(resolve, 50));
-		if (groupAlive(pid, kill)) {
+		if (remaining()) {
 			problems.push(`${file}: 进程组 ${pid} 在 ${timeoutMs} ms 内没有退出`);
 			continue;
 		}
@@ -150,88 +174,122 @@ async function stopFixtureProcesses(
 }
 
 test("fixture cleanup signals only its own process groups and waits for them to exit", async () => {
-	const directory = await mkdtemp(join(tmpdir(), "lifecycle-cleanup-"));
-	const forwardPort = 29_000 + Math.floor(Math.random() * 1_000);
-	// A detached group leader that takes a moment to exit on SIGTERM.
-	const start = (...args) => {
-		const child = spawn(
-			process.execPath,
-			[
-				"-e",
-				"process.on('SIGTERM',()=>setTimeout(()=>process.exit(0),300));setInterval(()=>{},1000)",
-				...args,
-			],
-			{ detached: true, stdio: "ignore" },
-		);
-		child.unref();
-		return child.pid;
+	// A detached group leader that takes a moment to exit on SIGTERM; with
+	// `child`, it first starts a group member that outlives it, as kubectl
+	// can outlive the forward supervisor.
+	const slow =
+		"process.on('SIGTERM',()=>setTimeout(()=>process.exit(0),300));setInterval(()=>{},1000)";
+	const start = (args, { child = false } = {}) => {
+		const script = child
+			? `require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(slow)},...process.argv.slice(1)],{stdio:'ignore'}).unref();setTimeout(()=>process.exit(0),200)`
+			: slow;
+		const leader = spawn(process.execPath, ["-e", script, ...args], {
+			detached: true,
+			stdio: "ignore",
+		});
+		leader.unref();
+		return leader.pid;
 	};
 	const alive = (pid) => {
 		try {
-			process.kill(pid, 0);
+			process.kill(-pid, 0);
 			return true;
 		} catch {
 			return false;
 		}
 	};
-	const pidFile = async (name, pid) => {
-		const file = join(directory, "state", name);
-		await mkdir(join(directory, "state"), { recursive: true });
-		await writeFile(file, String(pid));
-		return file;
-	};
+	const settle = () => new Promise((resolve) => setTimeout(resolve, 400));
 	const started = [];
-	try {
-		const own = start("native-metadata-proxy.mjs", String(forwardPort));
-		started.push(own);
-		const ownFile = await pidFile("native-metadata-worker-proxy.pid", own);
-		await new Promise((resolve) => setTimeout(resolve, 200));
-		await stopFixtureProcesses(directory, forwardPort);
-		assert.equal(alive(own), false);
-		await assert.rejects(readFile(ownFile), { code: "ENOENT" });
+	const run = async (body) => {
+		const f = await fixture();
+		const state = join(
+			f.env.PLATFORM_LOCAL_STATE_DIRECTORY,
+			"agent-infra-verify",
+		);
+		await mkdir(state, { recursive: true });
+		const pidFile = async (name, pid) => {
+			const file = join(state, name);
+			await writeFile(file, String(pid));
+			return file;
+		};
+		try {
+			await body(f, pidFile);
+		} finally {
+			for (const pid of started)
+				try {
+					process.kill(-pid, "SIGKILL");
+				} catch {
+					// Already gone.
+				}
+			started.length = 0;
+			await rm(state, { recursive: true, force: true });
+			await f.close();
+		}
+	};
+	const port = (f) => String(f.forwardPort);
 
-		// A PID file that names another process (a reused PID) is reported,
-		// and that process is left alone.
-		const other = start("unrelated-worker");
+	// Its own groups end before close() returns, including a member that
+	// outlived its leader.
+	await run(async (f, pidFile) => {
+		const proxy = start(["native-metadata-proxy.mjs", port(f)]);
+		const forward = start(
+			[
+				"native-metadata-port-forward-supervisor",
+				"port-forward",
+				`${port(f)}:80`,
+			],
+			{ child: true },
+		);
+		started.push(proxy, forward);
+		const proxyFile = await pidFile("native-metadata-worker-proxy.pid", proxy);
+		const forwardFile = await pidFile(
+			"native-metadata-worker-port-forward.pid",
+			forward,
+		);
+		await settle();
+		assert.equal(alive(forward), true, "the member outlives its leader");
+		await f.close();
+		assert.equal(alive(proxy), false);
+		assert.equal(alive(forward), false);
+		for (const file of [proxyFile, forwardFile])
+			await assert.rejects(readFile(file), { code: "ENOENT" });
+	});
+
+	// A PID file that names another group (a reused PID) is reported without
+	// its command line, and that group is left alone.
+	await run(async (f, pidFile) => {
+		const other = start(["unrelated-worker", "--token=secret-value"]);
 		started.push(other);
 		const otherFile = await pidFile(
 			"native-metadata-worker-port-forward.pid",
 			other,
 		);
-		await new Promise((resolve) => setTimeout(resolve, 200));
-		await assert.rejects(
-			stopFixtureProcesses(directory, forwardPort),
-			/不是本 fixture 启动的进程/,
+		await settle();
+		const error = await f.close().then(
+			() => assert.fail("close() accepted a foreign PID file"),
+			(caught) => caught,
 		);
+		assert.match(error.message, /不是本 fixture 启动的/);
+		assert.doesNotMatch(error.message, /secret-value|unrelated-worker/);
 		assert.equal(alive(other), true);
 		assert.equal(Number(await readFile(otherFile, "utf8")), other);
-		await rm(otherFile);
+	});
 
-		// A signal that fails is reported and the PID file kept.
-		const stuck = start("native-metadata-proxy.mjs", String(forwardPort));
+	// A signal that fails is reported and the PID file kept.
+	await run(async (f, pidFile) => {
+		const stuck = start(["native-metadata-proxy.mjs", port(f)]);
 		started.push(stuck);
 		const stuckFile = await pidFile("native-metadata-worker-proxy.pid", stuck);
-		await new Promise((resolve) => setTimeout(resolve, 200));
+		await settle();
 		const kill = (pid, signal) => {
 			if (signal === "SIGTERM")
 				throw Object.assign(new Error("not permitted"), { code: "EPERM" });
 			return process.kill(pid, signal);
 		};
-		await assert.rejects(
-			stopFixtureProcesses(directory, forwardPort, { kill }),
-			/发 SIGTERM 失败：EPERM/,
-		);
+		await assert.rejects(f.close({ kill }), /发 SIGTERM 失败：EPERM/);
 		assert.equal(alive(stuck), true);
 		assert.equal(Number(await readFile(stuckFile, "utf8")), stuck);
-	} finally {
-		for (const pid of started)
-			try {
-				process.kill(-pid, "SIGKILL");
-			} catch {
-				// Already gone.
-			}
-		await rm(directory, { recursive: true, force: true });
-	}
+	});
 });
 
 async function fixture() {
