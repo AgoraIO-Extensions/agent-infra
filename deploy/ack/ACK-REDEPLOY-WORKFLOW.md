@@ -1476,7 +1476,7 @@ attempt 1、新的完整 UUID owner 和新的 scope 摘要。候选、安装、n
 
 在原安装的 [r30 首次装配](./ISOLATED-PUBLICATION-ASSEMBLY.md)完成后，发布者通过原私有
 供给在 `ack4405-maintenance` 加入具名
-`codex-recovery-adoption.json`。该文件包含 `schemaVersion: 1`、`executorSource`（制定计划时
+`codex-recovery-adoption.json`。该文件包含 `schemaVersion: 1`、`executorSource`（首次冻结时
 受保护 main 的完整 SHA）、`candidateOperation`（资格 workflow 的 `run/attempt`）、具名
 `publicationId`、原 C1 的 `pvc.name` 和 `pvc.uid`，以及从原 Worker 策略读取的 `capacity`。
 容量对象使用 `schemaVersion: 1`、`resourceProfileRef`、`resources`，按实际策略提供
@@ -1486,7 +1486,8 @@ attempt 1、新的完整 UUID owner 和新的 scope 摘要。候选、安装、n
 
 1. 在为两份新配置 Secret 授予精确 GET 前，从受保护 main 派发
    `maintain-ack-4405.yml` 的 `plan-codex-recovery`。首次运行按原 r30、r31 缺失、
-   PVC 与候选绑定核验，`runtime-inputs` 用真实时钟生成拟采用的 schema v2 字节和容量。
+   PVC 与候选绑定核验，并要求请求的 `executorSource` 等于本次运行的 `GITHUB_SHA`。
+   `runtime-inputs` 用真实时钟生成拟采用的 schema v2 字节和容量。
    原 API 镜像用实际 model binding 计算 readiness 引用。读取目标 Kubernetes Server 版本，
    用原 Chart 本地渲染得到 API、Worker 两个新 Secret 名。准备运行先在原生步骤日志记录
    关联运行、源码、名称和摘要，再按原具名槽 UID、资源版本和完整 data 做 CAS 并回读，
@@ -1495,15 +1496,17 @@ attempt 1、新的完整 UUID owner 和新的 scope 摘要。候选、安装、n
    `codex-recovery-status` 回读，执行器按原生运行、受保护源码和日志摘要核对实际已登记的
    准备字节后才输出名称。只有日志或无法核验来源时停止。
 2. 沿原短时权限窗口，仅把 `configurationSecrets` 的两个确切名称加到原维护身份的
-   Secret GET `resourceNames`。保留原 Helm 历史读取与其他原权限。再次从冻结所绑定的
-   受保护 main 提交派发同一命令，核对原候选、准备运行和日志、容量、配置字节、UID 和有效期，
-   复用已冻结的采用字节并以目标版本重渲染名称。通过 Helm server dry-run 核对确切名称
-   及计划字节，随后 CAS
-   记录 `planned`、`validationRef` 和 r31 渲染指纹。准备阶段的本地渲染只用于派生和核对名称。
+   Secret GET `resourceNames`。保留原 Helm 历史读取与其他原权限。从当时的受保护 main
+   新开一次同名运行，沿用原请求文件和冻结准备记录。执行器核验本次 `GITHUB_SHA`，并独立核对
+   原准备 run/attempt、原执行 SHA 和原生日志的准备摘要，再核对原候选、容量、配置字节、UID
+   和有效期。复用已冻结的采用字节，以目标 Server 版本重新渲染并核对两个确切名称，通过
+   Helm server dry-run 后 CAS 记录 `planned`、`validationRef`、r31 渲染指纹和本次实际
+   `planExecutorSource`。原准备来源随计划一起保留。
 3. 私有供给维护者把计划的 `validationRef` 写入同一 `publicationId` 的原授权供给。原管理员
    从原同源入口确认该候选仍获批准后，创建 prepared 记录。所有后续操作沿用该计划。
    已有计划过期或漂移时停止并回读原操作。main 正常推进时保留原供给的
-   `executorSource` 和批准引用。采用和状态查询各自核验本次受保护 main 提交，并记录完整 SHA。
+   `executorSource` 和批准引用。采用和状态查询各自核验本次受保护 main 提交，并在回执中
+   区分首次冻结、正式计划和本次执行的完整 SHA。
 4. 在同一队列派发 `adopt-codex-recovery`。执行器从具名目标恢复计划中的验证字节，
    核对原批准引用、prepared 记录和剩余有效期。复读 r30 清单中的全部现场对象和 r31
    缺失状态，按原资源版本 CAS 标记采用尝试，并再次复读现场与 prepared。Helm 应用前核对

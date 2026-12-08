@@ -29,6 +29,7 @@ import {
 } from "../deploy/ack/isolated-maintenance.ts";
 import {
 	originalCodexRecoveryStatus,
+	readRecoveryAdoptionRequest,
 	recoverOriginalCodex,
 } from "../deploy/ack/isolated-recovery-adoption.ts";
 import {
@@ -5976,6 +5977,9 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 			},
 			pvc: { name: "c1-original", uid: "original-pvc" },
 		};
+		const requestInput = (value = request) =>
+			readRecoveryAdoptionRequest(Buffer.from(JSON.stringify(value)));
+
 		const protectedExecution = (sha, command) => {
 			const env = {
 				GITHUB_REPOSITORY: "AgoraIO-Extensions/agent-infra",
@@ -5990,8 +5994,12 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 			assertMaintenanceSource(env);
 			return env.GITHUB_SHA;
 		};
-		const planExecutorSource = protectedExecution(
+		const preparationExecutorSource = protectedExecution(
 			request.executorSource,
+			"plan-codex-recovery",
+		);
+		const planExecutorSource = protectedExecution(
+			"a".repeat(40),
 			"plan-codex-recovery",
 		);
 		const adoptionExecutorSource = protectedExecution(
@@ -6026,7 +6034,10 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 				mounted,
 			}));
 		let preparationProof;
-		const verifyPreparation = (proof) => {
+		const verifyPreparationFromRun = (
+			proof,
+			{ run = "96394", logProof = preparationProof } = {},
+		) => {
 			const originalRun = 96391;
 			const jobId = 96392;
 			const repo = {
@@ -6042,7 +6053,7 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 					path: ".github/workflows/maintain-ack-4405.yml",
 					event: "workflow_dispatch",
 					head_branch: "main",
-					head_sha: planExecutorSource,
+					head_sha: preparationExecutorSource,
 					display_title:
 						"workflow_dispatch | maintain-ack-4405 | plan-codex-recovery",
 					repository: repo,
@@ -6058,7 +6069,7 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 							name: "maintain",
 							run_id: originalRun,
 							run_attempt: 1,
-							head_sha: planExecutorSource,
+							head_sha: preparationExecutorSource,
 							status: "completed",
 							conclusion: "failure",
 							steps: [
@@ -6080,23 +6091,24 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 			return verifyRecoveryPreparationRun(
 				proof,
 				{
-					GITHUB_RUN_ID: "96394",
+					GITHUB_RUN_ID: run,
 					GITHUB_REPOSITORY_ID: "10",
 					GITHUB_REPOSITORY_OWNER_ID: "20",
 				},
 				async (request, mode) => {
 					if (request === `actions/jobs/${jobId}/logs`) {
 						assert.equal(mode, "log");
-						return `2026-12-08T02:00:00.000Z ${JSON.stringify(preparationProof)}\n`;
+						return `2026-12-08T02:00:00.000Z ${logProof ? JSON.stringify(logProof) : ""}\n`;
 					}
 					return JSON.stringify(replies[request]);
 				},
 			);
 		};
+		const verifyPreparation = (proof) => verifyPreparationFromRun(proof);
 		const adoption = {
 			operation: "adopt",
 			executorSource: adoptionExecutorSource,
-			request,
+			request: requestInput(),
 			directory: join(directory, "adopt"),
 			target: trusted,
 			imageDigest: entry.imageDigest,
@@ -6204,7 +6216,7 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 		if (outcome === "adopted-independent-intent" || followUp) {
 			const before = [...order];
 			const status = {
-				request,
+				request: requestInput(),
 				executorSource: statusExecutorSource,
 				target: trusted,
 				get,
@@ -6238,7 +6250,7 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 				recoverOriginalCodex({
 					...adoption,
 					operation: "plan",
-					executorSource: planExecutorSource,
+					executorSource: preparationExecutorSource,
 					directory: planDir,
 				}),
 				/ACK_4405_CANDIDATE_INTENT_INVALID/u,
@@ -6250,9 +6262,9 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 					recoverOriginalCodex({
 						...adoption,
 						operation: "plan",
-						executorSource: planExecutorSource,
+						executorSource: preparationExecutorSource,
 						directory: planDir,
-						request: { ...request, candidateOperation },
+						request: requestInput({ ...request, candidateOperation }),
 					});
 				for (const candidateOperation of [
 					"986/1",
@@ -6261,7 +6273,7 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 				]) {
 					const historical = await originalCodexRecoveryStatus({
 						...status,
-						request: { ...request, candidateOperation },
+						request: requestInput({ ...request, candidateOperation }),
 					});
 					assert.equal(historical.candidateStatus, "claimed");
 					assert.equal(historical.submission, "unknown");
@@ -6321,7 +6333,7 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 		const preparation = await recoverOriginalCodex({
 			...adoption,
 			operation: "plan",
-			executorSource: planExecutorSource,
+			executorSource: preparationExecutorSource,
 			directory: freezeDir,
 			helm: () => assert.fail("freeze attempted server dry-run"),
 			render: (values) => {
@@ -6330,6 +6342,11 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 			},
 		});
 		assert.equal(preparation.status, "frozen");
+		assert.equal(
+			preparation.preparationExecutorSource,
+			preparationExecutorSource,
+		);
+		assert.equal(preparation.businessVerified, false);
 		assert.equal(preparation.validationRef, undefined);
 		assert.equal(preparationProof.validation, undefined);
 		assert.equal(
@@ -6432,9 +6449,85 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 				);
 			}
 			initialSlot.data[preparationKey] = originalEncodedPreparation;
+			const rejectPlan = async (changes, expected) => {
+				await assert.rejects(
+					recoverOriginalCodex({
+						...adoption,
+						operation: "plan",
+						executorSource: planExecutorSource,
+						directory: await mkdtemp(join(directory, "rejected-plan-")),
+						claim: () => assert.fail("rejected plan reached CAS"),
+						helm: () => assert.fail("rejected plan reached Helm"),
+						...changes,
+					}),
+					expected,
+				);
+				assert.equal(
+					initialSlot.data[preparationKey],
+					originalEncodedPreparation,
+				);
+				assert.equal(initialSlot.data[recoveryAdoptionAttemptKey], undefined);
+			};
+			for (const proofOptions of [
+				{ logProof: null },
+				{
+					logProof: { ...preparationProof, executorSource: planExecutorSource },
+				},
+				{ run: preparationProof.run },
+			]) {
+				await rejectPlan(
+					{
+						verifyPreparation: (proof) =>
+							verifyPreparationFromRun(proof, proofOptions),
+					},
+					/ACK_4405_ADOPTION_PREPARATION_UNVERIFIED/u,
+				);
+			}
+			for (const changes of [
+				{
+					request: requestInput({
+						...request,
+						pvc: { ...request.pvc, uid: "replacement-pvc" },
+					}),
+				},
+				{
+					request: readRecoveryAdoptionRequest(
+						Buffer.from(JSON.stringify(request) + "\n"),
+					),
+				},
+				{ imageDigest: `sha256:${"0".repeat(64)}` },
+			]) {
+				await rejectPlan(changes, /ACK_4405_ADOPTION_PREPARATION_DRIFT/u);
+			}
+			await rejectPlan(
+				{ target: { ...trusted, namespaceUid: "replacement-namespace" } },
+				/ACK_4405_CANDIDATE_(?:BINDING|INTENT)_INVALID/u,
+			);
+			const originalUid = initialSlot.metadata.uid;
+			initialSlot.metadata.uid = "replacement-slot";
+			try {
+				await rejectPlan({}, /ACK_4405_CANDIDATE_INTENT_INVALID/u);
+			} finally {
+				initialSlot.metadata.uid = originalUid;
+			}
+			t.mock.method(Date, "now", () => frozenRecord.validUntil + 1);
+			try {
+				await rejectPlan({}, /ACK_4405_CANDIDATE_BINDING_INVALID/u);
+			} finally {
+				t.mock.restoreAll();
+			}
+			const renameSecret = (manifest) => {
+				const name = preparation.configurationSecrets.api;
+				return manifest.replaceAll(name, `${name}-drift`);
+			};
+			await rejectPlan(
+				{ render: (values) => renameSecret(adoption.render(values)) },
+				/ACK_4405_ADOPTION_PREPARATION_DRIFT/u,
+			);
+
 			const statusDir = await mkdtemp(join(directory, "frozen-status-"));
 			const statusInput = {
-				request,
+				request: requestInput(),
 				executorSource: statusExecutorSource,
 				target: trusted,
 				approvedIntent,
@@ -6496,10 +6589,32 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 				nativeHelm.run(JSON.stringify(withNewTimestamp)),
 				/Secret GET forbidden/u,
 			);
+			await rejectPlan(
+				{
+					async helm(dry, values) {
+						assert.equal(dry, true);
+						const revision = await adoption.helm(dry, values);
+						return { ...revision, manifest: renameSecret(revision.manifest) };
+					},
+				},
+				/ACK_4405_ADOPTION_PREPARATION_DRIFT/u,
+			);
+
 			const originalClock = Date.now;
 			t.mock.method(Date, "now", () => originalClock() + 2_000);
 		}
 
+		if (outcome === "adopted-old") {
+			delete frozenRecord.requestBytesSha256;
+			initialSlot.data[preparationKey] = b64(JSON.stringify(frozenRecord));
+			preparationProof = {
+				...preparationProof,
+				preparationSha256: createHash("sha256")
+					.update(initialSlot.data[preparationKey])
+					.digest("hex"),
+			};
+		}
+		const originalPreparation = initialSlot.data[preparationKey];
 		const plan = await recoverOriginalCodex({
 			...adoption,
 			operation: "plan",
@@ -6535,7 +6650,21 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 				),
 			);
 		}
+		assert.equal(plan.preparationExecutorSource, preparationExecutorSource);
 		assert.equal(plan.planExecutorSource, planExecutorSource);
+		assert.equal(plan.businessVerified, false);
+		assert.equal(initialSlot.data[preparationKey], originalPreparation);
+		const plannedRecord = JSON.parse(
+			Buffer.from(initialSlot.data[recoveryAdoptionAttemptKey], "base64"),
+		);
+		assert.equal(plannedRecord.executorSource, preparationExecutorSource);
+		assert.equal(plannedRecord.planExecutorSource, planExecutorSource);
+		assert.equal(
+			plannedRecord.preparationSha256,
+			preparationProof.preparationSha256,
+		);
+		assert.equal(plannedRecord.requestSha256, frozenRecord.requestSha256);
+		assert.equal(plannedRecord.requestBytesSha256, requestInput().bytesSha256);
 		assert.match(plan.validationRef, /^template-[a-f0-9]{64}$/u);
 		assert.deepEqual(order.splice(0), ["claim"]);
 		await assert.rejects(
@@ -6582,7 +6711,7 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 				: ["986/1"];
 			for (const candidateOperation of oldOperations) {
 				const old = await originalCodexRecoveryStatus({
-					request: { ...request, candidateOperation },
+					request: requestInput({ ...request, candidateOperation }),
 					executorSource: statusExecutorSource,
 					target: trusted,
 					observeSuccessor: () => assert.fail("old status read successor"),
@@ -6606,7 +6735,7 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 			).toString("base64");
 			await assert.rejects(
 				originalCodexRecoveryStatus({
-					request,
+					request: requestInput(),
 					executorSource: statusExecutorSource,
 					target: trusted,
 					approvedIntent,
@@ -6623,9 +6752,16 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 				initialSlot.data["receipt.json"] += "=";
 		}
 		if (database) {
+			const legacySlot = structuredClone(slot);
+			const {
+				planExecutorSource: _plan,
+				requestBytesSha256: _bytes,
+				...legacy
+			} = frozen;
+			legacySlot.data[recoveryAdoptionAttemptKey] = b64(JSON.stringify(legacy));
 			const snapshot = await f.save(join(directory, "named-slot.json"), {
-				slot,
-				request,
+				slot: legacySlot,
+				request: requestInput(),
 				executorSource: statusExecutorSource,
 				target: trusted,
 			});
@@ -6648,7 +6784,7 @@ process.stdout.write(JSON.stringify(result));
 			assert.equal(JSON.parse(recovered).validationRef, plan.validationRef);
 			assert.equal(
 				JSON.parse(recovered).planExecutorSource,
-				planExecutorSource,
+				preparationExecutorSource,
 			);
 			assert.equal(
 				JSON.parse(recovered).statusExecutorSource,
@@ -6696,6 +6832,10 @@ process.stdout.write(JSON.stringify(result));
 				const receipt = await result;
 				assert.equal(receipt.status, "active");
 				assert.equal(receipt.observedRevision, 31);
+				assert.equal(
+					receipt.preparationExecutorSource,
+					preparationExecutorSource,
+				);
 				assert.equal(receipt.planExecutorSource, planExecutorSource);
 				assert.equal(receipt.adoptionExecutorSource, adoptionExecutorSource);
 			}
@@ -6757,12 +6897,13 @@ process.stdout.write(JSON.stringify(result));
 				/ACK_4405_ADOPTION_ALREADY_ATTEMPTED/u,
 			);
 		const statusInput = {
-			request,
+			request: requestInput(),
 			executorSource: statusExecutorSource,
 			target: trusted,
 			directory,
 			approvedIntent,
 			officialCandidateDigest: async () => entry.imageDigest,
+			verifyPreparation,
 			observeSuccessor: () => ({
 				successorState: successor ? "present" : "not-found",
 				installed: successor,
@@ -6792,7 +6933,9 @@ process.stdout.write(JSON.stringify(result));
 					priorFollowUpReceipt,
 				);
 		}
+		assert.equal(status.preparationExecutorSource, preparationExecutorSource);
 		assert.equal(status.planExecutorSource, planExecutorSource);
+		assert.equal(status.businessVerified, false);
 		assert.equal(status.statusExecutorSource, statusExecutorSource);
 		if (successor)
 			assert.equal(status.adoptionExecutorSource, adoptionExecutorSource);

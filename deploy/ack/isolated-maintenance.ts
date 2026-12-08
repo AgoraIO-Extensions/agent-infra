@@ -504,7 +504,7 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 					const pulls = deployment(declared, workerName).spec.template.spec.imagePullSecrets ?? [];
 					requireValue(Array.isArray(pulls) && pulls.length <= 1, "DRAIN_PROBE_IMAGE_BINDING");
 					return { sdkImage: binding.codexImage.source, probeImage: binding.workerImage, probePullSecret: pulls[0]?.name,
-						appSource: inputs.app.source, pvc: request.pvc };
+						appSource: inputs.app.source, pvc: request.value.pvc };
 				},
 				report: facts => report.stdout(JSON.stringify(facts)),
 			});
@@ -670,9 +670,9 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 				report.stdout(JSON.stringify(result));
 			} catch (error) {
 				if (phase === "preflight") throw error;
-				report.stdout(JSON.stringify({ kind: "ack-4405-recovery-adoption", publicationId: request.publicationId,
-					candidateOperation: request.candidateOperation, status: "unconfirmed", phase,
-					planExecutorSource: request.executorSource, executorSource: env.GITHUB_SHA, businessVerified: false }));
+				report.stdout(JSON.stringify({ kind: "ack-4405-recovery-adoption", publicationId: request.value.publicationId,
+					candidateOperation: request.value.candidateOperation, status: "unconfirmed", phase,
+					preparationExecutorSource: request.value.executorSource, executorSource: env.GITHUB_SHA, businessVerified: false }));
 				throw new MaintenanceError("ACK_4405_ADOPTION_UNCONFIRMED");
 			}
 			return;
