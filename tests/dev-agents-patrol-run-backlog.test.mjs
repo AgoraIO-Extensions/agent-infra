@@ -1,5 +1,11 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import {
@@ -112,7 +118,18 @@ test("an owner whose lease expired with notices unread for two hours is taken ov
 				]),
 			);
 		run.state("own", "4666", "--session", REPLACEMENT, "--force");
-		const done = await run.round(new Date(round.getTime() + HOUR));
+		// The first transfer fails (the replacement's notice file is
+		// unreadable): the notices stay with OWNER and the next round retries.
+		const target = join(run.dir, "notices", `${REPLACEMENT}.json`);
+		mkdirSync(join(run.dir, "notices"), { recursive: true });
+		writeFileSync(target, "{");
+		const failed = await run.round(new Date(round.getTime() + HOUR));
+		assert.match(failed.errors.join("\n"), /的通知没有转出/);
+		assert.equal(peekNotices(OWNER, { dir: run.dir }).length, 5);
+		rmSync(target);
+		const done = await run.round(
+			new Date(round.getTime() + HOUR + 15 * 60_000),
+		);
 		assert.deepEqual(done.errors, []);
 		assert.ok(run.takeover()[OWNER].completedAt);
 		assert.deepEqual(peekNotices(OWNER, { dir: run.dir }), []);

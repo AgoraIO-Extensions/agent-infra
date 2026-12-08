@@ -143,7 +143,14 @@ const LOST_REASON = {
 // lost or is not a Codex thread.
 export function noticeBacklog(session, { status, dir, now }) {
 	if (!UUID.test(String(session ?? "")) || status !== "idle") return [];
-	return peekNotices(session, { dir, now })
+	let notices;
+	try {
+		notices = peekNotices(session, { dir, now });
+	} catch {
+		// An unreadable notice file holds no backlog to act on.
+		return [];
+	}
+	return notices
 		.filter((item) => hoursSince(item.at, now) > BACKLOG_HOURS)
 		.sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
 }
@@ -1979,7 +1986,6 @@ export async function patrol({
 		});
 		let takeover = null;
 		let blocked = null;
-		let previousTakeovers = {};
 		if (reconciled) {
 			try {
 				const backlogs = new Map();
@@ -2001,10 +2007,9 @@ export async function patrol({
 				for (const owner of lost)
 					if (!objectives.has(owner.session))
 						objectives.set(owner.session, await codex.objective(owner.session));
-				previousTakeovers = readTakeovers();
 				takeover = takeovers(snapshot.owners, {
 					sessionStatus: status,
-					previous: previousTakeovers,
+					previous: readTakeovers(),
 					objective: (id) => objectives.get(id),
 					claimedAt: (issue) => Date.parse(claims.get(issue)?.claimedAt ?? ""),
 					backlog,
@@ -2084,11 +2089,12 @@ export async function patrol({
 				);
 				writeJson(takeoverPath, ready);
 				writeJson(waitingPath, waiting);
-				// A takeover completed this round: the replacement now owns the
-				// Issues, so the old session's unread notices go to it (#5317).
+				// A completed takeover: the replacement now owns the Issues, so the
+				// old session's unread notices go to it (#5317). Completed requests
+				// stay a day, so a transfer that failed is retried next round; one
+				// that succeeded left nothing to move.
 				for (const [session, request] of Object.entries(takeover.requests)) {
-					if (!request.completedAt || previousTakeovers[session]?.completedAt)
-						continue;
+					if (!request.completedAt) continue;
 					const replacements = [
 						...new Set(
 							(request.issues ?? [])
