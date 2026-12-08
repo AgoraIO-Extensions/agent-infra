@@ -460,6 +460,12 @@ test("Closes reads acceptance rows only from tables GitHub renders", async () =>
   // Lines continuing a list item or a block quote lazily are not a table.
   assert.equal(await gate(`- Evidence\n| AC | Status | Evidence |\n| --- | --- | --- |\n${rows}`), false);
   assert.equal(await gate(`> Evidence\n| AC | Status | Evidence |\n| --- | --- | --- |\n${rows}`), false);
+  // Nor are lines of a raw HTML block, which a blank line ends.
+  assert.equal(await gate(`<details>\n| AC | Status | Evidence |\n| --- | --- | --- |\n${rows}\n</details>`), false);
+  assert.equal(
+    await gate(`<details>\n<summary>Evidence</summary>\n\n| AC | Status | Evidence |\n| --- | --- | --- |\n${rows}\n\n</details>`),
+    true,
+  );
 
   // Every row of a valid table is read, a line without pipes included.
   assert.equal(
@@ -500,6 +506,10 @@ test("Closes ignores AC items an Issue shows only inside code", async () => {
       "Example:",
       "",
       "    - [ ] AC-11: indented code",
+      "",
+      "<details>",
+      "- [ ] AC-13: raw HTML block",
+      "</details>",
       "",
       "- [ ] AC-2: real, with a fence in the item",
       "  ```",

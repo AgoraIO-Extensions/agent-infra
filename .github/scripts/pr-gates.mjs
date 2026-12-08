@@ -105,6 +105,24 @@ const FENCE_OPENING = /^(`{3,}|~{3,})(.*)$/;
 const LIST_MARKER = /^(?:[-+*]|\d{1,9}[.)])(?= |$)/;
 // A block quote, ATX heading or thematic break.
 const OTHER_BLOCK = /^(?:>|#{1,6}(?: |$)|([-*_])(?: *\1){2,} *$)/;
+const BLANK = /^\s*$/;
+// The CommonMark HTML block kinds: how one starts and the line that ends it.
+// The last kind cannot interrupt a paragraph.
+const HTML_BLOCKS = [
+  [/^<(?:pre|script|style|textarea)(?:[\s>]|$)/i, /<\/(?:pre|script|style|textarea)>/i],
+  [/^<!--/, /-->/],
+  [/^<\?/, /\?>/],
+  [/^<![A-Za-z]/, />/],
+  [/^<!\[CDATA\[/, /\]\]>/],
+  [/^<\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?:\s|\/?>|$)/i, BLANK],
+  [/^(?:<[A-Za-z][A-Za-z0-9-]*(?:\s+[A-Za-z_:][\w.:-]*(?:\s*=\s*(?:[^\s"'=<>`]+|'[^']*'|"[^"]*"))?)*\s*\/?>|<\/[A-Za-z][A-Za-z0-9-]*\s*>)\s*$/, BLANK],
+];
+
+function htmlBlockEnd(content, inParagraph) {
+  const kind = HTML_BLOCKS.findIndex(([start]) => start.test(content));
+  if (kind < 0 || (inParagraph && kind === HTML_BLOCKS.length - 1)) return null;
+  return HTML_BLOCKS[kind][1];
+}
 
 function expandTabs(line) {
   let expanded = "";
@@ -126,18 +144,18 @@ function tableCells(line) {
 
 // markdownBlocks() follows the CommonMark/GFM block structure of an Issue or PR
 // body far enough to return the first line of each list item and each GFM
-// table as GitHub renders them. Fenced and indented code, HTML comment blocks
-// and lazy continuation lines hold neither and end any table before them; a
-// table needs a delimiter row with as many cells as its header and keeps every
-// following line as a row until a blank line or another block. List items are
-// followed only to measure indentation from their content column; block quotes
-// are not followed into.
+// table as GitHub renders them. Fenced and indented code, HTML blocks (comments
+// included) and lazy continuation lines hold neither and end any table before
+// them; a table needs a delimiter row with as many cells as its header and
+// keeps every following line as a row until a blank line or another block.
+// List items are followed only to measure indentation from their content
+// column; block quotes are not followed into.
 function markdownBlocks(text) {
   const items = [];
   const tables = [];
   const containers = []; // content column of each open list item
   let fence = null;
-  let comment = false;
+  let html = null; // the line that ends the open HTML block
   let paragraph = null; // { header }: the line a delimiter row would make a table header, or null
   let quoted = false; // the open paragraph is in a block quote, so unquoted lines continue it lazily
   let table = null;
@@ -145,8 +163,8 @@ function markdownBlocks(text) {
     const line = expandTabs(raw);
     const content = line.trimStart();
     const indent = line.length - content.length;
-    if (comment) {
-      comment = !line.includes("-->");
+    if (html) {
+      if (html.test(line)) html = null;
       continue;
     }
     if (fence) {
@@ -167,8 +185,8 @@ function markdownBlocks(text) {
     while (open > 0 && indent < containers[open - 1]) open -= 1;
     const base = open > 0 ? containers[open - 1] : 0;
     const relative = indent - base;
-    const startsBlock = relative < 4 && (content.startsWith("<!--") || fenceOpening(content) !== null ||
-      LIST_MARKER.test(content) || OTHER_BLOCK.test(content));
+    const startsBlock = relative < 4 && (htmlBlockEnd(content, paragraph !== null) !== null ||
+      fenceOpening(content) !== null || LIST_MARKER.test(content) || OTHER_BLOCK.test(content));
     if (open < containers.length) {
       if (paragraph && !startsBlock) {
         paragraph.header = null;
@@ -183,8 +201,9 @@ function markdownBlocks(text) {
       else if (!paragraph) table = null; // indented code
       continue;
     }
-    if (content.startsWith("<!--")) {
-      comment = !content.includes("-->");
+    const end = htmlBlockEnd(content, paragraph !== null);
+    if (end) {
+      if (!end.test(content)) html = end;
       paragraph = table = null;
       quoted = false;
       continue;
