@@ -34,7 +34,7 @@ jobs:
         uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda
         with:
           version: 11.20.0
-      - name: Install Helm and test dependencies
+      - name: Install Helm, ORAS and test dependencies
         shell: bash
         run: |
           set -euo pipefail
@@ -45,9 +45,12 @@ jobs:
           fetch https://get.helm.sh/helm-v3.18.5-linux-amd64.tar.gz \
             9879bf9c471cdecbbee5ee17cf1de1849b0ffd12871ea01f17ede6861d7134f5 "$tools/helm.tgz"
           tar -xzf "$tools/helm.tgz" -C "$tools" --strip-components=1 linux-amd64/helm
+          fetch https://api.github.com/repos/oras-project/oras/releases/assets/290827355 \
+            6cdc692f929100feb08aa8de584d02f7bcc30ec7d88bc2adc2054d782db57c64 "$tools/oras.tgz"
+          tar -xzf "$tools/oras.tgz" -C "$tools" oras
           echo "$tools" >> "$GITHUB_PATH"
       - name: Verify native workload preservation and Chart package
-        run: node --test tests/hci-chart.test.mjs
+        run: node --test tests/hci-chart.test.mjs tests/hci-chart-publication.test.mjs
       - name: Publish Chart and verify immutable readback
         env:
           GHCR_TOKEN: ${{ github.token }}

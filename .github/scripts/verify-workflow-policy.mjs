@@ -528,7 +528,9 @@ function validateHciChartPublication(errors, workflow) {
       !sameObject(job?.permissions, {contents: "read", packages: "write"}) ||
       !checkout?.uses?.startsWith("actions/checkout@") ||
       !sameObject(checkout.with, {ref: "${{ github.sha }}", "fetch-depth": 0, "persist-credentials": false}) ||
-      verify?.run !== "node --test tests/hci-chart.test.mjs" ||
+      !steps[3]?.run?.includes("https://api.github.com/repos/oras-project/oras/releases/assets/290827355") ||
+      !steps[3]?.run?.includes("6cdc692f929100feb08aa8de584d02f7bcc30ec7d88bc2adc2054d782db57c64") ||
+      verify?.run !== "node --test tests/hci-chart.test.mjs tests/hci-chart-publication.test.mjs" ||
       !sameObject(publish?.env, {GHCR_TOKEN: "${{ github.token }}"}) ||
       !publish?.run?.includes('node deploy/hci/chart-package.mjs "$RUNNER_TEMP/hci-chart" --publish') ||
       !receipt?.uses?.startsWith("actions/upload-artifact@") ||

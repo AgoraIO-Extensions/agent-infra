@@ -57,7 +57,9 @@ Deployment 与实际 Pod 镜像、操作 PVC Bound，以及 Pod 容器使用的�
 实际环境配置和秘密由现有受保护渠道供给。
 
 通过受保护 main 的 **Publish HCI chart** 工作流发布 0.2.8。工作流从实际触发提交校验渲染及打包边界，
-在具名 OCI 路径发布，并按 manifest digest 回读核对包字节。回执包含实际 Git 源、Chart 版本及两个摘要。
+在具名 OCI 路径用固定 ORAS 将来源注解和 Helm 包层写进同一 manifest，再由 Helm 按 manifest digest
+回读核对包字节。回执包含实际 Git 源、Chart 版本、两个摘要和原发布运行。中断后，在相同受保护源码上
+重试可从原制品补回执，并分别记录原发布和本次恢复运行。已发布版本只读核对，来源或内容不符时拒绝。
 后续 PR 使用回执中可回读的来源绑定执行器和私有候选。Chart 发布本身不执行 HCI 部署。
 
 本地用 Helm 3.18.5 和 `node --test tests/hci-chart.test.mjs` 复现。比较基线由固定 Git

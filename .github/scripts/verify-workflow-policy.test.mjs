@@ -35,6 +35,7 @@ test("HCI Chart publication refuses unprotected sources, extra credentials and u
     (w) => { w.jobs.publish.if = "true"; },
     (w) => { w.jobs.publish.steps[0].with.ref = "latest"; },
     (w) => { w.jobs.publish.permissions["id-token"] = "write"; },
+    (w) => { w.jobs.publish.steps[3].run = w.jobs.publish.steps[3].run.replace("290827355", "1"); },
     (w) => { w.jobs.publish.steps.at(-3).run = "true"; },
     (w) => { w.jobs.publish.steps.at(-2).env.GHCR_TOKEN = "${{ secrets.RELEASE_TOKEN }}"; },
     (w) => { w.jobs.publish.steps.at(-1).with.path = "${{ runner.temp }}"; },
