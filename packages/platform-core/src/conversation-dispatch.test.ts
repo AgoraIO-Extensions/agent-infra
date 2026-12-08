@@ -4834,6 +4834,73 @@ describe("Conversation Worker dispatch", () => {
 	});
 });
 
+it.each(["conflict", "refusal"] as const)(
+	"retains the fixed archive round after a permanent event %s",
+	async (failure) => {
+		const original = claim({
+			hostSessionRef: "host-1",
+			executionStatus: "completed",
+			archiveRecovery: { intentId: "explicit-intent" },
+			sandbox: {
+				schemaVersion: 1,
+				agentId: "agent-1",
+				sessionId: "conversation-1",
+				sandboxId: "00000000-0000-0000-0000-000000002862",
+				principal: { kind: "user", id: "actor-1" },
+				channelId: "web",
+				generation: 1,
+				resourceName: "sandbox-00000000-0000-0000-0000-000000002862",
+				workspaceScope: "00000000-0000-0000-0000-000000002862",
+			},
+		});
+		let expired = false;
+		const store = Object.assign(new MemoryDispatchStore(original), {
+			async archiveOriginalTurn() {
+				return {
+					status: expired ? ("unavailable" as const) : ("pending" as const),
+					remainingMs: expired ? 0 : 10_000,
+					terminalSourceVerified: true,
+				};
+			},
+		});
+		const finish = vi.spyOn(store, "finish");
+		const runtimeHost: ConversationRuntimeHostPortV1 =
+			new FakeConversationRuntimeHostV1();
+		runtimeHost.events = async function* (_request, _signal, hooks) {
+			hooks?.archiveTarget?.({
+				podUid: "pod",
+				pvcUid: null,
+				resourceFence: 1,
+				sourceResourceFence: 1,
+			});
+			if (failure === "refusal")
+				throw new ConversationRuntimeHostError("RUNTIME_DRIVER_INVALID", false);
+			yield {
+				...runtimeEvent(1),
+				type: "completed",
+				payload: { status: "cancelled" },
+			};
+		};
+		const h = setup({
+			store,
+			runtimeHost,
+			authorization: authorization({ controlOnly: true }),
+		});
+		await expect(dispatch(h.useCase)).resolves.toMatchObject({
+			outcome: "retry",
+			retryScheduled: true,
+		});
+		expect(store.outboxStatus).toBe("retry_scheduled");
+		expect(finish).not.toHaveBeenCalled();
+		expired = true;
+		await expect(dispatch(h.useCase)).resolves.toMatchObject({
+			outcome: "rejected",
+		});
+		expect(finish).not.toHaveBeenCalled();
+		expect(store.current.executionStatus).toBe("completed");
+	},
+);
+
 describe("terminal Runtime delivery recovery", () => {
 	it.each([
 		"terminal-commit",

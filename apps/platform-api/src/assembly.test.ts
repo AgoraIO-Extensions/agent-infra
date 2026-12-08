@@ -8,9 +8,16 @@ import {
 } from "@agent-infra/contracts/connection-consumer-profile";
 import type { NativeCapabilityInvocationRequestV1 } from "@agent-infra/contracts/pilot";
 import { runtimeOAuthConfigurationRevisionV1 } from "@agent-infra/contracts/runtime/oauth-installation-node";
+import {
+	createDirectoryClient,
+	createSnapshot,
+	toDirectorySnapshotV2,
+} from "@agent-infra/enterprise-directory";
+import { directoryEmployeeKey } from "@agent-infra/identity";
 import * as telemetryModule from "@agent-infra/observability";
 import {
 	PostgresAgentManagementQueryV1,
+	PostgresConversationExecutionTransactionV1,
 	PostgresConversationQueryV1,
 	PostgresTaskAuthorizationStoreV1,
 } from "@agent-infra/platform-store";
@@ -18,16 +25,19 @@ import {
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createPlatformApp } from "./app.js";
 import { assemblePlatformApi } from "./assembly.js";
+import { createBrowserSessionAdapter } from "./browser-session.js";
 import {
 	deploymentDiagnosticV1,
 	platformApiStartupFailureMessageV1,
 } from "./deployment-diagnostic.js";
+import { createDirectoryOrganizationAuthorityResolverV1 } from "./directory-authority.js";
 import {
 	createPlatformApiShutdown,
 	loadPlatformApiAssembly,
 	startPlatformApi,
 	startPlatformApiFromDeployment,
 } from "./index.js";
+import { createOidcEmployeeDirectory } from "./oidc-employee-directory.js";
 import { createRuntimeNativeMetadataRequestRegistryV1 } from "./runtime-native-metadata-current.js";
 
 const servers: { close(callback?: (error?: Error) => void): void }[] = [];
@@ -420,6 +430,255 @@ describe("Platform API production assembly", () => {
 			}),
 		).toThrow("PLATFORM_NATIVE_CAPABILITY_METADATA_DUPLICATE");
 	});
+
+	it.each([
+		["revoked", 404],
+		["unavailable", 503],
+	] as const)(
+		"withholds a same-key archive receipt when the production boundary query waits and the directory becomes %s",
+		async (failure, status) => {
+			const identity = {
+				schemaVersion: 1 as const,
+				userId: "user-1",
+				displayName: "Ada",
+				accountStatus: "active" as const,
+				organizationIds: ["org-1"],
+				roles: ["employee" as const],
+				authorizationRevision: "browser-snapshot",
+			};
+			const waiting = Promise.withResolvers<void>();
+			const finishQuery = Promise.withResolvers<void>();
+			const olderEmployee = Promise.withResolvers<void>();
+			const olderOrganization = Promise.withResolvers<void>();
+			const releaseOlder = Promise.withResolvers<void>();
+			const unused = async (): Promise<never> => {
+				throw new Error("unused fixture adapter");
+			};
+			const oldRequests: Promise<unknown>[] = [];
+			const publishedAt = Date.now() - 1000;
+			const email = "ada@example.test";
+			const publication = (departmentId: number) =>
+				createSnapshot({
+					source: "controlled-directory",
+					startedAt: publishedAt,
+					completedAt: publishedAt,
+					rootDepartmentId: 1,
+					departments: [
+						{ id: 1, name: "Root", parentId: 0 },
+						{ id: 2, name: "Original organization", parentId: 1 },
+						{ id: 3, name: "Other organization", parentId: 1 },
+					],
+					members: [
+						{
+							userId: "employee-1",
+							email,
+							active: true,
+							departmentIds: [departmentId],
+						},
+					],
+				});
+			let directoryPublication = publication(2);
+			let holdOldRequests = false;
+			let changed = false;
+			const snapshotFetch = (started: PromiseWithResolvers<void>) =>
+				vi.fn<typeof fetch>(async (_url, init) => {
+					const snapshot = directoryPublication;
+					if (holdOldRequests) {
+						started.resolve();
+						await releaseOlder.promise;
+					} else if (changed) {
+						expect(init?.cache).toBe("no-store");
+						if (failure === "unavailable")
+							return new Response(null, { status: 503 });
+					}
+					return Response.json(toDirectorySnapshotV2(snapshot));
+				});
+			const employeeFetch = snapshotFetch(olderEmployee);
+			const organizationFetch = snapshotFetch(olderOrganization);
+			const snapshotConfig = {
+				endpoint: "https://directory.example.test/internal/directory/snapshot",
+				token: "t".repeat(32),
+				organizationIdForDepartment: (department: { id: number }) =>
+					department.id === 2 ? "org-1" : "other-organization",
+			};
+			const snapshots = createDirectoryClient({
+				...snapshotConfig,
+				fetch: employeeFetch,
+			});
+			const oidc = {
+				issuer: "https://idp.example.test",
+				clientId: "client",
+				clientSecret: "secret",
+				allowEmailLink: false,
+			};
+			const oidcStore = {
+				findByUserId: async () => ({
+					issuer: oidc.issuer,
+					subject: "oidc-employee",
+					employeeId: directoryEmployeeKey(
+						directoryPublication.source,
+						"employee-1",
+					),
+					userId: identity.userId,
+					email,
+				}),
+				findBySubject: unused,
+				bind: unused,
+			};
+			const directory = createOidcEmployeeDirectory(oidc, oidcStore, snapshots);
+			const freshDirectory = createOidcEmployeeDirectory(oidc, oidcStore, {
+				loadCurrent: snapshots.loadFresh,
+			});
+			const organizationConfig = {
+				...snapshotConfig,
+				fetch: organizationFetch,
+			};
+			const freshOrganizations = createDirectoryOrganizationAuthorityResolverV1(
+				organizationConfig,
+				true,
+			);
+			const { identityAdapter } = createBrowserSessionAdapter({
+				publicOrigin: "https://platform.example.test",
+				directory,
+				sessions: {
+					create: unused,
+					find: unused,
+					renew: unused,
+					revoke: unused,
+					revokeUid: unused,
+				},
+				isPlatformDisabled: async () => false,
+				organizationIds: unused,
+				organizationAuthority:
+					createDirectoryOrganizationAuthorityResolverV1(organizationConfig),
+				freshTaskAuthority: {
+					currentByUserId: freshDirectory.currentByUserId,
+					organizationAuthority: freshOrganizations,
+				},
+			});
+			const account = await directory.currentByUserId(identity.userId);
+			if (!account || !identityAdapter.resolveFreshUser)
+				throw new Error("Missing test directory");
+			const resolveUser = vi.fn(identityAdapter.resolveUser);
+			const resolveFreshUser = vi.fn(identityAdapter.resolveFreshUser);
+
+			vi.spyOn(
+				PostgresConversationQueryV1.prototype,
+				"getAuthorizationTarget",
+			).mockResolvedValue({ agentId: "agent-1" });
+			vi.spyOn(
+				PostgresAgentManagementQueryV1.prototype,
+				"getAgent",
+			).mockResolvedValue({ agentId: "agent-1" } as Awaited<
+				ReturnType<PostgresAgentManagementQueryV1["getAgent"]>
+			>);
+			let boundaryReads = 0;
+			const boundary = vi
+				.spyOn(
+					PostgresTaskAuthorizationStoreV1.prototype,
+					"captureUserBoundary",
+				)
+				.mockImplementation(async (input) => {
+					if (++boundaryReads === 2) {
+						waiting.resolve();
+						await finishQuery.promise;
+					}
+					return {
+						schemaVersion: 1,
+						principal: { kind: "user", id: input.user.userId },
+						agentId: input.agentId,
+						channelId: input.channelId,
+						identityRevision: input.user.authorizationRevision,
+						agentAuthorizationRevision: "agent-scope",
+						accessSources: [{ kind: "organization", organizationId: "org-1" }],
+					};
+				});
+			const reveal = vi.fn(() => ({
+				outcome: "coalesced" as const,
+				recoveryRef: "private-intent",
+			}));
+			vi.spyOn(
+				PostgresConversationExecutionTransactionV1.prototype,
+				"requestArchiveRecovery",
+			).mockImplementation(async (_request, finalRead) =>
+				(await finalRead()) ? reveal() : { outcome: "denied" },
+			);
+			const assembly = assemblePlatformApi({
+				taskAdmissionPolicy: {
+					maximumWaitingTasksPerAgent: 2,
+					waitingTimeoutMs: 60_000,
+				},
+				databaseUrl: "postgres://invalid:invalid@127.0.0.1:1/invalid",
+				identity: {
+					resolve: async () => identity,
+					resolveUser,
+					resolveFreshUser,
+					hydrateUsers: async () => [],
+				},
+				admissions: {
+					authorizationAdmission: { authorize: unused },
+					imageAdmission: { admitImage: unused },
+					modelAdmission: { admitModels: unused },
+					secretAdmission: { admitSecrets: unused },
+					channelAdmission: { admitChannels: unused },
+				},
+				allocateApplicationIds: unused,
+				prepareApplicationSecrets: unused,
+				prepareConfigurationSecrets: unused,
+				presentAgent: unused,
+			});
+			try {
+				const app = createPlatformApp(assembly.dependencies);
+				const pending = app.request(
+					"/api/v2/conversations/conversation-1/executions/execution-1/archive-recovery",
+					{
+						method: "POST",
+						headers: {
+							"content-type": "application/json",
+							"Idempotency-Key": "archive-key-01",
+						},
+						body: JSON.stringify({
+							schemaVersion: 1,
+							kind: "original-turn-archive",
+							failureRef: "original-failure",
+							failureRevision: 1,
+						}),
+					},
+				);
+				await waiting.promise;
+				const readsBeforeRelease = resolveUser.mock.calls.length;
+				holdOldRequests = true;
+				oldRequests.push(
+					freshDirectory.currentByUserId(identity.userId),
+					freshOrganizations(account),
+				);
+				await Promise.all([olderEmployee.promise, olderOrganization.promise]);
+				directoryPublication = publication(3);
+				changed = true;
+				holdOldRequests = false;
+				finishQuery.resolve();
+				await expect
+					.poll(() => employeeFetch.mock.calls.length)
+					.toBeGreaterThan(4);
+				if (failure === "revoked")
+					await expect
+						.poll(() => organizationFetch.mock.calls.length)
+						.toBeGreaterThan(3);
+				const response = await pending;
+				expect(response.status).toBe(status);
+				expect(await response.text()).not.toContain("private");
+				expect(boundary).toHaveBeenCalledTimes(2);
+				expect(resolveUser).toHaveBeenCalledTimes(readsBeforeRelease);
+				expect(resolveFreshUser).toHaveBeenCalledOnce();
+				expect(reveal).not.toHaveBeenCalled();
+			} finally {
+				finishQuery.resolve();
+				releaseOlder.resolve();
+				await Promise.allSettled(oldRequests);
+				await assembly.close();
+			}
+		},
+	);
 
 	it("passes a deployment-owned custom Agent gateway into PlatformAppDependencies", async () => {
 		const identity = {

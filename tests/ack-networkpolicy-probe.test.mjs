@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cp, mkdtemp, readdir, readFile, writeFile } from "node:fs/promises";
+import {
+	cp,
+	mkdtemp,
+	readdir,
+	readFile,
+	rm,
+	writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -29,6 +36,7 @@ import {
 	networkPolicySpecV1,
 	networkPolicyTemplateDigestsV1,
 } from "../packages/platform-core/src/workload-network-policy.ts";
+import { renderAckChart } from "./support/ack-chart.ts";
 import {
 	networkPolicyDeploymentConfig,
 	platformSessionAdmission,
@@ -48,19 +56,20 @@ import {
 // ECI node, and produces evidence the production gate accepts. Synthetic cluster only.
 const image = `registry.example.test/probe/node@sha256:${"a".repeat(64)}`;
 const namespace = "agent-infra";
-async function harness(options = {}) {
+async function harness(options = {}, targetNamespace = namespace) {
 	const directory = await mkdtemp(join(tmpdir(), "np-probe-test-"));
 	const config = networkPolicyDeploymentConfig();
 	const { bootstrapInputsFile, renderedManifest: defaultManifest } =
 		await workerConfigurationInputs(
 			directory,
 			workerConfigurationSource(config),
+			{ namespace: targetNamespace },
 		);
 	const renderedManifest = options.plan?.renderedManifest ?? defaultManifest;
 	const derived = await deriveNetworkPolicyDeploymentConfigV1({
 		bootstrapInputsFile,
 		renderedManifest,
-		namespace,
+		namespace: targetNamespace,
 	});
 	const world = cluster(options);
 	world.state.workers = options.plan?.workers ?? [];
@@ -69,7 +78,7 @@ async function harness(options = {}) {
 	world.state.workerSecret = {
 		metadata: {
 			name: "np-gate-worker-config",
-			namespace,
+			namespace: targetNamespace,
 			resourceVersion: "51",
 			creationTimestamp: "2020-01-01T00:00:00Z",
 		},
@@ -82,7 +91,7 @@ async function harness(options = {}) {
 	};
 	const plan = probePlanV1({
 		runId: "abc123",
-		namespace,
+		namespace: targetNamespace,
 		config: derived.config,
 		workerConfigurationSha256: derived.workerConfigurationSha256,
 		renderedManifest,
@@ -115,7 +124,7 @@ async function harness(options = {}) {
 			step,
 			kubectl: world.kubectl,
 			exec: world.exec,
-			namespace,
+			namespace: targetNamespace,
 			sleep: async () => {},
 			now: clock,
 			intervalMs: 1,
@@ -158,7 +167,7 @@ async function harness(options = {}) {
 			assembleEvidenceV1({
 				dir,
 				kubectl: world.kubectl,
-				namespace,
+				namespace: targetNamespace,
 				inputs: { ...derived, renderedManifest },
 				clusterId: "c0ffee0000",
 				...extra,
@@ -749,7 +758,7 @@ process.stdout.write(JSON.stringify(object ?? { items: process.argv.includes("no
 	assert.equal(JSON.parse(unpinned.stderr).code, "PROBE_IMAGE_NOT_PINNED");
 });
 
-test("CLI measures an ACS atomic recovery candidate after its Workers have drained", async () => {
+async function atomicProbeCliFixture(t, namespace, databaseOnly = false) {
 	const placement = { architecture: "amd64", legacyUnplaced: "reject" };
 	const target = renderedEnforcementManifest(namespace, placement);
 	const targetDocs = parseAllDocuments(target).map((doc) => doc.toJS());
@@ -761,13 +770,17 @@ test("CLI measures an ACS atomic recovery candidate after its Workers have drain
 		"acs",
 	);
 	// Reuse the synthetic probe Pods and actual four-step recordings for both backends.
-	const h = await harness({
-		plan: {
-			renderedManifest: target,
-			workers: [targetDocs[0]],
-			liveAdmission: ["eci", "acs"],
+	const h = await harness(
+		{
+			plan: {
+				renderedManifest: target,
+				workers: [targetDocs[0]],
+				liveAdmission: ["eci", "acs"],
+			},
 		},
-	});
+		namespace,
+	);
+	t.after(() => rm(h.directory, { recursive: true, force: true }));
 	for (const entry of h.plan.run.nodes) await h.runNode(entry.index);
 	h.world.state.calls.length = 0;
 	h.assemble();
@@ -784,7 +797,7 @@ test("CLI measures an ACS atomic recovery candidate after its Workers have drain
 		const policy = doc.kind === "ValidatingAdmissionPolicy";
 		if (policy) {
 			doc.metadata.generation = 1;
-			doc.status = { observedGeneration: 1 };
+			doc.status = { observedGeneration: databaseOnly ? 0 : 1 };
 		}
 		const key = [
 			"get",
@@ -812,11 +825,21 @@ process.stdout.write(raw);
 	const { bootstrapInputsFile } = await workerConfigurationInputs(
 		h.directory,
 		workerConfigurationSource(h.config),
+		{ namespace },
 	);
 	const rendered = join(h.directory, "target.yaml");
 	const recovery = join(h.directory, "atomic.yaml");
 	await writeFile(rendered, target);
-	await writeFile(recovery, peer);
+	if (databaseOnly) {
+		const bootstrap = renderAckChart(
+			{ bootstrap: { databaseOnly: true }, postgres: { enabled: true } },
+			namespace,
+		);
+		assert.equal(bootstrap.status, 0, bootstrap.stderr);
+		await writeFile(recovery, bootstrap.stdout);
+	} else {
+		await writeFile(recovery, peer);
+	}
 	const dir = join(h.directory, "paired");
 	const run = (command, path = dir, extra = {}) =>
 		spawnSync(
@@ -833,6 +856,10 @@ process.stdout.write(raw);
 				encoding: "utf8",
 				env: {
 					...process.env,
+					AGENT_INFRA_RELEASE_FILE: "",
+					AGENT_INFRA_SOURCE_WORKTREE: "",
+					AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE: "",
+					AGENT_INFRA_NETWORKPOLICY_RELEASE_REVISIONS: "",
 					ACK_NAMESPACE: namespace,
 					ACK_RENDERED_MANIFEST_FILE: rendered,
 					ACK_ATOMIC_PEER_MANIFEST_FILE: recovery,
@@ -854,6 +881,12 @@ process.stdout.write(raw);
 		]),
 	);
 	await cp(join(h.dir, "results"), join(dir, "results"), { recursive: true });
+	return { run, dir, directory: h.directory, recovery, target, placement };
+}
+
+test("CLI measures an ACS atomic recovery candidate after its Workers have drained", async (t) => {
+	const { run, dir, directory, recovery, target, placement } =
+		await atomicProbeCliFixture(t, "ack-probe-fixture");
 	const assembled = run("assemble");
 	assert.equal(assembled.status, 0, assembled.stderr);
 	const evidence = JSON.parse(
@@ -883,9 +916,34 @@ process.stdout.write(raw);
 		renderedEnforcementManifest("wrong-namespace", placement),
 	);
 	assert.equal(
-		JSON.parse(run("render", join(h.directory, "invalid")).stderr).code,
+		JSON.parse(run("render", join(directory, "invalid")).stderr).code,
 		"RENDERED_MANIFEST_INVALID",
 	);
+});
+
+test("production CLI requires Worker source even without a distinct recovery image", async (t) => {
+	for (const [name, databaseOnly] of [
+		["same Worker image", false],
+		["database-only peer", true],
+	]) {
+		await t.test(name, async (subtest) => {
+			const { run, dir } = await atomicProbeCliFixture(
+				subtest,
+				namespace,
+				databaseOnly,
+			);
+			const refused = run("assemble");
+			assert.equal(refused.status, 2, refused.stdout || refused.stderr);
+			assert.deepEqual(JSON.parse(refused.stderr), {
+				status: "failed",
+				scope: "networkpolicy-probe",
+				code: "DEPLOY_EXECUTOR_SOURCE_INVALID",
+			});
+			await assert.rejects(readFile(join(dir, "evidence.json")), {
+				code: "ENOENT",
+			});
+		});
+	}
 });
 
 // The client runs inside a source Pod. Once the TCP handshake has completed the

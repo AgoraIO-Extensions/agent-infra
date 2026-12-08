@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import type { BrowserSiteEvidence } from "./preview-browser-acceptance-evidence.ts";
+import { previewRecoveryTarget } from "./preview-recovery-input.ts";
 import { matchesInstalledPreviewSlot, previewNamespace, previewSlot, type PreviewSlot } from "./preview-slot.ts";
 import { previewRun, previewSource } from "./preview-status.ts";
 
@@ -120,6 +121,11 @@ export function updateSlot(phase: string, namespace: string, release: string, en
 		if (!matchesInstalledPreviewSlot(field("slot") || undefined, selected) ||
 			((selected !== "p1" || field("namespaceUid")) && field("namespaceUid") !== expectedUid)) throw new Error();
 		const state = field("state");
+		if (phase === "changing" && inputs?.recovery_target) {
+			const recovery = previewRecoveryTarget(inputs);
+			if (!recovery || recovery.namespaceUid !== expectedUid || recovery.markerUid !== uid ||
+				recovery.resourceVersion !== version || state !== "changing" || field("freshDestroy") !== "false") throw new Error();
+		}
 		if (expectedVersion !== undefined) {
 			if (!["helm-start", "reconcile", "record-destroy"].includes(phase) || state !== "changing" || version !== expectedVersion ||
 				field("runId") !== writer.runId || field("attempt") !== writer.attempt) throw new Error();

@@ -462,8 +462,103 @@ export function createProductionConversationRuntimeResolverV2(options: {
 				: key,
 		};
 	};
+	async function archiveOwnerEnvironmentNames(
+		allocation: SessionSandboxAllocationV1,
+		deployment: AgentWorkloadDesiredV1,
+		original?: {
+			readonly agentId: string;
+			readonly revision: number;
+			readonly secrets: readonly {
+				readonly name: string;
+				readonly secretId: string;
+				readonly version: number;
+				readonly isSet: boolean;
+			}[];
+		},
+	) {
+		const custom = allocation.runtime?.custom;
+		if (!custom) return undefined;
+		const metadata =
+			original?.agentId === deployment.agentId &&
+			original.revision === deployment.configRevision
+				? original.secrets
+				: await workload.sessionOwnerSecrets?.archiveConfigurationSecrets?.({
+						agentId: deployment.agentId,
+						configurationRevision: deployment.configRevision,
+					});
+		if (!metadata) throw new WorkloadKubernetesError("policy");
+		const names = custom.secretRefs.map((ref) => {
+			const matches = metadata.filter(
+				(secret) =>
+					secret.isSet === true &&
+					secret.secretId === ref.secretId &&
+					secret.version === ref.secretVersion,
+			);
+			const name = matches[0]?.name;
+			if (
+				matches.length !== 1 ||
+				!name ||
+				!ownerSecretNamePattern.test(name) ||
+				name.startsWith("AGENT_INFRA_") ||
+				sessionPlatformSecretKeys.has(name)
+			)
+				throw new WorkloadKubernetesError("policy");
+			return name;
+		});
+		if (new Set(names).size !== names.length)
+			throw new WorkloadKubernetesError("policy");
+		return names.toSorted();
+	}
+
+	async function probeArchiveTarget(
+		input: Parameters<ConversationRuntimeOptionsV2["resolveRuntimeHost"]>[0],
+		deployment: ReturnType<typeof validateAgentWorkloadDesiredV1>,
+		identity: {
+			sandboxId: string;
+			resourceFence: number;
+			sourceResourceFence: number;
+		},
+		resources: readonly SessionSandboxResourceIdentityV1[],
+		target: { baseUrl: string; serviceToken: string },
+	) {
+		const pods = resources.filter((resource) => resource.kind === "Pod");
+		const pod = pods[0];
+		if (pods.length !== 1 || !pod?.uid)
+			throw new Error("Missing verified archive Pod");
+		if (input.skipControlReadiness !== true) {
+			const probe = await workload.probeRuntime({
+				agentId: input.agentId,
+				workloadRevision: deployment.workloadRevision,
+				fence: identity.sourceResourceFence,
+				imageDigest: deployment.imageDigest,
+				baseUrl: target.baseUrl,
+				manifest: deployment.runtimeManifest,
+				archiveSession: {
+					sandboxId: identity.sandboxId,
+					serviceToken: target.serviceToken,
+				},
+				signal: input.signal,
+			});
+			input.signal.throwIfAborted();
+			if (probe.core !== "passed")
+				throw new Error("Original Session failed signed readiness");
+		}
+		return {
+			podUid: pod.uid,
+			pvcUid:
+				resources.find((resource) => resource.kind === "PersistentVolumeClaim")
+					?.uid ?? null,
+			resourceFence: identity.resourceFence,
+			sourceResourceFence: identity.sourceResourceFence,
+		};
+	}
 	return async (input) => {
 		try {
+			if (
+				input.archiveRecovery &&
+				(input.purpose !== "control" || !input.conversationId)
+			)
+				throw new Error("Original Session control route is required");
 			const state = input.workload;
 			const ordinarySession =
 				input.purpose === "business" &&
@@ -554,18 +649,79 @@ export function createProductionConversationRuntimeResolverV2(options: {
 					)
 				)
 					throw new Error();
+				let observedResources = controlSource.observation?.resources;
+				if (input.archiveRecovery) {
+					if (
+						!input.principal ||
+						!isDeepStrictEqual(
+							input.principal,
+							controlSource.sandbox.principal,
+						) ||
+						!observedResources
+					)
+						throw new Error("Original Session control identity is unavailable");
+					const allocation = await allocationFor(
+						controlSource.sandbox,
+						controlSource.policy,
+						sourceDeployment,
+						controlSource.modelProjection,
+						"running",
+						controlSource.sandbox.generation,
+						controlSource.resourceFence,
+						false,
+						observedResources.find((resource) => resource.kind === "Secret"),
+						{
+							archiveReadOnly: true,
+							maintenanceBinding:
+								(await workload.readMaintenanceBinding?.(
+									controlSource.sandbox,
+								)) ?? null,
+						},
+						observedResources.find((resource) => resource.kind === "Sandbox"),
+					);
+					const observed = await sandboxAdapter.observe(
+						allocation,
+						observedResources,
+						"archive-original",
+						async (proof) =>
+							isDeepStrictEqual(
+								proof,
+								controlSource.observation?.workspaceCheckpointRestore,
+							),
+						await archiveOwnerEnvironmentNames(allocation, sourceDeployment),
+					);
+					input.signal.throwIfAborted();
+					if (observed.status !== "ready")
+						throw new Error("Original Session resources are unavailable");
+					observedResources = observed.resources;
+				}
+				const target = sessionTransport(
+					service.name,
+					service.namespace,
+					sourceDeployment.service.port,
+					controlSource.sandbox.sandboxId,
+					!!controlSource.policy.podController &&
+						!usesPaseoSdkRuntime(controlSource.modelProjection),
+					observedResources?.find((r) => r.kind === "Pod")?.uid,
+					input.registeredRuntime?.sessionPodUid,
+				);
 				return {
-					...sessionTransport(
-						service.name,
-						service.namespace,
-						sourceDeployment.service.port,
-						controlSource.sandbox.sandboxId,
-						!!controlSource.policy.podController &&
-							!usesPaseoSdkRuntime(controlSource.modelProjection),
-						controlSource.observation?.resources.find((r) => r.kind === "Pod")
-							?.uid,
-						input.registeredRuntime?.sessionPodUid,
-					),
+					...target,
+					...(input.archiveRecovery && observedResources
+						? {
+								archiveTarget: await probeArchiveTarget(
+									input,
+									sourceDeployment,
+									{
+										sandboxId: controlSource.sandbox.sandboxId,
+										resourceFence: input.sandboxResource.resourceFence,
+										sourceResourceFence: controlSource.resourceFence,
+									},
+									observedResources,
+									target,
+								),
+							}
+						: {}),
 					workerId: signing.workerId,
 					...(sdkBrowserTemplate(
 						sourceDeployment,
@@ -664,23 +820,25 @@ export function createProductionConversationRuntimeResolverV2(options: {
 			].includes(input.command)
 				? input.registeredRuntime?.hostPodUid
 				: undefined;
-			const health = await (input.purpose === "control"
-				? input.skipControlReadiness === true
-					? runtime.observeVerifiedControlRoute(state)
-					: runtime.observeVerifiedControl(state)
-				: isDrainPath
-					? runtime.observeForDrain(
-							state,
-							sessionBrowserBinding,
-							expectedHostPod,
-						)
-					: sessionBrowserBinding
-						? runtime.observeSession(
+			const health = await (input.archiveRecovery
+				? runtime.observeVerifiedArchiveRoute(state)
+				: input.purpose === "control"
+					? input.skipControlReadiness === true
+						? runtime.observeVerifiedControlRoute(state)
+						: runtime.observeVerifiedControl(state)
+					: isDrainPath
+						? runtime.observeForDrain(
 								state,
 								sessionBrowserBinding,
 								expectedHostPod,
 							)
-						: runtime.observe(state));
+						: sessionBrowserBinding
+							? runtime.observeSession(
+									state,
+									sessionBrowserBinding,
+									expectedHostPod,
+								)
+							: runtime.observe(state));
 			if (health !== "healthy") throw new Error();
 			if (input.purpose === "business" && input.command === "turn.submit") {
 				const capacity = state.verified?.executionCapacity;
@@ -780,9 +938,11 @@ export function createProductionConversationRuntimeResolverV2(options: {
 					liveService.spec.externalName
 				)
 					throw new Error();
+				let observedResources = sandboxResource.observation?.resources;
 				const requireSandboxObservation =
 					input.purpose === "control" &&
-					input.requireSandboxObservation === true;
+					(input.requireSandboxObservation === true ||
+						input.archiveRecovery === true);
 				const maintenanceBinding =
 					input.purpose === "business" || requireSandboxObservation
 						? ((await workload.readMaintenanceBinding?.(
@@ -819,10 +979,11 @@ export function createProductionConversationRuntimeResolverV2(options: {
 					const sessionVersion = requireSandboxObservation
 						? state.verified
 						: state.candidate;
+					const sessionDeployment = verifiedSessionDeploymentV1(sessionVersion);
 					let observedAllocation = await allocationFor(
 						sandboxResource.sandbox,
 						sandboxResource.policy,
-						verifiedSessionDeploymentV1(sessionVersion),
+						sessionDeployment,
 						sessionVersion?.modelProjection,
 						"running",
 						sandboxResource.sandbox.generation,
@@ -830,7 +991,12 @@ export function createProductionConversationRuntimeResolverV2(options: {
 						true,
 						// The recorded Session Secret is re-checked by identity (#3938).
 						resources?.find((resource) => resource.kind === "Secret"),
-						{ maintenanceBinding },
+						{
+							maintenanceBinding,
+							...(input.archiveRecovery
+								? { archiveReadOnly: true as const }
+								: {}),
+						},
 						resources?.find((resource) => resource.kind === "Sandbox"),
 					);
 					if (sandboxResource.executorInstance) {
@@ -866,15 +1032,27 @@ export function createProductionConversationRuntimeResolverV2(options: {
 					const observed = await sandboxAdapter.observe(
 						observedAllocation,
 						resources,
-						input.recoverPreRegistrationPod ? "recover-original" : "business",
+						input.archiveRecovery
+							? "archive-original"
+							: input.recoverPreRegistrationPod
+								? "recover-original"
+								: "business",
 						async (proof) =>
 							isDeepStrictEqual(
 								proof,
 								sandboxResource.observation?.workspaceCheckpointRestore,
 							),
+						input.archiveRecovery
+							? await archiveOwnerEnvironmentNames(
+									observedAllocation,
+									sessionDeployment,
+									sessionVersion?.configuration,
+								)
+							: undefined,
 					);
 					input.signal.throwIfAborted();
 					if (observed.status !== "ready") throw new Error();
+					if (input.archiveRecovery) observedResources = observed.resources;
 				}
 				const target = sessionTransport(
 					service.name,
@@ -887,8 +1065,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 								? state.verified?.modelProjection
 								: state.candidate.modelProjection,
 						),
-					sandboxResource.observation?.resources.find((r) => r.kind === "Pod")
-						?.uid,
+					observedResources?.find((r) => r.kind === "Pod")?.uid,
 					input.registeredRuntime?.sessionPodUid,
 				);
 				if (
@@ -948,6 +1125,21 @@ export function createProductionConversationRuntimeResolverV2(options: {
 				}
 				return {
 					...target,
+					...(input.archiveRecovery && observedResources
+						? {
+								archiveTarget: await probeArchiveTarget(
+									input,
+									deployment,
+									{
+										sandboxId: sandboxResource.sandbox.sandboxId,
+										resourceFence: sandboxResource.resourceFence,
+										sourceResourceFence: sandboxResource.resourceFence,
+									},
+									observedResources,
+									target,
+								),
+							}
+						: {}),
 					...(sessionBrowser ? { sessionBrowserFacts: true as const } : {}),
 					workerId: signing.workerId,
 					connectionConsumer,
@@ -1320,7 +1512,7 @@ export function createSessionSandboxResourceInputResolverV1(
 				`${workloadResourceNameV1(binding.agentId)}-data`
 		)
 			throw new WorkloadKubernetesError("policy");
-		const runtime = runtimeFor(
+		const runtimeInput = runtimeFor(
 			binding,
 			policy,
 			deployment,
@@ -1329,6 +1521,10 @@ export function createSessionSandboxResourceInputResolverV1(
 			generation,
 			resourceFence,
 		);
+		const runtime = runtimeInput && {
+			...runtimeInput,
+			archiveReadinessWorkloadRevision: deployment.workloadRevision,
+		};
 		const originalPolicy = originalSessionResourcePolicy(
 			workload.policy,
 			policy.resourceConfigurationHash,
@@ -1696,6 +1892,7 @@ function createSessionSandboxAllocationResolverV1(
 		/** Store-recorded identity of this Sandbox's Session Secret, if any. */
 		recordedSecret?: SessionSandboxResourceIdentityV1,
 		observation?: {
+			archiveReadOnly?: true;
 			maintenanceBinding: Awaited<
 				ReturnType<
 					NonNullable<WorkloadRuntimeOptionsV1["readMaintenanceBinding"]>
@@ -1753,7 +1950,8 @@ function createSessionSandboxAllocationResolverV1(
 		if (
 			snapshots.length &&
 			desiredState === "running" &&
-			requireCurrentTemplateTrust
+			requireCurrentTemplateTrust &&
+			!observation?.archiveReadOnly
 		) {
 			if (!workload.workspaceSnapshotResolver)
 				throw new WorkloadKubernetesError("policy");
@@ -1801,13 +1999,18 @@ function createSessionSandboxAllocationResolverV1(
 				),
 			};
 		}
-		if (snapshots.length && !requireCurrentTemplateTrust) {
+		if (
+			snapshots.length &&
+			(!requireCurrentTemplateTrust || observation?.archiveReadOnly)
+		) {
 			const project = workload.workspaceSnapshotResolver?.project;
 			if (!project) throw new WorkloadKubernetesError("policy");
 			const shape = project(snapshots, {
 				agentId: binding.agentId,
 				configurationRevision: deployment.configRevision,
 			});
+			if (observation?.archiveReadOnly && shape.manifest !== "")
+				throw new WorkloadKubernetesError("policy");
 			snapshotProjection = {
 				...shape,
 				volumes: shape.volumes.map((v) =>
@@ -1884,19 +2087,26 @@ function createSessionSandboxAllocationResolverV1(
 				};
 			}
 		}
+		const allocationInput: SessionSandboxAllocationV1 = {
+			...(selectedProvisioning
+				? { oauthProvisioning: structuredClone(selectedProvisioning) }
+				: {}),
+			...(snapshotProjection
+				? { workspaceSnapshotProjection: snapshotProjection }
+				: {}),
+			...resource,
+			principal: binding.principal,
+			channelId: binding.channelId,
+		};
+		if (observation?.archiveReadOnly && resource.runtime?.custom) {
+			// The archive observer binds to the original Pod and Secret metadata.
+			if (observation.maintenanceBinding)
+				throw new WorkloadKubernetesError("policy");
+			return allocationInput;
+		}
 		const material: SessionSandboxAllocationV1 =
 			await withConnectionManualPublicationV1(
-				{
-					...(selectedProvisioning
-						? { oauthProvisioning: structuredClone(selectedProvisioning) }
-						: {}),
-					...(snapshotProjection
-						? { workspaceSnapshotProjection: snapshotProjection }
-						: {}),
-					...resource,
-					principal: binding.principal,
-					channelId: binding.channelId,
-				},
+				allocationInput,
 				options.connectionManualPublication,
 				{ desiredState, requireCurrentTemplateTrust },
 				() => {
