@@ -5061,6 +5061,7 @@ for (const outcome of [
 	"adopted-original-api",
 	"adopted-independent-intent",
 	"adopted-follow-up",
+	"adopted-later-intent",
 	"follow-up-before-catalog-drift",
 	"independent-original-drift",
 	"after-helm-receipt-drift",
@@ -5082,17 +5083,21 @@ for (const outcome of [
 	}, async (t) => {
 		const { f, namespace, trusted, entry, activeImage, sourceBytes } =
 			await recoveryFixture(t);
+		const laterIntent = outcome === "adopted-later-intent";
 		const followUp = [
 			"adopted-follow-up",
+			"adopted-later-intent",
 			"follow-up-before-catalog-drift",
 		].includes(outcome);
 		const beforeCatalogDrift = [
 			"before-catalog-receipt-drift",
 			"follow-up-before-catalog-drift",
 		].includes(outcome);
-		const selectedKey = followUp
-			? "recovery-follow-up.json"
-			: "recovery-intent.json";
+		const selectedKey = laterIntent
+			? "recovery-intent.4.json"
+			: followUp
+				? "recovery-follow-up.json"
+				: "recovery-intent.json";
 		const independent =
 			followUp ||
 			[
@@ -5105,6 +5110,7 @@ for (const outcome of [
 		let originalReceipt;
 		let selectedReceipt;
 		let priorIntentReceipt;
+		let priorFollowUpReceipt;
 		let approvedIntent;
 		if (independent) {
 			const passed = JSON.parse(
@@ -5167,6 +5173,32 @@ for (const outcome of [
 					scopeSha256: passed.binding.qualificationScope.sha256,
 				};
 			}
+			if (laterIntent) {
+				priorFollowUpReceipt = Buffer.from(
+					JSON.stringify({
+						schemaVersion: 1,
+						status: "claimed",
+						binding: {
+							...passed.binding,
+							operation: { run: "984", attempt: "1" },
+							intent: approvedIntent,
+						},
+					}),
+				).toString("base64");
+				passed.binding.qualificationScope = {
+					owner: "c0d91f83-9f27-4a19-8191-ae73c60ddba0",
+					sha256: "d".repeat(64),
+				};
+				approvedIntent = {
+					...approvedIntent,
+					previousIntentOperation: "984/1",
+					previousIntentSha256: createHash("sha256")
+						.update(priorFollowUpReceipt)
+						.digest("hex"),
+					scopeOwner: passed.binding.qualificationScope.owner,
+					scopeSha256: passed.binding.qualificationScope.sha256,
+				};
+			}
 			passed.binding.intent = approvedIntent;
 			selectedReceipt = Buffer.from(JSON.stringify(passed) + "\n").toString(
 				"base64",
@@ -5174,6 +5206,7 @@ for (const outcome of [
 			initialSlot.data = {
 				"receipt.json": originalReceipt,
 				...(followUp && { "recovery-intent.json": priorIntentReceipt }),
+				...(laterIntent && { "recovery-follow-up.json": priorFollowUpReceipt }),
 				[selectedKey]: selectedReceipt,
 			};
 		}
@@ -5885,7 +5918,11 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 						directory: planDir,
 						request: { ...request, candidateOperation },
 					});
-				for (const candidateOperation of ["986/1", "985/1"]) {
+				for (const candidateOperation of [
+					"986/1",
+					"985/1",
+					...(laterIntent ? ["984/1"] : []),
+				]) {
 					const historical = await originalCodexRecoveryStatus({
 						...status,
 						request: { ...request, candidateOperation },
@@ -5972,20 +6009,25 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 			);
 			const liveSlot = f.cluster.get(`secret/${candidateReceiptName}`);
 			liveSlot.data[selectedKey] = "invalid candidate";
-			const old = await originalCodexRecoveryStatus({
-				request: { ...request, candidateOperation: "986/1" },
-				executorSource: statusExecutorSource,
-				target: trusted,
-				observeSuccessor: () => assert.fail("old status read successor"),
-				get,
-				directory,
-				kubectl,
-			});
-			assert.equal(old.status, "not-attempted");
-			assert.equal(old.candidateStatus, "claimed");
-			assert.equal(old.submission, "unknown");
-			assert.equal(old.validationRef, undefined);
-			assert.equal(old.successorState, undefined);
+			const oldOperations = laterIntent
+				? ["986/1", "985/1", "984/1"]
+				: ["986/1"];
+			for (const candidateOperation of oldOperations) {
+				const old = await originalCodexRecoveryStatus({
+					request: { ...request, candidateOperation },
+					executorSource: statusExecutorSource,
+					target: trusted,
+					observeSuccessor: () => assert.fail("old status read successor"),
+					get,
+					directory,
+					kubectl,
+				});
+				assert.equal(old.status, "not-attempted");
+				assert.equal(old.candidateStatus, "claimed");
+				assert.equal(old.submission, "unknown");
+				assert.equal(old.validationRef, undefined);
+				assert.equal(old.successorState, undefined);
+			}
 			const newer = JSON.parse(Buffer.from(selectedReceipt, "base64"));
 			liveSlot.data[selectedKey] = Buffer.from(
 				JSON.stringify({
@@ -6176,6 +6218,11 @@ process.stdout.write(JSON.stringify(result));
 			assert.equal(current.data[selectedKey], selectedReceipt);
 			if (followUp)
 				assert.equal(current.data["recovery-intent.json"], priorIntentReceipt);
+			if (laterIntent)
+				assert.equal(
+					current.data["recovery-follow-up.json"],
+					priorFollowUpReceipt,
+				);
 		}
 		assert.equal(status.planExecutorSource, planExecutorSource);
 		assert.equal(status.statusExecutorSource, statusExecutorSource);

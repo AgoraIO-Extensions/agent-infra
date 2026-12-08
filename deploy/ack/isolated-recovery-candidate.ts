@@ -134,7 +134,7 @@ function assertIndependentIntent(
 	}
 }
 
-function readHistory(slot: Secret) {
+function readHistory(slot: Secret, throughOperation?: string) {
 	const receipts: Receipt[] = [];
 	const runs = new Set<string>();
 	const owners = new Set<string>();
@@ -144,8 +144,8 @@ function readHistory(slot: Secret) {
 			(!qualificationScope || !owners.has(qualificationScope.owner) && !scopes.has(qualificationScope.sha256)),
 			"ACK_4405_CANDIDATE_INTENT_INVALID");
 	};
-	const keys = qualificationKeys(slot);
-	for (let index = 0; index < keys.length; index++) {
+	const count = qualificationKeys(slot).length;
+	for (let index = 0; index < count; index++) {
 		const receipt = readReceipt(slot.data[candidateKey(index)]);
 		const { binding } = receipt;
 		if (index === 0) assert(binding.intent === undefined, "ACK_4405_CANDIDATE_BINDING_INVALID");
@@ -157,8 +157,9 @@ function readHistory(slot: Secret) {
 			scopes.add(binding.qualificationScope.sha256);
 		}
 		receipts.push(receipt);
+		if (throughOperation === operationId(binding.operation)) break;
 	}
-	return { receipts, assertUnused };
+	return { receipts, count, assertUnused };
 }
 
 function updateSlot({ read, patch, beforePatch }: Slot, target: Target, before: Secret, key: CandidateKey, value: string) {
@@ -272,16 +273,18 @@ export function readRecoveryCandidateEvidence(
 ) {
 	if (!operationPattern.test(operation)) throw new Error("ACK_4405_CANDIDATE_OPERATION_INVALID");
 	const secret = readSlot(read, target);
-	const { receipts } = readHistory(secret);
-	if (receipts.length === 0) return undefined;
-	const evidence = receipts.find(receipt => operationId(receipt.binding.operation) === operation);
-	assert(evidence && isDeepStrictEqual(evidence.binding.target, target), "ACK_4405_CANDIDATE_BINDING_INVALID");
+	const { receipts, count } = readHistory(secret, operation);
+	const evidence = receipts.at(-1);
+	if (!evidence) return undefined;
+	assert(operationId(evidence.binding.operation) === operation &&
+		isDeepStrictEqual(evidence.binding.target, target), "ACK_4405_CANDIDATE_BINDING_INVALID");
 	const approved = approval?.intent;
 	const receiptSha256 = sha256(evidence.encoded);
 	const approvedAsPredecessor = evidence.binding.intent && approved?.schemaVersion === 2 &&
 		approved.receiptUid === secret.metadata.uid && approved.previousIntentOperation === operation &&
 		approved.previousIntentSha256 === receiptSha256;
-	const originalOnly = evidence !== receipts.at(-1) || Boolean(approvedAsPredecessor);
+	// A retained operation can still be queried when a later entry is unreadable.
+	const originalOnly = receipts.length < count || Boolean(approvedAsPredecessor);
 	if (originalOnly) assert(evidence.value.status === "claimed", "ACK_4405_CANDIDATE_INTENT_INVALID");
 	if (approval && evidence.binding.intent && !originalOnly)
 		assert(isDeepStrictEqual(approved, evidence.binding.intent), "ACK_4405_CANDIDATE_INTENT_INVALID");
