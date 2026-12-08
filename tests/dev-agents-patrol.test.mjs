@@ -33,6 +33,7 @@ import {
 	launchdCodexCliPath,
 	markTakeover,
 	readIssues,
+	roundReads,
 	supersededBy,
 	TAKEOVER_GRACE_MINUTES,
 	TAKEOVER_TIMEOUT_MINUTES,
@@ -297,14 +298,17 @@ test("the patrol reports each kind of finding and routes it to its owner", () =>
 	assert.equal(byKey.disk.human, true);
 	assert.deepEqual(byKey.disk.sessions, [ACTIVE]);
 	assert.match(byKey.disk.text, /剩余 31 GiB，低于 50 GiB/);
-	assert.deepEqual(resolutions, [
-		{ key: "pr-51", conclusion: "巡检：PR 已 MERGED" },
-		{
-			key: "deploy-p3",
-			conclusion: "巡检：p3 最近一次写入成功，没有进行中的写入",
-		},
-		{ key: "github", conclusion: "巡检：条件已恢复" },
-	]);
+	assert.deepEqual(
+		resolutions.map(({ key, conclusion }) => ({ key, conclusion })),
+		[
+			{ key: "pr-51", conclusion: "巡检：PR 已 MERGED" },
+			{
+				key: "deploy-p3",
+				conclusion: "巡检：p3 最近一次写入成功，没有进行中的写入",
+			},
+			{ key: "github", conclusion: "巡检：条件已恢复" },
+		],
+	);
 	assert.deepEqual(evaluated.sort(), [
 		"asks",
 		"blockers",
@@ -498,6 +502,7 @@ test("only Codex threads are woken, whatever a Kiro session's lease says", () =>
 		key: "human-105",
 		status: "open",
 		waiting: [105],
+		wait: { kind: "person" },
 		ask: { who: "user", action: "确认是否删除 PVC", reason: "irreversible" },
 		checkAt: utcNow(now),
 	};
@@ -703,8 +708,9 @@ test("Issues are read in one request, keeping a partial answer, and claim commen
 		const answer = JSON.stringify({
 			data: {
 				repository: {
-					i4423: { number: 4423, state: "CLOSED" },
+					i4423: { __typename: "Issue", number: 4423, state: "CLOSED" },
 					i4666: {
+						__typename: "Issue",
 						number: 4666,
 						state: "OPEN",
 						body: "body",
@@ -712,7 +718,8 @@ test("Issues are read in one request, keeping a partial answer, and claim commen
 						author: { __typename: "User", databaseId: 7 },
 						comments: { totalCount: 2 },
 					},
-					i5254: { number: 5254, state: "OPEN" },
+					i5254: { __typename: "PullRequest", number: 5254, state: "OPEN" },
+					i5255: { __typename: "PullRequest", number: 5255, state: "MERGED" },
 					i9999999: null,
 				},
 			},
@@ -726,11 +733,14 @@ test("Issues are read in one request, keeping a partial answer, and claim commen
 			}
 			return JSON.stringify([[claim, { ...claim, body: "plain comment" }]]);
 		};
-		const read = readIssues([4666, 4423, "4666", 5254, 9999999, "x"], {
+		const read = readIssues([4666, 4423, "4666", 5254, 5255, 9999999, "x"], {
 			run,
 			dir,
 		});
-		assert.match(calls[0][3], /i4666:issueOrPullRequest\(number:4666\)/);
+		assert.match(
+			calls[0][3],
+			/i4666:issueOrPullRequest\(number:4666\)\{__typename /,
+		);
 		assert.match(calls[0][3], /number state body createdAt author/);
 		assert.doesNotMatch(calls[0][3], /number:x|i4666.*i4666/);
 		assert.deepEqual(calls[1], [
@@ -740,12 +750,19 @@ test("Issues are read in one request, keeping a partial answer, and claim commen
 			"repos/AgoraIO-Extensions/agent-infra/issues/4666/comments?per_page=100",
 		]);
 		// 9999999 did not resolve, so it counts as not open.
-		assert.deepEqual([...read.keys()].sort(), [4423, 4666, 5254, 9999999]);
-		assert.deepEqual(read.get(9999999), { open: false });
-		assert.deepEqual(read.get(4423), { open: false });
-		assert.deepEqual(read.get(5254), { open: true });
+		assert.deepEqual(
+			[...read.keys()].sort(),
+			[4423, 4666, 5254, 5255, 9999999],
+		);
+		// Each answer says whether it is an Issue, a PR or missing, so a wait
+		// on an Issue is met only by a closed Issue.
+		assert.deepEqual(read.get(9999999), { open: false, type: "missing" });
+		assert.deepEqual(read.get(4423), { open: false, type: "Issue" });
+		assert.deepEqual(read.get(5254), { open: true, type: "PullRequest" });
+		assert.deepEqual(read.get(5255), { open: false, type: "PullRequest" });
 		assert.deepEqual(read.get(4666), {
 			open: true,
+			type: "Issue",
 			issue: {
 				body: "body",
 				created_at: "2026-11-30T00:00:00Z",
@@ -1491,6 +1508,180 @@ test("a completed takeover is not reopened within a day, even for the same sessi
 	assert.equal(after.requests[LOST].dispatchedAt, undefined);
 });
 
+test("an Issue or blocker wait is met only when GitHub or the state confirms it", () => {
+	const quiet = { ...snapshot(), pulls: [], deployTargets: [] };
+	const waitFor = (key, wait) => ({
+		key,
+		kind: "global",
+		status: "waiting",
+		claimedAt: hoursAgo(1),
+		updatedAt: hoursAgo(1),
+		waiting: [101],
+		wait,
+	});
+	const blockers = [
+		waitFor("closed", { kind: "issue", issue: 11 }),
+		waitFor("missing", { kind: "issue", issue: 12 }),
+		waitFor("pull", { kind: "issue", issue: 13 }),
+		waitFor("unread", { kind: "issue", issue: 14 }),
+		waitFor("open", { kind: "issue", issue: 15 }),
+		waitFor("after-done", { kind: "blocker", key: "done" }),
+		waitFor("after-gone", { kind: "blocker", key: "gone" }),
+		{ ...waitFor("done", { kind: "event" }), status: "resolved" },
+	];
+	const reads = new Map([
+		[11, { open: false, type: "Issue" }],
+		[12, { open: false, type: "missing" }],
+		[13, { open: false, type: "PullRequest" }],
+		[15, { open: true, type: "Issue" }],
+	]);
+	const { resolutions, errors } = evaluate(
+		{ ...quiet, blockers, issueRead: (issue) => reads.get(issue) },
+		now,
+	);
+	assert.deepEqual(
+		resolutions.map((item) => item.key),
+		["closed", "after-done"],
+	);
+	for (const [key, reason] of [
+		["missing", /#12 不存在/],
+		["pull", /#13 是 PR/],
+		["unread", /#14 本轮没有读到/],
+		["after-gone", /卡点 gone 不存在/],
+	])
+		assert.ok(
+			errors.some(
+				(error) => error.startsWith(`${key}: `) && reason.test(error),
+			),
+			`${key}: ${errors.join(" | ")}`,
+		);
+	// Each resolution names the registration it was about.
+	assert.equal(resolutions[0].updatedAt, hoursAgo(1));
+	assert.deepEqual(resolutions[0].wait, { kind: "issue", issue: 11 });
+});
+
+test("a blocker declared again after the patrol read it keeps its new condition", () =>
+	withDir((dir) => {
+		// Both registrations fall within one second, which updatedAt cannot
+		// tell apart.
+		const second = new Date(Math.floor(now.getTime() / 1000) * 1000);
+		openBlocker("wait-a", {
+			agent: "main",
+			issue: 101,
+			wait: "issue:11",
+			dir,
+			now: new Date(second.getTime() + 100),
+		});
+		const [read] = listBlockers({ dir });
+		// The session declares a new condition before the patrol writes.
+		openBlocker("wait-a", {
+			agent: "main",
+			issue: 101,
+			wait: "issue:12",
+			dir,
+			now: new Date(second.getTime() + 900),
+		});
+		const [kept] = listBlockers({ dir });
+		assert.equal(kept.updatedAt, read.updatedAt);
+		assert.equal(
+			updateBlocker("wait-a", {
+				status: "resolved",
+				conclusion: "巡检：Issue #11 已关闭",
+				expect: { updatedAt: read.updatedAt, wait: read.wait },
+				dir,
+				now,
+			}),
+			null,
+		);
+		assert.equal(listBlockers({ dir })[0].status, "waiting");
+		assert.deepEqual(listBlockers({ dir })[0].wait, {
+			kind: "issue",
+			issue: 12,
+		});
+		// Declared again a minute later with the same condition, it is a new
+		// registration as well.
+		openBlocker("wait-a", {
+			agent: "main",
+			issue: 101,
+			wait: "issue:12",
+			dir,
+			now: new Date(second.getTime() + 60_000),
+		});
+		assert.equal(
+			updateBlocker("wait-a", {
+				status: "resolved",
+				conclusion: "巡检：Issue #12 已关闭",
+				expect: { updatedAt: kept.updatedAt, wait: kept.wait },
+				dir,
+				now,
+			}),
+			null,
+		);
+		// Unchanged since the read, the result is written.
+		const [latest] = listBlockers({ dir });
+		assert.equal(
+			updateBlocker("wait-a", {
+				status: "resolved",
+				conclusion: "巡检：Issue #12 已关闭",
+				expect: { updatedAt: latest.updatedAt, wait: latest.wait },
+				dir,
+				now,
+			}).status,
+			"resolved",
+		);
+	}));
+
+test("wait reads run once per round, a failed one too, and stop after a 401 or an exhausted quota", () => {
+	const reads = roundReads();
+	let calls = 0;
+	const fetch = () => {
+		calls += 1;
+		return "sha";
+	};
+	assert.equal(reads.read("pulls/57", fetch), "sha");
+	assert.equal(reads.read("pulls/57", fetch), "sha");
+	assert.equal(calls, 1);
+	// A failed read is not sent again in the round.
+	const missing = () => {
+		calls += 1;
+		throw new Error("HTTP 404: Not Found");
+	};
+	assert.throws(() => reads.read("compare/a...b", missing), /404/);
+	assert.throws(() => reads.read("compare/a...b", missing), /404/);
+	assert.equal(calls, 2);
+	const unauthorized = () => {
+		calls += 1;
+		throw Object.assign(new Error("Command failed: gh api"), {
+			stderr: "HTTP 401: Bad credentials",
+		});
+	};
+	assert.throws(() => reads.read("pulls/58", unauthorized), /Command failed/);
+	assert.throws(() => reads.read("pulls/59", fetch), /GitHub 读取本轮已停止/);
+	assert.equal(calls, 3);
+	// Any other error does not stop a round.
+	const other = roundReads();
+	assert.throws(
+		() =>
+			other.read("compare/a...b", () => {
+				throw new Error("HTTP 404: Not Found");
+			}),
+		/404/,
+	);
+	assert.equal(
+		other.read("pulls/60", () => "ok"),
+		"ok",
+	);
+	const quota = roundReads();
+	assert.throws(() =>
+		quota.read("pulls/61", () => {
+			throw Object.assign(new Error("Command failed"), {
+				stderr: "API rate limit exceeded for user",
+			});
+		}),
+	);
+	assert.throws(() => quota.read("pulls/62", () => "x"), /本轮已停止/);
+});
+
 test("only a person's task goes to the user, and an older one goes back to its owner", () => {
 	const quiet = { ...snapshot(), pulls: [], deployTargets: [] };
 	const user = {
@@ -1500,6 +1691,7 @@ test("only a person's task goes to the user, and an older one goes back to its o
 		claimedAt: hoursAgo(1),
 		updatedAt: hoursAgo(1),
 		waiting: [101],
+		wait: { kind: "person" },
 		ask: { who: "user", action: "确认 c7 三步批次", reason: "identity" },
 	};
 	const external = {
@@ -1528,8 +1720,19 @@ test("only a person's task goes to the user, and an older one goes back to its o
 		claimedAt: hoursAgo(3),
 		waiting: [104],
 	};
+	// A person's task registered before wait conditions: an ask, no wait.
+	const legacy = {
+		...user,
+		key: "human-4900",
+		waiting: [102],
+		wait: undefined,
+		ask: { who: "user", action: "确认旧批次可以删除", reason: "irreversible" },
+	};
 	const run = (at) =>
-		evaluate({ ...quiet, blockers: [user, external, older, custom] }, at);
+		evaluate(
+			{ ...quiet, blockers: [user, external, older, custom, legacy] },
+			at,
+		);
 	const first = run(now);
 	const human = first.findings.filter(
 		(item) => item.human && item.key !== "disk",
@@ -1549,9 +1752,15 @@ test("only a person's task goes to the user, and an older one goes back to its o
 		human[1].text,
 		/^需要外部方 Relay 网关运行方：查两段请求的上游耗时（#103；新登记）。$/,
 	);
+	// Both the older free-text record and the legacy ask without a wait go
+	// back to their owners; neither reaches the user.
 	assert.deepEqual(
 		first.unclassified.map((item) => item.key),
-		["human-4988", "acs-4539-environment"],
+		["human-4988", "acs-4539-environment", "human-4900"],
+	);
+	assert.equal(
+		first.findings.some((item) => item.key === "ask-human-4900"),
+		false,
 	);
 	// A blocker without a wait condition does not reach the user.
 	assert.equal(

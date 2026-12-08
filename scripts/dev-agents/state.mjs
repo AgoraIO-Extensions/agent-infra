@@ -794,9 +794,14 @@ export function openBlocker(
 	});
 }
 
+// updateBlocker() sets a blocker's status. With `expect`, the registration
+// the patrol read (its updatedAt and wait condition), it leaves a blocker
+// declared again since then alone and returns null: the patrol's result was
+// about the registration it read. updatedAt has whole seconds, so a
+// condition declared again within the same second differs only in `wait`.
 export function updateBlocker(
 	key,
-	{ status, conclusion, dir = stateDir(), now = new Date() } = {},
+	{ status, conclusion, expect, dir = stateDir(), now = new Date() } = {},
 ) {
 	if (!["located", "waiting", "resolved"].includes(status))
 		throw new Error(`STATE_BLOCKER_STATUS_INVALID: ${status}`);
@@ -805,6 +810,13 @@ export function updateBlocker(
 	return withLock(dir, `blocker-${key}`, () => {
 		const record = readJson(path, null);
 		if (!record) throw new Error(`STATE_BLOCKER_MISSING: ${key}`);
+		if (
+			expect &&
+			((record.updatedAt ?? null) !== (expect.updatedAt ?? null) ||
+				JSON.stringify(record.wait ?? null) !==
+					JSON.stringify(expect.wait ?? null))
+		)
+			return null;
 		Object.assign(
 			record,
 			{ status, updatedAt: utcNow(now) },

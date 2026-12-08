@@ -34,6 +34,7 @@ export function fakeGithub(world) {
 					number,
 					world.issues?.[number] ?? {
 						open: !(world.closed ?? []).includes(number),
+						type: "Issue",
 					},
 				]),
 			),
@@ -160,6 +161,7 @@ export function issue(session, ...handoffs) {
 	let from = session;
 	return {
 		open: true,
+		type: "Issue",
 		issue: { body: provenance(session), user },
 		comments: handoffs.map((to, index) => {
 			const at = new Date(Date.UTC(2026, 11, 1, index)).toISOString();
