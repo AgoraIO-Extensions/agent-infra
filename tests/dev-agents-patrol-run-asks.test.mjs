@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import test from "node:test";
 import {
 	HOUR,
@@ -7,6 +9,64 @@ import {
 	OTHER,
 	OWNER,
 } from "./dev-agents-patrol-harness.mjs";
+
+test("a person's task registered before wait conditions goes back to its owner once a day, never to the user", async () => {
+	const run = harness({
+		sessions: { [OWNER]: { mtimeMs: Date.now() - HOUR } },
+	});
+	try {
+		run.state("own", "551", "--session", OWNER);
+		// Written before wait conditions: who, what and why, but no `wait`.
+		mkdirSync(join(run.dir, "blockers"), { recursive: true });
+		writeFileSync(
+			join(run.dir, "blockers", "human-551.json"),
+			JSON.stringify({
+				key: "human-551",
+				kind: "global",
+				status: "waiting",
+				investigator: "main",
+				claimedAt: "2026-12-02T08:01:41Z",
+				updatedAt: "2026-12-02T08:01:41Z",
+				conclusion: "",
+				waiting: [551],
+				ask: {
+					who: "user",
+					action: "确认旧批次可以删除",
+					reason: "irreversible",
+				},
+			}),
+		);
+		// Rounds at 01:00 and 02:00 UTC one day, then 01:00 the next.
+		const day = new Date();
+		day.setUTCHours(25, 0, 0, 0);
+		for (const hours of [0, 1, 24])
+			await run.round(new Date(day.getTime() + hours * HOUR));
+		assert.deepEqual(run.messages, []);
+		assert.deepEqual(
+			run.codex.queued.map((item) => item.session),
+			[OWNER, OWNER],
+		);
+		for (const { message } of run.codex.queued)
+			assert.match(
+				message,
+				/^巡检：卡点 human-551 是声明等待条件之前登记的人工事项，巡检不会把它推送给用户。.*`node scripts\/dev-agents\/state\.mjs blocker open human-551 --agent main --issue 551 --who "user" --action "确认旧批次可以删除" --reason irreversible`/,
+			);
+		assert.equal(run.blocker("human-551").status, "waiting");
+		// Declared again as the reminder says, it reaches the user once.
+		run.state(
+			...["blocker", "open", "human-551", "--agent", "main", "--issue", "551"],
+			...["--who", "user", "--action", "确认旧批次可以删除"],
+			...["--reason", "irreversible"],
+		);
+		await run.round(new Date(day.getTime() + 25 * HOUR));
+		await run.round(new Date(day.getTime() + 26 * HOUR));
+		assert.deepEqual(run.messages.map(items), [
+			["- 需要你：确认旧批次可以删除（#551；不可逆操作需要确认）。"],
+		]);
+	} finally {
+		run.close();
+	}
+});
 
 test("one patrol round tells the user only the person's task and each session only its own work", async () => {
 	const recent = Date.now() - HOUR;

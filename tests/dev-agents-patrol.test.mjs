@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import {
 	appendFileSync,
 	chmodSync,
+	cpSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
@@ -32,6 +33,7 @@ import {
 	launchdCodexCliPath,
 	markTakeover,
 	readIssues,
+	roundReads,
 	supersededBy,
 	TAKEOVER_GRACE_MINUTES,
 	TAKEOVER_TIMEOUT_MINUTES,
@@ -296,14 +298,17 @@ test("the patrol reports each kind of finding and routes it to its owner", () =>
 	assert.equal(byKey.disk.human, true);
 	assert.deepEqual(byKey.disk.sessions, [ACTIVE]);
 	assert.match(byKey.disk.text, /剩余 31 GiB，低于 50 GiB/);
-	assert.deepEqual(resolutions, [
-		{ key: "pr-51", conclusion: "巡检：PR 已 MERGED" },
-		{
-			key: "deploy-p3",
-			conclusion: "巡检：p3 最近一次写入成功，没有进行中的写入",
-		},
-		{ key: "github", conclusion: "巡检：条件已恢复" },
-	]);
+	assert.deepEqual(
+		resolutions.map(({ key, conclusion }) => ({ key, conclusion })),
+		[
+			{ key: "pr-51", conclusion: "巡检：PR 已 MERGED" },
+			{
+				key: "deploy-p3",
+				conclusion: "巡检：p3 最近一次写入成功，没有进行中的写入",
+			},
+			{ key: "github", conclusion: "巡检：条件已恢复" },
+		],
+	);
 	assert.deepEqual(evaluated.sort(), [
 		"asks",
 		"blockers",
@@ -497,6 +502,7 @@ test("only Codex threads are woken, whatever a Kiro session's lease says", () =>
 		key: "human-105",
 		status: "open",
 		waiting: [105],
+		wait: { kind: "person" },
 		ask: { who: "user", action: "确认是否删除 PVC", reason: "irreversible" },
 		checkAt: utcNow(now),
 	};
@@ -518,15 +524,30 @@ test("a session taking an Issue over tells its owner before claiming it", () =>
 			const queued = [];
 			const send = (session, message) => queued.push([session, message]) > 0;
 			// deliver step 3: notify while the owner is still the original one,
-			// then claim; the other order would notify itself.
+			// then claim; the other order would notify itself. The notice goes
+			// to the original owner's inbox.
 			assert.equal(
-				notifyOwner(4666, "接手 #4666", { from: ACTIVE, dir, send }).session,
+				notifyOwner(4666, "接手 #4666", {
+					from: ACTIVE,
+					dir,
+					send,
+					status: () => "idle",
+				}).session,
 				IDLE,
 			);
-			assert.equal(queued[0][0], IDLE);
+			assert.deepEqual(
+				takeNotices(IDLE, { dir }).map((item) => item.text),
+				[`[来自会话 ${ACTIVE}，关于 #4666] 接手 #4666`],
+			);
 			assert.equal(own(4666, ACTIVE, { dir, force: true }).ok, true);
 			assert.throws(
-				() => notifyOwner(4666, "接手 #4666", { from: ACTIVE, dir, send }),
+				() =>
+					notifyOwner(4666, "接手 #4666", {
+						from: ACTIVE,
+						dir,
+						send,
+						status: () => "idle",
+					}),
 				/STATE_NOTIFY_SELF/,
 			);
 		} finally {
@@ -687,8 +708,9 @@ test("Issues are read in one request, keeping a partial answer, and claim commen
 		const answer = JSON.stringify({
 			data: {
 				repository: {
-					i4423: { number: 4423, state: "CLOSED" },
+					i4423: { __typename: "Issue", number: 4423, state: "CLOSED" },
 					i4666: {
+						__typename: "Issue",
 						number: 4666,
 						state: "OPEN",
 						body: "body",
@@ -696,7 +718,8 @@ test("Issues are read in one request, keeping a partial answer, and claim commen
 						author: { __typename: "User", databaseId: 7 },
 						comments: { totalCount: 2 },
 					},
-					i5254: { number: 5254, state: "OPEN" },
+					i5254: { __typename: "PullRequest", number: 5254, state: "OPEN" },
+					i5255: { __typename: "PullRequest", number: 5255, state: "MERGED" },
 					i9999999: null,
 				},
 			},
@@ -710,11 +733,14 @@ test("Issues are read in one request, keeping a partial answer, and claim commen
 			}
 			return JSON.stringify([[claim, { ...claim, body: "plain comment" }]]);
 		};
-		const read = readIssues([4666, 4423, "4666", 5254, 9999999, "x"], {
+		const read = readIssues([4666, 4423, "4666", 5254, 5255, 9999999, "x"], {
 			run,
 			dir,
 		});
-		assert.match(calls[0][3], /i4666:issueOrPullRequest\(number:4666\)/);
+		assert.match(
+			calls[0][3],
+			/i4666:issueOrPullRequest\(number:4666\)\{__typename /,
+		);
 		assert.match(calls[0][3], /number state body createdAt author/);
 		assert.doesNotMatch(calls[0][3], /number:x|i4666.*i4666/);
 		assert.deepEqual(calls[1], [
@@ -724,12 +750,19 @@ test("Issues are read in one request, keeping a partial answer, and claim commen
 			"repos/AgoraIO-Extensions/agent-infra/issues/4666/comments?per_page=100",
 		]);
 		// 9999999 did not resolve, so it counts as not open.
-		assert.deepEqual([...read.keys()].sort(), [4423, 4666, 5254, 9999999]);
-		assert.deepEqual(read.get(9999999), { open: false });
-		assert.deepEqual(read.get(4423), { open: false });
-		assert.deepEqual(read.get(5254), { open: true });
+		assert.deepEqual(
+			[...read.keys()].sort(),
+			[4423, 4666, 5254, 5255, 9999999],
+		);
+		// Each answer says whether it is an Issue, a PR or missing, so a wait
+		// on an Issue is met only by a closed Issue.
+		assert.deepEqual(read.get(9999999), { open: false, type: "missing" });
+		assert.deepEqual(read.get(4423), { open: false, type: "Issue" });
+		assert.deepEqual(read.get(5254), { open: true, type: "PullRequest" });
+		assert.deepEqual(read.get(5255), { open: false, type: "PullRequest" });
 		assert.deepEqual(read.get(4666), {
 			open: true,
+			type: "Issue",
 			issue: {
 				body: "body",
 				created_at: "2026-11-30T00:00:00Z",
@@ -858,16 +891,29 @@ test("prompt submit and stop hooks inject unread notices once", async () =>
 			{ key: "disk", state: "low", text: "磁盘：剩余 31 GiB。" },
 			{ dir, now },
 		);
+		// A repeated Stop does not ask again for its own checks, but injects a
+		// notice that arrived during the extra round.
+		const again = await hook({
+			hook_event_name: "Stop",
+			stop_hook_active: true,
+		});
+		assert.equal(again.decision, "block");
+		assert.match(again.reason, /磁盘：剩余 31 GiB/);
 		assert.equal(
 			await hook({ hook_event_name: "Stop", stop_hook_active: true }),
 			null,
+		);
+		addNotice(
+			ACTIVE,
+			{ key: "disk", state: "low", text: "磁盘：剩余 30 GiB。" },
+			{ dir, now },
 		);
 		const stop = await hook({
 			hook_event_name: "Stop",
 			stop_hook_active: false,
 		});
 		assert.equal(stop.decision, "block");
-		assert.match(stop.reason, /磁盘：剩余 31 GiB/);
+		assert.match(stop.reason, /磁盘：剩余 30 GiB/);
 		assert.equal(
 			await hook({ hook_event_name: "Stop", stop_hook_active: false }),
 			null,
@@ -1462,6 +1508,180 @@ test("a completed takeover is not reopened within a day, even for the same sessi
 	assert.equal(after.requests[LOST].dispatchedAt, undefined);
 });
 
+test("an Issue or blocker wait is met only when GitHub or the state confirms it", () => {
+	const quiet = { ...snapshot(), pulls: [], deployTargets: [] };
+	const waitFor = (key, wait) => ({
+		key,
+		kind: "global",
+		status: "waiting",
+		claimedAt: hoursAgo(1),
+		updatedAt: hoursAgo(1),
+		waiting: [101],
+		wait,
+	});
+	const blockers = [
+		waitFor("closed", { kind: "issue", issue: 11 }),
+		waitFor("missing", { kind: "issue", issue: 12 }),
+		waitFor("pull", { kind: "issue", issue: 13 }),
+		waitFor("unread", { kind: "issue", issue: 14 }),
+		waitFor("open", { kind: "issue", issue: 15 }),
+		waitFor("after-done", { kind: "blocker", key: "done" }),
+		waitFor("after-gone", { kind: "blocker", key: "gone" }),
+		{ ...waitFor("done", { kind: "event" }), status: "resolved" },
+	];
+	const reads = new Map([
+		[11, { open: false, type: "Issue" }],
+		[12, { open: false, type: "missing" }],
+		[13, { open: false, type: "PullRequest" }],
+		[15, { open: true, type: "Issue" }],
+	]);
+	const { resolutions, errors } = evaluate(
+		{ ...quiet, blockers, issueRead: (issue) => reads.get(issue) },
+		now,
+	);
+	assert.deepEqual(
+		resolutions.map((item) => item.key),
+		["closed", "after-done"],
+	);
+	for (const [key, reason] of [
+		["missing", /#12 不存在/],
+		["pull", /#13 是 PR/],
+		["unread", /#14 本轮没有读到/],
+		["after-gone", /卡点 gone 不存在/],
+	])
+		assert.ok(
+			errors.some(
+				(error) => error.startsWith(`${key}: `) && reason.test(error),
+			),
+			`${key}: ${errors.join(" | ")}`,
+		);
+	// Each resolution names the registration it was about.
+	assert.equal(resolutions[0].updatedAt, hoursAgo(1));
+	assert.deepEqual(resolutions[0].wait, { kind: "issue", issue: 11 });
+});
+
+test("a blocker declared again after the patrol read it keeps its new condition", () =>
+	withDir((dir) => {
+		// Both registrations fall within one second, which updatedAt cannot
+		// tell apart.
+		const second = new Date(Math.floor(now.getTime() / 1000) * 1000);
+		openBlocker("wait-a", {
+			agent: "main",
+			issue: 101,
+			wait: "issue:11",
+			dir,
+			now: new Date(second.getTime() + 100),
+		});
+		const [read] = listBlockers({ dir });
+		// The session declares a new condition before the patrol writes.
+		openBlocker("wait-a", {
+			agent: "main",
+			issue: 101,
+			wait: "issue:12",
+			dir,
+			now: new Date(second.getTime() + 900),
+		});
+		const [kept] = listBlockers({ dir });
+		assert.equal(kept.updatedAt, read.updatedAt);
+		assert.equal(
+			updateBlocker("wait-a", {
+				status: "resolved",
+				conclusion: "巡检：Issue #11 已关闭",
+				expect: { updatedAt: read.updatedAt, wait: read.wait },
+				dir,
+				now,
+			}),
+			null,
+		);
+		assert.equal(listBlockers({ dir })[0].status, "waiting");
+		assert.deepEqual(listBlockers({ dir })[0].wait, {
+			kind: "issue",
+			issue: 12,
+		});
+		// Declared again a minute later with the same condition, it is a new
+		// registration as well.
+		openBlocker("wait-a", {
+			agent: "main",
+			issue: 101,
+			wait: "issue:12",
+			dir,
+			now: new Date(second.getTime() + 60_000),
+		});
+		assert.equal(
+			updateBlocker("wait-a", {
+				status: "resolved",
+				conclusion: "巡检：Issue #12 已关闭",
+				expect: { updatedAt: kept.updatedAt, wait: kept.wait },
+				dir,
+				now,
+			}),
+			null,
+		);
+		// Unchanged since the read, the result is written.
+		const [latest] = listBlockers({ dir });
+		assert.equal(
+			updateBlocker("wait-a", {
+				status: "resolved",
+				conclusion: "巡检：Issue #12 已关闭",
+				expect: { updatedAt: latest.updatedAt, wait: latest.wait },
+				dir,
+				now,
+			}).status,
+			"resolved",
+		);
+	}));
+
+test("wait reads run once per round, a failed one too, and stop after a 401 or an exhausted quota", () => {
+	const reads = roundReads();
+	let calls = 0;
+	const fetch = () => {
+		calls += 1;
+		return "sha";
+	};
+	assert.equal(reads.read("pulls/57", fetch), "sha");
+	assert.equal(reads.read("pulls/57", fetch), "sha");
+	assert.equal(calls, 1);
+	// A failed read is not sent again in the round.
+	const missing = () => {
+		calls += 1;
+		throw new Error("HTTP 404: Not Found");
+	};
+	assert.throws(() => reads.read("compare/a...b", missing), /404/);
+	assert.throws(() => reads.read("compare/a...b", missing), /404/);
+	assert.equal(calls, 2);
+	const unauthorized = () => {
+		calls += 1;
+		throw Object.assign(new Error("Command failed: gh api"), {
+			stderr: "HTTP 401: Bad credentials",
+		});
+	};
+	assert.throws(() => reads.read("pulls/58", unauthorized), /Command failed/);
+	assert.throws(() => reads.read("pulls/59", fetch), /GitHub 读取本轮已停止/);
+	assert.equal(calls, 3);
+	// Any other error does not stop a round.
+	const other = roundReads();
+	assert.throws(
+		() =>
+			other.read("compare/a...b", () => {
+				throw new Error("HTTP 404: Not Found");
+			}),
+		/404/,
+	);
+	assert.equal(
+		other.read("pulls/60", () => "ok"),
+		"ok",
+	);
+	const quota = roundReads();
+	assert.throws(() =>
+		quota.read("pulls/61", () => {
+			throw Object.assign(new Error("Command failed"), {
+				stderr: "API rate limit exceeded for user",
+			});
+		}),
+	);
+	assert.throws(() => quota.read("pulls/62", () => "x"), /本轮已停止/);
+});
+
 test("only a person's task goes to the user, and an older one goes back to its owner", () => {
 	const quiet = { ...snapshot(), pulls: [], deployTargets: [] };
 	const user = {
@@ -1471,6 +1691,7 @@ test("only a person's task goes to the user, and an older one goes back to its o
 		claimedAt: hoursAgo(1),
 		updatedAt: hoursAgo(1),
 		waiting: [101],
+		wait: { kind: "person" },
 		ask: { who: "user", action: "确认 c7 三步批次", reason: "identity" },
 	};
 	const external = {
@@ -1499,8 +1720,19 @@ test("only a person's task goes to the user, and an older one goes back to its o
 		claimedAt: hoursAgo(3),
 		waiting: [104],
 	};
+	// A person's task registered before wait conditions: an ask, no wait.
+	const legacy = {
+		...user,
+		key: "human-4900",
+		waiting: [102],
+		wait: undefined,
+		ask: { who: "user", action: "确认旧批次可以删除", reason: "irreversible" },
+	};
 	const run = (at) =>
-		evaluate({ ...quiet, blockers: [user, external, older, custom] }, at);
+		evaluate(
+			{ ...quiet, blockers: [user, external, older, custom, legacy] },
+			at,
+		);
 	const first = run(now);
 	const human = first.findings.filter(
 		(item) => item.human && item.key !== "disk",
@@ -1520,9 +1752,15 @@ test("only a person's task goes to the user, and an older one goes back to its o
 		human[1].text,
 		/^需要外部方 Relay 网关运行方：查两段请求的上游耗时（#103；新登记）。$/,
 	);
+	// Both the older free-text record and the legacy ask without a wait go
+	// back to their owners; neither reaches the user.
 	assert.deepEqual(
 		first.unclassified.map((item) => item.key),
-		["human-4988", "acs-4539-environment"],
+		["human-4988", "acs-4539-environment", "human-4900"],
+	);
+	assert.equal(
+		first.findings.some((item) => item.key === "ask-human-4900"),
+		false,
 	);
 	// A blocker without a wait condition does not reach the user.
 	assert.equal(
@@ -1662,7 +1900,7 @@ test("a main session's rules follow main at most every ten minutes", () =>
 		assert.equal(refreshed, 7);
 	}));
 
-test("only a clean detached checkout is fast-forwarded to main", () =>
+test("a clean detached checkout, or one on a local main without its own commits, moves to the latest main", () =>
 	withDir((dir) => {
 		const git = (cwd, ...args) =>
 			execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" }).trim();
@@ -1670,9 +1908,196 @@ test("only a clean detached checkout is fast-forwarded to main", () =>
 		const seed = join(dir, "seed");
 		execFileSync("git", ["init", "-q", "--bare", "-b", "main", origin]);
 		execFileSync("git", ["init", "-q", "-b", "main", seed]);
+		const commitIn = (path, message) => {
+			writeFileSync(join(path, "AGENTS.md"), `${message}\n`);
+			git(path, "add", "AGENTS.md");
+			git(
+				path,
+				"-c",
+				"user.name=t",
+				"-c",
+				"user.email=t@t",
+				"commit",
+				"-q",
+				"-m",
+				message,
+			);
+			return git(path, "rev-parse", "HEAD");
+		};
+		const commit = (message) => {
+			const sha = commitIn(seed, message);
+			git(seed, "push", "-q", origin, "main");
+			return sha;
+		};
+		const first = commit("one");
+		const clone = (name, { detach = true } = {}) => {
+			const path = join(dir, name);
+			execFileSync("git", ["clone", "-q", origin, path]);
+			if (detach) git(path, "checkout", "-q", "--detach", first);
+			return path;
+		};
+		const clean = clone("clean");
+		const onMain = clone("on-main", { detach: false });
+		const dirty = clone("dirty");
+		const hidden = clone("hidden");
+		const branch = clone("branch");
+		const offline = clone("offline");
+		const dirtyMain = clone("dirty-main", { detach: false });
+		const aheadMain = clone("ahead-main", { detach: false });
+		const switched = clone("switched", { detach: false });
+		const touched = clone("touched");
+		const parenthesized = clone("parenthesized");
+		const mapped = clone("mapped");
+		const swapped = clone("swapped", { detach: false });
+		const shadowed = clone("shadowed");
+		writeFileSync(join(dirty, "AGENTS.md"), "local edit\n");
+		git(hidden, "config", "status.showUntrackedFiles", "no");
+		writeFileSync(join(hidden, "notes.txt"), "untracked\n");
+		git(branch, "switch", "-q", "-c", "work");
+		git(offline, "remote", "set-url", "origin", join(dir, "missing.git"));
+		writeFileSync(join(dirtyMain, "AGENTS.md"), "local edit\n");
+		const ahead = commitIn(aheadMain, "local");
+		// A branch may be named like the status placeholder for a detached HEAD.
+		git(parenthesized, "switch", "-q", "-c", "(detached)");
+		// A configured fetch mapping onto the local main.
+		git(
+			mapped,
+			"config",
+			"--add",
+			"remote.origin.fetch",
+			"+refs/heads/main:refs/heads/main",
+		);
+		const swappedOwn = commitIn(swapped, "local");
+		// A local branch named origin/main shadows the short name of the
+		// remote-tracking ref.
+		git(shadowed, "branch", "origin/main", first);
+		const second = commit("two");
+		// No time limits: local git calls can take many seconds on a busy machine.
+		const untimed = (command, args) =>
+			execFileSync(command, args, {
+				encoding: "utf8",
+				stdio: ["ignore", "pipe", "pipe"],
+			}).trim();
+		const limits = { git: untimed };
+		for (const path of [
+			clean,
+			onMain,
+			dirty,
+			hidden,
+			branch,
+			offline,
+			dirtyMain,
+			aheadMain,
+			parenthesized,
+			mapped,
+			shadowed,
+		])
+			refreshDetachedCheckout(path, limits);
+		// Another writer acts around the first matching git call of a refresh.
+		const during = (path, matches, { before = () => {}, after = () => {} }) => {
+			let acted = false;
+			refreshDetachedCheckout(path, {
+				...limits,
+				git: (command, args) => {
+					const act = !acted && matches(args);
+					if (act) {
+						acted = true;
+						before();
+					}
+					try {
+						return untimed(command, args);
+					} finally {
+						if (act) after();
+					}
+				},
+			});
+		};
+		const fetches = (args) => args.includes("fetch");
+		during(switched, fetches, {
+			after: () => git(switched, "switch", "-q", "-c", "work"),
+		});
+		during(touched, fetches, {
+			after: () => writeFileSync(join(touched, "notes.txt"), "untracked\n"),
+		});
+		// HEAD visits an ancestor only while the ancestry is checked.
+		during(swapped, (args) => args.includes("merge-base"), {
+			before: () => git(swapped, "checkout", "-q", "--detach", first),
+			after: () => git(swapped, "switch", "-q", "main"),
+		});
+		const detachedAt = (path) => {
+			assert.throws(() => git(path, "symbolic-ref", "-q", "HEAD"));
+			return git(path, "rev-parse", "HEAD");
+		};
+		const onBranch = (path, name, sha) => {
+			assert.equal(git(path, "symbolic-ref", "--short", "HEAD"), name);
+			assert.equal(git(path, "rev-parse", "HEAD"), sha);
+		};
+		// Moved: a clean detached checkout and a clean one on a local main
+		// without its own commits.
+		assert.equal(detachedAt(clean), second);
+		assert.equal(detachedAt(onMain), second);
+		assert.equal(detachedAt(shadowed), second);
+		// Kept: local changes (also untracked files hidden from status), another
+		// branch, offline, or a local main with its own commits.
+		assert.equal(detachedAt(dirty), first);
+		assert.equal(git(dirty, "status", "--porcelain"), "M AGENTS.md");
+		assert.equal(detachedAt(hidden), first);
+		onBranch(branch, "work", first);
+		assert.equal(detachedAt(offline), first);
+		onBranch(dirtyMain, "main", first);
+		assert.equal(git(dirtyMain, "status", "--porcelain"), "M AGENTS.md");
+		onBranch(aheadMain, "main", ahead);
+		onBranch(parenthesized, "(detached)", first);
+		onBranch(swapped, "main", swappedOwn);
+		// Kept, without HEAD moving at all: a switch or a new file during the fetch.
+		onBranch(switched, "work", first);
+		assert.equal(
+			git(switched, "reflog", "-1", "--format=%gs", "HEAD"),
+			"checkout: moving from main to work",
+		);
+		assert.equal(detachedAt(touched), first);
+		assert.equal(git(touched, "status", "--porcelain"), "?? notes.txt");
+		// The local main branch is never moved, even by a configured mapping.
+		assert.equal(detachedAt(mapped), second);
+		for (const path of [
+			clean,
+			onMain,
+			dirty,
+			branch,
+			switched,
+			touched,
+			mapped,
+		])
+			assert.equal(git(path, "rev-parse", "refs/heads/main"), first);
+	}));
+
+test("the startup hook of a checkout left on a stale local main restores the latest detached HEAD", () =>
+	withDir((temporary) => {
+		// The hook runs its entry only when started by its real path.
+		const dir = realpathSync(temporary);
+		const git = (cwd, ...args) =>
+			execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" }).trim();
+		// The hook only acts in checkouts whose origin is this repository.
+		const origin = join(dir, "AgoraIO-Extensions", "agent-infra.git");
+		const seed = join(dir, "seed");
+		mkdirSync(origin, { recursive: true });
+		execFileSync("git", ["init", "-q", "--bare", "-b", "main", origin]);
+		execFileSync("git", ["init", "-q", "-b", "main", seed]);
+		// The local main already holds this refresh, as the registered hook
+		// command loads it from the checkout itself.
+		cpSync(
+			new URL("../scripts/dev-agents", import.meta.url),
+			join(seed, "scripts", "dev-agents"),
+			{ recursive: true },
+		);
+		mkdirSync(join(seed, ".github", "scripts"), { recursive: true });
+		cpSync(
+			new URL("../.github/scripts/pr-gates.mjs", import.meta.url),
+			join(seed, ".github", "scripts", "pr-gates.mjs"),
+		);
 		const commit = (message) => {
 			writeFileSync(join(seed, "AGENTS.md"), `${message}\n`);
-			git(seed, "add", "AGENTS.md");
+			git(seed, "add", "-A");
 			git(
 				seed,
 				"-c",
@@ -1688,31 +2113,29 @@ test("only a clean detached checkout is fast-forwarded to main", () =>
 			return git(seed, "rev-parse", "HEAD");
 		};
 		const first = commit("one");
-		const clone = (name) => {
-			const path = join(dir, name);
-			execFileSync("git", ["clone", "-q", origin, path]);
-			git(path, "checkout", "-q", "--detach", first);
-			return path;
-		};
-		const clean = clone("clean");
-		const dirty = clone("dirty");
-		const branch = clone("branch");
-		const offline = clone("offline");
-		writeFileSync(join(dirty, "AGENTS.md"), "local edit\n");
-		git(branch, "switch", "-q", "-c", "work");
-		git(offline, "remote", "set-url", "origin", join(dir, "missing.git"));
+		const checkout = join(dir, "checkout");
+		execFileSync("git", ["clone", "-q", origin, checkout]);
 		const second = commit("two");
-		for (const path of [clean, dirty, branch, offline])
-			refreshDetachedCheckout(path, {
-				fetchTimeout: 5_000,
-				checkoutTimeout: 5_000,
-			});
-		assert.equal(git(clean, "rev-parse", "HEAD"), second);
-		assert.equal(git(dirty, "rev-parse", "HEAD"), first);
-		assert.equal(git(dirty, "status", "--porcelain"), "M AGENTS.md");
-		assert.equal(git(branch, "rev-parse", "HEAD"), first);
-		assert.equal(git(branch, "symbolic-ref", "--short", "HEAD"), "work");
-		assert.equal(git(offline, "rev-parse", "HEAD"), first);
+		// Desktop left the checkout on its local main, one commit behind.
+		assert.equal(git(checkout, "symbolic-ref", "--short", "HEAD"), "main");
+		execFileSync(
+			process.execPath,
+			[join(checkout, "scripts", "dev-agents", "hook.mjs")],
+			{
+				input: JSON.stringify({
+					hook_event_name: "SessionStart",
+					source: "startup",
+					session_id: ACTIVE,
+					cwd: checkout,
+				}),
+				env: { ...process.env, DEV_AGENTS_STATE_DIR: join(dir, "state") },
+				encoding: "utf8",
+				timeout: 120_000,
+			},
+		);
+		assert.throws(() => git(checkout, "symbolic-ref", "-q", "HEAD"));
+		assert.equal(git(checkout, "rev-parse", "HEAD"), second);
+		assert.equal(git(checkout, "rev-parse", "refs/heads/main"), first);
 	}));
 
 // The Stop hook as Codex calls it: the entry point, its payload, and the

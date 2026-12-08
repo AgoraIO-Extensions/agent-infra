@@ -1,19 +1,22 @@
-# ADR-0061：部署逻辑由本仓库提供，部署仓库只保存环境数据
+# ADR-0061：agent-infra 的部署逻辑由本仓库提供
 
 状态：工作流 Spec §10.3 随本变更评审；迁移见 [#5072](https://github.com/AgoraIO-Extensions/agent-infra/issues/5072)。
 本 ADR 取代 [ADR-0055](0055-deploy-production-from-an-in-cluster-runner.md#按-tag-部署与-chart-分工)「按 tag 部署与 chart 分工」一节中的部署仓库分工。
+本决定适用于 agent-infra 自身的生产与预览部署及私有 helm 仓库的 `agent-infra/` 目录。
+Agents Anywhere 的 HCI 供应方部署职责见[工程 Spec §21.2.2](../architecture/SPEC-agent-infra-M1-engineering-architecture.md#2122-agents-anywhere-供应方部署)。
 
-ADR-0055 规定部署仓库只提供环境配置、私有渲染入口与密钥，但没有检查来维持这条边界。2026-11-18，部署仓库 PR #169
+ADR-0055 规定 agent-infra 的部署仓库目录只提供环境配置、私有渲染入口与密钥，但没有检查来维持这条边界。2026-11-18，部署仓库 PR #169
 把旧 lane 约 1.77 万行的发布脚本收为 221 行的 `deploy.sh`。执行器与 chart 迁入本仓库后，执行器仍调用部署仓库的
 `deploy.sh prod <command>`，新的部署能力继续加在 `deploy.sh` 与 `scripts/` 中。到 2026-12-04，这部分回到 1021 行的
 `deploy.sh` 加 93 个文件，约 7400 行逻辑、1.1 万行测试。部署逻辑因此要在两个仓库分别评审。部署仓库没有 CI，
 测试失败要靠人工运行才能发现（[#5043](https://github.com/AgoraIO-Extensions/agent-infra/issues/5043)）。执行器、
 chart 与部署逻辑的版本对应也只能靠测试夹具和文档维持。
 
-决定把部署逻辑全部迁入本仓库。`deploy.sh` 的各命令与 `scripts/*.mjs` 改写为 TypeScript，连同测试并入 `deploy/ack/`，
+决定把 agent-infra 的部署逻辑迁入本仓库。`deploy.sh` 的各命令与 `scripts/*.mjs` 改写为 TypeScript，连同测试并入 `deploy/ack/`，
 `verify-source.mjs` 与 `scripts/vendor/` 不迁移；
-runner 与监控的通用安装逻辑一并迁入；部署仓库自带的 chart 删除。部署仓库只保存环境数据、密钥，以及两类
-**环境适配代码**：员工目录源，以及 API 与 Worker 的环境配置模块。这两类代码对接公司内部系统和账号，本身就是环境
+runner 与监控的通用安装逻辑一并迁入，并删除部署仓库 `agent-infra/` 目录自带的 chart。
+该目录只保存环境数据、密钥，以及两类**环境适配代码**：员工目录源，以及 API 与 Worker 的环境配置模块。
+这两类代码对接公司内部系统和账号，本身就是环境
 配置。迁入的代码不写环境取值，一律从部署仓库读取，预览槽位 p1–p5 都能配置；执行器自身的凭据位置、身份与
 生产目标校验仍固定在受保护代码中。执行器运行所在受保护 main 提交的
 部署逻辑，部署仓库 main 只作数据输入。分批、冻结、兼容与直接删除的规则见
