@@ -122,9 +122,10 @@ export function requireSupplierWriteChartBinding(): void {
 
 export async function verifyProtectedNativeWrite(
 	kube: PortalTransport,
-	{ site, changes }: NativeWriteRequest,
+	request: NativeWriteRequest,
 	readWindow: () => Promise<string>,
 ) {
+	const { site } = request;
 	const reservation = await readWindow();
 	requireProtected(reservation === site.reservation, "HCI_NATIVE_WRITE_SCOPE_MISMATCH");
 	const [namespaceUid, release, live] = await Promise.all([
@@ -138,13 +139,14 @@ export async function verifyProtectedNativeWrite(
 		(await readWindow()) === reservation,
 		"HCI_NATIVE_WRITE_SCOPE_MISMATCH",
 	);
-	// Portal exposes Helm history/target differences and a separate admission status.
-	// Neither is the admitted result of the actual Helm three-way patch.
+	// The supplier route must authenticate the complete projection against the
+	// original request (including the approved Portal result digest). The
+	// current route has no source for this evidence.
 	return verifyNativePreservation({
+		requestDigest: digest(request),
 		historicalManifest: release.manifest,
-		...changes,
 		live,
-		proposed: null,
+		projection: null,
 	});
 }
 

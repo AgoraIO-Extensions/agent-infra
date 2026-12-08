@@ -78,17 +78,19 @@ Deployment 与实际 Pod 镜像、操作 PVC Bound，以及 Pod 容器使用的�
 
 进入 `ready` 前，执行器从当前 Helm release 读取历史清单，并直接 GET 固定
 namespace 中的原生 API Deployment、PostgreSQL StatefulSet 和 Redis StatefulSet。
-比较 Portal `updates` 的完整历史侧和实际 Helm 清单，保留对全部 Portal 变更的批准摘要校验。
-核对历史与目标的原生 Pod 模板，并用现场副本数校验目标容量。拟写入结果还需保留
-现场对象的 UID、resourceVersion、完整 spec 和副本数。持久记录只保存绑定摘要，不保存对象或 Secret 原文。
-摘要绑定原任务、候选、执行器、预检结果、排他窗口和 Helm revision。apply 在写提交意图前重读并核对相同证据。
+Portal 的脱敏 `diff`、`updates` 和 `manifests` 继续按批准摘要校验，执行器以任务预检摘要绑定这份批准。
+完整历史侧和实际 Helm 清单只在原获准受保护路径逐对象、逐字段核对，包含 Secret。
+私有预检清单、目标和准入后的拟写对象必须来自同一原 task、候选、排他窗口和 Helm revision，
+并与已批准预检绑定。现场原生工作负载是副本数和完整拟写对象的比较基线。七项允许的顶层
+发布注解分别按原任务解析出的 AppSuite、固定集群与 Helm 归属、任务有效 Helm 版本核对，
+其余字段保持一致，含 UID、resourceVersion、完整 spec、归属和未知元数据字段。
+持久记录只保存摘要。apply 在写提交意图前重读并核对同一证据。
 没有原生证据的旧 `ready` 记录不可推进提交，已有提交意图仍沿原任务对账。
 
-固定 DevPlat `v2.7.15` 的 Portal 响应只返回历史清单与目标清单的差异。它另外用 visitor 前的清单执行
-`kubectl apply --dry-run=server`，回读只保留成功状态。真正提交另读现场对象并生成 Helm 三方补丁，
-所返回的 Portal 字段没有包含这次补丁经准入后的完整拟写入对象。现有受保护执行入口因此返回
-`HCI_NATIVE_PROPOSED_WRITE_UNAVAILABLE`，直至原获准供应方通道提供可核实的拟写入证据。
-任务返回值、候选文件和 Helm 配置摘要均不能充当这份现场证据。
+固定 DevPlat `v2.7.15` 的 Portal 响应返回历史清单与目标清单的差异。它另用 visitor 前的清单执行
+`kubectl apply --dry-run=server`，回读只保留成功状态。正式提交另读现场对象并生成 Helm 三方补丁。
+原获准供应方通道当前缺少可核实的完整历史、目标与经实际准入的拟写证据。受保护执行入口返回
+`HCI_NATIVE_PROPOSED_WRITE_UNAVAILABLE`。任务响应、候选文件和 Helm 配置摘要均不能充当这份证据。
 现有 runner 继续仅依赖 Node 执行状态查询、对账及缺证拒绝。接入完整证据时，受保护 runner 需从仓库锁定依赖
 装配 `yaml` 解析器。比较入口在证据齐备时才加载它。
 [固定预检与提交](https://bitbucket.agoralab.co/projects/IPT/repos/devplat/browse/3rd/helm/pkg/action/upgrade.go?at=0aa97388c4c50cce61bbc947a0974d1e6a7c8473#357) ·

@@ -73,11 +73,11 @@ function workload(objectMap: ReturnType<typeof resources>, key: string) {
 		Array.isArray(containers) && containers.length > 0,
 		"HCI_NATIVE_WORKLOAD_SPEC_INVALID",
 	);
-	return { entry, spec, replicas, template };
+	return { entry, spec, replicas };
 }
 
 function observedWorkload(objectMap: ReturnType<typeof resources>, key: string) {
-	const { entry, spec, replicas } = workload(objectMap, key);
+	const { entry, replicas } = workload(objectMap, key);
 	const { uid, resourceVersion, deletionTimestamp } = object(entry.metadata);
 	requireEvidence(
 		typeof uid === "string" && uid.length > 0 &&
@@ -85,25 +85,57 @@ function observedWorkload(objectMap: ReturnType<typeof resources>, key: string) 
 		deletionTimestamp == null,
 		"HCI_NATIVE_WORKLOAD_IDENTITY_INVALID",
 	);
-	return { key, uid, resourceVersion, replicas, spec };
+	return { key, entry, replicas };
 }
 
-export async function verifyNativePreservation(input: {
-	historicalManifest: string;
+function withAnnotations(
+	entry: Record<string, unknown>,
+	annotations: Record<string, string>,
+) {
+	const metadata = object(entry.metadata);
+	return {
+		...entry,
+		metadata: {
+			...metadata,
+			annotations: { ...object(metadata.annotations ?? {}), ...annotations },
+		},
+	};
+}
+
+type ProtectedProjection = Readonly<{
+	requestDigest: string;
 	manifests: string;
 	updates: string;
+	proposed: readonly unknown[];
+	// Resolved from the authenticated Demeter task and effective Helm metadata
+	// (including Helm's appVersion normalization) on the protected path.
+	appSuite: string;
+	version: string;
+	appVersion: string;
+}>;
+
+export async function verifyNativePreservation(input: {
+	requestDigest: string;
+	historicalManifest: string;
 	live: readonly unknown[];
-	proposed: readonly unknown[] | null;
+	// The caller must obtain the full projection through the approved private
+	// route and verify its original task, candidate, request digest and site.
+	projection: ProtectedProjection | null;
 }) {
-	requireEvidence(input.proposed, "HCI_NATIVE_PROPOSED_WRITE_UNAVAILABLE");
+	const { projection } = input;
+	requireEvidence(projection, "HCI_NATIVE_PROPOSED_WRITE_UNAVAILABLE");
+	requireEvidence(
+		projection.requestDigest === input.requestDigest,
+		"HCI_NATIVE_WRITE_SCOPE_MISMATCH",
+	);
 	// The current supplier runner is dependency-free. Load the pinned repo
 	// parser only when the full evidence is available for comparison.
 	const { parseAllDocuments, parseDocument } = await import("yaml").catch(() => {
 		throw new Error("HCI_NATIVE_MANIFEST_PARSER_UNAVAILABLE");
 	});
 	const historical = manifestResources(input.historicalManifest, parseAllDocuments);
-	const rendered = manifestResources(input.manifests, parseAllDocuments);
-	const { updated, created, deleted, ...extra } = updateObject(input.updates, parseDocument);
+	const rendered = manifestResources(projection.manifests, parseAllDocuments);
+	const { updated, created, deleted, ...extra } = updateObject(projection.updates, parseDocument);
 	requireEvidence(
 		Array.isArray(updated) && Array.isArray(created) &&
 		(deleted === null || (Array.isArray(deleted) && deleted.length === 0)) &&
@@ -139,28 +171,66 @@ export async function verifyNativePreservation(input: {
 		[...views.keys(), ...additions.keys()].every((key) => rendered.has(key)),
 		"HCI_NATIVE_TARGET_MISMATCH",
 	);
+	const { appSuite, version, appVersion } = projection;
+	requireEvidence(
+		typeof appSuite === "string" && appSuite.length > 0 &&
+		typeof version === "string" && version.length > 0 &&
+		typeof appVersion === "string",
+		"HCI_NATIVE_TARGET_MISMATCH",
+	);
+	const renderAnnotations = {
+		"app.agoralab.co/appsuite": appSuite,
+		"app.agoralab.co/cluster": target.cluster,
+	};
+	const applyAnnotations = {
+		...renderAnnotations,
+		"meta.helm.sh/release-name": target.release,
+		"meta.helm.sh/release-namespace": target.namespace,
+		"meta.helm.sh/release-version": version,
+		"meta.helm.sh/release-appversion": appVersion,
+		"meta.helm.sh/release-appVersion": appVersion,
+	};
 	const live = resources(input.live);
-	requireEvidence(live.size === nativeWorkloads.length, "HCI_NATIVE_WORKLOAD_IDENTITY_INVALID");
-	const snapshots = nativeWorkloads.map(({ kind, name }) => {
+	const proposed = resources(projection.proposed);
+	requireEvidence(
+		live.size === nativeWorkloads.length && proposed.size === nativeWorkloads.length,
+		"HCI_NATIVE_WORKLOAD_IDENTITY_INVALID",
+	);
+	const comparisons = nativeWorkloads.map(({ kind, name }) => {
 		const key = resourceKey("apps/v1", kind, name);
 		const previous = workload(historical, key);
-		const manifest = workload(rendered, key);
-		const dryrun = workload(views, key);
 		const observed = observedWorkload(live, key);
+		const metadata = object(observed.entry.metadata);
+		const ownership = object(metadata.annotations ?? {});
 		requireEvidence(
-			digest(previous.template) === digest(dryrun.template) &&
-			digest(manifest.template) === digest(dryrun.template) &&
-			manifest.replicas === observed.replicas &&
-			dryrun.replicas === observed.replicas,
+			object(metadata.labels ?? {})["app.kubernetes.io/managed-by"] === "Helm" &&
+			(!Object.hasOwn(ownership, "meta.helm.sh/release-name") ||
+				ownership["meta.helm.sh/release-name"] === target.release) &&
+			(!Object.hasOwn(ownership, "meta.helm.sh/release-namespace") ||
+				ownership["meta.helm.sh/release-namespace"] === target.namespace),
+			"HCI_NATIVE_WORKLOAD_IDENTITY_INVALID",
+		);
+		const capacityAdjustedHistory = {
+			...previous.entry,
+			spec: { ...previous.spec, replicas: observed.replicas },
+		};
+		requireEvidence(
+			digest(workload(rendered, key).entry) === digest(withAnnotations(capacityAdjustedHistory, renderAnnotations)) &&
+			digest(workload(views, key).entry) === digest(withAnnotations(capacityAdjustedHistory, applyAnnotations)),
 			"HCI_NATIVE_TARGET_DRIFT",
 		);
-		return observed;
+		const admitted = observedWorkload(proposed, key);
+		requireEvidence(
+			digest(admitted.entry) === digest(withAnnotations(observed.entry, applyAnnotations)),
+			"HCI_NATIVE_PROPOSED_WRITE_DRIFT",
+		);
+		return { key, observed: observed.entry, admitted: admitted.entry };
 	});
-	const proposed = resources(input.proposed);
-	requireEvidence(proposed.size === snapshots.length, "HCI_NATIVE_WORKLOAD_IDENTITY_INVALID");
-	for (const snapshot of snapshots) {
-		const result = observedWorkload(proposed, snapshot.key);
-		requireEvidence(digest(result) === digest(snapshot), "HCI_NATIVE_PROPOSED_WRITE_DRIFT");
-	}
-	return digest({ history: digest(input.historicalManifest), snapshots });
+	return digest({
+		requestDigest: input.requestDigest,
+		history: digest(input.historicalManifest),
+		manifests: digest(projection.manifests),
+		updates: digest(projection.updates),
+		comparisons,
+	});
 }

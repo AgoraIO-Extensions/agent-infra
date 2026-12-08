@@ -70,7 +70,7 @@ export type NativeWriteRequest = Readonly<{
 	taskId: string;
 	candidate: string;
 	site: Site;
-	changes: Readonly<{ manifests: string; updates: string }>;
+	dryrunResultDigest: string;
 }>;
 
 type Phase =
@@ -320,7 +320,7 @@ function validatedDryrunResult(
 			digest({ diff, updates, manifests }) === candidate.allowedChangesDigest,
 		"PORTAL_DRYRUN_DIFF_MISMATCH",
 	);
-	return { taskDigest: digest(task), changes: { manifests, updates } };
+	return digest(task);
 }
 
 export async function verifySupplierVacancy(
@@ -647,19 +647,19 @@ export async function publish(
 			observed?.status === "dryrun-successful",
 			"PORTAL_DRYRUN_REQUIRED",
 		);
-		const dryrun = validatedDryrunResult(observed.task, candidate);
+		const dryrunResultDigest = validatedDryrunResult(observed.task, candidate);
 		rejectUnless(
-			dryrun.taskDigest === plan.dryrunResultDigest,
+			dryrunResultDigest === plan.dryrunResultDigest,
 			"PORTAL_DRYRUN_DIFF_MISMATCH",
 		);
-		return dryrun;
+		return dryrunResultDigest;
 	}
-	async function checkNativeWrite(site: Site, dryrun: ReturnType<typeof validatedDryrunResult>) {
+	async function checkNativeWrite(site: Site, dryrunResultDigest: string) {
 		const evidence = await supplier.verifyNativeWrite({
 			taskId: plan.taskId,
 			candidate: plan.candidate,
 			site,
-			changes: dryrun.changes,
+			dryrunResultDigest,
 		});
 		rejectUnless(typeof evidence === "string" && sha256.test(evidence), "HCI_NATIVE_WRITE_EVIDENCE_INVALID");
 		return digest({
@@ -667,7 +667,7 @@ export async function publish(
 			executor: plan.executor,
 			taskId: plan.taskId,
 			site,
-			dryrunResultDigest: dryrun.taskDigest,
+			dryrunResultDigest,
 			evidence,
 		});
 	}
@@ -721,12 +721,12 @@ export async function publish(
 					task?.status === "dryrun-successful",
 					"PORTAL_DRYRUN_REQUIRED",
 				);
-				const dryrun = validatedDryrunResult(task.task, candidate);
-				const nativeWriteDigest = await checkNativeWrite(site, dryrun);
+				const dryrunResultDigest = validatedDryrunResult(task.task, candidate);
+				const nativeWriteDigest = await checkNativeWrite(site, dryrunResultDigest);
 				await update({
 					phase: "ready",
 					dryrunStatus: task.status,
-					dryrunResultDigest: dryrun.taskDigest,
+					dryrunResultDigest,
 					nativeWriteDigest,
 				});
 			} else {
@@ -744,10 +744,10 @@ export async function publish(
 	);
 	const { site } = await checkSite();
 	task = await inspect();
-	const dryrun = checkReadyResult(task);
+	const dryrunResultDigest = checkReadyResult(task);
 	rejectUnless(sha256.test(plan.nativeWriteDigest ?? ""), "HCI_NATIVE_WRITE_EVIDENCE_MISSING");
 	rejectUnless(
-		(await checkNativeWrite(site, dryrun)) === plan.nativeWriteDigest,
+		(await checkNativeWrite(site, dryrunResultDigest)) === plan.nativeWriteDigest,
 		"HCI_NATIVE_WRITE_EVIDENCE_DRIFT",
 	);
 	await update({

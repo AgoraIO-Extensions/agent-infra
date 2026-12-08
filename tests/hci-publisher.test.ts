@@ -12,6 +12,7 @@ import {
 	type ClosedFailure,
 	chartCommit,
 	type JournalRecord,
+	type NativeWriteRequest,
 	type PublisherRuntime,
 	publish,
 	type Site,
@@ -1191,6 +1192,31 @@ test("a successful Portal dryrun cannot become ready without native write eviden
 		"dryrunning",
 	);
 	assert(!requests.some((path) => path.endsWith("/commit")));
+});
+
+test("the protected writer gets the approved Portal result binding without Portal object bodies", async () => {
+	const { input, runtime } = publicationFixture();
+	const requests: NativeWriteRequest[] = [];
+	const verified = {
+		...runtime,
+		async verifyNativeWrite(request: NativeWriteRequest) {
+			requests.push(request);
+			return "e".repeat(64);
+		},
+	};
+	await publish("plan", input, verified);
+	const entry = await runtime.journal.read(input.candidateDigest);
+	assert(entry);
+	await publish("apply", input, verified);
+	const request = {
+		taskId: entry.plan.taskId,
+		candidate: input.candidateDigest,
+		site: await runtime.readSite(
+			await runtime.approvedCandidate(input.privateCommit),
+		),
+		dryrunResultDigest: entry.plan.dryrunResultDigest,
+	};
+	assert.deepEqual(requests, [request, request]);
 });
 
 test("native write proof drift blocks commit without recording a write intent", async () => {

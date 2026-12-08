@@ -621,10 +621,7 @@ test("the protected runtime refuses a Portal preview even with verified live and
 					nativeConfig: digest({ native: "fixture" }),
 					materials: "b".repeat(64),
 				},
-				changes: {
-					manifests: "preview fixture",
-					updates: "historic-to-target fixture",
-				},
+				dryrunResultDigest: "c".repeat(64),
 			},
 			async () => {
 				windows++;
