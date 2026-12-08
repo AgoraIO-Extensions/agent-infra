@@ -5996,82 +5996,10 @@ rollback 当作旧 lane 数据恢复。当前 lane 的 A1 数据不进入新 rel
 
 #### 21.2.2 Agents Anywhere 供应方部署
 
-Agents Anywhere 外接 Runtime 沿[外部服务接入契约](#923-外部服务接入契约)登记与派发。供应方在现有 HCI
-release 并列部署独立 Adapter，保留原生 API、OIDC、PostgreSQL、Redis、卷和现有配置。供应方发布的固定目标、
-触发审批、Portal 接口和恢复流程由[工作流 Spec §10.5](SPEC-ai-native-development-workflow.md#105-agents-anywhere-hci-供应方发布)定义。
-
-- **制品来源。** 首次 Adapter 安装使用本仓库 `deploy/hci/chart` 的 `agents-anywhere` Chart 0.2.8。
-  该版本从已发布 0.2.7 的可核对 Chart 源码派生。0.2.7 的原 Git 提交
-  `5c3f22d1d4b7d264290a6a1a6105544b08bfbb61`、原 Chart 路径 `agents-anywhere`、OCI manifest
-  `sha256:04c050c521d660eba172c74f73a2a06d7e4684368d672172e98b5b62e715c80c` 和包摘要
-  `sha256:64efb5ab420beed10ff2f1f1f337e02745f1f4ba5efba3b23b9e7221366f3dc8` 保留为历史对照。
-  此版本变更了原生 API Pod 模板，不能作为首次候选。
-  0.2.8 由托管发布流程从独立评审并合入受保护 `main` 的 exact commit 打包并发布不可变 OCI 制品。
-  Chart 目录和包只包含经过评审的 Chart 文件及无秘密默认值。私有仓只保存环境配置和受保护材料引用，
-  原生生效配置及秘密沿原受保护渲染渠道供给。
-  发布回执绑定 Git repo、branch、commit、chart path、Chart 版本、OCI 制品地址、manifest 摘要及包摘要。
-  回执产生后，经评审将其真实值绑定到执行器与私有候选。回执缺失、来源未绑定、来源漂移或包不符即拒绝候选。
-  Portal 将 Git Chart 的 repo、branch、commit、chart path 和同提交的非秘密 values files 交给 Demeter。
-  发布包只作来源证明。启用前验证实际 Portal/Demeter 完整加载清单与包一致，比较 `Chart.yaml` 的解析值，
-  其余文件逐字节比较，并核实加载、归档和渲染边界排除受保护材料。任一证据缺失即拒绝候选。
-- **镜像。** 使用已发布的 Adapter，source `17da63a6f600c844d5365290c1e754ae2554a6b2`。固定引用如下，发布时核对实际 Pod 的镜像 digest。
-
-  ```text
-  ghcr.io/agoraio-extensions/agent-infra/agents-anywhere-adapter@sha256:c5df85a90ba4e84110e7e444c127126e9807cd30a459ad0cefd2d8091dada6ab
-  ```
-
-- **材料与原生资源。** Adapter 模板挂载 `agents-anywhere-adapter-accounts` 的 `accounts.json`、`employee-grant.json`、
-  `worker-token` 和独立操作 PVC `agents-anywhere-adapter-operations`，两者由受保护材料入口预先供应。
-  Secret 只读挂载到 `/run/agents-anywhere`，PVC 挂载到 `/var/lib/agents-anywhere-adapter`。
-  Adapter 使用单副本 Recreate 并禁用 ServiceAccount Token 自动挂载。员工与设备、Runtime、项目的映射
-  及认证复用原获准材料。原生 Chart 把服务器、数据库与 Redis 等凭据渲染为 Secret 的 `stringData`，
-  Portal 的 Git values file 标记为非秘密。优先复用原受保护渲染，核对现有 Secret 语义和生效值。
-  在启用 Portal 前，供应方须证明秘密沿获准私有渠道供给，明文不会进入 Portal 请求载荷、Git values、
-  release/cluster custom values、task override 或 Portal/Demeter 服务端日志、错误和审计记录。
-  Portal 会保存 Demeter 返回的 Diff、Manifests 和 Updates，并可经任务详情查询。须验证预检和提交产物在
-  进入 Portal 持久化、日志和详情响应之前已移除凭据，包含 Secret 与 diff 中的历史值。CI 侧脱敏不能替代
-  上游保护。任何一段缺少获准路径的证据即暂停 Portal 候选。
-- **兼容与写入范围。** 对 Kubernetes 1.16.14 检查渲染清单及实际 discovery/准入，包括旧版 Ingress、
-  PodDisruptionBudget 与现有 Kong CRD。首次计划将完整候选清单与当前原生 release 对照。业务差异仅限
-  新增已批准的 Adapter Workload、Service 和具名材料，以及在原免 OIDC 验证的 Ingress 追加获准的
-  Adapter 路由。原路由、原生对象的业务字段、已有卷及原生 API、PostgreSQL、Redis 的完整 Pod 模板
-  须保持一致。
-  以原生基线 Chart 0.2.5 / revision 23 确认原生对象标签和 API checksum 的渲染兼容性，预检仍以实际
-  release 为准。原生 API 的 checksum 继续随实际 ConfigMap 和 Secret 渲染内容计算。Chart 制品版本、
-  Demeter 在渲染前覆盖的 Helm Chart version 和 appVersion 均不得改变原生渲染。
-  以无凭据 fixture 验证开关 Adapter 时两个 checksum 均保持稳定，原生配置或秘密变化时对应 checksum
-  随之变化。固定 checksum、重复 YAML 键或原生 Pod 滚动均拒绝。
-- **升级溯源元数据。** 按 DevPlat `v2.7.15`（`0aa97388c4c50cce61bbc947a0974d1e6a7c8473`）
-  的固定路径升级现有 release。核对经过 Demeter 后渲染和容量保留的 `manifests`，以及再经 Helm visitor
-  处理的目标对象和对应 `diff`、`updates`。原生对象只允许以下顶层 `metadata.annotations`
-  随批准的发布阶段补入或更新。历史侧仍与回读的 Helm 基线完整核对。
-  - `app.agoralab.co/appsuite` 和 `app.agoralab.co/cluster` 必须等于原任务绑定的 Demeter AppSuite
-    和目标集群。两项由 Demeter 后渲染器写入。
-  - `meta.helm.sh/release-name` 和 `meta.helm.sh/release-namespace` 必须等于固定 Helm release
-    和 namespace。保留现有 Helm 归属。两项由 Helm 归属 visitor 写入。
-  - `meta.helm.sh/release-version` 必须等于有效 Helm Chart version。
-    `meta.helm.sh/release-appversion` 和 `meta.helm.sh/release-appVersion` 必须同时等于有效 appVersion。
-    三项由 Helm 版本 visitor 写入。有效版本采用原 Portal task 快照非空的 `release_version`、
-    `app_version`，空字段沿用已核验包中的 Chart 元数据。按固定 Helm 规则将 appVersion 的 Unicode
-    空白替换为空格并移除不可打印字符。Helm release 保存覆盖后的 Chart 元数据，预检和提交回读按原 task
-    导出的有效版本校验。另行校验制品包版本 0.2.8、不可变来源及 Helm revision。
-
-  完整比较其余字段。标准 Helm visitor 写入的 `app.kubernetes.io/managed-by` 须保持现有 `Helm` 值。
-  后渲染器设置或删除 Pod placement 后，Pod 模板仍须完全一致。额外登记注解、归属漂移或未知字段若引入
-  其他差异，均拒绝候选。
-- **现场模板保留。** 在同一排他窗口内分别完整核对 Helm 历史清单、预检目标和由提交路径产生的拟写入对象。
-  预检历史侧仍须与当次回读的 Helm 清单逐对象逐字段相符。升级预检按历史清单生成差异，实际提交会读取现场对象，
-  用历史、候选和现场对象计算三方补丁。以现场原生 workload 的 UID、resourceVersion、完整 Pod 模板和
-  `.spec.replicas` 为基准，核对按固定提交流程及实际准入计算的拟写入结果。容量保留使用现场副本数。
-  即使历史副本数不同，目标和拟写入结果也须等于现场值，历史侧仍按原值核对。原生拟写入 Pod 模板须与
-  现场模板完全相同。将证据与原 task、候选和 Helm revision 绑定，提交前重读现场对象、复核拟写入结果。
-  证据缺失、对象身份或版本漂移、模板不符时拒绝提交。Helm 配置摘要只绑定 release 配置。
-- **授权边界。** 共享 namespace 中，顶层 create 不能由 `resourceNames` 限名。Helm Secret history 涉及按标签查询及创建动态
-  revision Secret，能写 Pod 模板的
-  身份可以间接接触同 namespace 可挂载的 Secret、PVC 和 ServiceAccount。实际权限须基于所选执行身份和
-  准入规则验证，不能用标签、名称限制或 Adapter 禁用 Token 自动挂载来证明 release 隔离。
-  [Kubernetes RBAC](https://kubernetes.io/docs/reference/access-authn-authz/rbac/#referring-to-resources)、
-  [工作负载权限边界](https://kubernetes.io/docs/concepts/security/rbac-good-practices/#workload-creation)。
+Agents Anywhere 的 HCI 部署由供应方在私有 helm 仓库独立维护，范围包括 Helm chart、部署脚本、校验、环境配置、秘密和发布操作。
+供应方发布独立于本仓库的 GitHub Actions、Environment、runner、候选提交、PR 评审、Chart OCI 发布回执及跨仓 Gate。
+供应方就绪后，平台通过[外部服务接入契约](#923-外部服务接入契约)登记、发现和派发。
+接入继续遵守当前主体授权、供应方实例与资源绑定、个人会话隔离及凭据边界。
 
 ### 21.3 本地开发
 
