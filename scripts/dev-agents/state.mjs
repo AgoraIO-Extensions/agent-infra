@@ -474,6 +474,7 @@ export function markBlocked(
 	ids,
 	blocked = sessionBlocked,
 	turnAt = lastTurnAt,
+	previous = () => undefined,
 ) {
 	for (const id of ids) {
 		const entry = sessions.get(id);
@@ -483,10 +484,14 @@ export function markBlocked(
 		} catch {
 			entry.blocked = false;
 		}
+		// A turn time that cannot be read is the one `previous` read before,
+		// so a failed read does not change the session's status; with none,
+		// the newest rollout write stands in for it (`undefined`).
 		try {
 			entry.turnAt = turnAt(entry.path);
 		} catch {
-			entry.turnAt = null;
+			entry.turnAt = previous(id);
+			entry.turnUnread = true;
 		}
 	}
 	return sessions;

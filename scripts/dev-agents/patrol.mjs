@@ -2157,7 +2157,28 @@ export async function patrol({
 			...Object.values(cache).map((item) => item?.session),
 			...[...(claims?.values() ?? [])].map((item) => item.claim),
 		]);
-		markBlocked(snapshot.sessions, owning, codex.blocked, codex.turnAt);
+		// A turn time this round cannot read is the one read the round before,
+		// so a read error leaves the session's status as it was (#5435).
+		const turnsPath = join(dir, "patrol", "turns.json");
+		let turns = {};
+		try {
+			turns = readJson(turnsPath, {});
+		} catch {
+			// A corrupt file holds no earlier turn times.
+		}
+		markBlocked(snapshot.sessions, owning, codex.blocked, codex.turnAt, (id) =>
+			Object.hasOwn(turns, id) ? turns[id] : undefined,
+		);
+		if (!dryRun) {
+			const read = {};
+			for (const id of owning) {
+				const entry = snapshot.sessions.get(id);
+				if (entry?.turnUnread && Object.hasOwn(turns, id)) read[id] = turns[id];
+				else if (!entry?.turnUnread && entry?.turnAt !== undefined)
+					read[id] = entry.turnAt;
+			}
+			writeJson(turnsPath, read);
+		}
 		// With the Issues read, routing uses only open Issues and their §5.3
 		// owners; without them, the cache as it is.
 		const reconciled = claims ? reconcileOwners(cache, claims, status) : null;
