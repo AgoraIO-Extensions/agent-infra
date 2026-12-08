@@ -119,7 +119,9 @@ description: 推进一个 Issue 或一张地图到合入、部署与验收，或
      --reversible yes|no [--deadline <带时区的 ISO 时间>|none]
    ```
 
-   用户答复后，当轮把答复写进该 Issue 正文的「已定 / 不做」一节，再把人工事项标为 resolved。
+   用户可以在任意会话答复：收到答复的会话执行 `node scripts/dev-agents/state.mjs answer human-<n> "<答复原文>" --from user`，
+   人工事项随之标为 resolved，等它的 Issue 的负责会话收到含答复原文的通知。负责会话（包括自己收到答复时）当轮把答复写进该 Issue
+   正文的「已定 / 不做」一节。
    缺项或原因不符时登记被拒，这件事由本会话自己处理。巡检把登记的事项推送给用户，不需要本会话另行汇报；到复查时间
    （可用 `--check-at` 指定）叫回本会话核对。处理完后 `state.mjs blocker update human-<n> resolved --conclusion "<结果>"`。
    已关闭 Issue 上现场 AC 的人工步骤不登记，由 Daily 验收会话汇总给用户。

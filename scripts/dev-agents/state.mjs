@@ -1477,6 +1477,78 @@ export function notifyOwner(
 	};
 }
 
+// answerAsk() records the answer to a person's task from any session (the
+// caller, or `user`), resolves it, and tells the owner of each Issue that
+// waits on it, which writes the answer into the Issue's 「已定 / 不做」 section
+// (ADR-0064). A key that is not a person's task, does not exist or is
+// already resolved is refused.
+export function answerAsk(
+	key,
+	text,
+	{
+		from = process.env.CODEX_THREAD_ID || "user",
+		dir = stateDir(),
+		now = new Date(),
+		notify = notifyOwner,
+	} = {},
+) {
+	if (!/^human-[A-Za-z0-9._-]+$/.test(String(key ?? "")))
+		throw new Error(
+			`STATE_ANSWER_KEY_INVALID: ${key} 不是人工事项；只有 human-* 卡点可以答复`,
+		);
+	const answer = String(text ?? "").trim();
+	if (!answer) throw new Error("STATE_ANSWER_EMPTY: 写明答复原文");
+	assertRedacted(answer);
+	if (!SESSION_ID.test(String(from ?? "")))
+		throw new Error(`STATE_ANSWER_FROM_INVALID: ${from}`);
+	// A Codex session answers as itself, or records that the user answered
+	// (`--from user`); the notice comes from the session either way.
+	const self = process.env.CODEX_THREAD_ID;
+	if (self && from !== self && from !== "user")
+		throw new Error(`STATE_ANSWER_FROM_MISMATCH: 本会话是 ${self}`);
+	const sender = self || from;
+	const path = blockerPath(dir, key);
+	const record = withLock(dir, `blocker-${key}`, () => {
+		const current = readJson(path, null);
+		if (!current)
+			throw new Error(
+				`STATE_ANSWER_MISSING: 没有人工事项 ${key}；用 \`state.mjs blocker list\` 查看未解决的 human-*`,
+			);
+		if (current.status === "resolved")
+			throw new Error(
+				`STATE_ANSWER_RESOLVED: ${key} 已在 ${current.updatedAt ?? "之前"} 解决，不再记录答复`,
+			);
+		Object.assign(current, {
+			status: "resolved",
+			updatedAt: utcNow(now),
+			answer: { text: answer, from, at: utcNow(now) },
+			conclusion: `${from === "user" ? "用户" : `会话 ${from}`}答复：${answer}`,
+		});
+		writeAtomic(path, `${JSON.stringify(current, null, 2)}\n`);
+		return current;
+	});
+	const notified = [];
+	const errors = [];
+	for (const issue of record.waiting ?? []) {
+		const target = owner(issue, { dir })?.session;
+		// The owner answering its own task needs no notice.
+		if (!target || target === sender) continue;
+		try {
+			notify(
+				issue,
+				`人工事项 ${key} 已由${from === "user" ? "用户" : `会话 ${from} `}答复：${answer}。下一步：按 ADR-0064 当轮把答复写进 #${issue} 正文的「已定 / 不做」一节，再按答复继续推进。`,
+				{ from: sender, key: "answer", dir, now },
+			);
+			notified.push({ issue, session: target });
+		} catch (error) {
+			errors.push(
+				`#${issue}: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`,
+			);
+		}
+	}
+	return { answered: key, from, notified, errors };
+}
+
 export function renderNotices(notices) {
 	if (notices.length === 0) return "";
 	return [
@@ -1555,6 +1627,9 @@ const usage = `用法（状态目录默认 ~/.local/state/dev-agents/agent-infra
                                                             可回退时答复期限缺省 24 小时；不可回退、身份动作和不可逆操作没有期限
   state.mjs blocker update <key> <located|waiting|resolved> [--conclusion <text>]
   state.mjs blocker list
+  state.mjs answer <human-key> <答复> [--from <本会话 ID>|user]
+                                                            在任意会话记下人工事项的答复（答复原文与来源，缺省取 CODEX_THREAD_ID，
+                                                            不在 Codex 会话里为 user），把它标为 resolved，并通知等它的 Issue 的负责会话
   state.mjs notify <issue> <text> [--from <本会话 ID>] [--key <话题>] [--ttl <小时>]
                                                             把消息交给该 Issue 的负责会话（代替会话间消息工具；默认取 CODEX_THREAD_ID）。
                                                             同一发送方关于同一 Issue（和话题）只保留最新一条，内容写当前完整状态；
@@ -1718,6 +1793,14 @@ export function main(argv = process.argv.slice(2), out = console.log) {
 		);
 	} else if (command === "blocker" && params[0] === "list")
 		out(JSON.stringify(listBlockers(), null, 2));
+	else if (command === "answer")
+		out(
+			JSON.stringify(
+				answerAsk(params[0], params.slice(1).join(" "), {
+					...(from ? { from } : {}),
+				}),
+			),
+		);
 	else if (command === "notify")
 		out(
 			JSON.stringify(

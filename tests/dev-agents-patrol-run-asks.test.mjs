@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { peekNotices } from "../scripts/dev-agents/state.mjs";
 import {
 	ASK_ARGS,
 	ASK_FIELDS,
@@ -78,7 +79,7 @@ test("a person's task registered before wait conditions goes back to its owner o
 		await run.round(new Date(day.getTime() + 26 * HOUR));
 		assert.deepEqual(run.messages.map(items), [
 			[
-				"- 需要你：确认旧批次可以删除（#551；不可逆操作需要确认）。推荐：同意。不做会怎样：这一步一直停着。可回退：否；没有答复期限。key：human-551。",
+				'- 需要你：确认旧批次可以删除（#551；不可逆操作需要确认）。推荐：同意。不做会怎样：这一步一直停着。可回退：否；没有答复期限。key：human-551。答复方式：在任意会话说出答复，由该会话执行 `node scripts/dev-agents/state.mjs answer human-551 "<答复>" --from user`。',
 			],
 		]);
 	} finally {
@@ -140,7 +141,7 @@ test("a person's task reaches the user as request, recommendation, what happens 
 			await run.round(new Date(day.getTime() + hours * HOUR));
 		assert.deepEqual(run.messages.map(items), [
 			[
-				"- 需要你：是否保留对模型账户维护方的依赖（#561；需要改 AC 或产品范围的决定）。推荐：不保留，改用本仓库已有的测试账户完成验证。不做会怎样：Agent 新建验证一直停在等待维护方确认。可回退：是；答复期限：2026-12-31T02:00:00Z。key：human-561。",
+				'- 需要你：是否保留对模型账户维护方的依赖（#561；需要改 AC 或产品范围的决定）。推荐：不保留，改用本仓库已有的测试账户完成验证。不做会怎样：Agent 新建验证一直停在等待维护方确认。可回退：是；答复期限：2026-12-31T02:00:00Z。key：human-561。答复方式：在任意会话说出答复，由该会话执行 `node scripts/dev-agents/state.mjs answer human-561 "<答复>" --from user`。',
 			],
 		]);
 		assert.equal(
@@ -213,7 +214,7 @@ test("one patrol round tells the user only the person's task and each session on
 		assert.deepEqual(report.errors, []);
 		assert.equal(run.messages.length, 1);
 		assert.deepEqual(items(run.messages[0]), [
-			"- 需要你：在 Chrome 里点一次轮换并接收（#101；只有用户本人能做的身份动作）。推荐：同意。不做会怎样：这一步一直停着。可回退：否；没有答复期限。key：human-101。",
+			'- 需要你：在 Chrome 里点一次轮换并接收（#101；只有用户本人能做的身份动作）。推荐：同意。不做会怎样：这一步一直停着。可回退：否；没有答复期限。key：human-101。答复方式：在任意会话说出答复，由该会话执行 `node scripts/dev-agents/state.mjs answer human-101 "<答复>" --from user`。',
 		]);
 		assert.deepEqual(
 			run.notices(OTHER).map((item) => item.key),
@@ -260,10 +261,10 @@ test("an external party's task reaches the user as new, then as a reminder after
 		await run.round(new Date(now.getTime() + 73 * HOUR));
 		assert.deepEqual(run.messages.map(items), [
 			[
-				"- 需要外部方 阿里云 ECI 技术支持：回复 unshare 被拒的限制来源（#104；新登记）。推荐：同意。不做会怎样：这一步一直停着。可回退：否；没有答复期限。key：human-104。",
+				'- 需要外部方 阿里云 ECI 技术支持：回复 unshare 被拒的限制来源（#104；新登记）。推荐：同意。不做会怎样：这一步一直停着。可回退：否；没有答复期限。key：human-104。答复方式：在任意会话说出答复，由该会话执行 `node scripts/dev-agents/state.mjs answer human-104 "<答复>" --from user`。',
 			],
 			[
-				"- 需要外部方 阿里云 ECI 技术支持：回复 unshare 被拒的限制来源（#104；已等 73 小时没有更新，可以去催一下）。推荐：同意。不做会怎样：这一步一直停着。可回退：否；没有答复期限。key：human-104。",
+				'- 需要外部方 阿里云 ECI 技术支持：回复 unshare 被拒的限制来源（#104；已等 73 小时没有更新，可以去催一下）。推荐：同意。不做会怎样：这一步一直停着。可回退：否；没有答复期限。key：human-104。答复方式：在任意会话说出答复，由该会话执行 `node scripts/dev-agents/state.mjs answer human-104 "<答复>" --from user`。',
 			],
 		]);
 	} finally {
@@ -294,9 +295,90 @@ test("an external party's task registered while a round runs reaches the user on
 		await run.round(new Date(started.getTime() + 15 * 60_000));
 		assert.deepEqual(run.messages.map(items), [
 			[
-				"- 需要外部方 阿里云 ECI 技术支持：回复 unshare 被拒的限制来源（#104；新登记）。推荐：同意。不做会怎样：这一步一直停着。可回退：否；没有答复期限。key：human-104。",
+				'- 需要外部方 阿里云 ECI 技术支持：回复 unshare 被拒的限制来源（#104；新登记）。推荐：同意。不做会怎样：这一步一直停着。可回退：否；没有答复期限。key：human-104。答复方式：在任意会话说出答复，由该会话执行 `node scripts/dev-agents/state.mjs answer human-104 "<答复>" --from user`。',
 			],
 		]);
+	} finally {
+		run.close();
+	}
+});
+
+// #5319: a person's task can be answered from any session.
+test("a person's task answered from any session is resolved with the answer and its source, and the owner is told the answer", async () => {
+	const run = harness({
+		sessions: {
+			[OWNER]: { mtimeMs: Date.now() - HOUR },
+			[OTHER]: { mtimeMs: Date.now() - HOUR },
+		},
+	});
+	const register = (issue) =>
+		run.state(
+			...["blocker", "open", `human-${issue}`, "--agent", "main"],
+			...["--issue", String(issue), "--who", "user"],
+			...["--action", "是否保留对模型账户维护方的依赖", "--reason", "scope"],
+			...ASK_ARGS,
+		);
+	const told = () =>
+		peekNotices(OWNER, { dir: run.dir })
+			.filter((item) => item.text.includes("已由"))
+			.map((item) => item.text);
+	try {
+		run.state("own", "591", "--session", OWNER);
+		run.state("own", "592", "--session", OWNER);
+		register(591);
+		register(592);
+		// Another main session relays the answer: the source is that session.
+		const answered = JSON.parse(
+			run.stateAs(OTHER, "answer", "human-591", "保留，我来联系维护方"),
+		);
+		assert.deepEqual(answered.notified, [{ issue: 591, session: OWNER }]);
+		const record = run.blocker("human-591");
+		assert.equal(record.status, "resolved");
+		assert.deepEqual(record.answer, {
+			text: "保留，我来联系维护方",
+			from: OTHER,
+			at: record.updatedAt,
+		});
+		// Outside a Codex session the answer is the user's.
+		run.state("answer", "human-592", "不保留，改用已有测试账户");
+		assert.equal(run.blocker("human-592").answer.from, "user");
+		const notices = told();
+		assert.equal(notices.length, 2);
+		assert.match(
+			notices.join("\n"),
+			new RegExp(
+				`人工事项 human-591 已由会话 ${OTHER} 答复：保留，我来联系维护方。下一步：按 ADR-0064 当轮把答复写进 #591 正文的「已定 / 不做」一节`,
+			),
+		);
+		assert.match(
+			notices.join("\n"),
+			/人工事项 human-592 已由用户答复：不保留，改用已有测试账户。/,
+		);
+		// A key that does not exist, is resolved or is not a person's task is
+		// refused, and so is an empty answer.
+		assert.match(
+			run.rejects("answer", "human-599", "同意"),
+			/STATE_ANSWER_MISSING: 没有人工事项 human-599/,
+		);
+		assert.match(
+			run.rejects("answer", "human-591", "再答一次"),
+			/STATE_ANSWER_RESOLVED: human-591 已在 \S+ 解决/,
+		);
+		assert.match(
+			run.rejects("answer", "pr-12", "同意"),
+			/STATE_ANSWER_KEY_INVALID: pr-12 不是人工事项/,
+		);
+		assert.match(run.rejects("answer", "human-592"), /STATE_ANSWER_EMPTY/);
+		assert.equal(run.blocker("human-591").answer.text, "保留，我来联系维护方");
+		// A resolved task is no longer pushed; an open one says how to answer.
+		register(593);
+		await run.round(new Date());
+		assert.equal(run.messages.length, 1);
+		assert.match(
+			run.messages[0],
+			/key：human-593。答复方式：在任意会话说出答复，由该会话执行 `node scripts\/dev-agents\/state\.mjs answer human-593 "<答复>" --from user`。/,
+		);
+		assert.doesNotMatch(run.messages[0], /human-59[12]/);
 	} finally {
 		run.close();
 	}

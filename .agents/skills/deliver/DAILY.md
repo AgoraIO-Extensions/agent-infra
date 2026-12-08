@@ -70,6 +70,7 @@
    本轮通过、失败（附新 Issue）、未部署和未就绪的数量，
    以及每个需要用户参与的步骤：做什么、在哪做、截止时间。这些步骤不登记为卡点。另列出尚未答复的人工事项
    （`state.mjs blocker list` 中未解决的 `human-*`）：请求、推荐答案、已等多久与 key，写法按
-   [ADR-0064](../../../docs/adr/0064-human-asks-are-written-for-the-user.md)。
+   [ADR-0064](../../../docs/adr/0064-human-asks-are-written-for-the-user.md)，并写明答复方式：用户在任意会话说出答复，
+   由该会话执行 `node scripts/dev-agents/state.mjs answer <key> "<答复原文>" --from user`。
 
 完成条件：每条待验 AC 都有通过、失败转出、未部署、未就绪或等用户之一的结果，用户已收到本轮汇总。
