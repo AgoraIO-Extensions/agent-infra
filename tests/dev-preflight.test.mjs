@@ -14,6 +14,19 @@ import {
 
 const sourceSha = "a".repeat(40);
 
+// Deployment images are built by CI heavy validation on the PR head, not by a
+// local `pnpm docker:build` (#5411).
+function assertImagesBuiltInCi(plan) {
+	assert.equal(plan.required.includes("pnpm docker:build"), false);
+	const entry = plan.skipped.find(
+		(item) => item.command === "pnpm docker:build",
+	);
+	assert.match(
+		entry?.reason ?? "",
+		/CI heavy validation builds the affected deployment images on the PR head/,
+	);
+}
+
 test("validation plan keeps documentation changes narrow", () => {
 	const plan = validationPlan(
 		["docs/agents/development-harness.md", "AGENTS.md"],
@@ -42,7 +55,7 @@ test("validation plan selects code, workflow, and deploy checks", () => {
 	assert.ok(plan.required.includes("pnpm build"));
 	assert.ok(plan.required.includes("pnpm smoke"));
 	assert.ok(plan.required.includes("workflow policy and actionlint"));
-	assert.ok(plan.required.includes("pnpm docker:build"));
+	assertImagesBuiltInCi(plan);
 });
 
 test("validation plan keeps Markdown checks for mixed changes", () => {
@@ -91,14 +104,14 @@ for (const file of [
 	"apps/web/src/main.tsx",
 	"pnpm-lock.yaml",
 ]) {
-	test(`deployment Markdown preserves required build gates for ${file}`, () => {
+	test(`deployment Markdown keeps the CI image build for ${file}`, () => {
 		const plan = validationPlan(
 			["deploy/local/E2E-HARNESS.md", file],
 			sourceSha,
 		);
 		assert.ok(plan.required.includes("markdownlint"));
 		assert.ok(plan.required.includes("markdown-link-check"));
-		assert.ok(plan.required.includes("pnpm docker:build"));
+		assertImagesBuiltInCi(plan);
 	});
 }
 
