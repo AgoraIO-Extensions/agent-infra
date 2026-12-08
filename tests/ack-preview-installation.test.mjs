@@ -792,6 +792,22 @@ test("interrupted revisions preserve their occupying branch even when status is 
 			data: {
 				...initializing.data,
 				state: Buffer.from("changing").toString("base64"),
+				freshDestroy: Buffer.from("false").toString("base64"),
+				runId: Buffer.from("87").toString("base64"),
+				attempt: Buffer.from("3").toString("base64"),
+			},
+		},
+	});
+	assert.throws(
+		() => assertPreviewBranch(f.options, fullname),
+		/PREVIEW_SLOT_HISTORY_INVALID/u,
+	);
+	f.set({
+		marker: {
+			...initializing,
+			data: {
+				...initializing.data,
+				state: Buffer.from("changing").toString("base64"),
 			},
 		},
 	});

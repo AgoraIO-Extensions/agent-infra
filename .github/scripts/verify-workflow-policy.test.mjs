@@ -920,6 +920,7 @@ test("preview protects source preparation, input publisher, cluster writes and e
     ["extra workflow input", w => { w.on.workflow_dispatch.inputs.lane = {type: "string"}; }],
     ["destructive default", w => { w.on.workflow_dispatch.inputs.command.default = "destroy"; }],
     ["replace requires explicit consent", w => { w.on.workflow_dispatch.inputs.replace.default = true; }],
+    ["recovery requires an explicit target", w => { w.on.workflow_dispatch.inputs.recovery_target.default = "p2"; }],
     ["writer waits for its own workflow", w => { w.jobs.write.concurrency = w.concurrency; }],
     ["writer passes registry secrets", w => { delete w.jobs.write.secrets; }],
     ["writers wait for verified admission", w => { w.jobs.write.if = "always()"; }],
