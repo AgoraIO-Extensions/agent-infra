@@ -69,7 +69,11 @@ import {
 	workloadResourceConfigurationHashV1,
 } from "../packages/platform-core/src/workload-resource-configuration.ts";
 
-import { closedSenderFixture } from "./support/closed-preflight-sender.mjs";
+import {
+	closedSenderFixture,
+	currentClosedSenderSource,
+	legacyClosedSenderSource,
+} from "./support/closed-preflight-sender.mjs";
 import {
 	createRecoveryFixture,
 	recoveryReference,
@@ -734,7 +738,7 @@ function harness({
 		join(lane, "scripts", "template-preflight.mjs"),
 		`
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
-if (process.env.GITHUB_SHA === "${"2".repeat(40)}" && existsSync(new URL("../environments/prod/template-preflight-cutover.json", import.meta.url))) {
+if (process.env.GITHUB_SHA === "${legacyClosedSenderSource}" && existsSync(new URL("../environments/prod/template-preflight-cutover.json", import.meta.url))) {
   console.error("template-preflight: PREFLIGHT_PRODUCTION_TOOL_REQUIRED");
   process.exit(2);
 }
@@ -1615,7 +1619,7 @@ fi
 *"actions/workflows/2/runs?branch=main"*) cat ${JSON.stringify(root)}/closed-sender-history.json ;;
 *"actions/runs/123/attempts/1/jobs") cat ${JSON.stringify(root)}/closed-sender-jobs.json ;;
 *"actions/runs/123/artifacts?name=deploy-apply-receipt-1"*) cat ${JSON.stringify(root)}/closed-sender-apply-artifact.json ;;
-*"git/commits/972bc5640af6a7f5f5dd1601a58df91ff7bd853e"|*"git/commits/6d14854d0622132a307b8f4cb24b1acfa851d164") cat ${JSON.stringify(root)}/closed-sender-commit.json ;;
+*"git/commits/${legacyClosedSenderSource}"|*"git/commits/${currentClosedSenderSource}") cat ${JSON.stringify(root)}/closed-sender-commit.json ;;
 *"actions/runs/41/attempts/1") printf '%s' '{"id":41,"run_attempt":1,"workflow_id":2,"head_sha":"${executorSha}","head_branch":"main","event":"workflow_dispatch"}' ;;
 *"/artifacts"*) if [[ "\${EXECUTION_DURING_METADATA:-}" == 1 ]]; then
     if test -f ${JSON.stringify(join(root, "metadata-read"))}; then touch ${JSON.stringify(join(root, "new-execution"))}; fi
@@ -4148,6 +4152,10 @@ function planClosedSenderRecovery(h) {
 	);
 	assert.equal(h.receipt().preflightRecheckOriginal, true);
 	assert.equal(h.receipt().preflightReconcileOnly, undefined);
+	const proofs = Object.entries(h.receipt().preflightOriginalSenderProofs);
+	assert.equal(proofs.length, 1);
+	assert.equal(proofs[0][0], measurementTupleKey(fixtureMeasurementTuple));
+	assert.match(proofs[0][1], /^[a-f0-9]{64}$/u);
 	const planned = h.uploadAdministratorPlan();
 	return {
 		...deployApply,
@@ -4221,6 +4229,25 @@ test("production CLI rejects a recreated measurement ledger carrying the same re
 	);
 	assert.ok(!h.calls().includes("deploy.sh prod preflight"));
 	assert.equal(h.resultSecret().data[field], replacement.data[field]);
+});
+
+test("production CLI rejects drift of the protected log after the approved Plan", (t) => {
+	const { h, field } = closedSenderRecoveryFixture(t, { sender: "current" });
+	const approvals = planClosedSenderRecovery(h);
+	const before = h.resultSecret().data[field];
+	const path = join(h.root, "closed-sender-log.json");
+	const log = JSON.parse(readFileSync(path, "utf8"));
+	log.metadata.resourceVersion = "changed-protected-log-version";
+	writeFileSync(path, JSON.stringify(log));
+
+	assert.equal(h.run("apply", { ...approvals, APPROVAL_RESULT: "success" }), 1);
+	assert.match(h.receipt().error, /DEPLOY_PREFLIGHT_ORIGINAL_UNCONFIRMED/u);
+	assert.doesNotMatch(
+		h.kubeCalls(),
+		/patch secret production-preflight-results/u,
+	);
+	assert.ok(!h.calls().includes("deploy.sh prod preflight"));
+	assert.equal(h.resultSecret().data[field], before);
 });
 
 function seedClosedSenderLogList(h, phase = "plan", count = 29) {

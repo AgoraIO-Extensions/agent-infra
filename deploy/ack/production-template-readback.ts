@@ -186,14 +186,12 @@ export function observeClosedOriginalSender(reader: ArtifactReader, readLog: Rea
 	assert(results.length === 1 && closed?.[1] === fixedSenderFailure &&
 		lines.slice(lines.indexOf(result!) + 1).some(line => line.startsWith(`template-preflight: ${tuple.templateId} preflight failed; see `)), unknown);
 	return {
-		failure: {
-			authorityRef: "protected-sender-closed",
-			evidenceSha256: createHash("sha256").update(JSON.stringify([measurementTupleKey(tuple), attempt.reservationRef,
-				ledger.uid, ledger.resourceVersion, ledger.createdAt, origin, originalPlan.id, originalPlan.digest,
-				applyArtifact.id, applyArtifact.digest, step.id, metadata.uid, metadata.resourceVersion,
-				createHash("sha256").update(compressed).digest("hex"),
-				createHash("sha256").update(bytes).digest("hex")])).digest("hex"),
-		},
+		proofSha256: createHash("sha256").update(JSON.stringify([measurementTupleKey(tuple),
+			ledger.uid, ledger.createdAt, ledger.recordSha256, originalPlan.id, originalPlan.digest,
+			applyArtifact.id, applyArtifact.digest, step.id, step.started, step.ended, created,
+			metadata.uid, metadata.resourceVersion, writers[0].time,
+			createHash("sha256").update(compressed).digest("hex"),
+			createHash("sha256").update(bytes).digest("hex")])).digest("hex"),
 		log: { namespace, name, uid: metadata.uid as string },
 	};
 
@@ -441,7 +439,9 @@ export async function reconcileProductionPreflightBatch(input: {
 	phase: "plan" | "apply"; reconcileOnly?: boolean; appDirectory: string; tuples: MeasurementTuple[];
 	store: ReturnType<typeof createPreflightAttemptStore>;
 	read: (tuple: MeasurementTuple, attempt: PreflightAttempt, retire: boolean) => Readback;
-	readClosedSender?: (tuple: MeasurementTuple, attempt: PreflightAttempt, ledger: OriginalReservationSnapshot) => PreSubmitFailure | undefined;
+	readClosedSender?: (tuple: MeasurementTuple, attempt: PreflightAttempt, ledger: OriginalReservationSnapshot) => string | undefined;
+	approvedClosedSenderProofs?: Record<string, string>;
+	recordClosedSenderProofs?: (proofs: Record<string, string>) => void;
 	checkCutover: (unverified: MeasurementTuple[]) => Promise<boolean>;
 }): Promise<BatchResult> {
 	const { phase, tuples, store } = input;
@@ -449,20 +449,43 @@ export async function reconcileProductionPreflightBatch(input: {
 	let unresolved: BatchResult | undefined;
 	let canRecover = false;
 	// Decode and validate the whole protected snapshot before reading any original Runtime.
-	for (const { tuple, record, ledgerUid } of await store.readBatch(tuples)) {
+	const snapshot = await store.readBatch(tuples);
+
+	// Compare all candidates with the approved Plan before any recovery write. A ledger's
+	// resourceVersion is global, so the Plan binds the candidate record and the log instead.
+	const closures = new Map<string, { cursor: OriginalReservationSnapshot; proof: string }>();
+	if (input.readClosedSender) for (const { tuple, record, ledgerUid } of snapshot) {
+		if (record.status !== "existing") continue;
+		const { attempt } = record;
+		if (attempt.submission || attempt.receiverProbe || attempt.preSubmitFailure) continue;
+		const cursor = await store.readOriginalReservation(tuple, attempt, ledgerUid);
+		const proof = cursor && input.readClosedSender(tuple, attempt, cursor);
+		if (cursor && proof) closures.set(measurementTupleKey(tuple), { cursor, proof });
+	}
+	const proofs = Object.fromEntries(Array.from(closures, ([key, { proof }]) => [key, proof]));
+	if (phase === "apply" && !isDeepStrictEqual(proofs, input.approvedClosedSenderProofs ?? {})) return "original-unknown";
+	if (phase === "plan") input.recordClosedSenderProofs?.(proofs);
+
+	for (const { tuple, record, ledgerUid } of snapshot) {
 		if (record.status === "legacy-unverified") unverified.push(tuple);
 		if (record.status === "legacy-unknown") unresolved ??= phase === "plan" ? "original-unknown" : "legacy-unconfirmed";
 		if (record.status !== "existing") continue;
 		const { attempt } = record;
 		if (input.readClosedSender && !attempt.submission && !attempt.receiverProbe && !attempt.preSubmitFailure) {
-			const cursor = await store.readOriginalReservation(tuple, attempt, ledgerUid);
-			const failure = cursor && input.readClosedSender(tuple, attempt, cursor);
-			if (!cursor || !failure) {
+			const closure = closures.get(measurementTupleKey(tuple));
+			if (!closure) {
 				unresolved ??= "original-unknown";
 			} else if (phase === "plan") {
 				canRecover = true;
 			} else {
 				try {
+					// Refresh only the CAS version; previous writes in this batch may have moved it.
+					const cursor = await store.readOriginalReservation(tuple, attempt, ledgerUid);
+					assert(cursor && cursor.createdAt === closure.cursor.createdAt && cursor.recordSha256 === closure.cursor.recordSha256, unknown);
+					const failure: PreSubmitFailure = {
+						authorityRef: "protected-sender-closed",
+						evidenceSha256: createHash("sha256").update(JSON.stringify([closure.proof, cursor.resourceVersion])).digest("hex"),
+					};
 					await store.recordPreSubmitFailure(tuple, attempt.reservationRef, failure, { ...cursor, attempt });
 				} catch {
 					// The CAS already read back the result. Drift or an unreadable record cannot grant a retry.

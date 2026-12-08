@@ -508,6 +508,7 @@ async function closureCase(scenario, sender, configureEvidence = () => {}) {
 			generation: 1,
 		},
 	};
+	let approvedClosedSenderProofs;
 	const read = (
 		phase,
 		{ reconcileOnly, authorization = evidence.authority } = {},
@@ -519,9 +520,13 @@ async function closureCase(scenario, sender, configureEvidence = () => {}) {
 			tuples: [target],
 			store,
 			read: () => ({}),
+			approvedClosedSenderProofs,
+			recordClosedSenderProofs: (proofs) => {
+				approvedClosedSenderProofs = proofs;
+			},
 			readClosedSender: (tuple, saved, snapshot) => {
 				try {
-					const { failure } = observeClosedOriginalSender(
+					const { proofSha256 } = observeClosedOriginalSender(
 						reader,
 						readLog,
 						tuple,
@@ -531,7 +536,7 @@ async function closureCase(scenario, sender, configureEvidence = () => {}) {
 					);
 					if (scenario === "replaced ledger" && phase === "apply")
 						ledger.replaceLedger();
-					return failure;
+					return proofSha256;
 				} catch {
 					return undefined;
 				}
@@ -576,6 +581,7 @@ test("a reservation-only measurement with a proven original sender closure reche
 		"protected-sender-closed",
 	);
 	assert.match(settled.preSubmitFailure.evidenceSha256, /^[a-f0-9]{64}$/u);
+	assert.equal(await read("plan"), "ready");
 	assert.equal(await read("apply"), "ready");
 	assert.equal(ledger.patchCount(), patches + 1);
 
@@ -859,6 +865,7 @@ test("closed sender proof cannot supersede a receiver, accepted submission, term
 
 test("a recovery-only Plan may settle a proven closure but cannot approve new measurements", async () => {
 	const { read, store, target } = await closureCase();
+	assert.equal(await read("plan"), "recheck-original");
 	assert.equal(
 		await read("apply", { reconcileOnly: true }),
 		"legacy-unconfirmed",
@@ -867,6 +874,79 @@ test("a recovery-only Plan may settle a proven closure but cannot approve new me
 		(await store.read(target)).attempt.preSubmitFailure.authorityRef,
 		"protected-sender-closed",
 	);
+});
+
+test("approved sender proofs reject mixed-batch drift and allow successive CAS versions", async () => {
+	const ledger = secret();
+	const store = createPreflightAttemptStore(ledger.request);
+	const byKey = new Map();
+	const tuples = [
+		tuple,
+		{
+			...tuple,
+			templateId: "claude",
+			driver: "claude",
+			imageDigest: `sha256:${"c".repeat(64)}`,
+		},
+	];
+	for (const target of tuples) {
+		const evidence = closedSenderFixture(target);
+		const key = measurementTupleKey(target);
+		byKey.set(key, evidence);
+		await store.recordLegacyResolution(target, {
+			...cutover,
+			outcome: "no-prior-attempt",
+		});
+		assert.equal(
+			(await store.prepare(target, evidence.original)).status,
+			"prepared",
+		);
+	}
+	let approvedClosedSenderProofs;
+	const run = (phase) =>
+		reconcileProductionPreflightBatch({
+			phase,
+			appDirectory: "unused",
+			tuples,
+			store,
+			read: () => ({}),
+			approvedClosedSenderProofs,
+			recordClosedSenderProofs(proofs) {
+				approvedClosedSenderProofs = proofs;
+			},
+			readClosedSender(target, attempt, snapshot) {
+				const { reader, readLog, authority } = byKey.get(
+					measurementTupleKey(target),
+				);
+				return observeClosedOriginalSender(
+					reader,
+					readLog,
+					target,
+					attempt,
+					authority,
+					snapshot,
+				).proofSha256;
+			},
+			checkCutover: () =>
+				assert.fail("an existing attempt does not use legacy cutover"),
+		});
+	const patches = ledger.patchCount();
+	assert.equal(await run("plan"), "recheck-original");
+	assert.equal(Object.keys(approvedClosedSenderProofs).length, 2);
+	assert.equal(ledger.patchCount(), patches);
+	const { metadata } = byKey.get(measurementTupleKey(tuples[1])).log;
+	const version = metadata.resourceVersion;
+	metadata.resourceVersion = "changed-protected-log-version";
+	assert.equal(await run("apply"), "original-unknown");
+	assert.equal(ledger.patchCount(), patches);
+	metadata.resourceVersion = version;
+	assert.equal(await run("apply"), "ready");
+	assert.equal(ledger.patchCount(), patches + 2);
+	for (const target of tuples)
+		assert.equal(
+			(await store.read(target)).attempt.preSubmitFailure.authorityRef,
+			"protected-sender-closed",
+		);
 });
 
 test("Linux kubectl locally consumes the complete preflight CAS patch", {

@@ -95,6 +95,7 @@ export type Receipt = {
 	preflightMeasurementKeys?: string[];
 	preflightReconcileOnly?: true;
 	preflightRecheckOriginal?: true;
+	preflightOriginalSenderProofs?: Record<string, string>;
 	preflightTool?: PreflightToolSource;
 	preflightCutoverSha256?: string;
 	agentVolumeReclamation?: {
@@ -1345,10 +1346,10 @@ function readClosedOriginalProductionSender(context: Context, tuple: Measurement
 	try {
 		const revision = originalProductionAuthorization(context);
 		const reader = previewArtifactReader(context.env, context.env.GH_TOKEN, context.work);
-		const { failure, log } = observeClosedOriginalSender(reader,
+		const { proofSha256, log } = observeClosedOriginalSender(reader,
 			(namespace, name) => readOriginalPreflightLog(context, namespace, name), tuple, attempt, revision, ledger);
 		(context.originalPreflightLogs ??= new Set()).add(`${log.namespace}/${log.name}/${log.uid}`);
-		return failure;
+		return proofSha256;
 	} catch {
 		// The original sender stays unknown when any of its evidence is unavailable or inconsistent.
 		return undefined;
@@ -1458,8 +1459,15 @@ function readProductionMeasurementPlan(context: Context, optional = false): Rece
 		artifact.run.repository_id !== Number(GITHUB_REPOSITORY_ID) || artifact.run.head_repository_id !== Number(GITHUB_REPOSITORY_ID))
 		throw new DeployError("DEPLOY_PREFLIGHT_PROTECTION_UNAVAILABLE", "the native production Plan receipt could not be verified");
 	const plan = JSON.parse(artifact.text) as Receipt;
+	const proofs = plan.preflightOriginalSenderProofs;
+	const validProofs = proofs === undefined || (proofs && typeof proofs === "object" && !Array.isArray(proofs) &&
+		(plan.preflightRecheckOriginal === true || plan.preflightReconcileOnly === true) &&
+		Array.isArray(plan.preflightMeasurementKeys) && Object.keys(proofs).length > 0 &&
+		Object.entries(proofs).every(([key, proof]) => /^[a-f0-9]{64}$/u.test(key) && plan.preflightMeasurementKeys!.includes(key) &&
+			typeof proof === "string" && /^[a-f0-9]{64}$/u.test(proof)));
 	if (plan.kind !== "agent-infra-production-deploy" || plan.schemaVersion !== 1 || plan.phase !== "plan" ||
 		plan.command !== "deploy" || !plan.passed || !isDeepStrictEqual(plan.run, run) || plan.helmCommit !== context.receipt.helmCommit ||
+		!validProofs ||
 		(plan.preflightReconcileOnly !== undefined && plan.preflightReconcileOnly !== true) ||
 		(plan.preflightRecheckOriginal !== undefined && plan.preflightRecheckOriginal !== true))
 		throw new DeployError("DEPLOY_PREFLIGHT_PROTECTION_UNAVAILABLE", "the native production Plan receipt could not be verified");
@@ -1472,6 +1480,10 @@ async function recoverProductionMeasurements(context: Context, tuples: Measureme
 		appDirectory: context.source, phase: context.phase, reconcileOnly: plan?.preflightReconcileOnly, tuples, store,
 		read: (tuple, attempt, retire) => readOriginalProductionMeasurement(context, tuple, attempt, retire),
 		readClosedSender: (tuple, attempt, ledger) => readClosedOriginalProductionSender(context, tuple, attempt, ledger),
+		approvedClosedSenderProofs: plan?.preflightOriginalSenderProofs,
+		recordClosedSenderProofs: proofs => {
+			if (Object.keys(proofs).length) context.receipt.preflightOriginalSenderProofs = proofs;
+		},
 		checkCutover: unverified => verifyProductionPreflightCutover(context, unverified, tuples, store, context.phase, plan?.preflightCutoverSha256),
 	});
 	if (result === "reconcile-only") {

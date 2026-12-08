@@ -91,7 +91,7 @@ type ReceiverProbe = { actual: SubmissionIdentity; denialSha256?: string; accept
 export type PreflightAttempt = { reservationRef: string; origin: Origin; receiverProbe?: ReceiverProbe; submission?: Submission; preSubmitFailure?: PreSubmitFailure };
 type Attempt = PreflightAttempt;
 type LedgerIdentity = { uid: string; resourceVersion?: string };
-export type OriginalReservationSnapshot = Required<LedgerIdentity> & { createdAt: number };
+export type OriginalReservationSnapshot = Required<LedgerIdentity> & { createdAt: number; recordSha256: string };
 export type LegacyMeasurementEvidence = {
 	run: string; attempt: string; executorSha: string; id: string; digest: string;
 };
@@ -117,6 +117,7 @@ type ReceiverRetirement = RetirementAttempt & {
 };
 type MeasurementRecord = RetryHistory & { retirement?: ReceiverRetirement; legacy: LegacyResolution; attempt?: Attempt; priorCompletions?: ExpiredCompletion[]; scope?: UnknownRange };
 type Ledger = Record<string, MeasurementRecord>;
+const measurementRecordSha256 = (record: MeasurementRecord) => createHash("sha256").update(JSON.stringify(record)).digest("hex");
 type SecretData = Record<string, string>;
 const existingArchiveSha256 = (data: SecretData) => createHash("sha256").update(Buffer.from(data["results.gz"] ?? "", "base64")).digest("hex");
 type ArchiveWrite = { snapshot: ResultSnapshot; active?: ResultSnapshot };
@@ -510,7 +511,7 @@ export function createPreflightAttemptStore(kubectl: KubeCommand) {
 			const createdAt = Date.parse(metadata.creationTimestamp);
 			if (Number.isFinite(createdAt) && metadata.uid === ledgerUid && !attempt.receiverProbe && !attempt.submission &&
 				!attempt.preSubmitFailure && isDeepStrictEqual(record?.attempt, attempt) && !hasUnknownRange(records, tuple))
-				return { uid: metadata.uid, resourceVersion: metadata.resourceVersion, createdAt };
+				return { uid: metadata.uid, resourceVersion: metadata.resourceVersion, createdAt, recordSha256: measurementRecordSha256(record!) };
 		},
 		async unresolvedRunRefs() {
 			const { data, records } = await load();
@@ -794,6 +795,7 @@ export function createPreflightAttemptStore(kubectl: KubeCommand) {
 			await mutate(measurementTupleKey(tuple), (record, records) => {
 				assert(record?.attempt?.reservationRef === reservationRef, "PREFLIGHT_ATTEMPT_ORIGIN_MOVED");
 				if (original) assert(isDeepStrictEqual(record.attempt, original.attempt) && !record.attempt.receiverProbe &&
+					measurementRecordSha256(record) === original.recordSha256 &&
 					!hasUnknownRange(records, tuple), "PREFLIGHT_ATTEMPT_EVIDENCE_MOVED");
 				assert(!record.attempt.submission && (!record.attempt.receiverProbe || record.attempt.receiverProbe.denialSha256),
 					"PREFLIGHT_ATTEMPT_SEND_UNCONFIRMED");

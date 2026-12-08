@@ -2,6 +2,11 @@ import assert from "node:assert/strict";
 import { gzipSync } from "node:zlib";
 import { measurementTupleKey } from "../../deploy/ack/preflight-attempts.ts";
 
+export const legacyClosedSenderSource =
+	"972bc5640af6a7f5f5dd1601a58df91ff7bd853e";
+export const currentClosedSenderSource =
+	"6d14854d0622132a307b8f4cb24b1acfa851d164";
+
 export function closedSenderFixture(
 	target,
 	authority = "d".repeat(64),
@@ -9,9 +14,7 @@ export function closedSenderFixture(
 ) {
 	const current = sender === "current";
 	const tool = {
-		sourceSha: current
-			? "6d14854d0622132a307b8f4cb24b1acfa851d164"
-			: "972bc5640af6a7f5f5dd1601a58df91ff7bd853e",
+		sourceSha: current ? currentClosedSenderSource : legacyClosedSenderSource,
 		treeSha: current
 			? "58fa46c134169b0da7703a2a5f1e23a26a17d02f"
 			: "aeebd6d2b9dc2b91984434df1511e923c120bca9",
