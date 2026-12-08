@@ -6051,12 +6051,21 @@ release 并列部署独立 Adapter，保留原生 API、OIDC、PostgreSQL、Redi
   - `meta.helm.sh/release-version` 必须等于有效 Helm Chart version。
     `meta.helm.sh/release-appversion` 和 `meta.helm.sh/release-appVersion` 必须同时等于有效 appVersion。
     三项由 Helm 版本 visitor 写入。有效版本采用原 Portal task 快照非空的 `release_version`、
-    `app_version`，空字段沿用已核验包中的 Chart 元数据。Helm release 保存覆盖后的 Chart 元数据，
-    预检和提交回读按原 task 导出的有效版本校验。另行校验制品包版本 0.2.8、不可变来源及 Helm revision。
-  完整比较其余字段。以实际原生副本数核对容量保留结果。标准 Helm visitor 写入的
-  `app.kubernetes.io/managed-by` 须保持现有 `Helm` 值。后渲染器设置或删除 Pod placement 后，
-  Pod 模板仍须完全一致。额外登记注解、归属漂移或未知字段若引入其他差异，均拒绝候选。
-  共享 namespace 中，顶层 create 不能由 `resourceNames` 限名。Helm Secret history 涉及按标签查询及创建动态
+    `app_version`，空字段沿用已核验包中的 Chart 元数据。按固定 Helm 规则将 appVersion 的 Unicode
+    空白替换为空格并移除不可打印字符。Helm release 保存覆盖后的 Chart 元数据，预检和提交回读按原 task
+    导出的有效版本校验。另行校验制品包版本 0.2.8、不可变来源及 Helm revision。
+
+  完整比较其余字段。标准 Helm visitor 写入的 `app.kubernetes.io/managed-by` 须保持现有 `Helm` 值。
+  后渲染器设置或删除 Pod placement 后，Pod 模板仍须完全一致。额外登记注解、归属漂移或未知字段若引入
+  其他差异，均拒绝候选。
+- **现场模板保留。** 在同一排他窗口内分别完整核对 Helm 历史清单、预检目标和由提交路径产生的拟写入对象。
+  预检历史侧仍须与当次回读的 Helm 清单逐对象逐字段相符。升级预检按历史清单生成差异，实际提交会读取现场对象，
+  用历史、候选和现场对象计算三方补丁。以现场原生 workload 的 UID、resourceVersion、完整 Pod 模板和
+  `.spec.replicas` 为基准，核对按固定提交流程及实际准入计算的拟写入结果。容量保留使用现场副本数。
+  即使历史副本数不同，目标和拟写入结果也须等于现场值，历史侧仍按原值核对。原生拟写入 Pod 模板须与
+  现场模板完全相同。将证据与原 task、候选和 Helm revision 绑定，提交前重读现场对象、复核拟写入结果。
+  证据缺失、对象身份或版本漂移、模板不符时拒绝提交。Helm 配置摘要只绑定 release 配置。
+- **授权边界。** 共享 namespace 中，顶层 create 不能由 `resourceNames` 限名。Helm Secret history 涉及按标签查询及创建动态
   revision Secret，能写 Pod 模板的
   身份可以间接接触同 namespace 可挂载的 Secret、PVC 和 ServiceAccount。实际权限须基于所选执行身份和
   准入规则验证，不能用标签、名称限制或 Adapter 禁用 Token 自动挂载来证明 release 隔离。

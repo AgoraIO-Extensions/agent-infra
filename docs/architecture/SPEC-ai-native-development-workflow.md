@@ -880,10 +880,11 @@ crane、gh 从官方 API 的固定 release asset 下载，并按固定 SHA-256 �
 3. 创建后回读 `created` 状态下的任务绑定与有效配置，再发送 dryrun。预检会产生状态 `dryrun-running`
    和供应方预检记录。Portal 的 commit 遇到 `dryrun-successful` 会复用已有预检。客户端必须先读到该状态，
    核实预检结果及差异符合计划，再提交。按[工程 Spec §21.2.2](SPEC-agent-infra-M1-engineering-architecture.md#2122-agents-anywhere-供应方部署)
-   从原 task 快照及已批准的 Chart 来源核验各阶段元数据，并与预检结果一同持久绑定。
-   apply 在同一排他窗口重验身份、目标、Portal 登记、私有候选、
-   原生配置、Helm revision、Chart/镜像、同源发布回执、材料及任务和预检结果。任务变为 `modified`、
-   作者/配置/目标变动、候选漂移、预检失败，或无法取得相同证据时拒绝提交。
+   从原 task 快照及已批准的 Chart 来源核验各阶段元数据，并持久绑定预检结果、现场原生对象的身份与版本、
+   完整 Pod 模板和拟写入结果。apply 在同一排他窗口重验身份、目标、Portal 登记、私有候选、原生配置、
+   Helm revision、Chart/镜像、同源发布回执、材料及任务和预检结果。发送 commit 前重读现场原生对象，
+   复核拟写入结果保持当前 Pod 模板。任务变为 `modified`、作者/配置/目标变动、候选或现场对象漂移、
+   预检失败，或无法取得相同证据时拒绝提交。
 4. 提交前持久记录对原 task 的提交意图。响应断开、超时、runner 重启或结果不明时，查询原 task 和现场
    release。执行器不得新建 task 或再次发送 commit。创建和 dryrun 的未决结果也先沿原 task 对账，
    禁止用同 ID 的创建覆盖现有任务。只有权威记录能证明上一操作未发生且链接仍有效，才由供应方负责人
