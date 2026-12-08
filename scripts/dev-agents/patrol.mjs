@@ -302,7 +302,7 @@ export function unclassifiedWakeups(
 				issues: record.waiting ?? [],
 				text: record.key.startsWith("human-")
 					? `巡检：卡点 ${record.key} 没有写明谁、做什么、为什么只能由人做，巡检不会把它推送给用户。只有四种原因可以等人：${Object.values(ASK_REASONS).join("、")}。属于其中一种，用 \`node scripts/dev-agents/state.mjs blocker open ${record.key} --agent main --issue ${issue} --who user|<外部方> --action "<做什么>" --reason ${Object.keys(ASK_REASONS).join("|")}\` 重新登记；不属于就自己处理，${resolve}。`
-					: `巡检：卡点 ${record.key} 没有等待条件，巡检判断不了它何时解除，也不会推送给用户。用 \`node scripts/dev-agents/state.mjs blocker open ${record.key} --agent main --issue ${issue} --wait ${WAIT_CONDITIONS.join("|")}\` 补登记（event 加 \`--conclusion "<在等什么>"\`，可加 \`--check-at <ISO 时间>\`）；已不需要就${resolve}。`,
+					: `巡检：卡点 ${record.key} 没有等待条件，巡检判断不了它何时解除，也不会推送给用户。用 \`node scripts/dev-agents/state.mjs blocker open ${record.key} --agent main --issue ${issue} --wait ${WAIT_CONDITIONS.join("|")}\` 补登记（event 加 \`--conclusion "<在等什么>"\`，可加 \`--check-at <带时区的 ISO 时间>\`）；已不需要就${resolve}。`,
 			});
 		}
 	}
@@ -726,7 +726,7 @@ export function evaluate(snapshot, now = new Date()) {
 					`部署目标 ${target}`,
 					problems.map((item) => item.text),
 					[
-						`在主会话派发布 Agent 排查：先 \`state.mjs blocker open deploy-${target}\`，再看 \`node deploy/release/queue-status.mjs --target ${target}\``,
+						`在主会话派发布 Agent 排查：先 \`state.mjs blocker open deploy-${target} --agent releaser --issue <派单 Issue>\`，再看 \`node deploy/release/queue-status.mjs --target ${target}\``,
 					],
 				),
 				sessions: [],

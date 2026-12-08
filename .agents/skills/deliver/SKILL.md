@@ -87,7 +87,7 @@ description: 推进一个 Issue 或一张地图到合入、部署与验收，或
    node scripts/dev-agents/state.mjs blocker open <key> --agent main --issue <n> --wait issue:<Issue>  # Issue 关闭
    node scripts/dev-agents/state.mjs blocker open <key> --agent main --issue <n> --wait blocker:<key>  # 另一个卡点解除
    node scripts/dev-agents/state.mjs blocker open <key> --agent main --issue <n> --wait event \
-     --conclusion "<在等什么>" [--check-at <ISO 时间>]                                                 # 自然触发
+     --conclusion "<在等什么>" [--check-at <带时区的 ISO 时间>]                                              # 自然触发
    ```
 
    其他仓库的 PR 用 `event`。等部署的 Issue 登记 `deployed:`，不挂在 `deploy-<目标>` 上：后者只是发布 Agent 排查部署链的记录。自然触发到复查时间时巡检叫回本会话核对（规则见

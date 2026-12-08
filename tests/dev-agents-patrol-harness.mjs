@@ -108,7 +108,7 @@ export function harness(world = {}) {
 				codex,
 				checkout: "/checkout",
 				diskPath: dir,
-				targets: [],
+				targets: world.targets ?? [],
 				notify: (message) => {
 					messages.push(message);
 					return true;
