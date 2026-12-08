@@ -18,7 +18,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
-import { parseAllDocuments, stringify } from "yaml";
+import { parse, parseAllDocuments, stringify } from "yaml";
 import { requiredInputs } from "../deploy/ack/bootstrap-inputs.ts";
 import {
 	acsRolloutBackends,
@@ -33,6 +33,11 @@ import {
 	renderedWorkloadPlacementV1,
 	validateNetworkPolicyEnforcementV1,
 } from "../deploy/ack/networkpolicy-enforcement.mjs";
+import {
+	loadRun,
+	probeLabelKeysV1,
+	recordProbeStepV1,
+} from "../deploy/ack/networkpolicy-probe.mjs";
 import { runtimeOAuthConfigurationFingerprintV1 } from "../packages/contracts/src/runtime/oauth-installation-node.ts";
 import {
 	networkPolicyEvidenceSha256V1,
@@ -53,6 +58,7 @@ import {
 	workerPodLabels,
 	writeNetworkPolicyEvidence,
 } from "./support/networkpolicy-evidence.mjs";
+import { cluster } from "./support/networkpolicy-probe-cluster.mjs";
 
 // #4351 / #4383: every incomplete or mismatched input fails closed.
 const now = Date.parse("2026-11-21T18:00:00.000Z");
@@ -2816,8 +2822,10 @@ test("published historical Workers pass explicit and atomic rollback without a D
 	const policy = "packages/platform-core/src/workload-network-policy.ts";
 	const companion = "template-publication.mjs";
 	const companionPath = "deploy/ack/chart/files/" + companion;
+	const probe = "deploy/ack/networkpolicy-probe.mjs";
 	const real = [
 		gate,
+		probe,
 		"deploy/ack/networkpolicy-evidence.ts",
 		"deploy/ack/postgres-hba.ts",
 		"deploy/ack/file-storage-secret.ts",
@@ -3097,6 +3105,10 @@ test("published historical Workers pass explicit and atomic rollback without a D
 	await stub(
 		"kubectl",
 		`const i=a.indexOf("get"),r=${JSON.stringify(responses)}[a[i+1]+"/"+a[i+2]];
+if(process.env.TEST_PROBE_REPLIES) {
+	const reply=JSON.parse(fs.readFileSync(process.env.TEST_PROBE_REPLIES))[JSON.stringify(a.slice(i))];
+	if(reply!==undefined) { process.stdout.write(reply); process.exit(0); }
+}
 if(process.env.TEST_ACTIVE_WORKER){
 if(a[i+1]==="pods,deployments,replicasets") {
 	const worker=${JSON.stringify(activeWorker)};
@@ -3304,6 +3316,248 @@ else process.exit(1);`,
 	assert.equal(unreviewedApp.status, 2, unreviewedApp.stdout);
 	assert.equal(JSON.parse(unreviewedApp.stderr).stage, "worker-mapping");
 	await assert.rejects(readFile(dockerLog), { code: "ENOENT" });
+	await t.test(
+		"probe assemble proves the frozen App and historical Worker against a newer executor",
+		async () => {
+			const fixtureTree = join(
+				root,
+				"tests/fixtures/networkpolicy-frozen-app-tree.txt",
+			);
+			const systemGit = execFileSync("which", ["git"], {
+				encoding: "utf8",
+			}).trim();
+			await stub(
+				"git",
+				`
+const refs=${JSON.stringify([old, current])};
+if(process.env.TEST_PROBE_REPLIES && a.includes("ls-tree") && refs.includes(a[a.indexOf("-r")+1])) {
+	process.stdout.write(fs.readFileSync(${JSON.stringify(fixtureTree)}));
+} else {
+	const result=require("node:child_process").spawnSync(${JSON.stringify(systemGit)},a,{stdio:"inherit"});
+	process.exit(result.status ?? 1);
+}`,
+			);
+			const world = cluster();
+			const historical = parseAllDocuments(manifest(old, rendered, false)).map(
+				(doc) => doc.toJS(),
+			);
+			const worker = historical.find(
+				(doc) =>
+					doc.kind === "Deployment" &&
+					doc.metadata.name === "agent-infra-worker",
+			);
+			const secret = historical.find((doc) => doc.kind === "Secret");
+			world.state.workers = [worker];
+			world.state.workerSecret = {
+				metadata: {
+					name: secret.metadata.name,
+					namespace,
+					resourceVersion: "51",
+				},
+				data: {
+					"configuration.mjs": Buffer.from(
+						secret.stringData["configuration.mjs"],
+					).toString("base64"),
+				},
+			};
+			const replies = join(directory, "probe-replies.json");
+			const syncReplies = async (reads) =>
+				writeFile(
+					replies,
+					JSON.stringify(
+						Object.fromEntries(
+							reads.map((args) => [JSON.stringify(args), world.kubectl(args)]),
+						),
+					),
+				);
+			const reads = [
+				["get", "namespace", namespace, "-o", "json"],
+				["get", "namespace", "kube-system", "-o", "json"],
+				["get", "secret", secret.metadata.name, "-o", "json"],
+				["get", "nodes", "-o", "json"],
+				[
+					"get",
+					"statefulsets,deployments,jobs",
+					"-l",
+					"agent-infra.agora.io/agent",
+					"-o",
+					"json",
+				],
+				[
+					"get",
+					"pods,deployments,replicasets",
+					"-l",
+					"app.kubernetes.io/component=platform-worker",
+					"-o",
+					"json",
+				],
+				[
+					"get",
+					"pods,statefulsets",
+					"-l",
+					"agent-infra.agora.io/sandbox-id",
+					"-o",
+					"json",
+				],
+			];
+			await syncReplies(reads);
+			const dir = join(directory, "probe");
+			const run = (command, extra = {}) =>
+				spawnSync(
+					process.execPath,
+					[join(verifier, probe), command, "--dir", dir, "--run-id", "abc123"],
+					{
+						encoding: "utf8",
+						env: {
+							...process.env,
+							PATH: bin + ":" + process.env.PATH,
+							KUBECTL_BIN: join(bin, "kubectl"),
+							ACK_NAMESPACE: namespace,
+							ACK_CLUSTER_ID: "c0ffee0000",
+							NP_PROBE_IMAGE:
+								"registry.example.test/probe/node@sha256:" + "a".repeat(64),
+							ACK_BOOTSTRAP_INPUTS_FILE: "",
+							ACK_RENDERED_MANIFEST_FILE: paths[1].chart,
+							ACK_ATOMIC_PEER_MANIFEST_FILE: paths[0].chart,
+							GITHUB_WORKSPACE: verifier,
+							AGENT_INFRA_SOURCE_WORKTREE: selectedApp,
+							AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE: git("write-tree"),
+							AGENT_INFRA_NETWORKPOLICY_RELEASE_REVISIONS: scopeFile,
+							AGENT_INFRA_RELEASE_FILE: currentReleaseFile,
+							TEST_VALUES: valuesFile,
+							TEST_HISTORY_NAMESPACE: "agent-infra-helm-history",
+							TEST_PROBE_REPLIES: replies,
+							TEST_DOCKER_LOG: dockerLog,
+							...extra,
+						},
+					},
+				);
+			const planned = run("render");
+			assert.equal(planned.status, 0, planned.stderr);
+			let tick = Date.now() - 3_600_000;
+			for (const entry of loadRun(dir).nodes) {
+				const apply = async (name) =>
+					world.apply(
+						parse(
+							await readFile(
+								join(dir, "manifests", `n${entry.index}`, name),
+								"utf8",
+							),
+						),
+					);
+				for (const name of [
+					"target.deployment.yaml",
+					"source-worker.pod.yaml",
+					"source-other.pod.yaml",
+					"policy-original.yaml",
+				])
+					await apply(name);
+				for (const step of ["allow", "nonWorker", "deny", "recovery"]) {
+					if (step === "deny") {
+						world.kubectl(["delete", "networkpolicy", entry.names.original]);
+						await apply("policy-deny.yaml");
+					}
+					if (step === "recovery") {
+						world.kubectl(["delete", "networkpolicy", entry.names.deny]);
+						await apply("policy-original.yaml");
+					}
+					await recordProbeStepV1({
+						dir,
+						index: entry.index,
+						step,
+						namespace,
+						kubectl: world.kubectl,
+						exec: world.exec,
+						sleep: async () => {},
+						now: () => (tick += 1000),
+						intervalMs: 1,
+					});
+				}
+			}
+			const assembleReads = [
+				...reads,
+				...["pods", "replicasets", "deployments", "networkpolicies"].map(
+					(kind) => [
+						"get",
+						kind,
+						"-l",
+						`${probeLabelKeysV1.run}=abc123`,
+						"-o",
+						"json",
+					],
+				),
+			];
+			await syncReplies(assembleReads);
+			const evidenceFile = join(dir, "evidence.json");
+			const rejects = async (extra, code) => {
+				const result = run("assemble", extra);
+				assert.equal(result.status, 2, result.stdout);
+				assert.deepEqual(JSON.parse(result.stderr), {
+					status: "failed",
+					scope: "networkpolicy-probe",
+					code,
+				});
+				await assert.rejects(readFile(evidenceFile), { code: "ENOENT" });
+			};
+			await rejects(
+				{
+					AGENT_INFRA_RELEASE_FILE: "",
+					AGENT_INFRA_SOURCE_WORKTREE: "",
+					AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE: "",
+					AGENT_INFRA_NETWORKPOLICY_RELEASE_REVISIONS: "",
+				},
+				"DEPLOY_EXECUTOR_SOURCE_INVALID",
+			);
+			await rejects(
+				{ AGENT_INFRA_SOURCE_WORKTREE: "" },
+				"ACS_WORKER_SOURCE_UNPROVEN",
+			);
+			await rejects(
+				{ AGENT_INFRA_SOURCE_WORKTREE: verifier },
+				"ACS_WORKER_SOURCE_UNPROVEN",
+			);
+			await rejects(
+				{ AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE: "0".repeat(40) },
+				"DEPLOY_EXECUTOR_SOURCE_INVALID",
+			);
+			await rejects(
+				{ TEST_WRONG_DIGEST: "1" },
+				"WORKER_CONFIGURATION_UNVERIFIABLE",
+			);
+			await rejects(
+				{ TEST_HISTORY_UNKNOWN: "1" },
+				"ACS_WORKER_SOURCE_UNPROVEN",
+			);
+
+			const originalSource = world.state.workerSecret;
+			world.state.workers = [activeWorker];
+			world.state.workerSecret = structuredClone(activeSecret);
+			world.state.workerSecret.data[companion] = Buffer.from(
+				"fixture companion mismatch",
+			).toString("base64");
+			await syncReplies(assembleReads);
+			await rejects({}, "ACS_WORKER_SOURCE_UNPROVEN");
+			world.state.workers = [worker];
+			world.state.workerSecret = originalSource;
+			await syncReplies(assembleReads);
+
+			const assembled = run("assemble");
+			assert.equal(assembled.status, 0, assembled.stderr);
+			assert.equal(JSON.parse(assembled.stdout).gate, "passed");
+			const checked = verify(1, true, {
+				AGENT_INFRA_SOURCE_WORKTREE: selectedApp,
+				AGENT_INFRA_RELEASE_FILE: currentReleaseFile,
+				ACK_NETWORKPOLICY_EVIDENCE_FILE: evidenceFile,
+				TEST_HISTORY_NAMESPACE: "agent-infra-helm-history",
+				TEST_PROBE_REPLIES: replies,
+			});
+			assert.equal(checked.status, 0, checked.stderr);
+			assert.deepEqual(JSON.parse(checked.stdout).requiredComputes.sort(), [
+				"acs",
+				"eci",
+			]);
+		},
+	);
 	await writeFile(executorPolicy, callerSource);
 	commit();
 	const overriddenWorker = JSON.parse(
@@ -3395,7 +3649,12 @@ else process.exit(1);`,
 		],
 		[
 			join(verifier, "apps/platform-worker/src/workload-runtime.ts"),
-			"(state && snapshotProjections.get(state)) ??\n\t\t\t\toptions.workspaceSnapshotProjection,",
+			[
+				"(state && snapshotProjections.get(state)) ??",
+				"\t\t\t\t(readiness?.archiveReadOnly",
+				"\t\t\t\t\t? undefined",
+				"\t\t\t\t\t: options.workspaceSnapshotProjection),",
+			].join("\n"),
 			"undefined,",
 		],
 		[
@@ -3424,8 +3683,12 @@ else process.exit(1);`,
 			'outDir: "./other-dist"',
 		],
 	]) {
+		const sourcePath = path.slice(verifier.length + 1);
 		const source = await readFile(path, "utf8");
-		assert.ok(source.includes(before));
+		assert.ok(
+			source.includes(before),
+			`Missing mutation target in ${sourcePath}`,
+		);
 		await writeFile(path, source.replace(before, after));
 		commit();
 		const mappingRenderLog = join(
@@ -3437,7 +3700,7 @@ else process.exit(1);`,
 			TEST_DOCKER_LOG: mappingRenderLog,
 		});
 		changedMappings.push({
-			source: path.slice(verifier.length + 1),
+			source: sourcePath,
 			status: changedCall.status,
 			stage:
 				changedCall.status === 2

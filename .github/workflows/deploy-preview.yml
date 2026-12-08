@@ -37,6 +37,9 @@ on:
       confirm_slot:
         description: Type the selected slot to confirm destruction
         type: string
+      recovery_target:
+        description: Empty first install recovery for deploy only (namespace UID/marker UID/resourceVersion)
+        type: string
 permissions: {}
 concurrency:
   group: ${{ github.ref == 'refs/heads/main' && inputs.command != 'status' && format('deploy-preview-{0}', inputs.slot || 'p1') || format('status-preview-{0}', github.run_id) }}

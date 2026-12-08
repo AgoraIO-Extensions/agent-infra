@@ -19,8 +19,13 @@ import { isRuntimeFileExchangeOriginV1 } from "./runtime-file-exchange.js";
 
 export { readCodexInstalledSkillDeployment } from "./installed-skill.js";
 
-export function readWorkloadReadinessBindingV1(environment: NodeJS.ProcessEnv) {
-	const raw = environment.AGENT_INFRA_RUNTIME_READINESS_BINDING;
+function readWorkloadBinding(
+	environment: NodeJS.ProcessEnv,
+	key:
+		| "AGENT_INFRA_RUNTIME_READINESS_BINDING"
+		| "AGENT_INFRA_RUNTIME_ARCHIVE_READINESS_BINDING",
+) {
+	const raw = environment[key];
 	if (raw === undefined) return undefined;
 	try {
 		const binding = WorkloadReadinessBindingV1Schema.parse(JSON.parse(raw));
@@ -30,6 +35,20 @@ export function readWorkloadReadinessBindingV1(environment: NodeJS.ProcessEnv) {
 	} catch {
 		runtimeConfigurationInvalid();
 	}
+}
+
+export function readWorkloadReadinessBindingV1(environment: NodeJS.ProcessEnv) {
+	return readWorkloadBinding(
+		environment,
+		"AGENT_INFRA_RUNTIME_READINESS_BINDING",
+	);
+}
+
+export function readWorkloadReadinessBindingV2(environment: NodeJS.ProcessEnv) {
+	return readWorkloadBinding(
+		environment,
+		"AGENT_INFRA_RUNTIME_ARCHIVE_READINESS_BINDING",
+	);
 }
 
 export const CODEX_PILOT_CONFIGURATION_VERSION = 2;

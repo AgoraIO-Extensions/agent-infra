@@ -32,7 +32,12 @@ node scripts/dev-preflight.mjs plan
 receipt 只表示选择结果。命令复用仓库已有检查，不删除安全、类型、测试、构建或部署门禁。
 
 本机 Node 主版本与 `.node-version` 不一致时，receipt 多一个 `node` 字段（期望与实际版本、切换方式），stderr 同时提示。
-CI 用 `.node-version` 的版本；带 `node` 字段时的本机检查结果不能记为通过，先切换版本再重跑。
+CI 用 `.node-version` 的版本；带 `node` 字段时的本机检查结果不能记为通过，按 `node.fix` 切换版本再重跑，例如用 nvm 时：
+
+```bash
+nvm install "$(cat .node-version)" && nvm use "$(cat .node-version)"
+node scripts/dev-preflight.mjs plan   # 不再带 node 字段
+```
 
 ## Secret 扫描
 
@@ -78,15 +83,14 @@ Codex 只从受信任的主仓库根目录加载项目级 `.codex/hooks.json`，
 登记后在 Codex 中用 `/hooks` 确认一次。入口只处理 origin 为本仓库的 checkout，内部出错时放行：
 
 - `PreToolUse`：执行 [`guard.mjs`](../../scripts/dev-agents/guard.mjs) 的规则。`gh pr create` 前会 fetch main，
-  检查冲突与落后提交数，并按 Issue Gate 的同一套规则检查 `--body-file` 正文。写 `Closes #N` 时，主 Issue
-  中除现场 AC（`**AC-N:** （现场）…`）外的每条 AC 都要在正文验收表中标为 `pass`；表中没有的 AC 须已在 Issue 中勾选。
-  CI 的 Issue Gate 执行同一条检查（实现在 `.github/scripts/pr-gates.mjs`），不经过这个 hook 的会话同样受约束。
+  检查冲突与落后提交数，并按 Issue Gate 的同一套规则检查 `--body-file` 正文，写 `Closes` 时的条件见
+  [工作流 Spec §7.2](../architecture/SPEC-ai-native-development-workflow.md#72-基础-gate)。CI 的 Issue Gate 执行同一条检查
+  （实现在 `.github/scripts/pr-gates.mjs`），不经过这个 hook 的会话同样受约束。
   用 `node` 运行 `scripts/dev-agents/state.mjs` 时，若这份文件与 hook 所用的 `state.mjs` 内容不同，会被拒绝并给出 hook 所用
   文件的绝对路径：共享状态目录只由 hook 所用的版本写入，main 上的修复在 hook 所用的 checkout 更新后就对所有会话生效，不必等
-  各会话自己的 checkout 更新。规则只读 node 的入口脚本，不读脚本参数：入口是 Node 选项之后的第一个词，`--require`、`--import`、`-r` 等要单独取值的
-  选项会跳过它的取值，`--no-warnings` 这类开关不取值。相对路径按 hook 的工作目录解析，并像 node 进程那样从物理目录、先跟随
-  链接再处理 `..`；`cd`（可带 `--`、`-P` 等选项）只作用于同一条 `&&` 链上
-  它之后的命令；`sh -c` 从外层的目录开始，里面的 `cd` 不影响外层。入口含变量，或相对路径之前的目录切换不一定生效时同样拒绝：
+  各会话自己的 checkout 更新。规则只读 node 的入口脚本，不读脚本参数：入口是 Node 选项之后的第一个词，`--require`、
+  `--import`、`-r` 等要单独取值的选项会跳过它的取值，`--no-warnings` 这类开关不取值。相对路径按 hook 的工作目录解析，并像
+  node 进程那样从物理目录、先跟随链接再处理 `..`；`cd`（可带 `--`、`-P` 等选项）只作用于同一条 `&&` 链上它之后的命令；`sh -c` 从外层的目录开始，里面的 `cd` 不影响外层。入口含变量，或相对路径之前的目录切换不一定生效时同样拒绝：
   带 `cd` 的命令链遇到 `;`、换行、`&`、`||` 或 `|` 之后，`||`、`|` 之后的 `cd`，`cd -`、`pushd`、`popd`，以及 `( … )`、
   `{ … }`、`!` 和 `if`、`while` 等关键字开始的命令。只检查以 `node` 开头的命令，`$( … )`、`case`、函数和 `eval` 里的调用不检查。
   设置 `DEV_AGENTS_STATE_DIR` 也不例外；试运行分支上的 `state.mjs` 走测试（测试进程自带临时状态目录）。
@@ -101,8 +105,8 @@ Codex 只从受信任的主仓库根目录加载项目级 `.codex/hooks.json`，
 巡检用 `node scripts/dev-agents/patrol.mjs [--wake] [--notify '<shell 命令>'] [--dry-run]`。它只读 GitHub 与集群状态，
 只写本地状态，`--wake` 时另给会话发唤醒消息；不派单、不触发部署：
 
-- 本仓库的 open Agent PR，每个 PR 一条发现 `pr-<n>`：超过 12 小时没有动静的 Draft、与 main 冲突或落后超过 20 个提交（规则与
-  `pr-blockers.mjs` 共用）、正文或评论写明已被替代却未关闭、负责会话已归档或找不到；有 `pr-<n>` 卡点在等它时并入诊断结果。
+- 本仓库的 open Agent PR，每个 PR 一条发现 `pr-<n>`：超过 12 小时没有动静的 Draft、与 main 冲突、GitHub 判为 `BEHIND`
+  （要求分支最新时落后 1 个提交即是）或落后超过 20 个提交（规则与 `pr-blockers.mjs` 共用）、正文或评论写明已被替代却未关闭、负责会话已归档或找不到；有 `pr-<n>` 卡点在等它时并入诊断结果。
   由 implementer、reviewer、releaser 或 user 处理的项发给 PR 主 Issue 的负责会话（user 项由它决定是否登记人工事项），由 GitHub
   处理的项（检查仍在运行、仍在计算可合并状态）不发；PR 发现不推送给人。
 - 本地状态中未解决的卡点（见 [ADR-0062](../adr/0062-blockers-declare-a-wait-condition.md)）：

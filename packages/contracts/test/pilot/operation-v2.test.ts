@@ -561,6 +561,7 @@ describe("Pilot mixed-version operation contracts", () => {
 		expect(Object.keys(document.paths ?? {})).toEqual([
 			"/api/v2/me/conversations/recent",
 			"/api/v2/conversations/{conversationId}",
+			"/api/v2/conversations/{conversationId}/executions/{executionId}/archive-recovery",
 			"/api/v2/conversations/{conversationId}/executions/{executionId}",
 			"/api/v2/conversations/{conversationId}/events",
 		]);
@@ -572,6 +573,15 @@ describe("Pilot mixed-version operation contracts", () => {
 			in: "cookie",
 			name: "__Host-platform-session",
 		});
+		const archive =
+			document.paths?.[
+				"/api/v2/conversations/{conversationId}/executions/{executionId}/archive-recovery"
+			];
+		expect(archive?.get?.security).toEqual([{ PlatformSession: [] }]);
+		expect(archive?.post?.security).toEqual([{ PlatformSession: [] }]);
+		expect(archive?.post?.parameters).toContainEqual(
+			expect.objectContaining({ name: "Idempotency-Key", required: true }),
+		);
 		const stream =
 			document.paths?.["/api/v2/conversations/{conversationId}/events"]?.get;
 		expect(stream?.operationId).toBe("streamConversationEventsV2");

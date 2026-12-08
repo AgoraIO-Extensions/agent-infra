@@ -176,6 +176,7 @@ type DeploymentConfiguration = (
 	};
 	readonly signing: ConversationRuntimeOptionsV2["signing"];
 	readonly directory: ConversationRuntimeOptionsV2["directory"];
+	readonly archiveUserDirectory?: ConversationRuntimeOptionsV2["directory"];
 	readonly wecom: unknown;
 	readonly connectionConsumerProfile?: unknown;
 	readonly connectionConsumerApproval?: unknown;
@@ -373,6 +374,7 @@ const {
 	workloadInput: configuredWorkloadInputFromModule,
 	signing,
 	directory: configuredDirectory,
+	archiveUserDirectory: configuredArchiveUserDirectory,
 	oidcEmployees,
 	wecom,
 	connectionConsumerProfile,
@@ -1556,6 +1558,9 @@ async function createPreparedOwning(
 					),
 				),
 			directory,
+			archiveUserDirectory:
+				employeeAuthority?.archiveUserDirectory ??
+				configuredArchiveUserDirectory,
 			...(authorizedInstallation
 				? { connectionInstallation: authorizedInstallation }
 				: {}),
@@ -1659,7 +1664,9 @@ async function createConversationPrepared(signal: AbortSignal) {
 	const base = deployment.conversation;
 	sharedRecoveryDispatchStore ??= openPostgresConversationDispatchStoreV1({
 		databaseUrl: base.databaseUrl,
+		archiveReadinessVersion: 2,
 		userDirectory: base.directory,
+		archiveUserDirectory: base.archiveUserDirectory,
 		evaluationPolicy: base.evaluationPolicy,
 		sandboxPolicy: base.sandboxPolicy,
 		maximumWaitingTasksPerAgent: base.maximumWaitingTasksPerAgent,
