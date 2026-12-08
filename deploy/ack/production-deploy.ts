@@ -208,6 +208,9 @@ export function parseInputs(env: Record<string, string | undefined>): Inputs {
 
 /** Commands that write the cluster run again in the apply job, after the approval decision. */
 export const writes = (command: Command) => command === "deploy" || command === "rollback" || command === "retirement-apply";
+// Matches the exclusive deploy-production group in deploy-production.yml.
+export const usesProductionWriteQueue = (command: Command, ref: string | undefined) =>
+	ref === "refs/heads/main" && (writes(command) || command === "accept");
 
 /** Selected App source supplies migration journals and release verification packages. */
 export function sourceNeeds(command: Command): { checkout: boolean; build: boolean } {
@@ -1408,6 +1411,8 @@ async function verifyProductionPreflightCutover(context: Context, tuples: Measur
 				readLegacyLog: (namespace, name) => capture(context, "kubectl", [
 					"--request-timeout=30s", "-n", namespace, "get", "secret", name, "-o", "json",
 				], { secret: true, maxBuffer: 4 * 1024 * 1024 }),
+				retainLegacyLog: (namespace, name, uid) =>
+					(context.originalPreflightLogs ??= new Set()).add(`${namespace}/${name}/${uid}`),
 			});
 		context.receipt.preflightCutoverSha256 = proof;
 		return true;
@@ -3257,7 +3262,7 @@ async function storeLog(context: Context, prune = true): Promise<void> {
 		capture(context, "kubectl", ["--request-timeout=30s", "apply", "--server-side", "--field-manager=deploy-executor", "-f", "-"], { input: JSON.stringify(manifest) });
 		context.receipt.log = name;
 		context.receipt.logNamespace = target;
-		if (!prune) return;
+		if (!prune || !usesProductionWriteQueue(context.inputs.command, context.env.GITHUB_REF)) return;
 		const locations = target === logNamespace && !dedicatedIdentity ? [target, secretNamespace] : [target];
 		const logs = locations.flatMap(namespace => {
 			const output = capture(context, "kubectl", ["--request-timeout=30s", "-n", namespace, "get", "secrets", "-l", "agent-infra.agora.io/deploy-log=true",
@@ -3268,8 +3273,8 @@ async function storeLog(context: Context, prune = true): Promise<void> {
 			});
 		});
 		if (logs.length <= keptLogs) return;
-		// List first: any sender of an existing log already reserved. Read the shared ledger
-		// even for independent status runs. An unavailable ledger leaves every candidate intact.
+		// The shared write queue serializes deletion with cutover recording a first reference.
+		// An unavailable ledger leaves every candidate intact.
 		const pending = await createPreflightAttemptStore(baselineKubectl(context)).unresolvedRunRefs();
 		const protectedLogs = new Set(pending.map(({ run, attempt }) => `deploy-log-${run}-${attempt}-apply`));
 		logs.sort((a, b) => b.created.localeCompare(a.created) || b.log.localeCompare(a.log));

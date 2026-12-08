@@ -221,7 +221,8 @@ function verifyHistoryCoverage(reader: ReturnType<typeof previewArtifactReader>,
 export async function recordProtectedLegacyCutover(input: unknown, executorSha: string, tuples: MeasurementTuple[],
 	reader: ReturnType<typeof previewArtifactReader>, store: ReturnType<typeof createPreflightAttemptStore>,
 	listResources: () => string, verifyLegacyEntry: (legacySource: string) => boolean, historyWindow: HistoryWindow,
-	check: { phase: "plan" | "apply"; originalPlanProof?: string; readLegacyLog?: LegacyLogReader; readReceiver: ReceiverReader; appDirectory?: string;
+	check: { phase: "plan" | "apply"; originalPlanProof?: string; readLegacyLog?: LegacyLogReader;
+		retainLegacyLog?: (namespace: string, name: string, uid: string) => void; readReceiver: ReceiverReader; appDirectory?: string;
 		currentReceivers?: { tuples: MeasurementTuple[]; authorizationRevision: string; readSecretUid: (name: string) => string } }) {
 	const cutover = input as Cutover;
 	assert(cutover?.schemaVersion === 1 && cutover.kind === "agent-infra-production-preflight-cutover" &&
@@ -287,6 +288,7 @@ export async function recordProtectedLegacyCutover(input: unknown, executorSha: 
 				"PREFLIGHT_CUTOVER_ORIGINAL_EVIDENCE_UNCONFIRMED");
 			archived = verifyArchivedLegacyMeasurements({ apply: original, run: legacy.run, attempt: legacy.attempt,
 				log: proof.log, archives: await store.archivedMeasurements(), readLog: check.readLegacyLog });
+			check.retainLegacyLog?.(original.logNamespace, original.log, proof.log.uid);
 			if (proof.bindings !== undefined) {
 				assert(source && check.appDirectory, "PREFLIGHT_CUTOVER_ORIGINAL_EVIDENCE_UNCONFIRMED");
 				originalBindings = await readLegacyOperationBindings(reader, { ...legacy, source, original: archived, bindings: proof.bindings, appDirectory: check.appDirectory });
