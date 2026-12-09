@@ -56,11 +56,11 @@ type WorkflowRun = { run: string; attempt: string };
 export type RecoveryPreparationProof = WorkflowRun & {
 	schemaVersion: 1;
 	kind: "ack-4405-recovery-adoption-preparation-proof";
-	preparationFormat: 2;
+	preparationFormat?: 2;
 	executorSource: string;
 	candidateOperation: string;
 	preparationSha256: string;
-	requestBytesSha256: string;
+	requestBytesSha256?: string;
 	valuesSha256: string;
 	configurationSecrets: Record<Component, string>;
 };
@@ -79,11 +79,11 @@ function preparationProof(record: Resource, encoded: string): RecoveryPreparatio
 		valuesSha256, configurationSecrets, requestBytesSha256 } = record;
 	assert(typeof run === "string" && typeof attempt === "string" && runIdPattern.test(run) && runIdPattern.test(attempt),
 		"ACK_4405_ADOPTION_PREPARATION_UNVERIFIED");
-	assert(record.preparationFormat === 2 && typeof requestBytesSha256 === "string" && /^[a-f0-9]{64}$/u.test(requestBytesSha256),
-		"ACK_4405_ADOPTION_PREPARATION_UNVERIFIED");
+	if (record.preparationFormat === 2)
+		assert(typeof requestBytesSha256 === "string" && /^[a-f0-9]{64}$/u.test(requestBytesSha256), "ACK_4405_ADOPTION_PREPARATION_UNVERIFIED");
 	return { schemaVersion: 1, kind: "ack-4405-recovery-adoption-preparation-proof",
-		preparationFormat: 2, run, attempt, executorSource, candidateOperation,
-		preparationSha256: digest(encoded), requestBytesSha256, valuesSha256, configurationSecrets };
+		...(record.preparationFormat === 2 && { preparationFormat: 2 }), run, attempt, executorSource, candidateOperation,
+		preparationSha256: digest(encoded), ...(requestBytesSha256 && { requestBytesSha256 }), valuesSha256, configurationSecrets };
 }
 
 function readPreparation(slot: Resource, operation: string) {
@@ -107,10 +107,6 @@ function readPreparation(slot: Resource, operation: string) {
 function assertPreparationIdentity(record: Resource, expected: Resource) {
 	assert(Object.entries(expected).every(([key, value]) => isDeepStrictEqual(record[key], value)),
 		"ACK_4405_ADOPTION_PREPARATION_DRIFT");
-}
-
-function preparationRequiresProof(record: Resource) {
-	return record.preparationFormat === 2 || record.preparationRun !== undefined || record.preparationAttempt !== undefined;
 }
 
 export function readRecoveryAdoptionRequest(raw: Buffer) {
@@ -308,8 +304,7 @@ export async function recoverOriginalCodex({
 	if (frozen) {
 		assertPreparationIdentity(frozen, { ...approvalIdentity, validUntil: evidence.value.validUntil });
 		assertRequestBytes(frozen, bytesSha256, "ACK_4405_ADOPTION_PREPARATION_DRIFT");
-		if (preparationRequiresProof(frozen))
-			await verifyProof(preparationProof(frozen, initialSlot.data[preparationKey]));
+		await verifyProof(preparationProof(frozen, initialSlot.data[preparationKey]));
 		if (planned) assert.equal(frozen.validation, planned.validation, "ACK_4405_ADOPTION_PREPARATION_DRIFT");
 	}
 	const old = objects(previous.record.manifest);
@@ -617,8 +612,7 @@ export async function originalCodexRecoveryStatus({
 				});
 				assertRequestBytes(frozen, bytesSha256, "ACK_4405_ADOPTION_PREPARATION_DRIFT");
 				assert(verifyProof, "ACK_4405_ADOPTION_PREPARATION_UNVERIFIED");
-				if (preparationRequiresProof(frozen))
-					await verifyProof(preparationProof(frozen, slot.data[recoveryAdoptionPreparationKey(request.candidateOperation)]));
+				await verifyProof(preparationProof(frozen, slot.data[recoveryAdoptionPreparationKey(request.candidateOperation)]));
 				candidate.assertCurrent();
 			}
 			return { ...identity, status: "not-attempted", candidateStatus: "passed", validUntil, receiptSha256: evidence.receiptSha256,

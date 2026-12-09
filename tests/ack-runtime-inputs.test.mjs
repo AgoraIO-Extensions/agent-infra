@@ -5166,6 +5166,7 @@ async function namedHelmDryRun(
 		});
 	const api = new Map([
 		["/version", { gitVersion: "v1.36.1", major: "1", minor: "36" }],
+		["/openapi/v2", { swagger: "2.0", info: { title: "Kubernetes", version: "v1.36.1" }, paths: {}, definitions: {} }],
 		["/api", { apiVersion: "v1", kind: "APIVersions", versions: ["v1"] }],
 		[
 			"/apis",
@@ -5183,6 +5184,12 @@ async function namedHelmDryRun(
 	]);
 	const server = createServer((request, response) => {
 		const { pathname, searchParams } = new URL(request.url, "http://127.0.0.1");
+		if (pathname === "/openapi/v2") {
+			requests.push({ method: request.method, pathname, selector: undefined, code: 200 });
+			response.writeHead(200, { "content-type": "application/octet-stream" });
+			response.end(Buffer.from([0x0a, 0x00]));
+			return;
+		}
 		const selector = searchParams.get("labelSelector");
 		let code = 200;
 		let result = api.get(pathname) ?? current.get(pathname);
@@ -5242,7 +5249,6 @@ async function namedHelmDryRun(
 		{ mode: 0o600 },
 	);
 	const run = async (values) => {
-		// The loopback fixture has Discovery, but does not supply an OpenAPI schema.
 		const proc = spawn(
 			binary,
 			[
@@ -5262,7 +5268,6 @@ async function namedHelmDryRun(
 				"-o",
 				"json",
 				"--dry-run=server",
-				"--disable-openapi-validation",
 			],
 			{ env: { ...process.env, HELM_DRIVER: "secret" } },
 		);
@@ -6559,7 +6564,7 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 					directory: await mkdtemp(join(directory, "missing-preparation-proof-")),
 					verifyProof: undefined,
 				}),
-				/ACK_4405_ADOPTION_PREPARATION_UNVERIFIED/u,
+				/ACK_4405_ADOPTION_PREPARATION_(?:UNVERIFIED|DRIFT)/u,
 			);
 			await assert.rejects(
 				originalCodexRecoveryStatus({
@@ -6569,6 +6574,19 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 				}),
 				/forged preparation proof accepted/u,
 			);
+			const missingRunAttempt = { ...frozenRecord };
+			delete missingRunAttempt.preparationFormat;
+			delete missingRunAttempt.preparationRun;
+			delete missingRunAttempt.preparationAttempt;
+			initialSlot.data[preparationKey] = b64(JSON.stringify(missingRunAttempt));
+			await assert.rejects(
+				originalCodexRecoveryStatus({
+					...statusInput,
+					directory: await mkdtemp(join(directory, "missing-run-attempt-proof-")),
+				}),
+				/ACK_4405_ADOPTION_PREPARATION_(?:UNVERIFIED|DRIFT)/u,
+			);
+			initialSlot.data[preparationKey] = originalEncodedPreparation;
 			for (const changes of [
 				{
 					configurationSecrets: { api: "forged-api", worker: "forged-worker" },
@@ -6633,8 +6651,8 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 		if (outcome === "adopted-old") {
 			delete frozenRecord.requestBytesSha256;
 			delete frozenRecord.preparationFormat;
-			delete frozenRecord.preparationRun;
-			delete frozenRecord.preparationAttempt;
+			delete preparationProof.requestBytesSha256;
+			delete preparationProof.preparationFormat;
 			initialSlot.data[preparationKey] = b64(JSON.stringify(frozenRecord));
 			preparationProof = {
 				...preparationProof,
@@ -6914,8 +6932,6 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 			);
 			delete legacyPreparation.requestBytesSha256;
 			delete legacyPreparation.preparationFormat;
-			delete legacyPreparation.preparationRun;
-			delete legacyPreparation.preparationAttempt;
 			legacySlot.data[preparationKey] = b64(JSON.stringify(legacyPreparation));
 			legacySlot.data[recoveryAdoptionAttemptKey] = b64(
 				JSON.stringify({ ...legacy, schemaVersion: 1, operation,
