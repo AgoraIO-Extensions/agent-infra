@@ -618,23 +618,12 @@ export function planBootstrapResume(
 			"Installation probe journal and original caller required",
 		);
 		const { journal } = admission;
-		assert.ok(
-			journal.source === probeJournalSource(desired, admission.callerSha256) &&
-				Array.isArray(journal.trials),
-			"Probe journal source does not match",
-		);
+		if (!(journal.source === probeJournalSource(desired, admission.callerSha256) && Array.isArray(journal.trials))) throw controlledFailure({ phase: "journal", object: "probe-journal", result: "source-mismatch", exit: "unknown" });
 		const names = new Set(
 			desired.filter((item) => item.kind === policy).map((item) => item.metadata.name),
 		);
-		assert.ok(
-			journal.trials.every((trial) => names.has(trial.name)),
-			"Unknown Policy in probe journal",
-		);
-		assert.ok(
-			journal.trials.filter((trial) => !trial.closed).length === (recovering ? 1 : 0) &&
-				(!recovering || !journal.trials.at(-1)?.closed),
-			"Unexpected pending Policy trial; inspect protected receipts",
-		);
+		if (!journal.trials.every((trial) => names.has(trial.name))) throw controlledFailure({ phase: "journal", object: "probe-journal", result: "unknown-policy", exit: "unknown" });
+			if (!(journal.trials.filter((trial) => !trial.closed).length === (recovering ? 1 : 0) && (!recovering || !journal.trials.at(-1)?.closed))) throw controlledFailure({ phase: "journal", object: "probe-journal", result: "unexpected-pending-trial", exit: "unknown" });
 		caller = originalCaller(admission);
 	}
 
@@ -720,10 +709,7 @@ export function planBootstrapResume(
 			}
 			const liveDeny = live[index + 1];
 			const bindingReceipt = writes[index + 1];
-			assert.ok(
-				liveDeny && bindingReceipt && liveDeny.kind === binding && liveDeny.metadata.name === item.metadata.name,
-				"Missing fixed Deny Binding",
-			);
+			if (!(liveDeny && bindingReceipt && liveDeny.kind === binding && liveDeny.metadata.name === item.metadata.name)) throw controlledFailure({ phase: "admission", object: item.metadata.name, result: "missing-deny-binding", exit: "unknown" });
 			assert.ok(bindingReceipt.spec !== undefined && same(bindingReceipt.spec, liveDeny.spec), `Binding write receipt spec mismatch: ${item.metadata.name}`);
 			assert.ok(
 				namespaceUidPattern.test(bindingReceipt.metadata.uid ?? "") &&
@@ -756,7 +742,7 @@ export function planBootstrapResume(
 		verifyAbsentRBAC(admission, create);
 	} else if (recovering && admission) {
 		verifyAbsentRBAC(admission, desired.slice(12));
-		assert.ok(retraction, "No temporary Policy retraction was verified");
+		if (!retraction) throw controlledFailure({ phase: "probe", object: "retraction", result: "missing-pending-retraction", exit: "unknown" });
 		for (const pair of pairs) {
 			const name = pair.declaration.metadata.name;
 			const current = livePolicy(admission, name);
