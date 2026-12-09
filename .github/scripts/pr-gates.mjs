@@ -42,21 +42,26 @@ function authorizedClaimAuthor(issue, comment) {
     Number.isSafeInteger(commenter.id) && commenter.id === author.id;
 }
 
+// The two values of a comment's one well-formed claim block, or null.
+export function parseClaimBlock(body) {
+  const values = parseKeyValueBlock(body, CLAIM_BLOCK);
+  if (
+    !values ||
+    Object.keys(values).sort().join(",") !== "Claimed-By-Session,Handoff-From"
+  ) return null;
+  const claimed = values["Claimed-By-Session"];
+  const from = values["Handoff-From"];
+  if (!claimed || !from) return null;
+  return { claimed, from };
+}
+
 function parseClaimComment(comment, issue) {
   if (
     !comment ||
     !authorizedClaimAuthor(issue, comment) ||
     comment.updated_at !== comment.created_at
   ) return null;
-  const values = parseKeyValueBlock(comment.body, CLAIM_BLOCK);
-  if (
-    !values ||
-    Object.keys(values).sort().join(",") !== "Claimed-By-Session,Handoff-From"
-  ) return null;
-  const claimed = values?.["Claimed-By-Session"];
-  const from = values?.["Handoff-From"];
-  if (!claimed || !from) return null;
-  return { claimed, from };
+  return parseClaimBlock(comment.body);
 }
 
 export function resolveIssueClaimDiagnostics(issue, comments = []) {

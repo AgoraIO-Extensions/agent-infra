@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
+import { renewLease } from "../scripts/dev-agents/state.mjs";
 import {
 	agentPull,
 	HOUR,
@@ -402,6 +403,125 @@ test("a PR whose head passed its checks without a review of that head tells its 
 		assert.equal(
 			report.findings.some((item) => item.key === "pr-700"),
 			false,
+		);
+	} finally {
+		run.close();
+	}
+});
+
+// #5376, replaying #5001 on 2026-12-07: the owner waited on CI without a
+// blocker and kept polling. A required check that ends after the owner's last
+// hook event now tells it the result, once per head and result, and wakes it
+// when it has stopped; it need not declare a blocker for that.
+test("a PR's required checks that end after the owner's last hook event tell it the result once", async () => {
+	const start = Date.now() - HOUR;
+	const at = (minutes) => new Date(start + minutes * 60_000);
+	const head = "c".repeat(40);
+	const world = {
+		sessions: { [OWNER]: { mtimeMs: start } },
+		pulls: [
+			agentPull(800, 801, {
+				mergeStateStatus: "BLOCKED",
+				requiredChecks: "pending",
+				headSha: head,
+				headReviewed: true,
+			}),
+		],
+	};
+	const run = harness(world);
+	try {
+		run.state("own", "801", "--session", OWNER);
+		// The owner's last hook event: it ended its turn waiting on CI.
+		renewLease(OWNER, { dir: run.dir, now: at(0) });
+		await run.round(at(5));
+		assert.deepEqual(run.notices(OWNER), []);
+		// PR Gate fails at minute 10, after the last hook event.
+		Object.assign(world.pulls[0], {
+			requiredChecks: "failed",
+			checkNames: ["PR Gate"],
+			checksFinishedAt: at(10).toISOString(),
+		});
+		await run.round(at(15));
+		const notices = run.notices(OWNER);
+		assert.deepEqual(
+			notices.map((item) => [item.key, item.state]),
+			[["pr-800", `checks:${head}:failed`]],
+		);
+		assert.match(notices[0].text, /PR #800/);
+		assert.match(notices[0].text, /必需检查 PR Gate 在 .* 未通过/);
+		assert.match(notices[0].text, /读失败 job 的日志并修复/);
+		const wakes = () =>
+			run.codex.queued.filter((item) => item.session === OWNER);
+		assert.equal(wakes().length, 1);
+		// The same result is not told again.
+		await run.round(at(20));
+		assert.equal(run.notices(OWNER).length, 1);
+		assert.equal(wakes().length, 1);
+		// A new head that passes after the owner's last hook is told once more.
+		const next = "d".repeat(40);
+		Object.assign(world.pulls[0], {
+			headSha: next,
+			requiredChecks: "passed",
+			checksFinishedAt: at(25).toISOString(),
+		});
+		await run.round(at(30));
+		const passed = run.notices(OWNER).at(-1);
+		assert.equal(passed.state, `checks:${next}:passed`);
+		assert.match(passed.text, /必需检查（PR Gate）在 .* 通过/);
+	} finally {
+		run.close();
+	}
+});
+
+test("a check result the owner saw, one a blocker waits for, or one for a closed Issue is not told", async () => {
+	const start = Date.now() - HOUR;
+	const at = (minutes) => new Date(start + minutes * 60_000);
+	const done = (number, issue, finished, fields = {}) =>
+		agentPull(number, issue, {
+			mergeStateStatus: "BLOCKED",
+			requiredChecks: "failed",
+			checkNames: ["PR Gate"],
+			headSha: "e".repeat(40),
+			headReviewed: true,
+			checksFinishedAt: at(finished).toISOString(),
+			...fields,
+		});
+	const world = {
+		sessions: { [OWNER]: { mtimeMs: start } },
+		closed: [814],
+		prs: { 812: openPull(812) },
+		pulls: [
+			// Ended before the owner's last hook event: it has seen it.
+			done(811, 811, 5),
+			// A built-in blocker waits on #812, another blocker on #813.
+			done(812, 812, 20),
+			done(813, 813, 20),
+			// The PR's primary Issue is closed.
+			done(814, 814, 20),
+		],
+	};
+	const run = harness(world);
+	try {
+		for (const issue of ["811", "812", "813", "814"])
+			run.state("own", issue, "--session", OWNER);
+		run.state(
+			...["blocker", "open", "pr-812", "--agent", "main", "--issue", "812"],
+		);
+		run.state(
+			...["blocker", "open", "wait-813", "--agent", "main", "--issue", "813"],
+			...["--wait", "pr:813"],
+		);
+		renewLease(OWNER, { dir: run.dir, now: at(10) });
+		const report = await run.round(at(25));
+		assert.deepEqual(
+			report.findings
+				.filter((item) => /checks:/.test(item.state ?? ""))
+				.map((item) => item.key),
+			[],
+		);
+		assert.deepEqual(
+			run.notices(OWNER).filter((item) => /checks:/.test(item.state)),
+			[],
 		);
 	} finally {
 		run.close();

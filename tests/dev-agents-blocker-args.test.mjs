@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import {
+	ASK_ARGS,
 	agentPull,
 	harness,
 	OWNER,
@@ -140,7 +141,13 @@ test("blocker open refuses what it cannot use and writes no blocker", () => {
 			],
 			[
 				["human-9", "--agent", "main", "--who", "user"],
-				["--action", "确认一次生产回滚演练", "--reason", "irreversible"],
+				[
+					"--action",
+					"确认一次生产回滚演练",
+					"--reason",
+					"irreversible",
+					...ASK_ARGS,
+				],
 				/STATE_ISSUE_REQUIRED/,
 			],
 		];
@@ -311,6 +318,170 @@ test("an old non-canonical PR blocker gets a migration its owner can run", async
 		assert.equal(run.blocker("pr-080").status, "resolved");
 		run.state(...open.replace("<name>", "reviewer").split(" "));
 		assert.deepEqual(run.blocker("pr-80").waiting, [801]);
+	} finally {
+		run.close();
+	}
+});
+
+// #5318 AC-1: a person's task is refused until it is written for the user
+// (ADR-0064). The person's tasks registered around 2026-12-07, from the local
+// state records (human-5122 from the Issue's quote), with links and hosts
+// redacted: as registered, and with every other field complete.
+const ASKS_20261207 = [
+	[
+		"human-5143-sso-publisher",
+		"公司SSO服务现任发布方",
+		"external",
+		"上线已审合 StaticSpaces !23 的 p2 OIDC discovery/JWKS 两条精确路由，保留原认证与其他路由；交回发布 source/revision 和严格 HTTPS 200、issuer/JWKS 回执。",
+	],
+	[
+		"human-5081",
+		"Connection来源配置维护方",
+		"external",
+		"沿EP-1210回读历史回执专用配置维护入口和已批材料保护引用，先交批准公开JWK及scope；代码/0116已发布，无需重发。私钥/DB连接/JWS全文勿贴工单。交接：https://tracker.example/browse/EP-1209",
+	],
+	[
+		"human-3054",
+		"阿里云 ECI 技术支持",
+		"external",
+		"确认原 ECI 实例在 UID1000、只读根、drop ALL、NoNewPrivs、RuntimeDefault 下，如何支持标准 Codex workspace-write 所需的 bubblewrap/namespace；原 unshare(0) 返回 errno1。答复实际限制及已有受支持运行方式。",
+	],
+	[
+		"human-4351",
+		"阿里云 ACK/ECI 托管网络维护方",
+		"external",
+		"核对#4351原M在2026-12-04 20:16:58–20:17:04 UTC的两条归档连接（7423097033），回送ECI收包、实际源/端口、策略判定与回程；或交付已有获准只读入口。无记录请明确说明；不新建日志/扩权/改网络，不断言任一连接唯一对应HTTPS。",
+	],
+	[
+		"human-5122",
+		"ACK执行器安装维护方",
+		"external",
+		"交付5122正式受限安装者绑定/ACK_4438_INSTALLATION及原UID具名18对象……Secret配额76/76而原清单至少80",
+	],
+	[
+		"human-4993",
+		"原AWS账号管理员",
+		"external",
+		"沿现有受保护供应链交付仅限已批准检查点业务前缀数据面及必要桶只读权限的运行凭据原引用，或为原供应身份开放该固定限权会话供应入口；凭据值不经Issue/日志/共享归档",
+	],
+	[
+		"human-5214-ac6-scope",
+		"user",
+		"scope",
+		"决定是否批准既有5214-ac6-disposition-proposal.md的单次历史流程差异处置：仅PR5218，先另票正式文档评审生效，再复核AC6；不追认角色、不改未来权限、不重评重合入，原unknown与一次测量上限保持",
+	],
+];
+
+test("a person's task is refused until it is written for the user, replaying the asks of 2026-12-07", () => {
+	const run = harness();
+	try {
+		const open = (key, who, reason, action, rest = []) => [
+			...["blocker", "open", key, "--agent", "main", "--issue", "5318"],
+			...["--who", who, "--action", action, "--reason", reason],
+			...rest,
+		];
+		for (const [key, who, reason, action] of ASKS_20261207) {
+			// As registered then: no recommendation, consequence, workaround or
+			// reversibility, and a request the user cannot act on.
+			const then = run.rejects(...open(key, who, reason, action));
+			for (const missing of [
+				/缺少推荐答案（--recommend）/,
+				/缺少不做会怎样（--if-not）/,
+				/缺少考虑过的绕过方式，以及为什么 Agent 不能自己绕过（--workaround）/,
+				/写明推荐的做法是否可回退（--reversible yes\|no）/,
+			])
+				assert.match(then, missing, key);
+			// Everything else complete, the request alone is still refused.
+			const alone = run.rejects(...open(key, who, reason, action, ASK_ARGS));
+			assert.match(
+				alone,
+				/STATE_ASK_INVALID: .*不完整[\s\S]*--action (有 \d+ 字，超过 80 字|主要由编号、哈希或运行 ID 组成)/,
+				key,
+			);
+			assert.doesNotMatch(alone, /缺少推荐答案/, key);
+		}
+		assert.deepEqual(files(run), []);
+		// Each missing part is named on its own.
+		const good = "是否保留对模型账户维护方的依赖";
+		const complete = [
+			...["--recommend", "不保留，改用已有测试账户完成验证"],
+			...["--if-not", "Agent 新建验证一直停着"],
+			...["--workaround", "已查过现有测试账户能覆盖 AC，去掉依赖要你同意"],
+			...["--reversible", "yes"],
+		];
+		for (const [flag, message] of [
+			["--recommend", /缺少推荐答案（--recommend）/],
+			["--if-not", /缺少不做会怎样（--if-not）/],
+			["--workaround", /缺少考虑过的绕过方式/],
+			["--reversible", /写明推荐的做法是否可回退/],
+		]) {
+			const index = complete.indexOf(flag);
+			const without = complete.filter(
+				(_, at) => at !== index && at !== index + 1,
+			);
+			assert.match(
+				run.rejects(...open("human-5318", "user", "scope", good, without)),
+				message,
+				flag,
+			);
+		}
+		// No answer deadline for a step that cannot be undone or an identity
+		// action, and a deadline is a time with its zone.
+		for (const [reason, rest, message] of [
+			[
+				"scope",
+				[
+					...complete.slice(0, -1),
+					"no",
+					"--deadline",
+					"2026-12-31T10:00:00+08:00",
+				],
+				/没有答复期限/,
+			],
+			[
+				"identity",
+				[...complete, "--deadline", "2026-12-31T10:00:00+08:00"],
+				/没有答复期限/,
+			],
+			[
+				"scope",
+				[...complete, "--deadline", "2026-12-31 10:00"],
+				/不是带时区的 ISO 时间/,
+			],
+		])
+			assert.match(
+				run.rejects(...open("human-5318", "user", reason, good, rest)),
+				message,
+			);
+		assert.deepEqual(files(run), []);
+		// Complete, it is accepted; a step that can be undone gets a day.
+		run.state(...open("human-5318", "user", "scope", good, complete));
+		const record = run.blocker("human-5318");
+		assert.deepEqual(
+			{ ...record.ask, deadline: typeof record.ask.deadline },
+			{
+				who: "user",
+				action: good,
+				reason: "scope",
+				recommend: "不保留，改用已有测试账户完成验证",
+				ifNot: "Agent 新建验证一直停着",
+				workaround: "已查过现有测试账户能覆盖 AC，去掉依赖要你同意",
+				reversible: true,
+				deadline: "string",
+			},
+		);
+		const day = Date.parse(record.ask.deadline) - Date.parse(record.updatedAt);
+		assert.equal(day, 24 * 3_600_000);
+		// A product name with a short number, a version and an amount with its
+		// unit read as business language.
+		for (const [key, action] of [
+			["human-5318-a", "是否允许升级到 PostgreSQL16"],
+			["human-5318-b", "确认先发布 v0.1.18 再合入 PR #5218"],
+			["human-5318-c", "批准删除 84 个生产 PVC（1680GiB）"],
+		]) {
+			run.state(...open(key, "user", "scope", action, complete));
+			assert.equal(run.blocker(key).ask.action, action);
+		}
 	} finally {
 		run.close();
 	}
