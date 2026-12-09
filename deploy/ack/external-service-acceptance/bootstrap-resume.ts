@@ -394,7 +394,8 @@ function waitForGeneration(io: InstallationAdmission, expected: ObjectRecord, wr
 		`--for=jsonpath={.status.observedGeneration}=${written.generation}`,
 		"--timeout=20s",
 	]);
-	assert.equal(observed.status, 0, `Policy type check did not complete: ${name}`);
+	if (observed.status !== 0)
+		throw new Error(`phase=wait; object=${name}; result=type-check-failed; exit=${observed.status ?? "unknown"}`);
 	const live = livePolicy(io, name);
 	checkPolicy(live, expected);
 	verifyRevision(revision(live), written, name);
@@ -413,10 +414,10 @@ function changeMatch(io: InstallationAdmission, live: ObjectRecord, desired: Obj
 	];
 	const patchDirectory = mkdtempSync(`${io.patchDirectory}/probe-patch-`);
 	const patchPath = `${patchDirectory}/patch.json`;
-	writeFileSync(patchPath, JSON.stringify(patch), { mode: 0o600 });
 	let written: ObjectRecord;
 	let cleanupError: unknown;
 	try {
+		writeFileSync(patchPath, JSON.stringify(patch), { mode: 0o600 });
 		written = apiObject<ObjectRecord>(io, `Policy match PATCH failed: ${name}`, [
 			"patch", "validatingadmissionpolicy", name, "--type=json",
 			`--patch-file=${patchPath}`, "-o", "json",
@@ -429,7 +430,7 @@ function changeMatch(io: InstallationAdmission, live: ObjectRecord, desired: Obj
 			cleanupError = error;
 		}
 	}
-	if (cleanupError && !written) throw new Error(`phase=patch; object=${name}; result=cleanup-failed; exit=unknown`);
+	if (cleanupError) throw new Error(`phase=patch; object=${name}; result=cleanup-failed; exit=unknown`);
 	checkPolicy(written, desired);
 	const after = revision(written);
 	verifyTransition(after, before, desired);
@@ -486,12 +487,12 @@ function observeDenial(io: InstallationAdmission, name: string, manifest: Declar
 			continue;
 		}
 		const reason = decision === "allowed" ? "expected admission denial absent" : decision;
-		throw new Error(`Negative dry-run ${name}: ${reason} (exit ${result.status ?? "unknown"})`);
+		throw new Error(`phase=admission; object=${name}; result=${reason === "exact admission denial" ? "admission-denied" : reason === "authorization denied" ? "authorization-denied" : "operation-failed"}; exit=${result.status ?? "unknown"}`);
 	}
 	const positive = io.request(args, manifest);
 	assert.ok(
 		positive.status === 0,
-		`Legal dry-run ${name}: ${diagnose(positive)} (exit ${positive.status ?? "unknown"})`,
+		`phase=admission; object=${name}; result=legal-dry-run-failed; exit=${positive.status ?? "unknown"}`,
 	);
 	const allowed = decode<Declaration>(positive.stdout, `Invalid legal dry-run response: ${name}`);
 	assert.ok(same(identity(allowed), identity(manifest)), `Wrong legal dry-run target: ${name}`);
@@ -780,10 +781,8 @@ function verifyAbsentRBAC(admission: InstallationAdmission, rbac: ObjectRecord[]
 			["get", "--ignore-not-found", "-f", "-", "-o", "name"],
 			item,
 		);
-		assert.ok(
-			response.status === 0 && response.stdout.trim() === "",
-			`Unexpected existing or unreadable installer RBAC: ${item.kind}/${item.metadata.name}`,
-		);
+		if (!(response.status === 0 && response.stdout.trim() === ""))
+			throw new Error(`phase=rbac; object=${item.metadata.name}; result=unexpected-existing-or-unreadable; exit=${response.status ?? "unknown"}`);
 	}
 }
 
@@ -801,8 +800,9 @@ function protectedJournal(path: string, source: string, allowNew: boolean) {
 	let released = false;
 	const release = () => {
 		if (released) return;
+		closeSync(lock);
+		unlinkSync(lockPath);
 		released = true;
-		try { closeSync(lock); } finally { unlinkSync(lockPath); }
 	};
 	try {
 		writeFileSync(lock, `${process.pid}\n`);
@@ -820,12 +820,14 @@ function protectedJournal(path: string, source: string, allowNew: boolean) {
 		}
 		const save = () => {
 			const temporary = `${path}.tmp-${process.pid}`;
-			const fd = openSync(temporary, "wx", 0o600);
+			let fd: number | undefined;
 			try {
+				fd = openSync(temporary, "wx", 0o600);
 				writeFileSync(fd, JSON.stringify(journal) + "\n");
 				fsyncSync(fd);
 			} finally {
-				closeSync(fd);
+				if (fd !== undefined) closeSync(fd);
+				try { unlinkSync(temporary); } catch { /* rename may have consumed it */ }
 			}
 			renameSync(temporary, path);
 		};

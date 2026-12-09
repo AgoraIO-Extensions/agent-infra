@@ -403,7 +403,7 @@ test("a stale snapshot, foreign journal or unexpected live RBAC prevent the firs
 				snapshot,
 				io,
 			),
-		/Unexpected existing or unreadable installer RBAC/u,
+		/result=unexpected-existing-or-unreadable/u,
 	);
 	assert.deepEqual(writes, []);
 });
@@ -499,7 +499,7 @@ test("a generic authorization refusal stops RBAC and retracts only the acknowled
 				snapshot,
 				io,
 			),
-		/Negative dry-run ack-4438-receivers-configmap: authorization denied \(exit 1\)/u,
+		/result=authorization-denied; exit=1/u,
 	);
 	assert.equal(writes.length, 2);
 	assert.deepEqual(stored(state, 0).spec, stored(snapshot, 0).spec);
