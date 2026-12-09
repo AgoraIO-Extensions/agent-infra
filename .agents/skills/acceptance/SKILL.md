@@ -30,8 +30,16 @@ description: 在预览槽位或生产环境按 Issue 正文的现场 AC 验收�
    部署仓库的提交与目标环境部署回执记录的部署仓库提交核对。
    没有交付 PR 时（只做现场验证或现场操作的 Issue），按 AC 写明的版本要求核对；AC 没写版本的，以当前部署版本验证并记录版本。
 
-完成条件：部署版本包含所需提交；如果不包含，把 Issue 的本地状态记为「等待部署 <目标>」，交回主会话，由主会话登记
-`state.mjs blocker open <key> --agent main --issue <n> --wait deployed:<目标>:<交付 PR>`；巡检按 Release Receipt 判断已部署后叫回它。
+完成条件：部署版本包含所需提交。不包含时，按 Issue 是否关闭处理：
+
+- 已关闭、带 `acceptance:pending` 的 Issue：这些 AC 记为未就绪，交回 Daily 验收会话，留到下一轮验收再验，不登记卡点
+  （[工作流 Spec §10.2](../../../docs/architecture/SPEC-ai-native-development-workflow.md#102-现场-ac-签收与版本回归) 验收轮第 2、5 步）。
+- 未关闭的现场 Issue：把 Issue 的本地状态记为「等待部署 <目标>」，交回主会话，由主会话按交付 PR 登记卡点：
+  - 有本仓库的交付 PR：`state.mjs blocker open <key> --agent main --issue <n> --wait deployed:<目标>:<交付 PR>`；巡检按
+    Release Receipt 判断已部署后叫回它。
+  - 只有部署仓库的交付 PR，或没有交付 PR：不用 `deployed:`，它只查本仓库同号 PR 的合入提交，也写不进 AC 的版本要求。登记
+    `state.mjs blocker open <key> --agent main --issue <n> --wait event --conclusion "<目标> 部署 <部署仓库 PR 或 AC 写明的版本>"`，
+    可加 `--check-at <带时区的 ISO 时间>`；到复查时间巡检叫回主会话，按本节重新核对部署版本。
 
 ## 3. 取证
 

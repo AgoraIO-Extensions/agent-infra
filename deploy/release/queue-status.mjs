@@ -19,7 +19,7 @@ export function queueState(run, reasons = []) {
 function usesQueue(target, command) {
 	const commands = target === "production"
 		? ["deploy", "rollback", "accept", "retirement-apply", "agent-volume-apply"]
-		: ["deploy", "rollback", "accept", "destroy"];
+		: ["deploy", "prepare-namespace", "rollback", "accept", "destroy"];
 	return commands.includes(command);
 }
 
@@ -251,6 +251,22 @@ function productionVersionReadback(runs, latest, hasSuccessfulWrite) {
 	return null;
 }
 
+// A destroy after a preview slot's last successful deploy removed that
+// deployment; one that started and did not succeed may have. A destroy
+// attempted again only finishes the target its first attempt recorded and
+// refuses one a later deploy changed, so run creation order is enough here.
+function previewDestroy(runs) {
+	for (const run of runs) {
+		const command = run.display_title.split(" | ").at(-1);
+		if (command === "deploy" && run.status === "completed" && run.conclusion === "success") return null;
+		if (command !== "destroy" || queueState(run) === "queued") continue;
+		return run.status === "completed" && run.conclusion === "success"
+			? { run: run.id, destroyed: true }
+			: { run: run.id, unknown: `运行 ${run.id} 的销毁没有成功结束，槽位可能已销毁，需通过 status 回读` };
+	}
+	return null;
+}
+
 // targetStatus() answers "why is this target not moving": what is running or
 // queued, how the last write ended (an accept only checks a deployed version,
 // so it is not counted), which version is deployed, whether images
@@ -267,6 +283,7 @@ export function targetStatus(target, { api = github, logs = (id) => ghText(`acti
 	const versionWrites = runs.filter((run) => run.status === "completed" && run.conclusion === "success" && versionCommand.test(run.display_title));
 	const lastVersionWrite = target === "production" ? latestProductionVersionWrite(versionWrites) : versionWrites[0];
 	const versionReadback = target === "production" ? productionVersionReadback(runs, lastVersionWrite, versionWrites.length > 0) : null;
+	const destroy = target === "production" ? null : previewDestroy(runs);
 	const findings = [];
 	const add = (kind, detail, owner, next) => findings.push({ kind, detail, owner, next });
 	for (const item of active) {
@@ -292,12 +309,12 @@ export function targetStatus(target, { api = github, logs = (id) => ghText(`acti
 	if (versionReadback) {
 		add("status-readback", versionReadback.unknown, "releaser", "使用 Deploy production 的 status 回读 Helm 当前版本和源提交。");
 	}
-	const undeployed = versionReadback ? [] : mergedSince(lastVersionWrite?.created_at, api);
+	const undeployed = versionReadback || destroy ? [] : mergedSince(lastVersionWrite?.created_at, api);
 	if (undeployed.length > 0 && active.length === 0) {
 		add("undeployed", `上次成功部署后合入了 ${undeployed.length} 个 PR：${undeployed.slice(0, 10).map((n) => `#${n}`).join("、")}${undeployed.length > 10 ? " 等" : ""}。`, "releaser", target === "production" ? "等 Daily 验收会话发版；紧急修复由主会话写明原因后派发布 Agent。" : "部署 main 最新提交，一次覆盖这些 PR。");
 	}
 	const status = active.some((item) => item.state !== "queued") ? "running" : active.length ? "queued" : failure ? "chain-failed" : "idle";
-	const deployed = versionReadback ?? deployedSource(target, lastVersionWrite, { reader: () => receipts ?? defaultReader(), api, logs });
+	const deployed = versionReadback ?? destroy ?? deployedSource(target, lastVersionWrite, { reader: () => receipts ?? defaultReader(), api, logs });
 	return { target, status, active, lastWrite: last ? { run: last.id, conclusion: last.conclusion } : null, deployed, failure, images, undeployed, findings };
 }
 
@@ -307,7 +324,9 @@ function formatTarget(result) {
 		`${result.target}：${result.status}`,
 		deployed?.sourceSha
 			? `已部署：运行 ${deployed.run}，版本 ${deployed.version ?? "（无）"}，源提交 ${deployed.sourceSha}（${deployed.receipt}）`
-			: `已部署：未知（${deployed?.unknown ?? "没有读取"}）`,
+			: deployed?.destroyed
+				? `已部署：无（运行 ${deployed.run} 已销毁槽位）`
+				: `已部署：未知（${deployed?.unknown ?? "没有读取"}）`,
 	];
 	for (const item of result.findings) lines.push(`原因：${item.detail} 该谁处理：${item.owner}。下一步：${item.next}`);
 	if (result.findings.length === 0) lines.push("没有待处理的部署事项。");

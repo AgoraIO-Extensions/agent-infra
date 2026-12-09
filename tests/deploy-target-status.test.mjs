@@ -1037,3 +1037,147 @@ if (production || path.includes("/actions/workflows/deploy-preview.yml/runs?")) 
 	assert.equal(failed.stdout, "");
 	assert.match(failed.stderr, /fixture: page 2 failed/);
 });
+
+test("#5348 a preview prepare-namespace and a production retirement-apply are writes", () => {
+	const sourceSha = "a".repeat(40);
+	const read = (preview) =>
+		targetStatus("p1", {
+			api: fakeApi({
+				preview,
+				jobs: [{ id: 5, name: "write / apply", conclusion: "success" }],
+			}),
+			logs: () =>
+				`{"slot":"p1","command":"deploy","passed":true,"revision":7,"sourceSha":"${sourceSha}"}`,
+			receipts: noReceipts,
+			now,
+		});
+	const deploy = run(
+		10,
+		"deploy-preview | p1 | deploy",
+		"completed",
+		"success",
+	);
+	const prepare = (status, conclusion) =>
+		run(11, "deploy-preview | p1 | prepare-namespace", status, conclusion);
+	const failed = read([prepare("completed", "failure"), deploy]);
+	assert.equal(failed.status, "chain-failed");
+	assert.deepEqual(failed.lastWrite, { run: 11, conclusion: "failure" });
+	assert.ok(kinds(failed).includes("chain-failed:releaser"));
+	// Preparing a namespace deploys nothing, so the deploy before it stays.
+	assert.equal(failed.deployed.sourceSha, sourceSha);
+	for (const [githubStatus, expected] of [
+		["queued", "queued"],
+		["in_progress", "running"],
+	]) {
+		const active = read([prepare(githubStatus, null), deploy]);
+		assert.equal(active.status, expected);
+		assert.deepEqual(
+			active.active.map(({ run, command }) => [run, command]),
+			[[11, "prepare-namespace"]],
+		);
+	}
+	const production = targetStatus("production", {
+		api: fakeApi({
+			production: [
+				prod(13, "retirement-apply", "completed", "failure"),
+				prod(12, "deploy", "completed", "success"),
+			],
+			jobs: [{ id: 3, name: "Apply", conclusion: "failure" }],
+		}),
+		logs: () => "",
+		receipts: noReceipts,
+		now,
+	});
+	assert.equal(production.status, "chain-failed");
+	assert.deepEqual(production.lastWrite, { run: 13, conclusion: "failure" });
+});
+
+test("#5348 after a preview destroy the old deploy is not deployed and its deployed wait keeps waiting", () => {
+	const sourceSha = "a".repeat(40);
+	const merge = "b".repeat(40);
+	// Another slot's status runs fill the first page of the shared workflow.
+	const others = Array.from({ length: 100 }, (_, index) =>
+		run(500 - index, "deploy-preview | p2 | status", "completed", "success"),
+	);
+	const deploy = (id) =>
+		run(id, "deploy-preview | p1 | deploy", "completed", "success");
+	const destroy = (status, conclusion) =>
+		run(11, "deploy-preview | p1 | destroy", status, conclusion);
+	const read = (preview) =>
+		targetStatus("p1", {
+			api: fakeApi({
+				preview: [...others, ...preview],
+				pulls: [{ number: 57, merged_at: "2026-12-02T05:30:00Z" }],
+				jobs: [{ id: 5, name: "write / apply", conclusion: "success" }],
+			}),
+			logs: () =>
+				`{"slot":"p1","command":"deploy","passed":true,"revision":7,"sourceSha":"${sourceSha}"}`,
+			receipts: noReceipts,
+			now,
+		});
+	const before = read([deploy(10)]);
+	assert.equal(before.deployed.sourceSha, sourceSha);
+	assert.deepEqual(before.undeployed, [57]);
+	const destroyed = read([destroy("completed", "success"), deploy(10)]);
+	assert.deepEqual(destroyed.lastWrite, { run: 11, conclusion: "success" });
+	assert.deepEqual(destroyed.deployed, { run: 11, destroyed: true });
+	assert.deepEqual(destroyed.undeployed, []);
+	// A destroy that started and did not succeed may have removed it.
+	for (const unfinished of [
+		destroy("completed", "failure"),
+		destroy("completed", "cancelled"),
+		destroy("in_progress", null),
+	]) {
+		const result = read([unfinished, deploy(10)]);
+		assert.equal(result.deployed.run, 11);
+		assert.match(result.deployed.unknown, /status/);
+		assert.equal(result.deployed.sourceSha, undefined);
+		assert.deepEqual(result.undeployed, []);
+	}
+	// A queued destroy has not started, a namespace prepared after a destroy
+	// deploys nothing, and a deploy after a destroy is what is deployed.
+	assert.equal(
+		read([destroy("queued", null), deploy(10)]).deployed.sourceSha,
+		sourceSha,
+	);
+	assert.deepEqual(
+		read([
+			run(
+				12,
+				"deploy-preview | p1 | prepare-namespace",
+				"completed",
+				"success",
+			),
+			destroy("completed", "success"),
+			deploy(10),
+		]).deployed,
+		{ run: 11, destroyed: true },
+	);
+	assert.equal(
+		read([deploy(12), destroy("completed", "success"), deploy(10)]).deployed
+			.run,
+		12,
+	);
+	// The patrol's deployed wait reads this: the old receipt met it before the
+	// destroy and no longer does after it.
+	const resolved = (status) =>
+		evaluate(
+			{
+				blockers: [
+					{
+						key: "accept-801",
+						status: "waiting",
+						wait: { kind: "deployed", target: "p1", pr: 57 },
+						waiting: [801],
+					},
+				],
+				deployTargets: [],
+				deployStatus: () => status,
+				mergeCommit: () => merge,
+				includes: (source, commit) => source === sourceSha && commit === merge,
+			},
+			now,
+		).resolutions.map((item) => item.key);
+	assert.deepEqual(resolved(before), ["accept-801"]);
+	assert.deepEqual(resolved(destroyed), []);
+});
