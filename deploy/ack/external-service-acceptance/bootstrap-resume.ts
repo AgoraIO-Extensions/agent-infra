@@ -583,29 +583,21 @@ export function planBootstrapResume(
 	admission?: InstallationAdmission,
 ) {
 	const { live, writes, created } = snapshot;
-	assert.ok(
-		original.length === 18 &&
+	if (!(original.length === 18 &&
 			desired.length === 18 &&
 			live.length === 18 &&
 			writes.length === 18 &&
-			created.length === 3,
-	);
+			created.length === 3)) throw controlledFailure({ phase: "api", object: "bootstrap-snapshot", result: "shape-invalid", exit: "unknown" });
 	verifyNamespace(snapshot.namespace, namespaceUid);
-	assert.ok(
-		snapshot.installationPresent === false && snapshot.unexpectedAccess === false,
-		"Unexpected installation binding or writer authorization",
-	);
+	if (!(snapshot.installationPresent === false && snapshot.unexpectedAccess === false)) throw controlledFailure({ phase: "rbac", object: "installer", result: "unexpected-authorization", exit: "unknown" });
 	for (const [position, { index, uid, rv }] of originalWrites.entries()) {
 		const receipt = created[position];
-		assert.ok(
-			same(identity(receipt), identity(original[index])) &&
+		if (!(same(identity(receipt), identity(original[index])) &&
 			receipt.spec !== undefined &&
 			same(receipt.spec, original[index].spec) &&
 				receipt.metadata.uid === uid &&
 				receipt.metadata.resourceVersion === rv &&
-				receipt.metadata.generation === 1,
-			"Original Policy create receipt does not match",
-		);
+				receipt.metadata.generation === 1)) throw controlledFailure({ phase: "api", object: original[index].metadata.name, result: "original-receipt-mismatch", exit: "unknown" });
 	}
 
 	const probeStage = stage === "probe-and-plan-rbac";
@@ -633,12 +625,10 @@ export function planBootstrapResume(
 	for (const [index, item] of desired.entries()) {
 		const priorIndex = originalWrites.findIndex((entry) => entry.index === index);
 		const before = original[index];
-		assert.ok(
-			index === deploymentPolicyIndex
+			if (!(index === deploymentPolicyIndex
 				? same(withoutChangedExpressions(before), withoutChangedExpressions(item))
-				: same(before, item),
-			`Unexpected source change: ${item.kind}/${item.metadata.name}`,
-		);
+				: same(before, item)
+			)) throw controlledFailure({ phase: "api", object: item.metadata.name, result: "source-change", exit: "unknown" });
 		const retained = priorIndex >= 0 && (index !== deploymentPolicyIndex || stage === "repair");
 		if (retained) assert.equal(writes[index], null);
 		const mustExist =

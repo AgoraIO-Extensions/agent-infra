@@ -570,11 +570,15 @@ test("a missing response stops before any attempted retraction or later policy",
 	assert.throws(
 		() =>
 			planBootstrapResume("probe-and-plan-rbac", original, desired, state, io),
-		/Original Policy create receipt does not match/u,
+		(error) =>
+			(error as Error & { failure?: { result?: string } }).failure?.result ===
+			"original-receipt-mismatch",
 	);
 	assert.throws(
 		() => planBootstrapResume("retract-probe", original, desired, state, io),
-		/Original Policy create receipt does not match/u,
+		(error) =>
+			(error as Error & { failure?: { result?: string } }).failure?.result ===
+			"original-receipt-mismatch",
 	);
 	assert.equal(writes.length, 1);
 });
@@ -604,7 +608,9 @@ test("only explicit retraction resolves an acknowledged temporary state", () => 
 	assert.throws(
 		() =>
 			planBootstrapResume("probe-and-plan-rbac", original, desired, state, io),
-		/Original Policy create receipt does not match/u,
+		(error) =>
+			(error as Error & { failure?: { result?: string } }).failure?.result ===
+			"original-receipt-mismatch",
 	);
 	io.request = request;
 	assert.equal(io.journal.trials[0].closed, undefined);
