@@ -6781,6 +6781,7 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 						planRun: undefined,
 						planAttempt: undefined,
 						requestBytesSha256: undefined,
+						preparationSha256: undefined,
 					},
 					{ manifestSha256: "0".repeat(64) },
 				]) {

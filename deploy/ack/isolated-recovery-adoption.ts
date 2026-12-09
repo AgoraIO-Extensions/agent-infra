@@ -146,6 +146,12 @@ function assertLegacyPlanEvidence(record: Resource, slot: Resource) {
 			"ACK_4405_ADOPTION_PREPARATION_DRIFT");
 		const preparation = readPreparation(slot, operation);
 		assert(!Object.hasOwn(preparation, "requestBytesSha256"), "ACK_4405_ADOPTION_PLAN_DRIFT");
+	} else if (typeof record.operation === "string") {
+		const encoded = slot.data?.[recoveryAdoptionPreparationKey(record.operation)];
+		if (typeof encoded === "string") {
+			const preparation = readPreparation(slot, record.operation);
+			assert(!Object.hasOwn(preparation, "requestBytesSha256"), "ACK_4405_ADOPTION_PLAN_DRIFT");
+		}
 	}
 }
 
