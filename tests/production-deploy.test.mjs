@@ -1818,6 +1818,7 @@ esac`,
 		GITHUB_STEP_SUMMARY: join(root, "summary"),
 		KUBERNETES_OIDC_AUDIENCE: "audience-1",
 		PLANNED_DEPLOY_IDENTITY: "direct-oidc",
+		PLANNED_EXECUTOR_SHA: executorSha,
 		KUBERNETES_CA_FILE: join(root, "ca.crt"),
 		PLANNED_RELEASE: createHash("sha256")
 			.update(JSON.stringify({ revision: 112, release: current }))
@@ -8028,6 +8029,8 @@ test("#5442 an App source executor Plan and Apply deploy the tag", (t) => {
 	assert.equal(h.run("plan", tag), 0, h.receipt().error);
 	assert.deepEqual(h.receipt().executor, appSourceExecutor);
 	const identity = h.output().match(/^release_identity=([a-f0-9]{64})$/mu)[1];
+	const executor = h.output().match(/^executor_sha=([a-f0-9]{40})$/mu)[1];
+	assert.equal(executor, sourceSha);
 	// The real native Plan artifact names the dispatch commit as its run head.
 	const artifact = h.uploadAdministratorPlan();
 	const before = h.executorCalls().length;
@@ -8036,6 +8039,7 @@ test("#5442 an App source executor Plan and Apply deploy the tag", (t) => {
 			...tag,
 			...artifact,
 			PLANNED_RELEASE: identity,
+			PLANNED_EXECUTOR_SHA: executor,
 			PLANNED_HELM_COMMIT: helmSha,
 			APPROVAL_RESULT: "skipped",
 		}),
@@ -8047,6 +8051,36 @@ test("#5442 an App source executor Plan and Apply deploy the tag", (t) => {
 	const calls = h.executorCalls().slice(before);
 	assert.ok(calls.some((call) => call.command === "deploy"));
 	assertAppSourceCalls(h, calls);
+});
+
+test("#5442 Apply runs only the executor commit its Plan recorded", (t) => {
+	const tag = { DEPLOY_COMMAND: "deploy", DEPLOY_VERSION: "v1.2.3" };
+	for (const [options, recorded, changed] of [
+		[{}, executorSha, otherSha],
+		[{ appExecutor: true }, sourceSha, executorSha],
+	]) {
+		const h = harness(options);
+		t.after(h.cleanup);
+		assert.equal(h.run("plan", tag), 0, h.receipt().error);
+		assert.deepEqual(
+			[...h.output().matchAll(/^executor_sha=(.*)$/gmu)].map((line) => line[1]),
+			[recorded],
+		);
+		const identity = h.output().match(/^release_identity=([a-f0-9]{64})$/mu)[1];
+		assert.equal(
+			h.run("apply", {
+				...tag,
+				...h.uploadAdministratorPlan(),
+				PLANNED_RELEASE: identity,
+				PLANNED_EXECUTOR_SHA: changed,
+				PLANNED_HELM_COMMIT: helmSha,
+				APPROVAL_RESULT: "skipped",
+			}),
+			1,
+		);
+		assert.match(h.receipt().error, /^DEPLOY_EXECUTOR_CHANGED: /u);
+		assert.equal(h.calls().includes("deploy.sh prod deploy"), false);
+	}
 });
 
 test("#5442 the App source executor forwards a runner cancellation to the private accept process", async (t) => {

@@ -1303,6 +1303,14 @@ function flushDispatchOutput(context: Context): void {
 	context.env.GITHUB_OUTPUT = pending.target;
 }
 
+/** Apply runs only the executor commit that finished its Plan. */
+function bindPlannedExecutor(context: Context): void {
+	const executor = context.env.GITHUB_SHA ?? "";
+	if (context.phase === "plan") output(context, "executor_sha", executor);
+	else if (!sha40.test(executor) || context.env.PLANNED_EXECUTOR_SHA !== executor)
+		throw new DeployError("DEPLOY_EXECUTOR_CHANGED", "the executor commit differs from the Plan; start a new run");
+}
+
 /** The App source executor repeats the run from its own commit; its receipt is this step's receipt. */
 async function runAppSourceExecutor(context: Context, phase: Phase, env: NodeJS.ProcessEnv): Promise<number | undefined> {
 	const { sha, tree, root } = context.appExecutor!;
@@ -3742,6 +3750,7 @@ export async function main(phase: string, env: NodeJS.ProcessEnv = process.env):
 			return status;
 		}
 		flushDispatchOutput(context);
+		bindPlannedExecutor(context);
 		if (agentVolumeCommand(context.inputs.command)) await reclaimAgentVolumes(context);
 		else if (retirementCommand(context.inputs.command)) await legacyReceiverRetirement(context);
 		else if (phase === "plan") await plan(context);

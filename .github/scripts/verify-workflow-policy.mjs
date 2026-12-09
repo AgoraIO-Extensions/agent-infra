@@ -268,6 +268,7 @@ const DEPLOY_STEPS = {
       PLANNED_ARTIFACT_DIGEST: "${{ needs.plan.outputs.plan_artifact_digest }}",
       PLANNED_HISTORY_RECEIPT: "${{ needs.plan.outputs.history_receipt_plan }}",
       PLANNED_HELM_COMMIT: "${{ needs.plan.outputs.helm_commit }}",
+      PLANNED_EXECUTOR_SHA: "${{ needs.plan.outputs.executor_sha }}",
       PLANNED_REASONS: "${{ needs.plan.outputs.approval_reasons }}",
       APPROVAL_RESULT: "${{ needs.approve.result }}",
     },
@@ -481,6 +482,7 @@ function validateDeployProduction(errors, workflows) {
       Object.values(jobs).some(job => job.concurrency !== undefined) ||
       Object.keys(jobs).sort().join() !== "apply,approve,candidate,plan" ||
       jobs.plan?.if !== DEPLOY_ADMISSION + " && github.ref_protected" ||
+      jobs.plan?.outputs?.executor_sha !== "${{ steps.plan.outputs.executor_sha }}" ||
       jobs.plan?.outputs?.publication_resume !== "${{ steps.plan.outputs.publication_resume }}" ||
       jobs.plan?.outputs?.publication_prepare !== "${{ steps.plan.outputs.publication_prepare }}" ||
       jobs.plan?.outputs?.publication_forward !== "${{ steps.plan.outputs.publication_forward }}" ||

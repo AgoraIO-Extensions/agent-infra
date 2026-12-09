@@ -190,6 +190,7 @@ node --test --test-name-pattern='exact API image reads the signed bytes' tests/p
 Summary 和 Artifact `deploy-plan-receipt-*`、`deploy-apply-receipt-*` 记录发布 tag、提交、revision、计数和结论。
 回执的 `executor` 记录派单提交 `dispatchSha`、实际运行的执行器提交 `sha` 与 `relation`：`app-source` 为 App 源提交，
 `dispatch-transition` 表示 App 源提交不含 `deploy/ack/app-executor.json`、沿用派单提交，`dispatch` 为不渲染 App 的命令。
+Apply 只运行 Plan 输出 `executor_sha` 记录的执行器提交，不一致时以 `DEPLOY_EXECUTOR_CHANGED` 拒绝。
 `diff` 与 `deploy` 还记录部署入口在比较或写入前的内部 Registry 核对：每个渲染 digest 的镜像名（不含
 Registry 主机）、digest 与状态；任一 digest 缺失时该步骤失败，不写集群。`deploy` 与 `status` 记录本 lane
 ImageCache 按状态的计数；部署不等待缓存 Ready。
