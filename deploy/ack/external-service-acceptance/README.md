@@ -232,6 +232,7 @@ namespace。未知、失败、`evaluationError` 或任何意外允许均停止�
 ```bash
 node deploy/ack/external-service-acceptance/bootstrap-resume.ts \
   "$stage" "$protected_original_plan" "$fresh_snapshot" "$owner_id" "$repository_id" \
+	  "$handoff_path" \
   > "$protected_stage_plan"
 ```
 
@@ -287,6 +288,7 @@ node deploy/ack/external-service-acceptance/bootstrap-resume.ts \
    node deploy/ack/external-service-acceptance/bootstrap-resume.ts \
      probe-and-plan-rbac "$protected_original_plan" "$fresh_snapshot" "$owner_id" "$repository_id" \
      "$original_caller_receipt" "$protected_probe_journal" \
+	     "$handoff_path" \
      > "$protected_stage_plan" 2> "$protected_probe_diagnostics"
    ```
 

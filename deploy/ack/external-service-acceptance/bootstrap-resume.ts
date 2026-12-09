@@ -895,6 +895,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 		assert.ok(handoffPath, "Protected native receipt handoff path is required");
 		assert.ok(isAbsolute(handoffPath), "Protected native receipt handoff path must be absolute");
 		const handoffStat = lstatSync(handoffPath);
+	const snapshotStat = lstatSync(snapshotPath);
+	assert.ok(handoffStat.dev !== snapshotStat.dev || handoffStat.ino !== snapshotStat.ino, "Snapshot and handoff must be independent files");
 		assert.ok(handoffStat.isFile() && handoffStat.uid === process.getuid?.() && (handoffStat.mode & 0o077) === 0, "Protected native receipt handoff file is not private");
 		const handoff = decode<{ writeSources: (string | null)[]; writeSourceRoot: string }>(
 			readFileSync(handoffPath, "utf8"),
