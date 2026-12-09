@@ -319,10 +319,8 @@ function policyHistory(
 	let expected = revision({ ...receipt, spec: receipt.spec });
 	let pending: Trial | undefined;
 	for (const trial of journal.trials.filter((item) => item.name === name)) {
-		assert.ok(
-			!pending && positiveInteger.test(trial.before?.resourceVersion ?? ""),
-			`Unfinished or invalid Policy trial: ${name}`,
-		);
+		if (pending || !positiveInteger.test(trial.before?.resourceVersion ?? ""))
+			throw controlledFailure({ phase: "journal", object: name, result: "invalid-trial-order", exit: "unknown" });
 		verifyRevision(trial.before, expected, name);
 		if (!trial.opened) throw controlledFailure({ phase: "patch", object: name, result: "missing-temporary-receipt", exit: "unknown" });
 		verifyTransition(trial.opened, trial.before, temporary);
