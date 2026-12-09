@@ -1826,7 +1826,6 @@ test("the approved Git Owner identity survives publication and Helm projection w
 	const rendered = await renderPreviewValues(
 		{ id: "p5", laneRoot: root, kubeconfig: "unused" },
 		release,
-		chart,
 		{ expectedUid: uid },
 	);
 	assert.deepEqual(
