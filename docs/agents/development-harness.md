@@ -161,7 +161,8 @@ HEAD。这一步运行的是本地 `main` 里的 hook，所以本地 `main` 至�
 - 负责会话被服务端封禁（最新 rollout 的最后一次 turn 以封禁错误结束）：给人一条提示，写明会话和它负责的 Issue，
   Issue 集合变化时再发；不做其他处理，它负责的 PR 与卡点发现也不逐条转给人。
 - 负责会话的工作目录已不存在（rollout 最后一个回合的工作目录被删除，例如所在的 worktree 已被清理）：给该会话一条通知，写明目录、
-  它负责的 Issue 和处理方式（`cd` 到仍存在的 worktree，或从最新 main 新建一个），同一目录只发一次。
+  它负责的 Issue 和处理方式（`cd` 到仍存在的 worktree，或从最新 main 新建一个），同一目录只发一次；目录仍不存在时每轮巡检结果都保留
+  这条发现，并在 [Daily 汇总](../../.agents/skills/deliver/DAILY.md#验收轮)列出。
 - 生产与 p1 的部署：失败、被取消且没有排队、镜像同步未成功，或排队超过 60 分钟、运行超过 90 分钟的写入。
 - 全局：GitHub 凭证失效或配额用尽，磁盘剩余不足 50 GiB，macOS 的 launchd 环境设置了 `CODEX_CLI_PATH`
   （第三方 bridge 借它接管 Desktop 的 app-server，`codex_app` 工具和 Chrome 扩展会失效）。
