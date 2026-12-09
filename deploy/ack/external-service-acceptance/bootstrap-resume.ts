@@ -846,13 +846,13 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 			bytes.toString("utf8"),
 			"Original installation package is invalid",
 		);
-		assert.ok(original.apiVersion === "v1" && original.kind === "List");
+		if (!(original.apiVersion === "v1" && original.kind === "List")) throw controlledFailure({ phase: "api", object: "bootstrap", result: "invalid-original-package", exit: "unknown" });
 		const snapshot = decode<Snapshot>(
 			readFileSync(snapshotPath, "utf8"),
 			"Installation snapshot is invalid",
 		);
-		assert.ok(handoffPath, "Protected native receipt handoff path is required");
-		assert.ok(isAbsolute(handoffPath), "Protected native receipt handoff path must be absolute");
+		if (!handoffPath) throw controlledFailure({ phase: "journal", object: "handoff", result: "missing-path", exit: "unknown" });
+		if (!isAbsolute(handoffPath)) throw controlledFailure({ phase: "journal", object: "handoff", result: "path-not-absolute", exit: "unknown" });
 		const handoffStat = lstatSync(handoffPath);
 		const snapshotStat = lstatSync(snapshotPath);
 	assert.ok(handoffStat.dev !== snapshotStat.dev || handoffStat.ino !== snapshotStat.ino, "Snapshot and handoff must be independent files");
