@@ -985,7 +985,9 @@ Web 与 `platform-api` 是位置无关的 Platform 服务；`platform-worker`、
   发布计划及部署运维身份边界见[开发工作流 §10.1](SPEC-ai-native-development-workflow.md#101-ack-镜像缓存部署)。
 - Helm 渲染为每个获准的标准模板 digest 建一组 Session 组合缓存（`imageCaches.groups`），与 Worker 镜像配对。
   组数上限来自该环境 lane 的模板保留声明 `images.retainedTemplateReleases`：四个标准模板乘以当前发布与所列保留
-  发布的个数之和。保留发布每追加或移出一个，上限随之增减四组，chart schema 不为组数设常量。该上限本身不限制组数
+  发布的个数之和。生产 lane 的保留声明含执行器在渲染前补齐的保留发布，见
+  [开发工作流 §10.3](SPEC-ai-native-development-workflow.md#103-生产部署执行器)「部署输入」。
+  保留发布每追加或移出一个，上限随之增减四组，chart schema 不为组数设常量。该上限本身不限制组数
   增长，组数及缓存成本由保留发布的退休规则控制。生产与预览的渲染入口在 Helm 渲染前核对组数，超出时报错并给出
   当前组数与上限，不截断或丢弃保留消费者。Helm 只使用核对过的组：优先级高于生成值的预览证书覆盖文件不得设置
   `imageCaches`。Worker 绑定须属于当前或保留发布，仍由部署前的标准模板 Registry 准入
