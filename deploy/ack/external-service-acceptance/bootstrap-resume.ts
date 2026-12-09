@@ -630,7 +630,7 @@ export function planBootstrapResume(
 				: same(before, item)
 			)) throw controlledFailure({ phase: "api", object: item.metadata.name, result: "source-change", exit: "unknown" });
 		const retained = priorIndex >= 0 && (index !== deploymentPolicyIndex || stage === "repair");
-		if (retained) assert.equal(writes[index], null);
+		if (retained && writes[index] !== null) throw controlledFailure({ phase: "api", object: item.metadata.name, result: "unexpected-retained-write", exit: "unknown" });
 		const mustExist =
 			retained ||
 			stage === "finish" ||
@@ -651,15 +651,11 @@ export function planBootstrapResume(
 		}
 
 		const receipt = retained ? created[priorIndex] : writes[index];
-		assert.ok(
-			receipt && same(identity(receipt), identity(item)),
-			`Missing or incorrect write receipt: ${item.kind}/${item.metadata.name}`,
-		);
+		if (!(receipt && same(identity(receipt), identity(item)))) throw controlledFailure({ phase: "api", object: item.metadata.name, result: "missing-write-receipt", exit: "unknown" });
 		if ((probeStage || recovering || stage === "finish") && !retained) {
 			const source = snapshot.writeSources?.[index];
-			assert.ok(source && source === receiptSource(receipt), `Missing or untrusted native receipt source: ${item.metadata.name}`);
-			assert.ok(snapshot.writeSourceRoot, "Missing protected native receipt root");
-			assert.equal(receiptSourceRoot(snapshot.writeSources ?? []), snapshot.writeSourceRoot, "Native receipt source root drift");
+			if (!(source && source === receiptSource(receipt))) throw controlledFailure({ phase: "api", object: item.metadata.name, result: "untrusted-receipt-source", exit: "unknown" });
+			if (!snapshot.writeSourceRoot || receiptSourceRoot(snapshot.writeSources ?? []) !== snapshot.writeSourceRoot) throw controlledFailure({ phase: "api", object: item.metadata.name, result: "receipt-source-root-drift", exit: "unknown" });
 		}
 		if (index === deploymentPolicyIndex)
 			assert.equal(receipt.metadata.uid, created[deploymentReceiptIndex].metadata.uid);
