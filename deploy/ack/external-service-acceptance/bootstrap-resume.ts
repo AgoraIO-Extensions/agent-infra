@@ -605,10 +605,7 @@ export function planBootstrapResume(
 	const useJournal = probeStage || recovering || stage === "finish";
 	let caller: string | undefined;
 	if (useJournal) {
-		assert.ok(
-			admission && admission.namespaceUid === namespaceUid,
-			"Installation probe journal and original caller required",
-		);
+		if (!(admission && admission.namespaceUid === namespaceUid)) throw controlledFailure({ phase: "journal", object: "probe-journal", result: "missing-admission-context", exit: "unknown" });
 		const { journal } = admission;
 		if (!(journal.source === probeJournalSource(desired, admission.callerSha256) && Array.isArray(journal.trials))) throw controlledFailure({ phase: "journal", object: "probe-journal", result: "source-mismatch", exit: "unknown" });
 		const names = new Set(
@@ -637,10 +634,7 @@ export function planBootstrapResume(
 			(stage !== "repair" && item.kind === policy) ||
 			((probeStage || recovering) && item.kind === binding);
 		if (!mustExist) {
-			assert.ok(
-				live[index] === null && writes[index] === null,
-				`Unexpected existing object: ${item.kind}/${item.metadata.name}`,
-			);
+			if (!(live[index] === null && writes[index] === null)) throw controlledFailure({ phase: "api", object: item.metadata.name, result: "unexpected-existing-object", exit: "unknown" });
 			if (
 				(stage === "repair" && item.kind === policy) ||
 				(stage === "bindings" && item.kind === binding) ||
@@ -769,13 +763,10 @@ function verifyAbsentRBAC(admission: InstallationAdmission, rbac: ObjectRecord[]
 
 function protectedJournal(path: string, source: string, allowNew: boolean) {
 	const parent = lstatSync(dirname(path));
-	assert.ok(
-		isAbsolute(path) &&
+	if (!(isAbsolute(path) &&
 			parent.isDirectory() &&
 			parent.uid === process.getuid?.() &&
-			(parent.mode & 0o077) === 0,
-		"Probe journal directory must be private and owned by the installer",
-	);
+			(parent.mode & 0o077) === 0)) throw controlledFailure({ phase: "journal", object: path, result: "journal-directory-invalid", exit: "unknown" });
 	const lockPath = `${path}.lock`;
 	const lock = openSync(lockPath, "wx", 0o600);
 	let released = false;
@@ -794,13 +785,10 @@ function protectedJournal(path: string, source: string, allowNew: boolean) {
 		let journal: ProbeJournal;
 		const file = lstatSync(path, { throwIfNoEntry: false });
 		if (file) {
-			assert.ok(
-				file.isFile() && file.uid === parent.uid && (file.mode & 0o077) === 0,
-				"Invalid protected journal file",
-			);
+			if (!(file.isFile() && file.uid === parent.uid && (file.mode & 0o077) === 0)) throw controlledFailure({ phase: "journal", object: path, result: "journal-file-invalid", exit: "unknown" });
 			journal = decode(readFileSync(path, "utf8"), "Probe journal is unreadable");
 		} else {
-			assert.ok(allowNew, "Original probe journal is missing");
+			if (!allowNew) throw controlledFailure({ phase: "journal", object: path, result: "journal-missing", exit: "unknown" });
 			journal = { source, trials: [] };
 		}
 		const save = () => {
