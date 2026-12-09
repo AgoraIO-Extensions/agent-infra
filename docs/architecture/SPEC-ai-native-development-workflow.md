@@ -611,7 +611,7 @@ Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 
   `images.requiredRetainedTemplateBindings` 不变。追加的发布在本次检出中写入与手写文件同格式的
   `releases/templates/<commitSha>.json`，部署仓库已有该文件时照常使用。追加的发布按同一顺序记入本次 App source 的
   `release-config/<SHA>/retained-template-releases.json`，该文件随 Apply 进入密钥基准，下一版本由此沿用。
-  记录或待追加的发布格式不符、本次记录路径已存在时以固定原因失败；`verify`、`rollback`、续做与发布各阶段不补齐。
+  已部署 revision 的密钥基准不可读、记录或待追加的发布格式不符、本次记录路径已存在时以固定原因失败；`verify`、`rollback`、续做与发布各阶段不补齐。
   Operations 配置继续使用内容哈希不可变 Secret，
   全新安装先以 `bootstrap.databaseOnly=true` 创建数据库与 bootstrap Secrets，再完整 upgrade 执行
   migration Hooks。部署计划读取该环境在集群中保存的模板验证与容量结果，核对发布来源、目标环境、

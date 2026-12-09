@@ -82,7 +82,7 @@ export function deriveRetainedTemplateReleases(input: { lane: Uint8Array; record
 	}
 	if (!plain(lane) || (lane.images !== undefined && !plain(lane.images))) return undefined;
 	const images = (lane.images ?? {}) as Record<string, unknown>;
-	const list = images.retainedTemplateReleases ?? [];
+	const list = Object.hasOwn(images, "retainedTemplateReleases") ? images.retainedTemplateReleases : [];
 	// The private gate keeps rejecting a malformed list as today.
 	if (!Array.isArray(list) || list.some(path => typeof path !== "string")) return undefined;
 	const listed = new Set<unknown>(list);

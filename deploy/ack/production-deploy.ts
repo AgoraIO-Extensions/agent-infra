@@ -1088,19 +1088,19 @@ function prepareImageBindings(context: Context, revision: number, live: any, rel
 function prepareRetainedTemplates(context: Context, revision: number, live: any, release: DeploymentRelease): string | undefined {
 	if (context.retainedTemplates !== undefined) return context.retainedTemplates?.sha256;
 	context.retainedTemplates = null;
-	// A legacy release without deploymentRelease keeps the deployment repository's list.
-	if (revision <= 0 || !live.deploymentRelease) return undefined;
-	const deployed = validateDeploymentRelease(live.deploymentRelease);
-	let record: Buffer | undefined;
-	if (deployed.secretBaselineSha256) {
-		try {
-			record = readBaselineFile(deployed.secretBaselineSha256, join("release-config", deployed.source.sha, retainedRecordName), baselineKubectl(context));
-		} catch { /* An unreadable store carries no releases; the Registry admission refuses bindings that still need them. */ }
-	}
 	const root = join(context.helm, "agent-infra");
 	let sha256: string;
 	let releases: string[];
 	try {
+		// Only the executor writes this release's record; a committed one is refused.
+		if (lstatSync(join(root, ".secrets", "prod", "release-config", release.source.sha, retainedRecordName), { throwIfNoEntry: false }))
+			throw new Error("retained template release record is committed");
+		// A legacy release without deploymentRelease keeps the deployment repository's list.
+		if (revision <= 0 || !live.deploymentRelease) return undefined;
+		const deployed = validateDeploymentRelease(live.deploymentRelease);
+		// Only a verified baseline without the record carries no releases; an unreadable baseline fails.
+		const record = deployed.secretBaselineSha256 ? readBaselineFile(deployed.secretBaselineSha256,
+			join("release-config", deployed.source.sha, retainedRecordName), baselineKubectl(context)) : undefined;
 		const derived = deriveRetainedTemplateReleases({ lane: readFileSync(join(root, "environments", "prod", "lane.json")), record,
 			deployed: deployed.manifests["templates-amd64"], selectedSha: release.source.sha });
 		if (!derived) return undefined;

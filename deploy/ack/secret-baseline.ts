@@ -193,12 +193,15 @@ export function restoreSecretBaseline(root: string, source: string, scoped: bool
 	}
 }
 
-/** Read one file of the baseline adopted by a Helm revision without changing the checkout. */
+/**
+ * Read one file of the baseline adopted by a Helm revision without changing the checkout.
+ * Returns undefined only when that verified baseline lacks the path.
+ */
 export function readBaselineFile(expectedHash: string, path: string, kubectl: Kubectl): Buffer | undefined {
 	const store = readCluster(kubectl);
 	const files = store && (baselineHash(store.files) === expectedHash ? store.files : store.history[expectedHash]);
-	if (!files || baselineHash(files) !== expectedHash || !Object.hasOwn(files, path)) return undefined;
-	return Buffer.from(files[path]!, "base64");
+	if (!files || baselineHash(files) !== expectedHash) throw new Error("deployed secret baseline does not match the cluster copy");
+	return Object.hasOwn(files, path) ? Buffer.from(files[path]!, "base64") : undefined;
 }
 
 export function syncSecretBaseline(

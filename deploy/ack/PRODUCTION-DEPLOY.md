@@ -71,11 +71,11 @@ API、Worker 行数，Summary 显示为 `Image bindings` 一行；使用部署�
 `.secrets/prod/release-config/<App source SHA>/retained-template-releases.json` 的 SHA-256（`sha256`），Summary 显示为
 `Retained templates` 一行；没有追加时不记录。Apply 在自己的检出中重新补齐，记录与计划不同则以 `DEPLOY_RELEASE_MOVED`
 停止。Apply 把该记录同步进密钥基准，`secretBaseline.updated` 列出其路径与摘要，下一版本从已部署 revision 的基准读回。
-基准中没有该记录时不沿用任何发布；绑定仍需要的保留发布缺失时，部署前的标准模板 Registry 准入拒绝。
+已核验的基准中没有该记录时不沿用任何发布；绑定仍需要的保留发布缺失时，部署前的标准模板 Registry 准入拒绝。
 
 | 原因 | 处理 |
 | --- | --- |
-| `DEPLOY_RETAINED_TEMPLATES_INVALID` | 已部署 revision 的模板发布格式不符，或其基准中的记录格式不符，或部署仓库已提交本次 App source 的记录文件。第一种在部署仓库提交该发布的 `releases/templates/<SHA>.json` 并列入 `lane.json`；第二种由部署负责人核查密钥基准；第三种删除部署仓库中的该记录文件 |
+| `DEPLOY_RETAINED_TEMPLATES_INVALID` | 已部署 revision 的模板发布格式不符，或其密钥基准不可读、基准中的记录格式不符，或部署仓库已提交本次 App source 的记录文件。第一种在部署仓库提交该发布的 `releases/templates/<SHA>.json` 并列入 `lane.json`；第二种由部署负责人核查密钥基准；第三种删除部署仓库中的该记录文件 |
 
 ## 退场具名旧预检接收者
 

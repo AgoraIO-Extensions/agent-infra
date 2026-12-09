@@ -9850,3 +9850,79 @@ test("#5045 retained templates: rollback keeps the deployment repository's list"
 	assert.equal(existsSync(checkoutFile(h, retainedPath(otherSha))), false);
 	assert.deepEqual(h.calls(), ["deploy.sh prod rollback 111 --check"]);
 });
+
+test("#5045 retained templates: an unreadable deployed baseline stops before any deployment entry", (t) => {
+	const secret = (data) =>
+		JSON.stringify({
+			type: "Opaque",
+			metadata: { resourceVersion: "1" },
+			data,
+		});
+	for (const [name, store, env] of [
+		["read error", undefined, { FAIL_BASELINE_READBACK: "1" }],
+		["invalid Secret", secret({ "files.json": "!" }), {}],
+		[
+			"missing baseline",
+			secret({ "files.gz": gzipSync("{}").toString("base64") }),
+			{},
+		],
+	]) {
+		const h = harness();
+		t.after(h.cleanup);
+		seedDeployedRelease(h, otherDeployedRelease(h), {
+			[retainedRecordPath(otherSha)]: retainedRecord(carriedTemplates(h)),
+		});
+		if (store) writeFileSync(h.clusterBaseline, store);
+		const fixture = readFileSync(fixtureLane(h));
+		assert.equal(h.run("plan", { ...tagDiff, ...env }), 1, name);
+		assert.match(h.receipt().error, /DEPLOY_RETAINED_TEMPLATES_INVALID/u, name);
+		assert.deepEqual(h.calls(), [], name);
+		assert.deepEqual(
+			readFileSync(checkoutFile(h, "environments/prod/lane.json")),
+			fixture,
+			name,
+		);
+		assert.equal(h.receipt().retainedTemplates, undefined, name);
+	}
+});
+
+test("#5045 retained templates: a committed record for this release is refused when nothing is appended", (t) => {
+	const h = harness();
+	t.after(h.cleanup);
+	seedDeployedRelease(h, otherDeployedRelease(h));
+	const fixture = JSON.parse(readFileSync(fixtureLane(h)));
+	writeFileSync(
+		fixtureLane(h),
+		JSON.stringify({
+			...fixture,
+			images: { retainedTemplateReleases: [retainedPath(otherSha)] },
+		}),
+	);
+	mkdirSync(join(h.baseline, "release-config", sourceSha), {
+		recursive: true,
+	});
+	writeFileSync(
+		join(h.baseline, retainedRecordPath(sourceSha)),
+		retainedRecord(carriedTemplates(h)),
+	);
+	assert.equal(h.run("plan", tagDiff), 1);
+	assert.match(h.receipt().error, /DEPLOY_RETAINED_TEMPLATES_INVALID/u);
+	assert.deepEqual(h.calls(), []);
+	assert.equal(h.receipt().retainedTemplates, undefined);
+});
+
+test("#5045 retained templates: an invalid deployed template release stops with the retained templates code", (t) => {
+	const h = harness();
+	t.after(h.cleanup);
+	const deployed = otherDeployedRelease(h);
+	deployed.manifests["templates-amd64"].images.pi.digest = "sha256:short";
+	seedDeployedRelease(h, deployed);
+	const fixture = readFileSync(fixtureLane(h));
+	assert.equal(h.run("plan", tagDiff), 1);
+	assert.match(h.receipt().error, /DEPLOY_RETAINED_TEMPLATES_INVALID/u);
+	assert.deepEqual(h.calls(), []);
+	assert.deepEqual(
+		readFileSync(checkoutFile(h, "environments/prod/lane.json")),
+		fixture,
+	);
+});

@@ -150,7 +150,7 @@ test("the selected App source is never retained", () => {
 	);
 });
 
-test("an absent list is created and a malformed list is left to the private gate", () => {
+test("an absent list is created and a present malformed list is left to the private gate", () => {
 	const deployed = release(deployedSha, "a");
 	const { pullPrefix } = reviewedImages;
 	assert.deepEqual(
@@ -163,7 +163,7 @@ test("an absent list is created and a malformed list is left to the private gate
 			laneValue({ pullPrefix, retainedTemplateReleases: [path(deployedSha)] }),
 		),
 	);
-	for (const retainedTemplateReleases of ["x", [1]])
+	for (const retainedTemplateReleases of ["x", [1], null])
 		assert.equal(
 			deriveRetainedTemplateReleases({
 				lane: pretty(laneValue({ pullPrefix, retainedTemplateReleases })),
