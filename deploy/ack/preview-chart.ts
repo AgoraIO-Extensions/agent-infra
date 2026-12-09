@@ -17,7 +17,7 @@ type Render = {
 	ingressClassName: string;
 	skillHubEnabled: boolean;
 	postgresInitializationSecret?: string;
-	options?: Parameters<typeof renderPreviewValues>[3];
+	options?: Parameters<typeof renderPreviewValues>[2];
 	provenance?: { previewSlot: object };
 	browserSite?: BrowserSiteProjection;
 	browserSiteRevision?: number;
@@ -65,7 +65,9 @@ export async function renderPreviewChart({ slot, release, chart, work, ingressCl
 		!productionHosts.includes(host) && !Object.hasOwn(overlay, "browserAcceptanceSite") && typeof tlsSecret === "string" && tlsSecret &&
 		overlay.certificates?.length === 1 && overlay.certificates[0].secretName === tlsSecret &&
 		overlay.certificates[0].dnsNames?.length === 1 && overlay.certificates[0].dnsNames[0] === host, hostError);
-	const values = await renderPreviewValues(slot, release, chart, options);
+	// The overlay outranks the generated values in Helm, so it must not replace the checked ImageCache groups (engineering Spec §10.1).
+	assert(!Object.hasOwn(overlay, "imageCaches"), invalid);
+	const values = await renderPreviewValues(slot, release, options);
 	const render = mkdtempSync(join(work, "preview-render-"));
 	const generated = join(render, "values.json");
 	writeFileSync(generated, JSON.stringify({ ...values.values, browserAcceptanceSite: browserSite ?? null }), { flag: "wx", mode: 0o600 });

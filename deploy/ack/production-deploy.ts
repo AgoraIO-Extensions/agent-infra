@@ -19,6 +19,7 @@ import { agentVolumeCliSource, agentVolumeDigest, agentVolumeMaterialKey, agentV
 import { openDatabasePortForward } from "./database-port-forward.ts";
 import { productionPreflightProtocolVersion, type PreflightToolSource } from "./production-template-measurement.ts";
 import { type BaselineReceipt, baselineFiles, restoreSecretBaseline, syncSecretBaseline } from "./secret-baseline.ts";
+import { stepErrorCodes, stepErrorCodesText } from "./step-error-codes.ts";
 import { planFromPublication, validatePublicationRun } from "../release/image-mirror.ts";
 import { previewArtifactReader } from "../release/preview-artifact.ts";
 import { originalPublicationRun, requireOriginalImages, restorePublicationPlan, type PublicationObservation } from "./production-publication-resume.ts";
@@ -44,7 +45,7 @@ export type Command = (typeof commands)[number];
 export type Phase = "plan" | "apply";
 type RetirementReference = { run: number; attempt: number; artifact: number; digest: string };
 export type Inputs = { agentVolumePlan?: RetirementReference; retirementPlan?: RetirementReference; retirementTarget?: "opencode" | "pi"; command: Command; helmCommit?: string; revision?: number; version?: string; resume?: { run: number; attempt: number }; publicationPrepare?: true; publicationForward?: true };
-export type Step = { name: string; exitCode: number; seconds: number };
+export type Step = { name: string; exitCode: number; seconds: number; errorCodes?: string[] };
 export type MigrationState = { pending: number; databaseAhead: boolean } | { unreadable: true };
 export type ImageCheck = {
 	passed: boolean;
@@ -496,7 +497,8 @@ export function summaryMarkdown(receipt: Receipt): string {
 			lines.push(`| Session recovery readback | ${restored === undefined ? "unconfirmed" : restored ? "restored" : "different revision"} |`);
 	}
 	for (const entry of receipt.history ?? []) lines.push(`| Revision ${entry.revision} | ${entry.status} ${entry.updated} |`);
-	for (const step of receipt.steps) lines.push(`| Step ${step.name} | exit ${step.exitCode}, ${step.seconds}s |`);
+	for (const step of receipt.steps)
+		lines.push(`| Step ${step.name} | exit ${step.exitCode}, ${step.seconds}s${step.exitCode !== 0 && step.errorCodes ? `; ${stepErrorCodesText(step.errorCodes)}` : ""} |`);
 	if (receipt.command === "rollback" && receipt.phase === "apply" && receipt.passed)
 		lines.push(`| Next | revert the deployment repository commits made after revision ${receipt.revisionAfter ?? "unknown"}, then run diff |`);
 	if (receipt.recovery) {
@@ -554,15 +556,29 @@ type Context = {
 };
 
 /** Runs a command with its stderr in the private log; stdout is returned, never printed. */
-function capture(context: Context, command: string, args: string[], options: { env?: NodeJS.ProcessEnv; cwd?: string; input?: string; secret?: boolean; maxBuffer?: number; timeout?: number } = {}): string {
+function capture(context: Context, command: string, args: string[], options: { env?: NodeJS.ProcessEnv; cwd?: string; input?: string; secret?: boolean; maxBuffer?: number; timeout?: number; step?: string } = {}): string {
 	appendFileSync(context.log, `\n$ ${command} ${args[0] ?? ""}\n`);
+	const started = Date.now();
 	const result = spawnSync(command, args, {
 		env: options.env ?? context.env, cwd: options.cwd, input: options.input, encoding: "utf8", timeout: options.timeout, maxBuffer: options.maxBuffer ?? 64 * 1024 * 1024,
 		stdio: [options.input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
 	});
 	if (!options.secret) appendFileSync(context.log, result.stderr ?? "");
-	if (result.status !== 0) throw new DeployError("DEPLOY_COMMAND_FAILED", `${command} ${args[0] ?? ""} exited ${result.status ?? result.signal}`);
+	if (result.status !== 0) {
+		// A failed deploy.sh step still lists its error codes; its raw output stays out of every log.
+		if (options.step)
+			recordStep(context, options.step, result.status ?? 1, started, redactEvaluationOutput(context, `${result.stderr ?? ""}\n${result.stdout ?? ""}`));
+		throw new DeployError("DEPLOY_COMMAND_FAILED", `${command} ${args[0] ?? ""} exited ${result.status ?? result.signal}`);
+	}
 	return result.stdout;
+}
+
+/** Adds a deploy.sh step to the receipt and run log; a failed step lists its output error codes (workflow Spec §10.3). */
+function recordStep(context: Context, name: string, exitCode: number, started: number, output: string) {
+	const seconds = Math.round((Date.now() - started) / 1000);
+	const errorCodes = exitCode === 0 ? [] : stepErrorCodes(output);
+	context.receipt.steps.push({ name, exitCode, seconds, errorCodes });
+	console.log(`${name}: exit ${exitCode} after ${seconds}s${exitCode === 0 ? "" : `; ${stepErrorCodesText(errorCodes)}`}`);
 }
 
 /** Runs one deploy.sh command with all of its output in the private log. */
@@ -582,9 +598,7 @@ function openStep(context: Context, name: string, args: string[]) {
 			context.receipt.images = images;
 			rmSync(imageCheck);
 		}
-		const seconds = Math.round((Date.now() - started) / 1000);
-		context.receipt.steps.push({ name, exitCode, seconds });
-		console.log(`${name}: exit ${exitCode} after ${seconds}s`);
+		recordStep(context, name, exitCode, started, output);
 		return { exitCode, output, images };
 	};
 	const input = ["gate", "diff", "deploy", "preflight", "preflight-retained"].includes(args[0]!) ?
@@ -1635,7 +1649,7 @@ function preparation(context: Context) {
 	} else if (context.evaluationInput) {
 		// Use a real POSIX pipe so the private entry can redirect to /dev/stdout.
 		const output = capture(context, "/bin/bash", ["-o", "pipefail", "-c", '"$1" prod preflight-manifest /dev/stdout | cat',
-			"preflight-manifest", join(laneRoot, "deploy.sh")], { secret: true, input: context.evaluationInput.runtime });
+			"preflight-manifest", join(laneRoot, "deploy.sh")], { secret: true, input: context.evaluationInput.runtime, step: "preflight-manifest" });
 		try {
 			// The private registry gate can emit its own status before Helm's YAML.
 			const start = output.search(/^---$/mu);
@@ -1647,7 +1661,7 @@ function preparation(context: Context) {
 			evaluationFailure(error);
 		}
 	} else {
-		capture(context, join(laneRoot, "deploy.sh"), ["prod", "preflight-manifest", manifest], { secret: true });
+		capture(context, join(laneRoot, "deploy.sh"), ["prod", "preflight-manifest", manifest], { secret: true, step: "preflight-manifest" });
 	}
 	// Select the dependency from the chart's actual rendered CREATE validation,
 	// including when diff is proposing a dual-compute candidate over a single-compute
