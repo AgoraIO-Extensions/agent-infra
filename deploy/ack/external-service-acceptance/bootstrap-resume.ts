@@ -454,10 +454,6 @@ function retract(
 	temporary: ObjectRecord,
 	trial: Trial,
 ) {
-	assert.ok(
-		trial.opened && !trial.closed,
-		"Temporary Policy write receipt is missing or already closed",
-	);
 	const live = livePolicy(io, trial.name);
 	if (trial.closed) {
 		checkPolicy(live, declaration);
@@ -465,6 +461,7 @@ function retract(
 		io.save();
 		return;
 	}
+	assert.ok(trial.opened, "Temporary Policy write receipt is missing");
 	checkPolicy(live, temporary);
 	verifyRevision(revision(live), trial.opened, trial.name);
 	try {
