@@ -602,8 +602,8 @@ Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 
   `diff` 与 `deploy` 在渲染前由执行器生成该文件：底稿取已部署 revision 所采用密钥基准中该 revision App source 的同名文件，
   `digests` 换成发布回执中四个模板、RuntimeHost 与 Worker 的 digest，其余字段不变；API 与 Worker 绑定保留底稿各行，
   并为 digest 等于底稿当前值的每一行追加一行只换 digest 的副本，已有相同行时不重复。
-  底稿不可读或格式不符、回执缺少镜像或渲染的 digest 不在内部 Registry 时以固定原因失败，
-  不改用其他版本或基础目录的绑定文件。生成的文件随 Apply 进入密钥基准；部署仓库已提交的文件照常使用。
+  底稿不可读或格式不符（六个 digest 或任一行 `imageDigest` 不是 `sha256:<64 位十六进制>`）、回执缺少镜像或渲染的 digest
+  不在内部 Registry 时以固定原因失败，不改用其他版本或基础目录的绑定文件。生成的文件随 Apply 进入密钥基准；部署仓库已提交的文件照常使用。
   Operations 配置继续使用内容哈希不可变 Secret，
   全新安装先以 `bootstrap.databaseOnly=true` 创建数据库与 bootstrap Secrets，再完整 upgrade 执行
   migration Hooks。部署计划读取该环境在集群中保存的模板验证与容量结果，核对发布来源、目标环境、

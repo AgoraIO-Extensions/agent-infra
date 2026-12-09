@@ -158,6 +158,11 @@ test("an unusable deployed image bindings file fails with a fixed code", () => {
 		encode({ ...base, digests: undefined }),
 		encode({ ...base, digests: { ...deployedDigests, PI: "latest" } }),
 		encode({ ...base, digests: { ...deployedDigests, CODEX: undefined } }),
+		encode({
+			...base,
+			digests: { ...deployedDigests, RUNTIME_HOST: undefined },
+		}),
+		encode({ ...base, digests: { ...deployedDigests, WORKER: "latest" } }),
 		encode({ ...base, bindings: undefined }),
 		encode({ ...base, bindings: { ...base.bindings, api: {} } }),
 		encode({ ...base, bindings: { api: base.bindings.api } }),
@@ -170,6 +175,20 @@ test("an unusable deployed image bindings file fails with a fixed code", () => {
 		encode({
 			...base,
 			bindings: { ...base.bindings, api: [{ templateId: "codex" }] },
+		}),
+		encode({
+			...base,
+			bindings: {
+				...base.bindings,
+				api: [...base.bindings.api, apiRow("codex", "latest")],
+			},
+		}),
+		encode({
+			...base,
+			bindings: {
+				...base.bindings,
+				worker: [...base.bindings.worker, workerRow("claude", "sha256:short")],
+			},
 		}),
 	];
 	for (const bytes of cases)

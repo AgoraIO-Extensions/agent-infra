@@ -9503,13 +9503,24 @@ test("#5045 image bindings: an unavailable deployed base stops before any deploy
 });
 
 test("#5045 image bindings: an invalid deployed base stops before any deployment entry", (t) => {
-	const h = harness({ imageBindings: false });
-	t.after(h.cleanup);
-	seedDeployedBindings(h, Buffer.from("not json"));
-	assert.equal(h.run("plan", tagDiff), 1);
-	assert.match(h.receipt().error, /DEPLOY_IMAGE_BINDINGS_BASE_INVALID/u);
-	assert.deepEqual(h.calls(), []);
-	assert.equal(existsSync(checkoutBindings(h)), false);
+	const base = () => JSON.parse(syntheticImageBindings(previousBindingDigests));
+	const withoutRuntimeHost = base();
+	delete withoutRuntimeHost.digests.RUNTIME_HOST;
+	const mutableRow = base();
+	mutableRow.bindings.worker[0].imageDigest = "latest";
+	for (const bytes of [
+		Buffer.from("not json"),
+		Buffer.from(JSON.stringify(withoutRuntimeHost)),
+		Buffer.from(JSON.stringify(mutableRow)),
+	]) {
+		const h = harness({ imageBindings: false });
+		t.after(h.cleanup);
+		seedDeployedBindings(h, bytes);
+		assert.equal(h.run("plan", tagDiff), 1);
+		assert.match(h.receipt().error, /DEPLOY_IMAGE_BINDINGS_BASE_INVALID/u);
+		assert.deepEqual(h.calls(), []);
+		assert.equal(existsSync(checkoutBindings(h)), false);
+	}
 });
 
 test("#5045 image bindings: a publication without one of the images is unpublished", (t) => {

@@ -6,7 +6,9 @@ import { isDeepStrictEqual } from "node:util";
 // deployed revision and the release's own image receipt. Errors carry only fixed codes.
 
 const templates = ["claude", "codex", "opencode", "pi"];
+const digestKeys = ["CLAUDE", "CODEX", "OPENCODE", "PI", "RUNTIME_HOST", "WORKER"];
 const digestPattern = /^sha256:[a-f0-9]{64}$/u;
+const isDigest = (value: unknown): value is string => typeof value === "string" && digestPattern.test(value);
 
 export type ImageDigests = { CLAUDE: string; CODEX: string; OPENCODE: string; PI: string; RUNTIME_HOST: string; WORKER: string };
 type Manifests = Record<string, { images?: Record<string, { digest?: unknown } | undefined> } | undefined>;
@@ -19,7 +21,7 @@ const plain = (value: unknown): value is Record<string, unknown> =>
 export function releaseImageDigests(manifests: Manifests): ImageDigests {
 	const digest = (manifest: string, key: string): string => {
 		const value = manifests?.[manifest]?.images?.[key]?.digest;
-		if (typeof value !== "string" || !digestPattern.test(value)) throw new Error("DEPLOY_RELEASE_INVALID");
+		if (!isDigest(value)) throw new Error("DEPLOY_RELEASE_INVALID");
 		return value;
 	};
 	return {
@@ -46,11 +48,10 @@ export function deriveImageBindings(base: Uint8Array, digests: ImageDigests): { 
 	}
 	if (!plain(value) || !plain(value.digests) || !plain(value.bindings)) throw invalid();
 	const deployed = value.digests;
-	if (templates.some(id => typeof deployed[id.toUpperCase()] !== "string" || !digestPattern.test(deployed[id.toUpperCase()] as string)))
-		throw invalid();
+	if (digestKeys.some(key => !isDigest(deployed[key]))) throw invalid();
 	const next = digests as Record<string, string>;
 	const role = (rows: unknown): Row[] => {
-		if (!Array.isArray(rows) || rows.some(row => !plain(row) || typeof row.templateId !== "string" || typeof row.imageDigest !== "string"))
+		if (!Array.isArray(rows) || rows.some(row => !plain(row) || typeof row.templateId !== "string" || !isDigest(row.imageDigest)))
 			throw invalid();
 		const derived = [...rows] as Row[];
 		for (const row of rows as Row[]) {

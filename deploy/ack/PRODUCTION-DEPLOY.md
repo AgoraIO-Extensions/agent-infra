@@ -55,7 +55,7 @@ API、Worker 行数，Summary 显示为 `Image bindings` 一行；使用部署�
 | 原因 | 处理 |
 | --- | --- |
 | `DEPLOY_IMAGE_BINDINGS_BASE_UNAVAILABLE` | 已部署 revision 没有采用含其绑定文件的密钥基准，或专用 Secret 已不含该基准；在部署仓库提交该 tag 的绑定文件 |
-| `DEPLOY_IMAGE_BINDINGS_BASE_INVALID` | 底稿不是可用的绑定文件；在部署仓库提交该 tag 的绑定文件 |
+| `DEPLOY_IMAGE_BINDINGS_BASE_INVALID` | 底稿不是可用的绑定文件，例如六个 `digests` 或任一行 `imageDigest` 不是 `sha256:<64 位十六进制>`；在部署仓库提交该 tag 的绑定文件 |
 | `DEPLOY_VERSION_UNPUBLISHED` | 发布回执缺少镜像；重新发布该 tag |
 | `DEPLOY_STEP_FAILED`，内部 Registry 核对列出 `missing <镜像>@<digest>` | 先将该 digest 同步到内部 Registry |
 
