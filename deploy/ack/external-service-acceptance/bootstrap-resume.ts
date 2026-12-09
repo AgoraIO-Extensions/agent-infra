@@ -410,7 +410,7 @@ function waitForGeneration(io: InstallationAdmission, expected: ObjectRecord, wr
 	return live;
 }
 
-function changeMatch(io: InstallationAdmission, live: ObjectRecord, desired: ObjectRecord) {
+function changeMatch(io: InstallationAdmission, live: ObjectRecord, desired: ObjectRecord, onReceipt?: (receipt: Revision) => void) {
 	const before = revision(live);
 	const name = desired.metadata.name;
 	const patch = [
@@ -421,7 +421,7 @@ function changeMatch(io: InstallationAdmission, live: ObjectRecord, desired: Obj
 	];
 	const patchDirectory = mkdtempSync(`${io.patchDirectory}/probe-patch-`);
 	const patchPath = `${patchDirectory}/patch.json`;
-	let written: ObjectRecord;
+	let written: ObjectRecord | undefined;
 	let cleanupError: unknown;
 	try {
 		writeFileSync(patchPath, JSON.stringify(patch), { mode: 0o600 });
@@ -437,10 +437,12 @@ function changeMatch(io: InstallationAdmission, live: ObjectRecord, desired: Obj
 			cleanupError = error;
 		}
 	}
-	if (cleanupError) throw new Error(`phase=patch; object=${name}; result=cleanup-failed; exit=unknown`);
+	assert.ok(written);
 	checkPolicy(written, desired);
 	const after = revision(written);
 	verifyTransition(after, before, desired);
+	onReceipt?.(after);
+	if (cleanupError) throw new Error(`phase=patch; object=${name}; result=cleanup-failed; exit=unknown`);
 	return after;
 }
 
@@ -457,7 +459,9 @@ function retract(
 	const live = livePolicy(io, trial.name);
 	checkPolicy(live, temporary);
 	verifyRevision(revision(live), trial.opened, trial.name);
-	trial.closed = changeMatch(io, live, declaration);
+	trial.closed = changeMatch(io, live, declaration, (receipt) => {
+		trial.closed = receipt;
+	});
 	io.save();
 	waitForGeneration(io, declaration, trial.closed);
 }
@@ -540,7 +544,9 @@ export function verifyReceiverDenials(
 		io.save();
 		let failure: unknown;
 		try {
-			trial.opened = changeMatch(io, live, temporary);
+			trial.opened = changeMatch(io, live, temporary, (receipt) => {
+				trial.opened = receipt;
+			});
 			try { io.save(); } catch (error) { failure = error; throw error; }
 			waitForGeneration(io, temporary, trial.opened);
 			return observeDenial(io, name, manifest);
@@ -679,7 +685,7 @@ export function planBootstrapResume(
 			receipt && same(identity(receipt), identity(item)),
 			`Missing or incorrect write receipt: ${item.kind}/${item.metadata.name}`,
 		);
-		if ((probeStage || recovering) && !retained) {
+		if ((probeStage || recovering || stage === "finish") && !retained) {
 			const source = snapshot.writeSources?.[index];
 			assert.ok(source && source === receiptSource(receipt), `Missing or untrusted native receipt source: ${item.metadata.name}`);
 		}
@@ -815,9 +821,13 @@ function protectedJournal(path: string, source: string, allowNew: boolean) {
 	const lockPath = `${path}.lock`;
 	const lock = openSync(lockPath, "wx", 0o600);
 	let released = false;
+	let closed = false;
 	const release = () => {
 		if (released) return;
-		closeSync(lock);
+		if (!closed) {
+			closeSync(lock);
+			closed = true;
+		}
 		unlinkSync(lockPath);
 		released = true;
 	};
@@ -842,9 +852,11 @@ function protectedJournal(path: string, source: string, allowNew: boolean) {
 				fd = openSync(temporary, "wx", 0o600);
 				writeFileSync(fd, JSON.stringify(journal) + "\n");
 				fsyncSync(fd);
+			} catch (error) {
+				try { unlinkSync(temporary); } catch { /* preserve original failure */ }
+				throw error;
 			} finally {
 				if (fd !== undefined) closeSync(fd);
-				try { unlinkSync(temporary); } catch { /* rename may have consumed it */ }
 			}
 			renameSync(temporary, path);
 		};
