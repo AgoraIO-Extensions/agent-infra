@@ -832,7 +832,7 @@ export function observeTemplatePreflightLayout(job, expected, observed, pvc, ser
 	const acsContainers = acsSdkPodLayout
 		? withoutAcsPodStorageAllowanceV1(observed.spec.containers.map((container) => container?.resources), expected.pod.spec.containers.map((container) => container.resources))
 		: [];
-	const readResources = (container, expected, index) => acs
+	const readResources = (container, expected, index) => acsSdkPodLayout
 		? withoutAcsStorageDefaultV1(acsContainers[index] ?? container.resources, expected)
 		: container.resources;
 	// Only proven numeric aliases are normalized for comparison; receipts retain the raw readback.
