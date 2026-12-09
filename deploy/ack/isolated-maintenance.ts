@@ -370,6 +370,7 @@ function readInstallation(inputs: Inputs, get: ReadKubernetes, app: Map<string, 
 		configuration.includes(`runtimeDigest!=="${inputs.repair.runtimeHostDigest}"`), "CONFIGURATION_BINDING");
 	return {
 		target, boundRevision: revision, boundReleaseStatus: stored.status, releaseSha256: stored.digest, manifest,
+		releaseStamp: resourceStamp(stored.secret),
 		liveApi: deployment(live, "agent-infra-api"), liveWorker: worker, workerConfiguration: secret, ...binding,
 		stamp: JSON.stringify([revision, stored.status, stored.digest,
 			...[cluster, installed, stored.secret, ...live.filter((item) => item !== worker), secret].map(resourceStamp)]),
@@ -632,6 +633,9 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 			const request = readRecoveryAdoptionRequest(secretBytes(secret, "codex-recovery-adoption.json"));
 			const readRelease = (revision: number) => readStoredRevision(get, revision);
 			const previous = readRelease(30);
+			const current = assertCurrent(initial);
+			requireValue(current.boundRevision === previous.record.version && current.boundReleaseStatus === previous.status &&
+				current.releaseSha256 === previous.digest && isDeepStrictEqual(current.releaseStamp, resourceStamp(previous.secret)), "RESOURCE_CHANGED");
 			let phase: "preflight" | "claim" | "helm" | "consumer-readback" | "activate" = "preflight";
 			try {
 				const result = await recoverOriginalCodex({
