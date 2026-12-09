@@ -57,6 +57,7 @@ import {
 	protectedRuntimeAuthorization,
 	templatePreflightExpectedReply,
 } from "../deploy/ack/production-template-measurement.ts";
+import { templateReleaseBytes } from "../deploy/ack/retained-template-releases.ts";
 import {
 	restoreSecretBaseline,
 	syncSecretBaseline,
@@ -9603,4 +9604,249 @@ test("#5045 image bindings: a derived digest missing from the internal registry 
 	assert.equal(h.receipt().images.passed, false);
 	assert.match(h.summary(), /missing agent-runtime-codex@/u);
 	assert.equal(h.receipt().imageBindings.rows.api, 12);
+});
+
+// #5045: the deployed revision runs another App source with its own template digests.
+const carriedSha = "d".repeat(40);
+const retainedPath = (sha) => `releases/templates/${sha}.json`;
+const retainedRecordPath = (sha) =>
+	`release-config/${sha}/retained-template-releases.json`;
+function otherDeployedRelease(h) {
+	const manifests = structuredClone(h.currentRelease.manifests);
+	for (const manifest of Object.values(manifests))
+		manifest.commitSha = otherSha;
+	for (const [index, image] of Object.values(
+		manifests["templates-amd64"].images,
+	).entries())
+		image.digest = `sha256:${"abef"[index].repeat(64)}`;
+	return {
+		...h.currentRelease,
+		source: { ...h.currentRelease.source, sha: otherSha },
+		manifests,
+	};
+}
+function carriedTemplates(h) {
+	const templates = structuredClone(
+		otherDeployedRelease(h).manifests["templates-amd64"],
+	);
+	templates.commitSha = carriedSha;
+	for (const [index, image] of Object.values(templates.images).entries())
+		image.digest = `sha256:${"0".repeat(63)}${index}`;
+	return templates;
+}
+const retainedRecord = (...releases) =>
+	`${JSON.stringify({ schemaVersion: 1, releases }, null, 2)}\n`;
+function seedDeployedRelease(h, release, files = {}) {
+	const encoded = Object.fromEntries(
+		Object.entries(files).map(([path, bytes]) => [
+			path,
+			Buffer.from(bytes).toString("base64"),
+		]),
+	);
+	writeFileSync(
+		h.clusterBaseline,
+		JSON.stringify({
+			type: "Opaque",
+			metadata: { resourceVersion: "1" },
+			data: {
+				"files.gz": gzipSync(JSON.stringify(encoded)).toString("base64"),
+			},
+		}),
+	);
+	h.selectDeployedRelease(
+		JSON.stringify({
+			...release,
+			secretBaselineSha256: sha256(
+				JSON.stringify(
+					Object.keys(encoded)
+						.sort()
+						.map((path) => [path, encoded[path]]),
+				),
+			),
+			secretBaselineReleaseScoped: true,
+			environmentCommit: helmSha,
+		}),
+	);
+}
+const checkoutFile = (h, path) =>
+	join(h.env().RUNNER_TEMP, "deploy-executor/helm/agent-infra", path);
+const fixtureLane = (h) =>
+	join(h.baseline, "../../environments/prod/lane.json");
+const releaseIdentity = (h) =>
+	[...h.output().matchAll(/^release_identity=([a-f0-9]{64})$/gmu)].at(-1)[1];
+const executorCheckout = (h) =>
+	rmSync(join(h.env().RUNNER_TEMP, "deploy-executor"), { recursive: true });
+
+test("#5045 retained templates: diff appends the deployed revision's template release", (t) => {
+	const h = harness();
+	t.after(h.cleanup);
+	const deployed = otherDeployedRelease(h);
+	seedDeployedRelease(h, deployed);
+	const fixture = JSON.parse(readFileSync(fixtureLane(h)));
+	assert.equal(h.run("plan", tagDiff), 0, h.receipt().error);
+	assert.equal(
+		readFileSync(checkoutFile(h, "environments/prod/lane.json"), "utf8"),
+		`${JSON.stringify(
+			{
+				...fixture,
+				images: { retainedTemplateReleases: [retainedPath(otherSha)] },
+			},
+			null,
+			2,
+		)}\n`,
+	);
+	assert.deepEqual(
+		readFileSync(checkoutFile(h, retainedPath(otherSha))),
+		templateReleaseBytes(deployed.manifests["templates-amd64"]),
+	);
+	const record = readFileSync(
+		checkoutFile(h, `.secrets/prod/${retainedRecordPath(sourceSha)}`),
+	);
+	assert.equal(
+		record.toString(),
+		retainedRecord(
+			JSON.parse(templateReleaseBytes(deployed.manifests["templates-amd64"])),
+		),
+	);
+	assert.deepEqual(h.receipt().retainedTemplates, {
+		baseRevision: 112,
+		releases: [otherSha],
+		sha256: sha256(record),
+	});
+	assert.match(
+		h.summary(),
+		new RegExp(
+			`Retained templates \\| added ${otherSha} from revision 112`,
+			"u",
+		),
+	);
+	assert.match(
+		archivedLog(h),
+		/retained template releases derived from revision 112/u,
+	);
+	const derivedIdentity = releaseIdentity(h);
+
+	const listed = harness();
+	t.after(listed.cleanup);
+	seedDeployedRelease(listed, otherDeployedRelease(listed));
+	writeFileSync(
+		fixtureLane(listed),
+		JSON.stringify({
+			...fixture,
+			images: { retainedTemplateReleases: [retainedPath(otherSha)] },
+		}),
+	);
+	const reviewed = readFileSync(fixtureLane(listed));
+	assert.equal(listed.run("plan", tagDiff), 0, listed.receipt().error);
+	assert.equal(listed.receipt().retainedTemplates, undefined);
+	assert.deepEqual(
+		readFileSync(checkoutFile(listed, "environments/prod/lane.json")),
+		reviewed,
+	);
+	assert.doesNotMatch(listed.summary(), /Retained templates/u);
+	assert.notEqual(releaseIdentity(listed), derivedIdentity);
+});
+
+test("#5045 retained templates: Apply derives the planned record and carries it into the baseline", (t) => {
+	const h = harness({ acceptance: true });
+	t.after(h.cleanup);
+	const carried = carriedTemplates(h);
+	seedDeployedRelease(h, otherDeployedRelease(h), {
+		[retainedRecordPath(otherSha)]: retainedRecord(carried),
+	});
+	const fixture = readFileSync(fixtureLane(h));
+	const tagDeploy = { ...deployApply, DEPLOY_VERSION: "v1.2.3" };
+	assert.equal(h.run("apply", tagDeploy), 1);
+	assert.match(h.receipt().error, /DEPLOY_RELEASE_MOVED/u);
+	assert.deepEqual(h.calls(), []);
+	executorCheckout(h);
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "deploy", DEPLOY_VERSION: "v1.2.3" }),
+		0,
+		h.receipt().error,
+	);
+	const planned = h.receipt().retainedTemplates;
+	assert.deepEqual(planned.releases, [carriedSha, otherSha]);
+	const identity = releaseIdentity(h);
+	executorCheckout(h);
+	assert.equal(
+		h.run("apply", { ...tagDeploy, PLANNED_RELEASE: identity }),
+		0,
+		h.receipt().error,
+	);
+	assert.deepEqual(h.receipt().retainedTemplates, planned);
+	assert.deepEqual(
+		JSON.parse(readFileSync(join(h.root, "deployed-lane"))).images
+			.retainedTemplateReleases,
+		[retainedPath(carriedSha), retainedPath(otherSha)],
+	);
+	assert.deepEqual(
+		h
+			.receipt()
+			.secretBaseline.updated.find(
+				(entry) => entry.path === retainedRecordPath(sourceSha),
+			),
+		{ path: retainedRecordPath(sourceSha), sha256: planned.sha256 },
+	);
+	executorCheckout(h);
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "verify" }),
+		0,
+		h.receipt().error,
+	);
+	assert.equal(h.receipt().retainedTemplates, undefined);
+	assert.deepEqual(
+		readFileSync(checkoutFile(h, "environments/prod/lane.json")),
+		fixture,
+	);
+	assert.equal(
+		sha256(
+			readFileSync(
+				checkoutFile(h, `.secrets/prod/${retainedRecordPath(sourceSha)}`),
+			),
+		),
+		planned.sha256,
+	);
+});
+
+test("#5045 retained templates: an invalid deployed record stops before any deployment entry", (t) => {
+	const h = harness();
+	t.after(h.cleanup);
+	seedDeployedRelease(h, otherDeployedRelease(h), {
+		[retainedRecordPath(otherSha)]: retainedRecord(),
+	});
+	const fixture = readFileSync(fixtureLane(h));
+	assert.equal(h.run("plan", tagDiff), 1);
+	assert.match(h.receipt().error, /DEPLOY_RETAINED_TEMPLATES_INVALID/u);
+	assert.deepEqual(h.calls(), []);
+	assert.deepEqual(
+		readFileSync(checkoutFile(h, "environments/prod/lane.json")),
+		fixture,
+	);
+	assert.equal(h.receipt().retainedTemplates, undefined);
+});
+
+test("#5045 retained templates: rollback keeps the deployment repository's list", (t) => {
+	const h = harness();
+	t.after(h.cleanup);
+	seedDeployedRelease(h, otherDeployedRelease(h), {
+		[retainedRecordPath(otherSha)]: retainedRecord(carriedTemplates(h)),
+	});
+	const fixture = readFileSync(fixtureLane(h));
+	assert.equal(
+		h.run("plan", {
+			DEPLOY_COMMAND: "rollback",
+			DEPLOY_REVISION: "111",
+			PLANNED_HELM_COMMIT: helmSha,
+		}),
+		0,
+		h.receipt().error,
+	);
+	assert.equal(h.receipt().retainedTemplates, undefined);
+	assert.deepEqual(
+		readFileSync(checkoutFile(h, "environments/prod/lane.json")),
+		fixture,
+	);
+	assert.equal(existsSync(checkoutFile(h, retainedPath(otherSha))), false);
+	assert.deepEqual(h.calls(), ["deploy.sh prod rollback 111 --check"]);
 });
