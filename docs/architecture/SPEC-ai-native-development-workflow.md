@@ -625,7 +625,10 @@ Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 
   验收用的 `acceptance-display.sh` 与 `accept-viewer.sh` 可保持 shell，`verify-source.mjs` 与 `scripts/vendor/` 随自带 chart 删除。
   迁入的代码，以及本仓库 `preview-*.ts` 与 chart 中的同类字面量，不写域名、namespace、IngressClass、Registry 前缀或
   预览槽位等环境取值，改从部署仓库的环境数据读取，p1–p5 都能配置。执行器访问部署仓库所需的凭据位置、执行器身份，
-  以及用来核对部署仓库声明的生产目标，仍固定在受保护代码中。生产与各预览槽位均渲染本仓库的 chart，回滚使用 Helm 存储的 manifest。
+  以及用来核对部署仓库声明的生产目标，仍固定在受保护代码中。预览槽位的 namespace（`agent-infra-preview-<slot>`）、
+  控制 namespace（`agent-infra-preview-control`）与预览槽位使用的 IngressClass 同样固定在受保护代码中：控制 namespace
+  保存读取部署仓库的凭据（`<slot>-input-source`），在读到部署仓库数据之前就要用到；preview Environment 身份下的
+  status、access 命令按访问审查读不到部署仓库数据；核对 namespace 属于所选槽位的规则本身也只能由受保护代码给出。生产与各预览槽位均渲染本仓库的 chart，回滚使用 Helm 存储的 manifest。
   - **迁移**按命令分批进行，依次为渲染输入、只读命令、写命令、预检和验收、手工运维命令，最后删除部署仓库入口与
     自带 chart，并迁移 runner 与监控。每批先在 p1 跑通，再在生产成功运行一次，然后删除部署仓库中的旧代码。不设新旧
     双跑期，渲染以离线逐字节对比证明新旧一致。迁移完成前，尚未迁移的命令与安装步骤仍由部署仓库
