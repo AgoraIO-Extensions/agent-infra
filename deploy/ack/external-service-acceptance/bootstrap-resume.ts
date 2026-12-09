@@ -461,9 +461,16 @@ function retract(
 	const live = livePolicy(io, trial.name);
 	checkPolicy(live, temporary);
 	verifyRevision(revision(live), trial.opened, trial.name);
-	trial.closed = changeMatch(io, live, declaration, (receipt) => {
-		trial.closed = receipt;
-	});
+	try {
+		trial.closed = changeMatch(io, live, declaration, (receipt) => {
+			trial.closed = receipt;
+		});
+	} catch (error) {
+		if (trial.closed) {
+			try { io.save(); } catch { /* retain the cleanup failure for explicit retry */ }
+		}
+		throw error;
+	}
 	io.save();
 	waitForGeneration(io, declaration, trial.closed);
 }
