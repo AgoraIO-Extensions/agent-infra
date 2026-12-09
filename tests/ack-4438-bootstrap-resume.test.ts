@@ -210,7 +210,9 @@ test("receipt source root rejects writes and sources replaced together", () => {
 				snapshot,
 				io,
 			),
-		/source root/u,
+		(error) =>
+			(error as Error & { failure?: { result?: string } }).failure?.result ===
+			"receipt-source-root-drift",
 	);
 });
 
