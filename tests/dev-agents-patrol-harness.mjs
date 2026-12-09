@@ -84,9 +84,18 @@ export function fakeDesktop(world) {
 		objective: async (session) => world.objectives?.[session] ?? null,
 		cliPath: () => undefined,
 		freeBytes: () => world.freeBytes ?? 500 * GIB,
+		// The app-server control socket: "ok" unless the world says "missing"
+		// or "dangling".
+		control: () => world.control ?? "ok",
+		// With `resume: false`, codex queues the wake-up but cannot resume the
+		// thread, and says so as it does on stderr (#5473).
 		queue: (session, message) => {
 			queued.push({ session, message });
-			return true;
+			return world.resume === false
+				? {
+						unresumed: `Warning: message was queued, but could not resume thread ${session}: start a local daemon or specify a server with --remote`,
+					}
+				: true;
 		},
 		inQueue: (session) => queued.some((item) => item.session === session),
 		// No rollout to read: no session is running a turn.

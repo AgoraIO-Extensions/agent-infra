@@ -54,6 +54,7 @@ import {
 	codexQueue,
 	codexQueued,
 	codexSessions,
+	controlSocket,
 	dropNotices,
 	LEASE_HOURS,
 	lastTurnAt,
@@ -75,6 +76,7 @@ import {
 	TIMED_WAITS,
 	turnStartedSince,
 	UUID,
+	unresumedWakes,
 	updateBlocker,
 	utcNow,
 	validAsk,
@@ -885,11 +887,72 @@ function globalFindings(snapshot, activeSessions) {
 			),
 			sessions: [],
 		});
+	const wake = snapshot.codexWake;
+	if (wake && (wake.socket !== "ok" || wake.waiting.length > 0))
+		findings.push(wakeFinding(wake, snapshot.owners ?? {}));
 	return findings.map((item) => ({
 		human: true,
 		...item,
 		sessions: item.sessions ?? activeSessions,
 	}));
+}
+
+const SOCKET_PROBLEMS = {
+	missing: "Codex Desktop 的 app-server 控制 socket 不存在",
+	dangling: "Codex Desktop 的 app-server 控制 socket 是悬空的符号链接",
+};
+
+// wakeFinding() asks the user to let stopped sessions run their wake-ups. A
+// wake-up `codex queue` queued without resuming the thread waits in Codex's
+// queue until the thread is opened in Codex Desktop, and without the control
+// socket every later one does too (#5473). It is written for the user
+// (ADR-0064) and goes away once the socket is there and no wake-up waits.
+function wakeFinding({ socket, waiting }, owners) {
+	const down = socket !== "ok";
+	const sessions = [...waiting].sort((a, b) =>
+		a.session.localeCompare(b.session),
+	);
+	const listed = sessions.map(({ session, at }) => {
+		const issues = Object.entries(owners)
+			.filter(([, item]) => item?.session === session)
+			.map(([issue]) => Number(issue))
+			.sort((a, b) => a - b);
+		const time = Date.parse(at ?? "");
+		return `${session}${issues.length > 0 ? `（${issueList(issues)}）` : ""} 自 ${Number.isFinite(time) ? utcNow(new Date(time)) : "未知时间"}`;
+	});
+	const context = [
+		...(down
+			? [
+					`${SOCKET_PROBLEMS[socket]}，\`codex queue\` 排唤醒时不带 \`--remote\`，没有本地 daemon 就不能 resume 停着的线程`,
+				]
+			: []),
+		...(listed.length > 0
+			? [`唤醒已入队但线程没有 resume：${listed.join("、")}`]
+			: []),
+		"只有用户本人能操作 Codex Desktop，巡检不代为启动 daemon、重启 Desktop 或改写 Codex 队列",
+	];
+	const recommend = [
+		...(listed.length > 0
+			? ["在 Codex Desktop 打开列出的线程，排着的唤醒随即开始回合"]
+			: []),
+		...(down
+			? [
+					"恢复 app-server 控制 socket，用 `codex app-server daemon version` 确认能连上",
+				]
+			: []),
+	];
+	const ifNot = [
+		...(listed.length > 0
+			? ["列出的会话一直停着，它们负责的 Issue 不推进"]
+			: []),
+		...(down ? ["之后排给停着的会话的唤醒也只入队、不开始回合"] : []),
+	];
+	return {
+		key: "codex-wake",
+		state: `${socket}:${sessions.map((item) => item.session).join(",")}`,
+		text: `需要你：让停着的会话收到唤醒（${context.join("；")}）。推荐：${recommend.join("；")}。不做会怎样：${ifNot.join("；")}。可回退：是；没有答复期限。处理后不用答复：巡检读到控制 socket 可连、且没有在等的唤醒后撤回本项。`,
+		sessions: [],
+	};
 }
 
 // evaluate() is pure: it turns one snapshot into findings and blocker
@@ -944,6 +1007,7 @@ export function evaluate(snapshot, now = new Date()) {
 	context.globalKeys = new Set(findings.map((item) => item.key));
 	const evaluated = new Set(["disk"]);
 	if (snapshot.codexCliPath !== undefined) evaluated.add("codex-bridge");
+	if (snapshot.codexWake !== undefined) evaluated.add("codex-wake");
 	const unsettled = [];
 	const unclassified = [];
 	const errors = [...(snapshot.errors ?? [])];
@@ -2200,7 +2264,8 @@ export async function githubAdapter({ dir = stateDir() } = {}) {
 
 // codexDesktopAdapter() is everything one patrol round reads from or sends to this
 // machine's Codex Desktop: rollouts, goals, the launchd environment, free disk
-// space and `codex queue`. Tests pass a fake with the same methods.
+// space, the app-server control socket and `codex queue`. Tests pass a fake
+// with the same methods.
 export function codexDesktopAdapter() {
 	const home = codexHome();
 	return {
@@ -2216,6 +2281,9 @@ export function codexDesktopAdapter() {
 			return free.bavail * free.bsize;
 		},
 		queue: codexQueue({ home }),
+		// Whether `codex queue` can reach the Desktop app server to resume a
+		// thread: "ok", "missing" or "dangling" (controlSocket).
+		control: () => controlSocket({ home }),
 		// Whether Codex's queue holds a wake-up for the thread; null when the
 		// queue cannot be read.
 		inQueue: codexQueued({ home }),
@@ -2502,6 +2570,25 @@ export async function patrol({
 				writeJson(takeoverPath, ready);
 				writeJson(waitingPath, waiting);
 			}
+		}
+		// Wake-ups `codex queue` queued without resuming a live owner's thread
+		// that still wait in Codex's queue, and whether the control socket is
+		// there for the next ones (#5473).
+		try {
+			const socket = codex.control?.();
+			if (socket !== undefined)
+				snapshot.codexWake = {
+					socket,
+					waiting: unresumedWakes({ dir }).filter(
+						(item) =>
+							wakeable(item.session, status) &&
+							codex.inQueue(item.session) !== false,
+					),
+				};
+		} catch (error) {
+			errors.push(
+				`codex-wake: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`,
+			);
 		}
 		const outcome = evaluate(snapshot, now);
 		// The report counts only the corrections written: a session's own `own`

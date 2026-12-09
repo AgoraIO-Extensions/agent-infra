@@ -9,6 +9,7 @@ import {
 	closeSync,
 	existsSync,
 	fstatSync,
+	lstatSync,
 	mkdirSync,
 	openSync,
 	readdirSync,
@@ -1002,12 +1003,36 @@ export function codexHome(env = process.env) {
 
 // The Desktop app server answers on the control socket; without it, codex
 // falls back to its local daemon.
+const controlSocketPath = (home) =>
+	join(home, "app-server-control", "app-server-control.sock");
+
+// controlSocket() tells whether `codex queue` can reach the Desktop app
+// server: "ok" while the control socket exists, "dangling" when its path is a
+// symbolic link whose target is gone, and "missing" otherwise.
+export function controlSocket({ home = codexHome() } = {}) {
+	const path = controlSocketPath(home);
+	if (existsSync(path)) return "ok";
+	try {
+		lstatSync(path);
+		return "dangling";
+	} catch {
+		return "missing";
+	}
+}
+
+// Without a server to resume the thread, `codex queue` still queues the
+// message and exits 0, saying so on stderr.
+const UNRESUMED_WARNING = /message was queued, but could not resume thread/i;
+
+// codexQueue() sends one message: true once queued and the thread resumed,
+// { unresumed: <warning> } when queued without resuming the thread, else why
+// it failed.
 export function codexQueue({
 	home = codexHome(),
 	bin = process.env.CODEX_BIN || "codex",
 	timeout = 120_000,
 } = {}) {
-	const socket = join(home, "app-server-control", "app-server-control.sock");
+	const socket = controlSocketPath(home);
 	return (session, message) => {
 		const args = [
 			"queue",
@@ -1020,9 +1045,12 @@ export function codexQueue({
 		if (existsSync(socket))
 			args.push("--remote", `unix://${realpathSync(socket)}`);
 		const result = spawnSync(bin, args, { encoding: "utf8", timeout });
-		return result.status === 0
-			? true
-			: `codex queue 退出码 ${result.status ?? result.signal ?? result.error?.code}：${(result.stderr ?? "").split("\n").find(Boolean)?.slice(0, 200) ?? ""}`;
+		const lines = String(result.stderr ?? "").split("\n");
+		if (result.status === 0) {
+			const warning = lines.find((text) => UNRESUMED_WARNING.test(text));
+			return warning ? { unresumed: warning.trim().slice(0, 200) } : true;
+		}
+		return `codex queue 退出码 ${result.status ?? result.signal ?? result.error?.code}：${lines.find(Boolean)?.slice(0, 200) ?? ""}`;
 	};
 }
 
@@ -1356,11 +1384,14 @@ function wakePath(dir, session) {
 
 // A wake-up stays marked until the turn it starts runs its hook, so a thread
 // never holds two. The marker is "sending" while `codex queue` runs, "queued"
-// once it reported success, and "unconfirmed" when it failed, timed out or was
+// once it reported success, "unresumed" when it queued the wake-up but could
+// not resume the thread, and "unconfirmed" when it failed, timed out or was
 // killed, since the wake-up may have reached the queue anyway. A "sending"
 // marker older than this belongs to a send that died (`codex queue` times out
 // sooner) and counts as unconfirmed.
 const WAKE_SEND_STALE_MINUTES = 5;
+const WAKE_UNRESUMED =
+	"已排过唤醒，但 codex queue 未能 resume 线程；它留在 Codex 队列里，等用户在 Codex Desktop 打开线程";
 
 const sendingNow = (marker, now) =>
 	marker.state === "sending" &&
@@ -1429,19 +1460,24 @@ export function queueWake(
 		const marker = readJson(path, null);
 		if (marker) {
 			if (sendingNow(marker, now)) return "另一条通知正在排唤醒";
+			// An unresumed wake-up reached the queue: it waits there until the
+			// thread is opened in Codex Desktop, and the patrol tells the user.
+			const unresumed = marker.state === "unresumed";
 			const waiting = queued(session);
 			if (waiting === true) {
-				if (marker.state !== "queued")
+				if (marker.state !== "queued" && !unresumed)
 					writeAtomic(
 						path,
 						`${JSON.stringify({ ...marker, state: "queued" })}\n`,
 					);
-				return "已排过唤醒，等它开始一个回合";
+				return unresumed ? WAKE_UNRESUMED : "已排过唤醒，等它开始一个回合";
 			}
 			if (waiting !== false)
 				return marker.state === "queued"
 					? "已排过唤醒，等它开始一个回合"
-					: "读不到 Codex 队列，无法确认上一次排唤醒的结果，不再排第二条";
+					: unresumed
+						? WAKE_UNRESUMED
+						: "读不到 Codex 队列，无法确认上一次排唤醒的结果，不再排第二条";
 			if (startedSince(session, marker.at))
 				return "唤醒已开始一个回合，等该回合的 hook";
 		}
@@ -1454,15 +1490,35 @@ export function queueWake(
 	});
 	if (pending) return { woke: false, reason: pending };
 	const outcome = send(session, noticeWake(token, unread));
+	const warning = outcome?.unresumed;
 	withLock(dir, `notices-${session}`, () => {
 		const marker = readJson(path, null);
 		if (marker?.token !== token) return;
-		const state = outcome === true ? "queued" : "unconfirmed";
+		const state =
+			outcome === true ? "queued" : warning ? "unresumed" : "unconfirmed";
 		writeAtomic(path, `${JSON.stringify({ ...marker, state })}\n`);
 	});
-	return outcome === true
-		? { woke: true }
-		: { woke: false, failed: true, reason: String(outcome) };
+	if (outcome === true) return { woke: true };
+	if (warning) return { woke: false, unresumed: true, reason: warning };
+	return { woke: false, failed: true, reason: String(outcome) };
+}
+
+// unresumedWakes() lists the wake-ups `codex queue` queued without resuming
+// their thread, with when each was sent.
+export function unresumedWakes({ dir = stateDir() } = {}) {
+	const folder = join(dir, "notice-wakes");
+	if (!existsSync(folder)) return [];
+	return readdirSync(folder)
+		.filter((name) => name.endsWith(".json"))
+		.map((name) => ({
+			session: name.slice(0, -".json".length),
+			marker: readJson(join(folder, name), null),
+		}))
+		.filter(
+			({ session, marker }) =>
+				SESSION_ID.test(session) && marker?.state === "unresumed",
+		)
+		.map(({ session, marker }) => ({ session, at: marker.at }));
 }
 
 function rolloutStartedSince(id, since) {

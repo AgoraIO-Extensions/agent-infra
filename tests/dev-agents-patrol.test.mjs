@@ -49,6 +49,7 @@ import {
 import {
 	addNotice,
 	codexSessions,
+	controlSocket,
 	LEASE_HOURS,
 	listBlockers,
 	notifyOwner,
@@ -887,6 +888,35 @@ test("wake-ups are queued through codex on the Desktop control socket", () =>
 			`unix://${realpathSync(join(home, "app.sock"))}`,
 		]);
 		assert.equal(run("bad", "x"), "codex queue 退出码 1：no rollout");
+	}));
+
+// #5473: with the control socket a dangling symbolic link, `codex queue` runs
+// without `--remote`, queues the message, warns that it could not resume the
+// thread and exits 0.
+test("a wake-up codex queue queued without resuming the thread is told apart from a sent one, and so is a dangling control socket", () =>
+	withDir((home) => {
+		const bin = join(home, "fake-codex");
+		const log = join(home, "args.txt");
+		writeFileSync(
+			bin,
+			`#!/bin/sh\nprintf '%s\\n' "$@" > '${log}'\necho "Warning: message was queued, but could not resume thread $3: start a local daemon or specify a server with --remote" >&2\necho "Queued message 6f1d2c3e for thread $3."\nexit 0\n`,
+		);
+		chmodSync(bin, 0o755);
+		assert.equal(controlSocket({ home }), "missing");
+		const control = join(home, "app-server-control");
+		mkdirSync(control);
+		symlinkSync(
+			join(home, "gone.sock"),
+			join(control, "app-server-control.sock"),
+		);
+		assert.equal(controlSocket({ home }), "dangling");
+		assert.deepEqual(codexQueue({ home, bin })("thread-1", "x"), {
+			unresumed:
+				"Warning: message was queued, but could not resume thread thread-1: start a local daemon or specify a server with --remote",
+		});
+		assert.equal(readFileSync(log, "utf8").includes("--remote"), false);
+		writeFileSync(join(home, "gone.sock"), "");
+		assert.equal(controlSocket({ home }), "ok");
 	}));
 
 test("prompt submit and stop hooks inject unread notices once", async () =>

@@ -1105,9 +1105,11 @@ test("a wake-up removed in Codex Desktop before any turn is replaced once", () =
 // codexThread() stands in for Codex around TARGET, which owns #4666: its
 // rollout, the Codex Desktop queue database, and `codex queue`, which adds
 // the message to that database. FAKE_CODEX makes it exit 1 after queueing
-// (`exit`), kill itself after queueing as a timeout does (`kill`), or exit 1
-// without queueing (`fail`); EXIT_SENDER ends the process that called it, as
-// if that process died before recording the outcome.
+// (`exit`), kill itself after queueing as a timeout does (`kill`), exit 1
+// without queueing (`fail`), or queue, warn that it could not resume the
+// thread and exit 0, as it does without a server (`unresumed`); EXIT_SENDER
+// ends the process that called it, as if that process died before recording
+// the outcome.
 function codexThread(dir) {
 	const state = join(dir, "state");
 	const home = join(dir, "codex");
@@ -1136,6 +1138,10 @@ const payload = JSON.stringify({ UserInput: { content: [{ type: "text", text: va
 db.prepare("INSERT INTO queued_items VALUES (?, ?, ?, (SELECT COUNT(*) + 1 FROM queued_items), ?, ?)").run(String(Math.random()), value("--thread"), payload, Date.now(), Date.now());
 db.close();
 if (process.env.EXIT_SENDER) process.kill(process.ppid, "SIGKILL");
+if (process.env.FAKE_CODEX === "unresumed") {
+	console.error("Warning: message was queued, but could not resume thread " + value("--thread") + ": start a local daemon or specify a server with --remote");
+	console.log("Queued message " + require("node:crypto").randomUUID() + " for thread " + value("--thread") + ".");
+}
 if (process.env.FAKE_CODEX === "exit") process.exit(1);
 if (process.env.FAKE_CODEX === "kill") process.kill(process.pid, "SIGKILL");
 `,
@@ -1285,6 +1291,53 @@ test("state.mjs notify waits for the hook of the turn a wake-up started", () =>
 			await hook({ hook_event_name: "Stop", stop_hook_active: false });
 			assert.equal(notify("状态 3").woke, true);
 			assert.equal(rows().length, 1);
+		} finally {
+			db.close();
+		}
+	}));
+
+// #5473: without a server to resume the thread, `codex queue` queues the
+// wake-up, warns on stderr and exits 0. The wake-up waits in the queue until
+// the thread is opened in Codex Desktop.
+test("state.mjs notify records a wake-up codex queue could not resume, and queues no second one while it waits", () =>
+	isolated(async (dir) => {
+		const { db, marker, rows, notify, hook } = codexThread(dir);
+		const state = () => JSON.parse(readFileSync(marker, "utf8")).state;
+		try {
+			await hook({ hook_event_name: "Stop", stop_hook_active: false });
+			const first = notify("状态 1", { FAKE_CODEX: "unresumed" });
+			assert.equal(first.woke, false);
+			assert.equal(first.unresumed, true);
+			assert.equal(
+				first.reason,
+				`Warning: message was queued, but could not resume thread ${TARGET}: start a local daemon or specify a server with --remote`,
+			);
+			assert.equal(state(), "unresumed");
+			assert.equal(rows().length, 1);
+			// A prompt the user types leaves the waiting wake-up marked, and a
+			// later notice queues no second one.
+			await hook({ hook_event_name: "UserPromptSubmit", prompt: "继续" });
+			await hook({ hook_event_name: "Stop", stop_hook_active: false });
+			assert.equal(state(), "unresumed");
+			const second = notify("状态 2");
+			assert.equal(second.woke, false);
+			assert.match(second.reason, /未能 resume/);
+			assert.equal(rows().length, 1);
+			assert.equal(state(), "unresumed");
+			// The thread is opened in Codex Desktop: the wake-up starts its turn,
+			// whose hook clears the marker, and the next notice queues one.
+			const [[, wake]] = rows();
+			db.exec("DELETE FROM queued_items");
+			const turn = await hook({
+				hook_event_name: "UserPromptSubmit",
+				prompt: wake,
+			});
+			assert.match(turn.hookSpecificOutput.additionalContext, /状态 2/);
+			assert.equal(existsSync(marker), false);
+			await hook({ hook_event_name: "Stop", stop_hook_active: false });
+			assert.equal(notify("状态 3").woke, true);
+			assert.equal(rows().length, 1);
+			assert.equal(state(), "queued");
 		} finally {
 			db.close();
 		}

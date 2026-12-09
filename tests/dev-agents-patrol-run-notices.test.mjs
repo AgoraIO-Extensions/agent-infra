@@ -1,18 +1,20 @@
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
+import { handle } from "../scripts/dev-agents/hook.mjs";
 import {
 	markTakeover,
 	TAKEOVER_GRACE_MINUTES,
 } from "../scripts/dev-agents/patrol.mjs";
-import { NOTICE_WAKE_PREFIX } from "../scripts/dev-agents/state.mjs";
+import { NOTICE_WAKE_PREFIX, utcNow } from "../scripts/dev-agents/state.mjs";
 import {
 	agentPull,
 	HOUR,
 	harness,
 	IDLER,
 	issue,
+	items,
 	KEEPER,
 	OTHER,
 	OWNER,
@@ -295,6 +297,97 @@ test("resolutions and check times are notices, and a stopped owner gets one cont
 		assert.equal(run.notices(OWNER).length, 4);
 		assert.equal(run.codex.queued.length, 1);
 		assert.deepEqual(run.messages, []);
+	} finally {
+		run.close();
+	}
+});
+
+// #5473, replaying 2026-12-09: the control socket was a dangling symbolic
+// link, so `codex queue` queued the owner's wake-up without resuming its
+// thread, exited 0, and the wake-up waited in the queue for hours.
+test("a wake-up codex queue could not resume is reported to the user until the control socket is back and the wake-up ran", async () => {
+	const world = {
+		sessions: { [OWNER]: { mtimeMs: Date.now() - HOUR } },
+		prs: { 57: MERGED },
+		issues: { 4740: issue(OWNER) },
+		closed: [520],
+		control: "dangling",
+		resume: false,
+	};
+	const run = harness(world);
+	const declare = (key, ...wait) =>
+		run.state(
+			...["blocker", "open", key, "--agent", "main", "--issue", "4740"],
+			...wait,
+		);
+	const item = (index) => items(run.messages[index]).join("\n");
+	const marker = join(run.dir, "notice-wakes", `${OWNER}.json`);
+	const sent = () =>
+		JSON.parse(readFileSync(join(run.dir, "patrol", "sent.json"), "utf8"));
+	try {
+		const start = Date.now();
+		const at = (minutes) => new Date(start + minutes * 60_000);
+		run.state("own", "4740", "--session", OWNER);
+		declare("relay-4740", "--wait", "pr:57");
+		// The user hears of the socket; the resolution wakes the owner, but its
+		// thread is not resumed.
+		const first = await run.round(at(0));
+		assert.equal(run.messages.length, 1);
+		assert.match(item(0), /^- 需要你：让停着的会话收到唤醒/);
+		assert.match(item(0), /控制 socket 是悬空的符号链接/);
+		assert.match(item(0), /codex app-server daemon version/);
+		assert.equal(item(0).includes(OWNER), false);
+		const finding = first.findings.find((entry) => entry.key === "codex-wake");
+		assert.equal(finding.human, true);
+		assert.deepEqual(finding.sessions, []);
+		assert.equal(run.wakes(OWNER).length, 1);
+		assert.deepEqual(first.wakes, []);
+		assert.equal(JSON.parse(readFileSync(marker, "utf8")).state, "unresumed");
+		// The next round lists the waiting wake-up, with the owner's Issue and
+		// when it was queued.
+		await run.round(at(15));
+		assert.equal(run.messages.length, 2);
+		assert.ok(item(1).includes(`${OWNER}（#4740） 自 ${utcNow(at(0))}`));
+		assert.match(item(1), /在 Codex Desktop 打开列出的线程/);
+		// Another notice queues no second wake-up while it waits, and the item
+		// is not sent again.
+		declare("relay2-4740", "--wait", "issue:520");
+		await run.round(at(30));
+		assert.ok(run.notices(OWNER).some((n) => n.key === "resolved-relay2-4740"));
+		assert.equal(run.wakes(OWNER).length, 1);
+		assert.equal(run.messages.length, 2);
+		// The socket is back; the wake-up still waits.
+		world.control = "ok";
+		await run.round(at(45));
+		assert.equal(run.messages.length, 3);
+		assert.equal(item(2).includes("悬空"), false);
+		assert.ok(item(2).includes(OWNER));
+		// The user opens the thread in Codex Desktop: the wake-up leaves the
+		// queue and its turn's hook clears the marker, so the item is withdrawn.
+		const [wake] = run.codex.queued.splice(0);
+		await handle(
+			{
+				session_id: OWNER,
+				cwd: process.cwd(),
+				hook_event_name: "UserPromptSubmit",
+				prompt: wake.message,
+			},
+			{ dir: run.dir, rules: () => "", now: at(50), queued: run.codex.inQueue },
+		);
+		assert.equal(existsSync(marker), false);
+		const cleared = await run.round(at(60));
+		assert.equal(
+			cleared.findings.some((entry) => entry.key === "codex-wake"),
+			false,
+		);
+		assert.equal(run.messages.length, 3);
+		assert.equal("human|codex-wake" in sent(), false);
+		// A socket that goes missing is reported again.
+		world.control = "missing";
+		await run.round(at(75));
+		assert.equal(run.messages.length, 4);
+		assert.match(item(3), /控制 socket 不存在/);
+		assert.equal("human|codex-wake" in sent(), true);
 	} finally {
 		run.close();
 	}
