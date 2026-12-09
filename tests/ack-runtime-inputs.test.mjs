@@ -6894,6 +6894,12 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 			legacySlot.data[recoveryAdoptionAttemptKey] = b64(
 				JSON.stringify({ ...legacy, schemaVersion: 1, operation }),
 			);
+			const legacyPreparation = JSON.parse(
+				Buffer.from(legacySlot.data[preparationKey], "base64"),
+			);
+			delete legacyPreparation.requestBytesSha256;
+			delete legacyPreparation.preparationFormat;
+			legacySlot.data[preparationKey] = b64(JSON.stringify(legacyPreparation));
 			const snapshot = await f.save(join(directory, "named-slot.json"), {
 				slot: legacySlot,
 				request: requestInput(),
