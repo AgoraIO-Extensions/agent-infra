@@ -910,6 +910,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 			"Protected native receipt handoff is invalid",
 		);
 		assert.ok(handoff.writeSources.length === 18 && handoff.writeSourceRoot, "Protected native receipt handoff is incomplete");
+		assert.equal(receiptSourceRoot(handoff.writeSources), handoff.writeSourceRoot, "Protected native receipt handoff digest mismatch");
 		snapshot.writeSources = handoff.writeSources;
 		snapshot.writeSourceRoot = handoff.writeSourceRoot;
 		const writer = writerIdentity(ownerId, repositoryId);
