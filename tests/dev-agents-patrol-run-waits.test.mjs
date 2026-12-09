@@ -157,12 +157,12 @@ test("pr, issue and blocker wait conditions are resolved by the patrol once met,
 		for (const key of ["draft-511", "open-511"])
 			assert.equal(run.blocker(key).status, "waiting");
 		assert.deepEqual(
-			run.codex.queued.map(
-				(item) => item.message.match(/卡点 (\S+) 已解除/)[1],
-			),
+			run.notices(OWNER).map((item) => item.text.match(/卡点 (\S+) 已解除/)[1]),
 			["issue-511", "relay-511", "chain-511"],
 		);
-		assert.deepEqual(run.notices(OWNER), []);
+		// One content-free wake-up for the stopped owner.
+		assert.equal(run.codex.queued.length, 1);
+		assert.equal(run.wakes(OWNER).length, 1);
 		assert.deepEqual(run.messages, []);
 	} finally {
 		run.close();
@@ -192,9 +192,9 @@ test("a person's task or an event wakes its owner at the check time, at most onc
 		for (const hours of [1, 3, 4, 25, 26.5, 27.5]) {
 			await run.round(at(hours));
 			checked.push(
-				run.codex.queued
-					.splice(0)
-					.map((item) => item.message.match(/卡点 (\S+) 到了复查时间/)?.[1]),
+				run
+					.read(OWNER)
+					.map((item) => item.text.match(/卡点 (\S+) 到了复查时间/)?.[1]),
 			);
 		}
 		// human-532 is due again from +26 h, but was woken at +3 h, so not
@@ -237,9 +237,9 @@ test("a timed blocker declared again with a later check time wakes its owner aga
 		const round = async (minutes) => {
 			await run.round(at(minutes));
 			woken.push(
-				run.codex.queued
-					.splice(0)
-					.filter((item) => item.message.includes("卡点 ci-5426 到了复查时间"))
+				run
+					.read(OWNER)
+					.filter((item) => item.text.includes("卡点 ci-5426 到了复查时间"))
 					.length,
 			);
 		};
@@ -276,10 +276,12 @@ test("a blocker without a wait condition goes back to its owner once a day, neve
 		// Rounds at 01:00 and 02:00 UTC one day, then 01:00 the next.
 		const day = new Date();
 		day.setUTCHours(25, 0, 0, 0);
-		for (const hours of [0, 1, 24])
+		const texts = [];
+		for (const hours of [0, 1, 24]) {
 			await run.round(new Date(day.getTime() + hours * HOUR));
+			texts.push(...run.read(OWNER).map((item) => item.text));
+		}
 		assert.deepEqual(run.messages, []);
-		const texts = run.codex.queued.map((item) => item.message);
 		assert.equal(texts.length, 2);
 		assert.match(
 			texts[0],
@@ -394,9 +396,7 @@ test("a deployed wait condition is met only when the last deploy's receipt conta
 		])
 			assert.equal(run.blocker(key).status, "waiting");
 		assert.deepEqual(
-			run.codex.queued.map(
-				(item) => item.message.match(/卡点 (\S+) 已解除/)[1],
-			),
+			run.notices(OWNER).map((item) => item.text.match(/卡点 (\S+) 已解除/)[1]),
 			["p1-has-57"],
 		);
 		assert.deepEqual(run.messages, []);

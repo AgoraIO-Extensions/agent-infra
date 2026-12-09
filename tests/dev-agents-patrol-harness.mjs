@@ -13,6 +13,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { patrol } from "../scripts/dev-agents/patrol.mjs";
+import {
+	NOTICE_WAKE_PREFIX,
+	takeNotices,
+} from "../scripts/dev-agents/state.mjs";
 
 // Shared by the tests/dev-agents-patrol-run-*.test.mjs files. They drive whole
 // patrol rounds: state is written through the state.mjs command entry, GitHub
@@ -164,6 +168,15 @@ export function harness(world = {}) {
 			const path = join(dir, "notices", `${session}.json`);
 			return existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : [];
 		},
+		// A session's unread notices taken once, as its hooks inject them.
+		read: (session) => takeNotices(session, { dir }),
+		// The content-free wake-ups queued for a session.
+		wakes: (session) =>
+			codex.queued.filter(
+				(item) =>
+					item.session === session &&
+					item.message.startsWith(NOTICE_WAKE_PREFIX),
+			),
 		blocker: (key) =>
 			JSON.parse(readFileSync(join(dir, "blockers", `${key}.json`), "utf8")),
 		close: () => rmSync(dir, { recursive: true, force: true }),

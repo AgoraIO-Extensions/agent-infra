@@ -524,6 +524,13 @@ test("production finds failed writes and the successful deploy receipt after rea
 	assert.equal(result.status, "chain-failed");
 	assert.deepEqual(result.lastWrite, { run: 11, conclusion: "failure" });
 	assert.deepEqual(result.failure.codes, ["DEPLOY_STEP_FAILED"]);
+	// A run attempted again names its attempt, so the patrol tells it apart
+	// from the earlier one (#5316).
+	assert.equal(result.failure.attempt, 2);
+	assert.match(
+		result.findings.find((item) => item.kind === "chain-failed").detail,
+		/^最近一次写入 11（第 2 次运行） 失败在「Apply \/ 未知步骤」/,
+	);
 	assert.deepEqual(result.deployed, {
 		run: 10,
 		version: "v0.4.1",

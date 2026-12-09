@@ -217,7 +217,7 @@ export function own(
 	const number = issueNumber(value);
 	if (!session) throw new Error("STATE_SESSION_REQUIRED");
 	ensureDir(dir);
-	return withLock(dir, "owners", () => {
+	const result = withLock(dir, "owners", () => {
 		const path = join(dir, "owners.json");
 		const owners = readJson(path, {});
 		const current = owners[number];
@@ -229,8 +229,27 @@ export function own(
 			since: current?.session === session ? current.since : utcNow(now),
 		};
 		writeAtomic(path, `${JSON.stringify(owners, null, 2)}\n`);
-		return { ok: true, owner: owners[number] };
+		return { ok: true, owner: owners[number], previous: current?.session };
 	});
+	const { previous, ...outcome } = result;
+	// The old owner's unread notices about this Issue go to the new owner
+	// (#5316). The ownership stands even when they cannot be moved.
+	if (!outcome.ok || !previous || previous === session) return outcome;
+	try {
+		return {
+			...outcome,
+			moved: moveNotices(previous, [session], {
+				dir,
+				now,
+				issues: [number],
+			}),
+		};
+	} catch (error) {
+		return {
+			...outcome,
+			moveError: error instanceof Error ? error.message : String(error),
+		};
+	}
 }
 
 // Ownership: which main session owns each Issue and whether that session can
@@ -1174,10 +1193,12 @@ function noticePath(dir, session) {
 
 // Notices are written for one main session (by the patrol or another session)
 // and read once by that session's hooks. A newer notice for the same key
-// replaces an unread one; a notice past `expiresAt` is dropped unread.
+// replaces an unread one; a notice past `expiresAt` is dropped unread. A
+// notice about some Issues names them in `issues`, so it follows them to a
+// new owner.
 export function addNotice(
 	session,
-	{ key, state, text, expiresAt },
+	{ key, state, text, expiresAt, issues },
 	{ dir = stateDir(), now = new Date() } = {},
 ) {
 	assertRedacted(text);
@@ -1193,6 +1214,7 @@ export function addNotice(
 			text,
 			at: utcNow(now),
 			...(expiresAt ? { expiresAt } : {}),
+			...(issues?.length ? { issues } : {}),
 		});
 		writeAtomic(path, `${JSON.stringify(notices, null, 2)}\n`);
 		return notices.length;
@@ -1210,23 +1232,86 @@ export function peekNotices(
 	return readJson(noticePath(dir, session), []).filter(current(now));
 }
 
+// The sessions that have a notice file.
+export function noticeSessions({ dir = stateDir() } = {}) {
+	const folder = join(dir, "notices");
+	if (!existsSync(folder)) return [];
+	return readdirSync(folder)
+		.filter((name) => name.endsWith(".json"))
+		.map((name) => name.slice(0, -".json".length))
+		.filter((session) => SESSION_ID.test(session));
+}
+
+// dropNotices() withdraws the unread notices of a session that `drop` picks,
+// for example a patrol finding that went away before the session read it.
+export function dropNotices(
+	session,
+	drop,
+	{ dir = stateDir(), now = new Date() } = {},
+) {
+	const path = noticePath(dir, session);
+	if (!existsSync(path)) return [];
+	return withLock(dir, `notices-${session}`, () => {
+		const notices = readJson(path, []);
+		const dropped = notices.filter((item) => current(now)(item) && drop(item));
+		if (dropped.length > 0)
+			writeAtomic(
+				path,
+				`${JSON.stringify(
+					notices.filter((item) => !dropped.includes(item)),
+					null,
+					2,
+				)}\n`,
+			);
+		return dropped;
+	});
+}
+
 // moveNotices() hands a session's unread notices to the sessions that took
-// its Issues over: each gets them as new notices (same key, state and text,
-// replacing an unread one with the same key), and the old session keeps none.
+// its Issues over: each gets them as new notices (same key, state, text and
+// Issues, replacing an unread one with the same key). Without `issues` all of
+// them move and the old session keeps none (a takeover). With `issues` only
+// those about any of these Issues move, and one also about another Issue
+// stays with the old session too. A session's own message to the old session
+// is not handed back to it.
 export function moveNotices(
 	from,
 	to,
-	{ dir = stateDir(), now = new Date() } = {},
+	{ dir = stateDir(), now = new Date(), issues = null } = {},
 ) {
 	const path = noticePath(dir, from);
 	if (!existsSync(path)) return 0;
+	const about = (item) =>
+		!issues || (item.issues ?? []).some((issue) => issues.includes(issue));
+	const sentBy = (item, session) =>
+		String(item.key).startsWith(`notify|${session}|`);
 	return withLock(dir, `notices-${from}`, () => {
 		const unread = readJson(path, []).filter(current(now));
-		for (const session of to)
-			for (const { key, state, text, expiresAt } of unread)
-				addNotice(session, { key, state, text, expiresAt }, { dir, now });
-		writeAtomic(path, "[]\n");
-		return unread.length;
+		const moving = unread.filter(about);
+		const handed = new Set();
+		for (const session of to) {
+			if (session === from) continue;
+			for (const item of moving) {
+				if (sentBy(item, session)) continue;
+				const { key, state, text, expiresAt } = item;
+				addNotice(
+					session,
+					{ key, state, text, expiresAt, issues: item.issues },
+					{ dir, now },
+				);
+				handed.add(item);
+			}
+		}
+		const kept = issues
+			? unread.filter(
+					(item) =>
+						!about(item) ||
+						item.issues.some((issue) => !issues.includes(issue)) ||
+						to.some((session) => sentBy(item, session)),
+				)
+			: [];
+		writeAtomic(path, `${JSON.stringify(kept, null, 2)}\n`);
+		return handed.size;
 	});
 }
 
@@ -1377,7 +1462,7 @@ export function queueWake(
 	});
 	return outcome === true
 		? { woke: true }
-		: { woke: false, reason: String(outcome) };
+		: { woke: false, failed: true, reason: String(outcome) };
 }
 
 function rolloutStartedSince(id, since) {
@@ -1487,6 +1572,7 @@ export function notifyOwner(
 			state: "notify",
 			text: `[来自会话 ${from}，关于 #${number}] ${text}`,
 			expiresAt: utcNow(new Date(now.getTime() + hours * 3_600_000)),
+			issues: [number],
 		},
 		{ dir, now },
 	);

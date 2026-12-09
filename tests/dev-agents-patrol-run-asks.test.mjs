@@ -50,23 +50,26 @@ test("a person's task registered before wait conditions goes back to its owner o
 		// Rounds at 01:00 and 02:00 UTC one day, then 01:00 the next.
 		const day = new Date();
 		day.setUTCHours(25, 0, 0, 0);
-		for (const hours of [0, 1, 24])
+		const reminders = [];
+		for (const hours of [0, 1, 24]) {
 			await run.round(new Date(day.getTime() + hours * HOUR));
+			reminders.push(...run.read(OWNER));
+		}
 		assert.deepEqual(run.messages, []);
 		assert.deepEqual(
-			run.codex.queued.map((item) => item.session),
-			[OWNER, OWNER],
+			reminders.map((item) => item.key),
+			["unclassified-human-551", "unclassified-human-551"],
 		);
-		for (const { message } of run.codex.queued)
+		for (const { text } of reminders)
 			assert.match(
-				message,
+				text,
 				/^巡检：卡点 human-551 是声明等待条件之前登记的人工事项，巡检不会把它推送给用户。.*`node scripts\/dev-agents\/state\.mjs blocker open human-551 --agent main --issue 551 --who 'user' --action '确认旧批次可以删除' --reason irreversible --recommend '同意' --if-not '这一步一直停着' --workaround '.*' --reversible no`/,
 			);
 		assert.equal(run.blocker("human-551").status, "waiting");
 		// Declared again by running the reminder's command as it is: quotes and
 		// `$(` in a value stay literal.
 		const command = /`(node scripts\/dev-agents\/state\.mjs [^`]*)`/.exec(
-			run.codex.queued[0].message,
+			reminders[0].text,
 		)[1];
 		execFileSync("bash", ["-c", command], {
 			cwd: ROOT,
@@ -138,8 +141,11 @@ test("a person's task reaches the user as request, recommendation, what happens 
 				},
 			}),
 		);
-		for (const hours of [0, 1, 24])
+		const read = [];
+		for (const hours of [0, 1, 24]) {
 			await run.round(new Date(day.getTime() + hours * HOUR));
+			read.push(...run.read(OWNER));
+		}
 		assert.deepEqual(run.messages.map(items), [
 			[
 				'- 需要你：是否保留对模型账户维护方的依赖（#561；需要改 AC 或产品范围的决定）。推荐：不保留，改用本仓库已有的测试账户完成验证。不做会怎样：Agent 新建验证一直停在等待维护方确认。可回退：是；答复期限：2099-12-31T02:00:00Z。key：human-561。答复方式：在任意会话说出答复，由该会话执行 `node scripts/dev-agents/state.mjs answer human-561 "<答复>" --from user`。',
@@ -149,18 +155,16 @@ test("a person's task reaches the user as request, recommendation, what happens 
 			run.messages.some((message) => message.includes("human-562")),
 			false,
 		);
-		const reminders = run.codex.queued.filter(({ message }) =>
-			message.includes("human-562"),
-		);
+		const reminders = read.filter(({ text }) => text.includes("human-562"));
 		assert.equal(reminders.length, 2);
-		for (const { session, message } of reminders) {
-			assert.equal(session, OWNER);
+		for (const { key, text } of reminders) {
+			assert.equal(key, "unclassified-human-562");
 			assert.match(
-				message,
+				text,
 				/^巡检：卡点 human-562 没有按 ADR-0064 写给用户本人（缺少推荐答案（--recommend）；缺少不做会怎样（--if-not）；缺少考虑过的绕过方式，以及为什么 Agent 不能自己绕过（--workaround）；写明推荐的做法是否可回退（--reversible yes\|no））/,
 			);
 			assert.match(
-				message,
+				text,
 				/`node scripts\/dev-agents\/state\.mjs blocker open human-562 --agent main --issue 562 --who user\|<外部方> --action "<一句请求，80 字以内>" .* --recommend "<推荐答案>" --if-not "<不做会怎样>" --workaround "<考虑过的绕过方式，为什么不能自己绕过>" --reversible yes\|no`/,
 			);
 		}
@@ -222,18 +226,23 @@ test("one patrol round tells the user only the person's task and each session on
 			["pr-60"],
 		);
 		assert.match(run.notices(OTHER)[0].text, /与 main 有冲突/);
-		assert.deepEqual(run.notices(OWNER), []);
+		assert.deepEqual(
+			run.notices(OWNER).map((item) => item.key),
+			["resolved-pr-55"],
+		);
+		assert.match(run.notices(OWNER)[0].text, /卡点 pr-55 已解除.*#102/);
 		assert.deepEqual(
 			run.codex.queued.map((item) => item.session),
 			[OWNER],
 		);
-		assert.match(run.codex.queued[0].message, /卡点 pr-55 已解除.*#102/);
+		assert.equal(run.wakes(OWNER).length, 1);
 		assert.equal(run.blocker("pr-55").status, "resolved");
 
 		// The next round has nothing new for anyone.
 		await run.round(new Date(now.getTime() + 60_000));
 		assert.equal(run.messages.length, 1);
 		assert.equal(run.notices(OTHER).length, 1);
+		assert.equal(run.notices(OWNER).length, 1);
 		assert.equal(run.codex.queued.length, 1);
 	} finally {
 		run.close();
@@ -405,18 +414,17 @@ test("a person's task answered from any session is resolved with the answer and 
 	}
 });
 
-// One round's user push items and owner wake-ups, each sorted: blockers are
-// read in directory order.
+// One round's user push items and the owner's new notices (#5316: check
+// times reach the owner as notices, read as its hook reads them), each
+// sorted: blockers are read in directory order.
 async function roundAt(run, now) {
 	await run.round(now);
 	return {
 		user: run.messages.splice(0).flatMap(items).sort(),
-		owner: run.codex.queued
-			.splice(0)
-			.map((item) => {
-				assert.equal(item.session, OWNER);
-				return item.message;
-			})
+		owner: run
+			.read(OWNER)
+			.filter((item) => item.key.startsWith("check-"))
+			.map((item) => item.text)
 			.sort(),
 	};
 }
