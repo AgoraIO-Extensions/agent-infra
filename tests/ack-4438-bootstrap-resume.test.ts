@@ -566,15 +566,7 @@ test("only explicit retraction resolves an acknowledged temporary state", () => 
 		/pending Policy trial/u,
 	);
 	io.request = request;
-	state.live[0] = {
-		...state.live[0],
-		metadata: {
-			...state.live[0].metadata,
-			resourceVersion: String(
-				Number(state.live[0].metadata.resourceVersion) + 1,
-			),
-		},
-	};
+
 	const result = planBootstrapResume(
 		"retract-probe",
 		original,
