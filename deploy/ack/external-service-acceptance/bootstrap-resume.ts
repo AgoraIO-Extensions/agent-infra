@@ -210,7 +210,12 @@ function apiObject<T>(
 	input?: unknown,
 ): T {
 	const result = io.request(args, input);
-	assert.equal(result.status, 0, label);
+	if (result.status !== 0) {
+		const denied = /forbidden|cannot create|authorization/iu.test(result.stderr);
+		throw new Error(
+			`phase=api; object=${label}; result=${denied ? "authorization-denied" : "api-failed"}; exit=${result.status ?? "unknown"}`,
+		);
+	}
 	return decode<T>(result.stdout, label);
 }
 
@@ -410,15 +415,21 @@ function changeMatch(io: InstallationAdmission, live: ObjectRecord, desired: Obj
 	const patchPath = `${patchDirectory}/patch.json`;
 	writeFileSync(patchPath, JSON.stringify(patch), { mode: 0o600 });
 	let written: ObjectRecord;
+	let cleanupError: unknown;
 	try {
 		written = apiObject<ObjectRecord>(io, `Policy match PATCH failed: ${name}`, [
 			"patch", "validatingadmissionpolicy", name, "--type=json",
 			`--patch-file=${patchPath}`, "-o", "json",
 		]);
 	} finally {
-		try { unlinkSync(patchPath); } catch { /* preserve the acknowledged receipt for retraction */ }
-		try { rmdirSync(patchDirectory); } catch { /* cleanup is best effort */ }
+		try {
+			unlinkSync(patchPath);
+			rmdirSync(patchDirectory);
+		} catch (error) {
+			cleanupError = error;
+		}
 	}
+	if (cleanupError && !written) throw new Error(`phase=patch; object=${name}; result=cleanup-failed; exit=unknown`);
 	checkPolicy(written, desired);
 	const after = revision(written);
 	verifyTransition(after, before, desired);
@@ -742,22 +753,24 @@ export function planBootstrapResume(
 
 function safeError(error: unknown) {
 	const message = error instanceof Error ? error.message : "";
-	const object = message.match(/ack-4438-receivers-[a-z]+/u)?.[0] ?? "unknown";
-	const phase = message.includes("dry-run")
+	const object = message.match(/ack-4438-receivers-[a-z]+/u)?.[0] ?? message.match(/object=([^; ]+)/u)?.[1] ?? "unknown";
+	const phaseMatch = message.match(/phase=([^; ]+)/u);
+	const phase = phaseMatch?.[1] ?? (message.includes("dry-run")
 		? "admission"
 		: message.includes("PATCH")
 			? "patch"
 			: message.includes("journal")
 				? "journal"
-				: "probe";
-	const result = message.includes("authorization denied")
+				: "probe");
+	const resultMatch = message.match(/result=([^; ]+)/u);
+	const result = resultMatch?.[1] ?? (message.includes("authorization denied")
 		? "authorization-denied"
 		: message.includes("drift")
 			? "revision-drift"
 			: message.includes("save")
 				? "journal-save-failed"
-				: "operation-failed";
-	const exit = message.match(/exit (\d+|unknown)/u)?.[1] ?? "unknown";
+				: "operation-failed");
+	const exit = message.match(/exit[ =](\d+|unknown)/u)?.[1] ?? "unknown";
 	return `installer operation failed; phase=${phase}; object=${object}; result=${result}; exit=${exit}`;
 }
 

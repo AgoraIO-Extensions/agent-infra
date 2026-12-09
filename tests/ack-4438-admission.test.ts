@@ -558,7 +558,7 @@ test("the observed Deployment Policy fixes both Kubernetes CEL warnings and enfo
 		(item) => item.kind === "ValidatingAdmissionPolicyBinding",
 	);
 	assert.equal(bindings.length, 6);
-	const bindingUids = new Map<string, string>();
+	const bindingReceipts = new Map<string, StoredPolicy>();
 	const lastBinding = bindings.at(-1);
 	assert.ok(lastBinding);
 	assert.equal(lastBinding.metadata.name, policyName("Ingress"));
@@ -566,7 +566,7 @@ test("the observed Deployment Policy fixes both Kubernetes CEL warnings and enfo
 		assert.ok("spec" in binding);
 		assert.deepEqual(binding.spec.validationActions, ["Deny"]);
 		const written = create(binding);
-		bindingUids.set(binding.metadata.name, written.metadata.uid);
+		bindingReceipts.set(binding.metadata.name, written);
 	}
 	const manifests = declaredObjects().objects;
 	const runtimeProbes = Object.keys(resourceTypes).map((kind) => {
@@ -648,10 +648,7 @@ test("the observed Deployment Policy fixes both Kubernetes CEL warnings and enfo
 			assert.ok(manifest);
 			assert.equal(kubectl(privileged, probeArgs, invalid(manifest)).status, 0);
 			const writtenLastBinding = create(lastBinding);
-			bindingUids.set(
-				lastBinding.metadata.name,
-				writtenLastBinding.metadata.uid,
-			);
+			bindingReceipts.set(lastBinding.metadata.name, writtenLastBinding);
 			await awaitProbe(() => {
 				kindDenial(kubectl(privileged, probeArgs, invalid(manifest)), manifest);
 			});
@@ -664,8 +661,8 @@ test("the observed Deployment Policy fixes both Kubernetes CEL warnings and enfo
 			for (const binding of bindings) {
 				const bindingName = (binding as { metadata: { name: string } }).metadata
 					.name;
-				const bindingUid = bindingUids.get(bindingName);
-				assert.ok(bindingUid, bindingName);
+				const bindingReceipt = bindingReceipts.get(bindingName);
+				assert.ok(bindingReceipt, bindingName);
 				const present = kubectl(connection, [
 					"get",
 					"validatingadmissionpolicybinding",
@@ -678,7 +675,7 @@ test("the observed Deployment Policy fixes both Kubernetes CEL warnings and enfo
 					metadata: { uid: string };
 					spec: { validationActions: string[] };
 				}>(present);
-				assert.equal(stored.metadata.uid, bindingUid);
+				assert.equal(stored.metadata.uid, bindingReceipt.metadata.uid);
 				assert.deepEqual(stored.spec.validationActions, ["Deny"]);
 			}
 			const fixtureInstaller = "ack-4438-test-original-installer";
@@ -800,10 +797,14 @@ test("the observed Deployment Policy fixes both Kubernetes CEL warnings and enfo
 								"json",
 							]),
 						);
+					const liveBinding = read("validatingadmissionpolicybinding");
+					const bindingReceipt = bindingReceipts.get(binding.metadata.name);
+					assert.ok(bindingReceipt, binding.metadata.name);
 					return {
 						declaration,
 						live: await observedPolicy(user, read("validatingadmissionpolicy")),
-						binding: read("validatingadmissionpolicybinding"),
+						binding: liveBinding,
+						bindingReceipt,
 					};
 				}),
 			);

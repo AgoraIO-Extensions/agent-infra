@@ -191,7 +191,6 @@ function simulatedInstaller(snapshot: Snapshot) {
 		source: probeJournalSource(desired, callerSha256),
 		trials: [],
 	};
-	let saved: ProbeJournal | undefined;
 	const response = (object: unknown) => ({
 		status: 0,
 		stdout: JSON.stringify(object),
@@ -204,7 +203,7 @@ function simulatedInstaller(snapshot: Snapshot) {
 		patchDirectory: "/tmp",
 		journal,
 		save() {
-			saved = structuredClone(journal);
+			structuredClone(journal);
 		},
 		request(args, input) {
 			if (args[0] === "auth") {
@@ -450,7 +449,10 @@ test("a journal save failure after PATCH still retracts the acknowledged tempora
 	const save = io.save;
 	let failed = false;
 	io.save = () => {
-		if (!failed && io.journal.trials.some((trial) => trial.opened && !trial.closed)) {
+		if (
+			!failed &&
+			io.journal.trials.some((trial) => trial.opened && !trial.closed)
+		) {
 			failed = true;
 			throw new Error("journal save failed");
 		}
@@ -579,10 +581,14 @@ test("explicit retraction rejects a drifted temporary Policy", () => {
 		args[0] === "patch" && writes.length === 1
 			? { status: 1, stdout: "", stderr: "conflict" }
 			: request(args, input);
-	assert.throws(() => planBootstrapResume("probe-and-plan-rbac", original, desired, snapshot, io));
+	assert.throws(() =>
+		planBootstrapResume("probe-and-plan-rbac", original, desired, snapshot, io),
+	);
 	io.request = request;
 	const policy = stored(state, 0);
-	(policy.spec as { matchConditions: { expression: string }[] }).matchConditions[0].expression = "drift";
+	(
+		policy.spec as { matchConditions: { expression: string }[] }
+	).matchConditions[0].expression = "drift";
 	assert.throws(
 		() => planBootstrapResume("retract-probe", original, desired, state, io),
 		/Policy revision drift/u,
