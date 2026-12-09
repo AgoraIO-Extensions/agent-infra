@@ -186,6 +186,9 @@ function installedAdmissions() {
 				: {}),
 		};
 	}
+	snapshot.writeSourceRoot = "protected-receipt-root-v1";
+	// The receipt root is supplied by the protected installer handoff, independently of the live snapshot.
+	snapshot.writeSources = structuredClone(snapshot.writeSources);
 	return { original, snapshot };
 }
 

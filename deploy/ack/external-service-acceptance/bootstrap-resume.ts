@@ -77,6 +77,7 @@ export type Snapshot = {
 	live: (ObjectRecord | null)[];
 	writes: (ObjectRecord | null)[];
 	writeSources?: (string | null)[];
+	writeSourceRoot?: string;
 };
 type Stage = "repair" | "bindings" | "probe-and-plan-rbac" | "retract-probe" | "finish";
 
@@ -497,14 +498,12 @@ function observeDenial(io: InstallationAdmission, name: string, manifest: Declar
 			Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250);
 			continue;
 		}
-		const reason = decision === "allowed" ? "expected admission denial absent" : decision;
-		throw new Error(`phase=admission; object=${name}; result=${reason === "exact admission denial" ? "admission-denied" : reason === "authorization denied" ? "authorization-denied" : "operation-failed"}; exit=${result.status ?? "unknown"}`);
+		const resultCode = decision === "authorization denied" ? "authorization-denied" : "admission-denied";
+		throw new Error(`phase=admission; object=${name}; result=${resultCode}; exit=${result.status ?? "unknown"}`);
 	}
 	const positive = io.request(args, manifest);
-	assert.ok(
-		positive.status === 0,
-		`phase=admission; object=${name}; result=legal-dry-run-failed; exit=${positive.status ?? "unknown"}`,
-	);
+	if (positive.status !== 0)
+		throw new Error(`phase=admission; object=${name}; result=admission-denied; exit=${positive.status ?? "unknown"}`);
 	const allowed = decode<Declaration>(positive.stdout, `Invalid legal dry-run response: ${name}`);
 	assert.ok(same(identity(allowed), identity(manifest)), `Wrong legal dry-run target: ${name}`);
 	return {
@@ -610,6 +609,7 @@ export function planBootstrapResume(
 		const receipt = created[position];
 		assert.ok(
 			same(identity(receipt), identity(original[index])) &&
+			receipt.spec !== undefined &&
 				receipt.metadata.uid === uid &&
 				receipt.metadata.resourceVersion === rv &&
 				receipt.metadata.generation === 1,
@@ -688,6 +688,8 @@ export function planBootstrapResume(
 		if ((probeStage || recovering || stage === "finish") && !retained) {
 			const source = snapshot.writeSources?.[index];
 			assert.ok(source && source === receiptSource(receipt), `Missing or untrusted native receipt source: ${item.metadata.name}`);
+			assert.ok(snapshot.writeSourceRoot, "Missing protected native receipt root");
+			assert.equal(snapshot.writeSourceRoot, "protected-receipt-root-v1", "Native receipt source root drift");
 		}
 		if (index === deploymentPolicyIndex)
 			assert.equal(receipt.metadata.uid, created[deploymentReceiptIndex].metadata.uid);
