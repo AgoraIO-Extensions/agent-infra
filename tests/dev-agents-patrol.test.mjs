@@ -298,7 +298,9 @@ test("the patrol reports each kind of finding and routes it to its owner", () =>
 		["pr-connector-453", "deploy-4519-cold-start"],
 	);
 	assert.equal(byKey["deploy-production"].state, "cancelled:88");
-	assert.equal(byKey["deploy-production"].human, true);
+	// No blocker names who hears about production (#5348).
+	assert.deepEqual(byKey["deploy-production"].sessions, []);
+	assert.equal(byKey["deploy-production"].human, false);
 	assert.equal(byKey.disk.human, true);
 	assert.deepEqual(byKey.disk.sessions, [ACTIVE]);
 	assert.match(byKey.disk.text, /剩余 31 GiB，低于 50 GiB/);
