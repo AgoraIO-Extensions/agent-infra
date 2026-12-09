@@ -21,7 +21,7 @@ gh workflow run deploy-production.yml --ref main -f command=rollback -f revision
 | `verify` | Worker 已加载的容量元组与 profile | 无 |
 | `accept` | 业务验收冒烟 | 由已授权的主验收主体通过正式 Task API 创建并核对业务样本 |
 | `deploy` | 审批检查（迁入本仓库前为 `deploy.sh prod gate`）与 diff | 审批后写入、执行 `verify` 并回读已部署 revision |
-| `rollback` | 校验目标 revision | 批准后 `helm rollback`；部署负责人随后在部署仓库 revert 对应提交 |
+| `rollback` | 校验目标 revision | 批准后 `helm rollback`；仅当被回滚的版本确有部署仓库提交时，部署负责人随后在部署仓库 revert 该提交 |
 
 `version` 留空保留生产当前版本；正式 tag 必须已发布并同步到内部 Registry。
 较新的 failed/pending release 尝试须先由部署 owner 处置。`helm_commit` 为空时取运行时读到的部署仓库 `main`。哪些情况需要批准、批准后的复检和并发规则见
@@ -75,7 +75,7 @@ API、Worker 行数，Summary 显示为 `Image bindings` 一行；使用部署�
 
 | 原因 | 处理 |
 | --- | --- |
-| `DEPLOY_RETAINED_TEMPLATES_INVALID` | 已部署 revision 的模板发布格式不符，或其密钥基准不可读、基准中的记录格式不符，或部署仓库已提交本次 App source 的记录文件。第一种在部署仓库提交该发布的 `releases/templates/<SHA>.json` 并列入 `lane.json`；第二种由部署负责人核查密钥基准；第三种删除部署仓库中的该记录文件 |
+| `DEPLOY_RETAINED_TEMPLATES_INVALID` | 已部署 revision 的模板发布格式不符；或其 `deploymentRelease` 不带密钥基准元数据，不能作为补齐的底稿；或其密钥基准不可读、基准中的记录格式不符；或部署仓库已提交本次 App source 的记录文件。第一种在部署仓库提交该发布的 `releases/templates/<SHA>.json` 并列入 `lane.json`；第二种先完成一次带基准的部署，例如 `rollback` 到带基准的 revision；第三种由部署负责人核查密钥基准；第四种删除部署仓库中的该记录文件 |
 
 ## 退场具名旧预检接收者
 

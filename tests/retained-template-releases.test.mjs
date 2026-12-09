@@ -277,3 +277,17 @@ test("the writer adds missing files, keeps reviewed ones and records the derivat
 		"unchanged",
 	);
 });
+
+test("rollback docs revert a deployment repository commit only when the rolled-back version has one", () => {
+	const condition = "仅当被回滚的版本确有部署仓库提交时";
+	for (const file of [
+		"deploy/ack/PRODUCTION-DEPLOY.md",
+		"docs/architecture/SPEC-ai-native-development-workflow.md",
+	]) {
+		const text = readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
+		const reverts = text.match(/[^\n]*在部署仓库 revert[^\n]*/gu) ?? [];
+		assert.ok(reverts.length > 0, file);
+		for (const line of reverts)
+			assert.ok(line.includes(condition), `${file}: ${line}`);
+	}
+});

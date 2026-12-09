@@ -611,7 +611,9 @@ Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 
   `images.requiredRetainedTemplateBindings` 不变。追加的发布在本次检出中写入与手写文件同格式的
   `releases/templates/<commitSha>.json`，部署仓库已有该文件时照常使用。追加的发布按同一顺序记入本次 App source 的
   `release-config/<SHA>/retained-template-releases.json`，该文件随 Apply 进入密钥基准，下一版本由此沿用。
-  已部署 revision 的密钥基准不可读、记录或待追加的发布格式不符、本次记录路径已存在时以固定原因失败；`verify`、`rollback`、续做与发布各阶段不补齐。
+  已部署 revision 的 `deploymentRelease` 不带密钥基准元数据时不作为补齐的底稿，与密钥基准不可读、记录或待追加的发布格式不符、
+  本次记录路径已存在时一样以固定原因失败；前一种情况须先完成一次带基准的部署，例如 `rollback` 到带基准的 revision。
+  `verify`、`rollback`、续做与发布各阶段不补齐。
   Operations 配置继续使用内容哈希不可变 Secret，
   全新安装先以 `bootstrap.databaseOnly=true` 创建数据库与 bootstrap Secrets，再完整 upgrade 执行
   migration Hooks。部署计划读取该环境在集群中保存的模板验证与容量结果，核对发布来源、目标环境、
@@ -663,7 +665,7 @@ Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 
   批准后、写入前重新做只读检查；出现计划阶段没有、因而未获批准的新情况时拒绝写入：
   1. 本次部署的 App source 含数据库尚未应用的迁移，或数据库已应用的迁移比该 source 新；
   2. `rollback`，且目标只能是 release history 中状态为 deployed 或 superseded 的 revision，
-     完成后在部署仓库 revert 对应提交；
+     完成后仅当被回滚的版本确有部署仓库提交时，才在部署仓库 revert 该提交；
   3. 本次部署会滚动 API 或 Worker，且部署前只读检查到进行中（submitted 或 processing）的会话执行。
      检查只报告数量，不输出 Session 或 Execution 标识；检查失败按需要批准处理。
   4. [§10.3.3](#1033-标准模板发布的管理员准备与前进发布) 的管理员准备或前进发布。

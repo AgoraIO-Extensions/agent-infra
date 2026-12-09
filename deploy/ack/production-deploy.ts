@@ -1098,9 +1098,11 @@ function prepareRetainedTemplates(context: Context, revision: number, live: any,
 		// A legacy release without deploymentRelease keeps the deployment repository's list.
 		if (revision <= 0 || !live.deploymentRelease) return undefined;
 		const deployed = validateDeploymentRelease(live.deploymentRelease);
+		// Without an adopted baseline the carried releases are unknown, so the revision is no base.
+		if (!deployed.secretBaselineSha256) throw new Error("the deployed revision has no adopted secret baseline");
 		// Only a verified baseline without the record carries no releases; an unreadable baseline fails.
-		const record = deployed.secretBaselineSha256 ? readBaselineFile(deployed.secretBaselineSha256,
-			join("release-config", deployed.source.sha, retainedRecordName), baselineKubectl(context)) : undefined;
+		const record = readBaselineFile(deployed.secretBaselineSha256,
+			join("release-config", deployed.source.sha, retainedRecordName), baselineKubectl(context));
 		const derived = deriveRetainedTemplateReleases({ lane: readFileSync(join(root, "environments", "prod", "lane.json")), record,
 			deployed: deployed.manifests["templates-amd64"], selectedSha: release.source.sha });
 		if (!derived) return undefined;
