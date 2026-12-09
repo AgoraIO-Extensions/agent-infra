@@ -207,8 +207,10 @@ test("a person's task or an event wakes its owner at the check time, at most onc
 			[],
 			["human-532"],
 		]);
-		// The person's task itself reached the user once, in the first round.
-		assert.equal(run.messages.length, 1);
+		// The person's task itself reached the user in the first round, and
+		// once more as a reminder a day after it was registered.
+		assert.equal(run.messages.length, 2);
+		assert.match(run.messages[1], /- 仍需要你：在 Chrome 里点一次轮换并接收/);
 	} finally {
 		run.close();
 	}

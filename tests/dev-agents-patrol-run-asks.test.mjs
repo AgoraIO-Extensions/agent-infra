@@ -80,9 +80,10 @@ test("a person's task registered before wait conditions goes back to its owner o
 		assert.equal(existsSync(join(run.dir, "pwned")), false);
 		await run.round(new Date(day.getTime() + 25 * HOUR));
 		await run.round(new Date(day.getTime() + 26 * HOUR));
+		// Registered more than a day ago, it reaches the user as still waiting.
 		assert.deepEqual(run.messages.map(items), [
 			[
-				'- 需要你：确认旧批次可以删除（#551；不可逆操作需要确认）。推荐：同意。不做会怎样：这一步一直停着。可回退：否；没有答复期限。key：human-551。答复方式：在任意会话说出答复，由该会话执行 `node scripts/dev-agents/state.mjs answer human-551 "<答复>" --from user`。',
+				'- 仍需要你：确认旧批次可以删除（#551；不可逆操作需要确认；已等 24 小时以上）。推荐：同意。不做会怎样：这一步一直停着。可回退：否；没有答复期限。key：human-551。答复方式：在任意会话说出答复，由该会话执行 `node scripts/dev-agents/state.mjs answer human-551 "<答复>" --from user`。',
 			],
 		]);
 	} finally {
@@ -114,7 +115,7 @@ test("a person's task reaches the user as request, recommendation, what happens 
 				"已查过现有测试账户，能覆盖 AC；改用它要你同意去掉这个依赖",
 			],
 			...["--reversible", "yes"],
-			...["--deadline", "2026-12-31T10:00:00+08:00"],
+			...["--deadline", "2099-12-31T10:00:00+08:00"],
 		);
 		// Registered before ADR-0064: who, what and why with a wait, but no
 		// recommendation, consequence, workaround or reversibility.
@@ -147,7 +148,7 @@ test("a person's task reaches the user as request, recommendation, what happens 
 		}
 		assert.deepEqual(run.messages.map(items), [
 			[
-				'- 需要你：是否保留对模型账户维护方的依赖（#561；需要改 AC 或产品范围的决定）。推荐：不保留，改用本仓库已有的测试账户完成验证。不做会怎样：Agent 新建验证一直停在等待维护方确认。可回退：是；答复期限：2026-12-31T02:00:00Z。key：human-561。答复方式：在任意会话说出答复，由该会话执行 `node scripts/dev-agents/state.mjs answer human-561 "<答复>" --from user`。',
+				'- 需要你：是否保留对模型账户维护方的依赖（#561；需要改 AC 或产品范围的决定）。推荐：不保留，改用本仓库已有的测试账户完成验证。不做会怎样：Agent 新建验证一直停在等待维护方确认。可回退：是；答复期限：2099-12-31T02:00:00Z。key：human-561。答复方式：在任意会话说出答复，由该会话执行 `node scripts/dev-agents/state.mjs answer human-561 "<答复>" --from user`。',
 			],
 		]);
 		assert.equal(
@@ -168,7 +169,7 @@ test("a person's task reaches the user as request, recommendation, what happens 
 			);
 		}
 		assert.equal(run.blocker("human-562").status, "waiting");
-		assert.equal(run.blocker("human-561").ask.deadline, "2026-12-31T02:00:00Z");
+		assert.equal(run.blocker("human-561").ask.deadline, "2099-12-31T02:00:00Z");
 	} finally {
 		run.close();
 	}
@@ -408,6 +409,168 @@ test("a person's task answered from any session is resolved with the answer and 
 			/key：human-593。答复方式：在任意会话说出答复，由该会话执行 `node scripts\/dev-agents\/state\.mjs answer human-593 "<答复>" --from user`。/,
 		);
 		assert.doesNotMatch(run.messages[0], /human-59[12]/);
+	} finally {
+		run.close();
+	}
+});
+
+// One round's user push items and the owner's new notices (#5316: check
+// times reach the owner as notices, read as its hook reads them), each
+// sorted: blockers are read in directory order.
+async function roundAt(run, now) {
+	await run.round(now);
+	return {
+		user: run.messages.splice(0).flatMap(items).sort(),
+		owner: run
+			.read(OWNER)
+			.filter((item) => item.key.startsWith("check-"))
+			.map((item) => item.text)
+			.sort(),
+	};
+}
+
+// #5320 AC-1: the user's own task that can be undone is taken as recommended
+// at its answer deadline, not before: its owner is told to go on, and the
+// user that it was done and can be vetoed.
+test("a task that can be undone is taken as recommended at its answer deadline: the owner is told to go on and the user that it can be vetoed", async () => {
+	const run = harness({
+		sessions: { [OWNER]: { mtimeMs: Date.now() - HOUR } },
+	});
+	try {
+		const start = new Date();
+		const at = (hours) => new Date(start.getTime() + hours * HOUR);
+		run.state("own", "571", "--session", OWNER);
+		run.state("own", "572", "--session", OWNER);
+		const register = (issue, ...extra) =>
+			run.state(
+				...["blocker", "open", `human-${issue}`, "--agent", "main"],
+				...["--issue", String(issue), "--who", "user"],
+				...["--action", "是否同意这次跳过性能基线的例外", "--reason", "scope"],
+				...["--recommend", "同意这次例外，下个版本补基线"],
+				...["--if-not", "合入一直停着"],
+				...["--workaround", "已查过现有基线，补测要一天，不能替你放行"],
+				...["--reversible", "yes", ...extra],
+			);
+		// The default deadline, a day after registration, and one later than
+		// the check time.
+		register(571);
+		register(572, "--deadline", at(48).toISOString());
+		const deadline = (key) => run.blocker(key).ask.deadline;
+		const asked = (issue) =>
+			`- 需要你：是否同意这次跳过性能基线的例外（#${issue}；需要改 AC 或产品范围的决定）。推荐：同意这次例外，下个版本补基线。不做会怎样：合入一直停着。可回退：是；答复期限：${deadline(`human-${issue}`)}。key：human-${issue}。答复方式：在任意会话说出答复，由该会话执行 \`node scripts/dev-agents/state.mjs answer human-${issue} "<答复>" --from user\`。`;
+		const taken = (issue) =>
+			`- 已按推荐执行，回复可否决：是否同意这次跳过性能基线的例外（#${issue}；答复期限 ${deadline(`human-${issue}`)} 已过）。推荐：同意这次例外，下个版本补基线；负责会话按它继续，并写进 Issue 的「已定 / 不做」一节。key：human-${issue}。否决方式：在任意会话说出否决，由该会话执行 \`node scripts/dev-agents/state.mjs notify ${issue} "用户否决 human-${issue} 的默认执行：<否决内容>" --from <该会话 ID>\`，负责会话按否决回退。`;
+		const goOn = (issue) =>
+			`巡检：人工事项 human-${issue}（是否同意这次跳过性能基线的例外）已到答复期限，按推荐执行：同意这次例外，下个版本补基线（答复期限 ${deadline(`human-${issue}`)}）。本会话负责的 #${issue} 在等它；巡检同时告诉用户已按推荐执行、回复可否决。执行后用 \`node scripts/dev-agents/state.mjs answer human-${issue} '按推荐默认执行：同意这次例外，下个版本补基线' --from ${OWNER}\` 记下，并当轮写进 #${issue} 正文的「已定 / 不做」一节，标明用户可以否决。`;
+
+		assert.deepEqual(await roundAt(run, at(0)), {
+			user: [asked(571), asked(572)],
+			owner: [],
+		});
+		// Not due yet: nothing is taken and nobody is told.
+		assert.deepEqual(await roundAt(run, at(23)), { user: [], owner: [] });
+		// human-571 is due; human-572 only reached its check time.
+		const due = await roundAt(run, at(25));
+		assert.deepEqual(due.user, [taken(571)]);
+		assert.equal(due.owner.length, 2);
+		assert.equal(due.owner[0], goOn(571));
+		assert.match(due.owner[1], /^巡检：卡点 human-572 到了复查时间/);
+		assert.doesNotMatch(due.owner[1], /按推荐执行/);
+		// The owner goes on and records it with the wake-up's command as it is.
+		const command =
+			/`(node scripts\/dev-agents\/state\.mjs answer [^`]*)`/.exec(
+				due.owner[0],
+			)[1];
+		execFileSync("bash", ["-c", command], {
+			cwd: ROOT,
+			env: { ...run.env, CODEX_THREAD_ID: OWNER },
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		const record = run.blocker("human-571");
+		assert.equal(record.status, "resolved");
+		assert.deepEqual(record.answer, {
+			text: "按推荐默认执行：同意这次例外，下个版本补基线",
+			from: OWNER,
+			at: record.updatedAt,
+		});
+		assert.deepEqual(await roundAt(run, at(47)), { user: [], owner: [] });
+		assert.deepEqual(await roundAt(run, at(49)), {
+			user: [taken(572)],
+			owner: [goOn(572)],
+		});
+	} finally {
+		run.close();
+	}
+});
+
+// #5320 AC-2: an irreversible operation or an identity action has no answer
+// deadline; when due, its owner and the user are only reminded and nothing is
+// taken as recommended. An external party's task keeps its 72-hour reminders.
+test("an irreversible or identity task is only reminded when due, never taken as recommended, and an external party's keeps its interval", async () => {
+	const run = harness({
+		sessions: { [OWNER]: { mtimeMs: Date.now() - HOUR } },
+	});
+	try {
+		const start = new Date();
+		const at = (hours) => new Date(start.getTime() + hours * HOUR);
+		for (const issue of ["581", "582", "583"])
+			run.state("own", issue, "--session", OWNER);
+		run.state(
+			...["blocker", "open", "human-581", "--agent", "main", "--issue", "581"],
+			...["--who", "user", "--action", "确认删除旧批次的数据卷"],
+			...["--reason", "irreversible", ...ASK_ARGS],
+		);
+		run.state(
+			...["blocker", "open", "human-582", "--agent", "main", "--issue", "582"],
+			...["--who", "user", "--action", "在 Chrome 里点一次轮换并接收"],
+			...["--reason", "identity", ...ASK_ARGS],
+		);
+		// Its recommended step can be undone, so it got a default deadline.
+		run.state(
+			...["blocker", "open", "human-583", "--agent", "main", "--issue", "583"],
+			...["--who", "外部网关运行方", "--action", "回复两段请求的上游耗时"],
+			...["--reason", "external", ...ASK_ARGS.slice(0, -1), "yes"],
+		);
+		const pushed = (issue, lead, why, action) =>
+			`- ${lead}：${action}（#${issue}；${why}）。推荐：同意。不做会怎样：这一步一直停着。可回退：否；没有答复期限。key：human-${issue}。答复方式：在任意会话说出答复，由该会话执行 \`node scripts/dev-agents/state.mjs answer human-${issue} "<答复>" --from user\`。`;
+		const rounds = [];
+		for (const hours of [0, 23, 25, 26])
+			rounds.push(await roundAt(run, at(hours)));
+		assert.equal(rounds[0].user.length, 3);
+		assert.deepEqual(rounds[0].owner, []);
+		assert.deepEqual(rounds[1], { user: [], owner: [] });
+		// A day after registration: the user is reminded of their own tasks,
+		// the owner gets the check-time reminder of each, the external party's
+		// task is not pushed again.
+		assert.deepEqual(
+			rounds[2].user,
+			[
+				pushed(
+					581,
+					"仍需要你",
+					"不可逆操作需要确认；已等 24 小时以上",
+					"确认删除旧批次的数据卷",
+				),
+				pushed(
+					582,
+					"仍需要你",
+					"只有用户本人能做的身份动作；已等 24 小时以上",
+					"在 Chrome 里点一次轮换并接收",
+				),
+			].sort(),
+		);
+		assert.deepEqual(
+			rounds[2].owner.map(
+				(message) => /^巡检：卡点 (human-\d+) 到了复查时间/.exec(message)?.[1],
+			),
+			["human-581", "human-582", "human-583"],
+		);
+		assert.deepEqual(rounds[3], { user: [], owner: [] });
+		for (const { user, owner } of rounds)
+			for (const text of [...user, ...owner])
+				assert.doesNotMatch(text, /按推荐执行/);
+		assert.equal(run.blocker("human-581").status, "waiting");
+		assert.equal(run.blocker("human-582").status, "waiting");
 	} finally {
 		run.close();
 	}

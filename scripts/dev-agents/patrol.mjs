@@ -42,6 +42,7 @@ import {
 } from "./pr-blockers.mjs";
 import {
 	ASK_ACTION_MAX,
+	ASK_DEADLINE_HOURS,
 	ASK_REASONS,
 	addNotice,
 	applyOwners,
@@ -369,9 +370,21 @@ function waiterSessions(record, context) {
 
 export const EXTERNAL_REMINDER_HOURS = 72;
 
+// deadlinePassed() is whether the user's own task that can be undone is past
+// its answer deadline: its owner then goes on with the recommended answer and
+// the user can veto it afterwards (ADR-0064). An external party's task keeps
+// its reminders instead.
+const deadlinePassed = (ask, now) =>
+	ask.who === "user" &&
+	ask.reversible &&
+	now.getTime() >= Date.parse(ask.deadline ?? "");
+
 // askFinding() tells the user about one person's task. The user's own task is
-// sent once; an external party's is sent when it appears and again after every
-// 72 hours without an update, so the user can chase it.
+// sent once, and again once when it is due: past its answer deadline it says
+// it was taken as recommended and can be vetoed; without a deadline it
+// reminds the user a day after it was registered. An external party's is
+// sent when it appears and again after every 72 hours without an update, so
+// the user can chase it.
 function askFinding(record, ask, now, delivered = {}) {
 	const list = issueList(record.waiting ?? []);
 	const since = record.updatedAt ?? record.claimedAt;
@@ -386,20 +399,37 @@ function askFinding(record, ask, now, delivered = {}) {
 	const reminders = first
 		? Math.floor(Math.max(0, hoursSince(first, now)) / EXTERNAL_REMINDER_HOURS)
 		: 0;
+	if (deadlinePassed(ask, now)) {
+		const issue = (record.waiting ?? [])[0] ?? "<n>";
+		return {
+			key: `ask-${record.key}`,
+			state: "user:due",
+			text: `已按推荐执行，回复可否决：${ask.action}（${list}；答复期限 ${ask.deadline} 已过）。推荐：${clause(ask.recommend)}；负责会话按它继续，并写进 Issue 的「已定 / 不做」一节。key：${record.key}。否决方式：在任意会话说出否决，由该会话执行 \`node scripts/dev-agents/state.mjs notify ${issue} "用户否决 ${record.key} 的默认执行：<否决内容>" --from <该会话 ID>\`，负责会话按否决回退。`,
+			sessions: [],
+			human: true,
+		};
+	}
+	// Re-registering keeps claimedAt, so the reminder is sent once.
+	const remind =
+		own &&
+		!ask.deadline &&
+		hoursSince(record.claimedAt ?? since, now) >= ASK_DEADLINE_HOURS;
 	// The request with its Issues and why only a person can act, then the
 	// recommended answer and what happens if it is not done, then the key the
 	// task is registered under and how to answer it from any session
 	// (ADR-0064).
 	const context = own
-		? ASK_REASONS[ask.reason]
+		? remind
+			? `${ASK_REASONS[ask.reason]}；已等 ${ASK_DEADLINE_HOURS} 小时以上`
+			: ASK_REASONS[ask.reason]
 		: reminders === 0
 			? "新登记"
 			: `已等 ${hours} 小时没有更新，可以去催一下`;
 	const deadline = ask.deadline ? `答复期限：${ask.deadline}` : "没有答复期限";
 	return {
 		key: `ask-${record.key}`,
-		state: own ? "user" : `external:${reminders}`,
-		text: `${own ? "需要你" : `需要外部方 ${ask.who}`}：${ask.action}（${list}；${context}）。推荐：${clause(ask.recommend)}。不做会怎样：${clause(ask.ifNot)}。可回退：${ask.reversible ? "是" : "否"}；${deadline}。key：${record.key}。答复方式：在任意会话说出答复，由该会话执行 \`node scripts/dev-agents/state.mjs answer ${record.key} "<答复>" --from user\`。`,
+		state: own ? (remind ? "user:remind" : "user") : `external:${reminders}`,
+		text: `${own ? (remind ? "仍需要你" : "需要你") : `需要外部方 ${ask.who}`}：${ask.action}（${list}；${context}）。推荐：${clause(ask.recommend)}。不做会怎样：${clause(ask.ifNot)}。可回退：${ask.reversible ? "是" : "否"}；${deadline}。key：${record.key}。答复方式：在任意会话说出答复，由该会话执行 \`node scripts/dev-agents/state.mjs answer ${record.key} "<答复>" --from user\`。`,
 		sessions: [],
 		human: true,
 		...(own || first ? {} : { firstDelivery: true }),
@@ -500,7 +530,9 @@ export const CHECK_REPEAT_HOURS = 24;
 // the same check time and Issue, whoever owns the Issue by then (a handover
 // does not wake the new owner again). Its records are kept under `check:`,
 // which no blocker key can start with, so a resolution wake-up of a blocker
-// named `check-<key>` cannot pass for one.
+// named `check-<key>` cannot pass for one. The user's own task that can be
+// undone is due at its answer deadline instead, and its owner is told to go
+// on with the recommended answer (ADR-0064).
 export function checkWakeups(
 	records,
 	{ owners, sessionStatus, woken = {}, now },
@@ -512,10 +544,12 @@ export function checkWakeups(
 		const kind = record.wait?.kind;
 		const ask = kind === "person" ? validAsk(record.ask) : null;
 		if (!TIMED_WAITS.has(kind) || (kind === "person" && !ask)) continue;
-		const checkAt =
-			Date.parse(record.checkAt ?? "") ||
-			Date.parse(record.updatedAt ?? record.claimedAt ?? "") +
-				CHECK_HOURS * 3_600_000;
+		const passed = ask !== null && deadlinePassed(ask, now);
+		const checkAt = passed
+			? Date.parse(ask.deadline)
+			: Date.parse(record.checkAt ?? "") ||
+				Date.parse(record.updatedAt ?? record.claimedAt ?? "") +
+					CHECK_HOURS * 3_600_000;
 		if (!(now.getTime() >= checkAt)) continue;
 		const what =
 			kind === "person"
@@ -546,7 +580,9 @@ export function checkWakeups(
 				session,
 				key: record.key,
 				issues: waiting,
-				text: `巡检：卡点 ${record.key} 到了复查时间（${what}）。本会话负责的 ${issueList(waiting)} 在等它。核对后：已满足就 \`state.mjs blocker update ${record.key} resolved --conclusion "<结果>"\`；仍在等就按原方式重新登记，并用 \`--check-at <ISO 时间>\` 写下次复查时间。`,
+				text: passed
+					? deadlineText(record, ask, session, waiting)
+					: `巡检：卡点 ${record.key} 到了复查时间（${what}）。本会话负责的 ${issueList(waiting)} 在等它。核对后：已满足就 \`state.mjs blocker update ${record.key} resolved --conclusion "<结果>"\`；仍在等就按原方式重新登记，并用 \`--check-at <ISO 时间>\` 写下次复查时间。`,
 			});
 		}
 	}
@@ -604,6 +640,14 @@ export function wakeNotices(blockers, unclassified, options) {
 			(item) => `${item.session}|${item.notice}`,
 		),
 	};
+}
+
+// The owner's wake-up at a task's answer deadline: go on with the recommended
+// answer, record it with `answer` and write it into the Issues it owns, where
+// the user can veto it (ADR-0064).
+function deadlineText(record, ask, session, owned) {
+	const issues = issueList(owned);
+	return `巡检：人工事项 ${record.key}（${ask.action}）已到答复期限，按推荐执行：${clause(ask.recommend)}（答复期限 ${ask.deadline}）。本会话负责的 ${issues} 在等它；巡检同时告诉用户已按推荐执行、回复可否决。执行后用 \`node scripts/dev-agents/state.mjs answer ${record.key} ${shellWord(`按推荐默认执行：${ask.recommend}`)} --from ${session}\` 记下，并当轮写进 ${issues} 正文的「已定 / 不做」一节，标明用户可以否决。`;
 }
 
 function deployProblems(result) {
