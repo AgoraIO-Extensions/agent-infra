@@ -98,3 +98,54 @@ test("the run log returns the last listed step error codes", () => {
 		undefined,
 	);
 });
+
+test("#5475 the exact template-preflight prefix opens a code; other word prefixes still do not", () => {
+	assert.deepEqual(
+		stepErrorCodes(
+			[
+				"template-preflight: RETAINED_CAPACITY_INCOMPLETE: 1 of 2 retained digests have no profile; see .secrets/prod/evidence/retained-capacity/",
+				"codex 6dc73b3d1497 attempt 1: failed (EXECUTOR_LAYOUT_DRIFT) in 217s",
+			].join("\n"),
+		),
+		["RETAINED_CAPACITY_INCOMPLETE"],
+	);
+	const helm = [
+		"codex 6dc73b3d1497 session=acs attempt 1: failed (EXECUTOR_LAYOUT_DRIFT_TOLERATIONS) in 217s",
+		"template-preflight: EXECUTOR_LAYOUT_DRIFT_TOLERATIONS: codex 6dc73b3d1497 session=acs",
+		"template-preflight: TEMPLATE_VALIDATION_REJECTED: codex VALIDATION_EXPIRED_OR_CLOCK_INVALID",
+		"template-preflight: TEMPLATE_VALIDATION_REJECTED: upstream template validation rejected the receipts; see /private/run/evidence/template-validation.json",
+		"template-preflight: RETAINED_CAPACITY_INCOMPLETE: 1 of 2 retained digests have no profile; see .secrets/prod/evidence/retained-capacity/",
+	].join("\n");
+	const text = stepErrorCodesText(stepErrorCodes(helm));
+	assert.equal(
+		text,
+		"error codes: EXECUTOR_LAYOUT_DRIFT_TOLERATIONS, TEMPLATE_VALIDATION_REJECTED, RETAINED_CAPACITY_INCOMPLETE",
+	);
+	for (const fragment of [
+		"6dc73b3d1497",
+		"session=",
+		"VALIDATION_EXPIRED",
+		"/private/",
+	])
+		assert.ok(!text.includes(fragment), fragment);
+	assert.deepEqual(
+		stepErrorCodes(
+			"template-preflight: Error: RETAINED_BINDING_INVALID\n    at file:///private/x.mjs:1:1",
+		),
+		["RETAINED_BINDING_INVALID"],
+	);
+	assert.deepEqual(
+		stepErrorCodes(
+			[
+				"token: SECRET_VALUE_9",
+				"preflight: SECRET_VALUE_9",
+				"template: SECRET_VALUE_9",
+				"x-template-preflight: SECRET_VALUE_9",
+				"template-preflights: SECRET_VALUE_9",
+				"template-preflight:SECRET_VALUE_9",
+				"  template-preflight: SECRET_VALUE_9",
+			].join("\n"),
+		),
+		[],
+	);
+});
