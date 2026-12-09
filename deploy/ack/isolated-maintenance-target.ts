@@ -1,6 +1,7 @@
 export const isolatedMaintenanceNamespace = "ack-community-m1-4405";
 
 export class MaintenanceError extends Error {}
+const sourceCommitPattern = /^[a-f0-9]{40}$/u;
 
 export type Target = { namespace: string; namespaceUid: string; clusterUid: string; installationId: string };
 
@@ -11,7 +12,7 @@ type Namespace = {
 export function assertTarget(target: Target, sourceCommit: string, cluster: Namespace, installed: Namespace) {
 	const namespace = isolatedMaintenanceNamespace;
 	const labels = installed.metadata?.labels;
-	if (!(target.namespace === namespace && installed.metadata?.name === namespace &&
+	if (!(sourceCommitPattern.test(sourceCommit) && target.namespace === namespace && installed.metadata?.name === namespace &&
 		typeof target.namespaceUid === "string" && target.namespaceUid !== "" && target.namespaceUid === installed.metadata.uid &&
 		typeof target.clusterUid === "string" && target.clusterUid !== "" && target.clusterUid === cluster.metadata?.uid &&
 		typeof target.installationId === "string" && target.installationId !== "" &&

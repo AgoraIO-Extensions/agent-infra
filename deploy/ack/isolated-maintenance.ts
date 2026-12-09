@@ -647,16 +647,20 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 					helm: async (dryRun, values, expectedHash) => {
 						if (dryRun && selected === "plan-codex-recovery") {
 							const rendered = renderRecoveryPreparation(kube, values, run);
-							const configurationSecrets = parseAllDocuments(rendered).map(document => document.toJSON()).filter(Boolean)
-								.filter((object: RecordValue) => object.kind === "Secret" && object.metadata?.namespace === namespace &&
-									typeof object.data?.["configuration.mjs"] === "string" && typeof object.data?.[validationKey] === "string")
-								.map((object: RecordValue) => object.metadata.name);
-							requireValue(configurationSecrets.length === 2 && new Set(configurationSecrets).size === 2, "ADOPTION_PREPARATION_DRIFT");
+							const renderedObjects = parseAllDocuments(rendered).map(document => document.toJSON()).filter(Boolean) as RecordValue[];
+							const configurationSecrets = Object.fromEntries(([
+								["api", "agent-infra-api"], ["worker", "agent-infra-worker"],
+							] as const).map(([component, name]) => {
+								const deployment = renderedObjects.find(object => object.kind === "Deployment" && object.metadata?.name === name);
+								requireValue(deployment, "ADOPTION_PREPARATION_DRIFT");
+								return [component, configurationMount(deployment.spec.template.spec, component).name];
+							}));
+							requireValue(new Set(Object.values(configurationSecrets)).size === 2, "ADOPTION_PREPARATION_DRIFT");
 							const { planOriginalRecoveryUpgrade } = await import("./isolated-recovery-helm-plan.ts");
 							return planOriginalRecoveryUpgrade({
 								directory, helm: "helm", chart: join(root, "deploy/ack/chart"), release, namespace, values,
 								history: previous.secret,
-								configurationSecrets: { api: configurationSecrets[0]!, worker: configurationSecrets[1]! },
+								configurationSecrets,
 								target: { server: new URL(inClusterKubernetesServer), ca: readFileSync(ca), token: await kubernetesOidcToken(env.KUBERNETES_OIDC_AUDIENCE!) },
 							});
 						}
