@@ -1028,3 +1028,55 @@ test("an owner whose working directory is gone is told once per directory where 
 		run.close();
 	}
 });
+
+// #5467 AC-2: the Daily summary lists the workdir- findings of
+// patrol/last.json, so every round writes the finding while the directory is
+// gone, though the session is told only once; it is gone once the directory
+// exists again.
+test("patrol/last.json keeps a gone working directory finding every round until the directory exists", async () => {
+	const start = Date.now();
+	const run = harness({ sessions: { [OWNER]: { mtimeMs: start - HOUR } } });
+	const gone = join(run.dir, "worktree");
+	run.codex.turnCwd = (path) => (path === `${OWNER}.jsonl` ? gone : null);
+	const workdir = () =>
+		JSON.parse(
+			readFileSync(join(run.dir, "patrol", "last.json"), "utf8"),
+		).findings.filter((item) => item.key.startsWith("workdir-"));
+	const told = () =>
+		takeNotices(OWNER, { dir: run.dir }).filter((item) =>
+			item.key.startsWith("workdir-"),
+		).length;
+	try {
+		run.state("own", "571", "--session", OWNER);
+		run.state("own", "572", "--session", OWNER);
+		let notices = 0;
+		for (const minutes of [0, 15]) {
+			await run.round(new Date(start + minutes * 60_000));
+			notices += told();
+			const findings = workdir();
+			assert.deepEqual(
+				findings.map(({ key, state, sessions, human }) => ({
+					key,
+					state,
+					sessions,
+					human,
+				})),
+				[
+					{
+						key: `workdir-${OWNER}`,
+						state: gone,
+						sessions: [OWNER],
+						human: false,
+					},
+				],
+			);
+			assert.match(findings[0].text, /本会话负责 #571、#572/);
+		}
+		assert.equal(notices, 1);
+		mkdirSync(gone);
+		await run.round(new Date(start + 30 * 60_000));
+		assert.deepEqual(workdir(), []);
+	} finally {
+		run.close();
+	}
+});

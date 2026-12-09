@@ -134,9 +134,12 @@ export function harness(world = {}) {
 				checkout: "/checkout",
 				diskPath: dir,
 				targets: world.targets ?? [],
+				// world.notify can fail a delivery: it answers before the message
+				// is kept.
 				notify: (message) => {
-					messages.push(message);
-					return true;
+					const outcome = world.notify ? world.notify(message) : true;
+					if (outcome === true) messages.push(message);
+					return outcome;
 				},
 				wake: true,
 				now,
