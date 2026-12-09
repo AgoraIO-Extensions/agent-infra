@@ -42,6 +42,25 @@ gh workflow run deploy-production.yml --ref main -f command=rollback -f revision
 它绑定当前已部署的版本与 Helm revision，复用该环境主验收主体仍有效的 OIDC 登录证据。
 回执显示已验证的实际主体数、通过的模板数及四模板业务结论。
 
+## 新版本的镜像绑定
+
+部署仓库已提交 `agent-infra/.secrets/prod/release-config/<App source SHA>/image-bindings.json` 时，执行器照常使用该文件。
+文件不存在时，`diff` 与 `deploy` 在渲染前于本次检出中生成，新 tag 不再需要为镜像绑定提交部署仓库 PR；
+保留的模板版本与发布 ID 仍经部署仓库提交。生成规则见
+[工作流 Spec §10.3](../../docs/architecture/SPEC-ai-native-development-workflow.md#103-生产部署执行器)「部署输入」。
+
+生成时，回执的 `imageBindings` 记录底稿 revision（`baseRevision`）及其 App source（`baseSourceSha`）、生成文件的 SHA-256 与
+API、Worker 行数，Summary 显示为 `Image bindings` 一行；使用部署仓库文件时不记录。Apply 在自己的检出中重新生成，
+内容与计划不同则以 `DEPLOY_RELEASE_MOVED` 停止。Apply 把该文件同步进密钥基准，`secretBaseline.updated` 列出其路径与摘要；
+`verify` 和下一次生成从基准读回该文件，专用 Secret 为可回滚的 revision 保留其基准。
+
+| 原因 | 处理 |
+| --- | --- |
+| `DEPLOY_IMAGE_BINDINGS_BASE_UNAVAILABLE` | 已部署 revision 没有采用含其绑定文件的密钥基准，或专用 Secret 已不含该基准；在部署仓库提交该 tag 的绑定文件 |
+| `DEPLOY_IMAGE_BINDINGS_BASE_INVALID` | 底稿不是可用的绑定文件，例如六个 `digests` 或任一行 `imageDigest` 不是 `sha256:<64 位十六进制>`；在部署仓库提交该 tag 的绑定文件 |
+| `DEPLOY_VERSION_UNPUBLISHED` | 发布回执缺少镜像；重新发布该 tag |
+| `DEPLOY_STEP_FAILED`，内部 Registry 核对列出 `missing <镜像>@<digest>` | 先将该 digest 同步到内部 Registry |
+
 ## 退场具名旧预检接收者
 
 发布负责人在私有 Helm 仓库当前 main 的 `agent-infra/environments/prod/legacy-preflight-retirement.json`
@@ -172,6 +191,7 @@ Summary 和 Artifact `deploy-plan-receipt-*`、`deploy-apply-receipt-*` 记录�
 Registry 主机）、digest 与状态；任一 digest 缺失时该步骤失败，不写集群。`deploy` 与 `status` 记录本 lane
 ImageCache 按状态的计数；部署不等待缓存 Ready。
 Apply 回执的 `secretBaseline.updated` 与 `removed` 记录相对 `.secrets/prod/` 的路径和 SHA-256。
+执行器生成镜像绑定时，回执另有 `imageBindings`，见[新版本的镜像绑定](#新版本的镜像绑定)。
 首次同步记录所有基准文件，后续仅列变化。写入响应丢失时，执行器一次读回核对本次更新。
 回读确认后保留变化摘要。若仍无法确认，回执标记 `writeOutcome: unknown`，路径与摘要表示尝试写入的变更。
 采用基准的 Helm revision 记录整套文件的 SHA-256。单独运行 `verify` 时，执行器从专用 Secret
