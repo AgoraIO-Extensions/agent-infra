@@ -399,7 +399,9 @@ test("a stale snapshot, foreign journal or unexpected live RBAC prevent the firs
 				snapshot,
 				io,
 			),
-		/Policy revision drift/u,
+		(error) =>
+			(error as Error & { failure?: { result?: string } }).failure?.result ===
+			"revision-drift",
 	);
 	storedPolicy.metadata.resourceVersion = initialVersion;
 	io.journal.source = "foreign";

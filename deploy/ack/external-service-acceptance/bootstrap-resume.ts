@@ -126,15 +126,14 @@ function withoutChangedExpressions(object: ObjectRecord) {
 
 function verifyObserved(object: ObjectRecord) {
 	const check = object.status?.typeChecking;
-	assert.ok(
+	const valid =
 		object.status?.observedGeneration === object.metadata.generation &&
 			check &&
 			typeof check === "object" &&
 			!Array.isArray(check) &&
 			(check.expressionWarnings === undefined ||
-				(Array.isArray(check.expressionWarnings) && check.expressionWarnings.length === 0)),
-		`Current generation is not verified: ${object.metadata.name}`,
-	);
+				(Array.isArray(check.expressionWarnings) && check.expressionWarnings.length === 0));
+	if (!valid) throw controlledFailure({ phase: "wait", object: object.metadata.name, result: "generation-unverified", exit: "unknown" });
 }
 
 function verifyLive(
@@ -143,11 +142,9 @@ function verifyLive(
 	receipt: ObjectRecord,
 	generation?: number,
 ): asserts object is ObjectRecord {
-	assert.ok(
-		object && same(identity(receipt), identity(desired)),
-		`Missing object or receipt: ${desired.metadata.name}`,
-	);
-	assert.ok(
+	if (!(object && same(identity(receipt), identity(desired))))
+		throw controlledFailure({ phase: "api", object: desired.metadata.name, result: "missing-object-or-receipt", exit: "unknown" });
+	const valid =
 		same(definition(object), definition(desired)) &&
 			!object.metadata.deletionTimestamp &&
 			namespaceUidPattern.test(receipt.metadata.uid ?? "") &&
@@ -156,21 +153,19 @@ function verifyLive(
 			positiveInteger.test(object.metadata.resourceVersion ?? "") &&
 			BigInt(object.metadata.resourceVersion!) >= BigInt(receipt.metadata.resourceVersion!) &&
 			object.metadata.generation === generation &&
-			receipt.metadata.generation === generation,
-		`Object drift: ${desired.kind}/${desired.metadata.name}`,
-	);
+			receipt.metadata.generation === generation;
+	if (!valid) throw controlledFailure({ phase: "api", object: desired.metadata.name, result: "object-drift", exit: "unknown" });
 }
 
 function verifyNamespace(ns: ObjectRecord, expectedUid: string) {
-	assert.ok(
+	const valid =
 		same(identity(ns), ["v1", "Namespace", namespace, null]) &&
 			ns.metadata.uid === expectedUid &&
 			ns.metadata.labels?.[namespaceBindingLabel] === expectedUid &&
 			positiveInteger.test(ns.metadata.resourceVersion ?? "") &&
 			ns.status?.phase === "Active" &&
-			!ns.metadata.deletionTimestamp,
-		"Original namespace UID or binding drifted",
-	);
+			!ns.metadata.deletionTimestamp;
+	if (!valid) throw controlledFailure({ phase: "api", object: namespace, result: "namespace-drift", exit: "unknown" });
 }
 
 type Revision = { uid: string; resourceVersion: string; generation: number; sha256: string };
@@ -237,13 +232,12 @@ function originalCaller(io: InstallationAdmission) {
 		["auth", "whoami", "-o", "json"],
 	);
 	const caller = record.status?.userInfo?.username;
-	assert.ok(
+	const valid =
 		typeof caller === "string" &&
 			caller &&
 			caller !== io.writer &&
-			sha256(caller) === io.callerSha256,
-		"Original installer fingerprint does not match",
-	);
+			sha256(caller) === io.callerSha256;
+	if (!valid) throw controlledFailure({ phase: "api", object: "installer", result: "identity-mismatch", exit: "unknown" });
 	verifyNamespace(
 		apiObject(io, "Original namespace could not be read", [
 			"get",
@@ -294,26 +288,19 @@ function revision(object: ObjectRecord): Revision {
 }
 
 function verifyRevision(actual: Revision, expected: Revision, name: string, exactVersion = false) {
-	assert.ok(
-		actual.uid === expected.uid &&
-			actual.generation === expected.generation &&
-			actual.sha256 === expected.sha256 &&
-			(exactVersion
-				? actual.resourceVersion === expected.resourceVersion
-				: BigInt(actual.resourceVersion) >= BigInt(expected.resourceVersion)),
-		`Policy revision drift: ${name}`,
-	);
+	const valid = actual.uid === expected.uid && actual.generation === expected.generation && actual.sha256 === expected.sha256 &&
+		(exactVersion ? actual.resourceVersion === expected.resourceVersion : BigInt(actual.resourceVersion) >= BigInt(expected.resourceVersion));
+	if (!valid) throw controlledFailure({ phase: "api", object: name, result: "revision-drift", exit: "unknown" });
 }
 
 function verifyTransition(next: Revision, previous: Revision, desired: ObjectRecord) {
-	assert.ok(
+	const valid =
 		next.uid === previous.uid &&
 			next.generation === previous.generation + 1 &&
 			positiveInteger.test(next.resourceVersion) &&
 			BigInt(next.resourceVersion) > BigInt(previous.resourceVersion) &&
-			next.sha256 === digest(desired.spec),
-		`Invalid Policy write receipt: ${desired.metadata.name}`,
-	);
+			next.sha256 === digest(desired.spec);
+	if (!valid) throw controlledFailure({ phase: "patch", object: desired.metadata.name, result: "invalid-write-receipt", exit: "unknown" });
 }
 
 function probeManifest(name: string) {
@@ -373,7 +360,7 @@ function liveBinding(io: InstallationAdmission, expected: ObjectRecord, receipt?
 		"-o",
 		"json",
 	]);
-	assert.ok(
+	const valid =
 		same(definition(read), definition(expected)) &&
 			same(read.metadata.uid, expected.metadata.uid) &&
 			read.metadata.resourceVersion === expected.metadata.resourceVersion &&
@@ -385,18 +372,15 @@ function liveBinding(io: InstallationAdmission, expected: ObjectRecord, receipt?
 				receipt.spec !== undefined &&
 				same(receipt.spec, expected.spec) &&
 				read.metadata.uid === receipt.metadata.uid &&
-				read.metadata.resourceVersion === receipt.metadata.resourceVersion &&
+			read.metadata.resourceVersion === receipt.metadata.resourceVersion &&
 				receipt.metadata.generation === 1)) &&
-			!read.metadata.deletionTimestamp,
-		`Binding drift: ${name}`,
-	);
+			!read.metadata.deletionTimestamp;
+	if (!valid) throw controlledFailure({ phase: "api", object: name, result: "binding-drift", exit: "unknown" });
 }
 
 function checkPolicy(object: ObjectRecord, expected: ObjectRecord) {
-	assert.ok(
-		same(definition(object), definition(expected)) && !object.metadata.deletionTimestamp,
-		`Policy declaration drift: ${expected.metadata.name}`,
-	);
+	if (!(same(definition(object), definition(expected)) && !object.metadata.deletionTimestamp))
+		throw controlledFailure({ phase: "api", object: expected.metadata.name, result: "policy-drift", exit: "unknown" });
 }
 
 function waitForGeneration(io: InstallationAdmission, expected: ObjectRecord, written: Revision) {
