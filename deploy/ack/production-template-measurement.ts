@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { canonicalJsonValueV1 } from "../../packages/platform-core/src/workload-network-policy.ts";
 import { workloadResourceConfigurationHashV1 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
 import { previewArtifactReader } from "../release/preview-artifact.ts";
-import { createPreflightAttemptStore, measurementTupleKey, type MeasurementTuple, type PreflightAttempt, type PreflightToolSource } from "./preflight-attempts.ts";
+import { completedMeasurementReuseMarginMs, createPreflightAttemptStore, measurementTupleKey, type MeasurementTuple, type PreflightAttempt, type PreflightToolSource } from "./preflight-attempts.ts";
 import { privateBytes, privateJson } from "./private-input.ts";
 
 type Target = Pick<MeasurementTuple, "clusterUid" | "namespaceUid" | "installationId">;
@@ -101,7 +101,8 @@ async function restoreMeasurement(job: Job, tuple: MeasurementTuple, proof: Prot
 	assert(candidate.sourceCommit === job.sourceCommit && candidate.imageDigest === job.imageDigest &&
 		candidate.executionId === submission.actual.operationId && Number.isSafeInteger(candidate.validUntil),
 		"PREFLIGHT_ORIGINAL_MEASUREMENT_UNCONFIRMED");
-	if (candidate.validUntil <= Date.now()) return false;
+	// Receipts restored at or below the margin would expire before the private validation and adoption accept them.
+	if (candidate.validUntil <= Date.now() + completedMeasurementReuseMarginMs) return false;
 	const files = protectedEvidenceFiles(job.templateId);
 	for (const key of Object.keys(files) as (keyof typeof files)[])
 		await writeFile(join(job.outputDirectory, files[key]), Buffer.from(key === "ownership" ? submission.cleanup : submission.evidence[key], "base64"),
