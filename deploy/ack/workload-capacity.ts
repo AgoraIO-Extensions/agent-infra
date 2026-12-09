@@ -115,8 +115,9 @@ function verifyMeasurement(
 		if (templateId !== "codex") assert.equal(value.storageSize, policy.storageSize, "CAPACITY_STORAGE_SIZE_DRIFT");
 		assert.deepEqual(value.resourceCosts, expectedCosts(policy, templateId, transport), "CAPACITY_RESOURCE_COST_DRIFT");
 		if (executorMode) {
-			assert(workloadControlResourcesEqualV1(policy.sessionRuntimePlacement ? withoutAcsStorageDefaultV1(value.observedExecutorResources) : value.observedExecutorResources, policy.codexSessionExecutor.resources), "CAPACITY_EXECUTOR_RESOURCES_DRIFT");
-			assert(workloadControlResourcesEqualV1(policy.sessionRuntimePlacement ? withoutAcsStorageDefaultV1(value.observedInitResources) : value.observedInitResources, policy.codexSessionExecutor.resources), "CAPACITY_INIT_RESOURCES_DRIFT");
+			const acs = (policy.sessionRuntimePlacement as { compute?: unknown } | undefined)?.compute === "acs";
+			assert(workloadControlResourcesEqualV1(acs ? withoutAcsStorageDefaultV1(value.observedExecutorResources) : value.observedExecutorResources, policy.codexSessionExecutor.resources), "CAPACITY_EXECUTOR_RESOURCES_DRIFT");
+			assert(workloadControlResourcesEqualV1(acs ? withoutAcsStorageDefaultV1(value.observedInitResources) : value.observedInitResources, policy.codexSessionExecutor.resources), "CAPACITY_INIT_RESOURCES_DRIFT");
 		} else {
 			assert(value.observedExecutorResources === undefined && value.observedInitResources === undefined, "CAPACITY_EXECUTOR_LAYOUT_UNEXPECTED");
 		}

@@ -66,7 +66,9 @@ type ResourcePolicy = { resources: ControlResources; sessionRuntimePlacement?: u
 export function assertTemplateCapacityResources(measured: MeasurementResources, policy: ResourcePolicy) {
 	assert(
 		workloadControlResourcesEqualV1(
-			policy.sessionRuntimePlacement ? withoutAcsStorageDefaultV1(measured.observedResources, policy.resources) : measured.observedResources,
+			(policy.sessionRuntimePlacement as { compute?: unknown } | undefined)?.compute === "acs"
+				? withoutAcsStorageDefaultV1(measured.observedResources, policy.resources)
+				: measured.observedResources,
 			policy.resources,
 		),
 		"CAPACITY_MEASURED_RESOURCES_DRIFT",
@@ -77,9 +79,10 @@ export function assertTemplateCapacityResources(measured: MeasurementResources, 
 export function sdkContainerResourcesMatch(
 	observed: readonly (ControlResources | undefined)[],
 	total: ControlResources,
-	acs: boolean,
+	sessionRuntimePlacement: unknown,
 	companionCpuLimitPercent?: 80,
 ) {
+	const acs = (sessionRuntimePlacement as { compute?: unknown } | undefined)?.compute === "acs";
 	const expected = (["host", "pi"] as const).map((role) => piContainerResources(total, role, companionCpuLimitPercent));
 	const read = acs ? withoutAcsPodStorageAllowanceV1(observed, expected) : observed;
 	return read.length === expected.length && expected.every((resources, index) =>
@@ -101,7 +104,7 @@ export function assertSdkCapacityContainers(
 	);
 	assert(
 		sdkContainerResourcesMatch(
-			rows.map(({ resources }) => resources), policy.resources, Boolean(policy.sessionRuntimePlacement), companionCpuLimitPercent,
+			rows.map(({ resources }) => resources), policy.resources, policy.sessionRuntimePlacement, companionCpuLimitPercent,
 		),
 		"CAPACITY_PI_LAYOUT_DRIFT",
 	);

@@ -807,10 +807,11 @@ export function observeTemplatePreflightLayout(job, expected, observed, pvc, ser
 	}
 	if (expected.pod.metadata.uid) assert.equal(observed.metadata?.uid, expected.pod.metadata.uid, "EXECUTOR_LAYOUT_DRIFT");
 	const comparison = structuredClone(observed.spec);
-	const acsContainers = job.sessionRuntimePlacement && expected.pod.spec.initContainers === undefined && Array.isArray(observed.spec.containers)
+	const acs = (job.sessionRuntimePlacement)?.compute === "acs";
+	const acsContainers = acs && expected.pod.spec.initContainers === undefined && Array.isArray(observed.spec.containers)
 		? withoutAcsPodStorageAllowanceV1(observed.spec.containers.map((container) => container?.resources), expected.pod.spec.containers.map((container) => container.resources))
 		: [];
- const readResources = (container, expected, index) => job.sessionRuntimePlacement ? withoutAcsStorageDefaultV1(acsContainers[index] ?? container.resources, expected) : container.resources;
+	const readResources = (container, expected, index) => acs ? withoutAcsStorageDefaultV1(acsContainers[index] ?? container.resources, expected) : container.resources;
 	// Only proven numeric aliases are normalized for comparison; receipts retain the raw readback.
 	for (const key of ["containers", "initContainers"]) {
 		const wanted = expected.pod.spec[key];

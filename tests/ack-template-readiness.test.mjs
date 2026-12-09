@@ -3497,6 +3497,10 @@ test("ACS SDK preflight accepts only the provider Pod ephemeral-storage allowanc
 		readback({ ...job, sessionRuntimePlacement: undefined }).observe,
 		/EXECUTOR_LAYOUT_DRIFT/u,
 	);
+	const eciJob = { ...job };
+	const eciReadback = readback(eciJob);
+	eciJob.sessionRuntimePlacement = { compute: "eci" };
+	assert.throws(eciReadback.observe, /EXECUTOR_LAYOUT_DRIFT/u);
 	for (const options of [{ delta: 1 }, { delta: -1 }, { container: 1 }])
 		assert.throws(readback(job, options).observe, /EXECUTOR_LAYOUT_DRIFT/u);
 	const changedLimit = readback(job);
