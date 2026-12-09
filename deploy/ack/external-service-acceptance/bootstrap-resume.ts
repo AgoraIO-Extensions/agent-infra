@@ -257,10 +257,8 @@ const probeLabel = "agent-infra.agora.io/ack-4438-admission-probe";
 function temporaryPolicy(declared: ObjectRecord, caller: string, manifest: Declaration) {
 	const temporary = structuredClone(declared);
 	const spec = temporary.spec as { matchConditions: { name: string; expression: string }[] };
-	assert.ok(
-		spec.matchConditions.length === 1 && spec.matchConditions[0].name === "dedicated-oidc",
-		"Unexpected approved match condition",
-	);
+	if (!(spec.matchConditions.length === 1 && spec.matchConditions[0].name === "dedicated-oidc"))
+		throw controlledFailure({ phase: "patch", object: declared.metadata.name, result: "unexpected-match-condition", exit: "unknown" });
 	const match = spec.matchConditions[0];
 	const q = JSON.stringify;
 	match.expression = `(${match.expression}) || (request.userInfo.username == ${q(caller)} && request.dryRun == true && request.operation == "CREATE" && request.namespace == ${q(namespace)} && object.metadata.name == ${q(manifest.metadata.name)})`;
@@ -274,16 +272,14 @@ function expression(object: ObjectRecord) {
 
 function revision(object: ObjectRecord): Revision {
 	const { uid, resourceVersion, generation } = object.metadata;
-	assert.ok(
-		uid &&
+	const valid = uid &&
 			namespaceUidPattern.test(uid) &&
 			resourceVersion &&
 			positiveInteger.test(resourceVersion) &&
 			typeof generation === "number" &&
 			Number.isSafeInteger(generation) &&
-			generation > 0,
-		"Invalid Policy revision",
-	);
+			generation > 0;
+	if (!valid) throw controlledFailure({ phase: "api", object: object.metadata.name, result: "invalid-policy-revision", exit: "unknown" });
 	return { uid, resourceVersion, generation, sha256: digest(object.spec) };
 }
 
@@ -305,7 +301,7 @@ function verifyTransition(next: Revision, previous: Revision, desired: ObjectRec
 
 function probeManifest(name: string) {
 	const manifest = declaredObjects().objects.find((object) => policyName(object.kind) === name);
-	assert.ok(manifest, "Unknown receiver Policy");
+	if (!manifest) throw controlledFailure({ phase: "admission", object: name, result: "unknown-policy", exit: "unknown" });
 	return manifest;
 }
 
@@ -318,7 +314,7 @@ function policyHistory(
 ) {
 	const name = declaration.metadata.name;
 	const temporary = temporaryPolicy(declaration, caller, probeManifest(name));
-	assert.ok(receipt.spec !== undefined, `Policy receipt spec missing: ${name}`);
+	if (receipt.spec === undefined) throw controlledFailure({ phase: "api", object: name, result: "missing-receipt-spec", exit: "unknown" });
 	let expected = revision({ ...receipt, spec: receipt.spec });
 	let pending: Trial | undefined;
 	for (const trial of journal.trials.filter((item) => item.name === name)) {
