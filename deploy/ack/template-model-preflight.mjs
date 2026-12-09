@@ -15,6 +15,7 @@ import { isIP } from "node:net";
 import { isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { CODEX_SESSION_EXECUTOR_ATTESTATION_ENV, CODEX_SESSION_EXECUTOR_BINDING_ENV, codexSessionExecutorAttestationV1, createCodexSessionExecutorBindingV1 } from "../../packages/agent-runtime/src/codex-session-executor-binding.ts";
 import { acsPodMetadataV1, observedComputeInstanceIdV1, validateSessionRuntimePlacementV1, withoutAcsPodStorageAllowanceV1, withoutAcsStorageDefaultV1, workloadResourceConfigurationHashV1, validateCodexSessionExecutorResourcePolicyV1, validateWorkloadControlResourcesV1, sessionSandboxResourceCostsV1, resourceQuantityEqualsV1, workloadResourcesEqualV1, workloadControlResourcesEqualV1 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
 import { readSingleAgentTemplateValidationInput, templatePreflightValidationReceipt } from "./template-validation.mjs";
@@ -545,9 +546,9 @@ export function assertTemplatePreflightPlacement(job, pod, node) {
 		assert(pod.spec.nodeName?.startsWith(job.expectedNodePrefix ?? "virtual-kubelet-"), "EXECUTOR_LAYOUT_NODE_DRIFT");
 		return {};
 	}
-	assert.deepEqual(pod.spec.nodeSelector ?? {}, {}, "EXECUTOR_LAYOUT_DRIFT");
-	assert.equal(pod.spec.runtimeClassName, undefined, "EXECUTOR_LAYOUT_DRIFT");
-	assert.deepEqual((pod.spec.tolerations ?? []).filter((entry) => !isDefaultNodeToleration(entry)), [], "EXECUTOR_LAYOUT_DRIFT");
+	sameLayout(pod.spec.nodeSelector ?? {}, {}, layoutDrift("NODE_SELECTOR"));
+	sameLayout(pod.spec.runtimeClassName, undefined, layoutDrift("RUNTIME_CLASS"));
+	sameLayout((pod.spec.tolerations ?? []).filter((entry) => !isDefaultNodeToleration(entry)), [], layoutDrift("TOLERATIONS"));
 	assert.equal(pod.spec.nodeName, job.expectedNodePrefix, "EXECUTOR_LAYOUT_NODE_DRIFT");
 	assert.equal(node?.metadata?.name, pod.spec.nodeName, "EXECUTOR_LAYOUT_NODE_DRIFT");
 	assert(typeof node?.metadata?.uid === "string" && node.metadata.uid && !node.metadata.deletionTimestamp, "EXECUTOR_LAYOUT_NODE_DRIFT");
@@ -781,31 +782,48 @@ export function qualificationDryRunObjects(job, scope) {
 	return [pod, secret, pvc, serviceAccount, networkPolicy];
 }
 
-function assertProjection(actual, expected) {
+// Fixed layout categories (#5475): a code names the compared field class, never a compared value.
+const layoutDrift = (category) => `EXECUTOR_LAYOUT_DRIFT_${category}`;
+// assert.equal/deepEqual append both compared values to a string message on Node 24; a layout check throws the bare code.
+const sameLayout = (actual, expected, code) => assert(isDeepStrictEqual(actual, expected), code);
+const podSpecDriftCategories = new Map([
+	["nodeSelector", "NODE_SELECTOR"], ["tolerations", "TOLERATIONS"], ["runtimeClassName", "RUNTIME_CLASS"],
+	["securityContext", "POD_SECURITY_CONTEXT"], ["imagePullSecrets", "IMAGE_PULL_SECRETS"], ["volumes", "VOLUMES"],
+	["containers", "CONTAINERS"], ["initContainers", "CONTAINERS"],
+	...["hostPID", "hostIPC", "hostNetwork", "shareProcessNamespace"].map((key) => [key, "POD_ISOLATION"]),
+]);
+const containerDriftCategories = new Map([
+	["resources", "CONTAINER_RESOURCES"], ["env", "CONTAINER_ENV"], ["envFrom", "CONTAINER_ENV"],
+	["volumeMounts", "CONTAINER_VOLUME_MOUNTS"], ["ports", "CONTAINER_PORTS"], ["securityContext", "CONTAINER_SECURITY_CONTEXT"],
+]);
+const podSpecDrift = (key) => layoutDrift(podSpecDriftCategories.get(key) ?? "POD_SPEC");
+const containerDrift = (key) => layoutDrift(containerDriftCategories.get(key) ?? "CONTAINER_SPEC");
+
+function assertProjection(actual, expected, code) {
 	for (const [key, value] of Object.entries(expected)) {
 		if (Array.isArray(value)) {
-			assert(Array.isArray(actual?.[key]) && actual[key].length === value.length, "EXECUTOR_LAYOUT_DRIFT");
+			assert(Array.isArray(actual?.[key]) && actual[key].length === value.length, code);
 			for (let index = 0; index < value.length; index++) {
-				if (value[index] && typeof value[index] === "object") assertProjection(actual[key][index], value[index]);
-				else assert.deepEqual(actual[key][index], value[index], "EXECUTOR_LAYOUT_DRIFT");
+				if (value[index] && typeof value[index] === "object") assertProjection(actual[key][index], value[index], code);
+				else sameLayout(actual[key][index], value[index], code);
 			}
-		} else if (value && typeof value === "object") assertProjection(actual?.[key], value);
-		else assert.deepEqual(actual?.[key], value, "EXECUTOR_LAYOUT_DRIFT");
+		} else if (value && typeof value === "object") assertProjection(actual?.[key], value, code);
+		else sameLayout(actual?.[key], value, code);
 	}
 }
 
 /** Only live readback of the declared executor layout can produce new-mode capacity evidence. */
 export function observeTemplatePreflightLayout(job, expected, observed, pvc, serviceAccount, networkPolicy, node) {
 	if (job.resourceProfileRef === undefined) return {};
-	assert.equal(observed.metadata?.name, expected.pod.metadata.name, "EXECUTOR_LAYOUT_DRIFT");
-	assert.equal(observed.metadata?.namespace, job.namespace, "EXECUTOR_LAYOUT_DRIFT");
-	assert(!observed.metadata?.deletionTimestamp, "EXECUTOR_LAYOUT_DRIFT");
-	assertProjection(observed.metadata?.labels, expected.pod.metadata.labels);
+	sameLayout(observed.metadata?.name, expected.pod.metadata.name, layoutDrift("POD_IDENTITY"));
+	sameLayout(observed.metadata?.namespace, job.namespace, layoutDrift("POD_IDENTITY"));
+	assert(!observed.metadata?.deletionTimestamp, layoutDrift("POD_IDENTITY"));
+	assertProjection(observed.metadata?.labels, expected.pod.metadata.labels, layoutDrift("POD_LABELS"));
 	for (const [key, value] of Object.entries(observed.metadata.labels)) {
 		if (Object.hasOwn(expected.pod.metadata.labels, key)) continue;
 		assert(job.allowedPodTopologyLabelValues?.[key]?.includes(value), "PREFLIGHT_TOPOLOGY_DRIFT");
 	}
-	if (expected.pod.metadata.uid) assert.equal(observed.metadata?.uid, expected.pod.metadata.uid, "EXECUTOR_LAYOUT_DRIFT");
+	if (expected.pod.metadata.uid) sameLayout(observed.metadata?.uid, expected.pod.metadata.uid, layoutDrift("POD_UID"));
 	const comparison = structuredClone(observed.spec);
 	const acs = (job.sessionRuntimePlacement)?.compute === "acs";
 	const acsContainers = acs && expected.pod.spec.initContainers === undefined && Array.isArray(observed.spec.containers)
@@ -819,17 +837,17 @@ export function observeTemplatePreflightLayout(job, expected, observed, pvc, ser
 	for (const key of ["containers", "initContainers"]) {
 		const wanted = expected.pod.spec[key];
 		if (wanted === undefined) continue;
-		assert(Array.isArray(comparison[key]) && comparison[key].length === wanted.length, "EXECUTOR_LAYOUT_DRIFT");
+		assert(Array.isArray(comparison[key]) && comparison[key].length === wanted.length, layoutDrift("CONTAINERS"));
 		for (const [index, container] of comparison[key].entries()) {
-			assert(workloadControlResourcesEqualV1(readResources(container, wanted[index].resources, key, index), wanted[index].resources), "EXECUTOR_LAYOUT_DRIFT");
+			assert(workloadControlResourcesEqualV1(readResources(container, wanted[index].resources, key, index), wanted[index].resources), layoutDrift("CONTAINER_RESOURCES"));
 			container.resources = structuredClone(wanted[index].resources);
 		}
 	}
-	assert(Array.isArray(comparison.volumes) && comparison.volumes.length === expected.pod.spec.volumes.length, "EXECUTOR_LAYOUT_DRIFT");
+	assert(Array.isArray(comparison.volumes) && comparison.volumes.length === expected.pod.spec.volumes.length, layoutDrift("VOLUMES"));
 	for (const [index, volume] of comparison.volumes.entries()) {
 		const size = expected.pod.spec.volumes[index].emptyDir?.sizeLimit;
 		if (size === undefined) continue;
-		assert(resourceQuantityEqualsV1(volume.emptyDir?.sizeLimit, size), "EXECUTOR_LAYOUT_DRIFT");
+		assert(resourceQuantityEqualsV1(volume.emptyDir?.sizeLimit, size), layoutDrift("VOLUMES"));
 		volume.emptyDir.sizeLimit = size;
 	}
 	comparison.tolerations = (comparison.tolerations ?? []).filter((entry) => !isDefaultNodeToleration(entry));
@@ -837,48 +855,59 @@ export function observeTemplatePreflightLayout(job, expected, observed, pvc, ser
 	// Kubernetes omits an empty PodSpec imagePullSecrets list on readback.
 	if (!Object.hasOwn(comparison, "imagePullSecrets") && expected.pod.spec.imagePullSecrets.length === 0)
 		comparison.imagePullSecrets = [];
-	assertProjection(comparison, expected.pod.spec);
+	// Same walk and order as one projection of the whole spec; only the failing field class names the code.
+	for (const [key, value] of Object.entries(expected.pod.spec)) {
+		if ((key !== "containers" && key !== "initContainers") || !Array.isArray(value)) {
+			assertProjection(comparison, { [key]: value }, podSpecDrift(key));
+			continue;
+		}
+		assert(Array.isArray(comparison[key]) && comparison[key].length === value.length, podSpecDrift(key));
+		for (const [index, wanted] of value.entries())
+			for (const [field, item] of Object.entries(wanted)) assertProjection(comparison[key][index], { [field]: item }, containerDrift(field));
+	}
 	const placement = assertTemplatePreflightPlacement(job, observed, node);
-	assert(!observed.spec.hostPID && !observed.spec.hostIPC && !observed.spec.hostNetwork && !observed.spec.ephemeralContainers?.length && observed.spec.runtimeClassName === undefined, "EXECUTOR_LAYOUT_DRIFT");
-	assert.deepEqual(observed.spec.securityContext, expected.pod.spec.securityContext, "EXECUTOR_LAYOUT_DRIFT");
+	assert(!observed.spec.hostPID && !observed.spec.hostIPC && !observed.spec.hostNetwork && !observed.spec.ephemeralContainers?.length, layoutDrift("POD_ISOLATION"));
+	assert(observed.spec.runtimeClassName === undefined, layoutDrift("RUNTIME_CLASS"));
+	sameLayout(observed.spec.securityContext, expected.pod.spec.securityContext, layoutDrift("POD_SECURITY_CONTEXT"));
 	const expectedSpec = expected.pod.spec;
 	for (const [index, container] of [...observed.spec.containers, ...(observed.spec.initContainers ?? [])].entries()) {
 		const isMainContainer = index < observed.spec.containers.length;
 		const key = isMainContainer ? "containers" : "initContainers";
 		const resourceIndex = isMainContainer ? index : index - observed.spec.containers.length;
 		const wanted = expectedSpec[key][resourceIndex];
+		assert(wanted, "EXECUTOR_LAYOUT_DRIFT");
 		for (const [key, value] of Object.entries(container)) {
 			if (key in wanted) continue;
 			const defaults = { terminationMessagePath: "/dev/termination-log", terminationMessagePolicy: "File", imagePullPolicy: "IfNotPresent", stdin: false, stdinOnce: false, tty: false };
-			assert(Object.hasOwn(defaults, key), "EXECUTOR_LAYOUT_DRIFT");
-			assert.deepEqual(value, defaults[key], "EXECUTOR_LAYOUT_DRIFT");
+			assert(Object.hasOwn(defaults, key), layoutDrift("CONTAINER_KEYS"));
+			sameLayout(value, defaults[key], layoutDrift("CONTAINER_KEYS"));
 		}
 		for (const key of ["command", "args", "env", "volumeMounts", "ports", "lifecycle", "envFrom"]) {
-			if (wanted[key] === undefined) assert.equal(container[key], undefined, "EXECUTOR_LAYOUT_DRIFT");
-			else assert.deepEqual(container[key], wanted[key], "EXECUTOR_LAYOUT_DRIFT");
+			if (wanted[key] === undefined) sameLayout(container[key], undefined, containerDrift(key));
+			else sameLayout(container[key], wanted[key], containerDrift(key));
 		}
-		assert.equal(container.securityContext.privileged ?? false, false, "EXECUTOR_LAYOUT_DRIFT");
-		assert.equal(container.securityContext.procMount ?? "Default", "Default", "EXECUTOR_LAYOUT_DRIFT");
-		assert(workloadControlResourcesEqualV1(readResources(container, wanted.resources, key, resourceIndex), wanted.resources), "EXECUTOR_LAYOUT_DRIFT");
-		assert.equal(container.securityContext.capabilities.add?.length ?? 0, 0, "EXECUTOR_LAYOUT_DRIFT");
+		sameLayout(container.securityContext.privileged ?? false, false, layoutDrift("CONTAINER_SECURITY_CONTEXT"));
+		sameLayout(container.securityContext.procMount ?? "Default", "Default", layoutDrift("CONTAINER_SECURITY_CONTEXT"));
+		assert(workloadControlResourcesEqualV1(readResources(container, wanted.resources, key, resourceIndex), wanted.resources), layoutDrift("CONTAINER_RESOURCES"));
+		sameLayout(container.securityContext.capabilities.add?.length ?? 0, 0, layoutDrift("CONTAINER_SECURITY_CONTEXT"));
 		for (const [key, value] of Object.entries(container.securityContext)) {
 			if (key in wanted.securityContext) continue;
 			const defaults = { privileged: false, procMount: "Default", runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, seccompProfile: { type: "RuntimeDefault" } };
-			assert(Object.hasOwn(defaults, key), "EXECUTOR_LAYOUT_DRIFT");
-			assert.deepEqual(value, defaults[key], "EXECUTOR_LAYOUT_DRIFT");
+			assert(Object.hasOwn(defaults, key), layoutDrift("CONTAINER_SECURITY_CONTEXT"));
+			sameLayout(value, defaults[key], layoutDrift("CONTAINER_SECURITY_CONTEXT"));
 		}
 	}
 	for (const [index, volume] of observed.spec.volumes.entries()) {
 		const wanted = expectedSpec.volumes[index];
-		assert.deepEqual(Object.keys(volume).sort(), Object.keys(wanted).sort(), "EXECUTOR_LAYOUT_DRIFT");
-		if (volume.persistentVolumeClaim) assert.equal(volume.persistentVolumeClaim.readOnly ?? false, false, "EXECUTOR_LAYOUT_DRIFT");
+		sameLayout(Object.keys(volume).sort(), Object.keys(wanted).sort(), layoutDrift("VOLUMES"));
+		if (volume.persistentVolumeClaim) sameLayout(volume.persistentVolumeClaim.readOnly ?? false, false, layoutDrift("VOLUMES"));
 	}
 	for (const [actual, wanted] of [[serviceAccount, expected.serviceAccount], [networkPolicy, expected.networkPolicy]]) {
 		assert.equal(actual?.kind, wanted.kind, "PREFLIGHT_NETWORK_DRIFT");
 		assert.equal(actual?.metadata?.name, wanted.metadata.name, "PREFLIGHT_NETWORK_DRIFT");
 		assert.equal(actual?.metadata?.namespace, job.namespace, "PREFLIGHT_NETWORK_DRIFT");
 		assert(!actual?.metadata?.deletionTimestamp, "PREFLIGHT_NETWORK_DRIFT");
-		assertProjection(actual?.metadata?.labels, wanted.metadata.labels);
+		assertProjection(actual?.metadata?.labels, wanted.metadata.labels, layoutDrift("NETWORK_LABELS"));
 		assert(typeof actual?.metadata?.uid === "string" && actual.metadata.uid, "PREFLIGHT_NETWORK_DRIFT");
 		if (wanted.metadata.uid) assert.equal(actual.metadata.uid, wanted.metadata.uid, "PREFLIGHT_NETWORK_DRIFT");
 	}
@@ -901,7 +930,7 @@ export function observeTemplatePreflightLayout(job, expected, observed, pvc, ser
 	assert.equal(observed.status.containerStatuses?.length, (usesExecutor(job) || job.transport === "paseo-sdk-pod") ? 2 : 1, "EXECUTOR_LAYOUT_NOT_READY");
 	for (const status of observed.status.containerStatuses) assert(status.ready === true && status.restartCount === 0 && status.state?.running && typeof status.containerID === "string" && status.containerID && status.imageID?.endsWith(job.imageDigest), "EXECUTOR_LAYOUT_NOT_READY");
 	if (!usesExecutor(job)) {
-		assert.equal(observed.spec.initContainers, undefined, "EXECUTOR_LAYOUT_DRIFT");
+		sameLayout(observed.spec.initContainers, undefined, layoutDrift("CONTAINERS"));
 		return { ...network, storageClassName: pvc.spec.storageClassName, pvcUidSha256: createHash("sha256").update(pvc.metadata.uid).digest("hex") };
 	}
 	const initStatus = observed.status.initContainerStatuses;
@@ -1167,7 +1196,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			const layout = observeTemplatePreflightLayout(job, rendered, observed, facts.pvc, facts.account, facts.network, facts.node);
 			return { layout, node: facts.node, ...(protectedCapacity && { sha256: capacityLayoutSha256(observed, facts) }) };
 		};
-		if (pvc) assert.equal(measurementPod.metadata.uid, owned.get("Pod"), "EXECUTOR_LAYOUT_DRIFT");
+		if (pvc) sameLayout(measurementPod.metadata.uid, owned.get("Pod"), layoutDrift("POD_UID"));
 		const startingLayout = readLayout(measurementPod);
 		const actualModuleHash = run([...kubeArgs, "exec", name, "-c", "runtime", "--", "node", "-e", "console.log(require('node:crypto').createHash('sha256').update(require('node:fs').readFileSync('/app/node_modules/@agent-infra/agent-runtime/dist/index.mjs')).digest('hex'))"]).trim();
 		const port = preflightLocalPort();
