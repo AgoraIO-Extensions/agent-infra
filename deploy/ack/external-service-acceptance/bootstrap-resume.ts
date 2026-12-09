@@ -80,6 +80,7 @@ export type Snapshot = {
 	writeSourceRoot?: string;
 };
 type Stage = "repair" | "bindings" | "probe-and-plan-rbac" | "retract-probe" | "finish";
+type SafeFailure = { phase: "api" | "admission" | "patch" | "wait" | "rbac" | "journal" | "probe"; object: string; result: string; exit: number | "unknown" };
 
 function same(left: unknown, right: unknown) {
 	return isDeepStrictEqual(ordered(left), ordered(right));
@@ -222,9 +223,9 @@ function apiObject<T>(
 	const result = io.request(args, input);
 	if (result.status !== 0) {
 		const denied = /forbidden|cannot create|authorization/iu.test(result.stderr);
-		throw new Error(
-			`phase=api; object=${label}; result=${denied ? "authorization-denied" : "api-failed"}; exit=${result.status ?? "unknown"}`,
-		);
+		const error = new Error("api request failed") as Error & { failure: SafeFailure };
+		error.failure = { phase: "api", object: label, result: denied ? "authorization-denied" : "api-failed", exit: result.status ?? "unknown" };
+		throw error;
 	}
 	return decode<T>(result.stdout, label);
 }
@@ -435,12 +436,8 @@ function changeMatch(io: InstallationAdmission, live: ObjectRecord, desired: Obj
 			`--patch-file=${patchPath}`, "-o", "json",
 		]);
 	} finally {
-		try {
-			unlinkSync(patchPath);
-			rmdirSync(patchDirectory);
-		} catch (error) {
-			cleanupError = error;
-		}
+		try { unlinkSync(patchPath); } catch (error) { cleanupError = error; }
+		try { rmdirSync(patchDirectory); } catch (error) { cleanupError ??= error; }
 	}
 	assert.ok(written);
 	checkPolicy(written, desired);
@@ -783,26 +780,9 @@ export function planBootstrapResume(
 }
 
 function safeError(error: unknown) {
-	const message = error instanceof Error ? error.message : "";
-	const object = message.match(/ack-4438-receivers-[a-z]+/u)?.[0] ?? message.match(/object=([^; ]+)/u)?.[1] ?? "unknown";
-	const phaseMatch = message.match(/phase=([^; ]+)/u);
-	const phase = phaseMatch?.[1] ?? (message.includes("dry-run")
-		? "admission"
-		: message.includes("PATCH")
-			? "patch"
-			: message.includes("journal")
-				? "journal"
-				: "probe");
-	const resultMatch = message.match(/result=([^; ]+)/u);
-	const result = resultMatch?.[1] ?? (message.includes("authorization denied")
-		? "authorization-denied"
-		: message.includes("drift")
-			? "revision-drift"
-			: message.includes("save")
-				? "journal-save-failed"
-				: "operation-failed");
-	const exit = message.match(/exit[ =](\d+|unknown)/u)?.[1] ?? "unknown";
-	return `installer operation failed; phase=${phase}; object=${object}; result=${result}; exit=${exit}`;
+	const failure = error instanceof Error && "failure" in error ? (error as Error & { failure?: SafeFailure }).failure : undefined;
+	if (!failure) return "installer operation failed; phase=probe; object=unknown; result=operation-failed; exit=unknown";
+	return `installer operation failed; phase=${failure.phase}; object=${failure.object}; result=${failure.result}; exit=${failure.exit}`;
 }
 
 function verifyAbsentRBAC(admission: InstallationAdmission, rbac: ObjectRecord[]) {
@@ -909,6 +889,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 			readFileSync(snapshotPath, "utf8"),
 			"Installation snapshot is invalid",
 		);
+		assert.ok(snapshot.writeSourceRoot && snapshot.writeSources?.length === 18, "Protected native receipt handoff is required");
 		const writer = writerIdentity(ownerId, repositoryId);
 		const desired = bootstrapObjects(namespaceUid, writer);
 		let admission: InstallationAdmission | undefined;

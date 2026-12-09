@@ -555,7 +555,7 @@ test("a missing response stops before any attempted retraction or later policy",
 				snapshot,
 				io,
 			),
-		/result=api-failed/u,
+		/api request failed/u,
 	);
 	assert.equal(writes.length, 1);
 	assert.equal(io.journal.trials[0].opened, undefined);
