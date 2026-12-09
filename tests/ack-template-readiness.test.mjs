@@ -3522,6 +3522,63 @@ test("ACS SDK preflight accepts only the provider Pod ephemeral-storage allowanc
 	);
 });
 
+test("ACS preflight keeps init-container storage strict when the Pod has an init container", () => {
+	const job = {
+		...executorJob,
+		sessionRuntimePlacement: { architecture: "amd64", compute: "acs" },
+	};
+	const fixture = executorFixture();
+	const acsMetadata = renderTemplatePreflightPod({
+		job: {
+			...executorJob,
+			codexSessionExecutor: undefined,
+			transport: "paseo-sdk-pod",
+			sessionRuntimePlacement: job.sessionRuntimePlacement,
+		},
+		owner: "acs-init-test",
+		publicKey: "synthetic",
+		modelConfig: "{}",
+		serviceToken: "synthetic-service-token",
+	}).pod.metadata;
+	for (const resource of [fixture.rendered.pod, fixture.rendered.serviceAccount, fixture.rendered.networkPolicy]) {
+		resource.metadata.labels = structuredClone(acsMetadata.labels);
+		resource.metadata.annotations = structuredClone(acsMetadata.annotations);
+	}
+	fixture.observed = structuredClone(fixture.rendered.pod);
+	fixture.observed.metadata.annotations["alibabacloud.com/instance-id"] = "acs-init-test";
+	fixture.observed.status = {
+		phase: "Running",
+		containerStatuses: fixture.observed.spec.containers.map((container) => ({
+			name: container.name,
+			ready: true,
+			restartCount: 0,
+			imageID: `containerd://${job.imageDigest}`,
+			containerID: `containerd://${container.name}`,
+			state: { running: { startedAt: "2026-10-30T00:00:10Z" } },
+		})),
+		initContainerStatuses: [{
+			name: "codex-session-workspace-init",
+			restartCount: 0,
+			imageID: `containerd://${job.imageDigest}`,
+			state: { terminated: { exitCode: 0 } },
+		}],
+	};
+	fixture.observed.spec.initContainers[0].resources.requests["ephemeral-storage"] = "30Gi";
+	delete fixture.observed.spec.initContainers[0].resources.limits["ephemeral-storage"];
+	assert.throws(
+		() => observeTemplatePreflightLayout(
+			job,
+			fixture.rendered,
+			fixture.observed,
+			fixture.pvc,
+			fixture.serviceAccount,
+			fixture.networkPolicy,
+			fixture.node,
+		),
+		/EXECUTOR_LAYOUT_DRIFT/u,
+	);
+});
+
 test("template CLI follows the live Worker binding through rollback in the trial namespace", async (t) => {
 	const dir = await mkdtemp(join(tmpdir(), "ack-template-trial-"));
 	t.after(() => rm(dir, { recursive: true, force: true }));

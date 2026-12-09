@@ -811,14 +811,17 @@ export function observeTemplatePreflightLayout(job, expected, observed, pvc, ser
 	const acsContainers = acs && expected.pod.spec.initContainers === undefined && Array.isArray(observed.spec.containers)
 		? withoutAcsPodStorageAllowanceV1(observed.spec.containers.map((container) => container?.resources), expected.pod.spec.containers.map((container) => container.resources))
 		: [];
-	const readResources = (container, expected, index) => acs ? withoutAcsStorageDefaultV1(acsContainers[index] ?? container.resources, expected) : container.resources;
+	const readResources = (container, expected, key, index) =>
+		acs && key === "containers"
+			? withoutAcsStorageDefaultV1(acsContainers[index] ?? container.resources, expected)
+			: container.resources;
 	// Only proven numeric aliases are normalized for comparison; receipts retain the raw readback.
 	for (const key of ["containers", "initContainers"]) {
 		const wanted = expected.pod.spec[key];
 		if (wanted === undefined) continue;
 		assert(Array.isArray(comparison[key]) && comparison[key].length === wanted.length, "EXECUTOR_LAYOUT_DRIFT");
 		for (const [index, container] of comparison[key].entries()) {
-			assert(workloadControlResourcesEqualV1(readResources(container, wanted[index].resources, key === "containers" ? index : undefined), wanted[index].resources), "EXECUTOR_LAYOUT_DRIFT");
+			assert(workloadControlResourcesEqualV1(readResources(container, wanted[index].resources, key, index), wanted[index].resources), "EXECUTOR_LAYOUT_DRIFT");
 			container.resources = structuredClone(wanted[index].resources);
 		}
 	}
@@ -840,7 +843,10 @@ export function observeTemplatePreflightLayout(job, expected, observed, pvc, ser
 	assert.deepEqual(observed.spec.securityContext, expected.pod.spec.securityContext, "EXECUTOR_LAYOUT_DRIFT");
 	const expectedSpec = expected.pod.spec;
 	for (const [index, container] of [...observed.spec.containers, ...(observed.spec.initContainers ?? [])].entries()) {
-		const wanted = [...expectedSpec.containers, ...(expectedSpec.initContainers ?? [])][index];
+		const isMainContainer = index < observed.spec.containers.length;
+		const key = isMainContainer ? "containers" : "initContainers";
+		const resourceIndex = isMainContainer ? index : index - observed.spec.containers.length;
+		const wanted = expectedSpec[key][resourceIndex];
 		for (const [key, value] of Object.entries(container)) {
 			if (key in wanted) continue;
 			const defaults = { terminationMessagePath: "/dev/termination-log", terminationMessagePolicy: "File", imagePullPolicy: "IfNotPresent", stdin: false, stdinOnce: false, tty: false };
@@ -853,7 +859,7 @@ export function observeTemplatePreflightLayout(job, expected, observed, pvc, ser
 		}
 		assert.equal(container.securityContext.privileged ?? false, false, "EXECUTOR_LAYOUT_DRIFT");
 		assert.equal(container.securityContext.procMount ?? "Default", "Default", "EXECUTOR_LAYOUT_DRIFT");
-		assert(workloadControlResourcesEqualV1(readResources(container, wanted.resources, index), wanted.resources), "EXECUTOR_LAYOUT_DRIFT");
+		assert(workloadControlResourcesEqualV1(readResources(container, wanted.resources, key, resourceIndex), wanted.resources), "EXECUTOR_LAYOUT_DRIFT");
 		assert.equal(container.securityContext.capabilities.add?.length ?? 0, 0, "EXECUTOR_LAYOUT_DRIFT");
 		for (const [key, value] of Object.entries(container.securityContext)) {
 			if (key in wanted.securityContext) continue;
