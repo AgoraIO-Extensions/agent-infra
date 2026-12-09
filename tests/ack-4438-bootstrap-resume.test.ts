@@ -414,7 +414,9 @@ test("a stale snapshot, foreign journal or unexpected live RBAC prevent the firs
 				snapshot,
 				io,
 			),
-		/journal source/u,
+		(error) =>
+			(error as Error & { failure?: { result?: string } }).failure?.result ===
+			"source-mismatch",
 	);
 	io.journal.source = probeJournalSource(desired, callerSha256);
 	const request = io.request;
