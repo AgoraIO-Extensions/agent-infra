@@ -382,7 +382,9 @@ test("current zero warning and the six original Deny receipts precede any probe 
 	assert.throws(
 		() =>
 			planBootstrapResume("probe-and-plan-rbac", original, desired, snapshot),
-		/journal and original caller/u,
+		(error) =>
+			(error as Error & { failure?: { result?: string } }).failure?.result ===
+			"missing-admission-context",
 	);
 });
 
