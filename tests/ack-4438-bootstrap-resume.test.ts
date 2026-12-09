@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
 	bootstrapObjects,
@@ -44,6 +45,9 @@ function fixture() {
 			resourceVersion: String(resourceVersion),
 			generation: 1,
 		},
+		...(original[Number(index)].kind === "ValidatingAdmissionPolicy"
+			? { spec: (original[Number(index)] as { spec: unknown }).spec }
+			: {}),
 	}));
 	const observed = (generation: number) => ({
 		observedGeneration: generation,
@@ -167,6 +171,9 @@ function installedAdmissions() {
 			apiVersion: object.apiVersion,
 			kind: object.kind,
 			metadata,
+			...(object.kind === "ValidatingAdmissionPolicy"
+				? { spec: (object as { spec: unknown }).spec }
+				: {}),
 		};
 		snapshot.live[index] = {
 			...object,
@@ -196,6 +203,7 @@ function simulatedInstaller(snapshot: Snapshot) {
 		writer: writerIdentity("10", "20"),
 		namespaceUid,
 		callerSha256,
+		patchDirectory: "/tmp",
 		journal,
 		save() {
 			saved = structuredClone(journal);
@@ -249,14 +257,18 @@ function simulatedInstaller(snapshot: Snapshot) {
 			assert.ok(object);
 			if (args[0] === "get") return response(object);
 			assert.equal(args[0], "patch");
-			assert.deepEqual(args.slice(3), [
-				"--type=json",
-				"--patch-file=/dev/stdin",
-				"-o",
-				"json",
-			]);
+			assert.equal(args[1], "validatingadmissionpolicy");
+			assert.equal(args[3], "--type=json");
+			assert.match(
+				args[4],
+				/^--patch-file=\/tmp\/probe-patch-[^/]+\/patch\.json$/u,
+			);
+			assert.deepEqual(args.slice(5), ["-o", "json"]);
 			const spec = object.spec as { matchConditions: { expression: string }[] };
-			const [uid, version, definition, patch] = input as {
+			const patchPath = args[4].slice("--patch-file=".length);
+			const [uid, version, definition, patch] = JSON.parse(
+				readFileSync(patchPath, "utf8"),
+			) as {
 				op: string;
 				path: string;
 				value: unknown;
@@ -434,6 +446,35 @@ test("the original caller verifies all six before any RBAC plan and retracts eac
 	);
 });
 
+test("a journal save failure after PATCH still retracts the acknowledged temporary Policy", () => {
+	const { original, snapshot } = installedAdmissions();
+	const { io, writes } = simulatedInstaller(snapshot);
+	const save = io.save;
+	let saves = 0;
+	io.save = () => {
+		saves += 1;
+		if (saves === 2) throw new Error("journal save failed");
+		save();
+	};
+	assert.throws(
+		() =>
+			planBootstrapResume(
+				"probe-and-plan-rbac",
+				original,
+				desired,
+				snapshot,
+				io,
+			),
+		/installer operation failed/u,
+	);
+	assert.equal(writes.length, 2);
+	assert.ok(io.journal.trials[0].opened && io.journal.trials[0].closed);
+	assert.equal(
+		io.journal.trials[0].closed.uid,
+		io.journal.trials[0].before.uid,
+	);
+});
+
 test("a generic authorization refusal stops RBAC and retracts only the acknowledged probe", () => {
 	const { original, snapshot } = installedAdmissions();
 	const { io, state, writes } = simulatedInstaller(snapshot);
@@ -482,7 +523,7 @@ test("a missing response stops before any attempted retraction or later policy",
 				snapshot,
 				io,
 			),
-		/PATCH failed/u,
+		/installer operation failed/u,
 	);
 	assert.equal(writes.length, 1);
 	assert.equal(io.journal.trials[0].opened, undefined);
@@ -493,7 +534,7 @@ test("a missing response stops before any attempted retraction or later policy",
 	);
 	assert.throws(
 		() => planBootstrapResume("retract-probe", original, desired, state, io),
-		/Missing temporary Policy write receipt/u,
+		/Policy revision drift/u,
 	);
 	assert.equal(writes.length, 1);
 });
@@ -515,7 +556,7 @@ test("only explicit retraction resolves an acknowledged temporary state", () => 
 				snapshot,
 				io,
 			),
-		/PATCH failed/u,
+		/installer operation failed/u,
 	);
 	assert.ok(io.journal.trials[0].opened);
 	assert.equal(io.journal.trials[0].closed, undefined);

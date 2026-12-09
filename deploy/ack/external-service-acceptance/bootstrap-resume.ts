@@ -8,6 +8,7 @@ import {
 	openSync,
 	readFileSync,
 	renameSync,
+	mkdtempSync,
 	unlinkSync,
 	writeFileSync,
 } from "node:fs";
@@ -176,6 +177,7 @@ export type InstallationAdmission = {
 	namespaceUid: string;
 	callerSha256: string;
 	journal: ProbeJournal;
+	patchDirectory: string;
 	save(): void;
 	request(
 		args: string[],
@@ -312,7 +314,8 @@ function policyHistory(
 ) {
 	const name = declaration.metadata.name;
 	const temporary = temporaryPolicy(declaration, caller, probeManifest(name));
-	let expected = revision({ ...declaration, metadata: receipt.metadata });
+	assert.ok(receipt.spec !== undefined, `Policy receipt spec missing: ${name}`);
+	let expected = revision({ ...receipt, spec: receipt.spec });
 	let pending: Trial | undefined;
 	for (const trial of journal.trials.filter((item) => item.name === name)) {
 		assert.ok(
@@ -389,25 +392,24 @@ function waitForGeneration(io: InstallationAdmission, expected: ObjectRecord, wr
 function changeMatch(io: InstallationAdmission, live: ObjectRecord, desired: ObjectRecord) {
 	const before = revision(live);
 	const name = desired.metadata.name;
-	const written = apiObject<ObjectRecord>(
-		io,
-		`Policy match PATCH failed: ${name}`,
-		[
-			"patch",
-			"validatingadmissionpolicy",
-			name,
-			"--type=json",
-			"--patch-file=/dev/stdin",
-			"-o",
-			"json",
-		],
-		[
+	const patch = [
 			{ op: "test", path: "/metadata/uid", value: before.uid },
 			{ op: "test", path: "/metadata/resourceVersion", value: before.resourceVersion },
 			{ op: "test", path: "/spec", value: live.spec },
 			{ op: "replace", path: matchPath, value: expression(desired) },
-		],
-	);
+	];
+	const patchDirectory = mkdtempSync(`${io.patchDirectory}/probe-patch-`);
+	const patchPath = `${patchDirectory}/patch.json`;
+	writeFileSync(patchPath, JSON.stringify(patch), { mode: 0o600 });
+	let written: ObjectRecord;
+	try {
+		written = apiObject<ObjectRecord>(io, `Policy match PATCH failed: ${name}`, [
+			"patch", "validatingadmissionpolicy", name, "--type=json",
+			`--patch-file=${patchPath}`, "-o", "json",
+		]);
+	} finally {
+		unlinkSync(patchPath);
+	}
 	checkPolicy(written, desired);
 	const after = revision(written);
 	verifyTransition(after, before, desired);
@@ -508,21 +510,22 @@ export function verifyReceiverDenials(
 		const trial: Trial = { name, before: revision(live) };
 		io.journal.trials.push(trial);
 		io.save();
-		trial.opened = changeMatch(io, live, temporary);
-		io.save();
 		let failure: unknown;
 		try {
+			trial.opened = changeMatch(io, live, temporary);
+			try { io.save(); } catch (error) { failure = error; throw error; }
 			waitForGeneration(io, temporary, trial.opened);
 			return observeDenial(io, name, manifest);
 		} catch (error) {
-			failure = error;
+			failure = failure ?? error;
 			throw error;
 		} finally {
-			try {
-				retract(io, declaration, temporary, trial);
-			} catch (error) {
-				if (!failure) throw error;
-				throw new Error(`${safeError(failure)}; retraction stopped: ${safeError(error)}`);
+			if (trial.opened && !trial.closed) {
+				try {
+					retract(io, declaration, temporary, trial);
+				} catch (error) {
+					throw new Error(`${safeError(failure ?? error)}; retraction stopped: ${safeError(error)}`);
+				}
 			}
 		}
 	});
@@ -727,10 +730,9 @@ export function planBootstrapResume(
 }
 
 function safeError(error: unknown) {
-	if (!(error instanceof Error)) return "invalid evidence";
-	if ("errno" in error && "code" in error)
-		return `installer file or lock error (${String(error.code)})`;
-	return error.message;
+	if (error instanceof Error && "code" in error)
+		return `installer operation failed (${String(error.code)})`;
+	return "installer operation failed";
 }
 
 function verifyAbsentRBAC(admission: InstallationAdmission, rbac: ObjectRecord[]) {
@@ -849,6 +851,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 				writer,
 				namespaceUid,
 				callerSha256,
+				patchDirectory: dirname(journalPath),
 				journal: file.journal,
 				save: file.save,
 				request: (args, manifest) =>

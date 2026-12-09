@@ -558,13 +558,15 @@ test("the observed Deployment Policy fixes both Kubernetes CEL warnings and enfo
 		(item) => item.kind === "ValidatingAdmissionPolicyBinding",
 	);
 	assert.equal(bindings.length, 6);
+	const bindingUids = new Map<string, string>();
 	const lastBinding = bindings.at(-1);
 	assert.ok(lastBinding);
 	assert.equal(lastBinding.metadata.name, policyName("Ingress"));
 	for (const binding of bindings.slice(0, -1)) {
 		assert.ok("spec" in binding);
 		assert.deepEqual(binding.spec.validationActions, ["Deny"]);
-		create(binding);
+		const written = create(binding);
+		bindingUids.set(binding.metadata.name, written.metadata.uid);
 	}
 	const manifests = declaredObjects().objects;
 	const runtimeProbes = Object.keys(resourceTypes).map((kind) => {
@@ -645,7 +647,11 @@ test("the observed Deployment Policy fixes both Kubernetes CEL warnings and enfo
 			const manifest = runtimeProbes.at(-1);
 			assert.ok(manifest);
 			assert.equal(kubectl(privileged, probeArgs, invalid(manifest)).status, 0);
-			create(lastBinding);
+			const writtenLastBinding = create(lastBinding);
+			bindingUids.set(
+				lastBinding.metadata.name,
+				writtenLastBinding.metadata.uid,
+			);
 			await awaitProbe(() => {
 				kindDenial(kubectl(privileged, probeArgs, invalid(manifest)), manifest);
 			});
@@ -658,9 +664,8 @@ test("the observed Deployment Policy fixes both Kubernetes CEL warnings and enfo
 			for (const binding of bindings) {
 				const bindingName = (binding as { metadata: { name: string } }).metadata
 					.name;
-				const bindingUid = (binding as { metadata: { uid?: string } }).metadata
-					.uid;
-				assert.ok(bindingUid);
+				const bindingUid = bindingUids.get(bindingName);
+				assert.ok(bindingUid, bindingName);
 				const present = kubectl(connection, [
 					"get",
 					"validatingadmissionpolicybinding",
@@ -814,6 +819,7 @@ test("the observed Deployment Policy fixes both Kubernetes CEL warnings and enfo
 					writer,
 					namespaceUid,
 					callerSha256,
+					patchDirectory: "/tmp",
 					journal,
 					save() {},
 					request: (args, input) => kubectl(user, args, input),
