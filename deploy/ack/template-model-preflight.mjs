@@ -867,6 +867,8 @@ export function observeTemplatePreflightLayout(job, expected, observed, pvc, ser
 		for (const [index, wanted] of value.entries())
 			for (const [field, item] of Object.entries(wanted)) assertProjection(comparison[key][index], { [field]: item }, containerDrift(field));
 	}
+	if (expected.pod.spec.initContainers === undefined)
+		assert(observed.spec.initContainers === undefined, layoutDrift("CONTAINERS"));
 	const placement = assertTemplatePreflightPlacement(job, observed, node);
 	assert(!observed.spec.hostPID && !observed.spec.hostIPC && !observed.spec.hostNetwork && !observed.spec.ephemeralContainers?.length, layoutDrift("POD_ISOLATION"));
 	assert(observed.spec.runtimeClassName === undefined, layoutDrift("RUNTIME_CLASS"));
