@@ -9,7 +9,6 @@ import { parseAllDocuments } from "yaml";
 import { canonicalJsonValueV1 } from "../../packages/platform-core/src/workload-network-policy.ts";
 import { decodeHelmRelease } from "./copy-helm-history.ts";
 import { oidcKubeconfig } from "./github-oidc-credential.ts";
-import { assertTarget } from "./isolated-maintenance.ts";
 
 const namespace = "ack-community-m1-4405";
 const directoryName = "agent-infra-directory";
@@ -170,6 +169,14 @@ function current(kube: Kubectl, kind: string, name: string) {
 	const object = get(kube, kind, name);
 	requireValue(object && !object.metadata.deletionTimestamp, "OBJECT_UNAVAILABLE");
 	return object;
+}
+
+function assertDirectoryTarget(target: Binding["input"]["target"], cluster: JsonObject, installed: JsonObject) {
+	requireValue(target.namespace === namespace && installed.metadata?.name === namespace &&
+		target.namespaceUid && target.namespaceUid === installed.metadata.uid &&
+		target.clusterUid && target.clusterUid === cluster.metadata?.uid &&
+		target.installationId && target.installationId === installed.metadata?.labels?.["agent-infra.agora.io/bootstrap-id"] &&
+		!cluster.metadata?.deletionTimestamp && !installed.metadata?.deletionTimestamp, "TARGET_MISMATCH");
 }
 
 function bytes(object: JsonObject, key: string) {
@@ -358,12 +365,7 @@ function readBaseline(kube: Kubectl, binding: Binding) {
 		"INPUT_CHANGED",
 	);
 	try {
-		assertTarget(
-			input.target,
-			"",
-			current(kube, "namespace", "kube-system"),
-			current(kube, "namespace", namespace),
-		);
+		assertDirectoryTarget(input.target, current(kube, "namespace", "kube-system"), current(kube, "namespace", namespace));
 	} catch {
 		throw new DirectoryTlsError("ACK_4405_DIRECTORY_TLS_TARGET_MISMATCH");
 	}
