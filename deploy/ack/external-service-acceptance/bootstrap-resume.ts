@@ -716,7 +716,9 @@ export function planBootstrapResume(
 		verifyAbsentRBAC(admission, create);
 	} else if (recovering && admission) {
 		verifyAbsentRBAC(admission, desired.slice(12));
-		if (!retraction) throw controlledFailure({ phase: "probe", object: "retraction", result: "missing-pending-retraction", exit: "unknown" });
+		if (!retraction && admission.journal.trials.some((trial) => !trial.closed))
+			throw controlledFailure({ phase: "probe", object: "retraction", result: "missing-pending-retraction", exit: "unknown" });
+		if (!retraction) return { patch, denials, create: [] };
 		for (const pair of pairs) {
 			const name = pair.declaration.metadata.name;
 			const current = livePolicy(admission, name);
