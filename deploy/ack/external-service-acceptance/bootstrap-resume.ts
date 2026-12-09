@@ -702,6 +702,13 @@ export function planBootstrapResume(
 		const existing = live[index];
 		if (item.kind === policy && admission && caller && useJournal) {
 			assert.ok(existing, `Missing original Policy: ${item.metadata.name}`);
+			if (recovering && admission.journal.trials.some((trial) => trial.name === item.metadata.name && trial.closed === undefined && existing && same(definition(existing), definition(item)))) {
+				const pending = admission.journal.trials.find((trial) => trial.name === item.metadata.name && trial.closed === undefined);
+				if (pending?.opened) {
+					pending.closed = revision(existing);
+					admission.save();
+				}
+			}
 			const history = policyHistory(item, receipt, admission.journal, caller, recovering);
 			checkPolicy(existing, history.declaration);
 			verifyRevision(revision(existing), history.expected, item.metadata.name);
