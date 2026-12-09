@@ -4,7 +4,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
-	cacheGroupOverflow,
 	deriveImageBindings,
 	releaseImageDigests,
 } from "../deploy/ack/release-image-bindings.ts";
@@ -216,26 +215,6 @@ test("release image digests map the template, RuntimeHost and Worker receipts", 
 	const invalid = structuredClone(manifests);
 	invalid["templates-amd64"].images.codex.digest = "sha256:short";
 	assert.throws(() => releaseImageDigests(invalid), /DEPLOY_RELEASE_INVALID/u);
-});
-
-test("cache group overflow reads only the renderer's two counts", () => {
-	// Node prints the throwing source line above an uncaught error.
-	const source = `\`CACHE_GROUP_LIMIT_EXCEEDED: ${"$"}{boundTemplates.size} > ${"$"}{maxGroups}\``;
-	assert.deepEqual(
-		cacheGroupOverflow(
-			`file:///render-values.mjs:181\nif (x) throw new Error(${source});\n\nError: CACHE_GROUP_LIMIT_EXCEEDED: 106 > 102\n    at x`,
-		),
-		{ groups: 106, limit: 102 },
-	);
-	assert.equal(cacheGroupOverflow(source), undefined);
-	assert.equal(
-		cacheGroupOverflow("IMAGE_TEMPLATE_BINDINGS_INVALID"),
-		undefined,
-	);
-	assert.equal(
-		cacheGroupOverflow("CACHE_GROUP_LIMIT_EXCEEDED: 1234567890 > 102"),
-		undefined,
-	);
 });
 
 test("a baseline file is read from the current or a retained adopted baseline", (t) => {

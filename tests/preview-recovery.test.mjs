@@ -629,6 +629,11 @@ test("the real preview CLI rechecks recovery before the original first write and
 			],
 		),
 		["late-marker", "PREVIEW_RECOVERY_TARGET_INVALID", 1],
+		[
+			"dependency-failed",
+			"error codes: PREVIEW_FIXTURE_BUILD_FAILED\nPREVIEW_DEPLOYMENT_FAILED",
+			1,
+		],
 		["late-pvc", "PREVIEW_RECOVERY_OCCUPIED", 2],
 		...[
 			"pull-deleted",
@@ -738,6 +743,18 @@ test("the real preview CLI rechecks recovery before the original first write and
 			mode,
 		);
 		assert.equal(receipts.at(-1).passed, !error, mode);
+		if (mode === "dependency-failed") {
+			assert.deepEqual(
+				receipts.at(-1).errorCodes,
+				["PREVIEW_FIXTURE_BUILD_FAILED"],
+				mode,
+			);
+			for (const text of [run.stdout, run.stderr])
+				assert(
+					!text.includes("preview.internal") && !text.includes("SECRET_X"),
+					mode,
+				);
+		} else assert.equal(receipts.at(-1).errorCodes, undefined, mode);
 		assert.deepEqual(
 			readFileSync(file + ".summary", "utf8")
 				.trim()

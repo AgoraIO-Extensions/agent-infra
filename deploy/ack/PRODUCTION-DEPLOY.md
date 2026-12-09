@@ -58,7 +58,6 @@ API、Worker 行数，Summary 显示为 `Image bindings` 一行；使用部署�
 | `DEPLOY_IMAGE_BINDINGS_BASE_INVALID` | 底稿不是可用的绑定文件；在部署仓库提交该 tag 的绑定文件 |
 | `DEPLOY_VERSION_UNPUBLISHED` | 发布回执缺少镜像；重新发布该 tag |
 | `DEPLOY_STEP_FAILED`，内部 Registry 核对列出 `missing <镜像>@<digest>` | 先将该 digest 同步到内部 Registry |
-| `DEPLOY_CACHE_GROUP_LIMIT_EXCEEDED` | 渲染的模板绑定所需 ImageCache 组数超过上限。执行器不裁剪保留行，也不提高上限；在部署仓库提交经评审、已裁剪的绑定文件 |
 
 ## 退场具名旧预检接收者
 

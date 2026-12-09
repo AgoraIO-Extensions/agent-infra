@@ -64,6 +64,7 @@ import {
 	utcNow,
 	withLeases,
 } from "../scripts/dev-agents/state.mjs";
+import { ASK_FIELDS } from "./dev-agents-patrol-harness.mjs";
 
 const now = new Date("2026-12-02T12:00:00Z");
 const hoursAgo = (hours) =>
@@ -504,7 +505,12 @@ test("only Codex threads are woken, whatever a Kiro session's lease says", () =>
 		status: "open",
 		waiting: [105],
 		wait: { kind: "person" },
-		ask: { who: "user", action: "确认是否删除 PVC", reason: "irreversible" },
+		ask: {
+			who: "user",
+			action: "确认是否删除 PVC",
+			reason: "irreversible",
+			...ASK_FIELDS,
+		},
 		checkAt: utcNow(now),
 	};
 	assert.deepEqual(checkWakeups([due], options), []);
@@ -1707,7 +1713,12 @@ test("only a person's task goes to the user, and an older one goes back to its o
 		updatedAt: hoursAgo(1),
 		waiting: [101],
 		wait: { kind: "person" },
-		ask: { who: "user", action: "确认 c7 三步批次", reason: "identity" },
+		ask: {
+			who: "user",
+			action: "确认 c7 三步批次",
+			reason: "identity",
+			...ASK_FIELDS,
+		},
 	};
 	const external = {
 		...user,
@@ -1717,6 +1728,7 @@ test("only a person's task goes to the user, and an older one goes back to its o
 			who: "Relay 网关运行方",
 			action: "查两段请求的上游耗时",
 			reason: "external",
+			...ASK_FIELDS,
 		},
 	};
 	const older = {
@@ -1741,7 +1753,12 @@ test("only a person's task goes to the user, and an older one goes back to its o
 		key: "human-4900",
 		waiting: [102],
 		wait: undefined,
-		ask: { who: "user", action: "确认旧批次可以删除", reason: "irreversible" },
+		ask: {
+			who: "user",
+			action: "确认旧批次可以删除",
+			reason: "irreversible",
+			...ASK_FIELDS,
+		},
 	};
 	const run = (at) =>
 		evaluate(
@@ -1761,11 +1778,11 @@ test("only a person's task goes to the user, and an older one goes back to its o
 	);
 	assert.match(
 		human[0].text,
-		/^需要你：确认 c7 三步批次（#101；只有用户本人能做的身份动作）。$/,
+		/^需要你：确认 c7 三步批次（#101；只有用户本人能做的身份动作）。推荐：同意。不做会怎样：这一步一直停着。可回退：否；没有答复期限。key：human-4455。答复方式：在任意会话说出答复，由该会话执行 `node scripts\/dev-agents\/state\.mjs answer human-4455 "<答复>" --from user`。$/,
 	);
 	assert.match(
 		human[1].text,
-		/^需要外部方 Relay 网关运行方：查两段请求的上游耗时（#103；新登记）。$/,
+		/^需要外部方 Relay 网关运行方：查两段请求的上游耗时（#103；新登记）。推荐：同意。不做会怎样：这一步一直停着。可回退：否；没有答复期限。key：human-4564。答复方式：在任意会话说出答复，由该会话执行 `node scripts\/dev-agents\/state\.mjs answer human-4564 "<答复>" --from user`。$/,
 	);
 	// Both the older free-text record and the legacy ask without a wait go
 	// back to their owners; neither reaches the user.
@@ -1811,7 +1828,7 @@ test("only a person's task goes to the user, and an older one goes back to its o
 	);
 	assert.match(
 		due[0].text,
-		/--who user\|<外部方> --action "<做什么>" --reason irreversible\|identity\|scope\|external/,
+		/没有按 ADR-0064 写给用户本人（没有写明谁、做什么、为什么只能由人做）.*--who user\|<外部方> --action "<一句请求，80 字以内>" --reason irreversible\|identity\|scope\|external --recommend "<推荐答案>" --if-not "<不做会怎样>"/,
 	);
 	assert.deepEqual(
 		unclassifiedWakeups(first.unclassified, {
@@ -2208,7 +2225,12 @@ test("a reply that waits for the user needs a registered task for the user", () 
 		openBlocker("human-4455", {
 			agent: "main",
 			issue: 4455,
-			ask: { who: "user", action: "确认 c7 三步批次", reason: "identity" },
+			ask: {
+				who: "user",
+				action: "确认 c7 三步批次",
+				reason: "identity",
+				...ASK_FIELDS,
+			},
 			dir,
 			now,
 		});
@@ -2226,6 +2248,7 @@ test("a reply that waits for the user needs a registered task for the user", () 
 				who: "共享 SSO 发布方",
 				action: "上线已审合的两条 OIDC 路由",
 				reason: "external",
+				...ASK_FIELDS,
 			},
 			dir,
 			now,
@@ -2239,6 +2262,7 @@ test("a reply that waits for the user needs a registered task for the user", () 
 				who: "ACK 原集群安装者",
 				action: "完成专用 A/B 验收接收端的安装",
 				reason: "external",
+				...ASK_FIELDS,
 			},
 			dir,
 			now,

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, type ExecFileSyncOptions } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFileSync, closeSync, lstatSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, fstatSync, lstatSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
@@ -26,6 +26,7 @@ import { previewNamespace, previewSlot, type PreviewSlot } from "./preview-slot.
 import { completedAttempt, updateSlot } from "./preview-slot-writer.ts";
 import { main as previewStatus, previewRun, previewSource } from "./preview-status.ts";
 import { checkoutSource } from "./source-checkout.ts";
+import { stepErrorCodes, stepErrorCodesText } from "./step-error-codes.ts";
 
 const repository = "AgoraIO-Extensions/agent-infra";
 const gitSha = /^[a-f0-9]{40}$/u;
@@ -132,6 +133,45 @@ export function savePreviewLog(file: string, run: string, attempt: string, save:
 	}
 }
 
+export function previewFailureCode(error: unknown): string {
+	const message = error instanceof Error ? error.message : "";
+	return /^(PREVIEW_[A-Z_]+)(?::\s|$)/u.exec(message)?.[1] ?? "PREVIEW_DEPLOYMENT_FAILED";
+}
+
+// A child process failure carries its output on the error or its cause chain. Only the
+// error codes of that output reach the public result (workflow Spec §10.3).
+export function previewStepErrorCodes(error: unknown): string[] | undefined {
+	const parts: string[] = [];
+	let step = false;
+	let level: unknown = error;
+	for (let depth = 0; depth <= 4 && level !== null && typeof level === "object"; depth++) {
+		for (const key of ["stdout", "stderr"]) {
+			if (!Object.hasOwn(level, key)) continue;
+			step = true;
+			const value: unknown = (level as Record<string, unknown>)[key];
+			if (typeof value === "string") parts.push(value);
+			else if (Buffer.isBuffer(value)) parts.push(value.toString("utf8"));
+		}
+		level = (level as { cause?: unknown }).cause;
+	}
+	return step ? stepErrorCodes(parts.join("\n")) : undefined;
+}
+
+// A child writing to the private log fails with the output it wrote there, so the result
+// still lists that step's error codes while the text stays in the log.
+export function loggedChild(file: string, fd: number, command: string, args: string[], options: Omit<ExecFileSyncOptions, "stdio">) {
+	const start = fstatSync(fd).size;
+	try {
+		execFileSync(command, args, { ...options, stdio: ["ignore", fd, fd] });
+	} catch (error) {
+		let stdout = "";
+		try {
+			stdout = readFileSync(file).subarray(start).toString("utf8");
+		} catch {}
+		throw Object.assign(error as Error, { stdout });
+	}
+}
+
 type DestroyObservation = ReturnType<typeof observeDestroyTarget>;
 type DestroyTarget = Pick<DestroyObservation, "namespaceHash" | "versionHash"> & {images: ReturnType<typeof installedPreviewImages>};
 
@@ -205,7 +245,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv) {
 		...previewRun(original.GITHUB_RUN_ID, original.GITHUB_RUN_ATTEMPT), executor: original.GITHUB_SHA, privateSha: original.PREVIEW_PRIVATE_SHA,
 		sourceSha: inputs.sourceSha, branchSha256: branchHash(inputs.branch), namespace, ...inputs.recovery,
 	} : undefined;
-	const result: { slot: PreviewSlot; command: string; passed: boolean; revision?: number; sourceSha?: string; logParts?: number; accept?: PreviewAcceptance; piCheckpointPodLoss?: { boundary: "midturn" | "after-confirm"; deletion: "accepted" }; state?: "destroyed" | "empty" | "namespace-prepared" | "replacement-prepared"; namespace?: string; namespaceUid?: string } = {
+	const result: { slot: PreviewSlot; command: string; passed: boolean; revision?: number; sourceSha?: string; logParts?: number; accept?: PreviewAcceptance; piCheckpointPodLoss?: { boundary: "midturn" | "after-confirm"; deletion: "accepted" }; state?: "destroyed" | "empty" | "namespace-prepared" | "replacement-prepared"; namespace?: string; namespaceUid?: string; errorCodes?: string[] } = {
 		slot: inputs.slot, command: inputs.command, passed: false,
 	};
 	const kube = (args: string[], input?: string) => execFileSync("kubectl",
@@ -377,7 +417,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv) {
 				await verifyPreviewPullImages(slot, target, { postgresImage: approved.postgresImage });
 				const filters = ["--filter", "@agent-infra/platform-core...", "--filter", "@agent-infra/agent-runtime...",
 					"--filter", "@agent-infra/model-catalog...", "--filter", "@agent-infra/image-registry..."];
-				const dependency = (args: string[]) => execFileSync("pnpm", args, { env, cwd: checkout, timeout: 15 * 60_000, stdio: ["ignore", fd, fd] });
+				const dependency = (args: string[]) => loggedChild(log, fd, "pnpm", args, { env, cwd: checkout, timeout: 15 * 60_000 });
 				dependency(["install", "--frozen-lockfile", "--ignore-scripts", "--filter", ".", "--filter", "@agent-infra/platform-worker", ...filters]);
 				dependency([...filters, "run", "build"]);
 				const { applyPreviewHelm } = await import(pathToFileURL(join(checkout, "deploy/ack/preview-helm-write.ts")).href);
@@ -439,6 +479,13 @@ export async function deployPreview(original: NodeJS.ProcessEnv) {
 			}
 		}
 		result.passed = true;
+	} catch (error) {
+		const codes = previewStepErrorCodes(error);
+		if (codes) result.errorCodes = codes;
+		try {
+			appendFileSync(fd, (error instanceof Error ? error.stack ?? error.message : String(error)) + "\n");
+		} catch {}
+		throw error;
 	} finally {
 		closeSync(fd);
 		try {
@@ -454,6 +501,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv) {
 				if (original.GITHUB_STEP_SUMMARY) appendFileSync(original.GITHUB_STEP_SUMMARY, JSON.stringify(recovery) + "\n");
 			}
 			console.log(JSON.stringify(result));
+			if (result.errorCodes) console.error(stepErrorCodesText(result.errorCodes));
 			if (original.GITHUB_STEP_SUMMARY) appendFileSync(original.GITHUB_STEP_SUMMARY, JSON.stringify(result) + "\n");
 		}
 	}
@@ -467,8 +515,7 @@ if (import.meta.main) {
 			await deployPreview(process.env);
 		}
 	} catch (error) {
-		const message = error instanceof Error ? error.message : "";
-		console.error(/^PREVIEW_[A-Z_]+$/u.test(message) ? message : "PREVIEW_DEPLOYMENT_FAILED");
+		console.error(previewFailureCode(error));
 		process.exitCode = 1;
 	}
 }

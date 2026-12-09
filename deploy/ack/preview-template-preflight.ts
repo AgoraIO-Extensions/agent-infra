@@ -100,8 +100,9 @@ export function measurePreparedPreviewJobs({ prepared, stage, workspace, env, lo
 				break;
 			}
 			// An interrupted runner or incomplete cleanup can leave owned objects. Do not start another mutation.
-			assert(result.status !== null && !result.error && !result.stderr.toString().includes("PREFLIGHT_CLEANUP_FAILED") &&
-				!result.stdout.toString().includes("PREFLIGHT_CLEANUP_FAILED") && attempt < attempts, "PREVIEW_PREFLIGHT_MEASUREMENT_FAILED");
+			if (!(result.status !== null && !result.error && !result.stderr.toString().includes("PREFLIGHT_CLEANUP_FAILED") &&
+				!result.stdout.toString().includes("PREFLIGHT_CLEANUP_FAILED") && attempt < attempts))
+				throw new Error("PREVIEW_PREFLIGHT_MEASUREMENT_FAILED", { cause: { stdout: result.stdout, stderr: result.stderr } });
 		}
 	}
 	return measurements;

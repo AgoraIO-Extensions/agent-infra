@@ -39,9 +39,11 @@ import {
 	requiredCheckResult,
 } from "./pr-blockers.mjs";
 import {
+	ASK_ACTION_MAX,
 	ASK_REASONS,
 	addNotice,
 	applyOwners,
+	askProblems,
 	blockerExpired,
 	builtinBlocker,
 	CHECK_HOURS,
@@ -51,6 +53,7 @@ import {
 	codexSessions,
 	LEASE_HOURS,
 	lastTurnAt,
+	lastTurnCwd,
 	listBlockers,
 	markBlocked,
 	moveNotices,
@@ -370,12 +373,20 @@ function askFinding(record, ask, now) {
 	const hours = Math.max(0, Math.floor(hoursSince(since, now)));
 	const own = ask.who === "user";
 	const reminders = Math.floor(hours / EXTERNAL_REMINDER_HOURS);
+	// The request with its Issues and why only a person can act, then the
+	// recommended answer and what happens if it is not done, then the key the
+	// task is registered under and how to answer it from any session
+	// (ADR-0064).
+	const context = own
+		? ASK_REASONS[ask.reason]
+		: reminders === 0
+			? "新登记"
+			: `已等 ${hours} 小时没有更新，可以去催一下`;
+	const deadline = ask.deadline ? `答复期限：${ask.deadline}` : "没有答复期限";
 	return {
 		key: `ask-${record.key}`,
 		state: own ? "user" : `external:${reminders}`,
-		text: own
-			? `需要你：${ask.action}（${list}；${ASK_REASONS[ask.reason]}）。`
-			: `需要外部方 ${ask.who}：${ask.action}（${list}；${reminders === 0 ? "新登记" : `已等 ${hours} 小时没有更新，可以去催一下`}）。`,
+		text: `${own ? "需要你" : `需要外部方 ${ask.who}`}：${ask.action}（${list}；${context}）。推荐：${clause(ask.recommend)}。不做会怎样：${clause(ask.ifNot)}。可回退：${ask.reversible ? "是" : "否"}；${deadline}。key：${record.key}。答复方式：在任意会话说出答复，由该会话执行 \`node scripts/dev-agents/state.mjs answer ${record.key} "<答复>" --from user\`。`,
 		sessions: [],
 		human: true,
 	};
@@ -396,12 +407,18 @@ function ownerSessions(record, { owners, sessionStatus }) {
 }
 
 // unclassifiedWakeups() asks, once a day, the owner of each blocker the patrol
-// cannot check to declare it again: an older person's task without who, what
-// and why or without a wait condition, or a blocker without a wait condition.
+// cannot check to declare it again: a person's task not written for the user
+// (ADR-0064) or without a wait condition, or a blocker without a wait
+// condition.
 // A `pr-<n>` key an older state.mjs accepted with a leading zero or past the
 // safe integers (#5344). It cannot be registered again under that key, so its
 // owner resolves it and, still waiting on the PR, registers the canonical key.
 const legacyPullKey = (key) => /^pr-\d+$/.test(key) && !builtinBlocker(key);
+// A value as one shell word: the registration commands the patrol prints are
+// run as they are, so text with quotes, backticks or `$(` stays a literal.
+const shellWord = (value) => `'${String(value).replaceAll("'", "'\\''")}'`;
+// The options of a person's task written for the user (ADR-0064).
+const ASK_USAGE = `--who user|<外部方> --action "<一句请求，${ASK_ACTION_MAX} 字以内>" --reason ${Object.keys(ASK_REASONS).join("|")} --recommend "<推荐答案>" --if-not "<不做会怎样>" --workaround "<考虑过的绕过方式，为什么不能自己绕过>" --reversible yes|no`;
 
 function legacyPullText(record, issue, resolve) {
 	const number = positiveNumber(record.key.slice(3).replace(/^0+(?=\d)/, ""));
@@ -421,9 +438,16 @@ export function unclassifiedWakeups(
 	const due = [];
 	for (const record of records) {
 		const human = record.key.startsWith("human-");
-		// One registered before wait conditions already says who does what and
-		// why; declaring it again as it is adds the condition.
+		// One registered before wait conditions that is written for the user
+		// (ADR-0064) is declared again as it is, which adds the condition; any
+		// other person's task is told what it lacks.
 		const ask = human ? validAsk(record.ask) : null;
+		const missing =
+			human && !ask
+				? record.ask
+					? askProblems(record.ask)
+					: ["没有写明谁、做什么、为什么只能由人做"]
+				: [];
 		for (const session of ownerSessions(record, { owners, sessionStatus })) {
 			const id = `${session}|unclassified-${record.key}|${day}`;
 			if (woken[id]) continue;
@@ -437,9 +461,9 @@ export function unclassifiedWakeups(
 				text: legacyPullKey(record.key)
 					? legacyPullText(record, issue, resolve)
 					: ask
-						? `巡检：卡点 ${record.key} 是声明等待条件之前登记的人工事项，巡检不会把它推送给用户。仍需要人做，用 \`node scripts/dev-agents/state.mjs blocker open ${record.key} --agent main --issue ${issue} --who "${ask.who}" --action "${ask.action}" --reason ${ask.reason}\` 重新登记；已不需要就${resolve}。`
+						? `巡检：卡点 ${record.key} 是声明等待条件之前登记的人工事项，巡检不会把它推送给用户。仍需要人做，用 \`node scripts/dev-agents/state.mjs blocker open ${record.key} --agent main --issue ${issue} --who ${shellWord(ask.who)} --action ${shellWord(ask.action)} --reason ${ask.reason} --recommend ${shellWord(ask.recommend)} --if-not ${shellWord(ask.ifNot)} --workaround ${shellWord(ask.workaround)} --reversible ${ask.reversible ? "yes" : "no"}\` 重新登记；已不需要就${resolve}。`
 						: human
-							? `巡检：卡点 ${record.key} 没有写明谁、做什么、为什么只能由人做，巡检不会把它推送给用户。只有四种原因可以等人：${Object.values(ASK_REASONS).join("、")}。属于其中一种，用 \`node scripts/dev-agents/state.mjs blocker open ${record.key} --agent main --issue ${issue} --who user|<外部方> --action "<做什么>" --reason ${Object.keys(ASK_REASONS).join("|")}\` 重新登记；不属于就自己处理，${resolve}。`
+							? `巡检：卡点 ${record.key} 没有按 ADR-0064 写给用户本人（${missing.join("；")}），巡检不会把它推送给用户。只有四种原因可以等人：${Object.values(ASK_REASONS).join("、")}。属于其中一种，用 \`node scripts/dev-agents/state.mjs blocker open ${record.key} --agent main --issue ${issue} ${ASK_USAGE}\` 重新登记，编号和细节写进 Issue 评论；不属于就自己处理，${resolve}。`
 							: `巡检：卡点 ${record.key} 没有等待条件，巡检判断不了它何时解除，也不会推送给用户。用 \`node scripts/dev-agents/state.mjs blocker open ${record.key} --agent main --issue ${issue} --wait ${WAIT_CONDITIONS.join("|")}\` 补登记（event 加 \`--conclusion "<在等什么>"\`，可加 \`--check-at <带时区的 ISO 时间>\`）；已不需要就${resolve}。`,
 			});
 		}
@@ -968,7 +992,9 @@ const scopeOf = (key) =>
 						? "claims"
 						: key.startsWith("blocked-")
 							? "blocked"
-							: key;
+							: key.startsWith("workdir-")
+								? "workdir"
+								: key;
 
 // mergedPullState() is the state a PR's one finding has when it reports what
 // the old PR scan (`scan`) and the old blocker diagnosis (`diagnosis`) had
@@ -1366,6 +1392,34 @@ export function blockedFindings(owners, { sessionStatus }) {
 			human: true,
 		};
 	});
+}
+
+// workdirFindings() is pure: a Codex session that owns open Issues and can
+// still work, but whose last turn ran in a directory that no longer exists
+// (its worktree was cleaned up), is told where to go on, once per directory
+// (#5454). Its hooks run from their own checkout meanwhile.
+export function workdirFindings(owners, { sessionStatus, cwdOf, exists }) {
+	const sessions = new Map();
+	for (const [issue, owner] of Object.entries(owners)) {
+		const session = owner?.session;
+		if (!UUID.test(String(session ?? ""))) continue;
+		if (!["active", "idle"].includes(sessionStatus(session))) continue;
+		sessions.set(session, [...(sessions.get(session) ?? []), Number(issue)]);
+	}
+	const findings = [];
+	for (const [session, issues] of sessions) {
+		const cwd = cwdOf(session);
+		if (typeof cwd !== "string" || exists(cwd)) continue;
+		issues.sort((a, b) => a - b);
+		findings.push({
+			key: `workdir-${session}`,
+			state: cwd,
+			text: `巡检：本会话最近一个回合的工作目录 ${cwd} 已不存在（例如所在的 worktree 已被清理），本会话负责 ${issueList(issues)}。hook 改按它自己所在的 checkout 为本会话续租约、注入通知。下一步：\`cd\` 到仍存在的 worktree 继续，或按开发 Harness 用 \`node scripts/dev-preflight.mjs worktree <目录> <分支>\` 从最新 main 新建一个；不要在已删除的目录里运行命令。`,
+			sessions: [session],
+			human: false,
+		});
+	}
+	return findings;
 }
 
 const claimedRecently = (at, now) =>
@@ -1960,6 +2014,8 @@ export function codexDesktopAdapter() {
 		sessions: () => codexSessions(home),
 		blocked: (path) => sessionBlocked(path),
 		turnAt: (path) => lastTurnAt(path),
+		// The working directory of the rollout's last turn; null when unknown.
+		turnCwd: (path) => lastTurnCwd(path),
 		objective: (id) => threadObjective(home, id),
 		cliPath: () => launchdCodexCliPath(),
 		freeBytes: (path) => {
@@ -2157,7 +2213,28 @@ export async function patrol({
 			...Object.values(cache).map((item) => item?.session),
 			...[...(claims?.values() ?? [])].map((item) => item.claim),
 		]);
-		markBlocked(snapshot.sessions, owning, codex.blocked, codex.turnAt);
+		// A turn time this round cannot read is the one read the round before,
+		// so a read error leaves the session's status as it was (#5435).
+		const turnsPath = join(dir, "patrol", "turns.json");
+		let turns = {};
+		try {
+			turns = readJson(turnsPath, {});
+		} catch {
+			// A corrupt file holds no earlier turn times.
+		}
+		markBlocked(snapshot.sessions, owning, codex.blocked, codex.turnAt, (id) =>
+			Object.hasOwn(turns, id) ? turns[id] : undefined,
+		);
+		if (!dryRun) {
+			const read = {};
+			for (const id of owning) {
+				const entry = snapshot.sessions.get(id);
+				if (entry?.turnUnread && Object.hasOwn(turns, id)) read[id] = turns[id];
+				else if (!entry?.turnUnread && entry?.turnAt !== undefined)
+					read[id] = entry.turnAt;
+			}
+			writeJson(turnsPath, read);
+		}
 		// With the Issues read, routing uses only open Issues and their §5.3
 		// owners; without them, the cache as it is.
 		const reconciled = claims ? reconcileOwners(cache, claims, status) : null;
@@ -2253,6 +2330,29 @@ export async function patrol({
 		if (blocked) {
 			outcome.findings.push(...blocked);
 			outcome.evaluated.push("blocked");
+		}
+		{
+			const cwds = new Map();
+			outcome.findings.push(
+				...workdirFindings(snapshot.owners, {
+					sessionStatus: status,
+					cwdOf: (id) => {
+						if (!cwds.has(id)) {
+							const entry = snapshot.sessions.get(id);
+							let cwd = null;
+							try {
+								cwd = entry?.path ? codex.turnCwd(entry.path) : null;
+							} catch {
+								// An unreadable rollout says nothing about the directory.
+							}
+							cwds.set(id, cwd);
+						}
+						return cwds.get(id);
+					},
+					exists: (path) => existsSync(path),
+				}),
+			);
+			outcome.evaluated.push("workdir");
 		}
 		if (takeover) {
 			outcome.findings.push(...takeover.findings);

@@ -67,9 +67,3 @@ export function deriveImageBindings(base: Uint8Array, digests: ImageDigests): { 
 	const derived = { ...value, digests: { ...digests }, bindings: { ...value.bindings, api, worker } };
 	return { bytes: Buffer.from(`${JSON.stringify(derived, null, 2)}\n`), rows: { api: api.length, worker: worker.length } };
 }
-
-/** Reads only the two counts of the private renderer's cache group overflow. */
-export function cacheGroupOverflow(output: string): { groups: number; limit: number } | undefined {
-	const match = /\bCACHE_GROUP_LIMIT_EXCEEDED: (\d{1,9}) > (\d{1,9})\b/u.exec(output);
-	return match ? { groups: Number(match[1]), limit: Number(match[2]) } : undefined;
-}

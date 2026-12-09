@@ -1,12 +1,14 @@
 #!/usr/bin/env node
 // Codex hook entry for this repository. Register it once in the user-level
 // Codex hooks file (see docs/agents/development-harness.md); it ignores
-// sessions outside agent-infra checkouts and fails open on internal errors.
+// sessions outside agent-infra checkouts, except one whose working directory
+// is gone while it owns Issues, and fails open on internal errors.
 
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
 	closeSync,
+	existsSync,
 	fstatSync,
 	mkdirSync,
 	openSync,
@@ -15,7 +17,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
 	acceptanceCriteriaNotPassed,
 	closesPrimaryIssue,
@@ -26,10 +28,12 @@ import { evaluate } from "./guard.mjs";
 import { MAX_BEHIND } from "./pr-blockers.mjs";
 import { hasFlag, optionValues } from "./shell.mjs";
 import {
+	ASK_ACTION_MAX,
 	ASK_REASONS,
 	codexQueued,
 	consumeWake,
 	ownedAsks,
+	ownedBy,
 	renderNotices,
 	renewLease,
 	stateDir,
@@ -484,7 +488,7 @@ export function waitingOnUser(payload, { dir = stateDir() } = {}) {
 	return [
 		"你本轮在等用户，但本会话负责的 Issue 没有登记由用户处理的人工事项，用户不会收到这件事。",
 		`只有四种原因可以等人：${Object.values(ASK_REASONS).join("、")}。`,
-		`属于其中一种：\`node scripts/dev-agents/state.mjs blocker open human-<n> --agent main --issue <n> --who user --action "<做什么>" --reason irreversible|identity|scope\`（外部方用 \`--who <外部方> --reason external\`），巡检会推送给用户。`,
+		`属于其中一种：\`node scripts/dev-agents/state.mjs blocker open human-<n> --agent main --issue <n> --who user --action "<一句请求，${ASK_ACTION_MAX} 字以内>" --reason irreversible|identity|scope --recommend "<推荐答案>" --if-not "<不做会怎样>" --workaround "<考虑过的绕过方式，为什么不能自己绕过>" --reversible yes|no\`（外部方先问用户是否保留这个依赖，保留后用 \`--who <外部方> --reason external\`），巡检会推送给用户。`,
 		"不属于：自己继续处理，不要停下来等人；需要其他会话做的，用 `node scripts/dev-agents/state.mjs notify <issue> <内容> --from <本会话 ID>` 交给它。",
 	].join("\n");
 }
@@ -496,10 +500,22 @@ export async function handle(
 		rules = (root) => refreshRules(root, { dir }),
 		now = new Date(),
 		queued = codexQueued(),
+		ownRoot = () =>
+			repositoryRoot(fileURLToPath(new URL(".", import.meta.url))),
 	} = {},
 ) {
 	const cwd = typeof payload?.cwd === "string" ? payload.cwd : process.cwd();
-	const root = repositoryRoot(cwd);
+	// A session whose working directory is gone (its worktree was cleaned up)
+	// but that still owns Issues is handled from the checkout this hook runs
+	// from, so it keeps its lease, notices and wake-up mark (#5454). Nothing
+	// runs in the missing directory, and only the turn events are handled.
+	const homeless =
+		!existsSync(cwd) && ownedBy(payload?.session_id, { dir }).length > 0;
+	const root = homeless
+		? ownRoot()
+		: existsSync(cwd)
+			? repositoryRoot(cwd)
+			: null;
 	if (!root) return null;
 	const event = payload?.hook_event_name;
 	// Every hook event renews the session's lease, so the lease is the time of
@@ -509,6 +525,7 @@ export async function handle(
 	} catch {
 		// No usable session ID: nothing to renew.
 	}
+	if (homeless && event !== "UserPromptSubmit" && event !== "Stop") return null;
 	if (event === "PreToolUse") {
 		const reason = await evaluate(payload, {
 			workflowPathOfRun,

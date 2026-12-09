@@ -602,7 +602,7 @@ Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 
   `diff` 与 `deploy` 在渲染前由执行器生成该文件：底稿取已部署 revision 所采用密钥基准中该 revision App source 的同名文件，
   `digests` 换成发布回执中四个模板、RuntimeHost 与 Worker 的 digest，其余字段不变；API 与 Worker 绑定保留底稿各行，
   并为 digest 等于底稿当前值的每一行追加一行只换 digest 的副本，已有相同行时不重复。
-  底稿不可读或格式不符、回执缺少镜像、渲染的 digest 不在内部 Registry 或缓存组超出上限时以固定原因失败，
+  底稿不可读或格式不符、回执缺少镜像或渲染的 digest 不在内部 Registry 时以固定原因失败，
   不改用其他版本或基础目录的绑定文件。生成的文件随 Apply 进入密钥基准；部署仓库已提交的文件照常使用。
   Operations 配置继续使用内容哈希不可变 Secret，
   全新安装先以 `bootstrap.databaseOnly=true` 创建数据库与 bootstrap Secrets，再完整 upgrade 执行
@@ -675,7 +675,11 @@ Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 
 - **回执**：Agent 卷回收采用上述专用回执。常规部署运行把派单提交与实际运行的执行器提交、Helm 部署仓库提交、发布 tag（旧 release 迁移时明确无 tag）、App source SHA、Helm revision、`verify` 与 `accept` 结论，
   以及标准镜像改从内部 Registry 拉取后的逐镜像 Registry 核对与 ImageCache 状态写入 Summary 和 Artifact，不含 Secret、Session 标识
   或会话内容。本仓库的 Actions 日志、Summary 与 Artifact 公开可见，所以部署入口的原始输出（渲染、
-  diff、Pod 与节点地址、内部主机）只保存在集群内的日志 Secret。基准同步的公开回执另列变化文件的相对路径、
+  diff、Pod 与节点地址、内部主机）只保存在集群内的日志 Secret。步骤失败时，回执的该步骤记录、Summary 与 run
+  日志另列该步骤输出中的错误码：只取位于输出行首（可带 `Error:`、`deploy.sh:` 等错误前缀）、其后为冒号或行尾的
+  `ABC_DEF` 形大写 token，每行最多一个，不取其后文本，也不取赋值、引号或结构化字段中的值；按出现顺序最多 3 个，
+  没有时为 `none`。输出由执行器直接捕获的 `preflight-manifest` 失败时同样记为失败步骤，其原始输出仍不进入任何日志；预览
+  写入的结果行沿用同一规则。基准同步的公开回执另列变化文件的相对路径、
   SHA-256 与字节回读结论；执行器生成镜像绑定时另记底稿 revision、其 App source 与文件 SHA-256。日志 Secret 位于执行器专用的日志 namespace，部署凭据保存在独立 namespace。独立 `accept` 仅在已授权验收 Agent 上创建业务 Task，
   `status`、`diff`、`verify` 继续只读。
 

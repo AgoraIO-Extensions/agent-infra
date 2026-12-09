@@ -86,7 +86,7 @@ Codex 只从受信任的主仓库根目录加载项目级 `.codex/hooks.json`，
 }
 ```
 
-登记后在 Codex 中用 `/hooks` 确认一次。入口只处理 origin 为本仓库的 checkout，内部出错时放行：
+登记后在 Codex 中用 `/hooks` 确认一次。入口只处理 origin 为本仓库的 checkout，内部出错时放行。例外：会话的工作目录已不存在（例如所在的 worktree 已被清理）而它在 `owners.json` 中仍负责 Issue 时，入口按 hook 自己所在的 checkout 处理它的事件：每个事件续租约，`UserPromptSubmit` 与 `Stop` 照常注入通知、清除唤醒标记和执行 Stop 提醒，其余事件不做其他处理，也不在已删除的目录里运行任何命令：
 
 - `PreToolUse`：执行 [`guard.mjs`](../../scripts/dev-agents/guard.mjs) 的规则。`gh pr create` 前会 fetch main，
   检查冲突与落后提交数，并按 Issue Gate 的同一套规则检查 `--body-file` 正文，写 `Closes` 时的条件见
@@ -150,12 +150,18 @@ HEAD。这一步运行的是本地 `main` 里的 hook，所以本地 `main` 至�
     `gh api --cache 5m`）；任一读取遇到 401 或配额耗尽后，本轮不再发出读取，未读的卡点记入本轮错误。等部署的 Issue 用 `deployed:`，不挂在 `deploy-<目标>` 上。人工事项与 `event` 到复查时间（`--check-at`，
     缺省登记后 24 小时）叫回负责会话核对，直到解除或重新登记；距上次叫回不足 24 小时不再叫。
   - 没有等待条件的卡点不推送给用户，每天唤醒一次它的负责会话补登记。
-- 人工事项（`human-*` 卡点，见 [ADR-0062](../adr/0062-blockers-declare-a-wait-condition.md)）：
+- 人工事项（`human-*` 卡点，见 [ADR-0062](../adr/0062-blockers-declare-a-wait-condition.md) 与
+  [ADR-0064](../adr/0064-human-asks-are-written-for-the-user.md)）：推送内容依次为请求（带 Issue 与原因）、推荐答案、不做会怎样、
+  是否可回退与答复期限、key 和答复方式（在任意会话执行 `state.mjs answer <key> "<答复>"`：记下答复原文与来源，标为 resolved，
+  并通知等它的 Issue 的负责会话；不存在、已解决或不是 `human-*` 的 key 被拒）。
   - 用户本人的，推送一次。
   - 外部方的，首次推送一次，之后每 72 小时没有更新再推送一次。
-  - 缺少谁、做什么、原因，或有这三项但没有声明等待条件的旧 `human-*` 卡点不推送，每天唤醒一次它的负责会话补登记。
+  - 没有按 ADR-0064 写全（缺推荐答案、不做会怎样、考虑过的绕过方式或是否可回退，请求超过 80 字或主要由编号、哈希、运行 ID 组成），
+    或没有声明等待条件的 `human-*` 卡点不推送，每天唤醒一次它的负责会话补登记，唤醒内容写明缺了什么。
 - 负责会话被服务端封禁（最新 rollout 的最后一次 turn 以封禁错误结束）：给人一条提示，写明会话和它负责的 Issue，
   Issue 集合变化时再发；不做其他处理，它负责的 PR 与卡点发现也不逐条转给人。
+- 负责会话的工作目录已不存在（rollout 最后一个回合的工作目录被删除，例如所在的 worktree 已被清理）：给该会话一条通知，写明目录、
+  它负责的 Issue 和处理方式（`cd` 到仍存在的 worktree，或从最新 main 新建一个），同一目录只发一次。
 - 生产与 p1 的部署：失败、被取消且没有排队、镜像同步未成功，或排队超过 60 分钟、运行超过 90 分钟的写入。
 - 全局：GitHub 凭证失效或配额用尽，磁盘剩余不足 50 GiB，macOS 的 launchd 环境设置了 `CODEX_CLI_PATH`
   （第三方 bridge 借它接管 Desktop 的 app-server，`codex_app` 工具和 Chrome 扩展会失效）。
@@ -180,7 +186,7 @@ HEAD。这一步运行的是本地 `main` 里的 hook，所以本地 `main` 至�
   存活按租约判断：hook 在每个事件（SessionStart、PreToolUse、UserPromptSubmit、Stop）为当前会话续约，写
   `leases/<会话 ID>.json`，租约时间即最后一次 hook 事件的时间；2 小时内续过为 active，否则为 idle。排进队列的消息和通知
   不续约。状态目录里还没有任何租约时（hook 未登记），Codex 线程按 rollout 中最后一个回合事件的时间判断（排队不写回合
-  事件，末尾最多读 64 MiB），找不到回合事件或读不了 rollout 时为 idle；有了租约后，没有租约的线程为 idle。过期的租约不删除，仍负责 Issue 的会话显示 idle 而不是 unknown。Kiro 等非 Codex 会话用
+  事件，末尾最多读 64 MiB），找不到回合事件时为 idle；读不了 rollout 时沿用上一轮巡检读到的回合时间（`patrol/turns.json`），没有时按 rollout 的最新写入时间，读取出错不改变会话状态；有了租约后，没有租约的线程为 idle。过期的租约不删除，仍负责 Issue 的会话显示 idle 而不是 unknown。Kiro 等非 Codex 会话用
   `state.mjs renew --session <id>` 续约，从未续约时为 unknown；巡检只唤醒 Codex 线程。
 
 只有以下几类合成一条消息，经 `--notify` 命令发给人，消息从 stdin 传入：
@@ -236,5 +242,5 @@ namespace 与 PVC 只列出，删除需要人确认，生产与预览 namespace 
 
 PR Gate 的跳过理由见该 PR 的 GitHub Actions Summary。复现性质测试时，在对应提交使用
 `PROPERTY_SEED=<seed> node scripts/gate-properties.mjs full`。也可以用 `node tests/properties/run.mjs <样本文件>` 回放失败输入。
-用 `node deploy/release/queue-status.mjs <Actions运行编号>` 回读目标队列和候选；用 `--target <production|p1>` 查看目标为何没有推进：在跑与排队的写入、最近一次写入（accept 只核对已部署的版本，不算写入）、最近一次失败的 job、步骤和错误码、最近一次成功 deploy 的 Release Receipt 记下的版本与源提交（生产读 apply 回执 artifact，预览槽位读写入 job 日志末尾的回读结果；读不到时写明原因）、镜像同步状态，以及上次成功部署后合入的 PR。发布门禁见
+用 `node deploy/release/queue-status.mjs <Actions运行编号>` 回读目标队列和候选；用 `--target <production|p1>` 查看目标为何没有推进：在跑与排队的写入、最近一次写入（accept 只核对已部署的版本，不算写入）、最近一次失败的 job、步骤和错误码（含该步骤输出中的错误码）、最近一次成功 deploy 的 Release Receipt 记下的版本与源提交（生产读 apply 回执 artifact，预览槽位读写入 job 日志末尾的回读结果；读不到时写明原因）、镜像同步状态，以及上次成功部署后合入的 PR。发布门禁见
 [工作流 Spec §10](../architecture/SPEC-ai-native-development-workflow.md)。
