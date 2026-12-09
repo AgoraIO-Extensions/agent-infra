@@ -49,9 +49,9 @@ test("each owner of a blocker's Issues sees only its own Issues and command", as
 		);
 		await run.round(new Date(now.getTime() + 60_000));
 		const told = (session, key) =>
-			run.codex.queued
-				.filter((item) => item.session === session)
-				.map((item) => item.message)
+			run
+				.notices(session)
+				.map((item) => item.text)
 				.find((text) => text.includes(`卡点 ${key} `));
 		assert.match(told(OWNER, "ci-600"), /本会话负责的 #601 在等它/);
 		assert.match(told(OTHER, "ci-600"), /本会话负责的 #602 在等它/);
@@ -79,12 +79,21 @@ test("a timed wake-up is kept per blocker and Issue: a new owner is not woken ag
 			...["blocker", "open", "check-sample", "--agent", "main"],
 			...["--issue", "611", ...event],
 		);
+		// The resolutions and check times each session reads at its next hook.
+		const read = () =>
+			[OWNER, OTHER].flatMap((session) =>
+				run.read(session).map((item) => ({ session, text: item.text })),
+			);
 		const woken = () =>
-			run.codex.queued
-				.splice(0)
+			read()
+				.map((item) => [
+					item.session,
+					/卡点 (\S+) (已解除|到了复查时间)/.exec(item.text)?.slice(1),
+				])
+				.filter(([, match]) => match)
 				.map(
-					(item) =>
-						`${item.session === OWNER ? "owner" : "other"} ${/卡点 (\S+) (已解除|到了复查时间)/.exec(item.message)?.slice(1).join(" ")}`,
+					([session, match]) =>
+						`${session === OWNER ? "owner" : "other"} ${match.join(" ")}`,
 				);
 		// check-sample is resolved and its waiter woken before sample is due.
 		run.state(
@@ -117,13 +126,13 @@ test("a timed wake-up is kept per blocker and Issue: a new owner is not woken ag
 		const record = JSON.parse(readFileSync(path, "utf8"));
 		writeFileSync(path, JSON.stringify({ ...record, waiting: [611, 612] }));
 		await run.round(at(70));
-		const told = run.codex.queued
-			.splice(0)
-			.filter((item) => item.message.includes("卡点 sample 到了复查时间"));
+		const told = read().filter((item) =>
+			item.text.includes("卡点 sample 到了复查时间"),
+		);
 		assert.deepEqual(
 			told.map((item) => [
 				item.session,
-				/负责的 (\S+) 在等它/.exec(item.message)?.[1],
+				/负责的 (\S+) 在等它/.exec(item.text)?.[1],
 			]),
 			[[OTHER, "#612"]],
 		);
