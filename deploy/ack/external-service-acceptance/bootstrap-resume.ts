@@ -828,20 +828,15 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 	] = process.argv.slice(2);
 	let release: (() => void) | undefined;
 	try {
-		assert.ok(
+		if (!(
 			stage === "repair" ||
 				stage === "bindings" ||
 				stage === "probe-and-plan-rbac" ||
 				stage === "retract-probe" ||
 				stage === "finish",
-			"Use the explicit probe-and-plan-rbac stage for the original twelve-object resumption",
-		);
+		)) throw controlledFailure({ phase: "api", object: "bootstrap", result: "invalid-stage", exit: "unknown" });
 		const bytes = readFileSync(originalPath);
-		assert.equal(
-			createHash("sha256").update(bytes).digest("hex"),
-			originalPackage,
-			"Unexpected original bootstrap package",
-		);
+		if (createHash("sha256").update(bytes).digest("hex") !== originalPackage) throw controlledFailure({ phase: "api", object: "bootstrap", result: "package-mismatch", exit: "unknown" });
 		const original = decode<{ apiVersion: string; kind: string; items: ObjectRecord[] }>(
 			bytes.toString("utf8"),
 			"Original installation package is invalid",
