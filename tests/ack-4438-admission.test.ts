@@ -600,14 +600,39 @@ test("the observed Deployment Policy fixes both Kubernetes CEL warnings and enfo
 	await t.test(
 		"privileged fixture separates a missing binding from an active Deny",
 		async () => {
-			const installer = resultJson<{
-				status: { userInfo: { groups: string[] } };
-			}>(kubectl(connection, ["auth", "whoami", "-o", "json"])).status.userInfo;
-			assert.ok(installer.groups.includes("system:masters"));
+			const probeGroup = "ack-4438-test-probe-admin";
+			const probeRole = "ack-4438-test-probe-admin";
+			create({
+				apiVersion: "rbac.authorization.k8s.io/v1",
+				kind: "Role",
+				metadata: { name: probeRole, namespace },
+				rules: Object.values(resourceTypes).map(({ group, plural }) => ({
+					apiGroups: [group],
+					resources: [plural],
+					verbs: ["create"],
+				})),
+			});
+			create({
+				apiVersion: "rbac.authorization.k8s.io/v1",
+				kind: "RoleBinding",
+				metadata: { name: probeRole, namespace },
+				roleRef: {
+					apiGroup: "rbac.authorization.k8s.io",
+					kind: "Role",
+					name: probeRole,
+				},
+				subjects: [
+					{
+						apiGroup: "rbac.authorization.k8s.io",
+						kind: "Group",
+						name: probeGroup,
+					},
+				],
+			});
 			const privileged = [
 				...connection,
 				`--as=${writer}`,
-				...installer.groups.map((group) => `--as-group=${group}`),
+				`--as-group=${probeGroup}`,
 			];
 			await awaitProbe(() => {
 				for (const manifest of runtimeProbes.slice(0, -1)) {
@@ -630,6 +655,27 @@ test("the observed Deployment Policy fixes both Kubernetes CEL warnings and enfo
 	await t.test(
 		"installer authorized by User reaches all six policies without inheriting group permissions",
 		async () => {
+			for (const binding of bindings) {
+				const bindingName = (binding as { metadata: { name: string } }).metadata
+					.name;
+				const bindingUid = (binding as { metadata: { uid?: string } }).metadata
+					.uid;
+				assert.ok(bindingUid);
+				const present = kubectl(connection, [
+					"get",
+					"validatingadmissionpolicybinding",
+					bindingName,
+					"-o",
+					"json",
+				]);
+				assert.equal(present.status, 0, present.stderr);
+				const stored = resultJson<{
+					metadata: { uid: string };
+					spec: { validationActions: string[] };
+				}>(present);
+				assert.equal(stored.metadata.uid, bindingUid);
+				assert.deepEqual(stored.spec.validationActions, ["Deny"]);
+			}
 			const fixtureInstaller = "ack-4438-test-original-installer";
 			const identity = {
 				apiGroup: "rbac.authorization.k8s.io",
