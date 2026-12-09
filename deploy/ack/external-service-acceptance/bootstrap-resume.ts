@@ -408,7 +408,7 @@ function waitForGeneration(io: InstallationAdmission, expected: ObjectRecord, wr
 		"--timeout=20s",
 	]);
 	if (observed.status !== 0)
-		throw new Error(`phase=wait; object=${name}; result=type-check-failed; exit=${observed.status ?? "unknown"}`);
+		throw controlledFailure({ phase: "wait", object: name, result: "type-check-failed", exit: observed.status ?? "unknown" });
 	const live = livePolicy(io, name);
 	checkPolicy(live, expected);
 	verifyRevision(revision(live), written, name);
@@ -439,7 +439,7 @@ function changeMatch(io: InstallationAdmission, live: ObjectRecord, desired: Obj
 		try { unlinkSync(patchPath); } catch (error) { cleanupError = error; }
 		try { rmdirSync(patchDirectory); } catch (error) { cleanupError ??= error; }
 	}
-	assert.ok(written);
+	if (!written) throw controlledFailure({ phase: "patch", object: name, result: "missing-write-receipt", exit: "unknown" });
 	checkPolicy(written, desired);
 	const after = revision(written);
 	verifyTransition(after, before, desired);
@@ -459,6 +459,12 @@ function retract(
 		"Temporary Policy write receipt is missing or already closed",
 	);
 	const live = livePolicy(io, trial.name);
+	if (trial.closed) {
+		checkPolicy(live, declaration);
+		verifyRevision(revision(live), trial.closed, trial.name);
+		io.save();
+		return;
+	}
 	checkPolicy(live, temporary);
 	verifyRevision(revision(live), trial.opened, trial.name);
 	try {
@@ -509,11 +515,11 @@ function observeDenial(io: InstallationAdmission, name: string, manifest: Declar
 			continue;
 		}
 		const resultCode = decision === "authorization denied" ? "authorization-denied" : "admission-denied";
-		throw new Error(`phase=admission; object=${name}; result=${resultCode}; exit=${result.status ?? "unknown"}`);
+		throw controlledFailure({ phase: "admission", object: name, result: resultCode, exit: result.status ?? "unknown" });
 	}
 	const positive = io.request(args, manifest);
 	if (positive.status !== 0)
-		throw new Error(`phase=admission; object=${name}; result=admission-denied; exit=${positive.status ?? "unknown"}`);
+		throw controlledFailure({ phase: "admission", object: name, result: "admission-denied", exit: positive.status ?? "unknown" });
 	const allowed = decode<Declaration>(positive.stdout, `Invalid legal dry-run response: ${name}`);
 	assert.ok(same(identity(allowed), identity(manifest)), `Wrong legal dry-run target: ${name}`);
 	return {

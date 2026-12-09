@@ -531,7 +531,9 @@ test("a generic authorization refusal stops RBAC and retracts only the acknowled
 				snapshot,
 				io,
 			),
-		/result=authorization-denied; exit=1/u,
+		(error) =>
+			(error as Error & { failure?: { result?: string } }).failure?.result ===
+			"authorization-denied",
 	);
 	assert.equal(writes.length, 2);
 	assert.deepEqual(stored(state, 0).spec, stored(snapshot, 0).spec);
