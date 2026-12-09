@@ -22,6 +22,7 @@ import { promisify } from "node:util";
 import { cacheIdForTemplatePreflight } from "../deploy/ack/prepare-template-preflight.ts";
 import { publishSingleAgentTemplateValidation } from "../deploy/ack/runtime-inputs.ts";
 import * as preflight from "../deploy/ack/template-model-preflight.mjs";
+import { productionTemplatePreflightFailureCodes } from "../deploy/ack/template-preflight-failure-codes.mjs";
 import { templatePreflightValidationReceipt } from "../deploy/ack/template-validation.mjs";
 
 const {
@@ -2513,6 +2514,239 @@ for (const expectedNodePrefix of [undefined, "", "virtual-kubelet-test", "*"])
 		);
 	});
 
+const layoutDriftCases = [
+	[
+		"POD_IDENTITY",
+		(f) => {
+			f.observed.metadata.deletionTimestamp = "2026-12-09T08:05:12Z";
+		},
+	],
+	[
+		"POD_LABELS",
+		(f) => {
+			f.observed.metadata.labels["agent-infra.validation-scope"] =
+				"foreign-scope";
+		},
+	],
+	[
+		"POD_UID",
+		(f) => {
+			f.observed.metadata.uid = "foreign-pod";
+		},
+	],
+	[
+		"POD_SPEC",
+		(f) => {
+			f.observed.spec.restartPolicy = "Always";
+		},
+	],
+	[
+		"POD_SECURITY_CONTEXT",
+		(f) => {
+			f.observed.spec.securityContext.runAsUser = 0;
+		},
+	],
+	[
+		"POD_SECURITY_CONTEXT",
+		(f) => {
+			f.observed.spec.securityContext.sysctls = [];
+		},
+	],
+	[
+		"POD_ISOLATION",
+		(f) => {
+			f.observed.spec.hostNetwork = true;
+		},
+	],
+	[
+		"POD_ISOLATION",
+		(f) => {
+			f.observed.spec.ephemeralContainers = [{ name: "debug" }];
+		},
+	],
+	[
+		"NODE_SELECTOR",
+		(f) => {
+			f.observed.spec.nodeSelector.type = "foreign";
+		},
+	],
+	[
+		"NODE_SELECTOR",
+		(f) => {
+			f.observed.spec.nodeSelector = { type: "virtual-kubelet" };
+		},
+		inheritedExecutorJob,
+	],
+	[
+		"TOLERATIONS",
+		(f) => {
+			f.observed.spec.tolerations.push({
+				key: "foreign",
+				operator: "Exists",
+				effect: "NoSchedule",
+			});
+		},
+	],
+	[
+		"TOLERATIONS",
+		(f) => {
+			f.observed.spec.tolerations = executorJob.placement.tolerations;
+		},
+		inheritedExecutorJob,
+	],
+	[
+		"RUNTIME_CLASS",
+		(f) => {
+			f.observed.spec.runtimeClassName = "foreign";
+		},
+	],
+	[
+		"RUNTIME_CLASS",
+		(f) => {
+			f.observed.spec.runtimeClassName = "foreign";
+		},
+		inheritedExecutorJob,
+	],
+	[
+		"IMAGE_PULL_SECRETS",
+		(f) => {
+			f.observed.spec.imagePullSecrets = [{ name: "unexpected" }];
+		},
+	],
+	[
+		"VOLUMES",
+		(f) => {
+			f.observed.spec.volumes[2].emptyDir.sizeLimit = "0.25Gi";
+		},
+	],
+	[
+		"VOLUMES",
+		(f) => {
+			f.observed.spec.volumes[0].persistentVolumeClaim.readOnly = true;
+		},
+	],
+	[
+		"CONTAINERS",
+		(f) => {
+			f.observed.spec.containers.pop();
+		},
+	],
+	[
+		"CONTAINER_RESOURCES",
+		(f) => {
+			f.observed.spec.containers[1].resources.limits.memory = "256Mi";
+		},
+	],
+	[
+		"CONTAINER_ENV",
+		(f) => {
+			f.observed.spec.containers[1].env.push({
+				name: "TOKEN",
+				value: "synthetic",
+			});
+		},
+	],
+	[
+		"CONTAINER_VOLUME_MOUNTS",
+		(f) => {
+			delete f.observed.spec.containers[1].volumeMounts[0].subPath;
+		},
+	],
+	[
+		"CONTAINER_PORTS",
+		(f) => {
+			f.observed.spec.containers[0].ports[0].hostPort = 3003;
+		},
+	],
+	[
+		"CONTAINER_SECURITY_CONTEXT",
+		(f) => {
+			f.observed.spec.containers[0].securityContext.privileged = true;
+		},
+	],
+	[
+		"CONTAINER_KEYS",
+		(f) => {
+			f.observed.spec.containers[0].workingDir = "/srv";
+		},
+	],
+	[
+		"CONTAINER_SPEC",
+		(f) => {
+			f.observed.spec.containers[1].args = ["--session-executor", "init"];
+		},
+	],
+	[
+		"NETWORK_LABELS",
+		(f) => {
+			f.networkPolicy.metadata.labels["agent-infra.validation-scope"] =
+				"foreign-scope";
+		},
+	],
+];
+
+test("#5475 each layout drift class throws its fixed sub-code and no compared value", () => {
+	for (const [index, [category, change, job]] of layoutDriftCases.entries()) {
+		const fixture = executorFixture(job);
+		assert.doesNotThrow(fixture.observe, `${index} ${category} baseline`);
+		change(fixture);
+		assert.throws(
+			fixture.observe,
+			(error) => error.message === `EXECUTOR_LAYOUT_DRIFT_${category}`,
+			`${index} ${category}`,
+		);
+	}
+});
+
+test("#5475 the production whitelist holds every layout drift sub-code", () => {
+	const expected = [
+		...new Set(
+			layoutDriftCases.map(([category]) => `EXECUTOR_LAYOUT_DRIFT_${category}`),
+		),
+	].sort();
+	assert.equal(expected.length, 20);
+	assert.deepEqual(
+		[...productionTemplatePreflightFailureCodes]
+			.filter((code) => code.startsWith("EXECUTOR_LAYOUT_DRIFT_"))
+			.sort(),
+		expected,
+	);
+	assert.ok(
+		productionTemplatePreflightFailureCodes.has("EXECUTOR_LAYOUT_DRIFT"),
+	);
+});
+
+test("#5475 the production preflight passes a layout drift sub-code through verbatim", async (t) => {
+	const dir = await mkdtemp(join(tmpdir(), "template-preflight-layout-code-"));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const fixture = join(dir, "synthetic-error.mjs");
+	const job = join(dir, "job.json");
+	await writeFile(
+		fixture,
+		`
+		import fs from "node:fs/promises";
+		import { syncBuiltinESMExports } from "node:module";
+		const lstat = fs.lstat;
+		fs.lstat = (path, ...options) => {
+			if (path === ${JSON.stringify(job)}) throw new Error("EXECUTOR_LAYOUT_DRIFT_TOLERATIONS");
+			return lstat(path, ...options);
+		};
+		syncBuiltinESMExports();
+	`,
+	);
+	const result = spawnSync(
+		process.execPath,
+		["--import", fixture, script, "--production-job", job],
+		{
+			encoding: "utf8",
+			timeout: 10_000,
+		},
+	);
+	assert.equal(result.status, 1);
+	assert.equal(result.stdout, "");
+	assert.equal(result.stderr, "EXECUTOR_LAYOUT_DRIFT_TOLERATIONS\n");
+});
+
 test("a complete control envelope must also be declared in expected limits", () => {
 	assert.throws(() =>
 		validateTemplatePreflightJob({
@@ -3497,6 +3731,14 @@ test("ACS SDK preflight accepts only the provider Pod ephemeral-storage allowanc
 		readback({ ...job, sessionRuntimePlacement: undefined }).observe,
 		/EXECUTOR_LAYOUT_DRIFT/u,
 	);
+	const eciJob = { ...job };
+	const eciReadback = readback(eciJob);
+	eciJob.sessionRuntimePlacement = { compute: "eci" };
+	assert.throws(eciReadback.observe, /EXECUTOR_LAYOUT_DRIFT/u);
+	const otherTransportJob = { ...job };
+	const otherTransportReadback = readback(otherTransportJob);
+	otherTransportJob.transport = "other";
+	assert.throws(otherTransportReadback.observe, /EXECUTOR_LAYOUT_DRIFT/u);
 	for (const options of [{ delta: 1 }, { delta: -1 }, { container: 1 }])
 		assert.throws(readback(job, options).observe, /EXECUTOR_LAYOUT_DRIFT/u);
 	const changedLimit = readback(job);

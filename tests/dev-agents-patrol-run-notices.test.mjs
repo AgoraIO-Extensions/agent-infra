@@ -1,18 +1,20 @@
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
+import { handle } from "../scripts/dev-agents/hook.mjs";
 import {
 	markTakeover,
 	TAKEOVER_GRACE_MINUTES,
 } from "../scripts/dev-agents/patrol.mjs";
-import { NOTICE_WAKE_PREFIX } from "../scripts/dev-agents/state.mjs";
+import { NOTICE_WAKE_PREFIX, utcNow } from "../scripts/dev-agents/state.mjs";
 import {
 	agentPull,
 	HOUR,
 	harness,
 	IDLER,
 	issue,
+	items,
 	KEEPER,
 	OTHER,
 	OWNER,
@@ -295,6 +297,126 @@ test("resolutions and check times are notices, and a stopped owner gets one cont
 		assert.equal(run.notices(OWNER).length, 4);
 		assert.equal(run.codex.queued.length, 1);
 		assert.deepEqual(run.messages, []);
+	} finally {
+		run.close();
+	}
+});
+
+// #5473, replaying 2026-12-09: with the control socket a dangling symbolic
+// link, `codex queue` queued the owners' wake-ups without resuming their
+// threads and exited 0, and the wake-ups waited in the queue for hours. A
+// Desktop thread is now opened through its deep link; a CLI thread is not.
+test("a wake-up that waits in the Codex queue unresumed, or after its deep link, is reported to the user until it runs", async () => {
+	const world = {
+		sessions: {
+			[OWNER]: { mtimeMs: Date.now() - HOUR },
+			[OTHER]: { mtimeMs: Date.now() - HOUR },
+		},
+		prs: { 57: MERGED },
+		issues: { 4740: issue(OWNER), 4741: issue(OTHER) },
+		closed: [520],
+		resume: false,
+		// OWNER is a Codex Desktop root thread, OTHER a Codex CLI thread.
+		desktop: [OWNER],
+	};
+	const run = harness(world);
+	const declare = (key, issue, ...wait) =>
+		run.state(
+			...["blocker", "open", key, "--agent", "main", "--issue", issue],
+			...wait,
+		);
+	const item = (index) => items(run.messages[index]).join("\n");
+	const marker = (session) => join(run.dir, "notice-wakes", `${session}.json`);
+	const sent = () =>
+		JSON.parse(readFileSync(join(run.dir, "patrol", "sent.json"), "utf8"));
+	// The thread is opened and the queued wake-up starts its turn, whose hook
+	// clears the marker.
+	const runs = async (session, now) => {
+		const index = run.codex.queued.findIndex(
+			(entry) => entry.session === session,
+		);
+		const [wake] = run.codex.queued.splice(index, 1);
+		await handle(
+			{
+				session_id: session,
+				cwd: process.cwd(),
+				hook_event_name: "UserPromptSubmit",
+				prompt: wake.message,
+			},
+			{ dir: run.dir, rules: () => "", now, queued: run.codex.inQueue },
+		);
+		assert.equal(existsSync(marker(session)), false);
+	};
+	try {
+		const start = Date.now();
+		const at = (minutes) => new Date(start + minutes * 60_000);
+		run.state("own", "4740", "--session", OWNER);
+		run.state("own", "4741", "--session", OTHER);
+		declare("relay-4740", "4740", "--wait", "pr:57");
+		declare("relay-4741", "4741", "--wait", "pr:57");
+		// The resolutions wake both owners: the Desktop thread through its deep
+		// link, while the CLI thread stays unresumed.
+		const first = await run.round(at(0));
+		assert.deepEqual(first.wakes, [{ session: OWNER }]);
+		const desktop = JSON.parse(readFileSync(marker(OWNER), "utf8"));
+		assert.equal(desktop.state, "queued");
+		assert.equal(desktop.opened, at(0).toISOString());
+		assert.equal(
+			JSON.parse(readFileSync(marker(OTHER), "utf8")).state,
+			"unresumed",
+		);
+		assert.deepEqual(run.messages, []);
+		// The next round tells the user of the unresumed wake-up, with its
+		// owner's Issue and when it was queued; the deep link is too recent.
+		await run.round(at(3));
+		assert.equal(run.messages.length, 1);
+		assert.match(item(0), /^- 需要你：让停着的会话收到唤醒/);
+		assert.ok(
+			item(0).includes(
+				`${OTHER}（#4741） 自 ${utcNow(at(0))}，线程未能 resume`,
+			),
+			item(0),
+		);
+		assert.equal(item(0).includes(OWNER), false);
+		assert.match(item(0), /codex resume/);
+		const finding = (await run.round(at(4))).findings.find(
+			(entry) => entry.key === "codex-wake",
+		);
+		assert.equal(finding.human, true);
+		assert.deepEqual(finding.sessions, []);
+		assert.equal(run.messages.length, 1);
+		// Past the wait the deep-linked wake-up is still in the queue: it is
+		// listed too, and another notice queues no second wake-up.
+		declare("relay2-4741", "4741", "--wait", "issue:520");
+		await run.round(at(15));
+		assert.equal(run.messages.length, 2);
+		assert.ok(
+			item(1).includes(
+				`${OWNER}（#4740） 自 ${utcNow(at(0))}，${utcNow(at(0))} 用 codex:// 打开线程后仍在队列里`,
+			),
+			item(1),
+		);
+		assert.ok(item(1).includes(OTHER));
+		assert.ok(
+			run.notices(OTHER).some((entry) => entry.key === "resolved-relay2-4741"),
+		);
+		assert.equal(run.wakes(OTHER).length, 1);
+		// Desktop takes the deep-linked wake-up: only the CLI thread is left.
+		await runs(OWNER, at(20));
+		await run.round(at(30));
+		assert.equal(run.messages.length, 3);
+		assert.equal(item(2).includes(OWNER), false);
+		assert.ok(item(2).includes(OTHER));
+		// The user reopens the CLI thread: nothing waits, so the item is
+		// withdrawn and its delivery forgotten.
+		await runs(OTHER, at(35));
+		const cleared = await run.round(at(45));
+		assert.equal(
+			cleared.findings.some((entry) => entry.key === "codex-wake"),
+			false,
+		);
+		assert.equal(run.messages.length, 3);
+		assert.equal("human|codex-wake" in sent(), false);
 	} finally {
 		run.close();
 	}
