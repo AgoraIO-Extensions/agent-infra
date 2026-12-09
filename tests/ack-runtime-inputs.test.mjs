@@ -6840,16 +6840,16 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 						requestBytesSha256: undefined,
 						preparationSha256: undefined,
 					},
-				{
-					schemaVersion: 1,
-					operation: plannedRecord.candidateOperation,
-					candidateOperation: undefined,
-					planExecutorSource: undefined,
-					planRun: undefined,
-					planAttempt: undefined,
-					requestBytesSha256: undefined,
-					preparationSha256: undefined,
-				},
+					{
+						schemaVersion: 1,
+						operation: plannedRecord.candidateOperation,
+						candidateOperation: undefined,
+						planExecutorSource: undefined,
+						planRun: undefined,
+						planAttempt: undefined,
+						requestBytesSha256: undefined,
+						preparationSha256: undefined,
+					},
 					{ manifestSha256: "0".repeat(64) },
 				]) {
 					initialSlot.data[recoveryAdoptionAttemptKey] = b64(
@@ -6862,12 +6862,23 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 				}
 				const frozenPreparationBytes = initialSlot.data[preparationKey];
 				delete initialSlot.data[preparationKey];
-				initialSlot.data[recoveryAdoptionAttemptKey] = b64(JSON.stringify({
-					...plannedRecord, schemaVersion: 1, operation: plannedRecord.candidateOperation,
-					candidateOperation: undefined, planExecutorSource: undefined, planRun: undefined,
-					planAttempt: undefined, requestBytesSha256: undefined, preparationSha256: undefined,
-				}));
-				await assertPlanRejected(verifyProof, /ACK_4405_ADOPTION_PREPARATION_DRIFT/u);
+				initialSlot.data[recoveryAdoptionAttemptKey] = b64(
+					JSON.stringify({
+						...plannedRecord,
+						schemaVersion: 1,
+						operation: plannedRecord.candidateOperation,
+						candidateOperation: undefined,
+						planExecutorSource: undefined,
+						planRun: undefined,
+						planAttempt: undefined,
+						requestBytesSha256: undefined,
+						preparationSha256: undefined,
+					}),
+				);
+				await assertPlanRejected(
+					verifyProof,
+					/ACK_4405_ADOPTION_PREPARATION_DRIFT/u,
+				);
 				initialSlot.data[preparationKey] = frozenPreparationBytes;
 				initialSlot.data[recoveryAdoptionAttemptKey] = plannedBytes;
 				await assertPlanRejected(
