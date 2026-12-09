@@ -210,6 +210,19 @@ function kube(args) {
 	const [operation, kind, name, output, format] = verb;
 	assert.equal(operation, "get");
 	assert.equal(output, "-o");
+	if (kind === "secret") {
+		if (
+			name === releaseSecret(revision) &&
+			process.env.FIXTURE_HISTORY === "denied"
+		)
+			return { status: 1, stderr: "Error from server (Forbidden)\n" };
+		if (name === releaseSecret(revision + 1)) {
+			if (process.env.FIXTURE_HISTORY === "successor-denied")
+				return { status: 1, stderr: "Error from server (Forbidden)\n" };
+			if (process.env.FIXTURE_HISTORY === "successor-present")
+				return { status: 0, stdout: `secret/${name}\n` };
+		}
+	}
 	if (
 		(kind === "secret" &&
 			name === releaseSecret(revision + 1) &&

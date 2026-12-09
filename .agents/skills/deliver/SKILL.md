@@ -76,7 +76,8 @@ description: 推进一个 Issue 或一张地图到合入、部署与验收，或
 2. Agent 交回后，用 `state.mjs set <n> waiting="<在等什么>" --agent main` 记下状态，回到第 2 步重新计算并派出下一批。
    reviewer 第 2 轮后仍不通过时，主会话自己决定：剩余问题在本 Issue 的 AC 内就再派 implementer 修；PR 过大时按第 6 步
    拆出子 Issue，本 PR 缩到已通过的部分。只有需要改 AC 或产品范围时才问用户。
-   在等 CI、部署或其他运行结果时，按第 5 步登记卡点后结束本轮，不在 goal 回合里轮询；条件满足时巡检叫回本会话。
+   在等本会话负责的 PR 的必需检查时不必登记卡点，结束本轮即可：检查在本会话最后一次 hook 之后结束时，巡检把结果通知本会话。
+   在等部署或其他运行结果时，按第 5 步登记卡点后结束本轮，不在 goal 回合里轮询；条件满足时巡检叫回本会话。
 3. 第 2 步算不出 frontier 时：有待关闭地图或入口地图的子 Issue 全部关闭，进入第 7 步；入口是单个 Issue 且已关闭，
    汇报结果并结束；其余进入第 5 步。
 
@@ -103,17 +104,24 @@ description: 推进一个 Issue 或一张地图到合入、部署与验收，或
 3. 人工事项：只有 AGENTS.md「何时停下来问人」的四种原因可以等人，内容按
    [ADR-0064](../../../docs/adr/0064-human-asks-are-written-for-the-user.md) 写给用户本人。外部方的依赖先登记为用户的决定
    （`--who user --reason scope`，请求写“是否保留对 <外部方> 的依赖”），用户保留后再登记外部方事项。满足 ADR-0064
-   到期按推荐执行的三个条件时写明答复期限，到期按推荐执行；缺任一条件写明没有期限。登记时写明谁、做什么、原因，
-   `--action` 写那句业务语言的请求；推荐答案、不做会怎样、考虑过的绕过方式、是否可回退与答复期限写进该 Issue 的评论：
+   到期按推荐执行的三个条件时写明答复期限，到期按推荐执行；缺任一条件写 `--deadline none`。`--action` 写那句业务语言的请求
+   （80 字以内，不以编号、哈希或运行 ID 为主）；推荐答案、不做会怎样、考虑过的绕过方式（以及为什么不能自己绕过）与是否可回退
+   用下面的选项登记，编号、链接等细节写进该 Issue 的评论。可回退时答复期限缺省 24 小时，不可回退、身份动作和不可逆操作没有期限：
 
    ```bash
    node scripts/dev-agents/state.mjs blocker open human-<n> --agent main --issue <n> \
-     --who user --action "<用户要做的一件事>" --reason irreversible|identity|scope
+     --who user --action "<用户要做的一件事>" --reason irreversible|identity|scope \
+     --recommend "<推荐答案>" --if-not "<不做会怎样>" --workaround "<考虑过的绕过方式，为什么不能自己绕过>" \
+     --reversible yes|no [--deadline <带时区的 ISO 时间>|none]
    node scripts/dev-agents/state.mjs blocker open human-<n> --agent main --issue <n> \
-     --who "<外部方>" --action "<外部方要交付或回复什么>" --reason external
+     --who "<外部方>" --action "<外部方要交付或回复什么>" --reason external \
+     --recommend "<推荐答案>" --if-not "<不做会怎样>" --workaround "<考虑过的绕过方式，为什么不能自己绕过>" \
+     --reversible yes|no [--deadline <带时区的 ISO 时间>|none]
    ```
 
-   用户答复后，当轮把答复写进该 Issue 正文的「已定 / 不做」一节，再把人工事项标为 resolved。
+   用户可以在任意会话答复：收到答复的会话执行 `node scripts/dev-agents/state.mjs answer human-<n> "<答复原文>" --from user`，
+   人工事项随之标为 resolved，等它的 Issue 的负责会话收到含答复原文的通知。负责会话（包括自己收到答复时）当轮把答复写进该 Issue
+   正文的「已定 / 不做」一节。
    缺项或原因不符时登记被拒，这件事由本会话自己处理。巡检把登记的事项推送给用户，不需要本会话另行汇报；到复查时间
    （可用 `--check-at` 指定）叫回本会话核对。处理完后 `state.mjs blocker update human-<n> resolved --conclusion "<结果>"`。
    已关闭 Issue 上现场 AC 的人工步骤不登记，由 Daily 验收会话汇总给用户。

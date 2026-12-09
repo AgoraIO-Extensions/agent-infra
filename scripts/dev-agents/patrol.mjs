@@ -26,6 +26,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import {
 	extractAgentSessionId,
 	extractPrimaryIssueNumbers,
+	parseClaimBlock,
 	resolveIssueClaimDiagnostics,
 } from "../../.github/scripts/pr-gates.mjs";
 import { refreshDetachedCheckout, repositoryRoot } from "./hook.mjs";
@@ -35,12 +36,14 @@ import {
 	diagnose,
 	PR_AGENT_LOGINS,
 	readPullRequest,
-	requiredCheckState,
+	requiredCheckResult,
 } from "./pr-blockers.mjs";
 import {
+	ASK_ACTION_MAX,
 	ASK_REASONS,
 	addNotice,
 	applyOwners,
+	askProblems,
 	blockerExpired,
 	builtinBlocker,
 	CHECK_HOURS,
@@ -50,8 +53,11 @@ import {
 	codexSessions,
 	LEASE_HOURS,
 	lastTurnAt,
+	lastTurnCwd,
 	listBlockers,
 	markBlocked,
+	moveNotices,
+	peekNotices,
 	positiveNumber,
 	readLeases,
 	readOwners,
@@ -82,6 +88,9 @@ export const TAKEOVER_REPEAT_HOURS = 24;
 // so a user who has just opened a session to take the Issues over is not
 // raced by a second one (ADR-0064).
 export const TAKEOVER_GRACE_MINUTES = 30;
+// A Codex owner whose lease expired is taken over too once a notice has
+// waited this long unread (#5317).
+export const BACKLOG_HOURS = 2;
 export const MIN_FREE_GIB = 50;
 export const DEPLOY_TARGETS = ["production", "p1"];
 const QUEUED_ALERT_MINUTES = 60;
@@ -100,7 +109,7 @@ headRef{compare(headRef:"main"){aheadBy}}
 comments(last:30){nodes{body author{login}}}
 reviews(last:30,states:[APPROVED,CHANGES_REQUESTED,COMMENTED]){nodes{author{login} commit{oid}}}
 commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100){nodes{__typename
-... on CheckRun{name status conclusion startedAt detailsUrl checkSuite{workflowRun{databaseId createdAt workflow{id}}}}
+... on CheckRun{name status conclusion startedAt completedAt detailsUrl checkSuite{workflowRun{databaseId createdAt workflow{id}}}}
 ... on StatusContext{context state targetUrl createdAt}}}}}}}}}}}`;
 
 function hoursSince(iso, now) {
@@ -125,9 +134,31 @@ export function supersededBy(texts) {
 }
 
 // A lost session is gone for good and gets a takeover. A session blocked by
-// the service is only reported to the user, who decides what to do.
+// the service is only reported to the user, who decides what to do. A Codex
+// session whose lease expired with notices unread past BACKLOG_HOURS is not
+// lost, but is taken over for its backlog (reason `backlog`).
 const isLost = (status) => status === "gone";
-const LOST_REASON = { gone: "已归档或找不到" };
+const LOST_REASON = {
+	gone: "已归档或找不到",
+	backlog: `租约已过期（${LEASE_HOURS} 小时以上没有 hook 事件），且有超过 ${BACKLOG_HOURS} 小时未读的通知`,
+};
+// The notices of a Codex session whose lease expired that have waited past
+// BACKLOG_HOURS, oldest first; none for a session that can still work, is
+// lost or is not a Codex thread.
+export function noticeBacklog(session, { status, dir, now }) {
+	if (!UUID.test(String(session ?? "")) || status !== "idle") return [];
+	let notices;
+	try {
+		notices = peekNotices(session, { dir, now });
+	} catch {
+		// An unreadable notice file holds no backlog to act on.
+		return [];
+	}
+	return notices
+		.filter((item) => hoursSince(item.at, now) > BACKLOG_HOURS)
+		.sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+}
+const BACKLOG_LISTED = 10;
 const issueList = (issues) => issues.map((issue) => `#${issue}`).join("、");
 
 const line = (subject, problems, next) =>
@@ -153,7 +184,12 @@ const clause = (text) => String(text).replace(/。$/, "");
 // the PR's primary Issue and none to the user (ADR-0062); items GitHub still
 // has to settle go nowhere. A PR whose primary Issue is closed gets no notice:
 // closed Issues take part in no notice.
-function pullFinding(pull, context, now, { blocker, detail } = {}) {
+function pullFinding(
+	pull,
+	context,
+	now,
+	{ blocker, detail, covered = !!blocker } = {},
+) {
 	if (!agentPull(pull)) return null;
 	const numbers = extractPrimaryIssueNumbers(pull.body);
 	const issue = numbers.length === 1 ? numbers[0] : null;
@@ -223,6 +259,32 @@ function pullFinding(pull, context, now, { blocker, detail } = {}) {
 		extractAgentSessionId(pull.body) ||
 		null;
 	const status = context.sessionStatus(session);
+	// The current head's required checks ended after the owner's last hook
+	// event, so the owner has not seen the result, and no blocker waits on this
+	// PR, not even one this round resolved (#5376): tell it the result. A review that is due already says the
+	// checks passed. Its state names the head and the result, so each is told
+	// once; the owner need not declare a blocker to hear it.
+	const finished = Date.parse(pull.checksFinishedAt ?? "");
+	const checksDone =
+		!reviewDue &&
+		!covered &&
+		!context.pullWaited?.(pull.number) &&
+		["passed", "failed"].includes(pull.requiredChecks) &&
+		!!pull.headSha &&
+		Number.isFinite(finished) &&
+		finished > (context.lastActive?.(session) ?? 0);
+	if (checksDone) {
+		const names = (pull.checkNames ?? []).join("、") || "必需检查";
+		add(
+			`checks:${pull.headSha}:${pull.requiredChecks}`,
+			pull.requiredChecks === "passed"
+				? `当前 head \`${pull.headSha}\` 的必需检查（${names}）在 ${utcNow(new Date(finished))} 通过`
+				: `当前 head \`${pull.headSha}\` 的必需检查 ${names} 在 ${utcNow(new Date(finished))} 未通过`,
+			pull.requiredChecks === "passed"
+				? "按本会话当前 goal 继续推进这个 PR"
+				: "读失败 job 的日志并修复；全部为 CANCELLED 且没有新提交时，重跑一次即可",
+		);
+	}
 	if (context.takingOver?.(session))
 		add(
 			"owner-replacing",
@@ -259,8 +321,9 @@ function pullFinding(pull, context, now, { blocker, detail } = {}) {
 			problems.map((item) => item.next),
 		),
 		sessions: ["active", "idle"].includes(status) ? [session] : [],
-		// A stopped owner is woken for a review that is due.
-		wake: reviewDue,
+		// A stopped owner is woken for a review that is due and for a check
+		// result it has not seen.
+		wake: reviewDue || checksDone,
 		human: false,
 	};
 }
@@ -310,12 +373,20 @@ function askFinding(record, ask, now) {
 	const hours = Math.max(0, Math.floor(hoursSince(since, now)));
 	const own = ask.who === "user";
 	const reminders = Math.floor(hours / EXTERNAL_REMINDER_HOURS);
+	// The request with its Issues and why only a person can act, then the
+	// recommended answer and what happens if it is not done, then the key the
+	// task is registered under and how to answer it from any session
+	// (ADR-0064).
+	const context = own
+		? ASK_REASONS[ask.reason]
+		: reminders === 0
+			? "新登记"
+			: `已等 ${hours} 小时没有更新，可以去催一下`;
+	const deadline = ask.deadline ? `答复期限：${ask.deadline}` : "没有答复期限";
 	return {
 		key: `ask-${record.key}`,
 		state: own ? "user" : `external:${reminders}`,
-		text: own
-			? `需要你：${ask.action}（${list}；${ASK_REASONS[ask.reason]}）。`
-			: `需要外部方 ${ask.who}：${ask.action}（${list}；${reminders === 0 ? "新登记" : `已等 ${hours} 小时没有更新，可以去催一下`}）。`,
+		text: `${own ? "需要你" : `需要外部方 ${ask.who}`}：${ask.action}（${list}；${context}）。推荐：${clause(ask.recommend)}。不做会怎样：${clause(ask.ifNot)}。可回退：${ask.reversible ? "是" : "否"}；${deadline}。key：${record.key}。答复方式：在任意会话说出答复，由该会话执行 \`node scripts/dev-agents/state.mjs answer ${record.key} "<答复>" --from user\`。`,
 		sessions: [],
 		human: true,
 	};
@@ -336,12 +407,18 @@ function ownerSessions(record, { owners, sessionStatus }) {
 }
 
 // unclassifiedWakeups() asks, once a day, the owner of each blocker the patrol
-// cannot check to declare it again: an older person's task without who, what
-// and why or without a wait condition, or a blocker without a wait condition.
+// cannot check to declare it again: a person's task not written for the user
+// (ADR-0064) or without a wait condition, or a blocker without a wait
+// condition.
 // A `pr-<n>` key an older state.mjs accepted with a leading zero or past the
 // safe integers (#5344). It cannot be registered again under that key, so its
 // owner resolves it and, still waiting on the PR, registers the canonical key.
 const legacyPullKey = (key) => /^pr-\d+$/.test(key) && !builtinBlocker(key);
+// A value as one shell word: the registration commands the patrol prints are
+// run as they are, so text with quotes, backticks or `$(` stays a literal.
+const shellWord = (value) => `'${String(value).replaceAll("'", "'\\''")}'`;
+// The options of a person's task written for the user (ADR-0064).
+const ASK_USAGE = `--who user|<外部方> --action "<一句请求，${ASK_ACTION_MAX} 字以内>" --reason ${Object.keys(ASK_REASONS).join("|")} --recommend "<推荐答案>" --if-not "<不做会怎样>" --workaround "<考虑过的绕过方式，为什么不能自己绕过>" --reversible yes|no`;
 
 function legacyPullText(record, issue, resolve) {
 	const number = positiveNumber(record.key.slice(3).replace(/^0+(?=\d)/, ""));
@@ -361,9 +438,16 @@ export function unclassifiedWakeups(
 	const due = [];
 	for (const record of records) {
 		const human = record.key.startsWith("human-");
-		// One registered before wait conditions already says who does what and
-		// why; declaring it again as it is adds the condition.
+		// One registered before wait conditions that is written for the user
+		// (ADR-0064) is declared again as it is, which adds the condition; any
+		// other person's task is told what it lacks.
 		const ask = human ? validAsk(record.ask) : null;
+		const missing =
+			human && !ask
+				? record.ask
+					? askProblems(record.ask)
+					: ["没有写明谁、做什么、为什么只能由人做"]
+				: [];
 		for (const session of ownerSessions(record, { owners, sessionStatus })) {
 			const id = `${session}|unclassified-${record.key}|${day}`;
 			if (woken[id]) continue;
@@ -377,9 +461,9 @@ export function unclassifiedWakeups(
 				text: legacyPullKey(record.key)
 					? legacyPullText(record, issue, resolve)
 					: ask
-						? `巡检：卡点 ${record.key} 是声明等待条件之前登记的人工事项，巡检不会把它推送给用户。仍需要人做，用 \`node scripts/dev-agents/state.mjs blocker open ${record.key} --agent main --issue ${issue} --who "${ask.who}" --action "${ask.action}" --reason ${ask.reason}\` 重新登记；已不需要就${resolve}。`
+						? `巡检：卡点 ${record.key} 是声明等待条件之前登记的人工事项，巡检不会把它推送给用户。仍需要人做，用 \`node scripts/dev-agents/state.mjs blocker open ${record.key} --agent main --issue ${issue} --who ${shellWord(ask.who)} --action ${shellWord(ask.action)} --reason ${ask.reason} --recommend ${shellWord(ask.recommend)} --if-not ${shellWord(ask.ifNot)} --workaround ${shellWord(ask.workaround)} --reversible ${ask.reversible ? "yes" : "no"}\` 重新登记；已不需要就${resolve}。`
 						: human
-							? `巡检：卡点 ${record.key} 没有写明谁、做什么、为什么只能由人做，巡检不会把它推送给用户。只有四种原因可以等人：${Object.values(ASK_REASONS).join("、")}。属于其中一种，用 \`node scripts/dev-agents/state.mjs blocker open ${record.key} --agent main --issue ${issue} --who user|<外部方> --action "<做什么>" --reason ${Object.keys(ASK_REASONS).join("|")}\` 重新登记；不属于就自己处理，${resolve}。`
+							? `巡检：卡点 ${record.key} 没有按 ADR-0064 写给用户本人（${missing.join("；")}），巡检不会把它推送给用户。只有四种原因可以等人：${Object.values(ASK_REASONS).join("、")}。属于其中一种，用 \`node scripts/dev-agents/state.mjs blocker open ${record.key} --agent main --issue ${issue} ${ASK_USAGE}\` 重新登记，编号和细节写进 Issue 评论；不属于就自己处理，${resolve}。`
 							: `巡检：卡点 ${record.key} 没有等待条件，巡检判断不了它何时解除，也不会推送给用户。用 \`node scripts/dev-agents/state.mjs blocker open ${record.key} --agent main --issue ${issue} --wait ${WAIT_CONDITIONS.join("|")}\` 补登记（event 加 \`--conclusion "<在等什么>"\`，可加 \`--check-at <带时区的 ISO 时间>\`）；已不需要就${resolve}。`,
 			});
 		}
@@ -702,6 +786,17 @@ export function evaluate(snapshot, now = new Date()) {
 		deployStatus: snapshot.deployStatus,
 		issueOpen: snapshot.issueOpen ?? (() => undefined),
 		issueRead: snapshot.issueRead ?? (() => undefined),
+		// When a session last ran a hook event (its lease), or its newest
+		// rollout write without leases; undefined when unknown.
+		lastActive: snapshot.lastActive ?? (() => undefined),
+		// Whether an unresolved blocker waits on PR `number` (`pr:<n>`).
+		pullWaited: (number) =>
+			(snapshot.blockers ?? []).some(
+				(record) =>
+					record.status !== "resolved" &&
+					record.wait?.kind === "pr" &&
+					record.wait.pr === number,
+			),
 		blockerStatus: (key) =>
 			(snapshot.blockers ?? []).find((record) => record.key === key)?.status,
 	};
@@ -786,6 +881,7 @@ export function evaluate(snapshot, now = new Date()) {
 			const finding = pullFinding(pull, context, now, {
 				blocker: waiting,
 				detail,
+				covered: !!blocker,
 			});
 			if (finding) findings.push(finding);
 		}
@@ -896,7 +992,9 @@ const scopeOf = (key) =>
 						? "claims"
 						: key.startsWith("blocked-")
 							? "blocked"
-							: key;
+							: key.startsWith("workdir-")
+								? "workdir"
+								: key;
 
 // mergedPullState() is the state a PR's one finding has when it reports what
 // the old PR scan (`scan`) and the old blocker diagnosis (`diagnosis`) had
@@ -1104,14 +1202,32 @@ export function takeoverPrompt({
 	issues,
 	objective,
 	checkout,
+	backlog = [],
 }) {
 	const skill = `${checkout}/.agents/skills/deliver/SKILL.md`;
 	const list = issueList(issues);
 	const why = LOST_REASON[reason] ?? LOST_REASON.gone;
+	const waiting =
+		backlog.length > 0
+			? [
+					"",
+					`原会话有 ${backlog.length} 条积压的未读通知，本会话接手后由巡检转给本会话：`,
+					...backlog
+						.slice(0, BACKLOG_LISTED)
+						.map(
+							(item) =>
+								`- ${item.at} ${String(item.text).replace(/\s+/g, " ").slice(0, 200)}`,
+						),
+					...(backlog.length > BACKLOG_LISTED
+						? [`- 另有 ${backlog.length - BACKLOG_LISTED} 条`]
+						: []),
+				]
+			: [];
 	return [
 		`[$deliver](${skill}) 接替会话 ${session}。`,
 		"",
 		`原会话${why}，不能再推进。巡检按用户授权开启本会话，接手它负责的未关闭 Issue：${list}。`,
+		...waiting,
 		"",
 		"1. 用 create_goal 设定本会话的 goal，objective 原样使用下面这段：",
 		"",
@@ -1124,9 +1240,10 @@ export function takeoverPrompt({
 	].join("\n");
 }
 
-// takeovers() is pure. A Codex session that can no longer work (archived,
-// gone from disk or blocked by the service) and still owns open Issues gets
-// one request for a replacement thread. The heartbeat opens the thread and
+// takeovers() is pure. A Codex session that can no longer work (archived or
+// gone from disk), or whose lease expired with a notice backlog (`backlog`
+// lists the notices unread past BACKLOG_HOURS), and still owns open Issues
+// gets one request for a replacement thread. The heartbeat opens the thread and
 // records it with --takeover-done; the replacement then claims the Issues,
 // which completes the request. A request not taken up in time, or a second
 // takeover of the same Issue within a day, goes to a human instead.
@@ -1137,6 +1254,7 @@ export function takeovers(
 		previous = {},
 		objective = () => null,
 		claimedAt = () => Number.NaN,
+		backlog = () => [],
 		checkout,
 		now,
 	},
@@ -1144,7 +1262,8 @@ export function takeovers(
 	const lost = new Map();
 	for (const [issue, owner] of Object.entries(owners)) {
 		const status = sessionStatus(owner?.session);
-		if (!isLost(status)) continue;
+		const stalled = !isLost(status) && backlog(owner?.session).length > 0;
+		if (!isLost(status) && !stalled) continue;
 		// An Issue claimed in the last TAKEOVER_GRACE_MINUTES (often by a session
 		// the user just opened) is left out until the claim is older, unless a
 		// takeover thread is already working on the session's Issues.
@@ -1152,7 +1271,10 @@ export function takeovers(
 			previous[owner.session]?.dispatchedAt &&
 			!previous[owner.session]?.completedAt;
 		if (!opened && claimedRecently(claimedAt(Number(issue)), now)) continue;
-		const entry = lost.get(owner.session) ?? { reason: status, issues: [] };
+		const entry = lost.get(owner.session) ?? {
+			reason: stalled ? "backlog" : status,
+			issues: [],
+		};
 		entry.issues.push(Number(issue));
 		lost.set(owner.session, entry);
 	}
@@ -1218,6 +1340,7 @@ export function takeovers(
 			issues,
 			objective: goal,
 			checkout,
+			backlog: backlog(session),
 		});
 		requests[session] = request;
 		const since = request.dispatchedAt ?? request.listedAt;
@@ -1269,6 +1392,34 @@ export function blockedFindings(owners, { sessionStatus }) {
 			human: true,
 		};
 	});
+}
+
+// workdirFindings() is pure: a Codex session that owns open Issues and can
+// still work, but whose last turn ran in a directory that no longer exists
+// (its worktree was cleaned up), is told where to go on, once per directory
+// (#5454). Its hooks run from their own checkout meanwhile.
+export function workdirFindings(owners, { sessionStatus, cwdOf, exists }) {
+	const sessions = new Map();
+	for (const [issue, owner] of Object.entries(owners)) {
+		const session = owner?.session;
+		if (!UUID.test(String(session ?? ""))) continue;
+		if (!["active", "idle"].includes(sessionStatus(session))) continue;
+		sessions.set(session, [...(sessions.get(session) ?? []), Number(issue)]);
+	}
+	const findings = [];
+	for (const [session, issues] of sessions) {
+		const cwd = cwdOf(session);
+		if (typeof cwd !== "string" || exists(cwd)) continue;
+		issues.sort((a, b) => a - b);
+		findings.push({
+			key: `workdir-${session}`,
+			state: cwd,
+			text: `巡检：本会话最近一个回合的工作目录 ${cwd} 已不存在（例如所在的 worktree 已被清理），本会话负责 ${issueList(issues)}。hook 改按它自己所在的 checkout 为本会话续租约、注入通知。下一步：\`cd\` 到仍存在的 worktree 继续，或按开发 Harness 用 \`node scripts/dev-preflight.mjs worktree <目录> <分支>\` 从最新 main 新建一个；不要在已删除的目录里运行命令。`,
+			sessions: [session],
+			human: false,
+		});
+	}
+	return findings;
 }
 
 const claimedRecently = (at, now) =>
@@ -1519,51 +1670,64 @@ export function openPulls(run = gh) {
 	// Reviews and comments by PR-Agent are not the independent review.
 	const human = (item) => !PR_AGENT_LOGINS.has(item.author?.login);
 	return {
-		pulls: data.repository.pullRequests.nodes.map((pull) => ({
-			number: pull.number,
-			title: pull.title,
-			url: pull.url,
-			isDraft: pull.isDraft,
-			updatedAt: pull.updatedAt,
-			mergeable: pull.mergeable,
-			mergeStateStatus: pull.mergeStateStatus,
-			baseRefName: pull.baseRefName,
-			body: pull.body ?? "",
-			labels: pull.labels.nodes.map((label) => label.name),
-			behindBy:
-				pull.baseRefName === "main" ? (pull.headRef?.compare?.aheadBy ?? 0) : 0,
-			comments: pull.comments.nodes.map((comment) => comment.body ?? ""),
-			headSha: pull.headRefOid ?? null,
-			crossRepository: pull.isCrossRepository === true,
-			requiredChecks: requiredCheckState(
+		pulls: data.repository.pullRequests.nodes.map((pull) => {
+			const checks = requiredCheckResult(
 				rules,
 				pull.baseRefName,
 				pull.commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts?.nodes ??
 					[],
-			),
-			// The current head has a review conclusion: a review of that commit,
-			// or a comment naming its full SHA.
-			headReviewed:
-				!!pull.headRefOid &&
-				((pull.reviews?.nodes ?? []).some(
-					(review) => human(review) && review.commit?.oid === pull.headRefOid,
-				) ||
-					pull.comments.nodes.some(
-						(comment) =>
-							human(comment) &&
-							String(comment.body ?? "").includes(pull.headRefOid),
-					)),
-		})),
+			);
+			return {
+				number: pull.number,
+				title: pull.title,
+				url: pull.url,
+				isDraft: pull.isDraft,
+				updatedAt: pull.updatedAt,
+				mergeable: pull.mergeable,
+				mergeStateStatus: pull.mergeStateStatus,
+				baseRefName: pull.baseRefName,
+				body: pull.body ?? "",
+				labels: pull.labels.nodes.map((label) => label.name),
+				behindBy:
+					pull.baseRefName === "main"
+						? (pull.headRef?.compare?.aheadBy ?? 0)
+						: 0,
+				comments: pull.comments.nodes.map((comment) => comment.body ?? ""),
+				headSha: pull.headRefOid ?? null,
+				crossRepository: pull.isCrossRepository === true,
+				requiredChecks: checks.state,
+				// The required checks that decided the state, and when the last of
+				// their results came in.
+				checkNames: checks.names,
+				checksFinishedAt: checks.finishedAt,
+				// The current head has a review conclusion: a review of that commit,
+				// or a comment naming its full SHA.
+				headReviewed:
+					!!pull.headRefOid &&
+					((pull.reviews?.nodes ?? []).some(
+						(review) => human(review) && review.commit?.oid === pull.headRefOid,
+					) ||
+						pull.comments.nodes.some(
+							(comment) =>
+								human(comment) &&
+								String(comment.body ?? "").includes(pull.headRefOid),
+						)),
+			};
+		}),
 	};
 }
 
 // readIssues() reads the given Issues for ownership, 50 to a GraphQL request:
 // whether each is open and, for an open Issue, its body, its author and its
 // §5.3 claim comments. gh exits non-zero when one number does not resolve but
-// still prints the rest, so that partial answer is used.
+// still prints the rest, so that partial answer is used. A number GitHub did
+// not answer for without saying it does not exist is left out (not read this
+// round), and an Issue whose claim comments could not be read carries the
+// error instead of them, so one failure does not hide what else was read.
+// A dry run writes no cache.
 export function readIssues(
 	numbers,
-	{ run = gh, dir = stateDir(), fresh = false } = {},
+	{ run = gh, dir = stateDir(), fresh = false, dryRun = false } = {},
 ) {
 	const valid = [...new Set(numbers.map(Number))].filter(
 		(number) => Number.isInteger(number) && number > 0,
@@ -1571,13 +1735,18 @@ export function readIssues(
 	const issues = new Map();
 	for (let start = 0; start < valid.length; start += ISSUES_PER_READ) {
 		const batch = valid.slice(start, start + ISSUES_PER_READ);
-		const items = issueBatch(batch, run);
-		// A number GitHub did not resolve (deleted, transferred, or never an
-		// Issue here) has nothing to route to: it counts as not open.
-		const answered = new Set(items.map((item) => item.number));
-		for (const number of batch)
-			if (!answered.has(number))
-				issues.set(number, { open: false, type: "missing" });
+		const cached = new Map(
+			batch.map((number) => [number, fresh ? null : cachedClaims(dir, number)]),
+		);
+		const ids = [...cached.values()]
+			.flatMap((entry) => entry?.comments.map((comment) => comment.id) ?? [])
+			.filter((id) => NODE_ID.test(String(id)))
+			.slice(0, NODES_PER_READ);
+		const { items, missing, updated } = issueBatch(batch, ids, run);
+		// A number GitHub said it cannot resolve (deleted, transferred, or never
+		// an Issue here) has nothing to route to: it counts as not open.
+		for (const number of missing)
+			issues.set(number, { open: false, type: "missing" });
 		for (const item of items) {
 			const open = item.state === "OPEN";
 			const type = item.__typename ?? "Issue";
@@ -1585,7 +1754,7 @@ export function readIssues(
 				issues.set(item.number, { open, type });
 				continue;
 			}
-			issues.set(item.number, {
+			const entry = {
 				open,
 				type,
 				issue: {
@@ -1593,34 +1762,60 @@ export function readIssues(
 					created_at: item.createdAt,
 					user: { type: item.author?.__typename, id: item.author?.databaseId },
 				},
-				comments: claimComments(item.number, item.comments.totalCount, {
-					run,
-					dir,
-					fresh,
-				}),
-			});
+			};
+			try {
+				if (!Number.isSafeInteger(item.comments?.totalCount))
+					throw new Error("评论数没有读到");
+				entry.comments = claimComments(
+					item.number,
+					{
+						count: item.comments.totalCount,
+						latest: item.comments.nodes?.[0]?.id ?? null,
+					},
+					{ run, dir, cached: cached.get(item.number), updated, dryRun },
+				);
+			} catch (error) {
+				entry.error = `Issue #${item.number} 的认领评论读取失败：${
+					String(error instanceof Error ? error.message : error)
+						.split("\n")
+						.find(Boolean)
+						?.slice(0, 200) ?? ""
+				}`;
+			}
+			issues.set(item.number, entry);
 		}
 	}
 	return issues;
 }
 
 const ISSUES_PER_READ = 50;
+// GitHub answers at most 100 node IDs in one `nodes` field.
+const NODES_PER_READ = 100;
+// A GraphQL node ID as GitHub writes it; anything else is not put in a query.
+const NODE_ID = /^[A-Za-z0-9_=+/-]{1,100}$/;
 
-function issueBatch(numbers, run) {
+// issueBatch() reads one batch of Issues, and when given the node IDs of
+// cached claim comments, when each was last updated (`updated`; a deleted
+// comment is absent). `missing` holds the numbers GitHub said do not resolve.
+function issueBatch(numbers, ids, run) {
 	const [owner, name] = REPOSITORY.split("/");
 	const fields = numbers
 		.map(
 			(number) =>
-				`i${number}:issueOrPullRequest(number:${number}){__typename ... on Issue{number state body createdAt author{__typename ... on User{databaseId} ... on Bot{databaseId}} comments{totalCount}} ... on PullRequest{number state}}`,
+				`i${number}:issueOrPullRequest(number:${number}){__typename ... on Issue{number state body createdAt author{__typename ... on User{databaseId} ... on Bot{databaseId}} comments(last:1){totalCount nodes{id}}} ... on PullRequest{number state}}`,
 		)
 		.join(" ");
+	const nodes =
+		ids.length > 0
+			? ` claims:nodes(ids:[${ids.map((id) => `"${id}"`).join(",")}]){... on IssueComment{id updatedAt}}`
+			: "";
 	let output;
 	try {
 		output = run([
 			"api",
 			"graphql",
 			"-f",
-			`query=query{repository(owner:"${owner}",name:"${name}"){${fields}}}`,
+			`query=query{repository(owner:"${owner}",name:"${name}"){${fields}}${nodes}}`,
 		]);
 	} catch (error) {
 		output = error?.stdout?.toString?.() ?? "";
@@ -1637,27 +1832,98 @@ function issueBatch(numbers, run) {
 	}
 	// An error body (5xx, secondary rate limit) has no repository; treating it
 	// as "nothing is open" would drop every owner, takeover and wake-up.
-	const repository = JSON.parse(output).data?.repository;
+	const answer = JSON.parse(output);
+	const repository = answer.data?.repository;
 	if (!repository || typeof repository !== "object")
 		throw new Error(
 			`Issue 状态读取失败：${String(output).split("\n")[0].slice(0, 200)}`,
 		);
-	return Object.values(repository).filter((item) =>
-		Number.isInteger(item?.number),
+	const missing = new Set(
+		(Array.isArray(answer.errors) ? answer.errors : [])
+			.filter(
+				(error) =>
+					error?.type === "NOT_FOUND" &&
+					error.path?.length === 2 &&
+					error.path[0] === "repository",
+			)
+			.map((error) => Number(String(error.path[1]).slice(1)))
+			.filter((number) => numbers.includes(number)),
 	);
+	const updated = new Map(
+		(Array.isArray(answer.data?.claims) ? answer.data.claims : [])
+			.filter((node) => typeof node?.id === "string")
+			.map((node) => [node.id, node.updatedAt]),
+	);
+	return {
+		items: Object.values(repository).filter((item) =>
+			Number.isInteger(item?.number),
+		),
+		missing,
+		updated,
+	};
 }
 
-// claimComments() returns an Issue's §5.3 claim comments. They are read in
-// full through REST only when the comment count changed since the last read,
-// and cached in the state directory. An edit that keeps the count is not seen
-// until the count changes; §5.3 ignores edited claims, and the Issue Gate
-// still checks them on every PR.
-// A fresh read (before a takeover is listed or opened) skips the cache: a
-// deleted comment and a new handoff keep the count unchanged.
-function claimComments(number, count, { run, dir, fresh = false }) {
-	const path = join(dir, "cache", `claims-${number}.json`);
-	const cached = fresh ? null : readJson(path, null);
-	if (cached?.count === count) return cached.comments;
+// The claim cache holds only what §5.3 decides with, and what tells it is
+// current: the Issue's comment count and newest comment's node ID, and per
+// claim comment its node ID, the two values of its claim block (null when
+// malformed), its author's association, type and ID, and when it was created
+// and last updated. Comment text is never written.
+const CLAIM_CACHE_VERSION = 2;
+
+function cachedClaims(dir, number) {
+	try {
+		const cached = readJson(join(dir, "cache", `claims-${number}.json`), null);
+		return cached?.version === CLAIM_CACHE_VERSION &&
+			Array.isArray(cached.comments)
+			? cached
+			: null;
+	} catch {
+		return null;
+	}
+}
+
+// dropOldClaimCaches() deletes claim caches written before this format, which
+// held comment text, including those of Issues no longer read.
+function dropOldClaimCaches(dir) {
+	const folder = join(dir, "cache");
+	if (!existsSync(folder)) return;
+	for (const name of readdirSync(folder)) {
+		const number = /^claims-(\d+)\.json$/.exec(name)?.[1];
+		if (number && !cachedClaims(dir, number))
+			rmSync(join(folder, name), { force: true });
+	}
+}
+
+// A cached claim comment as §5.3 reads it: its body rebuilt from the two
+// values, and a malformed block left malformed.
+const asClaimComment = ({ claim, id, ...comment }) => ({
+	body: claim
+		? `<!-- agent-claim:start -->\nClaimed-By-Session: ${claim.claimed}\nHandoff-From: ${claim.from}\n<!-- agent-claim:end -->`
+		: "agent-claim:",
+	...comment,
+});
+
+// claimComments() returns an Issue's §5.3 claim comments. The cached ones are
+// used while the Issue's comment count and newest comment are the same and the
+// batch read found every cached comment with the update time it had: a new
+// comment (also one posted after another was deleted), an edit (which voids a
+// claim) or a deletion reads them again through REST. A fresh read (before a
+// takeover is listed or opened) passes no cache.
+function claimComments(
+	number,
+	{ count, latest },
+	{ run, dir, cached, updated, dryRun },
+) {
+	if (
+		cached?.count === count &&
+		cached.latest === latest &&
+		cached.comments.every(
+			(comment) =>
+				typeof comment.updated_at === "string" &&
+				updated.get(comment.id) === comment.updated_at,
+		)
+	)
+		return cached.comments.map(asClaimComment);
 	const pages = JSON.parse(
 		run([
 			"api",
@@ -1670,15 +1936,23 @@ function claimComments(number, count, { run, dir, fresh = false }) {
 		.flat()
 		.filter((comment) => String(comment?.body ?? "").includes("agent-claim:"))
 		.map((comment) => ({
-			body: comment.body,
+			id: comment.node_id,
+			claim: parseClaimBlock(comment.body),
 			author_association: comment.author_association,
 			user: { type: comment.user?.type, id: comment.user?.id },
 			created_at: comment.created_at,
 			updated_at: comment.updated_at,
 		}));
-	mkdirSync(join(dir, "cache"), { recursive: true, mode: 0o700 });
-	writeJson(path, { count, comments });
-	return comments;
+	if (!dryRun) {
+		mkdirSync(join(dir, "cache"), { recursive: true, mode: 0o700 });
+		writeJson(join(dir, "cache", `claims-${number}.json`), {
+			version: CLAIM_CACHE_VERSION,
+			count,
+			latest,
+			comments,
+		});
+	}
+	return comments.map(asClaimComment);
 }
 
 function acquireLock(dir) {
@@ -1740,6 +2014,8 @@ export function codexDesktopAdapter() {
 		sessions: () => codexSessions(home),
 		blocked: (path) => sessionBlocked(path),
 		turnAt: (path) => lastTurnAt(path),
+		// The working directory of the rollout's last turn; null when unknown.
+		turnCwd: (path) => lastTurnCwd(path),
 		objective: (id) => threadObjective(home, id),
 		cliPath: () => launchdCodexCliPath(),
 		freeBytes: (path) => {
@@ -1818,6 +2094,7 @@ export function issueClaims(issues) {
 					claim: current,
 					claimedAt,
 					complete,
+					...(item.error ? { error: item.error } : {}),
 				},
 			];
 		}),
@@ -1825,18 +2102,21 @@ export function issueClaims(issues) {
 }
 
 // claimFindings() asks the session that keeps an Issue against its §5.3
-// claim to post the handoff comment.
+// claim, or that keeps an Issue nobody holds under §5.3, to post the handoff
+// comment.
 function claimFindings(mismatches) {
 	return mismatches.map(({ issue, claimed, status, cached }) => ({
 		key: `claim-${issue}`,
-		state: `${claimed}:${status}`,
+		state: `${claimed ?? "none"}:${status ?? ""}`,
 		text: line(
 			`Issue #${issue}`,
 			[
-				`§5.3 认领的会话是 ${claimed}（${status}），本地记录的负责会话是本会话。巡检暂按本地记录发通知，不发起接替`,
+				claimed
+					? `§5.3 认领的会话是 ${claimed}（${status}），本地记录的负责会话是本会话。巡检暂按本地记录发通知，不发起接替`
+					: "§5.3 下没有有效认领，本地记录的负责会话是本会话。巡检暂按本地记录发通知，不发起接替",
 			],
 			[
-				`仍由本会话推进就按 deliver 第 3 步发交接评论（\`Handoff-From: ${claimed}\`，\`Claimed-By-Session\` 填本会话 ID）；已交给对方就忽略本条`,
+				`仍由本会话推进就按 deliver 第 3 步发交接评论（\`Handoff-From: ${claimed ?? "none"}\`，\`Claimed-By-Session\` 填本会话 ID）；已交给对方就忽略本条`,
 			],
 		),
 		sessions: [cached],
@@ -1871,6 +2151,13 @@ export async function patrol({
 			errors,
 		};
 		const status = (id) => sessionStatus(id, snapshot.sessions, now);
+		// The session's last hook event once leases exist, else its newest
+		// rollout write.
+		snapshot.lastActive = (id) => {
+			const entry = snapshot.sessions.get(id);
+			if (entry?.renewedAt === undefined) return entry?.mtimeMs;
+			return Date.parse(entry.renewedAt ?? "") || undefined;
+		};
 		snapshot.disk = { freeBytes: codex.freeBytes(diskPath) };
 		snapshot.github = github.status();
 		if (snapshot.github.error === "network")
@@ -1905,8 +2192,15 @@ export async function patrol({
 			try {
 				const numbers = ownershipIssues(cache, snapshot, now);
 				claims = issueClaims(
-					reads.read("issues", () => github.issues(numbers)),
+					reads.read("issues", () => github.issues(numbers, { dryRun })),
 				);
+				// An Issue not read, or read without its claim comments, keeps its
+				// cached owner this round.
+				for (const number of numbers) {
+					const read = claims.get(number);
+					if (!read) errors.push(`owners: Issue #${number} 本轮没有读到`);
+					else if (read.error) errors.push(`owners: ${read.error}`);
+				}
 			} catch (error) {
 				errors.push(
 					`owners: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`,
@@ -1919,7 +2213,28 @@ export async function patrol({
 			...Object.values(cache).map((item) => item?.session),
 			...[...(claims?.values() ?? [])].map((item) => item.claim),
 		]);
-		markBlocked(snapshot.sessions, owning, codex.blocked, codex.turnAt);
+		// A turn time this round cannot read is the one read the round before,
+		// so a read error leaves the session's status as it was (#5435).
+		const turnsPath = join(dir, "patrol", "turns.json");
+		let turns = {};
+		try {
+			turns = readJson(turnsPath, {});
+		} catch {
+			// A corrupt file holds no earlier turn times.
+		}
+		markBlocked(snapshot.sessions, owning, codex.blocked, codex.turnAt, (id) =>
+			Object.hasOwn(turns, id) ? turns[id] : undefined,
+		);
+		if (!dryRun) {
+			const read = {};
+			for (const id of owning) {
+				const entry = snapshot.sessions.get(id);
+				if (entry?.turnUnread && Object.hasOwn(turns, id)) read[id] = turns[id];
+				else if (!entry?.turnUnread && entry?.turnAt !== undefined)
+					read[id] = entry.turnAt;
+			}
+			writeJson(turnsPath, read);
+		}
 		// With the Issues read, routing uses only open Issues and their §5.3
 		// owners; without them, the cache as it is.
 		const reconciled = claims ? reconcileOwners(cache, claims, status) : null;
@@ -1936,8 +2251,19 @@ export async function patrol({
 		let blocked = null;
 		if (reconciled) {
 			try {
-				const lost = Object.values(snapshot.owners).filter((owner) =>
-					isLost(status(owner?.session)),
+				const backlogs = new Map();
+				const backlog = (id) => {
+					if (!backlogs.has(id))
+						backlogs.set(
+							id,
+							noticeBacklog(id, { status: status(id), dir, now }),
+						);
+					return backlogs.get(id);
+				};
+				const lost = Object.values(snapshot.owners).filter(
+					(owner) =>
+						isLost(status(owner?.session)) ||
+						backlog(owner?.session).length > 0,
 				);
 				blocked = blockedFindings(snapshot.owners, { sessionStatus: status });
 				const objectives = new Map();
@@ -1949,6 +2275,7 @@ export async function patrol({
 					previous: readTakeovers(),
 					objective: (id) => objectives.get(id),
 					claimedAt: (issue) => Date.parse(claims.get(issue)?.claimedAt ?? ""),
+					backlog,
 					checkout,
 					now,
 				});
@@ -1982,18 +2309,50 @@ export async function patrol({
 			}
 		}
 		const outcome = evaluate(snapshot, now);
+		// The report counts only the corrections written: a session's own `own`
+		// since the read keeps its entry.
+		let corrected = reconciled
+			? [
+					...reconciled.corrections.map((item) => item.issue),
+					...reconciled.released.map((item) => item.issue),
+				].sort((a, b) => a - b)
+			: [];
 		if (reconciled) {
 			outcome.findings.push(...claimFindings(reconciled.mismatches));
 			outcome.evaluated.push("claims");
 			if (!dryRun) {
-				applyOwners(reconciled, { dir, now });
+				corrected = applyOwners(reconciled, { dir, now });
 				for (const issue of reconciled.closed)
 					rmSync(join(dir, "cache", `claims-${issue}.json`), { force: true });
+				dropOldClaimCaches(dir);
 			}
 		}
 		if (blocked) {
 			outcome.findings.push(...blocked);
 			outcome.evaluated.push("blocked");
+		}
+		{
+			const cwds = new Map();
+			outcome.findings.push(
+				...workdirFindings(snapshot.owners, {
+					sessionStatus: status,
+					cwdOf: (id) => {
+						if (!cwds.has(id)) {
+							const entry = snapshot.sessions.get(id);
+							let cwd = null;
+							try {
+								cwd = entry?.path ? codex.turnCwd(entry.path) : null;
+							} catch {
+								// An unreadable rollout says nothing about the directory.
+							}
+							cwds.set(id, cwd);
+						}
+						return cwds.get(id);
+					},
+					exists: (path) => existsSync(path),
+				}),
+			);
+			outcome.evaluated.push("workdir");
 		}
 		if (takeover) {
 			outcome.findings.push(...takeover.findings);
@@ -2025,6 +2384,28 @@ export async function patrol({
 				);
 				writeJson(takeoverPath, ready);
 				writeJson(waitingPath, waiting);
+				// A completed takeover: the replacement now owns the Issues, so the
+				// old session's unread notices go to it (#5317). Completed requests
+				// stay a day, so a transfer that failed is retried next round; one
+				// that succeeded left nothing to move.
+				for (const [session, request] of Object.entries(takeover.requests)) {
+					if (!request.completedAt) continue;
+					const replacements = [
+						...new Set(
+							(request.issues ?? [])
+								.map((issue) => snapshot.owners[issue]?.session)
+								.filter((id) => id && id !== session),
+						),
+					];
+					if (replacements.length === 0) continue;
+					try {
+						moveNotices(session, replacements, { dir, now });
+					} catch (error) {
+						outcome.errors.push(
+							`takeover: ${session} 的通知没有转出：${error instanceof Error ? error.message.split("\n")[0] : String(error)}`,
+						);
+					}
+				}
 			}
 		}
 		// A blocker declared again since it was read keeps its new condition:
@@ -2055,13 +2436,7 @@ export async function patrol({
 			const options = {
 				owners: snapshot.owners,
 				sessionStatus: status,
-				// The session's last hook event once leases exist, else its newest
-				// rollout write.
-				lastActive: (id) => {
-					const entry = snapshot.sessions.get(id);
-					if (entry?.renewedAt === undefined) return entry?.mtimeMs;
-					return Date.parse(entry.renewedAt ?? "") || undefined;
-				},
+				lastActive: snapshot.lastActive,
 				woken: readJson(join(dir, "patrol", "woken.json"), {}),
 				now,
 			};
@@ -2132,7 +2507,7 @@ export async function patrol({
 			),
 			owners: reconciled
 				? {
-						corrected: reconciled.corrections.map((item) => item.issue),
+						corrected,
 						mismatched: reconciled.mismatches.map((item) => item.issue),
 						closed: reconciled.closed,
 					}

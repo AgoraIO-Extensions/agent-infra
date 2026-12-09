@@ -64,6 +64,7 @@ import {
 	utcNow,
 	withLeases,
 } from "../scripts/dev-agents/state.mjs";
+import { ASK_FIELDS } from "./dev-agents-patrol-harness.mjs";
 
 const now = new Date("2026-12-02T12:00:00Z");
 const hoursAgo = (hours) =>
@@ -504,7 +505,12 @@ test("only Codex threads are woken, whatever a Kiro session's lease says", () =>
 		status: "open",
 		waiting: [105],
 		wait: { kind: "person" },
-		ask: { who: "user", action: "确认是否删除 PVC", reason: "irreversible" },
+		ask: {
+			who: "user",
+			action: "确认是否删除 PVC",
+			reason: "irreversible",
+			...ASK_FIELDS,
+		},
 		checkAt: utcNow(now),
 	};
 	assert.deepEqual(checkWakeups([due], options), []);
@@ -695,10 +701,11 @@ test("wake-ups skip sessions active since the resolution", () =>
 		]);
 	}));
 
-test("Issues are read in one request, keeping a partial answer, and claim comments only when their count changes", () =>
+test("Issues are read in one request, keeping a partial answer, and claim comments only when their count or update times change", () =>
 	withDir((dir) => {
 		const calls = [];
 		const claim = {
+			node_id: "IC_kwDOclaim1",
 			body: "<!-- agent-claim:start -->\nClaimed-By-Session: b\nHandoff-From: a\n<!-- agent-claim:end -->",
 			author_association: "MEMBER",
 			user: { type: "User", id: 7, login: "x" },
@@ -723,7 +730,15 @@ test("Issues are read in one request, keeping a partial answer, and claim commen
 					i5255: { __typename: "PullRequest", number: 5255, state: "MERGED" },
 					i9999999: null,
 				},
+				claims: [{ id: claim.node_id, updatedAt: claim.updated_at }],
 			},
+			errors: [
+				{
+					type: "NOT_FOUND",
+					path: ["repository", "i9999999"],
+					message: "Could not resolve to an issue or pull request",
+				},
+			],
 		});
 		const run = (args) => {
 			calls.push(args);
@@ -750,7 +765,7 @@ test("Issues are read in one request, keeping a partial answer, and claim commen
 			"--slurp",
 			"repos/AgoraIO-Extensions/agent-infra/issues/4666/comments?per_page=100",
 		]);
-		// 9999999 did not resolve, so it counts as not open.
+		// 9999999 GitHub said does not resolve, so it counts as not open.
 		assert.deepEqual(
 			[...read.keys()].sort(),
 			[4423, 4666, 5254, 5255, 9999999],
@@ -779,10 +794,15 @@ test("Issues are read in one request, keeping a partial answer, and claim commen
 				},
 			],
 		});
-		// The same comment count reuses the cached claim comments, except in a
-		// fresh read (a deleted comment and a new handoff keep the count).
+		// The same comment count and update times reuse the cached claim
+		// comments, which the next batch read checks by node ID; a fresh read
+		// does not (a deleted comment and a new handoff keep the count).
 		readIssues([4666], { run, dir });
 		assert.equal(calls.filter((args) => args[1] !== "graphql").length, 1);
+		assert.match(
+			calls.at(-1)[3],
+			/\}\} claims:nodes\(ids:\["IC_kwDOclaim1"\]\)\{\.\.\. on IssueComment\{id updatedAt\}\}\}$/,
+		);
 		readIssues([4666], { run, dir, fresh: true });
 		assert.equal(calls.filter((args) => args[1] !== "graphql").length, 2);
 		assert.deepEqual(
@@ -1693,7 +1713,12 @@ test("only a person's task goes to the user, and an older one goes back to its o
 		updatedAt: hoursAgo(1),
 		waiting: [101],
 		wait: { kind: "person" },
-		ask: { who: "user", action: "确认 c7 三步批次", reason: "identity" },
+		ask: {
+			who: "user",
+			action: "确认 c7 三步批次",
+			reason: "identity",
+			...ASK_FIELDS,
+		},
 	};
 	const external = {
 		...user,
@@ -1703,6 +1728,7 @@ test("only a person's task goes to the user, and an older one goes back to its o
 			who: "Relay 网关运行方",
 			action: "查两段请求的上游耗时",
 			reason: "external",
+			...ASK_FIELDS,
 		},
 	};
 	const older = {
@@ -1727,7 +1753,12 @@ test("only a person's task goes to the user, and an older one goes back to its o
 		key: "human-4900",
 		waiting: [102],
 		wait: undefined,
-		ask: { who: "user", action: "确认旧批次可以删除", reason: "irreversible" },
+		ask: {
+			who: "user",
+			action: "确认旧批次可以删除",
+			reason: "irreversible",
+			...ASK_FIELDS,
+		},
 	};
 	const run = (at) =>
 		evaluate(
@@ -1747,11 +1778,11 @@ test("only a person's task goes to the user, and an older one goes back to its o
 	);
 	assert.match(
 		human[0].text,
-		/^需要你：确认 c7 三步批次（#101；只有用户本人能做的身份动作）。$/,
+		/^需要你：确认 c7 三步批次（#101；只有用户本人能做的身份动作）。推荐：同意。不做会怎样：这一步一直停着。可回退：否；没有答复期限。key：human-4455。答复方式：在任意会话说出答复，由该会话执行 `node scripts\/dev-agents\/state\.mjs answer human-4455 "<答复>" --from user`。$/,
 	);
 	assert.match(
 		human[1].text,
-		/^需要外部方 Relay 网关运行方：查两段请求的上游耗时（#103；新登记）。$/,
+		/^需要外部方 Relay 网关运行方：查两段请求的上游耗时（#103；新登记）。推荐：同意。不做会怎样：这一步一直停着。可回退：否；没有答复期限。key：human-4564。答复方式：在任意会话说出答复，由该会话执行 `node scripts\/dev-agents\/state\.mjs answer human-4564 "<答复>" --from user`。$/,
 	);
 	// Both the older free-text record and the legacy ask without a wait go
 	// back to their owners; neither reaches the user.
@@ -1797,7 +1828,7 @@ test("only a person's task goes to the user, and an older one goes back to its o
 	);
 	assert.match(
 		due[0].text,
-		/--who user\|<外部方> --action "<做什么>" --reason irreversible\|identity\|scope\|external/,
+		/没有按 ADR-0064 写给用户本人（没有写明谁、做什么、为什么只能由人做）.*--who user\|<外部方> --action "<一句请求，80 字以内>" --reason irreversible\|identity\|scope\|external --recommend "<推荐答案>" --if-not "<不做会怎样>"/,
 	);
 	assert.deepEqual(
 		unclassifiedWakeups(first.unclassified, {
@@ -2194,7 +2225,12 @@ test("a reply that waits for the user needs a registered task for the user", () 
 		openBlocker("human-4455", {
 			agent: "main",
 			issue: 4455,
-			ask: { who: "user", action: "确认 c7 三步批次", reason: "identity" },
+			ask: {
+				who: "user",
+				action: "确认 c7 三步批次",
+				reason: "identity",
+				...ASK_FIELDS,
+			},
 			dir,
 			now,
 		});
@@ -2212,6 +2248,7 @@ test("a reply that waits for the user needs a registered task for the user", () 
 				who: "共享 SSO 发布方",
 				action: "上线已审合的两条 OIDC 路由",
 				reason: "external",
+				...ASK_FIELDS,
 			},
 			dir,
 			now,
@@ -2225,6 +2262,7 @@ test("a reply that waits for the user needs a registered task for the user", () 
 				who: "ACK 原集群安装者",
 				action: "完成专用 A/B 验收接收端的安装",
 				reason: "external",
+				...ASK_FIELDS,
 			},
 			dir,
 			now,
@@ -2441,4 +2479,58 @@ test("the open PR list reads the head's required checks and review conclusion", 
 	);
 	assert.equal(pulls[0].headSha, head);
 	assert.equal(pulls[0].crossRepository, false);
+	// When the result came in (#5376): the required check runs' completion, or
+	// a finished status's creation; unknown while pending or without a time.
+	const finished = openPulls(() =>
+		JSON.stringify({
+			data: {
+				repository: {
+					...answer.data.repository,
+					pullRequests: {
+						nodes: [
+							node(7, {
+								commits: rollup([
+									{
+										...check("PR Gate", "SUCCESS"),
+										completedAt: "2026-12-08T10:20:00Z",
+									},
+									{
+										...check("Extra", "FAILURE"),
+										completedAt: "2026-12-08T11:00:00Z",
+									},
+								]),
+							}),
+							node(8, {
+								commits: rollup([
+									{
+										__typename: "StatusContext",
+										context: "PR Gate",
+										state: "FAILURE",
+										createdAt: "2026-12-08T10:30:00Z",
+									},
+								]),
+							}),
+							node(9, { commits: rollup([]) }),
+							node(10),
+						],
+					},
+				},
+			},
+		}),
+	).pulls;
+	assert.deepEqual(
+		finished.map((pull) => [
+			pull.number,
+			pull.requiredChecks,
+			pull.checkNames,
+			pull.checksFinishedAt,
+		]),
+		[
+			[7, "passed", ["PR Gate"], "2026-12-08T10:20:00.000Z"],
+			[8, "failed", ["PR Gate"], "2026-12-08T10:30:00.000Z"],
+			[9, "pending", [], null],
+			// A check run read without its completion time.
+			[10, "passed", ["PR Gate"], null],
+		],
+	);
 });
