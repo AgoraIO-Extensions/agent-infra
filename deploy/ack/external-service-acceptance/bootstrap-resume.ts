@@ -514,10 +514,8 @@ export function verifyReceiverDenials(
 	caller = originalCaller(io),
 ) {
 	if (pairs.length !== 6) throw controlledFailure({ phase: "admission", object: "fixed-deny-bindings", result: "incomplete", exit: "unknown" });
-	assert.ok(
-		io.journal.trials.every((trial) => trial.closed),
-		"Unfinished Policy trial",
-	);
+	if (!io.journal.trials.every((trial) => trial.closed))
+		throw controlledFailure({ phase: "journal", object: "probe-trials", result: "unfinished-trial", exit: "unknown" });
 	for (const { live, declaration, binding, bindingReceipt } of pairs) {
 		const current = livePolicy(io, declaration.metadata.name);
 		checkPolicy(current, declaration);
@@ -559,7 +557,7 @@ export function verifyReceiverDenials(
 		const current = livePolicy(io, name);
 		checkPolicy(current, declaration);
 		const last = io.journal.trials.findLast((trial) => trial.name === name)?.closed;
-		assert.ok(last, `Missing retraction receipt: ${name}`);
+		if (!last) throw controlledFailure({ phase: "journal", object: name, result: "missing-retraction-receipt", exit: "unknown" });
 		verifyRevision(revision(current), last, name);
 		verifyObserved(current);
 		liveBinding(io, binding, bindingReceipt);
