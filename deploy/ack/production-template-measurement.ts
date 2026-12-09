@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { canonicalJsonValueV1 } from "../../packages/platform-core/src/workload-network-policy.ts";
 import { workloadResourceConfigurationHashV1 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
 import { previewArtifactReader } from "../release/preview-artifact.ts";
-import { createPreflightAttemptStore, measurementTupleKey, type MeasurementTuple, type PreflightAttempt, type PreflightToolSource } from "./preflight-attempts.ts";
+import { createPreflightAttemptStore, measurementTupleKey, protectedMeasurementValidityMarginMs, type MeasurementTuple, type PreflightAttempt, type PreflightToolSource } from "./preflight-attempts.ts";
 import { privateBytes, privateJson } from "./private-input.ts";
 
 type Target = Pick<MeasurementTuple, "clusterUid" | "namespaceUid" | "installationId">;
@@ -21,6 +21,11 @@ type Policy = Parameters<typeof workloadResourceConfigurationHashV1>[0] & {
 	storageSize?: string; storageClassName?: string; modelEgress?: unknown; dnsEgress?: unknown; allowedPodTopologyLabelValues?: unknown;
 };
 export const productionPreflightProtocolVersion = 1;
+export { protectedMeasurementValidityMarginMs };
+export function productionMeasurementCanBeRestored(validUntil: number, now = Date.now()) {
+	// The validator's minValidityMs is supplied by the private production script.
+	return Number.isSafeInteger(validUntil) && validUntil > now + 2 * protectedMeasurementValidityMarginMs;
+}
 export type { PreflightToolSource };
 type Protection = {
 	schemaVersion: 2; sourceCommit: string; tool: PreflightToolSource; run: string; attempt: string;
@@ -101,7 +106,7 @@ async function restoreMeasurement(job: Job, tuple: MeasurementTuple, proof: Prot
 	assert(candidate.sourceCommit === job.sourceCommit && candidate.imageDigest === job.imageDigest &&
 		candidate.executionId === submission.actual.operationId && Number.isSafeInteger(candidate.validUntil),
 		"PREFLIGHT_ORIGINAL_MEASUREMENT_UNCONFIRMED");
-	if (candidate.validUntil <= Date.now()) return false;
+	if (!productionMeasurementCanBeRestored(candidate.validUntil)) return false;
 	const files = protectedEvidenceFiles(job.templateId);
 	for (const key of Object.keys(files) as (keyof typeof files)[])
 		await writeFile(join(job.outputDirectory, files[key]), Buffer.from(key === "ownership" ? submission.cleanup : submission.evidence[key], "base64"),

@@ -13,6 +13,9 @@ const maxSecretBytes = 1024 * 1024;
 const maxUncompressedBytes = 64 * 1024 * 1024;
 // Reserve room for the acquired attempt's bounded evidence and cleanup before launching its Pod.
 const evidenceBudget = 128 * 1024;
+// The private production validator passes minValidityMs: 300_000. Reuse that
+// value when deciding whether a completed measurement can still be adopted.
+export const protectedMeasurementValidityMarginMs = 300_000;
 
 const sha256 = /^[a-f0-9]{64}$/u;
 const sha40 = /^[a-f0-9]{40}$/u;
@@ -651,7 +654,8 @@ export function createPreflightAttemptStore(kubectl: KubeCommand) {
 					"PREFLIGHT_ATTEMPT_RENEWAL_UNCONFIRMED");
 				const candidate = JSON.parse(Buffer.from(submission.evidence.candidate, "base64").toString("utf8"));
 				const validUntil = candidate.validUntil;
-				assert(candidate.executionId === submission.actual.operationId && Number.isSafeInteger(validUntil) && validUntil <= Date.now(),
+				assert(candidate.executionId === submission.actual.operationId && Number.isSafeInteger(validUntil) &&
+					validUntil <= Date.now() + 2 * protectedMeasurementValidityMarginMs,
 					"PREFLIGHT_ATTEMPT_RENEWAL_UNCONFIRMED");
 				const { priorAttempt, priorRetryAttempt, ...retained } = record;
 				// A crash before batch adoption can leave fully verified but unarchived capacity.

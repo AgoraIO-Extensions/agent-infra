@@ -21,6 +21,7 @@ import { gunzipSync, gzipSync } from "node:zlib";
 import {
 	createPreflightAttemptStore,
 	measurementTupleKey,
+	protectedMeasurementValidityMarginMs,
 	preflightResultSecret,
 } from "../deploy/ack/preflight-attempts.ts";
 import { unpack } from "../deploy/ack/preflight-results.ts";
@@ -28,6 +29,7 @@ import { recordProtectedLegacyCutover } from "../deploy/ack/production-preflight
 import { readLegacyOperationBindings } from "../deploy/ack/production-preflight-legacy-evidence.ts";
 import {
 	preflightRuntimePodHash,
+	productionMeasurementCanBeRestored,
 	projectProductionMeasurement,
 	protectedRuntimeAuthorization,
 } from "../deploy/ack/production-template-measurement.ts";
@@ -124,6 +126,18 @@ test("measurement eligibility follows effective Relay, placement and PVC setting
 	assert.equal(
 		key({ ...job, expectedReply: "READY" }),
 		key({ ...job, expectedReply: "OK" }),
+	);
+});
+
+test("a completed measurement is restorable only with the validation margin plus adoption time", () => {
+	const now = 1_700_000_000_000;
+	assert.equal(
+		productionMeasurementCanBeRestored(now + 2 * protectedMeasurementValidityMarginMs, now),
+		false,
+	);
+	assert.equal(
+		productionMeasurementCanBeRestored(now + 2 * protectedMeasurementValidityMarginMs + 1, now),
+		true,
 	);
 });
 
@@ -3787,7 +3801,7 @@ test("an eligible target reserves final evidence space before starting its worke
 	assert.equal((await current.read(tuple)).status, "available");
 });
 
-test("an expired verified measurement can renew even when adoption was interrupted before any archive", async () => {
+test("a measurement inside the adoption validity margin can renew before expiry", async () => {
 	const fixture = secret();
 	const writer = createPreflightAttemptStore(fixture.request);
 	await writer.recordLegacyResolution(tuple, {
@@ -3826,7 +3840,7 @@ test("an expired verified measurement can renew even when adoption was interrupt
 		candidate: Buffer.from(
 			JSON.stringify({
 				executionId: "original-execution",
-				validUntil: Date.now() - 1,
+				validUntil: Date.now() + 2 * protectedMeasurementValidityMarginMs - 1,
 			}),
 		).toString("base64"),
 		model: bytes,
