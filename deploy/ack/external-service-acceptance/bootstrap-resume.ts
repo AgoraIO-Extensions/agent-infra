@@ -440,7 +440,7 @@ function retract(
 		io.save();
 		return;
 	}
-	assert.ok(trial.opened, "Temporary Policy write receipt is missing");
+	if (!trial.opened) throw controlledFailure({ phase: "patch", object: trial.name, result: "missing-temporary-receipt", exit: "unknown" });
 	checkPolicy(live, temporary);
 	verifyRevision(revision(live), trial.opened, trial.name);
 	try {
@@ -497,7 +497,7 @@ function observeDenial(io: InstallationAdmission, name: string, manifest: Declar
 	if (positive.status !== 0)
 		throw controlledFailure({ phase: "admission", object: name, result: "admission-denied", exit: positive.status ?? "unknown" });
 	const allowed = decode<Declaration>(positive.stdout, `Invalid legal dry-run response: ${name}`);
-	assert.ok(same(identity(allowed), identity(manifest)), `Wrong legal dry-run target: ${name}`);
+	if (!same(identity(allowed), identity(manifest))) throw controlledFailure({ phase: "admission", object: name, result: "wrong-legal-dry-run-target", exit: "unknown" });
 	return {
 		kind: manifest.kind,
 		target: manifest.metadata.name,
@@ -513,7 +513,7 @@ export function verifyReceiverDenials(
 	pairs: PolicyPair[],
 	caller = originalCaller(io),
 ) {
-	assert.equal(pairs.length, 6, "All six fixed Deny bindings are required");
+	if (pairs.length !== 6) throw controlledFailure({ phase: "admission", object: "fixed-deny-bindings", result: "incomplete", exit: "unknown" });
 	assert.ok(
 		io.journal.trials.every((trial) => trial.closed),
 		"Unfinished Policy trial",
@@ -782,7 +782,7 @@ export function planBootstrapResume(
 
 function safeError(error: unknown) {
 	const failure = error instanceof Error && "failure" in error ? (error as Error & { failure?: SafeFailure }).failure : undefined;
-	if (!failure) return "installer operation failed; phase=probe; object=unknown; result=operation-failed; exit=unknown";
+	if (!failure) return "installer operation failed; phase=probe; object=protected-bootstrap; result=internal-failure; exit=1";
 	return `installer operation failed; phase=${failure.phase}; object=${failure.object}; result=${failure.result}; exit=${failure.exit}`;
 }
 
