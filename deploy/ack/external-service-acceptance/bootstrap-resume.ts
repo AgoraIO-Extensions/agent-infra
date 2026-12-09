@@ -189,7 +189,7 @@ export type InstallationAdmission = {
 		stderr: string;
 	};
 };
-type PolicyPair = { declaration: ObjectRecord; live: ObjectRecord; binding: ObjectRecord };
+type PolicyPair = { declaration: ObjectRecord; live: ObjectRecord; binding: ObjectRecord; bindingReceipt: ObjectRecord };
 
 export function probeJournalSource(desired: ObjectRecord[], callerSha256: string) {
 	return digest({ desired, callerSha256 });
@@ -348,7 +348,7 @@ function livePolicy(io: InstallationAdmission, name: string) {
 	]);
 }
 
-function liveBinding(io: InstallationAdmission, expected: ObjectRecord) {
+function liveBinding(io: InstallationAdmission, expected: ObjectRecord, receipt?: ObjectRecord) {
 	const name = expected.metadata.name;
 	const read = apiObject<ObjectRecord>(io, `Binding read failed: ${name}`, [
 		"get",
@@ -362,6 +362,13 @@ function liveBinding(io: InstallationAdmission, expected: ObjectRecord) {
 			same(read.metadata.uid, expected.metadata.uid) &&
 			read.metadata.resourceVersion === expected.metadata.resourceVersion &&
 			read.metadata.generation === expected.metadata.generation &&
+		(!receipt ||
+			(same(identity(receipt), identity(expected)) &&
+				receipt.spec !== undefined &&
+				same(receipt.spec, expected.spec) &&
+				read.metadata.uid === receipt.metadata.uid &&
+				read.metadata.resourceVersion === receipt.metadata.resourceVersion &&
+				receipt.metadata.generation === 1)) &&
 			!read.metadata.deletionTimestamp,
 		`Binding drift: ${name}`,
 	);
@@ -497,18 +504,18 @@ export function verifyReceiverDenials(
 		io.journal.trials.every((trial) => trial.closed),
 		"Unfinished Policy trial",
 	);
-	for (const { live, declaration, binding } of pairs) {
+	for (const { live, declaration, binding, bindingReceipt } of pairs) {
 		const current = livePolicy(io, declaration.metadata.name);
 		checkPolicy(current, declaration);
 		verifyRevision(revision(current), revision(live), declaration.metadata.name, true);
 		verifyObserved(current);
-		liveBinding(io, binding);
+		liveBinding(io, binding, bindingReceipt);
 	}
-	const denials = pairs.map(({ declaration, live, binding }) => {
+	const denials = pairs.map(({ declaration, live, binding, bindingReceipt }) => {
 		const name = declaration.metadata.name;
 		const manifest = probeManifest(name);
 		const temporary = temporaryPolicy(declaration, caller, manifest);
-		liveBinding(io, binding);
+		liveBinding(io, binding, bindingReceipt);
 		const trial: Trial = { name, before: revision(live) };
 		io.journal.trials.push(trial);
 		io.save();
@@ -531,7 +538,7 @@ export function verifyReceiverDenials(
 			}
 		}
 	});
-	for (const { declaration, binding } of pairs) {
+	for (const { declaration, binding, bindingReceipt } of pairs) {
 		const name = declaration.metadata.name;
 		const current = livePolicy(io, name);
 		checkPolicy(current, declaration);
@@ -539,7 +546,7 @@ export function verifyReceiverDenials(
 		assert.ok(last, `Missing retraction receipt: ${name}`);
 		verifyRevision(revision(current), last, name);
 		verifyObserved(current);
-		liveBinding(io, binding);
+		liveBinding(io, binding, bindingReceipt);
 	}
 	verifyNamespace(
 		apiObject(io, "Original namespace could not be read", [
@@ -680,11 +687,13 @@ export function planBootstrapResume(
 				verifyObserved(existing);
 			}
 			const liveDeny = live[index + 1];
+			const bindingReceipt = writes[index + 1];
 			assert.ok(
-				liveDeny && liveDeny.kind === binding && liveDeny.metadata.name === item.metadata.name,
+				liveDeny && bindingReceipt && liveDeny.kind === binding && liveDeny.metadata.name === item.metadata.name,
 				"Missing fixed Deny Binding",
 			);
-			pairs.push({ declaration: item, live: existing, binding: liveDeny });
+			assert.ok(bindingReceipt.spec !== undefined && same(bindingReceipt.spec, liveDeny.spec), `Binding write receipt spec mismatch: ${item.metadata.name}`);
+			pairs.push({ declaration: item, live: existing, binding: liveDeny, bindingReceipt });
 		} else {
 			verifyLive(existing, retained ? before : item, receipt, generation);
 			if (item.kind === policy && !(index === deploymentPolicyIndex && stage === "repair"))
@@ -718,7 +727,7 @@ export function planBootstrapResume(
 				name === retraction.trial.name ? retraction.temporary : pair.declaration,
 			);
 			verifyRevision(revision(current), revision(pair.live), name, true);
-			liveBinding(admission, pair.binding);
+			liveBinding(admission, pair.binding, pair.bindingReceipt);
 		}
 		retract(admission, retraction.declaration, retraction.temporary, retraction.trial);
 	}

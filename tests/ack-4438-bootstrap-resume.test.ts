@@ -171,9 +171,7 @@ function installedAdmissions() {
 			apiVersion: object.apiVersion,
 			kind: object.kind,
 			metadata,
-			...(object.kind === "ValidatingAdmissionPolicy"
-				? { spec: (object as { spec: unknown }).spec }
-				: {}),
+			spec: (object as { spec: unknown }).spec,
 		};
 		snapshot.live[index] = {
 			...object,
