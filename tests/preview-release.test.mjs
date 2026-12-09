@@ -12,6 +12,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { parse } from "yaml";
 import {
 	bootstrapBranchHash,
 	installedPreviewRelease,
@@ -637,17 +638,21 @@ test("a new parent attempt can replace an incomplete selection from a previous a
 });
 
 test("the automatic mirror job takes its upstream identity from the workflow_run event", () => {
-	const workflow = readFileSync(".github/workflows/mirror-images.yml", "utf8");
-	assert(
-		workflow.includes(
-			"github.event.workflow.path == '.github/workflows/prepare-preview-images.yml'",
-		),
+	const workflow = parse(
+		readFileSync(".github/workflows/mirror-images.yml", "utf8"),
 	);
-	assert(
-		workflow.includes(
-			"format('mirror preview {0} attempt {1}', github.event.workflow_run.id, github.event.workflow_run.run_attempt) || 'mirror'",
-		),
-	);
+	const name = workflow.jobs.mirror.name.replace(/\s+/g, " ");
+	for (const [producer, prefix] of [
+		["prepare-preview-images", "mirror preview"],
+		["publish-images", "mirror publication"],
+	]) {
+		assert(
+			name.includes(
+				`github.event_name == 'workflow_run' && github.event.workflow.path == '.github/workflows/${producer}.yml' && format('${prefix} {0} attempt {1}', github.event.workflow_run.id, github.event.workflow_run.run_attempt)`,
+			),
+		);
+	}
+	assert.match(name, /\|\| 'mirror' }}$/);
 });
 
 for (const status of ["completed", "in_progress"]) {
