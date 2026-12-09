@@ -297,7 +297,7 @@ function resourceStamp(resource: RecordValue) {
 
 export function assertTarget(target: Target, sourceCommit: string, cluster: RecordValue, installed: RecordValue) {
 	const labels = installed.metadata?.labels;
-	requireValue(target.namespace === namespace && installed.metadata?.name === namespace &&
+	requireValue(/^[a-f0-9]{40}$/u.test(sourceCommit) && target.namespace === namespace && installed.metadata?.name === namespace &&
 		typeof target.namespaceUid === "string" && target.namespaceUid !== "" && target.namespaceUid === installed.metadata.uid &&
 		typeof target.clusterUid === "string" && target.clusterUid !== "" && target.clusterUid === cluster.metadata?.uid &&
 		typeof target.installationId === "string" && target.installationId !== "" &&
