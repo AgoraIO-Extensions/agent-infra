@@ -113,6 +113,49 @@ test("a failing deploy chain is told to the session that registered it, and ever
 	}
 });
 
+test("an uncertain rollback readback remains a deploy blocker", async () => {
+	const run = harness({
+		sessions: { [OWNER]: { mtimeMs: Date.now() - HOUR } },
+		deploy: {
+			p1: {
+				target: "p1",
+				status: "chain-failed",
+				active: [],
+				lastWrite: { run: 71, conclusion: "failure" },
+				failure: { run: 71 },
+				deployed: { run: 71, unknown: "运行 71 需通过 status 回读当前版本" },
+				findings: [
+					{
+						kind: "status-readback",
+						detail: "运行 71 需通过 status 回读当前版本",
+					},
+				],
+			},
+		},
+	});
+	try {
+		run.state("own", "5293", "--session", OWNER);
+		run.stateAs(
+			OWNER,
+			"blocker",
+			"open",
+			"deploy-p1",
+			"--agent",
+			"releaser",
+			"--issue",
+			"5293",
+		);
+		await run.round();
+		const notices = run.notices(OWNER);
+		assert.equal(notices.length, 1);
+		assert.equal(notices[0].key, "blocker-deploy-p1");
+		assert.equal(notices[0].state, "status-readback:71");
+		assert.match(notices[0].text, /status/);
+	} finally {
+		run.close();
+	}
+});
+
 test("a failing chain registered by a dispatched Agent reaches the owner of an Issue waiting for that target", async () => {
 	const SUB = "88888888-8888-4888-8888-888888888888";
 	const run = harness({
