@@ -5166,7 +5166,15 @@ async function namedHelmDryRun(
 		});
 	const api = new Map([
 		["/version", { gitVersion: "v1.36.1", major: "1", minor: "36" }],
-		["/openapi/v2", { swagger: "2.0", info: { title: "Kubernetes", version: "v1.36.1" }, paths: {}, definitions: {} }],
+		[
+			"/openapi/v2",
+			{
+				swagger: "2.0",
+				info: { title: "Kubernetes", version: "v1.36.1" },
+				paths: {},
+				definitions: {},
+			},
+		],
 		["/api", { apiVersion: "v1", kind: "APIVersions", versions: ["v1"] }],
 		[
 			"/apis",
@@ -5185,7 +5193,12 @@ async function namedHelmDryRun(
 	const server = createServer((request, response) => {
 		const { pathname, searchParams } = new URL(request.url, "http://127.0.0.1");
 		if (pathname === "/openapi/v2") {
-			requests.push({ method: request.method, pathname, selector: undefined, code: 200 });
+			requests.push({
+				method: request.method,
+				pathname,
+				selector: undefined,
+				code: 200,
+			});
 			response.writeHead(200, { "content-type": "application/octet-stream" });
 			response.end(Buffer.from([0x0a, 0x00]));
 			return;
@@ -5312,7 +5325,7 @@ for (const outcome of [
 	test(`4405 first adoption uses the assembled Chart and real readiness getter: ${outcome}`, {
 		skip:
 			outcome === "adopted-original-api" &&
-			!process.env.PLATFORM_LOCAL_DOCKER_CONTEXT,
+			!Reflect.get(process.env, "PLATFORM_LOCAL_DOCKER_CONTEXT"),
 	}, async (t) => {
 		const { f, namespace, trusted, entry, activeImage, sourceBytes } =
 			await recoveryFixture(t);
@@ -6561,7 +6574,9 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 			await assert.rejects(
 				originalCodexRecoveryStatus({
 					...statusInput,
-					directory: await mkdtemp(join(directory, "missing-preparation-proof-")),
+					directory: await mkdtemp(
+						join(directory, "missing-preparation-proof-"),
+					),
 					verifyProof: undefined,
 				}),
 				/ACK_4405_ADOPTION_PREPARATION_(?:UNVERIFIED|DRIFT)/u,
@@ -6569,8 +6584,11 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 			await assert.rejects(
 				originalCodexRecoveryStatus({
 					...statusInput,
-					directory: await mkdtemp(join(directory, "forged-preparation-proof-")),
-					verifyProof: async () => assert.fail("forged preparation proof accepted"),
+					directory: await mkdtemp(
+						join(directory, "forged-preparation-proof-"),
+					),
+					verifyProof: async () =>
+						assert.fail("forged preparation proof accepted"),
 				}),
 				/forged preparation proof accepted/u,
 			);
@@ -6582,7 +6600,9 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 			await assert.rejects(
 				originalCodexRecoveryStatus({
 					...statusInput,
-					directory: await mkdtemp(join(directory, "missing-run-attempt-proof-")),
+					directory: await mkdtemp(
+						join(directory, "missing-run-attempt-proof-"),
+					),
 				}),
 				/ACK_4405_ADOPTION_PREPARATION_(?:UNVERIFIED|DRIFT)/u,
 			);
@@ -6934,8 +6954,14 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 			delete legacyPreparation.preparationFormat;
 			legacySlot.data[preparationKey] = b64(JSON.stringify(legacyPreparation));
 			legacySlot.data[recoveryAdoptionAttemptKey] = b64(
-				JSON.stringify({ ...legacy, schemaVersion: 1, operation,
-					preparationSha256: createHash("sha256").update(legacySlot.data[preparationKey]).digest("hex") }),
+				JSON.stringify({
+					...legacy,
+					schemaVersion: 1,
+					operation,
+					preparationSha256: createHash("sha256")
+						.update(legacySlot.data[preparationKey])
+						.digest("hex"),
+				}),
 			);
 			const snapshot = await f.save(join(directory, "named-slot.json"), {
 				slot: legacySlot,
