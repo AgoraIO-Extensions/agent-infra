@@ -6553,6 +6553,22 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 				status.preparation.configurationSecrets,
 				preparation.configurationSecrets,
 			);
+			await assert.rejects(
+				originalCodexRecoveryStatus({
+					...statusInput,
+					directory: await mkdtemp(join(directory, "missing-preparation-proof-")),
+					verifyProof: undefined,
+				}),
+				/ACK_4405_ADOPTION_PREPARATION_UNVERIFIED/u,
+			);
+			await assert.rejects(
+				originalCodexRecoveryStatus({
+					...statusInput,
+					directory: await mkdtemp(join(directory, "forged-preparation-proof-")),
+					verifyProof: async () => assert.fail("forged preparation proof accepted"),
+				}),
+				/forged preparation proof accepted/u,
+			);
 			for (const changes of [
 				{
 					configurationSecrets: { api: "forged-api", worker: "forged-worker" },
@@ -6617,6 +6633,8 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 		if (outcome === "adopted-old") {
 			delete frozenRecord.requestBytesSha256;
 			delete frozenRecord.preparationFormat;
+			delete frozenRecord.preparationRun;
+			delete frozenRecord.preparationAttempt;
 			initialSlot.data[preparationKey] = b64(JSON.stringify(frozenRecord));
 			preparationProof = {
 				...preparationProof,
@@ -6891,15 +6909,18 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 				requestBytesSha256: _bytes,
 				...legacy
 			} = frozen;
-			legacySlot.data[recoveryAdoptionAttemptKey] = b64(
-				JSON.stringify({ ...legacy, schemaVersion: 1, operation }),
-			);
 			const legacyPreparation = JSON.parse(
 				Buffer.from(legacySlot.data[preparationKey], "base64"),
 			);
 			delete legacyPreparation.requestBytesSha256;
 			delete legacyPreparation.preparationFormat;
+			delete legacyPreparation.preparationRun;
+			delete legacyPreparation.preparationAttempt;
 			legacySlot.data[preparationKey] = b64(JSON.stringify(legacyPreparation));
+			legacySlot.data[recoveryAdoptionAttemptKey] = b64(
+				JSON.stringify({ ...legacy, schemaVersion: 1, operation,
+					preparationSha256: createHash("sha256").update(legacySlot.data[preparationKey]).digest("hex") }),
+			);
 			const snapshot = await f.save(join(directory, "named-slot.json"), {
 				slot: legacySlot,
 				request: requestInput(),

@@ -109,6 +109,10 @@ function assertPreparationIdentity(record: Resource, expected: Resource) {
 		"ACK_4405_ADOPTION_PREPARATION_DRIFT");
 }
 
+function preparationRequiresProof(record: Resource) {
+	return record.preparationFormat === 2 || record.preparationRun !== undefined || record.preparationAttempt !== undefined;
+}
+
 export function readRecoveryAdoptionRequest(raw: Buffer) {
 	const request: AdoptionRequest = JSON.parse(raw.toString("utf8"));
 	assert(request.schemaVersion === 1 && sourceShaPattern.test(request.executorSource) &&
@@ -304,7 +308,7 @@ export async function recoverOriginalCodex({
 	if (frozen) {
 		assertPreparationIdentity(frozen, { ...approvalIdentity, validUntil: evidence.value.validUntil });
 		assertRequestBytes(frozen, bytesSha256, "ACK_4405_ADOPTION_PREPARATION_DRIFT");
-		if (frozen.preparationFormat === 2)
+		if (preparationRequiresProof(frozen))
 			await verifyProof(preparationProof(frozen, initialSlot.data[preparationKey]));
 		if (planned) assert.equal(frozen.validation, planned.validation, "ACK_4405_ADOPTION_PREPARATION_DRIFT");
 	}
@@ -613,7 +617,7 @@ export async function originalCodexRecoveryStatus({
 				});
 				assertRequestBytes(frozen, bytesSha256, "ACK_4405_ADOPTION_PREPARATION_DRIFT");
 				assert(verifyProof, "ACK_4405_ADOPTION_PREPARATION_UNVERIFIED");
-				if (frozen.preparationFormat === 2)
+				if (preparationRequiresProof(frozen))
 					await verifyProof(preparationProof(frozen, slot.data[recoveryAdoptionPreparationKey(request.candidateOperation)]));
 				candidate.assertCurrent();
 			}
