@@ -699,7 +699,7 @@ export function planBootstrapResume(
 		);
 		const existing = live[index];
 		if (item.kind === policy && admission && caller && useJournal) {
-			assert.ok(existing, `Missing original Policy: ${item.metadata.name}`);
+	if (!existing) throw controlledFailure({ phase: "api", object: item.metadata.name, result: "missing-policy", exit: "unknown" });
 			if (recovering && admission.journal.trials.some((trial) => trial.name === item.metadata.name && trial.closed === undefined && existing && same(definition(existing), definition(item)))) {
 				const pending = admission.journal.trials.find((trial) => trial.name === item.metadata.name && trial.closed === undefined);
 				if (pending?.opened) {
