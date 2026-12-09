@@ -24,6 +24,20 @@ const run = (
 	conclusion,
 	created_at,
 });
+const prod = (id, command, status, conclusion) =>
+	run(
+		id,
+		`workflow_dispatch | deploy-production | ${command}`,
+		status,
+		conclusion,
+	);
+const completedAttempt = (id, command, created, started, finished) => ({
+	...prod(id, command, "completed", "success"),
+	run_attempt: created === started ? 1 : 2,
+	created_at: `2026-12-02T${created}Z`,
+	run_started_at: `2026-12-02T${started}Z`,
+	updated_at: `2026-12-02T${finished}Z`,
+});
 
 function workflowRuns(path, options, runs) {
 	const query = new URLSearchParams(path.split("?")[1]);
@@ -51,6 +65,7 @@ function fakeApi({
 	mirrors = [],
 	pulls = [],
 	jobs = [],
+	mirrorJobs = {},
 } = {}) {
 	return (path, options = []) => {
 		if (path.startsWith("actions/workflows/deploy-production.yml/runs"))
@@ -62,6 +77,9 @@ function fakeApi({
 		if (path.startsWith("actions/workflows/mirror-images.yml/runs"))
 			return { workflow_runs: mirrors };
 		if (path.startsWith("pulls?")) return pulls;
+		const mirror = /^actions\/runs\/(\d+)\/attempts\/(\d+)\/jobs/.exec(path);
+		const key = mirror && `${mirror[1]}/${mirror[2]}`;
+		if (Object.hasOwn(mirrorJobs, key)) return { jobs: mirrorJobs[key] };
 		if (/^actions\/runs\/\d+\/attempts\/1\/jobs/.test(path)) return [{ jobs }];
 		throw new Error(`unexpected ${path}`);
 	};
@@ -297,7 +315,7 @@ test("queued and running writes are reported as waits, not failures", () => {
 				"failure",
 			),
 		],
-		publish: [{ id: 100, head_branch: "v0.1.13" }],
+		publish: [{ id: 100, run_attempt: 1, head_branch: "v0.1.13" }],
 		mirrors: [
 			run(
 				200,
@@ -318,6 +336,271 @@ test("queued and running writes are reported as waits, not failures", () => {
 	assert.match(result.findings[0].detail, /已排队 30 分钟/);
 });
 
+test("retirement apply occupies the production queue", () => {
+	for (const [githubStatus, expected] of [
+		["queued", "queued"],
+		["in_progress", "running"],
+	]) {
+		const api = fakeApi({
+			production: [
+				prod(13, "retirement-plan", "in_progress", null),
+				prod(12, "retirement-apply", githubStatus, null),
+			],
+		});
+		const result = targetStatus("production", {
+			api,
+			receipts: noReceipts,
+			now,
+		});
+		assert.equal(result.status, expected);
+		assert.deepEqual(
+			result.active.map(({ run, command, state }) => ({ run, command, state })),
+			[{ run: 12, command: "retirement-apply", state: expected }],
+		);
+	}
+});
+
+test("a successful production rollback requires a status readback", () => {
+	const api = fakeApi({
+		production: [
+			prod(25, "retirement-apply", "completed", "success"),
+			prod(24, "accept", "completed", "success"),
+			completedAttempt(23, "rollback", "04:00:00", "04:00:00", "04:10:00"),
+			completedAttempt(22, "deploy", "03:00:00", "03:00:00", "03:10:00"),
+		],
+		pulls: [{ number: 11, merged_at: "2026-12-02T05:20:00Z" }],
+	});
+	const result = targetStatus("production", {
+		api,
+		receipts: {
+			read: () =>
+				JSON.stringify({
+					version: "v0.4.2",
+					sourceSha: "a".repeat(40),
+					passed: true,
+				}),
+		},
+		now,
+	});
+	assert.equal(result.deployed.run, 23);
+	assert.match(result.deployed.unknown, /status/);
+	assert.equal(result.deployed.version, undefined);
+	assert.equal(result.deployed.sourceSha, undefined);
+	assert.deepEqual(result.undeployed, []);
+});
+
+test("production compares the executed attempts independently of run creation order", () => {
+	const deploy = completedAttempt(
+		32,
+		"deploy",
+		"04:00:00",
+		"04:00:00",
+		"04:10:00",
+	);
+	const rollback = completedAttempt(
+		31,
+		"rollback",
+		"03:00:00",
+		"05:00:00",
+		"05:10:00",
+	);
+	const sourceSha = "a".repeat(40);
+	const read = (production) =>
+		targetStatus("production", {
+			api: fakeApi({ production }),
+			receipts: {
+				read: () =>
+					JSON.stringify({ version: "v0.4.2", sourceSha, passed: true }),
+			},
+			now,
+		});
+
+	const latestRollback = read([deploy, rollback]);
+	assert.equal(latestRollback.deployed.run, 31);
+	assert.match(latestRollback.deployed.unknown, /status/);
+	assert.equal(latestRollback.deployed.sourceSha, undefined);
+	assert.ok(kinds(latestRollback).includes("status-readback:releaser"));
+
+	const latestDeploy = {
+		...deploy,
+		run_started_at: "2026-12-02T05:30:00Z",
+		updated_at: "2026-12-02T05:40:00Z",
+	};
+	assert.equal(read([latestDeploy, rollback]).deployed.sourceSha, sourceSha);
+
+	for (const uncertain of [
+		{ ...rollback, run_started_at: undefined },
+		{ ...rollback, run_started_at: deploy.run_started_at },
+		{ ...rollback, run_started_at: "2026-12-02T04:05:00Z" },
+	]) {
+		const result = read([deploy, uncertain]);
+		assert.match(result.deployed.unknown, /status/);
+		assert.equal(result.deployed.sourceSha, undefined);
+		assert.deepEqual(result.undeployed, []);
+		assert.ok(kinds(result).includes("status-readback:releaser"));
+	}
+});
+
+test("an unsuccessful rollback rerun can hide an earlier successful rollback", () => {
+	const deploy = completedAttempt(
+		42,
+		"deploy",
+		"04:00:00",
+		"04:00:00",
+		"04:10:00",
+	);
+	// The list only exposes attempt 2's failure. Attempt 1 might have rolled back the deploy.
+	const rollback = {
+		...completedAttempt(41, "rollback", "03:00:00", "05:00:00", "05:10:00"),
+		conclusion: "failure",
+	};
+	const sourceSha = "a".repeat(40);
+	const read = (production) =>
+		targetStatus("production", {
+			api: fakeApi({ production }),
+			receipts: {
+				read: () =>
+					JSON.stringify({ version: "v0.4.2", sourceSha, passed: true }),
+			},
+			now,
+		});
+	for (const retry of [
+		rollback,
+		{ ...rollback, status: "in_progress", conclusion: null },
+		{ ...rollback, updated_at: undefined },
+	]) {
+		const result = read([deploy, retry]);
+		assert.equal(result.deployed.run, rollback.id);
+		assert.match(result.deployed.unknown, /status/);
+		assert.equal(result.deployed.sourceSha, undefined);
+		assert.deepEqual(result.undeployed, []);
+		assert.ok(kinds(result).includes("status-readback:releaser"));
+	}
+
+	const laterDeploy = completedAttempt(
+		43,
+		"deploy",
+		"05:30:00",
+		"05:30:00",
+		"05:40:00",
+	);
+	assert.equal(
+		read([laterDeploy, deploy, rollback]).deployed.sourceSha,
+		sourceSha,
+	);
+});
+
+test("a first rollback that fails after Helm writes needs readback until a later deploy", () => {
+	const oldDeploy = completedAttempt(
+		70,
+		"deploy",
+		"04:00:00",
+		"04:00:00",
+		"04:10:00",
+	);
+	const rollback = {
+		...completedAttempt(71, "rollback", "05:00:00", "05:00:00", "05:10:00"),
+		conclusion: "failure",
+	};
+	const nextDeploy = completedAttempt(
+		72,
+		"deploy",
+		"05:30:00",
+		"05:30:00",
+		"05:40:00",
+	);
+	const readRuns = [];
+	const read = (production) =>
+		targetStatus("production", {
+			api: fakeApi({
+				production,
+				jobs: [{ id: 712, name: "Apply", conclusion: "failure" }],
+			}),
+			logs: () => "DEPLOY_SESSION_RECOVERY_READBACK_UNPROVEN",
+			receipts: {
+				read: (id) => {
+					readRuns.push(id);
+					const version = id === 70 ? "v0.4.2" : "v0.4.3";
+					return JSON.stringify({
+						version,
+						sourceSha: "a".repeat(40),
+						passed: true,
+					});
+				},
+			},
+			now,
+		});
+	const result = read([rollback, oldDeploy]);
+	assert.deepEqual(result.lastWrite, { run: 71, conclusion: "failure" });
+	assert.deepEqual(result.failure.codes, [
+		"DEPLOY_SESSION_RECOVERY_READBACK_UNPROVEN",
+	]);
+	assert.equal(result.deployed.run, 71);
+	assert.match(result.deployed.unknown, /status/);
+	assert.equal(result.deployed.sourceSha, undefined);
+	assert.deepEqual(readRuns, []);
+	assert.ok(kinds(result).includes("status-readback:releaser"));
+	const running = read([
+		{ ...rollback, status: "in_progress", conclusion: null },
+		oldDeploy,
+	]);
+	assert.equal(running.deployed.run, 71);
+	assert.match(running.deployed.unknown, /status/);
+	assert.deepEqual(readRuns, []);
+
+	const queued = read([
+		{ ...rollback, status: "queued", conclusion: null },
+		oldDeploy,
+	]);
+	assert.equal(queued.deployed.version, "v0.4.2");
+
+	const recovered = read([nextDeploy, rollback, oldDeploy]);
+	assert.equal(recovered.deployed.version, "v0.4.3");
+	assert.deepEqual(readRuns, [70, 72]);
+});
+
+test("only a mirror bound to the selected publication attempt verifies a rerun", () => {
+	const automaticTitle = "workflow_run | mirror-images | main | 100";
+	const manualTitle = "workflow_dispatch | mirror-images | main | 100 |";
+	const oldMirrors = [
+		run(200, automaticTitle, "completed", "success"),
+		run(201, `${manualTitle} 1`, "completed", "success"),
+		run(202, automaticTitle, "completed", "success"),
+	];
+	const readImages = (...mirrors) =>
+		targetStatus("production", {
+			api: fakeApi({
+				publish: [{ id: 100, run_attempt: 2, head_branch: "v0.1.13" }],
+				mirrors: [...mirrors, ...oldMirrors],
+				mirrorJobs: {
+					"200/1": [{ name: "mirror" }],
+					"202/1": [{ name: "mirror publication 100 attempt 1" }],
+					"203/1": [{ name: "mirror publication 100 attempt 2" }],
+					"204/3": [{ name: "mirror publication 100 attempt 2" }],
+				},
+			}),
+			receipts: noReceipts,
+			now,
+		}).images;
+	assert.equal(readImages().mirror, "missing");
+	assert.equal(readImages().mirrorRun, null);
+	assert.equal(
+		readImages(run(203, automaticTitle, "queued", null)).mirror,
+		"running",
+	);
+	const automatic = readImages({
+		...run(204, automaticTitle, "completed", "success"),
+		run_attempt: 3,
+	});
+	assert.equal(automatic.mirror, "succeeded");
+	assert.equal(automatic.mirrorRun, 204);
+	const manual = readImages(
+		run(205, `${manualTitle} 2`, "completed", "success"),
+	);
+	assert.equal(manual.mirror, "succeeded");
+	assert.equal(manual.mirrorRun, 205);
+});
+
 test("missing mirrors and undeployed merges go to the releaser", () => {
 	const api = fakeApi({
 		production: [
@@ -336,7 +619,7 @@ test("missing mirrors and undeployed merges go to the releaser", () => {
 				"2026-12-02T01:00:00Z",
 			),
 		],
-		publish: [{ id: 100, head_branch: "v0.1.14" }],
+		publish: [{ id: 100, run_attempt: 1, head_branch: "v0.1.14" }],
 		mirrors: [
 			run(
 				201,
@@ -650,17 +933,33 @@ test("queue CLI reads large paginated history without buffering unused run field
 		`#!${process.execPath}
 const args = process.argv.slice(2);
 const path = args.at(-1);
-if (path.includes("/actions/workflows/deploy-preview.yml/runs?")) {
+const production = path.includes("/actions/workflows/deploy-production.yml/runs?");
+if (production || path.includes("/actions/workflows/deploy-preview.yml/runs?")) {
 	const runs = Array.from({ length: 1_200 }, (_, i) => ({
 		id: 1_200 - i,
 		head_branch: "main",
-		display_title: i === 0 || i === 1_199 ? "deploy-preview | p1 | deploy" : "deploy-preview | p1 | status",
-		status: i === 0 ? "queued" : "completed",
-		conclusion: i === 0 ? null : "success",
+		display_title: production ? "deploy-production | status"
+			: i === 0 || i === 1_199 ? "deploy-preview | p1 | deploy" : "deploy-preview | p1 | status",
+		status: !production && i === 0 ? "queued" : "completed",
+		conclusion: !production && i === 0 ? null : "success",
 		created_at: "2026-12-02T05:00:00Z",
 		run_attempt: 2,
 		repository: { description: "x".repeat(14 * 1024) },
 	}));
+	if (production) {
+		Object.assign(runs[99], {
+			display_title: "deploy-production | deploy",
+			created_at: "2026-12-02T04:00:00Z",
+			run_started_at: "2026-12-02T04:00:00Z",
+			updated_at: "2026-12-02T04:10:00Z",
+		});
+		Object.assign(runs.at(-1), {
+			display_title: "deploy-production | rollback",
+			created_at: "2026-12-02T03:00:00Z",
+			run_started_at: "2026-12-02T05:00:00Z",
+			updated_at: "2026-12-02T05:10:00Z",
+		});
+	}
 	const pages = Array.from({ length: 12 }, (_, i) => ({
 		total_count: runs.length,
 		workflow_runs: runs.slice(i * 100, (i + 1) * 100),
@@ -686,6 +985,8 @@ if (path.includes("/actions/workflows/deploy-preview.yml/runs?")) {
 	console.log(JSON.stringify([{ jobs: [{ id: 42, name: "write / apply", conclusion: "success" }] }]));
 } else if (path.endsWith("/actions/jobs/42/logs")) {
 	console.log(JSON.stringify({ passed: true, command: "deploy", revision: 7, sourceSha: "${sourceSha}" }));
+} else if (path.includes("/actions/workflows/publish-images.yml/runs?")) {
+	console.log(JSON.stringify({ workflow_runs: [] }));
 } else if (path.includes("/pulls?")) {
 	console.log("[]");
 } else {
@@ -698,8 +999,8 @@ if (path.includes("/actions/workflows/deploy-preview.yml/runs?")) {
 	const script = fileURLToPath(
 		new URL("../deploy/release/queue-status.mjs", import.meta.url),
 	);
-	const read = (failPage) =>
-		spawnSync(process.execPath, [script, "--target", "p1", "--json"], {
+	const read = (failPage, target = "p1") =>
+		spawnSync(process.execPath, [script, "--target", target, "--json"], {
 			encoding: "utf8",
 			env: {
 				...process.env,
@@ -721,6 +1022,14 @@ if (path.includes("/actions/workflows/deploy-preview.yml/runs?")) {
 		sourceSha,
 		revision: 7,
 		receipt: "job 42 回读",
+	});
+
+	const production = read("0", "production");
+	assert.equal(production.status, 0, production.stderr?.slice(0, 1_200));
+	const { deployed } = JSON.parse(production.stdout);
+	assert.deepEqual(deployed, {
+		run: 1,
+		unknown: "运行 1 已成功回滚，需通过 status 回读当前版本",
 	});
 
 	const failed = read("1");
