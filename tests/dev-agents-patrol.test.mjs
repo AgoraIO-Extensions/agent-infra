@@ -1760,9 +1760,13 @@ test("only a person's task goes to the user, and an older one goes back to its o
 			...ASK_FIELDS,
 		},
 	};
-	const run = (at) =>
+	const run = (at, askDelivered = {}) =>
 		evaluate(
-			{ ...quiet, blockers: [user, external, older, custom, legacy] },
+			{
+				...quiet,
+				blockers: [user, external, older, custom, legacy],
+				askDelivered,
+			},
 			at,
 		);
 	const first = run(now);
@@ -1800,8 +1804,11 @@ test("only a person's task goes to the user, and an older one goes back to its o
 		false,
 	);
 	assert.ok(first.evaluated.includes("asks"));
-	// An external task is raised again after 72 hours without an update.
-	const later = run(new Date(now.getTime() + 72 * 3_600_000));
+	// An external task is raised again 72 hours after it first reached the
+	// user without an update.
+	const later = run(new Date(now.getTime() + 72 * 3_600_000), {
+		"ask-human-4564": utcNow(now),
+	});
 	assert.equal(
 		later.findings.find((item) => item.key === "ask-human-4564").state,
 		"external:1",
