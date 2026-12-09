@@ -323,6 +323,7 @@ test("the mounted Worker must use the CPU split actually measured for the same O
 function executorFixture(
 	templateId = "codex",
 	controlResources = policy.resources,
+	overrides = {},
 ) {
 	const executorPolicy = {
 		resources: {
@@ -334,6 +335,7 @@ function executorFixture(
 	};
 	const input = {
 		...policy,
+		...overrides,
 		resources: controlResources,
 		storageSize: "20Gi",
 		storageClassName: "test-storage",
@@ -383,6 +385,23 @@ function executorFixture(
 	};
 	return { input, measured, checkReceipt };
 }
+
+test("ACS executor capacity keeps init-container resources strict", () => {
+	const sessionRuntimePlacement = { architecture: "amd64", compute: "acs" };
+	const fixture = executorFixture("codex", policy.resources, {
+		sessionRuntimePlacement,
+	});
+	fixture.measured.sessionRuntimePlacement = sessionRuntimePlacement;
+	fixture.measured.computeInstanceId = "acs-synthetic01";
+	fixture.measured.observedInitResources = structuredClone(
+		fixture.measured.observedInitResources,
+	);
+	fixture.measured.observedInitResources.requests["ephemeral-storage"] = "30Gi";
+	assert.throws(
+		() => fixture.checkReceipt(),
+		/CAPACITY_INIT_RESOURCES_DRIFT/u,
+	);
+});
 
 test("Codex executor capacity binds both containers to the canonical policy and measured costs", () => {
 	const f = executorFixture();
