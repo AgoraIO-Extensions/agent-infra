@@ -444,7 +444,7 @@ function changeMatch(io: InstallationAdmission, live: ObjectRecord, desired: Obj
 	const after = revision(written);
 	verifyTransition(after, before, desired);
 	onReceipt?.(after);
-	if (cleanupError) throw new Error(`phase=patch; object=${name}; result=cleanup-failed; exit=unknown`);
+	if (cleanupError) throw controlledFailure({ phase: "patch", object: name, result: "cleanup-failed", exit: "unknown" });
 	return after;
 }
 
@@ -468,9 +468,7 @@ function retract(
 	} catch (error) {
 		if (trial.closed) {
 			try { io.save(); } catch {
-				const failure = new Error("retraction receipt persistence failed") as Error & { failure: SafeFailure };
-				failure.failure = { phase: "journal", object: trial.name, result: "closed-receipt-save-failed", exit: "unknown" };
-				throw failure;
+				throw controlledFailure({ phase: "journal", object: trial.name, result: "closed-receipt-save-failed-retry", exit: "unknown" });
 			}
 		}
 		throw error;
@@ -796,6 +794,12 @@ function safeError(error: unknown) {
 	return `installer operation failed; phase=${failure.phase}; object=${failure.object}; result=${failure.result}; exit=${failure.exit}`;
 }
 
+function controlledFailure(failure: SafeFailure): Error & { failure: SafeFailure } {
+	const error = new Error("controlled installer failure") as Error & { failure: SafeFailure };
+	error.failure = failure;
+	return error;
+}
+
 function verifyAbsentRBAC(admission: InstallationAdmission, rbac: ObjectRecord[]) {
 	for (const item of rbac) {
 		const response = admission.request(
@@ -803,7 +807,7 @@ function verifyAbsentRBAC(admission: InstallationAdmission, rbac: ObjectRecord[]
 			item,
 		);
 		if (!(response.status === 0 && response.stdout.trim() === ""))
-			throw new Error(`phase=rbac; object=${item.metadata.name}; result=unexpected-existing-or-unreadable; exit=${response.status ?? "unknown"}`);
+			throw controlledFailure({ phase: "rbac", object: item.metadata.name, result: "unexpected-existing-or-unreadable", exit: response.status ?? "unknown" });
 	}
 }
 
