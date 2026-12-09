@@ -6616,6 +6616,7 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 
 		if (outcome === "adopted-old") {
 			delete frozenRecord.requestBytesSha256;
+			delete frozenRecord.preparationFormat;
 			initialSlot.data[preparationKey] = b64(JSON.stringify(frozenRecord));
 			preparationProof = {
 				...preparationProof,

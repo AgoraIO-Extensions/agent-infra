@@ -14,7 +14,7 @@ import { parseAllDocuments } from "yaml";
 import { planFromRun, targetReference, validatePublicationRun } from "../release/image-mirror.ts";
 import { isolatedAckMirrorPrefix } from "./active-codex-trial.ts";
 import { configurationMount, workerNetworkFiles } from "./configuration-source-preflight.ts";
-import { oidcKubeconfig } from "./github-oidc-credential.ts";
+import { inClusterKubernetesServer, kubernetesOidcToken, oidcKubeconfig } from "./github-oidc-credential.ts";
 import { githubAssemblyEvidence } from "./isolated-publication-plan.ts";
 import type { RecoveryPlanProof, RecoveryPreparationProof } from "./isolated-recovery-adoption.ts";
 import { decodeHelmRelease } from "./copy-helm-history.ts";
@@ -40,6 +40,7 @@ const numberPattern = /^[1-9][0-9]*$/u;
 const runtimeDigestEnv = "AGENT_INFRA_RUNTIME_IMAGE_DIGEST";
 const runtimeRepositoryEnv = "AGENT_INFRA_RUNTIME_IMAGE_REPOSITORY";
 const codexImageEnv = "AGENT_INFRA_SIG_CORE_SDK_TRIAL_IMAGE";
+const validationKey = "template-validation-codex.json";
 const coreDrainCommands = new Set(["plan-core-drain", "drain-core", "core-drain-status"]);
 // Fixed diagnostic codes emitted by the template-model-preflight CLI.
 const recoveryPreflightFailureCodes = new Set([
@@ -630,15 +631,32 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 			const { recoverOriginalCodex, readRecoveryAdoptionRequest } = await import("./isolated-recovery-adoption.ts");
 			const request = readRecoveryAdoptionRequest(secretBytes(secret, "codex-recovery-adoption.json"));
 			const readRelease = (revision: number) => readStoredRevision(get, revision);
+			const previous = readRelease(30);
 			let phase: "preflight" | "claim" | "helm" | "consumer-readback" | "activate" = "preflight";
 			try {
 				const result = await recoverOriginalCodex({
 					operation: selected === "plan-codex-recovery" ? "plan" : "adopt",
 					executorSource: env.GITHUB_SHA!, request, target, directory, imageDigest: candidate.digest, activeImage: initial.codexImage.source,
 					approvedIntent: inputs.recoveryQualificationIntent,
-					previous: readRelease(30), get, readRelease,
+					previous, get, readRelease,
 					kubectl: (args, input) => run("kubectl", ["--kubeconfig", kubeconfig, ...args], { input, timeout: 330_000 }),
-					helm: (dryRun, values, expectedHash) => JSON.parse(run("helm", [
+					helm: async (dryRun, values, expectedHash) => {
+						if (dryRun && selected === "plan-codex-recovery") {
+							const rendered = renderRecoveryPreparation(kube, values, run);
+							const configurationSecrets = parseAllDocuments(rendered).map(document => document.toJSON()).filter(Boolean)
+								.filter((object: RecordValue) => object.kind === "Secret" && object.metadata?.namespace === namespace &&
+									typeof object.data?.["configuration.mjs"] === "string" && typeof object.data?.[validationKey] === "string")
+								.map((object: RecordValue) => object.metadata.name);
+							requireValue(configurationSecrets.length === 2 && new Set(configurationSecrets).size === 2, "ADOPTION_PREPARATION_DRIFT");
+							const { planOriginalRecoveryUpgrade } = await import("./isolated-recovery-helm-plan.ts");
+							return planOriginalRecoveryUpgrade({
+								directory, helm: "helm", chart: join(root, "deploy/ack/chart"), release, namespace, values,
+								history: previous.secret,
+								configurationSecrets: { api: configurationSecrets[0]!, worker: configurationSecrets[1]! },
+								target: { server: new URL(inClusterKubernetesServer), ca: readFileSync(ca), token: await kubernetesOidcToken(env.KUBERNETES_OIDC_AUDIENCE!) },
+							});
+						}
+						return JSON.parse(run("helm", [
 						"upgrade", release, join(root, "deploy/ack/chart"), "--namespace", namespace, "--kubeconfig", kubeconfig,
 						"--reset-values", "--no-hooks", "--history-max", "0", "-f", "-", "-o", "json",
 						...(dryRun ? ["--dry-run=server"] : [
@@ -646,7 +664,8 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 							"--post-renderer-args", fileURLToPath(new URL("./isolated-publication-assembly.ts", import.meta.url)),
 							"--post-renderer-args", "assert-rendered", "--post-renderer-args", expectedHash!,
 						]),
-					], { input: values, timeout: dryRun ? 90_000 : 630_000 })),
+						], { input: values, timeout: dryRun ? 90_000 : 630_000 }));
+					},
 					render: values => renderRecoveryPreparation(kube, values, run),
 					workflowRun: operation,
 					reportProof: proof => report.stdout(JSON.stringify(proof)),
