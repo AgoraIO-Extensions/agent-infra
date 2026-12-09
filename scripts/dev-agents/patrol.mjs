@@ -372,13 +372,20 @@ export const EXTERNAL_REMINDER_HOURS = 72;
 // askFinding() tells the user about one person's task. The user's own task is
 // sent once; an external party's is sent when it appears and again after every
 // 72 hours without an update, so the user can chase it.
-function askFinding(record, ask, now) {
+function askFinding(record, ask, now, delivered = {}) {
 	const list = issueList(record.waiting ?? []);
 	const since = record.updatedAt ?? record.claimedAt;
 	// A task registered while this round runs is newer than the round's start.
 	const hours = Math.max(0, Math.floor(hoursSince(since, now)));
 	const own = ask.who === "user";
-	const reminders = Math.floor(hours / EXTERNAL_REMINDER_HOURS);
+	// An external party's task is new until it first reached the user, however
+	// late that is; reminders count from that delivery (#5347).
+	const reached = delivered[`ask-${record.key}`];
+	const first =
+		Date.parse(reached ?? "") >= Date.parse(since ?? "") ? reached : null;
+	const reminders = first
+		? Math.floor(Math.max(0, hoursSince(first, now)) / EXTERNAL_REMINDER_HOURS)
+		: 0;
 	// The request with its Issues and why only a person can act, then the
 	// recommended answer and what happens if it is not done, then the key the
 	// task is registered under and how to answer it from any session
@@ -395,6 +402,7 @@ function askFinding(record, ask, now) {
 		text: `${own ? "需要你" : `需要外部方 ${ask.who}`}：${ask.action}（${list}；${context}）。推荐：${clause(ask.recommend)}。不做会怎样：${clause(ask.ifNot)}。可回退：${ask.reversible ? "是" : "否"}；${deadline}。key：${record.key}。答复方式：在任意会话说出答复，由该会话执行 \`node scripts/dev-agents/state.mjs answer ${record.key} "<答复>" --from user\`。`,
 		sessions: [],
 		human: true,
+		...(own || first ? {} : { firstDelivery: true }),
 	};
 }
 
@@ -403,13 +411,16 @@ function askFinding(record, ask, now) {
 const wakeable = (id, sessionStatus) =>
 	UUID.test(String(id ?? "")) && ["active", "idle"].includes(sessionStatus(id));
 
-// The live Codex sessions that own the Issues a blocker waits on.
-function ownerSessions(record, { owners, sessionStatus }) {
-	return new Set(
-		(record.waiting ?? [])
-			.map((issue) => owners[issue]?.session)
-			.filter((id) => wakeable(id, sessionStatus)),
-	);
+// The live Codex sessions that own the Issues a blocker waits on, each with
+// the Issues it owns among them, so each is told only about its own.
+function ownedWaits(record, { owners, sessionStatus }) {
+	const bySession = new Map();
+	for (const issue of record.waiting ?? []) {
+		const session = owners[issue]?.session;
+		if (!wakeable(session, sessionStatus)) continue;
+		bySession.set(session, [...(bySession.get(session) ?? []), issue]);
+	}
+	return bySession;
 }
 
 // unclassifiedWakeups() asks, once a day, the owner of each blocker the patrol
@@ -454,16 +465,19 @@ export function unclassifiedWakeups(
 					? askProblems(record.ask)
 					: ["没有写明谁、做什么、为什么只能由人做"]
 				: [];
-		for (const session of ownerSessions(record, { owners, sessionStatus })) {
+		for (const [session, owned] of ownedWaits(record, {
+			owners,
+			sessionStatus,
+		})) {
 			const id = `${session}|unclassified-${record.key}|${day}`;
 			if (woken[id]) continue;
-			const issue = (record.waiting ?? [])[0] ?? "<n>";
+			const issue = owned[0];
 			const resolve = `处理完 \`state.mjs blocker update ${record.key} resolved --conclusion "<结果>"\``;
 			due.push({
 				id,
 				session,
 				key: record.key,
-				issues: record.waiting ?? [],
+				issues: owned,
 				text: legacyPullKey(record.key)
 					? legacyPullText(record, issue, resolve)
 					: ask
@@ -482,7 +496,11 @@ export const CHECK_REPEAT_HOURS = 24;
 
 // checkWakeups() is pure: a person's task or an event that reached its check
 // time wakes the owners of the Issues waiting on it, until it is resolved or
-// declared again with a later check time, and never twice within 24 hours.
+// declared again with a later check time, and never twice within 24 hours for
+// the same check time and Issue, whoever owns the Issue by then (a handover
+// does not wake the new owner again). Its records are kept under `check:`,
+// which no blocker key can start with, so a resolution wake-up of a blocker
+// named `check-<key>` cannot pass for one.
 export function checkWakeups(
 	records,
 	{ owners, sessionStatus, woken = {}, now },
@@ -503,25 +521,32 @@ export function checkWakeups(
 			kind === "person"
 				? `人工事项：${ask.action}`
 				: `自然触发：${String(record.conclusion ?? "").slice(0, 200)}`;
-		for (const session of ownerSessions(record, { owners, sessionStatus })) {
-			const prefix = `${session}|check-${record.key}|`;
-			// Woken for this check time already, within the day: a blocker
-			// declared again with a later check time is woken again at that time.
-			const recent = Object.entries(woken).some(([id, at]) => {
+		const prefix = `check:${record.key}|`;
+		// An Issue already woken for this check time, within the day.
+		const covered = (issue) =>
+			Object.entries(woken).some(([id, at]) => {
+				if (!id.startsWith(prefix)) return false;
 				const woke = Date.parse(at);
+				const issues = id.slice(prefix.length).split("|")[1]?.split(",") ?? [];
 				return (
-					id.startsWith(prefix) &&
 					woke >= checkAt &&
-					now.getTime() - woke < repeat
+					now.getTime() - woke < repeat &&
+					issues.includes(String(issue))
 				);
 			});
-			if (recent) continue;
+		for (const [session, owned] of ownedWaits(record, {
+			owners,
+			sessionStatus,
+		})) {
+			// Only the Issues not yet woken for this check time.
+			const waiting = owned.filter((issue) => !covered(issue));
+			if (waiting.length === 0) continue;
 			due.push({
-				id: `${prefix}${utcNow(now)}`,
+				id: `${prefix}${session}|${waiting.join(",")}|${utcNow(now)}`,
 				session,
 				key: record.key,
-				issues: record.waiting ?? [],
-				text: `巡检：卡点 ${record.key} 到了复查时间（${what}）。本会话负责的 ${issueList(record.waiting ?? [])} 在等它。核对后：已满足就 \`state.mjs blocker update ${record.key} resolved --conclusion "<结果>"\`；仍在等就按原方式重新登记，并用 \`--check-at <ISO 时间>\` 写下次复查时间。`,
+				issues: waiting,
+				text: `巡检：卡点 ${record.key} 到了复查时间（${what}）。本会话负责的 ${issueList(waiting)} 在等它。核对后：已满足就 \`state.mjs blocker update ${record.key} resolved --conclusion "<结果>"\`；仍在等就按原方式重新登记，并用 \`--check-at <ISO 时间>\` 写下次复查时间。`,
 			});
 		}
 	}
@@ -963,7 +988,10 @@ export function evaluate(snapshot, now = new Date()) {
 			if (record.key.startsWith("human-")) {
 				const ask =
 					record.wait?.kind === "person" ? validAsk(record.ask) : null;
-				if (ask) findings.push(askFinding(record, ask, now));
+				if (ask)
+					findings.push(
+						askFinding(record, ask, now, snapshot.askDelivered ?? {}),
+					);
 				else unclassified.push(record);
 				continue;
 			}
@@ -1097,6 +1125,9 @@ export function deliver(
 	const folder = join(dir, "patrol");
 	const sentPath = join(folder, "sent.json");
 	const sent = readJson(sentPath, {});
+	// When each external party's task first reached the user (#5347).
+	const asksPath = join(folder, "asks.json");
+	const asks = readJson(asksPath, {});
 	// A PR blocker used to have its own finding; what was delivered under it
 	// and under the PR scan counts for the PR's one finding, in its terms: the
 	// diagnosis' conflict and behind are the finding's `base`.
@@ -1196,7 +1227,10 @@ export function deliver(
 			const outcome = notify(message);
 			if (outcome === true) {
 				result.humanSent = true;
-				for (const item of human) sent[item.id] = item.finding.state;
+				for (const item of human) {
+					sent[item.id] = item.finding.state;
+					if (item.finding.firstDelivery) asks[item.finding.key] = utcNow(now);
+				}
 			} else result.humanError = String(outcome);
 		}
 	}
@@ -1207,8 +1241,13 @@ export function deliver(
 		if (!seen.has(id) && done.has(scopeOf(key)) && !pending.has(key))
 			delete sent[id];
 	}
+	// Tasks no longer open forget when they reached the user.
+	if (done.has("asks"))
+		for (const key of Object.keys(asks))
+			if (!findings.some((finding) => finding.key === key)) delete asks[key];
 	mkdirSync(folder, { recursive: true, mode: 0o700 });
 	writeJson(sentPath, sent);
+	writeJson(asksPath, asks);
 	return result;
 }
 
@@ -2271,6 +2310,7 @@ export async function patrol({
 		};
 		snapshot.disk = { freeBytes: codex.freeBytes(diskPath) };
 		snapshot.github = github.status();
+		snapshot.askDelivered = readJson(join(dir, "patrol", "asks.json"), {});
 		if (snapshot.github.error === "network")
 			errors.push(`github: ${snapshot.github.detail}`);
 		let claims = null;
