@@ -2,10 +2,22 @@ import assert from "node:assert/strict";
 import { gzipSync } from "node:zlib";
 import { measurementTupleKey } from "../../deploy/ack/preflight-attempts.ts";
 
-export function closedSenderFixture(target, authority = "d".repeat(64)) {
+export const legacyClosedSenderSource =
+	"972bc5640af6a7f5f5dd1601a58df91ff7bd853e";
+export const currentClosedSenderSource =
+	"6d14854d0622132a307b8f4cb24b1acfa851d164";
+
+export function closedSenderFixture(
+	target,
+	authority = "d".repeat(64),
+	sender = "legacy",
+) {
+	const current = sender === "current";
 	const tool = {
-		sourceSha: "2".repeat(40),
-		treeSha: "aeebd6d2b9dc2b91984434df1511e923c120bca9",
+		sourceSha: current ? currentClosedSenderSource : legacyClosedSenderSource,
+		treeSha: current
+			? "58fa46c134169b0da7703a2a5f1e23a26a17d02f"
+			: "aeebd6d2b9dc2b91984434df1511e923c120bca9",
 		protocolVersion: 1,
 	};
 	const original = {
@@ -78,9 +90,15 @@ export function closedSenderFixture(target, authority = "d".repeat(64)) {
 		completed_at: "2026-01-01T09:59:00Z",
 	};
 	const approvalJob = {
+		id: 42,
 		name: "Approve",
 		status: "completed",
 		conclusion: "success",
+		run_id: native.id,
+		run_attempt: native.run_attempt,
+		head_sha: native.head_sha,
+		started_at: "2026-01-01T09:59:10Z",
+		completed_at: "2026-01-01T09:59:30Z",
 	};
 	const plan = {
 		schemaVersion: 1,
@@ -90,7 +108,9 @@ export function closedSenderFixture(target, authority = "d".repeat(64)) {
 		passed: true,
 		run: { id: original.run, attempt: original.attempt },
 		version: "v1.2.3",
-		helmCommit: "308f5da104f4240bc0bcedad3ee5a579f18175e0",
+		helmCommit: current
+			? "906274f7c80c56c5d2b61a2107c47e3a5623ba58"
+			: "308f5da104f4240bc0bcedad3ee5a579f18175e0",
 		sourceSha: target.appSource,
 		revisionBefore: 16,
 		publication: { runId: 55, attempt: 2 },
@@ -122,6 +142,7 @@ export function closedSenderFixture(target, authority = "d".repeat(64)) {
 			name: apply.log,
 			namespace: apply.logNamespace,
 			uid: "fixture-log-uid",
+			resourceVersion: "fixture-log-version",
 			creationTimestamp: created,
 			labels: { "agent-infra.agora.io/deploy-log": "true" },
 			managedFields: [
