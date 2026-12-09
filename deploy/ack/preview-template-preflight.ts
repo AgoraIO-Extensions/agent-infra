@@ -73,7 +73,7 @@ function verifyPreflightCaches(namespace: string, images: string[], documents: R
 	assert(images.every(image => groups.at(-1)!.some(group => group.length === 1 && group[0] === image)), invalid);
 }
 
-export function measurePreparedPreviewJobs({ prepared, stage, workspace, env, log, attempts, check, assertMaterialsCurrent }: {
+export function measurePreparedPreviewJobs({ prepared, stage, workspace, env, log, attempts, check, assertMaterialsCurrent, sessionCompute }: {
 	prepared: string[];
 	stage: string;
 	workspace: string;
@@ -82,6 +82,7 @@ export function measurePreparedPreviewJobs({ prepared, stage, workspace, env, lo
 	attempts: number;
 	check(): void;
 	assertMaterialsCurrent?: () => void;
+	sessionCompute?: "eci" | "acs";
 }) {
 	const measurements: Measurement[] = [];
 	for (const file of prepared) {
@@ -94,7 +95,7 @@ export function measurePreparedPreviewJobs({ prepared, stage, workspace, env, lo
 			const result = spawnSync(process.execPath, [join(workspace, "deploy/ack/template-model-preflight.mjs"), run], {
 				cwd: workspace, env, timeout: 20 * 60_000, maxBuffer: 256 * 1024, stdio: ["ignore", "pipe", "pipe"],
 			});
-			if (log !== undefined) writeFileSync(log, "model preflight " + job.templateId + " attempt " + attempt + " " + (result.status === 0 ? "passed" : "failed") + "\n");
+			if (log !== undefined) writeFileSync(log, "model preflight " + job.templateId + (sessionCompute ? " session=" + sessionCompute : "") + " attempt " + attempt + " " + (result.status === 0 ? "passed" : "failed") + "\n");
 			if (result.status === 0) {
 				measurements.push({ job, directory });
 				break;
@@ -257,7 +258,7 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 		const target = save(join(stage, "target.json"), encodedJson({ namespace, clusterUid: context.clusterUid, installationId: context.installationId }));
 		const prepared = await prepareTemplatePreflight(list, manifest, evidence, workspace, sourceSha, slot.kubeconfig, namespace, target, undefined, chart.manifest);
 		const measurements = measurePreparedPreviewJobs({
-			prepared, stage, workspace, env, log, attempts: setting.attempts ?? 1, check, assertMaterialsCurrent,
+			prepared, stage, workspace, env, log, attempts: setting.attempts ?? 1, check, assertMaterialsCurrent, sessionCompute: compute?.session,
 		});
 		assert(measurements.length === binding.length, failure);
 		const expectations = approval(measurements.map(item => expected(item.job.templateId, item.directory)));

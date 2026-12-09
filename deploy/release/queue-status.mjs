@@ -16,6 +16,13 @@ export function queueState(run, reasons = []) {
 	return "failed";
 }
 
+function usesQueue(target, command) {
+	const commands = target === "production"
+		? ["deploy", "rollback", "accept", "retirement-apply", "agent-volume-apply"]
+		: ["deploy", "prepare-namespace", "rollback", "accept", "destroy"];
+	return commands.includes(command);
+}
+
 export function readQueue(id, api = github, reader = defaultReader()) {
 	assert(/^[1-9]\d*$/.test(id), "Expected an Actions run ID");
 	const run = api("actions/runs/" + id);
@@ -32,7 +39,7 @@ export function readQueue(id, api = github, reader = defaultReader()) {
 		}
 	}
 	const result = { run: run.id, attempt: run.run_attempt, target, command: run.display_title.split(" | ").at(-1), status: queueState(run, reasons) };
-	if (result.status === "running" && ["deploy", "rollback", "accept", "destroy", "agent-volume-apply"].includes(result.command)) {
+	if (result.status === "running" && usesQueue(target, result.command)) {
 		const pages = api(`actions/runs/${id}/attempts/${run.run_attempt}/jobs?per_page=100`, ["--paginate", "--slurp"]);
 		const jobs = pages.flatMap(page => page.jobs);
 		const writes = jobs.filter(job => target === "production"
@@ -52,8 +59,6 @@ export function readQueue(id, api = github, reader = defaultReader()) {
 	return result;
 }
 
-const WRITE_COMMAND = /\| (deploy|rollback|accept|destroy)$/;
-const AGENT_VOLUME_WRITE = /\| agent-volume-apply$/;
 const ERROR_CODE = /\b(?:DEPLOY|PREVIEW|ACK|MIRROR|RELEASE|EXECUTOR|CACHE)_[A-Z0-9_]{3,}\b/g;
 
 function ghText(path) {
@@ -82,14 +87,16 @@ function targetRuns(target, api) {
 	// Keep branch filtering local because GitHub caps filtered searches at 1,000 runs.
 	const pages = api(`actions/workflows/${file}/runs?per_page=100`, [
 		"--paginate", "--jq",
-		"{total_count, workflow_runs: [.workflow_runs[] | {id, head_branch, display_title, status, conclusion, created_at, run_attempt}]} | tojson",
+		"{total_count, workflow_runs: [.workflow_runs[] | {id, head_branch, display_title, status, conclusion, created_at, run_started_at, updated_at, run_attempt}]} | tojson",
 	]);
 	const runs = completeListing(pages, "workflow_runs", "Deployment workflow run listing is incomplete");
 	return runs
 		.filter((run) => run.head_branch === "main")
 		.filter((run) => target === "production" || run.display_title?.startsWith(`deploy-preview | ${target} |`))
-		.filter((run) => WRITE_COMMAND.test(run.display_title ?? "") ||
-			(target === "production" && run.status !== "completed" && AGENT_VOLUME_WRITE.test(run.display_title ?? "")));
+		.filter((run) => {
+			const command = run.display_title?.split(" | ").at(-1);
+			return usesQueue(target, command) && (command !== "agent-volume-apply" || run.status !== "completed");
+		});
 }
 
 function failureDetail(run, api, logs) {
@@ -114,9 +121,15 @@ function failureDetail(run, api, logs) {
 function publication(api) {
 	const publish = api("actions/workflows/publish-images.yml/runs?event=push&status=success&per_page=5").workflow_runs[0];
 	if (!publish) return null;
-	const mirrors = api("actions/workflows/mirror-images.yml/runs?per_page=50").workflow_runs.filter((run) =>
-		(run.display_title ?? "").split(" | ").includes(String(publish.id)),
-	);
+	const mirrorTitle = `mirror-images | main | ${publish.id}`;
+	const mirrors = api("actions/workflows/mirror-images.yml/runs?per_page=50").workflow_runs.filter((run) => {
+		if (run.display_title === `workflow_dispatch | ${mirrorTitle} | ${publish.run_attempt}`) return true;
+		if (run.display_title !== `workflow_run | ${mirrorTitle}`) return false;
+		// The automatic title omits the attempt. Only the first attempt cannot have an older mirror.
+		if (publish.run_attempt === 1) return true;
+		const { jobs } = api(`actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=100`);
+		return jobs.some((job) => job.name === `mirror publication ${publish.id} attempt ${publish.run_attempt}`);
+	});
 	const mirrored = mirrors.find((run) => run.status === "completed" && run.conclusion === "success");
 	const pending = mirrors.find((run) => run.status !== "completed");
 	return {
@@ -200,9 +213,63 @@ function deployedSource(target, run, { reader, api, logs }) {
 	}
 }
 
+function latestProductionVersionWrite(runs) {
+	if (runs.length < 2) return runs[0];
+	// The run list keeps the original creation order after a rerun. Workflow
+	// timestamps can only prove an order when the latest attempt does not overlap another.
+	const attempts = runs.map((run) => ({
+		run,
+		started: Date.parse(run.run_started_at),
+		updated: Date.parse(run.updated_at),
+	}));
+	if (attempts.some(({ started, updated }) => !(started <= updated))) return undefined;
+	const [latest, ...others] = attempts.sort((a, b) => b.started - a.started);
+	return others.every(({ updated }) => updated < latest.started) ? latest.run : undefined;
+}
+
+function productionVersionReadback(runs, latest, hasSuccessfulWrite) {
+	if (latest?.display_title.endsWith(" | rollback")) {
+		return { run: latest.id, unknown: `运行 ${latest.id} 已成功回滚，需通过 status 回读当前版本` };
+	}
+	const started = Date.parse(latest?.run_started_at);
+	const updated = Date.parse(latest?.updated_at);
+	const rollback = runs.find((run) => {
+		if (!run.display_title.endsWith(" | rollback")) return false;
+		if (run.status !== "completed") return run.run_attempt !== 1 || queueState(run) === "running";
+		if (run.conclusion === "success") return false;
+		// A rollback may fail after writing, and the run list omits older attempts.
+		const rollbackStarted = Date.parse(run.run_started_at);
+		const rollbackUpdated = Date.parse(run.updated_at);
+		return !(rollbackStarted <= rollbackUpdated && rollbackUpdated < started && started <= updated);
+	});
+	if (rollback) {
+		return { run: rollback.id, unknown: `运行 ${rollback.id} 的回滚历史无法确认，需通过 status 回读当前版本` };
+	}
+	if (!latest && hasSuccessfulWrite) {
+		return { unknown: "无法确认生产版本写入的执行顺序，需通过 status 回读当前版本" };
+	}
+	return null;
+}
+
+// A destroy after a preview slot's last successful deploy removed that
+// deployment; one that started and did not succeed may have. A destroy
+// attempted again only finishes the target its first attempt recorded and
+// refuses one a later deploy changed, so run creation order is enough here.
+function previewDestroy(runs) {
+	for (const run of runs) {
+		const command = run.display_title.split(" | ").at(-1);
+		if (command === "deploy" && run.status === "completed" && run.conclusion === "success") return null;
+		if (command !== "destroy" || queueState(run) === "queued") continue;
+		return run.status === "completed" && run.conclusion === "success"
+			? { run: run.id, destroyed: true }
+			: { run: run.id, unknown: `运行 ${run.id} 的销毁没有成功结束，槽位可能已销毁，需通过 status 回读` };
+	}
+	return null;
+}
+
 // targetStatus() answers "why is this target not moving": what is running or
 // queued, how the last write ended (an accept only checks a deployed version,
-// so it is not counted), what the last successful deploy wrote, whether images
+// so it is not counted), which version is deployed, whether images
 // are mirrored, and which merged PRs are still undeployed. Each finding names
 // who acts next.
 export function targetStatus(target, { api = github, logs = (id) => ghText(`actions/jobs/${id}/logs`), receipts, now = new Date() } = {}) {
@@ -212,7 +279,11 @@ export function targetStatus(target, { api = github, logs = (id) => ghText(`acti
 		.filter((run) => run.status !== "completed")
 		.map((run) => ({ run: run.id, command: run.display_title.split(" | ").at(-1), state: queueState(run), minutes: Math.round((now - Date.parse(run.created_at)) / 60_000) }));
 	const last = runs.find((run) => run.status === "completed" && !/ \| accept$/.test(run.display_title));
-	const lastDeploy = runs.find((run) => run.status === "completed" && run.conclusion === "success" && / \| deploy$/.test(run.display_title));
+	const versionCommand = target === "production" ? / \| (deploy|rollback)$/ : / \| deploy$/;
+	const versionWrites = runs.filter((run) => run.status === "completed" && run.conclusion === "success" && versionCommand.test(run.display_title));
+	const lastVersionWrite = target === "production" ? latestProductionVersionWrite(versionWrites) : versionWrites[0];
+	const versionReadback = target === "production" ? productionVersionReadback(runs, lastVersionWrite, versionWrites.length > 0) : null;
+	const destroy = target === "production" ? null : previewDestroy(runs);
 	const findings = [];
 	const add = (kind, detail, owner, next) => findings.push({ kind, detail, owner, next });
 	for (const item of active) {
@@ -235,12 +306,15 @@ export function targetStatus(target, { api = github, logs = (id) => ghText(`acti
 	if (images && images.mirror !== "succeeded") {
 		add("mirror", `最新发布 ${images.tag}（运行 ${images.run}）的镜像同步状态为 ${images.mirror}。`, "releaser", "镜像同步成功后再部署该版本。");
 	}
-	const undeployed = mergedSince(lastDeploy?.created_at, api);
+	if (versionReadback) {
+		add("status-readback", versionReadback.unknown, "releaser", "使用 Deploy production 的 status 回读 Helm 当前版本和源提交。");
+	}
+	const undeployed = versionReadback || destroy ? [] : mergedSince(lastVersionWrite?.created_at, api);
 	if (undeployed.length > 0 && active.length === 0) {
 		add("undeployed", `上次成功部署后合入了 ${undeployed.length} 个 PR：${undeployed.slice(0, 10).map((n) => `#${n}`).join("、")}${undeployed.length > 10 ? " 等" : ""}。`, "releaser", target === "production" ? "等 Daily 验收会话发版；紧急修复由主会话写明原因后派发布 Agent。" : "部署 main 最新提交，一次覆盖这些 PR。");
 	}
 	const status = active.some((item) => item.state !== "queued") ? "running" : active.length ? "queued" : failure ? "chain-failed" : "idle";
-	const deployed = deployedSource(target, lastDeploy, { reader: () => receipts ?? defaultReader(), api, logs });
+	const deployed = versionReadback ?? destroy ?? deployedSource(target, lastVersionWrite, { reader: () => receipts ?? defaultReader(), api, logs });
 	return { target, status, active, lastWrite: last ? { run: last.id, conclusion: last.conclusion } : null, deployed, failure, images, undeployed, findings };
 }
 
@@ -250,7 +324,9 @@ function formatTarget(result) {
 		`${result.target}：${result.status}`,
 		deployed?.sourceSha
 			? `已部署：运行 ${deployed.run}，版本 ${deployed.version ?? "（无）"}，源提交 ${deployed.sourceSha}（${deployed.receipt}）`
-			: `已部署：未知（${deployed?.unknown ?? "没有读取"}）`,
+			: deployed?.destroyed
+				? `已部署：无（运行 ${deployed.run} 已销毁槽位）`
+				: `已部署：未知（${deployed?.unknown ?? "没有读取"}）`,
 	];
 	for (const item of result.findings) lines.push(`原因：${item.detail} 该谁处理：${item.owner}。下一步：${item.next}`);
 	if (result.findings.length === 0) lines.push("没有待处理的部署事项。");
