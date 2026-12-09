@@ -24,6 +24,7 @@ import { publishSingleAgentTemplateValidation } from "../deploy/ack/runtime-inpu
 import * as preflight from "../deploy/ack/template-model-preflight.mjs";
 import { productionTemplatePreflightFailureCodes } from "../deploy/ack/template-preflight-failure-codes.mjs";
 import { templatePreflightValidationReceipt } from "../deploy/ack/template-validation.mjs";
+import { acsPodMetadataV1 } from "../packages/platform-core/src/workload-resource-configuration.ts";
 
 const {
 	projectPodStartupReceipt,
@@ -3648,8 +3649,13 @@ test("ACS preflight checks compute identity and narrowly accepts the provider st
 		fixture.rendered.pod.metadata.labels["alibabacloud.com/acs"],
 		"true",
 	);
+	fixture.observed.metadata.labels = {
+		...fixture.observed.metadata.labels,
+		...acsPodMetadataV1("acs").labels,
+	};
 	fixture.observed.metadata.annotations = {
 		...fixture.observed.metadata.annotations,
+		...acsPodMetadataV1("acs").annotations,
 		"alibabacloud.com/instance-id": "acs-synthetic01",
 	};
 	fixture.observed.spec.containers[0].resources.requests["ephemeral-storage"] =
@@ -3774,12 +3780,17 @@ test("ACS preflight keeps init-container storage strict when the Pod has an init
 		modelConfig: "{}",
 		serviceToken: "synthetic-service-token",
 	}).pod.metadata;
-	for (const resource of [fixture.rendered.pod, fixture.rendered.serviceAccount, fixture.rendered.networkPolicy]) {
+	for (const resource of [
+		fixture.rendered.pod,
+		fixture.rendered.serviceAccount,
+		fixture.rendered.networkPolicy,
+	]) {
 		resource.metadata.labels = structuredClone(acsMetadata.labels);
 		resource.metadata.annotations = structuredClone(acsMetadata.annotations);
 	}
 	fixture.observed = structuredClone(fixture.rendered.pod);
-	fixture.observed.metadata.annotations["alibabacloud.com/instance-id"] = "acs-init-test";
+	fixture.observed.metadata.annotations["alibabacloud.com/instance-id"] =
+		"acs-init-test";
 	fixture.observed.status = {
 		phase: "Running",
 		containerStatuses: fixture.observed.spec.containers.map((container) => ({
@@ -3790,27 +3801,63 @@ test("ACS preflight keeps init-container storage strict when the Pod has an init
 			containerID: `containerd://${container.name}`,
 			state: { running: { startedAt: "2026-10-30T00:00:10Z" } },
 		})),
-		initContainerStatuses: [{
-			name: "codex-session-workspace-init",
-			restartCount: 0,
-			imageID: `containerd://${job.imageDigest}`,
-			state: { terminated: { exitCode: 0 } },
-		}],
+		initContainerStatuses: [
+			{
+				name: "codex-session-workspace-init",
+				restartCount: 0,
+				imageID: `containerd://${job.imageDigest}`,
+				state: { terminated: { exitCode: 0 } },
+			},
+		],
 	};
-	fixture.observed.spec.initContainers[0].resources.requests["ephemeral-storage"] = "30Gi";
-	delete fixture.observed.spec.initContainers[0].resources.limits["ephemeral-storage"];
+	fixture.observed.spec.initContainers[0].resources.requests[
+		"ephemeral-storage"
+	] = "30Gi";
+	delete fixture.observed.spec.initContainers[0].resources.limits[
+		"ephemeral-storage"
+	];
 	assert.throws(
-		() => observeTemplatePreflightLayout(
-			job,
-			fixture.rendered,
-			fixture.observed,
-			fixture.pvc,
-			fixture.serviceAccount,
-			fixture.networkPolicy,
-			fixture.node,
-		),
+		() =>
+			observeTemplatePreflightLayout(
+				job,
+				fixture.rendered,
+				fixture.observed,
+				fixture.pvc,
+				fixture.serviceAccount,
+				fixture.networkPolicy,
+				fixture.node,
+			),
 		/EXECUTOR_LAYOUT_DRIFT/u,
 	);
+});
+
+test("ACS preflight keeps storage strict for an unproven three-container Pod", () => {
+	const job = {
+		...executorJob,
+		codexSessionExecutor: undefined,
+		transport: "paseo-sdk-pod",
+		sessionRuntimePlacement: { architecture: "amd64", compute: "acs" },
+	};
+	const fixture = executorFixture(job);
+	const extra = structuredClone(fixture.rendered.pod.spec.containers[1]);
+	extra.name = "extra";
+	fixture.observed.metadata.labels = {
+		...fixture.observed.metadata.labels,
+		...acsPodMetadataV1("acs").labels,
+	};
+	fixture.observed.metadata.annotations = {
+		...fixture.observed.metadata.annotations,
+		...acsPodMetadataV1("acs").annotations,
+		"alibabacloud.com/instance-id": "acs-threecontainertest",
+	};
+	fixture.rendered.pod.spec.containers.push(extra);
+	fixture.observed.spec.containers.push(structuredClone(extra));
+	fixture.observed.spec.containers[0].resources.requests["ephemeral-storage"] =
+		"30Gi";
+	delete fixture.observed.spec.containers[0].resources.limits[
+		"ephemeral-storage"
+	];
+	assert.throws(fixture.observe, /EXECUTOR_LAYOUT_DRIFT/u);
 });
 
 test("template CLI follows the live Worker binding through rollback in the trial namespace", async (t) => {

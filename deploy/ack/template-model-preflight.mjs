@@ -826,11 +826,11 @@ export function observeTemplatePreflightLayout(job, expected, observed, pvc, ser
 	if (expected.pod.metadata.uid) sameLayout(observed.metadata?.uid, expected.pod.metadata.uid, layoutDrift("POD_UID"));
 	const comparison = structuredClone(observed.spec);
 	const acs = (job.sessionRuntimePlacement)?.compute === "acs";
-	const acsContainers = acs && expected.pod.spec.initContainers === undefined && Array.isArray(observed.spec.containers)
+	const acsContainers = acs && expected.pod.spec.initContainers === undefined && expected.pod.spec.containers.length === 2 && observed.spec.containers.length === 2
 		? withoutAcsPodStorageAllowanceV1(observed.spec.containers.map((container) => container?.resources), expected.pod.spec.containers.map((container) => container.resources))
 		: [];
 	const readResources = (container, expected, key, index) =>
-		acs && key === "containers"
+		acs && acsContainers.length === 2 && key === "containers"
 			? withoutAcsStorageDefaultV1(acsContainers[index] ?? container.resources, expected)
 			: container.resources;
 	// Only proven numeric aliases are normalized for comparison; receipts retain the raw readback.
@@ -872,29 +872,29 @@ export function observeTemplatePreflightLayout(job, expected, observed, pvc, ser
 	const expectedSpec = expected.pod.spec;
 	for (const [index, container] of [...observed.spec.containers, ...(observed.spec.initContainers ?? [])].entries()) {
 		const isMainContainer = index < observed.spec.containers.length;
-		const key = isMainContainer ? "containers" : "initContainers";
+		const resourceCategory = isMainContainer ? "containers" : "initContainers";
 		const resourceIndex = isMainContainer ? index : index - observed.spec.containers.length;
-		const wanted = expectedSpec[key][resourceIndex];
+		const wanted = expectedSpec[resourceCategory][resourceIndex];
 		assert(wanted, "EXECUTOR_LAYOUT_DRIFT");
-		for (const [key, value] of Object.entries(container)) {
-			if (key in wanted) continue;
+		for (const [fieldKey, value] of Object.entries(container)) {
+			if (fieldKey in wanted) continue;
 			const defaults = { terminationMessagePath: "/dev/termination-log", terminationMessagePolicy: "File", imagePullPolicy: "IfNotPresent", stdin: false, stdinOnce: false, tty: false };
-			assert(Object.hasOwn(defaults, key), layoutDrift("CONTAINER_KEYS"));
-			sameLayout(value, defaults[key], layoutDrift("CONTAINER_KEYS"));
+			assert(Object.hasOwn(defaults, fieldKey), layoutDrift("CONTAINER_KEYS"));
+			sameLayout(value, defaults[fieldKey], layoutDrift("CONTAINER_KEYS"));
 		}
-		for (const key of ["command", "args", "env", "volumeMounts", "ports", "lifecycle", "envFrom"]) {
-			if (wanted[key] === undefined) sameLayout(container[key], undefined, containerDrift(key));
-			else sameLayout(container[key], wanted[key], containerDrift(key));
+		for (const fieldKey of ["command", "args", "env", "volumeMounts", "ports", "lifecycle", "envFrom"]) {
+			if (wanted[fieldKey] === undefined) sameLayout(container[fieldKey], undefined, containerDrift(fieldKey));
+			else sameLayout(container[fieldKey], wanted[fieldKey], containerDrift(fieldKey));
 		}
 		sameLayout(container.securityContext.privileged ?? false, false, layoutDrift("CONTAINER_SECURITY_CONTEXT"));
 		sameLayout(container.securityContext.procMount ?? "Default", "Default", layoutDrift("CONTAINER_SECURITY_CONTEXT"));
-		assert(workloadControlResourcesEqualV1(readResources(container, wanted.resources, key, resourceIndex), wanted.resources), layoutDrift("CONTAINER_RESOURCES"));
+		assert(workloadControlResourcesEqualV1(readResources(container, wanted.resources, resourceCategory, resourceIndex), wanted.resources), layoutDrift("CONTAINER_RESOURCES"));
 		sameLayout(container.securityContext.capabilities.add?.length ?? 0, 0, layoutDrift("CONTAINER_SECURITY_CONTEXT"));
-		for (const [key, value] of Object.entries(container.securityContext)) {
-			if (key in wanted.securityContext) continue;
+		for (const [fieldKey, value] of Object.entries(container.securityContext)) {
+			if (fieldKey in wanted.securityContext) continue;
 			const defaults = { privileged: false, procMount: "Default", runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, seccompProfile: { type: "RuntimeDefault" } };
-			assert(Object.hasOwn(defaults, key), layoutDrift("CONTAINER_SECURITY_CONTEXT"));
-			sameLayout(value, defaults[key], layoutDrift("CONTAINER_SECURITY_CONTEXT"));
+			assert(Object.hasOwn(defaults, fieldKey), layoutDrift("CONTAINER_SECURITY_CONTEXT"));
+			sameLayout(value, defaults[fieldKey], layoutDrift("CONTAINER_SECURITY_CONTEXT"));
 		}
 	}
 	for (const [index, volume] of observed.spec.volumes.entries()) {
