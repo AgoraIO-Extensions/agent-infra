@@ -684,6 +684,11 @@ function deployProblems(result) {
 				state: `mirror:${result.images?.run ?? ""}:${result.images?.mirror ?? ""}`,
 				text: clause(finding.detail),
 			});
+		else if (finding.kind === "status-readback")
+			problems.push({
+				state: `status-readback:${result.deployed?.run ?? ""}`,
+				text: clause(finding.detail),
+			});
 	}
 	return problems;
 }
