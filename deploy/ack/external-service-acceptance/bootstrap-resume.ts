@@ -152,6 +152,7 @@ function verifyLive(
 			positiveInteger.test(receipt.metadata.resourceVersion ?? "") &&
 			positiveInteger.test(object.metadata.resourceVersion ?? "") &&
 			BigInt(object.metadata.resourceVersion!) >= BigInt(receipt.metadata.resourceVersion!) &&
+			receipt.spec !== undefined && same(receipt.spec, desired.spec) &&
 			object.metadata.generation === generation &&
 			receipt.metadata.generation === generation;
 	if (!valid) throw controlledFailure({ phase: "api", object: desired.metadata.name, result: "object-drift", exit: "unknown" });
@@ -323,10 +324,10 @@ function policyHistory(
 			`Unfinished or invalid Policy trial: ${name}`,
 		);
 		verifyRevision(trial.before, expected, name);
-		assert.ok(trial.opened, `Missing temporary Policy write receipt: ${name}`);
+		if (!trial.opened) throw controlledFailure({ phase: "patch", object: name, result: "missing-temporary-receipt", exit: "unknown" });
 		verifyTransition(trial.opened, trial.before, temporary);
 		if (!trial.closed) {
-			assert.ok(recover, `Temporary Policy requires explicit retraction: ${name}`);
+			if (!recover) throw controlledFailure({ phase: "probe", object: name, result: "pending-retraction", exit: "unknown" });
 			pending = trial;
 			expected = trial.opened;
 		} else {
