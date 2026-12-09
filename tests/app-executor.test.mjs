@@ -68,8 +68,9 @@ test("#5442 an App source runs its own executor only with a known marker protoco
 	assert.equal(appExecutorSupport(root, "production"), "unsupported");
 });
 
-test("#5442 the committed marker declares the production executor protocol", () => {
+test("#5442 the committed marker declares the production and preview executor protocols", () => {
 	assert.equal(appExecutorSupport(repositoryRoot, "production"), "supported");
+	assert.equal(appExecutorSupport(repositoryRoot, "preview"), "supported");
 });
 
 test("#5442 the App source executor runs with the given environment and returns its exit status", async (t) => {

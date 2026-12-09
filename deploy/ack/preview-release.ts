@@ -7,6 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { assertSourceOnMain, planFromRun, previewAttemptJobs, type MirrorPlan, type MirrorReceipt } from "../release/image-mirror.ts";
 import { previewBrowserBinding } from "../release/standard-browser.mjs";
+import { dispatchSha } from "./app-executor.ts";
 import { matchesInstalledPreviewSlot, previewSlot, type PreviewSlot } from "./preview-slot.ts";
 import { main as planSource } from "./preview-source.ts";
 
@@ -196,7 +197,7 @@ async function reusable(actions: Actions, definition: Workflow, { slot, mainSha,
 function protectedExecutor(output: string, env: NodeJS.ProcessEnv) {
 	const parentRunId = Number(env.GITHUB_RUN_ID);
 	const parentAttempt = Number(env.GITHUB_RUN_ATTEMPT);
-	const mainSha = env.GITHUB_SHA;
+	const mainSha = dispatchSha(env);
 	assert(output && env.RUNNER_TEMP && env.GITHUB_EVENT_NAME === "workflow_dispatch" && env.GITHUB_REPOSITORY === repository &&
 		env.GITHUB_REF === "refs/heads/main" && env.GITHUB_REF_PROTECTED === "true" && mainSha && sha40.test(mainSha) &&
 		env.GITHUB_WORKFLOW_REF === repository + "/.github/workflows/deploy-preview.yml@refs/heads/main" &&
@@ -408,7 +409,8 @@ function installedPrepareAttempt(run: Run, definition: Workflow, actions: Action
 }
 
 function bootstrapSource(run: Run, definition: Workflow, env: NodeJS.ProcessEnv, actions: Actions, slot: PreviewSlot) {
-	if (run.head_sha !== env.GITHUB_SHA) assertSourceOnMain(actions.api(`compare/${run.head_sha}...${env.GITHUB_SHA}`));
+	const main = dispatchSha(env)!;
+	if (run.head_sha !== main) assertSourceOnMain(actions.api(`compare/${run.head_sha}...${main}`));
 	const producer = installedPrepareAttempt(run, definition, actions);
 	const source = jsonObject(readReceipt(actions, run, artifacts(actions, run), `preview-parent-source-${producer}`, parentFile),
 		"PREVIEW_PARENT_SOURCE_INVALID");

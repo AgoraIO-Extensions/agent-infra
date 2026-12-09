@@ -1835,6 +1835,65 @@ test("unfinished bootstrap resolves its branch from the original protected Prepa
 	}
 });
 
+test("#5442 an App source executor resolves an unfinished bootstrap by its dispatch commit", (t) => {
+	const f = fixture(t);
+	const definition = {
+		id: 99,
+		name: "Deploy preview",
+		path: ".github/workflows/deploy-preview.yml",
+	};
+	const run = f.run(
+		87,
+		definition,
+		"workflow_dispatch",
+		"deploy-preview | p1 | deploy",
+		11,
+	);
+	run.conclusion = "failure";
+	const path = "actions/runs/87/attempts/1";
+	const job = f.job(run, "prepare", 4, 11, [
+		{
+			name: "Upload resolved preview release",
+			status: "completed",
+			conclusion: "success",
+		},
+	]);
+	const source = {
+		slot: "p1",
+		mainSha: main,
+		parentRunId: run.id,
+		parentAttempt: 1,
+		branchSha256: "a".repeat(64),
+	};
+	f.replies.set("actions/workflows/deploy-preview.yml", definition);
+	f.replies.set(path, run);
+	f.replies.set(path + "/jobs?per_page=100", f.jobs([job]));
+	f.artifacts(run, [
+		["preview-parent-source-1", "preview-parent-source.json", source],
+	]);
+	const reads = (env) => {
+		const paths = [];
+		const actions = {
+			...f.actions,
+			api(route, paginate) {
+				paths.push(route);
+				return f.actions.api(route, paginate);
+			},
+		};
+		assert.equal(
+			bootstrapBranchHash("87", "1", env, actions),
+			source.branchSha256,
+		);
+		return paths;
+	};
+	const appExecutor = {
+		...f.env,
+		GITHUB_SHA: "f".repeat(40),
+		AGENT_INFRA_DISPATCH_SHA: main,
+	};
+	assert.deepEqual(reads(appExecutor), reads(f.env));
+});
+
 test("a disposable Prepare artifact may be replaced by a later failed attempt of the same dispatch", (t) => {
 	const f = fixture(t);
 	const definition = {
@@ -2114,6 +2173,61 @@ else process.stdout.write(JSON.stringify(require("./read-responses.json")[endpoi
 		/PREVIEW_ARTIFACT_DIGEST_INVALID/,
 	);
 	assert.equal(existsSync(output), false);
+});
+
+test("#5442 an App source executor restores the installed release by its dispatch commit", async (t) => {
+	const f = fixture(t);
+	await f.execute();
+	const release = JSON.parse(readFileSync(f.output, "utf8"));
+	const workflow = {
+		id: 99,
+		name: "Deploy preview",
+		path: ".github/workflows/deploy-preview.yml",
+	};
+	const run = {
+		...f.run(
+			87,
+			workflow,
+			"workflow_dispatch",
+			"deploy-preview | p1 | deploy",
+			11,
+		),
+		run_attempt: 2,
+	};
+	const state = {
+		sourceRun: `https://github.com/${repository}/actions/runs/87/attempts/2`,
+		sourceSha: sha,
+		branchSha256: release.source.branchSha256,
+	};
+	const job = f.job(run, "prepare", 4, 11, [
+		{
+			name: "Upload resolved preview release",
+			status: "completed",
+			conclusion: "success",
+		},
+	]);
+	const runPath = "actions/runs/87/attempts/2";
+	f.replies.set("actions/workflows/deploy-preview.yml", workflow);
+	f.replies.set(runPath, run);
+	f.replies.set(runPath + "/jobs?per_page=100", f.jobs([job]));
+	f.artifacts(run, [["preview-release-2", "preview-release.json", release]]);
+	const output = join(f.env.RUNNER_TEMP, "installed.json");
+	const readPaths = [];
+	const actions = {
+		...f.actions,
+		api(path, paginate) {
+			readPaths.push(path);
+			return f.actions.api(path, paginate);
+		},
+	};
+	const appExecutor = {
+		...f.env,
+		GITHUB_SHA: "f".repeat(40),
+		AGENT_INFRA_DISPATCH_SHA: main,
+	};
+	installedPreviewRelease(output, state, appExecutor, actions);
+	assert.deepEqual(JSON.parse(readFileSync(output, "utf8")), release);
+	assert.equal(readPaths.length, 4);
 });
 
 test("a destroy rerun reads only the first target receipt of that protected run", (t) => {

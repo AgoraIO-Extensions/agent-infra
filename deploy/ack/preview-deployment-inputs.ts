@@ -8,6 +8,7 @@ import { isDeepStrictEqual } from "node:util";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { parseNetworkPolicyDeploymentConfigV1 } from "../../packages/platform-core/src/workload-network-policy.ts";
 import { prefixPattern } from "../release/image-mirror.ts";
+import { dispatchSha } from "./app-executor.ts";
 import { deploymentRepositoryHistory } from "./deployment-repository-history.ts";
 import { oidcKubeconfig } from "./github-oidc-credential.ts";
 import { parseNetworkPolicyEvidence, verifyNetworkPolicyEvidenceTime } from "./networkpolicy-evidence.ts";
@@ -500,7 +501,7 @@ function checkBrowserSiteBeforeImages(env: NodeJS.ProcessEnv) {
 export function publishInputs(env: NodeJS.ProcessEnv) {
 	const id = runIdentity(env);
 	const { inputs } = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH!, "utf8"));
-	const recovery = inputs && previewRecoveryBinding(inputs, env.GITHUB_SHA);
+	const recovery = inputs && previewRecoveryBinding(inputs, dispatchSha(env));
 	const slot = previewSlot(inputs?.slot);
 	const checkpoint = previewPiCheckpointSelection(inputs, id.attempt);
 	const name = slot + "-deploy-input";
@@ -566,7 +567,7 @@ export function readInputs(work: string, config: string, expectedCommit: string,
 	check(inputs && typeof inputs === "object");
 	const slot = previewSlot(inputs.slot);
 	const checkpoint = previewPiCheckpointSelection(inputs, id.attempt);
-	const recovery = previewRecoveryBinding(inputs, env.GITHUB_SHA);
+	const recovery = previewRecoveryBinding(inputs, dispatchSha(env));
 	check(slot === expectedSlot);
 	const paths = slotPaths(slot);
 	const data = getSecret(config, slot + "-deploy-input", env).data;
