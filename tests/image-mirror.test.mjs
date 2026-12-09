@@ -20,8 +20,11 @@ import {
 	mirrorBudgetMs,
 	mirrorCommandTimeoutMs,
 	mirrorImages,
+	mirrorMountBudgetMs,
+	mirrorMountDeclines,
 	mirrorSourceReadAttempts,
 	mirrorSourceReadTimeoutMs,
+	mountBlob,
 	parseMirrorReferences,
 	parseSourcePrefixes,
 	planForMirrorPublication,
@@ -2130,4 +2133,466 @@ test("attributes a failure to a configured source mirror host", () => {
 		),
 		"MIRROR_SOURCE_TIMEOUT",
 	);
+});
+
+// #5073: a registry double that keeps blobs per repository. A copy reads from
+// the source only the blobs its target repository does not hold yet, as crane
+// does; a mount puts a blob a sibling repository holds into the target.
+function blobRegistry({ mount = "mount", present = [], shared = 2 } = {}) {
+	const digest = (text) =>
+		`sha256:${createHash("sha256").update(text).digest("hex")}`;
+	const blob = (name) => digest(`blob ${name}`);
+	const layers = {
+		"agent-runtime-claude": [
+			...Array.from({ length: shared }, (_, index) => `shared-${index + 1}`),
+			"claude",
+		],
+		"agent-runtime-codex": [
+			...Array.from({ length: shared }, (_, index) => `shared-${index + 1}`),
+			"codex",
+		],
+	};
+	const manifests = Object.fromEntries(
+		Object.entries(layers).map(([name, parts]) => [
+			name,
+			JSON.stringify({
+				schemaVersion: 2,
+				mediaType: "application/vnd.oci.image.manifest.v1+json",
+				config: { digest: blob(`${name} config`) },
+				layers: parts.map((part) => ({ digest: blob(part) })),
+			}),
+		]),
+	);
+	const images = Object.entries(manifests).map(([name, text]) => ({
+		name,
+		digest: digest(text),
+		source: `ghcr.io/agoraio-extensions/agent-infra/${name}@${digest(text)}`,
+	}));
+	const prefix = "registry.example/project/agent";
+	const repositories = new Map();
+	const stored = new Map();
+	const holds = (repository) => {
+		if (!repositories.has(repository)) repositories.set(repository, new Set());
+		return repositories.get(repository);
+	};
+	const nameOf = (reference) => reference.split("@")[0].split("/").at(-1);
+	const blobsOf = (name) => JSON.parse(manifests[name]);
+	const allBlobs = (name) => [
+		blobsOf(name).config.digest,
+		...blobsOf(name).layers.map((layer) => layer.digest),
+	];
+	for (const name of present) {
+		const image = images.find((item) => item.name === name);
+		stored.set(`${prefix}/${name}@${image.digest}`, manifests[name]);
+		for (const item of allBlobs(name)) holds(`${prefix}/${name}`).add(item);
+	}
+	const reads = [];
+	const mounts = [];
+	const registry = {
+		manifest: (reference) => stored.get(reference),
+		platform: (reference) => ({
+			mediaType: "application/vnd.oci.image.manifest.v1+json",
+			os: "linux",
+			architecture: "amd64",
+			blobs: allBlobs(nameOf(reference)),
+		}),
+		copy(source, _tag, pinned) {
+			const name = nameOf(source);
+			const repository = pinned.split("@")[0];
+			for (const item of allBlobs(name))
+				if (!holds(repository).has(item)) {
+					reads.push(`${name} ${item}`);
+					holds(repository).add(item);
+				}
+			stored.set(pinned, manifests[name]);
+		},
+	};
+	if (mount !== "none")
+		registry.mount = (repository, item, from) => {
+			if (mount === "throws") throw new Error("connection reset");
+			if (mount === "declines" || !holds(from).has(item)) return false;
+			mounts.push(
+				`${from.split("/").at(-1)} -> ${repository.split("/").at(-1)} ${item}`,
+			);
+			holds(repository).add(item);
+			return true;
+		};
+	const plan = {
+		schemaVersion: 1,
+		status: "planned",
+		sourceSha: "a".repeat(40),
+		images,
+	};
+	return { registry, plan, prefix, reads, mounts, blob, stored, images };
+}
+
+const receiptRows = (receipt) => ({
+	status: receipt.status,
+	images: receipt.images.map(({ name, digest, status, reason }) => ({
+		name,
+		digest,
+		status,
+		reason,
+	})),
+});
+
+test("layers a sibling repository already holds are mounted, not read from the source again", async () => {
+	for (const present of [[], ["agent-runtime-claude"]]) {
+		const world = blobRegistry({ present });
+		const receipt = await mirrorImages(
+			world.plan,
+			world.prefix,
+			world.registry,
+		);
+		assert.equal(receipt.status, "passed", String(present));
+		const shared = ["shared-1", "shared-2"].map(world.blob);
+		assert.deepEqual(
+			world.mounts,
+			shared.map(
+				(item) => `agent-runtime-claude -> agent-runtime-codex ${item}`,
+			),
+			String(present),
+		);
+		// The codex copy reads only its own config and layer from the source.
+		assert.deepEqual(
+			world.reads.filter((line) => line.startsWith("agent-runtime-codex ")),
+			["agent-runtime-codex config", "codex"].map(
+				(part) => `agent-runtime-codex ${world.blob(part)}`,
+			),
+			String(present),
+		);
+		// The target ends with the same digests.
+		for (const image of world.images)
+			assert.equal(
+				createHash("sha256")
+					.update(
+						world.stored.get(`${world.prefix}/${image.name}@${image.digest}`),
+					)
+					.digest("hex"),
+				image.digest.slice(7),
+			);
+	}
+});
+
+test("a mount that fails or is declined leaves the copy to read the layer from the source as before", async () => {
+	const before = blobRegistry({ mount: "none" });
+	const expected = receiptRows(
+		await mirrorImages(before.plan, before.prefix, before.registry),
+	);
+	for (const mount of ["declines", "throws"]) {
+		const world = blobRegistry({ mount });
+		const receipt = await mirrorImages(
+			world.plan,
+			world.prefix,
+			world.registry,
+		);
+		assert.deepEqual(receiptRows(receipt), expected, mount);
+		assert.deepEqual(world.reads, before.reads, mount);
+		assert.deepEqual(world.mounts, [], mount);
+	}
+	// A failing copy keeps its error code with or without mounts.
+	for (const mount of ["none", "declines", "mount"]) {
+		const world = blobRegistry({ mount });
+		world.registry.copy = () => {
+			throw new Error("MIRROR_TARGET_DENIED");
+		};
+		const receipt = await mirrorImages(
+			world.plan,
+			world.prefix,
+			world.registry,
+		);
+		assert.deepEqual(
+			receipt.images.map((image) => image.reason),
+			["MIRROR_TARGET_DENIED", "MIRROR_TARGET_DENIED"],
+			mount,
+		);
+	}
+});
+
+test("a cross-repository mount answers the registry's own Bearer challenge and cancels an upload it did not ask for", async () => {
+	const digest = `sha256:${"b".repeat(64)}`;
+	const credentials = { username: "robot", password: "secret-password" };
+	const repository = "registry.example/project/agent/agent-runtime-codex";
+	const from = "registry.example/project/agent/agent-runtime-claude";
+	const fake = (answer) => {
+		const calls = [];
+		const request = async (url, options) => {
+			const target = new URL(url);
+			calls.push({
+				method: options.method ?? "GET",
+				url: target,
+				authorization: options.headers.authorization,
+			});
+			if (target.pathname === "/service/token")
+				return new Response(JSON.stringify({ token: "scoped-token" }), {
+					status: 200,
+				});
+			if (options.method === "DELETE")
+				return new Response(null, { status: 204 });
+			if (options.headers.authorization.startsWith("Basic"))
+				return new Response(null, {
+					status: 401,
+					headers: {
+						"www-authenticate": `Bearer realm="${answer.realm}",service="harbor-registry"`,
+					},
+				});
+			return new Response(null, {
+				status: answer.status,
+				headers: {
+					location:
+						answer.location ??
+						"/v2/project/agent/agent-runtime-codex/blobs/uploads/123",
+				},
+			});
+		};
+		return { calls, request };
+	};
+	const realm = "https://registry.example/service/token";
+	const mounted = fake({ realm, status: 201 });
+	assert.equal(
+		await mountBlob(
+			repository,
+			digest,
+			from,
+			credentials,
+			Number.MAX_SAFE_INTEGER,
+			() => 0,
+			mounted.request,
+		),
+		true,
+	);
+	const [, token, post] = mounted.calls;
+	assert.deepEqual(token.url.searchParams.getAll("scope"), [
+		"repository:project/agent/agent-runtime-codex:pull,push",
+		"repository:project/agent/agent-runtime-claude:pull",
+	]);
+	assert.equal(post.authorization, "Bearer scoped-token");
+	assert.equal(post.url.searchParams.get("mount"), digest);
+	assert.equal(
+		post.url.searchParams.get("from"),
+		"project/agent/agent-runtime-claude",
+	);
+	// 202 opens an upload instead: it is closed and the blob is left to the copy.
+	const declined = fake({ realm, status: 202 });
+	assert.equal(
+		await mountBlob(
+			repository,
+			digest,
+			from,
+			credentials,
+			Number.MAX_SAFE_INTEGER,
+			() => 0,
+			declined.request,
+		),
+		false,
+	);
+	assert.equal(declined.calls.at(-1).method, "DELETE");
+	assert.equal(declined.calls.at(-1).url.host, "registry.example");
+	// A token service on another host never gets the credentials.
+	const elsewhere = fake({
+		realm: "https://tokens.example/token",
+		status: 201,
+	});
+	assert.equal(
+		await mountBlob(
+			repository,
+			digest,
+			from,
+			credentials,
+			Number.MAX_SAFE_INTEGER,
+			() => 0,
+			elsewhere.request,
+		),
+		false,
+	);
+	assert.deepEqual(
+		elsewhere.calls.map((call) => call.url.host),
+		["registry.example"],
+	);
+	// Repositories on different hosts are not mounted.
+	const other = fake({ realm, status: 201 });
+	assert.equal(
+		await mountBlob(
+			repository,
+			digest,
+			"ghcr.io/agoraio-extensions/agent-infra/x",
+			credentials,
+			Number.MAX_SAFE_INTEGER,
+			() => 0,
+			other.request,
+		),
+		false,
+	);
+	assert.deepEqual(other.calls, []);
+});
+
+// #5073 round 1: mounting only saves source reads, so a slow or failing
+// registry must leave the copies the time they had before.
+// A mount that takes `ms`, cut off at its deadline like mountBlob's request.
+function simulateMountDelay(clock, limit, ms, answer) {
+	if (clock.at + ms > limit) {
+		clock.at = limit;
+		throw new Error("MIRROR_TARGET_TIMEOUT");
+	}
+	clock.at += ms;
+	return answer;
+}
+
+test("a slow or failing mount stops early and leaves the copies their time", async () => {
+	const expected = (world) =>
+		world.images.map((image) => ({ name: image.name, status: "copied" }));
+	for (const [label, behave] of [
+		// Every mount hangs until its deadline, then fails.
+		[
+			"hangs",
+			(clock, limit) => {
+				clock.at = limit;
+				throw new Error("MIRROR_TARGET_TIMEOUT");
+			},
+		],
+		// Every mount is declined after 30 seconds.
+		[
+			"declines slowly",
+			(clock, limit) => simulateMountDelay(clock, limit, 30_000, false),
+		],
+		// Every mount succeeds, but takes 50 seconds.
+		[
+			"mounts slowly",
+			(clock, limit) => simulateMountDelay(clock, limit, 50_000, true),
+		],
+	]) {
+		const world = blobRegistry({ shared: 36 });
+		const clock = { at: 0 };
+		const limits = [];
+		world.registry.mount = (_repository, _digest, _from, limit) => {
+			limits.push(limit - clock.at);
+			return behave(clock, limit);
+		};
+		const receipt = await mirrorImages(
+			world.plan,
+			world.prefix,
+			world.registry,
+			() => clock.at,
+		);
+		assert.deepEqual(
+			receipt.images.map(({ name, status }) => ({ name, status })),
+			expected(world),
+			label,
+		);
+		// Mounts took at most their share of the run, which leaves the
+		// rest of the budget to the copies.
+		assert.ok(clock.at <= mirrorMountBudgetMs, `${label}: ${clock.at}`);
+		assert.ok(
+			limits.every((limit) => limit <= mirrorMountBudgetMs),
+			`${label}: ${limits}`,
+		);
+		assert.ok(
+			limits.length <= Math.max(mirrorMountDeclines, 3),
+			`${label}: ${limits.length} mounts`,
+		);
+	}
+	// A mount that throws stops mounting for the run after one attempt.
+	const failing = blobRegistry({ mount: "throws", shared: 36 });
+	let calls = 0;
+	const original = failing.registry.mount;
+	failing.registry.mount = (...args) => {
+		calls += 1;
+		return original(...args);
+	};
+	await mirrorImages(failing.plan, failing.prefix, failing.registry);
+	assert.equal(calls, 1);
+});
+
+// #5073 round 2: a mount and the copies run on one clock. Time a mount spends
+// must not come out of the copies' budget, so a declined or failed mount
+// leaves each image the result and error code it had without mounting.
+test("a slow mount that is declined or fails leaves the copy its whole budget, with the result and error code it had without mounting", async () => {
+	const run = async (mount, second) => {
+		const world = blobRegistry({ mount: "none" });
+		const clock = { at: 0 };
+		// The first copy leaves 60 seconds of the budget; the second needs
+		// `second` milliseconds and cannot run past its deadline.
+		const costs = [mirrorBudgetMs - 60_000, second];
+		const copy = world.registry.copy;
+		world.registry.copy = (source, tag, pinned, deadline) => {
+			const cost = costs.shift();
+			if (clock.at + cost > deadline) {
+				clock.at = deadline;
+				throw new Error("MIRROR_TOTAL_TIMEOUT");
+			}
+			clock.at += cost;
+			return copy(source, tag, pinned);
+		};
+		// Each mount takes 29 seconds and then is declined (202) or fails.
+		if (mount !== "none")
+			world.registry.mount = (_repository, _digest, _from, limit) => {
+				const answer = simulateMountDelay(clock, limit, 29_000, false);
+				if (mount === "fails") throw new Error("MIRROR_TARGET_TIMEOUT");
+				return answer;
+			};
+		return receiptRows(
+			await mirrorImages(
+				world.plan,
+				world.prefix,
+				world.registry,
+				() => clock.at,
+			),
+		);
+	};
+	for (const second of [40_000, 70_000]) {
+		const before = await run("none", second);
+		assert.equal(
+			before.images[1].status,
+			second < 60_000 ? "copied" : "failed",
+		);
+		for (const mount of ["declines", "fails"])
+			assert.deepEqual(await run(mount, second), before, `${mount} ${second}`);
+	}
+});
+
+test("only the target repository's own upload session is closed", async () => {
+	const digest = `sha256:${"b".repeat(64)}`;
+	const credentials = { username: "robot", password: "secret-password" };
+	const repository = "registry.example/project/agent/agent-runtime-codex";
+	const from = "registry.example/project/agent/agent-runtime-claude";
+	for (const [location, closes] of [
+		["/v2/project/agent/agent-runtime-codex/blobs/uploads/123", true],
+		[
+			"https://registry.example/v2/project/agent/agent-runtime-codex/blobs/uploads/9?_state=x",
+			true,
+		],
+		["/v2/project/agent/agent-runtime-claude/blobs/uploads/123", false],
+		["/v2/project/agent/agent-runtime-codex/manifests/latest", false],
+		[
+			"/v2/project/agent/agent-runtime-codex/blobs/uploads/123/../../../other",
+			false,
+		],
+		["/api/v2.0/projects/project", false],
+		[
+			"https://elsewhere.example/v2/project/agent/agent-runtime-codex/blobs/uploads/1",
+			false,
+		],
+	]) {
+		const calls = [];
+		const request = async (url, options) => {
+			calls.push(options.method ?? "GET");
+			return options.method === "DELETE"
+				? new Response(null, { status: 204 })
+				: new Response(null, { status: 202, headers: { location } });
+		};
+		assert.equal(
+			await mountBlob(
+				repository,
+				digest,
+				from,
+				credentials,
+				Number.MAX_SAFE_INTEGER,
+				() => 0,
+				request,
+			),
+			false,
+			location,
+		);
+		assert.equal(calls.includes("DELETE"), closes, location);
+	}
 });

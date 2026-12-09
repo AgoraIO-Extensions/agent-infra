@@ -31,14 +31,33 @@ export type MirrorReceipt = { schemaVersion: 1 | 2; previewSlot?: PreviewSlot; s
 export type MirrorRegistry = {
 	/** Raw manifest bytes for a digest-pinned reference, or undefined when the registry does not have it. */
 	manifest(reference: string): Buffer | string | undefined;
-	/** Manifest media type and config platform of a source; production only runs linux/amd64 image manifests. */
-	platform(source: string): { mediaType?: string; os?: string; architecture?: string };
+	/**
+	 * Manifest media type and config platform of a source; production only runs linux/amd64 image manifests.
+	 * `blobs` lists the config and layer digests the manifest names.
+	 */
+	platform(source: string): { mediaType?: string; os?: string; architecture?: string; blobs?: string[] };
 	/** The deadline uses the same clock as the mirror. */
 	copy(source: string, tag: string, pinned: string, deadline: number): Promise<void> | void;
+	/**
+	 * Mounts a blob another repository of the destination already holds into `repository` (OCI cross-repository
+	 * mount), so the copy does not read it from the source. True only when the registry mounted it; any failure
+	 * or an upload session instead of a mount (202) leaves the copy to read it as before.
+	 */
+	mount?(repository: string, digest: string, from: string, deadline: number): Promise<boolean> | boolean;
 };
 
 const imageManifestTypes = new Set(["application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json"]);
 const sha256 = (bytes: Buffer | string) => `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
+
+/** The config and layer digests an image manifest names; none for anything else. */
+export function manifestBlobs(bytes: Buffer | string | undefined): string[] {
+	if (bytes === undefined) return [];
+	let manifest;
+	try { manifest = JSON.parse(bytes.toString()); } catch { return []; }
+	if (!imageManifestTypes.has(manifest?.mediaType) && manifest?.schemaVersion !== 2) return [];
+	const digests = [manifest.config?.digest, ...(Array.isArray(manifest.layers) ? manifest.layers.map((layer: { digest?: string }) => layer?.digest) : [])];
+	return [...new Set(digests.filter((digest): digest is string => typeof digest === "string" && digestPattern.test(digest)))];
+}
 export const mirrorCommandTimeoutMs = 5 * 60_000;
 const mirrorProgressPollMs = 1_000;
 const mirrorMaxBuffer = 16 * 1024 * 1024;
@@ -46,6 +65,14 @@ export const mirrorSourceReadTimeoutMs = 60_000;
 export const mirrorSourceReadAttempts = 2;
 const mirrorAuthTimeoutMs = 5 * 60_000;
 export const mirrorBudgetMs = 75 * 60_000;
+/**
+ * Cross-repository mounts take at most this much time in a run, on top of mirrorBudgetMs: the copies' deadline moves
+ * by the time mounts spend, so a slow or failing registry leaves the copies their time. A run then takes at most
+ * mirrorBudgetMs + mirrorMountBudgetMs (77 minutes), within the mirror job's 90-minute timeout.
+ */
+export const mirrorMountBudgetMs = 2 * 60_000;
+/** Mounting stops for the run after this many declined mounts in a row. */
+export const mirrorMountDeclines = 3;
 
 function validateCompletedRun(run: any, id: string, attempt: string) {
 	assert(/^\d+$/u.test(id) && /^\d+$/u.test(attempt), "MIRROR_RUN_INVALID");
@@ -279,18 +306,57 @@ export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: M
 	const sourceHosts = sources.map((source) => source.split("/")[0] as string);
 	const started = now();
 	const deadline = started + mirrorBudgetMs;
+	// The repository of the destination that already holds each blob: from images found present or copied in this run.
+	const held = new Map<string, string>();
+	const hold = (manifest: Buffer | string | undefined, repository: string) => {
+		for (const digest of manifestBlobs(manifest)) if (!held.has(digest)) held.set(digest, repository);
+	};
+	// Shared blobs come from a sibling repository instead of the source; whatever is not mounted the copy reads as before.
+	// Mounting only saves source reads, so it gets at most mirrorMountBudgetMs of the run in total, and it stops for the
+	// rest of the run at the first error (a registry that times out or refuses mounts) or after mirrorMountDeclines
+	// declines in a row. The time it spends moves the copies' deadline, so a mount that fails or is declined leaves every
+	// copy the whole budget it had before, and the same result and error code (#5073 AC-2).
+	let mountSpent = 0;
+	const copyDeadline = () => deadline + mountSpent;
+	let declined = 0;
+	let mounting = Boolean(registry.mount);
+	async function mountShared(blobs: string[] | undefined, repository: string) {
+		for (const digest of blobs ?? []) {
+			if (!mounting || !registry.mount) return;
+			const from = held.get(digest);
+			if (!from || from === repository) continue;
+			const begin = now();
+			const limit = begin + mirrorMountBudgetMs - mountSpent;
+			if (limit <= begin) { mounting = false; return; }
+			try {
+				const mounted = await registry.mount(repository, digest, from, limit);
+				declined = mounted ? 0 : declined + 1;
+				if (declined >= mirrorMountDeclines) mounting = false;
+			} catch {
+				mounting = false;
+			} finally {
+				mountSpent += now() - begin;
+			}
+			if (mountSpent >= mirrorMountBudgetMs || now() >= limit) mounting = false;
+		}
+	}
 	async function mirrorImage(image: MirrorImage): Promise<MirrorResult> {
 		const begin = now();
 		const result = (status: MirrorResult["status"], reason?: string): MirrorResult =>
 			({ name: image.name, digest: image.digest, status, ...(reason ? { reason } : {}), durationSeconds: (now() - begin) / 1000 });
-		if (now() >= deadline) return result("failed", "MIRROR_TOTAL_TIMEOUT");
+		if (now() >= copyDeadline()) return result("failed", "MIRROR_TOTAL_TIMEOUT");
 		const target = targetReference(destination, image);
+		const repository = target.pinned.slice(0, target.pinned.lastIndexOf("@"));
 		const existing = registry.manifest(target.pinned);
-		if (now() >= deadline) return result("failed", "MIRROR_TOTAL_TIMEOUT");
-		if (existing !== undefined) return sha256(existing) === image.digest ? result("present") : result("failed", "MIRROR_DIGEST_MISMATCH");
+		if (now() >= copyDeadline()) return result("failed", "MIRROR_TOTAL_TIMEOUT");
+		if (existing !== undefined) {
+			if (sha256(existing) !== image.digest) return result("failed", "MIRROR_DIGEST_MISMATCH");
+			hold(existing, repository);
+			return result("present");
+		}
 		let reason = "MIRROR_SOURCE_UNREADABLE";
 		for (const source of sources) {
-			if (now() >= deadline) return result("failed", "MIRROR_TOTAL_TIMEOUT");
+			if (now() >= copyDeadline()) return result("failed", "MIRROR_TOTAL_TIMEOUT");
 			const reference = `${source}/${image.name}@${image.digest}`;
 			let platform;
 			let sourceReadError: unknown;
@@ -301,7 +367,7 @@ export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: M
 					break;
 				} catch (error) {
 					sourceReadError = error;
-					if (now() >= deadline) return result("failed", "MIRROR_TOTAL_TIMEOUT");
+					if (now() >= copyDeadline()) return result("failed", "MIRROR_TOTAL_TIMEOUT");
 				}
 			}
 			if (sourceReadError !== undefined || platform === undefined) {
@@ -313,13 +379,14 @@ export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: M
 				continue;
 			}
 			if (!imageManifestTypes.has(platform.mediaType ?? "") || platform.os !== "linux" || platform.architecture !== "amd64") return result("failed", "MIRROR_PLATFORM_INVALID");
+			await mountShared(platform.blobs, repository);
 			for (let attempt = 0; attempt < 3; attempt++) {
-				if (now() >= deadline) return result("failed", "MIRROR_TOTAL_TIMEOUT");
+				if (now() >= copyDeadline()) return result("failed", "MIRROR_TOTAL_TIMEOUT");
 				try {
-					await registry.copy(reference, target.tag, target.pinned, deadline);
+					await registry.copy(reference, target.tag, target.pinned, copyDeadline());
 				} catch (error) {
 					if ((error instanceof Error && error.message === "MIRROR_TOTAL_TIMEOUT") ||
-						now() >= deadline) return result("failed", "MIRROR_TOTAL_TIMEOUT");
+						now() >= copyDeadline()) return result("failed", "MIRROR_TOTAL_TIMEOUT");
 					const message = error instanceof Error
 						? [error.message, (error as NodeJS.ErrnoException).code].filter(Boolean).join(" ")
 						: "";
@@ -327,10 +394,12 @@ export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: M
 					if (reason === "MIRROR_COPY_FAILED" || /^MIRROR_(?:SOURCE|TARGET|REGISTRY)_TIMEOUT$/u.test(reason)) continue;
 					break;
 				}
-				if (now() >= deadline) return result("failed", "MIRROR_TOTAL_TIMEOUT");
+				if (now() >= copyDeadline()) return result("failed", "MIRROR_TOTAL_TIMEOUT");
 				const copied = registry.manifest(target.pinned);
-				if (now() >= deadline) return result("failed", "MIRROR_TOTAL_TIMEOUT");
-				return copied !== undefined && sha256(copied) === image.digest ? result("copied") : result("failed", "MIRROR_DIGEST_MISMATCH");
+				if (now() >= copyDeadline()) return result("failed", "MIRROR_TOTAL_TIMEOUT");
+				if (copied === undefined || sha256(copied) !== image.digest) return result("failed", "MIRROR_DIGEST_MISMATCH");
+				hold(copied, repository);
+				return result("copied");
 			}
 		}
 		return result("failed", reason);
@@ -441,6 +510,56 @@ function copyWithDeadline(crane: string, source: string, tag: string, env: NodeJ
 
 		scheduleCheck();
 	});
+}
+
+const mountTimeoutMs = 30_000;
+
+/**
+ * OCI cross-repository mount of `digest` from `from` into `repository`, both `<host>/<path>` in the same registry.
+ * Answers a Bearer challenge from the same host with the mirror credentials for push and pull on `repository`
+ * and pull on `from`.
+ * True only on 201; a 202 upload session is cancelled. Nothing it reads or sends is logged.
+ */
+export async function mountBlob(repository: string, digest: string, from: string,
+	credentials: { username: string; password: string }, deadline: number, now = () => performance.now(),
+	request: typeof fetch = fetch): Promise<boolean> {
+	const host = repository.split("/")[0] as string;
+	const name = repository.slice(host.length + 1);
+	const source = from.slice(host.length + 1);
+	if (from.split("/")[0] !== host || !name || !source || !digestPattern.test(digest)) return false;
+	const signal = () => AbortSignal.timeout(Math.max(1, Math.min(mountTimeoutMs, deadline - now())));
+	const basic = "Basic " + Buffer.from(`${credentials.username}:${credentials.password}`).toString("base64");
+	const url = `https://${host}/v2/${name}/blobs/uploads/?mount=${encodeURIComponent(digest)}&from=${encodeURIComponent(source)}`;
+	let authorization = basic;
+	let response = await request(url, { method: "POST", headers: { authorization }, redirect: "error", signal: signal() });
+	if (response.status === 401) {
+		const challenge = /^Bearer\s+(.*)$/iu.exec(response.headers.get("www-authenticate") ?? "")?.[1] ?? "";
+		const fields = Object.fromEntries([...challenge.matchAll(/(\w+)="([^"]*)"/gu)].map((match) => [match[1], match[2]]));
+		// The credentials only go to the registry host itself.
+		if (!fields.realm || !fields.realm.startsWith("https://") || new URL(fields.realm).host !== host) return false;
+		const tokenUrl = new URL(fields.realm);
+		if (fields.service) tokenUrl.searchParams.set("service", fields.service);
+		tokenUrl.searchParams.append("scope", `repository:${name}:pull,push`);
+		tokenUrl.searchParams.append("scope", `repository:${source}:pull`);
+		const tokenResponse = await request(tokenUrl, { headers: { authorization: basic }, redirect: "error", signal: signal() });
+		if (!tokenResponse.ok) return false;
+		const body = await tokenResponse.json() as { token?: string; access_token?: string };
+		const token = body.token ?? body.access_token;
+		if (!token) return false;
+		authorization = `Bearer ${token}`;
+		response = await request(url, { method: "POST", headers: { authorization }, redirect: "error", signal: signal() });
+	}
+	if (response.status === 202) {
+		// The registry opened an upload instead of mounting; close it so it does not linger.
+		const location = response.headers.get("location");
+		const upload = location ? new URL(location, `https://${host}`) : undefined;
+		// Only this repository's own upload session is closed.
+		if (upload?.protocol === "https:" && upload.host === host && upload.pathname.startsWith(`/v2/${name}/blobs/uploads/`) &&
+			!upload.pathname.slice(`/v2/${name}/blobs/uploads/`.length).includes("/"))
+			await request(upload, { method: "DELETE", headers: { authorization }, redirect: "error", signal: signal() }).catch(() => undefined);
+		return false;
+	}
+	return response.status === 201;
 }
 
 export async function planFromRun(id: string, attempt: string, api: GitHubApi,
@@ -646,10 +765,15 @@ async function copyCommand(plan: MirrorPlan, output: string) {
 				const manifest = JSON.parse(command(crane, ["manifest", source], { env, timeoutMs: mirrorSourceReadTimeoutMs }).toString("utf8"));
 				if (!imageManifestTypes.has(manifest.mediaType)) return { mediaType: manifest.mediaType };
 				const config = JSON.parse(command(crane, ["config", source], { env, timeoutMs: mirrorSourceReadTimeoutMs }).toString("utf8"));
-				return { mediaType: manifest.mediaType, os: config.os, architecture: config.architecture };
+				return { mediaType: manifest.mediaType, os: config.os, architecture: config.architecture, blobs: manifestBlobs(JSON.stringify(manifest)) };
 			},
 			copy(source, tag, _pinned, deadline) {
 				return copyWithDeadline(crane, source, tag, env, deadline, prefix.split("/")[0] as string, sourceHosts);
+			},
+			mount(repository, digest, from, deadline) {
+				return mountBlob(repository, digest, from, {
+					username: process.env.MIRROR_REGISTRY_USERNAME ?? "", password: process.env.MIRROR_REGISTRY_PASSWORD ?? "",
+				}, deadline, () => performance.now());
 			},
 		}, () => performance.now(), sources);
 	} finally {

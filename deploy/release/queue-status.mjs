@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
 import { completeListing, github } from "./pr-gate-receipt.mjs";
 import { previewArtifactReader } from "./preview-artifact.ts";
+import { loggedStepErrorCodes } from "../ack/step-error-codes.ts";
 
 export function queueState(run, reasons = []) {
 	if (["queued", "pending", "requested"].includes(run.status)) return "queued";
@@ -31,7 +32,7 @@ export function readQueue(id, api = github, reader = defaultReader()) {
 		}
 	}
 	const result = { run: run.id, attempt: run.run_attempt, target, command: run.display_title.split(" | ").at(-1), status: queueState(run, reasons) };
-	if (result.status === "running" && ["deploy", "rollback", "accept", "destroy"].includes(result.command)) {
+	if (result.status === "running" && ["deploy", "rollback", "accept", "destroy", "agent-volume-apply"].includes(result.command)) {
 		const pages = api(`actions/runs/${id}/attempts/${run.run_attempt}/jobs?per_page=100`, ["--paginate", "--slurp"]);
 		const jobs = pages.flatMap(page => page.jobs);
 		const writes = jobs.filter(job => target === "production"
@@ -52,6 +53,7 @@ export function readQueue(id, api = github, reader = defaultReader()) {
 }
 
 const WRITE_COMMAND = /\| (deploy|rollback|accept|destroy)$/;
+const AGENT_VOLUME_WRITE = /\| agent-volume-apply$/;
 const ERROR_CODE = /\b(?:DEPLOY|PREVIEW|ACK|MIRROR|RELEASE|EXECUTOR|CACHE)_[A-Z0-9_]{3,}\b/g;
 
 function ghText(path) {
@@ -69,7 +71,7 @@ export function errorCodes(text = "") {
 	for (const raw of String(text).split("\n")) {
 		if (raw.includes("\u001b[36;1m")) continue;
 		const line = raw.replace(/^\S+Z\s/, "");
-		if (/^\s+[A-Z][A-Z0-9_]*:\s/.test(line) || /throw new Error|\$\{|\[\[|=~/.test(line)) continue;
+		if (/^\s+[A-Z][A-Z0-9_]*:\s/.test(line) || /throw new Error|\$\{|\[\[|=~|\berror codes: /.test(line)) continue;
 		codes.push(...(line.match(ERROR_CODE) ?? []));
 	}
 	return [...new Set(codes)];
@@ -86,22 +88,27 @@ function targetRuns(target, api) {
 	return runs
 		.filter((run) => run.head_branch === "main")
 		.filter((run) => target === "production" || run.display_title?.startsWith(`deploy-preview | ${target} |`))
-		.filter((run) => WRITE_COMMAND.test(run.display_title ?? ""));
+		.filter((run) => WRITE_COMMAND.test(run.display_title ?? "") ||
+			(target === "production" && run.status !== "completed" && AGENT_VOLUME_WRITE.test(run.display_title ?? "")));
 }
 
 function failureDetail(run, api, logs) {
 	const pages = api(`actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=100`, ["--paginate", "--slurp"]);
 	const jobs = pages.flatMap((page) => page.jobs);
 	const job = jobs.find((item) => item.conclusion === "failure");
-	if (!job) return { job: null, step: null, codes: [] };
+	if (!job) return { job: null, step: null, codes: [], stepCodes: null };
 	const step = job.steps?.find((item) => item.conclusion === "failure")?.name ?? null;
 	let codes = [];
+	let stepCodes = null;
 	try {
-		codes = errorCodes(logs(job.id));
+		const log = logs(job.id);
+		codes = errorCodes(log);
+		stepCodes = loggedStepErrorCodes(String(log ?? "")) ?? null;
 	} catch {
 		codes = [];
+		stepCodes = null;
 	}
-	return { job: job.name, step, codes, url: job.html_url };
+	return { job: job.name, step, codes, stepCodes, url: job.html_url };
 }
 
 function publication(api) {
@@ -214,12 +221,12 @@ export function targetStatus(target, { api = github, logs = (id) => ghText(`acti
 	}
 	let failure = null;
 	if (last && last.conclusion === "failure") {
-		failure = { run: last.id, ...failureDetail(last, api, logs) };
+		failure = { run: last.id, attempt: last.run_attempt, ...failureDetail(last, api, logs) };
 		add(
 			"chain-failed",
-			`最近一次写入 ${last.id} 失败在「${failure.job ?? "未知 job"} / ${failure.step ?? "未知步骤"}」${failure.codes.length ? `，错误码 ${failure.codes.join("、")}` : ""}。`,
+			`最近一次写入 ${last.id}${last.run_attempt > 1 ? `（第 ${last.run_attempt} 次运行）` : ""} 失败在「${failure.job ?? "未知 job"} / ${failure.step ?? "未知步骤"}」${failure.codes.length ? `，错误码 ${failure.codes.join("、")}` : ""}${failure.stepCodes ? `，步骤错误码 ${failure.stepCodes.join("、") || "none"}` : ""}。`,
 			"releaser",
-			`登记 \`state.mjs blocker open deploy-${target}\`，按错误码修复部署链后再部署；不要反复重跑。`,
+			`登记 \`state.mjs blocker open deploy-${target} --agent releaser --issue <派单 Issue>\`，按错误码修复部署链后再部署；不要反复重跑。`,
 		);
 	} else if (last && last.conclusion === "cancelled" && active.length === 0) {
 		add("cancelled", `最近一次写入 ${last.id} 被取消，当前没有排队的写入。`, "releaser", "确认取消原因后重新提交一次部署。");

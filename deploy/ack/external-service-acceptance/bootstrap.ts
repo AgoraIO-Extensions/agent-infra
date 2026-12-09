@@ -56,10 +56,14 @@ function declaredFields(
 			),
 		];
 	}
+	// The Deployment CEL schema does not expose the Quantity-valued maps.
+	// Compare all of ResourceRequirements, including its keys, at runtime.
+	if (closedObjects && path.endsWith(".resources"))
+		return [`has(${path})`, equal(`dyn(${path})`, value)];
 	if (
 		value === null ||
 		typeof value !== "object" ||
-		(/\.(?:annotations|labels|matchLabels|nodeSelector|selector|requests|limits)$/u.test(
+		(/\.(?:annotations|labels|matchLabels|nodeSelector|selector)$/u.test(
 			path,
 		) &&
 			!Object.hasOwn(value, "matchLabels"))

@@ -4,7 +4,7 @@
 // directory is outside the repository and holds redacted text only.
 
 import { execFileSync, spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
 	closeSync,
 	existsSync,
@@ -26,7 +26,8 @@ import { pathToFileURL } from "node:url";
 
 export const FIELDS = ["pr", "worktree", "waiting", "next", "skill"];
 export const BLOCKER_TTL_MINUTES = { pr: 30, deploy: 90, global: 30 };
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const UUID =
+	/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 // The only reasons a main session may wait for a person (ADR-0062). An
 // external party acts on `external`; the user acts on the others.
@@ -67,10 +68,30 @@ export function assertRedacted(text) {
 	}
 }
 
+// A decimal positive integer no larger than Number.MAX_SAFE_INTEGER, or null.
+export function positiveNumber(text) {
+	if (!/^[1-9]\d*$/.test(String(text ?? ""))) return null;
+	const number = Number(text);
+	return Number.isSafeInteger(number) ? number : null;
+}
+
+const NUMBER_HELP = `十进制正整数，不带前导零，最大 ${Number.MAX_SAFE_INTEGER}`;
+
 function issueNumber(value) {
 	const number = Number(String(value).replace(/^#/, ""));
 	if (!Number.isSafeInteger(number) || number < 1)
 		throw new Error(`STATE_ISSUE_INVALID: ${value}`);
+	return number;
+}
+
+// The Issue a blocker registration names: only a decimal positive safe
+// integer, so `1e3` or a number past 2^53 is not stored as another Issue.
+function blockerIssue(value) {
+	const number = positiveNumber(String(value).replace(/^#/, ""));
+	if (number === null)
+		throw new Error(
+			`STATE_ISSUE_INVALID: ${value} 不是 Issue 编号（${NUMBER_HELP}）`,
+		);
 	return number;
 }
 
@@ -196,7 +217,7 @@ export function own(
 	const number = issueNumber(value);
 	if (!session) throw new Error("STATE_SESSION_REQUIRED");
 	ensureDir(dir);
-	return withLock(dir, "owners", () => {
+	const result = withLock(dir, "owners", () => {
 		const path = join(dir, "owners.json");
 		const owners = readJson(path, {});
 		const current = owners[number];
@@ -208,15 +229,36 @@ export function own(
 			since: current?.session === session ? current.since : utcNow(now),
 		};
 		writeAtomic(path, `${JSON.stringify(owners, null, 2)}\n`);
-		return { ok: true, owner: owners[number] };
+		return { ok: true, owner: owners[number], previous: current?.session };
 	});
+	const { previous, ...outcome } = result;
+	// The old owner's unread notices about this Issue go to the new owner
+	// (#5316). The ownership stands even when they cannot be moved.
+	if (!outcome.ok || !previous || previous === session) return outcome;
+	try {
+		return {
+			...outcome,
+			moved: moveNotices(previous, [session], {
+				dir,
+				now,
+				issues: [number],
+			}),
+		};
+	} catch (error) {
+		return {
+			...outcome,
+			moveError: error instanceof Error ? error.message : String(error),
+		};
+	}
 }
 
 // Ownership: which main session owns each Issue and whether that session can
 // still work. The §5.3 claim chain on GitHub decides the owner; owners.json
 // caches it, and the patrol reconciles the cache every round.
 
-export const IDLE_SESSION_HOURS = 24;
+// A session whose lease (renewed by its hooks every turn) is older than this is
+// idle: another session may take over its Issues (ADR-0064).
+export const LEASE_HOURS = 2;
 
 const ROLLOUT =
 	/-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?\.jsonl(?:\.zst)?$/i;
@@ -253,7 +295,9 @@ export function codexSessions(codexHome) {
 const SESSION_BLOCKED = /会话已被网络安全策略屏蔽|session is blocked by cyber/i;
 const TAIL_BYTES = 1024 * 1024;
 
-function tail(path, bytes = TAIL_BYTES) {
+// readTail() reads at most the last `bytes` of a file, so rollouts and
+// transcripts of any size are read in bounded time.
+export function readTail(path, bytes = TAIL_BYTES) {
 	const fd = openSync(path, "r");
 	try {
 		const size = fstatSync(fd).size;
@@ -268,7 +312,7 @@ function tail(path, bytes = TAIL_BYTES) {
 
 // sessionBlocked() reads the end of a rollout: the session is blocked when its
 // last finished turn ended with the service's block error.
-export function sessionBlocked(path, read = tail) {
+export function sessionBlocked(path, read = readTail) {
 	if (!path?.endsWith(".jsonl")) return false;
 	const lines = read(path).split("\n");
 	for (let index = lines.length - 1; index >= 0; index -= 1) {
@@ -284,15 +328,157 @@ export function sessionBlocked(path, read = tail) {
 	return false;
 }
 
+// sessionInTurn() reads the end of a rollout, widening the window up to
+// TURN_SCAN_BYTES: the session is running a turn when its last turn event is
+// a start. A turn that wrote more than that without a turn event is taken as
+// still running, so no wake-up is queued into it; a shorter file without any
+// turn event has never run one.
+const TURN_SCAN_BYTES = [1, 4, 16, 64].map((mib) => mib * 1024 * 1024);
+
+export function sessionInTurn(
+	path,
+	read = readTail,
+	size = (file) => statSync(file).size,
+) {
+	if (!path?.endsWith(".jsonl")) return false;
+	const total = size(path);
+	for (const bytes of TURN_SCAN_BYTES) {
+		const lines = read(path, bytes).split("\n");
+		for (let index = lines.length - 1; index >= 0; index -= 1) {
+			const line = lines[index];
+			if (!/"(task_started|task_complete|turn_aborted)"/.test(line)) continue;
+			try {
+				const record = JSON.parse(line);
+				const type = record.payload?.type;
+				if (record.type !== "event_msg") continue;
+				if (type === "task_started") return true;
+				if (type === "task_complete" || type === "turn_aborted") return false;
+			} catch {
+				// A line cut at the start of the window or not an event.
+			}
+		}
+		if (total <= bytes) return false;
+	}
+	return true;
+}
+
+// turnStartedSince() tells whether a rollout records a turn starting after
+// `since`, reading back from the end until a record from before it. When the
+// rollout cannot tell, a turn counts as started.
+export function turnStartedSince(
+	path,
+	since,
+	read = readTail,
+	size = (file) => statSync(file).size,
+) {
+	if (!path?.endsWith(".jsonl")) return true;
+	const after = Date.parse(since);
+	const total = size(path);
+	for (const bytes of TURN_SCAN_BYTES) {
+		const lines = read(path, bytes).split("\n");
+		for (let index = lines.length - 1; index >= 0; index -= 1) {
+			const line = lines[index];
+			const time = Date.parse(
+				/"timestamp":"([^"]+)"/.exec(line.slice(0, 200))?.[1] ?? "",
+			);
+			if (!Number.isFinite(time)) continue;
+			if (time <= after) return false;
+			if (!line.includes('"task_started"')) continue;
+			try {
+				const record = JSON.parse(line);
+				if (
+					record.type === "event_msg" &&
+					record.payload?.type === "task_started"
+				)
+					return true;
+			} catch {
+				// A line cut at the start of the window.
+			}
+		}
+		if (total <= bytes) return false;
+	}
+	return true;
+}
+
 export function sessionStatus(id, sessions, now = new Date()) {
 	if (!id) return "missing";
-	if (!UUID.test(id)) return "unknown";
 	const entry = sessions.get(id);
+	const fresh = (at) => now.getTime() - at <= LEASE_HOURS * 3_600_000;
+	// A non-Codex session (Kiro) is judged only by the lease it renews.
+	if (!UUID.test(id)) {
+		const renewed = Date.parse(entry?.renewedAt ?? "");
+		if (Number.isNaN(renewed)) return "unknown";
+		return fresh(renewed) ? "active" : "idle";
+	}
 	if (!entry || entry.archived) return "gone";
 	if (entry.blocked) return "blocked";
-	return now.getTime() - entry.mtimeMs > IDLE_SESSION_HOURS * 3_600_000
-		? "idle"
-		: "active";
+	// Once any session holds a lease, a Codex thread is judged by its own
+	// lease only (`null`: it has none), so a queued message that writes its
+	// rollout does not make it active. Without any lease yet (hooks not
+	// installed or not run since leases came in), the time of its last turn
+	// event, which a queued message does not write; a rollout read without a
+	// reliable turn time (`null`) is idle. The newest rollout write is used
+	// only where the rollout was not read at all (`undefined`).
+	if (entry.renewedAt === undefined) {
+		if (entry.turnAt === null) return "idle";
+		const turn = Number.isFinite(entry.turnAt) ? entry.turnAt : entry.mtimeMs;
+		return fresh(turn) ? "active" : "idle";
+	}
+	const renewed = Date.parse(entry.renewedAt ?? "");
+	return !Number.isNaN(renewed) && fresh(renewed) ? "active" : "idle";
+}
+
+// Leases: every hook event of a main session renews its lease, so its time is
+// the session's last hook event. Each session has its own file: a renewal
+// neither waits on nor rewrites another session's lease, and an expired lease
+// is kept, so the session reads as idle rather than unknown.
+function leasePath(dir, session) {
+	if (!SESSION_ID.test(String(session ?? "")))
+		throw new Error(`STATE_SESSION_INVALID: ${session}`);
+	return join(dir, "leases", `${session}.json`);
+}
+
+export function readLeases({ dir = stateDir() } = {}) {
+	const folder = join(dir, "leases");
+	const leases = {};
+	if (!existsSync(folder)) return leases;
+	for (const name of readdirSync(folder)) {
+		if (!name.endsWith(".json")) continue;
+		try {
+			const at = readJson(join(folder, name), null)?.renewedAt;
+			if (typeof at === "string") leases[name.slice(0, -".json".length)] = at;
+		} catch {
+			// A file that is not a lease is skipped.
+		}
+	}
+	return leases;
+}
+
+export function renewLease(
+	session,
+	{ dir = stateDir(), now = new Date() } = {},
+) {
+	const path = leasePath(dir, session);
+	ensureDir(join(dir, "leases"));
+	writeAtomic(path, `${JSON.stringify({ renewedAt: utcNow(now) })}\n`);
+	return true;
+}
+
+// withLeases() adds each session's lease to a map of Codex sessions: once
+// any lease exists, a Codex session without one gets `renewedAt: null`. A
+// non-Codex session appears with its lease only.
+export function withLeases(sessions, leases) {
+	const merged = new Map(sessions);
+	const leased = Object.keys(leases ?? {}).length > 0;
+	if (leased)
+		for (const [id, entry] of merged)
+			if (UUID.test(id)) merged.set(id, { ...entry, renewedAt: null });
+	for (const [id, renewedAt] of Object.entries(leases ?? {})) {
+		const entry = merged.get(id);
+		if (entry) merged.set(id, { ...entry, renewedAt });
+		else if (!UUID.test(id)) merged.set(id, { renewedAt });
+	}
+	return merged;
 }
 
 // readOwners() is the cached owner of each Issue.
@@ -302,7 +488,13 @@ export function readOwners({ dir = stateDir() } = {}) {
 
 // markBlocked() records on each listed session's rollout entry whether the
 // service has blocked it; a rollout that cannot be read counts as not blocked.
-export function markBlocked(sessions, ids, blocked = sessionBlocked) {
+export function markBlocked(
+	sessions,
+	ids,
+	blocked = sessionBlocked,
+	turnAt = lastTurnAt,
+	previous = () => undefined,
+) {
 	for (const id of ids) {
 		const entry = sessions.get(id);
 		if (!entry || entry.archived || entry.blocked !== undefined) continue;
@@ -311,8 +503,75 @@ export function markBlocked(sessions, ids, blocked = sessionBlocked) {
 		} catch {
 			entry.blocked = false;
 		}
+		// A turn time that cannot be read is the one `previous` read before,
+		// so a failed read does not change the session's status; with none,
+		// the newest rollout write stands in for it (`undefined`).
+		try {
+			entry.turnAt = turnAt(entry.path);
+		} catch {
+			entry.turnAt = previous(id);
+			entry.turnUnread = true;
+		}
 	}
 	return sessions;
+}
+
+// lastTurnAt() is the time of the last turn event (start, completion or
+// abort) of a rollout, reading back from the end up to TURN_SCAN_BYTES; null
+// when none is found there, so no reliable turn time exists.
+export function lastTurnAt(
+	path,
+	read = readTail,
+	size = (file) => statSync(file).size,
+) {
+	if (!path?.endsWith(".jsonl")) return null;
+	const total = size(path);
+	for (const bytes of TURN_SCAN_BYTES) {
+		const lines = read(path, bytes).split("\n");
+		for (let index = lines.length - 1; index >= 0; index -= 1) {
+			const line = lines[index];
+			if (!/"(task_started|task_complete|turn_aborted)"/.test(line)) continue;
+			try {
+				const record = JSON.parse(line);
+				if (record.type !== "event_msg") continue;
+				const at = Date.parse(record.timestamp ?? "");
+				if (Number.isFinite(at)) return at;
+			} catch {
+				// A line cut at the start of the window or not an event.
+			}
+		}
+		if (total <= bytes) break;
+	}
+	return null;
+}
+
+// lastTurnCwd() is the working directory of the last turn of a rollout (its
+// last turn_context event), reading back from the end up to TURN_SCAN_BYTES;
+// null when none is found there.
+export function lastTurnCwd(
+	path,
+	read = readTail,
+	size = (file) => statSync(file).size,
+) {
+	if (!path?.endsWith(".jsonl")) return null;
+	const total = size(path);
+	for (const bytes of TURN_SCAN_BYTES) {
+		const lines = read(path, bytes).split("\n");
+		for (let index = lines.length - 1; index >= 0; index -= 1) {
+			const line = lines[index];
+			if (!line.includes('"turn_context"')) continue;
+			try {
+				const record = JSON.parse(line);
+				if (record.type !== "turn_context") continue;
+				const cwd = record.payload?.cwd;
+				if (typeof cwd === "string" && cwd.startsWith("/")) return cwd;
+			} catch {
+				// A line cut at the start of the window.
+			}
+		}
+		if (total <= bytes) break;
+	}
+	return null;
 }
 
 // ownedBy() lists the Issues the cache records for a session.
@@ -330,7 +589,10 @@ export function ownerStatus(
 ) {
 	const record = owner(value, { dir });
 	if (!record) return null;
-	const sessions = markBlocked(codexSessions(home), [record.session]);
+	const sessions = withLeases(
+		markBlocked(codexSessions(home), [record.session]),
+		readLeases({ dir }),
+	);
 	return { ...record, status: sessionStatus(record.session, sessions, now) };
 }
 
@@ -340,18 +602,22 @@ const ABILITY = { active: 2, idle: 1 };
 const ability = (status) => ABILITY[status] ?? 0;
 
 // reconcileOwners() is pure. `issues` maps the Issues GitHub answered for to
-// { open, claim }, claim being the §5.3 claimed session. An open Issue routes
-// to its claimed session, and the cache follows, except while the cached
-// session can work and is more able to than the claimed one (it took the Issue
-// over without posting the handoff comment): the cached session then keeps
-// the Issue and is asked to post the comment, so no second writer is started.
-// Closed Issues leave routing and the cache; Issues GitHub did not answer for
-// keep their cached owner.
+// { open, claim, complete }, claim being the §5.3 claimed session. An open
+// Issue routes to its claimed session, and the cache follows, except while the
+// cached session can work and is more able to than the claimed one (it took
+// the Issue over without posting the handoff comment): the cached session then
+// keeps the Issue and is asked to post the comment, so no second writer is
+// started. An Issue nobody holds under §5.3 stays with a cached session that
+// can work, which is asked for the first handoff comment; any other cached
+// session is released, so it is not taken over. Closed Issues leave routing
+// and the cache; Issues GitHub did not answer for, or answered without the
+// body, author or claim comments the claim needs, keep their cached owner.
 export function reconcileOwners(cache, issues, status) {
 	const owners = {};
 	const corrections = [];
 	const mismatches = [];
 	const closed = [];
+	const released = [];
 	const numbers = new Set([
 		...Object.keys(cache).map(Number),
 		...[...issues.keys()].map(Number),
@@ -368,11 +634,23 @@ export function reconcileOwners(cache, issues, status) {
 			continue;
 		}
 		const claimed = read.claim;
-		if (!claimed || claimed === cached?.session) {
+		if (read.complete === false || (claimed && claimed === cached?.session)) {
 			if (cached) owners[number] = cached;
 			continue;
 		}
 		const kept = ability(status(cached?.session));
+		if (!claimed) {
+			if (!cached) continue;
+			if (kept > 0) {
+				owners[number] = cached;
+				mismatches.push({
+					issue: number,
+					claimed: null,
+					cached: cached.session,
+				});
+			} else released.push({ issue: number, from: cached.session });
+			continue;
+		}
 		if (kept > 0 && kept > ability(status(claimed))) {
 			owners[number] = cached;
 			mismatches.push({
@@ -386,26 +664,37 @@ export function reconcileOwners(cache, issues, status) {
 		owners[number] = { session: claimed };
 		corrections.push({ issue: number, from: cached?.session, to: claimed });
 	}
-	return { owners, corrections, mismatches, closed };
+	return { owners, corrections, mismatches, closed, released };
 }
 
-// applyOwners() writes a reconciliation back to the cache. A correction is
+// applyOwners() writes a reconciliation back to the cache and returns the
+// Issues whose entry it corrected or released. A correction or release is
 // skipped when the entry changed since it was read, for example because a
 // session claimed the Issue in the meantime.
 export function applyOwners(
-	{ corrections, closed },
+	{ corrections, closed, released = [] },
 	{ dir = stateDir(), now = new Date() } = {},
 ) {
-	if (corrections.length === 0 && closed.length === 0) return;
+	if (corrections.length === 0 && closed.length === 0 && released.length === 0)
+		return [];
 	ensureDir(dir);
-	withLock(dir, "owners", () => {
+	return withLock(dir, "owners", () => {
 		const path = join(dir, "owners.json");
 		const owners = readJson(path, {});
+		const applied = [];
 		for (const number of closed) delete owners[number];
+		for (const { issue, from } of released)
+			if (owners[issue]?.session === from) {
+				delete owners[issue];
+				applied.push(issue);
+			}
 		for (const { issue, from, to } of corrections)
-			if (owners[issue]?.session === from)
+			if (owners[issue]?.session === from) {
 				owners[issue] = { session: to, since: utcNow(now) };
+				applied.push(issue);
+			}
 		writeAtomic(path, `${JSON.stringify(owners, null, 2)}\n`);
+		return applied.sort((a, b) => a - b);
 	});
 }
 
@@ -432,7 +721,7 @@ export function blockerExpired(record, now = new Date()) {
 // one wait condition (ADR-0062).
 export function builtinBlocker(key) {
 	return (
-		/^pr-\d+$/.test(key) ||
+		(/^pr-\d+$/.test(key) && positiveNumber(key.slice(3)) !== null) ||
 		/^deploy-(?:production|p[1-5])$/.test(key) ||
 		key === "disk" ||
 		key === "github"
@@ -451,17 +740,53 @@ export const TIMED_WAITS = new Set(["person", "event"]);
 // A person's task or an event is first checked this long after it was
 // registered, unless --check-at says otherwise.
 export const CHECK_HOURS = 24;
-const WAIT_HELP = `--wait ${WAIT_CONDITIONS.join("|")}（pr 只指本仓库的 PR，其他仓库的 PR 用 event；event 用 --conclusion 写明在等什么，可加 --check-at <ISO 时间>）`;
+// --check-at takes an ISO 8601 date and time with its zone, so the time
+// does not depend on the machine's time zone.
+const ISO_WITH_ZONE =
+	/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/;
+// validCheckAt() accepts only a real calendar date and time with its zone:
+// Date.parse() would move 2027-02-29 to March 1st.
+export function validCheckAt(text) {
+	const match = ISO_WITH_ZONE.exec(String(text ?? ""));
+	if (!match) return false;
+	const [year, month, day, hour, minute, second] = match
+		.slice(1, 7)
+		.map((part) => Number(part ?? 0));
+	const date = new Date(Date.UTC(year, month - 1, day));
+	const zone =
+		match[7] === "Z" ? [0, 0] : match[7].slice(1).split(":").map(Number);
+	return (
+		date.getUTCFullYear() === year &&
+		date.getUTCMonth() === month - 1 &&
+		date.getUTCDate() === day &&
+		hour <= 23 &&
+		minute <= 59 &&
+		second <= 59 &&
+		zone[0] <= 14 &&
+		zone[1] <= 59 &&
+		Number.isFinite(Date.parse(text))
+	);
+}
+
+const CHECK_AT_HELP =
+	"带时区的 ISO 8601 时间，例如 2026-12-09T02:00:00Z 或 2026-12-09T10:00:00+08:00";
+const WAIT_HELP = `--wait ${WAIT_CONDITIONS.join("|")}（pr 只指本仓库的 PR，其他仓库的 PR 用 event；event 用 --conclusion 写明在等什么，可加 --check-at <带时区的 ISO 时间>）`;
 
 // parseWait() reads one --wait value, or returns null when it is none.
 export function parseWait(text) {
 	const value = String(text ?? "").trim();
-	const numbered = /^(pr|issue):#?([1-9]\d*)$/.exec(value);
-	if (numbered)
-		return { kind: numbered[1], [numbered[1]]: Number(numbered[2]) };
-	const deployed = /^deployed:(production|p[1-5]):#?([1-9]\d*)$/.exec(value);
-	if (deployed)
-		return { kind: "deployed", target: deployed[1], pr: Number(deployed[2]) };
+	const numbered = /^(pr|issue):#?(\d+)$/.exec(value);
+	if (numbered) {
+		const number = positiveNumber(numbered[2]);
+		return number === null
+			? null
+			: { kind: numbered[1], [numbered[1]]: number };
+	}
+	const deployed = /^deployed:(production|p[1-5]):#?(\d+)$/.exec(value);
+	if (deployed) {
+		const pr = positiveNumber(deployed[2]);
+		return pr === null ? null : { kind: "deployed", target: deployed[1], pr };
+	}
 	const blocker = /^blocker:([a-z0-9][a-z0-9._-]{0,80})$/.exec(value);
 	if (blocker) return { kind: "blocker", key: blocker[1] };
 	return value === "event" ? { kind: "event" } : null;
@@ -489,11 +814,11 @@ function blockerCondition(key, { task, wait, conclusion, checkAt, dir }) {
 		if (!condition)
 			reject(
 				"STATE_WAIT_INVALID",
-				`${key} 需要 ${WAIT_HELP}；只有 pr-<n>、deploy-<目标>、disk、github 不带 --wait`,
+				`${key} 需要 ${WAIT_HELP}；编号写${NUMBER_HELP}；只有 pr-<n>、deploy-<目标>、disk、github 不带 --wait`,
 			);
 		if (condition.kind === "blocker") {
 			if (condition.key === key)
-				reject("STATE_WAIT_INVALID", `${key} 不能等它自己`);
+				reject("STATE_WAIT_INVALID", `${key} 不能等它自己；可选 ${WAIT_HELP}`);
 			if (!existsSync(blockerPath(dir, condition.key)))
 				reject(
 					"STATE_WAIT_BLOCKER_MISSING",
@@ -501,13 +826,16 @@ function blockerCondition(key, { task, wait, conclusion, checkAt, dir }) {
 				);
 		}
 		if (condition.kind === "event" && !String(conclusion ?? "").trim())
-			reject("STATE_WAIT_INVALID", 'event 需要 --conclusion "<在等什么>"');
+			reject(
+				"STATE_WAIT_INVALID",
+				`event 需要 --conclusion "<在等什么>"；可选 ${WAIT_HELP}`,
+			);
 	}
 	if (checkAt === undefined) return condition;
 	if (!TIMED_WAITS.has(condition?.kind))
 		reject("STATE_CHECK_AT_UNUSED", "只有人工事项和 event 带 --check-at");
-	if (!Number.isFinite(Date.parse(checkAt)))
-		reject("STATE_CHECK_AT_INVALID", `${checkAt} 不是 ISO 时间`);
+	if (!validCheckAt(checkAt))
+		reject("STATE_CHECK_AT_INVALID", `${checkAt} 不是${CHECK_AT_HELP}`);
 	return condition;
 }
 
@@ -527,15 +855,37 @@ export function openBlocker(
 ) {
 	ensureDir(join(dir, "blockers"));
 	const path = blockerPath(dir, key);
-	// A person's task must say who does what and why no Agent can (ADR-0062);
-	// anything else stays with the main session.
-	const task = key.startsWith("human-") ? validAsk(ask) : null;
+	if (/^pr-\d+$/.test(key) && !builtinBlocker(key))
+		throw new Error(
+			`STATE_BLOCKER_KEY_INVALID: ${key} 不是规范的 PR key；写 pr-<编号>，编号为${NUMBER_HELP}`,
+		);
+	// Only the global and per-PR or per-target built-in blockers route without
+	// an Issue; everything else reaches its owner through the Issue it waits on.
+	if (!builtinBlocker(key) && (issue === undefined || issue === ""))
+		throw new Error(
+			`STATE_ISSUE_REQUIRED: ${key} 需要 --issue <n>：巡检按这个 Issue 找到负责会话；只有 pr-<n>、deploy-<目标>、disk、github 可以不带`,
+		);
+	if (issue !== undefined) blockerIssue(issue);
+	// A person's task must be written for the user (ADR-0064); anything else
+	// stays with the main session.
+	let task = null;
 	if (key.startsWith("human-")) {
-		if (!task)
+		const problems = askProblems(ask);
+		if (problems.length > 0)
 			throw new Error(
-				`STATE_ASK_INVALID: ${key} 需要 --who user|<外部方> --action "<做什么>" --reason ${Object.keys(ASK_REASONS).join("|")}；外部方只配 external，用户本人配其余三种。不属于这四种原因就由主会话自己处理`,
+				`STATE_ASK_INVALID: ${key} 不完整，人工事项按 ADR-0064 写给用户本人：\n- ${problems.join("\n- ")}\n不属于四种可以等人的原因就由主会话自己处理`,
 			);
-		assertRedacted(`${task.who} ${task.action}`);
+		const valid = validAsk(ask);
+		assertRedacted(
+			[
+				valid.who,
+				valid.action,
+				valid.recommend,
+				valid.ifNot,
+				valid.workaround,
+			].join(" "),
+		);
+		task = { ...valid, deadline: askDeadline(valid, now) };
 	}
 	if (conclusion) assertRedacted(conclusion);
 	const condition = blockerCondition(key, {
@@ -567,7 +917,7 @@ export function openBlocker(
 		: {};
 	return withLock(dir, `blocker-${key}`, () => {
 		const record = readJson(path, null);
-		const waiter = issue ? issueNumber(issue) : null;
+		const waiter = issue ? blockerIssue(issue) : null;
 		if (
 			record &&
 			record.status !== "resolved" &&
@@ -605,9 +955,14 @@ export function openBlocker(
 	});
 }
 
+// updateBlocker() sets a blocker's status. With `expect`, the registration
+// the patrol read (its updatedAt and wait condition), it leaves a blocker
+// declared again since then alone and returns null: the patrol's result was
+// about the registration it read. updatedAt has whole seconds, so a
+// condition declared again within the same second differs only in `wait`.
 export function updateBlocker(
 	key,
-	{ status, conclusion, dir = stateDir(), now = new Date() } = {},
+	{ status, conclusion, expect, dir = stateDir(), now = new Date() } = {},
 ) {
 	if (!["located", "waiting", "resolved"].includes(status))
 		throw new Error(`STATE_BLOCKER_STATUS_INVALID: ${status}`);
@@ -616,6 +971,13 @@ export function updateBlocker(
 	return withLock(dir, `blocker-${key}`, () => {
 		const record = readJson(path, null);
 		if (!record) throw new Error(`STATE_BLOCKER_MISSING: ${key}`);
+		if (
+			expect &&
+			((record.updatedAt ?? null) !== (expect.updatedAt ?? null) ||
+				JSON.stringify(record.wait ?? null) !==
+					JSON.stringify(expect.wait ?? null))
+		)
+			return null;
 		Object.assign(
 			record,
 			{ status, updatedAt: utcNow(now) },
@@ -643,6 +1005,7 @@ export function codexHome(env = process.env) {
 export function codexQueue({
 	home = codexHome(),
 	bin = process.env.CODEX_BIN || "codex",
+	timeout = 120_000,
 } = {}) {
 	const socket = join(home, "app-server-control", "app-server-control.sock");
 	return (session, message) => {
@@ -656,23 +1019,168 @@ export function codexQueue({
 		];
 		if (existsSync(socket))
 			args.push("--remote", `unix://${realpathSync(socket)}`);
-		const result = spawnSync(bin, args, { encoding: "utf8", timeout: 120_000 });
+		const result = spawnSync(bin, args, { encoding: "utf8", timeout });
 		return result.status === 0
 			? true
 			: `codex queue 退出码 ${result.status ?? result.signal ?? result.error?.code}：${(result.stderr ?? "").split("\n").find(Boolean)?.slice(0, 200) ?? ""}`;
 	};
 }
 
+// codexQueued() reads the Codex Desktop queue read-only and tells whether a
+// notice wake-up still waits in a thread: true or false, or null when the
+// queue cannot be read (no database, a Node without node:sqlite, a changed
+// schema). The CLI can only add to the queue, so this is the one place that
+// sees what is still in it; nothing here writes it.
+export function codexQueued({ home = codexHome() } = {}) {
+	const path = join(home, "queue_1.sqlite");
+	return (session) => {
+		const sqlite = process.getBuiltinModule?.("node:sqlite");
+		if (!sqlite || !existsSync(path)) return null;
+		let db;
+		try {
+			db = new sqlite.DatabaseSync(path, { readOnly: true, timeout: 1_000 });
+			return db
+				.prepare("SELECT payload_json FROM queued_items WHERE thread_id = ?")
+				.all(session)
+				.some((row) =>
+					String(
+						JSON.parse(row.payload_json)?.UserInput?.content?.[0]?.text ?? "",
+					).startsWith(NOTICE_WAKE_PREFIX),
+				);
+		} catch {
+			return null;
+		} finally {
+			db?.close();
+		}
+	};
+}
+
 // A human-* blocker is a person's task: who does what, and why no Agent can.
+// A person's task is written for the user (ADR-0064): one request in business
+// language of at most ASK_ACTION_MAX characters that is not mostly numbers,
+// hashes or run IDs, the recommended answer, what happens if it is not done,
+// the workarounds considered and why no Agent can take them, whether the
+// recommended step can be undone, and the answer deadline (none when it cannot
+// be undone, or for an identity action or an irreversible operation).
+export const ASK_ACTION_MAX = 80;
+const ASK_TEXT_MAX = 200;
+export const ASK_DEADLINE_HOURS = 24;
+const NO_DEADLINE = new Set(["irreversible", "identity"]);
+
+// How much of a request is numbers, hashes or run IDs: the characters of its
+// words (letters, digits and `#_./:-` runs) that hold a digit, except a
+// version (v0.1.18), an amount with its unit (1680GiB, 30%) and a name with a
+// number of one or two digits (PostgreSQL16, Node24, AC6), which read as
+// business language.
+const ID_EXCEPTIONS = [
+	/^v?\d+(\.\d+)+$/i,
+	/^\d+(\.\d+)?(%|[KMGT]i?B|ms|s|min|h)$/i,
+	/^[A-Za-z]+[-.]?\d{1,2}$/,
+];
+function idShare(text) {
+	const visible = text.replace(/\s+/g, "");
+	if (!visible) return 0;
+	let ids = 0;
+	for (const [word] of text.matchAll(/[A-Za-z0-9#_./:-]+/g))
+		if (/\d/.test(word) && !ID_EXCEPTIONS.some((pattern) => pattern.test(word)))
+			ids += word.length;
+	return ids / visible.length;
+}
+
+// askProblems() lists what a person's task lacks, in the user's words; an
+// empty list means it is complete. It reads both a command line's values and
+// a stored record (reversible as a boolean, deadline as a time or null).
+export function askProblems(ask) {
+	const text = (name) => String(ask?.[name] ?? "").trim();
+	const problems = [];
+	const reason = text("reason");
+	const who = text("who");
+	const action = text("action");
+	if (!Object.hasOwn(ASK_REASONS, reason))
+		problems.push(`--reason 只能是 ${Object.keys(ASK_REASONS).join("|")}`);
+	if (!who || who.length > 60)
+		problems.push("--who 写 user 或外部方名称（60 字以内）");
+	else if (
+		Object.hasOwn(ASK_REASONS, reason) &&
+		(who === "user") === (reason === "external")
+	)
+		problems.push("外部方只配 --reason external，用户本人配其余三种");
+	if (action.length < 6)
+		problems.push("--action 缺少或太短：写一句给用户的请求");
+	else if ([...action].length > ASK_ACTION_MAX)
+		problems.push(
+			`--action 有 ${[...action].length} 字，超过 ${ASK_ACTION_MAX} 字：改写成一句业务语言，细节写进 Issue 评论`,
+		);
+	else if (idShare(action) >= 0.4)
+		problems.push(
+			"--action 主要由编号、哈希或运行 ID 组成：改写成业务语言，编号写进 Issue 评论",
+		);
+	for (const [name, flag, label] of [
+		["recommend", "--recommend", "推荐答案"],
+		["ifNot", "--if-not", "不做会怎样"],
+		[
+			"workaround",
+			"--workaround",
+			"考虑过的绕过方式，以及为什么 Agent 不能自己绕过",
+		],
+	]) {
+		const value = text(name);
+		if (!value) problems.push(`缺少${label}（${flag}）`);
+		else if ([...value].length > ASK_TEXT_MAX)
+			problems.push(`${flag} 超过 ${ASK_TEXT_MAX} 字`);
+	}
+	const reversible = ask?.reversible;
+	if (![true, false, "yes", "no"].includes(reversible))
+		problems.push("写明推荐的做法是否可回退（--reversible yes|no）");
+	const deadline = ask?.deadline;
+	if (deadline !== undefined && deadline !== null && deadline !== "none") {
+		if (!validCheckAt(deadline))
+			problems.push(
+				`--deadline ${deadline} 不是带时区的 ISO 时间，也不是 none`,
+			);
+		else if (
+			reversible === false ||
+			reversible === "no" ||
+			NO_DEADLINE.has(reason)
+		)
+			problems.push(
+				"不可回退的做法、身份动作和不可逆操作没有答复期限：写 --deadline none 或不写",
+			);
+	}
+	return problems;
+}
+
+// validAsk() is a complete person's task, normalized: reversible as a
+// boolean and deadline as given (`none` is null); null when incomplete.
 export function validAsk(ask) {
-	const who = String(ask?.who ?? "").trim();
-	const action = String(ask?.action ?? "").trim();
-	const reason = String(ask?.reason ?? "").trim();
-	if (!Object.hasOwn(ASK_REASONS, reason)) return null;
-	if (!who || who.length > 60 || action.length < 6 || action.length > 200)
-		return null;
-	if ((who === "user") !== (reason !== "external")) return null;
-	return { who, action, reason };
+	if (askProblems(ask).length > 0) return null;
+	const text = (name) => String(ask[name]).trim();
+	return {
+		who: text("who"),
+		action: text("action"),
+		reason: text("reason"),
+		recommend: text("recommend"),
+		ifNot: text("ifNot"),
+		workaround: text("workaround"),
+		reversible: ask.reversible === true || ask.reversible === "yes",
+		...(ask.deadline === undefined
+			? {}
+			: {
+					deadline:
+						ask.deadline === null || ask.deadline === "none"
+							? null
+							: utcNow(new Date(ask.deadline)),
+				}),
+	};
+}
+
+// The answer deadline a person's task gets when none was given: a day for a
+// step that can be undone, none for the others (ADR-0064).
+function askDeadline(task, now) {
+	if (task.deadline !== undefined) return task.deadline;
+	return task.reversible && !NO_DEADLINE.has(task.reason)
+		? utcNow(new Date(now.getTime() + ASK_DEADLINE_HOURS * 3_600_000))
+		: null;
 }
 
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/;
@@ -683,57 +1191,349 @@ function noticePath(dir, session) {
 	return join(dir, "notices", `${session}.json`);
 }
 
-// Notices are written by the patrol for one main session and read once by
-// that session's hooks. A newer notice for the same key replaces an unread one.
+// Notices are written for one main session (by the patrol or another session)
+// and read once by that session's hooks. A newer notice for the same key
+// replaces an unread one; a notice past `expiresAt` is dropped unread. A
+// notice about some Issues names them in `issues`, so it follows them to a
+// new owner.
 export function addNotice(
 	session,
-	{ key, state, text },
+	{ key, state, text, expiresAt, issues },
 	{ dir = stateDir(), now = new Date() } = {},
 ) {
 	assertRedacted(text);
 	const path = noticePath(dir, session);
 	ensureDir(join(dir, "notices"));
 	return withLock(dir, `notices-${session}`, () => {
-		const notices = readJson(path, []).filter((item) => item.key !== key);
-		notices.push({ key, state, text, at: utcNow(now) });
+		const notices = readJson(path, []).filter(
+			(item) => item.key !== key && current(now)(item),
+		);
+		notices.push({
+			key,
+			state,
+			text,
+			at: utcNow(now),
+			...(expiresAt ? { expiresAt } : {}),
+			...(issues?.length ? { issues } : {}),
+		});
 		writeAtomic(path, `${JSON.stringify(notices, null, 2)}\n`);
 		return notices.length;
 	});
 }
 
-export function takeNotices(session, { dir = stateDir() } = {}) {
+const current = (now) => (item) =>
+	!item.expiresAt || Date.parse(item.expiresAt) > now.getTime();
+
+// peekNotices() lists a session's unread notices without consuming them.
+export function peekNotices(
+	session,
+	{ dir = stateDir(), now = new Date() } = {},
+) {
+	return readJson(noticePath(dir, session), []).filter(current(now));
+}
+
+// The sessions that have a notice file.
+export function noticeSessions({ dir = stateDir() } = {}) {
+	const folder = join(dir, "notices");
+	if (!existsSync(folder)) return [];
+	return readdirSync(folder)
+		.filter((name) => name.endsWith(".json"))
+		.map((name) => name.slice(0, -".json".length))
+		.filter((session) => SESSION_ID.test(session));
+}
+
+// dropNotices() withdraws the unread notices of a session that `drop` picks,
+// for example a patrol finding that went away before the session read it.
+export function dropNotices(
+	session,
+	drop,
+	{ dir = stateDir(), now = new Date() } = {},
+) {
 	const path = noticePath(dir, session);
 	if (!existsSync(path)) return [];
 	return withLock(dir, `notices-${session}`, () => {
 		const notices = readJson(path, []);
-		if (notices.length > 0) writeAtomic(path, "[]\n");
-		return notices;
+		const dropped = notices.filter((item) => current(now)(item) && drop(item));
+		if (dropped.length > 0)
+			writeAtomic(
+				path,
+				`${JSON.stringify(
+					notices.filter((item) => !dropped.includes(item)),
+					null,
+					2,
+				)}\n`,
+			);
+		return dropped;
 	});
 }
 
-// userAsks() lists the open person's tasks for the user that wait on Issues
-// the session owns.
-export function userAsks(session, { dir = stateDir() } = {}) {
+// moveNotices() hands a session's unread notices to the sessions that took
+// its Issues over: each gets them as new notices (same key, state, text and
+// Issues, replacing an unread one with the same key). Without `issues` all of
+// them move and the old session keeps none (a takeover). With `issues` only
+// those about any of these Issues move, and one also about another Issue
+// stays with the old session too. A session's own message to the old session
+// is not handed back to it.
+export function moveNotices(
+	from,
+	to,
+	{ dir = stateDir(), now = new Date(), issues = null } = {},
+) {
+	const path = noticePath(dir, from);
+	if (!existsSync(path)) return 0;
+	const about = (item) =>
+		!issues || (item.issues ?? []).some((issue) => issues.includes(issue));
+	const sentBy = (item, session) =>
+		String(item.key).startsWith(`notify|${session}|`);
+	return withLock(dir, `notices-${from}`, () => {
+		const unread = readJson(path, []).filter(current(now));
+		const moving = unread.filter(about);
+		const handed = new Set();
+		for (const session of to) {
+			if (session === from) continue;
+			for (const item of moving) {
+				if (sentBy(item, session)) continue;
+				const { key, state, text, expiresAt } = item;
+				addNotice(
+					session,
+					{ key, state, text, expiresAt, issues: item.issues },
+					{ dir, now },
+				);
+				handed.add(item);
+			}
+		}
+		const kept = issues
+			? unread.filter(
+					(item) =>
+						!about(item) ||
+						item.issues.some((issue) => !issues.includes(issue)) ||
+						to.some((session) => sentBy(item, session)),
+				)
+			: [];
+		writeAtomic(path, `${JSON.stringify(kept, null, 2)}\n`);
+		return handed.size;
+	});
+}
+
+// takeNotices() hands a session its unread notices once. It leaves a queued
+// wake-up marked: the wake-up is still in the Codex queue until consumeWake()
+// sees it start a turn. A Stop hook that lets the turn end passes `ending`:
+// with nothing left to inject, the session is marked stopped under the same
+// lock that notices are written under, so a notice written after it wakes the
+// session instead of waiting for a Stop that will not come. Any other call
+// is made in a running turn and clears that mark.
+export function takeNotices(
+	session,
+	{ dir = stateDir(), now = new Date(), ending = false } = {},
+) {
+	const path = noticePath(dir, session);
+	const stopped = stopPath(dir, session);
+	ensureDir(dir);
+	return withLock(dir, `notices-${session}`, () => {
+		const notices = readJson(path, []);
+		if (notices.length > 0) writeAtomic(path, "[]\n");
+		const unread = notices.filter(current(now));
+		if (ending && unread.length === 0) {
+			ensureDir(join(dir, "notice-stops"));
+			writeAtomic(stopped, `${JSON.stringify({ at: utcNow(now) })}\n`);
+		} else rmSync(stopped, { force: true });
+		return unread;
+	});
+}
+
+// The stopped mark of a session whose last Stop hook let its turn end.
+function stopPath(dir, session) {
+	noticePath(dir, session);
+	return join(dir, "notice-stops", `${session}.json`);
+}
+
+// Wake-up markers live apart from notice files, so no session ID can name
+// another session's marker.
+function wakePath(dir, session) {
+	noticePath(dir, session);
+	return join(dir, "notice-wakes", `${session}.json`);
+}
+
+// A wake-up stays marked until the turn it starts runs its hook, so a thread
+// never holds two. The marker is "sending" while `codex queue` runs, "queued"
+// once it reported success, and "unconfirmed" when it failed, timed out or was
+// killed, since the wake-up may have reached the queue anyway. A "sending"
+// marker older than this belongs to a send that died (`codex queue` times out
+// sooner) and counts as unconfirmed.
+const WAKE_SEND_STALE_MINUTES = 5;
+
+const sendingNow = (marker, now) =>
+	marker.state === "sending" &&
+	now.getTime() - Date.parse(marker.at ?? "") <
+		WAKE_SEND_STALE_MINUTES * 60_000;
+
+// The wake-up carries no notice text: the hook injects the notices current at
+// the turn, so a wake-up that waited in the queue cannot deliver a stale state.
+// It carries its marker's token, so the hook of its turn clears that marker
+// and no other.
+export const NOTICE_WAKE_PREFIX = "[agent-infra] 通知唤醒";
+export const noticeWake = (token, unread) =>
+	`${NOTICE_WAKE_PREFIX} ${token}：入队时有 ${unread} 条未读通知，由 hook 在本回合注入；本回合没有注入通知，说明已在上一回合送达，忽略本条。`;
+const WAKE_TOKEN = /^\[agent-infra\] 通知唤醒 ([0-9a-f-]{36})：/;
+
+// consumeWake() runs in the UserPromptSubmit hook. A wake-up's own turn clears
+// its marker; a wake-up with another token is an older one, and its turn
+// leaves a newer marker alone. A turn started by any other prompt clears a
+// marker whose wake-up is confirmed gone from the queue: turns run one at a
+// time, so a wake-up that had started a turn was cleared by that turn's hook,
+// and this one was removed in Codex Desktop or never queued.
+export function consumeWake(
+	session,
+	prompt,
+	{ dir = stateDir(), now = new Date(), queued = codexQueued() } = {},
+) {
+	const path = wakePath(dir, session);
+	if (!existsSync(path)) return false;
+	const text = String(prompt ?? "");
+	const wake = text.startsWith(NOTICE_WAKE_PREFIX);
+	return withLock(dir, `notices-${session}`, () => {
+		const marker = readJson(path, null);
+		if (!marker) return false;
+		if (wake) {
+			if (marker.token !== WAKE_TOKEN.exec(text)?.[1]) return false;
+		} else if (sendingNow(marker, now) || queued(session) !== false)
+			return false;
+		rmSync(path, { force: true });
+		return true;
+	});
+}
+
+// queueWake() queues one wake-up for a session unless one is already queued
+// or being sent. A marked wake-up that is not in Codex's queue either started
+// a turn, whose hook clears the marker, or is lost (removed in Codex Desktop,
+// or never queued); it is lost only when the session's rollout records no
+// turn starting since the marker was written. When the queue cannot be read,
+// no marker is replaced. The marker is written before sending so the lock is
+// not held while codex runs; afterwards only this send's own marker is
+// updated, so a marker that a consumed wake-up removed or a later send
+// replaced stays.
+export function queueWake(
+	session,
+	{
+		dir = stateDir(),
+		now = new Date(),
+		send = codexQueue(),
+		queued = codexQueued(),
+		startedSince = rolloutStartedSince,
+		unread = 1,
+	} = {},
+) {
+	const path = wakePath(dir, session);
+	const token = randomUUID();
+	const pending = withLock(dir, `notices-${session}`, () => {
+		const marker = readJson(path, null);
+		if (marker) {
+			if (sendingNow(marker, now)) return "另一条通知正在排唤醒";
+			const waiting = queued(session);
+			if (waiting === true) {
+				if (marker.state !== "queued")
+					writeAtomic(
+						path,
+						`${JSON.stringify({ ...marker, state: "queued" })}\n`,
+					);
+				return "已排过唤醒，等它开始一个回合";
+			}
+			if (waiting !== false)
+				return marker.state === "queued"
+					? "已排过唤醒，等它开始一个回合"
+					: "读不到 Codex 队列，无法确认上一次排唤醒的结果，不再排第二条";
+			if (startedSince(session, marker.at))
+				return "唤醒已开始一个回合，等该回合的 hook";
+		}
+		ensureDir(join(dir, "notice-wakes"));
+		writeAtomic(
+			path,
+			`${JSON.stringify({ token, state: "sending", at: now.toISOString() })}\n`,
+		);
+		return null;
+	});
+	if (pending) return { woke: false, reason: pending };
+	const outcome = send(session, noticeWake(token, unread));
+	withLock(dir, `notices-${session}`, () => {
+		const marker = readJson(path, null);
+		if (marker?.token !== token) return;
+		const state = outcome === true ? "queued" : "unconfirmed";
+		writeAtomic(path, `${JSON.stringify({ ...marker, state })}\n`);
+	});
+	return outcome === true
+		? { woke: true }
+		: { woke: false, failed: true, reason: String(outcome) };
+}
+
+function rolloutStartedSince(id, since) {
+	try {
+		return turnStartedSince(codexSessions(codexHome()).get(id)?.path, since);
+	} catch {
+		return true;
+	}
+}
+
+// wakeForNotices() wakes a stopped owner for a new notice. A session running
+// a turn gets none: its Stop hook injects the notice. A session whose last
+// Stop hook let the turn end is stopped, even while its rollout has not yet
+// recorded the turn's end. Archived or missing threads and non-Codex sessions
+// get none either: nothing would run them, and the notice waits for their
+// next owner.
+export function wakeForNotices(
+	session,
+	{ dir, now, send, queued, startedSince, status, inTurn, unread },
+) {
+	if (!UUID.test(session)) return { woke: false, reason: "不是 Codex 会话" };
+	const state = status(session);
+	if (!["active", "idle"].includes(state))
+		return { woke: false, reason: `会话已归档或找不到（${state}）` };
+	if (!existsSync(stopPath(dir, session)) && inTurn(session))
+		return { woke: false, reason: "会话正在跑回合，回合结束时由 hook 注入" };
+	return queueWake(session, { dir, now, send, queued, startedSince, unread });
+}
+
+// ownedAsks() lists the open person's tasks (for the user or an external
+// party, both pushed to the user) that wait on Issues the session owns.
+export function ownedAsks(session, { dir = stateDir() } = {}) {
 	const owned = ownedBy(session, { dir });
 	const asks = listBlockers({ dir }).filter(
 		(record) =>
 			record.status !== "resolved" &&
-			validAsk(record.ask)?.who === "user" &&
+			validAsk(record.ask) &&
 			(record.waiting ?? []).some((number) => owned.includes(number)),
 	);
 	return { owned, asks };
 }
 
-// notifyOwner() hands a message to the main session that owns an Issue:
-// queued into a Codex thread right away, or kept as a notice its hooks show.
+// notifyOwner() hands a message to the main session that owns an Issue as a
+// notice its hooks inject. The latest message from one sender about one Issue
+// (and topic) replaces an unread earlier one, and expires after `ttl` hours;
+// a stopped owner gets one content-free wake-up until it runs a turn.
+export const NOTIFY_TTL_HOURS = 24;
+const NOTIFY_MAX_TTL_HOURS = 168;
+const TOPIC = /^[A-Za-z0-9._-]{1,40}$/;
+
 export function notifyOwner(
 	issue,
 	text,
 	{
 		from = process.env.CODEX_THREAD_ID,
+		key: topic,
+		ttl = NOTIFY_TTL_HOURS,
 		dir = stateDir(),
 		now = new Date(),
 		send = codexQueue(),
+		queued = codexQueued(),
+		startedSince = rolloutStartedSince,
+		status = (id) =>
+			sessionStatus(id, markBlocked(codexSessions(codexHome()), [id]), now),
+		inTurn = (id) => {
+			try {
+				return sessionInTurn(codexSessions(codexHome()).get(id)?.path);
+			} catch {
+				return false;
+			}
+		},
 	} = {},
 ) {
 	const number = issueNumber(issue);
@@ -744,30 +1544,136 @@ export function notifyOwner(
 	if (self && from !== self)
 		throw new Error(`STATE_NOTIFY_FROM_MISMATCH: 本会话是 ${self}`);
 	if (!String(text ?? "").trim()) throw new Error("STATE_NOTIFY_EMPTY");
+	if (topic !== undefined) {
+		// The topic is stored and printed by `inbox`, so it is checked like the
+		// text, and an invalid one is not echoed back.
+		assertRedacted(String(topic));
+		if (!TOPIC.test(String(topic)))
+			throw new Error(
+				"STATE_NOTIFY_KEY_INVALID: 话题只用字母、数字、. _ -，最长 40",
+			);
+	}
+	const hours = Number(ttl);
+	if (!(hours > 0 && hours <= NOTIFY_MAX_TTL_HOURS))
+		throw new Error(
+			`STATE_NOTIFY_TTL_INVALID: ${ttl}（小时，0 到 ${NOTIFY_MAX_TTL_HOURS} 之间）`,
+		);
 	assertRedacted(text);
 	const target = owner(number, { dir })?.session;
 	if (!target) throw new Error(`STATE_OWNER_MISSING: #${number} 没有负责会话`);
 	if (from && target === from)
 		throw new Error(`STATE_NOTIFY_SELF: #${number} 由本会话负责`);
-	const message = `[来自会话 ${from}，关于 #${number}] ${text}`;
-	const outcome = UUID.test(target) ? send(target, message) : "不是 Codex 会话";
-	if (outcome === true) return { delivered: "queue", session: target };
-	addNotice(
+	// "|" occurs in no session ID, Issue number or topic, so different
+	// (sender, Issue, topic) combinations never share a key.
+	const unread = addNotice(
 		target,
 		{
-			key: `notify-${utcNow(now)}-${randomUUID().slice(0, 8)}`,
+			key: ["notify", from, `#${number}`, ...(topic ? [topic] : [])].join("|"),
 			state: "notify",
-			text: message,
+			text: `[来自会话 ${from}，关于 #${number}] ${text}`,
+			expiresAt: utcNow(new Date(now.getTime() + hours * 3_600_000)),
+			issues: [number],
 		},
 		{ dir, now },
 	);
-	return { delivered: "notice", session: target, error: String(outcome) };
+	return {
+		delivered: "notice",
+		session: target,
+		...wakeForNotices(target, {
+			dir,
+			now,
+			send,
+			queued,
+			startedSince,
+			status,
+			inTurn,
+			unread,
+		}),
+	};
+}
+
+// answerAsk() records the answer to a person's task from any session (the
+// caller, or `user`), resolves it, and tells the owner of each Issue that
+// waits on it, which writes the answer into the Issue's 「已定 / 不做」 section
+// (ADR-0064). A key that is not a person's task, does not exist or is
+// already resolved is refused.
+export function answerAsk(
+	key,
+	text,
+	{
+		from = process.env.CODEX_THREAD_ID || "user",
+		dir = stateDir(),
+		now = new Date(),
+		notify = notifyOwner,
+	} = {},
+) {
+	if (!/^human-[A-Za-z0-9._-]+$/.test(String(key ?? "")))
+		throw new Error(
+			`STATE_ANSWER_KEY_INVALID: ${key} 不是人工事项；只有 human-* 卡点可以答复`,
+		);
+	const answer = String(text ?? "").trim();
+	if (!answer) throw new Error("STATE_ANSWER_EMPTY: 写明答复原文");
+	assertRedacted(answer);
+	if (!SESSION_ID.test(String(from ?? "")))
+		throw new Error(`STATE_ANSWER_FROM_INVALID: ${from}`);
+	// A Codex session answers as itself, or records that the user answered
+	// (`--from user`); the notice comes from the session either way.
+	const self = process.env.CODEX_THREAD_ID;
+	if (self && from !== self && from !== "user")
+		throw new Error(`STATE_ANSWER_FROM_MISMATCH: 本会话是 ${self}`);
+	const sender = self || from;
+	const path = blockerPath(dir, key);
+	const record = withLock(dir, `blocker-${key}`, () => {
+		const current = readJson(path, null);
+		if (!current)
+			throw new Error(
+				`STATE_ANSWER_MISSING: 没有人工事项 ${key}；用 \`state.mjs blocker list\` 查看未解决的 human-*`,
+			);
+		if (current.status === "resolved")
+			throw new Error(
+				`STATE_ANSWER_RESOLVED: ${key} 已在 ${current.updatedAt ?? "之前"} 解决，不再记录答复`,
+			);
+		Object.assign(current, {
+			status: "resolved",
+			updatedAt: utcNow(now),
+			answer: { text: answer, from, at: utcNow(now) },
+			conclusion: `${from === "user" ? "用户" : `会话 ${from}`}答复：${answer}`,
+		});
+		writeAtomic(path, `${JSON.stringify(current, null, 2)}\n`);
+		return current;
+	});
+	const notified = [];
+	const errors = [];
+	// One notice topic per task, so answers to two tasks of the same Issue do
+	// not replace each other; a key too long for a topic is hashed.
+	const topic =
+		`answer-${key}`.length <= 40
+			? `answer-${key}`
+			: `answer-${createHash("sha256").update(key).digest("hex").slice(0, 16)}`;
+	for (const issue of record.waiting ?? []) {
+		const target = owner(issue, { dir })?.session;
+		// The owner answering its own task needs no notice.
+		if (!target || target === sender) continue;
+		try {
+			notify(
+				issue,
+				`人工事项 ${key} 已由${from === "user" ? "用户" : `会话 ${from} `}答复：${answer}。下一步：按 ADR-0064 当轮把答复写进 #${issue} 正文的「已定 / 不做」一节，再按答复继续推进。`,
+				{ from: sender, key: topic, dir, now },
+			);
+			notified.push({ issue, session: target });
+		} catch (error) {
+			errors.push(
+				`#${issue}: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`,
+			);
+		}
+	}
+	return { answered: key, from, notified, errors };
 }
 
 export function renderNotices(notices) {
 	if (notices.length === 0) return "";
 	return [
-		"巡检通知（来自 `node scripts/dev-agents/patrol.mjs`，每条只送达一次）：",
+		"未读通知（来自巡检 `node scripts/dev-agents/patrol.mjs` 或其他主会话的 `state.mjs notify`，每条只送达一次，同一来源只保留最新一条）：",
 		...notices.map((item) => `- ${item.text}`),
 		"按每条的「下一步」处理：需要 Agent 的派给对应 Agent，需要人的告诉用户；不处理时说明原因。",
 	].join("\n");
@@ -828,17 +1734,28 @@ const usage = `用法（状态目录默认 ~/.local/state/dev-agents/agent-infra
   state.mjs show <issue>                                    查看当前状态与日志
   state.mjs own <issue> --session <id> [--force]            登记负责的主会话
   state.mjs owner <issue>                                   查看负责的主会话及其状态（active、idle、blocked、gone、unknown）
+  state.mjs renew --session <id>                            为非 Codex 主会话（例如 Kiro）续约；Codex 会话由 hook 续约
   state.mjs card [--session <id>] [--cwd <dir>]             输出任务卡
   state.mjs blocker open <pr-<n>|deploy-<目标>|disk|github> --agent <name> [--issue <n>]
                                                             开始排查或登记在等内置卡点，等待条件由 key 决定
-  state.mjs blocker open <key> --agent <name> --issue <n> --wait <pr:<n>|deployed:<目标>:<PR>|issue:<n>|blocker:<key>|event> [--conclusion <在等什么>] [--check-at <ISO 时间>]
+  state.mjs blocker open <key> --agent <name> --issue <n> --wait <pr:<n>|deployed:<目标>:<PR>|issue:<n>|blocker:<key>|event> [--conclusion <在等什么>] [--check-at <带时区的 ISO 时间>]
                                                             其余卡点必须声明一个等待条件；pr 只指本仓库的 PR，其他仓库的 PR 用 event；
                                                             event 要写 --conclusion，到复查时间（缺省 24 小时后）巡检叫回负责会话
-  state.mjs blocker open human-<n> --agent <name> --issue <n> --who user|<外部方> --action "<做什么>" --reason <irreversible|identity|scope|external> [--check-at <ISO 时间>]
-                                                            登记人工事项；只有这四种原因可以等人，巡检会推送给用户，并在复查时间叫回负责会话
+  state.mjs blocker open human-<n> --agent <name> --issue <n> --who user|<外部方> --action "<一句请求，80 字以内>" --reason <irreversible|identity|scope|external>
+            --recommend "<推荐答案>" --if-not "<不做会怎样>" --workaround "<考虑过的绕过方式，为什么不能自己绕过>"
+            --reversible yes|no [--deadline <带时区的 ISO 时间>|none] [--check-at <带时区的 ISO 时间>]
+                                                            登记人工事项（ADR-0064）；只有这四种原因可以等人，巡检会推送给用户，并在复查时间叫回负责会话。
+                                                            可回退时答复期限缺省 24 小时；不可回退、身份动作和不可逆操作没有期限
   state.mjs blocker update <key> <located|waiting|resolved> [--conclusion <text>]
   state.mjs blocker list
-  state.mjs notify <issue> <text> [--from <本会话 ID>]        把消息交给该 Issue 的负责会话（代替会话间消息工具；默认取 CODEX_THREAD_ID）`;
+  state.mjs answer <human-key> <答复> [--from <本会话 ID>|user]
+                                                            在任意会话记下人工事项的答复（答复原文与来源，缺省取 CODEX_THREAD_ID，
+                                                            不在 Codex 会话里为 user），把它标为 resolved，并通知等它的 Issue 的负责会话
+  state.mjs notify <issue> <text> [--from <本会话 ID>] [--key <话题>] [--ttl <小时>]
+                                                            把消息交给该 Issue 的负责会话（代替会话间消息工具；默认取 CODEX_THREAD_ID）。
+                                                            同一发送方关于同一 Issue（和话题）只保留最新一条，内容写当前完整状态；
+                                                            缺省 ${NOTIFY_TTL_HOURS} 小时过期；负责会话停着时只排一条不带内容的唤醒
+  state.mjs inbox [--session <id>]                          列出该会话未读、未过期的通知（不标记已读；默认取 CODEX_THREAD_ID）`;
 
 function option(args, name) {
 	const index = args.indexOf(name);
@@ -848,8 +1765,87 @@ function option(args, name) {
 	return value;
 }
 
+// claimUncached() reads the §5.3 claim of an Issue the cache does not know,
+// once, and caches the claimed session, so an Issue handed over only on
+// GitHub has an owner for `owner` and `notify`. The patrol reconciles the
+// entry every round after that.
+export async function claimUncached(
+	value,
+	{ dir = stateDir(), read = readClaim } = {},
+) {
+	const number = issueNumber(value);
+	if (owner(number, { dir })) return null;
+	const claim = await read(number, { dir });
+	if (!claim?.open || claim.complete !== true || !claim.claim) return null;
+	return own(number, claim.claim, { dir }).owner;
+}
+
+async function readClaim(number, { dir }) {
+	const { issueClaims, readIssues } = await import("./patrol.mjs");
+	const read = issueClaims(readIssues([number], { dir })).get(number);
+	if (read?.error) throw new Error(read.error);
+	return read;
+}
+
+const VALUE_OPTIONS = [
+	"--agent",
+	"--session",
+	"--cwd",
+	"--issue",
+	"--conclusion",
+	"--who",
+	"--action",
+	"--reason",
+	"--recommend",
+	"--if-not",
+	"--workaround",
+	"--reversible",
+	"--deadline",
+	"--from",
+	"--wait",
+	"--check-at",
+];
+
+// checkBlockerOpenOptions() reads a `blocker open` command line in its own
+// order (#5344): an option given twice, or followed by nothing or by another
+// option, is refused, since the first one would otherwise win silently or a
+// later word would be taken as the value. Other commands keep their parsing.
+function checkBlockerOpenOptions(argv) {
+	const seen = new Set();
+	for (let index = 0; index < argv.length; index += 1) {
+		const name = argv[index];
+		if (!VALUE_OPTIONS.includes(name)) continue;
+		if (seen.has(name))
+			throw new Error(
+				name === "--wait"
+					? `STATE_OPTION_REPEATED: --wait 只能写一次，每次登记只声明一个等待条件：${WAIT_HELP}`
+					: `STATE_OPTION_REPEATED: ${name} 只能写一次`,
+			);
+		seen.add(name);
+		const value = argv[index + 1];
+		if (
+			value === undefined ||
+			VALUE_OPTIONS.includes(value) ||
+			value === "--force"
+		)
+			throw new Error(
+				name === "--check-at"
+					? `STATE_OPTION_VALUE_MISSING: --check-at 缺少值，写${CHECK_AT_HELP}`
+					: `STATE_OPTION_VALUE_MISSING: ${name} 缺少值`,
+			);
+		index += 1;
+	}
+}
+
 export function main(argv = process.argv.slice(2), out = console.log) {
 	const args = [...argv];
+	const positional = argv.filter(
+		(value, index) =>
+			!VALUE_OPTIONS.includes(value) &&
+			!VALUE_OPTIONS.includes(argv[index - 1]),
+	);
+	if (positional[0] === "blocker" && positional[1] === "open")
+		checkBlockerOpenOptions(argv);
 	const agent = option(args, "--agent");
 	const session = option(args, "--session");
 	const cwd = option(args, "--cwd");
@@ -859,8 +1855,15 @@ export function main(argv = process.argv.slice(2), out = console.log) {
 		who: option(args, "--who"),
 		action: option(args, "--action"),
 		reason: option(args, "--reason"),
+		recommend: option(args, "--recommend"),
+		ifNot: option(args, "--if-not"),
+		workaround: option(args, "--workaround"),
+		reversible: option(args, "--reversible"),
+		deadline: option(args, "--deadline"),
 	};
 	const from = option(args, "--from");
+	const topic = option(args, "--key");
+	const ttl = option(args, "--ttl");
 	const wait = option(args, "--wait");
 	const checkAt = option(args, "--check-at");
 	const force = args.includes("--force");
@@ -886,6 +1889,8 @@ export function main(argv = process.argv.slice(2), out = console.log) {
 	else if (command === "own")
 		out(JSON.stringify(own(params[0], session, { force })));
 	else if (command === "owner") out(JSON.stringify(ownerStatus(params[0])));
+	else if (command === "renew")
+		out(JSON.stringify({ renewed: renewLease(session), session }));
 	else if (command === "card")
 		out(taskCard({ session, cwd: cwd ?? process.cwd() }) || "（无任务卡）");
 	else if (command === "blocker" && params[0] === "open")
@@ -909,13 +1914,32 @@ export function main(argv = process.argv.slice(2), out = console.log) {
 		);
 	} else if (command === "blocker" && params[0] === "list")
 		out(JSON.stringify(listBlockers(), null, 2));
+	else if (command === "answer")
+		out(
+			JSON.stringify(
+				answerAsk(params[0], params.slice(1).join(" "), {
+					...(from ? { from } : {}),
+				}),
+			),
+		);
 	else if (command === "notify")
 		out(
 			JSON.stringify(
-				notifyOwner(params[0], params.slice(1).join(" "), from ? { from } : {}),
+				notifyOwner(params[0], params.slice(1).join(" "), {
+					...(from ? { from } : {}),
+					...(topic !== undefined ? { key: topic } : {}),
+					...(ttl !== undefined ? { ttl } : {}),
+				}),
 			),
 		);
-	else {
+	else if (command === "inbox") {
+		const target = session ?? process.env.CODEX_THREAD_ID;
+		if (!target)
+			throw new Error(
+				"STATE_SESSION_REQUIRED: inbox 需要 --session <id>，或在 Codex 会话里运行",
+			);
+		out(JSON.stringify(peekNotices(target), null, 2));
+	} else {
 		out(usage);
 		return command === "--help" || command === "help" || command === undefined
 			? 0
@@ -928,10 +1952,27 @@ if (
 	process.argv[1] &&
 	import.meta.url === pathToFileURL(process.argv[1]).href
 ) {
-	try {
-		process.exitCode = main();
-	} catch (error) {
-		console.error(error instanceof Error ? error.message : String(error));
-		process.exitCode = 1;
-	}
+	// `owner <n>` and `notify <n> …` first look up an Issue the cache lacks. The
+	// lookup runs after this module has loaded, since patrol.mjs imports it.
+	const [command, number] = process.argv.slice(2);
+	const lookup =
+		["owner", "notify"].includes(command) && /^#?\d+$/.test(number ?? "")
+			? claimUncached(number).catch((error) =>
+					console.error(
+						`STATE_CLAIM_READ_FAILED: #${number.replace(/^#/, "")} 的 §5.3 认领没有读到：${
+							String(error instanceof Error ? error.message : error).split(
+								"\n",
+							)[0]
+						}`,
+					),
+				)
+			: Promise.resolve();
+	lookup.then(() => {
+		try {
+			process.exitCode = main();
+		} catch (error) {
+			console.error(error instanceof Error ? error.message : String(error));
+			process.exitCode = 1;
+		}
+	});
 }

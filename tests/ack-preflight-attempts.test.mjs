@@ -17,7 +17,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { gzipSync } from "node:zlib";
+import { gunzipSync, gzipSync } from "node:zlib";
 import {
 	createPreflightAttemptStore,
 	measurementTupleKey,
@@ -32,24 +32,30 @@ import {
 	protectedRuntimeAuthorization,
 } from "../deploy/ack/production-template-measurement.ts";
 import {
+	observeClosedOriginalSender,
 	observeOriginalMeasurement,
 	reconcileOriginalMeasurement,
 	reconcileProductionPreflightBatch,
 } from "../deploy/ack/production-template-readback.ts";
 import {
 	measurementTupleForPreflightJob,
+	prepareDeployedTemplatePreflightJob,
+	renderTemplatePreflightPod,
 	validateTemplatePreflightJob,
 } from "../deploy/ack/template-model-preflight.mjs";
 import { readCapacityLayoutSha256 } from "../deploy/ack/template-preflight-capacity.ts";
+import { runProtectedDeployedTemplate } from "../deploy/ack/template-preflight-production.ts";
 import {
 	createProtectedPreflightSubmit,
 	requireForeignRuntimeGrantDenied,
 	requireProtectedRuntimeV4,
 } from "../deploy/ack/template-preflight-submit.ts";
+import { closedSenderFixture } from "./support/closed-preflight-sender.mjs";
 import {
 	measurementAppSource,
 	measurementBatch,
 } from "./support/preflight-measurement-batch.mjs";
+import { createProtectedPreflightApp } from "./support/protected-preflight-app.mjs";
 
 const tuple = {
 	schemaVersion: 1,
@@ -396,15 +402,22 @@ test("the fixed Pod projects an original cancelled operation without its submit 
 function secret() {
 	const name = "production-preflight-results";
 	const object = {
-		metadata: { name, uid: "secret-1", resourceVersion: "13" },
+		metadata: {
+			name,
+			uid: "secret-1",
+			resourceVersion: "13",
+			creationTimestamp: "2025-12-01T00:00:00Z",
+		},
 		data: {},
 	};
 	let conflictNextPatch = false;
+	let patchCount = 0;
 	let dropNextPatchResponse = false;
 	const request = async (args) => {
 		assert.equal(args[2], name);
 		if (args[0] === "get") return JSON.stringify(object);
 		assert.equal(args[0], "patch");
+		patchCount++;
 		await new Promise((resolve) => setImmediate(resolve));
 		const patch = JSON.parse(
 			readFileSync(args[args.indexOf("--patch-file") + 1], "utf8"),
@@ -435,6 +448,10 @@ function secret() {
 	};
 	return {
 		request,
+		patchCount: () => patchCount,
+		replaceLedger: () => {
+			object.metadata.uid = "new-ledger-uid";
+		},
 		archive() {
 			return unpack(object.data["results.gz"]);
 		},
@@ -446,6 +463,491 @@ function secret() {
 		},
 	};
 }
+
+async function closureCase(scenario, sender, configureEvidence = () => {}) {
+	const evidence = closedSenderFixture(
+		{
+			...tuple,
+			templateId: "claude",
+			driver: "claude",
+		},
+		undefined,
+		sender,
+	);
+	configureEvidence(evidence);
+	const { target, original, reader, readLog } = evidence;
+	const ledger = secret();
+	const old = createPreflightAttemptStore(ledger.request);
+	await old.recordLegacyResolution(target, {
+		...cutover,
+		outcome: "no-prior-attempt",
+	});
+	const { attempt } = await old.prepare(target, original);
+	let hook;
+	const store = createPreflightAttemptStore(async (args) => {
+		if (args[0] === "patch" && hook) {
+			const beforePatch = hook;
+			hook = undefined;
+			await beforePatch();
+		}
+		return ledger.request(args);
+	});
+	const probe = {
+		podName: "fixture-pod",
+		podUid: "fixture-pod-uid",
+		validationSessionId: "fixture-session",
+		operationId: "fixture-op",
+		requestDigest: "4".repeat(64),
+		recovery: {
+			runtimeOperationDigest: "a".repeat(43),
+			authorizationSha256: "5".repeat(64),
+			principalId: "principal",
+			agentId: "agent",
+			turnId: "turn",
+			authorizationRecordId: "authority",
+			generation: 1,
+		},
+	};
+	let approvedClosedSenderProofs;
+	const read = (
+		phase,
+		{ reconcileOnly, authorization = evidence.authority } = {},
+	) =>
+		reconcileProductionPreflightBatch({
+			phase,
+			reconcileOnly,
+			appDirectory: "unused",
+			tuples: [target],
+			store,
+			read: () => ({}),
+			approvedClosedSenderProofs,
+			recordClosedSenderProofs: (proofs) => {
+				approvedClosedSenderProofs = proofs;
+			},
+			readClosedSender: (tuple, saved, snapshot) => {
+				try {
+					const { proofSha256 } = observeClosedOriginalSender(
+						reader,
+						readLog,
+						tuple,
+						saved,
+						authorization,
+						snapshot,
+					);
+					if (scenario === "replaced ledger" && phase === "apply")
+						ledger.replaceLedger();
+					return proofSha256;
+				} catch {
+					return undefined;
+				}
+			},
+			checkCutover: () =>
+				assert.fail("an existing attempt does not use legacy cutover"),
+		});
+	return {
+		evidence,
+		target,
+		original,
+		ledger,
+		old,
+		store,
+		attempt,
+		probe,
+		read,
+		beforeNextPatch: (next) => {
+			hook = next;
+		},
+	};
+}
+
+test("a reservation-only measurement with a proven original sender closure rechecks without Plan writes", async () => {
+	const { ledger, store, attempt, target, read, original, old } =
+		await closureCase();
+	const patches = ledger.patchCount();
+	assert.equal(await read("plan"), "recheck-original");
+	assert.equal(ledger.patchCount(), patches);
+	assert.deepEqual((await store.read(target)).attempt, attempt);
+
+	ledger.loseNextPatchResponse();
+	assert.equal(await read("apply"), "ready");
+	assert.equal(ledger.patchCount(), patches + 1);
+	const settled = (await store.read(target)).attempt;
+	assert.deepEqual(
+		{ ...settled, preSubmitFailure: undefined },
+		{ ...attempt, preSubmitFailure: undefined },
+	);
+	assert.equal(
+		settled.preSubmitFailure.authorityRef,
+		"protected-sender-closed",
+	);
+	assert.match(settled.preSubmitFailure.evidenceSha256, /^[a-f0-9]{64}$/u);
+	assert.equal(await read("plan"), "ready");
+	assert.equal(await read("apply"), "ready");
+	assert.equal(ledger.patchCount(), patches + 1);
+
+	const retry = await store.prepare(target, {
+		...original,
+		run: "456",
+		validationId: "retry-validation",
+	});
+	assert.equal(retry.status, "prepared");
+	assert.deepEqual(retry.priorAttempt, settled);
+	assert.equal(
+		(
+			await old.prepare(target, {
+				...original,
+				run: "789",
+				validationId: "second-retry",
+			})
+		).status,
+		"existing",
+	);
+	assert.deepEqual((await old.read(target)).priorAttempt, settled);
+});
+
+for (const [name, breakProof] of [
+	[
+		"active workflow",
+		({ native }) => {
+			native.status = "in_progress";
+		},
+	],
+	[
+		"active sender",
+		({ job }) => {
+			job.steps[1].status = "in_progress";
+		},
+	],
+	[
+		"another job attempt",
+		({ job }) => {
+			job.run_attempt = 2;
+		},
+	],
+	[
+		"wrong commit tree",
+		({ commit }) => {
+			commit.tree.sha = "a".repeat(40);
+		},
+	],
+	[
+		"unreviewed commit claiming the reviewed tree",
+		({
+			original,
+			native,
+			commit,
+			planJob,
+			approvalJob,
+			job,
+			planArtifact,
+			applyArtifact,
+		}) => {
+			const sourceSha = "7".repeat(40);
+			original.tool.sourceSha = sourceSha;
+			commit.sha = sourceSha;
+			for (const row of [
+				native,
+				planJob,
+				approvalJob,
+				job,
+				planArtifact.run,
+				applyArtifact.run,
+			])
+				row.head_sha = sourceSha;
+		},
+	],
+	[
+		"unknown wrapper",
+		({ plan }) => {
+			plan.helmCommit = "1".repeat(40);
+		},
+	],
+	[
+		"retrofit of the other sender's private source",
+		({ plan, apply }) => {
+			plan.helmCommit = apply.helmCommit =
+				"308f5da104f4240bc0bcedad3ee5a579f18175e0";
+		},
+	],
+	[
+		"missing native approval",
+		({ approvalJob }) => {
+			approvalJob.conclusion = "skipped";
+		},
+	],
+	[
+		"foreign native approval attempt",
+		({ approvalJob }) => {
+			approvalJob.run_attempt = 2;
+		},
+	],
+	[
+		"approval completed after Apply started",
+		({ approvalJob }) => {
+			approvalJob.completed_at = "2026-01-01T10:00:01Z";
+		},
+	],
+	[
+		"different original Plan digest",
+		({ planArtifact }) => {
+			planArtifact.digest = `sha256:${"3".repeat(64)}`;
+		},
+	],
+	[
+		"wrong canonical key",
+		({ plan }) => {
+			plan.preflightMeasurementKeys = ["f".repeat(64)];
+		},
+	],
+	[
+		"different Apply keys",
+		({ apply }) => {
+			apply.preflightMeasurementKeys = ["f".repeat(64)];
+		},
+	],
+	[
+		"foreign Apply artifact",
+		({ applyArtifact }) => {
+			applyArtifact.run.repository_id = 2;
+		},
+	],
+	[
+		"missing protected output",
+		({ log }) => {
+			delete log.data["output.log.gz"];
+		},
+	],
+	[
+		"missing log resource version",
+		({ log }) => {
+			delete log.metadata.resourceVersion;
+		},
+	],
+	[
+		"noncanonical protected output bytes",
+		({ log }) => {
+			log.data["output.log.gz"] += "\n";
+		},
+	],
+	[
+		"later replacement output",
+		({ log }) => {
+			log.metadata.managedFields[0].time = "2026-01-01T10:01:00Z";
+		},
+	],
+	[
+		"only workflow termination",
+		({ log }) => {
+			log.data["output.log.gz"] = gzipSync(
+				"\n$ deploy.sh prod preflight\n",
+			).toString("base64");
+		},
+	],
+	[
+		"wrapper fallback",
+		({ log }) => {
+			log.data["output.log.gz"] = gzipSync(
+				"\n$ deploy.sh prod preflight\nclaude bbbbbbbbbbbb attempt 1: failed (RETAINED_CAPACITY_PREFLIGHT_FAILED) in 1s\ntemplate-preflight: claude preflight failed; see /fixture\n",
+			).toString("base64");
+		},
+	],
+]) {
+	test(`closed original sender remains unknown with ${name}`, async () => {
+		const { ledger, store, attempt, target, read } = await closureCase(
+			undefined,
+			"current",
+			breakProof,
+		);
+		const patches = ledger.patchCount();
+		assert.equal(await read("plan"), "original-unknown");
+		assert.equal(await read("apply"), "original-unknown");
+		assert.equal(ledger.patchCount(), patches);
+		assert.deepEqual((await store.read(target)).attempt, attempt);
+	});
+}
+
+test("Apply rechecks original authorization and never writes after ledger UID or resourceVersion drift", async () => {
+	for (const scenario of [
+		"authorization",
+		"replaced ledger",
+		"resourceVersion",
+	]) {
+		const { ledger, store, attempt, target, read } =
+			await closureCase(scenario);
+		const patches = ledger.patchCount();
+		assert.equal(await read("plan"), "recheck-original");
+		if (scenario === "resourceVersion") ledger.conflictOnNextPatch();
+		assert.equal(
+			await read(
+				"apply",
+				scenario === "authorization" ? { authorization: "f".repeat(64) } : {},
+			),
+			"original-unknown",
+		);
+		assert.equal(
+			ledger.patchCount(),
+			patches + Number(scenario === "resourceVersion"),
+		);
+		assert.deepEqual((await store.read(target)).attempt, attempt);
+	}
+});
+
+test("closed sender proof cannot supersede a receiver, accepted submission, terminal failure or scoped unknown", async () => {
+	for (const scenario of [
+		"receiver",
+		"accepted",
+		"failed",
+		"legacy",
+		"receiver raced",
+	]) {
+		const {
+			ledger,
+			store,
+			old,
+			attempt,
+			target,
+			probe,
+			read,
+			beforeNextPatch,
+		} = await closureCase();
+		if (scenario === "legacy") {
+			await old.recordLegacyUnknownRange(
+				{
+					clusterUid: target.clusterUid,
+					namespaceUid: target.namespaceUid,
+					installationId: target.installationId,
+				},
+				cutover,
+			);
+		} else if (scenario === "receiver raced") {
+			beforeNextPatch(() =>
+				old.registerReceiverProbe(target, attempt.reservationRef, probe),
+			);
+		} else if (scenario === "receiver") {
+			await old.registerReceiverProbe(target, attempt.reservationRef, probe);
+		} else {
+			const { submission } = await old.registerSubmission(
+				target,
+				attempt.reservationRef,
+				probe,
+			);
+			await old.recordAcceptance(target, submission.ref, {
+				hostSessionRef: "fixture-host",
+				evidenceSha256: "7".repeat(64),
+			});
+			if (scenario === "failed")
+				await old.recordFailureEvidence(
+					target,
+					submission.ref,
+					Buffer.from("fixture failure").toString("base64"),
+					"failed",
+				);
+		}
+		const patches = ledger.patchCount();
+		const outcome =
+			scenario === "failed" ? "original-failed" : "original-unknown";
+		assert.equal(
+			await read("plan"),
+			scenario === "receiver raced" ? "recheck-original" : outcome,
+		);
+		assert.equal(await read("apply"), outcome);
+		assert.equal(
+			ledger.patchCount(),
+			patches + (scenario === "receiver raced" ? 2 : 0),
+		);
+		const saved = (await store.read(target)).attempt;
+		assert.equal(saved.reservationRef, attempt.reservationRef);
+		assert.equal(saved.preSubmitFailure, undefined);
+		if (scenario === "receiver raced")
+			assert.deepEqual(saved.receiverProbe.actual, probe);
+	}
+});
+
+test("a recovery-only Plan may settle a proven closure but cannot approve new measurements", async () => {
+	const { read, store, target } = await closureCase();
+	assert.equal(await read("plan"), "recheck-original");
+	assert.equal(
+		await read("apply", { reconcileOnly: true }),
+		"legacy-unconfirmed",
+	);
+	assert.equal(
+		(await store.read(target)).attempt.preSubmitFailure.authorityRef,
+		"protected-sender-closed",
+	);
+});
+
+test("approved sender proofs reject mixed-batch drift and allow successive CAS versions", async () => {
+	const ledger = secret();
+	const store = createPreflightAttemptStore(ledger.request);
+	const byKey = new Map();
+	const tuples = [
+		tuple,
+		{
+			...tuple,
+			templateId: "claude",
+			driver: "claude",
+			imageDigest: `sha256:${"c".repeat(64)}`,
+		},
+	];
+	for (const target of tuples) {
+		const evidence = closedSenderFixture(target);
+		const key = measurementTupleKey(target);
+		byKey.set(key, evidence);
+		await store.recordLegacyResolution(target, {
+			...cutover,
+			outcome: "no-prior-attempt",
+		});
+		assert.equal(
+			(await store.prepare(target, evidence.original)).status,
+			"prepared",
+		);
+	}
+	let approvedClosedSenderProofs;
+	const run = (phase) =>
+		reconcileProductionPreflightBatch({
+			phase,
+			appDirectory: "unused",
+			tuples,
+			store,
+			read: () => ({}),
+			approvedClosedSenderProofs,
+			recordClosedSenderProofs(proofs) {
+				approvedClosedSenderProofs = proofs;
+			},
+			readClosedSender(target, attempt, snapshot) {
+				const { reader, readLog, authority } = byKey.get(
+					measurementTupleKey(target),
+				);
+				return observeClosedOriginalSender(
+					reader,
+					readLog,
+					target,
+					attempt,
+					authority,
+					snapshot,
+				).proofSha256;
+			},
+			checkCutover: () =>
+				assert.fail("an existing attempt does not use legacy cutover"),
+		});
+	const patches = ledger.patchCount();
+	assert.equal(await run("plan"), "recheck-original");
+	assert.equal(Object.keys(approvedClosedSenderProofs).length, 2);
+	assert.equal(ledger.patchCount(), patches);
+	const { metadata } = byKey.get(measurementTupleKey(tuples[1])).log;
+	const version = metadata.resourceVersion;
+	metadata.resourceVersion = "changed-protected-log-version";
+	assert.equal(await run("apply"), "original-unknown");
+	assert.equal(ledger.patchCount(), patches);
+	metadata.resourceVersion = version;
+	assert.equal(await run("apply"), "ready");
+	assert.equal(ledger.patchCount(), patches + 2);
+	for (const target of tuples)
+		assert.equal(
+			(await store.read(target)).attempt.preSubmitFailure.authorityRef,
+			"protected-sender-closed",
+		);
+});
 
 test("Linux kubectl locally consumes the complete preflight CAS patch", {
 	skip: process.platform !== "linux" && "requires Linux kubectl",
@@ -1146,7 +1648,7 @@ test("cutover reconciles a protected deploy refusal before new measurement autho
 		digest: `sha256:${String(id).padStart(64, "0")}`,
 		text: JSON.stringify(receipt),
 		run: {
-			id: Number(receipt.run.id),
+			id: Number(receipt.run?.id ?? attempt.id),
 			head_sha: executor,
 			head_branch: "main",
 			repository_id: repo.id,
@@ -1312,6 +1814,53 @@ test("cutover reconciles a protected deploy refusal before new measurement autho
 			await assert.rejects(verify("plan"), historyUnconfirmed);
 		});
 	}
+
+	await t.test(
+		"counts a bound volume Apply without admitting an anonymous impostor",
+		async () => {
+			const detail = {
+				approvedSha256:
+					"0fcb1ae75d058c1ddede6f601a314eacd0bd5988844535c8673835e6b4764ed9",
+				policySha256:
+					"070abbd967c1805ab5ea31d72cd90422bf186bfdab16060e13ce4af273ab0bf3",
+				planSha256: "a".repeat(64),
+				counts: {
+					pending: 0,
+					retained: 0,
+					changed: 0,
+					unknown: 1,
+					reconcilable: 0,
+					completed: 83,
+				},
+			};
+			const volumePlan = { stage: "apply-preflight-completed", ...detail };
+			const volumeApply = { stage: "apply-incomplete", ...detail };
+			historicalPlan = artifact(21, volumePlan);
+			historicalApply = artifact(22, volumeApply);
+			await assert.rejects(verify("plan"), historyUnconfirmed);
+			attempt.display_title =
+				"workflow_dispatch | deploy-production | agent-volume-apply";
+			try {
+				const binding = await verify("plan");
+				assert.notEqual(binding, originalPlanProof);
+				for (const invalid of [
+					artifact(22, { ...volumeApply, planSha256: "b".repeat(64) }),
+					artifact(22, { ...volumeApply, sourceSha: historyExecutor }),
+					artifact(22, volumeApply, oldExecutor),
+				]) {
+					historicalApply = invalid;
+					await assert.rejects(verify("plan"), historyUnconfirmed);
+				}
+				historicalApply = artifact(22, volumeApply);
+				await assert.rejects(
+					verify("apply", originalPlanProof),
+					/PREFLIGHT_CUTOVER_PLAN_UNCONFIRMED/u,
+				);
+			} finally {
+				delete attempt.display_title;
+			}
+		},
+	);
 
 	historicalApply = originalApply;
 	historicalPlan = artifact(23, plan);
@@ -1692,15 +2241,226 @@ test("cutover requires native history and waits for the original sender Pod to r
 	assert.equal((await withRetained.read(tuple)).status, "legacy-unknown");
 });
 
+test("protected rendering verifies the selected native App contract and keeps SDK rendering exact", async (t) => {
+	const tool = realpathSync(fileURLToPath(new URL("..", import.meta.url)));
+	const git = (...args) =>
+		execFileSync("git", args, { cwd: tool, encoding: "utf8" }).trim();
+	const toolSource = {
+		sourceSha: git("rev-parse", "HEAD"),
+		treeSha: git("write-tree"),
+		protocolVersion: 1,
+	};
+	for (const contract of ["legacy", "modern", "sdk", "unsupported"]) {
+		await t.test(contract, async (scenario) => {
+			const directory = realpathSync(
+				mkdtempSync(join(tmpdir(), "protected-app-render-")),
+			);
+			scenario.after(() => rmSync(directory, { recursive: true, force: true }));
+			const worktree = join(directory, "source");
+			const sourceCommit = createProtectedPreflightApp(
+				worktree,
+				tool,
+				contract === "sdk" ? "modern" : contract,
+			);
+			const proof = join(directory, "proof.json");
+			const job = {
+				schemaVersion: 1,
+				scope: "isolated-template-real-model",
+				templateId: "claude",
+				driver: "claude",
+				protocol: "anthropic-messages-v1",
+				imageReference: "registry.example.test/runtime@" + tuple.imageDigest,
+				imageDigest: tuple.imageDigest,
+				modelId: "fixture-model",
+				modelOptionId: "fixture:model",
+				reasoningLevel: "high",
+				configurationRevision: "fixture-revision",
+				runtimeConfigVersion: "fixture-v1",
+				operatorApprovalRef: "synthetic",
+				approvedRelayOrigin: "https://relay.example.test",
+				expectedResourceLimits: { cpu: "1", memory: "2Gi" },
+				placement: {
+					nodeSelector: {
+						type: "virtual-kubelet",
+						"kubernetes.io/arch": "amd64",
+					},
+				},
+				outputDirectory: directory,
+				grantPrivateKeyFile: join(directory, "no-grant"),
+				runtimeServiceTokenFile: join(directory, "no-token"),
+				namespace: "agent-infra",
+				sourceCommit,
+				worktree,
+				kubeconfig: join(directory, "no-cluster"),
+				relayKeyFile: join(directory, "no-relay"),
+				...(contract === "sdk" && {
+					templateId: "codex",
+					driver: "codex",
+					protocol: "openai-responses-v1",
+					transport: "paseo-sdk-pod",
+					resourceProfileRef: "codex-fixture",
+					storageSize: "1Gi",
+					storageClassName: "disk",
+					modelEgress: [{ destination: { ip: "192.0.2.1" }, port: 443 }],
+					dnsEgress: [{ ip: "192.0.2.2" }],
+					validationContext: {
+						namespace: "agent-infra",
+						sourceCommit,
+						clusterUid: "cluster",
+						namespaceUid: "namespace",
+						installationId: "installation",
+					},
+				}),
+			};
+			const env = {
+				AGENT_INFRA_PRODUCTION_PHASE: "apply",
+				AGENT_INFRA_PRODUCTION_IDENTITY: "direct-oidc",
+				AGENT_INFRA_PREFLIGHT_PROTECTION_FILE: proof,
+				AGENT_INFRA_SOURCE_WORKTREE: worktree,
+				AGENT_INFRA_RELAY_KEY_FILE: job.relayKeyFile,
+				KUBECONFIG: job.kubeconfig,
+				GITHUB_WORKSPACE: tool,
+				GITHUB_SHA: toolSource.sourceSha,
+				GITHUB_RUN_ID: "17",
+				GITHUB_RUN_ATTEMPT: "1",
+				AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE: toolSource.treeSha,
+				PROTECTED_PREFLIGHT_APP_DRIFT: "",
+			};
+			const before = Object.fromEntries(
+				Object.keys(env).map((key) => [key, process.env[key]]),
+			);
+			Object.assign(process.env, env);
+			scenario.after(() => {
+				for (const [key, value] of Object.entries(before)) {
+					if (value === undefined) delete process.env[key];
+					else process.env[key] = value;
+				}
+			});
+			const writeProof = (source = sourceCommit, tool = toolSource) =>
+				writeFileSync(
+					proof,
+					JSON.stringify({
+						schemaVersion: 2,
+						sourceCommit: source,
+						tool,
+						run: "17",
+						attempt: "1",
+						measurementKeys: [],
+					}),
+					{ mode: 0o600 },
+				);
+			writeProof();
+			const render = (requestedJob = job) =>
+				runProtectedDeployedTemplate(
+					{ job: requestedJob },
+					{
+						validate: validateTemplatePreflightJob,
+						prepare: prepareDeployedTemplatePreflightJob,
+						render: renderTemplatePreflightPod,
+						async execute(planned, _compute, app) {
+							assert.equal(planned.sourceCommit, requestedJob.sourceCommit);
+							assert.equal(planned.imageDigest, requestedJob.imageDigest);
+							assert.equal(planned.protocol, requestedJob.protocol);
+							return app.render({
+								job: planned,
+								owner: "source-fixture",
+								publicKey: "synthetic-key",
+								modelConfig: "{}",
+								serviceToken: "synthetic-token",
+							});
+						},
+					},
+				);
+			if (contract === "unsupported") {
+				await assert.rejects(render(), {
+					message: "PREFLIGHT_PROTECTED_APP_UNSUPPORTED",
+				});
+				return;
+			}
+			const output = await render();
+			const envName =
+				contract === "sdk" ? "SESSION_SCOPE" : "CONTAINER_BOUNDARY_SCOPE";
+			const scope = output.pod.spec.containers[0].env.find(
+				({ name }) => name === "AGENT_INFRA_RUNTIME_" + envName,
+			).value;
+			assert.equal(
+				scope,
+				contract === "legacy"
+					? "ack-preflight-claude-source-f"
+					: contract === "sdk"
+						? "template-validation-agent-codex-source-f:ack-preflight-codex-source-f"
+						: "template-validation-agent-claude-source-f:ack-preflight-claude-source-f",
+			);
+			for (const field of contract === "sdk"
+				? ["attestation", "resources"]
+				: [
+						"name",
+						"agent",
+						"owner",
+						"scope",
+						"other-contract",
+						"attestation",
+						"key",
+						"source",
+						"config",
+						"image",
+						"resources",
+					]) {
+				process.env.PROTECTED_PREFLIGHT_APP_DRIFT = field;
+				await assert.rejects(
+					render(),
+					{ message: "PREFLIGHT_PROTECTED_APP_DRIFT" },
+					field,
+				);
+			}
+			if (contract === "modern") {
+				process.env.PROTECTED_PREFLIGHT_APP_DRIFT = "";
+				const wrongSource = "e".repeat(40);
+				writeProof(wrongSource);
+				await assert.rejects(render({ ...job, sourceCommit: wrongSource }), {
+					message: "PREFLIGHT_PROTECTED_APP_DRIFT",
+				});
+				const wrongTree = "e".repeat(40);
+				writeProof(sourceCommit, { ...toolSource, treeSha: wrongTree });
+				process.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE = wrongTree;
+				await assert.rejects(render(), {
+					message: "PREFLIGHT_PROTECTED_TOOL_DRIFT",
+				});
+			}
+		});
+	}
+});
+
 const kubeconfig = process.env.AGENT_INFRA_PREFLIGHT_CAS_KUBECONFIG;
 const context = "kind-agent-infra-5192";
 const recoveryImage = process.env.AGENT_INFRA_PREFLIGHT_RECOVERY_IMAGE;
 const fixedRecoveryApp = process.env.AGENT_INFRA_PREFLIGHT_RECOVERY_APP;
-for (const dropProbeResponse of [false, true])
-	test(dropProbeResponse
-		? "the protected production CLI retains the original receiver when its probe response is lost"
-		: "the protected production CLI first measures and stores a strict result through the Runtime receiver", {
+for (const [failure, scenario] of [
+	[
+		undefined,
+		"first measures and stores a strict result through the Runtime receiver",
+	],
+	["probe", "retains the original receiver when its probe response is lost"],
+	["kubectl-stderr", "captures private stderr from a failed runner subprocess"],
+	["journal", "identifies model-facts readback failure after event replay"],
+	["render", "reports only the fixed code when the selected App render drifts"],
+	[
+		"retry-budget",
+		"allocates the last authorized retry through protected preparation and refuses a fourth",
+	],
+	[
+		"events",
+		"retains the original submission when Runtime event readback fails",
+	],
+	[
+		"cleanup",
+		"reports the cleanup failure that overrides a Pod readback failure",
+	],
+])
+	test(`the protected production CLI ${scenario}`, {
 		skip:
+			failure !== "render" &&
+			failure !== "retry-budget" &&
 			!fixedRecoveryApp &&
 			"requires the independently checked-out and built App source",
 		timeout: 90_000,
@@ -1714,14 +2474,24 @@ for (const dropProbeResponse of [false, true])
 			execFileSync("git", ["--no-replace-objects", "-C", source, ...args], {
 				encoding: "utf8",
 			}).trim();
-		const sourceCommit = git(fixedRecoveryApp, "rev-parse", "HEAD");
 		const tool = {
 			sourceSha: git(toolDirectory, "rev-parse", "HEAD"),
 			treeSha: git(toolDirectory, "write-tree"),
 			protocolVersion: 1,
 		};
 		const appDirectory = join(directory, "source");
-		symlinkSync(fixedRecoveryApp, appDirectory);
+		const stopsAtRender = failure === "render" || failure === "retry-budget";
+		let sourceCommit;
+		if (stopsAtRender)
+			sourceCommit = createProtectedPreflightApp(
+				appDirectory,
+				toolDirectory,
+				"modern",
+			);
+		else {
+			sourceCommit = git(fixedRecoveryApp, "rev-parse", "HEAD");
+			symlinkSync(fixedRecoveryApp, appDirectory);
+		}
 		const bin = join(directory, "bin");
 		mkdirSync(bin);
 		const kubeFixture = fileURLToPath(
@@ -1838,12 +2608,13 @@ for (const dropProbeResponse of [false, true])
 			AGENT_INFRA_SOURCE_WORKTREE: appDirectory,
 			AGENT_INFRA_RELAY_KEY_FILE: relayKeyFile,
 			AGENT_INFRA_PREFLIGHT_PROTECTION_FILE: protection,
+			PROTECTED_PREFLIGHT_APP_DRIFT: stopsAtRender ? "attestation" : "",
 			PROTECTED_PREFLIGHT_FIXTURE: JSON.stringify({
 				directory,
 				target,
 				job,
 				measured,
-				dropProbeResponse,
+				failure,
 			}),
 		};
 		const kube = (args, input) =>
@@ -1873,8 +2644,110 @@ for (const dropProbeResponse of [false, true])
 				[script, "--production-job", jobFile],
 				{ env, timeout: 65_000 },
 			);
-		if (dropProbeResponse) {
-			await assert.rejects(execute(), { code: 1 });
+		const assertDiagnostic = (code) =>
+			assert.rejects(execute(), (error) => {
+				assert.equal(error.code, 1);
+				assert.equal(error.stderr, `${code}\n`);
+				assert.doesNotMatch(
+					error.stdout,
+					/synthetic private|SYNTHETIC_PRIVATE|"status":"passed"/u,
+				);
+				return true;
+			});
+		if (failure === "retry-budget") {
+			const settled = {
+				authorityRef: "protected-sender-closed",
+				evidenceSha256: "c".repeat(64),
+			};
+			for (const [run, validationId] of [
+				["91", "initial-validation"],
+				["92", "retry-one-validation"],
+			]) {
+				const prepared = await store.prepare(measured, {
+					...origin,
+					run,
+					validationId,
+					principalRef: "production-direct-oidc",
+				});
+				assert.equal(prepared.status, "prepared");
+				await store.recordPreSubmitFailure(
+					measured,
+					prepared.attempt.reservationRef,
+					settled,
+				);
+			}
+			const before = await store.read(measured);
+			assert.equal(before.priorRetryAttempt, undefined);
+			await assertDiagnostic("PREFLIGHT_PROTECTED_APP_DRIFT");
+			const third = await store.read(measured);
+			assert.equal(third.attempt.origin.run, origin.run);
+			assert.deepEqual(third.priorAttempt, before.priorAttempt);
+			assert.deepEqual(third.priorRetryAttempt, before.attempt);
+			assert.equal(third.attempt.receiverProbe, undefined);
+			assert.equal(third.attempt.submission, undefined);
+			await store.recordPreSubmitFailure(
+				measured,
+				third.attempt.reservationRef,
+				settled,
+			);
+			const closed = await store.read(measured);
+			await assertDiagnostic("PREFLIGHT_ORIGINAL_MEASUREMENT_UNCONFIRMED");
+			assert.deepEqual(await store.read(measured), closed);
+			assert.deepEqual(JSON.parse(readFileSync(state, "utf8")).resources, {});
+			assert.equal(existsSync(join(directory, "requests.json")), false);
+			return;
+		}
+		if (failure === "render") {
+			await assertDiagnostic("PREFLIGHT_PROTECTED_APP_DRIFT");
+			const { attempt } = await store.read(measured);
+			assert.ok(attempt.reservationRef);
+			assert.equal(attempt.receiverProbe, undefined);
+			assert.equal(attempt.submission, undefined);
+			assert.deepEqual(JSON.parse(readFileSync(state, "utf8")).resources, {});
+			assert.equal(existsSync(join(directory, "requests.json")), false);
+			return;
+		}
+		if (failure === "cleanup" || failure === "kubectl-stderr") {
+			await assertDiagnostic(
+				failure === "cleanup"
+					? "ACK_TEMPLATE_PREFLIGHT_CLEANUP_ALREADY_EXISTS"
+					: "ACK_TEMPLATE_PREFLIGHT_ACK_POD_IMAGE_SOURCE_CHECK_CHILD_EXIT",
+			);
+			const { attempt } = await store.read(measured);
+			assert.ok(attempt.preSubmitFailure);
+			assert.equal(attempt.receiverProbe, undefined);
+			assert.equal(attempt.submission, undefined);
+			return;
+		}
+		if (failure === "events" || failure === "journal") {
+			await assertDiagnostic(
+				failure === "events"
+					? "ACK_TEMPLATE_PREFLIGHT_ACTUAL_RUNTIME_EVENTS_SYNTAX_ERROR"
+					: "ACK_TEMPLATE_PREFLIGHT_MODEL_FACTS_READBACK_SYNTAX_ERROR",
+			);
+			const { attempt } = await store.read(measured);
+			assert.ok(attempt.submission.accepted);
+			assert.equal(attempt.submission.evidence, undefined);
+			assert.equal(attempt.preSubmitFailure, undefined);
+			assert.equal(
+				JSON.parse(
+					kube(["get", "pod", attempt.submission.actual.podName, "-o", "json"]),
+				).metadata.uid,
+				attempt.submission.actual.podUid,
+			);
+			assert.deepEqual(
+				JSON.parse(readFileSync(join(directory, "requests.json"), "utf8")),
+				{
+					accepted: 1,
+					rejected: 1,
+				},
+			);
+			return;
+		}
+		if (failure === "probe") {
+			await assertDiagnostic(
+				"ACK_TEMPLATE_PREFLIGHT_RUNTIME_RECEIVER_PROBE_CONNECTION_ERROR",
+			);
 			const { attempt } = await store.read(measured);
 			const probe = attempt.receiverProbe;
 			assert.match(probe.actual.operationId, /^preflight-foreign-/u);
@@ -2747,8 +3620,8 @@ test("independent workflows contend on one persisted Kubernetes Secret", {
 	assert.equal(stored.data["results.gz"], archive);
 });
 
-test("a verified failure before sending allows one new attempt and preserves the original", async () => {
-	const { request } = secret();
+test("verified failures allow two retries and preserve the entire legacy and new history", async () => {
+	const { request, loseNextPatchResponse, patchCount } = secret();
 	const first = createPreflightAttemptStore(request);
 	await first.recordLegacyResolution(tuple, {
 		...cutover,
@@ -2784,14 +3657,53 @@ test("a verified failure before sending allows one new attempt and preserves the
 		second.attempt.reservationRef,
 		failure,
 	);
+	const previous = await next.read(tuple);
+	const count = patchCount();
 	assert.equal(
-		(await first.prepare(tuple, { ...origin, run: "125" })).status,
+		(
+			await first.prepare(tuple, {
+				...origin,
+				run: "125",
+				validationId: "other-authorization",
+				authorizationRevision: "changed",
+			})
+		).status,
 		"existing",
 	);
-	assert.equal(
-		(await next.read(tuple)).attempt.reservationRef,
-		second.attempt.reservationRef,
+	assert.equal(patchCount(), count);
+	const retryOrigin = { ...origin, run: "125", validationId: "validation-3" };
+	loseNextPatchResponse();
+	const race = await Promise.all([
+		first.prepare(tuple, retryOrigin),
+		next.prepare(tuple, {
+			...retryOrigin,
+			run: "126",
+			validationId: "competing-validation",
+		}),
+	]);
+	assert.deepEqual(race.map((result) => result.status).sort(), [
+		"existing",
+		"prepared",
+	]);
+	const third = await next.read(tuple);
+	assert.deepEqual(third.priorAttempt, previous.priorAttempt);
+	assert.deepEqual(third.priorRetryAttempt, previous.attempt);
+	assert.equal(race[0].attempt.reservationRef, race[1].attempt.reservationRef);
+	await next.recordPreSubmitFailure(
+		tuple,
+		third.attempt.reservationRef,
+		failure,
 	);
+	const after = await next.read(tuple);
+	assert.deepEqual(
+		await first.prepare(tuple, {
+			...origin,
+			run: "127",
+			validationId: "out-of-budget",
+		}),
+		after,
+	);
+	assert.equal(after.attempt.reservationRef, third.attempt.reservationRef);
 });
 
 test("the semantic key is canonical and distinguishes an ECI measurement from ACS", () => {
@@ -2882,7 +3794,19 @@ test("an expired verified measurement can renew even when adoption was interrupt
 		...cutover,
 		outcome: "no-prior-attempt",
 	});
+	for (const [run, validationId] of [
+		["120", "expired-initial"],
+		["121", "expired-first-retry"],
+	]) {
+		const prior = await writer.prepare(tuple, { ...origin, run, validationId });
+		assert.equal(prior.status, "prepared");
+		await writer.recordPreSubmitFailure(tuple, prior.attempt.reservationRef, {
+			authorityRef: "protected-sender-closed",
+			evidenceSha256: "c".repeat(64),
+		});
+	}
 	const { attempt } = await writer.prepare(tuple, origin);
+	const history = await writer.read(tuple);
 	const { submission } = await writer.registerSubmission(
 		tuple,
 		attempt.reservationRef,
@@ -2923,6 +3847,19 @@ test("an expired verified measurement can renew even when adoption was interrupt
 		"prepared",
 	);
 	assert.deepEqual(fixture.archive(), []);
+	const stored = JSON.parse(
+		await fixture.request(["get", "secret", preflightResultSecret]),
+	);
+	const ledger = JSON.parse(
+		gunzipSync(
+			Buffer.from(stored.data["measurement-attempts.v1.gz"], "base64"),
+		),
+	);
+	const [completed] =
+		ledger.records[measurementTupleKey(tuple)].priorCompletions;
+	assert.deepEqual(completed.priorAttempt, history.priorAttempt);
+	assert.deepEqual(completed.priorRetryAttempt, history.priorRetryAttempt);
+	assert.equal(completed.reservationRef, attempt.reservationRef);
 });
 
 test("protected archive admission reads the original record for supported batch sizes", async (t) => {

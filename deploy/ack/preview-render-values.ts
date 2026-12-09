@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, readdirSync, realpathSync } from "node:fs";
+import { existsSync, readdirSync, realpathSync } from "node:fs";
 import { join, sep } from "node:path";
 import { privateBytes } from "./private-input.ts";
 import { loadPreviewLane, type PreviewInstallationSlot } from "./preview-installation.ts";
@@ -113,7 +113,7 @@ export async function previewImagePullContext(slot: PreviewInstallationSlot, rel
 	return { selected, sourceSha, scope, lane, root, environment, prefix, registry, rows, digests, reference };
 }
 
-export async function renderPreviewValues(slot: PreviewInstallationSlot, release: Release, chart: string, options: RenderOptions = {}) {
+export async function renderPreviewValues(slot: PreviewInstallationSlot, release: Release, options: RenderOptions = {}) {
 	const { selected, sourceSha, scope, lane, root, environment, prefix, registry, rows, digests, reference } =
 		await previewImagePullContext(slot, release);
 	const secrets = join(root, ".secrets", selected);
@@ -211,8 +211,9 @@ export async function renderPreviewValues(slot: PreviewInstallationSlot, release
 			"PREVIEW_RENDER_BINDING_INVALID");
 		templates.add(binding.imageRepository + "@" + binding.imageDigest);
 	}
-	const limit = json(readFileSync(join(chart, "values.schema.json"))).properties?.imageCaches?.properties?.groups?.maxItems;
-	assert(Number.isSafeInteger(limit) && templates.size <= limit, "PREVIEW_RENDER_CACHE_LIMIT");
+	const retained = Array.isArray(lane.images?.retainedTemplateReleases) ? lane.images.retainedTemplateReleases.length : 0;
+	const limit = templateIds.length * (1 + retained);
+	if (templates.size > limit) throw new Error(`PREVIEW_RENDER_CACHE_LIMIT: ${templates.size} groups exceed the limit ${limit}`);
 	assert(!Object.hasOwn(api, "standard-template-target.json") && !Object.hasOwn(api, "standard-template-release.json"), "PREVIEW_RENDER_PUBLICATION_INVALID");
 	const operator = "operator/single-agent-template-release.json";
 	if (existsSync(join(environment, operator))) {

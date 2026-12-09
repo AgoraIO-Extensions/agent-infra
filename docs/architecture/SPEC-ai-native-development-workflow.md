@@ -269,6 +269,9 @@ GitHub 校验 expected head、required checks 和 required conversation resoluti
 
 ## 10. 安全与验证
 
+本节的发布与部署流程适用于 agent-infra 自身的生产与预览部署。
+Agents Anywhere 的 HCI 供应方部署遵循[工程 Spec §21.2.2](SPEC-agent-infra-M1-engineering-architecture.md#2122-agents-anywhere-供应方部署)。
+
 每份 Release Candidate 记录目标环境或槽位、精确的 App source SHA、镜像 digest、合入 PR 的
 head 和检查回执，以及该 App SHA 的 Daily 回执。Squash 合并通过 GitHub 的 merge commit
 关联 PR head。缺少 Daily 结果时，发布请求复用进行中的运行或触发指定 SHA 的 Daily。
@@ -287,9 +290,8 @@ AC 等待对应 run。
 - Actions 固定完整 commit SHA，Docker Action 固定 image digest；凭证只传给必要步骤。
 - Secret 不写入日志、Summary、评论或 Artifact；产品和生产凭证不进入开发自动化。例外只有
   [§10.3](#103-生产部署执行器) 的集群内部署执行器、
-  [§10.3.2](#1032-外部服务管理验收接收端恢复) 的集群内专用验收材料、
-  [§10.4](#104-标准镜像同步) 的镜像同步推送凭据，
-  以及[§10.5](#105-agents-anywhere-hci-供应方发布) 的供应方受保护执行器，边界以各节为准。
+  [§10.3.2](#1032-外部服务管理验收接收端恢复) 的集群内专用验收材料，以及
+  [§10.4](#104-标准镜像同步) 的镜像同步推送凭据。边界以各节为准。
 - 修改 workflow、凭证或 required-check 来源后，必须在默认分支生效后验证真实 GitHub 行为。
   本地 fixture 与实现 PR 的静态检查不能替代 hosted 验证。
 
@@ -363,7 +365,12 @@ Helm revision。预览验收记录槽位、本仓库分支的 source SHA 与该�
 
 维护者从受保护的 `main` 手动运行 `Deploy preview`。`deploy` 接受本仓具名分支中已合入 main 的 exact SHA，
 在 GitHub 托管 runner 上准备并验证镜像。受保护的 `preview-inputs` 身份投递私有 main 中所选槽位的配置与部署材料，
-`preview` 身份读取本次运行的配置包，用 main 上同一公有执行器完成 bootstrap、模板预检、部署和回读。
+`preview` 身份读取本次运行的配置包，用按下述规则选定的公有执行器完成 bootstrap、模板预检、部署和回读。
+`deploy` 与 `accept` 按 [§10.3](#103-生产部署执行器)「源码传输」的同一规则使用 App 源提交中的执行器：`deploy` 取本次
+所选的 exact SHA，`accept` 取槽位已部署 Helm revision 的 source SHA；源提交不含该规则的实现时沿用派单提交的执行器。
+`prepare-namespace`、`destroy` 与 `status` 使用[派单提交](#103-生产部署执行器)的执行器。派单提交只须在受保护 main 的历史中。
+输入投递记录所读私有 main 的提交，本次运行的后续步骤都使用这一提交。之后私有 main 的改动不涉及该槽位的
+对应路径时继续，涉及时拒绝，须重新派发。对应路径按 [§10.3](#103-生产部署执行器)「部署输入」的生产路径清单换成该槽位的文件与目录。
 空槽可先选择 `prepare-namespace`，填写同样的分支和 exact SHA。来源通过只读验证后，既有输入 publisher
 只投递所选槽位的 lane 和安装身份。执行器持同槽位写锁，只创建具名 namespace 或回读同一安装，
 并用真实 namespace UID 写入准备回执。此阶段不触发镜像构建、替换或销毁，不部署业务、数据库或 PVC。
@@ -472,9 +479,11 @@ Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 
 ### 10.3 生产部署执行器
 
 生产 lane（namespace/release 均为 `agent-infra`）的部署由本仓库的部署 workflow 触发，
-在 ACK 集群内的临时 self-hosted runner 上执行本仓库 main 的通用 chart 与 Helm 部署仓库 main 的环境配置。决策背景见
+在 ACK 集群内的临时 self-hosted runner 上执行本仓库受保护 main 上的通用 chart 与 Helm 部署仓库 main 上的环境配置，
+所用提交按下文「源码传输」与「部署输入」选定。决策背景见
 [ADR-0055](../adr/0055-deploy-production-from-an-in-cluster-runner.md)；部署逻辑与部署仓库的分工见
-[ADR-0061](../adr/0061-keep-deploy-logic-in-this-repository.md)。
+[ADR-0061](../adr/0061-keep-deploy-logic-in-this-repository.md)；执行器与输入提交的选择见
+[ADR-0065](../adr/0065-deploy-pins-the-app-executor-and-plan-inputs.md)。
 
 - **执行位置**：runner 由集群内的 runner controller 按需创建，运行在专用 namespace，以仓库级
   runner 注册到本仓库，只接受部署 workflow 使用的专用标签。组织当前套餐不能建立自定义 runner group，
@@ -543,9 +552,20 @@ Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 
   中断时以同一 revision 回读，续做缺失字段。目标不匹配或 TLS、原记录状态及越权拒绝核对失败时继续暂停，
   保留回滚结果和专用身份。专用身份按已部署 manifest 和已评审的通道字段核对实时对象，并通过 TLS 查询
   同一记录，验证通过才继续发布。下一次正式部署将通道写入新 revision，保留原历史记录。
-- **源码传输**：执行器启动从 GitHub 官方 codeload 下载当前受保护 main 的 exact SHA 归档，
+- **源码传输**：workflow 文件、job 门禁、Environment 与 OIDC 身份来自**派单提交**，即从受保护 `main` 派发时
+  GitHub 记录的 exact SHA。执行器启动从 GitHub 官方 codeload 下载派单提交的归档，
   使用 GitHub API 核对请求 SHA 及归档完整 tree 后执行代码，使用固定 runner 镜像内的
-  Node.js 24，避免初始化依赖 Git smart-HTTP 与 setup-node 下载。
+  Node.js 24，避免初始化依赖 Git smart-HTTP 与 setup-node 下载。派单提交只须在受保护 main 的历史中，
+  不要求仍是 main 的最新提交；派发后 main 前进不影响本次运行。
+  `deploy`、`diff`、`verify`、`accept` 随后改用要部署的 App 源提交中的执行器与 chart：带 `version` 时为该 tag 的
+  源提交，不带时为生产已部署 revision 的源提交；`deploy` 的 `resume`、管理员准备与前进发布不带 `version`，
+  同样取已部署 revision 的源提交。App 源提交必须在受保护 main 的历史中，按下述 App source 校验通过后才运行其中的执行器。
+  源提交早于本规则的实现时，即第一个源提交包含该实现的 tag 之前的版本，沿用派单提交的执行器。
+  `status`、`rollback`、具名退场、Agent 卷运维等不渲染 App 的命令始终使用派单提交的执行器。
+  Plan 与 Apply 分两次派发的具名退场与具名 Agent 卷回收，Apply 的派单提交还须等于所确认 Plan 记录的执行器提交，
+  见下文各自条目；对 main 最新提交的上述放宽不替代这一绑定。
+  App 源提交中的执行器遇到不支持的派发输入时拒绝运行。不同版本的执行器先后读写同一份集群内状态，
+  例如预检结果库、密钥基准与部署日志；改变这些格式时，须让较旧的执行器拒绝新格式。
   App source 的已验证签名提交从 GitHub API 取得原始签名 payload，重建 commit object 后必须匹配
   请求 SHA；归档索引生成的完整 Git tree 必须匹配该 commit 的 tree，再进入迁移检查与验证。
   不具备可验证签名 payload 的 source 沿用 Git fetch 和 exact HEAD 核对；任何校验失败均拒绝采用。
@@ -560,20 +580,35 @@ Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 
   由私有执行器单独核验和记录，保留适用的登录证据摘要，不计作第二个业务主体。
   公开结果记录实际通过的模板数及四模板逐项结论。主体、Owner、版本绑定或任一模板业务结果缺失时验收失败。
   跨主体隔离继续按产品 PRD 和工程 Spec 执行自动化负向验证，使用测试所需的隔离身份与授权。
-- **部署输入**：执行器只接受运行时回读到的 Helm 部署仓库 `main` 最新提交，写入前再次回读；
-  分支、旧提交或不匹配的提交一律拒绝。部署仓库变更合入 `main` 前按该仓库规则完成独立评审，
+- **部署输入**：Plan 使用运行时回读到的 Helm 部署仓库 `main` 提交；派发时指定 `helm_commit` 的使用该提交，
+  它必须在 `main` 的历史中。Plan 把所用提交记入计划，Apply 及其写入前复核都使用这一提交，不改取之后的 `main`。
+  从所用提交到当前 `main` 的改动不涉及生产路径时继续，涉及时拒绝，须重新派发生成新 Plan；Plan 核对一次，
+  Apply 在写入前再核对一次。分支和不在 `main` 历史中的提交一律拒绝。生产路径为 `agent-infra/values-prod.yaml`、
+  `agent-infra/values-generic-chart-prod.yaml`、`agent-infra/environments/prod/`、`agent-infra/.secrets/prod/`、
+  `agent-infra/releases/`，以及迁移完成前仍由部署仓库提供的 `agent-infra/values.schema.json`（渲染入口读取的 values
+  约束）、`agent-infra/deploy.sh` 与 `agent-infra/scripts/`；目录包含其下全部文件。这三项在迁移完成、部署仓库不再提供后
+  移出清单，此后 schema 只来自「源码传输」选定的本仓库 chart。预览槽位按同一规则核对，清单中带 `prod` 的四项换成
+  该槽位的 `values-<slot>.yaml`、`values-generic-chart-<slot>.yaml`、`environments/<slot>/` 与 `.secrets/<slot>/`，
+  其余各项作为共享路径不变。部署仓库变更合入 `main` 前按该仓库规则完成独立评审，
   合入即批准日常配置部署。本仓库的 `version` 只接受 `vX.Y.Z`：tag source 必须在 main，
   且成功的同 attempt `Publish images` 回执完整、可读，所有渲染镜像均已同步到内部 Registry。
   创建正式 tag 即批准日常版本发布，符合下方审批条件的变更另经审批 Environment。空版本从生产已部署 revision 的
   `deploymentRelease` 读回版本与镜像；旧 release 首次迁移须逐镜像核对现场与迁移回执一致，
   不从 `lane.json` 推断版本。较新的 failed/pending revision 须先由部署 owner 处置。
-  计划绑定生产 revision 与发布回执，Apply 重新解析且必须一致。
+  计划绑定生产 revision、发布回执与生成的镜像绑定，Apply 重新解析且必须一致。
   环境输入依次为 `values-prod.yaml`、`values-generic-chart-prod.yaml` 与渲染输出。渲染输出在迁移到本仓库之前
-  仍由部署仓库 `scripts/render-values.mjs` 生成；域名授权与公共仓库变量由环境目录提供。Operations 配置继续使用内容哈希不可变 Secret，
+  仍由部署仓库 `scripts/render-values.mjs` 生成；域名授权与公共仓库变量由环境目录提供。
+  所选 App source 在部署仓库没有 `.secrets/prod/release-config/<App source SHA>/image-bindings.json` 时，
+  `diff` 与 `deploy` 在渲染前由执行器生成该文件：底稿取已部署 revision 所采用密钥基准中该 revision App source 的同名文件，
+  `digests` 换成发布回执中四个模板、RuntimeHost 与 Worker 的 digest，其余字段不变；API 与 Worker 绑定保留底稿各行，
+  并为 digest 等于底稿当前值的每一行追加一行只换 digest 的副本，已有相同行时不重复。
+  底稿不可读或格式不符（六个 digest 或任一行 `imageDigest` 不是 `sha256:<64 位十六进制>`）、回执缺少镜像或渲染的 digest
+  不在内部 Registry 时以固定原因失败，不改用其他版本或基础目录的绑定文件。生成的文件随 Apply 进入密钥基准；部署仓库已提交的文件照常使用。
+  Operations 配置继续使用内容哈希不可变 Secret，
   全新安装先以 `bootstrap.databaseOnly=true` 创建数据库与 bootstrap Secrets，再完整 upgrade 执行
   migration Hooks。部署计划读取该环境在集群中保存的模板验证与容量结果，核对发布来源、目标环境、
   模板及保留镜像的 digest、完整容量配置和证据内容。已有生产结果须与当前 revision 的实装配置匹配方可导入。
-  Apply 在既有审批后补齐缺失或失效的测量，重新核对门禁并执行完整 diff 后才部署。
+  Apply 在既有审批后按 [§10.3.4](#1034-plan-与-apply-的分工) 补齐缺失或失效的测量并写入。
   运行期间的真实补测须按[工程 Spec 测量提交与恢复](SPEC-agent-infra-M1-engineering-architecture.md#受保护生产预检的测量提交与恢复)
   在既有受保护 `preflight-results` 提交前持久保存意图，以 CAS 约束并发并保存原结果。
   切换时按工程合同在受保护提交边界确认旧发送资格已失效，并对账可能已提交的旧测量。
@@ -582,15 +617,18 @@ Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 
 - **部署仓库目录**：本仓库在 Helm 部署仓库只使用顶层目录 `agent-infra/`；集群内 runner 与监控的部署输入分别位于
   `agent-infra/runners/` 与 `agent-infra/observability/`。`environments/` 与 `.secrets/`
   只含 `prod` 与 preview 槽位 `p1`–`p5`；测试 namespace、探针和一次性验收 lane 的输入不提交到部署仓库。
-  执行器克隆部署仓库 main 后在回执中列出不符合的条目，不改变部署结论。
-- **部署仓库内容**：部署仓库只保存环境数据（`values-*.yaml`、`environments/` 下的环境声明，以及 runner 与监控的
+  执行器取得「部署输入」固定的部署仓库提交后在回执中列出不符合的条目，不改变部署结论。
+- **部署仓库内容**：私有 helm 仓库的 `agent-infra/` 目录只保存环境数据（`values-*.yaml`、`environments/` 下的环境声明，以及 runner 与监控的
   values 和各集群声明）、`.secrets/`，以及两类环境适配代码：员工目录源 `environments/<env>/directory-source/`，以及 chart 挂载给 API 与
   Worker 的环境配置模块：`.secrets/<env>/config/{api,worker}/` 下的 `configuration.mjs` 及同目录辅助模块。部署逻辑、chart，以及 runner 与监控的安装逻辑
-  都由本仓库提供，执行器运行所在受保护 main 提交的实现。`deploy.sh` 各命令与 `scripts/*.mjs` 改写为 TypeScript；
+  都由本仓库提供，执行器运行按「源码传输」选定的本仓库提交中的实现。`deploy.sh` 各命令与 `scripts/*.mjs` 改写为 TypeScript；
   验收用的 `acceptance-display.sh` 与 `accept-viewer.sh` 可保持 shell，`verify-source.mjs` 与 `scripts/vendor/` 随自带 chart 删除。
   迁入的代码，以及本仓库 `preview-*.ts` 与 chart 中的同类字面量，不写域名、namespace、IngressClass、Registry 前缀或
   预览槽位等环境取值，改从部署仓库的环境数据读取，p1–p5 都能配置。执行器访问部署仓库所需的凭据位置、执行器身份，
-  以及用来核对部署仓库声明的生产目标，仍固定在受保护代码中。生产与各预览槽位均渲染本仓库的 chart，回滚使用 Helm 存储的 manifest。
+  以及用来核对部署仓库声明的生产目标，仍固定在受保护代码中。预览槽位的 namespace（`agent-infra-preview-<slot>`）、
+  控制 namespace（`agent-infra-preview-control`）与预览槽位使用的 IngressClass 同样固定在受保护代码中：控制 namespace
+  保存读取部署仓库的凭据（`<slot>-input-source`），在读到部署仓库数据之前就要用到；preview Environment 身份下的
+  status、access 命令按访问审查读不到部署仓库数据；核对 namespace 属于所选槽位的规则本身也只能由受保护代码给出。生产与各预览槽位均渲染本仓库的 chart，回滚使用 Helm 存储的 manifest。
   - **迁移**按命令分批进行，依次为渲染输入、只读命令、写命令、预检和验收、手工运维命令，最后删除部署仓库入口与
     自带 chart，并迁移 runner 与监控。每批先在 p1 跑通，再在生产成功运行一次，然后删除部署仓库中的旧代码。不设新旧
     双跑期，渲染以离线逐字节对比证明新旧一致。迁移完成前，尚未迁移的命令与安装步骤仍由部署仓库
@@ -602,8 +640,8 @@ Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 
     移出 Helm 历史后，删除 v0.1.7 兼容分支与单 Agent 发布绑定。删除时一并移除本节对应的规则，包括「部署输入」中的
     旧 release 首次迁移和「回执」中旧 release 迁移的无 tag 记录。
   - 迁移完成后，目录检查同时列出两类环境适配代码以外的可执行文件，仍只写入回执。
-- **密钥基准**：部署计划与审批复检以 Helm 部署仓库 main 的 `.secrets/prod/` 预渲染。
-  Apply 通过审批、镜像检查与 main 复核后，将变更同步到执行器 namespace 的专用 Secret。
+- **密钥基准**：部署计划与审批复检以「部署输入」固定的部署仓库提交中的 `.secrets/prod/` 预渲染。
+  Apply 通过审批并核对输入仍是 Plan 绑定的那一份后，将变更同步到执行器 namespace 的专用 Secret。
   逐文件核对集群回读与基准字节一致后，正式渲染读取回读副本。独立验证按 Helm revision 记录的基准摘要与目录布局读取集群副本，同时恢复该次部署来源的环境配置。专用 Secret 保存当前及可回滚 revision 的基准。
   预检证据、已采纳的模板验证与实测容量结果独立保存。同步回执只列变化的相对路径和 SHA-256，
   删除项记录原内容摘要。
@@ -623,8 +661,11 @@ Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 
   4. [§10.3.3](#1033-标准模板发布的管理员准备与前进发布) 的管理员准备或前进发布。
 - **具名旧预检接收者退场**仅覆盖 #5209 固定的两项 Pod UID。独立 `retirement-plan` 只读验证现行安装、
   目标、保留依赖和原证据，通过原生制品呈现未决状态。发布负责人取得用户对该具体制品的明确确认后，
-  单独触发 `retirement-apply` 并经过 `production-approval`。Apply 同时回读已确认制品、当前源码、
-  私有环境提交、原生产身份和权限。在原预检结果库保留未决范围及证据指针后，使用 UID 和资源版本
+  单独触发 `retirement-apply` 并经过 `production-approval`。Apply 同时回读已确认制品、派单提交、
+  私有环境提交、原生产身份和权限。Apply 的派单提交必须等于已确认 Plan 记录的执行器提交，不一致时拒绝，
+  须重新 Plan 并取得用户对新制品的确认；「源码传输」对 main 最新提交的放宽不替代这一绑定。Plan 与 Apply
+  各自运行时，派单提交只须在受保护 main 的历史中，运行期间 main 前进不使其失败。私有环境提交使用 Plan 绑定的提交，
+  之后 main 的改动按「部署输入」的生产路径规则处理。在原预检结果库保留未决范围及证据指针后，使用 UID 和资源版本
   前置条件删除具名 Pod。API 响应未知时只回读原 UID，禁止重发。保留其卷、凭据对象、
   ServiceAccount、NetworkPolicy 和已有证据。独立验收核对退场和保留情况，原操作和原读状态仍未决。
 - **具名 Agent 卷回收**复用受保护 `main` 的生产执行器和原 CLI，仅接受已获用户明确批准的
@@ -634,11 +675,15 @@ Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 
   [Agent 卷回收操作说明](AGENT-volume-reclamation-deployment.md#已获批生产批次)。
 - **并发**：同一时间只允许一次生产写入运行。部署、回滚、验收、具名退场 Apply 和
   Agent 卷回收 Apply 使用同一队列。
-- **回执**：Agent 卷回收采用上述专用回执。常规部署运行把 Helm 部署仓库提交、发布 tag（旧 release 迁移时明确无 tag）、App source SHA、Helm revision、`verify` 与 `accept` 结论，
+- **回执**：Agent 卷回收采用上述专用回执。常规部署运行把派单提交与实际运行的执行器提交、Helm 部署仓库提交、发布 tag（旧 release 迁移时明确无 tag）、App source SHA、Helm revision、`verify` 与 `accept` 结论，
   以及标准镜像改从内部 Registry 拉取后的逐镜像 Registry 核对与 ImageCache 状态写入 Summary 和 Artifact，不含 Secret、Session 标识
   或会话内容。本仓库的 Actions 日志、Summary 与 Artifact 公开可见，所以部署入口的原始输出（渲染、
-  diff、Pod 与节点地址、内部主机）只保存在集群内的日志 Secret。基准同步的公开回执另列变化文件的相对路径、
-  SHA-256 与字节回读结论。日志 Secret 位于执行器专用的日志 namespace，部署凭据保存在独立 namespace。独立 `accept` 仅在已授权验收 Agent 上创建业务 Task，
+  diff、Pod 与节点地址、内部主机）只保存在集群内的日志 Secret。步骤失败时，回执的该步骤记录、Summary 与 run
+  日志另列该步骤输出中的错误码：只取位于输出行首（可带 `Error:`、`deploy.sh:` 等错误前缀）、其后为冒号或行尾的
+  `ABC_DEF` 形大写 token，每行最多一个，不取其后文本，也不取赋值、引号或结构化字段中的值；按出现顺序最多 3 个，
+  没有时为 `none`。输出由执行器直接捕获的 `preflight-manifest` 失败时同样记为失败步骤，其原始输出仍不进入任何日志；预览
+  写入的结果行沿用同一规则。基准同步的公开回执另列变化文件的相对路径、
+  SHA-256 与字节回读结论；执行器生成镜像绑定时另记底稿 revision、其 App source 与文件 SHA-256。日志 Secret 位于执行器专用的日志 namespace，部署凭据保存在独立 namespace。独立 `accept` 仅在已授权验收 Agent 上创建业务 Task，
   `status`、`diff`、`verify` 继续只读。
 
 预热沿用 [§10.1](#101-ack-镜像缓存部署) 的规则；未启用严格缓存准入时，执行器创建缓存但不等待
@@ -728,6 +773,45 @@ Codex SDK 的绑定含实际 transport。原始配置 AST 的五字段计算不�
 两阶段的公开回执绑定实际运行、attempt、源码、计划制品及其摘要。签名、批准材料、凭据、原始渲染与实际配置
 沿原受保护渠道处理。准备、激活和业务验收分别留证，独立现场验收按 [§10.2](#102-现场-ac-签收与版本回归) 签收。
 
+#### 10.3.4 Plan 与 Apply 的分工
+
+生产 `deploy` 中只依赖 Plan 固定输入的离线检查都在 Plan 完成，问题在审批前报出；`diff` 运行同一组检查。固定输入指
+Plan 绑定的执行器提交、App 源提交、发布回执、部署仓库提交与生产 revision。之后新增的同类检查同样放在 Plan。
+决定见 [ADR-0065](../adr/0065-deploy-pins-the-app-executor-and-plan-inputs.md)。Plan 完成以下检查：
+
+1. 按 [§10.3](#103-生产部署执行器)「源码传输」选定执行器，解析版本、发布回执与生产已部署 revision；
+2. 按「部署输入」固定部署仓库提交，完成「部署仓库目录」检查；
+3. 生成环境输入与渲染输出，渲染 chart；需要补测时，这份渲染只用于预检和本节的离线检查，不是正式发布清单；
+4. 模板预检中不写集群的部分：预检 Pod 的渲染，以及它与受保护装配的比对；
+5. 镜像绑定：渲染中各模板与组件引用的镜像与发布回执一致；
+6. 本次部署所需的镜像缓存组数量不超过上限；
+7. 按 [§10.4](#104-标准镜像同步) 核对渲染引用的每个 digest 都已存在于内部 Registry；
+8. 读取集群中保存的模板验证与容量结果，核对可导入的已有结果，标出需要补测的项；
+9. 测量齐备时生成正式完整 diff；需要补测时不生成正式完整 diff，只报告预检状态、需要补测的项与镜像核对结果；
+10. 按「审批模式」判断是否需要批准。
+
+依赖集群现场状态或正式发布清单的门禁不是上述离线检查，不前移。Plan 照常执行其中能执行的部分，但它的结论不能代替
+Apply 写入前的检查：「审批模式」的批准后只读复检，「Session 算力恢复存量」在首次相关写入前按原 Plan 重查，
+生产 revision 与发布回执的写前回读，以及针对正式发布清单的门禁与依赖检查，例如
+[历史撤销回执 bundle](../../deploy/ack/PRODUCTION-DEPLOY.md#历史撤销回执-bundle) 的完整依赖复核。现场事实或正式清单
+与 Plan 不一致时，按各自规则在写入前停止。
+
+Apply 不重做第 3–7 项，按顺序执行：
+
+1. 核对执行器提交、App 源提交、发布回执、部署仓库提交、生产 revision 与部署身份仍是 Plan 绑定的那一份，部署仓库
+   `main` 之后的改动按「部署输入」处理；任一不一致时拒绝写入，须重新派发；
+2. 按「审批模式」做批准后、写入前的只读复检，并按上段重查依赖现场状态的门禁；
+3. 按「密钥基准」同步并回读集群副本；
+4. 备齐结果：取 Plan 核对通过的已有结果；Plan 标出需要补测时，用 Plan 渲染并比对过的预检 Pod，按「部署输入」引用的
+   测量合同真实补测，并重新核对测量门禁。补测意图与审计按该合同处理，本步尚不把结果采用到预检结果库
+   `production-preflight-results`；
+5. 用同一输入和测量结果生成正式发布清单，执行正式完整 diff 与上段针对正式清单的门禁和依赖检查。全部通过后，才把
+   第 4 步的已有结果与补测结果持久采用到预检结果库，再写入 Helm，执行 `verify` 并回读已部署的 Helm revision。
+   检查失败时停止，预检结果库保持原状，正式写入不开始。
+
+`deploy` 的续做、管理员准备与前进发布另有「部署后发布续做」与 [§10.3.3](#1033-标准模板发布的管理员准备与前进发布)
+的规则，与本节不同之处以它们为准。
+
 ### 10.4 标准镜像同步
 
 正式 `Publish images` 成功后，独立的镜像同步 workflow 把同 attempt 发布回执中的 `linux/amd64`
@@ -780,141 +864,3 @@ crane、gh 从官方 API 的固定 release asset 下载，并按固定 SHA-256 �
   每个 digest 都已存在于内部 Registry，缺失即失败，不回退到 GHCR。Custom Agent 镜像的 Registry
   准入不在本节范围。
 - 显式销毁预览槽位时，首次尝试在写入前记录当次安装及其保留的 Helm 成功版本实际采用的镜像。清理端核对安装时的物理仓库前缀指纹、镜像名和摘要。重试核对原目标。确认 namespace 已移除后，执行器持有槽位写锁，按该安装的仓库和 digest 回收仅带自身摘要标签的 manifest，并逐项回读。缺少已安装版本的所选槽位专仓引用时，镜像清理为空。生产、保留模板和其他槽位使用各自的仓库。分支替换只清理原槽位的数据。
-
-### 10.5 Agents Anywhere HCI 供应方发布
-
-发布 Agent 从本仓库受保护的 `main` 派发 `.github/workflows/deploy-agents-anywhere-hci.yml`。
-目标固定为 HCI shanghai3s、Kubernetes `1.16.14`、namespace `sh3-static-spaces-prod`、现有 release
-`agents-anywhere-prod`。Portal 候选登记为 project `static-spaces`、env `prod`、单一 selector
-`shanghai3s-bgp`。发布前由获准主体回读 Portal 登记和 HCI 实际 namespace、release 与集群身份。
-与固定目标不符或无法唯一匹配时拒绝。优先核实原批准的供应方执行通道能否沿 Portal 完成发布并复用
-原受保护渲染。若 Portal 方案无法保留原生配置和保护边界，由供应方发布负责人核实现有受控通道，
-在启用其他通道前更新并独立评审本节及其任务恢复合同。供应方接入范围见
-[工程 Spec §21.2.2](SPEC-agent-infra-M1-engineering-architecture.md#2122-agents-anywhere-供应方部署)。
-
-#### 执行身份与材料
-
-- workflow 只接受 `workflow_dispatch`、本仓库 `refs/heads/main`，运行对应 GitHub commit/tree 的执行器。
-  调用方只选 `status`、`prepare`、`plan`、`apply` 或 `verify`，并按命令提供已评审候选引用及摘要。
-  候选来自已独立评审并合入私有配置仓 `main` 的 exact commit，执行器只读取数据。
-  执行器、私有配置或发布记录来源无法核实即拒绝。入口无 URL、selector、`release_override` 或 values 输入。
-- 受保护 job 使用仅允许 `main` 的 GitHub Environment `agents-anywhere-hci-production`，写入沿用供应方
-  原有发布审批。job 在公司受控网络的单次 self-hosted runner 上运行，固定标签为 `agents-anywhere-hci-publish`。
-  优先复用原批准的执行基础设施。装配时回读 runner 调度范围和 Environment 规则。仓库级 runner 可能被
-  其他 job 调度，标签和 job 分支判断不构成隔离。若不能在调度端隔离不受信任的 job，须验证这些 job
-  到敏感内网服务的访问受隔离，受保护端点独立鉴权。复用已有受保护材料入口，将取材授权绑定到
-  本仓库、上述 workflow、受保护 main、Environment 和已批准的具体操作。若原入口基于 GitHub OIDC，
-  取材端核对 issuer、专用 audience、仓库身份、`ref`、`workflow_ref`、事件、Environment 和有效期。
-  普通 PR、fork、其他 workflow 和 Environment 均不得取得材料。材料仅在批准的执行过程中，经受保护入口
-  按具名文件只读交付或在进程内读取。runner 基础镜像与注册环境不携带这些材料。
-- Portal 调用优先复用原获准的服务机器人。执行器从受保护入口读取该身份的认证材料，仅在进程内用于经 TLS
-  验证的固定 Portal origin，请求不跟随跳转。用 `userinfo` 回读实际主体与 project/env 权限，对照私有配置
-  中登记的稳定主体及 ID。启用前由 Portal 与 Demeter 负责人分别确认下列实际获准范围：
-  - 任务使用 project 写角色。创建和 dryrun 核对实际 env ID 的 `dryrun`，commit 核对 `commit`。
-    以该 env 的普通 project developer 授权为基准，任务权限没有单 release 粒度。
-  - 配置登记与 cluster custom values 使用各自的 project 角色和 env 检查。发布负责人核对部署主体的实际配置
-    权限，并沿既有获准配置通道管理登记。发布入口只回读配置，不调用配置写端点。
-  - Portal 服务端以调用者身份建立 Demeter session。部分操作仅经 Portal project 写检查即委派下游。
-    核对 Demeter 对实际主体的 AppSuite、cluster、release 和操作授权。执行器的固定目标检查约束本入口。
-    若授权方要求凭据本身具备单 release 隔离，须先取得服务端限权证据。
-- `prepare` 由同一 workflow 通过获准的供应方材料执行器供应两件具名对象。优先复用既有受保护写入入口。
-  材料执行器以获准的机器身份使用 HCI Kubernetes API，校验 cluster 身份、namespace UID 和待发布候选，
-  只接受固定 Secret/PVC 的具体操作，回读保存 UID、resourceVersion、材料版本引用与存储规格。
-  它从获准的只读具名文件取得原三份材料，在进程内通过 TLS 创建 Secret，并按已评审容量、StorageClass、
-  access mode 和 volume mode 创建 PVC。已存在对象须核对原批准输入及实际规格，重试只续做缺失对象，
-  不覆盖不符对象或删除卷。延迟绑定的卷须通过兼容性检查并在发布后回读 `Bound`。
-  `plan` 在创建 Portal task 前确认材料执行器的回读仍匹配。权限核对与创建/校验都需要通过正式入口。
-- 私有配置只保存环境配置与受保护材料引用。Portal 机器人、HCI 材料写入身份、员工 grant、Worker 服务认证
-  各按用途加载。个人 kubeconfig 或 Dex 会话不得交付 CI。认证明文、员工 grant、私有配置原文及现场请求响应
-  不得进入 dispatch、环境变量、命令行、日志、Summary 或 Artifact，也不得经 Portal values 传递。
-  `status` 和 `verify` 只读，业务执行另行验收。
-
-#### Portal 接口与状态
-
-接口合同以 [#5110 的 Portal 源码引用](https://github.com/AgoraIO-Extensions/agent-infra/issues/5110) 中
-`cicd-engine` commit `b0941bb128ede2b97cb70f13a8faf3f203196ce0` 的 router、handler、response 和任务 DTO 为准。
-现场启用须用获准身份只读核实当前运行端点、响应结构、主体和登记。源代码版本不能证明线上已运行该版本。
-
-| 操作 | 方法和路径 | 输入与校验 |
-| --- | --- | --- |
-| 身份 | `GET /api/rest/oauth/userinfo` | 核对返回主体、project/env 授权 |
-| 集群和 release | `GET /api/rest/projects/{project}/envs/{env}/clusters`、`GET /api/rest/projects/{project}/envs/{env}/releases/{release}` | 核对集群映射、release ID、Chart 和 release 配置。追加 `/setting/clusters/custom_values` 回读目标 cluster 的配置 |
-| 创建 | `POST /task` | 固定 `env`、`release`、单元素 `selector`，加已持久化的 `task_id`，`skip_dry_run: false`。默认制品锁定时附空 `release_override: {}` |
-| 预检 | `POST /dryrun` | 同一 `task_id`，随后查询至 `dryrun-successful` |
-| 提交 | `POST /commit` | 同一 `task_id` 与 `skip_dry_run: false`，已经成功预检且候选未漂移 |
-| 查询 | `GET /task/{task_id}`、`GET /task` | 详情用于原任务恢复，列表用于核对供应方占用 |
-| 工作负载概况 | `GET /workload-overview?env=prod` | 只作辅助，验收回读现场 release 和具名资源 |
-
-表中短路径都位于 `/api/rest/projects/{project}/pipeline/deployment/hci`。Portal 可能用 HTTP 200 返回错误，
-客户端须校验 JSON `code: 200`、所需的 `data` 结构和任务绑定，拒绝登录页、错误 envelope 和未知任务状态。
-任务详情包含 `project_id`、`env_id`、`release_id`、`creator`、`modifier`、`operator`、`clusters`、
-`latest_commit_configuration`、`task_info.release`、`deployment_dryrun_params`、`dryrun_status`、
-`deployment_status` 和 `status`。同 ID 的创建可合并、修改既有任务，任务详情也必须由客户端重新核对归属。
-
-#### Portal 候选登记
-
-创建使用 Portal 当前登记的 release。Portal 从 Chart 同一 repo、同一 commit 取 `values_files`，
-并叠加 release、目标 cluster 的 custom values 和登记的制品。发布负责人在同一排他窗口内通过原获准
-配置通道准备登记。执行器在创建前回读，核对 release ID、Chart repo/path/branch/exact commit、values
-文件及有效配置与经评审候选一致，且实际 Chart 加载和秘密保护通过
-[工程 Spec §21.2.2](SPEC-agent-infra-M1-engineering-architecture.md#2122-agents-anywhere-供应方部署)。
-私有候选 commit 只用于核对。登记使用 `latest`、来源或配置不匹配、无法证明有效配置已采用时拒绝创建。
-创建沿用回读的登记，省略 `app_version`。登记同时启用「始终用默认制品」和「禁止修改默认制品」时，
-固定源码会访问 `release_override.service_artifacts`，执行器按该分支生成空对象 `release_override: {}`。
-其他情况省略该字段。任何调用方均不能提供覆盖内容。
-
-#### 计划、提交与恢复
-
-1. `prepare`、`plan`、`apply` 共用 `agents-anywhere-hci-publish` Actions concurrency，运行中不取消。
-   供应方发布负责人还须从原 Portal、原流水线与直接运维通道核对排队、运行、未决任务，取得涵盖这些写入者的
-   排他窗口。Portal 任务列表须读完所有匹配页，并核对未决任务。执行器回读窗口归属并记录候选，
-   窗口持续到现场确认完成或未知写入已对账。Actions 只串行本仓入口。无法验证外部占用、排他窗口
-   或未决任务时停止写入。
-2. 按[本章 Release Candidate 合同](#10-安全与验证)和 [Daily Gate](#722-daily-gate-与回归样本)，
-   把 Adapter 作为本次发布的 App，绑定其 exact source SHA、镜像 digest 和发布回执、合入 PR 的 head
-   和检查回执，以及同一 App SHA 的成功 Daily 回执。复用现行同源验证，缺回执时等待该 SHA 验证通过。
-   计划同时绑定执行器 SHA、已评审的私有配置 commit、Chart Git repo/branch/path/commit、Chart 版本、
-   OCI manifest 与发布包摘要、Portal 主体和完整目标、现行 Helm revision、具名材料版本与对象身份、
-   允许的差异和候选摘要。首次候选须采用[工程 Spec §21.2.2](SPEC-agent-infra-M1-engineering-architecture.md#2122-agents-anywhere-供应方部署)
-   所列版本的真实发布回执。回执与执行器或私有候选的绑定缺失时，不进入 task 创建。
-   首次核对时的现场基线为 Chart 0.2.5 / revision 23，每次计划以实时回读为准。先持久保存计划、
-   排他窗口和分配的 task ID。在窗口内首次 POST 前查原 ID，只有按现场确认的查询合同取得明确不存在的
-   结果才可创建。ID 已存在或无法确认时按当前候选持久记录对账，不覆盖旧任务。
-   计划、阶段、每次写入意图与结果存入受保护执行端的持久记录，以版本条件更新。恢复按候选查询同一记录，
-   不依赖 runner 磁盘、GitHub Artifact 或仅有的 Portal ID。摘要使用固定字段的规范编码。敏感字段以内部
-   版本引用绑定。记录任务的创建者、目标和有效候选摘要，状态推进与配置漂移分别校验。
-3. 创建后回读 `created` 状态下的任务绑定与有效配置，再发送 dryrun。预检会产生状态 `dryrun-running`
-   和供应方预检记录。Portal 的 commit 遇到 `dryrun-successful` 会复用已有预检。客户端必须先读到该状态，
-   核实预检结果及差异符合计划，再提交。按[工程 Spec §21.2.2](SPEC-agent-infra-M1-engineering-architecture.md#2122-agents-anywhere-供应方部署)
-   从原 task 快照及已批准的 Chart 来源核验各阶段元数据，并持久绑定预检结果、现场原生对象的身份与版本、
-   完整 Pod 模板和拟写入结果。apply 在同一排他窗口重验身份、目标、Portal 登记、私有候选、原生配置、
-   Helm revision、Chart/镜像、同源发布回执、材料及任务和预检结果。发送 commit 前重读现场原生对象，
-   复核拟写入结果保持当前 Pod 模板。任务变为 `modified`、作者/配置/目标变动、候选或现场对象漂移、
-   预检失败，或无法取得相同证据时拒绝提交。
-4. 提交前持久记录对原 task 的提交意图。响应断开、超时、runner 重启或结果不明时，查询原 task 和现场
-   release。执行器不得新建 task 或再次发送 commit。创建和 dryrun 的未决结果也先沿原 task 对账，
-   禁止用同 ID 的创建覆盖现有任务。只有权威记录能证明上一操作未发生且链接仍有效，才由供应方负责人
-   核实及解除未知状态。有效任务继续走原记录。失败候选须结束原窗口后重新评审。
-5. `committing` 与 `committed-successful` 均未完成部署，后者表示提交到 Demeter 成功。
-   `deployed-successful` 后仍须现场回读。`canceled`、`dryrun-failed`、`committed-failed`、
-   `deployed-failed` 保留真实失败阶段。未知或有部分变更时保持排他窗口，只允许查询和经批准的供应方
-   恢复路径。首次实现不开放 rollback 或任意 Helm 写入命令。
-
-#### 上线装配与证据
-
-| 责任方 | 写入前需要补齐的现场输入 |
-| --- | --- |
-| 供应方发布负责人、Portal Project Admin | 确认目标及候选登记、实际 task 与配置授权和其他发布通道的占用控制。经核实缺失才补最小登记或角色。 |
-| 仓库管理员、执行设施负责人 | 配置 Environment、runner 和受保护持久记录，核实取材门禁、调度边界与敏感内网访问隔离。 |
-| 供应方材料与基础设施负责人 | 验证 Demeter 的实际授权、Chart 完整加载清单及秘密保护。提供受保护材料入口、原材料引用及具名回执。实际缺少授权时，由 HCI/Demeter 管理员补齐相应权限。 |
-
-这些是启用条件。源码合同已确认接口形状。实际 Portal 登记、主体、执行位置与取材授权、其他通道的排他窗口、
-Portal 渲染沿用原秘密供应方式的证明和材料回读仍待装配。缺任一前置时，在创建 Portal task 前拒绝，
-允许独立完成离线验证。
-合同先独立评审并合入，再实现和评审涉及身份、执行位置与秘密供应的代码。
-
-离线与 CI 覆盖来源/主体/目标拒绝、材料缺失、Chart 与镜像漂移、任务改写、供应方并发和未知提交恢复。
-正式发布由 releaser 回读 release/revision、Chart/配置/镜像来源、原生 API 与 Adapter Ready、操作 PVC、
-以及 Worker 服务身份取得的 manifest/discovery。公开回执只保留脱敏候选、对象名、状态、摘要与运行引用。
-离线测试、现场发布和业务验收分别按证据记录，发布后交 [#4440](https://github.com/AgoraIO-Extensions/agent-infra/issues/4440)
-和 [#4442](https://github.com/AgoraIO-Extensions/agent-infra/issues/4442) 验收各自原场景。

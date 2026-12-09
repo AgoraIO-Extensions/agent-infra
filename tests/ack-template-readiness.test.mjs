@@ -38,6 +38,79 @@ const script = new URL(
 	import.meta.url,
 ).pathname;
 
+test("the production template preflight reports job input syntax failures safely", async (t) => {
+	const dir = await mkdtemp(join(tmpdir(), "template-preflight-diagnostics-"));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const job = join(dir, "job.json");
+	await writeFile(job, "synthetic private job payload", { mode: 0o600 });
+	const result = spawnSync(
+		process.execPath,
+		[script, "--production-job", job],
+		{
+			encoding: "utf8",
+			timeout: 10_000,
+		},
+	);
+	assert.equal(result.status, 1);
+	assert.equal(result.stdout, "");
+	assert.equal(
+		result.stderr,
+		"ACK_TEMPLATE_PREFLIGHT_JOB_INPUT_SYNTAX_ERROR\n",
+	);
+});
+
+test("the production template preflight preserves fixed codes and falls back for unknown errors", () => {
+	const cases = [
+		[["--production-job"], "JOB_REQUIRED"],
+		[["--production-job", "relative-fixture.json"], "JOB_PATH_INVALID"],
+		[
+			["--production-job", join(tmpdir(), "A".repeat(4096))],
+			"ACK_TEMPLATE_PREFLIGHT_FAILED",
+		],
+		[[join(tmpdir(), "A".repeat(4096))], "ACK_TEMPLATE_PREFLIGHT_FAILED"],
+	];
+	for (const [args, code] of cases) {
+		const result = spawnSync(process.execPath, [script, ...args], {
+			encoding: "utf8",
+			timeout: 10_000,
+		});
+		assert.equal(result.status, 1);
+		assert.equal(result.stdout, "");
+		assert.equal(result.stderr, `${code}\n`);
+	}
+});
+
+test("the production preflight falls back for an unknown uppercase error message", async (t) => {
+	const dir = await mkdtemp(join(tmpdir(), "template-preflight-diagnostics-"));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const fixture = join(dir, "synthetic-error.mjs");
+	const job = join(dir, "job.json");
+	await writeFile(
+		fixture,
+		`
+		import fs from "node:fs/promises";
+		import { syncBuiltinESMExports } from "node:module";
+		const lstat = fs.lstat;
+		fs.lstat = (path, ...options) => {
+			if (path === ${JSON.stringify(job)}) throw new Error("PREFLIGHT_SYNTHETIC_PRIVATE_MARKER");
+			return lstat(path, ...options);
+		};
+		syncBuiltinESMExports();
+	`,
+	);
+	const result = spawnSync(
+		process.execPath,
+		["--import", fixture, script, "--production-job", job],
+		{
+			encoding: "utf8",
+			timeout: 10_000,
+		},
+	);
+	assert.equal(result.status, 1);
+	assert.equal(result.stdout, "");
+	assert.equal(result.stderr, "ACK_TEMPLATE_PREFLIGHT_FAILED\n");
+});
+
 test("template model config binds the relay credential into the V4 option", async () => {
 	const source = await readFile(script, "utf8");
 	assert.match(
@@ -846,6 +919,8 @@ childProcess.execFileSync = (command, args, options) => {
   }
   if (script.includes('createHash')) return job.runtimeModuleSha256;
   const proofArgs = args.slice(scriptIndex + 2);
+  if (proofArgs.at(-1) === 'model-facts' && process.env.ACK_SDK_FIXTURE_OUTCOME === 'journal-readback')
+    return 'synthetic malformed model facts';
   fs.appendFileSync(path.join(directory, 'proof-roots.jsonl'), JSON.stringify(proofArgs[0]) + '\\n');
   proofArgs[0] = path.join(directory, proofArgs[0].replace('/var/lib/agent-runtime/', ''));
   return originalExec(process.execPath, ['-e', script, ...proofArgs], options);
@@ -939,7 +1014,7 @@ globalThis.fetch = async (url, options) => {
         {...base,adapterEventKey:'error',cursor:'c2',type:'error',payload:{code:'RUNTIME_EXECUTION_FAILED',message:'Runtime execution failed',retryable:false}},
         {...base,adapterEventKey:'end',cursor:'c3',type:'completed',payload:{status:'failed'}}]});
     }
-    if (!['completed', 'transient-health', 'transient-clock-budget'].includes(process.env.ACK_SDK_FIXTURE_OUTCOME)) {
+    if (!['completed', 'transient-health', 'transient-clock-budget', 'journal-readback'].includes(process.env.ACK_SDK_FIXTURE_OUTCOME)) {
       const payload = { kind: 'model', phase: 'unknown', operationRef: 'model-1', attemptRef: 'attempt-1',
         failureCode: 'response_incomplete', durationMs: 37,
         model: { configVersion: job.runtimeConfigVersion, modelOptionId: job.modelOptionId, modelId: job.modelId, reasoningLevel: job.reasoningLevel } };
@@ -1188,7 +1263,7 @@ globalThis.fetch = async (url, options) => {
 		await assert.rejects(stat(join(foreignOutput, "terminal-failure.json")), {
 			code: "ENOENT",
 		});
-		for (const outcome of ["unknown", "failed"]) {
+		for (const outcome of ["unknown", "failed", "journal-readback"]) {
 			const input = await save(
 				outcome + "-job.json",
 				JSON.stringify({
@@ -1198,6 +1273,12 @@ globalThis.fetch = async (url, options) => {
 			);
 			const rejected = run(input, outcome);
 			assert.equal(rejected.status, 1, rejected.stderr);
+			if (outcome === "journal-readback") {
+				const diagnostic = JSON.parse(rejected.stderr);
+				assert.equal(diagnostic.errorName, "SyntaxError");
+				assert.equal(diagnostic.stage, "actual-runtime-events");
+				continue;
+			}
 			const expected =
 				outcome === "failed"
 					? { completedStatus: "failed" }

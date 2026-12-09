@@ -6,6 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { errorCodes, targetStatus } from "../deploy/release/queue-status.mjs";
+import { evaluate } from "../scripts/dev-agents/patrol.mjs";
 
 const now = new Date("2026-12-02T06:00:00Z");
 const run = (
@@ -70,6 +71,56 @@ const noReceipts = { read: () => undefined };
 const kinds = (result) =>
 	result.findings.map((item) => `${item.kind}:${item.owner}`);
 
+test("production sees an active volume Apply without changing deployment history", () => {
+	const sourceSha = "a".repeat(40);
+	const reads = [];
+	const result = targetStatus("production", {
+		api: fakeApi({
+			production: [
+				run(
+					14,
+					"workflow_dispatch | deploy-production | agent-volume-status",
+					"in_progress",
+					null,
+				),
+				run(
+					13,
+					"workflow_dispatch | deploy-production | agent-volume-apply",
+					"queued",
+					null,
+				),
+				run(
+					12,
+					"workflow_dispatch | deploy-production | agent-volume-apply",
+					"completed",
+					"failure",
+				),
+				run(
+					11,
+					"workflow_dispatch | deploy-production | deploy",
+					"completed",
+					"success",
+				),
+			],
+		}),
+		receipts: {
+			read: (id) => {
+				reads.push(id);
+				return JSON.stringify({ passed: true, sourceSha, version: "v0.1.23" });
+			},
+		},
+		now,
+	});
+	assert.equal(result.status, "queued");
+	assert.deepEqual(
+		result.active.map(({ run }) => run),
+		[13],
+	);
+	assert.deepEqual(result.lastWrite, { run: 11, conclusion: "success" });
+	assert.equal(result.deployed.sourceSha, sourceSha);
+	assert.deepEqual(reads, [11]);
+});
+
 test("error codes skip echoed scripts and env listings", () => {
 	const log = [
 		'2026-12-02T05:00:00.1Z \u001b[36;1mthrow new Error("EXECUTOR_SOURCE_COMMIT_MISMATCH")\u001b[0m',
@@ -109,9 +160,116 @@ test("a failed write names its job, step and error code for the releaser", () =>
 	});
 	assert.equal(result.status, "chain-failed");
 	assert.deepEqual(kinds(result), ["chain-failed:releaser"]);
+	// The registration it asks for names the Issue the releaser was sent for.
+	assert.match(
+		result.findings[0].next,
+		/`state\.mjs blocker open deploy-p1 --agent releaser --issue <派单 Issue>`/,
+	);
 	assert.match(
 		result.findings[0].detail,
-		/write \/ apply \/ Apply p1 command」，错误码 PREVIEW_CHILD_TIMEOUT/,
+		/write \/ apply \/ Apply p1 command」，错误码 PREVIEW_CHILD_TIMEOUT。$/,
+	);
+	assert.equal(result.failure.stepCodes, null);
+});
+
+test("#5178 queue-status and the patrol list the error codes a failed step logged", () => {
+	const production = (log) =>
+		targetStatus("production", {
+			api: fakeApi({
+				production: [
+					run(
+						11,
+						"deploy-production | v0.4.2 | deploy",
+						"completed",
+						"failure",
+					),
+				],
+				jobs: [
+					{
+						id: 3,
+						name: "Apply",
+						conclusion: "failure",
+						steps: [{ name: "Apply", conclusion: "failure" }],
+					},
+				],
+			}),
+			logs: () => log,
+			receipts: noReceipts,
+			now,
+		});
+	const failed =
+		"2026-12-08T05:00:03.3Z DEPLOY_STEP_FAILED: gate failed; see the command output Secret";
+	const listed = production(
+		[
+			"2026-12-08T05:00:03.2Z gate: exit 1 after 3s; error codes: CACHE_GROUP_LIMIT_EXCEEDED, P1_RETAINED_BINDING_UNEXPECTED",
+			failed,
+		].join("\n"),
+	);
+	assert.deepEqual(listed.failure.codes, ["DEPLOY_STEP_FAILED"]);
+	assert.deepEqual(listed.failure.stepCodes, [
+		"CACHE_GROUP_LIMIT_EXCEEDED",
+		"P1_RETAINED_BINDING_UNEXPECTED",
+	]);
+	assert.match(
+		listed.findings[0].detail,
+		/错误码 DEPLOY_STEP_FAILED，步骤错误码 CACHE_GROUP_LIMIT_EXCEEDED、P1_RETAINED_BINDING_UNEXPECTED。/,
+	);
+	// The patrol copies this detail into its deploy finding.
+	const patrol = evaluate(
+		{
+			github: {},
+			disk: { freeBytes: 100 * 1024 ** 3 },
+			pulls: [],
+			blockers: [],
+			deployTargets: ["production"],
+			deployStatus: (target) => {
+				assert.equal(target, "production");
+				return listed;
+			},
+		},
+		now,
+	);
+	assert.deepEqual(patrol.errors, []);
+	const finding = patrol.findings.find(
+		(item) => item.key === "deploy-production",
+	);
+	assert.equal(finding.state, "chain-failed:11");
+	assert.match(
+		finding.text,
+		/错误码 DEPLOY_STEP_FAILED，步骤错误码 CACHE_GROUP_LIMIT_EXCEEDED、P1_RETAINED_BINDING_UNEXPECTED/,
+	);
+	const none = production(
+		`2026-12-08T05:00:03.2Z gate: exit 1 after 3s; error codes: none\n${failed}`,
+	);
+	assert.deepEqual(none.failure.stepCodes, []);
+	assert.match(
+		none.findings[0].detail,
+		/错误码 DEPLOY_STEP_FAILED，步骤错误码 none。/,
+	);
+	const preview = targetStatus("p1", {
+		api: fakeApi({
+			preview: [run(9, "deploy-preview | p1 | deploy", "completed", "failure")],
+			jobs: [
+				{
+					id: 2,
+					name: "write / apply",
+					conclusion: "failure",
+					steps: [{ name: "Apply p1 command", conclusion: "failure" }],
+				},
+			],
+		}),
+		logs: () =>
+			[
+				'2026-12-08T05:00:03.1Z {"slot":"p1","command":"deploy","passed":false,"errorCodes":["TEMPLATE_PREFLIGHT_MODEL_TIMEOUT"]}',
+				"2026-12-08T05:00:03.2Z error codes: TEMPLATE_PREFLIGHT_MODEL_TIMEOUT",
+				"2026-12-08T05:00:03.3Z PREVIEW_PREFLIGHT_MEASUREMENT_FAILED",
+			].join("\n"),
+		receipts: noReceipts,
+		now,
+	});
+	assert.match(
+		preview.findings[0].detail,
+		/Apply p1 command」，错误码 PREVIEW_PREFLIGHT_MEASUREMENT_FAILED，步骤错误码 TEMPLATE_PREFLIGHT_MODEL_TIMEOUT。$/,
 	);
 });
 
@@ -366,6 +524,13 @@ test("production finds failed writes and the successful deploy receipt after rea
 	assert.equal(result.status, "chain-failed");
 	assert.deepEqual(result.lastWrite, { run: 11, conclusion: "failure" });
 	assert.deepEqual(result.failure.codes, ["DEPLOY_STEP_FAILED"]);
+	// A run attempted again names its attempt, so the patrol tells it apart
+	// from the earlier one (#5316).
+	assert.equal(result.failure.attempt, 2);
+	assert.match(
+		result.findings.find((item) => item.kind === "chain-failed").detail,
+		/^最近一次写入 11（第 2 次运行） 失败在「Apply \/ 未知步骤」/,
+	);
 	assert.deepEqual(result.deployed, {
 		run: 10,
 		version: "v0.4.1",

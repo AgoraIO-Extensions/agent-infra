@@ -26,7 +26,7 @@
 
 **现场 AC** 是只能在已部署环境、真实账号或外部系统上取证的 `AC-N`。它不是 Issue 的关闭条件，Issue 关闭后再由 Field Acceptance 验证，见 [ADR-0063](docs/adr/0063-field-acceptance-does-not-block-closing.md)。
 
-**部署仓库** 是保存各部署环境的环境数据、密钥和**环境适配代码**的私有 Git 仓库。部署逻辑与 chart 归本仓库，见 [ADR-0061](docs/adr/0061-keep-deploy-logic-in-this-repository.md)。
+**部署仓库** 是私有 helm Git 仓库。其 `agent-infra/` 目录保存本平台部署的环境数据、密钥和**环境适配代码**，本平台部署逻辑与 chart 的分工见 [ADR-0061](docs/adr/0061-keep-deploy-logic-in-this-repository.md)。
 
 **环境适配代码** 是对接某个部署环境专有外部系统或账号的少量代码，例如员工目录源，以及 API 与 Worker 的环境配置模块。它随环境数据保存在**部署仓库**。
 
@@ -37,6 +37,8 @@
 **负责会话** 是按认领规则当前负责某个 Issue 的**主会话**。一个 Issue 同一时间只有一个负责会话。
 
 **接替会话** 是原**负责会话**已归档或找不到后开出的**主会话**，沿用原会话的 goal 接手它负责的未关闭 Issue。
+
+**租约** 是**负责会话**仍在推进的凭据：主会话的每个 hook 事件都续约，2 小时没有续约即为 idle，其他主会话可以接手它的 Issue。排进队列的消息不续约。
 
 **Daily 验收会话** 是由人发起、专门执行 Field Acceptance 的**主会话**。它每天先把最近一次通过 Daily Gate 的提交发到生产，再集中验证已关闭 Issue 上尚未验证的**现场 AC**。
 

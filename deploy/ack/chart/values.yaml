@@ -357,6 +357,7 @@ imageCaches:
   retainedGroups: []
   # image sets cached together. ECI only uses a cache that holds every image of the Pod, and a
   # Session Pod with a Skill bound runs its template image plus the Worker's skill init image.
+  # The renderer bounds the count by the lane's retained template releases (engineering Spec §10.1).
   groups: []
 
 # Dedicated creator terminal on the private Worker listener. The RWX class

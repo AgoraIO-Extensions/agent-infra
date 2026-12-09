@@ -22,7 +22,7 @@
 `/deliver daily`：每小时被叫醒一次，每次都按当前状态判断。发版可以重复派单，由发布 Agent 按 release skill 续做。
 
 1. **读状态**：
-   - 生产是否忙：按[验收轮第 1 步](#验收轮)的命令核对，任一生产写入（deploy、rollback、accept、retirement-apply）进行中或排队即为忙。
+   - 生产是否忙：按[验收轮第 1 步](#验收轮)的命令核对，任一生产写入（deploy、rollback、accept、retirement-apply、agent-volume-apply）进行中或排队即为忙。
    - 部署链：`node deploy/release/queue-status.mjs --target production` 的状态是否为 `chain-failed`。
    - 生产版本：逐页读取全部生产运行（不带 `status` 筛选，带筛选的查询最多返回 1000 条），取最近一次成功的 `deploy` 或 `rollback`：
      `gh api --paginate 'repos/{owner}/{repo}/actions/workflows/deploy-production.yml/runs?per_page=100' --jq '.workflow_runs[] | select(.conclusion == "success" and (.display_title | test("\\| (deploy|rollback)$"))) | {id, run_attempt, display_title}'`
@@ -47,7 +47,7 @@
 ## 验收轮
 
 1. **冒烟**：对 `queued`、`in_progress`、`waiting`、`pending`、`requested` 逐个运行
-   `gh run list --workflow deploy-production.yml --status <状态> --json displayTitle -q '[.[] | select(.displayTitle | test("\\| (deploy|rollback|accept|retirement-apply)$"))] | length'`。
+   `gh run list --workflow deploy-production.yml --status <状态> --json displayTitle -q '[.[] | select(.displayTitle | test("\\| (deploy|rollback|accept|retirement-apply|agent-volume-apply)$"))] | length'`。
    全部为 0 时，派 verifier 执行一次生产 `accept` 冒烟（派单写明「生产 accept 冒烟」）；否则本轮跳过冒烟，避免替换排队中的写入，
    并在汇总里写明。
 2. **待验 AC**：读取全部分页结果
@@ -70,6 +70,10 @@
    本轮通过、失败（附新 Issue）、未部署和未就绪的数量，
    以及每个需要用户参与的步骤：做什么、在哪做、截止时间。这些步骤不登记为卡点。另列出尚未答复的人工事项
    （`state.mjs blocker list` 中未解决的 `human-*`）：请求、推荐答案、已等多久与 key，写法按
-   [ADR-0064](../../../docs/adr/0064-human-asks-are-written-for-the-user.md)。
+   [ADR-0064](../../../docs/adr/0064-human-asks-are-written-for-the-user.md)，并写明答复方式：用户在任意会话说出答复，
+   由该会话执行 `node scripts/dev-agents/state.mjs answer <key> "<答复原文>" --from user`。
+   再列出工作目录已不存在的负责会话：读状态目录下的 `patrol/last.json`（最近一次巡检结果），对 `findings` 中 key 以 `workdir-`
+   开头的每条写明会话（`sessions`）、目录（`state`）和它负责的 Issue（`text` 中「本会话负责」之后列出的 Issue）；没有这类发现时不列。
+   这些条目也不登记为卡点。
 
 完成条件：每条待验 AC 都有通过、失败转出、未部署、未就绪或等用户之一的结果，用户已收到本轮汇总。

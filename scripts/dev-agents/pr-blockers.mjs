@@ -21,7 +21,7 @@ const QUEUE_ALERT_MINUTES = 15;
 
 const QUERY = `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){
 branchProtectionRules(first:20){nodes{pattern requiresApprovingReviews requiredApprovingReviewCount requiresConversationResolution requiresStrictStatusChecks requiredStatusCheckContexts}}
-pullRequest(number:$number){number state isDraft mergeable mergeStateStatus reviewDecision headRefOid headRefName baseRefName
+pullRequest(number:$number){number state isDraft mergeable mergeStateStatus reviewDecision headRefOid headRefName baseRefName body
 autoMergeRequest{enabledAt mergeMethod}
 commits(last:1){nodes{commit{oid statusCheckRollup{state contexts(first:100){nodes{__typename
 ... on CheckRun{name status conclusion startedAt detailsUrl checkSuite{workflowRun{databaseId createdAt workflow{id name}}}}
@@ -69,6 +69,13 @@ function checkView(check) {
 		workflow: workflowRun?.workflow?.id ?? null,
 		runId: workflowRun?.databaseId ?? null,
 		completed: run ? check.status === "COMPLETED" : check.state !== "PENDING",
+		// When the result came in: a check run's completion, or the creation of
+		// a status that is no longer pending.
+		finishedAt: run
+			? (check.completedAt ?? "")
+			: check.state !== "PENDING"
+				? (check.createdAt ?? "")
+				: "",
 	};
 }
 
@@ -106,6 +113,47 @@ export function latestChecks(contexts) {
 
 // A PR may fall this many commits behind its base before it has to merge it.
 export const MAX_BEHIND = 20;
+
+// requiredCheckState() is how the required checks of a PR's head commit stand
+// under the branch protection of its base: "passed" when each has a passing
+// result, "failed" when one has failed, "pending" while one is running or has
+// not reported, and "none" when the base requires no check.
+export function requiredCheckState(rules, base, contexts) {
+	return requiredCheckResult(rules, base, contexts).state;
+}
+
+// requiredCheckResult() is requiredCheckState() with the required checks that
+// decided it (all of them when passed, the failed ones when failed) and when
+// the last of those results came in (null when unknown or still pending).
+export function requiredCheckResult(rules, base, contexts) {
+	const required = [
+		...new Set(protectionFor(rules, base)?.requiredStatusCheckContexts ?? []),
+	];
+	if (required.length === 0)
+		return { state: "none", names: [], finishedAt: null };
+	const checks = new Map(
+		latestChecks(contexts).map((check) => [check.name, check]),
+	);
+	const results = required.map((name) => checks.get(name));
+	const decided = (list) => {
+		const times = list.map((check) => Date.parse(check.finishedAt));
+		return {
+			names: list.map((check) => check.name),
+			finishedAt: times.every(Number.isFinite)
+				? new Date(Math.max(...times)).toISOString()
+				: null,
+		};
+	};
+	const failed = results.filter(
+		(check) => check?.completed && FAILED.has(check.conclusion),
+	);
+	if (failed.length > 0) return { state: "failed", ...decided(failed) };
+	return results.every(
+		(check) => check?.completed && PASSED.has(check.conclusion),
+	)
+		? { state: "passed", ...decided(results) }
+		: { state: "pending", names: [], finishedAt: null };
+}
 
 // The kinds branchBlockers() reports.
 export const BRANCH_KINDS = new Set([
@@ -171,6 +219,7 @@ export function diagnose(
 			number: pr.number,
 			state: pr.state,
 			mergeState: pr.mergeStateStatus,
+			body: pr.body ?? "",
 			blockers,
 			summary: `PR 已是 ${pr.state}，无需处理。`,
 		};
@@ -289,6 +338,8 @@ export function diagnose(
 					.join("\n");
 	return {
 		number: pr.number,
+		// The PR body names its primary Issue, which routes the diagnosis.
+		body: pr.body ?? "",
 		head: commit?.oid ?? pr.headRefOid,
 		mergeState: pr.mergeStateStatus,
 		autoMerge: Boolean(pr.autoMergeRequest),
