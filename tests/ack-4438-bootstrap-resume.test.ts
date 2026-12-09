@@ -635,7 +635,9 @@ test("explicit retraction rejects a drifted temporary Policy", () => {
 	).matchConditions[0].expression = "drift";
 	assert.throws(
 		() => planBootstrapResume("retract-probe", original, desired, state, io),
-		/Original Policy create receipt does not match/u,
+		(error) =>
+			(error as Error & { failure?: { result?: string } }).failure?.result ===
+			"original-receipt-mismatch",
 	);
 	assert.equal(io.journal.trials[0].closed, undefined);
 });
