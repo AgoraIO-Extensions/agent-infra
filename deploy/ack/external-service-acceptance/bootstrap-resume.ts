@@ -705,8 +705,11 @@ export function planBootstrapResume(
 			if (recovering && admission.journal.trials.some((trial) => trial.name === item.metadata.name && trial.closed === undefined && existing && same(definition(existing), definition(item)))) {
 				const pending = admission.journal.trials.find((trial) => trial.name === item.metadata.name && trial.closed === undefined);
 				if (pending?.opened) {
-					pending.closed = revision(existing);
-					admission.save();
+					const liveRevision = revision(existing);
+					if (pending.opened.uid !== liveRevision.uid || pending.opened.generation !== liveRevision.generation || pending.opened.sha256 !== liveRevision.sha256 || BigInt(liveRevision.resourceVersion) < BigInt(pending.opened.resourceVersion))
+						throw controlledFailure({ phase: "journal", object: item.metadata.name, result: "pending-recovery-revision-mismatch", exit: "unknown" });
+					pending.closed = liveRevision;
+					try { admission.save(); } catch { throw controlledFailure({ phase: "journal", object: item.metadata.name, result: "closed-receipt-save-failed-retry", exit: "unknown" }); }
 				}
 			}
 			const history = policyHistory(item, receipt, admission.journal, caller, recovering);
