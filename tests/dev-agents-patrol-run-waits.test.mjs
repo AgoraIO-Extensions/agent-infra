@@ -355,6 +355,12 @@ test("a deployed wait condition is met only when the last deploy's receipt conta
 				target: "p2",
 				lastWrite: { run: 92, command: "accept", conclusion: "success" },
 			},
+			// p3 was destroyed after its last deploy, so no source is named (#5348).
+			p3: {
+				...deployed({ run: 93, destroyed: true }),
+				target: "p3",
+				lastWrite: { run: 93, conclusion: "success" },
+			},
 		},
 	};
 	const run = harness(world);
@@ -377,6 +383,7 @@ test("a deployed wait condition is met only when the last deploy's receipt conta
 		declare("p1-unmerged-59", "deployed:p1:59");
 		declare("production-unknown-57", "deployed:production:57");
 		declare("p2-accept-only-57", "deployed:p2:57");
+		declare("p3-destroyed-57", "deployed:p3:57");
 		const report = await run.round();
 		assert.deepEqual(report.errors, []);
 		assert.deepEqual(
@@ -393,6 +400,7 @@ test("a deployed wait condition is met only when the last deploy's receipt conta
 			"p1-unmerged-59",
 			"production-unknown-57",
 			"p2-accept-only-57",
+			"p3-destroyed-57",
 		])
 			assert.equal(run.blocker(key).status, "waiting");
 		assert.deepEqual(
