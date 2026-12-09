@@ -201,6 +201,10 @@ export function receiptSource(receipt: ObjectRecord) {
 	return digest({ identity: identity(receipt), metadata: receipt.metadata, spec: receipt.spec });
 }
 
+export function receiptSourceRoot(sources: (string | null)[]) {
+	return digest(sources.map((value) => value ?? "").join("\n"));
+}
+
 function decode<T>(text: string, message: string): T {
 	try {
 		return JSON.parse(text);
@@ -610,6 +614,7 @@ export function planBootstrapResume(
 		assert.ok(
 			same(identity(receipt), identity(original[index])) &&
 			receipt.spec !== undefined &&
+			same(receipt.spec, original[index].spec) &&
 				receipt.metadata.uid === uid &&
 				receipt.metadata.resourceVersion === rv &&
 				receipt.metadata.generation === 1,
@@ -689,7 +694,7 @@ export function planBootstrapResume(
 			const source = snapshot.writeSources?.[index];
 			assert.ok(source && source === receiptSource(receipt), `Missing or untrusted native receipt source: ${item.metadata.name}`);
 			assert.ok(snapshot.writeSourceRoot, "Missing protected native receipt root");
-			assert.equal(snapshot.writeSourceRoot, "protected-receipt-root-v1", "Native receipt source root drift");
+			assert.equal(receiptSourceRoot(snapshot.writeSources ?? []), snapshot.writeSourceRoot, "Native receipt source root drift");
 		}
 		if (index === deploymentPolicyIndex)
 			assert.equal(receipt.metadata.uid, created[deploymentReceiptIndex].metadata.uid);

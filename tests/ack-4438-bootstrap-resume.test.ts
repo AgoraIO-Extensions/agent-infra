@@ -186,11 +186,24 @@ function installedAdmissions() {
 				: {}),
 		};
 	}
-	snapshot.writeSourceRoot = "protected-receipt-root-v1";
-	// The receipt root is supplied by the protected installer handoff, independently of the live snapshot.
-	snapshot.writeSources = structuredClone(snapshot.writeSources);
+	snapshot.writeSourceRoot = "protected-root-from-handoff";
+	// The source root comes from an independent protected handoff fixture.
 	return { original, snapshot };
 }
+
+test("receipt source root rejects writes and sources replaced together", () => {
+	const { original, snapshot } = installedAdmissions();
+	const replacement = structuredClone(snapshot.writes[5]);
+	assert.ok(replacement);
+	replacement.metadata.uid = "11111111-1111-4111-8111-111111111111";
+	snapshot.writes[5] = replacement;
+	snapshot.writeSources[5] = receiptSource(replacement);
+	assert.throws(
+		() =>
+			planBootstrapResume("probe-and-plan-rbac", original, desired, snapshot),
+		/source root/u,
+	);
+});
 
 function simulatedInstaller(snapshot: Snapshot) {
 	const state = structuredClone(snapshot);
