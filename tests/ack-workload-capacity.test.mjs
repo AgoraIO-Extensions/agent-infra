@@ -397,10 +397,7 @@ test("ACS executor capacity keeps init-container resources strict", () => {
 		fixture.measured.observedInitResources,
 	);
 	fixture.measured.observedInitResources.requests["ephemeral-storage"] = "30Gi";
-	assert.throws(
-		() => fixture.checkReceipt(),
-		/CAPACITY_INIT_RESOURCES_DRIFT/u,
-	);
+	assert.throws(() => fixture.checkReceipt(), /CAPACITY_INIT_RESOURCES_DRIFT/u);
 });
 
 test("Codex executor capacity binds both containers to the canonical policy and measured costs", () => {
