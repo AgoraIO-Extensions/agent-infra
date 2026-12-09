@@ -6773,6 +6773,15 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 						planAttempt: undefined,
 						requestBytesSha256: undefined,
 					},
+					{
+						schemaVersion: 1,
+						operation: plannedRecord.candidateOperation,
+						candidateOperation: undefined,
+						planExecutorSource: undefined,
+						planRun: undefined,
+						planAttempt: undefined,
+						requestBytesSha256: undefined,
+					},
 					{ manifestSha256: "0".repeat(64) },
 				]) {
 					initialSlot.data[recoveryAdoptionAttemptKey] = b64(

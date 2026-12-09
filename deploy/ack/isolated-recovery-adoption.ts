@@ -132,10 +132,26 @@ function planCandidateOperation(record: Resource) {
 	return record.schemaVersion === 1 ? record.operation : record.candidateOperation;
 }
 
-async function verifiedPlanSource(record: Resource, verifyProof?: VerifyProof): Promise<string> {
+function assertLegacyPlanEvidence(record: Resource, slot: Resource) {
+	assert(["candidateOperation", "planExecutorSource", "planRun", "planAttempt", "requestBytesSha256"]
+		.every(key => !Object.hasOwn(record, key)), "ACK_4405_ADOPTION_PLAN_DRIFT");
+	// A v2 plan always links a preparation record that binds the raw request
+	// bytes. Its presence is an independently readable version marker, so
+	// deleting the plan fields cannot turn it into a historical v1 record.
+	if (record.preparationSha256 !== undefined) {
+		const operation = record.operation;
+		assert(typeof operation === "string", "ACK_4405_ADOPTION_PLAN_DRIFT");
+		const encoded = slot.data?.[recoveryAdoptionPreparationKey(operation)];
+		assert(typeof encoded === "string" && digest(encoded) === record.preparationSha256,
+			"ACK_4405_ADOPTION_PREPARATION_DRIFT");
+		const preparation = readPreparation(slot, operation);
+		assert(!Object.hasOwn(preparation, "requestBytesSha256"), "ACK_4405_ADOPTION_PLAN_DRIFT");
+	}
+}
+
+async function verifiedPlanSource(record: Resource, verifyProof?: VerifyProof, slot?: Resource): Promise<string> {
 	if (record.schemaVersion === 1) {
-		assert(["candidateOperation", "planExecutorSource", "planRun", "planAttempt", "requestBytesSha256"]
-			.every(key => !Object.hasOwn(record, key)), "ACK_4405_ADOPTION_PLAN_DRIFT");
+		assertLegacyPlanEvidence(record, slot ?? {});
 		return record.executorSource;
 	}
 	const proof = planProof(record);
@@ -257,7 +273,7 @@ export async function recoverOriginalCodex({
 			typeof planned.validation === "string", "ACK_4405_ADOPTION_PLAN_DRIFT");
 		assertRequestBytes(planned, bytesSha256, "ACK_4405_ADOPTION_PLAN_DRIFT");
 	}
-	const planExecutorSource = planned ? await verifiedPlanSource(planned, verifyProof) : executorSource;
+	const planExecutorSource = planned ? await verifiedPlanSource(planned, verifyProof, initialSlot) : executorSource;
 	const evidence = readRecoveryCandidateEvidence(() => initialSlot, target, request.candidateOperation, { intent: approvedIntent });
 	assert(evidence?.value.status === "passed", "ACK_4405_CANDIDATE_UNAVAILABLE");
 	const approvalIdentity = { ...approvalContext, receiptSha256: evidence.receiptSha256 };
@@ -601,7 +617,7 @@ export async function originalCodexRecoveryStatus({
 		attempt.imageDigest === evidence.binding.imageDigest && attempt.validUntil === evidence.value.validUntil &&
 		Number.isSafeInteger(attempt.validUntil));
 	assertRequestBytes(attempt, bytesSha256, "ACK_4405_ADOPTION_PLAN_DRIFT");
-	const planExecutorSource = await verifiedPlanSource(attempt, verifyProof);
+	const planExecutorSource = await verifiedPlanSource(attempt, verifyProof, slot);
 	if (attempt.preparationSha256 !== undefined) {
 		const preparationKey = recoveryAdoptionPreparationKey(request.candidateOperation);
 		const encoded = slot.data[preparationKey];
