@@ -1805,7 +1805,8 @@ test("only a person's task goes to the user, and an older one goes back to its o
 	);
 	assert.ok(first.evaluated.includes("asks"));
 	// An external task is raised again 72 hours after it first reached the
-	// user without an update.
+	// user without an update; the user's own task without a deadline reminds
+	// the user a day after it was registered (#5320).
 	const later = run(new Date(now.getTime() + 72 * 3_600_000), {
 		"ask-human-4564": utcNow(now),
 	});
@@ -1815,7 +1816,7 @@ test("only a person's task goes to the user, and an older one goes back to its o
 	);
 	assert.equal(
 		later.findings.find((item) => item.key === "ask-human-4455").state,
-		"user",
+		"user:remind",
 	);
 
 	const options = {
