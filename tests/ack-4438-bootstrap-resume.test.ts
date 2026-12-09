@@ -289,7 +289,7 @@ function simulatedInstaller(snapshot: Snapshot) {
 				path: "/spec/matchConditions/0/expression",
 				value: patch.value,
 			});
-			const entry = saved?.trials.at(-1);
+			const entry = journal.trials.at(-1);
 			assert.equal(
 				entry?.name,
 				args[2],
@@ -297,7 +297,7 @@ function simulatedInstaller(snapshot: Snapshot) {
 			);
 			assert.equal(typeof patch.value, "string");
 			spec.matchConditions[0].expression = String(patch.value);
-			if (!entry?.opened) {
+			if (object.metadata.generation === 1) {
 				assert.match(
 					spec.matchConditions[0].expression,
 					/request.dryRun == true && request.operation == "CREATE"/u,
@@ -450,10 +450,12 @@ test("a journal save failure after PATCH still retracts the acknowledged tempora
 	const { original, snapshot } = installedAdmissions();
 	const { io, writes } = simulatedInstaller(snapshot);
 	const save = io.save;
-	let saves = 0;
+	let failed = false;
 	io.save = () => {
-		saves += 1;
-		if (saves === 2) throw new Error("journal save failed");
+		if (!failed && io.journal.trials.some((trial) => trial.opened && !trial.closed)) {
+			failed = true;
+			throw new Error("journal save failed");
+		}
 		save();
 	};
 	assert.throws(
@@ -465,9 +467,9 @@ test("a journal save failure after PATCH still retracts the acknowledged tempora
 				snapshot,
 				io,
 			),
-		/installer operation failed/u,
+		/journal save failed/u,
 	);
-	assert.ok(writes.length >= 1);
+	assert.equal(writes.length, 2);
 	assert.ok(io.journal.trials[0].opened && io.journal.trials[0].closed);
 	assert.equal(
 		io.journal.trials[0].closed.uid,
@@ -560,18 +562,32 @@ test("only explicit retraction resolves an acknowledged temporary state", () => 
 	);
 	assert.ok(io.journal.trials[0].opened);
 	assert.equal(io.journal.trials[0].closed, undefined);
+	assert.notDeepEqual(stored(state, 0).spec, stored(snapshot, 0).spec);
 	assert.throws(
 		() =>
 			planBootstrapResume("probe-and-plan-rbac", original, desired, state, io),
 		/pending Policy trial/u,
 	);
 	io.request = request;
+	assert.equal(io.journal.trials[0].closed, undefined);
+	assert.notDeepEqual(stored(state, 0).spec, stored(snapshot, 0).spec);
+});
 
+test("explicit retraction rejects a drifted temporary Policy", () => {
+	const { original, snapshot } = installedAdmissions();
+	const { io, state, writes } = simulatedInstaller(snapshot);
+	const request = io.request;
+	io.request = (args, input) =>
+		args[0] === "patch" && writes.length === 1
+			? { status: 1, stdout: "", stderr: "conflict" }
+			: request(args, input);
+	assert.throws(() => planBootstrapResume("probe-and-plan-rbac", original, desired, snapshot, io));
+	io.request = request;
+	const policy = stored(state, 0);
+	(policy.spec as { matchConditions: { expression: string }[] }).matchConditions[0].expression = "drift";
 	assert.throws(
 		() => planBootstrapResume("retract-probe", original, desired, state, io),
 		/Policy revision drift/u,
 	);
 	assert.equal(io.journal.trials[0].closed, undefined);
-	assert.deepEqual(stored(state, 0).spec, stored(snapshot, 0).spec);
-	assert.ok(io.journal.trials[0].closed);
 });

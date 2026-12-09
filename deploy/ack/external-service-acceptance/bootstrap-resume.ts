@@ -9,6 +9,7 @@ import {
 	readFileSync,
 	renameSync,
 	mkdtempSync,
+	rmdirSync,
 	unlinkSync,
 	writeFileSync,
 } from "node:fs";
@@ -408,7 +409,8 @@ function changeMatch(io: InstallationAdmission, live: ObjectRecord, desired: Obj
 			`--patch-file=${patchPath}`, "-o", "json",
 		]);
 	} finally {
-		unlinkSync(patchPath);
+		try { unlinkSync(patchPath); } catch { /* preserve the acknowledged receipt for retraction */ }
+		try { rmdirSync(patchDirectory); } catch { /* cleanup is best effort */ }
 	}
 	checkPolicy(written, desired);
 	const after = revision(written);
@@ -730,9 +732,24 @@ export function planBootstrapResume(
 }
 
 function safeError(error: unknown) {
-	if (error instanceof Error && "code" in error)
-		return `installer operation failed (${String(error.code)})`;
-	return "installer operation failed";
+	const message = error instanceof Error ? error.message : "";
+	const object = message.match(/ack-4438-receivers-[a-z]+/u)?.[0] ?? "unknown";
+	const phase = message.includes("dry-run")
+		? "admission"
+		: message.includes("PATCH")
+			? "patch"
+			: message.includes("journal")
+				? "journal"
+				: "probe";
+	const result = message.includes("authorization denied")
+		? "authorization-denied"
+		: message.includes("drift")
+			? "revision-drift"
+			: message.includes("save")
+				? "journal-save-failed"
+				: "operation-failed";
+	const exit = message.match(/exit (\d+|unknown)/u)?.[1] ?? "unknown";
+	return `installer operation failed; phase=${phase}; object=${object}; result=${result}; exit=${exit}`;
 }
 
 function verifyAbsentRBAC(admission: InstallationAdmission, rbac: ObjectRecord[]) {
@@ -759,9 +776,11 @@ function protectedJournal(path: string, source: string, allowNew: boolean) {
 	);
 	const lockPath = `${path}.lock`;
 	const lock = openSync(lockPath, "wx", 0o600);
+	let released = false;
 	const release = () => {
-		closeSync(lock);
-		unlinkSync(lockPath);
+		if (released) return;
+		released = true;
+		try { closeSync(lock); } finally { unlinkSync(lockPath); }
 	};
 	try {
 		writeFileSync(lock, `${process.pid}\n`);
@@ -790,7 +809,7 @@ function protectedJournal(path: string, source: string, allowNew: boolean) {
 		};
 		return { journal, save, release };
 	} catch (error) {
-		release();
+		try { release(); } catch { /* preserve the original failure */ }
 		throw error;
 	}
 }
