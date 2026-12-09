@@ -467,7 +467,11 @@ function retract(
 		});
 	} catch (error) {
 		if (trial.closed) {
-			try { io.save(); } catch { /* retain the cleanup failure for explicit retry */ }
+			try { io.save(); } catch {
+				const failure = new Error("retraction receipt persistence failed") as Error & { failure: SafeFailure };
+				failure.failure = { phase: "journal", object: trial.name, result: "closed-receipt-save-failed", exit: "unknown" };
+				throw failure;
+			}
 		}
 		throw error;
 	}
@@ -870,6 +874,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 		repositoryId,
 		originalCallerPath,
 		journalPath,
+		handoffPath,
 	] = process.argv.slice(2);
 	let release: (() => void) | undefined;
 	try {
@@ -896,7 +901,14 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 			readFileSync(snapshotPath, "utf8"),
 			"Installation snapshot is invalid",
 		);
-		assert.ok(snapshot.writeSourceRoot && snapshot.writeSources?.length === 18, "Protected native receipt handoff is required");
+		assert.ok(handoffPath, "Protected native receipt handoff path is required");
+		const handoff = decode<{ writeSources: (string | null)[]; writeSourceRoot: string }>(
+			readFileSync(handoffPath, "utf8"),
+			"Protected native receipt handoff is invalid",
+		);
+		assert.ok(handoff.writeSources.length === 18 && handoff.writeSourceRoot, "Protected native receipt handoff is incomplete");
+		snapshot.writeSources = handoff.writeSources;
+		snapshot.writeSourceRoot = handoff.writeSourceRoot;
 		const writer = writerIdentity(ownerId, repositoryId);
 		const desired = bootstrapObjects(namespaceUid, writer);
 		let admission: InstallationAdmission | undefined;
