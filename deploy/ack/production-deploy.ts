@@ -1252,7 +1252,8 @@ function connect(context: Context): void {
 		"-o", "StrictHostKeyChecking=yes", "-o", `UserKnownHostsFile=${knownHostsFile}`, "-i", keyFile,
 	].join(" ");
 
-	// Plan pins the current private main or the requested helm_commit; Apply keeps the Plan's commit (Spec §10.3 「部署输入」).
+	// Plan pins the main it reads here or the requested helm_commit; Apply keeps the Plan's commit (Spec §10.3 「部署输入」).
+	// A clone that lands on a newer main checks out the pinned commit after the production path check.
 	const main = capture(context, "git", ["ls-remote", helmRepository, "refs/heads/main"]).split(/\s+/u)[0] ?? "";
 	if (!sha40.test(main)) throw new DeployError("DEPLOY_HELM_MAIN_UNREADABLE", "cannot read the deployment repository main");
 	const planned = context.env.PLANNED_HELM_COMMIT ?? "";
@@ -1266,7 +1267,7 @@ function connect(context: Context): void {
 	capture(context, "git", ["clone", "--quiet", "--depth", "1", "--branch", "main", helmRepository, context.helm]);
 	const cloned = capture(context, "git", ["-C", context.helm, "rev-parse", "HEAD"]).trim();
 	if (!sha40.test(cloned)) throw new DeployError("DEPLOY_HELM_MAIN_UNREADABLE", "cannot read the deployment repository main");
-	const pinned = context.phase === "apply" ? planned : context.inputs.helmCommit ?? cloned;
+	const pinned = context.phase === "apply" ? planned : context.inputs.helmCommit ?? main;
 	if (pinned !== cloned) pinDeploymentCommit(context, pinned);
 	context.receipt.helmCommit = pinned;
 	if (!agentVolumeCommand(context.inputs.command)) context.receipt.deploymentRepositoryLayout = deploymentRepositoryLayout(context.helm);
