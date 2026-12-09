@@ -433,7 +433,9 @@ test("a stale snapshot, foreign journal or unexpected live RBAC prevent the firs
 				snapshot,
 				io,
 			),
-		/result=unexpected-existing-or-unreadable/u,
+		(error) =>
+			(error as Error & { failure?: { result?: string } }).failure?.result ===
+			"unexpected-existing-or-unreadable",
 	);
 	assert.deepEqual(writes, []);
 });
