@@ -833,7 +833,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 				stage === "bindings" ||
 				stage === "probe-and-plan-rbac" ||
 				stage === "retract-probe" ||
-				stage === "finish",
+				stage === "finish"
 		)) throw controlledFailure({ phase: "api", object: "bootstrap", result: "invalid-stage", exit: "unknown" });
 		const bytes = readFileSync(originalPath);
 		if (createHash("sha256").update(bytes).digest("hex") !== originalPackage) throw controlledFailure({ phase: "api", object: "bootstrap", result: "package-mismatch", exit: "unknown" });
