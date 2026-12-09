@@ -850,14 +850,14 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 		if (!isAbsolute(handoffPath)) throw controlledFailure({ phase: "journal", object: "handoff", result: "path-not-absolute", exit: "unknown" });
 		const handoffStat = lstatSync(handoffPath);
 		const snapshotStat = lstatSync(snapshotPath);
-	assert.ok(handoffStat.dev !== snapshotStat.dev || handoffStat.ino !== snapshotStat.ino, "Snapshot and handoff must be independent files");
-		assert.ok(handoffStat.isFile() && handoffStat.uid === process.getuid?.() && (handoffStat.mode & 0o077) === 0, "Protected native receipt handoff file is not private");
+		if (!(handoffStat.dev !== snapshotStat.dev || handoffStat.ino !== snapshotStat.ino)) throw controlledFailure({ phase: "journal", object: "handoff", result: "same-as-snapshot", exit: "unknown" });
+		if (!(handoffStat.isFile() && handoffStat.uid === process.getuid?.() && (handoffStat.mode & 0o077) === 0)) throw controlledFailure({ phase: "journal", object: "handoff", result: "file-not-private", exit: "unknown" });
 		const handoff = decode<{ writeSources: (string | null)[]; writeSourceRoot: string }>(
 			readFileSync(handoffPath, "utf8"),
 			"Protected native receipt handoff is invalid",
 		);
-		assert.ok(handoff.writeSources.length === 18 && handoff.writeSourceRoot, "Protected native receipt handoff is incomplete");
-		assert.equal(receiptSourceRoot(handoff.writeSources), handoff.writeSourceRoot, "Protected native receipt handoff digest mismatch");
+		if (!(handoff.writeSources.length === 18 && handoff.writeSourceRoot)) throw controlledFailure({ phase: "journal", object: "handoff", result: "incomplete", exit: "unknown" });
+		if (receiptSourceRoot(handoff.writeSources) !== handoff.writeSourceRoot) throw controlledFailure({ phase: "journal", object: "handoff", result: "digest-mismatch", exit: "unknown" });
 		snapshot.writeSources = handoff.writeSources;
 		snapshot.writeSourceRoot = handoff.writeSourceRoot;
 		const writer = writerIdentity(ownerId, repositoryId);
