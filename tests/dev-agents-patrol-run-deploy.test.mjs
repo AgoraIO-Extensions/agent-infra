@@ -96,11 +96,16 @@ test("a failing deploy chain is told to the session that registered it, and ever
 		await run.round(new Date(now.getTime() + 120_000));
 		assert.equal(run.blocker("deploy-p1").status, "resolved");
 		assert.deepEqual(
-			run.codex.queued
-				.filter((item) => item.message.includes("deploy-p1"))
-				.map((item) => item.session)
-				.sort(),
-			[OWNER, OTHER].sort(),
+			[OWNER, OTHER].filter((session) =>
+				run
+					.notices(session)
+					.some(
+						(item) =>
+							item.key === "resolved-deploy-p1" &&
+							item.text.includes("deploy-p1"),
+					),
+			),
+			[OWNER, OTHER],
 		);
 		assert.deepEqual(run.messages, []);
 	} finally {

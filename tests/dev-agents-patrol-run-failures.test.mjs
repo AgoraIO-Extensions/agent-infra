@@ -175,10 +175,13 @@ function register(run, start) {
 		"901",
 	);
 	// The disk stays low; GitHub answers, so its blocker clears and so does the
-	// blocker waiting on it.
+	// blocker waiting on it. #903's owner has no wake-up queued before round 2.
 	run.state("blocker", "open", "disk", "--agent", "main", "--issue", "901");
 	run.state("blocker", "open", "github", "--agent", "main", "--issue", "902");
-	wait("after-github", "blocker:github");
+	run.state(
+		...["blocker", "open", "after-github", "--agent", "main"],
+		...["--issue", "903", "--wait", "blocker:github"],
+	);
 }
 
 const ISO = /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z/g;
@@ -352,13 +355,24 @@ test("any single adapter method that fails for a round sends nothing twice and f
 		new Set(settled.delivered.map((item) => item.session)).size > 1,
 		"too few sessions heard",
 	);
-	// Round 2 wakes the event's owner and the session waiting on the GitHub
-	// blocker, which round 1 resolved.
+	// Round 2 tells the event's owner and the session waiting on the GitHub
+	// blocker, which round 1 resolved, as notices; it wakes only the latter,
+	// since the event's owner still has round 1's wake-up queued.
 	assert.equal(
 		last.queued.length,
-		settled.queued.length + 2,
+		settled.queued.length + 1,
 		"round 2 woke too few",
 	);
+	for (const [session, key] of [
+		[OWNER, "check-sample-901"],
+		[OTHER, "resolved-after-github"],
+	])
+		assert.ok(
+			middle.delivered
+				.slice(settled.delivered.length)
+				.some((item) => item.session === session && item.key === key),
+			`round 2 did not tell ${session} ${key}`,
+		);
 	assert.equal(settled.blockers["github.json"], "resolved");
 	assert.equal(settled.blockers["after-github.json"], "waiting");
 	assert.equal(last.blockers["after-github.json"], "resolved");
@@ -452,7 +466,14 @@ test("any single adapter method that fails for a round sends nothing twice and f
 			["at"],
 			`${method}: notices delivered after`,
 		);
-		assert.deepEqual(after.queued, last.queued, `${method}: wake-ups after`);
+		// A content-free wake-up whose send failed is not sent again by the
+		// patrol: its notice is written, and the session's next notice queues
+		// one, as for notify (#5313).
+		assert.deepEqual(
+			after.queued,
+			method === "codex.queue" ? settled.queued : last.queued,
+			`${method}: wake-ups after`,
+		);
 		caughtUp(
 			wakeRecords(after),
 			wakeRecords(last),

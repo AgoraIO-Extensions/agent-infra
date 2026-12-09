@@ -290,9 +290,9 @@ test("an old non-canonical PR blocker gets a migration its owner can run", async
 			}),
 		);
 		await run.round(now);
-		const text = run.codex.queued.find((item) =>
-			item.message.includes("pr-080"),
-		)?.message;
+		const text = run
+			.notices(OWNER)
+			.find((item) => item.text.includes("pr-080"))?.text;
 		assert.match(text ?? "", /旧版登记的非规范 PR key/);
 		const commands = [
 			...(text ?? "").matchAll(
