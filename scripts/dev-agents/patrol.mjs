@@ -2,11 +2,13 @@
 // Periodic patrol for this repository's Codex sessions. It reads open PRs,
 // unresolved blockers in local state, deploy targets and global conditions,
 // writes notices for the owning main sessions, and sends one message to a
-// human for items no live session can act on. With --wake it also queues one
-// fixed message to the sessions whose Issues waited on a blocker that was
-// resolved. When an owning session can no longer work, it writes a takeover
-// request that the heartbeat turns into a new Desktop thread. It never writes
-// GitHub, never dispatches work and never triggers deploys.
+// human for items no live session can act on. A resolved blocker, a check
+// time and a blocker without a wait condition are notices too; an unread
+// notice whose finding went away is withdrawn. With --wake a stopped owner
+// with a new notice gets one content-free wake-up. When an owning session can
+// no longer work, it writes a takeover request that the heartbeat turns into
+// a new Desktop thread. It never writes GitHub, never dispatches work and
+// never triggers deploys.
 
 import { execFileSync, spawnSync } from "node:child_process";
 import {
@@ -51,12 +53,15 @@ import {
 	codexQueue,
 	codexQueued,
 	codexSessions,
+	dropNotices,
 	LEASE_HOURS,
 	lastTurnAt,
 	lastTurnCwd,
 	listBlockers,
 	markBlocked,
 	moveNotices,
+	NOTIFY_TTL_HOURS,
+	noticeSessions,
 	peekNotices,
 	positiveNumber,
 	readLeases,
@@ -321,6 +326,7 @@ function pullFinding(
 			problems.map((item) => item.next),
 		),
 		sessions: ["active", "idle"].includes(status) ? [session] : [],
+		issues: issue ? [issue] : [],
 		// A stopped owner is woken for a review that is due and for a check
 		// result it has not seen.
 		wake: reviewDue || checksDone,
@@ -522,6 +528,59 @@ export function checkWakeups(
 	return due;
 }
 
+// A blocker evaluate() sends back to its owner to declare again: a person's
+// task not written for the user (ADR-0064) or without a wait condition, or
+// another blocker without one (ADR-0062).
+const unclassifiedBlocker = (record) =>
+	record.key.startsWith("human-")
+		? !(record.wait?.kind === "person" && validAsk(record.ask))
+		: !record.wait && !builtinBlocker(record.key);
+
+// wakeNotices() is pure: the notices a round writes for resolved blockers,
+// check times and blockers without a wait condition (`due`, each with the id
+// its delivery is recorded under in woken.json and the key of its notice), and
+// which of these notices still hold (`live`, as `<session>|<notice key>`). One
+// holds while its blocker stays in that state and the session owns an Issue
+// waiting on it, so an unread one about a state that changed is withdrawn.
+// `unclassified` are the records evaluate() sent back; only those still
+// unresolved and without a wait condition in `blockers`, read again after the
+// round's resolutions, are reminded of, so a blocker resolved meanwhile is not
+// (#4405).
+export function wakeNotices(blockers, unclassified, options) {
+	const fresh = new Map(blockers.map((record) => [record.key, record]));
+	const pending = unclassified
+		.map((record) => fresh.get(record.key))
+		.filter(
+			(record) =>
+				record && record.status !== "resolved" && unclassifiedBlocker(record),
+		);
+	const notices = (woken, lastActive) => [
+		...wakeups(blockers, { ...options, woken, lastActive }).map((item) => ({
+			...item,
+			kind: "resolved",
+			notice: `resolved-${item.key}`,
+		})),
+		...unclassifiedWakeups(pending, { ...options, woken }).map((item) => ({
+			...item,
+			kind: "unclassified",
+			notice: `unclassified-${item.key}`,
+		})),
+		...checkWakeups(blockers, { ...options, woken }).map((item) => ({
+			...item,
+			kind: "check",
+			notice: `check-${item.key}`,
+		})),
+	];
+	return {
+		due: notices(options.woken ?? {}, options.lastActive),
+		// A resolution stays told to a session active since: it was written
+		// while the session was stopped, and the session may not have read it.
+		live: notices({}, () => undefined).map(
+			(item) => `${item.session}|${item.notice}`,
+		),
+	};
+}
+
 function deployProblems(result) {
 	const problems = [];
 	for (const item of result.active ?? []) {
@@ -537,9 +596,13 @@ function deployProblems(result) {
 			});
 	}
 	for (const finding of result.findings ?? []) {
+		// A run attempted again is a new failure, so its owner sees only the
+		// latest attempt (#4664). A first attempt keeps the state it had.
+		const attempt =
+			result.failure?.attempt > 1 ? `:${result.failure.attempt}` : "";
 		if (finding.kind === "chain-failed")
 			problems.push({
-				state: `chain-failed:${result.failure?.run ?? ""}`,
+				state: `chain-failed:${result.failure?.run ?? ""}${attempt}`,
 				text: clause(finding.detail),
 			});
 		else if (finding.kind === "cancelled")
@@ -610,6 +673,7 @@ function blockerFinding(record, context, now) {
 				actionable.map((item) => clause(item.next)),
 			),
 			sessions: reachable ? [owner] : sessions,
+			issues: issue ? [issue] : (record.waiting ?? []),
 			// Only a registered person's task goes to the user (ADR-0062); the
 			// waiting session registers one when a step needs the user.
 			human: false,
@@ -994,7 +1058,9 @@ const scopeOf = (key) =>
 							? "blocked"
 							: key.startsWith("workdir-")
 								? "workdir"
-								: key;
+								: /^(?:resolved|check|unclassified)-/.test(key)
+									? "wakes"
+									: key;
 
 // mergedPullState() is the state a PR's one finding has when it reports what
 // the old PR scan (`scan`) and the old blocker diagnosis (`diagnosis`) had
@@ -1013,10 +1079,20 @@ export function mergedPullState(scan, diagnosis) {
 // local state; human items are batched into one message through `notify`.
 // Entries for findings that disappeared are forgotten, but only for scopes
 // evaluated in this run and keys not left unsettled, so a failed or pending
-// read does not cause a repeat later.
+// read does not cause a repeat later. Under the same rule an unread notice
+// whose finding disappeared is withdrawn from each session that can still read
+// it (`reads`); `kept` lists the `<session>|<key>` of notices written outside
+// deliver() that still hold. A session that cannot read keeps its notices for
+// whoever takes its Issues over.
 export function deliver(
-	{ findings, evaluated, unsettled = [] },
-	{ dir = stateDir(), now = new Date(), notify = null, dryRun = false } = {},
+	{ findings, evaluated, unsettled = [], kept = [] },
+	{
+		dir = stateDir(),
+		now = new Date(),
+		notify = null,
+		dryRun = false,
+		reads = () => true,
+	} = {},
 ) {
 	const folder = join(dir, "patrol");
 	const sentPath = join(folder, "sent.json");
@@ -1051,13 +1127,40 @@ export function deliver(
 		notices: notices.map((item) => ({
 			session: item.session,
 			key: item.finding.key,
+			...(item.finding.wake === true ? { wake: true } : {}),
 		})),
 		human: human.map((item) => item.finding.key),
 		humanSent: false,
 		humanError: null,
+		withdrawn: [],
 	};
+	// Patrol notices only: another session's notice (`notify|…`) has a "|" in
+	// its key, which no patrol key has.
+	const holds = new Set([...seen, ...kept]);
+	const scopes = new Set(evaluated);
+	const unsettledKeys = new Set(unsettled);
+	const gone = (session) => (item) =>
+		!String(item.key).includes("|") &&
+		!holds.has(`${session}|${item.key}`) &&
+		scopes.has(scopeOf(item.key)) &&
+		!unsettledKeys.has(item.key);
+	const withdrawErrors = [];
+	for (const session of noticeSessions({ dir })) {
+		if (!reads(session)) continue;
+		try {
+			const dropped = dryRun
+				? peekNotices(session, { dir, now }).filter(gone(session))
+				: dropNotices(session, gone(session), { dir, now });
+			for (const item of dropped)
+				result.withdrawn.push({ session, key: item.key });
+		} catch (error) {
+			withdrawErrors.push(
+				`withdraw ${session}: ${error instanceof Error ? error.message : String(error)}`,
+			);
+		}
+	}
 	if (dryRun) return result;
-	result.errors = [];
+	result.errors = withdrawErrors;
 	result.written = [];
 	for (const item of notices) {
 		try {
@@ -1067,6 +1170,7 @@ export function deliver(
 					key: item.finding.key,
 					state: item.finding.state,
 					text: item.finding.text,
+					issues: item.finding.issues,
 				},
 				{ dir, now },
 			);
@@ -1163,14 +1267,20 @@ export function withResolutions(blockers, resolutions, now) {
 	);
 }
 
-// wake() sends each due wake-up through `run` and records it in local state,
-// so a failed send is retried next round and a sent one is not repeated.
+// wake() sends each due item through `run` (the patrol writes it as a notice
+// of `item.notice`) and records it in local state, so a failed send is retried
+// next round and a sent one is not repeated.
 export function wake(
 	due,
 	{ dir = stateDir(), now = new Date(), dryRun = false, run } = {},
 ) {
 	const list = (items) =>
-		items.map(({ session, key, issues }) => ({ session, key, issues }));
+		items.map(({ session, key, issues, notice }) => ({
+			session,
+			key,
+			issues,
+			...(notice ? { notice } : {}),
+		}));
 	if (dryRun) return { woken: list(due), errors: [] };
 	const folder = join(dir, "patrol");
 	const path = join(folder, "woken.json");
@@ -1178,7 +1288,7 @@ export function wake(
 	const sent = [];
 	const errors = [];
 	for (const item of due) {
-		const outcome = run(item.session, item.text);
+		const outcome = run(item.session, item.text, item);
 		if (outcome === true) {
 			woken[item.id] = utcNow(now);
 			sent.push(item);
@@ -2120,6 +2230,7 @@ function claimFindings(mismatches) {
 			],
 		),
 		sessions: [cached],
+		issues: [issue],
 		human: false,
 	}));
 }
@@ -2423,65 +2534,133 @@ export async function patrol({
 							now,
 						}) !== null,
 				);
-		const delivery = deliver(outcome, { dir, now, notify, dryRun });
 		// Blockers are re-read so resolutions made in this round, and those a
-		// session recorded since the last round, both wake their waiters. A dry
+		// session recorded since the last round, both reach their waiters. A dry
 		// run did not write this round's resolutions, so they are overlaid.
 		const blockers = dryRun
 			? withResolutions(listBlockers({ dir }), outcome.resolutions, now)
 			: listBlockers({ dir });
-		const wakes = { woken: [], errors: [] };
-		// Wake-ups go only to owners of open Issues, so they wait for the read.
-		if (wakeSessions && reconciled) {
-			const options = {
+		// A resolution, a check time and a blocker without a wait condition are
+		// notices for the owners of open Issues, so they wait for the read.
+		let timed = { due: [], live: [] };
+		if (reconciled) {
+			timed = wakeNotices(blockers, outcome.unclassified, {
 				owners: snapshot.owners,
 				sessionStatus: status,
 				lastActive: snapshot.lastActive,
 				woken: readJson(join(dir, "patrol", "woken.json"), {}),
 				now,
-			};
-			Object.assign(
-				wakes,
-				wake(
-					[
-						...wakeups(blockers, options),
-						...unclassifiedWakeups(outcome.unclassified, options),
-						...checkWakeups(blockers, options),
-					],
-					{ dir, now, dryRun, run: codex.queue },
-				),
-			);
-			// A notice that asks its owner to act now (a review that is due)
-			// gets a stopped owner one content-free wake-up, as notify does.
-			const path = (id) => snapshot.sessions.get(id)?.path;
-			for (const item of delivery.written ?? []) {
-				if (!item.wake) continue;
-				const outcome = wakeForNotices(item.session, {
-					dir,
-					now,
-					send: codex.queue,
-					queued: codex.inQueue,
-					startedSince: (id, since) => {
-						try {
-							return turnStartedSince(path(id), since);
-						} catch {
-							return true;
-						}
-					},
-					status,
-					inTurn: (id) => {
-						try {
-							return codex.inTurn(path(id));
-						} catch {
-							return false;
-						}
-					},
-					unread: 1,
-				});
-				if (outcome.woke)
-					wakes.woken.push({ session: item.session, key: item.key });
-			}
+			});
+			outcome.evaluated.push("wakes");
 		}
+		const delivery = deliver(
+			{ ...outcome, kept: timed.live },
+			{
+				dir,
+				now,
+				notify,
+				dryRun,
+				// A lost or blocked session's notices wait for its takeover.
+				reads: (id) => ["active", "idle"].includes(status(id)),
+			},
+		);
+		// With --wake, a stopped owner of a new notice that asks it to act gets
+		// one content-free wake-up, as notify does: its hooks inject the notices
+		// current at its turn, so a wake-up that waited in the queue brings no
+		// stale state (#5316).
+		const path = (id) => snapshot.sessions.get(id)?.path;
+		const inTurn = (id) => {
+			try {
+				return codex.inTurn(path(id));
+			} catch {
+				return false;
+			}
+		};
+		const queuedWakes = new Set();
+		const wakeErrors = [];
+		const wakeUp = (session) => {
+			let unread = 1;
+			try {
+				unread = Math.max(1, peekNotices(session, { dir, now }).length);
+			} catch {
+				// The count is only shown in the wake-up.
+			}
+			const result = wakeForNotices(session, {
+				dir,
+				now,
+				send: codex.queue,
+				queued: codex.inQueue,
+				startedSince: (id, since) => {
+					try {
+						return turnStartedSince(path(id), since);
+					} catch {
+						return true;
+					}
+				},
+				status,
+				inTurn,
+				unread,
+			});
+			if (result.woke) queuedWakes.add(session);
+			else if (result.failed)
+				wakeErrors.push(`wake → ${session}: ${result.reason}`);
+		};
+		const expiresAt = utcNow(
+			new Date(now.getTime() + NOTIFY_TTL_HOURS * 3_600_000),
+		);
+		// An item counts as sent once its notice is written. A wake-up that
+		// failed is reported, and the session's next notice queues one, as for
+		// notify (#5313).
+		const toWake = new Set();
+		const timedWrites = wake(timed.due, {
+			dir,
+			now,
+			dryRun,
+			run: (session, text, item) => {
+				try {
+					addNotice(
+						session,
+						{
+							key: item.notice,
+							state: item.kind,
+							text,
+							issues: item.issues,
+							expiresAt,
+						},
+						{ dir, now },
+					);
+				} catch (error) {
+					return error instanceof Error ? error.message : String(error);
+				}
+				toWake.add(session);
+				return true;
+			},
+		});
+		for (const item of delivery.written ?? [])
+			if (item.wake) toWake.add(item.session);
+		const notices = [
+			...delivery.notices,
+			...timedWrites.woken.map(({ session, notice, issues }) => ({
+				session,
+				key: notice,
+				issues,
+				wake: true,
+			})),
+		];
+		// Each session is woken once, after all its notices are written. A dry
+		// run lists the Codex owners it would wake: live, not in a turn and with
+		// no wake-up already in the queue.
+		if (wakeSessions && !dryRun) for (const session of toWake) wakeUp(session);
+		if (wakeSessions && dryRun)
+			for (const { session, wake: wakes } of notices)
+				if (
+					wakes &&
+					UUID.test(session) &&
+					["active", "idle"].includes(status(session)) &&
+					!inTurn(session) &&
+					codex.inQueue(session) !== true
+				)
+					queuedWakes.add(session);
 		const report = {
 			at: utcNow(now),
 			dryRun,
@@ -2495,8 +2674,8 @@ export async function patrol({
 				}),
 			),
 			resolutions,
-			delivery,
-			wakes: wakes.woken,
+			delivery: { ...delivery, notices },
+			wakes: [...queuedWakes].map((session) => ({ session })),
 			takeover: pendingTakeovers(takeover?.requests).map(
 				({ session, reason, issues, dispatchedAt, thread }) => ({
 					session,
@@ -2513,7 +2692,12 @@ export async function patrol({
 					}
 				: null,
 			evaluated: outcome.evaluated,
-			errors: [...outcome.errors, ...(delivery.errors ?? []), ...wakes.errors],
+			errors: [
+				...outcome.errors,
+				...(delivery.errors ?? []),
+				...timedWrites.errors,
+				...wakeErrors,
+			],
 		};
 		if (!dryRun) writeJson(join(dir, "patrol", "last.json"), report);
 		return report;
@@ -2547,7 +2731,11 @@ export function formatReport(report) {
 		);
 	for (const item of report.wakes ?? [])
 		lines.push(
-			`- ${report.dryRun ? "将唤醒" : "已唤醒"}会话 ${item.session}：卡点 ${item.key} 已解除（${issueList(item.issues)}）`,
+			`- ${report.dryRun ? "将唤醒" : "已唤醒"}会话 ${item.session}（不带内容，通知由它的 hook 注入）`,
+		);
+	for (const item of report.delivery.withdrawn ?? [])
+		lines.push(
+			`- ${report.dryRun ? "将撤回" : "已撤回"}会话 ${item.session} 的未读通知 ${item.key}（发现已消失）`,
 		);
 	for (const item of report.takeover ?? [])
 		lines.push(
@@ -2558,7 +2746,7 @@ export function formatReport(report) {
 			}`,
 		);
 	lines.push(
-		`通知：会话 ${report.delivery.notices.length} 条；需要人处理 ${report.delivery.human.length} 项${
+		`通知：会话 ${report.delivery.notices.length} 条；撤回 ${(report.delivery.withdrawn ?? []).length} 条；唤醒 ${(report.wakes ?? []).length} 个会话；需要人处理 ${report.delivery.human.length} 项${
 			report.delivery.human.length
 				? report.delivery.humanSent
 					? "，已发送"
@@ -2574,9 +2762,9 @@ const usage = `用法：node scripts/dev-agents/patrol.mjs [--refresh] [--wake] 
        node scripts/dev-agents/patrol.mjs --takeover-check <原会话 ID>
        node scripts/dev-agents/patrol.mjs --takeover-done <原会话 ID> <接替对话 ID>
   --refresh  先按开发 Harness 的刷新规则刷新脚本所在的 checkout（干净且停在 detached HEAD 或本地 main 时切到最新 main 的 detached HEAD），供下一轮使用。
-  --wake     卡点解除后用 \`codex queue --resume\` 唤醒在等它的负责会话，每次解除只唤醒一次；\`CODEX_BIN\` 可指定 codex 路径。
+  --wake     负责会话停着且有新的需要它处理的通知（卡点解除、到复查时间、补登记提醒、需派评审或检查结束）时，用 \`codex queue --resume\` 排一条不带内容的唤醒，通知由它的 hook 注入；\`CODEX_BIN\` 可指定 codex 路径。
   --notify   需要人处理的事项通过该命令发送，消息从 stdin 传入；同一事项同一状态只发送一次。
-  --dry-run  只输出发现和将唤醒的会话，不写通知、不发送、不唤醒、不更新卡点和接替请求。
+  --dry-run  只输出发现、将写入与撤回的通知和将唤醒的会话，不写通知、不发送、不唤醒、不更新卡点和接替请求。
   --takeover-check 开接替对话前重新核对认领与本地负责关系；退出码 0 时输出一行 JSON（prompt、issues），只用其中的 prompt 开对话，否则请求退回等待。
   --takeover-done  记录已为 patrol/takeover.json 中的失效会话开出接替对话。`;
 

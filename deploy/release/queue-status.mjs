@@ -221,10 +221,10 @@ export function targetStatus(target, { api = github, logs = (id) => ghText(`acti
 	}
 	let failure = null;
 	if (last && last.conclusion === "failure") {
-		failure = { run: last.id, ...failureDetail(last, api, logs) };
+		failure = { run: last.id, attempt: last.run_attempt, ...failureDetail(last, api, logs) };
 		add(
 			"chain-failed",
-			`最近一次写入 ${last.id} 失败在「${failure.job ?? "未知 job"} / ${failure.step ?? "未知步骤"}」${failure.codes.length ? `，错误码 ${failure.codes.join("、")}` : ""}${failure.stepCodes ? `，步骤错误码 ${failure.stepCodes.join("、") || "none"}` : ""}。`,
+			`最近一次写入 ${last.id}${last.run_attempt > 1 ? `（第 ${last.run_attempt} 次运行）` : ""} 失败在「${failure.job ?? "未知 job"} / ${failure.step ?? "未知步骤"}」${failure.codes.length ? `，错误码 ${failure.codes.join("、")}` : ""}${failure.stepCodes ? `，步骤错误码 ${failure.stepCodes.join("、") || "none"}` : ""}。`,
 			"releaser",
 			`登记 \`state.mjs blocker open deploy-${target} --agent releaser --issue <派单 Issue>\`，按错误码修复部署链后再部署；不要反复重跑。`,
 		);
