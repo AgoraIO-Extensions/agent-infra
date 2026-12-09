@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import {
@@ -109,6 +109,23 @@ test("a timed wake-up is kept per blocker and Issue: a new owner is not woken ag
 		assert.deepEqual(
 			woken().filter((line) => line.endsWith("到了复查时间")),
 			[],
+		);
+		// The new owner also owns #612, which now waits on sample too: only
+		// #612 is woken for this check time.
+		run.state("own", "612", "--session", OTHER);
+		const path = join(run.dir, "blockers", "sample.json");
+		const record = JSON.parse(readFileSync(path, "utf8"));
+		writeFileSync(path, JSON.stringify({ ...record, waiting: [611, 612] }));
+		await run.round(at(70));
+		const told = run.codex.queued
+			.splice(0)
+			.filter((item) => item.message.includes("卡点 sample 到了复查时间"));
+		assert.deepEqual(
+			told.map((item) => [
+				item.session,
+				/负责的 (\S+) 在等它/.exec(item.message)?.[1],
+			]),
+			[[OTHER, "#612"]],
 		);
 	} finally {
 		run.close();

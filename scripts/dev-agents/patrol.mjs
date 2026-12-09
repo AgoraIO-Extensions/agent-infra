@@ -532,13 +532,15 @@ export function checkWakeups(
 			owners,
 			sessionStatus,
 		})) {
-			if (owned.every(covered)) continue;
+			// Only the Issues not yet woken for this check time.
+			const waiting = owned.filter((issue) => !covered(issue));
+			if (waiting.length === 0) continue;
 			due.push({
-				id: `${prefix}${session}|${owned.join(",")}|${utcNow(now)}`,
+				id: `${prefix}${session}|${waiting.join(",")}|${utcNow(now)}`,
 				session,
 				key: record.key,
-				issues: owned,
-				text: `巡检：卡点 ${record.key} 到了复查时间（${what}）。本会话负责的 ${issueList(owned)} 在等它。核对后：已满足就 \`state.mjs blocker update ${record.key} resolved --conclusion "<结果>"\`；仍在等就按原方式重新登记，并用 \`--check-at <ISO 时间>\` 写下次复查时间。`,
+				issues: waiting,
+				text: `巡检：卡点 ${record.key} 到了复查时间（${what}）。本会话负责的 ${issueList(waiting)} 在等它。核对后：已满足就 \`state.mjs blocker update ${record.key} resolved --conclusion "<结果>"\`；仍在等就按原方式重新登记，并用 \`--check-at <ISO 时间>\` 写下次复查时间。`,
 			});
 		}
 	}
