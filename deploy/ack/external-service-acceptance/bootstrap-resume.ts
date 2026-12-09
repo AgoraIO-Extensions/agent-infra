@@ -210,7 +210,7 @@ function decode<T>(text: string, message: string): T {
 	try {
 		return JSON.parse(text);
 	} catch {
-		throw new Error(message);
+		throw controlledFailure({ phase: "api", object: "response", result: "invalid-json", exit: "unknown" });
 	}
 }
 
