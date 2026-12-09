@@ -17,6 +17,7 @@ import { agentVolumeCliSource, agentVolumeDigest, agentVolumeMaterialKey, agentV
 	approvedAgentVolumeBatch, inspectApprovedAgentVolumes, readAgentVolumeInstallation, readAgentVolumeMaterial,
 	requireAgentVolumeExecutor, requireAgentVolumeOutcome, requireAgentVolumePlan, type AgentVolumeCli } from "./production-agent-volume-reclamation.ts";
 import { openDatabasePortForward } from "./database-port-forward.ts";
+import { deploymentRepositoryHistory } from "./deployment-repository-history.ts";
 import { productionPreflightProtocolVersion, type PreflightToolSource } from "./production-template-measurement.ts";
 import { type BaselineReceipt, baselineFiles, readBaselineFile, restoreSecretBaseline, syncSecretBaseline } from "./secret-baseline.ts";
 import { deriveImageBindings, releaseImageDigests } from "./release-image-bindings.ts";
@@ -570,6 +571,8 @@ type Context = {
 	originalPreflightLogs?: Set<string>;
 	lane?: ProductionLane;
 	helmRepository?: string;
+	deploymentHistory?: ReturnType<typeof deploymentRepositoryHistory>;
+	verifiedHelmMain?: string;
 	evaluationInput?: ReturnType<typeof readProductionEvaluationInput>;
 };
 
@@ -1381,23 +1384,30 @@ function connect(context: Context): void {
 		"-o", "StrictHostKeyChecking=yes", "-o", `UserKnownHostsFile=${knownHostsFile}`, "-i", keyFile,
 	].join(" ");
 
-	// Only the deployment repository's current main is deployable; read it right before cloning.
+	// Plan pins the main it reads here or the requested helm_commit; Apply keeps the Plan's commit (Spec §10.3 「部署输入」).
+	// A clone that lands on a newer main checks out the pinned commit after the production path check.
+	// Plan checks its commit against main even when the clone returned it, because main can move after the clone.
 	const main = capture(context, "git", ["ls-remote", helmRepository, "refs/heads/main"]).split(/\s+/u)[0] ?? "";
 	if (!sha40.test(main)) throw new DeployError("DEPLOY_HELM_MAIN_UNREADABLE", "cannot read the deployment repository main");
-	if (context.inputs.helmCommit && context.inputs.helmCommit !== main)
-		throw new DeployError("DEPLOY_HELM_COMMIT_NOT_MAIN", `helm_commit ${context.inputs.helmCommit} is not the current main ${main}`);
 	const planned = context.env.PLANNED_HELM_COMMIT ?? "";
-	if (context.phase === "apply" && planned !== main)
-		throw new DeployError("DEPLOY_HELM_MAIN_MOVED", `main moved from the planned ${sha40.test(planned) ? planned : "unknown"} to ${main}; start a new run`);
+	if (context.phase === "apply") {
+		if (!sha40.test(planned))
+			throw new DeployError("DEPLOY_HELM_MAIN_MOVED", "the Plan recorded no deployment repository commit; start a new run");
+		if (context.inputs.helmCommit && context.inputs.helmCommit !== planned)
+			throw new DeployError("DEPLOY_HELM_COMMIT_NOT_MAIN", `helm_commit ${context.inputs.helmCommit} is not the planned ${planned}`);
+	}
+	context.helmRepository = helmRepository;
 	capture(context, "git", ["clone", "--quiet", "--depth", "1", "--branch", "main", helmRepository, context.helm]);
-	if (capture(context, "git", ["-C", context.helm, "rev-parse", "HEAD"]).trim() !== main)
-		throw new DeployError("DEPLOY_HELM_MAIN_MOVED", "main moved while cloning; start a new run");
+	const cloned = capture(context, "git", ["-C", context.helm, "rev-parse", "HEAD"]).trim();
+	if (!sha40.test(cloned)) throw new DeployError("DEPLOY_HELM_MAIN_UNREADABLE", "cannot read the deployment repository main");
+	const pinned = context.phase === "apply" ? planned : context.inputs.helmCommit ?? main;
+	if (pinned !== cloned) pinDeploymentCommit(context, pinned);
+	else if (context.phase === "plan") requireDeploymentInputs(context, pinned);
+	context.receipt.helmCommit = pinned;
 	if (!agentVolumeCommand(context.inputs.command)) context.receipt.deploymentRepositoryLayout = deploymentRepositoryLayout(context.helm);
 	if (!existsSync(join(context.helm,"agent-infra","scripts","deployment-release.mjs")))
 		throw new DeployError("DEPLOY_ENVIRONMENT_CONTRACT_REQUIRED", "private main must support runtime release inputs and the generic chart before dispatch");
-	context.receipt.helmCommit = main;
-	context.helmRepository = helmRepository;
-	// History follows current private main even when verify restores an older deployment's inputs.
+	// History follows the pinned private commit even when verify restores an older deployment's inputs.
 	const laneFile = join(context.helm, "agent-infra", "environments", "prod", "lane.json");
 	let lane = JSON.parse(readFileSync(laneFile, "utf8"));
 	const { helmHistoryNamespace = productionNamespace } = lane;
@@ -1412,7 +1422,7 @@ function connect(context: Context): void {
 	}
 	prepareRelease(context, context.lane);
 	if ((context.inputs.command === "verify" || context.inputs.resume || context.inputs.publicationPrepare || context.inputs.publicationForward) &&
-		context.liveEnvironmentCommit && context.liveEnvironmentCommit !== main) {
+		context.liveEnvironmentCommit && context.liveEnvironmentCommit !== context.receipt.helmCommit) {
 		capture(context, "git", ["-C", context.helm, "fetch", "--quiet", "--depth", "1", "origin", context.liveEnvironmentCommit]);
 		capture(context, "git", ["-C", context.helm, "restore", "--worktree", "--source", context.liveEnvironmentCommit, "--", "agent-infra/environments/prod"]);
 		lane = JSON.parse(readFileSync(laneFile, "utf8"));
@@ -1452,6 +1462,51 @@ function connect(context: Context): void {
 		capture(context, "pnpm", [...filters, ...runtime, "run", "build"], { env, cwd: context.source });
 	}
 
+}
+
+/** Spec §10.3 「部署输入」: continue only while main's changes after `commit` leave the production paths untouched. */
+function requireDeploymentInputs(context: Context, commit: string): void {
+	if (!context.deploymentHistory) {
+		// A separate repository keeps the executor's checkout at its depth and working tree.
+		const dir = mkdtempSync(join(context.work, "helm-history-"));
+		context.deploymentHistory = deploymentRepositoryHistory(args => {
+			appendFileSync(context.log, `\n$ git ${args[0] ?? ""}\n`);
+			const result = spawnSync("git", ["-C", dir, ...args], {
+				env: context.env, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"],
+			});
+			appendFileSync(context.log, result.stderr ?? "");
+			return { status: result.status, stdout: result.stdout ?? "" };
+		}, context.helmRepository!);
+	}
+	let drift: ReturnType<NonNullable<Context["deploymentHistory"]>["changes"]>;
+	try {
+		drift = context.deploymentHistory.changes(commit, "main", "prod");
+	} catch {
+		throw new DeployError("DEPLOY_HELM_MAIN_UNREADABLE", "cannot read the deployment repository main history");
+	}
+	if (!drift) throw new DeployError("DEPLOY_HELM_COMMIT_NOT_MAIN", `${commit} is not in the deployment repository main history`);
+	if (drift.changed > 0)
+		throw new DeployError("DEPLOY_HELM_MAIN_MOVED", `main changed ${drift.changed} production path(s) after ${commit}; start a new run`);
+	context.verifiedHelmMain = drift.main;
+}
+
+/** Checks out a deployment repository commit other than the cloned main tip. */
+function pinDeploymentCommit(context: Context, commit: string): void {
+	requireDeploymentInputs(context, commit);
+	capture(context, "git", ["-C", context.helm, "fetch", "--quiet", "--depth", "1", "origin", commit]);
+	capture(context, "git", ["-C", context.helm, "checkout", "--quiet", "--detach", commit]);
+	if (capture(context, "git", ["-C", context.helm, "rev-parse", "HEAD"]).trim() !== commit)
+		throw new DeployError("DEPLOY_HELM_MAIN_MOVED", "cannot check out the planned deployment repository commit; start a new run");
+	context.receipt.helmCommit = commit;
+	if (context.receipt.deploymentRepositoryLayout) context.receipt.deploymentRepositoryLayout = deploymentRepositoryLayout(context.helm);
+}
+
+/** Re-reads main before a write. An unchanged main returns at once; a moved one is checked against the production paths. */
+function confirmDeploymentMain(context: Context): void {
+	const main = capture(context, "git", ["ls-remote", context.helmRepository!, "refs/heads/main"]).split(/\s+/u)[0] ?? "";
+	if (!sha40.test(main)) throw new DeployError("DEPLOY_HELM_MAIN_UNREADABLE", "cannot read the deployment repository main");
+	if (main === context.receipt.helmCommit || main === context.verifiedHelmMain) return;
+	requireDeploymentInputs(context, context.receipt.helmCommit!);
 }
 
 const resultSecret = "production-preflight-results";
@@ -2208,8 +2263,7 @@ async function recoverPublication(context: Context) {
 		throw new DeployError("DEPLOY_RECOVERY_VERIFY_UNAVAILABLE", "the current production identity cannot run the existing remote verifier");
 	}
 	required(context, "recovery deployment readback", ["verify"]);
-	if (apply && capture(context, "git", ["ls-remote", context.helmRepository!, "refs/heads/main"]).split(/\s+/u)[0] !== context.receipt.helmCommit)
-		throw new DeployError("DEPLOY_HELM_MAIN_MOVED", "environment main moved before writing; start a new run");
+	if (apply) confirmDeploymentMain(context);
 	await productionPublicationResume(context.env.KUBECONFIG!, lane.helmHistoryNamespace,
 		restored.helm.to, restored.manifestSha256, restored.items, status => {
 			const old = recovery.publications.findIndex(item => item.publicationId === status.publicationId);
@@ -2540,8 +2594,8 @@ async function preparePublicationAdministrator(context: Context) {
 	administratorAssertion(!approvedAuthority.candidateExists && approvedAuthority.authoritySha256 === authority,
 		"the reviewed administrator authority changed before opening the route");
 	stage.authorityVerified = true;
-	administratorAssertion(capture(context, "git", ["ls-remote", context.helmRepository!, "refs/heads/main"]).split(/\s+/u)[0] === context.receipt.helmCommit &&
-		deployedReleaseRevision(context) === revision, "the environment or deployed revision moved before administrator preparation");
+	confirmDeploymentMain(context);
+	administratorAssertion(deployedReleaseRevision(context) === revision, "the environment or deployed revision moved before administrator preparation");
 	administratorAssertion(isDeepStrictEqual(administratorBucket(hook, kubectl), bucket) &&
 		isDeepStrictEqual(administratorMigrations(context, kubectl), migrations), "the previously verified upgrade hook inputs changed");
 	liveProof.confirm();
@@ -2946,13 +3000,13 @@ async function forwardProductionPublication(context: Context) {
 		context.env.PLANNED_PUBLICATION_FORWARD === stage.planSha256, "approval or Plan integrity changed before Apply");
 	stage.planArtifact = readProtectedPublicationPlanArtifact(context, reader, stage.planSha256, "forwardPublication");
 	const adoptionDescription = forwardAdoptionDescription(originalApproval?.artifact ?? stage.planArtifact);
-	const currentMain = () => capture(context, "git", ["ls-remote", context.helmRepository!, "refs/heads/main"]).split(/\s+/u)[0];
 	const beforeWrite = await readBatch(selectedRevision!, expected, expectedValues, adopted);
 	forwardCheck(isDeepStrictEqual(beforeWrite, before) && isDeepStrictEqual(await readSigned(beforeWrite), signedReadback),
 		"the complete publication batch or signed readback changed before the first write");
 	liveProof.confirm();
-	forwardCheck(!admissionError({ command: "deploy", approved, plannedReasons, currentReasons: readGate() }) &&
-		currentMain() === context.receipt.helmCommit, "the rollout gate or environment changed before the first write");
+	confirmDeploymentMain(context);
+	forwardCheck(!admissionError({ command: "deploy", approved, plannedReasons, currentReasons: readGate() }),
+		"the rollout gate or environment changed before the first write");
 	forwardCheck(isDeepStrictEqual(readHookJobs(), hookJobs), "the live Helm Hook Job inventory changed before the first write");
 	forwardCheck(isDeepStrictEqual(hookBaseline(), effectsBefore),
 		"the approved migration ledger, directory migration ACL or bucket versioning changed before the first write");
@@ -3018,7 +3072,7 @@ async function forwardProductionPublication(context: Context) {
 			forwardCheck(Date.now() < deadline, "the approved Worker binding did not become ready");
 			await delay(5000);
 		}
-		forwardCheck(currentMain() === context.receipt.helmCommit, "the approved environment moved before activation");
+		confirmDeploymentMain(context);
 		confirmAdoption();
 		await executeForwardBatch(signed, readCurrent, request, event => {
 			stage.publications.push(event);
@@ -3077,6 +3131,11 @@ async function forwardProductionPublication(context: Context) {
 	stage.verify = "passed";
 }
 
+/** Spec §10.3 「源码传输」: the dispatch commit only needs to be in protected main's history, not at its tip. */
+export function dispatchOnProtectedMain(reader: { json(path: string): any }, executorSha: string): boolean {
+	return ["ahead", "identical"].includes(reader.json(`compare/${executorSha}...main`)?.status);
+}
+
 async function reclaimAgentVolumes(context: Context) {
 	const { executorSha, run, repositoryId, ownerId } = requireAgentVolumeExecutor(context.env);
 	const reference = context.inputs.agentVolumePlan;
@@ -3094,9 +3153,12 @@ async function reclaimAgentVolumes(context: Context) {
 		: `github:repo:AgoraIO-Extensions@${ownerId}/agent-infra@${repositoryId}:environment:production`;
 	const readVerifiedActor = () => {
 		const actor: unknown = JSON.parse(kube(["auth", "whoami", "-o", "json"])).status?.userInfo?.username;
-		if (actor !== expectedActor || reader.json("git/ref/heads/main")?.object?.sha !== executorSha ||
-			capture(context, "git", ["ls-remote", context.helmRepository!, "refs/heads/main"]).split(/\s+/u)[0] !== helmCommit)
+		if (actor !== expectedActor || !dispatchOnProtectedMain(reader, executorSha)) throw new Error("AGENT_VOLUME_EXECUTOR_UNCONFIRMED");
+		try {
+			confirmDeploymentMain(context);
+		} catch {
 			throw new Error("AGENT_VOLUME_EXECUTOR_UNCONFIRMED");
+		}
 		return actor;
 	};
 	const readMaterial = () => Buffer.from(kube(["-n", secretNamespace, "get", "secret", secretName, "-o",
@@ -3199,19 +3261,12 @@ async function legacyReceiverRetirement(context: Context) {
 	const workflow = reader.json("actions/workflows/deploy-production.yml");
 	if (!Number.isSafeInteger(workflow?.id) || workflow.path !== workflowPath)
 		throw new DeployError("RETIREMENT_EXECUTOR_UNCONFIRMED", "cannot read the production workflow");
-	const helmCommit = context.receipt.helmCommit;
 	const checkSource = () => {
-		if (reader.json("git/ref/heads/main")?.object?.sha !== executorSha)
-			throw new DeployError("RETIREMENT_EXECUTOR_CHANGED", "public main changed since dispatch");
-		if (capture(context, "git", ["ls-remote", context.helmRepository!, "refs/heads/main"]).split(/\s+/u)[0] !== helmCommit)
-			throw new DeployError("DEPLOY_HELM_MAIN_MOVED", "environment main changed since dispatch");
+		if (!dispatchOnProtectedMain(reader, executorSha))
+			throw new DeployError("RETIREMENT_EXECUTOR_CHANGED", "the dispatch commit is not in protected main's history");
+		confirmDeploymentMain(context);
 	};
 	checkSource();
-	const path = "agent-infra/environments/prod/legacy-preflight-retirement.json";
-	const installation = JSON.parse(capture(context, "git", ["--no-replace-objects", "-C", context.helm, "show", `${helmCommit}:${path}`], { secret: true }));
-	const kube = (args: string[], input?: string) =>
-		capture(context, "kubectl", ["--request-timeout=30s", ...args], { input, secret: true });
-	const store = createPreflightAttemptStore(baselineKubectl(context));
 	let target = context.inputs.retirementTarget;
 	let original: LegacyRetirementPlan | undefined;
 	if (artifact) {
@@ -3229,12 +3284,20 @@ async function legacyReceiverRetirement(context: Context) {
 		if (receipt.schemaVersion !== 1 || receipt.kind !== "agent-infra-production-deploy" ||
 			receipt.phase !== "plan" || receipt.command !== "retirement-plan" || receipt.passed !== true ||
 			receipt.run?.id !== String(artifact.run) || receipt.run.attempt !== String(artifact.attempt) ||
-			receipt.helmCommit !== helmCommit || !receipt.retirement?.plan || receipt.retirement.executorSha !== executorSha || receipt.retirement.originalPlan ||
+			!sha40.test(receipt.helmCommit ?? "") || !receipt.retirement?.plan || receipt.retirement.executorSha !== executorSha || receipt.retirement.originalPlan ||
 			receipt.retirement.outcomes)
 			throw new DeployError("RETIREMENT_PLAN_UNVERIFIED", "the reviewed Plan source or declaration differs");
+		// The private environment commit is the confirmed Plan's; main's later changes follow the production path rule.
+		if (receipt.helmCommit !== context.receipt.helmCommit) pinDeploymentCommit(context, receipt.helmCommit!);
 		target = receipt.retirement.target;
 		original = receipt.retirement.plan;
 	}
+	const helmCommit = context.receipt.helmCommit!;
+	const path = "agent-infra/environments/prod/legacy-preflight-retirement.json";
+	const installation = JSON.parse(capture(context, "git", ["--no-replace-objects", "-C", context.helm, "show", `${helmCommit}:${path}`], { secret: true }));
+	const kube = (args: string[], input?: string) =>
+		capture(context, "kubectl", ["--request-timeout=30s", ...args], { input, secret: true });
+	const store = createPreflightAttemptStore(baselineKubectl(context));
 	const expectedActor = `github:repo:AgoraIO-Extensions@${GITHUB_REPOSITORY_OWNER_ID}/agent-infra@${repositoryId}:environment:production`;
 	const current = () => readLegacyRetirementPlan({ installation, target, workflowId: workflow.id, repositoryId, expectedActor }, kube, reader, store);
 	const reasons = artifact ? [`legacy-preflight-receiver-retirement-${artifact.digest.slice(7)}`] : [];
@@ -3388,8 +3451,7 @@ async function apply(context: Context): Promise<void> {
 					throw new DeployError("DEPLOY_RELEASE_MOVED","publication changed after the approval check; start a new run");
 			}
 		}
-		if (capture(context, "git", ["ls-remote", context.helmRepository ?? "", "refs/heads/main"]).split(/\s+/u)[0] !== context.receipt.helmCommit)
-			throw new DeployError("DEPLOY_HELM_MAIN_MOVED", "environment main moved before writing; start a new run");
+		confirmDeploymentMain(context);
 		confirmEvaluationInput(context);
 	};
 	try {

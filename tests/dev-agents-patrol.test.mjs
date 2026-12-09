@@ -48,7 +48,9 @@ import {
 } from "../scripts/dev-agents/patrol.mjs";
 import {
 	addNotice,
+	codexOpen,
 	codexSessions,
+	desktopThread,
 	LEASE_HOURS,
 	listBlockers,
 	notifyOwner,
@@ -296,7 +298,9 @@ test("the patrol reports each kind of finding and routes it to its owner", () =>
 		["pr-connector-453", "deploy-4519-cold-start"],
 	);
 	assert.equal(byKey["deploy-production"].state, "cancelled:88");
-	assert.equal(byKey["deploy-production"].human, true);
+	// No blocker names who hears about production (#5348).
+	assert.deepEqual(byKey["deploy-production"].sessions, []);
+	assert.equal(byKey["deploy-production"].human, false);
 	assert.equal(byKey.disk.human, true);
 	assert.deepEqual(byKey.disk.sessions, [ACTIVE]);
 	assert.match(byKey.disk.text, /剩余 31 GiB，低于 50 GiB/);
@@ -887,6 +891,102 @@ test("wake-ups are queued through codex on the Desktop control socket", () =>
 			`unix://${realpathSync(join(home, "app.sock"))}`,
 		]);
 		assert.equal(run("bad", "x"), "codex queue 退出码 1：no rollout");
+	}));
+
+// #5473: with the control socket a dangling symbolic link, `codex queue` runs
+// without `--remote`, queues the message, warns that it could not resume the
+// thread and exits 0. A Codex Desktop root thread is then opened once through
+// its deep link; any other thread is left unresumed.
+test("a wake-up codex queue queued without resuming the thread is told apart, and only a Desktop root thread is opened through its deep link", () =>
+	withDir((home) => {
+		const bin = join(home, "fake-codex");
+		const log = join(home, "args.txt");
+		writeFileSync(
+			bin,
+			`#!/bin/sh\nprintf '%s\\n' "$@" > '${log}'\necho "Warning: message was queued, but could not resume thread $3: start a local daemon or specify a server with --remote" >&2\necho "Queued message 6f1d2c3e for thread $3."\nexit 0\n`,
+		);
+		chmodSync(bin, 0o755);
+		const links = join(home, "links.txt");
+		// A fake `open` that records the link, and one that also fails.
+		const fakeOpen = (name, fail) => {
+			const path = join(home, name);
+			writeFileSync(
+				path,
+				`#!/bin/sh\nprintf '%s\\n' "$1" >> '${links}'\n${fail ? "echo 'no handler' >&2; exit 1" : "exit 0"}\n`,
+			);
+			chmodSync(path, 0o755);
+			return path;
+		};
+		const opener = fakeOpen("fake-open", false);
+		const failing = fakeOpen("fake-open-fails", true);
+		const control = join(home, "app-server-control");
+		mkdirSync(control);
+		symlinkSync(
+			join(home, "gone.sock"),
+			join(control, "app-server-control.sock"),
+		);
+		const warning =
+			"Warning: message was queued, but could not resume thread thread-1: start a local daemon or specify a server with --remote";
+		const opened = () =>
+			readFileSync(links, { encoding: "utf8", flag: "a+" })
+				.split("\n")
+				.filter(Boolean);
+		// A thread that is not a Codex Desktop root thread gets no deep link.
+		const cli = codexQueue({
+			home,
+			bin,
+			desktop: () => false,
+			open: codexOpen({ bin: opener }),
+		});
+		assert.deepEqual(cli("thread-1", "x"), { unresumed: warning });
+		assert.equal(readFileSync(log, "utf8").includes("--remote"), false);
+		assert.deepEqual(opened(), []);
+		const desktop = (open) =>
+			codexQueue({ home, bin, desktop: () => true, open });
+		assert.deepEqual(desktop(codexOpen({ bin: opener }))("thread-1", "x"), {
+			opened: true,
+		});
+		assert.deepEqual(opened(), ["codex://threads/thread-1"]);
+		assert.deepEqual(desktop(codexOpen({ bin: failing }))("thread-1", "x"), {
+			unresumed: `${warning}；深链接 codex://threads/thread-1 未能打开（${failing} 退出码 1：no handler）`,
+		});
+		assert.equal(opened().length, 2);
+
+		// The thread's client is the originator in its rollout's session_meta;
+		// a subagent thread Desktop spawned is not a root thread.
+		const rollout = (name, payload) => {
+			const path = join(home, `${name}.jsonl`);
+			writeFileSync(
+				path,
+				`${JSON.stringify({ type: "session_meta", payload: { id: name, base_instructions: { text: "x".repeat(200_000) }, ...payload } })}\n${JSON.stringify({ type: "event_msg", payload: { type: "task_started" } })}\n`,
+			);
+			return path;
+		};
+		assert.equal(
+			desktopThread(
+				rollout("desktop", { originator: "Codex Desktop", source: "vscode" }),
+			),
+			true,
+		);
+		assert.equal(
+			desktopThread(
+				rollout("subagent", {
+					originator: "Codex Desktop",
+					source: { subagent: { thread_spawn: { parent_thread_id: "p" } } },
+				}),
+			),
+			false,
+		);
+		assert.equal(
+			desktopThread(
+				rollout("tui", { originator: "codex-tui", source: "vscode" }),
+			),
+			false,
+		);
+		writeFileSync(join(home, "empty.jsonl"), "");
+		assert.equal(desktopThread(join(home, "empty.jsonl")), false);
+		assert.equal(desktopThread(join(home, "missing.jsonl")), false);
+		assert.equal(desktopThread(undefined), false);
 	}));
 
 test("prompt submit and stop hooks inject unread notices once", async () =>

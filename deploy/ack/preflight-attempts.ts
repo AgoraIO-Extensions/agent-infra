@@ -13,6 +13,13 @@ const maxSecretBytes = 1024 * 1024;
 const maxUncompressedBytes = 64 * 1024 * 1024;
 // Reserve room for the acquired attempt's bounded evidence and cleanup before launching its Pod.
 const evidenceBudget = 128 * 1024;
+/**
+ * Remaining validity a completed measurement needs to be restored. At or below it, the measurement is renewed.
+ * The private deploy script validates the restored receipts with minValidityMs 300_000 and adopts them only with
+ * more than 60_000 left. Codex is restored first, and up to three later current templates may still be measured
+ * before that validation, at most about 300_000 each (245/300/226/240 s in production run 48252643806/1).
+ */
+export const completedMeasurementReuseMarginMs = 300_000 + 60_000 + 3 * 300_000;
 
 const sha256 = /^[a-f0-9]{64}$/u;
 const sha40 = /^[a-f0-9]{40}$/u;
@@ -651,8 +658,9 @@ export function createPreflightAttemptStore(kubectl: KubeCommand) {
 					"PREFLIGHT_ATTEMPT_RENEWAL_UNCONFIRMED");
 				const candidate = JSON.parse(Buffer.from(submission.evidence.candidate, "base64").toString("utf8"));
 				const validUntil = candidate.validUntil;
-				assert(candidate.executionId === submission.actual.operationId && Number.isSafeInteger(validUntil) && validUntil <= Date.now(),
-					"PREFLIGHT_ATTEMPT_RENEWAL_UNCONFIRMED");
+				// The complement of restoreMeasurement(): a measurement that can still be restored is never renewed.
+				assert(candidate.executionId === submission.actual.operationId && Number.isSafeInteger(validUntil) &&
+					validUntil <= Date.now() + completedMeasurementReuseMarginMs, "PREFLIGHT_ATTEMPT_RENEWAL_UNCONFIRMED");
 				const { priorAttempt, priorRetryAttempt, ...retained } = record;
 				// A crash before batch adoption can leave fully verified but unarchived capacity.
 				// Preserve that exact measurement without inventing an adoption archive.

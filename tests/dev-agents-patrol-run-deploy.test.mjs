@@ -156,13 +156,62 @@ test("an uncertain rollback readback remains a deploy blocker", async () => {
 	}
 });
 
-test("a failing chain registered by a dispatched Agent reaches the owner of an Issue waiting for that target", async () => {
+test("a failing chain no blocker routes reaches neither a waiter nor the user", async () => {
 	const SUB = "88888888-8888-4888-8888-888888888888";
+	const failing = (target, run) => ({
+		target,
+		status: "chain-failed",
+		active: [],
+		lastWrite: { run, conclusion: "failure" },
+		failure: { run },
+		findings: [{ kind: "chain-failed", detail: `最近一次写入 ${run} 失败。` }],
+		deployed: { unknown: "没有成功的 deploy 运行" },
+	});
 	const run = harness({
 		sessions: {
 			[OWNER]: { mtimeMs: Date.now() - HOUR },
 			[SUB]: { mtimeMs: Date.now() - HOUR },
 		},
+		targets: ["production"],
+		deploy: { p1: failing("p1", 77), production: failing("production", 88) },
+	});
+	try {
+		run.state("own", "811", "--session", OWNER);
+		// The releaser registered p1 without an Issue; no blocker names
+		// production. #811 waits for its PR to reach each of them.
+		run.stateAs(SUB, "blocker", "open", "deploy-p1", "--agent", "releaser");
+		for (const target of ["p1", "production"])
+			run.state(
+				...["blocker", "open", `accept-${target}-811`, "--agent", "main"],
+				...["--issue", "811", "--wait", `deployed:${target}:57`],
+			);
+		const report = await run.round();
+		assert.deepEqual(report.errors, []);
+		const routed = Object.fromEntries(
+			report.findings
+				.filter((item) => /deploy-/.test(item.key))
+				.map((item) => [item.key, [item.sessions, item.human]]),
+		);
+		assert.deepEqual(routed, {
+			"blocker-deploy-p1": [[], false],
+			"deploy-production": [[], false],
+		});
+		assert.deepEqual(run.notices(OWNER), []);
+		assert.deepEqual(run.messages, []);
+	} finally {
+		run.close();
+	}
+});
+
+test("a failing chain whose registrar is gone and whose Issue is closed is told to no other waiter", async () => {
+	const SUB = "99999999-9999-4999-8999-999999999999";
+	const run = harness({
+		sessions: {
+			[OWNER]: { mtimeMs: Date.now() - HOUR },
+			[OTHER]: { mtimeMs: Date.now() - HOUR },
+			[SUB]: { mtimeMs: Date.now() - HOUR, archived: true },
+		},
+		closed: [701],
 		deploy: {
 			p1: {
 				target: "p1",
@@ -176,19 +225,31 @@ test("a failing chain registered by a dispatched Agent reaches the owner of an I
 		},
 	});
 	try {
-		run.state("own", "811", "--session", OWNER);
-		// The releaser registered the chain without an Issue; #811 waits for
-		// its PR to reach p1.
-		run.stateAs(SUB, "blocker", "open", "deploy-p1", "--agent", "releaser");
+		run.state("own", "701", "--session", OWNER);
+		run.state("own", "702", "--session", OTHER);
+		run.state("own", "703", "--session", OTHER);
+		run.stateAs(
+			...[SUB, "blocker", "open", "deploy-p1", "--agent", "releaser"],
+			...["--issue", "701"],
+		);
+		// #702 joined the blocker and #703 waits for its PR to reach p1.
+		run.stateAs(
+			...[OTHER, "blocker", "open", "deploy-p1", "--agent", "main"],
+			...["--issue", "702"],
+		);
 		run.state(
-			...["blocker", "open", "accept-811", "--agent", "main", "--issue", "811"],
-			...["--wait", "deployed:p1:57"],
+			...["blocker", "open", "accept-703", "--agent", "main"],
+			...["--issue", "703", "--wait", "deployed:p1:57"],
 		);
-		await run.round();
+		const report = await run.round();
+		assert.deepEqual(report.errors, []);
 		assert.deepEqual(
-			run.notices(OWNER).map((item) => item.key),
-			["blocker-deploy-p1"],
+			report.findings.find((item) => item.key === "blocker-deploy-p1")
+				?.sessions,
+			[],
 		);
+		for (const session of [OWNER, OTHER])
+			assert.deepEqual(run.notices(session), [], session);
 		assert.deepEqual(run.messages, []);
 	} finally {
 		run.close();

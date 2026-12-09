@@ -377,8 +377,9 @@ test("any single adapter method that fails for a round sends nothing twice and f
 	assert.equal(settled.blockers["after-github.json"], "waiting");
 	assert.equal(last.blockers["after-github.json"], "resolved");
 	assert.notEqual(last.blockers["disk.json"], "resolved", "the disk is low");
-	for (const id of ["human|disk", "human|deploy-production"])
-		assert.ok(id in settled.sent, `the user was not told: ${id}`);
+	assert.ok("human|disk" in settled.sent, "the user was not told: human|disk");
+	// A chain failure no blocker routes is not pushed to the user (#5348).
+	assert.ok(!("human|deploy-production" in settled.sent));
 	// The takeover hands on the thread goal it read.
 	for (const state of [settled, last])
 		assert.ok(
