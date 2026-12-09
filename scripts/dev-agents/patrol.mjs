@@ -54,7 +54,6 @@ import {
 	codexQueue,
 	codexQueued,
 	codexSessions,
-	controlSocket,
 	dropNotices,
 	LEASE_HOURS,
 	lastTurnAt,
@@ -76,11 +75,11 @@ import {
 	TIMED_WAITS,
 	turnStartedSince,
 	UUID,
-	unresumedWakes,
 	updateBlocker,
 	utcNow,
 	validAsk,
 	WAIT_CONDITIONS,
+	waitingWakes,
 	wakeForNotices,
 	withLeases,
 } from "./state.mjs";
@@ -100,6 +99,9 @@ export const TAKEOVER_GRACE_MINUTES = 30;
 // waited this long unread (#5317).
 export const BACKLOG_HOURS = 2;
 export const MIN_FREE_GIB = 50;
+// A wake-up still in Codex's queue this long after a deep link opened its
+// thread is told to the user (#5473).
+export const DEEP_LINK_WAIT_MINUTES = 5;
 export const DEPLOY_TARGETS = ["production", "p1"];
 const QUEUED_ALERT_MINUTES = 60;
 const RUNNING_ALERT_MINUTES = 90;
@@ -888,7 +890,7 @@ function globalFindings(snapshot, activeSessions) {
 			sessions: [],
 		});
 	const wake = snapshot.codexWake;
-	if (wake && (wake.socket !== "ok" || wake.waiting.length > 0))
+	if (wake && wake.waiting.length > 0)
 		findings.push(wakeFinding(wake, snapshot.owners ?? {}));
 	return findings.map((item) => ({
 		human: true,
@@ -897,60 +899,35 @@ function globalFindings(snapshot, activeSessions) {
 	}));
 }
 
-const SOCKET_PROBLEMS = {
-	missing: "Codex Desktop 的 app-server 控制 socket 不存在",
-	dangling: "Codex Desktop 的 app-server 控制 socket 是悬空的符号链接",
+const isoTime = (at) => {
+	const time = Date.parse(at ?? "");
+	return Number.isFinite(time) ? utcNow(new Date(time)) : "未知时间";
 };
 
-// wakeFinding() asks the user to let stopped sessions run their wake-ups. A
-// wake-up `codex queue` queued without resuming the thread waits in Codex's
-// queue until the thread is opened in Codex Desktop, and without the control
-// socket every later one does too (#5473). It is written for the user
-// (ADR-0064) and goes away once the socket is there and no wake-up waits.
-function wakeFinding({ socket, waiting }, owners) {
-	const down = socket !== "ok";
+// wakeFinding() asks the user to let stopped sessions run their wake-ups: a
+// wake-up `codex queue` could not resume the thread for, or one still queued
+// after a deep link opened its Desktop thread, waits in Codex's queue until
+// the thread is opened by hand (#5473). It is written for the user
+// (ADR-0064) and goes away once no wake-up waits.
+function wakeFinding({ waiting }, owners) {
 	const sessions = [...waiting].sort((a, b) =>
 		a.session.localeCompare(b.session),
 	);
-	const listed = sessions.map(({ session, at }) => {
+	const listed = sessions.map(({ session, at, opened }) => {
 		const issues = Object.entries(owners)
 			.filter(([, item]) => item?.session === session)
 			.map(([issue]) => Number(issue))
 			.sort((a, b) => a - b);
-		const time = Date.parse(at ?? "");
-		return `${session}${issues.length > 0 ? `（${issueList(issues)}）` : ""} 自 ${Number.isFinite(time) ? utcNow(new Date(time)) : "未知时间"}`;
+		return `${session}${issues.length > 0 ? `（${issueList(issues)}）` : ""} 自 ${isoTime(at)}，${
+			opened
+				? `${isoTime(opened)} 用 codex:// 打开线程后仍在队列里`
+				: "线程未能 resume"
+		}`;
 	});
-	const context = [
-		...(down
-			? [
-					`${SOCKET_PROBLEMS[socket]}，\`codex queue\` 排唤醒时不带 \`--remote\`，没有本地 daemon 就不能 resume 停着的线程`,
-				]
-			: []),
-		...(listed.length > 0
-			? [`唤醒已入队但线程没有 resume：${listed.join("、")}`]
-			: []),
-		"只有用户本人能操作 Codex Desktop，巡检不代为启动 daemon、重启 Desktop 或改写 Codex 队列",
-	];
-	const recommend = [
-		...(listed.length > 0
-			? ["在 Codex Desktop 打开列出的线程，排着的唤醒随即开始回合"]
-			: []),
-		...(down
-			? [
-					"恢复 app-server 控制 socket，用 `codex app-server daemon version` 确认能连上",
-				]
-			: []),
-	];
-	const ifNot = [
-		...(listed.length > 0
-			? ["列出的会话一直停着，它们负责的 Issue 不推进"]
-			: []),
-		...(down ? ["之后排给停着的会话的唤醒也只入队、不开始回合"] : []),
-	];
 	return {
 		key: "codex-wake",
-		state: `${socket}:${sessions.map((item) => item.session).join(",")}`,
-		text: `需要你：让停着的会话收到唤醒（${context.join("；")}）。推荐：${recommend.join("；")}。不做会怎样：${ifNot.join("；")}。可回退：是；没有答复期限。处理后不用答复：巡检读到控制 socket 可连、且没有在等的唤醒后撤回本项。`,
+		state: sessions.map((item) => item.session).join(","),
+		text: `需要你：让停着的会话收到唤醒（唤醒在 Codex 队列里等：${listed.join("、")}；只有用户本人能操作 Codex Desktop 和终端，巡检不代为启动 daemon、重启 Desktop 或改写 Codex 队列）。推荐：在 Codex Desktop 打开列出的线程，排着的唤醒随即开始回合；Codex CLI 的线程在终端用 \`codex resume <线程 ID>\` 重新打开。不做会怎样：列出的会话一直停着，它们负责的 Issue 不推进。可回退：是；没有答复期限。处理后不用答复：巡检读到没有在等的唤醒后撤回本项。`,
 		sessions: [],
 	};
 }
@@ -2264,8 +2241,8 @@ export async function githubAdapter({ dir = stateDir() } = {}) {
 
 // codexDesktopAdapter() is everything one patrol round reads from or sends to this
 // machine's Codex Desktop: rollouts, goals, the launchd environment, free disk
-// space, the app-server control socket and `codex queue`. Tests pass a fake
-// with the same methods.
+// space and `codex queue` (which opens a Desktop thread it could not resume
+// through its deep link). Tests pass a fake with the same methods.
 export function codexDesktopAdapter() {
 	const home = codexHome();
 	return {
@@ -2281,9 +2258,6 @@ export function codexDesktopAdapter() {
 			return free.bavail * free.bsize;
 		},
 		queue: codexQueue({ home }),
-		// Whether `codex queue` can reach the Desktop app server to resume a
-		// thread: "ok", "missing" or "dangling" (controlSocket).
-		control: () => controlSocket({ home }),
 		// Whether Codex's queue holds a wake-up for the thread; null when the
 		// queue cannot be read.
 		inQueue: codexQueued({ home }),
@@ -2571,20 +2545,22 @@ export async function patrol({
 				writeJson(waitingPath, waiting);
 			}
 		}
-		// Wake-ups `codex queue` queued without resuming a live owner's thread
-		// that still wait in Codex's queue, and whether the control socket is
-		// there for the next ones (#5473).
+		// Wake-ups that wait in Codex's queue while a live owner's thread does
+		// not run: one `codex queue` could not resume the thread for, and one a
+		// deep link opened the thread for at least DEEP_LINK_WAIT_MINUTES ago
+		// (#5473).
 		try {
-			const socket = codex.control?.();
-			if (socket !== undefined)
-				snapshot.codexWake = {
-					socket,
-					waiting: unresumedWakes({ dir }).filter(
-						(item) =>
-							wakeable(item.session, status) &&
-							codex.inQueue(item.session) !== false,
-					),
-				};
+			const settled = now.getTime() - DEEP_LINK_WAIT_MINUTES * 60_000;
+			snapshot.codexWake = {
+				waiting: waitingWakes({ dir }).filter((item) => {
+					if (!wakeable(item.session, status)) return false;
+					if (item.unresumed) return codex.inQueue(item.session) !== false;
+					return (
+						Date.parse(item.opened) <= settled &&
+						codex.inQueue(item.session) === true
+					);
+				}),
+			};
 		} catch (error) {
 			errors.push(
 				`codex-wake: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`,
@@ -2933,7 +2909,7 @@ const usage = `用法：node scripts/dev-agents/patrol.mjs [--refresh] [--wake] 
        node scripts/dev-agents/patrol.mjs --takeover-check <原会话 ID>
        node scripts/dev-agents/patrol.mjs --takeover-done <原会话 ID> <接替对话 ID>
   --refresh  先按开发 Harness 的刷新规则刷新脚本所在的 checkout（干净且停在 detached HEAD 或本地 main 时切到最新 main 的 detached HEAD），供下一轮使用。
-  --wake     负责会话停着且有新的需要它处理的通知（卡点解除、到复查时间、补登记提醒、需派评审或检查结束）时，用 \`codex queue --resume\` 排一条不带内容的唤醒，通知由它的 hook 注入；\`CODEX_BIN\` 可指定 codex 路径。
+  --wake     负责会话停着且有新的需要它处理的通知（卡点解除、到复查时间、补登记提醒、需派评审或检查结束）时，用 \`codex queue --resume\` 排一条不带内容的唤醒，通知由它的 hook 注入；未能 resume 的 Codex Desktop 线程用 \`open "codex://threads/<线程 ID>"\` 打开一次。\`CODEX_BIN\` 可指定 codex 路径，\`CODEX_OPEN_BIN\` 可替换 \`open\`。
   --notify   需要人处理的事项通过该命令发送，消息从 stdin 传入；同一事项同一状态只发送一次。
   --dry-run  只输出发现、将写入与撤回的通知和将唤醒的会话，不写通知、不发送、不唤醒、不更新卡点和接替请求。
   --takeover-check 开接替对话前重新核对认领与本地负责关系；退出码 0 时输出一行 JSON（prompt、issues），只用其中的 prompt 开对话，否则请求退回等待。

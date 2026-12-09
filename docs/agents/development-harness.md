@@ -171,11 +171,11 @@ HEAD。这一步运行的是本地 `main` 里的 hook，所以本地 `main` 至�
 - 生产与 p1 的部署：失败、被取消且没有排队、镜像同步未成功，或排队超过 60 分钟、运行超过 90 分钟的写入。
 - 全局：GitHub 凭证失效或配额用尽，磁盘剩余不足 50 GiB，macOS 的 launchd 环境设置了 `CODEX_CLI_PATH`
   （第三方 bridge 借它接管 Desktop 的 app-server，`codex_app` 工具和 Chrome 扩展会失效）。
-- Codex 唤醒：`$CODEX_HOME/app-server-control/app-server-control.sock` 不可连（不存在或符号链接悬空），或有未 resume 的唤醒
-  仍在 Codex 队列里（读不到队列时按仍在算；只计 active 或 idle 的 Codex 会话）：给人一项，按 ADR-0064 写明请求、等待的会话
-  （带它负责的 Issue）与唤醒排上的时间、推荐步骤（在 Codex Desktop 打开这些线程，或恢复 app-server 控制 socket）、不做会怎样、
-  可回退且没有答复期限；socket 状态或等待的会话变化时再发。socket 可连且没有在等的唤醒后撤回：本项从巡检结果中消失，送达记录
-  遗忘，再出现时重新送达。巡检不启动 daemon、不重启 Codex Desktop，也不写 `queue_1.sqlite`。
+- Codex 唤醒：有未 resume 的唤醒仍在 Codex 队列里（读不到队列时按仍在算），或用 `codex://` 深链接打开线程 5 分钟后的巡检读到
+  唤醒仍在队列里（只计 active 或 idle 的 Codex 会话）：给人一项，按 ADR-0064 写明请求、等待的会话（带它负责的 Issue）、唤醒排上的
+  时间与是否打开过深链接、推荐步骤（在 Codex Desktop 打开这些线程，Codex CLI 的线程用 `codex resume <线程 ID>` 重新打开）、不做会
+  怎样、可回退且没有答复期限；等待的会话变化时再发。没有在等的唤醒后撤回：本项从巡检结果中消失，送达记录遗忘，再出现时重新送达。
+  巡检不启动 daemon、不重启 Codex Desktop、不改 Desktop 的启动环境，也不写 `queue_1.sqlite`。
 
 发现按 Issue 的负责会话写成通知。负责会话以[工作流 Spec §5.3](../architecture/SPEC-ai-native-development-workflow.md#53-issue-认领与交接)
 的认领链为准，本地 `owners.json` 是它的缓存：
@@ -233,10 +233,12 @@ HEAD。这一步运行的是本地 `main` 里的 hook，所以本地 `main` 至�
 Codex 队列里（只读查询 `$CODEX_HOME/queue_1.sqlite`，不写入）时不再排第二条，不论等多久。`codex queue` 失败、超时或被杀时
 唤醒可能已经入队，标记保留为待核实；发送中途进程退出、超过 5 分钟的发送标记同样处理。`codex queue` 只在控制 socket
 （`$CODEX_HOME/app-server-control/app-server-control.sock`）存在时带 `--remote`；它以 0 退出、但 stderr 说明消息已入队而线程
-未能 resume 时，唤醒标记记为未 resume，不算排上（`notify` 输出 `unresumed` 和 warning 的第一行）：消息留在队列里，只有在
-Codex Desktop 打开该线程后才开始回合，巡检把它报给人（见上文发现列表的 Codex 唤醒一项）。未 resume 的唤醒仍在队列里或读不到
-队列时同样不排第二条，它开始的回合照旧清除标记。唤醒不在队列里时，rollout 记录了
-标记之后开始的回合就等该回合的 hook，不重排；没有记录（被用户在 Codex Desktop 移除，或没有入队）才由下一条通知重排一条。
+未能 resume 时，按线程来源（rollout 第一行 `session_meta` 的 `originator`）处理：Codex Desktop 的根线程（不是 subagent）执行一次
+`open "codex://threads/<线程 ID>"`（`CODEX_OPEN_BIN` 可替换 `open`），让 Desktop 打开并订阅该线程、取走排着的唤醒，成功即记为
+已排唤醒（标记记下打开的时间，`notify` 输出 `opened`），失败记为未 resume；其他线程（Codex CLI 等）不打开深链接，记为未 resume。
+未 resume 的唤醒不算排上（`notify` 输出 `unresumed`，原因以 warning 的第一行开头），消息留在队列里，巡检把它报给人（见上文发现
+列表的 Codex 唤醒一项）。未 resume 的唤醒仍在队列里或读不到队列时同样不排第二条，它开始的回合照旧清除标记。
+唤醒不在队列里时，rollout 记录了标记之后开始的回合就等该回合的 hook，不重排；没有记录（被用户在 Codex Desktop 移除，或没有入队）才由下一条通知重排一条。
 用户自己输入开始的回合在唤醒已不在队列时也清除标记。读不到队列时不重排。负责会话正在跑回合（rollout 末尾最多读 64 MiB，
 最后的回合事件是开始；更长的回合按仍在运行处理）时
 不排唤醒，由 `Stop` 注入：`Stop` 已请求过再跑一轮（`stop_hook_active`）时，只在又有未读通知时再请求一轮注入它们；

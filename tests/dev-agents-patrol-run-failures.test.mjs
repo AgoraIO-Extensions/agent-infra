@@ -38,9 +38,8 @@ const FAILURES = {
 // blocker waiting on it, timed and conditioned blockers, a failing deploy chain,
 // an Issue handed over in §5.3, one whose claim names an archived session, one
 // owned by an archived session with a thread goal (a takeover), an event due in
-// round 2 (a wake-up), a low disk, a dangling Codex control socket, the
-// built-in `disk` and `github` blockers, a blocker waiting on another blocker,
-// and a deploy target the patrol scans.
+// round 2 (a wake-up), a low disk, the built-in `disk` and `github` blockers,
+// a blocker waiting on another blocker, and a deploy target the patrol scans.
 const OBJECTIVE = "推进 #907 的生产样本收集直到关闭";
 
 function world() {
@@ -49,8 +48,6 @@ function world() {
 		// p1 has a deploy blocker; production is found by the regular scan.
 		targets: ["p1", "production"],
 		freeBytes: (MIN_FREE_GIB - 10) * GIB,
-		// The Codex control socket is a dangling symbolic link (#5473).
-		control: "dangling",
 		objectives: { [GONE]: OBJECTIVE },
 		sessions: {
 			[OWNER]: { mtimeMs: recent },
@@ -380,11 +377,7 @@ test("any single adapter method that fails for a round sends nothing twice and f
 	assert.equal(settled.blockers["after-github.json"], "waiting");
 	assert.equal(last.blockers["after-github.json"], "resolved");
 	assert.notEqual(last.blockers["disk.json"], "resolved", "the disk is low");
-	for (const id of [
-		"human|disk",
-		"human|deploy-production",
-		"human|codex-wake",
-	])
+	for (const id of ["human|disk", "human|deploy-production"])
 		assert.ok(id in settled.sent, `the user was not told: ${id}`);
 	// The takeover hands on the thread goal it read.
 	for (const state of [settled, last])

@@ -9,7 +9,6 @@ import {
 	closeSync,
 	existsSync,
 	fstatSync,
-	lstatSync,
 	mkdirSync,
 	openSync,
 	readdirSync,
@@ -1001,38 +1000,81 @@ export function codexHome(env = process.env) {
 	return env.CODEX_HOME || join(homedir(), ".codex");
 }
 
-// The Desktop app server answers on the control socket; without it, codex
-// falls back to its local daemon.
-const controlSocketPath = (home) =>
-	join(home, "app-server-control", "app-server-control.sock");
-
-// controlSocket() tells whether `codex queue` can reach the Desktop app
-// server: "ok" while the control socket exists, "dangling" when its path is a
-// symbolic link whose target is gone, and "missing" otherwise.
-export function controlSocket({ home = codexHome() } = {}) {
-	const path = controlSocketPath(home);
-	if (existsSync(path)) return "ok";
-	try {
-		lstatSync(path);
-		return "dangling";
-	} catch {
-		return "missing";
-	}
-}
-
 // Without a server to resume the thread, `codex queue` still queues the
 // message and exits 0, saying so on stderr.
 const UNRESUMED_WARNING = /message was queued, but could not resume thread/i;
+const HEAD_CHUNK = 64 * 1024;
+const HEAD_MAX_BYTES = 4 * 1024 * 1024;
+
+// desktopThread() tells whether a rollout belongs to a root thread Codex
+// Desktop started: its first line is the session_meta, which names the client
+// (`originator`) and, for a subagent, the thread that spawned it (`source`).
+export function desktopThread(path) {
+	if (!path?.endsWith(".jsonl")) return false;
+	let fd;
+	try {
+		fd = openSync(path, "r");
+		let head = Buffer.alloc(0);
+		while (head.length < HEAD_MAX_BYTES && !head.includes(10)) {
+			const chunk = Buffer.alloc(HEAD_CHUNK);
+			const read = readSync(fd, chunk, 0, HEAD_CHUNK, head.length);
+			if (read === 0) break;
+			head = Buffer.concat([head, chunk.subarray(0, read)]);
+		}
+		const end = head.indexOf(10);
+		const meta = JSON.parse(
+			head.subarray(0, end < 0 ? head.length : end).toString("utf8"),
+		);
+		const source = meta.payload?.source;
+		return (
+			meta.type === "session_meta" &&
+			meta.payload?.originator === "Codex Desktop" &&
+			!(source && typeof source === "object" && "subagent" in source)
+		);
+	} catch {
+		// An unreadable rollout or one cut before its first line ends.
+		return false;
+	} finally {
+		if (fd !== undefined) closeSync(fd);
+	}
+}
+
+// codexOpen() asks Codex Desktop to open a thread through its deep link, so
+// Desktop subscribes to the thread and takes the wake-up queued for it.
+// CODEX_OPEN_BIN replaces macOS `open`.
+export function codexOpen({
+	bin = process.env.CODEX_OPEN_BIN || "open",
+	timeout = 30_000,
+} = {}) {
+	return (session) => {
+		const link = `codex://threads/${session}`;
+		const result = spawnSync(bin, [link], { encoding: "utf8", timeout });
+		return result.status === 0
+			? true
+			: `深链接 ${link} 未能打开（${bin} 退出码 ${result.status ?? result.signal ?? result.error?.code}：${
+					String(result.stderr ?? "")
+						.split("\n")
+						.find(Boolean)
+						?.slice(0, 200) ?? ""
+				}）`;
+	};
+}
 
 // codexQueue() sends one message: true once queued and the thread resumed,
 // { unresumed: <warning> } when queued without resuming the thread, else why
-// it failed.
+// it failed. A root thread of Codex Desktop that was not resumed is opened
+// once through its deep link: { opened: true } when that worked, else
+// { unresumed } with the warning and why the link failed. The Desktop app
+// server answers on the control socket; without it, codex falls back to its
+// local daemon.
 export function codexQueue({
 	home = codexHome(),
 	bin = process.env.CODEX_BIN || "codex",
 	timeout = 120_000,
+	open = codexOpen(),
+	desktop = (session) => desktopThread(codexSessions(home).get(session)?.path),
 } = {}) {
-	const socket = controlSocketPath(home);
+	const socket = join(home, "app-server-control", "app-server-control.sock");
 	return (session, message) => {
 		const args = [
 			"queue",
@@ -1046,11 +1088,24 @@ export function codexQueue({
 			args.push("--remote", `unix://${realpathSync(socket)}`);
 		const result = spawnSync(bin, args, { encoding: "utf8", timeout });
 		const lines = String(result.stderr ?? "").split("\n");
-		if (result.status === 0) {
-			const warning = lines.find((text) => UNRESUMED_WARNING.test(text));
-			return warning ? { unresumed: warning.trim().slice(0, 200) } : true;
+		if (result.status !== 0)
+			return `codex queue 退出码 ${result.status ?? result.signal ?? result.error?.code}：${lines.find(Boolean)?.slice(0, 200) ?? ""}`;
+		const warning = lines
+			.find((text) => UNRESUMED_WARNING.test(text))
+			?.trim()
+			.slice(0, 200);
+		if (!warning) return true;
+		let root = false;
+		try {
+			root = desktop(session);
+		} catch {
+			// Without its rollout the thread's client is unknown: no deep link.
 		}
-		return `codex queue 退出码 ${result.status ?? result.signal ?? result.error?.code}：${lines.find(Boolean)?.slice(0, 200) ?? ""}`;
+		if (!root) return { unresumed: warning };
+		const opened = open(session);
+		return opened === true
+			? { opened: true }
+			: { unresumed: `${warning}；${opened}` };
 	};
 }
 
@@ -1384,14 +1439,15 @@ function wakePath(dir, session) {
 
 // A wake-up stays marked until the turn it starts runs its hook, so a thread
 // never holds two. The marker is "sending" while `codex queue` runs, "queued"
-// once it reported success, "unresumed" when it queued the wake-up but could
-// not resume the thread, and "unconfirmed" when it failed, timed out or was
+// once it reported success or a deep link opened the thread it could not
+// resume, "unresumed" when it queued the wake-up but could not resume the
+// thread, and "unconfirmed" when it failed, timed out or was
 // killed, since the wake-up may have reached the queue anyway. A "sending"
 // marker older than this belongs to a send that died (`codex queue` times out
 // sooner) and counts as unconfirmed.
 const WAKE_SEND_STALE_MINUTES = 5;
 const WAKE_UNRESUMED =
-	"已排过唤醒，但 codex queue 未能 resume 线程；它留在 Codex 队列里，等用户在 Codex Desktop 打开线程";
+	"已排过唤醒，但 codex queue 未能 resume 线程；它留在 Codex 队列里，等用户在 Codex Desktop 或 CLI 打开线程";
 
 const sendingNow = (marker, now) =>
 	marker.state === "sending" &&
@@ -1461,7 +1517,7 @@ export function queueWake(
 		if (marker) {
 			if (sendingNow(marker, now)) return "另一条通知正在排唤醒";
 			// An unresumed wake-up reached the queue: it waits there until the
-			// thread is opened in Codex Desktop, and the patrol tells the user.
+			// thread is opened, and the patrol tells the user.
 			const unresumed = marker.state === "unresumed";
 			const waiting = queued(session);
 			if (waiting === true) {
@@ -1491,21 +1547,32 @@ export function queueWake(
 	if (pending) return { woke: false, reason: pending };
 	const outcome = send(session, noticeWake(token, unread));
 	const warning = outcome?.unresumed;
+	const opened = outcome?.opened === true;
 	withLock(dir, `notices-${session}`, () => {
 		const marker = readJson(path, null);
 		if (marker?.token !== token) return;
 		const state =
-			outcome === true ? "queued" : warning ? "unresumed" : "unconfirmed";
-		writeAtomic(path, `${JSON.stringify({ ...marker, state })}\n`);
+			outcome === true || opened
+				? "queued"
+				: warning
+					? "unresumed"
+					: "unconfirmed";
+		// A wake-up a deep link opened the thread for keeps when that was, so
+		// the patrol can tell one that still waits afterwards.
+		const link = opened ? { opened: now.toISOString() } : {};
+		writeAtomic(path, `${JSON.stringify({ ...marker, state, ...link })}\n`);
 	});
 	if (outcome === true) return { woke: true };
+	if (opened) return { woke: true, opened: true };
 	if (warning) return { woke: false, unresumed: true, reason: warning };
 	return { woke: false, failed: true, reason: String(outcome) };
 }
 
-// unresumedWakes() lists the wake-ups `codex queue` queued without resuming
-// their thread, with when each was sent.
-export function unresumedWakes({ dir = stateDir() } = {}) {
+// waitingWakes() lists the wake-ups that may wait in Codex's queue without
+// their thread running: those `codex queue` queued without resuming the
+// thread ("unresumed"), and those whose thread a deep link opened (with when
+// that was). Each comes with when it was sent.
+export function waitingWakes({ dir = stateDir() } = {}) {
 	const folder = join(dir, "notice-wakes");
 	if (!existsSync(folder)) return [];
 	return readdirSync(folder)
@@ -1516,9 +1583,17 @@ export function unresumedWakes({ dir = stateDir() } = {}) {
 		}))
 		.filter(
 			({ session, marker }) =>
-				SESSION_ID.test(session) && marker?.state === "unresumed",
+				SESSION_ID.test(session) &&
+				(marker?.state === "unresumed" ||
+					(marker?.state === "queued" && marker.opened)),
 		)
-		.map(({ session, marker }) => ({ session, at: marker.at }));
+		.map(({ session, marker }) => ({
+			session,
+			at: marker.at,
+			...(marker.state === "unresumed"
+				? { unresumed: true }
+				: { opened: marker.opened }),
+		}));
 }
 
 function rolloutStartedSince(id, since) {
