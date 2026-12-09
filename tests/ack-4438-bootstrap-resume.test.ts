@@ -13,6 +13,7 @@ import {
 	type ProbeJournal,
 	planBootstrapResume,
 	probeJournalSource,
+	receiptSource,
 	type Snapshot,
 } from "../deploy/ack/external-service-acceptance/bootstrap-resume.ts";
 import {
@@ -83,6 +84,7 @@ function fixture() {
 		created,
 		live,
 		writes: original.map(() => null),
+		writeSources: original.map(() => null),
 	};
 	return { original, snapshot, observed };
 }
@@ -173,6 +175,9 @@ function installedAdmissions() {
 			metadata,
 			spec: (object as { spec: unknown }).spec,
 		};
+		const receipt = snapshot.writes[index];
+		assert.ok(receipt);
+		snapshot.writeSources[index] = receiptSource(receipt);
 		snapshot.live[index] = {
 			...object,
 			metadata,

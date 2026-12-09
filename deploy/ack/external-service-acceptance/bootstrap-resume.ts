@@ -76,6 +76,7 @@ export type Snapshot = {
 	created: ObjectRecord[];
 	live: (ObjectRecord | null)[];
 	writes: (ObjectRecord | null)[];
+	writeSources?: (string | null)[];
 };
 type Stage = "repair" | "bindings" | "probe-and-plan-rbac" | "retract-probe" | "finish";
 
@@ -193,6 +194,10 @@ type PolicyPair = { declaration: ObjectRecord; live: ObjectRecord; binding: Obje
 
 export function probeJournalSource(desired: ObjectRecord[], callerSha256: string) {
 	return digest({ desired, callerSha256 });
+}
+
+export function receiptSource(receipt: ObjectRecord) {
+	return digest({ identity: identity(receipt), metadata: receipt.metadata, spec: receipt.spec });
 }
 
 function decode<T>(text: string, message: string): T {
@@ -369,6 +374,8 @@ function liveBinding(io: InstallationAdmission, expected: ObjectRecord, receipt?
 			read.metadata.generation === expected.metadata.generation &&
 		(!receipt ||
 			(same(identity(receipt), identity(expected)) &&
+				namespaceUidPattern.test(receipt.metadata.uid ?? "") &&
+				positiveInteger.test(receipt.metadata.resourceVersion ?? "") &&
 				receipt.spec !== undefined &&
 				same(receipt.spec, expected.spec) &&
 				read.metadata.uid === receipt.metadata.uid &&
@@ -672,6 +679,10 @@ export function planBootstrapResume(
 			receipt && same(identity(receipt), identity(item)),
 			`Missing or incorrect write receipt: ${item.kind}/${item.metadata.name}`,
 		);
+		if ((probeStage || recovering) && !retained) {
+			const source = snapshot.writeSources?.[index];
+			assert.ok(source && source === receiptSource(receipt), `Missing or untrusted native receipt source: ${item.metadata.name}`);
+		}
 		if (index === deploymentPolicyIndex)
 			assert.equal(receipt.metadata.uid, created[deploymentReceiptIndex].metadata.uid);
 		const generation =
@@ -705,6 +716,12 @@ export function planBootstrapResume(
 				"Missing fixed Deny Binding",
 			);
 			assert.ok(bindingReceipt.spec !== undefined && same(bindingReceipt.spec, liveDeny.spec), `Binding write receipt spec mismatch: ${item.metadata.name}`);
+			assert.ok(
+				namespaceUidPattern.test(bindingReceipt.metadata.uid ?? "") &&
+				positiveInteger.test(bindingReceipt.metadata.resourceVersion ?? "") &&
+				bindingReceipt.metadata.generation === 1,
+				`Binding write receipt metadata mismatch: ${item.metadata.name}`,
+			);
 			pairs.push({ declaration: item, live: existing, binding: liveDeny, bindingReceipt });
 		} else {
 			verifyLive(existing, retained ? before : item, receipt, generation);
