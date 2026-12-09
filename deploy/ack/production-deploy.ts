@@ -1337,6 +1337,7 @@ function connect(context: Context): void {
 
 	// Plan pins the main it reads here or the requested helm_commit; Apply keeps the Plan's commit (Spec §10.3 「部署输入」).
 	// A clone that lands on a newer main checks out the pinned commit after the production path check.
+	// Plan checks its commit against main even when the clone returned it, because main can move after the clone.
 	const main = capture(context, "git", ["ls-remote", helmRepository, "refs/heads/main"]).split(/\s+/u)[0] ?? "";
 	if (!sha40.test(main)) throw new DeployError("DEPLOY_HELM_MAIN_UNREADABLE", "cannot read the deployment repository main");
 	const planned = context.env.PLANNED_HELM_COMMIT ?? "";
@@ -1352,6 +1353,7 @@ function connect(context: Context): void {
 	if (!sha40.test(cloned)) throw new DeployError("DEPLOY_HELM_MAIN_UNREADABLE", "cannot read the deployment repository main");
 	const pinned = context.phase === "apply" ? planned : context.inputs.helmCommit ?? main;
 	if (pinned !== cloned) pinDeploymentCommit(context, pinned);
+	else if (context.phase === "plan") requireDeploymentInputs(context, pinned);
 	context.receipt.helmCommit = pinned;
 	if (!agentVolumeCommand(context.inputs.command)) context.receipt.deploymentRepositoryLayout = deploymentRepositoryLayout(context.helm);
 	if (!existsSync(join(context.helm,"agent-infra","scripts","deployment-release.mjs")))

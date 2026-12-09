@@ -1719,7 +1719,9 @@ case "$1" in
   rev-parse) cat ${JSON.stringify(join(root, "checked-out-source"))} ;;
   ls-remote) printf '%s\\trefs/heads/main\\n' "$(current_main)" ;;
   clone) if [[ "\${MAIN_MOVES_ON_CLONE:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "main-moved"))}; fi
-    rm -f ${JSON.stringify(join(root, "helm-head"))}; mkdir -p "\${@: -1}" && cp -R ${JSON.stringify(fixture)}/. "\${@: -1}/" ;;
+    rm -f ${JSON.stringify(join(root, "helm-head"))}; mkdir -p "\${@: -1}" && cp -R ${JSON.stringify(fixture)}/. "\${@: -1}/" || exit 1
+    if [[ "\${MAIN_MOVES_AFTER_CLONE:-}" == 1 ]]; then
+      current_main > ${JSON.stringify(join(root, "helm-head"))}; touch ${JSON.stringify(join(root, "main-moved"))}; fi ;;
   --no-replace-objects) case "$4" in
         rev-parse) echo ${executorTree} ;;
         cat-file) [[ "\${LEGACY_PREFLIGHT_APP:-}" != 1 ]] ;;
@@ -1742,7 +1744,8 @@ case "$1" in
           rev-parse) if [[ "$4" == --is-shallow-repository ]]; then echo false; else current_main; fi ;;
           rev-list) if [[ "$4" == --objects ]]; then echo "?${"0".repeat(40)}"; else current_main
               if [[ "\${HELM_OUTSIDE_MAIN:-}" != 1 ]]; then printf '%s\\n' "${helmSha}" "${remoteMain}"; fi; fi ;;
-          diff-tree) for path in \${HELM_CHANGED_PATHS-agent-infra/values-prod.yaml}; do printf '%s\\0' "$path"; done ;;
+          diff-tree) if [[ "$8" != "$9" ]]; then
+              for path in \${HELM_CHANGED_PATHS-agent-infra/values-prod.yaml}; do printf '%s\\0' "$path"; done; fi ;;
           *) exit 0 ;;
         esac
         exit $?
@@ -6679,6 +6682,38 @@ test("a Plan without helm_commit keeps the main it read when main moves during t
 		h.run("plan", {
 			DEPLOY_COMMAND: "deploy",
 			MAIN_MOVES_ON_CLONE: "1",
+			HELM_CHANGED_PATHS:
+				"agent-infra/values-p2.yaml agent-infra/runners/x.yaml",
+		}),
+		0,
+		h.receipt().error,
+	);
+	assert.match(h.output(), new RegExp(`^helm_commit=${helmSha}$`, "mu"));
+	assert.equal(h.receipt().helmCommit, helmSha);
+});
+
+test("a Plan checks the commit the clone returned when main moves after the clone", (t) => {
+	const moved = harness();
+	t.after(moved.cleanup);
+	assert.equal(
+		moved.run("plan", {
+			DEPLOY_COMMAND: "deploy",
+			MAIN_MOVES_AFTER_CLONE: "1",
+		}),
+		1,
+	);
+	assert.deepEqual(moved.calls(), []);
+	assert.match(
+		moved.receipt().error,
+		/DEPLOY_HELM_MAIN_MOVED: main changed 1 production path/u,
+	);
+	assert.doesNotMatch(moved.output(), /^helm_commit=/mu);
+	const h = harness();
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("plan", {
+			DEPLOY_COMMAND: "deploy",
+			MAIN_MOVES_AFTER_CLONE: "1",
 			HELM_CHANGED_PATHS:
 				"agent-infra/values-p2.yaml agent-infra/runners/x.yaml",
 		}),
