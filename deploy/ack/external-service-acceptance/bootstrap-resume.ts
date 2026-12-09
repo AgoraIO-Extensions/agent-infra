@@ -657,8 +657,7 @@ export function planBootstrapResume(
 			if (!(source && source === receiptSource(receipt))) throw controlledFailure({ phase: "api", object: item.metadata.name, result: "untrusted-receipt-source", exit: "unknown" });
 			if (!snapshot.writeSourceRoot || receiptSourceRoot(snapshot.writeSources ?? []) !== snapshot.writeSourceRoot) throw controlledFailure({ phase: "api", object: item.metadata.name, result: "receipt-source-root-drift", exit: "unknown" });
 		}
-		if (index === deploymentPolicyIndex)
-			assert.equal(receipt.metadata.uid, created[deploymentReceiptIndex].metadata.uid);
+		if (index === deploymentPolicyIndex && receipt.metadata.uid !== created[deploymentReceiptIndex].metadata.uid) throw controlledFailure({ phase: "api", object: item.metadata.name, result: "deployment-uid-mismatch", exit: "unknown" });
 		const generation =
 			item.kind === policy
 				? index === deploymentPolicyIndex && !retained
@@ -667,11 +666,7 @@ export function planBootstrapResume(
 				: item.kind === binding
 					? 1
 					: undefined;
-		assert.equal(
-			receipt.metadata.generation,
-			generation,
-			`Original write generation mismatch: ${item.metadata.name}`,
-		);
+		if (receipt.metadata.generation !== generation) throw controlledFailure({ phase: "api", object: item.metadata.name, result: "write-generation-mismatch", exit: "unknown" });
 		const existing = live[index];
 		if (item.kind === policy && admission && caller && useJournal) {
 	if (!existing) throw controlledFailure({ phase: "api", object: item.metadata.name, result: "missing-policy", exit: "unknown" });
