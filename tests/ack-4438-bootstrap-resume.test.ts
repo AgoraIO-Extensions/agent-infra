@@ -14,6 +14,7 @@ import {
 	planBootstrapResume,
 	probeJournalSource,
 	receiptSource,
+	receiptSourceRoot,
 	type Snapshot,
 } from "../deploy/ack/external-service-acceptance/bootstrap-resume.ts";
 import {
@@ -186,13 +187,15 @@ function installedAdmissions() {
 				: {}),
 		};
 	}
-	snapshot.writeSourceRoot = "protected-root-from-handoff";
+	const protectedHandoffSources = [...snapshot.writeSources];
+	snapshot.writeSourceRoot = receiptSourceRoot(protectedHandoffSources);
 	// The source root comes from an independent protected handoff fixture.
 	return { original, snapshot };
 }
 
 test("receipt source root rejects writes and sources replaced together", () => {
 	const { original, snapshot } = installedAdmissions();
+	const { io } = simulatedInstaller(snapshot);
 	const replacement = structuredClone(snapshot.writes[5]);
 	assert.ok(replacement);
 	replacement.metadata.uid = "11111111-1111-4111-8111-111111111111";
@@ -200,7 +203,13 @@ test("receipt source root rejects writes and sources replaced together", () => {
 	snapshot.writeSources[5] = receiptSource(replacement);
 	assert.throws(
 		() =>
-			planBootstrapResume("probe-and-plan-rbac", original, desired, snapshot),
+			planBootstrapResume(
+				"probe-and-plan-rbac",
+				original,
+				desired,
+				snapshot,
+				io,
+			),
 		/source root/u,
 	);
 });
@@ -546,18 +555,18 @@ test("a missing response stops before any attempted retraction or later policy",
 				snapshot,
 				io,
 			),
-		/Policy match PATCH failed/u,
+		/result=api-failed/u,
 	);
 	assert.equal(writes.length, 1);
 	assert.equal(io.journal.trials[0].opened, undefined);
 	assert.throws(
 		() =>
 			planBootstrapResume("probe-and-plan-rbac", original, desired, state, io),
-		/pending Policy trial/u,
+		/Original Policy create receipt does not match/u,
 	);
 	assert.throws(
 		() => planBootstrapResume("retract-probe", original, desired, state, io),
-		/Policy revision drift/u,
+		/Original Policy create receipt does not match/u,
 	);
 	assert.equal(writes.length, 1);
 });
@@ -579,7 +588,7 @@ test("only explicit retraction resolves an acknowledged temporary state", () => 
 				snapshot,
 				io,
 			),
-		/installer operation failed/u,
+		/phase=api/u,
 	);
 	assert.ok(io.journal.trials[0].opened);
 	assert.equal(io.journal.trials[0].closed, undefined);
@@ -587,7 +596,7 @@ test("only explicit retraction resolves an acknowledged temporary state", () => 
 	assert.throws(
 		() =>
 			planBootstrapResume("probe-and-plan-rbac", original, desired, state, io),
-		/pending Policy trial/u,
+		/Original Policy create receipt does not match/u,
 	);
 	io.request = request;
 	assert.equal(io.journal.trials[0].closed, undefined);
@@ -612,7 +621,7 @@ test("explicit retraction rejects a drifted temporary Policy", () => {
 	).matchConditions[0].expression = "drift";
 	assert.throws(
 		() => planBootstrapResume("retract-probe", original, desired, state, io),
-		/Policy revision drift/u,
+		/Original Policy create receipt does not match/u,
 	);
 	assert.equal(io.journal.trials[0].closed, undefined);
 });
