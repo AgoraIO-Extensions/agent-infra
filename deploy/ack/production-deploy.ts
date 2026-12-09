@@ -21,6 +21,7 @@ import { deploymentRepositoryHistory } from "./deployment-repository-history.ts"
 import { productionPreflightProtocolVersion, type PreflightToolSource } from "./production-template-measurement.ts";
 import { type BaselineReceipt, baselineFiles, readBaselineFile, restoreSecretBaseline, syncSecretBaseline } from "./secret-baseline.ts";
 import { deriveImageBindings, releaseImageDigests } from "./release-image-bindings.ts";
+import { deriveRetainedTemplateReleases, retainedRecordName, writeRetainedTemplateReleases } from "./retained-template-releases.ts";
 import { stepErrorCodes, stepErrorCodesText } from "./step-error-codes.ts";
 import { planFromPublication, validatePublicationRun } from "../release/image-mirror.ts";
 import { previewArtifactReader } from "../release/preview-artifact.ts";
@@ -84,6 +85,8 @@ export type Receipt = {
 	secretBaseline?: BaselineReceipt;
 	// Present only when this run derived the release's image bindings (workflow Spec §10.3).
 	imageBindings?: { baseRevision: number; baseSourceSha: string; sha256: string; rows: { api: number; worker: number } };
+	// Present only when this run appended retained template releases (workflow Spec §10.3).
+	retainedTemplates?: { baseRevision: number; releases: string[]; sha256: string };
 	evaluationStorageInput?: ProductionEvaluationReceipt;
 	sessionRecovery?: {
 		revision: number;
@@ -473,6 +476,10 @@ export function summaryMarkdown(receipt: Receipt): string {
 		const { baseRevision, baseSourceSha, sha256, rows } = receipt.imageBindings;
 		lines.push(`| Image bindings | derived from revision ${baseRevision} (${baseSourceSha}); \`${sha256}\`; ${rows.api} API and ${rows.worker} Worker rows |`);
 	}
+	if (receipt.retainedTemplates) {
+		const { baseRevision, releases, sha256 } = receipt.retainedTemplates;
+		lines.push(`| Retained templates | added ${releases.join(", ")} from revision ${baseRevision}; \`${sha256}\` |`);
+	}
 	if (receipt.images) {
 		const counts = Object.entries(receipt.images.counts).map(([status, count]) => `${count} ${status}`).join(", ");
 		const failed = receipt.images.images.filter((image) => image.status !== "present").map((image) => `${image.status} ${image.name}@${image.digest}`);
@@ -554,6 +561,8 @@ type Context = {
 	tagPublication?: { proof: string; release: DeploymentRelease };
 	// null: the deployment repository supplies this release's bindings.
 	imageBindings?: NonNullable<Receipt["imageBindings"]> | null;
+	// null: this run appends no template release to the deployment repository's list.
+	retainedTemplates?: NonNullable<Receipt["retainedTemplates"]> | null;
 	livePreflight?: Record<string, string>;
 	liveValues?: any;
 	rollbackValues?: { current: any; target: any; failedHistory?: NonNullable<Receipt["history"]> };
@@ -769,7 +778,8 @@ function tagRelease(context: Context, version: string): DeploymentRelease {
 	return release;
 }
 
-function bindReleasePlan(context: Context, revision: number, release: (DeploymentRelease & { imageBindingsSha256?: string }) | { rollbackTo: number }): void {
+function bindReleasePlan(context: Context, revision: number,
+	release: (DeploymentRelease & { imageBindingsSha256?: string; retainedTemplatesSha256?: string }) | { rollbackTo: number }): void {
 	const identity = createHash("sha256").update(JSON.stringify({ revision, release })).digest("hex");
 	if (context.phase === "apply" && context.env.PLANNED_RELEASE !== identity)
 		throw new DeployError("DEPLOY_RELEASE_MOVED", "production revision or selected publication changed after plan; start a new run");
@@ -1073,6 +1083,42 @@ function prepareImageBindings(context: Context, revision: number, live: any, rel
 	return record.sha256;
 }
 
+/**
+ * Appends the deployed revision's template release and the releases it carried to this run's
+ * `images.retainedTemplateReleases` (workflow Spec §10.3 「部署输入」). Every input is bound by the
+ * plan, so Apply writes the same record. Returns the record's SHA-256 when anything is appended.
+ */
+function prepareRetainedTemplates(context: Context, revision: number, live: any, release: DeploymentRelease): string | undefined {
+	if (context.retainedTemplates !== undefined) return context.retainedTemplates?.sha256;
+	context.retainedTemplates = null;
+	const root = join(context.helm, "agent-infra");
+	let sha256: string;
+	let releases: string[];
+	try {
+		// Only the executor writes this release's record; a committed one is refused.
+		if (lstatSync(join(root, ".secrets", "prod", "release-config", release.source.sha, retainedRecordName), { throwIfNoEntry: false }))
+			throw new Error("retained template release record is committed");
+		// A legacy release without deploymentRelease keeps the deployment repository's list.
+		if (revision <= 0 || !live.deploymentRelease) return undefined;
+		const deployed = validateDeploymentRelease(live.deploymentRelease);
+		// Without an adopted baseline the carried releases are unknown, so the revision is no base.
+		if (!deployed.secretBaselineSha256) throw new Error("the deployed revision has no adopted secret baseline");
+		// Only a verified baseline without the record carries no releases; an unreadable baseline fails.
+		const record = readBaselineFile(deployed.secretBaselineSha256,
+			join("release-config", deployed.source.sha, retainedRecordName), baselineKubectl(context));
+		const derived = deriveRetainedTemplateReleases({ lane: readFileSync(join(root, "environments", "prod", "lane.json")), record,
+			deployed: deployed.manifests["templates-amd64"], selectedSha: release.source.sha });
+		if (!derived) return undefined;
+		sha256 = writeRetainedTemplateReleases(root, release.source.sha, derived);
+		releases = derived.releases.map(entry => entry.commitSha);
+	} catch {
+		throw new DeployError("DEPLOY_RETAINED_TEMPLATES_INVALID", "cannot retain the deployed revision's template releases");
+	}
+	appendFileSync(context.log, `\nretained template releases derived from revision ${revision}: ${sha256}\n`);
+	context.retainedTemplates = context.receipt.retainedTemplates = { baseRevision: revision, releases, sha256 };
+	return sha256;
+}
+
 function prepareRelease(context: Context, lane: ProductionLane): void {
 	const command = context.inputs.command;
 
@@ -1177,8 +1223,11 @@ function prepareRelease(context: Context, lane: ProductionLane): void {
 	const { secretBaselineSha256: _baseline, secretBaselineReleaseScoped: _scope, environmentCommit: _env, ...publication } = release;
 	const ordinaryDeploy = command === "deploy" && !context.inputs.resume && !context.inputs.publicationPrepare && !context.inputs.publicationForward;
 	const imageBindingsSha256 = command === "diff" || ordinaryDeploy ? prepareImageBindings(context, active.revision, live, release) : undefined;
+	const retainedTemplatesSha256 = command === "diff" || ordinaryDeploy ? prepareRetainedTemplates(context, active.revision, live, release) : undefined;
 	// Apply derives again in its own checkout; a different base or receipt changes this identity.
-	bindReleasePlan(context, active.revision, imageBindingsSha256 ? { ...publication, imageBindingsSha256 } : publication);
+	bindReleasePlan(context, active.revision, imageBindingsSha256 || retainedTemplatesSha256 ? {
+		...publication, ...(imageBindingsSha256 && { imageBindingsSha256 }), ...(retainedTemplatesSha256 && { retainedTemplatesSha256 }),
+	} : publication);
 	if (context.phase === "plan" && ordinaryDeploy) {
 		// Only the public source and digests of the selected workload roles leave the runner.
 		const manifests = Object.fromEntries(Object.entries(manifestKeys).map(([name, roles]) => [name, {

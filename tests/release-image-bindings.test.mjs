@@ -265,7 +265,8 @@ test("a baseline file is read from the current or a retained adopted baseline", 
 			() => {},
 			() => {},
 		);
-	assert.equal(readBaselineFile("0".repeat(64), path, kube), undefined);
+	const missing = /deployed secret baseline does not match the cluster copy/u;
+	assert.throws(() => readBaselineFile("0".repeat(64), path, kube), missing);
 	const first = sync([]);
 	writeFileSync(join(root, path), "second");
 	const second = sync([first.sha256]);
@@ -274,7 +275,7 @@ test("a baseline file is read from the current or a retained adopted baseline", 
 		"second",
 	);
 	assert.equal(readBaselineFile(first.sha256, path, kube)?.toString(), "first");
-	assert.equal(readBaselineFile("0".repeat(64), path, kube), undefined);
+	assert.throws(() => readBaselineFile("0".repeat(64), path, kube), missing);
 	assert.equal(
 		readBaselineFile(second.sha256, "release-config/missing.json", kube),
 		undefined,
