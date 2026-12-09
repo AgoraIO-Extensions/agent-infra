@@ -700,13 +700,12 @@ export function planBootstrapResume(
 			const liveDeny = live[index + 1];
 			const bindingReceipt = writes[index + 1];
 			if (!(liveDeny && bindingReceipt && liveDeny.kind === binding && liveDeny.metadata.name === item.metadata.name)) throw controlledFailure({ phase: "admission", object: item.metadata.name, result: "missing-deny-binding", exit: "unknown" });
-			assert.ok(bindingReceipt.spec !== undefined && same(bindingReceipt.spec, liveDeny.spec), `Binding write receipt spec mismatch: ${item.metadata.name}`);
-			assert.ok(
+			if (!(bindingReceipt.spec !== undefined && same(bindingReceipt.spec, liveDeny.spec))) throw controlledFailure({ phase: "admission", object: item.metadata.name, result: "binding-spec-mismatch", exit: "unknown" });
+			if (!(
 				namespaceUidPattern.test(bindingReceipt.metadata.uid ?? "") &&
 				positiveInteger.test(bindingReceipt.metadata.resourceVersion ?? "") &&
-				bindingReceipt.metadata.generation === 1,
-				`Binding write receipt metadata mismatch: ${item.metadata.name}`,
-			);
+				bindingReceipt.metadata.generation === 1
+			)) throw controlledFailure({ phase: "admission", object: item.metadata.name, result: "binding-receipt-metadata-mismatch", exit: "unknown" });
 			pairs.push({ declaration: item, live: existing, binding: liveDeny, bindingReceipt });
 		} else {
 			verifyLive(existing, retained ? before : item, receipt, generation);
@@ -718,7 +717,7 @@ export function planBootstrapResume(
 	let patch: ReturnType<typeof deploymentPolicyPatch> | undefined;
 	if (stage === "repair") {
 		const existing = live[deploymentPolicyIndex];
-		assert.ok(existing?.metadata.uid && existing.metadata.resourceVersion);
+		if (!(existing?.metadata.uid && existing.metadata.resourceVersion)) throw controlledFailure({ phase: "patch", object: desired[deploymentPolicyIndex].metadata.name, result: "missing-deployment-revision", exit: "unknown" });
 		patch = deploymentPolicyPatch(
 			existing.metadata.uid,
 			existing.metadata.resourceVersion,
