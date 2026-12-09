@@ -3430,6 +3430,94 @@ test("ACS preflight checks compute identity and narrowly accepts the provider st
 	);
 });
 
+test("ACS SDK preflight accepts only the provider Pod ephemeral-storage allowance", () => {
+	const acsJob = (request, limit) => ({
+		...executorJob,
+		codexSessionExecutor: undefined,
+		transport: "paseo-sdk-pod",
+		sessionRuntimePlacement: { architecture: "amd64", compute: "acs" },
+		resources: {
+			requests: {
+				...executorJob.resources.requests,
+				"ephemeral-storage": request,
+			},
+			limits: { ...executorJob.resources.limits, "ephemeral-storage": limit },
+		},
+		expectedResourceLimits: {
+			...executorJob.expectedResourceLimits,
+			"ephemeral-storage": limit,
+		},
+	});
+	// #5476 AC-1: after creation, ACS raises one container's request to the
+	// rest of the 30Gi Pod allowance and drops that container's limit.
+	const readback = (job, { container = 0, delta = 0 } = {}) => {
+		const fixture = executorFixture(job);
+		if (job.sessionRuntimePlacement)
+			fixture.observed.metadata.annotations = {
+				...fixture.observed.metadata.annotations,
+				"alibabacloud.com/instance-id": "acs-sdk01",
+				"alibabacloud.com/pod-ephemeral-storage": "30Gi",
+			};
+		const containers = fixture.observed.spec.containers;
+		const others = containers.reduce(
+			(sum, { resources }, index) =>
+				index === container
+					? sum
+					: sum + Number(resources.requests["ephemeral-storage"]),
+			0,
+		);
+		const resources = containers[container].resources;
+		resources.requests["ephemeral-storage"] = String(
+			30 * 1024 ** 3 - others + delta,
+		);
+		delete resources.limits["ephemeral-storage"];
+		return fixture;
+	};
+	const job = acsJob("5Gi", "8Gi");
+	assert.doesNotThrow(() => validateTemplatePreflightJob(job));
+	const accepted = readback(job);
+	assert.equal(
+		accepted.rendered.pod.spec.containers[1].resources.requests[
+			"ephemeral-storage"
+		],
+		"2684354560",
+	);
+	assert.doesNotThrow(accepted.observe);
+	assert.deepEqual(accepted.observed.spec.containers[0].resources, {
+		requests: {
+			...accepted.rendered.pod.spec.containers[0].resources.requests,
+			"ephemeral-storage": "29527900160",
+		},
+		limits: {
+			cpu: accepted.rendered.pod.spec.containers[0].resources.limits.cpu,
+			memory: accepted.rendered.pod.spec.containers[0].resources.limits.memory,
+		},
+	});
+	assert.throws(
+		readback({ ...job, sessionRuntimePlacement: undefined }).observe,
+		/EXECUTOR_LAYOUT_DRIFT/u,
+	);
+	for (const options of [{ delta: 1 }, { delta: -1 }, { container: 1 }])
+		assert.throws(readback(job, options).observe, /EXECUTOR_LAYOUT_DRIFT/u);
+	const changedLimit = readback(job);
+	changedLimit.observed.spec.containers[0].resources.limits[
+		"ephemeral-storage"
+	] = "30Gi";
+	assert.throws(changedLimit.observe, /EXECUTOR_LAYOUT_DRIFT/u);
+	const droppedLimit = executorFixture(job);
+	delete droppedLimit.observed.spec.containers[0].resources.limits[
+		"ephemeral-storage"
+	];
+	assert.throws(droppedLimit.observe, /EXECUTOR_LAYOUT_DRIFT/u);
+	const changedCpu = readback(job);
+	changedCpu.observed.spec.containers[0].resources.requests.cpu = "2";
+	assert.throws(changedCpu.observe, /EXECUTOR_LAYOUT_DRIFT/u);
+	assert.throws(
+		readback(acsJob("40Gi", "48Gi")).observe,
+		/EXECUTOR_LAYOUT_DRIFT/u,
+	);
+});
+
 test("template CLI follows the live Worker binding through rollback in the trial namespace", async (t) => {
 	const dir = await mkdtemp(join(tmpdir(), "ack-template-trial-"));
 	t.after(() => rm(dir, { recursive: true, force: true }));
