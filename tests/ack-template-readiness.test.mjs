@@ -3739,6 +3739,9 @@ test("ACS SDK preflight accepts only the provider Pod ephemeral-storage allowanc
 	const otherTransportReadback = readback(otherTransportJob);
 	otherTransportJob.transport = "other";
 	assert.throws(otherTransportReadback.observe, /EXECUTOR_LAYOUT_DRIFT/u);
+	const initContainerReadback = readback(job);
+	initContainerReadback.observed.spec.initContainers = [{ name: "unexpected-init" }];
+	assert.throws(initContainerReadback.observe, /EXECUTOR_LAYOUT_DRIFT/u);
 	for (const options of [{ delta: 1 }, { delta: -1 }, { container: 1 }])
 		assert.throws(readback(job, options).observe, /EXECUTOR_LAYOUT_DRIFT/u);
 	const changedLimit = readback(job);
