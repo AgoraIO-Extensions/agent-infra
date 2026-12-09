@@ -21,6 +21,7 @@ type OriginalReceipt = {
 	helmCommit: string; sourceSha: string; version: string; publication: { runId: number; attempt: number };
 	approval: Approval; steps: Step[]; preflight: string; passed: boolean; revisionBefore: number; revisionAfter: number;
 	images?: { passed: boolean; images: Array<{ name: string; digest: string; status: string }> };
+	executor?: { dispatchSha?: string; sha?: string; relation?: string };
 	error?: string; log?: string; logNamespace?: string;
 };
 type NativeJob = {
@@ -98,6 +99,12 @@ export function originalPublicationRun(reference: Reference, reader: Reader) {
 		["reuse", "import", "measured"].includes(apply.preflight) &&
 		candidate.target === "production" && candidate.status === "queued" && candidate.sourceSha === plan.sourceSha &&
 		candidate.writerRun === run && candidate.writerAttempt === attempt, "original plan, candidate and apply do not describe the same completed Helm upgrade");
+	// The planner ran from the executor that the original receipts name; older receipts ran the dispatch commit.
+	const ran = plan.executor;
+	requireEvidence(isDeepStrictEqual(ran, apply.executor) && (ran === undefined || (ran?.dispatchSha === source.head_sha &&
+		typeof ran.sha === "string" && sha40.test(ran.sha) &&
+		(ran.relation === "app-source" ? ran.sha === plan.sourceSha : ran.relation === "dispatch-transition" && ran.sha === source.head_sha))),
+	"original executor does not match its deployment attempt");
 
 	const listing = reader.json(`${runPath}/jobs?per_page=100`);
 	const jobs: NativeJob[] = listing.jobs;
@@ -123,7 +130,7 @@ export function originalPublicationRun(reference: Reference, reader: Reader) {
 	const writer = job("Apply", "failure", ["Download trusted executor code", "Upload apply receipt"]);
 	const matches = [...reader.jobLog(writer.id).matchAll(/^\S+\s+PLANNED_DEPLOY_IDENTITY: (direct-oidc|service-account)\r?$/gmu)];
 	requireEvidence(matches.length === 1, "original apply identity is unreadable");
-	const planner = reader.json(`contents/deploy/ack/template-publication-deploy.ts?ref=${source.head_sha}`);
+	const planner = reader.json(`contents/deploy/ack/template-publication-deploy.ts?ref=${ran?.sha ?? source.head_sha}`);
 	requireEvidence(planner.type === "file" && sha40.test(planner.sha), "original publication planner source is unreadable");
 	return { plan, apply, writer, identity: matches[0][1], planner: planner.sha as string, executor: source.head_sha, artifacts };
 }

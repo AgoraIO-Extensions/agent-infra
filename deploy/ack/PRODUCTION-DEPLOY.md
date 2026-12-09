@@ -1,7 +1,8 @@
 # 生产部署执行器
 
 `Deploy production` workflow 在 ACK 集群内的临时 runner（标签 `agent-infra-deploy`）上执行 Helm
-部署仓库的环境配置与 `agent-infra/deploy.sh prod <command>`，chart 来自执行器同一 main 提交。部署逻辑正按
+部署仓库的环境配置与 `agent-infra/deploy.sh prod <command>`，chart 与执行器来自同一提交，按
+[工作流 Spec §10.3「源码传输」](../../docs/architecture/SPEC-ai-native-development-workflow.md#103-生产部署执行器)选定。部署逻辑正按
 [ADR-0061](../../docs/adr/0061-keep-deploy-logic-in-this-repository.md) 分批迁入本仓库，迁移完成的命令由执行器直接运行。规则以
 [工作流 Spec §10.3](../../docs/architecture/SPEC-ai-native-development-workflow.md#103-生产部署执行器)
 为准，本文只说明用法。
@@ -187,6 +188,8 @@ node --test --test-name-pattern='exact API image reads the signed bytes' tests/p
 ## 读取结果
 
 Summary 和 Artifact `deploy-plan-receipt-*`、`deploy-apply-receipt-*` 记录发布 tag、提交、revision、计数和结论。
+回执的 `executor` 记录派单提交 `dispatchSha`、实际运行的执行器提交 `sha` 与 `relation`：`app-source` 为 App 源提交，
+`dispatch-transition` 表示 App 源提交不含 `deploy/ack/app-executor.json`、沿用派单提交，`dispatch` 为不渲染 App 的命令。
 `diff` 与 `deploy` 还记录部署入口在比较或写入前的内部 Registry 核对：每个渲染 digest 的镜像名（不含
 Registry 主机）、digest 与状态；任一 digest 缺失时该步骤失败，不写集群。`deploy` 与 `status` 记录本 lane
 ImageCache 按状态的计数；部署不等待缓存 Ready。
@@ -258,6 +261,9 @@ kubectl -n <回执中的命名空间> get secret deploy-log-<run id>-<attempt>-<
 执行器启动使用官方 codeload 的固定 main SHA 归档和 runner 自带 Node.js 24，
 执行脚本前通过 GitHub API 核对请求 SHA 与归档完整 tree。
 App source 归档必须还原已验证的 commit SHA 与完整 tree，保留精确源码与干净工作树检查。
+`deploy`、`diff`、`verify`、`accept` 在 App source 校验通过后改由该源提交中的执行器完成；源提交不含
+`deploy/ack/app-executor.json` 时沿用派单提交，规则见
+[工作流 Spec §10.3「源码传输」](../../docs/architecture/SPEC-ai-native-development-workflow.md#103-生产部署执行器)。
 工具下载通过官方 API 的固定 release asset ID，仍以已固定 SHA-256 校验；不改变 Registry 或审批规则。
 
 ## 复制已有 Helm 历史
