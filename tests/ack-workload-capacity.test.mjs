@@ -1564,7 +1564,11 @@ test("Codex SDK ACS capacity accepts only the provider Pod ephemeral-storage all
 		requests: { ...half.requests, "ephemeral-storage": request },
 		limits: { cpu: half.limits.cpu, memory: half.limits.memory },
 	});
-	const verify = (runtime, companion = half, placement = { architecture: "amd64", compute: "acs" }) =>
+	const verify = (
+	runtime,
+	companion = half,
+	placement = { architecture: "amd64", compute: "acs" },
+) =>
 		assertSdkCapacityContainers(
 			{
 				observedContainerResources: [
