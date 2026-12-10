@@ -865,12 +865,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 		let admission: InstallationAdmission | undefined;
 		if (stage === "probe-and-plan-rbac" || stage === "retract-probe" || stage === "finish") {
 			const kubeconfig = process.env.ACK_4438_INSTALLER_KUBECONFIG;
-			assert.ok(
-				kubeconfig && originalCallerPath && journalPath,
-				"Original installer kubeconfig, caller receipt and journal are required",
-			);
+			if (!(kubeconfig && originalCallerPath && journalPath)) throw controlledFailure({ phase: "journal", object: "installer", result: "missing-context", exit: "unknown" });
 			const callerSha256 = readFileSync(originalCallerPath, "utf8").trim();
-			assert.ok(/^[a-f0-9]{64}$/u.test(callerSha256), "Invalid installer fingerprint receipt");
+			if (!/^[a-f0-9]{64}$/u.test(callerSha256)) throw controlledFailure({ phase: "api", object: "installer", result: "invalid-fingerprint", exit: "unknown" });
 			const file = protectedJournal(
 				journalPath,
 				probeJournalSource(desired, callerSha256),
