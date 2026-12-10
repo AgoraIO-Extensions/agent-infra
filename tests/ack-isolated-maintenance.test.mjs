@@ -123,6 +123,12 @@ test("the isolated namespace UID and bootstrap installation are mandatory", () =
 			/^Error: ACK_4405_TARGET_MISMATCH$/u,
 		);
 	}
+	for (const invalidSource of ["", "f".repeat(39)]) {
+		assert.throws(
+			() => assertTarget(target, invalidSource, cluster, installed),
+			/^Error: ACK_4405_TARGET_MISMATCH$/u,
+		);
+	}
 });
 
 const ghcr = "ghcr.io/agoraio-extensions/agent-infra";

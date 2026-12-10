@@ -2,9 +2,8 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import {
-	cp,
 	mkdir,
 	mkdtemp,
 	readdir,
@@ -19,17 +18,18 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
-import { parse, parseAllDocuments } from "yaml";
+import { parseAllDocuments } from "yaml";
 import { prepareBootstrapInputs } from "../deploy/ack/bootstrap-inputs.ts";
 import { bootstrapLogin } from "../deploy/ack/bootstrap-login.ts";
 import { configurationMount } from "../deploy/ack/configuration-source-preflight.ts";
 import {
 	assertMaintenanceSource,
 	renderRecoveryPreparation,
-	verifyRecoveryPreparationRun,
+	verifyRecoveryAdoptionRun,
 } from "../deploy/ack/isolated-maintenance.ts";
 import {
 	originalCodexRecoveryStatus,
+	readRecoveryAdoptionRequest,
 	recoverOriginalCodex,
 } from "../deploy/ack/isolated-recovery-adoption.ts";
 import {
@@ -38,7 +38,6 @@ import {
 	recoveryAdoptionPreparationKey,
 	recoveryPublication,
 } from "../deploy/ack/isolated-recovery-candidate.ts";
-import { planOriginalRecoveryUpgrade } from "../deploy/ack/isolated-recovery-helm-plan.ts";
 import { publishRuntimeInputs } from "../deploy/ack/runtime-inputs.ts";
 import { prepareReserveInput } from "../deploy/ack/session-reserve-inputs.ts";
 import { templatePreflightValidationReceipt } from "../deploy/ack/template-validation.mjs";
@@ -51,8 +50,6 @@ import {
 	sessionSandboxResourceCostsV1,
 	workloadResourceConfigurationHashV1,
 } from "../packages/platform-core/src/workload-resource-configuration.ts";
-
-import { runRecoveryPlanCli } from "./support/ack-recovery-plan-cli.mjs";
 
 const source = "a".repeat(40);
 const codexRepository =
@@ -5131,8 +5128,6 @@ async function namedHelmDryRun(
 		apiVersion: "v1",
 		type: "helm.sh/release.v1",
 		metadata: {
-			uid: "original-release-uid",
-			resourceVersion: "30",
 			name: historyName,
 			namespace,
 			labels: {
@@ -5170,41 +5165,16 @@ async function namedHelmDryRun(
 			return { name, versions: [entry], preferredVersion: entry };
 		});
 	const api = new Map([
+		["/version", { gitVersion: "v1.36.1", major: "1", minor: "36" }],
 		[
-			"/openapi/v3",
+			"/openapi/v2",
 			{
-				paths: Object.fromEntries(
-					[...resources.keys()].map((version) => [
-						groupPath(version).slice(1),
-						{
-							serverRelativeURL: `/openapi/v3${groupPath(version)}?hash=ABC123`,
-						},
-					]),
-				),
+				swagger: "2.0",
+				info: { title: "Kubernetes", version: "v1.36.1" },
+				paths: {},
+				definitions: {},
 			},
 		],
-		...[...resources].map(([apiVersion, list]) => [
-			`/openapi/v3${groupPath(apiVersion)}`,
-			{
-				openapi: "3.0.0",
-				paths: Object.fromEntries(
-					[...list.values()].map(({ kind, name }) => {
-						const [group, version] =
-							apiVersion === "v1" ? ["", "v1"] : apiVersion.split("/");
-						return [
-							`${groupPath(apiVersion)}/namespaces/{namespace}/${name}/{name}`,
-							{
-								patch: {
-									"x-kubernetes-group-version-kind": { group, version, kind },
-									parameters: [{ name: "fieldValidation", in: "query" }],
-								},
-							},
-						];
-					}),
-				),
-			},
-		]),
-		["/version", { gitVersion: "v1.36.1", major: "1", minor: "36" }],
 		["/api", { apiVersion: "v1", kind: "APIVersions", versions: ["v1"] }],
 		[
 			"/apis",
@@ -5220,16 +5190,26 @@ async function namedHelmDryRun(
 			},
 		]),
 	]);
-	let allowHistoryCollection = false;
-	const namedResponses = new Map();
 	const server = createServer((request, response) => {
 		const { pathname, searchParams } = new URL(request.url, "http://127.0.0.1");
+		if (pathname === "/openapi/v2") {
+			requests.push({
+				method: request.method,
+				pathname,
+				selector: undefined,
+				code: 200,
+			});
+			response.writeHead(200, { "content-type": "application/octet-stream" });
+			response.end(Buffer.from([0x0a, 0x00]));
+			return;
+		}
 		const selector = searchParams.get("labelSelector");
 		let code = 200;
 		let result = api.get(pathname) ?? current.get(pathname);
 		if (request.method !== "GET") code = 403;
 		else if (pathname === secretPath) {
-			if (allowHistoryCollection && selector === `name=${release},owner=helm`)
+			const labels = new Set(selector?.split(","));
+			if (labels.has("owner=helm") && labels.has(`name=${release}`))
 				result = { apiVersion: "v1", kind: "SecretList", items: [history] };
 			else code = 403;
 		} else if (
@@ -5237,27 +5217,7 @@ async function namedHelmDryRun(
 			!allowed.has(pathname.split("/").at(-1))
 		)
 			code = 403;
-		if (code === 200 && !result) {
-			const forced = namedResponses.get(pathname);
-			if (forced) {
-				requests.push({
-					method: request.method,
-					pathname,
-					selector,
-					code: forced.code,
-				});
-				response.writeHead(forced.code, {
-					"content-type": forced.contentType ?? "application/json",
-				});
-				response.end(
-					typeof forced.body === "string"
-						? forced.body
-						: JSON.stringify(forced.body),
-				);
-				return;
-			}
-			code = 404;
-		}
+		if (code === 200 && !result) code = 404;
 		requests.push({ method: request.method, pathname, selector, code });
 		response.writeHead(code, { "content-type": "application/json" });
 		response.end(
@@ -5270,13 +5230,6 @@ async function namedHelmDryRun(
 							status: "Failure",
 							reason: code === 403 ? "Forbidden" : "NotFound",
 							message: `${code === 403 ? "Secret GET forbidden" : "not found"}: ${pathname}`,
-							...(code === 404 &&
-								pathname.startsWith(`${secretPath}/`) && {
-									details: {
-										kind: "secrets",
-										name: pathname.split("/").at(-1),
-									},
-								}),
 							code,
 						},
 			),
@@ -5308,14 +5261,13 @@ async function namedHelmDryRun(
 		}),
 		{ mode: 0o600 },
 	);
-	const run = async (values, useCollection = false, upgradeChart = chart) => {
-		allowHistoryCollection = useCollection;
+	const run = async (values) => {
 		const proc = spawn(
 			binary,
 			[
 				"upgrade",
 				release,
-				upgradeChart,
+				chart,
 				"--namespace",
 				namespace,
 				"--kubeconfig",
@@ -5343,33 +5295,10 @@ async function namedHelmDryRun(
 		proc.stdin.on("error", () => {});
 		proc.stdin.end(values);
 		const [status] = await once(proc, "close");
-		if (status !== 0)
-			throw Object.assign(new Error(stderr), { exitCode: status });
+		assert.equal(status, 0, stderr);
 		return JSON.parse(stdout);
 	};
-	const plan = async (values, configurationSecrets, upgradeChart = chart) =>
-		planOriginalRecoveryUpgrade({
-			directory: await mkdtemp(join(directory, "helm-plan-")),
-			helm: binary,
-			chart: upgradeChart,
-			release,
-			namespace,
-			values,
-			history,
-			configurationSecrets,
-			target: { server: new URL(`http://127.0.0.1:${server.address().port}`) },
-		});
-	return {
-		namedResponses,
-		allowed,
-		binary,
-		history,
-		plan,
-		requests,
-		run,
-		secretPath,
-		api: `http://127.0.0.1:${server.address().port}`,
-	};
+	return { allowed, binary, requests, run, secretPath };
 }
 
 for (const outcome of [
@@ -5396,7 +5325,7 @@ for (const outcome of [
 	test(`4405 first adoption uses the assembled Chart and real readiness getter: ${outcome}`, {
 		skip:
 			outcome === "adopted-original-api" &&
-			!process.env.PLATFORM_LOCAL_DOCKER_CONTEXT,
+			!Reflect.get(process.env, "PLATFORM_LOCAL_DOCKER_CONTEXT"),
 	}, async (t) => {
 		const { f, namespace, trusted, entry, activeImage, sourceBytes } =
 			await recoveryFixture(t);
@@ -5564,22 +5493,7 @@ for (const outcome of [
 		const directory = await mkdtemp(join(tmpdir(), "ack-4405-first-adoption-"));
 		t.after(() => rm(directory, { recursive: true, force: true }));
 		const repositoryRoot = join(import.meta.dirname, "..");
-		const executorChart = join(repositoryRoot, "deploy/ack/chart");
-		const chart = laterIntent ? join(directory, "r30-chart") : executorChart;
-		if (laterIntent) {
-			await cp(executorChart, chart, { recursive: true });
-			for (const component of ["api", "worker"]) {
-				const file = join(chart, "templates", `${component}.yaml`);
-				const current = await readFile(file, "utf8");
-				const original = current.replace(
-					"            - name: PLATFORM_SESSION_RECOVERY_WRITER_POD_UID\n" +
-						"              valueFrom: {fieldRef: {fieldPath: metadata.uid}}\n",
-					"",
-				);
-				assert.notEqual(current, original);
-				await writeFile(file, original);
-			}
-		}
+		const chart = join(repositoryRoot, "deploy/ack/chart");
 		const release = "ack4519-d215";
 		const publicationId = "prepared-codex-recovery";
 		const validationKey = "template-validation-codex.json";
@@ -5592,13 +5506,13 @@ for (const outcome of [
 					return item.toJSON();
 				})
 				.filter(Boolean);
-		const helm = (values, upgrade = false, renderChart = chart) =>
+		const helm = (values, upgrade = false) =>
 			execFileSync(
 				"helm",
 				[
 					"template",
 					release,
-					renderChart,
+					chart,
 					"--namespace",
 					namespace,
 					"--kube-version",
@@ -5658,10 +5572,7 @@ validationContext,loadValidation:async()=>json("${validationKey}")}]});
 			storageSize: f.capacity.storageSize,
 			storageClassName: f.capacity.storageClassName,
 		};
-		const runtimeHostDigest = `sha256:${"9".repeat(64)}`;
 		const workerModule = `${preface}
-const runtimeDigest = "${runtimeHostDigest}";
-if(runtimeDigest!=="${runtimeHostDigest}") throw Error("runtime image drift");
 import {createRequire} from "node:module";
 import {join} from "node:path";
 const require=createRequire(import.meta.url);
@@ -5689,7 +5600,6 @@ export const workloadInput={
 			images: {
 				api: `registry.example/platform-api@sha256:${"a".repeat(64)}`,
 				worker: `registry.example/platform-worker@sha256:${"b".repeat(64)}`,
-				runtimeHost: { digest: runtimeHostDigest },
 			},
 			sigCorePilot: "new",
 			sigCoreSdkTrialImage: activeImage,
@@ -5740,45 +5650,17 @@ export const workloadInput={
 				},
 			},
 		};
-		const chartEntries = async (prefix) =>
-			Promise.all(
-				(
-					await readdir(join(chart, prefix), {
-						recursive: true,
-						withFileTypes: true,
-					})
-				)
-					.filter((entry) => entry.isFile())
-					.map(async (entry) => {
-						const path = join(entry.parentPath, entry.name);
-						return {
-							name: path.slice(chart.length + 1),
-							data: b64(await readFile(path)),
-						};
-					}),
-			);
 		const previous = {
-			secret: { metadata: { uid: "r30-uid", resourceVersion: "30" } },
 			record: {
 				name: release,
 				namespace,
-				chart: {
-					metadata: parse(await readFile(join(chart, "Chart.yaml"), "utf8")),
-					values: parse(await readFile(join(chart, "values.yaml"), "utf8")),
-					schema: b64(await readFile(join(chart, "values.schema.json"))),
-					templates: await chartEntries("templates"),
-					files: await chartEntries("files"),
-				},
+				chart: { metadata: { name: "agent-infra-ack" } },
 				version: 30,
 				info: { status: "deployed" },
 				config: values,
 				manifest: helm(values),
 			},
 		};
-		const releaseDigest = (record) =>
-			"sha256:" +
-			createHash("sha256").update(JSON.stringify(record)).digest("hex");
-		previous.digest = releaseDigest(previous.record);
 		const premature = structuredClone(values);
 		premature.automaticTemplatePublication.publicationIds = {
 			codex: publicationId,
@@ -6113,23 +5995,29 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 			},
 			pvc: { name: "c1-original", uid: "original-pvc" },
 		};
-		const protectedEnvironment = (sha, command) => ({
-			GITHUB_REPOSITORY: "AgoraIO-Extensions/agent-infra",
-			GITHUB_EVENT_NAME: "workflow_dispatch",
-			GITHUB_REF: "refs/heads/main",
-			GITHUB_REF_PROTECTED: "true",
-			GITHUB_WORKFLOW_REF:
-				"AgoraIO-Extensions/agent-infra/.github/workflows/maintain-ack-4405.yml@refs/heads/main",
-			GITHUB_SHA: sha,
-			ACK_4405_COMMAND: command,
-		});
+		const requestInput = (value = request) =>
+			readRecoveryAdoptionRequest(Buffer.from(JSON.stringify(value)));
+
 		const protectedExecution = (sha, command) => {
-			const env = protectedEnvironment(sha, command);
+			const env = {
+				GITHUB_REPOSITORY: "AgoraIO-Extensions/agent-infra",
+				GITHUB_EVENT_NAME: "workflow_dispatch",
+				GITHUB_REF: "refs/heads/main",
+				GITHUB_REF_PROTECTED: "true",
+				GITHUB_WORKFLOW_REF:
+					"AgoraIO-Extensions/agent-infra/.github/workflows/maintain-ack-4405.yml@refs/heads/main",
+				GITHUB_SHA: sha,
+				ACK_4405_COMMAND: command,
+			};
 			assertMaintenanceSource(env);
 			return env.GITHUB_SHA;
 		};
-		const planExecutorSource = protectedExecution(
+		const preparationExecutorSource = protectedExecution(
 			request.executorSource,
+			"plan-codex-recovery",
+		);
+		const planExecutorSource = protectedExecution(
+			"a".repeat(40),
 			"plan-codex-recovery",
 		);
 		const adoptionExecutorSource = protectedExecution(
@@ -6163,14 +6051,21 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 				directory,
 				mounted,
 			}));
-		if (nativeHelm) {
-			previous.secret = nativeHelm.history;
-			previous.digest = `sha256:${createHash("sha256").update(previous.secret.data.release).digest("hex")}`;
-		}
 		let preparationProof;
-		const preparationReply = (request, mode) => {
-			const originalRun = 96391;
-			const jobId = 96392;
+		let formalPlanProof;
+		const verifyProofFromRun = (proof, { run = "96396", logProof } = {}) => {
+			const isPlan = proof.kind === "ack-4405-recovery-adoption-plan-proof";
+			const originalRun = isPlan ? 96394 : 96391;
+			const jobId = isPlan ? 96395 : 96392;
+			const proofSource = isPlan
+				? planExecutorSource
+				: preparationExecutorSource;
+			const logged =
+				logProof === undefined
+					? isPlan
+						? formalPlanProof
+						: preparationProof
+					: logProof;
 			const repo = {
 				full_name: "AgoraIO-Extensions/agent-infra",
 				id: 10,
@@ -6184,7 +6079,7 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 					path: ".github/workflows/maintain-ack-4405.yml",
 					event: "workflow_dispatch",
 					head_branch: "main",
-					head_sha: planExecutorSource,
+					head_sha: proofSource,
 					display_title:
 						"workflow_dispatch | maintain-ack-4405 | plan-codex-recovery",
 					repository: repo,
@@ -6200,7 +6095,7 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 							name: "maintain",
 							run_id: originalRun,
 							run_attempt: 1,
-							head_sha: planExecutorSource,
+							head_sha: proofSource,
 							status: "completed",
 							conclusion: "failure",
 							steps: [
@@ -6219,29 +6114,27 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 					],
 				},
 			};
-			if (request === `actions/jobs/${jobId}/logs`) {
-				assert.equal(mode, "log");
-				return `2026-12-08T02:00:00.000Z ${JSON.stringify(preparationProof)}\n`;
-			}
-			return JSON.stringify(replies[request]);
-		};
-		const githubEnvironment = {
-			GITHUB_RUN_ID: "96394",
-			GITHUB_RUN_ATTEMPT: "1",
-			GITHUB_REPOSITORY_ID: "10",
-			GITHUB_REPOSITORY_OWNER_ID: "20",
-		};
-		const verifyPreparation = (proof) =>
-			verifyRecoveryPreparationRun(
+			return verifyRecoveryAdoptionRun(
 				proof,
-				githubEnvironment,
-				async (request, mode) => preparationReply(request, mode),
+				{
+					GITHUB_RUN_ID: run,
+					GITHUB_REPOSITORY_ID: "10",
+					GITHUB_REPOSITORY_OWNER_ID: "20",
+				},
+				async (request, mode) => {
+					if (request === `actions/jobs/${jobId}/logs`) {
+						assert.equal(mode, "log");
+						return `2026-12-08T02:00:00.000Z ${logged ? JSON.stringify(logged) : ""}\n`;
+					}
+					return JSON.stringify(replies[request]);
+				},
 			);
-
+		};
+		const verifyProof = (proof) => verifyProofFromRun(proof);
 		const adoption = {
 			operation: "adopt",
 			executorSource: adoptionExecutorSource,
-			request,
+			request: requestInput(),
 			directory: join(directory, "adopt"),
 			target: trusted,
 			imageDigest: entry.imageDigest,
@@ -6261,7 +6154,7 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 					).metadata.resourceVersion = "new-version";
 				assert.equal(successor, undefined);
 			},
-			render: (restoredChart, encoded) =>
+			render: (encoded) =>
 				renderRecoveryPreparation(
 					(args) => {
 						assert.deepEqual(args, ["version", "-o", "json"]);
@@ -6279,13 +6172,14 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 							stdio: ["pipe", "pipe", "pipe"],
 						});
 					},
-					restoredChart,
 				),
-			preparationRun: { run: "96391", attempt: "1" },
-			reportPreparation: (proof) => {
-				preparationProof = proof;
+			workflowRun: { run: "96394", attempt: "1" },
+			reportProof: (proof) => {
+				if (proof.kind === "ack-4405-recovery-adoption-plan-proof")
+					formalPlanProof = proof;
+				else preparationProof = proof;
 			},
-			verifyPreparation,
+			verifyProof,
 			claim(current, bytes, key) {
 				const slot = f.cluster.get(`secret/${candidateReceiptName}`);
 				assert.equal(
@@ -6296,32 +6190,19 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 				slot.metadata.resourceVersion = `${slot.metadata.resourceVersion}x`;
 				order.push(key === recoveryAdoptionAttemptKey ? "claim" : "freeze");
 			},
-			async helm(
-				dry,
-				restoredChart,
-				encoded,
-				_expectedHash,
-				configurationSecrets,
-			) {
+			async helm(dry, encoded) {
 				const config = JSON.parse(encoded);
 				const rendered =
 					nativeHelm && dry
-						? configurationSecrets
-							? await nativeHelm.plan(
-									encoded,
-									configurationSecrets,
-									restoredChart,
-								)
-							: await nativeHelm.run(encoded, true, restoredChart)
+						? await nativeHelm.run(encoded)
 						: {
 								name: release,
 								namespace,
 								version: 31,
 								info: { status: "deployed" },
 								config,
-								manifest: helm(config, true, restoredChart),
+								manifest: helm(config),
 							};
-				assert.deepEqual(rendered.config, config);
 				const mountedAdoptions = mounted(rendered.manifest).filter(
 					(item) => item.kind === "Secret" && item.data?.[validationKey],
 				);
@@ -6363,7 +6244,7 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 		if (outcome === "adopted-independent-intent" || followUp) {
 			const before = [...order];
 			const status = {
-				request,
+				request: requestInput(),
 				executorSource: statusExecutorSource,
 				target: trusted,
 				get,
@@ -6397,7 +6278,7 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 				recoverOriginalCodex({
 					...adoption,
 					operation: "plan",
-					executorSource: planExecutorSource,
+					executorSource: preparationExecutorSource,
 					directory: planDir,
 				}),
 				/ACK_4405_CANDIDATE_INTENT_INVALID/u,
@@ -6409,9 +6290,9 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 					recoverOriginalCodex({
 						...adoption,
 						operation: "plan",
-						executorSource: planExecutorSource,
+						executorSource: preparationExecutorSource,
 						directory: planDir,
-						request: { ...request, candidateOperation },
+						request: requestInput({ ...request, candidateOperation }),
 					});
 				for (const candidateOperation of [
 					"986/1",
@@ -6420,7 +6301,7 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 				]) {
 					const historical = await originalCodexRecoveryStatus({
 						...status,
-						request: { ...request, candidateOperation },
+						request: requestInput({ ...request, candidateOperation }),
 					});
 					assert.equal(historical.candidateStatus, "claimed");
 					assert.equal(historical.submission, "unknown");
@@ -6477,55 +6358,24 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 		const preparationKey = recoveryAdoptionPreparationKey(
 			request.candidateOperation,
 		);
-		if (nativeHelm) {
-			for (const damage of [
-				(record) => {
-					delete record.chart;
-				},
-				(record) => {
-					record.chart.files[0].name = "files/../../outside";
-				},
-				(record) => {
-					record.chart.templates[0].data = "bad base64";
-				},
-				(record) => {
-					record.chart.templates.push(record.chart.templates[0]);
-				},
-				(record) => {
-					record.chart.metadata.dependencies = [{ name: "other" }];
-				},
-			]) {
-				const invalid = structuredClone(previous);
-				damage(invalid.record);
-				invalid.digest = releaseDigest(invalid.record);
-				const invalidDir = await mkdtemp(join(directory, "invalid-chart-"));
-				await assert.rejects(
-					recoverOriginalCodex({
-						...adoption,
-						operation: "plan",
-						executorSource: planExecutorSource,
-						directory: invalidDir,
-						previous: invalid,
-						render: () => assert.fail("invalid stored Chart reached Helm"),
-					}),
-					/ACK_4405_ADOPTION_STORED_CHART_INVALID/u,
-				);
-				assert(!(await readdir(invalidDir)).includes("r30-chart"));
-			}
-			assert.deepEqual(order, []);
-		}
 		const preparation = await recoverOriginalCodex({
 			...adoption,
 			operation: "plan",
-			executorSource: planExecutorSource,
+			executorSource: preparationExecutorSource,
 			directory: freezeDir,
+			workflowRun: { run: "96391", attempt: "1" },
 			helm: () => assert.fail("freeze attempted server dry-run"),
-			render: (restoredChart, values) => {
+			render: (values) => {
 				frozenValues = values;
-				return adoption.render(restoredChart, values);
+				return adoption.render(values);
 			},
 		});
 		assert.equal(preparation.status, "frozen");
+		assert.equal(
+			preparation.preparationExecutorSource,
+			preparationExecutorSource,
+		);
+		assert.equal(preparation.businessVerified, false);
 		assert.equal(preparation.validationRef, undefined);
 		assert.equal(preparationProof.validation, undefined);
 		assert.equal(
@@ -6544,68 +6394,6 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 			preparation.configurationSecrets,
 		);
 		if (nativeHelm) {
-			const env = (manifest, component) =>
-				mounted(manifest)
-					.find(
-						(item) =>
-							item.kind === "Deployment" &&
-							item.metadata.name === `agent-infra-${component}`,
-					)
-					.spec.template.spec.containers.find(
-						(item) => item.name === `platform-${component}`,
-					).env;
-			const originalRender = helm(JSON.parse(frozenValues), true, chart);
-			const executorRender = helm(
-				JSON.parse(frozenValues),
-				true,
-				executorChart,
-			);
-			const writerPodUid = "PLATFORM_SESSION_RECOVERY_WRITER_POD_UID";
-			for (const component of ["api", "worker"]) {
-				assert(
-					env(executorRender, component).some(
-						(item) => item.name === writerPodUid,
-					),
-				);
-				assert(
-					!env(originalRender, component).some(
-						(item) => item.name === writerPodUid,
-					),
-				);
-				assert.equal(
-					preparation.configurationSecrets[component],
-					configurationMount(
-						mounted(originalRender).find(
-							(item) =>
-								item.kind === "Deployment" &&
-								item.metadata.name === `agent-infra-${component}`,
-						).spec.template.spec,
-						component,
-					).name,
-				);
-			}
-			t.diagnostic(
-				"First freeze used the installed r30 Chart despite the same-version executor Chart adding an API/Worker environment entry",
-			);
-			assert.equal(frozenRecord.baselineReleaseSha256, previous.digest);
-			const changed = structuredClone(previous);
-			changed.record.chart.files[0].data = b64(
-				"same version, different file bytes",
-			);
-			changed.digest = releaseDigest(changed.record);
-			await assert.rejects(
-				recoverOriginalCodex({
-					...adoption,
-					operation: "plan",
-					executorSource: planExecutorSource,
-					directory: planDir,
-					previous: changed,
-					render: () => assert.fail("changed r30 Chart reached Helm"),
-				}),
-				/ACK_4405_ADOPTION_PREPARATION_DRIFT/u,
-			);
-			assert.equal(initialSlot.data[recoveryAdoptionAttemptKey], undefined);
-			assert.deepEqual(order, []);
 			const adoptionTime = JSON.parse(
 				Buffer.from(frozenRecord.validation, "base64"),
 			).adoption.adoptedAt;
@@ -6690,9 +6478,84 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 				);
 			}
 			initialSlot.data[preparationKey] = originalEncodedPreparation;
+			const rejectPlan = async (changes, expected) => {
+				await assert.rejects(
+					recoverOriginalCodex({
+						...adoption,
+						operation: "plan",
+						executorSource: planExecutorSource,
+						directory: await mkdtemp(join(directory, "rejected-plan-")),
+						claim: () => assert.fail("rejected plan reached CAS"),
+						helm: () => assert.fail("rejected plan reached Helm"),
+						...changes,
+					}),
+					expected,
+				);
+				assert.equal(
+					initialSlot.data[preparationKey],
+					originalEncodedPreparation,
+				);
+				assert.equal(initialSlot.data[recoveryAdoptionAttemptKey], undefined);
+			};
+			for (const proofOptions of [
+				{ logProof: null },
+				{
+					logProof: { ...preparationProof, executorSource: planExecutorSource },
+				},
+				{ run: preparationProof.run },
+			]) {
+				await rejectPlan(
+					{
+						verifyProof: (proof) => verifyProofFromRun(proof, proofOptions),
+					},
+					/ACK_4405_ADOPTION_PREPARATION_UNVERIFIED/u,
+				);
+			}
+			for (const changes of [
+				{
+					request: requestInput({
+						...request,
+						pvc: { ...request.pvc, uid: "replacement-pvc" },
+					}),
+				},
+				{
+					request: readRecoveryAdoptionRequest(
+						Buffer.from(JSON.stringify(request) + "\n"),
+					),
+				},
+				{ imageDigest: `sha256:${"0".repeat(64)}` },
+			]) {
+				await rejectPlan(changes, /ACK_4405_ADOPTION_PREPARATION_DRIFT/u);
+			}
+			await rejectPlan(
+				{ target: { ...trusted, namespaceUid: "replacement-namespace" } },
+				/ACK_4405_CANDIDATE_(?:BINDING|INTENT)_INVALID/u,
+			);
+			const originalUid = initialSlot.metadata.uid;
+			initialSlot.metadata.uid = "replacement-slot";
+			try {
+				await rejectPlan({}, /ACK_4405_CANDIDATE_INTENT_INVALID/u);
+			} finally {
+				initialSlot.metadata.uid = originalUid;
+			}
+			t.mock.method(Date, "now", () => frozenRecord.validUntil + 1);
+			try {
+				await rejectPlan({}, /ACK_4405_CANDIDATE_BINDING_INVALID/u);
+			} finally {
+				t.mock.restoreAll();
+			}
+			const renameSecret = (manifest) => {
+				const name = preparation.configurationSecrets.api;
+				return manifest.replaceAll(name, `${name}-drift`);
+			};
+			await rejectPlan(
+				{ render: (values) => renameSecret(adoption.render(values)) },
+				/ACK_4405_ADOPTION_PREPARATION_DRIFT/u,
+			);
+
 			const statusDir = await mkdtemp(join(directory, "frozen-status-"));
 			const statusInput = {
-				request,
+				request: requestInput(),
 				executorSource: statusExecutorSource,
 				target: trusted,
 				approvedIntent,
@@ -6700,7 +6563,7 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 				kubectl,
 				directory: statusDir,
 				officialCandidateDigest: async () => entry.imageDigest,
-				verifyPreparation,
+				verifyProof,
 				observeSuccessor: () => assert.fail("preparation read successor"),
 			};
 			const status = await originalCodexRecoveryStatus(statusInput);
@@ -6708,6 +6571,42 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 				status.preparation.configurationSecrets,
 				preparation.configurationSecrets,
 			);
+			await assert.rejects(
+				originalCodexRecoveryStatus({
+					...statusInput,
+					directory: await mkdtemp(
+						join(directory, "missing-preparation-proof-"),
+					),
+					verifyProof: undefined,
+				}),
+				/ACK_4405_ADOPTION_PREPARATION_(?:UNVERIFIED|DRIFT)/u,
+			);
+			await assert.rejects(
+				originalCodexRecoveryStatus({
+					...statusInput,
+					directory: await mkdtemp(
+						join(directory, "forged-preparation-proof-"),
+					),
+					verifyProof: async () =>
+						assert.fail("forged preparation proof accepted"),
+				}),
+				/forged preparation proof accepted/u,
+			);
+			const missingRunAttempt = { ...frozenRecord };
+			delete missingRunAttempt.preparationFormat;
+			delete missingRunAttempt.preparationRun;
+			delete missingRunAttempt.preparationAttempt;
+			initialSlot.data[preparationKey] = b64(JSON.stringify(missingRunAttempt));
+			await assert.rejects(
+				originalCodexRecoveryStatus({
+					...statusInput,
+					directory: await mkdtemp(
+						join(directory, "missing-run-attempt-proof-"),
+					),
+				}),
+				/ACK_4405_ADOPTION_PREPARATION_(?:UNVERIFIED|DRIFT)/u,
+			);
+			initialSlot.data[preparationKey] = originalEncodedPreparation;
 			for (const changes of [
 				{
 					configurationSecrets: { api: "forged-api", worker: "forged-worker" },
@@ -6727,22 +6626,6 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 				);
 			}
 			initialSlot.data[preparationKey] = originalEncodedPreparation;
-			await assert.rejects(nativeHelm.run(frozenValues), {
-				exitCode: 1,
-				message: /UPGRADE FAILED: query: failed to query with labels/u,
-			});
-			assert.deepEqual(
-				nativeHelm.requests
-					.splice(0)
-					.map(({ method, pathname, code }) => [method, pathname, code]),
-				[
-					["GET", "/version", 200],
-					["GET", nativeHelm.secretPath, 403],
-				],
-			);
-			t.diagnostic(
-				"Helm v3.18.5 direct exit 1 after GET /version 200 and Secret collection GET 403",
-			);
 			const deniedDir = join(directory, "freeze-without-named-get");
 			await mkdir(deniedDir, { mode: 0o700 });
 			await assert.rejects(
@@ -6752,7 +6635,7 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 					executorSource: planExecutorSource,
 					directory: deniedDir,
 				}),
-				/ACK_4405_ADOPTION_HELM_PLAN_FAILED/u,
+				/Secret GET forbidden/u,
 			);
 			assert.equal(initialSlot.data[recoveryAdoptionAttemptKey], undefined);
 			assert(
@@ -6767,369 +6650,45 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 			for (const name of Object.values(preparation.configurationSecrets))
 				nativeHelm.allowed.add(name);
 			await assert.rejects(
-				nativeHelm.plan(
-					JSON.stringify(withNewTimestamp),
-					preparation.configurationSecrets,
-				),
-				/ACK_4405_ADOPTION_HELM_PLAN_FAILED/u,
+				nativeHelm.run(JSON.stringify(withNewTimestamp)),
+				/Secret GET forbidden/u,
 			);
-			assert(
-				nativeHelm.requests.every(
-					({ pathname }) =>
-						!changedConfigurationNames.some(
-							(name) => pathname === `${nativeHelm.secretPath}/${name}`,
-						),
-				),
-			);
-			const apiName = preparation.configurationSecrets.api;
-			const apiPath = `${nativeHelm.secretPath}/${apiName}`;
-			const notFound = {
-				apiVersion: "v1",
-				kind: "Status",
-				status: "Failure",
-				reason: "NotFound",
-				code: 404,
-				details: { kind: "secrets", name: apiName },
-			};
-			const exactSecret = {
-				apiVersion: "v1",
-				kind: "Secret",
-				type: "Opaque",
-				metadata: {
-					name: apiName,
-					namespace,
-					uid: "configuration-uid",
-					resourceVersion: "30",
-					labels: { "app.kubernetes.io/managed-by": "Helm" },
-					annotations: helmAnnotations,
+			await rejectPlan(
+				{
+					async helm(dry, values) {
+						assert.equal(dry, true);
+						const revision = await adoption.helm(dry, values);
+						return { ...revision, manifest: renameSecret(revision.manifest) };
+					},
 				},
-			};
-			const malformedReads = [
-				[
-					"unstructured-404",
-					{
-						code: 404,
-						contentType: "text/plain",
-						body: "fixture intermediary returned 404",
-					},
-				],
-				[
-					"wrong-name-404",
-					{
-						code: 404,
-						body: {
-							...notFound,
-							details: { kind: "secrets", name: "other-secret" },
-						},
-					},
-				],
-				["status-200", { code: 200, body: notFound }],
-				[
-					"wrong-name-200",
-					{
-						code: 200,
-						body: {
-							...exactSecret,
-							metadata: { ...exactSecret.metadata, name: "other-secret" },
-						},
-					},
-				],
-				[
-					"wrong-namespace-200",
-					{
-						code: 200,
-						body: {
-							...exactSecret,
-							metadata: {
-								...exactSecret.metadata,
-								namespace: "other-namespace",
-							},
-						},
-					},
-				],
-				[
-					"wrong-kind-200",
-					{ code: 200, body: { ...exactSecret, kind: "ConfigMap" } },
-				],
-			];
-			for (const [label, response] of malformedReads) {
-				nativeHelm.namedResponses.set(apiPath, response);
-				const abnormalDir = await mkdtemp(
-					join(directory, "abnormal-named-get-"),
-				);
-				await assert.rejects(
-					recoverOriginalCodex({
-						...adoption,
-						operation: "plan",
-						executorSource: planExecutorSource,
-						directory: abnormalDir,
-					}),
-					/ACK_4405_ADOPTION_HELM_PLAN_FAILED/u,
-					label,
-				);
-				assert.equal(
-					initialSlot.data[recoveryAdoptionAttemptKey],
-					undefined,
-					label,
-				);
-			}
-			nativeHelm.namedResponses.set(apiPath, { code: 200, body: exactSecret });
-			assert.equal(
-				(await nativeHelm.plan(frozenValues, preparation.configurationSecrets))
-					.version,
-				31,
+				/ACK_4405_ADOPTION_PREPARATION_DRIFT/u,
 			);
-			t.diagnostic(
-				"Helm rejected abnormal 200 and 404 named responses without recording planned, and accepted an exact v1 Secret",
-			);
-			nativeHelm.namedResponses.delete(apiPath);
-			nativeHelm.requests.length = 0;
+
 			const originalClock = Date.now;
 			t.mock.method(Date, "now", () => originalClock() + 2_000);
 		}
 
-		const planInCommand = async () => {
-			const deploymentImages = [
-				["web", "web", "web"],
-				["api", "platform-api", "platform-api"],
-				["worker", "platform-worker", "platform-worker"],
-				["directory", "enterprise-directory-sync", "directory"],
-			].map(([deployment, name, container]) => {
-				const image = get(
-					"deployment",
-					`agent-infra-${deployment}`,
-				).spec.template.spec.containers.find(
-					(item) => item.name === container,
-				).image;
-				return { name, source: image, digest: image.split("@")[1] };
-			});
-			const runtimeImage = get(
-				"deployment",
-				"agent-infra-worker",
-			).spec.template.spec.containers.find(
-				(item) => item.name === "platform-worker",
-			);
-			const runtimeRepository = runtimeImage.env.find(
-				(item) => item.name === "AGENT_INFRA_RUNTIME_IMAGE_REPOSITORY",
-			).value;
-			const workerConfiguration = configurationMount(
-				get("deployment", "agent-infra-worker").spec.template.spec,
-				"worker",
-			).name;
-			const history = nativeHelm.history;
-			const digest = (value) =>
-				`sha256:${createHash("sha256").update(value).digest("hex")}`;
-			const app = { run: "96390", attempt: "1", source: previousSource };
-			const runnerSecret = "ack4405-maintenance";
-			f.cluster.set(`secret/${runnerSecret}`, {
-				metadata: {
-					name: runnerSecret,
-					namespace,
-					uid: "supply-uid",
-					resourceVersion: "2",
-				},
-				data: {
-					"maintenance.json": b64(
-						JSON.stringify({
-							schemaVersion: 1,
-							release,
-							target: trusted,
-							app,
-							codex: app,
-							workerConfiguration: {
-								name: workerConfiguration,
-								sha256: digest(
-									Buffer.from(
-										get("secret", workerConfiguration).data[
-											"configuration.mjs"
-										],
-										"base64",
-									),
-								),
-							},
-							repair: {
-								revision: 30,
-								helmHistoryRetained: true,
-								releaseSha256: digest(history.data.release),
-								previousDigest: `sha256:${"0".repeat(64)}`,
-								runtimeHostDigest,
-							},
-							recoveryQualificationIntent: approvedIntent,
-						}),
-					),
-					"codex-recovery-adoption.json": b64(JSON.stringify(request)),
-				},
-			});
-			f.cluster.set("namespace/kube-system", {
-				metadata: { uid: trusted.clusterUid, resourceVersion: "1" },
-			});
-			f.cluster.set(`namespace/${namespace}`, {
-				metadata: {
-					name: namespace,
-					uid: trusted.namespaceUid,
-					resourceVersion: "1",
-					labels: {
-						"agent-infra.agora.io/bootstrap-id": trusted.installationId,
-					},
-				},
-			});
-			f.cluster.set(`secret/${history.metadata.name}`, history);
-			const calls = [];
-			const result = await runRecoveryPlanCli({
-				directory,
-				repositoryRoot,
-				helm: nativeHelm.binary,
-				api: nativeHelm.api,
-				env: {
-					...protectedEnvironment(planExecutorSource, "plan-codex-recovery"),
-					...githubEnvironment,
-				},
-				dispatch({ file, args, input, path }) {
-					if (file === "github") {
-						const prefix = "/repos/AgoraIO-Extensions/agent-infra/";
-						assert(path.startsWith(prefix));
-						return preparationReply(
-							path.slice(prefix.length),
-							path.endsWith("/logs") ? "log" : "json",
-						);
-					}
-					if (file === "gh") {
-						const candidate = args
-							.at(-1)
-							.includes(`/runs/${recoveryPublication.run}/`);
-						return JSON.stringify(
-							candidate
-								? {
-										status: "planned",
-										sourceSha: recoveryPublication.source,
-										images: [
-											{
-												name: "agent-runtime-codex",
-												source: `${codexRepository}@${entry.imageDigest}`,
-												digest: entry.imageDigest,
-											},
-										],
-									}
-								: {
-										status: "planned",
-										sourceSha: previousSource,
-										images: [
-											...deploymentImages,
-											{
-												name: "agent-runtime-codex",
-												source: activeImage,
-												digest: previousDigest,
-											},
-											{
-												name: "agent-runtime-host",
-												source: `${runtimeRepository}@${runtimeHostDigest}`,
-												digest: runtimeHostDigest,
-											},
-										],
-									},
-						);
-					}
-					assert.deepEqual(args.slice(0, 1), ["--kubeconfig"]);
-					let command = args.slice(2);
-					if (command[0] === "--namespace") command = command.slice(3);
-					calls.push(command);
-					if (command[0] === "version")
-						return JSON.stringify({ serverVersion: { gitVersion: "v1.36.1" } });
-					if (
-						command[0] === "get" &&
-						command[1] === "secret" &&
-						command[2] === history.metadata.name.replace(/30$/u, "31")
-					) {
-						throw Object.assign(new Error("successor absent"), {
-							status: 1,
-							stderr: `Error from server (NotFound): secrets "${command[2]}" not found\n`,
-						});
-					}
-					if (command[0] === "patch") {
-						assert.deepEqual(command.slice(0, 4), [
-							"patch",
-							"secret",
-							candidateReceiptName,
-							"--type=json",
-						]);
-						const patch = JSON.parse(readFileSync(command[5], "utf8"));
-						const current = get("secret", candidateReceiptName);
-						assert.deepEqual(patch.slice(0, 3), [
-							{
-								op: "test",
-								path: "/metadata/uid",
-								value: current.metadata.uid,
-							},
-							{
-								op: "test",
-								path: "/metadata/resourceVersion",
-								value: current.metadata.resourceVersion,
-							},
-							{ op: "test", path: "/data", value: current.data },
-						]);
-						assert.equal(patch[3].path, `/data/${recoveryAdoptionAttemptKey}`);
-						adoption.claim(current, patch[3].value, recoveryAdoptionAttemptKey);
-						return `secret/${candidateReceiptName}`;
-					}
-					return kubectl(command, input);
-				},
-			});
-			assert.deepEqual(result.diagnostics, []);
-			assert.equal(result.code, 0, result.stderr);
-			assert.equal(result.stderr, "");
-			assert.equal(calls.filter((command) => command[0] === "patch").length, 1);
-			assert(
-				calls.every(
-					(command) =>
-						["get", "version", "patch"].includes(command[0]) ||
-						(command[0] === "-n" &&
-							(command[2] === "get" ||
-								(command[2] === "exec" &&
-									command.at(-2) === "candidate-reference"))),
-				),
-			);
-			const namedHistoryReads = calls.filter(
-				([verb, kind, name]) =>
-					verb === "get" &&
-					kind === "secret" &&
-					name.startsWith("sh.helm.release"),
-			);
-			assert(
-				namedHistoryReads.filter(
-					(command) => command[2].endsWith("v30") && command.at(-1) === "json",
-				).length >= 3,
-			);
-			assert(
-				namedHistoryReads.filter(
-					(command) => command[2].endsWith("v31") && command.at(-1) === "name",
-				).length >= 3,
-			);
-			assert(
-				calls
-					.filter(([verb, kind]) => verb === "get" && kind === "secret")
-					.every((command) => command[2] && command[2] !== "-o"),
-			);
-			return JSON.parse(result.stdout);
-		};
-		const plan = nativeHelm
-			? await planInCommand()
-			: await recoverOriginalCodex({
-					...adoption,
-					operation: "plan",
-					executorSource: planExecutorSource,
-					directory: planDir,
-				});
-		assert.equal(plan.status, "planned");
-		if (nativeHelm) {
-			for (const field of ["uid", "resourceVersion"]) {
-				const moved = structuredClone(previous);
-				moved.secret.metadata[field] += "-drift";
-				await assert.rejects(
-					recoverOriginalCodex({ ...adoption, previous: moved }),
-					/ACK_4405_ADOPTION_PLAN_DRIFT/u,
-				);
-			}
+		if (outcome === "adopted-old") {
+			delete frozenRecord.requestBytesSha256;
+			delete frozenRecord.preparationFormat;
+			delete preparationProof.requestBytesSha256;
+			delete preparationProof.preparationFormat;
+			initialSlot.data[preparationKey] = b64(JSON.stringify(frozenRecord));
+			preparationProof = {
+				...preparationProof,
+				preparationSha256: createHash("sha256")
+					.update(initialSlot.data[preparationKey])
+					.digest("hex"),
+			};
 		}
+		const originalPreparation = initialSlot.data[preparationKey];
+		const plan = await recoverOriginalCodex({
+			...adoption,
+			operation: "plan",
+			executorSource: planExecutorSource,
+			directory: planDir,
+		});
+		assert.equal(plan.status, "planned");
 		assert.equal(
 			JSON.parse(
 				Buffer.from(initialSlot.data[recoveryAdoptionAttemptKey], "base64"),
@@ -7141,41 +6700,39 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 			preparation.configurationSecrets,
 		);
 		if (nativeHelm) {
-			const secretRequests = nativeHelm.requests.filter(({ pathname }) =>
-				pathname.startsWith(`${nativeHelm.secretPath}/`),
-			);
-			assert.deepEqual(
-				secretRequests
-					.map(({ pathname, code }) => `${pathname} ${code}`)
-					.sort(),
-				Object.values(preparation.configurationSecrets)
-					.map((name) => `${nativeHelm.secretPath}/${name} 404`)
-					.sort(),
-			);
-			assert(
-				nativeHelm.requests.some(
-					({ pathname, code }) =>
-						pathname === "/openapi/v3/api/v1" && code === 200,
-				),
-			);
+			for (const name of Object.values(preparation.configurationSecrets))
+				assert(
+					nativeHelm.requests.some(
+						({ pathname, code }) =>
+							code === 404 && pathname === `${nativeHelm.secretPath}/${name}`,
+					),
+				);
 			assert(
 				nativeHelm.requests.every(
-					({ method, pathname }) =>
+					({ method, pathname, selector }) =>
 						method === "GET" &&
-						pathname !== nativeHelm.secretPath &&
-						(!pathname.startsWith(`${nativeHelm.secretPath}/`) ||
-							Object.values(preparation.configurationSecrets).some(
-								(name) => pathname === `${nativeHelm.secretPath}/${name}`,
-							)),
+						(pathname !== nativeHelm.secretPath ||
+							(selector.includes("owner=helm") &&
+								selector.includes(`name=${release}`))),
 				),
 			);
-			t.diagnostic(
-				"Formal maintenance CLI exit 0 with Helm v3.18.5, target OpenAPI, two frozen Secret GETs, and one plan CAS",
-			);
 		}
+		assert.equal(plan.preparationExecutorSource, preparationExecutorSource);
 		assert.equal(plan.planExecutorSource, planExecutorSource);
+		assert.equal(plan.businessVerified, false);
+		assert.equal(initialSlot.data[preparationKey], originalPreparation);
+		const plannedRecord = JSON.parse(
+			Buffer.from(initialSlot.data[recoveryAdoptionAttemptKey], "base64"),
+		);
+		assert.equal(plannedRecord.executorSource, preparationExecutorSource);
+		assert.equal(plannedRecord.planExecutorSource, planExecutorSource);
+		assert.equal(
+			plannedRecord.preparationSha256,
+			preparationProof.preparationSha256,
+		);
+		assert.equal(plannedRecord.requestSha256, frozenRecord.requestSha256);
+		assert.equal(plannedRecord.requestBytesSha256, requestInput().bytesSha256);
 		assert.match(plan.validationRef, /^template-[a-f0-9]{64}$/u);
-		assert.equal(plan.validationRef, frozenRecord.validationRef);
 		assert.deepEqual(order.splice(0), ["claim"]);
 		await assert.rejects(
 			recoverOriginalCodex({
@@ -7186,36 +6743,168 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 			}),
 			/ACK_4405_ADOPTION_ALREADY_PLANNED/u,
 		);
+		if (outcome === "adopted-old") {
+			// A completed legacy plan used the preparation commit and had no raw request or formal run fields.
+			const {
+				candidateOperation: operation,
+				planExecutorSource: _source,
+				planRun: _run,
+				planAttempt: _attempt,
+				requestBytesSha256: _bytes,
+				...legacy
+			} = plannedRecord;
+			const legacySlot = structuredClone(initialSlot);
+			for (const state of ["planned", "attempted"]) {
+				legacySlot.data[recoveryAdoptionAttemptKey] = b64(
+					JSON.stringify({ ...legacy, schemaVersion: 1, operation, state }),
+				);
+				const oldStatus = await originalCodexRecoveryStatus({
+					request: requestInput(),
+					executorSource: statusExecutorSource,
+					target: trusted,
+					directory,
+					get: () => legacySlot,
+					kubectl,
+					observeSuccessor: () => ({ successorState: "not-found" }),
+				});
+				assert.equal(
+					oldStatus.status,
+					state === "planned" ? "planned" : "helm-unconfirmed",
+				);
+				assert.equal(oldStatus.planExecutorSource, preparationExecutorSource);
+				assert.equal(oldStatus.businessVerified, false);
+			}
+		}
+
 		if (nativeHelm) {
-			const frozenBytes = initialSlot.data[preparationKey];
 			const plannedBytes = initialSlot.data[recoveryAdoptionAttemptKey];
-			const plannedRecord = JSON.parse(Buffer.from(plannedBytes, "base64"));
-			assert.match(plannedRecord.preparationSha256, /^[0-9a-f]{64}$/u);
+			const planStatusInput = {
+				request: requestInput(),
+				executorSource: statusExecutorSource,
+				target: trusted,
+				approvedIntent,
+				directory,
+				get,
+				kubectl,
+				officialCandidateDigest: async () => entry.imageDigest,
+				observeSuccessor: () => ({ successorState: "not-found" }),
+				verifyProof,
+			};
+			const observedPlan = await originalCodexRecoveryStatus(planStatusInput);
+			assert.equal(observedPlan.status, "planned");
+			assert.equal(observedPlan.planExecutorSource, planExecutorSource);
+			const denyWrite = () =>
+				assert.fail("unverified plan reached Helm or CAS");
+			const assertPlanRejected = async (verify, error) => {
+				await assert.rejects(
+					originalCodexRecoveryStatus({
+						...planStatusInput,
+						verifyProof: verify,
+					}),
+					error,
+				);
+				await assert.rejects(
+					recoverOriginalCodex({
+						...adoption,
+						verifyProof: verify,
+						helm: denyWrite,
+						claim: denyWrite,
+					}),
+					error,
+				);
+				assert.deepEqual(order, []);
+			};
 			try {
-				for (const { hasFreeze, digest } of [
-					{ hasFreeze: false, digest: undefined },
-					{ hasFreeze: false, digest: plannedRecord.preparationSha256 },
-					{ hasFreeze: true, digest: undefined },
-					{ hasFreeze: true, digest: "0".repeat(64) },
+				for (const change of [
+					{ planExecutorSource: "f".repeat(40) },
+					{ planExecutorSource: undefined },
+					{ planRun: undefined },
+					{ planAttempt: "2" },
+					{ schemaVersion: undefined },
+					{ schemaVersion: 1 },
+					{
+						schemaVersion: 1,
+						candidateOperation: undefined,
+						planExecutorSource: undefined,
+						planRun: undefined,
+						planAttempt: undefined,
+						requestBytesSha256: undefined,
+					},
+					{
+						schemaVersion: 1,
+						operation: plannedRecord.candidateOperation,
+						candidateOperation: undefined,
+						planExecutorSource: undefined,
+						planRun: undefined,
+						planAttempt: undefined,
+						requestBytesSha256: undefined,
+						preparationSha256: undefined,
+					},
+					{
+						schemaVersion: 1,
+						operation: plannedRecord.candidateOperation,
+						candidateOperation: undefined,
+						planExecutorSource: undefined,
+						planRun: undefined,
+						planAttempt: undefined,
+						requestBytesSha256: undefined,
+						preparationSha256: undefined,
+					},
+					{ manifestSha256: "0".repeat(64) },
 				]) {
-					if (hasFreeze) initialSlot.data[preparationKey] = frozenBytes;
-					else delete initialSlot.data[preparationKey];
 					initialSlot.data[recoveryAdoptionAttemptKey] = b64(
-						JSON.stringify({ ...plannedRecord, preparationSha256: digest }),
+						JSON.stringify({ ...plannedRecord, ...change }),
 					);
-					await assert.rejects(
-						recoverOriginalCodex({
-							...adoption,
-							directory: await mkdtemp(join(directory, "invalid-adopt-proof-")),
-							helm: () => assert.fail("invalid preparation reached Helm"),
-							claim: () => assert.fail("invalid preparation reached CAS"),
-						}),
-						/ACK_4405_ADOPTION_PREPARATION_DRIFT/u,
+					await assertPlanRejected(
+						verifyProof,
+						/ACK_4405_ADOPTION_PLAN_(?:DRIFT|UNVERIFIED)/u,
 					);
 				}
+				const frozenPreparationBytes = initialSlot.data[preparationKey];
+				delete initialSlot.data[preparationKey];
+				initialSlot.data[recoveryAdoptionAttemptKey] = b64(
+					JSON.stringify({
+						...plannedRecord,
+						schemaVersion: 1,
+						operation: plannedRecord.candidateOperation,
+						candidateOperation: undefined,
+						planExecutorSource: undefined,
+						planRun: undefined,
+						planAttempt: undefined,
+						requestBytesSha256: undefined,
+						preparationSha256: undefined,
+					}),
+				);
+				await assertPlanRejected(
+					verifyProof,
+					/ACK_4405_ADOPTION_PREPARATION_DRIFT/u,
+				);
+				initialSlot.data[preparationKey] = frozenPreparationBytes;
+				initialSlot.data[recoveryAdoptionAttemptKey] = plannedBytes;
+				await assertPlanRejected(
+					undefined,
+					/ACK_4405_ADOPTION_PLAN_UNVERIFIED/u,
+				);
+				await assertPlanRejected(
+					(proof) => verifyProofFromRun(proof, { logProof: null }),
+					/ACK_4405_ADOPTION_PLAN_UNVERIFIED/u,
+				);
+			} finally {
+				initialSlot.data[recoveryAdoptionAttemptKey] = plannedBytes;
+			}
+
+			const frozenBytes = initialSlot.data[preparationKey];
+			delete initialSlot.data[preparationKey];
+			try {
+				await assert.rejects(
+					recoverOriginalCodex({
+						...adoption,
+						helm: () => assert.fail("missing bound freeze reached Helm"),
+					}),
+					/ACK_4405_ADOPTION_PREPARATION_DRIFT/u,
+				);
 			} finally {
 				initialSlot.data[preparationKey] = frozenBytes;
-				initialSlot.data[recoveryAdoptionAttemptKey] = plannedBytes;
 			}
 		}
 		await rm(planDir, { recursive: true });
@@ -7238,7 +6927,7 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 				: ["986/1"];
 			for (const candidateOperation of oldOperations) {
 				const old = await originalCodexRecoveryStatus({
-					request: { ...request, candidateOperation },
+					request: requestInput({ ...request, candidateOperation }),
 					executorSource: statusExecutorSource,
 					target: trusted,
 					observeSuccessor: () => assert.fail("old status read successor"),
@@ -7262,7 +6951,7 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 			).toString("base64");
 			await assert.rejects(
 				originalCodexRecoveryStatus({
-					request,
+					request: requestInput(),
 					executorSource: statusExecutorSource,
 					target: trusted,
 					approvedIntent,
@@ -7279,9 +6968,34 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 				initialSlot.data["receipt.json"] += "=";
 		}
 		if (database) {
+			const legacySlot = structuredClone(slot);
+			const {
+				candidateOperation: operation,
+				planExecutorSource: _plan,
+				planRun: _run,
+				planAttempt: _attempt,
+				requestBytesSha256: _bytes,
+				...legacy
+			} = frozen;
+			const legacyPreparation = JSON.parse(
+				Buffer.from(legacySlot.data[preparationKey], "base64"),
+			);
+			delete legacyPreparation.requestBytesSha256;
+			delete legacyPreparation.preparationFormat;
+			legacySlot.data[preparationKey] = b64(JSON.stringify(legacyPreparation));
+			legacySlot.data[recoveryAdoptionAttemptKey] = b64(
+				JSON.stringify({
+					...legacy,
+					schemaVersion: 1,
+					operation,
+					preparationSha256: createHash("sha256")
+						.update(legacySlot.data[preparationKey])
+						.digest("hex"),
+				}),
+			);
 			const snapshot = await f.save(join(directory, "named-slot.json"), {
-				slot,
-				request,
+				slot: legacySlot,
+				request: requestInput(),
 				executorSource: statusExecutorSource,
 				target: trusted,
 			});
@@ -7304,7 +7018,7 @@ process.stdout.write(JSON.stringify(result));
 			assert.equal(JSON.parse(recovered).validationRef, plan.validationRef);
 			assert.equal(
 				JSON.parse(recovered).planExecutorSource,
-				planExecutorSource,
+				preparationExecutorSource,
 			);
 			assert.equal(
 				JSON.parse(recovered).statusExecutorSource,
@@ -7352,6 +7066,10 @@ process.stdout.write(JSON.stringify(result));
 				const receipt = await result;
 				assert.equal(receipt.status, "active");
 				assert.equal(receipt.observedRevision, 31);
+				assert.equal(
+					receipt.preparationExecutorSource,
+					preparationExecutorSource,
+				);
 				assert.equal(receipt.planExecutorSource, planExecutorSource);
 				assert.equal(receipt.adoptionExecutorSource, adoptionExecutorSource);
 			}
@@ -7413,12 +7131,13 @@ process.stdout.write(JSON.stringify(result));
 				/ACK_4405_ADOPTION_ALREADY_ATTEMPTED/u,
 			);
 		const statusInput = {
-			request,
+			request: requestInput(),
 			executorSource: statusExecutorSource,
 			target: trusted,
 			directory,
 			approvedIntent,
 			officialCandidateDigest: async () => entry.imageDigest,
+			verifyProof,
 			observeSuccessor: () => ({
 				successorState: successor ? "present" : "not-found",
 				installed: successor,
@@ -7448,7 +7167,9 @@ process.stdout.write(JSON.stringify(result));
 					priorFollowUpReceipt,
 				);
 		}
+		assert.equal(status.preparationExecutorSource, preparationExecutorSource);
 		assert.equal(status.planExecutorSource, planExecutorSource);
+		assert.equal(status.businessVerified, false);
 		assert.equal(status.statusExecutorSource, statusExecutorSource);
 		if (successor)
 			assert.equal(status.adoptionExecutorSource, adoptionExecutorSource);

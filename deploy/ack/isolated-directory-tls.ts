@@ -9,7 +9,6 @@ import { parseAllDocuments } from "yaml";
 import { canonicalJsonValueV1 } from "../../packages/platform-core/src/workload-network-policy.ts";
 import { decodeHelmRelease } from "./copy-helm-history.ts";
 import { oidcKubeconfig } from "./github-oidc-credential.ts";
-import { assertTarget } from "./isolated-maintenance.ts";
 
 const namespace = "ack-community-m1-4405";
 const directoryName = "agent-infra-directory";
@@ -170,6 +169,15 @@ function current(kube: Kubectl, kind: string, name: string) {
 	const object = get(kube, kind, name);
 	requireValue(object && !object.metadata.deletionTimestamp, "OBJECT_UNAVAILABLE");
 	return object;
+}
+
+function assertDirectoryTarget(target: Binding["input"]["target"], sourceCommit: string, cluster: JsonObject, installed: JsonObject) {
+	requireValue(target.namespace === namespace && installed.metadata?.name === namespace &&
+		/^[a-f0-9]{40}$/u.test(sourceCommit) &&
+		target.namespaceUid && target.namespaceUid === installed.metadata.uid &&
+		target.clusterUid && target.clusterUid === cluster.metadata?.uid &&
+		target.installationId && target.installationId === installed.metadata?.labels?.["agent-infra.agora.io/bootstrap-id"] &&
+		!cluster.metadata?.deletionTimestamp && !installed.metadata?.deletionTimestamp, "TARGET_MISMATCH");
 }
 
 function bytes(object: JsonObject, key: string) {
@@ -350,7 +358,7 @@ function assertRelease(kube: Kubectl, binding: Binding) {
 	}
 }
 
-function readBaseline(kube: Kubectl, binding: Binding) {
+function readBaseline(kube: Kubectl, binding: Binding, sourceCommit: string) {
 	const { input } = binding;
 	const supply = current(kube, "secret", supplyName);
 	requireValue(
@@ -358,12 +366,7 @@ function readBaseline(kube: Kubectl, binding: Binding) {
 		"INPUT_CHANGED",
 	);
 	try {
-		assertTarget(
-			input.target,
-			"",
-			current(kube, "namespace", "kube-system"),
-			current(kube, "namespace", namespace),
-		);
+		assertDirectoryTarget(input.target, sourceCommit, current(kube, "namespace", "kube-system"), current(kube, "namespace", namespace));
 	} catch {
 		throw new DirectoryTlsError("ACK_4405_DIRECTORY_TLS_TARGET_MISMATCH");
 	}
@@ -480,7 +483,7 @@ export async function runDirectoryTls(
 		requireValue(sourceAllowed(env), "UNTRUSTED_SOURCE");
 		receipt.executorSource = env.GITHUB_SHA!;
 		const binding = readBinding(kube);
-		const initial = readBaseline(kube, binding);
+		const initial = readBaseline(kube, binding, receipt.executorSource);
 		const pods = readPods(kube, binding);
 		validateDirectoryCertificates({
 			oldLeaf: binding.oldLeaf,
@@ -516,7 +519,7 @@ export async function runDirectoryTls(
 					preview.data["tls.crt"] === binding.newValue,
 				"SECRET_DRY_RUN_DRIFT",
 			);
-			const observed = readBaseline(kube, binding);
+			const observed = readBaseline(kube, binding, receipt.executorSource);
 			const beforeWrite = readPods(kube, binding).old;
 			requireValue(
 				observed.runtime.metadata.resourceVersion === initial.runtime.metadata.resourceVersion &&
@@ -533,12 +536,12 @@ export async function runDirectoryTls(
 				/* The named Secret readback settles the write. */
 			}
 		}
-		const confirmed = readBaseline(kube, binding);
+		const confirmed = readBaseline(kube, binding, receipt.executorSource);
 		requireValue(confirmed.runtime.data["tls.crt"] === binding.newValue, "SECRET_WRITE_NOT_CONFIRMED");
 		receipt.certificateUpdate = "confirmed";
 		const { old } = readPods(kube, binding);
 		if (old && !old.metadata.deletionTimestamp) {
-			const beforeDelete = readBaseline(kube, binding);
+			const beforeDelete = readBaseline(kube, binding, receipt.executorSource);
 			requireValue(
 				beforeDelete.runtime.metadata.resourceVersion === confirmed.runtime.metadata.resourceVersion &&
 					beforeDelete.runtime.data["tls.crt"] === binding.newValue,
@@ -569,7 +572,7 @@ export async function runDirectoryTls(
 		for (let attempt = 0; attempt < 48; attempt++) {
 			const { old, replacement } = readPods(kube, binding);
 			if (!old && replacement && podReady(replacement)) {
-				const result = readBaseline(kube, binding);
+				const result = readBaseline(kube, binding, receipt.executorSource);
 				const again = readPods(kube, binding);
 				requireValue(
 					result.runtime.data["tls.crt"] === binding.newValue &&
