@@ -112,6 +112,47 @@ test("the production preflight falls back for an unknown uppercase error message
 	assert.equal(result.stderr, "ACK_TEMPLATE_PREFLIGHT_FAILED\n");
 });
 
+test("the production preflight names aborts by stage and keeps a fixed abort reason", async () => {
+	const { setTimeout: delay } = await import("node:timers/promises");
+	const abortWith = async (reason) => {
+		const controller = new AbortController();
+		const pending = delay(60_000, undefined, { signal: controller.signal });
+		controller.abort(reason);
+		return pending.then(() => assert.fail("the delay must abort"), (error) => error);
+	};
+	// node:timers/promises rejects with Node's AbortError, not a DOMException.
+	const nodeAbort = await abortWith();
+	assert.equal(nodeAbort instanceof DOMException, false);
+	assert.equal(
+		preflight.templatePreflightFailureCode(nodeAbort, "actual-runtime-events"),
+		"ACK_TEMPLATE_PREFLIGHT_ACTUAL_RUNTIME_EVENTS_ABORTED",
+	);
+	assert.equal(
+		preflight.templatePreflightFailureCode(nodeAbort, "terminal-wait"),
+		"ACK_TEMPLATE_PREFLIGHT_TERMINAL_WAIT_ABORTED",
+	);
+	assert.equal(
+		preflight.templatePreflightFailureCode(
+			await abortWith(new Error("TEMPLATE_EXECUTION_RENEWAL_TIMEOUT")),
+			"terminal-wait",
+		),
+		"TEMPLATE_EXECUTION_RENEWAL_TIMEOUT",
+	);
+	assert.equal(
+		preflight.templatePreflightFailureCode(
+			await abortWith(new Error("PREFLIGHT_SYNTHETIC_PRIVATE_MARKER")),
+			"terminal-wait",
+		),
+		"ACK_TEMPLATE_PREFLIGHT_TERMINAL_WAIT_ABORTED",
+	);
+	for (const code of [
+		"TEMPLATE_REAL_MODEL_DEPENDENCY_UNAVAILABLE",
+		"TEMPLATE_REAL_MODEL_TERMINAL_UNCONFIRMED",
+		"TEMPLATE_REAL_MODEL_TURN_OVER_WINDOW",
+	])
+		assert.equal(preflight.templatePreflightFailureCode(new Error(code), "terminal-wait"), code);
+});
+
 test("template model config binds the relay credential into the V4 option", async () => {
 	const source = await readFile(script, "utf8");
 	assert.match(
@@ -908,6 +949,7 @@ let originalLeaseExpiresAt;
 let observedHostSecond;
 let healthFailures = 0;
 let healthSuccesses = 0;
+let protectedReads = 0;
 Date.now = () => originalNow() + elapsedDuringSubmit;
 childProcess.execFileSync = (command, args, options) => {
   if (command !== 'kubectl') throw new Error('UNEXPECTED_COMMAND');
@@ -993,6 +1035,14 @@ globalThis.fetch = async (url, options) => {
           operationFacts:[{...fact, phase:'failed', failureCode:'request_rejected'}] }] }));
       return Response.json({schemaVersion:4,hostSessionRef:'host-session',operationId:r.executionId,result:{outcome:'accepted',status:'failed'}});
     }
+    const protectedOutcome = process.env.ACK_SDK_FIXTURE_OUTCOME;
+    if (protectedOutcome.startsWith('protected-')) {
+      const status = { 'protected-late-unknown': 'unknown', 'protected-journal-unknown': 'unknown', 'protected-late-completed': 'completed', 'protected-unconfirmed': 'running' }[protectedOutcome];
+      const facts = status === 'unknown' ? [{ ...fact, phase: 'unknown', failureCode: 'dependency_unavailable' }] : [fact];
+      fs.writeFileSync(path.join(root, ref, 'state.json'), JSON.stringify({ binding, nativeId: 'paseo:' + ref, messages: ['PRIVATE-JOURNAL-SENTINEL'],
+        turns: [{ executionId: r.executionId, turnId: r.turnId, status, configVersion: job.runtimeConfigVersion, operationFacts: facts }] }));
+      return Response.json({ schemaVersion: 4, hostSessionRef: 'host-session', operationId: r.executionId, result: { outcome: 'accepted', status: 'running' } });
+    }
     if (process.env.ACK_SDK_FIXTURE_OUTCOME === 'completed') elapsedDuringSubmit = 16000;
     return Response.json({ schemaVersion: 4, hostSessionRef: 'host-session', operationId: r.executionId, result: { outcome: 'accepted', status: 'completed' } });
   }
@@ -1004,6 +1054,25 @@ globalThis.fetch = async (url, options) => {
     }
     if (elapsedDuringSubmit && !renewed) throw new Error('RENEWAL_MISSING');
     const base = { schemaVersion: 1, executionId: request.executionId, occurredAt: new Date().toISOString() };
+    const protectedOutcome = process.env.ACK_SDK_FIXTURE_OUTCOME;
+    if (protectedOutcome.startsWith('protected-')) {
+      // The first read passes the success window (or the whole terminal wait); later reads replay the terminal.
+      if (++protectedReads === 1) {
+        elapsedDuringSubmit += protectedOutcome === 'protected-unconfirmed' ? 800000 : 130000;
+        return Response.json({ schemaVersion: 4, hostSessionRef: request.hostSessionRef, executionId: request.executionId, events: [] });
+      }
+      const model = { configVersion: job.runtimeConfigVersion, modelOptionId: job.modelOptionId, modelId: job.modelId, reasoningLevel: job.reasoningLevel };
+      const unknown = { ...base, adapterEventKey: 'status-1', cursor: 'cursor-2', type: 'status', payload: { status: 'unknown' } };
+      // An SDK event stream carries only the status; its model failure stays in the protected journal.
+      const events = protectedOutcome === 'protected-journal-unknown' ? [unknown]
+        : protectedOutcome === 'protected-late-unknown'
+        ? [{ ...base, schemaVersion: 2, adapterEventKey: 'operation-1', cursor: 'cursor-1', type: 'operation',
+            payload: { kind: 'model', phase: 'unknown', operationRef: 'model-1', attemptRef: 'attempt-1', failureCode: 'dependency_unavailable', durationMs: 110000, model } },
+          unknown]
+        : [{ ...base, adapterEventKey: 'text-1', cursor: 'cursor-1', type: 'text', payload: { delta: 'READY' } },
+          { ...base, adapterEventKey: 'completed-1', cursor: 'cursor-2', type: 'completed', payload: { status: 'completed' } }];
+      return Response.json({ schemaVersion: 4, hostSessionRef: request.hostSessionRef, executionId: request.executionId, events });
+    }
     if (['accepted-failed', 'accepted-failed-foreign'].includes(process.env.ACK_SDK_FIXTURE_OUTCOME)) {
       fs.appendFileSync(path.join(directory,'terminal-read-count'),'1');
       const foreign = process.env.ACK_SDK_FIXTURE_OUTCOME === 'accepted-failed-foreign'
@@ -1298,6 +1367,76 @@ globalThis.fetch = async (url, options) => {
 				rejected.stdout + rejected.stderr,
 				/PRIVATE-JOURNAL-SENTINEL/,
 			);
+		}
+		// A protected sender keeps the original authority after the success window and records the Runtime terminal.
+		const driver = await save(
+			"protected-driver.mjs",
+			`
+import { generateKeyPairSync } from 'node:crypto';
+import { runTemplatePreflightRuntime } from ${JSON.stringify(new URL("../deploy/ack/template-model-preflight-runner.mts", import.meta.url).pathname)};
+const stages = [];
+try {
+  await runTemplatePreflightRuntime(process.argv[2], false, {
+    signingKey: generateKeyPairSync('ed25519').privateKey,
+    setStage: stage => stages.push(stage),
+    startForward: async () => {},
+    async submit(businessRequest) {
+      const response = await fetch('http://127.0.0.1:3003/internal/runtime/v4/turns', {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ businessRequest }) });
+      return response.json();
+    },
+  });
+  console.log(JSON.stringify({ passed: true, stages }));
+} catch (error) {
+  console.log(JSON.stringify({ code: error.message, stages }));
+  process.exitCode = 1;
+}
+`,
+		);
+		for (const [outcome, code, terminal] of [
+			["protected-late-unknown", "TEMPLATE_REAL_MODEL_DEPENDENCY_UNAVAILABLE", { submitStatus: "unknown", modelFailureCode: "dependency_unavailable" }],
+			["protected-journal-unknown", "TEMPLATE_REAL_MODEL_DEPENDENCY_UNAVAILABLE", { submitStatus: "unknown", modelFailureCode: "dependency_unavailable", journalRead: true }],
+			["protected-late-completed", "TEMPLATE_REAL_MODEL_TURN_OVER_WINDOW", { submitStatus: "completed", modelFailureCode: undefined }],
+			["protected-unconfirmed", "TEMPLATE_REAL_MODEL_TERMINAL_UNCONFIRMED", undefined],
+		]) {
+			const output = join(directory, outcome + "-output");
+			const { relayKeyFile: _relay, grantPrivateKeyFile: _grant, ...protectedJob } = job;
+			const input = await save(
+				outcome + "-job.json",
+				JSON.stringify({
+					...protectedJob,
+					namespace: "agent-infra",
+					protectedValidationId: "template-validation-" + outcome,
+					outputDirectory: output,
+				}),
+			);
+			const result = spawnSync(process.execPath, ["--import", preload, driver, input], {
+				encoding: "utf8",
+				timeout: 15_000,
+				env: {
+					...process.env,
+					ACK_SDK_RUNNER_FIXTURE: fixtureFile,
+					ACK_SDK_FIXTURE_OUTCOME: outcome,
+					AGENT_INFRA_PRODUCTION_PHASE: "apply",
+				},
+			});
+			assert.equal(result.status, 1, result.stdout + result.stderr);
+			const reported = JSON.parse(result.stdout.trim().split("\n").at(-1));
+			assert.equal(reported.code, code, result.stdout + result.stderr);
+			assert.ok(reported.stages.includes("terminal-wait"), reported.stages.join(","));
+			if (!terminal) {
+				await assert.rejects(stat(join(output, "terminal-failure.json")), { code: "ENOENT" });
+				continue;
+			}
+			const raw = await readFile(join(output, "terminal-failure.json"), "utf8");
+			const recorded = JSON.parse(raw);
+			assert.equal(recorded.executionId, "template-validation-" + outcome);
+			assert.equal(recorded.hostSessionRef, "host-session");
+			assert.equal(recorded.overWindow, true);
+			assert.equal(recorded.submitStatus, terminal.submitStatus);
+			assert.equal(recorded.modelFailureCode, terminal.modelFailureCode);
+			if (terminal.journalRead) assert.equal(recorded.journalRead, true);
+			assert.doesNotMatch(raw + result.stdout + result.stderr, /PRIVATE-JOURNAL-SENTINEL|synthetic-relay-key|synthetic-service-token/);
 		}
 	} finally {
 		await rm(directory, { recursive: true, force: true });
