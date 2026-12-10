@@ -604,7 +604,9 @@ test("only explicit retraction resolves an acknowledged temporary state", () => 
 				snapshot,
 				io,
 			),
-		/phase=api/u,
+		(error) =>
+			(error as Error & { failure?: { phase?: string } }).failure?.phase ===
+			"api",
 	);
 	assert.ok(io.journal.trials[0].opened);
 	assert.equal(io.journal.trials[0].closed, undefined);
