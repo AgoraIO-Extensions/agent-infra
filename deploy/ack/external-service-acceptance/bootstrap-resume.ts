@@ -404,7 +404,8 @@ function changeMatch(io: InstallationAdmission, live: ObjectRecord, desired: Obj
 			{ op: "test", path: "/spec", value: live.spec },
 			{ op: "replace", path: matchPath, value: expression(desired) },
 	];
-	const patchDirectory = mkdtempSync(`${io.patchDirectory}/probe-patch-`);
+	let patchDirectory: string;
+	try { patchDirectory = mkdtempSync(`${io.patchDirectory}/probe-patch-`); } catch { throw controlledFailure({ phase: "patch", object: name, result: "temp-directory-create-failed", exit: "unknown" }); }
 	const patchPath = `${patchDirectory}/patch.json`;
 	let written: ObjectRecord | undefined;
 	let cleanupError: unknown;
@@ -765,13 +766,15 @@ function verifyAbsentRBAC(admission: InstallationAdmission, rbac: ObjectRecord[]
 }
 
 function protectedJournal(path: string, source: string, allowNew: boolean) {
-	const parent = lstatSync(dirname(path));
+	let parent;
+	try { parent = lstatSync(dirname(path)); } catch { throw controlledFailure({ phase: "journal", object: path, result: "journal-directory-read-failed", exit: "unknown" }); }
 	if (!(isAbsolute(path) &&
 			parent.isDirectory() &&
 			parent.uid === process.getuid?.() &&
 			(parent.mode & 0o077) === 0)) throw controlledFailure({ phase: "journal", object: path, result: "journal-directory-invalid", exit: "unknown" });
 	const lockPath = `${path}.lock`;
-	const lock = openSync(lockPath, "wx", 0o600);
+	let lock: number;
+	try { lock = openSync(lockPath, "wx", 0o600); } catch { throw controlledFailure({ phase: "journal", object: path, result: "journal-lock-create-failed", exit: "unknown" }); }
 	let released = false;
 	let closed = false;
 	const release = () => {
