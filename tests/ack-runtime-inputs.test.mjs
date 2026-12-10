@@ -39,6 +39,7 @@ import {
 	recoveryAdoptionPreparationKey,
 	recoveryPublication,
 } from "../deploy/ack/isolated-recovery-candidate.ts";
+import { planOriginalRecoveryUpgrade } from "../deploy/ack/isolated-recovery-helm-plan.ts";
 import { publishRuntimeInputs } from "../deploy/ack/runtime-inputs.ts";
 import { prepareReserveInput } from "../deploy/ack/session-reserve-inputs.ts";
 import { templatePreflightValidationReceipt } from "../deploy/ack/template-validation.mjs";
@@ -5191,6 +5192,28 @@ async function namedHelmDryRun(
 			},
 		]),
 	]);
+	const openApi = {};
+	for (const [apiVersion, kinds] of resources) {
+		const [group, version] =
+			apiVersion === "v1" ? ["", "v1"] : apiVersion.split("/");
+		const path = groupPath(apiVersion);
+		const serverRelativeURL = `/openapi/v3${path}`;
+		openApi[path.slice(1)] = { serverRelativeURL };
+		api.set(serverRelativeURL, {
+			paths: Object.fromEntries(
+				[...kinds.values()].map(({ kind, name }) => [
+					`${path}/${name}/{name}`,
+					{
+						patch: {
+							"x-kubernetes-group-version-kind": { group, version, kind },
+							parameters: [{ name: "fieldValidation", in: "query" }],
+						},
+					},
+				]),
+			),
+		});
+	}
+	api.set("/openapi/v3", { paths: openApi });
 	const server = createServer((request, response) => {
 		const { pathname, searchParams } = new URL(request.url, "http://127.0.0.1");
 		if (pathname === "/openapi/v2") {
@@ -5231,6 +5254,7 @@ async function namedHelmDryRun(
 							status: "Failure",
 							reason: code === 403 ? "Forbidden" : "NotFound",
 							message: `${code === 403 ? "Secret GET forbidden" : "not found"}: ${pathname}`,
+							details: { kind: "secrets", name: pathname.split("/").at(-1) },
 							code,
 						},
 			),
@@ -5299,7 +5323,15 @@ async function namedHelmDryRun(
 		assert.equal(status, 0, stderr);
 		return JSON.parse(stdout);
 	};
-	return { allowed, binary, requests, run, secretPath };
+	return {
+		allowed,
+		binary,
+		history,
+		requests,
+		run,
+		secretPath,
+		target: { server: new URL(`http://127.0.0.1:${server.address().port}`) },
+	};
 }
 
 for (const outcome of [
@@ -6238,16 +6270,40 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 			async helm(dry, restoredChart, encoded) {
 				const config = JSON.parse(encoded);
 				const rendered =
-					nativeHelm && dry
-						? await nativeHelm.run(encoded, restoredChart)
-						: {
-								name: release,
+					nativeHelm && dry && planning
+						? await planOriginalRecoveryUpgrade({
+								directory: await mkdtemp(join(directory, "helm-plan-")),
+								helm: nativeHelm.binary,
+								chart: restoredChart,
+								release,
 								namespace,
-								version: 31,
-								info: { status: "deployed" },
-								config,
-								manifest: helm(config, true, restoredChart),
-							};
+								values: encoded,
+								history: nativeHelm.history,
+								configurationSecrets: Object.fromEntries(
+									["api", "worker"].map((component) => [
+										component,
+										configurationMount(
+											mounted(adoption.render(restoredChart, encoded)).find(
+												(item) =>
+													item.kind === "Deployment" &&
+													item.metadata.name === `agent-infra-${component}`,
+											).spec.template.spec,
+											component,
+										).name,
+									]),
+								),
+								target: nativeHelm.target,
+							})
+						: nativeHelm && dry
+							? await nativeHelm.run(encoded, restoredChart)
+							: {
+									name: release,
+									namespace,
+									version: 31,
+									info: { status: "deployed" },
+									config,
+									manifest: helm(config, true, restoredChart),
+								};
 				const mountedAdoptions = mounted(rendered.manifest).filter(
 					(item) => item.kind === "Secret" && item.data?.[validationKey],
 				);
@@ -6732,7 +6788,7 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 					executorSource: planExecutorSource,
 					directory: deniedDir,
 				}),
-				/Secret GET forbidden/u,
+				/ACK_4405_ADOPTION_HELM_PLAN_FAILED/u,
 			);
 			assert.equal(initialSlot.data[recoveryAdoptionAttemptKey], undefined);
 			assert(
