@@ -839,15 +839,18 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 				stage === "retract-probe" ||
 				stage === "finish"
 		)) throw controlledFailure({ phase: "api", object: "bootstrap", result: "invalid-stage", exit: "unknown" });
-		const bytes = readFileSync(originalPath);
+		let bytes: Buffer;
+		try { bytes = readFileSync(originalPath); } catch { throw controlledFailure({ phase: "api", object: "bootstrap", result: "package-read-failed", exit: "unknown" }); }
 		if (createHash("sha256").update(bytes).digest("hex") !== originalPackage) throw controlledFailure({ phase: "api", object: "bootstrap", result: "package-mismatch", exit: "unknown" });
 		const original = decode<{ apiVersion: string; kind: string; items: ObjectRecord[] }>(
 			bytes.toString("utf8"),
 			"Original installation package is invalid",
 		);
 		if (!(original.apiVersion === "v1" && original.kind === "List")) throw controlledFailure({ phase: "api", object: "bootstrap", result: "invalid-original-package", exit: "unknown" });
+		let snapshotText: string;
+		try { snapshotText = readFileSync(snapshotPath, "utf8"); } catch { throw controlledFailure({ phase: "api", object: "snapshot", result: "snapshot-read-failed", exit: "unknown" }); }
 		const snapshot = decode<Snapshot>(
-			readFileSync(snapshotPath, "utf8"),
+			snapshotText,
 			"Installation snapshot is invalid",
 		);
 		if (!handoffPath) throw controlledFailure({ phase: "journal", object: "handoff", result: "missing-path", exit: "unknown" });
@@ -856,8 +859,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 		const snapshotStat = lstatSync(snapshotPath);
 		if (!(handoffStat.dev !== snapshotStat.dev || handoffStat.ino !== snapshotStat.ino)) throw controlledFailure({ phase: "journal", object: "handoff", result: "same-as-snapshot", exit: "unknown" });
 		if (!(handoffStat.isFile() && handoffStat.uid === process.getuid?.() && (handoffStat.mode & 0o077) === 0)) throw controlledFailure({ phase: "journal", object: "handoff", result: "file-not-private", exit: "unknown" });
+		let handoffText: string;
+		try { handoffText = readFileSync(handoffPath, "utf8"); } catch { throw controlledFailure({ phase: "journal", object: "handoff", result: "handoff-read-failed", exit: "unknown" }); }
 		const handoff = decode<{ writeSources: (string | null)[]; writeSourceRoot: string }>(
-			readFileSync(handoffPath, "utf8"),
+			handoffText,
 			"Protected native receipt handoff is invalid",
 		);
 		if (!(handoff.writeSources.length === 18 && handoff.writeSourceRoot)) throw controlledFailure({ phase: "journal", object: "handoff", result: "incomplete", exit: "unknown" });
