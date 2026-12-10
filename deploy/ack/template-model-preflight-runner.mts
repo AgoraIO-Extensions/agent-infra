@@ -122,7 +122,6 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
  const command="/bin/sh",commandArgs=["./start-runtime-host.sh"];
  const allocation = c.resources ?? {requests:{cpu:"100m",memory:"128Mi"},limits:c.expectedResourceLimits};
  const companionMode = c.transport==="paseo-sdk-pod";
- const acs = (c.sessionRuntimePlacement as { compute?: unknown } | undefined)?.compute === "acs";
  const sdkBinding = c.transport === undefined ? undefined : paseoTemplateBinding(c.templateId, c.transport);
  const acs = (c.sessionRuntimePlacement as { compute?: unknown } | undefined)?.compute === "acs";
  if(companionMode && (pod.spec.containers.length!==2 || pod.spec.containers[1].name!==sdkBinding?.companionName || pod.spec.containers[1].image!==c.imageReference ||
