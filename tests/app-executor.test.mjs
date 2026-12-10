@@ -84,17 +84,37 @@ writeFileSync(${JSON.stringify(record)}, JSON.stringify({ args: process.argv.sli
 process.exitCode = 3;
 `,
 	);
+	let started = 0;
 	const status = await runAppExecutor(
 		entry,
 		["plan"],
 		{ PATH: process.env.PATH, GITHUB_SHA: "c".repeat(40) },
 		root,
+		() => started++,
 	);
 	assert.equal(status, 3);
+	assert.equal(started, 1);
 	const recorded = JSON.parse(readFileSync(record, "utf8"));
 	assert.deepEqual(recorded.args, ["plan"]);
 	assert.equal(recorded.cwd, realpathSync(root));
 	assert.equal(recorded.sha, "c".repeat(40));
+});
+
+test("#5442 an App source executor that cannot start reports no start", async (t) => {
+	const root = sourceRoot(t);
+	writeFileSync(join(root, "entry.mjs"), "");
+	let started = false;
+	const status = await runAppExecutor(
+		join(root, "entry.mjs"),
+		[],
+		{ PATH: process.env.PATH },
+		join(root, "missing"),
+		() => {
+			started = true;
+		},
+	);
+	assert.equal(status, 1);
+	assert.equal(started, false);
 });
 
 test("#5442 a runner cancellation reaches the App source executor", async (t) => {

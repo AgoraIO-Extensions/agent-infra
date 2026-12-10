@@ -1348,8 +1348,6 @@ function selectAppExecutor(context: Context, sourceSha: string): boolean {
 	const tree = capture(context, "git", ["--no-replace-objects", "-C", context.source, "rev-parse", "HEAD^{tree}"]).trim();
 	if (!sha40.test(tree)) throw new DeployError("DEPLOY_EXECUTOR_SOURCE_INVALID", "the App source executor tree is unavailable");
 	context.appExecutor = { sha: sourceSha, tree, root: context.source };
-	// A handoff that ends without the child's receipt still names the selected App source executor.
-	recordExecutor(context, "app-source", sourceSha);
 	return true;
 }
 
@@ -1380,9 +1378,10 @@ async function runAppSourceExecutor(context: Context, phase: Phase, env: NodeJS.
 	writeFileSync(join(temp, "executor-commit.json"), JSON.stringify({ sha, tree: { sha: tree } }), { mode: 0o600 });
 	const executor = realpathSync(workspace);
 	console.log(`Running the App source executor ${sha}`);
+	// The receipt names the App source executor once its process has started, even if it then writes no receipt.
 	const status = await runAppExecutor(join(executor, "deploy", "ack", "production-deploy.ts"), [phase], {
 		...env, GITHUB_SHA: sha, GITHUB_WORKSPACE: executor, RUNNER_TEMP: temp, AGENT_INFRA_DISPATCH_SHA: dispatchSha(context.env),
-	}, executor);
+	}, executor, () => recordExecutor(context, "app-source", sha));
 	const childReceipt = join(temp, "deploy-receipt.json");
 	if (!existsSync(childReceipt)) return undefined;
 	writeFileSync(join(env.RUNNER_TEMP!, "deploy-receipt.json"), readFileSync(childReceipt), { mode: 0o600 });

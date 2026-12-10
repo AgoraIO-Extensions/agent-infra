@@ -25,9 +25,13 @@ export function appExecutorSupport(root: string, kind: keyof typeof appExecutorP
 	return value[kind] === appExecutorProtocol[kind] ? "supported" : "unsupported";
 }
 
-/** Runs an App source entry as the executor and resolves its exit status; runner cancellation reaches the child. */
-export async function runAppExecutor(entry: string, args: string[], env: NodeJS.ProcessEnv, cwd: string): Promise<number> {
+/**
+ * Runs an App source entry as the executor and resolves its exit status; runner cancellation reaches the child.
+ * onSpawn runs only after the child process has started.
+ */
+export async function runAppExecutor(entry: string, args: string[], env: NodeJS.ProcessEnv, cwd: string, onSpawn?: () => void): Promise<number> {
 	const child = spawn(process.execPath, [entry, ...args], { cwd, env, stdio: "inherit" });
+	if (onSpawn) child.once("spawn", onSpawn);
 	const interrupt = () => child.kill("SIGINT");
 	const terminate = () => child.kill("SIGTERM");
 	process.on("SIGINT", interrupt);

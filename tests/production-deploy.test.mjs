@@ -8231,6 +8231,32 @@ test("#5442 an App source executor that writes no receipt still names it in the 
 	}
 });
 
+test("#5442 a failure before the App source executor starts keeps the dispatch executor in the receipt", (t) => {
+	// Root removes files from a read-only directory, so this preparation failure only holds for other users.
+	if (process.getuid?.() === 0) return;
+	const h = harness({ appExecutor: true, logStorage: true });
+	t.after(h.cleanup);
+	const directory = appExecutorDirectory(h);
+	mkdirSync(directory);
+	writeFileSync(join(directory, "left-over"), "");
+	chmodSync(directory, 0o500);
+	try {
+		// h.run clears the directory first, so this run starts the executor directly.
+		const result = spawnSync(process.execPath, [deployScript, "plan"], {
+			env: h.env({ DEPLOY_COMMAND: "verify" }),
+			encoding: "utf8",
+		});
+		assert.equal(result.status, 1, result.stderr);
+		const receipt = h.receipt();
+		assert.match(receipt.error, /^DEPLOY_FAILED: /u);
+		assert.deepEqual(receipt.executor, dispatchExecutor);
+		assert.equal(existsSync(join(directory, "workspace")), false);
+		assert.deepEqual(h.executorCalls(), []);
+	} finally {
+		chmodSync(directory, 0o700);
+	}
+});
+
 test("#5442 status, rollback and retirement keep the dispatch executor", (t) => {
 	const h = harness({ appExecutor: true });
 	t.after(h.cleanup);
