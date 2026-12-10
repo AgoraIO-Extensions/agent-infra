@@ -780,19 +780,19 @@ function protectedJournal(path: string, source: string, allowNew: boolean) {
 	const release = () => {
 		if (released) return;
 		if (!closed) {
-			closeSync(lock);
+			try { closeSync(lock); } catch { throw controlledFailure({ phase: "journal", object: path, result: "lock-close-failed", exit: "unknown" }); }
 			closed = true;
 		}
-		unlinkSync(lockPath);
+		try { unlinkSync(lockPath); } catch { throw controlledFailure({ phase: "journal", object: path, result: "lock-release-failed", exit: "unknown" }); }
 		released = true;
 	};
 	try {
-		writeFileSync(lock, `${process.pid}\n`);
+		try { writeFileSync(lock, `${process.pid}\n`); } catch { throw controlledFailure({ phase: "journal", object: path, result: "lock-write-failed", exit: "unknown" }); }
 		let journal: ProbeJournal;
 		const file = lstatSync(path, { throwIfNoEntry: false });
 		if (file) {
 			if (!(file.isFile() && file.uid === parent.uid && (file.mode & 0o077) === 0)) throw controlledFailure({ phase: "journal", object: path, result: "journal-file-invalid", exit: "unknown" });
-			journal = decode(readFileSync(path, "utf8"), "Probe journal is unreadable");
+				try { journal = decode(readFileSync(path, "utf8"), "Probe journal is unreadable"); } catch { throw controlledFailure({ phase: "journal", object: path, result: "journal-read-failed", exit: "unknown" }); }
 		} else {
 			if (!allowNew) throw controlledFailure({ phase: "journal", object: path, result: "journal-missing", exit: "unknown" });
 			journal = { source, trials: [] };
@@ -810,7 +810,7 @@ function protectedJournal(path: string, source: string, allowNew: boolean) {
 			} finally {
 				if (fd !== undefined) closeSync(fd);
 			}
-			renameSync(temporary, path);
+			try { renameSync(temporary, path); } catch { throw controlledFailure({ phase: "journal", object: path, result: "journal-rename-failed", exit: "unknown" }); }
 		};
 		return { journal, save, release };
 	} catch (error) {
