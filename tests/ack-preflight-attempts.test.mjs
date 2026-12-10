@@ -1224,6 +1224,14 @@ test("one model dependency failure reserves a single linked retry in the same tu
 		authorizationRevision: "changed",
 	});
 	assert.equal(changed.status, "existing");
+	const otherPrincipal = await store.prepare(tuple, {
+		...origin,
+		run: "124",
+		validationId: "changed-principal",
+		principalRef: "other-principal",
+	});
+	assert.equal(otherPrincipal.status, "existing");
+	assert.equal(otherPrincipal.attempt.reservationRef, attempt.reservationRef);
 	const retryStore = createPreflightAttemptStore(request);
 	const retry = await retryStore.prepare(tuple, {
 		...origin,
@@ -1295,9 +1303,23 @@ for (const [name, reported] of [
 		assert.equal(next.priorAttempt, undefined);
 	});
 
-test("a late completion without a model failure is retried once; evidence for another operation is not", async () => {
+test("a late completion or an unknown model result is retried once; evidence for another operation is not", async () => {
 	for (const [reported, status] of [
 		[{ submitStatus: "completed", overWindow: true }, "prepared"],
+		// An unknown model operation without a failure code, inside the window.
+		[
+			{ submitStatus: "unknown", modelUnknown: true, overWindow: false },
+			"prepared",
+		],
+		// Over the window but with another model failure.
+		[
+			{
+				submitStatus: "failed",
+				modelFailureCode: "request_rejected",
+				overWindow: true,
+			},
+			"existing",
+		],
 		[
 			{
 				submitStatus: "unknown",

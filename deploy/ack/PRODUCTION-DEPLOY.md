@@ -54,6 +54,7 @@ gh workflow run deploy-production.yml --ref main -f command=rollback -f revision
 | `TEMPLATE_REAL_MODEL_DEPENDENCY_UNAVAILABLE` | 模型中继或上游不可用；该项测量可重试一次，确认中继恢复后重跑一次 `deploy` |
 | `TEMPLATE_REAL_MODEL_TURN_OVER_WINDOW` | 回合超过 120 秒才结束，且没有其他模型失败；同样可重试一次，重跑一次 `deploy` |
 | `TEMPLATE_REAL_MODEL_TERMINAL_UNCONFIRMED` | 等待 11 分钟仍无 Runtime 终态，原测量保持 `unknown`，预检资源保留；该版本的此项测量不能再提交，改发下一个版本 |
+| `ACK_TEMPLATE_PREFLIGHT_<阶段>_RENEWAL_TIMEOUT`、`ACK_TEMPLATE_PREFLIGHT_<阶段>_ABORTED` | 该阶段续期执行授权超时或读取中止；受理后的阶段出现时，原测量保持 `unknown`，处理同上 |
 | `DEPLOY_PREFLIGHT_ORIGINAL_FAILED` | 原测量以非依赖原因失败，或已用过一次依赖重试；先修复失败原因，再发下一个版本 |
 | `DEPLOY_PREFLIGHT_ORIGINAL_UNCONFIRMED` | 原测量缺少完整终态证据，且原结果读不到；执行授权已过期时原结果再也读不到，该版本不能再部署，改发下一个版本 |
 

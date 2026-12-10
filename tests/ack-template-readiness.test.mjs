@@ -137,8 +137,16 @@ test("the production preflight names aborts by stage and keeps a fixed abort rea
 	const renewalTimeout = new Error("TEMPLATE_EXECUTION_RENEWAL_TIMEOUT");
 	for (const [error, stage, code] of [
 		// The renewal rejects with its timeout reason, or a waiting delay rejects with it as the abort cause.
-		[renewalTimeout, "actual-runtime-events", "ACK_TEMPLATE_PREFLIGHT_ACTUAL_RUNTIME_EVENTS_RENEWAL_TIMEOUT"],
-		[await abortWith(renewalTimeout), "terminal-wait", "ACK_TEMPLATE_PREFLIGHT_TERMINAL_WAIT_RENEWAL_TIMEOUT"],
+		[
+			renewalTimeout,
+			"actual-runtime-events",
+			"ACK_TEMPLATE_PREFLIGHT_ACTUAL_RUNTIME_EVENTS_RENEWAL_TIMEOUT",
+		],
+		[
+			await abortWith(renewalTimeout),
+			"terminal-wait",
+			"ACK_TEMPLATE_PREFLIGHT_TERMINAL_WAIT_RENEWAL_TIMEOUT",
+		],
 		[renewalTimeout, "unlisted-stage", "TEMPLATE_EXECUTION_RENEWAL_TIMEOUT"],
 		[
 			await abortWith(new Error("TEMPLATE_REAL_MODEL_TERMINAL_UNCONFIRMED")),

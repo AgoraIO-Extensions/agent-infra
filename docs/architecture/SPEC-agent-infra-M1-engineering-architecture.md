@@ -1920,8 +1920,9 @@ Plan 和受保护证据分别绑定工具的完整来源与被测 App 的源码�
    验证时，保留原 `unknown`，新的有效审批或凭据不解除它。只有权威证据能确认受理前失败、未产生
    模型效果且原发送者不能迟到发送，才可在同一 tuple 下经 CAS 结清该次尝试并有界重试。
    原尝试已按第 3 条保存终态失败、且证据表明模型依赖故障时，同一 tuple 可经 CAS 关联原尝试重试一次。
-   模型依赖故障指：模型操作以 `dependency_unavailable` 失败或未知；或成功窗口到期时回合仍在运行，且没有
-   其他模型失败码。重试须沿用原尝试的调用主体与授权修订；该 tuple 已有一次依赖重试时不再重试。
+   模型依赖故障指：模型操作以 `dependency_unavailable` 失败，或模型操作结果未知（有无失败码均算）；或成功窗口
+   到期时回合仍在运行，且没有模型失败码、Runtime 错误码为空或为 `RUNTIME_DEPENDENCY_UNAVAILABLE`。
+   重试须沿用原尝试的调用主体与授权修订；该 tuple 已有一次依赖重试时不再重试。
    理由与边界见 [ADR-0066](../adr/0066-retry-a-production-measurement-once-after-a-model-dependency-failure.md)。
    无上述证据，禁止换 key、目录或 Job 重发。已结清的测量如依原有效期规则需新一轮验证，
    须沿同一 tuple 的 CAS 记录关联上一轮，并满足当前原门禁。
