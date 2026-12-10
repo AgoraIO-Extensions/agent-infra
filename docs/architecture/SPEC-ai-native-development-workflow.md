@@ -595,9 +595,26 @@ Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 
   创建正式 tag 即批准日常版本发布，符合下方审批条件的变更另经审批 Environment。空版本从生产已部署 revision 的
   `deploymentRelease` 读回版本与镜像；旧 release 首次迁移须逐镜像核对现场与迁移回执一致，
   不从 `lane.json` 推断版本。较新的 failed/pending revision 须先由部署 owner 处置。
-  计划绑定生产 revision 与发布回执，Apply 重新解析且必须一致。
+  计划绑定生产 revision、发布回执及执行器生成的镜像绑定与保留模板发布，Apply 重新解析且必须一致。
   环境输入依次为 `values-prod.yaml`、`values-generic-chart-prod.yaml` 与渲染输出。渲染输出在迁移到本仓库之前
-  仍由部署仓库 `scripts/render-values.mjs` 生成；域名授权与公共仓库变量由环境目录提供。Operations 配置继续使用内容哈希不可变 Secret，
+  仍由部署仓库 `scripts/render-values.mjs` 生成；域名授权与公共仓库变量由环境目录提供。
+  所选 App source 在部署仓库没有 `.secrets/prod/release-config/<App source SHA>/image-bindings.json` 时，
+  `diff` 与 `deploy` 在渲染前由执行器生成该文件：底稿取已部署 revision 所采用密钥基准中该 revision App source 的同名文件，
+  `digests` 换成发布回执中四个模板、RuntimeHost 与 Worker 的 digest，其余字段不变；API 与 Worker 绑定保留底稿各行，
+  并为 digest 等于底稿当前值的每一行追加一行只换 digest 的副本，已有相同行时不重复。
+  底稿不可读或格式不符（六个 digest 或任一行 `imageDigest` 不是 `sha256:<64 位十六进制>`）、回执缺少镜像或渲染的 digest
+  不在内部 Registry 时以固定原因失败，不改用其他版本或基础目录的绑定文件。生成的文件随 Apply 进入密钥基准；部署仓库已提交的文件照常使用。
+  `diff` 与 `deploy` 在同一时机补齐保留模板发布：在部署仓库 `environments/prod/lane.json` 的
+  `images.retainedTemplateReleases` 之后，依次追加已部署 revision 所采用密钥基准中
+  `release-config/<该 revision App source SHA>/retained-template-releases.json` 记录的发布，以及该 revision
+  `deploymentRelease` 的 `templates-amd64` 发布；已列出的发布和本次 App source 跳过，原有条目与
+  `images.requiredRetainedTemplateBindings` 不变。追加的发布在本次检出中写入与手写文件同格式的
+  `releases/templates/<commitSha>.json`，部署仓库已有该文件时照常使用。追加的发布按同一顺序记入本次 App source 的
+  `release-config/<SHA>/retained-template-releases.json`，该文件随 Apply 进入密钥基准，下一版本由此沿用。
+  已部署 revision 的 `deploymentRelease` 不带密钥基准元数据时不作为补齐的底稿，与密钥基准不可读、记录或待追加的发布格式不符、
+  本次记录路径已存在时一样以固定原因失败；前一种情况须先完成一次带基准的部署，例如 `rollback` 到带基准的 revision。
+  `verify`、`rollback`、续做与发布各阶段不补齐。
+  Operations 配置继续使用内容哈希不可变 Secret，
   全新安装先以 `bootstrap.databaseOnly=true` 创建数据库与 bootstrap Secrets，再完整 upgrade 执行
   migration Hooks。部署计划读取该环境在集群中保存的模板验证与容量结果，核对发布来源、目标环境、
   模板及保留镜像的 digest、完整容量配置和证据内容。已有生产结果须与当前 revision 的实装配置匹配方可导入。
@@ -618,7 +635,10 @@ Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 
   验收用的 `acceptance-display.sh` 与 `accept-viewer.sh` 可保持 shell，`verify-source.mjs` 与 `scripts/vendor/` 随自带 chart 删除。
   迁入的代码，以及本仓库 `preview-*.ts` 与 chart 中的同类字面量，不写域名、namespace、IngressClass、Registry 前缀或
   预览槽位等环境取值，改从部署仓库的环境数据读取，p1–p5 都能配置。执行器访问部署仓库所需的凭据位置、执行器身份，
-  以及用来核对部署仓库声明的生产目标，仍固定在受保护代码中。生产与各预览槽位均渲染本仓库的 chart，回滚使用 Helm 存储的 manifest。
+  以及用来核对部署仓库声明的生产目标，仍固定在受保护代码中。预览槽位的 namespace（`agent-infra-preview-<slot>`）、
+  控制 namespace（`agent-infra-preview-control`）与预览槽位使用的 IngressClass 同样固定在受保护代码中：控制 namespace
+  保存读取部署仓库的凭据（`<slot>-input-source`），在读到部署仓库数据之前就要用到；preview Environment 身份下的
+  status、access 命令按访问审查读不到部署仓库数据；核对 namespace 属于所选槽位的规则本身也只能由受保护代码给出。生产与各预览槽位均渲染本仓库的 chart，回滚使用 Helm 存储的 manifest。
   - **迁移**按命令分批进行，依次为渲染输入、只读命令、写命令、预检和验收、手工运维命令，最后删除部署仓库入口与
     自带 chart，并迁移 runner 与监控。每批先在 p1 跑通，再在生产成功运行一次，然后删除部署仓库中的旧代码。不设新旧
     双跑期，渲染以离线逐字节对比证明新旧一致。迁移完成前，尚未迁移的命令与安装步骤仍由部署仓库
@@ -645,7 +665,7 @@ Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 
   批准后、写入前重新做只读检查；出现计划阶段没有、因而未获批准的新情况时拒绝写入：
   1. 本次部署的 App source 含数据库尚未应用的迁移，或数据库已应用的迁移比该 source 新；
   2. `rollback`，且目标只能是 release history 中状态为 deployed 或 superseded 的 revision，
-     完成后在部署仓库 revert 对应提交；
+     完成后仅当被回滚的版本确有部署仓库提交时，才在部署仓库 revert 该提交；
   3. 本次部署会滚动 API 或 Worker，且部署前只读检查到进行中（submitted 或 processing）的会话执行。
      检查只报告数量，不输出 Session 或 Execution 标识；检查失败按需要批准处理。
   4. [§10.3.3](#1033-标准模板发布的管理员准备与前进发布) 的管理员准备或前进发布。
@@ -668,8 +688,12 @@ Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 
 - **回执**：Agent 卷回收采用上述专用回执。常规部署运行把派单提交与实际运行的执行器提交、Helm 部署仓库提交、发布 tag（旧 release 迁移时明确无 tag）、App source SHA、Helm revision、`verify` 与 `accept` 结论，
   以及标准镜像改从内部 Registry 拉取后的逐镜像 Registry 核对与 ImageCache 状态写入 Summary 和 Artifact，不含 Secret、Session 标识
   或会话内容。本仓库的 Actions 日志、Summary 与 Artifact 公开可见，所以部署入口的原始输出（渲染、
-  diff、Pod 与节点地址、内部主机）只保存在集群内的日志 Secret。基准同步的公开回执另列变化文件的相对路径、
-  SHA-256 与字节回读结论。日志 Secret 位于执行器专用的日志 namespace，部署凭据保存在独立 namespace。独立 `accept` 仅在已授权验收 Agent 上创建业务 Task，
+  diff、Pod 与节点地址、内部主机）只保存在集群内的日志 Secret。步骤失败时，回执的该步骤记录、Summary 与 run
+  日志另列该步骤输出中的错误码：只取位于输出行首（可带 `Error:` 类前缀、`deploy.sh:` 这类带扩展名的脚本名前缀，或私有模板预检的精确前缀 `template-preflight:`；其他 `word:` 形式不算前缀）、其后为冒号或行尾的
+  `ABC_DEF` 形大写 token，每行最多一个，不取其后文本，也不取赋值、引号或结构化字段中的值；按出现顺序最多 3 个，
+  没有时为 `none`。输出由执行器直接捕获的 `preflight-manifest` 失败时同样记为失败步骤，其原始输出仍不进入任何日志；预览
+  写入的结果行沿用同一规则。基准同步的公开回执另列变化文件的相对路径、
+  SHA-256 与字节回读结论；执行器生成镜像绑定时另记底稿 revision、其 App source 与文件 SHA-256；补齐保留模板发布时另记来源 revision、追加的 App source 与记录文件 SHA-256。日志 Secret 位于执行器专用的日志 namespace，部署凭据保存在独立 namespace。独立 `accept` 仅在已授权验收 Agent 上创建业务 Task，
   `status`、`diff`、`verify` 继续只读。
 
 预热沿用 [§10.1](#101-ack-镜像缓存部署) 的规则；未启用严格缓存准入时，执行器创建缓存但不等待

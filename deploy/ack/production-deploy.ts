@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, lstatSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { isDeepStrictEqual } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -17,8 +17,12 @@ import { agentVolumeCliSource, agentVolumeDigest, agentVolumeMaterialKey, agentV
 	approvedAgentVolumeBatch, inspectApprovedAgentVolumes, readAgentVolumeInstallation, readAgentVolumeMaterial,
 	requireAgentVolumeExecutor, requireAgentVolumeOutcome, requireAgentVolumePlan, type AgentVolumeCli } from "./production-agent-volume-reclamation.ts";
 import { openDatabasePortForward } from "./database-port-forward.ts";
+import { deploymentRepositoryHistory } from "./deployment-repository-history.ts";
 import { productionPreflightProtocolVersion, type PreflightToolSource } from "./production-template-measurement.ts";
-import { type BaselineReceipt, baselineFiles, restoreSecretBaseline, syncSecretBaseline } from "./secret-baseline.ts";
+import { type BaselineReceipt, baselineFiles, readBaselineFile, restoreSecretBaseline, syncSecretBaseline } from "./secret-baseline.ts";
+import { deriveImageBindings, releaseImageDigests } from "./release-image-bindings.ts";
+import { deriveRetainedTemplateReleases, retainedRecordName, writeRetainedTemplateReleases } from "./retained-template-releases.ts";
+import { stepErrorCodes, stepErrorCodesText } from "./step-error-codes.ts";
 import { planFromPublication, validatePublicationRun } from "../release/image-mirror.ts";
 import { previewArtifactReader } from "../release/preview-artifact.ts";
 import { originalPublicationRun, requireOriginalImages, restorePublicationPlan, type PublicationObservation } from "./production-publication-resume.ts";
@@ -44,7 +48,7 @@ export type Command = (typeof commands)[number];
 export type Phase = "plan" | "apply";
 type RetirementReference = { run: number; attempt: number; artifact: number; digest: string };
 export type Inputs = { agentVolumePlan?: RetirementReference; retirementPlan?: RetirementReference; retirementTarget?: "opencode" | "pi"; command: Command; helmCommit?: string; revision?: number; version?: string; resume?: { run: number; attempt: number }; publicationPrepare?: true; publicationForward?: true };
-export type Step = { name: string; exitCode: number; seconds: number };
+export type Step = { name: string; exitCode: number; seconds: number; errorCodes?: string[] };
 export type MigrationState = { pending: number; databaseAhead: boolean } | { unreadable: true };
 export type ImageCheck = {
 	passed: boolean;
@@ -79,6 +83,10 @@ export type Receipt = {
 	history?: Array<{ revision: number; status: string; updated: string }>;
 	changes?: string[];
 	secretBaseline?: BaselineReceipt;
+	// Present only when this run derived the release's image bindings (workflow Spec §10.3).
+	imageBindings?: { baseRevision: number; baseSourceSha: string; sha256: string; rows: { api: number; worker: number } };
+	// Present only when this run appended retained template releases (workflow Spec §10.3).
+	retainedTemplates?: { baseRevision: number; releases: string[]; sha256: string };
 	evaluationStorageInput?: ProductionEvaluationReceipt;
 	sessionRecovery?: {
 		revision: number;
@@ -95,6 +103,7 @@ export type Receipt = {
 	preflightMeasurementKeys?: string[];
 	preflightReconcileOnly?: true;
 	preflightRecheckOriginal?: true;
+	preflightOriginalSenderProofs?: Record<string, string>;
 	preflightTool?: PreflightToolSource;
 	preflightCutoverSha256?: string;
 	agentVolumeReclamation?: {
@@ -463,6 +472,14 @@ export function summaryMarkdown(receipt: Receipt): string {
 			}
 		}
 	}
+	if (receipt.imageBindings) {
+		const { baseRevision, baseSourceSha, sha256, rows } = receipt.imageBindings;
+		lines.push(`| Image bindings | derived from revision ${baseRevision} (${baseSourceSha}); \`${sha256}\`; ${rows.api} API and ${rows.worker} Worker rows |`);
+	}
+	if (receipt.retainedTemplates) {
+		const { baseRevision, releases, sha256 } = receipt.retainedTemplates;
+		lines.push(`| Retained templates | added ${releases.join(", ")} from revision ${baseRevision}; \`${sha256}\` |`);
+	}
 	if (receipt.images) {
 		const counts = Object.entries(receipt.images.counts).map(([status, count]) => `${count} ${status}`).join(", ");
 		const failed = receipt.images.images.filter((image) => image.status !== "present").map((image) => `${image.status} ${image.name}@${image.digest}`);
@@ -495,7 +512,8 @@ export function summaryMarkdown(receipt: Receipt): string {
 			lines.push(`| Session recovery readback | ${restored === undefined ? "unconfirmed" : restored ? "restored" : "different revision"} |`);
 	}
 	for (const entry of receipt.history ?? []) lines.push(`| Revision ${entry.revision} | ${entry.status} ${entry.updated} |`);
-	for (const step of receipt.steps) lines.push(`| Step ${step.name} | exit ${step.exitCode}, ${step.seconds}s |`);
+	for (const step of receipt.steps)
+		lines.push(`| Step ${step.name} | exit ${step.exitCode}, ${step.seconds}s${step.exitCode !== 0 && step.errorCodes ? `; ${stepErrorCodesText(step.errorCodes)}` : ""} |`);
 	if (receipt.command === "rollback" && receipt.phase === "apply" && receipt.passed)
 		lines.push(`| Next | revert the deployment repository commits made after revision ${receipt.revisionAfter ?? "unknown"}, then run diff |`);
 	if (receipt.recovery) {
@@ -541,6 +559,10 @@ type Context = {
 	liveBaselineScoped?: boolean;
 	liveEnvironmentCommit?: string;
 	tagPublication?: { proof: string; release: DeploymentRelease };
+	// null: the deployment repository supplies this release's bindings.
+	imageBindings?: NonNullable<Receipt["imageBindings"]> | null;
+	// null: this run appends no template release to the deployment repository's list.
+	retainedTemplates?: NonNullable<Receipt["retainedTemplates"]> | null;
 	livePreflight?: Record<string, string>;
 	liveValues?: any;
 	rollbackValues?: { current: any; target: any; failedHistory?: NonNullable<Receipt["history"]> };
@@ -549,19 +571,35 @@ type Context = {
 	originalPreflightLogs?: Set<string>;
 	lane?: ProductionLane;
 	helmRepository?: string;
+	deploymentHistory?: ReturnType<typeof deploymentRepositoryHistory>;
+	verifiedHelmMain?: string;
 	evaluationInput?: ReturnType<typeof readProductionEvaluationInput>;
 };
 
 /** Runs a command with its stderr in the private log; stdout is returned, never printed. */
-function capture(context: Context, command: string, args: string[], options: { env?: NodeJS.ProcessEnv; cwd?: string; input?: string; secret?: boolean; maxBuffer?: number; timeout?: number } = {}): string {
+function capture(context: Context, command: string, args: string[], options: { env?: NodeJS.ProcessEnv; cwd?: string; input?: string; secret?: boolean; maxBuffer?: number; timeout?: number; step?: string } = {}): string {
 	appendFileSync(context.log, `\n$ ${command} ${args[0] ?? ""}\n`);
+	const started = Date.now();
 	const result = spawnSync(command, args, {
 		env: options.env ?? context.env, cwd: options.cwd, input: options.input, encoding: "utf8", timeout: options.timeout, maxBuffer: options.maxBuffer ?? 64 * 1024 * 1024,
 		stdio: [options.input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
 	});
 	if (!options.secret) appendFileSync(context.log, result.stderr ?? "");
-	if (result.status !== 0) throw new DeployError("DEPLOY_COMMAND_FAILED", `${command} ${args[0] ?? ""} exited ${result.status ?? result.signal}`);
+	if (result.status !== 0) {
+		// A failed deploy.sh step still lists its error codes; its raw output stays out of every log.
+		if (options.step)
+			recordStep(context, options.step, result.status ?? 1, started, redactEvaluationOutput(context, `${result.stderr ?? ""}\n${result.stdout ?? ""}`));
+		throw new DeployError("DEPLOY_COMMAND_FAILED", `${command} ${args[0] ?? ""} exited ${result.status ?? result.signal}`);
+	}
 	return result.stdout;
+}
+
+/** Adds a deploy.sh step to the receipt and run log; a failed step lists its output error codes (workflow Spec §10.3). */
+function recordStep(context: Context, name: string, exitCode: number, started: number, output: string) {
+	const seconds = Math.round((Date.now() - started) / 1000);
+	const errorCodes = exitCode === 0 ? [] : stepErrorCodes(output);
+	context.receipt.steps.push({ name, exitCode, seconds, errorCodes });
+	console.log(`${name}: exit ${exitCode} after ${seconds}s${exitCode === 0 ? "" : `; ${stepErrorCodesText(errorCodes)}`}`);
 }
 
 /** Runs one deploy.sh command with all of its output in the private log. */
@@ -581,9 +619,7 @@ function openStep(context: Context, name: string, args: string[]) {
 			context.receipt.images = images;
 			rmSync(imageCheck);
 		}
-		const seconds = Math.round((Date.now() - started) / 1000);
-		context.receipt.steps.push({ name, exitCode, seconds });
-		console.log(`${name}: exit ${exitCode} after ${seconds}s`);
+		recordStep(context, name, exitCode, started, output);
 		return { exitCode, output, images };
 	};
 	const input = ["gate", "diff", "deploy", "preflight", "preflight-retained"].includes(args[0]!) ?
@@ -719,7 +755,15 @@ function tagRelease(context: Context, version: string): DeploymentRelease {
 			if (row.sourceTag ? row.sourceTag !== version : !String(row.reference).endsWith(`:${version}`)) throw new DeployError("DEPLOY_VERSION_INVALID", "artifact tag does not match version");
 		return text;
 	};
-	const plan = planFromPublication(download("published-indexes"), download("published-platform-indexes"), sourceSha);
+	const templates = download("published-indexes");
+	const platform = download("published-platform-indexes");
+	let plan: ReturnType<typeof planFromPublication>;
+	try {
+		plan = planFromPublication(templates, platform, sourceSha);
+	} catch (error) {
+		if (error instanceof Error && error.message === "MIRROR_RELEASE_INCOMPLETE") throw new DeployError("DEPLOY_VERSION_UNPUBLISHED", "publication is incomplete");
+		throw error;
+	}
 	if (plan.status !== "planned") throw new DeployError("DEPLOY_VERSION_UNPUBLISHED", "publication is not a full release");
 	const manifests = Object.fromEntries(Object.entries(manifestKeys).map(([name, keys]) => [name, {
 		schemaVersion: 1 as const, commitSha: sourceSha, platform: "linux/amd64",
@@ -734,7 +778,8 @@ function tagRelease(context: Context, version: string): DeploymentRelease {
 	return release;
 }
 
-function bindReleasePlan(context: Context, revision: number, release: DeploymentRelease | { rollbackTo: number }): void {
+function bindReleasePlan(context: Context, revision: number,
+	release: (DeploymentRelease & { imageBindingsSha256?: string; retainedTemplatesSha256?: string }) | { rollbackTo: number }): void {
 	const identity = createHash("sha256").update(JSON.stringify({ revision, release })).digest("hex");
 	if (context.phase === "apply" && context.env.PLANNED_RELEASE !== identity)
 		throw new DeployError("DEPLOY_RELEASE_MOVED", "production revision or selected publication changed after plan; start a new run");
@@ -990,6 +1035,90 @@ async function prepareDeploySessionRecovery(context: Context, manifest: string) 
 	};
 }
 
+function imageBindingsFailure(error: unknown): never {
+	const code = error instanceof Error && /^DEPLOY_(?:IMAGE_BINDINGS_[A-Z_]+|RELEASE_INVALID)$/u.test(error.message)
+		? error.message : "DEPLOY_IMAGE_BINDINGS_BASE_INVALID";
+	throw new DeployError(code, "cannot derive this release's image bindings from the deployed revision");
+}
+
+/**
+ * Derives the selected release's image bindings when the deployment repository has none
+ * (workflow Spec §10.3 「部署输入」). The base is the file adopted by the deployed revision, so
+ * Plan and Apply produce the same bytes. Returns the derived file's SHA-256.
+ */
+function prepareImageBindings(context: Context, revision: number, live: any, release: DeploymentRelease): string | undefined {
+	if (context.imageBindings !== undefined) return context.imageBindings?.sha256;
+	const root = join(context.helm, "agent-infra", ".secrets", "prod");
+	const relative = (source: string) => join("release-config", source, "image-bindings.json");
+	const file = join(root, relative(release.source.sha));
+	if (lstatSync(file, { throwIfNoEntry: false })) {
+		context.imageBindings = null;
+		return undefined;
+	}
+	const baseSource = live.deploymentRelease?.source?.sha;
+	const baseHash = live.deploymentRelease?.secretBaselineSha256;
+	let base: Buffer | undefined;
+	if (revision > 0 && typeof baseSource === "string" && sha40.test(baseSource) && typeof baseHash === "string" && /^[a-f0-9]{64}$/u.test(baseHash)) {
+		try {
+			base = readBaselineFile(baseHash, relative(baseSource), baselineKubectl(context));
+		} catch { /* An unreadable store has no usable base. */ }
+	}
+	if (!base) throw new DeployError("DEPLOY_IMAGE_BINDINGS_BASE_UNAVAILABLE",
+		"the deployed revision's adopted image bindings are unavailable; commit this release's bindings to the deployment repository");
+	let derived: ReturnType<typeof deriveImageBindings>;
+	try {
+		derived = deriveImageBindings(base, releaseImageDigests(release.manifests));
+	} catch (error) {
+		imageBindingsFailure(error);
+	}
+	for (const directory of [dirname(dirname(file)), dirname(file)]) {
+		const entry = lstatSync(directory, { throwIfNoEntry: false });
+		if (!entry) mkdirSync(directory, { mode: 0o700 });
+		else if (!entry.isDirectory()) throw new Error("image bindings directory is not a directory");
+	}
+	writeFileSync(file, derived.bytes, { mode: 0o600, flag: "wx" });
+	const record = { baseRevision: revision, baseSourceSha: baseSource as string, sha256: createHash("sha256").update(derived.bytes).digest("hex"), rows: derived.rows };
+	appendFileSync(context.log, `\nimage bindings derived from revision ${revision} (${record.baseSourceSha}): ${record.sha256}\n`);
+	context.imageBindings = context.receipt.imageBindings = record;
+	return record.sha256;
+}
+
+/**
+ * Appends the deployed revision's template release and the releases it carried to this run's
+ * `images.retainedTemplateReleases` (workflow Spec §10.3 「部署输入」). Every input is bound by the
+ * plan, so Apply writes the same record. Returns the record's SHA-256 when anything is appended.
+ */
+function prepareRetainedTemplates(context: Context, revision: number, live: any, release: DeploymentRelease): string | undefined {
+	if (context.retainedTemplates !== undefined) return context.retainedTemplates?.sha256;
+	context.retainedTemplates = null;
+	const root = join(context.helm, "agent-infra");
+	let sha256: string;
+	let releases: string[];
+	try {
+		// Only the executor writes this release's record; a committed one is refused.
+		if (lstatSync(join(root, ".secrets", "prod", "release-config", release.source.sha, retainedRecordName), { throwIfNoEntry: false }))
+			throw new Error("retained template release record is committed");
+		// A legacy release without deploymentRelease keeps the deployment repository's list.
+		if (revision <= 0 || !live.deploymentRelease) return undefined;
+		const deployed = validateDeploymentRelease(live.deploymentRelease);
+		// Without an adopted baseline the carried releases are unknown, so the revision is no base.
+		if (!deployed.secretBaselineSha256) throw new Error("the deployed revision has no adopted secret baseline");
+		// Only a verified baseline without the record carries no releases; an unreadable baseline fails.
+		const record = readBaselineFile(deployed.secretBaselineSha256,
+			join("release-config", deployed.source.sha, retainedRecordName), baselineKubectl(context));
+		const derived = deriveRetainedTemplateReleases({ lane: readFileSync(join(root, "environments", "prod", "lane.json")), record,
+			deployed: deployed.manifests["templates-amd64"], selectedSha: release.source.sha });
+		if (!derived) return undefined;
+		sha256 = writeRetainedTemplateReleases(root, release.source.sha, derived);
+		releases = derived.releases.map(entry => entry.commitSha);
+	} catch {
+		throw new DeployError("DEPLOY_RETAINED_TEMPLATES_INVALID", "cannot retain the deployed revision's template releases");
+	}
+	appendFileSync(context.log, `\nretained template releases derived from revision ${revision}: ${sha256}\n`);
+	context.retainedTemplates = context.receipt.retainedTemplates = { baseRevision: revision, releases, sha256 };
+	return sha256;
+}
+
 function prepareRelease(context: Context, lane: ProductionLane): void {
 	const command = context.inputs.command;
 
@@ -1092,8 +1221,14 @@ function prepareRelease(context: Context, lane: ProductionLane): void {
 		}
 	}
 	const { secretBaselineSha256: _baseline, secretBaselineReleaseScoped: _scope, environmentCommit: _env, ...publication } = release;
-	bindReleasePlan(context, active.revision, publication);
-	if (context.phase === "plan" && command === "deploy" && !context.inputs.resume && !context.inputs.publicationPrepare && !context.inputs.publicationForward) {
+	const ordinaryDeploy = command === "deploy" && !context.inputs.resume && !context.inputs.publicationPrepare && !context.inputs.publicationForward;
+	const imageBindingsSha256 = command === "diff" || ordinaryDeploy ? prepareImageBindings(context, active.revision, live, release) : undefined;
+	const retainedTemplatesSha256 = command === "diff" || ordinaryDeploy ? prepareRetainedTemplates(context, active.revision, live, release) : undefined;
+	// Apply derives again in its own checkout; a different base or receipt changes this identity.
+	bindReleasePlan(context, active.revision, imageBindingsSha256 || retainedTemplatesSha256 ? {
+		...publication, ...(imageBindingsSha256 && { imageBindingsSha256 }), ...(retainedTemplatesSha256 && { retainedTemplatesSha256 }),
+	} : publication);
+	if (context.phase === "plan" && ordinaryDeploy) {
 		// Only the public source and digests of the selected workload roles leave the runner.
 		const manifests = Object.fromEntries(Object.entries(manifestKeys).map(([name, roles]) => [name, {
 			commitSha: release.source.sha,
@@ -1249,23 +1384,30 @@ function connect(context: Context): void {
 		"-o", "StrictHostKeyChecking=yes", "-o", `UserKnownHostsFile=${knownHostsFile}`, "-i", keyFile,
 	].join(" ");
 
-	// Only the deployment repository's current main is deployable; read it right before cloning.
+	// Plan pins the main it reads here or the requested helm_commit; Apply keeps the Plan's commit (Spec §10.3 「部署输入」).
+	// A clone that lands on a newer main checks out the pinned commit after the production path check.
+	// Plan checks its commit against main even when the clone returned it, because main can move after the clone.
 	const main = capture(context, "git", ["ls-remote", helmRepository, "refs/heads/main"]).split(/\s+/u)[0] ?? "";
 	if (!sha40.test(main)) throw new DeployError("DEPLOY_HELM_MAIN_UNREADABLE", "cannot read the deployment repository main");
-	if (context.inputs.helmCommit && context.inputs.helmCommit !== main)
-		throw new DeployError("DEPLOY_HELM_COMMIT_NOT_MAIN", `helm_commit ${context.inputs.helmCommit} is not the current main ${main}`);
 	const planned = context.env.PLANNED_HELM_COMMIT ?? "";
-	if (context.phase === "apply" && planned !== main)
-		throw new DeployError("DEPLOY_HELM_MAIN_MOVED", `main moved from the planned ${sha40.test(planned) ? planned : "unknown"} to ${main}; start a new run`);
+	if (context.phase === "apply") {
+		if (!sha40.test(planned))
+			throw new DeployError("DEPLOY_HELM_MAIN_MOVED", "the Plan recorded no deployment repository commit; start a new run");
+		if (context.inputs.helmCommit && context.inputs.helmCommit !== planned)
+			throw new DeployError("DEPLOY_HELM_COMMIT_NOT_MAIN", `helm_commit ${context.inputs.helmCommit} is not the planned ${planned}`);
+	}
+	context.helmRepository = helmRepository;
 	capture(context, "git", ["clone", "--quiet", "--depth", "1", "--branch", "main", helmRepository, context.helm]);
-	if (capture(context, "git", ["-C", context.helm, "rev-parse", "HEAD"]).trim() !== main)
-		throw new DeployError("DEPLOY_HELM_MAIN_MOVED", "main moved while cloning; start a new run");
+	const cloned = capture(context, "git", ["-C", context.helm, "rev-parse", "HEAD"]).trim();
+	if (!sha40.test(cloned)) throw new DeployError("DEPLOY_HELM_MAIN_UNREADABLE", "cannot read the deployment repository main");
+	const pinned = context.phase === "apply" ? planned : context.inputs.helmCommit ?? main;
+	if (pinned !== cloned) pinDeploymentCommit(context, pinned);
+	else if (context.phase === "plan") requireDeploymentInputs(context, pinned);
+	context.receipt.helmCommit = pinned;
 	if (!agentVolumeCommand(context.inputs.command)) context.receipt.deploymentRepositoryLayout = deploymentRepositoryLayout(context.helm);
 	if (!existsSync(join(context.helm,"agent-infra","scripts","deployment-release.mjs")))
 		throw new DeployError("DEPLOY_ENVIRONMENT_CONTRACT_REQUIRED", "private main must support runtime release inputs and the generic chart before dispatch");
-	context.receipt.helmCommit = main;
-	context.helmRepository = helmRepository;
-	// History follows current private main even when verify restores an older deployment's inputs.
+	// History follows the pinned private commit even when verify restores an older deployment's inputs.
 	const laneFile = join(context.helm, "agent-infra", "environments", "prod", "lane.json");
 	let lane = JSON.parse(readFileSync(laneFile, "utf8"));
 	const { helmHistoryNamespace = productionNamespace } = lane;
@@ -1280,7 +1422,7 @@ function connect(context: Context): void {
 	}
 	prepareRelease(context, context.lane);
 	if ((context.inputs.command === "verify" || context.inputs.resume || context.inputs.publicationPrepare || context.inputs.publicationForward) &&
-		context.liveEnvironmentCommit && context.liveEnvironmentCommit !== main) {
+		context.liveEnvironmentCommit && context.liveEnvironmentCommit !== context.receipt.helmCommit) {
 		capture(context, "git", ["-C", context.helm, "fetch", "--quiet", "--depth", "1", "origin", context.liveEnvironmentCommit]);
 		capture(context, "git", ["-C", context.helm, "restore", "--worktree", "--source", context.liveEnvironmentCommit, "--", "agent-infra/environments/prod"]);
 		lane = JSON.parse(readFileSync(laneFile, "utf8"));
@@ -1322,6 +1464,51 @@ function connect(context: Context): void {
 
 }
 
+/** Spec §10.3 「部署输入」: continue only while main's changes after `commit` leave the production paths untouched. */
+function requireDeploymentInputs(context: Context, commit: string): void {
+	if (!context.deploymentHistory) {
+		// A separate repository keeps the executor's checkout at its depth and working tree.
+		const dir = mkdtempSync(join(context.work, "helm-history-"));
+		context.deploymentHistory = deploymentRepositoryHistory(args => {
+			appendFileSync(context.log, `\n$ git ${args[0] ?? ""}\n`);
+			const result = spawnSync("git", ["-C", dir, ...args], {
+				env: context.env, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"],
+			});
+			appendFileSync(context.log, result.stderr ?? "");
+			return { status: result.status, stdout: result.stdout ?? "" };
+		}, context.helmRepository!);
+	}
+	let drift: ReturnType<NonNullable<Context["deploymentHistory"]>["changes"]>;
+	try {
+		drift = context.deploymentHistory.changes(commit, "main", "prod");
+	} catch {
+		throw new DeployError("DEPLOY_HELM_MAIN_UNREADABLE", "cannot read the deployment repository main history");
+	}
+	if (!drift) throw new DeployError("DEPLOY_HELM_COMMIT_NOT_MAIN", `${commit} is not in the deployment repository main history`);
+	if (drift.changed > 0)
+		throw new DeployError("DEPLOY_HELM_MAIN_MOVED", `main changed ${drift.changed} production path(s) after ${commit}; start a new run`);
+	context.verifiedHelmMain = drift.main;
+}
+
+/** Checks out a deployment repository commit other than the cloned main tip. */
+function pinDeploymentCommit(context: Context, commit: string): void {
+	requireDeploymentInputs(context, commit);
+	capture(context, "git", ["-C", context.helm, "fetch", "--quiet", "--depth", "1", "origin", commit]);
+	capture(context, "git", ["-C", context.helm, "checkout", "--quiet", "--detach", commit]);
+	if (capture(context, "git", ["-C", context.helm, "rev-parse", "HEAD"]).trim() !== commit)
+		throw new DeployError("DEPLOY_HELM_MAIN_MOVED", "cannot check out the planned deployment repository commit; start a new run");
+	context.receipt.helmCommit = commit;
+	if (context.receipt.deploymentRepositoryLayout) context.receipt.deploymentRepositoryLayout = deploymentRepositoryLayout(context.helm);
+}
+
+/** Re-reads main before a write. An unchanged main returns at once; a moved one is checked against the production paths. */
+function confirmDeploymentMain(context: Context): void {
+	const main = capture(context, "git", ["ls-remote", context.helmRepository!, "refs/heads/main"]).split(/\s+/u)[0] ?? "";
+	if (!sha40.test(main)) throw new DeployError("DEPLOY_HELM_MAIN_UNREADABLE", "cannot read the deployment repository main");
+	if (main === context.receipt.helmCommit || main === context.verifiedHelmMain) return;
+	requireDeploymentInputs(context, context.receipt.helmCommit!);
+}
+
 const resultSecret = "production-preflight-results";
 const agentVolumeCommand = (command: string) => command === "agent-volume-plan" || command === "agent-volume-status" || command === "agent-volume-apply";
 const retirementCommand = (command: Command) => command === "retirement-plan" || command === "retirement-apply";
@@ -1345,10 +1532,10 @@ function readClosedOriginalProductionSender(context: Context, tuple: Measurement
 	try {
 		const revision = originalProductionAuthorization(context);
 		const reader = previewArtifactReader(context.env, context.env.GH_TOKEN, context.work);
-		const { failure, log } = observeClosedOriginalSender(reader,
+		const { proofSha256, log } = observeClosedOriginalSender(reader,
 			(namespace, name) => readOriginalPreflightLog(context, namespace, name), tuple, attempt, revision, ledger);
 		(context.originalPreflightLogs ??= new Set()).add(`${log.namespace}/${log.name}/${log.uid}`);
-		return failure;
+		return proofSha256;
 	} catch {
 		// The original sender stays unknown when any of its evidence is unavailable or inconsistent.
 		return undefined;
@@ -1458,8 +1645,15 @@ function readProductionMeasurementPlan(context: Context, optional = false): Rece
 		artifact.run.repository_id !== Number(GITHUB_REPOSITORY_ID) || artifact.run.head_repository_id !== Number(GITHUB_REPOSITORY_ID))
 		throw new DeployError("DEPLOY_PREFLIGHT_PROTECTION_UNAVAILABLE", "the native production Plan receipt could not be verified");
 	const plan = JSON.parse(artifact.text) as Receipt;
+	const proofs = plan.preflightOriginalSenderProofs;
+	const validProofs = proofs === undefined || (proofs && typeof proofs === "object" && !Array.isArray(proofs) &&
+		(plan.preflightRecheckOriginal === true || plan.preflightReconcileOnly === true) &&
+		Array.isArray(plan.preflightMeasurementKeys) && Object.keys(proofs).length > 0 &&
+		Object.entries(proofs).every(([key, proof]) => /^[a-f0-9]{64}$/u.test(key) && plan.preflightMeasurementKeys!.includes(key) &&
+			typeof proof === "string" && /^[a-f0-9]{64}$/u.test(proof)));
 	if (plan.kind !== "agent-infra-production-deploy" || plan.schemaVersion !== 1 || plan.phase !== "plan" ||
 		plan.command !== "deploy" || !plan.passed || !isDeepStrictEqual(plan.run, run) || plan.helmCommit !== context.receipt.helmCommit ||
+		!validProofs ||
 		(plan.preflightReconcileOnly !== undefined && plan.preflightReconcileOnly !== true) ||
 		(plan.preflightRecheckOriginal !== undefined && plan.preflightRecheckOriginal !== true))
 		throw new DeployError("DEPLOY_PREFLIGHT_PROTECTION_UNAVAILABLE", "the native production Plan receipt could not be verified");
@@ -1472,6 +1666,10 @@ async function recoverProductionMeasurements(context: Context, tuples: Measureme
 		appDirectory: context.source, phase: context.phase, reconcileOnly: plan?.preflightReconcileOnly, tuples, store,
 		read: (tuple, attempt, retire) => readOriginalProductionMeasurement(context, tuple, attempt, retire),
 		readClosedSender: (tuple, attempt, ledger) => readClosedOriginalProductionSender(context, tuple, attempt, ledger),
+		approvedClosedSenderProofs: plan?.preflightOriginalSenderProofs,
+		recordClosedSenderProofs: proofs => {
+			if (Object.keys(proofs).length) context.receipt.preflightOriginalSenderProofs = proofs;
+		},
 		checkCutover: unverified => verifyProductionPreflightCutover(context, unverified, tuples, store, context.phase, plan?.preflightCutoverSha256),
 	});
 	if (result === "reconcile-only") {
@@ -1623,7 +1821,7 @@ function preparation(context: Context) {
 	} else if (context.evaluationInput) {
 		// Use a real POSIX pipe so the private entry can redirect to /dev/stdout.
 		const output = capture(context, "/bin/bash", ["-o", "pipefail", "-c", '"$1" prod preflight-manifest /dev/stdout | cat',
-			"preflight-manifest", join(laneRoot, "deploy.sh")], { secret: true, input: context.evaluationInput.runtime });
+			"preflight-manifest", join(laneRoot, "deploy.sh")], { secret: true, input: context.evaluationInput.runtime, step: "preflight-manifest" });
 		try {
 			// The private registry gate can emit its own status before Helm's YAML.
 			const start = output.search(/^---$/mu);
@@ -1635,7 +1833,7 @@ function preparation(context: Context) {
 			evaluationFailure(error);
 		}
 	} else {
-		capture(context, join(laneRoot, "deploy.sh"), ["prod", "preflight-manifest", manifest], { secret: true });
+		capture(context, join(laneRoot, "deploy.sh"), ["prod", "preflight-manifest", manifest], { secret: true, step: "preflight-manifest" });
 	}
 	// Select the dependency from the chart's actual rendered CREATE validation,
 	// including when diff is proposing a dual-compute candidate over a single-compute
@@ -2065,8 +2263,7 @@ async function recoverPublication(context: Context) {
 		throw new DeployError("DEPLOY_RECOVERY_VERIFY_UNAVAILABLE", "the current production identity cannot run the existing remote verifier");
 	}
 	required(context, "recovery deployment readback", ["verify"]);
-	if (apply && capture(context, "git", ["ls-remote", context.helmRepository!, "refs/heads/main"]).split(/\s+/u)[0] !== context.receipt.helmCommit)
-		throw new DeployError("DEPLOY_HELM_MAIN_MOVED", "environment main moved before writing; start a new run");
+	if (apply) confirmDeploymentMain(context);
 	await productionPublicationResume(context.env.KUBECONFIG!, lane.helmHistoryNamespace,
 		restored.helm.to, restored.manifestSha256, restored.items, status => {
 			const old = recovery.publications.findIndex(item => item.publicationId === status.publicationId);
@@ -2397,8 +2594,8 @@ async function preparePublicationAdministrator(context: Context) {
 	administratorAssertion(!approvedAuthority.candidateExists && approvedAuthority.authoritySha256 === authority,
 		"the reviewed administrator authority changed before opening the route");
 	stage.authorityVerified = true;
-	administratorAssertion(capture(context, "git", ["ls-remote", context.helmRepository!, "refs/heads/main"]).split(/\s+/u)[0] === context.receipt.helmCommit &&
-		deployedReleaseRevision(context) === revision, "the environment or deployed revision moved before administrator preparation");
+	confirmDeploymentMain(context);
+	administratorAssertion(deployedReleaseRevision(context) === revision, "the environment or deployed revision moved before administrator preparation");
 	administratorAssertion(isDeepStrictEqual(administratorBucket(hook, kubectl), bucket) &&
 		isDeepStrictEqual(administratorMigrations(context, kubectl), migrations), "the previously verified upgrade hook inputs changed");
 	liveProof.confirm();
@@ -2803,13 +3000,13 @@ async function forwardProductionPublication(context: Context) {
 		context.env.PLANNED_PUBLICATION_FORWARD === stage.planSha256, "approval or Plan integrity changed before Apply");
 	stage.planArtifact = readProtectedPublicationPlanArtifact(context, reader, stage.planSha256, "forwardPublication");
 	const adoptionDescription = forwardAdoptionDescription(originalApproval?.artifact ?? stage.planArtifact);
-	const currentMain = () => capture(context, "git", ["ls-remote", context.helmRepository!, "refs/heads/main"]).split(/\s+/u)[0];
 	const beforeWrite = await readBatch(selectedRevision!, expected, expectedValues, adopted);
 	forwardCheck(isDeepStrictEqual(beforeWrite, before) && isDeepStrictEqual(await readSigned(beforeWrite), signedReadback),
 		"the complete publication batch or signed readback changed before the first write");
 	liveProof.confirm();
-	forwardCheck(!admissionError({ command: "deploy", approved, plannedReasons, currentReasons: readGate() }) &&
-		currentMain() === context.receipt.helmCommit, "the rollout gate or environment changed before the first write");
+	confirmDeploymentMain(context);
+	forwardCheck(!admissionError({ command: "deploy", approved, plannedReasons, currentReasons: readGate() }),
+		"the rollout gate or environment changed before the first write");
 	forwardCheck(isDeepStrictEqual(readHookJobs(), hookJobs), "the live Helm Hook Job inventory changed before the first write");
 	forwardCheck(isDeepStrictEqual(hookBaseline(), effectsBefore),
 		"the approved migration ledger, directory migration ACL or bucket versioning changed before the first write");
@@ -2875,7 +3072,7 @@ async function forwardProductionPublication(context: Context) {
 			forwardCheck(Date.now() < deadline, "the approved Worker binding did not become ready");
 			await delay(5000);
 		}
-		forwardCheck(currentMain() === context.receipt.helmCommit, "the approved environment moved before activation");
+		confirmDeploymentMain(context);
 		confirmAdoption();
 		await executeForwardBatch(signed, readCurrent, request, event => {
 			stage.publications.push(event);
@@ -2934,6 +3131,11 @@ async function forwardProductionPublication(context: Context) {
 	stage.verify = "passed";
 }
 
+/** Spec §10.3 「源码传输」: the dispatch commit only needs to be in protected main's history, not at its tip. */
+export function dispatchOnProtectedMain(reader: { json(path: string): any }, executorSha: string): boolean {
+	return ["ahead", "identical"].includes(reader.json(`compare/${executorSha}...main`)?.status);
+}
+
 async function reclaimAgentVolumes(context: Context) {
 	const { executorSha, run, repositoryId, ownerId } = requireAgentVolumeExecutor(context.env);
 	const reference = context.inputs.agentVolumePlan;
@@ -2951,9 +3153,12 @@ async function reclaimAgentVolumes(context: Context) {
 		: `github:repo:AgoraIO-Extensions@${ownerId}/agent-infra@${repositoryId}:environment:production`;
 	const readVerifiedActor = () => {
 		const actor: unknown = JSON.parse(kube(["auth", "whoami", "-o", "json"])).status?.userInfo?.username;
-		if (actor !== expectedActor || reader.json("git/ref/heads/main")?.object?.sha !== executorSha ||
-			capture(context, "git", ["ls-remote", context.helmRepository!, "refs/heads/main"]).split(/\s+/u)[0] !== helmCommit)
+		if (actor !== expectedActor || !dispatchOnProtectedMain(reader, executorSha)) throw new Error("AGENT_VOLUME_EXECUTOR_UNCONFIRMED");
+		try {
+			confirmDeploymentMain(context);
+		} catch {
 			throw new Error("AGENT_VOLUME_EXECUTOR_UNCONFIRMED");
+		}
 		return actor;
 	};
 	const readMaterial = () => Buffer.from(kube(["-n", secretNamespace, "get", "secret", secretName, "-o",
@@ -3056,19 +3261,12 @@ async function legacyReceiverRetirement(context: Context) {
 	const workflow = reader.json("actions/workflows/deploy-production.yml");
 	if (!Number.isSafeInteger(workflow?.id) || workflow.path !== workflowPath)
 		throw new DeployError("RETIREMENT_EXECUTOR_UNCONFIRMED", "cannot read the production workflow");
-	const helmCommit = context.receipt.helmCommit;
 	const checkSource = () => {
-		if (reader.json("git/ref/heads/main")?.object?.sha !== executorSha)
-			throw new DeployError("RETIREMENT_EXECUTOR_CHANGED", "public main changed since dispatch");
-		if (capture(context, "git", ["ls-remote", context.helmRepository!, "refs/heads/main"]).split(/\s+/u)[0] !== helmCommit)
-			throw new DeployError("DEPLOY_HELM_MAIN_MOVED", "environment main changed since dispatch");
+		if (!dispatchOnProtectedMain(reader, executorSha))
+			throw new DeployError("RETIREMENT_EXECUTOR_CHANGED", "the dispatch commit is not in protected main's history");
+		confirmDeploymentMain(context);
 	};
 	checkSource();
-	const path = "agent-infra/environments/prod/legacy-preflight-retirement.json";
-	const installation = JSON.parse(capture(context, "git", ["--no-replace-objects", "-C", context.helm, "show", `${helmCommit}:${path}`], { secret: true }));
-	const kube = (args: string[], input?: string) =>
-		capture(context, "kubectl", ["--request-timeout=30s", ...args], { input, secret: true });
-	const store = createPreflightAttemptStore(baselineKubectl(context));
 	let target = context.inputs.retirementTarget;
 	let original: LegacyRetirementPlan | undefined;
 	if (artifact) {
@@ -3086,12 +3284,20 @@ async function legacyReceiverRetirement(context: Context) {
 		if (receipt.schemaVersion !== 1 || receipt.kind !== "agent-infra-production-deploy" ||
 			receipt.phase !== "plan" || receipt.command !== "retirement-plan" || receipt.passed !== true ||
 			receipt.run?.id !== String(artifact.run) || receipt.run.attempt !== String(artifact.attempt) ||
-			receipt.helmCommit !== helmCommit || !receipt.retirement?.plan || receipt.retirement.executorSha !== executorSha || receipt.retirement.originalPlan ||
+			!sha40.test(receipt.helmCommit ?? "") || !receipt.retirement?.plan || receipt.retirement.executorSha !== executorSha || receipt.retirement.originalPlan ||
 			receipt.retirement.outcomes)
 			throw new DeployError("RETIREMENT_PLAN_UNVERIFIED", "the reviewed Plan source or declaration differs");
+		// The private environment commit is the confirmed Plan's; main's later changes follow the production path rule.
+		if (receipt.helmCommit !== context.receipt.helmCommit) pinDeploymentCommit(context, receipt.helmCommit!);
 		target = receipt.retirement.target;
 		original = receipt.retirement.plan;
 	}
+	const helmCommit = context.receipt.helmCommit!;
+	const path = "agent-infra/environments/prod/legacy-preflight-retirement.json";
+	const installation = JSON.parse(capture(context, "git", ["--no-replace-objects", "-C", context.helm, "show", `${helmCommit}:${path}`], { secret: true }));
+	const kube = (args: string[], input?: string) =>
+		capture(context, "kubectl", ["--request-timeout=30s", ...args], { input, secret: true });
+	const store = createPreflightAttemptStore(baselineKubectl(context));
 	const expectedActor = `github:repo:AgoraIO-Extensions@${GITHUB_REPOSITORY_OWNER_ID}/agent-infra@${repositoryId}:environment:production`;
 	const current = () => readLegacyRetirementPlan({ installation, target, workflowId: workflow.id, repositoryId, expectedActor }, kube, reader, store);
 	const reasons = artifact ? [`legacy-preflight-receiver-retirement-${artifact.digest.slice(7)}`] : [];
@@ -3245,8 +3451,7 @@ async function apply(context: Context): Promise<void> {
 					throw new DeployError("DEPLOY_RELEASE_MOVED","publication changed after the approval check; start a new run");
 			}
 		}
-		if (capture(context, "git", ["ls-remote", context.helmRepository ?? "", "refs/heads/main"]).split(/\s+/u)[0] !== context.receipt.helmCommit)
-			throw new DeployError("DEPLOY_HELM_MAIN_MOVED", "environment main moved before writing; start a new run");
+		confirmDeploymentMain(context);
 		confirmEvaluationInput(context);
 	};
 	try {

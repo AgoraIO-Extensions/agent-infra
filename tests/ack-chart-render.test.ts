@@ -655,53 +655,35 @@ test("executor approvals require an explicit environment allowlist", () => {
 	assert.match(result.stderr, /environment approval allowlist/);
 });
 
-for (const [key, limit] of [
-	["extraImages", 25],
-	["groups", 102],
-] as const) {
+for (const [key, limit] of [["extraImages", 25]] as const) {
 	test(`ImageCache ${key} supports the retained production set and rejects overflow`, () => {
-		const references = Array.from(
+		const entries = Array.from(
 			{ length: limit + 1 },
 			(_, index) =>
 				`registry.example.test/retained@sha256:${index.toString(16).padStart(64, "0")}`,
 		);
-		const entries =
-			key === "groups"
-				? references.map((reference, index) =>
-						index < 94
-							? [reference, image]
-							: [
-									reference,
-									image,
-									image.replace("/image@", "/scanner@"),
-									image.replace("/image@", "/runtime-host@"),
-								],
-					)
-				: references;
 		const values = {
 			agentVersion: "1.0.0",
 			skillHub: { enabled: true, scannerImage: image },
 		};
-		for (const count of key === "groups" ? [94, 98, limit] : [limit]) {
-			const selected = entries.slice(0, count);
-			const caches = render({
-				...values,
-				imageCaches: { enabled: true, [key]: selected },
-			}).filter((resource) => resource.kind === "ImageCache");
-			assert.deepEqual(
-				caches.map((cache) => ({
-					name: cache.metadata.name,
-					images: cache.spec.images,
-				})),
-				selected.map((entry) => {
-					const images = Array.isArray(entry) ? entry : [entry];
-					const hash = createHash("sha256")
-						.update(images.join(","))
-						.digest("hex");
-					return { name: `agent-infra-cache-${hash.slice(0, 20)}`, images };
-				}),
-			);
-		}
+		const selected = entries.slice(0, limit);
+		const caches = render({
+			...values,
+			imageCaches: { enabled: true, [key]: selected },
+		}).filter((resource) => resource.kind === "ImageCache");
+		assert.deepEqual(
+			caches.map((cache) => ({
+				name: cache.metadata.name,
+				images: cache.spec.images,
+			})),
+			selected.map((entry) => {
+				const hash = createHash("sha256").update(entry).digest("hex");
+				return {
+					name: `agent-infra-cache-${hash.slice(0, 20)}`,
+					images: [entry],
+				};
+			}),
+		);
 		const overflow = renderAckChart({
 			...values,
 			imageCaches: { enabled: true, [key]: entries },
@@ -711,6 +693,35 @@ for (const [key, limit] of [
 		assert.match(overflow.stderr, /maxItems/);
 	});
 }
+
+test("ImageCache groups render every retained group without a chart count limit", () => {
+	const groups = Array.from({ length: 110 }, (_, index) => {
+		const reference = `registry.example.test/retained@sha256:${index.toString(16).padStart(64, "0")}`;
+		return index < 94
+			? [reference, image]
+			: [
+					reference,
+					image,
+					image.replace("/image@", "/scanner@"),
+					image.replace("/image@", "/runtime-host@"),
+				];
+	});
+	const caches = render({
+		agentVersion: "1.0.0",
+		skillHub: { enabled: true, scannerImage: image },
+		imageCaches: { enabled: true, groups },
+	}).filter((resource) => resource.kind === "ImageCache");
+	assert.deepEqual(
+		caches.map((cache) => ({
+			name: cache.metadata.name,
+			images: cache.spec.images,
+		})),
+		groups.map((images) => {
+			const hash = createHash("sha256").update(images.join(",")).digest("hex");
+			return { name: `agent-infra-cache-${hash.slice(0, 20)}`, images };
+		}),
+	);
+});
 
 test("retained ImageCache groups preserve the old Worker group across an upgrade", () => {
 	const template = image;

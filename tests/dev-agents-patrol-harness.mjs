@@ -1,10 +1,22 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { patrol } from "../scripts/dev-agents/patrol.mjs";
+import {
+	NOTICE_WAKE_PREFIX,
+	takeNotices,
+} from "../scripts/dev-agents/state.mjs";
 
 // Shared by the tests/dev-agents-patrol-run-*.test.mjs files. They drive whole
 // patrol rounds: state is written through the state.mjs command entry, GitHub
@@ -67,13 +79,26 @@ export function fakeDesktop(world) {
 		blocked: () => false,
 		// No rollout to read: the status falls back to `mtimeMs`.
 		turnAt: () => undefined,
+		turnCwd: () => null,
 		// A thread goal, or null when the thread has none or it cannot be read.
 		objective: async (session) => world.objectives?.[session] ?? null,
 		cliPath: () => undefined,
 		freeBytes: () => world.freeBytes ?? 500 * GIB,
+		// With `resume: false`, codex queues the wake-up but cannot resume the
+		// thread, and says so as it does on stderr; a Codex Desktop root thread
+		// (listed in `desktop`) is then opened through its deep link, which
+		// `open: false` makes fail (#5473).
 		queue: (session, message) => {
 			queued.push({ session, message });
-			return true;
+			if (world.resume !== false) return true;
+			const warning = `Warning: message was queued, but could not resume thread ${session}: start a local daemon or specify a server with --remote`;
+			if (!(world.desktop ?? []).includes(session))
+				return { unresumed: warning };
+			return world.open === false
+				? {
+						unresumed: `${warning}；深链接 codex://threads/${session} 未能打开`,
+					}
+				: { opened: true };
 		},
 		inQueue: (session) => queued.some((item) => item.session === session),
 		// No rollout to read: no session is running a turn.
@@ -86,14 +111,22 @@ export function harness(world = {}) {
 	const github = fakeGithub(world);
 	const codex = fakeDesktop(world);
 	const messages = [];
+	// state.mjs reads GitHub for an Issue its cache lacks; this gh fails, so no
+	// command reaches GitHub.
+	const bin = join(dir, "bin");
+	mkdirSync(bin);
+	writeFileSync(join(bin, "gh"), "#!/bin/sh\necho 'gh: offline' >&2\nexit 1\n");
+	chmodSync(join(bin, "gh"), 0o755);
 	const env = {
 		...process.env,
+		PATH: `${bin}:${process.env.PATH}`,
 		DEV_AGENTS_STATE_DIR: dir,
 		CODEX_HOME: join(dir, "codex-home"),
 		CODEX_THREAD_ID: "",
 	};
 	return {
 		dir,
+		env,
 		github,
 		codex,
 		messages,
@@ -101,6 +134,7 @@ export function harness(world = {}) {
 			execFileSync(process.execPath, [STATE, ...args], {
 				encoding: "utf8",
 				env,
+				stdio: ["ignore", "pipe", "pipe"],
 			}),
 		// A state.mjs command run from inside a Codex session.
 		stateAs: (session, ...args) =>
@@ -116,9 +150,12 @@ export function harness(world = {}) {
 				checkout: "/checkout",
 				diskPath: dir,
 				targets: world.targets ?? [],
+				// world.notify can fail a delivery: it answers before the message
+				// is kept.
 				notify: (message) => {
-					messages.push(message);
-					return true;
+					const outcome = world.notify ? world.notify(message) : true;
+					if (outcome === true) messages.push(message);
+					return outcome;
 				},
 				wake: true,
 				now,
@@ -143,6 +180,15 @@ export function harness(world = {}) {
 			const path = join(dir, "notices", `${session}.json`);
 			return existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : [];
 		},
+		// A session's unread notices taken once, as its hooks inject them.
+		read: (session) => takeNotices(session, { dir }),
+		// The content-free wake-ups queued for a session.
+		wakes: (session) =>
+			codex.queued.filter(
+				(item) =>
+					item.session === session &&
+					item.message.startsWith(NOTICE_WAKE_PREFIX),
+			),
 		blocker: (key) =>
 			JSON.parse(readFileSync(join(dir, "blockers", `${key}.json`), "utf8")),
 		close: () => rmSync(dir, { recursive: true, force: true }),
@@ -252,3 +298,22 @@ export function openPull(
 		},
 	};
 }
+
+// The rest of a complete person's task (ADR-0064) after --who, --action and
+// --reason, as command line words and as record fields.
+export const ASK_ARGS = [
+	"--recommend",
+	"同意",
+	"--if-not",
+	"这一步一直停着",
+	"--workaround",
+	"已查过仓库与已有授权，没有可替代的做法",
+	"--reversible",
+	"no",
+];
+export const ASK_FIELDS = {
+	recommend: "同意",
+	ifNot: "这一步一直停着",
+	workaround: "已查过仓库与已有授权，没有可替代的做法",
+	reversible: false,
+};

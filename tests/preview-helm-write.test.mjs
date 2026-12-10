@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { parseAllDocuments } from "yaml";
+import { previewStepErrorCodes } from "../deploy/ack/preview-deploy.ts";
 import { applyPreviewHelm } from "../deploy/ack/preview-helm-write.ts";
 import { runPreviewNetworkPolicy } from "../deploy/ack/preview-networkpolicy.ts";
 import { updateSlot } from "../deploy/ack/preview-slot-writer.ts";
@@ -921,3 +922,82 @@ for (const firstExit of [0, 1]) {
 		);
 	});
 }
+
+test("a failed model preflight keeps only its output error codes for the public result", (t) => {
+	const work = mkdtempSync(join(tmpdir(), "preview-template-codes-"));
+	t.after(() => rmSync(work, { recursive: true, force: true }));
+	mkdirSync(join(work, "deploy/ack"), { recursive: true });
+	writeFileSync(
+		join(work, "deploy/ack/template-model-preflight.mjs"),
+		[
+			'process.stderr.write("Error: TEMPLATE_PREFLIGHT_MODEL_TIMEOUT: model.internal.example:443 token=sk-FAKE\\n");',
+			"process.exitCode = 1;",
+		].join("\n"),
+	);
+	const file = join(work, "codex.json");
+	writeFileSync(
+		file,
+		JSON.stringify({
+			templateId: "codex",
+			outputDirectory: join(work, "codex"),
+		}),
+	);
+	assert.throws(
+		() =>
+			measurePreparedPreviewJobs({
+				prepared: [file],
+				stage: work,
+				workspace: work,
+				env: process.env,
+				attempts: 1,
+				check() {},
+			}),
+		(error) => {
+			assert.equal(error.message, "PREVIEW_PREFLIGHT_MEASUREMENT_FAILED");
+			assert.deepEqual(previewStepErrorCodes(error), [
+				"TEMPLATE_PREFLIGHT_MODEL_TIMEOUT",
+			]);
+			return true;
+		},
+	);
+});
+
+test("#5475 the model preflight progress line names the Session compute when it is known", (t) => {
+	const work = mkdtempSync(join(tmpdir(), "preview-template-session-"));
+	t.after(() => rmSync(work, { recursive: true, force: true }));
+	mkdirSync(join(work, "deploy/ack"), { recursive: true });
+	writeFileSync(
+		join(work, "deploy/ack/template-model-preflight.mjs"),
+		"process.exitCode = 0;\n",
+	);
+	const file = join(work, "codex.json");
+	writeFileSync(
+		file,
+		JSON.stringify({
+			templateId: "codex",
+			outputDirectory: join(work, "codex"),
+		}),
+	);
+	for (const [name, sessionCompute, line] of [
+		["eci-unknown", undefined, "model preflight codex attempt 1 passed\n"],
+		["acs", "acs", "model preflight codex session=acs attempt 1 passed\n"],
+	]) {
+		const logFile = join(work, `${name}.log`);
+		const log = openSync(logFile, "a", 0o600);
+		try {
+			measurePreparedPreviewJobs({
+				prepared: [file],
+				stage: join(work, name),
+				workspace: work,
+				env: process.env,
+				log,
+				attempts: 1,
+				check() {},
+				...(sessionCompute && { sessionCompute }),
+			});
+		} finally {
+			closeSync(log);
+		}
+		assert.equal(readFileSync(logFile, "utf8"), line);
+	}
+});

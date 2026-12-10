@@ -86,7 +86,7 @@ Codex 只从受信任的主仓库根目录加载项目级 `.codex/hooks.json`，
 }
 ```
 
-登记后在 Codex 中用 `/hooks` 确认一次。入口只处理 origin 为本仓库的 checkout，内部出错时放行：
+登记后在 Codex 中用 `/hooks` 确认一次。入口只处理 origin 为本仓库的 checkout，内部出错时放行。例外：会话的工作目录已不存在（例如所在的 worktree 已被清理）而它在 `owners.json` 中仍负责 Issue 时，入口按 hook 自己所在的 checkout 处理它的事件：每个事件续租约，`UserPromptSubmit` 与 `Stop` 照常注入通知、清除唤醒标记和执行 Stop 提醒，其余事件不做其他处理，也不在已删除的目录里运行任何命令：
 
 - `PreToolUse`：执行 [`guard.mjs`](../../scripts/dev-agents/guard.mjs) 的规则。`gh pr create` 前会 fetch main，
   检查冲突与落后提交数，并按 Issue Gate 的同一套规则检查 `--body-file` 正文，写 `Closes` 时的条件见
@@ -120,7 +120,7 @@ HEAD。这一步运行的是本地 `main` 里的 hook，所以本地 `main` 至�
 同一 checkout 上并发的 git 操作由 git 自己的 checkout 保护（不丢提交与未提交改动），刷新不撤回它们。
 
 巡检用 `node scripts/dev-agents/patrol.mjs [--wake] [--notify '<shell 命令>'] [--dry-run]`。它只读 GitHub 与集群状态，
-只写本地状态，`--wake` 时另给会话发唤醒消息；不派单、不触发部署：
+只写本地状态，`--wake` 时另给停着的负责会话排不带内容的唤醒；不派单、不触发部署：
 
 - 本仓库的 open Agent PR，每个 PR 一条发现 `pr-<n>`：超过 12 小时没有动静的 Draft、与 main 冲突、GitHub 判为 `BEHIND`
   （要求分支最新时落后 1 个提交即是）或落后超过 20 个提交（规则与 `pr-blockers.mjs` 共用）、正文或评论写明已被替代却未关闭、负责会话已归档或找不到；有 `pr-<n>` 卡点在等它时并入诊断结果。
@@ -130,45 +130,76 @@ HEAD。这一步运行的是本地 `main` 里的 hook，所以本地 `main` 至�
     （commit 为该 head 的 review，或写明完整 head SHA 的评论；PR-Agent 的不算）时，发现写明 PR 与 head，请负责会话按
     [工作流 Spec §9](../architecture/SPEC-ai-native-development-workflow.md#9-合并) 派独立评审；巡检不派评审。同一 head 只发一次，推送新 head
     后按新 head 再发。检查与评审随 PR 列表的同一次读取取回。带 `--wake` 时，负责会话没在跑回合就按 `state.mjs notify` 的规则排一条不带内容的唤醒。
+  - 当前 head 的必需检查在负责会话最后一次 hook 事件（租约时间；没有租约时为 rollout 的最新写入）之后结束时，发现写明 PR、head、
+    决定结果的检查与结论（通过或未通过），会话不需要为此登记卡点。同一 head 同一结论只发一次；带 `--wake` 时同样为没在跑回合的负责会话
+    排一条唤醒。需要派评审时只发上一条；有 `pr-<n>` 卡点（包括本轮解除的）或等待条件为 `pr:<n>` 的卡点在等这个 PR 时不发，由卡点解除唤醒。
+    检查的结束时间随 PR 列表的同一次读取取回。部署运行只有经卡点（`deployed:` 或 `deploy-<目标>`）才和 Issue 关联，仍按卡点解除唤醒。
 - 本地状态中未解决的卡点（见 [ADR-0062](../adr/0062-blockers-declare-a-wait-condition.md)）：
   - 内置卡点：`pr-<n>` 按 `pr-blockers.mjs` 重新诊断，`deploy-<目标>` 按 `queue-status.mjs --target` 重新读取，`disk`、`github`
     按全局条件。PR 已关闭或没有阻塞项、部署目标最近一次写入（accept 不算）成功且没有进行中的写入时标为 resolved。排查超时的提醒
     随所在卡点的发现一起发：open Agent PR 的 `pr-<n>` 卡点并入该 PR 的发现，`deploy-<目标>` 随部署链发现，其他卡点发给等待它的会话。
-  - `deploy-<目标>` 记下登记它的会话（`CODEX_THREAD_ID`）和登记时的 `--issue`。部署链失败只通知这个会话，失败的运行变化时再通知；
-    它不负责任何未关闭 Issue（例如派出的发布 Agent）时，通知登记时那个 Issue 的负责会话；那个会话也不在时，通知最早用
-    `deployed:<目标>:*` 等这个目标的 Issue 的负责会话；更早登记、没有记下这两项的卡点，再退到第一个等待 Issue 的负责会话。
-    其他等待方只在卡点解除时被叫回。
+  - `deploy-<目标>` 记下登记它的会话（`CODEX_THREAD_ID`）和登记时的 `--issue`。部署链失败只通知这个会话，失败的运行或它重跑的次数（attempt）变化时再通知；
+    它不负责任何未关闭 Issue（例如派出的发布 Agent）时，通知登记时那个 Issue 的负责会话；那个会话也不在（包括该 Issue 已关闭）
+    时不再通知别的会话。更早登记、没有记下这两项的卡点，通知第一个等待 Issue 的负责会话。其他等待方（包括用 `deployed:<目标>:*`
+    等这个目标的 Issue）只在卡点解除或自己的等待条件满足时被叫回。
   - 其他卡点按登记时声明的等待条件（`--wait`）复查：`pr:<n>`（只指本仓库的 PR，其他仓库的 PR 用 `event`）与 `pr-<n>` 同样判断，
-    `deployed:<目标>:<PR>` 在目标最近一次成功 deploy 的 Release Receipt 源提交包含该 PR 的合入提交时（accept、回执未知或 PR 未合入都不算），
+    `deployed:<目标>:<PR>` 在目标最近一次成功 deploy 的 Release Receipt 源提交包含该 PR 的合入提交时（accept、之后的 destroy、回执未知或 PR 未合入都不算），
     `issue:<n>` 在 GitHub 明确返回该 Issue 已关闭时、`blocker:<key>` 在被引用的卡点存在且已解除时标为 resolved；编号不存在、是 PR、
     本轮没读到或被引用的卡点不存在时保持等待，并记入本轮错误。写入解除结果时，若卡点在巡检读取后被重新登记（`updatedAt` 或等待条件
     变了），保留新的登记，巡检报告也不列为已解决。巡检每轮的 GitHub 读取对同一请求只发一次，失败的也不重发（PR 合入提交与 compare 另走
     `gh api --cache 5m`）；任一读取遇到 401 或配额耗尽后，本轮不再发出读取，未读的卡点记入本轮错误。等部署的 Issue 用 `deployed:`，不挂在 `deploy-<目标>` 上。人工事项与 `event` 到复查时间（`--check-at`，
-    缺省登记后 24 小时）叫回负责会话核对，直到解除或重新登记；距上次叫回不足 24 小时不再叫。
-  - 没有等待条件的卡点不推送给用户，每天唤醒一次它的负责会话补登记。
-- 人工事项（`human-*` 卡点，见 [ADR-0062](../adr/0062-blockers-declare-a-wait-condition.md)）：
-  - 用户本人的，推送一次。
-  - 外部方的，首次推送一次，之后每 72 小时没有更新再推送一次。
-  - 缺少谁、做什么、原因，或有这三项但没有声明等待条件的旧 `human-*` 卡点不推送，每天唤醒一次它的负责会话补登记。
+    缺省登记后 24 小时）给负责会话写一条复查通知，只列它负责的等待 Issue，叫它核对，直到解除或重新登记；同一复查时间的同一 Issue
+    距上次不足 24 小时不再写，Issue 交接给新负责会话后也不再写。用户本人的事项有答复期限时，到期即写通知，内容改为“已到答复期限，
+    按推荐执行”，并给出记下“按推荐默认执行”的 `state.mjs answer` 命令与写进 Issue「已定 / 不做」一节的要求；同样每 24 小时最多
+    一次，直到解除。
+  - 没有等待条件的卡点不推送给用户，每天给它的负责会话写一条补登记通知。巡检写入本轮的解除结果后重新读取卡点，本轮或之前已解除、
+    已补登记的卡点不再提醒。
+- 人工事项（`human-*` 卡点，见 [ADR-0062](../adr/0062-blockers-declare-a-wait-condition.md) 与
+  [ADR-0064](../adr/0064-human-asks-are-written-for-the-user.md)）：推送内容依次为请求（带 Issue 与原因）、推荐答案、不做会怎样、
+  是否可回退与答复期限、key 和答复方式（在任意会话执行 `state.mjs answer <key> "<答复>"`：记下答复原文与来源，标为 resolved，
+  并通知等它的 Issue 的负责会话；不存在、已解决或不是 `human-*` 的 key 被拒）。
+  - 用户本人的，推送一次；到期时再推送一次：有答复期限的写明已按推荐执行、回复可否决，以及否决方式（在任意会话说出否决，由该会话用
+    `state.mjs notify` 交给负责会话）；没有答复期限的（不可逆操作、身份动作和其他不可回退的决定）在登记 24 小时后提醒，不按推荐执行。
+  - 外部方的，首次推送一次，之后每 72 小时没有更新再推送一次；答复期限不改变这个间隔，到期也不按推荐执行。
+  - 没有按 ADR-0064 写全（缺推荐答案、不做会怎样、考虑过的绕过方式或是否可回退，请求超过 80 字或主要由编号、哈希、运行 ID 组成），
+    或没有声明等待条件的 `human-*` 卡点不推送，每天给它的负责会话写一条补登记通知，写明缺了什么。
 - 负责会话被服务端封禁（最新 rollout 的最后一次 turn 以封禁错误结束）：给人一条提示，写明会话和它负责的 Issue，
   Issue 集合变化时再发；不做其他处理，它负责的 PR 与卡点发现也不逐条转给人。
-- 生产与 p1 的部署：失败、被取消且没有排队、镜像同步未成功，或排队超过 60 分钟、运行超过 90 分钟的写入。
+- 负责会话的工作目录已不存在（rollout 最后一个回合的工作目录被删除，例如所在的 worktree 已被清理）：给该会话一条通知，写明目录、
+  它负责的 Issue 和处理方式（`cd` 到仍存在的 worktree，或从最新 main 新建一个），同一目录只发一次；目录仍不存在时每轮巡检结果都保留
+  这条发现，并在 [Daily 汇总](../../.agents/skills/deliver/DAILY.md#验收轮)列出。
+- 生产与 p1 的部署：失败、被取消且没有排队、镜像同步未成功，或排队超过 60 分钟、运行超过 90 分钟的写入。目标有未解决的
+  `deploy-<目标>` 卡点时随卡点发给登记方（见上文）；没有时只记入巡检结果，不发给会话，也不推送给人，生产部署链失败由
+  [Daily 验收会话](../../.agents/skills/deliver/DAILY.md#每次唤醒)自己读取后派发布 Agent。
 - 全局：GitHub 凭证失效或配额用尽，磁盘剩余不足 50 GiB，macOS 的 launchd 环境设置了 `CODEX_CLI_PATH`
   （第三方 bridge 借它接管 Desktop 的 app-server，`codex_app` 工具和 Chrome 扩展会失效）。
+- Codex 唤醒：有未 resume 的唤醒仍在 Codex 队列里（读不到队列时按仍在算），或用 `codex://` 深链接打开线程 5 分钟后的巡检读到
+  唤醒仍在队列里（只计 active 或 idle 的 Codex 会话）：给人一项，按 ADR-0064 写明请求、等待的会话（带它负责的 Issue）、唤醒排上的
+  时间与是否打开过深链接、推荐步骤（在 Codex Desktop 打开这些线程，Codex CLI 的线程用 `codex resume <线程 ID>` 重新打开）、不做会
+  怎样、可回退且没有答复期限；等待的会话变化时再发。没有在等的唤醒后撤回：本项从巡检结果中消失，送达记录遗忘，再出现时重新送达。
+  巡检不启动 daemon、不重启 Codex Desktop、不改 Desktop 的启动环境，也不写 `queue_1.sqlite`。
 
 发现按 Issue 的负责会话写成通知。负责会话以[工作流 Spec §5.3](../architecture/SPEC-ai-native-development-workflow.md#53-issue-认领与交接)
 的认领链为准，本地 `owners.json` 是它的缓存：
 
-- 每轮读取缓存中的 Issue、卡点在等的 Issue 和 open Agent PR 的主 Issue：是否关闭，以及正文与全部认领评论（评论数不变时用缓存）。
+- 每轮读取缓存中的 Issue、卡点在等的 Issue 和 open Agent PR 的主 Issue：是否关闭，以及正文与全部认领评论。认领评论缓存在
+  `cache/claims-<n>.json`，只存 §5.3 判断用的字段（评论数、最新一条评论的 node ID，以及每条认领评论的 node ID、交接块的两个值、
+  作者关联、作者类型与 ID、创建与更新时间），
+  不存评论正文，旧格式的缓存文件在下一轮删除；评论数与最新一条评论不变、且同一次读取回读到每条缓存评论的更新时间都没变时用缓存，
+  有新评论（包括删掉一条再发交接）、评论被编辑或删除时重读。`--dry-run` 不写缓存。
 - 认领链与缓存不一致时按认领链发通知并修正缓存。例外：缓存中的会话比认领链指向的会话更能推进（active 胜过 idle，idle 胜过
   blocked、已归档、找不到或非 Codex 的会话）时，继续按缓存发通知、不发起接替，并提示该会话按 deliver 第 3 步补发交接评论。
-- 已关闭的 Issue 从缓存删除，不参与通知、唤醒、接替和封禁提示；不负责任何未关闭 Issue 的会话不收全局广播。读取失败时本轮按缓存
-  发通知，不做接替、封禁提示和唤醒，记入本轮错误。
+  读到的 Issue 没有有效认领时视为未认领：缓存中的会话仍能推进（active 或 idle）就继续负责，并提示它补发首次交接评论
+  （`Handoff-From: none`）；否则从缓存删除，不发起接替。巡检报告的 `owners.corrected` 只列实际写入的修正。
+- 已关闭的 Issue 从缓存删除，不参与通知、唤醒、接替和封禁提示；不负责任何未关闭 Issue 的会话不收全局广播。只有 GitHub 明确回答
+  已关闭或不存在（`NOT_FOUND`）的 Issue 才算未打开；部分响应中没有读到的 Issue、认领评论读取失败的 Issue 只影响它自己：本轮按缓存
+  发通知，记入本轮错误。整次读取失败时本轮按缓存发通知，不做接替、封禁提示和唤醒，记入本轮错误。
 - 会话状态（active、idle、blocked、gone、unknown、missing）只有一套判断，`state.mjs owner <n>` 输出负责会话与它的状态。
+  缓存里没有该 Issue 时，`state.mjs owner <n>` 与 `state.mjs notify <n>` 先从 GitHub 读取一次它的 §5.3 认领并写入缓存。
   存活按租约判断：hook 在每个事件（SessionStart、PreToolUse、UserPromptSubmit、Stop）为当前会话续约，写
   `leases/<会话 ID>.json`，租约时间即最后一次 hook 事件的时间；2 小时内续过为 active，否则为 idle。排进队列的消息和通知
   不续约。状态目录里还没有任何租约时（hook 未登记），Codex 线程按 rollout 中最后一个回合事件的时间判断（排队不写回合
-  事件，末尾最多读 64 MiB），找不到回合事件或读不了 rollout 时为 idle；有了租约后，没有租约的线程为 idle。过期的租约不删除，仍负责 Issue 的会话显示 idle 而不是 unknown。Kiro 等非 Codex 会话用
+  事件，末尾最多读 64 MiB），找不到回合事件时为 idle；读不了 rollout 时沿用上一轮巡检读到的回合时间（`patrol/turns.json`），没有时按 rollout 的最新写入时间，读取出错不改变会话状态；有了租约后，没有租约的线程为 idle。过期的租约不删除，仍负责 Issue 的会话显示 idle 而不是 unknown。Kiro 等非 Codex 会话用
   `state.mjs renew --session <id>` 续约，从未续约时为 unknown；巡检只唤醒 Codex 线程。
 
 只有以下几类合成一条消息，经 `--notify` 命令发给人，消息从 stdin 传入：
@@ -178,20 +209,38 @@ HEAD。这一步运行的是本地 `main` 里的 hook，所以本地 `main` 至�
 （`<线程 ID>_<分段 ID>.jsonl`）和压缩的 `.jsonl.zst` 都算，活动时间取其中最近的修改时间。同一事项同一状态对每个会话、对人都只送达一次，状态变化或
 消失后再出现时重新送达；GitHub 仍在计算可合并状态（`UNKNOWN`）的 PR 本轮跳过，已送达记录保留；这期间 PR 卡点也不会被判为已解除。最近一次结果写在本地状态目录的 `patrol/last.json`。
 
-通知要等会话下一次有动作时才注入，已经停下的会话收不到。`--wake` 补上这一点：卡点标为 resolved 后（巡检自己解除，或会话执行
-`state.mjs blocker update <key> resolved`），用 `codex queue --resume` 给在等它的 Issue 的负责会话各发一条固定的唤醒消息，
-消息只写卡点、解除结论和在等的 Issue，不指定要做的工作。只处理 24 小时内解除的卡点，每个会话每次解除只发一次；跳过已关闭的
-Issue，解除后已有活动的会话（它已经知道，常常就是它自己解除的），以及已归档、找不到或不是 Codex 线程 ID 的会话；发送失败时记入本轮错误，
-下一轮重试。
+巡检每轮重算发现。会话还没读到的巡检通知，状态变化时被新状态替换；发现消失或不再发给这个会话时撤回，撤回与遗忘送达记录用同一条规则：
+只撤回本轮读到的范围、不在 `UNKNOWN` 等待中的项。只撤回 active 或 idle 会话的通知，已归档、找不到或被封禁的会话的通知留到接替完成时
+转交；其他会话经 `state.mjs notify` 写的通知不撤回。`--dry-run` 的报告列出将写入与将撤回的通知和将唤醒的会话，不写任何文件。
+
+卡点标为 resolved 后（巡检自己解除，或会话执行 `state.mjs blocker update <key> resolved`），巡检给在等它的 Issue 的负责会话各写一条
+解除通知，只写卡点、解除结论和该会话负责的等待 Issue，不指定要做的工作。只处理 24 小时内解除的卡点，每个会话每次解除只写一次；跳过
+已关闭的 Issue，解除后已有活动的会话（它已经知道，常常就是它自己解除的），以及已归档、找不到或不是 Codex 线程 ID 的会话。解除、复查与
+补登记通知的 key 分别是 `resolved-<卡点>`、`check-<卡点>` 和 `unclassified-<卡点>`，同 key 的未读通知被新的替换，24 小时后过期；卡点重新
+登记、解除或该会话不再负责等它的 Issue 时，未读的那条按上一段撤回。
+
+通知要等会话下一次有动作时才注入，已经停下的会话收不到。`--wake` 补上这一点：本轮给一个会话写了解除、复查或补登记通知，或需派评审、
+检查已结束的 PR 发现时，按下一段 `state.mjs notify` 的规则给它排一条不带内容的唤醒，一轮每个会话最多一条；排唤醒失败记入本轮错误，
+由这个会话的下一条通知重排；未 resume 的唤醒不记入错误，由之后一轮的 Codex 唤醒一项报给人。唤醒排在 Codex 队列里期间状态变了，
+会话的 hook 注入的也只是当时的通知。
 
 主会话之间用 `state.mjs notify` 传话，消息也写成负责会话的本地通知，不直接排进 Codex 线程：key 由发送方、Issue 和可选的
 `--key <话题>` 组成，同 key 的未读通知被新的替换，缺省 24 小时（`--ttl <小时>`，最长 168）后过期丢弃，因此内容按
 [AGENTS.md「Codex Agents」](../../AGENTS.md#codex-agents)写当前完整状态，不写增量。话题与内容一样经凭证检查才写入本地状态。
+`notify` 的通知和巡检按 Issue 负责关系发的通知记下它们关于哪些 Issue。`state.mjs own <n> --session <新会话> --force` 换掉负责会话时，原会话
+关于 #n 的未读通知转给新会话：只关于 #n 的从原会话移走，同时关于原会话其他 Issue 的两边都留；新会话自己发给原会话的不转回，留在原会话。
+命令输出的 `moved` 是转过去的条数；转交失败时负责关系照样生效，输出带 `moveError`。
 负责会话停着时，用 `codex queue --resume` 排一条不带通知内容的唤醒，写明入队时有几条未读通知，并带本次唤醒标记的 token。
 标记只由该唤醒开始的回合清除（`UserPromptSubmit` 的 prompt 带同一 token），旧唤醒的回合不清除新标记。唤醒仍在
 Codex 队列里（只读查询 `$CODEX_HOME/queue_1.sqlite`，不写入）时不再排第二条，不论等多久。`codex queue` 失败、超时或被杀时
-唤醒可能已经入队，标记保留为待核实；发送中途进程退出、超过 5 分钟的发送标记同样处理。唤醒不在队列里时，rollout 记录了
-标记之后开始的回合就等该回合的 hook，不重排；没有记录（被用户在 Codex Desktop 移除，或没有入队）才由下一条通知重排一条。
+唤醒可能已经入队，标记保留为待核实；发送中途进程退出、超过 5 分钟的发送标记同样处理。`codex queue` 只在控制 socket
+（`$CODEX_HOME/app-server-control/app-server-control.sock`）存在时带 `--remote`；它以 0 退出、但 stderr 说明消息已入队而线程
+未能 resume 时，按线程来源（rollout 第一行 `session_meta` 的 `originator`）处理：Codex Desktop 的根线程（不是 subagent）执行一次
+`open "codex://threads/<线程 ID>"`（`CODEX_OPEN_BIN` 可替换 `open`），让 Desktop 打开并订阅该线程、取走排着的唤醒，成功即记为
+已排唤醒（标记记下打开的时间，`notify` 输出 `opened`），失败记为未 resume；其他线程（Codex CLI 等）不打开深链接，记为未 resume。
+未 resume 的唤醒不算排上（`notify` 输出 `unresumed`，原因以 warning 的第一行开头），消息留在队列里，巡检把它报给人（见上文发现
+列表的 Codex 唤醒一项）。未 resume 的唤醒仍在队列里或读不到队列时同样不排第二条，它开始的回合照旧清除标记。
+唤醒不在队列里时，rollout 记录了标记之后开始的回合就等该回合的 hook，不重排；没有记录（被用户在 Codex Desktop 移除，或没有入队）才由下一条通知重排一条。
 用户自己输入开始的回合在唤醒已不在队列时也清除标记。读不到队列时不重排。负责会话正在跑回合（rollout 末尾最多读 64 MiB，
 最后的回合事件是开始；更长的回合按仍在运行处理）时
 不排唤醒，由 `Stop` 注入：`Stop` 已请求过再跑一轮（`stop_hook_active`）时，只在又有未读通知时再请求一轮注入它们；
@@ -200,13 +249,13 @@ Codex 队列里（只读查询 `$CODEX_HOME/queue_1.sqlite`，不写入）时不
 `state.mjs inbox [--session <id>]` 列出某会话未读、未过期的通知，在 Codex 会话里省略时取本会话。已经排进 Codex 队列的旧消息
 由用户在 Codex Desktop 处理。
 
-负责会话失效（已归档或找不到）且仍负责未关闭 Issue 时，巡检先把接替请求写进 `patrol/takeover-waiting.json` 等 30 分钟：
+负责会话失效（已归档或找不到），或 Codex 负责会话租约已过期（idle）且有超过 2 小时未读的通知（原因写「租约过期且有积压通知」），且仍负责未关闭 Issue 时，巡检先把接替请求写进 `patrol/takeover-waiting.json` 等 30 分钟：
 其间有会话按 §5.3 认领了这些 Issue（例如用户刚开的会话执行了 `/deliver #N`），原会话不再算失效，请求随之取消。30 分钟内
 有过 §5.3 认领（交接评论或 Issue 创建）的 Issue 不进请求，认领满 30 分钟后再纳入。写入前巡检重新读取这些 Issue 的认领（不用评论缓存）与本地
 负责关系，只有读到 Issue 正文、Issue 作者的类型与 ID 和认领评论才算读到：仍全部归原会话、30 分钟内没有新认领时，才把请求移进 `patrol/takeover.json`，否则本轮继续等待；重新读取失败时
-本轮不移；某一轮读不到 Issue 时，已移进 `takeover.json` 但还没开出对话的请求退回 `takeover-waiting.json`。移进的请求包括：原会话、原因、Issue 列表，以及给新会话的完整 prompt（沿用原会话的 goal，接手方式按
+本轮不移；某一轮读不到 Issue 时，已移进 `takeover.json` 但还没开出对话的请求退回 `takeover-waiting.json`。移进的请求包括：原会话、原因、Issue 列表，以及给新会话的完整 prompt（沿用原会话的 goal，列出原会话积压的未读通知摘要，最多 10 条，接手方式按
 [deliver](../../.agents/skills/deliver/SKILL.md#3-接手)）。heartbeat 开对话前先执行 `patrol.mjs --takeover-check <原会话>` 再核对一次，退出码为 0 时它输出一行 JSON，heartbeat 只用其中的 prompt 以 `create_thread` 新开对话，再执行
-`patrol.mjs --takeover-done <原会话> <新对话>` 记下；新会话认领这些 Issue 后请求完成。请求处理期间，这个会话的 PR 与卡点
+`patrol.mjs --takeover-done <原会话> <新对话>` 记下；新会话认领这些 Issue 后请求完成，原会话未读的通知在完成的那一轮转给接手这些 Issue 的会话。请求处理期间，这个会话的 PR 与卡点
 发现不转给人。请求移进 `takeover.json` 或对话开出 60 分钟后仍未被接手，或同一 Issue 24 小时内第二次需要接替，转给人一项。
 
 巡检由 Codex Desktop 的 heartbeat 定时任务每 15 分钟运行一次。每人在 Codex Desktop 新开一个专用对话执行 `/deliver setup`，
@@ -224,5 +273,5 @@ namespace 与 PVC 只列出，删除需要人确认，生产与预览 namespace 
 
 PR Gate 的跳过理由见该 PR 的 GitHub Actions Summary。复现性质测试时，在对应提交使用
 `PROPERTY_SEED=<seed> node scripts/gate-properties.mjs full`。也可以用 `node tests/properties/run.mjs <样本文件>` 回放失败输入。
-用 `node deploy/release/queue-status.mjs <Actions运行编号>` 回读目标队列和候选；用 `--target <production|p1>` 查看目标为何没有推进：在跑与排队的写入、最近一次写入（accept 只核对已部署的版本，不算写入）、最近一次失败的 job、步骤和错误码、最近一次成功 deploy 的 Release Receipt 记下的版本与源提交（生产读 apply 回执 artifact，预览槽位读写入 job 日志末尾的回读结果；读不到时写明原因）、镜像同步状态，以及上次成功部署后合入的 PR。发布门禁见
+用 `node deploy/release/queue-status.mjs <Actions运行编号>` 回读目标队列和候选；用 `--target <production|p1>` 查看目标为何没有推进：在跑与排队的写入、最近一次写入（accept 只核对已部署的版本，不算写入）、最近一次失败的 job、步骤和错误码（含该步骤输出中的错误码）、最近一次成功 deploy 的 Release Receipt 记下的版本与源提交（生产读 apply 回执 artifact，预览槽位读写入 job 日志末尾的回读结果；读不到时写明原因；预览槽位之后成功 destroy 时写明已销毁，destroy 开始后没有成功结束时要求用 status 回读）、镜像同步状态，以及上次成功部署后合入的 PR。发布门禁见
 [工作流 Spec §10](../architecture/SPEC-ai-native-development-workflow.md)。

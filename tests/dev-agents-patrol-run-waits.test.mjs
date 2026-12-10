@@ -3,7 +3,12 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { openBlocker } from "../scripts/dev-agents/state.mjs";
-import { HOUR, harness, OWNER } from "./dev-agents-patrol-harness.mjs";
+import {
+	ASK_ARGS,
+	HOUR,
+	harness,
+	OWNER,
+} from "./dev-agents-patrol-harness.mjs";
 
 test("a blocker other than a built-in one must declare one wait condition", () => {
 	const run = harness();
@@ -152,12 +157,12 @@ test("pr, issue and blocker wait conditions are resolved by the patrol once met,
 		for (const key of ["draft-511", "open-511"])
 			assert.equal(run.blocker(key).status, "waiting");
 		assert.deepEqual(
-			run.codex.queued.map(
-				(item) => item.message.match(/卡点 (\S+) 已解除/)[1],
-			),
+			run.notices(OWNER).map((item) => item.text.match(/卡点 (\S+) 已解除/)[1]),
 			["issue-511", "relay-511", "chain-511"],
 		);
-		assert.deepEqual(run.notices(OWNER), []);
+		// One content-free wake-up for the stopped owner.
+		assert.equal(run.codex.queued.length, 1);
+		assert.equal(run.wakes(OWNER).length, 1);
 		assert.deepEqual(run.messages, []);
 	} finally {
 		run.close();
@@ -181,14 +186,15 @@ test("a person's task or an event wakes its owner at the check time, at most onc
 			...["blocker", "open", "human-532", "--agent", "main", "--issue", "532"],
 			...["--who", "user", "--action", "在 Chrome 里点一次轮换并接收"],
 			...["--reason", "identity", "--check-at", at(2).toISOString()],
+			...ASK_ARGS,
 		);
 		const checked = [];
 		for (const hours of [1, 3, 4, 25, 26.5, 27.5]) {
 			await run.round(at(hours));
 			checked.push(
-				run.codex.queued
-					.splice(0)
-					.map((item) => item.message.match(/卡点 (\S+) 到了复查时间/)?.[1]),
+				run
+					.read(OWNER)
+					.map((item) => item.text.match(/卡点 (\S+) 到了复查时间/)?.[1]),
 			);
 		}
 		// human-532 is due again from +26 h, but was woken at +3 h, so not
@@ -201,8 +207,10 @@ test("a person's task or an event wakes its owner at the check time, at most onc
 			[],
 			["human-532"],
 		]);
-		// The person's task itself reached the user once, in the first round.
-		assert.equal(run.messages.length, 1);
+		// The person's task itself reached the user in the first round, and
+		// once more as a reminder a day after it was registered.
+		assert.equal(run.messages.length, 2);
+		assert.match(run.messages[1], /- 仍需要你：在 Chrome 里点一次轮换并接收/);
 	} finally {
 		run.close();
 	}
@@ -229,9 +237,9 @@ test("a timed blocker declared again with a later check time wakes its owner aga
 		const round = async (minutes) => {
 			await run.round(at(minutes));
 			woken.push(
-				run.codex.queued
-					.splice(0)
-					.filter((item) => item.message.includes("卡点 ci-5426 到了复查时间"))
+				run
+					.read(OWNER)
+					.filter((item) => item.text.includes("卡点 ci-5426 到了复查时间"))
 					.length,
 			);
 		};
@@ -268,10 +276,12 @@ test("a blocker without a wait condition goes back to its owner once a day, neve
 		// Rounds at 01:00 and 02:00 UTC one day, then 01:00 the next.
 		const day = new Date();
 		day.setUTCHours(25, 0, 0, 0);
-		for (const hours of [0, 1, 24])
+		const texts = [];
+		for (const hours of [0, 1, 24]) {
 			await run.round(new Date(day.getTime() + hours * HOUR));
+			texts.push(...run.read(OWNER).map((item) => item.text));
+		}
 		assert.deepEqual(run.messages, []);
-		const texts = run.codex.queued.map((item) => item.message);
 		assert.equal(texts.length, 2);
 		assert.match(
 			texts[0],
@@ -345,6 +355,12 @@ test("a deployed wait condition is met only when the last deploy's receipt conta
 				target: "p2",
 				lastWrite: { run: 92, command: "accept", conclusion: "success" },
 			},
+			// p3 was destroyed after its last deploy, so no source is named (#5348).
+			p3: {
+				...deployed({ run: 93, destroyed: true }),
+				target: "p3",
+				lastWrite: { run: 93, conclusion: "success" },
+			},
 		},
 	};
 	const run = harness(world);
@@ -367,6 +383,7 @@ test("a deployed wait condition is met only when the last deploy's receipt conta
 		declare("p1-unmerged-59", "deployed:p1:59");
 		declare("production-unknown-57", "deployed:production:57");
 		declare("p2-accept-only-57", "deployed:p2:57");
+		declare("p3-destroyed-57", "deployed:p3:57");
 		const report = await run.round();
 		assert.deepEqual(report.errors, []);
 		assert.deepEqual(
@@ -383,12 +400,11 @@ test("a deployed wait condition is met only when the last deploy's receipt conta
 			"p1-unmerged-59",
 			"production-unknown-57",
 			"p2-accept-only-57",
+			"p3-destroyed-57",
 		])
 			assert.equal(run.blocker(key).status, "waiting");
 		assert.deepEqual(
-			run.codex.queued.map(
-				(item) => item.message.match(/卡点 (\S+) 已解除/)[1],
-			),
+			run.notices(OWNER).map((item) => item.text.match(/卡点 (\S+) 已解除/)[1]),
 			["p1-has-57"],
 		);
 		assert.deepEqual(run.messages, []);

@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash, createPublicKey } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -8,6 +8,7 @@ import { isDeepStrictEqual } from "node:util";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { parseNetworkPolicyDeploymentConfigV1 } from "../../packages/platform-core/src/workload-network-policy.ts";
 import { prefixPattern } from "../release/image-mirror.ts";
+import { deploymentRepositoryHistory } from "./deployment-repository-history.ts";
 import { oidcKubeconfig } from "./github-oidc-credential.ts";
 import { parseNetworkPolicyEvidence, verifyNetworkPolicyEvidenceTime } from "./networkpolicy-evidence.ts";
 import { previewPiCheckpointSample, previewPiCheckpointSelection } from "./pi-checkpoint-pod-loss.ts";
@@ -180,6 +181,34 @@ function previewData(work: string, config: string, slot: PreviewSlot, env: NodeJ
 		return match[1]!;
 	};
 	const commit = remoteHead();
+	let history: ReturnType<typeof deploymentRepositoryHistory> | undefined;
+	const verified = new Set<string>();
+	// Spec §10.3: the run keeps the private commit it recorded while later commits leave this slot's input paths unchanged.
+	const unchangedSince = (from: string, to: string) => {
+		check(/^[a-f0-9]{40}$/u.test(from) && /^[a-f0-9]{40}$/u.test(to));
+		if (from === to || verified.has(from + ".." + to)) return;
+		if (!history) {
+			const dir = join(work, "history.git");
+			mkdirSync(dir, {mode:0o700});
+			history = deploymentRepositoryHistory(args => {
+				const result = spawnSync("git", ["-C", dir, ...args], { env: gitEnv, encoding: "utf8", timeout: 120_000, maxBuffer: maxBytes });
+				return { status: result.status, stdout: result.stdout ?? "" };
+			}, remote, { requireOmittedBlobs: true });
+		}
+		let drift: { main: string; changed: number } | undefined;
+		try {
+			drift = history.changes(from, to, slot);
+		} catch {
+			throw new Error("PREVIEW_DEPLOY_INPUT_INVALID");
+		}
+		if (!drift || drift.changed > 0) {
+			console.error(drift ? `private main changed ${drift.changed} ${slot} input path(s) during this run; dispatch again`
+				: "the recorded private commit is not in private main's history; dispatch again");
+			throw new Error("PREVIEW_PRIVATE_MAIN_MOVED");
+		}
+		verified.add(from + ".." + to);
+	};
+	const current = () => unchangedSince(commit, remoteHead());
 	const archive = (paths: string[], exclude = false): Buffer | undefined => {
 		const include = paths.map(path => ":(literal)agent-infra/" + path);
 		const excludePaths = exclude ? paths.map(path => ":(exclude,literal)agent-infra/" + path) : [];
@@ -192,7 +221,7 @@ function previewData(work: string, config: string, slot: PreviewSlot, env: NodeJ
 				line.trim().endsWith("pathspec '" + include[0] + "' did not match any files"))) return;
 			throw new Error("PREVIEW_DEPLOY_INPUT_INVALID");
 		}
-		check(run("git", ["get-tar-commit-id"], gitEnv, tar).toString().trim() === commit);
+		unchangedSince(commit, run("git", ["get-tar-commit-id"], gitEnv, tar).toString().trim());
 		return tar;
 	};
 	const read = (path: string) => {
@@ -215,10 +244,11 @@ function previewData(work: string, config: string, slot: PreviewSlot, env: NodeJ
 	const legacy = () => {
 		const repo = join(work, "repo");
 		run("git", ["clone", "--quiet", "--bare", "--depth=1", "--single-branch", "--branch", "main", "--no-tags", remote, repo], gitEnv);
-		check(run("git", ["-C", repo, "rev-parse", "refs/heads/main"], gitEnv).toString().trim() === commit);
-		return repo;
+		const head = run("git", ["-C", repo, "rev-parse", "refs/heads/main"], gitEnv).toString().trim();
+		unchangedSince(commit, head);
+		return { repo, head };
 	};
-	return { commit, source, remoteHead, legacy, read, contains };
+	return { commit, source, remoteHead, current, unchangedSince, legacy, read, contains };
 }
 
 function configuredRegistryBinding(data: ReturnType<typeof previewData>, slot: PreviewSlot, id: { run: string; attempt: string }) {
@@ -232,7 +262,8 @@ function configuredRegistryBinding(data: ReturnType<typeof previewData>, slot: P
 		if (lane.environment !== slot || lane.namespace !== "agent-infra-preview-" + slot ||
 			typeof base !== "string" || !prefixPattern.test(base) || prefix !== base + "/preview/" + slot) throw new Error(error);
 		return { ...id, slot, prefixSha256: sha(Buffer.from(prefix)) };
-	} catch {
+	} catch (cause) {
+		if (cause instanceof Error && cause.message === "PREVIEW_PRIVATE_MAIN_MOVED") throw cause;
 		throw new Error(error);
 	}
 }
@@ -243,7 +274,7 @@ export function readPreviewRegistryBinding(slot: PreviewSlot, env: NodeJS.Proces
 		const config = slotKubeconfig(work, env);
 		const data = previewData(work, config, slot, env);
 		const binding = configuredRegistryBinding(data, slot, id);
-		check(data.remoteHead() === data.commit);
+		data.current();
 		return binding;
 	} finally {
 		rmSync(work, {recursive:true,force:true});
@@ -459,7 +490,7 @@ function checkBrowserSiteBeforeImages(env: NodeJS.ProcessEnv) {
 		const config = slotKubeconfig(work, env);
 		const data = previewData(work, config, slot, env);
 		const site = checkedBrowserSiteConfig(data, slot, inputs, args => client(config, args, env));
-		check(data.remoteHead() === data.commit);
+		data.current();
 		return `${id.run}/${id.attempt}/${site}`;
 	} finally {
 		rmSync(work, {recursive:true,force:true});
@@ -482,19 +513,26 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 	try {
 		const config = slotKubeconfig(work, env);
 		const data = previewData(work, config, slot, env);
-		const { commit, source, remoteHead } = data;
+		const { commit, source } = data;
 		if (inputs.command === "deploy") {
 			const site = checkedBrowserSiteConfig(data, slot, inputs, args => client(config, args, env));
-			if (env.PREVIEW_SITE_PRECHECK !== undefined && env.PREVIEW_SITE_PRECHECK !== `${id.run}/${id.attempt}/${site}`)
-				throw new Error("PREVIEW_BROWSER_SITE_INVALID");
+			if (env.PREVIEW_SITE_PRECHECK !== undefined) {
+				// The precheck may have read an earlier private main; it binds while the slot's inputs are unchanged.
+				const [precheckRun, precheckAttempt, checked, ...rest] = env.PREVIEW_SITE_PRECHECK.split("/");
+				if (precheckRun !== id.run || precheckAttempt !== id.attempt || rest.length > 0 || checked === undefined ||
+					(checked === "none") !== (site === "none") || (checked !== "none" && !/^[a-f0-9]{40}$/u.test(checked)))
+					throw new Error("PREVIEW_BROWSER_SITE_INVALID");
+				if (checked !== "none") data.unchangedSince(checked, site);
+			}
 		}
 		const registryBinding = inputs.command === "deploy" ? configuredRegistryBinding(data, slot, id) : undefined;
 		const acceptance = inputs.command === "accept" ? source : undefined;
+		const legacy = slot === "p1" && inputs.command !== "prepare-namespace" ? data.legacy() : undefined;
 		const bytes = inputs.command === "prepare-namespace" ? packNamespaceInputs(data, slot)
-			: slot === "p1" ? packInputs(data.legacy(), commit, slot, acceptance, checkpoint)
+			: legacy ? packInputs(legacy.repo, legacy.head, slot, acceptance, checkpoint)
 			: publishableInputs(data, slot, inputs.command, inputs.source_sha, env, acceptance, inputs.replace === true || inputs.replace === "true");
 		const target = getSecret(config, name, env);
-		check(remoteHead() === commit);
+		data.current();
 		const bind = {
 			...id, slot, commit, sha256: sha(bytes),
 			...(recovery ? { recovery } : {}),
@@ -568,7 +606,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 				(registryBinding ? "registry_binding=" + JSON.stringify(registryBinding) + "\n" : ""), { flag:"a" });
 		}
 	} catch (error) {
-		console.error(error instanceof Error && ["PREVIEW_DESTROY_CONFIRMATION_REQUIRED", "PREVIEW_SLOT_REGISTRY_NOT_CONFIGURED", "PREVIEW_SLOT_CONFIGURATION_NOT_READY", "PREVIEW_BROWSER_SITE_INVALID"].includes(error.message)
+		console.error(error instanceof Error && ["PREVIEW_DESTROY_CONFIRMATION_REQUIRED", "PREVIEW_SLOT_REGISTRY_NOT_CONFIGURED", "PREVIEW_SLOT_CONFIGURATION_NOT_READY", "PREVIEW_BROWSER_SITE_INVALID", "PREVIEW_PRIVATE_MAIN_MOVED"].includes(error.message)
 			? error.message : "PREVIEW_INPUT_PUBLICATION_FAILED");
 		process.exitCode = 1;
 	}

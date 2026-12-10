@@ -17,8 +17,10 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { gzipSync } from "node:zlib";
+import { gunzipSync, gzipSync } from "node:zlib";
+import { paseoTemplateEvidence } from "../deploy/ack/paseo-template.mjs";
 import {
+	completedMeasurementReuseMarginMs,
 	createPreflightAttemptStore,
 	measurementTupleKey,
 	preflightResultSecret,
@@ -28,6 +30,7 @@ import { recordProtectedLegacyCutover } from "../deploy/ack/production-preflight
 import { readLegacyOperationBindings } from "../deploy/ack/production-preflight-legacy-evidence.ts";
 import {
 	preflightRuntimePodHash,
+	prepareProtectedMeasurement,
 	projectProductionMeasurement,
 	protectedRuntimeAuthorization,
 } from "../deploy/ack/production-template-measurement.ts";
@@ -50,6 +53,10 @@ import {
 	requireForeignRuntimeGrantDenied,
 	requireProtectedRuntimeV4,
 } from "../deploy/ack/template-preflight-submit.ts";
+import {
+	templatePreflightValidationReceipt,
+	validateTemplateValidationExpectations,
+} from "../deploy/ack/template-validation.mjs";
 import { closedSenderFixture } from "./support/closed-preflight-sender.mjs";
 import {
 	measurementAppSource,
@@ -464,12 +471,17 @@ function secret() {
 	};
 }
 
-async function closureCase(scenario) {
-	const evidence = closedSenderFixture({
-		...tuple,
-		templateId: "claude",
-		driver: "claude",
-	});
+async function closureCase(scenario, sender, configureEvidence = () => {}) {
+	const evidence = closedSenderFixture(
+		{
+			...tuple,
+			templateId: "claude",
+			driver: "claude",
+		},
+		undefined,
+		sender,
+	);
+	configureEvidence(evidence);
 	const { target, original, reader, readLog } = evidence;
 	const ledger = secret();
 	const old = createPreflightAttemptStore(ledger.request);
@@ -503,6 +515,7 @@ async function closureCase(scenario) {
 			generation: 1,
 		},
 	};
+	let approvedClosedSenderProofs;
 	const read = (
 		phase,
 		{ reconcileOnly, authorization = evidence.authority } = {},
@@ -514,9 +527,13 @@ async function closureCase(scenario) {
 			tuples: [target],
 			store,
 			read: () => ({}),
+			approvedClosedSenderProofs,
+			recordClosedSenderProofs: (proofs) => {
+				approvedClosedSenderProofs = proofs;
+			},
 			readClosedSender: (tuple, saved, snapshot) => {
 				try {
-					const { failure } = observeClosedOriginalSender(
+					const { proofSha256 } = observeClosedOriginalSender(
 						reader,
 						readLog,
 						tuple,
@@ -526,7 +543,7 @@ async function closureCase(scenario) {
 					);
 					if (scenario === "replaced ledger" && phase === "apply")
 						ledger.replaceLedger();
-					return failure;
+					return proofSha256;
 				} catch {
 					return undefined;
 				}
@@ -571,6 +588,7 @@ test("a reservation-only measurement with a proven original sender closure reche
 		"protected-sender-closed",
 	);
 	assert.match(settled.preSubmitFailure.evidenceSha256, /^[a-f0-9]{64}$/u);
+	assert.equal(await read("plan"), "ready");
 	assert.equal(await read("apply"), "ready");
 	assert.equal(ledger.patchCount(), patches + 1);
 
@@ -581,11 +599,6 @@ test("a reservation-only measurement with a proven original sender closure reche
 	});
 	assert.equal(retry.status, "prepared");
 	assert.deepEqual(retry.priorAttempt, settled);
-	await store.recordPreSubmitFailure(
-		target,
-		retry.attempt.reservationRef,
-		settled.preSubmitFailure,
-	);
 	assert.equal(
 		(
 			await old.prepare(target, {
@@ -625,15 +638,60 @@ for (const [name, breakProof] of [
 		},
 	],
 	[
+		"unreviewed commit claiming the reviewed tree",
+		({
+			original,
+			native,
+			commit,
+			planJob,
+			approvalJob,
+			job,
+			planArtifact,
+			applyArtifact,
+		}) => {
+			const sourceSha = "7".repeat(40);
+			original.tool.sourceSha = sourceSha;
+			commit.sha = sourceSha;
+			for (const row of [
+				native,
+				planJob,
+				approvalJob,
+				job,
+				planArtifact.run,
+				applyArtifact.run,
+			])
+				row.head_sha = sourceSha;
+		},
+	],
+	[
 		"unknown wrapper",
 		({ plan }) => {
 			plan.helmCommit = "1".repeat(40);
 		},
 	],
 	[
+		"retrofit of the other sender's private source",
+		({ plan, apply }) => {
+			plan.helmCommit = apply.helmCommit =
+				"308f5da104f4240bc0bcedad3ee5a579f18175e0";
+		},
+	],
+	[
 		"missing native approval",
 		({ approvalJob }) => {
 			approvalJob.conclusion = "skipped";
+		},
+	],
+	[
+		"foreign native approval attempt",
+		({ approvalJob }) => {
+			approvalJob.run_attempt = 2;
+		},
+	],
+	[
+		"approval completed after Apply started",
+		({ approvalJob }) => {
+			approvalJob.completed_at = "2026-01-01T10:00:01Z";
 		},
 	],
 	[
@@ -667,6 +725,18 @@ for (const [name, breakProof] of [
 		},
 	],
 	[
+		"missing log resource version",
+		({ log }) => {
+			delete log.metadata.resourceVersion;
+		},
+	],
+	[
+		"noncanonical protected output bytes",
+		({ log }) => {
+			log.data["output.log.gz"] += "\n";
+		},
+	],
+	[
 		"later replacement output",
 		({ log }) => {
 			log.metadata.managedFields[0].time = "2026-01-01T10:01:00Z";
@@ -690,10 +760,12 @@ for (const [name, breakProof] of [
 	],
 ]) {
 	test(`closed original sender remains unknown with ${name}`, async () => {
-		const { ledger, store, attempt, target, evidence, read } =
-			await closureCase();
+		const { ledger, store, attempt, target, read } = await closureCase(
+			undefined,
+			"current",
+			breakProof,
+		);
 		const patches = ledger.patchCount();
-		breakProof(evidence);
 		assert.equal(await read("plan"), "original-unknown");
 		assert.equal(await read("apply"), "original-unknown");
 		assert.equal(ledger.patchCount(), patches);
@@ -800,6 +872,7 @@ test("closed sender proof cannot supersede a receiver, accepted submission, term
 
 test("a recovery-only Plan may settle a proven closure but cannot approve new measurements", async () => {
 	const { read, store, target } = await closureCase();
+	assert.equal(await read("plan"), "recheck-original");
 	assert.equal(
 		await read("apply", { reconcileOnly: true }),
 		"legacy-unconfirmed",
@@ -808,6 +881,79 @@ test("a recovery-only Plan may settle a proven closure but cannot approve new me
 		(await store.read(target)).attempt.preSubmitFailure.authorityRef,
 		"protected-sender-closed",
 	);
+});
+
+test("approved sender proofs reject mixed-batch drift and allow successive CAS versions", async () => {
+	const ledger = secret();
+	const store = createPreflightAttemptStore(ledger.request);
+	const byKey = new Map();
+	const tuples = [
+		tuple,
+		{
+			...tuple,
+			templateId: "claude",
+			driver: "claude",
+			imageDigest: `sha256:${"c".repeat(64)}`,
+		},
+	];
+	for (const target of tuples) {
+		const evidence = closedSenderFixture(target);
+		const key = measurementTupleKey(target);
+		byKey.set(key, evidence);
+		await store.recordLegacyResolution(target, {
+			...cutover,
+			outcome: "no-prior-attempt",
+		});
+		assert.equal(
+			(await store.prepare(target, evidence.original)).status,
+			"prepared",
+		);
+	}
+	let approvedClosedSenderProofs;
+	const run = (phase) =>
+		reconcileProductionPreflightBatch({
+			phase,
+			appDirectory: "unused",
+			tuples,
+			store,
+			read: () => ({}),
+			approvedClosedSenderProofs,
+			recordClosedSenderProofs(proofs) {
+				approvedClosedSenderProofs = proofs;
+			},
+			readClosedSender(target, attempt, snapshot) {
+				const { reader, readLog, authority } = byKey.get(
+					measurementTupleKey(target),
+				);
+				return observeClosedOriginalSender(
+					reader,
+					readLog,
+					target,
+					attempt,
+					authority,
+					snapshot,
+				).proofSha256;
+			},
+			checkCutover: () =>
+				assert.fail("an existing attempt does not use legacy cutover"),
+		});
+	const patches = ledger.patchCount();
+	assert.equal(await run("plan"), "recheck-original");
+	assert.equal(Object.keys(approvedClosedSenderProofs).length, 2);
+	assert.equal(ledger.patchCount(), patches);
+	const { metadata } = byKey.get(measurementTupleKey(tuples[1])).log;
+	const version = metadata.resourceVersion;
+	metadata.resourceVersion = "changed-protected-log-version";
+	assert.equal(await run("apply"), "original-unknown");
+	assert.equal(ledger.patchCount(), patches);
+	metadata.resourceVersion = version;
+	assert.equal(await run("apply"), "ready");
+	assert.equal(ledger.patchCount(), patches + 2);
+	for (const target of tuples)
+		assert.equal(
+			(await store.read(target)).attempt.preSubmitFailure.authorityRef,
+			"protected-sender-closed",
+		);
 });
 
 test("Linux kubectl locally consumes the complete preflight CAS patch", {
@@ -2306,6 +2452,10 @@ for (const [failure, scenario] of [
 	["journal", "identifies model-facts readback failure after event replay"],
 	["render", "reports only the fixed code when the selected App render drifts"],
 	[
+		"retry-budget",
+		"allocates the last authorized retry through protected preparation and refuses a fourth",
+	],
+	[
 		"events",
 		"retains the original submission when Runtime event readback fails",
 	],
@@ -2317,6 +2467,7 @@ for (const [failure, scenario] of [
 	test(`the protected production CLI ${scenario}`, {
 		skip:
 			failure !== "render" &&
+			failure !== "retry-budget" &&
 			!fixedRecoveryApp &&
 			"requires the independently checked-out and built App source",
 		timeout: 90_000,
@@ -2336,8 +2487,9 @@ for (const [failure, scenario] of [
 			protocolVersion: 1,
 		};
 		const appDirectory = join(directory, "source");
+		const stopsAtRender = failure === "render" || failure === "retry-budget";
 		let sourceCommit;
-		if (failure === "render")
+		if (stopsAtRender)
 			sourceCommit = createProtectedPreflightApp(
 				appDirectory,
 				toolDirectory,
@@ -2463,7 +2615,7 @@ for (const [failure, scenario] of [
 			AGENT_INFRA_SOURCE_WORKTREE: appDirectory,
 			AGENT_INFRA_RELAY_KEY_FILE: relayKeyFile,
 			AGENT_INFRA_PREFLIGHT_PROTECTION_FILE: protection,
-			PROTECTED_PREFLIGHT_APP_DRIFT: failure === "render" ? "attestation" : "",
+			PROTECTED_PREFLIGHT_APP_DRIFT: stopsAtRender ? "attestation" : "",
 			PROTECTED_PREFLIGHT_FIXTURE: JSON.stringify({
 				directory,
 				target,
@@ -2509,6 +2661,49 @@ for (const [failure, scenario] of [
 				);
 				return true;
 			});
+		if (failure === "retry-budget") {
+			const settled = {
+				authorityRef: "protected-sender-closed",
+				evidenceSha256: "c".repeat(64),
+			};
+			for (const [run, validationId] of [
+				["91", "initial-validation"],
+				["92", "retry-one-validation"],
+			]) {
+				const prepared = await store.prepare(measured, {
+					...origin,
+					run,
+					validationId,
+					principalRef: "production-direct-oidc",
+				});
+				assert.equal(prepared.status, "prepared");
+				await store.recordPreSubmitFailure(
+					measured,
+					prepared.attempt.reservationRef,
+					settled,
+				);
+			}
+			const before = await store.read(measured);
+			assert.equal(before.priorRetryAttempt, undefined);
+			await assertDiagnostic("PREFLIGHT_PROTECTED_APP_DRIFT");
+			const third = await store.read(measured);
+			assert.equal(third.attempt.origin.run, origin.run);
+			assert.deepEqual(third.priorAttempt, before.priorAttempt);
+			assert.deepEqual(third.priorRetryAttempt, before.attempt);
+			assert.equal(third.attempt.receiverProbe, undefined);
+			assert.equal(third.attempt.submission, undefined);
+			await store.recordPreSubmitFailure(
+				measured,
+				third.attempt.reservationRef,
+				settled,
+			);
+			const closed = await store.read(measured);
+			await assertDiagnostic("PREFLIGHT_ORIGINAL_MEASUREMENT_UNCONFIRMED");
+			assert.deepEqual(await store.read(measured), closed);
+			assert.deepEqual(JSON.parse(readFileSync(state, "utf8")).resources, {});
+			assert.equal(existsSync(join(directory, "requests.json")), false);
+			return;
+		}
 		if (failure === "render") {
 			await assertDiagnostic("PREFLIGHT_PROTECTED_APP_DRIFT");
 			const { attempt } = await store.read(measured);
@@ -3432,8 +3627,8 @@ test("independent workflows contend on one persisted Kubernetes Secret", {
 	assert.equal(stored.data["results.gz"], archive);
 });
 
-test("a verified failure before sending allows one new attempt and preserves the original", async () => {
-	const { request } = secret();
+test("verified failures allow two retries and preserve the entire legacy and new history", async () => {
+	const { request, loseNextPatchResponse, patchCount } = secret();
 	const first = createPreflightAttemptStore(request);
 	await first.recordLegacyResolution(tuple, {
 		...cutover,
@@ -3469,14 +3664,53 @@ test("a verified failure before sending allows one new attempt and preserves the
 		second.attempt.reservationRef,
 		failure,
 	);
+	const previous = await next.read(tuple);
+	const count = patchCount();
 	assert.equal(
-		(await first.prepare(tuple, { ...origin, run: "125" })).status,
+		(
+			await first.prepare(tuple, {
+				...origin,
+				run: "125",
+				validationId: "other-authorization",
+				authorizationRevision: "changed",
+			})
+		).status,
 		"existing",
 	);
-	assert.equal(
-		(await next.read(tuple)).attempt.reservationRef,
-		second.attempt.reservationRef,
+	assert.equal(patchCount(), count);
+	const retryOrigin = { ...origin, run: "125", validationId: "validation-3" };
+	loseNextPatchResponse();
+	const race = await Promise.all([
+		first.prepare(tuple, retryOrigin),
+		next.prepare(tuple, {
+			...retryOrigin,
+			run: "126",
+			validationId: "competing-validation",
+		}),
+	]);
+	assert.deepEqual(race.map((result) => result.status).sort(), [
+		"existing",
+		"prepared",
+	]);
+	const third = await next.read(tuple);
+	assert.deepEqual(third.priorAttempt, previous.priorAttempt);
+	assert.deepEqual(third.priorRetryAttempt, previous.attempt);
+	assert.equal(race[0].attempt.reservationRef, race[1].attempt.reservationRef);
+	await next.recordPreSubmitFailure(
+		tuple,
+		third.attempt.reservationRef,
+		failure,
 	);
+	const after = await next.read(tuple);
+	assert.deepEqual(
+		await first.prepare(tuple, {
+			...origin,
+			run: "127",
+			validationId: "out-of-budget",
+		}),
+		after,
+	);
+	assert.equal(after.attempt.reservationRef, third.attempt.reservationRef);
 });
 
 test("the semantic key is canonical and distinguishes an ECI measurement from ACS", () => {
@@ -3567,7 +3801,19 @@ test("an expired verified measurement can renew even when adoption was interrupt
 		...cutover,
 		outcome: "no-prior-attempt",
 	});
+	for (const [run, validationId] of [
+		["120", "expired-initial"],
+		["121", "expired-first-retry"],
+	]) {
+		const prior = await writer.prepare(tuple, { ...origin, run, validationId });
+		assert.equal(prior.status, "prepared");
+		await writer.recordPreSubmitFailure(tuple, prior.attempt.reservationRef, {
+			authorityRef: "protected-sender-closed",
+			evidenceSha256: "c".repeat(64),
+		});
+	}
 	const { attempt } = await writer.prepare(tuple, origin);
+	const history = await writer.read(tuple);
 	const { submission } = await writer.registerSubmission(
 		tuple,
 		attempt.reservationRef,
@@ -3608,6 +3854,584 @@ test("an expired verified measurement can renew even when adoption was interrupt
 		"prepared",
 	);
 	assert.deepEqual(fixture.archive(), []);
+	const stored = JSON.parse(
+		await fixture.request(["get", "secret", preflightResultSecret]),
+	);
+	const ledger = JSON.parse(
+		gunzipSync(
+			Buffer.from(stored.data["measurement-attempts.v1.gz"], "base64"),
+		),
+	);
+	const [completed] =
+		ledger.records[measurementTupleKey(tuple)].priorCompletions;
+	assert.deepEqual(completed.priorAttempt, history.priorAttempt);
+	assert.deepEqual(completed.priorRetryAttempt, history.priorRetryAttempt);
+	assert.equal(completed.reservationRef, attempt.reservationRef);
+});
+
+async function storedRecord(fixture, measured) {
+	const stored = JSON.parse(
+		await fixture.request(["get", "secret", preflightResultSecret]),
+	);
+	const ledger = JSON.parse(
+		gunzipSync(
+			Buffer.from(stored.data["measurement-attempts.v1.gz"], "base64"),
+		),
+	);
+	return ledger.records[measurementTupleKey(measured)];
+}
+
+async function completedMeasurement(validUntil, { cleanup = true } = {}) {
+	const fixture = secret();
+	const writer = createPreflightAttemptStore(fixture.request);
+	await writer.recordLegacyResolution(tuple, {
+		...cutover,
+		outcome: "no-prior-attempt",
+	});
+	const failed = await writer.prepare(tuple, {
+		...origin,
+		run: "120",
+		validationId: "failed-before-send",
+	});
+	await writer.recordPreSubmitFailure(tuple, failed.attempt.reservationRef, {
+		authorityRef: "protected-sender-closed",
+		evidenceSha256: "c".repeat(64),
+	});
+	const { attempt } = await writer.prepare(tuple, origin);
+	const { priorAttempt } = await writer.read(tuple);
+	const { submission } = await writer.registerSubmission(
+		tuple,
+		attempt.reservationRef,
+		{
+			podUid: "original",
+			validationSessionId: "original-session",
+			operationId: "original-execution",
+			requestDigest: "3".repeat(64),
+		},
+	);
+	await writer.recordAcceptance(tuple, submission.ref, {
+		hostSessionRef: "original-host",
+		evidenceSha256: "4".repeat(64),
+	});
+	const bytes = Buffer.from("{}").toString("base64");
+	await writer.recordEvidence(tuple, submission.ref, {
+		candidate: Buffer.from(
+			JSON.stringify({ executionId: "original-execution", validUntil }),
+		).toString("base64"),
+		model: bytes,
+		validation: bytes,
+		capacity: bytes,
+		ownership: bytes,
+	});
+	if (cleanup) await writer.recordCleanupEvidence(tuple, submission.ref, bytes);
+	return { fixture, writer, attempt, submission, priorAttempt };
+}
+
+test("a completed measurement within the reuse margin renews through its original reservation and a fresher one cannot", async () => {
+	const renewal = { ...origin, run: "124", validationId: "renewed-execution" };
+	const fresh = await completedMeasurement(
+		Date.now() + completedMeasurementReuseMarginMs + 60_000,
+	);
+	await assert.rejects(
+		createPreflightAttemptStore(fresh.fixture.request).renewCompleted(
+			tuple,
+			renewal,
+			fresh.submission.ref,
+		),
+		/PREFLIGHT_ATTEMPT_RENEWAL_UNCONFIRMED/u,
+	);
+	assert.equal(
+		(await fresh.writer.read(tuple)).attempt.reservationRef,
+		fresh.attempt.reservationRef,
+	);
+
+	const validUntil = Date.now() + completedMeasurementReuseMarginMs - 60_000;
+	const open = await completedMeasurement(validUntil, { cleanup: false });
+	await assert.rejects(
+		createPreflightAttemptStore(open.fixture.request).renewCompleted(
+			tuple,
+			renewal,
+			open.submission.ref,
+		),
+		/PREFLIGHT_ATTEMPT_RENEWAL_UNCONFIRMED/u,
+	);
+
+	const near = await completedMeasurement(validUntil);
+	const renewer = createPreflightAttemptStore(near.fixture.request);
+	const renewed = await renewer.renewCompleted(
+		tuple,
+		renewal,
+		near.submission.ref,
+	);
+	assert.equal(renewed.status, "prepared");
+	assert.notEqual(renewed.attempt.reservationRef, near.attempt.reservationRef);
+	assert.equal(
+		(
+			await near.writer.renewCompleted(
+				tuple,
+				{ ...renewal, validationId: "second-renewal" },
+				near.submission.ref,
+			)
+		).status,
+		"existing",
+	);
+	const actual = {
+		podUid: "renewed",
+		validationSessionId: "renewed-session",
+		operationId: "renewed-execution",
+		requestDigest: "5".repeat(64),
+	};
+	assert.deepEqual(
+		await near.writer.registerSubmission(
+			tuple,
+			renewed.attempt.reservationRef,
+			actual,
+		),
+		{ status: "existing" },
+	);
+	assert.equal(
+		(
+			await renewer.registerSubmission(
+				tuple,
+				renewed.attempt.reservationRef,
+				actual,
+			)
+		).status,
+		"send",
+	);
+	const record = await storedRecord(near.fixture, tuple);
+	assert.equal(record.priorAttempt, undefined);
+	assert.deepEqual(
+		record.priorCompletions.map(
+			({ reservationRef, submissionRef, validUntil, priorAttempt }) => ({
+				reservationRef,
+				submissionRef,
+				validUntil,
+				priorAttempt,
+			}),
+		),
+		[
+			{
+				reservationRef: near.attempt.reservationRef,
+				submissionRef: near.submission.ref,
+				validUntil,
+				priorAttempt: near.priorAttempt,
+			},
+		],
+	);
+});
+
+const protectedCodexJob = (outputDirectory) => ({
+	namespace: "agent-infra",
+	outputDirectory,
+	sourceCommit: tuple.appSource,
+	imageDigest: tuple.imageDigest,
+	templateId: "codex",
+	driver: "codex",
+	protocol: "openai-responses-v1",
+	transport: "paseo-sdk-pod",
+	configurationRevision: "ack-5ee-codex-v1",
+	runtimeConfigVersion: "ack-5ee-codex-v1",
+	modelId: "gpt-5.6-sol",
+	modelOptionId: "sub2api:gpt-5.6-sol",
+	reasoningLevel: "medium",
+	approvedRelayOrigin: "https://relay.example.test",
+});
+
+function protectedCodexReceipts(job, executionId, validatedAt) {
+	const fields = {
+		templateId: job.templateId,
+		sourceCommit: job.sourceCommit,
+		imageDigest: job.imageDigest,
+		configurationRevision: job.configurationRevision,
+		modelId: job.modelId,
+		executionId,
+		validatedAt,
+	};
+	return {
+		candidate: {
+			schemaVersion: 1,
+			...fields,
+			driver: job.driver,
+			status: "passed",
+			evidenceKind: "real-runtime-model",
+			validUntil: validatedAt + 60 * 60 * 1000,
+		},
+		validation: templatePreflightValidationReceipt({
+			...fields,
+			scope: "isolated-template-real-model",
+			terminalStatus: "completed",
+			modelFactSource: "protected-driver-journal",
+			modelOperationCount: 1,
+			transport: job.transport,
+			transportEvidence: paseoTemplateEvidence(job.templateId, job.transport),
+		}),
+	};
+}
+
+const protectedReceiptBytes = (value) =>
+	Buffer.from(`${JSON.stringify(value)}\n`).toString("base64");
+
+// The private deploy script checks restored receipts with this validator and minValidityMs 300_000.
+async function validateRestoredCodex(directory, job, receipts, now) {
+	const validationFile = join(directory, "candidate.json");
+	const preflightFile = join(directory, "preflight.json");
+	writeFileSync(validationFile, `${JSON.stringify(receipts.candidate)}\n`, {
+		mode: 0o600,
+	});
+	writeFileSync(preflightFile, `${JSON.stringify(receipts.validation)}\n`, {
+		mode: 0o600,
+	});
+	const { results } = await validateTemplateValidationExpectations(
+		{
+			schemaVersion: 1,
+			sourceSha: job.sourceCommit,
+			minValidityMs: 300_000,
+			templates: [
+				{
+					templateId: job.templateId,
+					driver: job.driver,
+					transport: job.transport,
+					imageDigest: job.imageDigest,
+					configurationRevision: job.configurationRevision,
+					modelId: job.modelId,
+					validationFile,
+					preflightFile,
+				},
+			],
+		},
+		{ now, codexTrial: true },
+	);
+	return results[0].reason ?? results[0].status;
+}
+
+// One protected Apply that finds the Codex measurement an earlier Apply completed and adopted.
+async function protectedMeasurementApply(t, validatedAt) {
+	const directory = realpathSync(
+		mkdtempSync(join(tmpdir(), "protected-measurement-reuse-")),
+	);
+	t.after(() => rmSync(directory, { recursive: true, force: true }));
+	const outputDirectory = join(directory, "output");
+	mkdirSync(outputDirectory, { mode: 0o700 });
+	const job = protectedCodexJob(outputDirectory);
+	const target = {
+		clusterUid: tuple.clusterUid,
+		namespaceUid: tuple.namespaceUid,
+		installationId: tuple.installationId,
+	};
+	const policy = {
+		resourceProfileRef: "codex-fixture",
+		resources: {
+			requests: { cpu: "1", memory: "2Gi" },
+			limits: { cpu: "1", memory: "2Gi" },
+		},
+		storageSize: "20Gi",
+		storageClassName: "disk",
+	};
+	const measured = projectProductionMeasurement(job, target, policy, "eci");
+	const key = measurementTupleKey(measured);
+	const tool = {
+		sourceSha: "1".repeat(40),
+		treeSha: "2".repeat(40),
+		protocolVersion: 1,
+	};
+	const planZip = Buffer.from("fixture deploy-plan-receipt archive");
+	const original = {
+		run: "48252643806",
+		attempt: "1",
+		planSha256: createHash("sha256").update(planZip).digest("hex"),
+		approvalRef: null,
+		principalRef: "production-direct-oidc",
+		authorizationRevision: origin.authorizationRevision,
+		validationId: "template-validation-original",
+		evidenceRef: "run-48252643806-attempt-1:ack-preflight-codex-original",
+		tool,
+	};
+	const plan = {
+		schemaVersion: 1,
+		kind: "agent-infra-production-deploy",
+		command: "deploy",
+		phase: "plan",
+		passed: true,
+		run: { id: original.run, attempt: original.attempt },
+		sourceSha: measured.appSource,
+		preflightTool: tool,
+		preflightMeasurementKeys: [key],
+		approval: { required: false },
+	};
+	const run = {
+		id: Number(original.run),
+		head_sha: tool.sourceSha,
+		head_branch: "main",
+		repository_id: 1,
+		head_repository_id: 1,
+	};
+	const responses = {
+		"actions/runs/48252643806/artifacts?name=deploy-plan-receipt-1&per_page=2":
+			{
+				total_count: 1,
+				artifacts: [
+					{
+						id: 20,
+						name: "deploy-plan-receipt-1",
+						expired: false,
+						size_in_bytes: planZip.length,
+						digest: `sha256:${original.planSha256}`,
+						workflow_run: run,
+					},
+				],
+			},
+		"actions/workflows/deploy-production.yml": {
+			id: 2,
+			path: ".github/workflows/deploy-production.yml",
+		},
+		"actions/runs/48252643806/attempts/1": {
+			...run,
+			run_attempt: 1,
+			workflow_id: 2,
+			event: "workflow_dispatch",
+		},
+	};
+	// previewArtifactReader passes these tools only PATH and HOME, so they stay plain shell.
+	const github = join(directory, "github");
+	mkdirSync(github);
+	const served = { "actions/artifacts/20/zip": planZip };
+	for (const [path, value] of Object.entries(responses))
+		served[path] = JSON.stringify(value);
+	const routes = Object.entries(served).map(([path, bytes], index) => {
+		writeFileSync(join(github, `${index}.response`), bytes);
+		return `"repos/AgoraIO-Extensions/agent-infra/${path}") exec cat "${join(github, `${index}.response`)}" ;;`;
+	});
+	writeFileSync(join(github, "deploy-receipt.json"), JSON.stringify(plan));
+	const bin = join(directory, "bin");
+	mkdirSync(bin);
+	writeFileSync(
+		join(bin, "gh"),
+		`#!/bin/sh\nfor path; do :; done\ncase "$path" in\n${routes.join("\n")}\nesac\nexit 1\n`,
+		{ mode: 0o700 },
+	);
+	writeFileSync(
+		join(bin, "unzip"),
+		`#!/bin/sh\nif [ "$1" = -Z1 ]; then echo deploy-receipt.json; else exec cat "${join(github, "deploy-receipt.json")}"; fi\n`,
+		{ mode: 0o700 },
+	);
+	const proof = join(directory, "preflight-protection.json");
+	writeFileSync(
+		proof,
+		JSON.stringify({
+			schemaVersion: 2,
+			sourceCommit: job.sourceCommit,
+			tool,
+			run: "48261603603",
+			attempt: "1",
+			planSha256: "9".repeat(64),
+			approvalRef: null,
+			authorizationRevision: origin.authorizationRevision,
+			measurementKeys: [key],
+		}),
+		{ mode: 0o600 },
+	);
+	const env = {
+		PATH: `${bin}:${process.env.PATH}`,
+		AGENT_INFRA_PRODUCTION_PHASE: "apply",
+		AGENT_INFRA_PRODUCTION_IDENTITY: "direct-oidc",
+		AGENT_INFRA_PREFLIGHT_PROTECTION_FILE: proof,
+		AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE: tool.treeSha,
+		GITHUB_SHA: tool.sourceSha,
+		GITHUB_RUN_ID: "48261603603",
+		GITHUB_RUN_ATTEMPT: "1",
+	};
+	const before = Object.fromEntries(
+		Object.keys(env).map((name) => [name, process.env[name]]),
+	);
+	Object.assign(process.env, env);
+	t.after(() => {
+		for (const [name, value] of Object.entries(before)) {
+			if (value === undefined) delete process.env[name];
+			else process.env[name] = value;
+		}
+	});
+
+	const fixture = secret();
+	const store = createPreflightAttemptStore(fixture.request);
+	await store.recordLegacyResolution(measured, {
+		...cutover,
+		outcome: "no-prior-attempt",
+	});
+	const { attempt } = await store.prepare(measured, original);
+	const operationId = "original-codex-execution";
+	const { submission } = await store.registerSubmission(
+		measured,
+		attempt.reservationRef,
+		{
+			podUid: "original-pod",
+			validationSessionId: "original-session",
+			operationId,
+			requestDigest: "3".repeat(64),
+		},
+	);
+	await store.recordAcceptance(measured, submission.ref, {
+		hostSessionRef: "original-host",
+		evidenceSha256: "4".repeat(64),
+	});
+	const receipts = protectedCodexReceipts(job, operationId, validatedAt);
+	const capacity = protectedReceiptBytes({ scope: "ack-runtime-capacity" });
+	await store.recordEvidence(measured, submission.ref, {
+		candidate: protectedReceiptBytes(receipts.candidate),
+		model: protectedReceiptBytes({ scope: "isolated-template-real-model" }),
+		validation: protectedReceiptBytes(receipts.validation),
+		capacity,
+		ownership: capacity,
+	});
+	await store.recordCleanupEvidence(
+		measured,
+		submission.ref,
+		protectedReceiptBytes({ kind: "ack-template-owned-resources" }),
+	);
+	const capacityDigest = createHash("sha256")
+		.update(Buffer.from(capacity, "base64"))
+		.digest("hex");
+	await store.completeMeasurements(
+		[{ tuple: measured, submissionRef: submission.ref }],
+		{
+			source: measured.appSource,
+			capacity: "2".repeat(64),
+			codexOnly: true,
+			files: {
+				...Object.fromEntries(
+					[
+						"api/template-validation-codex.json",
+						"worker/execution-capacity-profiles.json",
+						"evidence/template-validation/codex/preflight.json",
+						"evidence/template-validation/codex/candidate.json",
+					].map((file) => [file, Buffer.from(file).toString("base64")]),
+				),
+				[`evidence/capacity/${capacityDigest}.json`]: capacity,
+			},
+		},
+	);
+	const prepared = await prepareProtectedMeasurement(
+		job,
+		target,
+		policy,
+		"eci",
+		"ack-preflight-codex-48261603603",
+		fixture.request,
+	);
+	return {
+		directory,
+		fixture,
+		job,
+		measured,
+		attempt,
+		submission,
+		receipts,
+		prepared,
+		candidateFile: join(
+			outputDirectory,
+			"template-validation-codex.candidate.json",
+		),
+	};
+}
+
+test("protected Apply restores a completed measurement only while it outlives template validation and adoption", async (t) => {
+	const hour = 60 * 60 * 1000;
+	for (const [name, remaining, restored] of [
+		["ten minutes after measurement", hour - 10 * 60_000, true],
+		[
+			"just above the reuse margin",
+			completedMeasurementReuseMarginMs + 60_000,
+			true,
+		],
+		[
+			"just below the reuse margin",
+			completedMeasurementReuseMarginMs - 60_000,
+			false,
+		],
+	])
+		await t.test(name, async (scenario) => {
+			const apply = await protectedMeasurementApply(
+				scenario,
+				Date.now() + remaining - hour,
+			);
+			assert.equal(apply.prepared.restored, restored);
+			const record = await storedRecord(apply.fixture, apply.measured);
+			if (restored) {
+				assert.deepEqual(
+					JSON.parse(readFileSync(apply.candidateFile, "utf8")),
+					apply.receipts.candidate,
+				);
+				assert.equal(
+					record.attempt.reservationRef,
+					apply.attempt.reservationRef,
+				);
+				assert.equal(record.priorCompletions, undefined);
+			} else {
+				assert.equal(existsSync(apply.candidateFile), false);
+				assert.equal(
+					record.attempt.reservationRef,
+					apply.prepared.reservationRef,
+				);
+				assert.equal(
+					record.priorCompletions[0].submissionRef,
+					apply.submission.ref,
+				);
+			}
+		});
+});
+
+test("the 48261603603 timeline renews the Codex measurement that template validation would reject", async (t) => {
+	// 48252643806/1 measured Codex about 55 minutes before 48261603603/1 found it, so about 5 minutes were left.
+	const restoredAt = Date.now();
+	const validatedAt = restoredAt - 55 * 60_000;
+	const apply = await protectedMeasurementApply(t, validatedAt);
+	// Restoring all four templates took 14+13+13+13 s, so validation ran 53 s later and required 300 s left.
+	assert.equal(
+		await validateRestoredCodex(
+			apply.directory,
+			apply.job,
+			apply.receipts,
+			restoredAt + 53_000,
+		),
+		"VALIDATION_EXPIRED_OR_CLOCK_INVALID",
+	);
+	assert.equal(
+		await validateRestoredCodex(
+			apply.directory,
+			apply.job,
+			apply.receipts,
+			validatedAt + 60_000,
+		),
+		"passed",
+	);
+	assert.equal(
+		apply.prepared.restored,
+		false,
+		"the Apply restored receipts that template validation rejects",
+	);
+	assert.equal(existsSync(apply.candidateFile), false);
+	const record = await storedRecord(apply.fixture, apply.measured);
+	assert.equal(record.attempt.reservationRef, apply.prepared.reservationRef);
+	assert.equal(record.attempt.origin.run, "48261603603");
+	assert.equal(record.attempt.submission, undefined);
+	assert.deepEqual(
+		record.priorCompletions.map(
+			({ reservationRef, submissionRef, validUntil, terminal }) => ({
+				reservationRef,
+				submissionRef,
+				validUntil,
+				outcome: terminal.outcome,
+			}),
+		),
+		[
+			{
+				reservationRef: apply.attempt.reservationRef,
+				submissionRef: apply.submission.ref,
+				validUntil: validatedAt + 60 * 60 * 1000,
+				outcome: "completed",
+			},
+		],
+	);
 });
 
 test("protected archive admission reads the original record for supported batch sizes", async (t) => {

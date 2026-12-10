@@ -9,6 +9,7 @@ import {
 } from "../scripts/dev-agents/patrol.mjs";
 import { renewLease, takeNotices } from "../scripts/dev-agents/state.mjs";
 import {
+	ASK_ARGS,
 	agentPull,
 	fakeDesktop,
 	fakeGithub,
@@ -122,11 +123,13 @@ function register(run, start) {
 		...["blocker", "open", "human-901", "--agent", "main", "--issue", "901"],
 		...["--who", "user", "--action", "确认一次生产回滚演练"],
 		...["--reason", "irreversible"],
+		...ASK_ARGS,
 	);
 	run.state(
 		...["blocker", "open", "human-903", "--agent", "main", "--issue", "903"],
 		...["--who", "外部网关运行方", "--action", "回复两段请求的上游耗时"],
 		...["--reason", "external"],
+		...ASK_ARGS,
 	);
 	run.state(
 		"blocker",
@@ -172,10 +175,13 @@ function register(run, start) {
 		"901",
 	);
 	// The disk stays low; GitHub answers, so its blocker clears and so does the
-	// blocker waiting on it.
+	// blocker waiting on it. #903's owner has no wake-up queued before round 2.
 	run.state("blocker", "open", "disk", "--agent", "main", "--issue", "901");
 	run.state("blocker", "open", "github", "--agent", "main", "--issue", "902");
-	wait("after-github", "blocker:github");
+	run.state(
+		...["blocker", "open", "after-github", "--agent", "main"],
+		...["--issue", "903", "--wait", "blocker:github"],
+	);
 }
 
 const ISO = /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z/g;
@@ -349,19 +355,31 @@ test("any single adapter method that fails for a round sends nothing twice and f
 		new Set(settled.delivered.map((item) => item.session)).size > 1,
 		"too few sessions heard",
 	);
-	// Round 2 wakes the event's owner and the session waiting on the GitHub
-	// blocker, which round 1 resolved.
+	// Round 2 tells the event's owner and the session waiting on the GitHub
+	// blocker, which round 1 resolved, as notices; it wakes only the latter,
+	// since the event's owner still has round 1's wake-up queued.
 	assert.equal(
 		last.queued.length,
-		settled.queued.length + 2,
+		settled.queued.length + 1,
 		"round 2 woke too few",
 	);
+	for (const [session, key] of [
+		[OWNER, "check-sample-901"],
+		[OTHER, "resolved-after-github"],
+	])
+		assert.ok(
+			middle.delivered
+				.slice(settled.delivered.length)
+				.some((item) => item.session === session && item.key === key),
+			`round 2 did not tell ${session} ${key}`,
+		);
 	assert.equal(settled.blockers["github.json"], "resolved");
 	assert.equal(settled.blockers["after-github.json"], "waiting");
 	assert.equal(last.blockers["after-github.json"], "resolved");
 	assert.notEqual(last.blockers["disk.json"], "resolved", "the disk is low");
-	for (const id of ["human|disk", "human|deploy-production"])
-		assert.ok(id in settled.sent, `the user was not told: ${id}`);
+	assert.ok("human|disk" in settled.sent, "the user was not told: human|disk");
+	// A chain failure no blocker routes is not pushed to the user (#5348).
+	assert.ok(!("human|deploy-production" in settled.sent));
 	// The takeover hands on the thread goal it read.
 	for (const state of [settled, last])
 		assert.ok(
@@ -449,7 +467,14 @@ test("any single adapter method that fails for a round sends nothing twice and f
 			["at"],
 			`${method}: notices delivered after`,
 		);
-		assert.deepEqual(after.queued, last.queued, `${method}: wake-ups after`);
+		// A content-free wake-up whose send failed is not sent again by the
+		// patrol: its notice is written, and the session's next notice queues
+		// one, as for notify (#5313).
+		assert.deepEqual(
+			after.queued,
+			method === "codex.queue" ? settled.queued : last.queued,
+			`${method}: wake-ups after`,
+		);
 		caughtUp(
 			wakeRecords(after),
 			wakeRecords(last),
@@ -471,5 +496,48 @@ test("any single adapter method that fails for a round sends nothing twice and f
 			last.takeover,
 			`${method}: takeover after`,
 		);
+	}
+});
+
+// #5435: without any lease, a Codex thread is judged by its last turn time.
+// A round that cannot read it keeps the time read the round before, so the
+// session stays active, its delivery records stay and nothing is sent twice.
+test("without leases, a turn time that cannot be read keeps the session's status, so a global finding is neither forgotten nor sent twice", async () => {
+	const start = Date.now();
+	const run = harness({
+		// The rollout was last written long ago; its last turn is recent.
+		sessions: { [OWNER]: { mtimeMs: start - 30 * HOUR } },
+		freeBytes: (MIN_FREE_GIB - 10) * GIB,
+	});
+	let failing = false;
+	run.codex.turnAt = () => {
+		if (failing) throw new Error("EIO: rollout unreadable");
+		return start - 10 * 60_000;
+	};
+	const sent = () =>
+		JSON.parse(readFileSync(join(run.dir, "patrol", "sent.json"), "utf8"));
+	try {
+		run.state("own", "901", "--session", OWNER);
+		const delivered = [];
+		const read = () =>
+			delivered.push(
+				...takeNotices(OWNER, { dir: run.dir }).map((item) => item.key),
+			);
+		await run.round(new Date(start));
+		read();
+		assert.deepEqual(delivered, ["disk"]);
+		const before = sent();
+		failing = true;
+		const second = await run.round(new Date(start + 60_000));
+		read();
+		assert.deepEqual(second.errors, []);
+		assert.deepEqual(sent(), before);
+		failing = false;
+		await run.round(new Date(start + 120_000));
+		read();
+		assert.deepEqual(delivered, ["disk"]);
+		assert.deepEqual(sent(), before);
+	} finally {
+		run.close();
 	}
 });

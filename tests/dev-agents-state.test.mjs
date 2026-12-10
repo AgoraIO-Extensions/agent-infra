@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import {
 	appendFileSync,
 	chmodSync,
+	existsSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
@@ -37,6 +38,7 @@ import {
 	taskCard,
 	updateBlocker,
 } from "../scripts/dev-agents/state.mjs";
+import { ASK_FIELDS } from "./dev-agents-patrol-harness.mjs";
 
 function withDir(action) {
 	const dir = mkdtempSync(join(tmpdir(), "dev-agents-state-"));
@@ -353,11 +355,13 @@ test("a person blocker must say who does what and why no Agent can", () =>
 			who: "user",
 			action: "确认 c7 三步批次：提交申请、仅 luxuhui 批准、登记唯一 Consumer",
 			reason: "identity",
+			...ASK_FIELDS,
 		};
 		const first = open(ask);
 		assert.equal(first.investigate, false);
 		assert.equal(first.record.status, "waiting");
-		assert.deepEqual(first.record.ask, ask);
+		// An identity action has no answer deadline (ADR-0064).
+		assert.deepEqual(first.record.ask, { ...ask, deadline: null });
 		assert.equal(first.record.updatedAt, "2026-12-06T05:00:00Z");
 		// Another waiter joins without replacing the task.
 		const joined = openBlocker("human-4455", {
@@ -376,6 +380,7 @@ test("a person blocker must say who does what and why no Agent can", () =>
 					who: "Relay 网关运行方",
 					action: "查 04:02Z 两段请求的上游耗时",
 					reason: "external",
+					...ASK_FIELDS,
 				},
 				dir,
 				now,
@@ -763,11 +768,17 @@ test("a session is in a turn when its rollout's last turn event is a start", () 
 // Codex queue.
 async function isolated(action) {
 	const dir = mkdtempSync(join(tmpdir(), "dev-agents-state-"));
-	const names = ["CODEX_THREAD_ID", "CODEX_BIN", "CODEX_HOME"];
+	const names = [
+		"CODEX_THREAD_ID",
+		"CODEX_BIN",
+		"CODEX_HOME",
+		"CODEX_OPEN_BIN",
+	];
 	const saved = names.map((name) => process.env[name]);
 	delete process.env.CODEX_THREAD_ID;
 	process.env.CODEX_BIN = join(dir, "no-codex");
 	process.env.CODEX_HOME = join(dir, "no-codex-home");
+	process.env.CODEX_OPEN_BIN = join(dir, "no-open");
 	try {
 		return await action(dir);
 	} finally {
@@ -827,6 +838,53 @@ function thread(dir) {
 		},
 	};
 }
+
+// #5454: a session whose working directory was deleted (its worktree cleaned
+// up) while it owns Issues is handled from the hook's own checkout.
+test("a session whose working directory is gone but owns Issues keeps its lease, wake-up mark and notices", () =>
+	isolated(async (dir) => {
+		const gone = mkdtempSync(join(tmpdir(), "dev-agents-gone-"));
+		rmSync(gone, { recursive: true, force: true });
+		const { queue, notify, hook } = thread(dir);
+		const lease = (session) => join(dir, "leases", `${session}.json`);
+		assert.equal(notify("状态 1").woke, true);
+		// The turn the wake-up starts runs in the missing directory: the hook
+		// renews the lease, injects the notice and clears the wake-up mark, so
+		// the next notice wakes the session again.
+		const turn = await hook({
+			hook_event_name: "UserPromptSubmit",
+			prompt: queue.shift(),
+			cwd: gone,
+		});
+		assert.match(turn.hookSpecificOutput.additionalContext, /状态 1/);
+		assert.deepEqual(JSON.parse(readFileSync(lease(TARGET), "utf8")), {
+			renewedAt: "2026-12-07T02:04:00Z",
+		});
+		assert.equal(notify("状态 2").woke, true);
+		// Its Stop injects a notice that arrived during the turn.
+		const stop = await hook({
+			hook_event_name: "Stop",
+			stop_hook_active: false,
+			cwd: gone,
+		});
+		assert.equal(stop?.decision, "block");
+		assert.match(stop.reason, /状态 2/);
+		// A session that owns no Issue is still ignored there.
+		const other = "22222222-2222-4222-8222-222222222222";
+		assert.equal(
+			await handle(
+				{
+					session_id: other,
+					cwd: gone,
+					hook_event_name: "UserPromptSubmit",
+					prompt: "继续",
+				},
+				{ dir, rules: () => "", now: minutes(1), queued: () => false },
+			),
+			null,
+		);
+		assert.equal(existsSync(lease(other)), false);
+	}));
 
 test("the wake-up starting a turn lets the next notice wake the session again", () =>
 	isolated(async (dir) => {
@@ -1053,17 +1111,26 @@ test("a wake-up removed in Codex Desktop before any turn is replaced once", () =
 // codexThread() stands in for Codex around TARGET, which owns #4666: its
 // rollout, the Codex Desktop queue database, and `codex queue`, which adds
 // the message to that database. FAKE_CODEX makes it exit 1 after queueing
-// (`exit`), kill itself after queueing as a timeout does (`kill`), or exit 1
-// without queueing (`fail`); EXIT_SENDER ends the process that called it, as
-// if that process died before recording the outcome.
-function codexThread(dir) {
+// (`exit`), kill itself after queueing as a timeout does (`kill`), exit 1
+// without queueing (`fail`), or queue, warn that it could not resume the
+// thread and exit 0, as it does without a server (`unresumed`); EXIT_SENDER
+// ends the process that called it, as if that process died before recording
+// the outcome. `open` stands in for macOS `open`, which hands a deep link to
+// Codex Desktop; FAKE_OPEN=fail makes it fail. With `meta`, the rollout starts
+// with that session_meta payload.
+function codexThread(dir, meta) {
 	const state = join(dir, "state");
 	const home = join(dir, "codex");
 	const day = join(home, "sessions", "2026", "12", "07");
 	mkdirSync(state);
 	mkdirSync(day, { recursive: true });
 	const rollout = join(day, `rollout-2026-12-07T08-00-00-${TARGET}.jsonl`);
-	writeFileSync(rollout, "");
+	writeFileSync(
+		rollout,
+		meta
+			? `${JSON.stringify({ type: "session_meta", payload: { id: TARGET, ...meta } })}\n`
+			: "",
+	);
 	writeFileSync(
 		join(state, "owners.json"),
 		JSON.stringify({ 4666: { session: TARGET } }),
@@ -1084,15 +1151,31 @@ const payload = JSON.stringify({ UserInput: { content: [{ type: "text", text: va
 db.prepare("INSERT INTO queued_items VALUES (?, ?, ?, (SELECT COUNT(*) + 1 FROM queued_items), ?, ?)").run(String(Math.random()), value("--thread"), payload, Date.now(), Date.now());
 db.close();
 if (process.env.EXIT_SENDER) process.kill(process.ppid, "SIGKILL");
+if (process.env.FAKE_CODEX === "unresumed") {
+	console.error("Warning: message was queued, but could not resume thread " + value("--thread") + ": start a local daemon or specify a server with --remote");
+	console.log("Queued message " + require("node:crypto").randomUUID() + " for thread " + value("--thread") + ".");
+}
 if (process.env.FAKE_CODEX === "exit") process.exit(1);
 if (process.env.FAKE_CODEX === "kill") process.kill(process.pid, "SIGKILL");
 `,
 	);
 	chmodSync(bin, 0o755);
+	const links = join(dir, "links.txt");
+	const open = join(dir, "fake-open");
+	writeFileSync(
+		open,
+		`#!/bin/sh\nprintf '%s\\n' "$1" >> '${links}'\n[ "$FAKE_OPEN" = fail ] && { echo 'no handler for codex://' >&2; exit 1; }\nexit 0\n`,
+	);
+	chmodSync(open, 0o755);
 	const marker = join(state, "notice-wakes", `${TARGET}.json`);
 	return {
 		db,
 		marker,
+		// The deep links opened, in order.
+		links: () =>
+			existsSync(links)
+				? readFileSync(links, "utf8").split("\n").filter(Boolean)
+				: [],
 		rows: () =>
 			db
 				.prepare("SELECT thread_id, payload_json FROM queued_items")
@@ -1107,6 +1190,7 @@ if (process.env.FAKE_CODEX === "kill") process.kill(process.pid, "SIGKILL");
 				DEV_AGENTS_STATE_DIR: state,
 				CODEX_HOME: home,
 				CODEX_BIN: bin,
+				CODEX_OPEN_BIN: open,
 				...extra,
 			};
 			delete env.CODEX_THREAD_ID;
@@ -1237,3 +1321,124 @@ test("state.mjs notify waits for the hook of the turn a wake-up started", () =>
 			db.close();
 		}
 	}));
+
+// #5473: without a server to resume the thread, `codex queue` queues the
+// wake-up, warns on stderr and exits 0. A thread whose rollout names no Codex
+// Desktop client gets no deep link, and the wake-up waits in the queue until
+// the thread is opened.
+test("state.mjs notify records a wake-up codex queue could not resume, and queues no second one while it waits", () =>
+	isolated(async (dir) => {
+		const { db, marker, rows, links, notify, hook } = codexThread(dir, {
+			originator: "codex-tui",
+			source: "vscode",
+		});
+		const state = () => JSON.parse(readFileSync(marker, "utf8")).state;
+		try {
+			await hook({ hook_event_name: "Stop", stop_hook_active: false });
+			const first = notify("状态 1", { FAKE_CODEX: "unresumed" });
+			assert.equal(first.woke, false);
+			assert.equal(first.unresumed, true);
+			assert.equal(
+				first.reason,
+				`Warning: message was queued, but could not resume thread ${TARGET}: start a local daemon or specify a server with --remote`,
+			);
+			assert.equal(state(), "unresumed");
+			assert.equal(rows().length, 1);
+			assert.deepEqual(links(), []);
+			// A prompt the user types leaves the waiting wake-up marked, and a
+			// later notice queues no second one.
+			await hook({ hook_event_name: "UserPromptSubmit", prompt: "继续" });
+			await hook({ hook_event_name: "Stop", stop_hook_active: false });
+			assert.equal(state(), "unresumed");
+			const second = notify("状态 2");
+			assert.equal(second.woke, false);
+			assert.match(second.reason, /未能 resume/);
+			assert.equal(rows().length, 1);
+			assert.equal(state(), "unresumed");
+			// The thread is opened in Codex Desktop: the wake-up starts its turn,
+			// whose hook clears the marker, and the next notice queues one.
+			const [[, wake]] = rows();
+			db.exec("DELETE FROM queued_items");
+			const turn = await hook({
+				hook_event_name: "UserPromptSubmit",
+				prompt: wake,
+			});
+			assert.match(turn.hookSpecificOutput.additionalContext, /状态 2/);
+			assert.equal(existsSync(marker), false);
+			await hook({ hook_event_name: "Stop", stop_hook_active: false });
+			assert.equal(notify("状态 3").woke, true);
+			assert.equal(rows().length, 1);
+			assert.equal(state(), "queued");
+		} finally {
+			db.close();
+		}
+	}));
+
+// #5473: a Codex Desktop root thread that `codex queue` could not resume is
+// opened once through its deep link, so Desktop subscribes to it and takes the
+// wake-up. A subagent thread Desktop spawned is not opened.
+test("state.mjs notify opens a Desktop root thread codex queue could not resume through its deep link, once", async () => {
+	const desktop = { originator: "Codex Desktop", source: "vscode" };
+	await isolated(async (dir) => {
+		const { db, marker, rows, links, notify } = codexThread(dir, desktop);
+		const record = () => JSON.parse(readFileSync(marker, "utf8"));
+		try {
+			const woken = notify("状态 1", { FAKE_CODEX: "unresumed" });
+			assert.equal(woken.woke, true);
+			assert.equal(woken.opened, true);
+			assert.deepEqual(links(), [`codex://threads/${TARGET}`]);
+			assert.equal(record().state, "queued");
+			assert.ok(Date.parse(record().opened) >= Date.parse(record().at));
+			// While the wake-up waits in the queue, a later notice neither
+			// queues a second one nor opens the thread again.
+			assert.equal(notify("状态 2", { FAKE_CODEX: "unresumed" }).woke, false);
+			assert.equal(rows().length, 1);
+			assert.equal(links().length, 1);
+		} finally {
+			db.close();
+		}
+	});
+	// A deep link that fails leaves the wake-up unresumed.
+	await isolated(async (dir) => {
+		const { db, marker, links, notify } = codexThread(dir, desktop);
+		try {
+			const failed = notify("状态 1", {
+				FAKE_CODEX: "unresumed",
+				FAKE_OPEN: "fail",
+			});
+			assert.equal(failed.woke, false);
+			assert.equal(failed.unresumed, true);
+			assert.ok(
+				failed.reason.startsWith(
+					`Warning: message was queued, but could not resume thread ${TARGET}`,
+				),
+				failed.reason,
+			);
+			assert.match(
+				failed.reason,
+				/深链接 codex:\/\/threads\/.* 未能打开.*no handler/,
+			);
+			assert.equal(links().length, 1);
+			assert.equal(JSON.parse(readFileSync(marker, "utf8")).state, "unresumed");
+		} finally {
+			db.close();
+		}
+	});
+	// A subagent thread of Codex Desktop is not a root thread.
+	await isolated(async (dir) => {
+		const { db, marker, links, notify } = codexThread(dir, {
+			originator: "Codex Desktop",
+			source: { subagent: { thread_spawn: { parent_thread_id: TARGET } } },
+		});
+		try {
+			assert.equal(
+				notify("状态 1", { FAKE_CODEX: "unresumed" }).unresumed,
+				true,
+			);
+			assert.deepEqual(links(), []);
+			assert.equal(JSON.parse(readFileSync(marker, "utf8")).state, "unresumed");
+		} finally {
+			db.close();
+		}
+	});
+});

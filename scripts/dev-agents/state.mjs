@@ -4,7 +4,7 @@
 // directory is outside the repository and holds redacted text only.
 
 import { execFileSync, spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
 	closeSync,
 	existsSync,
@@ -217,7 +217,7 @@ export function own(
 	const number = issueNumber(value);
 	if (!session) throw new Error("STATE_SESSION_REQUIRED");
 	ensureDir(dir);
-	return withLock(dir, "owners", () => {
+	const result = withLock(dir, "owners", () => {
 		const path = join(dir, "owners.json");
 		const owners = readJson(path, {});
 		const current = owners[number];
@@ -229,8 +229,27 @@ export function own(
 			since: current?.session === session ? current.since : utcNow(now),
 		};
 		writeAtomic(path, `${JSON.stringify(owners, null, 2)}\n`);
-		return { ok: true, owner: owners[number] };
+		return { ok: true, owner: owners[number], previous: current?.session };
 	});
+	const { previous, ...outcome } = result;
+	// The old owner's unread notices about this Issue go to the new owner
+	// (#5316). The ownership stands even when they cannot be moved.
+	if (!outcome.ok || !previous || previous === session) return outcome;
+	try {
+		return {
+			...outcome,
+			moved: moveNotices(previous, [session], {
+				dir,
+				now,
+				issues: [number],
+			}),
+		};
+	} catch (error) {
+		return {
+			...outcome,
+			moveError: error instanceof Error ? error.message : String(error),
+		};
+	}
 }
 
 // Ownership: which main session owns each Issue and whether that session can
@@ -474,6 +493,7 @@ export function markBlocked(
 	ids,
 	blocked = sessionBlocked,
 	turnAt = lastTurnAt,
+	previous = () => undefined,
 ) {
 	for (const id of ids) {
 		const entry = sessions.get(id);
@@ -483,10 +503,14 @@ export function markBlocked(
 		} catch {
 			entry.blocked = false;
 		}
+		// A turn time that cannot be read is the one `previous` read before,
+		// so a failed read does not change the session's status; with none,
+		// the newest rollout write stands in for it (`undefined`).
 		try {
 			entry.turnAt = turnAt(entry.path);
 		} catch {
-			entry.turnAt = null;
+			entry.turnAt = previous(id);
+			entry.turnUnread = true;
 		}
 	}
 	return sessions;
@@ -514,6 +538,35 @@ export function lastTurnAt(
 				if (Number.isFinite(at)) return at;
 			} catch {
 				// A line cut at the start of the window or not an event.
+			}
+		}
+		if (total <= bytes) break;
+	}
+	return null;
+}
+
+// lastTurnCwd() is the working directory of the last turn of a rollout (its
+// last turn_context event), reading back from the end up to TURN_SCAN_BYTES;
+// null when none is found there.
+export function lastTurnCwd(
+	path,
+	read = readTail,
+	size = (file) => statSync(file).size,
+) {
+	if (!path?.endsWith(".jsonl")) return null;
+	const total = size(path);
+	for (const bytes of TURN_SCAN_BYTES) {
+		const lines = read(path, bytes).split("\n");
+		for (let index = lines.length - 1; index >= 0; index -= 1) {
+			const line = lines[index];
+			if (!line.includes('"turn_context"')) continue;
+			try {
+				const record = JSON.parse(line);
+				if (record.type !== "turn_context") continue;
+				const cwd = record.payload?.cwd;
+				if (typeof cwd === "string" && cwd.startsWith("/")) return cwd;
+			} catch {
+				// A line cut at the start of the window.
 			}
 		}
 		if (total <= bytes) break;
@@ -549,18 +602,22 @@ const ABILITY = { active: 2, idle: 1 };
 const ability = (status) => ABILITY[status] ?? 0;
 
 // reconcileOwners() is pure. `issues` maps the Issues GitHub answered for to
-// { open, claim }, claim being the §5.3 claimed session. An open Issue routes
-// to its claimed session, and the cache follows, except while the cached
-// session can work and is more able to than the claimed one (it took the Issue
-// over without posting the handoff comment): the cached session then keeps
-// the Issue and is asked to post the comment, so no second writer is started.
-// Closed Issues leave routing and the cache; Issues GitHub did not answer for
-// keep their cached owner.
+// { open, claim, complete }, claim being the §5.3 claimed session. An open
+// Issue routes to its claimed session, and the cache follows, except while the
+// cached session can work and is more able to than the claimed one (it took
+// the Issue over without posting the handoff comment): the cached session then
+// keeps the Issue and is asked to post the comment, so no second writer is
+// started. An Issue nobody holds under §5.3 stays with a cached session that
+// can work, which is asked for the first handoff comment; any other cached
+// session is released, so it is not taken over. Closed Issues leave routing
+// and the cache; Issues GitHub did not answer for, or answered without the
+// body, author or claim comments the claim needs, keep their cached owner.
 export function reconcileOwners(cache, issues, status) {
 	const owners = {};
 	const corrections = [];
 	const mismatches = [];
 	const closed = [];
+	const released = [];
 	const numbers = new Set([
 		...Object.keys(cache).map(Number),
 		...[...issues.keys()].map(Number),
@@ -577,11 +634,23 @@ export function reconcileOwners(cache, issues, status) {
 			continue;
 		}
 		const claimed = read.claim;
-		if (!claimed || claimed === cached?.session) {
+		if (read.complete === false || (claimed && claimed === cached?.session)) {
 			if (cached) owners[number] = cached;
 			continue;
 		}
 		const kept = ability(status(cached?.session));
+		if (!claimed) {
+			if (!cached) continue;
+			if (kept > 0) {
+				owners[number] = cached;
+				mismatches.push({
+					issue: number,
+					claimed: null,
+					cached: cached.session,
+				});
+			} else released.push({ issue: number, from: cached.session });
+			continue;
+		}
 		if (kept > 0 && kept > ability(status(claimed))) {
 			owners[number] = cached;
 			mismatches.push({
@@ -595,26 +664,37 @@ export function reconcileOwners(cache, issues, status) {
 		owners[number] = { session: claimed };
 		corrections.push({ issue: number, from: cached?.session, to: claimed });
 	}
-	return { owners, corrections, mismatches, closed };
+	return { owners, corrections, mismatches, closed, released };
 }
 
-// applyOwners() writes a reconciliation back to the cache. A correction is
+// applyOwners() writes a reconciliation back to the cache and returns the
+// Issues whose entry it corrected or released. A correction or release is
 // skipped when the entry changed since it was read, for example because a
 // session claimed the Issue in the meantime.
 export function applyOwners(
-	{ corrections, closed },
+	{ corrections, closed, released = [] },
 	{ dir = stateDir(), now = new Date() } = {},
 ) {
-	if (corrections.length === 0 && closed.length === 0) return;
+	if (corrections.length === 0 && closed.length === 0 && released.length === 0)
+		return [];
 	ensureDir(dir);
-	withLock(dir, "owners", () => {
+	return withLock(dir, "owners", () => {
 		const path = join(dir, "owners.json");
 		const owners = readJson(path, {});
+		const applied = [];
 		for (const number of closed) delete owners[number];
+		for (const { issue, from } of released)
+			if (owners[issue]?.session === from) {
+				delete owners[issue];
+				applied.push(issue);
+			}
 		for (const { issue, from, to } of corrections)
-			if (owners[issue]?.session === from)
+			if (owners[issue]?.session === from) {
 				owners[issue] = { session: to, since: utcNow(now) };
+				applied.push(issue);
+			}
 		writeAtomic(path, `${JSON.stringify(owners, null, 2)}\n`);
+		return applied.sort((a, b) => a - b);
 	});
 }
 
@@ -786,15 +866,26 @@ export function openBlocker(
 			`STATE_ISSUE_REQUIRED: ${key} 需要 --issue <n>：巡检按这个 Issue 找到负责会话；只有 pr-<n>、deploy-<目标>、disk、github 可以不带`,
 		);
 	if (issue !== undefined) blockerIssue(issue);
-	// A person's task must say who does what and why no Agent can (ADR-0062);
-	// anything else stays with the main session.
-	const task = key.startsWith("human-") ? validAsk(ask) : null;
+	// A person's task must be written for the user (ADR-0064); anything else
+	// stays with the main session.
+	let task = null;
 	if (key.startsWith("human-")) {
-		if (!task)
+		const problems = askProblems(ask);
+		if (problems.length > 0)
 			throw new Error(
-				`STATE_ASK_INVALID: ${key} 需要 --who user|<外部方> --action "<做什么>" --reason ${Object.keys(ASK_REASONS).join("|")}；外部方只配 external，用户本人配其余三种。不属于这四种原因就由主会话自己处理`,
+				`STATE_ASK_INVALID: ${key} 不完整，人工事项按 ADR-0064 写给用户本人：\n- ${problems.join("\n- ")}\n不属于四种可以等人的原因就由主会话自己处理`,
 			);
-		assertRedacted(`${task.who} ${task.action}`);
+		const valid = validAsk(ask);
+		assertRedacted(
+			[
+				valid.who,
+				valid.action,
+				valid.recommend,
+				valid.ifNot,
+				valid.workaround,
+			].join(" "),
+		);
+		task = { ...valid, deadline: askDeadline(valid, now) };
 	}
 	if (conclusion) assertRedacted(conclusion);
 	const condition = blockerCondition(key, {
@@ -909,12 +1000,79 @@ export function codexHome(env = process.env) {
 	return env.CODEX_HOME || join(homedir(), ".codex");
 }
 
-// The Desktop app server answers on the control socket; without it, codex
-// falls back to its local daemon.
+// Without a server to resume the thread, `codex queue` still queues the
+// message and exits 0, saying so on stderr.
+const UNRESUMED_WARNING = /message was queued, but could not resume thread/i;
+const HEAD_CHUNK = 64 * 1024;
+const HEAD_MAX_BYTES = 4 * 1024 * 1024;
+
+// desktopThread() tells whether a rollout belongs to a root thread Codex
+// Desktop started: its first line is the session_meta, which names the client
+// (`originator`) and, for a subagent, the thread that spawned it (`source`).
+export function desktopThread(path) {
+	if (!path?.endsWith(".jsonl")) return false;
+	let fd;
+	try {
+		fd = openSync(path, "r");
+		let head = Buffer.alloc(0);
+		while (head.length < HEAD_MAX_BYTES && !head.includes(10)) {
+			const chunk = Buffer.alloc(HEAD_CHUNK);
+			const read = readSync(fd, chunk, 0, HEAD_CHUNK, head.length);
+			if (read === 0) break;
+			head = Buffer.concat([head, chunk.subarray(0, read)]);
+		}
+		const end = head.indexOf(10);
+		const meta = JSON.parse(
+			head.subarray(0, end < 0 ? head.length : end).toString("utf8"),
+		);
+		const source = meta.payload?.source;
+		return (
+			meta.type === "session_meta" &&
+			meta.payload?.originator === "Codex Desktop" &&
+			!(source && typeof source === "object" && "subagent" in source)
+		);
+	} catch {
+		// An unreadable rollout or one cut before its first line ends.
+		return false;
+	} finally {
+		if (fd !== undefined) closeSync(fd);
+	}
+}
+
+// codexOpen() asks Codex Desktop to open a thread through its deep link, so
+// Desktop subscribes to the thread and takes the wake-up queued for it.
+// CODEX_OPEN_BIN replaces macOS `open`.
+export function codexOpen({
+	bin = process.env.CODEX_OPEN_BIN || "open",
+	timeout = 30_000,
+} = {}) {
+	return (session) => {
+		const link = `codex://threads/${session}`;
+		const result = spawnSync(bin, [link], { encoding: "utf8", timeout });
+		return result.status === 0
+			? true
+			: `深链接 ${link} 未能打开（${bin} 退出码 ${result.status ?? result.signal ?? result.error?.code}：${
+					String(result.stderr ?? "")
+						.split("\n")
+						.find(Boolean)
+						?.slice(0, 200) ?? ""
+				}）`;
+	};
+}
+
+// codexQueue() sends one message: true once queued and the thread resumed,
+// { unresumed: <warning> } when queued without resuming the thread, else why
+// it failed. A root thread of Codex Desktop that was not resumed is opened
+// once through its deep link: { opened: true } when that worked, else
+// { unresumed } with the warning and why the link failed. The Desktop app
+// server answers on the control socket; without it, codex falls back to its
+// local daemon.
 export function codexQueue({
 	home = codexHome(),
 	bin = process.env.CODEX_BIN || "codex",
 	timeout = 120_000,
+	open = codexOpen(),
+	desktop = (session) => desktopThread(codexSessions(home).get(session)?.path),
 } = {}) {
 	const socket = join(home, "app-server-control", "app-server-control.sock");
 	return (session, message) => {
@@ -929,9 +1087,25 @@ export function codexQueue({
 		if (existsSync(socket))
 			args.push("--remote", `unix://${realpathSync(socket)}`);
 		const result = spawnSync(bin, args, { encoding: "utf8", timeout });
-		return result.status === 0
-			? true
-			: `codex queue 退出码 ${result.status ?? result.signal ?? result.error?.code}：${(result.stderr ?? "").split("\n").find(Boolean)?.slice(0, 200) ?? ""}`;
+		const lines = String(result.stderr ?? "").split("\n");
+		if (result.status !== 0)
+			return `codex queue 退出码 ${result.status ?? result.signal ?? result.error?.code}：${lines.find(Boolean)?.slice(0, 200) ?? ""}`;
+		const warning = lines
+			.find((text) => UNRESUMED_WARNING.test(text))
+			?.trim()
+			.slice(0, 200);
+		if (!warning) return true;
+		let root = false;
+		try {
+			root = desktop(session);
+		} catch {
+			// Without its rollout the thread's client is unknown: no deep link.
+		}
+		if (!root) return { unresumed: warning };
+		const opened = open(session);
+		return opened === true
+			? { opened: true }
+			: { unresumed: `${warning}；${opened}` };
 	};
 }
 
@@ -965,15 +1139,131 @@ export function codexQueued({ home = codexHome() } = {}) {
 }
 
 // A human-* blocker is a person's task: who does what, and why no Agent can.
+// A person's task is written for the user (ADR-0064): one request in business
+// language of at most ASK_ACTION_MAX characters that is not mostly numbers,
+// hashes or run IDs, the recommended answer, what happens if it is not done,
+// the workarounds considered and why no Agent can take them, whether the
+// recommended step can be undone, and the answer deadline (none when it cannot
+// be undone, or for an identity action or an irreversible operation).
+export const ASK_ACTION_MAX = 80;
+const ASK_TEXT_MAX = 200;
+export const ASK_DEADLINE_HOURS = 24;
+const NO_DEADLINE = new Set(["irreversible", "identity"]);
+
+// How much of a request is numbers, hashes or run IDs: the characters of its
+// words (letters, digits and `#_./:-` runs) that hold a digit, except a
+// version (v0.1.18), an amount with its unit (1680GiB, 30%) and a name with a
+// number of one or two digits (PostgreSQL16, Node24, AC6), which read as
+// business language.
+const ID_EXCEPTIONS = [
+	/^v?\d+(\.\d+)+$/i,
+	/^\d+(\.\d+)?(%|[KMGT]i?B|ms|s|min|h)$/i,
+	/^[A-Za-z]+[-.]?\d{1,2}$/,
+];
+function idShare(text) {
+	const visible = text.replace(/\s+/g, "");
+	if (!visible) return 0;
+	let ids = 0;
+	for (const [word] of text.matchAll(/[A-Za-z0-9#_./:-]+/g))
+		if (/\d/.test(word) && !ID_EXCEPTIONS.some((pattern) => pattern.test(word)))
+			ids += word.length;
+	return ids / visible.length;
+}
+
+// askProblems() lists what a person's task lacks, in the user's words; an
+// empty list means it is complete. It reads both a command line's values and
+// a stored record (reversible as a boolean, deadline as a time or null).
+export function askProblems(ask) {
+	const text = (name) => String(ask?.[name] ?? "").trim();
+	const problems = [];
+	const reason = text("reason");
+	const who = text("who");
+	const action = text("action");
+	if (!Object.hasOwn(ASK_REASONS, reason))
+		problems.push(`--reason 只能是 ${Object.keys(ASK_REASONS).join("|")}`);
+	if (!who || who.length > 60)
+		problems.push("--who 写 user 或外部方名称（60 字以内）");
+	else if (
+		Object.hasOwn(ASK_REASONS, reason) &&
+		(who === "user") === (reason === "external")
+	)
+		problems.push("外部方只配 --reason external，用户本人配其余三种");
+	if (action.length < 6)
+		problems.push("--action 缺少或太短：写一句给用户的请求");
+	else if ([...action].length > ASK_ACTION_MAX)
+		problems.push(
+			`--action 有 ${[...action].length} 字，超过 ${ASK_ACTION_MAX} 字：改写成一句业务语言，细节写进 Issue 评论`,
+		);
+	else if (idShare(action) >= 0.4)
+		problems.push(
+			"--action 主要由编号、哈希或运行 ID 组成：改写成业务语言，编号写进 Issue 评论",
+		);
+	for (const [name, flag, label] of [
+		["recommend", "--recommend", "推荐答案"],
+		["ifNot", "--if-not", "不做会怎样"],
+		[
+			"workaround",
+			"--workaround",
+			"考虑过的绕过方式，以及为什么 Agent 不能自己绕过",
+		],
+	]) {
+		const value = text(name);
+		if (!value) problems.push(`缺少${label}（${flag}）`);
+		else if ([...value].length > ASK_TEXT_MAX)
+			problems.push(`${flag} 超过 ${ASK_TEXT_MAX} 字`);
+	}
+	const reversible = ask?.reversible;
+	if (![true, false, "yes", "no"].includes(reversible))
+		problems.push("写明推荐的做法是否可回退（--reversible yes|no）");
+	const deadline = ask?.deadline;
+	if (deadline !== undefined && deadline !== null && deadline !== "none") {
+		if (!validCheckAt(deadline))
+			problems.push(
+				`--deadline ${deadline} 不是带时区的 ISO 时间，也不是 none`,
+			);
+		else if (
+			reversible === false ||
+			reversible === "no" ||
+			NO_DEADLINE.has(reason)
+		)
+			problems.push(
+				"不可回退的做法、身份动作和不可逆操作没有答复期限：写 --deadline none 或不写",
+			);
+	}
+	return problems;
+}
+
+// validAsk() is a complete person's task, normalized: reversible as a
+// boolean and deadline as given (`none` is null); null when incomplete.
 export function validAsk(ask) {
-	const who = String(ask?.who ?? "").trim();
-	const action = String(ask?.action ?? "").trim();
-	const reason = String(ask?.reason ?? "").trim();
-	if (!Object.hasOwn(ASK_REASONS, reason)) return null;
-	if (!who || who.length > 60 || action.length < 6 || action.length > 200)
-		return null;
-	if ((who === "user") !== (reason !== "external")) return null;
-	return { who, action, reason };
+	if (askProblems(ask).length > 0) return null;
+	const text = (name) => String(ask[name]).trim();
+	return {
+		who: text("who"),
+		action: text("action"),
+		reason: text("reason"),
+		recommend: text("recommend"),
+		ifNot: text("ifNot"),
+		workaround: text("workaround"),
+		reversible: ask.reversible === true || ask.reversible === "yes",
+		...(ask.deadline === undefined
+			? {}
+			: {
+					deadline:
+						ask.deadline === null || ask.deadline === "none"
+							? null
+							: utcNow(new Date(ask.deadline)),
+				}),
+	};
+}
+
+// The answer deadline a person's task gets when none was given: a day for a
+// step that can be undone, none for the others (ADR-0064).
+function askDeadline(task, now) {
+	if (task.deadline !== undefined) return task.deadline;
+	return task.reversible && !NO_DEADLINE.has(task.reason)
+		? utcNow(new Date(now.getTime() + ASK_DEADLINE_HOURS * 3_600_000))
+		: null;
 }
 
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/;
@@ -986,10 +1276,12 @@ function noticePath(dir, session) {
 
 // Notices are written for one main session (by the patrol or another session)
 // and read once by that session's hooks. A newer notice for the same key
-// replaces an unread one; a notice past `expiresAt` is dropped unread.
+// replaces an unread one; a notice past `expiresAt` is dropped unread. A
+// notice about some Issues names them in `issues`, so it follows them to a
+// new owner.
 export function addNotice(
 	session,
-	{ key, state, text, expiresAt },
+	{ key, state, text, expiresAt, issues },
 	{ dir = stateDir(), now = new Date() } = {},
 ) {
 	assertRedacted(text);
@@ -1005,6 +1297,7 @@ export function addNotice(
 			text,
 			at: utcNow(now),
 			...(expiresAt ? { expiresAt } : {}),
+			...(issues?.length ? { issues } : {}),
 		});
 		writeAtomic(path, `${JSON.stringify(notices, null, 2)}\n`);
 		return notices.length;
@@ -1020,6 +1313,89 @@ export function peekNotices(
 	{ dir = stateDir(), now = new Date() } = {},
 ) {
 	return readJson(noticePath(dir, session), []).filter(current(now));
+}
+
+// The sessions that have a notice file.
+export function noticeSessions({ dir = stateDir() } = {}) {
+	const folder = join(dir, "notices");
+	if (!existsSync(folder)) return [];
+	return readdirSync(folder)
+		.filter((name) => name.endsWith(".json"))
+		.map((name) => name.slice(0, -".json".length))
+		.filter((session) => SESSION_ID.test(session));
+}
+
+// dropNotices() withdraws the unread notices of a session that `drop` picks,
+// for example a patrol finding that went away before the session read it.
+export function dropNotices(
+	session,
+	drop,
+	{ dir = stateDir(), now = new Date() } = {},
+) {
+	const path = noticePath(dir, session);
+	if (!existsSync(path)) return [];
+	return withLock(dir, `notices-${session}`, () => {
+		const notices = readJson(path, []);
+		const dropped = notices.filter((item) => current(now)(item) && drop(item));
+		if (dropped.length > 0)
+			writeAtomic(
+				path,
+				`${JSON.stringify(
+					notices.filter((item) => !dropped.includes(item)),
+					null,
+					2,
+				)}\n`,
+			);
+		return dropped;
+	});
+}
+
+// moveNotices() hands a session's unread notices to the sessions that took
+// its Issues over: each gets them as new notices (same key, state, text and
+// Issues, replacing an unread one with the same key). Without `issues` all of
+// them move and the old session keeps none (a takeover). With `issues` only
+// those about any of these Issues move, and one also about another Issue
+// stays with the old session too. A session's own message to the old session
+// is not handed back to it.
+export function moveNotices(
+	from,
+	to,
+	{ dir = stateDir(), now = new Date(), issues = null } = {},
+) {
+	const path = noticePath(dir, from);
+	if (!existsSync(path)) return 0;
+	const about = (item) =>
+		!issues || (item.issues ?? []).some((issue) => issues.includes(issue));
+	const sentBy = (item, session) =>
+		String(item.key).startsWith(`notify|${session}|`);
+	return withLock(dir, `notices-${from}`, () => {
+		const unread = readJson(path, []).filter(current(now));
+		const moving = unread.filter(about);
+		const handed = new Set();
+		for (const session of to) {
+			if (session === from) continue;
+			for (const item of moving) {
+				if (sentBy(item, session)) continue;
+				const { key, state, text, expiresAt } = item;
+				addNotice(
+					session,
+					{ key, state, text, expiresAt, issues: item.issues },
+					{ dir, now },
+				);
+				handed.add(item);
+			}
+		}
+		const kept = issues
+			? unread.filter(
+					(item) =>
+						!about(item) ||
+						item.issues.some((issue) => !issues.includes(issue)) ||
+						to.some((session) => sentBy(item, session)),
+				)
+			: [];
+		writeAtomic(path, `${JSON.stringify(kept, null, 2)}\n`);
+		return handed.size;
+	});
 }
 
 // takeNotices() hands a session its unread notices once. It leaves a queued
@@ -1063,11 +1439,15 @@ function wakePath(dir, session) {
 
 // A wake-up stays marked until the turn it starts runs its hook, so a thread
 // never holds two. The marker is "sending" while `codex queue` runs, "queued"
-// once it reported success, and "unconfirmed" when it failed, timed out or was
+// once it reported success or a deep link opened the thread it could not
+// resume, "unresumed" when it queued the wake-up but could not resume the
+// thread, and "unconfirmed" when it failed, timed out or was
 // killed, since the wake-up may have reached the queue anyway. A "sending"
 // marker older than this belongs to a send that died (`codex queue` times out
 // sooner) and counts as unconfirmed.
 const WAKE_SEND_STALE_MINUTES = 5;
+const WAKE_UNRESUMED =
+	"已排过唤醒，但 codex queue 未能 resume 线程；它留在 Codex 队列里，等用户在 Codex Desktop 或 CLI 打开线程";
 
 const sendingNow = (marker, now) =>
 	marker.state === "sending" &&
@@ -1136,19 +1516,24 @@ export function queueWake(
 		const marker = readJson(path, null);
 		if (marker) {
 			if (sendingNow(marker, now)) return "另一条通知正在排唤醒";
+			// An unresumed wake-up reached the queue: it waits there until the
+			// thread is opened, and the patrol tells the user.
+			const unresumed = marker.state === "unresumed";
 			const waiting = queued(session);
 			if (waiting === true) {
-				if (marker.state !== "queued")
+				if (marker.state !== "queued" && !unresumed)
 					writeAtomic(
 						path,
 						`${JSON.stringify({ ...marker, state: "queued" })}\n`,
 					);
-				return "已排过唤醒，等它开始一个回合";
+				return unresumed ? WAKE_UNRESUMED : "已排过唤醒，等它开始一个回合";
 			}
 			if (waiting !== false)
 				return marker.state === "queued"
 					? "已排过唤醒，等它开始一个回合"
-					: "读不到 Codex 队列，无法确认上一次排唤醒的结果，不再排第二条";
+					: unresumed
+						? WAKE_UNRESUMED
+						: "读不到 Codex 队列，无法确认上一次排唤醒的结果，不再排第二条";
 			if (startedSince(session, marker.at))
 				return "唤醒已开始一个回合，等该回合的 hook";
 		}
@@ -1161,15 +1546,54 @@ export function queueWake(
 	});
 	if (pending) return { woke: false, reason: pending };
 	const outcome = send(session, noticeWake(token, unread));
+	const warning = outcome?.unresumed;
+	const opened = outcome?.opened === true;
 	withLock(dir, `notices-${session}`, () => {
 		const marker = readJson(path, null);
 		if (marker?.token !== token) return;
-		const state = outcome === true ? "queued" : "unconfirmed";
-		writeAtomic(path, `${JSON.stringify({ ...marker, state })}\n`);
+		const state =
+			outcome === true || opened
+				? "queued"
+				: warning
+					? "unresumed"
+					: "unconfirmed";
+		// A wake-up a deep link opened the thread for keeps when that was, so
+		// the patrol can tell one that still waits afterwards.
+		const link = opened ? { opened: now.toISOString() } : {};
+		writeAtomic(path, `${JSON.stringify({ ...marker, state, ...link })}\n`);
 	});
-	return outcome === true
-		? { woke: true }
-		: { woke: false, reason: String(outcome) };
+	if (outcome === true) return { woke: true };
+	if (opened) return { woke: true, opened: true };
+	if (warning) return { woke: false, unresumed: true, reason: warning };
+	return { woke: false, failed: true, reason: String(outcome) };
+}
+
+// waitingWakes() lists the wake-ups that may wait in Codex's queue without
+// their thread running: those `codex queue` queued without resuming the
+// thread ("unresumed"), and those whose thread a deep link opened (with when
+// that was). Each comes with when it was sent.
+export function waitingWakes({ dir = stateDir() } = {}) {
+	const folder = join(dir, "notice-wakes");
+	if (!existsSync(folder)) return [];
+	return readdirSync(folder)
+		.filter((name) => name.endsWith(".json"))
+		.map((name) => ({
+			session: name.slice(0, -".json".length),
+			marker: readJson(join(folder, name), null),
+		}))
+		.filter(
+			({ session, marker }) =>
+				SESSION_ID.test(session) &&
+				(marker?.state === "unresumed" ||
+					(marker?.state === "queued" && marker.opened)),
+		)
+		.map(({ session, marker }) => ({
+			session,
+			at: marker.at,
+			...(marker.state === "unresumed"
+				? { unresumed: true }
+				: { opened: marker.opened }),
+		}));
 }
 
 function rolloutStartedSince(id, since) {
@@ -1279,6 +1703,7 @@ export function notifyOwner(
 			state: "notify",
 			text: `[来自会话 ${from}，关于 #${number}] ${text}`,
 			expiresAt: utcNow(new Date(now.getTime() + hours * 3_600_000)),
+			issues: [number],
 		},
 		{ dir, now },
 	);
@@ -1296,6 +1721,84 @@ export function notifyOwner(
 			unread,
 		}),
 	};
+}
+
+// answerAsk() records the answer to a person's task from any session (the
+// caller, or `user`), resolves it, and tells the owner of each Issue that
+// waits on it, which writes the answer into the Issue's 「已定 / 不做」 section
+// (ADR-0064). A key that is not a person's task, does not exist or is
+// already resolved is refused.
+export function answerAsk(
+	key,
+	text,
+	{
+		from = process.env.CODEX_THREAD_ID || "user",
+		dir = stateDir(),
+		now = new Date(),
+		notify = notifyOwner,
+	} = {},
+) {
+	if (!/^human-[A-Za-z0-9._-]+$/.test(String(key ?? "")))
+		throw new Error(
+			`STATE_ANSWER_KEY_INVALID: ${key} 不是人工事项；只有 human-* 卡点可以答复`,
+		);
+	const answer = String(text ?? "").trim();
+	if (!answer) throw new Error("STATE_ANSWER_EMPTY: 写明答复原文");
+	assertRedacted(answer);
+	if (!SESSION_ID.test(String(from ?? "")))
+		throw new Error(`STATE_ANSWER_FROM_INVALID: ${from}`);
+	// A Codex session answers as itself, or records that the user answered
+	// (`--from user`); the notice comes from the session either way.
+	const self = process.env.CODEX_THREAD_ID;
+	if (self && from !== self && from !== "user")
+		throw new Error(`STATE_ANSWER_FROM_MISMATCH: 本会话是 ${self}`);
+	const sender = self || from;
+	const path = blockerPath(dir, key);
+	const record = withLock(dir, `blocker-${key}`, () => {
+		const current = readJson(path, null);
+		if (!current)
+			throw new Error(
+				`STATE_ANSWER_MISSING: 没有人工事项 ${key}；用 \`state.mjs blocker list\` 查看未解决的 human-*`,
+			);
+		if (current.status === "resolved")
+			throw new Error(
+				`STATE_ANSWER_RESOLVED: ${key} 已在 ${current.updatedAt ?? "之前"} 解决，不再记录答复`,
+			);
+		Object.assign(current, {
+			status: "resolved",
+			updatedAt: utcNow(now),
+			answer: { text: answer, from, at: utcNow(now) },
+			conclusion: `${from === "user" ? "用户" : `会话 ${from}`}答复：${answer}`,
+		});
+		writeAtomic(path, `${JSON.stringify(current, null, 2)}\n`);
+		return current;
+	});
+	const notified = [];
+	const errors = [];
+	// One notice topic per task, so answers to two tasks of the same Issue do
+	// not replace each other; a key too long for a topic is hashed.
+	const topic =
+		`answer-${key}`.length <= 40
+			? `answer-${key}`
+			: `answer-${createHash("sha256").update(key).digest("hex").slice(0, 16)}`;
+	for (const issue of record.waiting ?? []) {
+		const target = owner(issue, { dir })?.session;
+		// The owner answering its own task needs no notice.
+		if (!target || target === sender) continue;
+		try {
+			notify(
+				issue,
+				`人工事项 ${key} 已由${from === "user" ? "用户" : `会话 ${from} `}答复：${answer}。下一步：按 ADR-0064 当轮把答复写进 #${issue} 正文的「已定 / 不做」一节，再按答复继续推进。`,
+				{ from: sender, key: topic, dir, now },
+			);
+			notified.push({ issue, session: target });
+		} catch (error) {
+			errors.push(
+				`#${issue}: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`,
+			);
+		}
+	}
+	return { answered: key, from, notified, errors };
 }
 
 export function renderNotices(notices) {
@@ -1369,10 +1872,16 @@ const usage = `用法（状态目录默认 ~/.local/state/dev-agents/agent-infra
   state.mjs blocker open <key> --agent <name> --issue <n> --wait <pr:<n>|deployed:<目标>:<PR>|issue:<n>|blocker:<key>|event> [--conclusion <在等什么>] [--check-at <带时区的 ISO 时间>]
                                                             其余卡点必须声明一个等待条件；pr 只指本仓库的 PR，其他仓库的 PR 用 event；
                                                             event 要写 --conclusion，到复查时间（缺省 24 小时后）巡检叫回负责会话
-  state.mjs blocker open human-<n> --agent <name> --issue <n> --who user|<外部方> --action "<做什么>" --reason <irreversible|identity|scope|external> [--check-at <带时区的 ISO 时间>]
-                                                            登记人工事项；只有这四种原因可以等人，巡检会推送给用户，并在复查时间叫回负责会话
+  state.mjs blocker open human-<n> --agent <name> --issue <n> --who user|<外部方> --action "<一句请求，80 字以内>" --reason <irreversible|identity|scope|external>
+            --recommend "<推荐答案>" --if-not "<不做会怎样>" --workaround "<考虑过的绕过方式，为什么不能自己绕过>"
+            --reversible yes|no [--deadline <带时区的 ISO 时间>|none] [--check-at <带时区的 ISO 时间>]
+                                                            登记人工事项（ADR-0064）；只有这四种原因可以等人，巡检会推送给用户，并在复查时间叫回负责会话。
+                                                            可回退时答复期限缺省 24 小时；不可回退、身份动作和不可逆操作没有期限
   state.mjs blocker update <key> <located|waiting|resolved> [--conclusion <text>]
   state.mjs blocker list
+  state.mjs answer <human-key> <答复> [--from <本会话 ID>|user]
+                                                            在任意会话记下人工事项的答复（答复原文与来源，缺省取 CODEX_THREAD_ID，
+                                                            不在 Codex 会话里为 user），把它标为 resolved，并通知等它的 Issue 的负责会话
   state.mjs notify <issue> <text> [--from <本会话 ID>] [--key <话题>] [--ttl <小时>]
                                                             把消息交给该 Issue 的负责会话（代替会话间消息工具；默认取 CODEX_THREAD_ID）。
                                                             同一发送方关于同一 Issue（和话题）只保留最新一条，内容写当前完整状态；
@@ -1387,6 +1896,28 @@ function option(args, name) {
 	return value;
 }
 
+// claimUncached() reads the §5.3 claim of an Issue the cache does not know,
+// once, and caches the claimed session, so an Issue handed over only on
+// GitHub has an owner for `owner` and `notify`. The patrol reconciles the
+// entry every round after that.
+export async function claimUncached(
+	value,
+	{ dir = stateDir(), read = readClaim } = {},
+) {
+	const number = issueNumber(value);
+	if (owner(number, { dir })) return null;
+	const claim = await read(number, { dir });
+	if (!claim?.open || claim.complete !== true || !claim.claim) return null;
+	return own(number, claim.claim, { dir }).owner;
+}
+
+async function readClaim(number, { dir }) {
+	const { issueClaims, readIssues } = await import("./patrol.mjs");
+	const read = issueClaims(readIssues([number], { dir })).get(number);
+	if (read?.error) throw new Error(read.error);
+	return read;
+}
+
 const VALUE_OPTIONS = [
 	"--agent",
 	"--session",
@@ -1396,6 +1927,11 @@ const VALUE_OPTIONS = [
 	"--who",
 	"--action",
 	"--reason",
+	"--recommend",
+	"--if-not",
+	"--workaround",
+	"--reversible",
+	"--deadline",
 	"--from",
 	"--wait",
 	"--check-at",
@@ -1450,6 +1986,11 @@ export function main(argv = process.argv.slice(2), out = console.log) {
 		who: option(args, "--who"),
 		action: option(args, "--action"),
 		reason: option(args, "--reason"),
+		recommend: option(args, "--recommend"),
+		ifNot: option(args, "--if-not"),
+		workaround: option(args, "--workaround"),
+		reversible: option(args, "--reversible"),
+		deadline: option(args, "--deadline"),
 	};
 	const from = option(args, "--from");
 	const topic = option(args, "--key");
@@ -1504,6 +2045,14 @@ export function main(argv = process.argv.slice(2), out = console.log) {
 		);
 	} else if (command === "blocker" && params[0] === "list")
 		out(JSON.stringify(listBlockers(), null, 2));
+	else if (command === "answer")
+		out(
+			JSON.stringify(
+				answerAsk(params[0], params.slice(1).join(" "), {
+					...(from ? { from } : {}),
+				}),
+			),
+		);
 	else if (command === "notify")
 		out(
 			JSON.stringify(
@@ -1534,10 +2083,27 @@ if (
 	process.argv[1] &&
 	import.meta.url === pathToFileURL(process.argv[1]).href
 ) {
-	try {
-		process.exitCode = main();
-	} catch (error) {
-		console.error(error instanceof Error ? error.message : String(error));
-		process.exitCode = 1;
-	}
+	// `owner <n>` and `notify <n> …` first look up an Issue the cache lacks. The
+	// lookup runs after this module has loaded, since patrol.mjs imports it.
+	const [command, number] = process.argv.slice(2);
+	const lookup =
+		["owner", "notify"].includes(command) && /^#?\d+$/.test(number ?? "")
+			? claimUncached(number).catch((error) =>
+					console.error(
+						`STATE_CLAIM_READ_FAILED: #${number.replace(/^#/, "")} 的 §5.3 认领没有读到：${
+							String(error instanceof Error ? error.message : error).split(
+								"\n",
+							)[0]
+						}`,
+					),
+				)
+			: Promise.resolve();
+	lookup.then(() => {
+		try {
+			process.exitCode = main();
+		} catch (error) {
+			console.error(error instanceof Error ? error.message : String(error));
+			process.exitCode = 1;
+		}
+	});
 }

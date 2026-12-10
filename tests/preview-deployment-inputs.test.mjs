@@ -62,6 +62,7 @@ function inputs(t, slots = ["p1"]) {
 	const git = (...args) =>
 		execFileSync("git", ["-C", dir, ...args], { encoding: "utf8" }).trim();
 	git("init", "-q", "-b", "main");
+	git("config", "uploadpack.allowFilter", "true");
 	const file = (path) => join(dir, "agent-infra", path);
 	for (const path of [
 		"deploy.sh",
@@ -201,6 +202,22 @@ function publisher(t, slot, command) {
 		const source=${JSON.stringify(remote)}, local=${JSON.stringify("file://" + dir)};
 		const request=process.argv.slice(2);
 		require("node:fs").appendFileSync(${JSON.stringify(requests)},JSON.stringify(request)+"\\n");
+		// move.json commits {path} on the {at}-th {on} request, before it reaches the repository.
+		const fs=require("node:fs"),move=${JSON.stringify(join(dir, "move.json"))};
+		if(fs.existsSync(move)){
+			const m=JSON.parse(fs.readFileSync(move,"utf8")),counter=move+".count";
+			if(request[0]===m.on){
+				const n=(fs.existsSync(counter)?Number(fs.readFileSync(counter,"utf8")):0)+1;
+				fs.writeFileSync(counter,String(n));
+				if(n===m.at){
+					const target=${JSON.stringify(join(dir, "agent-infra"))}+"/"+m.path;
+					fs.mkdirSync(require("node:path").dirname(target),{recursive:true});
+					fs.appendFileSync(target,"moved\\n");
+					for(const args of [["add","-f","agent-infra"],["-c","user.name=Fixture","-c","user.email=f@example.invalid","commit","-qm","moved"]])
+						if(spawnSync(${JSON.stringify(git)},["-C",${JSON.stringify(dir)},...args],{stdio:"ignore"}).status!==0)process.exit(97);
+				}
+			}
+		}
 		const args=request.map(arg=>arg===source ? local : arg==="--remote="+source ? "--remote="+local : arg);
 		const r=spawnSync(${JSON.stringify(git)},args,{stdio:"inherit"});process.exit(r.status ?? 1);
 	`,
@@ -1500,6 +1517,103 @@ test("published fixture inputs require approved host registration and reject a f
 		source,
 	);
 	assert.ok(readFileSync(f.kubeRequests, "utf8").includes("p2-deploy-input"));
+	writeFileSync(f.file("values-prod.yaml"), "moved\n");
+	const moved = f.commit();
+	assert.equal(
+		publishInputs({
+			...f.env,
+			GITHUB_RUN_ATTEMPT: "3",
+			PREVIEW_SITE_PRECHECK: `42/3/${source}`,
+		}).commit,
+		moved,
+	);
+	writeFileSync(f.file("environments/p2/notes.txt"), "moved\n");
+	f.commit();
+	const published = readFileSync(f.secretFile);
+	assert.throws(
+		() =>
+			publishInputs({
+				...f.env,
+				GITHUB_RUN_ATTEMPT: "4",
+				PREVIEW_SITE_PRECHECK: `42/4/${source}`,
+			}),
+		/PREVIEW_PRIVATE_MAIN_MOVED/,
+	);
+	assert.deepEqual(readFileSync(f.secretFile), published);
+});
+
+const privateMainMove = (f, move) =>
+	writeFileSync(join(f.dir, "move.json"), JSON.stringify(move));
+const bindingOf = (f) =>
+	JSON.parse(
+		Buffer.from(
+			JSON.parse(readFileSync(f.secretFile)).data["binding.json"],
+			"base64",
+		),
+	);
+
+test("preview delivery keeps its first commit when private main moves outside the slot during publication", (t) => {
+	for (const [slot, on, at] of [
+		["p2", "archive", 2],
+		["p1", "clone", 1],
+	]) {
+		const f = publisher(t, slot, "deploy");
+		const sha = f.commit();
+		privateMainMove(f, { on, at, path: "values-prod.yaml" });
+		assert.equal(publishInputs(f.env).commit, sha, slot);
+		assert.equal(bindingOf(f).commit, sha, slot);
+		assert.notEqual(
+			execFileSync("git", ["-C", f.dir, "rev-parse", "HEAD"], {
+				encoding: "utf8",
+			}).trim(),
+			sha,
+		);
+		const requests = readFileSync(f.requests, "utf8")
+			.trim()
+			.split("\n")
+			.map(JSON.parse);
+		assert.ok(
+			requests.some(
+				(args) => args[2] === "fetch" && args.includes("--filter=blob:none"),
+			),
+			slot,
+		);
+	}
+});
+
+test("preview delivery refuses when private main changes the slot or shared inputs during publication", (t) => {
+	for (const move of [
+		{ on: "archive", at: 2, path: "values-p2.yaml" },
+		{ on: "archive", at: 2, path: "scripts/x.mjs" },
+		{ on: "ls-remote", at: 2, path: "environments/p2/notes.txt" },
+	]) {
+		const f = publisher(t, "p2", "deploy");
+		f.commit();
+		const saved = readFileSync(f.secretFile);
+		privateMainMove(f, move);
+		assert.throws(
+			() => publishInputs(f.env),
+			/PREVIEW_PRIVATE_MAIN_MOVED/,
+			move.path,
+		);
+		assert.deepEqual(readFileSync(f.secretFile), saved);
+	}
+});
+
+test("a moved private main is not evaluated without a blob filter", (t) => {
+	const f = publisher(t, "p2", "deploy");
+	execFileSync("git", [
+		"-C",
+		f.dir,
+		"config",
+		"--unset",
+		"uploadpack.allowFilter",
+	]);
+	f.commit();
+	const saved = readFileSync(f.secretFile);
+	privateMainMove(f, { on: "archive", at: 3, path: "values-prod.yaml" });
+	assert.throws(() => publishInputs(f.env), /PREVIEW_DEPLOY_INPUT_INVALID/);
+	assert.deepEqual(readFileSync(f.secretFile), saved);
 });
 
 test("only the selected Worker candidate Scope can reach the deploy archive", (t) => {
@@ -1712,7 +1826,6 @@ test("the approved Git Owner identity survives publication and Helm projection w
 	const rendered = await renderPreviewValues(
 		{ id: "p5", laneRoot: root, kubeconfig: "unused" },
 		release,
-		chart,
 		{ expectedUid: uid },
 	);
 	assert.deepEqual(

@@ -10,7 +10,7 @@
 
 ```bash
 gh workflow run deploy-production.yml --ref main -f command=diff
-gh workflow run deploy-production.yml --ref main -f command=deploy -f version=v1.2.3 -f helm_commit=<部署仓库 main 的 40 位提交>
+gh workflow run deploy-production.yml --ref main -f command=deploy -f version=v1.2.3 -f helm_commit=<部署仓库 main 历史中的 40 位提交>
 gh workflow run deploy-production.yml --ref main -f command=rollback -f revision=<Helm revision>
 ```
 
@@ -21,11 +21,13 @@ gh workflow run deploy-production.yml --ref main -f command=rollback -f revision
 | `verify` | Worker 已加载的容量元组与 profile | 无 |
 | `accept` | 业务验收冒烟 | 由已授权的主验收主体通过正式 Task API 创建并核对业务样本 |
 | `deploy` | 审批检查（迁入本仓库前为 `deploy.sh prod gate`）与 diff | 审批后写入、执行 `verify` 并回读已部署 revision |
-| `rollback` | 校验目标 revision | 批准后 `helm rollback`；部署负责人随后在部署仓库 revert 对应提交 |
+| `rollback` | 校验目标 revision | 批准后 `helm rollback`；仅当被回滚的版本确有部署仓库提交时，部署负责人随后在部署仓库 revert 该提交 |
 
 `version` 留空保留生产当前版本；正式 tag 必须已发布并同步到内部 Registry。
-较新的 failed/pending release 尝试须先由部署 owner 处置。`helm_commit` 为空时取运行时读到的部署仓库 `main`。哪些情况需要批准、批准后的复检和并发规则见
-Spec §10.3；需要批准时，Apply 等待 `production-approval` Environment 的审批。GitHub 只保留一个排队中的
+较新的 failed/pending release 尝试须先由部署 owner 处置。`helm_commit` 为空时取运行时读到的部署仓库 `main`。Apply 使用 Plan
+记录的部署仓库提交，之后 `main` 的改动按
+[Spec §10.3「部署输入」](../../docs/architecture/SPEC-ai-native-development-workflow.md#103-生产部署执行器)处理。
+哪些情况需要批准、批准后的复检和并发规则见 Spec §10.3；需要批准时，Apply 等待 `production-approval` Environment 的审批。GitHub 只保留一个排队中的
 运行，更新的运行会替换它。
 
 `deploy` 首次使用集群内的预检结果库时，先将当前 Helm revision 中四个模板的验证记录和 Worker 容量配置与部署输入逐项核对。
@@ -39,6 +41,43 @@ Spec §10.3；需要批准时，Apply 等待 `production-approval` Environment �
 需要签收业务 AC 时，单独运行 `gh workflow run deploy-production.yml --ref main -f command=accept`。
 它绑定当前已部署的版本与 Helm revision，复用该环境主验收主体仍有效的 OIDC 登录证据。
 回执显示已验证的实际主体数、通过的模板数及四模板业务结论。
+
+## 新版本的镜像绑定
+
+部署仓库已提交 `agent-infra/.secrets/prod/release-config/<App source SHA>/image-bindings.json` 时，执行器照常使用该文件。
+文件不存在时，`diff` 与 `deploy` 在渲染前于本次检出中生成，新 tag 不再需要为镜像绑定提交部署仓库 PR；
+发布 ID 仍经部署仓库提交。生成规则见
+[工作流 Spec §10.3](../../docs/architecture/SPEC-ai-native-development-workflow.md#103-生产部署执行器)「部署输入」。
+
+生成时，回执的 `imageBindings` 记录底稿 revision（`baseRevision`）及其 App source（`baseSourceSha`）、生成文件的 SHA-256 与
+API、Worker 行数，Summary 显示为 `Image bindings` 一行；使用部署仓库文件时不记录。Apply 在自己的检出中重新生成，
+内容与计划不同则以 `DEPLOY_RELEASE_MOVED` 停止。Apply 把该文件同步进密钥基准，`secretBaseline.updated` 列出其路径与摘要；
+`verify` 和下一次生成从基准读回该文件，专用 Secret 为可回滚的 revision 保留其基准。
+
+| 原因 | 处理 |
+| --- | --- |
+| `DEPLOY_IMAGE_BINDINGS_BASE_UNAVAILABLE` | 已部署 revision 没有采用含其绑定文件的密钥基准，或专用 Secret 已不含该基准；在部署仓库提交该 tag 的绑定文件 |
+| `DEPLOY_IMAGE_BINDINGS_BASE_INVALID` | 底稿不是可用的绑定文件，例如六个 `digests` 或任一行 `imageDigest` 不是 `sha256:<64 位十六进制>`；在部署仓库提交该 tag 的绑定文件 |
+| `DEPLOY_VERSION_UNPUBLISHED` | 发布回执缺少镜像；重新发布该 tag |
+| `DEPLOY_STEP_FAILED`，内部 Registry 核对列出 `missing <镜像>@<digest>` | 先将该 digest 同步到内部 Registry |
+
+## 新版本的保留模板发布
+
+`diff` 与 `deploy` 在渲染前于本次检出中补齐 `agent-infra/environments/prod/lane.json` 的 `images.retainedTemplateReleases`：
+已部署 revision 的模板发布及其沿用的保留发布追加在部署仓库所列条目之后，并写入对应的
+`agent-infra/releases/templates/<SHA>.json`。新 tag 不再需要为保留上一版本的模板发布提交部署仓库 PR；部署仓库已列出的
+发布和已提交的文件照常使用。补齐规则见
+[工作流 Spec §10.3](../../docs/architecture/SPEC-ai-native-development-workflow.md#103-生产部署执行器)「部署输入」。
+
+有追加时，回执的 `retainedTemplates` 记录来源 revision（`baseRevision`）、追加的 App source（`releases`）与
+`.secrets/prod/release-config/<App source SHA>/retained-template-releases.json` 的 SHA-256（`sha256`），Summary 显示为
+`Retained templates` 一行；没有追加时不记录。Apply 在自己的检出中重新补齐，记录与计划不同则以 `DEPLOY_RELEASE_MOVED`
+停止。Apply 把该记录同步进密钥基准，`secretBaseline.updated` 列出其路径与摘要，下一版本从已部署 revision 的基准读回。
+已核验的基准中没有该记录时不沿用任何发布；绑定仍需要的保留发布缺失时，部署前的标准模板 Registry 准入拒绝。
+
+| 原因 | 处理 |
+| --- | --- |
+| `DEPLOY_RETAINED_TEMPLATES_INVALID` | 已部署 revision 的模板发布格式不符；或其 `deploymentRelease` 不带密钥基准元数据，不能作为补齐的底稿；或其密钥基准不可读、基准中的记录格式不符；或部署仓库已提交本次 App source 的记录文件。第一种在部署仓库提交该发布的 `releases/templates/<SHA>.json` 并列入 `lane.json`；第二种先完成一次带基准的部署，例如 `rollback` 到带基准的 revision；第三种由部署负责人核查密钥基准；第四种删除部署仓库中的该记录文件 |
 
 ## 退场具名旧预检接收者
 
@@ -170,6 +209,8 @@ Summary 和 Artifact `deploy-plan-receipt-*`、`deploy-apply-receipt-*` 记录�
 Registry 主机）、digest 与状态；任一 digest 缺失时该步骤失败，不写集群。`deploy` 与 `status` 记录本 lane
 ImageCache 按状态的计数；部署不等待缓存 Ready。
 Apply 回执的 `secretBaseline.updated` 与 `removed` 记录相对 `.secrets/prod/` 的路径和 SHA-256。
+执行器生成镜像绑定时，回执另有 `imageBindings`，见[新版本的镜像绑定](#新版本的镜像绑定)；补齐保留模板发布时另有
+`retainedTemplates`，见[新版本的保留模板发布](#新版本的保留模板发布)。
 首次同步记录所有基准文件，后续仅列变化。写入响应丢失时，执行器一次读回核对本次更新。
 回读确认后保留变化摘要。若仍无法确认，回执标记 `writeOutcome: unknown`，路径与摘要表示尝试写入的变更。
 采用基准的 Helm revision 记录整套文件的 SHA-256。单独运行 `verify` 时，执行器从专用 Secret

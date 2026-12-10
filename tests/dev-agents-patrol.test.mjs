@@ -48,7 +48,9 @@ import {
 } from "../scripts/dev-agents/patrol.mjs";
 import {
 	addNotice,
+	codexOpen,
 	codexSessions,
+	desktopThread,
 	LEASE_HOURS,
 	listBlockers,
 	notifyOwner,
@@ -64,6 +66,7 @@ import {
 	utcNow,
 	withLeases,
 } from "../scripts/dev-agents/state.mjs";
+import { ASK_FIELDS } from "./dev-agents-patrol-harness.mjs";
 
 const now = new Date("2026-12-02T12:00:00Z");
 const hoursAgo = (hours) =>
@@ -295,7 +298,9 @@ test("the patrol reports each kind of finding and routes it to its owner", () =>
 		["pr-connector-453", "deploy-4519-cold-start"],
 	);
 	assert.equal(byKey["deploy-production"].state, "cancelled:88");
-	assert.equal(byKey["deploy-production"].human, true);
+	// No blocker names who hears about production (#5348).
+	assert.deepEqual(byKey["deploy-production"].sessions, []);
+	assert.equal(byKey["deploy-production"].human, false);
 	assert.equal(byKey.disk.human, true);
 	assert.deepEqual(byKey.disk.sessions, [ACTIVE]);
 	assert.match(byKey.disk.text, /剩余 31 GiB，低于 50 GiB/);
@@ -504,7 +509,12 @@ test("only Codex threads are woken, whatever a Kiro session's lease says", () =>
 		status: "open",
 		waiting: [105],
 		wait: { kind: "person" },
-		ask: { who: "user", action: "确认是否删除 PVC", reason: "irreversible" },
+		ask: {
+			who: "user",
+			action: "确认是否删除 PVC",
+			reason: "irreversible",
+			...ASK_FIELDS,
+		},
 		checkAt: utcNow(now),
 	};
 	assert.deepEqual(checkWakeups([due], options), []);
@@ -695,10 +705,11 @@ test("wake-ups skip sessions active since the resolution", () =>
 		]);
 	}));
 
-test("Issues are read in one request, keeping a partial answer, and claim comments only when their count changes", () =>
+test("Issues are read in one request, keeping a partial answer, and claim comments only when their count or update times change", () =>
 	withDir((dir) => {
 		const calls = [];
 		const claim = {
+			node_id: "IC_kwDOclaim1",
 			body: "<!-- agent-claim:start -->\nClaimed-By-Session: b\nHandoff-From: a\n<!-- agent-claim:end -->",
 			author_association: "MEMBER",
 			user: { type: "User", id: 7, login: "x" },
@@ -723,7 +734,15 @@ test("Issues are read in one request, keeping a partial answer, and claim commen
 					i5255: { __typename: "PullRequest", number: 5255, state: "MERGED" },
 					i9999999: null,
 				},
+				claims: [{ id: claim.node_id, updatedAt: claim.updated_at }],
 			},
+			errors: [
+				{
+					type: "NOT_FOUND",
+					path: ["repository", "i9999999"],
+					message: "Could not resolve to an issue or pull request",
+				},
+			],
 		});
 		const run = (args) => {
 			calls.push(args);
@@ -750,7 +769,7 @@ test("Issues are read in one request, keeping a partial answer, and claim commen
 			"--slurp",
 			"repos/AgoraIO-Extensions/agent-infra/issues/4666/comments?per_page=100",
 		]);
-		// 9999999 did not resolve, so it counts as not open.
+		// 9999999 GitHub said does not resolve, so it counts as not open.
 		assert.deepEqual(
 			[...read.keys()].sort(),
 			[4423, 4666, 5254, 5255, 9999999],
@@ -779,10 +798,15 @@ test("Issues are read in one request, keeping a partial answer, and claim commen
 				},
 			],
 		});
-		// The same comment count reuses the cached claim comments, except in a
-		// fresh read (a deleted comment and a new handoff keep the count).
+		// The same comment count and update times reuse the cached claim
+		// comments, which the next batch read checks by node ID; a fresh read
+		// does not (a deleted comment and a new handoff keep the count).
 		readIssues([4666], { run, dir });
 		assert.equal(calls.filter((args) => args[1] !== "graphql").length, 1);
+		assert.match(
+			calls.at(-1)[3],
+			/\}\} claims:nodes\(ids:\["IC_kwDOclaim1"\]\)\{\.\.\. on IssueComment\{id updatedAt\}\}\}$/,
+		);
 		readIssues([4666], { run, dir, fresh: true });
 		assert.equal(calls.filter((args) => args[1] !== "graphql").length, 2);
 		assert.deepEqual(
@@ -867,6 +891,102 @@ test("wake-ups are queued through codex on the Desktop control socket", () =>
 			`unix://${realpathSync(join(home, "app.sock"))}`,
 		]);
 		assert.equal(run("bad", "x"), "codex queue 退出码 1：no rollout");
+	}));
+
+// #5473: with the control socket a dangling symbolic link, `codex queue` runs
+// without `--remote`, queues the message, warns that it could not resume the
+// thread and exits 0. A Codex Desktop root thread is then opened once through
+// its deep link; any other thread is left unresumed.
+test("a wake-up codex queue queued without resuming the thread is told apart, and only a Desktop root thread is opened through its deep link", () =>
+	withDir((home) => {
+		const bin = join(home, "fake-codex");
+		const log = join(home, "args.txt");
+		writeFileSync(
+			bin,
+			`#!/bin/sh\nprintf '%s\\n' "$@" > '${log}'\necho "Warning: message was queued, but could not resume thread $3: start a local daemon or specify a server with --remote" >&2\necho "Queued message 6f1d2c3e for thread $3."\nexit 0\n`,
+		);
+		chmodSync(bin, 0o755);
+		const links = join(home, "links.txt");
+		// A fake `open` that records the link, and one that also fails.
+		const fakeOpen = (name, fail) => {
+			const path = join(home, name);
+			writeFileSync(
+				path,
+				`#!/bin/sh\nprintf '%s\\n' "$1" >> '${links}'\n${fail ? "echo 'no handler' >&2; exit 1" : "exit 0"}\n`,
+			);
+			chmodSync(path, 0o755);
+			return path;
+		};
+		const opener = fakeOpen("fake-open", false);
+		const failing = fakeOpen("fake-open-fails", true);
+		const control = join(home, "app-server-control");
+		mkdirSync(control);
+		symlinkSync(
+			join(home, "gone.sock"),
+			join(control, "app-server-control.sock"),
+		);
+		const warning =
+			"Warning: message was queued, but could not resume thread thread-1: start a local daemon or specify a server with --remote";
+		const opened = () =>
+			readFileSync(links, { encoding: "utf8", flag: "a+" })
+				.split("\n")
+				.filter(Boolean);
+		// A thread that is not a Codex Desktop root thread gets no deep link.
+		const cli = codexQueue({
+			home,
+			bin,
+			desktop: () => false,
+			open: codexOpen({ bin: opener }),
+		});
+		assert.deepEqual(cli("thread-1", "x"), { unresumed: warning });
+		assert.equal(readFileSync(log, "utf8").includes("--remote"), false);
+		assert.deepEqual(opened(), []);
+		const desktop = (open) =>
+			codexQueue({ home, bin, desktop: () => true, open });
+		assert.deepEqual(desktop(codexOpen({ bin: opener }))("thread-1", "x"), {
+			opened: true,
+		});
+		assert.deepEqual(opened(), ["codex://threads/thread-1"]);
+		assert.deepEqual(desktop(codexOpen({ bin: failing }))("thread-1", "x"), {
+			unresumed: `${warning}；深链接 codex://threads/thread-1 未能打开（${failing} 退出码 1：no handler）`,
+		});
+		assert.equal(opened().length, 2);
+
+		// The thread's client is the originator in its rollout's session_meta;
+		// a subagent thread Desktop spawned is not a root thread.
+		const rollout = (name, payload) => {
+			const path = join(home, `${name}.jsonl`);
+			writeFileSync(
+				path,
+				`${JSON.stringify({ type: "session_meta", payload: { id: name, base_instructions: { text: "x".repeat(200_000) }, ...payload } })}\n${JSON.stringify({ type: "event_msg", payload: { type: "task_started" } })}\n`,
+			);
+			return path;
+		};
+		assert.equal(
+			desktopThread(
+				rollout("desktop", { originator: "Codex Desktop", source: "vscode" }),
+			),
+			true,
+		);
+		assert.equal(
+			desktopThread(
+				rollout("subagent", {
+					originator: "Codex Desktop",
+					source: { subagent: { thread_spawn: { parent_thread_id: "p" } } },
+				}),
+			),
+			false,
+		);
+		assert.equal(
+			desktopThread(
+				rollout("tui", { originator: "codex-tui", source: "vscode" }),
+			),
+			false,
+		);
+		writeFileSync(join(home, "empty.jsonl"), "");
+		assert.equal(desktopThread(join(home, "empty.jsonl")), false);
+		assert.equal(desktopThread(join(home, "missing.jsonl")), false);
+		assert.equal(desktopThread(undefined), false);
 	}));
 
 test("prompt submit and stop hooks inject unread notices once", async () =>
@@ -1693,7 +1813,12 @@ test("only a person's task goes to the user, and an older one goes back to its o
 		updatedAt: hoursAgo(1),
 		waiting: [101],
 		wait: { kind: "person" },
-		ask: { who: "user", action: "确认 c7 三步批次", reason: "identity" },
+		ask: {
+			who: "user",
+			action: "确认 c7 三步批次",
+			reason: "identity",
+			...ASK_FIELDS,
+		},
 	};
 	const external = {
 		...user,
@@ -1703,6 +1828,7 @@ test("only a person's task goes to the user, and an older one goes back to its o
 			who: "Relay 网关运行方",
 			action: "查两段请求的上游耗时",
 			reason: "external",
+			...ASK_FIELDS,
 		},
 	};
 	const older = {
@@ -1727,11 +1853,20 @@ test("only a person's task goes to the user, and an older one goes back to its o
 		key: "human-4900",
 		waiting: [102],
 		wait: undefined,
-		ask: { who: "user", action: "确认旧批次可以删除", reason: "irreversible" },
+		ask: {
+			who: "user",
+			action: "确认旧批次可以删除",
+			reason: "irreversible",
+			...ASK_FIELDS,
+		},
 	};
-	const run = (at) =>
+	const run = (at, askDelivered = {}) =>
 		evaluate(
-			{ ...quiet, blockers: [user, external, older, custom, legacy] },
+			{
+				...quiet,
+				blockers: [user, external, older, custom, legacy],
+				askDelivered,
+			},
 			at,
 		);
 	const first = run(now);
@@ -1747,11 +1882,11 @@ test("only a person's task goes to the user, and an older one goes back to its o
 	);
 	assert.match(
 		human[0].text,
-		/^需要你：确认 c7 三步批次（#101；只有用户本人能做的身份动作）。$/,
+		/^需要你：确认 c7 三步批次（#101；只有用户本人能做的身份动作）。推荐：同意。不做会怎样：这一步一直停着。可回退：否；没有答复期限。key：human-4455。答复方式：在任意会话说出答复，由该会话执行 `node scripts\/dev-agents\/state\.mjs answer human-4455 "<答复>" --from user`。$/,
 	);
 	assert.match(
 		human[1].text,
-		/^需要外部方 Relay 网关运行方：查两段请求的上游耗时（#103；新登记）。$/,
+		/^需要外部方 Relay 网关运行方：查两段请求的上游耗时（#103；新登记）。推荐：同意。不做会怎样：这一步一直停着。可回退：否；没有答复期限。key：human-4564。答复方式：在任意会话说出答复，由该会话执行 `node scripts\/dev-agents\/state\.mjs answer human-4564 "<答复>" --from user`。$/,
 	);
 	// Both the older free-text record and the legacy ask without a wait go
 	// back to their owners; neither reaches the user.
@@ -1769,15 +1904,19 @@ test("only a person's task goes to the user, and an older one goes back to its o
 		false,
 	);
 	assert.ok(first.evaluated.includes("asks"));
-	// An external task is raised again after 72 hours without an update.
-	const later = run(new Date(now.getTime() + 72 * 3_600_000));
+	// An external task is raised again 72 hours after it first reached the
+	// user without an update; the user's own task without a deadline reminds
+	// the user a day after it was registered (#5320).
+	const later = run(new Date(now.getTime() + 72 * 3_600_000), {
+		"ask-human-4564": utcNow(now),
+	});
 	assert.equal(
 		later.findings.find((item) => item.key === "ask-human-4564").state,
 		"external:1",
 	);
 	assert.equal(
 		later.findings.find((item) => item.key === "ask-human-4455").state,
-		"user",
+		"user:remind",
 	);
 
 	const options = {
@@ -1797,7 +1936,7 @@ test("only a person's task goes to the user, and an older one goes back to its o
 	);
 	assert.match(
 		due[0].text,
-		/--who user\|<外部方> --action "<做什么>" --reason irreversible\|identity\|scope\|external/,
+		/没有按 ADR-0064 写给用户本人（没有写明谁、做什么、为什么只能由人做）.*--who user\|<外部方> --action "<一句请求，80 字以内>" --reason irreversible\|identity\|scope\|external --recommend "<推荐答案>" --if-not "<不做会怎样>"/,
 	);
 	assert.deepEqual(
 		unclassifiedWakeups(first.unclassified, {
@@ -2194,7 +2333,12 @@ test("a reply that waits for the user needs a registered task for the user", () 
 		openBlocker("human-4455", {
 			agent: "main",
 			issue: 4455,
-			ask: { who: "user", action: "确认 c7 三步批次", reason: "identity" },
+			ask: {
+				who: "user",
+				action: "确认 c7 三步批次",
+				reason: "identity",
+				...ASK_FIELDS,
+			},
 			dir,
 			now,
 		});
@@ -2212,6 +2356,7 @@ test("a reply that waits for the user needs a registered task for the user", () 
 				who: "共享 SSO 发布方",
 				action: "上线已审合的两条 OIDC 路由",
 				reason: "external",
+				...ASK_FIELDS,
 			},
 			dir,
 			now,
@@ -2225,6 +2370,7 @@ test("a reply that waits for the user needs a registered task for the user", () 
 				who: "ACK 原集群安装者",
 				action: "完成专用 A/B 验收接收端的安装",
 				reason: "external",
+				...ASK_FIELDS,
 			},
 			dir,
 			now,
@@ -2441,4 +2587,58 @@ test("the open PR list reads the head's required checks and review conclusion", 
 	);
 	assert.equal(pulls[0].headSha, head);
 	assert.equal(pulls[0].crossRepository, false);
+	// When the result came in (#5376): the required check runs' completion, or
+	// a finished status's creation; unknown while pending or without a time.
+	const finished = openPulls(() =>
+		JSON.stringify({
+			data: {
+				repository: {
+					...answer.data.repository,
+					pullRequests: {
+						nodes: [
+							node(7, {
+								commits: rollup([
+									{
+										...check("PR Gate", "SUCCESS"),
+										completedAt: "2026-12-08T10:20:00Z",
+									},
+									{
+										...check("Extra", "FAILURE"),
+										completedAt: "2026-12-08T11:00:00Z",
+									},
+								]),
+							}),
+							node(8, {
+								commits: rollup([
+									{
+										__typename: "StatusContext",
+										context: "PR Gate",
+										state: "FAILURE",
+										createdAt: "2026-12-08T10:30:00Z",
+									},
+								]),
+							}),
+							node(9, { commits: rollup([]) }),
+							node(10),
+						],
+					},
+				},
+			},
+		}),
+	).pulls;
+	assert.deepEqual(
+		finished.map((pull) => [
+			pull.number,
+			pull.requiredChecks,
+			pull.checkNames,
+			pull.checksFinishedAt,
+		]),
+		[
+			[7, "passed", ["PR Gate"], "2026-12-08T10:20:00.000Z"],
+			[8, "failed", ["PR Gate"], "2026-12-08T10:30:00.000Z"],
+			[9, "pending", [], null],
+			// A check run read without its completion time.
+			[10, "passed", ["PR Gate"], null],
+		],
+	);
 });
