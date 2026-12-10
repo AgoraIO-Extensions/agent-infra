@@ -410,7 +410,7 @@ function changeMatch(io: InstallationAdmission, live: ObjectRecord, desired: Obj
 	let written: ObjectRecord | undefined;
 	let cleanupError: unknown;
 	try {
-		writeFileSync(patchPath, JSON.stringify(patch), { mode: 0o600 });
+		try { writeFileSync(patchPath, JSON.stringify(patch), { mode: 0o600 }); } catch { throw controlledFailure({ phase: "patch", object: name, result: "patch-file-write-failed", exit: "unknown" }); }
 		written = apiObject<ObjectRecord>(io, `Policy match PATCH failed: ${name}`, [
 			"patch", "validatingadmissionpolicy", name, "--type=json",
 			`--patch-file=${patchPath}`, "-o", "json",
@@ -438,7 +438,7 @@ function retract(
 	if (trial.closed) {
 		checkPolicy(live, declaration);
 		verifyRevision(revision(live), trial.closed, trial.name);
-		io.save();
+		try { io.save(); } catch { throw controlledFailure({ phase: "journal", object: trial.name, result: "closed-receipt-save-failed-retry", exit: "unknown" }); }
 		return;
 	}
 	if (!trial.opened) throw controlledFailure({ phase: "patch", object: trial.name, result: "missing-temporary-receipt", exit: "unknown" });
@@ -456,7 +456,7 @@ function retract(
 		}
 		throw error;
 	}
-	io.save();
+	try { io.save(); } catch { throw controlledFailure({ phase: "journal", object: trial.name, result: "closed-receipt-save-failed-retry", exit: "unknown" }); }
 	waitForGeneration(io, declaration, trial.closed);
 }
 
@@ -531,7 +531,7 @@ export function verifyReceiverDenials(
 		liveBinding(io, binding, bindingReceipt);
 		const trial: Trial = { name, before: revision(live) };
 		io.journal.trials.push(trial);
-		io.save();
+		try { io.save(); } catch { throw controlledFailure({ phase: "journal", object: name, result: "trial-intent-save-failed", exit: "unknown" }); }
 		let failure: unknown;
 		try {
 			trial.opened = changeMatch(io, live, temporary, (receipt) => {
@@ -901,13 +901,13 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 			};
 		}
 		const plan = planBootstrapResume(stage, original.items, desired, snapshot, admission);
-		release?.();
+			try { release?.(); } catch { throw controlledFailure({ phase: "journal", object: journalPath ?? "journal", result: "lock-release-failed", exit: "unknown" }); }
 		release = undefined;
 		console.log(JSON.stringify(plan));
 	} catch (error) {
 		console.error(`Bootstrap resume stopped: ${safeError(error)}`);
 		process.exitCode = 1;
 	} finally {
-		release?.();
+		try { release?.(); } catch { /* preserve the primary controlled failure */ }
 	}
 }
