@@ -507,7 +507,9 @@ test("a journal save failure after PATCH still retracts the acknowledged tempora
 				snapshot,
 				io,
 			),
-		/journal save failed/u,
+		(error) =>
+			(error as Error & { failure?: { result?: string } }).failure?.result ===
+			"retraction-retraction-failed",
 	);
 	assert.equal(writes.length, 2);
 	assert.ok(io.journal.trials[0].opened && io.journal.trials[0].closed);
