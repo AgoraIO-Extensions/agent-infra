@@ -462,6 +462,14 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 const qualificationDiagnostics = process.argv.length === 5 && process.argv[3] === "--managed-port-forward" &&
 	process.argv[4] === "--qualification-diagnostics";
 const terminalStages = new Set(["accepted-failed", "actual-runtime-events", "model-facts-readback", "sdk-session-readback", "evidence-write"]);
+const podCheckStages = new Set(["ack-pod-image-source-check", "runtime-configuration-check", "runtime-receiver"]);
+
+function qualificationPhase() {
+	if (terminalStages.has(stage)) return "terminal-evidence";
+	if (stage === "actual-runtime-submit" || stage === "original-runtime-submit-unconfirmed") return "runtime-submit";
+	if (podCheckStages.has(stage)) return "pod-startup";
+	return "input-preparation";
+}
 
 async function preview() {
 	const managedForward = qualificationDiagnostics || process.argv.length === 4 && process.argv[3] === "--managed-port-forward";
@@ -473,7 +481,7 @@ preview().catch((error: any) => {
 	if (qualificationDiagnostics) {
 		// The parent reads only this dedicated pipe. Runner stdout and stderr are private.
 		try {
-			writeSync(4, qualificationFailure(terminalStages.has(stage) ? "terminal-evidence" : "runtime-submit", error) + "\n");
+			writeSync(4, qualificationFailure(qualificationPhase(), error) + "\n");
 		} catch {}
 	} else {
 		console.error(JSON.stringify({status:"failed",code:"TEMPLATE_REAL_MODEL_PREFLIGHT_FAILED",stage,lastHttpStatus,lastProtocolCode,errorName:error.name,causeCode:error.cause?.code,probeLine:error.stack?.split("\n")[2],issues:error.issues?.map((i:any)=>({code:i.code,path:i.path}))}));

@@ -165,11 +165,16 @@ const qualificationStages = new Set([
 const qualificationNativeCodes = new Set([
 	...nativeFailureCategories.values(), "ABORTED", "SYNTAX_ERROR", "TYPE_ERROR", "CHILD_EXIT", "UNKNOWN",
 ]);
-const qualificationCode = (code) => productionTemplatePreflightFailureCodes.has(code) || qualificationNativeCodes.has(code) ||
-	code === "ACK_4405_QUALIFICATION_READBACK";
+export const qualificationLifecycleFailureCodes = new Set([
+	"ACK_4405_QUALIFICATION_READBACK",
+	"ACK_4405_QUALIFICATION_WINDOW_EXPIRED",
+]);
+const qualificationCode = (code) => productionTemplatePreflightFailureCodes.has(code) ||
+	qualificationNativeCodes.has(code) || qualificationLifecycleFailureCodes.has(code);
 
 export function qualificationFailure(stage, error) {
-	const code = error instanceof Error && productionTemplatePreflightFailureCodes.has(error.message)
+	const code = error instanceof Error &&
+		(productionTemplatePreflightFailureCodes.has(error.message) || qualificationLifecycleFailureCodes.has(error.message))
 		? error.message
 		: nativeFailureCategory(error) ??
 			(error?.code === "ABORT_ERR" || error?.signal ? "ABORTED" : "UNKNOWN");

@@ -26,7 +26,7 @@ import {
 
 import { assertQualificationFresh, assertQualificationJob, qualificationAbsence, qualificationActor, qualificationGuardStamps, readQualificationScope, verifyQualificationWindow } from "./isolated-recovery-qualification.ts";
 
-import { formatQualificationFailure, qualificationFailure, readQualificationFailure } from "./template-preflight-failure-codes.mjs";
+import { formatQualificationFailure, qualificationFailure, qualificationLifecycleFailureCodes, readQualificationFailure } from "./template-preflight-failure-codes.mjs";
 
 const repository = "AgoraIO-Extensions/agent-infra";
 const namespace = "ack-community-m1-4405";
@@ -853,12 +853,14 @@ export async function runMaintenance(
 		// Child errors and malformed private input may contain credentials or resource bodies.
 		const safeDrainError = error instanceof Error && coreDrainCommands.has(env.ACK_4405_COMMAND ?? "") &&
 			/^ACK_4405_(?:DRAIN_|BASELINE_OBJECT_)[A-Z_]+$/u.test(error.message);
-		const safeQualificationError = error instanceof Error && env.ACK_4405_COMMAND === "qualify-codex-recovery" &&
-			/^ACK_4405_(?:QUALIFICATION_(?:SCOPE_INVALID|WINDOW_EXPIRED|RESOURCE_OCCUPIED|GUARD_UNVERIFIED|PERMISSION_UNVERIFIED)|CANDIDATE_(?:SLOT_(?:INVALID|CHANGED)|INTENT_INVALID))$/u.test(error.message);
+		if (recovery && error instanceof Error && qualificationLifecycleFailureCodes.has(error.message)) {
+			report.stderr(qualificationFailure(stage, error));
+			return 1;
+		}
+		const safeQualificationError = error instanceof Error && recovery &&
+			/^ACK_4405_(?:QUALIFICATION_(?:SCOPE_INVALID|RESOURCE_OCCUPIED|GUARD_UNVERIFIED|PERMISSION_UNVERIFIED)|CANDIDATE_(?:SLOT_(?:INVALID|CHANGED)|INTENT_INVALID))$/u.test(error.message);
 		const knownError = error instanceof MaintenanceError || error instanceof RecoveryCandidateError || safeDrainError || safeQualificationError;
-		report.stderr(knownError && recovery && error.message === "ACK_4405_QUALIFICATION_READBACK"
-			? formatQualificationFailure(stage, error.message)
-			: knownError ? error.message : recovery ? qualificationFailure(stage, error) : "ACK_4405_MAINTENANCE_FAILED");
+		report.stderr(knownError ? error.message : recovery ? qualificationFailure(stage, error) : "ACK_4405_MAINTENANCE_FAILED");
 		return 1;
 	}
 }

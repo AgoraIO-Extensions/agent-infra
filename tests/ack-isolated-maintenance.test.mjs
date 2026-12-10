@@ -618,6 +618,18 @@ function maintenanceFixture(
 				);
 			}
 			const nativeTemp = mkdtempSync(join(directory, "preflight-"));
+			const malformedRunnerJob =
+				recoveryWindow.mode === "malformed-runner-job" &&
+				`data:text/javascript,${encodeURIComponent(`
+					import fs from "node:fs/promises";
+					import { basename } from "node:path";
+					import { syncBuiltinESMExports } from "node:module";
+					const writeFile = fs.writeFile;
+					fs.writeFile = (path, data, options) => writeFile(
+						path, basename(path) === "runner-job.json" ? "{synthetic private payload" : data, options,
+					);
+					syncBuiltinESMExports();
+				`)}`;
 			try {
 				const result = runNative("native template preflight", file, args, {
 					...options,
@@ -627,6 +639,9 @@ function maintenanceFixture(
 						KUBECACHEDIR: join(directory, "kube-cache"),
 						PATH: process.env.PATH,
 						TMPDIR: nativeTemp,
+						...(malformedRunnerJob && {
+							NODE_OPTIONS: "--import=" + malformedRunnerJob,
+						}),
 					},
 					// Give the native 30s port-forward wait room for fixture setup and teardown.
 					// The 60s test deadline and qualification expiry are separate bounds.
@@ -1563,6 +1578,7 @@ describe("protected recovery qualification", () => {
 		"foreign-resource-forward-failed",
 		"forward-failed",
 		"malformed-runtime-events",
+		"malformed-runner-job",
 		"claim-changed",
 		"occupied",
 		"name-collision",
@@ -2053,6 +2069,13 @@ describe("protected recovery qualification", () => {
 				logs,
 			);
 		}
+		if (mode === "malformed-runner-job") {
+			assert.deepEqual(fixture.stdout, []);
+			assert.deepEqual(fixture.stderr, [
+				"ACK_4405_QUALIFICATION_FAILED stage=input-preparation code=SYNTAX_ERROR",
+			]);
+			assert.equal(facts.portForwardHandedOff, false);
+		}
 		if (mode === "malformed-runtime-events") {
 			assert.deepEqual(fixture.stdout, []);
 			assert.deepEqual(fixture.stderr, [
@@ -2314,6 +2337,11 @@ describe("protected recovery qualification", () => {
 				...Array(5).fill("create"),
 				...Array(5).fill("delete"),
 			],
+			"malformed-runner-job": [
+				"patch",
+				...Array(5).fill("create"),
+				...Array(5).fill("delete"),
+			],
 			"malformed-runtime-events": [
 				"patch",
 				...Array(5).fill("create"),
@@ -2366,8 +2394,13 @@ describe("protected recovery qualification", () => {
 			);
 			assert.equal(recoveryWindow.childStarted, undefined);
 		}
-		if (mode === "expired-claim" || mode === "expired-publication")
-			assert.match(logs, /ACK_4405_QUALIFICATION_WINDOW_EXPIRED/u);
+		if (mode === "expired-claim" || mode === "expired-publication") {
+			const phase =
+				mode === "expired-claim" ? "input-preparation" : "terminal-evidence";
+			assert.deepEqual(fixture.stderr, [
+				`ACK_4405_QUALIFICATION_FAILED stage=${phase} code=ACK_4405_QUALIFICATION_WINDOW_EXPIRED`,
+			]);
+		}
 		if (mode === "expired-claim")
 			assert.equal(recoveryWindow.childStarted, undefined);
 		if (beforeClaim.includes(mode)) return;
