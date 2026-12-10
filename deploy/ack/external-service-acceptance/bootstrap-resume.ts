@@ -789,7 +789,8 @@ function protectedJournal(path: string, source: string, allowNew: boolean) {
 	try {
 		try { writeFileSync(lock, `${process.pid}\n`); } catch { throw controlledFailure({ phase: "journal", object: path, result: "lock-write-failed", exit: "unknown" }); }
 		let journal: ProbeJournal;
-		const file = lstatSync(path, { throwIfNoEntry: false });
+		let file;
+		try { file = lstatSync(path, { throwIfNoEntry: false }); } catch { throw controlledFailure({ phase: "journal", object: path, result: "journal-stat-failed", exit: "unknown" }); }
 		if (file) {
 			if (!(file.isFile() && file.uid === parent.uid && (file.mode & 0o077) === 0)) throw controlledFailure({ phase: "journal", object: path, result: "journal-file-invalid", exit: "unknown" });
 				try { journal = decode(readFileSync(path, "utf8"), "Probe journal is unreadable"); } catch { throw controlledFailure({ phase: "journal", object: path, result: "journal-read-failed", exit: "unknown" }); }
@@ -801,14 +802,13 @@ function protectedJournal(path: string, source: string, allowNew: boolean) {
 			const temporary = `${path}.tmp-${process.pid}`;
 			let fd: number | undefined;
 			try {
-				fd = openSync(temporary, "wx", 0o600);
-				writeFileSync(fd, JSON.stringify(journal) + "\n");
-				fsyncSync(fd);
+				try { fd = openSync(temporary, "wx", 0o600); } catch { throw controlledFailure({ phase: "journal", object: path, result: "journal-temp-open-failed", exit: "unknown" }); }
+				try { writeFileSync(fd, JSON.stringify(journal) + "\n"); fsyncSync(fd); } catch { throw controlledFailure({ phase: "journal", object: path, result: "journal-temp-write-failed", exit: "unknown" }); }
 			} catch (error) {
 				try { unlinkSync(temporary); } catch { /* preserve original failure */ }
 				throw error;
 			} finally {
-				if (fd !== undefined) closeSync(fd);
+				if (fd !== undefined) { try { closeSync(fd); } catch { throw controlledFailure({ phase: "journal", object: path, result: "journal-temp-close-failed", exit: "unknown" }); } }
 			}
 			try { renameSync(temporary, path); } catch { throw controlledFailure({ phase: "journal", object: path, result: "journal-rename-failed", exit: "unknown" }); }
 		};
@@ -855,8 +855,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 		);
 		if (!handoffPath) throw controlledFailure({ phase: "journal", object: "handoff", result: "missing-path", exit: "unknown" });
 		if (!isAbsolute(handoffPath)) throw controlledFailure({ phase: "journal", object: "handoff", result: "path-not-absolute", exit: "unknown" });
-		const handoffStat = lstatSync(handoffPath);
-		const snapshotStat = lstatSync(snapshotPath);
+		let handoffStat;
+		let snapshotStat;
+		try { handoffStat = lstatSync(handoffPath); snapshotStat = lstatSync(snapshotPath); } catch { throw controlledFailure({ phase: "journal", object: "handoff", result: "path-stat-failed", exit: "unknown" }); }
 		if (!(handoffStat.dev !== snapshotStat.dev || handoffStat.ino !== snapshotStat.ino)) throw controlledFailure({ phase: "journal", object: "handoff", result: "same-as-snapshot", exit: "unknown" });
 		if (!(handoffStat.isFile() && handoffStat.uid === process.getuid?.() && (handoffStat.mode & 0o077) === 0)) throw controlledFailure({ phase: "journal", object: "handoff", result: "file-not-private", exit: "unknown" });
 		let handoffText: string;
@@ -875,7 +876,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 		if (stage === "probe-and-plan-rbac" || stage === "retract-probe" || stage === "finish") {
 			const kubeconfig = process.env.ACK_4438_INSTALLER_KUBECONFIG;
 			if (!(kubeconfig && originalCallerPath && journalPath)) throw controlledFailure({ phase: "journal", object: "installer", result: "missing-context", exit: "unknown" });
-			const callerSha256 = readFileSync(originalCallerPath, "utf8").trim();
+			let callerSha256: string;
+			try { callerSha256 = readFileSync(originalCallerPath, "utf8").trim(); } catch { throw controlledFailure({ phase: "journal", object: "installer", result: "caller-receipt-read-failed", exit: "unknown" }); }
 			if (!/^[a-f0-9]{64}$/u.test(callerSha256)) throw controlledFailure({ phase: "api", object: "installer", result: "invalid-fingerprint", exit: "unknown" });
 			const file = protectedJournal(
 				journalPath,
