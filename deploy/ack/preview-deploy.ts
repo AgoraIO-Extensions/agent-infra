@@ -130,6 +130,8 @@ export async function selectPreviewExecutor(inputs: Inputs, env: NodeJS.ProcessE
 	const app = source();
 	if (!app) return selected("dispatch");
 	if (app === sha) return selected("app-source");
+	// An App source that predates its own executor still has to be on protected main.
+	assert(io.onMain(app, env), "PREVIEW_SOURCE_NOT_ON_MAIN");
 	const parent = mkdtempSync(join(env.RUNNER_TEMP!, "preview-app-executor-"));
 	const root = join(parent, "workspace");
 	io.checkout(app, root);
@@ -139,7 +141,6 @@ export async function selectPreviewExecutor(inputs: Inputs, env: NodeJS.ProcessE
 		return selected("dispatch-transition");
 	}
 	assert(support === "supported", "PREVIEW_EXECUTOR_UNSUPPORTED");
-	assert(io.onMain(app, env), "PREVIEW_SOURCE_NOT_ON_MAIN");
 	const workspace = realpathSync(root);
 	return { status: await io.run(join(workspace, "deploy", "ack", "preview-deploy.ts"),
 		{ ...env, GITHUB_SHA: app, GITHUB_WORKSPACE: workspace, AGENT_INFRA_DISPATCH_SHA: dispatch }, workspace) };

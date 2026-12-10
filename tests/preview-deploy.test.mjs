@@ -620,14 +620,44 @@ test("#5442 namespace, destroy, empty accept, the running commit and older sourc
 			String(marker),
 		);
 		assert.equal(older.calls.checkout.length, 1);
-		assert.deepEqual(older.calls.onMain, []);
+		assert.deepEqual(older.calls.onMain, [appSource]);
 		assert.deepEqual(older.calls.run, []);
 		assert.deepEqual(appExecutorDirectories(dir), []);
 	}
 });
 
 test("#5442 a preview App source that is unknown, off main or unverified never runs its executor", async (t) => {
-	const { env } = fixture(t);
+	const { dir, env } = fixture(t);
+	// An off-main source is refused before checkout, with or without the marker.
+	for (const marker of [undefined, null]) {
+		const offMain = executorIo({ marker, onMain: false });
+		await assert.rejects(
+			selectPreviewExecutor(deployInputs(), env, offMain.io),
+			/PREVIEW_SOURCE_NOT_ON_MAIN/u,
+			String(marker),
+		);
+		assert.deepEqual(offMain.calls.onMain, [appSource]);
+		assert.deepEqual(offMain.calls.checkout, []);
+		assert.deepEqual(offMain.calls.run, []);
+	}
+	const offMainAccept = executorIo({
+		marker: null,
+		onMain: false,
+		status: { slot: "p2", state: "deployed", sourceSha: deployedSource },
+	});
+	await assert.rejects(
+		selectPreviewExecutor(
+			{ slot: "p2", command: "accept" },
+			env,
+			offMainAccept.io,
+		),
+		/PREVIEW_SOURCE_NOT_ON_MAIN/u,
+	);
+	assert.deepEqual(offMainAccept.calls.onMain, [deployedSource]);
+	assert.deepEqual(offMainAccept.calls.checkout, []);
+	assert.deepEqual(offMainAccept.calls.run, []);
+	assert.deepEqual(appExecutorDirectories(dir), []);
+
 	const unknown = executorIo({
 		marker: '{"schemaVersion": 1, "production": 1, "preview": 2}',
 	});
@@ -635,16 +665,8 @@ test("#5442 a preview App source that is unknown, off main or unverified never r
 		selectPreviewExecutor(deployInputs(), env, unknown.io),
 		/PREVIEW_EXECUTOR_UNSUPPORTED/u,
 	);
-	assert.deepEqual(unknown.calls.onMain, []);
+	assert.deepEqual(unknown.calls.onMain, [appSource]);
 	assert.deepEqual(unknown.calls.run, []);
-
-	const offMain = executorIo({ onMain: false });
-	await assert.rejects(
-		selectPreviewExecutor(deployInputs(), env, offMain.io),
-		/PREVIEW_SOURCE_NOT_ON_MAIN/u,
-	);
-	assert.deepEqual(offMain.calls.onMain, [appSource]);
-	assert.deepEqual(offMain.calls.run, []);
 
 	const mismatch = executorIo({
 		checkout() {
@@ -655,7 +677,7 @@ test("#5442 a preview App source that is unknown, off main or unverified never r
 		selectPreviewExecutor(deployInputs(), env, mismatch.io),
 		/SOURCE_COMMIT_MISMATCH/u,
 	);
-	assert.deepEqual(mismatch.calls.onMain, []);
+	assert.deepEqual(mismatch.calls.onMain, [appSource]);
 	assert.deepEqual(mismatch.calls.run, []);
 });
 

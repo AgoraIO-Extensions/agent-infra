@@ -8200,6 +8200,37 @@ test("#5442 the App source executor forwards a runner cancellation to the privat
 	assert.deepEqual(h.receipt().executor, appSourceExecutor);
 });
 
+test("#5442 an App source executor that writes no receipt still names it in the failure receipt", (t) => {
+	const h = harness({ appExecutor: true, acceptance: true, logStorage: true });
+	t.after(h.cleanup);
+	writeFileSync(
+		join(
+			h.root,
+			"app-executor-fixture",
+			"deploy",
+			"ack",
+			"production-deploy.ts",
+		),
+		"process.exit(3);\n",
+	);
+	for (const extra of [
+		{ DEPLOY_COMMAND: "deploy", DEPLOY_VERSION: "v1.2.3" },
+		{ DEPLOY_COMMAND: "diff", DEPLOY_VERSION: "v1.2.3" },
+		{ DEPLOY_COMMAND: "verify" },
+		{ DEPLOY_COMMAND: "accept" },
+	]) {
+		assert.equal(h.run("plan", extra), 1, extra.DEPLOY_COMMAND);
+		const receipt = h.receipt();
+		assert.match(
+			receipt.error,
+			/^DEPLOY_EXECUTOR_FAILED: /u,
+			extra.DEPLOY_COMMAND,
+		);
+		assert.deepEqual(receipt.executor, appSourceExecutor, extra.DEPLOY_COMMAND);
+		assert.deepEqual(h.executorCalls(), []);
+	}
+});
+
 test("#5442 status, rollback and retirement keep the dispatch executor", (t) => {
 	const h = harness({ appExecutor: true });
 	t.after(h.cleanup);
@@ -8266,6 +8297,24 @@ test("#5442 an App source off protected main or with a mismatched checkout never
 	);
 	assert.match(off.receipt().error, /DEPLOY_VERSION_INVALID/u);
 	refused(off);
+
+	// A source that predates the App source executor is checked against main too.
+	const older = harness({ logStorage: true, sourceAncestry: "diverged" });
+	t.after(older.cleanup);
+	for (const extra of [
+		{ DEPLOY_COMMAND: "deploy", DEPLOY_VERSION: "v1.2.3" },
+		{ DEPLOY_COMMAND: "verify" },
+		{ DEPLOY_COMMAND: "accept" },
+	]) {
+		assert.equal(older.run("plan", extra), 1, extra.DEPLOY_COMMAND);
+		assert.match(
+			older.receipt().error,
+			/^DEPLOY_VERSION_INVALID: (tag|App) source is not on main/u,
+			extra.DEPLOY_COMMAND,
+		);
+		assert.deepEqual(older.receipt().executor, dispatchExecutor);
+		refused(older);
+	}
 
 	const moved = harness({ appExecutor: true, logStorage: true });
 	t.after(moved.cleanup);

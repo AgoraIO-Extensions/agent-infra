@@ -1318,9 +1318,8 @@ function buildExecutorVerifierDependencies(context: Context): void {
 	capture(context, "pnpm", [...packages, "run", "build"], { env, cwd });
 }
 
-function recordExecutor(context: Context, relation: NonNullable<Receipt["executor"]>["relation"]): void {
+function recordExecutor(context: Context, relation: NonNullable<Receipt["executor"]>["relation"], sha = context.env.GITHUB_SHA ?? ""): void {
 	const dispatch = dispatchSha(context.env) ?? "";
-	const sha = context.env.GITHUB_SHA ?? "";
 	if (sha40.test(dispatch) && sha40.test(sha)) context.receipt.executor = { dispatchSha: dispatch, sha, relation };
 }
 
@@ -1336,6 +1335,9 @@ function selectAppExecutor(context: Context, sourceSha: string): boolean {
 		recordExecutor(context, "app-source");
 		return false;
 	}
+	// An App source that predates its own executor still has to be on protected main.
+	const comparison = JSON.parse(capture(context, "gh", ["api", `repos/AgoraIO-Extensions/agent-infra/compare/${sourceSha}...main`]));
+	if (!["ahead", "identical"].includes(comparison.status)) throw new DeployError("DEPLOY_VERSION_INVALID", "App source is not on main");
 	const support = appExecutorSupport(context.source, "production");
 	if (support === "absent") {
 		recordExecutor(context, "dispatch-transition");
@@ -1343,11 +1345,11 @@ function selectAppExecutor(context: Context, sourceSha: string): boolean {
 	}
 	if (support === "unsupported")
 		throw new DeployError("DEPLOY_EXECUTOR_SOURCE_UNSUPPORTED", "the App source declares an executor protocol this dispatch commit does not run");
-	const comparison = JSON.parse(capture(context, "gh", ["api", `repos/AgoraIO-Extensions/agent-infra/compare/${sourceSha}...main`]));
-	if (!["ahead", "identical"].includes(comparison.status)) throw new DeployError("DEPLOY_VERSION_INVALID", "App source is not on main");
 	const tree = capture(context, "git", ["--no-replace-objects", "-C", context.source, "rev-parse", "HEAD^{tree}"]).trim();
 	if (!sha40.test(tree)) throw new DeployError("DEPLOY_EXECUTOR_SOURCE_INVALID", "the App source executor tree is unavailable");
 	context.appExecutor = { sha: sourceSha, tree, root: context.source };
+	// A handoff that ends without the child's receipt still names the selected App source executor.
+	recordExecutor(context, "app-source", sourceSha);
 	return true;
 }
 
