@@ -66,7 +66,7 @@ type ResourcePolicy = { resources: ControlResources; sessionRuntimePlacement?: u
 export function assertTemplateCapacityResources(measured: MeasurementResources, policy: ResourcePolicy) {
 	assert(
 		workloadControlResourcesEqualV1(
-			(policy.sessionRuntimePlacement as { compute?: unknown } | undefined)?.compute === "acs"
+			policy.sessionRuntimePlacement?.compute === "acs"
 				? withoutAcsStorageDefaultV1(measured.observedResources, policy.resources)
 				: measured.observedResources,
 			policy.resources,
@@ -103,9 +103,7 @@ export function assertSdkCapacityContainers(
 		"CAPACITY_PI_LAYOUT_DRIFT",
 	);
 	assert(
-		sdkContainerResourcesMatch(
-			rows.map(({ resources }) => resources), policy.resources, policy.sessionRuntimePlacement, companionCpuLimitPercent,
-		),
+		sdkContainerResourcesMatch(rows.map(({ resources }) => resources), policy.resources, policy.sessionRuntimePlacement, companionCpuLimitPercent),
 		"CAPACITY_PI_LAYOUT_DRIFT",
 	);
 }

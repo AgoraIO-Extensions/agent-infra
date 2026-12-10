@@ -825,12 +825,15 @@ export function observeTemplatePreflightLayout(job, expected, observed, pvc, ser
 	}
 	if (expected.pod.metadata.uid) sameLayout(observed.metadata?.uid, expected.pod.metadata.uid, layoutDrift("POD_UID"));
 	const comparison = structuredClone(observed.spec);
-	const acs = (job.sessionRuntimePlacement)?.compute === "acs";
-	const acsContainers = acs && expected.pod.spec.initContainers === undefined && expected.pod.spec.containers.length === 2 && observed.spec.containers.length === 2
+	const acs = job.sessionRuntimePlacement?.compute === "acs";
+	const acsSdkPodLayout = acs && job.transport === "paseo-sdk-pod" &&
+		expected.pod.spec.initContainers === undefined && expected.pod.spec.containers.length === 2 &&
+		Array.isArray(observed.spec.containers) && observed.spec.containers.length === 2;
+	const acsContainers = acsSdkPodLayout
 		? withoutAcsPodStorageAllowanceV1(observed.spec.containers.map((container) => container?.resources), expected.pod.spec.containers.map((container) => container.resources))
 		: [];
-	const readResources = (container, expected, key, index) =>
-		acs && acsContainers.length === 2 && key === "containers"
+	const readResources = (container, expected, category, index) =>
+		acsSdkPodLayout && category === "containers"
 			? withoutAcsStorageDefaultV1(acsContainers[index] ?? container.resources, expected)
 			: container.resources;
 	// Only proven numeric aliases are normalized for comparison; receipts retain the raw readback.
@@ -865,6 +868,8 @@ export function observeTemplatePreflightLayout(job, expected, observed, pvc, ser
 		for (const [index, wanted] of value.entries())
 			for (const [field, item] of Object.entries(wanted)) assertProjection(comparison[key][index], { [field]: item }, containerDrift(field));
 	}
+	if (expected.pod.spec.initContainers === undefined)
+		assert(observed.spec.initContainers === undefined, layoutDrift("CONTAINERS"));
 	const placement = assertTemplatePreflightPlacement(job, observed, node);
 	assert(!observed.spec.hostPID && !observed.spec.hostIPC && !observed.spec.hostNetwork && !observed.spec.ephemeralContainers?.length, layoutDrift("POD_ISOLATION"));
 	assert(observed.spec.runtimeClassName === undefined, layoutDrift("RUNTIME_CLASS"));
@@ -888,6 +893,7 @@ export function observeTemplatePreflightLayout(job, expected, observed, pvc, ser
 		}
 		sameLayout(container.securityContext.privileged ?? false, false, layoutDrift("CONTAINER_SECURITY_CONTEXT"));
 		sameLayout(container.securityContext.procMount ?? "Default", "Default", layoutDrift("CONTAINER_SECURITY_CONTEXT"));
+<<<<<<< HEAD
 		assert(workloadControlResourcesEqualV1(readResources(container, wanted.resources, resourceCategory, resourceIndex), wanted.resources), layoutDrift("CONTAINER_RESOURCES"));
 		sameLayout(container.securityContext.capabilities.add?.length ?? 0, 0, layoutDrift("CONTAINER_SECURITY_CONTEXT"));
 		for (const [fieldKey, value] of Object.entries(container.securityContext)) {
