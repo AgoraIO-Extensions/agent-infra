@@ -219,8 +219,8 @@ export function parseInputs(env: Record<string, string | undefined>): Inputs {
 	const resume = /^([1-9]\d{0,14})\/([1-9]\d{0,5})$/u.exec(recovery);
 	if (recovery && (!resume || command !== "deploy" || helmCommit || version || revision))
 		throw new DeployError("DEPLOY_INPUT_INVALID", "resume requires deploy and the original run/attempt, with no target overrides");
-	if (version && (!/^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u.test(version) || !["diff", "deploy"].includes(command)))
-		throw new DeployError("DEPLOY_INPUT_INVALID", "version must be vX.Y.Z and is only for diff or deploy");
+	if (version && (!/^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u.test(version) || !["diff", "deploy", "verify"].includes(command)))
+		throw new DeployError("DEPLOY_INPUT_INVALID", "version must be vX.Y.Z and is only for diff, deploy or verify");
 	if (command === "rollback" && !/^[1-9]\d{0,8}$/u.test(revision))
 		throw new DeployError("DEPLOY_INPUT_INVALID", "rollback needs revision, a positive Helm revision number");
 	if (command !== "rollback" && revision !== "") throw new DeployError("DEPLOY_INPUT_INVALID", "revision is only for rollback");
@@ -1222,7 +1222,14 @@ function prepareRelease(context: Context, lane: ProductionLane): void {
 		// private receipts when every running standard image matches, never lane.json's version pin.
 		release = validateDeploymentRelease(JSON.parse(readFileSync(join(context.helm, "agent-infra", "environments", "prod", "release-migration.json"), "utf8")));
 	}
-	if (!context.inputs.version) {
+	// verify reads back the deployed revision; a version only names that deployed publication.
+	if (command === "verify" && context.inputs.version) {
+		const deployed = live.deploymentRelease && validateDeploymentRelease(live.deploymentRelease);
+		if (!deployed || !isDeepStrictEqual([deployed.source, deployed.manifests], [release.source, release.manifests]))
+			throw new DeployError("DEPLOY_VERSION_INVALID", "verify accepts only the deployed version");
+		release = { ...deployed, version: release.version };
+	}
+	if (!context.inputs.version || command === "verify") {
 		const roles: Record<string,string> = {web:"web",platformApi:"api",platformWorker:"worker",enterpriseDirectorySync:"directory"};
 		const matches = (ref: unknown, image: {repository:string;digest:string}) => typeof ref === "string" && ref.endsWith(`/${image.repository.split("/").at(-1)}@${image.digest}`);
 		for (const [key,role] of Object.entries(roles))

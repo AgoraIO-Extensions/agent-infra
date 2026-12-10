@@ -194,8 +194,16 @@ test("inputs accept only known commands, a full main commit and a rollback revis
 		parseInputs({ DEPLOY_COMMAND: "rollback", DEPLOY_REVISION: "111" }),
 		{ command: "rollback", revision: 111 },
 	);
+	assert.deepEqual(
+		parseInputs({ DEPLOY_COMMAND: "verify", DEPLOY_VERSION: "v1.2.3" }),
+		{ command: "verify", version: "v1.2.3" },
+	);
 	for (const env of [
 		{ DEPLOY_COMMAND: "cutover" },
+		...["status", "accept"].map((command) => ({
+			DEPLOY_COMMAND: command,
+			DEPLOY_VERSION: "v1.2.3",
+		})),
 		{ DEPLOY_COMMAND: "destroy" },
 		{ DEPLOY_COMMAND: "deploy", DEPLOY_HELM_COMMIT: "main" },
 		{ DEPLOY_COMMAND: "deploy", DEPLOY_HELM_COMMIT: "A".repeat(40) },
@@ -8043,6 +8051,7 @@ test("#5442 deploy, diff, verify and accept use the App source executor and reco
 	t.after(h.cleanup);
 	for (const extra of [
 		{ DEPLOY_COMMAND: "diff", DEPLOY_VERSION: "v1.2.3" },
+		{ DEPLOY_COMMAND: "verify", DEPLOY_VERSION: "v1.2.3" },
 		{ DEPLOY_COMMAND: "verify" },
 		{ DEPLOY_COMMAND: "accept" },
 	]) {
@@ -8081,6 +8090,25 @@ test("#5442 deploy, diff, verify and accept use the App source executor and reco
 		relation: "app-source",
 	});
 	assert.equal(existsSync(appExecutorDirectory(same)), false);
+});
+
+test("#5442 verify with a version accepts only the deployed publication", (t) => {
+	const h = harness({ appExecutor: true });
+	t.after(h.cleanup);
+	const file = join(h.root, "initial-values.json");
+	const values = JSON.parse(readFileSync(file, "utf8"));
+	values.deploymentRelease.source.releaseRun = 124;
+	writeFileSync(file, JSON.stringify(values));
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "verify", DEPLOY_VERSION: "v1.2.3" }),
+		1,
+	);
+	assert.match(
+		h.receipt().error,
+		/^DEPLOY_VERSION_INVALID: verify accepts only the deployed version/u,
+	);
+	assert.deepEqual(h.calls(), []);
+	assert.deepEqual(h.executorCalls(), []);
 });
 
 test("#5442 an App source executor Plan and Apply deploy the tag", (t) => {

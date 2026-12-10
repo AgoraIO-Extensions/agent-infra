@@ -24,7 +24,8 @@ gh workflow run deploy-production.yml --ref main -f command=rollback -f revision
 | `deploy` | 审批检查（迁入本仓库前为 `deploy.sh prod gate`）与 diff | 审批后写入、执行 `verify` 并回读已部署 revision |
 | `rollback` | 校验目标 revision | 批准后 `helm rollback`；仅当被回滚的版本确有部署仓库提交时，部署负责人随后在部署仓库 revert 该提交 |
 
-`version` 留空保留生产当前版本；正式 tag 必须已发布并同步到内部 Registry。
+`version` 留空保留生产当前版本；正式 tag 必须已发布并同步到内部 Registry。`verify` 带 `version` 时，
+该 tag 的发布须正是生产已部署的发布，否则以 `DEPLOY_VERSION_INVALID` 停止。
 较新的 failed/pending release 尝试须先由部署 owner 处置。`helm_commit` 为空时取运行时读到的部署仓库 `main`。Apply 使用 Plan
 记录的部署仓库提交，之后 `main` 的改动按
 [Spec §10.3「部署输入」](../../docs/architecture/SPEC-ai-native-development-workflow.md#103-生产部署执行器)处理。
