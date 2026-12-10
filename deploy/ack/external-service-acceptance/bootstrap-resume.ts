@@ -547,7 +547,8 @@ export function verifyReceiverDenials(
 				try {
 					retract(io, declaration, temporary, trial);
 				} catch (error) {
-					throw new Error(`${safeError(failure ?? error)}; retraction stopped: ${safeError(error)}`);
+					const detail = error instanceof Error && "failure" in error ? (error as Error & { failure: SafeFailure }).failure : { phase: "patch", object: name, result: "retraction-failed", exit: "unknown" as const };
+					throw controlledFailure({ phase: detail.phase, object: detail.object, result: `retraction-${detail.result}`, exit: detail.exit });
 				}
 			}
 		}
