@@ -72,13 +72,24 @@ node scripts/dev-agents/state.mjs blocker list
   2. 紧急修复：已有发布且镜像同步成功的版本（`queue-status` 的 `images.mirror` 为 `succeeded`）包含修复时直接部署；否则在包含修复的
      main 最新提交上打 `vX.Y.Z` 并推送 tag，等 Publish images 与 Mirror images 成功后再部署。
 
+  3. 部署链改动先上预览槽位：提交生产部署命令前，用 `queue-status --target production` 的 `deployed.sourceSha` 与该版本的提交执行
+     `git diff --name-only <已部署源提交>..<版本提交> -- deploy/ack deploy/release '.github/workflows/deploy-*.yml' '.github/workflows/*images*.yml'`。
+     有输出时，先在一个空闲的 p2–p5 槽位用该版本的提交部署一次：
+     `gh workflow run deploy-preview.yml -f slot=<槽位> -f command=deploy -f branch=main -f source_sha=<版本提交>`。
+     空闲指 `queue-status --target <槽位>` 为 `idle`、没有未解决的 `deploy-<槽位>` 卡点，也没有 Issue 在等该槽位验收；不用 p1。
+     槽位因被其他分支占用或未就绪而拒绝时换下一个。提交后记录运行编号并交回主会话，下次派单按其结果续做：
+     - 成功：部署生产。
+     - 失败：按第 3 步排查该槽位，不部署生产。
+     - p2–p5 都不空闲或都未就绪：在回执中写明各槽位的原因，直接部署生产。
+
   ```bash
   gh workflow run deploy-production.yml -f command=deploy -f version=<vX.Y.Z>
   ```
 
   `helm_commit` 留空，表示使用 Helm 部署仓库当前的 main。
 
-完成条件：部署运行已提交，运行编号记入每个在等 Issue 的本地状态，然后交回主会话。
+完成条件：部署运行已提交，运行编号记入每个在等 Issue 的本地状态，然后交回主会话。生产部署先上了预览槽位时，
+回执同时写明槽位、预览运行编号和生产运行编号；直接部署生产时写明原因。
 
 ## 5. 部署完成后
 
