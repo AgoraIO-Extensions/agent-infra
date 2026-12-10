@@ -259,6 +259,61 @@ test("rebuilds the original plan with all four original predecessors", () => {
 	);
 });
 
+// The original attempt ran the App source executor; only the App source holds its planner.
+function appExecutorFixture(change = () => {}) {
+	const value = fixture();
+	const ran = { dispatchSha: executor, sha: app, relation: "app-source" };
+	value.items.plan.executor = ran;
+	value.items.apply.executor = { ...ran };
+	change(value.items, ran);
+	const json = value.reader.json;
+	value.reader.json = (path) => {
+		if (!path.startsWith("contents/")) return json(path);
+		assert.equal(
+			path,
+			`contents/deploy/ack/template-publication-deploy.ts?ref=${app}`,
+		);
+		return { type: "file", sha: value.items.plannerSha };
+	};
+	return value;
+}
+
+test("#5442 an original attempt run from the App source executor reads its planner at the App source", () => {
+	const { reader, items } = appExecutorFixture();
+	const original = originalPublicationRun(reference, reader);
+	assert.equal(original.planner, items.plannerSha);
+	assert.equal(original.executor, executor);
+	for (const change of [
+		(items, ran) => {
+			items.apply.executor = {
+				...ran,
+				sha: executor,
+				relation: "dispatch-transition",
+			};
+		},
+		(items) => {
+			delete items.apply.executor;
+		},
+		(items, ran) => {
+			items.plan.executor = { ...ran, dispatchSha: helm };
+			items.apply.executor = { ...ran, dispatchSha: helm };
+		},
+		(items, ran) => {
+			items.plan.executor = { ...ran, sha: helm };
+			items.apply.executor = { ...ran, sha: helm };
+		},
+		(items, ran) => {
+			items.plan.executor = { ...ran, relation: "dispatch" };
+			items.apply.executor = { ...ran, relation: "dispatch" };
+		},
+	])
+		assert.throws(
+			() =>
+				originalPublicationRun(reference, appExecutorFixture(change).reader),
+			/original executor does not match its deployment attempt/u,
+		);
+});
+
 test("the actually applied digest must appear in both original Registry receipts", () => {
 	const digest = `sha256:${"a".repeat(64)}`;
 	const image = {
