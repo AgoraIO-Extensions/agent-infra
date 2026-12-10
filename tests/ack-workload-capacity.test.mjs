@@ -4,6 +4,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { assertSdkCapacityContainers } from "../deploy/ack/template-capacity-policy.ts";
 import {
 	assertWeightedWorkerImage,
 	assertWorkerMount,
@@ -1539,6 +1540,66 @@ test("Codex SDK ACS capacity binds both measured containers without double charg
 	);
 	measured.observedContainerResources[1].resources.limits.cpu = "501m";
 	assert.throws(verify, /CAPACITY_PI_LAYOUT_DRIFT/);
+});
+
+test("Codex SDK ACS capacity accepts only the provider Pod ephemeral-storage allowance", () => {
+	const resources = {
+		requests: { cpu: "100m", memory: "128Mi", "ephemeral-storage": "5Gi" },
+		limits: { cpu: "1", memory: "2Gi", "ephemeral-storage": "8Gi" },
+	};
+	const half = {
+		requests: {
+			cpu: "50m",
+			memory: "67108864",
+			"ephemeral-storage": "2684354560",
+		},
+		limits: {
+			cpu: "500m",
+			memory: "1073741824",
+			"ephemeral-storage": "4294967296",
+		},
+	};
+	// #5476 AC-1: ACS raises the first container to the rest of the 30Gi Pod allowance and drops its limit.
+	const allowance = (request = "29527900160") => ({
+		requests: { ...half.requests, "ephemeral-storage": request },
+		limits: { cpu: half.limits.cpu, memory: half.limits.memory },
+	});
+	const verify = (
+		runtime,
+		companion = half,
+		placement = { architecture: "amd64", compute: "acs" },
+	) =>
+		assertSdkCapacityContainers(
+			{
+				observedContainerResources: [
+					{ name: "runtime", resources: runtime },
+					{ name: "pi-paseo", resources: companion },
+				],
+			},
+			{
+				resources,
+				...(placement && { sessionRuntimePlacement: placement }),
+			},
+			"codex",
+		);
+	assert.doesNotThrow(() => verify(half));
+	assert.doesNotThrow(() => verify(allowance()));
+	for (const args of [
+		[allowance(), half, false],
+		[allowance(), half, { compute: "eci" }],
+		[allowance(), half, {}],
+		[allowance("29527900161")],
+		[{ ...allowance(), limits: half.limits }],
+		[
+			{
+				...allowance(),
+				limits: { ...half.limits, "ephemeral-storage": "30Gi" },
+			},
+		],
+		[half, allowance()],
+		[{ ...allowance(), requests: { ...allowance().requests, cpu: "51m" } }],
+	])
+		assert.throws(() => verify(...args), /CAPACITY_PI_LAYOUT_DRIFT/u);
 });
 
 test("one Codex digest retains separate ECI and ACS receipts when the deployment changes compute", async (t) => {

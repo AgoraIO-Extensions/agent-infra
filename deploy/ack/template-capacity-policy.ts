@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import {
-	piContainerResources, resourceQuantityEqualsV1, withoutAcsStorageDefaultV1,
+	piContainerResources, resourceQuantityEqualsV1, withoutAcsPodStorageAllowanceV1, withoutAcsStorageDefaultV1,
 	workloadControlResourcesEqualV1,
 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
 import { paseoTemplateBinding } from "./paseo-template.mjs";
@@ -66,11 +66,25 @@ type ResourcePolicy = { resources: ControlResources; sessionRuntimePlacement?: u
 export function assertTemplateCapacityResources(measured: MeasurementResources, policy: ResourcePolicy) {
 	assert(
 		workloadControlResourcesEqualV1(
-			policy.sessionRuntimePlacement ? withoutAcsStorageDefaultV1(measured.observedResources, policy.resources) : measured.observedResources,
+			policy.sessionRuntimePlacement?.compute === "acs" ? withoutAcsStorageDefaultV1(measured.observedResources, policy.resources) : measured.observedResources,
 			policy.resources,
 		),
 		"CAPACITY_MEASURED_RESOURCES_DRIFT",
 	);
+}
+
+/** The SDK Pod splits one Session allocation; ACS readbacks normalize only the proven provider storage rewrites. */
+export function sdkContainerResourcesMatch(
+	observed: readonly (ControlResources | undefined)[],
+	total: ControlResources,
+	sessionRuntimePlacement: unknown,
+	companionCpuLimitPercent?: 80,
+) {
+	const acs = (sessionRuntimePlacement as { compute?: unknown } | undefined)?.compute === "acs";
+	const expected = (["host", "pi"] as const).map((role) => piContainerResources(total, role, companionCpuLimitPercent));
+	const read = acs ? withoutAcsPodStorageAllowanceV1(observed, expected) : observed;
+	return read.length === expected.length && expected.every((resources, index) =>
+		workloadControlResourcesEqualV1(acs ? withoutAcsStorageDefaultV1(read[index], resources) : read[index], resources));
 }
 
 export function assertSdkCapacityContainers(
@@ -86,15 +100,10 @@ export function assertSdkCapacityContainers(
 		rows[0]?.name === "runtime" && rows[1]?.name === binding.companionName,
 		"CAPACITY_PI_LAYOUT_DRIFT",
 	);
-	for (const [index, role] of (["host", "pi"] as const).entries()) {
-		const expected = piContainerResources(policy.resources, role, companionCpuLimitPercent);
-		const observed = rows[index].resources;
-		assert(
-			workloadControlResourcesEqualV1(
-				policy.sessionRuntimePlacement ? withoutAcsStorageDefaultV1(observed, expected) : observed,
-				expected,
-			),
-			"CAPACITY_PI_LAYOUT_DRIFT",
-		);
-	}
+	assert(
+		sdkContainerResourcesMatch(
+		rows.map(({ resources }) => resources), policy.resources, policy.sessionRuntimePlacement, companionCpuLimitPercent,
+		),
+		"CAPACITY_PI_LAYOUT_DRIFT",
+	);
 }
