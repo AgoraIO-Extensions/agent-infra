@@ -537,7 +537,7 @@ export function verifyReceiverDenials(
 			trial.opened = changeMatch(io, live, temporary, (receipt) => {
 				trial.opened = receipt;
 			});
-			try { io.save(); } catch (error) { failure = error; throw error; }
+			try { io.save(); } catch (error) { failure = error; throw controlledFailure({ phase: "journal", object: name, result: "trial-receipt-save-failed", exit: "unknown" }); }
 			waitForGeneration(io, temporary, trial.opened);
 			return observeDenial(io, name, manifest);
 		} catch (error) {
