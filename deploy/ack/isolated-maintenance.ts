@@ -116,14 +116,26 @@ function command(file: string, args: string[], options: {
 	});
 }
 
-export function renderRecoveryPreparation(kube: (args: string[]) => string, values: string, run: typeof command = command) {
+export function renderRecoveryPreparation(kube: (args: string[]) => string, chart: string, values: string, run: typeof command = command) {
 	const kubeVersion = JSON.parse(kube(["version", "-o", "json"])).serverVersion?.gitVersion;
 	requireValue(typeof kubeVersion === "string" && /^v\d+\.\d+\.\d+(?:[-+][a-zA-Z0-9._+-]+)?$/u.test(kubeVersion),
 		"ADOPTION_SERVER_VERSION_INVALID");
 	return run("helm", [
-		"template", release, join(root, "deploy/ack/chart"), "--namespace", namespace,
+		"template", release, chart, "--namespace", namespace,
 		"--kube-version", kubeVersion, "--is-upgrade", "--no-hooks", "-f", "-",
 	], { input: values, timeout: 90_000 });
+}
+
+// Last protected-main snapshot whose adoption writer could omit preparation.
+const lastUnpreparedRecoverySource = "10ad22d9489ed1b0400303133c5af8b52f3503d9";
+
+function verifyUnpreparedRecoverySource(source: string, run: typeof command) {
+	requireValue(sourcePattern.test(source), "ADOPTION_PREPARATION_DRIFT");
+	const comparison = JSON.parse(run("gh", [
+		"api", `repos/${repository}/compare/${source}...${lastUnpreparedRecoverySource}?per_page=1`,
+	]));
+	requireValue(comparison.merge_base_commit?.sha === source && comparison.behind_by === 0 &&
+		["ahead", "identical"].includes(comparison.status), "ADOPTION_PREPARATION_DRIFT");
 }
 
 export async function verifyRecoveryAdoptionRun(proof: RecoveryPreparationProof | RecoveryPlanProof, env: NodeJS.ProcessEnv,
@@ -490,6 +502,7 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 						request, executorSource: env.GITHUB_SHA!, target: { ...inputs.target, sourceCommit: recoveryPublication.source }, directory,
 						approvedIntent: inputs.recoveryQualificationIntent, officialCandidateDigest,
 						verifyProof: proof => verifyRecoveryAdoptionRun(proof, env),
+						verifyUnpreparedSource: source => verifyUnpreparedRecoverySource(source, run),
 						observeSuccessor: () => ({ successorState: "present", installed: baseline }),
 						get: (...args) => args[0] === "secret" && args[1] === candidateReceiptName ? receipt : get(...args),
 						kubectl: coreDrainCatalogReader(secretBytes(secret, "core-drain-catalog-pod.json"), get, scope),
@@ -522,6 +535,7 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 				request, executorSource: env.GITHUB_SHA!, target: { ...inputs.target, sourceCommit: recoveryPublication.source }, directory,
 				approvedIntent: inputs.recoveryQualificationIntent, officialCandidateDigest,
 				verifyProof: proof => verifyRecoveryAdoptionRun(proof, env),
+				verifyUnpreparedSource: source => verifyUnpreparedRecoverySource(source, run),
 				observeSuccessor: () => {
 					const successorState = readHelmSuccessor(kube, 30);
 					return { successorState, installed: successorState === "present" ? readStoredRevision(get, 31) : undefined };
@@ -644,9 +658,9 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 					approvedIntent: inputs.recoveryQualificationIntent,
 					previous, get, readRelease,
 					kubectl: (args, input) => run("kubectl", ["--kubeconfig", kubeconfig, ...args], { input, timeout: 330_000 }),
-					helm: async (dryRun, values, expectedHash) => {
+					helm: async (dryRun, chart, values, expectedHash) => {
 						if (dryRun && selected === "plan-codex-recovery") {
-							const rendered = renderRecoveryPreparation(kube, values, run);
+							const rendered = renderRecoveryPreparation(kube, chart, values, run);
 							const renderedObjects = parseAllDocuments(rendered).map(document => document.toJSON()).filter(Boolean) as RecordValue[];
 							const configurationSecrets = Object.fromEntries(([
 								["api", "agent-infra-api"], ["worker", "agent-infra-worker"],
@@ -658,14 +672,14 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 							requireValue(new Set(Object.values(configurationSecrets)).size === 2, "ADOPTION_PREPARATION_DRIFT");
 							const { planOriginalRecoveryUpgrade } = await import("./isolated-recovery-helm-plan.ts");
 							return planOriginalRecoveryUpgrade({
-								directory, helm: "helm", chart: join(root, "deploy/ack/chart"), release, namespace, values,
+								directory, helm: "helm", chart, release, namespace, values,
 								history: previous.secret,
 								configurationSecrets,
 								target: { server: new URL(inClusterKubernetesServer), ca: readFileSync(ca), token: await kubernetesOidcToken(env.KUBERNETES_OIDC_AUDIENCE!) },
 							});
 						}
 						return JSON.parse(run("helm", [
-						"upgrade", release, join(root, "deploy/ack/chart"), "--namespace", namespace, "--kubeconfig", kubeconfig,
+						"upgrade", release, chart, "--namespace", namespace, "--kubeconfig", kubeconfig,
 						"--reset-values", "--no-hooks", "--history-max", "0", "-f", "-", "-o", "json",
 						...(dryRun ? ["--dry-run=server"] : [
 							"--wait", "--timeout", "10m", "--post-renderer", process.execPath,
@@ -674,7 +688,7 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 						]),
 						], { input: values, timeout: dryRun ? 90_000 : 630_000 }));
 					},
-					render: values => renderRecoveryPreparation(kube, values, run),
+					render: (chart, values) => renderRecoveryPreparation(kube, chart, values, run),
 					workflowRun: operation,
 					reportProof: proof => report.stdout(JSON.stringify(proof)),
 					verifyProof: proof => verifyRecoveryAdoptionRun(proof, env),
