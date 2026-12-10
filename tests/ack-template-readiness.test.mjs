@@ -118,7 +118,10 @@ test("the production preflight names aborts by stage and keeps a fixed abort rea
 		const controller = new AbortController();
 		const pending = delay(60_000, undefined, { signal: controller.signal });
 		controller.abort(reason);
-		return pending.then(() => assert.fail("the delay must abort"), (error) => error);
+		return pending.then(
+			() => assert.fail("the delay must abort"),
+			(error) => error,
+		);
 	};
 	// node:timers/promises rejects with Node's AbortError, not a DOMException.
 	const nodeAbort = await abortWith();
@@ -150,7 +153,10 @@ test("the production preflight names aborts by stage and keeps a fixed abort rea
 		"TEMPLATE_REAL_MODEL_TERMINAL_UNCONFIRMED",
 		"TEMPLATE_REAL_MODEL_TURN_OVER_WINDOW",
 	])
-		assert.equal(preflight.templatePreflightFailureCode(new Error(code), "terminal-wait"), code);
+		assert.equal(
+			preflight.templatePreflightFailureCode(new Error(code), "terminal-wait"),
+			code,
+		);
 });
 
 test("template model config binds the relay credential into the V4 option", async () => {
@@ -1394,13 +1400,37 @@ try {
 `,
 		);
 		for (const [outcome, code, terminal] of [
-			["protected-late-unknown", "TEMPLATE_REAL_MODEL_DEPENDENCY_UNAVAILABLE", { submitStatus: "unknown", modelFailureCode: "dependency_unavailable" }],
-			["protected-journal-unknown", "TEMPLATE_REAL_MODEL_DEPENDENCY_UNAVAILABLE", { submitStatus: "unknown", modelFailureCode: "dependency_unavailable", journalRead: true }],
-			["protected-late-completed", "TEMPLATE_REAL_MODEL_TURN_OVER_WINDOW", { submitStatus: "completed", modelFailureCode: undefined }],
-			["protected-unconfirmed", "TEMPLATE_REAL_MODEL_TERMINAL_UNCONFIRMED", undefined],
+			[
+				"protected-late-unknown",
+				"TEMPLATE_REAL_MODEL_DEPENDENCY_UNAVAILABLE",
+				{ submitStatus: "unknown", modelFailureCode: "dependency_unavailable" },
+			],
+			[
+				"protected-journal-unknown",
+				"TEMPLATE_REAL_MODEL_DEPENDENCY_UNAVAILABLE",
+				{
+					submitStatus: "unknown",
+					modelFailureCode: "dependency_unavailable",
+					journalRead: true,
+				},
+			],
+			[
+				"protected-late-completed",
+				"TEMPLATE_REAL_MODEL_TURN_OVER_WINDOW",
+				{ submitStatus: "completed", modelFailureCode: undefined },
+			],
+			[
+				"protected-unconfirmed",
+				"TEMPLATE_REAL_MODEL_TERMINAL_UNCONFIRMED",
+				undefined,
+			],
 		]) {
 			const output = join(directory, outcome + "-output");
-			const { relayKeyFile: _relay, grantPrivateKeyFile: _grant, ...protectedJob } = job;
+			const {
+				relayKeyFile: _relay,
+				grantPrivateKeyFile: _grant,
+				...protectedJob
+			} = job;
 			const input = await save(
 				outcome + "-job.json",
 				JSON.stringify({
@@ -1410,22 +1440,31 @@ try {
 					outputDirectory: output,
 				}),
 			);
-			const result = spawnSync(process.execPath, ["--import", preload, driver, input], {
-				encoding: "utf8",
-				timeout: 15_000,
-				env: {
-					...process.env,
-					ACK_SDK_RUNNER_FIXTURE: fixtureFile,
-					ACK_SDK_FIXTURE_OUTCOME: outcome,
-					AGENT_INFRA_PRODUCTION_PHASE: "apply",
+			const result = spawnSync(
+				process.execPath,
+				["--import", preload, driver, input],
+				{
+					encoding: "utf8",
+					timeout: 15_000,
+					env: {
+						...process.env,
+						ACK_SDK_RUNNER_FIXTURE: fixtureFile,
+						ACK_SDK_FIXTURE_OUTCOME: outcome,
+						AGENT_INFRA_PRODUCTION_PHASE: "apply",
+					},
 				},
-			});
+			);
 			assert.equal(result.status, 1, result.stdout + result.stderr);
 			const reported = JSON.parse(result.stdout.trim().split("\n").at(-1));
 			assert.equal(reported.code, code, result.stdout + result.stderr);
-			assert.ok(reported.stages.includes("terminal-wait"), reported.stages.join(","));
+			assert.ok(
+				reported.stages.includes("terminal-wait"),
+				reported.stages.join(","),
+			);
 			if (!terminal) {
-				await assert.rejects(stat(join(output, "terminal-failure.json")), { code: "ENOENT" });
+				await assert.rejects(stat(join(output, "terminal-failure.json")), {
+					code: "ENOENT",
+				});
 				continue;
 			}
 			const raw = await readFile(join(output, "terminal-failure.json"), "utf8");
@@ -1436,7 +1475,10 @@ try {
 			assert.equal(recorded.submitStatus, terminal.submitStatus);
 			assert.equal(recorded.modelFailureCode, terminal.modelFailureCode);
 			if (terminal.journalRead) assert.equal(recorded.journalRead, true);
-			assert.doesNotMatch(raw + result.stdout + result.stderr, /PRIVATE-JOURNAL-SENTINEL|synthetic-relay-key|synthetic-service-token/);
+			assert.doesNotMatch(
+				raw + result.stdout + result.stderr,
+				/PRIVATE-JOURNAL-SENTINEL|synthetic-relay-key|synthetic-service-token/,
+			);
 		}
 	} finally {
 		await rm(directory, { recursive: true, force: true });
