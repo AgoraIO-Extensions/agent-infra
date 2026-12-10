@@ -84,6 +84,14 @@ export function fakeDesktop(world) {
 		objective: async (session) => world.objectives?.[session] ?? null,
 		cliPath: () => undefined,
 		freeBytes: () => world.freeBytes ?? 500 * GIB,
+		// `cleanup.mjs --apply` from the checkout, never the real one: it records
+		// the checkout in `world.cleaned`, frees `world.freed` bytes and returns
+		// `world.cleanup`, the applied items with `done`.
+		cleanup: (cwd) => {
+			world.cleaned = [...(world.cleaned ?? []), cwd];
+			world.freeBytes = (world.freeBytes ?? 500 * GIB) + (world.freed ?? 0);
+			return world.cleanup ?? [];
+		},
 		// With `resume: false`, codex queues the wake-up but cannot resume the
 		// thread, and says so as it does on stderr; a Codex Desktop root thread
 		// (listed in `desktop`) is then opened through its deep link, which
