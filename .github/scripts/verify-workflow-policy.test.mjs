@@ -799,6 +799,10 @@ test("production deploy runs only trusted main code with OIDC on the deploy runn
     ["approval without successful Plan condition", (w) => { w.jobs.approve.if = "needs.plan.outputs.approval_required == 'true'"; }],
     ["unapproved apply", (w) => { w.jobs.apply.if = "needs.plan.result == 'success'"; }],
     ["apply without approval result", (w) => { delete w.jobs.apply.steps.find(step => step.name === "Apply").env.APPROVAL_RESULT; }],
+    ["apply without the Plan executor binding", (w) => { delete w.jobs.apply.steps.find(step => step.name === "Apply").env.PLANNED_EXECUTOR_SHA; }],
+    ["executor binding from a dispatch input", (w) => { w.jobs.apply.steps.find(step => step.name === "Apply").env.PLANNED_EXECUTOR_SHA = "${{ inputs.version }}"; }],
+    ["plan without executor output", (w) => { delete w.jobs.plan.outputs.executor_sha; }],
+    ["apply bootstrap from the Plan executor", (w) => { w.jobs.apply.steps[0].env.EXECUTOR_SOURCE_SHA = "${{ needs.plan.outputs.executor_sha }}"; }],
     ["apply after cancel", (w) => { w.jobs.apply.if = w.jobs.apply.if.replace("!cancelled()", "always()"); }],
     ["extra job", (w) => { w.jobs.cutover = structuredClone(w.jobs.apply); }],
   ]) {
