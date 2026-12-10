@@ -134,13 +134,19 @@ test("the production preflight names aborts by stage and keeps a fixed abort rea
 		preflight.templatePreflightFailureCode(nodeAbort, "terminal-wait"),
 		"ACK_TEMPLATE_PREFLIGHT_TERMINAL_WAIT_ABORTED",
 	);
-	assert.equal(
-		preflight.templatePreflightFailureCode(
-			await abortWith(new Error("TEMPLATE_EXECUTION_RENEWAL_TIMEOUT")),
+	const renewalTimeout = new Error("TEMPLATE_EXECUTION_RENEWAL_TIMEOUT");
+	for (const [error, stage, code] of [
+		// The renewal rejects with its timeout reason, or a waiting delay rejects with it as the abort cause.
+		[renewalTimeout, "actual-runtime-events", "ACK_TEMPLATE_PREFLIGHT_ACTUAL_RUNTIME_EVENTS_RENEWAL_TIMEOUT"],
+		[await abortWith(renewalTimeout), "terminal-wait", "ACK_TEMPLATE_PREFLIGHT_TERMINAL_WAIT_RENEWAL_TIMEOUT"],
+		[renewalTimeout, "unlisted-stage", "TEMPLATE_EXECUTION_RENEWAL_TIMEOUT"],
+		[
+			await abortWith(new Error("TEMPLATE_REAL_MODEL_TERMINAL_UNCONFIRMED")),
 			"terminal-wait",
-		),
-		"TEMPLATE_EXECUTION_RENEWAL_TIMEOUT",
-	);
+			"TEMPLATE_REAL_MODEL_TERMINAL_UNCONFIRMED",
+		],
+	])
+		assert.equal(preflight.templatePreflightFailureCode(error, stage), code);
 	assert.equal(
 		preflight.templatePreflightFailureCode(
 			await abortWith(new Error("PREFLIGHT_SYNTHETIC_PRIVATE_MARKER")),
@@ -1043,11 +1049,16 @@ globalThis.fetch = async (url, options) => {
     }
     const protectedOutcome = process.env.ACK_SDK_FIXTURE_OUTCOME;
     if (protectedOutcome.startsWith('protected-')) {
-      const status = { 'protected-late-unknown': 'unknown', 'protected-journal-unknown': 'unknown', 'protected-late-completed': 'completed', 'protected-unconfirmed': 'running' }[protectedOutcome];
-      const facts = status === 'unknown' ? [{ ...fact, phase: 'unknown', failureCode: 'dependency_unavailable' }] : [fact];
+      const status = { 'protected-late-unknown': 'unknown', 'protected-journal-unknown': 'unknown', 'protected-accepted-unknown': 'unknown',
+        'protected-late-rejected': 'failed', 'protected-late-completed': 'completed', 'protected-unconfirmed': 'running' }[protectedOutcome];
+      // The accepted-unknown journal has an unknown model operation without any failure code.
+      const facts = protectedOutcome === 'protected-accepted-unknown' ? [{ ...fact, phase: 'unknown' }]
+        : protectedOutcome === 'protected-late-rejected' ? [{ ...fact, phase: 'failed', failureCode: 'request_rejected' }]
+        : status === 'unknown' ? [{ ...fact, phase: 'unknown', failureCode: 'dependency_unavailable' }] : [fact];
       fs.writeFileSync(path.join(root, ref, 'state.json'), JSON.stringify({ binding, nativeId: 'paseo:' + ref, messages: ['PRIVATE-JOURNAL-SENTINEL'],
         turns: [{ executionId: r.executionId, turnId: r.turnId, status, configVersion: job.runtimeConfigVersion, operationFacts: facts }] }));
-      return Response.json({ schemaVersion: 4, hostSessionRef: 'host-session', operationId: r.executionId, result: { outcome: 'accepted', status: 'running' } });
+      const accepted = protectedOutcome === 'protected-accepted-unknown' ? 'unknown' : 'running';
+      return Response.json({ schemaVersion: 4, hostSessionRef: 'host-session', operationId: r.executionId, result: { outcome: 'accepted', status: accepted } });
     }
     if (process.env.ACK_SDK_FIXTURE_OUTCOME === 'completed') elapsedDuringSubmit = 16000;
     return Response.json({ schemaVersion: 4, hostSessionRef: 'host-session', operationId: r.executionId, result: { outcome: 'accepted', status: 'completed' } });
@@ -1063,14 +1074,18 @@ globalThis.fetch = async (url, options) => {
     const protectedOutcome = process.env.ACK_SDK_FIXTURE_OUTCOME;
     if (protectedOutcome.startsWith('protected-')) {
       // The first read passes the success window (or the whole terminal wait); later reads replay the terminal.
-      if (++protectedReads === 1) {
+      if (protectedOutcome !== 'protected-accepted-unknown' && ++protectedReads === 1) {
         elapsedDuringSubmit += protectedOutcome === 'protected-unconfirmed' ? 800000 : 130000;
         return Response.json({ schemaVersion: 4, hostSessionRef: request.hostSessionRef, executionId: request.executionId, events: [] });
       }
       const model = { configVersion: job.runtimeConfigVersion, modelOptionId: job.modelOptionId, modelId: job.modelId, reasoningLevel: job.reasoningLevel };
       const unknown = { ...base, adapterEventKey: 'status-1', cursor: 'cursor-2', type: 'status', payload: { status: 'unknown' } };
       // An SDK event stream carries only the status; its model failure stays in the protected journal.
-      const events = protectedOutcome === 'protected-journal-unknown' ? [unknown]
+      const events = ['protected-journal-unknown', 'protected-accepted-unknown'].includes(protectedOutcome) ? [unknown]
+        : protectedOutcome === 'protected-late-rejected'
+        ? [{ ...base, schemaVersion: 2, adapterEventKey: 'operation-1', cursor: 'cursor-1', type: 'operation',
+            payload: { kind: 'model', phase: 'failed', operationRef: 'model-1', attemptRef: 'attempt-1', failureCode: 'request_rejected', durationMs: 37, model } },
+          { ...base, adapterEventKey: 'completed-1', cursor: 'cursor-2', type: 'completed', payload: { status: 'failed' } }]
         : protectedOutcome === 'protected-late-unknown'
         ? [{ ...base, schemaVersion: 2, adapterEventKey: 'operation-1', cursor: 'cursor-1', type: 'operation',
             payload: { kind: 'model', phase: 'unknown', operationRef: 'model-1', attemptRef: 'attempt-1', failureCode: 'dependency_unavailable', durationMs: 110000, model } },
@@ -1403,7 +1418,11 @@ try {
 			[
 				"protected-late-unknown",
 				"TEMPLATE_REAL_MODEL_DEPENDENCY_UNAVAILABLE",
-				{ submitStatus: "unknown", modelFailureCode: "dependency_unavailable" },
+				{
+					submitStatus: "unknown",
+					modelFailureCode: "dependency_unavailable",
+					modelUnknown: true,
+				},
 			],
 			[
 				"protected-journal-unknown",
@@ -1411,13 +1430,40 @@ try {
 				{
 					submitStatus: "unknown",
 					modelFailureCode: "dependency_unavailable",
+					modelUnknown: true,
 					journalRead: true,
 				},
 			],
 			[
 				"protected-late-completed",
 				"TEMPLATE_REAL_MODEL_TURN_OVER_WINDOW",
-				{ submitStatus: "completed", modelFailureCode: undefined },
+				{
+					submitStatus: "completed",
+					modelFailureCode: undefined,
+					modelUnknown: false,
+				},
+			],
+			// The submit response itself reports `unknown`; the journal's model operation has no failure code.
+			[
+				"protected-accepted-unknown",
+				"TEMPLATE_REAL_MODEL_DEPENDENCY_UNAVAILABLE",
+				{
+					submitStatus: "unknown",
+					modelFailureCode: undefined,
+					modelUnknown: true,
+					overWindow: false,
+					stage: "accepted-failed",
+				},
+			],
+			// An over-window failure with another model cause stays a plain rejection.
+			[
+				"protected-late-rejected",
+				"TEMPLATE_REAL_MODEL_PREFLIGHT_REJECTED",
+				{
+					submitStatus: "failed",
+					modelFailureCode: "request_rejected",
+					modelUnknown: false,
+				},
 			],
 			[
 				"protected-unconfirmed",
@@ -1458,7 +1504,7 @@ try {
 			const reported = JSON.parse(result.stdout.trim().split("\n").at(-1));
 			assert.equal(reported.code, code, result.stdout + result.stderr);
 			assert.ok(
-				reported.stages.includes("terminal-wait"),
+				reported.stages.includes(terminal?.stage ?? "terminal-wait"),
 				reported.stages.join(","),
 			);
 			if (!terminal) {
@@ -1471,7 +1517,8 @@ try {
 			const recorded = JSON.parse(raw);
 			assert.equal(recorded.executionId, "template-validation-" + outcome);
 			assert.equal(recorded.hostSessionRef, "host-session");
-			assert.equal(recorded.overWindow, true);
+			assert.equal(recorded.overWindow, terminal.overWindow ?? true);
+			assert.equal(recorded.modelUnknown, terminal.modelUnknown);
 			assert.equal(recorded.submitStatus, terminal.submitStatus);
 			assert.equal(recorded.modelFailureCode, terminal.modelFailureCode);
 			if (terminal.journalRead) assert.equal(recorded.journalRead, true);

@@ -359,9 +359,18 @@ function retryHistory({ priorAttempt, priorRetryAttempt }: RetryHistory): RetryH
 }
 
 /**
- * ADR-0066: an accepted attempt whose recorded terminal failure the original Runtime attributed to the model
- * dependency, or whose turn was still running when the success window closed and reported no other model failure.
+ * The ADR-0066 cause of a recorded terminal failure, or undefined when the model dependency is not the cause.
+ * The runner names its public code and the ledger grants the retry from this one rule.
  */
+export function modelDependencyCause(reported: {
+	modelFailureCode?: unknown; modelUnknown?: unknown; overWindow?: unknown; runtimeErrorCode?: unknown;
+}) {
+	if (reported.modelFailureCode === "dependency_unavailable" || reported.modelUnknown === true) return "dependency-unavailable" as const;
+	if (reported.overWindow === true && reported.modelFailureCode === undefined &&
+		(reported.runtimeErrorCode === undefined || reported.runtimeErrorCode === "RUNTIME_DEPENDENCY_UNAVAILABLE")) return "over-window" as const;
+}
+
+/** An accepted attempt whose persisted terminal failure has a model dependency cause (ADR-0066). */
 export function modelDependencyFailure(attempt: Attempt | undefined) {
 	const submission = attempt?.submission;
 	if (!submission?.accepted || submission.evidence || submission.terminal?.outcome !== "failed" || !submission.failure) return false;
@@ -373,9 +382,7 @@ export function modelDependencyFailure(attempt: Attempt | undefined) {
 	}
 	if (!reported || typeof reported !== "object" || reported.executionId !== submission.actual.operationId ||
 		reported.podUid !== submission.actual.podUid || reported.hostSessionRef !== submission.accepted.hostSessionRef) return false;
-	if (reported.modelFailureCode === "dependency_unavailable") return true;
-	return reported.overWindow === true && reported.modelFailureCode === undefined &&
-		(reported.runtimeErrorCode === undefined || reported.runtimeErrorCode === "RUNTIME_DEPENDENCY_UNAVAILABLE");
+	return modelDependencyCause(reported) !== undefined;
 }
 
 const dependencyRetries = ({ priorAttempt, priorRetryAttempt }: RetryHistory) =>

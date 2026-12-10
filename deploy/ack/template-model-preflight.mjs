@@ -1423,10 +1423,14 @@ export function templatePreflightFailureCode(error, productionStage) {
 	const message = error instanceof Error ? error.message : undefined;
 	if (productionStage === undefined)
 		return typeof message === "string" && /^[A-Z0-9_]+$/u.test(message) ? message : "ACK_TEMPLATE_PREFLIGHT_FAILED";
-	if (productionTemplatePreflightFailureCodes.has(message)) return message;
-	// An abort carrying a fixed reason, such as a renewal timeout, reports that reason.
-	const reason = error instanceof Error && error.name === "AbortError" ? error.cause : undefined;
-	if (reason instanceof Error && productionTemplatePreflightFailureCodes.has(reason.message)) return reason.message;
+	// An abort carrying a fixed reason reports that reason.
+	const reason = error instanceof Error && error.name === "AbortError" && error.cause instanceof Error ? error.cause.message : undefined;
+	const fixed = productionTemplatePreflightFailureCodes.has(message) ? message
+		: productionTemplatePreflightFailureCodes.has(reason) ? reason : undefined;
+	const stage = productionFailureStages.has(productionStage) ? productionStage.toUpperCase().replaceAll("-", "_") : undefined;
+	// A renewal timeout names the stage whose reads lost their authority.
+	if (fixed === "TEMPLATE_EXECUTION_RENEWAL_TIMEOUT" && stage) return `ACK_TEMPLATE_PREFLIGHT_${stage}_RENEWAL_TIMEOUT`;
+	if (fixed) return fixed;
 	if (productionFailureStages.has(productionStage)) {
 		const category = nativeFailureCategory(error);
 		if (category) return `ACK_TEMPLATE_PREFLIGHT_${productionStage.toUpperCase().replaceAll("-", "_")}_${category}`;

@@ -11,6 +11,7 @@ import { pathToFileURL } from "node:url";
 import { CODEX_SESSION_EXECUTOR_BINDING_ENV, parseCodexSessionExecutorBindingV1 } from "../../packages/agent-runtime/src/codex-session-executor-binding.ts";
 import * as contracts from "../../packages/contracts/src/runtime/index.ts";
 import {createWorkerRuntimeGrantSignerV4} from "../../apps/platform-worker/src/runtime-grant-signer-v4.ts";
+import { modelDependencyCause } from "./preflight-attempts.ts";
 import { templatePreflightExpectedReply } from "./production-template-measurement.ts";
 import { createTemplateExecutionRenewal } from "./template-execution-renewal.mts";
 import { assertTemplatePreflightPlacement, observedPreflightComputeInstance, observedTrialEciInstance, readTemplateServiceToken } from "./template-model-preflight.mjs";
@@ -29,10 +30,11 @@ export const templateTurnSuccessWindowMs = 120_000;
  * Runtime recording the failure.
  */
 export const templateTurnTerminalWaitMs = 660_000;
-/** A recorded terminal failure the original Runtime attributed to the model dependency, or one that outlasted the window. */
-function failRecorded(evidence: { modelFailureCode?: string }, overWindow: boolean): never {
-	if (evidence.modelFailureCode === "dependency_unavailable") throw new Error("TEMPLATE_REAL_MODEL_DEPENDENCY_UNAVAILABLE");
-	if (overWindow) throw new Error("TEMPLATE_REAL_MODEL_TURN_OVER_WINDOW");
+/** Names a recorded terminal failure by the same rule that grants its retry; other failures keep the generic rejection. */
+function failRecorded(recorded: Parameters<typeof modelDependencyCause>[0]): never {
+	const cause = modelDependencyCause(recorded);
+	if (cause === "dependency-unavailable") throw new Error("TEMPLATE_REAL_MODEL_DEPENDENCY_UNAVAILABLE");
+	if (cause === "over-window") throw new Error("TEMPLATE_REAL_MODEL_TURN_OVER_WINDOW");
 	fail();
 }
 class ReplayIntegrityError extends Error {}
@@ -289,7 +291,9 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 		const terminalDeadline = successDeadline + templateTurnTerminalWaitMs;
 		if (protection) {
 			clearTimeout(timeout);
-			timeout = setTimeout(() => controller.abort(), Math.max(0, terminalDeadline + 30_000 - Date.now()));
+			// A read still hanging at the deadline ends with the same fixed reason as the loop check.
+			timeout = setTimeout(() => controller.abort(new Error("TEMPLATE_REAL_MODEL_TERMINAL_UNCONFIRMED")),
+				Math.max(0, terminalDeadline - Date.now()));
 		}
 		let overWindow = false;
 		async function readEvents(afterCursor: string | null) {
@@ -320,6 +324,8 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 			let runtimeErrorCode: string | undefined, modelFailureCode: string | undefined;
 			let nativeStopReason: string | undefined, modelFactPhases: string[] | undefined;
 			let replayProtocolCode: string | undefined;
+			// A model operation whose result is unknown counts as a dependency failure even without a code (ADR-0066).
+			let modelUnknown = false;
 			// The submit response must not be attributed to a read that never reached HTTP.
 			lastHttpStatus = undefined;
 			lastProtocolCode = undefined;
@@ -339,6 +345,7 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 				if (event.type === "error") runtimeErrorCode ??= event.payload.code;
 				if (event.type === "operation" && event.payload.kind === "model" &&
 					(event.payload.phase === "failed" || event.payload.phase === "unknown")) modelFailureCode ??= event.payload.failureCode;
+				if (event.type === "operation" && event.payload.kind === "model" && event.payload.phase === "unknown") modelUnknown = true;
 			}
 			if (sdkBinding && !modelFailureCode) {
 				try {
@@ -362,24 +369,29 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 					// A missing or unbound journal must never contribute a cause.
 				}
 			}
+			if (modelFactPhases?.includes("unknown")) modelUnknown = true;
 			return { replayRead, replayHttpStatus: lastHttpStatus, replayProtocolCode,
-				journalRead, runtimeErrorCode, modelFailureCode, nativeStopReason, modelFactPhases };
+				journalRead, runtimeErrorCode, modelFailureCode, nativeStopReason, modelFactPhases, modelUnknown };
 		}
 		// A protected sender records every Runtime terminal status it observes; the measurement has not passed.
 		async function rejectTerminal(status: string) {
 			if (protection) {
 				const evidence = await terminalEvidence();
 				await writeTerminalFailure(status, { ...evidence, overWindow });
-				failRecorded(evidence, overWindow);
+				failRecorded({ ...evidence, overWindow });
 			}
 			fail();
 		}
 		if (accepted.result.status === "cancelled") await rejectTerminal("cancelled");
+		if (accepted.result.status === "unknown") {
+			setStage("accepted-failed");
+			await rejectTerminal("unknown");
+		}
 		if (accepted.result.status === "failed") {
 			setStage("accepted-failed");
 			const evidence = await terminalEvidence();
 			await writeTerminalFailure("failed", protection ? { ...evidence, overWindow } : evidence);
-			if (protection) failRecorded(evidence, overWindow);
+			if (protection) failRecorded({ ...evidence, overWindow });
 			fail();
 		}
 		if (!["running", "completed"].includes(accepted.result.status)) fail();
