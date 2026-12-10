@@ -893,7 +893,6 @@ export function observeTemplatePreflightLayout(job, expected, observed, pvc, ser
 		}
 		sameLayout(container.securityContext.privileged ?? false, false, layoutDrift("CONTAINER_SECURITY_CONTEXT"));
 		sameLayout(container.securityContext.procMount ?? "Default", "Default", layoutDrift("CONTAINER_SECURITY_CONTEXT"));
-<<<<<<< HEAD
 		assert(workloadControlResourcesEqualV1(readResources(container, wanted.resources, resourceCategory, resourceIndex), wanted.resources), layoutDrift("CONTAINER_RESOURCES"));
 		sameLayout(container.securityContext.capabilities.add?.length ?? 0, 0, layoutDrift("CONTAINER_SECURITY_CONTEXT"));
 		for (const [fieldKey, value] of Object.entries(container.securityContext)) {
