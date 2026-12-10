@@ -1094,6 +1094,16 @@ test("the maintenance entry reads the adopted catalog using only the supplied Re
 			manifestSha256: renderedHash(releaseObject.manifest),
 		}),
 	);
+	candidate.data["recovery-adoption-preparation.123.1.json"] = b64(
+		JSON.stringify({
+			schemaVersion: 1,
+			operation: "123/1",
+			validation: "0".repeat(64),
+			valuesSha256: "1".repeat(64),
+			validationRef: `template-${"e".repeat(64)}`,
+			configurationSecrets: { api: "old-api", worker: "old-worker" },
+		}),
+	);
 	const managedName = (name) => `secret/${name}`;
 	h.live.set(managedName(historyName), history);
 	h.live.set(managedName(candidate.metadata.name), candidate);
