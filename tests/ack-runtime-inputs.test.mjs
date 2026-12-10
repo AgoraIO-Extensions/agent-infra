@@ -25,6 +25,7 @@ import { bootstrapLogin } from "../deploy/ack/bootstrap-login.ts";
 import { configurationMount } from "../deploy/ack/configuration-source-preflight.ts";
 import {
 	assertMaintenanceSource,
+	recoveryHelmUpgrade,
 	renderRecoveryPreparation,
 	verifyRecoveryAdoptionRun,
 } from "../deploy/ack/isolated-maintenance.ts";
@@ -39,7 +40,6 @@ import {
 	recoveryAdoptionPreparationKey,
 	recoveryPublication,
 } from "../deploy/ack/isolated-recovery-candidate.ts";
-import { planOriginalRecoveryUpgrade } from "../deploy/ack/isolated-recovery-helm-plan.ts";
 import { publishRuntimeInputs } from "../deploy/ack/runtime-inputs.ts";
 import { prepareReserveInput } from "../deploy/ack/session-reserve-inputs.ts";
 import { templatePreflightValidationReceipt } from "../deploy/ack/template-validation.mjs";
@@ -5066,7 +5066,7 @@ test("4405 recovery adoption retains private capacity evidence after the produce
 
 async function namedHelmDryRun(
 	t,
-	{ previous, chart, release, namespace, directory, mounted },
+	{ previous, release, namespace, directory, mounted },
 ) {
 	const version = "v3.18.5";
 	let binary = "helm";
@@ -5286,29 +5286,10 @@ async function namedHelmDryRun(
 		}),
 		{ mode: 0o600 },
 	);
-	const run = async (values, upgradeChart = chart) => {
-		const proc = spawn(
-			binary,
-			[
-				"upgrade",
-				release,
-				upgradeChart,
-				"--namespace",
-				namespace,
-				"--kubeconfig",
-				kubeconfig,
-				"--reset-values",
-				"--no-hooks",
-				"--history-max",
-				"0",
-				"-f",
-				"-",
-				"-o",
-				"json",
-				"--dry-run=server",
-			],
-			{ env: { ...process.env, HELM_DRIVER: "secret" } },
-		);
+	const run = async (args, values) => {
+		const proc = spawn(binary, args, {
+			env: { ...process.env, HELM_DRIVER: "secret" },
+		});
 		let stdout = "";
 		let stderr = "";
 		proc.stdout.on("data", (chunk) => {
@@ -5321,12 +5302,13 @@ async function namedHelmDryRun(
 		proc.stdin.end(values);
 		const [status] = await once(proc, "close");
 		assert.equal(status, 0, stderr);
-		return JSON.parse(stdout);
+		return stdout;
 	};
 	return {
 		allowed,
 		binary,
 		history,
+		kubeconfig,
 		requests,
 		run,
 		secretPath,
@@ -6121,12 +6103,30 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 			laterIntent &&
 			(await namedHelmDryRun(t, {
 				previous,
-				chart,
 				release,
 				namespace,
 				directory,
 				mounted,
 			}));
+		const helmInvocation = async (render, planTarget) =>
+			recoveryHelmUpgrade({
+				directory: await mkdtemp(join(directory, "helm-plan-")),
+				kubeconfig: nativeHelm.kubeconfig,
+				history: nativeHelm.history,
+				helm: nativeHelm.binary,
+				render,
+				planTarget,
+				async run(file, args, { input }) {
+					assert.equal(file, nativeHelm.binary);
+					assert.equal(args[0], "upgrade");
+					if (args.includes("--dry-run=server"))
+						return nativeHelm.run(args, input);
+
+					// Exercise the production post-renderer without sending cluster writes.
+					assert.deepEqual(args.slice(-11, -8), ["--wait", "--timeout", "10m"]);
+					return nativeHelm.run([...args, "--dry-run=server"], input);
+				},
+			});
 		let preparationProof;
 		let formalPlanProof;
 		const verifyProofFromRun = (proof, { run = "96396", logProof } = {}) => {
@@ -6267,43 +6267,23 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 				slot.metadata.resourceVersion = `${slot.metadata.resourceVersion}x`;
 				order.push(key === recoveryAdoptionAttemptKey ? "claim" : "freeze");
 			},
-			async helm(dry, restoredChart, encoded) {
+			async helm(dry, restoredChart, encoded, expectedHash) {
 				const config = JSON.parse(encoded);
-				const rendered =
-					nativeHelm && dry && planning
-						? await planOriginalRecoveryUpgrade({
-								directory: await mkdtemp(join(directory, "helm-plan-")),
-								helm: nativeHelm.binary,
-								chart: restoredChart,
-								release,
-								namespace,
-								values: encoded,
-								history: nativeHelm.history,
-								configurationSecrets: Object.fromEntries(
-									["api", "worker"].map((component) => [
-										component,
-										configurationMount(
-											mounted(adoption.render(restoredChart, encoded)).find(
-												(item) =>
-													item.kind === "Deployment" &&
-													item.metadata.name === `agent-infra-${component}`,
-											).spec.template.spec,
-											component,
-										).name,
-									]),
-								),
-								target: nativeHelm.target,
-							})
-						: nativeHelm && dry
-							? await nativeHelm.run(encoded, restoredChart)
-							: {
-									name: release,
-									namespace,
-									version: 31,
-									info: { status: "deployed" },
-									config,
-									manifest: helm(config, true, restoredChart),
-								};
+				const rendered = nativeHelm
+					? await (
+							await helmInvocation(
+								adoption.render,
+								planning ? async () => nativeHelm.target : undefined,
+							)
+						)(dry, restoredChart, encoded, expectedHash)
+					: {
+							name: release,
+							namespace,
+							version: 31,
+							info: { status: "deployed" },
+							config,
+							manifest: helm(config, true, restoredChart),
+						};
 				const mountedAdoptions = mounted(rendered.manifest).filter(
 					(item) => item.kind === "Secret" && item.data?.[validationKey],
 				);
@@ -6325,7 +6305,7 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 				);
 				if (!dry) {
 					order.push("helm");
-					successor = { record: rendered };
+					successor = { record: { ...rendered, info: { status: "deployed" } } };
 					applyManifest(rendered.manifest, 31);
 					if (outcome === "after-helm-receipt-drift") driftCandidate();
 				}
@@ -6802,9 +6782,17 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 			);
 			for (const name of Object.values(preparation.configurationSecrets))
 				nativeHelm.allowed.add(name);
+			const directUpgrade = await helmInvocation(adoption.render);
 			await assert.rejects(
-				nativeHelm.run(JSON.stringify(withNewTimestamp)),
+				directUpgrade(true, chart, JSON.stringify(withNewTimestamp)),
 				/Secret GET forbidden/u,
+			);
+			await rejectPlan(
+				{
+					helm: (dry, _chart, values) =>
+						adoption.helm(dry, executorChart, values),
+				},
+				/Expected values to be strictly deep-equal/u,
 			);
 			await rejectPlan(
 				{
@@ -7218,6 +7206,19 @@ process.stdout.write(JSON.stringify(result));
 					executorSource: adoptionExecutorSource,
 				}),
 			).toString("base64");
+		}
+		if (nativeHelm) {
+			const directUpgrade = await helmInvocation(adoption.render);
+			await assert.rejects(
+				directUpgrade(
+					false,
+					executorChart,
+					frozenValues,
+					plannedRecord.manifestSha256,
+				),
+				/ACK_4405_PUBLICATION_MANIFEST_DRIFT/u,
+			);
+			assert.deepEqual(order, []);
 		}
 		const result = recoverOriginalCodex(
 			outcome === "wrong-plan-target"
