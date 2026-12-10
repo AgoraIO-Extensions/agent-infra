@@ -77,11 +77,15 @@ export async function persistProtectedTemplateFailure(measurement: ProtectedMeas
 	const reported = JSON.parse(bytes.toString("utf8"));
 	const original = await currentSubmission(measurement);
 	const status = reported.submitStatus;
+	// A Runtime `unknown` or a completion after the success window is still a measurement that did not pass.
+	const terminal = status === "failed" || status === "cancelled" || status === "unknown" ||
+		(status === "completed" && reported.overWindow === true);
 	assert(original.accepted && reported.executionId === measurement.validationId &&
 		reported.podUid === original.actual.podUid && reported.sourceCommit === input.sourceCommit &&
 		reported.imageDigest === input.imageDigest && reported.hostSessionRef === original.accepted.hostSessionRef &&
-		(status === "failed" || status === "cancelled"), "PREFLIGHT_ATTEMPT_ORIGIN_MOVED");
-	await measurement.store.recordFailureEvidence(measurement.tuple, original.ref, bytes.toString("base64"), status);
+		terminal, "PREFLIGHT_ATTEMPT_ORIGIN_MOVED");
+	await measurement.store.recordFailureEvidence(measurement.tuple, original.ref, bytes.toString("base64"),
+		status === "cancelled" ? "cancelled" : "failed");
 }
 
 export async function persistProtectedTemplatePreSendFailure(measurement: ProtectedMeasurement, name: string) {

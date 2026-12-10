@@ -1394,13 +1394,15 @@ const productionFailureStages = new Set([
 	"signer-load", "private-inputs-check", "turn-request-schema", "sign-and-verify",
 	"private-key-context-schema", "actual-runtime-submit", "original-runtime-submit-unconfirmed",
 	"runtime-receiver-probe", "runtime-submit", "accepted-failed", "actual-runtime-events",
-	"model-facts-readback", "sdk-session-readback", "evidence-write", "terminal-evidence", "cleanup",
+	"terminal-wait", "model-facts-readback", "sdk-session-readback", "evidence-write", "terminal-evidence", "cleanup",
 ]);
 const nativeFailureCategories = new Map([
 	["ENOENT", "NOT_FOUND"], ["EACCES", "PERMISSION_DENIED"], ["EPERM", "PERMISSION_DENIED"],
 	["EEXIST", "ALREADY_EXISTS"], ["ENOSPC", "NO_SPACE"], ["ETIMEDOUT", "TIMEOUT"],
 	["ECONNRESET", "CONNECTION_ERROR"], ["ECONNREFUSED", "CONNECTION_ERROR"],
 	["UND_ERR_SOCKET", "CONNECTION_ERROR"], ["UND_ERR_CONNECT_TIMEOUT", "TIMEOUT"],
+	// Node's own AbortError (for example from node:timers/promises) is not a DOMException.
+	["ABORT_ERR", "ABORTED"],
 ]);
 
 function nativeFailureCategory(error) {
@@ -1417,11 +1419,14 @@ function nativeFailureCategory(error) {
 	if (Number.isInteger(error.status) && error.status !== 0) return "CHILD_EXIT";
 }
 
-function templatePreflightFailureCode(error, productionStage) {
+export function templatePreflightFailureCode(error, productionStage) {
 	const message = error instanceof Error ? error.message : undefined;
 	if (productionStage === undefined)
 		return typeof message === "string" && /^[A-Z0-9_]+$/u.test(message) ? message : "ACK_TEMPLATE_PREFLIGHT_FAILED";
 	if (productionTemplatePreflightFailureCodes.has(message)) return message;
+	// An abort carrying a fixed reason, such as a renewal timeout, reports that reason.
+	const reason = error instanceof Error && error.name === "AbortError" ? error.cause : undefined;
+	if (reason instanceof Error && productionTemplatePreflightFailureCodes.has(reason.message)) return reason.message;
 	if (productionFailureStages.has(productionStage)) {
 		const category = nativeFailureCategory(error);
 		if (category) return `ACK_TEMPLATE_PREFLIGHT_${productionStage.toUpperCase().replaceAll("-", "_")}_${category}`;

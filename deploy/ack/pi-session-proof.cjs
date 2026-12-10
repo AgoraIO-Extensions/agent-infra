@@ -16,7 +16,9 @@ try {
 	const state = read(path.join(root, ref, "state.json"));
 	if (!match(state.binding) || state.binding.ref !== ref || state.nativeId !== "paseo:" + ref) throw new Error();
 	const turns = state.turns.filter(turn => turn.executionId === executionId);
-	if (turns.length !== 1 || turns[0].turnId !== turnId || turns[0].status !== (output === "failed-turn" ? "failed" : "completed") || turns[0].configVersion !== revision) throw new Error();
+	const terminalFailure = status => status === "failed" || status === "unknown" || status === "cancelled";
+	if (turns.length !== 1 || turns[0].turnId !== turnId || turns[0].configVersion !== revision ||
+		!(output === "failed-turn" ? terminalFailure(turns[0].status) : turns[0].status === "completed")) throw new Error();
 	if (output === "failed-turn") {
 		const turn = turns[0];
 		const allowed = new Set(JSON.parse(failureCodes));

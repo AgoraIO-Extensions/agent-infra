@@ -21,6 +21,20 @@ let stage = "configuration";
 let lastHttpStatus: number | undefined;
 let lastProtocolCode: string | undefined;
 const fail = () => { throw new Error("TEMPLATE_REAL_MODEL_PREFLIGHT_REJECTED"); };
+/** A turn passes only when it completes within this window. */
+export const templateTurnSuccessWindowMs = 120_000;
+/**
+ * After the window a protected sender keeps the original authority and reads until the Runtime reports a terminal
+ * status (ADR-0066). The approved model relay waits up to 600 s for a model response; one more minute covers the
+ * Runtime recording the failure.
+ */
+export const templateTurnTerminalWaitMs = 660_000;
+/** A recorded terminal failure the original Runtime attributed to the model dependency, or one that outlasted the window. */
+function failRecorded(evidence: { modelFailureCode?: string }, overWindow: boolean): never {
+	if (evidence.modelFailureCode === "dependency_unavailable") throw new Error("TEMPLATE_REAL_MODEL_DEPENDENCY_UNAVAILABLE");
+	if (overWindow) throw new Error("TEMPLATE_REAL_MODEL_TURN_OVER_WINDOW");
+	fail();
+}
 class ReplayIntegrityError extends Error {}
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 async function privateFile(path: string) {
@@ -217,7 +231,8 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 		keyDelivery: { relayKey },
 	});
 	const controller = new AbortController();
-	const timeout = setTimeout(() => controller.abort(), 120_000);
+	const successDeadline = Date.now() + templateTurnSuccessWindowMs;
+	let timeout = setTimeout(() => controller.abort(), templateTurnSuccessWindowMs);
  async function post(path: string, body: unknown, signal?: AbortSignal) {
 		if (await privateFile(jobPath) !== jobBytes) fail();
 		const response = await fetch(new URL(path, origin), {
@@ -270,6 +285,13 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 			await writeFile(checkpointPath, JSON.stringify({ ...original, accepted }) + "\n", { mode: 0o600, flag: "wx" });
 		}
 		if (accepted.operationId !== id || accepted.result.outcome !== "accepted") fail();
+		// Only this sender can read the accepted turn. Keep its authority until the Runtime reports a terminal status.
+		const terminalDeadline = successDeadline + templateTurnTerminalWaitMs;
+		if (protection) {
+			clearTimeout(timeout);
+			timeout = setTimeout(() => controller.abort(), Math.max(0, terminalDeadline + 30_000 - Date.now()));
+		}
+		let overWindow = false;
 		async function readEvents(afterCursor: string | null) {
 			const read = contracts.RuntimeEventReadRequestV4Schema.parse({
 				...frozen, schemaVersion: 4, requestId: randomUUID(),
@@ -286,19 +308,14 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 				throw new ReplayIntegrityError("TEMPLATE_RUNTIME_REPLAY_INVALID", { cause: error });
 			}
 		}
-		async function writeTerminalFailure(status: "failed" | "cancelled", evidence = {}) {
+		async function writeTerminalFailure(status: string, evidence = {}) {
 			await writeFile(join(c.outputDirectory, "terminal-failure.json"), JSON.stringify({
 				sourceCommit: c.sourceCommit, imageDigest: c.imageDigest, executionId: id, podUid: pod.metadata.uid,
 				hostSessionRef: accepted.hostSessionRef, submitStatus: status, ...evidence,
 			}) + "\n", { flag: "wx", mode: 0o600, flush: true });
 		}
-		async function rejectTerminal(status: string) {
-			if (protection && (status === "failed" || status === "cancelled")) await writeTerminalFailure(status);
-			fail();
-		}
-		if (accepted.result.status === "cancelled") await rejectTerminal("cancelled");
-		if (accepted.result.status === "failed") {
-			setStage("accepted-failed");
+		// Runtime-reported causes of a terminal turn. Only recognized codes leave the Pod.
+		async function terminalEvidence() {
 			let replayRead = false, journalRead = false;
 			let runtimeErrorCode: string | undefined, modelFailureCode: string | undefined;
 			let nativeStopReason: string | undefined, modelFactPhases: string[] | undefined;
@@ -345,10 +362,24 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 					// A missing or unbound journal must never contribute a cause.
 				}
 			}
-			await writeTerminalFailure("failed", {
-				replayRead, replayHttpStatus: lastHttpStatus, replayProtocolCode,
-				journalRead, runtimeErrorCode, modelFailureCode, nativeStopReason, modelFactPhases,
-			});
+			return { replayRead, replayHttpStatus: lastHttpStatus, replayProtocolCode,
+				journalRead, runtimeErrorCode, modelFailureCode, nativeStopReason, modelFactPhases };
+		}
+		// A protected sender records every Runtime terminal status it observes; the measurement has not passed.
+		async function rejectTerminal(status: string) {
+			if (protection) {
+				const evidence = await terminalEvidence();
+				await writeTerminalFailure(status, { ...evidence, overWindow });
+				failRecorded(evidence, overWindow);
+			}
+			fail();
+		}
+		if (accepted.result.status === "cancelled") await rejectTerminal("cancelled");
+		if (accepted.result.status === "failed") {
+			setStage("accepted-failed");
+			const evidence = await terminalEvidence();
+			await writeTerminalFailure("failed", protection ? { ...evidence, overWindow } : evidence);
+			if (protection) failRecorded(evidence, overWindow);
 			fail();
 		}
 		if (!["running", "completed"].includes(accepted.result.status)) fail();
@@ -366,6 +397,12 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 		});
 		setStage("actual-runtime-events");
 		while (!completed) {
+			if (protection && !overWindow && Date.now() >= successDeadline) {
+				// The measurement can no longer pass. Keep reading only to record the Runtime's own terminal status.
+				overWindow = true;
+				setStage("terminal-wait");
+			}
+			if (protection && Date.now() >= terminalDeadline) throw new Error("TEMPLATE_REAL_MODEL_TERMINAL_UNCONFIRMED");
 			await renew();
 			const replay = await readEvents(cursor);
 			for (const event of replay.events) {
@@ -384,7 +421,7 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 							eventType: event.type, kind: fact.kind, phase: fact.phase,
 							failureCode: fact.failureCode, durationMs: fact.durationMs,
 						}));
-						if (!protection || fact.phase === "unknown") fail();
+						if (!protection) fail();
 					}
 					if (fact.phase === "completed") {
 						if (fact.model.modelOptionId !== c.modelOptionId || fact.model.configVersion !== c.runtimeConfigVersion || fact.model.reasoningLevel !== c.reasoningLevel) fail();
@@ -404,6 +441,10 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 				}
 			}
 			if (!completed) await new Promise(resolve => setTimeout(resolve, 200));
+		}
+		if (protection && (overWindow || Date.now() >= successDeadline)) {
+			overWindow = true;
+			await rejectTerminal("completed");
 		}
 		// SDK runtimes durably store model facts in their protected Driver journal; their V1
         // event stream carries reply/status, not Codex V2 operation frames.
