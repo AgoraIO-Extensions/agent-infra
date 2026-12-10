@@ -1,7 +1,8 @@
 # 生产部署执行器
 
 `Deploy production` workflow 在 ACK 集群内的临时 runner（标签 `agent-infra-deploy`）上执行 Helm
-部署仓库的环境配置与 `agent-infra/deploy.sh prod <command>`，chart 来自执行器同一 main 提交。部署逻辑正按
+部署仓库的环境配置与 `agent-infra/deploy.sh prod <command>`，chart 与执行器来自同一提交，按
+[工作流 Spec §10.3「源码传输」](../../docs/architecture/SPEC-ai-native-development-workflow.md#103-生产部署执行器)选定。部署逻辑正按
 [ADR-0061](../../docs/adr/0061-keep-deploy-logic-in-this-repository.md) 分批迁入本仓库，迁移完成的命令由执行器直接运行。规则以
 [工作流 Spec §10.3](../../docs/architecture/SPEC-ai-native-development-workflow.md#103-生产部署执行器)
 为准，本文只说明用法。
@@ -23,7 +24,8 @@ gh workflow run deploy-production.yml --ref main -f command=rollback -f revision
 | `deploy` | 审批检查（迁入本仓库前为 `deploy.sh prod gate`）与 diff | 审批后写入、执行 `verify` 并回读已部署 revision |
 | `rollback` | 校验目标 revision | 批准后 `helm rollback`；仅当被回滚的版本确有部署仓库提交时，部署负责人随后在部署仓库 revert 该提交 |
 
-`version` 留空保留生产当前版本；正式 tag 必须已发布并同步到内部 Registry。
+`version` 留空保留生产当前版本；正式 tag 必须已发布并同步到内部 Registry。`verify` 带 `version` 时，
+该 tag 的发布须正是生产已部署的发布，否则以 `DEPLOY_VERSION_INVALID` 停止。
 较新的 failed/pending release 尝试须先由部署 owner 处置。`helm_commit` 为空时取运行时读到的部署仓库 `main`。Apply 使用 Plan
 记录的部署仓库提交，之后 `main` 的改动按
 [Spec §10.3「部署输入」](../../docs/architecture/SPEC-ai-native-development-workflow.md#103-生产部署执行器)处理。
@@ -205,6 +207,9 @@ node --test --test-name-pattern='exact API image reads the signed bytes' tests/p
 ## 读取结果
 
 Summary 和 Artifact `deploy-plan-receipt-*`、`deploy-apply-receipt-*` 记录发布 tag、提交、revision、计数和结论。
+回执的 `executor` 记录派单提交 `dispatchSha`、实际运行的执行器提交 `sha` 与 `relation`：`app-source` 为 App 源提交，
+`dispatch-transition` 表示 App 源提交不含 `deploy/ack/app-executor.json`、沿用派单提交，`dispatch` 为不渲染 App 的命令。
+Apply 只运行 Plan 输出 `executor_sha` 记录的执行器提交，不一致时以 `DEPLOY_EXECUTOR_CHANGED` 拒绝。
 `diff` 与 `deploy` 还记录部署入口在比较或写入前的内部 Registry 核对：每个渲染 digest 的镜像名（不含
 Registry 主机）、digest 与状态；任一 digest 缺失时该步骤失败，不写集群。`deploy` 与 `status` 记录本 lane
 ImageCache 按状态的计数；部署不等待缓存 Ready。
@@ -277,6 +282,9 @@ kubectl -n <回执中的命名空间> get secret deploy-log-<run id>-<attempt>-<
 执行器启动使用官方 codeload 的固定 main SHA 归档和 runner 自带 Node.js 24，
 执行脚本前通过 GitHub API 核对请求 SHA 与归档完整 tree。
 App source 归档必须还原已验证的 commit SHA 与完整 tree，保留精确源码与干净工作树检查。
+`deploy`、`diff`、`verify`、`accept` 在 App source 校验通过后改由该源提交中的执行器完成；源提交不含
+`deploy/ack/app-executor.json` 时沿用派单提交，规则见
+[工作流 Spec §10.3「源码传输」](../../docs/architecture/SPEC-ai-native-development-workflow.md#103-生产部署执行器)。
 工具下载通过官方 API 的固定 release asset ID，仍以已固定 SHA-256 校验；不改变 Registry 或审批规则。
 
 ## 复制已有 Helm 历史

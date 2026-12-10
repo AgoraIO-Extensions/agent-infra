@@ -618,6 +618,8 @@ test("the real preview CLI rechecks recovery before the original first write and
 		"actions/artifacts/321/zip": zip.toString("base64"),
 		[`compare/${historicMain}...${env.GITHUB_SHA}`]: { status: "ahead" },
 		[`compare/${historicSource}...${historicMain}`]: { status: "ahead" },
+		// #5442: the App source is checked against main before the executor is chosen.
+		[`compare/${inputs.source_sha}...main`]: { status: "ahead" },
 	};
 	for (const [mode, error, reads] of [
 		["ordinary", "PREVIEW_SLOT_HISTORY_INVALID", 0],

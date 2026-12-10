@@ -8,6 +8,7 @@ import { isDeepStrictEqual } from "node:util";
 import { gzipSync } from "node:zlib";
 import { assertSourceOnMain } from "../release/image-mirror.ts";
 import { previewArtifactReader } from "../release/preview-artifact.ts";
+import { appExecutorSupport, dispatchSha, runAppExecutor } from "./app-executor.ts";
 import { parseNetworkPolicyEvidence, verifyNetworkPolicyEvidenceTime } from "./networkpolicy-evidence.ts";
 import type { PreviewAcceptance } from "./preview-accept.ts";
 import { precheckBrowserSite, readPreviewBrowserSite } from "./preview-browser-acceptance-site.ts";
@@ -31,7 +32,7 @@ import { stepErrorCodes, stepErrorCodesText } from "./step-error-codes.ts";
 const repository = "AgoraIO-Extensions/agent-infra";
 const gitSha = /^[a-f0-9]{40}$/u;
 const branchHash = (branch: string) => createHash("sha256").update(branch).digest("hex");
-type Inputs = { slot: PreviewSlot } & ({ command: "deploy"; branch: string; sourceSha: string; replace: boolean; recovery?: PreviewRecoveryTarget } | { command: "prepare-namespace"; branch: string; sourceSha: string } | { command: "destroy" } | { command: "accept"; checkpoint?: string });
+export type Inputs = { slot: PreviewSlot } & ({ command: "deploy"; branch: string; sourceSha: string; replace: boolean; recovery?: PreviewRecoveryTarget } | { command: "prepare-namespace"; branch: string; sourceSha: string } | { command: "destroy" } | { command: "accept"; checkpoint?: string });
 
 type NetworkPolicyEnvironment = {
 	AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE: string;
@@ -93,6 +94,56 @@ export function previewCommand(env: NodeJS.ProcessEnv): Inputs {
 	assert([undefined, false, true, "false", "true"].includes(inputs.replace), "PREVIEW_REPLACE_INPUT_INVALID");
 	return { slot, command: "deploy", ...previewSource(inputs.branch, inputs.source_sha), replace: inputs.replace === true || inputs.replace === "true",
 		...(recovery ? { recovery } : {}) };
+}
+
+export type PreviewExecutor = { dispatchSha: string; sha: string; relation: "app-source" | "dispatch-transition" | "dispatch" };
+type PreviewExecutorIo = {
+	status(env: NodeJS.ProcessEnv): ReturnType<typeof previewStatus>;
+	checkout(sha: string, directory: string): void;
+	onMain(sha: string, env: NodeJS.ProcessEnv): boolean;
+	run(entry: string, env: NodeJS.ProcessEnv, cwd: string): Promise<number>;
+};
+export const previewExecutorIo: PreviewExecutorIo = {
+	status: env => previewStatus("status", env),
+	checkout: checkoutSource,
+	onMain: (sha, env) => ["ahead", "identical"].includes(previewArtifactReader(env, env.GH_TOKEN).json(`compare/${sha}...main`)?.status),
+	run: (entry, env, cwd) => runAppExecutor(entry, [], env, cwd),
+};
+
+/** Workflow Spec §10.3 「源码传输」 for preview slots: deploy and accept run the App source commit's executor. */
+export async function selectPreviewExecutor(inputs: Inputs, env: NodeJS.ProcessEnv, io = previewExecutorIo): Promise<{ status: number } | { executor: PreviewExecutor }> {
+	const dispatch = dispatchSha(env)!;
+	const sha = env.GITHUB_SHA!;
+	const selected = (relation: PreviewExecutor["relation"]) => ({ executor: { dispatchSha: dispatch, sha, relation } });
+	const appCommand = inputs.command === "deploy" || inputs.command === "accept";
+	const source = () => {
+		if (inputs.command === "deploy") return inputs.sourceSha;
+		const state = io.status({ ...env, PREVIEW_SLOT: inputs.slot });
+		return "state" in state && state.state === "deployed" ? state.sourceSha : undefined;
+	};
+	if (env.AGENT_INFRA_DISPATCH_SHA !== undefined) {
+		// A delegated child runs only the App source command its dispatch executor selected.
+		assert(appCommand && gitSha.test(env.AGENT_INFRA_DISPATCH_SHA) && source() === sha, "PREVIEW_EXECUTOR_UNTRUSTED");
+		return selected("app-source");
+	}
+	if (!appCommand) return selected("dispatch");
+	const app = source();
+	if (!app) return selected("dispatch");
+	if (app === sha) return selected("app-source");
+	// An App source that predates its own executor still has to be on protected main.
+	assert(io.onMain(app, env), "PREVIEW_SOURCE_NOT_ON_MAIN");
+	const parent = mkdtempSync(join(env.RUNNER_TEMP!, "preview-app-executor-"));
+	const root = join(parent, "workspace");
+	io.checkout(app, root);
+	const support = appExecutorSupport(root, "preview");
+	if (support === "absent") {
+		rmSync(parent, { recursive: true, force: true });
+		return selected("dispatch-transition");
+	}
+	assert(support === "supported", "PREVIEW_EXECUTOR_UNSUPPORTED");
+	const workspace = realpathSync(root);
+	return { status: await io.run(join(workspace, "deploy", "ack", "preview-deploy.ts"),
+		{ ...env, GITHUB_SHA: app, GITHUB_WORKSPACE: workspace, AGENT_INFRA_DISPATCH_SHA: dispatch }, workspace) };
 }
 
 export function writeRelease(path: string, encoded: string, branch: string, sourceSha: string, images: { pullPrefix?: string; releasePullPrefix?: string } | undefined, selected: PreviewSlot = "p1") {
@@ -231,8 +282,10 @@ export function verifyPreviewEvidenceNamespace(evidenceFile: string, slot: Previ
 	}
 }
 
-export async function deployPreview(original: NodeJS.ProcessEnv) {
+export async function deployPreview(original: NodeJS.ProcessEnv): Promise<number | undefined> {
 	const inputs = previewCommand(original);
+	const selection = await selectPreviewExecutor(inputs, original);
+	if ("status" in selection) return selection.status;
 	const namespace = previewNamespace(inputs.slot);
 	const logNamespace = namespace + "-logs";
 	const work = realpathSync(mkdtempSync(join(original.RUNNER_TEMP!, "preview-deployment-")));
@@ -245,8 +298,8 @@ export async function deployPreview(original: NodeJS.ProcessEnv) {
 		...previewRun(original.GITHUB_RUN_ID, original.GITHUB_RUN_ATTEMPT), executor: original.GITHUB_SHA, privateSha: original.PREVIEW_PRIVATE_SHA,
 		sourceSha: inputs.sourceSha, branchSha256: branchHash(inputs.branch), namespace, ...inputs.recovery,
 	} : undefined;
-	const result: { slot: PreviewSlot; command: string; passed: boolean; revision?: number; sourceSha?: string; logParts?: number; accept?: PreviewAcceptance; piCheckpointPodLoss?: { boundary: "midturn" | "after-confirm"; deletion: "accepted" }; state?: "destroyed" | "empty" | "namespace-prepared" | "replacement-prepared"; namespace?: string; namespaceUid?: string; errorCodes?: string[] } = {
-		slot: inputs.slot, command: inputs.command, passed: false,
+	const result: { slot: PreviewSlot; command: string; passed: boolean; executor: PreviewExecutor; revision?: number; sourceSha?: string; logParts?: number; accept?: PreviewAcceptance; piCheckpointPodLoss?: { boundary: "midturn" | "after-confirm"; deletion: "accepted" }; state?: "destroyed" | "empty" | "namespace-prepared" | "replacement-prepared"; namespace?: string; namespaceUid?: string; errorCodes?: string[] } = {
+		slot: inputs.slot, command: inputs.command, passed: false, executor: selection.executor,
 	};
 	const kube = (args: string[], input?: string) => execFileSync("kubectl",
 		["--kubeconfig", config!, "--request-timeout=30s", ...args], { input, env: original, encoding: "utf8",
@@ -512,7 +565,8 @@ if (import.meta.main) {
 		if (process.argv[2] === "plan-destroy") captureDestroyTarget(process.env);
 		else {
 			assert(process.argv.length === 2, "PREVIEW_COMMAND_INVALID");
-			await deployPreview(process.env);
+			const status = await deployPreview(process.env);
+			if (status) process.exitCode = status;
 		}
 	} catch (error) {
 		console.error(previewFailureCode(error));

@@ -28,14 +28,21 @@ export function requireOriginalPlan(reader: ReturnType<typeof previewArtifactRea
 	const id = Number(origin.run);
 	const artifact = reader.readVerified(id, `deploy-plan-receipt-${origin.attempt}`, "deploy-receipt.json");
 	assert(origin.tool && artifact?.digest === `sha256:${origin.planSha256}` && artifact.run?.id === id &&
-		artifact.run.head_sha === origin.tool.sourceSha && artifact.run.head_branch === "main" &&
+		artifact.run.head_branch === "main" &&
 		Number.isSafeInteger(artifact.run.repository_id) && artifact.run.head_repository_id === artifact.run.repository_id, unknown);
+	const plan = JSON.parse(artifact.text);
+	// An App source executor Plan names its dispatch commit; older Plans ran the dispatch commit itself.
+	const executor = plan.executor;
+	const dispatch = executor === undefined ? origin.tool.sourceSha : executor?.dispatchSha;
+	assert(executor === undefined || (/^[a-f0-9]{40}$/u.test(executor?.dispatchSha ?? "") && executor.sha === origin.tool.sourceSha &&
+		(executor.relation === "app-source" ? executor.sha === plan.sourceSha
+			: executor.relation === "dispatch-transition" && executor.sha === executor.dispatchSha)), unknown);
+	assert(artifact.run.head_sha === dispatch, unknown);
 	const workflow = reader.json("actions/workflows/deploy-production.yml");
 	const native = reader.json(`actions/runs/${id}/attempts/${origin.attempt}`);
 	assert(workflow.path === ".github/workflows/deploy-production.yml" && native.workflow_id === workflow.id &&
-		native.id === id && native.run_attempt === Number(origin.attempt) && native.head_sha === origin.tool.sourceSha &&
+		native.id === id && native.run_attempt === Number(origin.attempt) && native.head_sha === dispatch &&
 		native.head_branch === "main" && native.event === "workflow_dispatch", unknown);
-	const plan = JSON.parse(artifact.text);
 	assert(plan.schemaVersion === 1 && plan.kind === "agent-infra-production-deploy" && plan.phase === "plan" &&
 		plan.command === "deploy" && plan.passed === true && plan.run?.id === origin.run &&
 		plan.run.attempt === origin.attempt && plan.sourceSha === tuple.appSource &&
