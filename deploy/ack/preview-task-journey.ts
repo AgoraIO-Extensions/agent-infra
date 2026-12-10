@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
+import pilotBrowserOpenApi from "../../packages/contracts/artifacts/openapi/pilot-browser.v1.openapi.json" with { type: "json" };
 
 export type TaskHandle = { conversationId: string; executionId: string; messageId?: string };
 export type AdmissionProof = {
@@ -14,6 +15,7 @@ type Inputs = {
 	key: string;
 	priorTask?: TaskHandle;
 	retainAdmission?: (task: TaskHandle, evidence: AdmissionProof) => void;
+	reportAdmissionError?: (code: string) => void;
 	verifyImage: (conversationId: string, executionId: string) => Promise<boolean>;
 	retainControl?: (read: () => Promise<boolean>) => void;
 	request?: typeof fetch;
@@ -69,6 +71,55 @@ function completedModelReply(snapshot: any, task: TaskHandle) {
 	);
 }
 
+const unknownAdmissionError = "PREVIEW_TASK_ADMISSION_ERROR_UNKNOWN";
+const publicErrorVariants =
+	pilotBrowserOpenApi.components.schemas.PilotProtocolErrorV1.anyOf;
+
+async function admissionErrorCode(
+	response: Response,
+	signal: AbortSignal,
+): Promise<string> {
+	if (!response.body || response.body.locked) return unknownAdmissionError;
+	const reader = response.body.getReader();
+	// Stop pending reads at the POST deadline without waiting for stream cleanup.
+	const cancel = () => {
+		void reader.cancel().catch(() => undefined);
+	};
+	signal.addEventListener("abort", cancel, { once: true });
+	try {
+		signal.throwIfAborted();
+		const contentType = response.headers.get("content-type") ?? "";
+		if (!/^application\/json(?:\s*;|$)/iu.test(contentType))
+			return unknownAdmissionError;
+		const chunks: Uint8Array[] = [];
+		let bytes = 0;
+		for (;;) {
+			const part = await reader.read();
+			signal.throwIfAborted();
+			if (part.done) break;
+			bytes += part.value.byteLength;
+			if (part.value.byteLength === 0 || bytes > 4_096) return unknownAdmissionError;
+			chunks.push(part.value);
+		}
+		const text = new TextDecoder("utf-8", { fatal: true }).decode(
+			Buffer.concat(chunks, bytes),
+		);
+		const { schemaVersion, code, retryable } = JSON.parse(text);
+		for (const { properties } of publicErrorVariants) {
+			if (schemaVersion !== properties.schemaVersion.const ||
+				retryable !== properties.retryable.const) continue;
+			const known = properties.code.enum.find(candidate => candidate === code);
+			if (known) return known;
+		}
+		return unknownAdmissionError;
+	} catch {
+		return unknownAdmissionError;
+	} finally {
+		signal.removeEventListener("abort", cancel);
+		cancel();
+	}
+}
+
 export async function runTaskJourney({
 	origin,
 	agentId,
@@ -76,6 +127,7 @@ export async function runTaskJourney({
 	key,
 	priorTask,
 	retainAdmission,
+	reportAdmissionError,
 	verifyImage,
 	retainControl,
 	request = fetch,
@@ -87,12 +139,14 @@ export async function runTaskJourney({
 	const journey = signal ? AbortSignal.any([signal, deadline]) : deadline;
 	let path: string | undefined;
 	let terminal = false;
-	const call = (method: string, path: string, token: string, body?: object, idempotency?: string, control = journey) =>
+	const requestBudget = (control = journey) =>
+		AbortSignal.any([control, AbortSignal.timeout(25_000)]);
+	const call = (method: string, path: string, token: string, body?: object, idempotency?: string, requestSignal = requestBudget()) =>
 		request(new URL(path, origin), {
 			method,
 			redirect: "error",
 			cache: "no-store",
-			signal: AbortSignal.any([control, AbortSignal.timeout(25_000)]),
+			signal: requestSignal,
 			headers: {
 				authorization: "Bearer " + token,
 				...(body && { "Content-Type": "application/json" }),
@@ -115,13 +169,14 @@ export async function runTaskJourney({
 		result.admission = admission;
 		if (!task) {
 			try {
+				const submissionSignal = requestBudget(deadline);
 				const response = await call(
 					"POST",
 					"/api/v1/agents/" + encodeURIComponent(agentId) + "/tasks",
 					owner,
 					{ schemaVersion: 1, text: "Reply with exactly READY and no other text." },
 					key,
-					deadline,
+					submissionSignal,
 				);
 				admission.lastHttpStatus = response.status;
 				if (response.status === 202) {
@@ -131,8 +186,10 @@ export async function runTaskJourney({
 						accepted.status === "accepted" &&
 						[accepted.conversationId, accepted.executionId, accepted.messageId].every(safeId)
 					) task = accepted;
-				} else if (response.status >= 400 && response.status < 500) {
-					result.stage = "admission-rejected";
+				} else if (response.status >= 400) {
+					if (response.status < 500) result.stage = "admission-rejected";
+					if (reportAdmissionError)
+						reportAdmissionError(await admissionErrorCode(response, submissionSignal));
 				}
 			} catch {
 				// Keep the original key when no Task handle can be confirmed.
@@ -177,7 +234,7 @@ export async function runTaskJourney({
 							owner,
 							undefined,
 							undefined,
-							signal ?? AbortSignal.timeout(25_000),
+							requestBudget(signal ?? AbortSignal.timeout(25_000)),
 						);
 						return own.status === 200 && completedModelReply(await own.json(), admitted);
 					});
@@ -211,7 +268,7 @@ export async function runTaskJourney({
 				owner,
 				{ schemaVersion: 1 },
 				key + "-cancel",
-				AbortSignal.timeout(5_000),
+				requestBudget(AbortSignal.timeout(5_000)),
 			).catch(() => undefined);
 			result.cancelRequested = cancellation?.status === 202;
 		}

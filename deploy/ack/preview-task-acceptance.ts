@@ -18,6 +18,15 @@ import { privateJson } from "./private-input.ts";
 const repository = "AgoraIO-Extensions/agent-infra";
 type AcceptResult = Awaited<ReturnType<typeof runTaskJourney>> | { passed: false; stage?: string };
 
+export function runPreviewTaskJourney(
+	inputs: Omit<Parameters<typeof runTaskJourney>[0], "reportAdmissionError">,
+) {
+	return runTaskJourney({
+		...inputs,
+		reportAdmissionError: code => console.error(code),
+	});
+}
+
 export async function runPreviewTaskAcceptance(laneRoot: string, env: NodeJS.ProcessEnv) {
 	const { runId: run, attempt } = hostedWriter(env);
 	const invalid = "PREVIEW_TASK_ACCEPTANCE_INVALID";
@@ -115,7 +124,7 @@ export async function runPreviewTaskAcceptance(laneRoot: string, env: NodeJS.Pro
 				}
 				let observedSubject = false;
 				let verifyControl: (() => Promise<boolean>) | undefined;
-				const result = await runTaskJourney({
+				const result = await runPreviewTaskJourney({
 					origin, agentId: agent.agentId, owner, key: key + "-" + id, priorTask: prior?.[id],
 					signal: controller.signal,
 					retainAdmission: checkpoint && ((task, proof) => {
