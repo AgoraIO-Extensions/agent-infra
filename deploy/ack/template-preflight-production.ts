@@ -197,6 +197,8 @@ export async function runProtectedTemplateRuntime(input: {
 }) {
 	const { generatedJob, measurement, job, privateKey, serviceToken, podUid, podName } = input;
 	const signer = createWorkerRuntimeGrantSignerV4({ issuer: job.grantIssuer, workerId: job.workerId, keyId: job.grantKeyId, privateKey });
+	// The success window judges a terminal submit response by its arrival, before the acceptance CAS write.
+	let submitReceivedAt: number | undefined;
 	const submit = createProtectedPreflightSubmit({
 		...measurement, podUid, podName,
 		async send(body: unknown) {
@@ -208,6 +210,7 @@ export async function runProtectedTemplateRuntime(input: {
 			});
 			assert(response.ok && response.headers.get("content-type")?.includes("application/json"), "PREFLIGHT_RUNTIME_SUBMIT_UNCONFIRMED");
 			const text = await response.text();
+			submitReceivedAt = Date.now();
 			assert(Buffer.byteLength(text) <= 2 * 1024 * 1024, "PREFLIGHT_RUNTIME_SUBMIT_UNCONFIRMED");
 			return RuntimeOperationResponseV4Schema.parse(JSON.parse(text));
 		},
@@ -220,6 +223,7 @@ export async function runProtectedTemplateRuntime(input: {
 	await runTemplatePreflightRuntime(generatedJob, false, {
 		signingKey: privateKey,
 		setStage: input.setStage,
+		submitReceivedAt: () => submitReceivedAt,
 		async startForward(uid) {
 			assert(uid === podUid, "PREFLIGHT_POD_IDENTITY_DRIFT");
 			await input.startForward();

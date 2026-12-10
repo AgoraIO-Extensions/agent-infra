@@ -971,6 +971,8 @@ let healthFailures = 0;
 let healthSuccesses = 0;
 let protectedReads = 0;
 Date.now = () => originalNow() + elapsedDuringSubmit;
+// The protected driver simulates time spent storing the acceptance after the response arrived.
+globalThis.__advanceFixtureClock = ms => { elapsedDuringSubmit += ms; };
 childProcess.execFileSync = (command, args, options) => {
   if (command !== 'kubectl') throw new Error('UNEXPECTED_COMMAND');
   if (args[4] === 'get') return JSON.stringify(pod);
@@ -1057,17 +1059,20 @@ globalThis.fetch = async (url, options) => {
     }
     const protectedOutcome = process.env.ACK_SDK_FIXTURE_OUTCOME;
     if (protectedOutcome.startsWith('protected-')) {
-      const acceptedUnknown = ['protected-accepted-unknown', 'protected-accepted-unknown-late'].includes(protectedOutcome);
-      const status = { 'protected-late-unknown': 'unknown', 'protected-journal-unknown': 'unknown', 'protected-accepted-unknown': 'unknown',
+      const acceptedUnknown = ['protected-accepted-unknown', 'protected-accepted-unknown-late', 'protected-accepted-failed-slow-store'].includes(protectedOutcome);
+      const status = { 'protected-accepted-failed-slow-store': 'failed', 'protected-late-unknown': 'unknown', 'protected-journal-unknown': 'unknown', 'protected-accepted-unknown': 'unknown',
         'protected-accepted-unknown-late': 'unknown', 'protected-crossing-unknown': 'unknown',
         'protected-late-rejected': 'failed', 'protected-late-completed': 'completed', 'protected-unconfirmed': 'running' }[protectedOutcome];
       // The accepted-unknown journal has an unknown model operation without any failure code.
-      const facts = acceptedUnknown ? [{ ...fact, phase: 'unknown' }]
+      const facts = protectedOutcome === 'protected-accepted-failed-slow-store' ? []
+        : acceptedUnknown ? [{ ...fact, phase: 'unknown' }]
         : protectedOutcome === 'protected-late-rejected' ? [{ ...fact, phase: 'failed', failureCode: 'request_rejected' }]
         : status === 'unknown' ? [{ ...fact, phase: 'unknown', failureCode: 'dependency_unavailable' }] : [fact];
       fs.writeFileSync(path.join(root, ref, 'state.json'), JSON.stringify({ binding, nativeId: 'paseo:' + ref, messages: ['PRIVATE-JOURNAL-SENTINEL'],
         turns: [{ executionId: r.executionId, turnId: r.turnId, status, configVersion: job.runtimeConfigVersion, operationFacts: facts }] }));
-      const accepted = acceptedUnknown ? 'unknown' : 'running';
+      const accepted = protectedOutcome === 'protected-accepted-failed-slow-store' ? 'failed' : acceptedUnknown ? 'unknown' : 'running';
+      // A plain failure that arrives about a second before the window closes (the grant clock wait takes up to a second).
+      if (protectedOutcome === 'protected-accepted-failed-slow-store') elapsedDuringSubmit += 118000;
       // The late submit response arrives after the success window.
       if (protectedOutcome === 'protected-accepted-unknown-late') elapsedDuringSubmit += 121000;
       return Response.json({ schemaVersion: 4, hostSessionRef: 'host-session', operationId: r.executionId, result: { outcome: 'accepted', status: accepted } });
@@ -1086,7 +1091,7 @@ globalThis.fetch = async (url, options) => {
     const protectedOutcome = process.env.ACK_SDK_FIXTURE_OUTCOME;
     if (protectedOutcome.startsWith('protected-')) {
       // The first read passes the success window (or the whole terminal wait); later reads replay the terminal.
-      const acceptedUnknown = ['protected-accepted-unknown', 'protected-accepted-unknown-late'].includes(protectedOutcome);
+      const acceptedUnknown = ['protected-accepted-unknown', 'protected-accepted-unknown-late', 'protected-accepted-failed-slow-store'].includes(protectedOutcome);
       if (!acceptedUnknown && ++protectedReads === 1) {
         elapsedDuringSubmit += protectedOutcome === 'protected-unconfirmed' ? 800000 : 130000;
         // A read that starts inside the window and returns the terminal after it.
@@ -1411,6 +1416,7 @@ globalThis.fetch = async (url, options) => {
 import { generateKeyPairSync } from 'node:crypto';
 import { runTemplatePreflightRuntime } from ${JSON.stringify(new URL("../deploy/ack/template-model-preflight-runner.mts", import.meta.url).pathname)};
 const stages = [];
+let receivedAt;
 try {
   await runTemplatePreflightRuntime(process.argv[2], false, {
     signingKey: generateKeyPairSync('ed25519').privateKey,
@@ -1419,8 +1425,13 @@ try {
     async submit(businessRequest) {
       const response = await fetch('http://127.0.0.1:3003/internal/runtime/v4/turns', {
         method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ businessRequest }) });
-      return response.json();
+      const body = await response.json();
+      receivedAt = Date.now();
+      // The acceptance CAS write takes four seconds and ends after the window.
+      if (process.env.ACK_SDK_FIXTURE_OUTCOME === 'protected-accepted-failed-slow-store') globalThis.__advanceFixtureClock(4000);
+      return body;
     },
+    submitReceivedAt: () => receivedAt,
   });
   console.log(JSON.stringify({ passed: true, stages }));
 } catch (error) {
@@ -1466,6 +1477,18 @@ try {
 					submitStatus: "unknown",
 					modelFailureCode: undefined,
 					modelUnknown: true,
+					overWindow: false,
+					stage: "accepted-failed",
+				},
+			],
+			// A plain failure received inside the window stays a rejection even when storing it ends after the window.
+			[
+				"protected-accepted-failed-slow-store",
+				"TEMPLATE_REAL_MODEL_PREFLIGHT_REJECTED",
+				{
+					submitStatus: "failed",
+					modelFailureCode: undefined,
+					modelUnknown: false,
 					overWindow: false,
 					stage: "accepted-failed",
 				},

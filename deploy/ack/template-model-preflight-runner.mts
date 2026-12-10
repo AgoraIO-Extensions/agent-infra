@@ -51,6 +51,8 @@ type ProtectedRun = {
 	setStage?(stage: string): void;
 	startForward(podUid: string): Promise<void>;
 	submit(request: contracts.RuntimeSubmitTurnRequestV4): Promise<unknown>;
+	/** When the submit response arrived, before the tool stored its acceptance. */
+	submitReceivedAt?(): number | undefined;
 };
 
 export async function runTemplatePreflightRuntime(jobPath: string, managedForward: boolean, protection?: ProtectedRun) {
@@ -283,6 +285,8 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 			resume ? resume.accepted : protection ? await protection.submit(businessRequest) :
 				await post("/internal/runtime/v4/turns", { businessRequest, privateKeyField }),
 		);
+		// When the response itself reports a terminal, this is its first observation; later writes must not move it.
+		const acceptedAt = (resume ? undefined : protection?.submitReceivedAt?.()) ?? Date.now();
 		if (!resume) {
 			await writeFile(checkpointPath, JSON.stringify({ ...original, accepted }) + "\n", { mode: 0o600, flag: "wx" });
 		}
@@ -296,8 +300,8 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 				Math.max(0, terminalDeadline - Date.now()));
 		}
 		let overWindow = false;
-		// The window is judged when this sender first observes a terminal status, including one in a submit response.
-		const observeTerminal = () => { overWindow ||= Date.now() >= successDeadline; };
+		// The window is judged by the time this sender first received the terminal response, not by later evidence writes.
+		const observeTerminal = (receivedAt: number) => { overWindow ||= receivedAt >= successDeadline; };
 		async function readEvents(afterCursor: string | null) {
 			const read = contracts.RuntimeEventReadRequestV4Schema.parse({
 				...frozen, schemaVersion: 4, requestId: randomUUID(),
@@ -376,23 +380,23 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 				journalRead, runtimeErrorCode, modelFailureCode, nativeStopReason, modelFactPhases, modelUnknown };
 		}
 		// A protected sender records every Runtime terminal status it observes; the measurement has not passed.
-		async function rejectTerminal(status: string) {
+		async function rejectTerminal(status: string, receivedAt: number) {
 			if (protection) {
-				observeTerminal();
+				observeTerminal(receivedAt);
 				const evidence = await terminalEvidence();
 				await writeTerminalFailure(status, { ...evidence, overWindow });
 				failRecorded({ ...evidence, overWindow });
 			}
 			fail();
 		}
-		if (accepted.result.status === "cancelled") await rejectTerminal("cancelled");
+		if (accepted.result.status === "cancelled") await rejectTerminal("cancelled", acceptedAt);
 		if (accepted.result.status === "unknown") {
 			setStage("accepted-failed");
-			await rejectTerminal("unknown");
+			await rejectTerminal("unknown", acceptedAt);
 		}
 		if (accepted.result.status === "failed") {
 			setStage("accepted-failed");
-			if (protection) observeTerminal();
+			if (protection) observeTerminal(acceptedAt);
 			const evidence = await terminalEvidence();
 			await writeTerminalFailure("failed", protection ? { ...evidence, overWindow } : evidence);
 			if (protection) failRecorded({ ...evidence, overWindow });
@@ -401,6 +405,7 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 		if (!["running", "completed"].includes(accepted.result.status)) fail();
 		let cursor: string | null = null;
 		let completed = false;
+		let completedAt = 0;
         let reply = "";
 		const modelFacts: any[] = [];
 		const renew = createTemplateExecutionRenewal({
@@ -421,13 +426,14 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 			if (protection && Date.now() >= terminalDeadline) throw new Error("TEMPLATE_REAL_MODEL_TERMINAL_UNCONFIRMED");
 			await renew();
 			const replay = await readEvents(cursor);
+			const receivedAt = Date.now();
 			for (const event of replay.events) {
 				console.log(JSON.stringify({eventType:event.type,payloadKeys:Object.keys(event.payload??{}),model:event.type==="operation"&&event.payload?.kind==="model"?event.payload.model:undefined,phase:event.payload?.phase}));
                 if (event.executionId !== id) fail();
                 if(event.type==="text") reply+=event.payload.delta;
 				if (event.type === "status" && ["failed", "unknown", "cancelled"].includes(event.payload.status)) {
 					console.log(JSON.stringify({ runtimeStatus: event.payload.status }));
-					await rejectTerminal(event.payload.status);
+					await rejectTerminal(event.payload.status, receivedAt);
 				}
 				cursor = event.cursor;
 				if (event.type === "operation" && event.payload?.kind === "model") {
@@ -451,17 +457,15 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 				if (event.type === "completed") {
 					if (event.payload.status !== "completed") {
 						console.log(JSON.stringify({ completedStatus: event.payload.status }));
-						await rejectTerminal(event.payload.status);
+						await rejectTerminal(event.payload.status, receivedAt);
 					}
 					completed = true;
+					completedAt = receivedAt;
 				}
 			}
 			if (!completed) await new Promise(resolve => setTimeout(resolve, 200));
 		}
-		if (protection && (overWindow || Date.now() >= successDeadline)) {
-			overWindow = true;
-			await rejectTerminal("completed");
-		}
+		if (protection && (overWindow || completedAt >= successDeadline)) await rejectTerminal("completed", completedAt);
 		// SDK runtimes durably store model facts in their protected Driver journal; their V1
         // event stream carries reply/status, not Codex V2 operation frames.
         console.log(JSON.stringify({stage:"reply-check",replyLength:reply.trim().length,replyHash:hash(reply.trim())}));
