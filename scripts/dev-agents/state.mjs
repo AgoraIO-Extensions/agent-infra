@@ -717,8 +717,9 @@ export function blockerExpired(record, now = new Date()) {
 
 // Built-in blockers carry their condition in the key: `pr-<n>` waits on that
 // PR, `deploy-<target>` is the releaser's record of a failing deploy chain,
-// and `disk` and `github` are global conditions. Every other blocker declares
-// one wait condition (ADR-0062).
+// and `github` is a global condition. Every other blocker declares one wait
+// condition (ADR-0062). Low disk space is no blocker (#5485): `disk` can no
+// longer be registered, and the patrol resolves one registered before.
 export function builtinBlocker(key) {
 	return (
 		(/^pr-\d+$/.test(key) && positiveNumber(key.slice(3)) !== null) ||
@@ -814,7 +815,7 @@ function blockerCondition(key, { task, wait, conclusion, checkAt, dir }) {
 		if (!condition)
 			reject(
 				"STATE_WAIT_INVALID",
-				`${key} 需要 ${WAIT_HELP}；编号写${NUMBER_HELP}；只有 pr-<n>、deploy-<目标>、disk、github 不带 --wait`,
+				`${key} 需要 ${WAIT_HELP}；编号写${NUMBER_HELP}；只有 pr-<n>、deploy-<目标>、github 不带 --wait`,
 			);
 		if (condition.kind === "blocker") {
 			if (condition.key === key)
@@ -853,6 +854,11 @@ export function openBlocker(
 		now = new Date(),
 	} = {},
 ) {
+	// Low disk space is cleaned by the patrol, never waited on (#5485).
+	if (key === "disk")
+		throw new Error(
+			"STATE_BLOCKER_DISK: 磁盘不作为卡点，由巡检清理：可用空间低于 50 GiB 时巡检执行 `cleanup.mjs --apply`，剩下要人确认的项由巡检交给用户；照常工作，不为磁盘登记卡点或人工事项",
+		);
 	ensureDir(join(dir, "blockers"));
 	const path = blockerPath(dir, key);
 	if (/^pr-\d+$/.test(key) && !builtinBlocker(key))
@@ -863,7 +869,7 @@ export function openBlocker(
 	// an Issue; everything else reaches its owner through the Issue it waits on.
 	if (!builtinBlocker(key) && (issue === undefined || issue === ""))
 		throw new Error(
-			`STATE_ISSUE_REQUIRED: ${key} 需要 --issue <n>：巡检按这个 Issue 找到负责会话；只有 pr-<n>、deploy-<目标>、disk、github 可以不带`,
+			`STATE_ISSUE_REQUIRED: ${key} 需要 --issue <n>：巡检按这个 Issue 找到负责会话；只有 pr-<n>、deploy-<目标>、github 可以不带`,
 		);
 	if (issue !== undefined) blockerIssue(issue);
 	// A person's task must be written for the user (ADR-0064); anything else
@@ -1867,8 +1873,8 @@ const usage = `用法（状态目录默认 ~/.local/state/dev-agents/agent-infra
   state.mjs owner <issue>                                   查看负责的主会话及其状态（active、idle、blocked、gone、unknown）
   state.mjs renew --session <id>                            为非 Codex 主会话（例如 Kiro）续约；Codex 会话由 hook 续约
   state.mjs card [--session <id>] [--cwd <dir>]             输出任务卡
-  state.mjs blocker open <pr-<n>|deploy-<目标>|disk|github> --agent <name> [--issue <n>]
-                                                            开始排查或登记在等内置卡点，等待条件由 key 决定
+  state.mjs blocker open <pr-<n>|deploy-<目标>|github> --agent <name> [--issue <n>]
+                                                            开始排查或登记在等内置卡点，等待条件由 key 决定；磁盘不作为卡点，由巡检清理
   state.mjs blocker open <key> --agent <name> --issue <n> --wait <pr:<n>|deployed:<目标>:<PR>|issue:<n>|blocker:<key>|event> [--conclusion <在等什么>] [--check-at <带时区的 ISO 时间>]
                                                             其余卡点必须声明一个等待条件；pr 只指本仓库的 PR，其他仓库的 PR 用 event；
                                                             event 要写 --conclusion，到复查时间（缺省 24 小时后）巡检叫回负责会话

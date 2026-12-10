@@ -127,7 +127,28 @@ function snapshot() {
 			[ARCHIVED, { archived: true, mtimeMs: now.getTime() }],
 		]),
 		github: {},
-		disk: { freeBytes: 31 * 1024 ** 3 },
+		// The cleanup ran and left the space low.
+		disk: {
+			freeBytes: 31 * 1024 ** 3,
+			cleanup: {
+				freeBefore: 30 * 1024 ** 3,
+				items: [
+					{
+						type: "worktree",
+						path: "/w/merged",
+						action: "remove",
+						reason: "PR #1 已合入",
+						done: true,
+					},
+					{
+						type: "worktree",
+						path: "/w/dirty",
+						action: "keep",
+						reason: "有未提交改动",
+					},
+				],
+			},
+		},
 		pulls: [
 			pull(1, { isDraft: true, updatedAt: hoursAgo(13) }),
 			pull(2, { mergeable: "CONFLICTING", body: "Refs #102" }),
@@ -301,9 +322,14 @@ test("the patrol reports each kind of finding and routes it to its owner", () =>
 	// No blocker names who hears about production (#5348).
 	assert.deepEqual(byKey["deploy-production"].sessions, []);
 	assert.equal(byKey["deploy-production"].human, false);
+	// What the cleanup left goes to the user only; sessions keep working.
 	assert.equal(byKey.disk.human, true);
-	assert.deepEqual(byKey.disk.sessions, [ACTIVE]);
-	assert.match(byKey.disk.text, /剩余 31 GiB，低于 50 GiB/);
+	assert.deepEqual(byKey.disk.sessions, []);
+	assert.match(
+		byKey.disk.text,
+		/^需要你：确认磁盘清理清单里剩下的项能否删除（可用空间 31 GiB，低于 50 GiB；巡检已执行 `cleanup\.mjs --apply`，从 30 GiB 起删除 1 项；剩下 1 项要人确认：\/w\/dirty（有未提交改动））。推荐：/,
+	);
+	assert.doesNotMatch(byKey.disk.text, /不要新建|构建镜像|启动本地集群/);
 	assert.deepEqual(
 		resolutions.map(({ key, conclusion }) => ({ key, conclusion })),
 		[

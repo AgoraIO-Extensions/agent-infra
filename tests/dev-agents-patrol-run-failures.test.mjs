@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import {
@@ -38,8 +38,10 @@ const FAILURES = {
 // blocker waiting on it, timed and conditioned blockers, a failing deploy chain,
 // an Issue handed over in §5.3, one whose claim names an archived session, one
 // owned by an archived session with a thread goal (a takeover), an event due in
-// round 2 (a wake-up), a low disk, the built-in `disk` and `github` blockers,
-// a blocker waiting on another blocker, and a deploy target the patrol scans.
+// round 2 (a wake-up), a low disk the cleanup does not fix, a `disk` blocker
+// registered before low disk stopped being one (#5485), the built-in `github`
+// blocker, a blocker waiting on another blocker, and a deploy target the
+// patrol scans.
 const OBJECTIVE = "推进 #907 的生产样本收集直到关闭";
 
 function world() {
@@ -48,6 +50,22 @@ function world() {
 		// p1 has a deploy blocker; production is found by the regular scan.
 		targets: ["p1", "production"],
 		freeBytes: (MIN_FREE_GIB - 10) * GIB,
+		// The cleanup removes a merged worktree and leaves a dirty one.
+		cleanup: [
+			{
+				type: "worktree",
+				path: "/w/merged",
+				action: "remove",
+				reason: "PR #1 已合入",
+				done: true,
+			},
+			{
+				type: "worktree",
+				path: "/w/dirty",
+				action: "keep",
+				reason: "有未提交改动",
+			},
+		],
 		objectives: { [GONE]: OBJECTIVE },
 		sessions: {
 			[OWNER]: { mtimeMs: recent },
@@ -174,9 +192,22 @@ function register(run, start) {
 		"--issue",
 		"901",
 	);
-	// The disk stays low; GitHub answers, so its blocker clears and so does the
-	// blocker waiting on it. #903's owner has no wake-up queued before round 2.
-	run.state("blocker", "open", "disk", "--agent", "main", "--issue", "901");
+	// The disk stays low after the cleanup, and a `disk` blocker written before
+	// #5485 is resolved all the same. GitHub answers, so its blocker clears and
+	// so does the blocker waiting on it. #903's owner has no wake-up queued
+	// before round 2.
+	writeFileSync(
+		join(run.dir, "blockers", "disk.json"),
+		`${JSON.stringify({
+			key: "disk",
+			kind: "global",
+			status: "investigating",
+			investigator: "main",
+			claimedAt: new Date(start).toISOString().replace(/\.\d{3}Z$/, "Z"),
+			conclusion: "",
+			waiting: [901],
+		})}\n`,
+	);
 	run.state("blocker", "open", "github", "--agent", "main", "--issue", "902");
 	run.state(
 		...["blocker", "open", "after-github", "--agent", "main"],
@@ -376,7 +407,11 @@ test("any single adapter method that fails for a round sends nothing twice and f
 	assert.equal(settled.blockers["github.json"], "resolved");
 	assert.equal(settled.blockers["after-github.json"], "waiting");
 	assert.equal(last.blockers["after-github.json"], "resolved");
-	assert.notEqual(last.blockers["disk.json"], "resolved", "the disk is low");
+	assert.equal(
+		settled.blockers["disk.json"],
+		"resolved",
+		"a disk blocker was kept",
+	);
 	assert.ok("human|disk" in settled.sent, "the user was not told: human|disk");
 	// A chain failure no blocker routes is not pushed to the user (#5348).
 	assert.ok(!("human|deploy-production" in settled.sent));
@@ -505,9 +540,10 @@ test("any single adapter method that fails for a round sends nothing twice and f
 test("without leases, a turn time that cannot be read keeps the session's status, so a global finding is neither forgotten nor sent twice", async () => {
 	const start = Date.now();
 	const run = harness({
-		// The rollout was last written long ago; its last turn is recent.
+		// The rollout was last written long ago; its last turn is recent. The
+		// exhausted quota is a global finding for the active owners.
 		sessions: { [OWNER]: { mtimeMs: start - 30 * HOUR } },
-		freeBytes: (MIN_FREE_GIB - 10) * GIB,
+		status: { error: "quota", reset: "2026-12-10T13:00:00Z" },
 	});
 	let failing = false;
 	run.codex.turnAt = () => {
@@ -525,7 +561,7 @@ test("without leases, a turn time that cannot be read keeps the session's status
 			);
 		await run.round(new Date(start));
 		read();
-		assert.deepEqual(delivered, ["disk"]);
+		assert.deepEqual(delivered, ["github"]);
 		const before = sent();
 		failing = true;
 		const second = await run.round(new Date(start + 60_000));
@@ -535,7 +571,7 @@ test("without leases, a turn time that cannot be read keeps the session's status
 		failing = false;
 		await run.round(new Date(start + 120_000));
 		read();
-		assert.deepEqual(delivered, ["disk"]);
+		assert.deepEqual(delivered, ["github"]);
 		assert.deepEqual(sent(), before);
 	} finally {
 		run.close();
