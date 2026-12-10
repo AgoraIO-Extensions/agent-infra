@@ -1057,15 +1057,19 @@ globalThis.fetch = async (url, options) => {
     }
     const protectedOutcome = process.env.ACK_SDK_FIXTURE_OUTCOME;
     if (protectedOutcome.startsWith('protected-')) {
+      const acceptedUnknown = ['protected-accepted-unknown', 'protected-accepted-unknown-late'].includes(protectedOutcome);
       const status = { 'protected-late-unknown': 'unknown', 'protected-journal-unknown': 'unknown', 'protected-accepted-unknown': 'unknown',
+        'protected-accepted-unknown-late': 'unknown', 'protected-crossing-unknown': 'unknown',
         'protected-late-rejected': 'failed', 'protected-late-completed': 'completed', 'protected-unconfirmed': 'running' }[protectedOutcome];
       // The accepted-unknown journal has an unknown model operation without any failure code.
-      const facts = protectedOutcome === 'protected-accepted-unknown' ? [{ ...fact, phase: 'unknown' }]
+      const facts = acceptedUnknown ? [{ ...fact, phase: 'unknown' }]
         : protectedOutcome === 'protected-late-rejected' ? [{ ...fact, phase: 'failed', failureCode: 'request_rejected' }]
         : status === 'unknown' ? [{ ...fact, phase: 'unknown', failureCode: 'dependency_unavailable' }] : [fact];
       fs.writeFileSync(path.join(root, ref, 'state.json'), JSON.stringify({ binding, nativeId: 'paseo:' + ref, messages: ['PRIVATE-JOURNAL-SENTINEL'],
         turns: [{ executionId: r.executionId, turnId: r.turnId, status, configVersion: job.runtimeConfigVersion, operationFacts: facts }] }));
-      const accepted = protectedOutcome === 'protected-accepted-unknown' ? 'unknown' : 'running';
+      const accepted = acceptedUnknown ? 'unknown' : 'running';
+      // The late submit response arrives after the success window.
+      if (protectedOutcome === 'protected-accepted-unknown-late') elapsedDuringSubmit += 121000;
       return Response.json({ schemaVersion: 4, hostSessionRef: 'host-session', operationId: r.executionId, result: { outcome: 'accepted', status: accepted } });
     }
     if (process.env.ACK_SDK_FIXTURE_OUTCOME === 'completed') elapsedDuringSubmit = 16000;
@@ -1082,14 +1086,17 @@ globalThis.fetch = async (url, options) => {
     const protectedOutcome = process.env.ACK_SDK_FIXTURE_OUTCOME;
     if (protectedOutcome.startsWith('protected-')) {
       // The first read passes the success window (or the whole terminal wait); later reads replay the terminal.
-      if (protectedOutcome !== 'protected-accepted-unknown' && ++protectedReads === 1) {
+      const acceptedUnknown = ['protected-accepted-unknown', 'protected-accepted-unknown-late'].includes(protectedOutcome);
+      if (!acceptedUnknown && ++protectedReads === 1) {
         elapsedDuringSubmit += protectedOutcome === 'protected-unconfirmed' ? 800000 : 130000;
-        return Response.json({ schemaVersion: 4, hostSessionRef: request.hostSessionRef, executionId: request.executionId, events: [] });
+        // A read that starts inside the window and returns the terminal after it.
+        if (protectedOutcome !== 'protected-crossing-unknown')
+          return Response.json({ schemaVersion: 4, hostSessionRef: request.hostSessionRef, executionId: request.executionId, events: [] });
       }
       const model = { configVersion: job.runtimeConfigVersion, modelOptionId: job.modelOptionId, modelId: job.modelId, reasoningLevel: job.reasoningLevel };
       const unknown = { ...base, adapterEventKey: 'status-1', cursor: 'cursor-2', type: 'status', payload: { status: 'unknown' } };
       // An SDK event stream carries only the status; its model failure stays in the protected journal.
-      const events = ['protected-journal-unknown', 'protected-accepted-unknown'].includes(protectedOutcome) ? [unknown]
+      const events = acceptedUnknown || ['protected-journal-unknown', 'protected-crossing-unknown'].includes(protectedOutcome) ? [unknown]
         : protectedOutcome === 'protected-late-rejected'
         ? [{ ...base, schemaVersion: 2, adapterEventKey: 'operation-1', cursor: 'cursor-1', type: 'operation',
             payload: { kind: 'model', phase: 'failed', operationRef: 'model-1', attemptRef: 'attempt-1', failureCode: 'request_rejected', durationMs: 37, model } },
@@ -1461,6 +1468,28 @@ try {
 					modelUnknown: true,
 					overWindow: false,
 					stage: "accepted-failed",
+				},
+			],
+			[
+				"protected-accepted-unknown-late",
+				"TEMPLATE_REAL_MODEL_DEPENDENCY_UNAVAILABLE",
+				{
+					submitStatus: "unknown",
+					modelFailureCode: undefined,
+					modelUnknown: true,
+					overWindow: true,
+					stage: "accepted-failed",
+				},
+			],
+			[
+				"protected-crossing-unknown",
+				"TEMPLATE_REAL_MODEL_DEPENDENCY_UNAVAILABLE",
+				{
+					submitStatus: "unknown",
+					modelFailureCode: "dependency_unavailable",
+					modelUnknown: true,
+					overWindow: true,
+					stage: "actual-runtime-events",
 				},
 			],
 			// An over-window failure with another model cause stays a plain rejection.

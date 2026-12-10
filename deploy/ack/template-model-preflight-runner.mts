@@ -296,6 +296,8 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 				Math.max(0, terminalDeadline - Date.now()));
 		}
 		let overWindow = false;
+		// The window is judged when this sender first observes a terminal status, including one in a submit response.
+		const observeTerminal = () => { overWindow ||= Date.now() >= successDeadline; };
 		async function readEvents(afterCursor: string | null) {
 			const read = contracts.RuntimeEventReadRequestV4Schema.parse({
 				...frozen, schemaVersion: 4, requestId: randomUUID(),
@@ -376,6 +378,7 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 		// A protected sender records every Runtime terminal status it observes; the measurement has not passed.
 		async function rejectTerminal(status: string) {
 			if (protection) {
+				observeTerminal();
 				const evidence = await terminalEvidence();
 				await writeTerminalFailure(status, { ...evidence, overWindow });
 				failRecorded({ ...evidence, overWindow });
@@ -389,6 +392,7 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 		}
 		if (accepted.result.status === "failed") {
 			setStage("accepted-failed");
+			if (protection) observeTerminal();
 			const evidence = await terminalEvidence();
 			await writeTerminalFailure("failed", protection ? { ...evidence, overWindow } : evidence);
 			if (protection) failRecorded({ ...evidence, overWindow });
