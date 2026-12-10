@@ -86,9 +86,11 @@ export function fakeDesktop(world) {
 		freeBytes: () => world.freeBytes ?? 500 * GIB,
 		// `cleanup.mjs --apply` from the checkout, never the real one: it records
 		// the checkout in `world.cleaned`, frees `world.freed` bytes and returns
-		// `world.cleanup`, the applied items with `done`.
+		// `world.cleanup`, the applied items with `done`. With `world.cleanupError`
+		// it throws that message instead, as a failing git or gh call does.
 		cleanup: (cwd) => {
 			world.cleaned = [...(world.cleaned ?? []), cwd];
+			if (world.cleanupError) throw new Error(world.cleanupError);
 			world.freeBytes = (world.freeBytes ?? 500 * GIB) + (world.freed ?? 0);
 			return world.cleanup ?? [];
 		},

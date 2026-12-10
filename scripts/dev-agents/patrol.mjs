@@ -913,10 +913,17 @@ const cleanupEntry = (item) => ({
 });
 
 // diskFinding() asks the user about what `cleanup.mjs --apply` left while the
-// space is still low after it (#5485): the cleanup removes only what is safe,
-// and the rest needs a person. Sessions keep working, so it is written for
+// space is still low after it (#5485), or about why the cleanup itself failed:
+// the cleanup removes only what is safe, and the rest needs a person. Sessions keep working, so it is written for
 // the user only (ADR-0064), and goes away once the space recovers.
 function diskFinding({ freeBytes, cleanup }) {
+	if (cleanup.error)
+		return {
+			key: "disk",
+			state: "cleanup-failed",
+			text: `需要你：查看巡检的磁盘清理为何失败（可用空间 ${gib(freeBytes)} GiB，低于 ${MIN_FREE_GIB} GiB；\`cleanup.mjs --apply\` 失败：${cleanup.error}）。推荐：在仓库根目录运行 \`node scripts/dev-agents/cleanup.mjs\` 查看清单和报错，修复后由下一轮巡检再清理；清单之外的大文件（例如 Docker 镜像与构建缓存）也可以清理。不做会怎样：可用空间继续低于 ${MIN_FREE_GIB} GiB，本地构建、镜像与集群可能因空间不足失败；各会话照常工作，不等这一项。可回退：是，查看清单不删除任何内容；没有答复期限。处理后不用答复：可用空间回到 ${MIN_FREE_GIB} GiB 以上后巡检撤回本项。`,
+			sessions: [],
+		};
 	const removed = cleanup.items.filter((item) => item.done === true);
 	const left = [
 		...cleanup.items
@@ -1006,7 +1013,8 @@ export function evaluate(snapshot, now = new Date()) {
 	const findings = globalFindings(snapshot, activeSessions);
 	context.globalKeys = new Set(findings.map((item) => item.key));
 	// Low disk space with no cleanup this round (a dry run, GitHub unavailable
-	// or a failed cleanup) leaves what was delivered for the next round.
+	// or a failed cleanup after the user was told) leaves what was delivered
+	// for the next round.
 	const evaluated = new Set(
 		snapshot.disk?.freeBytes < MIN_FREE_GIB * GIB && !snapshot.disk.cleanup
 			? []
@@ -2466,12 +2474,30 @@ export async function patrol({
 						cleanup: { freeBefore: before, items },
 					};
 				} catch (error) {
-					const message =
+					const message = (
 						error instanceof Error
 							? error.message.split("\n")[0]
-							: String(error);
+							: String(error)
+					).slice(0, 200);
 					if (!cleanup.removed) cleanup.skipped = `清理失败：${message}`;
 					errors.push(`cleanup: ${message}`);
+					// A cleanup that fails before the user heard of the low space
+					// tells the user, since nothing else will clean it. Once an
+					// item was delivered, a failed round leaves it as it is, as a
+					// round without a cleanup does.
+					const delivered = readJson(join(dir, "patrol", "sent.json"), {});
+					if (!Object.hasOwn(delivered, "human|disk")) {
+						let after = before;
+						try {
+							after = codex.freeBytes(diskPath);
+						} catch {
+							// Keep the space read before the cleanup.
+						}
+						snapshot.disk = {
+							freeBytes: after,
+							cleanup: { freeBefore: before, items: [], error: message },
+						};
+					}
 				}
 		}
 		snapshot.askDelivered = readJson(join(dir, "patrol", "asks.json"), {});

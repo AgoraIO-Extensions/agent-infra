@@ -224,3 +224,45 @@ test("a disk blocker registered before is resolved by the next round, and a new 
 		run.close();
 	}
 });
+
+test("a cleanup that fails while the space is low is one item for the user with the reason, withdrawn once the space recovers", async () => {
+	const world = {
+		sessions: { [OWNER]: { mtimeMs: Date.now() } },
+		freeBytes: 40 * GIB,
+		cleanupError: "gh: HTTP 502\nmore detail",
+	};
+	const run = harness(world);
+	try {
+		run.state("own", "601", "--session", OWNER);
+		const first = await run.round();
+		assert.deepEqual(world.cleaned, ["/checkout"]);
+		assert.deepEqual(first.errors, ["cleanup: gh: HTTP 502"]);
+		assert.equal(first.cleanup.skipped, "清理失败：gh: HTTP 502");
+		assert.equal(run.messages.length, 1);
+		const [message] = run.messages;
+		assert.match(
+			message,
+			/需要你：查看巡检的磁盘清理为何失败（可用空间 40 GiB，低于 50 GiB；`cleanup\.mjs --apply` 失败：gh: HTTP 502）。推荐：/,
+		);
+		assert.match(
+			message,
+			/。不做会怎样：.*各会话照常工作，不等这一项。可回退：是，查看清单不删除任何内容；没有答复期限。/,
+		);
+		assert.doesNotMatch(message, /more detail/);
+		assert.deepEqual(run.notices(OWNER), []);
+		// The same failure next round is not told again.
+		await run.round();
+		assert.equal(run.messages.length, 1);
+		// The space recovers: the item goes away.
+		world.cleanupError = undefined;
+		world.freeBytes = 60 * GIB;
+		const recovered = await run.round();
+		assert.equal(
+			recovered.findings.some((item) => item.key === "disk"),
+			false,
+		);
+		assert.equal(sent(run)["human|disk"], undefined);
+	} finally {
+		run.close();
+	}
+});
