@@ -5,6 +5,7 @@ import { paseoTemplateBinding, paseoTemplateEvidence } from "./paseo-template.mj
 import { createHash, createPrivateKey, randomUUID, type KeyObject } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
+import { writeSync } from "node:fs";
 import { readFile, mkdir, open, writeFile, lstat } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -16,6 +17,7 @@ import { createTemplateExecutionRenewal } from "./template-execution-renewal.mts
 import { assertTemplatePreflightPlacement, observedPreflightComputeInstance, observedTrialEciInstance, readTemplateServiceToken } from "./template-model-preflight.mjs";
 import { workloadControlResourcesEqualV1, withoutAcsStorageDefaultV1 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
 
+import { qualificationFailure } from "./template-preflight-failure-codes.mjs";
 import { sdkContainerResourcesMatch } from "./template-capacity-policy.ts";
 let stage = "configuration";
 let lastHttpStatus: number | undefined;
@@ -457,10 +459,32 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 		console.log(JSON.stringify({ status: "passed", scope: c.scope, imageDigest: c.imageDigest, executionId: id, outputDirectory: c.outputDirectory }));
 	} finally { clearTimeout(timeout); controller.abort(); }
 }
+const qualificationDiagnostics = process.argv.length === 5 && process.argv[3] === "--managed-port-forward" &&
+	process.argv[4] === "--qualification-diagnostics";
+const terminalStages = new Set(["accepted-failed", "actual-runtime-events", "model-facts-readback", "sdk-session-readback", "evidence-write"]);
+const podCheckStages = new Set(["ack-pod-image-source-check", "runtime-configuration-check", "runtime-receiver"]);
+
+function qualificationPhase() {
+	if (terminalStages.has(stage)) return "terminal-evidence";
+	if (stage === "actual-runtime-submit" || stage === "original-runtime-submit-unconfirmed") return "runtime-submit";
+	if (podCheckStages.has(stage)) return "pod-startup";
+	return "input-preparation";
+}
+
 async function preview() {
-	const managedForward = process.argv.length === 4 && process.argv[3] === "--managed-port-forward";
+	const managedForward = qualificationDiagnostics || process.argv.length === 4 && process.argv[3] === "--managed-port-forward";
 	if (!managedForward && process.argv.length !== 3) fail();
 	await runTemplatePreflightRuntime(process.argv[2], managedForward);
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)
-preview().catch((error: any) => { console.error(JSON.stringify({status:"failed",code:"TEMPLATE_REAL_MODEL_PREFLIGHT_FAILED",stage,lastHttpStatus,lastProtocolCode,errorName:error.name,causeCode:error.cause?.code,probeLine:error.stack?.split("\n")[2],issues:error.issues?.map((i:any)=>({code:i.code,path:i.path}))})); process.exitCode=1; }).finally(() => { if (process.connected) process.disconnect(); });
+preview().catch((error: any) => {
+	if (qualificationDiagnostics) {
+		// The parent reads only this dedicated pipe. Runner stdout and stderr are private.
+		try {
+			writeSync(4, qualificationFailure(qualificationPhase(), error) + "\n");
+		} catch {}
+	} else {
+		console.error(JSON.stringify({status:"failed",code:"TEMPLATE_REAL_MODEL_PREFLIGHT_FAILED",stage,lastHttpStatus,lastProtocolCode,errorName:error.name,causeCode:error.cause?.code,probeLine:error.stack?.split("\n")[2],issues:error.issues?.map((i:any)=>({code:i.code,path:i.path}))}));
+	}
+	process.exitCode=1;
+}).finally(() => { if (process.connected) process.disconnect(); });

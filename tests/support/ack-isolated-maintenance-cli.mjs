@@ -124,9 +124,11 @@ const encodedRelease = encode(
 const secretName = "ack4405-maintenance";
 const objects = {
 	"kube-system": {
+		kind: "Namespace",
 		metadata: metadata("kube-system", { uid: target.clusterUid }),
 	},
 	[namespace]: {
+		kind: "Namespace",
 		metadata: metadata(namespace, {
 			uid: target.namespaceUid,
 			labels: ownership,
@@ -238,6 +240,15 @@ function kube(args) {
 	}
 	assert.equal(format, "json");
 	assert.ok(Object.hasOwn(objects, name));
+	if (
+		name === "kube-system" &&
+		process.env.FIXTURE_QUALIFICATION_INPUT === "malformed"
+	)
+		return {
+			status: 0,
+			stdout: "private-marker: synthetic namespace body",
+			stderr: "",
+		};
 	return { status: 0, stdout: JSON.stringify(objects[name]), stderr: "" };
 }
 
