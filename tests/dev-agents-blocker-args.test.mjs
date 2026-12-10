@@ -139,6 +139,12 @@ test("blocker open refuses what it cannot use and writes no blocker", () => {
 				["--wait", "deployed:p1:5"],
 				/STATE_ISSUE_REQUIRED/,
 			],
+			// Low disk space is cleaned by the patrol, never waited on (#5485).
+			[
+				["disk", "--agent", "main"],
+				["--issue", "1"],
+				/STATE_BLOCKER_DISK: 磁盘不作为卡点，由巡检清理/,
+			],
 			[
 				["human-9", "--agent", "main", "--who", "user"],
 				[
@@ -167,7 +173,6 @@ test("blocker open refuses what it cannot use and writes no blocker", () => {
 			...["--wait", "deployed:p1:9007199254740991"],
 		);
 		run.state("blocker", "open", "pr-80", "--agent", "reviewer");
-		run.state("blocker", "open", "disk", "--agent", "main");
 		run.state(
 			...["blocker", "open", "leap-ok", "--agent", "main", "--issue", "1"],
 			...event,
@@ -177,7 +182,6 @@ test("blocker open refuses what it cannot use and writes no blocker", () => {
 			files(run),
 			[
 				...before,
-				"disk.json",
 				"event-ok.json",
 				"leap-ok.json",
 				"p1-ok.json",
@@ -249,16 +253,16 @@ test("the stricter parsing applies to blocker open only", () => {
 	try {
 		run.state("set", "80", "pr=#81");
 		assert.equal(JSON.parse(run.state("show", "080")).state.pr, "#81");
-		run.state("blocker", "open", "disk", "--agent", "main");
+		run.state("blocker", "open", "github", "--agent", "main");
 		run.state(
 			"blocker",
 			"update",
-			"disk",
+			"github",
 			"located",
 			"--conclusion",
 			"-- urgent",
 		);
-		assert.equal(run.blocker("disk").conclusion, "-- urgent");
+		assert.equal(run.blocker("github").conclusion, "-- urgent");
 		// A value starting with dashes is still a value in blocker open.
 		run.state(
 			...["blocker", "open", "dash-ok", "--agent", "main", "--issue", "1"],

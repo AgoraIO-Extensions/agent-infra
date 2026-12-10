@@ -120,7 +120,7 @@ HEAD。这一步运行的是本地 `main` 里的 hook，所以本地 `main` 至�
 同一 checkout 上并发的 git 操作由 git 自己的 checkout 保护（不丢提交与未提交改动），刷新不撤回它们。
 
 巡检用 `node scripts/dev-agents/patrol.mjs [--wake] [--notify '<shell 命令>'] [--dry-run]`。它只读 GitHub 与集群状态，
-只写本地状态，`--wake` 时另给停着的负责会话排不带内容的唤醒；不派单、不触发部署：
+只写本地状态，`--wake` 时另给停着的负责会话排不带内容的唤醒，磁盘可用空间不足时执行一次清理（见下文全局一项）；不派单、不触发部署：
 
 - 本仓库的 open Agent PR，每个 PR 一条发现 `pr-<n>`：超过 12 小时没有动静的 Draft、与 main 冲突、GitHub 判为 `BEHIND`
   （要求分支最新时落后 1 个提交即是）或落后超过 20 个提交（规则与 `pr-blockers.mjs` 共用）、正文或评论写明已被替代却未关闭、负责会话已归档或找不到；有 `pr-<n>` 卡点在等它时并入诊断结果。
@@ -135,8 +135,9 @@ HEAD。这一步运行的是本地 `main` 里的 hook，所以本地 `main` 至�
     排一条唤醒。需要派评审时只发上一条；有 `pr-<n>` 卡点（包括本轮解除的）或等待条件为 `pr:<n>` 的卡点在等这个 PR 时不发，由卡点解除唤醒。
     检查的结束时间随 PR 列表的同一次读取取回。部署运行只有经卡点（`deployed:` 或 `deploy-<目标>`）才和 Issue 关联，仍按卡点解除唤醒。
 - 本地状态中未解决的卡点（见 [ADR-0062](../adr/0062-blockers-declare-a-wait-condition.md)）：
-  - 内置卡点：`pr-<n>` 按 `pr-blockers.mjs` 重新诊断，`deploy-<目标>` 按 `queue-status.mjs --target` 重新读取，`disk`、`github`
-    按全局条件。PR 已关闭或没有阻塞项、部署目标最近一次写入（accept 不算）成功且没有进行中的写入时标为 resolved。排查超时的提醒
+  - 内置卡点：`pr-<n>` 按 `pr-blockers.mjs` 重新诊断，`deploy-<目标>` 按 `queue-status.mjs --target` 重新读取，`github`
+    按全局条件。PR 已关闭或没有阻塞项、部署目标最近一次写入（accept 不算）成功且没有进行中的写入时标为 resolved。磁盘不作为卡点：
+    `state.mjs blocker open disk` 被拒并说明由巡检清理，之前登记的 `disk` 卡点由下一轮巡检标为 resolved。排查超时的提醒
     随所在卡点的发现一起发：open Agent PR 的 `pr-<n>` 卡点并入该 PR 的发现，`deploy-<目标>` 随部署链发现，其他卡点发给等待它的会话。
   - `deploy-<目标>` 记下登记它的会话（`CODEX_THREAD_ID`）和登记时的 `--issue`。部署链失败只通知这个会话，失败的运行或它重跑的次数（attempt）变化时再通知；
     它不负责任何未关闭 Issue（例如派出的发布 Agent）时，通知登记时那个 Issue 的负责会话；那个会话也不在（包括该 Issue 已关闭）
@@ -171,8 +172,16 @@ HEAD。这一步运行的是本地 `main` 里的 hook，所以本地 `main` 至�
 - 生产与 p1 的部署：失败、被取消且没有排队、镜像同步未成功，或排队超过 60 分钟、运行超过 90 分钟的写入。目标有未解决的
   `deploy-<目标>` 卡点时随卡点发给登记方（见上文）；没有时只记入巡检结果，不发给会话，也不推送给人，生产部署链失败由
   [Daily 验收会话](../../.agents/skills/deliver/DAILY.md#每次唤醒)自己读取后派发布 Agent。
-- 全局：GitHub 凭证失效或配额用尽，磁盘剩余不足 50 GiB，macOS 的 launchd 环境设置了 `CODEX_CLI_PATH`
+- 全局：GitHub 凭证失效或配额用尽，磁盘清理后可用空间仍不足 50 GiB，macOS 的 launchd 环境设置了 `CODEX_CLI_PATH`
   （第三方 bridge 借它接管 Desktop 的 app-server，`codex_app` 工具和 Chrome 扩展会失效）。
+  - 磁盘不作为卡点：可用空间不足 50 GiB 时，巡检从它的 checkout 执行一次 `cleanup.mjs --apply`（只删除安全项，见下文清理一节；
+    `--dry-run` 与本轮 GitHub 不可用时不执行），巡检结果的 `cleanup` 写明删除、删除失败与保留的项，以及清理前后的可用空间。各会话照常
+    新建 worktree、构建镜像和启动本地集群，不为磁盘登记卡点或人工事项。清理后仍不足 50 GiB 时给人一项，不发给会话：按 ADR-0064
+    写明请求、清理结果、剩下要人确认的项（清单保留的项与删除失败的项，例如有未提交改动或未合入的 worktree，最多列 10 项）、
+    推荐步骤、不做会怎样、巡检为什么不能自己删、不可回退且没有答复期限。用户还没收到这一项时清理本身失败（例如 git 或 gh 调用报错），
+    同样给人一项，写明失败原因与推荐步骤（运行 `cleanup.mjs` 查看清单和报错），可回退且没有答复期限；已经送达后某一轮清理失败时保留原项。
+    可用空间回到 50 GiB 以上后撤回：本项从巡检结果中消失，
+    送达记录遗忘，再出现时重新送达；没有执行清理的一轮（`--dry-run`、GitHub 不可用，或送达后清理失败）保留已送达的记录。
 - Codex 唤醒：有未 resume 的唤醒仍在 Codex 队列里（读不到队列时按仍在算），或用 `codex://` 深链接打开线程 5 分钟后的巡检读到
   唤醒仍在队列里（只计 active 或 idle 的 Codex 会话）：给人一项，按 ADR-0064 写明请求、等待的会话（带它负责的 Issue）、唤醒排上的
   时间与是否打开过深链接、推荐步骤（在 Codex Desktop 打开这些线程，Codex CLI 的线程用 `codex resume <线程 ID>` 重新打开）、不做会
@@ -265,8 +274,9 @@ Codex 队列里（只读查询 `$CODEX_HOME/queue_1.sqlite`，不写入）时不
 
 清理用 `node scripts/dev-agents/cleanup.mjs [--kubeconfig <文件>]`：它扫描 worktree、本地分支与对应 PR 的状态，以及集群中的
 namespace 和 PVC，默认只输出清单。`--apply` 只删除没有未提交改动、3 天内没有切换或提交、对应 PR 已合入（或提交已在
-main 中的 detached checkout）的 worktree，已合入 PR 且提交一致的本地分支，以及目录已不存在的 worktree 记录；
-namespace 与 PVC 只列出，删除需要人确认，生产与预览 namespace 不会出现在清单中。
+main 中的 detached checkout）的 worktree，已合入 PR 且提交一致的本地分支，以及目录已不存在的 worktree 记录；这些安全项
+不逐次等用户确认，可用空间不足 50 GiB 时由巡检执行 `--apply`（见上文全局一项）。namespace 与 PVC 只列出，删除需要人确认，
+生产与预览 namespace 不会出现在清单中。
 
 本地状态（进度、Issue 负责关系、卡点记录）用 `node scripts/dev-agents/state.mjs --help` 查看用法，目录默认
 `~/.local/state/dev-agents/agent-infra`，只写脱敏内容。

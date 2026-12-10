@@ -7,7 +7,8 @@
 // notice whose finding went away is withdrawn. With --wake a stopped owner
 // with a new notice gets one content-free wake-up. When an owning session can
 // no longer work, it writes a takeover request that the heartbeat turns into
-// a new Desktop thread. It never writes GitHub, never dispatches work and
+// a new Desktop thread. Low disk space is cleaned with `cleanup.mjs --apply`,
+// never a reason to stop. It never writes GitHub, never dispatches work and
 // never triggers deploys.
 
 import { execFileSync, spawnSync } from "node:child_process";
@@ -31,6 +32,7 @@ import {
 	parseClaimBlock,
 	resolveIssueClaimDiagnostics,
 } from "../../.github/scripts/pr-gates.mjs";
+import { apply as applyCleanup, scan as scanCleanup } from "./cleanup.mjs";
 import { refreshDetachedCheckout, repositoryRoot } from "./hook.mjs";
 import {
 	BRANCH_KINDS,
@@ -99,6 +101,8 @@ export const TAKEOVER_GRACE_MINUTES = 30;
 // waited this long unread (#5317).
 export const BACKLOG_HOURS = 2;
 export const MIN_FREE_GIB = 50;
+// The items left after a cleanup that the user's item lists by name.
+const CLEANUP_LISTED = 10;
 // A wake-up still in Codex's queue this long after a deep link opened its
 // thread is told to the user (#5473).
 export const DEEP_LINK_WAIT_MINUTES = 5;
@@ -778,7 +782,10 @@ function blockerFinding(record, context, now) {
 			human: false,
 		};
 	}
-	if (key === "disk" || key === "github") {
+	// Low disk space is no blocker: the patrol cleans it and tells the user what
+	// is left (#5485), so a `disk` blocker registered before is resolved.
+	if (key === "disk") return { resolve: "巡检：磁盘不作为卡点，由巡检清理" };
+	if (key === "github") {
 		const cleared = !context.globalKeys.has(key);
 		return cleared ? { resolve: "巡检：条件已恢复" } : null;
 	}
@@ -860,21 +867,9 @@ function globalFindings(snapshot, activeSessions) {
 			),
 			human: false,
 		});
-	if (snapshot.disk && snapshot.disk.freeBytes < MIN_FREE_GIB * GIB)
-		findings.push({
-			key: "disk",
-			state: "low",
-			text: line(
-				"磁盘",
-				[
-					`剩余 ${Math.floor(snapshot.disk.freeBytes / GIB)} GiB，低于 ${MIN_FREE_GIB} GiB`,
-				],
-				[
-					"不要新建 worktree、构建镜像或启动本地集群",
-					"用 `node scripts/dev-agents/cleanup.mjs` 列出可清理项，由用户确认后 `--apply`",
-				],
-			),
-		});
+	const disk = snapshot.disk;
+	if (disk?.cleanup && disk.freeBytes < MIN_FREE_GIB * GIB)
+		findings.push(diskFinding(disk));
 	// A third-party bridge points Desktop at its own app-server through this
 	// launchd variable; codex_app tools and the Chrome extension then fail.
 	if (snapshot.codexCliPath)
@@ -906,6 +901,49 @@ const isoTime = (at) => {
 	const time = Date.parse(at ?? "");
 	return Number.isFinite(time) ? utcNow(new Date(time)) : "未知时间";
 };
+
+const gib = (bytes) => Math.floor(bytes / GIB);
+const cleanupTarget = (item) => item.path ?? item.branch ?? item.namespace;
+// What the patrol result says about one item of the cleanup.
+const cleanupEntry = (item) => ({
+	type: item.type,
+	target: cleanupTarget(item),
+	reason: item.reason,
+	...(item.error ? { error: item.error } : {}),
+});
+
+// diskFinding() asks the user about what `cleanup.mjs --apply` left while the
+// space is still low after it (#5485), or about why the cleanup itself failed:
+// the cleanup removes only what is safe, and the rest needs a person. Sessions keep working, so it is written for
+// the user only (ADR-0064), and goes away once the space recovers.
+function diskFinding({ freeBytes, cleanup }) {
+	if (cleanup.error)
+		return {
+			key: "disk",
+			state: "cleanup-failed",
+			text: `需要你：查看巡检的磁盘清理为何失败（可用空间 ${gib(freeBytes)} GiB，低于 ${MIN_FREE_GIB} GiB；\`cleanup.mjs --apply\` 失败：${cleanup.error}）。推荐：在仓库根目录运行 \`node scripts/dev-agents/cleanup.mjs\` 查看清单和报错，修复后由下一轮巡检再清理；清单之外的大文件（例如 Docker 镜像与构建缓存）也可以清理。不做会怎样：可用空间继续低于 ${MIN_FREE_GIB} GiB，本地构建、镜像与集群可能因空间不足失败；各会话照常工作，不等这一项。可回退：是，查看清单不删除任何内容；没有答复期限。处理后不用答复：可用空间回到 ${MIN_FREE_GIB} GiB 以上后巡检撤回本项。`,
+			sessions: [],
+		};
+	const removed = cleanup.items.filter((item) => item.done === true);
+	const left = [
+		...cleanup.items
+			.filter((item) => item.done === false)
+			.map((item) => `${cleanupTarget(item)}（删除失败：${item.error}）`),
+		...cleanup.items
+			.filter((item) => item.action === "keep")
+			.map((item) => `${cleanupTarget(item)}（${item.reason}）`),
+	];
+	const listed =
+		left.length === 0
+			? "清单里没有剩下的项"
+			: `剩下 ${left.length} 项要人确认：${left.slice(0, CLEANUP_LISTED).join("、")}${left.length > CLEANUP_LISTED ? " 等" : ""}`;
+	return {
+		key: "disk",
+		state: "after-cleanup",
+		text: `需要你：确认磁盘清理清单里剩下的项能否删除（可用空间 ${gib(freeBytes)} GiB，低于 ${MIN_FREE_GIB} GiB；巡检已执行 \`cleanup.mjs --apply\`，从 ${gib(cleanup.freeBefore)} GiB 起删除 ${removed.length} 项；${listed}）。推荐：用 \`node scripts/dev-agents/cleanup.mjs [--kubeconfig <文件>]\` 查看当前清单，删除确认不再需要的项；清单之外的大文件（例如 Docker 镜像与构建缓存）也可以清理。不做会怎样：可用空间继续低于 ${MIN_FREE_GIB} GiB，本地构建、镜像与集群可能因空间不足失败；各会话照常工作，不等这一项。巡检不能自己删：\`cleanup.mjs\` 只删除没有未提交改动、3 天内没有切换或提交、PR 已合入的 worktree 与分支，剩下的项可能有未提交改动、未合入的提交或仍在使用，namespace 与 PVC 只列出。可回退：否，删除不可恢复；没有答复期限。处理后不用答复：可用空间回到 ${MIN_FREE_GIB} GiB 以上后巡检撤回本项。`,
+		sessions: [],
+	};
+}
 
 // wakeFinding() asks the user to let stopped sessions run their wake-ups: a
 // wake-up `codex queue` could not resume the thread for, or one still queued
@@ -974,7 +1012,14 @@ export function evaluate(snapshot, now = new Date()) {
 	];
 	const findings = globalFindings(snapshot, activeSessions);
 	context.globalKeys = new Set(findings.map((item) => item.key));
-	const evaluated = new Set(["disk"]);
+	// Low disk space with no cleanup this round (a dry run, GitHub unavailable
+	// or a failed cleanup after the user was told) leaves what was delivered
+	// for the next round.
+	const evaluated = new Set(
+		snapshot.disk?.freeBytes < MIN_FREE_GIB * GIB && !snapshot.disk.cleanup
+			? []
+			: ["disk"],
+	);
 	if (snapshot.codexCliPath !== undefined) evaluated.add("codex-bridge");
 	if (snapshot.codexWake !== undefined) evaluated.add("codex-wake");
 	const unsettled = [];
@@ -2237,8 +2282,9 @@ export async function githubAdapter({ dir = stateDir() } = {}) {
 
 // codexDesktopAdapter() is everything one patrol round reads from or sends to this
 // machine's Codex Desktop: rollouts, goals, the launchd environment, free disk
-// space and `codex queue` (which opens a Desktop thread it could not resume
-// through its deep link). Tests pass a fake with the same methods.
+// space, the cleanup of local leftovers and `codex queue` (which opens a
+// Desktop thread it could not resume through its deep link). Tests pass a fake
+// with the same methods.
 export function codexDesktopAdapter() {
 	const home = codexHome();
 	return {
@@ -2252,6 +2298,15 @@ export function codexDesktopAdapter() {
 		freeBytes: (path) => {
 			const free = statfsSync(path);
 			return free.bavail * free.bsize;
+		},
+		// `cleanup.mjs --apply` from the checkout: every item of its list, the
+		// ones it applied with `done` (and `error` when that failed).
+		cleanup: (cwd) => {
+			const items = scanCleanup({ cwd });
+			return [
+				...applyCleanup(items, cwd),
+				...items.filter((item) => item.action === "keep"),
+			];
 		},
 		queue: codexQueue({ home }),
 		// Whether Codex's queue holds a wake-up for the thread; null when the
@@ -2392,6 +2447,59 @@ export async function patrol({
 		};
 		snapshot.disk = { freeBytes: codex.freeBytes(diskPath) };
 		snapshot.github = github.status();
+		// Low disk space is cleaned, never a reason to stop (#5485): the round
+		// runs `cleanup.mjs --apply` once, and the user hears what it left. A dry
+		// run does not clean, nor does a round GitHub cannot answer: the cleanup
+		// reads the PRs.
+		let cleanup = null;
+		if (snapshot.disk.freeBytes < MIN_FREE_GIB * GIB) {
+			const before = snapshot.disk.freeBytes;
+			cleanup = { before: gib(before) };
+			if (dryRun) cleanup.skipped = "dry-run 不执行清理";
+			else if (snapshot.github.error)
+				cleanup.skipped = "GitHub 本轮不可用，没有执行清理";
+			else
+				try {
+					const items = codex.cleanup(checkout);
+					const entries = (keep) => items.filter(keep).map(cleanupEntry);
+					Object.assign(cleanup, {
+						removed: entries((item) => item.done === true),
+						failed: entries((item) => item.done === false),
+						kept: entries((item) => item.action === "keep"),
+					});
+					const after = codex.freeBytes(diskPath);
+					cleanup.after = gib(after);
+					snapshot.disk = {
+						freeBytes: after,
+						cleanup: { freeBefore: before, items },
+					};
+				} catch (error) {
+					const message = (
+						error instanceof Error
+							? error.message.split("\n")[0]
+							: String(error)
+					).slice(0, 200);
+					if (!cleanup.removed) cleanup.skipped = `清理失败：${message}`;
+					errors.push(`cleanup: ${message}`);
+					// A cleanup that fails before the user heard of the low space
+					// tells the user, since nothing else will clean it. Once an
+					// item was delivered, a failed round leaves it as it is, as a
+					// round without a cleanup does.
+					const delivered = readJson(join(dir, "patrol", "sent.json"), {});
+					if (!Object.hasOwn(delivered, "human|disk")) {
+						let after = before;
+						try {
+							after = codex.freeBytes(diskPath);
+						} catch {
+							// Keep the space read before the cleanup.
+						}
+						snapshot.disk = {
+							freeBytes: after,
+							cleanup: { freeBefore: before, items: [], error: message },
+						};
+					}
+				}
+		}
 		snapshot.askDelivered = readJson(join(dir, "patrol", "asks.json"), {});
 		if (snapshot.github.error === "network")
 			errors.push(`github: ${snapshot.github.detail}`);
@@ -2817,6 +2925,7 @@ export async function patrol({
 				}),
 			),
 			resolutions,
+			cleanup,
 			delivery: { ...delivery, notices },
 			wakes: [...queuedWakes].map((session) => ({ session })),
 			takeover: pendingTakeovers(takeover?.requests).map(
@@ -2863,6 +2972,23 @@ export function formatReport(report) {
 	}
 	for (const item of report.resolutions)
 		lines.push(`- 已解决卡点 ${item.key}：${item.conclusion}`);
+	const cleanup = report.cleanup;
+	const targets = (entries) =>
+		entries.length > 0
+			? `（${entries.map((item) => `${item.target}${item.error ? `：${item.error}` : ""}`).join("、")}）`
+			: "";
+	if (cleanup?.skipped)
+		lines.push(
+			`- 磁盘：可用空间 ${cleanup.before} GiB，低于 ${MIN_FREE_GIB} GiB；${cleanup.skipped}`,
+		);
+	else if (cleanup)
+		lines.push(
+			`- 磁盘清理：可用空间 ${cleanup.before} GiB，低于 ${MIN_FREE_GIB} GiB，已执行 cleanup.mjs --apply：删除 ${cleanup.removed.length} 项${targets(cleanup.removed)}${
+				cleanup.failed.length > 0
+					? `，失败 ${cleanup.failed.length} 项${targets(cleanup.failed)}`
+					: ""
+			}；清理后可用空间 ${cleanup.after ?? "未知"} GiB，剩下要人确认 ${cleanup.kept.length + cleanup.failed.length} 项`,
+		);
 	const owners = report.owners;
 	if (
 		owners &&
@@ -2907,7 +3033,7 @@ const usage = `用法：node scripts/dev-agents/patrol.mjs [--refresh] [--wake] 
   --refresh  先按开发 Harness 的刷新规则刷新脚本所在的 checkout（干净且停在 detached HEAD 或本地 main 时切到最新 main 的 detached HEAD），供下一轮使用。
   --wake     负责会话停着且有新的需要它处理的通知（卡点解除、到复查时间、补登记提醒、需派评审或检查结束）时，用 \`codex queue --resume\` 排一条不带内容的唤醒，通知由它的 hook 注入；未能 resume 的 Codex Desktop 线程用 \`open "codex://threads/<线程 ID>"\` 打开一次。\`CODEX_BIN\` 可指定 codex 路径，\`CODEX_OPEN_BIN\` 可替换 \`open\`。
   --notify   需要人处理的事项通过该命令发送，消息从 stdin 传入；同一事项同一状态只发送一次。
-  --dry-run  只输出发现、将写入与撤回的通知和将唤醒的会话，不写通知、不发送、不唤醒、不更新卡点和接替请求。
+  --dry-run  只输出发现、将写入与撤回的通知和将唤醒的会话，不写通知、不发送、不唤醒、不更新卡点和接替请求，也不执行磁盘清理。
   --takeover-check 开接替对话前重新核对认领与本地负责关系；退出码 0 时输出一行 JSON（prompt、issues），只用其中的 prompt 开对话，否则请求退回等待。
   --takeover-done  记录已为 patrol/takeover.json 中的失效会话开出接替对话。`;
 
