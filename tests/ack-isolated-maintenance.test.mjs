@@ -618,18 +618,30 @@ function maintenanceFixture(
 				);
 			}
 			const nativeTemp = mkdtempSync(join(directory, "preflight-"));
-			const malformedRunnerJob =
-				recoveryWindow.mode === "malformed-runner-job" &&
+			const runnerFault =
+				[
+					"malformed-runner-job",
+					"runner-aborted-before-handoff",
+					"runner-aborted-after-acceptance",
+				].includes(recoveryWindow.mode) &&
 				`data:text/javascript,${encodeURIComponent(`
-					import fs from "node:fs/promises";
-					import { basename } from "node:path";
-					import { syncBuiltinESMExports } from "node:module";
-					const writeFile = fs.writeFile;
-					fs.writeFile = (path, data, options) => writeFile(
-						path, basename(path) === "runner-job.json" ? "{synthetic private payload" : data, options,
-					);
-					syncBuiltinESMExports();
-				`)}`;
+				import fs from "node:fs/promises";
+				import { basename } from "node:path";
+				import { syncBuiltinESMExports } from "node:module";
+				const mode = ${JSON.stringify(recoveryWindow.mode)};
+				const runner = process.argv[1]?.endsWith("/template-model-preflight-runner.mts");
+				if (runner && mode === "runner-aborted-before-handoff") process.kill(process.pid, "SIGTERM");
+				const writeFile = fs.writeFile;
+				fs.writeFile = async (path, data, options) => {
+					const file = basename(path);
+					await writeFile(path, mode === "malformed-runner-job" && file === "runner-job.json" ? "{synthetic private payload" : data, options);
+					if (runner && mode === "runner-aborted-after-acceptance" && file === "in-flight.json") {
+						process.kill(process.pid, "SIGTERM");
+						await new Promise(() => {});
+					}
+				};
+				syncBuiltinESMExports();
+			`)}`;
 			try {
 				const result = runNative("native template preflight", file, args, {
 					...options,
@@ -639,8 +651,8 @@ function maintenanceFixture(
 						KUBECACHEDIR: join(directory, "kube-cache"),
 						PATH: process.env.PATH,
 						TMPDIR: nativeTemp,
-						...(malformedRunnerJob && {
-							NODE_OPTIONS: "--import=" + malformedRunnerJob,
+						...(runnerFault && {
+							NODE_OPTIONS: "--import=" + runnerFault,
 						}),
 					},
 					// Give the native 30s port-forward wait room for fixture setup and teardown.
@@ -1579,6 +1591,8 @@ describe("protected recovery qualification", () => {
 		"forward-failed",
 		"malformed-runtime-events",
 		"malformed-runner-job",
+		"runner-aborted-before-handoff",
+		"runner-aborted-after-acceptance",
 		"claim-changed",
 		"occupied",
 		"name-collision",
@@ -2076,6 +2090,18 @@ describe("protected recovery qualification", () => {
 			]);
 			assert.equal(facts.portForwardHandedOff, false);
 		}
+		if (
+			mode === "runner-aborted-before-handoff" ||
+			mode === "runner-aborted-after-acceptance"
+		) {
+			const handedOff = mode === "runner-aborted-after-acceptance";
+			const phase = handedOff ? "runtime-submit" : "pod-startup";
+			assert.deepEqual(fixture.stdout, []);
+			assert.equal(facts.portForwardHandedOff, handedOff);
+			assert.deepEqual(fixture.stderr, [
+				`ACK_4405_QUALIFICATION_FAILED stage=${phase} code=ABORTED`,
+			]);
+		}
 		if (mode === "malformed-runtime-events") {
 			assert.deepEqual(fixture.stdout, []);
 			assert.deepEqual(fixture.stderr, [
@@ -2291,6 +2317,7 @@ describe("protected recovery qualification", () => {
 				"foreign-resource",
 				"expired-publication",
 				"malformed-runtime-events",
+				"runner-aborted-after-acceptance",
 			].includes(mode)
 				? 1
 				: 0,
@@ -2337,6 +2364,15 @@ describe("protected recovery qualification", () => {
 				...Array(5).fill("create"),
 				...Array(5).fill("delete"),
 			],
+			...Object.fromEntries(
+				[
+					"runner-aborted-before-handoff",
+					"runner-aborted-after-acceptance",
+				].map((mode) => [
+					mode,
+					["patch", ...Array(5).fill("create"), ...Array(5).fill("delete")],
+				]),
+			),
 			"malformed-runner-job": [
 				"patch",
 				...Array(5).fill("create"),
@@ -2450,6 +2486,8 @@ describe("protected recovery qualification", () => {
 			fixture.stderr.includes("ACK_4405_CANDIDATE_OPERATION_EXISTS"),
 			fixture.stderr.join("\n"),
 		);
-		assert.deepEqual((await snapshot()).writes, facts.writes);
+		const repeated = await snapshot();
+		assert.deepEqual(repeated.writes, facts.writes);
+		assert.equal(repeated.submitCount, facts.submitCount);
 	}
 });

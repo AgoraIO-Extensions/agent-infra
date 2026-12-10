@@ -1289,7 +1289,8 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 				});
 				return 0;
 			}
-			setQualificationStage?.("pod-startup");
+			let runnerStage = "pod-startup";
+			setQualificationStage?.(runnerStage);
 			const io = singleAgent ? "ignore" : "inherit";
 			const child = spawn(process.execPath, ["--experimental-strip-types", runner, generatedJob,
 				"--managed-port-forward", ...(scope ? ["--qualification-diagnostics"] : [])],
@@ -1307,7 +1308,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 				if (scope && code !== 0) {
 					const parsed = readQualificationFailure(code, diagnostic);
 					runnerDiagnostic = parsed && parsed.stage !== "cleanup" ? parsed
-						: { stage: "pod-startup", code: signal ? "ABORTED" : "CHILD_EXIT" };
+						: { stage: runnerStage, code: signal ? "ABORTED" : "CHILD_EXIT" };
 				}
 				return code ?? 1;
 			});
@@ -1315,7 +1316,8 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 				const verified = await Promise.race([exited, once(child, "message").then(([message]) => message)]);
 				if (typeof verified === "number") return 1;
 				assert(verified?.podUid === measurementPod.metadata.uid, "PREFLIGHT_POD_IDENTITY_DRIFT");
-				setQualificationStage?.("runtime-submit");
+				runnerStage = "runtime-submit";
+				setQualificationStage?.(runnerStage);
 				portForward = await startPortForward();
 				await new Promise((resolve, reject) => child.send("port-forward-ready", error => error ? reject(error) : resolve()));
 				return await exited;
