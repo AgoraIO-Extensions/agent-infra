@@ -17,7 +17,7 @@ import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { CODEX_SESSION_EXECUTOR_ATTESTATION_ENV, CODEX_SESSION_EXECUTOR_BINDING_ENV, codexSessionExecutorAttestationV1, createCodexSessionExecutorBindingV1 } from "../../packages/agent-runtime/src/codex-session-executor-binding.ts";
-import { acsPodMetadataV1, observedComputeInstanceIdV1, validateSessionRuntimePlacementV1, withoutAcsStorageDefaultV1, workloadResourceConfigurationHashV1, validateCodexSessionExecutorResourcePolicyV1, validateWorkloadControlResourcesV1, sessionSandboxResourceCostsV1, resourceQuantityEqualsV1, workloadResourcesEqualV1, workloadControlResourcesEqualV1 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
+import { acsPodMetadataV1, observedComputeInstanceIdV1, validateSessionRuntimePlacementV1, withoutAcsPodStorageAllowanceV1, withoutAcsStorageDefaultV1, workloadResourceConfigurationHashV1, validateCodexSessionExecutorResourcePolicyV1, validateWorkloadControlResourcesV1, sessionSandboxResourceCostsV1, resourceQuantityEqualsV1, workloadResourcesEqualV1, workloadControlResourcesEqualV1 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
 import { readSingleAgentTemplateValidationInput, templatePreflightValidationReceipt } from "./template-validation.mjs";
 import { standardTemplateDefinitionsV1, templateValidationContextV1Schema } from "../../packages/model-catalog/dist/index.mjs";
 
@@ -825,14 +825,23 @@ export function observeTemplatePreflightLayout(job, expected, observed, pvc, ser
 	}
 	if (expected.pod.metadata.uid) sameLayout(observed.metadata?.uid, expected.pod.metadata.uid, layoutDrift("POD_UID"));
 	const comparison = structuredClone(observed.spec);
- const readResources = (container, expected) => job.sessionRuntimePlacement ? withoutAcsStorageDefaultV1(container.resources, expected) : container.resources;
+	const acs = job.sessionRuntimePlacement?.compute === "acs";
+	const acsSdkPodLayout = acs && job.transport === "paseo-sdk-pod" &&
+		expected.pod.spec.initContainers === undefined && expected.pod.spec.containers.length === 2 &&
+		Array.isArray(observed.spec.containers) && observed.spec.containers.length === 2;
+	const acsContainers = acsSdkPodLayout
+		? withoutAcsPodStorageAllowanceV1(observed.spec.containers.map((container) => container?.resources), expected.pod.spec.containers.map((container) => container.resources))
+		: [];
+	const readResources = (container, expected, index) => acsSdkPodLayout
+		? withoutAcsStorageDefaultV1(acsContainers[index] ?? container.resources, expected)
+		: container.resources;
 	// Only proven numeric aliases are normalized for comparison; receipts retain the raw readback.
 	for (const key of ["containers", "initContainers"]) {
 		const wanted = expected.pod.spec[key];
 		if (wanted === undefined) continue;
 		assert(Array.isArray(comparison[key]) && comparison[key].length === wanted.length, layoutDrift("CONTAINERS"));
 		for (const [index, container] of comparison[key].entries()) {
-			assert(workloadControlResourcesEqualV1(readResources(container, wanted[index].resources), wanted[index].resources), layoutDrift("CONTAINER_RESOURCES"));
+			assert(workloadControlResourcesEqualV1(readResources(container, wanted[index].resources, key === "containers" ? index : undefined), wanted[index].resources), layoutDrift("CONTAINER_RESOURCES"));
 			container.resources = structuredClone(wanted[index].resources);
 		}
 	}
@@ -858,6 +867,8 @@ export function observeTemplatePreflightLayout(job, expected, observed, pvc, ser
 		for (const [index, wanted] of value.entries())
 			for (const [field, item] of Object.entries(wanted)) assertProjection(comparison[key][index], { [field]: item }, containerDrift(field));
 	}
+	if (expected.pod.spec.initContainers === undefined)
+		assert(observed.spec.initContainers === undefined, layoutDrift("CONTAINERS"));
 	const placement = assertTemplatePreflightPlacement(job, observed, node);
 	assert(!observed.spec.hostPID && !observed.spec.hostIPC && !observed.spec.hostNetwork && !observed.spec.ephemeralContainers?.length, layoutDrift("POD_ISOLATION"));
 	assert(observed.spec.runtimeClassName === undefined, layoutDrift("RUNTIME_CLASS"));
@@ -877,7 +888,7 @@ export function observeTemplatePreflightLayout(job, expected, observed, pvc, ser
 		}
 		sameLayout(container.securityContext.privileged ?? false, false, layoutDrift("CONTAINER_SECURITY_CONTEXT"));
 		sameLayout(container.securityContext.procMount ?? "Default", "Default", layoutDrift("CONTAINER_SECURITY_CONTEXT"));
-		assert(workloadControlResourcesEqualV1(readResources(container, wanted.resources), wanted.resources), layoutDrift("CONTAINER_RESOURCES"));
+		assert(workloadControlResourcesEqualV1(readResources(container, wanted.resources, index), wanted.resources), layoutDrift("CONTAINER_RESOURCES"));
 		sameLayout(container.securityContext.capabilities.add?.length ?? 0, 0, layoutDrift("CONTAINER_SECURITY_CONTEXT"));
 		for (const [key, value] of Object.entries(container.securityContext)) {
 			if (key in wanted.securityContext) continue;

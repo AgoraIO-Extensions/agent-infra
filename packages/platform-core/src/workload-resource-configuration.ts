@@ -250,6 +250,63 @@ export function withoutAcsStorageDefaultV1<
 	return { ...resources, requests };
 }
 
+type ContainerStorageResourcesV1 = {
+	requests?: Readonly<Record<string, string>>;
+	limits?: Readonly<Record<string, string>>;
+};
+
+/**
+ * ACS grants a Pod 30Gi of ephemeral storage. When every rendered container
+ * requests less in total, it raises the first container's request to the
+ * remainder and drops its limit; other containers and resources stay as rendered.
+ */
+export function withoutAcsPodStorageAllowanceV1<
+	T extends ContainerStorageResourcesV1 | undefined,
+>(
+	observed: readonly T[],
+	expected: readonly ContainerStorageResourcesV1[],
+): readonly T[] {
+	const key = "ephemeral-storage";
+	const [first] = observed;
+	const request = expected[0]?.requests?.[key];
+	const limit = expected[0]?.limits?.[key];
+	if (
+		expected.length < 2 ||
+		observed.length !== expected.length ||
+		!first?.limits ||
+		first.limits[key] !== undefined ||
+		request === undefined ||
+		limit === undefined
+	)
+		return observed;
+	let remainder: readonly [bigint, bigint] = [30n * 1024n ** 3n, 1n];
+	for (const resources of expected.slice(1)) {
+		const other = quantityRatioV1(resources.requests?.[key] ?? "");
+		if (!other) return observed;
+		remainder = [
+			remainder[0] * other[1] - other[0] * remainder[1],
+			remainder[1] * other[1],
+		];
+	}
+	const rendered = quantityRatioV1(request);
+	const actual = quantityRatioV1(first.requests?.[key] ?? "");
+	if (
+		!rendered ||
+		!actual ||
+		rendered[0] * remainder[1] >= remainder[0] * rendered[1] ||
+		actual[0] * remainder[1] !== remainder[0] * actual[1]
+	)
+		return observed;
+	return [
+		{
+			...first,
+			requests: { ...first.requests, [key]: request },
+			limits: { ...first.limits, [key]: limit },
+		} as T,
+		...observed.slice(1),
+	];
+}
+
 export interface WorkloadControlResourcesV1 {
 	readonly requests: {
 		readonly cpu: string;

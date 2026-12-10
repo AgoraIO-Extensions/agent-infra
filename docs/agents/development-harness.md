@@ -139,11 +139,11 @@ HEAD。这一步运行的是本地 `main` 里的 hook，所以本地 `main` 至�
     按全局条件。PR 已关闭或没有阻塞项、部署目标最近一次写入（accept 不算）成功且没有进行中的写入时标为 resolved。排查超时的提醒
     随所在卡点的发现一起发：open Agent PR 的 `pr-<n>` 卡点并入该 PR 的发现，`deploy-<目标>` 随部署链发现，其他卡点发给等待它的会话。
   - `deploy-<目标>` 记下登记它的会话（`CODEX_THREAD_ID`）和登记时的 `--issue`。部署链失败只通知这个会话，失败的运行或它重跑的次数（attempt）变化时再通知；
-    它不负责任何未关闭 Issue（例如派出的发布 Agent）时，通知登记时那个 Issue 的负责会话；那个会话也不在时，通知最早用
-    `deployed:<目标>:*` 等这个目标的 Issue 的负责会话；更早登记、没有记下这两项的卡点，再退到第一个等待 Issue 的负责会话。
-    其他等待方只在卡点解除时被叫回。
+    它不负责任何未关闭 Issue（例如派出的发布 Agent）时，通知登记时那个 Issue 的负责会话；那个会话也不在（包括该 Issue 已关闭）
+    时不再通知别的会话。更早登记、没有记下这两项的卡点，通知第一个等待 Issue 的负责会话。其他等待方（包括用 `deployed:<目标>:*`
+    等这个目标的 Issue）只在卡点解除或自己的等待条件满足时被叫回。
   - 其他卡点按登记时声明的等待条件（`--wait`）复查：`pr:<n>`（只指本仓库的 PR，其他仓库的 PR 用 `event`）与 `pr-<n>` 同样判断，
-    `deployed:<目标>:<PR>` 在目标最近一次成功 deploy 的 Release Receipt 源提交包含该 PR 的合入提交时（accept、回执未知或 PR 未合入都不算），
+    `deployed:<目标>:<PR>` 在目标最近一次成功 deploy 的 Release Receipt 源提交包含该 PR 的合入提交时（accept、之后的 destroy、回执未知或 PR 未合入都不算），
     `issue:<n>` 在 GitHub 明确返回该 Issue 已关闭时、`blocker:<key>` 在被引用的卡点存在且已解除时标为 resolved；编号不存在、是 PR、
     本轮没读到或被引用的卡点不存在时保持等待，并记入本轮错误。写入解除结果时，若卡点在巡检读取后被重新登记（`updatedAt` 或等待条件
     变了），保留新的登记，巡检报告也不列为已解决。巡检每轮的 GitHub 读取对同一请求只发一次，失败的也不重发（PR 合入提交与 compare 另走
@@ -168,7 +168,9 @@ HEAD。这一步运行的是本地 `main` 里的 hook，所以本地 `main` 至�
 - 负责会话的工作目录已不存在（rollout 最后一个回合的工作目录被删除，例如所在的 worktree 已被清理）：给该会话一条通知，写明目录、
   它负责的 Issue 和处理方式（`cd` 到仍存在的 worktree，或从最新 main 新建一个），同一目录只发一次；目录仍不存在时每轮巡检结果都保留
   这条发现，并在 [Daily 汇总](../../.agents/skills/deliver/DAILY.md#验收轮)列出。
-- 生产与 p1 的部署：失败、被取消且没有排队、镜像同步未成功，或排队超过 60 分钟、运行超过 90 分钟的写入。
+- 生产与 p1 的部署：失败、被取消且没有排队、镜像同步未成功，或排队超过 60 分钟、运行超过 90 分钟的写入。目标有未解决的
+  `deploy-<目标>` 卡点时随卡点发给登记方（见上文）；没有时只记入巡检结果，不发给会话，也不推送给人，生产部署链失败由
+  [Daily 验收会话](../../.agents/skills/deliver/DAILY.md#每次唤醒)自己读取后派发布 Agent。
 - 全局：GitHub 凭证失效或配额用尽，磁盘剩余不足 50 GiB，macOS 的 launchd 环境设置了 `CODEX_CLI_PATH`
   （第三方 bridge 借它接管 Desktop 的 app-server，`codex_app` 工具和 Chrome 扩展会失效）。
 - Codex 唤醒：有未 resume 的唤醒仍在 Codex 队列里（读不到队列时按仍在算），或用 `codex://` 深链接打开线程 5 分钟后的巡检读到
@@ -271,5 +273,5 @@ namespace 与 PVC 只列出，删除需要人确认，生产与预览 namespace 
 
 PR Gate 的跳过理由见该 PR 的 GitHub Actions Summary。复现性质测试时，在对应提交使用
 `PROPERTY_SEED=<seed> node scripts/gate-properties.mjs full`。也可以用 `node tests/properties/run.mjs <样本文件>` 回放失败输入。
-用 `node deploy/release/queue-status.mjs <Actions运行编号>` 回读目标队列和候选；用 `--target <production|p1>` 查看目标为何没有推进：在跑与排队的写入、最近一次写入（accept 只核对已部署的版本，不算写入）、最近一次失败的 job、步骤和错误码（含该步骤输出中的错误码）、最近一次成功 deploy 的 Release Receipt 记下的版本与源提交（生产读 apply 回执 artifact，预览槽位读写入 job 日志末尾的回读结果；读不到时写明原因）、镜像同步状态，以及上次成功部署后合入的 PR。发布门禁见
+用 `node deploy/release/queue-status.mjs <Actions运行编号>` 回读目标队列和候选；用 `--target <production|p1>` 查看目标为何没有推进：在跑与排队的写入、最近一次写入（accept 只核对已部署的版本，不算写入）、最近一次失败的 job、步骤和错误码（含该步骤输出中的错误码）、最近一次成功 deploy 的 Release Receipt 记下的版本与源提交（生产读 apply 回执 artifact，预览槽位读写入 job 日志末尾的回读结果；读不到时写明原因；预览槽位之后成功 destroy 时写明已销毁，destroy 开始后没有成功结束时要求用 status 回读）、镜像同步状态，以及上次成功部署后合入的 PR。发布门禁见
 [工作流 Spec §10](../architecture/SPEC-ai-native-development-workflow.md)。

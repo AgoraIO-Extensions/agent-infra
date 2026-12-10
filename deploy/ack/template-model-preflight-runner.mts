@@ -16,7 +16,7 @@ import { createTemplateExecutionRenewal } from "./template-execution-renewal.mts
 import { assertTemplatePreflightPlacement, observedPreflightComputeInstance, observedTrialEciInstance, readTemplateServiceToken } from "./template-model-preflight.mjs";
 import { workloadControlResourcesEqualV1, withoutAcsStorageDefaultV1 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
 
-import {piContainerResources} from "../../packages/platform-core/src/workload-resource-configuration.ts";
+import { sdkContainerResourcesMatch } from "./template-capacity-policy.ts";
 let stage = "configuration";
 let lastHttpStatus: number | undefined;
 let lastProtocolCode: string | undefined;
@@ -122,12 +122,12 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
  const command="/bin/sh",commandArgs=["./start-runtime-host.sh"];
  const allocation = c.resources ?? {requests:{cpu:"100m",memory:"128Mi"},limits:c.expectedResourceLimits};
  const companionMode = c.transport==="paseo-sdk-pod";
+ const acs = (c.sessionRuntimePlacement as { compute?: unknown } | undefined)?.compute === "acs";
  const sdkBinding = c.transport === undefined ? undefined : paseoTemplateBinding(c.templateId, c.transport);
  if(companionMode && (pod.spec.containers.length!==2 || pod.spec.containers[1].name!==sdkBinding?.companionName || pod.spec.containers[1].image!==c.imageReference ||
-	!workloadControlResourcesEqualV1(c.sessionRuntimePlacement ? withoutAcsStorageDefaultV1(pod.spec.containers[1].resources, piContainerResources(allocation,"pi",c.companionCpuLimitPercent)) : pod.spec.containers[1].resources,piContainerResources(allocation,"pi",c.companionCpuLimitPercent)) ||
-	!workloadControlResourcesEqualV1(c.sessionRuntimePlacement ? withoutAcsStorageDefaultV1(pod.spec.containers[0].resources, piContainerResources(allocation,"host",c.companionCpuLimitPercent)) : pod.spec.containers[0].resources,piContainerResources(allocation,"host",c.companionCpuLimitPercent)))) fail();
+	!sdkContainerResourcesMatch(pod.spec.containers.map((container:any)=>container.resources), allocation, c.sessionRuntimePlacement, c.companionCpuLimitPercent))) fail();
  const observedResourceLimits=pod.spec.containers[0].resources.limits;
- if(!companionMode && (c.resources !== undefined ? !workloadControlResourcesEqualV1(c.sessionRuntimePlacement ? withoutAcsStorageDefaultV1(pod.spec.containers[0].resources, c.resources) : pod.spec.containers[0].resources, c.resources) : observedResourceLimits.cpu!==c.expectedResourceLimits.cpu || observedResourceLimits.memory!==c.expectedResourceLimits.memory)) fail();
+ if(!companionMode && (c.resources !== undefined ? !workloadControlResourcesEqualV1(acs ? withoutAcsStorageDefaultV1(pod.spec.containers[0].resources, c.resources) : pod.spec.containers[0].resources, c.resources) : observedResourceLimits.cpu!==c.expectedResourceLimits.cpu || observedResourceLimits.memory!==c.expectedResourceLimits.memory)) fail();
 
  const nonSecretEnvironment=(name:string)=>{
   if(!["AGENT_INFRA_RUNTIME_MODEL_CONFIG","AGENT_INFRA_RUNTIME_AGENT_ID","AGENT_INFRA_RUNTIME_DRIVER"].includes(name)) fail();

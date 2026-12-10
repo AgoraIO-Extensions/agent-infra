@@ -341,22 +341,20 @@ function pullFinding(
 
 // registrarSessions() is who hears about a failing deploy chain: the session
 // that registered the blocker when it owns an open Issue, otherwise (a
-// dispatched Agent owns none) the owner of the Issue it registered it for,
-// then the owner of the first Issue waiting for a PR to reach that target
-// (`deployed:`), and for a record from before registrars were kept, the owner
-// of the first Issue waiting on it, so a broken chain always reaches someone.
+// dispatched Agent owns none) the owner of the Issue it registered it for.
+// Only a record from before registrars were kept falls back to the owner of
+// the first Issue waiting on it; other waiters hear when it is resolved.
 function registrarSessions(record, context) {
 	const live = (id) => ["active", "idle"].includes(context.sessionStatus(id));
 	const owning = Object.values(context.owners).some(
 		(item) => item?.session === record.session,
 	);
 	if (record.session && owning && live(record.session)) return [record.session];
-	const target = record.key.slice("deploy-".length);
-	const owner = [
-		record.registeredFor,
-		...context.deployWaiters(target),
-		...(record.waiting ?? []),
-	]
+	const owner = (
+		record.session || record.registeredFor
+			? [record.registeredFor]
+			: (record.waiting ?? [])
+	)
 		.map((issue) => context.owners[issue]?.session)
 		.find((id) => id && live(id));
 	return owner ? [owner] : [];
@@ -950,17 +948,6 @@ export function evaluate(snapshot, now = new Date()) {
 		pullsRead: Array.isArray(snapshot.pulls),
 		mergeCommit: snapshot.mergeCommit ?? (() => null),
 		includes: snapshot.includes ?? (() => false),
-		// Issues waiting for a PR to reach a target, oldest blocker first.
-		deployWaiters: (target) =>
-			(snapshot.blockers ?? [])
-				.filter(
-					(record) =>
-						record.status !== "resolved" &&
-						record.wait?.kind === "deployed" &&
-						record.wait.target === target,
-				)
-				.sort((a, b) => Date.parse(a.claimedAt) - Date.parse(b.claimedAt))
-				.flatMap((record) => record.waiting ?? []),
 		deployStatus: snapshot.deployStatus,
 		issueOpen: snapshot.issueOpen ?? (() => undefined),
 		issueRead: snapshot.issueRead ?? (() => undefined),
@@ -1132,8 +1119,12 @@ export function evaluate(snapshot, now = new Date()) {
 						`在主会话派发布 Agent 排查：先 \`state.mjs blocker open deploy-${target} --agent releaser --issue <派单 Issue>\`，再看 \`node deploy/release/queue-status.mjs --target ${target}\``,
 					],
 				),
+				// No blocker names who hears about this target, so the finding
+				// stays in the patrol's result: only a registered person's task
+				// reaches the user (ADR-0062), and a waiter hears when its own
+				// condition is met.
 				sessions: [],
-				human: true,
+				human: false,
 			});
 		} catch (error) {
 			errors.push(
