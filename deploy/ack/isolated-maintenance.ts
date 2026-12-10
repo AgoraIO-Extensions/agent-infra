@@ -26,6 +26,8 @@ import {
 
 import { assertQualificationFresh, assertQualificationJob, qualificationAbsence, qualificationActor, qualificationGuardStamps, readQualificationScope, verifyQualificationWindow } from "./isolated-recovery-qualification.ts";
 
+import { formatQualificationFailure, qualificationFailure, readQualificationFailure } from "./template-preflight-failure-codes.mjs";
+
 const repository = "AgoraIO-Extensions/agent-infra";
 const namespace = "ack-community-m1-4405";
 const release = "ack4519-d215";
@@ -407,6 +409,7 @@ function safeReceipt(report: Reporter, env: NodeJS.ProcessEnv, selected: string,
 
 type MaintenanceServices = { run: typeof command; caExists: typeof existsSync };
 type Reporter = { stdout: (message: string) => void; stderr: (message: string) => void };
+type QualificationStage = "input-preparation" | "preflight-unknown" | "terminal-evidence";
 
 function assertRepairBase(inputs: Inputs, state: ReturnType<typeof readInstallation>) {
 	const repair = inputs.repair;
@@ -415,7 +418,8 @@ function assertRepairBase(inputs: Inputs, state: ReturnType<typeof readInstallat
 		[repair.previousDigest, repair.runtimeHostDigest].includes(state.liveRuntimeDigest), "STALE_REPAIR");
 }
 
-async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceServices, report: Reporter) {
+async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceServices, report: Reporter,
+	setQualificationStage: (stage: QualificationStage) => void) {
 	assertMaintenanceSource(env);
 	const selected = env.ACK_4405_COMMAND ?? "";
 	const drain = coreDrainCommands.has(selected);
@@ -777,6 +781,7 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 		requireValue(job && (!recovery || scopeFile && claim), "QUALIFICATION_INPUT");
 
 		assertSuccessorNotFound(assertCurrent(initial));
+		if (recovery) setQualificationStage("preflight-unknown");
 		try {
 			run(process.execPath, [fileURLToPath(new URL("./template-model-preflight.mjs", import.meta.url)), job,
 				recovery ? "--codex-recovery-candidate" : "--codex-trial"], {
@@ -787,11 +792,16 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 			});
 		} catch (error) {
 			if (!recovery) throw error;
-			const stderr = error instanceof Error && "status" in error && error.status === 1 &&
-				"stderr" in error && typeof error.stderr === "string" ? error.stderr : "";
-			const code = stderr.length <= 64 && stderr.endsWith("\n") ? stderr.slice(0, -1) : "";
-			throw new MaintenanceError(recoveryPreflightFailureCodes.has(code) ? code : "ACK_4405_MAINTENANCE_FAILED");
+			const status = error instanceof Error && "status" in error ? error.status : undefined;
+			const stderr = error instanceof Error && "stderr" in error ? error.stderr : undefined;
+			const diagnostic = readQualificationFailure(status, stderr);
+			if (diagnostic) throw new MaintenanceError(formatQualificationFailure(diagnostic.stage, diagnostic.code));
+			const code = status === 1 && typeof stderr === "string" && stderr.length <= 64 && stderr.endsWith("\n")
+				? stderr.slice(0, -1) : "";
+			if (recoveryPreflightFailureCodes.has(code)) throw new MaintenanceError(code);
+			throw error;
 		}
+		if (recovery) setQualificationStage("terminal-evidence");
 		const result = recovery ? assertCurrent(initial) : read();
 		if (recovery) assertSuccessorNotFound(result);
 		requireValue(result.boundReleaseStatus === "deployed" && result.boundRevision === initial.boundRevision &&
@@ -820,7 +830,12 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 			modelOperationCount: measurement.modelOperationCount, durationMs: measurement.completedAt - measurement.submittedAt,
 		});
 	} finally {
-		rmSync(directory, { recursive: true, force: true });
+		try {
+			rmSync(directory, { recursive: true, force: true });
+		} catch (error) {
+			if (selected === "qualify-codex-recovery") throw new MaintenanceError(qualificationFailure("cleanup", error));
+			throw error;
+		}
 	}
 }
 
@@ -829,8 +844,10 @@ export async function runMaintenance(
 	report: Reporter = { stdout: console.log, stderr: console.error },
 	services: MaintenanceServices = { run: command, caExists: existsSync },
 ) {
+	const recovery = env.ACK_4405_COMMAND === "qualify-codex-recovery";
+	let stage: QualificationStage = "input-preparation";
 	try {
-		await execute(env, services, report);
+		await execute(env, services, report, value => { stage = value; });
 		return 0;
 	} catch (error) {
 		// Child errors and malformed private input may contain credentials or resource bodies.
@@ -838,8 +855,10 @@ export async function runMaintenance(
 			/^ACK_4405_(?:DRAIN_|BASELINE_OBJECT_)[A-Z_]+$/u.test(error.message);
 		const safeQualificationError = error instanceof Error && env.ACK_4405_COMMAND === "qualify-codex-recovery" &&
 			/^ACK_4405_(?:QUALIFICATION_(?:SCOPE_INVALID|WINDOW_EXPIRED|RESOURCE_OCCUPIED|GUARD_UNVERIFIED|PERMISSION_UNVERIFIED)|CANDIDATE_(?:SLOT_(?:INVALID|CHANGED)|INTENT_INVALID))$/u.test(error.message);
-		report.stderr(error instanceof MaintenanceError || error instanceof RecoveryCandidateError || safeDrainError || safeQualificationError
-			? error.message : "ACK_4405_MAINTENANCE_FAILED");
+		const knownError = error instanceof MaintenanceError || error instanceof RecoveryCandidateError || safeDrainError || safeQualificationError;
+		report.stderr(knownError && recovery && error.message === "ACK_4405_QUALIFICATION_READBACK"
+			? formatQualificationFailure(stage, error.message)
+			: knownError ? error.message : recovery ? qualificationFailure(stage, error) : "ACK_4405_MAINTENANCE_FAILED");
 		return 1;
 	}
 }

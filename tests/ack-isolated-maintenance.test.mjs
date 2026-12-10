@@ -580,6 +580,8 @@ function maintenanceFixture(
 				qualificationRuns.push(args[2]);
 				const {
 					missingJob,
+					script: failureScript,
+					timeout,
 					stderr,
 					stdout = "TEMPLATE_POD_READINESS_FAILED\n",
 					status = 1,
@@ -606,12 +608,13 @@ function maintenanceFixture(
 					process.execPath,
 					[
 						"-e",
-						"process.stdout.write(process.argv[1]); process.stderr.write(process.argv[2]); process.exitCode = Number(process.argv[3])",
+						failureScript ??
+							"process.stdout.write(process.argv[1]); process.stderr.write(process.argv[2]); process.exitCode = Number(process.argv[3])",
 						stdout,
-						stderr,
+						stderr ?? "",
 						String(status),
 					],
-					{ encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+					{ encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout },
 				);
 			}
 			const nativeTemp = mkdtempSync(join(directory, "preflight-"));
@@ -1054,7 +1057,11 @@ test("private child output is suppressed at the command entry point", async (t) 
 		const fixture = maintenanceFixture(t, { action, childError: true });
 		assert.equal(await fixture.start(), 1);
 		assert.deepEqual(fixture.stdout, []);
-		assert.deepEqual(fixture.stderr, ["ACK_4405_MAINTENANCE_FAILED"]);
+		assert.deepEqual(fixture.stderr, [
+			action === "qualify-codex-recovery"
+				? "ACK_4405_QUALIFICATION_FAILED stage=input-preparation code=CHILD_EXIT"
+				: "ACK_4405_MAINTENANCE_FAILED",
+		]);
 		assert.deepEqual(fixture.qualificationRuns, []);
 		assert.deepEqual(fixture.writes, []);
 	}
@@ -1514,12 +1521,38 @@ const preflightFailures = {
 		stderr: "",
 	},
 	"preflight-fallback-abnormal-exit": {
-		stderr: "ACK_TEMPLATE_PREFLIGHT_FAILED\n",
+		stderr:
+			"ACK_4405_QUALIFICATION_FAILED stage=terminal-evidence code=SYNTAX_ERROR\n",
 		status: 2,
+	},
+	"preflight-aborted": {
+		script: "process.kill(process.pid, 'SIGTERM')",
+		expected:
+			"ACK_4405_QUALIFICATION_FAILED stage=preflight-unknown code=ABORTED",
+	},
+	"preflight-timeout": {
+		script: "setInterval(() => {}, 1000)",
+		timeout: 50,
+		expected:
+			"ACK_4405_QUALIFICATION_FAILED stage=preflight-unknown code=TIMEOUT",
+	},
+	"preflight-success-without-evidence": {
+		status: 0,
+		expected:
+			"ACK_4405_QUALIFICATION_FAILED stage=terminal-evidence code=NOT_FOUND",
+	},
+	"preflight-unknown-stage": {
+		stderr:
+			"ACK_4405_QUALIFICATION_FAILED stage=pretend-phase code=SYNTAX_ERROR\n",
+	},
+	"preflight-unknown-category": {
+		stderr:
+			"ACK_4405_QUALIFICATION_FAILED stage=terminal-evidence code=SYNTHETIC_PRIVATE_CODE\n",
 	},
 	"follow-up:intent-preflight-fallback": {
 		missingJob: true,
-		expected: "ACK_TEMPLATE_PREFLIGHT_FAILED",
+		expected:
+			"ACK_4405_QUALIFICATION_FAILED stage=input-preparation code=NOT_FOUND",
 	},
 };
 describe("protected recovery qualification", () => {
@@ -1529,6 +1562,7 @@ describe("protected recovery qualification", () => {
 		"foreign-resource",
 		"foreign-resource-forward-failed",
 		"forward-failed",
+		"malformed-runtime-events",
 		"claim-changed",
 		"occupied",
 		"name-collision",
@@ -1958,7 +1992,7 @@ describe("protected recovery qualification", () => {
 			if (preflightFailure.missingJob) {
 				assert.deepEqual(
 					recoveryWindow.preflightExit,
-					{ status: 1, stdout: "", stderr: "ACK_TEMPLATE_PREFLIGHT_FAILED\n" },
+					{ status: 1, stdout: "", stderr: preflightFailure.expected + "\n" },
 					[...fixture.nativeDiagnostics, ...fixture.stderr].join("\n"),
 				);
 			}
@@ -1974,7 +2008,8 @@ describe("protected recovery qualification", () => {
 				["patch"],
 			);
 			assert.deepEqual(fixture.stderr, [
-				preflightFailure.expected ?? "ACK_4405_MAINTENANCE_FAILED",
+				preflightFailure.expected ??
+					"ACK_4405_QUALIFICATION_FAILED stage=preflight-unknown code=CHILD_EXIT",
 			]);
 			if (!originalReceipt) return;
 		}
@@ -2008,16 +2043,32 @@ describe("protected recovery qualification", () => {
 			),
 			"maintenance output contains a fixture credential",
 		);
-		if (mode === "forward-failed")
-			assert.match(
+		if (mode === "forward-failed") {
+			assert.equal(facts.portForwardRejection, 503);
+			assert.deepEqual(
+				fixture.stderr,
+				[
+					"ACK_4405_QUALIFICATION_FAILED stage=runtime-submit code=PORT_FORWARD_FAILED",
+				],
 				logs,
-				/^synthetic port-forward upgrade: status=503\nnative template preflight: status=1 signal=none code=none error=PORT_FORWARD_FAILED/u,
 			);
-		if (mode === "foreign-resource-forward-failed")
-			assert.match(
+		}
+		if (mode === "malformed-runtime-events") {
+			assert.deepEqual(fixture.stdout, []);
+			assert.deepEqual(fixture.stderr, [
+				"ACK_4405_QUALIFICATION_FAILED stage=terminal-evidence code=SYNTAX_ERROR",
+			]);
+		}
+		if (mode === "foreign-resource-forward-failed") {
+			assert.equal(facts.portForwardRejection, 503);
+			assert.deepEqual(
+				fixture.stderr,
+				[
+					"ACK_4405_QUALIFICATION_FAILED stage=cleanup code=PREFLIGHT_CLEANUP_FAILED",
+				],
 				logs,
-				/^synthetic port-forward upgrade: status=503\nnative template preflight: status=1 signal=none code=none error=PREFLIGHT_CLEANUP_FAILED/u,
 			);
+		}
 		if (["forward-failed", "foreign-resource-forward-failed"].includes(mode))
 			assert.equal(facts.portForwardHandedOff, false, logs);
 		if (mode === "named-success") {
@@ -2212,9 +2263,12 @@ describe("protected recovery qualification", () => {
 		assert.equal(result, expectedResult, logs);
 		assert.equal(
 			facts.submitCount,
-			["named-success", "foreign-resource", "expired-publication"].includes(
-				mode,
-			)
+			[
+				"named-success",
+				"foreign-resource",
+				"expired-publication",
+				"malformed-runtime-events",
+			].includes(mode)
 				? 1
 				: 0,
 			logs,
@@ -2256,6 +2310,11 @@ describe("protected recovery qualification", () => {
 			"foreign-resource": ["patch", ...Array(5).fill("create")],
 			"foreign-resource-forward-failed": ["patch", ...Array(5).fill("create")],
 			"forward-failed": [
+				"patch",
+				...Array(5).fill("create"),
+				...Array(5).fill("delete"),
+			],
+			"malformed-runtime-events": [
 				"patch",
 				...Array(5).fill("create"),
 				...Array(5).fill("delete"),

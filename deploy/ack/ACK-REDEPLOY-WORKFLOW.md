@@ -1423,6 +1423,25 @@ Worker Deployment 的 `patch`。Worker rollout 要求具名 Deployment 的 `get/
    scope。保留原安装及具名回执。只有确认成功回执和资格窗口已收口后，才进入 r31 采用。
 
 原操作以 `claimed` 结束且模型提交 unknown 时，继续按该 operation 对账。历史上首次追加一条
+独立恢复资格失败时，维护步骤可输出
+`ACK_4405_QUALIFICATION_FAILED stage=<阶段> code=<固定码>`。阶段表示异常发生时受保护
+执行器所在的边界。固定码来自模板预检合同或原生故障分类，如 `CHILD_EXIT`、`TIMEOUT`、
+`ABORTED`、`SYNTAX_ERROR`、`TYPE_ERROR`、`NOT_FOUND` 或 `UNKNOWN`。
+旧执行器受控的单行错误码仍可直接识别。
+
+| 阶段 | 下一步 |
+| --- | --- |
+| `input-preparation` | 核对私有输入、候选供给及资格窗口绑定。按固定码定位文件、格式或权限问题。 |
+| `pod-startup` | 核对本次具名 Pod、窗口授权和已记录的清理结果。Ready 只反映启动状态。 |
+| `runtime-submit` | 核对本次 Runtime 接收路径和具名回执。提交结果以正式回读为准。 |
+| `terminal-evidence` | 核对本次终态、证据写入及具名回执交付。子进程退出 0 或缺失结果时仍以完整回执为准。 |
+| `cleanup` | 关窗前核对具名临时对象的所有权及 UID、resourceVersion，再按窗口收口步骤处理。 |
+| `preflight-unknown` | 子进程缺少可验证的阶段记录。核对具名回执和窗口收口状态，将执行阶段留为未知。 |
+
+诊断只保留固定枚举，原始输出、路径、命令参数和输入留在私有执行边界。回执仍为
+`claimed` 且缺少合格证据时，模型结果记为 `unknown`。下一次独立资格仍按下述流程审批
+并绑定新 operation。第九次资格的历史状态以原回读为准。
+
 独立资格时，原发布者复用步骤 1 的安装检查，确认旧窗口已收口，并核对原回执原值与槽
 UID。原私有供给保留该槽与旧登记，生成新的完整 UUID owner 后从步骤 2 接续开窗。
 通过原私有渠道在 `maintenance.json` 设置 `recoveryQualificationIntent`，字段为
