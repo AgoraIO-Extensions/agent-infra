@@ -135,12 +135,9 @@ test("closed Issues leave routing: no notice, broadcast, blocked report, takeove
 		);
 		const report = await run.round();
 		assert.deepEqual(report.errors, []);
-		// The low-disk notice reaches only the owner of an open Issue, and the
-		// failing deploy chain nobody, since only a closed Issue waits on it.
-		assert.deepEqual(
-			run.notices(OWNER).map((item) => item.key),
-			["disk"],
-		);
+		// The low disk reaches only the user (#5485), and the failing deploy
+		// chain nobody, since only a closed Issue waits on it.
+		assert.deepEqual(run.notices(OWNER), []);
 		assert.deepEqual(run.notices(OTHER), []);
 		assert.deepEqual(run.codex.queued, []);
 		assert.deepEqual(run.takeover(), {});
@@ -865,7 +862,6 @@ test("a transient null for one Issue and a failed comment read for another keep 
 				[OTHER]: { mtimeMs: recent },
 				[KEEPER]: { mtimeMs: recent },
 			},
-			freeBytes: 10 * GIB,
 		},
 		{
 			issues: {
@@ -892,16 +888,6 @@ test("a transient null for one Issue and a failed comment read for another keep 
 		assert.equal(run.owners()[520].session, OTHER);
 		assert.equal(run.owners()[521].session, KEEPER);
 		assert.deepEqual(report.owners.closed, [522]);
-		// The low-disk notice reaches the owners of the open Issues only.
-		assert.deepEqual(
-			run.notices(OTHER).map((item) => item.key),
-			["disk"],
-		);
-		assert.deepEqual(
-			run.notices(KEEPER).map((item) => item.key),
-			["disk"],
-		);
-		assert.deepEqual(run.notices(OWNER), []);
 	} finally {
 		run.close();
 	}
