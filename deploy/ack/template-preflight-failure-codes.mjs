@@ -169,25 +169,49 @@ export const qualificationLifecycleFailureCodes = new Set([
 const qualificationCode = (code) => productionTemplatePreflightFailureCodes.has(code) ||
 	qualificationNativeCodes.has(code) || qualificationLifecycleFailureCodes.has(code);
 
-export function qualificationFailure(stage, error) {
-	const code = error instanceof Error &&
+function diagnosticCode(error) {
+	return error instanceof Error &&
 		(productionTemplatePreflightFailureCodes.has(error.message) || qualificationLifecycleFailureCodes.has(error.message))
 		? error.message
 		: nativeFailureCategory(error) ??
 			(error?.code === "ABORT_ERR" || error?.signal ? "ABORTED" : "UNKNOWN");
-	return formatQualificationFailure(stage, code);
+}
+
+export function qualificationFailure(stage, error) {
+	return formatQualificationFailure(stage, diagnosticCode(error));
 }
 
 export function formatQualificationFailure(stage, code) {
 	return "ACK_4405_QUALIFICATION_FAILED stage=" + stage + " code=" + code;
 }
 
-// Decode only the complete record from the checked-out child. Never surface stdout
-// or any stderr when the child exits outside its diagnostic contract.
-export function readQualificationFailure(status, stderr) {
-	if (status !== 1 || typeof stderr !== "string" || stderr.length > 192 || !stderr.endsWith("\n")) return;
-	const line = stderr.slice(0, -1);
-	const fields = /^ACK_4405_QUALIFICATION_FAILED stage=([a-z-]+) code=([A-Z0-9_]+)$/u.exec(line);
-	if (fields?.[0] === line && qualificationStages.has(fields[1]) && qualificationCode(fields[2]))
+export const preflightDiagnosticMaxLength = 192;
+const previewStages = new Set([...qualificationStages, "port-forward", "unknown"]);
+
+// Decode only a complete record from a checked-out child.
+function readDiagnostic(status, output, pattern, stages, allowedCode) {
+	if (status !== 1 || typeof output !== "string" || output.length > preflightDiagnosticMaxLength || !output.endsWith("\n")) return;
+	const line = output.slice(0, -1);
+	const fields = pattern.exec(line);
+	if (fields?.[0] === line && stages.has(fields[1]) && allowedCode(fields[2]))
 		return { stage: fields[1], code: fields[2] };
+}
+
+export function readQualificationFailure(status, stderr) {
+	return readDiagnostic(status, stderr, /^ACK_4405_QUALIFICATION_FAILED stage=([a-z-]+) code=([A-Z0-9_]+)$/u,
+		qualificationStages, qualificationCode);
+}
+
+export function formatPreviewPreflightFailure(stage, code) {
+	return "TEMPLATE_PREFLIGHT_FAILED stage=" + stage + " code=" + code;
+}
+
+export function previewPreflightFailure(stage, error) {
+	const code = diagnosticCode(error);
+	return formatPreviewPreflightFailure(stage, qualificationLifecycleFailureCodes.has(code) ? "UNKNOWN" : code);
+}
+
+export function readPreviewPreflightFailure(status, output) {
+	return readDiagnostic(status, output, /^TEMPLATE_PREFLIGHT_FAILED stage=([a-z-]+) code=([A-Z0-9_]+)$/u,
+		previewStages, code => productionTemplatePreflightFailureCodes.has(code) || qualificationNativeCodes.has(code));
 }

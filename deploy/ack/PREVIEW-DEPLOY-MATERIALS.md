@@ -84,3 +84,25 @@ File Exchange 根据已投影的 `storage.credentialsFile` 读取对应文件，
 File Exchange 配置声明的 checkpoint 凭据和私钥路径由同一具名材料源供给。配置引用的自定义公开签名和
 运行密钥可从批准的 Git 归档取得，并校验为 Ed25519 公钥。新槽位启用 File Exchange 时按实际配置读取签名、
 存储及服务材料。存储的业务访问由原 File Exchange 操作验证。
+
+## 模板模型预检失败
+
+普通预览测量失败仍报告 `PREVIEW_PREFLIGHT_MEASUREMENT_FAILED`。在预览日志查看该模板当次尝试下的
+`TEMPLATE_PREFLIGHT_FAILED stage=<阶段> code=<分类>` 行。阶段说明执行器或 runner 在哪里观察到失败。
+
+| 阶段 | 检查范围 |
+| --- | --- |
+| `input-preparation` | 作业输入、配置或签名材料 |
+| `pod-startup` | Pod 就绪及其身份、镜像、运行配置回读 |
+| `port-forward` | 父子进程握手、端口转发建立、提交前授权时钟探测 |
+| `runtime-submit` | 提交意图、Runtime 提交或提交响应 |
+| `terminal-evidence` | 事件和终态读取、模型操作事实、正式测量写入或回读 |
+| `cleanup` | 预检资源或私有工作文件清理 |
+| `unknown` | runner 或预检进程退出时缺少可信的阶段记录 |
+
+分类来自[固定白名单](template-preflight-failure-codes.mjs)。信号中止报告 `ABORTED`，
+执行器等待预检进程超时报告 `TIMEOUT`，其他没有有效诊断的子进程失败报告 `CHILD_EXIT`。
+分类行不含预检进程原始输出、路径、模型响应或凭据。公开结果沿用现有步骤错误码字段。
+
+Pod Ready、失败阶段和诊断缺失都无法确认模型是否收到请求或完成。提交、终态和清理以原测量证据为准，
+证据缺失时保持未知。重试遵循原提交意图与端口转发恢复条件及既有授权。诊断升级不授予再次提交旧未知请求的权限。
