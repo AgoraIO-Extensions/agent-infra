@@ -72,15 +72,17 @@ node scripts/dev-agents/state.mjs blocker list
   2. 紧急修复：已有发布且镜像同步成功的版本（`queue-status` 的 `images.mirror` 为 `succeeded`）包含修复时直接部署；否则在包含修复的
      main 最新提交上打 `vX.Y.Z` 并推送 tag，等 Publish images 与 Mirror images 成功后再部署。
 
-  3. 部署链改动先上预览槽位：提交生产部署命令前，用 `queue-status --target production` 的 `deployed.sourceSha` 与该版本的提交执行
-     `git diff --name-only <已部署源提交>..<版本提交> -- deploy/ack deploy/release '.github/workflows/deploy-*.yml' '.github/workflows/*images*.yml'`。
-     有输出时，先在一个空闲的 p2–p5 槽位用该版本的提交部署一次：
+  3. 部署链改动先上预览槽位：提交生产部署命令前，按 [Daily 每次唤醒第 1 步](../deliver/DAILY.md#每次唤醒)「生产版本」读出生产实际的源提交
+     （最近一次成功的 `deploy` 读其回执；是 `rollback` 或回执读不到时读 `status` 运行的版本），与该版本的提交执行
+     `git diff --name-only <生产源提交>..<版本提交> -- deploy/ack deploy/release '.github/workflows/deploy-*.yml' '.github/workflows/*images*.yml'`。
+     读不到生产源提交时按有改动处理。有改动时，先在一个空闲的 p2–p5 槽位用该版本的提交部署一次：
      `gh workflow run deploy-preview.yml -f slot=<槽位> -f command=deploy -f branch=main -f source_sha=<版本提交>`。
      空闲指 `queue-status --target <槽位>` 为 `idle`、没有未解决的 `deploy-<槽位>` 卡点，也没有 Issue 在等该槽位验收；不用 p1。
-     槽位因被其他分支占用或未就绪而拒绝时换下一个。提交后记录运行编号并交回主会话，下次派单按其结果续做：
+     提交后记录运行编号并交回主会话，下次派单按其结果续做：
      - 成功：部署生产。
-     - 失败：按第 3 步排查该槽位，不部署生产。
-     - p2–p5 都不空闲或都未就绪：在回执中写明各槽位的原因，直接部署生产。
+     - 因槽位被其他分支占用或未就绪而拒绝：换下一个空闲槽位重新部署。
+     - 其他失败：按第 3 步排查该槽位，不部署生产。
+     - p2–p5 都不空闲或都已拒绝：在回执中写明各槽位的原因，直接部署生产。
 
   ```bash
   gh workflow run deploy-production.yml -f command=deploy -f version=<vX.Y.Z>
