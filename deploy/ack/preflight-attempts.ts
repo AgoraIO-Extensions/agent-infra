@@ -8,6 +8,8 @@ import { gunzipSync, gzipSync } from "node:zlib";
 import { maxPreflightMeasurementBatch, pack, unpack, type ResultSnapshot } from "./preflight-results.ts";
 
 export const preflightResultSecret = "production-preflight-results";
+/** The recorded production preflight cutover (engineering Spec 「受保护生产预检的测量提交与恢复」 item 6, ADR-0067). */
+export const productionPreflightCutoverBoundary = "production-legacy-retirement-47792421334-1";
 const attemptsDataField = "measurement-attempts.v1.gz";
 const maxSecretBytes = 1024 * 1024;
 const maxUncompressedBytes = 64 * 1024 * 1024;
@@ -570,7 +572,6 @@ export function createPreflightAttemptStore(kubectl: KubeCommand) {
 				return [attempt.origin];
 			});
 		},
-		async archivedMeasurements() { return unpack((await load()).data["results.gz"]); },
 		async legacyRetirementEvidence(podUids: string[]) {
 			const { metadata, data, records } = await load();
 			return {
@@ -614,26 +615,24 @@ export function createPreflightAttemptStore(kubectl: KubeCommand) {
 				return { result: undefined, next: { [key]: { ...record, retirement: { ...reservation, notSent: true } } } };
 			}, { uid: expected.uid });
 		},
-		async recordLegacyCutover(bindings: { tuple: MeasurementTuple; evidence: LegacyResolution }[],
-			ranges: { scope: UnknownRange; evidence: Pick<LegacyResolution, "boundaryRef" | "evidenceSha256" | "history"> }[]) {
-			const entries: Ledger = {};
-			for (const { tuple, evidence } of bindings) {
-				validateLegacy(evidence);
-				entries[measurementTupleKey(tuple)] = { legacy: structuredClone(evidence) };
-			}
-			for (const { scope, evidence } of ranges) {
-				const legacy = { ...evidence, outcome: "unknown" } as const;
-				validateLegacy(legacy);
-				entries[unknownRangeKey(scope)] = { scope: { ...scope }, legacy };
-			}
-			await mutateRecords((records) => {
+		/**
+		 * After the recorded cutover boundary, a tuple without any record and outside every unknown range has no legacy
+		 * attempt (ADR-0067). Plan only reads; Apply records `no-prior-attempt` in the CAS that rechecked all three facts.
+		 */
+		async admitUnrecordedAfterCutover(tuples: MeasurementTuple[], record: boolean) {
+			const boundaryRef = productionPreflightCutoverBoundary;
+			const keys = tuples.map(measurementTupleKey);
+			await mutateRecords(records => {
+				assert(Object.values(records).some(({ legacy }) => legacy.boundaryRef === boundaryRef), "PREFLIGHT_CUTOVER_BOUNDARY_UNRECORDED");
 				const next: Ledger = {};
-				for (const [key, value] of Object.entries(entries)) {
-					const existing = records[key];
-					assert(!existing || isDeepStrictEqual(existing.legacy, value.legacy), "PREFLIGHT_LEGACY_EVIDENCE_MOVED");
-					if (!existing) next[key] = value;
+				for (const [index, tuple] of tuples.entries()) {
+					const key = keys[index]!;
+					if (records[key] || hasUnknownRange(records, tuple)) continue;
+					const evidenceSha256 = createHash("sha256")
+						.update(JSON.stringify(["no-prior-attempt-after-cutover", boundaryRef, key])).digest("hex");
+					next[key] = { legacy: { boundaryRef, evidenceSha256, outcome: "no-prior-attempt" } };
 				}
-				return { result: undefined, ...(Object.keys(next).length && { next }) };
+				return { result: undefined, ...(record && Object.keys(next).length > 0 && { next }) };
 			});
 		},
 		async recordLegacyResolution(tuple: MeasurementTuple, legacy: LegacyResolution) {
