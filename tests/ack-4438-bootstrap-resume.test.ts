@@ -28,6 +28,7 @@ import {
 	receiptSource,
 	receiptSourceRoot,
 	type Snapshot,
+	writeExclusiveOutput,
 } from "../deploy/ack/external-service-acceptance/bootstrap-resume.ts";
 import {
 	type Declaration,
@@ -305,10 +306,11 @@ test("offline handoff locks protected native files independently of the snapshot
 		caller,
 		original,
 		desired,
+		false,
 	);
 	assert.equal(statSync(handoff).mode & 0o777, 0o600);
 	assert.throws(() =>
-		prepareBootstrapHandoff(source, handoff, caller, original, desired),
+		prepareBootstrapHandoff(source, handoff, caller, original, desired, false),
 	);
 	const read = () =>
 		readBootstrapHandoff(handoff, pinned.sha256, snapshotPath, caller);
@@ -342,7 +344,14 @@ test("offline handoff locks protected native files independently of the snapshot
 	write(writePath, receipt);
 	reject("native-file-digest-mismatch");
 	const replacement = join(dir, "replacement.json");
-	prepareBootstrapHandoff(source, replacement, caller, original, desired);
+	prepareBootstrapHandoff(
+		source,
+		replacement,
+		caller,
+		original,
+		desired,
+		false,
+	);
 	assert.throws(
 		() =>
 			readBootstrapHandoff(replacement, pinned.sha256, snapshotPath, caller),
@@ -350,6 +359,48 @@ test("offline handoff locks protected native files independently of the snapshot
 			(error as Error & { failure?: { result?: string } }).failure?.result ===
 			"handoff-digest-mismatch",
 	);
+});
+
+test("handoff receipt output is exclusive and preserves a previous retry result", (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "receiver-output-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const output = join(dir, "handoff-receipt.json");
+	writeExclusiveOutput(output, '{"sha256":"first"}\n');
+	assert.throws(() => writeExclusiveOutput(output, '{"sha256":"second"}\n'));
+	assert.equal(readFileSync(output, "utf8"), '{"sha256":"first"}\n');
+});
+
+test("fixed handoff preparation rejects a missing historical write before creating output", (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "receiver-incomplete-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const { original, snapshot } = projectedAdmissions();
+	const write = (path: string, value: unknown) =>
+		writeFileSync(path, JSON.stringify(value), { mode: 0o600 });
+	const native = (group: string, values: unknown[]) =>
+		values.map((value, index) => {
+			if (value === null) return null;
+			const path = join(dir, `${group}-${index}.json`);
+			write(path, value);
+			return path;
+		});
+	const paths = {
+		created: native("create", snapshot.created),
+		readbacks: native("readback", snapshot.originalReadbacks),
+		dryRuns: native("dry-run", snapshot.originalDryRuns),
+		writes: native("write", snapshot.writes),
+	};
+	paths.writes[5] = null;
+	const source = join(dir, "sources.json");
+	const caller = join(dir, "caller.sha256");
+	const handoff = join(dir, "handoff.json");
+	write(source, paths);
+	writeFileSync(caller, callerSha256, { mode: 0o600 });
+	assert.throws(
+		() =>
+			prepareBootstrapHandoff(source, handoff, caller, original, desired, true),
+		(error) => Boolean((error as Error & { failure?: unknown }).failure),
+	);
+	assert.equal(statSync(handoff, { throwIfNoEntry: false }), undefined);
 });
 
 test("receipt source root rejects writes and sources replaced together", () => {

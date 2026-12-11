@@ -237,9 +237,12 @@ set -euo pipefail
 umask 077
 node deploy/ack/external-service-acceptance/bootstrap-resume.ts \
   prepare-handoff "$protected_original_plan" "$source_paths" "$owner_id" "$repository_id" \
-  "$original_caller_receipt" "$handoff_path" > "$handoff_receipt"
+  "$original_caller_receipt" "$handoff_path" "$handoff_receipt"
 handoff_sha256=$(jq -er '.sha256' "$handoff_receipt")
 ```
+
+准备入口会以独占、原子方式创建 `handoff_receipt`。目标已存在时命令失败并保留原文件，
+重试必须使用新的回执路径。`handoff_path` 也只能独占创建，成功后的索引和摘要不会被重试清空。
 
 每阶段从即时回读生成独立的 `fresh_snapshot` 文件。接续工具重新读取受保护交接
 引用的文件，核对快照中的原生回执与这些来源一致。历史 GET 和 dry-run 始终从
