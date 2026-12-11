@@ -1915,13 +1915,17 @@ grant 公钥、端口转发与 Runtime V4 协议。
    不保留接收端。需要补测的 Apply 在创建预检 Pod 前，回收受保护预检 namespace `agent-infra` 中带
    `agent-infra.validation-scope=isolated-template-real-model` 的遗留 Pod，以 UID 为删除前置条件，只删除这类
    Pod；回收失败只记入回执，不阻断测量。
-4. 测量结果只由测量它的运行采用。正式完整 diff 及针对正式清单的门禁全部通过后，Apply 以同一次 CAS 把本运行
-   通过的尝试标记为已采用，并把结果写入成功归档。采用核对尝试属于本运行且已通过、tuple 的 App source 与成功
-   归档一致、归档中的容量回执与该尝试记录的摘要一致；镜像 Digest 与配置由 tuple 绑定，候选新鲜度在正式采用前
-   按 [10.4.1](#1041-标准模板验证生命周期) 核对，任一不符即拒绝。完整 diff 或门禁失败时预检结果库保持原状；
-   其他运行不能采用或恢复本运行未采用的结果，之后的运行按第 2 条重测。已采用并写入成功归档的结果按原规则复用。
+4. 测量结果只由测量它的运行采用。正式完整 diff 通过、写前复检除模板 publication 是否已准备外全部重新通过后，
+   Apply 以同一次 CAS 把本运行通过的尝试标记为已采用，并把结果写入成功归档；管理员据此取得本次测量的
+   `validationRef` 准备 publication。采用核对尝试属于本运行且已通过、tuple 的 App source 与成功归档一致、归档中的
+   容量回执与该尝试记录的摘要一致；镜像 Digest 与配置由 tuple 绑定。本运行新采用的候选按
+   [10.4.1](#1041-标准模板验证生命周期) 在每次写入时以执行器时钟再核对，剩余有效期不足 60 秒即拒绝。任一不符，
+   或完整 diff 与上述复检失败时，预检结果库保持原状；其他运行不能采用或恢复本运行未采用的结果，之后的运行按
+   第 2 条重测。采用不表示 publication 已准备或可以发布：写入 Helm 前仍须通过含 publication 已准备的完整复检与
+   针对正式清单的门禁，失败时不写 Helm，已采用的结果保留，之后的运行按原规则复用。
 5. 持久存储缺空间、不可读或版本冲突不能核实时，不得发起测量。旧成功归档仍按原规则验证。账本按版本化格式
-   保存，不含本规则的执行器读到新格式时以 `PREFLIGHT_ATTEMPT_STORE_INVALID` 拒绝
+   保存。执行器读到不认识的账本格式时以 `PREFLIGHT_ATTEMPT_STORE_INVALID` 拒绝，不需要补测、只复用已有结果的
+   Apply 也在写入成功归档与 Helm 前拒绝；不含本规则的执行器因此拒绝新格式
    （[ADR-0065](../adr/0065-deploy-pins-the-app-executor-and-plan-inputs.md)）。已有记录照常读取，包括切换边界、
    scoped `unknown`、unknown range 与旧格式尝试；它们只作为历史保留，不阻断测量，也不计入第 2 条的上限。
    理由与边界见 [ADR-0068](../adr/0068-measure-production-templates-at-least-once.md)。

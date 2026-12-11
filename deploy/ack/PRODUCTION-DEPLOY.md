@@ -69,7 +69,8 @@ Plan 与 Apply 的分工见[工作流 Spec §10.3.4](../../docs/architecture/SPE
 | `TEMPLATE_REAL_MODEL_TURN_OVER_WINDOW` | 回合超过 120 秒才结束，且没有其他模型失败；重跑 `deploy` |
 | `TEMPLATE_REAL_MODEL_TERMINAL_UNCONFIRMED`、`ACK_TEMPLATE_PREFLIGHT_<阶段>_RENEWAL_TIMEOUT`、`ACK_TEMPLATE_PREFLIGHT_<阶段>_ABORTED` | 没有取得 Runtime 终态，该尝试记为没有证据的失败；重跑 `deploy` |
 | `DEPLOY_PREFLIGHT_ATTEMPT_LIMIT` | 该项测量 24 小时内已尝试 3 次；先查明失败原因，最早一次尝试满 24 小时后再重跑 |
-| `DEPLOY_PREFLIGHT_ADOPTION_UNCONFIRMED` | 完整 diff 之后的采用没有确认，预检结果库保持原状；重跑 `deploy` 会重新测量 |
+| `DEPLOY_PREFLIGHT_ADOPTION_UNCONFIRMED` | 完整 diff 之后的采用没有确认，预检结果库保持原状；受保护日志为 `PREFLIGHT_ATTEMPT_CANDIDATE_EXPIRED` 时，本运行的候选在写入前已不足 60 秒有效期。重跑 `deploy` 会重新测量 |
+| `DEPLOY_PREFLIGHT_STORE_INVALID` | 预检结果库或其账本不可读。受保护日志为 `PREFLIGHT_ATTEMPT_STORE_INVALID` 时，账本由更新的执行器写入，本版本不认识其格式；改用包含该格式的版本部署，回到旧版本用 `rollback` |
 | `DEPLOY_PREFLIGHT_CUTOVER_UNCONFIRMED` | 受保护日志为 `PREFLIGHT_CUTOVER_BOUNDARY_UNRECORDED`：预检结果库缺少切换边界记录（例如被替换或清空），停止发布并由部署负责人核查，重跑或重新批准不能解决 |
 
 ## 新版本的镜像绑定
