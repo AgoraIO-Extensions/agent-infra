@@ -1547,6 +1547,8 @@ function connect(context: Context): void {
 	context.env.AGENT_INFRA_SOURCE_WORKTREE = context.source;
 	// Spec §10.3 「源码传输」: from here the verified App source runs its own executor.
 	if (usesAppExecutor(context.inputs.command) && selectAppExecutor(context, sourceSha)) return;
+	// This process keeps the executor (Spec §10.3.4 item 1); a later dependency failure keeps it in the Plan receipt.
+	offlineCheck(context, "executor");
 	if (context.inputs.command === "diff" || ordinaryDeploy) {
 		const path = "deploy/ack/chart/files/template-publication.mjs";
 		const git = (args: string[]) => capture(context, "git", ["--no-replace-objects", "-C", context.source, ...args]);
@@ -3451,8 +3453,6 @@ async function plan(context: Context): Promise<void> {
 		await recoverPublication(context);
 		return;
 	}
-	// connect() resolved the release and this process kept the executor (Spec §10.3.4 item 1).
-	offlineCheck(context, "executor");
 	if (command === "status") {
 		required(context, "status", ["status"]);
 		const dedicated = context.lane?.helmHistoryNamespace === dedicatedHistoryNamespace;

@@ -1728,6 +1728,7 @@ if [[ "$1 $2" == "get values" ]]; then cat ${JSON.stringify(join(root, "initial-
 		"pnpm",
 		`
 echo "pnpm $*" >> ${JSON.stringify(toolCalls)}
+if [[ -n "$PNPM_SOURCE_INSTALL_EXIT" && "$PWD" == */deploy-executor/source && "$1" == install ]]; then exit "$PNPM_SOURCE_INSTALL_EXIT"; fi
 if [[ "${Boolean(rollbackHistory)}" == true && "$PWD" == */deploy-executor/source ]]; then
   mkdir -p packages/model-catalog/dist
   printf '%s\n' ${JSON.stringify(`export { parseAdoptedTemplateValidationV2 } from ${JSON.stringify(new URL("../packages/model-catalog/dist/index.mjs", import.meta.url).href)};`)} > packages/model-catalog/dist/index.mjs
@@ -10845,6 +10846,27 @@ test("#5443 AC-2: a cache group overflow, missing image bindings or a missing re
 			assert.doesNotMatch(text, /registry\.internal\.invalid/u);
 		assertNoApprovalOutput(h);
 	}
+});
+
+test("#5443 a Plan whose App source dependencies fail after it kept the executor lists the executor check", (t) => {
+	const h = harness();
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("plan", {
+			DEPLOY_COMMAND: "deploy",
+			DEPLOY_VERSION: "v1.2.3",
+			PNPM_SOURCE_INSTALL_EXIT: "37",
+		}),
+		1,
+	);
+	const receipt = h.receipt();
+	assert.equal(receipt.error, "DEPLOY_COMMAND_FAILED: pnpm install exited 37");
+	assert.equal(receipt.executor.relation, "dispatch-transition");
+	assert.deepEqual(receipt.offlineChecks, [
+		"deployment-repository",
+		"executor",
+	]);
+	assertNoApprovalOutput(h);
 });
 
 test("#5443 AC-1: a protected render drift stops Apply's template preflight with its fixed code before any result or deploy write", (t) => {
