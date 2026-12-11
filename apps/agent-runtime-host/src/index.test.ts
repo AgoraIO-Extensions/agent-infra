@@ -716,13 +716,23 @@ describe("RuntimeHost environment assembly", () => {
 					.status,
 			).toBe(401);
 			// Reach the real driver without opening a paid model or a companion Session.
-			const submit = async (channelId: string, foreignPrivateScope = false) => {
-				const businessRequest = signed({
+			const submit = async (
+				channelId: string,
+				foreignPrivateScope = false,
+				grantSigner = signer,
+			) => {
+				const unsigned = {
 					...request,
 					channelId,
 					selection: { ...request.selection, modelOptionId: "absent-option" },
-				});
-				const { grantId, requestDigest } = signer.verify(businessRequest.grant);
+				};
+				const businessRequest = {
+					...unsigned,
+					grant: grantSigner.sign(unsigned, "qualification"),
+				};
+				const { grantId, requestDigest } = grantSigner.verify(
+					businessRequest.grant,
+				);
 				const { schemaVersion, input, selection, grant, ...context } =
 					businessRequest;
 				return app.request("/internal/runtime/v4/turns", {
@@ -758,6 +768,23 @@ describe("RuntimeHost environment assembly", () => {
 			);
 			expect(foreignPrivateScope.status).toBe(403);
 			expect(await foreignPrivateScope.json()).toMatchObject({
+				code: "RUNTIME_GRANT_INVALID",
+				retryable: false,
+			});
+			// The production measurement relies on this once-per-version check that a grant signed by a key other
+			// than the Pod's grant public key is rejected (engineering Spec「受保护生产预检的测量提交与恢复」).
+			const foreignSigned = await submit(
+				"isolated-template-validation",
+				false,
+				createWorkerRuntimeGrantSignerV4({
+					issuer: "ack-template-validation",
+					workerId: "ack-template-validator",
+					keyId: "ack-validation-v1",
+					privateKey: generateKeyPairSync("ed25519").privateKey,
+				}),
+			);
+			expect(foreignSigned.status).toBe(403);
+			expect(await foreignSigned.json()).toMatchObject({
 				code: "RUNTIME_GRANT_INVALID",
 				retryable: false,
 			});
