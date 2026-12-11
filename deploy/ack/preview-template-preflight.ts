@@ -10,6 +10,7 @@ import { pack, preflightCapacityInputSha256, restore, type ResultSnapshot } from
 import { previewImagePullContext, readPreviewInput } from "./preview-render-values.ts";
 import { previewTemplateBindings } from "./preview-template-inputs.ts";
 import type { renderPreviewChart } from "./preview-chart.ts";
+import { formatPreviewPreflightFailure, readPreviewPreflightFailure } from "./template-preflight-failure-codes.mjs";
 
 const hash = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 const json = (bytes: Buffer) => JSON.parse(bytes.toString("utf8"));
@@ -92,7 +93,7 @@ export function measurePreparedPreviewJobs({ prepared, stage, workspace, env, lo
 			const directory = job.outputDirectory + "-r" + attempt;
 			const run = save(join(stage, job.templateId + "-r" + attempt + ".json"), encodedJson({ ...job, outputDirectory: directory }));
 			assertMaterialsCurrent?.();
-			const result = spawnSync(process.execPath, [join(workspace, "deploy/ack/template-model-preflight.mjs"), run], {
+			const result = spawnSync(process.execPath, [join(workspace, "deploy/ack/template-model-preflight.mjs"), run, "--preview-diagnostics"], {
 				cwd: workspace, env, timeout: 20 * 60_000, maxBuffer: 256 * 1024, stdio: ["ignore", "pipe", "pipe"],
 			});
 			if (log !== undefined) writeFileSync(log, "model preflight " + job.templateId + (sessionCompute ? " session=" + sessionCompute : "") + " attempt " + attempt + " " + (result.status === 0 ? "passed" : "failed") + "\n");
@@ -100,10 +101,16 @@ export function measurePreparedPreviewJobs({ prepared, stage, workspace, env, lo
 				measurements.push({ job, directory });
 				break;
 			}
+			const stderr = result.stderr?.toString() ?? "";
+			const diagnostic = (!result.error && !result.signal ? readPreviewPreflightFailure(result.status, stderr) : undefined) ??
+				{ stage: "unknown", code: result.error?.code === "ETIMEDOUT" ? "TIMEOUT" : result.signal ? "ABORTED" : "CHILD_EXIT" };
+			if (log !== undefined) writeFileSync(log, formatPreviewPreflightFailure(diagnostic.stage, diagnostic.code) + "\n");
 			// An interrupted runner or incomplete cleanup can leave owned objects. Do not start another mutation.
-			if (!(result.status !== null && !result.error && !result.stderr.toString().includes("PREFLIGHT_CLEANUP_FAILED") &&
-				!result.stdout.toString().includes("PREFLIGHT_CLEANUP_FAILED") && attempt < attempts))
-				throw new Error("PREVIEW_PREFLIGHT_MEASUREMENT_FAILED", { cause: { stdout: result.stdout, stderr: result.stderr } });
+			if (!(result.status !== null && !result.error && !stderr.includes("PREFLIGHT_CLEANUP_FAILED") &&
+				!result.stdout?.toString().includes("PREFLIGHT_CLEANUP_FAILED") && attempt < attempts))
+				throw new Error("PREVIEW_PREFLIGHT_MEASUREMENT_FAILED", {
+					cause: { stderr: "TEMPLATE_PREFLIGHT_FAILED\n" + diagnostic.code + "\n" },
+				});
 		}
 	}
 	return measurements;

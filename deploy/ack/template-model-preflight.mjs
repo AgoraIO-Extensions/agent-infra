@@ -26,7 +26,8 @@ import { containerBoundaryAttestationV1, sessionScopeAttestationV1 } from "../..
 import { effectiveTemplatePreflightRuntimeInputs, prepareProtectedMeasurement, projectProductionMeasurement, protectedRuntimeAuthorization } from "./production-template-measurement.ts";
 import { createProductionPreflightSigningKey, prepareProtectedSuccessWitness, protectedTemplateLifecycle, runProtectedDeployedTemplate, runProtectedTemplateRuntime } from "./template-preflight-production.ts";
 import { capacityLayoutSha256, projectTemplateCapacity, readCapacityResources } from "./template-preflight-capacity.ts";
-import { nativeFailureCategory, productionTemplatePreflightFailureCodes, qualificationFailure, readQualificationFailure, formatQualificationFailure } from "./template-preflight-failure-codes.mjs";
+import { nativeFailureCategory, productionTemplatePreflightFailureCodes, qualificationFailure, readQualificationFailure, formatQualificationFailure, preflightDiagnosticMaxLength,
+	formatPreviewPreflightFailure, previewPreflightFailure, readPreviewPreflightFailure } from "./template-preflight-failure-codes.mjs";
 
 import { assertRecoveryCandidateClaim, candidateReceiptName } from "./isolated-recovery-candidate.ts";
 import { assertQualificationFresh, assertQualificationJob, qualificationAbsence, qualificationActor, qualificationGuardStamps, qualificationResources, readQualificationScope } from "./isolated-recovery-qualification.ts";
@@ -1016,7 +1017,7 @@ export function measurementTupleForPreflightJob(job, target, agentCompute) {
 }
 
 async function runTemplatePreflight(job, trialRequested, singleAgent = false, claimPublication, {
-	recoveryActiveImage, qualification, agentCompute, productionApp, setProductionStage, setQualificationStage,
+	recoveryActiveImage, qualification, agentCompute, productionApp, setProductionStage, setQualificationStage, setPreviewStage,
 } = {}) {
 	setProductionStage?.("runtime-inputs");
 	assert(job.namespace !== "agent-infra" || productionApp, "PREFLIGHT_PROTECTED_EXECUTOR_REQUIRED");
@@ -1123,6 +1124,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 	const privateDirectory = await mkdtemp(join(tmpdir(), "ack-template-private-"));
 	try {
 		setProductionStage?.("pod-startup");
+		setPreviewStage?.("pod-startup");
 		setQualificationStage?.("pod-startup");
 		const serviceTokenFile = join(privateDirectory, "service-token");
 		const attestationFile = join(privateDirectory, "attestation");
@@ -1303,32 +1305,39 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			let runnerStage = "pod-startup";
 			setQualificationStage?.(runnerStage);
 			const io = singleAgent ? "ignore" : "inherit";
+			const diagnosticFlag = scope ? "--qualification-diagnostics" : setPreviewStage ? "--preview-diagnostics" : undefined;
 			const child = spawn(process.execPath, ["--experimental-strip-types", runner, generatedJob,
-				"--managed-port-forward", ...(scope ? ["--qualification-diagnostics"] : [])],
-				{ stdio: scope ? ["ignore", "ignore", "ignore", "ipc", "pipe"] : [io, io, io, "ipc"] });
+				"--managed-port-forward", ...(diagnosticFlag ? [diagnosticFlag] : [])],
+				{ stdio: diagnosticFlag ? ["ignore", "ignore", "ignore", "ipc", "pipe"] : [io, io, io, "ipc"] });
 			let diagnostic = "";
-			if (scope) {
+			if (diagnosticFlag) {
 				const diagnosticPipe = child.stdio[4];
 				diagnosticPipe.setEncoding("utf8");
 				diagnosticPipe.on("data", chunk => {
 					// Drain all output while retaining only a bounded diagnostic candidate.
-					diagnostic = (diagnostic + chunk).slice(0, 193);
+					diagnostic = (diagnostic + chunk).slice(0, preflightDiagnosticMaxLength + 1);
 				});
 			}
-			const exited = once(child, scope ? "close" : "exit").then(([code, signal]) => {
+			const exited = once(child, diagnosticFlag ? "close" : "exit").then(([code, signal]) => {
 				if (scope && code !== 0) {
 					const parsed = readQualificationFailure(code, diagnostic);
 					runnerDiagnostic = parsed && parsed.stage !== "cleanup" ? parsed
 						: { stage: runnerStage, code: signal ? "ABORTED" : "CHILD_EXIT" };
+				} else if (setPreviewStage && code !== 0) {
+					const parsed = readPreviewPreflightFailure(code, diagnostic);
+					runnerDiagnostic = parsed && parsed.stage !== "cleanup" ? parsed
+						: { stage: "unknown", code: signal ? "ABORTED" : "CHILD_EXIT" };
 				}
 				return code ?? 1;
 			});
 			try {
 				const verified = await Promise.race([exited, once(child, "message").then(([message]) => message)]);
 				if (typeof verified === "number") return 1;
+				setPreviewStage?.("pod-startup");
 				assert(verified?.podUid === measurementPod.metadata.uid, "PREFLIGHT_POD_IDENTITY_DRIFT");
 				runnerStage = "runtime-submit";
 				setQualificationStage?.(runnerStage);
+				setPreviewStage?.("port-forward");
 				portForward = await startPortForward();
 				await new Promise((resolve, reject) => child.send("port-forward-ready", error => error ? reject(error) : resolve()));
 				return await exited;
@@ -1343,12 +1352,15 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 				hasSubmitted: async () => lifecycle?.preserveOriginal || await hasSubmitted(),
 			});
 		} catch (error) {
-			if (runnerDiagnostic && error instanceof Error && error.message === "TEMPLATE_PREFLIGHT_FAILED")
+			if (runnerDiagnostic && error instanceof Error && error.message === "TEMPLATE_PREFLIGHT_FAILED") {
+				if (setPreviewStage) throw new PreviewRunnerError(runnerDiagnostic);
 				throw new QualificationRunnerError(runnerDiagnostic);
+			}
 			throw error;
 		}
 		setProductionStage?.("terminal-evidence");
 		setQualificationStage?.("terminal-evidence");
+		setPreviewStage?.("terminal-evidence");
 		const measured = JSON.parse(await privateFile(join(job.outputDirectory, "template-model-preflight.receipt.json"), "MEASUREMENT"));
 		const observed = JSON.parse(run([...kubeArgs, "get", "pod", name, "-o", "json"]));
 		readValidationTarget();
@@ -1389,6 +1401,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		// A successful cleanup leaves the original failure stage intact.
 		const previousStage = setProductionStage?.("cleanup");
 		const previousQualificationStage = setQualificationStage?.("cleanup");
+		const previousPreviewStage = setPreviewStage?.("cleanup");
 		portForward?.child.kill("SIGTERM");
 		const privateCleanup = rm(privateDirectory, { recursive: true, force: true }).then(() => true, () => false);
 		if (!lifecycle?.preserveOriginal && trackOwnedResources) {
@@ -1427,6 +1440,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		await lifecycle?.storeCleanup();
 		if (previousStage !== undefined) setProductionStage(previousStage);
 		if (previousQualificationStage !== undefined) setQualificationStage(previousQualificationStage);
+		if (previousPreviewStage !== undefined) setPreviewStage(previousPreviewStage);
 	}
 	return sessionCompute;
 }
@@ -1434,6 +1448,12 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 class QualificationRunnerError extends Error {
 	constructor({ stage, code }) {
 		super(formatQualificationFailure(stage, code));
+	}
+}
+
+class PreviewRunnerError extends Error {
+	constructor({ stage, code }) {
+		super(formatPreviewPreflightFailure(stage, code));
 	}
 }
 
@@ -1465,7 +1485,7 @@ export function templatePreflightFailureCode(error, productionStage) {
 	return "ACK_TEMPLATE_PREFLIGHT_FAILED";
 }
 
-async function runCli(setProductionStage, setQualificationStage) {
+async function runCli(setProductionStage, setQualificationStage, setPreviewStage) {
 	const path = process.argv[2];
 	if (path === "--production-job") {
 		setProductionStage("job-input");
@@ -1483,9 +1503,11 @@ async function runCli(setProductionStage, setQualificationStage) {
 		process.stdout.write(JSON.stringify(result) + "\n");
 	} else {
 		if (!path) throw new Error("JOB_REQUIRED");
-		const scope = process.argv[3];
+		const preview = process.argv[3] === "--preview-diagnostics";
+		const scope = preview ? undefined : process.argv[3];
 		const recovery = scope === "--codex-recovery-candidate";
 		assert(process.argv.length <= 4 && (scope === undefined || scope === "--codex-trial" || scope === "--retained-native-eci" || recovery), "PREFLIGHT_TRIAL_JOB_INVALID");
+		if (preview) setPreviewStage("input-preparation");
 		if (recovery) {
 			setQualificationStage("input-preparation");
 			const { assertMaintenanceSource } = await import("./isolated-maintenance.ts");
@@ -1514,6 +1536,7 @@ async function runCli(setProductionStage, setQualificationStage) {
 				recoveryActiveImage: recovery ? process.env.ACK_4405_ACTIVE_CODEX_IMAGE : undefined,
 				qualification,
 				setQualificationStage: recovery ? setQualificationStage : undefined,
+				setPreviewStage: preview ? setPreviewStage : undefined,
 			});
 			result = templatePreflightPassed(job);
 		}
@@ -1522,7 +1545,7 @@ async function runCli(setProductionStage, setQualificationStage) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-	let productionStage, qualificationStage;
+	let productionStage, qualificationStage, previewStage;
 	runCli(stage => {
 		const previous = productionStage;
 		productionStage = stage;
@@ -1531,10 +1554,17 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 		const previous = qualificationStage;
 		qualificationStage = stage;
 		return previous;
+	}, stage => {
+		const previous = previewStage;
+		previewStage = stage;
+		return previous;
 	}).catch(error => {
-		const diagnostic = qualificationStage === undefined
-			? templatePreflightFailureCode(error, productionStage)
-			: error instanceof QualificationRunnerError ? error.message : qualificationFailure(qualificationStage, error);
+		let diagnostic;
+		if (previewStage !== undefined)
+			diagnostic = error instanceof PreviewRunnerError && previewStage !== "cleanup" ? error.message : previewPreflightFailure(previewStage, error);
+		else if (qualificationStage !== undefined)
+			diagnostic = error instanceof QualificationRunnerError ? error.message : qualificationFailure(qualificationStage, error);
+		else diagnostic = templatePreflightFailureCode(error, productionStage);
 		process.stderr.write(diagnostic + "\n");
 		process.exitCode = 1;
 	});
