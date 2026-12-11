@@ -682,6 +682,25 @@ for (const status of ["completed", "in_progress"]) {
 	);
 }
 
+test("freeze selects a trusted prepare receipt that becomes visible after 25 minutes", async (t) => {
+	const f = fixture(t);
+	f.prior.push(f.prepare);
+	f.prepare.status = "in_progress";
+	f.prepare.conclusion = null;
+	const artifacts = f.prepareArtifacts.splice(0);
+	let waited = 0;
+	await f.select((ms) => {
+		waited += ms;
+		if (waited >= 26 * 60_000) f.prepareArtifacts.push(...artifacts);
+	});
+	assert.equal(waited, 26 * 60_000);
+	assert.equal(
+		JSON.parse(readFileSync(f.parentFile)).prepareRunId,
+		f.prepare.id,
+	);
+	assert.deepEqual(f.dispatches, []);
+});
+
 function rerun(f) {
 	const first = f.prepare;
 	const second = {
@@ -1409,6 +1428,32 @@ test("selected prepare waits for queued metadata before accepting the completed 
 	});
 	assert.equal(waits, 2);
 	assert.equal(existsSync(f.output), true);
+});
+
+test("the parent observes the full build chain and mirror after bounded queues", async (t) => {
+	const f = fixture(t);
+	const workflow = parse(
+		readFileSync(".github/workflows/prepare-preview-images.yml", "utf8"),
+	);
+	const buildMinutes = ["plan", "registry_target", "build"].reduce(
+		(total, job) => total + workflow.jobs[job]["timeout-minutes"],
+		0,
+	);
+	assert.equal(buildMinutes, 65);
+	const buildObservedMs = (buildMinutes + 10 + 4.5) * 60_000;
+	const mirrorObservedMs = (175 + 15 + 4.5) * 60_000;
+	f.replies.set("actions/runs/71", { id: 71, status: "queued" });
+	f.mirrors[0] = { ...f.mirror, status: "queued", conclusion: null };
+
+	let waited = 0;
+	await f.execute((ms) => {
+		waited += ms;
+		if (waited >= buildObservedMs) f.replies.set("actions/runs/71", f.prepare);
+		if (waited >= buildObservedMs + mirrorObservedMs) f.mirrors[0] = f.mirror;
+	});
+	assert.equal(waited, buildObservedMs + mirrorObservedMs);
+	assert.equal(existsSync(f.output), true);
+	assert.deepEqual(f.mirrorDispatches, []);
 });
 
 const digestError =

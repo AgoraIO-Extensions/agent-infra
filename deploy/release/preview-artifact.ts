@@ -7,11 +7,11 @@ import { join } from "node:path";
 const repository = "AgoraIO-Extensions/agent-infra";
 const receiptLimit = 64 * 1024;
 
-export function previewArtifactReader(env: NodeJS.ProcessEnv, token: string | undefined, temp = env.RUNNER_TEMP!) {
+export function previewArtifactReader(env: NodeJS.ProcessEnv, token: string | undefined, temp = env.RUNNER_TEMP!, timeout?: (limit: number) => number) {
 	const api = (path: string, flags: string[] = [], maxBuffer = 16 * 1024 * 1024) =>
 		execFileSync("gh", ["api", "--hostname", "github.com", "-H", "X-GitHub-Api-Version: 2026-03-10", ...flags, `repos/${repository}/${path}`], {
 			env: { PATH: env.PATH, HOME: env.HOME, GH_TOKEN: token },
-			timeout: 60_000, maxBuffer, stdio: ["ignore", "pipe", "pipe"],
+			timeout: timeout?.(60_000) ?? 60_000, killSignal: timeout ? "SIGKILL" : undefined, maxBuffer, stdio: ["ignore", "pipe", "pipe"],
 		});
 	const json = (path: string, paginate = false) => JSON.parse(api(path, paginate ? ["--paginate", "--slurp"] : []).toString());
 	const jobLog = (id: number) => api(`actions/jobs/${id}/logs`, ["--allow-escape-sequences"]).toString();
@@ -33,7 +33,7 @@ export function previewArtifactReader(env: NodeJS.ProcessEnv, token: string | un
 			const file = join(dir, "receipt.zip");
 			writeFileSync(file, zip, { mode: 0o600 });
 			const unzip = (...args: string[]) => execFileSync("unzip", args, {
-				env: { PATH: env.PATH }, timeout: 10_000, maxBuffer: receiptLimit, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+				env: { PATH: env.PATH }, timeout: timeout?.(10_000) ?? 10_000, killSignal: timeout ? "SIGKILL" : undefined, maxBuffer: receiptLimit, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
 			});
 			assert(unzip("-Z1", file) === member + "\n", "PREVIEW_ARTIFACT_INVALID");
 			return { text: unzip("-p", file, member), id: artifact.id as number, digest: artifact.digest as string, run: artifact.workflow_run };

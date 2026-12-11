@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isPreviewSlot, previewSlot, type PreviewSlot } from "../ack/preview-slot.ts";
+import { mirrorMinutes } from "./image-mirror-budgets.ts";
 import { previewArtifactReader } from "./preview-artifact.ts";
 
 // Copies standard images byte-for-byte from GHCR to the internal registry (workflow Spec §10.4).
@@ -658,6 +659,13 @@ export async function planForMirrorPublication(id: string, attempt: string, api:
 }
 
 async function planCommand(output: string) {
+	const deadline = performance.now() + mirrorMinutes.planWork * 60_000;
+	const remainingTime = () => {
+		const remaining = deadline - performance.now();
+		assert(remaining > 0, "MIRROR_PLAN_TIMEOUT");
+		return remaining;
+	};
+	const timeout = (limit: number) => Math.max(1, Math.floor(Math.min(limit, remainingTime())));
 	const id = process.env.PUBLISH_RUN_ID ?? "";
 	const attempt = process.env.PUBLISH_ATTEMPT ?? "";
 	const references = process.env.MIRROR_REFERENCES ?? "";
@@ -666,7 +674,7 @@ async function planCommand(output: string) {
 		assert(!id && !attempt, "MIRROR_ARGUMENTS_INVALID");
 		plan = parseMirrorReferences(references);
 	} else {
-		const gh = (args: string[]) => command("gh", args).toString("utf8");
+		const gh = (args: string[], limit = 30_000) => command("gh", args, { timeoutMs: timeout(limit) }).toString("utf8");
 		const api: GitHubApi = (path, paginate) => {
 			if (path.startsWith("compare/")) return JSON.parse(gh([
 				"api", `repos/${repository}/${path}?per_page=1`, "--jq", "{status}",
@@ -675,19 +683,23 @@ async function planCommand(output: string) {
 		};
 		const directory = await mkdtemp(join(tmpdir(), "image-mirror-"));
 		try {
-			const verified = previewArtifactReader(process.env, process.env.GH_TOKEN, directory);
+			const verified = previewArtifactReader(process.env, process.env.GH_TOKEN, directory, timeout);
 			plan = await planForMirrorPublication(id, attempt, api, async (name, file) => {
 				if (file.startsWith("preview-")) {
 					const receipt = verified.read(Number(id), name, file);
 					assert(receipt, "MIRROR_PREVIEW_ARTIFACT_MISSING");
 					return receipt;
 				}
-				gh(["run", "download", id, "--repo", repository, "--name", name, "--dir", join(directory, name)]);
+				gh(["run", "download", id, "--repo", repository, "--name", name, "--dir", join(directory, name)], mirrorCommandTimeoutMs);
 				const path = join(directory, name, file);
 				const stat = await lstat(path);
 				assert(stat.isFile() && !stat.isSymbolicLink() && stat.size < 1_000_000, "MIRROR_RELEASE_ARTIFACT_INVALID");
 				return readFile(path, "utf8");
 			});
+			remainingTime();
+		} catch (error) {
+			remainingTime();
+			throw error;
 		} finally {
 			await rm(directory, { recursive: true, force: true });
 		}

@@ -551,12 +551,14 @@ export function installedPreviewRelease(output: string, state: { sourceRun: stri
 }
 
 export async function preparePreviewRelease(output: string, env: NodeJS.ProcessEnv, actions?: Actions, wait: Wait = waitForChild, now = monotonicNow) {
-	const remaining = remainingTime(previewPrepareMinutes.freezeLookup, now);
+	const remaining = remainingTime(previewPrepareMinutes.freezeWork, now);
 	const request = parentRequest(output, env);
 	await planSource("plan", { ...env, GITHUB_OUTPUT: undefined });
 	const source = jsonObject(readFileSync(join(env.RUNNER_TEMP!, "preview-source.json"), "utf8"), "PREVIEW_SOURCE_INVALID");
 	assert(matchesSource(source, request.binding.slot, request.binding.mainSha, request.binding.sourceSha, request.binding.browserDeclarationSha256), "PREVIEW_SOURCE_INVALID");
+	assert(remaining() > 0, "PREVIEW_CHILD_TIMEOUT");
 	const id = await prepareId(actions ?? github(env, remaining), env, request, wait, remaining);
+	assert(remaining() > 0, "PREVIEW_CHILD_TIMEOUT");
 	writeJson(output, { ...request.binding, branchTipSha: source.branchTipSha, prepareRunId: id });
 	console.info(JSON.stringify({ prepareRun: id, status: "selected" }));
 }
@@ -571,7 +573,8 @@ async function releaseSelected(output: string, env: NodeJS.ProcessEnv, injectedA
 		positive(selected.prepareRunId), "PREVIEW_PARENT_SOURCE_INVALID");
 	const id: number = selected.prepareRunId;
 	const { sourceSha } = binding;
-	let remaining = remainingTime(previewPrepareMinutes.buildWait, now);
+	const buildStarted = now();
+	let remaining = () => buildStarted + previewPrepareMinutes.buildWait * 60_000 - now();
 	const actions = injectedActions ?? github(env, () => remaining());
 	const build = prepareWorkflow(actions, binding.slot);
 	const prepare = await poll(() => {
@@ -582,6 +585,7 @@ async function releaseSelected(output: string, env: NodeJS.ProcessEnv, injectedA
 		assert(trusted(run, build), "PREVIEW_PREPARE_UNTRUSTED");
 		return completed(run) ? run : undefined;
 	}, wait, remaining);
+	const buildElapsedMinutes = (now() - buildStarted) / 60_000;
 	remaining = remainingTime(previewPrepareMinutes.buildReadback, now);
 	const listed = artifacts(actions, prepare);
 	const plan = await preparePlan(actions, prepare, listed, binding.slot, sourceSha, binding.browserDeclarationSha256);
@@ -589,7 +593,8 @@ async function releaseSelected(output: string, env: NodeJS.ProcessEnv, injectedA
 	const finished = Math.max(...jobs.map((job) => Date.parse(job.completed_at ?? "")));
 	assert(Number.isFinite(finished) && finished >= Date.parse(prepare.run_started_at), "PREVIEW_PREPARE_TIME_INVALID");
 
-	remaining = remainingTime(previewPrepareMinutes.mirrorWait, now);
+	const mirrorMinutes = Math.min(previewPrepareMinutes.mirrorWait, previewPrepareMinutes.buildAndMirrorWait - buildElapsedMinutes);
+	remaining = remainingTime(mirrorMinutes, now);
 	const mirror = workflow(actions, "mirror-images.yml", "Mirror images", "workflow_run", `workflow_run | mirror-images | main | ${id}`);
 	const manualMirror = { ...mirror, event: "workflow_dispatch", title: `workflow_dispatch | mirror-images | main | ${id} | ${prepare.run_attempt}` };
 	const runsSince = (definition: Workflow, since: number): Run[] => {
