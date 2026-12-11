@@ -2,13 +2,15 @@
 // Scan-based cleanup of local development leftovers. It reads what exists
 // (worktrees, local branches, cluster namespaces) instead of trusting
 // registrations, prints a plan, and with --apply removes only what is safe:
-// clean worktrees and local branches of merged PRs, and prunable worktrees.
+// clean worktrees and local branches of merged PRs, and prunable worktrees,
+// never a live Codex session's working directory.
 // Namespaces and PVCs are only listed; deleting them needs a person.
 
 import { execFileSync } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { codexHome, codexSessions, lastTurnCwd } from "./state.mjs";
 
 const PROTECTED_NAMESPACES =
 	/^(agent-infra|agent-infra-preview-p[1-5]|default|kube-.*|ack-.*|arms-.*|cert-manager|ingress-.*)$/;
@@ -52,6 +54,9 @@ export function devIssue(name) {
 	return match ? Number(match[1]) : null;
 }
 
+// Sessions active within this many days keep their working directories.
+export const LIVE_SESSION_DAYS = 7;
+
 export function issueOf(name) {
 	const match = /(?:^|[/-])(\d{3,5})(?:[-/]|$)/.exec(name ?? "");
 	return match ? Number(match[1]) : null;
@@ -68,6 +73,7 @@ export function plan({
 	isAncestorOfMain,
 	dirty,
 	recentlyUsed = () => false,
+	inUse = () => null,
 	namespaces = [],
 }) {
 	const items = [];
@@ -84,6 +90,18 @@ export function plan({
 		}
 		if (dirty(entry.path)) {
 			items.push({ ...base, action: "keep", reason: "有未提交改动" });
+			continue;
+		}
+		// A live Codex session's working directory: Codex cannot start its
+		// hooks once the directory is gone, so it loses its lease, notices and
+		// wake-ups (#5502).
+		const session = inUse(entry.path);
+		if (session) {
+			items.push({
+				...base,
+				action: "keep",
+				reason: `Codex 会话 ${session} 的工作目录`,
+			});
 			continue;
 		}
 		if (recentlyUsed(entry.path)) {
@@ -271,11 +289,42 @@ function readNamespaces(kubeconfig, repository) {
 	});
 }
 
+// liveWorkingDirectories() maps the last-turn working directory of every
+// unarchived Codex session active within `days` to that session's ID.
+export function liveWorkingDirectories({
+	home = codexHome(),
+	days = LIVE_SESSION_DAYS,
+	now = Date.now(),
+	cwdOf = lastTurnCwd,
+} = {}) {
+	const found = new Map();
+	for (const [id, session] of codexSessions(home)) {
+		if (session.archived || session.mtimeMs < now - days * 86_400_000) continue;
+		let cwd = null;
+		try {
+			cwd = cwdOf(session.path);
+		} catch {
+			// An unreadable rollout names no directory.
+		}
+		if (cwd && !found.has(cwd)) found.set(cwd, id);
+	}
+	return found;
+}
+
+// The session using a worktree: its working directory is the worktree or
+// lies inside it.
+export function sessionUsing(path, live) {
+	for (const [cwd, id] of live)
+		if (cwd === path || cwd.startsWith(`${path}/`)) return id;
+	return null;
+}
+
 export function scan({
 	cwd = process.cwd(),
 	repository = "AgoraIO-Extensions/agent-infra",
 	kubeconfig,
 	olderThanDays = 3,
+	live = liveWorkingDirectories(),
 } = {}) {
 	const git = (...args) => run(["git", "-C", cwd, ...args]);
 	const mainSha = git("rev-parse", "origin/main");
@@ -342,6 +391,7 @@ export function scan({
 	};
 	return plan({
 		recentlyUsed,
+		inUse: (path) => sessionUsing(path, live),
 		worktrees,
 		branches,
 		pullsByBranch: readPulls(repository),
