@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import childProcess, { execFileSync, spawnSync } from "node:child_process";
 import {
 	closeSync,
 	mkdirSync,
@@ -9,6 +9,7 @@ import {
 	rmSync,
 	writeFileSync,
 } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -949,44 +950,165 @@ for (const firstExit of [0, 1]) {
 	});
 }
 
-test("a failed model preflight keeps only its output error codes for the public result", (t) => {
-	const work = mkdtempSync(join(tmpdir(), "preview-template-codes-"));
-	t.after(() => rmSync(work, { recursive: true, force: true }));
-	mkdirSync(join(work, "deploy/ack"), { recursive: true });
-	writeFileSync(
-		join(work, "deploy/ack/template-model-preflight.mjs"),
-		[
-			'process.stderr.write("Error: TEMPLATE_PREFLIGHT_MODEL_TIMEOUT: model.internal.example:443 token=sk-FAKE\\n");',
-			"process.exitCode = 1;",
-		].join("\n"),
-	);
-	const file = join(work, "codex.json");
-	writeFileSync(
-		file,
-		JSON.stringify({
-			templateId: "codex",
-			outputDirectory: join(work, "codex"),
-		}),
-	);
-	assert.throws(
-		() =>
-			measurePreparedPreviewJobs({
-				prepared: [file],
-				stage: work,
-				workspace: work,
-				env: process.env,
-				attempts: 1,
-				check() {},
+const spawnSyncOriginal = spawnSync;
+const submitDiagnostic =
+	"TEMPLATE_PREFLIGHT_FAILED stage=runtime-submit code=CONNECTION_ERROR\n";
+const cleanupDiagnostic =
+	"TEMPLATE_PREFLIGHT_FAILED stage=cleanup code=PREFLIGHT_CLEANUP_FAILED\n";
+const fixtureMarker =
+	"SYNTHETIC_CREDENTIAL /private/synthetic/path SYNTHETIC_SESSION_BODY";
+for (const [scenario, output, action, expected, attempts] of [
+	[
+		"fixed diagnostic",
+		submitDiagnostic,
+		"process.exitCode = 1",
+		"runtime-submit code=CONNECTION_ERROR",
+		2,
+	],
+	[
+		"wrong exit",
+		submitDiagnostic,
+		"process.exitCode = 7",
+		"unknown code=CHILD_EXIT",
+		2,
+	],
+	[
+		"signal",
+		submitDiagnostic,
+		'process.kill(process.pid, "SIGTERM")',
+		"unknown code=ABORTED",
+		1,
+	],
+	[
+		"timeout",
+		submitDiagnostic,
+		"setInterval(() => {}, 1000)",
+		"unknown code=TIMEOUT",
+		1,
+	],
+	["missing", "", "process.exitCode = 1", "unknown code=CHILD_EXIT", 2],
+	[
+		"unknown code",
+		"TEMPLATE_PREFLIGHT_FAILED stage=runtime-submit code=SYNTHETIC_CREDENTIAL\n",
+		"process.exitCode = 1",
+		"unknown code=CHILD_EXIT",
+		2,
+	],
+	[
+		"malformed",
+		submitDiagnostic.trimEnd(),
+		"process.exitCode = 1",
+		"unknown code=CHILD_EXIT",
+		2,
+	],
+	[
+		"multiline",
+		submitDiagnostic + "PREFLIGHT_POD_IDENTITY_DRIFT\n",
+		"process.exitCode = 1",
+		"unknown code=CHILD_EXIT",
+		2,
+	],
+	[
+		"oversize",
+		submitDiagnostic + fixtureMarker.repeat(100),
+		"process.exitCode = 1",
+		"unknown code=CHILD_EXIT",
+		2,
+	],
+	[
+		"arbitrary error text",
+		`Error: TEMPLATE_PREFLIGHT_MODEL_TIMEOUT: ${fixtureMarker}\n`,
+		"process.exitCode = 1",
+		"unknown code=CHILD_EXIT",
+		2,
+	],
+	[
+		"cleanup",
+		cleanupDiagnostic,
+		"process.exitCode = 1",
+		"cleanup code=PREFLIGHT_CLEANUP_FAILED",
+		1,
+	],
+]) {
+	test(`preview model preflight reports only fixed diagnostics and preserves attempts: ${scenario}`, (t) => {
+		const work = mkdtempSync(join(tmpdir(), "preview-template-codes-"));
+		t.after(() => rmSync(work, { recursive: true, force: true }));
+		const started = join(work, "started");
+		const cli = join(work, "deploy/ack/template-model-preflight.mjs");
+		mkdirSync(dirname(cli), { recursive: true });
+		writeFileSync(
+			cli,
+			[
+				'import assert from "node:assert/strict";',
+				'import { appendFileSync } from "node:fs";',
+				'assert.equal(process.argv[3], "--preview-diagnostics");',
+				`appendFileSync(${JSON.stringify(started)}, "started\\n");`,
+				`process.stdout.write(${JSON.stringify("PREFLIGHT_POD_IDENTITY_DRIFT\n" + fixtureMarker)});`,
+				`process.stderr.write(${JSON.stringify(output)});`,
+				action,
+			].join("\n"),
+		);
+		if (scenario === "timeout") {
+			// Exercise real spawnSync timeout without waiting through the preview measurement budget.
+			t.mock.method(childProcess, "spawnSync", (command, args, options) => {
+				assert.equal(options.timeout, 20 * 60_000);
+				return spawnSyncOriginal(command, args, { ...options, timeout: 1_000 });
+			});
+			syncBuiltinESMExports();
+			t.after(() => {
+				t.mock.restoreAll();
+				syncBuiltinESMExports();
+			});
+		}
+		const file = join(work, "opencode.json");
+		writeFileSync(
+			file,
+			JSON.stringify({
+				templateId: "opencode",
+				outputDirectory: join(work, "opencode"),
 			}),
-		(error) => {
-			assert.equal(error.message, "PREVIEW_PREFLIGHT_MEASUREMENT_FAILED");
-			assert.deepEqual(previewStepErrorCodes(error), [
-				"TEMPLATE_PREFLIGHT_MODEL_TIMEOUT",
-			]);
-			return true;
-		},
-	);
-});
+		);
+		const log = join(work, "progress.log");
+		const fd = openSync(log, "w");
+		try {
+			assert.throws(
+				() =>
+					measurePreparedPreviewJobs({
+						prepared: [file],
+						stage: work,
+						workspace: work,
+						env: process.env,
+						log: fd,
+						attempts: 2,
+						check() {},
+					}),
+				(error) => {
+					assert.equal(error.message, "PREVIEW_PREFLIGHT_MEASUREMENT_FAILED");
+					const code = expected.split("code=")[1];
+					assert.deepEqual(error.cause, {
+						stderr: `TEMPLATE_PREFLIGHT_FAILED\n${code}\n`,
+					});
+					assert.deepEqual(previewStepErrorCodes(error), [
+						"TEMPLATE_PREFLIGHT_FAILED",
+						...(code.includes("_") ? [code] : []),
+					]);
+					return true;
+				},
+			);
+		} finally {
+			closeSync(fd);
+		}
+		assert.equal(readFileSync(started, "utf8"), "started\n".repeat(attempts));
+		assert.equal(
+			readFileSync(log, "utf8"),
+			Array.from(
+				{ length: attempts },
+				(_, i) =>
+					`model preflight opencode attempt ${i + 1} failed\nTEMPLATE_PREFLIGHT_FAILED stage=${expected}\n`,
+			).join(""),
+		);
+	});
+}
 
 test("#5475 the model preflight progress line names the Session compute when it is known", (t) => {
 	const work = mkdtempSync(join(tmpdir(), "preview-template-session-"));
