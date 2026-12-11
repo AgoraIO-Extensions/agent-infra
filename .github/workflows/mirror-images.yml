@@ -111,4 +111,4 @@ jobs:
         with:
           name: mirror-receipt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/mirror-receipt.json
-          if-no-files-found: ignore
+          if-no-files-found: error

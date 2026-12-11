@@ -648,6 +648,13 @@ test("image mirror requires the pinned tool installer before copying", async () 
   assert(validateWorkflowDocuments(workflows).some(error => error.includes("verified main archive")));
 });
 
+test("image mirror can pass only if the attempt receipt is uploaded", async () => {
+  const workflows = await actualWorkflows();
+  const upload = workflows["mirror-images.yml"].jobs.mirror.steps.find(step => step.name === "Upload mirror receipt");
+  upload.with["if-no-files-found"] = "ignore";
+  assert(validateWorkflowDocuments(workflows).some(error => error.startsWith("Mirror images")));
+});
+
 test("preview Registry authorization is produced by protected Prepare rather than the Mirror workflow", async () => {
   const original = await actualWorkflows();
   for (const mutate of [
