@@ -41,10 +41,11 @@ gh workflow run deploy-production.yml --ref main -f command=rollback -f revision
 `verify` 能恢复对应 revision 的证据，即使共享 Secret 已轮换旧快照。
 
 旧预检切换已于 `47792421334/1` 完成。预检结果库带切换边界 `production-legacy-retirement-47792421334-1` 的记录时，
-新版本没有记录的测量直接可测：Apply 在补测前为其记 `no-prior-attempt`，不需要私有部署仓库的切换声明，
-`agent-infra/environments/prod/template-preflight-cutover.json` 不再读取。规则见
+新版本的测量直接可测，不需要私有部署仓库的切换声明，`agent-infra/environments/prod/template-preflight-cutover.json`
+不再读取。规则见
 [工程 Spec「受保护生产预检的测量提交与恢复」](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#受保护生产预检的测量提交与恢复)
-第 6、7 条与 [ADR-0067](../../docs/adr/0067-drop-the-per-version-preflight-cutover-declaration.md)。
+第 6、7 条、[ADR-0067](../../docs/adr/0067-drop-the-per-version-preflight-cutover-declaration.md) 与
+[ADR-0068](../../docs/adr/0068-measure-production-templates-at-least-once.md)。
 
 需要签收业务 AC 时，单独运行 `gh workflow run deploy-production.yml --ref main -f command=accept`。
 它绑定当前已部署的版本与 Helm revision，复用该环境主验收主体仍有效的 OIDC 登录证据。
@@ -52,20 +53,20 @@ gh workflow run deploy-production.yml --ref main -f command=rollback -f revision
 
 ## 模板测量失败
 
-每项真实模型测量在 Runtime 受理后只有一次提交机会，规则见
+每次需要补测的 `deploy` 为每项测量登记新的尝试；测量失败或结果不明时，重跑 `deploy` 即可重测。同一项测量
+24 小时内最多尝试 3 次。Apply 补测前先回收遗留的预检 Pod，回执的 `preflightPodReclaim` 给出删除与失败的数量。规则见
 [工程 Spec「受保护生产预检的测量提交与恢复」](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#受保护生产预检的测量提交与恢复)
-与 [ADR-0066](../../docs/adr/0066-retry-a-production-measurement-once-after-a-model-dependency-failure.md)。
-回合须在 120 秒内完成；超时后执行器继续等待 Runtime 终态，最多 11 分钟，并记录该终态。
+与 [ADR-0068](../../docs/adr/0068-measure-production-templates-at-least-once.md)。
+回合须在 120 秒内完成；超时后执行器继续等待 Runtime 终态，最多 11 分钟，并把该尝试记为失败。
 
 | 原因 | 处理 |
 | --- | --- |
-| `TEMPLATE_REAL_MODEL_DEPENDENCY_UNAVAILABLE` | 模型中继或上游不可用；该项测量可重试一次，确认中继恢复后重跑一次 `deploy` |
-| `TEMPLATE_REAL_MODEL_TURN_OVER_WINDOW` | 回合超过 120 秒才结束，且没有其他模型失败；同样可重试一次，重跑一次 `deploy` |
-| `TEMPLATE_REAL_MODEL_TERMINAL_UNCONFIRMED` | 等待 11 分钟仍无 Runtime 终态，原测量保持 `unknown`，预检资源保留；该版本的此项测量不能再提交，改发下一个版本 |
-| `ACK_TEMPLATE_PREFLIGHT_<阶段>_RENEWAL_TIMEOUT`、`ACK_TEMPLATE_PREFLIGHT_<阶段>_ABORTED` | 该阶段续期执行授权超时或读取中止；受理后的阶段出现时，原测量保持 `unknown`，处理同上 |
-| `DEPLOY_PREFLIGHT_ORIGINAL_FAILED` | 原测量以非依赖原因失败，或已用过一次依赖重试；先修复失败原因，再发下一个版本 |
-| `DEPLOY_PREFLIGHT_ORIGINAL_UNCONFIRMED` | 原测量缺少完整终态证据，且原结果读不到；执行授权已过期时原结果再也读不到，该版本不能再部署，改发下一个版本 |
-| `DEPLOY_PREFLIGHT_CUTOVER_UNCONFIRMED` | 该测量处于旧切换留下的 `unknown` 或 unknown range，此项测量不能提交，改发下一个版本；受保护日志为 `PREFLIGHT_CUTOVER_BOUNDARY_UNRECORDED` 时，预检结果库缺少切换边界记录（例如被替换或清空），停止发布并由部署负责人核查，重跑或重新批准不能解决 |
+| `TEMPLATE_REAL_MODEL_DEPENDENCY_UNAVAILABLE` | 模型中继或上游不可用；确认中继恢复后重跑 `deploy` |
+| `TEMPLATE_REAL_MODEL_TURN_OVER_WINDOW` | 回合超过 120 秒才结束，且没有其他模型失败；重跑 `deploy` |
+| `TEMPLATE_REAL_MODEL_TERMINAL_UNCONFIRMED`、`ACK_TEMPLATE_PREFLIGHT_<阶段>_RENEWAL_TIMEOUT`、`ACK_TEMPLATE_PREFLIGHT_<阶段>_ABORTED` | 没有取得 Runtime 终态，该尝试记为没有证据的失败；重跑 `deploy` |
+| `DEPLOY_PREFLIGHT_ATTEMPT_LIMIT` | 该项测量 24 小时内已尝试 3 次；先查明失败原因，最早一次尝试满 24 小时后再重跑 |
+| `DEPLOY_PREFLIGHT_ADOPTION_UNCONFIRMED` | 完整 diff 之后的采用没有确认，预检结果库保持原状；重跑 `deploy` 会重新测量 |
+| `DEPLOY_PREFLIGHT_CUTOVER_UNCONFIRMED` | 受保护日志为 `PREFLIGHT_CUTOVER_BOUNDARY_UNRECORDED`：预检结果库缺少切换边界记录（例如被替换或清空），停止发布并由部署负责人核查，重跑或重新批准不能解决 |
 
 ## 新版本的镜像绑定
 
@@ -279,10 +280,8 @@ kubectl -n <回执中的命名空间> get secret deploy-log-<run id>-<attempt>-<
   -o jsonpath='{.data.output\.log\.gz}' | base64 -d | gunzip
 ```
 
-执行器通常保留 30 份输出，优先保留本次回执的日志和受保护预检账本中未结清尝试引用的 Apply 日志。
-只有既有独占 `deploy-production` 队列执行裁剪，Plan 会保留已核验且 Apply 还要复查的原测量日志。
-必保留日志占满保留量时可超出 30 份，仍受现有 Secret 大小和命名空间配额约束。独立读运行或账本无法读取时，
-执行器保存本次日志并留待独占队列清理。
+执行器通常保留 30 份输出，优先保留本次回执的日志。只有既有独占 `deploy-production` 队列执行裁剪；
+独立读运行保存本次日志并留待独占队列清理。
 部署日志专用命名空间为 `agent-infra-deploy-logs`，旧回执使用 `agent-infra-deployer`。过渡期两个位置共用
 保留数量。专用命名空间已创建但日志安装未就绪时，执行与原运行重查暂停。
 执行器未确认本次专用日志保存成功时，回执标记失败。已完成的业务步骤请按原 run 和 attempt 核对。
