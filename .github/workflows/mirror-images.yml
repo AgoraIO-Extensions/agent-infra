@@ -47,7 +47,7 @@ jobs:
       queue: max
       cancel-in-progress: false
     runs-on: agent-infra-mirror
-    timeout-minutes: 90
+    timeout-minutes: 175
     environment: internal-registry-mirror
     permissions:
       contents: read
@@ -55,6 +55,7 @@ jobs:
       packages: read
     steps:
       - name: Download trusted mirror code
+        timeout-minutes: 7
         env:
           EXECUTOR_SOURCE_SHA: ${{ github.sha }}
         run: |
@@ -84,8 +85,10 @@ jobs:
           "$runner_node/node" -e 'if(process.versions.node.split(".")[0]!=="24")process.exit(1)'
           echo "$runner_node" >> "$GITHUB_PATH"
       - name: Install mirror tools
+        timeout-minutes: 35
         run: bash .github/scripts/install-mirror-tools.sh
       - name: Plan manifests from the exact publication
+        timeout-minutes: 35
         env:
           GH_TOKEN: ${{ github.token }}
           PUBLISH_RUN_ID: ${{ github.event.workflow_run.id || inputs.publish_run_id }}
@@ -93,6 +96,7 @@ jobs:
           MIRROR_REFERENCES: ${{ inputs.references }}
         run: node deploy/release/image-mirror.ts plan "$RUNNER_TEMP/mirror-plan.json"
       - name: Copy manifests to the internal registry
+        timeout-minutes: 90
         env:
           GHCR_TOKEN: ${{ github.token }}
           MIRROR_REPOSITORY_PREFIX: ${{ secrets.MIRROR_REPOSITORY_PREFIX }}
@@ -101,6 +105,7 @@ jobs:
           MIRROR_SOURCE_PREFIXES: ${{ secrets.MIRROR_SOURCE_PREFIXES }}
         run: node deploy/release/image-mirror.ts copy "$RUNNER_TEMP/mirror-plan.json" "$RUNNER_TEMP/mirror-receipt.json"
       - name: Upload mirror receipt
+        timeout-minutes: 5
         if: ${{ always() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v4.6.2
         with:

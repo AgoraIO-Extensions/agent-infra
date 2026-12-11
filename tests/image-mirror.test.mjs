@@ -2032,6 +2032,35 @@ esac
 	};
 }
 
+test("copy CLI streams logical image names and statuses without registry errors", (t) => {
+	const { result, saved } = runCopyCli(t, {
+		sources: ["first.example/agent-infra"],
+		stderr: "registry.example: 403 DENIED opaque-auth-material",
+	});
+	assert.equal(result.status, 1);
+	assert.equal(saved.status, "failed");
+	const rows = result.stdout.trim().split("\n").map(JSON.parse);
+	assert.deepEqual(
+		rows.filter(({ name }) => name).map(({ name, status }) => [name, status]),
+		[
+			["web", "processing"],
+			["web", "failed"],
+		],
+	);
+	assert(
+		rows
+			.filter(({ name }) => name)
+			.every(
+				({ durationSeconds }) =>
+					Number.isFinite(durationSeconds) && durationSeconds >= 0,
+			),
+	);
+	assert.doesNotMatch(
+		result.stdout + result.stderr,
+		/opaque-auth-material|registry\.example|first\.example/u,
+	);
+});
+
 test("copy accepts the exact protected p2 target and publishes a slot-scoped receipt", (t) => {
 	const { result, saved } = runCopyCli(t, {
 		sources: ["second.example/agent-infra"],

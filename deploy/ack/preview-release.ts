@@ -5,6 +5,7 @@ import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSyn
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
+import { previewPrepareMinutes } from "../release/image-mirror-budgets.ts";
 import { assertSourceOnMain, planFromRun, previewAttemptJobs, type MirrorPlan, type MirrorReceipt } from "../release/image-mirror.ts";
 import { previewBrowserBinding } from "../release/standard-browser.mjs";
 import { dispatchSha } from "./app-executor.ts";
@@ -17,13 +18,20 @@ const sha40 = /^[a-f0-9]{40}$/u;
 const digest = /^sha256:[a-f0-9]{64}$/u;
 const receiptLimit = 64 * 1024;
 const parentFile = "preview-parent-source.json";
-const waitForChild = () => delay(30_000);
+const pollIntervalMs = 30_000;
+const waitForChild = (ms: number) => delay(ms);
+const monotonicNow = () => performance.now();
 const positive = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n > 0;
 const manifestKeys = {
 	"platform-amd64": { web: "web", platformApi: "platform-api", platformWorker: "platform-worker", enterpriseDirectorySync: "enterprise-directory-sync" },
 	"runtime-host": { runtimeHost: "agent-runtime-host", customBase: "custom-agent-base" },
 	"templates-amd64": { codex: "agent-runtime-codex", claude: "agent-runtime-claude", opencode: "agent-runtime-opencode", pi: "agent-runtime-pi" },
 };
+
+function remainingTime(minutes: number, now: () => number) {
+	const deadline = now() + minutes * 60_000;
+	return () => deadline - now();
+}
 
 type Run = {
 	id: number; workflow_id: number; path: string; event: string; display_title: string;
@@ -36,11 +44,17 @@ type Actions = {
 	read(artifact: Artifact, file: string): string;
 };
 
-function github(env: NodeJS.ProcessEnv): Actions {
+function github(env: NodeJS.ProcessEnv, remaining = () => Infinity): Actions {
+	const timeout = (limit: number) => {
+		const ms = remaining();
+		assert(ms > 0, "PREVIEW_CHILD_TIMEOUT");
+		return Math.max(1, Math.floor(Math.min(ms, limit)));
+	};
 	const gh = (path: string, flags: string[], input?: string, maxBuffer = 16 * 1024 * 1024) => {
 		const result = spawnSync("gh", ["api", "--hostname", "github.com", "-H", "X-GitHub-Api-Version: 2026-03-10", ...flags, `repos/${repository}/${path}`], {
-			input, env: { PATH: env.PATH, HOME: env.HOME, GH_TOKEN: env.GH_TOKEN }, timeout: 60_000, maxBuffer, stdio: ["pipe", "pipe", "pipe"],
+			input, env: { PATH: env.PATH, HOME: env.HOME, GH_TOKEN: env.GH_TOKEN }, timeout: timeout(60_000), killSignal: "SIGKILL", maxBuffer, stdio: ["pipe", "pipe", "pipe"],
 		});
+		assert(remaining() > 0, "PREVIEW_CHILD_TIMEOUT");
 		if (!result.error && result.status !== 0 && /^actions\/(?:runs|artifacts)\//u.test(path) &&
 			/\(HTTP (?:404|410)\)\s*$/u.test(result.stderr?.toString() ?? "")) throw new Error("PREVIEW_ARTIFACT_MISSING");
 		assert(!result.error && result.status === 0, "PREVIEW_ACTIONS_UNAVAILABLE");
@@ -62,7 +76,7 @@ function github(env: NodeJS.ProcessEnv): Actions {
 				writeFileSync(path, zip, { mode: 0o600 });
 				const unzip = (...args: string[]) => {
 					const result = spawnSync("unzip", args, {
-						env: { PATH: env.PATH }, encoding: "utf8", timeout: 10_000, maxBuffer: receiptLimit, stdio: ["ignore", "pipe", "pipe"],
+						env: { PATH: env.PATH }, encoding: "utf8", timeout: timeout(10_000), killSignal: "SIGKILL", maxBuffer: receiptLimit, stdio: ["ignore", "pipe", "pipe"],
 					});
 					if (result.error) throw result.error;
 					assert(result.status === 0, "PREVIEW_ARTIFACT_INVALID");
@@ -252,7 +266,7 @@ function dispatchMirror(actions: Actions, env: NodeJS.ProcessEnv, binding: Paren
 	return dispatchedAt;
 }
 
-async function prepareId(actions: Actions, env: NodeJS.ProcessEnv, { branch, binding, browserDeclaration }: ParentRequest, wait: Wait) {
+async function prepareId(actions: Actions, env: NodeJS.ProcessEnv, { branch, binding, browserDeclaration }: ParentRequest, wait: Wait, remaining: () => number) {
 	const checkpoint = join(env.RUNNER_TEMP!, `preview-prepare-${binding.parentRunId}-${binding.parentAttempt}.json`);
 	if (existsSync(checkpoint)) {
 		const saved = jsonObject(readFileSync(checkpoint, "utf8"), "PREVIEW_DISPATCH_UNCONFIRMED");
@@ -260,7 +274,7 @@ async function prepareId(actions: Actions, env: NodeJS.ProcessEnv, { branch, bin
 		return saved.id;
 	}
 	const workflow = prepareWorkflow(actions, binding.slot);
-	let id = await poll(() => reusable(actions, workflow, binding), wait);
+	let id = await poll(() => reusable(actions, workflow, binding), wait, remaining);
 	// Reserve before POST. A timeout or an invalid response must never cause a second dispatch.
 	writeFileSync(checkpoint, "", { flag: "wx", mode: 0o600 });
 	if (id === null) {
@@ -287,12 +301,14 @@ function completed(run: Run) {
 	return false;
 }
 
-type Wait = () => Promise<void>;
-async function poll<T>(read: () => T | undefined | Promise<T | undefined>, wait: Wait): Promise<T> {
-	for (let i = 0; i < 200; i++) {
+type Wait = (ms: number) => Promise<void>;
+async function poll<T>(read: () => T | undefined | Promise<T | undefined>, wait: Wait, remaining: () => number): Promise<T> {
+	while (remaining() > 0) {
 		const value = await read();
+		const ms = remaining();
+		if (ms <= 0) break;
 		if (value !== undefined) return value;
-		if (i < 199) await wait();
+		await wait(Math.min(ms, pollIntervalMs));
 	}
 	throw new Error("PREVIEW_CHILD_TIMEOUT");
 }
@@ -534,17 +550,18 @@ export function installedPreviewRelease(output: string, state: { sourceRun: stri
 	writeFileSync(output, JSON.stringify(value) + "\n", { flag: "wx", mode: 0o600 });
 }
 
-export async function preparePreviewRelease(output: string, env: NodeJS.ProcessEnv, actions = github(env), wait: Wait = waitForChild) {
+export async function preparePreviewRelease(output: string, env: NodeJS.ProcessEnv, actions?: Actions, wait: Wait = waitForChild, now = monotonicNow) {
+	const remaining = remainingTime(previewPrepareMinutes.freezeLookup, now);
 	const request = parentRequest(output, env);
 	await planSource("plan", { ...env, GITHUB_OUTPUT: undefined });
 	const source = jsonObject(readFileSync(join(env.RUNNER_TEMP!, "preview-source.json"), "utf8"), "PREVIEW_SOURCE_INVALID");
 	assert(matchesSource(source, request.binding.slot, request.binding.mainSha, request.binding.sourceSha, request.binding.browserDeclarationSha256), "PREVIEW_SOURCE_INVALID");
-	const id = await prepareId(actions, env, request, wait);
+	const id = await prepareId(actions ?? github(env, remaining), env, request, wait, remaining);
 	writeJson(output, { ...request.binding, branchTipSha: source.branchTipSha, prepareRunId: id });
 	console.info(JSON.stringify({ prepareRun: id, status: "selected" }));
 }
 
-async function releaseSelected(output: string, env: NodeJS.ProcessEnv, actions: Actions, wait: Wait) {
+async function releaseSelected(output: string, env: NodeJS.ProcessEnv, injectedActions: Actions | undefined, wait: Wait, now: () => number) {
 	const { binding } = parentRequest(output, env);
 	const path = join(env.RUNNER_TEMP!, parentFile);
 	assert(existsSync(path), "PREVIEW_PARENT_SOURCE_MISSING");
@@ -554,6 +571,8 @@ async function releaseSelected(output: string, env: NodeJS.ProcessEnv, actions: 
 		positive(selected.prepareRunId), "PREVIEW_PARENT_SOURCE_INVALID");
 	const id: number = selected.prepareRunId;
 	const { sourceSha } = binding;
+	let remaining = remainingTime(previewPrepareMinutes.buildWait, now);
+	const actions = injectedActions ?? github(env, () => remaining());
 	const build = prepareWorkflow(actions, binding.slot);
 	const prepare = await poll(() => {
 		const run: Run = actions.api(`actions/runs/${id}`);
@@ -562,13 +581,15 @@ async function releaseSelected(output: string, env: NodeJS.ProcessEnv, actions: 
 		if (run.status === "queued") return undefined;
 		assert(trusted(run, build), "PREVIEW_PREPARE_UNTRUSTED");
 		return completed(run) ? run : undefined;
-	}, wait);
+	}, wait, remaining);
+	remaining = remainingTime(previewPrepareMinutes.buildReadback, now);
 	const listed = artifacts(actions, prepare);
 	const plan = await preparePlan(actions, prepare, listed, binding.slot, sourceSha, binding.browserDeclarationSha256);
 	const jobs = previewAttemptJobs(id, prepare.run_attempt, actions.api);
 	const finished = Math.max(...jobs.map((job) => Date.parse(job.completed_at ?? "")));
 	assert(Number.isFinite(finished) && finished >= Date.parse(prepare.run_started_at), "PREVIEW_PREPARE_TIME_INVALID");
 
+	remaining = remainingTime(previewPrepareMinutes.mirrorWait, now);
 	const mirror = workflow(actions, "mirror-images.yml", "Mirror images", "workflow_run", `workflow_run | mirror-images | main | ${id}`);
 	const manualMirror = { ...mirror, event: "workflow_dispatch", title: `workflow_dispatch | mirror-images | main | ${id} | ${prepare.run_attempt}` };
 	const runsSince = (definition: Workflow, since: number): Run[] => {
@@ -645,16 +666,16 @@ async function releaseSelected(output: string, env: NodeJS.ProcessEnv, actions: 
 			dispatchedAt ??= dispatchMirror(actions, env, binding, prepare, manualMirror);
 			return findReceipt(runsSince(manualMirror, Math.floor(Date.parse(dispatchedAt) / 1000) * 1000), manualMirror);
 		}
-	}, wait);
+	}, wait, remaining);
 	writeJson(output, result.release);
 	console.info(JSON.stringify({ prepareRun: id, attempt: prepare.run_attempt, mirrorRun: result.mirrorRun, mirrorAttempt: result.mirrorAttempt, status: "passed" }));
 }
 
-export async function previewRelease(output: string, env: NodeJS.ProcessEnv, actions = github(env), wait: Wait = waitForChild) {
+export async function previewRelease(output: string, env: NodeJS.ProcessEnv, actions?: Actions, wait: Wait = waitForChild, now = monotonicNow) {
 	assert(output && env.RUNNER_TEMP, "PREVIEW_EXECUTOR_UNTRUSTED");
 	const path = join(env.RUNNER_TEMP, parentFile);
-	if (!existsSync(path)) await preparePreviewRelease(path, env, actions, wait);
-	return releaseSelected(output, env, actions, wait);
+	if (!existsSync(path)) await preparePreviewRelease(path, env, actions, wait, now);
+	return releaseSelected(output, env, actions, wait, now);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
@@ -668,7 +689,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 			return preparePreviewRelease(process.argv[3]!, process.env);
 		}
 		assert(process.argv.length === 3, "PREVIEW_ARGUMENTS_INVALID");
-		return releaseSelected(process.argv[2]!, process.env, github(process.env), waitForChild);
+		return releaseSelected(process.argv[2]!, process.env, undefined, waitForChild, monotonicNow);
 	}).catch((error) => {
 		const message = error instanceof Error ? error.message : "";
 		console.error(/^(PREVIEW|MIRROR)_[A-Z_]+$/u.test(message) ? message : "PREVIEW_RELEASE_REJECTED");

@@ -6,6 +6,8 @@ import YAML from "yaml";
 import { receiverEnvironment, receiverWorkflow, validReceiverWorkflow } from "./ack-4438-receiver-policy.mjs";
 import { directoryTlsWorkflow, validateDirectoryTlsWorkflow } from "./ack-directory-tls-policy.mjs";
 
+import { mirrorMinutes, previewPrepareMinutes } from "../../deploy/release/image-mirror-budgets.ts";
+
 import { assemblyEnvironment, assemblyWorkflow, validAssemblyWorkflow } from "./ack-publication-assembly-policy.mjs";
 
 const REQUIRED_WORKFLOWS = ["ack-image-cache.yml", assemblyWorkflow, "auto-merge.yml", "ci-runner-image.yml", "ci-runner.yml", "ci-waiver.yml", "ci.yml", "connection-github-e2e.yml", "daily-gate.yml", "deploy-preview.yml", "deploy-production.yml", "maintain-ack-4405.yml", "mirror-images.yml", "pr-agent-review.yml", "pr-gate-refresh.yml", "pr-gates.yml", "prepare-preview-images.yml", "preview-writer.yml", "publish-images.yml", "publish-signed-own-entry.yml", "qualify-runtime-file-bridge.yml", "release-admission.yml", directoryTlsWorkflow, receiverWorkflow, "secret-scan.yml"];
@@ -51,7 +53,7 @@ const MIRROR_SECRETS = [
 
 // The internal registry push credential is the only production-related Secret on GitHub (workflow Spec §10.4).
 const MIRROR_COPY_STEP = {
-  name: "Copy manifests to the internal registry",
+  name: "Copy manifests to the internal registry", "timeout-minutes": mirrorMinutes.copyStep,
   run: 'node deploy/release/image-mirror.ts copy "$RUNNER_TEMP/mirror-plan.json" "$RUNNER_TEMP/mirror-receipt.json"',
   env: {
     GHCR_TOKEN: "${{ github.token }}",
@@ -63,7 +65,7 @@ const MIRROR_COPY_STEP = {
 };
 
 const PREVIEW_ENSURE_STEP = {
-  name: "Ensure admitted preview images", id: "ensure",
+  name: "Ensure admitted preview images", id: "ensure", "timeout-minutes": mirrorMinutes.copyStep,
   env: {...MIRROR_COPY_STEP.env, PREVIEW_RELEASE: "${{ inputs.release }}", PREVIEW_REGISTRY_BINDING: "${{ needs.publish_inputs.outputs.registry_binding }}", PREVIEW_SHA: "${{ github.event.inputs.source_sha }}", PREVIEW_SLOT: "${{ github.event.inputs.slot || 'p1' }}"},
   run: 'set -euo pipefail\nnode deploy/release/image-mirror.ts ensure-preview "$RUNNER_TEMP/mirror-receipt.json"\necho "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"\n',
 };
@@ -336,19 +338,19 @@ function validatePreviewDeployment(errors, preview, writer) {
     ],
   })) errors.push("Preview namespace preparation requires admitted source on trusted main before protected writes");
   if (!isDeepStrictEqual(jobs?.prepare, {
-    needs: "precheck_browser_site", if: deployGuard, "runs-on": "ubuntu-24.04", "timeout-minutes": 110,
+    needs: "precheck_browser_site", if: deployGuard, "runs-on": "ubuntu-24.04", "timeout-minutes": previewPrepareMinutes.job,
     permissions: {contents: "read", actions: "write"}, outputs: {release: "${{ steps.images.outputs.release }}", site_precheck: "${{ needs.precheck_browser_site.outputs.site_precheck }}"},
     steps: [
-      {uses: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", with: {ref: "${{ github.sha }}", "fetch-depth": 0, "persist-credentials": false}},
-      {uses: "actions/setup-node@820762786026740c76f36085b0efc47a31fe5020", with: {"node-version": 24, "package-manager-cache": false}},
-      {name: "Freeze parent source", env: sitePrecheckEnv, run: 'node deploy/ack/preview-release.ts prepare "$RUNNER_TEMP/preview-parent-source.json"'},
-      {name: "Upload parent source receipt", uses: "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a",
+      {"timeout-minutes": previewPrepareMinutes.checkout, uses: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", with: {ref: "${{ github.sha }}", "fetch-depth": 0, "persist-credentials": false}},
+      {"timeout-minutes": previewPrepareMinutes.node, uses: "actions/setup-node@820762786026740c76f36085b0efc47a31fe5020", with: {"node-version": 24, "package-manager-cache": false}},
+      {name: "Freeze parent source", "timeout-minutes": previewPrepareMinutes.freeze, env: sitePrecheckEnv, run: 'node deploy/ack/preview-release.ts prepare "$RUNNER_TEMP/preview-parent-source.json"'},
+      {name: "Upload parent source receipt", "timeout-minutes": previewPrepareMinutes.upload, uses: "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a",
         with: {name: "preview-parent-source-${{ github.run_attempt }}", path: "${{ runner.temp }}/preview-parent-source.json", "if-no-files-found": "error"}},
-      {name: "Resolve preview images", id: "images", env: sitePrecheckEnv, run: [
+      {name: "Resolve preview images", "timeout-minutes": previewPrepareMinutes.resolve, id: "images", env: sitePrecheckEnv, run: [
         "set -euo pipefail", 'node deploy/ack/preview-release.ts "$RUNNER_TEMP/preview-release.json"',
         `node -e 'const fs=require("node:fs");fs.appendFileSync(process.env.GITHUB_OUTPUT,"release="+fs.readFileSync(process.argv[1],"base64")+"\\n")' "$RUNNER_TEMP/preview-release.json"`, "",
       ].join("\n")},
-      {name: "Upload resolved preview release", uses: "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a",
+      {name: "Upload resolved preview release", "timeout-minutes": previewPrepareMinutes.upload, uses: "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a",
         with: {name: "preview-release-${{ github.run_attempt }}", path: "${{ runner.temp }}/preview-release.json", "if-no-files-found": "error"}},
     ],
   })) errors.push("Preview preparation must resolve the verified release from trusted main on the hosted runner");
@@ -360,8 +362,8 @@ function validatePreviewDeployment(errors, preview, writer) {
   const writerGuard = guarded + " && github.workflow_ref == 'AgoraIO-Extensions/agent-infra/.github/workflows/deploy-preview.yml@refs/heads/main'" + " && " + "contains(fromJSON('[\"p1\",\"p2\",\"p3\",\"p4\",\"p5\"]'), github.event.inputs.slot || 'p1')";
   const registryJob = {"runs-on": "agent-infra-mirror", environment: "internal-registry-mirror", concurrency: {group: "registry-preview-p1", queue: "max", "cancel-in-progress": false}};
   if (!isDeepStrictEqual(writer?.jobs?.ensure_images, {
-    ...registryJob, needs: "publish_inputs", if: writerGuard + " && github.event.inputs.command == 'deploy'", "timeout-minutes": 90, permissions: {packages: "read"},
-    outputs: {attempt: "${{ steps.ensure.outputs.attempt }}"}, steps: [TRUSTED_EXECUTOR_BOOTSTRAP, {name: "Install mirror tools", run: "bash .github/scripts/install-mirror-tools.sh"}, PREVIEW_ENSURE_STEP],
+    ...registryJob, needs: "publish_inputs", if: writerGuard + " && github.event.inputs.command == 'deploy'", "timeout-minutes": mirrorMinutes.ensureJob, permissions: {packages: "read"},
+    outputs: {attempt: "${{ steps.ensure.outputs.attempt }}"}, steps: [{...TRUSTED_EXECUTOR_BOOTSTRAP, "timeout-minutes": mirrorMinutes.source}, {name: "Install mirror tools", "timeout-minutes": mirrorMinutes.tools, run: "bash .github/scripts/install-mirror-tools.sh"}, PREVIEW_ENSURE_STEP],
   }) || !isDeepStrictEqual(writer?.jobs?.cleanup_images, {
     ...registryJob, needs: "apply", if: writerGuard + " && github.event.inputs.command == 'destroy' && github.event.inputs.confirm_slot == (github.event.inputs.slot || 'p1') && !cancelled() && needs.apply.result == 'success'",
     "timeout-minutes": 30, permissions: {}, steps: [TRUSTED_EXECUTOR_BOOTSTRAP, PREVIEW_CLEANUP_STEP],
@@ -785,10 +787,10 @@ export function validateWorkflowDocuments(workflows) {
   const mirrorPlan = mirrorSteps.find((step) => step.name === "Plan manifests from the exact publication");
   const mirrorCopy = mirrorSteps.find((step) => step.name === MIRROR_COPY_STEP.name);
   const mirrorSetup = [
-    {...TRUSTED_EXECUTOR_BOOTSTRAP, name: "Download trusted mirror code", run: TRUSTED_EXECUTOR_BOOTSTRAP.run.replace("set -euo pipefail\n", "set -euo pipefail\ntrap 'echo MIRROR_SOURCE_DOWNLOAD_FAILED >&2' ERR\n")},
-    {name: "Install mirror tools", run: "bash .github/scripts/install-mirror-tools.sh"},
+    {...TRUSTED_EXECUTOR_BOOTSTRAP, name: "Download trusted mirror code", "timeout-minutes": mirrorMinutes.source, run: TRUSTED_EXECUTOR_BOOTSTRAP.run.replace("set -euo pipefail\n", "set -euo pipefail\ntrap 'echo MIRROR_SOURCE_DOWNLOAD_FAILED >&2' ERR\n")},
+    {name: "Install mirror tools", "timeout-minutes": mirrorMinutes.tools, run: "bash .github/scripts/install-mirror-tools.sh"},
   ];
-  if (!isDeepStrictEqual(mirrorSteps, [...mirrorSetup, {"name":"Plan manifests from the exact publication","env":{"GH_TOKEN":"${{ github.token }}","PUBLISH_RUN_ID":"${{ github.event.workflow_run.id || inputs.publish_run_id }}","PUBLISH_ATTEMPT":"${{ github.event.workflow_run.run_attempt || inputs.publish_attempt }}","MIRROR_REFERENCES":"${{ inputs.references }}"},"run":"node deploy/release/image-mirror.ts plan \"$RUNNER_TEMP/mirror-plan.json\""}, MIRROR_COPY_STEP, {"name":"Upload mirror receipt","if":"${{ always() }}","uses":"actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a","with":{"name":"mirror-receipt-${{ github.run_attempt }}","path":"${{ runner.temp }}/mirror-receipt.json","if-no-files-found":"ignore"}}]))
+  if (!isDeepStrictEqual(mirrorSteps, [...mirrorSetup, {"name":"Plan manifests from the exact publication","timeout-minutes":mirrorMinutes.plan,"env":{"GH_TOKEN":"${{ github.token }}","PUBLISH_RUN_ID":"${{ github.event.workflow_run.id || inputs.publish_run_id }}","PUBLISH_ATTEMPT":"${{ github.event.workflow_run.run_attempt || inputs.publish_attempt }}","MIRROR_REFERENCES":"${{ inputs.references }}"},"run":"node deploy/release/image-mirror.ts plan \"$RUNNER_TEMP/mirror-plan.json\""}, MIRROR_COPY_STEP, {"name":"Upload mirror receipt","timeout-minutes":mirrorMinutes.upload,"if":"${{ always() }}","uses":"actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a","with":{"name":"mirror-receipt-${{ github.run_attempt }}","path":"${{ runner.temp }}/mirror-receipt.json","if-no-files-found":"ignore"}}]))
     errors.push("Mirror images must use the verified main archive and pinned tool installer");
   if (mirror?.name !== "Mirror images" ||
       Object.keys(mirror.on ?? {}).sort().join() !== "workflow_dispatch,workflow_run" ||
@@ -798,7 +800,7 @@ export function validateWorkflowDocuments(workflows) {
       !sameObject(mirror.concurrency, {group: "${{ github.event_name == 'workflow_dispatch' && format('mirror-manual-{0}', github.run_id) || github.event.workflow.path == '.github/workflows/publish-images.yml' && 'mirror-images' || format('mirror-preview-{0}', github.event.workflow_run.id) }}", "cancel-in-progress": false}) ||
       Object.keys(mirrorJobs).join() !== "mirror" || mirrorJobs.mirror?.needs ||
       mirrorJobs.mirror?.if !== "github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository && github.event.workflow.id == github.event.workflow_run.workflow_id && (github.event.workflow.path == '.github/workflows/publish-images.yml' || (github.event.workflow.path == '.github/workflows/prepare-preview-images.yml' && github.event.workflow_run.event == 'workflow_dispatch' && github.event.workflow_run.head_branch == 'main'))))" ||
-      mirrorJobs.mirror?.["runs-on"] !== "agent-infra-mirror" ||
+      mirrorJobs.mirror?.["runs-on"] !== "agent-infra-mirror" || mirrorJobs.mirror?.["timeout-minutes"] !== mirrorMinutes.job ||
       mirrorJobs.mirror?.environment !== "internal-registry-mirror" ||
       !sameObject(mirrorJobs.mirror?.concurrency, {group: "${{ (github.event.workflow.path == '.github/workflows/prepare-preview-images.yml' || inputs.publish_run_id != '') && 'registry-preview-p1' || format('registry-publication-{0}', github.run_id) }}", queue: "max", "cancel-in-progress": false}) ||
       !sameObject(mirrorJobs.mirror?.permissions, {contents: "read", actions: "read", packages: "read"}) ||
