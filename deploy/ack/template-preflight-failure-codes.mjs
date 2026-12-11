@@ -146,6 +146,8 @@ const nativeFailureCategories = new Map([
 	["EEXIST", "ALREADY_EXISTS"], ["ENOSPC", "NO_SPACE"], ["ETIMEDOUT", "TIMEOUT"],
 	["ECONNRESET", "CONNECTION_ERROR"], ["ECONNREFUSED", "CONNECTION_ERROR"],
 	["UND_ERR_SOCKET", "CONNECTION_ERROR"], ["UND_ERR_CONNECT_TIMEOUT", "TIMEOUT"],
+	// Node's own AbortError (for example from node:timers/promises) is not a DOMException.
+	["ABORT_ERR", "ABORTED"],
 ]);
 
 export function nativeFailureCategory(error) {
