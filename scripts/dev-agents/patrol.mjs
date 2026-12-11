@@ -679,21 +679,25 @@ function deployProblems(result) {
 			problems.push({
 				state: `chain-failed:${result.failure?.run ?? ""}${attempt}`,
 				text: clause(finding.detail),
+				act: true,
 			});
 		else if (finding.kind === "cancelled")
 			problems.push({
 				state: `cancelled:${result.lastWrite?.run ?? ""}`,
 				text: clause(finding.detail),
+				act: true,
 			});
 		else if (finding.kind === "mirror")
 			problems.push({
 				state: `mirror:${result.images?.run ?? ""}:${result.images?.mirror ?? ""}`,
 				text: clause(finding.detail),
+				act: true,
 			});
 		else if (finding.kind === "status-readback")
 			problems.push({
 				state: `status-readback:${result.deployed?.run ?? ""}`,
 				text: clause(finding.detail),
+				act: true,
 			});
 	}
 	return problems;
@@ -780,6 +784,10 @@ function blockerFinding(record, context, now) {
 			),
 			sessions: registrarSessions(record, context),
 			human: false,
+			// A failed, cancelled or unmirrored write, or a readback to run,
+			// needs the registrar (#5498): it is woken, once per state. A write
+			// only queued or running long is waited for.
+			...(problems.some((item) => item.act) ? { wake: true } : {}),
 		};
 	}
 	// Low disk space is no blocker: the patrol cleans it and tells the user what
@@ -3031,7 +3039,7 @@ const usage = `用法：node scripts/dev-agents/patrol.mjs [--refresh] [--wake] 
        node scripts/dev-agents/patrol.mjs --takeover-check <原会话 ID>
        node scripts/dev-agents/patrol.mjs --takeover-done <原会话 ID> <接替对话 ID>
   --refresh  先按开发 Harness 的刷新规则刷新脚本所在的 checkout（干净且停在 detached HEAD 或本地 main 时切到最新 main 的 detached HEAD），供下一轮使用。
-  --wake     负责会话停着且有新的需要它处理的通知（卡点解除、到复查时间、补登记提醒、需派评审或检查结束）时，用 \`codex queue --resume\` 排一条不带内容的唤醒，通知由它的 hook 注入；未能 resume 的 Codex Desktop 线程用 \`open "codex://threads/<线程 ID>"\` 打开一次。\`CODEX_BIN\` 可指定 codex 路径，\`CODEX_OPEN_BIN\` 可替换 \`open\`。
+  --wake     负责会话停着且有新的需要它处理的通知（卡点解除、到复查时间、补登记提醒、需派评审、检查结束，或部署链失败、被取消、镜像未同步、需要 status 回读）时，用 \`codex queue --resume\` 排一条不带内容的唤醒，通知由它的 hook 注入；未能 resume 的 Codex Desktop 线程用 \`open "codex://threads/<线程 ID>"\` 打开一次。\`CODEX_BIN\` 可指定 codex 路径，\`CODEX_OPEN_BIN\` 可替换 \`open\`。
   --notify   需要人处理的事项通过该命令发送，消息从 stdin 传入；同一事项同一状态只发送一次。
   --dry-run  只输出发现、将写入与撤回的通知和将唤醒的会话，不写通知、不发送、不唤醒、不更新卡点和接替请求，也不执行磁盘清理。
   --takeover-check 开接替对话前重新核对认领与本地负责关系；退出码 0 时输出一行 JSON（prompt、issues），只用其中的 prompt 开对话，否则请求退回等待。
