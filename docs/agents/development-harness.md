@@ -275,7 +275,8 @@ Codex 队列里（只读查询 `$CODEX_HOME/queue_1.sqlite`，不写入）时不
 
 清理用 `node scripts/dev-agents/cleanup.mjs [--kubeconfig <文件>]`：它扫描 worktree、本地分支与对应 PR 的状态，以及集群中的
 namespace 和 PVC，默认只输出清单。`--apply` 只删除没有未提交改动、3 天内没有切换或提交、对应 PR 已合入（或提交已在
-main 中的 detached checkout）的 worktree，已合入 PR 且提交一致的本地分支，以及目录已不存在的 worktree 记录；这些安全项
+main 中的 detached checkout）的 worktree，已合入 PR 且提交一致的本地分支，以及目录已不存在的 worktree 记录；未归档、7 天内
+有活动的 Codex 会话最后一个回合的工作目录（等于或位于该 worktree 内）始终保留，因为工作目录不存在时 Codex 启动不了它的 hook。这些安全项
 不逐次等用户确认，可用空间不足 50 GiB 时由巡检执行 `--apply`（见上文全局一项）。namespace 与 PVC 只列出，删除需要人确认，
 生产与预览 namespace 不会出现在清单中。
 
