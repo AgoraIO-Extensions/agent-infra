@@ -4013,6 +4013,40 @@ test("a registration that finds the attempt cap reports the same public code as 
 	);
 });
 
+test("a registration cap after three other step codes still reports the attempt limit publicly", (t) => {
+	const h = harness({ acceptance: true, preflightReady: false });
+	t.after(h.cleanup);
+	const earlier = [
+		"PORT_FORWARD_FAILED",
+		"PREFLIGHT_CLEANUP_FAILED",
+		"PREFLIGHT_COMPUTE_DRIFT",
+	];
+	assert.equal(
+		h.run("apply", {
+			...deployApply,
+			PREFLIGHT_DIAGNOSTIC: [...earlier, "PREFLIGHT_ATTEMPT_LIMIT_REACHED"]
+				.map(
+					(code) =>
+						`template-preflight: ${code}: codex preflight failed; see the private log`,
+				)
+				.join("\n"),
+		}),
+		1,
+	);
+	assert.match(h.receipt().error, /^DEPLOY_PREFLIGHT_ATTEMPT_LIMIT: /u);
+	assert.match(h.summary(), /DEPLOY_PREFLIGHT_ATTEMPT_LIMIT/u);
+	assert.deepEqual(
+		h.receipt().steps.find(({ name }) => name === "template preflight")
+			.errorCodes,
+		earlier,
+	);
+	assert.equal(h.calls().includes("deploy.sh prod deploy"), false);
+	assert.doesNotMatch(
+		h.kubeCalls(),
+		/patch secret production-preflight-results/u,
+	);
+});
+
 test("an Apply that reuses results rejects a ledger format this executor does not know", (t) => {
 	const h = harness({ acceptance: true });
 	t.after(h.cleanup);

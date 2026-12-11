@@ -1936,15 +1936,14 @@ function preparation(context: Context) {
 					admitMeasurement();
 					// Current preflight also uses this flag when replacing same-key capacity evidence.
 					const env = { ...context.env, AGENT_INFRA_PREFLIGHT_FORCE_RETAINED: remeasureRetained ? "1" : "0" };
-					try {
-						required({ ...context, env }, name, [command]);
-					} catch (error) {
-						// The registration CAS can reach the cap after the read before measuring (engineering Spec item 2).
-						if (context.receipt.steps.at(-1)?.errorCodes?.includes("PREFLIGHT_ATTEMPT_LIMIT_REACHED"))
-							throw new DeployError("DEPLOY_PREFLIGHT_ATTEMPT_LIMIT",
-								`a planned measurement reached ${measurementAttemptLimit} attempts in 24 hours when it was registered`);
-						throw error;
-					}
+					const { exitCode, output } = step({ ...context, env }, name, [command]);
+					if (exitCode === 0) return;
+					// The registration CAS can reach the cap after the read before measuring (engineering Spec item 2).
+					// Search every code, since the step receipt keeps only the first three.
+					if (stepErrorCodes(output, Infinity).includes("PREFLIGHT_ATTEMPT_LIMIT_REACHED"))
+						throw new DeployError("DEPLOY_PREFLIGHT_ATTEMPT_LIMIT",
+							`a planned measurement reached ${measurementAttemptLimit} attempts in 24 hours when it was registered`);
+					throw new DeployError("DEPLOY_STEP_FAILED", `${name} failed; see the command output Secret`);
 				};
 				if (!current) measure("template preflight", "preflight");
 				if (remeasureRetained || !status().retained) measure("retained capacity preflight", "preflight-retained");
