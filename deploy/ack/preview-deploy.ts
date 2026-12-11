@@ -8,7 +8,7 @@ import { isDeepStrictEqual } from "node:util";
 import { gzipSync } from "node:zlib";
 import { assertSourceOnMain } from "../release/image-mirror.ts";
 import { previewArtifactReader } from "../release/preview-artifact.ts";
-import { appExecutorSupport, dispatchSha, runAppExecutor } from "./app-executor.ts";
+import { dispatchSha, requireAppSourceModules } from "./app-executor.ts";
 import { parseNetworkPolicyEvidence, verifyNetworkPolicyEvidenceTime } from "./networkpolicy-evidence.ts";
 import type { PreviewAcceptance } from "./preview-accept.ts";
 import { precheckBrowserSite, readPreviewBrowserSite } from "./preview-browser-acceptance-site.ts";
@@ -96,54 +96,26 @@ export function previewCommand(env: NodeJS.ProcessEnv): Inputs {
 		...(recovery ? { recovery } : {}) };
 }
 
-export type PreviewExecutor = { dispatchSha: string; sha: string; relation: "app-source" | "dispatch-transition" | "dispatch" };
-type PreviewExecutorIo = {
-	status(env: NodeJS.ProcessEnv): ReturnType<typeof previewStatus>;
+export type PreviewExecutor = { dispatchSha: string; sha: string; relation: "dispatch" };
+type PreviewAppSourceIo = {
 	checkout(sha: string, directory: string): void;
 	onMain(sha: string, env: NodeJS.ProcessEnv): boolean;
-	run(entry: string, env: NodeJS.ProcessEnv, cwd: string): Promise<number>;
 };
-export const previewExecutorIo: PreviewExecutorIo = {
-	status: env => previewStatus("status", env),
+export const previewAppSourceIo: PreviewAppSourceIo = {
 	checkout: checkoutSource,
 	onMain: (sha, env) => ["ahead", "identical"].includes(previewArtifactReader(env, env.GH_TOKEN).json(`compare/${sha}...main`)?.status),
-	run: (entry, env, cwd) => runAppExecutor(entry, [], env, cwd),
 };
 
-/** Workflow Spec §10.3 「源码传输」 for preview slots: deploy and accept run the App source commit's executor. */
-export async function selectPreviewExecutor(inputs: Inputs, env: NodeJS.ProcessEnv, io = previewExecutorIo): Promise<{ status: number } | { executor: PreviewExecutor }> {
-	const dispatch = dispatchSha(env)!;
-	const sha = env.GITHUB_SHA!;
-	const selected = (relation: PreviewExecutor["relation"]) => ({ executor: { dispatchSha: dispatch, sha, relation } });
-	const appCommand = inputs.command === "deploy" || inputs.command === "accept";
-	const source = () => {
-		if (inputs.command === "deploy") return inputs.sourceSha;
-		const state = io.status({ ...env, PREVIEW_SLOT: inputs.slot });
-		return "state" in state && state.state === "deployed" ? state.sourceSha : undefined;
-	};
-	if (env.AGENT_INFRA_DISPATCH_SHA !== undefined) {
-		// A delegated child runs only the App source command its dispatch executor selected.
-		assert(appCommand && gitSha.test(env.AGENT_INFRA_DISPATCH_SHA) && source() === sha, "PREVIEW_EXECUTOR_UNTRUSTED");
-		return selected("app-source");
+/** Workflow Spec §10.2 and §10.3 「源码传输」: a preview deploy loads only the App source modules of its selected source. */
+export function selectPreviewAppSource(sourceSha: string, dispatchRoot: string, work: string, env: NodeJS.ProcessEnv,
+	io = previewAppSourceIo): { root: string; modules: string[] } {
+	let root = dispatchRoot;
+	if (sourceSha !== env.GITHUB_SHA) {
+		assert(io.onMain(sourceSha, env), "PREVIEW_SOURCE_NOT_ON_MAIN");
+		root = join(work, "app");
+		io.checkout(sourceSha, root);
 	}
-	if (!appCommand) return selected("dispatch");
-	const app = source();
-	if (!app) return selected("dispatch");
-	if (app === sha) return selected("app-source");
-	// An App source that predates its own executor still has to be on protected main.
-	assert(io.onMain(app, env), "PREVIEW_SOURCE_NOT_ON_MAIN");
-	const parent = mkdtempSync(join(env.RUNNER_TEMP!, "preview-app-executor-"));
-	const root = join(parent, "workspace");
-	io.checkout(app, root);
-	const support = appExecutorSupport(root, "preview");
-	if (support === "absent") {
-		rmSync(parent, { recursive: true, force: true });
-		return selected("dispatch-transition");
-	}
-	assert(support === "supported", "PREVIEW_EXECUTOR_UNSUPPORTED");
-	const workspace = realpathSync(root);
-	return { status: await io.run(join(workspace, "deploy", "ack", "preview-deploy.ts"),
-		{ ...env, GITHUB_SHA: app, GITHUB_WORKSPACE: workspace, AGENT_INFRA_DISPATCH_SHA: dispatch }, workspace) };
+	return { root, modules: requireAppSourceModules(root, "PREVIEW_APP_SOURCE_UNSUPPORTED") };
 }
 
 export function writeRelease(path: string, encoded: string, branch: string, sourceSha: string, images: { pullPrefix?: string; releasePullPrefix?: string } | undefined, selected: PreviewSlot = "p1") {
@@ -282,10 +254,9 @@ export function verifyPreviewEvidenceNamespace(evidenceFile: string, slot: Previ
 	}
 }
 
-export async function deployPreview(original: NodeJS.ProcessEnv): Promise<number | undefined> {
+export async function deployPreview(original: NodeJS.ProcessEnv): Promise<void> {
 	const inputs = previewCommand(original);
-	const selection = await selectPreviewExecutor(inputs, original);
-	if ("status" in selection) return selection.status;
+	const dispatch = dispatchSha(original)!;
 	const namespace = previewNamespace(inputs.slot);
 	const logNamespace = namespace + "-logs";
 	const work = realpathSync(mkdtempSync(join(original.RUNNER_TEMP!, "preview-deployment-")));
@@ -298,8 +269,8 @@ export async function deployPreview(original: NodeJS.ProcessEnv): Promise<number
 		...previewRun(original.GITHUB_RUN_ID, original.GITHUB_RUN_ATTEMPT), executor: original.GITHUB_SHA, privateSha: original.PREVIEW_PRIVATE_SHA,
 		sourceSha: inputs.sourceSha, branchSha256: branchHash(inputs.branch), namespace, ...inputs.recovery,
 	} : undefined;
-	const result: { slot: PreviewSlot; command: string; passed: boolean; executor: PreviewExecutor; revision?: number; sourceSha?: string; logParts?: number; accept?: PreviewAcceptance; piCheckpointPodLoss?: { boundary: "midturn" | "after-confirm"; deletion: "accepted" }; state?: "destroyed" | "empty" | "namespace-prepared" | "replacement-prepared"; namespace?: string; namespaceUid?: string; errorCodes?: string[] } = {
-		slot: inputs.slot, command: inputs.command, passed: false, executor: selection.executor,
+	const result: { slot: PreviewSlot; command: string; passed: boolean; executor: PreviewExecutor; appModules?: string[]; revision?: number; sourceSha?: string; logParts?: number; accept?: PreviewAcceptance; piCheckpointPodLoss?: { boundary: "midturn" | "after-confirm"; deletion: "accepted" }; state?: "destroyed" | "empty" | "namespace-prepared" | "replacement-prepared"; namespace?: string; namespaceUid?: string; errorCodes?: string[] } = {
+		slot: inputs.slot, command: inputs.command, passed: false, executor: { dispatchSha: dispatch, sha: dispatch, relation: "dispatch" },
 	};
 	const kube = (args: string[], input?: string) => execFileSync("kubectl",
 		["--kubeconfig", config!, "--request-timeout=30s", ...args], { input, env: original, encoding: "utf8",
@@ -324,7 +295,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv): Promise<number
 		const releaseFile = join(work, "release.json");
 		const env: NodeJS.ProcessEnv = {
 			...original, PREVIEW_SLOT: inputs.slot, GITHUB_WORKSPACE: checkout, AGENT_INFRA_KUBECONFIG: config,
-			AGENT_INFRA_CHART_DIR: join(checkout, "deploy/ack/chart"), AGENT_INFRA_RELEASE_FILE: releaseFile,
+			AGENT_INFRA_RELEASE_FILE: releaseFile,
 			AGENT_INFRA_STATE_DIR: join(work, "state"), AGENT_INFRA_RELAY_KEY_FILE: join(laneRoot, ".secrets", inputs.slot, "material/relay-key"),
 			AGENT_INFRA_PREVIEW_LOG_FILE: log,
 		};
@@ -452,6 +423,10 @@ export async function deployPreview(original: NodeJS.ProcessEnv): Promise<number
 					prepareReplacement(resumePreparation);
 					return;
 				}
+				const app = selectPreviewAppSource(inputs.sourceSha, checkout, work, original);
+				env.AGENT_INFRA_CHART_DIR = join(app.root, "deploy/ack/chart");
+				env.AGENT_INFRA_SOURCE_WORKTREE = app.root;
+				result.appModules = app.modules;
 				const target = JSON.parse(readFileSync(releaseFile, "utf8"));
 				const helm = (args: string[], input?: string) => execFileSync("helm", ["--kubeconfig", config!, ...args], {
 					input, env, encoding: "utf8", timeout: 55 * 60_000, maxBuffer: 32 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"],
@@ -470,9 +445,12 @@ export async function deployPreview(original: NodeJS.ProcessEnv): Promise<number
 				await verifyPreviewPullImages(slot, target, { postgresImage: approved.postgresImage });
 				const filters = ["--filter", "@agent-infra/platform-core...", "--filter", "@agent-infra/agent-runtime...",
 					"--filter", "@agent-infra/model-catalog...", "--filter", "@agent-infra/image-registry..."];
-				const dependency = (args: string[]) => loggedChild(log, fd, "pnpm", args, { env, cwd: checkout, timeout: 15 * 60_000 });
-				dependency(["install", "--frozen-lockfile", "--ignore-scripts", "--filter", ".", "--filter", "@agent-infra/platform-worker", ...filters]);
-				dependency([...filters, "run", "build"]);
+				const dependency = (args: string[], cwd: string) => loggedChild(log, fd, "pnpm", args, { env, cwd, timeout: 15 * 60_000 });
+				// The App source modules import their own source's packages.
+				for (const cwd of new Set([checkout, app.root])) {
+					dependency(["install", "--frozen-lockfile", "--ignore-scripts", "--filter", ".", "--filter", "@agent-infra/platform-worker", ...filters], cwd);
+					dependency([...filters, "run", "build"], cwd);
+				}
 				const { applyPreviewHelm } = await import(pathToFileURL(join(checkout, "deploy/ack/preview-helm-write.ts")).href);
 				const before = previewStatus("status", env);
 				assert("state" in before && before.slot === inputs.slot, "PREVIEW_STATUS_UNAVAILABLE");
@@ -565,8 +543,7 @@ if (import.meta.main) {
 		if (process.argv[2] === "plan-destroy") captureDestroyTarget(process.env);
 		else {
 			assert(process.argv.length === 2, "PREVIEW_COMMAND_INVALID");
-			const status = await deployPreview(process.env);
-			if (status) process.exitCode = status;
+			await deployPreview(process.env);
 		}
 	} catch (error) {
 		console.error(previewFailureCode(error));

@@ -38,6 +38,7 @@ const script = new URL(
 	"../deploy/ack/template-model-preflight.mjs",
 	import.meta.url,
 ).pathname;
+const repositoryRoot = new URL("..", import.meta.url).pathname;
 
 test("the protected recovery preflight reports malformed private input at its real CLI boundary", async (t) => {
 	const dir = await mkdtemp(join(tmpdir(), "template-recovery-diagnostics-"));
@@ -2457,6 +2458,8 @@ for (const scenario of [
 		const output = join(directory, "output");
 		const job = {
 			...baseJob,
+			// #5506: a preview measurement loads the render modules from this App source.
+			worktree: repositoryRoot,
 			outputDirectory: output,
 			grantPrivateKeyFile: grant,
 			runtimeServiceTokenFile: token,
@@ -2802,6 +2805,61 @@ if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
 		assert.match(result.stderr, /TEMPLATE_POD_READINESS_FAILED/u);
 	});
 }
+
+test("#5506 a preview measurement refuses an App source without its render modules", async (t) => {
+	const directory = await mkdtemp(join(tmpdir(), "ack-preview-app-"));
+	t.after(() => rm(directory, { recursive: true, force: true }));
+	const bin = join(directory, "bin");
+	const app = join(directory, "app");
+	await mkdir(bin);
+	await mkdir(app);
+	const calls = join(directory, "calls");
+	await writeFile(calls, "");
+	await writeFile(
+		join(bin, "kubectl"),
+		`#!/bin/sh\necho "$@" >> ${JSON.stringify(calls)}\n`,
+		{ mode: 0o700 },
+	);
+	const grant = join(directory, "grant.pem");
+	const token = join(directory, "token");
+	const relayKey = join(directory, "relay-key");
+	const { privateKey } = generateKeyPairSync("ed25519");
+	await writeFile(grant, privateKey.export({ type: "pkcs8", format: "pem" }), {
+		mode: 0o600,
+	});
+	await writeFile(token, "fixture-token", { mode: 0o600 });
+	await writeFile(relayKey, "synthetic-relay-credential-0123456789012345", {
+		mode: 0o600,
+	});
+	const file = join(directory, "job.json");
+	await writeFile(
+		file,
+		JSON.stringify({
+			...baseJob,
+			worktree: app,
+			outputDirectory: join(directory, "output"),
+			grantPrivateKeyFile: grant,
+			runtimeServiceTokenFile: token,
+			relayKeyFile: relayKey,
+		}),
+		{ mode: 0o600 },
+	);
+	const result = await promisify(execFile)(
+		process.execPath,
+		[script, file, "--preview-diagnostics"],
+		{
+			encoding: "utf8",
+			timeout: 20_000,
+			env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+		},
+	).catch((error) => error);
+	assert.equal(result.code, 1);
+	assert.equal(
+		result.stderr,
+		"TEMPLATE_PREFLIGHT_FAILED stage=input-preparation code=PREFLIGHT_APP_SOURCE_UNSUPPORTED\n",
+	);
+	assert.equal(await readFile(calls, "utf8"), "");
+});
 
 const executorPolicy = {
 	resources: {

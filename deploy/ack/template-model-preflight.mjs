@@ -30,6 +30,7 @@ import { nativeFailureCategory, productionTemplatePreflightFailureCodes, qualifi
 	formatPreviewPreflightFailure, previewPreflightFailure, readPreviewPreflightFailure } from "./template-preflight-failure-codes.mjs";
 
 import { assertRecoveryCandidateClaim, candidateReceiptName } from "./isolated-recovery-candidate.ts";
+import { loadAppSourceModule } from "./app-executor.ts";
 import { assertQualificationFresh, assertQualificationJob, qualificationAbsence, qualificationActor, qualificationGuardStamps, qualificationResources, readQualificationScope } from "./isolated-recovery-qualification.ts";
 
 const runner = join(import.meta.dirname, "template-model-preflight-runner.mts");
@@ -1017,10 +1018,11 @@ export function measurementTupleForPreflightJob(job, target, agentCompute) {
 }
 
 async function runTemplatePreflight(job, trialRequested, singleAgent = false, claimPublication, {
-	recoveryActiveImage, qualification, agentCompute, productionApp, setProductionStage, setQualificationStage, setPreviewStage,
+	recoveryActiveImage, qualification, agentCompute, app, setProductionStage, setQualificationStage, setPreviewStage,
 } = {}) {
 	setProductionStage?.("runtime-inputs");
-	assert(job.namespace !== "agent-infra" || productionApp, "PREFLIGHT_PROTECTED_EXECUTOR_REQUIRED");
+	// Only the protected tool (`--production-job`) passes setProductionStage; a preview App never admits production.
+	assert(job.namespace !== "agent-infra" || (app && setProductionStage), "PREFLIGHT_PROTECTED_EXECUTOR_REQUIRED");
 	const trialImage = activeCodexTrialImage(job.namespace, job.kubeconfig);
 	if (trialRequested) assert(trialImage, "PREFLIGHT_TRIAL_WORKER_INVALID");
 	assertCodexPreflightPurpose(job, trialImage, recoveryActiveImage);
@@ -1086,7 +1088,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 				reasoningLevels: [job.reasoningLevel, "high"].filter((value, index, values) => values.indexOf(value) === index),
 			}],
 		});
-		const rendered = (productionApp?.render ?? renderTemplatePreflightPod)({
+		const rendered = (app?.render ?? renderTemplatePreflightPod)({
 			job, owner, publicKey, modelConfig, serviceToken, textOnly: Boolean(trialImage),
 			...(scope && { qualificationScope: scope }),
 		});
@@ -1377,7 +1379,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			!Number.isSafeInteger(measured.modelOperationCount) || measured.modelOperationCount < 1)
 			throw new Error("CAPACITY_MEASUREMENT_INVALID");
 		await writeFile(join(job.outputDirectory, "template-model-validation.receipt.json"),
-			JSON.stringify((productionApp?.validationReceipt ?? templatePreflightValidationReceipt)({ ...measured, ...(validationTarget ? { validationTarget } : {}) })) + "\n",
+			JSON.stringify((app?.validationReceipt ?? templatePreflightValidationReceipt)({ ...measured, ...(validationTarget ? { validationTarget } : {}) })) + "\n",
 			{ mode: 0o600, flag: "wx" });
 		if (pvc) {
 			const instances = (value) => value.status.containerStatuses.map((item) => [item.name, item.containerID]).sort();
@@ -1495,7 +1497,7 @@ async function runCli(setProductionStage, setQualificationStage, setPreviewStage
 			validate: validateTemplatePreflightJob, prepare: prepareDeployedTemplatePreflightJob,
 			render: renderTemplatePreflightPod,
 			async execute(job, agentCompute, app) {
-				await runTemplatePreflight(job, false, false, undefined, { agentCompute, productionApp: app, setProductionStage });
+				await runTemplatePreflight(job, false, false, undefined, { agentCompute, app, setProductionStage });
 				return templatePreflightPassed(job);
 			},
 		});
@@ -1528,12 +1530,24 @@ async function runCli(setProductionStage, setQualificationStage, setPreviewStage
 			qualification = { scope: approvedScope, claim, guardStamps };
 		}
 		assert(job.retainedNativeEci === undefined, "PREFLIGHT_TEMPLATE_BINDING_INVALID");
+		// Spec §10.2: a preview measurement renders and validates with the selected source's modules (job.worktree).
+		let app;
+		if (preview) {
+			const [preflight, validation] = await Promise.all([
+				loadAppSourceModule(job.worktree, "deploy/ack/template-model-preflight.mjs", ["renderTemplatePreflightPod"],
+					"PREFLIGHT_APP_SOURCE_UNSUPPORTED"),
+				loadAppSourceModule(job.worktree, "deploy/ack/template-validation.mjs", ["templatePreflightValidationReceipt"],
+					"PREFLIGHT_APP_SOURCE_UNSUPPORTED"),
+			]);
+			app = { render: preflight.renderTemplatePreflightPod, validationReceipt: validation.templatePreflightValidationReceipt };
+		}
 		let result;
 		if (scope === "--retained-native-eci") result = await runRetainedNativePreflight(job);
 		else {
 			await runTemplatePreflight(job, scope !== undefined, false, undefined, {
 				recoveryActiveImage: recovery ? process.env.ACK_4405_ACTIVE_CODEX_IMAGE : undefined,
 				qualification,
+				app,
 				setQualificationStage: recovery ? setQualificationStage : undefined,
 				setPreviewStage: preview ? setPreviewStage : undefined,
 			});

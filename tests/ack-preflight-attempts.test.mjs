@@ -1733,7 +1733,14 @@ test("protected rendering verifies the selected native App contract and keeps SD
 		treeSha: git("write-tree"),
 		protocolVersion: 1,
 	};
-	for (const contract of ["legacy", "modern", "sdk", "unsupported"]) {
+	for (const contract of [
+		"legacy",
+		"modern",
+		"sdk",
+		"unsupported",
+		"missing-module",
+		"missing-export",
+	]) {
 		await t.test(contract, async (scenario) => {
 			const directory = realpathSync(
 				mkdtempSync(join(tmpdir(), "protected-app-render-")),
@@ -1854,7 +1861,9 @@ test("protected rendering verifies the selected native App contract and keeps SD
 						},
 					},
 				);
-			if (contract === "unsupported") {
+			if (
+				["unsupported", "missing-module", "missing-export"].includes(contract)
+			) {
 				await assert.rejects(render(), {
 					message: "PREFLIGHT_PROTECTED_APP_UNSUPPORTED",
 				});

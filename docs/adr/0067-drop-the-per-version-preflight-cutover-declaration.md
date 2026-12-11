@@ -5,6 +5,7 @@
 [工程 Spec「受保护生产预检的测量提交与恢复」](../architecture/SPEC-agent-infra-M1-engineering-architecture.md#受保护生产预检的测量提交与恢复)
 第 6、7 条维护，本 ADR 只记录选择它的理由。已有记录、scoped `unknown` 与 unknown range 继续阻断的部分已被
 [ADR-0068](0068-measure-production-templates-at-least-once.md) 取代。
+2026-12-11 起执行器取派单提交（[ADR-0069](0069-deploy-runs-the-dispatch-executor-with-app-render-modules.md)），本 ADR 的执行器规则自其合入后的派发起生效，不再按 tag。
 
 受保护预检按语义 tuple 记录每项测量。启用新协议时，旧发送者可能已经提交过与待测 tuple 重叠的测量，所以原第 7 条要求先对账：
 私有部署仓库的切换声明 `agent-infra/environments/prod/template-preflight-cutover.json` 逐项写明 tuple 的旧发送者结论，执行器核对

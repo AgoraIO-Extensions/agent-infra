@@ -7,17 +7,16 @@ import {
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
-	readdirSync,
 	readFileSync,
 	realpathSync,
 	rmSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
+import { appSourceModules } from "../deploy/ack/app-executor.ts";
 import {
 	loggedChild,
 	networkPolicyEnvironment,
@@ -26,7 +25,7 @@ import {
 	previewFailureCode,
 	previewStepErrorCodes,
 	savePreviewLog,
-	selectPreviewExecutor,
+	selectPreviewAppSource,
 	writeRelease,
 } from "../deploy/ack/preview-deploy.ts";
 
@@ -457,278 +456,122 @@ test("deploy binds the required evidence and optional private config", (t) => {
 	);
 });
 
-const committedMarker = fileURLToPath(
-	new URL("../deploy/ack/app-executor.json", import.meta.url),
-);
 const appSource = "c".repeat(40);
-const deployedSource = "d".repeat(40);
-const deployInputs = (sourceSha = appSource) => ({
-	slot: "p2",
-	command: "deploy",
-	branch: "topic/app",
-	sourceSha,
-	replace: false,
-});
 
-// A fake App source: checkout writes the committed marker, other marker bytes, or none (null).
-function executorIo({
-	marker = readFileSync(committedMarker, "utf8"),
-	status = { slot: "p2", state: "empty" },
-	onMain = true,
-	checkout,
-} = {}) {
-	const calls = { status: [], checkout: [], onMain: [], run: [] };
+// A fake App source checkout with every App source module, minus `omit`.
+function appSourceIo({ onMain = true, checkout, omit = [] } = {}) {
+	const calls = { checkout: [], onMain: [] };
 	const io = {
-		status(env) {
-			calls.status.push(env.PREVIEW_SLOT);
-			return status;
-		},
 		checkout(sha, directory) {
 			calls.checkout.push({ sha, directory });
 			if (checkout) return checkout();
-			mkdirSync(join(directory, "deploy", "ack"), { recursive: true });
-			if (marker !== null)
-				writeFileSync(join(directory, "deploy/ack/app-executor.json"), marker);
+			writeAppSource(directory, omit);
 		},
 		onMain(sha) {
 			calls.onMain.push(sha);
 			return onMain;
 		},
-		async run(entry, env, cwd) {
-			calls.run.push({ entry, env, cwd });
-			return 7;
-		},
 	};
 	return { io, calls };
 }
 
-const appExecutorDirectories = (dir) =>
-	readdirSync(dir).filter((name) => name.startsWith("preview-app-executor-"));
-
-test("#5442 preview deploy and accept hand off to the App source executor", async (t) => {
-	const { dir, env } = fixture(t);
-	const dispatch = env.GITHUB_SHA;
-	const deploy = executorIo();
-	assert.deepEqual(
-		await selectPreviewExecutor(deployInputs(), env, deploy.io),
-		{ status: 7 },
+function writeAppSource(root, omit = []) {
+	mkdirSync(join(root, "deploy/ack/chart"), { recursive: true });
+	writeFileSync(join(root, "deploy/ack/chart/Chart.yaml"), "app-chart\n");
+	for (const module of [
+		"template-model-preflight.mjs",
+		"template-validation.mjs",
+	])
+		writeFileSync(join(root, "deploy/ack", module), "");
+	// A legacy App source executor is never run by the dispatch executor.
+	writeFileSync(
+		join(root, "deploy/ack/app-executor.json"),
+		'{"schemaVersion":1,"production":1,"preview":1}',
 	);
-	assert.equal(deploy.calls.checkout.length, 1);
-	const [{ sha, directory }] = deploy.calls.checkout;
-	assert.equal(sha, appSource);
-	assert.equal(dirname(dirname(directory)), dir);
-	assert.match(directory, /\/preview-app-executor-[^/]+\/workspace$/u);
-	const workspace = realpathSync(directory);
-	assert.deepEqual(deploy.calls.onMain, [appSource]);
-	assert.deepEqual(deploy.calls.status, []);
-	assert.deepEqual(deploy.calls.run, [
-		{
-			entry: join(workspace, "deploy", "ack", "preview-deploy.ts"),
-			env: {
-				...env,
-				GITHUB_SHA: appSource,
-				GITHUB_WORKSPACE: workspace,
-				AGENT_INFRA_DISPATCH_SHA: dispatch,
-			},
-			cwd: workspace,
-		},
+	writeFileSync(
+		join(root, "deploy/ack/preview-deploy.ts"),
+		`require("node:fs").writeFileSync(${JSON.stringify(join(root, "legacy-executor-ran"))}, "");\n`,
+	);
+	for (const module of omit) rmSync(join(root, module), { recursive: true });
+}
+
+test("#5506 a preview deploy loads only the App source modules of its selected source", (t) => {
+	const { dir, env } = fixture(t);
+	const work = join(dir, "work");
+	const dispatchRoot = join(dir, "main");
+	mkdirSync(work);
+	writeAppSource(dispatchRoot);
+	const app = appSourceIo();
+	const selected = selectPreviewAppSource(
+		appSource,
+		dispatchRoot,
+		work,
+		env,
+		app.io,
+	);
+	assert.deepEqual(selected, {
+		root: join(work, "app"),
+		modules: [...appSourceModules],
+	});
+	assert.deepEqual(app.calls.onMain, [appSource]);
+	assert.deepEqual(app.calls.checkout, [
+		{ sha: appSource, directory: join(work, "app") },
 	]);
+	assert.equal(existsSync(join(work, "app", "legacy-executor-ran")), false);
 
-	const accept = executorIo({
-		status: { slot: "p2", state: "deployed", sourceSha: deployedSource },
-	});
+	// The dispatch commit as the selected source reuses the dispatch checkout.
+	const same = appSourceIo();
 	assert.deepEqual(
-		await selectPreviewExecutor(
-			{ slot: "p2", command: "accept" },
-			env,
-			accept.io,
-		),
-		{ status: 7 },
+		selectPreviewAppSource(env.GITHUB_SHA, dispatchRoot, work, env, same.io),
+		{ root: dispatchRoot, modules: [...appSourceModules] },
 	);
-	assert.deepEqual(accept.calls.status, ["p2"]);
-	assert.deepEqual(
-		accept.calls.checkout.map((call) => call.sha),
-		[deployedSource],
-	);
-	assert.deepEqual(accept.calls.onMain, [deployedSource]);
-	assert.equal(accept.calls.run.length, 1);
-	const [run] = accept.calls.run;
-	assert.equal(run.env.GITHUB_SHA, deployedSource);
-	assert.equal(run.env.GITHUB_WORKSPACE, run.cwd);
-	assert.equal(run.env.AGENT_INFRA_DISPATCH_SHA, dispatch);
-	assert.equal(run.entry, join(run.cwd, "deploy", "ack", "preview-deploy.ts"));
+	assert.deepEqual(same.calls, { checkout: [], onMain: [] });
 });
 
-test("#5442 namespace, destroy, empty accept, the running commit and older sources need no preview handoff", async (t) => {
+test("#5506 a preview App source off main, unverified or without a module is refused", (t) => {
 	const { dir, env } = fixture(t);
-	const dispatch = env.GITHUB_SHA;
-	const executor = (relation, sha = dispatch) => ({
-		executor: { dispatchSha: dispatch, sha, relation },
-	});
-	for (const inputs of [
-		{
-			slot: "p2",
-			command: "prepare-namespace",
-			branch: "topic/app",
-			sourceSha: appSource,
-		},
-		{ slot: "p2", command: "destroy" },
-	]) {
-		const { io, calls } = executorIo();
-		assert.deepEqual(
-			await selectPreviewExecutor(inputs, env, io),
-			executor("dispatch"),
-			inputs.command,
-		);
-		assert.deepEqual(calls, { status: [], checkout: [], onMain: [], run: [] });
-	}
-	const empty = executorIo();
-	assert.deepEqual(
-		await selectPreviewExecutor(
-			{ slot: "p2", command: "accept" },
-			env,
-			empty.io,
-		),
-		executor("dispatch"),
-	);
-	assert.deepEqual(empty.calls.status, ["p2"]);
-	assert.deepEqual(empty.calls.checkout, []);
-
-	const same = executorIo({
-		status: { slot: "p2", state: "deployed", sourceSha: dispatch },
-	});
-	assert.deepEqual(
-		await selectPreviewExecutor(deployInputs(dispatch), env, same.io),
-		executor("app-source"),
-	);
-	assert.deepEqual(
-		await selectPreviewExecutor(
-			{ slot: "p2", command: "accept" },
-			env,
-			same.io,
-		),
-		executor("app-source"),
-	);
-	assert.deepEqual(same.calls.checkout, []);
-	assert.deepEqual(same.calls.run, []);
-
-	for (const marker of [null, '{"schemaVersion": 1, "production": 1}']) {
-		const older = executorIo({ marker });
-		assert.deepEqual(
-			await selectPreviewExecutor(deployInputs(), env, older.io),
-			executor("dispatch-transition"),
-			String(marker),
-		);
-		assert.equal(older.calls.checkout.length, 1);
-		assert.deepEqual(older.calls.onMain, [appSource]);
-		assert.deepEqual(older.calls.run, []);
-		assert.deepEqual(appExecutorDirectories(dir), []);
-	}
-});
-
-test("#5442 a preview App source that is unknown, off main or unverified never runs its executor", async (t) => {
-	const { dir, env } = fixture(t);
-	// An off-main source is refused before checkout, with or without the marker.
-	for (const marker of [undefined, null]) {
-		const offMain = executorIo({ marker, onMain: false });
-		await assert.rejects(
-			selectPreviewExecutor(deployInputs(), env, offMain.io),
-			/PREVIEW_SOURCE_NOT_ON_MAIN/u,
-			String(marker),
-		);
-		assert.deepEqual(offMain.calls.onMain, [appSource]);
-		assert.deepEqual(offMain.calls.checkout, []);
-		assert.deepEqual(offMain.calls.run, []);
-	}
-	const offMainAccept = executorIo({
-		marker: null,
-		onMain: false,
-		status: { slot: "p2", state: "deployed", sourceSha: deployedSource },
-	});
-	await assert.rejects(
-		selectPreviewExecutor(
-			{ slot: "p2", command: "accept" },
-			env,
-			offMainAccept.io,
-		),
+	const dispatchRoot = join(dir, "main");
+	writeAppSource(dispatchRoot);
+	let round = 0;
+	const work = () => {
+		const directory = join(dir, `work-${round++}`);
+		mkdirSync(directory);
+		return directory;
+	};
+	const offMain = appSourceIo({ onMain: false });
+	assert.throws(
+		() =>
+			selectPreviewAppSource(appSource, dispatchRoot, work(), env, offMain.io),
 		/PREVIEW_SOURCE_NOT_ON_MAIN/u,
 	);
-	assert.deepEqual(offMainAccept.calls.onMain, [deployedSource]);
-	assert.deepEqual(offMainAccept.calls.checkout, []);
-	assert.deepEqual(offMainAccept.calls.run, []);
-	assert.deepEqual(appExecutorDirectories(dir), []);
+	assert.deepEqual(offMain.calls.onMain, [appSource]);
+	assert.deepEqual(offMain.calls.checkout, []);
 
-	const unknown = executorIo({
-		marker: '{"schemaVersion": 1, "production": 1, "preview": 2}',
-	});
-	await assert.rejects(
-		selectPreviewExecutor(deployInputs(), env, unknown.io),
-		/PREVIEW_EXECUTOR_UNSUPPORTED/u,
-	);
-	assert.deepEqual(unknown.calls.onMain, [appSource]);
-	assert.deepEqual(unknown.calls.run, []);
-
-	const mismatch = executorIo({
+	const mismatch = appSourceIo({
 		checkout() {
 			throw new Error("SOURCE_COMMIT_MISMATCH");
 		},
 	});
-	await assert.rejects(
-		selectPreviewExecutor(deployInputs(), env, mismatch.io),
+	assert.throws(
+		() =>
+			selectPreviewAppSource(appSource, dispatchRoot, work(), env, mismatch.io),
 		/SOURCE_COMMIT_MISMATCH/u,
 	);
 	assert.deepEqual(mismatch.calls.onMain, [appSource]);
-	assert.deepEqual(mismatch.calls.run, []);
-});
 
-test("#5442 a delegated preview executor runs only the App source command it was handed", async (t) => {
-	const { env } = fixture(t);
-	const dispatch = env.GITHUB_SHA;
-	const child = {
-		...env,
-		GITHUB_SHA: appSource,
-		AGENT_INFRA_DISPATCH_SHA: dispatch,
-	};
-	const handed = {
-		executor: { dispatchSha: dispatch, sha: appSource, relation: "app-source" },
-	};
-	const deployed = executorIo({
-		status: { slot: "p2", state: "deployed", sourceSha: appSource },
-	});
-	assert.deepEqual(
-		await selectPreviewExecutor(deployInputs(), child, deployed.io),
-		handed,
-	);
-	assert.deepEqual(
-		await selectPreviewExecutor(
-			{ slot: "p2", command: "accept" },
-			child,
-			deployed.io,
-		),
-		handed,
-	);
-	assert.deepEqual(deployed.calls.checkout, []);
-	assert.deepEqual(deployed.calls.run, []);
-	for (const [inputs, override, io] of [
-		[{ slot: "p2", command: "destroy" }, {}, deployed.io],
-		[
-			{
-				slot: "p2",
-				command: "prepare-namespace",
-				branch: "topic/app",
-				sourceSha: appSource,
-			},
-			{},
-			deployed.io,
-		],
-		[deployInputs("e".repeat(40)), {}, deployed.io],
-		[{ slot: "p2", command: "accept" }, {}, executorIo().io],
-		[deployInputs(), { AGENT_INFRA_DISPATCH_SHA: "" }, deployed.io],
-	]) {
-		await assert.rejects(
-			selectPreviewExecutor(inputs, { ...child, ...override }, io),
-			/PREVIEW_EXECUTOR_UNTRUSTED/u,
-			inputs.command,
+	for (const module of [...appSourceModules, "deploy/ack/chart/Chart.yaml"]) {
+		const missing = appSourceIo({ omit: [module] });
+		assert.throws(
+			() =>
+				selectPreviewAppSource(
+					appSource,
+					dispatchRoot,
+					work(),
+					env,
+					missing.io,
+				),
+			{ message: "PREVIEW_APP_SOURCE_UNSUPPORTED" },
+			module,
 		);
 	}
 });

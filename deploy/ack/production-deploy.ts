@@ -1,14 +1,14 @@
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { spawn, spawnSync } from "node:child_process";
-import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, lstatSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, lstatSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { isDeepStrictEqual } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { oidcKubeconfig } from "./github-oidc-credential.ts";
-import { appExecutorSupport, dispatchSha, runAppExecutor } from "./app-executor.ts";
+import { composeAppChart, dispatchSha, requireAppSourceModules } from "./app-executor.ts";
 import { exportSnapshot, pack, parseStatus, preflightCapacityInputSha256, profileKey, readMountedInputs, restore, snapshotAdoptionKeys, unpack, type ResultSnapshot } from "./preflight-results.ts";
 import { createPreflightAttemptStore, measurementAttemptLimit, measurementTupleKey, preflightResultByteLimit, type MeasurementTuple } from "./preflight-attempts.ts";
 import { applyLegacyRetirement, readLegacyRetirementPlan, type LegacyRetirementPlan } from "./production-preflight-retirement.ts";
@@ -35,7 +35,8 @@ import type { AdministratorPublicationState } from "./production-publication-adm
 // runner. The job authenticates to the API server with its GitHub OIDC token and reads the
 // deployment repository key and acceptance accounts from a cluster Secret; nothing comes from
 // GitHub Secrets. Deploy planning reads the release. Standalone acceptance exercises its designated test Agents.
-// deploy, diff, verify and accept hand the run over to the App source commit's executor (workflow Spec §10.3 「源码传输」).
+// Every command runs this dispatch commit's orchestration; deploy, diff, verify and accept load only the chart and
+// the template preflight rendering and validation modules from the App source (workflow Spec §10.3 「源码传输」).
 //
 // Workflow logs, the Summary and artifacts of this public repository are public. Command output
 // (manifests, diffs, Pod and node addresses, internal hosts) therefore goes to a log Secret in the
@@ -74,7 +75,9 @@ export type Receipt = {
 	phase: Phase;
 	command?: Command;
 	run?: { id: string; attempt: string };
-	executor?: { dispatchSha: string; sha: string; relation: "app-source" | "dispatch-transition" | "dispatch" };
+	executor?: { dispatchSha: string; sha: string; relation: "dispatch" };
+	// App source modules this run loaded from sourceSha (workflow Spec §10.3 「源码传输」).
+	appModules?: string[];
 	helmCommit?: string;
 	deploymentRepositoryLayout?: string[];
 	sourceSha?: string;
@@ -168,7 +171,8 @@ const secretName = "production-deployer";
 const caFile = "/etc/agent-infra/kube-ca/ca.crt";
 const sha40 = /^[0-9a-f]{40}$/u;
 const keptLogs = 30;
-// deploy.sh publication commands accept only this executor's generic chart.
+// The dispatch commit's generic chart. Rollback's publication check uses it; deploy, diff, verify and accept
+// render the App source chart composed beside this chart's deploy/ack entries.
 const executorChart = fileURLToPath(new URL("./chart", import.meta.url));
 const networkEvidenceFiles = {
 	AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE: "evidence.json",
@@ -253,7 +257,7 @@ export function sourceCheckoutSha(command: Command, releaseSha: string, publicSh
 	return command === "rollback" && sha40.test(publicSha ?? "") ? publicSha ?? releaseSha : releaseSha;
 }
 
-export const usesAppExecutor = (command: Command) => command === "deploy" || command === "diff" || command === "verify" || command === "accept";
+export const usesAppSource = (command: Command) => command === "deploy" || command === "diff" || command === "verify" || command === "accept";
 
 export function planApproval(command: Command, gateReasons: string[] = []): { required: boolean; reasons: string[] } {
 	const reasons = command === "rollback" ? ["rollback", ...gateReasons] : command === "deploy" ? gateReasons : [];
@@ -440,12 +444,6 @@ export function deploymentRepositoryLayout(root: string): string[] {
 }
 
 const markdownPath = (path: string) => path.replace(/[^a-zA-Z0-9./ _-]/gu, (char) => `&#${char.codePointAt(0)};`);
-const relationText = {
-	"app-source": "App source",
-	"dispatch-transition": "dispatch commit; the App source predates its own executor",
-	dispatch: "dispatch commit",
-} as const;
-
 export function summaryMarkdown(receipt: Receipt): string {
 	const lines = [
 		`## Production ${receipt.phase}: ${receipt.command ?? "unknown"} ${receipt.passed ? "passed" : "failed"}`,
@@ -455,10 +453,10 @@ export function summaryMarkdown(receipt: Receipt): string {
 		`| Helm deployment repository commit | ${receipt.helmCommit ?? "unknown"} |`,
 		`| Version | ${receipt.version ?? (receipt.publication ? "current (legacy receipt)" : "unknown")} |`,
 		`| App source SHA | ${receipt.sourceSha ?? "unknown"} |`,
+		...(receipt.appModules ? [`| App source modules | ${receipt.appModules.join(", ")} |`] : []),
 		`| Helm revision | ${receipt.revisionBefore ?? "unknown"}${receipt.revisionAfter !== undefined ? ` → ${receipt.revisionAfter}` : ""} |`,
 	];
-	if (receipt.executor) lines.push(`| Dispatch commit | ${receipt.executor.dispatchSha} |`,
-		`| Executor commit | ${receipt.executor.sha} (${relationText[receipt.executor.relation]}) |`);
+	if (receipt.executor) lines.push(`| Dispatch commit | ${receipt.executor.dispatchSha} |`);
 
 	if (receipt.deploymentRepositoryLayout) {
 		const outside = receipt.deploymentRepositoryLayout.map((path) => `<code>${markdownPath(path)}</code>`);
@@ -587,8 +585,6 @@ type Context = {
 	deploymentHistory?: ReturnType<typeof deploymentRepositoryHistory>;
 	verifiedHelmMain?: string;
 	evaluationInput?: ReturnType<typeof readProductionEvaluationInput>;
-	appExecutor?: { sha: string; tree: string; root: string };
-	dispatchOutput?: { buffer: string; target: string };
 };
 
 /** Runs a command with its stderr in the private log; stdout is returned, never printed. */
@@ -1279,7 +1275,6 @@ function prepareRelease(context: Context, lane: ProductionLane): void {
 	const file = join(context.work, "release.json");
 	writeFileSync(file, JSON.stringify(release), { mode: 0o600 });
 	context.env.AGENT_INFRA_RELEASE_FILE = file;
-	context.env.AGENT_INFRA_CHART_DIR = executorChart;
 }
 
 function resolveLogNamespace(context: Context): string {
@@ -1330,45 +1325,25 @@ function buildExecutorVerifierDependencies(context: Context): void {
 	capture(context, "pnpm", [...packages, "run", "build"], { env, cwd });
 }
 
-function recordExecutor(context: Context, relation: NonNullable<Receipt["executor"]>["relation"], sha = context.env.GITHUB_SHA ?? ""): void {
-	const dispatch = dispatchSha(context.env) ?? "";
-	if (sha40.test(dispatch) && sha40.test(sha)) context.receipt.executor = { dispatchSha: dispatch, sha, relation };
+function recordExecutor(context: Context): void {
+	const sha = dispatchSha(context.env) ?? "";
+	if (sha40.test(sha)) context.receipt.executor = { dispatchSha: sha, sha, relation: "dispatch" };
 }
 
-/** Spec §10.3 「源码传输」: true when the verified App source must finish this run with its own executor. */
-function selectAppExecutor(context: Context, sourceSha: string): boolean {
-	const executorSha = context.env.GITHUB_SHA ?? "";
-	if (context.env.AGENT_INFRA_DISPATCH_SHA !== undefined) {
-		if (sourceSha !== executorSha)
-			throw new DeployError("DEPLOY_RELEASE_MOVED", "the selected App source is not this App source executor; start a new run");
-		return false;
+/** Spec §10.3 「源码传输」: the verified App source supplies only its chart and template preflight modules. */
+function selectAppSource(context: Context, sourceSha: string): void {
+	if (sourceSha !== context.env.GITHUB_SHA) {
+		const comparison = JSON.parse(capture(context, "gh", ["api", `repos/AgoraIO-Extensions/agent-infra/compare/${sourceSha}...main`]));
+		if (!["ahead", "identical"].includes(comparison.status)) throw new DeployError("DEPLOY_VERSION_INVALID", "App source is not on main");
 	}
-	if (sourceSha === executorSha) {
-		recordExecutor(context, "app-source");
-		return false;
+	let modules: string[];
+	try {
+		modules = requireAppSourceModules(context.source, "DEPLOY_APP_SOURCE_UNSUPPORTED");
+	} catch {
+		throw new DeployError("DEPLOY_APP_SOURCE_UNSUPPORTED", "the App source lacks a module this dispatch commit loads from it");
 	}
-	// An App source that predates its own executor still has to be on protected main.
-	const comparison = JSON.parse(capture(context, "gh", ["api", `repos/AgoraIO-Extensions/agent-infra/compare/${sourceSha}...main`]));
-	if (!["ahead", "identical"].includes(comparison.status)) throw new DeployError("DEPLOY_VERSION_INVALID", "App source is not on main");
-	const support = appExecutorSupport(context.source, "production");
-	if (support === "absent") {
-		recordExecutor(context, "dispatch-transition");
-		return false;
-	}
-	if (support === "unsupported")
-		throw new DeployError("DEPLOY_EXECUTOR_SOURCE_UNSUPPORTED", "the App source declares an executor protocol this dispatch commit does not run");
-	const tree = capture(context, "git", ["--no-replace-objects", "-C", context.source, "rev-parse", "HEAD^{tree}"]).trim();
-	if (!sha40.test(tree)) throw new DeployError("DEPLOY_EXECUTOR_SOURCE_INVALID", "the App source executor tree is unavailable");
-	context.appExecutor = { sha: sourceSha, tree, root: context.source };
-	return true;
-}
-
-function flushDispatchOutput(context: Context): void {
-	const pending = context.dispatchOutput;
-	if (!pending) return;
-	delete context.dispatchOutput;
-	appendFileSync(pending.target, readFileSync(pending.buffer));
-	context.env.GITHUB_OUTPUT = pending.target;
+	context.env.AGENT_INFRA_CHART_DIR = composeAppChart(context.source, dirname(executorChart), join(context.work, "app-chart"));
+	context.receipt.appModules = modules;
 }
 
 /** Apply runs only the executor commit that finished its Plan. */
@@ -1377,27 +1352,6 @@ function bindPlannedExecutor(context: Context): void {
 	if (context.phase === "plan") output(context, "executor_sha", executor);
 	else if (!sha40.test(executor) || context.env.PLANNED_EXECUTOR_SHA !== executor)
 		throw new DeployError("DEPLOY_EXECUTOR_CHANGED", "the executor commit differs from the Plan; start a new run");
-}
-
-/** The App source executor repeats the run from its own commit; its receipt is this step's receipt. */
-async function runAppSourceExecutor(context: Context, phase: Phase, env: NodeJS.ProcessEnv): Promise<number | undefined> {
-	const { sha, tree, root } = context.appExecutor!;
-	const temp = join(env.RUNNER_TEMP!, "app-executor");
-	rmSync(temp, { recursive: true, force: true });
-	mkdirSync(temp, { mode: 0o700 });
-	const workspace = join(temp, "workspace");
-	renameSync(root, workspace);
-	writeFileSync(join(temp, "executor-commit.json"), JSON.stringify({ sha, tree: { sha: tree } }), { mode: 0o600 });
-	const executor = realpathSync(workspace);
-	console.log(`Running the App source executor ${sha}`);
-	// The receipt names the App source executor once its process has started, even if it then writes no receipt.
-	const status = await runAppExecutor(join(executor, "deploy", "ack", "production-deploy.ts"), [phase], {
-		...env, GITHUB_SHA: sha, GITHUB_WORKSPACE: executor, RUNNER_TEMP: temp, AGENT_INFRA_DISPATCH_SHA: dispatchSha(context.env),
-	}, executor, () => recordExecutor(context, "app-source", sha));
-	const childReceipt = join(temp, "deploy-receipt.json");
-	if (!existsSync(childReceipt)) return undefined;
-	writeFileSync(join(env.RUNNER_TEMP!, "deploy-receipt.json"), readFileSync(childReceipt), { mode: 0o600 });
-	return status === 0 ? 0 : 1;
 }
 
 function connect(context: Context): void {
@@ -1542,9 +1496,9 @@ function connect(context: Context): void {
 	const checkoutSha = sourceCheckoutSha(context.inputs.command, sourceSha, context.env.GITHUB_SHA);
 	capture(context, process.execPath, [fileURLToPath(new URL("./source-checkout.ts", import.meta.url)), checkoutSha, context.source]);
 	context.env.AGENT_INFRA_SOURCE_WORKTREE = context.source;
-	// Spec §10.3 「源码传输」: from here the verified App source runs its own executor.
-	if (usesAppExecutor(context.inputs.command) && selectAppExecutor(context, sourceSha)) return;
-	// This process keeps the executor (Spec §10.3.4 item 1); a later dependency failure keeps it in the Plan receipt.
+	// Spec §10.3 「源码传输」: only the App-dependent rendering and validation modules come from the App source.
+	if (usesAppSource(context.inputs.command)) selectAppSource(context, sourceSha);
+	// Spec §10.3.4 item 1 is complete; a later dependency failure keeps it in the Plan receipt.
 	offlineCheck(context, "executor");
 	if (context.inputs.command === "diff" || ordinaryDeploy) {
 		const path = "deploy/ack/chart/files/template-publication.mjs";
@@ -3681,30 +3635,12 @@ export async function main(phase: string, env: NodeJS.ProcessEnv = process.env):
 	// The chart and release receipt come only from this run.
 	delete context.env.AGENT_INFRA_CHART_DIR;
 	delete context.env.AGENT_INFRA_RELEASE_FILE;
-	let handedOff = false;
 	try {
 		context.inputs = parseInputs(env);
 		receipt.command = context.inputs.command;
-		const delegated = env.AGENT_INFRA_DISPATCH_SHA !== undefined;
-		if (delegated && (!usesAppExecutor(context.inputs.command) || !sha40.test(env.AGENT_INFRA_DISPATCH_SHA ?? "") || !sha40.test(env.GITHUB_SHA ?? "")))
-			throw new DeployError("DEPLOY_EXECUTOR_SOURCE_INVALID", "only deploy, diff, verify and accept run from an App source executor");
-		recordExecutor(context, delegated ? "app-source" : "dispatch");
-		// Outputs of a run that may move to the App source executor wait until this process keeps the run.
-		if (usesAppExecutor(context.inputs.command) && !delegated && context.env.GITHUB_OUTPUT) {
-			const buffer = join(work, "dispatch-output");
-			writeFileSync(buffer, "", { mode: 0o600 });
-			context.dispatchOutput = { buffer, target: context.env.GITHUB_OUTPUT };
-			context.env.GITHUB_OUTPUT = buffer;
-		}
+		recordExecutor(context);
 		if (agentVolumeCommand(context.inputs.command)) requireAgentVolumeExecutor(context.env);
 		connect(context);
-		if (context.appExecutor) {
-			const status = await runAppSourceExecutor(context, phase, env);
-			if (status === undefined) throw new DeployError("DEPLOY_EXECUTOR_FAILED", "the App source executor wrote no receipt");
-			handedOff = true;
-			return status;
-		}
-		flushDispatchOutput(context);
 		bindPlannedExecutor(context);
 		if (agentVolumeCommand(context.inputs.command)) await reclaimAgentVolumes(context);
 		else if (retirementCommand(context.inputs.command)) await legacyReceiverRetirement(context);
@@ -3722,15 +3658,12 @@ export async function main(phase: string, env: NodeJS.ProcessEnv = process.env):
 		console.error(receipt.error);
 	} finally {
 		for (const file of Object.values(networkEvidenceFiles)) rmSync(join(work, file), { force: true });
-		if (!handedOff) {
-			flushDispatchOutput(context);
-			if (!volumeRun) await storeLog(context);
-			const publicReceipt = volumeRun ? agentVolumePublicReceipt(command, receipt) : receipt;
-			writeFileSync(join(temp, "deploy-receipt.json"), `${JSON.stringify(publicReceipt, null, 2)}\n`, { mode: 0o600 });
-			if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, volumeRun
-				? agentVolumeSummary(agentVolumePublicReceipt(command, receipt))
-				: summaryMarkdown(receipt));
-		}
+		if (!volumeRun) await storeLog(context);
+		const publicReceipt = volumeRun ? agentVolumePublicReceipt(command, receipt) : receipt;
+		writeFileSync(join(temp, "deploy-receipt.json"), `${JSON.stringify(publicReceipt, null, 2)}\n`, { mode: 0o600 });
+		if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, volumeRun
+			? agentVolumeSummary(agentVolumePublicReceipt(command, receipt))
+			: summaryMarkdown(receipt));
 	}
 	return receipt.passed ? 0 : 1;
 }

@@ -7,6 +7,7 @@
 继续阻断的部分。规则只在
 [工程 Spec「受保护生产预检的测量提交与恢复」](../architecture/SPEC-agent-infra-M1-engineering-architecture.md#受保护生产预检的测量提交与恢复)
 维护，本 ADR 只记录选择它的理由。
+2026-12-11 起执行器取派单提交（[ADR-0069](0069-deploy-runs-the-dispatch-executor-with-app-render-modules.md)），本 ADR 的执行器规则自其合入后的派发起生效，不再按 tag。
 
 自 #5203 起，生产 Apply 的每项真实模型测量按语义 tuple 只提交一次：Runtime 受理后结果不明即保持 `unknown`，该 tuple
 不能再测，版本随之无法部署。2026-11-25 至 12-11 共有 205 次失败的 `deploy-production` 运行，这套保护没有拦下过真实缺陷，

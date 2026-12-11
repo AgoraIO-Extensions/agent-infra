@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import {
-	existsSync,
+	cpSync,
+	lstatSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
@@ -10,132 +11,197 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import test from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import {
-	appExecutorMarker,
-	appExecutorSupport,
+	appSourceModules,
+	composeAppChart,
 	dispatchSha,
-	runAppExecutor,
+	loadAppSourceModule,
+	requireAppSourceModules,
 } from "../deploy/ack/app-executor.ts";
 
 const repositoryRoot = fileURLToPath(new URL("..", import.meta.url));
+const dispatchAck = fileURLToPath(new URL("../deploy/ack", import.meta.url));
+const preflightExports = [
+	"validateTemplatePreflightJob",
+	"prepareDeployedTemplatePreflightJob",
+	"renderTemplatePreflightPod",
+];
+const validationExports = [
+	"templatePreflightValidationReceipt",
+	"assertTemplateCapacityReceipt",
+	"readTemplateValidationAdoptionInputs",
+	"validateTemplateValidationExpectations",
+];
 
-function sourceRoot(t) {
-	const root = mkdtempSync(join(tmpdir(), "app-executor-"));
+function tempRoot(t) {
+	const root = mkdtempSync(join(tmpdir(), "app-source-"));
 	t.after(() => rmSync(root, { recursive: true, force: true }));
-	mkdirSync(join(root, dirname(appExecutorMarker)), { recursive: true });
 	return root;
 }
 
-test("#5442 the dispatch commit falls back to the running executor commit", () => {
+// A minimal App source with every module as a regular file.
+function appSource(t) {
+	const root = tempRoot(t);
+	mkdirSync(join(root, "deploy/ack/chart"), { recursive: true });
+	writeFileSync(join(root, "deploy/ack/chart/Chart.yaml"), "app-chart\n");
+	writeFileSync(join(root, "deploy/ack/template-model-preflight.mjs"), "");
+	writeFileSync(join(root, "deploy/ack/template-validation.mjs"), "");
+	return root;
+}
+
+test("#5506 the dispatch commit is the running commit", () => {
 	const dispatch = "a".repeat(40);
-	const executor = "b".repeat(40);
+	const running = "b".repeat(40);
 	assert.equal(
-		dispatchSha({ AGENT_INFRA_DISPATCH_SHA: dispatch, GITHUB_SHA: executor }),
-		dispatch,
+		dispatchSha({ AGENT_INFRA_DISPATCH_SHA: dispatch, GITHUB_SHA: running }),
+		running,
 	);
-	assert.equal(dispatchSha({ GITHUB_SHA: executor }), executor);
 	assert.equal(dispatchSha({}), undefined);
 });
 
-test("#5442 an App source runs its own executor only with a known marker protocol", (t) => {
-	const root = sourceRoot(t);
-	const marker = join(root, appExecutorMarker);
-	assert.equal(appExecutorSupport(root, "production"), "absent");
-	const cases = [
-		['{"schemaVersion": 1}', "absent"],
-		['{"schemaVersion": 1, "preview": 1}', "absent"],
-		['{"schemaVersion": 1, "production": 1}', "supported"],
-		['{"schemaVersion": 1, "production": 2}', "unsupported"],
-		['{"schemaVersion": 2, "production": 1}', "unsupported"],
-		["null", "unsupported"],
-		["{", "unsupported"],
-	];
-	for (const [bytes, expected] of cases) {
-		writeFileSync(marker, bytes);
-		assert.equal(appExecutorSupport(root, "production"), expected, bytes);
+test("#5506 the repository's own App source modules satisfy the interface", async () => {
+	assert.deepEqual(
+		requireAppSourceModules(repositoryRoot, "X"),
+		appSourceModules,
+	);
+	assert.deepEqual(appSourceModules, [
+		"deploy/ack/chart",
+		"deploy/ack/template-model-preflight.mjs",
+		"deploy/ack/template-validation.mjs",
+	]);
+	const preflight = await loadAppSourceModule(
+		repositoryRoot,
+		"deploy/ack/template-model-preflight.mjs",
+		preflightExports,
+		"X",
+	);
+	const validation = await loadAppSourceModule(
+		repositoryRoot,
+		"deploy/ack/template-validation.mjs",
+		validationExports,
+		"X",
+	);
+	for (const name of preflightExports)
+		assert.equal(typeof preflight[name], "function", name);
+	for (const name of validationExports)
+		assert.equal(typeof validation[name], "function", name);
+});
+
+test("#5506 a missing, symlinked or non-file App source module is refused with the caller's code", (t) => {
+	const refused = (root, label) =>
+		assert.throws(
+			() => requireAppSourceModules(root, "FIXTURE_UNSUPPORTED"),
+			{ message: "FIXTURE_UNSUPPORTED" },
+			label,
+		);
+	assert.deepEqual(
+		requireAppSourceModules(appSource(t), "FIXTURE_UNSUPPORTED"),
+		appSourceModules,
+	);
+
+	let root = appSource(t);
+	rmSync(join(root, "deploy/ack/chart"), { recursive: true });
+	refused(root, "no chart");
+
+	root = appSource(t);
+	rmSync(join(root, "deploy/ack/chart"), { recursive: true });
+	writeFileSync(join(root, "deploy/ack/chart"), "");
+	refused(root, "chart is a file");
+
+	root = appSource(t);
+	const chart = join(tempRoot(t), "chart");
+	cpSync(join(root, "deploy/ack/chart"), chart, { recursive: true });
+	rmSync(join(root, "deploy/ack/chart"), { recursive: true });
+	symlinkSync(chart, join(root, "deploy/ack/chart"));
+	refused(root, "chart is a symlink");
+
+	root = appSource(t);
+	rmSync(join(root, "deploy/ack/chart/Chart.yaml"));
+	refused(root, "chart without Chart.yaml");
+
+	root = appSource(t);
+	const manifest = join(tempRoot(t), "Chart.yaml");
+	writeFileSync(manifest, "app-chart\n");
+	rmSync(join(root, "deploy/ack/chart/Chart.yaml"));
+	symlinkSync(manifest, join(root, "deploy/ack/chart/Chart.yaml"));
+	refused(root, "Chart.yaml is a symlink");
+
+	for (const module of appSourceModules.slice(1)) {
+		root = appSource(t);
+		rmSync(join(root, module));
+		refused(root, `${module} missing`);
+		mkdirSync(join(root, module));
+		refused(root, `${module} is a directory`);
 	}
-	rmSync(marker);
-	const target = join(root, "marker.json");
-	writeFileSync(target, '{"schemaVersion": 1, "production": 1}');
-	symlinkSync(target, marker);
-	assert.equal(appExecutorSupport(root, "production"), "unsupported");
-	rmSync(marker);
-	mkdirSync(marker);
-	assert.equal(appExecutorSupport(root, "production"), "unsupported");
 });
 
-test("#5442 the committed marker declares the production and preview executor protocols", () => {
-	assert.equal(appExecutorSupport(repositoryRoot, "production"), "supported");
-	assert.equal(appExecutorSupport(repositoryRoot, "preview"), "supported");
-});
+test("#5506 an App source module without a used export is refused and never replaced by the dispatch module", async (t) => {
+	const root = appSource(t);
+	const file = join(root, "deploy/ack/template-validation.mjs");
+	const load = () =>
+		loadAppSourceModule(
+			root,
+			"deploy/ack/template-validation.mjs",
+			["templatePreflightValidationReceipt"],
+			"FIXTURE_UNSUPPORTED",
+		);
+	writeFileSync(file, "export const templatePreflightValidationReceipt = 1;\n");
+	await assert.rejects(load(), { message: "FIXTURE_UNSUPPORTED" });
 
-test("#5442 the App source executor runs with the given environment and returns its exit status", async (t) => {
-	const root = sourceRoot(t);
-	const entry = join(root, "entry.mjs");
-	const record = join(root, "record.json");
+	const other = appSource(t);
+	rmSync(join(other, "deploy/ack/template-validation.mjs"));
+	await assert.rejects(
+		loadAppSourceModule(
+			other,
+			"deploy/ack/template-validation.mjs",
+			["templatePreflightValidationReceipt"],
+			"FIXTURE_UNSUPPORTED",
+		),
+		{ message: "FIXTURE_UNSUPPORTED" },
+	);
+
+	const app = appSource(t);
 	writeFileSync(
-		entry,
-		`import { writeFileSync } from "node:fs";
-writeFileSync(${JSON.stringify(record)}, JSON.stringify({ args: process.argv.slice(2), cwd: process.cwd(), sha: process.env.GITHUB_SHA }));
-process.exitCode = 3;
-`,
+		join(app, "deploy/ack/template-validation.mjs"),
+		'export function templatePreflightValidationReceipt() {}\nexport const origin = "app";\n',
 	);
-	let started = 0;
-	const status = await runAppExecutor(
-		entry,
-		["plan"],
-		{ PATH: process.env.PATH, GITHUB_SHA: "c".repeat(40) },
-		root,
-		() => started++,
+	const module = await loadAppSourceModule(
+		app,
+		"deploy/ack/template-validation.mjs",
+		["templatePreflightValidationReceipt"],
+		"FIXTURE_UNSUPPORTED",
 	);
-	assert.equal(status, 3);
-	assert.equal(started, 1);
-	const recorded = JSON.parse(readFileSync(record, "utf8"));
-	assert.deepEqual(recorded.args, ["plan"]);
-	assert.equal(recorded.cwd, realpathSync(root));
-	assert.equal(recorded.sha, "c".repeat(40));
+	assert.equal(module.origin, "app");
 });
 
-test("#5442 an App source executor that cannot start reports no start", async (t) => {
-	const root = sourceRoot(t);
-	writeFileSync(join(root, "entry.mjs"), "");
-	let started = false;
-	const status = await runAppExecutor(
-		join(root, "entry.mjs"),
-		[],
-		{ PATH: process.env.PATH },
-		join(root, "missing"),
-		() => {
-			started = true;
-		},
-	);
-	assert.equal(status, 1);
-	assert.equal(started, false);
-});
-
-test("#5442 a runner cancellation reaches the App source executor", async (t) => {
-	const root = sourceRoot(t);
-	const entry = join(root, "entry.mjs");
-	const ready = join(root, "ready");
-	const received = join(root, "received");
-	writeFileSync(
-		entry,
-		`import { writeFileSync } from "node:fs";
-process.on("SIGINT", () => { writeFileSync(${JSON.stringify(received)}, "SIGINT"); process.exit(1); });
-writeFileSync(${JSON.stringify(ready)}, "ready");
-setInterval(() => {}, 1000);
-`,
-	);
-	const listeners = process.listenerCount("SIGINT");
-	const running = runAppExecutor(entry, [], { PATH: process.env.PATH }, root);
-	for (let i = 0; !existsSync(ready) && i < 300; i++) await delay(100);
-	assert.ok(existsSync(ready));
-	process.emit("SIGINT");
-	assert.equal(await running, 1);
-	assert.equal(readFileSync(received, "utf8"), "SIGINT");
-	assert.equal(process.listenerCount("SIGINT"), listeners);
+test("#5506 the composed chart copies the App chart beside the dispatch deploy entries", (t) => {
+	const root = appSource(t);
+	const target = join(tempRoot(t), "app-chart");
+	mkdirSync(target);
+	writeFileSync(join(target, "stray"), "");
+	for (let round = 0; round < 2; round++) {
+		const chart = composeAppChart(root, dispatchAck, target);
+		assert.equal(chart, join(target, "deploy/ack/chart"));
+		assert.ok(lstatSync(chart).isDirectory());
+		assert.equal(
+			readFileSync(join(chart, "Chart.yaml"), "utf8"),
+			"app-chart\n",
+		);
+		for (const entry of [
+			"template-publication-run.ts",
+			"template-publication-deploy.ts",
+			"production-evaluation-input.ts",
+		])
+			assert.equal(
+				realpathSync(join(chart, "..", entry)),
+				realpathSync(join(dispatchAck, entry)),
+				entry,
+			);
+		for (const stray of [join(target, "stray"), join(chart, "stray")])
+			assert.throws(() => lstatSync(stray), { code: "ENOENT" }, stray);
+		writeFileSync(join(chart, "stray"), "");
+	}
 });

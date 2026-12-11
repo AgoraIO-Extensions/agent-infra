@@ -281,7 +281,14 @@ export function servePreviewRecovery(path) {
 	return {
 		checkout(dir) {
 			const ack = join(dir, "deploy", "ack");
-			mkdirSync(ack, { recursive: true });
+			mkdirSync(join(ack, "chart"), { recursive: true });
+			// #5506: the App source modules a preview deploy loads from its selected source.
+			for (const file of [
+				"chart/Chart.yaml",
+				"template-model-preflight.mjs",
+				"template-validation.mjs",
+			])
+				writeFileSync(join(ack, file), "");
 			writeFileSync(
 				join(ack, "preview-material.ts"),
 				"export const verifyPreviewSlotMaterial = () => {}, verifyPreviewMaterialProjection = () => ({});",

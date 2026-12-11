@@ -52,21 +52,28 @@ export function createProtectedPreflightApp(directory, tool, contract) {
 		}
 	`,
 	);
-	write(
-		"deploy/ack/template-validation.mjs",
-		`
+	// #5506: an App source without the module, or without a used export, is refused rather than replaced.
+	if (contract === "missing-export")
+		write(
+			"deploy/ack/template-validation.mjs",
+			"export const templatePreflightValidationReceipt = undefined;\n",
+		);
+	else if (contract !== "missing-module")
+		write(
+			"deploy/ack/template-validation.mjs",
+			`
 		export { templatePreflightValidationReceipt } from ${toolModule("template-validation.mjs")};
 	`,
-	);
+		);
 	const admissionSource =
 		"packages/agent-runtime/src/codex-container-boundary.ts";
 	if (contract !== "legacy") {
 		write(
 			admissionSource,
-			contract === "modern"
-				? "export { verifyCodexContainerBoundaryAdmissionV1 } from " +
-						JSON.stringify(pathToFileURL(join(tool, admissionSource)).href)
-				: "export const verifyCodexContainerBoundaryAdmissionV1 = false;",
+			contract === "unsupported"
+				? "export const verifyCodexContainerBoundaryAdmissionV1 = false;"
+				: "export { verifyCodexContainerBoundaryAdmissionV1 } from " +
+						JSON.stringify(pathToFileURL(join(tool, admissionSource)).href),
 		);
 	}
 	const git = (...args) =>
