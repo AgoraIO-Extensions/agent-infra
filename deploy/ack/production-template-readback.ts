@@ -8,7 +8,7 @@ import { gunzipSync } from "node:zlib";
 import { paseoTemplateBinding, paseoTemplateEvidence } from "./paseo-template.mjs";
 import type { previewArtifactReader } from "../release/preview-artifact.ts";
 import type { createPreflightAttemptStore, MeasurementTuple, OriginalReservationSnapshot, PreflightAttempt, PreSubmitFailure, SubmissionIdentity } from "./preflight-attempts.ts";
-import { measurementTupleKey } from "./preflight-attempts.ts";
+import { measurementTupleKey, modelDependencyRetryAvailable } from "./preflight-attempts.ts";
 import { preflightRuntimePodHash, protectedRuntimeAuthorization, templatePreflightExpectedReply } from "./production-template-measurement.ts";
 import { assertTemplateCapacityComputeInstance } from "./template-capacity-policy.ts";
 import { checkCapacityLayout, requireProtectedCapacity, type TemplateCapacity } from "./template-preflight-capacity.ts";
@@ -478,6 +478,8 @@ export async function reconcileProductionPreflightBatch(input: {
 		if (record.status === "legacy-unknown") unresolved ??= phase === "plan" ? "original-unknown" : "legacy-unconfirmed";
 		if (record.status !== "existing") continue;
 		const { attempt } = record;
+		// The original Runtime already recorded this terminal; Apply reserves its one retry (ADR-0066).
+		if (modelDependencyRetryAvailable(record)) continue;
 		if (input.readClosedSender && !attempt.submission && !attempt.receiverProbe && !attempt.preSubmitFailure) {
 			const closure = closures.get(measurementTupleKey(tuple));
 			if (!closure) {

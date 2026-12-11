@@ -44,6 +44,22 @@ gh workflow run deploy-production.yml --ref main -f command=rollback -f revision
 它绑定当前已部署的版本与 Helm revision，复用该环境主验收主体仍有效的 OIDC 登录证据。
 回执显示已验证的实际主体数、通过的模板数及四模板业务结论。
 
+## 模板测量失败
+
+每项真实模型测量在 Runtime 受理后只有一次提交机会，规则见
+[工程 Spec「受保护生产预检的测量提交与恢复」](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#受保护生产预检的测量提交与恢复)
+与 [ADR-0066](../../docs/adr/0066-retry-a-production-measurement-once-after-a-model-dependency-failure.md)。
+回合须在 120 秒内完成；超时后执行器继续等待 Runtime 终态，最多 11 分钟，并记录该终态。
+
+| 原因 | 处理 |
+| --- | --- |
+| `TEMPLATE_REAL_MODEL_DEPENDENCY_UNAVAILABLE` | 模型中继或上游不可用；该项测量可重试一次，确认中继恢复后重跑一次 `deploy` |
+| `TEMPLATE_REAL_MODEL_TURN_OVER_WINDOW` | 回合超过 120 秒才结束，且没有其他模型失败；同样可重试一次，重跑一次 `deploy` |
+| `TEMPLATE_REAL_MODEL_TERMINAL_UNCONFIRMED` | 等待 11 分钟仍无 Runtime 终态，原测量保持 `unknown`，预检资源保留；该版本的此项测量不能再提交，改发下一个版本 |
+| `ACK_TEMPLATE_PREFLIGHT_<阶段>_RENEWAL_TIMEOUT`、`ACK_TEMPLATE_PREFLIGHT_<阶段>_ABORTED` | 该阶段续期执行授权超时或读取中止；受理后的阶段出现时，原测量保持 `unknown`，处理同上 |
+| `DEPLOY_PREFLIGHT_ORIGINAL_FAILED` | 原测量以非依赖原因失败，或已用过一次依赖重试；先修复失败原因，再发下一个版本 |
+| `DEPLOY_PREFLIGHT_ORIGINAL_UNCONFIRMED` | 原测量缺少完整终态证据，且原结果读不到；执行授权已过期时原结果再也读不到，该版本不能再部署，改发下一个版本 |
+
 ## 新版本的镜像绑定
 
 部署仓库已提交 `agent-infra/.secrets/prod/release-config/<App source SHA>/image-bindings.json` 时，执行器照常使用该文件。
