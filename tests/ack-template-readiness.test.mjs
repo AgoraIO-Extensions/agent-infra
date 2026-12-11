@@ -1103,6 +1103,7 @@ globalThis.fetch = async (url, options) => {
     if (protectedOutcome.startsWith('protected-')) {
       const acceptedUnknown = ['protected-accepted-unknown', 'protected-accepted-unknown-late', 'protected-accepted-failed-slow-store'].includes(protectedOutcome);
       const status = { 'protected-accepted-failed-slow-store': 'failed', 'protected-accepted-completed-late-replay': 'completed',
+        'protected-accepted-completed-over-window': 'completed', 'protected-accepted-completed-over-window-503': 'completed',
         'protected-timer-during-store': 'completed', 'protected-late-unknown': 'unknown', 'protected-journal-unknown': 'unknown', 'protected-accepted-unknown': 'unknown',
         'protected-accepted-unknown-late': 'unknown', 'protected-crossing-unknown': 'unknown',
         'protected-late-rejected': 'failed', 'protected-late-completed': 'completed', 'protected-unconfirmed': 'running' }[protectedOutcome];
@@ -1113,10 +1114,14 @@ globalThis.fetch = async (url, options) => {
         : status === 'unknown' ? [{ ...fact, phase: 'unknown', failureCode: 'dependency_unavailable' }] : [fact];
       fs.writeFileSync(path.join(root, ref, 'state.json'), JSON.stringify({ binding, nativeId: 'paseo:' + ref, messages: ['PRIVATE-JOURNAL-SENTINEL'],
         turns: [{ executionId: r.executionId, turnId: r.turnId, status, configVersion: job.runtimeConfigVersion, operationFacts: facts }] }));
+      const acceptedCompletedOverWindow = ['protected-accepted-completed-over-window', 'protected-accepted-completed-over-window-503'].includes(protectedOutcome);
       const accepted = protectedOutcome === 'protected-accepted-failed-slow-store' ? 'failed'
-        : protectedOutcome === 'protected-accepted-completed-late-replay' ? 'completed' : acceptedUnknown ? 'unknown' : 'running';
+        : protectedOutcome === 'protected-accepted-completed-late-replay' || acceptedCompletedOverWindow ? 'completed'
+        : acceptedUnknown ? 'unknown' : 'running';
       // The submit response reports completion at about 110 s; its replay arrives after the window.
       if (protectedOutcome === 'protected-accepted-completed-late-replay') elapsedDuringSubmit += 109000;
+      // The submit response reports completion after the window; the replay never confirms it again.
+      if (acceptedCompletedOverWindow) elapsedDuringSubmit += 121000;
       // A plain failure that arrives about a second before the window closes (the grant clock wait takes up to a second).
       if (protectedOutcome === 'protected-accepted-failed-slow-store') elapsedDuringSubmit += 118000;
       // The late submit response arrives after the success window.
@@ -1132,6 +1137,13 @@ globalThis.fetch = async (url, options) => {
       if (renewed || event.issuedAt < originalLeaseExpiresAt || event.expiresAt <= Date.now()) throw new Error('INVALID_LEASE_FIXTURE');
       return Response.json({schemaVersion:1,code:'RUNTIME_GRANT_INVALID',message:'PRIVATE-JOURNAL-SENTINEL'}, {status:403});
     }
+    // After an over-window completed submit response, the replay stays empty (each read passes 330 s) or fails.
+    if (process.env.ACK_SDK_FIXTURE_OUTCOME === 'protected-accepted-completed-over-window') {
+      elapsedDuringSubmit += 330000;
+      return Response.json({ schemaVersion: 4, hostSessionRef: request.hostSessionRef, executionId: request.executionId, events: [] });
+    }
+    if (process.env.ACK_SDK_FIXTURE_OUTCOME === 'protected-accepted-completed-over-window-503')
+      return Response.json({ code: 'RUNTIME_UNAVAILABLE' }, { status: 503 });
     if (elapsedDuringSubmit && !renewed) throw new Error('RENEWAL_MISSING');
     const base = { schemaVersion: 1, executionId: request.executionId, occurredAt: new Date().toISOString() };
     const protectedOutcome = process.env.ACK_SDK_FIXTURE_OUTCOME;
@@ -1531,6 +1543,32 @@ try {
 			],
 			// A turn whose submit response completed inside the window passes even when its replay arrives later.
 			["protected-accepted-completed-late-replay", "passed", undefined],
+			// A completion first received after the window is recorded even when no replay confirms it again.
+			[
+				"protected-accepted-completed-over-window",
+				"TEMPLATE_REAL_MODEL_TURN_OVER_WINDOW",
+				{
+					submitStatus: "completed",
+					modelFailureCode: undefined,
+					modelUnknown: false,
+					overWindow: true,
+					replayRead: true,
+					stage: "accepted-failed",
+				},
+			],
+			[
+				"protected-accepted-completed-over-window-503",
+				"TEMPLATE_REAL_MODEL_TURN_OVER_WINDOW",
+				{
+					submitStatus: "completed",
+					modelFailureCode: undefined,
+					modelUnknown: false,
+					overWindow: true,
+					replayRead: false,
+					replayHttpStatus: 503,
+					stage: "accepted-failed",
+				},
+			],
 			[
 				"protected-timer-during-store",
 				"TEMPLATE_REAL_MODEL_TURN_OVER_WINDOW",
@@ -1656,6 +1694,10 @@ try {
 			assert.equal(recorded.submitStatus, terminal.submitStatus);
 			assert.equal(recorded.modelFailureCode, terminal.modelFailureCode);
 			if (terminal.journalRead) assert.equal(recorded.journalRead, true);
+			if (terminal.replayRead !== undefined)
+				assert.equal(recorded.replayRead, terminal.replayRead);
+			if (terminal.replayHttpStatus)
+				assert.equal(recorded.replayHttpStatus, terminal.replayHttpStatus);
 			assert.doesNotMatch(
 				raw + result.stdout + result.stderr,
 				/PRIVATE-JOURNAL-SENTINEL|synthetic-relay-key|synthetic-service-token/,

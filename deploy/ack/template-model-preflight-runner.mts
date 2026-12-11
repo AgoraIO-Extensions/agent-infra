@@ -402,6 +402,11 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 			fail();
 		}
 		if (!["running", "completed"].includes(accepted.result.status)) fail();
+		// A completion first received after the window is already the Runtime terminal; record it without waiting for a replay.
+		if (protection && accepted.result.status === "completed" && acceptedAt >= successDeadline) {
+			setStage("accepted-failed");
+			await rejectTerminal("completed", acceptedAt);
+		}
 		let cursor: string | null = null;
 		let completed = false;
 		// A submit response that already reports completion is the first observation of the completed turn.
