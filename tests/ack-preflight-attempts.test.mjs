@@ -1558,10 +1558,16 @@ for (const [failure, scenario] of [
 		if (failure === "prepare") {
 			// A leftover identity file stops the preparation after the registration and before any resource.
 			mkdirSync(outputDirectory, { mode: 0o700 });
-			writeFileSync(join(outputDirectory, "owned-resource-identities.json"), "{}\n", {
-				mode: 0o600,
-			});
-			await assertDiagnostic("ACK_TEMPLATE_PREFLIGHT_POD_PREPARE_ALREADY_EXISTS");
+			writeFileSync(
+				join(outputDirectory, "owned-resource-identities.json"),
+				"{}\n",
+				{
+					mode: 0o600,
+				},
+			);
+			await assertDiagnostic(
+				"ACK_TEMPLATE_PREFLIGHT_POD_PREPARE_ALREADY_EXISTS",
+			);
 			const [attempt] = await store.read(measured);
 			assert.equal(attempt.origin.run, origin.run);
 			assert.deepEqual(attempt.terminal, { outcome: "failed" });
