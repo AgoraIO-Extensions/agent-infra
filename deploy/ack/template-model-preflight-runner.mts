@@ -52,7 +52,8 @@ type ProtectedRun = {
 	signingKey: KeyObject;
 	setStage?(stage: string): void;
 	startForward(podUid: string): Promise<void>;
-	submit(request: contracts.RuntimeSubmitTurnRequestV4): Promise<unknown>;
+	/** The signal ends the submit at the terminal deadline; a terminal may first arrive in a late submit response. */
+	submit(request: contracts.RuntimeSubmitTurnRequestV4, signal: AbortSignal): Promise<unknown>;
 	/** When the submit response arrived, before the tool stored its acceptance. */
 	submitReceivedAt?(): number | undefined;
 };
@@ -240,7 +241,7 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 	const successDeadline = Date.now() + templateTurnSuccessWindowMs;
 	const terminalDeadline = successDeadline + templateTurnTerminalWaitMs;
 	// A protected sender may hold an accepted turn until the terminal deadline, so no earlier timer may abort its
-	// renewals and reads, even while the acceptance is being stored. A read still hanging then ends with the fixed reason.
+	// submit, renewals and reads, even while the acceptance is being stored. A request still hanging then ends with the fixed reason.
 	const timeout = protection
 		? setTimeout(() => controller.abort(new Error("TEMPLATE_REAL_MODEL_TERMINAL_UNCONFIRMED")), terminalDeadline - Date.now())
 		: setTimeout(() => controller.abort(), templateTurnSuccessWindowMs);
@@ -289,7 +290,7 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 			}
 		}
 		const accepted = contracts.RuntimeOperationResponseV4Schema.parse(
-			resume ? resume.accepted : protection ? await protection.submit(businessRequest) :
+			resume ? resume.accepted : protection ? await protection.submit(businessRequest, controller.signal) :
 				await post("/internal/runtime/v4/turns", { businessRequest, privateKeyField }),
 		);
 		// When the response itself reports a terminal, this is its first observation; later writes must not move it.

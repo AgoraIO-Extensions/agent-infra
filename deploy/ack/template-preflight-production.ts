@@ -199,12 +199,15 @@ export async function runProtectedTemplateRuntime(input: {
 	const signer = createWorkerRuntimeGrantSignerV4({ issuer: job.grantIssuer, workerId: job.workerId, keyId: job.grantKeyId, privateKey });
 	// The success window judges a terminal submit response by its arrival, before the acceptance CAS write.
 	let submitReceivedAt: number | undefined;
+	// The runner's terminal deadline bounds the submit; its response may first report a terminal after the success window.
+	let submitSignal: AbortSignal | undefined;
 	const submit = createProtectedPreflightSubmit({
 		...measurement, podUid, podName,
 		async send(body: unknown) {
 			input.checkSend();
+			assert(submitSignal, "PREFLIGHT_RUNTIME_SUBMIT_UNCONFIRMED");
 			const response = await fetch(new URL("/internal/runtime/v4/turns", job.runtimeBaseUrl), {
-				method: "POST", redirect: "error", signal: AbortSignal.timeout(120_000),
+				method: "POST", redirect: "error", signal: submitSignal,
 				headers: { "content-type": "application/json", authorization: `Bearer ${serviceToken}` },
 				body: JSON.stringify(body),
 			});
@@ -229,7 +232,8 @@ export async function runProtectedTemplateRuntime(input: {
 			await input.startForward();
 			await requireProtectedRuntimeV4(job.runtimeBaseUrl, serviceToken);
 		},
-		async submit(message) {
+		async submit(message, signal) {
+			submitSignal = signal;
 			const request = RuntimeSubmitTurnRequestV4Schema.parse(message);
 			const { schemaVersion: _version, input: _input, selection: _selection, grant, ...context } = request;
 			const claims = signer.verify(grant);
