@@ -1,14 +1,22 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+	mkdirSync,
+	mkdtempSync,
+	rmSync,
+	utimesSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
 	apply,
 	issueOf,
+	liveWorkingDirectories,
 	parseWorktrees,
 	plan,
+	sessionUsing,
 	summarize,
 } from "../scripts/dev-agents/cleanup.mjs";
 
@@ -189,5 +197,78 @@ test("apply removes a merged worktree and its branch in a real repository", () =
 		assert.deepEqual(kept, []);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+// #5502: a live Codex session's working directory is never removed, since
+// Codex cannot start its hooks once the directory is gone.
+test("a worktree a live Codex session works in is kept, naming the session", () => {
+	const dir = mkdtempSync(join(tmpdir(), "cleanup-live-"));
+	try {
+		const path = (name) => join(dir, name);
+		for (const name of ["used", "inside", "free"])
+			mkdirSync(path(name), { recursive: true });
+		const live = new Map([
+			[path("used"), "01a24dd7-a37a-7cd0-a0f4-4237c591660c"],
+			[
+				join(path("inside"), "apps", "web"),
+				"01a2162a-127a-7d03-9df8-51ba802b36ef",
+			],
+		]);
+		const items = plan({
+			worktrees: [
+				{ path: dir, branch: "main", head: "m" },
+				{ path: path("used"), detached: true, head: "old" },
+				{ path: path("inside"), branch: "fix/1-a", head: "h1" },
+				{ path: path("free"), detached: true, head: "old" },
+			],
+			branches: [{ name: "main", sha: "m" }],
+			pullsByBranch: new Map([
+				["fix/1-a", { number: 11, state: "MERGED", headRefOid: "h1" }],
+			]),
+			mainSha: "m",
+			isAncestorOfMain: () => true,
+			dirty: () => false,
+			inUse: (worktree) => sessionUsing(worktree, live),
+		});
+		const byPath = new Map(items.map((item) => [item.path, item]));
+		assert.equal(byPath.get(path("used")).action, "keep");
+		assert.equal(
+			byPath.get(path("used")).reason,
+			"Codex 会话 01a24dd7-a37a-7cd0-a0f4-4237c591660c 的工作目录",
+		);
+		assert.equal(byPath.get(path("inside")).action, "keep");
+		assert.match(byPath.get(path("inside")).reason, /01a2162a-127a/);
+		assert.equal(byPath.get(path("free")).action, "remove");
+		// A sibling whose name only starts with the worktree's is not inside it.
+		assert.equal(sessionUsing(path("use"), live), null);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("live working directories come from unarchived sessions active within 7 days", () => {
+	const home = mkdtempSync(join(tmpdir(), "cleanup-codex-"));
+	try {
+		const now = Date.now();
+		const rollout = (folder, id, cwd, ageDays) => {
+			const dir = join(home, folder, "2026", "12", "11");
+			mkdirSync(dir, { recursive: true });
+			const file = join(dir, `rollout-2026-12-11T00-00-00-${id}.jsonl`);
+			writeFileSync(
+				file,
+				`${JSON.stringify({ type: "turn_context", payload: { cwd } })}\n`,
+			);
+			const at = (now - ageDays * 86_400_000) / 1000;
+			utimesSync(file, at, at);
+		};
+		const ID = (n) => `01a2${n}000-0000-7000-8000-000000000000`;
+		rollout("sessions", ID(1), "/w/live", 1);
+		rollout("sessions", ID(2), "/w/old", 9);
+		rollout("archived_sessions", ID(3), "/w/archived", 1);
+		const live = liveWorkingDirectories({ home, now });
+		assert.deepEqual([...live], [["/w/live", ID(1)]]);
+	} finally {
+		rmSync(home, { recursive: true, force: true });
 	}
 });
