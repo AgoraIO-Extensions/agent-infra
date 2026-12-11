@@ -5338,7 +5338,7 @@ test("#5178 a failed preflight-manifest lists its error codes and keeps its diag
 for (const [change, error] of [
 	["main", /DEPLOY_HELM_MAIN_MOVED/u],
 	["baseline", /DEPLOY_FAILED: unexpected error/u],
-	["image", /DEPLOY_STEP_FAILED: diff failed/u],
+	["image", /^DEPLOY_IMAGE_REGISTRY_MISSING: 1 rendered digest/u],
 	["evidence", /DEPLOY_PREFLIGHT_INCOMPLETE/u],
 ]) {
 	test(`#4916 ${change} drift after measurement prevents storing results and deploying`, (t) => {
@@ -8578,7 +8578,7 @@ test("#4506 a digest missing from the internal registry fails plan and apply bef
 		h.calls().map((call) => call.split(" ")[2]),
 		["gate", "diff", "diff"],
 	);
-	assert.match(h.receipt().error, /DEPLOY_STEP_FAILED: diff failed/u);
+	assert.match(h.receipt().error, /^DEPLOY_IMAGE_REGISTRY_MISSING: 1 rendered digest/u);
 	assert.equal(existsSync(h.clusterBaseline), false);
 	assert.equal(h.receipt().imageCaches, undefined);
 });
@@ -10391,7 +10391,7 @@ test("#5045 image bindings: a derived digest missing from the internal registry 
 	t.after(h.cleanup);
 	seedDeployedBindings(h, syntheticImageBindings(previousBindingDigests));
 	assert.equal(h.run("plan", tagDiff), 1);
-	assert.match(h.receipt().error, /DEPLOY_STEP_FAILED/u);
+	assert.match(h.receipt().error, /^DEPLOY_IMAGE_REGISTRY_MISSING: 1 rendered digest/u);
 	assert.equal(h.receipt().images.passed, false);
 	assert.match(h.summary(), /missing agent-runtime-codex@/u);
 	assert.equal(h.receipt().imageBindings.rows.api, 12);

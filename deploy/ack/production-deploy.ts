@@ -52,6 +52,7 @@ type RetirementReference = { run: number; attempt: number; artifact: number; dig
 export type Inputs = { agentVolumePlan?: RetirementReference; retirementPlan?: RetirementReference; retirementTarget?: "opencode" | "pi"; command: Command; helmCommit?: string; revision?: number; version?: string; resume?: { run: number; attempt: number }; publicationPrepare?: true; publicationForward?: true };
 export type Step = { name: string; exitCode: number; seconds: number; errorCodes?: string[] };
 export type MigrationState = { pending: number; databaseAhead: boolean } | { unreadable: true };
+export type OfflineCheck = "executor" | "deployment-repository" | "render" | "image-bindings" | "cache-groups" | "preflight-results" | "registry" | "diff" | "approval";
 export type ImageCheck = {
 	passed: boolean;
 	checked: number;
@@ -100,6 +101,8 @@ export type Receipt = {
 		restored?: boolean;
 	};
 	approval?: { required: boolean; reasons: string[]; approved?: boolean };
+	// Plan only: the offline checks this Plan completed, in order (workflow Spec §10.3.4).
+	offlineChecks?: OfflineCheck[];
 	gate?: { rolls: string[]; activeExecutions: number | null; migrations: Record<string, MigrationState> };
 	accept?: AcceptanceResult;
 	preflight?: "reuse" | "import" | "required" | "measured";
@@ -465,6 +468,7 @@ export function summaryMarkdown(receipt: Receipt): string {
 		const outside = receipt.deploymentRepositoryLayout.map((path) => `<code>${markdownPath(path)}</code>`);
 		lines.push(`| Deployment repository layout | ${outside.length ? `${outside.length} outside agent-infra/ prod and preview slots (not blocking)<br>${outside.join("<br>")}` : "ok"} |`);
 	}
+	if (receipt.offlineChecks) lines.push(`| Offline checks | ${receipt.offlineChecks.join(", ") || "none"} |`);
 	if (receipt.approval) {
 		const decision = receipt.approval.required ? `required: ${receipt.approval.reasons.join(", ")}` : "not required";
 		lines.push(`| Approval | ${decision}${receipt.approval.approved ? " (approved)" : ""} |`);
@@ -681,10 +685,21 @@ function required(context: Context, name: string, args: string[]): string {
 	const checksImages = name === "diff" || name === "deploy" || args.includes("--preflight-pending");
 	const { exitCode, output, images } = step(context, name, args);
 	if (checksImages && !images) delete context.receipt.images;
+	if (exitCode !== 0 && checksImages && images && !images.passed && (images.counts.missing ?? 0) > 0)
+		throw new DeployError("DEPLOY_IMAGE_REGISTRY_MISSING", `${images.counts.missing} rendered digest(s) are missing from the internal registry; mirror them first`);
 	if (exitCode !== 0) throw new DeployError("DEPLOY_STEP_FAILED", `${name} failed; see the command output Secret`);
 	if (checksImages && (!images?.passed || images.checked === 0))
 		throw new DeployError("DEPLOY_IMAGE_CHECK_REQUIRED", "a successful internal registry check is required");
+	if (checksImages) offlineCheck(context, "registry");
 	return output;
+}
+
+/** Records offline checks an ordinary deploy or diff Plan completed (workflow Spec §10.3.4); Apply lists none. */
+function offlineCheck(context: Context, ...names: OfflineCheck[]): void {
+	const { command, resume, publicationPrepare, publicationForward } = context.inputs;
+	if (context.phase !== "plan" || (command !== "deploy" && command !== "diff") || resume || publicationPrepare || publicationForward) return;
+	const checks = context.receipt.offlineChecks ??= [];
+	for (const name of names) if (!checks.includes(name)) checks.push(name);
 }
 
 function readHistory(context: Context, max: number): Receipt["history"] {
@@ -1927,8 +1942,10 @@ function preparation(context: Context) {
 		} catch (error) {
 			evaluationFailure(error);
 		}
+		offlineCheck(context, "render", "image-bindings", "cache-groups");
 	} else {
 		capture(context, join(laneRoot, "deploy.sh"), ["prod", "preflight-manifest", manifest], { secret: true, step: "preflight-manifest" });
+		offlineCheck(context, "render", "image-bindings", "cache-groups");
 	}
 	// Select the dependency from the chart's actual rendered CREATE validation,
 	// including when diff is proposing a dual-compute candidate over a single-compute
@@ -3432,6 +3449,8 @@ async function plan(context: Context): Promise<void> {
 		await recoverPublication(context);
 		return;
 	}
+	// connect() selected the executor and release and pinned the deployment repository (Spec §10.3.4 items 1–2).
+	offlineCheck(context, "executor", "deployment-repository");
 	if (command === "status") {
 		required(context, "status", ["status"]);
 		const dedicated = context.lane?.helmHistoryNamespace === dedicatedHistoryNamespace;
@@ -3444,8 +3463,11 @@ async function plan(context: Context): Promise<void> {
 	if (command === "diff" || command === "deploy") prepareEvaluationInput(context);
 	const preflight = ["deploy","diff","verify"].includes(command) ? preparation(context) : undefined;
 	if (command === "diff") {
-		if (preflight?.ready) context.receipt.changes = diffChanges(required(context, "diff", ["diff"]));
-		else {
+		offlineCheck(context, "preflight-results");
+		if (preflight?.ready) {
+			context.receipt.changes = diffChanges(required(context, "diff", ["diff"]));
+			offlineCheck(context, "diff");
+		} else {
 			prepareNetworkPolicyVerifier(context);
 			gate(context, true);
 		}
@@ -3458,6 +3480,7 @@ async function plan(context: Context): Promise<void> {
 	if (command === "deploy") {
 		if (preflight?.measurementTuples.length && context.receipt.preflight === "required")
 			await recoverProductionMeasurements(context, preflight.measurementTuples);
+		offlineCheck(context, "preflight-results");
 		const reconcileOnly = context.receipt.preflightReconcileOnly;
 		const history = reconcileOnly ? undefined : await historyReceiptVerifier(context, preflight!.manifest);
 		const sessionRecovery = reconcileOnly ? undefined : await prepareDeploySessionRecovery(context, preflight!.manifest);
@@ -3471,6 +3494,7 @@ async function plan(context: Context): Promise<void> {
 			} else {
 				context.receipt.changes = diffChanges(required(context, "diff", ["diff"]));
 			}
+			offlineCheck(context, "diff");
 		}
 		if (history) output(context, "history_receipt_plan", history.binding);
 	}
@@ -3481,6 +3505,7 @@ async function plan(context: Context): Promise<void> {
 		context.receipt.history = readHistory(context, 10);
 	}
 	context.receipt.approval = planApproval(command, reasons);
+	offlineCheck(context, "approval");
 	output(context, "helm_commit", context.receipt.helmCommit ?? "");
 	output(context, "apply", String(writes(command)));
 	output(context, "approval_required", String(context.receipt.approval.required));
