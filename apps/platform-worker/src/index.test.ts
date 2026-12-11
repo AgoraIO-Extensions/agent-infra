@@ -691,6 +691,9 @@ describe("platform worker lifecycle", () => {
 			const error = vi
 				.spyOn(console, "error")
 				.mockImplementation(() => undefined);
+			// The entry module is loaded again after vi.resetModules(); on a busy
+			// runner that takes longer than vi.waitFor's default second (#5512).
+			let loading: Promise<unknown> | undefined;
 			try {
 				vi.resetModules();
 				vi.doMock("./conversation-worker.js", () => ({
@@ -705,9 +708,11 @@ describe("platform worker lifecycle", () => {
 				process.exitCode = undefined;
 				process.on("unhandledRejection", onUnhandled);
 
-				const loading = import("./index.js");
+				loading = import("./index.js");
 				if (duringAssembly) {
-					await vi.waitFor(() => expect(startWorkload).toHaveBeenCalledOnce());
+					await vi.waitFor(() => expect(startWorkload).toHaveBeenCalledOnce(), {
+						timeout: 30_000,
+					});
 					process.emit(signal);
 					expect(startupSignal?.aborted).toBe(true);
 					await vi.waitFor(() =>
@@ -758,6 +763,9 @@ describe("platform worker lifecycle", () => {
 				} else expect(exit).not.toHaveBeenCalled();
 			} finally {
 				finishAssembly();
+				// A load still running must finish against this case's mocks, not
+				// the next case's.
+				await loading?.catch(() => undefined);
 				await vi.advanceTimersByTimeAsync(0);
 				process.off("unhandledRejection", onUnhandled);
 				for (const [signal, listener] of on.mock.calls)
@@ -775,6 +783,7 @@ describe("platform worker lifecycle", () => {
 				vi.useRealTimers();
 			}
 		},
+		60_000,
 	);
 });
 
