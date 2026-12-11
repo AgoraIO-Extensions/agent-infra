@@ -2152,9 +2152,9 @@ for (const [failure, scenario] of [
 			protocolVersion: 1,
 		};
 		const appDirectory = join(directory, "source");
-		const stopsAtRender = failure === "render" || failure === "retry-budget";
+		const syntheticApp = failure === "render" || failure === "retry-budget";
 		let sourceCommit;
-		if (stopsAtRender)
+		if (syntheticApp)
 			sourceCommit = createProtectedPreflightApp(
 				appDirectory,
 				toolDirectory,
@@ -2280,7 +2280,7 @@ for (const [failure, scenario] of [
 			AGENT_INFRA_SOURCE_WORKTREE: appDirectory,
 			AGENT_INFRA_RELAY_KEY_FILE: relayKeyFile,
 			AGENT_INFRA_PREFLIGHT_PROTECTION_FILE: protection,
-			PROTECTED_PREFLIGHT_APP_DRIFT: stopsAtRender ? "attestation" : "",
+			PROTECTED_PREFLIGHT_APP_DRIFT: failure === "render" ? "attestation" : "",
 			PROTECTED_PREFLIGHT_FIXTURE: JSON.stringify({
 				directory,
 				target,
@@ -2350,19 +2350,15 @@ for (const [failure, scenario] of [
 			}
 			const before = await store.read(measured);
 			assert.equal(before.priorRetryAttempt, undefined);
-			await assertDiagnostic("PREFLIGHT_PROTECTED_APP_DRIFT");
-			const third = await store.read(measured);
-			assert.equal(third.attempt.origin.run, origin.run);
-			assert.deepEqual(third.priorAttempt, before.priorAttempt);
-			assert.deepEqual(third.priorRetryAttempt, before.attempt);
-			assert.equal(third.attempt.receiverProbe, undefined);
-			assert.equal(third.attempt.submission, undefined);
-			await store.recordPreSubmitFailure(
-				measured,
-				third.attempt.reservationRef,
-				settled,
-			);
+			await assertDiagnostic("ACK_TEMPLATE_PREFLIGHT_POD_STARTUP_CHILD_EXIT");
 			const closed = await store.read(measured);
+			assert.equal(closed.attempt.origin.run, origin.run);
+			assert.deepEqual(closed.priorAttempt, before.priorAttempt);
+			assert.deepEqual(closed.priorRetryAttempt, before.attempt);
+			assert.equal(closed.attempt.receiverProbe, undefined);
+			assert.equal(closed.attempt.submission, undefined);
+			// The tool itself closed its reservation as not sent.
+			assert.ok(closed.attempt.preSubmitFailure);
 			await assertDiagnostic("PREFLIGHT_ORIGINAL_MEASUREMENT_UNCONFIRMED");
 			assert.deepEqual(await store.read(measured), closed);
 			assert.deepEqual(JSON.parse(readFileSync(state, "utf8")).resources, {});
@@ -2371,10 +2367,10 @@ for (const [failure, scenario] of [
 		}
 		if (failure === "render") {
 			await assertDiagnostic("PREFLIGHT_PROTECTED_APP_DRIFT");
-			const { attempt } = await store.read(measured);
-			assert.ok(attempt.reservationRef);
-			assert.equal(attempt.receiverProbe, undefined);
-			assert.equal(attempt.submission, undefined);
+			// The render comparison runs before the measurement intent is reserved (workflow Spec §10.3.4).
+			const record = await store.read(measured);
+			assert.equal(record.status, "available");
+			assert.equal(record.attempt, undefined);
 			assert.deepEqual(JSON.parse(readFileSync(state, "utf8")).resources, {});
 			assert.equal(existsSync(join(directory, "requests.json")), false);
 			return;
@@ -3529,7 +3525,11 @@ async function validateRestoredCodex(directory, job, receipts, now) {
 }
 
 // One protected Apply that finds the Codex measurement an earlier Apply completed and adopted.
-async function protectedMeasurementApply(t, validatedAt) {
+async function protectedMeasurementApply(
+	t,
+	validatedAt,
+	{ original: completed = true, prepareNow = true } = {},
+) {
 	const directory = realpathSync(
 		mkdtempSync(join(tmpdir(), "protected-measurement-reuse-")),
 	);
@@ -3681,6 +3681,21 @@ async function protectedMeasurementApply(t, validatedAt) {
 		...cutover,
 		outcome: "no-prior-attempt",
 	});
+	if (!completed)
+		return {
+			fixture,
+			measured,
+			prepare: (beforeReservation) =>
+				prepareProtectedMeasurement(
+					job,
+					target,
+					policy,
+					"eci",
+					"ack-preflight-codex-48261603603",
+					fixture.request,
+					beforeReservation,
+				),
+		};
 	const { attempt } = await store.prepare(measured, original);
 	const operationId = "original-codex-execution";
 	const { submission } = await store.registerSubmission(
@@ -3733,14 +3748,22 @@ async function protectedMeasurementApply(t, validatedAt) {
 			},
 		},
 	);
-	const prepared = await prepareProtectedMeasurement(
-		job,
-		target,
-		policy,
-		"eci",
-		"ack-preflight-codex-48261603603",
-		fixture.request,
-	);
+	const prepare = (beforeReservation) =>
+		prepareProtectedMeasurement(
+			job,
+			target,
+			policy,
+			"eci",
+			"ack-preflight-codex-48261603603",
+			fixture.request,
+			beforeReservation,
+		);
+	let reservationChecks = 0;
+	const prepared = prepareNow
+		? await prepare(async () => {
+				reservationChecks += 1;
+			})
+		: undefined;
 	return {
 		directory,
 		fixture,
@@ -3749,7 +3772,9 @@ async function protectedMeasurementApply(t, validatedAt) {
 		attempt,
 		submission,
 		receipts,
+		prepare,
 		prepared,
+		reservationChecks,
 		candidateFile: join(
 			outputDirectory,
 			"template-validation-codex.candidate.json",
@@ -3778,6 +3803,8 @@ test("protected Apply restores a completed measurement only while it outlives te
 				Date.now() + remaining - hour,
 			);
 			assert.equal(apply.prepared.restored, restored);
+			// Only a renewal compares the protected render first (workflow Spec §10.3.4).
+			assert.equal(apply.reservationChecks, restored ? 0 : 1);
 			const record = await storedRecord(apply.fixture, apply.measured);
 			if (restored) {
 				assert.deepEqual(
@@ -3801,6 +3828,47 @@ test("protected Apply restores a completed measurement only while it outlives te
 				);
 			}
 		});
+});
+
+test("#5443 a protected render drift stops before the measurement is reserved or renewed", async (t) => {
+	const drift = async () => {
+		throw new Error("PREFLIGHT_PROTECTED_APP_DRIFT");
+	};
+	const available = await protectedMeasurementApply(t, Date.now(), {
+		original: false,
+	});
+	const before = await storedRecord(available.fixture, available.measured);
+	await assert.rejects(available.prepare(drift), {
+		message: "PREFLIGHT_PROTECTED_APP_DRIFT",
+	});
+	const record = await storedRecord(available.fixture, available.measured);
+	assert.deepEqual(record, before);
+	assert.equal(record.attempt, undefined);
+	assert.equal(
+		(
+			await createPreflightAttemptStore(available.fixture.request).read(
+				available.measured,
+			)
+		).status,
+		"available",
+	);
+	// The completed original expires within the reuse margin, so this Apply would renew it.
+	const hour = 60 * 60 * 1000;
+	const expiring = await protectedMeasurementApply(
+		t,
+		Date.now() + completedMeasurementReuseMarginMs - 60_000 - hour,
+		{ prepareNow: false },
+	);
+	const original = await storedRecord(expiring.fixture, expiring.measured);
+	assert.ok(original.attempt.submission.evidence);
+	await assert.rejects(expiring.prepare(drift), {
+		message: "PREFLIGHT_PROTECTED_APP_DRIFT",
+	});
+	assert.deepEqual(
+		await storedRecord(expiring.fixture, expiring.measured),
+		original,
+	);
+	assert.equal(existsSync(expiring.candidateFile), false);
 });
 
 test("the 48261603603 timeline renews the Codex measurement that template validation would reject", async (t) => {

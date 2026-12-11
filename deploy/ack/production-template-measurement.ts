@@ -138,8 +138,12 @@ export async function readProductionPreflightProtection() {
 	return { proof, appDirectory: join(dirname(proofFile), "source") };
 }
 
+/**
+ * `beforeReservation` runs the protected render comparison (workflow Spec §10.3.4 Apply step 4) before this
+ * tuple's intent is reserved or renewed; restoring a completed original does not need it.
+ */
 export async function prepareProtectedMeasurement(job: Job, target: Target | undefined, policy: Policy, agentCompute: Compute | undefined,
-	podName: string, kubectl: Parameters<typeof createPreflightAttemptStore>[0]) {
+	podName: string, kubectl: Parameters<typeof createPreflightAttemptStore>[0], beforeReservation?: () => Promise<void>) {
 	if (job.namespace !== "agent-infra") return;
 	const { proof } = await readProductionPreflightProtection();
 	assert(target && proof.sourceCommit === job.sourceCommit, "PREFLIGHT_PROTECTED_PLAN_DRIFT");
@@ -152,6 +156,14 @@ export async function prepareProtectedMeasurement(job: Job, target: Target | und
 		principalRef: "production-direct-oidc", authorizationRevision: proof.authorizationRevision,
 		validationId, evidenceRef: `run-${proof.run}-attempt-${proof.attempt}:${podName}`, tool: proof.tool,
 	};
+	let checked = false;
+	const admit = async () => {
+		if (checked) return;
+		checked = true;
+		await beforeReservation?.();
+	};
+	const current = await store.read(tuple);
+	if (current.status !== "existing" || !current.attempt.submission?.evidence) await admit();
 	let reserved = await store.prepare(tuple, newOrigin);
 	if (reserved.status === "existing" && reserved.attempt.submission?.evidence) {
 		const original = reserved.attempt;
@@ -160,8 +172,11 @@ export async function prepareProtectedMeasurement(job: Job, target: Target | und
 			await noteProtectedAdoption(tuple, submissionRef);
 			return { restored: true } as const;
 		}
+		await admit();
 		reserved = await store.renewCompleted(tuple, newOrigin, submissionRef);
 	}
 	assert(reserved.status === "prepared", "PREFLIGHT_ORIGINAL_MEASUREMENT_UNCONFIRMED");
+	// Normally a no-op: the comparison already ran before the reservation above.
+	await admit();
 	return { restored: false, store, tuple, reservationRef: reserved.attempt.reservationRef, validationId } as const;
 }

@@ -76,6 +76,14 @@ if (command === "get" && kind === "namespace") {
 	state.store.metadata.resourceVersion = String(Number(version.value) + 1);
 	save(state);
 	reply("secret/production-preflight-results");
+} else if (
+	command === "create" &&
+	kind === "secret" &&
+	failure === "retry-budget"
+) {
+	// The reserved retry stops at its first Pod input, before any resource or model request.
+	process.stderr.write("SYNTHETIC_PRIVATE_SECRET_STDERR\n");
+	process.exitCode = 7;
 } else if (command === "create" && kind === "secret") {
 	const file = args
 		.find((value) => value.startsWith("--from-file=service-token="))
