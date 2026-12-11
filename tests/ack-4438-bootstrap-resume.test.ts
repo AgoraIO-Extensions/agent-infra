@@ -1,6 +1,16 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import {
+	chmodSync,
+	linkSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import {
 	bootstrapObjects,
@@ -12,7 +22,9 @@ import {
 	type InstallationAdmission,
 	type ProbeJournal,
 	planBootstrapResume,
+	prepareBootstrapHandoff,
 	probeJournalSource,
+	readBootstrapHandoff,
 	receiptSource,
 	receiptSourceRoot,
 	type Snapshot,
@@ -68,7 +80,7 @@ function fixture() {
 			status: observed(1),
 		};
 	}
-	const snapshot: Snapshot = {
+	const snapshot: Snapshot & { writeSources: (string | null)[] } = {
 		namespace: {
 			apiVersion: "v1",
 			kind: "Namespace",
@@ -193,6 +205,153 @@ function installedAdmissions() {
 	return { original, snapshot };
 }
 
+function projectedAdmissions() {
+	const { original, snapshot } = installedAdmissions();
+	const originalReadbacks: Snapshot["created"] = snapshot.created.map(
+		(created, position) => ({
+			...structuredClone(created),
+			metadata: {
+				...created.metadata,
+				resourceVersion: ["74052234", "74052261", "74052320"][position],
+			},
+		}),
+	);
+	const originalDryRuns = originalReadbacks.map(({ metadata, ...object }) => ({
+		...structuredClone(object),
+		metadata: { name: metadata.name, generation: 1 },
+	}));
+	for (const created of snapshot.created) delete created.spec;
+	return {
+		original,
+		snapshot: { ...snapshot, originalDryRuns, originalReadbacks },
+	};
+}
+
+test("the native CREATE projections and independent history reach the twelve-object continuation", () => {
+	const { original, snapshot } = projectedAdmissions();
+	const { io } = simulatedInstaller(snapshot);
+	const plan = planBootstrapResume(
+		"probe-and-plan-rbac",
+		original,
+		desired,
+		snapshot,
+		io,
+	);
+	assert.equal(plan.create.length, 6);
+	assert.ok(snapshot.created.every((created) => !("spec" in created)));
+});
+
+test("projected receipts require separate historical declarations from both original requests", () => {
+	for (const invalidate of [
+		(snapshot: ReturnType<typeof projectedAdmissions>["snapshot"]) => {
+			snapshot.originalReadbacks.pop();
+		},
+		(snapshot: ReturnType<typeof projectedAdmissions>["snapshot"]) => {
+			snapshot.originalDryRuns[2].spec = stored(snapshot, 4).spec;
+		},
+		(snapshot: ReturnType<typeof projectedAdmissions>["snapshot"]) => {
+			snapshot.originalReadbacks[2] = stored(snapshot, 4);
+		},
+	]) {
+		const { original, snapshot } = projectedAdmissions();
+		invalidate(snapshot);
+		const { io } = simulatedInstaller(snapshot);
+		io.request = () => assert.fail("API called before history validation");
+		assert.throws(
+			() =>
+				planBootstrapResume(
+					"probe-and-plan-rbac",
+					original,
+					desired,
+					snapshot,
+					io,
+				),
+			(error) =>
+				(error as Error & { failure?: { result?: string } }).failure?.result ===
+				"original-history-mismatch",
+		);
+	}
+});
+
+test("offline handoff locks protected native files independently of the snapshot", (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "receiver-handoff-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const { original, snapshot } = projectedAdmissions();
+	const write = (path: string, value: unknown) =>
+		writeFileSync(path, JSON.stringify(value), { mode: 0o600 });
+	const native = (group: string, values: unknown[]) =>
+		values.map((value, index) => {
+			if (value === null) return null;
+			const path = join(dir, `${group}-${index}.json`);
+			write(path, value);
+			return path;
+		});
+	const paths = {
+		created: native("create", snapshot.created),
+		readbacks: native("readback", snapshot.originalReadbacks),
+		dryRuns: native("dry-run", snapshot.originalDryRuns),
+		writes: native("write", snapshot.writes),
+	};
+	const source = join(dir, "sources.json");
+	const caller = join(dir, "caller.sha256");
+	const handoff = join(dir, "handoff.json");
+	const snapshotPath = join(dir, "snapshot.json");
+	write(source, paths);
+	writeFileSync(caller, callerSha256, { mode: 0o600 });
+	write(snapshotPath, snapshot);
+	const pinned = prepareBootstrapHandoff(
+		source,
+		handoff,
+		caller,
+		original,
+		desired,
+	);
+	assert.equal(statSync(handoff).mode & 0o777, 0o600);
+	assert.throws(() =>
+		prepareBootstrapHandoff(source, handoff, caller, original, desired),
+	);
+	const read = () =>
+		readBootstrapHandoff(handoff, pinned.sha256, snapshotPath, caller);
+	assert.deepEqual(read().snapshot.writes, snapshot.writes);
+	const reject = (result: string) =>
+		assert.throws(
+			read,
+			(error) =>
+				(error as Error & { failure?: { result?: string } }).failure?.result ===
+				result,
+		);
+	chmodSync(dir, 0o755);
+	reject("directory-not-private");
+	chmodSync(dir, 0o700);
+	chmodSync(handoff, 0o644);
+	reject("file-not-private");
+	chmodSync(handoff, 0o600);
+	const alias = join(dir, "handoff-alias");
+	linkSync(handoff, alias);
+	reject("file-not-private");
+	rmSync(alias);
+	const writePath = paths.writes[5];
+	const receipt = snapshot.writes[5];
+	assert.ok(writePath && receipt);
+	receipt.metadata.uid = "11111111-1111-4111-8111-111111111111";
+	stored(snapshot, 5).metadata.uid = receipt.metadata.uid;
+	snapshot.writeSources[5] = receiptSource(receipt);
+	snapshot.writeSourceRoot = receiptSourceRoot(snapshot.writeSources);
+	write(snapshotPath, snapshot);
+	reject("snapshot-source-mismatch");
+	write(writePath, receipt);
+	reject("native-file-digest-mismatch");
+	const replacement = join(dir, "replacement.json");
+	prepareBootstrapHandoff(source, replacement, caller, original, desired);
+	assert.throws(
+		() =>
+			readBootstrapHandoff(replacement, pinned.sha256, snapshotPath, caller),
+		(error) =>
+			(error as Error & { failure?: { result?: string } }).failure?.result ===
+			"handoff-digest-mismatch",
+	);
+});
+
 test("receipt source root rejects writes and sources replaced together", () => {
 	const { original, snapshot } = installedAdmissions();
 	const { io } = simulatedInstaller(snapshot);
@@ -217,7 +376,10 @@ test("receipt source root rejects writes and sources replaced together", () => {
 });
 
 function simulatedInstaller(snapshot: Snapshot) {
-	const state = structuredClone(snapshot);
+	const state = {
+		...structuredClone(snapshot),
+		live: structuredClone(snapshot.live),
+	};
 	const writes: string[] = [];
 	const journal: ProbeJournal = {
 		source: probeJournalSource(desired, callerSha256),
@@ -483,6 +645,40 @@ test("the original caller verifies all six before any RBAC plan and retracts eac
 	);
 });
 
+test("finish accepts the six native RBAC responses and rejects a replaced RBAC object", () => {
+	const { original, snapshot } = projectedAdmissions();
+	const { io, state } = simulatedInstaller(snapshot);
+	planBootstrapResume("probe-and-plan-rbac", original, desired, snapshot, io);
+	for (let index = 12; index < 18; index++) {
+		const item = structuredClone(desired[index]);
+		const receipt = {
+			...item,
+			metadata: {
+				...item.metadata,
+				uid: `00000000-0000-0000-0000-${String(index).padStart(12, "0")}`,
+				resourceVersion: String(74052400 + index),
+			},
+		};
+		state.writes[index] = receipt;
+		state.live[index] = structuredClone(receipt);
+	}
+	state.writeSources = state.writes.map((write) =>
+		write ? receiptSource(write) : null,
+	);
+	state.writeSourceRoot = receiptSourceRoot(state.writeSources);
+	assert.deepEqual(
+		planBootstrapResume("finish", original, desired, state, io).create,
+		[],
+	);
+	stored(state, 12).metadata.uid = "11111111-1111-4111-8111-111111111111";
+	assert.throws(
+		() => planBootstrapResume("finish", original, desired, state, io),
+		(error) =>
+			(error as Error & { failure?: { result?: string } }).failure?.result ===
+			"object-drift",
+	);
+});
+
 test("a journal save failure after PATCH still retracts the acknowledged temporary Policy", () => {
 	const { original, snapshot } = installedAdmissions();
 	const { io, writes } = simulatedInstaller(snapshot);
@@ -576,13 +772,13 @@ test("a missing response stops before any attempted retraction or later policy",
 			planBootstrapResume("probe-and-plan-rbac", original, desired, state, io),
 		(error) =>
 			(error as Error & { failure?: { result?: string } }).failure?.result ===
-			"original-receipt-mismatch",
+			"unexpected-pending-trial",
 	);
 	assert.throws(
 		() => planBootstrapResume("retract-probe", original, desired, state, io),
 		(error) =>
 			(error as Error & { failure?: { result?: string } }).failure?.result ===
-			"original-receipt-mismatch",
+			"missing-temporary-receipt",
 	);
 	assert.equal(writes.length, 1);
 });
@@ -616,11 +812,16 @@ test("only explicit retraction resolves an acknowledged temporary state", () => 
 			planBootstrapResume("probe-and-plan-rbac", original, desired, state, io),
 		(error) =>
 			(error as Error & { failure?: { result?: string } }).failure?.result ===
-			"original-receipt-mismatch",
+			"unexpected-pending-trial",
 	);
 	io.request = request;
-	assert.equal(io.journal.trials[0].closed, undefined);
-	assert.notDeepEqual(stored(state, 0).spec, stored(snapshot, 0).spec);
+	assert.deepEqual(
+		planBootstrapResume("retract-probe", original, desired, state, io).create,
+		[],
+	);
+	assert.ok(io.journal.trials[0].closed);
+	assert.deepEqual(stored(state, 0).spec, stored(snapshot, 0).spec);
+	assert.equal(writes.length, 2);
 });
 
 test("explicit retraction rejects a drifted temporary Policy", () => {
@@ -643,7 +844,7 @@ test("explicit retraction rejects a drifted temporary Policy", () => {
 		() => planBootstrapResume("retract-probe", original, desired, state, io),
 		(error) =>
 			(error as Error & { failure?: { result?: string } }).failure?.result ===
-			"original-receipt-mismatch",
+			"policy-drift",
 	);
 	assert.equal(io.journal.trials[0].closed, undefined);
 });
