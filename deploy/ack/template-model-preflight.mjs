@@ -1061,42 +1061,53 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		assertQualificationFresh(scope);
 	}
 	const forName = (resource) => scope ? [resource, "--field-selector", `metadata.name=${name}`] : [`${resource}/${name}`];
+	// The production render comparison runs before the measurement reservation (workflow Spec §10.3.4 Apply step 4).
+	let preparedPod;
+	const preparePod = () => preparedPod ??= (async () => {
+		const privateKey = job.namespace === "agent-infra" ? createProductionPreflightSigningKey() :
+			createPrivateKey(await privateFile(job.grantPrivateKeyFile, "GRANT_KEY"));
+		const publicKey = createPublicKey(privateKey).export({ type: "spki", format: "pem" }).toString();
+		const serviceToken = await readTemplateServiceToken(job);
+		const modelCredential = (await privateFile(job.relayKeyFile, "MODEL_CREDENTIAL")).toString().trim();
+		if (!/^[\x21-\x7e]{32,4096}$/u.test(modelCredential)) throw new Error("MODEL_CREDENTIAL_INVALID");
+		const { modelEndpoint, expectedNodePrefix, expectedReply } = effectiveTemplatePreflightRuntimeInputs(job);
+		const modelConfig = JSON.stringify({
+			schemaVersion: 4,
+			configVersion: job.runtimeConfigVersion,
+			defaultModelOptionId: job.modelOptionId,
+			defaultReasoningLevel: job.reasoningLevel,
+			modelOptions: [{
+				modelOptionId: job.modelOptionId,
+				protocol: job.protocol,
+				authentication: job.protocol === "openai-responses-v1" ? "bearer" : "api-key",
+				endpoint: modelEndpoint,
+				model: job.modelId,
+				reasoningLevels: [job.reasoningLevel, "high"].filter((value, index, values) => values.indexOf(value) === index),
+			}],
+		});
+		const rendered = (productionApp?.render ?? renderTemplatePreflightPod)({
+			job, owner, publicKey, modelConfig, serviceToken, textOnly: Boolean(trialImage),
+			...(scope && { qualificationScope: scope }),
+		});
+		return { privateKey, publicKey, serviceToken, modelCredential, modelEndpoint, expectedNodePrefix, expectedReply, modelConfig, rendered };
+	})();
 	setProductionStage?.("measurement-reservation");
 	const protectedMeasurement = await prepareProtectedMeasurement(job, validationTarget, templatePreflightJobCapacityPolicy(job),
 		agentCompute, name, (args, input) => run([
 			"--kubeconfig", job.kubeconfig, "-n", "agent-infra-deployer", "--request-timeout=30s", ...args,
-		], input));
+		], input), async () => {
+			setProductionStage?.("pod-prepare");
+			await preparePod();
+			setProductionStage?.("measurement-reservation");
+		});
 	setProductionStage?.("pod-prepare");
 	const sessionCompute = singleAgent ? readSingleAgentSessionCompute(job.kubeconfig, job.namespace) : undefined;
 	if (singleAgent) {
 		if (sessionCompute) assertAcsTemplatePreflightJob(job, sessionCompute);
 		else assert(!job.sessionRuntimePlacement, "PREFLIGHT_ACS_JOB_INVALID");
 	}
-	const privateKey = protectedMeasurement ? createProductionPreflightSigningKey() :
-		createPrivateKey(await privateFile(job.grantPrivateKeyFile, "GRANT_KEY"));
-	const publicKey = createPublicKey(privateKey).export({ type: "spki", format: "pem" }).toString();
-	const serviceToken = await readTemplateServiceToken(job);
-	const modelCredential = (await privateFile(job.relayKeyFile, "MODEL_CREDENTIAL")).toString().trim();
-	if (!/^[\x21-\x7e]{32,4096}$/u.test(modelCredential)) throw new Error("MODEL_CREDENTIAL_INVALID");
-	const { modelEndpoint, expectedNodePrefix, expectedReply } = effectiveTemplatePreflightRuntimeInputs(job);
-	const modelConfig = JSON.stringify({
-		schemaVersion: 4,
-		configVersion: job.runtimeConfigVersion,
-		defaultModelOptionId: job.modelOptionId,
-		defaultReasoningLevel: job.reasoningLevel,
-		modelOptions: [{
-			modelOptionId: job.modelOptionId,
-			protocol: job.protocol,
-			authentication: job.protocol === "openai-responses-v1" ? "bearer" : "api-key",
-			endpoint: modelEndpoint,
-			model: job.modelId,
-			reasoningLevels: [job.reasoningLevel, "high"].filter((value, index, values) => values.indexOf(value) === index),
-		}],
-	});
-	const rendered = (productionApp?.render ?? renderTemplatePreflightPod)({
-		job, owner, publicKey, modelConfig, serviceToken, textOnly: Boolean(trialImage),
-		...(scope && { qualificationScope: scope }),
-	});
+	const { privateKey, publicKey, serviceToken, modelCredential, modelEndpoint, expectedNodePrefix, expectedReply, modelConfig, rendered } =
+		await preparePod();
 	const { pod, binding, pvc, serviceAccount, networkPolicy, attestation } = rendered;
 	let portForward;
 	const identityFile = join(job.outputDirectory, "owned-resource-identities.json");

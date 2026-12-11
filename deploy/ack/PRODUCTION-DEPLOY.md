@@ -31,6 +31,10 @@ gh workflow run deploy-production.yml --ref main -f command=rollback -f revision
 [Spec §10.3「部署输入」](../../docs/architecture/SPEC-ai-native-development-workflow.md#103-生产部署执行器)处理。
 哪些情况需要批准、批准后的复检和并发规则见 Spec §10.3；需要批准时，Apply 等待 `production-approval` Environment 的审批。GitHub 只保留一个排队中的
 运行，更新的运行会替换它。
+`deploy` 与 `diff` 的 Plan 回执用 `offlineChecks` 列出已完成的离线检查，Summary 显示为 `Offline checks` 一行；
+受保护装配渲染不一致时，Apply 的补测步骤在为该项登记尝试之前以 `PREFLIGHT_PROTECTED_APP_DRIFT` 停止；
+同次 Apply 先完成的其他测量的尝试留在账本，未采用的结果在重跑时重测。
+Plan 与 Apply 的分工见[工作流 Spec §10.3.4](../../docs/architecture/SPEC-ai-native-development-workflow.md#1034-plan-与-apply-的分工)。
 
 `deploy` 首次使用集群内的预检结果库时，先将当前 Helm revision 中四个模板的验证记录和 Worker 容量配置与部署输入逐项核对。
 执行器在 Apply 中将核对通过的历史证据导入 `agent-infra-deployer/production-preflight-results`。
@@ -85,7 +89,7 @@ API、Worker 行数，Summary 显示为 `Image bindings` 一行；使用部署�
 | `DEPLOY_IMAGE_BINDINGS_BASE_UNAVAILABLE` | 已部署 revision 没有采用含其绑定文件的密钥基准，或专用 Secret 已不含该基准；在部署仓库提交该 tag 的绑定文件 |
 | `DEPLOY_IMAGE_BINDINGS_BASE_INVALID` | 底稿不是可用的绑定文件，例如六个 `digests` 或任一行 `imageDigest` 不是 `sha256:<64 位十六进制>`；在部署仓库提交该 tag 的绑定文件 |
 | `DEPLOY_VERSION_UNPUBLISHED` | 发布回执缺少镜像；重新发布该 tag |
-| `DEPLOY_STEP_FAILED`，内部 Registry 核对列出 `missing <镜像>@<digest>` | 先将该 digest 同步到内部 Registry |
+| `DEPLOY_IMAGE_REGISTRY_MISSING`，Summary 的内部 Registry 一行列出 `missing <镜像>@<digest>` | 先将该 digest 同步到内部 Registry |
 
 ## 新版本的保留模板发布
 

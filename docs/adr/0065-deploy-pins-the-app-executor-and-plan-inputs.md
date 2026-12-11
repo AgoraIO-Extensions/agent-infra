@@ -3,6 +3,10 @@
 状态：2026-12-08 负责人在地图 [#5446](https://github.com/AgoraIO-Extensions/agent-infra/issues/5446) 中确认（Q2–Q5）；
 工作流 Spec §10.3 随本变更评审，实现依次见 #5441、#5442、#5443，检查清理见 #5444。
 本 ADR 部分取代 [ADR-0061](0061-keep-deploy-logic-in-this-repository.md) 的「执行提交」。
+2026-12-11 负责人在 [#5443](https://github.com/AgoraIO-Extensions/agent-infra/issues/5443) 修订决定 3 的实施顺序：
+生产测量 job 仍由部署仓库的预检入口构造期间，「受保护装配比对」在 Apply 登记补测意图之前执行，预检命令批迁移后
+再移到 Plan；部署仓库私有入口内部的渲染与 Registry 检查在各自命令迁移前照常运行。现行划分只在
+[工作流 Spec §10.3.4](../architecture/SPEC-ai-native-development-workflow.md#1034-plan-与-apply-的分工) 维护。
 
 2026-12-05 至 12-08，生产 `deploy` 失败 16 次、成功 5 次，生产停在 v0.1.22。按执行器的错误行归类，多数失败来自
 部署规则本身，而不是要部署的内容有问题：

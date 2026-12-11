@@ -1214,6 +1214,7 @@ fi
 if [[ "$2" == preflight || "$2" == preflight-retained ]]; then
   test -s "$AGENT_INFRA_RELAY_KEY_FILE" || exit 9
   test ! -L "$(dirname "$0")/.secrets/prod/config/api/key" || exit 7
+  if [[ "$2" == preflight && -n "\${PREFLIGHT_DIAGNOSTIC:-}" ]]; then printf '%s\n' "$PREFLIGHT_DIAGNOSTIC" >&2; exit 2; fi
   ${measurementFails ? "exit 8" : ":"}
   ${revisionChangesDuringMeasurement ? `touch ${JSON.stringify(join(root, "revision-moved"))}` : ":"}
   if [[ "$2" == preflight && "\${EXECUTION_DURING_MEASUREMENT:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "new-execution"))}; fi
@@ -1663,6 +1664,7 @@ if [[ "$1 $2" == "get values" ]]; then cat ${JSON.stringify(join(root, "initial-
 		"pnpm",
 		`
 echo "pnpm $*" >> ${JSON.stringify(toolCalls)}
+if [[ -n "$PNPM_SOURCE_INSTALL_EXIT" && "$PWD" == */deploy-executor/source && "$1" == install ]]; then exit "$PNPM_SOURCE_INSTALL_EXIT"; fi
 if [[ "${Boolean(rollbackHistory)}" == true && "$PWD" == */deploy-executor/source ]]; then
   mkdir -p packages/model-catalog/dist
   printf '%s\n' ${JSON.stringify(`export { parseAdoptedTemplateValidationV2 } from ${JSON.stringify(new URL("../packages/model-catalog/dist/index.mjs", import.meta.url).href)};`)} > packages/model-catalog/dist/index.mjs
@@ -4347,7 +4349,7 @@ test("#5178 a failed preflight-manifest lists its error codes and keeps its diag
 for (const [change, error] of [
 	["main", /DEPLOY_HELM_MAIN_MOVED/u],
 	["baseline", /DEPLOY_FAILED: unexpected error/u],
-	["image", /DEPLOY_STEP_FAILED: diff failed/u],
+	["image", /^DEPLOY_IMAGE_REGISTRY_MISSING: 1 rendered digest/u],
 	["evidence", /DEPLOY_PREFLIGHT_INCOMPLETE/u],
 ]) {
 	test(`#4916 ${change} drift after measurement prevents storing results and deploying`, (t) => {
@@ -7572,7 +7574,10 @@ test("#4506 a digest missing from the internal registry fails plan and apply bef
 		h.calls().map((call) => call.split(" ")[2]),
 		["gate", "diff", "diff"],
 	);
-	assert.match(h.receipt().error, /DEPLOY_STEP_FAILED: diff failed/u);
+	assert.match(
+		h.receipt().error,
+		/^DEPLOY_IMAGE_REGISTRY_MISSING: 1 rendered digest/u,
+	);
 	assert.equal(existsSync(h.clusterBaseline), false);
 	assert.equal(h.receipt().imageCaches, undefined);
 });
@@ -9385,7 +9390,10 @@ test("#5045 image bindings: a derived digest missing from the internal registry 
 	t.after(h.cleanup);
 	seedDeployedBindings(h, syntheticImageBindings(previousBindingDigests));
 	assert.equal(h.run("plan", tagDiff), 1);
-	assert.match(h.receipt().error, /DEPLOY_STEP_FAILED/u);
+	assert.match(
+		h.receipt().error,
+		/^DEPLOY_IMAGE_REGISTRY_MISSING: 1 rendered digest/u,
+	);
 	assert.equal(h.receipt().images.passed, false);
 	assert.match(h.summary(), /missing agent-runtime-codex@/u);
 	assert.equal(h.receipt().imageBindings.rows.api, 12);
@@ -9735,5 +9743,206 @@ test("#5045 retained templates: an invalid deployed template release stops with 
 	assert.deepEqual(
 		readFileSync(checkoutFile(h, "environments/prod/lane.json")),
 		fixture,
+	);
+});
+
+// #5443: workflow Spec §10.3.4 Plan checks, listed in completion order.
+const offlinePlanChecks = [
+	"deployment-repository",
+	"executor",
+	"render",
+	"image-bindings",
+	"cache-groups",
+	"preflight-results",
+	"registry",
+	"diff",
+	"approval",
+];
+const withoutDiff = offlinePlanChecks.filter((check) => check !== "diff");
+function assertNoApprovalOutput(h) {
+	assert.doesNotMatch(h.output(), /^apply=/mu);
+	assert.doesNotMatch(h.output(), /^approval_required=/mu);
+}
+
+test("#5443 a deploy or diff Plan lists the offline checks it completed", (t) => {
+	for (const [options, input, expected] of [
+		[{}, { DEPLOY_COMMAND: "deploy" }, offlinePlanChecks],
+		[{ preflightReady: false }, { DEPLOY_COMMAND: "deploy" }, withoutDiff],
+		[{}, { DEPLOY_COMMAND: "diff" }, offlinePlanChecks],
+		[{ preflightReady: false }, { DEPLOY_COMMAND: "diff" }, withoutDiff],
+	]) {
+		const h = harness(options);
+		t.after(h.cleanup);
+		assert.equal(h.run("plan", input), 0, h.receipt().error);
+		assert.deepEqual(h.receipt().offlineChecks, expected);
+		assert.ok(
+			h.summary().includes(`| Offline checks | ${expected.join(", ")} |\n`),
+		);
+	}
+});
+
+test("#5443 AC-2: a cache group overflow, missing image bindings or a missing registry digest fails Plan before approval", (t) => {
+	const cache = harness();
+	t.after(cache.cleanup);
+	assert.equal(
+		cache.run("plan", {
+			DEPLOY_COMMAND: "deploy",
+			MANIFEST_DIAGNOSTIC: "Error: CACHE_GROUP_LIMIT_EXCEEDED: 106 > 102",
+		}),
+		1,
+	);
+	const failed = cache.receipt().steps.at(-1);
+	assert.equal(failed.name, "preflight-manifest");
+	assert.deepEqual(failed.errorCodes, ["CACHE_GROUP_LIMIT_EXCEEDED"]);
+	assert.deepEqual(cache.receipt().offlineChecks, [
+		"deployment-repository",
+		"executor",
+	]);
+	assertNoApprovalOutput(cache);
+
+	for (const input of [
+		tagDiff,
+		{ DEPLOY_COMMAND: "deploy", DEPLOY_VERSION: "v1.2.3" },
+	]) {
+		const h = harness({ imageBindings: false });
+		t.after(h.cleanup);
+		assert.equal(h.run("plan", input), 1);
+		assert.match(
+			h.receipt().error,
+			/^DEPLOY_IMAGE_BINDINGS_BASE_UNAVAILABLE: /u,
+		);
+		assert.deepEqual(h.calls(), []);
+		// The deployment repository was pinned and checked before the release inputs failed.
+		assert.deepEqual(h.receipt().offlineChecks, ["deployment-repository"]);
+		assertNoApprovalOutput(h);
+	}
+
+	for (const command of ["deploy", "diff"]) {
+		const h = harness({ missingImage: true });
+		t.after(h.cleanup);
+		assert.equal(h.run("plan", { DEPLOY_COMMAND: command }), 1);
+		const receipt = h.receipt();
+		assert.match(
+			receipt.error,
+			/^DEPLOY_IMAGE_REGISTRY_MISSING: 1 rendered digest/u,
+		);
+		assert.deepEqual(
+			receipt.offlineChecks,
+			offlinePlanChecks.slice(0, offlinePlanChecks.indexOf("registry")),
+		);
+		assert.match(h.summary(), /missing agent-runtime-codex@sha256:2{64}/u);
+		for (const text of [
+			JSON.stringify(receipt),
+			h.summary(),
+			h.stdout(),
+			h.stderr(),
+		])
+			assert.doesNotMatch(text, /registry\.internal\.invalid/u);
+		assertNoApprovalOutput(h);
+	}
+});
+
+test("#5443 a Plan whose App source dependencies fail after it kept the executor lists the executor check", (t) => {
+	const h = harness();
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("plan", {
+			DEPLOY_COMMAND: "deploy",
+			DEPLOY_VERSION: "v1.2.3",
+			PNPM_SOURCE_INSTALL_EXIT: "37",
+		}),
+		1,
+	);
+	const receipt = h.receipt();
+	assert.equal(receipt.error, "DEPLOY_COMMAND_FAILED: pnpm install exited 37");
+	assert.equal(receipt.executor.relation, "dispatch-transition");
+	assert.deepEqual(receipt.offlineChecks, [
+		"deployment-repository",
+		"executor",
+	]);
+	assertNoApprovalOutput(h);
+});
+
+test("#5443 AC-1: a protected render drift stops Apply's template preflight with its fixed code before any result or deploy write", (t) => {
+	const h = harness({ acceptance: true, preflightReady: false });
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("apply", {
+			...deployApply,
+			PREFLIGHT_DIAGNOSTIC:
+				"template-preflight: PREFLIGHT_PROTECTED_APP_DRIFT: codex preflight failed; see /private/x.log",
+		}),
+		1,
+	);
+	const receipt = h.receipt();
+	assert.equal(
+		receipt.error,
+		"DEPLOY_STEP_FAILED: template preflight failed; see the command output Secret",
+	);
+	const failed = receipt.steps.at(-1);
+	assert.equal(failed.name, "template preflight");
+	assert.deepEqual(failed.errorCodes, ["PREFLIGHT_PROTECTED_APP_DRIFT"]);
+	for (const text of [
+		h.stdout(),
+		h.stderr(),
+		JSON.stringify(receipt),
+		h.summary(),
+	])
+		assert.ok(!text.includes("/private/x.log"));
+	assert.doesNotMatch(
+		h.kubeCalls(),
+		/patch secret production-preflight-results/u,
+	);
+	assert.equal(h.calls().includes("deploy.sh prod deploy"), false);
+	assert.equal(receipt.offlineChecks, undefined);
+});
+
+test("#5443 AC-3: Apply refuses inputs that differ from its Plan before any deployment entry", (t) => {
+	for (const [extra, code] of [
+		[{ PLANNED_EXECUTOR_SHA: otherSha }, "DEPLOY_EXECUTOR_CHANGED"],
+		[{ PLANNED_DEPLOY_IDENTITY: "service-account" }, "DEPLOY_IDENTITY_CHANGED"],
+		[{ PLANNED_RELEASE: "0".repeat(64) }, "DEPLOY_RELEASE_MOVED"],
+		[{ DEPLOY_HELM_COMMIT: otherSha }, "DEPLOY_HELM_COMMIT_NOT_MAIN"],
+		[
+			{
+				LATEST_ENV_SHA: otherSha,
+				HELM_CHANGED_PATHS: "agent-infra/values-prod.yaml",
+			},
+			"DEPLOY_HELM_MAIN_MOVED",
+		],
+	]) {
+		const h = harness({ acceptance: true });
+		t.after(h.cleanup);
+		assert.equal(h.run("apply", { ...deployApply, ...extra }), 1, code);
+		assert.match(h.receipt().error, new RegExp(`^${code}: `, "u"));
+		assert.deepEqual(h.calls(), [], code);
+		assert.equal(existsSync(h.clusterBaseline), false, code);
+		assert.equal(h.receipt().offlineChecks, undefined, code);
+	}
+});
+
+test("#5443 AC-3: a matching Apply runs only its own deployment entries and lists no Plan checks", (t) => {
+	const h = harness({ acceptance: true });
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "deploy" }),
+		0,
+		h.receipt().error,
+	);
+	assert.deepEqual(h.receipt().offlineChecks, offlinePlanChecks);
+	const planned = h.calls().length;
+	assert.equal(h.run("apply", deployApply), 0, h.receipt().error);
+	assert.equal(h.receipt().offlineChecks, undefined);
+	assert.doesNotMatch(
+		h.summary().slice(h.summary().indexOf("## Production apply")),
+		/Offline checks/u,
+	);
+	// Only the formal diff, the approval rechecks, the write and verify; no Plan check reruns.
+	assert.deepEqual(
+		h
+			.calls()
+			.slice(planned)
+			.map((call) => call.split(" ")[2]),
+		["diff", "gate", "diff", "gate", "gate", "deploy", "verify"],
 	);
 });
