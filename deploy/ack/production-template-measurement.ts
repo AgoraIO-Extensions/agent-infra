@@ -4,8 +4,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { canonicalJsonValueV1 } from "../../packages/platform-core/src/workload-network-policy.ts";
 import { workloadResourceConfigurationHashV1 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
-import { previewArtifactReader } from "../release/preview-artifact.ts";
-import { completedMeasurementReuseMarginMs, createPreflightAttemptStore, measurementTupleKey, type MeasurementTuple, type PreflightAttempt, type PreflightToolSource } from "./preflight-attempts.ts";
+import { createPreflightAttemptStore, measurementTupleKey, type MeasurementTuple, type PreflightToolSource } from "./preflight-attempts.ts";
 import { privateBytes, privateJson } from "./private-input.ts";
 
 type Target = Pick<MeasurementTuple, "clusterUid" | "namespaceUid" | "installationId">;
@@ -28,34 +27,6 @@ type Protection = {
 };
 
 const hashInput = (value: unknown) => createHash("sha256").update(JSON.stringify(canonicalJsonValueV1(value))).digest("hex");
-
-export function preflightRuntimePodHash(pod: {
-	metadata: { labels?: Record<string, string>; annotations?: Record<string, string>; uid: string };
-	spec: object;
-	status: { phase?: string; containerStatuses: { name: string; containerID: string; imageID: string; restartCount: number; ready?: boolean; state?: unknown }[];
-		initContainerStatuses?: unknown[] };
-}) {
-	return hashInput({
-		uid: pod.metadata.uid, labels: pod.metadata.labels, annotations: pod.metadata.annotations, spec: pod.spec,
-		phase: pod.status.phase, init: pod.status.initContainerStatuses,
-		actual: pod.status.containerStatuses.map(({ name, containerID, imageID, restartCount, ready, state }) =>
-			({ name, containerID, imageID, restartCount, ready, state })),
-	});
-}
-
-export function protectedRuntimeAuthorization(input: {
-	podUid: string;
-	podName: string;
-	secretUid: string;
-	publicKey: string;
-	configuration: string;
-	dataDirectory: string;
-}) {
-	const { secretUid, podUid, podName, publicKey, configuration, dataDirectory } = input;
-	assert(secretUid && podUid && podName && publicKey && configuration &&
-		(dataDirectory === "/var/lib/agent-runtime" || dataDirectory === "/workspace/runtime"), "PREFLIGHT_POD_IDENTITY_DRIFT");
-	return createHash("sha256").update(JSON.stringify([podUid, podName, secretUid, publicKey, configuration, dataDirectory])).digest("hex");
-}
 
 export const templatePreflightExpectedReply = "READY";
 
@@ -90,33 +61,14 @@ export function protectedEvidenceFiles(templateId: string) {
 	} as const;
 }
 
-async function restoreMeasurement(job: Job, tuple: MeasurementTuple, proof: Protection, original: PreflightAttempt) {
-	const { origin, submission } = original;
-	assert(submission?.accepted && submission.evidence && submission.cleanup && !submission.failure &&
-		origin.authorizationRevision === proof.authorizationRevision, "PREFLIGHT_ORIGINAL_MEASUREMENT_UNCONFIRMED");
-	const reader = previewArtifactReader(process.env, process.env.GH_TOKEN, job.outputDirectory);
-	const { requireOriginalPlan } = await import("./production-template-readback.ts");
-	requireOriginalPlan(reader, tuple, original);
-	const candidate = JSON.parse(Buffer.from(submission.evidence.candidate, "base64").toString("utf8"));
-	assert(candidate.sourceCommit === job.sourceCommit && candidate.imageDigest === job.imageDigest &&
-		candidate.executionId === submission.actual.operationId && Number.isSafeInteger(candidate.validUntil),
-		"PREFLIGHT_ORIGINAL_MEASUREMENT_UNCONFIRMED");
-	// Receipts restored at or below the margin would expire before the private validation and adoption accept them.
-	if (candidate.validUntil <= Date.now() + completedMeasurementReuseMarginMs) return false;
-	const files = protectedEvidenceFiles(job.templateId);
-	for (const key of Object.keys(files) as (keyof typeof files)[])
-		await writeFile(join(job.outputDirectory, files[key]), Buffer.from(key === "ownership" ? submission.cleanup : submission.evidence[key], "base64"),
-			{ mode: 0o600, flag: "wx" });
-	return true;
-}
-
-export async function noteProtectedAdoption(tuple: MeasurementTuple, submissionRef: string) {
+/** Names this run's passed attempt for the adoption after the full diff (engineering Spec item 4). */
+export async function noteProtectedAdoption(tuple: MeasurementTuple, attemptId: string) {
 	const proofFile = process.env.AGENT_INFRA_PREFLIGHT_PROTECTION_FILE;
 	assert(proofFile, "PREFLIGHT_PROTECTED_PLAN_DRIFT");
 	const directory = join(dirname(proofFile), "preflight-adoptions");
 	await mkdir(directory, { mode: 0o700, recursive: true });
 	const file = join(directory, measurementTupleKey(tuple) + ".json");
-	const bytes = JSON.stringify({ tuple, submissionRef });
+	const bytes = JSON.stringify({ tuple, attemptId });
 	try {
 		await writeFile(file, bytes, { mode: 0o600, flag: "wx" });
 	} catch (error) {
@@ -152,16 +104,34 @@ export async function prepareProtectedMeasurement(job: Job, target: Target | und
 		principalRef: "production-direct-oidc", authorizationRevision: proof.authorizationRevision,
 		validationId, evidenceRef: `run-${proof.run}-attempt-${proof.attempt}:${podName}`, tool: proof.tool,
 	};
-	let reserved = await store.prepare(tuple, newOrigin);
-	if (reserved.status === "existing" && reserved.attempt.submission?.evidence) {
-		const original = reserved.attempt;
-		const submissionRef = original.submission!.ref;
-		if (await restoreMeasurement(job, tuple, proof, original)) {
-			await noteProtectedAdoption(tuple, submissionRef);
-			return { restored: true } as const;
+	const { attemptId } = await store.startAttempt(tuple, newOrigin);
+	return { store, tuple, attemptId, validationId };
+}
+
+const preflightValidationScope = "isolated-template-real-model";
+const preflightPodName = /^(?:ack-preflight-|sandbox-preflight-)[a-z0-9-]+$/u;
+
+/**
+ * Deletes the preflight Pods earlier runs left in the protected preflight namespace before this run creates its own
+ * (engineering Spec 「受保护生产预检的测量提交与恢复」 item 3). Only labeled preflight Pods in `agent-infra` are deleted,
+ * each with its UID as the precondition; a failed delete is counted and does not stop the measurement.
+ */
+export function reclaimStalePreflightPods(kubectl: (args: string[], input?: string) => string) {
+	const listed = JSON.parse(kubectl(["get", "pods", "-l", `agent-infra.validation-scope=${preflightValidationScope}`, "-o", "json"]));
+	assert(Array.isArray(listed?.items), "PREFLIGHT_POD_RECLAIM_UNAVAILABLE");
+	let deleted = 0;
+	let failed = 0;
+	for (const pod of listed.items) {
+		const { name, namespace, uid, labels, deletionTimestamp } = pod?.metadata ?? {};
+		if (namespace !== "agent-infra" || labels?.["agent-infra.validation-scope"] !== preflightValidationScope ||
+			typeof name !== "string" || !preflightPodName.test(name) || typeof uid !== "string" || !uid || deletionTimestamp) continue;
+		try {
+			kubectl(["delete", "--raw", `/api/v1/namespaces/agent-infra/pods/${name}`, "-f", "-"],
+				JSON.stringify({ apiVersion: "v1", kind: "DeleteOptions", preconditions: { uid } }));
+			deleted++;
+		} catch {
+			failed++;
 		}
-		reserved = await store.renewCompleted(tuple, newOrigin, submissionRef);
 	}
-	assert(reserved.status === "prepared", "PREFLIGHT_ORIGINAL_MEASUREMENT_UNCONFIRMED");
-	return { restored: false, store, tuple, reservationRef: reserved.attempt.reservationRef, validationId } as const;
+	return { deleted, failed };
 }
