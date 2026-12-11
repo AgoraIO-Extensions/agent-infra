@@ -166,6 +166,8 @@ function fixture(
 			assert.equal(skillHubEnabled, true);
 			assert.equal(postgresInitializationSecret, "fixture-postgres-init");
 			state(options.pending ? "preflight render" : "deployment render");
+			if (options.pending && failure === "preflight render")
+				throw Error("PREVIEW_RENDER_CACHE_LIMIT: 9 groups exceed the limit 8");
 			assert.deepEqual(browserSite, options.pending ? undefined : site);
 			if (browserSiteRevision !== undefined)
 				assert.equal(browserSiteRevision, 2);
@@ -237,11 +239,13 @@ function fixture(
 		async verifyRenderedPreviewRegistry(target) {
 			assert.deepEqual(target, slot);
 			state("registry admission");
+			if (failure === "registry admission") throw Error(failure);
 		},
 		async verifyPreviewPullImages(target, _release, config) {
 			assert.deepEqual(target, slot);
 			assert.equal(config.postgresImage, "fixture-postgres");
 			state("digest verification");
+			if (failure === "digest verification") throw Error(failure);
 		},
 		runPreviewNetworkPolicy({ slot: target }) {
 			assert.deepEqual(target, slot);
@@ -729,6 +733,28 @@ for (const slot of ["p2", "p5"]) {
 		]);
 	});
 }
+
+test("#5443 a preview offline check failure stops before the pull Secret, measurement and Helm", async (t) => {
+	for (const [failure, message] of [
+		["preflight render", /^PREVIEW_RENDER_CACHE_LIMIT: /u],
+		["registry admission", /^registry admission$/u],
+		["digest verification", /^digest verification$/u],
+	]) {
+		const f = fixture(t, "p2", failure);
+		const marker = f.marker();
+		await assert.rejects(f.run(), { message });
+		assert.equal(f.phase.at(-1), failure);
+		for (const write of [
+			"pull secret",
+			"model evidence",
+			"changing",
+			"helm-start",
+			"upgrade workload",
+		])
+			assert.equal(f.phase.includes(write), false, `${failure}: ${write}`);
+		assert.deepEqual(f.marker(), marker, failure);
+	}
+});
 
 test("a failed p5 atomic upgrade reconciles its state and produces no verify result", async (t) => {
 	const f = fixture(t, "p5", "fixture upgrade failure");
