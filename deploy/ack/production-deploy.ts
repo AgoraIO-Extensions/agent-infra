@@ -1936,7 +1936,15 @@ function preparation(context: Context) {
 					admitMeasurement();
 					// Current preflight also uses this flag when replacing same-key capacity evidence.
 					const env = { ...context.env, AGENT_INFRA_PREFLIGHT_FORCE_RETAINED: remeasureRetained ? "1" : "0" };
-					required({ ...context, env }, name, [command]);
+					try {
+						required({ ...context, env }, name, [command]);
+					} catch (error) {
+						// The registration CAS can reach the cap after the read before measuring (engineering Spec item 2).
+						if (context.receipt.steps.at(-1)?.errorCodes?.includes("PREFLIGHT_ATTEMPT_LIMIT_REACHED"))
+							throw new DeployError("DEPLOY_PREFLIGHT_ATTEMPT_LIMIT",
+								`a planned measurement reached ${measurementAttemptLimit} attempts in 24 hours when it was registered`);
+						throw error;
+					}
 				};
 				if (!current) measure("template preflight", "preflight");
 				if (remeasureRetained || !status().retained) measure("retained capacity preflight", "preflight-retained");
@@ -1965,7 +1973,14 @@ function preparation(context: Context) {
 				(context.receipt.preflight !== "measured" && current.metadata.resourceVersion !== version))
 				throw new DeployError("DEPLOY_PREFLIGHT_STORE_INVALID", "the original result Secret changed before adoption");
 			const currentEncoded = current.data?.["results.gz"];
-			const payload = pack(snapshot, unpack(currentEncoded), archived.length ? undefined : active, preflightResultByteLimit(current.data ?? {}));
+			let room: number;
+			try {
+				room = preflightResultByteLimit(current.data ?? {});
+			} catch (error) {
+				appendFileSync(context.log, `\nPreflight attempt ledger: ${error instanceof Error ? error.message : "unknown"}\n`);
+				throw new DeployError("DEPLOY_PREFLIGHT_STORE_INVALID", "the preflight attempt ledger could not be read");
+			}
+			const payload = pack(snapshot, unpack(currentEncoded), archived.length ? undefined : active, room);
 			if (payload !== currentEncoded) {
 				const patch = join(context.work,"preflight-results.patch");
 				writeFileSync(patch, JSON.stringify({metadata:{resourceVersion:current.metadata.resourceVersion},data:{"results.gz":payload}}),{mode:0o600});

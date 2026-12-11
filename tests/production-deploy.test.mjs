@@ -1216,6 +1216,10 @@ if [[ "$2" == preflight || "$2" == preflight-retained ]]; then
   test ! -L "$(dirname "$0")/.secrets/prod/config/api/key" || exit 7
   if [[ "$2" == preflight && -n "\${PREFLIGHT_DIAGNOSTIC:-}" ]]; then printf '%s\n' "$PREFLIGHT_DIAGNOSTIC" >&2; exit 2; fi
   ${measurementFails ? "exit 8" : ":"}
+  if [[ "$2" == preflight && "\${LIMIT_AT_REGISTRATION:-}" == 1 ]]; then
+    printf '%s\n' "template-preflight: PREFLIGHT_ATTEMPT_LIMIT_REACHED: codex preflight failed; see the private log" >&2
+    exit 2
+  fi
   ${revisionChangesDuringMeasurement ? `touch ${JSON.stringify(join(root, "revision-moved"))}` : ":"}
   if [[ "$2" == preflight && "\${EXECUTION_DURING_MEASUREMENT:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "new-execution"))}; fi
   if [[ "$2" == preflight ]]; then
@@ -3985,6 +3989,85 @@ test("three attempts in 24 hours stop Plan and Apply with a public code until th
 			),
 		),
 		false,
+	);
+});
+
+test("a registration that finds the attempt cap reports the same public code as the read before measuring", (t) => {
+	const h = harness({ acceptance: true, preflightReady: false });
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("apply", { ...deployApply, LIMIT_AT_REGISTRATION: "1" }),
+		1,
+	);
+	assert.match(h.receipt().error, /^DEPLOY_PREFLIGHT_ATTEMPT_LIMIT: /u);
+	assert.match(h.summary(), /DEPLOY_PREFLIGHT_ATTEMPT_LIMIT/u);
+	assert.deepEqual(
+		h.receipt().steps.find(({ name }) => name === "template preflight")
+			.errorCodes,
+		["PREFLIGHT_ATTEMPT_LIMIT_REACHED"],
+	);
+	assert.equal(h.calls().includes("deploy.sh prod deploy"), false);
+	assert.doesNotMatch(
+		h.kubeCalls(),
+		/patch secret production-preflight-results/u,
+	);
+});
+
+test("an Apply that reuses results rejects a ledger format this executor does not know", (t) => {
+	const h = harness({ acceptance: true });
+	t.after(h.cleanup);
+	seedLedger(h, otherRecord(productionPreflightCutoverBoundary), 3);
+	const before = h.resultSecret();
+	assert.equal(h.run("apply", deployApply), 1);
+	assert.match(h.receipt().error, /^DEPLOY_PREFLIGHT_STORE_INVALID: /u);
+	assert.notEqual(h.receipt().preflight, "measured");
+	assert.ok(!h.calls().includes("deploy.sh prod preflight"));
+	assert.equal(h.calls().includes("deploy.sh prod deploy"), false);
+	assert.deepEqual(h.resultSecret(), before);
+	assert.match(
+		readFileSync(
+			join(h.env().RUNNER_TEMP, "deploy-executor", "output.log"),
+			"utf8",
+		),
+		/Preflight attempt ledger: PREFLIGHT_ATTEMPT_STORE_INVALID/u,
+	);
+});
+
+test("a candidate that expires before the first archive write is not adopted", (t) => {
+	// The private adoption accepted it; the retained measurement and the full diff then outlasted its validity.
+	const validatedAt = Date.now() - 2 * 60 * 60 * 1000;
+	const measuredValidation = JSON.stringify({
+		schemaVersion: 2,
+		kind: "adopted-template-validation",
+		candidate: { validatedAt, validUntil: validatedAt + 60 * 60 * 1000 },
+		adoption: {
+			adoptedAt: validatedAt,
+			provenance: { candidateFileSha256: "4".repeat(64) },
+		},
+	});
+	const h = harness({
+		acceptance: true,
+		capacity: '{"storageSize":"2Gi"}',
+		measuredValidation,
+	});
+	t.after(h.cleanup);
+	assert.equal(h.run("apply", deployApply), 1);
+	assert.match(h.receipt().error, /^DEPLOY_PREFLIGHT_ADOPTION_UNCONFIRMED: /u);
+	assert.equal(h.receipt().preflight, "measured");
+	assert.equal(h.calls().includes("deploy.sh prod deploy"), false);
+	assert.equal(h.resultSecret().data["results.gz"], undefined);
+	for (const attempt of ledgerRecords(h)[
+		measurementTupleKey(fixtureMeasurementTuple)
+	].attempts) {
+		assert.equal(attempt.terminal.outcome, "passed");
+		assert.equal(attempt.adoptedArchiveSha256, undefined);
+	}
+	assert.match(
+		readFileSync(
+			join(h.env().RUNNER_TEMP, "deploy-executor", "output.log"),
+			"utf8",
+		),
+		/Preflight result adoption: PREFLIGHT_ATTEMPT_CANDIDATE_EXPIRED/u,
 	);
 });
 

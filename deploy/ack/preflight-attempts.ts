@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { gunzipSync, gzipSync } from "node:zlib";
-import { maxPreflightMeasurementBatch, pack, unpack, type ResultSnapshot } from "./preflight-results.ts";
+import { adoptionKeys, maxPreflightMeasurementBatch, pack, unpack, type ResultSnapshot } from "./preflight-results.ts";
 
 export const preflightResultSecret = "production-preflight-results";
 /** The recorded production preflight cutover (engineering Spec 「受保护生产预检的测量提交与恢复」 item 6, ADR-0067). */
@@ -18,6 +18,8 @@ const maxUncompressedBytes = 64 * 1024 * 1024;
 /** A tuple starts at most this many attempts within the window, whatever their outcome (engineering Spec item 2, ADR-0068). */
 export const measurementAttemptLimit = 3;
 export const measurementAttemptWindowMs = 24 * 60 * 60 * 1000;
+/** A candidate this run adopts keeps at least this much validity when its archive is written, as the private adoption requires. */
+const adoptionWriteMarginMs = 60_000;
 
 const sha256 = /^[a-f0-9]{64}$/u;
 const sha40 = /^[a-f0-9]{40}$/u;
@@ -230,7 +232,9 @@ function hasArchive(data: SecretData, snapshot: ResultSnapshot) {
 	return unpack(data["results.gz"]).some(original => isDeepStrictEqual(original, snapshot));
 }
 
+/** Room left for `results.gz`. Decoding the ledger first rejects a format this executor does not know (ADR-0065). */
 export function preflightResultByteLimit(data: SecretData) {
+	decode(data[attemptsDataField]);
 	return maxSecretBytes - Object.entries(data).reduce((total, [name, value]) =>
 		total + (name === "results.gz" ? 0 : Buffer.from(value, "base64").length), 0);
 }
@@ -266,6 +270,27 @@ function decode(value: string | undefined): Ledger {
 		}
 	}
 	return parsed.records as Ledger;
+}
+
+/**
+ * The adoption record built from this attempt's candidate, if the archive holds one, must still be valid at `at`
+ * (engineering Spec item 4, §10.4.1). Retained-capacity attempts have no adoption record in the archive.
+ */
+function requireFreshAdoption(snapshot: ResultSnapshot, candidateSha256: string, at: number) {
+	for (const key of adoptionKeys) {
+		const value = snapshot.files[key];
+		if (value === undefined) continue;
+		let record;
+		try {
+			record = JSON.parse(Buffer.from(value, "base64").toString("utf8"));
+		} catch {
+			continue;
+		}
+		if (record?.adoption?.provenance?.candidateFileSha256 !== candidateSha256) continue;
+		const { validatedAt, validUntil } = record.candidate ?? {};
+		assert(Number.isSafeInteger(validatedAt) && Number.isSafeInteger(validUntil) && validatedAt <= at &&
+			at + adoptionWriteMarginMs < validUntil, "PREFLIGHT_ATTEMPT_CANDIDATE_EXPIRED");
+	}
 }
 
 const hasCutoverBoundary = (records: Ledger) =>
@@ -424,7 +449,8 @@ export function createPreflightAttemptStore(kubectl: KubeCommand, { now = Date.n
 		},
 		/**
 		 * Adopts only attempts this run measured and passed, after its full diff (engineering Spec item 4). The archive must
-		 * hold the exact capacity receipt the attempt recorded; image digest and configuration are bound by the tuple key.
+		 * hold the exact capacity receipt the attempt recorded, and a candidate it adopts must still be valid at each write;
+		 * image digest and configuration are bound by the tuple key.
 		 */
 		async completeMeasurements(bindings: Adoption[], snapshot: ResultSnapshot, run: { run: string; attempt: string }, active?: ResultSnapshot) {
 			assert(bindings.length > 0 && bindings.length <= maxPreflightMeasurementBatch, "PREFLIGHT_ATTEMPT_ARCHIVE_UNCONFIRMED");
@@ -437,6 +463,7 @@ export function createPreflightAttemptStore(kubectl: KubeCommand, { now = Date.n
 			const archiveSha256 = archiveHash(snapshot);
 			await mutateRecords((records, data) => {
 				const next: Ledger = {};
+				const at = now();
 				for (const [key, attemptId] of entries) {
 					const record = records[key];
 					const attempts = record?.attempts ?? [];
@@ -451,6 +478,7 @@ export function createPreflightAttemptStore(kubectl: KubeCommand, { now = Date.n
 						"PREFLIGHT_ATTEMPT_ARCHIVE_UNCONFIRMED");
 					if (attempt.adoptedArchiveSha256 === archiveSha256) continue;
 					assert(attempt.adoptedArchiveSha256 === undefined, "PREFLIGHT_ATTEMPT_EVIDENCE_MOVED");
+					requireFreshAdoption(snapshot, terminal.candidateSha256, at);
 					next[key] = { ...record, attempts: attempts.map(candidate =>
 						candidate.attemptId === attemptId ? { ...candidate, adoptedArchiveSha256: archiveSha256 } : candidate) };
 				}

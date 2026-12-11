@@ -23,6 +23,7 @@ import {
 	measurementAttemptLimit,
 	measurementAttemptWindowMs,
 	measurementTupleKey,
+	preflightResultByteLimit,
 	preflightResultSecret,
 	productionPreflightCutoverBoundary,
 } from "../deploy/ack/preflight-attempts.ts";
@@ -720,6 +721,51 @@ test("adoption rejects another App source, capacity receipt, outcome, image dige
 	}
 });
 
+test("adoption rejects a candidate that expires before the archive write and keeps the Secret unchanged", async () => {
+	const hour = 60 * 60 * 1000;
+	// The retained measurement and the full diff can outlast the candidate; each write checks it again.
+	for (const [elapsed, adopted] of [
+		[hour - 60_000, false],
+		[hour - 61_000, true],
+	]) {
+		const time = clock();
+		const fixture = secret();
+		const store = createPreflightAttemptStore(fixture.request, {
+			now: time.now,
+		});
+		const measured = await passedMeasurement(store, tuple);
+		const snapshot = adoptionSnapshot([measured]);
+		const validatedAt = time.now();
+		snapshot.files["api/template-validation-codex.json"] = Buffer.from(
+			JSON.stringify({
+				schemaVersion: 2,
+				kind: "adopted-template-validation",
+				candidate: { validatedAt, validUntil: validatedAt + hour },
+				adoption: {
+					adoptedAt: validatedAt,
+					provenance: { candidateFileSha256: "6".repeat(64) },
+				},
+			}),
+		).toString("base64");
+		const bindings = [{ tuple, attemptId: measured.attemptId }];
+		const unchanged = fixture.data();
+		time.advance(elapsed);
+		if (adopted) {
+			await store.completeMeasurements(bindings, snapshot, measuringRun);
+			assert.deepEqual(fixture.archive(), [snapshot]);
+			continue;
+		}
+		await assert.rejects(
+			store.completeMeasurements(bindings, snapshot, measuringRun),
+			/PREFLIGHT_ATTEMPT_CANDIDATE_EXPIRED/u,
+		);
+		assert.deepEqual(fixture.data(), unchanged);
+		const [attempt] = await store.read(tuple);
+		assert.equal(attempt.terminal.outcome, "passed");
+		assert.equal(attempt.adoptedArchiveSha256, undefined);
+	}
+});
+
 test("protected archive admission reads the ledger once for supported batch sizes", async (t) => {
 	for (const count of [27, 64, 65, 102, 103, 128, 129]) {
 		await t.test(`${count} distinct bindings`, async () => {
@@ -1063,6 +1109,12 @@ test("the ledger rejects receiver probe state and unknown formats", async () => 
 			/PREFLIGHT_ATTEMPT_STORE_INVALID/u,
 			name,
 		);
+		// An Apply that reuses archived results sizes the archive with this check (ADR-0065).
+		assert.throws(
+			() => preflightResultByteLimit(fixture.data()),
+			/PREFLIGHT_ATTEMPT_STORE_INVALID/u,
+			name,
+		);
 	}
 });
 
@@ -1252,7 +1304,14 @@ for (const [failure, scenario] of [
 	],
 	["kubectl-stderr", "captures private stderr from a failed runner subprocess"],
 	["journal", "identifies model-facts readback failure after event replay"],
-	["render", "reports only the fixed code when the selected App render drifts"],
+	[
+		"render",
+		"reports only the fixed code when the selected App render drifts, before any attempt",
+	],
+	[
+		"prepare",
+		"records a failed attempt when preparation fails after the registration",
+	],
 	[
 		"attempt-limit",
 		"refuses a fourth attempt in 24 hours before any resource or model request",
@@ -1269,6 +1328,7 @@ for (const [failure, scenario] of [
 	test(`the protected production CLI ${scenario}`, {
 		skip:
 			failure !== "render" &&
+			failure !== "prepare" &&
 			failure !== "attempt-limit" &&
 			!fixedRecoveryApp &&
 			"requires the independently checked-out and built App source",
@@ -1289,9 +1349,12 @@ for (const [failure, scenario] of [
 			protocolVersion: 1,
 		};
 		const appDirectory = join(directory, "source");
-		const stopsAtRender = failure === "render" || failure === "attempt-limit";
+		const syntheticApp =
+			failure === "render" ||
+			failure === "prepare" ||
+			failure === "attempt-limit";
 		let sourceCommit;
-		if (stopsAtRender)
+		if (syntheticApp)
 			sourceCommit = createProtectedPreflightApp(
 				appDirectory,
 				toolDirectory,
@@ -1417,7 +1480,7 @@ for (const [failure, scenario] of [
 			AGENT_INFRA_SOURCE_WORKTREE: appDirectory,
 			AGENT_INFRA_RELAY_KEY_FILE: relayKeyFile,
 			AGENT_INFRA_PREFLIGHT_PROTECTION_FILE: protection,
-			PROTECTED_PREFLIGHT_APP_DRIFT: stopsAtRender ? "attestation" : "",
+			PROTECTED_PREFLIGHT_APP_DRIFT: failure === "render" ? "attestation" : "",
 			PROTECTED_PREFLIGHT_FIXTURE: JSON.stringify({
 				directory,
 				target,
@@ -1484,10 +1547,24 @@ for (const [failure, scenario] of [
 			return;
 		}
 		if (failure === "render") {
+			const before = readFileSync(state, "utf8");
 			await assertDiagnostic("PREFLIGHT_PROTECTED_APP_DRIFT");
+			// The render comparison runs before this run's attempt is registered (workflow Spec §10.3.4 Apply step 4).
+			assert.deepEqual(await store.read(measured), []);
+			assert.equal(readFileSync(state, "utf8"), before);
+			assert.equal(existsSync(join(directory, "requests.json")), false);
+			return;
+		}
+		if (failure === "prepare") {
+			// A leftover identity file stops the preparation after the registration and before any resource.
+			mkdirSync(outputDirectory, { mode: 0o700 });
+			writeFileSync(join(outputDirectory, "owned-resource-identities.json"), "{}\n", {
+				mode: 0o600,
+			});
+			await assertDiagnostic("ACK_TEMPLATE_PREFLIGHT_POD_PREPARE_ALREADY_EXISTS");
 			const [attempt] = await store.read(measured);
 			assert.equal(attempt.origin.run, origin.run);
-			assert.equal(attempt.terminal, undefined);
+			assert.deepEqual(attempt.terminal, { outcome: "failed" });
 			unchangedResources();
 			assert.equal(existsSync(join(directory, "requests.json")), false);
 			return;

@@ -24,7 +24,7 @@ import { standardTemplateDefinitionsV1, templateValidationContextV1Schema } from
 import {addPiCompanion} from "../../apps/platform-worker/src/pi-pod.ts";
 import { containerBoundaryAttestationV1, sessionScopeAttestationV1 } from "../../apps/platform-worker/src/container-boundary-attestation.ts";
 import { effectiveTemplatePreflightRuntimeInputs, prepareProtectedMeasurement, projectProductionMeasurement } from "./production-template-measurement.ts";
-import { createProductionPreflightSigningKey, protectedTemplateLifecycle, runProtectedDeployedTemplate, runProtectedTemplateRuntime } from "./template-preflight-production.ts";
+import { createProductionPreflightSigningKey, persistProtectedTemplateFailure, protectedTemplateLifecycle, runProtectedDeployedTemplate, runProtectedTemplateRuntime } from "./template-preflight-production.ts";
 import { capacityLayoutSha256, projectTemplateCapacity, readCapacityResources, requireProtectedCapacity } from "./template-preflight-capacity.ts";
 import { nativeFailureCategory, productionTemplatePreflightFailureCodes, qualificationFailure, readQualificationFailure, formatQualificationFailure } from "./template-preflight-failure-codes.mjs";
 
@@ -1101,25 +1101,32 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			setProductionStage?.("measurement-reservation");
 		});
 	setProductionStage?.("pod-prepare");
-	const sessionCompute = singleAgent ? readSingleAgentSessionCompute(job.kubeconfig, job.namespace) : undefined;
-	if (singleAgent) {
-		if (sessionCompute) assertAcsTemplatePreflightJob(job, sessionCompute);
-		else assert(!job.sessionRuntimePlacement, "PREFLIGHT_ACS_JOB_INVALID");
-	}
-	const { privateKey, publicKey, serviceToken, modelCredential, modelEndpoint, expectedNodePrefix, expectedReply, modelConfig, rendered } =
-		await preparePod();
+	const identityFile = join(job.outputDirectory, "owned-resource-identities.json");
+	// After the registration, a failure before the receiver lifecycle below takes over still ends this run's attempt
+	// as failed (engineering Spec 「受保护生产预检的测量提交与恢复」 item 3).
+	const { sessionCompute, prepared, trackOwnedResources, privateDirectory } = await (async () => {
+		const sessionCompute = singleAgent ? readSingleAgentSessionCompute(job.kubeconfig, job.namespace) : undefined;
+		if (singleAgent) {
+			if (sessionCompute) assertAcsTemplatePreflightJob(job, sessionCompute);
+			else assert(!job.sessionRuntimePlacement, "PREFLIGHT_ACS_JOB_INVALID");
+		}
+		const prepared = await preparePod();
+		const trackOwnedResources = prepared.rendered.pvc !== undefined || singleAgent || protectedMeasurement !== undefined;
+		if (trackOwnedResources) await writeFile(identityFile, "{}\n", { mode: 0o600, flag: "wx" });
+		return { sessionCompute, prepared, trackOwnedResources, privateDirectory: await mkdtemp(join(tmpdir(), "ack-template-private-")) };
+	})().catch(async (error) => {
+		if (protectedMeasurement) await persistProtectedTemplateFailure(protectedMeasurement, job).catch(() => {});
+		throw error;
+	});
+	const { privateKey, publicKey, serviceToken, modelCredential, modelEndpoint, expectedNodePrefix, expectedReply, modelConfig, rendered } = prepared;
 	const { pod, binding, pvc, serviceAccount, networkPolicy, attestation } = rendered;
 	let portForward;
-	const identityFile = join(job.outputDirectory, "owned-resource-identities.json");
 	const lifecycle = protectedMeasurement && protectedTemplateLifecycle(protectedMeasurement, { ...job, name, identityFile, publicKey });
 	const persistIdentities = async () => {
 		const pending = `${identityFile}.${owner}.pending`;
 		await writeFile(pending, JSON.stringify({ schemaVersion: 1, kind: "ack-template-owned-resources", templateId: job.templateId, sourceCommit: job.sourceCommit, imageDigest: job.imageDigest, namespace: job.namespace, owner, resources: [...identities.values()] }) + "\n", { mode: 0o600, flag: "wx" });
 		await rename(pending, identityFile);
 	};
-	const trackOwnedResources = pvc !== undefined || singleAgent || protectedMeasurement !== undefined;
-	if (trackOwnedResources) await writeFile(identityFile, "{}\n", { mode: 0o600, flag: "wx" });
-	const privateDirectory = await mkdtemp(join(tmpdir(), "ack-template-private-"));
 	try {
 		setProductionStage?.("pod-startup");
 		setQualificationStage?.("pod-startup");
