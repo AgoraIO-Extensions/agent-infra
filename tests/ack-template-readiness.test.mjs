@@ -973,6 +973,13 @@ let protectedReads = 0;
 Date.now = () => originalNow() + elapsedDuringSubmit;
 // The protected driver simulates time spent storing the acceptance after the response arrived.
 globalThis.__advanceFixtureClock = ms => { elapsedDuringSubmit += ms; };
+// Record the runner's 120 s success-window timers so a fixture can fire one while the acceptance is stored.
+const scheduleTimer = globalThis.setTimeout;
+globalThis.__successWindowTimers = [];
+globalThis.setTimeout = (callback, ms, ...args) => {
+  if (ms === 120000) globalThis.__successWindowTimers.push(callback);
+  return scheduleTimer(callback, ms, ...args);
+};
 childProcess.execFileSync = (command, args, options) => {
   if (command !== 'kubectl') throw new Error('UNEXPECTED_COMMAND');
   if (args[4] === 'get') return JSON.stringify(pod);
@@ -1060,7 +1067,8 @@ globalThis.fetch = async (url, options) => {
     const protectedOutcome = process.env.ACK_SDK_FIXTURE_OUTCOME;
     if (protectedOutcome.startsWith('protected-')) {
       const acceptedUnknown = ['protected-accepted-unknown', 'protected-accepted-unknown-late', 'protected-accepted-failed-slow-store'].includes(protectedOutcome);
-      const status = { 'protected-accepted-failed-slow-store': 'failed', 'protected-late-unknown': 'unknown', 'protected-journal-unknown': 'unknown', 'protected-accepted-unknown': 'unknown',
+      const status = { 'protected-accepted-failed-slow-store': 'failed', 'protected-accepted-completed-late-replay': 'completed',
+        'protected-timer-during-store': 'completed', 'protected-late-unknown': 'unknown', 'protected-journal-unknown': 'unknown', 'protected-accepted-unknown': 'unknown',
         'protected-accepted-unknown-late': 'unknown', 'protected-crossing-unknown': 'unknown',
         'protected-late-rejected': 'failed', 'protected-late-completed': 'completed', 'protected-unconfirmed': 'running' }[protectedOutcome];
       // The accepted-unknown journal has an unknown model operation without any failure code.
@@ -1070,7 +1078,10 @@ globalThis.fetch = async (url, options) => {
         : status === 'unknown' ? [{ ...fact, phase: 'unknown', failureCode: 'dependency_unavailable' }] : [fact];
       fs.writeFileSync(path.join(root, ref, 'state.json'), JSON.stringify({ binding, nativeId: 'paseo:' + ref, messages: ['PRIVATE-JOURNAL-SENTINEL'],
         turns: [{ executionId: r.executionId, turnId: r.turnId, status, configVersion: job.runtimeConfigVersion, operationFacts: facts }] }));
-      const accepted = protectedOutcome === 'protected-accepted-failed-slow-store' ? 'failed' : acceptedUnknown ? 'unknown' : 'running';
+      const accepted = protectedOutcome === 'protected-accepted-failed-slow-store' ? 'failed'
+        : protectedOutcome === 'protected-accepted-completed-late-replay' ? 'completed' : acceptedUnknown ? 'unknown' : 'running';
+      // The submit response reports completion at about 110 s; its replay arrives after the window.
+      if (protectedOutcome === 'protected-accepted-completed-late-replay') elapsedDuringSubmit += 109000;
       // A plain failure that arrives about a second before the window closes (the grant clock wait takes up to a second).
       if (protectedOutcome === 'protected-accepted-failed-slow-store') elapsedDuringSubmit += 118000;
       // The late submit response arrives after the success window.
@@ -1429,6 +1440,8 @@ try {
       receivedAt = Date.now();
       // The acceptance CAS write takes four seconds and ends after the window.
       if (process.env.ACK_SDK_FIXTURE_OUTCOME === 'protected-accepted-failed-slow-store') globalThis.__advanceFixtureClock(4000);
+      // A success-window timer firing while the acceptance is stored must not end the terminal wait.
+      if (process.env.ACK_SDK_FIXTURE_OUTCOME === 'protected-timer-during-store') for (const fire of globalThis.__successWindowTimers) fire();
       return body;
     },
     submitReceivedAt: () => receivedAt,
@@ -1479,6 +1492,17 @@ try {
 					modelUnknown: true,
 					overWindow: false,
 					stage: "accepted-failed",
+				},
+			],
+			// A turn whose submit response completed inside the window passes even when its replay arrives later.
+			["protected-accepted-completed-late-replay", "passed", undefined],
+			[
+				"protected-timer-during-store",
+				"TEMPLATE_REAL_MODEL_TURN_OVER_WINDOW",
+				{
+					submitStatus: "completed",
+					modelFailureCode: undefined,
+					modelUnknown: false,
 				},
 			],
 			// A plain failure received inside the window stays a rejection even when storing it ends after the window.
@@ -1560,8 +1584,23 @@ try {
 					},
 				},
 			);
-			assert.equal(result.status, 1, result.stdout + result.stderr);
 			const reported = JSON.parse(result.stdout.trim().split("\n").at(-1));
+			if (code === "passed") {
+				assert.equal(result.status, 0, result.stdout + result.stderr);
+				assert.equal(reported.passed, true);
+				const receipt = JSON.parse(
+					await readFile(
+						join(output, "template-model-preflight.receipt.json"),
+						"utf8",
+					),
+				);
+				assert.equal(receipt.replyMatched, true);
+				await assert.rejects(stat(join(output, "terminal-failure.json")), {
+					code: "ENOENT",
+				});
+				continue;
+			}
+			assert.equal(result.status, 1, result.stdout + result.stderr);
 			assert.equal(reported.code, code, result.stdout + result.stderr);
 			assert.ok(
 				reported.stages.includes(terminal?.stage ?? "terminal-wait"),

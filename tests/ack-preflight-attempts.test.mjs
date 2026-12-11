@@ -1177,7 +1177,13 @@ test("a confirmed failed model attempt retains the original acceptance across wo
 	);
 });
 
-async function failAcceptedAttempt(store, attempt, reported, suffix = "1") {
+async function failAcceptedAttempt(
+	store,
+	attempt,
+	reported,
+	suffix = "1",
+	outcome = "failed",
+) {
 	const actual = {
 		podUid: `pod-${suffix}`,
 		validationSessionId: `session-${suffix}`,
@@ -1201,8 +1207,84 @@ async function failAcceptedAttempt(store, attempt, reported, suffix = "1") {
 			...reported,
 		}),
 	).toString("base64");
-	await store.recordFailureEvidence(tuple, submission.ref, failure);
+	await store.recordFailureEvidence(tuple, submission.ref, failure, outcome);
 }
+
+test("a cancelled turn follows the same model dependency rule in the ledger and the Plan", async () => {
+	for (const [reported, status, batch] of [
+		[
+			{
+				submitStatus: "cancelled",
+				modelFailureCode: "dependency_unavailable",
+				overWindow: false,
+			},
+			"prepared",
+			"ready",
+		],
+		[
+			{ submitStatus: "cancelled", overWindow: false },
+			"existing",
+			"original-failed",
+		],
+	]) {
+		const { request } = secret();
+		const store = createPreflightAttemptStore(request);
+		await store.recordLegacyResolution(tuple, {
+			...cutover,
+			outcome: "no-prior-attempt",
+		});
+		const { attempt } = await store.prepare(tuple, origin);
+		await failAcceptedAttempt(store, attempt, reported, "1", "cancelled");
+		assert.equal(
+			(await store.read(tuple)).attempt.submission.terminal.outcome,
+			"cancelled",
+		);
+		assert.equal(
+			await reconcileProductionPreflightBatch({
+				phase: "plan",
+				tuples: [tuple],
+				appDirectory: "unused",
+				store,
+				read: () => assert.fail("a recorded terminal needs no original read"),
+				checkCutover: () =>
+					assert.fail("the tuple has a verified legacy resolution"),
+			}),
+			batch,
+		);
+		const changed = await store.prepare(tuple, {
+			...origin,
+			run: "124",
+			validationId: "changed-principal",
+			principalRef: "other-principal",
+		});
+		assert.equal(changed.status, "existing");
+		const next = await store.prepare(tuple, {
+			...origin,
+			run: "124",
+			validationId: "validation-2",
+		});
+		assert.equal(next.status, status);
+		if (status === "prepared") {
+			await failAcceptedAttempt(
+				store,
+				next.attempt,
+				reported,
+				"2",
+				"cancelled",
+			);
+			assert.equal(
+				(
+					await store.prepare(tuple, {
+						...origin,
+						run: "125",
+						validationId: "validation-3",
+					})
+				).status,
+				"existing",
+			);
+		}
+	}
+});
 
 test("one model dependency failure reserves a single linked retry in the same tuple", async () => {
 	const { request } = secret();

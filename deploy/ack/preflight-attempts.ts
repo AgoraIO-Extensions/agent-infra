@@ -370,10 +370,11 @@ export function modelDependencyCause(reported: {
 		(reported.runtimeErrorCode === undefined || reported.runtimeErrorCode === "RUNTIME_DEPENDENCY_UNAVAILABLE")) return "over-window" as const;
 }
 
-/** An accepted attempt whose persisted terminal failure has a model dependency cause (ADR-0066). */
+/** An accepted attempt whose persisted failed or cancelled terminal has a model dependency cause (ADR-0066). */
 export function modelDependencyFailure(attempt: Attempt | undefined) {
 	const submission = attempt?.submission;
-	if (!submission?.accepted || submission.evidence || submission.terminal?.outcome !== "failed" || !submission.failure) return false;
+	const outcome = submission?.terminal?.outcome;
+	if (!submission?.accepted || submission.evidence || (outcome !== "failed" && outcome !== "cancelled") || !submission.failure) return false;
 	let reported: Record<string, unknown> | null;
 	try {
 		reported = JSON.parse(Buffer.from(submission.failure, "base64").toString("utf8"));

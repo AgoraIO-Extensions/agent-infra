@@ -236,7 +236,12 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 	});
 	const controller = new AbortController();
 	const successDeadline = Date.now() + templateTurnSuccessWindowMs;
-	let timeout = setTimeout(() => controller.abort(), templateTurnSuccessWindowMs);
+	const terminalDeadline = successDeadline + templateTurnTerminalWaitMs;
+	// A protected sender may hold an accepted turn until the terminal deadline, so no earlier timer may abort its
+	// renewals and reads, even while the acceptance is being stored. A read still hanging then ends with the fixed reason.
+	const timeout = protection
+		? setTimeout(() => controller.abort(new Error("TEMPLATE_REAL_MODEL_TERMINAL_UNCONFIRMED")), terminalDeadline - Date.now())
+		: setTimeout(() => controller.abort(), templateTurnSuccessWindowMs);
  async function post(path: string, body: unknown, signal?: AbortSignal) {
 		if (await privateFile(jobPath) !== jobBytes) fail();
 		const response = await fetch(new URL(path, origin), {
@@ -291,14 +296,6 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 			await writeFile(checkpointPath, JSON.stringify({ ...original, accepted }) + "\n", { mode: 0o600, flag: "wx" });
 		}
 		if (accepted.operationId !== id || accepted.result.outcome !== "accepted") fail();
-		// Only this sender can read the accepted turn. Keep its authority until the Runtime reports a terminal status.
-		const terminalDeadline = successDeadline + templateTurnTerminalWaitMs;
-		if (protection) {
-			clearTimeout(timeout);
-			// A read still hanging at the deadline ends with the same fixed reason as the loop check.
-			timeout = setTimeout(() => controller.abort(new Error("TEMPLATE_REAL_MODEL_TERMINAL_UNCONFIRMED")),
-				Math.max(0, terminalDeadline - Date.now()));
-		}
 		let overWindow = false;
 		// The window is judged by the time this sender first received the terminal response, not by later evidence writes.
 		const observeTerminal = (receivedAt: number) => { overWindow ||= receivedAt >= successDeadline; };
@@ -405,7 +402,8 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 		if (!["running", "completed"].includes(accepted.result.status)) fail();
 		let cursor: string | null = null;
 		let completed = false;
-		let completedAt = 0;
+		// A submit response that already reports completion is the first observation of the completed turn.
+		let completedAt = accepted.result.status === "completed" ? acceptedAt : 0;
         let reply = "";
 		const modelFacts: any[] = [];
 		const renew = createTemplateExecutionRenewal({
@@ -418,7 +416,7 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 		});
 		setStage("actual-runtime-events");
 		while (!completed) {
-			if (protection && !overWindow && Date.now() >= successDeadline) {
+			if (protection && !overWindow && !completedAt && Date.now() >= successDeadline) {
 				// The measurement can no longer pass. Keep reading only to record the Runtime's own terminal status.
 				overWindow = true;
 				setStage("terminal-wait");
@@ -460,12 +458,12 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 						await rejectTerminal(event.payload.status, receivedAt);
 					}
 					completed = true;
-					completedAt = receivedAt;
+					completedAt ||= receivedAt;
 				}
 			}
 			if (!completed) await new Promise(resolve => setTimeout(resolve, 200));
 		}
-		if (protection && (overWindow || completedAt >= successDeadline)) await rejectTerminal("completed", completedAt);
+		if (protection && completedAt >= successDeadline) await rejectTerminal("completed", completedAt);
 		// SDK runtimes durably store model facts in their protected Driver journal; their V1
         // event stream carries reply/status, not Codex V2 operation frames.
         console.log(JSON.stringify({stage:"reply-check",replyLength:reply.trim().length,replyHash:hash(reply.trim())}));
