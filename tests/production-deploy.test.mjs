@@ -10753,8 +10753,8 @@ test("#5045 retained templates: an invalid deployed template release stops with 
 
 // #5443: workflow Spec §10.3.4 Plan checks, listed in completion order.
 const offlinePlanChecks = [
-	"executor",
 	"deployment-repository",
+	"executor",
 	"render",
 	"image-bindings",
 	"cache-groups",
@@ -10800,8 +10800,8 @@ test("#5443 AC-2: a cache group overflow, missing image bindings or a missing re
 	assert.equal(failed.name, "preflight-manifest");
 	assert.deepEqual(failed.errorCodes, ["CACHE_GROUP_LIMIT_EXCEEDED"]);
 	assert.deepEqual(cache.receipt().offlineChecks, [
-		"executor",
 		"deployment-repository",
+		"executor",
 	]);
 	assertNoApprovalOutput(cache);
 
@@ -10817,7 +10817,8 @@ test("#5443 AC-2: a cache group overflow, missing image bindings or a missing re
 			/^DEPLOY_IMAGE_BINDINGS_BASE_UNAVAILABLE: /u,
 		);
 		assert.deepEqual(h.calls(), []);
-		assert.equal(h.receipt().offlineChecks, undefined);
+		// The deployment repository was pinned and checked before the release inputs failed.
+		assert.deepEqual(h.receipt().offlineChecks, ["deployment-repository"]);
 		assertNoApprovalOutput(h);
 	}
 

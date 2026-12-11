@@ -32,7 +32,8 @@ gh workflow run deploy-production.yml --ref main -f command=rollback -f revision
 哪些情况需要批准、批准后的复检和并发规则见 Spec §10.3；需要批准时，Apply 等待 `production-approval` Environment 的审批。GitHub 只保留一个排队中的
 运行，更新的运行会替换它。
 `deploy` 与 `diff` 的 Plan 回执用 `offlineChecks` 列出已完成的离线检查，Summary 显示为 `Offline checks` 一行；
-受保护装配渲染不一致时，Apply 的 `template preflight` 步骤在登记任何测量之前以 `PREFLIGHT_PROTECTED_APP_DRIFT` 停止。
+受保护装配渲染不一致时，Apply 的补测步骤在为该项登记测量意图之前以 `PREFLIGHT_PROTECTED_APP_DRIFT` 停止；
+同次 Apply 先完成的其他测量留在账本，重跑时复用。
 Plan 与 Apply 的分工见[工作流 Spec §10.3.4](../../docs/architecture/SPEC-ai-native-development-workflow.md#1034-plan-与-apply-的分工)。
 
 `deploy` 首次使用集群内的预检结果库时，先将当前 Helm revision 中四个模板的验证记录和 Worker 容量配置与部署输入逐项核对。

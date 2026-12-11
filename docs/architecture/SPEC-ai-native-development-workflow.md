@@ -801,11 +801,11 @@ Plan 绑定的执行器提交、App 源提交、发布回执、部署仓库提�
 9. 测量齐备时生成正式完整 diff；需要补测时不生成正式完整 diff，只报告预检状态、需要补测的项与镜像核对结果；
 10. 按「审批模式」判断是否需要批准。
 
-Plan 回执的 `offlineChecks` 按完成顺序列出本次 Plan 完成的检查：`executor`（第 1 项）、`deployment-repository`
-（第 2 项）、`render`、`image-bindings`、`cache-groups`（第 3、5、6 项，由同一次预检渲染完成）、`preflight-results`
-（第 8 项）、`registry`（第 7 项）、`diff`（第 9 项，仅在测量齐备时）与 `approval`（第 10 项）。某项失败时只列已完成的
-项，失败步骤的错误码按 [§10.3](#103-生产部署执行器)「回执」列出；内部 Registry 缺少渲染引用的 digest 时以
-`DEPLOY_IMAGE_REGISTRY_MISSING` 结束。
+Plan 回执的 `offlineChecks` 按完成顺序列出本次 Plan 完成的检查：`deployment-repository`（第 2 项）、`executor`
+（第 1 项，解析版本、发布回执与 revision 之后才确定本次运行的执行器）、`render`、`image-bindings`、`cache-groups`
+（第 3、5、6 项，由同一次预检渲染完成）、`preflight-results`（第 8 项）、`registry`（第 7 项）、`diff`（第 9 项，仅在
+测量齐备时）与 `approval`（第 10 项）。每项在完成时记入，某项失败时回执保留已完成的项，失败步骤的错误码按
+[§10.3](#103-生产部署执行器)「回执」列出；内部 Registry 缺少渲染引用的 digest 时以 `DEPLOY_IMAGE_REGISTRY_MISSING` 结束。
 
 依赖集群现场状态或正式发布清单的门禁不是上述离线检查，不前移。Plan 照常执行其中能执行的部分，但它的结论不能代替
 Apply 写入前的检查：「审批模式」的批准后只读复检，「Session 算力恢复存量」在首次相关写入前按原 Plan 重查，
@@ -821,7 +821,8 @@ Apply 不重做执行器在 Plan 完成的第 3、5–7 项，按顺序执行：
 3. 按「密钥基准」同步并回读集群副本；
 4. 备齐结果：取 Plan 核对通过的已有结果；Plan 标出需要补测时，按「部署输入」引用的测量合同真实补测，并重新核对
    测量门禁。受保护预检工具在为一项测量登记意图或续测之前渲染预检 Pod 并与受保护装配比对（上文第 4 项），不一致时
-   以 `PREFLIGHT_PROTECTED_APP_DRIFT` 停止，不登记意图、不提交模型请求；恢复已完成的原测量不需要这次渲染。补测
+   以 `PREFLIGHT_PROTECTED_APP_DRIFT` 停止，不为该项登记意图、不提交模型请求；恢复已完成的原测量不需要这次渲染。
+   比对逐项进行，同次 Apply 中先完成的其他测量留在账本，重跑时按该合同处理。补测
    意图与审计按该合同处理，本步尚不把结果采用到预检结果库 `production-preflight-results`；
 5. 用同一输入和测量结果生成正式发布清单，执行正式完整 diff 与上段针对正式清单的门禁和依赖检查。全部通过后，才把
    第 4 步的已有结果与补测结果持久采用到预检结果库，再写入 Helm，执行 `verify` 并回读已部署的 Helm revision。

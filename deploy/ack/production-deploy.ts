@@ -1511,6 +1511,8 @@ function connect(context: Context): void {
 	else if (context.phase === "plan") requireDeploymentInputs(context, pinned);
 	context.receipt.helmCommit = pinned;
 	if (!agentVolumeCommand(context.inputs.command)) context.receipt.deploymentRepositoryLayout = deploymentRepositoryLayout(context.helm);
+	// Spec §10.3.4 item 2 is complete; a later input failure keeps it in the Plan receipt.
+	offlineCheck(context, "deployment-repository");
 	if (!existsSync(join(context.helm,"agent-infra","scripts","deployment-release.mjs")))
 		throw new DeployError("DEPLOY_ENVIRONMENT_CONTRACT_REQUIRED", "private main must support runtime release inputs and the generic chart before dispatch");
 	// History follows the pinned private commit even when verify restores an older deployment's inputs.
@@ -3449,8 +3451,8 @@ async function plan(context: Context): Promise<void> {
 		await recoverPublication(context);
 		return;
 	}
-	// connect() selected the executor and release and pinned the deployment repository (Spec §10.3.4 items 1–2).
-	offlineCheck(context, "executor", "deployment-repository");
+	// connect() resolved the release and this process kept the executor (Spec §10.3.4 item 1).
+	offlineCheck(context, "executor");
 	if (command === "status") {
 		required(context, "status", ["status"]);
 		const dedicated = context.lane?.helmHistoryNamespace === dedicatedHistoryNamespace;
