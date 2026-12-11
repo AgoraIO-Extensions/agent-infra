@@ -1,6 +1,114 @@
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import test from "node:test";
+import { handle } from "../scripts/dev-agents/hook.mjs";
 import { HOUR, harness, OTHER, OWNER } from "./dev-agents-patrol-harness.mjs";
+
+// #5498: a deploy chain that needs the registrar wakes it, once per state; a
+// write only queued or running long is waited for, so it wakes nobody.
+test("a failed, cancelled or unmirrored deploy chain wakes its stopped registrar once per state, a long-running write does not", async () => {
+	const deploy = (extra) => ({
+		target: "p2",
+		status: "chain-failed",
+		active: [],
+		lastWrite: { run: 1, conclusion: "failure" },
+		findings: [],
+		...extra,
+	});
+	const failed = (run, attempt = 1) =>
+		deploy({
+			lastWrite: { run, conclusion: "failure" },
+			failure: { run, attempt },
+			findings: [
+				{ kind: "chain-failed", detail: `最近一次写入 ${run} 失败。` },
+			],
+		});
+	const world = {
+		sessions: { [OWNER]: { mtimeMs: Date.now() - HOUR } },
+		deploy: { p2: failed(90) },
+	};
+	const run = harness(world);
+	// The wake-up starts the thread's turn, whose hook clears its marker.
+	const turn = async (now) => {
+		const index = run.codex.queued.findIndex((item) => item.session === OWNER);
+		const [wake] = run.codex.queued.splice(index, 1);
+		await handle(
+			{
+				session_id: OWNER,
+				cwd: process.cwd(),
+				hook_event_name: "UserPromptSubmit",
+				prompt: wake.message,
+			},
+			{ dir: run.dir, rules: () => "", now, queued: run.codex.inQueue },
+		);
+		assert.equal(
+			existsSync(join(run.dir, "notice-wakes", `${OWNER}.json`)),
+			false,
+		);
+		run.read(OWNER);
+	};
+	try {
+		const start = Date.now();
+		const at = (minutes) => new Date(start + minutes * 60_000);
+		run.state("own", "5143", "--session", OWNER);
+		run.stateAs(
+			OWNER,
+			...["blocker", "open", "deploy-p2", "--agent", "releaser"],
+			...["--issue", "5143"],
+		);
+		const first = await run.round(at(0));
+		assert.deepEqual(first.wakes, [{ session: OWNER }]);
+		assert.equal(run.wakes(OWNER).length, 1);
+		await turn(at(1));
+		// The same failure is not woken again.
+		const same = await run.round(at(15));
+		assert.deepEqual(same.wakes, []);
+		assert.equal(run.wakes(OWNER).length, 0);
+		// The run attempted again is a new failure: woken again.
+		world.deploy.p2 = failed(90, 2);
+		const again = await run.round(at(30));
+		assert.deepEqual(again.wakes, [{ session: OWNER }]);
+		await turn(at(31));
+		// Only running long: written, not woken.
+		world.deploy.p2 = deploy({
+			status: "running",
+			active: [{ run: 91, command: "deploy", state: "running", minutes: 120 }],
+			lastWrite: { run: 90, conclusion: "failure" },
+			findings: [],
+		});
+		const running = await run.round(at(45));
+		assert.deepEqual(running.wakes, []);
+		assert.ok(
+			run
+				.notices(OWNER)
+				.some(
+					(item) =>
+						item.key === "blocker-deploy-p2" && item.state === "running:91",
+				),
+		);
+		run.read(OWNER);
+		// Cancelled with nothing queued wakes; so does an unmirrored release.
+		world.deploy.p2 = deploy({
+			status: "idle",
+			lastWrite: { run: 91, conclusion: "cancelled" },
+			findings: [{ kind: "cancelled", detail: "最近一次写入 91 被取消。" }],
+		});
+		const cancelled = await run.round(at(60));
+		assert.deepEqual(cancelled.wakes, [{ session: OWNER }]);
+		await turn(at(61));
+		world.deploy.p2 = deploy({
+			status: "idle",
+			lastWrite: { run: 92, conclusion: "success" },
+			images: { tag: "v0.1.30", run: 93, mirror: "failed" },
+			findings: [{ kind: "mirror", detail: "镜像同步状态为 failed。" }],
+		});
+		const mirror = await run.round(at(75));
+		assert.deepEqual(mirror.wakes, [{ session: OWNER }]);
+	} finally {
+		run.close();
+	}
+});
 
 test("a failing deploy chain is told to the session that registered it, and every waiter is woken when it recovers", async () => {
 	const recent = Date.now() - HOUR;
