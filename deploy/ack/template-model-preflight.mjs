@@ -23,9 +23,9 @@ import { standardTemplateDefinitionsV1, templateValidationContextV1Schema } from
 
 import {addPiCompanion} from "../../apps/platform-worker/src/pi-pod.ts";
 import { containerBoundaryAttestationV1, sessionScopeAttestationV1 } from "../../apps/platform-worker/src/container-boundary-attestation.ts";
-import { effectiveTemplatePreflightRuntimeInputs, prepareProtectedMeasurement, projectProductionMeasurement, protectedRuntimeAuthorization } from "./production-template-measurement.ts";
-import { createProductionPreflightSigningKey, prepareProtectedSuccessWitness, protectedTemplateLifecycle, runProtectedDeployedTemplate, runProtectedTemplateRuntime } from "./template-preflight-production.ts";
-import { capacityLayoutSha256, projectTemplateCapacity, readCapacityResources } from "./template-preflight-capacity.ts";
+import { effectiveTemplatePreflightRuntimeInputs, prepareProtectedMeasurement, projectProductionMeasurement } from "./production-template-measurement.ts";
+import { createProductionPreflightSigningKey, persistProtectedTemplateFailure, protectedTemplateLifecycle, runProtectedDeployedTemplate, runProtectedTemplateRuntime } from "./template-preflight-production.ts";
+import { capacityLayoutSha256, projectTemplateCapacity, readCapacityResources, requireProtectedCapacity } from "./template-preflight-capacity.ts";
 import { nativeFailureCategory, productionTemplatePreflightFailureCodes, qualificationFailure, readQualificationFailure, formatQualificationFailure, preflightDiagnosticMaxLength,
 	formatPreviewPreflightFailure, previewPreflightFailure, readPreviewPreflightFailure } from "./template-preflight-failure-codes.mjs";
 
@@ -1101,27 +1101,33 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			await preparePod();
 			setProductionStage?.("measurement-reservation");
 		});
-	if (protectedMeasurement?.restored) return;
 	setProductionStage?.("pod-prepare");
-	const sessionCompute = singleAgent ? readSingleAgentSessionCompute(job.kubeconfig, job.namespace) : undefined;
-	if (singleAgent) {
-		if (sessionCompute) assertAcsTemplatePreflightJob(job, sessionCompute);
-		else assert(!job.sessionRuntimePlacement, "PREFLIGHT_ACS_JOB_INVALID");
-	}
-	const { privateKey, publicKey, serviceToken, modelCredential, modelEndpoint, expectedNodePrefix, expectedReply, modelConfig, rendered } =
-		await preparePod();
+	const identityFile = join(job.outputDirectory, "owned-resource-identities.json");
+	// After the registration, a failure before the receiver lifecycle below takes over still ends this run's attempt
+	// as failed (engineering Spec 「受保护生产预检的测量提交与恢复」 item 3).
+	const { sessionCompute, prepared, trackOwnedResources, privateDirectory } = await (async () => {
+		const sessionCompute = singleAgent ? readSingleAgentSessionCompute(job.kubeconfig, job.namespace) : undefined;
+		if (singleAgent) {
+			if (sessionCompute) assertAcsTemplatePreflightJob(job, sessionCompute);
+			else assert(!job.sessionRuntimePlacement, "PREFLIGHT_ACS_JOB_INVALID");
+		}
+		const prepared = await preparePod();
+		const trackOwnedResources = prepared.rendered.pvc !== undefined || singleAgent || protectedMeasurement !== undefined;
+		if (trackOwnedResources) await writeFile(identityFile, "{}\n", { mode: 0o600, flag: "wx" });
+		return { sessionCompute, prepared, trackOwnedResources, privateDirectory: await mkdtemp(join(tmpdir(), "ack-template-private-")) };
+	})().catch(async (error) => {
+		if (protectedMeasurement) await persistProtectedTemplateFailure(protectedMeasurement, job).catch(() => {});
+		throw error;
+	});
+	const { privateKey, publicKey, serviceToken, modelCredential, modelEndpoint, expectedNodePrefix, expectedReply, modelConfig, rendered } = prepared;
 	const { pod, binding, pvc, serviceAccount, networkPolicy, attestation } = rendered;
 	let portForward;
-	const identityFile = join(job.outputDirectory, "owned-resource-identities.json");
 	const lifecycle = protectedMeasurement && protectedTemplateLifecycle(protectedMeasurement, { ...job, name, identityFile, publicKey });
 	const persistIdentities = async () => {
 		const pending = `${identityFile}.${owner}.pending`;
 		await writeFile(pending, JSON.stringify({ schemaVersion: 1, kind: "ack-template-owned-resources", templateId: job.templateId, sourceCommit: job.sourceCommit, imageDigest: job.imageDigest, namespace: job.namespace, owner, resources: [...identities.values()] }) + "\n", { mode: 0o600, flag: "wx" });
 		await rename(pending, identityFile);
 	};
-	const trackOwnedResources = pvc !== undefined || singleAgent || protectedMeasurement !== undefined;
-	if (trackOwnedResources) await writeFile(identityFile, "{}\n", { mode: 0o600, flag: "wx" });
-	const privateDirectory = await mkdtemp(join(tmpdir(), "ack-template-private-"));
 	try {
 		setProductionStage?.("pod-startup");
 		setPreviewStage?.("pod-startup");
@@ -1273,11 +1279,10 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			}
 		};
 		await writeFile(generatedJob, JSON.stringify(runnerJob, null, 2), { mode: 0o600 });
-		const success = protectedCapacity ? await prepareProtectedSuccessWitness({
-			job: runnerJob, runtimeModuleSha256: actualModuleHash, pod: measurementPod,
-			capacity: projectTemplateCapacity(job, controlResources(job), measurementPod, startingLayout.layout, computeInstance),
-			capacityLayoutSha256: startingLayout.sha256, identityFile,
-		}) : undefined;
+		if (protectedCapacity) {
+			assert(/^[a-f0-9]{64}$/u.test(startingLayout.sha256 ?? ""), "PREFLIGHT_TERMINAL_CAPACITY_DRIFT");
+			requireProtectedCapacity(projectTemplateCapacity(job, controlResources(job), measurementPod, startingLayout.layout, computeInstance));
+		}
 		let runnerDiagnostic;
 		const runRunner = async () => {
 			runnerDiagnostic = undefined;
@@ -1288,16 +1293,10 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 				setProductionStage?.("runtime-runner");
 				await runProtectedTemplateRuntime({
 					setStage: setProductionStage,
-					generatedJob, privateKey, measurement: protectedMeasurement, podUid, podName: name,
+					generatedJob, privateKey, measurement: protectedMeasurement, podUid,
 					conversationId: binding?.conversationId ?? (job.transport === "paseo-sdk-pod" || job.driver === "codex" ? name : undefined),
-					authorizationSha256: protectedRuntimeAuthorization({
-						podUid, podName: name, secretUid: owned.get("Secret"), publicKey, configuration: modelConfig,
-						dataDirectory: runnerJob.runtimeDataDirectory ?? "/var/lib/agent-runtime",
-					}),
-					job: runnerJob, serviceToken, relayCredential: modelCredential, success,
+					job: runnerJob, serviceToken, relayCredential: modelCredential,
 					async startForward() { portForward = await startPortForward(); },
-					preserveOriginalReceiver: () => lifecycle.preserveOriginalReceiver(),
-					checkReceiver: () => lifecycle.checkReceiver(podUid, readReceiver, portForward),
 					checkSend: () => lifecycle.checkSend(podUid, readReceiver, portForward),
 				});
 				return 0;
@@ -1349,7 +1348,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			await runTemplateRunnerWithPortForwardRecovery({
 				run: runRunner,
 				canRetry: () => portForward !== undefined && (portForward.failed === true || portForward.child.exitCode !== null || portForward.child.signalCode !== null),
-				hasSubmitted: async () => lifecycle?.preserveOriginal || await hasSubmitted(),
+				hasSubmitted: async () => lifecycle?.sent || await hasSubmitted(),
 			});
 		} catch (error) {
 			if (runnerDiagnostic && error instanceof Error && error.message === "TEMPLATE_PREFLIGHT_FAILED") {
@@ -1386,14 +1385,14 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		}
 		const terminalLayout = readLayout(observed);
 		if (startingLayout.node) assert.equal(terminalLayout.node?.metadata.uid, startingLayout.node.metadata.uid, "EXECUTOR_LAYOUT_NODE_DRIFT");
-		if (success) assert.equal(terminalLayout.sha256, success.capacityLayoutSha256, "PREFLIGHT_TERMINAL_CAPACITY_DRIFT");
+		if (protectedCapacity) assert.equal(terminalLayout.sha256, startingLayout.sha256, "PREFLIGHT_TERMINAL_CAPACITY_DRIFT");
 		await writeFile(join(job.outputDirectory, "runtime-capacity.receipt.json"), JSON.stringify({
 			...projectTemplateCapacity(job, controlResources(job), observed, terminalLayout.layout, computeInstance),
 			maximumConcurrentExecutions: 1, terminalStatus: "completed", replyMatched: true,
 			modelOperationCount: measured.modelOperationCount,
 			submittedAt: measured.submittedAt, completedAt: measured.validatedAt,
 		}) + "\n", { mode: 0o600, flag: "wx" });
-		await lifecycle?.storeSuccess(measurementPod.metadata.uid);
+		await lifecycle?.storeSuccess();
 	} catch (error) {
 		await lifecycle?.storeFailure();
 		throw error;
@@ -1404,7 +1403,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		const previousPreviewStage = setPreviewStage?.("cleanup");
 		portForward?.child.kill("SIGTERM");
 		const privateCleanup = rm(privateDirectory, { recursive: true, force: true }).then(() => true, () => false);
-		if (!lifecycle?.preserveOriginal && trackOwnedResources) {
+		if (trackOwnedResources) {
 			let cleanupFailed = [...identities.values()].some((entry) => entry.uid === null);
 			// An unknown create response cannot justify removing the network boundary around a possibly running Pod.
 			const uncertainPod = identities.has("Pod") && !owned.has("Pod");
@@ -1432,7 +1431,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 				}
 			}
 			if (cleanupFailed) throw new Error("PREFLIGHT_CLEANUP_FAILED");
-		} else if (!lifecycle?.preserveOriginal) {
+		} else {
 			try { run([...kubeArgs, "delete", "pod", name, "--ignore-not-found", "--wait=false"]); } catch {}
 			try { run([...kubeArgs, "delete", "secret", secretName, "--ignore-not-found"]); } catch {}
 		}
@@ -1463,7 +1462,7 @@ const productionFailureStages = new Set([
 	"ack-pod-image-source-check", "runtime-configuration-check", "runtime-receiver",
 	"signer-load", "private-inputs-check", "turn-request-schema", "sign-and-verify",
 	"private-key-context-schema", "actual-runtime-submit", "original-runtime-submit-unconfirmed",
-	"runtime-receiver-probe", "runtime-submit", "accepted-failed", "actual-runtime-events",
+	"runtime-submit", "accepted-failed", "actual-runtime-events",
 	"terminal-wait", "model-facts-readback", "sdk-session-readback", "evidence-write", "terminal-evidence", "cleanup",
 ]);
 export function templatePreflightFailureCode(error, productionStage) {

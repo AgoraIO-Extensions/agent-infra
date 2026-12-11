@@ -76,14 +76,6 @@ if (command === "get" && kind === "namespace") {
 	state.store.metadata.resourceVersion = String(Number(version.value) + 1);
 	save(state);
 	reply("secret/production-preflight-results");
-} else if (
-	command === "create" &&
-	kind === "secret" &&
-	failure === "retry-budget"
-) {
-	// The reserved retry stops at its first Pod input, before any resource or model request.
-	process.stderr.write("SYNTHETIC_PRIVATE_SECRET_STDERR\n");
-	process.exitCode = 7;
 } else if (command === "create" && kind === "secret") {
 	const file = args
 		.find((value) => value.startsWith("--from-file=service-token="))
@@ -240,25 +232,17 @@ if (command === "get" && kind === "namespace") {
 			try {
 				original = (await validate(body)).request;
 			} catch {
-				const { attempt } = await createPreflightAttemptStore(() =>
-					JSON.stringify(get().store),
-				).read(measured);
-				assert.equal(
-					attempt.receiverProbe.actual.operationId,
-					body.businessRequest.executionId,
-				);
-				assert.equal(attempt.receiverProbe.actual.podUid, pod.metadata.uid);
-				assert.equal(attempt.receiverProbe.denialSha256, undefined);
-				assert.equal(attempt.submission, undefined);
-				assert.equal(get().networkPolicyReads, 1);
 				counters.rejected++;
 				writeFileSync(witness, JSON.stringify(counters));
-				if (failure === "probe") {
-					response.destroy();
-					return;
-				}
 				return send(403, { schemaVersion: 1, code: "RUNTIME_GRANT_INVALID" });
 			}
+			// The tool registered this run's attempt before the only model request it sends.
+			const attempts = await createPreflightAttemptStore(() =>
+				JSON.stringify(get().store),
+			).read(measured);
+			assert.equal(attempts.at(-1).origin.validationId, original.executionId);
+			assert.equal(attempts.at(-1).terminal, undefined);
+			assert.equal(get().networkPolicyReads, 1);
 			const ref = randomUUID();
 			const binding = {
 				ref,

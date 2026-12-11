@@ -12,7 +12,6 @@ import { pathToFileURL } from "node:url";
 import { CODEX_SESSION_EXECUTOR_BINDING_ENV, parseCodexSessionExecutorBindingV1 } from "../../packages/agent-runtime/src/codex-session-executor-binding.ts";
 import * as contracts from "../../packages/contracts/src/runtime/index.ts";
 import {createWorkerRuntimeGrantSignerV4} from "../../apps/platform-worker/src/runtime-grant-signer-v4.ts";
-import { modelDependencyCause } from "./preflight-attempts.ts";
 import { templatePreflightExpectedReply } from "./production-template-measurement.ts";
 import { createTemplateExecutionRenewal } from "./template-execution-renewal.mts";
 import { assertTemplatePreflightPlacement, observedPreflightComputeInstance, observedTrialEciInstance, readTemplateServiceToken } from "./template-model-preflight.mjs";
@@ -27,12 +26,20 @@ const fail = () => { throw new Error("TEMPLATE_REAL_MODEL_PREFLIGHT_REJECTED"); 
 /** A turn passes only when it completes within this window. */
 export const templateTurnSuccessWindowMs = 120_000;
 /**
- * After the window a protected sender keeps the original authority and reads until the Runtime reports a terminal
- * status (ADR-0066). The approved model relay waits up to 600 s for a model response; one more minute covers the
+ * After the window a protected sender keeps its authority and reads until the Runtime reports a terminal status
+ * (engineering Spec 「受保护生产预检的测量提交与恢复」 item 3). The approved model relay waits up to 600 s for a model response; one more minute covers the
  * Runtime recording the failure.
  */
 export const templateTurnTerminalWaitMs = 660_000;
-/** Names a recorded terminal failure by the same rule that grants its retry; other failures keep the generic rejection. */
+/** The model dependency cause of a recorded terminal failure, or undefined when the model dependency is not the cause. */
+function modelDependencyCause(reported: {
+	modelFailureCode?: unknown; modelUnknown?: unknown; overWindow?: unknown; runtimeErrorCode?: unknown;
+}) {
+	if (reported.modelFailureCode === "dependency_unavailable" || reported.modelUnknown === true) return "dependency-unavailable" as const;
+	if (reported.overWindow === true && reported.modelFailureCode === undefined &&
+		(reported.runtimeErrorCode === undefined || reported.runtimeErrorCode === "RUNTIME_DEPENDENCY_UNAVAILABLE")) return "over-window" as const;
+}
+/** Names a recorded terminal failure whose cause a rerun may clear; other failures keep the generic rejection. */
 function failRecorded(recorded: Parameters<typeof modelDependencyCause>[0]): never {
 	const cause = modelDependencyCause(recorded);
 	if (cause === "dependency-unavailable") throw new Error("TEMPLATE_REAL_MODEL_DEPENDENCY_UNAVAILABLE");
@@ -332,7 +339,7 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 			let runtimeErrorCode: string | undefined, modelFailureCode: string | undefined;
 			let nativeStopReason: string | undefined, modelFactPhases: string[] | undefined;
 			let replayProtocolCode: string | undefined;
-			// A model operation whose result is unknown counts as a dependency failure even without a code (ADR-0066).
+			// A model operation whose result is unknown counts as a dependency failure even without a code.
 			let modelUnknown = false;
 			// The submit response must not be attributed to a read that never reached HTTP.
 			lastHttpStatus = undefined;

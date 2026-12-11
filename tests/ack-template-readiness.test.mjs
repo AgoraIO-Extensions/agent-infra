@@ -1112,8 +1112,6 @@ globalThis.fetch = async (url, options) => {
   }
   if (route.endsWith('/turns')) {
     const r = request.businessRequest;
-    // The production sender's foreign-key probe is denied.
-    if (r.executionId.startsWith('preflight-foreign-')) return Response.json({ schemaVersion: 1, code: 'RUNTIME_GRANT_INVALID' }, { status: 403 });
     const scope = pod.spec.containers[0].env.find(entry => entry.name === 'AGENT_INFRA_RUNTIME_SESSION_SCOPE');
     if (scope.value !== r.agentId + ':' + r.conversationId) return Response.json({ code: 'SESSION_SCOPE_MISMATCH' }, { status: 503 });
     const claims = JSON.parse(Buffer.from(r.grant.token.split('.')[1], 'base64url'));
@@ -1782,38 +1780,27 @@ const job = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 const { pod } = JSON.parse(fs.readFileSync(process.env.ACK_SDK_RUNNER_FIXTURE, 'utf8'));
 const stages = [];
 const ledger = [];
-let submission;
 const store = {
-  async registerReceiverProbe() { ledger.push('receiver-probe'); },
-  async recordReceiverDenial() { ledger.push('receiver-denial'); },
-  async registerSubmission(_tuple, _reservationRef, actual) {
-    submission = { ref: 'submission-1', actual };
-    ledger.push('submission');
-    return { status: 'send', submission };
+  async recordTerminal(_tuple, attemptId, terminal) {
+    ledger.push([attemptId, 'terminal', terminal.outcome, ...(terminal.evidenceSha256 ? ['evidence'] : [])].join(':'));
   },
-  async recordAcceptance(_tuple, _ref, accepted) {
-    submission.accepted = accepted;
-    ledger.push('acceptance');
-  },
-  async read() { return { status: 'existing', attempt: { reservationRef: 'reservation-1', submission } }; },
-  async recordFailureEvidence(_tuple, _ref, _evidence, status) { ledger.push('failure:' + status); },
 };
-const measurement = { store, tuple: {}, reservationRef: 'reservation-1', validationId: job.protectedValidationId };
+const measurement = { store, tuple: {}, attemptId: 'attempt-1', validationId: job.protectedValidationId };
 let code;
 try {
   await runProtectedTemplateRuntime({
     generatedJob: process.argv[2], privateKey: generateKeyPairSync('ed25519').privateKey, measurement,
-    podUid: pod.metadata.uid, podName: job.containerName, authorizationSha256: 'a'.repeat(64),
+    podUid: pod.metadata.uid,
     job: { agentId: job.agentId, grantIssuer: job.grantIssuer, grantKeyId: job.grantKeyId, modelOptionId: job.modelOptionId,
       reasoningLevel: job.reasoningLevel, runtimeBaseUrl: job.runtimeBaseUrl, workerId: job.workerId },
     serviceToken: 'synthetic-service-token', relayCredential: 'fixture-relay-credential',
     setStage: stage => stages.push(stage),
-    startForward: async () => {}, preserveOriginalReceiver() {}, checkReceiver() {}, checkSend() {},
+    startForward: async () => {}, checkSend() { ledger.push('send'); },
   });
 } catch (error) {
   code = error.message;
 }
-// The failure path stores the recorded terminal against the original submission.
+// The failure path ends this run's attempt as failed, with the Runtime terminal digest when it was recorded.
 await persistProtectedTemplateFailure(measurement, { outputDirectory: job.outputDirectory, sourceCommit: job.sourceCommit, imageDigest: job.imageDigest })
   .catch(() => ledger.push('unrecorded'));
 console.log(JSON.stringify({ code, stages, ledger }));
@@ -1825,14 +1812,14 @@ console.log(JSON.stringify({ code, stages, ledger }));
 				"protected-production-late-unknown",
 				"TEMPLATE_REAL_MODEL_DEPENDENCY_UNAVAILABLE",
 				"accepted-failed",
-				["acceptance", "failure:failed"],
+				["attempt-1:terminal:failed:evidence"],
 			],
-			// No submit response arrives before the terminal deadline; the runner ends the submit and the original attempt stays unknown.
+			// No submit response arrives before the terminal deadline; the runner ends the submit and the attempt is a failure without evidence.
 			[
 				"protected-production-submit-unconfirmed",
 				"TEMPLATE_REAL_MODEL_TERMINAL_UNCONFIRMED",
 				"runtime-submit",
-				["unrecorded"],
+				["attempt-1:terminal:failed"],
 			],
 		]) {
 			const output = join(directory, outcome + "-output");
@@ -1868,12 +1855,7 @@ console.log(JSON.stringify({ code, stages, ledger }));
 			const reported = JSON.parse(result.stdout.trim().split("\n").at(-1));
 			assert.equal(reported.code, code, result.stdout + result.stderr);
 			assert.ok(reported.stages.includes(stage), reported.stages.join(","));
-			assert.deepEqual(reported.ledger, [
-				"receiver-probe",
-				"receiver-denial",
-				"submission",
-				...ledger,
-			]);
+			assert.deepEqual(reported.ledger, ["send", ...ledger]);
 			assert.doesNotMatch(
 				result.stdout + result.stderr,
 				/PRIVATE-JOURNAL-SENTINEL|synthetic-relay-key|synthetic-service-token|fixture-relay-credential/,

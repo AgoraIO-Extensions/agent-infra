@@ -410,7 +410,7 @@ test("Kubernetes enforces retirement preconditions and preserves dependencies an
 		),
 		/PREFLIGHT_ATTEMPT_STORE_MOVED/u,
 	);
-	assert.equal((await store.read(tuple)).status, "legacy-unverified");
+	assert.deepEqual(await store.read(tuple), []);
 	const first = { podUid: original.uid, plan, applyRun: "3" };
 	const beforeReservation = get("pod", name).metadata;
 	const send = (args, input) => {
@@ -440,7 +440,8 @@ test("Kubernetes enforces retirement preconditions and preserves dependencies an
 		/post-reservation drift/u,
 	);
 	assert.equal(get("pod", name).metadata.uid, original.uid);
-	assert.equal((await store.read(tuple)).status, "legacy-unknown");
+	// The retirement's scoped unknown stays as history and records no attempt for the tuple (ADR-0068).
+	assert.deepEqual(await store.read(tuple), []);
 	const afterRefusal = await store.legacyRetirementEvidence([original.uid]);
 	assert.deepEqual(afterRefusal.priorClaims, [{ ...first, notSent: true }]);
 	await assert.rejects(
@@ -515,7 +516,8 @@ test("Kubernetes enforces retirement preconditions and preserves dependencies an
 		get("secret", "production-preflight-results").data,
 		retained,
 	);
-	assert.equal((await store.read(tuple)).status, "legacy-unknown");
+	// The retirement's scoped unknown stays as history and records no attempt for the tuple (ADR-0068).
+	assert.deepEqual(await store.read(tuple), []);
 	await assert.rejects(
 		store.reserveLegacyReceiverRetirement(
 			scope,

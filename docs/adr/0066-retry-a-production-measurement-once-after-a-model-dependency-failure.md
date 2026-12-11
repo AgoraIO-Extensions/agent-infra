@@ -3,7 +3,8 @@
 状态：2026-12-10 负责人在地图 [#5446](https://github.com/AgoraIO-Extensions/agent-infra/issues/5446) 中确认；
 实现见 #5486。规则只在
 [工程 Spec「受保护生产预检的测量提交与恢复」](../architecture/SPEC-agent-infra-M1-engineering-architecture.md#受保护生产预检的测量提交与恢复)
-第 3、4 条维护，本 ADR 只记录选择它的理由。
+第 3、4 条维护，本 ADR 只记录选择它的理由。2026-12-11 起已被
+[ADR-0068](0068-measure-production-templates-at-least-once.md) 取代。
 
 生产 Apply 的每项真实模型测量按语义 tuple 定位，Runtime 受理后只有一次提交机会；结果不明时保持 `unknown`，
 已受理或终态失败都不能重试。部署 48463324858（v0.1.24）中，模型中继约 110 秒后对 codex ECI 测量的模型请求返回
