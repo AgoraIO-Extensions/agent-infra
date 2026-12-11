@@ -990,8 +990,10 @@ async function verifySdkRunner(templateId) {
 			`
 import childProcess from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { syncBuiltinESMExports } from 'node:module';
+import undici from ${JSON.stringify(new URL("../node_modules/undici/index.js", import.meta.url).pathname)};
 const { job, pod, directory, journalDirectory } = JSON.parse(fs.readFileSync(process.env.ACK_SDK_RUNNER_FIXTURE, 'utf8'));
 const originalExec = childProcess.execFileSync;
 const originalNow = Date.now;
@@ -1044,6 +1046,26 @@ const expireFixtureTimers = () => {
     if (deadline <= Date.now() && !controller.signal.aborted)
       controller.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError'));
 };
+// The production submit crosses a real HTTP client. Undici's default 300 s header and body timeouts are scaled to 250 ms;
+// Undici checks them on about 500 ms ticks, so the Runtime holds its headers and then its body for 2.5 s each, or never answers.
+undici.setGlobalDispatcher(new undici.Agent({ headersTimeout: 250, bodyTimeout: 250 }));
+const nativeFetch = globalThis.fetch;
+const slowRuntime = http.createServer((request, response) => {
+  const chunks = [];
+  request.on('data', chunk => chunks.push(chunk));
+  request.on('end', () => {
+    if (request.url === '/silent') return;
+    setTimeout(() => {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.flushHeaders();
+      setTimeout(() => response.end(Buffer.concat(chunks)), 2500);
+    }, 2500);
+  });
+});
+slowRuntime.on('connection', socket => socket.unref());
+slowRuntime.listen(0, '127.0.0.1');
+slowRuntime.unref();
+await new Promise(resolve => slowRuntime.once('listening', resolve));
 childProcess.execFileSync = (command, args, options) => {
   if (command !== 'kubectl') throw new Error('UNEXPECTED_COMMAND');
   if (args[4] === 'get') return JSON.stringify(pod);
@@ -1160,11 +1182,17 @@ globalThis.fetch = async (url, options) => {
       if (protectedOutcome === 'protected-accepted-failed-slow-store') elapsedDuringSubmit += 118000;
       // The late submit response arrives after the success window.
       if (protectedOutcome === 'protected-accepted-unknown-late') elapsedDuringSubmit += 121000;
-      // The production submit response arrives 125 s after it was sent, or not before the terminal deadline.
+      // The production submit response reports the terminal 360 s after it was sent, past Undici's default timeouts;
+      // a silent Runtime outlasts the terminal deadline after those timeouts would have fired.
       if (protectedOutcome.startsWith('protected-production-')) {
-        elapsedDuringSubmit += protectedOutcome === 'protected-production-late-unknown' ? 125000 : 800000;
+        const late = protectedOutcome === 'protected-production-late-unknown';
+        const sent = nativeFetch(new URL(late ? '/late' : '/silent', 'http://127.0.0.1:' + slowRuntime.address().port), { ...options,
+          body: JSON.stringify({ schemaVersion: 4, hostSessionRef: 'host-session', operationId: r.executionId, result: { outcome: 'accepted', status: accepted } }) });
+        sent.catch(() => {});
+        if (!late) await new Promise(resolve => setTimeout(resolve, 3000));
+        elapsedDuringSubmit += late ? 360000 : 800000;
         expireFixtureTimers();
-        if (options.signal?.aborted) throw options.signal.reason;
+        return sent;
       }
       return Response.json({ schemaVersion: 4, hostSessionRef: 'host-session', operationId: r.executionId, result: { outcome: 'accepted', status: accepted } });
     }
@@ -1743,7 +1771,7 @@ try {
 				/PRIVATE-JOURNAL-SENTINEL|synthetic-relay-key|synthetic-service-token/,
 			);
 		}
-		// The production sender bounds its submit by the runner's terminal deadline, so a late submit response is recorded.
+		// Only the runner's terminal deadline bounds the production submit, so a submit response after Undici's default timeouts is recorded.
 		const productionDriver = await save(
 			"protected-production-driver.mjs",
 			`
@@ -1792,14 +1820,14 @@ console.log(JSON.stringify({ code, stages, ledger }));
 `,
 		);
 		for (const [outcome, code, stage, ledger] of [
-			// The submit response reports the Runtime's unknown terminal 125 s after it was sent.
+			// The submit response reports the Runtime's unknown terminal 360 s after it was sent.
 			[
 				"protected-production-late-unknown",
 				"TEMPLATE_REAL_MODEL_DEPENDENCY_UNAVAILABLE",
 				"accepted-failed",
 				["acceptance", "failure:failed"],
 			],
-			// No submit response arrives before the terminal deadline; the original attempt stays unknown.
+			// No submit response arrives before the terminal deadline; the runner ends the submit and the original attempt stays unknown.
 			[
 				"protected-production-submit-unconfirmed",
 				"TEMPLATE_REAL_MODEL_TERMINAL_UNCONFIRMED",

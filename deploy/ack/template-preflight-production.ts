@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createHash, generateKeyPairSync, randomUUID, type KeyObject } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import { Agent } from "undici";
 import { requestDigest } from "../../packages/agent-runtime/dist/index.mjs";
 import { containerBoundaryAttestationV1 } from "../../apps/platform-worker/src/container-boundary-attestation.ts";
 import { createWorkerRuntimeGrantSignerV4 } from "../../apps/platform-worker/src/runtime-grant-signer-v4.ts";
@@ -206,16 +207,22 @@ export async function runProtectedTemplateRuntime(input: {
 		async send(body: unknown) {
 			input.checkSend();
 			assert(submitSignal, "PREFLIGHT_RUNTIME_SUBMIT_UNCONFIRMED");
-			const response = await fetch(new URL("/internal/runtime/v4/turns", job.runtimeBaseUrl), {
-				method: "POST", redirect: "error", signal: submitSignal,
-				headers: { "content-type": "application/json", authorization: `Bearer ${serviceToken}` },
-				body: JSON.stringify(body),
-			});
-			assert(response.ok && response.headers.get("content-type")?.includes("application/json"), "PREFLIGHT_RUNTIME_SUBMIT_UNCONFIRMED");
-			const text = await response.text();
-			submitReceivedAt = Date.now();
-			assert(Buffer.byteLength(text) <= 2 * 1024 * 1024, "PREFLIGHT_RUNTIME_SUBMIT_UNCONFIRMED");
-			return RuntimeOperationResponseV4Schema.parse(JSON.parse(text));
+			// Undici's default 300 s header and body timeouts end a request before the terminal deadline; only the signal ends this one.
+			const dispatcher = new Agent({ headersTimeout: 0, bodyTimeout: 0 });
+			try {
+				const response = await fetch(new URL("/internal/runtime/v4/turns", job.runtimeBaseUrl), {
+					method: "POST", redirect: "error", signal: submitSignal, dispatcher,
+					headers: { "content-type": "application/json", authorization: `Bearer ${serviceToken}` },
+					body: JSON.stringify(body),
+				});
+				assert(response.ok && response.headers.get("content-type")?.includes("application/json"), "PREFLIGHT_RUNTIME_SUBMIT_UNCONFIRMED");
+				const text = await response.text();
+				submitReceivedAt = Date.now();
+				assert(Buffer.byteLength(text) <= 2 * 1024 * 1024, "PREFLIGHT_RUNTIME_SUBMIT_UNCONFIRMED");
+				return RuntimeOperationResponseV4Schema.parse(JSON.parse(text));
+			} finally {
+				await dispatcher.destroy();
+			}
 		},
 		readAcceptance(response, operationId) {
 			assert(response.operationId === operationId && response.result.outcome === "accepted", "PREFLIGHT_RUNTIME_SUBMIT_UNCONFIRMED");
