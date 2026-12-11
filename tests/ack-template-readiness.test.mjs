@@ -39,6 +39,41 @@ const script = new URL(
 	import.meta.url,
 ).pathname;
 
+test("the protected recovery preflight reports malformed private input at its real CLI boundary", async (t) => {
+	const dir = await mkdtemp(join(tmpdir(), "template-recovery-diagnostics-"));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const job = join(dir, "private-path-marker.json");
+	await writeFile(job, "synthetic private job payload", { mode: 0o600 });
+	const repository = "AgoraIO-Extensions/agent-infra";
+	const result = spawnSync(
+		process.execPath,
+		[script, job, "--codex-recovery-candidate"],
+		{
+			encoding: "utf8",
+			timeout: 10_000,
+			env: {
+				GITHUB_REPOSITORY: repository,
+				GITHUB_EVENT_NAME: "workflow_dispatch",
+				GITHUB_REF: "refs/heads/main",
+				GITHUB_REF_PROTECTED: "true",
+				GITHUB_SHA: "a".repeat(40),
+				GITHUB_WORKFLOW_REF:
+					repository +
+					"/.github/workflows/maintain-ack-4405.yml@refs/heads/main",
+				ACK_4405_COMMAND: "qualify-codex-recovery",
+				ACK_4405_ACTIVE_CODEX_IMAGE: "synthetic-private-image",
+			},
+		},
+	);
+	assert.ifError(result.error);
+	assert.equal(result.status, 1);
+	assert.equal(result.stdout, "");
+	assert.equal(
+		result.stderr,
+		"ACK_4405_QUALIFICATION_FAILED stage=input-preparation code=SYNTAX_ERROR\n",
+	);
+});
+
 test("the production template preflight reports job input syntax failures safely", async (t) => {
 	const dir = await mkdtemp(join(tmpdir(), "template-preflight-diagnostics-"));
 	t.after(() => rm(dir, { recursive: true, force: true }));

@@ -350,6 +350,10 @@ export async function apiFixture(
 			);
 			return;
 		}
+		if (mode === "malformed-runtime-events") {
+			response.end("private fixture response " + modelToken);
+			return;
+		}
 		const event = (index, type, payload, schemaVersion = 1) => ({
 			schemaVersion,
 			type,

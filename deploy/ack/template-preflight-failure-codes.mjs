@@ -140,3 +140,60 @@ export const productionTemplatePreflightFailureCodes = new Set([
 	"WORKER_PLACEMENT_INVALID",
 	"WORKLOAD_RESOURCE_INVALID",
 ]);
+
+const nativeFailureCategories = new Map([
+	["ENOENT", "NOT_FOUND"], ["EACCES", "PERMISSION_DENIED"], ["EPERM", "PERMISSION_DENIED"],
+	["EEXIST", "ALREADY_EXISTS"], ["ENOSPC", "NO_SPACE"], ["ETIMEDOUT", "TIMEOUT"],
+	["ECONNRESET", "CONNECTION_ERROR"], ["ECONNREFUSED", "CONNECTION_ERROR"],
+	["UND_ERR_SOCKET", "CONNECTION_ERROR"], ["UND_ERR_CONNECT_TIMEOUT", "TIMEOUT"],
+]);
+
+export function nativeFailureCategory(error) {
+	if (error instanceof DOMException) {
+		if (error.name === "TimeoutError") return "TIMEOUT";
+		if (error.name === "AbortError") return "ABORTED";
+		return;
+	}
+	if (!(error instanceof Error)) return;
+	const systemCategory = nativeFailureCategories.get(error.code);
+	if (systemCategory) return systemCategory;
+	if (error instanceof SyntaxError) return "SYNTAX_ERROR";
+	if (error instanceof TypeError) return nativeFailureCategories.get(error.cause?.code) ?? "TYPE_ERROR";
+	if (Number.isInteger(error.status) && error.status !== 0) return "CHILD_EXIT";
+}
+
+const qualificationStages = new Set([
+	"input-preparation", "pod-startup", "runtime-submit", "terminal-evidence", "cleanup",
+]);
+const qualificationNativeCodes = new Set([
+	...nativeFailureCategories.values(), "ABORTED", "SYNTAX_ERROR", "TYPE_ERROR", "CHILD_EXIT", "UNKNOWN",
+]);
+export const qualificationLifecycleFailureCodes = new Set([
+	"ACK_4405_QUALIFICATION_READBACK",
+	"ACK_4405_QUALIFICATION_WINDOW_EXPIRED",
+]);
+const qualificationCode = (code) => productionTemplatePreflightFailureCodes.has(code) ||
+	qualificationNativeCodes.has(code) || qualificationLifecycleFailureCodes.has(code);
+
+export function qualificationFailure(stage, error) {
+	const code = error instanceof Error &&
+		(productionTemplatePreflightFailureCodes.has(error.message) || qualificationLifecycleFailureCodes.has(error.message))
+		? error.message
+		: nativeFailureCategory(error) ??
+			(error?.code === "ABORT_ERR" || error?.signal ? "ABORTED" : "UNKNOWN");
+	return formatQualificationFailure(stage, code);
+}
+
+export function formatQualificationFailure(stage, code) {
+	return "ACK_4405_QUALIFICATION_FAILED stage=" + stage + " code=" + code;
+}
+
+// Decode only the complete record from the checked-out child. Never surface stdout
+// or any stderr when the child exits outside its diagnostic contract.
+export function readQualificationFailure(status, stderr) {
+	if (status !== 1 || typeof stderr !== "string" || stderr.length > 192 || !stderr.endsWith("\n")) return;
+	const line = stderr.slice(0, -1);
+	const fields = /^ACK_4405_QUALIFICATION_FAILED stage=([a-z-]+) code=([A-Z0-9_]+)$/u.exec(line);
+	if (fields?.[0] === line && qualificationStages.has(fields[1]) && qualificationCode(fields[2]))
+		return { stage: fields[1], code: fields[2] };
+}

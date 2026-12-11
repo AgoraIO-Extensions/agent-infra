@@ -26,7 +26,7 @@ import { containerBoundaryAttestationV1, sessionScopeAttestationV1 } from "../..
 import { effectiveTemplatePreflightRuntimeInputs, prepareProtectedMeasurement, projectProductionMeasurement, protectedRuntimeAuthorization } from "./production-template-measurement.ts";
 import { createProductionPreflightSigningKey, prepareProtectedSuccessWitness, protectedTemplateLifecycle, runProtectedDeployedTemplate, runProtectedTemplateRuntime } from "./template-preflight-production.ts";
 import { capacityLayoutSha256, projectTemplateCapacity, readCapacityResources } from "./template-preflight-capacity.ts";
-import { productionTemplatePreflightFailureCodes } from "./template-preflight-failure-codes.mjs";
+import { nativeFailureCategory, productionTemplatePreflightFailureCodes, qualificationFailure, readQualificationFailure, formatQualificationFailure } from "./template-preflight-failure-codes.mjs";
 
 import { assertRecoveryCandidateClaim, candidateReceiptName } from "./isolated-recovery-candidate.ts";
 import { assertQualificationFresh, assertQualificationJob, qualificationAbsence, qualificationActor, qualificationGuardStamps, qualificationResources, readQualificationScope } from "./isolated-recovery-qualification.ts";
@@ -1016,7 +1016,7 @@ export function measurementTupleForPreflightJob(job, target, agentCompute) {
 }
 
 async function runTemplatePreflight(job, trialRequested, singleAgent = false, claimPublication, {
-	recoveryActiveImage, qualification, agentCompute, productionApp, setProductionStage,
+	recoveryActiveImage, qualification, agentCompute, productionApp, setProductionStage, setQualificationStage,
 } = {}) {
 	setProductionStage?.("runtime-inputs");
 	assert(job.namespace !== "agent-infra" || productionApp, "PREFLIGHT_PROTECTED_EXECUTOR_REQUIRED");
@@ -1112,6 +1112,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 	const privateDirectory = await mkdtemp(join(tmpdir(), "ack-template-private-"));
 	try {
 		setProductionStage?.("pod-startup");
+		setQualificationStage?.("pod-startup");
 		const serviceTokenFile = join(privateDirectory, "service-token");
 		const attestationFile = join(privateDirectory, "attestation");
 		const modelCredentialFile = join(privateDirectory, "model-credential");
@@ -1264,7 +1265,9 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			capacity: projectTemplateCapacity(job, controlResources(job), measurementPod, startingLayout.layout, computeInstance),
 			capacityLayoutSha256: startingLayout.sha256, identityFile,
 		}) : undefined;
+		let runnerDiagnostic;
 		const runRunner = async () => {
+			runnerDiagnostic = undefined;
 			portForward = undefined;
 			if (protectedMeasurement) {
 				const podUid = measurementPod.metadata.uid;
@@ -1286,14 +1289,35 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 				});
 				return 0;
 			}
+			let runnerStage = "pod-startup";
+			setQualificationStage?.(runnerStage);
 			const io = singleAgent ? "ignore" : "inherit";
-			const child = spawn(process.execPath, ["--experimental-strip-types", runner, generatedJob, "--managed-port-forward"],
-				{ stdio: [io, io, io, "ipc"] });
-			const exited = once(child, "exit").then(([code]) => code ?? 1);
+			const child = spawn(process.execPath, ["--experimental-strip-types", runner, generatedJob,
+				"--managed-port-forward", ...(scope ? ["--qualification-diagnostics"] : [])],
+				{ stdio: scope ? ["ignore", "ignore", "ignore", "ipc", "pipe"] : [io, io, io, "ipc"] });
+			let diagnostic = "";
+			if (scope) {
+				const diagnosticPipe = child.stdio[4];
+				diagnosticPipe.setEncoding("utf8");
+				diagnosticPipe.on("data", chunk => {
+					// Drain all output while retaining only a bounded diagnostic candidate.
+					diagnostic = (diagnostic + chunk).slice(0, 193);
+				});
+			}
+			const exited = once(child, scope ? "close" : "exit").then(([code, signal]) => {
+				if (scope && code !== 0) {
+					const parsed = readQualificationFailure(code, diagnostic);
+					runnerDiagnostic = parsed && parsed.stage !== "cleanup" ? parsed
+						: { stage: runnerStage, code: signal ? "ABORTED" : "CHILD_EXIT" };
+				}
+				return code ?? 1;
+			});
 			try {
 				const verified = await Promise.race([exited, once(child, "message").then(([message]) => message)]);
 				if (typeof verified === "number") return 1;
 				assert(verified?.podUid === measurementPod.metadata.uid, "PREFLIGHT_POD_IDENTITY_DRIFT");
+				runnerStage = "runtime-submit";
+				setQualificationStage?.(runnerStage);
 				portForward = await startPortForward();
 				await new Promise((resolve, reject) => child.send("port-forward-ready", error => error ? reject(error) : resolve()));
 				return await exited;
@@ -1301,12 +1325,19 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 				child.kill();
 			}
 		};
-		await runTemplateRunnerWithPortForwardRecovery({
-			run: runRunner,
-			canRetry: () => portForward !== undefined && (portForward.failed === true || portForward.child.exitCode !== null || portForward.child.signalCode !== null),
-			hasSubmitted: async () => lifecycle?.preserveOriginal || await hasSubmitted(),
-		});
+		try {
+			await runTemplateRunnerWithPortForwardRecovery({
+				run: runRunner,
+				canRetry: () => portForward !== undefined && (portForward.failed === true || portForward.child.exitCode !== null || portForward.child.signalCode !== null),
+				hasSubmitted: async () => lifecycle?.preserveOriginal || await hasSubmitted(),
+			});
+		} catch (error) {
+			if (runnerDiagnostic && error instanceof Error && error.message === "TEMPLATE_PREFLIGHT_FAILED")
+				throw new QualificationRunnerError(runnerDiagnostic);
+			throw error;
+		}
 		setProductionStage?.("terminal-evidence");
+		setQualificationStage?.("terminal-evidence");
 		const measured = JSON.parse(await privateFile(join(job.outputDirectory, "template-model-preflight.receipt.json"), "MEASUREMENT"));
 		const observed = JSON.parse(run([...kubeArgs, "get", "pod", name, "-o", "json"]));
 		readValidationTarget();
@@ -1346,6 +1377,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 	} finally {
 		// A successful cleanup leaves the original failure stage intact.
 		const previousStage = setProductionStage?.("cleanup");
+		const previousQualificationStage = setQualificationStage?.("cleanup");
 		portForward?.child.kill("SIGTERM");
 		const privateCleanup = rm(privateDirectory, { recursive: true, force: true }).then(() => true, () => false);
 		if (!lifecycle?.preserveOriginal && trackOwnedResources) {
@@ -1383,8 +1415,15 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		if (!await privateCleanup) throw new Error("PREFLIGHT_PRIVATE_CLEANUP_FAILED");
 		await lifecycle?.storeCleanup();
 		if (previousStage !== undefined) setProductionStage(previousStage);
+		if (previousQualificationStage !== undefined) setQualificationStage(previousQualificationStage);
 	}
 	return sessionCompute;
+}
+
+class QualificationRunnerError extends Error {
+	constructor({ stage, code }) {
+		super(formatQualificationFailure(stage, code));
+	}
 }
 
 const productionFailureStages = new Set([
@@ -1396,29 +1435,6 @@ const productionFailureStages = new Set([
 	"runtime-receiver-probe", "runtime-submit", "accepted-failed", "actual-runtime-events",
 	"terminal-wait", "model-facts-readback", "sdk-session-readback", "evidence-write", "terminal-evidence", "cleanup",
 ]);
-const nativeFailureCategories = new Map([
-	["ENOENT", "NOT_FOUND"], ["EACCES", "PERMISSION_DENIED"], ["EPERM", "PERMISSION_DENIED"],
-	["EEXIST", "ALREADY_EXISTS"], ["ENOSPC", "NO_SPACE"], ["ETIMEDOUT", "TIMEOUT"],
-	["ECONNRESET", "CONNECTION_ERROR"], ["ECONNREFUSED", "CONNECTION_ERROR"],
-	["UND_ERR_SOCKET", "CONNECTION_ERROR"], ["UND_ERR_CONNECT_TIMEOUT", "TIMEOUT"],
-	// Node's own AbortError (for example from node:timers/promises) is not a DOMException.
-	["ABORT_ERR", "ABORTED"],
-]);
-
-function nativeFailureCategory(error) {
-	if (error instanceof DOMException) {
-		if (error.name === "TimeoutError") return "TIMEOUT";
-		if (error.name === "AbortError") return "ABORTED";
-		return;
-	}
-	if (!(error instanceof Error)) return;
-	const systemCategory = nativeFailureCategories.get(error.code);
-	if (systemCategory) return systemCategory;
-	if (error instanceof SyntaxError) return "SYNTAX_ERROR";
-	if (error instanceof TypeError) return nativeFailureCategories.get(error.cause?.code) ?? "TYPE_ERROR";
-	if (Number.isInteger(error.status) && error.status !== 0) return "CHILD_EXIT";
-}
-
 export function templatePreflightFailureCode(error, productionStage) {
 	const message = error instanceof Error ? error.message : undefined;
 	if (productionStage === undefined)
@@ -1438,7 +1454,7 @@ export function templatePreflightFailureCode(error, productionStage) {
 	return "ACK_TEMPLATE_PREFLIGHT_FAILED";
 }
 
-async function runCli(setProductionStage) {
+async function runCli(setProductionStage, setQualificationStage) {
 	const path = process.argv[2];
 	if (path === "--production-job") {
 		setProductionStage("job-input");
@@ -1460,6 +1476,7 @@ async function runCli(setProductionStage) {
 		const recovery = scope === "--codex-recovery-candidate";
 		assert(process.argv.length <= 4 && (scope === undefined || scope === "--codex-trial" || scope === "--retained-native-eci" || recovery), "PREFLIGHT_TRIAL_JOB_INVALID");
 		if (recovery) {
+			setQualificationStage("input-preparation");
 			const { assertMaintenanceSource } = await import("./isolated-maintenance.ts");
 			assertMaintenanceSource(process.env);
 			assert(process.env.ACK_4405_COMMAND === "qualify-codex-recovery" && process.env.ACK_4405_ACTIVE_CODEX_IMAGE,
@@ -1485,6 +1502,7 @@ async function runCli(setProductionStage) {
 			await runTemplatePreflight(job, scope !== undefined, false, undefined, {
 				recoveryActiveImage: recovery ? process.env.ACK_4405_ACTIVE_CODEX_IMAGE : undefined,
 				qualification,
+				setQualificationStage: recovery ? setQualificationStage : undefined,
 			});
 			result = templatePreflightPassed(job);
 		}
@@ -1493,13 +1511,20 @@ async function runCli(setProductionStage) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-	let productionStage;
+	let productionStage, qualificationStage;
 	runCli(stage => {
 		const previous = productionStage;
 		productionStage = stage;
 		return previous;
+	}, stage => {
+		const previous = qualificationStage;
+		qualificationStage = stage;
+		return previous;
 	}).catch(error => {
-		process.stderr.write(`${templatePreflightFailureCode(error, productionStage)}\n`);
+		const diagnostic = qualificationStage === undefined
+			? templatePreflightFailureCode(error, productionStage)
+			: error instanceof QualificationRunnerError ? error.message : qualificationFailure(qualificationStage, error);
+		process.stderr.write(diagnostic + "\n");
 		process.exitCode = 1;
 	});
 }

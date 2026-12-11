@@ -580,6 +580,8 @@ function maintenanceFixture(
 				qualificationRuns.push(args[2]);
 				const {
 					missingJob,
+					script: failureScript,
+					timeout,
 					stderr,
 					stdout = "TEMPLATE_POD_READINESS_FAILED\n",
 					status = 1,
@@ -606,15 +608,40 @@ function maintenanceFixture(
 					process.execPath,
 					[
 						"-e",
-						"process.stdout.write(process.argv[1]); process.stderr.write(process.argv[2]); process.exitCode = Number(process.argv[3])",
+						failureScript ??
+							"process.stdout.write(process.argv[1]); process.stderr.write(process.argv[2]); process.exitCode = Number(process.argv[3])",
 						stdout,
-						stderr,
+						stderr ?? "",
 						String(status),
 					],
-					{ encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+					{ encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout },
 				);
 			}
 			const nativeTemp = mkdtempSync(join(directory, "preflight-"));
+			const runnerFault =
+				[
+					"malformed-runner-job",
+					"runner-aborted-before-handoff",
+					"runner-aborted-after-acceptance",
+				].includes(recoveryWindow.mode) &&
+				`data:text/javascript,${encodeURIComponent(`
+				import fs from "node:fs/promises";
+				import { basename } from "node:path";
+				import { syncBuiltinESMExports } from "node:module";
+				const mode = ${JSON.stringify(recoveryWindow.mode)};
+				const runner = process.argv[1]?.endsWith("/template-model-preflight-runner.mts");
+				if (runner && mode === "runner-aborted-before-handoff") process.kill(process.pid, "SIGTERM");
+				const writeFile = fs.writeFile;
+				fs.writeFile = async (path, data, options) => {
+					const file = basename(path);
+					await writeFile(path, mode === "malformed-runner-job" && file === "runner-job.json" ? "{synthetic private payload" : data, options);
+					if (runner && mode === "runner-aborted-after-acceptance" && file === "in-flight.json") {
+						process.kill(process.pid, "SIGTERM");
+						await new Promise(() => {});
+					}
+				};
+				syncBuiltinESMExports();
+			`)}`;
 			try {
 				const result = runNative("native template preflight", file, args, {
 					...options,
@@ -624,6 +651,9 @@ function maintenanceFixture(
 						KUBECACHEDIR: join(directory, "kube-cache"),
 						PATH: process.env.PATH,
 						TMPDIR: nativeTemp,
+						...(runnerFault && {
+							NODE_OPTIONS: "--import=" + runnerFault,
+						}),
 					},
 					// Give the native 30s port-forward wait room for fixture setup and teardown.
 					// The 60s test deadline and qualification expiry are separate bounds.
@@ -1054,7 +1084,11 @@ test("private child output is suppressed at the command entry point", async (t) 
 		const fixture = maintenanceFixture(t, { action, childError: true });
 		assert.equal(await fixture.start(), 1);
 		assert.deepEqual(fixture.stdout, []);
-		assert.deepEqual(fixture.stderr, ["ACK_4405_MAINTENANCE_FAILED"]);
+		assert.deepEqual(fixture.stderr, [
+			action === "qualify-codex-recovery"
+				? "ACK_4405_QUALIFICATION_FAILED stage=input-preparation code=CHILD_EXIT"
+				: "ACK_4405_MAINTENANCE_FAILED",
+		]);
 		assert.deepEqual(fixture.qualificationRuns, []);
 		assert.deepEqual(fixture.writes, []);
 	}
@@ -1514,12 +1548,38 @@ const preflightFailures = {
 		stderr: "",
 	},
 	"preflight-fallback-abnormal-exit": {
-		stderr: "ACK_TEMPLATE_PREFLIGHT_FAILED\n",
+		stderr:
+			"ACK_4405_QUALIFICATION_FAILED stage=terminal-evidence code=SYNTAX_ERROR\n",
 		status: 2,
+	},
+	"preflight-aborted": {
+		script: "process.kill(process.pid, 'SIGTERM')",
+		expected:
+			"ACK_4405_QUALIFICATION_FAILED stage=preflight-unknown code=ABORTED",
+	},
+	"preflight-timeout": {
+		script: "setInterval(() => {}, 1000)",
+		timeout: 50,
+		expected:
+			"ACK_4405_QUALIFICATION_FAILED stage=preflight-unknown code=TIMEOUT",
+	},
+	"preflight-success-without-evidence": {
+		status: 0,
+		expected:
+			"ACK_4405_QUALIFICATION_FAILED stage=terminal-evidence code=NOT_FOUND",
+	},
+	"preflight-unknown-stage": {
+		stderr:
+			"ACK_4405_QUALIFICATION_FAILED stage=pretend-phase code=SYNTAX_ERROR\n",
+	},
+	"preflight-unknown-category": {
+		stderr:
+			"ACK_4405_QUALIFICATION_FAILED stage=terminal-evidence code=SYNTHETIC_PRIVATE_CODE\n",
 	},
 	"follow-up:intent-preflight-fallback": {
 		missingJob: true,
-		expected: "ACK_TEMPLATE_PREFLIGHT_FAILED",
+		expected:
+			"ACK_4405_QUALIFICATION_FAILED stage=input-preparation code=NOT_FOUND",
 	},
 };
 describe("protected recovery qualification", () => {
@@ -1529,6 +1589,10 @@ describe("protected recovery qualification", () => {
 		"foreign-resource",
 		"foreign-resource-forward-failed",
 		"forward-failed",
+		"malformed-runtime-events",
+		"malformed-runner-job",
+		"runner-aborted-before-handoff",
+		"runner-aborted-after-acceptance",
 		"claim-changed",
 		"occupied",
 		"name-collision",
@@ -1958,7 +2022,7 @@ describe("protected recovery qualification", () => {
 			if (preflightFailure.missingJob) {
 				assert.deepEqual(
 					recoveryWindow.preflightExit,
-					{ status: 1, stdout: "", stderr: "ACK_TEMPLATE_PREFLIGHT_FAILED\n" },
+					{ status: 1, stdout: "", stderr: preflightFailure.expected + "\n" },
 					[...fixture.nativeDiagnostics, ...fixture.stderr].join("\n"),
 				);
 			}
@@ -1974,7 +2038,8 @@ describe("protected recovery qualification", () => {
 				["patch"],
 			);
 			assert.deepEqual(fixture.stderr, [
-				preflightFailure.expected ?? "ACK_4405_MAINTENANCE_FAILED",
+				preflightFailure.expected ??
+					"ACK_4405_QUALIFICATION_FAILED stage=preflight-unknown code=CHILD_EXIT",
 			]);
 			if (!originalReceipt) return;
 		}
@@ -2008,16 +2073,51 @@ describe("protected recovery qualification", () => {
 			),
 			"maintenance output contains a fixture credential",
 		);
-		if (mode === "forward-failed")
-			assert.match(
+		if (mode === "forward-failed") {
+			assert.equal(facts.portForwardRejection, 503);
+			assert.deepEqual(
+				fixture.stderr,
+				[
+					"ACK_4405_QUALIFICATION_FAILED stage=runtime-submit code=PORT_FORWARD_FAILED",
+				],
 				logs,
-				/^synthetic port-forward upgrade: status=503\nnative template preflight: status=1 signal=none code=none error=PORT_FORWARD_FAILED/u,
 			);
-		if (mode === "foreign-resource-forward-failed")
-			assert.match(
+		}
+		if (mode === "malformed-runner-job") {
+			assert.deepEqual(fixture.stdout, []);
+			assert.deepEqual(fixture.stderr, [
+				"ACK_4405_QUALIFICATION_FAILED stage=input-preparation code=SYNTAX_ERROR",
+			]);
+			assert.equal(facts.portForwardHandedOff, false);
+		}
+		if (
+			mode === "runner-aborted-before-handoff" ||
+			mode === "runner-aborted-after-acceptance"
+		) {
+			const handedOff = mode === "runner-aborted-after-acceptance";
+			const phase = handedOff ? "runtime-submit" : "pod-startup";
+			assert.deepEqual(fixture.stdout, []);
+			assert.equal(facts.portForwardHandedOff, handedOff);
+			assert.deepEqual(fixture.stderr, [
+				`ACK_4405_QUALIFICATION_FAILED stage=${phase} code=ABORTED`,
+			]);
+		}
+		if (mode === "malformed-runtime-events") {
+			assert.deepEqual(fixture.stdout, []);
+			assert.deepEqual(fixture.stderr, [
+				"ACK_4405_QUALIFICATION_FAILED stage=terminal-evidence code=SYNTAX_ERROR",
+			]);
+		}
+		if (mode === "foreign-resource-forward-failed") {
+			assert.equal(facts.portForwardRejection, 503);
+			assert.deepEqual(
+				fixture.stderr,
+				[
+					"ACK_4405_QUALIFICATION_FAILED stage=cleanup code=PREFLIGHT_CLEANUP_FAILED",
+				],
 				logs,
-				/^synthetic port-forward upgrade: status=503\nnative template preflight: status=1 signal=none code=none error=PREFLIGHT_CLEANUP_FAILED/u,
 			);
+		}
 		if (["forward-failed", "foreign-resource-forward-failed"].includes(mode))
 			assert.equal(facts.portForwardHandedOff, false, logs);
 		if (mode === "named-success") {
@@ -2212,9 +2312,13 @@ describe("protected recovery qualification", () => {
 		assert.equal(result, expectedResult, logs);
 		assert.equal(
 			facts.submitCount,
-			["named-success", "foreign-resource", "expired-publication"].includes(
-				mode,
-			)
+			[
+				"named-success",
+				"foreign-resource",
+				"expired-publication",
+				"malformed-runtime-events",
+				"runner-aborted-after-acceptance",
+			].includes(mode)
 				? 1
 				: 0,
 			logs,
@@ -2256,6 +2360,25 @@ describe("protected recovery qualification", () => {
 			"foreign-resource": ["patch", ...Array(5).fill("create")],
 			"foreign-resource-forward-failed": ["patch", ...Array(5).fill("create")],
 			"forward-failed": [
+				"patch",
+				...Array(5).fill("create"),
+				...Array(5).fill("delete"),
+			],
+			...Object.fromEntries(
+				[
+					"runner-aborted-before-handoff",
+					"runner-aborted-after-acceptance",
+				].map((mode) => [
+					mode,
+					["patch", ...Array(5).fill("create"), ...Array(5).fill("delete")],
+				]),
+			),
+			"malformed-runner-job": [
+				"patch",
+				...Array(5).fill("create"),
+				...Array(5).fill("delete"),
+			],
+			"malformed-runtime-events": [
 				"patch",
 				...Array(5).fill("create"),
 				...Array(5).fill("delete"),
@@ -2307,8 +2430,13 @@ describe("protected recovery qualification", () => {
 			);
 			assert.equal(recoveryWindow.childStarted, undefined);
 		}
-		if (mode === "expired-claim" || mode === "expired-publication")
-			assert.match(logs, /ACK_4405_QUALIFICATION_WINDOW_EXPIRED/u);
+		if (mode === "expired-claim" || mode === "expired-publication") {
+			const phase =
+				mode === "expired-claim" ? "input-preparation" : "terminal-evidence";
+			assert.deepEqual(fixture.stderr, [
+				`ACK_4405_QUALIFICATION_FAILED stage=${phase} code=ACK_4405_QUALIFICATION_WINDOW_EXPIRED`,
+			]);
+		}
 		if (mode === "expired-claim")
 			assert.equal(recoveryWindow.childStarted, undefined);
 		if (beforeClaim.includes(mode)) return;
@@ -2358,6 +2486,8 @@ describe("protected recovery qualification", () => {
 			fixture.stderr.includes("ACK_4405_CANDIDATE_OPERATION_EXISTS"),
 			fixture.stderr.join("\n"),
 		);
-		assert.deepEqual((await snapshot()).writes, facts.writes);
+		const repeated = await snapshot();
+		assert.deepEqual(repeated.writes, facts.writes);
+		assert.equal(repeated.submitCount, facts.submitCount);
 	}
 });
