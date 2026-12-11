@@ -1433,13 +1433,20 @@ const productionFailureStages = new Set([
 	"signer-load", "private-inputs-check", "turn-request-schema", "sign-and-verify",
 	"private-key-context-schema", "actual-runtime-submit", "original-runtime-submit-unconfirmed",
 	"runtime-receiver-probe", "runtime-submit", "accepted-failed", "actual-runtime-events",
-	"model-facts-readback", "sdk-session-readback", "evidence-write", "terminal-evidence", "cleanup",
+	"terminal-wait", "model-facts-readback", "sdk-session-readback", "evidence-write", "terminal-evidence", "cleanup",
 ]);
-function templatePreflightFailureCode(error, productionStage) {
+export function templatePreflightFailureCode(error, productionStage) {
 	const message = error instanceof Error ? error.message : undefined;
 	if (productionStage === undefined)
 		return typeof message === "string" && /^[A-Z0-9_]+$/u.test(message) ? message : "ACK_TEMPLATE_PREFLIGHT_FAILED";
-	if (productionTemplatePreflightFailureCodes.has(message)) return message;
+	// An abort carrying a fixed reason reports that reason.
+	const reason = error instanceof Error && error.name === "AbortError" && error.cause instanceof Error ? error.cause.message : undefined;
+	const fixed = productionTemplatePreflightFailureCodes.has(message) ? message
+		: productionTemplatePreflightFailureCodes.has(reason) ? reason : undefined;
+	const stage = productionFailureStages.has(productionStage) ? productionStage.toUpperCase().replaceAll("-", "_") : undefined;
+	// A renewal timeout names the stage whose reads lost their authority.
+	if (fixed === "TEMPLATE_EXECUTION_RENEWAL_TIMEOUT" && stage) return `ACK_TEMPLATE_PREFLIGHT_${stage}_RENEWAL_TIMEOUT`;
+	if (fixed) return fixed;
 	if (productionFailureStages.has(productionStage)) {
 		const category = nativeFailureCategory(error);
 		if (category) return `ACK_TEMPLATE_PREFLIGHT_${productionStage.toUpperCase().replaceAll("-", "_")}_${category}`;

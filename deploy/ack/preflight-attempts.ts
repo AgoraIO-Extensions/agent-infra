@@ -358,6 +358,42 @@ function retryHistory({ priorAttempt, priorRetryAttempt }: RetryHistory): RetryH
 	return { ...(priorAttempt && { priorAttempt }), ...(priorRetryAttempt && { priorRetryAttempt }) };
 }
 
+/**
+ * The ADR-0066 cause of a recorded terminal failure, or undefined when the model dependency is not the cause.
+ * The runner names its public code and the ledger grants the retry from this one rule.
+ */
+export function modelDependencyCause(reported: {
+	modelFailureCode?: unknown; modelUnknown?: unknown; overWindow?: unknown; runtimeErrorCode?: unknown;
+}) {
+	if (reported.modelFailureCode === "dependency_unavailable" || reported.modelUnknown === true) return "dependency-unavailable" as const;
+	if (reported.overWindow === true && reported.modelFailureCode === undefined &&
+		(reported.runtimeErrorCode === undefined || reported.runtimeErrorCode === "RUNTIME_DEPENDENCY_UNAVAILABLE")) return "over-window" as const;
+}
+
+/** An accepted attempt whose persisted failed or cancelled terminal has a model dependency cause (ADR-0066). */
+export function modelDependencyFailure(attempt: Attempt | undefined) {
+	const submission = attempt?.submission;
+	const outcome = submission?.terminal?.outcome;
+	if (!submission?.accepted || submission.evidence || (outcome !== "failed" && outcome !== "cancelled") || !submission.failure) return false;
+	let reported: Record<string, unknown> | null;
+	try {
+		reported = JSON.parse(Buffer.from(submission.failure, "base64").toString("utf8"));
+	} catch {
+		return false;
+	}
+	if (!reported || typeof reported !== "object" || reported.executionId !== submission.actual.operationId ||
+		reported.podUid !== submission.actual.podUid || reported.hostSessionRef !== submission.accepted.hostSessionRef) return false;
+	return modelDependencyCause(reported) !== undefined;
+}
+
+const dependencyRetries = ({ priorAttempt, priorRetryAttempt }: RetryHistory) =>
+	[priorAttempt, priorRetryAttempt].filter(prior => prior && !prior.preSubmitFailure).length;
+
+/** The current attempt of a record may be retried once in the same tuple after a model dependency failure. */
+export function modelDependencyRetryAvailable(record: { attempt?: Attempt } & RetryHistory) {
+	return modelDependencyFailure(record.attempt) && !record.priorRetryAttempt && dependencyRetries(record) === 0;
+}
+
 function validateRetryHistory(history: RetryHistory, current?: Pick<Attempt, "reservationRef" | "origin">) {
 	const { priorAttempt, priorRetryAttempt } = history;
 	assert(!priorRetryAttempt || priorAttempt, "PREFLIGHT_ATTEMPT_STORE_INVALID");
@@ -366,11 +402,12 @@ function validateRetryHistory(history: RetryHistory, current?: Pick<Attempt, "re
 	for (const prior of [priorAttempt, priorRetryAttempt]) {
 		if (prior === undefined) continue;
 		validateAttempt(prior);
-		assert(current && prior.preSubmitFailure && !reservations.has(prior.reservationRef) &&
+		assert(current && (prior.preSubmitFailure || modelDependencyFailure(prior)) && !reservations.has(prior.reservationRef) &&
 			!validationIds.has(prior.origin.validationId), "PREFLIGHT_ATTEMPT_STORE_INVALID");
 		reservations.add(prior.reservationRef);
 		validationIds.add(prior.origin.validationId);
 	}
+	assert(dependencyRetries(history) <= 1, "PREFLIGHT_ATTEMPT_STORE_INVALID");
 }
 
 function decode(value: string | undefined): Ledger {
@@ -629,7 +666,9 @@ export function createPreflightAttemptStore(kubectl: KubeCommand) {
 				if (!record) return { result };
 				if (result.status === "available") return { result: { status: "prepared", attempt }, next: { ...record, attempt } };
 				const original = record.attempt;
-				if (original?.preSubmitFailure && !record.priorRetryAttempt && !hasUnknownRange(records, tuple) &&
+				// A pre-submit failure, or one model dependency failure (ADR-0066), may be retried in the same tuple.
+				const retryable = original?.preSubmitFailure || modelDependencyRetryAvailable(record);
+				if (original && retryable && !record.priorRetryAttempt && !hasUnknownRange(records, tuple) &&
 					original.origin.principalRef === origin.principalRef && original.origin.authorizationRevision === origin.authorizationRevision) {
 					assert(original.origin.validationId !== origin.validationId && record.priorAttempt?.origin.validationId !== origin.validationId,
 						"PREFLIGHT_ATTEMPT_ORIGIN_REUSED");

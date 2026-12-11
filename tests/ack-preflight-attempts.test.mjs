@@ -47,7 +47,10 @@ import {
 	validateTemplatePreflightJob,
 } from "../deploy/ack/template-model-preflight.mjs";
 import { readCapacityLayoutSha256 } from "../deploy/ack/template-preflight-capacity.ts";
-import { runProtectedDeployedTemplate } from "../deploy/ack/template-preflight-production.ts";
+import {
+	persistProtectedTemplateFailure,
+	runProtectedDeployedTemplate,
+} from "../deploy/ack/template-preflight-production.ts";
 import {
 	createProtectedPreflightSubmit,
 	requireForeignRuntimeGrantDenied,
@@ -1172,6 +1175,380 @@ test("a confirmed failed model attempt retains the original acceptance across wo
 		}),
 		/PREFLIGHT_ATTEMPT_EVIDENCE_MOVED/u,
 	);
+});
+
+async function failAcceptedAttempt(
+	store,
+	attempt,
+	reported,
+	suffix = "1",
+	outcome = "failed",
+) {
+	const actual = {
+		podUid: `pod-${suffix}`,
+		validationSessionId: `session-${suffix}`,
+		operationId: `operation-${suffix}`,
+		requestDigest: "2".repeat(64),
+	};
+	const { submission } = await store.registerSubmission(
+		tuple,
+		attempt.reservationRef,
+		actual,
+	);
+	await store.recordAcceptance(tuple, submission.ref, {
+		hostSessionRef: `host-session-${suffix}`,
+		evidenceSha256: "3".repeat(64),
+	});
+	const failure = Buffer.from(
+		JSON.stringify({
+			podUid: actual.podUid,
+			executionId: actual.operationId,
+			hostSessionRef: `host-session-${suffix}`,
+			...reported,
+		}),
+	).toString("base64");
+	await store.recordFailureEvidence(tuple, submission.ref, failure, outcome);
+}
+
+test("a cancelled turn follows the same model dependency rule in the ledger and the Plan", async () => {
+	for (const [reported, status, batch] of [
+		[
+			{
+				submitStatus: "cancelled",
+				modelFailureCode: "dependency_unavailable",
+				overWindow: false,
+			},
+			"prepared",
+			"ready",
+		],
+		[
+			{ submitStatus: "cancelled", overWindow: false },
+			"existing",
+			"original-failed",
+		],
+	]) {
+		const { request } = secret();
+		const store = createPreflightAttemptStore(request);
+		await store.recordLegacyResolution(tuple, {
+			...cutover,
+			outcome: "no-prior-attempt",
+		});
+		const { attempt } = await store.prepare(tuple, origin);
+		await failAcceptedAttempt(store, attempt, reported, "1", "cancelled");
+		assert.equal(
+			(await store.read(tuple)).attempt.submission.terminal.outcome,
+			"cancelled",
+		);
+		assert.equal(
+			await reconcileProductionPreflightBatch({
+				phase: "plan",
+				tuples: [tuple],
+				appDirectory: "unused",
+				store,
+				read: () => assert.fail("a recorded terminal needs no original read"),
+				checkCutover: () =>
+					assert.fail("the tuple has a verified legacy resolution"),
+			}),
+			batch,
+		);
+		const changed = await store.prepare(tuple, {
+			...origin,
+			run: "124",
+			validationId: "changed-principal",
+			principalRef: "other-principal",
+		});
+		assert.equal(changed.status, "existing");
+		const next = await store.prepare(tuple, {
+			...origin,
+			run: "124",
+			validationId: "validation-2",
+		});
+		assert.equal(next.status, status);
+		if (status === "prepared") {
+			await failAcceptedAttempt(
+				store,
+				next.attempt,
+				reported,
+				"2",
+				"cancelled",
+			);
+			assert.equal(
+				(
+					await store.prepare(tuple, {
+						...origin,
+						run: "125",
+						validationId: "validation-3",
+					})
+				).status,
+				"existing",
+			);
+		}
+	}
+});
+
+test("one model dependency failure reserves a single linked retry in the same tuple", async () => {
+	const { request } = secret();
+	const store = createPreflightAttemptStore(request);
+	await store.recordLegacyResolution(tuple, {
+		...cutover,
+		outcome: "no-prior-attempt",
+	});
+	const { attempt } = await store.prepare(tuple, origin);
+	await failAcceptedAttempt(store, attempt, {
+		submitStatus: "unknown",
+		modelFailureCode: "dependency_unavailable",
+		overWindow: true,
+	});
+	const changed = await store.prepare(tuple, {
+		...origin,
+		run: "124",
+		validationId: "changed-authorization",
+		authorizationRevision: "changed",
+	});
+	assert.equal(changed.status, "existing");
+	const otherPrincipal = await store.prepare(tuple, {
+		...origin,
+		run: "124",
+		validationId: "changed-principal",
+		principalRef: "other-principal",
+	});
+	assert.equal(otherPrincipal.status, "existing");
+	assert.equal(otherPrincipal.attempt.reservationRef, attempt.reservationRef);
+	const retryStore = createPreflightAttemptStore(request);
+	const retry = await retryStore.prepare(tuple, {
+		...origin,
+		run: "124",
+		validationId: "validation-2",
+	});
+	assert.equal(retry.status, "prepared");
+	const linked = await store.read(tuple);
+	assert.equal(linked.priorAttempt.reservationRef, attempt.reservationRef);
+	assert.equal(linked.priorAttempt.submission.terminal.outcome, "failed");
+	assert.equal(linked.priorRetryAttempt, undefined);
+	await failAcceptedAttempt(
+		retryStore,
+		retry.attempt,
+		{
+			submitStatus: "failed",
+			modelFailureCode: "dependency_unavailable",
+			overWindow: false,
+		},
+		"2",
+	);
+	const exhausted = await store.prepare(tuple, {
+		...origin,
+		run: "125",
+		validationId: "validation-3",
+	});
+	assert.equal(exhausted.status, "existing");
+	assert.equal(exhausted.attempt.reservationRef, retry.attempt.reservationRef);
+});
+
+for (const [name, reported] of [
+	[
+		"a model request rejection",
+		{
+			submitStatus: "failed",
+			modelFailureCode: "request_rejected",
+			overWindow: false,
+		},
+	],
+	[
+		"a Runtime execution failure after the window",
+		{
+			submitStatus: "failed",
+			runtimeErrorCode: "RUNTIME_EXECUTION_FAILED",
+			overWindow: true,
+		},
+	],
+	[
+		"a failure inside the window without a model cause",
+		{ submitStatus: "failed", overWindow: false },
+	],
+])
+	test(`${name} keeps the accepted attempt without a retry`, async () => {
+		const { request } = secret();
+		const store = createPreflightAttemptStore(request);
+		await store.recordLegacyResolution(tuple, {
+			...cutover,
+			outcome: "no-prior-attempt",
+		});
+		const { attempt } = await store.prepare(tuple, origin);
+		await failAcceptedAttempt(store, attempt, reported);
+		const next = await store.prepare(tuple, {
+			...origin,
+			run: "124",
+			validationId: "validation-2",
+		});
+		assert.equal(next.status, "existing");
+		assert.equal(next.attempt.reservationRef, attempt.reservationRef);
+		assert.equal(next.priorAttempt, undefined);
+	});
+
+test("a late completion or an unknown model result is retried once; evidence for another operation is not", async () => {
+	for (const [reported, status] of [
+		[{ submitStatus: "completed", overWindow: true }, "prepared"],
+		// An unknown model operation without a failure code, inside the window.
+		[
+			{ submitStatus: "unknown", modelUnknown: true, overWindow: false },
+			"prepared",
+		],
+		// Over the window but with another model failure.
+		[
+			{
+				submitStatus: "failed",
+				modelFailureCode: "request_rejected",
+				overWindow: true,
+			},
+			"existing",
+		],
+		[
+			{
+				submitStatus: "unknown",
+				modelFailureCode: "dependency_unavailable",
+				executionId: "other-operation",
+			},
+			"existing",
+		],
+	]) {
+		const { request } = secret();
+		const store = createPreflightAttemptStore(request);
+		await store.recordLegacyResolution(tuple, {
+			...cutover,
+			outcome: "no-prior-attempt",
+		});
+		const { attempt } = await store.prepare(tuple, origin);
+		await failAcceptedAttempt(store, attempt, reported);
+		assert.equal(
+			(
+				await store.prepare(tuple, {
+					...origin,
+					run: "124",
+					validationId: "validation-2",
+				})
+			).status,
+			status,
+		);
+	}
+});
+
+test("the protected sender stores a Runtime unknown or a late completion as the failed terminal", async (t) => {
+	const directory = realpathSync(
+		mkdtempSync(join(tmpdir(), "protected-terminal-failure-")),
+	);
+	t.after(() => rmSync(directory, { recursive: true, force: true }));
+	for (const [index, [reported, stored]] of [
+		[
+			{
+				submitStatus: "unknown",
+				modelFailureCode: "dependency_unavailable",
+				overWindow: true,
+			},
+			"failed",
+		],
+		[{ submitStatus: "completed", overWindow: true }, "failed"],
+		[{ submitStatus: "cancelled", overWindow: false }, "cancelled"],
+		[{ submitStatus: "completed", overWindow: false }, undefined],
+	].entries()) {
+		const { request } = secret();
+		const store = createPreflightAttemptStore(request);
+		await store.recordLegacyResolution(tuple, {
+			...cutover,
+			outcome: "no-prior-attempt",
+		});
+		const { attempt } = await store.prepare(tuple, origin);
+		const actual = {
+			podUid: "pod-1",
+			validationSessionId: "session-1",
+			operationId: "operation-1",
+			requestDigest: "2".repeat(64),
+		};
+		const { submission } = await store.registerSubmission(
+			tuple,
+			attempt.reservationRef,
+			actual,
+		);
+		await store.recordAcceptance(tuple, submission.ref, {
+			hostSessionRef: "host-session-1",
+			evidenceSha256: "3".repeat(64),
+		});
+		const outputDirectory = join(directory, String(index));
+		mkdirSync(outputDirectory, { mode: 0o700 });
+		writeFileSync(
+			join(outputDirectory, "terminal-failure.json"),
+			JSON.stringify({
+				sourceCommit: tuple.appSource,
+				imageDigest: tuple.imageDigest,
+				executionId: "operation-1",
+				podUid: "pod-1",
+				hostSessionRef: "host-session-1",
+				...reported,
+			}) + "\n",
+			{ mode: 0o600 },
+		);
+		const persisted = persistProtectedTemplateFailure(
+			{
+				store,
+				tuple,
+				reservationRef: attempt.reservationRef,
+				validationId: "operation-1",
+			},
+			{
+				outputDirectory,
+				sourceCommit: tuple.appSource,
+				imageDigest: tuple.imageDigest,
+			},
+		);
+		if (!stored) {
+			await assert.rejects(persisted, /PREFLIGHT_ATTEMPT_ORIGIN_MOVED/u);
+			assert.equal(
+				(await store.read(tuple)).attempt.submission.terminal,
+				undefined,
+			);
+			continue;
+		}
+		await persisted;
+		assert.equal(
+			(await store.read(tuple)).attempt.submission.terminal.outcome,
+			stored,
+		);
+	}
+});
+
+test("Plan and Apply pass a retryable model dependency failure to the new reservation", async () => {
+	for (const [modelFailureCode, expected] of [
+		["dependency_unavailable", "ready"],
+		["request_rejected", "original-failed"],
+	]) {
+		const { request } = secret();
+		const store = createPreflightAttemptStore(request);
+		await store.recordLegacyResolution(tuple, {
+			...cutover,
+			outcome: "no-prior-attempt",
+		});
+		const { attempt } = await store.prepare(tuple, origin);
+		await failAcceptedAttempt(store, attempt, {
+			submitStatus: "unknown",
+			modelFailureCode,
+			overWindow: false,
+		});
+		const before = await store.read(tuple);
+		for (const phase of ["plan", "apply"]) {
+			assert.equal(
+				await reconcileProductionPreflightBatch({
+					phase,
+					tuples: [tuple],
+					appDirectory: "unused",
+					store,
+					read: () => assert.fail("a recorded terminal needs no original read"),
+					checkCutover: () =>
+						assert.fail("the tuple has a verified legacy resolution"),
+				}),
+				expected,
+			);
+		}
+		assert.deepEqual(await store.read(tuple), before);
+	}
 });
 
 test("a persisted legacy unknown range also blocks a different, overlapping tuple", async () => {

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createHash, generateKeyPairSync, randomUUID, type KeyObject } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import { Agent } from "undici";
 import { requestDigest } from "../../packages/agent-runtime/dist/index.mjs";
 import { containerBoundaryAttestationV1 } from "../../apps/platform-worker/src/container-boundary-attestation.ts";
 import { createWorkerRuntimeGrantSignerV4 } from "../../apps/platform-worker/src/runtime-grant-signer-v4.ts";
@@ -77,11 +78,15 @@ export async function persistProtectedTemplateFailure(measurement: ProtectedMeas
 	const reported = JSON.parse(bytes.toString("utf8"));
 	const original = await currentSubmission(measurement);
 	const status = reported.submitStatus;
+	// A Runtime `unknown` or a completion after the success window is still a measurement that did not pass.
+	const terminal = status === "failed" || status === "cancelled" || status === "unknown" ||
+		(status === "completed" && reported.overWindow === true);
 	assert(original.accepted && reported.executionId === measurement.validationId &&
 		reported.podUid === original.actual.podUid && reported.sourceCommit === input.sourceCommit &&
 		reported.imageDigest === input.imageDigest && reported.hostSessionRef === original.accepted.hostSessionRef &&
-		(status === "failed" || status === "cancelled"), "PREFLIGHT_ATTEMPT_ORIGIN_MOVED");
-	await measurement.store.recordFailureEvidence(measurement.tuple, original.ref, bytes.toString("base64"), status);
+		terminal, "PREFLIGHT_ATTEMPT_ORIGIN_MOVED");
+	await measurement.store.recordFailureEvidence(measurement.tuple, original.ref, bytes.toString("base64"),
+		status === "cancelled" ? "cancelled" : "failed");
 }
 
 export async function persistProtectedTemplatePreSendFailure(measurement: ProtectedMeasurement, name: string) {
@@ -193,19 +198,31 @@ export async function runProtectedTemplateRuntime(input: {
 }) {
 	const { generatedJob, measurement, job, privateKey, serviceToken, podUid, podName } = input;
 	const signer = createWorkerRuntimeGrantSignerV4({ issuer: job.grantIssuer, workerId: job.workerId, keyId: job.grantKeyId, privateKey });
+	// The success window judges a terminal submit response by its arrival, before the acceptance CAS write.
+	let submitReceivedAt: number | undefined;
+	// The runner's terminal deadline bounds the submit; its response may first report a terminal after the success window.
+	let submitSignal: AbortSignal | undefined;
 	const submit = createProtectedPreflightSubmit({
 		...measurement, podUid, podName,
 		async send(body: unknown) {
 			input.checkSend();
-			const response = await fetch(new URL("/internal/runtime/v4/turns", job.runtimeBaseUrl), {
-				method: "POST", redirect: "error", signal: AbortSignal.timeout(120_000),
-				headers: { "content-type": "application/json", authorization: `Bearer ${serviceToken}` },
-				body: JSON.stringify(body),
-			});
-			assert(response.ok && response.headers.get("content-type")?.includes("application/json"), "PREFLIGHT_RUNTIME_SUBMIT_UNCONFIRMED");
-			const text = await response.text();
-			assert(Buffer.byteLength(text) <= 2 * 1024 * 1024, "PREFLIGHT_RUNTIME_SUBMIT_UNCONFIRMED");
-			return RuntimeOperationResponseV4Schema.parse(JSON.parse(text));
+			assert(submitSignal, "PREFLIGHT_RUNTIME_SUBMIT_UNCONFIRMED");
+			// Undici's default 300 s header and body timeouts end a request before the terminal deadline; only the signal ends this one.
+			const dispatcher = new Agent({ headersTimeout: 0, bodyTimeout: 0 });
+			try {
+				const response = await fetch(new URL("/internal/runtime/v4/turns", job.runtimeBaseUrl), {
+					method: "POST", redirect: "error", signal: submitSignal, dispatcher,
+					headers: { "content-type": "application/json", authorization: `Bearer ${serviceToken}` },
+					body: JSON.stringify(body),
+				});
+				assert(response.ok && response.headers.get("content-type")?.includes("application/json"), "PREFLIGHT_RUNTIME_SUBMIT_UNCONFIRMED");
+				const text = await response.text();
+				submitReceivedAt = Date.now();
+				assert(Buffer.byteLength(text) <= 2 * 1024 * 1024, "PREFLIGHT_RUNTIME_SUBMIT_UNCONFIRMED");
+				return RuntimeOperationResponseV4Schema.parse(JSON.parse(text));
+			} finally {
+				await dispatcher.destroy();
+			}
 		},
 		readAcceptance(response, operationId) {
 			assert(response.operationId === operationId && response.result.outcome === "accepted", "PREFLIGHT_RUNTIME_SUBMIT_UNCONFIRMED");
@@ -216,12 +233,14 @@ export async function runProtectedTemplateRuntime(input: {
 	await runTemplatePreflightRuntime(generatedJob, false, {
 		signingKey: privateKey,
 		setStage: input.setStage,
+		submitReceivedAt: () => submitReceivedAt,
 		async startForward(uid) {
 			assert(uid === podUid, "PREFLIGHT_POD_IDENTITY_DRIFT");
 			await input.startForward();
 			await requireProtectedRuntimeV4(job.runtimeBaseUrl, serviceToken);
 		},
-		async submit(message) {
+		async submit(message, signal) {
+			submitSignal = signal;
 			const request = RuntimeSubmitTurnRequestV4Schema.parse(message);
 			const { schemaVersion: _version, input: _input, selection: _selection, grant, ...context } = request;
 			const claims = signer.verify(grant);

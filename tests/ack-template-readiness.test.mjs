@@ -147,6 +147,67 @@ test("the production preflight falls back for an unknown uppercase error message
 	assert.equal(result.stderr, "ACK_TEMPLATE_PREFLIGHT_FAILED\n");
 });
 
+test("the production preflight names aborts by stage and keeps a fixed abort reason", async () => {
+	const { setTimeout: delay } = await import("node:timers/promises");
+	const abortWith = async (reason) => {
+		const controller = new AbortController();
+		const pending = delay(60_000, undefined, { signal: controller.signal });
+		controller.abort(reason);
+		return pending.then(
+			() => assert.fail("the delay must abort"),
+			(error) => error,
+		);
+	};
+	// node:timers/promises rejects with Node's AbortError, not a DOMException.
+	const nodeAbort = await abortWith();
+	assert.equal(nodeAbort instanceof DOMException, false);
+	assert.equal(
+		preflight.templatePreflightFailureCode(nodeAbort, "actual-runtime-events"),
+		"ACK_TEMPLATE_PREFLIGHT_ACTUAL_RUNTIME_EVENTS_ABORTED",
+	);
+	assert.equal(
+		preflight.templatePreflightFailureCode(nodeAbort, "terminal-wait"),
+		"ACK_TEMPLATE_PREFLIGHT_TERMINAL_WAIT_ABORTED",
+	);
+	const renewalTimeout = new Error("TEMPLATE_EXECUTION_RENEWAL_TIMEOUT");
+	for (const [error, stage, code] of [
+		// The renewal rejects with its timeout reason, or a waiting delay rejects with it as the abort cause.
+		[
+			renewalTimeout,
+			"actual-runtime-events",
+			"ACK_TEMPLATE_PREFLIGHT_ACTUAL_RUNTIME_EVENTS_RENEWAL_TIMEOUT",
+		],
+		[
+			await abortWith(renewalTimeout),
+			"terminal-wait",
+			"ACK_TEMPLATE_PREFLIGHT_TERMINAL_WAIT_RENEWAL_TIMEOUT",
+		],
+		[renewalTimeout, "unlisted-stage", "TEMPLATE_EXECUTION_RENEWAL_TIMEOUT"],
+		[
+			await abortWith(new Error("TEMPLATE_REAL_MODEL_TERMINAL_UNCONFIRMED")),
+			"terminal-wait",
+			"TEMPLATE_REAL_MODEL_TERMINAL_UNCONFIRMED",
+		],
+	])
+		assert.equal(preflight.templatePreflightFailureCode(error, stage), code);
+	assert.equal(
+		preflight.templatePreflightFailureCode(
+			await abortWith(new Error("PREFLIGHT_SYNTHETIC_PRIVATE_MARKER")),
+			"terminal-wait",
+		),
+		"ACK_TEMPLATE_PREFLIGHT_TERMINAL_WAIT_ABORTED",
+	);
+	for (const code of [
+		"TEMPLATE_REAL_MODEL_DEPENDENCY_UNAVAILABLE",
+		"TEMPLATE_REAL_MODEL_TERMINAL_UNCONFIRMED",
+		"TEMPLATE_REAL_MODEL_TURN_OVER_WINDOW",
+	])
+		assert.equal(
+			preflight.templatePreflightFailureCode(new Error(code), "terminal-wait"),
+			code,
+		);
+});
+
 test("template model config binds the relay credential into the V4 option", async () => {
 	const source = await readFile(script, "utf8");
 	assert.match(
@@ -929,8 +990,10 @@ async function verifySdkRunner(templateId) {
 			`
 import childProcess from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { syncBuiltinESMExports } from 'node:module';
+import undici from ${JSON.stringify(new URL("../node_modules/undici/index.js", import.meta.url).pathname)};
 const { job, pod, directory, journalDirectory } = JSON.parse(fs.readFileSync(process.env.ACK_SDK_RUNNER_FIXTURE, 'utf8'));
 const originalExec = childProcess.execFileSync;
 const originalNow = Date.now;
@@ -943,7 +1006,66 @@ let originalLeaseExpiresAt;
 let observedHostSecond;
 let healthFailures = 0;
 let healthSuccesses = 0;
+let protectedReads = 0;
 Date.now = () => originalNow() + elapsedDuringSubmit;
+// The protected driver simulates time spent storing the acceptance after the response arrived.
+globalThis.__advanceFixtureClock = ms => { elapsedDuringSubmit += ms; };
+// Record the runner's 120 s success-window timers so a fixture can fire one while the acceptance is stored.
+const scheduleTimer = globalThis.setTimeout;
+const cancelTimer = globalThis.clearTimeout;
+globalThis.__successWindowTimers = [];
+// Long timers and request timeouts follow the fixture clock only when a fixture expires them.
+const fixtureTimers = new Map();
+globalThis.setTimeout = (callback, ms, ...args) => {
+  if (ms === 120000) globalThis.__successWindowTimers.push(callback);
+  const handle = scheduleTimer(callback, ms, ...args);
+  if (ms >= 60000) fixtureTimers.set(handle, { deadline: Date.now() + ms, fire: () => callback(...args) });
+  return handle;
+};
+globalThis.clearTimeout = handle => {
+  fixtureTimers.delete(handle);
+  cancelTimer(handle);
+};
+const timeoutSignal = AbortSignal.timeout.bind(AbortSignal);
+const fixtureTimeouts = [];
+AbortSignal.timeout = ms => {
+  const controller = new AbortController();
+  const real = timeoutSignal(ms);
+  real.addEventListener('abort', () => controller.abort(real.reason), { once: true });
+  fixtureTimeouts.push({ deadline: Date.now() + ms, controller });
+  return controller.signal;
+};
+const expireFixtureTimers = () => {
+  for (const [handle, timer] of fixtureTimers)
+    if (timer.deadline <= Date.now()) {
+      fixtureTimers.delete(handle);
+      cancelTimer(handle);
+      timer.fire();
+    }
+  for (const { deadline, controller } of fixtureTimeouts)
+    if (deadline <= Date.now() && !controller.signal.aborted)
+      controller.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError'));
+};
+// The production submit crosses a real HTTP client. Undici's default 300 s header and body timeouts are scaled to 250 ms;
+// Undici checks them on about 500 ms ticks, so the Runtime holds its headers and then its body for 2.5 s each, or never answers.
+undici.setGlobalDispatcher(new undici.Agent({ headersTimeout: 250, bodyTimeout: 250 }));
+const nativeFetch = globalThis.fetch;
+const slowRuntime = http.createServer((request, response) => {
+  const chunks = [];
+  request.on('data', chunk => chunks.push(chunk));
+  request.on('end', () => {
+    if (request.url === '/silent') return;
+    setTimeout(() => {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.flushHeaders();
+      setTimeout(() => response.end(Buffer.concat(chunks)), 2500);
+    }, 2500);
+  });
+});
+slowRuntime.on('connection', socket => socket.unref());
+slowRuntime.listen(0, '127.0.0.1');
+slowRuntime.unref();
+await new Promise(resolve => slowRuntime.once('listening', resolve));
 childProcess.execFileSync = (command, args, options) => {
   if (command !== 'kubectl') throw new Error('UNEXPECTED_COMMAND');
   if (args[4] === 'get') return JSON.stringify(pod);
@@ -981,6 +1103,8 @@ globalThis.fetch = async (url, options) => {
     observedHostSecond = Date.parse(date);
     return new Response(null, { headers: { date } });
   }
+  // The protected Runtime probe posts null to both V4 routes.
+  if (options.body === 'null') return Response.json({ schemaVersion: 1, code: 'RUNTIME_REQUEST_INVALID' }, { status: 400 });
   const request = JSON.parse(options.body);
   if (route.endsWith('/authorizations/renew')) {
     renewed = true;
@@ -988,6 +1112,8 @@ globalThis.fetch = async (url, options) => {
   }
   if (route.endsWith('/turns')) {
     const r = request.businessRequest;
+    // The production sender's foreign-key probe is denied.
+    if (r.executionId.startsWith('preflight-foreign-')) return Response.json({ schemaVersion: 1, code: 'RUNTIME_GRANT_INVALID' }, { status: 403 });
     const scope = pod.spec.containers[0].env.find(entry => entry.name === 'AGENT_INFRA_RUNTIME_SESSION_SCOPE');
     if (scope.value !== r.agentId + ':' + r.conversationId) return Response.json({ code: 'SESSION_SCOPE_MISMATCH' }, { status: 503 });
     const claims = JSON.parse(Buffer.from(r.grant.token.split('.')[1], 'base64url'));
@@ -1028,6 +1154,48 @@ globalThis.fetch = async (url, options) => {
           operationFacts:[{...fact, phase:'failed', failureCode:'request_rejected'}] }] }));
       return Response.json({schemaVersion:4,hostSessionRef:'host-session',operationId:r.executionId,result:{outcome:'accepted',status:'failed'}});
     }
+    const protectedOutcome = process.env.ACK_SDK_FIXTURE_OUTCOME;
+    if (protectedOutcome.startsWith('protected-')) {
+      const acceptedUnknown = ['protected-accepted-unknown', 'protected-accepted-unknown-late', 'protected-accepted-failed-slow-store'].includes(protectedOutcome);
+      const status = { 'protected-accepted-failed-slow-store': 'failed', 'protected-accepted-completed-late-replay': 'completed',
+        'protected-accepted-completed-over-window': 'completed', 'protected-accepted-completed-over-window-503': 'completed',
+        'protected-timer-during-store': 'completed', 'protected-late-unknown': 'unknown', 'protected-journal-unknown': 'unknown', 'protected-accepted-unknown': 'unknown',
+        'protected-accepted-unknown-late': 'unknown', 'protected-crossing-unknown': 'unknown',
+        'protected-late-rejected': 'failed', 'protected-late-completed': 'completed', 'protected-unconfirmed': 'running',
+        'protected-production-late-unknown': 'unknown', 'protected-production-submit-unconfirmed': 'running' }[protectedOutcome];
+      // The accepted-unknown journal has an unknown model operation without any failure code.
+      const facts = protectedOutcome === 'protected-accepted-failed-slow-store' ? []
+        : acceptedUnknown ? [{ ...fact, phase: 'unknown' }]
+        : protectedOutcome === 'protected-late-rejected' ? [{ ...fact, phase: 'failed', failureCode: 'request_rejected' }]
+        : status === 'unknown' ? [{ ...fact, phase: 'unknown', failureCode: 'dependency_unavailable' }] : [fact];
+      fs.writeFileSync(path.join(root, ref, 'state.json'), JSON.stringify({ binding, nativeId: 'paseo:' + ref, messages: ['PRIVATE-JOURNAL-SENTINEL'],
+        turns: [{ executionId: r.executionId, turnId: r.turnId, status, configVersion: job.runtimeConfigVersion, operationFacts: facts }] }));
+      const acceptedCompletedOverWindow = ['protected-accepted-completed-over-window', 'protected-accepted-completed-over-window-503'].includes(protectedOutcome);
+      const accepted = protectedOutcome === 'protected-accepted-failed-slow-store' ? 'failed'
+        : protectedOutcome === 'protected-accepted-completed-late-replay' || acceptedCompletedOverWindow ? 'completed'
+        : acceptedUnknown || protectedOutcome === 'protected-production-late-unknown' ? 'unknown' : 'running';
+      // The submit response reports completion at about 110 s; its replay arrives after the window.
+      if (protectedOutcome === 'protected-accepted-completed-late-replay') elapsedDuringSubmit += 109000;
+      // The submit response reports completion after the window; the replay never confirms it again.
+      if (acceptedCompletedOverWindow) elapsedDuringSubmit += 121000;
+      // A plain failure that arrives about a second before the window closes (the grant clock wait takes up to a second).
+      if (protectedOutcome === 'protected-accepted-failed-slow-store') elapsedDuringSubmit += 118000;
+      // The late submit response arrives after the success window.
+      if (protectedOutcome === 'protected-accepted-unknown-late') elapsedDuringSubmit += 121000;
+      // The production submit response reports the terminal 360 s after it was sent, past Undici's default timeouts;
+      // a silent Runtime outlasts the terminal deadline after those timeouts would have fired.
+      if (protectedOutcome.startsWith('protected-production-')) {
+        const late = protectedOutcome === 'protected-production-late-unknown';
+        const sent = nativeFetch(new URL(late ? '/late' : '/silent', 'http://127.0.0.1:' + slowRuntime.address().port), { ...options,
+          body: JSON.stringify({ schemaVersion: 4, hostSessionRef: 'host-session', operationId: r.executionId, result: { outcome: 'accepted', status: accepted } }) });
+        sent.catch(() => {});
+        if (!late) await new Promise(resolve => setTimeout(resolve, 3000));
+        elapsedDuringSubmit += late ? 360000 : 800000;
+        expireFixtureTimers();
+        return sent;
+      }
+      return Response.json({ schemaVersion: 4, hostSessionRef: 'host-session', operationId: r.executionId, result: { outcome: 'accepted', status: accepted } });
+    }
     if (process.env.ACK_SDK_FIXTURE_OUTCOME === 'completed') elapsedDuringSubmit = 16000;
     return Response.json({ schemaVersion: 4, hostSessionRef: 'host-session', operationId: r.executionId, result: { outcome: 'accepted', status: 'completed' } });
   }
@@ -1037,8 +1205,41 @@ globalThis.fetch = async (url, options) => {
       if (renewed || event.issuedAt < originalLeaseExpiresAt || event.expiresAt <= Date.now()) throw new Error('INVALID_LEASE_FIXTURE');
       return Response.json({schemaVersion:1,code:'RUNTIME_GRANT_INVALID',message:'PRIVATE-JOURNAL-SENTINEL'}, {status:403});
     }
+    // After an over-window completed submit response, the replay stays empty (each read passes 330 s) or fails.
+    if (process.env.ACK_SDK_FIXTURE_OUTCOME === 'protected-accepted-completed-over-window') {
+      elapsedDuringSubmit += 330000;
+      return Response.json({ schemaVersion: 4, hostSessionRef: request.hostSessionRef, executionId: request.executionId, events: [] });
+    }
+    if (process.env.ACK_SDK_FIXTURE_OUTCOME === 'protected-accepted-completed-over-window-503')
+      return Response.json({ code: 'RUNTIME_UNAVAILABLE' }, { status: 503 });
     if (elapsedDuringSubmit && !renewed) throw new Error('RENEWAL_MISSING');
     const base = { schemaVersion: 1, executionId: request.executionId, occurredAt: new Date().toISOString() };
+    const protectedOutcome = process.env.ACK_SDK_FIXTURE_OUTCOME;
+    if (protectedOutcome.startsWith('protected-')) {
+      // The first read passes the success window (or the whole terminal wait); later reads replay the terminal.
+      const acceptedUnknown = ['protected-accepted-unknown', 'protected-accepted-unknown-late', 'protected-accepted-failed-slow-store'].includes(protectedOutcome);
+      if (!acceptedUnknown && ++protectedReads === 1) {
+        elapsedDuringSubmit += protectedOutcome === 'protected-unconfirmed' ? 800000 : 130000;
+        // A read that starts inside the window and returns the terminal after it.
+        if (protectedOutcome !== 'protected-crossing-unknown')
+          return Response.json({ schemaVersion: 4, hostSessionRef: request.hostSessionRef, executionId: request.executionId, events: [] });
+      }
+      const model = { configVersion: job.runtimeConfigVersion, modelOptionId: job.modelOptionId, modelId: job.modelId, reasoningLevel: job.reasoningLevel };
+      const unknown = { ...base, adapterEventKey: 'status-1', cursor: 'cursor-2', type: 'status', payload: { status: 'unknown' } };
+      // An SDK event stream carries only the status; its model failure stays in the protected journal.
+      const events = acceptedUnknown || ['protected-journal-unknown', 'protected-crossing-unknown'].includes(protectedOutcome) ? [unknown]
+        : protectedOutcome === 'protected-late-rejected'
+        ? [{ ...base, schemaVersion: 2, adapterEventKey: 'operation-1', cursor: 'cursor-1', type: 'operation',
+            payload: { kind: 'model', phase: 'failed', operationRef: 'model-1', attemptRef: 'attempt-1', failureCode: 'request_rejected', durationMs: 37, model } },
+          { ...base, adapterEventKey: 'completed-1', cursor: 'cursor-2', type: 'completed', payload: { status: 'failed' } }]
+        : protectedOutcome === 'protected-late-unknown'
+        ? [{ ...base, schemaVersion: 2, adapterEventKey: 'operation-1', cursor: 'cursor-1', type: 'operation',
+            payload: { kind: 'model', phase: 'unknown', operationRef: 'model-1', attemptRef: 'attempt-1', failureCode: 'dependency_unavailable', durationMs: 110000, model } },
+          unknown]
+        : [{ ...base, adapterEventKey: 'text-1', cursor: 'cursor-1', type: 'text', payload: { delta: 'READY' } },
+          { ...base, adapterEventKey: 'completed-1', cursor: 'cursor-2', type: 'completed', payload: { status: 'completed' } }];
+      return Response.json({ schemaVersion: 4, hostSessionRef: request.hostSessionRef, executionId: request.executionId, events });
+    }
     if (['accepted-failed', 'accepted-failed-foreign'].includes(process.env.ACK_SDK_FIXTURE_OUTCOME)) {
       fs.appendFileSync(path.join(directory,'terminal-read-count'),'1');
       const foreign = process.env.ACK_SDK_FIXTURE_OUTCOME === 'accepted-failed-foreign'
@@ -1333,6 +1534,365 @@ globalThis.fetch = async (url, options) => {
 				rejected.stdout + rejected.stderr,
 				/PRIVATE-JOURNAL-SENTINEL/,
 			);
+		}
+		// A protected sender keeps the original authority after the success window and records the Runtime terminal.
+		const driver = await save(
+			"protected-driver.mjs",
+			`
+import { generateKeyPairSync } from 'node:crypto';
+import { runTemplatePreflightRuntime } from ${JSON.stringify(new URL("../deploy/ack/template-model-preflight-runner.mts", import.meta.url).pathname)};
+const stages = [];
+let receivedAt;
+try {
+  await runTemplatePreflightRuntime(process.argv[2], false, {
+    signingKey: generateKeyPairSync('ed25519').privateKey,
+    setStage: stage => stages.push(stage),
+    startForward: async () => {},
+    async submit(businessRequest) {
+      const response = await fetch('http://127.0.0.1:3003/internal/runtime/v4/turns', {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ businessRequest }) });
+      const body = await response.json();
+      receivedAt = Date.now();
+      // The acceptance CAS write takes four seconds and ends after the window.
+      if (process.env.ACK_SDK_FIXTURE_OUTCOME === 'protected-accepted-failed-slow-store') globalThis.__advanceFixtureClock(4000);
+      // A success-window timer firing while the acceptance is stored must not end the terminal wait.
+      if (process.env.ACK_SDK_FIXTURE_OUTCOME === 'protected-timer-during-store') for (const fire of globalThis.__successWindowTimers) fire();
+      return body;
+    },
+    submitReceivedAt: () => receivedAt,
+  });
+  console.log(JSON.stringify({ passed: true, stages }));
+} catch (error) {
+  console.log(JSON.stringify({ code: error.message, stages }));
+  process.exitCode = 1;
+}
+`,
+		);
+		for (const [outcome, code, terminal] of [
+			[
+				"protected-late-unknown",
+				"TEMPLATE_REAL_MODEL_DEPENDENCY_UNAVAILABLE",
+				{
+					submitStatus: "unknown",
+					modelFailureCode: "dependency_unavailable",
+					modelUnknown: true,
+				},
+			],
+			[
+				"protected-journal-unknown",
+				"TEMPLATE_REAL_MODEL_DEPENDENCY_UNAVAILABLE",
+				{
+					submitStatus: "unknown",
+					modelFailureCode: "dependency_unavailable",
+					modelUnknown: true,
+					journalRead: true,
+				},
+			],
+			[
+				"protected-late-completed",
+				"TEMPLATE_REAL_MODEL_TURN_OVER_WINDOW",
+				{
+					submitStatus: "completed",
+					modelFailureCode: undefined,
+					modelUnknown: false,
+				},
+			],
+			// The submit response itself reports `unknown`; the journal's model operation has no failure code.
+			[
+				"protected-accepted-unknown",
+				"TEMPLATE_REAL_MODEL_DEPENDENCY_UNAVAILABLE",
+				{
+					submitStatus: "unknown",
+					modelFailureCode: undefined,
+					modelUnknown: true,
+					overWindow: false,
+					stage: "accepted-failed",
+				},
+			],
+			// A turn whose submit response completed inside the window passes even when its replay arrives later.
+			["protected-accepted-completed-late-replay", "passed", undefined],
+			// A completion first received after the window is recorded even when no replay confirms it again.
+			[
+				"protected-accepted-completed-over-window",
+				"TEMPLATE_REAL_MODEL_TURN_OVER_WINDOW",
+				{
+					submitStatus: "completed",
+					modelFailureCode: undefined,
+					modelUnknown: false,
+					overWindow: true,
+					replayRead: true,
+					stage: "accepted-failed",
+				},
+			],
+			[
+				"protected-accepted-completed-over-window-503",
+				"TEMPLATE_REAL_MODEL_TURN_OVER_WINDOW",
+				{
+					submitStatus: "completed",
+					modelFailureCode: undefined,
+					modelUnknown: false,
+					overWindow: true,
+					replayRead: false,
+					replayHttpStatus: 503,
+					stage: "accepted-failed",
+				},
+			],
+			[
+				"protected-timer-during-store",
+				"TEMPLATE_REAL_MODEL_TURN_OVER_WINDOW",
+				{
+					submitStatus: "completed",
+					modelFailureCode: undefined,
+					modelUnknown: false,
+				},
+			],
+			// A plain failure received inside the window stays a rejection even when storing it ends after the window.
+			[
+				"protected-accepted-failed-slow-store",
+				"TEMPLATE_REAL_MODEL_PREFLIGHT_REJECTED",
+				{
+					submitStatus: "failed",
+					modelFailureCode: undefined,
+					modelUnknown: false,
+					overWindow: false,
+					stage: "accepted-failed",
+				},
+			],
+			[
+				"protected-accepted-unknown-late",
+				"TEMPLATE_REAL_MODEL_DEPENDENCY_UNAVAILABLE",
+				{
+					submitStatus: "unknown",
+					modelFailureCode: undefined,
+					modelUnknown: true,
+					overWindow: true,
+					stage: "accepted-failed",
+				},
+			],
+			[
+				"protected-crossing-unknown",
+				"TEMPLATE_REAL_MODEL_DEPENDENCY_UNAVAILABLE",
+				{
+					submitStatus: "unknown",
+					modelFailureCode: "dependency_unavailable",
+					modelUnknown: true,
+					overWindow: true,
+					stage: "actual-runtime-events",
+				},
+			],
+			// An over-window failure with another model cause stays a plain rejection.
+			[
+				"protected-late-rejected",
+				"TEMPLATE_REAL_MODEL_PREFLIGHT_REJECTED",
+				{
+					submitStatus: "failed",
+					modelFailureCode: "request_rejected",
+					modelUnknown: false,
+				},
+			],
+			[
+				"protected-unconfirmed",
+				"TEMPLATE_REAL_MODEL_TERMINAL_UNCONFIRMED",
+				undefined,
+			],
+		]) {
+			const output = join(directory, outcome + "-output");
+			const {
+				relayKeyFile: _relay,
+				grantPrivateKeyFile: _grant,
+				...protectedJob
+			} = job;
+			const input = await save(
+				outcome + "-job.json",
+				JSON.stringify({
+					...protectedJob,
+					namespace: "agent-infra",
+					protectedValidationId: "template-validation-" + outcome,
+					outputDirectory: output,
+				}),
+			);
+			const result = spawnSync(
+				process.execPath,
+				["--import", preload, driver, input],
+				{
+					encoding: "utf8",
+					timeout: 15_000,
+					env: {
+						...process.env,
+						ACK_SDK_RUNNER_FIXTURE: fixtureFile,
+						ACK_SDK_FIXTURE_OUTCOME: outcome,
+						AGENT_INFRA_PRODUCTION_PHASE: "apply",
+					},
+				},
+			);
+			const reported = JSON.parse(result.stdout.trim().split("\n").at(-1));
+			if (code === "passed") {
+				assert.equal(result.status, 0, result.stdout + result.stderr);
+				assert.equal(reported.passed, true);
+				const receipt = JSON.parse(
+					await readFile(
+						join(output, "template-model-preflight.receipt.json"),
+						"utf8",
+					),
+				);
+				assert.equal(receipt.replyMatched, true);
+				await assert.rejects(stat(join(output, "terminal-failure.json")), {
+					code: "ENOENT",
+				});
+				continue;
+			}
+			assert.equal(result.status, 1, result.stdout + result.stderr);
+			assert.equal(reported.code, code, result.stdout + result.stderr);
+			assert.ok(
+				reported.stages.includes(terminal?.stage ?? "terminal-wait"),
+				reported.stages.join(","),
+			);
+			if (!terminal) {
+				await assert.rejects(stat(join(output, "terminal-failure.json")), {
+					code: "ENOENT",
+				});
+				continue;
+			}
+			const raw = await readFile(join(output, "terminal-failure.json"), "utf8");
+			const recorded = JSON.parse(raw);
+			assert.equal(recorded.executionId, "template-validation-" + outcome);
+			assert.equal(recorded.hostSessionRef, "host-session");
+			assert.equal(recorded.overWindow, terminal.overWindow ?? true);
+			assert.equal(recorded.modelUnknown, terminal.modelUnknown);
+			assert.equal(recorded.submitStatus, terminal.submitStatus);
+			assert.equal(recorded.modelFailureCode, terminal.modelFailureCode);
+			if (terminal.journalRead) assert.equal(recorded.journalRead, true);
+			if (terminal.replayRead !== undefined)
+				assert.equal(recorded.replayRead, terminal.replayRead);
+			if (terminal.replayHttpStatus)
+				assert.equal(recorded.replayHttpStatus, terminal.replayHttpStatus);
+			assert.doesNotMatch(
+				raw + result.stdout + result.stderr,
+				/PRIVATE-JOURNAL-SENTINEL|synthetic-relay-key|synthetic-service-token/,
+			);
+		}
+		// Only the runner's terminal deadline bounds the production submit, so a submit response after Undici's default timeouts is recorded.
+		const productionDriver = await save(
+			"protected-production-driver.mjs",
+			`
+import { generateKeyPairSync } from 'node:crypto';
+import fs from 'node:fs';
+import { persistProtectedTemplateFailure, runProtectedTemplateRuntime } from ${JSON.stringify(new URL("../deploy/ack/template-preflight-production.ts", import.meta.url).pathname)};
+const job = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+const { pod } = JSON.parse(fs.readFileSync(process.env.ACK_SDK_RUNNER_FIXTURE, 'utf8'));
+const stages = [];
+const ledger = [];
+let submission;
+const store = {
+  async registerReceiverProbe() { ledger.push('receiver-probe'); },
+  async recordReceiverDenial() { ledger.push('receiver-denial'); },
+  async registerSubmission(_tuple, _reservationRef, actual) {
+    submission = { ref: 'submission-1', actual };
+    ledger.push('submission');
+    return { status: 'send', submission };
+  },
+  async recordAcceptance(_tuple, _ref, accepted) {
+    submission.accepted = accepted;
+    ledger.push('acceptance');
+  },
+  async read() { return { status: 'existing', attempt: { reservationRef: 'reservation-1', submission } }; },
+  async recordFailureEvidence(_tuple, _ref, _evidence, status) { ledger.push('failure:' + status); },
+};
+const measurement = { store, tuple: {}, reservationRef: 'reservation-1', validationId: job.protectedValidationId };
+let code;
+try {
+  await runProtectedTemplateRuntime({
+    generatedJob: process.argv[2], privateKey: generateKeyPairSync('ed25519').privateKey, measurement,
+    podUid: pod.metadata.uid, podName: job.containerName, authorizationSha256: 'a'.repeat(64),
+    job: { agentId: job.agentId, grantIssuer: job.grantIssuer, grantKeyId: job.grantKeyId, modelOptionId: job.modelOptionId,
+      reasoningLevel: job.reasoningLevel, runtimeBaseUrl: job.runtimeBaseUrl, workerId: job.workerId },
+    serviceToken: 'synthetic-service-token', relayCredential: 'fixture-relay-credential',
+    setStage: stage => stages.push(stage),
+    startForward: async () => {}, preserveOriginalReceiver() {}, checkReceiver() {}, checkSend() {},
+  });
+} catch (error) {
+  code = error.message;
+}
+// The failure path stores the recorded terminal against the original submission.
+await persistProtectedTemplateFailure(measurement, { outputDirectory: job.outputDirectory, sourceCommit: job.sourceCommit, imageDigest: job.imageDigest })
+  .catch(() => ledger.push('unrecorded'));
+console.log(JSON.stringify({ code, stages, ledger }));
+`,
+		);
+		for (const [outcome, code, stage, ledger] of [
+			// The submit response reports the Runtime's unknown terminal 360 s after it was sent.
+			[
+				"protected-production-late-unknown",
+				"TEMPLATE_REAL_MODEL_DEPENDENCY_UNAVAILABLE",
+				"accepted-failed",
+				["acceptance", "failure:failed"],
+			],
+			// No submit response arrives before the terminal deadline; the runner ends the submit and the original attempt stays unknown.
+			[
+				"protected-production-submit-unconfirmed",
+				"TEMPLATE_REAL_MODEL_TERMINAL_UNCONFIRMED",
+				"runtime-submit",
+				["unrecorded"],
+			],
+		]) {
+			const output = join(directory, outcome + "-output");
+			const {
+				relayKeyFile: _relay,
+				grantPrivateKeyFile: _grant,
+				...protectedJob
+			} = job;
+			const input = await save(
+				outcome + "-job.json",
+				JSON.stringify({
+					...protectedJob,
+					namespace: "agent-infra",
+					protectedValidationId: "template-validation-" + outcome,
+					outputDirectory: output,
+				}),
+			);
+			const result = spawnSync(
+				process.execPath,
+				["--import", preload, productionDriver, input],
+				{
+					encoding: "utf8",
+					timeout: 30_000,
+					env: {
+						...process.env,
+						ACK_SDK_RUNNER_FIXTURE: fixtureFile,
+						ACK_SDK_FIXTURE_OUTCOME: outcome,
+						AGENT_INFRA_PRODUCTION_PHASE: "apply",
+					},
+				},
+			);
+			assert.equal(result.status, 0, result.stdout + result.stderr);
+			const reported = JSON.parse(result.stdout.trim().split("\n").at(-1));
+			assert.equal(reported.code, code, result.stdout + result.stderr);
+			assert.ok(reported.stages.includes(stage), reported.stages.join(","));
+			assert.deepEqual(reported.ledger, [
+				"receiver-probe",
+				"receiver-denial",
+				"submission",
+				...ledger,
+			]);
+			assert.doesNotMatch(
+				result.stdout + result.stderr,
+				/PRIVATE-JOURNAL-SENTINEL|synthetic-relay-key|synthetic-service-token|fixture-relay-credential/,
+			);
+			if (code === "TEMPLATE_REAL_MODEL_TERMINAL_UNCONFIRMED") {
+				await assert.rejects(stat(join(output, "terminal-failure.json")), {
+					code: "ENOENT",
+				});
+				continue;
+			}
+			const recorded = JSON.parse(
+				await readFile(join(output, "terminal-failure.json"), "utf8"),
+			);
+			assert.equal(recorded.executionId, "template-validation-" + outcome);
+			assert.equal(recorded.hostSessionRef, "host-session");
+			assert.equal(recorded.submitStatus, "unknown");
+			assert.equal(recorded.overWindow, true);
+			assert.equal(recorded.modelUnknown, true);
+			assert.equal(recorded.modelFailureCode, "dependency_unavailable");
 		}
 	} finally {
 		await rm(directory, { recursive: true, force: true });
