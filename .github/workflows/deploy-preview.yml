@@ -122,7 +122,7 @@ jobs:
     needs: precheck_browser_site
     if: github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected && contains(fromJSON('["p1","p2","p3","p4","p5"]'), inputs.slot || 'p1') && inputs.command == 'deploy'
     runs-on: ubuntu-24.04
-    timeout-minutes: 110
+    timeout-minutes: 360
     permissions:
       contents: read
       actions: write
@@ -135,22 +135,27 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
+        timeout-minutes: 5
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: 24
           package-manager-cache: false
+        timeout-minutes: 5
       - name: Freeze parent source
+        timeout-minutes: 30
         env:
           GH_TOKEN: ${{ github.token }}
           PREVIEW_SITE_PRECHECK: ${{ needs.precheck_browser_site.outputs.site_precheck }}
         run: node deploy/ack/preview-release.ts prepare "$RUNNER_TEMP/preview-parent-source.json"
       - name: Upload parent source receipt
+        timeout-minutes: 5
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v4.6.2
         with:
           name: preview-parent-source-${{ github.run_attempt }}
           path: ${{ runner.temp }}/preview-parent-source.json
           if-no-files-found: error
       - name: Resolve preview images
+        timeout-minutes: 305
         id: images
         env:
           GH_TOKEN: ${{ github.token }}
@@ -160,6 +165,7 @@ jobs:
           node deploy/ack/preview-release.ts "$RUNNER_TEMP/preview-release.json"
           node -e 'const fs=require("node:fs");fs.appendFileSync(process.env.GITHUB_OUTPUT,"release="+fs.readFileSync(process.argv[1],"base64")+"\n")' "$RUNNER_TEMP/preview-release.json"
       - name: Upload resolved preview release
+        timeout-minutes: 5
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: preview-release-${{ github.run_attempt }}

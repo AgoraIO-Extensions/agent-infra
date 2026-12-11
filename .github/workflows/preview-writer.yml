@@ -26,7 +26,7 @@ jobs:
         name: Download trusted executor code
         env:
           EXECUTOR_SOURCE_SHA: ${{ github.sha }}
-        run: |
+        run: &trusted_executor_run |
           set -euo pipefail
           [[ "$EXECUTOR_SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]
           archive="$RUNNER_TEMP/executor.tar.gz"
@@ -64,7 +64,7 @@ jobs:
     if: github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected && github.workflow_ref == 'AgoraIO-Extensions/agent-infra/.github/workflows/deploy-preview.yml@refs/heads/main' && contains(fromJSON('["p1","p2","p3","p4","p5"]'), github.event.inputs.slot || 'p1') && github.event.inputs.command == 'deploy'
     runs-on: agent-infra-mirror
     environment: internal-registry-mirror
-    timeout-minutes: 90
+    timeout-minutes: 135
     concurrency: &p1_registry_queue
       group: registry-preview-p1
       queue: max
@@ -74,10 +74,16 @@ jobs:
     outputs:
       attempt: ${{ steps.ensure.outputs.attempt }}
     steps:
-      - *trusted_executor
+      - name: Download trusted executor code
+        timeout-minutes: 7
+        env:
+          EXECUTOR_SOURCE_SHA: ${{ github.sha }}
+        run: *trusted_executor_run
       - name: Install mirror tools
+        timeout-minutes: 35
         run: bash .github/scripts/install-mirror-tools.sh
       - name: Ensure admitted preview images
+        timeout-minutes: 90
         id: ensure
         env:
           PREVIEW_RELEASE: ${{ inputs.release }}

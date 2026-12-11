@@ -282,10 +282,16 @@ esac\n`,
 			return JSON.stringify(files.get(artifact.id).value);
 		},
 	};
+	let clock = 0;
+	const now = () => clock;
+	const advance = (wait) => (ms) => {
+		clock += ms;
+		return wait(ms);
+	};
 	const execute = (wait = () => assert.fail("unexpected poll")) =>
-		previewRelease(output, env, actions, wait);
+		previewRelease(output, env, actions, advance(wait), now);
 	const select = (wait = () => assert.fail("unexpected poll")) =>
-		preparePreviewRelease(parentFile, env, actions, wait);
+		preparePreviewRelease(parentFile, env, actions, advance(wait), now);
 	const previousPrepare = () => {
 		const run = { ...prepare, id: 70 };
 		prior.push(run);
@@ -676,6 +682,25 @@ for (const status of ["completed", "in_progress"]) {
 	);
 }
 
+test("freeze selects a trusted prepare receipt that becomes visible after 25 minutes", async (t) => {
+	const f = fixture(t);
+	f.prior.push(f.prepare);
+	f.prepare.status = "in_progress";
+	f.prepare.conclusion = null;
+	const artifacts = f.prepareArtifacts.splice(0);
+	let waited = 0;
+	await f.select((ms) => {
+		waited += ms;
+		if (waited >= 26 * 60_000) f.prepareArtifacts.push(...artifacts);
+	});
+	assert.equal(waited, 26 * 60_000);
+	assert.equal(
+		JSON.parse(readFileSync(f.parentFile)).prepareRunId,
+		f.prepare.id,
+	);
+	assert.deepEqual(f.dispatches, []);
+});
+
 function rerun(f) {
 	const first = f.prepare;
 	const second = {
@@ -846,6 +871,44 @@ test("a timeout after submitting leaves the dispatch unconfirmed and prevents a 
 	assert.equal(existsSync(f.parentFile), false);
 });
 
+for (const useFullJobBudget of [false, true]) {
+	test(`the parent observes a queued mirror with ${useFullJobBudget ? "the full runner budget" : "the recorded bootstrap delays"}`, async (t) => {
+		const f = fixture(t);
+		const workflow = parse(
+			readFileSync(".github/workflows/mirror-images.yml", "utf8"),
+		);
+		const mirrorJobSeconds = workflow.jobs.mirror["timeout-minutes"] * 60;
+		const registryWorkSeconds = (10 + 75 + 2) * 60;
+		const observedDelays = 23 * 60 + 12 + 41;
+		const elapsedSeconds = useFullJobBudget
+			? mirrorJobSeconds - 1
+			: observedDelays + registryWorkSeconds + 60;
+		assert(
+			elapsedSeconds > 90 * 60,
+			"the old job cancels before the receipt is ready",
+		);
+		assert(
+			mirrorJobSeconds > elapsedSeconds,
+			"the job must survive through receipt upload",
+		);
+
+		f.mirrors[0] = { ...f.mirror, status: "queued", conclusion: null };
+		const queueSeconds = 30 * 60;
+		let waited = 0;
+		await f.execute((ms) => {
+			waited += ms / 1000;
+			if (waited < queueSeconds) return;
+			f.mirrors[0] =
+				waited < queueSeconds + elapsedSeconds
+					? { ...f.mirror, status: "in_progress", conclusion: null }
+					: f.mirror;
+		});
+		assert(waited >= queueSeconds + elapsedSeconds);
+		assert.equal(existsSync(f.output), true);
+		assert.deepEqual(f.mirrorDispatches, []);
+	});
+}
+
 test("waits for the automatic mirror and ignores unrelated, premature and lookalike runs", async (t) => {
 	const f = fixture(t);
 	f.mirrors.splice(
@@ -922,16 +985,16 @@ test("a parent retry spends the existing budget on a historical manual mirror wi
 	const manual = addManualMirror(f, 82, 5, f.receipt);
 	const jobsPath = `actions/runs/${manual.id}/attempts/1/jobs?per_page=100`;
 	f.replies.get(jobsPath)[0].jobs[0].steps = [];
-	let waits = 0;
+	let waited = 0;
 
 	await assert.rejects(
-		f.execute(() => {
-			waits++;
+		f.execute((ms) => {
+			waited += ms;
 		}),
 		/PREVIEW_CHILD_TIMEOUT/,
 	);
 
-	assert.equal(waits, 199);
+	assert.equal(waited, 210 * 60_000);
 	assert.deepEqual(f.mirrorDispatches, []);
 	assert.equal(existsSync(f.output), false);
 });
@@ -1306,7 +1369,7 @@ test("a missing mirror retries polling after one fallback dispatch", async (t) =
 	let waits = 0;
 	await assert.rejects(
 		f.execute(() => {
-			assert(++waits <= 200);
+			assert(++waits <= 420);
 		}),
 		/PREVIEW_CHILD_TIMEOUT/,
 	);
@@ -1365,6 +1428,32 @@ test("selected prepare waits for queued metadata before accepting the completed 
 	});
 	assert.equal(waits, 2);
 	assert.equal(existsSync(f.output), true);
+});
+
+test("the parent observes the full build chain and mirror after bounded queues", async (t) => {
+	const f = fixture(t);
+	const workflow = parse(
+		readFileSync(".github/workflows/prepare-preview-images.yml", "utf8"),
+	);
+	const buildMinutes = ["plan", "registry_target", "build"].reduce(
+		(total, job) => total + workflow.jobs[job]["timeout-minutes"],
+		0,
+	);
+	assert.equal(buildMinutes, 65);
+	const buildObservedMs = (buildMinutes + 10 + 4.5) * 60_000;
+	const mirrorObservedMs = (175 + 15 + 4.5) * 60_000;
+	f.replies.set("actions/runs/71", { id: 71, status: "queued" });
+	f.mirrors[0] = { ...f.mirror, status: "queued", conclusion: null };
+
+	let waited = 0;
+	await f.execute((ms) => {
+		waited += ms;
+		if (waited >= buildObservedMs) f.replies.set("actions/runs/71", f.prepare);
+		if (waited >= buildObservedMs + mirrorObservedMs) f.mirrors[0] = f.mirror;
+	});
+	assert.equal(waited, buildObservedMs + mirrorObservedMs);
+	assert.equal(existsSync(f.output), true);
+	assert.deepEqual(f.mirrorDispatches, []);
 });
 
 const digestError =
@@ -1518,6 +1607,13 @@ for (const [label, change, error] of [
 			f.mirrorArtifacts.push(f.mirrorArtifacts[0]);
 		},
 		/PREVIEW_ARTIFACT_INVALID/,
+	],
+	[
+		"passed receipt with only seven images",
+		(f) => {
+			f.receipt.images.splice(7);
+		},
+		digestError,
 	],
 	[
 		"missing custom base",
