@@ -1,13 +1,14 @@
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { spawn, spawnSync } from "node:child_process";
-import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, lstatSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, lstatSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { isDeepStrictEqual } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { oidcKubeconfig } from "./github-oidc-credential.ts";
+import { appExecutorSupport, dispatchSha, runAppExecutor } from "./app-executor.ts";
 import { exportSnapshot, pack, parseStatus, preflightCapacityInputSha256, profileKey, readMountedInputs, restore, snapshotAdoptionKeys, unpack, type ResultSnapshot } from "./preflight-results.ts";
 import { createPreflightAttemptStore, measurementTupleKey, preflightResultByteLimit, type MeasurementTuple, type OriginalReservationSnapshot, type PreflightAttempt } from "./preflight-attempts.ts";
 import { observeClosedOriginalSender, observeOriginalCleanup, observeOriginalMeasurement, reconcileProductionPreflightBatch } from "./production-template-readback.ts";
@@ -36,6 +37,7 @@ import type { AdministratorPublicationState } from "./production-publication-adm
 // runner. The job authenticates to the API server with its GitHub OIDC token and reads the
 // deployment repository key and acceptance accounts from a cluster Secret; nothing comes from
 // GitHub Secrets. Deploy planning reads the release. Standalone acceptance exercises its designated test Agents.
+// deploy, diff, verify and accept hand the run over to the App source commit's executor (workflow Spec §10.3 「源码传输」).
 //
 // Workflow logs, the Summary and artifacts of this public repository are public. Command output
 // (manifests, diffs, Pod and node addresses, internal hosts) therefore goes to a log Secret in the
@@ -73,6 +75,7 @@ export type Receipt = {
 	phase: Phase;
 	command?: Command;
 	run?: { id: string; attempt: string };
+	executor?: { dispatchSha: string; sha: string; relation: "app-source" | "dispatch-transition" | "dispatch" };
 	helmCommit?: string;
 	deploymentRepositoryLayout?: string[];
 	sourceSha?: string;
@@ -216,8 +219,8 @@ export function parseInputs(env: Record<string, string | undefined>): Inputs {
 	const resume = /^([1-9]\d{0,14})\/([1-9]\d{0,5})$/u.exec(recovery);
 	if (recovery && (!resume || command !== "deploy" || helmCommit || version || revision))
 		throw new DeployError("DEPLOY_INPUT_INVALID", "resume requires deploy and the original run/attempt, with no target overrides");
-	if (version && (!/^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u.test(version) || !["diff", "deploy"].includes(command)))
-		throw new DeployError("DEPLOY_INPUT_INVALID", "version must be vX.Y.Z and is only for diff or deploy");
+	if (version && (!/^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u.test(version) || !["diff", "deploy", "verify"].includes(command)))
+		throw new DeployError("DEPLOY_INPUT_INVALID", "version must be vX.Y.Z and is only for diff, deploy or verify");
 	if (command === "rollback" && !/^[1-9]\d{0,8}$/u.test(revision))
 		throw new DeployError("DEPLOY_INPUT_INVALID", "rollback needs revision, a positive Helm revision number");
 	if (command !== "rollback" && revision !== "") throw new DeployError("DEPLOY_INPUT_INVALID", "revision is only for rollback");
@@ -250,6 +253,8 @@ export function sourceNeeds(command: Command): { checkout: boolean; build: boole
 export function sourceCheckoutSha(command: Command, releaseSha: string, publicSha?: string): string {
 	return command === "rollback" && sha40.test(publicSha ?? "") ? publicSha ?? releaseSha : releaseSha;
 }
+
+export const usesAppExecutor = (command: Command) => command === "deploy" || command === "diff" || command === "verify" || command === "accept";
 
 export function planApproval(command: Command, gateReasons: string[] = []): { required: boolean; reasons: string[] } {
 	const reasons = command === "rollback" ? ["rollback", ...gateReasons] : command === "deploy" ? gateReasons : [];
@@ -436,6 +441,11 @@ export function deploymentRepositoryLayout(root: string): string[] {
 }
 
 const markdownPath = (path: string) => path.replace(/[^a-zA-Z0-9./ _-]/gu, (char) => `&#${char.codePointAt(0)};`);
+const relationText = {
+	"app-source": "App source",
+	"dispatch-transition": "dispatch commit; the App source predates its own executor",
+	dispatch: "dispatch commit",
+} as const;
 
 export function summaryMarkdown(receipt: Receipt): string {
 	const lines = [
@@ -448,6 +458,8 @@ export function summaryMarkdown(receipt: Receipt): string {
 		`| App source SHA | ${receipt.sourceSha ?? "unknown"} |`,
 		`| Helm revision | ${receipt.revisionBefore ?? "unknown"}${receipt.revisionAfter !== undefined ? ` → ${receipt.revisionAfter}` : ""} |`,
 	];
+	if (receipt.executor) lines.push(`| Dispatch commit | ${receipt.executor.dispatchSha} |`,
+		`| Executor commit | ${receipt.executor.sha} (${relationText[receipt.executor.relation]}) |`);
 
 	if (receipt.deploymentRepositoryLayout) {
 		const outside = receipt.deploymentRepositoryLayout.map((path) => `<code>${markdownPath(path)}</code>`);
@@ -574,6 +586,8 @@ type Context = {
 	deploymentHistory?: ReturnType<typeof deploymentRepositoryHistory>;
 	verifiedHelmMain?: string;
 	evaluationInput?: ReturnType<typeof readProductionEvaluationInput>;
+	appExecutor?: { sha: string; tree: string; root: string };
+	dispatchOutput?: { buffer: string; target: string };
 };
 
 /** Runs a command with its stderr in the private log; stdout is returned, never printed. */
@@ -1208,7 +1222,14 @@ function prepareRelease(context: Context, lane: ProductionLane): void {
 		// private receipts when every running standard image matches, never lane.json's version pin.
 		release = validateDeploymentRelease(JSON.parse(readFileSync(join(context.helm, "agent-infra", "environments", "prod", "release-migration.json"), "utf8")));
 	}
-	if (!context.inputs.version) {
+	// verify reads back the deployed revision; a version only names that deployed publication.
+	if (command === "verify" && context.inputs.version) {
+		const deployed = live.deploymentRelease && validateDeploymentRelease(live.deploymentRelease);
+		if (!deployed || !isDeepStrictEqual([deployed.source, deployed.manifests], [release.source, release.manifests]))
+			throw new DeployError("DEPLOY_VERSION_INVALID", "verify accepts only the deployed version");
+		release = { ...deployed, version: release.version };
+	}
+	if (!context.inputs.version || command === "verify") {
 		const roles: Record<string,string> = {web:"web",platformApi:"api",platformWorker:"worker",enterpriseDirectorySync:"directory"};
 		const matches = (ref: unknown, image: {repository:string;digest:string}) => typeof ref === "string" && ref.endsWith(`/${image.repository.split("/").at(-1)}@${image.digest}`);
 		for (const [key,role] of Object.entries(roles))
@@ -1265,7 +1286,7 @@ function resolveLogNamespace(context: Context): string {
 
 function prepareNetworkPolicyVerifier(context: Context): void {
 	if (context.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE) return;
-	// Both jobs have verified this archive against github.sha before they run the executor.
+	// Both jobs verified this archive against the running executor's commit.
 	const workspace = context.env.GITHUB_WORKSPACE;
 	const metadata = JSON.parse(readFileSync(join(context.env.RUNNER_TEMP!, "executor-commit.json"), "utf8"));
 	if (!workspace?.startsWith("/") || !sha40.test(context.env.GITHUB_SHA ?? "") || metadata.sha !== context.env.GITHUB_SHA || !sha40.test(metadata.tree?.sha ?? ""))
@@ -1295,6 +1316,76 @@ function buildExecutorVerifierDependencies(context: Context): void {
 	const packages = ["--filter", "@agent-infra/contracts", "--filter", "@agent-infra/platform-core"];
 	capture(context, "pnpm", ["install", "--frozen-lockfile", "--ignore-scripts", "--filter", "agent-infra", ...packages], { env, cwd });
 	capture(context, "pnpm", [...packages, "run", "build"], { env, cwd });
+}
+
+function recordExecutor(context: Context, relation: NonNullable<Receipt["executor"]>["relation"], sha = context.env.GITHUB_SHA ?? ""): void {
+	const dispatch = dispatchSha(context.env) ?? "";
+	if (sha40.test(dispatch) && sha40.test(sha)) context.receipt.executor = { dispatchSha: dispatch, sha, relation };
+}
+
+/** Spec §10.3 「源码传输」: true when the verified App source must finish this run with its own executor. */
+function selectAppExecutor(context: Context, sourceSha: string): boolean {
+	const executorSha = context.env.GITHUB_SHA ?? "";
+	if (context.env.AGENT_INFRA_DISPATCH_SHA !== undefined) {
+		if (sourceSha !== executorSha)
+			throw new DeployError("DEPLOY_RELEASE_MOVED", "the selected App source is not this App source executor; start a new run");
+		return false;
+	}
+	if (sourceSha === executorSha) {
+		recordExecutor(context, "app-source");
+		return false;
+	}
+	// An App source that predates its own executor still has to be on protected main.
+	const comparison = JSON.parse(capture(context, "gh", ["api", `repos/AgoraIO-Extensions/agent-infra/compare/${sourceSha}...main`]));
+	if (!["ahead", "identical"].includes(comparison.status)) throw new DeployError("DEPLOY_VERSION_INVALID", "App source is not on main");
+	const support = appExecutorSupport(context.source, "production");
+	if (support === "absent") {
+		recordExecutor(context, "dispatch-transition");
+		return false;
+	}
+	if (support === "unsupported")
+		throw new DeployError("DEPLOY_EXECUTOR_SOURCE_UNSUPPORTED", "the App source declares an executor protocol this dispatch commit does not run");
+	const tree = capture(context, "git", ["--no-replace-objects", "-C", context.source, "rev-parse", "HEAD^{tree}"]).trim();
+	if (!sha40.test(tree)) throw new DeployError("DEPLOY_EXECUTOR_SOURCE_INVALID", "the App source executor tree is unavailable");
+	context.appExecutor = { sha: sourceSha, tree, root: context.source };
+	return true;
+}
+
+function flushDispatchOutput(context: Context): void {
+	const pending = context.dispatchOutput;
+	if (!pending) return;
+	delete context.dispatchOutput;
+	appendFileSync(pending.target, readFileSync(pending.buffer));
+	context.env.GITHUB_OUTPUT = pending.target;
+}
+
+/** Apply runs only the executor commit that finished its Plan. */
+function bindPlannedExecutor(context: Context): void {
+	const executor = context.env.GITHUB_SHA ?? "";
+	if (context.phase === "plan") output(context, "executor_sha", executor);
+	else if (!sha40.test(executor) || context.env.PLANNED_EXECUTOR_SHA !== executor)
+		throw new DeployError("DEPLOY_EXECUTOR_CHANGED", "the executor commit differs from the Plan; start a new run");
+}
+
+/** The App source executor repeats the run from its own commit; its receipt is this step's receipt. */
+async function runAppSourceExecutor(context: Context, phase: Phase, env: NodeJS.ProcessEnv): Promise<number | undefined> {
+	const { sha, tree, root } = context.appExecutor!;
+	const temp = join(env.RUNNER_TEMP!, "app-executor");
+	rmSync(temp, { recursive: true, force: true });
+	mkdirSync(temp, { mode: 0o700 });
+	const workspace = join(temp, "workspace");
+	renameSync(root, workspace);
+	writeFileSync(join(temp, "executor-commit.json"), JSON.stringify({ sha, tree: { sha: tree } }), { mode: 0o600 });
+	const executor = realpathSync(workspace);
+	console.log(`Running the App source executor ${sha}`);
+	// The receipt names the App source executor once its process has started, even if it then writes no receipt.
+	const status = await runAppExecutor(join(executor, "deploy", "ack", "production-deploy.ts"), [phase], {
+		...env, GITHUB_SHA: sha, GITHUB_WORKSPACE: executor, RUNNER_TEMP: temp, AGENT_INFRA_DISPATCH_SHA: dispatchSha(context.env),
+	}, executor, () => recordExecutor(context, "app-source", sha));
+	const childReceipt = join(temp, "deploy-receipt.json");
+	if (!existsSync(childReceipt)) return undefined;
+	writeFileSync(join(env.RUNNER_TEMP!, "deploy-receipt.json"), readFileSync(childReceipt), { mode: 0o600 });
+	return status === 0 ? 0 : 1;
 }
 
 function connect(context: Context): void {
@@ -1437,6 +1528,8 @@ function connect(context: Context): void {
 	const checkoutSha = sourceCheckoutSha(context.inputs.command, sourceSha, context.env.GITHUB_SHA);
 	capture(context, process.execPath, [fileURLToPath(new URL("./source-checkout.ts", import.meta.url)), checkoutSha, context.source]);
 	context.env.AGENT_INFRA_SOURCE_WORKTREE = context.source;
+	// Spec §10.3 「源码传输」: from here the verified App source runs its own executor.
+	if (usesAppExecutor(context.inputs.command) && selectAppExecutor(context, sourceSha)) return;
 	if (context.inputs.command === "diff" || ordinaryDeploy) {
 		const path = "deploy/ack/chart/files/template-publication.mjs";
 		const git = (args: string[]) => capture(context, "git", ["--no-replace-objects", "-C", context.source, ...args]);
@@ -1633,15 +1726,17 @@ async function verifyProductionPreflightCutover(context: Context, tuples: Measur
 
 function readProductionMeasurementPlan(context: Context, optional = false): Receipt | undefined {
 	const run = context.receipt.run;
-	const { GITHUB_SHA, GITHUB_REPOSITORY_ID, PLANNED_ARTIFACT_ID, PLANNED_ARTIFACT_DIGEST } = context.env;
+	const { GITHUB_REPOSITORY_ID, PLANNED_ARTIFACT_ID, PLANNED_ARTIFACT_DIGEST } = context.env;
+	// This run's native Plan names its dispatch commit.
+	const dispatch = dispatchSha(context.env);
 	if (optional && !PLANNED_ARTIFACT_ID && !PLANNED_ARTIFACT_DIGEST) return;
 	const planDigest = PLANNED_ARTIFACT_DIGEST?.replace(/^sha256:/u, "");
-	if (!run || !GITHUB_SHA || !planDigest || !/^[a-f0-9]{64}$/u.test(planDigest))
+	if (!run || !dispatch || !planDigest || !/^[a-f0-9]{64}$/u.test(planDigest))
 		throw new DeployError("DEPLOY_PREFLIGHT_PROTECTION_UNAVAILABLE", "the original approved production measurement plan is unavailable");
 	const reader = previewArtifactReader(context.env, context.env.GH_TOKEN, context.work);
 	const artifact = reader.readVerified(Number(run.id), `deploy-plan-receipt-${run.attempt}`, "deploy-receipt.json");
 	if (artifact?.id !== Number(PLANNED_ARTIFACT_ID) || artifact.digest !== `sha256:${planDigest}` ||
-		artifact.run?.id !== Number(run.id) || artifact.run.head_sha !== GITHUB_SHA || artifact.run.head_branch !== "main" ||
+		artifact.run?.id !== Number(run.id) || artifact.run.head_sha !== dispatch || artifact.run.head_branch !== "main" ||
 		artifact.run.repository_id !== Number(GITHUB_REPOSITORY_ID) || artifact.run.head_repository_id !== Number(GITHUB_REPOSITORY_ID))
 		throw new DeployError("DEPLOY_PREFLIGHT_PROTECTION_UNAVAILABLE", "the native production Plan receipt could not be verified");
 	const plan = JSON.parse(artifact.text) as Receipt;
@@ -2364,7 +2459,7 @@ function administratorMigrations(context: Context, kubectl: (args: string[], inp
 function readProtectedPublicationPlanArtifact(context: Context, reader: ReturnType<typeof previewArtifactReader>, planSha256: string,
 	stage: "administratorPreparation" | "forwardPublication") {
 	const run = context.receipt.run;
-	const executor = context.env.GITHUB_SHA;
+	const executor = dispatchSha(context.env);
 	const repositoryId = Number(context.env.GITHUB_REPOSITORY_ID);
 	const id = Number(context.env.PLANNED_ARTIFACT_ID);
 	const digest = `sha256:${context.env.PLANNED_ARTIFACT_DIGEST?.replace(/^sha256:/u, "")}`;
@@ -3688,11 +3783,31 @@ export async function main(phase: string, env: NodeJS.ProcessEnv = process.env):
 	// The chart and release receipt come only from this run.
 	delete context.env.AGENT_INFRA_CHART_DIR;
 	delete context.env.AGENT_INFRA_RELEASE_FILE;
+	let handedOff = false;
 	try {
 		context.inputs = parseInputs(env);
 		receipt.command = context.inputs.command;
+		const delegated = env.AGENT_INFRA_DISPATCH_SHA !== undefined;
+		if (delegated && (!usesAppExecutor(context.inputs.command) || !sha40.test(env.AGENT_INFRA_DISPATCH_SHA ?? "") || !sha40.test(env.GITHUB_SHA ?? "")))
+			throw new DeployError("DEPLOY_EXECUTOR_SOURCE_INVALID", "only deploy, diff, verify and accept run from an App source executor");
+		recordExecutor(context, delegated ? "app-source" : "dispatch");
+		// Outputs of a run that may move to the App source executor wait until this process keeps the run.
+		if (usesAppExecutor(context.inputs.command) && !delegated && context.env.GITHUB_OUTPUT) {
+			const buffer = join(work, "dispatch-output");
+			writeFileSync(buffer, "", { mode: 0o600 });
+			context.dispatchOutput = { buffer, target: context.env.GITHUB_OUTPUT };
+			context.env.GITHUB_OUTPUT = buffer;
+		}
 		if (agentVolumeCommand(context.inputs.command)) requireAgentVolumeExecutor(context.env);
 		connect(context);
+		if (context.appExecutor) {
+			const status = await runAppSourceExecutor(context, phase, env);
+			if (status === undefined) throw new DeployError("DEPLOY_EXECUTOR_FAILED", "the App source executor wrote no receipt");
+			handedOff = true;
+			return status;
+		}
+		flushDispatchOutput(context);
+		bindPlannedExecutor(context);
 		if (agentVolumeCommand(context.inputs.command)) await reclaimAgentVolumes(context);
 		else if (retirementCommand(context.inputs.command)) await legacyReceiverRetirement(context);
 		else if (phase === "plan") await plan(context);
@@ -3709,12 +3824,15 @@ export async function main(phase: string, env: NodeJS.ProcessEnv = process.env):
 		console.error(receipt.error);
 	} finally {
 		for (const file of Object.values(networkEvidenceFiles)) rmSync(join(work, file), { force: true });
-		if (!volumeRun) await storeLog(context);
-		const publicReceipt = volumeRun ? agentVolumePublicReceipt(command, receipt) : receipt;
-		writeFileSync(join(temp, "deploy-receipt.json"), `${JSON.stringify(publicReceipt, null, 2)}\n`, { mode: 0o600 });
-		if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, volumeRun
-			? agentVolumeSummary(agentVolumePublicReceipt(command, receipt))
-			: summaryMarkdown(receipt));
+		if (!handedOff) {
+			flushDispatchOutput(context);
+			if (!volumeRun) await storeLog(context);
+			const publicReceipt = volumeRun ? agentVolumePublicReceipt(command, receipt) : receipt;
+			writeFileSync(join(temp, "deploy-receipt.json"), `${JSON.stringify(publicReceipt, null, 2)}\n`, { mode: 0o600 });
+			if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, volumeRun
+				? agentVolumeSummary(agentVolumePublicReceipt(command, receipt))
+				: summaryMarkdown(receipt));
+		}
 	}
 	return receipt.passed ? 0 : 1;
 }

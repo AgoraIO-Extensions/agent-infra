@@ -77,6 +77,7 @@ jobs:
     outputs:
       helm_commit: ${{ steps.plan.outputs.helm_commit }}
       deploy_identity: ${{ steps.plan.outputs.deploy_identity }}
+      executor_sha: ${{ steps.plan.outputs.executor_sha }}
       release_identity: ${{ steps.plan.outputs.release_identity }}
       session_recovery: ${{ steps.plan.outputs.session_recovery }}
       history_receipt_plan: ${{ steps.plan.outputs.history_receipt_plan }}
@@ -254,6 +255,7 @@ jobs:
           PLANNED_ARTIFACT_DIGEST: ${{ needs.plan.outputs.plan_artifact_digest }}
           PLANNED_HISTORY_RECEIPT: ${{ needs.plan.outputs.history_receipt_plan }}
           PLANNED_HELM_COMMIT: ${{ needs.plan.outputs.helm_commit }}
+          PLANNED_EXECUTOR_SHA: ${{ needs.plan.outputs.executor_sha }}
           PLANNED_REASONS: ${{ needs.plan.outputs.approval_reasons }}
           APPROVAL_RESULT: ${{ needs.approve.result }}
         run: exec node deploy/ack/production-deploy.ts apply

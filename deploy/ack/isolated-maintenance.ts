@@ -26,6 +26,8 @@ import {
 
 import { assertQualificationFresh, assertQualificationJob, qualificationAbsence, qualificationActor, qualificationGuardStamps, readQualificationScope, verifyQualificationWindow } from "./isolated-recovery-qualification.ts";
 
+import { formatQualificationFailure, qualificationFailure, qualificationLifecycleFailureCodes, readQualificationFailure } from "./template-preflight-failure-codes.mjs";
+
 const repository = "AgoraIO-Extensions/agent-infra";
 const namespace = "ack-community-m1-4405";
 const release = "ack4519-d215";
@@ -116,14 +118,66 @@ function command(file: string, args: string[], options: {
 	});
 }
 
-export function renderRecoveryPreparation(kube: (args: string[]) => string, values: string, run: typeof command = command) {
+export function renderRecoveryPreparation(kube: (args: string[]) => string, chart: string, values: string, run: typeof command = command) {
 	const kubeVersion = JSON.parse(kube(["version", "-o", "json"])).serverVersion?.gitVersion;
 	requireValue(typeof kubeVersion === "string" && /^v\d+\.\d+\.\d+(?:[-+][a-zA-Z0-9._+-]+)?$/u.test(kubeVersion),
 		"ADOPTION_SERVER_VERSION_INVALID");
 	return run("helm", [
-		"template", release, join(root, "deploy/ack/chart"), "--namespace", namespace,
+		"template", release, chart, "--namespace", namespace,
 		"--kube-version", kubeVersion, "--is-upgrade", "--no-hooks", "-f", "-",
 	], { input: values, timeout: 90_000 });
+}
+
+export function recoveryHelmUpgrade({
+	directory, kubeconfig, history, planTarget, render, run, helm = "helm",
+}: {
+	directory: string;
+	kubeconfig: string;
+	history: object;
+	planTarget?: () => Promise<{ server: URL; ca?: Buffer; token?: string }>;
+	render: (chart: string, values: string) => string;
+	run: (...args: Parameters<typeof command>) => string | Promise<string>;
+	helm?: string;
+}) {
+	return async (dryRun: boolean, chart: string, values: string, expectedHash?: string) => {
+		if (dryRun && planTarget) {
+			const rendered = documents(render(chart, values));
+			const configurationSecrets = Object.fromEntries(([
+				["api", "agent-infra-api"], ["worker", "agent-infra-worker"],
+			] as const).map(([component, name]) => {
+				const object = rendered.find(object => object.kind === "Deployment" && object.metadata?.name === name);
+				requireValue(object, "ADOPTION_PREPARATION_DRIFT");
+				return [component, configurationMount(object.spec.template.spec, component).name];
+			}));
+			requireValue(new Set(Object.values(configurationSecrets)).size === 2, "ADOPTION_PREPARATION_DRIFT");
+			const { planOriginalRecoveryUpgrade } = await import("./isolated-recovery-helm-plan.ts");
+			return planOriginalRecoveryUpgrade({
+				directory, helm, chart, release, namespace, values, history, configurationSecrets,
+				target: await planTarget(),
+			});
+		}
+		return JSON.parse(await run(helm, [
+			"upgrade", release, chart, "--namespace", namespace, "--kubeconfig", kubeconfig,
+			"--reset-values", "--no-hooks", "--history-max", "0", "-f", "-", "-o", "json",
+			...(dryRun ? ["--dry-run=server"] : [
+				"--wait", "--timeout", "10m", "--post-renderer", process.execPath,
+				"--post-renderer-args", fileURLToPath(new URL("./isolated-publication-assembly.ts", import.meta.url)),
+				"--post-renderer-args", "assert-rendered", "--post-renderer-args", expectedHash!,
+			]),
+		], { input: values, timeout: dryRun ? 90_000 : 630_000 }));
+	};
+}
+
+// Last protected-main snapshot whose adoption writer could omit preparation.
+const lastUnpreparedRecoverySource = "10ad22d9489ed1b0400303133c5af8b52f3503d9";
+
+function verifyUnpreparedRecoverySource(source: string, run: typeof command) {
+	requireValue(sourcePattern.test(source), "ADOPTION_PREPARATION_DRIFT");
+	const comparison = JSON.parse(run("gh", [
+		"api", `repos/${repository}/compare/${source}...${lastUnpreparedRecoverySource}?per_page=1`,
+	]));
+	requireValue(comparison.merge_base_commit?.sha === source && comparison.behind_by === 0 &&
+		["ahead", "identical"].includes(comparison.status), "ADOPTION_PREPARATION_DRIFT");
 }
 
 export async function verifyRecoveryAdoptionRun(proof: RecoveryPreparationProof | RecoveryPlanProof, env: NodeJS.ProcessEnv,
@@ -407,6 +461,7 @@ function safeReceipt(report: Reporter, env: NodeJS.ProcessEnv, selected: string,
 
 type MaintenanceServices = { run: typeof command; caExists: typeof existsSync };
 type Reporter = { stdout: (message: string) => void; stderr: (message: string) => void };
+type QualificationStage = "input-preparation" | "preflight-unknown" | "terminal-evidence";
 
 function assertRepairBase(inputs: Inputs, state: ReturnType<typeof readInstallation>) {
 	const repair = inputs.repair;
@@ -415,7 +470,8 @@ function assertRepairBase(inputs: Inputs, state: ReturnType<typeof readInstallat
 		[repair.previousDigest, repair.runtimeHostDigest].includes(state.liveRuntimeDigest), "STALE_REPAIR");
 }
 
-async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceServices, report: Reporter) {
+async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceServices, report: Reporter,
+	setQualificationStage: (stage: QualificationStage) => void) {
 	assertMaintenanceSource(env);
 	const selected = env.ACK_4405_COMMAND ?? "";
 	const drain = coreDrainCommands.has(selected);
@@ -490,6 +546,7 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 						request, executorSource: env.GITHUB_SHA!, target: { ...inputs.target, sourceCommit: recoveryPublication.source }, directory,
 						approvedIntent: inputs.recoveryQualificationIntent, officialCandidateDigest,
 						verifyProof: proof => verifyRecoveryAdoptionRun(proof, env),
+						verifyUnpreparedSource: source => verifyUnpreparedRecoverySource(source, run),
 						observeSuccessor: () => ({ successorState: "present", installed: baseline }),
 						get: (...args) => args[0] === "secret" && args[1] === candidateReceiptName ? receipt : get(...args),
 						kubectl: coreDrainCatalogReader(secretBytes(secret, "core-drain-catalog-pod.json"), get, scope),
@@ -522,6 +579,7 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 				request, executorSource: env.GITHUB_SHA!, target: { ...inputs.target, sourceCommit: recoveryPublication.source }, directory,
 				approvedIntent: inputs.recoveryQualificationIntent, officialCandidateDigest,
 				verifyProof: proof => verifyRecoveryAdoptionRun(proof, env),
+				verifyUnpreparedSource: source => verifyUnpreparedRecoverySource(source, run),
 				observeSuccessor: () => {
 					const successorState = readHelmSuccessor(kube, 30);
 					return { successorState, installed: successorState === "present" ? readStoredRevision(get, 31) : undefined };
@@ -636,6 +694,15 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 			const current = assertCurrent(initial);
 			requireValue(current.boundRevision === previous.record.version && current.boundReleaseStatus === previous.status &&
 				current.releaseSha256 === previous.digest && isDeepStrictEqual(current.releaseStamp, resourceStamp(previous.secret)), "RESOURCE_CHANGED");
+			const render = (chart: string, values: string) => renderRecoveryPreparation(kube, chart, values, run);
+			const helm = recoveryHelmUpgrade({
+				directory, kubeconfig, history: previous.secret, render, run,
+				planTarget: selected === "plan-codex-recovery" ? async () => ({
+					server: new URL(inClusterKubernetesServer),
+					ca: readFileSync(ca),
+					token: await kubernetesOidcToken(env.KUBERNETES_OIDC_AUDIENCE!),
+				}) : undefined,
+			});
 			let phase: "preflight" | "claim" | "helm" | "consumer-readback" | "activate" = "preflight";
 			try {
 				const result = await recoverOriginalCodex({
@@ -644,37 +711,7 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 					approvedIntent: inputs.recoveryQualificationIntent,
 					previous, get, readRelease,
 					kubectl: (args, input) => run("kubectl", ["--kubeconfig", kubeconfig, ...args], { input, timeout: 330_000 }),
-					helm: async (dryRun, values, expectedHash) => {
-						if (dryRun && selected === "plan-codex-recovery") {
-							const rendered = renderRecoveryPreparation(kube, values, run);
-							const renderedObjects = parseAllDocuments(rendered).map(document => document.toJSON()).filter(Boolean) as RecordValue[];
-							const configurationSecrets = Object.fromEntries(([
-								["api", "agent-infra-api"], ["worker", "agent-infra-worker"],
-							] as const).map(([component, name]) => {
-								const deployment = renderedObjects.find(object => object.kind === "Deployment" && object.metadata?.name === name);
-								requireValue(deployment, "ADOPTION_PREPARATION_DRIFT");
-								return [component, configurationMount(deployment.spec.template.spec, component).name];
-							}));
-							requireValue(new Set(Object.values(configurationSecrets)).size === 2, "ADOPTION_PREPARATION_DRIFT");
-							const { planOriginalRecoveryUpgrade } = await import("./isolated-recovery-helm-plan.ts");
-							return planOriginalRecoveryUpgrade({
-								directory, helm: "helm", chart: join(root, "deploy/ack/chart"), release, namespace, values,
-								history: previous.secret,
-								configurationSecrets,
-								target: { server: new URL(inClusterKubernetesServer), ca: readFileSync(ca), token: await kubernetesOidcToken(env.KUBERNETES_OIDC_AUDIENCE!) },
-							});
-						}
-						return JSON.parse(run("helm", [
-						"upgrade", release, join(root, "deploy/ack/chart"), "--namespace", namespace, "--kubeconfig", kubeconfig,
-						"--reset-values", "--no-hooks", "--history-max", "0", "-f", "-", "-o", "json",
-						...(dryRun ? ["--dry-run=server"] : [
-							"--wait", "--timeout", "10m", "--post-renderer", process.execPath,
-							"--post-renderer-args", fileURLToPath(new URL("./isolated-publication-assembly.ts", import.meta.url)),
-							"--post-renderer-args", "assert-rendered", "--post-renderer-args", expectedHash!,
-						]),
-						], { input: values, timeout: dryRun ? 90_000 : 630_000 }));
-					},
-					render: values => renderRecoveryPreparation(kube, values, run),
+					helm, render,
 					workflowRun: operation,
 					reportProof: proof => report.stdout(JSON.stringify(proof)),
 					verifyProof: proof => verifyRecoveryAdoptionRun(proof, env),
@@ -777,6 +814,7 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 		requireValue(job && (!recovery || scopeFile && claim), "QUALIFICATION_INPUT");
 
 		assertSuccessorNotFound(assertCurrent(initial));
+		if (recovery) setQualificationStage("preflight-unknown");
 		try {
 			run(process.execPath, [fileURLToPath(new URL("./template-model-preflight.mjs", import.meta.url)), job,
 				recovery ? "--codex-recovery-candidate" : "--codex-trial"], {
@@ -787,11 +825,16 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 			});
 		} catch (error) {
 			if (!recovery) throw error;
-			const stderr = error instanceof Error && "status" in error && error.status === 1 &&
-				"stderr" in error && typeof error.stderr === "string" ? error.stderr : "";
-			const code = stderr.length <= 64 && stderr.endsWith("\n") ? stderr.slice(0, -1) : "";
-			throw new MaintenanceError(recoveryPreflightFailureCodes.has(code) ? code : "ACK_4405_MAINTENANCE_FAILED");
+			const status = error instanceof Error && "status" in error ? error.status : undefined;
+			const stderr = error instanceof Error && "stderr" in error ? error.stderr : undefined;
+			const diagnostic = readQualificationFailure(status, stderr);
+			if (diagnostic) throw new MaintenanceError(formatQualificationFailure(diagnostic.stage, diagnostic.code));
+			const code = status === 1 && typeof stderr === "string" && stderr.length <= 64 && stderr.endsWith("\n")
+				? stderr.slice(0, -1) : "";
+			if (recoveryPreflightFailureCodes.has(code)) throw new MaintenanceError(code);
+			throw error;
 		}
+		if (recovery) setQualificationStage("terminal-evidence");
 		const result = recovery ? assertCurrent(initial) : read();
 		if (recovery) assertSuccessorNotFound(result);
 		requireValue(result.boundReleaseStatus === "deployed" && result.boundRevision === initial.boundRevision &&
@@ -820,7 +863,12 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 			modelOperationCount: measurement.modelOperationCount, durationMs: measurement.completedAt - measurement.submittedAt,
 		});
 	} finally {
-		rmSync(directory, { recursive: true, force: true });
+		try {
+			rmSync(directory, { recursive: true, force: true });
+		} catch (error) {
+			if (selected === "qualify-codex-recovery") throw new MaintenanceError(qualificationFailure("cleanup", error));
+			throw error;
+		}
 	}
 }
 
@@ -829,17 +877,23 @@ export async function runMaintenance(
 	report: Reporter = { stdout: console.log, stderr: console.error },
 	services: MaintenanceServices = { run: command, caExists: existsSync },
 ) {
+	const recovery = env.ACK_4405_COMMAND === "qualify-codex-recovery";
+	let stage: QualificationStage = "input-preparation";
 	try {
-		await execute(env, services, report);
+		await execute(env, services, report, value => { stage = value; });
 		return 0;
 	} catch (error) {
 		// Child errors and malformed private input may contain credentials or resource bodies.
 		const safeDrainError = error instanceof Error && coreDrainCommands.has(env.ACK_4405_COMMAND ?? "") &&
 			/^ACK_4405_(?:DRAIN_|BASELINE_OBJECT_)[A-Z_]+$/u.test(error.message);
-		const safeQualificationError = error instanceof Error && env.ACK_4405_COMMAND === "qualify-codex-recovery" &&
-			/^ACK_4405_(?:QUALIFICATION_(?:SCOPE_INVALID|WINDOW_EXPIRED|RESOURCE_OCCUPIED|GUARD_UNVERIFIED|PERMISSION_UNVERIFIED)|CANDIDATE_(?:SLOT_(?:INVALID|CHANGED)|INTENT_INVALID))$/u.test(error.message);
-		report.stderr(error instanceof MaintenanceError || error instanceof RecoveryCandidateError || safeDrainError || safeQualificationError
-			? error.message : "ACK_4405_MAINTENANCE_FAILED");
+		if (recovery && error instanceof Error && qualificationLifecycleFailureCodes.has(error.message)) {
+			report.stderr(qualificationFailure(stage, error));
+			return 1;
+		}
+		const safeQualificationError = error instanceof Error && recovery &&
+			/^ACK_4405_(?:QUALIFICATION_(?:SCOPE_INVALID|RESOURCE_OCCUPIED|GUARD_UNVERIFIED|PERMISSION_UNVERIFIED)|CANDIDATE_(?:SLOT_(?:INVALID|CHANGED)|INTENT_INVALID))$/u.test(error.message);
+		const knownError = error instanceof MaintenanceError || error instanceof RecoveryCandidateError || safeDrainError || safeQualificationError;
+		report.stderr(knownError ? error.message : recovery ? qualificationFailure(stage, error) : "ACK_4405_MAINTENANCE_FAILED");
 		return 1;
 	}
 }

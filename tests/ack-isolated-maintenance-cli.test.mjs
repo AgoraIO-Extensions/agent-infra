@@ -109,6 +109,22 @@ test("the recovery plan requires named history GET and an absent immediate succe
 	}
 });
 
+test("the direct recovery qualification CLI redacts malformed input at the preparing boundary", (t) => {
+	const result = runCli(t, "isolated-maintenance.ts", [], {
+		ACK_4405_COMMAND: "qualify-codex-recovery",
+		FIXTURE_QUALIFICATION_INPUT: "malformed",
+	});
+	assert.equal(result.status, 1);
+	assert.equal(result.stdout, "");
+	assert.equal(
+		result.stderr,
+		"ACK_4405_QUALIFICATION_FAILED stage=input-preparation code=SYNTAX_ERROR\n",
+	);
+	assert.deepEqual(result.calls(), [
+		["kubectl", "get", "namespace", "kube-system", "-o", "json"],
+	]);
+});
+
 test("the direct Node 24 maintenance CLI reaches core-drain and rejects malformed supply", (t) => {
 	const result = runCli(t, "isolated-maintenance.ts", [], {
 		ACK_4405_COMMAND: "plan-core-drain",

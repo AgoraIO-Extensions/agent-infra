@@ -1012,7 +1012,7 @@ test("the maintenance entry reads the adopted catalog using only the supplied Re
 	const validationRef = `template-${"d".repeat(64)}`;
 	const adoption = {
 		schemaVersion: 1,
-		executorSource: "a".repeat(40),
+		executorSource: "033017939090a1b3ce729306c544be78fb4204f0",
 		candidateOperation: "123/1",
 		publicationId,
 		capacity: { schemaVersion: 1 },
@@ -1076,34 +1076,37 @@ test("the maintenance entry reads the adopted catalog using only the supplied Re
 			),
 		},
 	);
-	candidate.data["recovery-adoption.json"] = b64(
-		JSON.stringify({
-			schemaVersion: 1,
-			state: "attempted",
-			executorSource: adoption.executorSource,
-			publicationId,
-			operation: adoption.candidateOperation,
-			requestSha256: digest(JSON.stringify(adoption)),
-			baselineRevision: 30,
-			target: candidateTarget,
-			imageDigest,
-			validationRef,
-			receiptUid: candidate.metadata.uid,
-			receiptSha256: digest(candidate.data["receipt.json"]),
-			validUntil,
-			manifestSha256: renderedHash(releaseObject.manifest),
-		}),
-	);
-	candidate.data["recovery-adoption-preparation.123.1.json"] = b64(
-		JSON.stringify({
-			schemaVersion: 1,
-			operation: "123/1",
-			validation: "0".repeat(64),
-			valuesSha256: "1".repeat(64),
-			validationRef: `template-${"e".repeat(64)}`,
-			configurationSecrets: { api: "old-api", worker: "old-worker" },
-		}),
-	);
+	// Match the v1 writer in 033017939, which recorded no preparation.
+	const historicalPlan = {
+		schemaVersion: 1,
+		operation: adoption.candidateOperation,
+		executorSource: adoption.executorSource,
+		baselineRevision: 30,
+		publicationId,
+		imageDigest,
+		target: candidateTarget,
+		baselineSha256: digest("original r30 manifest"),
+		requestSha256: digest(JSON.stringify(adoption)),
+		receiptUid: candidate.metadata.uid,
+		receiptSha256: digest(candidate.data["receipt.json"]),
+		manifestSha256: renderedHash(releaseObject.manifest),
+		validation: record,
+		validationRef,
+		validUntil,
+		receiptVersion: candidate.metadata.resourceVersion,
+	};
+	const setAdoption = (state) => {
+		candidate.data["recovery-adoption.json"] = b64(
+			JSON.stringify({
+				...historicalPlan,
+				state,
+				...(state === "attempted" && {
+					adoptionExecutorSource: adoption.executorSource,
+				}),
+			}),
+		);
+	};
+	setAdoption("attempted");
 	const managedName = (name) => `secret/${name}`;
 	h.live.set(managedName(historyName), history);
 	h.live.set(managedName(candidate.metadata.name), candidate);
@@ -1224,6 +1227,15 @@ test("the maintenance entry reads the adopted catalog using only the supplied Re
 					ref: "refs/heads/main",
 					object: { type: "commit", sha: currentSource },
 				});
+			if (
+				endpoint ===
+				`compare/${adoption.executorSource}...10ad22d9489ed1b0400303133c5af8b52f3503d9?per_page=1`
+			)
+				return JSON.stringify({
+					status: "ahead",
+					behind_by: 0,
+					merge_base_commit: { sha: adoption.executorSource },
+				});
 			if (endpoint.startsWith("compare/"))
 				return JSON.stringify({ status: "identical" });
 			assert.match(endpoint, /\/artifacts\?/u);
@@ -1308,6 +1320,12 @@ test("the maintenance entry reads the adopted catalog using only the supplied Re
 			return JSON.stringify([{ publicationId, status: "active" }]);
 		}
 		if (
+			command[0] === "get" &&
+			command[2] === historyName &&
+			command.at(-1) === "name"
+		)
+			throw new Error("named history status unavailable");
+		if (
 			command[1] === "secret" &&
 			command[2] === `sh.helm.release.v1.${release}.v32`
 		)
@@ -1343,6 +1361,24 @@ test("the maintenance entry reads the adopted catalog using only the supplied Re
 		stdout: (value) => h.report.push(JSON.parse(value)),
 		stderr: (value) => errors.push(value),
 	};
+	for (const state of ["planned", "attempted"]) {
+		setAdoption(state);
+		assert.equal(
+			await runMaintenance(
+				{ ...env, ACK_4405_COMMAND: "codex-recovery-status" },
+				report,
+				{ caExists: () => true, run },
+			),
+			0,
+			errors.join("\n"),
+		);
+		assert.equal(
+			h.report.at(-1).status,
+			state === "planned" ? "planned" : "helm-unconfirmed",
+		);
+		assert.equal(h.report.at(-1).businessVerified, false);
+		assert.equal(h.report.at(-1).planExecutorSource, adoption.executorSource);
+	}
 	assert.equal(
 		await runMaintenance(env, report, { caExists: () => true, run }),
 		1,

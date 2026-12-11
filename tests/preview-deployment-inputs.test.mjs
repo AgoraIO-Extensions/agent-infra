@@ -444,6 +444,41 @@ test("publisher and consumer bind recovery to its exact dispatch, target and pub
 	}
 });
 
+test("#5442 an App source executor reads recovery inputs bound to its dispatch commit", (t) => {
+	const { dir, commit, env, event } = publisher(t, "p2", "deploy");
+	const privateSha = commit();
+	const dispatch = "a".repeat(40);
+	writeFileSync(
+		event,
+		JSON.stringify({
+			inputs: {
+				command: "deploy",
+				slot: "p2",
+				branch: "topic/recovery",
+				source_sha: "b".repeat(40),
+				recovery_target: `${fixtureNamespaceUid}/${fixtureClusterUid}/1234`,
+			},
+		}),
+	);
+	assert.equal(
+		publishInputs({ ...env, GITHUB_SHA: dispatch }).commit,
+		privateSha,
+	);
+	const unpack = (executor) =>
+		readInputs(
+			mkdtempSync(join(dir, "consumer-")),
+			"fake",
+			privateSha,
+			executor,
+			"p2",
+		);
+	const appSource = { ...env, GITHUB_SHA: "f".repeat(40) };
+	assert.doesNotThrow(() =>
+		unpack({ ...appSource, AGENT_INFRA_DISPATCH_SHA: dispatch }),
+	);
+	assert.throws(() => unpack(appSource), /PREVIEW_DEPLOY_INPUT_INVALID/u);
+});
+
 test("the protected Prepare resolver hashes the selected lane and rejects a foreign prefix", (t) => {
 	const { env, event, secretFile, commit, file, requests } = publisher(
 		t,
@@ -942,6 +977,7 @@ test("the protected namespace command enables fresh evidence for a previously em
 			slot: "p2",
 			command: "prepare-namespace",
 			passed: true,
+			executor: { dispatchSha: source, sha: source, relation: "dispatch" },
 			state: "namespace-prepared",
 			namespace,
 			namespaceUid: fixtureNamespaceUid,
@@ -2104,7 +2140,7 @@ for (const oldPhase of ["deployed", "prepared"]) {
 		script(
 			"gh",
 			toolGlobals +
-				`const request=a.at(-1);const [,id,attempt]=/runs\\/(\\d+)\\/attempts\\/(\\d+)$/.exec(request)??[];if(!id)process.exit(1);print({id,run_attempt:attempt,status:'completed',repository:{full_name:${JSON.stringify(repository)}},head_repository:{full_name:${JSON.stringify(repository)}},path:'.github/workflows/deploy-preview.yml',event:'workflow_dispatch',head_branch:'main',display_title:'deploy-preview | p2 | '+(id==='39'&&${JSON.stringify(oldPhase)}==='prepared'?'prepare-namespace':'deploy'),conclusion:'success'});`,
+				`const request=a.at(-1);if(/\\/compare\\/[0-9a-f]{40}\\.\\.\\.main$/.test(request)){print({status:'ahead'});process.exit(0);}const [,id,attempt]=/runs\\/(\\d+)\\/attempts\\/(\\d+)$/.exec(request)??[];if(!id)process.exit(1);print({id,run_attempt:attempt,status:'completed',repository:{full_name:${JSON.stringify(repository)}},head_repository:{full_name:${JSON.stringify(repository)}},path:'.github/workflows/deploy-preview.yml',event:'workflow_dispatch',head_branch:'main',display_title:'deploy-preview | p2 | '+(id==='39'&&${JSON.stringify(oldPhase)}==='prepared'?'prepare-namespace':'deploy'),conclusion:'success'});`,
 		);
 		script("pnpm", "process.exit(0);");
 		const hooks = join(f.dir, "replacement-fixture.mjs");
