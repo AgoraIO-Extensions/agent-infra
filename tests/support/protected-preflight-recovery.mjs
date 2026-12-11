@@ -5,7 +5,6 @@ import {
 	createPreflightAttemptStore,
 	measurementTupleKey,
 } from "../../deploy/ack/preflight-attempts.ts";
-import { recordProtectedLegacyCutover } from "../../deploy/ack/production-preflight-cutover.ts";
 import {
 	observeOriginalCleanup,
 	observeOriginalMeasurement,
@@ -24,7 +23,6 @@ const {
 	submission,
 	endpoint,
 	fresh,
-	proofFile,
 	reconcileOnly,
 	probeOnly,
 	dropPatch,
@@ -90,22 +88,6 @@ if (phase === "submit") {
 	const tool = original.tool;
 	const reader = {
 		readVerified(id, name, file) {
-			if (id === 120)
-				return {
-					id: 41,
-					digest: `sha256:${"9".repeat(64)}`,
-					run: { id: 120, head_sha: "d".repeat(40), head_branch: "main" },
-					text: JSON.stringify({
-						schemaVersion: 1,
-						kind: "agent-infra-production-deploy",
-						phase: "apply",
-						command: "deploy",
-						run: { id: "120", attempt: "1" },
-						sourceSha: target.appSource,
-						preflight: "reuse",
-						steps: [],
-					}),
-				};
 			assert.deepEqual(
 				[id, name, file],
 				[run, `deploy-plan-receipt-${original.attempt}`, "deploy-receipt.json"],
@@ -142,20 +124,6 @@ if (phase === "submit") {
 						{ name: "Approve", status: "completed", conclusion: "success" },
 					],
 				};
-			const legacy = {
-				id: 120,
-				run_attempt: 1,
-				workflow_id: 2,
-				head_sha: "d".repeat(40),
-				head_branch: "main",
-				event: "workflow_dispatch",
-				status: "completed",
-			};
-			if (path.includes("/runs?"))
-				return [{ total_count: 1, workflow_runs: [legacy] }];
-			if (path === "actions/runs/120/attempts/1/jobs")
-				return { total_count: 1, jobs: [{ status: "completed" }] };
-			if (path === "actions/runs/120/attempts/1") return legacy;
 			assert.equal(path, `actions/runs/${run}/attempts/${original.attempt}`);
 			return {
 				id: run,
@@ -186,7 +154,6 @@ if (phase === "submit") {
 		process.env.AGENT_INFRA_PREFLIGHT_RECOVERY_APP ??
 		fileURLToPath(new URL("../..", import.meta.url));
 	const tuples = fresh ? [fresh, target] : [target];
-	const proposed = "5".repeat(40);
 	const result = await reconcileProductionPreflightBatch({
 		phase,
 		reconcileOnly,
@@ -199,74 +166,8 @@ if (phase === "submit") {
 				assert.fail(
 					"a recovery-only Apply cannot check eligibility for new sends",
 				);
-			const cutover = {
-				schemaVersion: 1,
-				kind: "agent-infra-production-preflight-cutover",
-				executorSha: proposed,
-				boundaryRef: "fixture-old-boundary",
-				evidenceSha256: "f".repeat(64),
-				unknownRanges: [],
-				measurements: { [measurementTupleKey(fresh)]: "no-prior-attempt" },
-				legacyRuns: [
-					{
-						run: 120,
-						attempt: 1,
-						executorSha: "d".repeat(40),
-						receipt: {
-							phase: "apply",
-							id: 41,
-							digest: `sha256:${"9".repeat(64)}`,
-						},
-					},
-				],
-			};
-			try {
-				const { readFileSync, writeFileSync } = await import("node:fs");
-				const proof = await recordProtectedLegacyCutover(
-					cutover,
-					proposed,
-					unverified,
-					reader,
-					store,
-					() =>
-						kube([
-							"get",
-							"pods,jobs",
-							"-l",
-							"agent-infra.validation-owner",
-							"-o",
-							"json",
-						]),
-					(source) => source === "d".repeat(40),
-					{ sourcePublishedAt: "2026-12-01T00:00:00Z", currentRun: 200 },
-					{
-						phase,
-						originalPlanProof:
-							phase === "apply" ? readFileSync(proofFile, "utf8") : undefined,
-						readReceiver: (kind, name) =>
-							kube([
-								"get",
-								kind.toLowerCase(),
-								name,
-								"--ignore-not-found",
-								"-o",
-								"json",
-							]),
-						currentReceivers: {
-							tuples,
-							authorizationRevision: original.authorizationRevision,
-							readSecretUid: (name) =>
-								kube(["get", "secret", name, "-o", "jsonpath={.metadata.uid}"]),
-						},
-					},
-				);
-				if (phase === "plan") writeFileSync(proofFile, proof, { mode: 0o600 });
-				return true;
-			} catch (error) {
-				if (error.message !== "PREFLIGHT_CUTOVER_LEGACY_SENDER_LIVE")
-					throw error;
-				return false;
-			}
+			await store.admitUnrecordedAfterCutover(unverified, phase === "apply");
+			return true;
 		},
 	});
 	process.stdout.write(result);

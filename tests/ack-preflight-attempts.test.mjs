@@ -24,10 +24,9 @@ import {
 	createPreflightAttemptStore,
 	measurementTupleKey,
 	preflightResultSecret,
+	productionPreflightCutoverBoundary,
 } from "../deploy/ack/preflight-attempts.ts";
 import { unpack } from "../deploy/ack/preflight-results.ts";
-import { recordProtectedLegacyCutover } from "../deploy/ack/production-preflight-cutover.ts";
-import { readLegacyOperationBindings } from "../deploy/ack/production-preflight-legacy-evidence.ts";
 import {
 	preflightRuntimePodHash,
 	prepareProtectedMeasurement,
@@ -1714,915 +1713,204 @@ for (const outcome of ["failed", "cancelled", "completed"])
 		);
 	});
 
-test("cutover verifies an older retirement Apply without declaring it as a legacy sender", async (t) => {
-	const executorSha = "8".repeat(40);
-	const retirementSha = "7".repeat(40);
-	const legacySha = "6".repeat(40);
-	const repository = { id: 1000, full_name: "AgoraIO-Extensions/agent-infra" };
-	const workflowPath = ".github/workflows/deploy-production.yml";
-	const nativeRun = {
-		id: 121,
-		workflow_id: 10,
-		path: workflowPath,
-		repository,
-		head_repository: repository,
-		head_branch: "main",
-		head_sha: retirementSha,
-		event: "workflow_dispatch",
-		run_attempt: 1,
-		status: "completed",
-		conclusion: "success",
-		display_title: "deploy-production | retirement-apply",
-	};
-	const retirementReceipt = {
-		schemaVersion: 1,
-		kind: "agent-infra-production-deploy",
-		phase: "apply",
-		command: "retirement-apply",
-		passed: true,
-		run: { id: "121", attempt: "1" },
-		retirement: { executorSha: retirementSha },
-	};
-	const artifact = {
-		id: 21,
-		digest: `sha256:${"b".repeat(64)}`,
-		run: {
-			id: 121,
-			head_sha: retirementSha,
-			head_branch: "main",
-			repository_id: repository.id,
-			head_repository_id: repository.id,
+const boundaryRecord = {
+	boundaryRef: productionPreflightCutoverBoundary,
+	evidenceSha256: "f".repeat(64),
+	outcome: "no-prior-attempt",
+};
+const boundaryTuple = { ...tuple, templateId: "claude", driver: "claude" };
+const admittedRecord = (key) => ({
+	legacy: {
+		boundaryRef: productionPreflightCutoverBoundary,
+		evidenceSha256: createHash("sha256")
+			.update(
+				JSON.stringify([
+					"no-prior-attempt-after-cutover",
+					productionPreflightCutoverBoundary,
+					key,
+				]),
+			)
+			.digest("hex"),
+		outcome: "no-prior-attempt",
+	},
+});
+const ledgerRecords = async (request) =>
+	JSON.parse(
+		gunzipSync(
+			Buffer.from(
+				JSON.parse(
+					await request(["get", "secret", preflightResultSecret, "-o", "json"]),
+				).data["measurement-attempts.v1.gz"],
+				"base64",
+			),
+		),
+	).records;
+const cutoverBatch = (store, phase, tuples, checkCutover) =>
+	reconcileProductionPreflightBatch({
+		phase,
+		appDirectory: "unused",
+		tuples,
+		store,
+		read: () => ({}),
+		checkCutover,
+	});
+const admitCutover = (store, phase) => async (unverified) => {
+	try {
+		await store.admitUnrecordedAfterCutover(unverified, phase === "apply");
+		return true;
+	} catch {
+		return false;
+	}
+};
+
+test("a recorded cutover boundary admits an unrecorded tuple in Plan and Apply without a declaration", async () => {
+	const fixture = secret();
+	const store = createPreflightAttemptStore(fixture.request);
+	await store.recordLegacyResolution(boundaryTuple, boundaryRecord);
+	const key = measurementTupleKey(tuple);
+
+	const planned = fixture.patchCount();
+	assert.equal(
+		await cutoverBatch(store, "plan", [tuple], admitCutover(store, "plan")),
+		"ready",
+	);
+	assert.equal(fixture.patchCount(), planned);
+	assert.equal((await store.read(tuple)).status, "legacy-unverified");
+
+	// The CAS reads the committed record back when the patch response is lost.
+	fixture.loseNextPatchResponse();
+	assert.equal(
+		await cutoverBatch(store, "apply", [tuple], admitCutover(store, "apply")),
+		"ready",
+	);
+	assert.deepEqual(
+		(await ledgerRecords(fixture.request))[key],
+		admittedRecord(key),
+	);
+	assert.equal((await store.read(tuple)).status, "available");
+
+	const written = fixture.patchCount();
+	await store.admitUnrecordedAfterCutover([tuple], true);
+	assert.equal(fixture.patchCount(), written);
+	assert.equal((await store.prepare(tuple, origin)).status, "prepared");
+});
+
+test("without the cutover boundary an unrecorded tuple stays blocked", async (t) => {
+	const ledgers = {
+		"an empty ledger": async () => {},
+		"a ledger with only other boundaries": async (store) => {
+			await store.recordLegacyResolution(boundaryTuple, {
+				...cutover,
+				outcome: "no-prior-attempt",
+			});
+			await store.recordLegacyUnknownRange(
+				{
+					clusterUid: tuple.clusterUid,
+					namespaceUid: tuple.namespaceUid,
+					installationId: tuple.installationId,
+					appSource: "9".repeat(40),
+				},
+				{
+					boundaryRef: "legacy-receiver-fixture",
+					evidenceSha256: "e".repeat(64),
+				},
+			);
 		},
-		text: JSON.stringify(retirementReceipt),
 	};
-	const scope = {
+	for (const [name, seed] of Object.entries(ledgers))
+		await t.test(name, async () => {
+			const fixture = secret();
+			const store = createPreflightAttemptStore(fixture.request);
+			await seed(store);
+			const before = fixture.patchCount();
+			await assert.rejects(
+				store.admitUnrecordedAfterCutover([tuple], true),
+				/PREFLIGHT_CUTOVER_BOUNDARY_UNRECORDED/u,
+			);
+			for (const phase of ["plan", "apply"])
+				assert.equal(
+					await cutoverBatch(store, phase, [tuple], admitCutover(store, phase)),
+					"legacy-unconfirmed",
+				);
+			assert.equal(fixture.patchCount(), before);
+			assert.equal((await store.read(tuple)).status, "legacy-unverified");
+			assert.equal(
+				(await store.prepare(tuple, origin)).status,
+				"legacy-unverified",
+			);
+		});
+});
+
+test("the cutover boundary keeps recorded results, scoped unknowns and unknown ranges blocking", async () => {
+	const fixture = secret();
+	const store = createPreflightAttemptStore(fixture.request);
+	await store.recordLegacyResolution(boundaryTuple, boundaryRecord);
+	const installation = {
 		clusterUid: tuple.clusterUid,
 		namespaceUid: tuple.namespaceUid,
 		installationId: tuple.installationId,
 	};
-	const unknownRanges = ["1", "2"].map((source) => ({
-		...scope,
-		appSource: source.repeat(40),
-		templateId: "codex",
-	}));
-	const declared = {
-		schemaVersion: 1,
-		kind: "agent-infra-production-preflight-cutover",
-		executorSha,
-		...cutover,
-		legacyRuns: [
-			{
-				run: 120,
-				attempt: 1,
-				executorSha: legacySha,
-				receipt: { phase: "plan", id: 12, digest: `sha256:${"a".repeat(64)}` },
-			},
-		],
-		measurements: { [measurementTupleKey(tuple)]: "no-prior-attempt" },
-		unknownRanges,
+	const rangeEvidence = {
+		boundaryRef: productionPreflightCutoverBoundary,
+		evidenceSha256: "e".repeat(64),
 	};
-	const nativeLegacy = { ...nativeRun, id: 120, head_sha: legacySha };
-	let retiredAttempt = nativeRun;
-	let readRetirement = () => artifact;
-	const reader = {
-		json(path, paginate) {
-			if (path === "actions/workflows/deploy-production.yml")
-				return { id: 10, path: workflowPath };
-			if (path.startsWith("actions/workflows/10/runs?")) {
-				assert.equal(paginate, true);
-				return [
-					{ total_count: 2, workflow_runs: [nativeRun] },
-					{ total_count: 2, workflow_runs: [nativeLegacy] },
-				];
-			}
-			if (path === "actions/runs/121/attempts/1/jobs?per_page=100")
-				return {
-					total_count: 1,
-					jobs: [
-						{
-							name: "Apply",
-							status: "completed",
-							conclusion: "success",
-							run_id: 121,
-							run_attempt: 1,
-							head_sha: retirementSha,
-						},
-					],
-				};
-			if (path === "actions/runs/120/attempts/1/jobs")
-				return {
-					total_count: 1,
-					jobs: [{ status: "completed", name: "Plan" }],
-				};
-			if (path === "actions/runs/120/attempts/1") return nativeLegacy;
-			assert.equal(path, "actions/runs/121/attempts/1");
-			return retiredAttempt;
-		},
-		readVerified(run, name, member) {
-			assert.equal(member, "deploy-receipt.json");
-			if (run === 120) {
-				assert.equal(name, "deploy-plan-receipt-1");
-				return {
-					id: 12,
-					digest: declared.legacyRuns[0].receipt.digest,
-					run: { id: 120, head_sha: legacySha, head_branch: "main" },
-					text: JSON.stringify({
-						...retirementReceipt,
-						phase: "plan",
-						command: "deploy",
-						run: { id: "120", attempt: "1" },
-					}),
-				};
-			}
-			assert.deepEqual([run, name], [121, "deploy-apply-receipt-1"]);
-			return readRetirement();
-		},
-	};
-	const store = createPreflightAttemptStore(secret().request);
-	const verify = (check) =>
-		recordProtectedLegacyCutover(
-			declared,
-			executorSha,
-			[tuple],
-			reader,
-			store,
-			() => JSON.stringify({ kind: "List", items: [] }),
-			(sha) => sha === legacySha,
-			{ sourcePublishedAt: "2026-12-01T00:00:00Z", currentRun: 200 },
-			{ ...check, readReceiver: () => assert.fail("unexpected receiver") },
-		);
-	const originalPlanProof = await verify({ phase: "plan" });
-	assert.equal((await store.read(tuple)).status, "legacy-unverified");
-
-	const rejectHistory = () =>
-		assert.rejects(
-			verify({ phase: "plan" }),
-			/PREFLIGHT_CUTOVER_HISTORY_UNCONFIRMED/u,
-		);
-	for (const [name, overrides] of [
-		["wrong schema", { schemaVersion: 2 }],
-		["wrong kind", { kind: "other" }],
-		["wrong phase", { phase: "plan" }],
-		["wrong receipt run", { run: { id: "122", attempt: "1" } }],
-		["wrong receipt attempt", { run: { id: "121", attempt: "2" } }],
-		["wrong receipt executor", { retirement: { executorSha: legacySha } }],
-		["measurement Apply despite retirement title", { command: "deploy" }],
-	]) {
-		await t.test(name, () => {
-			readRetirement = () => ({
-				...artifact,
-				text: JSON.stringify({ ...retirementReceipt, ...overrides }),
-			});
-			return rejectHistory();
-		});
-	}
-	await t.test("cannot establish the verified artifact", async () => {
-		readRetirement = () => undefined;
-		await rejectHistory();
-		readRetirement = () => {
-			throw new Error("PREVIEW_ARTIFACT_DIGEST_INVALID");
-		};
-		await rejectHistory();
-		readRetirement = () => ({ ...artifact, text: "{" });
-		await rejectHistory();
-		readRetirement = () => ({
-			...artifact,
-			run: { ...artifact.run, head_sha: legacySha },
-		});
-		await rejectHistory();
-		readRetirement = () => ({
-			...artifact,
-			run: { ...artifact.run, head_repository_id: 2 },
-		});
-		await rejectHistory();
+	const scoped = { ...tuple, configurationHash: "1".repeat(64) };
+	await store.recordLegacyResolution(scoped, {
+		...boundaryRecord,
+		outcome: "unknown",
 	});
-	readRetirement = () => artifact;
-	for (const overrides of [
-		{ run_attempt: 2 },
-		{ workflow_id: 11 },
-		{ event: "push" },
-		{ head_branch: "other" },
-	]) {
-		retiredAttempt = { ...nativeRun, ...overrides };
-		await rejectHistory();
-	}
-	retiredAttempt = nativeRun;
-	readRetirement = () => ({
-		...artifact,
-		id: 22,
-		digest: `sha256:${"c".repeat(64)}`,
-	});
-	await assert.rejects(
-		verify({ phase: "apply", originalPlanProof }),
-		/PREFLIGHT_CUTOVER_PLAN_UNCONFIRMED/u,
+	const ranged = { ...tuple, appSource: "9".repeat(40) };
+	await store.recordLegacyUnknownRange(
+		{ ...installation, appSource: ranged.appSource },
+		rangeEvidence,
 	);
-	readRetirement = () => artifact;
-	assert.equal((await store.read(tuple)).status, "legacy-unverified");
-	await verify({ phase: "apply", originalPlanProof });
-	assert.equal((await store.read(tuple)).status, "available");
-	for (const range of unknownRanges) {
+	const reserved = { ...tuple, configurationHash: "2".repeat(64) };
+	await store.recordLegacyResolution(reserved, boundaryRecord);
+	const { attempt } = await store.prepare(reserved, origin);
+	const fresh = { ...tuple, configurationHash: "3".repeat(64) };
+
+	const before = await ledgerRecords(fixture.request);
+	await store.admitUnrecordedAfterCutover(
+		[scoped, ranged, reserved, fresh],
+		true,
+	);
+	const freshKey = measurementTupleKey(fresh);
+	assert.deepEqual(await ledgerRecords(fixture.request), {
+		...before,
+		[freshKey]: admittedRecord(freshKey),
+	});
+	assert.equal((await store.read(scoped)).status, "legacy-unknown");
+	assert.equal((await store.read(ranged)).status, "legacy-unknown");
+	assert.deepEqual(await store.read(reserved), { status: "existing", attempt });
+
+	const fresh2 = { ...tuple, configurationHash: "4".repeat(64) };
+	const blocked = () => assert.fail("blocked batches never reach the cutover");
+	for (const [original, plan, apply] of [
+		[scoped, "original-unknown", "legacy-unconfirmed"],
+		[ranged, "original-unknown", "legacy-unconfirmed"],
+		[reserved, "original-unknown", "original-unknown"],
+	]) {
 		assert.equal(
-			(await store.read({ ...tuple, appSource: range.appSource })).status,
-			"legacy-unknown",
+			await cutoverBatch(store, "plan", [original, fresh2], blocked),
+			plan,
 		);
-	}
-});
-
-test("cutover reconciles a protected deploy refusal before new measurement authorization", async (t) => {
-	const historyExecutor = "7".repeat(40);
-	const currentExecutor = "8".repeat(40);
-	const oldExecutor = "6".repeat(40);
-	const tree = "9".repeat(40);
-	const repo = { id: 1000, full_name: "AgoraIO-Extensions/agent-infra" };
-	const workflow = { id: 10, path: ".github/workflows/deploy-production.yml" };
-	const attempt = {
-		id: 121,
-		workflow_id: workflow.id,
-		path: workflow.path,
-		head_branch: "main",
-		event: "workflow_dispatch",
-		run_attempt: 1,
-		status: "completed",
-		conclusion: "failure",
-		head_sha: historyExecutor,
-		repository: repo,
-		head_repository: repo,
-	};
-	const legacy = { ...attempt, id: 120, head_sha: oldExecutor };
-	const protectedJob = {
-		run_id: attempt.id,
-		run_attempt: 1,
-		head_sha: historyExecutor,
-		status: "completed",
-	};
-	const gate = { name: "gate", exitCode: 0 };
-	const common = {
-		schemaVersion: 1,
-		kind: "agent-infra-production-deploy",
-		command: "deploy",
-		run: { id: "121", attempt: "1" },
-		version: "v0.1.24",
-		publication: { runId: 140, attempt: 1 },
-		helmCommit: "4".repeat(40),
-		sourceSha: tuple.appSource,
-		revisionBefore: 170,
-		preflight: "required",
-		preflightTool: {
-			sourceSha: historyExecutor,
-			treeSha: tree,
-			protocolVersion: 1,
-		},
-		preflightMeasurementKeys: Array.from({ length: 6 }, (_, i) =>
-			String(i + 1).repeat(64),
-		),
-	};
-	const plan = {
-		...common,
-		phase: "plan",
-		passed: true,
-		approval: { required: true, reasons: ["capacity"] },
-	};
-	const apply = {
-		...common,
-		phase: "apply",
-		passed: false,
-		revisionAfter: 170,
-		steps: [gate],
-		approval: { ...plan.approval, approved: true },
-		error:
-			"DEPLOY_PREFLIGHT_CUTOVER_UNCONFIRMED: legacy measurement eligibility is unknown for the planned target",
-	};
-	const step = (name, conclusion = "success") => ({ name, conclusion });
-	const jobs = [
-		{
-			...protectedJob,
-			name: "Plan",
-			conclusion: "success",
-			steps: [
-				step("Download trusted executor code"),
-				step("Plan"),
-				step("Upload plan receipt"),
-			],
-		},
-		{
-			...protectedJob,
-			name: "candidate / candidate",
-			conclusion: "success",
-			steps: [],
-		},
-		{
-			...protectedJob,
-			name: "Approve",
-			conclusion: "success",
-			steps: [step("Record approval")],
-		},
-		{
-			...protectedJob,
-			name: "Apply",
-			conclusion: "failure",
-			steps: [
-				step("Download trusted executor code"),
-				step("Apply", "failure"),
-				step("Upload apply receipt"),
-			],
-		},
-	];
-	const artifact = (id, receipt, executor = historyExecutor) => ({
-		id,
-		digest: `sha256:${String(id).padStart(64, "0")}`,
-		text: JSON.stringify(receipt),
-		run: {
-			id: Number(receipt.run?.id ?? attempt.id),
-			head_sha: executor,
-			head_branch: "main",
-			repository_id: repo.id,
-			head_repository_id: repo.id,
-		},
-	});
-	const originalPlan = artifact(21, plan);
-	const originalApply = artifact(22, apply);
-	const legacyArtifact = artifact(
-		12,
-		{ ...plan, run: { id: "120", attempt: "1" } },
-		oldExecutor,
-	);
-	const records = {
-		"actions/workflows/deploy-production.yml": workflow,
-		"actions/runs/120/attempts/1": legacy,
-		"actions/runs/120/attempts/1/jobs": {
-			total_count: 1,
-			jobs: [{ name: "Plan", status: "completed" }],
-		},
-		"actions/runs/121/attempts/1": attempt,
-		"actions/runs/121/attempts/1/jobs?per_page=100": {
-			total_count: jobs.length,
-			jobs,
-		},
-		[`git/commits/${historyExecutor}`]: {
-			sha: historyExecutor,
-			tree: { sha: tree },
-		},
-	};
-	let historicalPlan = originalPlan;
-	let historicalApply = originalApply;
-	let codeSourceUnchanged = true;
-	const reader = {
-		json(path) {
-			if (path.startsWith("actions/workflows/10/runs?"))
-				return [{ total_count: 2, workflow_runs: [attempt, legacy] }];
-			if (path.startsWith("contents/")) {
-				const [file, ref] = path.slice("contents/".length).split("?ref=");
-				assert.equal(ref, historyExecutor);
-				const bytes = readFileSync(new URL(`../${file}`, import.meta.url));
-				const sha = createHash("sha1")
-					.update(`blob ${bytes.length}\0`)
-					.update(bytes)
-					.digest("hex");
-				return {
-					type: "file",
-					path: file,
-					sha: codeSourceUnchanged ? sha : oldExecutor,
-				};
-			}
-			assert(Object.hasOwn(records, path), path);
-			return records[path];
-		},
-		readVerified(run, name, member) {
-			assert.equal(member, "deploy-receipt.json");
-			if (run === 120 && name === "deploy-plan-receipt-1")
-				return legacyArtifact;
-			assert.equal(run, 121);
-			if (name === "deploy-plan-receipt-1") return historicalPlan;
-			assert.equal(name, "deploy-apply-receipt-1");
-			return historicalApply;
-		},
-	};
-	const { clusterUid, namespaceUid, installationId } = tuple;
-	const unknownRanges = ["1", "2"].map((source) => ({
-		clusterUid,
-		namespaceUid,
-		installationId,
-		appSource: source.repeat(40),
-		templateId: tuple.templateId,
-	}));
-	const store = createPreflightAttemptStore(secret().request);
-	const input = {
-		...cutover,
-		schemaVersion: 1,
-		kind: "agent-infra-production-preflight-cutover",
-		executorSha: currentExecutor,
-		legacyRuns: [
-			{
-				run: 120,
-				attempt: 1,
-				executorSha: oldExecutor,
-				receipt: {
-					phase: "plan",
-					id: legacyArtifact.id,
-					digest: legacyArtifact.digest,
-				},
-			},
-		],
-		measurements: { [measurementTupleKey(tuple)]: "no-prior-attempt" },
-		unknownRanges,
-	};
-	const verify = (phase, originalPlanProof) =>
-		recordProtectedLegacyCutover(
-			input,
-			currentExecutor,
-			[tuple],
-			reader,
-			store,
-			() => JSON.stringify({ kind: "List", items: [] }),
-			(source) => source === oldExecutor,
-			{ sourcePublishedAt: "2026-12-01T00:00:00Z", currentRun: 200 },
-			{
-				phase,
-				originalPlanProof,
-				readReceiver: () => assert.fail("unexpected receiver"),
-			},
-		);
-	const originalPlanProof = await verify("plan");
-	assert.equal((await store.read(tuple)).status, "legacy-unverified");
-
-	const historyUnconfirmed = /PREFLIGHT_CUTOVER_HISTORY_UNCONFIRMED/u;
-	await t.test(
-		"rejects the wrong source or missing native evidence",
-		async () => {
-			historicalPlan = undefined;
-			await assert.rejects(verify("plan"), historyUnconfirmed);
-			historicalPlan = {
-				...originalPlan,
-				run: { ...originalPlan.run, head_sha: common.sourceSha },
-			};
-			await assert.rejects(verify("plan"), historyUnconfirmed);
-			historicalPlan = originalPlan;
-			codeSourceUnchanged = false;
-			await assert.rejects(verify("plan"), historyUnconfirmed);
-			codeSourceUnchanged = true;
-		},
-	);
-	for (const [name, overrides] of [
-		["different published App", { sourceSha: historyExecutor }],
-		["different environment", { helmCommit: "5".repeat(40) }],
-		["different version", { version: "v0.1.25" }],
-		["wrong phase", { phase: "plan" }],
-		[
-			"wrong tool",
-			{
-				preflightTool: { ...common.preflightTool, sourceSha: common.sourceSha },
-			},
-		],
-		[
-			"wrong tool tree",
-			{ preflightTool: { ...common.preflightTool, treeSha: common.sourceSha } },
-		],
-		[
-			"wrong protocol",
-			{ preflightTool: { ...common.preflightTool, protocolVersion: 2 } },
-		],
-		[
-			"different measurement keys",
-			{ preflightMeasurementKeys: [measurementTupleKey(tuple)] },
-		],
-		["different rejection", { error: "DEPLOY_FAILED" }],
-		["a forward publication phase", { forwardPublication: {} }],
-		["a possible earlier reservation", { preflightRecheckOriginal: true }],
-		[
-			"a possible send step",
-			{ steps: [gate, { name: "template preflight", exitCode: 0 }] },
-		],
-	]) {
-		await t.test(name, async () => {
-			historicalApply = artifact(22, { ...apply, ...overrides });
-			await assert.rejects(verify("plan"), historyUnconfirmed);
-		});
-	}
-
-	await t.test(
-		"counts a bound volume Apply without admitting an anonymous impostor",
-		async () => {
-			const detail = {
-				approvedSha256:
-					"0fcb1ae75d058c1ddede6f601a314eacd0bd5988844535c8673835e6b4764ed9",
-				policySha256:
-					"070abbd967c1805ab5ea31d72cd90422bf186bfdab16060e13ce4af273ab0bf3",
-				planSha256: "a".repeat(64),
-				counts: {
-					pending: 0,
-					retained: 0,
-					changed: 0,
-					unknown: 1,
-					reconcilable: 0,
-					completed: 83,
-				},
-			};
-			const volumePlan = { stage: "apply-preflight-completed", ...detail };
-			const volumeApply = { stage: "apply-incomplete", ...detail };
-			historicalPlan = artifact(21, volumePlan);
-			historicalApply = artifact(22, volumeApply);
-			await assert.rejects(verify("plan"), historyUnconfirmed);
-			attempt.display_title =
-				"workflow_dispatch | deploy-production | agent-volume-apply";
-			try {
-				const binding = await verify("plan");
-				assert.notEqual(binding, originalPlanProof);
-				for (const invalid of [
-					artifact(22, { ...volumeApply, planSha256: "b".repeat(64) }),
-					artifact(22, { ...volumeApply, sourceSha: historyExecutor }),
-					artifact(22, volumeApply, oldExecutor),
-				]) {
-					historicalApply = invalid;
-					await assert.rejects(verify("plan"), historyUnconfirmed);
-				}
-				historicalApply = artifact(22, volumeApply);
-				await assert.rejects(
-					verify("apply", originalPlanProof),
-					/PREFLIGHT_CUTOVER_PLAN_UNCONFIRMED/u,
-				);
-			} finally {
-				delete attempt.display_title;
-			}
-		},
-	);
-
-	historicalApply = originalApply;
-	historicalPlan = artifact(23, plan);
-	await assert.rejects(
-		verify("apply", originalPlanProof),
-		/PREFLIGHT_CUTOVER_PLAN_UNCONFIRMED/u,
-	);
-	assert.equal((await store.read(tuple)).status, "legacy-unverified");
-	historicalPlan = originalPlan;
-	await verify("apply", originalPlanProof);
-	assert.equal((await store.read(tuple)).status, "available");
-	for (const range of unknownRanges) {
 		assert.equal(
-			(await store.read({ ...tuple, appSource: range.appSource })).status,
-			"legacy-unknown",
+			await cutoverBatch(store, "apply", [original, fresh2], blocked),
+			apply,
 		);
 	}
-});
+	assert.equal((await store.read(fresh2)).status, "legacy-unverified");
 
-test("cutover requires native history and waits for the original sender Pod to retire", async () => {
-	const { request } = secret();
-	const store = createPreflightAttemptStore(request);
-	const oldSha = "7".repeat(40);
-	const executorSha = "8".repeat(40);
-	const proof = {
-		schemaVersion: 1,
-		kind: "agent-infra-production-preflight-cutover",
-		executorSha,
-		...cutover,
-		legacyRuns: [
-			{
-				run: 120,
-				attempt: 1,
-				executorSha: oldSha,
-				receipt: { phase: "apply", id: 12, digest: `sha256:${"a".repeat(64)}` },
-			},
-		],
-		measurements: { [measurementTupleKey(tuple)]: "no-prior-attempt" },
-		unknownRanges: [],
-		legacyReceivers: [
-			{ kind: "Pod", name: "ack-preflight-codex-original", uid: "original" },
-		],
-	};
-	let status = "in_progress";
-	let hasSender = true;
-	let deniedOldEntry = true;
-	let oldPreflight = "reuse";
-	let omitted = false;
-	let archived = false;
-	let retained = false;
-	const historyWindow = {
-		sourcePublishedAt: "2026-12-01T00:00:00Z",
-		currentRun: 200,
-	};
-	const native = {
-		readVerified(run, name, file) {
-			const phase = name === "deploy-plan-receipt-1" ? "plan" : "apply";
-			assert.deepEqual(
-				[run, name, file],
-				[120, `deploy-${phase}-receipt-1`, "deploy-receipt.json"],
-			);
-			assert(phase === "apply" || archived);
-			return {
-				id: phase === "plan" ? 11 : 12,
-				digest: `sha256:${(phase === "plan" ? "b" : "a").repeat(64)}`,
-				run: { id: 120, head_sha: oldSha, head_branch: "main" },
-				text: JSON.stringify({
-					schemaVersion: 1,
-					kind: "agent-infra-production-deploy",
-					phase,
-					command: "deploy",
-					preflight: oldPreflight,
-					sourceSha: tuple.appSource,
-					steps: [],
-					run: { id: "120", attempt: "1" },
-					...(archived && {
-						passed: true,
-						helmCommit: "9".repeat(40),
-						log: "deploy-log-120-1-apply",
-						logNamespace: "agent-infra-deploy-logs",
-						steps: [
-							{ name: "template preflight", exitCode: 0 },
-							...(retained
-								? [{ name: "retained capacity preflight", exitCode: 0 }]
-								: []),
-						],
-					}),
-				}),
-			};
+	await store.recordLegacyUnknownRange(
+		{
+			...installation,
+			appSource: tuple.appSource,
+			templateId: tuple.templateId,
 		},
-		json(path) {
-			if (path.includes("/runs?")) {
-				const base = {
-					id: 120,
-					workflow_id: 10,
-					head_branch: "main",
-					event: "workflow_dispatch",
-					run_attempt: 1,
-					head_sha: oldSha,
-					status: "completed",
-				};
-				const workflow_runs = omitted ? [base, { ...base, id: 119 }] : [base];
-				return [{ total_count: workflow_runs.length, workflow_runs }];
-			}
-			if (path === "actions/runs/119/attempts/1/jobs?per_page=100")
-				return {
-					total_count: 1,
-					jobs: [
-						{ name: "Apply", status: "completed", conclusion: "cancelled" },
-					],
-				};
-			if (path.startsWith("actions/workflows/"))
-				return { id: 10, path: ".github/workflows/deploy-production.yml" };
-			if (path === "actions/runs/120/attempts/1/jobs")
-				return { jobs: [{ status }], total_count: 1 };
-			assert.equal(path, "actions/runs/120/attempts/1");
-			return {
-				id: 120,
-				run_attempt: 1,
-				head_sha: oldSha,
-				workflow_id: 10,
-				head_branch: "main",
-				event: "workflow_dispatch",
-				status: "completed",
-			};
-		},
-	};
-	const listResources = () =>
-		JSON.stringify({
-			kind: "List",
-			items: [
-				{
-					kind: "Pod",
-					metadata: {
-						name: "original-business-session",
-						namespace: "agent-infra",
-						uid: "existing-business-uid",
-						labels: { "app.kubernetes.io/component": "session-runtime" },
-					},
-					spec: {
-						containers: [
-							{ name: "runtime", image: `app@${tuple.imageDigest}` },
-						],
-					},
-				},
-				...(hasSender
-					? [
-							{
-								kind: "Pod",
-								metadata: {
-									name: "ack-preflight-codex-original",
-									namespace: "agent-infra",
-									uid: "original",
-									labels: {
-										"agent-infra.validation-source": "2".repeat(40),
-										"agent-infra.validation-owner": "original-owner",
-									},
-								},
-								spec: {
-									containers: [
-										{
-											name: "runtime",
-											image: `app@sha256:${"3".repeat(64)}`,
-											env: [
-												{
-													name: "AGENT_INFRA_RUNTIME_GRANT_PUBLIC_KEY",
-													value: "original-key",
-												},
-												{
-													name: "AGENT_INFRA_RUNTIME_SERVICE_TOKEN",
-													valueFrom: {
-														secretKeyRef: {
-															name: "original-service",
-															key: "service-token",
-														},
-													},
-												},
-											],
-										},
-									],
-								},
-								status: {
-									containerStatuses: [
-										{ name: "runtime", imageID: `sha256:${"3".repeat(64)}` },
-									],
-								},
-							},
-						]
-					: []),
-			],
-		});
-	let namedReadDenied = false;
-	const readReceiver = (kind, name) => {
-		assert.equal(name, "ack-preflight-codex-original");
-		if (namedReadDenied) throw new Error("fixture receiver permission denied");
-		return (
-			JSON.stringify(
-				JSON.parse(listResources()).items.find(
-					(item) => item.kind === kind && item.metadata.name === name,
-				),
-			) ?? ""
-		);
-	};
-	const reconcile = async () => {
-		const execute = (check) =>
-			recordProtectedLegacyCutover(
-				proof,
-				executorSha,
-				[tuple],
-				native,
-				store,
-				listResources,
-				() => deniedOldEntry,
-				historyWindow,
-				{ ...check, readReceiver },
-			);
-		const originalPlanProof = await execute({ phase: "plan" });
-		assert.equal((await store.read(tuple)).status, "legacy-unverified");
-		return execute({ phase: "apply", originalPlanProof });
-	};
-
-	await assert.rejects(
-		reconcile(),
-		/PREFLIGHT_CUTOVER_ORIGINAL_RUN_UNCONFIRMED/u,
+		rangeEvidence,
 	);
-	assert.equal((await store.read(tuple)).status, "legacy-unverified");
-	status = "completed";
-	await assert.rejects(reconcile(), /PREFLIGHT_CUTOVER_LEGACY_SENDER_LIVE/u);
-	assert.equal((await store.read(tuple)).status, "legacy-unverified");
-	hasSender = false;
-	namedReadDenied = true;
-	await assert.rejects(reconcile(), /fixture receiver permission denied/u);
-	assert.equal((await store.read(tuple)).status, "legacy-unverified");
-	namedReadDenied = false;
-	await reconcile();
-	assert.equal((await store.read(tuple)).status, "available");
-
-	const uncertain = createPreflightAttemptStore(secret().request);
-	deniedOldEntry = false;
-	const repeat = async () => {
-		const execute = (check) =>
-			recordProtectedLegacyCutover(
-				proof,
-				executorSha,
-				[tuple],
-				native,
-				uncertain,
-				listResources,
-				() => deniedOldEntry,
-				historyWindow,
-				{ ...check, readReceiver },
-			);
-		const originalPlanProof = await execute({ phase: "plan" });
-		return execute({ phase: "apply", originalPlanProof });
-	};
-	await assert.rejects(repeat(), /PREFLIGHT_CUTOVER_LEGACY_ENTRY_UNCONFIRMED/u);
-	assert.equal((await uncertain.read(tuple)).status, "legacy-unverified");
-	deniedOldEntry = true;
-	omitted = true;
-	await assert.rejects(repeat(), /PREFLIGHT_CUTOVER_HISTORY_UNCONFIRMED/u);
-	assert.equal((await uncertain.read(tuple)).status, "legacy-unverified");
-	omitted = false;
-	oldPreflight = "measured";
-	await repeat();
-	assert.equal((await uncertain.read(tuple)).status, "legacy-unknown");
-	assert.equal(
-		(await uncertain.read({ ...tuple, configurationHash: "d".repeat(64) }))
-			.status,
-		"legacy-unknown",
-	);
-
-	archived = true;
-	const adopted = "2026-12-05T02:52:21.039Z";
-	const encode = (value) =>
-		Buffer.from(JSON.stringify(value)).toString("base64");
-	const digest = (value) => createHash("sha256").update(value).digest("hex");
-	const output = Buffer.from(
-		`codex ${tuple.imageDigest.slice(7, 19)} attempt 1: passed in 184s\nadopted codex at ${adopted} for namespace agent-infra (${tuple.namespaceUid})\ncapacity profiles: 114 (1 new), resourceConfigurationHash ${tuple.resourceHash}\n`,
-	);
-	const files = {};
-	const candidate = {
-		templateId: "codex",
-		status: "passed",
-		sourceCommit: tuple.appSource,
-		executionId: "old-execution",
-		imageDigest: tuple.imageDigest,
-	};
-	const projection = {
-		executionId: candidate.executionId,
-		imageDigest: tuple.imageDigest,
-	};
-	files["evidence/template-validation/codex/candidate.json"] =
-		encode(candidate);
-	files["evidence/template-validation/codex/preflight.json"] =
-		encode(projection);
-	files["api/template-validation-codex.json"] = encode({
-		candidate,
-		adoption: {
-			adoptedAt: Date.parse(adopted),
-			target: {
-				sourceCommit: tuple.appSource,
-				namespace: "agent-infra",
-				namespaceUid: tuple.namespaceUid,
-				clusterUid: tuple.clusterUid,
-				installationId: tuple.installationId,
-			},
-			provenance: {
-				candidateFileSha256: digest(JSON.stringify(candidate)),
-				preflightFileSha256: digest(JSON.stringify(projection)),
-			},
-		},
-	});
-	const capacity = {
-		scope: "ack-runtime-capacity",
-		sourceCommit: tuple.appSource,
-		imageDigest: tuple.imageDigest,
-		computeInstanceId: "eci-original",
-		resourceConfigurationHash: tuple.resourceHash,
-		terminalStatus: "completed",
-		replyMatched: true,
-	};
-	files[`evidence/capacity/${digest(JSON.stringify(capacity))}.json`] =
-		encode(capacity);
-	const legacy = createPreflightAttemptStore(secret().request);
-	const storeWithArchive = {
-		...legacy,
-		archivedMeasurements: async () => [{ source: tuple.appSource, files }],
-	};
-	proof.legacyRuns[0].archiveProof = {
-		plan: { id: 11, digest: `sha256:${"b".repeat(64)}` },
-		log: { uid: "protected-original-log", outputSha256: digest(output) },
-	};
-	let log = gzipSync(Buffer.from("mismatched original bytes"));
-	const withArchive = (check, store = storeWithArchive) =>
-		recordProtectedLegacyCutover(
-			proof,
-			executorSha,
-			[tuple],
-			native,
-			store,
-			listResources,
-			() => deniedOldEntry,
-			historyWindow,
-			{
-				...check,
-				readReceiver,
-				readLegacyLog: (namespace, name) =>
-					JSON.stringify({
-						metadata: { namespace, name, uid: "protected-original-log" },
-						data: { "output.log.gz": log.toString("base64") },
-					}),
-			},
-		);
-	await assert.rejects(
-		withArchive({ phase: "plan" }),
-		/PREFLIGHT_CUTOVER_ORIGINAL_EVIDENCE_UNCONFIRMED/u,
-	);
-	log = gzipSync(output);
-	const originalPlanProof = await withArchive({ phase: "plan" });
-	assert.equal((await legacy.read(tuple)).status, "legacy-unverified");
-	await withArchive({ phase: "apply", originalPlanProof });
-	assert.equal((await legacy.read(tuple)).status, "available");
-	assert.equal(
-		(await legacy.read({ ...tuple, sessionCompute: "eci" })).status,
-		"legacy-unknown",
-	);
-	retained = true;
-	const withRetained = createPreflightAttemptStore(secret().request);
-	const retainedStore = {
-		...withRetained,
-		archivedMeasurements: storeWithArchive.archivedMeasurements,
-	};
-	const retainedProof = await withArchive({ phase: "plan" }, retainedStore);
-	await withArchive(
-		{ phase: "apply", originalPlanProof: retainedProof },
-		retainedStore,
-	);
-	assert.equal((await withRetained.read(tuple)).status, "legacy-unknown");
+	assert.equal((await store.read(fresh)).status, "legacy-unknown");
+	assert.equal((await store.prepare(fresh, origin)).status, "legacy-unknown");
 });
 
 test("protected rendering verifies the selected native App contract and keeps SDK rendering exact", async (t) => {
@@ -3177,212 +2465,6 @@ for (const [failure, scenario] of [
 		assert.equal(artifact("capacity").computeInstanceId, "eci-fixture");
 		assert.ok(attempt.submission.cleanup);
 		assert.deepEqual(JSON.parse(readFileSync(state, "utf8")).resources, {});
-
-		const jobDigest = `sha256:${"7".repeat(64)}`;
-		const receiptDigest = `sha256:${"8".repeat(64)}`;
-		const archived = {
-			templateId: measured.templateId,
-			imageDigest: measured.imageDigest,
-			sessionCompute: measured.sessionCompute,
-			resourceHash: measured.resourceHash,
-			clusterUid: target.clusterUid,
-			namespaceUid: target.namespaceUid,
-			installationId: target.installationId,
-			executionId: attempt.submission.actual.operationId,
-			capacitySha256: "1".repeat(64),
-			adoptedAt: Date.now(),
-		};
-		const archivedBinding = {
-			templateId: job.templateId,
-			job: { id: 41, digest: jobDigest },
-			receipt: { id: 42, digest: receiptDigest },
-		};
-		const legacySource = {
-			run: 123,
-			attempt: 1,
-			executorSha: tool.sourceSha,
-			source: sourceCommit,
-			appDirectory,
-			original: [archived],
-			bindings: [archivedBinding],
-		};
-		const native = {
-			readVerified(run, name, member) {
-				assert.equal(run, legacySource.run);
-				assert.match(name, /^deploy-preflight-(?:job|receipt)-1-codex$/u);
-				const jobMember = member === "job.json";
-				return {
-					id: jobMember ? 41 : 42,
-					digest: jobMember ? jobDigest : receiptDigest,
-					text: JSON.stringify(jobMember ? job : artifact("model")),
-					run: {
-						id: run,
-						head_sha: tool.sourceSha,
-						head_branch: "main",
-						repository_id: 1,
-						head_repository_id: 1,
-					},
-				};
-			},
-		};
-		assert.deepEqual(await readLegacyOperationBindings(native, legacySource), [
-			{ key: measurementTupleKey(measured), ...archived },
-		]);
-		await assert.rejects(
-			readLegacyOperationBindings(native, {
-				...legacySource,
-				original: [{ ...archived, executionId: "foreign-operation" }],
-			}),
-			/PREFLIGHT_CUTOVER_ORIGINAL_EVIDENCE_UNCONFIRMED/u,
-		);
-
-		// Native Plan has only the executor Git tree and the independently built App.
-		const cold = join(directory, "cold-executor");
-		mkdirSync(cold);
-		const tar = join(directory, "executor.tar");
-		git(toolDirectory, "archive", `--output=${tar}`, tool.treeSha);
-		execFileSync("tar", ["-xf", tar, "-C", cold]);
-		for (const name of ["model-catalog", "agent-runtime"])
-			assert.equal(
-				existsSync(join(cold, "packages", name, "dist", "index.mjs")),
-				false,
-			);
-		const planSha = `sha256:${"a".repeat(64)}`;
-		const applySha = `sha256:${"b".repeat(64)}`;
-		const oldApply = {
-			schemaVersion: 1,
-			kind: "agent-infra-production-deploy",
-			phase: "apply",
-			passed: true,
-			command: "deploy",
-			run: { id: "123", attempt: "1" },
-			helmCommit: "c".repeat(40),
-			sourceSha: sourceCommit,
-			preflight: "measured",
-			log: "deploy-log-123-1-apply",
-			logNamespace: "agent-infra-deploy-logs",
-			steps: [{ name: "template preflight", exitCode: 0 }],
-		};
-		const adoption = new Date(archived.adoptedAt).toISOString();
-		const bytes = (key) =>
-			Buffer.from(attempt.submission.evidence[key], "base64");
-		const hash = (data) => createHash("sha256").update(data).digest("hex");
-		const rawLog = Buffer.from(
-			`codex ${job.imageDigest.slice(7, 19)} attempt 1: passed in 1s\nadopted codex at ${adoption} for namespace agent-infra (${target.namespaceUid})\ncapacity profiles: 1 (1 new), resourceConfigurationHash ${measured.resourceHash}\n`,
-		);
-		const files = {
-			"worker/execution-capacity-profiles.json":
-				Buffer.from("{}").toString("base64"),
-			"api/template-validation-codex.json": Buffer.from(
-				JSON.stringify({
-					candidate: artifact("candidate"),
-					adoption: {
-						adoptedAt: archived.adoptedAt,
-						target,
-						provenance: {
-							candidateFileSha256: hash(bytes("candidate")),
-							preflightFileSha256: hash(bytes("validation")),
-						},
-					},
-				}),
-			).toString("base64"),
-			"evidence/template-validation/codex/candidate.json":
-				attempt.submission.evidence.candidate,
-			"evidence/template-validation/codex/preflight.json":
-				attempt.submission.evidence.validation,
-			[`evidence/capacity/${hash(bytes("capacity"))}.json`]:
-				attempt.submission.evidence.capacity,
-		};
-		const candidateTool = "d".repeat(40);
-		const cutoverInput = {
-			schemaVersion: 1,
-			kind: "agent-infra-production-preflight-cutover",
-			...cutover,
-			executorSha: candidateTool,
-			legacyRuns: [
-				{
-					run: 123,
-					attempt: 1,
-					executorSha: tool.sourceSha,
-					receipt: { phase: "apply", id: 12, digest: applySha },
-					archiveProof: {
-						plan: { id: 11, digest: planSha },
-						log: { uid: "original-log", outputSha256: hash(rawLog) },
-						bindings: [archivedBinding],
-					},
-				},
-			],
-			measurements: { [measurementTupleKey(measured)]: "no-prior-attempt" },
-			unknownRanges: [],
-		};
-		const stored = {
-			metadata: {
-				name: "production-preflight-results",
-				resourceVersion: "1",
-				uid: "original-store",
-			},
-			data: {
-				"results.gz": gzipSync(
-					JSON.stringify([
-						{
-							source: sourceCommit,
-							capacity: "1".repeat(64),
-							codexOnly: true,
-							files,
-						},
-					]),
-				).toString("base64"),
-			},
-		};
-		const artifacts = {
-			"deploy-plan-receipt-1": {
-				id: 11,
-				digest: planSha,
-				text: JSON.stringify({ ...oldApply, phase: "plan" }),
-			},
-			"deploy-apply-receipt-1": {
-				id: 12,
-				digest: applySha,
-				text: JSON.stringify(oldApply),
-			},
-			"deploy-preflight-job-1-codex": {
-				id: 41,
-				digest: jobDigest,
-				text: JSON.stringify(job),
-			},
-			"deploy-preflight-receipt-1-codex": {
-				id: 42,
-				digest: receiptDigest,
-				text: JSON.stringify(artifact("model")),
-			},
-		};
-		const coldFixture = join(directory, "cold-plan.json");
-		writeFileSync(
-			coldFixture,
-			JSON.stringify({
-				cutoverInput,
-				artifacts,
-				measured,
-				stored,
-				candidateTool,
-				oldTool: tool.sourceSha,
-				appDirectory,
-				log: gzipSync(rawLog).toString("base64"),
-			}),
-			{ mode: 0o600 },
-		);
-		const coldPlan = await promisify(execFile)(
-			process.execPath,
-			[
-				fileURLToPath(
-					new URL("./support/cold-preflight-cutover-plan.mjs", import.meta.url),
-				),
-				cold,
-				coldFixture,
-			],
-			{ timeout: 15_000 },
-		);
-		assert.match(coldPlan.stdout, /^[a-f0-9]{64}\n$/u);
 	});
 
 const kindRecoveryOptions = {
@@ -3397,7 +2479,7 @@ test(
 	(t) => exerciseKindRecovery(t, "completed", false),
 );
 test(
-	"a true old C blocks B but a recovery-only Plan still settles A",
+	"a recovery-only Apply settles A without enabling B",
 	kindRecoveryOptions,
 	(t) => exerciseKindRecovery(t, "completed", true),
 );
@@ -3421,14 +2503,9 @@ test(
 async function exerciseKindRecovery(
 	t,
 	status,
-	withOldReceiver,
+	reconcileOnly,
 	probeOnly = status !== "completed",
 ) {
-	const proofDirectory = realpathSync(
-		mkdtempSync(join(tmpdir(), "mixed-preflight-plan-")),
-	);
-	t.after(() => rmSync(proofDirectory, { recursive: true, force: true }));
-	const proofFile = join(proofDirectory, "proof");
 	assert.match(recoveryImage, /@sha256:[a-f0-9]{64}$/u);
 	const kubeArgs = [
 		"--kubeconfig",
@@ -3653,10 +2730,7 @@ async function exerciseKindRecovery(
 	};
 	const sessionId = "original-validation-session";
 	const durable = createPreflightAttemptStore(kube);
-	await durable.recordLegacyResolution(target, {
-		...cutover,
-		outcome: "no-prior-attempt",
-	});
+	await durable.recordLegacyResolution(target, boundaryRecord);
 	let requests = 0;
 	let completedAt;
 	let failure;
@@ -3805,7 +2879,6 @@ async function exerciseKindRecovery(
 					sessionId,
 					submission,
 					fresh,
-					proofFile,
 					reconcileOnly,
 					probeOnly,
 					dropPatch: phase === "apply" && probeOnly,
@@ -3872,41 +2945,14 @@ async function exerciseKindRecovery(
 	assert.equal((await child("plan")).stdout, "recheck-original");
 	assert.equal(version(), beforePlan);
 	assert.equal((await durable.read(fresh)).status, "legacy-unverified");
-	let old;
-	if (withOldReceiver) {
-		old = create({
-			apiVersion: "v1",
-			kind: "Pod",
-			metadata: { name: "ack-preflight-pi-original", labels },
-			spec: {
-				terminationGracePeriodSeconds: 1,
-				containers: [
-					{
-						name: "runtime",
-						image: recoveryImage,
-						imagePullPolicy: "Never",
-						command: ["sleep", "600"],
-					},
-				],
-			},
-		});
-		assert.equal((await child("plan")).stdout, "reconcile-only");
-		assert.equal(version(), beforePlan);
-	}
 	assert.equal(
-		(await child("apply", withOldReceiver)).stdout,
-		withOldReceiver ? "legacy-unconfirmed" : "ready",
+		(await child("apply", reconcileOnly)).stdout,
+		reconcileOnly ? "legacy-unconfirmed" : "ready",
 	);
 	assert.equal(
 		(await durable.read(fresh)).status,
-		withOldReceiver ? "legacy-unverified" : "available",
+		reconcileOnly ? "legacy-unverified" : "available",
 	);
-	if (old)
-		assert.equal(
-			JSON.parse(kube(["get", "pod", old.metadata.name, "-o", "json"])).metadata
-				.uid,
-			old.metadata.uid,
-		);
 	assert.equal(requests, 1);
 	const saved = (await durable.read(target)).attempt.submission;
 	assert.equal(saved.accepted.hostSessionRef, hostSessionRef);
@@ -4870,11 +3916,8 @@ test("complete capacity batches archive atomically and replay the original measu
 			};
 			const store = createPreflightAttemptStore(request);
 			const batch = measurementBatch(count);
-			const legacy = { ...cutover, outcome: "no-prior-attempt" };
-			await store.recordLegacyCutover(
-				batch.map((tuple) => ({ tuple, evidence: legacy })),
-				[],
-			);
+			await store.recordLegacyResolution(boundaryTuple, boundaryRecord);
+			await store.admitUnrecordedAfterCutover(batch, true);
 			const snapshot = {
 				source: measurementAppSource,
 				capacity: "2".repeat(64),
@@ -5055,7 +4098,7 @@ test("complete capacity batches archive atomically and replay the original measu
 			);
 
 			const restarted = createPreflightAttemptStore(request);
-			assert.deepEqual(await restarted.archivedMeasurements(), [snapshot]);
+			assert.deepEqual(fixture.archive(), [snapshot]);
 			const completed = await restarted.readBatch(batch);
 			const archivePointers = new Set();
 			for (const [index, { tuple: measured, record }] of completed.entries()) {

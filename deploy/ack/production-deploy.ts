@@ -12,7 +12,6 @@ import { appExecutorSupport, dispatchSha, runAppExecutor } from "./app-executor.
 import { exportSnapshot, pack, parseStatus, preflightCapacityInputSha256, profileKey, readMountedInputs, restore, snapshotAdoptionKeys, unpack, type ResultSnapshot } from "./preflight-results.ts";
 import { createPreflightAttemptStore, measurementTupleKey, preflightResultByteLimit, type MeasurementTuple, type OriginalReservationSnapshot, type PreflightAttempt } from "./preflight-attempts.ts";
 import { observeClosedOriginalSender, observeOriginalCleanup, observeOriginalMeasurement, reconcileProductionPreflightBatch } from "./production-template-readback.ts";
-import { recordProtectedLegacyCutover } from "./production-preflight-cutover.ts";
 import { applyLegacyRetirement, readLegacyRetirementPlan, type LegacyRetirementPlan } from "./production-preflight-retirement.ts";
 import { agentVolumeCliSource, agentVolumeDigest, agentVolumeMaterialKey, agentVolumeWorkflowPath, applyApprovedAgentVolumes,
 	approvedAgentVolumeBatch, inspectApprovedAgentVolumes, readAgentVolumeInstallation, readAgentVolumeMaterial,
@@ -108,7 +107,6 @@ export type Receipt = {
 	preflightRecheckOriginal?: true;
 	preflightOriginalSenderProofs?: Record<string, string>;
 	preflightTool?: PreflightToolSource;
-	preflightCutoverSha256?: string;
 	agentVolumeReclamation?: {
 		approvedSha256: string;
 		policySha256: string;
@@ -1653,77 +1651,6 @@ function readOriginalProductionMeasurement(context: Context, tuple: MeasurementT
 	}
 }
 
-function verifyFixedLegacyPreflightDenial(context: Context, legacySource: string): boolean {
-	const checkout = join(context.work, "legacy-preflight-sources", legacySource);
-	if (!existsSync(checkout)) capture(context, process.execPath, [fileURLToPath(new URL("./source-checkout.ts", import.meta.url)), legacySource, checkout], { secret: true });
-	const tree = capture(context, "git", ["--no-replace-objects", "-C", checkout, "rev-parse", "HEAD^{tree}"], { secret: true }).trim();
-	if (!sha40.test(tree)) return false;
-	// Exercise the current private entry with the exact old protected source and no proof.
-	// Use the admitted production identity; omit the model credential from this negative dispatch probe.
-	const entry = join(context.helm, "agent-infra", "scripts", "template-preflight.mjs");
-	const result = spawnSync(process.execPath, ["--experimental-strip-types", entry, "--env", "prod"], {
-		env: {
-			PATH: context.env.PATH, GITHUB_SHA: legacySource, GITHUB_WORKSPACE: checkout, AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE: tree,
-			KUBECONFIG: context.env.KUBECONFIG, AGENT_INFRA_KUBECONFIG: context.env.AGENT_INFRA_KUBECONFIG,
-			AGENT_INFRA_PRODUCTION_PHASE: context.env.AGENT_INFRA_PRODUCTION_PHASE,
-			AGENT_INFRA_PRODUCTION_IDENTITY: context.env.AGENT_INFRA_PRODUCTION_IDENTITY,
-			ACTIONS_ID_TOKEN_REQUEST_URL: context.env.ACTIONS_ID_TOKEN_REQUEST_URL,
-			ACTIONS_ID_TOKEN_REQUEST_TOKEN: context.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN,
-		},
-		encoding: "utf8", timeout: 10_000, maxBuffer: 8192, stdio: ["ignore", "pipe", "pipe"],
-	});
-	return result.status === 2 && !result.stdout.trim() &&
-		result.stderr.trim() === "template-preflight: PREFLIGHT_PRODUCTION_TOOL_REQUIRED";
-}
-
-async function verifyProductionPreflightCutover(context: Context, tuples: MeasurementTuple[], allTuples: MeasurementTuple[],
-	store: ReturnType<typeof createPreflightAttemptStore>, phase: "plan" | "apply", originalPlanProof?: string) {
-	const reader = previewArtifactReader(context.env, context.env.GH_TOKEN, context.work);
-	const sourceCommit = context.receipt.sourceSha;
-	const published = context.receipt.publication;
-	const run = context.receipt.run;
-	const executorSha = context.env.GITHUB_SHA;
-	const cutover = "agent-infra/environments/prod/template-preflight-cutover.json";
-	if (!existsSync(join(context.helm, cutover))) return true;
-	try {
-		const identity = JSON.parse(capture(context, "kubectl", ["--request-timeout=30s", "auth", "whoami", "-o", "json"], { secret: true })).status?.userInfo;
-		if (!published || !run || !executorSha || !identity?.username || context.env.AGENT_INFRA_PRODUCTION_IDENTITY !== "direct-oidc")
-			throw new Error("PREFLIGHT_CUTOVER_PUBLICATION_UNCONFIRMED");
-		const source = capture(context, "git", ["--no-replace-objects", "-C", context.helm, "show", `${context.receipt.helmCommit}:${cutover}`], { secret: true });
-		const publication = reader.json(`actions/runs/${published.runId}/attempts/${published.attempt}`);
-		if (publication.id !== published.runId || publication.run_attempt !== published.attempt ||
-			publication.head_sha !== sourceCommit || publication.conclusion !== "success")
-			throw new Error("PREFLIGHT_CUTOVER_PUBLICATION_UNCONFIRMED");
-		const proof = await recordProtectedLegacyCutover(JSON.parse(source), executorSha, tuples, reader, store,
-			() => capture(context, "kubectl", ["--request-timeout=30s", "-n", productionNamespace,
-				"get", "pods,jobs", "-l", "agent-infra.validation-owner", "-o", "json"], { secret: true }),
-			legacySource => verifyFixedLegacyPreflightDenial(context, legacySource),
-			{ sourcePublishedAt: publication.created_at, currentRun: Number(run.id) }, {
-				phase, originalPlanProof, appDirectory: context.source,
-				currentReceivers: {
-					tuples: allTuples,
-					authorizationRevision: createHash("sha256").update(JSON.stringify([identity.username, [...(identity.groups ?? [])].sort()])).digest("hex"),
-					readSecretUid: name => capture(context, "kubectl", [
-						"--request-timeout=30s", "-n", productionNamespace, "get", "secret", name, "-o", "jsonpath={.metadata.uid}",
-					], { secret: true }).trim(),
-				},
-				readReceiver: (kind, name) => capture(context, "kubectl", [
-					"--request-timeout=30s", "-n", productionNamespace, "get", kind.toLowerCase(), name, "--ignore-not-found", "-o", "json",
-				], { secret: true }),
-				readLegacyLog: (namespace, name) => capture(context, "kubectl", [
-					"--request-timeout=30s", "-n", namespace, "get", "secret", name, "-o", "json",
-				], { secret: true, maxBuffer: 4 * 1024 * 1024 }),
-				retainLegacyLog: (namespace, name, uid) =>
-					(context.originalPreflightLogs ??= new Set()).add(`${namespace}/${name}/${uid}`),
-			});
-		context.receipt.preflightCutoverSha256 = proof;
-		return true;
-	} catch (error) {
-		appendFileSync(context.log, `\nLegacy preflight cutover: ${error instanceof Error ? error.message : "unknown"}\n`);
-		return false;
-	}
-}
-
 function readProductionMeasurementPlan(context: Context, optional = false): Receipt | undefined {
 	const run = context.receipt.run;
 	const { GITHUB_REPOSITORY_ID, PLANNED_ARTIFACT_ID, PLANNED_ARTIFACT_DIGEST } = context.env;
@@ -1765,7 +1692,15 @@ async function recoverProductionMeasurements(context: Context, tuples: Measureme
 		recordClosedSenderProofs: proofs => {
 			if (Object.keys(proofs).length) context.receipt.preflightOriginalSenderProofs = proofs;
 		},
-		checkCutover: unverified => verifyProductionPreflightCutover(context, unverified, tuples, store, context.phase, plan?.preflightCutoverSha256),
+		checkCutover: async unverified => {
+			try {
+				await store.admitUnrecordedAfterCutover(unverified, context.phase === "apply");
+				return true;
+			} catch (error) {
+				appendFileSync(context.log, `\nLegacy preflight cutover: ${error instanceof Error ? error.message : "unknown"}\n`);
+				return false;
+			}
+		},
 	});
 	if (result === "reconcile-only") {
 		context.receipt.preflightReconcileOnly = true;
@@ -3698,7 +3633,7 @@ async function storeLog(context: Context, prune = true): Promise<void> {
 			});
 		});
 		if (logs.length <= keptLogs) return;
-		// The shared write queue serializes deletion with cutover recording a first reference.
+		// The shared write queue serializes deletion with a measurement recording a first reference.
 		// An unavailable ledger leaves every candidate intact.
 		const pending = await createPreflightAttemptStore(baselineKubectl(context)).unresolvedRunRefs();
 		const protectedLogs = new Set(pending.map(({ run, attempt }) => `deploy-log-${run}-${attempt}-apply`));

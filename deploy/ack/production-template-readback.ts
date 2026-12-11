@@ -249,15 +249,6 @@ function checkOriginalPod(pod: ReturnType<typeof JSON.parse>, tuple: Measurement
 	return { directory, runtimeConfigVersion, pod };
 }
 
-/** A discovery label only finds candidates. The stored protocol probe and live inputs identify the owner. */
-export function verifyProtocolReceiver(reader: ReturnType<typeof previewArtifactReader>, tuple: MeasurementTuple,
-	attempt: PreflightAttempt, rawPod: string, readSecretUid: () => string) {
-	const probe = attempt.receiverProbe;
-	assert(probe?.actual.recovery && attempt.origin.tool, unknown);
-	requireOriginalPlan(reader, tuple, attempt);
-	checkOriginalPod(JSON.parse(rawPod), tuple, probe.actual, readSecretUid);
-}
-
 export function observeOriginalMeasurement(
 	reader: ReturnType<typeof previewArtifactReader>, kubectl: Run, tuple: MeasurementTuple, attempt: PreflightAttempt,
 ): OriginalObservation {

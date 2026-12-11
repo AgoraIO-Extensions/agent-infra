@@ -40,6 +40,12 @@ gh workflow run deploy-production.yml --ref main -f command=rollback -f revision
 每次完整升级还将本次验证通过的结果保存在该 Helm revision 的 values 中。回滚后，
 `verify` 能恢复对应 revision 的证据，即使共享 Secret 已轮换旧快照。
 
+旧预检切换已于 `47792421334/1` 完成。预检结果库带切换边界 `production-legacy-retirement-47792421334-1` 的记录时，
+新版本没有记录的测量直接可测：Apply 在补测前为其记 `no-prior-attempt`，不需要私有部署仓库的切换声明，
+`agent-infra/environments/prod/template-preflight-cutover.json` 不再读取。规则见
+[工程 Spec「受保护生产预检的测量提交与恢复」](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#受保护生产预检的测量提交与恢复)
+第 6、7 条与 [ADR-0067](../../docs/adr/0067-drop-the-per-version-preflight-cutover-declaration.md)。
+
 需要签收业务 AC 时，单独运行 `gh workflow run deploy-production.yml --ref main -f command=accept`。
 它绑定当前已部署的版本与 Helm revision，复用该环境主验收主体仍有效的 OIDC 登录证据。
 回执显示已验证的实际主体数、通过的模板数及四模板业务结论。
@@ -59,6 +65,7 @@ gh workflow run deploy-production.yml --ref main -f command=rollback -f revision
 | `ACK_TEMPLATE_PREFLIGHT_<阶段>_RENEWAL_TIMEOUT`、`ACK_TEMPLATE_PREFLIGHT_<阶段>_ABORTED` | 该阶段续期执行授权超时或读取中止；受理后的阶段出现时，原测量保持 `unknown`，处理同上 |
 | `DEPLOY_PREFLIGHT_ORIGINAL_FAILED` | 原测量以非依赖原因失败，或已用过一次依赖重试；先修复失败原因，再发下一个版本 |
 | `DEPLOY_PREFLIGHT_ORIGINAL_UNCONFIRMED` | 原测量缺少完整终态证据，且原结果读不到；执行授权已过期时原结果再也读不到，该版本不能再部署，改发下一个版本 |
+| `DEPLOY_PREFLIGHT_CUTOVER_UNCONFIRMED` | 该测量处于旧切换留下的 `unknown` 或 unknown range，此项测量不能提交，改发下一个版本；受保护日志为 `PREFLIGHT_CUTOVER_BOUNDARY_UNRECORDED` 时，预检结果库缺少切换边界记录（例如被替换或清空），停止发布并由部署负责人核查，重跑或重新批准不能解决 |
 
 ## 新版本的镜像绑定
 
@@ -273,7 +280,7 @@ kubectl -n <回执中的命名空间> get secret deploy-log-<run id>-<attempt>-<
 ```
 
 执行器通常保留 30 份输出，优先保留本次回执的日志和受保护预检账本中未结清尝试引用的 Apply 日志。
-只有既有独占 `deploy-production` 队列执行裁剪，切换 Plan 会保留已核验且 Apply 还要复查的原日志。
+只有既有独占 `deploy-production` 队列执行裁剪，Plan 会保留已核验且 Apply 还要复查的原测量日志。
 必保留日志占满保留量时可超出 30 份，仍受现有 Secret 大小和命名空间配额约束。独立读运行或账本无法读取时，
 执行器保存本次日志并留待独占队列清理。
 部署日志专用命名空间为 `agent-infra-deploy-logs`，旧回执使用 `agent-infra-deployer`。过渡期两个位置共用
