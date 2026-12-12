@@ -1943,10 +1943,16 @@ const workerNetworkSources = [
 // Their differences are startup/cleanup, evaluation, storage and readback,
 // plus dependency changes outside the network compiler. Any further caller
 // modification must match exactly before borrowing this equivalence.
+// #5532 audited 0e07b0f8..0c9b3767 (same Worker network mapping as v0.1.26
+// 52f57b43): mapped changes in 80855202a, c2e970786, d83e079b9, d5767e576,
+// 1fef2cad5 and ea15770b1 add archive, recovery, capacity and storage readback
+// paths and leave the compiler, every policy spec and its renderer callers
+// unchanged.
 const historicalWorkerNetworkMappings = new Set([
 	"5e4ccf759135dfd73abf154c424627e4ae36493a1f320764b502b9d0a0a7efdc", // 0e07b0f8
 	"ef1219a2eeb956eeab82a5b89473db9e33b6500ece38d213a95a318ac176f7fb", // a193b63d
 	"883ef6dfe2209b9b390a4d2c8ea1035fb771ad7116a54f07571fb363ebca65fe", // 0a1e7aca / dbd7deb6
+	"d6d681ed8beff1619b2192df764e08a35a4a83438c815eb30af0504d499551d3", // 0c9b3767 / 52f57b43
 ]);
 
 function workerNetworkMapping(git, cwd, ref) {
