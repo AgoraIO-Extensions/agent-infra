@@ -39,6 +39,7 @@
 
 - 部署 workflow 只剩 `status`、`diff`、`deploy`、`verify`、`accept`、`rollback` 与 `receiver-permission-check`。
 - 原入口完成的 Agent 卷 Plan 不能用于新入口的 Apply：Plan 绑定 workflow 与派单提交，须在新入口重新 Plan 并确认。
-- 部署 workflow 历史中已有的 `retirement-*` 与 `agent-volume-*` 运行保持原样，`deploy/release/queue-status.mjs` 仍按原命令名归类这些历史运行。
+- 部署 workflow 历史中已有的 `retirement-*` 与 `agent-volume-*` 运行保持原样，`deploy/release/queue-status.mjs` 仍按原命令名归类这些历史运行；
+  它同时读取新 workflow 排队或运行中的 Apply，生产写入在队列中时不报 `idle`。
 - 私有部署仓库的 `legacy-preflight-retirement.json` 不再被读取，删除它由私有部署仓库另行处理。
 - 新入口须在生产成功运行一次只读 `agent-volume-status`（#5508 AC-7）。

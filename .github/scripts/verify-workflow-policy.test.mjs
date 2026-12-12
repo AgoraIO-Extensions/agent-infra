@@ -875,13 +875,19 @@ test("Agent volume maintenance runs only from protected main, keeps its Environm
     mutate(workflows["maintain-agent-volumes.yml"]);
     assert.ok(validateWorkflowDocuments(workflows).some((error) => error.startsWith("Agent volume maintenance")), name);
   }
+  // GitHub compares Environment names case-insensitively, in the string and the object form.
   for (const [environment, message] of [
     ["production-approval", "may use the production-approval Environment"],
     ["production", "may use the production Environment"],
+    ["Production-Approval", "may use the production-approval Environment"],
+    ["PRODUCTION", "may use the production Environment"],
+    [{name: "production-approval"}, "may use the production-approval Environment"],
+    [{name: "Production", url: "https://example.com"}, "may use the production Environment"],
+    [{name: "PRODUCTION-APPROVAL"}, "may use the production-approval Environment"],
   ]) {
     const workflows = structuredClone(original);
     workflows["ci.yml"].jobs.ci.environment = environment;
-    assert.ok(validateWorkflowDocuments(workflows).some((error) => error.startsWith("ci.yml/ci:") && error.includes(message)), environment);
+    assert.ok(validateWorkflowDocuments(workflows).some((error) => error.startsWith("ci.yml/ci:") && error.includes(message)), JSON.stringify(environment));
   }
 });
 

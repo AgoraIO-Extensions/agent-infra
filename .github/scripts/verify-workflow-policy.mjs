@@ -437,9 +437,11 @@ function validateDeployProduction(errors, workflows) {
         errors.push(`${name}/${jobName}: protected deployment Environments require static names`);
       if (onDeployRunner && !deployJob && !approvalJob && !volumeJob && !volumeApprovalJob && !previewJob && !maintenanceJob && !assemblyJob && !receiverJob)
         errors.push(`${name}/${jobName}: only protected production, preview, isolated maintenance and isolated publication assembly jobs or the isolated receiver job may use the ${DEPLOY_RUNNER} runner`);
-      if (environment === "production" && !deployJob && !volumeJob)
+      // GitHub Environment names are case-insensitive, so "Production" is the same protected Environment.
+      const environmentName = typeof environment === "string" ? environment.toLowerCase() : environment;
+      if (environmentName === "production" && !deployJob && !volumeJob)
         errors.push(`${name}/${jobName}: only the deploy-production and Agent volume maintenance plan and apply jobs may use the production Environment`);
-      if (environment === "production-approval" && !approvalJob && !volumeApprovalJob)
+      if (environmentName === "production-approval" && !approvalJob && !volumeApprovalJob)
         errors.push(`${name}/${jobName}: only the deploy-production and Agent volume maintenance approve jobs may use the production-approval Environment`);
     }
   }

@@ -51,7 +51,8 @@ function run(command: string, args: string[], options: { env: NodeJS.ProcessEnv;
 		env: options.env, cwd: options.cwd, encoding: "utf8", timeout: options.timeout, maxBuffer: 64 * 1024 * 1024,
 		stdio: ["ignore", "pipe", "pipe"],
 	});
-	if (result.status !== 0) throw new Error("command failed");
+	// A timed-out child that exits 0 on SIGTERM still reports error.code ETIMEDOUT.
+	if (result.error || result.status !== 0) throw new Error("command failed");
 	return result.stdout;
 }
 

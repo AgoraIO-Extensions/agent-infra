@@ -929,8 +929,9 @@ Apply 不重做执行器在 Plan 完成的第 3、5–7 项，按顺序执行：
   记录的执行器提交，不一致时拒绝，须重新 Plan 并取得确认；「源码传输」对 main 最新提交的放宽不替代这一绑定。Apply 经
   `production-approval` 后，首写前重读并复核上述绑定，按原批准范围执行。
 - **并发**：Apply 与 `deploy`、`rollback`、`accept` 共用唯一生产写入队列 `deploy-production`；Plan 与 Status 各自独立运行。
+  生产队列状态同时回读本 workflow 排队或运行中的 Apply；已结束的回收不计入部署版本与最近一次写入。
 - **回执**：公开回执与 Summary 只含阶段、计数和摘要，不含凭据、Session 标识或回收目标。
-- **工作流策略**限制 `production` 与 `production-approval` 两个 Environment、执行器标签与该队列的使用位置。
+- **工作流策略**限制 `production` 与 `production-approval` 两个 Environment、执行器标签与该队列的使用位置；Environment 名称按 GitHub 规则不区分大小写比较。
 
 材料、命令和现场签收见 [Agent 卷回收操作说明](AGENT-volume-reclamation-deployment.md#已获批生产批次)。
 
