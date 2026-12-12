@@ -79,8 +79,8 @@ it.each(["lightweight", "annotated"] as const)(
 						event: "workflow_dispatch",
 						display_title: "workflow_dispatch | deploy-production | deploy",
 					});
-				case "actions/jobs/8002":
-					return Response.json({
+				case "actions/runs/4001/attempts/1/jobs": {
+					const current = {
 						id: 8002,
 						run_id: 4001,
 						run_attempt: 1,
@@ -90,24 +90,26 @@ it.each(["lightweight", "annotated"] as const)(
 						started_at: activePhase === "plan" ? start : finishedPlan,
 						completed_at: null,
 						conclusion: null,
-					});
-				case "actions/runs/4001/attempts/1/jobs":
-					return Response.json({
-						total_count: 1,
-						jobs: [
-							{
-								id: 8001,
-								run_id: 4001,
-								run_attempt: 1,
-								head_sha: dispatchSha,
-								status: "completed",
-								name: "Plan",
-								started_at: start,
-								completed_at: finishedPlan,
-								conclusion: "success",
-							},
-						],
-					});
+					};
+					const jobs =
+						activePhase === "plan"
+							? [current]
+							: [
+									current,
+									{
+										id: 8001,
+										run_id: 4001,
+										run_attempt: 1,
+										head_sha: dispatchSha,
+										status: "completed",
+										name: "Plan",
+										started_at: start,
+										completed_at: finishedPlan,
+										conclusion: "success",
+									},
+								];
+					return Response.json({ total_count: jobs.length, jobs });
+				}
 				case "actions/runs/4001/artifacts":
 					return Response.json({ total_count: artifacts.length, artifacts });
 				case "git/ref/tags/v1.2.3":

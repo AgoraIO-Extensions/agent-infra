@@ -71,6 +71,8 @@ const publication = z.object({
 	workflow_runs: z.array(head.extend({ conclusion: z.string() })),
 });
 
+const stableMetadata = new Map<string, { expires: number; value: unknown }>();
+
 export async function verifyOrdinaryNativeBinding(
 	scope: OrdinaryReadbackScopeV1,
 	jobId: string,
@@ -91,18 +93,34 @@ export async function verifyOrdinaryNativeBinding(
 		if (!response.ok) throw new Error("ORDINARY_NATIVE_BINDING_UNAVAILABLE");
 		return response.json();
 	};
+	// Jobs and artifact registrations are always read live. Reuse only repository
+	// and publication provenance within one attempt to stay inside the public API quota.
+	const stableRead = async (runKey: string, path: string): Promise<unknown> => {
+		if (fetchMetadata !== fetch) return read(path);
+		const key = `${runKey}|${path}`;
+		const now = Date.now();
+		const cached = stableMetadata.get(key);
+		if (cached && cached.expires > now) return cached.value;
+		for (const [entry, { expires }] of stableMetadata)
+			if (expires <= now) stableMetadata.delete(entry);
+		const value = await read(path);
+		if (stableMetadata.size < 64)
+			stableMetadata.set(key, { value, expires: now + 120_000 });
+		return value;
+	};
 	try {
 		const { run, attempt, dispatchSha, purpose, phase, target } = scope;
 		const runPath = `actions/runs/${run}`;
 		const attemptPath = `${runPath}/attempts/${attempt}`;
-		const [execution, job, registered, jobs] = await Promise.all([
-			read(attemptPath).then(runInfo.parse),
-			read(`actions/jobs/${jobId}`).then(jobInfo.parse),
+		const [execution, jobs, registered] = await Promise.all([
+			stableRead(attemptPath, attemptPath).then(runInfo.parse),
+			read(`${attemptPath}/jobs?per_page=100`).then(jobsInfo.parse),
 			read(`${runPath}/artifacts?per_page=100`).then(artifactsInfo.parse),
-			phase === "apply" && purpose === "gate"
-				? read(`${attemptPath}/jobs?per_page=100`).then(jobsInfo.parse)
-				: undefined,
 		]);
+		const current = jobs.jobs.filter(
+			({ name }) => name === (phase === "plan" ? "Plan" : "Apply"),
+		);
+		const [job] = current;
 		const commands =
 			phase === "apply"
 				? ["deploy"]
@@ -124,14 +142,16 @@ export async function verifyOrdinaryNativeBinding(
 					execution.display_title ===
 					`workflow_dispatch | deploy-production | ${command}`,
 			) ||
+			jobs.total_count !== jobs.jobs.length ||
+			current.length !== 1 ||
+			!job ||
 			String(job.id) !== jobId ||
 			String(job.run_id) !== run ||
 			String(job.run_attempt) !== attempt ||
 			job.head_sha !== dispatchSha ||
 			job.status !== "in_progress" ||
 			!job.started_at ||
-			registered.total_count !== registered.artifacts.length ||
-			job.name !== (phase === "plan" ? "Plan" : "Apply")
+			registered.total_count !== registered.artifacts.length
 		)
 			return false;
 		const exactRegistration = (
@@ -181,13 +201,11 @@ export async function verifyOrdinaryNativeBinding(
 		const selections = registered.artifacts.filter(({ name }) =>
 			name.startsWith(planPrefix),
 		);
-		const plans = jobs?.jobs.filter(({ name }) => name === "Plan");
-		const plan = plans?.[0];
+		const plans = jobs.jobs.filter(({ name }) => name === "Plan");
+		const [plan] = plans;
 		if (phase === "apply") {
 			if (
-				!jobs ||
-				jobs.total_count !== jobs.jobs.length ||
-				plans?.length !== 1 ||
+				plans.length !== 1 ||
 				!plan?.started_at ||
 				!plan.completed_at ||
 				plan.head_sha !== dispatchSha ||
@@ -209,15 +227,18 @@ export async function verifyOrdinaryNativeBinding(
 		}
 		if (!candidate.version) return candidate.sourceSha === target.sourceSha;
 		const [tag, published] = await Promise.all([
-			read(`git/ref/tags/${candidate.version}`).then(tagInfo.parse),
-			read(
+			stableRead(attemptPath, `git/ref/tags/${candidate.version}`).then(
+				tagInfo.parse,
+			),
+			stableRead(
+				attemptPath,
 				`actions/workflows/publish-images.yml/runs?branch=${candidate.version}&event=push&status=success&per_page=1`,
 			).then(publication.parse),
 		]);
 		let object = tag.object;
 		for (let depth = 0; object.type === "tag" && depth < 5; depth++) {
 			const annotated = annotatedTag.parse(
-				await read(`git/tags/${object.sha}`),
+				await stableRead(attemptPath, `git/tags/${object.sha}`),
 			);
 			if (annotated.sha !== object.sha) return false;
 			object = annotated.object;
