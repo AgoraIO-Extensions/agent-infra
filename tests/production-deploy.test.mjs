@@ -1071,6 +1071,11 @@ if (process.argv[2] && process.argv[2] !== "-") writeFileSync(process.argv[2], "
 	let executable = deployScript;
 	if (formalHelm) {
 		const ack = join(workspace, "deploy/ack");
+		mkdirSync(join(ack, "production-action"), { recursive: true });
+		copyFileSync(
+			join(dirname(deployScript), "production-action/artifact-environment.ts"),
+			join(ack, "production-action/artifact-environment.ts"),
+		);
 		for (const file of readdirSync(dirname(deployScript)).filter((file) =>
 			file.endsWith(".ts"),
 		)) {
