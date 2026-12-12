@@ -13,7 +13,6 @@ import {
 } from "@agent-infra/platform-store";
 import { serve } from "@hono/node-server";
 import { WebSocketServer } from "ws";
-
 import {
 	createPlatformApp,
 	type PlatformAppDependencies,
@@ -29,6 +28,7 @@ import {
 	platformApiStartupFailureMessageV1,
 	withDeploymentDiagnosticV1,
 } from "./deployment-diagnostic.js";
+import { ordinaryProductionReadbackPath } from "./ordinary-production-readback.js";
 import { startPlatformResourceSampling } from "./resource-sampler.js";
 import { SseResourceTracker } from "./sse-resource-tracker.js";
 
@@ -93,6 +93,8 @@ interface PlatformApiDeploymentModule {
 	previewFileSdkCredentialsVerified?: boolean;
 	createDeploymentOperationsApp?: (
 		store: PlatformApiAssembly["sessionComputeRecovery"],
+		readOrdinaryDeploymentState: PlatformApiAssembly["readOrdinaryDeploymentState"],
+		readOrdinaryWorkerCapacity: PlatformApiAssembly["readOrdinaryWorkerCapacity"],
 	) => PlatformApiDeploymentModule["standardTemplateReleaseApp"];
 	createPlatformApiAssemblyInput():
 		| PlatformApiAssemblyInput
@@ -213,12 +215,19 @@ export function startPlatformApi(options: StartOptions) {
 		bindings,
 	) => {
 		const path = new URL(request.url).pathname;
-		if (path === sessionComputeRecoveryPathV1) {
+		if (
+			path === sessionComputeRecoveryPathV1 ||
+			path === ordinaryProductionReadbackPath
+		) {
 			const peer = bindings.incoming.socket.remoteAddress;
+			const proxy =
+				path === ordinaryProductionReadbackPath
+					? "x-platform-ordinary-readback-proxy"
+					: "x-platform-recovery-proxy";
 			if (
 				standardTemplateReleaseApp &&
 				(peer === "127.0.0.1" || peer === "::ffff:127.0.0.1") &&
-				request.headers.get("x-platform-recovery-proxy") === "1"
+				request.headers.get(proxy) === "1"
 			)
 				return standardTemplateReleaseApp.fetch(request);
 			return new Response(null, {
@@ -325,6 +334,8 @@ export async function loadPlatformApiAssembly(
 				standardTemplateReleaseApp = normalizeStandardTemplateReleaseAppV1(
 					deployment.createDeploymentOperationsApp(
 						assembly.sessionComputeRecovery,
+						assembly.readOrdinaryDeploymentState,
+						assembly.readOrdinaryWorkerCapacity,
 					),
 				);
 			} catch (error) {
@@ -349,6 +360,8 @@ export async function loadPlatformApiAssembly(
 		dependencies: assembly.dependencies,
 		readResourceSnapshot: assembly.readResourceSnapshot,
 		sessionComputeRecovery: assembly.sessionComputeRecovery,
+		readOrdinaryDeploymentState: assembly.readOrdinaryDeploymentState,
+		readOrdinaryWorkerCapacity: assembly.readOrdinaryWorkerCapacity,
 		browserAuth: deployment.browserAuth,
 		standardTemplateReleaseApp,
 		previewFileSdkCredentialsVerified:

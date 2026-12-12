@@ -71,6 +71,9 @@ spec:
             - {name: DIRECTORY_SOURCE_MODULE, value: {{ .Values.directory.sourceModule | quote }}}
             - {name: DIRECTORY_DATABASE_URL, valueFrom: {secretKeyRef: {name: {{ .Values.secrets.directoryDatabase }}, key: url}}}
             - {name: DIRECTORY_READ_TOKEN_FILE, value: /run/secrets/read-token}
+            {{- if dig "enabled" false (.Values.ordinaryProductionReadback | default dict) }}
+            - {name: AGENT_INFRA_ORDINARY_READBACK, value: "true"}
+            {{- end }}
             - {name: WECOM_CORP_SECRET_FILE, value: /run/secrets/corp-secret}
             - {name: DIRECTORY_TLS_CERT_FILE, value: /run/secrets/tls.crt}
             - {name: DIRECTORY_TLS_KEY_FILE, value: /run/secrets/tls.key}

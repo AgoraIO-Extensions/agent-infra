@@ -3,6 +3,7 @@ import {
 	createDirectorySynchronizer,
 	type DirectorySource,
 	type DirectoryStore,
+	directoryDeploymentMigrationPath,
 	requireCurrentSnapshot,
 	toDirectorySnapshotV1,
 	toDirectorySnapshotV2,
@@ -17,6 +18,7 @@ export interface DirectoryServiceInput {
 	readToken: string;
 	rootDepartmentId: number;
 	now?: () => number;
+	readDeploymentMigrationTime?: () => Promise<number | null>;
 }
 
 function tokenMatches(provided: string | undefined, expected: string) {
@@ -36,6 +38,23 @@ export function createDirectoryService(input: DirectoryServiceInput) {
 	const synchronizer = createDirectorySynchronizer(input);
 	const app = new Hono();
 	app.get("/healthz", (context) => context.json({ status: "ready" }));
+	const readMigration = input.readDeploymentMigrationTime;
+	if (readMigration) {
+		app.get(directoryDeploymentMigrationPath, async (context) => {
+			context.header("Cache-Control", "no-store");
+			if (!tokenMatches(context.req.header("Authorization"), input.readToken))
+				return context.json({ error: "unauthorized" }, 401);
+			if (new URL(context.req.url).search)
+				return context.json({ error: "invalid_request" }, 400);
+			const migrationTime = await readMigration().catch(() => null);
+			if (migrationTime === null)
+				return context.json(
+					{ code: "DIRECTORY_MIGRATION_TIME_UNREADABLE" },
+					503,
+				);
+			return context.json({ migrationTime });
+		});
+	}
 	app.get("/readyz", async (context) => {
 		try {
 			const snapshot = requireCurrentSnapshot(

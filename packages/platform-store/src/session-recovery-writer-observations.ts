@@ -21,11 +21,15 @@ type Writer = {
 			component: "platform-api";
 			leaseOwner?: never;
 			scopedConfigurationSha256?: never;
+			ordinaryCapacitySha256?: never;
+			ordinaryNamespaceUid?: never;
 	  }
 	| {
 			component: "platform-worker";
 			leaseOwner: string;
 			scopedConfigurationSha256?: string;
+			ordinaryCapacitySha256?: string;
+			ordinaryNamespaceUid?: string;
 	  }
 );
 
@@ -127,10 +131,11 @@ export function createSessionRecoveryWriterObserverV1(
 					with stamp as (select clock_timestamp() as at)
 					insert into platform.session_recovery_writer_observations as prior
 						(store_id, process_id, publication_id, pod_uid, component, lease_owner,
-						 configuration_sha256, scoped_configuration_sha256, accepting, continuing,
+						 configuration_sha256, scoped_configuration_sha256, ordinary_capacity_sha256, ordinary_namespace_uid, accepting, continuing,
 						 conversation_claims, conversation_admissions, reserve_state, sequence, last_at, expires_at)
 					select ${storeId}, ${writerProcessId}, ${attempt}, ${writer.podUid}, ${writer.component},
 						${writer.leaseOwner ?? null}, ${writer.configurationSha256}, ${writer.scopedConfigurationSha256 ?? null},
+						${writer.ordinaryCapacitySha256 ?? null}, ${writer.ordinaryNamespaceUid ?? null},
 						${state.accepting}, ${state.continuing}, ${state.conversationClaims ?? null}::text[],
 						${state.conversationAdmissions ? tx.json(state.conversationAdmissions) : null}::jsonb,
 						${state.reserveState ? tx.json(state.reserveState) : null}::jsonb, ${sequence.toString()}::bigint, stamp.at,
@@ -148,6 +153,8 @@ export function createSessionRecoveryWriterObserverV1(
 						and prior.component = excluded.component and prior.lease_owner is not distinct from excluded.lease_owner
 						and prior.configuration_sha256 = excluded.configuration_sha256
 						and prior.scoped_configuration_sha256 is not distinct from excluded.scoped_configuration_sha256
+						and prior.ordinary_capacity_sha256 is not distinct from excluded.ordinary_capacity_sha256
+						and prior.ordinary_namespace_uid is not distinct from excluded.ordinary_namespace_uid
 						and (${previousSequence}::bigint = 0 or (prior.publication_id = excluded.publication_id
 							and prior.sequence = ${previousSequence}::bigint and prior.last_at < excluded.last_at))
 					returning store_id`;

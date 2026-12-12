@@ -233,6 +233,31 @@ HISTORY_RECEIPT_TEST_DOCKER_CONTEXT='<本地 Docker context>' \
 node --test --test-name-pattern='exact API image reads the signed bytes' tests/production-deploy.test.mjs
 ```
 
+## 普通部署只读核对
+
+此能力采用[工程 Spec §10.4.3](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#1043-普通生产部署只读核对)。
+生产环境在原发布 TLS 通道启用 `ordinaryProductionReadback.enabled`，并以当前安装的 namespace UID 设置
+`ordinaryProductionReadback.namespaceUid`。发布后回读 `agent-infra-ordinary-production-readback` ConfigMap 的
+revision、App source 及安装归属。API 通过整个目录挂载读取该对象，配置发布无需因 revision 变化额外滚动 Worker 或 API。
+
+私有环境声明在适用的普通调用链已配对后设置 `lane.json` 中的 `ordinaryProductionReadback: 1`。
+配对沿下列接口转交原命令的受保护输入。
+
+- 普通 `deploy-gate.mjs` 在 `AGENT_INFRA_ORDINARY_READBACK_ENTRY` 存在时调用
+  `node "$AGENT_INFRA_ORDINARY_READBACK_ENTRY" gate <absolute-render> <current-revision>`。
+  使用返回的 `platformMigrationTime`、`directoryMigrationTime` 和 `activeExecutions` 走原 journal 比较、
+  滚动和审批逻辑。单项 `null` 沿原不可读语义。成功使用该投影时在 gate JSON 写入 `ordinaryReadback: 1`。
+  正式 gate、preflight 写前和 deploy 写前的调用都使用同一读取。专用身份的现有安装缺少入口或调用失败直接退出。
+  全新安装只在已确认 release 和数据库都未初始化时沿原 bootstrap 条件继续。
+- 普通 `--verify-live` 在 `AGENT_INFRA_ORDINARY_READBACK_VERIFY_ENTRY` 存在时仍运行原
+  `capacityPlan()` 及当前测量目标与 profile 的检查，再调用
+  `node "$AGENT_INFRA_ORDINARY_READBACK_VERIFY_ENTRY" verify <absolute-deployed-manifest> <revision> <absolute-expected-capacity>`。
+  预期容量文件只包含 `policy` 和 `profiles`。其中 `policy` 使用原容量 tuple、namespace、ingress
+  和选定 Session 放置，`profiles` 使用预检采用的完整集合。临时文件限本运行私有目录。公开执行器自行检查具名 Worker、
+  实际运行镜像、挂载和进程证据，写入仅含 revision 和就绪副本数的 Verify 回执。调用失败即 Verify 失败。
+
+首次安装此能力沿原身份和部署流程。已验证具名 revision 后，由专用身份采用流程处理切换。
+
 ## 读取结果
 
 Summary 和 Artifact `deploy-plan-receipt-*`、`deploy-apply-receipt-*` 记录发布 tag、提交、revision、计数和结论。

@@ -205,6 +205,9 @@ spec:
             - {name: PLATFORM_API_CONFIGURATION_MODULE, value: file:///app/deployment/configuration.mjs}
             - name: PLATFORM_SESSION_RECOVERY_WRITER_POD_UID
               valueFrom: {fieldRef: {fieldPath: metadata.uid}}
+            {{- if dig "enabled" false (.Values.ordinaryProductionReadback | default dict) }}
+            - {name: AGENT_INFRA_ORDINARY_READBACK, value: "true"}
+            {{- end }}
             - {name: PLATFORM_API_PROXY_TOKEN_FILE, value: /var/run/agent-infra/proxy-token/token}
             {{- if .Values.platformApi.originalTurnArchiveRecoveryWrite }}
             - {name: PLATFORM_ORIGINAL_TURN_ARCHIVE_RECOVERY_WRITE, value: "true"}
@@ -254,6 +257,9 @@ spec:
               valueFrom: {fieldRef: {fieldPath: metadata.uid}}
             {{- end }}
           volumeMounts:
+            {{- if dig "enabled" false (.Values.ordinaryProductionReadback | default dict) }}
+            - {name: ordinary-production-readback, mountPath: /var/run/agent-infra/ordinary-readback, readOnly: true}
+            {{- end }}
             {{- if $maintenance.enabled }}
             {{- if $maintenance.sshHost }}
             - {name: maintenance-ssh-host, mountPath: /var/run/agent-infra/maintenance-ssh, readOnly: true}
@@ -320,6 +326,9 @@ spec:
             - {name: publication-tmp, mountPath: /tmp}
         {{- end }}
       volumes:
+        {{- if dig "enabled" false (.Values.ordinaryProductionReadback | default dict) }}
+        - {name: ordinary-production-readback, configMap: {name: agent-infra-ordinary-production-readback}}
+        {{- end }}
         {{- if $historicalReceiptBundle }}
         - name: connection-historical-receipt-source
           configMap:

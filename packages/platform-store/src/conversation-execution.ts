@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import type { WorkspaceCheckpointPodProfileV1 } from "@agent-infra/contracts/files";
 import type {
@@ -177,6 +178,7 @@ import { observeSessionRecoveryTransactionV1 } from "./session-recovery-write-tr
 import {
 	type SessionRecoveryWriterStateV1,
 	startSessionRecoveryWriterObservationV1,
+	waitForRecoveryOperationV1,
 } from "./session-recovery-writer-observations.js";
 import {
 	insertSessionSandboxBinding,
@@ -457,6 +459,98 @@ export class PostgresConversationExecutionTransactionV1
 		} catch {
 			unavailable();
 		}
+	}
+
+	async readOrdinaryDeploymentState(parent: AbortSignal) {
+		const unknown = { migrationTime: null, activeExecutions: null };
+		const client = this.#client;
+		if (!client || client.options.host.length !== 1 || parent.aborted)
+			return unknown;
+		const signal = AbortSignal.any([parent, AbortSignal.timeout(5_000)]);
+		const count = (value: string | null | undefined) => {
+			if (value == null) return null;
+			const parsed = Number(value);
+			return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+		};
+		try {
+			return await waitForRecoveryOperationV1(
+				client.begin(
+					"isolation level repeatable read read only",
+					async (tx) => {
+						signal.throwIfAborted();
+						await tx`SET LOCAL statement_timeout = '2s'`;
+						const migrationTime = await tx
+							.savepoint(async (read) => {
+								const [row] = await read<{ value: string | null }[]>`
+							SELECT (CASE WHEN count(*) = 0 THEN 0 ELSE max(created_at) END)::text AS value
+							FROM platform_migrations.history
+						`;
+								return count(row?.value);
+							})
+							.catch(() => null);
+						signal.throwIfAborted();
+						const activeExecutions = await tx
+							.savepoint(async (read) => {
+								const [row] = await read<{ value: string }[]>`
+							SELECT count(*)::text AS value
+							FROM platform.conversation_executions
+							WHERE status IN ('submitted', 'processing')
+						`;
+								return count(row?.value);
+							})
+							.catch(() => null);
+						return { migrationTime, activeExecutions };
+					},
+				),
+				signal,
+			);
+		} catch {
+			return unknown;
+		}
+	}
+
+	async readOrdinaryWorkerCapacity(
+		namespaceUid: string,
+		podUids: readonly string[],
+		parent: AbortSignal,
+	) {
+		const client = this.#client;
+		if (!client || client.options.host.length !== 1)
+			throw new Error("ORDINARY_WORKER_CAPACITY_UNAVAILABLE");
+		const signal = AbortSignal.any([parent, AbortSignal.timeout(7_000)]);
+		const [start] = await waitForRecoveryOperationV1(
+			client<{ cutoff: string }[]>`SELECT clock_timestamp()::text AS cutoff`,
+			signal,
+		);
+		if (!start) throw new Error("ORDINARY_WORKER_CAPACITY_UNAVAILABLE");
+		await delay(2_600, undefined, { signal });
+		const rows = await waitForRecoveryOperationV1(
+			client.begin(
+				"isolation level repeatable read read only",
+				async (read) => {
+					signal.throwIfAborted();
+					await read`SET LOCAL statement_timeout = '2s'`;
+					return read<{ uid: string; capacitySha256: string }[]>`
+					WITH observed AS (
+						SELECT *, count(*) OVER (PARTITION BY pod_uid) AS occupants
+						FROM platform.session_recovery_writer_observations
+						WHERE pod_uid = ANY(${podUids}::uuid[]) AND component = 'platform-worker'
+						AND last_at <= transaction_timestamp() AND expires_at > transaction_timestamp()
+					)
+					SELECT pod_uid AS uid, ordinary_capacity_sha256 AS "capacitySha256"
+					FROM observed
+					WHERE occupants = 1 AND sequence >= 2 AND ordinary_capacity_sha256 IS NOT NULL
+					AND ordinary_namespace_uid = ${namespaceUid}::uuid
+					AND previous_at > ${start.cutoff}::timestamptz AND previous_at < last_at
+					ORDER BY pod_uid
+				`;
+				},
+			),
+			signal,
+		);
+		if (rows.length !== podUids.length)
+			throw new Error("ORDINARY_WORKER_CAPACITY_UNAVAILABLE");
+		return rows;
 	}
 
 	/** Share the exact pool used by the API's admission transaction. */

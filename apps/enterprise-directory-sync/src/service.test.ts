@@ -7,13 +7,16 @@ import {
 	createDirectoryClient,
 	summarizeSnapshotChange,
 } from "@agent-infra/enterprise-directory";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createDirectoryService } from "./service.js";
 
 const now = Date.UTC(2026, 8, 28);
 const readToken = "r".repeat(32);
 
-function fixture(sourceId = "wecom") {
+function fixture(
+	sourceId = "wecom",
+	readDeploymentMigrationTime?: () => Promise<number | null>,
+) {
 	let published: DirectorySnapshot | null = null;
 	let fail = false;
 	let storeFail = false;
@@ -62,6 +65,7 @@ function fixture(sourceId = "wecom") {
 		readToken,
 		rootDepartmentId: 1,
 		now: () => clock,
+		readDeploymentMigrationTime,
 	});
 	return {
 		service,
@@ -84,6 +88,42 @@ function fixture(sourceId = "wecom") {
 }
 
 describe("directory service", () => {
+	it("limits the deployment readback to the authenticated fixed ledger aggregate", async () => {
+		const read = vi
+			.fn<() => Promise<number | null>>()
+			.mockResolvedValue(1720206000000);
+		const { service } = fixture("wecom", read);
+		const path = "/internal/directory/deployment-migration";
+		const headers = { Authorization: `Bearer ${readToken}` };
+		expect(
+			(await fixture().service.app.request(path, { headers })).status,
+		).toBe(404);
+		expect((await service.app.request(path)).status).toBe(401);
+		expect(
+			(await service.app.request(`${path}?query=other`, { headers })).status,
+		).toBe(400);
+		expect(read).not.toHaveBeenCalled();
+		const client = createDirectoryClient({
+			endpoint: "https://directory.example.test/internal/directory/v3/snapshot",
+			token: readToken,
+			fetch: async (target, init) => service.app.request(String(target), init),
+		});
+		await expect(
+			client.readDeploymentMigrationTime(AbortSignal.timeout(5_000)),
+		).resolves.toBe(1720206000000);
+		read.mockResolvedValueOnce(0);
+		await expect(
+			client.readDeploymentMigrationTime(AbortSignal.timeout(5_000)),
+		).resolves.toBe(0);
+		read.mockRejectedValueOnce(new Error("private DB diagnostics"));
+		const response = await service.app.request(path, { headers });
+		expect(response.status).toBe(503);
+		expect(await response.json()).toEqual({
+			code: "DIRECTORY_MIGRATION_TIME_UNREADABLE",
+		});
+		expect(response.headers.get("cache-control")).toBe("no-store");
+	});
+
 	it("publishes complete snapshot and protects internal reads", async () => {
 		const { service } = fixture();
 		expect(

@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { types } from "node:util";
 import {
@@ -53,6 +54,7 @@ import {
 	createProductionSingleAgentTemplateReleaseAppV1,
 } from "./index.js";
 import { createOidcEmployeeDirectory } from "./oidc-employee-directory.js";
+import { createOrdinaryProductionReadbackApp } from "./ordinary-production-readback.js";
 import { createSessionComputeRecoveryAppV1 } from "./session-compute-recovery.js";
 import { bindSessionComputeRecoveryDeploymentV1 } from "./session-compute-recovery-deployment.js";
 import { loadPlatformApiSessionReserveDeploymentV1 } from "./session-reserve-deployment.js";
@@ -542,9 +544,40 @@ function assembleStandardTemplateReleaseApp() {
 
 export function createDeploymentOperationsApp(
 	recoveryStore: import("./assembly.js").PlatformApiAssembly["sessionComputeRecovery"],
+	readOrdinaryDeploymentState?: import("./assembly.js").PlatformApiAssembly["readOrdinaryDeploymentState"],
+	readOrdinaryWorkerCapacity?: import("./assembly.js").PlatformApiAssembly["readOrdinaryWorkerCapacity"],
 ) {
 	const publication = assembleStandardTemplateReleaseApp();
-	if (sessionComputeRecovery === undefined) return publication;
+	const ordinary =
+		process.env.AGENT_INFRA_ORDINARY_READBACK === "true" &&
+		readOrdinaryDeploymentState
+			? createOrdinaryProductionReadbackApp(
+					() => ({
+						...JSON.parse(
+							readFileSync(
+								"/var/run/agent-infra/ordinary-readback/installation.json",
+								"utf8",
+							),
+						),
+						apiPodUid: process.env.PLATFORM_SESSION_RECOVERY_WRITER_POD_UID,
+					}),
+					{
+						readPlatform: readOrdinaryDeploymentState,
+						readDirectory: employeeSnapshots.readDeploymentMigrationTime,
+						readWorkers: readOrdinaryWorkerCapacity,
+					},
+				)
+			: undefined;
+	const combined =
+		publication && ordinary
+			? {
+					app: publication.app.route("/", ordinary.app),
+					close: async () => {
+						await Promise.all([publication.close(), ordinary.close()]);
+					},
+				}
+			: (publication ?? ordinary);
+	if (sessionComputeRecovery === undefined) return combined;
 	if (!recoveryStore || !configurationModule)
 		throw new Error("PLATFORM_SESSION_RECOVERY_STORE_UNAVAILABLE");
 	const recovery = createSessionComputeRecoveryAppV1(recoveryStore, {
@@ -553,9 +586,9 @@ export function createDeploymentOperationsApp(
 			sessionComputeRecovery,
 		),
 	});
-	if (!publication) return recovery;
-	publication.app.route("/", recovery.app);
-	return publication;
+	if (!combined) return recovery;
+	combined.app.route("/", recovery.app);
+	return combined;
 }
 
 if (

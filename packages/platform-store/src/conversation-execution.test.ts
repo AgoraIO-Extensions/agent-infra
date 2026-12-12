@@ -44,7 +44,10 @@ import {
 	startPostgresTestDatabase,
 } from "./postgres-test.ts";
 import { PostgresScopedPlatformAuditQueryV1 } from "./scoped-audit-query.ts";
-import { readSessionRecoveryWriterObservationsV1 } from "./session-recovery-writer-observations.js";
+import {
+	readSessionRecoveryWriterObservationsV1,
+	startSessionRecoveryWriterObservationV1,
+} from "./session-recovery-writer-observations.js";
 import { markSessionSandboxReadyFixture } from "./session-sandbox.fixture.ts";
 import {
 	insertTaskAuthorization,
@@ -75,6 +78,84 @@ const conformanceModelConfiguration = {
 let databaseUrl = "";
 let client: ReturnType<typeof postgres>;
 let testDatabase: PostgresTestDatabase | undefined;
+
+it("reports the ordinary deployment ledger and active Executions from the Platform store", async () => {
+	const store = new PostgresConversationExecutionTransactionV1({ databaseUrl });
+	try {
+		const latest = await store.readOrdinaryDeploymentState(
+			AbortSignal.timeout(5_000),
+		);
+		expect(latest.activeExecutions).toBe(0);
+		expect(latest.migrationTime).toBeGreaterThan(0);
+		await client`
+			insert into platform.conversations
+				(id,agent_id,actor_id,channel_id,status,session_generation,authorization_revision,created_at)
+			select value,'synthetic-agent','synthetic-user','web','active',1,'1',now()
+			from unnest(array['submitted','processing','waiting','completed']) as value
+		`;
+		await client`
+			insert into platform.conversation_executions
+				(execution_id,conversation_id,agent_id,actor_id,channel_id,turn_id,status,
+				 session_generation,authorization_revision,created_at,task_wait_order,task_wait_deadline)
+			select value, value, 'synthetic-agent', 'synthetic-user', 'web', value,
+				value::platform.conversation_execution_status,
+				1, '1', now(), case when value = 'waiting' then 1 end,
+				case when value = 'waiting' then now() + interval '1 hour' end
+			from unnest(array['submitted','processing','waiting','completed']) as value
+		`;
+		await expect(
+			store.readOrdinaryDeploymentState(AbortSignal.timeout(5_000)),
+		).resolves.toEqual({
+			migrationTime: latest.migrationTime,
+			activeExecutions: 2,
+		});
+		await expect(
+			store.readOrdinaryDeploymentState(AbortSignal.abort()),
+		).resolves.toEqual({
+			migrationTime: null,
+			activeExecutions: null,
+		});
+	} finally {
+		await store.close();
+	}
+});
+
+it("requires fresh process evidence from all selected Workers in this installation", async () => {
+	const store = new PostgresConversationExecutionTransactionV1({ databaseUrl });
+	const namespaceUid = randomUUID();
+	const uids = [randomUUID(), randomUUID()].sort();
+	const capacitySha256 = "c".repeat(64);
+	const stop = uids.map((uid) =>
+		startSessionRecoveryWriterObservationV1(
+			client,
+			{
+				component: "platform-worker",
+				podUid: uid,
+				leaseOwner: randomUUID(),
+				configurationSha256: "d".repeat(64),
+				ordinaryNamespaceUid: namespaceUid,
+				ordinaryCapacitySha256: capacitySha256,
+			},
+			() => ({ accepting: true, continuing: false }),
+		),
+	);
+	try {
+		const signal = AbortSignal.timeout(10_000);
+		await expect(
+			store.readOrdinaryWorkerCapacity(namespaceUid, uids, signal),
+		).resolves.toEqual(uids.map((uid) => ({ uid, capacitySha256 })));
+		await expect(
+			store.readOrdinaryWorkerCapacity(randomUUID(), uids, signal),
+		).rejects.toThrow("ORDINARY_WORKER_CAPACITY_UNAVAILABLE");
+		await stop[0]();
+		await expect(
+			store.readOrdinaryWorkerCapacity(namespaceUid, uids, signal),
+		).rejects.toThrow("ORDINARY_WORKER_CAPACITY_UNAVAILABLE");
+	} finally {
+		await Promise.all(stop.map((end) => end()));
+		await store.close();
+	}
+}, 15_000);
 
 const failureTable = {
 	sandbox: "platform.session_sandbox_allocations",

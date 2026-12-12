@@ -614,6 +614,7 @@ function harness({
 	legacy = false,
 	historyReadable = true,
 	helmHistoryNamespace,
+	ordinaryReadback = false,
 	installed = true,
 	contract = true,
 	promotionTag,
@@ -731,6 +732,7 @@ function harness({
 			release: "agent-infra",
 			namespace: "agent-infra",
 			helmHistoryNamespace,
+			...(ordinaryReadback && { ordinaryProductionReadback: 1 }),
 			source: { sha: sourceSha },
 			...(formalHelm && {
 				cluster: { kubeSystemUid: "test-cluster" },
@@ -1211,6 +1213,18 @@ if [[ "$2" == gate ]]; then
     node -e 'const fs=require("node:fs"),p=process.argv[1],r=JSON.parse(fs.readFileSync(p));r.activeExecutions=1;r.approvalReasons.push("active-executions");fs.writeFileSync(p,JSON.stringify(r));' "\${@: -1}"
   fi
 fi
+if [[ "$2" == gate && "${ordinaryReadback}" == true ]]; then
+  test -f "$AGENT_INFRA_ORDINARY_READBACK_ENTRY" || exit 17
+  if [[ "$OMIT_ORDINARY_READBACK_PROOF" != 1 ]]; then
+    node -e 'const f=require("node:fs"),p=process.argv[1],r=JSON.parse(f.readFileSync(p));r.ordinaryReadback=1;r.activeExecutions=3;r.approvalReasons.push("active-executions");f.writeFileSync(p,JSON.stringify(r))' "\${@: -1}"
+  fi
+fi
+if [[ "$2" == verify && "${ordinaryReadback}" == true ]]; then
+  test -f "$AGENT_INFRA_ORDINARY_READBACK_VERIFY_ENTRY" || exit 18
+  if [[ "$OMIT_ORDINARY_READBACK_PROOF" != 1 ]]; then
+    printf '{"revision":112,"readyWorkers":2}' > "$AGENT_INFRA_ORDINARY_READBACK_VERIFY_OUTPUT"
+  fi
+fi
 if [[ "$2" == preflight || "$2" == preflight-retained ]]; then
   test -s "$AGENT_INFRA_RELAY_KEY_FILE" || exit 9
   test ! -L "$(dirname "$0")/.secrets/prod/config/api/key" || exit 7
@@ -1555,6 +1569,9 @@ esac`,
 		join(root, "initial-values.json"),
 		JSON.stringify({
 			...(legacy ? {} : { deploymentRelease: adopting(current) }),
+			...(ordinaryReadback && {
+				ordinaryProductionReadback: { enabled: true },
+			}),
 			configuration: liveConfiguration,
 			...(evaluationStaged && {
 				evaluationStorage: { ...evaluationReference, enabled: false },
@@ -1759,7 +1776,8 @@ esac`,
 case "$1" in
   fetch) printf '%s\\n' "\${@: -1}" > ${JSON.stringify(join(root, "checked-out-source"))} ;;
   rev-parse) if [[ -n "\${TEST_SOURCE_HEAD:-}" ]]; then echo "$TEST_SOURCE_HEAD"; else cat ${JSON.stringify(join(root, "checked-out-source"))}; fi ;;
-  checkout) if [[ "${appExecutor}" == true && "$PWD" != */app-executor/* ]]; then
+  checkout) if [[ "${ordinaryReadback}" == true ]]; then mkdir -p "$PWD/deploy/ack"; touch "$PWD/deploy/ack/ordinary-production-readback.ts"; fi
+    if [[ "${appExecutor}" == true && "$PWD" != */app-executor/* ]]; then
       case "$DEPLOY_COMMAND" in deploy|diff|verify|accept) cp -R ${JSON.stringify(appFixture)}/. "$PWD"/ ;; esac
     fi ;;
   ls-remote) printf '%s\\trefs/heads/main\\n' "$(current_main)" ;;
@@ -2992,6 +3010,53 @@ test("protected deploy recovery uses the real CLI and only activates original pr
 });
 
 const dedicatedHistory = "agent-infra-helm-history";
+
+test("#5536 the dedicated identity stops ordinary gate and Verify before an old private consumer can exec", (t) => {
+	for (const [phase, command] of [
+		["plan", "deploy"],
+		["apply", "deploy"],
+		["plan", "verify"],
+	]) {
+		const h = harness({ logStorage: true });
+		t.after(h.cleanup);
+		assert.equal(
+			h.run(phase, {
+				...(phase === "apply" && deployApply),
+				DEPLOY_COMMAND: command,
+				PRODUCTION_DEPLOY_IDENTITY: "service-account",
+				PLANNED_DEPLOY_IDENTITY: "service-account",
+				GATE_FAILURE_OUTPUT: "Forbidden: pods/exec",
+			}),
+			1,
+		);
+		assert.match(h.receipt().error, /^DEPLOY_ORDINARY_READBACK_UNAVAILABLE:/u);
+		assert.deepEqual(h.calls(), []);
+		assert.doesNotMatch(h.kubeCalls(), /\bexec\b/u);
+	}
+});
+
+test("#5536 real production CLI requires the scoped bridge for gate and independent Verify", (t) => {
+	for (const command of ["deploy", "verify"]) {
+		const h = harness({ ordinaryReadback: true, logStorage: true });
+		t.after(h.cleanup);
+		const env = {
+			DEPLOY_COMMAND: command,
+			PRODUCTION_DEPLOY_IDENTITY: "service-account",
+		};
+		assert.equal(h.run("plan", env), 0, h.receipt().error);
+		if (command === "deploy") {
+			assert.equal(h.receipt().gate.activeExecutions, 3);
+			assert.deepEqual(h.receipt().approval.reasons, ["active-executions"]);
+		}
+		assert.doesNotMatch(h.kubeCalls(), /\bexec\b/u);
+		rmSync(join(h.env().RUNNER_TEMP, "deploy-executor"), { recursive: true });
+		assert.equal(
+			h.run("plan", { ...env, OMIT_ORDINARY_READBACK_PROOF: "1" }),
+			1,
+		);
+		assert.match(h.receipt().error, /^DEPLOY_ORDINARY_READBACK_UNAVAILABLE:/u);
+	}
+});
 
 test("#4630 a migrated release deploys and verifies its configured Helm history", (t) => {
 	const h = harness({

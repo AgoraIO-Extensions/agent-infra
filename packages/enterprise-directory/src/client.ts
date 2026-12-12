@@ -5,6 +5,9 @@ import {
 } from "./snapshot.js";
 import { fromDirectorySnapshot } from "./wire.js";
 
+export const directoryDeploymentMigrationPath =
+	"/internal/directory/deployment-migration";
+
 export interface DirectoryClientConfig {
 	endpoint: string;
 	token: string;
@@ -65,6 +68,29 @@ export function createDirectoryClient(config: DirectoryClientConfig) {
 	 */
 	let inflight: Promise<DirectorySnapshot> | undefined;
 	return {
+		async readDeploymentMigrationTime(
+			parent: AbortSignal,
+		): Promise<number | null> {
+			try {
+				const response = await fetcher(
+					new URL(directoryDeploymentMigrationPath, endpoint),
+					{
+						headers: { Authorization: `Bearer ${config.token}` },
+						redirect: "error",
+						cache: "no-store",
+						signal: AbortSignal.any([parent, AbortSignal.timeout(timeoutMs)]),
+					},
+				);
+				if (!response.ok) return null;
+				const result = (await response.json()) as { migrationTime?: number };
+				return Number.isSafeInteger(result.migrationTime) &&
+					result.migrationTime! >= 0
+					? result.migrationTime!
+					: null;
+			} catch {
+				return null;
+			}
+		},
 		/** Starts a new request even while another consumer is reading an older publication. */
 		async loadFresh(now = Date.now()): Promise<DirectorySnapshot> {
 			return requireCurrentSnapshot(await fetchSnapshot(true), now);

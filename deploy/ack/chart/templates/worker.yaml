@@ -176,6 +176,9 @@ spec:
             - {name: PLATFORM_WORKER_DEPLOYMENT_MODULE, value: file:///app/dist/deployment.mjs}
             - name: PLATFORM_SESSION_RECOVERY_WRITER_POD_UID
               valueFrom: {fieldRef: {fieldPath: metadata.uid}}
+            {{- if dig "enabled" false (.Values.ordinaryProductionReadback | default dict) }}
+            - {name: AGENT_INFRA_ORDINARY_READBACK_NAMESPACE_UID, value: {{ required "ordinaryProductionReadback.namespaceUid is required" .Values.ordinaryProductionReadback.namespaceUid | quote }}}
+            {{- end }}
             - name: PLATFORM_WORKER_NAMESPACE
               valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
             - {name: PLATFORM_WORKER_WECOM_ENABLED, value: {{ .Values.wecom.enabled | quote }}}

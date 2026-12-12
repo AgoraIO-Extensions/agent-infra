@@ -26,6 +26,8 @@ export const sessionRecoveryWriterObservations = platformSchema.table(
 		leaseOwner: uuid("lease_owner"),
 		configurationSha256: text("configuration_sha256").notNull(),
 		scopedConfigurationSha256: text("scoped_configuration_sha256"),
+		ordinaryCapacitySha256: text("ordinary_capacity_sha256"),
+		ordinaryNamespaceUid: uuid("ordinary_namespace_uid"),
 		accepting: boolean("accepting").notNull(),
 		continuing: boolean("continuing").notNull(),
 		conversationClaims: text("conversation_claims").array(),
@@ -53,6 +55,10 @@ export const sessionRecoveryWriterObservations = platformSchema.table(
 		check(
 			"session_recovery_writer_scoped_configuration",
 			sql`${table.scopedConfigurationSha256} IS NULL OR ${table.scopedConfigurationSha256} ~ '^[a-f0-9]{64}$'`,
+		),
+		check(
+			"ordinary_worker_capacity_sha",
+			sql`(${table.ordinaryCapacitySha256} IS NULL AND ${table.ordinaryNamespaceUid} IS NULL) OR (${table.component} = 'platform-worker' AND ${table.ordinaryNamespaceUid} IS NOT NULL AND ${table.ordinaryCapacitySha256} IS NOT NULL AND ${table.ordinaryCapacitySha256} ~ '^[a-f0-9]{64}$')`,
 		),
 	],
 );

@@ -1401,6 +1401,7 @@ async function runAppSourceExecutor(context: Context, phase: Phase, env: NodeJS.
 }
 
 function connect(context: Context): void {
+	const ordinaryDeploy = context.inputs.command === "deploy" && !context.inputs.resume && !context.inputs.publicationPrepare && !context.inputs.publicationForward;
 	const audience = context.env.KUBERNETES_OIDC_AUDIENCE ?? "";
 	if (!/^[\w.:-]{1,128}$/u.test(audience)) throw new DeployError("DEPLOY_CONFIGURATION_MISSING", "Environment variable KUBERNETES_OIDC_AUDIENCE is not set");
 	const ca = context.env.KUBERNETES_CA_FILE || caFile;
@@ -1420,7 +1421,6 @@ function connect(context: Context): void {
 	context.env.AGENT_INFRA_KUBECONFIG = kubeconfigFile;
 	if (!retirementCommand(context.inputs.command) && !agentVolumeCommand(context.inputs.command)) context.initialLogNamespace = resolveLogNamespace(context);
 
-	const ordinaryDeploy = context.inputs.command === "deploy" && !context.inputs.resume && !context.inputs.publicationPrepare && !context.inputs.publicationForward;
 	const readsNetworkEvidence = ordinaryDeploy || context.inputs.command === "diff" || context.inputs.command === "rollback";
 	const readsAcceptance = context.inputs.command === "accept" ||
 		(ordinaryDeploy && context.phase === "apply");
@@ -1534,6 +1534,20 @@ function connect(context: Context): void {
 	}
 	if (lane.release !== context.lane.release || lane.namespace !== context.lane.namespace)
 		throw new DeployError("DEPLOY_LANE_INVALID", "lane.json must target the agent-infra production release and namespace");
+	const paired = lane.ordinaryProductionReadback === 1;
+	if (ordinaryDeploy || context.inputs.command === "verify") requireOrdinaryReadback(context, paired);
+	if (paired && (ordinaryDeploy || context.inputs.command === "diff" || context.inputs.command === "verify")) {
+		const entry = fileURLToPath(new URL("./ordinary-production-readback.ts", import.meta.url));
+		if (ordinaryDeploy || context.inputs.command === "verify")
+			context.env.AGENT_INFRA_ORDINARY_READBACK_VERIFY_ENTRY = entry;
+		if (context.selectedRevision && (ordinaryDeploy || context.inputs.command === "diff")) {
+			const values = JSON.parse(capture(context, "helm", ["get", "values", context.lane.release,
+				"-n", context.lane.helmHistoryNamespace, "--revision", String(context.selectedRevision), "-o", "json"], { secret: true }));
+			const activeReadback = values.ordinaryProductionReadback?.enabled === true;
+			requireOrdinaryReadback(context, activeReadback);
+			if (activeReadback) context.env.AGENT_INFRA_ORDINARY_READBACK_ENTRY = entry;
+		}
+	}
 	const sourceSha = context.receipt.sourceSha ?? "";
 
 	const needs = sourceNeeds(context.inputs.command);
@@ -1542,6 +1556,9 @@ function connect(context: Context): void {
 	const checkoutSha = sourceCheckoutSha(context.inputs.command, sourceSha, context.env.GITHUB_SHA);
 	capture(context, process.execPath, [fileURLToPath(new URL("./source-checkout.ts", import.meta.url)), checkoutSha, context.source]);
 	context.env.AGENT_INFRA_SOURCE_WORKTREE = context.source;
+	if (paired && context.env.AGENT_INFRA_PRODUCTION_IDENTITY === "service-account" &&
+		(ordinaryDeploy || context.inputs.command === "verify") && sourceSha !== context.env.GITHUB_SHA)
+		requireOrdinaryReadback(context, existsSync(join(context.source, "deploy", "ack", "ordinary-production-readback.ts")));
 	// Spec §10.3 「源码传输」: from here the verified App source runs its own executor.
 	if (usesAppExecutor(context.inputs.command) && selectAppExecutor(context, sourceSha)) return;
 	// This process keeps the executor (Spec §10.3.4 item 1); a later dependency failure keeps it in the Plan receipt.
@@ -1993,16 +2010,44 @@ function preparation(context: Context) {
 	};
 }
 
+function requireOrdinaryReadback(context: Context, available: boolean): void {
+	if (context.env.AGENT_INFRA_PRODUCTION_IDENTITY === "service-account" && !available)
+		throw new DeployError("DEPLOY_ORDINARY_READBACK_UNAVAILABLE", "this executor has no scoped ordinary deployment readback");
+}
+
 function gate(context: Context, pending = false): string[] {
+	const scoped = !!context.env.AGENT_INFRA_ORDINARY_READBACK_ENTRY;
+	requireOrdinaryReadback(context, scoped || (context.selectedRevision === 0 && !!context.env.AGENT_INFRA_ORDINARY_READBACK_VERIFY_ENTRY));
 	const file = join(context.work, "gate.json");
 	required(context, "gate", ["gate", ...(pending ? ["--preflight-pending"] : []), "--output", file]);
 	const result = JSON.parse(readFileSync(file, "utf8"));
+	if (scoped && result.ordinaryReadback !== 1)
+		throw new DeployError("DEPLOY_ORDINARY_READBACK_UNAVAILABLE", "the private deployment gate did not confirm the scoped read");
 	const { reasons, summary } = gateSummary(result);
 	// The private gate reads Helm again after rendering. A fresh install reports null.
 	if (context.phase === "apply" && result.currentRevision !== (context.selectedRevision === 0 ? null : context.selectedRevision))
 		throw new DeployError("DEPLOY_RELEASE_MOVED", "Helm revision changed during the approval check; start a new run");
 	context.receipt.gate = summary;
 	return failClosedReasons(reasons, summary);
+}
+
+function verifyOrdinaryDeployment(context: Context, revision: number): void {
+	const scoped = !!context.env.AGENT_INFRA_ORDINARY_READBACK_VERIFY_ENTRY;
+	const file = join(context.work, "ordinary-verify.json");
+	if (scoped) {
+		rmSync(file, { force: true });
+		context.env.AGENT_INFRA_ORDINARY_READBACK_VERIFY_OUTPUT = file;
+	}
+	try {
+		required(context, "verify", ["verify"]);
+		if (scoped) {
+			const proof = existsSync(file) && JSON.parse(readFileSync(file, "utf8"));
+			if (proof?.revision !== revision || !Number.isSafeInteger(proof?.readyWorkers) || proof.readyWorkers < 1)
+				throw new DeployError("DEPLOY_ORDINARY_READBACK_UNAVAILABLE", "ordinary Verify did not confirm the selected revision");
+		}
+	} finally {
+		delete context.env.AGENT_INFRA_ORDINARY_READBACK_VERIFY_OUTPUT;
+	}
 }
 
 function deployedReleaseRevision(context: Context): number {
@@ -3358,7 +3403,7 @@ async function plan(context: Context): Promise<void> {
 	}
 	if (command === "verify") {
 		if (!preflight?.ready) throw new DeployError("DEPLOY_PREFLIGHT_INCOMPLETE", "deployed release lacks verified preflight results");
-		required(context, "verify", ["verify"]);
+		verifyOrdinaryDeployment(context, context.selectedRevision!);
 	}
 	if (command === "accept") await accept(context);
 	if (command === "deploy") {
@@ -3527,7 +3572,7 @@ async function apply(context: Context): Promise<void> {
 			writeFileSync(releaseFile, JSON.stringify({ ...release, secretBaselineSha256: baseline.sha256, secretBaselineReleaseScoped: preflight.releaseScoped, environmentCommit: context.receipt.helmCommit }), { mode: 0o600 });
 			required(context, "deploy", ["deploy"]);
 			readImageCaches(context);
-			required(context, "verify", ["verify"]);
+			verifyOrdinaryDeployment(context, deployedReleaseRevision(context));
 			context.receipt.revisionAfter = deployedReleaseRevision(context);
 		}
 	} catch (error) {
@@ -3678,6 +3723,9 @@ export async function main(phase: string, env: NodeJS.ProcessEnv = process.env):
 	delete context.env.AGENT_INFRA_KUBECONFIG;
 	delete context.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE;
 	delete context.env.AGENT_INFRA_EVALUATION_RENDERER_MODULE;
+	delete context.env.AGENT_INFRA_ORDINARY_READBACK_ENTRY;
+	delete context.env.AGENT_INFRA_ORDINARY_READBACK_VERIFY_ENTRY;
+	delete context.env.AGENT_INFRA_ORDINARY_READBACK_VERIFY_OUTPUT;
 	// The chart and release receipt come only from this run.
 	delete context.env.AGENT_INFRA_CHART_DIR;
 	delete context.env.AGENT_INFRA_RELEASE_FILE;

@@ -264,6 +264,8 @@ export class PostgresConversationDispatchStoreV1
 			leaseOwner: string;
 			configurationSha256: string;
 			scopedConfigurationSha256?: string;
+			ordinaryCapacitySha256?: string;
+			ordinaryNamespaceUid?: string;
 		},
 		readState: () => SessionRecoveryWriterStateV1,
 	) {
