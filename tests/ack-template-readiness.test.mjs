@@ -2414,6 +2414,24 @@ async function listenOnFixtureForwardPort(server) {
 	throw new Error("No loopback port available for the preflight fixture");
 }
 
+const terminalDiagnostics = {
+	"ready-terminal-unknown": "TEMPLATE_PREFLIGHT_RUNTIME_UNKNOWN",
+	"ready-terminal-failed": "TEMPLATE_PREFLIGHT_RUNTIME_FAILED",
+	"ready-terminal-cancelled": "TEMPLATE_PREFLIGHT_RUNTIME_CANCELLED",
+	"ready-terminal-error-then-failed": "TEMPLATE_PREFLIGHT_RUNTIME_FAILED",
+	"ready-terminal-error-unconfirmed":
+		"TEMPLATE_REAL_MODEL_TERMINAL_UNCONFIRMED",
+	"ready-terminal-model-failed": "TEMPLATE_PREFLIGHT_MODEL_FACT_FAILED",
+	"ready-terminal-model-unknown": "TEMPLATE_PREFLIGHT_MODEL_FACT_UNKNOWN",
+	"ready-terminal-model-missing": "TEMPLATE_PREFLIGHT_MODEL_FACT_MISSING",
+	"ready-terminal-model-read": "TEMPLATE_PREFLIGHT_MODEL_FACT_READ_FAILED",
+	"ready-terminal-reply": "TEMPLATE_PREFLIGHT_REPLY_MISMATCH",
+	"ready-terminal-read": "TEMPLATE_PREFLIGHT_EVENTS_READ_FAILED",
+	"ready-terminal-replay": "TEMPLATE_RUNTIME_REPLAY_INVALID",
+	"ready-terminal-binding": "TEMPLATE_PREFLIGHT_BINDING_INVALID",
+	"ready-terminal-write": "TEMPLATE_PREFLIGHT_EVIDENCE_WRITE_FAILED",
+};
+
 for (const scenario of [
 	"default-wait-failed",
 	"custom-wait-failed",
@@ -2422,7 +2440,7 @@ for (const scenario of [
 	"identity-drift",
 	"ready-continues",
 	"ready-forward-after-submit",
-	"ready-terminal-unknown",
+	...Object.keys(terminalDiagnostics),
 	"ready-missing-result",
 	"ready-invalid-diagnostic",
 	"ready-runner-signal",
@@ -2497,6 +2515,10 @@ if(args.includes('get')){
  console.log(JSON.stringify(pod));process.exit(0);
 }
 if(args.includes('exec')){
+ if(args.some(arg=>arg.includes("found[0].facts"))){
+  if(scenario==='ready-terminal-model-read'){console.error(secret);process.exit(1);}
+  console.log('[]');process.exit(0);
+ }
  const checked=fs.existsSync(state+'.hashed');
  fs.writeFileSync(state+'.hashed','yes');
  console.log((scenario==='ready-hash-mismatch' && checked ? 'd' : 'c').repeat(64));
@@ -2512,7 +2534,7 @@ if(args.includes('port-forward')){
   require('node:net').createServer().listen(port,'127.0.0.1',()=>process.kill(process.pid,'SIGINT'));
   return;
  }
- if(!['ready-continues','ready-forward-after-submit','ready-terminal-unknown','ready-missing-result'].includes(scenario)){console.error(secret);process.exit(1);}
+ if(!scenario.startsWith('ready-terminal-')&&!['ready-continues','ready-forward-after-submit','ready-missing-result'].includes(scenario)){console.error(secret);process.exit(1);}
  const retry=fs.existsSync(state+'.forwarded');
  fs.writeFileSync(state+'.forwarded','yes');
  let requests=0;
@@ -2520,12 +2542,45 @@ if(args.includes('port-forward')){
   fs.appendFileSync(log,JSON.stringify([req.method,req.url])+'\\n');
   if(scenario==='ready-continues' && !retry && ++requests===2)process.exit(1);
   if(req.method==='POST' && scenario==='ready-forward-after-submit')process.exit(1);
-  if(req.method==='POST' && scenario==='ready-terminal-unknown'){
+  if(req.method==='POST' && scenario.startsWith('ready-terminal-')){
    let body='';req.on('data',chunk=>{body+=chunk;});
    req.on('end',()=>{
-    const {businessRequest}=JSON.parse(body);
-    res.writeHead(200,{'content-type':'application/json'});
-    res.end(JSON.stringify({schemaVersion:4,hostSessionRef:'fixture-host-ref',operationId:businessRequest.executionId,result:{outcome:'accepted',status:'unknown'}}));
+    const payload=JSON.parse(body);
+    const {businessRequest}=payload;
+    const hostSessionRef='fixture-host-ref';
+    res.setHeader('content-type','application/json');
+    if(businessRequest){
+     const status = scenario==='ready-terminal-unknown' ? 'unknown' : scenario==='ready-terminal-failed' ? 'failed' : 'running';
+     const operationId = scenario==='ready-terminal-binding' ? secret : businessRequest.executionId;
+     if(scenario==='ready-terminal-write'){
+      fs.writeFileSync(${JSON.stringify(join(output, "in-flight.json"))},secret,{mode:0o600});
+     }
+     res.end(JSON.stringify({schemaVersion:4,hostSessionRef,operationId,result:{outcome:'accepted',status}}));
+     return;
+    }
+    if(scenario==='ready-terminal-read'){
+     res.statusCode=503;
+     res.end(JSON.stringify({code: secret}));
+     return;
+    }
+    const {executionId}=payload;
+    const event=(type,payload,cursor)=>({schemaVersion:1,type,payload,cursor,executionId,adapterEventKey:cursor,occurredAt:new Date().toISOString()});
+    const events=[];
+    if(scenario==='ready-terminal-cancelled') events.push(event('status',{status:'cancelled'},'status'));
+    else if(scenario.startsWith('ready-terminal-error-')){
+     events.push(event('error',{code:'RUNTIME_EXECUTION_FAILED',message:'Runtime execution failed',retryable:false},'error'));
+     if(scenario==='ready-terminal-error-then-failed') events.push(event('completed',{status:'failed'},'failed'));
+    }
+    else if(scenario!=='ready-terminal-failed'){
+     events.push(event('text',{delta:scenario==='ready-terminal-reply'?secret:'READY'},'text'));
+     events.push(event('completed',{status:'completed'},'completed'));
+     const phase=scenario==='ready-terminal-model-failed'?'failed':scenario==='ready-terminal-model-unknown'?'unknown':null;
+     if(phase) events.push({...event('operation',{kind:'model',phase,operationRef:'fixture-operation',attemptRef:'fixture-attempt',
+      model:{modelOptionId:${JSON.stringify(job.modelOptionId)},configVersion:${JSON.stringify(job.runtimeConfigVersion)},reasoningLevel:${JSON.stringify(job.reasoningLevel)},modelId:${JSON.stringify(job.modelId)}},
+      failureCode:'request_rejected'},'model'),schemaVersion:2});
+    }
+    const boundHostSessionRef=scenario==='ready-terminal-replay'?secret:hostSessionRef;
+    res.end(JSON.stringify({schemaVersion:4,hostSessionRef:boundHostSessionRef,executionId,events}));
    });
    return;
   }
@@ -2544,10 +2599,10 @@ if(args.includes('port-forward')){
 		if (
 			occupied ||
 			interrupted ||
+			Object.hasOwn(terminalDiagnostics, scenario) ||
 			[
 				"ready-continues",
 				"ready-forward-after-submit",
-				"ready-terminal-unknown",
 				"ready-missing-result",
 			].includes(scenario)
 		) {
@@ -2574,17 +2629,18 @@ if(args.includes('port-forward')){
 				"TEMPLATE_REAL_MODEL_PREFLIGHT_REJECTED",
 			],
 			"ready-forward-after-submit": ["runtime-submit", "CONNECTION_ERROR"],
-			"ready-terminal-unknown": [
+			"ready-missing-result": [
 				"terminal-evidence",
-				"TEMPLATE_REAL_MODEL_PREFLIGHT_REJECTED",
+				"TEMPLATE_PREFLIGHT_EVIDENCE_READ_FAILED",
 			],
-			"ready-missing-result": ["terminal-evidence", "NOT_FOUND"],
 			"ready-invalid-diagnostic": ["unknown", "CHILD_EXIT"],
 			"ready-runner-signal": ["unknown", "ABORTED"],
 			"ready-wrong-runner-uid": ["pod-startup", "PREFLIGHT_POD_IDENTITY_DRIFT"],
 			"ready-forward-interrupted": ["port-forward", "PORT_FORWARD_FAILED"],
 		};
-		const diagnostic = previewFailures[scenario];
+		const diagnostic = Object.hasOwn(terminalDiagnostics, scenario)
+			? ["terminal-evidence", terminalDiagnostics[scenario]]
+			: previewFailures[scenario];
 		const controlledRunner = [
 			"ready-missing-result",
 			"ready-invalid-diagnostic",
@@ -2732,13 +2788,16 @@ if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
 				);
 				await stat(join(output, "submit-intent.json"));
 			} else if (
-				["ready-forward-after-submit", "ready-terminal-unknown"].includes(
-					scenario,
-				)
+				scenario === "ready-forward-after-submit" ||
+				Object.hasOwn(terminalDiagnostics, scenario)
 			) {
-				assert.deepEqual(
-					ordered.filter((operation) => operation !== "GET"),
-					["hash", "hash", "forward", "POST"],
+				assert.deepEqual(ordered.slice(0, 3), ["hash", "hash", "forward"]);
+				assert.equal(
+					calls.filter(
+						([method, path]) =>
+							method === "POST" && path === "/internal/runtime/v4/turns",
+					).length,
+					1,
 				);
 				await stat(join(output, "submit-intent.json"));
 			} else if (controlledRunner) {

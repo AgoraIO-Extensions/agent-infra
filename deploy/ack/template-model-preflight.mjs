@@ -27,7 +27,7 @@ import { effectiveTemplatePreflightRuntimeInputs, prepareProtectedMeasurement, p
 import { createProductionPreflightSigningKey, persistProtectedTemplateFailure, protectedTemplateLifecycle, runProtectedDeployedTemplate, runProtectedTemplateRuntime } from "./template-preflight-production.ts";
 import { capacityLayoutSha256, projectTemplateCapacity, readCapacityResources, requireProtectedCapacity } from "./template-preflight-capacity.ts";
 import { nativeFailureCategory, productionTemplatePreflightFailureCodes, qualificationFailure, readQualificationFailure, formatQualificationFailure, preflightDiagnosticMaxLength,
-	formatPreviewPreflightFailure, previewPreflightFailure, readPreviewPreflightFailure } from "./template-preflight-failure-codes.mjs";
+	PreviewTerminalEvidenceError, formatPreviewPreflightFailure, previewPreflightFailure, readPreviewPreflightFailure } from "./template-preflight-failure-codes.mjs";
 
 import { assertRecoveryCandidateClaim, candidateReceiptName } from "./isolated-recovery-candidate.ts";
 import { loadAppSourceModule } from "./app-executor.ts";
@@ -1362,7 +1362,13 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		setProductionStage?.("terminal-evidence");
 		setQualificationStage?.("terminal-evidence");
 		setPreviewStage?.("terminal-evidence");
-		const measured = JSON.parse(await privateFile(join(job.outputDirectory, "template-model-preflight.receipt.json"), "MEASUREMENT"));
+		let measured;
+		try {
+			measured = JSON.parse(await privateFile(join(job.outputDirectory, "template-model-preflight.receipt.json"), "MEASUREMENT"));
+		} catch (error) {
+			if (setPreviewStage) throw new PreviewTerminalEvidenceError("evidenceReadFailed");
+			throw error;
+		}
 		const observed = JSON.parse(run([...kubeArgs, "get", "pod", name, "-o", "json"]));
 		readValidationTarget();
 		if (computeInstance) assert.equal(observedPreflightComputeInstance(job, observed), computeInstance, "PREFLIGHT_COMPUTE_DRIFT");

@@ -189,12 +189,36 @@ export function formatQualificationFailure(stage, code) {
 export const preflightDiagnosticMaxLength = 192;
 const previewStages = new Set([...qualificationStages, "port-forward", "unknown"]);
 
+export const previewTerminalEvidenceCodes = Object.freeze({
+	runtimeFailed: "TEMPLATE_PREFLIGHT_RUNTIME_FAILED",
+	runtimeUnknown: "TEMPLATE_PREFLIGHT_RUNTIME_UNKNOWN",
+	runtimeCancelled: "TEMPLATE_PREFLIGHT_RUNTIME_CANCELLED",
+	eventsReadFailed: "TEMPLATE_PREFLIGHT_EVENTS_READ_FAILED",
+	replayInvalid: "TEMPLATE_RUNTIME_REPLAY_INVALID",
+	modelFailed: "TEMPLATE_PREFLIGHT_MODEL_FACT_FAILED",
+	modelUnknown: "TEMPLATE_PREFLIGHT_MODEL_FACT_UNKNOWN",
+	modelMissing: "TEMPLATE_PREFLIGHT_MODEL_FACT_MISSING",
+	modelReadFailed: "TEMPLATE_PREFLIGHT_MODEL_FACT_READ_FAILED",
+	replyMismatch: "TEMPLATE_PREFLIGHT_REPLY_MISMATCH",
+	bindingInvalid: "TEMPLATE_PREFLIGHT_BINDING_INVALID",
+	evidenceReadFailed: "TEMPLATE_PREFLIGHT_EVIDENCE_READ_FAILED",
+	evidenceWriteFailed: "TEMPLATE_PREFLIGHT_EVIDENCE_WRITE_FAILED",
+});
+const previewTerminalCodes = new Set(Object.values(previewTerminalEvidenceCodes));
+
+export class PreviewTerminalEvidenceError extends Error {
+	/** @param {keyof typeof previewTerminalEvidenceCodes} kind */
+	constructor(kind) {
+		super(previewTerminalEvidenceCodes[kind]);
+	}
+}
+
 // Decode only a complete record from a checked-out child.
 function readDiagnostic(status, output, pattern, stages, allowedCode) {
 	if (status !== 1 || typeof output !== "string" || output.length > preflightDiagnosticMaxLength || !output.endsWith("\n")) return;
 	const line = output.slice(0, -1);
 	const fields = pattern.exec(line);
-	if (fields?.[0] === line && stages.has(fields[1]) && allowedCode(fields[2]))
+	if (fields?.[0] === line && stages.has(fields[1]) && allowedCode(fields[2], fields[1]))
 		return { stage: fields[1], code: fields[2] };
 }
 
@@ -208,11 +232,14 @@ export function formatPreviewPreflightFailure(stage, code) {
 }
 
 export function previewPreflightFailure(stage, error) {
+	if (stage === "terminal-evidence" && error instanceof PreviewTerminalEvidenceError)
+		return formatPreviewPreflightFailure(stage, error.message);
 	const code = diagnosticCode(error);
 	return formatPreviewPreflightFailure(stage, qualificationLifecycleFailureCodes.has(code) ? "UNKNOWN" : code);
 }
 
 export function readPreviewPreflightFailure(status, output) {
 	return readDiagnostic(status, output, /^TEMPLATE_PREFLIGHT_FAILED stage=([a-z-]+) code=([A-Z0-9_]+)$/u,
-		previewStages, code => productionTemplatePreflightFailureCodes.has(code) || qualificationNativeCodes.has(code));
+		previewStages, (code, stage) => (stage === "terminal-evidence" && previewTerminalCodes.has(code)) ||
+			productionTemplatePreflightFailureCodes.has(code) || qualificationNativeCodes.has(code));
 }
