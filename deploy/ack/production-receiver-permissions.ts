@@ -187,9 +187,21 @@ async function probeWrite(client: Client, actor: string, { verb, kind, name }: W
 }
 
 async function reviewSecret(client: Client, { verb, name }: Access) {
-	// Kubernetes sets the request's name attribute for an exact metadata.name selector
-	// on list and watch. This also checks resourceNames-based RBAC grants.
-	const attributes = { namespace, group: "", version: "v1", resource: "secrets", verb, ...(name && { name }) };
+	// A real exact-name list/watch sets both the resource name used by RBAC and
+	// the field restriction seen by selector-aware authorizers.
+	const attributes = {
+		namespace,
+		group: "",
+		version: "v1",
+		resource: "secrets",
+		verb,
+		...(name && { name }),
+		...(name && verb !== "get" && {
+			fieldSelector: {
+				requirements: [{ key: "metadata.name", operator: "In", values: [name] }],
+			},
+		}),
+	};
 	const { code, object } = await client("POST", "/apis/" + authorizationApi + "/selfsubjectaccessreviews", {
 		apiVersion: authorizationApi,
 		kind: "SelfSubjectAccessReview",

@@ -319,6 +319,14 @@ test("the fixed Kubernetes request matrix uses dry-run and only reviews Secret p
 							version: "v1",
 							verb,
 							...(name && { name }),
+							...(name &&
+								verb !== "get" && {
+									fieldSelector: {
+										requirements: [
+											{ key: "metadata.name", operator: "In", values: [name] },
+										],
+									},
+								}),
 						},
 					},
 				},
