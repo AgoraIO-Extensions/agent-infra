@@ -7,7 +7,7 @@ import { gunzipSync, gzipSync } from "node:zlib";
 import { isDeepStrictEqual } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
-import { oidcKubeconfig } from "./github-oidc-credential.ts";
+import { kubernetesRunnerCaFile, oidcKubeconfig } from "./github-oidc-credential.ts";
 import { composeAppChart, dispatchSha, loadAppSourceScripts, requireAppSourceChart } from "./app-executor.ts";
 import { exportSnapshot, pack, parseStatus, preflightCapacityInputSha256, profileKey, readMountedInputs, restore, snapshotAdoptionKeys, unpack, type ResultSnapshot } from "./preflight-results.ts";
 import { createPreflightAttemptStore, measurementAttemptLimit, measurementTupleKey, preflightResultByteLimit, type MeasurementTuple } from "./preflight-attempts.ts";
@@ -28,6 +28,13 @@ import { previewArtifactReader } from "../release/preview-artifact.ts";
 import { originalPublicationRun, requireOriginalImages, restorePublicationPlan, type PublicationObservation } from "./production-publication-resume.ts";
 import { legacyProductionEvaluationMaterial, productionEvaluationReference, productionPublicationWorkerValues, readProductionEvaluationInput, requireProductionEvaluationEnvironmentValues, requireProductionEvaluationRender,
 	requireStagedProductionEvaluation, type ProductionEvaluationReceipt, type ProductionEvaluationReference } from "./production-evaluation-input.ts";
+import { namespace as receiverNamespace } from "./external-service-acceptance/objects.ts";
+import {
+	checkReceiverPermissions,
+	productionDeployServiceAccount,
+	receiverPermissionCommand,
+	type ReceiverPermissionReceipt,
+} from "./production-receiver-permissions.ts";
 import type { ForwardReceipt } from "./production-publication-forward.ts";
 import type { AdministratorPublicationState } from "./production-publication-admin-prepare.ts";
 
@@ -46,7 +53,7 @@ import type { AdministratorPublicationState } from "./production-publication-adm
 //
 //   node deploy/ack/production-deploy.ts <plan|apply>
 
-export const commands = ["status", "diff", "deploy", "verify", "accept", "rollback", "retirement-plan", "retirement-apply", "agent-volume-plan", "agent-volume-apply", "agent-volume-status"] as const;
+export const commands = ["status", "diff", "deploy", "verify", "accept", "rollback", "retirement-plan", "retirement-apply", "agent-volume-plan", "agent-volume-apply", "agent-volume-status", receiverPermissionCommand] as const;
 export type Command = (typeof commands)[number];
 export type Phase = "plan" | "apply";
 type RetirementReference = { run: number; attempt: number; artifact: number; digest: string };
@@ -156,6 +163,7 @@ export type Receipt = {
 	forwardPublication?: ForwardReceipt;
 	images?: ImageCheck;
 	imageCaches?: ImageCaches;
+	receiverPermissions?: ReceiverPermissionReceipt;
 	log?: string;
 	logNamespace?: string;
 	steps: Step[];
@@ -170,7 +178,7 @@ const secretNamespace = "agent-infra-deployer";
 const logNamespace = "agent-infra-deploy-logs";
 const secretName = "production-deployer";
 // Mounted from the kube-root-ca.crt ConfigMap by the runner Pod template.
-const caFile = "/etc/agent-infra/kube-ca/ca.crt";
+const caFile = kubernetesRunnerCaFile;
 const sha40 = /^[0-9a-f]{40}$/u;
 const keptLogs = 30;
 // The dispatch commit's generic chart. Rollback's publication check uses it; deploy, diff, verify and accept
@@ -208,6 +216,8 @@ export function parseInputs(env: Record<string, string | undefined>): Inputs {
 	const publicationPrepare = env.DEPLOY_PUBLICATION_PREPARE ?? "";
 	const publicationForward = env.DEPLOY_PUBLICATION_FORWARD ?? "";
 	const agentVolumeReference = env.DEPLOY_AGENT_VOLUME_REFERENCE ?? "";
+	if (command === receiverPermissionCommand && helmCommit)
+		throw new DeployError("DEPLOY_INPUT_INVALID", "receiver permission check accepts no deployment overrides");
 	const agentVolumePlan = /^4985\/([1-9]\d{0,14})\/([1-9]\d{0,5})\/([1-9]\d{0,14})\/([a-f0-9]{64})$/u.exec(agentVolumeReference);
 	const agentVolumeCommand = command.startsWith("agent-volume-");
 	if (agentVolumeCommand ? (
@@ -278,7 +288,7 @@ export function admissionError(input: { command: Command; approved: boolean; pla
 export function kubeconfig(audience: string, credentialScript: string, ca: string, node = process.execPath, identity = ""): string {
 	if (identity !== "" && identity !== "service-account")
 		throw new DeployError("DEPLOY_CONFIGURATION_INVALID", "unknown production deploy identity");
-	return oidcKubeconfig(audience, credentialScript, ca, node, identity === "service-account" ? "system:serviceaccount:agent-infra-deployer:production-deployer" : undefined);
+	return oidcKubeconfig(audience, credentialScript, ca, node, identity === "service-account" ? productionDeployServiceAccount : undefined);
 }
 
 /** Keeps only the gate's counts, object kinds and booleans. */
@@ -548,6 +558,16 @@ export function summaryMarkdown(receipt: Receipt): string {
 	if (receipt.preflight) lines.push(`| Template preflight | ${receipt.preflight === "required" ? "required; final diff follows measurement" : receipt.preflight} |`);
 	if (receipt.preflightPodReclaim) lines.push(`| Stale preflight Pods | ${receipt.preflightPodReclaim === "unavailable" ? "unavailable"
 		: `deleted ${receipt.preflightPodReclaim.deleted}, failed ${receipt.preflightPodReclaim.failed}`} |`);
+	if (receipt.receiverPermissions) {
+		const { namespace, namespaceUid, tree, identities } = receipt.receiverPermissions;
+		lines.push(`| Receiver namespace | ${namespace} (${namespaceUid ?? "unverified"}) |`);
+		if (tree) lines.push(`| Executor source tree | ${tree} |`);
+		for (const identity of identities) {
+			const counts = Object.entries(Object.groupBy(identity.operations, row => row.outcome))
+				.map(([outcome, rows]) => `${rows?.length} ${outcome}`).join(", ");
+			lines.push(`| ${identity.mode} | ${identity.verified ? "identity verified" : "identity unverified"}, ${counts} |`);
+		}
+	}
 	if (receipt.log) lines.push(`| Command output | Secret ${receipt.logNamespace ?? secretNamespace}/${receipt.log} |`);
 	if (receipt.error) lines.push(`| Error | ${receipt.error.replaceAll("|", "\\|")} |`);
 	return `${lines.join("\n")}\n`;
@@ -3175,7 +3195,7 @@ async function reclaimAgentVolumes(context: Context) {
 		throw new Error("AGENT_VOLUME_EXECUTOR_UNCONFIRMED");
 	const identity = context.env.AGENT_INFRA_PRODUCTION_IDENTITY;
 	const expectedActor = identity === "service-account"
-		? "system:serviceaccount:agent-infra-deployer:production-deployer"
+		? productionDeployServiceAccount
 		: `github:repo:AgoraIO-Extensions@${ownerId}/agent-infra@${repositoryId}:environment:production`;
 	const readVerifiedActor = () => {
 		const actor: unknown = JSON.parse(kube(["auth", "whoami", "-o", "json"])).status?.userInfo?.username;
@@ -3677,6 +3697,7 @@ export async function main(phase: string, env: NodeJS.ProcessEnv = process.env, 
 	const temp = env.RUNNER_TEMP ?? "";
 	const command = env.DEPLOY_COMMAND ?? "";
 	const volumeRun = agentVolumeCommand(command);
+	const receiverRun = command === receiverPermissionCommand;
 	if (phase !== "plan" && phase !== "apply") throw new Error("usage: production-deploy.ts <plan|apply>");
 	if (!temp.startsWith("/")) throw new Error("RUNNER_TEMP must be an absolute path");
 	const work = resolve(temp, "deploy-executor");
@@ -3701,7 +3722,7 @@ export async function main(phase: string, env: NodeJS.ProcessEnv = process.env, 
 		helm: join(work, "helm"),
 		source: join(work, "source"),
 	};
-	writeFileSync(context.log, "", { mode: 0o600 });
+	if (!receiverRun) writeFileSync(context.log, "", { mode: 0o600 });
 	// Only the kubeconfig generated and bound by this invocation can authorize cluster logging.
 	delete context.env.KUBECONFIG;
 	delete context.env.AGENT_INFRA_KUBECONFIG;
@@ -3716,14 +3737,25 @@ export async function main(phase: string, env: NodeJS.ProcessEnv = process.env, 
 	try {
 		context.inputs = parseInputs(env);
 		receipt.command = context.inputs.command;
-		recordExecutor(context);
-		if (agentVolumeCommand(context.inputs.command)) requireAgentVolumeExecutor(context.env);
-		await connect(context);
-		bindPlannedExecutor(context);
-		if (agentVolumeCommand(context.inputs.command)) await reclaimAgentVolumes(context);
-		else if (retirementCommand(context.inputs.command)) await legacyReceiverRetirement(context);
-		else if (phase === "plan") await plan(context);
-		else await apply(context);
+		if (receiverRun) {
+			receipt.receiverPermissions = { namespace: receiverNamespace, identities: [] };
+			const started = Date.now();
+			const error = await checkReceiverPermissions(receipt.receiverPermissions, phase, context.env);
+			if (receipt.receiverPermissions.tree) recordExecutor(context);
+			const step: Step = { name: "receiver permission check", seconds: Math.ceil((Date.now() - started) / 1000), exitCode: error ? 1 : 0 };
+			if (error) step.errorCodes = [error];
+			receipt.steps.push(step);
+			if (error) throw new DeployError(error, "the fixed receiver permission check did not pass");
+		} else {
+			recordExecutor(context);
+			if (agentVolumeCommand(context.inputs.command)) requireAgentVolumeExecutor(context.env);
+			await connect(context);
+			bindPlannedExecutor(context);
+			if (agentVolumeCommand(context.inputs.command)) await reclaimAgentVolumes(context);
+			else if (retirementCommand(context.inputs.command)) await legacyReceiverRetirement(context);
+			else if (phase === "plan") await plan(context);
+			else await apply(context);
+		}
 		receipt.passed = true;
 	} catch (error) {
 		receipt.passed = false;
@@ -3732,11 +3764,12 @@ export async function main(phase: string, env: NodeJS.ProcessEnv = process.env, 
 		receipt.error = volumeRun
 			? (error instanceof Error && /^AGENT_VOLUME_[A-Z_]+$/u.test(error.message) ? error.message : "AGENT_VOLUME_OPERATION_FAILED")
 			: (error instanceof DeployError || safeRefusal ? error.message : (retirementCommand(context.inputs.command) ? "RETIREMENT_EVIDENCE_UNAVAILABLE: protected input or readback failed" : "DEPLOY_FAILED: unexpected error; see the command output Secret")).slice(0, 500);
-		if (!volumeRun) appendFileSync(context.log, `\n${error instanceof Error ? (error.stack ?? error.message) : String(error)}\n`);
+		if (receiverRun && !(error instanceof DeployError)) receipt.error = "DEPLOY_RECEIVER_PERMISSION_CHECK_FAILED";
+		if (!volumeRun && !receiverRun) appendFileSync(context.log, `\n${error instanceof Error ? (error.stack ?? error.message) : String(error)}\n`);
 		console.error(receipt.error);
 	} finally {
 		for (const file of Object.values(networkEvidenceFiles)) rmSync(join(work, file), { force: true });
-		if (!volumeRun) await storeLog(context);
+		if (!volumeRun && !receiverRun) await storeLog(context);
 		const publicReceipt = volumeRun ? agentVolumePublicReceipt(command, receipt) : receipt;
 		writeFileSync(join(temp, "deploy-receipt.json"), `${JSON.stringify(publicReceipt, null, 2)}\n`, { mode: 0o600 });
 		if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, volumeRun

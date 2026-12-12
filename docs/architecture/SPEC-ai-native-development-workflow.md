@@ -749,6 +749,12 @@ Environment、准入、RBAC 和集群内专用合成材料。保护边界由受�
 这三类请求绕过 Kubernetes 准入。接收端通过只读 Secret 卷接收各自认证，恢复执行器
 不读 Secret。上述现场条件约束入口启用，合同可先行评审合入。
 
+生产执行器在受保护 `main` 的 `production` Plan 提供 `receiver-permission-check`。
+执行器依次核对直接 OIDC 和固定生产 ServiceAccount 的 API 身份，核对接收端原安装绑定，
+然后执行固定服务端 dry-run 和 Secret 自身授权审查。结果随正式生产 Plan 回执保存。
+命令只执行权限核对，现场收窄和拒绝签收仍沿原接收端装配合同。命令与回执口径见
+[专用接收端恢复清单](../../deploy/ack/external-service-acceptance/README.md#生产身份拒绝核对)。
+
 具名 workflow 提供恢复、状态查询和按原恢复回执清理。恢复和清理共用同一写队列。
 计划冻结原 namespace UID、公开源码、运行制品、具名对象和已存在对象的写入条件。
 写入前重新核对，存在漂移或归属不明时停止。恢复中断后先回读固定目标与原运行

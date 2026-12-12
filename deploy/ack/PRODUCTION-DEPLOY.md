@@ -18,6 +18,7 @@ gh workflow run deploy-production.yml --ref main -f command=rollback -f revision
 | 命令 | 计划（只读） | 写入 |
 | --- | --- | --- |
 | `status` | release history 与 Pod | 无 |
+| `receiver-permission-check` | [接收端的生产身份拒绝核对](external-service-acceptance/README.md#生产身份拒绝核对) | 无 |
 | `diff` | 下一次 deploy 的变更，若待测则显示预检状态与镜像核对结果 | 无 |
 | `verify` | Worker 已加载的容量元组与 profile | 无 |
 | `accept` | 业务验收冒烟 | 由已授权的主验收主体通过正式 Task API 创建并核对业务样本 |
