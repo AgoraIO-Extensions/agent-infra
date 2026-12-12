@@ -834,13 +834,16 @@ export function observeTemplatePreflightLayout(job, expected, observed, pvc, ser
 	assert(!spec.hostNetwork && !spec.hostPID && !spec.hostIPC && !spec.shareProcessNamespace && !spec.ephemeralContainers?.length, layoutDrift("POD_ISOLATION"));
 	// No preflight render sets a RuntimeClass; one in the readback or in a selected App's render is drift.
 	assert(spec.runtimeClassName === undefined && renderedSpec.runtimeClassName === undefined, layoutDrift("RUNTIME_CLASS"));
-	// The same volumes in the same order, source kind and claim, so no Secret, projected or hostPath volume can be added.
+	// The same volumes in the same order and source kind, so no Secret, projected or hostPath volume can be added. Every source but
+	// emptyDir keeps the fields the render declares (PVC claimName, Secret secretName and items, each projected source), so no volume
+	// switches to another claim or Secret; fields only the API writes, such as defaultMode, are not read.
 	assert(Array.isArray(spec.volumes) && spec.volumes.length === renderedSpec.volumes.length, layoutDrift("VOLUMES"));
 	for (const [index, volume] of spec.volumes.entries()) {
 		const declared = renderedSpec.volumes[index];
 		sameLayout(Object.keys(volume ?? {}).sort(), Object.keys(declared).sort(), layoutDrift("VOLUMES"));
 		sameLayout(volume.name, declared.name, layoutDrift("VOLUMES"));
-		sameLayout(volume.persistentVolumeClaim?.claimName, declared.persistentVolumeClaim?.claimName, layoutDrift("VOLUMES"));
+		for (const [kind, source] of Object.entries(declared))
+			if (kind !== "name" && kind !== "emptyDir") assertProjection(volume[kind], source, layoutDrift("VOLUMES"));
 	}
 	for (const key of ["containers", "initContainers"]) {
 		const declared = renderedSpec[key];

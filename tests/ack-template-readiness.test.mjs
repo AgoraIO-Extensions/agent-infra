@@ -3403,6 +3403,11 @@ for (const expectedNodePrefix of [undefined, "", "virtual-kubelet-test", "*"])
 		);
 	});
 
+const projectedSecretVolume = (...names) => ({
+	name: "tmp",
+	projected: { sources: names.map((name) => ({ secret: { name } })) },
+});
+
 const layoutDriftCases = [
 	[
 		"POD_IDENTITY",
@@ -3518,6 +3523,33 @@ const layoutDriftCases = [
 		"VOLUMES",
 		(f) => {
 			f.observed.spec.volumes.push({ name: "host", hostPath: { path: "/" } });
+		},
+	],
+	[
+		"VOLUMES",
+		(f) => {
+			f.rendered.pod.spec.volumes[1] = {
+				name: "tmp",
+				secret: { secretName: "expected" },
+			};
+			f.observed.spec.volumes[1] = {
+				name: "tmp",
+				secret: { secretName: "foreign" },
+			};
+		},
+	],
+	[
+		"VOLUMES",
+		(f) => {
+			f.rendered.pod.spec.volumes[1] = projectedSecretVolume("expected");
+			f.observed.spec.volumes[1] = projectedSecretVolume("foreign");
+		},
+	],
+	[
+		"VOLUMES",
+		(f) => {
+			f.rendered.pod.spec.volumes[1] = projectedSecretVolume("expected");
+			f.observed.spec.volumes[1] = projectedSecretVolume("expected", "foreign");
 		},
 	],
 	[
@@ -3651,6 +3683,17 @@ test("#5507 AC-2 provider-written defaults and unread fields do not drift the la
 	spec.volumes[0].persistentVolumeClaim.readOnly = true;
 	spec.containers[0].resources.limits["ephemeral-storage"] = "1Gi";
 	assert.doesNotThrow(unread.observe);
+	// The API writes defaultMode into a Secret volume the render declares without it.
+	const secretVolume = executorFixture();
+	secretVolume.rendered.pod.spec.volumes[1] = {
+		name: "tmp",
+		secret: { secretName: "expected" },
+	};
+	secretVolume.observed.spec.volumes[1] = {
+		name: "tmp",
+		secret: { secretName: "expected", defaultMode: 420 },
+	};
+	assert.doesNotThrow(secretVolume.observe);
 });
 
 test("#5507 forbidden security values are rejected even when the render declares them", () => {

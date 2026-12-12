@@ -1956,7 +1956,7 @@ Kubernetes 写入的默认值因此不构成漂移，也不逐项归一化，例
 | `POD_SECURITY_CONTEXT` | Pod `securityContext` 与渲染完全一致 |
 | `POD_ISOLATION` | 不开启 `hostNetwork`、`hostPID`、`hostIPC` 与 `shareProcessNamespace`，没有 ephemeral container |
 | `RUNTIME_CLASS` | 渲染与实际 Pod 都不设置 `runtimeClassName` |
-| `VOLUMES` | 卷的数量、顺序、名称与来源类型，以及 PVC 的 `claimName` 与渲染一致；因此不能多出 Secret、projected 或 hostPath 卷 |
+| `VOLUMES` | 卷的数量、顺序、名称与来源类型与渲染一致；除 emptyDir 外，渲染声明的来源字段逐项一致，包括 PVC 的 `claimName`、Secret 卷的 `secretName` 与 `items` 和 projected 卷的每个来源，只由 API 写入的字段（如 `defaultMode`）不比对；因此不能多出 Secret、projected 或 hostPath 卷，已声明的卷也不能改挂其他 PVC 或 Secret |
 | `CONTAINERS` | 容器与初始化容器的数量、顺序和名称与渲染一致 |
 | `CONTAINER_SPEC` | 每个容器的 `image`（含 Digest）、`command`、`args` 与 `lifecycle` 与渲染一致 |
 | `CONTAINER_ENV` | `env` 与 `envFrom` 与渲染完全一致 |
