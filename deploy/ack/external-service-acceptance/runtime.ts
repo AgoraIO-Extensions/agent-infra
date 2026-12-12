@@ -101,6 +101,7 @@ export function receiverRuntime(
 		return {
 			image: `${prefix}/${receiverRuntimeImageName}@${binding.digest}`,
 			publicImage: `ghcr.io/agoraio-extensions/agent-infra/${receiverRuntimeImageName}@${binding.digest}`,
+			mirrorReceiptSha256: sha256(mirrorText),
 		};
 	} catch (error) {
 		if (error instanceof ReceiptError) throw new RuntimeVerificationError(error.message, phase);

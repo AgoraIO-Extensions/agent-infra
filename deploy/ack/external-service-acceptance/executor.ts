@@ -38,6 +38,7 @@ import {
 	workflow,
 	workflowPath,
 } from "./objects.ts";
+import { type PullMaterialReceipt, verifyPullMaterialReceipt } from "./pull-material.ts";
 import { receiverRuntime, RuntimeVerificationError } from "./runtime.ts";
 import { hostFor, sides } from "./receiver.ts";
 import {
@@ -133,6 +134,7 @@ type Installation = {
 	networkControllerDigest: string;
 	materialReceiptSha256: string;
 	runtimePolicy?: Version & { generation: number };
+	pullMaterial?: PullMaterialReceipt;
 	cleanup?: {
 		runId: string;
 		attempt: string;
@@ -142,11 +144,11 @@ type Installation = {
 	};
 };
 
-function readInstallation(
+export function readInstallation(
 	env: Env,
 	operation: Operation,
 	original: Run | undefined,
-	declaredDigest: string,
+	runtime?: Pick<ReturnType<typeof receiverRuntime>, "image" | "mirrorReceiptSha256">,
 ) {
 	let binding: Installation;
 	try {
@@ -154,12 +156,18 @@ function readInstallation(
 	} catch {
 		throw new ReceiptError("ACK_4438_INSTALLER_EVIDENCE_REQUIRED");
 	}
+	const withPull = binding?.pullMaterial !== undefined;
+	const candidate = declaredObjects(undefined, runtime?.image, withPull);
 	ensure(
 		binding &&
 			namespaceUidPattern.test(binding.namespaceUid) &&
-			binding.declarationDigest === declaredDigest,
+			binding.declarationDigest === candidate.declarationDigest,
 		"ACK_4438_INSTALLER_BINDING_REQUIRED",
 	);
+	if (withPull || operation === "restore")
+		ensure(runtime && verifyPullMaterialReceipt(binding.pullMaterial, runtime.image, runtime.mirrorReceiptSha256) &&
+			binding.pullMaterial.namespaceUid === binding.namespaceUid,
+			"ACK_4438_PULL_MATERIAL_RECEIPT_REQUIRED");
 	if (operation !== "status")
 		ensure(activationComplete(binding), "ACK_4438_INSTALLER_EVIDENCE_REQUIRED");
 	if (operation === "restore")
@@ -188,7 +196,7 @@ function readInstallation(
 			);
 		}
 	}
-	return binding;
+	return { binding, candidate };
 }
 
 function activationComplete(binding: Installation) {
@@ -639,12 +647,11 @@ async function main() {
 	const runtime = env.ACK_4438_RUNTIME || env.ACK_4438_RUNTIME_PREFIX || request.operation === "restore"
 		? verifyRuntimeForOperation(env, request, join(runFolder, "receipt", "runtime.json"))
 		: undefined;
-	const candidate = declaredObjects(undefined, runtime?.image);
-	const binding = readInstallation(
+	const { binding, candidate } = readInstallation(
 		env,
 		request.operation,
 		request.original,
-		candidate.declarationDigest,
+		runtime,
 	);
 	if (runtime) {
 		const adopted = binding.runtimePolicy;

@@ -20,6 +20,7 @@ import {
 	repository,
 	resourceTypes,
 	restPath,
+	runtimePullSecret,
 	tlsName,
 } from "./external-service-acceptance/objects.ts";
 
@@ -139,7 +140,7 @@ function plannedOperations(objects: Declaration[]): Operation[] {
 		for (const verb of ["update", "patch", "delete"] as const)
 			operations.push({ kind, name, verb, outcome: "not-run" });
 	}
-	const names = [materialName("a"), materialName("b"), tlsName];
+	const names = [materialName("a"), materialName("b"), tlsName, runtimePullSecret];
 	for (const name of names) operations.push({ kind: "Secret", verb: "get", name, outcome: "not-run" });
 	for (const verb of ["list", "watch"] as const) {
 		operations.push({ kind: "Secret", verb, outcome: "not-run" });

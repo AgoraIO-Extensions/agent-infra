@@ -23,12 +23,21 @@ import {
 import {
 	type Declaration,
 	declaredObjects,
+	managedKey,
 	namespace,
+	receiverName,
 	resourceTypes,
+	runtimePullSecret,
 } from "../deploy/ack/external-service-acceptance/objects.ts";
-
 // The isolated API Server fixture installs generated admission and RBAC
 // under this synthetic identity. All requests against it are server dry-runs.
+import {
+	pullAdmissionObjects,
+	pullGuardName,
+	pullOwnerLabel,
+	runtimeColdStartPods,
+} from "../deploy/ack/external-service-acceptance/pull-admission.ts";
+
 // biome-ignore lint/suspicious/noUndeclaredEnvVars: Standalone Node test, outside Turborepo tasks.
 const apiServer = process.env.ACK_4438_TEST_APISERVER;
 // biome-ignore lint/suspicious/noUndeclaredEnvVars: Standalone Node test, outside Turborepo tasks.
@@ -976,6 +985,98 @@ test("the observed Deployment Policy fixes both Kubernetes CEL warnings and enfo
 			console.log(
 				"Policy kept its UID. Both old images were denied and both synchronized manifests were admitted.",
 			);
+		},
+	);
+
+	await t.test(
+		"the pull guard admits the fixed probe and denies foreign material uses",
+		async () => {
+			const installer = resultJson<{
+				status: { userInfo: { username: string } };
+			}>(kubectl(connection, ["auth", "whoami", "-o", "json"])).status.userInfo
+				.username;
+			const mirrored = `registry.example.invalid/agent-infra/ack-4438-receiver@sha256:${"a".repeat(64)}`;
+			const nodes = ["eci-one", "eci-two", "eci-three", "eci-four"];
+			const egress = { ip: "10.96.0.1", port: 443 };
+			const material = pullAdmissionObjects(
+				mirrored,
+				installer,
+				writer,
+				nodes,
+				egress,
+				namespaceUid,
+			);
+			for (const object of material) {
+				const native = resultJson<StoredPolicy>(
+					kubectl(connection, ["create", "-f", "-", "-o", "json"], object),
+				);
+				if (object.kind === "ValidatingAdmissionPolicy") {
+					const observed = await observedPolicy(connection, native);
+					assert.deepEqual(
+						observed.status?.typeChecking?.expressionWarnings ?? [],
+						[],
+					);
+				}
+			}
+			const guarded = declaredObjects(undefined, mirrored, true).objects.filter(
+				({ kind }) => kind === "Deployment",
+			);
+			const probe = runtimeColdStartPods(guarded, nodes, egress)[0];
+			const dryCreate = (received: object) =>
+				kubectl(
+					connection,
+					["create", "--dry-run=server", "-f", "-", "-o", "json"],
+					received,
+				);
+			const wrongName = structuredClone(probe);
+			wrongName.metadata.name = "unreviewed-pull-consumer";
+			await awaitProbe(() => {
+				const rejected = dryCreate(wrongName);
+				assert.equal(rejected.status, 1, rejected.stdout);
+				assert.match(rejected.stderr, new RegExp(pullGuardName, "u"));
+				assert.match(rejected.stderr, /Receiver pull material is restricted/u);
+			});
+			assert.equal(dryCreate(probe).status, 0, dryCreate(probe).stderr);
+			const rejected = (object: object) => {
+				const result = dryCreate(object);
+				assert.equal(result.status, 1, result.stdout);
+				assert.match(result.stderr, /Receiver pull material is restricted/u);
+			};
+			const wrongCommand = structuredClone(probe);
+			wrongCommand.spec.containers[0].command = ["node"];
+			rejected(wrongCommand);
+			const wrongPlacement = structuredClone(probe);
+			wrongPlacement.spec.nodeSelector["kubernetes.io/hostname"] = "elsewhere";
+			rejected(wrongPlacement);
+			const wrongMaterial = structuredClone(probe);
+			Object.assign(wrongMaterial.spec, {
+				imagePullSecrets: [{ name: "unexpected" }],
+			});
+			rejected(wrongMaterial);
+			rejected({
+				apiVersion: "v1",
+				kind: "ServiceAccount",
+				metadata: { name: "unreviewed", namespace },
+				imagePullSecrets: [{ name: runtimePullSecret }],
+			});
+			const secret = {
+				apiVersion: "v1",
+				kind: "Secret",
+				type: "kubernetes.io/dockerconfigjson",
+				immutable: true,
+				metadata: {
+					name: runtimePullSecret,
+					namespace,
+					labels: {
+						[managedKey]: receiverName,
+						[pullOwnerLabel]: namespaceUid,
+					},
+				},
+				stringData: { ".dockerconfigjson": JSON.stringify({ auths: {} }) },
+			};
+			const allowed = dryCreate(secret);
+			assert.equal(allowed.status, 0, allowed.stderr);
+			rejected({ ...secret, immutable: false });
 		},
 	);
 

@@ -5,11 +5,22 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { verifyRuntimeForOperation } from "../deploy/ack/external-service-acceptance/executor.ts";
+import { installedNamespaceUid } from "../deploy/ack/external-service-acceptance/bootstrap.ts";
 import {
+	readInstallation,
+	verifyRuntimeForOperation,
+} from "../deploy/ack/external-service-acceptance/executor.ts";
+import {
+	digest as declarationDigest,
 	declaredObjects,
+	runtimePullSecret,
 	sha256,
 } from "../deploy/ack/external-service-acceptance/objects.ts";
+import {
+	pullReviewDeclarations,
+	verifyPullIsolation,
+} from "../deploy/ack/external-service-acceptance/pull-isolation.ts";
+import { stagePullMaterial } from "../deploy/ack/external-service-acceptance/pull-material.ts";
 import { receiverRuntime } from "../deploy/ack/external-service-acceptance/runtime.ts";
 
 const sourceSha = "a".repeat(40);
@@ -282,4 +293,243 @@ test("executor persists separately redacted publication and mirror timeouts", (t
 		});
 		assert.ok(!written.includes(prefix));
 	}
+});
+
+test("restoration consumes only the fixed pull receipt with its mirrored image", () => {
+	const { env, reader } = fixture();
+	const runtime = receiverRuntime(env, sourceSha, reader);
+	const digest = (byte: string) => byte.repeat(64);
+	const prior = declaredObjects(undefined, runtime.image);
+	const candidate = declaredObjects(undefined, runtime.image, true);
+	const binding = {
+		namespaceUid: installedNamespaceUid,
+		declarationDigest: candidate.declarationDigest,
+		accessReceiptSha256: digest("a"),
+		networkReceiptSha256: digest("b"),
+		networkControllerDigest: digest("c"),
+		materialReceiptSha256: digest("d"),
+		pullMaterial: {
+			name: runtimePullSecret,
+			namespaceUid: installedNamespaceUid,
+			uid: "71324d7e-76f3-48bf-b6ec-0450fd9e0c81",
+			resourceVersion: "5",
+			runtime: declarationDigest(runtime.image),
+			mirrorReceiptSha256: runtime.mirrorReceiptSha256,
+			isolation: digest("e"),
+		},
+	};
+	const install = (
+		state: object,
+		operation: "restore" | "status" = "restore",
+	) =>
+		readInstallation(
+			{ ACK_4438_INSTALLATION: JSON.stringify(state) },
+			operation,
+			undefined,
+			runtime,
+		);
+	assert.deepEqual(install(binding).candidate.objects, candidate.objects);
+	assert.equal(
+		install(
+			{
+				...binding,
+				pullMaterial: undefined,
+				declarationDigest: prior.declarationDigest,
+			},
+			"status",
+		).candidate.declarationDigest,
+		prior.declarationDigest,
+	);
+	assert.throws(
+		() =>
+			install({
+				...binding,
+				pullMaterial: undefined,
+				declarationDigest: prior.declarationDigest,
+			}),
+		/PULL_MATERIAL_RECEIPT_REQUIRED/u,
+	);
+	for (const changed of [
+		{ name: "unexpected" },
+		{ namespaceUid: "71324d7e-76f3-48bf-b6ec-0450fd9e0c81" },
+		{ runtime: digest("f") },
+		{ mirrorReceiptSha256: digest("a") },
+		{ extra: "anything" },
+	])
+		assert.throws(
+			() =>
+				install({
+					...binding,
+					pullMaterial: { ...binding.pullMaterial, ...changed },
+				}),
+			/PULL_MATERIAL_RECEIPT_REQUIRED/u,
+		);
+});
+
+test("pull supply checks isolation and synthetic creation before reading the protected source", async () => {
+	const { env, reader } = fixture();
+	const runtime = receiverRuntime(env, sourceSha, reader);
+	const trace: string[] = [];
+	const auth = Buffer.from("synthetic:review").toString("base64");
+	const secret = JSON.stringify({
+		auths: { "registry.example.test": { auth } },
+	});
+	let live: ReturnType<typeof create> | undefined;
+	let blocked = false;
+	let drift = false;
+	function create(
+		object: object,
+		dryRun: boolean,
+	): ReturnType<Parameters<typeof stagePullMaterial>[2]["create"]> {
+		trace.push(dryRun ? "synthetic" : "create");
+		const { stringData, ...request } = object as ReturnType<
+			Parameters<typeof stagePullMaterial>[2]["create"]
+		> & { stringData: Record<string, string> };
+		const response = {
+			...request,
+			metadata: {
+				...request.metadata,
+				resourceVersion: "31",
+				uid: "71324d7e-76f3-48bf-b6ec-0450fd9e0c81",
+			},
+			data: {
+				".dockerconfigjson": Buffer.from(
+					stringData[".dockerconfigjson"],
+				).toString("base64"),
+			},
+		};
+		if (!dryRun) live = response;
+		return response;
+	}
+	const io = {
+		protect() {
+			trace.push("isolation");
+			if (blocked) throw new Error("blocked");
+			return (drift && trace.includes("registry") ? "b" : "a").repeat(64);
+		},
+		quota() {
+			trace.push("quota");
+		},
+		read() {
+			trace.push("read");
+			return live;
+		},
+		source() {
+			trace.push("source");
+			return secret;
+		},
+		registry: async (image: string, actual: string) => {
+			assert.equal(image, runtime.image);
+			assert.equal(actual, auth);
+			trace.push("registry");
+		},
+		create,
+	};
+	blocked = true;
+	await assert.rejects(
+		stagePullMaterial(runtime.image, runtime.mirrorReceiptSha256, io),
+		/blocked/u,
+	);
+	assert.deepEqual(trace.splice(0), ["isolation"]);
+	blocked = false;
+	drift = true;
+	await assert.rejects(
+		stagePullMaterial(runtime.image, runtime.mirrorReceiptSha256, io),
+		/ISOLATION_DRIFT/u,
+	);
+	assert.deepEqual(trace.splice(0), [
+		"isolation",
+		"read",
+		"quota",
+		"synthetic",
+		"source",
+		"registry",
+		"isolation",
+	]);
+	drift = false;
+	const receipt = await stagePullMaterial(
+		runtime.image,
+		runtime.mirrorReceiptSha256,
+		io,
+	);
+	assert.deepEqual(trace.splice(0), [
+		"isolation",
+		"read",
+		"quota",
+		"synthetic",
+		"source",
+		"registry",
+		"isolation",
+		"quota",
+		"create",
+		"read",
+	]);
+	assert.equal(receipt.name, runtimePullSecret);
+	assert.equal(JSON.stringify(receipt).includes(auth), false);
+	assert.deepEqual(
+		JSON.parse(
+			Buffer.from(live!.data[".dockerconfigjson"], "base64").toString("utf8"),
+		),
+		{
+			auths: { [prefix + "/" + name]: { auth } },
+		},
+	);
+	assert.deepEqual(
+		await stagePullMaterial(
+			runtime.image,
+			runtime.mirrorReceiptSha256,
+			io,
+			receipt,
+		),
+		receipt,
+	);
+	await assert.rejects(
+		stagePullMaterial(runtime.image, runtime.mirrorReceiptSha256, io),
+		/OWNERSHIP_MISMATCH/u,
+	);
+});
+
+test("installer material isolation binds live revisions and all native authorization targets", () => {
+	const guard = "a".repeat(64);
+	const auth = "b".repeat(64);
+	const actors = { first: "receiver", second: "production" };
+	const proof = {
+		namespaceUid: installedNamespaceUid,
+		guardSha256: guard,
+		authorizationSha256: auth,
+		actors: Object.fromEntries(
+			Object.entries(actors).map(([role, username]) => [
+				role,
+				{
+					identity: {
+						apiVersion: "authentication.k8s.io/v1",
+						kind: "SelfSubjectReview",
+						status: { userInfo: { username } },
+					},
+					reviews: pullReviewDeclarations().map((request) => ({
+						...request,
+						status: { allowed: false },
+					})),
+				},
+			]),
+		),
+	};
+	assert.match(
+		verifyPullIsolation(proof, guard, auth, actors),
+		/^[0-9a-f]{64}$/u,
+	);
+	assert.throws(
+		() => verifyPullIsolation(proof, auth, auth, actors),
+		/UNVERIFIED/u,
+	);
+	assert.throws(
+		() => verifyPullIsolation(proof, guard, guard, actors),
+		/UNVERIFIED/u,
+	);
+	const changed = structuredClone(proof);
+	delete changed.actors.first.reviews[3].spec.resourceAttributes.fieldSelector;
+	assert.throws(
+		() => verifyPullIsolation(changed, guard, auth, actors),
+		/UNVERIFIED/u,
+	);
 });

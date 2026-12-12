@@ -226,7 +226,7 @@ test("the production permission command verifies both API identities and reports
 		receipt.receiverPermissions.identities.every(
 			(identity) =>
 				identity.verified &&
-				identity.operations.length === 44 &&
+				identity.operations.length === 47 &&
 				identity.operations.every(
 					({ outcome }) => outcome === "authorization-denied",
 				),
@@ -263,6 +263,7 @@ test("the fixed Kubernetes request matrix uses dry-run and only reviews Secret p
 		"aa4438-mock-a-auth",
 		"aa4438-mock-b-auth",
 		"aa4438-mock-tls",
+		"aa4438-mock-runtime-pull",
 	];
 	const reads = [
 		...secretNames.map((name) => ["get", name]),
@@ -536,7 +537,12 @@ test("successful writes and Secret reviews, admission, quota, not found, and mal
 		rows
 			.filter(({ kind, verb }) => kind === "Secret" && verb === "get")
 			.map(({ outcome }) => outcome),
-		["unexpected-allow", "unverified", "authorization-denied"],
+		[
+			"unexpected-allow",
+			"unverified",
+			"authorization-denied",
+			"authorization-denied",
+		],
 	);
 	assert.doesNotMatch(
 		output,
@@ -670,6 +676,60 @@ test("Secret review denial is bound to the original resource and selector", asyn
 			assert.ok(fixture.calls.every(({ path }) => !path.includes("/secrets")));
 			assert.doesNotMatch(output, /fixture-server-only-value/);
 		});
+	}
+});
+
+test("each named Secret access rejects a changed target and a changed or missing required selector", async (t) => {
+	const names = [
+		"aa4438-mock-a-auth",
+		"aa4438-mock-b-auth",
+		"aa4438-mock-tls",
+		"aa4438-mock-runtime-pull",
+	];
+	for (const [index, name] of names.entries()) {
+		for (const verb of ["get", "list", "watch"]) {
+			await t.test(`${verb} ${name}`, async (sub) => {
+				const fixture = runFixture(sub, (call) => {
+					const reply = defaultReply(call);
+					const requested = call.body?.spec?.resourceAttributes;
+					if (requested?.name !== name || requested.verb !== verb) return reply;
+					const target = reply[1].spec.resourceAttributes;
+					if (call.user === actor)
+						target.name = names[(index + 1) % names.length];
+					else if (verb === "get") delete reply[1].spec.resourceAttributes;
+					else if (verb === "list") delete target.fieldSelector;
+					else
+						target.fieldSelector.requirements[0].values = [
+							names[(index + 1) % names.length],
+						];
+					return reply;
+				});
+				const { code, receipt } = await fixture.run();
+				assert.equal(code, 1);
+				assert.deepEqual(receipt.steps[0].errorCodes, [
+					"DEPLOY_RECEIVER_AUTHORIZATION_UNVERIFIED",
+				]);
+				for (const { operations } of receipt.receiverPermissions.identities) {
+					assert.deepEqual(
+						operations.filter(
+							({ outcome }) => outcome !== "authorization-denied",
+						),
+						[
+							{
+								kind: "Secret",
+								verb,
+								name,
+								outcome: "unverified",
+								httpStatus: 201,
+							},
+						],
+					);
+				}
+				assert.ok(
+					fixture.calls.every(({ path }) => !path.includes("/secrets")),
+				);
+			});
+		}
 	}
 });
 
