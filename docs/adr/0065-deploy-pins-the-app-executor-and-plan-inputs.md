@@ -10,8 +10,8 @@
 2026-12-11 [ADR-0069](0069-deploy-runs-the-dispatch-executor-with-app-render-modules.md) 修订决定 1：编排、预检账本、门禁与回执取派单提交，只有 chart、预检 Pod 渲染与 `template-validation.mjs` 从 App 源提交加载；决定 2、3 不变。
 2026-12-11 负责人批准同日生产部署链过度设计只读审计 Q3 第 9 条，撤销原 Consequences 中上线后暂缓删除检查、
 待 #5444 统计后再决定清理的规则；#5444 由该审计取代，文本修改见
-[#5511](https://github.com/AgoraIO-Extensions/agent-infra/issues/5511)。检查的删除或简化由
-#5504、#5505、#5507、#5508 各自完成。
+[#5511](https://github.com/AgoraIO-Extensions/agent-infra/issues/5511)。检查的删除或简化
+由 #5504、#5505、#5507、#5508 各自完成。
 
 2026-12-05 至 12-08，生产 `deploy` 失败 16 次、成功 5 次，生产停在 v0.1.22。按执行器的错误行归类，多数失败来自
 部署规则本身，而不是要部署的内容有问题：
