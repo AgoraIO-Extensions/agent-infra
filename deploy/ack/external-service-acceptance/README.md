@@ -211,30 +211,51 @@ namespace 的 Role 和 RoleBinding。另回读原 namespace 的完整 JSON，
 namespace。未知、失败、`evaluationError` 或任何意外允许均停止。
 已有专用授权时保留现场并回查原审计和执行窗口。
 
-续做助手使用本次原写入回执和实时读取。当前现场从十二项继续，六条 Policy
-和六条 Deny Binding 已有原生写入响应。仅回读了三条 Policy 的更早续点保留
-在下方历史步骤，当前执行时从第三步开始。每阶段将本次回读写成 JSON。
+续做助手使用原写入回执和实时读取。当前执行从第三步开始，前两步是已经完成的
+历史记录。先由原安装者从原回执和 repair / bindings 留档准备受保护交接。
+使用 `umask 077` 和安装者本人持有的 0700 目录。原文件保持原位，交接只保存路径
+与摘要。以原审计记录核对每条来源，来源丢失或与审计不符时停止。
+
+准备 `source_paths` JSON。各路径必须为绝对路径，指向本人持有、权限 0600 的
+普通文件及本人持有的私有父目录。来源和交接文件都必须有独立 inode。
+
+| 字段 | 已保存的文件与顺序 |
+| --- | --- |
+| `created` | 原安装目录的 `item-{0,2,4}.observed.json`。保留 CREATE 的 metadata 投影 |
+| `readbacks` | 同一原目录的 `item-{0,2,4}.current.json`。CREATE 后紧接的完整 GET |
+| `dryRuns` | 同一原目录的 `item-{0,2,4}.simulated.json`。CREATE 前服务端 dry-run |
+| `writes` | 清单的 18 个下标。位置 1、3、5、7、9、11 为 `bindings-item-<下标>-write.json`。位置 4 为 `repair-deployment-write.json`。位置 6、8、10 为 `repair-item-<下标>-write.json`。位置 0、2、12–17 填 `null` |
+
+用原 `bootstrap-reviewed.json` 设置 `protected_original_plan`，用原 `caller.sha256`
+设置 `original_caller_receipt`。组织和仓库 ID 取自[安装者步骤](#安装者)。
+离线命令校验原包、历史声明、原生响应和已核定的历史文件摘要，独占创建新的
+`handoff_path`。保存标准输出为原安装者单独保管的 `handoff_receipt`。
+续做参数 `handoff_sha256` 只从该回执读取。
+
+```bash
+set -euo pipefail
+umask 077
+node deploy/ack/external-service-acceptance/bootstrap-resume.ts \
+  prepare-handoff "$protected_original_plan" "$source_paths" "$owner_id" "$repository_id" \
+  "$original_caller_receipt" "$handoff_path" "$handoff_receipt"
+handoff_sha256=$(jq -er '.sha256' "$handoff_receipt")
+```
+
+准备入口会以独占、原子方式创建 `handoff_receipt`。目标已存在时命令失败并保留原文件，
+重试必须使用新的回执路径。`handoff_path` 也只能独占创建，成功后的索引和摘要不会被重试清空。
+
+每阶段从即时回读生成独立的 `fresh_snapshot` 文件。接续工具重新读取受保护交接
+引用的文件，核对快照中的原生回执与这些来源一致。历史 GET 和 dry-run 始终从
+交接读取。校验失败时暂停并核对原审计。
 
 | 字段 | 内容 |
 | --- | --- |
 | `namespace` | namespace GET 的完整响应 |
 | `installationPresent` | 对受保护 Environment 的实际核对结果，进入各阶段时均为 `false` |
-| `unexpectedAccess` | 授权前各阶段的实际权限核对结果，均为 `false`。`finish` 时核对专用授权只来自本次计划 |
-| `created` | 原回执 `item-0.observed.json`、`item-2.observed.json`、`item-4.observed.json`，按该顺序 |
-| `live` | 按原清单下标排列的 18 项 GET 响应，缺失填 `null` |
-| `writes` | 按原清单下标排列的 18 项原生创建或原 Deployment 修正响应，未写入填 `null`。临时探针的响应摘要单独留在探针日志 |
-
-助手校验原文件 SHA-256 和三条原生创建回执，核对 live 的 UID、版本和声明。
-运行助手前启用 `set -euo pipefail`。每次使用本阶段刚采集的快照，
-将输出单独保存到新回执。响应丢失或输出文件缺失时从原安装审计对账，
-同名资源没有可核验的创建证据即停止。
-
-```bash
-node deploy/ack/external-service-acceptance/bootstrap-resume.ts \
-  "$stage" "$protected_original_plan" "$fresh_snapshot" "$owner_id" "$repository_id" \
-  "$original_caller_receipt" "$protected_probe_journal" "$handoff_path" \
-  > "$protected_stage_plan"
-```
+| `unexpectedAccess` | 实际授权核对结果。授权前要求没有意外允许，`finish` 时要求专用授权仅来自本次计划，均填 `false` |
+| `created` | 交接中三条原 CREATE 投影的 JSON 内容，保持原顺序 |
+| `live` | 按原清单下标排列的 18 项 GET，缺失填 `null` |
+| `writes` | 交接中按清单下标排列的原生写入响应的 JSON 内容，未写入填 `null` |
 
 1. 历史 `repair` 阶段只允许更正原 Deployment Policy。提取 `.patch` 后先做
    服务端 dry-run，随后用原 patch 正文执行真实写入。两个 JSON Patch
@@ -266,7 +287,8 @@ node deploy/ack/external-service-acceptance/bootstrap-resume.ts \
 3. 当前十二项的续做入口为 `probe-and-plan-rbac`。执行前再次核对
    受保护 main 的完整 SHA 等于干净检出的 HEAD，使用原安装身份、原回执
    `caller.sha256` 和 `ACK_4438_INSTALLER_KUBECONFIG`。为这一安装在
-   原安装者的 0700 目录选用唯一的探针日志路径，所有重试和撤回沿用同一文件。
+   原安装者的 0700 目录选用唯一的探针日志绝对路径。首次执行时由工具创建日志
+   并在第一次 PATCH 前持久化写入意图。所有重试和撤回沿用同一路径。
    计划和诊断另存为本次受保护回执。
 
    **这一阶段实际 PATCH 已安装的 Policy。** 助手先核对十二项的原写入凭证和
@@ -287,23 +309,33 @@ node deploy/ack/external-service-acceptance/bootstrap-resume.ts \
    ```bash
    node deploy/ack/external-service-acceptance/bootstrap-resume.ts \
      probe-and-plan-rbac "$protected_original_plan" "$fresh_snapshot" "$owner_id" "$repository_id" \
-     "$original_caller_receipt" "$protected_probe_journal" "$handoff_path" \
+     "$original_caller_receipt" "$protected_probe_journal" "$handoff_path" "$handoff_sha256" \
      > "$protected_stage_plan" 2> "$protected_probe_diagnostics"
    ```
 
    任一失败都停止授权。若已确认临时写入，助手会尝试按同 UID、即时 RV 和精确临时
    spec 原位撤回。进程中断留下临时状态时，先核对原进程的终态和同安装日志，确认
    无并发执行后再处理遗留的日志锁。补采十二项的实时快照，改用 `retract-probe`
-   并传入同一个日志及其他原参数。该阶段只撤回有完整原生临时响应且仍精确匹配的
+   并使用第三步同一命令的其余参数和新快照，将结果另存。该阶段只撤回有完整原生
+   临时响应且仍精确匹配的
    原 Policy。若写入前意图在日志中而原生响应缺失，或现场 UID、版本、generation
    或 spec 漂移，保留现场与日志，从原安装审计对账。撤回后重新采集快照再做就绪验证。
 
    保存成功计划的 `.denials`，在原单一写入窗口内按原 Role、ClusterRole、
    RoleBinding、ClusterRoleBinding 顺序补齐六项 RBAC。逐项 dry-run、`create`、
-   即时回读并保存 UID 和版本。该准入证明与真实专用 OIDC 的授权及 Secret 读取
+   即时回读并保存 UID 和版本。每项保留 `kubectl create -o json` 原生响应。
+   若授权只完成一部分，保留成功计划和原生响应，从同一计划核对已完成项再补缺项。
+   原生响应缺失或同名资源归属不明时，先沿原安装审计对账。该准入证明与真实专用
+   OIDC 的授权及 Secret 读取
    隔离是独立回执，后者、网络、材料与恢复仍按原安装流程签收。
 
-4. `finish` 阶段传同一探针日志和原 caller 回执，保存 18 项验收快照。回读专用主体的实际授权并对照原授权表。
+4. 六项 RBAC 完成后，回读专用主体的实际授权并对照原授权表。复制路径索引到新文件，
+   将 `writes[12..17]` 填入六项各自的原生 CREATE 响应路径，顺序仍以原清单为准。
+   用准备交接的同一条命令，将子命令改为 `prepare-finish-handoff`，产出新的
+   `handoff_path`、`handoff_receipt` 和 `handoff_sha256`，
+   保留十二项交接原件。随后采集 18 项快照，以第三步同一命令改用 `finish`，
+   传入同一探针日志、原 caller 回执、此次快照和新交接及摘要。通过后执行配额
+   和绑定步骤。
    使用原 `materials.ts quota-plan` 和版本前置条件执行原配额步骤。
    按原步骤只创建初始 `ACK_4438_INSTALLATION` 绑定并读回，恢复和清理
    仍沿 [安装者](#安装者) 的权限、网络和材料验证。原安装者将新回执关联到

@@ -3,7 +3,10 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
 	closeSync,
+	constants,
+	fstatSync,
 	fsyncSync,
+	linkSync,
 	lstatSync,
 	openSync,
 	readFileSync,
@@ -36,6 +39,35 @@ import {
 // Only the interrupted installation identified in the original #5122 receipt.
 const namespaceUid = "7c10ed82-51c9-4258-a346-0afd6e938246";
 const originalPackage = "50a9c273bb483146e955daad1104d6d944598de8d5ef2b98521d231ea91bec74";
+// Raw file SHA-256 roots from the original installation and the 12/18 write audit.
+const originalEvidenceRoot = "f80a4d944838c806278c5312bfb6a01fd785eed760e8dd136941ffbe2519c5b5";
+const installedAdmissionRoot = "122138b8ba9f4319865103d570ada1f87e1ecaddd9355aceea09317118b5cbef";
+const originalEvidenceDigests = [
+	"e56f468766691c285643a4a906aba525ba3718e53c8e5f31948957206d14d370",
+	"5b4c9f73f85c4dc3607dfca91853a76a5d853ebcae87845b784e9c9a3ef49a2f",
+	"c97a7e523f72f73f59e516ea41bdb24328d1eb3e22e74d987f7a90d0bac858be",
+	"70d9610a7334fb30d7d6adfaa3e4e21dfe04b2c7c2ec0bbd5d469f4dd6816c00",
+	"ac8424a9587f121f6d4d41d16f0cc1f9b87ad95d82559c92379f9974d435926e",
+	"795509029de74975bcd61cea27e5279569c7e61930404301e92a095427ec6f18",
+	"99cca8edd8eb65582e307c24e2f26e10530c6453dabb6cfcd0bd6417f51de024",
+	"1c995107096343ca8cb7fa82453923914b81093d6f8e2468eb6de51e766bc806",
+	"2692adb41e1d40e2467ad9de4f03319a5526de09e8f41d3d537b6be0f06441ec",
+];
+// Fixed admission receipts in bootstrap declaration order. RBAC starts at index 12.
+const installedAdmissionDigests = [
+	null,
+	"d30174a9f4f58a111241be48655c735c850d4e65611e188d3c81a83449dac2eb",
+	null,
+	"858e7e4f6986db22952dbc0d80950c5dcdb2e5f83803172a36bf7239ae00d372",
+	"db51d377f991c37b7a477bf9c4153897744fb9a549de49bd7c34d816bd275b90",
+	"767fa419d6a2c8b7edc641e06f142663ec80a6382f0be651d88d1010630d87a7",
+	"b885fb3ec08cdefeaba493bdfafc6384971f84a7dc26123b627d2c5c88569b07",
+	"9e46596e94f316543571d047abda6c527e9d6209ceb0039a0982184a01e54c33",
+	"5792823fac03f5ad121b4e66ffad25480939e5e59e4ab9c125a7f5c4077f7f52",
+	"c7f433f706817afd783e01651b130c03ba17517c8aff80d0279c47d4579da839",
+	"3fa012b1e5ca1ceefa20ba7a78b2626190e14fcf97f3091a8f493ea2c9315b98",
+	"a0143964380de627decc5eec79701af199f595c27ce53dd421ad367f337af1f1",
+];
 const originalWrites = [
 	{ index: 0, uid: "71324d7e-76f3-48bf-b6ec-0450fd9e0c81", rv: "74052233" },
 	{ index: 2, uid: "41f81b9f-ccc3-4832-8d1d-dc4f5bc49066", rv: "74052260" },
@@ -74,6 +106,8 @@ export type Snapshot = {
 	installationPresent: boolean;
 	unexpectedAccess: boolean;
 	created: ObjectRecord[];
+	originalReadbacks?: ObjectRecord[];
+	originalDryRuns?: ObjectRecord[];
 	live: (ObjectRecord | null)[];
 	writes: (ObjectRecord | null)[];
 	writeSources?: (string | null)[];
@@ -152,7 +186,8 @@ function verifyLive(
 			positiveInteger.test(receipt.metadata.resourceVersion ?? "") &&
 			positiveInteger.test(object.metadata.resourceVersion ?? "") &&
 			BigInt(object.metadata.resourceVersion!) >= BigInt(receipt.metadata.resourceVersion!) &&
-			receipt.spec !== undefined && same(receipt.spec, desired.spec) &&
+			same(definition(receipt), definition(desired)) &&
+			!receipt.metadata.deletionTimestamp &&
 			object.metadata.generation === generation &&
 			receipt.metadata.generation === generation;
 	if (!valid) throw controlledFailure({ phase: "api", object: desired.metadata.name, result: "object-drift", exit: "unknown" });
@@ -195,7 +230,7 @@ export function probeJournalSource(desired: ObjectRecord[], callerSha256: string
 }
 
 export function receiptSource(receipt: ObjectRecord) {
-	return digest({ identity: identity(receipt), metadata: receipt.metadata, spec: receipt.spec });
+	return digest({ definition: definition(receipt), metadata: receipt.metadata });
 }
 
 export function receiptSourceRoot(sources: (string | null)[]) {
@@ -548,7 +583,7 @@ export function verifyReceiverDenials(
 				try {
 					retract(io, declaration, temporary, trial);
 				} catch (error) {
-					const detail = error instanceof Error && "failure" in error ? (error as Error & { failure: SafeFailure }).failure : { phase: "patch", object: name, result: "retraction-failed", exit: "unknown" as const };
+					const detail: SafeFailure = error instanceof Error && "failure" in error ? (error as Error & { failure: SafeFailure }).failure : { phase: "patch", object: name, result: "retraction-failed", exit: "unknown" as const };
 					throw controlledFailure({ phase: detail.phase, object: detail.object, result: `retraction-${detail.result}`, exit: detail.exit });
 				}
 			}
@@ -577,6 +612,257 @@ export function verifyReceiverDenials(
 	return denials;
 }
 
+type ReceiptPaths = {
+	created: string[];
+	readbacks: string[];
+	dryRuns: string[];
+	writes: (string | null)[];
+};
+type NativeReceipts = Pick<Snapshot, "created" | "originalReadbacks" | "originalDryRuns" | "writes">;
+type Handoff = {
+	paths: ReceiptPaths;
+	fileDigests: (string | null)[];
+	callerSha256: string;
+	writeSources: (string | null)[];
+	writeSourceRoot: string;
+};
+
+function handoffFailure(result: string) {
+	return controlledFailure({ phase: "journal", object: "handoff", result, exit: "unknown" });
+}
+
+function privateDirectory(path: string) {
+	if (!isAbsolute(path)) throw handoffFailure("path-not-absolute");
+	const parent = lstatSync(dirname(path));
+	if (!(parent.isDirectory() && parent.uid === process.getuid?.() && (parent.mode & 0o077) === 0)) {
+		throw handoffFailure("directory-not-private");
+	}
+}
+
+function readPrivate(path: string, seen: Set<string>) {
+	let fd: number | undefined;
+	try {
+		privateDirectory(path);
+		fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+		const info = fstatSync(fd);
+		const inode = `${info.dev}:${info.ino}`;
+		if (!info.isFile() || info.uid !== process.getuid?.() || (info.mode & 0o077) !== 0 || info.nlink !== 1) {
+			throw handoffFailure("file-not-private");
+		}
+		if (seen.has(inode)) throw handoffFailure("shared-inode");
+		seen.add(inode);
+		return readFileSync(fd, "utf8");
+	} catch (error) {
+		if (error instanceof Error && "failure" in error) throw error;
+		throw handoffFailure("input-read-failed");
+	} finally {
+		if (fd !== undefined) closeSync(fd);
+	}
+}
+
+function fileDigest(text: string) {
+	return createHash("sha256").update(text).digest("hex");
+}
+
+function nativeReceipts(paths: ReceiptPaths, seen: Set<string>) {
+	if (!(Array.isArray(paths?.created) && paths.created.length === 3 &&
+		Array.isArray(paths.readbacks) && paths.readbacks.length === 3 &&
+		Array.isArray(paths.dryRuns) && paths.dryRuns.length === 3 &&
+		Array.isArray(paths.writes) && paths.writes.length === 18)) throw handoffFailure("invalid-source-layout");
+
+	const fileDigests: (string | null)[] = [];
+	const read = (path: string | null) => {
+		if (path === null) {
+			fileDigests.push(null);
+			return null;
+		}
+		const text = readPrivate(path, seen);
+		fileDigests.push(fileDigest(text));
+		const receipt = decode<ObjectRecord>(text, "Invalid native receipt");
+		if (!(receipt?.metadata && typeof receipt.metadata.name === "string")) {
+			throw handoffFailure("invalid-native-receipt");
+		}
+		return receipt;
+	};
+	const required = (group: string[]) => group.map((path) => {
+		const value = read(path);
+		if (value === null) throw handoffFailure("missing-original-receipt");
+		return value;
+	});
+	const receipts: NativeReceipts = {
+		created: required(paths.created),
+		originalReadbacks: required(paths.readbacks),
+		originalDryRuns: required(paths.dryRuns),
+		writes: paths.writes.map(read),
+	};
+	return { receipts, fileDigests };
+}
+
+type HandoffStage = "initial" | "finish";
+
+export function verifyHistoricalSources(fileDigests: (string | null)[], stage: HandoffStage) {
+	const originalFiles = fileDigests.slice(0, 9);
+	if (!same(originalFiles, originalEvidenceDigests) || digest(originalFiles) !== originalEvidenceRoot) {
+		throw handoffFailure("original-evidence-root-mismatch");
+	}
+
+	const admissionFiles = fileDigests.slice(9, 21);
+	if (!same(admissionFiles, installedAdmissionDigests) ||
+		digest(admissionFiles.filter((value) => value !== null)) !== installedAdmissionRoot) {
+		throw handoffFailure("installed-admission-root-mismatch");
+	}
+
+	const rbacFiles = fileDigests.slice(21);
+	const rbacComplete = stage === "finish"
+		? rbacFiles.every((value) => value !== null && /^[a-f0-9]{64}$/u.test(value))
+		: rbacFiles.every((value) => value === null);
+	if (rbacFiles.length !== 6 || !rbacComplete) {
+		throw handoffFailure("rbac-source-layout-mismatch");
+	}
+}
+
+export function prepareBootstrapHandoff(
+	sourcePath: string,
+	handoffPath: string,
+	callerPath: string,
+	original: ObjectRecord[],
+	desired: ObjectRecord[],
+	verifyFixedSources = true,
+	stage: HandoffStage = "initial",
+) {
+	const seen = new Set<string>();
+	const paths = decode<ReceiptPaths>(readPrivate(sourcePath, seen), "Invalid source paths");
+	const callerSha256 = readCaller(callerPath, seen);
+	const { receipts, fileDigests } = nativeReceipts(paths, seen);
+	if (verifyFixedSources) verifyHistoricalSources(fileDigests, stage);
+	const firstWrites = verifyOriginalReceipts(original, receipts);
+	for (const [index, receipt] of receipts.writes.entries()) {
+		if (!receipt) continue;
+		const item = desired[index];
+		if (index === 0 || index === 2) throw handoffFailure("unexpected-retained-write");
+		const generation = item.kind === policy ? index === deploymentPolicyIndex ? 2 : 1 : item.kind === binding ? 1 : undefined;
+		verifyLive(receipt, item, receipt, generation);
+		if (index === deploymentPolicyIndex) {
+			verifyTransition(revision(receipt), revision(firstWrites[deploymentReceiptIndex]), item);
+		}
+	}
+	const writeSources = receipts.writes.map((receipt) => receipt ? receiptSource(receipt) : null);
+	const handoff: Handoff = {
+		paths, fileDigests, callerSha256, writeSources,
+		writeSourceRoot: receiptSourceRoot(writeSources),
+	};
+	const text = JSON.stringify(handoff) + "\n";
+	try {
+		privateDirectory(handoffPath);
+		writeFileSync(handoffPath, text, { flag: "wx", mode: 0o600 });
+	} catch (error) {
+		if (error instanceof Error && "failure" in error) throw error;
+		throw handoffFailure("handoff-create-failed");
+	}
+	return { sha256: fileDigest(text), writeSourceRoot: handoff.writeSourceRoot };
+}
+
+export function writeExclusiveOutput(path: string, text: string) {
+	privateDirectory(path);
+	const temporary = `${path}.tmp-${process.pid}`;
+	let fd: number | undefined;
+	try {
+		fd = openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+		writeFileSync(fd, text);
+		fsyncSync(fd);
+		closeSync(fd);
+		fd = undefined;
+		linkSync(temporary, path);
+	} catch (error) {
+		if (error instanceof Error && "failure" in error) throw error;
+		throw handoffFailure("output-create-failed");
+	} finally {
+		if (fd !== undefined) closeSync(fd);
+		try { unlinkSync(temporary); } catch { /* preserve the primary failure */ }
+	}
+}
+
+function readCaller(path: string, seen: Set<string>) {
+	const fingerprint = readPrivate(path, seen).trim();
+	if (!/^[a-f0-9]{64}$/u.test(fingerprint)) throw handoffFailure("invalid-caller-fingerprint");
+	return fingerprint;
+}
+
+export function readBootstrapHandoff(
+	handoffPath: string,
+	expectedHandoffSha256: string,
+	snapshotPath: string,
+	callerPath: string,
+	stage?: HandoffStage,
+) {
+	const seen = new Set<string>();
+	const handoffText = readPrivate(handoffPath, seen);
+	if (fileDigest(handoffText) !== expectedHandoffSha256) throw handoffFailure("handoff-digest-mismatch");
+	const handoff = decode<Handoff>(handoffText, "Invalid protected handoff");
+	const snapshot = decode<Snapshot>(readPrivate(snapshotPath, seen), "Invalid installation snapshot");
+	const callerSha256 = readCaller(callerPath, seen);
+	const { receipts, fileDigests } = nativeReceipts(handoff.paths, seen);
+	if (stage) verifyHistoricalSources(fileDigests, stage);
+	if (!same(fileDigests, handoff.fileDigests)) throw handoffFailure("native-file-digest-mismatch");
+	if (callerSha256 !== handoff.callerSha256) throw handoffFailure("caller-receipt-mismatch");
+	if (!same(snapshot.created, receipts.created) || !same(snapshot.writes, receipts.writes)) {
+		throw handoffFailure("snapshot-source-mismatch");
+	}
+	const writeSources = receipts.writes.map((receipt) => receipt ? receiptSource(receipt) : null);
+	if (!same(writeSources, handoff.writeSources) || receiptSourceRoot(writeSources) !== handoff.writeSourceRoot) {
+		throw handoffFailure("write-source-root-mismatch");
+	}
+	return {
+		callerSha256,
+		snapshot: {
+			...snapshot,
+			...receipts,
+			writeSources,
+			writeSourceRoot: handoff.writeSourceRoot,
+		},
+	};
+}
+
+function verifyOriginalReceipts(
+	original: ObjectRecord[],
+	{ created, originalReadbacks, originalDryRuns }: Pick<Snapshot, "created" | "originalReadbacks" | "originalDryRuns">,
+) {
+	return originalWrites.map(({ index, uid, rv }, position) => {
+		const declared = original[index];
+		const receipt = created[position];
+		const fail = (result: string) => controlledFailure({
+			phase: "api", object: declared.metadata.name, result, exit: "unknown",
+		});
+		if (!(receipt && same(identity(receipt), identity(declared)) &&
+			receipt.metadata.uid === uid &&
+			receipt.metadata.resourceVersion === rv &&
+			receipt.metadata.generation === 1 &&
+			!receipt.metadata.deletionTimestamp)) throw fail("original-receipt-mismatch");
+
+		if (receipt.spec !== undefined) {
+			if (!same(definition(receipt), definition(declared))) throw fail("original-receipt-mismatch");
+			return receipt;
+		}
+
+		const readback = originalReadbacks?.[position];
+		const dryRun = originalDryRuns?.[position];
+		if (!(readback && dryRun &&
+			same(definition(readback), definition(declared)) &&
+			same(definition(dryRun), definition(declared)) &&
+			!readback.metadata.deletionTimestamp &&
+			!dryRun.metadata.deletionTimestamp &&
+			readback.metadata.uid === uid &&
+			readback.metadata.generation === 1 &&
+			dryRun.metadata.generation === 1 &&
+			dryRun.metadata.resourceVersion === undefined &&
+			positiveInteger.test(readback.metadata.resourceVersion ?? "") &&
+			BigInt(readback.metadata.resourceVersion!) > BigInt(rv))) {
+			throw fail("original-history-mismatch");
+		}
+		return readback;
+	});
+}
+
 export function planBootstrapResume(
 	stage: Stage,
 	original: ObjectRecord[],
@@ -592,15 +878,7 @@ export function planBootstrapResume(
 			created.length === 3)) throw controlledFailure({ phase: "api", object: "bootstrap-snapshot", result: "shape-invalid", exit: "unknown" });
 	verifyNamespace(snapshot.namespace, namespaceUid);
 	if (!(snapshot.installationPresent === false && snapshot.unexpectedAccess === false)) throw controlledFailure({ phase: "rbac", object: "installer", result: "unexpected-authorization", exit: "unknown" });
-	for (const [position, { index, uid, rv }] of originalWrites.entries()) {
-		const receipt = created[position];
-		if (!(same(identity(receipt), identity(original[index])) &&
-			receipt.spec !== undefined &&
-			same(receipt.spec, original[index].spec) &&
-				receipt.metadata.uid === uid &&
-				receipt.metadata.resourceVersion === rv &&
-				receipt.metadata.generation === 1)) throw controlledFailure({ phase: "api", object: original[index].metadata.name, result: "original-receipt-mismatch", exit: "unknown" });
-	}
+	const originalReceipts = verifyOriginalReceipts(original, snapshot);
 
 	const probeStage = stage === "probe-and-plan-rbac";
 	const recovering = stage === "retract-probe";
@@ -646,14 +924,19 @@ export function planBootstrapResume(
 			continue;
 		}
 
-		const receipt = retained ? created[priorIndex] : writes[index];
+		const receipt = retained ? originalReceipts[priorIndex] : writes[index];
 		if (!(receipt && same(identity(receipt), identity(item)))) throw controlledFailure({ phase: "api", object: item.metadata.name, result: "missing-write-receipt", exit: "unknown" });
 		if ((probeStage || recovering || stage === "finish") && !retained) {
 			const source = snapshot.writeSources?.[index];
 			if (!(source && source === receiptSource(receipt))) throw controlledFailure({ phase: "api", object: item.metadata.name, result: "untrusted-receipt-source", exit: "unknown" });
 			if (!snapshot.writeSourceRoot || receiptSourceRoot(snapshot.writeSources ?? []) !== snapshot.writeSourceRoot) throw controlledFailure({ phase: "api", object: item.metadata.name, result: "receipt-source-root-drift", exit: "unknown" });
 		}
-		if (index === deploymentPolicyIndex && receipt.metadata.uid !== created[deploymentReceiptIndex].metadata.uid) throw controlledFailure({ phase: "api", object: item.metadata.name, result: "deployment-uid-mismatch", exit: "unknown" });
+		if (index === deploymentPolicyIndex && !retained) {
+			const prior = revision(originalReceipts[deploymentReceiptIndex]);
+			const repaired = revision(receipt);
+			if (repaired.uid !== prior.uid) throw controlledFailure({ phase: "api", object: item.metadata.name, result: "deployment-uid-mismatch", exit: "unknown" });
+			verifyTransition(repaired, prior, item);
+		}
 		const generation =
 			item.kind === policy
 				? index === deploymentPolicyIndex && !retained
@@ -676,6 +959,7 @@ export function planBootstrapResume(
 					try { admission.save(); } catch { throw controlledFailure({ phase: "journal", object: item.metadata.name, result: "closed-receipt-save-failed-retry", exit: "unknown" }); }
 				}
 			}
+			if (!same(definition(receipt), definition(item))) throw controlledFailure({ phase: "api", object: item.metadata.name, result: "write-definition-mismatch", exit: "unknown" });
 			const history = policyHistory(item, receipt, admission.journal, caller, recovering);
 			checkPolicy(existing, history.declaration);
 			verifyRevision(revision(existing), history.expected, item.metadata.name);
@@ -820,24 +1104,17 @@ function protectedJournal(path: string, source: string, allowNew: boolean) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-	const [
-		stage,
-		originalPath,
-		snapshotPath,
-		ownerId,
-		repositoryId,
-		originalCallerPath,
-		journalPath,
-		handoffPath,
-	] = process.argv.slice(2);
+	const [stage, originalPath, inputPath, ownerId, repositoryId, originalCallerPath, journalOrOutputPath, handoffPath, handoffSha256] = process.argv.slice(2);
 	let release: (() => void) | undefined;
 	try {
 		if (!(
+			stage === "prepare-handoff" ||
+			stage === "prepare-finish-handoff" ||
 			stage === "repair" ||
-				stage === "bindings" ||
-				stage === "probe-and-plan-rbac" ||
-				stage === "retract-probe" ||
-				stage === "finish"
+			stage === "bindings" ||
+			stage === "probe-and-plan-rbac" ||
+			stage === "retract-probe" ||
+			stage === "finish"
 		)) throw controlledFailure({ phase: "api", object: "bootstrap", result: "invalid-stage", exit: "unknown" });
 		let bytes: Buffer;
 		try { bytes = readFileSync(originalPath); } catch { throw controlledFailure({ phase: "api", object: "bootstrap", result: "package-read-failed", exit: "unknown" }); }
@@ -847,38 +1124,24 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 			"Original installation package is invalid",
 		);
 		if (!(original.apiVersion === "v1" && original.kind === "List")) throw controlledFailure({ phase: "api", object: "bootstrap", result: "invalid-original-package", exit: "unknown" });
-		let snapshotText: string;
-		try { snapshotText = readFileSync(snapshotPath, "utf8"); } catch { throw controlledFailure({ phase: "api", object: "snapshot", result: "snapshot-read-failed", exit: "unknown" }); }
-		const snapshot = decode<Snapshot>(
-			snapshotText,
-			"Installation snapshot is invalid",
-		);
-		if (!handoffPath) throw controlledFailure({ phase: "journal", object: "handoff", result: "missing-path", exit: "unknown" });
-		if (!isAbsolute(handoffPath)) throw controlledFailure({ phase: "journal", object: "handoff", result: "path-not-absolute", exit: "unknown" });
-		let handoffStat;
-		let snapshotStat;
-		try { handoffStat = lstatSync(handoffPath); snapshotStat = lstatSync(snapshotPath); } catch { throw controlledFailure({ phase: "journal", object: "handoff", result: "path-stat-failed", exit: "unknown" }); }
-		if (!(handoffStat.dev !== snapshotStat.dev || handoffStat.ino !== snapshotStat.ino)) throw controlledFailure({ phase: "journal", object: "handoff", result: "same-as-snapshot", exit: "unknown" });
-		if (!(handoffStat.isFile() && handoffStat.uid === process.getuid?.() && (handoffStat.mode & 0o077) === 0)) throw controlledFailure({ phase: "journal", object: "handoff", result: "file-not-private", exit: "unknown" });
-		let handoffText: string;
-		try { handoffText = readFileSync(handoffPath, "utf8"); } catch { throw controlledFailure({ phase: "journal", object: "handoff", result: "handoff-read-failed", exit: "unknown" }); }
-		const handoff = decode<{ writeSources: (string | null)[]; writeSourceRoot: string }>(
-			handoffText,
-			"Protected native receipt handoff is invalid",
-		);
-		if (!(handoff.writeSources.length === 18 && handoff.writeSourceRoot)) throw controlledFailure({ phase: "journal", object: "handoff", result: "incomplete", exit: "unknown" });
-		if (receiptSourceRoot(handoff.writeSources) !== handoff.writeSourceRoot) throw controlledFailure({ phase: "journal", object: "handoff", result: "digest-mismatch", exit: "unknown" });
-		snapshot.writeSources = handoff.writeSources;
-		snapshot.writeSourceRoot = handoff.writeSourceRoot;
 		const writer = writerIdentity(ownerId, repositoryId);
 		const desired = bootstrapObjects(namespaceUid, writer);
+		if (stage === "prepare-handoff" || stage === "prepare-finish-handoff") {
+			const handoffStage = stage === "prepare-finish-handoff" ? "finish" : "initial";
+			const prepared = prepareBootstrapHandoff(inputPath, journalOrOutputPath, originalCallerPath, original.items, desired, true, handoffStage);
+			const output = handoffPath ? `${JSON.stringify(prepared)}\n` : undefined;
+			if (output) writeExclusiveOutput(handoffPath, output);
+			else console.log(JSON.stringify(prepared));
+			process.exit(0);
+		}
+		const usesJournal = stage === "probe-and-plan-rbac" || stage === "retract-probe" || stage === "finish";
+		const handoffStage = stage === "finish" ? "finish" : "initial";
+		const { snapshot, callerSha256 } = readBootstrapHandoff(handoffPath, handoffSha256, inputPath, originalCallerPath, handoffStage);
+		const journalPath = journalOrOutputPath;
 		let admission: InstallationAdmission | undefined;
-		if (stage === "probe-and-plan-rbac" || stage === "retract-probe" || stage === "finish") {
+		if (usesJournal) {
 			const kubeconfig = process.env.ACK_4438_INSTALLER_KUBECONFIG;
 			if (!(kubeconfig && originalCallerPath && journalPath)) throw controlledFailure({ phase: "journal", object: "installer", result: "missing-context", exit: "unknown" });
-			let callerSha256: string;
-			try { callerSha256 = readFileSync(originalCallerPath, "utf8").trim(); } catch { throw controlledFailure({ phase: "journal", object: "installer", result: "caller-receipt-read-failed", exit: "unknown" }); }
-			if (!/^[a-f0-9]{64}$/u.test(callerSha256)) throw controlledFailure({ phase: "api", object: "installer", result: "invalid-fingerprint", exit: "unknown" });
 			const file = protectedJournal(
 				journalPath,
 				probeJournalSource(desired, callerSha256),
