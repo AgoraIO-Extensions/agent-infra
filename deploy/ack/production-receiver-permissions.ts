@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { request } from "node:https";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import {
 	inClusterKubernetesServer,
 	kubernetesOidcToken,
@@ -49,6 +50,7 @@ type ApiReply = { code: number; object?: {
 	kind?: string;
 	code?: number;
 	status?: unknown;
+	spec?: { resourceAttributes?: Record<string, unknown>; nonResourceAttributes?: unknown };
 	reason?: string;
 	message?: string;
 	details?: { group?: string; kind?: string; name?: string };
@@ -186,6 +188,13 @@ async function probeWrite(client: Client, actor: string, { verb, kind, name }: W
 	return { outcome: denied ? "authorization-denied" : "unverified", httpStatus: code } as const;
 }
 
+function matchesReviewSelector(actual: unknown, expectedRequirements: readonly unknown[] = []): boolean {
+	if (actual == null) return expectedRequirements.length === 0;
+	if (typeof actual !== "object" || Array.isArray(actual)) return false;
+	const { rawSelector = "", requirements = [] } = actual as { rawSelector?: unknown; requirements?: unknown };
+	return rawSelector === "" && isDeepStrictEqual(requirements, expectedRequirements);
+}
+
 async function reviewSecret(client: Client, { verb, name }: Access) {
 	// A real exact-name list/watch sets both the resource name used by RBAC and
 	// the field restriction seen by selector-aware authorizers.
@@ -207,8 +216,18 @@ async function reviewSecret(client: Client, { verb, name }: Access) {
 		kind: "SelfSubjectAccessReview",
 		spec: { resourceAttributes: attributes },
 	});
+	// The API Server may clear selectors before evaluation. Only the echoed request can
+	// bind its decision to the exact target and selector in this receipt.
+	const reviewed = object?.spec?.resourceAttributes;
+	const matchesTarget = reviewed &&
+		reviewed.namespace === attributes.namespace && reviewed.resource === attributes.resource &&
+		reviewed.verb === attributes.verb && reviewed.version === attributes.version &&
+		(reviewed.group ?? "") === attributes.group && (reviewed.subresource ?? "") === "" &&
+		(reviewed.name ?? "") === (attributes.name ?? "") &&
+		matchesReviewSelector(reviewed.fieldSelector, attributes.fieldSelector?.requirements) &&
+		matchesReviewSelector(reviewed.labelSelector) && object.spec?.nonResourceAttributes == null;
 	const status = object?.status as { evaluationError?: unknown; allowed?: unknown; denied?: unknown } | undefined;
-	if (code !== 201 || object?.apiVersion !== authorizationApi || object.kind !== "SelfSubjectAccessReview" ||
+	if (code !== 201 || object?.apiVersion !== authorizationApi || object.kind !== "SelfSubjectAccessReview" || !matchesTarget ||
 		typeof status?.allowed !== "boolean" || (status.evaluationError !== undefined && status.evaluationError !== "") ||
 		(status.denied !== undefined && typeof status.denied !== "boolean") || (status.allowed && status.denied))
 		return { outcome: "unverified", httpStatus: code } as const;

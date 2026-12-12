@@ -129,7 +129,7 @@ function runFixture(t, reply = defaultReply) {
 	};
 }
 
-function defaultReply({ path, method, user }) {
+function defaultReply({ path, method, user, body }) {
 	if (path === whoami)
 		return [
 			201,
@@ -153,15 +153,18 @@ function defaultReply({ path, method, user }) {
 				status: { phase: "Active" },
 			},
 		];
-	if (path === accessReview)
+	if (path === accessReview) {
+		const { group: _core, ...attributes } = body.spec.resourceAttributes;
 		return [
 			201,
 			{
 				kind: "SelfSubjectAccessReview",
 				apiVersion: "authorization.k8s.io/v1",
+				spec: { resourceAttributes: attributes },
 				status: { allowed: false },
 			},
 		];
+	}
 	const match =
 		/^\/api(?:s\/([^/]+))?\/v1\/namespaces\/agent-infra-ext4425\/([^/]+)(?:\/([^/]+))?$/.exec(
 			path,
@@ -474,6 +477,7 @@ test("successful writes and Secret reviews, admission, quota, not found, and mal
 					{
 						kind: "SelfSubjectAccessReview",
 						apiVersion: "authorization.k8s.io/v1",
+						spec: call.body.spec,
 						status: { allowed: true },
 					},
 				];
@@ -483,6 +487,7 @@ test("successful writes and Secret reviews, admission, quota, not found, and mal
 					{
 						kind: "SelfSubjectAccessReview",
 						apiVersion: "authorization.k8s.io/v1",
+						spec: call.body.spec,
 						status: { allowed: false, evaluationError: serverOnly },
 					},
 				];
@@ -589,4 +594,98 @@ test("namespace drift after probes retains rows while failing their binding", as
 		),
 	);
 	assert.doesNotMatch(output, /fixture-server-only-value/);
+});
+
+test("Secret review denial is bound to the original resource and selector", async (t) => {
+	const changes = {
+		"missing spec": (reply) => {
+			delete reply.spec;
+		},
+		"missing target": (reply) => {
+			delete reply.spec.resourceAttributes;
+		},
+		"wrong namespace": (_, target) => {
+			target.namespace = serverOnly;
+		},
+		"wrong resource": (_, target) => {
+			target.resource = "configmaps";
+		},
+		"wrong verb": (_, target) => {
+			target.verb = "list";
+		},
+		"wrong group": (_, target) => {
+			target.group = "*";
+		},
+		"wrong version": (_, target) => {
+			target.version = "*";
+		},
+		"wrong subresource": (_, target) => {
+			target.subresource = "status";
+		},
+		"wrong name": (_, target) => {
+			target.name = "aa4438-mock-b-auth";
+		},
+		"missing selector": (_, target) => {
+			delete target.fieldSelector;
+		},
+		"wrong selector value": (_, target) => {
+			target.fieldSelector.requirements[0].values = [serverOnly];
+		},
+		"extra label selector": (_, target) => {
+			target.labelSelector = { rawSelector: "app=other" };
+		},
+	};
+	for (const [label, change] of Object.entries(changes)) {
+		await t.test(label, async (sub) => {
+			const fixture = runFixture(sub, (call) => {
+				const response = defaultReply(call);
+				const requested = call.body?.spec?.resourceAttributes;
+				if (
+					call.user === actor &&
+					requested?.verb === "watch" &&
+					requested.name === "aa4438-mock-a-auth"
+				) {
+					change(response[1], response[1].spec.resourceAttributes);
+				}
+				return response;
+			});
+			const { code, receipt, output } = await fixture.run();
+			assert.equal(code, 1);
+			assert.deepEqual(receipt.steps[0].errorCodes, [
+				"DEPLOY_RECEIVER_AUTHORIZATION_UNVERIFIED",
+			]);
+			const direct = receipt.receiverPermissions.identities[0].operations;
+			assert.deepEqual(
+				direct.filter(({ outcome }) => outcome !== "authorization-denied"),
+				[
+					{
+						kind: "Secret",
+						verb: "watch",
+						name: "aa4438-mock-a-auth",
+						outcome: "unverified",
+						httpStatus: 201,
+					},
+				],
+			);
+			assert.ok(fixture.calls.every(({ path }) => !path.includes("/secrets")));
+			assert.doesNotMatch(output, /fixture-server-only-value/);
+		});
+	}
+});
+
+test("Secret review echoes may include equivalent empty API fields", async (t) => {
+	const fixture = runFixture(t, (call) => {
+		const response = defaultReply(call);
+		if (call.path === accessReview) {
+			const target = response[1].spec.resourceAttributes;
+			target.group = "";
+			target.name ??= "";
+			target.subresource = "";
+			target.fieldSelector ??= { requirements: [] };
+			target.fieldSelector.rawSelector = "";
+			target.labelSelector = {};
+		}
+		return response;
+	});
+	assert.equal((await fixture.run()).code, 0);
 });
