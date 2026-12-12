@@ -39,6 +39,7 @@ import {
 	workflowPath,
 } from "./objects.ts";
 import { type PullMaterialReceipt, verifyPullMaterialReceipt } from "./pull-material.ts";
+import { collectPullReviews } from "./pull-isolation.ts";
 import { receiverRuntime, RuntimeVerificationError } from "./runtime.ts";
 import { hostFor, sides } from "./receiver.ts";
 import {
@@ -472,6 +473,10 @@ function kubernetes(
 			"json",
 		]);
 	return {
+		async pullIsolation() {
+			return await collectPullReviews(writer, async (declaration) =>
+				call(["create", "-f", "-", "-o", "json"], declaration));
+		},
 		readBoundary,
 		get,
 		verifyDryRun() {
@@ -695,6 +700,8 @@ async function main() {
 		request.run,
 	);
 	const installationDigest = kube.readBoundary().installationDigest;
+	const pullIsolation = request.operation === "status" ? await kube.pullIsolation() : undefined;
+	if (request.operation === "status") ensure(pullIsolation, "ACK_4438_PULL_ISOLATION_UNVERIFIED");
 	const preflight =
 		request.operation === "status" && !activationComplete(binding)
 			? kube.verifyDryRun()
@@ -716,7 +723,7 @@ async function main() {
 		(record) => {
 			writeFileSync(
 				`${receiptPath}.tmp`,
-				JSON.stringify({ ...record, ...(preflight && { preflight }) }, null, 2),
+				JSON.stringify({ ...record, ...(preflight && { preflight }), ...(pullIsolation && { pullIsolation }) }, null, 2),
 				{ mode: 0o600 },
 			);
 			renameSync(`${receiptPath}.tmp`, receiptPath);

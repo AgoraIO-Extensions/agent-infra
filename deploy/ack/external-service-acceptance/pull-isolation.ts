@@ -31,7 +31,7 @@ type Review = {
 	spec?: { resourceAttributes?: Record<string, unknown>; nonResourceAttributes?: unknown };
 	status?: { allowed?: unknown; denied?: unknown; evaluationError?: unknown };
 };
-type Matrix = {
+export type PullReviewMatrix = {
 	identity?: { apiVersion?: string; kind?: string; status?: { userInfo?: { username?: string } } };
 	reviews?: Review[];
 };
@@ -39,7 +39,7 @@ type Isolation = {
 	namespaceUid?: string;
 	guardSha256?: string;
 	authorizationSha256?: string;
-	actors?: Record<string, Matrix>;
+	actors?: Record<string, PullReviewMatrix>;
 };
 
 function matchingAccess(review: Review, expected: ReturnType<typeof pullReviewDeclarations>[number]) {
@@ -67,17 +67,35 @@ export function verifyPullIsolation(
 	authorizationSha256: string,
 	actors: Record<string, string>,
 ) {
-	const required = pullReviewDeclarations();
 	if (proof?.namespaceUid !== installedNamespaceUid || proof.guardSha256 !== guardSha256 ||
 		proof.authorizationSha256 !== authorizationSha256 || !proof.actors ||
 		digest(Object.keys(proof.actors).sort()) !== digest(Object.keys(actors).sort()) ||
-		!Object.entries(actors).every(([role, expected]) => {
-			const record = proof.actors?.[role];
-			const identity = record?.identity;
-			return identity?.apiVersion === identityApi && identity.kind === "SelfSubjectReview" &&
-				identity.status?.userInfo?.username === expected &&
-				record?.reviews?.length === required.length &&
-				required.every((request, index) => matchingAccess(record.reviews![index], request));
-		})) throw new Error("ACK_4438_PULL_ISOLATION_UNVERIFIED");
+		!Object.entries(actors).every(([role, expected]) => verifiedPullReviews(proof.actors?.[role], expected)))
+		throw new Error("ACK_4438_PULL_ISOLATION_UNVERIFIED");
 	return digest({ namespaceUid: installedNamespaceUid, guardSha256, authorizationSha256, actors });
+}
+
+export function verifiedPullReviews(record: PullReviewMatrix | undefined, username: string) {
+	const required = pullReviewDeclarations();
+	const identity = record?.identity;
+	return identity?.apiVersion === identityApi && identity.kind === "SelfSubjectReview" &&
+		identity.status?.userInfo?.username === username && record?.reviews?.length === required.length &&
+		required.every((request, index) => matchingAccess(record.reviews![index], request));
+}
+
+// Exclude authorizer reasons and groups from the transferable result.
+export async function collectPullReviews(
+	username: string,
+	review: (declaration: ReturnType<typeof pullReviewDeclarations>[number]) => Promise<unknown>,
+): Promise<PullReviewMatrix | undefined> {
+	const declarations = pullReviewDeclarations();
+	const reviewed: Review[] = [];
+	for (const declaration of declarations) {
+		const response = await review(declaration);
+		if (!response || typeof response !== "object") return undefined;
+		reviewed.push(response as Review);
+	}
+	const identity = { apiVersion: identityApi, kind: "SelfSubjectReview", status: { userInfo: { username } } };
+	if (!verifiedPullReviews({ identity, reviews: reviewed }, username)) return undefined;
+	return { identity, reviews: declarations.map((declaration) => ({ ...declaration, status: { allowed: false } })) };
 }

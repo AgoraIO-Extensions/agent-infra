@@ -23,6 +23,7 @@ import {
 	runtimePullSecret,
 	tlsName,
 } from "./external-service-acceptance/objects.ts";
+import { collectPullReviews, type PullReviewMatrix } from "./external-service-acceptance/pull-isolation.ts";
 
 export const receiverPermissionCommand = "receiver-permission-check";
 const workflowRef = repository + "/.github/workflows/deploy-production.yml@refs/heads/main";
@@ -39,7 +40,7 @@ type Operation = (Write | Access) & {
 	outcome: "not-run" | "authorization-denied" | "unexpected-allow" | "unverified";
 	httpStatus?: number;
 };
-type Identity = { mode: Mode; verified: boolean; operations: Operation[] };
+type Identity = { mode: Mode; verified: boolean; operations: Operation[]; pullIsolation?: PullReviewMatrix };
 export type ReceiverPermissionReceipt = {
 	namespace: typeof namespace;
 	namespaceUid?: string;
@@ -297,6 +298,16 @@ export async function checkReceiverPermissions(receipt: ReceiverPermissionReceip
 				break;
 			}
 		}
+		if (identity.operations.every(({ outcome }) => outcome === "authorization-denied")) {
+			try {
+				identity.pullIsolation = await collectPullReviews(actors[index]!, async (declaration) => {
+					const response = await client("POST", `/apis/${authorizationApi}/selfsubjectaccessreviews`, declaration);
+					return response.code === 201 ? response.object ?? {} : {};
+				});
+			} catch {
+				// The regular permission rows still record the observed results.
+			}
+		}
 	}
 
 	// Preserve the actual observations on drift, while withholding a successful receipt.
@@ -308,4 +319,5 @@ export async function checkReceiverPermissions(receipt: ReceiverPermissionReceip
 	const operations = receipt.identities.flatMap(identity => identity.operations);
 	if (operations.some(row => row.outcome === "unexpected-allow")) return "DEPLOY_RECEIVER_UNEXPECTED_ACCESS";
 	if (operations.some(row => row.outcome !== "authorization-denied")) return "DEPLOY_RECEIVER_AUTHORIZATION_UNVERIFIED";
+	if (receipt.identities.some(({ pullIsolation }) => !pullIsolation)) return "DEPLOY_RECEIVER_AUTHORIZATION_UNVERIFIED";
 }

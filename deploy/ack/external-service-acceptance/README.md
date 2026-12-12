@@ -451,6 +451,11 @@ receiver 仓库的实际 pull 授权与正式同步回执同时核对。供应�
    material_tool=deploy/ack/external-service-acceptance/materials.ts
    fixed_inputs=("$original_caller_receipt" "$protected_eci_nodes" "$owner_id" "$repository_id")
    node "$material_tool" plan-pull-guard "${fixed_inputs[@]}" "$protected_guard_plan"
+   ```
+
+   原安装者回读同名状态，按评审过的声明逐个创建并留存对应原生响应。核对生效后运行以下命令。
+
+   ```bash
    node "$material_tool" pull-isolation-inputs "${fixed_inputs[@]}" "$protected_isolation_inputs"
    ```
 
@@ -458,8 +463,11 @@ receiver 仓库的实际 pull 授权与正式同步回执同时核对。供应�
    实际 `SelfSubjectReview` 和每个 `SelfSubjectAccessReview` 的 API 响应。
    采集 `restore`、直接 `production`、`productionDelegate` 及
    `ordinary`（该 namespace 的 default ServiceAccount）四个实际身份。旧
-   production 授权与现用直接 OIDC 使用同一主体。沿上文的正式生产 Plan 复核
-   旧权限已收窄，保留受托身份及固定四材料矩阵结果。对实际可接触该命名空间的其他
+   production 授权与现用直接 OIDC 使用同一主体。正式生产 Plan 在两种身份的
+   `receiverPermissions.identities[].pullIsolation` 附上经过回显核对的授权结果。
+   用初始 18 项绑定先执行专用恢复工作流的 `status`，取其 `pullIsolation`。
+   保留这三份身份回执对应的具名运行、attempt 和源码。普通身份沿原安装通道核对 API 回显。
+   对实际可接触该命名空间的其他
    相关无权路径，同样先检查直接读、改写、准入和间接消费。任一意外允许或来源
    不明时停止。将身份响应和审查响应分别放入私有 JSON 的
    `.actors.<role>.identity` 与 `.actors.<role>.reviews`，带入同一窗口的
