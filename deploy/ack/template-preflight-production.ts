@@ -15,6 +15,7 @@ import {
 	runtimeRequestSigningPayloadV4,
 } from "../../packages/contracts/src/runtime/index.ts";
 import type { createPreflightAttemptStore, MeasurementTuple } from "./preflight-attempts.ts";
+import { loadAppSourceModule } from "./app-executor.ts";
 import { noteProtectedAdoption, protectedEvidenceFiles, readProductionPreflightProtection } from "./production-template-measurement.ts";
 import { privateBytes } from "./private-input.ts";
 
@@ -220,13 +221,14 @@ export async function runProtectedDeployedTemplate(input: { job: Record<string, 
 		requestedJob.worktree === appDirectory && requestedJob.kubeconfig === process.env.KUBECONFIG &&
 		requestedJob.relayKeyFile === process.env.AGENT_INFRA_RELAY_KEY_FILE,
 		"PREFLIGHT_PROTECTED_APP_DRIFT");
+	// Spec §10.3 「源码传输」: only these App source modules render and validate; none falls back to this tool's copy.
 	const [app, validation] = await Promise.all([
-		import(pathToFileURL(join(appDirectory, "deploy/ack/template-model-preflight.mjs")).href),
-		import(pathToFileURL(join(appDirectory, "deploy/ack/template-validation.mjs")).href),
+		loadAppSourceModule(appDirectory, "deploy/ack/template-model-preflight.mjs",
+			["validateTemplatePreflightJob", "prepareDeployedTemplatePreflightJob", "renderTemplatePreflightPod"],
+			"PREFLIGHT_PROTECTED_APP_UNSUPPORTED"),
+		loadAppSourceModule(appDirectory, "deploy/ack/template-validation.mjs", ["templatePreflightValidationReceipt"],
+			"PREFLIGHT_PROTECTED_APP_UNSUPPORTED"),
 	]);
-	assert([app.validateTemplatePreflightJob, app.prepareDeployedTemplatePreflightJob,
-		app.renderTemplatePreflightPod, validation.templatePreflightValidationReceipt].every(fn => typeof fn === "function"),
-		"PREFLIGHT_PROTECTED_APP_UNSUPPORTED");
 	// The agent-bound verifier shipped with the scope change. Read the selected App's tracked source,
 	// so an ignored build artifact cannot select a different contract for the immutable App.
 	const boundaryAdmission = "packages/agent-runtime/src/codex-container-boundary.ts";

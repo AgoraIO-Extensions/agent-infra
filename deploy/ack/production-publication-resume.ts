@@ -99,11 +99,13 @@ export function originalPublicationRun(reference: Reference, reader: Reader) {
 		["reuse", "import", "measured"].includes(apply.preflight) &&
 		candidate.target === "production" && candidate.status === "queued" && candidate.sourceSha === plan.sourceSha &&
 		candidate.writerRun === run && candidate.writerAttempt === attempt, "original plan, candidate and apply do not describe the same completed Helm upgrade");
-	// The planner ran from the executor that the original receipts name; older receipts ran the dispatch commit.
+	// The planner ran from the executor that the original receipts name; older receipts ran the dispatch commit,
+	// and receipts after ADR-0069 name the dispatch commit as the executor.
 	const ran = plan.executor;
 	requireEvidence(isDeepStrictEqual(ran, apply.executor) && (ran === undefined || (ran?.dispatchSha === source.head_sha &&
 		typeof ran.sha === "string" && sha40.test(ran.sha) &&
-		(ran.relation === "app-source" ? ran.sha === plan.sourceSha : ran.relation === "dispatch-transition" && ran.sha === source.head_sha))),
+		(ran.relation === "app-source" ? ran.sha === plan.sourceSha : (ran.relation === "dispatch-transition" || ran.relation === "dispatch") &&
+			ran.sha === source.head_sha))),
 	"original executor does not match its deployment attempt");
 
 	const listing = reader.json(`${runPath}/jobs?per_page=100`);

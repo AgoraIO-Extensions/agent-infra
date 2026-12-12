@@ -7,6 +7,7 @@ Agents Anywhere 的 HCI 供应方部署职责见[工程 Spec §21.2.2](../archit
 「执行提交」（执行器运行所在受保护 main 提交的部署逻辑，部署仓库 main 只作数据输入）已被
 [ADR-0065](0065-deploy-pins-the-app-executor-and-plan-inputs.md) 部分取代：`deploy`、`diff`、`verify`、`accept`
 改用要部署的 App 源提交中的执行器，部署仓库输入固定到 Plan 记录的提交；部署仓库只作数据输入不变。
+2026-12-11 起执行器部分由 [ADR-0069](0069-deploy-runs-the-dispatch-executor-with-app-render-modules.md) 修订：编排取派单提交，只有 chart、预检 Pod 渲染与 `template-validation.mjs` 从 App 源提交加载。
 
 ADR-0055 规定 agent-infra 的部署仓库目录只提供环境配置、私有渲染入口与密钥，但没有检查来维持这条边界。2026-11-18，部署仓库 PR #169
 把旧 lane 约 1.77 万行的发布脚本收为 221 行的 `deploy.sh`。执行器与 chart 迁入本仓库后，执行器仍调用部署仓库的
@@ -36,9 +37,7 @@ runner 与监控的通用安装逻辑一并迁入，并删除部署仓库 `agent
 
 部署逻辑的修改走本仓库 PR。按[工作流 Spec §9](../architecture/SPEC-ai-native-development-workflow.md#9-合并)，
 由独立评审 Agent 完成评审并合入，不需要人工评审。合入后这些代码何时带着生产凭据运行，按
-[ADR-0065](0065-deploy-pins-the-app-executor-and-plan-inputs.md) 的生效规则：`deploy`、`diff`、`verify`、`accept`
-运行要部署的 App 源提交中的代码，修复随包含它的新 tag 生效，重试原 tag 或留空 `version` 不会采用；早于 ADR-0065
-实现的 tag 仍运行派单提交中的代码。其他命令自合入后的下一次派发起运行新代码。
+[ADR-0069](0069-deploy-runs-the-dispatch-executor-with-app-render-modules.md) 的生效规则：编排、预检账本、门禁与回执自合入后的下一次派发起运行新代码，部署已发布 tag 也一样，部署仓库私有入口自行从 App 源检出加载的门禁除外；chart、预检 Pod 渲染与 `template-validation.mjs` 取所选 App 源提交，其修复随包含它的新 tag 生效。
 本仓库的代码与 Actions 日志公开，所以环境取值、内部域名与员工目录源都不进入本仓库，部署入口的原始输出继续只写入
 集群内日志。生产与 p1 只渲染本仓库的 chart，回滚使用 Helm 存储的 manifest，删除部署仓库自带的 chart 不影响二者。
 

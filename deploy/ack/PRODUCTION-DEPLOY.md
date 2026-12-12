@@ -236,8 +236,10 @@ node --test --test-name-pattern='exact API image reads the signed bytes' tests/p
 ## 读取结果
 
 Summary 和 Artifact `deploy-plan-receipt-*`、`deploy-apply-receipt-*` 记录发布 tag、提交、revision、计数和结论。
-回执的 `executor` 记录派单提交 `dispatchSha`、实际运行的执行器提交 `sha` 与 `relation`：`app-source` 为 App 源提交，
-`dispatch-transition` 表示 App 源提交不含 `deploy/ack/app-executor.json`、沿用派单提交，`dispatch` 为不渲染 App 的命令。
+回执的 `executor` 记录派单提交 `dispatchSha`；执行器总是派单提交，所以 `sha` 与它相同，`relation` 为 `dispatch`。
+`deploy`、`diff`、`verify`、`accept` 另以 `appModules` 列出本次实际从 App 源提交 `sourceSha` 加载的模块，Summary 显示为
+`App source modules` 一行：`accept` 只有 `deploy/ack/chart`；`deploy`、`diff`、`verify` 安装 App 源依赖并导入成功后，再加上
+`deploy/ack/template-model-preflight.mjs` 与 `deploy/ack/template-validation.mjs`。
 Apply 只运行 Plan 输出 `executor_sha` 记录的执行器提交，不一致时以 `DEPLOY_EXECUTOR_CHANGED` 拒绝。
 `diff` 与 `deploy` 还记录部署入口在比较或写入前的内部 Registry 核对：每个渲染 digest 的镜像名（不含
 Registry 主机）、digest 与状态；任一 digest 缺失时该步骤失败，不写集群。`deploy` 与 `status` 记录本 lane
@@ -309,8 +311,10 @@ kubectl -n <回执中的命名空间> get secret deploy-log-<run id>-<attempt>-<
 执行器启动使用官方 codeload 的固定 main SHA 归档和 runner 自带 Node.js 24，
 执行脚本前通过 GitHub API 核对请求 SHA 与归档完整 tree。
 App source 归档必须还原已验证的 commit SHA 与完整 tree，保留精确源码与干净工作树检查。
-`deploy`、`diff`、`verify`、`accept` 在 App source 校验通过后改由该源提交中的执行器完成；源提交不含
-`deploy/ack/app-executor.json` 时沿用派单提交，规则见
+`deploy`、`diff`、`verify`、`accept` 的编排、账本、门禁与回执始终由派单提交完成，只有 chart、预检 Pod 渲染与
+`template-validation.mjs` 在 App source 校验通过后从该源提交加载；其中任一模块缺失、经符号链接越出检出、导入失败或缺少所需函数时
+以 `DEPLOY_APP_SOURCE_UNSUPPORTED` 停止。部署链的修复合入 main 后重新派发即生效，私有入口自行从 App 源检出加载的两项门禁除外；
+chart 与预检渲染的修复随新 tag 生效，规则见
 [工作流 Spec §10.3「源码传输」](../../docs/architecture/SPEC-ai-native-development-workflow.md#103-生产部署执行器)。
 工具下载通过官方 API 的固定 release asset ID，仍以已固定 SHA-256 校验；不改变 Registry 或审批规则。
 

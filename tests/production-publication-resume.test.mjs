@@ -314,6 +314,44 @@ test("#5442 an original attempt run from the App source executor reads its plann
 		);
 });
 
+test("#5506 an original attempt run by the dispatch commit reads its planner at the dispatch commit", () => {
+	const dispatched = (change = () => {}) => {
+		const value = fixture();
+		const ran = { dispatchSha: executor, sha: executor, relation: "dispatch" };
+		value.items.plan.executor = ran;
+		value.items.apply.executor = { ...ran };
+		change(value.items, ran);
+		const json = value.reader.json;
+		value.reader.json = (path) => {
+			if (path.startsWith("contents/"))
+				assert.equal(
+					path,
+					`contents/deploy/ack/template-publication-deploy.ts?ref=${executor}`,
+				);
+			return json(path);
+		};
+		return value;
+	};
+	const { reader, items } = dispatched();
+	const original = originalPublicationRun(reference, reader);
+	assert.equal(original.planner, items.plannerSha);
+	assert.equal(original.executor, executor);
+	for (const change of [
+		(items, ran) => {
+			items.plan.executor = { ...ran, dispatchSha: helm };
+			items.apply.executor = { ...ran, dispatchSha: helm };
+		},
+		(items, ran) => {
+			items.plan.executor = { ...ran, sha: app };
+			items.apply.executor = { ...ran, sha: app };
+		},
+	])
+		assert.throws(
+			() => originalPublicationRun(reference, dispatched(change).reader),
+			/original executor does not match its deployment attempt/u,
+		);
+});
+
 test("the actually applied digest must appear in both original Registry receipts", () => {
 	const digest = `sha256:${"a".repeat(64)}`;
 	const image = {

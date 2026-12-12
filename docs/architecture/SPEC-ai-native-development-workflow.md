@@ -366,9 +366,10 @@ Helm revision。预览验收记录槽位、本仓库分支的 source SHA 与该�
 维护者从受保护的 `main` 手动运行 `Deploy preview`。`deploy` 接受本仓具名分支中已合入 main 的 exact SHA，
 在 GitHub 托管 runner 上准备并验证镜像。受保护的 `preview-inputs` 身份投递私有 main 中所选槽位的配置与部署材料，
 `preview` 身份读取本次运行的配置包，用按下述规则选定的公有执行器完成 bootstrap、模板预检、部署和回读。
-`deploy` 与 `accept` 按 [§10.3](#103-生产部署执行器)「源码传输」的同一规则使用 App 源提交中的执行器：`deploy` 取本次
-所选的 exact SHA，`accept` 取槽位已部署 Helm revision 的 source SHA；源提交不含该规则的实现时沿用派单提交的执行器。
-`prepare-namespace`、`destroy` 与 `status` 使用[派单提交](#103-生产部署执行器)的执行器。派单提交只须在受保护 main 的历史中。
+所有命令都运行[派单提交](#103-生产部署执行器)的执行器，派单提交只须在受保护 main 的历史中。`deploy` 按 [§10.3](#103-生产部署执行器)
+「源码传输」的同一规则，只从本次所选的 exact SHA 加载 chart、预检 Pod 渲染与 `template-validation.mjs`；缺失、越出检出、导入失败或
+不兼容时，执行器以 `PREVIEW_APP_SOURCE_UNSUPPORTED`、预检工具以 `PREFLIGHT_APP_SOURCE_UNSUPPORTED` 拒绝。`accept`、`prepare-namespace`、`destroy` 与
+`status` 不从 App 源提交加载模块。
 输入投递记录所读私有 main 的提交，本次运行的后续步骤都使用这一提交。之后私有 main 的改动不涉及该槽位的
 对应路径时继续，涉及时拒绝，须重新派发。对应路径按 [§10.3](#103-生产部署执行器)「部署输入」的生产路径清单换成该槽位的文件与目录。
 空槽可先选择 `prepare-namespace`，填写同样的分支和 exact SHA。来源通过只读验证后，既有输入 publisher
@@ -489,7 +490,7 @@ Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 
 所用提交按下文「源码传输」与「部署输入」选定。决策背景见
 [ADR-0055](../adr/0055-deploy-production-from-an-in-cluster-runner.md)；部署逻辑与部署仓库的分工见
 [ADR-0061](../adr/0061-keep-deploy-logic-in-this-repository.md)；执行器与输入提交的选择见
-[ADR-0065](../adr/0065-deploy-pins-the-app-executor-and-plan-inputs.md)。
+[ADR-0065](../adr/0065-deploy-pins-the-app-executor-and-plan-inputs.md)，编排与 App 模块的拆分见 [ADR-0069](../adr/0069-deploy-runs-the-dispatch-executor-with-app-render-modules.md)。
 
 - **执行位置**：runner 由集群内的 runner controller 按需创建，运行在专用 namespace，以仓库级
   runner 注册到本仓库，只接受部署 workflow 使用的专用标签。组织当前套餐不能建立自定义 runner group，
@@ -568,14 +569,23 @@ Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 
   使用 GitHub API 核对请求 SHA 及归档完整 tree 后执行代码，使用固定 runner 镜像内的
   Node.js 24，避免初始化依赖 Git smart-HTTP 与 setup-node 下载。派单提交只须在受保护 main 的历史中，
   不要求仍是 main 的最新提交；派发后 main 前进不影响本次运行。
-  `deploy`、`diff`、`verify`、`accept` 随后改用要部署的 App 源提交中的执行器与 chart：带 `version` 时为该 tag 的
-  源提交，不带时为生产已部署 revision 的源提交；`deploy` 的 `resume`、管理员准备与前进发布不带 `version`，
-  同样取已部署 revision 的源提交。App 源提交必须在受保护 main 的历史中，按下述 App source 校验通过后才运行其中的执行器。
-  源提交早于本规则的实现时，即第一个源提交包含该实现的 tag 之前的版本，沿用派单提交的执行器。
-  `status`、`rollback`、具名退场、Agent 卷运维等不渲染 App 的命令始终使用派单提交的执行器。
+  编排、预检账本、门禁与回执始终由派单提交中的执行器完成，部署链的修复合入 main 后对下一次派发生效。
+  执行器只从要部署的 App 源提交加载依赖 App 的纯渲染与校验：`deploy`、`diff`、`verify` 加载 chart（`deploy/ack/chart`）、
+  预检 Pod 的规划与渲染（`deploy/ack/template-model-preflight.mjs`）与 `deploy/ack/template-validation.mjs`，`accept` 只加载 chart。
+  App 源提交带 `version` 时为该 tag 的源提交，不带时为生产已部署 revision 的源提交；`deploy` 的 `resume`、管理员准备与前进发布不带 `version`，
+  同样取已部署 revision 的源提交。App 源提交必须在受保护 main 的历史中，按下述 App source 校验通过后才加载其中的模块。
+  模块路径上的每一级都须是 App 源检出中的普通目录或文件，交给 Helm 的 chart 只含普通文件与目录；执行器为 App 源安装依赖后
+  导入两个脚本，核对派单提交调用的函数。模块缺失、越出检出、导入失败或缺少所需函数时以固定错误码拒绝，不改用派单提交中的同名模块：
+  执行器为 `DEPLOY_APP_SOURCE_UNSUPPORTED`，受保护预检工具为 `PREFLIGHT_PROTECTED_APP_UNSUPPORTED`。部署仓库私有入口从
+  `$AGENT_INFRA_CHART_DIR/..` 运行的发布与 Eval 渲染入口仍来自派单提交。私有入口在渲染时从 App 源检出加载标准模板镜像仓库准入
+  `deploy/ack/standard-template-registry-preflight.ts`，预检结果复用时加载容量匹配 `deploy/ack/workload-capacity.ts`，并要求该目录是
+  App 源提交的干净检出；私有入口修改前，这两项门禁随 App 源提交，其修复随新 tag 生效，改为派单提交见
+  [#5530](https://github.com/AgoraIO-Extensions/agent-infra/issues/5530)。
+  受保护预检工具使用 App 源提交渲染的预检 Pod，并按 [§10.3.4](#1034-plan-与-apply-的分工) 与受保护装配比对。
+  `status`、`rollback`、具名退场与 Agent 卷运维不从 App 源提交加载模块，`rollback` 的发布检查使用派单提交的 chart。
   Plan 与 Apply 分两次派发的具名退场与具名 Agent 卷回收，Apply 的派单提交还须等于所确认 Plan 记录的执行器提交，
   见下文各自条目；对 main 最新提交的上述放宽不替代这一绑定。
-  App 源提交中的执行器遇到不支持的派发输入时拒绝运行。不同版本的执行器先后读写同一份集群内状态，
+  派单提交须能读取已发布 App 源的上述模块。不同派单提交的执行器先后读写同一份集群内状态，
   例如预检结果库、密钥基准与部署日志；改变这些格式时，须让较旧的执行器拒绝新格式。
   App source 的已验证签名提交从 GitHub API 取得原始签名 payload，重建 commit object 后必须匹配
   请求 SHA；归档索引生成的完整 Git tree 必须匹配该 commit 的 tree，再进入迁移检查与验证。
@@ -695,7 +705,7 @@ Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 
   [Agent 卷回收操作说明](AGENT-volume-reclamation-deployment.md#已获批生产批次)。
 - **并发**：同一时间只允许一次生产写入运行。部署、回滚、验收、具名退场 Apply 和
   Agent 卷回收 Apply 使用同一队列。
-- **回执**：Agent 卷回收采用上述专用回执。常规部署运行把派单提交与实际运行的执行器提交、Helm 部署仓库提交、发布 tag（旧 release 迁移时明确无 tag）、App source SHA、Helm revision、`verify` 与 `accept` 结论，
+- **回执**：Agent 卷回收采用上述专用回执。常规部署运行把派单提交（即运行的执行器提交）、实际从 App 源提交加载的模块、Helm 部署仓库提交、发布 tag（旧 release 迁移时明确无 tag）、App source SHA、Helm revision、`verify` 与 `accept` 结论，
   以及标准镜像改从内部 Registry 拉取后的逐镜像 Registry 核对与 ImageCache 状态写入 Summary 和 Artifact，不含 Secret、Session 标识
   或会话内容。本仓库的 Actions 日志、Summary 与 Artifact 公开可见，所以部署入口的原始输出（渲染、
   diff、Pod 与节点地址、内部主机）只保存在集群内的日志 Secret。步骤失败时，回执的该步骤记录、Summary 与 run
@@ -799,10 +809,10 @@ Codex SDK 的绑定含实际 transport。原始配置 AST 的五字段计算不�
 Plan 绑定的执行器提交、App 源提交、发布回执、部署仓库提交与生产 revision。之后新增的同类检查同样放在 Plan。
 决定见 [ADR-0065](../adr/0065-deploy-pins-the-app-executor-and-plan-inputs.md)。Plan 完成以下检查：
 
-1. 按 [§10.3](#103-生产部署执行器)「源码传输」选定执行器，解析版本、发布回执与生产已部署 revision；
+1. 解析版本、发布回执与生产已部署 revision，按 [§10.3](#103-生产部署执行器)「源码传输」取出所选 App 源提交并核对其 chart；
 2. 按「部署输入」固定部署仓库提交，完成「部署仓库目录」检查；
 3. 生成环境输入与渲染输出，渲染 chart；需要补测时，这份渲染只用于预检和本节的离线检查，不是正式发布清单；
-4. 模板预检中不写集群的部分：预检 Pod 的渲染，以及它与受保护装配的比对。生产测量 job 仍由部署仓库的预检入口构造，
+4. 模板预检中不写集群的部分：用 App 源提交的模块渲染预检 Pod，以及受保护预检工具将它与受保护装配比对。生产测量 job 仍由部署仓库的预检入口构造，
    预检命令批迁入本仓库之前，这一项在 Apply 第 4 步登记补测意图之前完成，迁移后在 Plan 完成；
 5. 镜像绑定：渲染中各模板与组件引用的镜像与发布回执一致；
 6. 本次部署所需的镜像缓存组数量不超过上限；
@@ -812,7 +822,7 @@ Plan 绑定的执行器提交、App 源提交、发布回执、部署仓库提�
 10. 按「审批模式」判断是否需要批准。
 
 Plan 回执的 `offlineChecks` 按完成顺序列出本次 Plan 完成的检查：`deployment-repository`（第 2 项）、`executor`
-（第 1 项，解析版本、发布回执与 revision 之后才确定本次运行的执行器）、`render`、`image-bindings`、`cache-groups`
+（第 1 项，解析版本、发布回执与 revision 之后才确定 App 源提交并核对其 chart）、`render`、`image-bindings`、`cache-groups`
 （第 3、5、6 项，由同一次预检渲染完成）、`preflight-results`（第 8 项）、`registry`（第 7 项）、`diff`（第 9 项，仅在
 测量齐备时）与 `approval`（第 10 项）。每项在完成时记入，某项失败时回执保留已完成的项，失败步骤的错误码按
 [§10.3](#103-生产部署执行器)「回执」列出；内部 Registry 缺少渲染引用的 digest 时以 `DEPLOY_IMAGE_REGISTRY_MISSING` 结束。
@@ -831,7 +841,7 @@ Apply 不重做执行器在 Plan 完成的第 3、5–7 项，按顺序执行：
 3. 按「密钥基准」同步并回读集群副本；
 4. 备齐结果：取 Plan 核对通过的已有结果；Plan 标出需要补测时，先按「部署输入」引用的测量合同回收遗留的预检 Pod，
    再真实补测，并重新核对测量门禁。每个 tuple 登记本运行的新尝试，之前的尝试失败或结果不明时在上限内重测。受保护
-   预检工具在为一项测量登记尝试之前渲染预检 Pod 并与受保护装配比对（上文第 4 项），不一致时以
+   预检工具在为一项测量登记尝试之前用 App 源提交的模块渲染预检 Pod 并与受保护装配比对（上文第 4 项），不一致时以
    `PREFLIGHT_PROTECTED_APP_DRIFT` 停止，不为该项登记尝试、不提交模型请求。比对逐项进行，同次 Apply 中先完成的
    其他测量的尝试留在账本，未采用的结果在重跑时重测。本步尚不把结果采用到预检结果库 `production-preflight-results`；
 5. 用同一输入和测量结果生成正式发布清单，执行正式完整 diff，再重做第 2 步的写前复检并确认密钥基准。有补测时这次

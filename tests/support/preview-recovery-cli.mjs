@@ -8,6 +8,7 @@ import {
 } from "node:fs";
 import { registerHooks, syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
+import { appSourceExports } from "../../deploy/ack/app-executor.ts";
 
 export function servePreviewRecovery(path) {
 	const fixture = JSON.parse(readFileSync(path));
@@ -281,14 +282,27 @@ export function servePreviewRecovery(path) {
 	return {
 		checkout(dir) {
 			const ack = join(dir, "deploy", "ack");
-			mkdirSync(ack, { recursive: true });
+			mkdirSync(join(ack, "chart"), { recursive: true });
+			// #5506: the App source modules a preview deploy loads from its selected source.
+			writeFileSync(join(ack, "chart", "Chart.yaml"), "");
+			// The second script is refused after the first one loads.
+			for (const [script, names] of Object.entries(appSourceExports))
+				writeFileSync(
+					join(dir, script),
+					mode === "app-scripts-unsupported" &&
+						script === "deploy/ack/template-validation.mjs"
+						? "// no exports\n"
+						: names.map((name) => `export function ${name}() {}\n`).join(""),
+				);
 			writeFileSync(
 				join(ack, "preview-material.ts"),
 				"export const verifyPreviewSlotMaterial = () => {}, verifyPreviewMaterialProjection = () => ({});",
 			);
 			writeFileSync(
 				join(ack, "preview-registry-pull.ts"),
-				"export const verifyPreviewPullImages = () => {};",
+				mode === "pull-failed"
+					? 'export const verifyPreviewPullImages = () => { throw new Error("PREVIEW_FIXTURE_PULL_FAILED"); };'
+					: "export const verifyPreviewPullImages = () => {};",
 			);
 			writeFileSync(
 				join(ack, "preview-helm-write.ts"),

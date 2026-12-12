@@ -8,14 +8,17 @@ import {
 } from "node:crypto";
 import { once } from "node:events";
 import {
+	appendFileSync,
 	chmodSync,
 	copyFileSync,
+	cpSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
 	realpathSync,
+	renameSync,
 	rmSync,
 	symlinkSync,
 	writeFileSync,
@@ -27,6 +30,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { brotliCompressSync, gunzipSync, gzipSync } from "node:zlib";
 import { parseAllDocuments } from "yaml";
+import { appSourceExports } from "../deploy/ack/app-executor.ts";
 import { execCredential } from "../deploy/ack/github-oidc-credential.ts";
 import {
 	measurementTupleKey,
@@ -51,7 +55,7 @@ import {
 	sourceCheckoutSha,
 	sourceNeeds,
 	summaryMarkdown,
-	usesAppExecutor,
+	usesAppSource,
 	usesProductionWriteQueue,
 } from "../deploy/ack/production-deploy.ts";
 import { templatePreflightExpectedReply } from "../deploy/ack/production-template-measurement.ts";
@@ -657,7 +661,7 @@ function harness({
 	retirementFixture,
 	imageBindings = true,
 	omitPublishedImage,
-	appExecutor = false,
+	appSource = {},
 	sourceAncestry = "ahead",
 } = {}) {
 	const root = mkdtempSync(join(tmpdir(), "production-deploy-"));
@@ -687,41 +691,6 @@ function harness({
 		join(temp, "executor-commit.json"),
 		JSON.stringify({ sha: executorSha, tree: { sha: executorTree } }),
 	);
-	// #5442: the selected App source carries its own executor, built like the formalHelm tree.
-	// The git stub copies it only into the dispatch executor's App checkout.
-	const appFixture = join(root, "app-executor-fixture");
-	if (appExecutor) {
-		const ack = join(appFixture, "deploy", "ack");
-		mkdirSync(ack, { recursive: true });
-		const ackSource = dirname(deployScript);
-		for (const file of readdirSync(ackSource)) {
-			const original = join(ackSource, file);
-			if (
-				[
-					"production-deploy.ts",
-					"source-checkout.ts",
-					"github-oidc-credential.ts",
-					"app-executor.json",
-				].includes(file)
-			)
-				copyFileSync(original, join(ack, file));
-			else if (file !== "fetch-deploy-tool.sh")
-				symlinkSync(original, join(ack, file));
-		}
-		writeFileSync(
-			join(ack, "fetch-deploy-tool.sh"),
-			[
-				"fetch() {",
-				'  [[ "$1" == https://registry.npmmirror.com/yaml/-/yaml-2.8.3.tgz ]] || return 1',
-				`  tar -czf "$3" -C ${JSON.stringify(root)} package`,
-				"}",
-			].join("\n"),
-		);
-		symlinkSync(
-			join(ackSource, "../release"),
-			join(appFixture, "deploy", "release"),
-		);
-	}
 	mkdirSync(join(fixture, "agent-infra", "environments", "prod"), {
 		recursive: true,
 	});
@@ -1138,6 +1107,47 @@ if (process.argv[2] && process.argv[2] !== "-") writeFileSync(process.argv[2], "
 			}))
 				writeFileSync(join(lane, "scripts", `${name}.mjs`), source);
 		}
+	}
+	// #5506: the selected App source supplies only its chart and template preflight modules.
+	// The git stub copies it into the App checkout of deploy, diff, verify and accept.
+	const appFixture = join(root, "app-source-fixture");
+	const appAck = join(appFixture, "deploy", "ack");
+	cpSync(join(dirname(executable), "chart"), join(appAck, "chart"), {
+		recursive: true,
+	});
+	appendFileSync(join(appAck, "chart", "Chart.yaml"), "# app-source-fixture\n");
+	for (const [module, names] of Object.entries(appSourceExports))
+		writeFileSync(
+			join(appFixture, module),
+			{
+				// A script that loads but provides nothing the dispatch commit calls.
+				"zero-exports": "// app-source-fixture\n",
+				"import-failure": 'import "./app-source-absent-dependency.mjs";\n',
+			}[appSource.scripts] ??
+				names.map((name) => `export function ${name}() {}\n`).join(""),
+		);
+	for (const module of appSource.omit ?? [])
+		rmSync(join(appFixture, module), { recursive: true });
+	if (appSource.chartSymlink) {
+		const chart = join(root, "app-source-chart");
+		renameSync(join(appAck, "chart"), chart);
+		symlinkSync(chart, join(appAck, "chart"));
+	}
+	// A chart file that leads outside the App checkout.
+	if (appSource.chartInnerSymlink)
+		symlinkSync(join(root, "helm-head"), join(appAck, "chart", "outside.yaml"));
+	if (appSource.legacyExecutor) {
+		writeFileSync(
+			join(appAck, "app-executor.json"),
+			'{"schemaVersion":1,"production":1,"preview":1}',
+		);
+		writeFileSync(
+			join(appAck, "production-deploy.ts"),
+			`import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(join(root, "legacy-executor-ran"))}, "");
+process.exit(3);
+`,
+		);
 	}
 	if (historyManifest !== undefined)
 		writeFileSync(renderedHistory, historyManifest);
@@ -1677,10 +1687,6 @@ if [[ "$CHECK_ACS_PREFLIGHT_RUNTIME" == 1 && "$PWD" == */deploy-executor/source 
   mkdir -p packages/agent-runtime/dist
   touch packages/agent-runtime/dist/index.mjs
 fi
-if [[ "$PWD" == */deploy-executor/source && "\${LEGACY_PREFLIGHT_APP:-}" != 1 ]]; then
-  mkdir -p deploy/ack
-  printf '%s\n' 'export const productionPreflightProtocolVersion = 1;' > deploy/ack/template-model-preflight.mjs
-fi
 if [[ "$*" == *"@agent-infra/web..."* ]]; then exit 19; fi
 if [[ -n "$PNPM_REGISTRY_PROBE_PATH" ]]; then
   registry=$(PATH="$PNPM_REGISTRY_PROBE_PATH" HOME="$RUNNER_TEMP" XDG_CONFIG_HOME="$RUNNER_TEMP" pnpm config get registry) || exit $?
@@ -1759,9 +1765,7 @@ esac`,
 case "$1" in
   fetch) printf '%s\\n' "\${@: -1}" > ${JSON.stringify(join(root, "checked-out-source"))} ;;
   rev-parse) if [[ -n "\${TEST_SOURCE_HEAD:-}" ]]; then echo "$TEST_SOURCE_HEAD"; else cat ${JSON.stringify(join(root, "checked-out-source"))}; fi ;;
-  checkout) if [[ "${appExecutor}" == true && "$PWD" != */app-executor/* ]]; then
-      case "$DEPLOY_COMMAND" in deploy|diff|verify|accept) cp -R ${JSON.stringify(appFixture)}/. "$PWD"/ ;; esac
-    fi ;;
+  checkout) case "$DEPLOY_COMMAND" in deploy|diff|verify|accept) cp -R ${JSON.stringify(appFixture)}/. "$PWD"/ ;; esac ;;
   ls-remote) printf '%s\\trefs/heads/main\\n' "$(current_main)" ;;
   clone) if [[ "\${MAIN_MOVES_ON_CLONE:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "main-moved"))}; fi
     rm -f ${JSON.stringify(join(root, "helm-head"))}; mkdir -p "\${@: -1}" && cp -R ${JSON.stringify(fixture)}/. "\${@: -1}/" || exit 1
@@ -1923,7 +1927,6 @@ esac`,
 				force: true,
 				recursive: true,
 			});
-			rmSync(join(temp, "app-executor"), { force: true, recursive: true });
 			if (publicationAdministrator || publicationForward) {
 				rmSync(join(temp, "deploy-executor", "forward-candidate.yaml"), {
 					force: true,
@@ -6970,8 +6973,18 @@ test("the production deploy and rollback use the protected executor tree and pri
 					...h.output().matchAll(/^release_identity=([a-f0-9]{64})$/gmu),
 				].at(-1)?.[1];
 			const input = h.networkInputs().at(-1);
-			// #5096: deploy.sh requires the executor chart for deploy and rollback publication checks.
-			assert.equal(input.chartDir, executorChart, `${command} ${phase}`);
+			// #5096: deploy.sh requires a chart for deploy and rollback publication checks.
+			// #5506: deploy renders the App source chart; rollback checks with the executor chart.
+			assert.equal(
+				input.chartDir,
+				command === "rollback"
+					? executorChart
+					: join(
+							h.env().RUNNER_TEMP,
+							"deploy-executor/app-chart/deploy/ack/chart",
+						),
+				`${command} ${phase}`,
+			);
 			if (command === "rollback") assert.equal(input.releaseFile, undefined);
 			else
 				assert.ok(
@@ -7140,40 +7153,67 @@ const dispatchExecutor = {
 	sha: executorSha,
 	relation: "dispatch",
 };
-const appSourceExecutor = {
-	dispatchSha: executorSha,
-	sha: sourceSha,
-	relation: "app-source",
-};
-const appExecutorDirectory = (h) => join(h.env().RUNNER_TEMP, "app-executor");
-// Every private entry call of the run came from the App source executor and its chart.
-function assertAppSourceCalls(h, calls) {
-	const workspace = realpathSync(join(appExecutorDirectory(h), "workspace"));
+const appModules = [
+	"deploy/ack/chart",
+	"deploy/ack/template-model-preflight.mjs",
+	"deploy/ack/template-validation.mjs",
+];
+const appChart = (h) =>
+	join(h.env().RUNNER_TEMP, "deploy-executor/app-chart/deploy/ack/chart");
+// Every private entry call of the run came from the dispatch executor with the App source chart.
+function assertDispatchCalls(h, calls) {
 	assert.ok(calls.length > 0);
 	for (const call of calls)
 		assert.deepEqual(call, {
 			command: call.command,
-			sha: sourceSha,
-			workspace,
-			chart: join(workspace, "deploy/ack/chart"),
+			sha: executorSha,
+			workspace: h.env().GITHUB_WORKSPACE,
+			chart: appChart(h),
 		});
 }
 
-test("#5442 deploy, diff, verify and accept use the App source executor and record it", (t) => {
-	const h = harness({ appExecutor: true, acceptance: true });
+test("#5506 deploy, diff, verify and accept run the dispatch orchestration and load only the App source modules", (t) => {
+	const h = harness({ acceptance: true });
 	t.after(h.cleanup);
 	for (const extra of [
 		{ DEPLOY_COMMAND: "diff", DEPLOY_VERSION: "v1.2.3" },
-		{ DEPLOY_COMMAND: "verify", DEPLOY_VERSION: "v1.2.3" },
+		{ DEPLOY_COMMAND: "deploy", DEPLOY_VERSION: "v1.2.3" },
 		{ DEPLOY_COMMAND: "verify" },
 		{ DEPLOY_COMMAND: "accept" },
 	]) {
 		const before = h.executorCalls().length;
 		assert.equal(h.run("plan", extra), 0, h.receipt().error);
 		const receipt = h.receipt();
-		assert.deepEqual(receipt.executor, appSourceExecutor, extra.DEPLOY_COMMAND);
-		assert.equal(receipt.executor.sha, receipt.sourceSha);
-		assertAppSourceCalls(h, h.executorCalls().slice(before));
+		assert.deepEqual(receipt.executor, dispatchExecutor, extra.DEPLOY_COMMAND);
+		// accept hands only the chart to the private entry; the others also import both scripts.
+		assert.deepEqual(
+			receipt.appModules,
+			extra.DEPLOY_COMMAND === "accept" ? [appModules[0]] : appModules,
+			extra.DEPLOY_COMMAND,
+		);
+		assert.equal(receipt.sourceSha, sourceSha, extra.DEPLOY_COMMAND);
+		assertDispatchCalls(h, h.executorCalls().slice(before));
+		assert.match(
+			readFileSync(join(appChart(h), "Chart.yaml"), "utf8"),
+			/# app-source-fixture\n$/u,
+		);
+		assert.equal(
+			realpathSync(join(appChart(h), "..", "template-publication-run.ts")),
+			realpathSync(join(dirname(deployScript), "template-publication-run.ts")),
+		);
+		if (extra.DEPLOY_COMMAND === "deploy") {
+			// The private entry starts the publication transport through this link; its check failure reaches the caller.
+			const transport = spawnSync(
+				process.execPath,
+				[join(appChart(h), "..", "template-publication-run.ts"), "check"],
+				{ cwd: h.root, encoding: "utf8", timeout: 60_000 },
+			);
+			assert.equal(transport.status, 1, transport.stderr);
+			assert.equal(
+				transport.stderr,
+				"PRODUCTION_PUBLICATION_CHANNEL_UNAVAILABLE\n",
+			);
+		}
 		if (extra.DEPLOY_COMMAND === "diff")
 			for (const name of ["deploy_identity", "release_identity"])
 				assert.equal(
@@ -7186,10 +7226,20 @@ test("#5442 deploy, diff, verify and accept use the App source executor and reco
 			assert.equal(receipt.accept.revision, 112);
 		}
 	}
-	assert.ok(
-		h.summary().includes(`| Executor commit | ${sourceSha} (App source) |`),
+	assert.doesNotMatch(
+		readFileSync(join(executorChart, "Chart.yaml"), "utf8"),
+		/app-source-fixture/u,
 	);
+	assert.ok(
+		h
+			.summary()
+			.includes(
+				"| App source modules | deploy/ack/chart, deploy/ack/template-model-preflight.mjs, deploy/ack/template-validation.mjs |",
+			),
+	);
+	assert.doesNotMatch(h.summary(), /Executor commit/u);
 
+	// An App source equal to the dispatch commit needs no protected main comparison.
 	const same = harness();
 	t.after(same.cleanup);
 	assert.equal(
@@ -7200,13 +7250,13 @@ test("#5442 deploy, diff, verify and accept use the App source executor and reco
 	assert.deepEqual(same.receipt().executor, {
 		dispatchSha: sourceSha,
 		sha: sourceSha,
-		relation: "app-source",
+		relation: "dispatch",
 	});
-	assert.equal(existsSync(appExecutorDirectory(same)), false);
+	assert.deepEqual(same.receipt().appModules, appModules);
 });
 
-test("#5442 verify with a version accepts only the deployed publication", (t) => {
-	const h = harness({ appExecutor: true });
+test("#5506 verify with a version accepts only the deployed publication", (t) => {
+	const h = harness();
 	t.after(h.cleanup);
 	const file = join(h.root, "initial-values.json");
 	const values = JSON.parse(readFileSync(file, "utf8"));
@@ -7224,16 +7274,15 @@ test("#5442 verify with a version accepts only the deployed publication", (t) =>
 	assert.deepEqual(h.executorCalls(), []);
 });
 
-test("#5442 an App source executor Plan and Apply deploy the tag", (t) => {
-	const h = harness({ appExecutor: true, acceptance: true });
+test("#5506 a Plan and Apply deploy run the dispatch commit with the App source chart", (t) => {
+	const h = harness({ acceptance: true });
 	t.after(h.cleanup);
 	const tag = { DEPLOY_COMMAND: "deploy", DEPLOY_VERSION: "v1.2.3" };
 	assert.equal(h.run("plan", tag), 0, h.receipt().error);
-	assert.deepEqual(h.receipt().executor, appSourceExecutor);
+	assert.deepEqual(h.receipt().executor, dispatchExecutor);
 	const identity = h.output().match(/^release_identity=([a-f0-9]{64})$/mu)[1];
 	const executor = h.output().match(/^executor_sha=([a-f0-9]{40})$/mu)[1];
-	assert.equal(executor, sourceSha);
-	// The real native Plan artifact names the dispatch commit as its run head.
+	assert.equal(executor, executorSha);
 	const artifact = h.uploadAdministratorPlan();
 	const before = h.executorCalls().length;
 	assert.equal(
@@ -7248,27 +7297,145 @@ test("#5442 an App source executor Plan and Apply deploy the tag", (t) => {
 		0,
 		h.receipt().error,
 	);
-	assert.deepEqual(h.receipt().executor, appSourceExecutor);
+	assert.deepEqual(h.receipt().executor, dispatchExecutor);
+	assert.deepEqual(h.receipt().appModules, appModules);
 	assert.ok(h.calls().some((call) => call.split(" ")[2] === "deploy"));
 	const calls = h.executorCalls().slice(before);
 	assert.ok(calls.some((call) => call.command === "deploy"));
-	assertAppSourceCalls(h, calls);
+	assertDispatchCalls(h, calls);
 });
 
-test("#5442 Apply runs only the executor commit its Plan recorded", (t) => {
-	const tag = { DEPLOY_COMMAND: "deploy", DEPLOY_VERSION: "v1.2.3" };
-	for (const [options, recorded, changed] of [
-		[{}, executorSha, otherSha],
-		[{ appExecutor: true }, sourceSha, executorSha],
+test("#5506 an App source that carries its own executor is deployed by the dispatch orchestration", (t) => {
+	const h = harness({ acceptance: true, appSource: { legacyExecutor: true } });
+	t.after(h.cleanup);
+	const legacy = join(h.root, "legacy-executor-ran");
+	for (const extra of [
+		{ DEPLOY_COMMAND: "diff", DEPLOY_VERSION: "v1.2.3" },
+		{ DEPLOY_COMMAND: "verify" },
+		{ DEPLOY_COMMAND: "accept" },
 	]) {
-		const h = harness(options);
-		t.after(h.cleanup);
-		assert.equal(h.run("plan", tag), 0, h.receipt().error);
+		assert.equal(h.run("plan", extra), 0, h.receipt().error);
 		assert.deepEqual(
-			[...h.output().matchAll(/^executor_sha=(.*)$/gmu)].map((line) => line[1]),
-			[recorded],
+			h.receipt().executor,
+			dispatchExecutor,
+			extra.DEPLOY_COMMAND,
 		);
-		const identity = h.output().match(/^release_identity=([a-f0-9]{64})$/mu)[1];
+		assert.equal(existsSync(legacy), false, extra.DEPLOY_COMMAND);
+	}
+	const tag = { DEPLOY_COMMAND: "deploy", DEPLOY_VERSION: "v1.2.3" };
+	assert.equal(h.run("plan", tag), 0, h.receipt().error);
+	const identity = h.output().match(/^release_identity=([a-f0-9]{64})$/mu)[1];
+	assert.equal(
+		h.run("apply", {
+			...tag,
+			...h.uploadAdministratorPlan(),
+			PLANNED_RELEASE: identity,
+			PLANNED_EXECUTOR_SHA: executorSha,
+			PLANNED_HELM_COMMIT: helmSha,
+			APPROVAL_RESULT: "skipped",
+		}),
+		0,
+		h.receipt().error,
+	);
+	assert.deepEqual(h.receipt().executor, dispatchExecutor);
+	assert.ok(h.calls().includes("deploy.sh prod deploy"));
+	assert.equal(existsSync(legacy), false);
+});
+
+test("#5506 an App source chart that is missing or leads outside its checkout is refused before any private entry runs", (t) => {
+	for (const appSource of [
+		{ omit: ["deploy/ack/chart"] },
+		{ omit: ["deploy/ack/chart/Chart.yaml"] },
+		{ chartSymlink: true },
+		{ chartInnerSymlink: true },
+	]) {
+		const h = harness({ appSource });
+		t.after(h.cleanup);
+		for (const extra of [
+			{ DEPLOY_COMMAND: "deploy", DEPLOY_VERSION: "v1.2.3" },
+			{ DEPLOY_COMMAND: "diff", DEPLOY_VERSION: "v1.2.3" },
+			{ DEPLOY_COMMAND: "verify" },
+			{ DEPLOY_COMMAND: "accept" },
+		]) {
+			const label = `${JSON.stringify(appSource)} ${extra.DEPLOY_COMMAND}`;
+			assert.equal(h.run("plan", extra), 1, label);
+			const receipt = h.receipt();
+			assert.match(receipt.error, /^DEPLOY_APP_SOURCE_UNSUPPORTED: /u, label);
+			assert.deepEqual(receipt.executor, dispatchExecutor, label);
+			assert.equal(receipt.appModules, undefined, label);
+			assert.deepEqual(h.calls(), [], label);
+			assert.deepEqual(h.executorCalls(), [], label);
+			assert.equal(existsSync(appChart(h)), false, label);
+		}
+	}
+});
+
+test("#5506 an App source script that is missing, fails to import or lacks a called function is refused before any private entry runs", (t) => {
+	for (const appSource of [
+		{ omit: ["deploy/ack/template-model-preflight.mjs"] },
+		{ omit: ["deploy/ack/template-validation.mjs"] },
+		{ scripts: "zero-exports" },
+		{ scripts: "import-failure" },
+	]) {
+		const h = harness({ acceptance: true, appSource });
+		t.after(h.cleanup);
+		for (const extra of [
+			{ DEPLOY_COMMAND: "deploy", DEPLOY_VERSION: "v1.2.3" },
+			{ DEPLOY_COMMAND: "diff", DEPLOY_VERSION: "v1.2.3" },
+			{ DEPLOY_COMMAND: "verify" },
+		]) {
+			const label = `${JSON.stringify(appSource)} ${extra.DEPLOY_COMMAND}`;
+			assert.equal(h.run("plan", extra), 1, label);
+			const receipt = h.receipt();
+			assert.match(receipt.error, /^DEPLOY_APP_SOURCE_UNSUPPORTED: /u, label);
+			// The chart and every script that loaded before the refusal are listed; the refused one is not.
+			assert.deepEqual(
+				receipt.appModules,
+				appSource.omit?.[0] === appModules[2]
+					? appModules.slice(0, 2)
+					: [appModules[0]],
+				label,
+			);
+			assert.deepEqual(h.calls(), [], label);
+			assert.deepEqual(h.executorCalls(), [], label);
+		}
+		// accept loads only the chart, so a broken script does not stop it.
+		assert.equal(
+			h.run("plan", { DEPLOY_COMMAND: "accept" }),
+			0,
+			h.receipt().error,
+		);
+		assert.deepEqual(h.receipt().appModules, [appModules[0]]);
+	}
+
+	// The import error stays in the protected command output.
+	const h = harness({
+		logStorage: true,
+		appSource: { scripts: "import-failure" },
+	});
+	t.after(h.cleanup);
+	assert.equal(h.run("plan", { DEPLOY_COMMAND: "verify" }), 1);
+	const log = gunzipSync(
+		Buffer.from(h.logSecret().data["output.log.gz"], "base64"),
+	).toString("utf8");
+	assert.match(log, /ERR_MODULE_NOT_FOUND[\s\S]*app-source-absent-dependency/u);
+	assert.doesNotMatch(
+		JSON.stringify(h.receipt()),
+		/app-source-absent-dependency/u,
+	);
+});
+
+test("#5506 Apply runs only the executor commit its Plan recorded", (t) => {
+	const tag = { DEPLOY_COMMAND: "deploy", DEPLOY_VERSION: "v1.2.3" };
+	const h = harness();
+	t.after(h.cleanup);
+	assert.equal(h.run("plan", tag), 0, h.receipt().error);
+	assert.deepEqual(
+		[...h.output().matchAll(/^executor_sha=(.*)$/gmu)].map((line) => line[1]),
+		[executorSha],
+	);
+	const identity = h.output().match(/^release_identity=([a-f0-9]{64})$/mu)[1];
+	for (const changed of [otherSha, sourceSha]) {
 		assert.equal(
 			h.run("apply", {
 				...tag,
@@ -7285,93 +7452,22 @@ test("#5442 Apply runs only the executor commit its Plan recorded", (t) => {
 	}
 });
 
-test("#5442 the App source executor forwards a runner cancellation to the private accept process", async (t) => {
-	const h = harness({ acceptance: true, appExecutor: true });
+test("#5506 an inherited AGENT_INFRA_DISPATCH_SHA is ignored", (t) => {
+	const h = harness();
 	t.after(h.cleanup);
-	const marker = join(h.env().RUNNER_TEMP, "signal");
-	const child = spawn(
-		"bash",
-		["-c", 'exec "$1" "$2" plan', "step", process.execPath, deployScript],
-		{
-			env: h.env({ DEPLOY_COMMAND: "accept", SIGNAL_TEST_MARKER: marker }),
-			stdio: "ignore",
-		},
+	assert.equal(
+		h.run("plan", {
+			DEPLOY_COMMAND: "verify",
+			AGENT_INFRA_DISPATCH_SHA: otherSha,
+		}),
+		0,
+		h.receipt().error,
 	);
-	t.after(() => child.kill());
-	const exit = once(child, "exit");
-	for (
-		let i = 0;
-		!existsSync(marker) && i < 300 && child.exitCode === null;
-		i++
-	)
-		await delay(100);
-	assert.ok(existsSync(marker));
-	child.kill("SIGINT");
-	assert.equal((await exit)[0], 1);
-	assert.equal(readFileSync(`${marker}.received`, "utf8"), "cleaned");
-	assert.equal(h.receipt().accept.passed, false);
-	assert.deepEqual(h.receipt().executor, appSourceExecutor);
+	assert.deepEqual(h.receipt().executor, dispatchExecutor);
 });
 
-test("#5442 an App source executor that writes no receipt still names it in the failure receipt", (t) => {
-	const h = harness({ appExecutor: true, acceptance: true, logStorage: true });
-	t.after(h.cleanup);
-	writeFileSync(
-		join(
-			h.root,
-			"app-executor-fixture",
-			"deploy",
-			"ack",
-			"production-deploy.ts",
-		),
-		"process.exit(3);\n",
-	);
-	for (const extra of [
-		{ DEPLOY_COMMAND: "deploy", DEPLOY_VERSION: "v1.2.3" },
-		{ DEPLOY_COMMAND: "diff", DEPLOY_VERSION: "v1.2.3" },
-		{ DEPLOY_COMMAND: "verify" },
-		{ DEPLOY_COMMAND: "accept" },
-	]) {
-		assert.equal(h.run("plan", extra), 1, extra.DEPLOY_COMMAND);
-		const receipt = h.receipt();
-		assert.match(
-			receipt.error,
-			/^DEPLOY_EXECUTOR_FAILED: /u,
-			extra.DEPLOY_COMMAND,
-		);
-		assert.deepEqual(receipt.executor, appSourceExecutor, extra.DEPLOY_COMMAND);
-		assert.deepEqual(h.executorCalls(), []);
-	}
-});
-
-test("#5442 a failure before the App source executor starts keeps the dispatch executor in the receipt", (t) => {
-	// Root removes files from a read-only directory, so this preparation failure only holds for other users.
-	if (process.getuid?.() === 0) return;
-	const h = harness({ appExecutor: true, logStorage: true });
-	t.after(h.cleanup);
-	const directory = appExecutorDirectory(h);
-	mkdirSync(directory);
-	writeFileSync(join(directory, "left-over"), "");
-	chmodSync(directory, 0o500);
-	try {
-		// h.run clears the directory first, so this run starts the executor directly.
-		const result = spawnSync(process.execPath, [deployScript, "plan"], {
-			env: h.env({ DEPLOY_COMMAND: "verify" }),
-			encoding: "utf8",
-		});
-		assert.equal(result.status, 1, result.stderr);
-		const receipt = h.receipt();
-		assert.match(receipt.error, /^DEPLOY_FAILED: /u);
-		assert.deepEqual(receipt.executor, dispatchExecutor);
-		assert.equal(existsSync(join(directory, "workspace")), false);
-		assert.deepEqual(h.executorCalls(), []);
-	} finally {
-		chmodSync(directory, 0o700);
-	}
-});
-
-test("#5442 status, rollback and retirement keep the dispatch executor", (t) => {
-	const h = harness({ appExecutor: true });
+test("#5506 status, rollback and retirement keep the dispatch executor and load nothing from the App source", (t) => {
+	const h = harness();
 	t.after(h.cleanup);
 	for (const extra of [
 		{ DEPLOY_COMMAND: "status" },
@@ -7379,13 +7475,14 @@ test("#5442 status, rollback and retirement keep the dispatch executor", (t) => 
 	]) {
 		assert.equal(h.run("plan", extra), 0, h.receipt().error);
 		assert.deepEqual(h.receipt().executor, dispatchExecutor);
-		assert.equal(existsSync(appExecutorDirectory(h)), false);
+		assert.equal(h.receipt().appModules, undefined);
+		assert.equal(existsSync(appChart(h)), false);
 	}
 	assert.equal(h.networkInputs().at(-1).chartDir, executorChart);
 });
 
-test("#5442 only deploy, diff, verify and accept select the App source executor", () => {
-	assert.deepEqual(commands.filter(usesAppExecutor), [
+test("#5506 only deploy, diff, verify and accept load App source modules", () => {
+	assert.deepEqual(commands.filter(usesAppSource), [
 		"diff",
 		"deploy",
 		"verify",
@@ -7393,35 +7490,30 @@ test("#5442 only deploy, diff, verify and accept select the App source executor"
 	]);
 });
 
-test("#5442 a tag whose source predates the App source executor keeps the dispatch executor", (t) => {
-	const h = harness();
-	t.after(h.cleanup);
-	assert.equal(
-		h.run("plan", { DEPLOY_COMMAND: "deploy", DEPLOY_VERSION: "v1.2.3" }),
-		0,
-		h.receipt().error,
-	);
-	assert.deepEqual(h.receipt().executor, {
-		...dispatchExecutor,
-		relation: "dispatch-transition",
-	});
-	assert.equal(h.networkInputs().at(-1).chartDir, executorChart);
-	assert.equal(existsSync(appExecutorDirectory(h)), false);
-	assert.equal(h.output().match(/^deploy_identity=/gmu)?.length, 1);
-});
-
-test("#5442 an App source off protected main or with a mismatched checkout never runs its executor", (t) => {
-	const refused = (h) => {
-		assert.equal(existsSync(appExecutorDirectory(h)), false);
-		assert.deepEqual(h.calls(), []);
-		assert.deepEqual(h.executorCalls(), []);
+test("#5506 an App source off protected main or with a mismatched checkout is refused before any App module loads", (t) => {
+	const refused = (h, label) => {
+		assert.equal(h.receipt().appModules, undefined, label);
+		assert.equal(existsSync(appChart(h)), false, label);
+		assert.deepEqual(h.calls(), [], label);
+		assert.deepEqual(h.executorCalls(), [], label);
 	};
-	const off = harness({
-		appExecutor: true,
-		logStorage: true,
-		sourceAncestry: "diverged",
-	});
+	const off = harness({ logStorage: true, sourceAncestry: "diverged" });
 	t.after(off.cleanup);
+	for (const extra of [
+		{ DEPLOY_COMMAND: "deploy", DEPLOY_VERSION: "v1.2.3" },
+		{ DEPLOY_COMMAND: "diff", DEPLOY_VERSION: "v1.2.3" },
+		{ DEPLOY_COMMAND: "verify" },
+		{ DEPLOY_COMMAND: "accept" },
+	]) {
+		assert.equal(off.run("plan", extra), 1, extra.DEPLOY_COMMAND);
+		assert.match(
+			off.receipt().error,
+			/^DEPLOY_VERSION_INVALID: (tag|App) source is not on main/u,
+			extra.DEPLOY_COMMAND,
+		);
+		assert.deepEqual(off.receipt().executor, dispatchExecutor);
+		refused(off, extra.DEPLOY_COMMAND);
+	}
 	assert.equal(off.run("plan", { DEPLOY_COMMAND: "verify" }), 1);
 	assert.ok(
 		off
@@ -7429,33 +7521,8 @@ test("#5442 an App source off protected main or with a mismatched checkout never
 			.error.startsWith("DEPLOY_VERSION_INVALID: App source is not on main"),
 		off.receipt().error,
 	);
-	refused(off);
-	assert.equal(
-		off.run("plan", { DEPLOY_COMMAND: "deploy", DEPLOY_VERSION: "v1.2.3" }),
-		1,
-	);
-	assert.match(off.receipt().error, /DEPLOY_VERSION_INVALID/u);
-	refused(off);
 
-	// A source that predates the App source executor is checked against main too.
-	const older = harness({ logStorage: true, sourceAncestry: "diverged" });
-	t.after(older.cleanup);
-	for (const extra of [
-		{ DEPLOY_COMMAND: "deploy", DEPLOY_VERSION: "v1.2.3" },
-		{ DEPLOY_COMMAND: "verify" },
-		{ DEPLOY_COMMAND: "accept" },
-	]) {
-		assert.equal(older.run("plan", extra), 1, extra.DEPLOY_COMMAND);
-		assert.match(
-			older.receipt().error,
-			/^DEPLOY_VERSION_INVALID: (tag|App) source is not on main/u,
-			extra.DEPLOY_COMMAND,
-		);
-		assert.deepEqual(older.receipt().executor, dispatchExecutor);
-		refused(older);
-	}
-
-	const moved = harness({ appExecutor: true, logStorage: true });
+	const moved = harness({ logStorage: true });
 	t.after(moved.cleanup);
 	assert.equal(
 		moved.run("plan", { DEPLOY_COMMAND: "verify", TEST_SOURCE_HEAD: otherSha }),
@@ -7466,32 +7533,10 @@ test("#5442 an App source off protected main or with a mismatched checkout never
 		Buffer.from(moved.logSecret().data["output.log.gz"], "base64"),
 	).toString("utf8");
 	assert.match(log, /SOURCE_COMMIT_MISMATCH/u);
-	refused(moved);
+	refused(moved, "moved");
 });
 
-test("#5442 an App source executor refuses other commands and a different App source", (t) => {
-	const h = harness();
-	t.after(h.cleanup);
-	assert.equal(
-		h.run("plan", {
-			DEPLOY_COMMAND: "status",
-			AGENT_INFRA_DISPATCH_SHA: otherSha,
-		}),
-		1,
-	);
-	assert.match(h.receipt().error, /DEPLOY_EXECUTOR_SOURCE_INVALID/u);
-	assert.equal(
-		h.run("plan", {
-			DEPLOY_COMMAND: "verify",
-			AGENT_INFRA_DISPATCH_SHA: otherSha,
-		}),
-		1,
-	);
-	assert.match(h.receipt().error, /DEPLOY_RELEASE_MOVED/u);
-	assert.deepEqual(h.calls(), []);
-});
-
-test("#5442 the receipt summary names the dispatch and executor commits", () => {
+test("#5506 the receipt summary names the dispatch commit and the App source modules", () => {
 	const receipt = {
 		schemaVersion: 1,
 		kind: "agent-infra-production-deploy",
@@ -7500,25 +7545,23 @@ test("#5442 the receipt summary names the dispatch and executor commits", () => 
 		steps: [],
 		passed: true,
 	};
-	for (const [relation, text] of [
-		["app-source", "App source"],
-		[
-			"dispatch-transition",
-			"dispatch commit; the App source predates its own executor",
-		],
-		["dispatch", "dispatch commit"],
-	]) {
-		const markdown = summaryMarkdown({
-			...receipt,
-			executor: { dispatchSha: executorSha, sha: sourceSha, relation },
-		});
-		assert.ok(markdown.includes(`| Dispatch commit | ${executorSha} |`));
-		assert.ok(
-			markdown.includes(`| Executor commit | ${sourceSha} (${text}) |`),
-			relation,
-		);
-	}
-	assert.doesNotMatch(summaryMarkdown(receipt), /Executor commit/u);
+	const markdown = summaryMarkdown({
+		...receipt,
+		sourceSha,
+		executor: dispatchExecutor,
+		appModules,
+	});
+	assert.ok(markdown.includes(`| Dispatch commit | ${executorSha} |`));
+	assert.ok(
+		markdown.includes(
+			`| App source SHA | ${sourceSha} |\n| App source modules | ${appModules.join(", ")} |\n`,
+		),
+	);
+	assert.doesNotMatch(markdown, /Executor commit/u);
+	assert.doesNotMatch(
+		summaryMarkdown(receipt),
+		/Executor commit|Dispatch commit|App source modules/u,
+	);
 });
 
 test("#4630 failure to read the final revision keeps the original verify error", (t) => {
@@ -9972,7 +10015,9 @@ test("#5443 a Plan whose App source dependencies fail after it kept the executor
 	);
 	const receipt = h.receipt();
 	assert.equal(receipt.error, "DEPLOY_COMMAND_FAILED: pnpm install exited 37");
-	assert.equal(receipt.executor.relation, "dispatch-transition");
+	assert.equal(receipt.executor.relation, "dispatch");
+	// The scripts load only after the dependencies they import are installed.
+	assert.deepEqual(receipt.appModules, ["deploy/ack/chart"]);
 	assert.deepEqual(receipt.offlineChecks, [
 		"deployment-repository",
 		"executor",

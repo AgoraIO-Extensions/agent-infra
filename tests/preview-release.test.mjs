@@ -1931,7 +1931,7 @@ test("unfinished bootstrap resolves its branch from the original protected Prepa
 	}
 });
 
-test("#5442 an App source executor resolves an unfinished bootstrap by its dispatch commit", (t) => {
+test("#5506 an unfinished bootstrap resolves by the dispatch commit and ignores an inherited dispatch SHA", (t) => {
 	const f = fixture(t);
 	const definition = {
 		id: 99,
@@ -1982,12 +1982,10 @@ test("#5442 an App source executor resolves an unfinished bootstrap by its dispa
 		);
 		return paths;
 	};
-	const appExecutor = {
-		...f.env,
-		GITHUB_SHA: "f".repeat(40),
-		AGENT_INFRA_DISPATCH_SHA: main,
-	};
-	assert.deepEqual(reads(appExecutor), reads(f.env));
+	assert.deepEqual(
+		reads({ ...f.env, AGENT_INFRA_DISPATCH_SHA: "f".repeat(40) }),
+		reads(f.env),
+	);
 });
 
 test("a disposable Prepare artifact may be replaced by a later failed attempt of the same dispatch", (t) => {
@@ -2271,7 +2269,7 @@ else process.stdout.write(JSON.stringify(require("./read-responses.json")[endpoi
 	assert.equal(existsSync(output), false);
 });
 
-test("#5442 an App source executor restores the installed release by its dispatch commit", async (t) => {
+test("#5506 the dispatch executor restores the installed release by its dispatch commit", async (t) => {
 	const f = fixture(t);
 	await f.execute();
 	const release = JSON.parse(readFileSync(f.output, "utf8"));
@@ -2316,12 +2314,7 @@ test("#5442 an App source executor restores the installed release by its dispatc
 			return f.actions.api(path, paginate);
 		},
 	};
-	const appExecutor = {
-		...f.env,
-		GITHUB_SHA: "f".repeat(40),
-		AGENT_INFRA_DISPATCH_SHA: main,
-	};
-	installedPreviewRelease(output, state, appExecutor, actions);
+	installedPreviewRelease(output, state, f.env, actions);
 	assert.deepEqual(JSON.parse(readFileSync(output, "utf8")), release);
 	assert.equal(readPaths.length, 4);
 });

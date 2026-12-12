@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { parseAllDocuments } from "yaml";
@@ -221,7 +221,8 @@ export async function signedRequest(cluster: Cluster, release: Release, items: P
 	return { request, targets: items.map((item) => ({ ...item, origin: deployerOrigin })) };
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+// The private entry starts this file through the link beside the composed App chart (ADR-0069).
+if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
 	try {
 		const output = await main(process.argv.slice(2));
 		process.stdout.write(output + "\n");
