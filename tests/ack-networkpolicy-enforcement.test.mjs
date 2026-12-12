@@ -2888,6 +2888,15 @@ test("published historical Workers pass explicit and atomic rollback without a D
 		await mkdir(join(verifier, file, ".."), { recursive: true });
 		await copyFile(join(root, file), join(verifier, file));
 	}
+	// Keep this fixture's Worker caller unaudited whatever the real tree registers.
+	const unauditedCaller = join(
+		verifier,
+		"apps/platform-worker/src/workload-public-route.ts",
+	);
+	await writeFile(
+		unauditedCaller,
+		`${await readFile(unauditedCaller, "utf8")}\n// test-only unaudited Worker caller\n`,
+	);
 	for (const file of [
 		"node_modules",
 		"deploy/ack/chart/files/worker-network-fields.mjs",
@@ -3772,6 +3781,52 @@ if(process.env.TEST_PROBE_REPLIES && a.includes("ls-tree") && refs.includes(a[a.
 		);
 		await writeFile(source, content);
 	}
+});
+
+// #5532: the tree audited for 0e07b0f8..0c9b3767 stays registered as written.
+test("the audited Worker network mapping of 0c9b3767 stays registered", async () => {
+	const gate = await readFile(
+		new URL("../deploy/ack/networkpolicy-enforcement.mjs", import.meta.url),
+		"utf8",
+	);
+	const block = (start, end) => {
+		const index = gate.indexOf(start);
+		assert.ok(index >= 0, start);
+		return gate.slice(index, gate.indexOf(end, index));
+	};
+	const sources = block("const workerNetworkSources = [", "];")
+		.match(/"[^"]+"/g)
+		.map((value) => JSON.parse(value));
+	const registered = block(
+		"const historicalWorkerNetworkMappings = new Set([",
+		"]);",
+	)
+		.match(/"[a-f0-9]{64}"/g)
+		.map((value) => JSON.parse(value));
+	// The gate hashes the trimmed `git ls-tree -r <ref> -- <sources>` output.
+	const records = (
+		await readFile(
+			new URL(
+				"./fixtures/networkpolicy-worker-mapping-d6d681ed.txt",
+				import.meta.url,
+			),
+			"utf8",
+		)
+	).trim();
+	const entries = records.split("\n");
+	assert.ok(
+		entries.every((entry) => /^100644 blob [a-f0-9]{40}\t/u.test(entry)),
+	);
+	assert.deepEqual(
+		entries.map((entry) => entry.split("\t")[1]).toSorted(),
+		sources.toSorted(),
+	);
+	const mapping = createHash("sha256").update(records).digest("hex");
+	assert.equal(
+		mapping,
+		"d6d681ed8beff1619b2192df764e08a35a4a83438c815eb30af0504d499551d3",
+	);
+	assert.ok(registered.includes(mapping));
 });
 
 test("a headless executor archive must match the real release checkout and its own files", async (t) => {
