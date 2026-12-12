@@ -1055,6 +1055,10 @@ if (process.argv[2] && process.argv[2] !== "-") writeFileSync(process.argv[2], "
 			else symlinkSync(original, join(ack, file));
 		}
 		symlinkSync(
+			join(dirname(deployScript), "external-service-acceptance"),
+			join(ack, "external-service-acceptance"),
+		);
+		symlinkSync(
 			join(dirname(deployScript), "../release"),
 			join(workspace, "deploy/release"),
 		);
