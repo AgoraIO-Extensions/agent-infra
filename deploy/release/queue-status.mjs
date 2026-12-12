@@ -23,13 +23,16 @@ function usesQueue(target, command) {
 	return commands.includes(command);
 }
 
+// Agent volume Apply runs in its own maintenance workflow and shares the production write queue (workflow Spec §10.3.5).
+const productionWorkflows = [".github/workflows/deploy-production.yml", ".github/workflows/maintain-agent-volumes.yml"];
+
 export function readQueue(id, api = github, reader = defaultReader()) {
 	assert(/^[1-9]\d*$/.test(id), "Expected an Actions run ID");
 	const run = api("actions/runs/" + id);
 	const path = run.path?.split("@")[0];
-	assert([".github/workflows/deploy-production.yml", ".github/workflows/deploy-preview.yml"].includes(path) &&
+	assert([...productionWorkflows, ".github/workflows/deploy-preview.yml"].includes(path) &&
 		run.repository?.full_name === "AgoraIO-Extensions/agent-infra" && run.head_branch === "main", "Expected a main deployment workflow");
-	const target = path.endsWith("deploy-production.yml") ? "production" : /^deploy-preview \| (p[1-5]) \|/.exec(run.display_title)?.[1];
+	const target = productionWorkflows.includes(path) ? "production" : /^deploy-preview \| (p[1-5]) \|/.exec(run.display_title)?.[1];
 	assert(target, "Unknown queue target");
 	const reasons = [];
 	if (run.conclusion === "cancelled") {
@@ -82,21 +85,28 @@ export function errorCodes(text = "") {
 	return [...new Set(codes)];
 }
 
-function targetRuns(target, api) {
-	const file = target === "production" ? "deploy-production.yml" : "deploy-preview.yml";
+function mainRuns(file, api) {
 	// Keep branch filtering local because GitHub caps filtered searches at 1,000 runs.
 	const pages = api(`actions/workflows/${file}/runs?per_page=100`, [
 		"--paginate", "--jq",
 		"{total_count, workflow_runs: [.workflow_runs[] | {id, head_branch, display_title, status, conclusion, created_at, run_started_at, updated_at, run_attempt}]} | tojson",
 	]);
-	const runs = completeListing(pages, "workflow_runs", "Deployment workflow run listing is incomplete");
-	return runs
-		.filter((run) => run.head_branch === "main")
+	return completeListing(pages, "workflow_runs", "Deployment workflow run listing is incomplete")
+		.filter((run) => run.head_branch === "main");
+}
+
+// A finished Agent volume Apply deployed nothing, so only an active one counts; it waits for or holds the production queue.
+const activeVolumeApply = (run) => run.display_title?.split(" | ").at(-1) === "agent-volume-apply" && run.status !== "completed";
+
+function targetRuns(target, api) {
+	const runs = mainRuns(target === "production" ? "deploy-production.yml" : "deploy-preview.yml", api)
 		.filter((run) => target === "production" || run.display_title?.startsWith(`deploy-preview | ${target} |`))
 		.filter((run) => {
 			const command = run.display_title?.split(" | ").at(-1);
 			return usesQueue(target, command) && (command !== "agent-volume-apply" || run.status !== "completed");
 		});
+	if (target !== "production") return runs;
+	return [...mainRuns("maintain-agent-volumes.yml", api).filter(activeVolumeApply), ...runs];
 }
 
 function failureDetail(run, api, logs) {

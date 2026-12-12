@@ -789,12 +789,9 @@ test("production deploy runs only trusted main code with OIDC on the deploy runn
     ["forward publication with raw target input", (w) => { w.on.workflow_dispatch.inputs.publication_forward.type = "string"; }],
     ["forward publication without plan binding", (w) => { delete w.jobs.plan.outputs.publication_forward; }],
     ["forward publication skips approval", (w) => { w.jobs.apply.if = w.jobs.apply.if.replace("&& !inputs.publication_forward && needs.plan.outputs.approval_required", "&& needs.plan.outputs.approval_required"); }],
-    ["agent volume apply outside the production queue", (w) => { w.concurrency.group = w.concurrency.group.replace(" || inputs.command == 'agent-volume-apply'", ""); }],
-    ["agent volume plan enters the production write queue", (w) => { w.concurrency.group = w.concurrency.group.replace("inputs.command == 'agent-volume-apply'", "inputs.command == 'agent-volume-apply' || inputs.command == 'agent-volume-plan'"); }],
-    ["retirement apply outside the production queue", (w) => { w.concurrency.group = w.concurrency.group.replace(" || inputs.command == 'retirement-apply'", ""); }],
-    ["retirement plan enters the production write queue", (w) => { w.concurrency.group = w.concurrency.group.replace("inputs.command == 'retirement-apply'", "inputs.command == 'retirement-apply' || inputs.command == 'retirement-plan'"); }],
-    ["retirement apply can skip approval", (w) => { w.jobs.apply.if = w.jobs.apply.if.replace(" && inputs.command != 'retirement-apply'", ""); }],
-    ["retirement apply loses native Plan input", (w) => { delete w.jobs.apply.steps.find(step => step.name === "Apply").env.DEPLOY_RETIREMENT_PLAN; }],
+    ["agent volume command in the deploy workflow", (w) => { w.on.workflow_dispatch.inputs.command.options.push("agent-volume-apply"); }],
+    ["retirement command in the deploy workflow", (w) => { w.on.workflow_dispatch.inputs.command.options.push("retirement-apply"); }],
+    ["agent volume input in the deploy workflow", (w) => { w.on.workflow_dispatch.inputs.agent_volume_reference = {type: "string", required: false, default: ""}; }],
     ["changed production queue", (w) => { w.concurrency.group = "production-other"; }],
     ["cancel an active deployment", (w) => { w.concurrency["cancel-in-progress"] = true; }],
     ["apply waits for its own workflow", (w) => { w.jobs.apply.concurrency = {group: "deploy-production"}; }],
@@ -827,7 +824,7 @@ test("production deploy runs only trusted main code with OIDC on the deploy runn
     const workflows = await actualWorkflows();
     mutate(workflows["ci.yml"]);
     assert.ok(validateWorkflowDocuments(workflows).some((error) => error.includes("only protected production, preview, isolated maintenance and isolated publication assembly jobs") ||
-      error.includes("only the deploy-production plan and apply jobs may use the production Environment")), name);
+      error.includes("only the deploy-production and Agent volume maintenance plan and apply jobs may use the production Environment")), name);
   }
 });
 
@@ -850,6 +847,48 @@ test("keeps isolated maintenance on protected main and the original 4405 queue",
   const workflows = await actualWorkflows();
   workflows["ci.yml"].jobs.ci.environment = "ack-4405-maintenance";
   assert.ok(validateWorkflowDocuments(workflows).some(error => error.includes("4405 Environment")));
+});
+
+test("Agent volume maintenance runs only from protected main, keeps its Environments and shares the production write queue", async () => {
+  const original = await actualWorkflows();
+  const step = (w, job, name) => w.jobs[job].steps.find((entry) => entry.name === name);
+  for (const [name, mutate] of [
+    ["any ref", (w) => { w.jobs.plan.if = "true"; }],
+    ["push trigger", (w) => { w.on.push = {}; }],
+    ["new command", (w) => { w.on.workflow_dispatch.inputs.command.options.push("agent-volume-delete"); }],
+    ["unbounded reference", (w) => { w.on.workflow_dispatch.inputs.agent_volume_reference.type = "choice"; }],
+    ["apply leaves the production queue", (w) => { w.concurrency.group = "${{ format('read-agent-volumes-{0}', github.run_id) }}"; }],
+    ["plan enters the production queue", (w) => { w.concurrency.group = w.concurrency.group.replace("inputs.command == 'agent-volume-apply'", "inputs.command != 'agent-volume-status'"); }],
+    ["separate write queue", (w) => { w.concurrency.group = "deploy-production-volumes"; }],
+    ["cancel an active write", (w) => { w.concurrency["cancel-in-progress"] = true; }],
+    ["apply in the approval Environment", (w) => { w.jobs.apply.environment = "production-approval"; }],
+    ["approval in the production Environment", (w) => { w.jobs.approve.environment = "production"; }],
+    ["approval without review Environment", (w) => { delete w.jobs.approve.environment; }],
+    ["apply without approval", (w) => { w.jobs.apply.if = w.jobs.apply.if.replace("needs.approve.result == 'success' && ", ""); }],
+    ["apply without approval result", (w) => { delete step(w, "apply", "Apply").env.APPROVAL_RESULT; }],
+    ["executor binding from a dispatch input", (w) => { step(w, "apply", "Apply").env.PLANNED_EXECUTOR_SHA = "${{ inputs.agent_volume_reference }}"; }],
+    ["hosted plan", (w) => { w.jobs.plan["runs-on"] = "ubuntu-24.04"; }],
+    ["GitHub Secret", (w) => { step(w, "plan", "Plan").env.KUBECONFIG_DATA = "${{ secrets.KUBECONFIG }}"; }],
+    ["extra step", (w) => { w.jobs.plan.steps.push({run: "env"}); }],
+  ]) {
+    const workflows = structuredClone(original);
+    mutate(workflows["maintain-agent-volumes.yml"]);
+    assert.ok(validateWorkflowDocuments(workflows).some((error) => error.startsWith("Agent volume maintenance")), name);
+  }
+  // GitHub compares Environment names case-insensitively, in the string and the object form.
+  for (const [environment, message] of [
+    ["production-approval", "may use the production-approval Environment"],
+    ["production", "may use the production Environment"],
+    ["Production-Approval", "may use the production-approval Environment"],
+    ["PRODUCTION", "may use the production Environment"],
+    [{name: "production-approval"}, "may use the production-approval Environment"],
+    [{name: "Production", url: "https://example.com"}, "may use the production Environment"],
+    [{name: "PRODUCTION-APPROVAL"}, "may use the production-approval Environment"],
+  ]) {
+    const workflows = structuredClone(original);
+    workflows["ci.yml"].jobs.ci.environment = environment;
+    assert.ok(validateWorkflowDocuments(workflows).some((error) => error.startsWith("ci.yml/ci:") && error.includes(message)), JSON.stringify(environment));
+  }
 });
 
 test("isolated receivers cannot widen their operations, source, material access or write queue", async () => {
@@ -895,7 +934,12 @@ test("p1 status accepts only trusted protected main and a read-only executor on 
 test("production and preview writes share target queues while reads stay run-scoped", async () => {
   const workflows = await actualWorkflows();
   assert.deepEqual(workflows["deploy-production.yml"].concurrency, {
-    group: "${{ github.ref == 'refs/heads/main' && (inputs.command == 'deploy' || inputs.command == 'rollback' || inputs.command == 'accept' || inputs.command == 'retirement-apply' || inputs.command == 'agent-volume-apply') && 'deploy-production' || format('read-production-{0}', github.run_id) }}",
+    group: "${{ github.ref == 'refs/heads/main' && (inputs.command == 'deploy' || inputs.command == 'rollback' || inputs.command == 'accept') && 'deploy-production' || format('read-production-{0}', github.run_id) }}",
+    "cancel-in-progress": false,
+  });
+  // #5508 AC-4: Agent volume Apply joins the same production write queue; Plan and Status stay run-scoped.
+  assert.deepEqual(workflows["maintain-agent-volumes.yml"].concurrency, {
+    group: "${{ github.ref == 'refs/heads/main' && inputs.command == 'agent-volume-apply' && 'deploy-production' || format('read-agent-volumes-{0}', github.run_id) }}",
     "cancel-in-progress": false,
   });
   assert.deepEqual(workflows["deploy-preview.yml"].concurrency, {

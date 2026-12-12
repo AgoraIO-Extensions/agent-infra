@@ -280,8 +280,8 @@ test("Apply classifies second-lock refusals and Status keeps the original starte
 });
 
 test("named production commands only take the approved manifest or native Plan reference", async () => {
-	const { parseInputs, writes } = await import(
-		"../deploy/ack/production-deploy.ts"
+	const { parseAgentVolumeInputs } = await import(
+		"../deploy/ack/agent-volume-maintenance.ts"
 	);
 	const { approvedAgentVolumeBatch } = await import(
 		"../deploy/ack/production-agent-volume-reclamation.ts"
@@ -289,20 +289,24 @@ test("named production commands only take the approved manifest or native Plan r
 	const manifest = `4985/${approvedAgentVolumeBatch.sha256}`;
 	const plan = `4985/12/1/34/${"a".repeat(64)}`;
 	const planInput = {
-		DEPLOY_COMMAND: "agent-volume-plan",
-		DEPLOY_AGENT_VOLUME_REFERENCE: manifest,
+		AGENT_VOLUME_COMMAND: "agent-volume-plan",
+		AGENT_VOLUME_REFERENCE: manifest,
 	};
-	assert.equal(parseInputs(planInput).command, "agent-volume-plan");
-	assert.equal(
-		parseInputs({ ...planInput, DEPLOY_COMMAND: "agent-volume-status" })
-			.command,
-		"agent-volume-status",
+	assert.deepEqual(parseAgentVolumeInputs(planInput), {
+		command: "agent-volume-plan",
+	});
+	assert.deepEqual(
+		parseAgentVolumeInputs({
+			...planInput,
+			AGENT_VOLUME_COMMAND: "agent-volume-status",
+		}),
+		{ command: "agent-volume-status" },
 	);
 	assert.deepEqual(
-		parseInputs({
-			DEPLOY_COMMAND: "agent-volume-apply",
-			DEPLOY_AGENT_VOLUME_REFERENCE: plan,
-		}).agentVolumePlan,
+		parseAgentVolumeInputs({
+			AGENT_VOLUME_COMMAND: "agent-volume-apply",
+			AGENT_VOLUME_REFERENCE: plan,
+		}).plan,
 		{
 			run: 12,
 			attempt: 1,
@@ -311,15 +315,17 @@ test("named production commands only take the approved manifest or native Plan r
 		},
 	);
 	for (const invalid of [
-		{ ...planInput, DEPLOY_AGENT_VOLUME_REFERENCE: `4985/${"b".repeat(64)}` },
-		{ ...planInput, DEPLOY_HELM_COMMIT: "a".repeat(40) },
-		{ ...planInput, DEPLOY_COMMAND: "agent-volume-apply" },
-		{ ...planInput, DEPLOY_COMMAND: "rollback" },
+		{ ...planInput, AGENT_VOLUME_REFERENCE: `4985/${"b".repeat(64)}` },
+		{ ...planInput, AGENT_VOLUME_COMMAND: "agent-volume-apply" },
+		{ ...planInput, AGENT_VOLUME_REFERENCE: plan },
+		{ ...planInput, AGENT_VOLUME_COMMAND: "rollback" },
+		{ ...planInput, AGENT_VOLUME_COMMAND: "retirement-apply" },
+		{ AGENT_VOLUME_REFERENCE: manifest },
 	])
-		assert.throws(() => parseInputs(invalid), /DEPLOY_INPUT_INVALID/u);
-	assert.equal(writes("agent-volume-plan"), false);
-	assert.equal(writes("agent-volume-status"), false);
-	assert.equal(writes("agent-volume-apply"), true);
+		assert.throws(
+			() => parseAgentVolumeInputs(invalid),
+			/^Error: AGENT_VOLUME_INPUT_INVALID$/u,
+		);
 });
 
 test("production operations reject unprotected branches and foreign workflow sources", async () => {
@@ -334,7 +340,7 @@ test("production operations reject unprotected branches and foreign workflow sou
 		GITHUB_REF_PROTECTED: "true",
 		GITHUB_EVENT_NAME: "workflow_dispatch",
 		GITHUB_WORKFLOW_REF:
-			"AgoraIO-Extensions/agent-infra/.github/workflows/deploy-production.yml@refs/heads/main",
+			"AgoraIO-Extensions/agent-infra/.github/workflows/maintain-agent-volumes.yml@refs/heads/main",
 		GITHUB_SHA: "a".repeat(40),
 		GITHUB_RUN_ID: "56",
 		GITHUB_RUN_ATTEMPT: "1",
@@ -347,10 +353,16 @@ test("production operations reject unprotected branches and foreign workflow sou
 		{ GITHUB_EVENT_NAME: "pull_request_target" },
 		{
 			GITHUB_WORKFLOW_REF: env.GITHUB_WORKFLOW_REF.replace(
-				"deploy-production",
+				"maintain-agent-volumes",
 				"other",
 			),
 		},
+		// #5508: the deploy workflow no longer runs Agent volume operations.
+		{
+			GITHUB_WORKFLOW_REF:
+				"AgoraIO-Extensions/agent-infra/.github/workflows/deploy-production.yml@refs/heads/main",
+		},
+		{ GITHUB_RUN_ATTEMPT: "2" },
 	])
 		assert.throws(
 			() => requireAgentVolumeExecutor({ ...env, ...changed }),
@@ -458,29 +470,163 @@ test("a foreign dispatch fails before opening any production connection and reda
 	const { mkdtemp, readFile, rm } = await import("node:fs/promises");
 	const { tmpdir } = await import("node:os");
 	const { join } = await import("node:path");
-	const { main } = await import("../deploy/ack/production-deploy.ts");
+	const { main } = await import("../deploy/ack/agent-volume-maintenance.ts");
 	const { approvedAgentVolumeBatch } = await import(
 		"../deploy/ack/production-agent-volume-reclamation.ts"
 	);
 	const temp = await mkdtemp(join(tmpdir(), "production-agent-volume-test-"));
 	t.after(() => rm(temp, { recursive: true, force: true }));
+	t.mock.method(console, "error", () => {});
 	assert.equal(
 		await main("plan", {
 			RUNNER_TEMP: temp,
 			GITHUB_REPOSITORY: "synthetic-fork",
 			GITHUB_STEP_SUMMARY: join(temp, "summary.md"),
-			DEPLOY_COMMAND: "agent-volume-plan",
-			DEPLOY_AGENT_VOLUME_REFERENCE: `4985/${approvedAgentVolumeBatch.sha256}`,
+			AGENT_VOLUME_COMMAND: "agent-volume-plan",
+			AGENT_VOLUME_REFERENCE: `4985/${approvedAgentVolumeBatch.sha256}`,
 		}),
 		1,
 	);
 	const receipt = JSON.parse(
-		await readFile(join(temp, "deploy-receipt.json"), "utf8"),
+		await readFile(join(temp, "agent-volume-receipt.json"), "utf8"),
 	);
 	assert.deepEqual(receipt, { stage: "plan-refused" });
 	assert.equal(
 		await readFile(join(temp, "summary.md"), "utf8"),
 		"## Agent volume reclamation: plan-refused\n",
+	);
+});
+
+test("Apply refuses a missing approval or a changed executor before it builds any production credential", async (t) => {
+	const { existsSync } = await import("node:fs");
+	const { mkdtemp, readFile, rm } = await import("node:fs/promises");
+	const { tmpdir } = await import("node:os");
+	const { join } = await import("node:path");
+	const { main } = await import("../deploy/ack/agent-volume-maintenance.ts");
+	const errors = t.mock.method(console, "error", () => {});
+	for (const [changed, code] of [
+		[{ APPROVAL_RESULT: "skipped" }, "AGENT_VOLUME_APPROVAL_REQUIRED"],
+		[
+			{ APPROVAL_RESULT: "success", PLANNED_EXECUTOR_SHA: "b".repeat(40) },
+			"AGENT_VOLUME_EXECUTOR_UNCONFIRMED",
+		],
+	]) {
+		const temp = await mkdtemp(join(tmpdir(), "production-agent-volume-test-"));
+		t.after(() => rm(temp, { recursive: true, force: true }));
+		errors.mock.resetCalls();
+		assert.equal(
+			await main("apply", {
+				GITHUB_REPOSITORY: "AgoraIO-Extensions/agent-infra",
+				GITHUB_REPOSITORY_ID: "12",
+				GITHUB_REPOSITORY_OWNER_ID: "34",
+				GITHUB_REF: "refs/heads/main",
+				GITHUB_REF_PROTECTED: "true",
+				GITHUB_EVENT_NAME: "workflow_dispatch",
+				GITHUB_WORKFLOW_REF:
+					"AgoraIO-Extensions/agent-infra/.github/workflows/maintain-agent-volumes.yml@refs/heads/main",
+				GITHUB_SHA: "a".repeat(40),
+				GITHUB_RUN_ID: "56",
+				GITHUB_RUN_ATTEMPT: "1",
+				RUNNER_TEMP: temp,
+				AGENT_VOLUME_COMMAND: "agent-volume-apply",
+				AGENT_VOLUME_REFERENCE: `4985/12/1/34/${"a".repeat(64)}`,
+				PLANNED_EXECUTOR_SHA: "a".repeat(40),
+				...changed,
+			}),
+			1,
+		);
+		assert.deepEqual(
+			errors.mock.calls.map((call) => call.arguments),
+			[[code]],
+		);
+		assert.deepEqual(
+			JSON.parse(
+				await readFile(join(temp, "agent-volume-receipt.json"), "utf8"),
+			),
+			{ stage: "apply-refused" },
+		);
+		assert.equal(
+			existsSync(join(temp, "agent-volume-executor", "kubeconfig")),
+			false,
+		);
+	}
+});
+
+test("a dispatch commit is accepted while protected main contains it", async () => {
+	const { dispatchOnProtectedMain } = await import(
+		"../deploy/ack/production-agent-volume-reclamation.ts"
+	);
+	const executorSha = "d".repeat(40);
+	const reader = (status) => ({
+		json: (path) => {
+			assert.equal(path, `compare/${executorSha}...main`);
+			return status === undefined ? {} : { status };
+		},
+	});
+	for (const [status, accepted] of [
+		["ahead", true],
+		["identical", true],
+		["behind", false],
+		["diverged", false],
+		[undefined, false],
+	])
+		assert.equal(
+			dispatchOnProtectedMain(reader(status), executorSha),
+			accepted,
+			status,
+		);
+});
+
+test("the public receipt keeps only the stage, digests and counts", async () => {
+	const { agentVolumePublicReceipt, agentVolumeSummary } = await import(
+		"../deploy/ack/production-agent-volume-reclamation.ts"
+	);
+	const counts = {
+		pending: 1,
+		retained: 0,
+		changed: 0,
+		unknown: 1,
+		reconcilable: 0,
+		completed: 0,
+	};
+	const digests = {
+		approvedSha256: "a".repeat(64),
+		policySha256: "b".repeat(64),
+		planSha256: "c".repeat(64),
+	};
+	const reclamation = {
+		...digests,
+		counts,
+		targets: [target],
+		session: "synthetic-session",
+	};
+	const receipt = agentVolumePublicReceipt(
+		"agent-volume-apply",
+		"plan",
+		false,
+		reclamation,
+	);
+	assert.deepEqual(receipt, {
+		stage: "apply-preflight-incomplete",
+		...digests,
+		counts,
+	});
+	const text = JSON.stringify(receipt) + agentVolumeSummary(receipt);
+	for (const secret of [
+		target.name,
+		target.uid,
+		target.agentId,
+		"synthetic-session",
+	])
+		assert.equal(text.includes(secret), false);
+	assert.equal(
+		agentVolumePublicReceipt("agent-volume-status", "plan", true, reclamation)
+			.stage,
+		"status-completed",
+	);
+	assert.deepEqual(
+		agentVolumePublicReceipt("agent-volume-apply", "apply", false),
+		{ stage: "apply-refused" },
 	);
 });
 

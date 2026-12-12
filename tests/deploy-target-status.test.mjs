@@ -5,7 +5,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { errorCodes, targetStatus } from "../deploy/release/queue-status.mjs";
+import {
+	errorCodes,
+	readQueue,
+	targetStatus,
+} from "../deploy/release/queue-status.mjs";
 import { evaluate } from "../scripts/dev-agents/patrol.mjs";
 
 const now = new Date("2026-12-02T06:00:00Z");
@@ -28,6 +32,13 @@ const prod = (id, command, status, conclusion) =>
 	run(
 		id,
 		`workflow_dispatch | deploy-production | ${command}`,
+		status,
+		conclusion,
+	);
+const volume = (id, command, status, conclusion) =>
+	run(
+		id,
+		`workflow_dispatch | maintain-agent-volumes | ${command}`,
 		status,
 		conclusion,
 	);
@@ -60,6 +71,7 @@ function workflowRuns(path, options, runs) {
 
 function fakeApi({
 	production = [],
+	volumes = [],
 	preview = [],
 	publish = [],
 	mirrors = [],
@@ -70,6 +82,8 @@ function fakeApi({
 	return (path, options = []) => {
 		if (path.startsWith("actions/workflows/deploy-production.yml/runs"))
 			return workflowRuns(path, options, production);
+		if (path.startsWith("actions/workflows/maintain-agent-volumes.yml/runs"))
+			return workflowRuns(path, options, volumes);
 		if (path.startsWith("actions/workflows/deploy-preview.yml/runs"))
 			return workflowRuns(path, options, preview);
 		if (path.startsWith("actions/workflows/publish-images.yml/runs"))
@@ -91,52 +105,107 @@ const kinds = (result) =>
 
 test("production sees an active volume Apply without changing deployment history", () => {
 	const sourceSha = "a".repeat(40);
-	const reads = [];
-	const result = targetStatus("production", {
-		api: fakeApi({
-			production: [
-				run(
-					14,
-					"workflow_dispatch | deploy-production | agent-volume-status",
-					"in_progress",
-					null,
-				),
-				run(
-					13,
-					"workflow_dispatch | deploy-production | agent-volume-apply",
-					"queued",
-					null,
-				),
-				run(
-					12,
-					"workflow_dispatch | deploy-production | agent-volume-apply",
-					"completed",
-					"failure",
-				),
-				run(
-					11,
-					"workflow_dispatch | deploy-production | deploy",
-					"completed",
-					"success",
-				),
-			],
-		}),
-		receipts: {
-			read: (id) => {
-				reads.push(id);
-				return JSON.stringify({ passed: true, sourceSha, version: "v0.1.23" });
+	// #5508: Agent volume Apply runs in its maintenance workflow and shares the production write queue.
+	for (const [githubStatus, expected] of [
+		["queued", "queued"],
+		["in_progress", "running"],
+	]) {
+		const reads = [];
+		const result = targetStatus("production", {
+			api: fakeApi({
+				volumes: [
+					volume(15, "agent-volume-status", "in_progress", null),
+					volume(14, "agent-volume-apply", githubStatus, null),
+					volume(13, "agent-volume-apply", "completed", "failure"),
+					{
+						...volume(12, "agent-volume-apply", "queued", null),
+						head_branch: "fix/other",
+					},
+				],
+				production: [
+					// History from before #5508, when the deploy workflow ran it.
+					prod(11, "agent-volume-apply", "completed", "failure"),
+					prod(10, "deploy", "completed", "success"),
+				],
+			}),
+			receipts: {
+				read: (id) => {
+					reads.push(id);
+					return JSON.stringify({
+						passed: true,
+						sourceSha,
+						version: "v0.1.23",
+					});
+				},
 			},
-		},
-		now,
+			now,
+		});
+		assert.equal(result.status, expected);
+		assert.deepEqual(
+			result.active.map(({ run, command, state }) => ({ run, command, state })),
+			[{ run: 14, command: "agent-volume-apply", state: expected }],
+		);
+		assert.deepEqual(result.lastWrite, { run: 10, conclusion: "success" });
+		assert.equal(result.deployed.sourceSha, sourceSha);
+		assert.deepEqual(reads, [10]);
+	}
+});
+
+test("#5508 a run-number read places the maintenance Agent volume Apply in the production queue", () => {
+	const base = {
+		id: 21,
+		run_attempt: 1,
+		path: ".github/workflows/maintain-agent-volumes.yml@refs/heads/main",
+		repository: { full_name: "AgoraIO-Extensions/agent-infra" },
+		head_branch: "main",
+		display_title:
+			"workflow_dispatch | maintain-agent-volumes | agent-volume-apply",
+		conclusion: null,
+	};
+	const read = (fields, jobs) =>
+		readQueue(
+			"21",
+			(path) => {
+				if (path === "actions/runs/21") return { ...base, ...fields };
+				if (jobs && path.startsWith("actions/runs/21/attempts/1/jobs?"))
+					return [{ jobs }];
+				throw new Error(`unexpected ${path}`);
+			},
+			noReceipts,
+		);
+	assert.deepEqual(read({ status: "pending" }), {
+		run: 21,
+		attempt: 1,
+		target: "production",
+		command: "agent-volume-apply",
+		status: "queued",
 	});
-	assert.equal(result.status, "queued");
-	assert.deepEqual(
-		result.active.map(({ run }) => run),
-		[13],
+	for (const [jobs, expected] of [
+		[[{ name: "Plan", status: "in_progress" }], "preparing"],
+		[
+			[
+				{ name: "Plan", status: "completed" },
+				{ name: "Approve", status: "waiting" },
+			],
+			"awaiting_approval",
+		],
+		[[{ name: "Apply", status: "queued" }], "queued"],
+		[[{ name: "Apply", status: "in_progress" }], "running"],
+	])
+		assert.equal(read({ status: "in_progress" }, jobs).status, expected);
+	// Plan and Status are reads outside the queue.
+	assert.equal(
+		read({
+			status: "in_progress",
+			display_title:
+				"workflow_dispatch | maintain-agent-volumes | agent-volume-plan",
+		}).status,
+		"running",
 	);
-	assert.deepEqual(result.lastWrite, { run: 11, conclusion: "success" });
-	assert.equal(result.deployed.sourceSha, sourceSha);
-	assert.deepEqual(reads, [11]);
+	assert.throws(
+		() => read({ status: "queued", head_branch: "fix/other" }),
+		/Expected a main deployment workflow/,
+	);
 });
 
 test("error codes skip echoed scripts and env listings", () => {
@@ -981,6 +1050,16 @@ if (production || path.includes("/actions/workflows/deploy-preview.yml/runs?")) 
 	} else {
 		console.log(JSON.stringify(pages));
 	}
+} else if (path.includes("/actions/workflows/maintain-agent-volumes.yml/runs?")) {
+	console.log(JSON.stringify({ total_count: 1, workflow_runs: [{
+		id: 5_000,
+		head_branch: "main",
+		display_title: "workflow_dispatch | maintain-agent-volumes | agent-volume-apply",
+		status: "queued",
+		conclusion: null,
+		created_at: "2026-12-02T05:30:00Z",
+		run_attempt: 1,
+	}] }));
 } else if (path.includes("/actions/runs/1/attempts/2/jobs?")) {
 	console.log(JSON.stringify([{ jobs: [{ id: 42, name: "write / apply", conclusion: "success" }] }]));
 } else if (path.endsWith("/actions/jobs/42/logs")) {
@@ -1026,7 +1105,11 @@ if (production || path.includes("/actions/workflows/deploy-preview.yml/runs?")) 
 
 	const production = read("0", "production");
 	assert.equal(production.status, 0, production.stderr?.slice(0, 1_200));
-	const { deployed } = JSON.parse(production.stdout);
+	const { deployed, active } = JSON.parse(production.stdout);
+	assert.deepEqual(
+		active.map(({ run, command, state }) => [run, command, state]),
+		[[5_000, "agent-volume-apply", "queued"]],
+	);
 	assert.deepEqual(deployed, {
 		run: 1,
 		unknown: "运行 1 已成功回滚，需通过 status 回读当前版本",
