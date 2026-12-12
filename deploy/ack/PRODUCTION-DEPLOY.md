@@ -272,6 +272,11 @@ Verify 先在关闭该描述符的 App 规划进程计算预期容量，再由�
 
 首次安装此能力沿原身份和部署流程。已验证具名 revision 后，由专用身份采用流程处理切换。
 
+安装工作负载准入和缓存准入时，公共安装入口使用同一正式 chart 与渲染输入。启用普通核对的候选需要保留既定发布
+Service 的 443、4443 和 TLS 引用。工作负载安装器读取活动 release 及可回滚的保留记录，使用 Helm 的 dry-run 核对下一个
+revision 的来源和安装。固定 Worker Deployment 的顶层普通核对注解只接受这些已核对的内容值，其他对象和字段沿现行准入规则。
+安装前再次确认选定输入、namespace 和 Helm 历史。归档内容或安装漂移时报错，使用当前正式输入重新准备。
+
 ## 读取结果
 
 Summary 和 Artifact `deploy-plan-receipt-*`、`deploy-apply-receipt-*` 记录发布 tag、提交、revision、计数和结论。

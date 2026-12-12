@@ -1,0 +1,401 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import {
+	mkdirSync,
+	mkdtempSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { parseAllDocuments } from "yaml";
+import { productionChartValues } from "./fixtures/ack-chart-values.ts";
+
+const chart = fileURLToPath(new URL("../deploy/ack/chart", import.meta.url));
+const namespaceUid = "00000000-0000-4000-8000-000000000001";
+const sourceSha = "a".repeat(40);
+const annotation = "agent-infra.agora.io/ordinary-readback-installation";
+const readback = {
+	enabled: true,
+	namespaceUid,
+	directoryTokenSecretName: "fixture-ordinary-directory-token",
+};
+const tls = {
+	enabled: true,
+	origin: "https://agent-infra-template-publication.agent-infra.svc",
+	secretRef: { name: "fixture-authority", key: "publications.json" },
+	clusterTLS: {
+		deployerPort: true,
+		caConfigMapName: "fixture-publication-ca",
+		serverSecretName: "fixture-publication-server",
+	},
+};
+const release = {
+	source: { repository: "AgoraIO-Extensions/agent-infra", sha: sourceSha },
+	manifests: {},
+};
+
+function render(values: Record<string, unknown>, flags: readonly string[]) {
+	return spawnSync(
+		"helm",
+		[
+			"template",
+			"agent-infra",
+			chart,
+			"-n",
+			"agent-infra-helm-history",
+			"--kube-version",
+			"1.36.1",
+			"-f",
+			"-",
+			...flags,
+		],
+		{ input: JSON.stringify(values), encoding: "utf8" },
+	);
+}
+
+test("installation rendering preserves the existing TLS Service, CA and Directory references when readback is enabled", async () => {
+	const values = {
+		...productionChartValues(),
+		deploymentRelease: release,
+		ordinaryProductionReadback: readback,
+		automaticTemplatePublication: tls,
+	};
+	const previous = render(values, [
+		"--set-string",
+		"workloadNamespace=agent-infra",
+		"--set-json",
+		'automaticTemplatePublication={"enabled":false}',
+		"--set-json",
+		"publicationAdminIngress=null",
+	]);
+	assert.equal(previous.status, 1);
+	assert.match(
+		previous.stderr,
+		/ordinaryProductionReadback requires the production release/u,
+	);
+	const { productionWorkloadRenderFlags } = await import(
+		"../deploy/ack/production-workload-adoption.ts"
+	);
+	const result = render(values, productionWorkloadRenderFlags(true));
+	assert.equal(
+		result.status,
+		0,
+		result.error?.message ?? "fixture Helm rendering failed",
+	);
+	const objects = parseAllDocuments(result.stdout).map((entry) => entry.toJS());
+	const service = objects.find(
+		(entry) =>
+			entry?.kind === "Service" &&
+			entry.metadata.name === "agent-infra-template-publication",
+	);
+	assert.deepEqual(
+		service.spec.ports.map(
+			({ port, targetPort }: { port: number; targetPort: string }) => [
+				port,
+				targetPort,
+			],
+		),
+		[
+			[443, "publication-tls"],
+			[4443, "pub-deploy"],
+		],
+	);
+	for (const name of ["agent-infra-api", "agent-infra-directory"]) {
+		const object = objects.find(
+			(entry) => entry?.kind === "Deployment" && entry.metadata.name === name,
+		);
+		assert.equal(
+			object.spec.template.spec.volumes.find(
+				({ name }: { name: string }) =>
+					name === "ordinary-readback-directory-token",
+			).secret.secretName,
+			readback.directoryTokenSecretName,
+		);
+	}
+	const api = objects.find(
+		(entry) =>
+			entry?.kind === "Deployment" && entry.metadata.name === "agent-infra-api",
+	);
+	assert.ok(JSON.stringify(api.spec).includes(tls.clusterTLS.caConfigMapName));
+	const disabled = render(
+		{ ...values, ordinaryProductionReadback: { enabled: false } },
+		productionWorkloadRenderFlags(false),
+	);
+	assert.equal(disabled.status, 0);
+	assert.doesNotMatch(
+		disabled.stdout,
+		/ordinary-readback-installation|ordinary-readback-directory-token/u,
+	);
+});
+
+test("workload admission uses the current installation, exact candidate, and retained rollback content", async (t) => {
+	const { prepareProductionWorkloadAdoption } = await import(
+		"../deploy/ack/production-workload-adoption.ts"
+	);
+	const { execPath, env } = process;
+	const directory = mkdtempSync(join(tmpdir(), "workload-adoption-"));
+	const bin = join(directory, "bin");
+	mkdirSync(bin);
+	mkdirSync(join(directory, "environments/prod"), { recursive: true });
+	t.after(() => rmSync(directory, { recursive: true, force: true }));
+	const values = {
+		...productionChartValues(),
+		deploymentRelease: release,
+		ordinaryProductionReadback: readback,
+		automaticTemplatePublication: tls,
+	};
+	writeFileSync(join(directory, "values-prod.yaml"), "{}");
+	writeFileSync(
+		join(directory, "values-generic-chart-prod.yaml"),
+		JSON.stringify({
+			ordinaryProductionReadback: { enabled: true },
+			automaticTemplatePublication: tls,
+		}),
+	);
+	writeFileSync(
+		join(directory, "environments/prod/lane.json"),
+		JSON.stringify({
+			release: "agent-infra",
+			namespace: "agent-infra",
+			helmHistoryNamespace: "agent-infra-helm-history",
+		}),
+	);
+	const installationValue = (
+		revision: number,
+		sha: string,
+		uid = namespaceUid,
+	) => JSON.stringify({ namespaceUid: uid, revision, sourceSha: sha });
+	const worker = (revision: number, source: string) => ({
+		kind: "Deployment",
+		metadata: {
+			name: "agent-infra-worker",
+			namespace: "agent-infra",
+			uid: "00000000-0000-4000-8000-000000000004",
+			labels: { "app.kubernetes.io/managed-by": "Helm" },
+			annotations: {
+				"meta.helm.sh/release-name": "agent-infra",
+				"meta.helm.sh/release-namespace": "agent-infra-helm-history",
+				[annotation]: installationValue(revision, source),
+			},
+		},
+	});
+	const oldSha = "b".repeat(40);
+	const oldValues = {
+		...structuredClone(values),
+		deploymentRelease: { source: { ...release.source, sha: oldSha } },
+	};
+	const releaseRecord = (
+		revision: number,
+		status: string,
+		description: string,
+	) => ({
+		name: "agent-infra",
+		namespace: "agent-infra-helm-history",
+		version: revision,
+		info: { status, description },
+	});
+	const namespaceFor = (name: string) => ({
+		metadata: {
+			name,
+			uid: namespaceUid,
+			labels: { "agent-infra.agora.io/role": "production-helm-history" },
+		},
+	});
+	const installation = {
+		rows: [
+			{ revision: 10, status: "superseded" },
+			{ revision: 12, status: "deployed" },
+			{ revision: 13, status: "failed" },
+		],
+		archives: {
+			"10": {
+				record: releaseRecord(10, "superseded", "Upgrade complete"),
+				config: oldValues,
+				manifest: JSON.stringify(worker(10, oldSha)),
+			},
+			"12": {
+				record: releaseRecord(12, "deployed", "Rollback to 10"),
+				config: oldValues,
+				manifest: JSON.stringify(worker(10, oldSha)),
+			},
+		},
+		candidate: {
+			...releaseRecord(14, "pending-upgrade", "Dry run complete"),
+			config: values,
+			manifest: JSON.stringify(worker(14, sourceSha)),
+		},
+		live: worker(10, oldSha),
+		workload: namespaceFor("agent-infra"),
+		history: namespaceFor("agent-infra-helm-history"),
+		service: {
+			kind: "Service",
+			metadata: {
+				name: "agent-infra-template-publication",
+				namespace: "agent-infra",
+				uid: "00000000-0000-4000-8000-000000000006",
+				labels: { "app.kubernetes.io/managed-by": "Helm" },
+				annotations: {
+					"meta.helm.sh/release-name": "agent-infra",
+					"meta.helm.sh/release-namespace": "agent-infra-helm-history",
+				},
+			},
+			spec: {
+				type: "ClusterIP",
+				ports: [
+					{ name: "https", port: 443, targetPort: "publication-tls" },
+					{ name: "deploy-https", port: 4443, targetPort: "pub-deploy" },
+				],
+			},
+		},
+	};
+	const material = join(directory, "evidence.json");
+	const realHelm = spawnSync("/bin/sh", ["-c", "command -v helm"], {
+		encoding: "utf8",
+	}).stdout.trim();
+	const tool = join(bin, "fixture-tool");
+	writeFileSync(
+		tool,
+		`#!${execPath}
+const { readFileSync } = await import("node:fs");
+const { spawnSync } = await import("node:child_process");
+const state = JSON.parse(readFileSync(process.env.ISSUE_5549_FIXTURE, "utf8"));
+const args = process.argv.slice(2);
+if (args[0] === "template") {
+	const r = spawnSync(process.env.ISSUE_5549_HELM, args, { stdio: "inherit" });
+	process.exit(r.status ?? 1);
+}
+const read = (field) => args[args.indexOf(field) + 1];
+const print = (value) => process.stdout.write(typeof value === "string" ? value : JSON.stringify(value));
+const archive = state.archives[read("--revision")];
+if (args.includes("upgrade")) {
+	if (!(args.includes("--dry-run=server") && args.includes("--hide-secret") && read("--kubeconfig") === process.env.ISSUE_5549_KUBECONFIG)) process.exit(2);
+	JSON.parse(readFileSync(0, "utf8"));
+	print(state.candidate);
+} else if (args.includes("history")) print(state.rows);
+else if (args.includes("status")) print({...archive.record, manifest:archive.manifest, config:archive.config});
+else if (args.includes("namespace")) print(args.includes("agent-infra-helm-history") ? state.history : state.workload);
+else if (args.includes("deployment")) print(state.live);
+else if (args.includes("service")) print(state.service);
+else process.exit(3);
+`,
+		{ mode: 0o700 },
+	);
+	symlinkSync(tool, join(bin, "helm"));
+	symlinkSync(tool, join(bin, "kubectl"));
+	const testEnvironment = {
+		PATH: `${bin}:${env.PATH}`,
+		AGENT_INFRA_HELM_HISTORY_NAMESPACE: "agent-infra-helm-history",
+		ISSUE_5549_FIXTURE: material,
+		ISSUE_5549_HELM: realHelm,
+		ISSUE_5549_KUBECONFIG: join(directory, "kubeconfig"),
+	};
+	const previous = Object.fromEntries(
+		Object.entries(testEnvironment).map(([key]) => [key, env[key]]),
+	);
+	Object.assign(env, testEnvironment);
+	t.after(() => {
+		for (const [key, value] of Object.entries(previous)) {
+			if (value === undefined) delete env[key];
+			else env[key] = value;
+		}
+	});
+	const write = (state: typeof installation) =>
+		writeFileSync(material, JSON.stringify(state));
+	const prepare = () =>
+		prepareProductionWorkloadAdoption({
+			app: directory,
+			work: directory,
+			namespaceUid,
+			serverVersion: "v1.36.1",
+			kubeconfig: testEnvironment.ISSUE_5549_KUBECONFIG,
+			installer: {
+				chart,
+				renderValues: () => JSON.stringify(values),
+				requireUnchanged: () => {},
+			},
+		});
+	write(installation);
+	const prepared = prepare();
+	const expression = prepared.workerAnnotationExpression;
+	assert.ok(
+		expression?.includes(JSON.stringify(installationValue(14, sourceSha))),
+	);
+	assert.ok(expression.includes(JSON.stringify(installationValue(10, oldSha))));
+	assert.ok(
+		!expression.includes(JSON.stringify(installationValue(12, oldSha))),
+	);
+	prepared.requireUnchanged();
+	const changedAfterPreparation = structuredClone(installation);
+	changedAfterPreparation.archives["10"].manifest += "\n# changed history";
+	write(changedAfterPreparation);
+	assert.throws(
+		prepared.requireUnchanged,
+		/DEPLOY_PRODUCTION_WORKLOAD_ADOPTION_UNPROVEN/u,
+	);
+
+	const disabledInstall = structuredClone(installation);
+	for (const archived of Object.values(disabledInstall.archives)) {
+		archived.config.ordinaryProductionReadback.enabled = false;
+		const old = JSON.parse(archived.manifest);
+		delete old.metadata.annotations[annotation];
+		archived.manifest = JSON.stringify(old);
+	}
+	delete disabledInstall.live.metadata.annotations[
+		annotation as keyof typeof disabledInstall.live.metadata.annotations
+	];
+	write(disabledInstall);
+	const firstAdoption = prepare();
+	assert.ok(
+		firstAdoption.workerAnnotationExpression?.includes(
+			JSON.stringify(installationValue(14, sourceSha)),
+		),
+	);
+	assert.ok(
+		!firstAdoption.workerAnnotationExpression.includes(
+			JSON.stringify(installationValue(10, oldSha)),
+		),
+	);
+
+	for (const mutation of [
+		(state: typeof installation) => {
+			state.candidate.manifest = JSON.stringify(worker(13, sourceSha));
+		},
+		(state: typeof installation) => {
+			state.candidate.manifest = JSON.stringify(worker(14, oldSha));
+		},
+		(state: typeof installation) => {
+			state.candidate.config.deploymentRelease.source.sha = oldSha;
+		},
+		(state: typeof installation) => {
+			state.candidate.config.automaticTemplatePublication.clusterTLS.caConfigMapName =
+				"wrong-ca";
+		},
+		(state: typeof installation) => {
+			state.workload.metadata.uid = "00000000-0000-4000-8000-000000000005";
+		},
+		(state: typeof installation) => {
+			state.live.metadata.annotations[annotation] = installationValue(
+				12,
+				oldSha,
+			);
+		},
+		(state: typeof installation) => {
+			state.live.metadata.annotations["meta.helm.sh/release-name"] = "foreign";
+		},
+		(state: typeof installation) => {
+			state.archives["10"].manifest = JSON.stringify(worker(9, oldSha));
+		},
+	]) {
+		const state = structuredClone(installation);
+		mutation(state);
+		write(state);
+		assert.throws(
+			prepare,
+			/DEPLOY_(?:PRODUCTION_WORKLOAD_ADOPTION_UNPROVEN|ORDINARY_READBACK_UNAVAILABLE)/u,
+		);
+	}
+});
