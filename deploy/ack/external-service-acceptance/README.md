@@ -341,6 +341,71 @@ handoff_sha256=$(jq -er '.sha256' "$handoff_receipt")
    仍沿 [安装者](#安装者) 的权限、网络和材料验证。原安装者将新回执关联到
    原回执，交回原发布流程。
 
+### 固定接收端运行制品接续
+
+1. 发布 Agent 从受保护 main 执行现有 `Publish images` 正式发布，使用已合入的
+   SHA 作为 `full_release` 的 `source_sha`。具名 `ack-4438-receiver` 使用固定
+   Node 24 Alpine 基础镜像。记录发布 run、attempt、source SHA 和
+   `published-indexes` 中的 `linux/amd64` 子 manifest digest。等待该发布
+   run 和 attempt 的正式 `Mirror images` 回执。补同步时仍使用同一发布
+   run 和 attempt。记录镜像同步 run、attempt 及该项 `copied` 或 `present`。
+   缺少制品、平台错配、同步失败或超时均在此停止。
+2. 从通过的回执构造 `ACK_4438_RUNTIME`，只含六个字符串字段
+   `sourceSha`、`publicationRun`、`publicationAttempt`、`mirrorRun`、
+   `mirrorAttempt`、`digest`。私有前缀通过原受保护渠道提供为
+   `ACK_4438_RUNTIME_PREFIX`，在接收端 Environment 中使用同名 secret。
+   执行器以经核验的发布与镜像同步回执确定公开 OCI 源、架构及摘要，并把
+   受保护前缀同同步回执的摘要比较。Kubelet 沿现有镜像拉取通道拉取。
+   公开回执只记录公开 OCI 引用及脱敏摘要。
+3. 发布 Agent 和原安装者进入原单一写入窗口，确认没有正在进行的恢复、清理或
+   探针。保留原受保护 Environment 绑定的副本，在窗口内暂时清除
+   `ACK_4438_INSTALLATION`。用受保护 main 检出确认
+   `ACK_4438_REVIEWED_SHA` 等于受保护 main 的完整 SHA。原安装者将这两个
+   制品变量提供给本地助手，沿原至少权限安装身份采集 18 项实时快照，
+   用原包、原调用者指纹、闭合日志和最终交接摘要生成计划。保留该次快照
+   及全部原生历史来源。两个输出路径位于安装者持有的私有目录。
+
+   ```bash
+   set -euo pipefail
+   umask 077
+   node deploy/ack/external-service-acceptance/bootstrap-resume.ts \
+     plan-runtime-policy "$protected_original_plan" "$fresh_snapshot" "$owner_id" "$repository_id" \
+     "$original_caller_receipt" "$protected_probe_journal" "$handoff_path" "$handoff_sha256" \
+     "$protected_runtime_plan"
+   ```
+
+   从计划提取 `.patch` 存入私有文件。原安装者在同一窗口先做服务端 dry-run，
+   再用同一 Patch 写该具名 Deployment Policy，保存原生响应。Patch 约束原
+   UID、RV、generation 和完整 spec，变更范围限 A/B Deployment 的镜像值。
+   同一窗口出现漂移、同名对象重建、授权不符或临时探针状态时停止。
+
+   ```bash
+   jq -ce '.patch' "$protected_runtime_plan" > "$protected_runtime_patch"
+   kubectl --kubeconfig "$ACK_4438_INSTALLER_KUBECONFIG" patch \
+     validatingadmissionpolicy ack-4438-receivers-deployment --type=json \
+     --patch-file "$protected_runtime_patch" --dry-run=server -o json > "$protected_runtime_dry_run"
+   kubectl --kubeconfig "$ACK_4438_INSTALLER_KUBECONFIG" patch \
+     validatingadmissionpolicy ack-4438-receivers-deployment --type=json \
+     --patch-file "$protected_runtime_patch" -o json > "$protected_runtime_write"
+   ```
+
+   等待该 Policy 的新 generation 被观测、类型检查无 warning。用同一条计划
+   命令改为 `verify-runtime-policy`，保留写前快照和其余来源参数，最后两个
+   参数改为新受保护验证回执路径和 `protected_runtime_write`。它核对原 Policy
+   UID、新 generation、实际写入版本，以及其余 17 项的原版本。
+   PATCH 结果未知时保持恢复入口停用，沿原 ACK 审计对账，取得同 UID 的原生
+   写入回执后再验证。按验证回执中的 `declarationDigest` 和 `runtimePolicy`，
+   与原 `namespaceUid` 一起设置新的初始 `ACK_4438_INSTALLATION`，先跑
+   `status`。按原现场门禁重新取证后再登记权限、网络和材料摘要。
+4. 发布 Agent 用已验证的私有引用和原虚拟节点放置跑无材料的冷启动对照。
+   覆盖 A/B 原落点和原四个候选虚拟节点，记录实际调度位置、架构、容器
+   `imageID`、Ready 状态及原生日志中的错误类别。由安装者沿原网络步骤
+   用同一放置与受审端口核对 Ingress Controller 允许、其他来源拒绝和未放行
+   出站拒绝。为每个临时对象记录 CREATE 返回的 UID，按该 UID 作删除前置条件，
+   清理后回读缺失。拉取超时、架构不符、无法观测 Ready、网络对照不完整或
+   回执缺失时保持恢复入口停用。保留 OCI 同步、ECI 冷启动、网络允许和拒绝及最终
+   A/B restore、TLS、API 的独立证据。
+
 ### 发布与验收
 
 ```bash

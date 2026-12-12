@@ -51,7 +51,8 @@ export function validReceiverWorkflow(workflow, bootstrap) {
           {
             name: "Apply fixed receiver operation",
             env: { ...githubToken, KUBERNETES_OIDC_AUDIENCE: "${{ vars.KUBERNETES_OIDC_AUDIENCE }}",
-              ACK_4438_INSTALLATION: "${{ vars.ACK_4438_INSTALLATION }}" },
+              ACK_4438_INSTALLATION: "${{ vars.ACK_4438_INSTALLATION }}", ACK_4438_RUNTIME: "${{ vars.ACK_4438_RUNTIME }}",
+              ACK_4438_RUNTIME_PREFIX: "${{ secrets.ACK_4438_RUNTIME_PREFIX }}" },
             run: `exec node ${entry}`,
           },
           {

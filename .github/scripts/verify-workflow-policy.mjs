@@ -204,6 +204,14 @@ function validateStepSecrets(errors, workflowName, jobName, step) {
       }
       continue;
     }
+    if (secret === "ACK_4438_RUNTIME_PREFIX") {
+      if (workflowName !== receiverWorkflow || jobName !== "receiver" ||
+          step.name !== "Apply fixed receiver operation" ||
+          step.env?.ACK_4438_RUNTIME_PREFIX !== "${{ secrets.ACK_4438_RUNTIME_PREFIX }}" || occurrences !== 1) {
+        errors.push(`${workflowName}/${jobName}: ACK_4438_RUNTIME_PREFIX is allowed only in the fixed receiver executor`);
+      }
+      continue;
+    }
     if (MIRROR_SECRETS.includes(secret)) {
       const fixedStep = workflowName === "mirror-images.yml" && jobName === "mirror" ? MIRROR_COPY_STEP
         : workflowName === "preview-writer.yml" && jobName === "ensure_images" ? PREVIEW_ENSURE_STEP
@@ -870,6 +878,9 @@ export function validateWorkflowDocuments(workflows) {
   const adapterIndexBuild = publish?.jobs?.["infrastructure-index"]?.steps?.find((step) => step.run?.includes("agents-anywhere-adapter"));
   if (!adapterBuild || !adapterIndexBuild)
     errors.push("Publish images must include the Agents Anywhere Adapter in the source-bound Infrastructure publication");
+  const receiverIndex = publish?.jobs?.["infrastructure-index"]?.steps?.find((step) => step.run?.includes("ack-4438-receiver"));
+  if (!templateBuild?.run?.includes("--images=ack4438Receiver") || !receiverIndex?.run?.includes("ack-4438-receiver.json"))
+    errors.push("Publish images must include the fixed ACK receiver in source-bound Infrastructure publication");
   const platformUpload = publish?.jobs?.platform?.steps?.find((step) => step.uses?.startsWith("actions/upload-artifact@"));
   const platformIndexSteps = publish?.jobs?.["platform-index"]?.steps ?? [];
   const platformDownload = platformIndexSteps.find((step) => step.uses?.startsWith("actions/download-artifact@"));

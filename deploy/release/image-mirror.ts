@@ -17,18 +17,20 @@ const digestPattern = /^sha256:[a-f0-9]{64}$/u;
 const namePattern = /^[a-z0-9]+(?:[._-][a-z0-9]+)*$/u;
 const versionTag = /^v\d+\.\d+\.\d+(?:[-.][a-zA-Z0-9.-]+)?$/u;
 const browserImageNames = ["agent-runtime-claude", "agent-runtime-opencode", "agent-runtime-pi"];
+export const receiverRuntimeImageName = "ack-4438-receiver";
 const templateNames = ["agent-runtime-host", "agent-runtime-codex", ...browserImageNames, "custom-agent-base"];
 const platformNames = ["web", "platform-api", "platform-worker", "enterprise-directory-sync"];
 export const previewImageNames = [...templateNames, ...platformNames];
 const previewBuildJobs = new Map(previewImageNames.map((image) => [`build (${image})`, image]));
 const maximumReferences = 200;
 
+type PublicationAttempt = { run: string; attempt: string };
 export type MirrorImage = { name: string; digest: string; source: string };
 export type MirrorPlan =
-	| { schemaVersion: 1; status: "planned"; previewSlot?: PreviewSlot; previewRegistryPrefixSha256?: string; historicalScopedPreview?: true; sourceSha?: string; images: MirrorImage[] }
+	| { schemaVersion: 1; status: "planned"; previewSlot?: PreviewSlot; previewRegistryPrefixSha256?: string; historicalScopedPreview?: true; publication?: PublicationAttempt; sourceSha?: string; images: MirrorImage[] }
 	| { schemaVersion: 1; status: "skipped"; reason: string; sourceSha?: string; images: [] };
 export type MirrorResult = { name: string; digest: string; status: "copied" | "present" | "failed"; reason?: string; durationSeconds: number };
-export type MirrorReceipt = { schemaVersion: 1 | 2; previewSlot?: PreviewSlot; status: "passed" | "failed" | "skipped"; reason?: string; sourceSha?: string; durationSeconds?: number; images: MirrorResult[] | [] };
+export type MirrorReceipt = { schemaVersion: 1 | 2; previewSlot?: PreviewSlot; status: "passed" | "failed" | "skipped"; reason?: string; sourceSha?: string; receiverRuntime?: { publication: PublicationAttempt; prefixSha256: string; platform: "linux/amd64" }; durationSeconds?: number; images: MirrorResult[] | [] };
 export type MirrorRegistry = {
 	/** Raw manifest bytes for a digest-pinned reference, or undefined when the registry does not have it. */
 	manifest(reference: string, deadline: number): Buffer | string | undefined;
@@ -236,12 +238,12 @@ export function assertSourceOnMain(comparison: { status?: string }) {
 	assert(comparison.status === "ahead" || comparison.status === "identical", "MIRROR_RUN_SOURCE_NOT_ON_MAIN");
 }
 
-function indexImages(lines: string, names: string[], sourceSha: string, optionalName?: string): MirrorImage[] | "smoke" {
+function indexImages(lines: string, names: string[], sourceSha: string, historicalAdditions: string[] = []): MirrorImage[] | "smoke" {
 	const rows = lines.trim().split("\n").map((line) => JSON.parse(line));
 	const entries = rows.filter((entry) => !entry.sourceTag);
-	// Older tag publications contain just the required set. A larger receipt must
-	// contain each required image and exactly the known optional image.
-	if (optionalName && entries.length === names.length + 1) names = [...names, optionalName];
+	// Older tag publications predate the appended images. The receipt must
+	// contain the full set for its length, in any order.
+	names = [...names, ...historicalAdditions.slice(0, Math.max(0, entries.length - names.length))];
 	assert(entries.length === names.length, "MIRROR_RELEASE_INCOMPLETE");
 	const expected = new Set(names);
 	const images: MirrorImage[] = [];
@@ -263,7 +265,7 @@ function indexImages(lines: string, names: string[], sourceSha: string, optional
 
 /** Template receipts are always published; Platform receipts only by full releases and tags. */
 export function planFromPublication(templateLines: string, platformLines: string | undefined, sourceSha: string): MirrorPlan {
-	const templates = indexImages(templateLines, templateNames, sourceSha, "agents-anywhere-adapter");
+	const templates = indexImages(templateLines, templateNames, sourceSha, ["agents-anywhere-adapter", receiverRuntimeImageName]);
 	const platform = platformLines === undefined ? [] : indexImages(platformLines, platformNames, sourceSha);
 	if (templates === "smoke" || platform === "smoke") return { schemaVersion: 1, status: "skipped", reason: "MIRROR_SMOKE_PUBLICATION", sourceSha, images: [] };
 	return { schemaVersion: 1, status: "planned", sourceSha, images: [...templates, ...platform] };
@@ -275,7 +277,8 @@ export function parseMirrorReferences(text: string): MirrorPlan {
 	const images = references.map((source) => {
 		const [imageRepository, digest = ""] = source.split("@");
 		const name = imageRepository?.slice(sourcePrefix.length + 1) ?? "";
-		assert(imageRepository === `${sourcePrefix}/${name}` && namePattern.test(name) && digestPattern.test(digest), "MIRROR_REFERENCES_INVALID");
+		assert(imageRepository === `${sourcePrefix}/${name}` && name !== receiverRuntimeImageName &&
+			namePattern.test(name) && digestPattern.test(digest), "MIRROR_REFERENCES_INVALID");
 		return { name, digest, source };
 	});
 	return { schemaVersion: 1, status: "planned", images };
@@ -354,6 +357,16 @@ export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: M
 		if (now() >= copyDeadline()) return result("failed", "MIRROR_TOTAL_TIMEOUT");
 		if (existing !== undefined) {
 			if (sha256(existing) !== image.digest) return result("failed", "MIRROR_DIGEST_MISMATCH");
+			if (image.name === receiverRuntimeImageName) {
+				try {
+					const platform = registry.platform(target.pinned, copyDeadline());
+					if (now() >= copyDeadline()) return result("failed", "MIRROR_TOTAL_TIMEOUT");
+					if (!imageManifestTypes.has(platform.mediaType ?? "") || platform.os !== "linux" || platform.architecture !== "amd64")
+						return result("failed", "MIRROR_PLATFORM_INVALID");
+				} catch {
+					return result("failed", now() >= copyDeadline() ? "MIRROR_TOTAL_TIMEOUT" : "MIRROR_TARGET_UNREADABLE");
+				}
+			}
 			hold(existing, repository);
 			return result("present");
 		}
@@ -414,7 +427,10 @@ export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: M
 		images.push(result);
 		report?.(result.name, result.status, result.durationSeconds);
 	}
-	return { schemaVersion: plan.previewSlot ? 2 : 1, ...(plan.previewSlot ? { previewSlot: plan.previewSlot } : {}), status: images.every((image) => image.status !== "failed") ? "passed" : "failed", sourceSha: plan.sourceSha, durationSeconds: (now() - started) / 1000, images };
+	const receiverRuntime = plan.publication && images.some(({ name }) => name === receiverRuntimeImageName)
+		? { publication: plan.publication, prefixSha256: sha256(prefix).slice(7), platform: "linux/amd64" as const }
+		: undefined;
+	return { schemaVersion: plan.previewSlot ? 2 : 1, ...(plan.previewSlot ? { previewSlot: plan.previewSlot } : {}), ...(receiverRuntime ? { receiverRuntime } : {}), status: images.every((image) => image.status !== "failed") ? "passed" : "failed", sourceSha: plan.sourceSha, durationSeconds: (now() - started) / 1000, images };
 }
 
 const failureClasses: [RegExp, string][] = [
@@ -601,7 +617,10 @@ export async function planFromRun(id: string, attempt: string, api: GitHubApi,
 	const platformName = `published-platform-indexes-${sourceSha}-${attempt}`;
 	const platform = artifactNames.has(platformName)
 		? await receipt(platformName, "published-platform-indexes.jsonl") : undefined;
-	return planFromPublication(templates, platform, sourceSha);
+	const plan = planFromPublication(templates, platform, sourceSha);
+	if (plan.status === "planned" && plan.images.some(({ name }) => name === receiverRuntimeImageName))
+		return { ...plan, publication: { run: id, attempt } };
+	return plan;
 }
 
 function pinnedPreviewText(api: GitHubApi, path: string, commit: string) {

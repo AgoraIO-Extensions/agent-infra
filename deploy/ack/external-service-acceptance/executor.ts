@@ -38,6 +38,7 @@ import {
 	workflow,
 	workflowPath,
 } from "./objects.ts";
+import { receiverRuntime } from "./runtime.ts";
 import { hostFor, sides } from "./receiver.ts";
 import {
 	type AuditedCreation,
@@ -131,6 +132,7 @@ type Installation = {
 	networkReceiptSha256: string;
 	networkControllerDigest: string;
 	materialReceiptSha256: string;
+	runtimePolicy?: Version & { generation: number };
 	cleanup?: {
 		runId: string;
 		attempt: string;
@@ -258,6 +260,7 @@ type ReadResource = {
 		namespace?: string;
 		uid: string;
 		resourceVersion?: string;
+		generation?: number;
 		deletionTimestamp?: string;
 		labels?: Record<string, string>;
 		annotations?: Record<string, string>;
@@ -269,6 +272,7 @@ type ReadResource = {
 		loadBalancer?: unknown;
 		phase?: string;
 		conditions?: { type: string; status: string }[];
+		observedGeneration?: number;
 		typeChecking?: { expressionWarnings?: unknown[] };
 	};
 };
@@ -352,6 +356,15 @@ function kubernetes(
 			const resource = read(
 				`${declaration.kind.toLowerCase()}.admissionregistration.k8s.io/${declaration.metadata.name}`,
 			);
+			const adopted = binding.runtimePolicy;
+			if (adopted && declaration.kind === "ValidatingAdmissionPolicy" && declaration.metadata.name === policyName("Deployment")) {
+				ensure(resource.metadata.uid === adopted.uid &&
+					resource.metadata.generation === adopted.generation &&
+					resource.status?.observedGeneration === adopted.generation &&
+					positiveInteger.test(resource.metadata.resourceVersion ?? "") &&
+					BigInt(resource.metadata.resourceVersion!) >= BigInt(adopted.resourceVersion),
+					"ACK_4438_RUNTIME_POLICY_DRIFT");
+			}
 			ensure(
 				digest(resource.spec) === digest(declaration.spec) &&
 					!resource.metadata.deletionTimestamp &&
@@ -597,13 +610,23 @@ async function main() {
 			/^[\w.:-]{1,128}$/u.test(env.KUBERNETES_OIDC_AUDIENCE ?? ""),
 		"ACK_4438_EXECUTOR_CONFIGURATION",
 	);
-	const candidate = declaredObjects();
+	const runtime = env.ACK_4438_RUNTIME || env.ACK_4438_RUNTIME_PREFIX || request.operation === "restore"
+		? receiverRuntime(env, request.source.sha)
+		: undefined;
+	const candidate = declaredObjects(undefined, runtime?.image);
 	const binding = readInstallation(
 		env,
 		request.operation,
 		request.original,
 		candidate.declarationDigest,
 	);
+	if (runtime) {
+		const adopted = binding.runtimePolicy;
+		ensure(adopted && namespaceUidPattern.test(adopted.uid) &&
+			positiveInteger.test(adopted.resourceVersion) &&
+			Number.isSafeInteger(adopted.generation) && adopted.generation > 2,
+			"ACK_4438_RUNTIME_POLICY_RECEIPT_REQUIRED");
+	}
 	const writer = writerIdentity(
 		env.GITHUB_REPOSITORY_OWNER_ID ?? "",
 		env.GITHUB_REPOSITORY_ID ?? "",
@@ -648,6 +671,7 @@ async function main() {
 		{
 			...request,
 			...candidate,
+			runtimeImage: runtime?.publicImage,
 			original,
 			auditedCreation:
 				request.operation === "cleanup"

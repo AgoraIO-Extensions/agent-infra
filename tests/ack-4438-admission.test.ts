@@ -6,6 +6,7 @@ import { request } from "node:https";
 import test, { type TestContext } from "node:test";
 import { setTimeout } from "node:timers/promises";
 import {
+	admissionObjects,
 	bootstrapObjects,
 	namespaceBindingLabel,
 	policyName,
@@ -891,6 +892,68 @@ test("the observed Deployment Policy fixes both Kubernetes CEL warnings and enfo
 		);
 	}
 	await checkDeploymentVariants(t, connection, true);
+
+	await t.test(
+		"the same Policy UID admits only the synchronized receiver image",
+		async () => {
+			const mirrored = `registry.example.invalid/agent-infra/ack-4438-receiver@sha256:${"a".repeat(64)}`;
+			const candidate = declaredObjects(undefined, mirrored);
+			const newPolicy = admissionObjects(
+				namespaceUid,
+				writer,
+				candidate.objects,
+			).find(
+				(object) =>
+					object.kind === "ValidatingAdmissionPolicy" &&
+					object.metadata.name === name,
+			);
+			assert.ok(newPolicy);
+			const current = resultJson<StoredPolicy>(
+				kubectl(connection, [
+					"get",
+					"validatingadmissionpolicy",
+					name,
+					"-o",
+					"json",
+				]),
+			);
+			const write = await patch([
+				{
+					op: "test",
+					path: "/metadata/generation",
+					value: current.metadata.generation,
+				},
+				{ op: "test", path: "/spec", value: current.spec },
+				...deploymentPolicyPatch(
+					current.metadata.uid,
+					current.metadata.resourceVersion,
+					newPolicy.spec,
+				),
+			]);
+			assert.equal(write.code, 200);
+			const written = write.body as StoredPolicy;
+			assert.equal(written.metadata.uid, current.metadata.uid);
+			assert.equal(
+				written.metadata.generation,
+				current.metadata.generation + 1,
+			);
+			assert.deepEqual(
+				(await observedPolicy(connection, written)).status?.typeChecking
+					?.expressionWarnings ?? [],
+				[],
+			);
+			await awaitProbe(() => {
+				for (const manifest of deployments)
+					kindDenial(dryRun(connection, manifest), manifest);
+				for (const manifest of candidate.objects.filter(
+					(object) => object.kind === "Deployment",
+				)) {
+					const allowed = dryRun(connection, manifest);
+					assert.equal(allowed.status, 0, allowed.stderr);
+				}
+			});
+		},
+	);
 
 	const namespaceRelabel = kubectl(connection, [
 		"label",
