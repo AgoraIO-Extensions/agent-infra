@@ -12,6 +12,8 @@ export const productionTemplatePreflightFailureCodes = new Set([
 	"EXECUTOR_CAPACITY_INPUT_INVALID",
 	"EXECUTOR_CAPACITY_PLACEMENT_INVALID",
 	"EXECUTOR_INSTANCE_DRIFT",
+	// Layout codes: engineering Spec 「预检 Pod 布局回读」. CONTAINER_KEYS and IMAGE_PULL_SECRETS are no longer thrown (#5507);
+	// they stay so this list keeps matching the deployment repository's fixed layout-code list (#5475).
 	"EXECUTOR_LAYOUT_DRIFT",
 	"EXECUTOR_LAYOUT_DRIFT_CONTAINERS",
 	"EXECUTOR_LAYOUT_DRIFT_CONTAINER_ENV",
@@ -197,6 +199,9 @@ export const previewTerminalEvidenceCodes = Object.freeze({
 	replayInvalid: "TEMPLATE_RUNTIME_REPLAY_INVALID",
 	modelFailed: "TEMPLATE_PREFLIGHT_MODEL_FACT_FAILED",
 	modelUnknown: "TEMPLATE_PREFLIGHT_MODEL_FACT_UNKNOWN",
+	modelUnknownUpstreamHttp5xx: "TEMPLATE_PREFLIGHT_MODEL_FACT_UNKNOWN_UPSTREAM_HTTP_5XX",
+	modelUnknownTransport: "TEMPLATE_PREFLIGHT_MODEL_FACT_UNKNOWN_TRANSPORT",
+	modelUnknownResponseValidation: "TEMPLATE_PREFLIGHT_MODEL_FACT_UNKNOWN_RESPONSE_VALIDATION",
 	modelMissing: "TEMPLATE_PREFLIGHT_MODEL_FACT_MISSING",
 	modelReadFailed: "TEMPLATE_PREFLIGHT_MODEL_FACT_READ_FAILED",
 	replyMismatch: "TEMPLATE_PREFLIGHT_REPLY_MISMATCH",

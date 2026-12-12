@@ -113,7 +113,7 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 	const runKubectl = (args: string[], timeout?: number) => execFileSync("kubectl", [
 		"--kubeconfig", c.kubeconfig, "-n", c.namespace,
 		...(args[0] === "exec" ? [args[0], args[1], "-c", "runtime", ...args.slice(2)] : args),
-	], { encoding: "utf8", stdio: protection ? "pipe" : undefined, timeout }).trim();
+	], { encoding: "utf8", stdio: protection || timeout !== undefined ? "pipe" : undefined, timeout, killSignal: "SIGKILL" }).trim();
 	const kube = (...args: string[]) => runKubectl(args);
  const pod=JSON.parse(kube("get","pod",c.containerName,"-o","json"));
 	if (c.computeInstanceId !== undefined && observedPreflightComputeInstance(c, pod) !== c.computeInstanceId) fail();
@@ -292,6 +292,45 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 			}
 			throw error;
 		}
+	}
+	const projectNativeClaudeDiagnostic = previewDiagnostics && c.templateId === "claude" &&
+		c.driver === "claude" && c.transport === undefined && c.protocol === "anthropic-messages-v1";
+	type ModelFact = Extract<contracts.RuntimeOperationFactV2, { kind: "model" }>;
+	// The protected Claude reader computes the same digest over its journal facts.
+	function modelFactFingerprint(fact: ModelFact) {
+		return hash(JSON.stringify(fact, (_key, value) => {
+			if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+			return Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]));
+		}));
+	}
+	const replayModelFingerprints = new Set<string>();
+	async function rejectModelUnknown(fact: ModelFact): Promise<never> {
+		let kind: TerminalEvidenceKind = "modelUnknown";
+		if (projectNativeClaudeDiagnostic && replayModelFingerprints.size <= 3 &&
+			fact.model.modelId === selected?.model && fact.failureCode === "recovery_unconfirmed") {
+			try {
+				const reader = await readFile(new URL("./claude-model-proof.cjs", import.meta.url),
+					{ encoding: "utf8", signal: controller.signal });
+				await verifyPreviewEvidencePod();
+				const remaining = successDeadline - Date.now();
+				if (remaining <= 0 || controller.signal.aborted) fail();
+				const fingerprints = [modelFactFingerprint(fact), ...replayModelFingerprints];
+				const category = runKubectl(["exec", c.containerName, "--", "node", "-e", reader,
+					"/var/lib/agent-runtime/claude-driver", c.agentId, frozen.conversationId,
+					String(frozen.sessionGeneration), id, frozen.turnId, c.runtimeConfigVersion,
+					"unknown-model-diagnostic", JSON.stringify(fact.model), JSON.stringify(fingerprints)], remaining);
+				await verifyPreviewEvidencePod();
+				if (Date.now() >= successDeadline || controller.signal.aborted) fail();
+				switch (category) {
+					case "upstream-http-5xx": kind = "modelUnknownUpstreamHttp5xx"; break;
+					case "transport": kind = "modelUnknownTransport"; break;
+					case "response-validation": kind = "modelUnknownResponseValidation"; break;
+				}
+			} catch {
+				// Optional evidence must never replace the original verified unknown.
+			}
+		}
+		return rejectEvidence(kind);
 	}
  async function post(path: string, body: unknown, signal?: AbortSignal) {
 		if (await privateFile(jobPath) !== jobBytes) fail();
@@ -501,6 +540,12 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 			await renew();
 			const replay = await withEvidenceDiagnostic("eventsReadFailed", () => readEvents(cursor));
 			const receivedAt = Date.now();
+			if (projectNativeClaudeDiagnostic) for (const event of replay.events) {
+				// More than three distinct facts already exceed the bound lifecycle.
+				if (replayModelFingerprints.size > 3) break;
+				if (event.type === "operation" && event.payload.kind === "model")
+					replayModelFingerprints.add(modelFactFingerprint(event.payload));
+			}
 			for (const event of replay.events) {
 				console.log(JSON.stringify({eventType:event.type,payloadKeys:Object.keys(event.payload??{}),model:event.type==="operation"&&event.payload?.kind==="model"?event.payload.model:undefined,phase:event.payload?.phase}));
                 if (event.executionId !== id) rejectEvidence("bindingInvalid");
@@ -519,7 +564,8 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 						}));
 						if (!protection) {
 							if (previewDiagnostics && !matchesModel(fact)) rejectEvidence("bindingInvalid");
-							rejectEvidence(fact.phase === "failed" ? "modelFailed" : "modelUnknown");
+							if (fact.phase === "unknown") await rejectModelUnknown(fact);
+							rejectEvidence("modelFailed");
 						}
 					}
 					if (fact.phase === "completed") {
@@ -579,7 +625,8 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 				if (fact.phase === "failed" || fact.phase === "unknown") {
 					if (previewDiagnostics && !matchesModel(fact)) rejectEvidence("bindingInvalid");
 					await verifyPreviewEvidencePod();
-					rejectEvidence(fact.phase === "failed" ? "modelFailed" : "modelUnknown");
+					if (fact.phase === "unknown") await rejectModelUnknown(fact);
+					rejectEvidence("modelFailed");
 				}
 				if (fact.phase === "completed") {
 					if (!matchesModel(fact)) rejectEvidence("bindingInvalid");
