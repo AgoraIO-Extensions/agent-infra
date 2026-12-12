@@ -234,6 +234,44 @@ HISTORY_RECEIPT_TEST_DOCKER_CONTEXT='<本地 Docker context>' \
 node --test --test-name-pattern='exact API image reads the signed bytes' tests/production-deploy.test.mjs
 ```
 
+## 普通部署只读核对
+
+此能力采用[工程 Spec §10.4.3](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#1043-普通生产部署只读核对)。
+生产环境在原发布 TLS 通道启用 `ordinaryProductionReadback.enabled`，并以当前安装的 namespace UID 设置
+`ordinaryProductionReadback.namespaceUid`。执行器核对 Helm manifest 与实际 Worker Deployment 的
+`agent-infra.agora.io/ordinary-readback-installation` 注解。Worker 通过现有具名 Deployment 读取为实际进程记录
+revision，API 在真实取证时查询同一安装的完整 Worker 集合。注解属于 Deployment 元数据，单独变化无需滚动 Worker 或 API。
+Helm 回滚时，执行器用归档 revision 核对同一份 manifest 和 values。Worker 证据对应内容 revision，Verify 回执记录实际已部署的 revision。
+执行器通过现有发布 Service 的 4443 端口取证。版本化 Content-Type 选择普通核对用途，原代理配置无需改动。
+环境声明以 `ordinaryProductionReadback.directoryTokenSecretName` 引用具名 Secret，现有部署凭据管理负责提供
+`directory-token`。这一凭据仅挂载到 API 和 Directory 进程。目录快照凭据只用于原快照入口。
+
+派单执行器在当前 GitHub Actions job 登记本次核对的范围摘要。Plan 登记本次运行选定的 App 源与 tag，Apply 读回已成功 Plan 的
+选择，并按实际送审的 render 逐次登记。API 独立读回原生运行、作业和登记工件，核对安装、revision、候选或 Worker 集合。
+工件只保存摘要，原始渲染材料保留在受保护执行器。
+派单执行器通过匿名只读 fd 3 将本 job 的登记凭据交给私有入口。私有 gate 只把该描述符交给受信公共 helper。
+Verify 先在关闭该描述符的 App 规划进程计算预期容量，再由私有入口调用公共 helper。其他 App 入口也以关闭该描述符的方式启动。
+公共 helper 将工件 SDK 放在独立进程，向调用方输出单一 JSON，失败时写入固定的错误类别。
+
+私有环境声明在适用的普通调用链已配对后设置 `lane.json` 中的 `ordinaryProductionReadback: 1`。
+配对沿下列接口转交原命令的受保护输入。
+
+- 普通 `deploy-gate.mjs` 在 `AGENT_INFRA_ORDINARY_READBACK_ENTRY` 存在时调用
+  `node "$AGENT_INFRA_ORDINARY_READBACK_ENTRY" gate <absolute-render> <current-revision>`。
+  使用返回的 `platformMigrationTime`、`directoryMigrationTime` 和 `activeExecutions` 走原 journal 比较、
+  滚动和审批逻辑。单项 `null` 沿原不可读语义。成功使用该投影时在 gate JSON 写入 `ordinaryReadback: 1`。
+  计算工作负载滚动时忽略 Worker Deployment 元数据上的只读核对注解，其余发布比较照常。
+  正式 gate、preflight 写前和 deploy 写前的调用都使用同一读取。专用身份的现有安装缺少入口或调用失败直接退出。
+  全新安装只在已确认 release 和数据库都未初始化时沿原 bootstrap 条件继续。
+- 普通 `--verify-live` 在 `AGENT_INFRA_ORDINARY_READBACK_VERIFY_ENTRY` 存在时仍运行原
+  `capacityPlan()` 及当前测量目标与 profile 的检查，再调用
+  `node "$AGENT_INFRA_ORDINARY_READBACK_VERIFY_ENTRY" verify <absolute-deployed-manifest> <revision> <absolute-expected-capacity>`。
+  预期容量文件只包含 `policy` 和 `profiles`。其中 `policy` 使用原容量 tuple、namespace、ingress
+  和选定 Session 放置，`profiles` 使用预检采用的完整集合。临时文件限本运行私有目录。公开执行器自行检查具名 Worker、
+  实际运行镜像、挂载和进程证据，写入仅含 revision 和就绪副本数的 Verify 回执。调用失败即 Verify 失败。
+
+首次安装此能力沿原身份和部署流程。已验证具名 revision 后，由专用身份采用流程处理切换。
+
 ## 读取结果
 
 Summary 和 Artifact `deploy-plan-receipt-*`、`deploy-apply-receipt-*` 记录发布 tag、提交、revision、计数和结论。

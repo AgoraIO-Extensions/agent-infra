@@ -618,6 +618,7 @@ function harness({
 	legacy = false,
 	historyReadable = true,
 	helmHistoryNamespace,
+	ordinaryReadback = false,
 	installed = true,
 	contract = true,
 	promotionTag,
@@ -674,10 +675,39 @@ function harness({
 	mkdirSync(join(workspace, "deploy", "ack"), { recursive: true });
 	const yaml = join(root, "package");
 	mkdirSync(yaml);
-	writeFileSync(
-		join(yaml, "package.json"),
-		'{"name":"yaml","version":"2.8.3"}',
-	);
+	if (ordinaryReadback) {
+		cpSync(
+			dirname(fileURLToPath(import.meta.resolve("yaml/package.json"))),
+			yaml,
+			{ recursive: true },
+		);
+		const ack = fileURLToPath(new URL("../deploy/ack/", import.meta.url));
+		for (const name of readdirSync(ack).filter((name) =>
+			/\.(?:mjs|ts)$/u.test(name),
+		))
+			copyFileSync(join(ack, name), join(workspace, "deploy/ack", name));
+		cpSync(
+			join(ack, "chart/files"),
+			join(workspace, "deploy/ack/chart/files"),
+			{ recursive: true },
+		);
+		for (const relative of [
+			"deploy/ack/production-action",
+			"packages/platform-core/src",
+			"packages/contracts/src",
+		]) {
+			const source = fileURLToPath(new URL(`../${relative}`, import.meta.url));
+			cpSync(source, join(workspace, relative), {
+				recursive: true,
+				filter: (path) => !path.split("/").includes("node_modules"),
+			});
+		}
+	} else {
+		writeFileSync(
+			join(yaml, "package.json"),
+			'{"name":"yaml","version":"2.8.3"}',
+		);
+	}
 	writeFileSync(
 		join(workspace, "deploy", "ack", "fetch-deploy-tool.sh"),
 		[
@@ -700,6 +730,7 @@ function harness({
 			release: "agent-infra",
 			namespace: "agent-infra",
 			helmHistoryNamespace,
+			...(ordinaryReadback && { ordinaryProductionReadback: 1 }),
 			source: { sha: sourceSha },
 			...(formalHelm && {
 				cluster: { kubeSystemUid: "test-cluster" },
@@ -1040,6 +1071,11 @@ if (process.argv[2] && process.argv[2] !== "-") writeFileSync(process.argv[2], "
 	let executable = deployScript;
 	if (formalHelm) {
 		const ack = join(workspace, "deploy/ack");
+		mkdirSync(join(ack, "production-action"), { recursive: true });
+		copyFileSync(
+			join(dirname(deployScript), "production-action/artifact-environment.ts"),
+			join(ack, "production-action/artifact-environment.ts"),
+		);
 		for (const file of readdirSync(dirname(deployScript)).filter((file) =>
 			file.endsWith(".ts"),
 		)) {
@@ -1223,6 +1259,21 @@ if [[ "$2" == gate ]]; then
   fi
   if [[ -f ${JSON.stringify(join(root, "new-execution"))} ]]; then
     node -e 'const fs=require("node:fs"),p=process.argv[1],r=JSON.parse(fs.readFileSync(p));r.activeExecutions=1;r.approvalReasons.push("active-executions");fs.writeFileSync(p,JSON.stringify(r));' "\${@: -1}"
+  fi
+fi
+if [[ "$2" == gate && "${ordinaryReadback}" == true ]]; then
+  test -f "$AGENT_INFRA_ORDINARY_READBACK_ENTRY" || exit 17
+  if [[ "$OMIT_ORDINARY_READBACK_PROOF" != 1 ]]; then
+    node -e 'const f=require("node:fs"),p=process.argv[1],r=JSON.parse(f.readFileSync(p));r.ordinaryReadback=1;r.activeExecutions=3;r.approvalReasons.push("active-executions");f.writeFileSync(p,JSON.stringify(r))' "\${@: -1}"
+  fi
+fi
+if [[ "$2" == verify && "${ordinaryReadback}" == true ]]; then
+  test -f "$AGENT_INFRA_ORDINARY_READBACK_VERIFY_ENTRY" || exit 18
+  if [[ "$CHECK_CLEAN_ORDINARY_VERIFY" == 1 ]]; then
+    node --input-type=module -e 'import {pathToFileURL} from "node:url"; await import(pathToFileURL(process.argv[1]));' "$GITHUB_WORKSPACE/deploy/ack/ordinary-production-readback.ts" || exit 19
+  fi
+  if [[ "$OMIT_ORDINARY_READBACK_PROOF" != 1 ]]; then
+    printf '{"revision":112,"readyWorkers":2}' > "$AGENT_INFRA_ORDINARY_READBACK_VERIFY_OUTPUT"
   fi
 fi
 if [[ "$2" == preflight || "$2" == preflight-retained ]]; then
@@ -1569,6 +1620,9 @@ esac`,
 		join(root, "initial-values.json"),
 		JSON.stringify({
 			...(legacy ? {} : { deploymentRelease: adopting(current) }),
+			...(ordinaryReadback && {
+				ordinaryProductionReadback: { enabled: true },
+			}),
 			configuration: liveConfiguration,
 			...(evaluationStaged && {
 				evaluationStorage: { ...evaluationReference, enabled: false },
@@ -1682,6 +1736,10 @@ if [[ "$1 $2" == "get values" ]]; then cat ${JSON.stringify(join(root, "initial-
 		"pnpm",
 		`
 echo "pnpm $*" >> ${JSON.stringify(toolCalls)}
+if [[ "${ordinaryReadback}" == true && "$PWD" == */executor-source && "$*" == *"--filter agent-infra --filter @agent-infra/production-action install"* ]]; then
+  mkdir -p node_modules
+  ln -sfn ${JSON.stringify(dirname(fileURLToPath(import.meta.resolve("typescript/package.json"))))} node_modules/typescript
+fi
 if [[ -n "$PNPM_SOURCE_INSTALL_EXIT" && "$PWD" == */deploy-executor/source && "$1" == install ]]; then exit "$PNPM_SOURCE_INSTALL_EXIT"; fi
 if [[ "${Boolean(rollbackHistory)}" == true && "$PWD" == */deploy-executor/source ]]; then
   mkdir -p packages/model-catalog/dist
@@ -1769,7 +1827,8 @@ esac`,
 case "$1" in
   fetch) printf '%s\\n' "\${@: -1}" > ${JSON.stringify(join(root, "checked-out-source"))} ;;
   rev-parse) if [[ -n "\${TEST_SOURCE_HEAD:-}" ]]; then echo "$TEST_SOURCE_HEAD"; else cat ${JSON.stringify(join(root, "checked-out-source"))}; fi ;;
-  checkout) case "$DEPLOY_COMMAND" in deploy|diff|verify|accept) cp -R ${JSON.stringify(appFixture)}/. "$PWD"/ ;; esac ;;
+  checkout) case "$DEPLOY_COMMAND" in deploy|diff|verify|accept) cp -R ${JSON.stringify(appFixture)}/. "$PWD"/ ;; esac
+    if [[ "${ordinaryReadback}" == true ]]; then mkdir -p "$PWD/deploy/ack"; touch "$PWD/deploy/ack/ordinary-production-readback.ts"; fi ;;
   ls-remote) printf '%s\\trefs/heads/main\\n' "$(current_main)" ;;
   clone) if [[ "\${MAIN_MOVES_ON_CLONE:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "main-moved"))}; fi
     rm -f ${JSON.stringify(join(root, "helm-head"))}; mkdir -p "\${@: -1}" && cp -R ${JSON.stringify(fixture)}/. "\${@: -1}/" || exit 1
@@ -2999,6 +3058,111 @@ test("protected deploy recovery uses the real CLI and only activates original pr
 });
 
 const dedicatedHistory = "agent-infra-helm-history";
+
+test("#5536 the dedicated identity stops ordinary gate and Verify before an old private consumer can exec", (t) => {
+	for (const [phase, command] of [
+		["plan", "deploy"],
+		["apply", "deploy"],
+		["plan", "verify"],
+	]) {
+		const h = harness({ logStorage: true });
+		t.after(h.cleanup);
+		assert.equal(
+			h.run(phase, {
+				...(phase === "apply" && deployApply),
+				DEPLOY_COMMAND: command,
+				PRODUCTION_DEPLOY_IDENTITY: "service-account",
+				PLANNED_DEPLOY_IDENTITY: "service-account",
+				GATE_FAILURE_OUTPUT: "Forbidden: pods/exec",
+			}),
+			1,
+		);
+		assert.match(h.receipt().error, /^DEPLOY_ORDINARY_READBACK_UNAVAILABLE:/u);
+		assert.deepEqual(h.calls(), []);
+		assert.doesNotMatch(h.kubeCalls(), /\bexec\b/u);
+	}
+});
+
+test("#5536 real production CLI requires the scoped bridge for gate and independent Verify", (t) => {
+	for (const command of ["deploy", "verify"]) {
+		const h = harness({ ordinaryReadback: true, logStorage: true });
+		t.after(h.cleanup);
+		const env = {
+			DEPLOY_COMMAND: command,
+			PRODUCTION_DEPLOY_IDENTITY: "service-account",
+			...(command === "verify" && { CHECK_CLEAN_ORDINARY_VERIFY: "1" }),
+		};
+		if (command === "verify") {
+			const workspace = h.env().GITHUB_WORKSPACE;
+			assert.equal(existsSync(join(workspace, "node_modules")), false);
+			const entry = join(
+				workspace,
+				"deploy/ack/ordinary-production-readback.ts",
+			);
+			const direct = spawnSync(
+				process.execPath,
+				[
+					"--input-type=module",
+					"-e",
+					'import {pathToFileURL} from "node:url"; await import(pathToFileURL(process.argv[1]));',
+					entry,
+				],
+				{ encoding: "utf8" },
+			);
+			assert.match(
+				direct.stderr,
+				/ERR_MODULE_NOT_FOUND.*Cannot find package 'yaml'/su,
+			);
+		}
+		const result = h.run("plan", env);
+		const trace = readFileSync(
+			join(h.env().RUNNER_TEMP, "deploy-executor", "output.log"),
+			"utf8",
+		);
+		const importError = trace.match(
+			/^Error \[ERR_MODULE_NOT_FOUND\]: Cannot find (?:module|package) '[^']+'/mu,
+		)?.[0];
+		assert.equal(result, 0, importError ?? h.receipt().error);
+		if (command === "deploy") {
+			assert.equal(h.receipt().gate.activeExecutions, 3);
+			assert.deepEqual(h.receipt().approval.reasons, ["active-executions"]);
+		}
+		assert.doesNotMatch(h.kubeCalls(), /\bexec\b/u);
+		rmSync(join(h.env().RUNNER_TEMP, "deploy-executor"), { recursive: true });
+		assert.equal(
+			h.run("plan", { ...env, OMIT_ORDINARY_READBACK_PROOF: "1" }),
+			1,
+		);
+		assert.match(h.receipt().error, /^DEPLOY_ORDINARY_READBACK_UNAVAILABLE:/u);
+	}
+});
+
+test("#5536 ordinary Apply rechecks the scoped gate before requiring Verify of the installed revision", (t) => {
+	const h = harness({
+		acceptance: true,
+		ordinaryReadback: true,
+		logStorage: true,
+	});
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("apply", {
+			...deployApply,
+			APPROVAL_RESULT: "success",
+			PLANNED_REASONS: "active-executions",
+			PRODUCTION_DEPLOY_IDENTITY: "service-account",
+			PLANNED_DEPLOY_IDENTITY: "service-account",
+		}),
+		0,
+		h.receipt().error,
+	);
+	assert.ok(h.calls().some((call) => call.startsWith("deploy.sh prod gate")));
+	assert.ok(
+		h.calls().indexOf("deploy.sh prod deploy") <
+			h.calls().indexOf("deploy.sh prod verify"),
+	);
+	assert.equal(h.receipt().revisionAfter, 112);
+	assert.doesNotMatch(h.kubeCalls(), /\bexec\b/u);
+});
 
 test("#4630 a migrated release deploys and verifies its configured Helm history", (t) => {
 	const h = harness({

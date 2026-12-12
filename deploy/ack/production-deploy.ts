@@ -18,6 +18,7 @@ import { agentVolumeCliSource, agentVolumeDigest, agentVolumeMaterialKey, agentV
 import { openDatabasePortForward } from "./database-port-forward.ts";
 import { deploymentRepositoryHistory } from "./deployment-repository-history.ts";
 import { productionPreflightProtocolVersion, reclaimStalePreflightPods, type PreflightToolSource } from "./production-template-measurement.ts";
+import { openArtifactEnvironment } from "./production-action/artifact-environment.ts";
 import { type BaselineReceipt, baselineFiles, readBaselineFile, restoreSecretBaseline, syncSecretBaseline } from "./secret-baseline.ts";
 import { deriveImageBindings, releaseImageDigests } from "./release-image-bindings.ts";
 import { deriveRetainedTemplateReleases, retainedRecordName, writeRetainedTemplateReleases } from "./retained-template-releases.ts";
@@ -581,6 +582,7 @@ type Context = {
 	log: string;
 	receipt: Receipt;
 	env: NodeJS.ProcessEnv;
+	artifactEnvironment?: NodeJS.ProcessEnv;
 	helm: string;
 	source: string;
 	selectedRevision?: number;
@@ -636,12 +638,19 @@ function recordStep(context: Context, name: string, exitCode: number, started: n
 
 /** Runs one deploy.sh command with all of its output in the private log. */
 function openStep(context: Context, name: string, args: string[]) {
+	const useArtifacts = (["gate", "deploy", "preflight", "preflight-retained"].includes(args[0]!) &&
+		context.env.AGENT_INFRA_ORDINARY_READBACK_ENTRY) ||
+		(name === "verify" && context.env.AGENT_INFRA_ORDINARY_READBACK_VERIFY_ENTRY);
+	const artifact = useArtifacts && context.artifactEnvironment
+		? openArtifactEnvironment(context.work, context.artifactEnvironment)
+		: undefined;
 	const started = Date.now();
 	const file = join(context.work, `step-${context.receipt.steps.length}.out`);
 	const fd = openSync(file, "w", 0o600);
 	console.log(`Running ${name}`);
 	const finish = (exitCode: number, captured?: string) => {
 		closeSync(fd);
+		if (artifact !== undefined) closeSync(artifact);
 		const output = captured ?? readFileSync(file, "utf8");
 		appendFileSync(context.log, `\n$ deploy.sh prod ${args.join(" ")}\n${output}`);
 		const imageCheck = context.env.AGENT_INFRA_IMAGE_CHECK_OUTPUT;
@@ -656,15 +665,18 @@ function openStep(context: Context, name: string, args: string[]) {
 	};
 	const input = ["gate", "diff", "deploy", "preflight", "preflight-retained"].includes(args[0]!) ?
 		context.evaluationInput?.runtime : undefined;
+	const extraStdio = artifact === undefined ? [] : [artifact];
 	return {command: join(context.helm, "agent-infra", "deploy.sh"), args: ["prod", ...args],
-		options: {env: context.env, cwd: context.helm, input, stdio: [input ? "pipe" : "ignore", fd, fd] as ["pipe" | "ignore", number, number]}, finish};
+		options: {env: context.env, cwd: context.helm, input,
+			stdio: [input ? "pipe" : "ignore", fd, fd, ...extraStdio] as ["pipe" | "ignore", number, number, ...number[]]},
+		extraStdio, finish};
 }
 
 function step(context: Context, name: string, args: string[]) {
 	const job = openStep(context, name, args);
 	if (job.options.input) {
 		const result = spawnSync(job.command, job.args, { ...job.options, encoding: "utf8", maxBuffer: 64 * 1024 * 1024,
-			stdio: ["pipe", "pipe", "pipe"] });
+			stdio: ["pipe", "pipe", "pipe", ...job.extraStdio] });
 		const output = redactEvaluationOutput(context, (result.stdout ?? "") + (result.stderr ?? ""));
 		return job.finish(result.error ? 1 : result.status ?? 1, output);
 	}
@@ -1388,6 +1400,7 @@ function bindPlannedExecutor(context: Context): void {
 }
 
 async function connect(context: Context): Promise<void> {
+	const ordinaryDeploy = context.inputs.command === "deploy" && !context.inputs.resume && !context.inputs.publicationPrepare && !context.inputs.publicationForward;
 	const audience = context.env.KUBERNETES_OIDC_AUDIENCE ?? "";
 	if (!/^[\w.:-]{1,128}$/u.test(audience)) throw new DeployError("DEPLOY_CONFIGURATION_MISSING", "Environment variable KUBERNETES_OIDC_AUDIENCE is not set");
 	const ca = context.env.KUBERNETES_CA_FILE || caFile;
@@ -1407,7 +1420,6 @@ async function connect(context: Context): Promise<void> {
 	context.env.AGENT_INFRA_KUBECONFIG = kubeconfigFile;
 	if (!retirementCommand(context.inputs.command) && !agentVolumeCommand(context.inputs.command)) context.initialLogNamespace = resolveLogNamespace(context);
 
-	const ordinaryDeploy = context.inputs.command === "deploy" && !context.inputs.resume && !context.inputs.publicationPrepare && !context.inputs.publicationForward;
 	const readsNetworkEvidence = ordinaryDeploy || context.inputs.command === "diff" || context.inputs.command === "rollback";
 	const readsAcceptance = context.inputs.command === "accept" ||
 		(ordinaryDeploy && context.phase === "apply");
@@ -1521,6 +1533,23 @@ async function connect(context: Context): Promise<void> {
 	}
 	if (lane.release !== context.lane.release || lane.namespace !== context.lane.namespace)
 		throw new DeployError("DEPLOY_LANE_INVALID", "lane.json must target the agent-infra production release and namespace");
+	const paired = lane.ordinaryProductionReadback === 1;
+	if (ordinaryDeploy || context.inputs.command === "verify") requireOrdinaryReadback(context, paired);
+	if (paired && (ordinaryDeploy || context.inputs.command === "diff" || context.inputs.command === "verify")) {
+		const entry = fileURLToPath(new URL("./ordinary-production-readback.ts", import.meta.url));
+		prepareNetworkPolicyVerifier(context);
+		capture(context, "pnpm", ["--filter", "agent-infra", "--filter", "@agent-infra/production-action", "install", "--frozen-lockfile", "--ignore-scripts"],
+			{ cwd: context.env.GITHUB_WORKSPACE, env: { ...context.env, pnpm_config_registry: "https://registry.npmmirror.com" }, secret: true });
+		if (ordinaryDeploy || context.inputs.command === "verify")
+			context.env.AGENT_INFRA_ORDINARY_READBACK_VERIFY_ENTRY = entry;
+		if (context.selectedRevision && (ordinaryDeploy || context.inputs.command === "diff")) {
+			const values = JSON.parse(capture(context, "helm", ["get", "values", context.lane.release,
+				"-n", context.lane.helmHistoryNamespace, "--revision", String(context.selectedRevision), "-o", "json"], { secret: true }));
+			const activeReadback = values.ordinaryProductionReadback?.enabled === true;
+			requireOrdinaryReadback(context, activeReadback);
+			if (activeReadback) context.env.AGENT_INFRA_ORDINARY_READBACK_ENTRY = entry;
+		}
+	}
 	const sourceSha = context.receipt.sourceSha ?? "";
 
 	const needs = sourceNeeds(context.inputs.command);
@@ -1529,6 +1558,9 @@ async function connect(context: Context): Promise<void> {
 	const checkoutSha = sourceCheckoutSha(context.inputs.command, sourceSha, context.env.GITHUB_SHA);
 	capture(context, process.execPath, [fileURLToPath(new URL("./source-checkout.ts", import.meta.url)), checkoutSha, context.source]);
 	context.env.AGENT_INFRA_SOURCE_WORKTREE = context.source;
+	if (paired && context.env.AGENT_INFRA_PRODUCTION_IDENTITY === "service-account" &&
+		(ordinaryDeploy || context.inputs.command === "verify") && sourceSha !== context.env.GITHUB_SHA)
+		requireOrdinaryReadback(context, existsSync(join(context.source, "deploy", "ack", "ordinary-production-readback.ts")));
 	// Spec §10.3 「源码传输」: only the App-dependent rendering and validation modules come from the App source.
 	if (usesAppSource(context.inputs.command)) selectAppSource(context, sourceSha);
 	// Spec §10.3.4 item 1 is complete; a later dependency failure keeps it in the Plan receipt.
@@ -1981,16 +2013,44 @@ function preparation(context: Context) {
 	};
 }
 
+function requireOrdinaryReadback(context: Context, available: boolean): void {
+	if (context.env.AGENT_INFRA_PRODUCTION_IDENTITY === "service-account" && !available)
+		throw new DeployError("DEPLOY_ORDINARY_READBACK_UNAVAILABLE", "this executor has no scoped ordinary deployment readback");
+}
+
 function gate(context: Context, pending = false): string[] {
+	const scoped = !!context.env.AGENT_INFRA_ORDINARY_READBACK_ENTRY;
+	requireOrdinaryReadback(context, scoped || (context.selectedRevision === 0 && !!context.env.AGENT_INFRA_ORDINARY_READBACK_VERIFY_ENTRY));
 	const file = join(context.work, "gate.json");
 	required(context, "gate", ["gate", ...(pending ? ["--preflight-pending"] : []), "--output", file]);
 	const result = JSON.parse(readFileSync(file, "utf8"));
+	if (scoped && result.ordinaryReadback !== 1)
+		throw new DeployError("DEPLOY_ORDINARY_READBACK_UNAVAILABLE", "the private deployment gate did not confirm the scoped read");
 	const { reasons, summary } = gateSummary(result);
 	// The private gate reads Helm again after rendering. A fresh install reports null.
 	if (context.phase === "apply" && result.currentRevision !== (context.selectedRevision === 0 ? null : context.selectedRevision))
 		throw new DeployError("DEPLOY_RELEASE_MOVED", "Helm revision changed during the approval check; start a new run");
 	context.receipt.gate = summary;
 	return failClosedReasons(reasons, summary);
+}
+
+function verifyOrdinaryDeployment(context: Context, revision: number): void {
+	const scoped = !!context.env.AGENT_INFRA_ORDINARY_READBACK_VERIFY_ENTRY;
+	const file = join(context.work, "ordinary-verify.json");
+	if (scoped) {
+		rmSync(file, { force: true });
+		context.env.AGENT_INFRA_ORDINARY_READBACK_VERIFY_OUTPUT = file;
+	}
+	try {
+		required(context, "verify", ["verify"]);
+		if (scoped) {
+			const proof = existsSync(file) && JSON.parse(readFileSync(file, "utf8"));
+			if (proof?.revision !== revision || !Number.isSafeInteger(proof?.readyWorkers) || proof.readyWorkers < 1)
+				throw new DeployError("DEPLOY_ORDINARY_READBACK_UNAVAILABLE", "ordinary Verify did not confirm the selected revision");
+		}
+	} finally {
+		delete context.env.AGENT_INFRA_ORDINARY_READBACK_VERIFY_OUTPUT;
+	}
 }
 
 function deployedReleaseRevision(context: Context): number {
@@ -3346,7 +3406,7 @@ async function plan(context: Context): Promise<void> {
 	}
 	if (command === "verify") {
 		if (!preflight?.ready) throw new DeployError("DEPLOY_PREFLIGHT_INCOMPLETE", "deployed release lacks verified preflight results");
-		required(context, "verify", ["verify"]);
+		verifyOrdinaryDeployment(context, context.selectedRevision!);
 	}
 	if (command === "accept") await accept(context);
 	if (command === "deploy") {
@@ -3515,7 +3575,7 @@ async function apply(context: Context): Promise<void> {
 			writeFileSync(releaseFile, JSON.stringify({ ...release, secretBaselineSha256: baseline.sha256, secretBaselineReleaseScoped: preflight.releaseScoped, environmentCommit: context.receipt.helmCommit }), { mode: 0o600 });
 			required(context, "deploy", ["deploy"]);
 			readImageCaches(context);
-			required(context, "verify", ["verify"]);
+			verifyOrdinaryDeployment(context, deployedReleaseRevision(context));
 			context.receipt.revisionAfter = deployedReleaseRevision(context);
 		}
 	} catch (error) {
@@ -3633,7 +3693,7 @@ function agentVolumeSummary(receipt: ReturnType<typeof agentVolumePublicReceipt>
 	return lines.join("\n") + "\n";
 }
 
-export async function main(phase: string, env: NodeJS.ProcessEnv = process.env): Promise<number> {
+export async function main(phase: string, env: NodeJS.ProcessEnv = process.env, artifactEnvironment?: NodeJS.ProcessEnv): Promise<number> {
 	const temp = env.RUNNER_TEMP ?? "";
 	const command = env.DEPLOY_COMMAND ?? "";
 	const volumeRun = agentVolumeCommand(command);
@@ -3658,6 +3718,7 @@ export async function main(phase: string, env: NodeJS.ProcessEnv = process.env):
 		// CUTOVER=1: the lane already serves its production hosts; deploy.sh still refuses to move them.
 		// deploy.sh writes its internal registry check here (diff, deploy); step() moves it into the receipt.
 		env: { ...env, CUTOVER: "1", ASSUME_YES: "1", AGENT_INFRA_STATE_DIR: join(work, "state"), AGENT_INFRA_IMAGE_CHECK_OUTPUT: join(work, "image-check.json") },
+		artifactEnvironment,
 		helm: join(work, "helm"),
 		source: join(work, "source"),
 	};
@@ -3667,6 +3728,9 @@ export async function main(phase: string, env: NodeJS.ProcessEnv = process.env):
 	delete context.env.AGENT_INFRA_KUBECONFIG;
 	delete context.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE;
 	delete context.env.AGENT_INFRA_EVALUATION_RENDERER_MODULE;
+	delete context.env.AGENT_INFRA_ORDINARY_READBACK_ENTRY;
+	delete context.env.AGENT_INFRA_ORDINARY_READBACK_VERIFY_ENTRY;
+	delete context.env.AGENT_INFRA_ORDINARY_READBACK_VERIFY_OUTPUT;
 	// The chart and release receipt come only from this run.
 	delete context.env.AGENT_INFRA_CHART_DIR;
 	delete context.env.AGENT_INFRA_RELEASE_FILE;
