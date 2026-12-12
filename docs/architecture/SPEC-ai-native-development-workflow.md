@@ -499,7 +499,7 @@ Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 
   GitHub、Registry 和工具下载源都在公网）。标准模板自动发布另放行 `agent-infra-runners` 中
   `agent-infra-deploy` runner 到 `agent-infra` 中由原发布 Service selector 选中的 API Pod，
   仅允许发布 TLS 专用端口。该端口复用原发布 Service、TLS 证书与 CA，现行操作为 `GET status-automatic` 和
-  `POST activate-automatic`。实现下述 Session 算力恢复投影时，仅在同一端口增加该用途的具名只读操作。
+  `POST activate-automatic`。Session 算力恢复与普通生产部署核对各使用同一端口上的具名只读操作。
   原 Worker 发布端口、其他 Pod 端口、节点、VPC 内服务和云元数据服务继续拒绝。
   CI 的 ECI 机池不与它共用 namespace 或标签。
   执行器属于 [§10.1](#101-ack-镜像缓存部署) 所说的受控 ACK 运维身份。
@@ -534,6 +534,11 @@ Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 
   结论在实际移除时仍有效，才能撤去所涉及的恢复条件；不可读、跨副本不一致或漂移按工程合同处理。
   原审批理由和生产写入队列保持不变，审批无法代替存量事实。实现和采用在后续受保护源完成，本规则
   交付的是工程合同，接口、私有配对、生产测量、ACS 发布及现场验收各有独立证据。
+- **普通生产部署核对**按[工程 Spec §10.4.3](SPEC-agent-infra-M1-engineering-architecture.md#1043-普通生产部署只读核对)
+  使用发布 TLS 通道。普通部署 Plan 和 Apply 写前审批复核读取两套迁移账本与在途 Execution 数量。
+  普通 Apply 后 Verify 和独立 Verify 核对目标 revision 所有预期 Ready Worker 的实装配置与容量证据。
+  专用身份只走受限操作，未采用该能力、认证失败或实装证据不符时停止。数据库单项不可读沿原审批规则。
+  首次采用该能力沿原发布流程，确认具名 revision 支持该能力后再切专用身份。
 - **部署后发布续做**。已有 `deploy` 支持按原正式运行 ID 和 attempt 恢复已应用 Helm、
   已通过 smoke、在模板发布阶段失败的运行。Plan 从 GitHub 回读同 attempt 成功准入的
   Candidate、Plan、Apply 和原审批结果，核对制品完整性及原执行身份。原制品未保存逐模板计划时，
