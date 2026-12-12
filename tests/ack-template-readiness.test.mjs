@@ -2414,6 +2414,27 @@ async function listenOnFixtureForwardPort(server) {
 	throw new Error("No loopback port available for the preflight fixture");
 }
 
+const terminalDiagnostics = {
+	"ready-terminal-sdk-turn-binding": "TEMPLATE_PREFLIGHT_BINDING_INVALID",
+	"ready-terminal-sdk-session-binding": "TEMPLATE_PREFLIGHT_BINDING_INVALID",
+	"ready-terminal-sdk-read": "TEMPLATE_PREFLIGHT_MODEL_FACT_READ_FAILED",
+	"ready-terminal-unknown": "TEMPLATE_PREFLIGHT_RUNTIME_UNKNOWN",
+	"ready-terminal-failed": "TEMPLATE_PREFLIGHT_RUNTIME_FAILED",
+	"ready-terminal-cancelled": "TEMPLATE_PREFLIGHT_RUNTIME_CANCELLED",
+	"ready-terminal-error-then-failed": "TEMPLATE_PREFLIGHT_RUNTIME_FAILED",
+	"ready-terminal-error-unconfirmed":
+		"TEMPLATE_REAL_MODEL_TERMINAL_UNCONFIRMED",
+	"ready-terminal-model-failed": "TEMPLATE_PREFLIGHT_MODEL_FACT_FAILED",
+	"ready-terminal-model-unknown": "TEMPLATE_PREFLIGHT_MODEL_FACT_UNKNOWN",
+	"ready-terminal-model-missing": "TEMPLATE_PREFLIGHT_MODEL_FACT_MISSING",
+	"ready-terminal-model-read": "TEMPLATE_PREFLIGHT_MODEL_FACT_READ_FAILED",
+	"ready-terminal-reply": "TEMPLATE_PREFLIGHT_REPLY_MISMATCH",
+	"ready-terminal-read": "TEMPLATE_PREFLIGHT_EVENTS_READ_FAILED",
+	"ready-terminal-replay": "TEMPLATE_RUNTIME_REPLAY_INVALID",
+	"ready-terminal-binding": "TEMPLATE_PREFLIGHT_BINDING_INVALID",
+	"ready-terminal-write": "TEMPLATE_PREFLIGHT_EVIDENCE_WRITE_FAILED",
+};
+
 for (const scenario of [
 	"default-wait-failed",
 	"custom-wait-failed",
@@ -2422,7 +2443,7 @@ for (const scenario of [
 	"identity-drift",
 	"ready-continues",
 	"ready-forward-after-submit",
-	"ready-terminal-unknown",
+	...Object.keys(terminalDiagnostics),
 	"ready-missing-result",
 	"ready-invalid-diagnostic",
 	"ready-runner-signal",
@@ -2456,8 +2477,19 @@ for (const scenario of [
 			mode: 0o600,
 		});
 		const output = join(directory, "output");
+		const sdk = scenario.startsWith("ready-terminal-sdk-");
 		const job = {
 			...baseJob,
+			...(sdk && {
+				templateId: "pi",
+				driver: "pi",
+				transport: "paseo-sdk-pod",
+				resourceProfileRef: "pi-sdk-test",
+				storageSize: "20Gi",
+				storageClassName: "disk",
+				modelEgress: [{ destination: { ip: "192.0.2.1" }, port: 443 }],
+				dnsEgress: [{ ip: "192.0.2.2" }],
+			}),
 			// #5506: a preview measurement loads the render modules from this App source.
 			worktree: repositoryRoot,
 			outputDirectory: output,
@@ -2478,25 +2510,60 @@ for (const scenario of [
 			`#!${process.execPath}
 const fs=require('node:fs'),args=process.argv.slice(2),scenario=${JSON.stringify(scenario)},secret=${JSON.stringify(secret)};
 const log=${JSON.stringify(log)},state=${JSON.stringify(state)};
+const sdk=scenario.startsWith('ready-terminal-sdk-'), path=require('node:path');
+const journalRoot=path.join(fs.realpathSync(path.dirname(state)),'pi-driver');
+const resources={secrets:'Secret',pvc:'PersistentVolumeClaim',
+ persistentvolumeclaims:'PersistentVolumeClaim',serviceaccount:'ServiceAccount',serviceaccounts:'ServiceAccount',
+ networkpolicy:'NetworkPolicy',networkpolicies:'NetworkPolicy'};
+const record=kind=>state+'.'+kind;
 fs.appendFileSync(log,JSON.stringify(args)+'\\n');
 if(args.includes('create')&&args.includes('secret')){
  const mounted=args.find(a=>a.startsWith('--from-file=service-token=')).split('=').slice(2).join('=');
  fs.writeFileSync(${JSON.stringify(token)},'rotated-test-token');
  if(fs.readFileSync(mounted,'utf8')!==secret)process.exit(72);
- console.log('{}');process.exit(0);
+ console.log(sdk?JSON.stringify({kind:'Secret',apiVersion:'v1',data:{}}):'{}');process.exit(0);
 }
 if(args.includes('apply')){fs.readFileSync(0);process.exit(0);}
+if(args.includes('create') && sdk){
+ const object=JSON.parse(fs.readFileSync(0));
+ object.metadata.uid=object.kind==='Pod'?'fixture-pod-uid':'fixture-'+object.kind;
+ if(object.kind==='PersistentVolumeClaim')object.status={phase:'Bound',capacity:{storage:object.spec.resources.requests.storage}};
+ if(object.kind==='Pod'){
+  object.metadata.creationTimestamp='2026-10-30T00:00:00Z';
+  object.metadata.annotations={...object.metadata.annotations,'k8s.aliyun.com/eci-instance-id':'eci-fixture'};
+ }
+ fs.writeFileSync(object.kind==='Pod'?state:record(object.kind),JSON.stringify(object));
+ console.log(JSON.stringify(object));process.exit(0);
+}
 if(args.includes('create')){const pod=JSON.parse(fs.readFileSync(0));pod.metadata.uid='fixture-pod-uid';pod.metadata.creationTimestamp='2026-10-30T00:00:00Z';fs.writeFileSync(state,JSON.stringify(pod));process.exit(0);}
 if(args.includes('wait')){if(scenario.startsWith('ready-'))process.exit(0);console.error(secret);process.exit(1);}
 if(args.includes('events')){if(scenario==='ready-events-unavailable'){console.error(secret);process.exit(1);}console.log(JSON.stringify({items:scenario==='ready-events-other-pod'?[{involvedObject:{kind:'Pod',uid:'other-pod'},type:'Normal',reason:'Pulled',message:secret}]:[]}));process.exit(0);}
 if(args.includes('get')){
+ const requested=args[args.indexOf('get')+1];
+ if(sdk && requested!=='pod' && requested!=='pods'){
+  console.log(fs.readFileSync(record(resources[requested]),'utf8'));process.exit(0);
+ }
  if(scenario==='readback-failed'){console.error(secret);process.exit(1);}
  const pod=JSON.parse(fs.readFileSync(state));pod.spec.nodeName='virtual-kubelet-test';pod.status={phase:'Pending',containerStatuses:[{state:{waiting:{reason:scenario==='unsafe-reason'?secret:'ContainerCreating',message:secret}}}]};
  if(scenario.startsWith('ready-'))pod.status={phase:'Running',containerStatuses:[{name:'runtime',imageID:'docker-pullable://runtime@sha256:'+'c'.repeat(64),state:{running:{startedAt:'2026-10-30T00:00:10Z'}}}],conditions:[{type:'Ready',status:'True',lastTransitionTime:'2026-10-30T00:00:12Z'}]};
+ if(sdk)pod.status.containerStatuses=pod.spec.containers.map(({name,image})=>({name,ready:true,restartCount:0,
+   containerID:'containerd://'+name,imageID:image,state:{running:{startedAt:'2026-10-30T00:00:10Z'}}}));
  if(scenario==='identity-drift')pod.metadata.labels['agent-infra.validation-owner']='different-owner';
  console.log(JSON.stringify(pod));process.exit(0);
 }
 if(args.includes('exec')){
+ if(sdk && args[args.indexOf('-e')+2]==='/var/lib/agent-runtime/pi-driver'){
+  const index=args.indexOf('-e');
+  const proof=require('node:child_process').spawnSync(process.execPath,['-e',args[index+1],journalRoot,...args.slice(index+3)]);
+  process.stdout.write(proof.stdout);
+  process.stderr.write(proof.stderr);
+  process.exitCode=proof.status ?? 1;
+  return;
+ }
+ if(args.some(arg=>arg.includes("found[0].facts"))){
+  if(scenario==='ready-terminal-model-read'){console.error(secret);process.exit(1);}
+  console.log('[]');process.exit(0);
+ }
  const checked=fs.existsSync(state+'.hashed');
  fs.writeFileSync(state+'.hashed','yes');
  console.log((scenario==='ready-hash-mismatch' && checked ? 'd' : 'c').repeat(64));
@@ -2512,7 +2579,7 @@ if(args.includes('port-forward')){
   require('node:net').createServer().listen(port,'127.0.0.1',()=>process.kill(process.pid,'SIGINT'));
   return;
  }
- if(!['ready-continues','ready-forward-after-submit','ready-terminal-unknown','ready-missing-result'].includes(scenario)){console.error(secret);process.exit(1);}
+ if(!scenario.startsWith('ready-terminal-')&&!['ready-continues','ready-forward-after-submit','ready-missing-result'].includes(scenario)){console.error(secret);process.exit(1);}
  const retry=fs.existsSync(state+'.forwarded');
  fs.writeFileSync(state+'.forwarded','yes');
  let requests=0;
@@ -2520,12 +2587,59 @@ if(args.includes('port-forward')){
   fs.appendFileSync(log,JSON.stringify([req.method,req.url])+'\\n');
   if(scenario==='ready-continues' && !retry && ++requests===2)process.exit(1);
   if(req.method==='POST' && scenario==='ready-forward-after-submit')process.exit(1);
-  if(req.method==='POST' && scenario==='ready-terminal-unknown'){
+  if(req.method==='POST' && scenario.startsWith('ready-terminal-')){
    let body='';req.on('data',chunk=>{body+=chunk;});
    req.on('end',()=>{
-    const {businessRequest}=JSON.parse(body);
-    res.writeHead(200,{'content-type':'application/json'});
-    res.end(JSON.stringify({schemaVersion:4,hostSessionRef:'fixture-host-ref',operationId:businessRequest.executionId,result:{outcome:'accepted',status:'unknown'}}));
+    const payload=JSON.parse(body);
+    const {businessRequest}=payload;
+    const hostSessionRef='fixture-host-ref';
+    res.setHeader('content-type','application/json');
+    if(businessRequest){
+     if(sdk){
+      const ref='22222222-2222-4222-8222-222222222222';
+      const {agentId,conversationId,sessionGeneration,executionId,turnId}=businessRequest;
+      const binding={ref,agentId,conversationId,sessionGeneration};
+      fs.mkdirSync(path.join(journalRoot,ref),{recursive:true});
+      fs.writeFileSync(path.join(journalRoot,'index.json'),JSON.stringify({sessions:[binding]}));
+      const proofState={binding:{...binding,conversationId:scenario==='ready-terminal-sdk-session-binding'?secret:conversationId},
+       nativeId:'paseo:'+ref,messages:[secret],
+       turns:[{executionId,turnId:scenario==='ready-terminal-sdk-turn-binding'?secret:turnId,status:'completed',
+        configVersion:${JSON.stringify(job.runtimeConfigVersion)}}]};
+      fs.writeFileSync(path.join(journalRoot,ref,'state.json'),scenario==='ready-terminal-sdk-read'?secret:JSON.stringify(proofState));
+     }
+     const status = scenario==='ready-terminal-unknown' ? 'unknown' : scenario==='ready-terminal-failed' ? 'failed' : 'running';
+     const operationId = scenario==='ready-terminal-binding' ? secret : businessRequest.executionId;
+     if(scenario==='ready-terminal-write'){
+      fs.writeFileSync(${JSON.stringify(join(output, "in-flight.json"))},secret,{mode:0o600});
+     }
+     res.end(JSON.stringify({schemaVersion:4,hostSessionRef,operationId,result:{outcome:'accepted',status}}));
+     return;
+    }
+    if(scenario==='ready-terminal-read'){
+     res.statusCode=503;
+     res.end(JSON.stringify({code: secret}));
+     return;
+    }
+    const {executionId}=payload;
+    const event=(type,payload,cursor)=>({schemaVersion:1,type,payload,cursor,executionId,adapterEventKey:cursor,occurredAt:new Date().toISOString()});
+    const events=[];
+    if(scenario==='ready-terminal-cancelled') events.push(event('status',{status:'cancelled'},'status'));
+    else if(scenario.startsWith('ready-terminal-error-')){
+     events.push(event('error',{code:'RUNTIME_EXECUTION_FAILED',message:'Runtime execution failed',retryable:false},'error'));
+     if(scenario==='ready-terminal-error-then-failed') events.push(event('completed',{status:'failed'},'failed'));
+    }
+    else if(scenario!=='ready-terminal-failed'){
+     events.push(event('text',{delta:scenario==='ready-terminal-reply'?secret:'READY'},'text'));
+     events.push(event('completed',{status:'completed'},'completed'));
+     const phase=scenario==='ready-terminal-model-failed'?'failed':scenario==='ready-terminal-model-unknown'?'unknown':null;
+     if(scenario==='ready-terminal-sdk-session-binding') events.push({...event('operation',{kind:'model',phase:'completed',
+      operationRef:'fixture-operation',attemptRef:'fixture-attempt',model:${JSON.stringify({ modelOptionId: job.modelOptionId, configVersion: job.runtimeConfigVersion, reasoningLevel: job.reasoningLevel, modelId: job.modelId })}},'model'),schemaVersion:2});
+     if(phase) events.push({...event('operation',{kind:'model',phase,operationRef:'fixture-operation',attemptRef:'fixture-attempt',
+      model:{modelOptionId:${JSON.stringify(job.modelOptionId)},configVersion:${JSON.stringify(job.runtimeConfigVersion)},reasoningLevel:${JSON.stringify(job.reasoningLevel)},modelId:${JSON.stringify(job.modelId)}},
+      failureCode:'request_rejected'},'model'),schemaVersion:2});
+    }
+    const boundHostSessionRef=scenario==='ready-terminal-replay'?secret:hostSessionRef;
+    res.end(JSON.stringify({schemaVersion:4,hostSessionRef:boundHostSessionRef,executionId,events}));
    });
    return;
   }
@@ -2544,10 +2658,10 @@ if(args.includes('port-forward')){
 		if (
 			occupied ||
 			interrupted ||
+			Object.hasOwn(terminalDiagnostics, scenario) ||
 			[
 				"ready-continues",
 				"ready-forward-after-submit",
-				"ready-terminal-unknown",
 				"ready-missing-result",
 			].includes(scenario)
 		) {
@@ -2574,17 +2688,18 @@ if(args.includes('port-forward')){
 				"TEMPLATE_REAL_MODEL_PREFLIGHT_REJECTED",
 			],
 			"ready-forward-after-submit": ["runtime-submit", "CONNECTION_ERROR"],
-			"ready-terminal-unknown": [
+			"ready-missing-result": [
 				"terminal-evidence",
-				"TEMPLATE_REAL_MODEL_PREFLIGHT_REJECTED",
+				"TEMPLATE_PREFLIGHT_EVIDENCE_READ_FAILED",
 			],
-			"ready-missing-result": ["terminal-evidence", "NOT_FOUND"],
 			"ready-invalid-diagnostic": ["unknown", "CHILD_EXIT"],
 			"ready-runner-signal": ["unknown", "ABORTED"],
 			"ready-wrong-runner-uid": ["pod-startup", "PREFLIGHT_POD_IDENTITY_DRIFT"],
 			"ready-forward-interrupted": ["port-forward", "PORT_FORWARD_FAILED"],
 		};
-		const diagnostic = previewFailures[scenario];
+		const diagnostic = Object.hasOwn(terminalDiagnostics, scenario)
+			? ["terminal-evidence", terminalDiagnostics[scenario]]
+			: previewFailures[scenario];
 		const controlledRunner = [
 			"ready-missing-result",
 			"ready-invalid-diagnostic",
@@ -2695,10 +2810,30 @@ if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
 			.map((args) =>
 				args.slice(args.indexOf("delete") + 1, args.indexOf("delete") + 3),
 			);
-		assert.deepEqual(deleted, [
-			["pod", pod.metadata.name],
-			["secret", pod.metadata.name],
-		]);
+		if (sdk) {
+			assert.deepEqual(
+				deleted,
+				[
+					"pods",
+					"secrets",
+					"persistentvolumeclaims",
+					"networkpolicies",
+					"serviceaccounts",
+				].map((kind) => {
+					const api =
+						kind === "networkpolicies" ? "/apis/networking.k8s.io" : "/api";
+					return [
+						"--raw",
+						`${api}/v1/namespaces/${job.namespace}/${kind}/${pod.metadata.name}`,
+					];
+				}),
+			);
+		} else {
+			assert.deepEqual(deleted, [
+				["pod", pod.metadata.name],
+				["secret", pod.metadata.name],
+			]);
+		}
 		const receiptFile = join(output, "pod-readiness-failure.json");
 		if (scenario.startsWith("ready-")) {
 			const ordered = calls.flatMap((args) => {
@@ -2732,13 +2867,16 @@ if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
 				);
 				await stat(join(output, "submit-intent.json"));
 			} else if (
-				["ready-forward-after-submit", "ready-terminal-unknown"].includes(
-					scenario,
-				)
+				scenario === "ready-forward-after-submit" ||
+				Object.hasOwn(terminalDiagnostics, scenario)
 			) {
-				assert.deepEqual(
-					ordered.filter((operation) => operation !== "GET"),
-					["hash", "hash", "forward", "POST"],
+				assert.deepEqual(ordered.slice(0, 3), ["hash", "hash", "forward"]);
+				assert.equal(
+					calls.filter(
+						([method, path]) =>
+							method === "POST" && path === "/internal/runtime/v4/turns",
+					).length,
+					1,
 				);
 				await stat(join(output, "submit-intent.json"));
 			} else if (controlledRunner) {
