@@ -1740,6 +1740,7 @@ test("protected rendering verifies the selected native App contract and keeps SD
 		"unsupported",
 		"missing-module",
 		"missing-export",
+		"import-failure",
 	]) {
 		await t.test(contract, async (scenario) => {
 			const directory = realpathSync(
@@ -1862,7 +1863,12 @@ test("protected rendering verifies the selected native App contract and keeps SD
 					},
 				);
 			if (
-				["unsupported", "missing-module", "missing-export"].includes(contract)
+				[
+					"unsupported",
+					"missing-module",
+					"missing-export",
+					"import-failure",
+				].includes(contract)
 			) {
 				await assert.rejects(render(), {
 					message: "PREFLIGHT_PROTECTED_APP_UNSUPPORTED",

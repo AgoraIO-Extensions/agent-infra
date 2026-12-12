@@ -37,7 +37,7 @@ runner 与监控的通用安装逻辑一并迁入，并删除部署仓库 `agent
 
 部署逻辑的修改走本仓库 PR。按[工作流 Spec §9](../architecture/SPEC-ai-native-development-workflow.md#9-合并)，
 由独立评审 Agent 完成评审并合入，不需要人工评审。合入后这些代码何时带着生产凭据运行，按
-[ADR-0069](0069-deploy-runs-the-dispatch-executor-with-app-render-modules.md) 的生效规则：编排、预检账本、门禁与回执自合入后的下一次派发起运行新代码，部署已发布 tag 也一样；chart、预检 Pod 渲染与 `template-validation.mjs` 取所选 App 源提交，其修复随包含它的新 tag 生效。
+[ADR-0069](0069-deploy-runs-the-dispatch-executor-with-app-render-modules.md) 的生效规则：编排、预检账本、门禁与回执自合入后的下一次派发起运行新代码，部署已发布 tag 也一样，部署仓库私有入口自行从 App 源检出加载的门禁除外；chart、预检 Pod 渲染与 `template-validation.mjs` 取所选 App 源提交，其修复随包含它的新 tag 生效。
 本仓库的代码与 Actions 日志公开，所以环境取值、内部域名与员工目录源都不进入本仓库，部署入口的原始输出继续只写入
 集群内日志。生产与 p1 只渲染本仓库的 chart，回滚使用 Helm 存储的 manifest，删除部署仓库自带的 chart 不影响二者。
 

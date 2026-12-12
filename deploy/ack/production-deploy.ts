@@ -8,7 +8,7 @@ import { isDeepStrictEqual } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { oidcKubeconfig } from "./github-oidc-credential.ts";
-import { composeAppChart, dispatchSha, requireAppSourceModules } from "./app-executor.ts";
+import { composeAppChart, dispatchSha, loadAppSourceScripts, requireAppSourceChart } from "./app-executor.ts";
 import { exportSnapshot, pack, parseStatus, preflightCapacityInputSha256, profileKey, readMountedInputs, restore, snapshotAdoptionKeys, unpack, type ResultSnapshot } from "./preflight-results.ts";
 import { createPreflightAttemptStore, measurementAttemptLimit, measurementTupleKey, preflightResultByteLimit, type MeasurementTuple } from "./preflight-attempts.ts";
 import { applyLegacyRetirement, readLegacyRetirementPlan, type LegacyRetirementPlan } from "./production-preflight-retirement.ts";
@@ -35,8 +35,9 @@ import type { AdministratorPublicationState } from "./production-publication-adm
 // runner. The job authenticates to the API server with its GitHub OIDC token and reads the
 // deployment repository key and acceptance accounts from a cluster Secret; nothing comes from
 // GitHub Secrets. Deploy planning reads the release. Standalone acceptance exercises its designated test Agents.
-// Every command runs this dispatch commit's orchestration; deploy, diff, verify and accept load only the chart and
-// the template preflight rendering and validation modules from the App source (workflow Spec §10.3 「源码传输」).
+// Every command runs this dispatch commit's orchestration; deploy, diff, verify and accept load only the chart, and
+// deploy, diff and verify the template preflight rendering and validation modules, from the App source
+// (workflow Spec §10.3 「源码传输」).
 //
 // Workflow logs, the Summary and artifacts of this public repository are public. Command output
 // (manifests, diffs, Pod and node addresses, internal hosts) therefore goes to a log Secret in the
@@ -76,7 +77,7 @@ export type Receipt = {
 	command?: Command;
 	run?: { id: string; attempt: string };
 	executor?: { dispatchSha: string; sha: string; relation: "dispatch" };
-	// App source modules this run loaded from sourceSha (workflow Spec §10.3 「源码传输」).
+	// App source modules this run actually loaded from sourceSha (workflow Spec §10.3 「源码传输」).
 	appModules?: string[];
 	helmCommit?: string;
 	deploymentRepositoryLayout?: string[];
@@ -1338,12 +1339,26 @@ function selectAppSource(context: Context, sourceSha: string): void {
 	}
 	let modules: string[];
 	try {
-		modules = requireAppSourceModules(context.source, "DEPLOY_APP_SOURCE_UNSUPPORTED");
+		modules = requireAppSourceChart(context.source, "DEPLOY_APP_SOURCE_UNSUPPORTED");
 	} catch {
-		throw new DeployError("DEPLOY_APP_SOURCE_UNSUPPORTED", "the App source lacks a module this dispatch commit loads from it");
+		throw new DeployError("DEPLOY_APP_SOURCE_UNSUPPORTED", "the App source chart is missing or reaches outside its checkout");
 	}
 	context.env.AGENT_INFRA_CHART_DIR = composeAppChart(context.source, dirname(executorChart), join(context.work, "app-chart"));
 	context.receipt.appModules = modules;
+}
+
+/** Imports the App source scripts once their dependencies are installed; the receipt lists them only when loaded. */
+async function loadAppScripts(context: Context): Promise<void> {
+	let scripts: string[];
+	try {
+		scripts = await loadAppSourceScripts(context.source, "DEPLOY_APP_SOURCE_UNSUPPORTED");
+	} catch (error) {
+		// The import error stays in the protected command output.
+		const cause = error instanceof Error ? error.cause : undefined;
+		if (cause instanceof Error) appendFileSync(context.log, `\n${cause.stack ?? cause.message}\n`);
+		throw new DeployError("DEPLOY_APP_SOURCE_UNSUPPORTED", "an App source script is missing, does not import or lacks a function this dispatch commit calls");
+	}
+	context.receipt.appModules!.push(...scripts);
 }
 
 /** Apply runs only the executor commit that finished its Plan. */
@@ -1354,7 +1369,7 @@ function bindPlannedExecutor(context: Context): void {
 		throw new DeployError("DEPLOY_EXECUTOR_CHANGED", "the executor commit differs from the Plan; start a new run");
 }
 
-function connect(context: Context): void {
+async function connect(context: Context): Promise<void> {
 	const audience = context.env.KUBERNETES_OIDC_AUDIENCE ?? "";
 	if (!/^[\w.:-]{1,128}$/u.test(audience)) throw new DeployError("DEPLOY_CONFIGURATION_MISSING", "Environment variable KUBERNETES_OIDC_AUDIENCE is not set");
 	const ca = context.env.KUBERNETES_CA_FILE || caFile;
@@ -1523,6 +1538,7 @@ function connect(context: Context): void {
 		const runtime = readsMeasurements ? ["--filter", "@agent-infra/agent-runtime..."] : [];
 		capture(context, "pnpm", ["install", "--frozen-lockfile", "--ignore-scripts", "--filter", "agent-infra", ...filters, ...worker], { env, cwd: context.source });
 		capture(context, "pnpm", [...filters, ...runtime, "run", "build"], { env, cwd: context.source });
+		if (usesAppSource(context.inputs.command)) await loadAppScripts(context);
 	}
 
 }
@@ -3640,7 +3656,7 @@ export async function main(phase: string, env: NodeJS.ProcessEnv = process.env):
 		receipt.command = context.inputs.command;
 		recordExecutor(context);
 		if (agentVolumeCommand(context.inputs.command)) requireAgentVolumeExecutor(context.env);
-		connect(context);
+		await connect(context);
 		bindPlannedExecutor(context);
 		if (agentVolumeCommand(context.inputs.command)) await reclaimAgentVolumes(context);
 		else if (retirementCommand(context.inputs.command)) await legacyReceiverRetirement(context);

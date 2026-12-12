@@ -52,11 +52,17 @@ export function createProtectedPreflightApp(directory, tool, contract) {
 		}
 	`,
 	);
-	// #5506: an App source without the module, or without a used export, is refused rather than replaced.
+	// #5506: an App source without the module, without a used export or whose module fails to import
+	// is refused rather than replaced.
 	if (contract === "missing-export")
 		write(
 			"deploy/ack/template-validation.mjs",
 			"export const templatePreflightValidationReceipt = undefined;\n",
+		);
+	else if (contract === "import-failure")
+		write(
+			"deploy/ack/template-validation.mjs",
+			'import "./absent-dependency.mjs";\nexport function templatePreflightValidationReceipt() {}\n',
 		);
 	else if (contract !== "missing-module")
 		write(

@@ -18,11 +18,12 @@ ADR-0065 决定 1（#5442，PR #5484）让 `deploy`、`diff`、`verify`、`accep
 ## 决定
 
 1. 所有命令的编排、预检账本、门禁与回执都由派单提交中的执行器完成。部署链修复合入 `main` 后对下一次派发生效，部署已发布的
-   tag 也一样。
-2. `deploy`、`diff`、`verify`、`accept` 只从所选 App 源提交加载依赖 App 的纯渲染与校验：chart（`deploy/ack/chart`）、
-   预检 Pod 的规划与渲染（`deploy/ack/template-model-preflight.mjs`）和 `deploy/ack/template-validation.mjs`。App 源提交的选择与
-   App source 校验（受保护 main 历史、签名 payload、tree 核对）不变。
-3. App 源提交缺少这些模块或接口不兼容时，以固定错误码拒绝，不改用派单提交中的同名模块。
+   tag 也一样。部署仓库私有入口自己从 App 源检出加载的门禁模块是例外，私有入口修改前仍随 App 源（见 Consequences）。
+2. 执行器只从所选 App 源提交加载依赖 App 的纯渲染与校验：`deploy`、`diff`、`verify` 加载 chart（`deploy/ack/chart`）、
+   预检 Pod 的规划与渲染（`deploy/ack/template-model-preflight.mjs`）和 `deploy/ack/template-validation.mjs`，`accept` 只加载 chart。
+   App 源提交的选择与 App source 校验（受保护 main 历史、签名 payload、tree 核对）不变。
+3. 模块路径上不能有符号链接，交给 Helm 的 chart 只含普通文件与目录；两个脚本须能导入并提供派单提交调用的函数。
+   App 源提交的模块缺失、越出检出、导入失败或接口不兼容时，以固定错误码拒绝，不改用派单提交中的同名模块；回执只列出实际加载的模块。
 4. 受保护预检工具继续把 App 源提交渲染的预检 Pod 与自己的受保护装配比对（#5437），测量使用 App 源提交的渲染结果。
 5. 预览槽位按同一拆分：`deploy` 从本次所选 source 加载上述模块，`accept` 不从 App 源加载模块。
 
@@ -36,12 +37,16 @@ ADR-0065 决定 1（#5442，PR #5484）让 `deploy`、`diff`、`verify`、`accep
 
 ## Consequences
 
-- 编排、账本、门禁与回执的修复合入后，重新派发即生效，不需要新 tag；chart、预检 Pod 渲染与 `template-validation.mjs` 的修复
-  随包含它的新 tag 生效。
+- 编排、账本、门禁与回执的修复合入后，重新派发即生效，不需要新 tag，下文私有入口加载的两项门禁除外；chart、预检 Pod 渲染与
+  `template-validation.mjs` 的修复随包含它的新 tag 生效。
 - 派单提交必须能读取仍要部署的已发布 App 源的这三个模块。`main` 修改预检渲染时，受保护装配须继续接受这些 tag 的渲染
   （如 #5437 的 scope 契约识别），否则这些 tag 的补测以 `PREFLIGHT_PROTECTED_APP_DRIFT` 停止。
 - 部署仓库私有入口从 `$AGENT_INFRA_CHART_DIR/..` 运行发布与 Eval 渲染入口。执行器把 App 源 chart 复制进一个只替换 `chart`、
   其余条目指向派单提交 `deploy/ack` 的目录，私有入口不需要修改。
+- 私有入口在渲染时从 App 源检出加载标准模板镜像仓库准入 `deploy/ack/standard-template-registry-preflight.ts`，
+  预检结果复用时加载容量匹配 `deploy/ack/workload-capacity.ts`，并要求该目录是 App 源提交的干净检出。执行器无法在不弄脏检出、
+  不绕过这项核对的前提下替换它们，所以这两项门禁的修复在私有入口修改前仍随新 tag 生效。改为从派单提交加载由
+  [#5530](https://github.com/AgoraIO-Extensions/agent-infra/issues/5530) 跟进，并按迁移期私有入口只收发版必需修复的规则判断。
 - 删除 `deploy/ack/app-executor.json`。含该文件的 tag（v0.1.25、v0.1.26）中的执行器不再运行；本变更合入前派发的运行重跑时
   仍按 ADR-0065 运行。
 - ADR-0067 与 [ADR-0068](0068-measure-production-templates-at-least-once.md) 中按 tag 生效的执行器规则，改为自本变更合入后的派发起生效。

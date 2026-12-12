@@ -10,6 +10,7 @@ import {
 	readFileSync,
 	realpathSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -458,14 +459,15 @@ test("deploy binds the required evidence and optional private config", (t) => {
 
 const appSource = "c".repeat(40);
 
-// A fake App source checkout with every App source module, minus `omit`.
-function appSourceIo({ onMain = true, checkout, omit = [] } = {}) {
+// A fake App source checkout with every App source module, minus `omit`, then changed by `change`.
+function appSourceIo({ onMain = true, checkout, omit = [], change } = {}) {
 	const calls = { checkout: [], onMain: [] };
 	const io = {
 		checkout(sha, directory) {
 			calls.checkout.push({ sha, directory });
 			if (checkout) return checkout();
 			writeAppSource(directory, omit);
+			change?.(directory);
 		},
 		onMain(sha) {
 			calls.onMain.push(sha);
@@ -495,7 +497,7 @@ function writeAppSource(root, omit = []) {
 	for (const module of omit) rmSync(join(root, module), { recursive: true });
 }
 
-test("#5506 a preview deploy loads only the App source modules of its selected source", (t) => {
+test("#5506 a preview deploy takes only the chart of its selected source at selection", (t) => {
 	const { dir, env } = fixture(t);
 	const work = join(dir, "work");
 	const dispatchRoot = join(dir, "main");
@@ -509,9 +511,10 @@ test("#5506 a preview deploy loads only the App source modules of its selected s
 		env,
 		app.io,
 	);
+	// The scripts load only after the selected source's dependencies are installed.
 	assert.deepEqual(selected, {
 		root: join(work, "app"),
-		modules: [...appSourceModules],
+		modules: [appSourceModules[0]],
 	});
 	assert.deepEqual(app.calls.onMain, [appSource]);
 	assert.deepEqual(app.calls.checkout, [
@@ -523,12 +526,12 @@ test("#5506 a preview deploy loads only the App source modules of its selected s
 	const same = appSourceIo();
 	assert.deepEqual(
 		selectPreviewAppSource(env.GITHUB_SHA, dispatchRoot, work, env, same.io),
-		{ root: dispatchRoot, modules: [...appSourceModules] },
+		{ root: dispatchRoot, modules: [appSourceModules[0]] },
 	);
 	assert.deepEqual(same.calls, { checkout: [], onMain: [] });
 });
 
-test("#5506 a preview App source off main, unverified or without a module is refused", (t) => {
+test("#5506 a preview App source off main, unverified or with a missing or linked chart is refused", (t) => {
 	const { dir, env } = fixture(t);
 	const dispatchRoot = join(dir, "main");
 	writeAppSource(dispatchRoot);
@@ -559,8 +562,17 @@ test("#5506 a preview App source off main, unverified or without a module is ref
 	);
 	assert.deepEqual(mismatch.calls.onMain, [appSource]);
 
-	for (const module of [...appSourceModules, "deploy/ack/chart/Chart.yaml"]) {
-		const missing = appSourceIo({ omit: [module] });
+	const outside = join(dir, "outside.yaml");
+	writeFileSync(outside, "outside\n");
+	for (const [label, options] of Object.entries({
+		"no chart": { omit: ["deploy/ack/chart"] },
+		"no Chart.yaml": { omit: ["deploy/ack/chart/Chart.yaml"] },
+		"a linked chart file": {
+			change: (root) =>
+				symlinkSync(outside, join(root, "deploy/ack/chart/outside.yaml")),
+		},
+	})) {
+		const refused = appSourceIo(options);
 		assert.throws(
 			() =>
 				selectPreviewAppSource(
@@ -568,10 +580,10 @@ test("#5506 a preview App source off main, unverified or without a module is ref
 					dispatchRoot,
 					work(),
 					env,
-					missing.io,
+					refused.io,
 				),
 			{ message: "PREVIEW_APP_SOURCE_UNSUPPORTED" },
-			module,
+			label,
 		);
 	}
 });

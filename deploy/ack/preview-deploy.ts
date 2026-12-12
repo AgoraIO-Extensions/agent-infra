@@ -8,7 +8,7 @@ import { isDeepStrictEqual } from "node:util";
 import { gzipSync } from "node:zlib";
 import { assertSourceOnMain } from "../release/image-mirror.ts";
 import { previewArtifactReader } from "../release/preview-artifact.ts";
-import { dispatchSha, requireAppSourceModules } from "./app-executor.ts";
+import { dispatchSha, loadAppSourceScripts, requireAppSourceChart } from "./app-executor.ts";
 import { parseNetworkPolicyEvidence, verifyNetworkPolicyEvidenceTime } from "./networkpolicy-evidence.ts";
 import type { PreviewAcceptance } from "./preview-accept.ts";
 import { precheckBrowserSite, readPreviewBrowserSite } from "./preview-browser-acceptance-site.ts";
@@ -106,7 +106,7 @@ export const previewAppSourceIo: PreviewAppSourceIo = {
 	onMain: (sha, env) => ["ahead", "identical"].includes(previewArtifactReader(env, env.GH_TOKEN).json(`compare/${sha}...main`)?.status),
 };
 
-/** Workflow Spec §10.2 and §10.3 「源码传输」: a preview deploy loads only the App source modules of its selected source. */
+/** Workflow Spec §10.2 and §10.3 「源码传输」: a preview deploy takes only its chart, then its scripts, from the selected source. */
 export function selectPreviewAppSource(sourceSha: string, dispatchRoot: string, work: string, env: NodeJS.ProcessEnv,
 	io = previewAppSourceIo): { root: string; modules: string[] } {
 	let root = dispatchRoot;
@@ -115,7 +115,7 @@ export function selectPreviewAppSource(sourceSha: string, dispatchRoot: string, 
 		root = join(work, "app");
 		io.checkout(sourceSha, root);
 	}
-	return { root, modules: requireAppSourceModules(root, "PREVIEW_APP_SOURCE_UNSUPPORTED") };
+	return { root, modules: requireAppSourceChart(root, "PREVIEW_APP_SOURCE_UNSUPPORTED") };
 }
 
 export function writeRelease(path: string, encoded: string, branch: string, sourceSha: string, images: { pullPrefix?: string; releasePullPrefix?: string } | undefined, selected: PreviewSlot = "p1") {
@@ -426,6 +426,8 @@ export async function deployPreview(original: NodeJS.ProcessEnv): Promise<void> 
 				const app = selectPreviewAppSource(inputs.sourceSha, checkout, work, original);
 				env.AGENT_INFRA_CHART_DIR = join(app.root, "deploy/ack/chart");
 				env.AGENT_INFRA_SOURCE_WORKTREE = app.root;
+				// A later failure still names the source whose modules the result lists.
+				result.sourceSha = inputs.sourceSha;
 				result.appModules = app.modules;
 				const target = JSON.parse(readFileSync(releaseFile, "utf8"));
 				const helm = (args: string[], input?: string) => execFileSync("helm", ["--kubeconfig", config!, ...args], {
@@ -451,6 +453,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv): Promise<void> 
 					dependency(["install", "--frozen-lockfile", "--ignore-scripts", "--filter", ".", "--filter", "@agent-infra/platform-worker", ...filters], cwd);
 					dependency([...filters, "run", "build"], cwd);
 				}
+				result.appModules.push(...await loadAppSourceScripts(app.root, "PREVIEW_APP_SOURCE_UNSUPPORTED"));
 				const { applyPreviewHelm } = await import(pathToFileURL(join(checkout, "deploy/ack/preview-helm-write.ts")).href);
 				const before = previewStatus("status", env);
 				assert("state" in before && before.slot === inputs.slot, "PREVIEW_STATUS_UNAVAILABLE");

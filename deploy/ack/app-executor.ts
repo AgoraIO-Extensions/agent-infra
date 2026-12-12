@@ -11,13 +11,21 @@ export const appSourceModules = [
 	"deploy/ack/template-validation.mjs",
 ] as const;
 export type AppSourceModule = typeof appSourceModules[number];
+type AppSourceScript = Exclude<AppSourceModule, "deploy/ack/chart">;
+
+/** The functions the dispatch commit calls from each App source script. */
+export const appSourceExports: Record<AppSourceScript, readonly string[]> = {
+	"deploy/ack/template-model-preflight.mjs": ["validateTemplatePreflightJob", "prepareDeployedTemplatePreflightJob", "renderTemplatePreflightPod"],
+	"deploy/ack/template-validation.mjs": ["templatePreflightValidationReceipt", "assertTemplateCapacityReceipt",
+		"readTemplateValidationAdoptionInputs", "validateTemplateValidationExpectations"],
+};
 
 /** The commit the workflow run was dispatched from, which is the running executor commit. */
 export function dispatchSha(env: NodeJS.ProcessEnv): string | undefined {
 	return env.GITHUB_SHA;
 }
 
-// lstat never follows a symlink; a path through a non-directory counts as missing.
+// lstat never follows a symlink.
 const entry = (path: string) => {
 	try {
 		return lstatSync(path);
@@ -25,30 +33,55 @@ const entry = (path: string) => {
 		return undefined;
 	}
 };
-const isFile = (path: string) => entry(path)?.isFile() === true;
-
-/** Refuses an App source that lacks any module; symlinks are refused, not followed. */
-export function requireAppSourceModules(root: string, failure: string): string[] {
-	if (!entry(join(root, "deploy/ack/chart"))?.isDirectory() || !isFile(join(root, "deploy/ack/chart/Chart.yaml")) ||
-		!isFile(join(root, "deploy/ack/template-model-preflight.mjs")) || !isFile(join(root, "deploy/ack/template-validation.mjs")))
-		throw new Error(failure);
-	return [...appSourceModules];
+// Every component of `path` below `root` is a real directory and the last one a regular file or directory,
+// so no symlink on the way can lead out of the verified App checkout.
+function plainPath(root: string, path: string, last: "file" | "directory"): boolean {
+	const parts = path.split("/");
+	return parts.every((_, index) => {
+		const stat = entry(join(root, ...parts.slice(0, index + 1)));
+		return index === parts.length - 1 && last === "file" ? stat?.isFile() === true : stat?.isDirectory() === true;
+	});
+}
+// The chart Helm receives holds only regular files and directories.
+function plainTree(path: string): boolean {
+	const stat = entry(path);
+	return stat?.isFile() === true || (stat?.isDirectory() === true && readdirSync(path).every(name => plainTree(join(path, name))));
 }
 
-/** Imports an App source module that exports every named function; import errors propagate unchanged. */
-export async function loadAppSourceModule(root: string, path: Exclude<AppSourceModule, "deploy/ack/chart">,
+/** Refuses an App source chart that is missing, reached through a symlink or contains anything but files and directories. */
+export function requireAppSourceChart(root: string, failure: string): AppSourceModule[] {
+	const chart = "deploy/ack/chart";
+	if (!plainPath(root, chart, "directory") || !plainTree(join(root, chart)) || !entry(join(root, chart, "Chart.yaml"))?.isFile())
+		throw new Error(failure);
+	return [chart];
+}
+
+/** Imports an App source script that exports every named function; any other outcome is `failure`. */
+export async function loadAppSourceModule(root: string, path: AppSourceScript,
 	names: readonly string[], failure: string): Promise<Record<string, any>> {
-	const file = join(root, path);
-	if (!isFile(file)) throw new Error(failure);
-	const module = await import(pathToFileURL(file).href);
+	if (!plainPath(root, path, "file")) throw new Error(failure);
+	let module: Record<string, any>;
+	try {
+		module = await import(pathToFileURL(join(root, path)).href);
+	} catch (cause) {
+		throw new Error(failure, { cause });
+	}
 	if (!names.every(name => typeof module[name] === "function")) throw new Error(failure);
 	return module;
+}
+
+/** Imports both App source scripts with the functions the dispatch commit calls; returns the loaded paths. */
+export async function loadAppSourceScripts(root: string, failure: string): Promise<AppSourceModule[]> {
+	const scripts = Object.keys(appSourceExports) as AppSourceScript[];
+	for (const path of scripts) await loadAppSourceModule(root, path, appSourceExports[path], failure);
+	return scripts;
 }
 
 /**
  * Builds `target/deploy/ack` with a copy of the App source chart and links to every other dispatch entry, and
  * returns the copied chart. The private entry runs publication and Eval entries from `$AGENT_INFRA_CHART_DIR/..`,
  * so they stay the dispatch commit's. A symlinked chart would not do: the kernel resolves `link/..` in its target.
+ * Call it only after `requireAppSourceChart`, so the copy holds only the App checkout's own files.
  */
 export function composeAppChart(root: string, dispatchAck: string, target: string): string {
 	rmSync(target, { recursive: true, force: true });

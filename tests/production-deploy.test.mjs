@@ -30,6 +30,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { brotliCompressSync, gunzipSync, gzipSync } from "node:zlib";
 import { parseAllDocuments } from "yaml";
+import { appSourceExports } from "../deploy/ack/app-executor.ts";
 import { execCredential } from "../deploy/ack/github-oidc-credential.ts";
 import {
 	measurementTupleKey,
@@ -1115,11 +1116,16 @@ if (process.argv[2] && process.argv[2] !== "-") writeFileSync(process.argv[2], "
 		recursive: true,
 	});
 	appendFileSync(join(appAck, "chart", "Chart.yaml"), "# app-source-fixture\n");
-	for (const module of [
-		"template-model-preflight.mjs",
-		"template-validation.mjs",
-	])
-		writeFileSync(join(appAck, module), "// app-source-fixture\n");
+	for (const [module, names] of Object.entries(appSourceExports))
+		writeFileSync(
+			join(appFixture, module),
+			{
+				// A script that loads but provides nothing the dispatch commit calls.
+				"zero-exports": "// app-source-fixture\n",
+				"import-failure": 'import "./app-source-absent-dependency.mjs";\n',
+			}[appSource.scripts] ??
+				names.map((name) => `export function ${name}() {}\n`).join(""),
+		);
 	for (const module of appSource.omit ?? [])
 		rmSync(join(appFixture, module), { recursive: true });
 	if (appSource.chartSymlink) {
@@ -1127,6 +1133,9 @@ if (process.argv[2] && process.argv[2] !== "-") writeFileSync(process.argv[2], "
 		renameSync(join(appAck, "chart"), chart);
 		symlinkSync(chart, join(appAck, "chart"));
 	}
+	// A chart file that leads outside the App checkout.
+	if (appSource.chartInnerSymlink)
+		symlinkSync(join(root, "helm-head"), join(appAck, "chart", "outside.yaml"));
 	if (appSource.legacyExecutor) {
 		writeFileSync(
 			join(appAck, "app-executor.json"),
@@ -1677,10 +1686,6 @@ fi
 if [[ "$CHECK_ACS_PREFLIGHT_RUNTIME" == 1 && "$PWD" == */deploy-executor/source && "$*" == *"--filter @agent-infra/agent-runtime... run build" ]]; then
   mkdir -p packages/agent-runtime/dist
   touch packages/agent-runtime/dist/index.mjs
-fi
-if [[ "$PWD" == */deploy-executor/source && "\${LEGACY_PREFLIGHT_APP:-}" != 1 ]]; then
-  mkdir -p deploy/ack
-  printf '%s\n' 'export const productionPreflightProtocolVersion = 1;' > deploy/ack/template-model-preflight.mjs
 fi
 if [[ "$*" == *"@agent-infra/web..."* ]]; then exit 19; fi
 if [[ -n "$PNPM_REGISTRY_PROBE_PATH" ]]; then
@@ -7180,7 +7185,12 @@ test("#5506 deploy, diff, verify and accept run the dispatch orchestration and l
 		assert.equal(h.run("plan", extra), 0, h.receipt().error);
 		const receipt = h.receipt();
 		assert.deepEqual(receipt.executor, dispatchExecutor, extra.DEPLOY_COMMAND);
-		assert.deepEqual(receipt.appModules, appModules, extra.DEPLOY_COMMAND);
+		// accept hands only the chart to the private entry; the others also import both scripts.
+		assert.deepEqual(
+			receipt.appModules,
+			extra.DEPLOY_COMMAND === "accept" ? [appModules[0]] : appModules,
+			extra.DEPLOY_COMMAND,
+		);
 		assert.equal(receipt.sourceSha, sourceSha, extra.DEPLOY_COMMAND);
 		assertDispatchCalls(h, h.executorCalls().slice(before));
 		assert.match(
@@ -7319,11 +7329,12 @@ test("#5506 an App source that carries its own executor is deployed by the dispa
 	assert.equal(existsSync(legacy), false);
 });
 
-test("#5506 an App source without a required module is refused before any private entry runs", (t) => {
+test("#5506 an App source chart that is missing or leads outside its checkout is refused before any private entry runs", (t) => {
 	for (const appSource of [
-		...appModules.map((module) => ({ omit: [module] })),
+		{ omit: ["deploy/ack/chart"] },
 		{ omit: ["deploy/ack/chart/Chart.yaml"] },
 		{ chartSymlink: true },
+		{ chartInnerSymlink: true },
 	]) {
 		const h = harness({ appSource });
 		t.after(h.cleanup);
@@ -7344,6 +7355,55 @@ test("#5506 an App source without a required module is refused before any privat
 			assert.equal(existsSync(appChart(h)), false, label);
 		}
 	}
+});
+
+test("#5506 an App source script that is missing, fails to import or lacks a called function is refused before any private entry runs", (t) => {
+	for (const appSource of [
+		{ omit: ["deploy/ack/template-model-preflight.mjs"] },
+		{ omit: ["deploy/ack/template-validation.mjs"] },
+		{ scripts: "zero-exports" },
+		{ scripts: "import-failure" },
+	]) {
+		const h = harness({ acceptance: true, appSource });
+		t.after(h.cleanup);
+		for (const extra of [
+			{ DEPLOY_COMMAND: "deploy", DEPLOY_VERSION: "v1.2.3" },
+			{ DEPLOY_COMMAND: "diff", DEPLOY_VERSION: "v1.2.3" },
+			{ DEPLOY_COMMAND: "verify" },
+		]) {
+			const label = `${JSON.stringify(appSource)} ${extra.DEPLOY_COMMAND}`;
+			assert.equal(h.run("plan", extra), 1, label);
+			const receipt = h.receipt();
+			assert.match(receipt.error, /^DEPLOY_APP_SOURCE_UNSUPPORTED: /u, label);
+			// Only the chart was loaded; a script that did not load is never listed.
+			assert.deepEqual(receipt.appModules, [appModules[0]], label);
+			assert.deepEqual(h.calls(), [], label);
+			assert.deepEqual(h.executorCalls(), [], label);
+		}
+		// accept loads only the chart, so a broken script does not stop it.
+		assert.equal(
+			h.run("plan", { DEPLOY_COMMAND: "accept" }),
+			0,
+			h.receipt().error,
+		);
+		assert.deepEqual(h.receipt().appModules, [appModules[0]]);
+	}
+
+	// The import error stays in the protected command output.
+	const h = harness({
+		logStorage: true,
+		appSource: { scripts: "import-failure" },
+	});
+	t.after(h.cleanup);
+	assert.equal(h.run("plan", { DEPLOY_COMMAND: "verify" }), 1);
+	const log = gunzipSync(
+		Buffer.from(h.logSecret().data["output.log.gz"], "base64"),
+	).toString("utf8");
+	assert.match(log, /ERR_MODULE_NOT_FOUND[\s\S]*app-source-absent-dependency/u);
+	assert.doesNotMatch(
+		JSON.stringify(h.receipt()),
+		/app-source-absent-dependency/u,
+	);
 });
 
 test("#5506 Apply runs only the executor commit its Plan recorded", (t) => {
@@ -9937,11 +9997,8 @@ test("#5443 a Plan whose App source dependencies fail after it kept the executor
 	const receipt = h.receipt();
 	assert.equal(receipt.error, "DEPLOY_COMMAND_FAILED: pnpm install exited 37");
 	assert.equal(receipt.executor.relation, "dispatch");
-	assert.deepEqual(receipt.appModules, [
-		"deploy/ack/chart",
-		"deploy/ack/template-model-preflight.mjs",
-		"deploy/ack/template-validation.mjs",
-	]);
+	// The scripts load only after the dependencies they import are installed.
+	assert.deepEqual(receipt.appModules, ["deploy/ack/chart"]);
 	assert.deepEqual(receipt.offlineChecks, [
 		"deployment-repository",
 		"executor",
