@@ -268,15 +268,30 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 		? setTimeout(() => controller.abort(new Error("TEMPLATE_REAL_MODEL_TERMINAL_UNCONFIRMED")), terminalDeadline - Date.now())
 		: setTimeout(() => controller.abort(), templateTurnSuccessWindowMs);
 	// Attribute a negative journal fact only while the original Pod is still bound.
-	async function verifyPreviewEvidencePod() {
+	async function verifyPreviewEvidencePod(readFailure: "modelReadFailed" | "evidenceReadFailed" = "modelReadFailed") {
 		if (!previewDiagnostics) return;
-		const observed = await withEvidenceDiagnostic("modelReadFailed", () => {
+		const observed = await withEvidenceDiagnostic(readFailure, () => {
 			const remaining = successDeadline - Date.now();
-			if (remaining <= 0 || controller.signal.aborted) rejectEvidence("modelReadFailed");
+			if (remaining <= 0 || controller.signal.aborted) rejectEvidence(readFailure);
 			return JSON.parse(runKubectl(["get", "pod", c.containerName, "-o", "json"], remaining));
 		});
 		if (observed?.metadata?.uid !== pod.metadata.uid || observed.metadata.deletionTimestamp)
 			rejectEvidence("bindingInvalid");
+	}
+	async function readSdkProof(reader: string, args: string[], output: "count" | "model-facts") {
+		const readFailure = output === "model-facts" ? "modelReadFailed" : "evidenceReadFailed";
+		const mode = previewDiagnostics ? [output, "", "preview-binding"] : output === "count" ? [] : [output];
+		try {
+			return kube("exec", c.containerName, "--", "node", "-e", reader, ...args, ...mode);
+		} catch (error) {
+			const result = error as { status?: number; signal?: string; stdout?: string };
+			// kubectl itself can exit 1. Require the script's complete fixed record too.
+			if (previewDiagnostics && result.status === 1 && !result.signal && result.stdout === "SDK_SESSION_BINDING_INVALID\n") {
+				await verifyPreviewEvidencePod(readFailure);
+				rejectEvidence("bindingInvalid");
+			}
+			throw error;
+		}
 	}
  async function post(path: string, body: unknown, signal?: AbortSignal) {
 		if (await privateFile(jobPath) !== jobBytes) fail();
@@ -550,10 +565,11 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 				? await withEvidenceDiagnostic("modelReadFailed", () => readFile(new URL("./pi-session-proof.cjs", import.meta.url), "utf8"))
 				: `const fs=require('node:fs');const found=[];function walk(p,d=0){if(d>7)return;for(const e of fs.readdirSync(p,{withFileTypes:true})){const f=p+'/'+e.name;if(e.isDirectory())walk(f,d+1);else if(e.name.endsWith('.json')&&fs.statSync(f).size<10000000){let x;try{x=JSON.parse(fs.readFileSync(f,'utf8'))}catch{continue}if(x.binding?.agentId===process.argv[2]&&Array.isArray(x.turns))for(const t of x.turns)if(t.executionId===process.argv[1])found.push({status:t.status,facts:(t.operationFacts??[]).filter(f=>f.kind==='model')});}}}walk('/var/lib/agent-runtime');if(found.length!==1||found[0].status!=='completed')process.exit(1);console.log(JSON.stringify(found[0].facts));`;
 			const factArgs = sdkBinding
-				? [join("/var/lib/agent-runtime", sdkBinding.journalDirectory), c.agentId, frozen.conversationId, String(frozen.sessionGeneration), id, frozen.turnId, c.runtimeConfigVersion, "model-facts"]
+				? [join("/var/lib/agent-runtime", sdkBinding.journalDirectory), c.agentId, frozen.conversationId, String(frozen.sessionGeneration), id, frozen.turnId, c.runtimeConfigVersion]
 				: [id, c.agentId];
-			const durableFacts = await withEvidenceDiagnostic("modelReadFailed", () => {
-				const raw = JSON.parse(kube("exec", c.containerName, "--", "node", "-e", factReader, ...factArgs));
+			const durableFacts = await withEvidenceDiagnostic("modelReadFailed", async () => {
+				const raw = JSON.parse(sdkBinding ? await readSdkProof(factReader, factArgs, "model-facts") :
+					kube("exec", c.containerName, "--", "node", "-e", factReader, ...factArgs));
 				if (previewDiagnostics && !Array.isArray(raw)) rejectEvidence("modelReadFailed");
 				return raw;
 			});
@@ -580,8 +596,8 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 			// Read the driver-owned state for this operation. Only the match count leaves the Pod.
 			const proof = await withEvidenceDiagnostic("evidenceReadFailed", async () => {
 				const inspect = await readFile(new URL("./pi-session-proof.cjs", import.meta.url), "utf8");
-				return kube("exec", c.containerName, "--", "node", "-e", inspect, join("/var/lib/agent-runtime", sdkBinding.journalDirectory),
-					c.agentId, frozen.conversationId, String(frozen.sessionGeneration), id, frozen.turnId, c.runtimeConfigVersion);
+				return readSdkProof(inspect, [join("/var/lib/agent-runtime", sdkBinding.journalDirectory),
+					c.agentId, frozen.conversationId, String(frozen.sessionGeneration), id, frozen.turnId, c.runtimeConfigVersion], "count");
 			});
 			if (proof !== "1") rejectEvidence("bindingInvalid");
 		}
