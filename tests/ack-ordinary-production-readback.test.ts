@@ -7,7 +7,25 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { parseAllDocuments } from "yaml";
-import { readOrdinaryProductionTls } from "../deploy/ack/ordinary-production-readback.ts";
+import { ordinaryManifestRevision, readOrdinaryProductionTls } from "../deploy/ack/ordinary-production-readback.ts";
+
+test("ordinary readback proves active rollback revisions against the archived Worker manifest", () => {
+	const sourceSha = "a".repeat(40);
+	const release = (version: number, description: string, manifest = "revision-10-manifest") => ({
+		version, info: { description }, manifest, values: { deploymentRelease: { source: { sha: sourceSha } } },
+	});
+	const archives = new Map([
+		[10, release(10, "Upgrade complete")],
+		[12, release(12, "Rollback to 10")],
+	]);
+	const readArchive = (revision: number) => archives.get(revision)!;
+	assert.equal(ordinaryManifestRevision(release(11, "Upgrade complete"), readArchive), 11);
+	assert.equal(ordinaryManifestRevision(release(12, "Rollback to 10"), readArchive), 10);
+	assert.equal(ordinaryManifestRevision(release(14, "Rollback to 12"), readArchive), 10);
+	assert.throws(() => ordinaryManifestRevision(release(12, "Rollback to 10", "unrelated-manifest"), readArchive), /DEPLOY_ORDINARY_READBACK_UNAVAILABLE/u);
+	assert.throws(() => ordinaryManifestRevision(release(12, "Rollback to 12"), readArchive), /DEPLOY_ORDINARY_READBACK_UNAVAILABLE/u);
+	assert.throws(() => ordinaryManifestRevision(release(12, "Rollback to 9"), readArchive), /DEPLOY_ORDINARY_READBACK_UNAVAILABLE/u);
+});
 
 test("ordinary production readback sends only its fixed request over the pinned TLS service identity", async (t) => {
 	const directory = await mkdtemp(join(tmpdir(), "ordinary-production-tls-"));

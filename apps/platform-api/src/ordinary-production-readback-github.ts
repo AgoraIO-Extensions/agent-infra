@@ -1,3 +1,9 @@
+import {
+	type OrdinaryReadbackScopeV1,
+	ordinaryReadbackPlanNameV1,
+	ordinaryReadbackPlanPrefixV1,
+	ordinaryReadbackScopeNameV1,
+} from "@agent-infra/contracts/pilot";
 import { z } from "zod";
 import {
 	recoveryRepository,
@@ -27,27 +33,46 @@ const jobInfo = z.object({
 	head_sha: z.string(),
 	status: z.string(),
 	name: z.string(),
+	started_at: z.iso.datetime().nullable(),
+	completed_at: z.iso.datetime().nullable(),
+	conclusion: z.string().nullable(),
 });
+const jobsInfo = z.object({
+	total_count: z.number().int(),
+	jobs: z.array(jobInfo),
+});
+const artifactsInfo = z.object({
+	total_count: z.number().int(),
+	artifacts: z.array(
+		z.object({
+			name: z.string(),
+			digest: z.string(),
+			created_at: z.iso.datetime(),
+			size_in_bytes: z.number().int().nonnegative(),
+			expired: z.boolean(),
+			workflow_run: z.object({
+				id: z.number().int(),
+				head_sha: z.string(),
+				head_branch: z.string(),
+				repository_id: z.number().int(),
+				head_repository_id: z.number().int(),
+			}),
+		}),
+	),
+});
+const commitSha = z.string().regex(/^[a-f0-9]{40}$/u);
+const gitObject = z.object({ type: z.string(), sha: commitSha });
 const tagInfo = z.object({
 	ref: z.string(),
-	object: z.object({ type: z.string(), sha: z.string() }),
+	object: gitObject,
 });
+const annotatedTag = z.object({ sha: commitSha, object: gitObject });
 const publication = z.object({
 	workflow_runs: z.array(head.extend({ conclusion: z.string() })),
 });
 
-export type OrdinaryNativeBinding = {
-	run: string;
-	attempt: string;
-	dispatchSha: string;
-	phase: "plan" | "apply";
-	purpose: "gate" | "verify";
-	target: { sourceSha: string };
-	candidate?: { sourceSha: string; version?: string };
-};
-
 export async function verifyOrdinaryNativeBinding(
-	scope: OrdinaryNativeBinding,
+	scope: OrdinaryReadbackScopeV1,
 	jobId: string,
 	parent: AbortSignal,
 	fetchMetadata: typeof fetch = fetch,
@@ -67,11 +92,16 @@ export async function verifyOrdinaryNativeBinding(
 		return response.json();
 	};
 	try {
-		const { run, attempt, dispatchSha, purpose, phase, candidate, target } =
-			scope;
-		const [execution, job] = await Promise.all([
-			read(`actions/runs/${run}/attempts/${attempt}`).then(runInfo.parse),
+		const { run, attempt, dispatchSha, purpose, phase, target } = scope;
+		const runPath = `actions/runs/${run}`;
+		const attemptPath = `${runPath}/attempts/${attempt}`;
+		const [execution, job, registered, jobs] = await Promise.all([
+			read(attemptPath).then(runInfo.parse),
 			read(`actions/jobs/${jobId}`).then(jobInfo.parse),
+			read(`${runPath}/artifacts?per_page=100`).then(artifactsInfo.parse),
+			phase === "apply" && purpose === "gate"
+				? read(`${attemptPath}/jobs?per_page=100`).then(jobsInfo.parse)
+				: undefined,
 		]);
 		const commands =
 			phase === "apply"
@@ -99,22 +129,104 @@ export async function verifyOrdinaryNativeBinding(
 			String(job.run_attempt) !== attempt ||
 			job.head_sha !== dispatchSha ||
 			job.status !== "in_progress" ||
+			!job.started_at ||
+			registered.total_count !== registered.artifacts.length ||
 			job.name !== (phase === "plan" ? "Plan" : "Apply")
 		)
 			return false;
-		if (!candidate || candidate.sourceSha === target.sourceSha) return true;
-		if (!candidate.version) return false;
+		const exactRegistration = (
+			matches: typeof registered.artifacts,
+			name: string,
+			start: number,
+			end: number,
+		) => {
+			const [artifact] = matches;
+			if (
+				matches.length !== 1 ||
+				artifact.name !== name ||
+				artifact.expired ||
+				artifact.size_in_bytes < 1 ||
+				artifact.size_in_bytes > 4096 ||
+				!/^sha256:[0-9a-f]{64}$/u.test(artifact.digest)
+			)
+				return false;
+			const created = Date.parse(artifact.created_at);
+			const owner = artifact.workflow_run;
+			return (
+				created >= start &&
+				created <= end &&
+				String(owner.id) === run &&
+				owner.head_sha === dispatchSha &&
+				owner.head_branch === "main" &&
+				owner.repository_id === recoveryRepositoryId &&
+				owner.head_repository_id === recoveryRepositoryId
+			);
+		};
+		const now = Date.now();
+		const started = Date.parse(job.started_at);
+		const scopeName = await ordinaryReadbackScopeNameV1(scope);
+		if (
+			!exactRegistration(
+				registered.artifacts.filter(({ name }) => name === scopeName),
+				scopeName,
+				Math.max(started, now - 120_000),
+				now + 1_000,
+			)
+		)
+			return false;
+		if (purpose === "verify") return true;
+		const candidate = scope.candidate;
+		const planName = await ordinaryReadbackPlanNameV1(scope);
+		const planPrefix = ordinaryReadbackPlanPrefixV1(attempt);
+		const selections = registered.artifacts.filter(({ name }) =>
+			name.startsWith(planPrefix),
+		);
+		const plans = jobs?.jobs.filter(({ name }) => name === "Plan");
+		const plan = plans?.[0];
+		if (phase === "apply") {
+			if (
+				!jobs ||
+				jobs.total_count !== jobs.jobs.length ||
+				plans?.length !== 1 ||
+				!plan?.started_at ||
+				!plan.completed_at ||
+				plan.head_sha !== dispatchSha ||
+				String(plan.run_id) !== run ||
+				String(plan.run_attempt) !== attempt ||
+				plan.status !== "completed" ||
+				plan.conclusion !== "success" ||
+				Date.parse(plan.completed_at) > started ||
+				!exactRegistration(
+					selections,
+					planName,
+					Date.parse(plan.started_at),
+					Date.parse(plan.completed_at),
+				)
+			)
+				return false;
+		} else if (!exactRegistration(selections, planName, started, now + 1_000)) {
+			return false;
+		}
+		if (!candidate.version) return candidate.sourceSha === target.sourceSha;
 		const [tag, published] = await Promise.all([
 			read(`git/ref/tags/${candidate.version}`).then(tagInfo.parse),
 			read(
 				`actions/workflows/publish-images.yml/runs?branch=${candidate.version}&event=push&status=success&per_page=1`,
 			).then(publication.parse),
 		]);
+		let object = tag.object;
+		for (let depth = 0; object.type === "tag" && depth < 5; depth++) {
+			const annotated = annotatedTag.parse(
+				await read(`git/tags/${object.sha}`),
+			);
+			if (annotated.sha !== object.sha) return false;
+			object = annotated.object;
+		}
 		const release = published.workflow_runs?.[0];
 		return (
 			tag.ref === `refs/tags/${candidate.version}` &&
-			tag.object?.type === "commit" &&
-			tag.object.sha === candidate.sourceSha &&
+			object.type === "commit" &&
+			object.sha === candidate.sourceSha &&
 			release?.head_sha === candidate.sourceSha &&
 			release.head_branch === candidate.version &&
 			release.event === "push" &&

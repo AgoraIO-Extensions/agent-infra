@@ -1,7 +1,7 @@
-import { ordinaryWorkerCapacitySha256V1 } from "@agent-infra/platform-core";
 import { describe, expect, it } from "vitest";
 import {
 	type CodexSessionExecutorResourcePolicyV1,
+	ordinaryWorkerCapacitySha256V1,
 	piContainerResources,
 	resourceQuantityEqualsV1,
 	sessionSandboxResourceCostsV1,

@@ -29,18 +29,22 @@ const installedTarget = z.strictObject({
 	release: z.literal("agent-infra"),
 	namespaceUid: z.uuid(),
 	revision: z.number().int().positive(),
+	manifestRevision: z.number().int().positive(),
 	sourceSha: sha,
 });
-const respondingTarget = installedTarget.omit({ revision: true }).extend({
-	apiPodUid: z.uuid(),
-	workerReplicas: z.number().int().min(1).max(64),
-});
+const respondingTarget = installedTarget
+	.omit({ revision: true, manifestRevision: true })
+	.extend({
+		apiPodUid: z.uuid(),
+		workerReplicas: z.number().int().min(1).max(64),
+	});
 const requestBinding = {
 	schemaVersion: z.literal(1),
 	phase: z.enum(["plan", "apply"]),
 	dispatchSha: sha,
 	run: id,
 	attempt: id,
+	registration: z.uuid(),
 	target: installedTarget,
 	challenge: z
 		.strictObject({ apiPodUid: z.uuid(), nonce: z.uuid() })
@@ -138,13 +142,16 @@ export function createOrdinaryProductionReadbackApp(
 			const body = await readBody(request);
 			query = requestSchema.parse(JSON.parse(body));
 			target = respondingTarget.parse(readInstallation());
-			const { revision: _revision, ...requested } = query.target;
+			const { revision, manifestRevision, ...requested } = query.target;
 			const {
 				apiPodUid,
 				workerReplicas: _workerReplicas,
 				...installation
 			} = target;
-			if (!isDeepStrictEqual(requested, installation))
+			if (
+				manifestRevision > revision ||
+				!isDeepStrictEqual(requested, installation)
+			)
 				return context.json(unavailable, 403);
 			requestSha256 = createHash("sha256").update(body).digest("hex");
 			const audience = `agent-infra:ordinary-production-readback:v1:${requestSha256}`;
@@ -246,7 +253,7 @@ export function createOrdinaryProductionReadbackApp(
 				  };
 			const workers = await input.readWorkers(
 				target.namespaceUid,
-				query.target.revision,
+				query.target.manifestRevision,
 				target.workerReplicas,
 				signal,
 			);

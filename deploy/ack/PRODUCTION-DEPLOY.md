@@ -240,9 +240,14 @@ node --test --test-name-pattern='exact API image reads the signed bytes' tests/p
 `ordinaryProductionReadback.namespaceUid`。执行器核对 Helm manifest 与实际 Worker Deployment 的
 `agent-infra.agora.io/ordinary-readback-installation` 注解。Worker 通过现有具名 Deployment 读取为实际进程记录
 revision，API 在真实取证时查询同一安装的完整 Worker 集合。注解属于 Deployment 元数据，单独变化无需滚动 Worker 或 API。
+Helm 回滚时，执行器用归档 revision 核对同一份 manifest 和 values。Worker 证据对应内容 revision，Verify 回执记录实际已部署的 revision。
 执行器通过现有发布 Service 的 4443 端口取证。版本化 Content-Type 选择普通核对用途，原代理配置无需改动。
 环境声明以 `ordinaryProductionReadback.directoryTokenSecretName` 引用具名 Secret，现有部署凭据管理负责提供
 `directory-token`。这一凭据仅挂载到 API 和 Directory 进程。目录快照凭据只用于原快照入口。
+
+派单执行器在当前 GitHub Actions job 登记本次核对的范围摘要。Plan 登记本次运行选定的 App 源与 tag，Apply 读回已成功 Plan 的
+选择，并按实际送审的 render 逐次登记。API 独立读回原生运行、作业和登记工件，核对安装、revision、候选或 Worker 集合。
+工件只保存摘要，原始渲染材料保留在受保护执行器。
 
 私有环境声明在适用的普通调用链已配对后设置 `lane.json` 中的 `ordinaryProductionReadback: 1`。
 配对沿下列接口转交原命令的受保护输入。

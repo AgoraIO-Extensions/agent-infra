@@ -1,15 +1,17 @@
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { request } from "node:https";
 import { isIP, type LookupFunction } from "node:net";
 import { isAbsolute } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { parseAllDocuments } from "yaml";
+import type { OrdinaryReadbackScopeV1 } from "../../packages/contracts/src/pilot/ordinary-production-readback.ts";
 import { ordinaryWorkerCapacitySha256V1 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
 import { dispatchSha } from "./app-executor.ts";
 import { configurationMount } from "./configuration-mount.ts";
 import { codexAcsPlacementV1 } from "./networkpolicy-enforcement.mjs";
+import { registerOrdinaryReadback } from "./production-action/register.ts";
 import { matchesDeploymentTemplate, publicationCluster, publicationMaterial } from "./publication-channel.ts";
 import { getSessionRecoveryOidcToken } from "./session-compute-projection.ts";
 
@@ -111,7 +113,23 @@ function liveDeployment(
 	return { ready, deploymentUid: live.metadata.uid, namespaceUid, documents, stored };
 }
 
-function apiTarget(cluster: ReturnType<typeof publicationCluster>, manifest: string, kubeconfig: string, revision: number) {
+type ManifestArchive = { version: number; info: { description?: string }; manifest: string; values: unknown };
+
+export function ordinaryManifestRevision(active: ManifestArchive, readArchive: (revision: number) => ManifestArchive | undefined) {
+	let current = active;
+	for (let depth = 0; depth < 10; depth++) {
+		const description = current.info.description ?? "";
+		if (!description.startsWith("Rollback to ")) return current.version;
+		const previous = Number(/^Rollback to ([1-9][0-9]*)$/u.exec(description)?.[1]);
+		if (!Number.isSafeInteger(previous) || previous >= current.version) throw unavailable();
+		const archive = readArchive(previous);
+		if (archive?.version !== previous || archive.manifest !== active.manifest || !isDeepStrictEqual(archive.values, active.values)) throw unavailable();
+		current = archive;
+	}
+	throw unavailable();
+}
+
+function apiTarget(cluster: ReturnType<typeof publicationCluster>, manifest: string, kubeconfig: string, revision: number, manifestRevision: number) {
 	const api = liveDeployment(cluster, manifest, kubeconfig, "api");
 	const workers = api.documents.filter(doc => doc?.kind === "Deployment" && doc.metadata?.name === "agent-infra-worker");
 	const [worker] = workers;
@@ -121,8 +139,8 @@ function apiTarget(cluster: ReturnType<typeof publicationCluster>, manifest: str
 		live.metadata?.annotations?.[installationAnnotation] !== annotation)
 		throw unavailable();
 	const installed = JSON.parse(annotation);
-	if (!sha40.test(installed.sourceSha ?? "") || !isDeepStrictEqual(installed, { namespaceUid: api.namespaceUid, revision, sourceSha: installed.sourceSha })) throw unavailable();
-	const config = { namespace, release: namespace, ...installed };
+	if (!sha40.test(installed.sourceSha ?? "") || !isDeepStrictEqual(installed, { namespaceUid: api.namespaceUid, revision: manifestRevision, sourceSha: installed.sourceSha })) throw unavailable();
+	const config = { namespace, release: namespace, namespaceUid: api.namespaceUid, revision, manifestRevision, sourceSha: installed.sourceSha };
 	return { config, apiPods: api.ready, deploymentUid: api.deploymentUid };
 }
 
@@ -224,11 +242,18 @@ async function projection(kind: "gate" | "verify", rendered: string, currentRevi
 	const installed = cluster.readRelease();
 	if (installed.version !== currentRevision || installed.policy.clusterTLS?.deployerPort !== true) throw unavailable();
 	const { ca } = publicationMaterial(cluster, installed);
-	const target = apiTarget(cluster, installed.manifest, kubeconfig, currentRevision);
+	const manifestRevision = ordinaryManifestRevision(installed, cluster.readArchive);
+	const target = apiTarget(cluster, installed.manifest, kubeconfig, currentRevision, manifestRevision);
 	const values = installed.values as { deploymentRelease?: { source?: { sha?: string } } };
 	if (values.deploymentRelease?.source?.sha !== target.config.sourceSha) throw unavailable();
 	const workers = kind === "verify" ? liveDeployment(cluster, installed.manifest, kubeconfig, "worker") : undefined;
-	let binding: object;
+	const base = {
+		schemaVersion: 1,
+		phase, dispatchSha: source, run, attempt,
+		registration: randomUUID(),
+		target: target.config,
+	};
+	let scope: OrdinaryReadbackScopeV1 & { schemaVersion: number };
 	let capacitySha256: string | undefined;
 	if (workers) {
 		if (readFileSync(rendered, "utf8") !== installed.manifest || workers.namespaceUid !== target.config.namespaceUid) throw unavailable();
@@ -242,24 +267,19 @@ async function projection(kind: "gate" | "verify", rendered: string, currentRevi
 		const verified = expected as { policy: Parameters<typeof ordinaryWorkerCapacitySha256V1>[0]; profiles: Parameters<typeof ordinaryWorkerCapacitySha256V1>[1] };
 		if (verified.policy.namespace !== namespace) throw unavailable();
 		capacitySha256 = ordinaryWorkerCapacitySha256V1(verified.policy, verified.profiles, sha256(Buffer.from(secret.data["configuration.mjs"], "base64")));
-		binding = { workerUids: workers.ready.map(pod => pod.uid) };
+		scope = { ...base, purpose: "verify", workerUids: workers.ready.map(pod => pod.uid) };
 	} else {
 		const candidate = JSON.parse(readFileSync(candidatePath, "utf8"));
 		if (!sha40.test(candidate.source?.sha ?? "")) throw unavailable();
-		binding = { candidate: { sourceSha: candidate.source.sha, version: candidate.version, renderSha256: sha256(readFileSync(rendered)) } };
+		scope = { ...base, purpose: "gate", candidate: { sourceSha: candidate.source.sha, version: candidate.version, renderSha256: sha256(readFileSync(rendered)) } };
 	}
-	const requestBinding = {
-		schemaVersion: 1,
-		purpose: kind,
-		phase, dispatchSha: source, run, attempt,
-		target: target.config,
-		...binding,
-	};
+	await registerOrdinaryReadback(scope);
 	const signal = AbortSignal.timeout(45_000);
-	const responses = await readOrdinaryProductionReplicas(requestBinding, target.apiPods.map(({ uid }) => uid), ca, signal);
+	const responses = await readOrdinaryProductionReplicas(scope, target.apiPods.map(({ uid }) => uid), ca, signal);
 	const confirmed = cluster.readRelease();
 	if (confirmed.version !== currentRevision || confirmed.manifest !== installed.manifest ||
-		!isDeepStrictEqual(target, apiTarget(cluster, installed.manifest, kubeconfig, currentRevision)))
+		ordinaryManifestRevision(confirmed, cluster.readArchive) !== manifestRevision ||
+		!isDeepStrictEqual(target, apiTarget(cluster, installed.manifest, kubeconfig, currentRevision, manifestRevision)))
 		throw unavailable();
 	if (workers) {
 		const confirmed = liveDeployment(cluster, installed.manifest, kubeconfig, "worker");

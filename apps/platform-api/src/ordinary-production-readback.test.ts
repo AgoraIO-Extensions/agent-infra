@@ -45,7 +45,8 @@ it("uses signed protected deploy requests once for their actual installation and
 		dispatchSha: "b".repeat(40),
 		run: "9201",
 		attempt: "1",
-		target: { ...installation, revision: 123 },
+		registration: randomUUID(),
+		target: { ...installation, revision: 125, manifestRevision: 123 },
 		candidate: { sourceSha: "c".repeat(40), renderSha256: "d".repeat(64) },
 	};
 	const encode = async (input: unknown, overrides = {}) => {
@@ -151,7 +152,10 @@ it("uses signed protected deploy requests once for their actual installation and
 			activeExecutions: 3,
 		},
 	});
-	const old = { ...request, target: { ...request.target, revision: 122 } };
+	const old = {
+		...request,
+		target: { ...request.target, manifestRevision: 122 },
+	};
 	const oldProof = await app.request(
 		ordinaryProductionReadbackPath,
 		await encode({ ...old, challenge: await issueChallenge(old) }),

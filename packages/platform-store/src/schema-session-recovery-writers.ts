@@ -26,12 +26,6 @@ export const sessionRecoveryWriterObservations = platformSchema.table(
 		leaseOwner: uuid("lease_owner"),
 		configurationSha256: text("configuration_sha256").notNull(),
 		scopedConfigurationSha256: text("scoped_configuration_sha256"),
-		ordinaryCapacitySha256: text("ordinary_capacity_sha256"),
-		ordinaryNamespaceUid: uuid("ordinary_namespace_uid"),
-		ordinaryRevision: bigint("ordinary_revision", { mode: "number" }),
-		ordinaryPreviousAt: timestamp("ordinary_previous_at", {
-			withTimezone: true,
-		}),
 		accepting: boolean("accepting").notNull(),
 		continuing: boolean("continuing").notNull(),
 		conversationClaims: text("conversation_claims").array(),
@@ -44,6 +38,12 @@ export const sessionRecoveryWriterObservations = platformSchema.table(
 		lastAt: timestamp("last_at", { withTimezone: true }).notNull(),
 		previousAt: timestamp("previous_at", { withTimezone: true }),
 		expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+		ordinaryCapacitySha256: text("ordinary_capacity_sha256"),
+		ordinaryNamespaceUid: uuid("ordinary_namespace_uid"),
+		ordinaryRevision: bigint("ordinary_revision", { mode: "number" }),
+		ordinaryPreviousAt: timestamp("ordinary_previous_at", {
+			withTimezone: true,
+		}),
 	},
 	(table) => [
 		index("session_recovery_writer_pod_idx").on(table.podUid),

@@ -561,6 +561,7 @@ type Context = {
 	log: string;
 	receipt: Receipt;
 	env: NodeJS.ProcessEnv;
+	artifactEnvironment?: NodeJS.ProcessEnv;
 	helm: string;
 	source: string;
 	selectedRevision?: number;
@@ -636,8 +637,12 @@ function openStep(context: Context, name: string, args: string[]) {
 	};
 	const input = ["gate", "diff", "deploy", "preflight", "preflight-retained"].includes(args[0]!) ?
 		context.evaluationInput?.runtime : undefined;
+	const useArtifacts = (["gate", "deploy", "preflight", "preflight-retained"].includes(args[0]!) &&
+		context.env.AGENT_INFRA_ORDINARY_READBACK_ENTRY) ||
+		(name === "verify" && context.env.AGENT_INFRA_ORDINARY_READBACK_VERIFY_ENTRY);
+	const env = useArtifacts ? { ...context.env, ...context.artifactEnvironment } : context.env;
 	return {command: join(context.helm, "agent-infra", "deploy.sh"), args: ["prod", ...args],
-		options: {env: context.env, cwd: context.helm, input, stdio: [input ? "pipe" : "ignore", fd, fd] as ["pipe" | "ignore", number, number]}, finish};
+		options: {env, cwd: context.helm, input, stdio: [input ? "pipe" : "ignore", fd, fd] as ["pipe" | "ignore", number, number]}, finish};
 }
 
 function step(context: Context, name: string, args: string[]) {
@@ -1505,6 +1510,9 @@ async function connect(context: Context): Promise<void> {
 	if (ordinaryDeploy || context.inputs.command === "verify") requireOrdinaryReadback(context, paired);
 	if (paired && (ordinaryDeploy || context.inputs.command === "diff" || context.inputs.command === "verify")) {
 		const entry = fileURLToPath(new URL("./ordinary-production-readback.ts", import.meta.url));
+		const action = fileURLToPath(new URL("./production-action/", import.meta.url));
+		capture(context, "pnpm", ["--dir", action, "--ignore-workspace", "install", "--frozen-lockfile", "--ignore-scripts"],
+			{ env: { ...context.env, pnpm_config_registry: "https://registry.npmmirror.com" }, secret: true });
 		if (ordinaryDeploy || context.inputs.command === "verify")
 			context.env.AGENT_INFRA_ORDINARY_READBACK_VERIFY_ENTRY = entry;
 		if (context.selectedRevision && (ordinaryDeploy || context.inputs.command === "diff")) {
@@ -3658,7 +3666,7 @@ function agentVolumeSummary(receipt: ReturnType<typeof agentVolumePublicReceipt>
 	return lines.join("\n") + "\n";
 }
 
-export async function main(phase: string, env: NodeJS.ProcessEnv = process.env): Promise<number> {
+export async function main(phase: string, env: NodeJS.ProcessEnv = process.env, artifactEnvironment?: NodeJS.ProcessEnv): Promise<number> {
 	const temp = env.RUNNER_TEMP ?? "";
 	const command = env.DEPLOY_COMMAND ?? "";
 	const volumeRun = agentVolumeCommand(command);
@@ -3682,6 +3690,7 @@ export async function main(phase: string, env: NodeJS.ProcessEnv = process.env):
 		// CUTOVER=1: the lane already serves its production hosts; deploy.sh still refuses to move them.
 		// deploy.sh writes its internal registry check here (diff, deploy); step() moves it into the receipt.
 		env: { ...env, CUTOVER: "1", ASSUME_YES: "1", AGENT_INFRA_STATE_DIR: join(work, "state"), AGENT_INFRA_IMAGE_CHECK_OUTPUT: join(work, "image-check.json") },
+		artifactEnvironment,
 		helm: join(work, "helm"),
 		source: join(work, "source"),
 	};

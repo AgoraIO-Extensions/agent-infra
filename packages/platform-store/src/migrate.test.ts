@@ -2399,6 +2399,7 @@ describe("published Relay authority migration", () => {
 			121,
 			122,
 			123,
+			124,
 		]);
 		expect(journal.entries.find((entry) => entry.idx === 45)).toMatchObject({
 			idx: 45,
@@ -2636,9 +2637,13 @@ describe("published Relay authority migration", () => {
 			idx: 122,
 			tag: "0122_connection_same_principal_reauthorization",
 		});
-		expect(journal.entries.at(-1)).toMatchObject({
+		expect(journal.entries.at(-2)).toMatchObject({
 			idx: 123,
 			tag: "0123_session_recovery_writer_observations",
+		});
+		expect(journal.entries.at(-1)).toMatchObject({
+			idx: 124,
+			tag: "0124_ordinary_worker_readback",
 		});
 		const sourceJournal = await readFile(
 			resolve(sourceFolder, "meta/_journal.json"),
@@ -2661,6 +2666,7 @@ describe("published Relay authority migration", () => {
 			"0121_snapshot.json",
 			"0122_snapshot.json",
 			"0123_snapshot.json",
+			"0124_snapshot.json",
 		]) {
 			expect(await readFile(resolve(compiledFolder, "meta", name))).toEqual(
 				await readFile(resolve(sourceFolder, "meta", name)),
@@ -3751,6 +3757,18 @@ describe("published Relay authority migration", () => {
 				"wecom_receipts:provider_reply_expires_at",
 			);
 			const recoveryTable = "session_recovery_writer_observations";
+			const ordinaryColumns = [
+				"ordinary_capacity_sha256",
+				"ordinary_namespace_uid",
+				"ordinary_revision",
+				"ordinary_previous_at",
+			];
+			expect(
+				afterCatalog.catalog.columns
+					.filter((column) => column.table_name === recoveryTable)
+					.map((column) => column.column_name)
+					.slice(-4),
+			).toEqual(ordinaryColumns);
 			expectedDelta.columns.push(
 				...[
 					"store_id",
@@ -3770,12 +3788,14 @@ describe("published Relay authority migration", () => {
 					"last_at",
 					"previous_at",
 					"expires_at",
+					...ordinaryColumns,
 				].map((column) => `${recoveryTable}:${column}`),
 			);
 			expectedDelta.checks.push(
 				...["role", "configuration", "scoped_configuration"].map(
 					(name) => `${recoveryTable}:session_recovery_writer_${name}`,
 				),
+				`${recoveryTable}:ordinary_worker_capacity_sha`,
 			);
 			expectedDelta.indexes.push(
 				`${recoveryTable}:${recoveryTable}_pkey`,
