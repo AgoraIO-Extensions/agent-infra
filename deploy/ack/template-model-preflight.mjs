@@ -545,7 +545,10 @@ export function assertTemplatePreflightPlacement(job, pod, node) {
   assert(Object.entries(metadata.labels).every(([key,value]) => pod.metadata?.labels?.[key] === value) && Object.entries(metadata.annotations).every(([key,value]) => pod.metadata?.annotations?.[key] === value) && observedComputeInstanceIdV1("acs", pod.metadata?.annotations), "PREFLIGHT_COMPUTE_DRIFT");
  }
 	if (!inheritsPlacement(job)) {
-		assert(pod.spec.nodeName?.startsWith(job.expectedNodePrefix ?? "virtual-kubelet-"), "EXECUTOR_LAYOUT_NODE_DRIFT");
+		// A pinned ECS job names one node by hostname; an ECI job names the virtual-kubelet prefix (#5507).
+		const nodeSelector = job.placement?.nodeSelector;
+		const pinnedNode = nodeSelector?.type === "virtual-kubelet" ? undefined : nodeSelector?.["kubernetes.io/hostname"];
+		assert(pinnedNode === undefined ? pod.spec.nodeName?.startsWith(job.expectedNodePrefix ?? "virtual-kubelet-") : pod.spec.nodeName === pinnedNode, "EXECUTOR_LAYOUT_NODE_DRIFT");
 		return {};
 	}
 	sameLayout(pod.spec.nodeSelector ?? {}, {}, layoutDrift("NODE_SELECTOR"));
@@ -829,7 +832,8 @@ export function observeTemplatePreflightLayout(job, expected, observed, pvc, ser
 		sameLayout(spec[key], renderedSpec[key], layoutDrift("POD_SPEC"));
 	sameLayout(spec.securityContext, renderedSpec.securityContext, layoutDrift("POD_SECURITY_CONTEXT"));
 	assert(!spec.hostNetwork && !spec.hostPID && !spec.hostIPC && !spec.shareProcessNamespace && !spec.ephemeralContainers?.length, layoutDrift("POD_ISOLATION"));
-	sameLayout(spec.runtimeClassName, renderedSpec.runtimeClassName, layoutDrift("RUNTIME_CLASS"));
+	// No preflight render sets a RuntimeClass; one in the readback or a selected App's render is drift.
+	assert(spec.runtimeClassName === undefined, layoutDrift("RUNTIME_CLASS"));
 	// The same volumes in the same order, source kind and claim, so no Secret, projected or hostPath volume can be added.
 	assert(Array.isArray(spec.volumes) && spec.volumes.length === renderedSpec.volumes.length, layoutDrift("VOLUMES"));
 	for (const [index, volume] of spec.volumes.entries()) {
@@ -859,7 +863,8 @@ export function observeTemplatePreflightLayout(job, expected, observed, pvc, ser
 			for (const [field, value] of Object.entries(security))
 				if (!Object.hasOwn(declaredSecurity, field))
 					assert(Object.hasOwn(containerSecurityDefaults, field) && isDeepStrictEqual(value, containerSecurityDefaults[field]), layoutDrift("CONTAINER_SECURITY_CONTEXT"));
-			assert(!security.capabilities?.add?.length, layoutDrift("CONTAINER_SECURITY_CONTEXT"));
+			// Engineering Spec §10.4.1: no container runs privileged or adds a capability, whatever the render declares.
+			assert((security.privileged ?? false) === false && (security.procMount ?? "Default") === "Default" && !security.capabilities?.add?.length, layoutDrift("CONTAINER_SECURITY_CONTEXT"));
 		}
 	}
 	const placement = assertTemplatePreflightPlacement(job, observed, node);
@@ -1168,7 +1173,6 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		readValidationTarget();
 		const computeInstance = observedPreflightComputeInstance(job, measurementPod);
 		const readNode = (pod) => inheritsPlacement(job) ? JSON.parse(run([...kubeArgs, "get", "node", pod.spec.nodeName, "-o", "json"])) : undefined;
-		await writePodStartupReceipt(job, { name, owner }, measurementPod, scope);
 		const protectedCapacity = Boolean(protectedMeasurement && job.transport === "paseo-sdk-pod");
 		const readCapacityResource = (args) => run([...kubeArgs, ...args]);
 		const readLayout = (observed) => {
@@ -1178,7 +1182,9 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			return { layout, node: facts.node, ...(protectedCapacity && { sha256: capacityLayoutSha256(observed, facts) }) };
 		};
 		if (pvc) sameLayout(measurementPod.metadata.uid, owned.get("Pod"), layoutDrift("POD_UID"));
+		// The layout readback runs before the startup receipt, so a whitelisted drift keeps its category (#5507).
 		const startingLayout = readLayout(measurementPod);
+		await writePodStartupReceipt(job, { name, owner }, measurementPod, scope);
 		const actualModuleHash = run([...kubeArgs, "exec", name, "-c", "runtime", "--", "node", "-e", "console.log(require('node:crypto').createHash('sha256').update(require('node:fs').readFileSync('/app/node_modules/@agent-infra/agent-runtime/dist/index.mjs')).digest('hex'))"]).trim();
 		const port = preflightLocalPort();
 		const startPortForward = async () => {
@@ -1325,6 +1331,8 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		const observed = JSON.parse(run([...kubeArgs, "get", "pod", name, "-o", "json"]));
 		readValidationTarget();
 		if (computeInstance) assert.equal(observedPreflightComputeInstance(job, observed), computeInstance, "PREFLIGHT_COMPUTE_DRIFT");
+		// As at the start, the layout readback runs before the measurement checks below (#5507).
+		const terminalLayout = readLayout(observed);
 		if (observed.metadata.uid !== measurementPod.metadata.uid ||
 			observed.metadata.labels["agent-infra.validation-owner"] !== owner ||
 			observed.spec.containers[0].image !== job.imageReference ||
@@ -1344,7 +1352,6 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			const instances = (value) => value.status.containerStatuses.map((item) => [item.name, item.containerID]).sort();
 			assert.deepEqual(instances(observed), instances(measurementPod), "EXECUTOR_INSTANCE_DRIFT");
 		}
-		const terminalLayout = readLayout(observed);
 		if (startingLayout.node) assert.equal(terminalLayout.node?.metadata.uid, startingLayout.node.metadata.uid, "EXECUTOR_LAYOUT_NODE_DRIFT");
 		if (protectedCapacity) assert.equal(terminalLayout.sha256, startingLayout.sha256, "PREFLIGHT_TERMINAL_CAPACITY_DRIFT");
 		await writeFile(join(job.outputDirectory, "runtime-capacity.receipt.json"), JSON.stringify({

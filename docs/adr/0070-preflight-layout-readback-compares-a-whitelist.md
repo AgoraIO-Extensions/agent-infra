@@ -24,9 +24,15 @@
    - 容器的 `command`、`args` 与 `lifecycle`：它们和镜像一起决定实际运行的进程和 executor 角色；
    - `volumeMounts`：它决定每个容器能看到哪个卷和工作区子路径，executor 只挂载不含凭据的子路径；
    - `enableServiceLinks`：开启后 Kubernetes 向容器注入额外的环境变量。
-3. 漂移仍以 `EXECUTOR_LAYOUT_DRIFT_<类别>` 拒绝，类别沿用 #5475 的名称，错误码不含比对值。
-4. 放置门禁、ServiceAccount/NetworkPolicy/PVC 核对、就绪核对、App 渲染与受保护装配的比对和容量回执核对不变。
-5. 比对由派单提交执行（[ADR-0069](0069-deploy-runs-the-dispatch-executor-with-app-render-modules.md)），合入后的下一次派发生效，
+3. 漂移仍以 `EXECUTOR_LAYOUT_DRIFT_<类别>` 拒绝，类别沿用 #5475 的名称，错误码不含比对值。两次回读都先做白名单比对，再写启动
+   回执或核对测量回执；否则同一处镜像漂移会先以 `STARTUP_RECEIPT_BINDING_INVALID` 或 `CAPACITY_MEASUREMENT_INVALID` 报告，部署
+   报告看不到漂移类别。两种回执自身的核对不变。
+4. 禁用值与渲染无关：容器不开启 `privileged`、`procMount` 为 `Default`、不增加 capability，Pod 不设置 `runtimeClassName`、不开启
+   host 字段。预览测量使用所选 App 的渲染器；如果只比较渲染与回读是否一致，渲染自己声明的特权会被放行。
+5. 放置门禁、ServiceAccount/NetworkPolicy/PVC 核对、就绪核对、App 渲染与受保护装配的比对和容量回执核对不变。唯一的例外是固定
+   ECS 节点：完整 spec 比对原先顺带核对了 `kubernetes.io/hostname` selector，删除它以后，实际节点名的前缀匹配不足以证明测量
+   发生在声明的机器上，因此改为要求实际节点名与声明的 hostname 完全相同。ECI 仍按 virtual-kubelet 前缀核对。
+6. 比对由派单提交执行（[ADR-0069](0069-deploy-runs-the-dispatch-executor-with-app-render-modules.md)），合入后的下一次派发生效，
    部署已发布的 tag 也一样。
 
 ## Considered Options

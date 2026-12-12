@@ -1944,32 +1944,35 @@ grant 公钥、端口转发与 Runtime V4 协议。
 带容量 profile（`resourceProfileRef`）的真实模型预检，包括生产测量、预览测量与隔离资格验证，在 Pod Ready 后、发送模型请求前
 与取得终态后各回读一次实际 Pod，并与本次渲染比对。比对只核对决定安全或容量的白名单字段，白名单之外的字段不读取。平台或
 Kubernetes 写入的默认值因此不构成漂移，也不逐项归一化，例如 ECI 追加的默认 toleration、读回时省略的空 `imagePullSecrets`
-与 ACS 改写的 `ephemeral-storage`。白名单字段与渲染不一致时以 `EXECUTOR_LAYOUT_DRIFT_<类别>` 拒绝，错误码只含类别，不含比对值；
-起始回读不一致时不发送模型请求，终态回读不一致时不生成容量回执。
+与 ACS 改写的 `ephemeral-storage`。白名单字段与渲染不一致，或出现下表的禁用值时，以 `EXECUTOR_LAYOUT_DRIFT_<类别>` 拒绝，
+错误码只含类别，不含比对值。禁用值与渲染无关，预览测量使用的 App 渲染器也不能放宽。起始回读的比对先于启动回执，终态回读的比对
+先于测量回执核对，同一 Pod 的白名单漂移因此以其类别报告；起始回读不一致时不发送模型请求，终态回读不一致时不生成容量回执。
 
-| 类别 | 回读须与渲染一致的字段 |
+| 类别 | 回读核对 |
 | --- | --- |
 | `POD_IDENTITY`、`POD_UID` | Pod 名称与 namespace，未在删除，UID 为本次创建的 Pod |
 | `POD_LABELS` | 渲染的全部 label 及取值；其他 label 只允许获准的 region/zone 拓扑值，否则以 `PREFLIGHT_TOPOLOGY_DRIFT` 拒绝 |
-| `POD_SPEC` | `serviceAccountName`、`automountServiceAccountToken` 与 `enableServiceLinks` |
-| `POD_SECURITY_CONTEXT` | Pod `securityContext` 完全一致 |
+| `POD_SPEC` | `serviceAccountName`、`automountServiceAccountToken` 与 `enableServiceLinks` 与渲染一致 |
+| `POD_SECURITY_CONTEXT` | Pod `securityContext` 与渲染完全一致 |
 | `POD_ISOLATION` | 不开启 `hostNetwork`、`hostPID`、`hostIPC` 与 `shareProcessNamespace`，没有 ephemeral container |
-| `RUNTIME_CLASS` | `runtimeClassName` |
-| `VOLUMES` | 卷的数量、顺序、名称与来源类型，以及 PVC 的 `claimName`；因此不能多出 Secret、projected 或 hostPath 卷 |
-| `CONTAINERS` | 容器与初始化容器的数量、顺序和名称 |
-| `CONTAINER_SPEC` | 每个容器的 `image`（含 Digest）、`command`、`args` 与 `lifecycle` |
-| `CONTAINER_ENV` | `env` 与 `envFrom` 完全一致 |
-| `CONTAINER_VOLUME_MOUNTS` | `volumeMounts` 完全一致 |
+| `RUNTIME_CLASS` | 不设置 `runtimeClassName` |
+| `VOLUMES` | 卷的数量、顺序、名称与来源类型，以及 PVC 的 `claimName` 与渲染一致；因此不能多出 Secret、projected 或 hostPath 卷 |
+| `CONTAINERS` | 容器与初始化容器的数量、顺序和名称与渲染一致 |
+| `CONTAINER_SPEC` | 每个容器的 `image`（含 Digest）、`command`、`args` 与 `lifecycle` 与渲染一致 |
+| `CONTAINER_ENV` | `env` 与 `envFrom` 与渲染完全一致 |
+| `CONTAINER_VOLUME_MOUNTS` | `volumeMounts` 与渲染完全一致 |
 | `CONTAINER_PORTS` | 端口不声明 `hostPort` 或 `hostIP` |
-| `CONTAINER_RESOURCES` | CPU 与内存的 requests、limits 数量相等；其他资源键不比对 |
-| `CONTAINER_SECURITY_CONTEXT` | 渲染声明的容器 `securityContext` 字段一致；其他字段只能取安全默认值，不能特权运行或增加 capability |
+| `CONTAINER_RESOURCES` | CPU 与内存的 requests、limits 与渲染数量相等；其他资源键不比对 |
+| `CONTAINER_SECURITY_CONTEXT` | 渲染声明的容器 `securityContext` 字段一致，其他字段只能取安全默认值；不开启 `privileged`，`procMount` 为 `Default`，不增加 capability |
 | `NETWORK_LABELS` | ServiceAccount 与 NetworkPolicy 带有渲染的 label |
 
-下列核对不属于白名单比对，保持不变：放置门禁，即实际节点、ECI/ACS 实例与算力标识，普通节点继承调度时仍以
-`EXECUTOR_LAYOUT_DRIFT_NODE_SELECTOR`、`EXECUTOR_LAYOUT_DRIFT_TOLERATIONS` 与 `EXECUTOR_LAYOUT_DRIFT_RUNTIME_CLASS` 拒绝注入的调度字段；
+下列核对不属于白名单比对。放置门禁核对实际节点、ECI/ACS 实例与算力标识：固定 ECS 节点的预检要求实际节点名与声明的
+`kubernetes.io/hostname` 完全相同，ECI 预检按 virtual-kubelet 节点前缀核对，两者不符均以 `EXECUTOR_LAYOUT_NODE_DRIFT` 拒绝；
+普通节点继承调度时仍以 `EXECUTOR_LAYOUT_DRIFT_NODE_SELECTOR`、`EXECUTOR_LAYOUT_DRIFT_TOLERATIONS` 与
+`EXECUTOR_LAYOUT_DRIFT_RUNTIME_CLASS` 拒绝注入的调度字段。以下核对保持不变：
 ServiceAccount 与 NetworkPolicy 的身份与规则（`PREFLIGHT_NETWORK_DRIFT`）；PVC 的归属、存储类与容量（`EXECUTOR_PVC_DRIFT`）；
 容器就绪、实际镜像 Digest 与重启次数（`EXECUTOR_LAYOUT_NOT_READY`）；App 渲染与受保护装配的比对（`PREFLIGHT_PROTECTED_APP_DRIFT`）；
-容量回执按部署资源策略的核对。回执保留原始回读。比对由派单提交的执行器完成
+启动回执与测量回执自身的绑定核对；容量回执按部署资源策略的核对。回执保留原始回读。比对由派单提交的执行器完成
 （[工作流 Spec §10.3「源码传输」](SPEC-ai-native-development-workflow.md#103-生产部署执行器)），修改合入后对下一次派发生效。
 白名单增减字段须先修改本节。理由见 [ADR-0070](../adr/0070-preflight-layout-readback-compares-a-whitelist.md)。
 
