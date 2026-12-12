@@ -38,6 +38,47 @@ const release = {
 	manifests: {},
 };
 
+test("all 255 retained Worker annotations and the candidate fit in one CEL variable", async () => {
+	const { productionWorkerAnnotationPolicy } = await import(
+		"../deploy/ack/production-workload-adoption.ts"
+	);
+	const archives = Array.from({ length: 255 }, (_, index) => ({
+		namespaceUid,
+		revision: Number.MAX_SAFE_INTEGER - 255 + index,
+		sourceSha: index.toString(16).padStart(40, "0"),
+	}));
+	const candidate = {
+		namespaceUid,
+		revision: Number.MAX_SAFE_INTEGER,
+		sourceSha,
+	};
+	const approved = [...archives, candidate];
+	const { expression, variable } = productionWorkerAnnotationPolicy(
+		approved.map((entry) => JSON.stringify(entry)),
+		true,
+	);
+	assert.equal(variable.name, "ordinaryReadbackSources");
+	assert.equal(
+		expression.length,
+		productionWorkerAnnotationPolicy([JSON.stringify(candidate)], true)
+			.expression.length,
+	);
+	assert.ok([...expression].length <= 100_000);
+	assert.ok([...variable.expression].length <= 100_000);
+	const bindings: Record<string, string> = JSON.parse(variable.expression);
+	assert.equal(Object.keys(bindings).length, approved.length);
+	for (const entry of approved) {
+		assert.equal(bindings[JSON.stringify(entry)], entry.sourceSha);
+	}
+	for (const tampered of [
+		{ ...candidate, namespaceUid: "00000000-0000-4000-8000-000000000002" },
+		{ ...candidate, sourceSha: "b".repeat(40) },
+		{ ...candidate, revision: candidate.revision - 1 },
+	]) {
+		assert.equal(Object.hasOwn(bindings, JSON.stringify(tampered)), false);
+	}
+});
+
 function render(values: Record<string, unknown>, flags: readonly string[]) {
 	return spawnSync(
 		"helm",
@@ -320,14 +361,16 @@ else process.exit(3);
 		});
 	write(installation);
 	const prepared = prepare();
-	const expression = prepared.workerAnnotationExpression;
 	assert.ok(
-		expression?.includes(JSON.stringify(installationValue(14, sourceSha))),
+		prepared.workerAnnotationExpression?.includes(
+			"variables.ordinaryReadbackSources",
+		),
 	);
-	assert.ok(expression.includes(JSON.stringify(installationValue(10, oldSha))));
-	assert.ok(
-		!expression.includes(JSON.stringify(installationValue(12, oldSha))),
-	);
+	assert.ok(prepared.workerAnnotationVariable);
+	assert.deepEqual(JSON.parse(prepared.workerAnnotationVariable.expression), {
+		[installationValue(14, sourceSha)]: sourceSha,
+		[installationValue(10, oldSha)]: oldSha,
+	});
 	prepared.requireUnchanged();
 	const changedAfterPreparation = structuredClone(installation);
 	changedAfterPreparation.archives["10"].manifest += "\n# changed history";
@@ -349,15 +392,12 @@ else process.exit(3);
 	];
 	write(disabledInstall);
 	const firstAdoption = prepare();
-	assert.ok(
-		firstAdoption.workerAnnotationExpression?.includes(
-			JSON.stringify(installationValue(14, sourceSha)),
-		),
-	);
-	assert.ok(
-		!firstAdoption.workerAnnotationExpression.includes(
-			JSON.stringify(installationValue(10, oldSha)),
-		),
+	assert.ok(firstAdoption.workerAnnotationVariable);
+	assert.deepEqual(
+		JSON.parse(firstAdoption.workerAnnotationVariable.expression),
+		{
+			[installationValue(14, sourceSha)]: sourceSha,
+		},
 	);
 
 	for (const mutation of [

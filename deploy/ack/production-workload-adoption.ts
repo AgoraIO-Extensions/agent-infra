@@ -213,7 +213,7 @@ function tlsConfiguration(values: ReleaseValues) {
 	return [configured.origin, tls.caConfigMapName, tls.serverSecretName];
 }
 
-export function productionWorkerAnnotationExpression(values: readonly string[], allowLegacy: boolean) {
+export function productionWorkerAnnotationPolicy(values: readonly string[], allowLegacy: boolean) {
 	const old = "oldObject.metadata.annotations";
 	const next = "object.metadata.annotations";
 	const key = JSON.stringify(installation);
@@ -221,23 +221,39 @@ export function productionWorkerAnnotationExpression(values: readonly string[], 
 		value,
 		...json<{ namespaceUid: string; sourceSha: string; revision: number }>(value),
 	}));
-	if (bindings.length === 0) throw unavailable();
+	const namespaceUid = bindings[0]?.namespaceUid;
+	if (!namespaceUid || !uuid.test(namespaceUid) || bindings.some((binding) =>
+		binding.namespaceUid !== namespaceUid || !sha.test(binding.sourceSha) ||
+		!Number.isSafeInteger(binding.revision) || binding.revision < 1
+	)) throw unavailable();
+	// Keep the exact archive values in a single CEL variable. Only the lookup is repeated for old/new.
+	const variable = {
+		name: "ordinaryReadbackSources",
+		expression: JSON.stringify(Object.fromEntries(bindings.map(({ value, sourceSha }) => [value, sourceSha]))),
+	};
+	const sources = `variables.${variable.name}`;
 	const present = (expression: string) => `(has(${expression}) && ${key} in ${expression})`;
 	const allowed = (object: string, expression: string) => {
 		const containers = `${object}.spec.template.spec.containers`;
+		const value = `${expression}[${key}]`;
 		const anEnv = (name: string, value: string) =>
-			`c.env.exists(e, e.name == ${JSON.stringify(name)} && has(e.value) && e.value == ${JSON.stringify(value)})`;
-		const checks = bindings.map(({ value, namespaceUid, sourceSha }) =>
-			`(${expression}[${key}] == ${JSON.stringify(value)} && ${anEnv(namespaceKey, namespaceUid)} && ${anEnv(sourceKey, sourceSha)})`);
+			`c.env.exists(e, e.name == ${JSON.stringify(name)} && has(e.value) && e.value == ${value})`;
+		const approved = [
+			`${value} in ${sources}`,
+			"has(c.env)",
+			anEnv(namespaceKey, JSON.stringify(namespaceUid)),
+			anEnv(sourceKey, `${sources}[${value}]`),
+		].join(" && ");
 		const absent = allowLegacy
 			? `!has(c.env) || !c.env.exists(e, e.name in ${JSON.stringify([namespaceKey, sourceKey])})`
 			: "false";
-		return `${containers}.exists(c, c.name == "platform-worker" && (${present(expression)} ? (has(c.env) && (${checks.join(" || ")})) : (${absent})))`;
+		return `${containers}.exists(c, c.name == "platform-worker" && (${present(expression)} ? (${approved}) : (${absent})))`;
 	};
 	const compare = (left: string, right: string) =>
 		`(!has(${left}) || ${left}.all(k, k == ${key} || (has(${right}) && k in ${right} && ${left}[k] == ${right}[k])))`;
 	const identical = `(has(${old}) == has(${next}) && (!has(${old}) || ${old} == ${next}))`;
-	return `(object.metadata.name == "${worker}" && oldObject.metadata.name == "${worker}" && object.metadata.namespace == "${release}" && oldObject.metadata.namespace == "${release}" ? (${allowed("oldObject", old)} && ${allowed("object", next)} && ${compare(old, next)} && ${compare(next, old)}) : ${identical})`;
+	const expression = `(object.metadata.name == "${worker}" && oldObject.metadata.name == "${worker}" && object.metadata.namespace == "${release}" && oldObject.metadata.namespace == "${release}" ? (${allowed("oldObject", old)} && ${allowed("object", next)} && ${compare(old, next)} && ${compare(next, old)}) : ${identical})`;
+	return { expression, variable };
 }
 
 export function prepareProductionWorkloadAdoption(input: Input) {
@@ -246,6 +262,7 @@ export function prepareProductionWorkloadAdoption(input: Input) {
 		return {
 			objects: candidate.objects.filter((entry) => workloadKinds.has(entry.kind)),
 			workerAnnotationExpression: undefined,
+			workerAnnotationVariable: undefined,
 			requireUnchanged: candidate.requireUnchanged,
 		};
 
@@ -356,5 +373,6 @@ export function prepareProductionWorkloadAdoption(input: Input) {
 	requireUnchanged();
 	const hooks = (dryRun.hooks ?? []).flatMap((hook) => documents(hook.manifest));
 	const objects = [...rendered, ...hooks].filter((entry) => workloadKinds.has(entry.kind));
-	return { objects, workerAnnotationExpression: productionWorkerAnnotationExpression(approved, allowLegacy), requireUnchanged };
+	const { expression, variable } = productionWorkerAnnotationPolicy(approved, allowLegacy);
+	return { objects, workerAnnotationExpression: expression, workerAnnotationVariable: variable, requireUnchanged };
 }
