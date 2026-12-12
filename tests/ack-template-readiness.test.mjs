@@ -1978,7 +1978,7 @@ test("SDK session proof reads only original model facts and keeps other journal 
 			new URL("../deploy/ack/pi-session-proof.cjs", import.meta.url),
 			"utf8",
 		);
-		const run = (mode) =>
+		const run = (mode, ...args) =>
 			spawnSync(
 				process.execPath,
 				[
@@ -1991,7 +1991,7 @@ test("SDK session proof reads only original model facts and keeps other journal 
 					"e",
 					"t",
 					"v",
-					...(mode ? [mode] : []),
+					...(mode ? [mode, ...args] : []),
 				],
 				{ encoding: "utf8" },
 			);
@@ -2000,6 +2000,36 @@ test("SDK session proof reads only original model facts and keeps other journal 
 		assert.deepEqual(JSON.parse(run("model-facts").stdout), [
 			{ kind: "model", phase: "completed", operationRef: "model-1" },
 		]);
+		const failed = {
+			...state.turns[0],
+			status: "failed",
+			operationFacts: [
+				{
+					kind: "model",
+					phase: "unknown",
+					failureCode: "dependency_unavailable",
+				},
+			],
+			events: [
+				{
+					executionId: "e",
+					type: "error",
+					payload: {
+						code: "RUNTIME_DEPENDENCY_UNAVAILABLE",
+						message: "PRIVATE-JOURNAL-SENTINEL",
+					},
+				},
+			],
+		};
+		await writeFile(file, JSON.stringify({ ...state, turns: [failed] }));
+		const failedProof = run("failed-turn", '["dependency_unavailable"]');
+		assert.equal(failedProof.status, 0);
+		assert.equal(failedProof.stderr, "");
+		assert.deepEqual(JSON.parse(failedProof.stdout), {
+			modelFailureCode: "dependency_unavailable",
+			modelFactPhases: ["unknown"],
+			runtimeErrorCode: "RUNTIME_DEPENDENCY_UNAVAILABLE",
+		});
 		for (const content of [
 			"PRIVATE-JOURNAL-SENTINEL",
 			JSON.stringify({ ...state, nativeId: "legacy" }),
@@ -2414,7 +2444,29 @@ async function listenOnFixtureForwardPort(server) {
 	throw new Error("No loopback port available for the preflight fixture");
 }
 
+const modelUnknown = "TEMPLATE_PREFLIGHT_MODEL_FACT_UNKNOWN";
+const sdkModelDiagnosticScenarios = {
+	"ready-terminal-sdk-http": `${modelUnknown}_UPSTREAM_HTTP_5XX`,
+	"ready-terminal-sdk-transport": `${modelUnknown}_TRANSPORT`,
+	"ready-terminal-sdk-stream": `${modelUnknown}_RESPONSE_VALIDATION`,
+	"ready-terminal-sdk-content-type": `${modelUnknown}_RESPONSE_VALIDATION`,
+	"ready-terminal-sdk-missing-diagnostic": modelUnknown,
+	"ready-terminal-sdk-diagnostic-budget": modelUnknown,
+	"ready-terminal-sdk-diagnostic-session-drift": modelUnknown,
+	"ready-terminal-sdk-diagnostic-turn-drift": modelUnknown,
+	"ready-terminal-sdk-diagnostic-pod-drift": modelUnknown,
+	"ready-terminal-sdk-diagnostic-model-drift": modelUnknown,
+	"ready-terminal-sdk-diagnostic-fact-drift": modelUnknown,
+	"ready-terminal-sdk-diagnostic-ambiguous": modelUnknown,
+	"ready-terminal-sdk-diagnostic-multiple-entries": modelUnknown,
+	"ready-terminal-sdk-diagnostic-other-execution": modelUnknown,
+	"ready-terminal-sdk-diagnostic-corrupt": modelUnknown,
+	"ready-terminal-sdk-diagnostic-malicious": modelUnknown,
+	"ready-terminal-sdk-diagnostic-inconsistent": modelUnknown,
+};
+
 const terminalDiagnostics = {
+	...sdkModelDiagnosticScenarios,
 	"ready-terminal-sdk-turn-binding": "TEMPLATE_PREFLIGHT_BINDING_INVALID",
 	"ready-terminal-sdk-session-binding": "TEMPLATE_PREFLIGHT_BINDING_INVALID",
 	"ready-terminal-sdk-read": "TEMPLATE_PREFLIGHT_MODEL_FACT_READ_FAILED",
@@ -2478,11 +2530,12 @@ for (const scenario of [
 		});
 		const output = join(directory, "output");
 		const sdk = scenario.startsWith("ready-terminal-sdk-");
+		const sdkDiagnostic = Object.hasOwn(sdkModelDiagnosticScenarios, scenario);
 		const job = {
 			...baseJob,
 			...(sdk && {
-				templateId: "pi",
-				driver: "pi",
+				templateId: sdkDiagnostic ? "claude" : "pi",
+				driver: sdkDiagnostic ? "claude" : "pi",
 				transport: "paseo-sdk-pod",
 				resourceProfileRef: "pi-sdk-test",
 				storageSize: "20Gi",
@@ -2511,7 +2564,15 @@ for (const scenario of [
 const fs=require('node:fs'),args=process.argv.slice(2),scenario=${JSON.stringify(scenario)},secret=${JSON.stringify(secret)};
 const log=${JSON.stringify(log)},state=${JSON.stringify(state)};
 const sdk=scenario.startsWith('ready-terminal-sdk-'), path=require('node:path');
-const journalRoot=path.join(fs.realpathSync(path.dirname(state)),'pi-driver');
+const sdkDiagnostic=${JSON.stringify(sdkDiagnostic)};
+const diagnosticCase=scenario.replace('ready-terminal-sdk-','');
+const journalDiagnostic=['http','missing-diagnostic'].includes(diagnosticCase);
+const journalDirectory=sdkDiagnostic?'claude-paseo-driver':'pi-driver';
+const journalRoot=path.join(fs.realpathSync(path.dirname(state)),journalDirectory);
+const model=${JSON.stringify({ modelOptionId: job.modelOptionId, configVersion: job.runtimeConfigVersion, reasoningLevel: job.reasoningLevel, modelId: job.modelId })};
+const modelFact={kind:'model',operationRef:'cccccccc-cccc-4ccc-8ccc-cccccccccccc',attemptRef:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',model};
+const startedAt='2026-11-11T00:00:00.000Z',finishedAt='2026-11-11T00:00:00.100Z';
+const unknown={...modelFact,phase:'unknown',startedAt,finishedAt,durationMs:100,failureCode:'recovery_unconfirmed'};
 const resources={secrets:'Secret',pvc:'PersistentVolumeClaim',
  persistentvolumeclaims:'PersistentVolumeClaim',serviceaccount:'ServiceAccount',serviceaccounts:'ServiceAccount',
  networkpolicy:'NetworkPolicy',networkpolicies:'NetworkPolicy'};
@@ -2548,12 +2609,17 @@ if(args.includes('get')){
  if(scenario.startsWith('ready-'))pod.status={phase:'Running',containerStatuses:[{name:'runtime',imageID:'docker-pullable://runtime@sha256:'+'c'.repeat(64),state:{running:{startedAt:'2026-10-30T00:00:10Z'}}}],conditions:[{type:'Ready',status:'True',lastTransitionTime:'2026-10-30T00:00:12Z'}]};
  if(sdk)pod.status.containerStatuses=pod.spec.containers.map(({name,image})=>({name,ready:true,restartCount:0,
    containerID:'containerd://'+name,imageID:image,state:{running:{startedAt:'2026-10-30T00:00:10Z'}}}));
+ if(diagnosticCase==='diagnostic-pod-drift' && fs.existsSync(state+'.diagnostic-read') && !fs.existsSync(state+'.reported-drift')){
+  fs.writeFileSync(state+'.reported-drift','yes');
+  pod.metadata.uid='replacement-pod';
+ }
  if(scenario==='identity-drift')pod.metadata.labels['agent-infra.validation-owner']='different-owner';
  console.log(JSON.stringify(pod));process.exit(0);
 }
 if(args.includes('exec')){
- if(sdk && args[args.indexOf('-e')+2]==='/var/lib/agent-runtime/pi-driver'){
+ if(sdk && args[args.indexOf('-e')+2]==='/var/lib/agent-runtime/'+journalDirectory){
   const index=args.indexOf('-e');
+  if(args.includes('unknown-model-diagnostic'))fs.writeFileSync(state+'.diagnostic-read','yes');
   const proof=require('node:child_process').spawnSync(process.execPath,['-e',args[index+1],journalRoot,...args.slice(index+3)]);
   process.stdout.write(proof.stdout);
   process.stderr.write(proof.stderr);
@@ -2601,10 +2667,32 @@ if(args.includes('port-forward')){
       const binding={ref,agentId,conversationId,sessionGeneration};
       fs.mkdirSync(path.join(journalRoot,ref),{recursive:true});
       fs.writeFileSync(path.join(journalRoot,'index.json'),JSON.stringify({sessions:[binding]}));
-      const proofState={binding:{...binding,conversationId:scenario==='ready-terminal-sdk-session-binding'?secret:conversationId},
+      const proofState={binding:{...binding,conversationId:scenario==='ready-terminal-sdk-session-binding'||diagnosticCase==='diagnostic-session-drift'?secret:conversationId},
        nativeId:'paseo:'+ref,messages:[secret],
-       turns:[{executionId,turnId:scenario==='ready-terminal-sdk-turn-binding'?secret:turnId,status:'completed',
-        configVersion:${JSON.stringify(job.runtimeConfigVersion)}}]};
+       turns:[{executionId,turnId:scenario==='ready-terminal-sdk-turn-binding'||diagnosticCase==='diagnostic-turn-drift'?secret:turnId,status:sdkDiagnostic&&!journalDiagnostic?'running':'completed',
+        configVersion:${JSON.stringify(job.runtimeConfigVersion)},
+        ...sdkDiagnostic&&{selection:{schemaVersion:1,modelOptionId:model.modelOptionId,reasoningLevel:model.reasoningLevel},
+         operationFacts:[{...modelFact,phase:'intent'},{...modelFact,phase:'started',startedAt},unknown]}}]};
+      if(sdkDiagnostic){
+       const facts=proofState.turns[0].operationFacts;
+       if(diagnosticCase==='diagnostic-model-drift')
+        proofState.turns[0].operationFacts=facts.map(fact=>({...fact,model:{...model,modelId:secret}}));
+       if(diagnosticCase==='diagnostic-fact-drift')facts[2]={...unknown,durationMs:101};
+       if(diagnosticCase==='diagnostic-ambiguous')facts.push({...modelFact,operationRef:'22222222-2222-4222-8222-333333333333',phase:'intent'});
+       const stage=({transport:'transport',stream:'stream_validation','content-type':'upstream_content_type'})[diagnosticCase]??'upstream_http';
+       const diagnostic={stage,sent:true,durationMs:101,
+        ...(stage==='upstream_http'&&{statusCode:503,statusClass:diagnosticCase==='diagnostic-inconsistent'?'4xx':'5xx'}),
+        ...(diagnosticCase==='diagnostic-malicious'&&{exception:secret,url:'https://private.fixture/'+secret})};
+       const entry={requestRef:'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
+        executionId:diagnosticCase==='diagnostic-other-execution'?secret:executionId,
+        operationRef:modelFact.operationRef,attemptRef:modelFact.attemptRef,state:'unknown',diagnostic};
+       if(diagnosticCase!=='missing-diagnostic'){
+        const entries=[entry];
+        if(diagnosticCase==='diagnostic-multiple-entries')entries.push({...entry,requestRef:'11111111-1111-4111-8111-111111111111'});
+        fs.writeFileSync(path.join(journalRoot,ref,'messages-diagnostics.json'),
+         diagnosticCase==='diagnostic-corrupt'?secret:JSON.stringify({schemaVersion:1,entries}));
+       }
+      }
       fs.writeFileSync(path.join(journalRoot,ref,'state.json'),scenario==='ready-terminal-sdk-read'?secret:JSON.stringify(proofState));
      }
      const status = scenario==='ready-terminal-unknown' ? 'unknown' : scenario==='ready-terminal-failed' ? 'failed' : 'running';
@@ -2627,6 +2715,10 @@ if(args.includes('port-forward')){
     else if(scenario.startsWith('ready-terminal-error-')){
      events.push(event('error',{code:'RUNTIME_EXECUTION_FAILED',message:'Runtime execution failed',retryable:false},'error'));
      if(scenario==='ready-terminal-error-then-failed') events.push(event('completed',{status:'failed'},'failed'));
+    }
+    else if(sdkDiagnostic&&!journalDiagnostic){
+     events.push({...event('operation',unknown,'model'),schemaVersion:2});
+     if(diagnosticCase==='stream')events.push(event('status',{status:'unknown'},'terminal'));
     }
     else if(scenario!=='ready-terminal-failed'){
      events.push(event('text',{delta:scenario==='ready-terminal-reply'?secret:'READY'},'text'));
@@ -2706,7 +2798,31 @@ if(args.includes('port-forward')){
 			"ready-runner-signal",
 			"ready-wrong-runner-uid",
 		].includes(scenario);
+		const exhaustBudget = scenario === "ready-terminal-sdk-diagnostic-budget";
 		const preload = join(directory, "runner-fixture.mjs");
+		if (exhaustBudget)
+			await writeFile(
+				preload,
+				`
+import childProcess from "node:child_process";
+import { writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
+ const exec = childProcess.execFileSync;
+ const now = Date.now;
+ childProcess.execFileSync = (file, args, options) => {
+  const result = exec(file, args, options);
+  if (file === "kubectl" && args.includes("unknown-model-diagnostic")) {
+   if (!(options.timeout > 0 && options.timeout <= 120_000)) throw new Error("fixture budget assertion");
+   Date.now = () => now() + 120_000;
+   writeFileSync(${JSON.stringify(join(directory, "budget-exhausted"))}, "yes");
+  }
+  return result;
+ };
+ syncBuiltinESMExports();
+}
+`,
+			);
 		if (controlledRunner)
 			await writeFile(
 				preload,
@@ -2742,11 +2858,14 @@ if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
 					...(port === undefined
 						? {}
 						: { AGENT_INFRA_PREFLIGHT_PORT: String(port) }),
-					...(controlledRunner ? { NODE_OPTIONS: `--import=${preload}` } : {}),
+					...(controlledRunner || exhaustBudget
+						? { NODE_OPTIONS: `--import=${preload}` }
+						: {}),
 				},
 			},
 		).catch((error) => error);
 		assert.equal(result.code, 1);
+		if (exhaustBudget) await stat(join(directory, "budget-exhausted"));
 		assert.equal(`${result.stdout}${result.stderr}`.includes(secret), false);
 		if (occupied) {
 			assert.equal(
@@ -2793,6 +2912,25 @@ if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
 			.trim()
 			.split("\n")
 			.map((line) => JSON.parse(line));
+		if (sdkDiagnostic) {
+			const diagnosticReads = calls.filter((args) =>
+				args.includes("unknown-model-diagnostic"),
+			);
+			assert.equal(diagnosticReads.length, 1);
+			assert.ok(diagnosticReads[0].includes("runtime"));
+			assert.ok(
+				diagnosticReads[0].includes(
+					"/var/lib/agent-runtime/claude-paseo-driver",
+				),
+			);
+			assert.equal(
+				calls.filter(
+					([method, path]) =>
+						method === "POST" && path === "/internal/runtime/v4/events/read",
+				).length,
+				1,
+			);
+		}
 		const mounted = calls
 			.flat()
 			.find((arg) => arg.startsWith("--from-file=service-token="))

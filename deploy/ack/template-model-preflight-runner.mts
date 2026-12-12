@@ -113,7 +113,7 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 	const runKubectl = (args: string[], timeout?: number) => execFileSync("kubectl", [
 		"--kubeconfig", c.kubeconfig, "-n", c.namespace,
 		...(args[0] === "exec" ? [args[0], args[1], "-c", "runtime", ...args.slice(2)] : args),
-	], { encoding: "utf8", stdio: protection ? "pipe" : undefined, timeout }).trim();
+	], { encoding: "utf8", stdio: protection || timeout !== undefined ? "pipe" : undefined, timeout, killSignal: "SIGKILL" }).trim();
 	const kube = (...args: string[]) => runKubectl(args);
  const pod=JSON.parse(kube("get","pod",c.containerName,"-o","json"));
 	if (c.computeInstanceId !== undefined && observedPreflightComputeInstance(c, pod) !== c.computeInstanceId) fail();
@@ -292,6 +292,40 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 			}
 			throw error;
 		}
+	}
+	async function rejectModelUnknown(
+		fact: Extract<contracts.RuntimeOperationFactV2, { kind: "model" }>,
+		replayAmbiguous: boolean,
+	): Promise<never> {
+		let kind: TerminalEvidenceKind = "modelUnknown";
+		if (previewDiagnostics && sdkBinding?.protocol === "anthropic-messages-v1" &&
+			!replayAmbiguous && fact.model.modelId === selected.model.replace(/[^A-Za-z0-9._:-]/g, "_") &&
+			fact.failureCode === "recovery_unconfirmed") {
+			try {
+				const reader = await readFile(new URL("./pi-session-proof.cjs", import.meta.url), "utf8");
+				await verifyPreviewEvidencePod();
+				const remaining = successDeadline - Date.now();
+				if (remaining <= 0 || controller.signal.aborted) fail();
+				// Compare the observed fact in the original Pod without passing its request references to kubectl.
+				const fingerprint = hash(JSON.stringify([
+					fact.operationRef, fact.attemptRef, fact.startedAt, fact.finishedAt, fact.durationMs, fact.failureCode,
+				]));
+				const category = runKubectl(["exec", c.containerName, "--", "node", "-e", reader,
+					join("/var/lib/agent-runtime", sdkBinding.journalDirectory), c.agentId, frozen.conversationId,
+					String(frozen.sessionGeneration), id, frozen.turnId, c.runtimeConfigVersion,
+					"unknown-model-diagnostic", JSON.stringify(fact.model), fingerprint], remaining);
+				await verifyPreviewEvidencePod();
+				if (Date.now() >= successDeadline || controller.signal.aborted) fail();
+				switch (category) {
+					case "upstream-http-5xx": kind = "modelUnknownUpstreamHttp5xx"; break;
+					case "transport": kind = "modelUnknownTransport"; break;
+					case "response-validation": kind = "modelUnknownResponseValidation"; break;
+				}
+			} catch {
+				// Optional evidence must never replace the original verified unknown.
+			}
+		}
+		return rejectEvidence(kind);
 	}
  async function post(path: string, body: unknown, signal?: AbortSignal) {
 		if (await privateFile(jobPath) !== jobBytes) fail();
@@ -473,6 +507,7 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 			await rejectTerminal("completed", acceptedAt);
 		}
 		let cursor: string | null = null;
+		const replayModelAttempts = new Set<string>();
 		let completed = false;
 		// A submit response that already reports completion is the first observation of the completed turn.
 		let completedAt = accepted.result.status === "completed" ? acceptedAt : 0;
@@ -501,6 +536,10 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 			await renew();
 			const replay = await withEvidenceDiagnostic("eventsReadFailed", () => readEvents(cursor));
 			const receivedAt = Date.now();
+			if (previewDiagnostics && sdkBinding) for (const event of replay.events) {
+				if (event.type === "operation" && event.payload.kind === "model")
+					replayModelAttempts.add(JSON.stringify([event.payload.operationRef, event.payload.attemptRef]));
+			}
 			for (const event of replay.events) {
 				console.log(JSON.stringify({eventType:event.type,payloadKeys:Object.keys(event.payload??{}),model:event.type==="operation"&&event.payload?.kind==="model"?event.payload.model:undefined,phase:event.payload?.phase}));
                 if (event.executionId !== id) rejectEvidence("bindingInvalid");
@@ -519,7 +558,8 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 						}));
 						if (!protection) {
 							if (previewDiagnostics && !matchesModel(fact)) rejectEvidence("bindingInvalid");
-							rejectEvidence(fact.phase === "failed" ? "modelFailed" : "modelUnknown");
+							if (fact.phase === "unknown") await rejectModelUnknown(fact, replayModelAttempts.size > 1);
+							rejectEvidence("modelFailed");
 						}
 					}
 					if (fact.phase === "completed") {
@@ -579,7 +619,13 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 				if (fact.phase === "failed" || fact.phase === "unknown") {
 					if (previewDiagnostics && !matchesModel(fact)) rejectEvidence("bindingInvalid");
 					await verifyPreviewEvidencePod();
-					rejectEvidence(fact.phase === "failed" ? "modelFailed" : "modelUnknown");
+					if (fact.phase === "unknown") {
+						const attempt = JSON.stringify([fact.operationRef, fact.attemptRef]);
+						const replayAmbiguous = replayModelAttempts.size > 0 &&
+							(replayModelAttempts.size !== 1 || !replayModelAttempts.has(attempt));
+						await rejectModelUnknown(fact, replayAmbiguous);
+					}
+					rejectEvidence("modelFailed");
 				}
 				if (fact.phase === "completed") {
 					if (!matchesModel(fact)) rejectEvidence("bindingInvalid");
