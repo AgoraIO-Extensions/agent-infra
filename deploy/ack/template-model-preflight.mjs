@@ -832,8 +832,8 @@ export function observeTemplatePreflightLayout(job, expected, observed, pvc, ser
 		sameLayout(spec[key], renderedSpec[key], layoutDrift("POD_SPEC"));
 	sameLayout(spec.securityContext, renderedSpec.securityContext, layoutDrift("POD_SECURITY_CONTEXT"));
 	assert(!spec.hostNetwork && !spec.hostPID && !spec.hostIPC && !spec.shareProcessNamespace && !spec.ephemeralContainers?.length, layoutDrift("POD_ISOLATION"));
-	// No preflight render sets a RuntimeClass; one in the readback or a selected App's render is drift.
-	assert(spec.runtimeClassName === undefined, layoutDrift("RUNTIME_CLASS"));
+	// No preflight render sets a RuntimeClass; one in the readback or in a selected App's render is drift.
+	assert(spec.runtimeClassName === undefined && renderedSpec.runtimeClassName === undefined, layoutDrift("RUNTIME_CLASS"));
 	// The same volumes in the same order, source kind and claim, so no Secret, projected or hostPath volume can be added.
 	assert(Array.isArray(spec.volumes) && spec.volumes.length === renderedSpec.volumes.length, layoutDrift("VOLUMES"));
 	for (const [index, volume] of spec.volumes.entries()) {

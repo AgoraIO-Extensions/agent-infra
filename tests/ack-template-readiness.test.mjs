@@ -3355,6 +3355,12 @@ const layoutDriftCases = [
 		inheritedExecutorJob,
 	],
 	[
+		"RUNTIME_CLASS",
+		(f) => {
+			f.rendered.pod.spec.runtimeClassName = "foreign";
+		},
+	],
+	[
 		"VOLUMES",
 		(f) => {
 			f.observed.spec.volumes[1] = {
