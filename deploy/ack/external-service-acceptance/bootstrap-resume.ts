@@ -53,7 +53,8 @@ const originalEvidenceDigests = [
 	"1c995107096343ca8cb7fa82453923914b81093d6f8e2468eb6de51e766bc806",
 	"2692adb41e1d40e2467ad9de4f03319a5526de09e8f41d3d537b6be0f06441ec",
 ];
-const installedAdmissionDigests: (string | null)[] = [
+// Fixed admission receipts in bootstrap declaration order. RBAC starts at index 12.
+const installedAdmissionDigests = [
 	null,
 	"d30174a9f4f58a111241be48655c735c850d4e65611e188d3c81a83449dac2eb",
 	null,
@@ -66,18 +67,6 @@ const installedAdmissionDigests: (string | null)[] = [
 	"c7f433f706817afd783e01651b130c03ba17517c8aff80d0279c47d4579da839",
 	"3fa012b1e5ca1ceefa20ba7a78b2626190e14fcf97f3091a8f493ea2c9315b98",
 	"a0143964380de627decc5eec79701af199f595c27ce53dd421ad367f337af1f1",
-	null,
-	null,
-	null,
-	null,
-	null,
-	null,
-];
-const installedAdmissionRootDigests = [
-	installedAdmissionDigests[4], installedAdmissionDigests[6], installedAdmissionDigests[8],
-	installedAdmissionDigests[10], installedAdmissionDigests[1], installedAdmissionDigests[3],
-	installedAdmissionDigests[5], installedAdmissionDigests[7], installedAdmissionDigests[9],
-	installedAdmissionDigests[11],
 ];
 const originalWrites = [
 	{ index: 0, uid: "71324d7e-76f3-48bf-b6ec-0450fd9e0c81", rv: "74052233" },
@@ -709,14 +698,26 @@ function nativeReceipts(paths: ReceiptPaths, seen: Set<string>) {
 	return { receipts, fileDigests };
 }
 
-function verifyHistoricalSources(fileDigests: (string | null)[], requireInstalled: boolean) {
-	if (!same(fileDigests.slice(0, 9), originalEvidenceDigests) || digest(fileDigests.slice(0, 9)) !== originalEvidenceRoot) {
+type HandoffStage = "initial" | "finish";
+
+export function verifyHistoricalSources(fileDigests: (string | null)[], stage: HandoffStage) {
+	const originalFiles = fileDigests.slice(0, 9);
+	if (!same(originalFiles, originalEvidenceDigests) || digest(originalFiles) !== originalEvidenceRoot) {
 		throw handoffFailure("original-evidence-root-mismatch");
 	}
-	const installed = fileDigests.slice(9, 27);
-	if ((requireInstalled || installed.some(Boolean)) &&
-		(!same(installed, installedAdmissionDigests) || digest(installedAdmissionRootDigests) !== installedAdmissionRoot)) {
+
+	const admissionFiles = fileDigests.slice(9, 21);
+	if (!same(admissionFiles, installedAdmissionDigests) ||
+		digest(admissionFiles.filter((value) => value !== null)) !== installedAdmissionRoot) {
 		throw handoffFailure("installed-admission-root-mismatch");
+	}
+
+	const rbacFiles = fileDigests.slice(21);
+	const rbacComplete = stage === "finish"
+		? rbacFiles.every((value) => value !== null && /^[a-f0-9]{64}$/u.test(value))
+		: rbacFiles.every((value) => value === null);
+	if (rbacFiles.length !== 6 || !rbacComplete) {
+		throw handoffFailure("rbac-source-layout-mismatch");
 	}
 }
 
@@ -727,12 +728,13 @@ export function prepareBootstrapHandoff(
 	original: ObjectRecord[],
 	desired: ObjectRecord[],
 	verifyFixedSources = true,
+	stage: HandoffStage = "initial",
 ) {
 	const seen = new Set<string>();
 	const paths = decode<ReceiptPaths>(readPrivate(sourcePath, seen), "Invalid source paths");
 	const callerSha256 = readCaller(callerPath, seen);
 	const { receipts, fileDigests } = nativeReceipts(paths, seen);
-	if (verifyFixedSources) verifyHistoricalSources(fileDigests, true);
+	if (verifyFixedSources) verifyHistoricalSources(fileDigests, stage);
 	const firstWrites = verifyOriginalReceipts(original, receipts);
 	for (const [index, receipt] of receipts.writes.entries()) {
 		if (!receipt) continue;
@@ -791,6 +793,7 @@ export function readBootstrapHandoff(
 	expectedHandoffSha256: string,
 	snapshotPath: string,
 	callerPath: string,
+	stage?: HandoffStage,
 ) {
 	const seen = new Set<string>();
 	const handoffText = readPrivate(handoffPath, seen);
@@ -799,6 +802,7 @@ export function readBootstrapHandoff(
 	const snapshot = decode<Snapshot>(readPrivate(snapshotPath, seen), "Invalid installation snapshot");
 	const callerSha256 = readCaller(callerPath, seen);
 	const { receipts, fileDigests } = nativeReceipts(handoff.paths, seen);
+	if (stage) verifyHistoricalSources(fileDigests, stage);
 	if (!same(fileDigests, handoff.fileDigests)) throw handoffFailure("native-file-digest-mismatch");
 	if (callerSha256 !== handoff.callerSha256) throw handoffFailure("caller-receipt-mismatch");
 	if (!same(snapshot.created, receipts.created) || !same(snapshot.writes, receipts.writes)) {
@@ -810,7 +814,6 @@ export function readBootstrapHandoff(
 	}
 	return {
 		callerSha256,
-		fileDigests,
 		snapshot: {
 			...snapshot,
 			...receipts,
@@ -1106,6 +1109,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 	try {
 		if (!(
 			stage === "prepare-handoff" ||
+			stage === "prepare-finish-handoff" ||
 			stage === "repair" ||
 			stage === "bindings" ||
 			stage === "probe-and-plan-rbac" ||
@@ -1122,16 +1126,17 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 		if (!(original.apiVersion === "v1" && original.kind === "List")) throw controlledFailure({ phase: "api", object: "bootstrap", result: "invalid-original-package", exit: "unknown" });
 		const writer = writerIdentity(ownerId, repositoryId);
 		const desired = bootstrapObjects(namespaceUid, writer);
-		if (stage === "prepare-handoff") {
-			const prepared = prepareBootstrapHandoff(inputPath, journalOrOutputPath, originalCallerPath, original.items, desired, true);
+		if (stage === "prepare-handoff" || stage === "prepare-finish-handoff") {
+			const handoffStage = stage === "prepare-finish-handoff" ? "finish" : "initial";
+			const prepared = prepareBootstrapHandoff(inputPath, journalOrOutputPath, originalCallerPath, original.items, desired, true, handoffStage);
 			const output = handoffPath ? `${JSON.stringify(prepared)}\n` : undefined;
 			if (output) writeExclusiveOutput(handoffPath, output);
 			else console.log(JSON.stringify(prepared));
 			process.exit(0);
 		}
-		const { snapshot, callerSha256, fileDigests } = readBootstrapHandoff(handoffPath, handoffSha256, inputPath, originalCallerPath);
 		const usesJournal = stage === "probe-and-plan-rbac" || stage === "retract-probe" || stage === "finish";
-		verifyHistoricalSources(fileDigests, usesJournal);
+		const handoffStage = stage === "finish" ? "finish" : "initial";
+		const { snapshot, callerSha256 } = readBootstrapHandoff(handoffPath, handoffSha256, inputPath, originalCallerPath, handoffStage);
 		const journalPath = journalOrOutputPath;
 		let admission: InstallationAdmission | undefined;
 		if (usesJournal) {

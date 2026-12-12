@@ -331,7 +331,8 @@ handoff_sha256=$(jq -er '.sha256' "$handoff_receipt")
 
 4. 六项 RBAC 完成后，回读专用主体的实际授权并对照原授权表。复制路径索引到新文件，
    将 `writes[12..17]` 填入六项各自的原生 CREATE 响应路径，顺序仍以原清单为准。
-   用离线命令产出新的 `handoff_path`、`handoff_receipt` 和 `handoff_sha256`，
+   用准备交接的同一条命令，将子命令改为 `prepare-finish-handoff`，产出新的
+   `handoff_path`、`handoff_receipt` 和 `handoff_sha256`，
    保留十二项交接原件。随后采集 18 项快照，以第三步同一命令改用 `finish`，
    传入同一探针日志、原 caller 回执、此次快照和新交接及摘要。通过后执行配额
    和绑定步骤。

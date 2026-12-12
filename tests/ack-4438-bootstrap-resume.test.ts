@@ -28,6 +28,7 @@ import {
 	receiptSource,
 	receiptSourceRoot,
 	type Snapshot,
+	verifyHistoricalSources,
 	writeExclusiveOutput,
 } from "../deploy/ack/external-service-acceptance/bootstrap-resume.ts";
 import {
@@ -274,6 +275,68 @@ test("projected receipts require separate historical declarations from both orig
 	}
 });
 
+test("fixed historical roots accept the real 18-position initial and finish layouts", () => {
+	const original = [
+		"e56f468766691c285643a4a906aba525ba3718e53c8e5f31948957206d14d370",
+		"5b4c9f73f85c4dc3607dfca91853a76a5d853ebcae87845b784e9c9a3ef49a2f",
+		"c97a7e523f72f73f59e516ea41bdb24328d1eb3e22e74d987f7a90d0bac858be",
+		"70d9610a7334fb30d7d6adfaa3e4e21dfe04b2c7c2ec0bbd5d469f4dd6816c00",
+		"ac8424a9587f121f6d4d41d16f0cc1f9b87ad95d82559c92379f9974d435926e",
+		"795509029de74975bcd61cea27e5279569c7e61930404301e92a095427ec6f18",
+		"99cca8edd8eb65582e307c24e2f26e10530c6453dabb6cfcd0bd6417f51de024",
+		"1c995107096343ca8cb7fa82453923914b81093d6f8e2468eb6de51e766bc806",
+		"2692adb41e1d40e2467ad9de4f03319a5526de09e8f41d3d537b6be0f06441ec",
+	];
+	const writes = [
+		null,
+		"d30174a9f4f58a111241be48655c735c850d4e65611e188d3c81a83449dac2eb",
+		null,
+		"858e7e4f6986db22952dbc0d80950c5dcdb2e5f83803172a36bf7239ae00d372",
+		"db51d377f991c37b7a477bf9c4153897744fb9a549de49bd7c34d816bd275b90",
+		"767fa419d6a2c8b7edc641e06f142663ec80a6382f0be651d88d1010630d87a7",
+		"b885fb3ec08cdefeaba493bdfafc6384971f84a7dc26123b627d2c5c88569b07",
+		"9e46596e94f316543571d047abda6c527e9d6209ceb0039a0982184a01e54c33",
+		"5792823fac03f5ad121b4e66ffad25480939e5e59e4ab9c125a7f5c4077f7f52",
+		"c7f433f706817afd783e01651b130c03ba17517c8aff80d0279c47d4579da839",
+		"3fa012b1e5ca1ceefa20ba7a78b2626190e14fcf97f3091a8f493ea2c9315b98",
+		"a0143964380de627decc5eec79701af199f595c27ce53dd421ad367f337af1f1",
+		null,
+		null,
+		null,
+		null,
+		null,
+		null,
+	];
+	assert.equal(writes.length, 18);
+	verifyHistoricalSources([...original, ...writes], "initial");
+	const finishWrites = [
+		...writes.slice(0, 12),
+		...Array.from({ length: 6 }, (_, index) =>
+			createHash("sha256").update(`rbac-${index}`).digest("hex"),
+		),
+	];
+	verifyHistoricalSources([...original, ...finishWrites], "finish");
+	for (const [index, value] of [
+		[5, null],
+		[5, writes[3]],
+	] as const) {
+		const badWrites = [...writes];
+		badWrites[index] = value;
+		assert.throws(
+			() => verifyHistoricalSources([...original, ...badWrites], "initial"),
+			(error) =>
+				(error as Error & { failure?: { result?: string } }).failure?.result ===
+				"installed-admission-root-mismatch",
+		);
+	}
+	assert.throws(() =>
+		verifyHistoricalSources([...original, ...writes], "finish"),
+	);
+	assert.throws(() =>
+		verifyHistoricalSources([...original, ...finishWrites], "initial"),
+	);
+});
+
 test("offline handoff locks protected native files independently of the snapshot", (t) => {
 	const dir = mkdtempSync(join(tmpdir(), "receiver-handoff-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -368,39 +431,6 @@ test("handoff receipt output is exclusive and preserves a previous retry result"
 	writeExclusiveOutput(output, '{"sha256":"first"}\n');
 	assert.throws(() => writeExclusiveOutput(output, '{"sha256":"second"}\n'));
 	assert.equal(readFileSync(output, "utf8"), '{"sha256":"first"}\n');
-});
-
-test("fixed handoff preparation rejects a missing historical write before creating output", (t) => {
-	const dir = mkdtempSync(join(tmpdir(), "receiver-incomplete-"));
-	t.after(() => rmSync(dir, { recursive: true, force: true }));
-	const { original, snapshot } = projectedAdmissions();
-	const write = (path: string, value: unknown) =>
-		writeFileSync(path, JSON.stringify(value), { mode: 0o600 });
-	const native = (group: string, values: unknown[]) =>
-		values.map((value, index) => {
-			if (value === null) return null;
-			const path = join(dir, `${group}-${index}.json`);
-			write(path, value);
-			return path;
-		});
-	const paths = {
-		created: native("create", snapshot.created),
-		readbacks: native("readback", snapshot.originalReadbacks),
-		dryRuns: native("dry-run", snapshot.originalDryRuns),
-		writes: native("write", snapshot.writes),
-	};
-	paths.writes[5] = null;
-	const source = join(dir, "sources.json");
-	const caller = join(dir, "caller.sha256");
-	const handoff = join(dir, "handoff.json");
-	write(source, paths);
-	writeFileSync(caller, callerSha256, { mode: 0o600 });
-	assert.throws(
-		() =>
-			prepareBootstrapHandoff(source, handoff, caller, original, desired, true),
-		(error) => Boolean((error as Error & { failure?: unknown }).failure),
-	);
-	assert.equal(statSync(handoff, { throwIfNoEntry: false }), undefined);
 });
 
 test("receipt source root rejects writes and sources replaced together", () => {
@@ -696,7 +726,7 @@ test("the original caller verifies all six before any RBAC plan and retracts eac
 	);
 });
 
-test("finish accepts the six native RBAC responses and rejects a replaced RBAC object", () => {
+test("finish reads the prepared handoff with six native RBAC responses and rejects a replaced RBAC object", (t) => {
 	const { original, snapshot } = projectedAdmissions();
 	const { io, state } = simulatedInstaller(snapshot);
 	planBootstrapResume("probe-and-plan-rbac", original, desired, snapshot, io);
@@ -713,17 +743,49 @@ test("finish accepts the six native RBAC responses and rejects a replaced RBAC o
 		state.writes[index] = receipt;
 		state.live[index] = structuredClone(receipt);
 	}
-	state.writeSources = state.writes.map((write) =>
-		write ? receiptSource(write) : null,
+	const dir = mkdtempSync(join(tmpdir(), "receiver-finish-handoff-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const write = (path: string, value: unknown) =>
+		writeFileSync(path, JSON.stringify(value), { mode: 0o600 });
+	const native = (group: string, values: unknown[]) =>
+		values.map((value, index) => {
+			if (value === null) return null;
+			const path = join(dir, `${group}-${index}.json`);
+			write(path, value);
+			return path;
+		});
+	const source = join(dir, "source.json");
+	const handoffPath = join(dir, "handoff.json");
+	const caller = join(dir, "caller.sha256");
+	const snapshotPath = join(dir, "snapshot.json");
+	write(source, {
+		created: native("create", snapshot.created),
+		readbacks: native("readback", snapshot.originalReadbacks),
+		dryRuns: native("dry-run", snapshot.originalDryRuns),
+		writes: native("write", state.writes),
+	});
+	writeFileSync(caller, callerSha256, { mode: 0o600 });
+	write(snapshotPath, state);
+	const pinned = prepareBootstrapHandoff(
+		source,
+		handoffPath,
+		caller,
+		original,
+		desired,
+		false,
+		"finish",
 	);
-	state.writeSourceRoot = receiptSourceRoot(state.writeSources);
+	const read = () =>
+		readBootstrapHandoff(handoffPath, pinned.sha256, snapshotPath, caller)
+			.snapshot;
 	assert.deepEqual(
-		planBootstrapResume("finish", original, desired, state, io).create,
+		planBootstrapResume("finish", original, desired, read(), io).create,
 		[],
 	);
 	stored(state, 12).metadata.uid = "11111111-1111-4111-8111-111111111111";
+	write(snapshotPath, state);
 	assert.throws(
-		() => planBootstrapResume("finish", original, desired, state, io),
+		() => planBootstrapResume("finish", original, desired, read(), io),
 		(error) =>
 			(error as Error & { failure?: { result?: string } }).failure?.result ===
 			"object-drift",
