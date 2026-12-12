@@ -2009,6 +2009,39 @@ Agent、原/新配置修订与 Digest、提交结果、固定原因和 DB 时间
 模板自动升级验收须用当前 DB 标准来源聚合与原 Workload/PVC 回读证明覆盖范围；新建
 accept 样本、官方镜像 repository 的控制器计数或 Helm 成功不能代签已有 Agent 的升级。
 
+#### 10.4.3 普通生产部署只读核对
+
+普通生产部署的审批 gate、Apply 后 Verify 和独立 Verify 使用
+[开发工作流 §10.3](SPEC-ai-native-development-workflow.md#103-生产部署执行器) 规定的执行身份和发布 TLS 通道。
+该通道增加独立的只读用途，只允许读取同一生产安装、具名 Helm release/revision 及其受核实对象的以下事实。
+
+- **授权与绑定。** 沿用发布通道的 TLS 服务身份、具名 CA 和原受保护生产调用身份。请求有版本、用途和有效期限，
+  绑定受保护的派单来源、本次运行与 attempt、安装、namespace UID、release、实际 revision 和受查对象。gate 同时绑定
+  它正在评估的候选输入。服务端核实来源和目标归属，要求请求与已部署事实及适用的计划一致。错误身份、错误用途、重放、
+  跨安装或跨 revision 的请求拒绝。执行器只经原发布 Service 和端口访问这些事实。不得增加 runner 的网络或 RBAC 访问，
+  授予通用命令、路径、SQL、名单枚举，或向执行器提供生产数据库凭据。
+- **实装 Worker。** Verify 从受保护的已采用输入确定预期副本数、对象及测量目标，逐一核对 Worker Deployment、
+  ReplicaSet 与所有预期 Ready Pod 的 UID、控制器归属、部署 revision、容器运行实例与实际 image digest。
+  生效配置投影由实际 Worker 进程从装配后供调谐使用的对象生成。覆盖配置来源、完整会话容量 tuple、运行放置、
+  资源配置哈希及已装载的容量 profile 集合。比对用的摘要采用固定字段及版本，来自同一渲染、测量和 profile 采用输入，
+  并核对当前目标镜像与相应 profile 的绑定。投影只返回所需的绑定和摘要。
+  采用[实装进程证明](#生效配置与运行进程)的身份和新鲜度原则，避免用已经退出或重启前的进程替代当前实例。
+  缺少副本、有旧副本参与、混合 revision、来源或归属漂移、配置或容量不符、读取失败时 Verify 失败。
+- **数据库。** gate 从实际服务使用的权威 Platform 和 Directory 数据库获取两套 migration ledger 各自最新的
+  `created_at`，另从 Platform 获取状态为 `submitted` 或 `processing` 的会话 Execution 数量。
+  读取限具名数据源的固定查询、短时只读事务和最小所需数据库权限，保留独立的账号与数据库边界。
+  未读取得的结果保留原不可读状态。仅确认对应账本为空时才等价于此前的账本时间零值，只有真的查询到空集合时才报告零个在途。
+  执行器仍用候选 App 源的两份迁移 journal 与实查账本比较，并按原滚动判据使用在途数量。
+  Plan 和 Apply 写前复核使用同一取证范围。全新安装仍沿现有流程核实 release 与数据库均未初始化，再执行两阶段 bootstrap。
+- **失败与输出。** 使用专用身份时，旧 App 或现场未提供所需的只读能力即拒绝相应操作。
+  TLS 或授权无法验证时停止，数据库中单项查询不可读时保留原 gate 的不可读和审批语义。
+  输出限核对所需的绑定、摘要、数值及固定错误码。凭据、配置正文、SQL、原始数据库行和 Session 或 Execution 标识
+  留在各自边界内。
+
+实现须通过正常 gate、Apply 后 Verify 与独立 Verify 入口测试专用身份拒绝 `pods/exec` 的场景。
+用隔离的 TLS 和数据库测试验证真实装配与实查字段，并覆盖副本或进程漂移、跨目标、旧版本与读取失败。
+私有部署配置只声明该环境的具名输入并对接已评审的公共能力。
+
 ### 10.5 自定义 Agent Runtime Manifest
 
 Manifest 字段、交互模式、Runtime 探测顺序和 capability 派生规则只在 [Agent Runtime M1 HLD](HLD-agent-runtime-M1.md#4-runtime-manifest) 中维护。
