@@ -1,3 +1,4 @@
+import { ordinaryWorkerCapacitySha256V1 } from "@agent-infra/platform-core";
 import { describe, expect, it } from "vitest";
 import {
 	type CodexSessionExecutorResourcePolicyV1,
@@ -27,6 +28,49 @@ const executor: CodexSessionExecutorResourcePolicyV1 = {
 };
 
 describe("shared workload resource contract", () => {
+	it("binds ordinary deployment evidence to the mounted configuration, measured profiles, and placement", () => {
+		const policy = {
+			...legacy,
+			namespace: "agent-infra",
+			ingressClassName: "public",
+		};
+		const profile = {
+			schemaVersion: 1 as const,
+			imageDigest: `sha256:${"e".repeat(64)}`,
+			resourceProfileRef: policy.resourceProfileRef,
+			resourceConfigurationHash: "f".repeat(64),
+			maximumConcurrentExecutions: 2,
+			conformanceEvidenceHash: "b".repeat(64),
+		};
+		const mount = "a".repeat(64);
+		const digest = ordinaryWorkerCapacitySha256V1(policy, [profile], mount);
+		expect(digest).toMatch(/^[0-9a-f]{64}$/u);
+		expect(
+			ordinaryWorkerCapacitySha256V1(
+				{ ingressClassName: "public", namespace: "agent-infra", ...legacy },
+				[profile],
+				mount,
+			),
+		).toBe(digest);
+		expect(
+			ordinaryWorkerCapacitySha256V1(policy, [profile], "c".repeat(64)),
+		).not.toBe(digest);
+		expect(
+			ordinaryWorkerCapacitySha256V1(
+				policy,
+				[{ ...profile, maximumConcurrentExecutions: 3 }],
+				mount,
+			),
+		).not.toBe(digest);
+		expect(
+			ordinaryWorkerCapacitySha256V1(
+				{ ...policy, ingressClassName: "internal" },
+				[profile],
+				mount,
+			),
+		).not.toBe(digest);
+	});
+
 	it("gives OpenCode the measured CPU limit while preserving the Pod budget and legacy split", () => {
 		const total = legacy.resources;
 		expect(piContainerResources(total, "host").limits.cpu).toBe("500m");
