@@ -2466,6 +2466,10 @@ const nativeModelDiagnosticScenarios = {
 	"ready-terminal-native-diagnostic-invalid-state": modelUnknown,
 	"ready-terminal-native-diagnostic-malicious": modelUnknown,
 	"ready-terminal-native-diagnostic-inconsistent": modelUnknown,
+	"ready-terminal-native-response-usage-mismatch": modelUnknown,
+	"ready-terminal-native-fact-usage-mismatch": modelUnknown,
+	"ready-terminal-native-replay-child-fact": modelUnknown,
+	"ready-terminal-native-replay-conflicting-terminal": modelUnknown,
 };
 
 test("preview FD4 accepts the fixed Claude evidence code only on a complete terminal record", () => {
@@ -2602,7 +2606,9 @@ const journalRoot=path.join(fs.realpathSync(path.dirname(state)),journalDirector
 const model=${JSON.stringify({ modelOptionId: job.modelOptionId, configVersion: job.runtimeConfigVersion, reasoningLevel: job.reasoningLevel, modelId: job.modelId })};
 const modelFact={kind:'model',operationRef:'cccccccc-cccc-4ccc-8ccc-cccccccccccc',attemptRef:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',model};
 const startedAt='2026-11-11T00:00:00.000Z',finishedAt='2026-11-11T00:00:00.100Z';
-const unknown={...modelFact,phase:'unknown',startedAt,finishedAt,durationMs:100,failureCode:'recovery_unconfirmed'};
+const usage={inputTokens:12345,outputTokens:6789};
+const unknown={...modelFact,phase:'unknown',startedAt,finishedAt,durationMs:100,failureCode:'recovery_unconfirmed',
+ ...(['stream','fact-usage-mismatch'].includes(diagnosticCase)&&{usage})};
 const resources={secrets:'Secret',pvc:'PersistentVolumeClaim',
  persistentvolumeclaims:'PersistentVolumeClaim',serviceaccount:'ServiceAccount',serviceaccounts:'ServiceAccount',
  networkpolicy:'NetworkPolicy',networkpolicies:'NetworkPolicy'};
@@ -2722,7 +2728,7 @@ if(args.includes('port-forward')){
        const stage=({transport:'transport',stream:'stream_validation','content-type':'upstream_content_type'})[diagnosticCase]??'upstream_http';
        const diagnostic={stage,sent:true,durationMs:101,
         ...(stage==='upstream_http'&&{statusCode:503,statusClass:diagnosticCase==='diagnostic-inconsistent'?'4xx':'5xx'}),
-        ...(diagnosticCase==='stream'&&{usage:{inputTokens:12345,outputTokens:6789}}),
+        ...(['stream','response-usage-mismatch','fact-usage-mismatch'].includes(diagnosticCase)&&{usage}),
         ...(diagnosticCase==='diagnostic-malicious'&&{exception:secret,url:'https://private.fixture/'+secret})};
        const turn=proofState.turns[0];
        if(diagnosticCase==='diagnostic-other-execution')turn.executionId=secret;
@@ -2755,7 +2761,16 @@ if(args.includes('port-forward')){
      if(scenario==='ready-terminal-error-then-failed') events.push(event('completed',{status:'failed'},'failed'));
     }
     else if(nativeDiagnostic&&!journalDiagnostic){
-     events.push({...event('operation',unknown,'model'),schemaVersion:2});
+     if(diagnosticCase==='stream'){
+      events.push({...event('operation',{...modelFact,phase:'intent'},'model-intent'),schemaVersion:2});
+      events.push({...event('operation',{...modelFact,phase:'started',startedAt},'model-started'),schemaVersion:2});
+     }
+     const observed={...unknown,
+      ...(diagnosticCase==='fact-usage-mismatch'&&{usage:{...usage,inputTokens:12346}}),
+      ...(diagnosticCase==='replay-child-fact'&&{parentOperationRef:'fixture-parent'})};
+     events.push({...event('operation',observed,'model'),schemaVersion:2});
+     if(diagnosticCase==='replay-conflicting-terminal')
+      events.push({...event('operation',{...modelFact,phase:'completed',startedAt,finishedAt,durationMs:100},'conflicting-model'),schemaVersion:2});
      if(diagnosticCase==='stream')events.push(event('status',{status:'unknown'},'terminal'));
     }
     else if(scenario!=='ready-terminal-failed'){
