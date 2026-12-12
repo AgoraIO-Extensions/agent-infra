@@ -55,11 +55,12 @@ selector、toleration 或 RuntimeClass。沿既有 `expectedNodePrefix` 字段�
 `ephemeral-storage`，四 job 不得混用不同声明。executor/init 仍只接受原 CPU/memory 资源。
 原 portable 资源摘要和费用公式不变；新模式另逐项比较控制资源的完整键集与等值数量，
 容量回执字节摘要和 mounted Worker 检查共同绑定声明。缺失、额外键或数量漂移均拒绝，
-不能用相同 portable 摘要掩盖 ephemeral-storage 差异。
+不能用相同 portable 摘要掩盖 ephemeral-storage 差异。预检 Pod 的布局回读只比对 CPU 与内存，见
+[工程 Spec「预检 Pod 布局回读」](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#预检-pod-布局回读)。
 
 启用新模式的 Codex job 创建独立、带 ownership 的临时 PVC、初始化容器、控制容器和 executor，
-绑定固定的合成 Conversation 与代次。模型凭据只在控制侧；实际 Pod/PVC、初始化终态、
-容器实例、资源和挂载回读匹配后才生成容量回执。回执同时保存共享资源摘要、控制与执行容器
+绑定固定的合成 Conversation 与代次。模型凭据只在控制侧；实际 Pod/PVC、初始化终态与
+容器实例回读匹配，且 Pod 通过上述 Spec 条款的白名单比对后，才生成容量回执。回执同时保存共享资源摘要、控制与执行容器
 资源及派生费用；其他模板仍为单容器，其摘要绑定同一部署策略，费用只证明自身实际布局。
 新容量 job 还须声明获准的 `modelEgress` 和 `dnsEgress`；模型出口只接受精确 IP 与模型
 端口，DNS 只接受精确 IP 或非空 namespace/Pod 选择器。预检创建独立 ServiceAccount 和

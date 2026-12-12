@@ -2940,7 +2940,12 @@ test("single-container preflight keeps the full control resource envelope", () =
 	assert.doesNotThrow(fixture.observe);
 	fixture.observed.spec.containers[0].resources.limits["ephemeral-storage"] =
 		"1025Mi";
-	assert.throws(fixture.observe, /EXECUTOR_LAYOUT_DRIFT/u);
+	assert.doesNotThrow(fixture.observe);
+	fixture.observed.spec.containers[0].resources.limits.memory = "3Gi";
+	assert.throws(
+		fixture.observe,
+		(error) => error.message === "EXECUTOR_LAYOUT_DRIFT_CONTAINER_RESOURCES",
+	);
 	for (const limits of [
 		{ ...job.resources.limits, gpu: "1" },
 		{ ...job.resources.limits, "ephemeral-storage": "0" },
@@ -3030,11 +3035,11 @@ test("accepts Kubernetes omission of an empty imagePullSecrets array", () => {
 	assert.equal(Object.hasOwn(fixture.observed.spec, "imagePullSecrets"), false);
 });
 
-test("rejects pull Secret and unrelated layout drift", () => {
+test("#5507 pull Secrets and the pull policy are not read", () => {
 	for (const value of [null, {}, "invalid", [{ name: "unexpected" }]]) {
 		const fixture = executorFixture();
 		fixture.observed.spec.imagePullSecrets = value;
-		assert.throws(fixture.observe, /EXECUTOR_LAYOUT_DRIFT/u);
+		assert.doesNotThrow(fixture.observe);
 	}
 	const requiredJob = {
 		...executorJob,
@@ -3044,12 +3049,12 @@ test("rejects pull Secret and unrelated layout drift", () => {
 		const fixture = executorFixture(requiredJob);
 		if (value === undefined) delete fixture.observed.spec.imagePullSecrets;
 		else fixture.observed.spec.imagePullSecrets = value;
-		assert.throws(fixture.observe, /EXECUTOR_LAYOUT_DRIFT/u);
+		assert.doesNotThrow(fixture.observe);
 	}
 	const fixture = executorFixture();
 	delete fixture.observed.spec.imagePullSecrets;
 	fixture.observed.spec.containers[0].imagePullPolicy = "Always";
-	assert.throws(fixture.observe, /EXECUTOR_LAYOUT_DRIFT/u);
+	assert.doesNotThrow(fixture.observe);
 });
 
 const inheritedExecutorJob = {
@@ -3132,7 +3137,7 @@ for (const [templateId, driver] of [
 		}
 	});
 
-test("binds admitted ephemeral storage for both executor containers", () => {
+test("executor and init ephemeral storage is not read; CPU and memory still are", () => {
 	const job = structuredClone(inheritedExecutorJob);
 	job.codexSessionExecutor.resources.requests["ephemeral-storage"] = "32Mi";
 	job.codexSessionExecutor.resources.limits["ephemeral-storage"] = "256Mi";
@@ -3145,7 +3150,12 @@ test("binds admitted ephemeral storage for both executor containers", () => {
 		actual.resources.limits["ephemeral-storage"] = "0.25Gi";
 		assert.doesNotThrow(fixture.observe);
 		actual.resources.limits["ephemeral-storage"] = "512Mi";
-		assert.throws(fixture.observe, /EXECUTOR_LAYOUT_DRIFT/u);
+		assert.doesNotThrow(fixture.observe);
+		actual.resources.limits.memory = "1Gi";
+		assert.throws(
+			fixture.observe,
+			(error) => error.message === "EXECUTOR_LAYOUT_DRIFT_CONTAINER_RESOURCES",
+		);
 	}
 });
 
@@ -3215,33 +3225,33 @@ for (const [name, change] of [
 			f.observed.spec.runtimeClassName = "foreign";
 		},
 	],
-	[
-		"missing ephemeral",
-		(f) => {
-			delete f.observed.spec.containers[0].resources.limits[
-				"ephemeral-storage"
-			];
-		},
-	],
-	[
-		"ephemeral amount",
-		(f) => {
-			f.observed.spec.containers[0].resources.limits["ephemeral-storage"] =
-				"1025Mi";
-		},
-	],
-	[
-		"undeclared resource",
-		(f) => {
-			f.observed.spec.containers[0].resources.requests.gpu = "1";
-		},
-	],
 ])
 	test(`inherited executor observation rejects ${name}`, () => {
 		const fixture = executorFixture(inheritedExecutorJob);
 		change(fixture);
 		assert.throws(fixture.observe, /EXECUTOR_LAYOUT_.*DRIFT/u);
 	});
+
+test("inherited executor observation does not read ephemeral-storage or extra resource keys", () => {
+	for (const change of [
+		(f) => {
+			delete f.observed.spec.containers[0].resources.limits[
+				"ephemeral-storage"
+			];
+		},
+		(f) => {
+			f.observed.spec.containers[0].resources.limits["ephemeral-storage"] =
+				"1025Mi";
+		},
+		(f) => {
+			f.observed.spec.containers[0].resources.requests.gpu = "1";
+		},
+	]) {
+		const fixture = executorFixture(inheritedExecutorJob);
+		change(fixture);
+		assert.doesNotThrow(fixture.observe);
+	}
+});
 
 for (const expectedNodePrefix of [undefined, "", "virtual-kubelet-test", "*"])
 	test(`inherited executor requires an explicit ordinary node target: ${expectedNodePrefix}`, () => {
@@ -3278,7 +3288,19 @@ const layoutDriftCases = [
 	[
 		"POD_SPEC",
 		(f) => {
-			f.observed.spec.restartPolicy = "Always";
+			f.observed.spec.serviceAccountName = "default";
+		},
+	],
+	[
+		"POD_SPEC",
+		(f) => {
+			f.observed.spec.automountServiceAccountToken = true;
+		},
+	],
+	[
+		"POD_SPEC",
+		(f) => {
+			f.observed.spec.enableServiceLinks = true;
 		},
 	],
 	[
@@ -3308,25 +3330,9 @@ const layoutDriftCases = [
 	[
 		"NODE_SELECTOR",
 		(f) => {
-			f.observed.spec.nodeSelector.type = "foreign";
-		},
-	],
-	[
-		"NODE_SELECTOR",
-		(f) => {
 			f.observed.spec.nodeSelector = { type: "virtual-kubelet" };
 		},
 		inheritedExecutorJob,
-	],
-	[
-		"TOLERATIONS",
-		(f) => {
-			f.observed.spec.tolerations.push({
-				key: "foreign",
-				operator: "Exists",
-				effect: "NoSchedule",
-			});
-		},
 	],
 	[
 		"TOLERATIONS",
@@ -3349,21 +3355,25 @@ const layoutDriftCases = [
 		inheritedExecutorJob,
 	],
 	[
-		"IMAGE_PULL_SECRETS",
+		"VOLUMES",
 		(f) => {
-			f.observed.spec.imagePullSecrets = [{ name: "unexpected" }];
+			f.observed.spec.volumes[1] = {
+				name: "tmp",
+				secret: { secretName: "foreign" },
+			};
 		},
 	],
 	[
 		"VOLUMES",
 		(f) => {
-			f.observed.spec.volumes[2].emptyDir.sizeLimit = "0.25Gi";
+			f.observed.spec.volumes[0].persistentVolumeClaim.claimName =
+				"foreign-claim";
 		},
 	],
 	[
 		"VOLUMES",
 		(f) => {
-			f.observed.spec.volumes[0].persistentVolumeClaim.readOnly = true;
+			f.observed.spec.volumes.push({ name: "host", hostPath: { path: "/" } });
 		},
 	],
 	[
@@ -3406,15 +3416,15 @@ const layoutDriftCases = [
 		},
 	],
 	[
-		"CONTAINER_KEYS",
+		"CONTAINER_SPEC",
 		(f) => {
-			f.observed.spec.containers[0].workingDir = "/srv";
+			f.observed.spec.containers[1].args = ["--session-executor", "init"];
 		},
 	],
 	[
 		"CONTAINER_SPEC",
 		(f) => {
-			f.observed.spec.containers[1].args = ["--session-executor", "init"];
+			f.observed.spec.containers[0].image = `registry.example.test/foreign@sha256:${"c".repeat(64)}`;
 		},
 	],
 	[
@@ -3439,22 +3449,64 @@ test("#5475 each layout drift class throws its fixed sub-code and no compared va
 	}
 });
 
-test("#5475 the production whitelist holds every layout drift sub-code", () => {
-	const expected = [
+test("#5475 #5507 every thrown layout sub-code is whitelisted and the fixed list is kept", () => {
+	const thrown = [
 		...new Set(
 			layoutDriftCases.map(([category]) => `EXECUTOR_LAYOUT_DRIFT_${category}`),
 		),
 	].sort();
-	assert.equal(expected.length, 20);
+	assert.equal(thrown.length, 18);
 	assert.deepEqual(
 		[...productionTemplatePreflightFailureCodes]
 			.filter((code) => code.startsWith("EXECUTOR_LAYOUT_DRIFT_"))
 			.sort(),
-		expected,
+		[
+			...thrown,
+			"EXECUTOR_LAYOUT_DRIFT_CONTAINER_KEYS",
+			"EXECUTOR_LAYOUT_DRIFT_IMAGE_PULL_SECRETS",
+		].sort(),
 	);
 	assert.ok(
 		productionTemplatePreflightFailureCodes.has("EXECUTOR_LAYOUT_DRIFT"),
 	);
+});
+
+test("#5507 AC-2 provider-written defaults and unread fields do not drift the layout", () => {
+	// #4093: ECI adds NoExecute defaults without tolerationSeconds.
+	const eci = executorFixture();
+	for (const key of [
+		"node.kubernetes.io/not-ready",
+		"node.kubernetes.io/unreachable",
+	])
+		eci.observed.spec.tolerations.push({
+			key,
+			operator: "Exists",
+			effect: "NoExecute",
+		});
+	eci.observed.spec.tolerations.push({
+		key: "node.kubernetes.io/disk-pressure",
+		operator: "Exists",
+		effect: "NoSchedule",
+	});
+	eci.observed.spec.nodeSelector["provider.example.test/zone"] = "a";
+	assert.doesNotThrow(eci.observe);
+	// #4454: the API omits an empty list; a provider may add its own pull Secret.
+	const pull = executorFixture();
+	delete pull.observed.spec.imagePullSecrets;
+	assert.doesNotThrow(pull.observe);
+	pull.observed.spec.imagePullSecrets = [{ name: "provider-pull" }];
+	assert.doesNotThrow(pull.observe);
+	const unread = executorFixture();
+	const spec = unread.observed.spec;
+	spec.restartPolicy = "Always";
+	spec.containers[0].imagePullPolicy = "Always";
+	spec.containers[0].workingDir = "/srv";
+	spec.containers[0].readinessProbe.periodSeconds = 10;
+	spec.containers[0].ports[0].name = "http";
+	spec.volumes[2].emptyDir.sizeLimit = "0.25Gi";
+	spec.volumes[0].persistentVolumeClaim.readOnly = true;
+	spec.containers[0].resources.limits["ephemeral-storage"] = "1Gi";
+	assert.doesNotThrow(unread.observe);
 });
 
 test("#5475 the production preflight passes a layout drift sub-code through verbatim", async (t) => {
@@ -3780,15 +3832,28 @@ for (const changed of [
 	{ effect: "NoSchedule" },
 	{ key: "node.kubernetes.io/disk-pressure" },
 ]) {
-	test(`executor readback rejects unapproved default toleration changes ${JSON.stringify(changed)}`, () => {
-		const fixture = executorFixture();
-		fixture.observed.spec.tolerations.push({
+	test(`explicit ECI readback does not read tolerations; the inherited placement gate still rejects ${JSON.stringify(changed)}`, () => {
+		const entry = {
 			key: "node.kubernetes.io/not-ready",
 			operator: "Exists",
 			effect: "NoExecute",
 			...changed,
-		});
-		assert.throws(fixture.observe, /EXECUTOR_LAYOUT_DRIFT/u);
+		};
+		const fixture = executorFixture();
+		fixture.observed.spec.tolerations.push(entry);
+		assert.doesNotThrow(fixture.observe);
+		const inherited = executorFixture(inheritedExecutorJob);
+		const pod = structuredClone(inherited.observed);
+		pod.spec.tolerations = [entry];
+		assert.throws(
+			() =>
+				preflight.assertTemplatePreflightPlacement(
+					inheritedExecutorJob,
+					pod,
+					inherited.node,
+				),
+			(error) => error.message === "EXECUTOR_LAYOUT_DRIFT_TOLERATIONS",
+		);
 	});
 }
 
@@ -4159,7 +4224,7 @@ for (const [role, field, value] of [
 }
 
 for (const role of ["control", "executor", "init"]) {
-	test(`resource normalization still rejects extra ${role} resource fields`, () => {
+	test(`layout does not read extra ${role} resource keys`, () => {
 		const fixture = executorFixture();
 		const container =
 			role === "control"
@@ -4168,15 +4233,15 @@ for (const role of ["control", "executor", "init"]) {
 					? fixture.observed.spec.containers[1]
 					: fixture.observed.spec.initContainers[0];
 		container.resources.limits["ephemeral-storage"] = "1Gi";
-		assert.throws(fixture.observe, /EXECUTOR_LAYOUT_DRIFT/u);
+		assert.doesNotThrow(fixture.observe);
 	});
 }
 
-test("tmp size normalization still rejects changed or missing limits", () => {
+test("tmp emptyDir size is not read", () => {
 	for (const size of ["0.25Gi", undefined, "invalid", "0"]) {
 		const fixture = executorFixture();
 		fixture.observed.spec.volumes[2].emptyDir.sizeLimit = size;
-		assert.throws(fixture.observe, /EXECUTOR_LAYOUT_DRIFT/u);
+		assert.doesNotThrow(fixture.observe);
 	}
 });
 
@@ -4377,7 +4442,7 @@ test("ECI trial checks the observed provider instance before admitting the model
 	assert.throws(observed, /PREFLIGHT_COMPUTE_DRIFT/);
 });
 
-test("ACS preflight checks compute identity and narrowly accepts the provider storage default", () => {
+test("ACS preflight checks compute identity; the provider storage default is not read", () => {
 	const job = {
 		...executorJob,
 		codexSessionExecutor: undefined,
@@ -4405,7 +4470,7 @@ test("ACS preflight checks compute identity and narrowly accepts the provider st
 	);
 });
 
-test("ACS SDK preflight accepts only the provider Pod ephemeral-storage allowance", () => {
+test("#5507 AC-2 #5476 ACS SDK ephemeral-storage rewrites are not read; CPU and memory still are", () => {
 	const acsJob = (request, limit) => ({
 		...executorJob,
 		codexSessionExecutor: undefined,
@@ -4468,42 +4533,35 @@ test("ACS SDK preflight accepts only the provider Pod ephemeral-storage allowanc
 			memory: accepted.rendered.pod.spec.containers[0].resources.limits.memory,
 		},
 	});
-	assert.throws(
-		readback({ ...job, sessionRuntimePlacement: undefined }).observe,
-		/EXECUTOR_LAYOUT_DRIFT/u,
-	);
-	const eciJob = { ...job };
-	const eciReadback = readback(eciJob);
-	eciJob.sessionRuntimePlacement = { compute: "eci" };
-	assert.throws(eciReadback.observe, /EXECUTOR_LAYOUT_DRIFT/u);
-	const otherTransportJob = { ...job };
-	const otherTransportReadback = readback(otherTransportJob);
-	otherTransportJob.transport = "other";
-	assert.throws(otherTransportReadback.observe, /EXECUTOR_LAYOUT_DRIFT/u);
-	const initContainerReadback = readback(job);
-	initContainerReadback.observed.spec.initContainers = [
-		{ name: "unexpected-init" },
-	];
-	assert.throws(initContainerReadback.observe, /EXECUTOR_LAYOUT_DRIFT/u);
+	const drift = (category) => (error) =>
+		error.message === `EXECUTOR_LAYOUT_DRIFT_${category}`;
 	for (const options of [{ delta: 1 }, { delta: -1 }, { container: 1 }])
-		assert.throws(readback(job, options).observe, /EXECUTOR_LAYOUT_DRIFT/u);
+		assert.doesNotThrow(readback(job, options).observe);
 	const changedLimit = readback(job);
 	changedLimit.observed.spec.containers[0].resources.limits[
 		"ephemeral-storage"
 	] = "30Gi";
-	assert.throws(changedLimit.observe, /EXECUTOR_LAYOUT_DRIFT/u);
+	assert.doesNotThrow(changedLimit.observe);
 	const droppedLimit = executorFixture(job);
+	droppedLimit.observed.metadata.annotations["alibabacloud.com/instance-id"] =
+		"acs-sdk01";
 	delete droppedLimit.observed.spec.containers[0].resources.limits[
 		"ephemeral-storage"
 	];
-	assert.throws(droppedLimit.observe, /EXECUTOR_LAYOUT_DRIFT/u);
+	assert.doesNotThrow(droppedLimit.observe);
+	assert.doesNotThrow(readback(acsJob("40Gi", "48Gi")).observe);
 	const changedCpu = readback(job);
 	changedCpu.observed.spec.containers[0].resources.requests.cpu = "2";
-	assert.throws(changedCpu.observe, /EXECUTOR_LAYOUT_DRIFT/u);
-	assert.throws(
-		readback(acsJob("40Gi", "48Gi")).observe,
-		/EXECUTOR_LAYOUT_DRIFT/u,
-	);
+	assert.throws(changedCpu.observe, drift("CONTAINER_RESOURCES"));
+	const changedCompanionMemory = readback(job);
+	changedCompanionMemory.observed.spec.containers[1].resources.limits.memory =
+		"4Gi";
+	assert.throws(changedCompanionMemory.observe, drift("CONTAINER_RESOURCES"));
+	const initContainerReadback = readback(job);
+	initContainerReadback.observed.spec.initContainers = [
+		{ name: "unexpected-init" },
+	];
+	assert.throws(initContainerReadback.observe, drift("CONTAINERS"));
 });
 
 test("template CLI follows the live Worker binding through rollback in the trial namespace", async (t) => {

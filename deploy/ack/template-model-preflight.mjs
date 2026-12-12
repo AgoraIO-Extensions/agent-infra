@@ -17,7 +17,7 @@ import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { CODEX_SESSION_EXECUTOR_ATTESTATION_ENV, CODEX_SESSION_EXECUTOR_BINDING_ENV, codexSessionExecutorAttestationV1, createCodexSessionExecutorBindingV1 } from "../../packages/agent-runtime/src/codex-session-executor-binding.ts";
-import { acsPodMetadataV1, observedComputeInstanceIdV1, validateSessionRuntimePlacementV1, withoutAcsPodStorageAllowanceV1, withoutAcsStorageDefaultV1, workloadResourceConfigurationHashV1, validateCodexSessionExecutorResourcePolicyV1, validateWorkloadControlResourcesV1, sessionSandboxResourceCostsV1, resourceQuantityEqualsV1, workloadResourcesEqualV1, workloadControlResourcesEqualV1 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
+import { acsPodMetadataV1, observedComputeInstanceIdV1, validateSessionRuntimePlacementV1, workloadResourceConfigurationHashV1, validateCodexSessionExecutorResourcePolicyV1, validateWorkloadControlResourcesV1, sessionSandboxResourceCostsV1, resourceQuantityEqualsV1, workloadResourcesEqualV1, workloadControlResourcesEqualV1 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
 import { readSingleAgentTemplateValidationInput, templatePreflightValidationReceipt } from "./template-validation.mjs";
 import { standardTemplateDefinitionsV1, templateValidationContextV1Schema } from "../../packages/model-catalog/dist/index.mjs";
 
@@ -788,18 +788,11 @@ export function qualificationDryRunObjects(job, scope) {
 const layoutDrift = (category) => `EXECUTOR_LAYOUT_DRIFT_${category}`;
 // assert.equal/deepEqual append both compared values to a string message on Node 24; a layout check throws the bare code.
 const sameLayout = (actual, expected, code) => assert(isDeepStrictEqual(actual, expected), code);
-const podSpecDriftCategories = new Map([
-	["nodeSelector", "NODE_SELECTOR"], ["tolerations", "TOLERATIONS"], ["runtimeClassName", "RUNTIME_CLASS"],
-	["securityContext", "POD_SECURITY_CONTEXT"], ["imagePullSecrets", "IMAGE_PULL_SECRETS"], ["volumes", "VOLUMES"],
-	["containers", "CONTAINERS"], ["initContainers", "CONTAINERS"],
-	...["hostPID", "hostIPC", "hostNetwork", "shareProcessNamespace"].map((key) => [key, "POD_ISOLATION"]),
-]);
-const containerDriftCategories = new Map([
-	["resources", "CONTAINER_RESOURCES"], ["env", "CONTAINER_ENV"], ["envFrom", "CONTAINER_ENV"],
-	["volumeMounts", "CONTAINER_VOLUME_MOUNTS"], ["ports", "CONTAINER_PORTS"], ["securityContext", "CONTAINER_SECURITY_CONTEXT"],
-]);
-const podSpecDrift = (key) => layoutDrift(podSpecDriftCategories.get(key) ?? "POD_SPEC");
-const containerDrift = (key) => layoutDrift(containerDriftCategories.get(key) ?? "CONTAINER_SPEC");
+// Capacity is CPU and memory (engineering Spec 「预检 Pod 布局回读」); a provider may write other resource keys (#5476).
+const sameCpuMemory = (actual, expected) => ["requests", "limits"].every((level) =>
+	["cpu", "memory"].every((key) => resourceQuantityEqualsV1(actual?.[level]?.[key], expected?.[level]?.[key])));
+// Container securityContext fields the render may omit and the API may fill in; any other added field is drift.
+const containerSecurityDefaults = { privileged: false, procMount: "Default", runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, seccompProfile: { type: "RuntimeDefault" } };
 
 function assertProjection(actual, expected, code) {
 	for (const [key, value] of Object.entries(expected)) {
@@ -814,7 +807,11 @@ function assertProjection(actual, expected, code) {
 	}
 }
 
-/** Only live readback of the declared executor layout can produce new-mode capacity evidence. */
+/**
+ * Only live readback of the declared executor layout can produce new-mode capacity evidence. The readback is compared
+ * with the render on the whitelist of engineering Spec 「预检 Pod 布局回读」 only; every other field, including the defaults
+ * a provider or the API writes (#4093 tolerations, #4454 empty imagePullSecrets, #5476 ACS ephemeral-storage), is not read.
+ */
 export function observeTemplatePreflightLayout(job, expected, observed, pvc, serviceAccount, networkPolicy, node) {
 	if (job.resourceProfileRef === undefined) return {};
 	sameLayout(observed.metadata?.name, expected.pod.metadata.name, layoutDrift("POD_IDENTITY"));
@@ -826,84 +823,46 @@ export function observeTemplatePreflightLayout(job, expected, observed, pvc, ser
 		assert(job.allowedPodTopologyLabelValues?.[key]?.includes(value), "PREFLIGHT_TOPOLOGY_DRIFT");
 	}
 	if (expected.pod.metadata.uid) sameLayout(observed.metadata?.uid, expected.pod.metadata.uid, layoutDrift("POD_UID"));
-	const comparison = structuredClone(observed.spec);
-	const acs = job.sessionRuntimePlacement?.compute === "acs";
-	const acsSdkPodLayout = acs && job.transport === "paseo-sdk-pod" &&
-		expected.pod.spec.initContainers === undefined && expected.pod.spec.containers.length === 2 &&
-		Array.isArray(observed.spec.containers) && observed.spec.containers.length === 2;
-	const acsContainers = acsSdkPodLayout
-		? withoutAcsPodStorageAllowanceV1(observed.spec.containers.map((container) => container?.resources), expected.pod.spec.containers.map((container) => container.resources))
-		: [];
-	const readResources = (container, expected, index) => acsSdkPodLayout
-		? withoutAcsStorageDefaultV1(acsContainers[index] ?? container.resources, expected)
-		: container.resources;
-	// Only proven numeric aliases are normalized for comparison; receipts retain the raw readback.
+	const spec = observed.spec;
+	const renderedSpec = expected.pod.spec;
+	for (const key of ["serviceAccountName", "automountServiceAccountToken", "enableServiceLinks"])
+		sameLayout(spec[key], renderedSpec[key], layoutDrift("POD_SPEC"));
+	sameLayout(spec.securityContext, renderedSpec.securityContext, layoutDrift("POD_SECURITY_CONTEXT"));
+	assert(!spec.hostNetwork && !spec.hostPID && !spec.hostIPC && !spec.shareProcessNamespace && !spec.ephemeralContainers?.length, layoutDrift("POD_ISOLATION"));
+	sameLayout(spec.runtimeClassName, renderedSpec.runtimeClassName, layoutDrift("RUNTIME_CLASS"));
+	// The same volumes in the same order, source kind and claim, so no Secret, projected or hostPath volume can be added.
+	assert(Array.isArray(spec.volumes) && spec.volumes.length === renderedSpec.volumes.length, layoutDrift("VOLUMES"));
+	for (const [index, volume] of spec.volumes.entries()) {
+		const declared = renderedSpec.volumes[index];
+		sameLayout(Object.keys(volume ?? {}).sort(), Object.keys(declared).sort(), layoutDrift("VOLUMES"));
+		sameLayout(volume.name, declared.name, layoutDrift("VOLUMES"));
+		sameLayout(volume.persistentVolumeClaim?.claimName, declared.persistentVolumeClaim?.claimName, layoutDrift("VOLUMES"));
+	}
 	for (const key of ["containers", "initContainers"]) {
-		const wanted = expected.pod.spec[key];
-		if (wanted === undefined) continue;
-		assert(Array.isArray(comparison[key]) && comparison[key].length === wanted.length, layoutDrift("CONTAINERS"));
-		for (const [index, container] of comparison[key].entries()) {
-			assert(workloadControlResourcesEqualV1(readResources(container, wanted[index].resources, key === "containers" ? index : undefined), wanted[index].resources), layoutDrift("CONTAINER_RESOURCES"));
-			container.resources = structuredClone(wanted[index].resources);
-		}
-	}
-	assert(Array.isArray(comparison.volumes) && comparison.volumes.length === expected.pod.spec.volumes.length, layoutDrift("VOLUMES"));
-	for (const [index, volume] of comparison.volumes.entries()) {
-		const size = expected.pod.spec.volumes[index].emptyDir?.sizeLimit;
-		if (size === undefined) continue;
-		assert(resourceQuantityEqualsV1(volume.emptyDir?.sizeLimit, size), layoutDrift("VOLUMES"));
-		volume.emptyDir.sizeLimit = size;
-	}
-	comparison.tolerations = (comparison.tolerations ?? []).filter((entry) => !isDefaultNodeToleration(entry));
-	for (const key of ["hostPID", "hostIPC", "hostNetwork", "shareProcessNamespace"]) comparison[key] ??= false;
-	// Kubernetes omits an empty PodSpec imagePullSecrets list on readback.
-	if (!Object.hasOwn(comparison, "imagePullSecrets") && expected.pod.spec.imagePullSecrets.length === 0)
-		comparison.imagePullSecrets = [];
-	// Same walk and order as one projection of the whole spec; only the failing field class names the code.
-	for (const [key, value] of Object.entries(expected.pod.spec)) {
-		if ((key !== "containers" && key !== "initContainers") || !Array.isArray(value)) {
-			assertProjection(comparison, { [key]: value }, podSpecDrift(key));
+		const declared = renderedSpec[key];
+		if (declared === undefined) {
+			assert(spec[key] === undefined, layoutDrift("CONTAINERS"));
 			continue;
 		}
-		assert(Array.isArray(comparison[key]) && comparison[key].length === value.length, podSpecDrift(key));
-		for (const [index, wanted] of value.entries())
-			for (const [field, item] of Object.entries(wanted)) assertProjection(comparison[key][index], { [field]: item }, containerDrift(field));
+		assert(Array.isArray(spec[key]) && spec[key].length === declared.length &&
+			spec[key].every((container, index) => container?.name === declared[index].name), layoutDrift("CONTAINERS"));
+		for (const [index, container] of spec[key].entries()) {
+			const wanted = declared[index];
+			for (const field of ["image", "command", "args", "lifecycle"]) sameLayout(container[field], wanted[field], layoutDrift("CONTAINER_SPEC"));
+			for (const field of ["env", "envFrom"]) sameLayout(container[field], wanted[field], layoutDrift("CONTAINER_ENV"));
+			sameLayout(container.volumeMounts, wanted.volumeMounts, layoutDrift("CONTAINER_VOLUME_MOUNTS"));
+			assert((container.ports ?? []).every((port) => port?.hostPort === undefined && port?.hostIP === undefined), layoutDrift("CONTAINER_PORTS"));
+			assert(sameCpuMemory(container.resources, wanted.resources), layoutDrift("CONTAINER_RESOURCES"));
+			const security = container.securityContext ?? {};
+			const declaredSecurity = wanted.securityContext ?? {};
+			assertProjection(security, declaredSecurity, layoutDrift("CONTAINER_SECURITY_CONTEXT"));
+			for (const [field, value] of Object.entries(security))
+				if (!Object.hasOwn(declaredSecurity, field))
+					assert(Object.hasOwn(containerSecurityDefaults, field) && isDeepStrictEqual(value, containerSecurityDefaults[field]), layoutDrift("CONTAINER_SECURITY_CONTEXT"));
+			assert(!security.capabilities?.add?.length, layoutDrift("CONTAINER_SECURITY_CONTEXT"));
+		}
 	}
-	if (expected.pod.spec.initContainers === undefined)
-		assert(observed.spec.initContainers === undefined, layoutDrift("CONTAINERS"));
 	const placement = assertTemplatePreflightPlacement(job, observed, node);
-	assert(!observed.spec.hostPID && !observed.spec.hostIPC && !observed.spec.hostNetwork && !observed.spec.ephemeralContainers?.length, layoutDrift("POD_ISOLATION"));
-	assert(observed.spec.runtimeClassName === undefined, layoutDrift("RUNTIME_CLASS"));
-	sameLayout(observed.spec.securityContext, expected.pod.spec.securityContext, layoutDrift("POD_SECURITY_CONTEXT"));
-	const expectedSpec = expected.pod.spec;
-	for (const [index, container] of [...observed.spec.containers, ...(observed.spec.initContainers ?? [])].entries()) {
-		const wanted = [...expectedSpec.containers, ...(expectedSpec.initContainers ?? [])][index];
-		for (const [key, value] of Object.entries(container)) {
-			if (key in wanted) continue;
-			const defaults = { terminationMessagePath: "/dev/termination-log", terminationMessagePolicy: "File", imagePullPolicy: "IfNotPresent", stdin: false, stdinOnce: false, tty: false };
-			assert(Object.hasOwn(defaults, key), layoutDrift("CONTAINER_KEYS"));
-			sameLayout(value, defaults[key], layoutDrift("CONTAINER_KEYS"));
-		}
-		for (const key of ["command", "args", "env", "volumeMounts", "ports", "lifecycle", "envFrom"]) {
-			if (wanted[key] === undefined) sameLayout(container[key], undefined, containerDrift(key));
-			else sameLayout(container[key], wanted[key], containerDrift(key));
-		}
-		sameLayout(container.securityContext.privileged ?? false, false, layoutDrift("CONTAINER_SECURITY_CONTEXT"));
-		sameLayout(container.securityContext.procMount ?? "Default", "Default", layoutDrift("CONTAINER_SECURITY_CONTEXT"));
-		assert(workloadControlResourcesEqualV1(readResources(container, wanted.resources, index), wanted.resources), layoutDrift("CONTAINER_RESOURCES"));
-		sameLayout(container.securityContext.capabilities.add?.length ?? 0, 0, layoutDrift("CONTAINER_SECURITY_CONTEXT"));
-		for (const [key, value] of Object.entries(container.securityContext)) {
-			if (key in wanted.securityContext) continue;
-			const defaults = { privileged: false, procMount: "Default", runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, seccompProfile: { type: "RuntimeDefault" } };
-			assert(Object.hasOwn(defaults, key), layoutDrift("CONTAINER_SECURITY_CONTEXT"));
-			sameLayout(value, defaults[key], layoutDrift("CONTAINER_SECURITY_CONTEXT"));
-		}
-	}
-	for (const [index, volume] of observed.spec.volumes.entries()) {
-		const wanted = expectedSpec.volumes[index];
-		sameLayout(Object.keys(volume).sort(), Object.keys(wanted).sort(), layoutDrift("VOLUMES"));
-		if (volume.persistentVolumeClaim) sameLayout(volume.persistentVolumeClaim.readOnly ?? false, false, layoutDrift("VOLUMES"));
-	}
 	for (const [actual, wanted] of [[serviceAccount, expected.serviceAccount], [networkPolicy, expected.networkPolicy]]) {
 		assert.equal(actual?.kind, wanted.kind, "PREFLIGHT_NETWORK_DRIFT");
 		assert.equal(actual?.metadata?.name, wanted.metadata.name, "PREFLIGHT_NETWORK_DRIFT");
