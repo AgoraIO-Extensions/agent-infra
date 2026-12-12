@@ -988,6 +988,35 @@ test("p2 and p5 install isolated grants, route admission and retain publisher-ow
 		const plan = installPreviewInputs("plan", target, io);
 		const installed = installPreviewInputs("apply", target, io, plan);
 		assert.equal(installed.state, "installed");
+		const agentName = `agent-infra-preview-${slot}-agent-workload-eci`;
+		for (const resource of [
+			"validatingadmissionpolicies",
+			"validatingadmissionpolicybindings",
+		]) {
+			assert.equal(
+				allowed(deployed, {
+					group: admission,
+					resource,
+					name: agentName,
+					verb: "get",
+				}),
+				true,
+			);
+			for (const principal of [published, deployed]) {
+				for (const verb of ["create", "update", "patch", "delete"]) {
+					assert.equal(
+						allowed(principal, {
+							group: admission,
+							resource,
+							verb,
+							...(verb === "create" ? {} : { name: agentName }),
+						}),
+						false,
+					);
+				}
+			}
+		}
+
 		assert.equal(
 			allowed(published, {
 				group: "",

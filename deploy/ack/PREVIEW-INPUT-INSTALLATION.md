@@ -99,6 +99,8 @@ DaemonSet、CronJob 和 ReplicationController 的 `list`。已预装的 deployer
 依旧按 `PREVIEW-DEPLOY-MATERIALS.md` 中的非 Git 材料入口供应。实际发布方接着用受保护
 `Deploy preview` 的 `prepare-namespace` 读取真实工作负载 namespace UID，再按候选计划供应
 Session ECI、网络证据和业务材料。现场安装证据与候选部署回执关联到实际发布 Issue。
+p2 启用 Agent Workload ECI 时，另由原安装者沿[有限准入入口](PREVIEW-SESSION-ECI.md#p2-agent-workload-eci)
+供应该槽位的验证策略和绑定。所选 p2 writer 沿用现有具名读取规则。
 
 ## 空历史失败首装恢复
 
