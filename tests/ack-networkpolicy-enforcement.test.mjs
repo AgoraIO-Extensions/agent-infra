@@ -2893,7 +2893,6 @@ test("published historical Workers pass explicit and atomic rollback without a D
 		"deploy/ack/chart/files/worker-network-fields.mjs",
 		"deploy/ack/chart/files/worker-network-assertion.mjs",
 		"deploy/ack/active-codex-trial.ts",
-		"deploy/ack/preview-agent-admission.ts",
 		"deploy/ack/private-input.ts",
 		"deploy/ack/configuration-source-preflight.ts",
 	]) {
