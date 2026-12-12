@@ -259,6 +259,7 @@ spec:
           volumeMounts:
             {{- if dig "enabled" false (.Values.ordinaryProductionReadback | default dict) }}
             - {name: ordinary-production-readback, mountPath: /var/run/agent-infra/ordinary-readback, readOnly: true}
+            - {name: ordinary-readback-directory-token, mountPath: /run/ordinary-readback, readOnly: true}
             {{- end }}
             {{- if $maintenance.enabled }}
             {{- if $maintenance.sshHost }}
@@ -328,6 +329,10 @@ spec:
       volumes:
         {{- if dig "enabled" false (.Values.ordinaryProductionReadback | default dict) }}
         - {name: ordinary-production-readback, configMap: {name: agent-infra-ordinary-production-readback}}
+        - name: ordinary-readback-directory-token
+          secret:
+            secretName: {{ required "ordinaryProductionReadback.directoryTokenSecretName is required" .Values.ordinaryProductionReadback.directoryTokenSecretName | quote }}
+            items: [{key: directory-token, path: directory-token}]
         {{- end }}
         {{- if $historicalReceiptBundle }}
         - name: connection-historical-receipt-source

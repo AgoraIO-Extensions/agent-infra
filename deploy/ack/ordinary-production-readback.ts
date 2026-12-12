@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { request } from "node:https";
-import { isIP } from "node:net";
+import { isIP, type LookupFunction } from "node:net";
 import { isAbsolute } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { parseAllDocuments } from "yaml";
@@ -17,6 +17,7 @@ const namespace = "agent-infra";
 const proxyHost = "agent-infra-template-publication.agent-infra.svc";
 const path = "/internal/ops/ordinary-deployment-readback";
 const installationConfigMap = "agent-infra-ordinary-production-readback";
+const maximumResponseBytes = 16_384;
 const sha40 = /^[0-9a-f]{40}$/u;
 const uidPattern = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/u;
 const unavailable = () => new Error("DEPLOY_ORDINARY_READBACK_UNAVAILABLE");
@@ -78,6 +79,8 @@ function liveDeployment(
 	const digest = /@(sha256:[0-9a-f]{64})$/u.exec(container.image)?.[1];
 	const pods: Pod[] = kube("-n", namespace, "get", "pods", "-l", `app.kubernetes.io/name=agent-infra,app.kubernetes.io/component=${component}`).items;
 	if (!digest || !Array.isArray(pods) || pods.length !== replicas || new Set(pods.map(pod => pod.metadata?.uid)).size !== replicas) throw unavailable();
+	const replicaSets = kube("-n", namespace, "get", "replicasets", "-l", `app.kubernetes.io/name=agent-infra,app.kubernetes.io/component=${component}`).items;
+	if (!Array.isArray(replicaSets)) throw unavailable();
 	const ready = pods.map(pod => {
 		const { metadata, spec, status } = pod;
 		const controllers = metadata.ownerReferences?.filter(item => item.controller) ?? [];
@@ -91,7 +94,9 @@ function liveDeployment(
 			!process.containerID || !process.state?.running?.startedAt || !Number.isSafeInteger(process.restartCount) ||
 			podContainers.length !== 1 || podContainers[0].image !== container.image)
 			throw unavailable();
-		const rs = kube("-n", namespace, "get", "replicaset", controller.name);
+		const matches = replicaSets.filter(rs => rs.metadata?.name === controller.name);
+		if (matches.length !== 1) throw unavailable();
+		const [rs] = matches;
 		const parents: Owner[] = rs.metadata?.ownerReferences?.filter((item: Owner) => item.controller) ?? [];
 		if (rs.metadata?.namespace !== namespace || rs.metadata.uid !== controller.uid || rs.metadata.deletionTimestamp ||
 			parents.length !== 1 || parents[0].kind !== "Deployment" || parents[0].name !== live.metadata.name || parents[0].uid !== live.metadata.uid)
@@ -108,18 +113,21 @@ function liveDeployment(
 function apiTarget(cluster: ReturnType<typeof publicationCluster>, manifest: string, kubeconfig: string, revision: number) {
 	const api = liveDeployment(cluster, manifest, kubeconfig, "api");
 	const entries = api.documents.filter(doc => doc?.kind === "ConfigMap" && doc.metadata?.name === installationConfigMap);
-	const installed = cluster.get("ConfigMap", installationConfigMap);
-	if (entries.length !== 1 || installed.metadata.namespace !== namespace || installed.metadata.deletionTimestamp ||
-		!isDeepStrictEqual(entries[0].data, installed.data)) throw unavailable();
-	const config = JSON.parse(installed.data?.["installation.json"] ?? "");
+	if (entries.length !== 1 || (entries[0].metadata.namespace && entries[0].metadata.namespace !== namespace))
+		throw unavailable();
+	// The API independently reads the live volume and rejects a stale or changed installation.
+	const config = JSON.parse(entries[0].data?.["installation.json"] ?? "");
 	if (!sha40.test(config.sourceSha ?? "") || !isDeepStrictEqual(config, { namespace, namespaceUid: api.namespaceUid, release: namespace, revision, sourceSha: config.sourceSha })) throw unavailable();
 	return { config, apiPods: api.ready, deploymentUid: api.deploymentUid };
 }
 
-export function readOrdinaryProductionTls(podIP: string, ca: string, body: string, token: string, signal: AbortSignal, port = 8444) {
+class WrongReplica extends Error {}
+
+export function readOrdinaryProductionTls(ca: string, body: string, token: string, signal: AbortSignal, testTransport?: { port: number; lookup: LookupFunction }) {
 	return new Promise<string>((resolve, reject) => {
 		const outgoing = request({
-			hostname: podIP, port, servername: proxyHost, ca, method: "POST",
+			hostname: proxyHost, port: 4443, servername: proxyHost, ca, method: "POST",
+			...testTransport,
 			path, agent: false, signal, rejectUnauthorized: true,
 			headers: {
 				Host: `${proxyHost}:4443`, Authorization: `Bearer ${token}`,
@@ -128,14 +136,16 @@ export function readOrdinaryProductionTls(podIP: string, ca: string, body: strin
 		}, incoming => {
 			if (incoming.statusCode !== 200) {
 				incoming.destroy();
-				reject(unavailable());
+				reject(incoming.statusCode === 421 ? new WrongReplica() : unavailable());
 				return;
 			}
 			let response = "";
+			let bytes = 0;
 			incoming.setEncoding("utf8");
 			incoming.on("data", (chunk: string) => {
 				response += chunk;
-				if (response.length > 4_096) incoming.destroy(unavailable());
+				bytes += Buffer.byteLength(chunk);
+				if (bytes > maximumResponseBytes) incoming.destroy(unavailable());
 			});
 			incoming.once("error", reject);
 			incoming.once("end", () => resolve(response));
@@ -143,6 +153,54 @@ export function readOrdinaryProductionTls(podIP: string, ca: string, body: strin
 		outgoing.once("error", reject);
 		outgoing.end(body);
 	});
+}
+
+export async function readOrdinaryProductionReplicas(
+	binding: object,
+	expectedApiUids: readonly string[],
+	ca: string,
+	signal: AbortSignal,
+	tokenFor = getSessionRecoveryOidcToken,
+	send = readOrdinaryProductionTls,
+) {
+	const request = async (value: object) => {
+		const body = JSON.stringify(value);
+		const digest = sha256(body);
+		const token = await tokenFor(`agent-infra:ordinary-production-readback:v1:${digest}`, signal);
+		return async () => {
+			const response = JSON.parse(await send(ca, body, token, signal));
+			if (response.schemaVersion !== 1 || response.requestSha256 !== digest) throw unavailable();
+			return response;
+		};
+	};
+	const pending = new Set(expectedApiUids);
+	const responses: Promise<any>[] = [];
+	const submitted = async (challenge: { apiPodUid: string; nonce: string }) => {
+		const redeem = await request({ ...binding, challenge });
+		for (let attempt = 0; attempt < 8 * expectedApiUids.length; attempt++) {
+			try {
+				const response = await redeem();
+				if (response.apiPodUid !== challenge.apiPodUid) throw unavailable();
+				return response;
+			} catch (error) {
+				if (!(error instanceof WrongReplica)) throw error;
+			}
+		}
+		throw unavailable();
+	};
+	for (let attempt = 0; pending.size > 0 && attempt < 8 * expectedApiUids.length; attempt++) {
+		const discover = await request(binding);
+		const { challenge } = await discover();
+		if (!challenge || !uidPattern.test(challenge.nonce ?? "") || !expectedApiUids.includes(challenge.apiPodUid))
+			throw unavailable();
+		if (pending.delete(challenge.apiPodUid)) {
+			const proof = submitted(challenge);
+			void proof.catch(() => {});
+			responses.push(proof);
+		}
+	}
+	if (pending.size > 0) throw unavailable();
+	return Promise.all(responses);
 }
 
 async function projection(kind: "gate" | "verify", rendered: string, currentRevision: number, expected: unknown, env = process.env) {
@@ -164,7 +222,6 @@ async function projection(kind: "gate" | "verify", rendered: string, currentRevi
 	const target = apiTarget(cluster, installed.manifest, kubeconfig, currentRevision);
 	const values = installed.values as { deploymentRelease?: { source?: { sha?: string } } };
 	if (values.deploymentRelease?.source?.sha !== target.config.sourceSha) throw unavailable();
-	const api = target.apiPods[0];
 	const workers = kind === "verify" ? liveDeployment(cluster, installed.manifest, kubeconfig, "worker") : undefined;
 	let binding: object;
 	let capacitySha256: string | undefined;
@@ -186,35 +243,39 @@ async function projection(kind: "gate" | "verify", rendered: string, currentRevi
 		if (!sha40.test(candidate.source?.sha ?? "")) throw unavailable();
 		binding = { candidate: { sourceSha: candidate.source.sha, renderSha256: sha256(readFileSync(rendered)) } };
 	}
-	const body = JSON.stringify({
+	const requestBinding = {
 		schemaVersion: 1,
 		purpose: kind,
 		phase, dispatchSha: source, run, attempt,
-		target: { ...target.config, apiPodUid: api.uid },
+		target: target.config,
 		...binding,
-	});
-	const digest = sha256(body);
-	const signal = AbortSignal.timeout(15_000);
-	const token = await getSessionRecoveryOidcToken(`agent-infra:ordinary-production-readback:v1:${digest}`, signal);
-	const response = JSON.parse(await readOrdinaryProductionTls(api.podIP, ca, body, token, signal));
+	};
+	const signal = AbortSignal.timeout(45_000);
+	const responses = await readOrdinaryProductionReplicas(requestBinding, target.apiPods.map(({ uid }) => uid), ca, signal);
 	const confirmed = cluster.readRelease();
-	if (response.schemaVersion !== 1 || response.requestSha256 !== digest ||
-		confirmed.version !== currentRevision || confirmed.manifest !== installed.manifest ||
+	if (confirmed.version !== currentRevision || confirmed.manifest !== installed.manifest ||
 		!isDeepStrictEqual(target, apiTarget(cluster, installed.manifest, kubeconfig, currentRevision)))
 		throw unavailable();
 	if (workers) {
 		const confirmed = liveDeployment(cluster, installed.manifest, kubeconfig, "worker");
 		if (!isDeepStrictEqual(confirmed.ready, workers.ready) || confirmed.deploymentUid !== workers.deploymentUid ||
-			!isDeepStrictEqual(response.workers, workers.ready.map(({uid}) => ({uid, capacitySha256}))))
+			responses.some(response => !isDeepStrictEqual(response.workers, workers.ready.map(({uid}) => ({uid, capacitySha256})))))
 			throw unavailable();
 		return { revision: currentRevision, readyWorkers: workers.ready.length };
 	}
-	const gate = response.gate;
 	const fields = ["activeExecutions", "directoryMigrationTime", "platformMigrationTime"];
-	if (!gate || Object.keys(gate).sort().join(",") !== fields.join(",") ||
-		fields.some(key => gate[key] !== null && (!Number.isSafeInteger(gate[key]) || gate[key] < 0)))
+	const gates = responses.map(response => response.gate);
+	if (gates.some(gate => !gate || Object.keys(gate).sort().join(",") !== fields.join(",") ||
+		fields.some(key => gate[key] !== null && (!Number.isSafeInteger(gate[key]) || gate[key] < 0))))
 		throw unavailable();
-	return gate;
+	const first = gates[0];
+	if (gates.some(gate => gate.platformMigrationTime !== first.platformMigrationTime || gate.directoryMigrationTime !== first.directoryMigrationTime))
+		throw unavailable();
+	return {
+		platformMigrationTime: first.platformMigrationTime,
+		directoryMigrationTime: first.directoryMigrationTime,
+		activeExecutions: gates.some(gate => gate.activeExecutions === null) ? null : Math.max(...gates.map(gate => gate.activeExecutions)),
+	};
 }
 
 if (import.meta.main) {

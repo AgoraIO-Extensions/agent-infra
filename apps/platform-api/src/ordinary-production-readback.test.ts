@@ -21,11 +21,13 @@ it("uses signed protected deploy requests once for their actual installation and
 		activeExecutions: 3,
 	}));
 	const readDirectory = vi.fn(async () => 200 as number | null);
-	const { app } = createOrdinaryProductionReadbackApp(() => target, {
+	const makeApp = () => createOrdinaryProductionReadbackApp(() => target, {
 		readPlatform,
 		readDirectory,
 		keys: async () => publicKey,
 	});
+	const { app } = makeApp();
+	const { apiPodUid, ...installation } = target;
 	const request = {
 		schemaVersion: 1,
 		purpose: "gate",
@@ -33,7 +35,7 @@ it("uses signed protected deploy requests once for their actual installation and
 		dispatchSha: "b".repeat(40),
 		run: "9201",
 		attempt: "1",
-		target,
+		target: installation,
 		candidate: { sourceSha: "c".repeat(40), renderSha256: "d".repeat(64) },
 	};
 	const encode = async (input: unknown, overrides = {}) => {
@@ -78,10 +80,10 @@ it("uses signed protected deploy requests once for their actual installation and
 	};
 	for (const invalid of [
 		await encode({ ...request, purpose: "other" }),
-		await encode({ ...request, target: { ...target, revision: 122 } }),
+		await encode({ ...request, target: { ...installation, revision: 122 } }),
 		await encode({
 			...request,
-			target: { ...target, namespaceUid: randomUUID() },
+			target: { ...installation, namespaceUid: randomUUID() },
 		}),
 		await encode({ ...request, directoryQuery: "invalid" }),
 		await encode(request, { ref: "refs/pull/5536/merge" }),
@@ -93,12 +95,23 @@ it("uses signed protected deploy requests once for their actual installation and
 	}
 	expect(readPlatform).not.toHaveBeenCalled();
 	expect(readDirectory).not.toHaveBeenCalled();
-	const admitted = await encode(request);
+	const issueChallenge = async () => {
+		const received = await app.request(ordinaryProductionReadbackPath, await encode(request));
+		expect(received.status).toBe(200);
+		const { challenge } = await received.json() as { challenge: { apiPodUid: string; nonce: string } };
+		expect(challenge).toMatchObject({ apiPodUid, nonce: expect.any(String) });
+		return challenge;
+	};
+	const challenge = await issueChallenge();
+	expect(readPlatform).not.toHaveBeenCalled();
+	const admitted = await encode({ ...request, challenge });
+	expect((await makeApp().app.request(ordinaryProductionReadbackPath, admitted)).status).toBe(403);
 	const response = await app.request(ordinaryProductionReadbackPath, admitted);
 	expect(response.status).toBe(200);
 	expect(await response.json()).toEqual({
 		schemaVersion: 1,
 		requestSha256: createHash("sha256").update(admitted.body).digest("hex"),
+		apiPodUid,
 		gate: {
 			platformMigrationTime: 100,
 			directoryMigrationTime: 200,
@@ -111,7 +124,7 @@ it("uses signed protected deploy requests once for their actual installation and
 	readDirectory.mockResolvedValueOnce(null);
 	const incomplete = await app.request(
 		ordinaryProductionReadbackPath,
-		await encode(request),
+		await encode({ ...request, challenge: await issueChallenge() }),
 	);
 	expect(await incomplete.json()).toMatchObject({
 		gate: {

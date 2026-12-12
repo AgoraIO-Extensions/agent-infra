@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { Hono } from "hono";
 import { createRemoteJWKSet, type JWTVerifyGetKey, jwtVerify } from "jose";
@@ -25,10 +25,10 @@ const installedTarget = z.strictObject({
 	namespace: z.literal("agent-infra"),
 	release: z.literal("agent-infra"),
 	namespaceUid: z.uuid(),
-	apiPodUid: z.uuid(),
 	revision: z.number().int().positive(),
 	sourceSha: sha,
 });
+const respondingTarget = installedTarget.extend({ apiPodUid: z.uuid() });
 const requestBinding = {
 	schemaVersion: z.literal(1),
 	phase: z.enum(["plan", "apply"]),
@@ -36,6 +36,7 @@ const requestBinding = {
 	run: id,
 	attempt: id,
 	target: installedTarget,
+	challenge: z.strictObject({ apiPodUid: z.uuid(), nonce: z.uuid() }).optional(),
 };
 const requestSchema = z.discriminatedUnion("purpose", [
 	z.strictObject({
@@ -96,6 +97,7 @@ export function createOrdinaryProductionReadbackApp(
 ) {
 	const subject = `repo:AgoraIO-Extensions@${recoveryOwnerId}/agent-infra@${recoveryRepositoryId}:environment:production`;
 	const consumed = new Map<string, number>();
+	const challenges = new Map<string, { expires: number; binding: string }>();
 	const app = new Hono();
 	app.post(ordinaryProductionReadbackPath, async (context) => {
 		context.header("Cache-Control", "no-store");
@@ -105,7 +107,7 @@ export function createOrdinaryProductionReadbackApp(
 			code: "DEPLOY_ORDINARY_READBACK_UNAVAILABLE",
 		} as const;
 		let requestSha256: string;
-		let target: z.infer<typeof installedTarget>;
+		let target: z.infer<typeof respondingTarget>;
 		let query: z.infer<typeof requestSchema>;
 		try {
 			const bearer = request.headers.get("authorization");
@@ -119,8 +121,9 @@ export function createOrdinaryProductionReadbackApp(
 				return context.json(unavailable, 403);
 			const body = await readBody(request);
 			query = requestSchema.parse(JSON.parse(body));
-			target = installedTarget.parse(readInstallation());
-			if (!isDeepStrictEqual(query.target, target))
+			target = respondingTarget.parse(readInstallation());
+			const { apiPodUid, ...installation } = target;
+			if (!isDeepStrictEqual(query.target, installation))
 				return context.json(unavailable, 403);
 			requestSha256 = createHash("sha256").update(body).digest("hex");
 			const audience = `agent-infra:ordinary-production-readback:v1:${requestSha256}`;
@@ -168,7 +171,24 @@ export function createOrdinaryProductionReadbackApp(
 			}
 			if (consumed.has(payload.jti) || consumed.size >= 4_096)
 				return context.json(unavailable, 403);
+			if (query.challenge && query.challenge.apiPodUid !== apiPodUid)
+				return context.json(unavailable, 421);
 			consumed.set(payload.jti, payload.exp * 1_000);
+			for (const [nonce, challenge] of challenges) {
+				if (challenge.expires <= now) challenges.delete(nonce);
+			}
+			const { challenge, ...scope } = query;
+			const binding = JSON.stringify(scope);
+			if (!challenge) {
+				if (challenges.size >= 4_096) return context.json(unavailable, 503);
+				const nonce = randomUUID();
+				challenges.set(nonce, { expires: now + 45_000, binding });
+				return context.json({ schemaVersion: 1, requestSha256, challenge: { apiPodUid, nonce } });
+			}
+			const issued = challenges.get(challenge.nonce);
+			if (!issued || issued.binding !== binding || issued.expires <= now)
+				return context.json(unavailable, 403);
+			challenges.delete(challenge.nonce);
 		} catch {
 			return context.json(unavailable, 403);
 		}
@@ -209,11 +229,12 @@ export function createOrdinaryProductionReadbackApp(
 				};
 			}
 			signal.throwIfAborted();
-			if (!isDeepStrictEqual(target, installedTarget.parse(readInstallation())))
+			if (!isDeepStrictEqual(target, respondingTarget.parse(readInstallation())))
 				return context.json(unavailable, 503);
 			return context.json({
 				schemaVersion: 1,
 				requestSha256,
+				apiPodUid: target.apiPodUid,
 				...proof,
 			});
 		} catch {
@@ -224,6 +245,7 @@ export function createOrdinaryProductionReadbackApp(
 		app,
 		close: async () => {
 			consumed.clear();
+			challenges.clear();
 		},
 	};
 }

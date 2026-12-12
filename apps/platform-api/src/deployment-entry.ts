@@ -563,7 +563,10 @@ export function createDeploymentOperationsApp(
 					}),
 					{
 						readPlatform: readOrdinaryDeploymentState,
-						readDirectory: employeeSnapshots.readDeploymentMigrationTime,
+						readDirectory: async (signal) => employeeSnapshots.readDeploymentMigrationTime(
+							(await readFile("/run/ordinary-readback/directory-token", "utf8")).trim(),
+							signal,
+						).catch(() => null),
 						readWorkers: readOrdinaryWorkerCapacity,
 					},
 				)

@@ -239,6 +239,8 @@ node --test --test-name-pattern='exact API image reads the signed bytes' tests/p
 生产环境在原发布 TLS 通道启用 `ordinaryProductionReadback.enabled`，并以当前安装的 namespace UID 设置
 `ordinaryProductionReadback.namespaceUid`。发布后回读 `agent-infra-ordinary-production-readback` ConfigMap 的
 revision、App source 及安装归属。API 通过整个目录挂载读取该对象，配置发布无需因 revision 变化额外滚动 Worker 或 API。
+环境声明以 `ordinaryProductionReadback.directoryTokenSecretName` 引用具名 Secret，现有部署凭据管理负责提供
+`directory-token`。这一凭据仅挂载到 API 和 Directory 进程。目录快照凭据只用于原快照入口。
 
 私有环境声明在适用的普通调用链已配对后设置 `lane.json` 中的 `ordinaryProductionReadback: 1`。
 配对沿下列接口转交原命令的受保护输入。

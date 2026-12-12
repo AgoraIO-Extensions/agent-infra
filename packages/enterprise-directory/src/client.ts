@@ -69,13 +69,15 @@ export function createDirectoryClient(config: DirectoryClientConfig) {
 	let inflight: Promise<DirectorySnapshot> | undefined;
 	return {
 		async readDeploymentMigrationTime(
+			deploymentToken: string,
 			parent: AbortSignal,
 		): Promise<number | null> {
+			if (Buffer.byteLength(deploymentToken) < 32 || deploymentToken === config.token) return null;
 			try {
 				const response = await fetcher(
 					new URL(directoryDeploymentMigrationPath, endpoint),
 					{
-						headers: { Authorization: `Bearer ${config.token}` },
+						headers: { Authorization: `Bearer ${deploymentToken}` },
 						redirect: "error",
 						cache: "no-store",
 						signal: AbortSignal.any([parent, AbortSignal.timeout(timeoutMs)]),

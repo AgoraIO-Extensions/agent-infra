@@ -12,6 +12,7 @@ import { createDirectoryService } from "./service.js";
 
 const now = Date.UTC(2026, 8, 28);
 const readToken = "r".repeat(32);
+const deploymentToken = "d".repeat(32);
 
 function fixture(
 	sourceId = "wecom",
@@ -66,6 +67,7 @@ function fixture(
 		rootDepartmentId: 1,
 		now: () => clock,
 		readDeploymentMigrationTime,
+		deploymentMigrationToken: deploymentToken,
 	});
 	return {
 		service,
@@ -94,11 +96,14 @@ describe("directory service", () => {
 			.mockResolvedValue(1720206000000);
 		const { service } = fixture("wecom", read);
 		const path = "/internal/directory/deployment-migration";
-		const headers = { Authorization: `Bearer ${readToken}` };
+		const headers = { Authorization: `Bearer ${deploymentToken}` };
 		expect(
 			(await fixture().service.app.request(path, { headers })).status,
 		).toBe(404);
 		expect((await service.app.request(path)).status).toBe(401);
+		expect(
+			(await service.app.request(path, { headers: { Authorization: `Bearer ${readToken}` } })).status,
+		).toBe(401);
 		expect(
 			(await service.app.request(`${path}?query=other`, { headers })).status,
 		).toBe(400);
@@ -109,11 +114,11 @@ describe("directory service", () => {
 			fetch: async (target, init) => service.app.request(String(target), init),
 		});
 		await expect(
-			client.readDeploymentMigrationTime(AbortSignal.timeout(5_000)),
+			client.readDeploymentMigrationTime(deploymentToken, AbortSignal.timeout(5_000)),
 		).resolves.toBe(1720206000000);
 		read.mockResolvedValueOnce(0);
 		await expect(
-			client.readDeploymentMigrationTime(AbortSignal.timeout(5_000)),
+			client.readDeploymentMigrationTime(deploymentToken, AbortSignal.timeout(5_000)),
 		).resolves.toBe(0);
 		read.mockRejectedValueOnce(new Error("private DB diagnostics"));
 		const response = await service.app.request(path, { headers });

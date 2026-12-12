@@ -19,6 +19,7 @@ export interface DirectoryServiceInput {
 	rootDepartmentId: number;
 	now?: () => number;
 	readDeploymentMigrationTime?: () => Promise<number | null>;
+	deploymentMigrationToken?: string;
 }
 
 function tokenMatches(provided: string | undefined, expected: string) {
@@ -40,9 +41,12 @@ export function createDirectoryService(input: DirectoryServiceInput) {
 	app.get("/healthz", (context) => context.json({ status: "ready" }));
 	const readMigration = input.readDeploymentMigrationTime;
 	if (readMigration) {
+		const migrationToken = input.deploymentMigrationToken ?? "";
+		if (Buffer.byteLength(migrationToken) < 32 || migrationToken === input.readToken)
+			throw new Error("Directory deployment credential is invalid");
 		app.get(directoryDeploymentMigrationPath, async (context) => {
 			context.header("Cache-Control", "no-store");
-			if (!tokenMatches(context.req.header("Authorization"), input.readToken))
+			if (!tokenMatches(context.req.header("Authorization"), migrationToken))
 				return context.json({ error: "unauthorized" }, 401);
 			if (new URL(context.req.url).search)
 				return context.json({ error: "invalid_request" }, 400);

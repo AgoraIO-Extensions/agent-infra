@@ -40,6 +40,7 @@ test("ordinary production readback sends only its fixed request over the pinned 
 		readFile(certFile, "utf8"),
 	]);
 	const received: unknown[] = [];
+	let response = JSON.stringify({ schemaVersion: 1 });
 	const server = createServer({ key, cert }, async (req, res) => {
 		let body = "";
 		for await (const part of req) body += part;
@@ -49,7 +50,7 @@ test("ordinary production readback sends only its fixed request over the pinned 
 			headers: req.headers,
 			body,
 		});
-		res.end(JSON.stringify({ schemaVersion: 1 }));
+		res.end(response);
 	});
 	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
 	t.after(
@@ -59,18 +60,26 @@ test("ordinary production readback sends only its fixed request over the pinned 
 			),
 	);
 	const { port } = server.address() as AddressInfo;
+	let hostname = "";
 	const read = (ca: string) =>
 		readOrdinaryProductionTls(
-			"127.0.0.1",
 			ca,
 			"{}",
 			"synthetic-token",
 			AbortSignal.timeout(3_000),
-			port,
+			{
+				port,
+				lookup(host, options, callback) {
+					hostname = host;
+					if (options.all) callback(null, [{ address: "127.0.0.1", family: 4 }], 4);
+					else callback(null, "127.0.0.1", 4);
+				},
+			},
 		);
 	await assert.rejects(read(""));
 	assert.deepEqual(JSON.parse(await read(cert)), { schemaVersion: 1 });
 	assert.equal(received.length, 1);
+	assert.equal(hostname, domain);
 	assert.partialDeepStrictEqual(received[0], {
 		method: "POST",
 		path: "/internal/ops/ordinary-deployment-readback",
@@ -81,4 +90,13 @@ test("ordinary production readback sends only its fixed request over the pinned 
 		},
 		body: "{}",
 	});
+	const allWorkers = Array.from({ length: 64 }, (_, index) => ({
+		uid: `aabbccdd-dddd-4ddd-8ddd-${String(index).padStart(12, "0")}`,
+		capacitySha256: "a".repeat(64),
+	}));
+	response = JSON.stringify({ schemaVersion: 1, requestSha256: "b".repeat(64), workers: allWorkers });
+	assert(Buffer.byteLength(response) > 4_096);
+	assert.deepEqual(JSON.parse(await read(cert)).workers, allWorkers);
+	response = "€".repeat(16_384);
+	await assert.rejects(read(cert), /DEPLOY_ORDINARY_READBACK_UNAVAILABLE/u);
 });
