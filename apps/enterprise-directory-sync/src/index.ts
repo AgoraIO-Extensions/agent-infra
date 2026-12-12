@@ -75,6 +75,12 @@ export async function startDirectorySync() {
 		...source,
 		readToken,
 		rootDepartmentId,
+		...(process.env.AGENT_INFRA_ORDINARY_READBACK === "true" && {
+			readDeploymentMigrationTime: store.readDeploymentMigrationTime,
+			deploymentMigrationToken: (
+				await readFile("/run/ordinary-readback/directory-token", "utf8")
+			).trim(),
+		}),
 	});
 	const server = serve({
 		fetch: service.app.fetch,

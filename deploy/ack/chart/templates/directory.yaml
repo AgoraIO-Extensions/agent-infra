@@ -71,14 +71,26 @@ spec:
             - {name: DIRECTORY_SOURCE_MODULE, value: {{ .Values.directory.sourceModule | quote }}}
             - {name: DIRECTORY_DATABASE_URL, valueFrom: {secretKeyRef: {name: {{ .Values.secrets.directoryDatabase }}, key: url}}}
             - {name: DIRECTORY_READ_TOKEN_FILE, value: /run/secrets/read-token}
+            {{- if dig "enabled" false (.Values.ordinaryProductionReadback | default dict) }}
+            - {name: AGENT_INFRA_ORDINARY_READBACK, value: "true"}
+            {{- end }}
             - {name: WECOM_CORP_SECRET_FILE, value: /run/secrets/corp-secret}
             - {name: DIRECTORY_TLS_CERT_FILE, value: /run/secrets/tls.crt}
             - {name: DIRECTORY_TLS_KEY_FILE, value: /run/secrets/tls.key}
             - {name: DIRECTORY_SOURCE_SERVICE_KEY_FILE, value: /run/secrets/agora_service_key}
           volumeMounts:
+            {{- if dig "enabled" false (.Values.ordinaryProductionReadback | default dict) }}
+            - {name: ordinary-readback-directory-token, mountPath: /run/ordinary-readback, readOnly: true}
+            {{- end }}
             - {name: source, mountPath: /app/directory-source, readOnly: true}
             - {name: runtime, mountPath: /run/secrets, readOnly: true}
       volumes:
+        {{- if dig "enabled" false (.Values.ordinaryProductionReadback | default dict) }}
+        - name: ordinary-readback-directory-token
+          secret:
+            secretName: {{ required "ordinaryProductionReadback.directoryTokenSecretName is required" .Values.ordinaryProductionReadback.directoryTokenSecretName | quote }}
+            items: [{key: directory-token, path: directory-token}]
+        {{- end }}
         - {name: source, configMap: {name: {{ .Values.directory.sourceConfigMap }}}}
         - {name: runtime, secret: {secretName: {{ .Values.secrets.directoryRuntime }}}}
 
