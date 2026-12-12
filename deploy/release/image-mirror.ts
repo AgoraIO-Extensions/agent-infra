@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isPreviewSlot, previewSlot, type PreviewSlot } from "../ack/preview-slot.ts";
+import { mirrorMinutes } from "./image-mirror-budgets.ts";
 import { previewArtifactReader } from "./preview-artifact.ts";
 
 // Copies standard images byte-for-byte from GHCR to the internal registry (workflow Spec §10.4).
@@ -30,12 +31,12 @@ export type MirrorResult = { name: string; digest: string; status: "copied" | "p
 export type MirrorReceipt = { schemaVersion: 1 | 2; previewSlot?: PreviewSlot; status: "passed" | "failed" | "skipped"; reason?: string; sourceSha?: string; durationSeconds?: number; images: MirrorResult[] | [] };
 export type MirrorRegistry = {
 	/** Raw manifest bytes for a digest-pinned reference, or undefined when the registry does not have it. */
-	manifest(reference: string): Buffer | string | undefined;
+	manifest(reference: string, deadline: number): Buffer | string | undefined;
 	/**
 	 * Manifest media type and config platform of a source; production only runs linux/amd64 image manifests.
 	 * `blobs` lists the config and layer digests the manifest names.
 	 */
-	platform(source: string): { mediaType?: string; os?: string; architecture?: string; blobs?: string[] };
+	platform(source: string, deadline: number): { mediaType?: string; os?: string; architecture?: string; blobs?: string[] };
 	/** The deadline uses the same clock as the mirror. */
 	copy(source: string, tag: string, pinned: string, deadline: number): Promise<void> | void;
 	/**
@@ -68,7 +69,7 @@ export const mirrorBudgetMs = 75 * 60_000;
 /**
  * Cross-repository mounts take at most this much time in a run, on top of mirrorBudgetMs: the copies' deadline moves
  * by the time mounts spend, so a slow or failing registry leaves the copies their time. A run then takes at most
- * mirrorBudgetMs + mirrorMountBudgetMs (77 minutes), within the mirror job's 90-minute timeout.
+ * mirrorBudgetMs + mirrorMountBudgetMs (77 minutes), plus login and finalization outside this loop.
  */
 export const mirrorMountBudgetMs = 2 * 60_000;
 /** Mounting stops for the run after this many declined mounts in a row. */
@@ -298,8 +299,10 @@ export function parseSourcePrefixes(text: string | undefined) {
 	return prefixes.length ? prefixes : [sourcePrefix];
 }
 
+type ReportImage = (name: string, status: "processing" | MirrorResult["status"], durationSeconds: number) => void;
+
 /** Results never carry the internal prefix, a source mirror or registry output: the receipt and summary are public. */
-export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: MirrorRegistry, now = Date.now, sources = [sourcePrefix]): Promise<MirrorReceipt> {
+export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: MirrorRegistry, now = Date.now, sources = [sourcePrefix], report?: ReportImage): Promise<MirrorReceipt> {
 	if (plan.status === "skipped") return { schemaVersion: 1, status: "skipped", reason: plan.reason, sourceSha: plan.sourceSha, images: [] };
 	assert(plan.previewSlot === undefined || isPreviewSlot(plan.previewSlot), "MIRROR_PLAN_INVALID");
 	const destination = plan.previewSlot ? prefix + "/preview/" + plan.previewSlot : prefix;
@@ -347,7 +350,7 @@ export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: M
 		if (now() >= copyDeadline()) return result("failed", "MIRROR_TOTAL_TIMEOUT");
 		const target = targetReference(destination, image);
 		const repository = target.pinned.slice(0, target.pinned.lastIndexOf("@"));
-		const existing = registry.manifest(target.pinned);
+		const existing = registry.manifest(target.pinned, copyDeadline());
 		if (now() >= copyDeadline()) return result("failed", "MIRROR_TOTAL_TIMEOUT");
 		if (existing !== undefined) {
 			if (sha256(existing) !== image.digest) return result("failed", "MIRROR_DIGEST_MISMATCH");
@@ -362,7 +365,7 @@ export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: M
 			let sourceReadError: unknown;
 			for (let attempt = 0; attempt < mirrorSourceReadAttempts; attempt++) {
 				try {
-					platform = registry.platform(reference);
+					platform = registry.platform(reference, copyDeadline());
 					sourceReadError = undefined;
 					break;
 				} catch (error) {
@@ -395,7 +398,7 @@ export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: M
 					break;
 				}
 				if (now() >= copyDeadline()) return result("failed", "MIRROR_TOTAL_TIMEOUT");
-				const copied = registry.manifest(target.pinned);
+				const copied = registry.manifest(target.pinned, copyDeadline());
 				if (now() >= copyDeadline()) return result("failed", "MIRROR_TOTAL_TIMEOUT");
 				if (copied === undefined || sha256(copied) !== image.digest) return result("failed", "MIRROR_DIGEST_MISMATCH");
 				hold(copied, repository);
@@ -405,7 +408,12 @@ export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: M
 		return result("failed", reason);
 	}
 	const images: MirrorResult[] = [];
-	for (const image of plan.images) images.push(await mirrorImage(image));
+	for (const image of plan.images) {
+		if (now() < copyDeadline()) report?.(image.name, "processing", 0);
+		const result = await mirrorImage(image);
+		images.push(result);
+		report?.(result.name, result.status, result.durationSeconds);
+	}
 	return { schemaVersion: plan.previewSlot ? 2 : 1, ...(plan.previewSlot ? { previewSlot: plan.previewSlot } : {}), status: images.every((image) => image.status !== "failed") ? "passed" : "failed", sourceSha: plan.sourceSha, durationSeconds: (now() - started) / 1000, images };
 }
 
@@ -445,7 +453,7 @@ export function summaryMarkdown(receipt: MirrorReceipt) {
 }
 
 function command(file: string, args: string[], options: { input?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number } = {}) {
-	return execFileSync(file, args, { input: options.input, env: options.env, timeout: options.timeoutMs ?? mirrorCommandTimeoutMs, maxBuffer: mirrorMaxBuffer, stdio: ["pipe", "pipe", "pipe"] });
+	return execFileSync(file, args, { input: options.input, env: options.env, timeout: options.timeoutMs ?? mirrorCommandTimeoutMs, maxBuffer: mirrorMaxBuffer, killSignal: "SIGKILL", stdio: ["pipe", "pipe", "pipe"] });
 }
 
 // rchar counts bytes read by crane, including socket reads. It does not count writes to its log streams.
@@ -651,6 +659,13 @@ export async function planForMirrorPublication(id: string, attempt: string, api:
 }
 
 async function planCommand(output: string) {
+	const deadline = performance.now() + mirrorMinutes.planWork * 60_000;
+	const remainingTime = () => {
+		const remaining = deadline - performance.now();
+		assert(remaining > 0, "MIRROR_PLAN_TIMEOUT");
+		return remaining;
+	};
+	const timeout = (limit: number) => Math.max(1, Math.floor(Math.min(limit, remainingTime())));
 	const id = process.env.PUBLISH_RUN_ID ?? "";
 	const attempt = process.env.PUBLISH_ATTEMPT ?? "";
 	const references = process.env.MIRROR_REFERENCES ?? "";
@@ -659,7 +674,7 @@ async function planCommand(output: string) {
 		assert(!id && !attempt, "MIRROR_ARGUMENTS_INVALID");
 		plan = parseMirrorReferences(references);
 	} else {
-		const gh = (args: string[]) => command("gh", args).toString("utf8");
+		const gh = (args: string[], limit = 30_000) => command("gh", args, { timeoutMs: timeout(limit) }).toString("utf8");
 		const api: GitHubApi = (path, paginate) => {
 			if (path.startsWith("compare/")) return JSON.parse(gh([
 				"api", `repos/${repository}/${path}?per_page=1`, "--jq", "{status}",
@@ -668,19 +683,23 @@ async function planCommand(output: string) {
 		};
 		const directory = await mkdtemp(join(tmpdir(), "image-mirror-"));
 		try {
-			const verified = previewArtifactReader(process.env, process.env.GH_TOKEN, directory);
+			const verified = previewArtifactReader(process.env, process.env.GH_TOKEN, directory, timeout);
 			plan = await planForMirrorPublication(id, attempt, api, async (name, file) => {
 				if (file.startsWith("preview-")) {
 					const receipt = verified.read(Number(id), name, file);
 					assert(receipt, "MIRROR_PREVIEW_ARTIFACT_MISSING");
 					return receipt;
 				}
-				gh(["run", "download", id, "--repo", repository, "--name", name, "--dir", join(directory, name)]);
+				gh(["run", "download", id, "--repo", repository, "--name", name, "--dir", join(directory, name)], mirrorCommandTimeoutMs);
 				const path = join(directory, name, file);
 				const stat = await lstat(path);
 				assert(stat.isFile() && !stat.isSymbolicLink() && stat.size < 1_000_000, "MIRROR_RELEASE_ARTIFACT_INVALID");
 				return readFile(path, "utf8");
 			});
+			remainingTime();
+		} catch (error) {
+			remainingTime();
+			throw error;
 		} finally {
 			await rm(directory, { recursive: true, force: true });
 		}
@@ -737,7 +756,10 @@ function requireRegistryBinding(plan: MirrorPlan, prefix: string, env: NodeJS.Pr
 
 async function copyCommand(plan: MirrorPlan, output: string) {
 	assert(plan.schemaVersion === 1 && (plan.status === "planned" || plan.status === "skipped"), "MIRROR_PLAN_INVALID");
-	if (plan.status === "planned") for (const image of plan.images) parseMirrorReferences(image.source);
+	if (plan.status === "planned") for (const image of plan.images) {
+		assert(typeof image.name === "string" && namePattern.test(image.name) && digestPattern.test(image.digest) &&
+			image.source === `${sourcePrefix}/${image.name}@${image.digest}`, "MIRROR_PLAN_INVALID");
+	}
 	const prefix = process.env.MIRROR_REPOSITORY_PREFIX ?? "";
 	requireRegistryBinding(plan, prefix, process.env);
 	const sources = parseSourcePrefixes(process.env.MIRROR_SOURCE_PREFIXES);
@@ -753,18 +775,24 @@ async function copyCommand(plan: MirrorPlan, output: string) {
 				command(crane, ["auth", "login", "ghcr.io", "--username", "github-actions", "--password-stdin"], { input: process.env.GHCR_TOKEN ?? "", env, timeoutMs: mirrorAuthTimeoutMs });
 			command(crane, ["auth", "login", prefix.split("/")[0] as string, "--username", process.env.MIRROR_REGISTRY_USERNAME ?? "", "--password-stdin"], { input: process.env.MIRROR_REGISTRY_PASSWORD ?? "", env, timeoutMs: mirrorAuthTimeoutMs });
 		}
+		const now = () => performance.now();
+		const boundedRead = (args: string[], deadline: number, limit: number) => {
+			const remaining = deadline - now();
+			assert(remaining > 0, "MIRROR_TOTAL_TIMEOUT");
+			return command(crane, args, { env, timeoutMs: Math.max(1, Math.floor(Math.min(limit, remaining))) });
+		};
 		receipt = await mirrorImages(plan, prefix, {
-			manifest(reference) {
+			manifest(reference, deadline) {
 				try {
-					return command(crane, ["manifest", reference], { env });
+					return boundedRead(["manifest", reference], deadline, mirrorCommandTimeoutMs);
 				} catch {
 					return undefined;
 				}
 			},
-			platform(source) {
-				const manifest = JSON.parse(command(crane, ["manifest", source], { env, timeoutMs: mirrorSourceReadTimeoutMs }).toString("utf8"));
+			platform(source, deadline) {
+				const manifest = JSON.parse(boundedRead(["manifest", source], deadline, mirrorSourceReadTimeoutMs).toString("utf8"));
 				if (!imageManifestTypes.has(manifest.mediaType)) return { mediaType: manifest.mediaType };
-				const config = JSON.parse(command(crane, ["config", source], { env, timeoutMs: mirrorSourceReadTimeoutMs }).toString("utf8"));
+				const config = JSON.parse(boundedRead(["config", source], deadline, mirrorSourceReadTimeoutMs).toString("utf8"));
 				return { mediaType: manifest.mediaType, os: config.os, architecture: config.architecture, blobs: manifestBlobs(JSON.stringify(manifest)) };
 			},
 			copy(source, tag, _pinned, deadline) {
@@ -773,9 +801,9 @@ async function copyCommand(plan: MirrorPlan, output: string) {
 			mount(repository, digest, from, deadline) {
 				return mountBlob(repository, digest, from, {
 					username: process.env.MIRROR_REGISTRY_USERNAME ?? "", password: process.env.MIRROR_REGISTRY_PASSWORD ?? "",
-				}, deadline, () => performance.now());
+				}, deadline, now);
 			},
-		}, () => performance.now(), sources);
+		}, now, sources, (name, status, durationSeconds) => console.info(JSON.stringify({ name, status, durationSeconds })));
 	} finally {
 		await rm(config, { recursive: true, force: true });
 	}

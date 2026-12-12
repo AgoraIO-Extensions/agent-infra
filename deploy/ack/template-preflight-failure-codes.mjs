@@ -56,25 +56,18 @@ export const productionTemplatePreflightFailureCodes = new Set([
 	"PORT_FORWARD_FAILED",
 	"PORT_FORWARD_TIMEOUT",
 	"PREFLIGHT_ACS_JOB_INVALID",
-	"PREFLIGHT_ATTEMPT_ACCEPTANCE_INVALID",
-	"PREFLIGHT_ATTEMPT_ACCEPTANCE_UNCONFIRMED",
+	"PREFLIGHT_ATTEMPT_ADOPTION_RUN_MISMATCH",
 	"PREFLIGHT_ATTEMPT_ARCHIVE_SOURCE_MISMATCH",
 	"PREFLIGHT_ATTEMPT_ARCHIVE_UNCONFIRMED",
 	"PREFLIGHT_ATTEMPT_BINDING_INVALID",
-	"PREFLIGHT_ATTEMPT_EVIDENCE_INVALID",
 	"PREFLIGHT_ATTEMPT_EVIDENCE_MOVED",
-	"PREFLIGHT_ATTEMPT_EVIDENCE_TOO_LARGE",
+	"PREFLIGHT_ATTEMPT_LIMIT_REACHED",
 	"PREFLIGHT_ATTEMPT_ORIGIN_INVALID",
 	"PREFLIGHT_ATTEMPT_ORIGIN_MOVED",
 	"PREFLIGHT_ATTEMPT_ORIGIN_REUSED",
-	"PREFLIGHT_ATTEMPT_PRE_SUBMIT_EVIDENCE_INVALID",
-	"PREFLIGHT_ATTEMPT_PROBE_UNCONFIRMED",
-	"PREFLIGHT_ATTEMPT_RENEWAL_UNCONFIRMED",
-	"PREFLIGHT_ATTEMPT_SEND_UNCONFIRMED",
 	"PREFLIGHT_ATTEMPT_STORE_FULL",
 	"PREFLIGHT_ATTEMPT_STORE_INVALID",
 	"PREFLIGHT_ATTEMPT_STORE_MOVED",
-	"PREFLIGHT_ATTEMPT_SUBMISSION_INVALID",
 	"PREFLIGHT_ATTEMPT_TERMINAL_INVALID",
 	"PREFLIGHT_ATTEMPT_WRITE_UNCONFIRMED",
 	"PREFLIGHT_CACHE_INVALID",
@@ -82,6 +75,7 @@ export const productionTemplatePreflightFailureCodes = new Set([
 	"PREFLIGHT_CLEANUP_IDENTITY_DRIFT",
 	"PREFLIGHT_CLEANUP_OWNER_DRIFT",
 	"PREFLIGHT_COMPUTE_DRIFT",
+	"PREFLIGHT_CUTOVER_BOUNDARY_UNRECORDED",
 	"PREFLIGHT_DEPLOYED_BINDINGS_UNAVAILABLE",
 	"PREFLIGHT_EGRESS_INVALID",
 	"PREFLIGHT_JOB_BINDING_INVALID",
@@ -92,7 +86,6 @@ export const productionTemplatePreflightFailureCodes = new Set([
 	"PREFLIGHT_LEGACY_RETIREMENT_REQUIRES_NEW_PLAN",
 	"PREFLIGHT_MEASUREMENT_TUPLE_INVALID",
 	"PREFLIGHT_NETWORK_DRIFT",
-	"PREFLIGHT_ORIGINAL_MEASUREMENT_UNCONFIRMED",
 	"PREFLIGHT_OUTPUT_NOT_PRIVATE",
 	"PREFLIGHT_OWNER_INVALID",
 	"PREFLIGHT_POD_IDENTITY_DRIFT",
@@ -108,7 +101,6 @@ export const productionTemplatePreflightFailureCodes = new Set([
 	"PREFLIGHT_RESOURCE_CREATE_INVALID",
 	"PREFLIGHT_RESOURCE_POLICY_DRIFT",
 	"PREFLIGHT_RETAINED_ECI_JOB_INVALID",
-	"PREFLIGHT_RUNTIME_FOREIGN_GRANT_NOT_DENIED",
 	"PREFLIGHT_RUNTIME_PROTOCOL_UNSUPPORTED",
 	"PREFLIGHT_RUNTIME_SUBMIT_UNCONFIRMED",
 	"PREFLIGHT_TARGET_INVALID",
@@ -177,25 +169,49 @@ export const qualificationLifecycleFailureCodes = new Set([
 const qualificationCode = (code) => productionTemplatePreflightFailureCodes.has(code) ||
 	qualificationNativeCodes.has(code) || qualificationLifecycleFailureCodes.has(code);
 
-export function qualificationFailure(stage, error) {
-	const code = error instanceof Error &&
+function diagnosticCode(error) {
+	return error instanceof Error &&
 		(productionTemplatePreflightFailureCodes.has(error.message) || qualificationLifecycleFailureCodes.has(error.message))
 		? error.message
 		: nativeFailureCategory(error) ??
 			(error?.code === "ABORT_ERR" || error?.signal ? "ABORTED" : "UNKNOWN");
-	return formatQualificationFailure(stage, code);
+}
+
+export function qualificationFailure(stage, error) {
+	return formatQualificationFailure(stage, diagnosticCode(error));
 }
 
 export function formatQualificationFailure(stage, code) {
 	return "ACK_4405_QUALIFICATION_FAILED stage=" + stage + " code=" + code;
 }
 
-// Decode only the complete record from the checked-out child. Never surface stdout
-// or any stderr when the child exits outside its diagnostic contract.
-export function readQualificationFailure(status, stderr) {
-	if (status !== 1 || typeof stderr !== "string" || stderr.length > 192 || !stderr.endsWith("\n")) return;
-	const line = stderr.slice(0, -1);
-	const fields = /^ACK_4405_QUALIFICATION_FAILED stage=([a-z-]+) code=([A-Z0-9_]+)$/u.exec(line);
-	if (fields?.[0] === line && qualificationStages.has(fields[1]) && qualificationCode(fields[2]))
+export const preflightDiagnosticMaxLength = 192;
+const previewStages = new Set([...qualificationStages, "port-forward", "unknown"]);
+
+// Decode only a complete record from a checked-out child.
+function readDiagnostic(status, output, pattern, stages, allowedCode) {
+	if (status !== 1 || typeof output !== "string" || output.length > preflightDiagnosticMaxLength || !output.endsWith("\n")) return;
+	const line = output.slice(0, -1);
+	const fields = pattern.exec(line);
+	if (fields?.[0] === line && stages.has(fields[1]) && allowedCode(fields[2]))
 		return { stage: fields[1], code: fields[2] };
+}
+
+export function readQualificationFailure(status, stderr) {
+	return readDiagnostic(status, stderr, /^ACK_4405_QUALIFICATION_FAILED stage=([a-z-]+) code=([A-Z0-9_]+)$/u,
+		qualificationStages, qualificationCode);
+}
+
+export function formatPreviewPreflightFailure(stage, code) {
+	return "TEMPLATE_PREFLIGHT_FAILED stage=" + stage + " code=" + code;
+}
+
+export function previewPreflightFailure(stage, error) {
+	const code = diagnosticCode(error);
+	return formatPreviewPreflightFailure(stage, qualificationLifecycleFailureCodes.has(code) ? "UNKNOWN" : code);
+}
+
+export function readPreviewPreflightFailure(status, output) {
+	return readDiagnostic(status, output, /^TEMPLATE_PREFLIGHT_FAILED stage=([a-z-]+) code=([A-Z0-9_]+)$/u,
+		previewStages, code => productionTemplatePreflightFailureCodes.has(code) || qualificationNativeCodes.has(code));
 }

@@ -1112,8 +1112,6 @@ globalThis.fetch = async (url, options) => {
   }
   if (route.endsWith('/turns')) {
     const r = request.businessRequest;
-    // The production sender's foreign-key probe is denied.
-    if (r.executionId.startsWith('preflight-foreign-')) return Response.json({ schemaVersion: 1, code: 'RUNTIME_GRANT_INVALID' }, { status: 403 });
     const scope = pod.spec.containers[0].env.find(entry => entry.name === 'AGENT_INFRA_RUNTIME_SESSION_SCOPE');
     if (scope.value !== r.agentId + ':' + r.conversationId) return Response.json({ code: 'SESSION_SCOPE_MISMATCH' }, { status: 503 });
     const claims = JSON.parse(Buffer.from(r.grant.token.split('.')[1], 'base64url'));
@@ -1782,38 +1780,27 @@ const job = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 const { pod } = JSON.parse(fs.readFileSync(process.env.ACK_SDK_RUNNER_FIXTURE, 'utf8'));
 const stages = [];
 const ledger = [];
-let submission;
 const store = {
-  async registerReceiverProbe() { ledger.push('receiver-probe'); },
-  async recordReceiverDenial() { ledger.push('receiver-denial'); },
-  async registerSubmission(_tuple, _reservationRef, actual) {
-    submission = { ref: 'submission-1', actual };
-    ledger.push('submission');
-    return { status: 'send', submission };
+  async recordTerminal(_tuple, attemptId, terminal) {
+    ledger.push([attemptId, 'terminal', terminal.outcome, ...(terminal.evidenceSha256 ? ['evidence'] : [])].join(':'));
   },
-  async recordAcceptance(_tuple, _ref, accepted) {
-    submission.accepted = accepted;
-    ledger.push('acceptance');
-  },
-  async read() { return { status: 'existing', attempt: { reservationRef: 'reservation-1', submission } }; },
-  async recordFailureEvidence(_tuple, _ref, _evidence, status) { ledger.push('failure:' + status); },
 };
-const measurement = { store, tuple: {}, reservationRef: 'reservation-1', validationId: job.protectedValidationId };
+const measurement = { store, tuple: {}, attemptId: 'attempt-1', validationId: job.protectedValidationId };
 let code;
 try {
   await runProtectedTemplateRuntime({
     generatedJob: process.argv[2], privateKey: generateKeyPairSync('ed25519').privateKey, measurement,
-    podUid: pod.metadata.uid, podName: job.containerName, authorizationSha256: 'a'.repeat(64),
+    podUid: pod.metadata.uid,
     job: { agentId: job.agentId, grantIssuer: job.grantIssuer, grantKeyId: job.grantKeyId, modelOptionId: job.modelOptionId,
       reasoningLevel: job.reasoningLevel, runtimeBaseUrl: job.runtimeBaseUrl, workerId: job.workerId },
     serviceToken: 'synthetic-service-token', relayCredential: 'fixture-relay-credential',
     setStage: stage => stages.push(stage),
-    startForward: async () => {}, preserveOriginalReceiver() {}, checkReceiver() {}, checkSend() {},
+    startForward: async () => {}, checkSend() { ledger.push('send'); },
   });
 } catch (error) {
   code = error.message;
 }
-// The failure path stores the recorded terminal against the original submission.
+// The failure path ends this run's attempt as failed, with the Runtime terminal digest when it was recorded.
 await persistProtectedTemplateFailure(measurement, { outputDirectory: job.outputDirectory, sourceCommit: job.sourceCommit, imageDigest: job.imageDigest })
   .catch(() => ledger.push('unrecorded'));
 console.log(JSON.stringify({ code, stages, ledger }));
@@ -1825,14 +1812,14 @@ console.log(JSON.stringify({ code, stages, ledger }));
 				"protected-production-late-unknown",
 				"TEMPLATE_REAL_MODEL_DEPENDENCY_UNAVAILABLE",
 				"accepted-failed",
-				["acceptance", "failure:failed"],
+				["attempt-1:terminal:failed:evidence"],
 			],
-			// No submit response arrives before the terminal deadline; the runner ends the submit and the original attempt stays unknown.
+			// No submit response arrives before the terminal deadline; the runner ends the submit and the attempt is a failure without evidence.
 			[
 				"protected-production-submit-unconfirmed",
 				"TEMPLATE_REAL_MODEL_TERMINAL_UNCONFIRMED",
 				"runtime-submit",
-				["unrecorded"],
+				["attempt-1:terminal:failed"],
 			],
 		]) {
 			const output = join(directory, outcome + "-output");
@@ -1868,12 +1855,7 @@ console.log(JSON.stringify({ code, stages, ledger }));
 			const reported = JSON.parse(result.stdout.trim().split("\n").at(-1));
 			assert.equal(reported.code, code, result.stdout + result.stderr);
 			assert.ok(reported.stages.includes(stage), reported.stages.join(","));
-			assert.deepEqual(reported.ledger, [
-				"receiver-probe",
-				"receiver-denial",
-				"submission",
-				...ledger,
-			]);
+			assert.deepEqual(reported.ledger, ["send", ...ledger]);
 			assert.doesNotMatch(
 				result.stdout + result.stderr,
 				/PRIVATE-JOURNAL-SENTINEL|synthetic-relay-key|synthetic-service-token|fixture-relay-credential/,
@@ -2438,6 +2420,12 @@ for (const scenario of [
 	"readback-failed",
 	"identity-drift",
 	"ready-continues",
+	"ready-forward-after-submit",
+	"ready-terminal-unknown",
+	"ready-missing-result",
+	"ready-invalid-diagnostic",
+	"ready-runner-signal",
+	"ready-wrong-runner-uid",
 	"ready-forward-occupied",
 	"ready-forward-interrupted",
 	"ready-hash-mismatch",
@@ -2521,13 +2509,23 @@ if(args.includes('port-forward')){
   require('node:net').createServer().listen(port,'127.0.0.1',()=>process.kill(process.pid,'SIGINT'));
   return;
  }
- if(scenario!=='ready-continues'){console.error(secret);process.exit(1);}
+ if(!['ready-continues','ready-forward-after-submit','ready-terminal-unknown','ready-missing-result'].includes(scenario)){console.error(secret);process.exit(1);}
  const retry=fs.existsSync(state+'.forwarded');
  fs.writeFileSync(state+'.forwarded','yes');
  let requests=0;
  require('node:http').createServer((req,res)=>{
   fs.appendFileSync(log,JSON.stringify([req.method,req.url])+'\\n');
-  if(!retry && ++requests===2)process.exit(1);
+  if(scenario==='ready-continues' && !retry && ++requests===2)process.exit(1);
+  if(req.method==='POST' && scenario==='ready-forward-after-submit')process.exit(1);
+  if(req.method==='POST' && scenario==='ready-terminal-unknown'){
+   let body='';req.on('data',chunk=>{body+=chunk;});
+   req.on('end',()=>{
+    const {businessRequest}=JSON.parse(body);
+    res.writeHead(200,{'content-type':'application/json'});
+    res.end(JSON.stringify({schemaVersion:4,hostSessionRef:'fixture-host-ref',operationId:businessRequest.executionId,result:{outcome:'accepted',status:'unknown'}}));
+   });
+   return;
+  }
   res.writeHead(req.method==='POST'?503:200,{'content-type':'application/json'});
   res.end('{}');
  }).listen(port,'127.0.0.1',()=>console.log('Forwarding from 127.0.0.1:'+port+' -> 3003'));
@@ -2540,7 +2538,16 @@ if(args.includes('port-forward')){
 		const interrupted = scenario === "ready-forward-interrupted";
 		let foreignRequests = 0;
 		let port;
-		if (occupied || interrupted || scenario === "ready-continues") {
+		if (
+			occupied ||
+			interrupted ||
+			[
+				"ready-continues",
+				"ready-forward-after-submit",
+				"ready-terminal-unknown",
+				"ready-missing-result",
+			].includes(scenario)
+		) {
 			const listener = occupied
 				? createHttpServer((_req, res) => {
 						foreignRequests++;
@@ -2558,17 +2565,69 @@ if(args.includes('port-forward')){
 				await once(listener, "close");
 			}
 		}
-		const result = await promisify(execFile)(process.execPath, [script, file], {
-			encoding: "utf8",
-			timeout: 15_000,
-			env: {
-				...process.env,
-				PATH: `${bin}:${process.env.PATH}`,
-				...(port === undefined
-					? {}
-					: { AGENT_INFRA_PREFLIGHT_PORT: String(port) }),
+		const previewFailures = {
+			"ready-continues": [
+				"runtime-submit",
+				"TEMPLATE_REAL_MODEL_PREFLIGHT_REJECTED",
+			],
+			"ready-forward-after-submit": ["runtime-submit", "CONNECTION_ERROR"],
+			"ready-terminal-unknown": [
+				"terminal-evidence",
+				"TEMPLATE_REAL_MODEL_PREFLIGHT_REJECTED",
+			],
+			"ready-missing-result": ["terminal-evidence", "NOT_FOUND"],
+			"ready-invalid-diagnostic": ["unknown", "CHILD_EXIT"],
+			"ready-runner-signal": ["unknown", "ABORTED"],
+			"ready-wrong-runner-uid": ["pod-startup", "PREFLIGHT_POD_IDENTITY_DRIFT"],
+			"ready-forward-interrupted": ["port-forward", "PORT_FORWARD_FAILED"],
+		};
+		const diagnostic = previewFailures[scenario];
+		const controlledRunner = [
+			"ready-missing-result",
+			"ready-invalid-diagnostic",
+			"ready-runner-signal",
+			"ready-wrong-runner-uid",
+		].includes(scenario);
+		const preload = join(directory, "runner-fixture.mjs");
+		if (controlledRunner)
+			await writeFile(
+				preload,
+				`
+import { writeSync } from "node:fs";
+if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
+ const scenario = ${JSON.stringify(scenario)};
+ if (!process.argv.includes("--preview-diagnostics")) process.exit(90);
+ if (scenario === "ready-invalid-diagnostic" || scenario === "ready-runner-signal") {
+  const line = "TEMPLATE_PREFLIGHT_FAILED stage=runtime-submit code=CONNECTION_ERROR\\n";
+  writeSync(1, ${JSON.stringify(secret)});
+  writeSync(2, ${JSON.stringify(directory)});
+  writeSync(4, line + (scenario === "ready-invalid-diagnostic" ? ${JSON.stringify(secret)}.repeat(100) : ""));
+  if (scenario === "ready-runner-signal") process.kill(process.pid, "SIGTERM");
+  else process.exit(1);
+ } else {
+  process.on("message", () => process.exit(0));
+  process.send({ podUid: scenario === "ready-wrong-runner-uid" ? "different-uid" : "fixture-pod-uid" });
+ }
+ await new Promise(() => {});
+}
+`,
+			);
+		const result = await promisify(execFile)(
+			process.execPath,
+			[script, file, ...(diagnostic ? ["--preview-diagnostics"] : [])],
+			{
+				encoding: "utf8",
+				timeout: 20_000,
+				env: {
+					...process.env,
+					PATH: `${bin}:${process.env.PATH}`,
+					...(port === undefined
+						? {}
+						: { AGENT_INFRA_PREFLIGHT_PORT: String(port) }),
+					...(controlledRunner ? { NODE_OPTIONS: `--import=${preload}` } : {}),
+				},
 			},
-		}).catch((error) => error);
+		).catch((error) => error);
 		assert.equal(result.code, 1);
 		assert.equal(`${result.stdout}${result.stderr}`.includes(secret), false);
 		if (occupied) {
@@ -2583,8 +2642,19 @@ if(args.includes('port-forward')){
 			assert.equal(health.status, 200);
 			await health.body.cancel();
 		}
+		if (diagnostic) {
+			assert.equal(result.stdout, "");
+			assert.equal(
+				result.stderr,
+				`TEMPLATE_PREFLIGHT_FAILED stage=${diagnostic[0]} code=${diagnostic[1]}\n`,
+			);
+			await assert.rejects(
+				stat(join(output, "template-model-validation.receipt.json")),
+				{ code: "ENOENT" },
+			);
+		}
 		if (occupied || interrupted) {
-			assert.match(result.stderr, /^PORT_FORWARD_FAILED\n$/u);
+			if (!diagnostic) assert.equal(result.stderr, "PORT_FORWARD_FAILED\n");
 			await assert.rejects(stat(join(output, "submit-intent.json")), {
 				code: "ENOENT",
 			});
@@ -2658,6 +2728,24 @@ if(args.includes('port-forward')){
 					1,
 				);
 				await stat(join(output, "submit-intent.json"));
+			} else if (
+				["ready-forward-after-submit", "ready-terminal-unknown"].includes(
+					scenario,
+				)
+			) {
+				assert.deepEqual(
+					ordered.filter((operation) => operation !== "GET"),
+					["hash", "hash", "forward", "POST"],
+				);
+				await stat(join(output, "submit-intent.json"));
+			} else if (controlledRunner) {
+				assert.deepEqual(
+					ordered.filter((operation) => operation !== "GET"),
+					scenario === "ready-missing-result" ? ["hash", "forward"] : ["hash"],
+				);
+				await assert.rejects(stat(join(output, "submit-intent.json")), {
+					code: "ENOENT",
+				});
 			} else if (scenario === "ready-hash-mismatch") {
 				assert.deepEqual(ordered, ["hash", "hash"]);
 			} else {

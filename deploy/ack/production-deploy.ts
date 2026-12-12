@@ -10,15 +10,14 @@ import { setTimeout as delay } from "node:timers/promises";
 import { oidcKubeconfig } from "./github-oidc-credential.ts";
 import { appExecutorSupport, dispatchSha, runAppExecutor } from "./app-executor.ts";
 import { exportSnapshot, pack, parseStatus, preflightCapacityInputSha256, profileKey, readMountedInputs, restore, snapshotAdoptionKeys, unpack, type ResultSnapshot } from "./preflight-results.ts";
-import { createPreflightAttemptStore, measurementTupleKey, preflightResultByteLimit, type MeasurementTuple, type OriginalReservationSnapshot, type PreflightAttempt } from "./preflight-attempts.ts";
-import { observeClosedOriginalSender, observeOriginalCleanup, observeOriginalMeasurement, reconcileProductionPreflightBatch } from "./production-template-readback.ts";
+import { createPreflightAttemptStore, measurementAttemptLimit, measurementTupleKey, preflightResultByteLimit, type MeasurementTuple } from "./preflight-attempts.ts";
 import { applyLegacyRetirement, readLegacyRetirementPlan, type LegacyRetirementPlan } from "./production-preflight-retirement.ts";
 import { agentVolumeCliSource, agentVolumeDigest, agentVolumeMaterialKey, agentVolumeWorkflowPath, applyApprovedAgentVolumes,
 	approvedAgentVolumeBatch, inspectApprovedAgentVolumes, readAgentVolumeInstallation, readAgentVolumeMaterial,
 	requireAgentVolumeExecutor, requireAgentVolumeOutcome, requireAgentVolumePlan, type AgentVolumeCli } from "./production-agent-volume-reclamation.ts";
 import { openDatabasePortForward } from "./database-port-forward.ts";
 import { deploymentRepositoryHistory } from "./deployment-repository-history.ts";
-import { productionPreflightProtocolVersion, type PreflightToolSource } from "./production-template-measurement.ts";
+import { productionPreflightProtocolVersion, reclaimStalePreflightPods, type PreflightToolSource } from "./production-template-measurement.ts";
 import { type BaselineReceipt, baselineFiles, readBaselineFile, restoreSecretBaseline, syncSecretBaseline } from "./secret-baseline.ts";
 import { deriveImageBindings, releaseImageDigests } from "./release-image-bindings.ts";
 import { deriveRetainedTemplateReleases, retainedRecordName, writeRetainedTemplateReleases } from "./retained-template-releases.ts";
@@ -51,6 +50,7 @@ type RetirementReference = { run: number; attempt: number; artifact: number; dig
 export type Inputs = { agentVolumePlan?: RetirementReference; retirementPlan?: RetirementReference; retirementTarget?: "opencode" | "pi"; command: Command; helmCommit?: string; revision?: number; version?: string; resume?: { run: number; attempt: number }; publicationPrepare?: true; publicationForward?: true };
 export type Step = { name: string; exitCode: number; seconds: number; errorCodes?: string[] };
 export type MigrationState = { pending: number; databaseAhead: boolean } | { unreadable: true };
+export type OfflineCheck = "executor" | "deployment-repository" | "render" | "image-bindings" | "cache-groups" | "preflight-results" | "registry" | "diff" | "approval";
 export type ImageCheck = {
 	passed: boolean;
 	checked: number;
@@ -99,14 +99,15 @@ export type Receipt = {
 		restored?: boolean;
 	};
 	approval?: { required: boolean; reasons: string[]; approved?: boolean };
+	// Plan only: the offline checks this Plan completed, in order (workflow Spec §10.3.4).
+	offlineChecks?: OfflineCheck[];
 	gate?: { rolls: string[]; activeExecutions: number | null; migrations: Record<string, MigrationState> };
 	accept?: AcceptanceResult;
 	preflight?: "reuse" | "import" | "required" | "measured";
 	preflightMeasurementKeys?: string[];
-	preflightReconcileOnly?: true;
-	preflightRecheckOriginal?: true;
-	preflightOriginalSenderProofs?: Record<string, string>;
 	preflightTool?: PreflightToolSource;
+	// Preflight Pods earlier runs left behind, reclaimed before this run measures (engineering Spec item 3).
+	preflightPodReclaim?: { deleted: number; failed: number } | "unavailable";
 	agentVolumeReclamation?: {
 		approvedSha256: string;
 		policySha256: string;
@@ -463,6 +464,7 @@ export function summaryMarkdown(receipt: Receipt): string {
 		const outside = receipt.deploymentRepositoryLayout.map((path) => `<code>${markdownPath(path)}</code>`);
 		lines.push(`| Deployment repository layout | ${outside.length ? `${outside.length} outside agent-infra/ prod and preview slots (not blocking)<br>${outside.join("<br>")}` : "ok"} |`);
 	}
+	if (receipt.offlineChecks) lines.push(`| Offline checks | ${receipt.offlineChecks.join(", ") || "none"} |`);
 	if (receipt.approval) {
 		const decision = receipt.approval.required ? `required: ${receipt.approval.reasons.join(", ")}` : "not required";
 		lines.push(`| Approval | ${decision}${receipt.approval.approved ? " (approved)" : ""} |`);
@@ -544,6 +546,8 @@ export function summaryMarkdown(receipt: Receipt): string {
 			`| Candidate ConfigMap still present | ${stage.rollbackReadback.candidateConfigMapPresent ?? "unconfirmed"} |`);
 	}
 	if (receipt.preflight) lines.push(`| Template preflight | ${receipt.preflight === "required" ? "required; final diff follows measurement" : receipt.preflight} |`);
+	if (receipt.preflightPodReclaim) lines.push(`| Stale preflight Pods | ${receipt.preflightPodReclaim === "unavailable" ? "unavailable"
+		: `deleted ${receipt.preflightPodReclaim.deleted}, failed ${receipt.preflightPodReclaim.failed}`} |`);
 	if (receipt.log) lines.push(`| Command output | Secret ${receipt.logNamespace ?? secretNamespace}/${receipt.log} |`);
 	if (receipt.error) lines.push(`| Error | ${receipt.error.replaceAll("|", "\\|")} |`);
 	return `${lines.join("\n")}\n`;
@@ -578,7 +582,6 @@ type Context = {
 	rollbackValues?: { current: any; target: any; failedHistory?: NonNullable<Receipt["history"]> };
 	networkEvidence?: Record<string, string | undefined>;
 	initialLogNamespace?: string;
-	originalPreflightLogs?: Set<string>;
 	lane?: ProductionLane;
 	helmRepository?: string;
 	deploymentHistory?: ReturnType<typeof deploymentRepositoryHistory>;
@@ -679,10 +682,21 @@ function required(context: Context, name: string, args: string[]): string {
 	const checksImages = name === "diff" || name === "deploy" || args.includes("--preflight-pending");
 	const { exitCode, output, images } = step(context, name, args);
 	if (checksImages && !images) delete context.receipt.images;
+	if (exitCode !== 0 && checksImages && images && !images.passed && (images.counts.missing ?? 0) > 0)
+		throw new DeployError("DEPLOY_IMAGE_REGISTRY_MISSING", `${images.counts.missing} rendered digest(s) are missing from the internal registry; mirror them first`);
 	if (exitCode !== 0) throw new DeployError("DEPLOY_STEP_FAILED", `${name} failed; see the command output Secret`);
 	if (checksImages && (!images?.passed || images.checked === 0))
 		throw new DeployError("DEPLOY_IMAGE_CHECK_REQUIRED", "a successful internal registry check is required");
+	if (checksImages) offlineCheck(context, "registry");
 	return output;
+}
+
+/** Records offline checks an ordinary deploy or diff Plan completed (workflow Spec §10.3.4); Apply lists none. */
+function offlineCheck(context: Context, ...names: OfflineCheck[]): void {
+	const { command, resume, publicationPrepare, publicationForward } = context.inputs;
+	if (context.phase !== "plan" || (command !== "deploy" && command !== "diff") || resume || publicationPrepare || publicationForward) return;
+	const checks = context.receipt.offlineChecks ??= [];
+	for (const name of names) if (!checks.includes(name)) checks.push(name);
 }
 
 function readHistory(context: Context, max: number): Receipt["history"] {
@@ -1494,6 +1508,8 @@ function connect(context: Context): void {
 	else if (context.phase === "plan") requireDeploymentInputs(context, pinned);
 	context.receipt.helmCommit = pinned;
 	if (!agentVolumeCommand(context.inputs.command)) context.receipt.deploymentRepositoryLayout = deploymentRepositoryLayout(context.helm);
+	// Spec §10.3.4 item 2 is complete; a later input failure keeps it in the Plan receipt.
+	offlineCheck(context, "deployment-repository");
 	if (!existsSync(join(context.helm,"agent-infra","scripts","deployment-release.mjs")))
 		throw new DeployError("DEPLOY_ENVIRONMENT_CONTRACT_REQUIRED", "private main must support runtime release inputs and the generic chart before dispatch");
 	// History follows the pinned private commit even when verify restores an older deployment's inputs.
@@ -1528,6 +1544,8 @@ function connect(context: Context): void {
 	context.env.AGENT_INFRA_SOURCE_WORKTREE = context.source;
 	// Spec §10.3 「源码传输」: from here the verified App source runs its own executor.
 	if (usesAppExecutor(context.inputs.command) && selectAppExecutor(context, sourceSha)) return;
+	// This process keeps the executor (Spec §10.3.4 item 1); a later dependency failure keeps it in the Plan receipt.
+	offlineCheck(context, "executor");
 	if (context.inputs.command === "diff" || ordinaryDeploy) {
 		const path = "deploy/ack/chart/files/template-publication.mjs";
 		const git = (args: string[]) => capture(context, "git", ["--no-replace-objects", "-C", context.source, ...args]);
@@ -1607,50 +1625,6 @@ const retirementCommand = (command: Command) => command === "retirement-plan" ||
 const baselineKubectl = (context: Context) => (args: string[], input?: string) =>
 	capture(context, "kubectl", ["--request-timeout=30s", "-n", secretNamespace, ...args], { input, secret: true });
 
-function originalProductionAuthorization(context: Context) {
-	const identity = JSON.parse(capture(context, "kubectl", ["--request-timeout=30s", "auth", "whoami", "-o", "json"], { secret: true })).status?.userInfo;
-	if (context.env.AGENT_INFRA_PRODUCTION_IDENTITY !== "direct-oidc" || typeof identity?.username !== "string" || !identity.username)
-		throw new Error("PREFLIGHT_ORIGINAL_MEASUREMENT_AUTHORIZATION_DRIFT");
-	return createHash("sha256").update(JSON.stringify([identity.username, [...(identity.groups ?? [])].sort()])).digest("hex");
-}
-
-function readOriginalPreflightLog(context: Context, namespace: string, name: string) {
-	return capture(context, "kubectl", ["--request-timeout=30s", "-n", namespace,
-		"get", "secret", name, "-o", "json", "--show-managed-fields"], { secret: true, maxBuffer: 4 * 1024 * 1024 });
-}
-
-function readClosedOriginalProductionSender(context: Context, tuple: MeasurementTuple, attempt: PreflightAttempt, ledger: OriginalReservationSnapshot) {
-	try {
-		const revision = originalProductionAuthorization(context);
-		const reader = previewArtifactReader(context.env, context.env.GH_TOKEN, context.work);
-		const { proofSha256, log } = observeClosedOriginalSender(reader,
-			(namespace, name) => readOriginalPreflightLog(context, namespace, name), tuple, attempt, revision, ledger);
-		(context.originalPreflightLogs ??= new Set()).add(`${log.namespace}/${log.name}/${log.uid}`);
-		return proofSha256;
-	} catch {
-		// The original sender stays unknown when any of its evidence is unavailable or inconsistent.
-		return undefined;
-	}
-}
-
-function readOriginalProductionMeasurement(context: Context, tuple: MeasurementTuple, attempt: PreflightAttempt, retire = false) {
-	try {
-		if (originalProductionAuthorization(context) !== attempt.origin.authorizationRevision)
-			throw new Error("PREFLIGHT_ORIGINAL_MEASUREMENT_AUTHORIZATION_DRIFT");
-		const reader = previewArtifactReader(context.env, context.env.GH_TOKEN, context.work);
-		const kube = (args: string[], input?: string) =>
-			capture(context, "kubectl", ["--request-timeout=30s", "-n", productionNamespace, ...args], { secret: true, input });
-		if (attempt.submission?.evidence) {
-			const cleanup = observeOriginalCleanup(reader, kube, tuple, attempt, retire);
-			return cleanup ? { cleanup } as const : { cleanupPending: true } as const;
-		}
-		return { observed: observeOriginalMeasurement(reader, kube, tuple, attempt) } as const;
-	} catch {
-		// This read belongs to one verified CAS record. Storage and CAS failures are handled outside it.
-		return {};
-	}
-}
-
 function readProductionMeasurementPlan(context: Context, optional = false): Receipt | undefined {
 	const run = context.receipt.run;
 	const { GITHUB_REPOSITORY_ID, PLANNED_ARTIFACT_ID, PLANNED_ARTIFACT_DIGEST } = context.env;
@@ -1667,58 +1641,27 @@ function readProductionMeasurementPlan(context: Context, optional = false): Rece
 		artifact.run.repository_id !== Number(GITHUB_REPOSITORY_ID) || artifact.run.head_repository_id !== Number(GITHUB_REPOSITORY_ID))
 		throw new DeployError("DEPLOY_PREFLIGHT_PROTECTION_UNAVAILABLE", "the native production Plan receipt could not be verified");
 	const plan = JSON.parse(artifact.text) as Receipt;
-	const proofs = plan.preflightOriginalSenderProofs;
-	const validProofs = proofs === undefined || (proofs && typeof proofs === "object" && !Array.isArray(proofs) &&
-		(plan.preflightRecheckOriginal === true || plan.preflightReconcileOnly === true) &&
-		Array.isArray(plan.preflightMeasurementKeys) && Object.keys(proofs).length > 0 &&
-		Object.entries(proofs).every(([key, proof]) => /^[a-f0-9]{64}$/u.test(key) && plan.preflightMeasurementKeys!.includes(key) &&
-			typeof proof === "string" && /^[a-f0-9]{64}$/u.test(proof)));
 	if (plan.kind !== "agent-infra-production-deploy" || plan.schemaVersion !== 1 || plan.phase !== "plan" ||
-		plan.command !== "deploy" || !plan.passed || !isDeepStrictEqual(plan.run, run) || plan.helmCommit !== context.receipt.helmCommit ||
-		!validProofs ||
-		(plan.preflightReconcileOnly !== undefined && plan.preflightReconcileOnly !== true) ||
-		(plan.preflightRecheckOriginal !== undefined && plan.preflightRecheckOriginal !== true))
+		plan.command !== "deploy" || !plan.passed || !isDeepStrictEqual(plan.run, run) || plan.helmCommit !== context.receipt.helmCommit)
 		throw new DeployError("DEPLOY_PREFLIGHT_PROTECTION_UNAVAILABLE", "the native production Plan receipt could not be verified");
 	return plan;
 }
 
-async function recoverProductionMeasurements(context: Context, tuples: MeasurementTuple[], plan?: Receipt) {
-	const store = createPreflightAttemptStore(baselineKubectl(context));
-	const result = await reconcileProductionPreflightBatch({
-		appDirectory: context.source, phase: context.phase, reconcileOnly: plan?.preflightReconcileOnly, tuples, store,
-		read: (tuple, attempt, retire) => readOriginalProductionMeasurement(context, tuple, attempt, retire),
-		readClosedSender: (tuple, attempt, ledger) => readClosedOriginalProductionSender(context, tuple, attempt, ledger),
-		approvedClosedSenderProofs: plan?.preflightOriginalSenderProofs,
-		recordClosedSenderProofs: proofs => {
-			if (Object.keys(proofs).length) context.receipt.preflightOriginalSenderProofs = proofs;
-		},
-		checkCutover: async unverified => {
-			try {
-				await store.admitUnrecordedAfterCutover(unverified, context.phase === "apply");
-				return true;
-			} catch (error) {
-				appendFileSync(context.log, `\nLegacy preflight cutover: ${error instanceof Error ? error.message : "unknown"}\n`);
-				return false;
-			}
-		},
-	});
-	if (result === "reconcile-only") {
-		context.receipt.preflightReconcileOnly = true;
-		return;
+/** The recorded cutover and the per-tuple attempt cap admit the planned measurements (engineering Spec items 2 and 7). */
+async function checkProductionMeasurementLedger(context: Context, tuples: MeasurementTuple[]) {
+	let limited: MeasurementTuple[];
+	try {
+		({ limited } = await createPreflightAttemptStore(baselineKubectl(context)).admission(tuples));
+	} catch (error) {
+		const message = error instanceof Error ? error.message : "unknown";
+		appendFileSync(context.log, `\nPreflight attempt ledger: ${message}\n`);
+		if (message === "PREFLIGHT_CUTOVER_BOUNDARY_UNRECORDED")
+			throw new DeployError("DEPLOY_PREFLIGHT_CUTOVER_UNCONFIRMED", "the preflight result store lacks the recorded cutover boundary");
+		throw new DeployError("DEPLOY_PREFLIGHT_STORE_INVALID", "the preflight attempt ledger could not be read");
 	}
-	if (result === "recheck-original") {
-		context.receipt.preflightRecheckOriginal = true;
-		return;
-	}
-	if (result === "original-failed")
-		throw new DeployError("DEPLOY_PREFLIGHT_ORIGINAL_FAILED", "the original protected measurement operation completed unsuccessfully");
-	if (result === "original-unknown")
-		throw new DeployError("DEPLOY_PREFLIGHT_ORIGINAL_UNCONFIRMED", "the original protected measurement still lacks complete terminal evidence");
-	if (result === "legacy-unconfirmed") {
-		if (plan?.preflightReconcileOnly)
-			throw new DeployError("DEPLOY_PREFLIGHT_RECONCILE_ONLY", "original measurement recovery ran; new measurement and deployment are outside this Plan");
-		throw new DeployError("DEPLOY_PREFLIGHT_CUTOVER_UNCONFIRMED", "legacy measurement eligibility is unknown for the planned target");
-	}
+	if (limited.length > 0)
+		throw new DeployError("DEPLOY_PREFLIGHT_ATTEMPT_LIMIT",
+			`${limited.length} planned measurement(s) reached ${measurementAttemptLimit} attempts in 24 hours`);
 }
 
 async function bindProductionMeasurement(context: Context, tuples: MeasurementTuple[], verifiedPlan?: Receipt): Promise<void> {
@@ -1736,7 +1679,15 @@ async function bindProductionMeasurement(context: Context, tuples: MeasurementTu
 	const identity = JSON.parse(capture(context, "kubectl", ["--request-timeout=30s", "auth", "whoami", "-o", "json"], { secret: true })).status?.userInfo;
 	if (typeof identity?.username !== "string" || !identity.username)
 		throw new DeployError("DEPLOY_PREFLIGHT_PROTECTION_UNAVAILABLE", "the executing production identity is unavailable");
-	await recoverProductionMeasurements(context, tuples, plan);
+	await checkProductionMeasurementLedger(context, tuples);
+	try {
+		context.receipt.preflightPodReclaim = reclaimStalePreflightPods((args, input) =>
+			capture(context, "kubectl", ["--request-timeout=30s", "-n", productionNamespace, ...args], { secret: true, input }));
+	} catch (error) {
+		// A stale receiver costs at most one model call; it does not stop this run's measurement.
+		appendFileSync(context.log, `\nStale preflight Pod reclaim: ${error instanceof Error ? error.message : "unknown"}\n`);
+		context.receipt.preflightPodReclaim = "unavailable";
+	}
 
 	const file = join(context.work, "preflight-protection.json");
 	writeFileSync(file, JSON.stringify({
@@ -1755,16 +1706,17 @@ async function completeProductionMeasurements(context: Context, snapshot: Result
 	const bindings = readdirSync(directory).map(name => {
 		if (!/^[a-f0-9]{64}\.json$/u.test(name))
 			throw new DeployError("DEPLOY_PREFLIGHT_PROTECTION_UNAVAILABLE", "unexpected preflight adoption pointer");
-		const binding = JSON.parse(readFileSync(join(directory, name), "utf8")) as { tuple: MeasurementTuple; submissionRef: string };
+		const binding = JSON.parse(readFileSync(join(directory, name), "utf8")) as { tuple: MeasurementTuple; attemptId: string };
 		if (name !== measurementTupleKey(binding.tuple) + ".json")
 			throw new DeployError("DEPLOY_PREFLIGHT_PROTECTION_UNAVAILABLE", "the protected measurement does not belong to this adoption");
 		return binding;
 	});
 	try {
-		await store.completeMeasurements(bindings, snapshot, active);
+		const run = context.receipt.run!;
+		await store.completeMeasurements(bindings, snapshot, { run: run.id, attempt: run.attempt }, active);
 	} catch (error) {
 		appendFileSync(context.log, `\nPreflight result adoption: ${error instanceof Error ? error.message : "unknown"}\n`);
-		throw new DeployError("DEPLOY_PREFLIGHT_ADOPTION_UNCONFIRMED", "the original measurements could not be confirmed in the result archive");
+		throw new DeployError("DEPLOY_PREFLIGHT_ADOPTION_UNCONFIRMED", "this run's measurements could not be confirmed in the result archive");
 	}
 }
 
@@ -1862,8 +1814,10 @@ function preparation(context: Context) {
 		} catch (error) {
 			evaluationFailure(error);
 		}
+		offlineCheck(context, "render", "image-bindings", "cache-groups");
 	} else {
 		capture(context, join(laneRoot, "deploy.sh"), ["prod", "preflight-manifest", manifest], { secret: true, step: "preflight-manifest" });
+		offlineCheck(context, "render", "image-bindings", "cache-groups");
 	}
 	// Select the dependency from the chart's actual rendered CREATE validation,
 	// including when diff is proposing a dual-compute candidate over a single-compute
@@ -1982,7 +1936,14 @@ function preparation(context: Context) {
 					admitMeasurement();
 					// Current preflight also uses this flag when replacing same-key capacity evidence.
 					const env = { ...context.env, AGENT_INFRA_PREFLIGHT_FORCE_RETAINED: remeasureRetained ? "1" : "0" };
-					required({ ...context, env }, name, [command]);
+					const { exitCode, output } = step({ ...context, env }, name, [command]);
+					if (exitCode === 0) return;
+					// The registration CAS can reach the cap after the read before measuring (engineering Spec item 2).
+					// Search every code, since the step receipt keeps only the first three.
+					if (stepErrorCodes(output, Infinity).includes("PREFLIGHT_ATTEMPT_LIMIT_REACHED"))
+						throw new DeployError("DEPLOY_PREFLIGHT_ATTEMPT_LIMIT",
+							`a planned measurement reached ${measurementAttemptLimit} attempts in 24 hours when it was registered`);
+					throw new DeployError("DEPLOY_STEP_FAILED", `${name} failed; see the command output Secret`);
 				};
 				if (!current) measure("template preflight", "preflight");
 				if (remeasureRetained || !status().retained) measure("retained capacity preflight", "preflight-retained");
@@ -2011,7 +1972,14 @@ function preparation(context: Context) {
 				(context.receipt.preflight !== "measured" && current.metadata.resourceVersion !== version))
 				throw new DeployError("DEPLOY_PREFLIGHT_STORE_INVALID", "the original result Secret changed before adoption");
 			const currentEncoded = current.data?.["results.gz"];
-			const payload = pack(snapshot, unpack(currentEncoded), archived.length ? undefined : active, preflightResultByteLimit(current.data ?? {}));
+			let room: number;
+			try {
+				room = preflightResultByteLimit(current.data ?? {});
+			} catch (error) {
+				appendFileSync(context.log, `\nPreflight attempt ledger: ${error instanceof Error ? error.message : "unknown"}\n`);
+				throw new DeployError("DEPLOY_PREFLIGHT_STORE_INVALID", "the preflight attempt ledger could not be read");
+			}
+			const payload = pack(snapshot, unpack(currentEncoded), archived.length ? undefined : active, room);
 			if (payload !== currentEncoded) {
 				const patch = join(context.work,"preflight-results.patch");
 				writeFileSync(patch, JSON.stringify({metadata:{resourceVersion:current.metadata.resourceVersion},data:{"results.gz":payload}}),{mode:0o600});
@@ -3379,8 +3347,11 @@ async function plan(context: Context): Promise<void> {
 	if (command === "diff" || command === "deploy") prepareEvaluationInput(context);
 	const preflight = ["deploy","diff","verify"].includes(command) ? preparation(context) : undefined;
 	if (command === "diff") {
-		if (preflight?.ready) context.receipt.changes = diffChanges(required(context, "diff", ["diff"]));
-		else {
+		offlineCheck(context, "preflight-results");
+		if (preflight?.ready) {
+			context.receipt.changes = diffChanges(required(context, "diff", ["diff"]));
+			offlineCheck(context, "diff");
+		} else {
 			prepareNetworkPolicyVerifier(context);
 			gate(context, true);
 		}
@@ -3392,10 +3363,10 @@ async function plan(context: Context): Promise<void> {
 	if (command === "accept") await accept(context);
 	if (command === "deploy") {
 		if (preflight?.measurementTuples.length && context.receipt.preflight === "required")
-			await recoverProductionMeasurements(context, preflight.measurementTuples);
-		const reconcileOnly = context.receipt.preflightReconcileOnly;
-		const history = reconcileOnly ? undefined : await historyReceiptVerifier(context, preflight!.manifest);
-		const sessionRecovery = reconcileOnly ? undefined : await prepareDeploySessionRecovery(context, preflight!.manifest);
+			await checkProductionMeasurementLedger(context, preflight.measurementTuples);
+		offlineCheck(context, "preflight-results");
+		const history = await historyReceiptVerifier(context, preflight!.manifest);
+		const sessionRecovery = await prepareDeploySessionRecovery(context, preflight!.manifest);
 		reasons = gate(context,!preflight?.ready);
 		if (preflight?.ready) {
 			if (history || sessionRecovery) {
@@ -3406,6 +3377,7 @@ async function plan(context: Context): Promise<void> {
 			} else {
 				context.receipt.changes = diffChanges(required(context, "diff", ["diff"]));
 			}
+			offlineCheck(context, "diff");
 		}
 		if (history) output(context, "history_receipt_plan", history.binding);
 	}
@@ -3416,6 +3388,7 @@ async function plan(context: Context): Promise<void> {
 		context.receipt.history = readHistory(context, 10);
 	}
 	context.receipt.approval = planApproval(command, reasons);
+	offlineCheck(context, "approval");
 	output(context, "helm_commit", context.receipt.helmCommit ?? "");
 	output(context, "apply", String(writes(command)));
 	output(context, "approval_required", String(context.receipt.approval.required));
@@ -3504,16 +3477,11 @@ async function apply(context: Context): Promise<void> {
 			const verifiedPlan = readProductionMeasurementPlan(context, true);
 			prepareEvaluationInput(context, verifiedPlan);
 			const preflight = preparation(context);
-			if (verifiedPlan?.preflightReconcileOnly) context.receipt.preflightReconcileOnly = true;
-			const history = verifiedPlan?.preflightReconcileOnly ? undefined : await historyReceiptVerifier(context, preflight.manifest);
-			sessionRecovery = verifiedPlan?.preflightReconcileOnly ? undefined : await prepareDeploySessionRecovery(context, preflight.manifest);
-			// Reconcile the bound originals before any baseline write, even when Plan observed success.
-			if (verifiedPlan?.preflightRecheckOriginal) context.receipt.preflightRecheckOriginal = true;
-			if (!preflight.ready || verifiedPlan?.preflightRecheckOriginal || verifiedPlan?.preflightReconcileOnly) {
+			const history = await historyReceiptVerifier(context, preflight.manifest);
+			sessionRecovery = await prepareDeploySessionRecovery(context, preflight.manifest);
+			if (!preflight.ready) {
 				admitWrite(true);
 				await bindProductionMeasurement(context, preflight.measurementTuples, verifiedPlan);
-				if (verifiedPlan?.preflightReconcileOnly)
-					throw new DeployError("DEPLOY_PREFLIGHT_RECONCILE_ONLY", "deployment is outside this recovery Plan");
 			}
 			let fullManifest: string | undefined;
 			const diff = (snapshot?: ResultSnapshot) => {
@@ -3633,13 +3601,8 @@ async function storeLog(context: Context, prune = true): Promise<void> {
 			});
 		});
 		if (logs.length <= keptLogs) return;
-		// The shared write queue serializes deletion with a measurement recording a first reference.
-		// An unavailable ledger leaves every candidate intact.
-		const pending = await createPreflightAttemptStore(baselineKubectl(context)).unresolvedRunRefs();
-		const protectedLogs = new Set(pending.map(({ run, attempt }) => `deploy-log-${run}-${attempt}-apply`));
 		logs.sort((a, b) => b.created.localeCompare(a.created) || b.log.localeCompare(a.log));
-		const ordinary = logs.filter(old => (old.namespace !== target || old.log !== name) &&
-			!protectedLogs.has(old.log) && !context.originalPreflightLogs?.has(`${old.namespace}/${old.log}/${old.uid}`));
+		const ordinary = logs.filter(old => old.namespace !== target || old.log !== name);
 		const ordinaryLimit = Math.max(0, keptLogs - (logs.length - ordinary.length));
 		let incomplete = false;
 		for (const old of ordinary.slice(ordinaryLimit)) {

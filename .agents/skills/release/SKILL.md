@@ -49,7 +49,11 @@ node scripts/dev-agents/state.mjs blocker list
 
 ## 4. 部署
 
-- **预览**：取 main 最新且 CI 为绿的提交：`gh run list --workflow CI --branch main --event push --limit 1 --json headSha,conclusion`。
+- **预览**：普通部署取 main 上最近一个 CI 成功的提交，不要求是最新 main：
+  `gh run list --workflow CI --branch main --event push --status success --limit 1 --json headSha`。正式部署只要求来源在
+  派单时 main 的历史中（`deploy/ack/preview-source.ts`）；派单另要求 Daily 等来源证明时，取同时满足的最近提交。
+  填 `recovery_target` 的空历史失败首装恢复不适用这一条：按[恢复规程](../../../deploy/ack/PREVIEW-INPUT-INSTALLATION.md#空历史失败首装恢复)
+  先确认最新 main 的 CI 已通过，再用该提交的完整 SHA 派发。
 
   ```bash
   gh workflow run deploy-preview.yml -f slot=p1 -f command=deploy -f branch=main -f source_sha=<SHA>

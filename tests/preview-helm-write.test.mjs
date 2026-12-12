@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import childProcess, { execFileSync, spawnSync } from "node:child_process";
 import {
 	closeSync,
 	mkdirSync,
@@ -9,10 +9,11 @@ import {
 	rmSync,
 	writeFileSync,
 } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { parseAllDocuments } from "yaml";
+import { parseAllDocuments, stringify } from "yaml";
 import { previewStepErrorCodes } from "../deploy/ack/preview-deploy.ts";
 import { applyPreviewHelm } from "../deploy/ack/preview-helm-write.ts";
 import { runPreviewNetworkPolicy } from "../deploy/ack/preview-networkpolicy.ts";
@@ -166,6 +167,8 @@ function fixture(
 			assert.equal(skillHubEnabled, true);
 			assert.equal(postgresInitializationSecret, "fixture-postgres-init");
 			state(options.pending ? "preflight render" : "deployment render");
+			if (options.pending && failure === "preflight render")
+				throw Error("PREVIEW_RENDER_CACHE_LIMIT: 9 groups exceed the limit 8");
 			assert.deepEqual(browserSite, options.pending ? undefined : site);
 			if (browserSiteRevision !== undefined)
 				assert.equal(browserSiteRevision, 2);
@@ -237,11 +240,13 @@ function fixture(
 		async verifyRenderedPreviewRegistry(target) {
 			assert.deepEqual(target, slot);
 			state("registry admission");
+			if (failure === "registry admission") throw Error(failure);
 		},
 		async verifyPreviewPullImages(target, _release, config) {
 			assert.deepEqual(target, slot);
 			assert.equal(config.postgresImage, "fixture-postgres");
 			state("digest verification");
+			if (failure === "digest verification") throw Error(failure);
 		},
 		runPreviewNetworkPolicy({ slot: target }) {
 			assert.deepEqual(target, slot);
@@ -496,81 +501,132 @@ esac
 	};
 }
 
-test("p1 external Agent ECI candidate and rollback clear the read-only gate before Helm upgrade", async (t) => {
-	const f = fixture(t, "p1", "fixture upgrade failure", undefined, "omitted");
-	const directory = mkdtempSync(join(tmpdir(), "preview-eci-gate-"));
-	t.after(() => rmSync(directory, { recursive: true, force: true }));
-	const namespace = "agent-infra-preview-p1";
-	const chart = join(import.meta.dirname, "../deploy/ack/chart");
-	const configuration = workerConfigurationSource(
-		networkPolicyDeploymentConfig(),
-	);
-	const valuesFile = join(directory, "configuration.json");
-	writeFileSync(
-		valuesFile,
-		JSON.stringify({
-			configuration: {
-				enabled: true,
-				api: {
-					"configuration.mjs": Buffer.from("export {};").toString("base64"),
-				},
-				worker: {
-					"configuration.mjs": Buffer.from(configuration).toString("base64"),
-				},
-			},
-		}),
-	);
-	const render = (certificateWrites) =>
-		execFileSync(
-			"helm",
-			[
-				"template",
-				"agent-infra",
-				chart,
-				"-n",
-				namespace,
-				"--kube-version",
-				"1.36.0",
-				"--show-only",
-				"templates/worker.yaml",
-				"--show-only",
-				"templates/configuration-secrets.yaml",
-				"--set",
-				"agentWorkloadScheduling.enabled=true,agentWorkloadScheduling.legacyUnplaced=reject,agentWorkloadScheduling.manageAdmissionPolicy=false,sessionRuntimeScheduling.enabled=true,sessionRuntimeScheduling.manageAdmissionPolicy=false",
-				"-f",
-				valuesFile,
-				"--set",
-				`worker.certificateReconciliationWrites=${certificateWrites}`,
-			],
-			{ encoding: "utf8" },
+for (const slot of ["p1", "p2"]) {
+	test(`${slot} external Agent ECI candidate and rollback clear the read-only gate before Helm upgrade`, async (t) => {
+		const f = fixture(t, slot, "fixture upgrade failure", undefined, "omitted");
+		const directory = mkdtempSync(join(tmpdir(), "preview-eci-gate-"));
+		t.after(() => rmSync(directory, { recursive: true, force: true }));
+		const namespace = "agent-infra-preview-" + slot;
+		const chart = join(import.meta.dirname, "../deploy/ack/chart");
+		const configuration = workerConfigurationSource(
+			networkPolicyDeploymentConfig(),
 		);
-	const candidate = render(true);
-	const rollback = render(false);
-	assert.notEqual(candidate, rollback);
-	const documents = parseAllDocuments(candidate).map((doc) => doc.toJS());
-	assert(!documents.some((doc) => doc.kind.startsWith("ValidatingAdmission")));
-	const manifestPath = join(directory, "candidate.yaml");
-	writeFileSync(manifestPath, candidate);
+		const valuesFile = join(directory, "configuration.json");
+		writeFileSync(
+			valuesFile,
+			JSON.stringify({
+				configuration: {
+					enabled: true,
+					api: {
+						"configuration.mjs": Buffer.from("export {};").toString("base64"),
+					},
+					worker: {
+						"configuration.mjs": Buffer.from(configuration).toString("base64"),
+					},
+				},
+			}),
+		);
+		const render = (certificateWrites, compute = "eci") =>
+			execFileSync(
+				"helm",
+				[
+					"template",
+					"agent-infra",
+					chart,
+					"-n",
+					namespace,
+					"--kube-version",
+					"1.36.0",
+					"--show-only",
+					"templates/worker.yaml",
+					"--show-only",
+					"templates/configuration-secrets.yaml",
+					"--set",
+					"agentWorkloadScheduling.enabled=true,agentWorkloadScheduling.legacyUnplaced=reject,agentWorkloadScheduling.manageAdmissionPolicy=false,sessionRuntimeScheduling.enabled=true,sessionRuntimeScheduling.manageAdmissionPolicy=false",
+					"-f",
+					valuesFile,
+					"--set",
+					`worker.certificateReconciliationWrites=${certificateWrites},agentWorkloadScheduling.compute=${compute}`,
+				],
+				{ encoding: "utf8" },
+			);
+		const candidate = render(true);
+		const rollback =
+			slot === "p1"
+				? render(false)
+				: execFileSync(
+						"helm",
+						[
+							"template",
+							"agent-infra",
+							chart,
+							"-n",
+							namespace,
+							"--kube-version",
+							"1.36.0",
+							"--set",
+							"bootstrap.databaseOnly=true,postgres.enabled=true,postgres.dashboardTlsKeyOnVolume=true,chartSecrets.enabled=true",
+							"--set-string",
+							"chartSecrets.items.fixture-bootstrap.data.key=Zml4dHVyZQ==",
+						],
+						{ encoding: "utf8" },
+					);
+		let peer = rollback;
+		assert.notEqual(candidate, rollback);
+		let currentCandidate = candidate;
+		const documents = parseAllDocuments(candidate).map((doc) => doc.toJS());
+		assert(
+			!documents.some((doc) => doc.kind.startsWith("ValidatingAdmission")),
+		);
+		const manifestPath = join(directory, "candidate.yaml");
+		writeFileSync(manifestPath, candidate);
 
-	const evidence = await writeNetworkPolicyEvidence(directory, {
-		namespace,
-		namespaceUid: "11111111-1111-4111-8111-111111111111",
-		kubeSystemNamespaceUid: "22222222-2222-4222-8222-222222222222",
-	});
-	for (const object of previewPlatformAdmission(namespace)) {
-		const resource =
-			object.kind.toLowerCase().replace(/policy$/u, "policie") + "s";
-		evidence.responses[`${resource}/${object.metadata.name}`] = object;
-	}
-	const reads = join(directory, "reads.log");
-	writeFileSync(reads, "");
-	const bin = join(directory, "bin");
-	mkdirSync(bin);
-	const responses = join(directory, "responses.json");
-	writeFileSync(responses, JSON.stringify(evidence.responses));
-	writeFileSync(
-		join(bin, "kubectl"),
-		`#!${process.execPath}
+		const evidence = await writeNetworkPolicyEvidence(directory, {
+			namespace,
+			namespaceUid: "11111111-1111-4111-8111-111111111111",
+			kubeSystemNamespaceUid: "22222222-2222-4222-8222-222222222222",
+		});
+		const installationId = "33333333-3333-4333-8333-333333333333";
+		const namespaceUid = "11111111-1111-4111-8111-111111111111";
+		if (slot === "p2")
+			evidence.responses[`namespace/${namespace}`] = {
+				kind: "Namespace",
+				apiVersion: "v1",
+				metadata: {
+					name: namespace,
+					uid: namespaceUid,
+					labels: {
+						"agent-infra.agora.io/environment": slot,
+						"agent-infra.agora.io/preview-status": "ready",
+						"agent-infra.agora.io/bootstrap-id": installationId,
+					},
+				},
+			};
+		for (const object of previewPlatformAdmission(namespace)) {
+			if (slot === "p2") {
+				object.metadata.annotations = {
+					"agent-infra.agora.io/p2-platform": slot,
+				};
+				if (object.kind.startsWith("Validating"))
+					Object.assign(object.metadata.annotations, {
+						"agent-infra.agora.io/namespace-uid": namespaceUid,
+						"agent-infra.agora.io/bootstrap-id": installationId,
+						"agent-infra.agora.io/agent-eci-plan": "a".repeat(64),
+					});
+			}
+			const resource =
+				object.kind.toLowerCase().replace(/policy$/u, "policie") + "s";
+			evidence.responses[`${resource}/${object.metadata.name}`] = object;
+		}
+		const reads = join(directory, "reads.log");
+		writeFileSync(reads, "");
+		const bin = join(directory, "bin");
+		mkdirSync(bin);
+		const responses = join(directory, "responses.json");
+		writeFileSync(responses, JSON.stringify(evidence.responses));
+		writeFileSync(
+			join(bin, "kubectl"),
+			`#!${process.execPath}
 const fs = require("node:fs");
 const args = process.argv.slice(2);
 const i = args.indexOf("get");
@@ -581,118 +637,178 @@ const result = JSON.parse(fs.readFileSync(${JSON.stringify(responses)}, "utf8"))
 if (result) process.stdout.write(JSON.stringify(result));
 else if (!args.includes("--ignore-not-found")) process.exit(1);
 `,
-		{ mode: 0o700 },
-	);
-	const workspace = join(directory, "executor");
-	const gate = join(workspace, "deploy/ack/networkpolicy-enforcement.mjs");
-	mkdirSync(dirname(gate), { recursive: true });
-	const realGate = join(
-		import.meta.dirname,
-		"../deploy/ack/networkpolicy-enforcement.mjs",
-	);
-	const diagnostic = join(directory, "gate-diagnostic.log");
-	writeFileSync(diagnostic, "");
-	writeFileSync(
-		gate,
-		`import { spawnSync } from "node:child_process";
+			{ mode: 0o700 },
+		);
+		const workspace = join(directory, "executor");
+		const gate = join(workspace, "deploy/ack/networkpolicy-enforcement.mjs");
+		mkdirSync(dirname(gate), { recursive: true });
+		const realGate = join(
+			import.meta.dirname,
+			"../deploy/ack/networkpolicy-enforcement.mjs",
+		);
+		const diagnostic = join(directory, "gate-diagnostic.log");
+		writeFileSync(diagnostic, "");
+		writeFileSync(
+			gate,
+			`import { spawnSync } from "node:child_process";
 import { appendFileSync } from "node:fs";
 const result = spawnSync(process.execPath, [${JSON.stringify(realGate)}, ...process.argv.slice(2)], { encoding: "utf8" });
 appendFileSync(${JSON.stringify(diagnostic)}, result.stderr ?? "");
 process.stdout.write(result.stdout ?? "");
 process.exitCode = result.status ?? 1;
 `,
-	);
-	const git = (...args) =>
-		execFileSync("git", ["-C", workspace, ...args], {
-			encoding: "utf8",
-			stdio: ["ignore", "pipe", "pipe"],
-		});
-	git("init");
-	git("add", ".");
-	git(
-		"-c",
-		"user.name=Fixture",
-		"-c",
-		"user.email=fixture@example.test",
-		"-c",
-		"commit.gpgsign=false",
-		"-c",
-		"core.hooksPath=/dev/null",
-		"commit",
-		"-m",
-		"fixture",
-	);
-
-	const apply = (externalAgentAdmission = true) =>
-		f.run({
-			verifyPreviewPlatformAccess: () => externalAgentAdmission,
-			renderPreviewChart: ({ release }) => ({
-				manifest: candidate,
-				manifestPath,
-				documents,
-				valuesArgs: ["-f", "values-p1.yaml"],
-				values: { values: { deploymentRelease: release } },
-			}),
-			runPreviewNetworkPolicy(args) {
-				return runPreviewNetworkPolicy({
-					...args,
-					workspace,
-					env: {
-						...args.env,
-						GITHUB_SHA: git("rev-parse", "HEAD").trim(),
-						PATH: `${bin}:${process.env.PATH}`,
-						AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE:
-							evidence.env.ACK_NETWORKPOLICY_EVIDENCE_FILE,
-						AGENT_INFRA_NETWORKPOLICY_ENFORCER_CONFIG_FILE: undefined,
-					},
-					helm([verb]) {
-						if (verb === "list") return "agent-infra";
-						if (verb === "history")
-							return '[{"revision":2,"status":"deployed"}]';
-						assert.equal(verb, "get");
-						return rollback;
-					},
-				});
-			},
-		});
-	await assert.rejects(
-		() => apply(false),
-		/PREVIEW_NETWORKPOLICY_ADMISSION_INVALID/,
-	);
-	assert.equal(readFileSync(reads, "utf8"), "");
-	assert(!f.phase.includes("upgrade workload"));
-	const binding = `validatingadmissionpolicybindings/${namespace}-agent-workload-eci`;
-	const drift = structuredClone(evidence.responses);
-	drift[binding].spec.validationActions = ["Warn"];
-	writeFileSync(responses, JSON.stringify(drift));
-	await assert.rejects(apply, /PREVIEW_NETWORKPOLICY_VALIDATION_FAILED/);
-	assert.match(readFileSync(diagnostic, "utf8"), /AGENT_ADMISSION_UNPROVEN/);
-	assert(!f.phase.includes("upgrade workload"));
-	writeFileSync(responses, JSON.stringify(evidence.responses));
-	writeFileSync(reads, "");
-	writeFileSync(diagnostic, "");
-	await assert.rejects(apply, (error) => {
-		assert.equal(
-			error.message,
-			"fixture upgrade failure",
-			readFileSync(diagnostic, "utf8"),
 		);
-		return true;
+		const git = (...args) =>
+			execFileSync("git", ["-C", workspace, ...args], {
+				encoding: "utf8",
+				stdio: ["ignore", "pipe", "pipe"],
+			});
+		git("init");
+		git("add", ".");
+		git(
+			"-c",
+			"user.name=Fixture",
+			"-c",
+			"user.email=fixture@example.test",
+			"-c",
+			"commit.gpgsign=false",
+			"-c",
+			"core.hooksPath=/dev/null",
+			"commit",
+			"-m",
+			"fixture",
+		);
+
+		const apply = (externalAgentAdmission = true) =>
+			f.run({
+				verifyPreviewPlatformAccess: () => externalAgentAdmission,
+				renderPreviewChart: ({ release }) => ({
+					manifest: currentCandidate,
+					manifestPath,
+					documents,
+					valuesArgs: ["-f", `values-${slot}.yaml`],
+					values: { values: { deploymentRelease: release } },
+				}),
+				runPreviewNetworkPolicy(args) {
+					return runPreviewNetworkPolicy({
+						...args,
+						workspace,
+						env: {
+							...args.env,
+							GITHUB_SHA: git("rev-parse", "HEAD").trim(),
+							PATH: `${bin}:${process.env.PATH}`,
+							AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE:
+								evidence.env.ACK_NETWORKPOLICY_EVIDENCE_FILE,
+							AGENT_INFRA_NETWORKPOLICY_ENFORCER_CONFIG_FILE: undefined,
+						},
+						helm([verb]) {
+							if (verb === "list") return "agent-infra";
+							if (verb === "history")
+								return slot === "p2"
+									? '[{"revision":4,"status":"failed"},{"revision":5,"status":"deployed"}]'
+									: '[{"revision":2,"status":"deployed"}]';
+							assert.equal(verb, "get");
+							return peer;
+						},
+					});
+				},
+			});
+		await assert.rejects(
+			() => apply(false),
+			/PREVIEW_NETWORKPOLICY_ADMISSION_INVALID/,
+		);
+		assert.equal(readFileSync(reads, "utf8"), "");
+		assert(!f.phase.includes("upgrade workload"));
+		const binding = `validatingadmissionpolicybindings/${namespace}-agent-workload-eci`;
+		const drift = structuredClone(evidence.responses);
+		drift[binding].spec.validationActions = ["Warn"];
+		writeFileSync(responses, JSON.stringify(drift));
+		await assert.rejects(apply, /PREVIEW_NETWORKPOLICY_VALIDATION_FAILED/);
+		assert.match(readFileSync(diagnostic, "utf8"), /AGENT_ADMISSION_UNPROVEN/);
+		assert(!f.phase.includes("upgrade workload"));
+		writeFileSync(responses, JSON.stringify(evidence.responses));
+		if (slot === "p2") {
+			peer =
+				rollback +
+				"\n---\n" +
+				JSON.stringify({
+					apiVersion: "v1",
+					kind: "ConfigMap",
+					metadata: { name: "unknown" },
+				});
+			await assert.rejects(apply, /PREVIEW_NETWORKPOLICY_VALIDATION_FAILED/);
+			assert(!f.phase.includes("upgrade workload"));
+			assert(!f.phase.includes("pull secret"));
+
+			for (const invalidSecret of [
+				{ type: "kubernetes.io/service-account-token" },
+				{ data: {} },
+				{ stringData: { key: "unexpected bootstrap value" } },
+			]) {
+				const documents = parseAllDocuments(rollback).map((doc) => doc.toJS());
+				const secret = documents.find(
+					(doc) =>
+						doc.kind === "Secret" && doc.metadata.name === "fixture-bootstrap",
+				);
+				assert(secret);
+				Object.assign(secret, invalidSecret);
+				peer = documents.map((doc) => stringify(doc)).join("---\n");
+				await assert.rejects(apply, /PREVIEW_NETWORKPOLICY_VALIDATION_FAILED/);
+				assert(!f.phase.includes("upgrade workload"));
+				assert(!f.phase.includes("pull secret"));
+			}
+
+			peer = render(false, "acs");
+			await assert.rejects(apply, /PREVIEW_NETWORKPOLICY_ADMISSION_INVALID/);
+			peer = rollback;
+			currentCandidate = render(true, "acs");
+			writeFileSync(manifestPath, currentCandidate);
+			await assert.rejects(apply, /PREVIEW_NETWORKPOLICY_ADMISSION_INVALID/);
+			assert.throws(
+				() =>
+					execFileSync(process.execPath, [realGate, "--acs-rollout"], {
+						env: {
+							...process.env,
+							ACK_NAMESPACE: namespace,
+							ACK_RENDERED_MANIFEST_FILE: manifestPath,
+							ACK_PREVIEW_EXTERNAL_AGENT_ADMISSION: slot,
+							PATH: `${bin}:${process.env.PATH}`,
+						},
+						encoding: "utf8",
+						stdio: ["ignore", "pipe", "pipe"],
+					}),
+				(error) => JSON.parse(error.stderr).code === "AGENT_ADMISSION_UNPROVEN",
+			);
+			assert(!f.phase.includes("upgrade workload"));
+			assert(!f.phase.includes("pull secret"));
+			currentCandidate = candidate;
+			writeFileSync(manifestPath, candidate);
+		}
+		writeFileSync(reads, "");
+		writeFileSync(diagnostic, "");
+		await assert.rejects(apply, (error) => {
+			assert.equal(
+				error.message,
+				"fixture upgrade failure",
+				readFileSync(diagnostic, "utf8"),
+			);
+			return true;
+		});
+		assert(f.phase.includes("upgrade workload"));
+		const checked = readFileSync(reads, "utf8")
+			.trim()
+			.split("\n")
+			.map((line) => JSON.parse(line));
+		assert.deepEqual(
+			new Set(
+				checked
+					.filter(([, resource]) => resource === binding)
+					.map(([manifest]) => manifest),
+			),
+			new Set(["candidate.yaml", "atomic-peer.yaml"]),
+		);
 	});
-	assert(f.phase.includes("upgrade workload"));
-	const checked = readFileSync(reads, "utf8")
-		.trim()
-		.split("\n")
-		.map((line) => JSON.parse(line));
-	assert.deepEqual(
-		new Set(
-			checked
-				.filter(([, resource]) => resource === binding)
-				.map(([manifest]) => manifest),
-		),
-		new Set(["candidate.yaml", "atomic-peer.yaml"]),
-	);
-});
+}
 
 for (const slot of ["p2", "p5"]) {
 	test(`${slot} Helm writes follow the same namespace-bound deployment and verification sequence`, async (t) => {
@@ -729,6 +845,28 @@ for (const slot of ["p2", "p5"]) {
 		]);
 	});
 }
+
+test("#5443 a preview offline check failure stops before the pull Secret, measurement and Helm", async (t) => {
+	for (const [failure, message] of [
+		["preflight render", /^PREVIEW_RENDER_CACHE_LIMIT: /u],
+		["registry admission", /^registry admission$/u],
+		["digest verification", /^digest verification$/u],
+	]) {
+		const f = fixture(t, "p2", failure);
+		const marker = f.marker();
+		await assert.rejects(f.run(), { message });
+		assert.equal(f.phase.at(-1), failure);
+		for (const write of [
+			"pull secret",
+			"model evidence",
+			"changing",
+			"helm-start",
+			"upgrade workload",
+		])
+			assert.equal(f.phase.includes(write), false, `${failure}: ${write}`);
+		assert.deepEqual(f.marker(), marker, failure);
+	}
+});
 
 test("a failed p5 atomic upgrade reconciles its state and produces no verify result", async (t) => {
 	const f = fixture(t, "p5", "fixture upgrade failure");
@@ -923,44 +1061,165 @@ for (const firstExit of [0, 1]) {
 	});
 }
 
-test("a failed model preflight keeps only its output error codes for the public result", (t) => {
-	const work = mkdtempSync(join(tmpdir(), "preview-template-codes-"));
-	t.after(() => rmSync(work, { recursive: true, force: true }));
-	mkdirSync(join(work, "deploy/ack"), { recursive: true });
-	writeFileSync(
-		join(work, "deploy/ack/template-model-preflight.mjs"),
-		[
-			'process.stderr.write("Error: TEMPLATE_PREFLIGHT_MODEL_TIMEOUT: model.internal.example:443 token=sk-FAKE\\n");',
-			"process.exitCode = 1;",
-		].join("\n"),
-	);
-	const file = join(work, "codex.json");
-	writeFileSync(
-		file,
-		JSON.stringify({
-			templateId: "codex",
-			outputDirectory: join(work, "codex"),
-		}),
-	);
-	assert.throws(
-		() =>
-			measurePreparedPreviewJobs({
-				prepared: [file],
-				stage: work,
-				workspace: work,
-				env: process.env,
-				attempts: 1,
-				check() {},
+const spawnSyncOriginal = spawnSync;
+const submitDiagnostic =
+	"TEMPLATE_PREFLIGHT_FAILED stage=runtime-submit code=CONNECTION_ERROR\n";
+const cleanupDiagnostic =
+	"TEMPLATE_PREFLIGHT_FAILED stage=cleanup code=PREFLIGHT_CLEANUP_FAILED\n";
+const fixtureMarker =
+	"SYNTHETIC_CREDENTIAL /private/synthetic/path SYNTHETIC_SESSION_BODY";
+for (const [scenario, output, action, expected, attempts] of [
+	[
+		"fixed diagnostic",
+		submitDiagnostic,
+		"process.exitCode = 1",
+		"runtime-submit code=CONNECTION_ERROR",
+		2,
+	],
+	[
+		"wrong exit",
+		submitDiagnostic,
+		"process.exitCode = 7",
+		"unknown code=CHILD_EXIT",
+		2,
+	],
+	[
+		"signal",
+		submitDiagnostic,
+		'process.kill(process.pid, "SIGTERM")',
+		"unknown code=ABORTED",
+		1,
+	],
+	[
+		"timeout",
+		submitDiagnostic,
+		"setInterval(() => {}, 1000)",
+		"unknown code=TIMEOUT",
+		1,
+	],
+	["missing", "", "process.exitCode = 1", "unknown code=CHILD_EXIT", 2],
+	[
+		"unknown code",
+		"TEMPLATE_PREFLIGHT_FAILED stage=runtime-submit code=SYNTHETIC_CREDENTIAL\n",
+		"process.exitCode = 1",
+		"unknown code=CHILD_EXIT",
+		2,
+	],
+	[
+		"malformed",
+		submitDiagnostic.trimEnd(),
+		"process.exitCode = 1",
+		"unknown code=CHILD_EXIT",
+		2,
+	],
+	[
+		"multiline",
+		submitDiagnostic + "PREFLIGHT_POD_IDENTITY_DRIFT\n",
+		"process.exitCode = 1",
+		"unknown code=CHILD_EXIT",
+		2,
+	],
+	[
+		"oversize",
+		submitDiagnostic + fixtureMarker.repeat(100),
+		"process.exitCode = 1",
+		"unknown code=CHILD_EXIT",
+		2,
+	],
+	[
+		"arbitrary error text",
+		`Error: TEMPLATE_PREFLIGHT_MODEL_TIMEOUT: ${fixtureMarker}\n`,
+		"process.exitCode = 1",
+		"unknown code=CHILD_EXIT",
+		2,
+	],
+	[
+		"cleanup",
+		cleanupDiagnostic,
+		"process.exitCode = 1",
+		"cleanup code=PREFLIGHT_CLEANUP_FAILED",
+		1,
+	],
+]) {
+	test(`preview model preflight reports only fixed diagnostics and preserves attempts: ${scenario}`, (t) => {
+		const work = mkdtempSync(join(tmpdir(), "preview-template-codes-"));
+		t.after(() => rmSync(work, { recursive: true, force: true }));
+		const started = join(work, "started");
+		const cli = join(work, "deploy/ack/template-model-preflight.mjs");
+		mkdirSync(dirname(cli), { recursive: true });
+		writeFileSync(
+			cli,
+			[
+				'import assert from "node:assert/strict";',
+				'import { appendFileSync } from "node:fs";',
+				'assert.equal(process.argv[3], "--preview-diagnostics");',
+				`appendFileSync(${JSON.stringify(started)}, "started\\n");`,
+				`process.stdout.write(${JSON.stringify("PREFLIGHT_POD_IDENTITY_DRIFT\n" + fixtureMarker)});`,
+				`process.stderr.write(${JSON.stringify(output)});`,
+				action,
+			].join("\n"),
+		);
+		if (scenario === "timeout") {
+			// Exercise real spawnSync timeout without waiting through the preview measurement budget.
+			t.mock.method(childProcess, "spawnSync", (command, args, options) => {
+				assert.equal(options.timeout, 20 * 60_000);
+				return spawnSyncOriginal(command, args, { ...options, timeout: 1_000 });
+			});
+			syncBuiltinESMExports();
+			t.after(() => {
+				t.mock.restoreAll();
+				syncBuiltinESMExports();
+			});
+		}
+		const file = join(work, "opencode.json");
+		writeFileSync(
+			file,
+			JSON.stringify({
+				templateId: "opencode",
+				outputDirectory: join(work, "opencode"),
 			}),
-		(error) => {
-			assert.equal(error.message, "PREVIEW_PREFLIGHT_MEASUREMENT_FAILED");
-			assert.deepEqual(previewStepErrorCodes(error), [
-				"TEMPLATE_PREFLIGHT_MODEL_TIMEOUT",
-			]);
-			return true;
-		},
-	);
-});
+		);
+		const log = join(work, "progress.log");
+		const fd = openSync(log, "w");
+		try {
+			assert.throws(
+				() =>
+					measurePreparedPreviewJobs({
+						prepared: [file],
+						stage: work,
+						workspace: work,
+						env: process.env,
+						log: fd,
+						attempts: 2,
+						check() {},
+					}),
+				(error) => {
+					assert.equal(error.message, "PREVIEW_PREFLIGHT_MEASUREMENT_FAILED");
+					const code = expected.split("code=")[1];
+					assert.deepEqual(error.cause, {
+						stderr: `TEMPLATE_PREFLIGHT_FAILED\n${code}\n`,
+					});
+					assert.deepEqual(previewStepErrorCodes(error), [
+						"TEMPLATE_PREFLIGHT_FAILED",
+						...(code.includes("_") ? [code] : []),
+					]);
+					return true;
+				},
+			);
+		} finally {
+			closeSync(fd);
+		}
+		assert.equal(readFileSync(started, "utf8"), "started\n".repeat(attempts));
+		assert.equal(
+			readFileSync(log, "utf8"),
+			Array.from(
+				{ length: attempts },
+				(_, i) =>
+					`model preflight opencode attempt ${i + 1} failed\nTEMPLATE_PREFLIGHT_FAILED stage=${expected}\n`,
+			).join(""),
+		);
+	});
+}
 
 test("#5475 the model preflight progress line names the Session compute when it is known", (t) => {
 	const work = mkdtempSync(join(tmpdir(), "preview-template-session-"));

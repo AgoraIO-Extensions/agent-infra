@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
-import { execFile, execFileSync, spawnSync } from "node:child_process";
+import childProcess, {
+	execFile,
+	execFileSync,
+	spawnSync,
+} from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs, {
 	mkdirSync,
@@ -307,7 +311,11 @@ function installation(t, slot = "p2", scenario = {}) {
 		{ mode: 0o600 },
 	);
 	const namespace = "agent-infra-preview-" + slot;
-	const name = namespace + "-session-eci";
+	const agent = request.admission === "agent";
+	const name = namespace + (agent ? "-agent-workload-eci" : "-session-eci");
+	const pairResources = agent
+		? ["validatingadmissionpolicies", "validatingadmissionpolicybindings"]
+		: resources;
 	const clusterUid = randomUUID();
 	const state = {
 		identity: approvedIdentity,
@@ -316,6 +324,7 @@ function installation(t, slot = "p2", scenario = {}) {
 		remote: request.privateSha,
 		cluster: clusterUid,
 		writes: [],
+		requests: [],
 		namespace: {
 			apiVersion: "v1",
 			kind: "Namespace",
@@ -341,7 +350,15 @@ function installation(t, slot = "p2", scenario = {}) {
 			},
 		},
 		objects: new Map(),
-		approvedValues: approved,
+		approvedValues: agent
+			? {
+					agentWorkloadScheduling: {
+						enabled: true,
+						architecture: "amd64",
+						manageAdmissionPolicy: false,
+					},
+				}
+			: approved,
 	};
 	const files = {
 		[`agent-infra/environments/${slot}/lane.json`]: () => ({
@@ -361,7 +378,8 @@ function installation(t, slot = "p2", scenario = {}) {
 			installationId: request.installationId,
 		}),
 		[`agent-infra/values-${slot}.yaml`]: () => state.approvedValues,
-		[`agent-infra/values-generic-chart-${slot}.yaml`]: () => ({}),
+		[`agent-infra/values-generic-chart-${slot}.yaml`]: () =>
+			state.genericValues ?? {},
 		[`agent-infra/environments/${slot}/certificate.json`]: () =>
 			state.certificate ?? {},
 	};
@@ -487,7 +505,10 @@ function installation(t, slot = "p2", scenario = {}) {
 				assert(state.namespace, "NotFound");
 				return JSON.stringify(state.namespace);
 			}
-			if (resource === "validatingadmissionpolicies." + group)
+			if (
+				resource === "validatingadmissionpolicies." + group &&
+				objectName === "agent-infra-preview-p1-deploy-scope"
+			)
 				return JSON.stringify({
 					apiVersion: group + "/v1",
 					kind: "ValidatingAdmissionPolicy",
@@ -516,7 +537,9 @@ function installation(t, slot = "p2", scenario = {}) {
 			}
 			if (state.readUnavailable && state.writes.length)
 				throw new Error("readback unavailable");
-			assert(resources.map((value) => value + "." + group).includes(resource));
+			assert(
+				pairResources.map((value) => value + "." + group).includes(resource),
+			);
 			assert.equal(objectName, name);
 			const object = state.objects.get(resource.split(".")[0]);
 			return object ? JSON.stringify(object) : "";
@@ -537,7 +560,7 @@ function installation(t, slot = "p2", scenario = {}) {
 			assert.equal(object.kind, "SelfSubjectAccessReview");
 			const attr = object.spec.resourceAttributes;
 			assert.equal(attr.group, group);
-			assert(resources.includes(attr.resource));
+			assert(pairResources.includes(attr.resource));
 			assert.equal(attr.name, attr.verb === "update" ? name : undefined);
 			state.access.push(attr);
 			return JSON.stringify({
@@ -549,20 +572,28 @@ function installation(t, slot = "p2", scenario = {}) {
 				},
 			});
 		}
-		if (verb === "replace")
-			assert.deepEqual(args.slice(4), [
-				"--field-manager=agent-infra-preview-installer",
-				"-f",
-				"-",
-				"-o",
-				"json",
-			]);
 		assert.equal(object.apiVersion, group + "/v1");
 		assert.equal(object.metadata.name, name);
 		assert.equal(object.metadata.namespace, undefined);
 		const kind =
-			object.kind === "MutatingAdmissionPolicy" ? resources[0] : resources[1];
+			object.kind ===
+			(agent ? "ValidatingAdmissionPolicy" : "MutatingAdmissionPolicy")
+				? pairResources[0]
+				: pairResources[1];
 		if (verb === "replace") {
+			assert.deepEqual(args.slice(4), [
+				"--raw",
+				"/apis/" +
+					group +
+					"/v1/" +
+					kind +
+					"/" +
+					name +
+					"?fieldManager=agent-infra-preview-installer",
+				"-f",
+				"-",
+				"--v=10",
+			]);
 			const previous = state.objects.get(kind);
 			assert.equal(object.metadata.uid, previous.metadata.uid);
 			assert.equal(
@@ -586,6 +617,11 @@ function installation(t, slot = "p2", scenario = {}) {
 			if (state.rejection?.resource === kind) throw state.rejection.error;
 			object.metadata.uid = randomUUID();
 		}
+		state.requests.push([verb, kind]);
+		if (state.loseBefore === kind)
+			throw new Error("request outcome unknown before a visible commit");
+		if (verb === "replace" && state.rejection?.resource === kind)
+			throw state.rejection.error;
 		object.metadata.resourceVersion = String(100 + state.writes.length);
 		state.writes.push([verb, kind]);
 		state.objects.set(kind, object);
@@ -610,7 +646,7 @@ function installation(t, slot = "p2", scenario = {}) {
 					scenario.descriptorPath ?? protectedFiles.descriptor,
 				],
 				{ ...env, ...scenario.env },
-				run,
+				scenario.realCommands ? undefined : run,
 				work,
 			);
 			planDigest = planned.planSha256;
@@ -620,10 +656,11 @@ function installation(t, slot = "p2", scenario = {}) {
 			return main(
 				["install", out, explicitDigest, protectedFiles.descriptor],
 				env,
-				run,
+				scenario.realCommands ? undefined : run,
 				work,
 			);
 		},
+		run,
 	};
 }
 
@@ -666,15 +703,19 @@ async function nativeCreateFailure(
 	reason = "Forbidden",
 	message = "fixture API rejected create",
 	trailingLf = true,
+	resource = resources[1],
+	name = "",
 ) {
+	const action = name ? "replace" : "create";
 	const endpoint =
 		"/apis/" +
 		group +
 		"/v1/" +
-		resources[1] +
+		resource +
+		(name ? "/" + name : "") +
 		"?fieldManager=agent-infra-preview-installer";
 	const server = createServer((req, res) => {
-		assert.equal(req.method, "POST");
+		assert.equal(req.method, action === "create" ? "POST" : "PUT");
 		assert.equal(req.url, endpoint + "&timeout=3s");
 		req.resume();
 		req.on("end", () => {
@@ -722,7 +763,7 @@ async function nativeCreateFailure(
 					"--kubeconfig",
 					config,
 					"--request-timeout=3s",
-					"create",
+					action,
 					"--raw",
 					endpoint,
 					"-f",
@@ -1173,5 +1214,343 @@ test("a prepared replacement rebinds only the approved predecessor objects at th
 			object.metadata.annotations[key + "namespace-uid"],
 			replacement.request.namespaceUid,
 		);
+	}
+});
+
+test("the limited installer supplies only the explicit p2 Agent pair on the existing namespace", (t) => {
+	const { plan, install, state, request } = installation(t, "p2", {
+		request: { admission: "agent" },
+	});
+	state.namespace.metadata.labels[key + "preview-status"] = "ready";
+	state.namespace.metadata.finalizers = [];
+	delete state.namespace.metadata.annotations[key + "p2-prepared-source"];
+	assert.equal(plan().state, "planned");
+	assert.equal(install().state, "supplied");
+	assert.deepEqual(state.writes, [
+		["create", "validatingadmissionpolicies"],
+		["create", "validatingadmissionpolicybindings"],
+	]);
+	const policy = state.objects.get("validatingadmissionpolicies");
+	const binding = state.objects.get("validatingadmissionpolicybindings");
+	assert.equal(
+		policy.metadata.annotations[key + "namespace-uid"],
+		request.namespaceUid,
+	);
+	assert.equal(
+		policy.metadata.annotations[key + "bootstrap-id"],
+		request.installationId,
+	);
+	assert.equal(
+		binding.spec.policyName,
+		"agent-infra-preview-p2-agent-workload-eci",
+	);
+	assert.deepEqual(binding.spec.validationActions, ["Deny"]);
+	assert.equal(install().state, "supplied");
+	assert.equal(state.writes.length, 2);
+});
+
+test("p2 Agent installation validates placement before deployment generates Operations material", async (t) => {
+	for (const enabled of [false, true]) {
+		for (const architecture of ["arm64", "amd65"]) {
+			await t.test(
+				`Operations ${enabled} and architecture ${architecture}`,
+				(t) => {
+					const f = installation(t, "p2", { request: { admission: "agent" } });
+					f.state.approvedValues.configuration = { enabled: true };
+					f.state.genericValues = {
+						operations: { enabled },
+						agentWorkloadScheduling: { architecture },
+					};
+					f.state.certificate = { ingress: { host: "p2.example.test" } };
+					if (architecture === "amd65") {
+						assert.throws(f.plan, /agentWorkloadScheduling.architecture/u);
+						assert.deepEqual(f.state.writes, []);
+						assert.equal(
+							fs.existsSync(join(f.out, "session-eci-plan.json")),
+							false,
+						);
+					} else {
+						assert.equal(f.plan().state, "planned");
+						assert.equal(f.install().state, "supplied");
+						assert.equal(f.state.writes.length, 2);
+						assert.match(
+							f.state.objects.get("validatingadmissionpolicies").spec
+								.validations[0].expression,
+							/"arm64"/u,
+						);
+					}
+				},
+			);
+		}
+	}
+});
+
+test("the p2 Agent installer fails closed on approval, identity, scope and readback drift", async (t) => {
+	for (const slot of ["p1", "p3", "p4", "p5", "prod"])
+		await t.test(slot, (t) => {
+			const f = installation(t, slot, { request: { admission: "agent" } });
+			assert.throws(
+				f.plan,
+				/SESSION_ECI_(INPUT|DESCRIPTOR)_INVALID|SESSION_ECI_DESCRIPTOR_UNVERIFIED/,
+			);
+			assert.deepEqual(f.state.writes, []);
+		});
+	for (const [name, change, error] of [
+		[
+			"implicit ownership",
+			(f) =>
+				delete f.state.approvedValues.agentWorkloadScheduling
+					.manageAdmissionPolicy,
+			/SESSION_ECI_PLACEMENT_INVALID/,
+		],
+		[
+			"invalid architecture",
+			(f) => {
+				f.state.approvedValues.agentWorkloadScheduling.architecture = "amd65";
+			},
+			/SESSION_ECI_(PLACEMENT_INVALID|COMMAND_FAILED)|values don't meet the specifications/u,
+		],
+		[
+			"wrong namespace overlay",
+			(f) => {
+				f.state.certificate = { workloadNamespace: "agent-infra-preview-p1" };
+			},
+			/SESSION_ECI_PLACEMENT_INVALID/,
+		],
+		["extra approval field", () => {}, /SESSION_ECI_INPUT_INVALID/],
+		[
+			"wrong installer",
+			(f) => {
+				f.state.identity = "different-owner";
+			},
+			/SESSION_ECI_INSTALLER_UNVERIFIED/,
+		],
+		[
+			"wrong source",
+			(f) => {
+				f.state.remote = "a".repeat(40);
+			},
+			/SESSION_ECI_SOURCE_UNVERIFIED/,
+		],
+		[
+			"wrong target",
+			(f) => {
+				f.state.namespace.metadata.uid = randomUUID();
+			},
+			/SESSION_ECI_NAMESPACE_UNVERIFIED/,
+		],
+	]) {
+		await t.test(name, (t) => {
+			const f = installation(t, "p2", {
+				request: { admission: "agent" },
+				...(name === "extra approval field"
+					? { approval: { resource: "secrets" } }
+					: {}),
+			});
+			change(f);
+			assert.throws(f.plan, error);
+			assert.deepEqual(f.state.writes, []);
+		});
+	}
+	for (const [name, change, error] of [
+		[
+			"stranger",
+			(object) => delete object.metadata.annotations[key + "agent-eci-plan"],
+			/SESSION_ECI_OBJECT_UNOWNED/,
+		],
+		[
+			"UID drift",
+			(object) => {
+				object.metadata.uid = randomUUID();
+			},
+			/SESSION_ECI_OBJECT_CHANGED/,
+		],
+		[
+			"resourceVersion drift",
+			(object) => {
+				object.metadata.resourceVersion = "1234";
+			},
+			/SESSION_ECI_OBJECT_CHANGED/,
+		],
+		[
+			"wrong policyRef",
+			(object) => {
+				object.spec.policyName = "foreign";
+			},
+			/SESSION_ECI_OBJECT_UNOWNED/,
+		],
+	]) {
+		await t.test(name, (t) => {
+			const original = installation(t, "p2", {
+				request: { admission: "agent" },
+			});
+			original.plan();
+			original.install();
+			const f = installation(t, "p2", {
+				request: {
+					admission: "agent",
+					namespaceUid: original.request.namespaceUid,
+					installationId: original.request.installationId,
+				},
+			});
+			f.state.objects = original.state.objects;
+			f.plan();
+			change(f.state.objects.get("validatingadmissionpolicybindings"));
+			assert.throws(f.install, error);
+			assert.deepEqual(f.state.writes, []);
+		});
+	}
+	for (const [name, change, error, writes] of [
+		[
+			"denied",
+			(f) => {
+				f.state.denyCreate = true;
+			},
+			/SESSION_ECI_INSTALLER_DENIED/,
+			[],
+		],
+		[
+			"unknown create",
+			(f) => {
+				f.state.lose = "validatingadmissionpolicies";
+			},
+			/SESSION_ECI_CREATE_UNKNOWN/,
+			[["create", "validatingadmissionpolicies"]],
+		],
+	]) {
+		await t.test(name, (t) => {
+			const f = installation(t, "p2", { request: { admission: "agent" } });
+			f.plan();
+			change(f);
+			assert.throws(f.install, error);
+			assert.throws(f.install, error);
+			assert.deepEqual(f.state.writes, writes);
+		});
+	}
+});
+
+function agentReplacement(t, options = {}) {
+	const original = installation(t, "p2", { request: { admission: "agent" } });
+	original.plan();
+	original.install();
+	const f = installation(t, "p2", {
+		...options,
+		request: {
+			admission: "agent",
+			installationId: original.request.installationId,
+		},
+	});
+	f.state.objects = structuredClone(original.state.objects);
+	f.state.namespace.metadata.annotations[key + "p2-previous-uid"] =
+		original.request.namespaceUid;
+	const [runId, attempt] = f.request.prepareAttempt.split("/");
+	f.state.replacement = {
+		slot: "p2",
+		namespace: f.state.namespace.metadata.name,
+		oldUid: original.request.namespaceUid,
+		newUid: f.request.namespaceUid,
+		installationId: f.request.installationId,
+		sourceSha: f.request.sourceSha,
+		branchSha256: sha256(f.request.branch),
+		runId,
+		attempt,
+	};
+	return f;
+}
+
+test("an unknown p2 Agent replacement never resends the write against the original UID and revision", (t) => {
+	const f = agentReplacement(t);
+	f.plan();
+	f.state.loseBefore = "validatingadmissionpolicies";
+	assert.throws(f.install, /SESSION_ECI_REPLACE_UNKNOWN/u);
+	delete f.state.loseBefore;
+	assert.throws(f.install, /SESSION_ECI_REPLACE_UNKNOWN/u);
+	assert.deepEqual(f.state.requests, [
+		["replace", "validatingadmissionpolicies"],
+	]);
+	assert.deepEqual(f.state.writes, []);
+});
+
+test("an unknown p2 Agent replacement recovers the same UID when its write becomes visible", (t) => {
+	const f = agentReplacement(t);
+	const originalUid = f.state.objects.get("validatingadmissionpolicies")
+		.metadata.uid;
+	const plan = f.plan();
+	f.state.lose = "validatingadmissionpolicies";
+	assert.throws(f.install, /SESSION_ECI_REPLACE_UNKNOWN/u);
+	delete f.state.lose;
+	assert.deepEqual(f.install(), { ...plan, state: "supplied" });
+	assert.equal(
+		f.state.objects.get("validatingadmissionpolicies").metadata.uid,
+		originalUid,
+	);
+	assert.deepEqual(f.state.requests, [
+		["replace", "validatingadmissionpolicies"],
+		["replace", "validatingadmissionpolicybindings"],
+	]);
+});
+
+test("the actual installer command adapter distinguishes p2 API refusal from unknown responses", async (t) => {
+	const policy = "validatingadmissionpolicies";
+	const binding = "validatingadmissionpolicybindings";
+	const name = "agent-infra-preview-p2-agent-workload-eci";
+	for (const [action, resource, httpCode, errorCode] of [
+		["create", policy, 403, "CREATE_REJECTED"],
+		["create", binding, 403, "CREATE_REJECTED"],
+		["create", binding, 502, "CREATE_UNKNOWN"],
+		["replace", binding, 403, "REPLACE_REJECTED"],
+	]) {
+		await t.test(action + " " + resource + " " + httpCode, async (t) => {
+			const failure = await nativeCreateFailure(
+				t,
+				httpCode,
+				httpCode,
+				httpCode === 403 ? "Forbidden" : "Unavailable",
+				"fixture refusal",
+				true,
+				resource,
+				action === "replace" ? name : undefined,
+			);
+			const f =
+				action === "replace"
+					? agentReplacement(t, { realCommands: true })
+					: installation(t, "p2", {
+							realCommands: true,
+							request: { admission: "agent" },
+						});
+			const original = childProcess.spawnSync;
+			const mock = t.mock.method(
+				childProcess,
+				"spawnSync",
+				(program, args, options) => {
+					try {
+						return {
+							status: 0,
+							stdout: f.run(program, args, options.input),
+							stderr: "",
+						};
+					} catch (error) {
+						if (error !== failure) throw error;
+						return {
+							status: failure.cause.status,
+							stderr: failure.cause.stderr,
+						};
+					}
+				},
+			);
+			syncBuiltinESMExports();
+			try {
+				f.plan();
+				f.state.rejection = { resource, error: failure };
+				assert.throws(f.install, new Error("SESSION_ECI_" + errorCode));
+				delete f.state.rejection;
+				if (httpCode === 403) assert.equal(f.install().state, "supplied");
+				else assert.throws(f.install, /SESSION_ECI_CREATE_UNKNOWN/u);
+			} finally {
+				mock.mock.restore();
+				syncBuiltinESMExports();
+			}
+			assert.equal(childProcess.spawnSync, original);
+		});
 	}
 });

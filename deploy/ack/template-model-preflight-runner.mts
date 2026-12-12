@@ -12,13 +12,12 @@ import { pathToFileURL } from "node:url";
 import { CODEX_SESSION_EXECUTOR_BINDING_ENV, parseCodexSessionExecutorBindingV1 } from "../../packages/agent-runtime/src/codex-session-executor-binding.ts";
 import * as contracts from "../../packages/contracts/src/runtime/index.ts";
 import {createWorkerRuntimeGrantSignerV4} from "../../apps/platform-worker/src/runtime-grant-signer-v4.ts";
-import { modelDependencyCause } from "./preflight-attempts.ts";
 import { templatePreflightExpectedReply } from "./production-template-measurement.ts";
 import { createTemplateExecutionRenewal } from "./template-execution-renewal.mts";
 import { assertTemplatePreflightPlacement, observedPreflightComputeInstance, observedTrialEciInstance, readTemplateServiceToken } from "./template-model-preflight.mjs";
 import { workloadControlResourcesEqualV1, withoutAcsStorageDefaultV1 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
 
-import { qualificationFailure } from "./template-preflight-failure-codes.mjs";
+import { previewPreflightFailure, qualificationFailure } from "./template-preflight-failure-codes.mjs";
 import { sdkContainerResourcesMatch } from "./template-capacity-policy.ts";
 let stage = "configuration";
 let lastHttpStatus: number | undefined;
@@ -27,12 +26,20 @@ const fail = () => { throw new Error("TEMPLATE_REAL_MODEL_PREFLIGHT_REJECTED"); 
 /** A turn passes only when it completes within this window. */
 export const templateTurnSuccessWindowMs = 120_000;
 /**
- * After the window a protected sender keeps the original authority and reads until the Runtime reports a terminal
- * status (ADR-0066). The approved model relay waits up to 600 s for a model response; one more minute covers the
+ * After the window a protected sender keeps its authority and reads until the Runtime reports a terminal status
+ * (engineering Spec 「受保护生产预检的测量提交与恢复」 item 3). The approved model relay waits up to 600 s for a model response; one more minute covers the
  * Runtime recording the failure.
  */
 export const templateTurnTerminalWaitMs = 660_000;
-/** Names a recorded terminal failure by the same rule that grants its retry; other failures keep the generic rejection. */
+/** The model dependency cause of a recorded terminal failure, or undefined when the model dependency is not the cause. */
+function modelDependencyCause(reported: {
+	modelFailureCode?: unknown; modelUnknown?: unknown; overWindow?: unknown; runtimeErrorCode?: unknown;
+}) {
+	if (reported.modelFailureCode === "dependency_unavailable" || reported.modelUnknown === true) return "dependency-unavailable" as const;
+	if (reported.overWindow === true && reported.modelFailureCode === undefined &&
+		(reported.runtimeErrorCode === undefined || reported.runtimeErrorCode === "RUNTIME_DEPENDENCY_UNAVAILABLE")) return "over-window" as const;
+}
+/** Names a recorded terminal failure whose cause a rerun may clear; other failures keep the generic rejection. */
 function failRecorded(recorded: Parameters<typeof modelDependencyCause>[0]): never {
 	const cause = modelDependencyCause(recorded);
 	if (cause === "dependency-unavailable") throw new Error("TEMPLATE_REAL_MODEL_DEPENDENCY_UNAVAILABLE");
@@ -177,6 +184,7 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 		setStage("runtime-receiver");
 		await protection.startForward(pod.metadata.uid);
 	} else if (managedForward) {
+		if (previewDiagnostics) setStage("port-forward");
 		// The preview parent owns the tunnel. A kubectl exec hash check can interrupt an already-open forward.
 		await new Promise<void>((resolve, reject) => {
 			process.once("disconnect", () => reject(new Error("PORT_FORWARD_DISCONNECTED")));
@@ -260,11 +268,12 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 		return JSON.parse(text);
 	}
 	try {
-		setStage("actual-runtime-submit");
+		setStage(previewDiagnostics ? "port-forward" : "actual-runtime-submit");
 		// The probe signer runs on macOS while Host runs in the owned VM. Wait
         // until the already-signed grant is valid there; do not backdate claims
         // or change any Runtime authorization gate/product deadline.
         if (!resume) await waitForHostGrant(grant);
+        if (previewDiagnostics) setStage("actual-runtime-submit");
         if (resume && !Number.isSafeInteger(resume.submittedAt)) fail();
         const submittedAt = resume?.submittedAt ?? Date.now();
 		const original = { sourceCommit: c.sourceCommit, imageDigest: c.imageDigest, frozen, authorizationRecordId, submittedAt };
@@ -330,7 +339,7 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 			let runtimeErrorCode: string | undefined, modelFailureCode: string | undefined;
 			let nativeStopReason: string | undefined, modelFactPhases: string[] | undefined;
 			let replayProtocolCode: string | undefined;
-			// A model operation whose result is unknown counts as a dependency failure even without a code (ADR-0066).
+			// A model operation whose result is unknown counts as a dependency failure even without a code.
 			let modelUnknown = false;
 			// The submit response must not be attributed to a read that never reached HTTP.
 			lastHttpStatus = undefined;
@@ -389,7 +398,10 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 			}
 			fail();
 		}
-		if (accepted.result.status === "cancelled") await rejectTerminal("cancelled", acceptedAt);
+		if (accepted.result.status === "cancelled") {
+			if (previewDiagnostics) setStage("accepted-failed");
+			await rejectTerminal("cancelled", acceptedAt);
+		}
 		if (accepted.result.status === "unknown") {
 			setStage("accepted-failed");
 			await rejectTerminal("unknown", acceptedAt);
@@ -477,7 +489,8 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
         console.log(JSON.stringify({stage:"reply-check",replyLength:reply.trim().length,replyHash:hash(reply.trim())}));
         if(!completed || !cursor || reply.trim()!==templatePreflightExpectedReply) fail();
 		if (modelFacts.length < 1 && (c.driver !== "codex" || sdkBinding)) {
-			protection?.setStage?.("model-facts-readback");
+			if (previewDiagnostics) setStage("model-facts-readback");
+			else protection?.setStage?.("model-facts-readback");
 			const factReader = sdkBinding
 				? await readFile(new URL("./pi-session-proof.cjs", import.meta.url), "utf8")
 				: `const fs=require('node:fs');const found=[];function walk(p,d=0){if(d>7)return;for(const e of fs.readdirSync(p,{withFileTypes:true})){const f=p+'/'+e.name;if(e.isDirectory())walk(f,d+1);else if(e.name.endsWith('.json')&&fs.statSync(f).size<10000000){let x;try{x=JSON.parse(fs.readFileSync(f,'utf8'))}catch{continue}if(x.binding?.agentId===process.argv[2]&&Array.isArray(x.turns))for(const t of x.turns)if(t.executionId===process.argv[1])found.push({status:t.status,facts:(t.operationFacts??[]).filter(f=>f.kind==='model')});}}}walk('/var/lib/agent-runtime');if(found.length!==1||found[0].status!=='completed')process.exit(1);console.log(JSON.stringify(found[0].facts));`;
@@ -526,6 +539,8 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 }
 const qualificationDiagnostics = process.argv.length === 5 && process.argv[3] === "--managed-port-forward" &&
 	process.argv[4] === "--qualification-diagnostics";
+const previewDiagnostics = process.argv.length === 5 && process.argv[3] === "--managed-port-forward" &&
+	process.argv[4] === "--preview-diagnostics";
 const terminalStages = new Set(["accepted-failed", "actual-runtime-events", "model-facts-readback", "sdk-session-readback", "evidence-write"]);
 const podCheckStages = new Set(["ack-pod-image-source-check", "runtime-configuration-check", "runtime-receiver"]);
 
@@ -537,16 +552,19 @@ function qualificationPhase() {
 }
 
 async function preview() {
-	const managedForward = qualificationDiagnostics || process.argv.length === 4 && process.argv[3] === "--managed-port-forward";
+	const managedForward = qualificationDiagnostics || previewDiagnostics || process.argv.length === 4 && process.argv[3] === "--managed-port-forward";
 	if (!managedForward && process.argv.length !== 3) fail();
 	await runTemplatePreflightRuntime(process.argv[2], managedForward);
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)
 preview().catch((error: any) => {
-	if (qualificationDiagnostics) {
+	if (qualificationDiagnostics || previewDiagnostics) {
 		// The parent reads only this dedicated pipe. Runner stdout and stderr are private.
+		const diagnostic = previewDiagnostics
+			? previewPreflightFailure(stage === "port-forward" ? stage : qualificationPhase(), error)
+			: qualificationFailure(qualificationPhase(), error);
 		try {
-			writeSync(4, qualificationFailure(qualificationPhase(), error) + "\n");
+			writeSync(4, diagnostic + "\n");
 		} catch {}
 	} else {
 		console.error(JSON.stringify({status:"failed",code:"TEMPLATE_REAL_MODEL_PREFLIGHT_FAILED",stage,lastHttpStatus,lastProtocolCode,errorName:error.name,causeCode:error.cause?.code,probeLine:error.stack?.split("\n")[2],issues:error.issues?.map((i:any)=>({code:i.code,path:i.path}))}));

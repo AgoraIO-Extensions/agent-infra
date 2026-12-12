@@ -340,6 +340,117 @@ function previewFixture(...attempts) {
 	return { replies, artifacts, imageReceipt, downloads, plan, api, download };
 }
 
+test("mirror plan fits full preview receipts and producer metadata within its deadline", (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "mirror-plan-budget-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const output = join(dir, "plan.json");
+	const preload = join(dir, "fixture.mjs");
+	const registryJob = (attempt) => job("registry_target", attempt);
+	const f = previewFixture(
+		[...allJobs(1), registryJob(1)],
+		[job("build (web)", 2)],
+	);
+	f.imageReceipt("web", 2);
+	f.artifacts.delete(`preview-web-${sha}-1`);
+	f.artifacts.get("preview-source-1").previewSlot = "p1";
+	f.artifacts.set("preview-registry-target-1", {
+		slot: "p1",
+		sourceSha: sha,
+		run: String(run.id),
+		attempt: "1",
+		prefixSha256: "d".repeat(64),
+	});
+	const workflow = ".github/workflows/prepare-preview-images.yml";
+	const pinned =
+		"        run: node deploy/ack/preview-source.ts plan\n  registry_target:\n";
+	f.replies.set(`contents/${workflow}?ref=${executorSha}`, {
+		type: "file",
+		path: workflow,
+		encoding: "base64",
+		size: Buffer.byteLength(pinned),
+		content: Buffer.from(pinned).toString("base64"),
+		sha: createHash("sha1")
+			.update(`blob ${Buffer.byteLength(pinned)}\0${pinned}`)
+			.digest("hex"),
+	});
+	const contents = [...f.artifacts].map(([name, row], i) => {
+		const payload = JSON.stringify(row);
+		const member = name.startsWith("preview-source-")
+			? "preview-source.json"
+			: name.startsWith("preview-registry-target-")
+				? "preview-registry-target.json"
+				: "preview-image.json";
+		return {
+			name,
+			payload,
+			member,
+			id: i + 1,
+			expired: false,
+			digest: digestOf(payload),
+			size_in_bytes: Buffer.byteLength(payload),
+		};
+	});
+	f.replies.set(`${runPath}/artifacts?per_page=100`, [{ artifacts: contents }]);
+	writeFileSync(
+		preload,
+		`
+import childProcess from "node:child_process";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+const metadata = new Map(${JSON.stringify([...f.replies])});
+const contents = ${JSON.stringify(contents)};
+let clock = 0;
+Object.defineProperty(performance, "now", { value: () => clock });
+childProcess.execFileSync = (file, args, options) => {
+	let result, elapsed;
+	if (file === "unzip") {
+		const receipt = contents.find(({payload}) => payload === fs.readFileSync(args[1], "utf8"));
+		result = args[0] === "-Z1" ? receipt.member + "\\n" : receipt.payload;
+		elapsed = 10_000;
+	} else {
+		const route = args.find(arg => arg.startsWith("repos/")).split("/").slice(3).join("/").replace(/\\?per_page=1$/, "");
+		const named = contents.find(({name}) => route.includes("?name=" + name + "&"));
+		const zip = contents.find(({id}) => route === "actions/artifacts/" + id + "/zip");
+		result = zip ? zip.payload : JSON.stringify(named ? { artifacts: [named] } : metadata.get(route));
+		elapsed = named || zip ? 60_000 : 30_000;
+		if (!named && !zip && process.env.MIRROR_FIXTURE_OVERRUN === "yes" &&
+			route.startsWith("contents/")) clock += 60_000;
+	}
+	const allowed = options.timeout;
+	if (allowed < elapsed) {
+		clock += allowed + 1;
+		throw new Error("synthetic timeout");
+	}
+	if (allowed > elapsed) throw new Error("call may exceed its budget");
+	clock += elapsed - 1;
+	return options.encoding ? result : Buffer.from(result);
+};
+syncBuiltinESMExports();
+`,
+	);
+	const runPlan = (overrun) =>
+		spawnSync(
+			process.execPath,
+			["--import", preload, "deploy/release/image-mirror.ts", "plan", output],
+			{
+				env: {
+					PUBLISH_RUN_ID: String(run.id),
+					PUBLISH_ATTEMPT: "2",
+					MIRROR_FIXTURE_OVERRUN: overrun,
+				},
+				encoding: "utf8",
+			},
+		);
+	const success = runPlan("no");
+	assert.equal(success.status, 0, success.stderr);
+	assert.equal(JSON.parse(readFileSync(output, "utf8")).images.length, 10);
+	rmSync(output);
+	const failure = runPlan("yes");
+	assert.equal(failure.status, 1);
+	assert.equal(failure.stderr.trim(), "MIRROR_PLAN_TIMEOUT");
+	assert.throws(() => statSync(output), { code: "ENOENT" });
+});
+
 test("mirror requires a supported slot title and a source receipt for precisely that slot", async () => {
 	const { replies, artifacts, plan } = previewFixture(allJobs(1));
 	const metadata = replies.get(runPath + "/attempts/1");
@@ -2031,6 +2142,35 @@ esac
 		digest,
 	};
 }
+
+test("copy CLI streams logical image names and statuses without registry errors", (t) => {
+	const { result, saved } = runCopyCli(t, {
+		sources: ["first.example/agent-infra"],
+		stderr: "registry.example: 403 DENIED opaque-auth-material",
+	});
+	assert.equal(result.status, 1);
+	assert.equal(saved.status, "failed");
+	const rows = result.stdout.trim().split("\n").map(JSON.parse);
+	assert.deepEqual(
+		rows.filter(({ name }) => name).map(({ name, status }) => [name, status]),
+		[
+			["web", "processing"],
+			["web", "failed"],
+		],
+	);
+	assert(
+		rows
+			.filter(({ name }) => name)
+			.every(
+				({ durationSeconds }) =>
+					Number.isFinite(durationSeconds) && durationSeconds >= 0,
+			),
+	);
+	assert.doesNotMatch(
+		result.stdout + result.stderr,
+		/opaque-auth-material|registry\.example|first\.example/u,
+	);
+});
 
 test("copy accepts the exact protected p2 target and publishes a slot-scoped receipt", (t) => {
 	const { result, saved } = runCopyCli(t, {

@@ -2827,6 +2827,7 @@ test("published historical Workers pass explicit and atomic rollback without a D
 		gate,
 		probe,
 		"deploy/ack/networkpolicy-evidence.ts",
+		"deploy/ack/preview-agent-admission.ts",
 		"deploy/ack/postgres-hba.ts",
 		"deploy/ack/file-storage-secret.ts",
 		"deploy/ack/configuration-mount.ts",
@@ -2854,6 +2855,7 @@ test("published historical Workers pass explicit and atomic rollback without a D
 		"packages/contracts/src/workload/public-network-ranges.ts",
 		// The mirror planner runs from this committed tree with its runtime imports.
 		"deploy/release/image-mirror.ts",
+		"deploy/release/image-mirror-budgets.ts",
 		"deploy/release/preview-artifact.ts",
 		"deploy/ack/preview-slot.ts",
 		"deploy/ack/source-checkout.ts",
@@ -3796,6 +3798,7 @@ test("a headless executor archive must match the real release checkout and its o
 		"node_modules",
 		"packages",
 		"deploy/ack/active-codex-trial.ts",
+		"deploy/ack/preview-agent-admission.ts",
 		"deploy/ack/private-input.ts",
 		"deploy/ack/postgres-hba.ts",
 		"deploy/ack/file-storage-secret.ts",

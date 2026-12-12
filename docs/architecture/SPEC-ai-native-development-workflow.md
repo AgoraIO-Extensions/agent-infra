@@ -378,6 +378,12 @@ Helm revision。预览验收记录槽位、本仓库分支的 source SHA 与该�
 随后由部署负责人按现有网络探针流程采集该 UID 的新鲜证据，提供给正常 `deploy`。
 部署重新校验集群、namespace UID、证据有效期及适用的网络行为。证据缺失、过期或绑定不符时停止业务写入。
 
+p2 启用 Agent Workload ECI 时，私有 Helm 配置须显式声明 `agentWorkloadScheduling.manageAdmissionPolicy: false`。
+既有集群安装者按[预览准入供应](../../deploy/ack/PREVIEW-SESSION-ECI.md#p2-agent-workload-eci)供应
+`agent-infra-preview-p2-agent-workload-eci` 的验证 Policy 和 Binding。发布身份只读核对同一安装的外置归属和候选要求的完整定义，
+核对失败发生在数据库迁移和业务 Helm 写入前。已验证的数据库专用 revision 可作为原地升级的回滚目标。
+p1 沿用原安装者归属合同。p3–p5 和生产各自保留原准入合同。
+
 已完成引导的槽位遇到失败首装并且 Helm 历史已为空时，维护者可在同一受保护 `deploy` 填写 `recovery_target`。
 该输入固定 namespace UID、原状态 Secret UID 和 resourceVersion，且不能与 `replace` 同用。
 执行器用原 `preview` 身份只读核对同一安装、原失败 Apply、历史来源和槽位内完整的业务与 PVC 清单。
@@ -493,7 +499,7 @@ Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 
   GitHub、Registry 和工具下载源都在公网）。标准模板自动发布另放行 `agent-infra-runners` 中
   `agent-infra-deploy` runner 到 `agent-infra` 中由原发布 Service selector 选中的 API Pod，
   仅允许发布 TLS 专用端口。该端口复用原发布 Service、TLS 证书与 CA，现行操作为 `GET status-automatic` 和
-  `POST activate-automatic`。实现下述 Session 算力恢复投影时，仅在同一端口增加该用途的具名只读操作。
+  `POST activate-automatic`。Session 算力恢复与普通生产部署核对各使用同一端口上的具名只读操作。
   原 Worker 发布端口、其他 Pod 端口、节点、VPC 内服务和云元数据服务继续拒绝。
   CI 的 ECI 机池不与它共用 namespace 或标签。
   执行器属于 [§10.1](#101-ack-镜像缓存部署) 所说的受控 ACK 运维身份。
@@ -528,6 +534,11 @@ Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 
   结论在实际移除时仍有效，才能撤去所涉及的恢复条件；不可读、跨副本不一致或漂移按工程合同处理。
   原审批理由和生产写入队列保持不变，审批无法代替存量事实。实现和采用在后续受保护源完成，本规则
   交付的是工程合同，接口、私有配对、生产测量、ACS 发布及现场验收各有独立证据。
+- **普通生产部署核对**按[工程 Spec §10.4.3](SPEC-agent-infra-M1-engineering-architecture.md#1043-普通生产部署只读核对)
+  使用发布 TLS 通道。普通部署 Plan 和 Apply 写前审批复核读取两套迁移账本与在途 Execution 数量。
+  普通 Apply 后 Verify 和独立 Verify 核对目标 revision 所有预期 Ready Worker 的实装配置与容量证据。
+  专用身份只走受限操作，未采用该能力、认证失败或实装证据不符时停止。数据库单项不可读沿原审批规则。
+  首次采用该能力沿原发布流程，确认具名 revision 支持该能力后再切专用身份。
 - **部署后发布续做**。已有 `deploy` 支持按原正式运行 ID 和 attempt 恢复已应用 Helm、
   已通过 smoke、在模板发布阶段失败的运行。Plan 从 GitHub 回读同 attempt 成功准入的
   Candidate、Plan、Apply 和原审批结果，核对制品完整性及原执行身份。原制品未保存逐模板计划时，
@@ -619,10 +630,9 @@ Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 
   migration Hooks。部署计划读取该环境在集群中保存的模板验证与容量结果，核对发布来源、目标环境、
   模板及保留镜像的 digest、完整容量配置和证据内容。已有生产结果须与当前 revision 的实装配置匹配方可导入。
   Apply 在既有审批后按 [§10.3.4](#1034-plan-与-apply-的分工) 补齐缺失或失效的测量并写入。
-  运行期间的真实补测须按[工程 Spec 测量提交与恢复](SPEC-agent-infra-M1-engineering-architecture.md#受保护生产预检的测量提交与恢复)
-  在既有受保护 `preflight-results` 提交前持久保存意图，以 CAS 约束并发并保存原结果。
-  旧发送者到新协议的切换已按工程合同完成；账本带切换边界记录时，没有记录的 tuple 不再逐版本对账旧测量。
-  新 Plan 或 workflow 须先检查原意图、已记录结果与 `unknown` 范围。仍未知时沿原尝试查证或保持未知状态，重试按工程合同执行。
+  运行期间的真实补测按[工程 Spec 测量提交与恢复](SPEC-agent-infra-M1-engineering-architecture.md#受保护生产预检的测量提交与恢复)
+  每次运行登记新的尝试，并在既有受保护 `preflight-results` 记录其终态；之前的尝试失败或结果不明时在上限内重测，
+  结果只由测量它的运行在正式完整 diff 通过后采用。旧发送者到新协议的切换已按工程合同完成。
   真实验证、容量采用与适用网络证据沿原门禁。
 - **部署仓库目录**：本仓库在 Helm 部署仓库只使用顶层目录 `agent-infra/`；集群内 runner 与监控的部署输入分别位于
   `agent-infra/runners/` 与 `agent-infra/observability/`。`environments/` 与 `.secrets/`
@@ -792,13 +802,20 @@ Plan 绑定的执行器提交、App 源提交、发布回执、部署仓库提�
 1. 按 [§10.3](#103-生产部署执行器)「源码传输」选定执行器，解析版本、发布回执与生产已部署 revision；
 2. 按「部署输入」固定部署仓库提交，完成「部署仓库目录」检查；
 3. 生成环境输入与渲染输出，渲染 chart；需要补测时，这份渲染只用于预检和本节的离线检查，不是正式发布清单；
-4. 模板预检中不写集群的部分：预检 Pod 的渲染，以及它与受保护装配的比对；
+4. 模板预检中不写集群的部分：预检 Pod 的渲染，以及它与受保护装配的比对。生产测量 job 仍由部署仓库的预检入口构造，
+   预检命令批迁入本仓库之前，这一项在 Apply 第 4 步登记补测意图之前完成，迁移后在 Plan 完成；
 5. 镜像绑定：渲染中各模板与组件引用的镜像与发布回执一致；
 6. 本次部署所需的镜像缓存组数量不超过上限；
 7. 按 [§10.4](#104-标准镜像同步) 核对渲染引用的每个 digest 都已存在于内部 Registry；
-8. 读取集群中保存的模板验证与容量结果，核对可导入的已有结果，标出需要补测的项；
+8. 读取集群中保存的模板验证与容量结果，核对可导入的已有结果，标出需要补测的项；需要补测的项按测量合同核对切换边界与尝试上限；
 9. 测量齐备时生成正式完整 diff；需要补测时不生成正式完整 diff，只报告预检状态、需要补测的项与镜像核对结果；
 10. 按「审批模式」判断是否需要批准。
+
+Plan 回执的 `offlineChecks` 按完成顺序列出本次 Plan 完成的检查：`deployment-repository`（第 2 项）、`executor`
+（第 1 项，解析版本、发布回执与 revision 之后才确定本次运行的执行器）、`render`、`image-bindings`、`cache-groups`
+（第 3、5、6 项，由同一次预检渲染完成）、`preflight-results`（第 8 项）、`registry`（第 7 项）、`diff`（第 9 项，仅在
+测量齐备时）与 `approval`（第 10 项）。每项在完成时记入，某项失败时回执保留已完成的项，失败步骤的错误码按
+[§10.3](#103-生产部署执行器)「回执」列出；内部 Registry 缺少渲染引用的 digest 时以 `DEPLOY_IMAGE_REGISTRY_MISSING` 结束。
 
 依赖集群现场状态或正式发布清单的门禁不是上述离线检查，不前移。Plan 照常执行其中能执行的部分，但它的结论不能代替
 Apply 写入前的检查：「审批模式」的批准后只读复检，「Session 算力恢复存量」在首次相关写入前按原 Plan 重查，
@@ -806,18 +823,33 @@ Apply 写入前的检查：「审批模式」的批准后只读复检，「Sessi
 [历史撤销回执 bundle](../../deploy/ack/PRODUCTION-DEPLOY.md#历史撤销回执-bundle) 的完整依赖复核。现场事实或正式清单
 与 Plan 不一致时，按各自规则在写入前停止。
 
-Apply 不重做第 3–7 项，按顺序执行：
+Apply 不重做执行器在 Plan 完成的第 3、5–7 项，按顺序执行：
 
 1. 核对执行器提交、App 源提交、发布回执、部署仓库提交、生产 revision 与部署身份仍是 Plan 绑定的那一份，部署仓库
    `main` 之后的改动按「部署输入」处理；任一不一致时拒绝写入，须重新派发；
 2. 按「审批模式」做批准后、写入前的只读复检，并按上段重查依赖现场状态的门禁；
 3. 按「密钥基准」同步并回读集群副本；
-4. 备齐结果：取 Plan 核对通过的已有结果；Plan 标出需要补测时，用 Plan 渲染并比对过的预检 Pod，按「部署输入」引用的
-   测量合同真实补测，并重新核对测量门禁。补测意图与审计按该合同处理，本步尚不把结果采用到预检结果库
-   `production-preflight-results`；
-5. 用同一输入和测量结果生成正式发布清单，执行正式完整 diff 与上段针对正式清单的门禁和依赖检查。全部通过后，才把
-   第 4 步的已有结果与补测结果持久采用到预检结果库，再写入 Helm，执行 `verify` 并回读已部署的 Helm revision。
-   检查失败时停止，预检结果库保持原状，正式写入不开始。
+4. 备齐结果：取 Plan 核对通过的已有结果；Plan 标出需要补测时，先按「部署输入」引用的测量合同回收遗留的预检 Pod，
+   再真实补测，并重新核对测量门禁。每个 tuple 登记本运行的新尝试，之前的尝试失败或结果不明时在上限内重测。受保护
+   预检工具在为一项测量登记尝试之前渲染预检 Pod 并与受保护装配比对（上文第 4 项），不一致时以
+   `PREFLIGHT_PROTECTED_APP_DRIFT` 停止，不为该项登记尝试、不提交模型请求。比对逐项进行，同次 Apply 中先完成的
+   其他测量的尝试留在账本，未采用的结果在重跑时重测。本步尚不把结果采用到预检结果库 `production-preflight-results`；
+5. 用同一输入和测量结果生成正式发布清单，执行正式完整 diff，再重做第 2 步的写前复检并确认密钥基准。有补测时这次
+   复检不含模板 publication 是否已准备，管理员才能用本运行的测量准备 publication；没有补测时为完整复检。通过后才把
+   第 4 步的已有结果与本运行的补测结果持久采用到预检结果库；此前任一检查失败时停止，预检结果库保持原状。采用不表示
+   publication 已准备或可以发布：写入 Helm 前仍须通过完整复检（含 publication 已准备）与上段针对正式清单的门禁和依赖
+   检查，再写入 Helm，执行 `verify` 并回读已部署的 Helm revision。这时失败，正式写入不开始，已采用的结果保留，之后的
+   运行按测量合同复用。
+
+部署仓库提供的私有入口迁入本仓库之前，Apply 调用的 `preflight-manifest`、`gate`、`preflight` 与 `deploy` 仍在内部
+执行渲染及其中的镜像绑定、缓存组检查和内部 Registry 核对，这些检查不是上述重做：`preflight-manifest` 为第 4、5 步
+重新生成同一输入的预检渲染，`gate` 内的检查属于「审批模式」的批准后只读复检，`preflight` 内的检查属于测量合同，
+`deploy` 内的检查属于正式发布清单的门禁。「不重做」只指执行器自己在 Plan 完成的检查；这些入口随各自命令批迁入
+本仓库后再按本节划分。
+
+预览槽位的写入没有 Plan 与审批，按同一划分：写入 job 在创建 registry pull Secret、补测与 Helm 写入之前完成预检渲染
+及其中的镜像绑定、缓存组与内部 Registry 核对，补测后的正式渲染按正式清单门禁再核对一次。槽位初始化先于这次渲染，
+因为渲染绑定槽位的 namespace UID。
 
 `deploy` 的续做、管理员准备与前进发布另有「部署后发布续做」与 [§10.3.3](#1033-标准模板发布的管理员准备与前进发布)
 的规则，与本节不同之处以它们为准。
