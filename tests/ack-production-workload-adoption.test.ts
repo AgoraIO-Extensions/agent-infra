@@ -173,6 +173,57 @@ test("installation rendering preserves the existing TLS Service, CA and Director
 	);
 });
 
+test("installation rendering reads the ordinary switch through production YAML merge keys", async (t) => {
+	const { renderProductionWorkloadCandidate } = await import(
+		"../deploy/ack/production-workload-adoption.ts"
+	);
+	const directory = mkdtempSync(join(tmpdir(), "workload-merged-values-"));
+	t.after(() => rmSync(directory, { recursive: true, force: true }));
+	writeFileSync(join(directory, "values-prod.yaml"), "{}");
+	writeFileSync(
+		join(directory, "values-generic-chart-prod.yaml"),
+		[
+			"ordinaryProductionReadback:",
+			"  <<: {enabled: true}",
+			`  namespaceUid: ${namespaceUid}`,
+			`  directoryTokenSecretName: ${readback.directoryTokenSecretName}`,
+			"",
+		].join("\n"),
+	);
+	const { objects } = renderProductionWorkloadCandidate({
+		app: directory,
+		work: directory,
+		namespaceUid,
+		serverVersion: "v1.36.1",
+		kubeconfig: join(directory, "kubeconfig"),
+		installer: {
+			chart,
+			renderValues: () =>
+				JSON.stringify({
+					...productionChartValues(),
+					deploymentRelease: release,
+					automaticTemplatePublication: tls,
+				}),
+			requireUnchanged: () => {},
+		},
+	});
+	assert.ok(
+		objects.some(
+			({ kind, metadata }) =>
+				kind === "Deployment" &&
+				metadata.name === "agent-infra-worker" &&
+				metadata.annotations?.[annotation],
+		),
+	);
+	assert.ok(
+		objects.some(
+			({ kind, metadata }) =>
+				kind === "Service" &&
+				metadata.name === "agent-infra-template-publication",
+		),
+	);
+});
+
 test("workload admission uses the current installation, exact candidate, and retained rollback content", async (t) => {
 	const { prepareProductionWorkloadAdoption } = await import(
 		"../deploy/ack/production-workload-adoption.ts"
@@ -371,6 +422,125 @@ else process.exit(3);
 		[installationValue(14, sourceSha)]: sourceSha,
 		[installationValue(10, oldSha)]: oldSha,
 	});
+	await t.test(
+		"a real database-only bootstrap archive grants no Worker annotation or legacy removal",
+		() => {
+			const bootstrap = {
+				...oldValues,
+				bootstrap: { databaseOnly: true },
+				postgres: { enabled: true },
+			};
+			const rendered = render(bootstrap, [
+				"--set-string",
+				"workloadNamespace=agent-infra",
+			]);
+			assert.equal(rendered.status, 0);
+			assert.match(
+				rendered.stdout,
+				/kind: StatefulSet[\s\S]*?name: agent-infra-postgres/u,
+			);
+			assert.doesNotMatch(rendered.stdout, /agent-infra-worker/u);
+			const state = structuredClone(installation);
+			state.rows.unshift({ revision: 1, status: "superseded" });
+			Object.assign(state.archives, {
+				"1": {
+					record: releaseRecord(1, "superseded", "Install complete"),
+					config: bootstrap,
+					manifest: rendered.stdout,
+				},
+			});
+			write(state);
+			const withBootstrap = prepare();
+			assert.deepEqual(
+				withBootstrap.workerAnnotationVariable,
+				prepared.workerAnnotationVariable,
+			);
+			assert.equal(
+				withBootstrap.workerAnnotationExpression,
+				prepared.workerAnnotationExpression,
+			);
+			const legacy = structuredClone(state);
+			for (const archived of [legacy.archives["10"], legacy.archives["12"]]) {
+				archived.config.ordinaryProductionReadback.enabled = false;
+				const entry = JSON.parse(archived.manifest);
+				delete entry.metadata.annotations[annotation];
+				archived.manifest = JSON.stringify(entry);
+			}
+			Reflect.deleteProperty(legacy.live.metadata.annotations, annotation);
+			write(legacy);
+			const adoption = prepare();
+			assert.ok(adoption.workerAnnotationVariable);
+			assert.deepEqual(
+				JSON.parse(adoption.workerAnnotationVariable.expression),
+				{
+					[installationValue(14, sourceSha)]: sourceSha,
+				},
+			);
+			const malformed = structuredClone(state);
+			Object.assign(malformed.archives, {
+				"1": {
+					record: releaseRecord(1, "superseded", "Install complete"),
+					config: oldValues,
+					manifest: rendered.stdout,
+				},
+			});
+			write(malformed);
+			assert.throws(prepare, /DEPLOY_PRODUCTION_WORKLOAD_ADOPTION_UNPROVEN/u);
+		},
+	);
+	await t.test(
+		"only the actual last ten can grant a rollback annotation, while earlier archives remain bound",
+		() => {
+			const state = structuredClone(installation);
+			state.rows.unshift(
+				{ revision: 1, status: "superseded" },
+				{ revision: 2, status: "superseded" },
+				{ revision: 3, status: "superseded" },
+				...Array.from({ length: 6 }, (_, index) => ({
+					revision: index + 4,
+					status: "failed",
+				})),
+			);
+			Object.assign(
+				state.archives,
+				Object.fromEntries(
+					[1, 2, 3].map((revision) => [
+						String(revision),
+						{
+							record: releaseRecord(
+								revision,
+								"superseded",
+								revision === 3 ? "Rollback to 1" : "Upgrade complete",
+							),
+							config: oldValues,
+							manifest: JSON.stringify(
+								worker(revision === 3 ? 1 : revision, oldSha),
+							),
+						},
+					]),
+				),
+			);
+			write(state);
+			const bounded = prepare();
+			assert.ok(bounded.workerAnnotationVariable);
+			assert.deepEqual(
+				JSON.parse(bounded.workerAnnotationVariable.expression),
+				{
+					[installationValue(14, sourceSha)]: sourceSha,
+					[installationValue(10, oldSha)]: oldSha,
+					[installationValue(1, oldSha)]: oldSha,
+				},
+			);
+			const archived = state.archives as Record<string, { manifest: string }>;
+			archived["2"].manifest += "\n# changed out-of-window history";
+			write(state);
+			assert.throws(
+				bounded.requireUnchanged,
+				/DEPLOY_PRODUCTION_WORKLOAD_ADOPTION_UNPROVEN/u,
+			);
+		},
+	);
+	write(installation);
 	prepared.requireUnchanged();
 	const changedAfterPreparation = structuredClone(installation);
 	changedAfterPreparation.archives["10"].manifest += "\n# changed history";
@@ -399,8 +569,41 @@ else process.exit(3);
 			[installationValue(14, sourceSha)]: sourceSha,
 		},
 	);
+	await t.test(
+		"first adoption binds the approved Directory reference and publication identity",
+		() => {
+			for (const mutate of [
+				(config: typeof values) => {
+					config.ordinaryProductionReadback.directoryTokenSecretName =
+						"other-directory";
+				},
+				(config: typeof values) => {
+					config.automaticTemplatePublication.secretRef.name =
+						"other-publication";
+				},
+				(config: typeof values) => {
+					config.automaticTemplatePublication.secretRef.key = "other-key.json";
+				},
+			]) {
+				const drift = structuredClone(disabledInstall);
+				mutate(drift.candidate.config);
+				write(drift);
+				assert.throws(prepare, /DEPLOY_PRODUCTION_WORKLOAD_ADOPTION_UNPROVEN/u);
+			}
+		},
+	);
 
 	for (const mutation of [
+		(state: typeof installation) => {
+			state.archives[
+				"12"
+			].config.ordinaryProductionReadback.directoryTokenSecretName =
+				"other-directory";
+			state.archives[
+				"10"
+			].config.ordinaryProductionReadback.directoryTokenSecretName =
+				"other-directory";
+		},
 		(state: typeof installation) => {
 			state.candidate.manifest = JSON.stringify(worker(13, sourceSha));
 		},

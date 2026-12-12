@@ -2,11 +2,12 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { parse, parseAllDocuments } from "yaml";
+import { parseAllDocuments } from "yaml";
 import {
 	ordinaryManifestRevision,
 	type OrdinaryManifestArchive,
 } from "./ordinary-manifest-revision.ts";
+import { parseProductionEnvironmentValues } from "./production-evaluation-input.ts";
 
 const release = "agent-infra";
 const dedicatedHistory = "agent-infra-helm-history";
@@ -15,6 +16,9 @@ const installation = "agent-infra.agora.io/ordinary-readback-installation";
 const namespaceKey = "AGENT_INFRA_ORDINARY_READBACK_NAMESPACE_UID";
 const sourceKey = "AGENT_INFRA_ORDINARY_READBACK_SOURCE_SHA";
 const publicationService = "agent-infra-template-publication";
+const postgres = "agent-infra-postgres";
+// Both production history namespaces use the private rollback command's last-ten window.
+const rollbackWindow = 10;
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u;
 const sha = /^[a-f0-9]{40}$/u;
 const workloadKinds = new Set(["Deployment", "StatefulSet", "Pod", "Job"]);
@@ -45,6 +49,8 @@ type Document = {
 	spec?: Record<string, unknown>;
 };
 type ReleaseValues = {
+	bootstrap?: { databaseOnly?: boolean };
+	postgres?: { enabled?: boolean };
 	ordinaryProductionReadback?: {
 		enabled?: boolean;
 		namespaceUid?: string;
@@ -54,6 +60,7 @@ type ReleaseValues = {
 	automaticTemplatePublication?: {
 		enabled?: boolean;
 		origin?: string;
+		secretRef?: { name?: string; key?: string };
 		clusterTLS?: {
 			caConfigMapName?: string;
 			serverSecretName?: string;
@@ -140,20 +147,32 @@ function renderCandidate(input: Input) {
 	const sourceLayers = files.map((path) => readFileSync(path, "utf8"));
 	const values = installer.renderValues(app, ["--preflight-pending"]);
 	const generated = json<ReleaseValues>(values);
+	let environment: ReleaseValues[];
+	try {
+		environment = sourceLayers.map((source) => parseProductionEnvironmentValues(source) ?? {});
+	} catch {
+		throw unavailable();
+	}
 	let ordinary = false;
+	let directoryTokenSecretName: string | undefined;
 	for (const { ordinaryProductionReadback: layer } of [
-		...sourceLayers.map((source) => parse(source) ?? {}),
+		...environment,
 		generated,
 	] as ReleaseValues[]) {
 		if (layer === undefined) continue;
 		if (layer === null) {
 			ordinary = false;
+			directoryTokenSecretName = undefined;
 			continue;
 		}
 		if (typeof layer !== "object" || Array.isArray(layer)) throw unavailable();
 		if (layer.enabled !== undefined) {
 			if (typeof layer.enabled !== "boolean") throw unavailable();
 			ordinary = layer.enabled;
+		}
+		if (layer.directoryTokenSecretName !== undefined) {
+			directoryTokenSecretName = typeof layer.directoryTokenSecretName === "string" ?
+				layer.directoryTokenSecretName : undefined;
 		}
 	}
 	const args = [...files.flatMap((path) => ["-f", path]), "-f", "-", ...productionWorkloadRenderFlags(ordinary)];
@@ -164,6 +183,7 @@ function renderCandidate(input: Input) {
 	const objects = documents(manifest);
 	const candidateWorker = named(objects, "Deployment", worker);
 	if (ordinary) {
+		if (!directoryTokenSecretName) throw unavailable();
 		validateWorkerAnnotation(candidateWorker, namespaceUid, generated.deploymentRelease?.source, 1);
 		publicationPorts(objects);
 	}
@@ -173,7 +193,7 @@ function renderCandidate(input: Input) {
 			throw unavailable();
 	};
 	requireUnchanged();
-	return { objects, ordinary, values, args, generated, requireUnchanged };
+	return { objects, ordinary, directoryTokenSecretName, values, args, generated, requireUnchanged };
 }
 
 /** Shared by workload and cache installers after the existing installer source check. */
@@ -208,9 +228,11 @@ function publicationPorts(objects: Document[]) {
 function tlsConfiguration(values: ReleaseValues) {
 	const configured = values.automaticTemplatePublication;
 	const tls = configured?.clusterTLS;
+	const identity = configured?.secretRef;
 	if (configured?.enabled !== true || tls?.deployerPort !== true ||
-		!configured.origin || !tls.caConfigMapName || !tls.serverSecretName) throw unavailable();
-	return [configured.origin, tls.caConfigMapName, tls.serverSecretName];
+		!configured.origin || !tls.caConfigMapName || !tls.serverSecretName ||
+		!identity?.name || !identity.key) throw unavailable();
+	return [configured.origin, tls.caConfigMapName, tls.serverSecretName, identity.name, identity.key];
 }
 
 export function productionWorkerAnnotationPolicy(values: readonly string[], allowLegacy: boolean) {
@@ -334,15 +356,20 @@ export function prepareProductionWorkloadAdoption(input: Input) {
 	const archives = readArchives();
 	const active = activeRevision === undefined ? undefined : archives.get(activeRevision);
 	if (!active) throw unavailable();
+	const rollbackRevisions = new Set(historyRows.slice(-rollbackWindow).map(({ revision }) => revision));
 	const revision = (historyRows.at(-1)?.revision ?? 0) + 1;
 	const dryRun = json<HelmRecord>(command("helm", [
 		"--kubeconfig", kubeconfig, "-n", history, "upgrade", release, installer.chart,
 		"--dry-run=server", "--hide-secret", "--reset-values", "-o", "json", ...candidate.args,
 	], candidate.values));
+	const currentReadback = active.values.ordinaryProductionReadback;
 	if (dryRun.name !== release || dryRun.namespace !== history || dryRun.version !== revision ||
 		dryRun.info?.status !== "pending-upgrade" ||
 		dryRun.config?.ordinaryProductionReadback?.enabled !== true ||
 		dryRun.config.ordinaryProductionReadback.namespaceUid !== namespaceUid ||
+		dryRun.config.ordinaryProductionReadback.directoryTokenSecretName !== candidate.directoryTokenSecretName ||
+		(currentReadback?.enabled === true &&
+			currentReadback.directoryTokenSecretName !== candidate.directoryTokenSecretName) ||
 		!isDeepStrictEqual(dryRun.config.deploymentRelease?.source, candidate.generated.deploymentRelease?.source) ||
 		!isDeepStrictEqual(tlsConfiguration(dryRun.config), tlsConfiguration(active.values)))
 		throw unavailable();
@@ -352,14 +379,27 @@ export function prepareProductionWorkloadAdoption(input: Input) {
 	const approved = [next];
 	let allowLegacy = false;
 	for (const archive of archives.values()) {
-		const implementation = named(documents(archive.manifest), "Deployment", worker);
+		const objects = documents(archive.manifest);
+		if (archive.values.bootstrap?.databaseOnly === true) {
+			// The initial database-only Helm install has no Worker or eligible Worker rollback state.
+			if (archive.version !== 1 || archive === active ||
+				archive.values.postgres?.enabled !== true || objects.some(({ kind, metadata }) =>
+					workloadKinds.has(kind) && (kind !== "StatefulSet" || metadata?.name !== postgres),
+				)) throw unavailable();
+			named(objects, "StatefulSet", postgres);
+			named(objects, "Service", postgres);
+			continue;
+		}
+		const implementation = named(objects, "Deployment", worker);
 		const stored = implementation.metadata.annotations?.[installation];
+		const eligible = archive === active || rollbackRevisions.has(archive.version);
 		if (archive.values?.ordinaryProductionReadback?.enabled === true) {
 			const contentRevision = ordinaryManifestRevision(archive, (previous) => archives.get(previous));
-			approved.push(validateWorkerAnnotation(implementation, namespaceUid, archive.values.deploymentRelease?.source, contentRevision));
+			const value = validateWorkerAnnotation(implementation, namespaceUid, archive.values.deploymentRelease?.source, contentRevision);
+			if (eligible) approved.push(value);
 		} else {
 			if (stored !== undefined) throw unavailable();
-			allowLegacy = true;
+			if (eligible) allowLegacy = true;
 		}
 		if (archive === active && stored !== installed.ordinary) throw unavailable();
 	}
