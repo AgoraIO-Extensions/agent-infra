@@ -379,6 +379,12 @@ Helm revision。预览验收记录槽位、本仓库分支的 source SHA 与该�
 随后由部署负责人按现有网络探针流程采集该 UID 的新鲜证据，提供给正常 `deploy`。
 部署重新校验集群、namespace UID、证据有效期及适用的网络行为。证据缺失、过期或绑定不符时停止业务写入。
 
+p2 启用 Agent Workload ECI 时，私有 Helm 配置须显式声明 `agentWorkloadScheduling.manageAdmissionPolicy: false`。
+既有集群安装者按[预览准入供应](../../deploy/ack/PREVIEW-SESSION-ECI.md#p2-agent-workload-eci)供应
+`agent-infra-preview-p2-agent-workload-eci` 的验证 Policy 和 Binding。发布身份只读核对同一安装的外置归属和候选要求的完整定义，
+核对失败发生在数据库迁移和业务 Helm 写入前。已验证的数据库专用 revision 可作为原地升级的回滚目标。
+p1 沿用原安装者归属合同。p3–p5 和生产各自保留原准入合同。
+
 已完成引导的槽位遇到失败首装并且 Helm 历史已为空时，维护者可在同一受保护 `deploy` 填写 `recovery_target`。
 该输入固定 namespace UID、原状态 Secret UID 和 resourceVersion，且不能与 `replace` 同用。
 执行器用原 `preview` 身份只读核对同一安装、原失败 Apply、历史来源和槽位内完整的业务与 PVC 清单。
