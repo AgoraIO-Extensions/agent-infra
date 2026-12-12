@@ -12,6 +12,8 @@ export const productionTemplatePreflightFailureCodes = new Set([
 	"EXECUTOR_CAPACITY_INPUT_INVALID",
 	"EXECUTOR_CAPACITY_PLACEMENT_INVALID",
 	"EXECUTOR_INSTANCE_DRIFT",
+	// Layout codes: engineering Spec 「预检 Pod 布局回读」. CONTAINER_KEYS and IMAGE_PULL_SECRETS are no longer thrown (#5507);
+	// they stay so this list keeps matching the deployment repository's fixed layout-code list (#5475).
 	"EXECUTOR_LAYOUT_DRIFT",
 	"EXECUTOR_LAYOUT_DRIFT_CONTAINERS",
 	"EXECUTOR_LAYOUT_DRIFT_CONTAINER_ENV",
