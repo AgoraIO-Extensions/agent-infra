@@ -335,7 +335,7 @@ Issue（例如运维清理、部署配置）在操作完成并取证后关闭，
 
 Daily 验收会话是负责人开启、专门执行现场验收的主会话，由该对话上的 Codex Desktop 定时任务在北京时间 10:00–22:00
 每小时叫醒一次，每次按当前状态判断，设置见 [deliver](../../.agents/skills/deliver/DAILY.md)。当日候选是当天第一次唤醒时最近一次
-成功的定时 Daily Gate 的受测提交，当天不再更换。任一生产写入（deploy、rollback、accept、retirement-apply、agent-volume-apply）进行中或排队时本次结束。生产版本按最近一次成功的
+成功的定时 Daily Gate 的受测提交，当天不再更换。任一生产写入（deploy、rollback、accept 与 [§10.3.5](#1035-具名-agent-卷回收维护) 的 agent-volume-apply）进行中或排队时本次结束。生产版本按最近一次成功的
 deploy 或 rollback 判断；不包含当日候选时，它派发布 Agent 为该提交发版，之后的唤醒中重复派单，由发布 Agent 续做，已有版本 tag 时
 不另打 tag。部署链失败或该版本发布、同步失败时派发布 Agent 排查，本次发版记为失败；最近一次版本变更是 rollback 时不发版，等出现新的
 成功 deploy。发版完成、失败、暂停，或到北京时间 18:00 仍未完成时，在当前生产版本上执行验收轮，同一生产版本每天一次；只能在预览
@@ -582,9 +582,7 @@ Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 
   App 源提交的干净检出；私有入口修改前，这两项门禁随 App 源提交，其修复随新 tag 生效，改为派单提交见
   [#5530](https://github.com/AgoraIO-Extensions/agent-infra/issues/5530)。
   受保护预检工具使用 App 源提交渲染的预检 Pod，并按 [§10.3.4](#1034-plan-与-apply-的分工) 与受保护装配比对。
-  `status`、`rollback`、具名退场与 Agent 卷运维不从 App 源提交加载模块，`rollback` 的发布检查使用派单提交的 chart。
-  Plan 与 Apply 分两次派发的具名退场与具名 Agent 卷回收，Apply 的派单提交还须等于所确认 Plan 记录的执行器提交，
-  见下文各自条目；对 main 最新提交的上述放宽不替代这一绑定。
+  `status` 与 `rollback` 不从 App 源提交加载模块，`rollback` 的发布检查使用派单提交的 chart。
   派单提交须能读取已发布 App 源的上述模块。不同派单提交的执行器先后读写同一份集群内状态，
   例如预检结果库、密钥基准与部署日志；改变这些格式时，须让较旧的执行器拒绝新格式。
   App source 的已验证签名提交从 GitHub API 取得原始签名 payload，重建 commit object 后必须匹配
@@ -675,7 +673,7 @@ Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 
   逐文件核对集群回读与基准字节一致后，正式渲染读取回读副本。独立验证按 Helm revision 记录的基准摘要与目录布局读取集群副本，同时恢复该次部署来源的环境配置。专用 Secret 保存当前及可回滚 revision 的基准。
   预检证据、已采纳的模板验证与实测容量结果独立保存。同步回执只列变化的相对路径和 SHA-256，
   删除项记录原内容摘要。
-- **命令**：开放 `diff`、`deploy`、`verify`、`status`、`accept` 冒烟、`rollback` 及以下具名运维入口。
+- **命令**：开放 `diff`、`deploy`、`verify`、`status`、`accept` 冒烟、`rollback` 与 [§10.3.2](#1032-外部服务管理验收接收端恢复) 的 `receiver-permission-check`。具名 Agent 卷回收不在部署 workflow 中，见 [§10.3.5](#1035-具名-agent-卷回收维护)。
   `deploy` 的管理员准备和前进发布适用 [§10.3.3](#1033-标准模板发布的管理员准备与前进发布)。
   `destroy` 继续由部署负责人人工执行。其余运维命令（`publication-status`、`publication-resume`、
   `reconcile-status`、`scanner`、`warm-nodes`、`cache-plan`、`test`）同样由部署负责人人工执行，
@@ -689,23 +687,9 @@ Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 
   3. 本次部署会滚动 API 或 Worker，且部署前只读检查到进行中（submitted 或 processing）的会话执行。
      检查只报告数量，不输出 Session 或 Execution 标识；检查失败按需要批准处理。
   4. [§10.3.3](#1033-标准模板发布的管理员准备与前进发布) 的管理员准备或前进发布。
-- **具名旧预检接收者退场**仅覆盖 #5209 固定的两项 Pod UID。独立 `retirement-plan` 只读验证现行安装、
-  目标、保留依赖和原证据，通过原生制品呈现未决状态。发布负责人取得用户对该具体制品的明确确认后，
-  单独触发 `retirement-apply` 并经过 `production-approval`。Apply 同时回读已确认制品、派单提交、
-  私有环境提交、原生产身份和权限。Apply 的派单提交必须等于已确认 Plan 记录的执行器提交，不一致时拒绝，
-  须重新 Plan 并取得用户对新制品的确认；「源码传输」对 main 最新提交的放宽不替代这一绑定。Plan 与 Apply
-  各自运行时，派单提交只须在受保护 main 的历史中，运行期间 main 前进不使其失败。私有环境提交使用 Plan 绑定的提交，
-  之后 main 的改动按「部署输入」的生产路径规则处理。在原预检结果库保留未决范围及证据指针后，使用 UID 和资源版本
-  前置条件删除具名 Pod。API 响应未知时只回读原 UID，禁止重发。保留其卷、凭据对象、
-  ServiceAccount、NetworkPolicy 和已有证据。独立验收核对退场和保留情况，原操作和原读状态仍未决。
-- **具名 Agent 卷回收**复用受保护 `main` 的生产执行器和原 CLI，仅接受已获用户明确批准的
-  批次。Plan 冻结当前有效生产身份、批准清单和原保留策略的 SHA-256、执行器来源及生产安装。
-  Apply 回读原生 Plan，首写前重读并复核这些绑定，按原批准范围执行。Status 只读对账，回收专用回执
-  限于阶段、计数和摘要。材料、命令和现场签收见
-  [Agent 卷回收操作说明](AGENT-volume-reclamation-deployment.md#已获批生产批次)。
-- **并发**：同一时间只允许一次生产写入运行。部署、回滚、验收、具名退场 Apply 和
-  Agent 卷回收 Apply 使用同一队列。
-- **回执**：Agent 卷回收采用上述专用回执。常规部署运行把派单提交（即运行的执行器提交）、实际从 App 源提交加载的模块、Helm 部署仓库提交、发布 tag（旧 release 迁移时明确无 tag）、App source SHA、Helm revision、`verify` 与 `accept` 结论，
+- **并发**：同一时间只允许一次生产写入运行。部署、回滚、验收与 [§10.3.5](#1035-具名-agent-卷回收维护) 的 Agent 卷回收 Apply
+  使用同一队列 `deploy-production`。
+- **回执**：常规部署运行把派单提交（即运行的执行器提交）、实际从 App 源提交加载的模块、Helm 部署仓库提交、发布 tag（旧 release 迁移时明确无 tag）、App source SHA、Helm revision、`verify` 与 `accept` 结论，
   以及标准镜像改从内部 Registry 拉取后的逐镜像 Registry 核对与 ImageCache 状态写入 Summary 和 Artifact，不含 Secret、Session 标识
   或会话内容。本仓库的 Actions 日志、Summary 与 Artifact 公开可见，所以部署入口的原始输出（渲染、
   diff、Pod 与节点地址、内部主机）只保存在集群内的日志 Secret。步骤失败时，回执的该步骤记录、Summary 与 run
@@ -869,6 +853,26 @@ Apply 不重做执行器在 Plan 完成的第 3、5–7 项，按顺序执行：
 
 `deploy` 的续做、管理员准备与前进发布另有「部署后发布续做」与 [§10.3.3](#1033-标准模板发布的管理员准备与前进发布)
 的规则，与本节不同之处以它们为准。
+
+#### 10.3.5 具名 Agent 卷回收维护
+
+具名 Agent 卷回收按已获批的批次删除已停止 Agent 的数据卷，是与版本部署无关的一次性运维。发布负责人从受保护 `main`
+派发独立的 `maintain-agent-volumes.yml`，不经部署 workflow。决策见
+[ADR-0071](../adr/0071-move-agent-volume-reclamation-to-a-maintenance-workflow.md)。
+
+- **执行器**：复用 [§10.3](#103-生产部署执行器) 的集群内临时 runner、派单提交的源码传输与凭据规则。Plan 与 Apply 使用
+  `production` Environment，沿用同一 OIDC 主体与 RBAC，不另设集群授权。执行器不读取 Helm 部署仓库，不从 App 源提交加载模块，
+  只从独立评审锁定的 App 源码装配原 Worker CLI。
+- **批次**：仅接受已获用户明确批准的批次。Plan 冻结当前有效生产身份、执行器来源、本 workflow、原 CLI 源码、批准清单和
+  原保留策略的 SHA-256 及生产安装。
+- **Plan 与 Apply**：Plan 与 Status 只读。用户确认 Plan 的原生制品后，Apply 单独派发并引用它。Apply 的派单提交必须等于该 Plan
+  记录的执行器提交，不一致时拒绝，须重新 Plan 并取得确认；「源码传输」对 main 最新提交的放宽不替代这一绑定。Apply 经
+  `production-approval` 后，首写前重读并复核上述绑定，按原批准范围执行。
+- **并发**：Apply 与 `deploy`、`rollback`、`accept` 共用唯一生产写入队列 `deploy-production`；Plan 与 Status 各自独立运行。
+- **回执**：公开回执与 Summary 只含阶段、计数和摘要，不含凭据、Session 标识或回收目标。
+- **工作流策略**限制 `production` 与 `production-approval` 两个 Environment、执行器标签与该队列的使用位置。
+
+材料、命令和现场签收见 [Agent 卷回收操作说明](AGENT-volume-reclamation-deployment.md#已获批生产批次)。
 
 ### 10.4 标准镜像同步
 

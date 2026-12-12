@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import { createRequire } from "node:module";
 import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, lstatSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
@@ -11,11 +10,6 @@ import { kubernetesRunnerCaFile, oidcKubeconfig } from "./github-oidc-credential
 import { composeAppChart, dispatchSha, loadAppSourceScripts, requireAppSourceChart } from "./app-executor.ts";
 import { exportSnapshot, pack, parseStatus, preflightCapacityInputSha256, profileKey, readMountedInputs, restore, snapshotAdoptionKeys, unpack, type ResultSnapshot } from "./preflight-results.ts";
 import { createPreflightAttemptStore, measurementAttemptLimit, measurementTupleKey, preflightResultByteLimit, type MeasurementTuple } from "./preflight-attempts.ts";
-import { applyLegacyRetirement, readLegacyRetirementPlan, type LegacyRetirementPlan } from "./production-preflight-retirement.ts";
-import { agentVolumeCliSource, agentVolumeDigest, agentVolumeMaterialKey, agentVolumeWorkflowPath, applyApprovedAgentVolumes,
-	approvedAgentVolumeBatch, inspectApprovedAgentVolumes, readAgentVolumeInstallation, readAgentVolumeMaterial,
-	requireAgentVolumeExecutor, requireAgentVolumeOutcome, requireAgentVolumePlan, type AgentVolumeCli } from "./production-agent-volume-reclamation.ts";
-import { openDatabasePortForward } from "./database-port-forward.ts";
 import { deploymentRepositoryHistory } from "./deployment-repository-history.ts";
 import { productionPreflightProtocolVersion, reclaimStalePreflightPods, type PreflightToolSource } from "./production-template-measurement.ts";
 import { openArtifactEnvironment } from "./production-action/artifact-environment.ts";
@@ -53,11 +47,10 @@ import type { AdministratorPublicationState } from "./production-publication-adm
 //
 //   node deploy/ack/production-deploy.ts <plan|apply>
 
-export const commands = ["status", "diff", "deploy", "verify", "accept", "rollback", "retirement-plan", "retirement-apply", "agent-volume-plan", "agent-volume-apply", "agent-volume-status", receiverPermissionCommand] as const;
+export const commands = ["status", "diff", "deploy", "verify", "accept", "rollback", receiverPermissionCommand] as const;
 export type Command = (typeof commands)[number];
 export type Phase = "plan" | "apply";
-type RetirementReference = { run: number; attempt: number; artifact: number; digest: string };
-export type Inputs = { agentVolumePlan?: RetirementReference; retirementPlan?: RetirementReference; retirementTarget?: "opencode" | "pi"; command: Command; helmCommit?: string; revision?: number; version?: string; resume?: { run: number; attempt: number }; publicationPrepare?: true; publicationForward?: true };
+export type Inputs = { command: Command; helmCommit?: string; revision?: number; version?: string; resume?: { run: number; attempt: number }; publicationPrepare?: true; publicationForward?: true };
 export type Step = { name: string; exitCode: number; seconds: number; errorCodes?: string[] };
 export type MigrationState = { pending: number; databaseAhead: boolean } | { unreadable: true };
 export type OfflineCheck = "executor" | "deployment-repository" | "render" | "image-bindings" | "cache-groups" | "preflight-results" | "registry" | "diff" | "approval";
@@ -120,19 +113,6 @@ export type Receipt = {
 	preflightTool?: PreflightToolSource;
 	// Preflight Pods earlier runs left behind, reclaimed before this run measures (engineering Spec item 3).
 	preflightPodReclaim?: { deleted: number; failed: number } | "unavailable";
-	agentVolumeReclamation?: {
-		approvedSha256: string;
-		policySha256: string;
-		planSha256: string;
-		counts: Awaited<ReturnType<typeof inspectApprovedAgentVolumes>>;
-	};
-	retirement?: {
-		executorSha: string;
-		plan: LegacyRetirementPlan;
-		target?: Inputs["retirementTarget"];
-		originalPlan?: RetirementReference;
-		outcomes?: Array<{ uid: string; outcome: "accepted" | "original-absent" | "replacement" | "unknown" }>;
-	};
 	recovery?: {
 		original: { run: number; attempt: number; executor: string; helmCommit: string; artifacts: Array<{ id: number; digest: string }> };
 		helm: ReturnType<typeof restorePublicationPlan>["helm"];
@@ -204,27 +184,13 @@ export function parseInputs(env: Record<string, string | undefined>): Inputs {
 	if (!(commands as readonly string[]).includes(command)) throw new DeployError("DEPLOY_INPUT_INVALID", "unknown command");
 	const helmCommit = env.DEPLOY_HELM_COMMIT ?? "";
 	if (helmCommit !== "" && !sha40.test(helmCommit)) throw new DeployError("DEPLOY_INPUT_INVALID", "helm_commit must be a full lowercase 40-hex commit");
-	const retirementPlan = env.DEPLOY_RETIREMENT_PLAN ?? "";
-	const retirementTarget = env.DEPLOY_RETIREMENT_TARGET ?? "";
-	const reference = /^([1-9]\d{0,14})\/([1-9]\d{0,5})\/([1-9]\d{0,14})\/([a-f0-9]{64})$/u.exec(retirementPlan);
-	if ((command === "retirement-apply" ? !reference : retirementPlan !== "") ||
-		(retirementTarget && (command !== "retirement-plan" || !["opencode", "pi"].includes(retirementTarget))))
-		throw new DeployError("DEPLOY_INPUT_INVALID", "retirement Apply needs a Plan run/attempt/artifact/digest and Plan accepts only opencode or pi as an optional target");
 	const revision = env.DEPLOY_REVISION ?? "";
 	const version = env.DEPLOY_VERSION ?? "";
 	const recovery = env.DEPLOY_RESUME ?? "";
 	const publicationPrepare = env.DEPLOY_PUBLICATION_PREPARE ?? "";
 	const publicationForward = env.DEPLOY_PUBLICATION_FORWARD ?? "";
-	const agentVolumeReference = env.DEPLOY_AGENT_VOLUME_REFERENCE ?? "";
 	if (command === receiverPermissionCommand && helmCommit)
 		throw new DeployError("DEPLOY_INPUT_INVALID", "receiver permission check accepts no deployment overrides");
-	const agentVolumePlan = /^4985\/([1-9]\d{0,14})\/([1-9]\d{0,5})\/([1-9]\d{0,14})\/([a-f0-9]{64})$/u.exec(agentVolumeReference);
-	const agentVolumeCommand = command.startsWith("agent-volume-");
-	if (agentVolumeCommand ? (
-		helmCommit || revision || version || recovery || publicationPrepare === "true" || publicationForward === "true" ||
-		(command === "agent-volume-apply" ? !agentVolumePlan : agentVolumeReference !== `${approvedAgentVolumeBatch.reference}/${approvedAgentVolumeBatch.sha256}`)
-	) : agentVolumeReference !== "")
-		throw new DeployError("DEPLOY_INPUT_INVALID", "agent volume operations accept only the named approved batch or its verified Plan reference");
 	if ((publicationForward && !["true", "false"].includes(publicationForward)) ||
 		(publicationForward === "true" && (command !== "deploy" || helmCommit || version || revision || recovery || publicationPrepare === "true")))
 		throw new DeployError("DEPLOY_INPUT_INVALID", "publication_forward requires deploy with no target overrides or other deploy purpose");
@@ -241,9 +207,6 @@ export function parseInputs(env: Record<string, string | undefined>): Inputs {
 	if (command !== "rollback" && revision !== "") throw new DeployError("DEPLOY_INPUT_INVALID", "revision is only for rollback");
 	return {
 		command: command as Command,
-		...(agentVolumePlan ? { agentVolumePlan: { run: Number(agentVolumePlan[1]), attempt: Number(agentVolumePlan[2]), artifact: Number(agentVolumePlan[3]), digest: `sha256:${agentVolumePlan[4]}` } } : {}),
-		...(reference ? { retirementPlan: { run: Number(reference[1]), attempt: Number(reference[2]), artifact: Number(reference[3]), digest: `sha256:${reference[4]}` } } : {}),
-		...(retirementTarget === "opencode" || retirementTarget === "pi" ? { retirementTarget } : {}),
 		...(helmCommit ? { helmCommit } : {}),
 		...(version ? { version } : {}),
 		...(resume ? { resume: { run: Number(resume[1]), attempt: Number(resume[2]) } } : {}),
@@ -254,7 +217,7 @@ export function parseInputs(env: Record<string, string | undefined>): Inputs {
 }
 
 /** Commands that write the cluster run again in the apply job, after the approval decision. */
-export const writes = (command: Command) => command === "deploy" || command === "rollback" || command === "retirement-apply" || command === "agent-volume-apply";
+export const writes = (command: Command) => command === "deploy" || command === "rollback";
 // Matches the exclusive deploy-production group in deploy-production.yml.
 export const usesProductionWriteQueue = (command: Command, ref: string | undefined) =>
 	ref === "refs/heads/main" && (writes(command) || command === "accept");
@@ -1418,7 +1381,7 @@ async function connect(context: Context): Promise<void> {
 	writeFileSync(kubeconfigFile, config, { mode: 0o600 });
 	context.env.KUBECONFIG = kubeconfigFile;
 	context.env.AGENT_INFRA_KUBECONFIG = kubeconfigFile;
-	if (!retirementCommand(context.inputs.command) && !agentVolumeCommand(context.inputs.command)) context.initialLogNamespace = resolveLogNamespace(context);
+	context.initialLogNamespace = resolveLogNamespace(context);
 
 	const readsNetworkEvidence = ordinaryDeploy || context.inputs.command === "diff" || context.inputs.command === "rollback";
 	const readsAcceptance = context.inputs.command === "accept" ||
@@ -1456,7 +1419,7 @@ async function connect(context: Context): Promise<void> {
 	if (readsNetworkEvidence)
 		context.networkEvidence = Object.fromEntries(Object.values(networkEvidenceFiles).map(key => [key, value(key)]));
 	if (ordinaryDeploy || context.inputs.command === "rollback") prepareNetworkPolicyVerifier(context);
-	if (writes(context.inputs.command) && !retirementCommand(context.inputs.command) && !agentVolumeCommand(context.inputs.command)) buildExecutorVerifierDependencies(context);
+	if (writes(context.inputs.command)) buildExecutorVerifierDependencies(context);
 	delete context.env.AGENT_INFRA_TASK_ACCEPTANCE_FILE;
 	delete context.env.AGENT_INFRA_RELAY_KEY_FILE;
 	delete context.env.AGENT_INFRA_PREFLIGHT_PROTECTION_FILE;
@@ -1506,7 +1469,7 @@ async function connect(context: Context): Promise<void> {
 	if (pinned !== cloned) pinDeploymentCommit(context, pinned);
 	else if (context.phase === "plan") requireDeploymentInputs(context, pinned);
 	context.receipt.helmCommit = pinned;
-	if (!agentVolumeCommand(context.inputs.command)) context.receipt.deploymentRepositoryLayout = deploymentRepositoryLayout(context.helm);
+	context.receipt.deploymentRepositoryLayout = deploymentRepositoryLayout(context.helm);
 	// Spec §10.3.4 item 2 is complete; a later input failure keeps it in the Plan receipt.
 	offlineCheck(context, "deployment-repository");
 	if (!existsSync(join(context.helm,"agent-infra","scripts","deployment-release.mjs")))
@@ -1519,11 +1482,6 @@ async function connect(context: Context): Promise<void> {
 		throw new DeployError("DEPLOY_LANE_INVALID", "unsupported production Helm history namespace");
 	context.lane = { release: productionNamespace, namespace: productionNamespace, helmHistoryNamespace };
 	context.env.AGENT_INFRA_HELM_HISTORY_NAMESPACE = helmHistoryNamespace;
-	if (retirementCommand(context.inputs.command) || agentVolumeCommand(context.inputs.command)) {
-		if (lane.release !== productionNamespace || lane.namespace !== productionNamespace)
-			throw new DeployError("DEPLOY_LANE_INVALID", "the named operation must target the production installation");
-		return;
-	}
 	prepareRelease(context, context.lane);
 	if ((context.inputs.command === "verify" || context.inputs.resume || context.inputs.publicationPrepare || context.inputs.publicationForward) &&
 		context.liveEnvironmentCommit && context.liveEnvironmentCommit !== context.receipt.helmCommit) {
@@ -1639,8 +1597,6 @@ function confirmDeploymentMain(context: Context): void {
 }
 
 const resultSecret = "production-preflight-results";
-const agentVolumeCommand = (command: string) => command === "agent-volume-plan" || command === "agent-volume-status" || command === "agent-volume-apply";
-const retirementCommand = (command: Command) => command === "retirement-plan" || command === "retirement-apply";
 
 const baselineKubectl = (context: Context) => (args: string[], input?: string) =>
 	capture(context, "kubectl", ["--request-timeout=30s", "-n", secretNamespace, ...args], { input, secret: true });
@@ -3177,196 +3133,6 @@ async function forwardProductionPublication(context: Context) {
 	stage.verify = "passed";
 }
 
-/** Spec §10.3 「源码传输」: the dispatch commit only needs to be in protected main's history, not at its tip. */
-export function dispatchOnProtectedMain(reader: { json(path: string): any }, executorSha: string): boolean {
-	return ["ahead", "identical"].includes(reader.json(`compare/${executorSha}...main`)?.status);
-}
-
-async function reclaimAgentVolumes(context: Context) {
-	const { executorSha, run, repositoryId, ownerId } = requireAgentVolumeExecutor(context.env);
-	const reference = context.inputs.agentVolumePlan;
-	if (context.phase === "apply" && (!reference || context.inputs.command !== "agent-volume-apply"))
-		throw new Error("AGENT_VOLUME_PLAN_UNVERIFIED");
-	const kube = (args: string[]) => capture(context, "kubectl", ["--request-timeout=30s", ...args], { secret: true });
-	const reader = previewArtifactReader(context.env, context.env.GH_TOKEN, context.work);
-	const workflow = reader.json("actions/workflows/deploy-production.yml");
-	const helmCommit = context.receipt.helmCommit;
-	if (!helmCommit || !Number.isSafeInteger(workflow?.id) || workflow.path !== agentVolumeWorkflowPath)
-		throw new Error("AGENT_VOLUME_EXECUTOR_UNCONFIRMED");
-	const identity = context.env.AGENT_INFRA_PRODUCTION_IDENTITY;
-	const expectedActor = identity === "service-account"
-		? productionDeployServiceAccount
-		: `github:repo:AgoraIO-Extensions@${ownerId}/agent-infra@${repositoryId}:environment:production`;
-	const readVerifiedActor = () => {
-		const actor: unknown = JSON.parse(kube(["auth", "whoami", "-o", "json"])).status?.userInfo?.username;
-		if (actor !== expectedActor || !dispatchOnProtectedMain(reader, executorSha)) throw new Error("AGENT_VOLUME_EXECUTOR_UNCONFIRMED");
-		try {
-			confirmDeploymentMain(context);
-		} catch {
-			throw new Error("AGENT_VOLUME_EXECUTOR_UNCONFIRMED");
-		}
-		return actor;
-	};
-	const readMaterial = () => Buffer.from(kube(["-n", secretNamespace, "get", "secret", secretName, "-o",
-		`jsonpath={.data.${agentVolumeMaterialKey.replaceAll(".", "\\.")}}`,
-	]), "base64").toString("utf8");
-	const actor = readVerifiedActor();
-	const material = readAgentVolumeMaterial(readMaterial());
-	const { approvedSha256, policySha256 } = material;
-	const installed = readAgentVolumeInstallation(kube, material.namespaceUid);
-	const planSha256 = agentVolumeDigest(JSON.stringify([
-		executorSha, repositoryId, workflow.id, helmCommit, actor, agentVolumeCliSource, approvedSha256, policySha256, installed.binding,
-	]));
-	if (reference) {
-		if (reference.run === Number(run)) throw new Error("AGENT_VOLUME_PLAN_UNVERIFIED");
-		requireAgentVolumePlan(reference,
-			reader.json(`actions/runs/${reference.run}/attempts/${reference.attempt}`),
-			reader.readVerified(reference.run, `deploy-plan-receipt-${reference.attempt}`, "deploy-receipt.json"),
-			{ workflowId: workflow.id, repositoryId, executorSha, policySha256, planSha256 });
-	}
-
-	// Build the pinned Worker CLI in the existing runner with its frozen dependencies.
-	const buildEnv = { PATH: context.env.PATH, HOME: context.env.HOME, pnpm_config_registry: "https://registry.npmmirror.com" };
-	capture(context, process.execPath, [fileURLToPath(new URL("./source-checkout.ts", import.meta.url)), agentVolumeCliSource, context.source],
-		{ env: { ...buildEnv, GH_TOKEN: context.env.GH_TOKEN }, secret: true });
-	const executor = context.env.GITHUB_WORKSPACE!;
-	for (const [cwd, filter] of [
-		[context.source, "@agent-infra/platform-worker..."],
-		// The protected executor supplies the original store adapter with explicit transport and silent notices.
-		[executor, "@agent-infra/platform-store..."],
-	]) for (const args of [
-		["install", "--frozen-lockfile", "--ignore-scripts", "--filter", filter],
-		["--filter", filter, "build"],
-	]) capture(context, "pnpm", args, { cwd, env: buildEnv, secret: true, timeout: 10 * 60 * 1000 });
-	const app = join(context.source, "apps", "platform-worker");
-	const workerRequire = createRequire(join(app, "package.json"));
-	const { KubeConfig } = await import(pathToFileURL(workerRequire.resolve("@kubernetes/client-node")).href);
-	const { PostgresAgentVolumeReclamationStoreV1 } = await import(pathToFileURL(join(executor, "packages", "platform-store", "dist", "index.mjs")).href);
-	const { runAgentVolumeReclamationV1 } = await import(pathToFileURL(join(app, "dist", "agentVolumeReclamation.mjs")).href);
-	const config = new KubeConfig();
-	config.loadFromFile(context.env.KUBECONFIG!);
-	const { tunnel, port, closed } = openDatabasePortForward(
-		context.env.KUBECONFIG!, productionNamespace, installed.postgresPod,
-		{ PATH: context.env.PATH, HOME: context.env.HOME, ACTIONS_ID_TOKEN_REQUEST_TOKEN: context.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN,
-			ACTIONS_ID_TOKEN_REQUEST_URL: context.env.ACTIONS_ID_TOKEN_REQUEST_URL },
-		"AGENT_VOLUME_DATABASE_TUNNEL_UNAVAILABLE",
-	);
-	try {
-		const database = new URL(installed.databaseUrl);
-		database.hostname = "127.0.0.1";
-		database.port = String(await port);
-		database.search = "";
-		const store = new PostgresAgentVolumeReclamationStoreV1(database.href, material.policy.namespaceRef,
-			"production-agent-volume-reclamation", installed.ssl);
-		try {
-			const apply = context.phase === "apply";
-			const checkBeforeWrite = () => {
-				const currentActor = readVerifiedActor();
-				const currentMaterial = readAgentVolumeMaterial(readMaterial());
-				if (currentActor !== actor || currentMaterial.approvedSha256 !== approvedSha256 ||
-					currentMaterial.policySha256 !== policySha256 ||
-					!isDeepStrictEqual(readAgentVolumeInstallation(kube, currentMaterial.namespaceUid).binding, installed.binding))
-					throw new Error("AGENT_VOLUME_INSTALLATION_CHANGED");
-			};
-			const cli: AgentVolumeCli = (mode, input) => runAgentVolumeReclamationV1(mode, material.policy, input, config, store);
-			const counts = apply
-				? await applyApprovedAgentVolumes(material.targets, cli, checkBeforeWrite)
-				: await inspectApprovedAgentVolumes(material.targets, cli);
-			context.receipt.agentVolumeReclamation = { approvedSha256, policySha256, planSha256, counts };
-			requireAgentVolumeOutcome(context.inputs.command, context.phase, counts);
-		} finally {
-			await store.close();
-		}
-	} finally {
-		tunnel.kill();
-		await closed;
-	}
-	if (context.phase === "plan") {
-		output(context, "helm_commit", helmCommit);
-		output(context, "apply", String(context.inputs.command === "agent-volume-apply"));
-		output(context, "approval_required", "false");
-	}
-}
-
-async function legacyReceiverRetirement(context: Context) {
-	const { GITHUB_SHA: executorSha, GITHUB_REPOSITORY_ID, GITHUB_REPOSITORY_OWNER_ID, GITHUB_WORKFLOW_REF, GITHUB_EVENT_NAME,
-		AGENT_INFRA_PRODUCTION_IDENTITY, APPROVAL_RESULT } = context.env;
-	const workflowPath = ".github/workflows/deploy-production.yml";
-	const repositoryId = Number(GITHUB_REPOSITORY_ID);
-	const run = context.receipt.run;
-	const artifact = context.inputs.retirementPlan;
-	if (!executorSha || !sha40.test(executorSha) || !run || !/^[1-9]\d{0,14}$/u.test(run.id) ||
-		!Number.isSafeInteger(repositoryId) || repositoryId <= 0 || !/^[1-9]\d{0,19}$/u.test(GITHUB_REPOSITORY_OWNER_ID ?? "") || run.attempt !== "1" ||
-		GITHUB_WORKFLOW_REF !== `AgoraIO-Extensions/agent-infra/${workflowPath}@refs/heads/main` ||
-		GITHUB_EVENT_NAME !== "workflow_dispatch" || AGENT_INFRA_PRODUCTION_IDENTITY !== "direct-oidc")
-		throw new DeployError("RETIREMENT_EXECUTOR_UNCONFIRMED", "retirement requires a fresh protected production dispatch");
-	if (context.phase === "apply" && (!artifact || APPROVAL_RESULT !== "success"))
-		throw new DeployError("RETIREMENT_APPROVAL_REQUIRED", "the production-approval environment must approve this Apply dispatch");
-
-	const reader = previewArtifactReader(context.env, context.env.GH_TOKEN, context.work);
-	const workflow = reader.json("actions/workflows/deploy-production.yml");
-	if (!Number.isSafeInteger(workflow?.id) || workflow.path !== workflowPath)
-		throw new DeployError("RETIREMENT_EXECUTOR_UNCONFIRMED", "cannot read the production workflow");
-	const checkSource = () => {
-		if (!dispatchOnProtectedMain(reader, executorSha))
-			throw new DeployError("RETIREMENT_EXECUTOR_CHANGED", "the dispatch commit is not in protected main's history");
-		confirmDeploymentMain(context);
-	};
-	checkSource();
-	let target = context.inputs.retirementTarget;
-	let original: LegacyRetirementPlan | undefined;
-	if (artifact) {
-		const native = reader.json(`actions/runs/${artifact.run}/attempts/${artifact.attempt}`);
-		const stored = reader.readVerified(artifact.run, `deploy-plan-receipt-${artifact.attempt}`, "deploy-receipt.json");
-		if (artifact.run === Number(run.id) || artifact.attempt !== 1 ||
-			native?.id !== artifact.run || native.run_attempt !== artifact.attempt || native.status !== "completed" ||
-			native.conclusion !== "success" || native.head_sha !== executorSha || native.workflow_id !== workflow.id ||
-			native.head_branch !== "main" || native.event !== "workflow_dispatch" ||
-			stored?.id !== artifact.artifact || stored.digest !== artifact.digest || stored.run?.id !== artifact.run ||
-			stored.run.head_sha !== executorSha || stored.run.head_branch !== "main" ||
-			stored.run.repository_id !== repositoryId || stored.run.head_repository_id !== repositoryId)
-			throw new DeployError("RETIREMENT_PLAN_UNVERIFIED", "cannot verify the reviewed native Plan artifact");
-		const receipt = JSON.parse(stored.text) as Receipt;
-		if (receipt.schemaVersion !== 1 || receipt.kind !== "agent-infra-production-deploy" ||
-			receipt.phase !== "plan" || receipt.command !== "retirement-plan" || receipt.passed !== true ||
-			receipt.run?.id !== String(artifact.run) || receipt.run.attempt !== String(artifact.attempt) ||
-			!sha40.test(receipt.helmCommit ?? "") || !receipt.retirement?.plan || receipt.retirement.executorSha !== executorSha || receipt.retirement.originalPlan ||
-			receipt.retirement.outcomes)
-			throw new DeployError("RETIREMENT_PLAN_UNVERIFIED", "the reviewed Plan source or declaration differs");
-		// The private environment commit is the confirmed Plan's; main's later changes follow the production path rule.
-		if (receipt.helmCommit !== context.receipt.helmCommit) pinDeploymentCommit(context, receipt.helmCommit!);
-		target = receipt.retirement.target;
-		original = receipt.retirement.plan;
-	}
-	const helmCommit = context.receipt.helmCommit!;
-	const path = "agent-infra/environments/prod/legacy-preflight-retirement.json";
-	const installation = JSON.parse(capture(context, "git", ["--no-replace-objects", "-C", context.helm, "show", `${helmCommit}:${path}`], { secret: true }));
-	const kube = (args: string[], input?: string) =>
-		capture(context, "kubectl", ["--request-timeout=30s", ...args], { input, secret: true });
-	const store = createPreflightAttemptStore(baselineKubectl(context));
-	const expectedActor = `github:repo:AgoraIO-Extensions@${GITHUB_REPOSITORY_OWNER_ID}/agent-infra@${repositoryId}:environment:production`;
-	const current = () => readLegacyRetirementPlan({ installation, target, workflowId: workflow.id, repositoryId, expectedActor }, kube, reader, store);
-	const reasons = artifact ? [`legacy-preflight-receiver-retirement-${artifact.digest.slice(7)}`] : [];
-	context.receipt.approval = { required: !!artifact, reasons, ...(context.phase === "apply" && { approved: true }) };
-	if (context.phase === "plan") {
-		const plan = await current();
-		if (original && !isDeepStrictEqual(original, plan))
-			throw new DeployError("RETIREMENT_PLAN_CHANGED", "live targets, identity or evidence differ from the reviewed Plan");
-		context.receipt.retirement = { executorSha, plan, ...(target && { target }), ...(artifact && { originalPlan: artifact }) };
-		output(context, "helm_commit", helmCommit ?? "");
-		output(context, "apply", String(!!artifact));
-		output(context, "approval_required", String(!!artifact));
-		output(context, "approval_reasons", reasons.join(","));
-		return;
-	}
-	if (!original || !artifact) throw new DeployError("RETIREMENT_PLAN_UNVERIFIED", "Apply needs the reviewed Plan");
-	const outcomes: NonNullable<NonNullable<Receipt["retirement"]>["outcomes"]> = [];
-	context.receipt.retirement = { executorSha, plan: original, ...(target && { target }), originalPlan: artifact, outcomes };
-	await applyLegacyRetirement(original, current, kube, store, {
-		run: String(artifact.run), attempt: String(artifact.attempt), executorSha, id: String(artifact.artifact), digest: artifact.digest,
-	}, run.id, checkSource, outcomes);
-}
-
 async function plan(context: Context): Promise<void> {
 	const { command } = context.inputs;
 	context.receipt.revisionBefore = currentRevision(context);
@@ -3676,27 +3442,9 @@ async function storeLog(context: Context, prune = true): Promise<void> {
 	}
 }
 
-function agentVolumePublicReceipt(command: string, receipt: Receipt) {
-	const phase = receipt.phase === "apply" ? "apply" :
-		command === "agent-volume-status" ? "status" : command === "agent-volume-apply" ? "apply-preflight" : "plan";
-	const result = receipt.passed ? "completed" : receipt.agentVolumeReclamation ? "incomplete" : "refused";
-	return { stage: `${phase}-${result}`, ...receipt.agentVolumeReclamation };
-}
-
-function agentVolumeSummary(receipt: ReturnType<typeof agentVolumePublicReceipt>) {
-	const lines = [`## Agent volume reclamation: ${receipt.stage}`];
-	if (receipt.counts) lines.push("",
-		`- Approved list SHA-256: ${receipt.approvedSha256}`,
-		`- Retention policy SHA-256: ${receipt.policySha256}`,
-		`- Plan SHA-256: ${receipt.planSha256}`,
-		`- Counts: ${Object.entries(receipt.counts).map(([outcome, count]) => `${outcome}: ${count}`).join(", ")}`);
-	return lines.join("\n") + "\n";
-}
-
 export async function main(phase: string, env: NodeJS.ProcessEnv = process.env, artifactEnvironment?: NodeJS.ProcessEnv): Promise<number> {
 	const temp = env.RUNNER_TEMP ?? "";
 	const command = env.DEPLOY_COMMAND ?? "";
-	const volumeRun = agentVolumeCommand(command);
 	const receiverRun = command === receiverPermissionCommand;
 	if (phase !== "plan" && phase !== "apply") throw new Error("usage: production-deploy.ts <plan|apply>");
 	if (!temp.startsWith("/")) throw new Error("RUNNER_TEMP must be an absolute path");
@@ -3748,33 +3496,24 @@ export async function main(phase: string, env: NodeJS.ProcessEnv = process.env, 
 			if (error) throw new DeployError(error, "the fixed receiver permission check did not pass");
 		} else {
 			recordExecutor(context);
-			if (agentVolumeCommand(context.inputs.command)) requireAgentVolumeExecutor(context.env);
 			await connect(context);
 			bindPlannedExecutor(context);
-			if (agentVolumeCommand(context.inputs.command)) await reclaimAgentVolumes(context);
-			else if (retirementCommand(context.inputs.command)) await legacyReceiverRetirement(context);
-			else if (phase === "plan") await plan(context);
+			if (phase === "plan") await plan(context);
 			else await apply(context);
 		}
 		receipt.passed = true;
 	} catch (error) {
 		receipt.passed = false;
-		const safeRefusal = error instanceof Error && (error.message.startsWith("PRODUCTION_PUBLICATION_FORWARD_REFUSED: ") ||
-			(retirementCommand(context.inputs.command) && /^(RETIREMENT_|PREFLIGHT_)[A-Z_]+$/u.test(error.message)));
-		receipt.error = volumeRun
-			? (error instanceof Error && /^AGENT_VOLUME_[A-Z_]+$/u.test(error.message) ? error.message : "AGENT_VOLUME_OPERATION_FAILED")
-			: (error instanceof DeployError || safeRefusal ? error.message : (retirementCommand(context.inputs.command) ? "RETIREMENT_EVIDENCE_UNAVAILABLE: protected input or readback failed" : "DEPLOY_FAILED: unexpected error; see the command output Secret")).slice(0, 500);
+		const safeRefusal = error instanceof Error && error.message.startsWith("PRODUCTION_PUBLICATION_FORWARD_REFUSED: ");
+		receipt.error = (error instanceof DeployError || safeRefusal ? error.message : "DEPLOY_FAILED: unexpected error; see the command output Secret").slice(0, 500);
 		if (receiverRun && !(error instanceof DeployError)) receipt.error = "DEPLOY_RECEIVER_PERMISSION_CHECK_FAILED";
-		if (!volumeRun && !receiverRun) appendFileSync(context.log, `\n${error instanceof Error ? (error.stack ?? error.message) : String(error)}\n`);
+		if (!receiverRun) appendFileSync(context.log, `\n${error instanceof Error ? (error.stack ?? error.message) : String(error)}\n`);
 		console.error(receipt.error);
 	} finally {
 		for (const file of Object.values(networkEvidenceFiles)) rmSync(join(work, file), { force: true });
-		if (!volumeRun && !receiverRun) await storeLog(context);
-		const publicReceipt = volumeRun ? agentVolumePublicReceipt(command, receipt) : receipt;
-		writeFileSync(join(temp, "deploy-receipt.json"), `${JSON.stringify(publicReceipt, null, 2)}\n`, { mode: 0o600 });
-		if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, volumeRun
-			? agentVolumeSummary(agentVolumePublicReceipt(command, receipt))
-			: summaryMarkdown(receipt));
+		if (!receiverRun) await storeLog(context);
+		writeFileSync(join(temp, "deploy-receipt.json"), `${JSON.stringify(receipt, null, 2)}\n`, { mode: 0o600 });
+		if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, summaryMarkdown(receipt));
 	}
 	return receipt.passed ? 0 : 1;
 }

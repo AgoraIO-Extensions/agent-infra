@@ -1190,11 +1190,6 @@ test("version 1 records stay readable and verbatim, and none of them blocks a ne
 	const store = createPreflightAttemptStore(fixture.request);
 	assert.deepEqual(await store.read(tuple), []);
 	assert.deepEqual((await store.admission([tuple, unknownTuple])).limited, []);
-	assert.equal(
-		(await store.legacyRetirementEvidence([retirement.podUid])).priorClaims
-			.length,
-		1,
-	);
 	const measured = await store.startAttempt(tuple, {
 		...origin,
 		run: "500",
@@ -1207,6 +1202,7 @@ test("version 1 records stay readable and verbatim, and none of them blocks a ne
 	});
 	const { schemaVersion, records } = fixture.ledger();
 	assert.equal(schemaVersion, 2);
+	// #5508 AC-2: the retirement record and the cutover boundary stay readable and verbatim.
 	assert.deepEqual(records, {
 		...original,
 		[key]: { ...original[key], attempts: [measured] },

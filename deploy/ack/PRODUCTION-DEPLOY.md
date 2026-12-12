@@ -111,19 +111,13 @@ API、Worker 行数，Summary 显示为 `Image bindings` 一行；使用部署�
 | --- | --- |
 | `DEPLOY_RETAINED_TEMPLATES_INVALID` | 已部署 revision 的模板发布格式不符；或其 `deploymentRelease` 不带密钥基准元数据，不能作为补齐的底稿；或其密钥基准不可读、基准中的记录格式不符；或部署仓库已提交本次 App source 的记录文件。第一种在部署仓库提交该发布的 `releases/templates/<SHA>.json` 并列入 `lane.json`；第二种先完成一次带基准的部署，例如 `rollback` 到带基准的 revision；第三种由部署负责人核查密钥基准；第四种删除部署仓库中的该记录文件 |
 
-## 退场具名旧预检接收者
+## 具名 Agent 卷回收
 
-发布负责人在私有 Helm 仓库当前 main 的 `agent-infra/environments/prod/legacy-preflight-retirement.json`
-声明 `clusterUid`、`namespaceUid` 和 `installationId` 三项 UUID。此入口使用现行直接 OIDC
-身份。运行 `retirement-plan` 时，`retirement_target` 留空检查两项，或指定 `opencode`、`pi`
-检查其中一项。读取该运行的 `deploy-plan-receipt-1`，向用户呈现具体目标、保留对象、原运行证据和风险。
-
-用户确认该制品后，发布负责人单独派发 `retirement-apply`，将 `retirement_plan` 设为
-`run/attempt/artifact-id/sha256-hex`，其中摘要为原生制品 SHA-256 的 64 位十六进制值。
-Apply 继续走 `production-approval`。执行器按 Spec §10.3「具名旧预检接收者退场」核对源码、环境提交和目标，不符时拒绝。若已预留记录，
-执行器会在确认没有发出删除时保留此次未发送证据，允许生成新 Plan 并重新确认，原制品不可复用。
-若删除已开始，或执行器无法证实未发送，按 Apply 回执和原 UID 只读查证。预检结果库拒绝同一 UID 的后续删除。
-如果同批另一项尚未开始，可用独立的只读 Plan 核对该项。验收负责人复核原 UID 与保留证据。
+Agent 卷回收不在本 workflow 中运行。发布负责人从受保护 `main` 派发
+[`maintain-agent-volumes.yml`](../../.github/workflows/maintain-agent-volumes.yml)，规则见
+[工作流 Spec §10.3.5](../../docs/architecture/SPEC-ai-native-development-workflow.md#1035-具名-agent-卷回收维护)，命令与材料见
+[Agent 卷回收操作说明](../../docs/architecture/AGENT-volume-reclamation-deployment.md#已获批生产批次)。它的 Plan 与 Apply 使用下文
+「一次性配置」中的 `production` 与 `production-approval` Environment；Apply 与 `deploy`、`rollback`、`accept` 共用 `deploy-production` 队列。
 
 ## 续做已应用部署的模板发布
 

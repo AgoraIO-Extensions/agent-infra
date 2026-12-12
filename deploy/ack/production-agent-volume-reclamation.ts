@@ -140,8 +140,44 @@ export function applyApprovedAgentVolumes(targets: Target[], cli: AgentVolumeCli
 	return checkBatch(targets, cli, beforeWrite);
 }
 
+export type AgentVolumeCounts = Record<Outcome, number>;
+export type AgentVolumeReclamation = { approvedSha256: string; policySha256: string; planSha256: string; counts: AgentVolumeCounts };
+export const agentVolumeReceiptFile = "agent-volume-receipt.json";
+export const agentVolumePlanArtifact = (attempt: number) => `agent-volume-plan-receipt-${attempt}`;
+
+/** Spec §10.3 「源码传输」: the dispatch commit only needs to be in protected main's history, not at its tip. */
+export function dispatchOnProtectedMain(reader: { json(path: string): any }, executorSha: string): boolean {
+	return ["ahead", "identical"].includes(reader.json(`compare/${executorSha}...main`)?.status);
+}
+
+/** The public receipt names only the stage, the three digests and the outcome counts (workflow Spec §10.3.5). */
+export function agentVolumePublicReceipt(command: string, phase: "plan" | "apply", passed: boolean, reclamation?: AgentVolumeReclamation) {
+	const step = phase === "apply" ? "apply" :
+		command === "agent-volume-status" ? "status" : command === "agent-volume-apply" ? "apply-preflight" : "plan";
+	const result = passed ? "completed" : reclamation ? "incomplete" : "refused";
+	return {
+		stage: `${step}-${result}`,
+		...(reclamation && {
+			approvedSha256: reclamation.approvedSha256,
+			policySha256: reclamation.policySha256,
+			planSha256: reclamation.planSha256,
+			counts: { ...reclamation.counts },
+		}),
+	};
+}
+
+export function agentVolumeSummary(receipt: ReturnType<typeof agentVolumePublicReceipt>) {
+	const lines = [`## Agent volume reclamation: ${receipt.stage}`];
+	if (receipt.counts) lines.push("",
+		`- Approved list SHA-256: ${receipt.approvedSha256}`,
+		`- Retention policy SHA-256: ${receipt.policySha256}`,
+		`- Plan SHA-256: ${receipt.planSha256}`,
+		`- Counts: ${Object.entries(receipt.counts).map(([outcome, count]) => `${outcome}: ${count}`).join(", ")}`);
+	return lines.join("\n") + "\n";
+}
+
 const repository = "AgoraIO-Extensions/agent-infra";
-export const agentVolumeWorkflowPath = ".github/workflows/deploy-production.yml";
+export const agentVolumeWorkflowPath = ".github/workflows/maintain-agent-volumes.yml";
 const sha40 = /^[a-f0-9]{40}$/u;
 
 export function requireAgentVolumeExecutor(env: NodeJS.ProcessEnv) {

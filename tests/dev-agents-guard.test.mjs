@@ -597,3 +597,21 @@ test("isolated repair and qualification dispatches belong to the releaser", asyn
 		);
 	}
 });
+
+test("Agent volume maintenance dispatches belong to the releaser", async () => {
+	for (const reference of [
+		"maintain-agent-volumes.yml",
+		"'Maintain production Agent volumes'",
+	]) {
+		for (const action of [
+			"agent-volume-status",
+			"agent-volume-plan",
+			"agent-volume-apply",
+		]) {
+			const command = `gh workflow run ${reference} -f command=${action}`;
+			assert.match(await evaluate(bash(command, "implementer")), /releaser/);
+			assert.match(await evaluate(bash(command, "verifier")), /releaser/);
+			assert.equal(await evaluate(bash(command, "releaser")), null);
+		}
+	}
+});
