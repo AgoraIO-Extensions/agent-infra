@@ -72,6 +72,29 @@ aa4439、生产 Sub2API 或其他 Agent 的资源。
    恢复后回读两侧实际 Pod 放置，并从原 Ingress 复核两主机的 HTTPS 路由。
    放置、策略或入口来源变化时重验。
 
+## 生产身份拒绝核对
+
+在已评审的受保护 `main` 派发 `deploy-production.yml`，选择 `receiver-permission-check`，
+其余输入使用默认值。现有 `production` Plan 按固定源码和 API CA 取直接 OIDC，
+再用同一凭据代行原生产专用 ServiceAccount。API Server 必须分别回读两种身份。
+至少一个已验证的连接需要能具名读取 `namespaces/agent-infra-ext4425`，供命令在请求前后
+核对现场 namespace UID 和原安装绑定标签。撤除旧宽授权后，在现场核实该具名读取能力。
+读不到或绑定漂移时回执失败。
+
+每种身份核对六类合成对象创建，以及九个对象的 update、patch 和 delete。
+合成替换样本包含固定版本字段，以满足更新请求结构。对象缺失和版本冲突均不能签收拒绝。
+所有对象写请求仅使用服务端 dry-run。材料权限通过 SelfSubjectAccessReview
+核对三个具名 GET、namespace LIST/WATCH 和三个各自按 `metadata.name` 过滤的 LIST/WATCH。
+请求只访问授权审查 API。
+
+Plan 的 `deploy-plan-receipt-<attempt>` 保留固定目标、两种身份模式、派单源码、
+namespace UID 和逐项结果。只有与精确请求对应的 API 授权拒绝和无求值错误的未授权审查
+记为拒绝。意外允许、准入错误、配额错误、404、连接错误或未执行行会使运行失败。
+命令的输出只含固定结论和 HTTP 状态码，原部署材料和集群日志入口在这条路径上不参与。
+软件回归使用合成 API。真实权限收窄和现场拒绝回执由
+[#4630](https://github.com/AgoraIO-Extensions/agent-infra/issues/4630) 与
+[#5122](https://github.com/AgoraIO-Extensions/agent-infra/issues/5122) 按装配门禁签收。
+
 ## 恢复与交接
 
 - 发布 Agent 从 `restore-ack-4438-receivers.yml` 选择 `restore`、`status` 或

@@ -21,6 +21,7 @@ import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import {
 	bootstrapObjects,
+	installedNamespaceUid as namespaceUid,
 	namespaceBindingLabel,
 	namespaceUidPattern,
 	policyName,
@@ -37,7 +38,6 @@ import {
 } from "./objects.ts";
 
 // Only the interrupted installation identified in the original #5122 receipt.
-const namespaceUid = "7c10ed82-51c9-4258-a346-0afd6e938246";
 const originalPackage = "50a9c273bb483146e955daad1104d6d944598de8d5ef2b98521d231ea91bec74";
 // Raw file SHA-256 roots from the original installation and the 12/18 write audit.
 const originalEvidenceRoot = "f80a4d944838c806278c5312bfb6a01fd785eed760e8dd136941ffbe2519c5b5";

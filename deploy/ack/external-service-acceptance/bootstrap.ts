@@ -12,6 +12,7 @@ import {
 	runnerEnvironment,
 } from "./objects.ts";
 
+export const installedNamespaceUid = "7c10ed82-51c9-4258-a346-0afd6e938246";
 export const bootstrapName = "ack-4438-receivers";
 export const namespaceBindingLabel =
 	"agent-infra.agora.io/ack-4438-namespace-uid";
