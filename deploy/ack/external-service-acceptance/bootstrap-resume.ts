@@ -250,12 +250,28 @@ export function receiptSourceRoot(sources: (string | null)[]) {
 	return digest(sources.map((value) => value ?? "").join("\n"));
 }
 
-function decode<T>(text: string, message: string): T {
+function decode<T>(text: string, message: string, object = "response"): T {
 	try {
 		return JSON.parse(text);
 	} catch {
-		throw controlledFailure({ phase: "api", object: "response", result: "invalid-json", exit: "unknown" });
+		throw controlledFailure({ phase: "api", object, result: "invalid-json", exit: "unknown" });
 	}
+}
+
+function apiOutput(
+	io: Pick<InstallationAdmission, "request">,
+	label: string,
+	args: string[],
+	input?: unknown,
+) {
+	const result = io.request(args, input);
+	if (result.status !== 0) {
+		const denied = /forbidden|cannot create|authorization/iu.test(result.stderr);
+		const error = new Error("api request failed") as Error & { failure: SafeFailure };
+		error.failure = { phase: "api", object: label, result: denied ? "authorization-denied" : "api-failed", exit: result.status ?? "unknown" };
+		throw error;
+	}
+	return result.stdout;
 }
 
 function apiObject<T>(
@@ -264,14 +280,54 @@ function apiObject<T>(
 	args: string[],
 	input?: unknown,
 ): T {
-	const result = io.request(args, input);
-	if (result.status !== 0) {
-		const denied = /forbidden|cannot create|authorization/iu.test(result.stderr);
-		const error = new Error("api request failed") as Error & { failure: SafeFailure };
-		error.failure = { phase: "api", object: label, result: denied ? "authorization-denied" : "api-failed", exit: result.status ?? "unknown" };
-		throw error;
+	return decode<T>(apiOutput(io, label, args, input), label);
+}
+
+// kubectl may wrap even a single manifest read from stdin in a v1 List.
+export function readRuntimeInstallationObject(
+	io: Pick<InstallationAdmission, "request">,
+	declaration: ObjectRecord,
+): ObjectRecord {
+	const name = declaration.metadata.name;
+	const output = apiOutput(io, name, ["get", "-f", "-", "-o", "json"], declaration);
+	const response = decode<
+		(ObjectRecord & {
+			items?: ObjectRecord[];
+			metadata: ObjectRecord["metadata"] & {
+				continue?: string;
+				remainingItemCount?: number;
+			};
+		}) | null
+	>(output, "Runtime installation readback", name);
+
+	let object: ObjectRecord | null = response;
+	if (response?.kind === "List") {
+		const { metadata, items, apiVersion } = response;
+		if (
+			apiVersion !== "v1" ||
+			!Array.isArray(items) ||
+			items.length !== 1 ||
+			(metadata?.continue !== undefined && metadata.continue !== "") ||
+			(metadata?.remainingItemCount !== undefined && metadata.remainingItemCount !== 0)
+		) {
+			throw controlledFailure({
+				phase: "api",
+				object: name,
+				result: "runtime-installation-list-invalid",
+				exit: "unknown",
+			});
+		}
+		object = items[0];
 	}
-	return decode<T>(result.stdout, label);
+	if (!object?.metadata || !same(identity(object), identity(declaration))) {
+		throw controlledFailure({
+			phase: "api",
+			object: name,
+			result: "runtime-installation-target-mismatch",
+			exit: "unknown",
+		});
+	}
+	return object;
 }
 
 function originalCaller(io: InstallationAdmission) {
@@ -1083,7 +1139,7 @@ export function planReceiverRuntimePolicy(
 	}
 	for (const [index, declaration] of historical.entries()) {
 		const expected = index === deploymentPolicyIndex && written ? written : snapshot.live[index]!;
-		const current = apiObject<ObjectRecord>(admission, declaration.metadata.name, ["get", "-f", "-", "-o", "json"], declaration);
+		const current = readRuntimeInstallationObject(admission, declaration);
 		if (index === deploymentPolicyIndex && written) {
 			checkPolicy(current, accepted);
 			const runtimePolicy = revision(current);
