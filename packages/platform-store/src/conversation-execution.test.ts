@@ -147,7 +147,7 @@ it("requires fresh process evidence from all selected Workers in this installati
 		await expect(
 			store.readOrdinaryWorkerCapacity(randomUUID(), uids, signal),
 		).rejects.toThrow("ORDINARY_WORKER_CAPACITY_UNAVAILABLE");
-		await stop[0]();
+		await stop[0]?.();
 		await expect(
 			store.readOrdinaryWorkerCapacity(namespaceUid, uids, signal),
 		).rejects.toThrow("ORDINARY_WORKER_CAPACITY_UNAVAILABLE");
