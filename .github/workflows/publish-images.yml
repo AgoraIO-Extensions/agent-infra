@@ -174,6 +174,8 @@ jobs:
             --custom-base-image
           node deploy/release/build-images.mjs "$RUNNER_TEMP/adapter.json" \
             --images=agentsAnywhereAdapter
+          node deploy/release/build-images.mjs "$RUNNER_TEMP/ack-4438-receiver.json" \
+            --images=ack4438Receiver
       - name: Upload template receipts
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v4.6.2
@@ -187,6 +189,7 @@ jobs:
             ${{ runner.temp }}/runtime-host.json.runtime-probe.json
             ${{ runner.temp }}/custom-agent-base.json
             ${{ runner.temp }}/adapter.json
+            ${{ runner.temp }}/ack-4438-receiver.json
 
   infrastructure-index:
     name: Publish template indexes
@@ -219,11 +222,12 @@ jobs:
         run: |
           set -o pipefail
           GITHUB_SHA="$RELEASE_SOURCE_SHA" node deploy/release/publish-image-indexes.mjs "$IMAGE_TAG" \
-            agent-runtime-host,agent-runtime-codex,agent-runtime-claude,agent-runtime-opencode,agent-runtime-pi,custom-agent-base,agents-anywhere-adapter \
+            agent-runtime-host,agent-runtime-codex,agent-runtime-claude,agent-runtime-opencode,agent-runtime-pi,custom-agent-base,agents-anywhere-adapter,ack-4438-receiver \
             "$RUNNER_TEMP/receipts"/*/templates.json \
             "$RUNNER_TEMP/receipts"/*/runtime-host.json \
             "$RUNNER_TEMP/receipts"/*/custom-agent-base.json \
             "$RUNNER_TEMP/receipts"/*/adapter.json \
+            "$RUNNER_TEMP/receipts"/*/ack-4438-receiver.json \
             | tee "$RUNNER_TEMP/published-indexes.jsonl"
       - name: Upload published index receipts
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v4.6.2

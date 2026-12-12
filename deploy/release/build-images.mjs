@@ -142,6 +142,14 @@ const customBaseImage = {
 	command: ["node", "--version"],
 };
 
+const receiverRuntimeImage = {
+	key: "ack4438Receiver",
+	name: "ack-4438-receiver",
+	dockerfile: imageDockerfiles["ack-4438-receiver"],
+	runOptions: ["--entrypoint", "node"],
+	command: ["-e", "if (process.versions.node.split('.')[0] !== '24') process.exit(1)"],
+};
+
 const signedOwnEntryImage = {
 	key: "signedOwnEntry",
 	name: "custom-agent-web-signed",
@@ -576,7 +584,7 @@ async function main() {
 		extra.some((value) => value !== "--custom-base-image" && value !== imageOption)
 	) {
 		fail(
-			"usage: build-images.mjs <image-manifest.json> [--images=web,platformApi,platformWorker,enterpriseDirectorySync,agentsAnywhereAdapter,runtimeHost,codex,claude,opencode,pi,signedOwnEntry] [--custom-base-image]",
+			"usage: build-images.mjs <image-manifest.json> [--images=web,platformApi,platformWorker,enterpriseDirectorySync,agentsAnywhereAdapter,runtimeHost,codex,claude,opencode,pi,ack4438Receiver,signedOwnEntry] [--custom-base-image]",
 		);
 	}
 	if (customBase && imageOption) fail("custom base image cannot be combined with --images");
@@ -589,7 +597,7 @@ async function main() {
 			if (names.length === 0 || new Set(names).size !== names.length) {
 				fail("image selection must contain at least one unique image key");
 			}
-			const selected = [...images, ...standardTemplateImages, signedOwnEntryImage].filter((image) => names.includes(image.key));
+			const selected = [...images, ...standardTemplateImages, receiverRuntimeImage, signedOwnEntryImage].filter((image) => names.includes(image.key));
 			if (selected.length !== names.length) {
 				fail(`unknown image selection: ${names.join(",")}`);
 			}

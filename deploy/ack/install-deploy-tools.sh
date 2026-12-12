@@ -17,7 +17,7 @@ fi
 
 tools="${RUNNER_TEMP:?}/deploy-tools"
 mkdir -p "$tools/bin" "$tools/download"
-if [[ "$profile" != directory-tls && "$profile" != kubectl-pnpm ]]; then
+if [[ "$profile" != directory-tls && "$profile" != kubectl-pnpm && "$profile" != receiver ]]; then
 	mkdir -p "$tools/helm-plugins"
 fi
 
@@ -42,6 +42,13 @@ if [[ "$profile" != directory-tls && "$profile" != kubectl-pnpm ]]; then
 	fetch https://api.github.com/repos/cli/cli/releases/assets/679195621 \
 		4c806978ffce1cec70853302a56d70ac6da4f19bae7adca4e1a8ab00633dd91d "$tools/download/gh.tgz"
 	tar -xzf "$tools/download/gh.tgz" -C "$tools/bin" --strip-components=2 gh_2.103.3_linux_amd64/bin/gh
+
+	if [[ "$profile" == receiver ]]; then
+		command -v unzip >/dev/null || { echo "Receiver artifact reader requires unzip" >&2; exit 1; }
+		rm -rf "$tools/download"
+		echo "$tools/bin" >> "${GITHUB_PATH:?}"
+		exit 0
+	fi
 
 	fetch https://get.helm.sh/helm-v3.18.5-linux-amd64.tar.gz \
 		9879bf9c471cdecbbee5ee17cf1de1849b0ffd12871ea01f17ede6861d7134f5 "$tools/download/helm.tgz"
