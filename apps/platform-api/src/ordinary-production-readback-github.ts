@@ -163,6 +163,7 @@ export async function verifyOrdinaryNativeBinding(
 			const [artifact] = matches;
 			if (
 				matches.length !== 1 ||
+				!artifact ||
 				artifact.name !== name ||
 				artifact.expired ||
 				artifact.size_in_bytes < 1 ||
