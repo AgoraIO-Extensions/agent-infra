@@ -13,7 +13,7 @@ import { configurationMount } from "./configuration-mount.ts";
 import { codexAcsPlacementV1 } from "./networkpolicy-enforcement.mjs";
 import { registerOrdinaryReadback } from "./production-action/register.ts";
 import { matchesDeploymentTemplate, publicationCluster, publicationMaterial } from "./publication-channel.ts";
-import { getSessionRecoveryOidcToken } from "./session-compute-projection.ts";
+import { protectedJobOidcToken } from "./github-oidc-credential.ts";
 
 const namespace = "agent-infra";
 const proxyHost = "agent-infra-template-publication.agent-infra.svc";
@@ -183,7 +183,7 @@ export async function readOrdinaryProductionReplicas(
 	expectedApiUids: readonly string[],
 	ca: string,
 	signal: AbortSignal,
-	tokenFor = getSessionRecoveryOidcToken,
+	tokenFor = protectedJobOidcToken,
 	send = readOrdinaryProductionTls,
 ) {
 	const request = async (value: object) => {
@@ -273,7 +273,7 @@ async function projection(kind: "gate" | "verify", rendered: string, currentRevi
 		if (!sha40.test(candidate.source?.sha ?? "")) throw unavailable();
 		scope = { ...base, purpose: "gate", candidate: { sourceSha: candidate.source.sha, version: candidate.version, renderSha256: sha256(readFileSync(rendered)) } };
 	}
-	await registerOrdinaryReadback(scope);
+	registerOrdinaryReadback(scope);
 	const signal = AbortSignal.timeout(45_000);
 	const responses = await readOrdinaryProductionReplicas(scope, target.apiPods.map(({ uid }) => uid), ca, signal);
 	const confirmed = cluster.readRelease();

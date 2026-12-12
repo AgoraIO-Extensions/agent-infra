@@ -1,5 +1,6 @@
 packages:
   - apps/*
+  - deploy/ack/production-action
   - packages/*
 allowBuilds:
   # The maintenance SSH listener uses the portable ssh2 implementation.

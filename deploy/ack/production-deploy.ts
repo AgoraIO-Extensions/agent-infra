@@ -18,6 +18,7 @@ import { agentVolumeCliSource, agentVolumeDigest, agentVolumeMaterialKey, agentV
 import { openDatabasePortForward } from "./database-port-forward.ts";
 import { deploymentRepositoryHistory } from "./deployment-repository-history.ts";
 import { productionPreflightProtocolVersion, reclaimStalePreflightPods, type PreflightToolSource } from "./production-template-measurement.ts";
+import { openArtifactEnvironment } from "./production-action/artifact-environment.ts";
 import { type BaselineReceipt, baselineFiles, readBaselineFile, restoreSecretBaseline, syncSecretBaseline } from "./secret-baseline.ts";
 import { deriveImageBindings, releaseImageDigests } from "./release-image-bindings.ts";
 import { deriveRetainedTemplateReleases, retainedRecordName, writeRetainedTemplateReleases } from "./retained-template-releases.ts";
@@ -617,12 +618,19 @@ function recordStep(context: Context, name: string, exitCode: number, started: n
 
 /** Runs one deploy.sh command with all of its output in the private log. */
 function openStep(context: Context, name: string, args: string[]) {
+	const useArtifacts = (["gate", "deploy", "preflight", "preflight-retained"].includes(args[0]!) &&
+		context.env.AGENT_INFRA_ORDINARY_READBACK_ENTRY) ||
+		(name === "verify" && context.env.AGENT_INFRA_ORDINARY_READBACK_VERIFY_ENTRY);
+	const artifact = useArtifacts && context.artifactEnvironment
+		? openArtifactEnvironment(context.work, context.artifactEnvironment)
+		: undefined;
 	const started = Date.now();
 	const file = join(context.work, `step-${context.receipt.steps.length}.out`);
 	const fd = openSync(file, "w", 0o600);
 	console.log(`Running ${name}`);
 	const finish = (exitCode: number, captured?: string) => {
 		closeSync(fd);
+		if (artifact !== undefined) closeSync(artifact);
 		const output = captured ?? readFileSync(file, "utf8");
 		appendFileSync(context.log, `\n$ deploy.sh prod ${args.join(" ")}\n${output}`);
 		const imageCheck = context.env.AGENT_INFRA_IMAGE_CHECK_OUTPUT;
@@ -637,19 +645,18 @@ function openStep(context: Context, name: string, args: string[]) {
 	};
 	const input = ["gate", "diff", "deploy", "preflight", "preflight-retained"].includes(args[0]!) ?
 		context.evaluationInput?.runtime : undefined;
-	const useArtifacts = (["gate", "deploy", "preflight", "preflight-retained"].includes(args[0]!) &&
-		context.env.AGENT_INFRA_ORDINARY_READBACK_ENTRY) ||
-		(name === "verify" && context.env.AGENT_INFRA_ORDINARY_READBACK_VERIFY_ENTRY);
-	const env = useArtifacts ? { ...context.env, ...context.artifactEnvironment } : context.env;
+	const extraStdio = artifact === undefined ? [] : [artifact];
 	return {command: join(context.helm, "agent-infra", "deploy.sh"), args: ["prod", ...args],
-		options: {env, cwd: context.helm, input, stdio: [input ? "pipe" : "ignore", fd, fd] as ["pipe" | "ignore", number, number]}, finish};
+		options: {env: context.env, cwd: context.helm, input,
+			stdio: [input ? "pipe" : "ignore", fd, fd, ...extraStdio] as ["pipe" | "ignore", number, number, ...number[]]},
+		extraStdio, finish};
 }
 
 function step(context: Context, name: string, args: string[]) {
 	const job = openStep(context, name, args);
 	if (job.options.input) {
 		const result = spawnSync(job.command, job.args, { ...job.options, encoding: "utf8", maxBuffer: 64 * 1024 * 1024,
-			stdio: ["pipe", "pipe", "pipe"] });
+			stdio: ["pipe", "pipe", "pipe", ...job.extraStdio] });
 		const output = redactEvaluationOutput(context, (result.stdout ?? "") + (result.stderr ?? ""));
 		return job.finish(result.error ? 1 : result.status ?? 1, output);
 	}
@@ -1510,9 +1517,9 @@ async function connect(context: Context): Promise<void> {
 	if (ordinaryDeploy || context.inputs.command === "verify") requireOrdinaryReadback(context, paired);
 	if (paired && (ordinaryDeploy || context.inputs.command === "diff" || context.inputs.command === "verify")) {
 		const entry = fileURLToPath(new URL("./ordinary-production-readback.ts", import.meta.url));
-		const action = fileURLToPath(new URL("./production-action/", import.meta.url));
-		capture(context, "pnpm", ["--dir", action, "--ignore-workspace", "install", "--frozen-lockfile", "--ignore-scripts"],
-			{ env: { ...context.env, pnpm_config_registry: "https://registry.npmmirror.com" }, secret: true });
+		prepareNetworkPolicyVerifier(context);
+		capture(context, "pnpm", ["--filter", "agent-infra", "--filter", "@agent-infra/production-action", "install", "--frozen-lockfile", "--ignore-scripts"],
+			{ cwd: context.env.GITHUB_WORKSPACE, env: { ...context.env, pnpm_config_registry: "https://registry.npmmirror.com" }, secret: true });
 		if (ordinaryDeploy || context.inputs.command === "verify")
 			context.env.AGENT_INFRA_ORDINARY_READBACK_VERIFY_ENTRY = entry;
 		if (context.selectedRevision && (ordinaryDeploy || context.inputs.command === "diff")) {

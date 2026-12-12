@@ -1,7 +1,7 @@
 {
+	"name": "@agent-infra/production-action",
 	"private": true,
 	"type": "module",
-	"packageManager": "pnpm@11.20.0",
 	"dependencies": {
 		"@actions/artifact": "6.3.1"
 	}
