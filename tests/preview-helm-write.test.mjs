@@ -743,6 +743,7 @@ process.exitCode = result.status ?? 1;
 			for (const invalidSecret of [
 				{ type: "kubernetes.io/service-account-token" },
 				{ data: {} },
+				{ stringData: { key: "unexpected bootstrap value" } },
 			]) {
 				const documents = parseAllDocuments(rollback).map((doc) => doc.toJS());
 				const secret = documents.find(

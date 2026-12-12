@@ -378,7 +378,8 @@ function installation(t, slot = "p2", scenario = {}) {
 			installationId: request.installationId,
 		}),
 		[`agent-infra/values-${slot}.yaml`]: () => state.approvedValues,
-		[`agent-infra/values-generic-chart-${slot}.yaml`]: () => ({}),
+		[`agent-infra/values-generic-chart-${slot}.yaml`]: () =>
+			state.genericValues ?? {},
 		[`agent-infra/environments/${slot}/certificate.json`]: () =>
 			state.certificate ?? {},
 	};
@@ -1246,6 +1247,42 @@ test("the limited installer supplies only the explicit p2 Agent pair on the exis
 	assert.deepEqual(binding.spec.validationActions, ["Deny"]);
 	assert.equal(install().state, "supplied");
 	assert.equal(state.writes.length, 2);
+});
+
+test("p2 Agent installation validates placement before deployment generates Operations material", async (t) => {
+	for (const enabled of [false, true]) {
+		for (const architecture of ["arm64", "amd65"]) {
+			await t.test(
+				`Operations ${enabled} and architecture ${architecture}`,
+				(t) => {
+					const f = installation(t, "p2", { request: { admission: "agent" } });
+					f.state.approvedValues.configuration = { enabled: true };
+					f.state.genericValues = {
+						operations: { enabled },
+						agentWorkloadScheduling: { architecture },
+					};
+					f.state.certificate = { ingress: { host: "p2.example.test" } };
+					if (architecture === "amd65") {
+						assert.throws(f.plan, /agentWorkloadScheduling.architecture/u);
+						assert.deepEqual(f.state.writes, []);
+						assert.equal(
+							fs.existsSync(join(f.out, "session-eci-plan.json")),
+							false,
+						);
+					} else {
+						assert.equal(f.plan().state, "planned");
+						assert.equal(f.install().state, "supplied");
+						assert.equal(f.state.writes.length, 2);
+						assert.match(
+							f.state.objects.get("validatingadmissionpolicies").spec
+								.validations[0].expression,
+							/"arm64"/u,
+						);
+					}
+				},
+			);
+		}
+	}
 });
 
 test("the p2 Agent installer fails closed on approval, identity, scope and readback drift", async (t) => {

@@ -398,8 +398,9 @@ function postgresBootstrapPod(statefulSet, hba) {
 	return !pg.command && same(pg.args ?? [], args) && same(pg.volumeMounts, mounts) && same(configured, volumes);
 }
 
-function databaseBootstrapSecret({ metadata, type, data }) {
-	return namePattern.test(metadata?.name ?? "") &&
+function databaseBootstrapSecret(secret) {
+	const { metadata, type, data } = secret;
+	return !Object.hasOwn(secret, "stringData") && namePattern.test(metadata?.name ?? "") &&
 		["Opaque", "kubernetes.io/tls", "kubernetes.io/dockerconfigjson"].includes(type) &&
 		data && typeof data === "object" && !Array.isArray(data) &&
 		Object.keys(data).length > 0 && Object.entries(data).every(([key, value]) =>

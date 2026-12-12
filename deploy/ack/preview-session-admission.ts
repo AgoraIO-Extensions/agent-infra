@@ -157,8 +157,19 @@ function verifyAgentPair(objects: Admission[], desired: Admission[]) {
 function renderAgentAdmission(overlays: unknown[], work: string, helm: (args: string[]) => string, kubeVersion: string) {
 	const projection = join(work, "agent-admission");
 	mkdirSync(join(projection, "templates"), { recursive: true });
-	for (const name of ["Chart.yaml", "values.yaml", "values.schema.json", "templates/_helpers.tpl", "templates/agent-workload-eci.yaml"])
+	for (const name of ["Chart.yaml", "values.yaml", "templates/_helpers.tpl", "templates/agent-workload-eci.yaml"])
 		copyFileSync(join(chart, name), join(projection, name));
+	// Validate the fields these templates use. The published deployment adds material
+	// such as the Operations configuration before checking the full Chart schema.
+	const { $schema, properties } = JSON.parse(readFileSync(join(chart, "values.schema.json"), "utf8"));
+	writeFileSync(join(projection, "values.schema.json"), JSON.stringify({
+		$schema, type: "object",
+		properties: {
+			agentWorkloadScheduling: record(properties.agentWorkloadScheduling),
+			bootstrap: record(properties.bootstrap),
+			workloadNamespace: record(properties.workloadNamespace),
+		},
+	}));
 	writeFileSync(join(projection, "templates", "ownership.yaml"), `apiVersion: v1
 kind: ConfigMap
 metadata:
