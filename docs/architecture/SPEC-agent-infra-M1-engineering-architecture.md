@@ -706,6 +706,22 @@ Connection 的外部账号凭证、独立 Grant 与撤权仍由 Connection 管�
 Controller 从固定 namespace 和 Pod selector 访问声明的接收端 TCP 端口，出站默认拒绝。
 仅在确有需要时按固定集群 DNS 目标和端口放行。放置、真实入口连通及拒绝证据按
 [专用接收端恢复](SPEC-ai-native-development-workflow.md#1032-外部服务管理验收接收端恢复)核对。
+两侧 Pod 模板只通过同一具名 `imagePullSecrets` 条目
+`aa4438-mock-runtime-pull` 使用节点拉取材料。镜像固定为既有受保护 Registry 中
+`ack-4438-receiver` 仓库的 `linux/amd64` 子 manifest digest，来源由正式发布和同步回执共同核对。
+kubelet 或 ECI 在节点拉取阶段消费该 Secret。原拉取值不进入容器卷、环境变量、参数或 ServiceAccount。
+Pod 保留原放置、端口、只读应用认证卷及禁用 ServiceAccount token 的声明。准入以原 namespace UID、
+A/B 两个固定名、精确镜像和单一具名 Secret 为边界，拒绝其他制品、引用及额外执行字段。
+节点持有的拉取材料与应用认证材料独立。实际 A/B Pod 的准入核对原具名 Deployment 的派生关系。
+
+合成冷启动对照使用固定名 `aa4438-mock-runtime-probe` 的独立 Pod，复用同一镜像摘要、
+具名拉取引用、受限执行配置及原 ECI 放置。探针以 `node --input-type=module -e` 运行
+受保护 main 中固定的健康检查脚本。脚本在 TCP 8080 仅对 `GET /readyz` 返回健康结果，
+独立于需要应用认证文件的正式启动入口。
+该 Pod 禁用 ServiceAccount token，只含这个容器，禁止认证材料、卷、环境注入、额外容器及任意命令。
+它匹配与正式接收端等效的网络策略，避开 A/B Service 选择器，不发布 Service 或 Ingress。
+供应、探针准入、隔离证据和安装接续见
+[工作流 Spec §10.3.2](SPEC-ai-native-development-workflow.md#1032-外部服务管理验收接收端恢复)。
 标准模板当前的手动 Relay Key 通路见[§10.7](#107-标准模板模型配置)。
 
 ### 9.3 服务端授权上下文
