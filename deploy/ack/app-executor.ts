@@ -70,11 +70,16 @@ export async function loadAppSourceModule(root: string, path: AppSourceScript,
 	return module;
 }
 
-/** Imports both App source scripts with the functions the dispatch commit calls; returns the loaded paths. */
-export async function loadAppSourceScripts(root: string, failure: string): Promise<AppSourceModule[]> {
-	const scripts = Object.keys(appSourceExports) as AppSourceScript[];
-	for (const path of scripts) await loadAppSourceModule(root, path, appSourceExports[path], failure);
-	return scripts;
+/**
+ * Imports both App source scripts with the functions the dispatch commit calls. Each path joins `loaded` as soon as
+ * it loads, so a receipt built from `loaded` still lists the earlier script when a later one is refused.
+ */
+export async function loadAppSourceScripts(root: string, failure: string, loaded: string[] = []): Promise<string[]> {
+	for (const path of Object.keys(appSourceExports) as AppSourceScript[]) {
+		await loadAppSourceModule(root, path, appSourceExports[path], failure);
+		loaded.push(path);
+	}
+	return loaded;
 }
 
 /**

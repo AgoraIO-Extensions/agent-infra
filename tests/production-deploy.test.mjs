@@ -7201,6 +7201,19 @@ test("#5506 deploy, diff, verify and accept run the dispatch orchestration and l
 			realpathSync(join(appChart(h), "..", "template-publication-run.ts")),
 			realpathSync(join(dirname(deployScript), "template-publication-run.ts")),
 		);
+		if (extra.DEPLOY_COMMAND === "deploy") {
+			// The private entry starts the publication transport through this link; its check failure reaches the caller.
+			const transport = spawnSync(
+				process.execPath,
+				[join(appChart(h), "..", "template-publication-run.ts"), "check"],
+				{ cwd: h.root, encoding: "utf8", timeout: 60_000 },
+			);
+			assert.equal(transport.status, 1, transport.stderr);
+			assert.equal(
+				transport.stderr,
+				"PRODUCTION_PUBLICATION_CHANNEL_UNAVAILABLE\n",
+			);
+		}
 		if (extra.DEPLOY_COMMAND === "diff")
 			for (const name of ["deploy_identity", "release_identity"])
 				assert.equal(
@@ -7375,8 +7388,14 @@ test("#5506 an App source script that is missing, fails to import or lacks a cal
 			assert.equal(h.run("plan", extra), 1, label);
 			const receipt = h.receipt();
 			assert.match(receipt.error, /^DEPLOY_APP_SOURCE_UNSUPPORTED: /u, label);
-			// Only the chart was loaded; a script that did not load is never listed.
-			assert.deepEqual(receipt.appModules, [appModules[0]], label);
+			// The chart and every script that loaded before the refusal are listed; the refused one is not.
+			assert.deepEqual(
+				receipt.appModules,
+				appSource.omit?.[0] === appModules[2]
+					? appModules.slice(0, 2)
+					: [appModules[0]],
+				label,
+			);
 			assert.deepEqual(h.calls(), [], label);
 			assert.deepEqual(h.executorCalls(), [], label);
 		}

@@ -453,7 +453,8 @@ export async function deployPreview(original: NodeJS.ProcessEnv): Promise<void> 
 					dependency(["install", "--frozen-lockfile", "--ignore-scripts", "--filter", ".", "--filter", "@agent-infra/platform-worker", ...filters], cwd);
 					dependency([...filters, "run", "build"], cwd);
 				}
-				result.appModules.push(...await loadAppSourceScripts(app.root, "PREVIEW_APP_SOURCE_UNSUPPORTED"));
+				// Each script joins the result once it loads, so a later refusal still lists the earlier one.
+				await loadAppSourceScripts(app.root, "PREVIEW_APP_SOURCE_UNSUPPORTED", result.appModules);
 				const { applyPreviewHelm } = await import(pathToFileURL(join(checkout, "deploy/ack/preview-helm-write.ts")).href);
 				const before = previewStatus("status", env);
 				assert("state" in before && before.slot === inputs.slot, "PREVIEW_STATUS_UNAVAILABLE");

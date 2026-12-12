@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import {
 	lstatSync,
 	mkdirSync,
@@ -223,6 +224,32 @@ test("#5506 a loaded App source script is the App's own module, never the dispat
 	]);
 });
 
+test("#5506 each App source script is recorded once it loads, so a later refusal keeps the earlier ones", async (t) => {
+	const [first, second] = scripts;
+	const broken = (script) => {
+		const root = appSource(t);
+		writeFileSync(join(root, script), "// no exports\n");
+		return root;
+	};
+	for (const [root, expected] of [
+		[broken(second), [chartModule, first]],
+		[broken(first), [chartModule]],
+	]) {
+		const loaded = [chartModule];
+		await assert.rejects(
+			loadAppSourceScripts(root, "FIXTURE_UNSUPPORTED", loaded),
+			{ message: "FIXTURE_UNSUPPORTED" },
+		);
+		assert.deepEqual(loaded, expected);
+	}
+	const loaded = [chartModule];
+	assert.equal(
+		await loadAppSourceScripts(appSource(t), "FIXTURE_UNSUPPORTED", loaded),
+		loaded,
+	);
+	assert.deepEqual(loaded, appSourceModules);
+});
+
 test("#5506 the composed chart copies the App chart beside the dispatch deploy entries", (t) => {
 	const root = appSource(t);
 	const target = join(tempRoot(t), "app-chart");
@@ -257,4 +284,32 @@ test("#5506 the composed chart copies the App chart beside the dispatch deploy e
 		"a: 1\n",
 	);
 	assert.ok(lstatSync(join(copied, "templates/a.yaml")).isFile());
+});
+
+test("#5506 the private entry's publication commands run through the composed chart and fail to their caller", (t) => {
+	const chart = composeAppChart(
+		appSource(t),
+		dispatchAck,
+		join(tempRoot(t), "app-chart"),
+	);
+	// The private entry runs `node "$AGENT_INFRA_CHART_DIR/../<entry>"` and stops when it exits non-zero.
+	// Invalid arguments fail inside each entry's main, which runs only when the link resolves to it.
+	for (const [entry, message] of [
+		[
+			"template-publication-run.ts",
+			"PRODUCTION_PUBLICATION_CHANNEL_UNAVAILABLE\n",
+		],
+		["template-publication-deploy.ts", "publication values are required\n"],
+	]) {
+		const path = join(chart, "..", entry);
+		assert.ok(lstatSync(path).isSymbolicLink(), entry);
+		const run = spawnSync(process.execPath, [path], {
+			cwd: tempRoot(t),
+			encoding: "utf8",
+			timeout: 60_000,
+		});
+		assert.equal(run.status, 1, `${entry}: ${run.stderr}`);
+		assert.equal(run.stdout, "", entry);
+		assert.equal(run.stderr, message, entry);
+	}
 });

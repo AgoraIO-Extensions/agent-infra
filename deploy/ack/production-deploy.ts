@@ -1347,18 +1347,16 @@ function selectAppSource(context: Context, sourceSha: string): void {
 	context.receipt.appModules = modules;
 }
 
-/** Imports the App source scripts once their dependencies are installed; the receipt lists them only when loaded. */
+/** Imports the App source scripts once their dependencies are installed; the receipt lists each one once it loads. */
 async function loadAppScripts(context: Context): Promise<void> {
-	let scripts: string[];
 	try {
-		scripts = await loadAppSourceScripts(context.source, "DEPLOY_APP_SOURCE_UNSUPPORTED");
+		await loadAppSourceScripts(context.source, "DEPLOY_APP_SOURCE_UNSUPPORTED", context.receipt.appModules!);
 	} catch (error) {
 		// The import error stays in the protected command output.
 		const cause = error instanceof Error ? error.cause : undefined;
 		if (cause instanceof Error) appendFileSync(context.log, `\n${cause.stack ?? cause.message}\n`);
 		throw new DeployError("DEPLOY_APP_SOURCE_UNSUPPORTED", "an App source script is missing, does not import or lacks a function this dispatch commit calls");
 	}
-	context.receipt.appModules!.push(...scripts);
 }
 
 /** Apply runs only the executor commit that finished its Plan. */

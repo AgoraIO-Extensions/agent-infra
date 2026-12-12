@@ -285,10 +285,12 @@ export function servePreviewRecovery(path) {
 			mkdirSync(join(ack, "chart"), { recursive: true });
 			// #5506: the App source modules a preview deploy loads from its selected source.
 			writeFileSync(join(ack, "chart", "Chart.yaml"), "");
+			// The second script is refused after the first one loads.
 			for (const [script, names] of Object.entries(appSourceExports))
 				writeFileSync(
 					join(dir, script),
-					mode === "app-scripts-unsupported"
+					mode === "app-scripts-unsupported" &&
+						script === "deploy/ack/template-validation.mjs"
 						? "// no exports\n"
 						: names.map((name) => `export function ${name}() {}\n`).join(""),
 				);

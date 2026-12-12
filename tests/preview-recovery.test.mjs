@@ -752,7 +752,7 @@ test("the real preview CLI rechecks recovery before the original first write and
 		const loaded = {
 			"pull-failed": 1,
 			"dependency-failed": 1,
-			"app-scripts-unsupported": 1,
+			"app-scripts-unsupported": 2,
 			normal: 3,
 			"lost-committed": 3,
 		}[mode];
