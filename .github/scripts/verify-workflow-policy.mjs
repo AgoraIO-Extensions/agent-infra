@@ -255,7 +255,12 @@ const deployReceiptStep = (phase) => ({
   with: {name: `deploy-${phase}-receipt-\${{ github.run_attempt }}`, path: "${{ runner.temp }}/deploy-receipt.json", "if-no-files-found": "ignore"},
 });
 const DEPLOY_STEPS = {
-  plan: [...deploySetupSteps, {name: "Plan", id: "plan", uses: "./deploy/ack/production-action", with: {phase: "plan"}, env: DEPLOY_INPUT_ENV}, deployReceiptStep("plan")],
+  plan: [
+    deploySetupSteps[0],
+    { name: "Install deploy tools", if: "inputs.command != 'receiver-permission-check'", run: "bash deploy/ack/install-deploy-tools.sh" },
+    {name: "Plan", id: "plan", uses: "./deploy/ack/production-action", with: {phase: "plan"}, env: DEPLOY_INPUT_ENV},
+    deployReceiptStep("plan"),
+  ],
   apply: [...deploySetupSteps, {
     name: "Apply",
     uses: "./deploy/ack/production-action",
@@ -476,7 +481,7 @@ function validateDeployProduction(errors, workflows) {
         input?.type === "string" && input.required === false && input.default === "") ||
       inputs.publication_forward?.type !== "boolean" || inputs.publication_forward?.default !== false ||
       inputs.publication_prepare?.type !== "boolean" || inputs.publication_prepare?.default !== false ||
-      JSON.stringify(inputs.command?.options) !== JSON.stringify(["status", "diff", "deploy", "verify", "accept", "rollback", "retirement-plan", "retirement-apply", "agent-volume-plan", "agent-volume-apply", "agent-volume-status"]) ||
+      JSON.stringify(inputs.command?.options) !== JSON.stringify(["status", "diff", "deploy", "verify", "accept", "rollback", "retirement-plan", "retirement-apply", "agent-volume-plan", "agent-volume-apply", "agent-volume-status", "receiver-permission-check"]) ||
       !sameObject(deploy?.permissions, {}) ||
       !sameObject(deploy?.concurrency, {
         group: "${{ github.ref == 'refs/heads/main' && (inputs.command == 'deploy' || inputs.command == 'rollback' || inputs.command == 'accept' || inputs.command == 'retirement-apply' || inputs.command == 'agent-volume-apply') && 'deploy-production' || format('read-production-{0}', github.run_id) }}",
