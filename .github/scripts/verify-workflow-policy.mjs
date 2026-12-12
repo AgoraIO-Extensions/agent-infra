@@ -263,9 +263,11 @@ const deployReceiptStep = (phase) => ({
   with: {name: `deploy-${phase}-receipt-\${{ github.run_attempt }}`, path: "${{ runner.temp }}/deploy-receipt.json", "if-no-files-found": "ignore"},
 });
 const DEPLOY_STEPS = {
-  plan: [...deploySetupSteps, {name: "Plan", id: "plan", env: DEPLOY_INPUT_ENV, run: "exec node deploy/ack/production-deploy.ts plan"}, deployReceiptStep("plan")],
+  plan: [...deploySetupSteps, {name: "Plan", id: "plan", uses: "./deploy/ack/production-action", with: {phase: "plan"}, env: DEPLOY_INPUT_ENV}, deployReceiptStep("plan")],
   apply: [...deploySetupSteps, {
     name: "Apply",
+    uses: "./deploy/ack/production-action",
+    with: {phase: "apply"},
     env: {
       ...DEPLOY_INPUT_ENV,
       PLANNED_DEPLOY_IDENTITY: "${{ needs.plan.outputs.deploy_identity }}",
@@ -282,7 +284,6 @@ const DEPLOY_STEPS = {
       PLANNED_REASONS: "${{ needs.plan.outputs.approval_reasons }}",
       APPROVAL_RESULT: "${{ needs.approve.result }}",
     },
-    run: "exec node deploy/ack/production-deploy.ts apply",
   }, deployReceiptStep("apply")],
 };
 
@@ -624,7 +625,9 @@ export function validateWorkflowDocuments(workflows) {
         errors.push(`${name}/${jobName}: pull_request_target jobs must run on GitHub-hosted ubuntu-24.04`);
       }
       for (const step of job.steps ?? []) {
-        if (step.uses && !FULL_SHA_ACTION.test(step.uses) && step.uses !== PR_AGENT_ACTION) {
+        const trustedProductionAction = name === "deploy-production.yml" &&
+          ["plan", "apply"].includes(jobName) && step.uses === "./deploy/ack/production-action";
+        if (step.uses && !FULL_SHA_ACTION.test(step.uses) && step.uses !== PR_AGENT_ACTION && !trustedProductionAction) {
           errors.push(`${name}: third-party Actions must use a full commit SHA`);
         }
         validateStepSecrets(errors, name, jobName, step);

@@ -56,6 +56,25 @@ export async function kubernetesOidcToken(audience: string) {
 	return value;
 }
 
+/** Request an audience-bound JWT using the existing protected job OIDC permission. */
+export async function protectedJobOidcToken(audience: string, signal: AbortSignal) {
+	const endpoint = new URL(process.env.ACTIONS_ID_TOKEN_REQUEST_URL ?? "");
+	const token = process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
+	if (endpoint.protocol !== "https:" || !endpoint.hostname.endsWith(".actions.githubusercontent.com") ||
+		endpoint.username || endpoint.password || endpoint.port || endpoint.hash || !token)
+		throw new Error("PROTECTED_JOB_OIDC_UNAVAILABLE");
+	endpoint.searchParams.set("audience", audience);
+	const response = await fetch(endpoint, {
+		headers: { Authorization: `Bearer ${token}` },
+		redirect: "error", signal,
+	});
+	if (!response.ok) throw new Error("PROTECTED_JOB_OIDC_UNAVAILABLE");
+	const content: unknown = await response.json();
+	if (!content || typeof content !== "object" || !("value" in content) ||
+		typeof content.value !== "string" || content.value.length > 8192) throw new Error("PROTECTED_JOB_OIDC_UNAVAILABLE");
+	return content.value;
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
 	kubernetesOidcToken(process.argv[2] ?? "").then(token => {
 		process.stdout.write(`${execCredential(token, Date.now())}\n`);
