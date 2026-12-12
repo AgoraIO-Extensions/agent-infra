@@ -417,7 +417,9 @@ handoff_sha256=$(jq -er '.sha256' "$handoff_receipt")
    等待该 Policy 的新 generation 被观测、类型检查无 warning。用同一条计划
    命令改为 `verify-runtime-policy`，保留写前快照和其余来源参数，最后两个
    参数改为新受保护验证回执路径和 `protected_runtime_write`。它核对原 Policy
-   UID、新 generation、实际写入版本，以及其余 17 项的原版本。
+   UID、新 generation、实际写入版本，以及其余 17 项的原版本。两阶段的具名
+   读回接受单对象或含唯一目标的 v1 List。空列表、多项、目标错配或读取失败时停止，
+   保留写前快照、原始响应和最终交接。
    PATCH 结果未知时保持恢复入口停用，沿原 ACK 审计对账，取得同 UID 的原生
    写入回执后再验证。按验证回执中的 `declarationDigest` 和 `runtimePolicy`，
    与原 `namespaceUid` 一起设置新的初始 `ACK_4438_INSTALLATION`，先跑
