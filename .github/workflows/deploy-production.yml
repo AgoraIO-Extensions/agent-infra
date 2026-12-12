@@ -7,7 +7,7 @@ on:
         description: Executor command
         required: true
         type: choice
-        options: [status, diff, deploy, verify, accept, rollback, retirement-plan, retirement-apply, agent-volume-plan, agent-volume-apply, agent-volume-status]
+        options: [status, diff, deploy, verify, accept, rollback, retirement-plan, retirement-apply, agent-volume-plan, agent-volume-apply, agent-volume-status, receiver-permission-check]
         default: status
       helm_commit:
         description: Expected Helm deployment repository main commit (40-hex); empty accepts the current main
@@ -120,6 +120,7 @@ jobs:
           "$runner_node/node" -e 'if(process.versions.node.split(".")[0]!=="24")process.exit(1)'
           echo "$runner_node" >> "$GITHUB_PATH"
       - name: Install deploy tools
+        if: inputs.command != 'receiver-permission-check'
         run: bash deploy/ack/install-deploy-tools.sh
       - name: Plan
         id: plan

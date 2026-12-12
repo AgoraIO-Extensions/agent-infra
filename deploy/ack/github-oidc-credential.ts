@@ -7,6 +7,7 @@
 import { pathToFileURL } from "node:url";
 
 export const inClusterKubernetesServer = "https://kubernetes.default.svc";
+export const kubernetesRunnerCaFile = "/etc/agent-infra/kube-ca/ca.crt";
 
 export function oidcKubeconfig(audience: string, credentialScript: string, ca: string, node = process.execPath, impersonate?: string): string {
 	return JSON.stringify({
@@ -39,9 +40,9 @@ export function execCredential(token: string, now: number): string {
 	});
 }
 
-export async function kubernetesOidcToken(audience: string) {
-	const url = process.env.ACTIONS_ID_TOKEN_REQUEST_URL ?? "";
-	const requestToken = process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN ?? "";
+export async function kubernetesOidcToken(audience: string, env = process.env) {
+	const url = env.ACTIONS_ID_TOKEN_REQUEST_URL ?? "";
+	const requestToken = env.ACTIONS_ID_TOKEN_REQUEST_TOKEN ?? "";
 	if (!/^[\w.:-]{1,128}$/u.test(audience)) throw new Error("usage: github-oidc-credential.ts <audience>");
 	if (!url.startsWith("https://") || !requestToken) throw new Error("the job needs permissions: id-token: write");
 	const request = new URL(url);
