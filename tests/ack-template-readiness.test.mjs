@@ -22,7 +22,10 @@ import { promisify } from "node:util";
 import { cacheIdForTemplatePreflight } from "../deploy/ack/prepare-template-preflight.ts";
 import { publishSingleAgentTemplateValidation } from "../deploy/ack/runtime-inputs.ts";
 import * as preflight from "../deploy/ack/template-model-preflight.mjs";
-import { productionTemplatePreflightFailureCodes } from "../deploy/ack/template-preflight-failure-codes.mjs";
+import {
+	productionTemplatePreflightFailureCodes,
+	readPreviewPreflightFailure,
+} from "../deploy/ack/template-preflight-failure-codes.mjs";
 import { templatePreflightValidationReceipt } from "../deploy/ack/template-validation.mjs";
 
 const {
@@ -2445,28 +2448,52 @@ async function listenOnFixtureForwardPort(server) {
 }
 
 const modelUnknown = "TEMPLATE_PREFLIGHT_MODEL_FACT_UNKNOWN";
-const sdkModelDiagnosticScenarios = {
-	"ready-terminal-sdk-http": `${modelUnknown}_UPSTREAM_HTTP_5XX`,
-	"ready-terminal-sdk-transport": `${modelUnknown}_TRANSPORT`,
-	"ready-terminal-sdk-stream": `${modelUnknown}_RESPONSE_VALIDATION`,
-	"ready-terminal-sdk-content-type": `${modelUnknown}_RESPONSE_VALIDATION`,
-	"ready-terminal-sdk-missing-diagnostic": modelUnknown,
-	"ready-terminal-sdk-diagnostic-budget": modelUnknown,
-	"ready-terminal-sdk-diagnostic-session-drift": modelUnknown,
-	"ready-terminal-sdk-diagnostic-turn-drift": modelUnknown,
-	"ready-terminal-sdk-diagnostic-pod-drift": modelUnknown,
-	"ready-terminal-sdk-diagnostic-model-drift": modelUnknown,
-	"ready-terminal-sdk-diagnostic-fact-drift": modelUnknown,
-	"ready-terminal-sdk-diagnostic-ambiguous": modelUnknown,
-	"ready-terminal-sdk-diagnostic-multiple-entries": modelUnknown,
-	"ready-terminal-sdk-diagnostic-other-execution": modelUnknown,
-	"ready-terminal-sdk-diagnostic-corrupt": modelUnknown,
-	"ready-terminal-sdk-diagnostic-malicious": modelUnknown,
-	"ready-terminal-sdk-diagnostic-inconsistent": modelUnknown,
+const nativeModelDiagnosticScenarios = {
+	"ready-terminal-native-http": `${modelUnknown}_UPSTREAM_HTTP_5XX`,
+	"ready-terminal-native-transport": `${modelUnknown}_TRANSPORT`,
+	"ready-terminal-native-stream": `${modelUnknown}_RESPONSE_VALIDATION`,
+	"ready-terminal-native-content-type": `${modelUnknown}_RESPONSE_VALIDATION`,
+	"ready-terminal-native-missing-diagnostic": modelUnknown,
+	"ready-terminal-native-diagnostic-budget": modelUnknown,
+	"ready-terminal-native-diagnostic-session-drift": modelUnknown,
+	"ready-terminal-native-diagnostic-turn-drift": modelUnknown,
+	"ready-terminal-native-diagnostic-pod-drift": modelUnknown,
+	"ready-terminal-native-diagnostic-model-drift": modelUnknown,
+	"ready-terminal-native-diagnostic-fact-drift": modelUnknown,
+	"ready-terminal-native-diagnostic-ambiguous": modelUnknown,
+	"ready-terminal-native-diagnostic-wrong-attempt": modelUnknown,
+	"ready-terminal-native-diagnostic-other-execution": modelUnknown,
+	"ready-terminal-native-diagnostic-invalid-state": modelUnknown,
+	"ready-terminal-native-diagnostic-malicious": modelUnknown,
+	"ready-terminal-native-diagnostic-inconsistent": modelUnknown,
 };
 
+test("preview FD4 accepts the fixed Claude evidence code only on a complete terminal record", () => {
+	const code = "TEMPLATE_PREFLIGHT_MODEL_FACT_UNKNOWN_UPSTREAM_HTTP_5XX";
+	const line = `TEMPLATE_PREFLIGHT_FAILED stage=terminal-evidence code=${code}\n`;
+	assert.deepEqual(readPreviewPreflightFailure(1, line), {
+		stage: "terminal-evidence",
+		code,
+	});
+	assert.equal(readPreviewPreflightFailure(0, line), undefined);
+	assert.equal(readPreviewPreflightFailure(2, line), undefined);
+	assert.equal(
+		readPreviewPreflightFailure(
+			1,
+			line.replace("terminal-evidence", "runtime-submit"),
+		),
+		undefined,
+	);
+	assert.equal(readPreviewPreflightFailure(1, line.trimEnd()), undefined);
+	assert.equal(readPreviewPreflightFailure(1, line + line), undefined);
+	assert.equal(
+		readPreviewPreflightFailure(1, line.replace("\n", `${"A".repeat(192)}\n`)),
+		undefined,
+	);
+});
+
 const terminalDiagnostics = {
-	...sdkModelDiagnosticScenarios,
+	...nativeModelDiagnosticScenarios,
 	"ready-terminal-sdk-turn-binding": "TEMPLATE_PREFLIGHT_BINDING_INVALID",
 	"ready-terminal-sdk-session-binding": "TEMPLATE_PREFLIGHT_BINDING_INVALID",
 	"ready-terminal-sdk-read": "TEMPLATE_PREFLIGHT_MODEL_FACT_READ_FAILED",
@@ -2530,12 +2557,15 @@ for (const scenario of [
 		});
 		const output = join(directory, "output");
 		const sdk = scenario.startsWith("ready-terminal-sdk-");
-		const sdkDiagnostic = Object.hasOwn(sdkModelDiagnosticScenarios, scenario);
+		const nativeDiagnostic = Object.hasOwn(
+			nativeModelDiagnosticScenarios,
+			scenario,
+		);
 		const job = {
 			...baseJob,
 			...(sdk && {
-				templateId: sdkDiagnostic ? "claude" : "pi",
-				driver: sdkDiagnostic ? "claude" : "pi",
+				templateId: "pi",
+				driver: "pi",
 				transport: "paseo-sdk-pod",
 				resourceProfileRef: "pi-sdk-test",
 				storageSize: "20Gi",
@@ -2564,10 +2594,10 @@ for (const scenario of [
 const fs=require('node:fs'),args=process.argv.slice(2),scenario=${JSON.stringify(scenario)},secret=${JSON.stringify(secret)};
 const log=${JSON.stringify(log)},state=${JSON.stringify(state)};
 const sdk=scenario.startsWith('ready-terminal-sdk-'), path=require('node:path');
-const sdkDiagnostic=${JSON.stringify(sdkDiagnostic)};
-const diagnosticCase=scenario.replace('ready-terminal-sdk-','');
+const nativeDiagnostic=${JSON.stringify(nativeDiagnostic)};
+const diagnosticCase=scenario.replace('ready-terminal-native-','');
 const journalDiagnostic=['http','missing-diagnostic'].includes(diagnosticCase);
-const journalDirectory=sdkDiagnostic?'claude-paseo-driver':'pi-driver';
+const journalDirectory=nativeDiagnostic?'claude-driver':'pi-driver';
 const journalRoot=path.join(fs.realpathSync(path.dirname(state)),journalDirectory);
 const model=${JSON.stringify({ modelOptionId: job.modelOptionId, configVersion: job.runtimeConfigVersion, reasoningLevel: job.reasoningLevel, modelId: job.modelId })};
 const modelFact={kind:'model',operationRef:'cccccccc-cccc-4ccc-8ccc-cccccccccccc',attemptRef:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',model};
@@ -2617,7 +2647,7 @@ if(args.includes('get')){
  console.log(JSON.stringify(pod));process.exit(0);
 }
 if(args.includes('exec')){
- if(sdk && args[args.indexOf('-e')+2]==='/var/lib/agent-runtime/'+journalDirectory){
+ if((sdk||nativeDiagnostic) && args[args.indexOf('-e')+2]==='/var/lib/agent-runtime/'+journalDirectory){
   const index=args.indexOf('-e');
   if(args.includes('unknown-model-diagnostic'))fs.writeFileSync(state+'.diagnostic-read','yes');
   const proof=require('node:child_process').spawnSync(process.execPath,['-e',args[index+1],journalRoot,...args.slice(index+3)]);
@@ -2628,6 +2658,15 @@ if(args.includes('exec')){
  }
  if(args.some(arg=>arg.includes("found[0].facts"))){
   if(scenario==='ready-terminal-model-read'){console.error(secret);process.exit(1);}
+  if(nativeDiagnostic){
+   const index=args.indexOf('-e');
+   const proof=require('node:child_process').spawnSync(process.execPath,
+    ['-e',args[index+1].replace("'/var/lib/agent-runtime'",JSON.stringify(journalRoot)),...args.slice(index+2)]);
+   process.stdout.write(proof.stdout);
+   process.stderr.write(proof.stderr);
+   process.exitCode=proof.status??1;
+   return;
+  }
   console.log('[]');process.exit(0);
  }
  const checked=fs.existsSync(state+'.hashed');
@@ -2661,19 +2700,20 @@ if(args.includes('port-forward')){
     const hostSessionRef='fixture-host-ref';
     res.setHeader('content-type','application/json');
     if(businessRequest){
-     if(sdk){
+     if(sdk||nativeDiagnostic){
       const ref='22222222-2222-4222-8222-222222222222';
       const {agentId,conversationId,sessionGeneration,executionId,turnId}=businessRequest;
       const binding={ref,agentId,conversationId,sessionGeneration};
       fs.mkdirSync(path.join(journalRoot,ref),{recursive:true});
-      fs.writeFileSync(path.join(journalRoot,'index.json'),JSON.stringify({sessions:[binding]}));
-      const proofState={binding:{...binding,conversationId:scenario==='ready-terminal-sdk-session-binding'||diagnosticCase==='diagnostic-session-drift'?secret:conversationId},
-       nativeId:'paseo:'+ref,messages:[secret],
-       turns:[{executionId,turnId:scenario==='ready-terminal-sdk-turn-binding'||diagnosticCase==='diagnostic-turn-drift'?secret:turnId,status:sdkDiagnostic&&!journalDiagnostic?'running':'completed',
+      fs.writeFileSync(path.join(journalRoot,'index.json'),JSON.stringify({schemaVersion:1,sessions:[binding]}));
+      const proofState={schemaVersion:1,binding:{...binding,conversationId:scenario==='ready-terminal-sdk-session-binding'||diagnosticCase==='diagnostic-session-drift'?secret:conversationId},
+       nativeId:nativeDiagnostic?'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb':'paseo:'+ref,messages:[secret],
+       turns:[{executionId,turnId:scenario==='ready-terminal-sdk-turn-binding'||diagnosticCase==='diagnostic-turn-drift'?secret:turnId,status:diagnosticCase==='stream'?'unknown':nativeDiagnostic&&!journalDiagnostic?'running':'completed',
         configVersion:${JSON.stringify(job.runtimeConfigVersion)},
-        ...sdkDiagnostic&&{selection:{schemaVersion:1,modelOptionId:model.modelOptionId,reasoningLevel:model.reasoningLevel},
+        ...nativeDiagnostic&&{operationRef:modelFact.operationRef,attemptRef:modelFact.attemptRef,
+         selection:{schemaVersion:1,modelOptionId:model.modelOptionId,reasoningLevel:model.reasoningLevel},
          operationFacts:[{...modelFact,phase:'intent'},{...modelFact,phase:'started',startedAt},unknown]}}]};
-      if(sdkDiagnostic){
+      if(nativeDiagnostic){
        const facts=proofState.turns[0].operationFacts;
        if(diagnosticCase==='diagnostic-model-drift')
         proofState.turns[0].operationFacts=facts.map(fact=>({...fact,model:{...model,modelId:secret}}));
@@ -2682,16 +2722,14 @@ if(args.includes('port-forward')){
        const stage=({transport:'transport',stream:'stream_validation','content-type':'upstream_content_type'})[diagnosticCase]??'upstream_http';
        const diagnostic={stage,sent:true,durationMs:101,
         ...(stage==='upstream_http'&&{statusCode:503,statusClass:diagnosticCase==='diagnostic-inconsistent'?'4xx':'5xx'}),
+        ...(diagnosticCase==='stream'&&{usage:{inputTokens:12345,outputTokens:6789}}),
         ...(diagnosticCase==='diagnostic-malicious'&&{exception:secret,url:'https://private.fixture/'+secret})};
-       const entry={requestRef:'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
-        executionId:diagnosticCase==='diagnostic-other-execution'?secret:executionId,
-        operationRef:modelFact.operationRef,attemptRef:modelFact.attemptRef,state:'unknown',diagnostic};
-       if(diagnosticCase!=='missing-diagnostic'){
-        const entries=[entry];
-        if(diagnosticCase==='diagnostic-multiple-entries')entries.push({...entry,requestRef:'11111111-1111-4111-8111-111111111111'});
-        fs.writeFileSync(path.join(journalRoot,ref,'messages-diagnostics.json'),
-         diagnosticCase==='diagnostic-corrupt'?secret:JSON.stringify({schemaVersion:1,entries}));
-       }
+       const turn=proofState.turns[0];
+       if(diagnosticCase==='diagnostic-other-execution')turn.executionId=secret;
+       if(diagnosticCase==='diagnostic-wrong-attempt')turn.attemptRef='11111111-1111-4111-8111-111111111111';
+       if(diagnosticCase!=='missing-diagnostic')turn.modelResponse={
+        state:diagnosticCase==='diagnostic-invalid-state'?'sent':'unknown',endTurn:false,diagnostic,
+       };
       }
       fs.writeFileSync(path.join(journalRoot,ref,'state.json'),scenario==='ready-terminal-sdk-read'?secret:JSON.stringify(proofState));
      }
@@ -2716,7 +2754,7 @@ if(args.includes('port-forward')){
      events.push(event('error',{code:'RUNTIME_EXECUTION_FAILED',message:'Runtime execution failed',retryable:false},'error'));
      if(scenario==='ready-terminal-error-then-failed') events.push(event('completed',{status:'failed'},'failed'));
     }
-    else if(sdkDiagnostic&&!journalDiagnostic){
+    else if(nativeDiagnostic&&!journalDiagnostic){
      events.push({...event('operation',unknown,'model'),schemaVersion:2});
      if(diagnosticCase==='stream')events.push(event('status',{status:'unknown'},'terminal'));
     }
@@ -2798,7 +2836,8 @@ if(args.includes('port-forward')){
 			"ready-runner-signal",
 			"ready-wrong-runner-uid",
 		].includes(scenario);
-		const exhaustBudget = scenario === "ready-terminal-sdk-diagnostic-budget";
+		const exhaustBudget =
+			scenario === "ready-terminal-native-diagnostic-budget";
 		const preload = join(directory, "runner-fixture.mjs");
 		if (exhaustBudget)
 			await writeFile(
@@ -2912,16 +2951,14 @@ if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
 			.trim()
 			.split("\n")
 			.map((line) => JSON.parse(line));
-		if (sdkDiagnostic) {
+		if (nativeDiagnostic) {
 			const diagnosticReads = calls.filter((args) =>
 				args.includes("unknown-model-diagnostic"),
 			);
 			assert.equal(diagnosticReads.length, 1);
 			assert.ok(diagnosticReads[0].includes("runtime"));
 			assert.ok(
-				diagnosticReads[0].includes(
-					"/var/lib/agent-runtime/claude-paseo-driver",
-				),
+				diagnosticReads[0].includes("/var/lib/agent-runtime/claude-driver"),
 			);
 			assert.equal(
 				calls.filter(

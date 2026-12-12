@@ -293,13 +293,14 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 			throw error;
 		}
 	}
+	const projectNativeClaudeDiagnostic = previewDiagnostics && c.templateId === "claude" &&
+		c.driver === "claude" && c.transport === undefined && c.protocol === "anthropic-messages-v1";
 	async function rejectModelUnknown(
 		fact: Extract<contracts.RuntimeOperationFactV2, { kind: "model" }>,
 		replayAmbiguous: boolean,
 	): Promise<never> {
 		let kind: TerminalEvidenceKind = "modelUnknown";
-		if (previewDiagnostics && sdkBinding?.protocol === "anthropic-messages-v1" &&
-			!replayAmbiguous && fact.model.modelId === selected.model.replace(/[^A-Za-z0-9._:-]/g, "_") &&
+		if (projectNativeClaudeDiagnostic && !replayAmbiguous && fact.model.modelId === selected?.model &&
 			fact.failureCode === "recovery_unconfirmed") {
 			try {
 				const reader = await readFile(new URL("./pi-session-proof.cjs", import.meta.url), "utf8");
@@ -311,7 +312,7 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 					fact.operationRef, fact.attemptRef, fact.startedAt, fact.finishedAt, fact.durationMs, fact.failureCode,
 				]));
 				const category = runKubectl(["exec", c.containerName, "--", "node", "-e", reader,
-					join("/var/lib/agent-runtime", sdkBinding.journalDirectory), c.agentId, frozen.conversationId,
+					"/var/lib/agent-runtime/claude-driver", c.agentId, frozen.conversationId,
 					String(frozen.sessionGeneration), id, frozen.turnId, c.runtimeConfigVersion,
 					"unknown-model-diagnostic", JSON.stringify(fact.model), fingerprint], remaining);
 				await verifyPreviewEvidencePod();
@@ -536,7 +537,7 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 			await renew();
 			const replay = await withEvidenceDiagnostic("eventsReadFailed", () => readEvents(cursor));
 			const receivedAt = Date.now();
-			if (previewDiagnostics && sdkBinding) for (const event of replay.events) {
+			if (projectNativeClaudeDiagnostic) for (const event of replay.events) {
 				if (event.type === "operation" && event.payload.kind === "model")
 					replayModelAttempts.add(JSON.stringify([event.payload.operationRef, event.payload.attemptRef]));
 			}
