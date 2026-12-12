@@ -1077,6 +1077,20 @@ for (const [scenario, output, action, expected, attempts] of [
 		2,
 	],
 	[
+		"terminal evidence",
+		"TEMPLATE_PREFLIGHT_FAILED stage=terminal-evidence code=TEMPLATE_PREFLIGHT_RUNTIME_UNKNOWN\n",
+		"process.exitCode = 1",
+		"terminal-evidence code=TEMPLATE_PREFLIGHT_RUNTIME_UNKNOWN",
+		2,
+	],
+	[
+		"terminal code outside terminal stage",
+		"TEMPLATE_PREFLIGHT_FAILED stage=runtime-submit code=TEMPLATE_PREFLIGHT_RUNTIME_UNKNOWN\n",
+		"process.exitCode = 1",
+		"unknown code=CHILD_EXIT",
+		2,
+	],
+	[
 		"wrong exit",
 		submitDiagnostic,
 		"process.exitCode = 7",
@@ -1197,11 +1211,11 @@ for (const [scenario, output, action, expected, attempts] of [
 					assert.equal(error.message, "PREVIEW_PREFLIGHT_MEASUREMENT_FAILED");
 					const code = expected.split("code=")[1];
 					assert.deepEqual(error.cause, {
-						stderr: `TEMPLATE_PREFLIGHT_FAILED\n${code}\n`,
+						stderr: `${code}\nTEMPLATE_PREFLIGHT_FAILED\n`,
 					});
 					assert.deepEqual(previewStepErrorCodes(error), [
-						"TEMPLATE_PREFLIGHT_FAILED",
 						...(code.includes("_") ? [code] : []),
+						"TEMPLATE_PREFLIGHT_FAILED",
 					]);
 					return true;
 				},

@@ -19,6 +19,8 @@ import {
 	type SessionRecoveryRequestV1,
 } from "../../packages/contracts/src/pilot/session-compute-recovery.ts";
 
+import { protectedJobOidcToken } from "./github-oidc-credential.ts";
+
 const host = "agent-infra-template-publication.agent-infra.svc";
 const unavailable = () => new Error("RECOVERY_PROJECTION_UNAVAILABLE");
 const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
@@ -84,25 +86,6 @@ export function requireRecoveryProjectionAgreement(
 	};
 }
 
-/** Request an audience-bound JWT using the existing protected job OIDC permission. */
-export async function getSessionRecoveryOidcToken(audience: string, signal: AbortSignal) {
-	const endpoint = new URL(process.env.ACTIONS_ID_TOKEN_REQUEST_URL ?? "");
-	const token = process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
-	if (endpoint.protocol !== "https:" || !endpoint.hostname.endsWith(".actions.githubusercontent.com") ||
-		endpoint.username || endpoint.password || endpoint.port || endpoint.hash || !token)
-		throw unavailable();
-	endpoint.searchParams.set("audience", audience);
-	const response = await fetch(endpoint, {
-		headers: { Authorization: `Bearer ${token}` },
-		redirect: "error", signal,
-	});
-	if (!response.ok) throw unavailable();
-	const content: unknown = await response.json();
-	if (!content || typeof content !== "object" || !("value" in content) ||
-		typeof content.value !== "string" || content.value.length > 8192) throw unavailable();
-	return content.value;
-}
-
 type ReadyApi = { uid: string; podIP: string };
 
 function readReplica(podIP: string, ca: string, body: string, token: string, signal: AbortSignal) {
@@ -155,7 +138,7 @@ export async function readSessionComputeRecoveryV1(input: {
 	ca: string;
 	readReadyApis: () => readonly ReadyApi[] | Promise<readonly ReadyApi[]>;
 	readWriterReadback?: (signal: AbortSignal) => Promise<SessionRecoveryWriterReadbackV1>;
-	getOidcToken?: typeof getSessionRecoveryOidcToken;
+	getOidcToken?: typeof protectedJobOidcToken;
 }) {
 	try {
 		const query = SessionRecoveryRequestV1Schema.parse(input.query);
@@ -188,7 +171,7 @@ export async function readSessionComputeRecoveryV1(input: {
 			!query.writerReadback?.pods?.some((pod) => pod.uid === uid && pod.component === "platform-api")))
 			throw unavailable();
 		await confirmWriters();
-		const token = await (input.getOidcToken ?? getSessionRecoveryOidcToken)(
+		const token = await (input.getOidcToken ?? protectedJobOidcToken)(
 			sessionComputeRecoveryAudienceV1(hash), signal,
 		);
 		const projections = await Promise.all(replicas.map(async ({ podIP }) => {

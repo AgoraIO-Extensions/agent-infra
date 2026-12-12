@@ -242,6 +242,13 @@ it("preserves legacy rows and fences slow scans across runtime instances", async
 		await expect(
 			runtime`SELECT * FROM enterprise_directory_migrations.history`,
 		).rejects.toMatchObject({ code: "42501" });
+		await expect(store.readDeploymentMigrationTime()).resolves.toBe(
+			journal.entries.at(-1).when,
+		);
+		await administrator`DELETE FROM enterprise_directory_migrations.history`;
+		await expect(store.readDeploymentMigrationTime()).resolves.toBe(0);
+		await administrator`DROP TABLE enterprise_directory_migrations.history`;
+		await expect(store.readDeploymentMigrationTime()).resolves.toBeNull();
 		await expect(
 			migrateDirectoryStore(
 				database.databaseUrl,

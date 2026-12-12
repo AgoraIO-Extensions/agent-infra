@@ -28,6 +28,7 @@ export * from "./observability.ts";
 export * from "./operation-v2.ts";
 export * from "./operations-resource.ts";
 export * from "./operations-task.ts";
+export * from "./ordinary-production-readback.ts";
 export * from "./personal-api-credentials.ts";
 export * from "./personal-relay-key.ts";
 export * from "./runtime-evidence.ts";

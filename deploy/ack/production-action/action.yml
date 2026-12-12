@@ -1,0 +1,36 @@
+name: Run the production executor
+description: Run the dispatch commit with access to its job-scoped artifact service
+inputs:
+  phase:
+    description: Production executor phase
+    required: true
+outputs:
+  helm_commit:
+    description: Selected deployment repository commit
+  deploy_identity:
+    description: Production deployment identity
+  executor_sha:
+    description: Dispatch commit
+  release_identity:
+    description: Planned production release identity
+  session_recovery:
+    description: Planned Session recovery proof
+  history_receipt_plan:
+    description: Planned history receipt
+  publication_resume:
+    description: Publication resume binding
+  publication_prepare:
+    description: Publication prepare binding
+  publication_forward:
+    description: Publication forward binding
+  release:
+    description: Candidate for release admission
+  apply:
+    description: Whether a write is planned
+  approval_required:
+    description: Whether the plan requires approval
+  approval_reasons:
+    description: Planned approval reasons
+runs:
+  using: node24
+  main: run.mjs

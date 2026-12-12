@@ -17,7 +17,7 @@ import { createTemplateExecutionRenewal } from "./template-execution-renewal.mts
 import { assertTemplatePreflightPlacement, observedPreflightComputeInstance, observedTrialEciInstance, readTemplateServiceToken } from "./template-model-preflight.mjs";
 import { workloadControlResourcesEqualV1, withoutAcsStorageDefaultV1 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
 
-import { previewPreflightFailure, qualificationFailure } from "./template-preflight-failure-codes.mjs";
+import { PreviewTerminalEvidenceError, previewPreflightFailure, qualificationFailure } from "./template-preflight-failure-codes.mjs";
 import { sdkContainerResourcesMatch } from "./template-capacity-policy.ts";
 let stage = "configuration";
 let lastHttpStatus: number | undefined;
@@ -47,6 +47,19 @@ function failRecorded(recorded: Parameters<typeof modelDependencyCause>[0]): nev
 	fail();
 }
 class ReplayIntegrityError extends Error {}
+type TerminalEvidenceKind = ConstructorParameters<typeof PreviewTerminalEvidenceError>[0];
+function rejectEvidence(kind: TerminalEvidenceKind): never {
+	if (previewDiagnostics) throw new PreviewTerminalEvidenceError(kind);
+	return fail();
+}
+async function withEvidenceDiagnostic<T>(kind: TerminalEvidenceKind, operation: () => T | Promise<T>): Promise<T> {
+	try {
+		return await operation();
+	} catch (error) {
+		if (!previewDiagnostics || error instanceof PreviewTerminalEvidenceError) throw error;
+		return rejectEvidence(kind);
+	}
+}
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 async function privateFile(path: string) {
 	if (!isAbsolute(path)) fail();
@@ -97,10 +110,11 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 		["localhost", "127.0.0.1", "::1"].includes(relay.hostname) ||
 		relay.hostname.endsWith(".invalid")) fail();
 	setStage("ack-pod-image-source-check");
-	const kube = (...args: string[]) => execFileSync("kubectl", [
+	const runKubectl = (args: string[], timeout?: number) => execFileSync("kubectl", [
 		"--kubeconfig", c.kubeconfig, "-n", c.namespace,
 		...(args[0] === "exec" ? [args[0], args[1], "-c", "runtime", ...args.slice(2)] : args),
-	], { encoding: "utf8", stdio: protection ? "pipe" : undefined }).trim();
+	], { encoding: "utf8", stdio: protection ? "pipe" : undefined, timeout }).trim();
+	const kube = (...args: string[]) => runKubectl(args);
  const pod=JSON.parse(kube("get","pod",c.containerName,"-o","json"));
 	if (c.computeInstanceId !== undefined && observedPreflightComputeInstance(c, pod) !== c.computeInstanceId) fail();
 	if (c.trialEciInstanceId !== undefined && observedTrialEciInstance(pod) !== c.trialEciInstanceId) fail();
@@ -253,6 +267,32 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 	const timeout = protection
 		? setTimeout(() => controller.abort(new Error("TEMPLATE_REAL_MODEL_TERMINAL_UNCONFIRMED")), terminalDeadline - Date.now())
 		: setTimeout(() => controller.abort(), templateTurnSuccessWindowMs);
+	// Attribute a negative journal fact only while the original Pod is still bound.
+	async function verifyPreviewEvidencePod(readFailure: "modelReadFailed" | "evidenceReadFailed" = "modelReadFailed") {
+		if (!previewDiagnostics) return;
+		const observed = await withEvidenceDiagnostic(readFailure, () => {
+			const remaining = successDeadline - Date.now();
+			if (remaining <= 0 || controller.signal.aborted) rejectEvidence(readFailure);
+			return JSON.parse(runKubectl(["get", "pod", c.containerName, "-o", "json"], remaining));
+		});
+		if (observed?.metadata?.uid !== pod.metadata.uid || observed.metadata.deletionTimestamp)
+			rejectEvidence("bindingInvalid");
+	}
+	async function readSdkProof(reader: string, args: string[], output: "count" | "model-facts") {
+		const readFailure = output === "model-facts" ? "modelReadFailed" : "evidenceReadFailed";
+		const mode = previewDiagnostics ? [output, "", "preview-binding"] : output === "count" ? [] : [output];
+		try {
+			return kube("exec", c.containerName, "--", "node", "-e", reader, ...args, ...mode);
+		} catch (error) {
+			const result = error as { status?: number; signal?: string; stdout?: string };
+			// kubectl itself can exit 1. Require the script's complete fixed record too.
+			if (previewDiagnostics && result.status === 1 && !result.signal && result.stdout === "SDK_SESSION_BINDING_INVALID\n") {
+				await verifyPreviewEvidencePod(readFailure);
+				rejectEvidence("bindingInvalid");
+			}
+			throw error;
+		}
+	}
  async function post(path: string, body: unknown, signal?: AbortSignal) {
 		if (await privateFile(jobPath) !== jobBytes) fail();
 		const response = await fetch(new URL(path, origin), {
@@ -304,10 +344,16 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 		);
 		// When the response itself reports a terminal, this is its first observation; later writes must not move it.
 		const acceptedAt = (resume ? undefined : protection?.submitReceivedAt?.()) ?? Date.now();
+		if (previewDiagnostics) setStage("terminal-evidence");
 		if (!resume) {
-			await writeFile(checkpointPath, JSON.stringify({ ...original, accepted }) + "\n", { mode: 0o600, flag: "wx" });
+			await withEvidenceDiagnostic("evidenceWriteFailed", () =>
+				writeFile(checkpointPath, JSON.stringify({ ...original, accepted }) + "\n", { mode: 0o600, flag: "wx" }));
 		}
-		if (accepted.operationId !== id || accepted.result.outcome !== "accepted") fail();
+		if (accepted.operationId !== id) rejectEvidence("bindingInvalid");
+		if (accepted.result.outcome !== "accepted") {
+			if (previewDiagnostics) setStage("actual-runtime-submit");
+			fail();
+		}
 		let overWindow = false;
 		// The window is judged by the time this sender first received the terminal response, not by later evidence writes.
 		const observeTerminal = (receivedAt: number) => { overWindow ||= receivedAt >= successDeadline; };
@@ -324,6 +370,7 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 			try {
 				return contracts.validateRuntimeReplayResponseV4(response, read);
 			} catch (error) {
+				if (previewDiagnostics) rejectEvidence("replayInvalid");
 				throw new ReplayIntegrityError("TEMPLATE_RUNTIME_REPLAY_INVALID", { cause: error });
 			}
 		}
@@ -349,6 +396,7 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 				replay = await readEvents(null);
 				replayRead = true;
 			} catch (error) {
+				if (error instanceof PreviewTerminalEvidenceError) throw error;
 				if (error instanceof ReplayIntegrityError) fail();
 				// Keep only recognized Host codes. Error messages and body keys may contain private data.
 				if (["RUNTIME_GRANT_INVALID", "RUNTIME_SESSION_BINDING_MISMATCH", "RUNTIME_SERVICE_UNAUTHORIZED"].includes(lastProtocolCode ?? ""))
@@ -356,7 +404,7 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 				lastProtocolCode = undefined;
 			}
 			if (replay) for (const event of replay.events) {
-				if (event.executionId !== id) fail();
+				if (event.executionId !== id) rejectEvidence("bindingInvalid");
 				if (event.type === "error") runtimeErrorCode ??= event.payload.code;
 				if (event.type === "operation" && event.payload.kind === "model" &&
 					(event.payload.phase === "failed" || event.payload.phase === "unknown")) modelFailureCode ??= event.payload.failureCode;
@@ -396,6 +444,9 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 				await writeTerminalFailure(status, { ...evidence, overWindow });
 				failRecorded({ ...evidence, overWindow });
 			}
+			if (status === "failed") rejectEvidence("runtimeFailed");
+			if (status === "unknown") rejectEvidence("runtimeUnknown");
+			if (status === "cancelled") rejectEvidence("runtimeCancelled");
 			fail();
 		}
 		if (accepted.result.status === "cancelled") {
@@ -410,9 +461,10 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 			setStage("accepted-failed");
 			if (protection) observeTerminal(acceptedAt);
 			const evidence = await terminalEvidence();
-			await writeTerminalFailure("failed", protection ? { ...evidence, overWindow } : evidence);
+			await withEvidenceDiagnostic("evidenceWriteFailed", () =>
+				writeTerminalFailure("failed", protection ? { ...evidence, overWindow } : evidence));
 			if (protection) failRecorded({ ...evidence, overWindow });
-			fail();
+			rejectEvidence("runtimeFailed");
 		}
 		if (!["running", "completed"].includes(accepted.result.status)) fail();
 		// A completion first received after the window is already the Runtime terminal; record it without waiting for a replay.
@@ -426,6 +478,10 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 		let completedAt = accepted.result.status === "completed" ? acceptedAt : 0;
         let reply = "";
 		const modelFacts: any[] = [];
+		function matchesModel(fact: { model: { modelOptionId: string; configVersion: string; reasoningLevel?: string } }) {
+			return fact.model.modelOptionId === c.modelOptionId && fact.model.configVersion === c.runtimeConfigVersion &&
+				fact.model.reasoningLevel === c.reasoningLevel;
+		}
 		const renew = createTemplateExecutionRenewal({
 			request: unsigned, hostSessionRef: accepted.hostSessionRef,
 			authorizationRecordId, initialExpiresAt: resume ? Date.now() : claims.expiresAt,
@@ -443,11 +499,11 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 			}
 			if (protection && Date.now() >= terminalDeadline) throw new Error("TEMPLATE_REAL_MODEL_TERMINAL_UNCONFIRMED");
 			await renew();
-			const replay = await readEvents(cursor);
+			const replay = await withEvidenceDiagnostic("eventsReadFailed", () => readEvents(cursor));
 			const receivedAt = Date.now();
 			for (const event of replay.events) {
 				console.log(JSON.stringify({eventType:event.type,payloadKeys:Object.keys(event.payload??{}),model:event.type==="operation"&&event.payload?.kind==="model"?event.payload.model:undefined,phase:event.payload?.phase}));
-                if (event.executionId !== id) fail();
+                if (event.executionId !== id) rejectEvidence("bindingInvalid");
                 if(event.type==="text") reply+=event.payload.delta;
 				if (event.type === "status" && ["failed", "unknown", "cancelled"].includes(event.payload.status)) {
 					console.log(JSON.stringify({ runtimeStatus: event.payload.status }));
@@ -461,15 +517,29 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 							eventType: event.type, kind: fact.kind, phase: fact.phase,
 							failureCode: fact.failureCode, durationMs: fact.durationMs,
 						}));
-						if (!protection) fail();
+						if (!protection) {
+							if (previewDiagnostics && !matchesModel(fact)) rejectEvidence("bindingInvalid");
+							rejectEvidence(fact.phase === "failed" ? "modelFailed" : "modelUnknown");
+						}
 					}
 					if (fact.phase === "completed") {
-						if (fact.model.modelOptionId !== c.modelOptionId || fact.model.configVersion !== c.runtimeConfigVersion || fact.model.reasoningLevel !== c.reasoningLevel) fail();
+						if (!matchesModel(fact)) rejectEvidence("bindingInvalid");
 						modelFacts.push(fact);
 					}
 				}
 				if (event.type === "error" && !protection) {
 					console.log(JSON.stringify({ eventType: event.type, code: event.payload.code, keys: Object.keys(event.payload) }));
+					if (previewDiagnostics) {
+						// The entire replay page was already validated against this execution.
+						for (const observed of replay.events) {
+							if (observed.type === "status" || observed.type === "completed") {
+								const status = observed.payload.status;
+								if (status === "failed" || status === "unknown" || status === "cancelled")
+									await rejectTerminal(status, receivedAt);
+							}
+						}
+						throw new Error("TEMPLATE_REAL_MODEL_TERMINAL_UNCONFIRMED");
+					}
 					fail();
 				}
 				if (event.type === "completed") {
@@ -487,37 +557,52 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 		// SDK runtimes durably store model facts in their protected Driver journal; their V1
         // event stream carries reply/status, not Codex V2 operation frames.
         console.log(JSON.stringify({stage:"reply-check",replyLength:reply.trim().length,replyHash:hash(reply.trim())}));
-        if(!completed || !cursor || reply.trim()!==templatePreflightExpectedReply) fail();
+        if (!completed || !cursor || reply.trim() !== templatePreflightExpectedReply) rejectEvidence("replyMismatch");
 		if (modelFacts.length < 1 && (c.driver !== "codex" || sdkBinding)) {
 			if (previewDiagnostics) setStage("model-facts-readback");
 			else protection?.setStage?.("model-facts-readback");
 			const factReader = sdkBinding
-				? await readFile(new URL("./pi-session-proof.cjs", import.meta.url), "utf8")
+				? await withEvidenceDiagnostic("modelReadFailed", () => readFile(new URL("./pi-session-proof.cjs", import.meta.url), "utf8"))
 				: `const fs=require('node:fs');const found=[];function walk(p,d=0){if(d>7)return;for(const e of fs.readdirSync(p,{withFileTypes:true})){const f=p+'/'+e.name;if(e.isDirectory())walk(f,d+1);else if(e.name.endsWith('.json')&&fs.statSync(f).size<10000000){let x;try{x=JSON.parse(fs.readFileSync(f,'utf8'))}catch{continue}if(x.binding?.agentId===process.argv[2]&&Array.isArray(x.turns))for(const t of x.turns)if(t.executionId===process.argv[1])found.push({status:t.status,facts:(t.operationFacts??[]).filter(f=>f.kind==='model')});}}}walk('/var/lib/agent-runtime');if(found.length!==1||found[0].status!=='completed')process.exit(1);console.log(JSON.stringify(found[0].facts));`;
 			const factArgs = sdkBinding
-				? [join("/var/lib/agent-runtime", sdkBinding.journalDirectory), c.agentId, frozen.conversationId, String(frozen.sessionGeneration), id, frozen.turnId, c.runtimeConfigVersion, "model-facts"]
+				? [join("/var/lib/agent-runtime", sdkBinding.journalDirectory), c.agentId, frozen.conversationId, String(frozen.sessionGeneration), id, frozen.turnId, c.runtimeConfigVersion]
 				: [id, c.agentId];
-			const durableFacts = JSON.parse(kube("exec", c.containerName, "--", "node", "-e", factReader, ...factArgs));
+			const durableFacts = await withEvidenceDiagnostic("modelReadFailed", async () => {
+				const raw = JSON.parse(sdkBinding ? await readSdkProof(factReader, factArgs, "model-facts") :
+					kube("exec", c.containerName, "--", "node", "-e", factReader, ...factArgs));
+				if (previewDiagnostics && !Array.isArray(raw)) rejectEvidence("modelReadFailed");
+				return raw;
+			});
 			for (const raw of durableFacts) {
-				const fact = contracts.RuntimeOperationFactV2Schema.parse(raw);
+				const fact = await withEvidenceDiagnostic("modelReadFailed", () => contracts.RuntimeOperationFactV2Schema.parse(raw));
 				if (fact.kind !== "model") continue;
-				if (fact.phase === "failed" || fact.phase === "unknown") fail();
+				if (fact.phase === "failed" || fact.phase === "unknown") {
+					if (previewDiagnostics && !matchesModel(fact)) rejectEvidence("bindingInvalid");
+					await verifyPreviewEvidencePod();
+					rejectEvidence(fact.phase === "failed" ? "modelFailed" : "modelUnknown");
+				}
 				if (fact.phase === "completed") {
-					if (fact.model.modelOptionId !== c.modelOptionId || fact.model.configVersion !== c.runtimeConfigVersion || fact.model.reasoningLevel !== c.reasoningLevel) fail();
+					if (!matchesModel(fact)) rejectEvidence("bindingInvalid");
 					modelFacts.push(fact);
 				}
 			}
 		}
-		if (modelFacts.length < 1) fail();
+		if (modelFacts.length < 1) {
+			if (c.driver !== "codex" || sdkBinding) await verifyPreviewEvidencePod();
+			rejectEvidence("modelMissing");
+		}
 		if (sdkBinding) {
 			setStage("sdk-session-readback");
 			// Read the driver-owned state for this operation. Only the match count leaves the Pod.
-			const inspect = await readFile(new URL("./pi-session-proof.cjs", import.meta.url), "utf8");
-			if (kube("exec", c.containerName, "--", "node", "-e", inspect, join("/var/lib/agent-runtime", sdkBinding.journalDirectory),
-				c.agentId, frozen.conversationId, String(frozen.sessionGeneration), id, frozen.turnId, c.runtimeConfigVersion) !== "1") fail();
+			const proof = await withEvidenceDiagnostic("evidenceReadFailed", async () => {
+				const inspect = await readFile(new URL("./pi-session-proof.cjs", import.meta.url), "utf8");
+				return readSdkProof(inspect, [join("/var/lib/agent-runtime", sdkBinding.journalDirectory),
+					c.agentId, frozen.conversationId, String(frozen.sessionGeneration), id, frozen.turnId, c.runtimeConfigVersion], "count");
+			});
+			if (proof !== "1") rejectEvidence("bindingInvalid");
 		}
 		setStage("evidence-write");
-		await mkdir(c.outputDirectory, { recursive: true, mode: 0o700 });
+		await withEvidenceDiagnostic("evidenceWriteFailed", () => mkdir(c.outputDirectory, { recursive: true, mode: 0o700 }));
 		const validatedAt = Date.now();
 		const validation = { schemaVersion: 1, templateId: c.templateId, sourceCommit: c.sourceCommit, imageDigest: c.imageDigest,
 			driver: c.driver, configurationRevision: c.configurationRevision,
@@ -532,8 +617,10 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 			runtimeModuleSha256: c.runtimeModuleSha256, artifactKind: "official-published-runtime", modelFactSource: "protected-driver-journal", modelFactsInV4EventStream: false, replyMatched: true, replySha256: hash(reply.trim()), nativeTelemetryModelIds:[...new Set(modelFacts.map(f=>f.model.modelId))], modelOperationCount: modelFacts.length, modelOperationRefs: modelFacts.map(f => hash(f.operationRef)),
 			modelId: c.modelId, runtimeConfigVersion: c.runtimeConfigVersion,
 			terminalStatus: "completed", cursorSha256: hash(cursor), submittedAt, validatedAt };
-		await writeFile(join(c.outputDirectory, "template-model-preflight.receipt.json"), JSON.stringify(receipt, null, 2) + "\n", { mode: 0o600, flag: "wx" });
-		await writeFile(join(c.outputDirectory, `template-validation-${c.templateId}.candidate.json`), JSON.stringify(validation, null, 2) + "\n", { mode: 0o600, flag: "wx" });
+		await withEvidenceDiagnostic("evidenceWriteFailed", async () => {
+			await writeFile(join(c.outputDirectory, "template-model-preflight.receipt.json"), JSON.stringify(receipt, null, 2) + "\n", { mode: 0o600, flag: "wx" });
+			await writeFile(join(c.outputDirectory, `template-validation-${c.templateId}.candidate.json`), JSON.stringify(validation, null, 2) + "\n", { mode: 0o600, flag: "wx" });
+		});
 		console.log(JSON.stringify({ status: "passed", scope: c.scope, imageDigest: c.imageDigest, executionId: id, outputDirectory: c.outputDirectory }));
 	} finally { clearTimeout(timeout); controller.abort(); }
 }
@@ -541,7 +628,7 @@ const qualificationDiagnostics = process.argv.length === 5 && process.argv[3] ==
 	process.argv[4] === "--qualification-diagnostics";
 const previewDiagnostics = process.argv.length === 5 && process.argv[3] === "--managed-port-forward" &&
 	process.argv[4] === "--preview-diagnostics";
-const terminalStages = new Set(["accepted-failed", "actual-runtime-events", "model-facts-readback", "sdk-session-readback", "evidence-write"]);
+const terminalStages = new Set(["terminal-evidence", "accepted-failed", "actual-runtime-events", "model-facts-readback", "sdk-session-readback", "evidence-write"]);
 const podCheckStages = new Set(["ack-pod-image-source-check", "runtime-configuration-check", "runtime-receiver"]);
 
 function qualificationPhase() {

@@ -205,6 +205,15 @@ spec:
             - {name: PLATFORM_API_CONFIGURATION_MODULE, value: file:///app/deployment/configuration.mjs}
             - name: PLATFORM_SESSION_RECOVERY_WRITER_POD_UID
               valueFrom: {fieldRef: {fieldPath: metadata.uid}}
+            {{- if dig "enabled" false (.Values.ordinaryProductionReadback | default dict) }}
+            {{- $namespace := include "ack.workloadNamespace" . }}
+            {{- $publication := .Values.automaticTemplatePublication }}
+            {{- if or (ne $namespace "agent-infra") (ne .Release.Name "agent-infra") (not $publication.enabled) (not (dig "deployerPort" false ($publication.clusterTLS | default dict))) }}
+            {{- fail "ordinaryProductionReadback requires the production release and publication deployer TLS port" }}
+            {{- end }}
+            - name: AGENT_INFRA_ORDINARY_READBACK_INSTALLATION
+              value: {{ dict "namespace" $namespace "namespaceUid" (required "ordinaryProductionReadback.namespaceUid is required" .Values.ordinaryProductionReadback.namespaceUid) "release" .Release.Name "workerReplicas" 1 "sourceSha" (required "ordinaryProductionReadback requires the App source" (dig "source" "sha" "" .Values.deploymentRelease)) | toJson | quote }}
+            {{- end }}
             - {name: PLATFORM_API_PROXY_TOKEN_FILE, value: /var/run/agent-infra/proxy-token/token}
             {{- if .Values.platformApi.originalTurnArchiveRecoveryWrite }}
             - {name: PLATFORM_ORIGINAL_TURN_ARCHIVE_RECOVERY_WRITE, value: "true"}
@@ -254,6 +263,9 @@ spec:
               valueFrom: {fieldRef: {fieldPath: metadata.uid}}
             {{- end }}
           volumeMounts:
+            {{- if dig "enabled" false (.Values.ordinaryProductionReadback | default dict) }}
+            - {name: ordinary-readback-directory-token, mountPath: /run/ordinary-readback, readOnly: true}
+            {{- end }}
             {{- if $maintenance.enabled }}
             {{- if $maintenance.sshHost }}
             - {name: maintenance-ssh-host, mountPath: /var/run/agent-infra/maintenance-ssh, readOnly: true}
@@ -320,6 +332,12 @@ spec:
             - {name: publication-tmp, mountPath: /tmp}
         {{- end }}
       volumes:
+        {{- if dig "enabled" false (.Values.ordinaryProductionReadback | default dict) }}
+        - name: ordinary-readback-directory-token
+          secret:
+            secretName: {{ required "ordinaryProductionReadback.directoryTokenSecretName is required" .Values.ordinaryProductionReadback.directoryTokenSecretName | quote }}
+            items: [{key: directory-token, path: directory-token}]
+        {{- end }}
         {{- if $historicalReceiptBundle }}
         - name: connection-historical-receipt-source
           configMap:

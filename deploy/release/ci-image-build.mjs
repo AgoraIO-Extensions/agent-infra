@@ -57,7 +57,10 @@ export async function source() {
   assert.equal(sha256(lock), sha256(committedLock), "lockfile differs from commit");
   const tracked = command("git", ["ls-tree", "-r", "--name-only", commit]).split("\n");
   const workspaces = tracked
-    .filter((path) => /^(?:package.json|(?:apps|packages)\/[^/]+\/package.json)$/.test(path))
+    .filter((path) =>
+      /^(?:package\.json|(?:apps|packages)\/[^/]+\/package\.json)$/.test(path) ||
+      path === "deploy/ack/production-action/package.json",
+    )
     .map((path) => (path === "package.json" ? "." : path.slice(0, -13)))
     .sort();
   const parsed = parse(lock.toString());

@@ -1,5 +1,49 @@
 import { createHash } from "node:crypto";
 
+/** Fixed Worker capacity fields shared by the actual process and protected Verify. */
+export function ordinaryWorkerCapacitySha256V1(
+	policy: WorkloadResourceConfigurationV1 & {
+		namespace?: string;
+		ingressClassName?: string;
+		storageSize?: string;
+		storageClassName?: string;
+		modelEgress?: unknown;
+		dnsEgress?: unknown;
+		allowedPodTopologyLabelValues?: unknown;
+	},
+	profiles: readonly WorkloadExecutionCapacityV1[],
+	configurationSha256: string,
+) {
+	const value = {
+		schemaVersion: 1,
+		configurationSha256,
+		namespace: policy.namespace,
+		ingressClassName: policy.ingressClassName,
+		resourceProfileRef: policy.resourceProfileRef,
+		resources: policy.resources,
+		sessionRuntimePlacement: policy.sessionRuntimePlacement,
+		codexSessionExecutor: policy.codexSessionExecutor,
+		workspaceSnapshotEgress: policy.workspaceSnapshotEgress,
+		storageSize: policy.storageSize,
+		storageClassName: policy.storageClassName,
+		modelEgress: policy.modelEgress,
+		dnsEgress: policy.dnsEgress,
+		allowedPodTopologyLabelValues: policy.allowedPodTopologyLabelValues,
+		resourceConfigurationHash: workloadResourceConfigurationHashV1(policy),
+		profiles: profiles.map(parseWorkloadExecutionCapacityV1),
+	};
+	const canonical = JSON.stringify(value, (_key, input) => {
+		if (!input || typeof input !== "object" || Array.isArray(input))
+			return input;
+		return Object.fromEntries(
+			Object.keys(input)
+				.sort()
+				.map((key) => [key, input[key]]),
+		);
+	});
+	return createHash("sha256").update(canonical).digest("hex");
+}
+
 export interface CodexSessionExecutorResourcePolicyV1 {
 	readonly resources: WorkloadControlResourcesV1;
 	readonly tmpSizeLimit?: string;

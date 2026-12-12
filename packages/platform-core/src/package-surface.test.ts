@@ -312,6 +312,7 @@ describe("platform-core package surface", () => {
 			"observeNativeAdmissionV1",
 			"observedComputeInstanceIdV1",
 			"openCodeCompanionResourceProfileRefV1",
+			"ordinaryWorkerCapacitySha256V1",
 			"pageSkillHubInstallationsV1",
 			"pageSkillHubOwnedVersionsV1",
 			"pageSkillHubReviewQueueV1",

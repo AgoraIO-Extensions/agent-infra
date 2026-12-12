@@ -370,6 +370,8 @@ export interface PlatformApiAssemblyInput {
 export interface PlatformApiAssembly {
 	readonly dependencies: PlatformAppDependencies;
 	readonly sessionComputeRecovery: PostgresConversationExecutionTransactionV1["sessionComputeRecovery"];
+	readonly readOrdinaryDeploymentState: PostgresConversationExecutionTransactionV1["readOrdinaryDeploymentState"];
+	readonly readOrdinaryWorkerCapacity: PostgresConversationExecutionTransactionV1["readOrdinaryWorkerCapacity"];
 	readResourceSnapshot: PostgresConversationQueryV1["readResourceSnapshot"];
 	close(): Promise<void>;
 }
@@ -2207,6 +2209,15 @@ export function assemblePlatformApi(
 	return {
 		dependencies,
 		sessionComputeRecovery: conversationTransaction.sessionComputeRecovery,
+		readOrdinaryDeploymentState: (signal) =>
+			conversationTransaction.readOrdinaryDeploymentState(signal),
+		readOrdinaryWorkerCapacity: (namespaceUid, revision, replicas, signal) =>
+			conversationTransaction.readOrdinaryWorkerCapacity(
+				namespaceUid,
+				revision,
+				replicas,
+				signal,
+			),
 		readResourceSnapshot: (signal) =>
 			conversationQuery.readResourceSnapshot(signal),
 		async close() {

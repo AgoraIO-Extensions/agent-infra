@@ -104,5 +104,9 @@ File Exchange 配置声明的 checkpoint 凭据和私钥路径由同一具名材
 执行器等待预检进程超时报告 `TIMEOUT`，其他没有有效诊断的子进程失败报告 `CHILD_EXIT`。
 分类行不含预检进程原始输出、路径、模型响应或凭据。公开结果沿用现有步骤错误码字段。
 
-Pod Ready、失败阶段和诊断缺失都无法确认模型是否收到请求或完成。提交、终态和清理以原测量证据为准，
+`terminal-evidence` 区分绑定的 Runtime 终态（`TEMPLATE_PREFLIGHT_RUNTIME_*`）、模型事实
+（`TEMPLATE_PREFLIGHT_MODEL_FACT_*`）、回复不匹配（`TEMPLATE_PREFLIGHT_REPLY_MISMATCH`）、
+事件读取、重放或绑定校验失败，以及证据读写失败。Runtime 终态和模型事实只描述本次操作已有的可信证据。
+`TEMPLATE_REAL_MODEL_TERMINAL_UNCONFIRMED` 表示观察到 Runtime 错误事件，终态仍待确认。
+这些分类无法单独确认模型供应方受理情况。提交、终态和清理以原测量证据为准，
 证据缺失时保持未知。重试遵循原提交意图与端口转发恢复条件及既有授权。诊断升级不授予再次提交旧未知请求的权限。

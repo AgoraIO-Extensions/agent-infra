@@ -13,7 +13,6 @@ import {
 } from "@agent-infra/platform-store";
 import { serve } from "@hono/node-server";
 import { WebSocketServer } from "ws";
-
 import {
 	createPlatformApp,
 	type PlatformAppDependencies,
@@ -29,6 +28,10 @@ import {
 	platformApiStartupFailureMessageV1,
 	withDeploymentDiagnosticV1,
 } from "./deployment-diagnostic.js";
+import {
+	ordinaryProductionReadbackContentType,
+	ordinaryProductionReadbackPath,
+} from "./ordinary-production-readback.js";
 import { startPlatformResourceSampling } from "./resource-sampler.js";
 import { SseResourceTracker } from "./sse-resource-tracker.js";
 
@@ -93,6 +96,8 @@ interface PlatformApiDeploymentModule {
 	previewFileSdkCredentialsVerified?: boolean;
 	createDeploymentOperationsApp?: (
 		store: PlatformApiAssembly["sessionComputeRecovery"],
+		readOrdinaryDeploymentState: PlatformApiAssembly["readOrdinaryDeploymentState"],
+		readOrdinaryWorkerCapacity: PlatformApiAssembly["readOrdinaryWorkerCapacity"],
 	) => PlatformApiDeploymentModule["standardTemplateReleaseApp"];
 	createPlatformApiAssemblyInput():
 		| PlatformApiAssemblyInput
@@ -212,20 +217,34 @@ export function startPlatformApi(options: StartOptions) {
 		request,
 		bindings,
 	) => {
-		const path = new URL(request.url).pathname;
+		const url = new URL(request.url);
+		const path = url.pathname;
 		if (path === sessionComputeRecoveryPathV1) {
 			const peer = bindings.incoming.socket.remoteAddress;
 			if (
 				standardTemplateReleaseApp &&
 				(peer === "127.0.0.1" || peer === "::ffff:127.0.0.1") &&
 				request.headers.get("x-platform-recovery-proxy") === "1"
-			)
+			) {
+				if (
+					request.headers.get("content-type") ===
+					ordinaryProductionReadbackContentType
+				) {
+					url.pathname = ordinaryProductionReadbackPath;
+					return standardTemplateReleaseApp.fetch(new Request(url, request));
+				}
 				return standardTemplateReleaseApp.fetch(request);
+			}
 			return new Response(null, {
 				status: 404,
 				headers: { "Cache-Control": "no-store" },
 			});
 		}
+		if (path === ordinaryProductionReadbackPath)
+			return new Response(null, {
+				status: 404,
+				headers: { "Cache-Control": "no-store" },
+			});
 		if (path === releaseNamespace || path.startsWith(releasePrefix)) {
 			if (standardTemplateReleaseApp)
 				return standardTemplateReleaseApp.fetch(request);
@@ -325,6 +344,8 @@ export async function loadPlatformApiAssembly(
 				standardTemplateReleaseApp = normalizeStandardTemplateReleaseAppV1(
 					deployment.createDeploymentOperationsApp(
 						assembly.sessionComputeRecovery,
+						assembly.readOrdinaryDeploymentState,
+						assembly.readOrdinaryWorkerCapacity,
 					),
 				);
 			} catch (error) {
@@ -349,6 +370,8 @@ export async function loadPlatformApiAssembly(
 		dependencies: assembly.dependencies,
 		readResourceSnapshot: assembly.readResourceSnapshot,
 		sessionComputeRecovery: assembly.sessionComputeRecovery,
+		readOrdinaryDeploymentState: assembly.readOrdinaryDeploymentState,
+		readOrdinaryWorkerCapacity: assembly.readOrdinaryWorkerCapacity,
 		browserAuth: deployment.browserAuth,
 		standardTemplateReleaseApp,
 		previewFileSdkCredentialsVerified:

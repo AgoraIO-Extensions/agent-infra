@@ -57,20 +57,30 @@ function command(binary: string, args: string[], input?: string) {
 	return result.stdout;
 }
 
-export function publicationCluster(kubeconfig: string, history: string): Cluster {
+export function publicationCluster(kubeconfig: string, history: string): Cluster & { readArchive: (version: number) => Release } {
 	if (!kubeconfig.startsWith("/") || ![namespace, "agent-infra-helm-history"].includes(history)) unavailable();
 	const helm = (...args: string[]) => command("helm", ["--kubeconfig", kubeconfig, "-n", history, ...args]);
 	const kubectl = (args: string[], input?: string) => command("kubectl", ["--kubeconfig", kubeconfig, "-n", namespace, "--request-timeout=2m", ...args], input);
+	function release(version: number, info: Release["info"]) {
+		if (!Number.isSafeInteger(version) || version <= 0) unavailable();
+		const revision = ["--revision", String(version)];
+		const manifest = helm("get", "manifest", namespace, ...revision);
+		const values = JSON.parse(helm("get", "values", namespace, ...revision, "-o", "json"));
+		const policy = renderedPolicy(manifest);
+		if (Boolean(policy.clusterTLS?.deployerPort) !== Boolean(values.automaticTemplatePublication?.clusterTLS?.deployerPort)) unavailable();
+		return { version, info, manifest, policy, values };
+	}
 	return {
 		readRelease() {
 			const { version, info } = JSON.parse(helm("status", namespace, "-o", "json"));
-			if (!Number.isSafeInteger(version) || version <= 0 || info?.status !== "deployed") unavailable();
-			const revision = ["--revision", String(version)];
-			const manifest = helm("get", "manifest", namespace, ...revision);
-			const values = JSON.parse(helm("get", "values", namespace, ...revision, "-o", "json"));
-			const policy = renderedPolicy(manifest);
-			if (Boolean(policy.clusterTLS?.deployerPort) !== Boolean(values.automaticTemplatePublication?.clusterTLS?.deployerPort)) unavailable();
-			return { version, info, manifest, policy, values };
+			if (info?.status !== "deployed") unavailable();
+			return release(version, info);
+		},
+		readArchive(expected) {
+			if (!Number.isSafeInteger(expected) || expected <= 0) unavailable();
+			const { version, info } = JSON.parse(helm("status", namespace, "--revision", String(expected), "-o", "json"));
+			if (version !== expected || !["superseded", "deployed"].includes(info?.status)) unavailable();
+			return release(version, info);
 		},
 		get: (kind, name) => JSON.parse(kubectl(["get", kind, name, "-o", "json"])),
 		patch: (kind, name, operations, dryRun) => {

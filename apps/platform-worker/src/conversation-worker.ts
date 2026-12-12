@@ -84,6 +84,9 @@ export interface PlatformConversationWorkerOptionsV2
 	readonly sessionRecoveryConfigurationSha256?: string;
 	readonly sessionRecoveryConversationAdmissions?: SessionRecoveryConversationAdmissionsV1;
 	readonly sessionRecoveryScopedConfigurationSha256?: string;
+	readonly ordinaryCapacitySha256?: string;
+	readonly ordinaryNamespaceUid?: string;
+	readonly readOrdinaryRevision?: () => Promise<number | null>;
 	readonly readSessionRecoveryReserveState?: () =>
 		| SessionRecoveryReserveWriterStateV1
 		| undefined;
@@ -1474,6 +1477,9 @@ export function createPlatformConversationWorkerV2(
 						configurationSha256: options.sessionRecoveryConfigurationSha256,
 						scopedConfigurationSha256:
 							options.sessionRecoveryScopedConfigurationSha256,
+						ordinaryCapacitySha256: options.ordinaryCapacitySha256,
+						ordinaryNamespaceUid: options.ordinaryNamespaceUid,
+						readOrdinaryRevision: options.readOrdinaryRevision,
 					},
 					() => ({
 						accepting: !signal.aborted,

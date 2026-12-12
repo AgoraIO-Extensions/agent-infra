@@ -38,6 +38,12 @@ export const sessionRecoveryWriterObservations = platformSchema.table(
 		lastAt: timestamp("last_at", { withTimezone: true }).notNull(),
 		previousAt: timestamp("previous_at", { withTimezone: true }),
 		expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+		ordinaryCapacitySha256: text("ordinary_capacity_sha256"),
+		ordinaryNamespaceUid: uuid("ordinary_namespace_uid"),
+		ordinaryRevision: bigint("ordinary_revision", { mode: "number" }),
+		ordinaryPreviousAt: timestamp("ordinary_previous_at", {
+			withTimezone: true,
+		}),
 	},
 	(table) => [
 		index("session_recovery_writer_pod_idx").on(table.podUid),
@@ -53,6 +59,10 @@ export const sessionRecoveryWriterObservations = platformSchema.table(
 		check(
 			"session_recovery_writer_scoped_configuration",
 			sql`${table.scopedConfigurationSha256} IS NULL OR ${table.scopedConfigurationSha256} ~ '^[a-f0-9]{64}$'`,
+		),
+		check(
+			"ordinary_worker_capacity_sha",
+			sql`(${table.ordinaryCapacitySha256} IS NULL AND ${table.ordinaryNamespaceUid} IS NULL) OR (${table.component} = 'platform-worker' AND ${table.ordinaryNamespaceUid} IS NOT NULL AND ${table.ordinaryCapacitySha256} IS NOT NULL AND ${table.ordinaryCapacitySha256} ~ '^[a-f0-9]{64}$')`,
 		),
 	],
 );

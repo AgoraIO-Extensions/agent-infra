@@ -310,6 +310,7 @@ export {
 	matchingWorkloadExecutionCapacityV1,
 	observedComputeInstanceIdV1,
 	openCodeCompanionResourceProfileRefV1,
+	ordinaryWorkerCapacitySha256V1,
 	piContainerResources,
 	quantityRatioV1,
 	resolveNewSessionCapacityV1,

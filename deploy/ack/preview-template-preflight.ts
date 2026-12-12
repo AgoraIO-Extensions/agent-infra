@@ -110,7 +110,7 @@ export function measurePreparedPreviewJobs({ prepared, stage, workspace, env, lo
 			if (!(result.status !== null && !result.error && !stderr.includes("PREFLIGHT_CLEANUP_FAILED") &&
 				!result.stdout?.toString().includes("PREFLIGHT_CLEANUP_FAILED") && attempt < attempts))
 				throw new Error("PREVIEW_PREFLIGHT_MEASUREMENT_FAILED", {
-					cause: { stderr: "TEMPLATE_PREFLIGHT_FAILED\n" + diagnostic.code + "\n" },
+					cause: { stderr: diagnostic.code + "\nTEMPLATE_PREFLIGHT_FAILED\n" },
 				});
 		}
 	}

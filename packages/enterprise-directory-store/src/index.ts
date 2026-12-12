@@ -21,7 +21,7 @@ const snapshots = directorySchema.table("snapshots", {
 
 export function createPostgresDirectoryStore(
 	databaseUrl: string,
-): DirectoryStore {
+): DirectoryStore & { readDeploymentMigrationTime(): Promise<number | null> } {
 	const sql = postgres(databaseUrl, { max: 4 });
 	const db = drizzle(sql);
 	return {
@@ -83,6 +83,21 @@ export function createPostgresDirectoryStore(
 				.limit(1);
 			return rows[0] ? fromDirectorySnapshot(rows[0].contents) : null;
 		},
+		async readDeploymentMigrationTime() {
+			try {
+				return await sql.begin("read only", async (transaction) => {
+					await transaction`SET LOCAL statement_timeout = '2s'`;
+					const [row] = await transaction<{ latest: string | null }[]>`
+						SELECT enterprise_directory.deployment_migration_time()::text AS latest
+					`;
+					if (row?.latest == null) return null;
+					const latest = Number(row.latest);
+					return Number.isSafeInteger(latest) && latest >= 0 ? latest : null;
+				});
+			} catch {
+				return null;
+			}
+		},
 		close: () => sql.end(),
 	};
 }
@@ -112,6 +127,18 @@ export async function migrateDirectoryStore(
 		await sql`GRANT USAGE ON SCHEMA enterprise_directory TO ${sql(runtimeRole)}`;
 		await sql`GRANT SELECT, INSERT ON TABLE enterprise_directory.snapshots TO ${sql(runtimeRole)}`;
 		await sql`GRANT USAGE ON SEQUENCE enterprise_directory.scan_generation TO ${sql(runtimeRole)}`;
+		await sql.begin(async (transaction) => {
+			await transaction`
+				CREATE OR REPLACE FUNCTION enterprise_directory.deployment_migration_time()
+				RETURNS bigint LANGUAGE SQL STABLE SECURITY DEFINER SET search_path = pg_catalog
+				AS $function$
+					SELECT CASE WHEN count(*) = 0 THEN 0 ELSE max(created_at) END
+					FROM enterprise_directory_migrations.history
+				$function$
+			`;
+			await transaction`REVOKE ALL ON FUNCTION enterprise_directory.deployment_migration_time() FROM PUBLIC`;
+			await transaction`GRANT EXECUTE ON FUNCTION enterprise_directory.deployment_migration_time() TO ${transaction(runtimeRole)}`;
+		});
 	} finally {
 		await sql.end();
 	}
