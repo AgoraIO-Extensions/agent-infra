@@ -324,6 +324,7 @@ function installation(t, slot = "p2", scenario = {}) {
 		remote: request.privateSha,
 		cluster: clusterUid,
 		writes: [],
+		requests: [],
 		namespace: {
 			apiVersion: "v1",
 			kind: "Namespace",
@@ -615,7 +616,7 @@ function installation(t, slot = "p2", scenario = {}) {
 			if (state.rejection?.resource === kind) throw state.rejection.error;
 			object.metadata.uid = randomUUID();
 		}
-		(state.requests ??= []).push([verb, kind]);
+		state.requests.push([verb, kind]);
 		if (state.loseBefore === kind)
 			throw new Error("request outcome unknown before a visible commit");
 		if (verb === "replace" && state.rejection?.resource === kind)
@@ -702,15 +703,15 @@ async function nativeCreateFailure(
 	message = "fixture API rejected create",
 	trailingLf = true,
 	resource = resources[1],
-	name,
+	name = "",
 ) {
-	const action = name === undefined ? "create" : "replace";
+	const action = name ? "replace" : "create";
 	const endpoint =
 		"/apis/" +
 		group +
 		"/v1/" +
 		resource +
-		(name === undefined ? "" : "/" + name) +
+		(name ? "/" + name : "") +
 		"?fieldManager=agent-infra-preview-installer";
 	const server = createServer((req, res) => {
 		assert.equal(req.method, action === "create" ? "POST" : "PUT");
