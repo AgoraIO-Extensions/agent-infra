@@ -70,6 +70,62 @@ const platformNames = [
 	"platform-worker",
 	"enterprise-directory-sync",
 ];
+test("the publication mirror includes the fixed receiver amd64 manifest", () => {
+	const receiver = "ack-4438-receiver";
+	const templates = [...templateNames, "agents-anywhere-adapter", receiver]
+		.map((name) => indexLine(name))
+		.join("\n");
+	const plan = planFromPublication(templates, undefined, sha);
+	assert.deepEqual(
+		plan.images.find((image) => image.name === receiver),
+		{
+			name: receiver,
+			digest: digestOf(receiver + "-amd64"),
+			source: ghcr + "/" + receiver + "@" + digestOf(receiver + "-amd64"),
+		},
+	);
+});
+test("receiver mirror evidence requires the official source and an amd64 manifest", async () => {
+	const name = "ack-4438-receiver";
+	const bytes = '{"schemaVersion":2}';
+	const digest = digestOf(bytes);
+	const source = `${ghcr}/${name}@${digest}`;
+	assert.throws(
+		() => parseMirrorReferences(source),
+		/MIRROR_REFERENCES_INVALID/u,
+	);
+	const plan = {
+		schemaVersion: 1,
+		status: "planned",
+		sourceSha: sha,
+		publication: { run: "3", attempt: "2" },
+		images: [{ name, digest, source }],
+	};
+	const prefix = "registry.example.test/private";
+	const registry = {
+		manifest: () => bytes,
+		copy: () => assert.fail("the exact manifest already exists"),
+		platform: () => ({
+			mediaType: "application/vnd.oci.image.manifest.v1+json",
+			os: "linux",
+			architecture: "amd64",
+		}),
+	};
+	const receipt = await mirrorImages(plan, prefix, registry);
+	assert.equal(receipt.images[0].status, "present");
+	assert.deepEqual(receipt.receiverRuntime, {
+		publication: plan.publication,
+		prefixSha256: digestOf(prefix).slice(7),
+		platform: "linux/amd64",
+	});
+	assert.ok(!JSON.stringify(receipt).includes(prefix));
+	const invalid = await mirrorImages(plan, prefix, {
+		...registry,
+		platform: () => ({ ...registry.platform(), architecture: "arm64" }),
+	});
+	assert.equal(invalid.status, "failed");
+	assert.equal(invalid.images[0].reason, "MIRROR_PLATFORM_INVALID");
+});
 test("the p1 writer restores only the admitted release digests after a queued destroy", async () => {
 	const image = (name) => ({
 		repository: ghcr + "/" + name,

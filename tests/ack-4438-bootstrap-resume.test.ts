@@ -22,6 +22,7 @@ import {
 	type InstallationAdmission,
 	type ProbeJournal,
 	planBootstrapResume,
+	planReceiverRuntimePolicy,
 	prepareBootstrapHandoff,
 	probeJournalSource,
 	readBootstrapHandoff,
@@ -782,6 +783,104 @@ test("finish reads the prepared handoff with six native RBAC responses and rejec
 		planBootstrapResume("finish", original, desired, read(), io).create,
 		[],
 	);
+	const request = io.request;
+	io.request = (args, manifest) => {
+		if (args[0] === "get" && args[1] === "-f") {
+			const index = desired.indexOf(manifest as (typeof desired)[number]);
+			assert.ok(index >= 0);
+			return {
+				status: 0,
+				stdout: JSON.stringify(stored(state, index)),
+				stderr: "",
+			};
+		}
+		return request(args, manifest);
+	};
+	const digest = "sha256:" + "a".repeat(64);
+	const runtime = {
+		image: `registry.example.test/protected/ack-4438-receiver@${digest}`,
+		publicImage: `ghcr.io/agoraio-extensions/agent-infra/ack-4438-receiver@${digest}`,
+	};
+	const old = read();
+	const planned = planReceiverRuntimePolicy(
+		original,
+		desired,
+		old,
+		io,
+		runtime,
+	);
+	assert.ok(
+		"patch" in planned &&
+			planned.patch &&
+			"before" in planned &&
+			planned.before,
+	);
+	assert.deepEqual(
+		planned.patch.map(({ op, path }) => [op, path]),
+		[
+			["test", "/metadata/generation"],
+			["test", "/spec"],
+			["test", "/metadata/uid"],
+			["test", "/metadata/resourceVersion"],
+			["replace", "/spec"],
+		],
+	);
+	const policy = stored(state, 4);
+	const stale = { ...old, live: [...old.live] };
+	stale.live[4] = {
+		...policy,
+		metadata: { ...policy.metadata, resourceVersion: "74052321" },
+	};
+	assert.throws(() =>
+		planReceiverRuntimePolicy(original, desired, stale, io, runtime),
+	);
+	assert.throws(() =>
+		planReceiverRuntimePolicy(original, desired, old, io, {
+			...runtime,
+			publicImage: runtime.publicImage.replaceAll(
+				"a".repeat(64),
+				"b".repeat(64),
+			),
+		}),
+	);
+	const writeRoot = old.writeSourceRoot;
+	const adopted = {
+		...policy,
+		spec: planned.patch.at(-1)?.value,
+		metadata: {
+			...policy.metadata,
+			resourceVersion: "80000000",
+			generation: planned.before.generation + 1,
+		},
+		status: {
+			observedGeneration: planned.before.generation + 1,
+			typeChecking: {},
+		},
+	};
+	state.live[4] = adopted;
+	const verified = planReceiverRuntimePolicy(
+		original,
+		desired,
+		old,
+		io,
+		runtime,
+		adopted,
+	);
+	assert.ok(
+		"runtimePolicy" in verified &&
+			verified.runtimePolicy?.uid === planned.before.uid,
+	);
+	assert.throws(() =>
+		planReceiverRuntimePolicy(original, desired, old, io, runtime, {
+			...adopted,
+			metadata: {
+				...adopted.metadata,
+				uid: "11111111-1111-4111-8111-111111111111",
+			},
+		}),
+	);
+	assert.equal(read().writeSourceRoot, writeRoot);
+	state.live[4] = policy;
 	stored(state, 12).metadata.uid = "11111111-1111-4111-8111-111111111111";
 	write(snapshotPath, state);
 	assert.throws(

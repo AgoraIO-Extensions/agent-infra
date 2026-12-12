@@ -20,6 +20,7 @@ import { dirname, isAbsolute } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import {
+	admissionObjects,
 	bootstrapObjects,
 	namespaceBindingLabel,
 	namespaceUidPattern,
@@ -30,11 +31,15 @@ import {
 import {
 	type Declaration,
 	declaredObjects,
+	image,
 	digest,
 	namespace,
 	ordered,
 	sha256,
 } from "./objects.ts";
+
+import { ReceiptError } from "./restore.ts";
+import { receiverRuntime } from "./runtime.ts";
 
 // Only the interrupted installation identified in the original #5122 receipt.
 const namespaceUid = "7c10ed82-51c9-4258-a346-0afd6e938246";
@@ -137,6 +142,14 @@ function definition({ metadata, status: _status, ...fields }: ObjectRecord) {
 			finalizers,
 		},
 	};
+}
+
+// Kubernetes encodes the current Policy with Go's JSON encoder. Its patch
+// library compares escaped string bytes inside JSON Patch test operations.
+export function encodePolicyPatch(patch: ReturnType<typeof deploymentPolicyPatch>) {
+	return JSON.stringify(patch).replace(/[<>&]/gu, (character) =>
+		"\\u" + character.charCodeAt(0).toString(16).padStart(4, "0"),
+	);
 }
 
 export function deploymentPolicyPatch(uid: string, resourceVersion: string, spec: unknown) {
@@ -445,7 +458,7 @@ function changeMatch(io: InstallationAdmission, live: ObjectRecord, desired: Obj
 	let written: ObjectRecord | undefined;
 	let cleanupError: unknown;
 	try {
-		try { writeFileSync(patchPath, JSON.stringify(patch), { mode: 0o600 }); } catch { throw controlledFailure({ phase: "patch", object: name, result: "patch-file-write-failed", exit: "unknown" }); }
+		try { writeFileSync(patchPath, encodePolicyPatch(patch), { mode: 0o600 }); } catch { throw controlledFailure({ phase: "patch", object: name, result: "patch-file-write-failed", exit: "unknown" }); }
 		written = apiObject<ObjectRecord>(io, `Policy match PATCH failed: ${name}`, [
 			"patch", "validatingadmissionpolicy", name, "--type=json",
 			`--patch-file=${patchPath}`, "-o", "json",
@@ -1026,7 +1039,85 @@ export function planBootstrapResume(
 	};
 }
 
+// The final handoff and journal describe the 18/18 installation before this
+// transition. This step reads them without adding a write to either record.
+export function planReceiverRuntimePolicy(
+	original: ObjectRecord[],
+	historical: ObjectRecord[],
+	snapshot: Snapshot,
+	admission: InstallationAdmission,
+	runtime: ReturnType<typeof receiverRuntime>,
+	written?: ObjectRecord,
+) {
+	planBootstrapResume("finish", original, historical, snapshot, admission);
+	const candidate = declaredObjects(undefined, runtime.image);
+	const target = historical[deploymentPolicyIndex];
+	const next = admissionObjects(namespaceUid, admission.writer, candidate.objects);
+	const accepted = next[deploymentPolicyIndex];
+	const restored = structuredClone(accepted.spec);
+	if (restored && "validations" in restored) {
+		for (const validation of restored.validations ?? []) {
+			validation.expression = validation.expression.replaceAll(
+				JSON.stringify(runtime.image),
+				JSON.stringify(image),
+			);
+		}
+	}
+	if (!(runtime.image !== image && runtime.image.endsWith(runtime.publicImage.slice(runtime.publicImage.indexOf("@"))) &&
+		same(next.filter((_, index) => index !== deploymentPolicyIndex),
+			historical.slice(0, 12).filter((_, index) => index !== deploymentPolicyIndex)) &&
+		same(restored, target.spec))) {
+		throw controlledFailure({ phase: "patch", object: target.metadata.name, result: "runtime-policy-diff", exit: "unknown" });
+	}
+
+	const liveNamespace = apiObject<ObjectRecord>(admission, namespace, ["get", "namespace", namespace, "-o", "json"]);
+	verifyNamespace(liveNamespace, namespaceUid);
+	if (liveNamespace.metadata.resourceVersion !== snapshot.namespace.metadata.resourceVersion) {
+		throw controlledFailure({ phase: "api", object: namespace, result: "namespace-drift", exit: "unknown" });
+	}
+	const old = snapshot.live[deploymentPolicyIndex]!;
+	const previous = revision(old);
+	if (written) {
+		checkPolicy(written, accepted);
+		verifyTransition(revision(written), previous, accepted);
+	}
+	for (const [index, declaration] of historical.entries()) {
+		const expected = index === deploymentPolicyIndex && written ? written : snapshot.live[index]!;
+		const current = apiObject<ObjectRecord>(admission, declaration.metadata.name, ["get", "-f", "-", "-o", "json"], declaration);
+		if (index === deploymentPolicyIndex && written) {
+			checkPolicy(current, accepted);
+			const runtimePolicy = revision(current);
+			verifyRevision(runtimePolicy, revision(written), declaration.metadata.name);
+			verifyObserved(current);
+			continue;
+		}
+		if (!same(definition(current), definition(expected)) ||
+			current.metadata.uid !== expected.metadata.uid ||
+			current.metadata.resourceVersion !== expected.metadata.resourceVersion ||
+			current.metadata.generation !== expected.metadata.generation ||
+			current.metadata.deletionTimestamp) {
+			throw controlledFailure({ phase: "api", object: declaration.metadata.name, result: "runtime-installation-drift", exit: "unknown" });
+		}
+	}
+	if (written) {
+		const { uid, resourceVersion, generation } = revision(written);
+		return { declarationDigest: candidate.declarationDigest, runtimePolicy: { uid, resourceVersion, generation } };
+	}
+	return {
+		policy: target.metadata.name,
+		runtimeImage: runtime.publicImage,
+		namespaceUid,
+		before: previous,
+		patch: [
+			{ op: "test", path: "/metadata/generation", value: previous.generation },
+			{ op: "test", path: "/spec", value: old.spec },
+			...deploymentPolicyPatch(previous.uid, previous.resourceVersion, accepted.spec),
+		],
+	};
+}
+
 function safeError(error: unknown) {
+	if (error instanceof ReceiptError && /^ACK_4438_RUNTIME_[A-Z_]+$/u.test(error.message)) return error.message;
 	const failure = error instanceof Error && "failure" in error ? (error as Error & { failure?: SafeFailure }).failure : undefined;
 	if (!failure) return "installer operation failed; phase=probe; object=protected-bootstrap; result=internal-failure; exit=1";
 	return `installer operation failed; phase=${failure.phase}; object=${failure.object}; result=${failure.result}; exit=${failure.exit}`;
@@ -1104,7 +1195,7 @@ function protectedJournal(path: string, source: string, allowNew: boolean) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-	const [stage, originalPath, inputPath, ownerId, repositoryId, originalCallerPath, journalOrOutputPath, handoffPath, handoffSha256] = process.argv.slice(2);
+	const [stage, originalPath, inputPath, ownerId, repositoryId, originalCallerPath, journalOrOutputPath, handoffPath, handoffSha256, runtimeOutputPath, runtimeWritePath] = process.argv.slice(2);
 	let release: (() => void) | undefined;
 	try {
 		if (!(
@@ -1114,7 +1205,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 			stage === "bindings" ||
 			stage === "probe-and-plan-rbac" ||
 			stage === "retract-probe" ||
-			stage === "finish"
+			stage === "finish" || stage === "plan-runtime-policy" || stage === "verify-runtime-policy"
 		)) throw controlledFailure({ phase: "api", object: "bootstrap", result: "invalid-stage", exit: "unknown" });
 		let bytes: Buffer;
 		try { bytes = readFileSync(originalPath); } catch { throw controlledFailure({ phase: "api", object: "bootstrap", result: "package-read-failed", exit: "unknown" }); }
@@ -1134,8 +1225,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 			else console.log(JSON.stringify(prepared));
 			process.exit(0);
 		}
-		const usesJournal = stage === "probe-and-plan-rbac" || stage === "retract-probe" || stage === "finish";
-		const handoffStage = stage === "finish" ? "finish" : "initial";
+		const runtimeStage = stage === "plan-runtime-policy" || stage === "verify-runtime-policy";
+		const complete = stage === "finish" || runtimeStage;
+		const usesJournal = stage === "probe-and-plan-rbac" || stage === "retract-probe" || complete;
+		const handoffStage = complete ? "finish" : "initial";
 		const { snapshot, callerSha256 } = readBootstrapHandoff(handoffPath, handoffSha256, inputPath, originalCallerPath, handoffStage);
 		const journalPath = journalOrOutputPath;
 		let admission: InstallationAdmission | undefined;
@@ -1163,10 +1256,21 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 					}),
 			};
 		}
-		const plan = planBootstrapResume(stage, original.items, desired, snapshot, admission);
+		if (runtimeStage) {
+			if (!runtimeOutputPath || !admission || (stage === "verify-runtime-policy") !== Boolean(runtimeWritePath)) {
+				throw handoffFailure("runtime-arguments-invalid");
+			}
+			const runtime = receiverRuntime(process.env, process.env.ACK_4438_REVIEWED_SHA ?? "");
+			const written = runtimeWritePath
+				? decode<ObjectRecord>(readPrivate(runtimeWritePath, new Set()), "Runtime policy response invalid")
+				: undefined;
+			const plan = planReceiverRuntimePolicy(original.items, desired, snapshot, admission, runtime, written);
+			writeExclusiveOutput(runtimeOutputPath, JSON.stringify(plan) + "\n");
+		} else {
+			console.log(JSON.stringify(planBootstrapResume(stage, original.items, desired, snapshot, admission)));
+		}
 			try { release?.(); } catch { throw controlledFailure({ phase: "journal", object: journalPath ?? "journal", result: "lock-release-failed", exit: "unknown" }); }
 		release = undefined;
-		console.log(JSON.stringify(plan));
 	} catch (error) {
 		console.error(`Bootstrap resume stopped: ${safeError(error)}`);
 		process.exitCode = 1;
