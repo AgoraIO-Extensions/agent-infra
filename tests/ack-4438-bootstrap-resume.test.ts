@@ -34,7 +34,9 @@ import {
 } from "../deploy/ack/external-service-acceptance/bootstrap-resume.ts";
 import {
 	type Declaration,
+	declaredObjects,
 	namespace,
+	runtimePullSecret,
 } from "../deploy/ack/external-service-acceptance/objects.ts";
 
 const namespaceUid = "7c10ed82-51c9-4258-a346-0afd6e938246";
@@ -944,6 +946,43 @@ test("the final handoff plans runtime adoption with kubectl stdin readback and r
 		}),
 	);
 	const writeRoot = old.writeSourceRoot;
+	let runtimeProbePresent = false;
+	const runtimeRequest = io.request;
+	io.request = (args, input) =>
+		args[1] === "pod"
+			? { status: 0, stdout: runtimeProbePresent ? "{}" : "", stderr: "" }
+			: runtimeRequest(args, input);
+	const pullFromHistorical = planReceiverRuntimePolicy(
+		original,
+		desired,
+		old,
+		io,
+		runtime,
+		undefined,
+		{},
+	);
+	assert.ok("patch" in pullFromHistorical && pullFromHistorical.patch);
+	assert.deepEqual(
+		pullFromHistorical.patch.slice(0, -1),
+		planned.patch.slice(0, -1),
+	);
+	assert.match(
+		JSON.stringify(pullFromHistorical.patch.at(-1)?.value),
+		new RegExp(runtimePullSecret, "u"),
+	);
+	runtimeProbePresent = true;
+	assert.throws(() =>
+		planReceiverRuntimePolicy(
+			original,
+			desired,
+			old,
+			io,
+			runtime,
+			undefined,
+			{},
+		),
+	);
+	runtimeProbePresent = false;
 	const adopted = {
 		...policy,
 		spec: planned.patch.at(-1)?.value,
@@ -979,6 +1018,110 @@ test("the final handoff plans runtime adoption with kubectl stdin readback and r
 			},
 		}),
 	);
+	const liveAdopted = {
+		...adopted,
+		metadata: { ...adopted.metadata, resourceVersion: "80000002" },
+	};
+	state.live[4] = liveAdopted;
+	const pullPlan = planReceiverRuntimePolicy(
+		original,
+		desired,
+		old,
+		io,
+		runtime,
+		undefined,
+		{
+			priorRuntimeWrite: adopted,
+		},
+	);
+	assert.ok("before" in pullPlan && pullPlan.before && pullPlan.patch);
+	assert.equal(pullPlan.before.uid, adopted.metadata.uid);
+	assert.equal(
+		pullPlan.before.resourceVersion,
+		liveAdopted.metadata.resourceVersion,
+	);
+	assert.deepEqual(pullPlan.patch[1]?.value, adopted.spec);
+	assert.deepEqual(
+		pullPlan.patch.at(-1)?.value,
+		pullFromHistorical.patch.at(-1)?.value,
+	);
+	assert.throws(() =>
+		planReceiverRuntimePolicy(
+			original,
+			desired,
+			old,
+			io,
+			runtime,
+			undefined,
+			{},
+		),
+	);
+	const pulled = {
+		...adopted,
+		spec: pullPlan.patch.at(-1)?.value,
+		metadata: {
+			...adopted.metadata,
+			resourceVersion: "80000003",
+			generation: pullPlan.before.generation + 1,
+		},
+		status: {
+			...adopted.status,
+			observedGeneration: pullPlan.before.generation + 1,
+		},
+	};
+	state.live[4] = pulled;
+	assert.deepEqual(
+		planReceiverRuntimePolicy(original, desired, old, io, runtime, pulled, {
+			priorRuntimeWrite: adopted,
+			planned: pullPlan,
+		}),
+		{
+			declarationDigest: declaredObjects(undefined, runtime.image, true)
+				.declarationDigest,
+			runtimePolicy: {
+				uid: pulled.metadata.uid,
+				resourceVersion: pulled.metadata.resourceVersion,
+				generation: pulled.metadata.generation,
+			},
+		},
+	);
+	for (const different of [
+		{
+			...pulled,
+			spec: JSON.parse(
+				JSON.stringify(pulled.spec).replaceAll(
+					runtimePullSecret,
+					"other-secret",
+				),
+			),
+		},
+		{
+			...pulled,
+			metadata: {
+				...pulled.metadata,
+				uid: "11111111-1111-4111-8111-111111111111",
+			},
+		},
+		{
+			...pulled,
+			metadata: {
+				...pulled.metadata,
+				resourceVersion: liveAdopted.metadata.resourceVersion,
+			},
+		},
+	]) {
+		assert.throws(() =>
+			planReceiverRuntimePolicy(
+				original,
+				desired,
+				old,
+				io,
+				runtime,
+				different,
+				{ priorRuntimeWrite: adopted, planned: pullPlan },
+			),
+		);
+	}
 	assert.equal(read().writeSourceRoot, writeRoot);
 	state.live[4] = policy;
 	stored(state, 12).metadata.uid = "11111111-1111-4111-8111-111111111111";

@@ -1,16 +1,28 @@
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { lstatSync, readFileSync } from "node:fs";
 import { connect } from "node:tls";
 import { pathToFileURL } from "node:url";
-import { namespaceUidPattern, writerIdentity } from "./bootstrap.ts";
+import { installedNamespaceUid, namespaceBindingLabel, namespaceUidPattern, positiveInteger, writerIdentity } from "./bootstrap.ts";
+import { readCaller, readPrivate, writeExclusiveOutput } from "./bootstrap-resume.ts";
+import { pullAdmissionObjects, pullGuardName, pullOwnerLabel, reviewedProbeNodes, runtimeColdStartPods, runtimeProbeName } from "./pull-admission.ts";
+import { pullIsolationCheckpoint, pullReviewDeclarations, verifyPullIsolation } from "./pull-isolation.ts";
+import { readHarborSource, stagePullMaterial, verifyPullMaterialReceipt, verifyRegistryPull } from "./pull-material.ts";
+import { receiverRuntime } from "./runtime.ts";
+import { productionDeployServiceAccount } from "../production-receiver-permissions.ts";
 import {
 	controllerDeployment,
 	controllerNamespace,
+	declaredObjects,
+	digest,
 	ingressControllerDigest,
 	materialName,
+	managedKey,
 	namespace,
 	qualified,
 	receiverName,
+	runtimePullSecret,
+	sha256,
+	tlsName,
 } from "./objects.ts";
 import {
 	authorizationsPath,
@@ -56,9 +68,9 @@ export function pairedInputs(paths: string[]) {
 	return pair;
 }
 
-function kubectl(args: string[], data?: object) {
+function kubectlResult(args: string[], data?: object) {
 	check(installerConfig, "ACK_4438_INSTALLER_KUBECONFIG_REQUIRED");
-	const result = spawnSync(
+	return spawnSync(
 		"kubectl",
 		[
 			"--kubeconfig",
@@ -72,9 +84,14 @@ function kubectl(args: string[], data?: object) {
 			input: data && JSON.stringify(data),
 			encoding: "utf8",
 			timeout: 20_000,
+			maxBuffer: 16 * 1024 * 1024,
 			stdio: ["pipe", "pipe", "pipe"],
 		},
 	);
+}
+
+function kubectl(args: string[], data?: object) {
+	const result = kubectlResult(args, data);
 	check(result.status === 0, "ACK_4438_INSTALLER_API_FAILED");
 	return result.stdout.trim();
 }
@@ -206,6 +223,230 @@ export function stageMaterials(
 	}
 }
 
+const read = (args: string[]) => JSON.parse(kubectl(["get", ...args, "-o", "json"]));
+
+function verifyPullNamespace() {
+	const live = read(["namespace", namespace]);
+	check(live.metadata?.name === namespace && live.metadata.uid === installedNamespaceUid &&
+		live.metadata.labels?.[namespaceBindingLabel] === installedNamespaceUid &&
+		live.status?.phase === "Active" && !live.metadata.deletionTimestamp,
+		"ACK_4438_INSTALLER_NAMESPACE_MISMATCH");
+}
+
+function verifyGuardObjects(objects: ReturnType<typeof pullAdmissionObjects>) {
+	return digest(objects.map((declaration) => {
+		const live = read([declaration.kind.toLowerCase() + "." + declaration.apiVersion.split("/")[0], declaration.metadata.name]);
+		check(live.kind === declaration.kind && live.apiVersion === declaration.apiVersion &&
+			live.metadata?.name === declaration.metadata.name && namespaceUidPattern.test(live.metadata.uid ?? "") &&
+			positiveInteger.test(live.metadata.resourceVersion ?? "") && !live.metadata.deletionTimestamp &&
+			digest(live.spec) === digest(declaration.spec) &&
+			(declaration.kind !== "ValidatingAdmissionPolicy" ||
+				(live.status?.observedGeneration === live.metadata.generation && !live.status?.typeChecking?.expressionWarnings?.length)),
+			"ACK_4438_PULL_GUARD_DRIFT");
+		return { name: live.metadata.name, kind: live.kind, uid: live.metadata.uid,
+			resourceVersion: live.metadata.resourceVersion, spec: digest(live.spec) };
+	}));
+}
+
+function authorizationState() {
+	return digest(["clusterroles", "clusterrolebindings", "roles", "rolebindings"].map((resource) => {
+		const response = read([resource]);
+		check(Array.isArray(response.items) && !response.metadata?.continue, "ACK_4438_PULL_AUTHORIZATION_UNVERIFIED");
+		return response.items;
+	}));
+}
+
+export function pullQuota(kube = kubectl) {
+	const names = [...sides.map(materialName), tlsName, runtimePullSecret];
+	const missing = names.filter((name) => !kube(["get", "secret", name, "--ignore-not-found", "-o", "name"]));
+	const raw = kube(["get", "certificate.cert-manager.io", tlsName, "--ignore-not-found", "-o", "json"]);
+	const certificate = raw ? JSON.parse(raw) : undefined;
+	const temporary = certificate?.status?.nextPrivateKeySecretName;
+	let reserve = 1;
+	if (certificate) {
+		check(certificate.apiVersion === "cert-manager.io/v1" && certificate.kind === "Certificate" &&
+			certificate.metadata?.name === tlsName && certificate.metadata.namespace === namespace &&
+			namespaceUidPattern.test(certificate.metadata.uid ?? "") && !certificate.metadata.deletionTimestamp &&
+			certificate.spec?.secretName === tlsName, "ACK_4438_INSTALLER_TLS_OWNERSHIP_MISMATCH");
+	}
+	if (temporary !== undefined) {
+		check(typeof temporary === "string" && /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/u.test(temporary) && !names.includes(temporary),
+			"ACK_4438_INSTALLER_TLS_OWNERSHIP_MISMATCH");
+		const output = kube(["get", "secret", temporary, "--ignore-not-found",
+			"-o", "jsonpath={.metadata}"]);
+		if (output) {
+			const metadata = JSON.parse(output);
+			check(metadata.name === temporary && metadata.namespace === namespace && !metadata.deletionTimestamp &&
+				namespaceUidPattern.test(metadata.uid ?? "") &&
+				metadata.labels?.["cert-manager.io/next-private-key"] === "true" &&
+				metadata.ownerReferences?.some((owner: Record<string, unknown>) =>
+					owner.apiVersion === certificate.apiVersion && owner.kind === certificate.kind &&
+					owner.name === tlsName && owner.uid === certificate.metadata.uid && owner.controller === true),
+				"ACK_4438_INSTALLER_TLS_OWNERSHIP_MISMATCH");
+			reserve = 0;
+		}
+	}
+	return quotaPlan(installedNamespaceUid, missing.length + reserve, kube);
+}
+
+export function existingPullConsumer(value: unknown): boolean {
+	if (Array.isArray(value)) return value.some(existingPullConsumer);
+	if (value && typeof value === "object") return Object.values(value).some(existingPullConsumer);
+	return value === runtimePullSecret;
+}
+
+function verifyNoExistingPullConsumer() {
+	for (const resource of ["pods", "deployments.apps", "replicasets.apps", "daemonsets.apps",
+		"statefulsets.apps", "jobs.batch", "cronjobs.batch", "replicationcontrollers", "serviceaccounts"]) {
+		const list = read([resource]);
+		check(Array.isArray(list.items) && !list.metadata?.continue && list.items.every((object: { spec?: unknown; imagePullSecrets?: unknown; secrets?: unknown }) =>
+			!existingPullConsumer([object.spec, object.imagePullSecrets, object.secrets])),
+			"ACK_4438_EXISTING_PULL_CONSUMER");
+	}
+}
+
+async function pullOperation(operation: string, args: string[]) {
+	const [callerPath, nodesPath, ownerId, repositoryId, output, proofPath, sourcePath, previousPath] = args;
+	check(callerPath && nodesPath && ownerId && repositoryId && output, "ACK_4438_PULL_INPUT_REQUIRED");
+	check(!lstatSync(output, { throwIfNoEntry: false }), "ACK_4438_PULL_RECEIPT_ALREADY_EXISTS");
+	const writer = writerIdentity(ownerId, repositoryId);
+	const callerFingerprint = readCaller(callerPath);
+	const confirmCaller = () => {
+		const caller = JSON.parse(kubectl(["auth", "whoami", "-o", "json"])).status?.userInfo?.username;
+		check(typeof caller === "string" && caller !== writer && sha256(caller) === callerFingerprint,
+			"ACK_4438_PULL_INSTALLER_MISMATCH");
+		verifyPullNamespace();
+		return caller;
+	};
+	const caller = confirmCaller();
+	const nodes = reviewedProbeNodes(JSON.parse(readPrivate(nodesPath)));
+	const controller = (kind: string) => read([kind, controllerDeployment, "--namespace", controllerNamespace]);
+	const service = controller("service");
+	const controllerDigest = ingressControllerDigest(controller("deployment"), controller("configmap"), service);
+	const https = service.spec?.ports?.filter((port: { name?: string }) => port.name === "https") ?? [];
+	check(controllerDigest && https.length === 1, "ACK_4438_NETWORK_EVIDENCE_DRIFT");
+	const egress = { ip: service.spec.clusterIP, port: https[0].port };
+	const runtime = receiverRuntime(process.env, process.env.ACK_4438_REVIEWED_SHA ?? "");
+	const guard = pullAdmissionObjects(runtime.image, caller, writer, nodes, egress);
+	const deployments = declaredObjects(undefined, runtime.image, true).objects.filter(({ kind }) => kind === "Deployment");
+	const pods = runtimeColdStartPods(deployments, nodes, egress);
+	const save = (result: unknown) => writeExclusiveOutput(output, JSON.stringify(result) + "\n");
+
+	if (operation === "plan-pull-guard") {
+		save({ apiVersion: "v1", kind: "List", items: guard });
+		return;
+	}
+	const absentProbe = () => check(!kubectl(["get", "pod", runtimeProbeName, "--ignore-not-found", "-o", "name"]), "ACK_4438_PULL_PROBE_PRESENT");
+	const ledger = () => {
+		confirmCaller();
+		check(ingressControllerDigest(controller("deployment"), controller("configmap"), controller("service")) === controllerDigest,
+			"ACK_4438_NETWORK_EVIDENCE_DRIFT");
+		return { guardSha256: verifyGuardObjects(guard), authorizationSha256: authorizationState() };
+	};
+	const dryRun = (object: object) => kubectl(["create", "--dry-run=server", "-f", "-", "-o", "name"], object);
+	const verifyGuards = () => {
+		verifyNoExistingPullConsumer();
+		const denied = (object: object, policy: string) => {
+			const result = kubectlResult(["create", "--dry-run=server", "-f", "-", "-o", "name"], object);
+			check(result.status === 1 && result.stderr.includes(`ValidatingAdmissionPolicy '${policy}' with binding '${policy}'`) &&
+				result.stderr.includes("Receiver pull material is restricted to the reviewed installation"),
+				"ACK_4438_PULL_PROBE_DENIAL_UNVERIFIED");
+		};
+		for (const pod of pods) dryRun(pod);
+		const wrongPod = (change: (pod: (typeof pods)[number]) => void) => {
+			const pod = structuredClone(pods[0]);
+			change(pod);
+			denied(pod, pullGuardName);
+		};
+		wrongPod((pod) => { pod.spec.containers[0].command = ["node"]; });
+		wrongPod((pod) => { Object.assign(pod.spec.containers[0], { image: "registry.invalid/wrong@sha256:" + "1".repeat(64) }); });
+		wrongPod((pod) => { Object.assign(pod.spec, { imagePullSecrets: [{ name: "unexpected" }] }); });
+		wrongPod((pod) => { pod.spec.nodeSelector["kubernetes.io/hostname"] = "unreviewed-eci"; });
+		wrongPod((pod) => { Object.assign(pod.spec, { volumes: [{ name: "extra", emptyDir: {} }] }); });
+		wrongPod((pod) => { Object.assign(pod.spec, { automountServiceAccountToken: true }); });
+		wrongPod((pod) => { pod.metadata.name = "unrelated-workload"; });
+		const account = { apiVersion: "v1", kind: "ServiceAccount", metadata: { name: runtimeProbeName, namespace } };
+		dryRun(account);
+		denied({ ...account, imagePullSecrets: [{ name: runtimePullSecret }] }, pullGuardName + "-accounts");
+		denied({ ...account, secrets: [{ name: runtimePullSecret }] }, pullGuardName + "-accounts");
+		const secret = {
+			apiVersion: "v1", kind: "Secret", type: "kubernetes.io/dockerconfigjson", immutable: true,
+			metadata: { name: runtimePullSecret, namespace,
+				labels: { [managedKey]: receiverName, [pullOwnerLabel]: installedNamespaceUid } },
+			stringData: { ".dockerconfigjson": JSON.stringify({ auths: {} }) },
+		};
+		denied({ ...secret, immutable: false }, pullGuardName + "-secret");
+		dryRun(secret);
+		for (const deployment of deployments) {
+			const foreign = structuredClone(deployment);
+			foreign.metadata.name += "-synthetic";
+			denied(foreign, pullGuardName + "-controllers");
+		}
+	};
+	if (operation === "pull-isolation-inputs") {
+		absentProbe();
+		const snapshot = ledger();
+		verifyGuards();
+		check(digest(ledger()) === digest(snapshot), "ACK_4438_PULL_ISOLATION_DRIFT");
+		save({ namespaceUid: installedNamespaceUid, ...snapshot,
+			checkpoint: pullIsolationCheckpoint(snapshot.guardSha256, snapshot.authorizationSha256),
+			reviews: pullReviewDeclarations(), quota: pullQuota() });
+		return;
+	}
+
+	const currentProduction = writer.replace(":environment:ack-4438-receivers", ":environment:production");
+	const actors = { restore: writer, production: currentProduction, productionDelegate: productionDeployServiceAccount,
+		ordinary: "system:serviceaccount:" + namespace + ":default" };
+	const verifyIsolation = (proof: Parameters<typeof verifyPullIsolation>[0]) => {
+		const snapshot = ledger();
+		return verifyPullIsolation(proof, snapshot.guardSha256, snapshot.authorizationSha256, actors);
+	};
+	if (operation === "plan-pull-probes") {
+		check(proofPath, "ACK_4438_PULL_MATERIAL_RECEIPT_REQUIRED");
+		const material = JSON.parse(readPrivate(proofPath));
+		check(verifyPullMaterialReceipt(material, runtime.image, runtime.mirrorReceiptSha256), "ACK_4438_PULL_MATERIAL_RECEIPT_REQUIRED");
+		absentProbe();
+		check(sourcePath && verifyIsolation(JSON.parse(readPrivate(sourcePath))) === material.isolation,
+			"ACK_4438_PULL_ISOLATION_DRIFT");
+		verifyNoExistingPullConsumer();
+		check(kubectl(["get", "secret", runtimePullSecret, "-o", "jsonpath={.metadata.uid}|{.immutable}|{.type}"]) ===
+			material.uid + "|true|kubernetes.io/dockerconfigjson", "ACK_4438_PULL_SECRET_READBACK_MISMATCH");
+		for (const pod of pods) dryRun(pod);
+		save({ namespaceUid: installedNamespaceUid, controllerDigest, image: runtime.publicImage, pullUid: material.uid, pods });
+		return;
+	}
+
+	check(operation === "stage-pull" && proofPath && sourcePath &&
+		sourcePath.endsWith("/agent-infra/.secrets/prod/external/harbor-dockerconfig.json"), "ACK_4438_PULL_INPUT_REQUIRED");
+	const proof = JSON.parse(readPrivate(proofPath));
+	const previous = previousPath ? JSON.parse(readPrivate(previousPath)) : undefined;
+	const receipt = await stagePullMaterial(runtime.image, runtime.mirrorReceiptSha256, {
+		protect() {
+			absentProbe();
+			const isolation = verifyIsolation(proof);
+			if (!previous) verifyGuards();
+			check(verifyIsolation(proof) === isolation, "ACK_4438_PULL_ISOLATION_DRIFT");
+			return isolation;
+		},
+		quota() {
+			const plan = pullQuota();
+			check(plan.hard === plan.requestedHard, "ACK_4438_INSTALLER_SECRET_QUOTA_REQUIRED");
+			check(!kubectl(["get", "pod", runtimeProbeName, "--ignore-not-found", "-o", "name"]),
+				"ACK_4438_PULL_PROBE_PRESENT");
+		},
+		source: () => readHarborSource(sourcePath),
+		registry: verifyRegistryPull,
+		read() {
+			const raw = kubectl(["get", "secret", runtimePullSecret, "--ignore-not-found", "-o", "json"]);
+			return raw ? JSON.parse(raw) : undefined;
+		},
+		create(secret, dryRun) {
+			return JSON.parse(kubectl(["create", ...(dryRun ? ["--dry-run=server"] : []), "-f", "-", "-o", "json"], secret));
+		},
+	}, previous);
+	save(receipt);
+}
+
 async function verifiedSans(host: string) {
 	await new Promise<void>((resolve, reject) => {
 		const socket = connect({
@@ -310,6 +551,12 @@ if (
 	try {
 		const [operation, ...args] = process.argv.slice(2);
 		switch (operation) {
+			case "plan-pull-guard":
+			case "pull-isolation-inputs":
+			case "stage-pull":
+			case "plan-pull-probes":
+				await pullOperation(operation, args);
+				break;
 			case "quota-plan":
 				console.log(JSON.stringify(quotaPlan(args[0] ?? "")));
 				break;

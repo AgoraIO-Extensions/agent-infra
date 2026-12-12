@@ -266,7 +266,7 @@ const DEPLOY_STEPS = {
   plan: [
     deploySetupSteps[0],
     { name: "Install deploy tools", if: "inputs.command != 'receiver-permission-check'", run: "bash deploy/ack/install-deploy-tools.sh" },
-    {name: "Plan", id: "plan", uses: "./deploy/ack/production-action", with: {phase: "plan"}, env: DEPLOY_INPUT_ENV},
+    {name: "Plan", id: "plan", uses: "./deploy/ack/production-action", with: {phase: "plan"}, env: {...DEPLOY_INPUT_ENV, ACK_4438_ISOLATION_CHECKPOINT: "${{ inputs.receiver_isolation_checkpoint }}"}},
     deployReceiptStep("plan"),
   ],
   apply: [...deploySetupSteps, {
@@ -484,8 +484,8 @@ function validateDeployProduction(errors, workflows) {
     JSON.stringify(job?.steps ?? []) === JSON.stringify(DEPLOY_STEPS[phase]);
   if (deploy?.name !== "Deploy production" ||
       Object.keys(deploy?.on ?? {}).join() !== "workflow_dispatch" ||
-      Object.keys(inputs).sort().join() !== "agent_volume_reference,command,helm_commit,publication_forward,publication_prepare,resume,retirement_plan,retirement_target,revision,version" ||
-      ![inputs.retirement_plan, inputs.retirement_target, inputs.agent_volume_reference].every(input =>
+      Object.keys(inputs).sort().join() !== "agent_volume_reference,command,helm_commit,publication_forward,publication_prepare,receiver_isolation_checkpoint,resume,retirement_plan,retirement_target,revision,version" ||
+      ![inputs.retirement_plan, inputs.retirement_target, inputs.agent_volume_reference, inputs.receiver_isolation_checkpoint].every(input =>
         input?.type === "string" && input.required === false && input.default === "") ||
       inputs.publication_forward?.type !== "boolean" || inputs.publication_forward?.default !== false ||
       inputs.publication_prepare?.type !== "boolean" || inputs.publication_prepare?.default !== false ||
