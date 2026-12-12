@@ -1,13 +1,17 @@
 # ADR-0065：部署执行器跟随 App 版本，派单与 Plan 的提交固定，离线检查在 Plan 完成
 
 状态：2026-12-08 负责人在地图 [#5446](https://github.com/AgoraIO-Extensions/agent-infra/issues/5446) 中确认（Q2–Q5）；
-工作流 Spec §10.3 随本变更评审，实现依次见 #5441、#5442、#5443，检查清理见 #5444。
+工作流 Spec §10.3 随本变更评审，实现依次见 #5441、#5442、#5443。
 本 ADR 部分取代 [ADR-0061](0061-keep-deploy-logic-in-this-repository.md) 的「执行提交」。
 2026-12-11 负责人在 [#5443](https://github.com/AgoraIO-Extensions/agent-infra/issues/5443) 修订决定 3 的实施顺序：
 生产测量 job 仍由部署仓库的预检入口构造期间，「受保护装配比对」在 Apply 登记补测意图之前执行，预检命令批迁移后
 再移到 Plan；部署仓库私有入口内部的渲染与 Registry 检查在各自命令迁移前照常运行。现行划分只在
 [工作流 Spec §10.3.4](../architecture/SPEC-ai-native-development-workflow.md#1034-plan-与-apply-的分工) 维护。
 2026-12-11 [ADR-0069](0069-deploy-runs-the-dispatch-executor-with-app-render-modules.md) 修订决定 1：编排、预检账本、门禁与回执取派单提交，只有 chart、预检 Pod 渲染与 `template-validation.mjs` 从 App 源提交加载；决定 2、3 不变。
+2026-12-11 负责人批准同日生产部署链过度设计只读审计 Q3 第 9 条，撤销原 Consequences 中上线后暂缓删除检查、
+待 #5444 统计后再决定清理的规则；#5444 由该审计取代，文本修改见
+[#5511](https://github.com/AgoraIO-Extensions/agent-infra/issues/5511)。检查的删除或简化由
+#5504、#5505、#5507、#5508 各自完成。
 
 2026-12-05 至 12-08，生产 `deploy` 失败 16 次、成功 5 次，生产停在 v0.1.22。按执行器的错误行归类，多数失败来自
 部署规则本身，而不是要部署的内容有问题：
@@ -60,5 +64,4 @@
 - Plan 要在审批前完成渲染和各项离线检查，耗时变长；离线可查的失败在审批前报出，不必等审批和 Apply。需要补测时，
   Plan 只报告预检状态与镜像核对结果，正式完整 diff 在 Apply 补测后生成。Apply 发现输入与
   Plan 绑定不一致时拒绝写入，须重新派发。
-- 三项改动依次在 #5441、#5442、#5443 实现，实现前仍按原规则运行。上线两周后按 #5444 统计各检查拦下的问题再决定
-  是否清理，期间不删除检查。
+- 三项改动依次在 #5441、#5442、#5443 实现，实现前仍按原规则运行。
