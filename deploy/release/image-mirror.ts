@@ -50,6 +50,9 @@ export type MirrorRegistry = {
 };
 
 const imageManifestTypes = new Set(["application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json"]);
+const isLinuxAmd64Manifest = ({ mediaType, os, architecture }: ReturnType<MirrorRegistry["platform"]>) =>
+	imageManifestTypes.has(mediaType ?? "") && os === "linux" && architecture === "amd64";
+
 const sha256 = (bytes: Buffer | string) => `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
 
 /** The config and layer digests an image manifest names; none for anything else. */
@@ -361,7 +364,7 @@ export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: M
 				try {
 					const platform = registry.platform(target.pinned, copyDeadline());
 					if (now() >= copyDeadline()) return result("failed", "MIRROR_TOTAL_TIMEOUT");
-					if (!imageManifestTypes.has(platform.mediaType ?? "") || platform.os !== "linux" || platform.architecture !== "amd64")
+					if (!isLinuxAmd64Manifest(platform))
 						return result("failed", "MIRROR_PLATFORM_INVALID");
 				} catch {
 					return result("failed", now() >= copyDeadline() ? "MIRROR_TOTAL_TIMEOUT" : "MIRROR_TARGET_UNREADABLE");
@@ -394,7 +397,7 @@ export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: M
 				reason = classified === "MIRROR_COPY_FAILED" ? "MIRROR_SOURCE_UNREADABLE" : classified;
 				continue;
 			}
-			if (!imageManifestTypes.has(platform.mediaType ?? "") || platform.os !== "linux" || platform.architecture !== "amd64") return result("failed", "MIRROR_PLATFORM_INVALID");
+			if (!isLinuxAmd64Manifest(platform)) return result("failed", "MIRROR_PLATFORM_INVALID");
 			await mountShared(platform.blobs, repository);
 			for (let attempt = 0; attempt < 3; attempt++) {
 				if (now() >= copyDeadline()) return result("failed", "MIRROR_TOTAL_TIMEOUT");

@@ -225,10 +225,11 @@ test("Directory TLS rejects corrupted pnpm and kubectl binary before entering th
 	}
 });
 
-test("The full, kubectl-only, and kubectl-pnpm installers keep their artifact and download contracts", (t) => {
+test("The pinned tool profiles retain their artifact and download contracts", (t) => {
 	for (const [profile, expectedTools] of [
 		["", ["kubectl.deb", "gh.tgz", "helm.tgz", "helm-diff.tgz", "pnpm.tgz"]],
 		["kubectl", ["kubectl.deb"]],
+		["receiver", ["kubectl.deb", "gh.tgz"]],
 		["kubectl-pnpm", ["kubectl.deb", "pnpm.tgz"]],
 	]) {
 		const { dir, downloads, result, tools, trace } = runToolSetup(t, {

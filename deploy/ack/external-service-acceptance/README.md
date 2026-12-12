@@ -349,14 +349,16 @@ handoff_sha256=$(jq -er '.sha256' "$handoff_receipt")
    `published-indexes` 中的 `linux/amd64` 子 manifest digest。等待该发布
    run 和 attempt 的正式 `Mirror images` 回执。补同步时仍使用同一发布
    run 和 attempt。记录镜像同步 run、attempt 及该项 `copied` 或 `present`。
-   缺少制品、平台错配、同步失败或超时均在此停止。
+   缺少制品、平台错配、同步失败或超时均在此停止。固定制品发布产生版本索引，
+   同步和部署全程使用摘要引用。稳定版本不会为该制品生成 `latest`。
 2. 从通过的回执构造 `ACK_4438_RUNTIME`，只含六个字符串字段
    `sourceSha`、`publicationRun`、`publicationAttempt`、`mirrorRun`、
    `mirrorAttempt`、`digest`。私有前缀通过原受保护渠道提供为
    `ACK_4438_RUNTIME_PREFIX`，在接收端 Environment 中使用同名 secret。
    执行器以经核验的发布与镜像同步回执确定公开 OCI 源、架构及摘要，并把
    受保护前缀同同步回执的摘要比较。Kubelet 沿现有镜像拉取通道拉取。
-   公开回执只记录公开 OCI 引用及脱敏摘要。
+   公开回执只记录公开 OCI 引用及脱敏摘要。配置了制品的正式运行另外保留
+   `receiver-runtime-<run>-<attempt>`，记录发布与同步各自的验证状态及超时阶段。
 3. 发布 Agent 和原安装者进入原单一写入窗口，确认没有正在进行的恢复、清理或
    探针。保留原受保护 Environment 绑定的副本，在窗口内暂时清除
    `ACK_4438_INSTALLATION`。用受保护 main 检出确认

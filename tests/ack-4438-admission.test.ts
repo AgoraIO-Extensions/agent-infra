@@ -14,6 +14,7 @@ import {
 } from "../deploy/ack/external-service-acceptance/bootstrap.ts";
 import {
 	deploymentPolicyPatch,
+	encodePolicyPatch,
 	type ProbeJournal,
 	probeJournalSource,
 	verifyReceiverDenials,
@@ -241,7 +242,7 @@ function policyPatchClient(connection: string[], server: string, name: string) {
 		key: Buffer.from(user["client-key-data"], "base64"),
 	};
 	return async (patch: ReturnType<typeof deploymentPolicyPatch>) => {
-		const payload = JSON.stringify(patch);
+		const payload = encodePolicyPatch(patch);
 		const response = await new Promise<IncomingMessage>((resolve, reject) => {
 			const req = request(
 				url,
@@ -930,7 +931,7 @@ test("the observed Deployment Policy fixes both Kubernetes CEL warnings and enfo
 					newPolicy.spec,
 				),
 			]);
-			assert.equal(write.code, 200);
+			assert.equal(write.code, 200, JSON.stringify(write.body));
 			const written = write.body as StoredPolicy;
 			assert.equal(written.metadata.uid, current.metadata.uid);
 			assert.equal(

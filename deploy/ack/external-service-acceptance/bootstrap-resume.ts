@@ -144,6 +144,14 @@ function definition({ metadata, status: _status, ...fields }: ObjectRecord) {
 	};
 }
 
+// Kubernetes encodes the current Policy with Go's JSON encoder. Its patch
+// library compares escaped string bytes inside JSON Patch test operations.
+export function encodePolicyPatch(patch: ReturnType<typeof deploymentPolicyPatch>) {
+	return JSON.stringify(patch).replace(/[<>&]/gu, (character) =>
+		"\\u" + character.charCodeAt(0).toString(16).padStart(4, "0"),
+	);
+}
+
 export function deploymentPolicyPatch(uid: string, resourceVersion: string, spec: unknown) {
 	return [
 		{ op: "test", path: "/metadata/uid", value: uid },
@@ -450,7 +458,7 @@ function changeMatch(io: InstallationAdmission, live: ObjectRecord, desired: Obj
 	let written: ObjectRecord | undefined;
 	let cleanupError: unknown;
 	try {
-		try { writeFileSync(patchPath, JSON.stringify(patch), { mode: 0o600 }); } catch { throw controlledFailure({ phase: "patch", object: name, result: "patch-file-write-failed", exit: "unknown" }); }
+		try { writeFileSync(patchPath, encodePolicyPatch(patch), { mode: 0o600 }); } catch { throw controlledFailure({ phase: "patch", object: name, result: "patch-file-write-failed", exit: "unknown" }); }
 		written = apiObject<ObjectRecord>(io, `Policy match PATCH failed: ${name}`, [
 			"patch", "validatingadmissionpolicy", name, "--type=json",
 			`--patch-file=${patchPath}`, "-o", "json",

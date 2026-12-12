@@ -47,7 +47,7 @@ export function validReceiverWorkflow(workflow, bootstrap) {
               repository,
             },
           },
-          { name: "Install pinned kubectl", run: "bash deploy/ack/install-deploy-tools.sh kubectl" },
+          { name: "Install pinned receiver tools", run: "bash deploy/ack/install-deploy-tools.sh receiver" },
           {
             name: "Apply fixed receiver operation",
             env: { ...githubToken, KUBERNETES_OIDC_AUDIENCE: "${{ vars.KUBERNETES_OIDC_AUDIENCE }}",
@@ -61,6 +61,16 @@ export function validReceiverWorkflow(workflow, bootstrap) {
             with: {
               name: "receiver-receipt-${{ github.run_id }}-${{ github.run_attempt }}",
               path: "${{ runner.temp }}/ack4438-${{ github.run_id }}-${{ github.run_attempt }}/receipt/receiver.json",
+              "if-no-files-found": "ignore",
+              "retention-days": 90,
+            },
+          },
+          {
+            name: "Preserve the runtime verification receipt", if: "always()",
+            uses: "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a",
+            with: {
+              name: "receiver-runtime-${{ github.run_id }}-${{ github.run_attempt }}",
+              path: "${{ runner.temp }}/ack4438-${{ github.run_id }}-${{ github.run_attempt }}/receipt/runtime.json",
               "if-no-files-found": "ignore",
               "retention-days": 90,
             },

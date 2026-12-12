@@ -38,7 +38,7 @@ import {
 	workflow,
 	workflowPath,
 } from "./objects.ts";
-import { receiverRuntime } from "./runtime.ts";
+import { receiverRuntime, RuntimeVerificationError } from "./runtime.ts";
 import { hostFor, sides } from "./receiver.ts";
 import {
 	type AuditedCreation,
@@ -597,6 +597,31 @@ function kubernetes(
 	};
 }
 
+export function verifyRuntimeForOperation(
+	env: Env,
+	request: ReturnType<typeof workflowInput>,
+	receiptPath: string,
+	reader?: Parameters<typeof receiverRuntime>[2],
+) {
+	const persist = (result: object) => {
+		mkdirSync(dirname(receiptPath), { recursive: true, mode: 0o700 });
+		writeFileSync(`${receiptPath}.tmp`, JSON.stringify({
+			schemaVersion: 1, operation: request.operation, run: request.run, source: request.source, ...result,
+		}), { mode: 0o600 });
+		renameSync(`${receiptPath}.tmp`, receiptPath);
+	};
+	try {
+		const runtime = receiverRuntime(env, request.source.sha, reader);
+		persist({ status: "passed", publication: "passed", mirror: "passed", runtimeImage: runtime.publicImage });
+		return runtime;
+	} catch (error) {
+		if (error instanceof RuntimeVerificationError) {
+			persist({ status: "failed", phase: error.phase, result: error.message, publication: error.publication, mirror: error.mirror });
+		}
+		throw error;
+	}
+}
+
 async function main() {
 	const env = process.env;
 	const request = workflowInput(env);
@@ -610,8 +635,9 @@ async function main() {
 			/^[\w.:-]{1,128}$/u.test(env.KUBERNETES_OIDC_AUDIENCE ?? ""),
 		"ACK_4438_EXECUTOR_CONFIGURATION",
 	);
+	const runFolder = join(env.RUNNER_TEMP, `ack4438-${runKey(request.run)}`);
 	const runtime = env.ACK_4438_RUNTIME || env.ACK_4438_RUNTIME_PREFIX || request.operation === "restore"
-		? receiverRuntime(env, request.source.sha)
+		? verifyRuntimeForOperation(env, request, join(runFolder, "receipt", "runtime.json"))
 		: undefined;
 	const candidate = declaredObjects(undefined, runtime?.image);
 	const binding = readInstallation(
@@ -631,7 +657,6 @@ async function main() {
 		env.GITHUB_REPOSITORY_OWNER_ID ?? "",
 		env.GITHUB_REPOSITORY_ID ?? "",
 	);
-	const runFolder = join(env.RUNNER_TEMP, `ack4438-${runKey(request.run)}`);
 	const config = join(runFolder, "kubeconfig");
 	const receiptPath = join(runFolder, "receipt", "receiver.json");
 	let original: RestoreReceipt | undefined;

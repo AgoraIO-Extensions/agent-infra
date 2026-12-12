@@ -18,6 +18,26 @@ const mirrorPath = ".github/workflows/mirror-images.yml";
 const publishPath = ".github/workflows/publish-images.yml";
 type ArtifactReader = Pick<ReturnType<typeof previewArtifactReader>, "json" | "read">;
 
+type RuntimeStage = "binding" | "publication" | "mirror";
+type PhaseResult = "passed" | "failed" | "pending";
+
+export class RuntimeVerificationError extends ReceiptError {
+	readonly phase: RuntimeStage;
+
+	constructor(message: string, phase: RuntimeStage) {
+		super(message);
+		this.phase = phase;
+	}
+
+	get publication(): PhaseResult {
+		return this.phase === "publication" ? "failed" : this.phase === "mirror" ? "passed" : "pending";
+	}
+
+	get mirror(): PhaseResult {
+		return this.phase === "mirror" ? "failed" : "pending";
+	}
+}
+
 function requireRuntime(value: unknown, code: string): asserts value {
 	if (!value) throw new ReceiptError(code);
 }
@@ -27,6 +47,7 @@ export function receiverRuntime(
 	currentSha: string,
 	reader: ArtifactReader = previewArtifactReader(env, env.GITHUB_TOKEN ?? env.GH_TOKEN, env.RUNNER_TEMP ?? tmpdir()),
 ) {
+	let phase: RuntimeStage = "binding";
 	try {
 		const binding = JSON.parse(env.ACK_4438_RUNTIME ?? "");
 		const prefix = env.ACK_4438_RUNTIME_PREFIX ?? "";
@@ -39,6 +60,7 @@ export function receiverRuntime(
 		}
 		requireRuntime(Object.keys(binding).length === 6, "ACK_4438_RUNTIME_BINDING_INVALID");
 
+		phase = "publication";
 		const publication = reader.json(`actions/runs/${binding.publicationRun}/attempts/${binding.publicationAttempt}`);
 		const publicationWorkflow = reader.json("actions/workflows/publish-images.yml");
 		requireRuntime(publicationWorkflow.path === publishPath && publicationWorkflow.id === publication.workflow_id &&
@@ -52,6 +74,7 @@ export function receiverRuntime(
 		requireRuntime(plan.status === "planned" && plan.images.some(({ name, digest }) =>
 			name === receiverRuntimeImageName && digest === binding.digest), "ACK_4438_RUNTIME_MANIFEST_MISMATCH");
 
+		phase = "mirror";
 		const mirror = reader.json(`actions/runs/${binding.mirrorRun}/attempts/${binding.mirrorAttempt}`);
 		const mirrorWorkflow = reader.json("actions/workflows/mirror-images.yml");
 		const title = mirror.display_title?.split("|").map((part: string) => part.trim());
@@ -80,7 +103,11 @@ export function receiverRuntime(
 			publicImage: `ghcr.io/agoraio-extensions/agent-infra/${receiverRuntimeImageName}@${binding.digest}`,
 		};
 	} catch (error) {
-		if (error instanceof ReceiptError) throw error;
-		throw new ReceiptError("ACK_4438_RUNTIME_RECEIPT_UNVERIFIED");
+		if (error instanceof ReceiptError) throw new RuntimeVerificationError(error.message, phase);
+		const timedOut = error instanceof Error &&
+			((error as NodeJS.ErrnoException).code === "ETIMEDOUT" || error.name === "TimeoutError");
+		const reason = phase === "binding" ? "BINDING_INVALID"
+			: `${phase.toUpperCase()}_${timedOut ? "TIMEOUT" : "RECEIPT_UNVERIFIED"}`;
+		throw new RuntimeVerificationError(`ACK_4438_RUNTIME_${reason}`, phase);
 	}
 }
