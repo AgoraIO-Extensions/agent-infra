@@ -164,7 +164,16 @@ function fixture(t, id, { agentAdmission = false } = {}) {
 		...object,
 		metadata: {
 			...object.metadata,
-			annotations: { [`agent-infra.agora.io/${id}-platform`]: id },
+			annotations: {
+				[`agent-infra.agora.io/${id}-platform`]: id,
+				...(id === "p2"
+					? {
+							"agent-infra.agora.io/namespace-uid": uid,
+							"agent-infra.agora.io/bootstrap-id": installationId,
+							"agent-infra.agora.io/agent-eci-plan": "a".repeat(64),
+						}
+					: {}),
+			},
 			labels: {
 				"app.kubernetes.io/managed-by": "agent-infra-preview-installer",
 			},
@@ -181,6 +190,13 @@ function fixture(t, id, { agentAdmission = false } = {}) {
 			}),
 		]),
 	);
+	if (id === "p2" && !agentAdmission)
+		clusterObjects.set("ownership", {
+			apiVersion: "v1",
+			kind: "ConfigMap",
+			metadata: { name: "preview-agent-admission-ownership" },
+			data: { enabled: "false", manageAdmissionPolicy: "true" },
+		});
 	const rendered = config(
 		"expected-manifest",
 		[...clusterObjects.values()]
@@ -258,7 +274,23 @@ esac
 			0o700,
 		);
 	const calls = [];
-	let live;
+	let live =
+		id === "p2" && agentAdmission
+			? {
+					apiVersion: "v1",
+					kind: "Namespace",
+					metadata: {
+						name: namespace,
+						uid,
+						resourceVersion: "1",
+						labels: {
+							"agent-infra.agora.io/environment": id,
+							"agent-infra.agora.io/bootstrap-id": installationId,
+							"agent-infra.agora.io/preview-status": "ready",
+						},
+					},
+				}
+			: undefined;
 	let status;
 	function kube(args, input) {
 		if (args[0] === "create" && args.includes("--dry-run=client"))
@@ -395,132 +427,194 @@ test("p1 Bootstrap accepts the platform Agent ECI pair before any writes", async
 	]);
 });
 
-test("p1 Bootstrap rejects missing or drifted platform Agent ECI objects before writes", async (t) => {
-	const f = fixture(t, "p1", { agentAdmission: true });
-	const name = `${f.namespace}-agent-workload-eci`;
-	const keys = [
-		"ValidatingAdmissionPolicy",
-		"ValidatingAdmissionPolicyBinding",
-	].map((kind) => f.objectKey(name, kind));
-	const cases = [
-		["missing Policy", 0],
-		["missing Binding", 1],
-		[
-			"wrong kind",
-			0,
-			(o) => Object.assign(o, { kind: "MutatingAdmissionPolicy" }),
-		],
-		["wrong name", 1, (o) => Object.assign(o.metadata, { name: "foreign" })],
-		[
-			"wrong API version",
-			0,
-			(o) =>
-				Object.assign(o, {
-					apiVersion: "admissionregistration.k8s.io/v1beta1",
-				}),
-		],
-		[
-			"namespace-scoped object",
-			1,
-			(o) => Object.assign(o.metadata, { namespace: f.namespace }),
-		],
-		[
-			"wrong slot selector",
-			0,
-			(o) =>
-				Object.assign(o.spec.matchConstraints.namespaceSelector.matchLabels, {
-					"kubernetes.io/metadata.name": "agent-infra-preview-p2",
-				}),
-		],
-		[
-			"empty Binding namespace scope",
-			1,
-			(o) => delete o.spec.matchResources.namespaceSelector,
-		],
-		["missing installer marker", 1, (o) => delete o.metadata.annotations],
-		[
-			"wrong installer marker",
-			0,
-			(o) =>
-				Object.assign(o.metadata.annotations, {
-					"agent-infra.agora.io/p1-platform": "p2",
-				}),
-		],
-		[
-			"p1 marker without installer ownership",
-			1,
-			(o) =>
-				Object.assign(o.metadata.labels, {
-					"app.kubernetes.io/managed-by": "untrusted",
-				}),
-		],
-		[
-			"Helm release name present",
-			0,
-			(o) =>
-				Object.assign(o.metadata.annotations, {
-					"meta.helm.sh/release-name": "agent-infra",
-				}),
-		],
-		[
-			"Helm release namespace present",
-			1,
-			(o) =>
-				Object.assign(o.metadata.annotations, {
-					"meta.helm.sh/release-namespace": "",
-				}),
-		],
-		[
-			"deletion pending",
-			1,
-			(o) =>
-				Object.assign(o.metadata, {
-					deletionTimestamp: "2026-01-01T00:00:00Z",
-				}),
-		],
-		[
-			"wrong policy reference",
-			1,
-			(o) => Object.assign(o.spec, { policyName: "foreign" }),
-		],
-		[
-			"relaxed enforcement",
-			1,
-			(o) => Object.assign(o.spec, { validationActions: ["Warn"] }),
-		],
-		["policy expression drift", 0, (o) => o.spec.validations.pop()],
-	];
-	for (const [scenario, index, change] of cases) {
-		await t.test(scenario, async () => {
-			const key = keys[index];
-			const original = f.clusterObjects.get(key);
-			if (change) {
-				const modified = structuredClone(original);
-				change(modified);
-				f.clusterObjects.set(key, modified);
-			} else {
-				f.clusterObjects.delete(key);
-			}
-			try {
-				await assert.rejects(f.main, /PREVIEW_PLATFORM_ACCESS_INVALID/);
-				assert(f.calls.length > 0);
-				assert(f.calls.every((call) => call.startsWith("get ")));
-			} finally {
-				f.clusterObjects.set(key, original);
-				f.calls.length = 0;
-			}
-		});
-	}
-	writeFileSync(
-		f.genericValues,
-		JSON.stringify({
-			workloadNamespace: "agent-infra-preview-p2",
-			agentWorkloadScheduling: { manageAdmissionPolicy: false },
-		}),
-	);
-	await assert.rejects(f.main, /PREVIEW_PLATFORM_TEMPLATE_INVALID/);
-	assert.deepEqual(f.calls, []);
+test("p2 Bootstrap accepts only the explicit external pair for the current installation", async (t) => {
+	const f = fixture(t, "p2", { agentAdmission: true });
+	assert.equal(await f.main(), f.uid);
+	assert.deepEqual(f.calls.slice(0, 2), [
+		"get ValidatingAdmissionPolicy",
+		"get ValidatingAdmissionPolicyBinding",
+	]);
 });
+
+for (const slot of ["p1", "p2"]) {
+	test(`${slot} Bootstrap rejects missing or drifted platform Agent ECI objects before writes`, async (t) => {
+		const f = fixture(t, slot, { agentAdmission: true });
+		const name = `${f.namespace}-agent-workload-eci`;
+		const keys = [
+			"ValidatingAdmissionPolicy",
+			"ValidatingAdmissionPolicyBinding",
+		].map((kind) => f.objectKey(name, kind));
+		const cases = [
+			["missing Policy", 0],
+			["missing Binding", 1],
+			[
+				"wrong kind",
+				0,
+				(o) => Object.assign(o, { kind: "MutatingAdmissionPolicy" }),
+			],
+			["wrong name", 1, (o) => Object.assign(o.metadata, { name: "foreign" })],
+			[
+				"wrong API version",
+				0,
+				(o) =>
+					Object.assign(o, {
+						apiVersion: "admissionregistration.k8s.io/v1beta1",
+					}),
+			],
+			[
+				"namespace-scoped object",
+				1,
+				(o) => Object.assign(o.metadata, { namespace: f.namespace }),
+			],
+			[
+				"wrong slot selector",
+				0,
+				(o) =>
+					Object.assign(o.spec.matchConstraints.namespaceSelector.matchLabels, {
+						"kubernetes.io/metadata.name":
+							slot === "p1"
+								? "agent-infra-preview-p2"
+								: "agent-infra-preview-p1",
+					}),
+			],
+			[
+				"empty Binding namespace scope",
+				1,
+				(o) => delete o.spec.matchResources.namespaceSelector,
+			],
+			["missing installer marker", 1, (o) => delete o.metadata.annotations],
+			[
+				"wrong installer marker",
+				0,
+				(o) =>
+					Object.assign(o.metadata.annotations, {
+						[`agent-infra.agora.io/${slot}-platform`]:
+							slot === "p1" ? "p2" : "p1",
+					}),
+			],
+			[
+				"p1 marker without installer ownership",
+				1,
+				(o) =>
+					Object.assign(o.metadata.labels, {
+						"app.kubernetes.io/managed-by": "untrusted",
+					}),
+			],
+			[
+				"Helm release name present",
+				0,
+				(o) =>
+					Object.assign(o.metadata.annotations, {
+						"meta.helm.sh/release-name": "agent-infra",
+					}),
+			],
+			[
+				"Helm release namespace present",
+				1,
+				(o) =>
+					Object.assign(o.metadata.annotations, {
+						"meta.helm.sh/release-namespace": "",
+					}),
+			],
+			[
+				"deletion pending",
+				1,
+				(o) =>
+					Object.assign(o.metadata, {
+						deletionTimestamp: "2026-01-01T00:00:00Z",
+					}),
+			],
+			[
+				"wrong policy reference",
+				1,
+				(o) => Object.assign(o.spec, { policyName: "foreign" }),
+			],
+			[
+				"relaxed enforcement",
+				1,
+				(o) => Object.assign(o.spec, { validationActions: ["Warn"] }),
+			],
+			["policy expression drift", 0, (o) => o.spec.validations.pop()],
+			...(slot === "p2"
+				? [
+						[
+							"wrong installation",
+							0,
+							(o) =>
+								Object.assign(o.metadata.annotations, {
+									"agent-infra.agora.io/bootstrap-id": f.uid,
+								}),
+						],
+						[
+							"wrong namespace UID",
+							1,
+							(o) =>
+								Object.assign(o.metadata.annotations, {
+									"agent-infra.agora.io/namespace-uid":
+										"00000000-0000-0000-0000-000000000000",
+								}),
+						],
+						[
+							"fabricated installer marker",
+							1,
+							(o) =>
+								Object.assign(o.metadata.annotations, {
+									"agent-infra.agora.io/agent-eci-plan": "unverified",
+								}),
+						],
+					]
+				: []),
+		];
+		for (const [scenario, index, change] of cases) {
+			await t.test(scenario, async () => {
+				const key = keys[index];
+				const original = f.clusterObjects.get(key);
+				if (change) {
+					const modified = structuredClone(original);
+					change(modified);
+					f.clusterObjects.set(key, modified);
+				} else {
+					f.clusterObjects.delete(key);
+				}
+				try {
+					await assert.rejects(f.main, /PREVIEW_PLATFORM_ACCESS_INVALID/);
+					assert(f.calls.length > 0);
+					assert(f.calls.every((call) => call.startsWith("get ")));
+				} finally {
+					f.clusterObjects.set(key, original);
+					f.calls.length = 0;
+				}
+			});
+		}
+		writeFileSync(
+			f.genericValues,
+			JSON.stringify({
+				workloadNamespace:
+					slot === "p1" ? "agent-infra-preview-p2" : "agent-infra-preview-p1",
+				agentWorkloadScheduling: { manageAdmissionPolicy: false },
+			}),
+		);
+		await assert.rejects(f.main, /PREVIEW_PLATFORM_TEMPLATE_INVALID/);
+		assert.deepEqual(f.calls, []);
+		if (slot === "p2") {
+			for (const declaration of [
+				{},
+				{ manageAdmissionPolicy: true },
+				{ manageAdmissionPolicy: "false" },
+			]) {
+				writeFileSync(
+					f.genericValues,
+					JSON.stringify({ agentWorkloadScheduling: declaration }),
+				);
+				await assert.rejects(
+					f.main,
+					/PREVIEW_PLATFORM_AGENT_OWNERSHIP_INVALID/,
+				);
+				assert.deepEqual(f.calls, []);
+			}
+		}
+	});
+}
 
 test("Bootstrap retains Helm ownership checks outside the verified p1 Agent ECI pair", async (t) => {
 	const f = fixture(t, "p1", { agentAdmission: true });
@@ -543,7 +637,7 @@ test("Bootstrap retains Helm ownership checks outside the verified p1 Agent ECI 
 		f.calls.length = 0;
 		f.clusterObjects.delete(foreign);
 	}
-	const otherSlot = fixture(t, "p2", { agentAdmission: true });
+	const otherSlot = fixture(t, "p3", { agentAdmission: true });
 	await assert.rejects(otherSlot.main, /PREVIEW_BOOTSTRAP_FOREIGN_OBJECT/);
 	assert.deepEqual(otherSlot.calls, ["get validatingadmissionpolicy"]);
 	for (const object of f.clusterObjects.values()) {

@@ -67,3 +67,19 @@ main、控制 namespace UID 和现役共享准入 policy UID。
 5. 随后由发布负责人在新回读的 namespace UID 上运行原网络探针的 render/assemble，
    取得对应实际网络行为证据，再进入正常部署。供应回执只确认两件准入对象。
    文件阶段升级如改变有效 NetworkPolicy 摘要，按当前 namespace UID 和新摘要重新采集实际行为证据。
+
+## p2 Agent Workload ECI
+
+p2 复用上述保护路径供应 `agent-infra-preview-p2-agent-workload-eci` 对应的
+`ValidatingAdmissionPolicy` 和 `ValidatingAdmissionPolicyBinding`。
+原发布负责人先让私有 Helm 配置从独评合入的精确 main 提交显式启用 p2 Agent ECI 并设置
+`agentWorkloadScheduling.manageAdmissionPolicy: false`，再协调现有集群安装者执行上述
+`plan` / `install` 命令。在审批 JSON 增加 `"admission": "agent"`，`slot` 固定为 `"p2"`。
+该选择只安装 Agent 策略和绑定，Session 供应沿用独立计划。
+
+新槽位使用准备回执中的 UID。既有 `ready` p2 使用实际 UID、同一安装 ID、原 namespace 创建
+attempt 和同一分支，`sourceSha` 取本次候选。安装窗口须保持槽位发布、替换和销毁队列空闲。
+已有数据库专用 revision 的槽位可以这样原地部署，保留原 Helm 历史和数据库。
+安装者按同一计划回读精确 UID、原对象版本和完整定义，无法确认的写入沿上述未知响应流程处理。
+预览 writer 通过现有具名 GET 读取两件对象。该授权由既有输入预装创建，无需为 publisher 或 writer
+添加集群写权限。成功回执之后由原发布负责人进行受保护部署，再核对 Helm revision 和部署回执。

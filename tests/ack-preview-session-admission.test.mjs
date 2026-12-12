@@ -307,7 +307,11 @@ function installation(t, slot = "p2", scenario = {}) {
 		{ mode: 0o600 },
 	);
 	const namespace = "agent-infra-preview-" + slot;
-	const name = namespace + "-session-eci";
+	const agent = request.admission === "agent";
+	const name = namespace + (agent ? "-agent-workload-eci" : "-session-eci");
+	const pairResources = agent
+		? ["validatingadmissionpolicies", "validatingadmissionpolicybindings"]
+		: resources;
 	const clusterUid = randomUUID();
 	const state = {
 		identity: approvedIdentity,
@@ -341,7 +345,15 @@ function installation(t, slot = "p2", scenario = {}) {
 			},
 		},
 		objects: new Map(),
-		approvedValues: approved,
+		approvedValues: agent
+			? {
+					agentWorkloadScheduling: {
+						enabled: true,
+						architecture: "amd64",
+						manageAdmissionPolicy: false,
+					},
+				}
+			: approved,
 	};
 	const files = {
 		[`agent-infra/environments/${slot}/lane.json`]: () => ({
@@ -487,7 +499,10 @@ function installation(t, slot = "p2", scenario = {}) {
 				assert(state.namespace, "NotFound");
 				return JSON.stringify(state.namespace);
 			}
-			if (resource === "validatingadmissionpolicies." + group)
+			if (
+				resource === "validatingadmissionpolicies." + group &&
+				objectName === "agent-infra-preview-p1-deploy-scope"
+			)
 				return JSON.stringify({
 					apiVersion: group + "/v1",
 					kind: "ValidatingAdmissionPolicy",
@@ -516,7 +531,9 @@ function installation(t, slot = "p2", scenario = {}) {
 			}
 			if (state.readUnavailable && state.writes.length)
 				throw new Error("readback unavailable");
-			assert(resources.map((value) => value + "." + group).includes(resource));
+			assert(
+				pairResources.map((value) => value + "." + group).includes(resource),
+			);
 			assert.equal(objectName, name);
 			const object = state.objects.get(resource.split(".")[0]);
 			return object ? JSON.stringify(object) : "";
@@ -537,7 +554,7 @@ function installation(t, slot = "p2", scenario = {}) {
 			assert.equal(object.kind, "SelfSubjectAccessReview");
 			const attr = object.spec.resourceAttributes;
 			assert.equal(attr.group, group);
-			assert(resources.includes(attr.resource));
+			assert(pairResources.includes(attr.resource));
 			assert.equal(attr.name, attr.verb === "update" ? name : undefined);
 			state.access.push(attr);
 			return JSON.stringify({
@@ -561,7 +578,10 @@ function installation(t, slot = "p2", scenario = {}) {
 		assert.equal(object.metadata.name, name);
 		assert.equal(object.metadata.namespace, undefined);
 		const kind =
-			object.kind === "MutatingAdmissionPolicy" ? resources[0] : resources[1];
+			object.kind ===
+			(agent ? "ValidatingAdmissionPolicy" : "MutatingAdmissionPolicy")
+				? pairResources[0]
+				: pairResources[1];
 		if (verb === "replace") {
 			const previous = state.objects.get(kind);
 			assert.equal(object.metadata.uid, previous.metadata.uid);
@@ -1173,5 +1193,174 @@ test("a prepared replacement rebinds only the approved predecessor objects at th
 			object.metadata.annotations[key + "namespace-uid"],
 			replacement.request.namespaceUid,
 		);
+	}
+});
+
+test("the limited installer supplies only the explicit p2 Agent pair on the existing namespace", (t) => {
+	const { plan, install, state, request } = installation(t, "p2", {
+		request: { admission: "agent" },
+	});
+	state.namespace.metadata.labels[key + "preview-status"] = "ready";
+	state.namespace.metadata.finalizers = [];
+	delete state.namespace.metadata.annotations[key + "p2-prepared-source"];
+	assert.equal(plan().state, "planned");
+	assert.equal(install().state, "supplied");
+	assert.deepEqual(state.writes, [
+		["create", "validatingadmissionpolicies"],
+		["create", "validatingadmissionpolicybindings"],
+	]);
+	const policy = state.objects.get("validatingadmissionpolicies");
+	const binding = state.objects.get("validatingadmissionpolicybindings");
+	assert.equal(
+		policy.metadata.annotations[key + "namespace-uid"],
+		request.namespaceUid,
+	);
+	assert.equal(
+		policy.metadata.annotations[key + "bootstrap-id"],
+		request.installationId,
+	);
+	assert.equal(
+		binding.spec.policyName,
+		"agent-infra-preview-p2-agent-workload-eci",
+	);
+	assert.deepEqual(binding.spec.validationActions, ["Deny"]);
+	assert.equal(install().state, "supplied");
+	assert.equal(state.writes.length, 2);
+});
+
+test("the p2 Agent installer fails closed on approval, identity, scope and readback drift", async (t) => {
+	for (const slot of ["p1", "p3", "p4", "p5", "prod"])
+		await t.test(slot, (t) => {
+			const f = installation(t, slot, { request: { admission: "agent" } });
+			assert.throws(
+				f.plan,
+				/SESSION_ECI_(INPUT|DESCRIPTOR)_INVALID|SESSION_ECI_DESCRIPTOR_UNVERIFIED/,
+			);
+			assert.deepEqual(f.state.writes, []);
+		});
+	for (const [name, change, error] of [
+		[
+			"implicit ownership",
+			(f) =>
+				delete f.state.approvedValues.agentWorkloadScheduling
+					.manageAdmissionPolicy,
+			/SESSION_ECI_PLACEMENT_INVALID/,
+		],
+		[
+			"wrong namespace overlay",
+			(f) => {
+				f.state.certificate = { workloadNamespace: "agent-infra-preview-p1" };
+			},
+			/SESSION_ECI_PLACEMENT_INVALID/,
+		],
+		["extra approval field", () => {}, /SESSION_ECI_INPUT_INVALID/],
+		[
+			"wrong installer",
+			(f) => {
+				f.state.identity = "different-owner";
+			},
+			/SESSION_ECI_INSTALLER_UNVERIFIED/,
+		],
+		[
+			"wrong source",
+			(f) => {
+				f.state.remote = "a".repeat(40);
+			},
+			/SESSION_ECI_SOURCE_UNVERIFIED/,
+		],
+		[
+			"wrong target",
+			(f) => {
+				f.state.namespace.metadata.uid = randomUUID();
+			},
+			/SESSION_ECI_NAMESPACE_UNVERIFIED/,
+		],
+	]) {
+		await t.test(name, (t) => {
+			const f = installation(t, "p2", {
+				request: { admission: "agent" },
+				...(name === "extra approval field"
+					? { approval: { resource: "secrets" } }
+					: {}),
+			});
+			change(f);
+			assert.throws(f.plan, error);
+			assert.deepEqual(f.state.writes, []);
+		});
+	}
+	for (const [name, change, error] of [
+		[
+			"stranger",
+			(object) => delete object.metadata.annotations[key + "agent-eci-plan"],
+			/SESSION_ECI_OBJECT_UNOWNED/,
+		],
+		[
+			"UID drift",
+			(object) => {
+				object.metadata.uid = randomUUID();
+			},
+			/SESSION_ECI_OBJECT_CHANGED/,
+		],
+		[
+			"resourceVersion drift",
+			(object) => {
+				object.metadata.resourceVersion = "1234";
+			},
+			/SESSION_ECI_OBJECT_CHANGED/,
+		],
+		[
+			"wrong policyRef",
+			(object) => {
+				object.spec.policyName = "foreign";
+			},
+			/SESSION_ECI_OBJECT_UNOWNED/,
+		],
+	]) {
+		await t.test(name, (t) => {
+			const original = installation(t, "p2", {
+				request: { admission: "agent" },
+			});
+			original.plan();
+			original.install();
+			const f = installation(t, "p2", {
+				request: {
+					admission: "agent",
+					namespaceUid: original.request.namespaceUid,
+					installationId: original.request.installationId,
+				},
+			});
+			f.state.objects = original.state.objects;
+			f.plan();
+			change(f.state.objects.get("validatingadmissionpolicybindings"));
+			assert.throws(f.install, error);
+			assert.deepEqual(f.state.writes, []);
+		});
+	}
+	for (const [name, change, error, writes] of [
+		[
+			"denied",
+			(f) => {
+				f.state.denyCreate = true;
+			},
+			/SESSION_ECI_INSTALLER_DENIED/,
+			[],
+		],
+		[
+			"unknown create",
+			(f) => {
+				f.state.lose = "validatingadmissionpolicies";
+			},
+			/SESSION_ECI_CREATE_UNKNOWN/,
+			[["create", "validatingadmissionpolicies"]],
+		],
+	]) {
+		await t.test(name, (t) => {
+			const f = installation(t, "p2", { request: { admission: "agent" } });
+			f.plan();
+			change(f);
+			assert.throws(f.install, error);
+			assert.throws(f.install, error);
+			assert.deepEqual(f.state.writes, writes);
+		});
 	}
 });

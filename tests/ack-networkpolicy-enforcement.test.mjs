@@ -2827,6 +2827,7 @@ test("published historical Workers pass explicit and atomic rollback without a D
 		gate,
 		probe,
 		"deploy/ack/networkpolicy-evidence.ts",
+		"deploy/ack/preview-agent-admission.ts",
 		"deploy/ack/postgres-hba.ts",
 		"deploy/ack/file-storage-secret.ts",
 		"deploy/ack/configuration-mount.ts",
@@ -2892,6 +2893,7 @@ test("published historical Workers pass explicit and atomic rollback without a D
 		"deploy/ack/chart/files/worker-network-fields.mjs",
 		"deploy/ack/chart/files/worker-network-assertion.mjs",
 		"deploy/ack/active-codex-trial.ts",
+		"deploy/ack/preview-agent-admission.ts",
 		"deploy/ack/private-input.ts",
 		"deploy/ack/configuration-source-preflight.ts",
 	]) {
@@ -3797,6 +3799,7 @@ test("a headless executor archive must match the real release checkout and its o
 		"node_modules",
 		"packages",
 		"deploy/ack/active-codex-trial.ts",
+		"deploy/ack/preview-agent-admission.ts",
 		"deploy/ack/private-input.ts",
 		"deploy/ack/postgres-hba.ts",
 		"deploy/ack/file-storage-secret.ts",

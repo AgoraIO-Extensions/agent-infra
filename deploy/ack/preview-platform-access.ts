@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { copyFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { p2AgentAdmissionTarget, p2OwnsAgentAdmission } from "./preview-agent-admission.ts";
 import { readPreviewInput } from "./preview-render-values.ts";
 import { previewNamespace, type PreviewSlot } from "./preview-slot.ts";
 
@@ -49,8 +50,8 @@ export async function verifyPreviewPlatformAccess(
 	const { id, namespace, laneRoot } = target;
 	const operationsName = namespace + "-operations";
 	const agentAdmissionName = namespace + "-agent-workload-eci";
-	const p1 = id === "p1";
-	if (p1) assert(namespace === previewNamespace(id), "PREVIEW_PLATFORM_TEMPLATE_INVALID");
+	const externalSlot = id === "p1" || id === "p2";
+	if (externalSlot) assert(namespace === previewNamespace(id), "PREVIEW_PLATFORM_TEMPLATE_INVALID");
 	const expected = new Map([
 		["MutatingAdmissionPolicy", namespace + "-session-eci"],
 		["MutatingAdmissionPolicyBinding", namespace + "-session-eci"],
@@ -67,13 +68,14 @@ export async function verifyPreviewPlatformAccess(
 			"templates/session-eci-placement.yaml", "templates/operations.yaml"]) {
 			copyFileSync(join(chart, file), join(projection, file));
 		}
-		if (p1) {
+		if (externalSlot) {
 			// Read the effective value in Helm's overlay order without exposing the full values.
 			writeFileSync(join(projection, "templates", "agent-admission-ownership.yaml"), `apiVersion: v1
 kind: ConfigMap
 metadata:
   name: preview-agent-admission-ownership
 data:
+  enabled: {{ .Values.agentWorkloadScheduling.enabled | toJson | quote }}
   manageAdmissionPolicy: {{ .Values.agentWorkloadScheduling.manageAdmissionPolicy | toJson | quote }}
 `);
 		}
@@ -91,11 +93,15 @@ data:
 				JSON.parse(kube(["create", "--dry-run=client", "--validate=false", "-f", "-", "-o", "json"], part)));
 		};
 		objects = render(false);
-		if (p1) {
+		if (externalSlot) {
 			const ownership = objects.find(object =>
 				object.kind === "ConfigMap" && object.metadata?.name === "preview-agent-admission-ownership");
 			assert(typeof ownership?.data?.manageAdmissionPolicy === "string", "PREVIEW_PLATFORM_TEMPLATE_INVALID");
 			externalAgentAdmission = ownership.data.manageAdmissionPolicy === "false";
+			if (id === "p2") {
+				assert(ownership.data.enabled === "true" || ownership.data.enabled === "false", "PREVIEW_PLATFORM_TEMPLATE_INVALID");
+				assert(externalAgentAdmission === (ownership.data.enabled === "true"), "PREVIEW_PLATFORM_AGENT_OWNERSHIP_INVALID");
+			}
 			if (externalAgentAdmission) {
 				const file = "templates/agent-workload-eci.yaml";
 				copyFileSync(join(chart, file), join(projection, file));
@@ -126,6 +132,8 @@ data:
 	} finally {
 		rmSync(projection, { recursive: true, force: true });
 	}
+	const agentTarget = externalAgentAdmission && id === "p2"
+		? p2AgentAdmissionTarget(kube, "PREVIEW_PLATFORM_ACCESS_INVALID") : undefined;
 	const resources = objects.filter(object => expected.has(object.kind));
 	const kinds = new Set(resources.map(object => object.kind));
 	assert(resources.length === kinds.size &&
@@ -148,7 +156,8 @@ data:
 		if (isAgentAdmission) {
 			assert(live?.apiVersion === object.apiVersion &&
 				live.metadata?.annotations?.["meta.helm.sh/release-name"] === undefined &&
-				live.metadata?.annotations?.["meta.helm.sh/release-namespace"] === undefined, "PREVIEW_PLATFORM_ACCESS_INVALID");
+				live.metadata?.annotations?.["meta.helm.sh/release-namespace"] === undefined &&
+				(!agentTarget || p2OwnsAgentAdmission(live.metadata, agentTarget)), "PREVIEW_PLATFORM_ACCESS_INVALID");
 		}
 		assert(live?.kind === object.kind && live.metadata?.name === object.metadata.name &&
 			!live.metadata.namespace && !live.metadata.deletionTimestamp &&
