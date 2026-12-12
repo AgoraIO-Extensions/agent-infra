@@ -4,7 +4,13 @@ import test from "node:test";
 import {
 	imageNames,
 	selectedImageNames,
+	source,
 } from "../deploy/release/ci-image-build.mjs";
+
+test("deployment image source covers the tracked production action workspace", async () => {
+	const { workspaces } = await source();
+	assert.ok(workspaces.includes("deploy/ack/production-action"));
+});
 
 test("image build defaults to every deployment image", () => {
 	assert.deepEqual(selectedImageNames(), imageNames);
