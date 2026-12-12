@@ -398,6 +398,14 @@ function postgresBootstrapPod(statefulSet, hba) {
 	return !pg.command && same(pg.args ?? [], args) && same(pg.volumeMounts, mounts) && same(configured, volumes);
 }
 
+function databaseBootstrapSecret({ metadata, type, data }) {
+	return namePattern.test(metadata?.name ?? "") &&
+		["Opaque", "kubernetes.io/tls", "kubernetes.io/dockerconfigjson"].includes(type) &&
+		data && typeof data === "object" && !Array.isArray(data) &&
+		Object.keys(data).length > 0 && Object.entries(data).every(([key, value]) =>
+			/^[-._a-zA-Z0-9]+$/u.test(key) && typeof value === "string" && /^[A-Za-z0-9+/]*={0,2}$/u.test(value));
+}
+
 // The first Helm revision contains PostgreSQL, bootstrap Secrets and, when
 // enabled, the chart's Skill object storage. Helm stores hooks separately.
 function databaseBootstrap(documents) {
@@ -427,8 +435,8 @@ function databaseBootstrap(documents) {
 		if (doc === service || doc === stateful || doc === hba) return true;
 		const labels = doc.metadata?.labels;
 		if (labels?.["app.kubernetes.io/name"] !== "agent-infra" || labels["app.kubernetes.io/managed-by"] !== "Helm") return false;
-		if (doc.apiVersion === "v1" && (doc.kind === "Secret" ||
-			(doc.kind === "ResourceQuota" && doc.metadata.name === "agent-infra-ack-quota"))) return true;
+		if (doc.apiVersion === "v1" && doc.kind === "Secret") return databaseBootstrapSecret(doc);
+		if (doc.apiVersion === "v1" && doc.kind === "ResourceQuota" && doc.metadata.name === "agent-infra-ack-quota") return true;
 		if (!hasStorage || labels[component] !== "skill-object-storage") return false;
 		if (doc.apiVersion === "v1" && ["Service", "PersistentVolumeClaim"].includes(doc.kind)) return doc.metadata.name === minio;
 		const template = doc.spec?.template;
@@ -541,10 +549,8 @@ export function readPlatformAgentAdmissionV1(renderedManifest, namespace, kubect
 	if (!p2External && workers.length === 0) return undefined;
 	if (workers.length !== 1) fail("RENDERED_MANIFEST_INVALID");
 	const { placement } = workerComputePlacementV1(workers[0].spec.template.spec);
-	if (!placement) {
-		if (p2External) fail("AGENT_ADMISSION_UNPROVEN");
-		return undefined;
-	}
+	if (p2External && (!placement || (placement.compute ?? "eci") !== "eci")) fail("AGENT_ADMISSION_UNPROVEN");
+	if (!placement) return undefined;
 
 	try {
 		const target = p2External ? p2AgentAdmissionTarget(kubectl, "AGENT_ADMISSION_UNPROVEN") : undefined;

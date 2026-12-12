@@ -13,7 +13,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { parseAllDocuments } from "yaml";
+import { parseAllDocuments, stringify } from "yaml";
 import { previewStepErrorCodes } from "../deploy/ack/preview-deploy.ts";
 import { applyPreviewHelm } from "../deploy/ack/preview-helm-write.ts";
 import { runPreviewNetworkPolicy } from "../deploy/ack/preview-networkpolicy.ts";
@@ -526,7 +526,7 @@ for (const slot of ["p1", "p2"]) {
 				},
 			}),
 		);
-		const render = (certificateWrites) =>
+		const render = (certificateWrites, compute = "eci") =>
 			execFileSync(
 				"helm",
 				[
@@ -546,7 +546,7 @@ for (const slot of ["p1", "p2"]) {
 					"-f",
 					valuesFile,
 					"--set",
-					`worker.certificateReconciliationWrites=${certificateWrites}`,
+					`worker.certificateReconciliationWrites=${certificateWrites},agentWorkloadScheduling.compute=${compute}`,
 				],
 				{ encoding: "utf8" },
 			);
@@ -565,12 +565,15 @@ for (const slot of ["p1", "p2"]) {
 							"--kube-version",
 							"1.36.0",
 							"--set",
-							"bootstrap.databaseOnly=true,postgres.enabled=true,postgres.dashboardTlsKeyOnVolume=true",
+							"bootstrap.databaseOnly=true,postgres.enabled=true,postgres.dashboardTlsKeyOnVolume=true,chartSecrets.enabled=true",
+							"--set-string",
+							"chartSecrets.items.fixture-bootstrap.data.key=Zml4dHVyZQ==",
 						],
 						{ encoding: "utf8" },
 					);
 		let peer = rollback;
 		assert.notEqual(candidate, rollback);
+		let currentCandidate = candidate;
 		const documents = parseAllDocuments(candidate).map((doc) => doc.toJS());
 		assert(
 			!documents.some((doc) => doc.kind.startsWith("ValidatingAdmission")),
@@ -680,7 +683,7 @@ process.exitCode = result.status ?? 1;
 			f.run({
 				verifyPreviewPlatformAccess: () => externalAgentAdmission,
 				renderPreviewChart: ({ release }) => ({
-					manifest: candidate,
+					manifest: currentCandidate,
 					manifestPath,
 					documents,
 					valuesArgs: ["-f", `values-${slot}.yaml`],
@@ -736,7 +739,49 @@ process.exitCode = result.status ?? 1;
 			await assert.rejects(apply, /PREVIEW_NETWORKPOLICY_VALIDATION_FAILED/);
 			assert(!f.phase.includes("upgrade workload"));
 			assert(!f.phase.includes("pull secret"));
+
+			for (const invalidSecret of [
+				{ type: "kubernetes.io/service-account-token" },
+				{ data: {} },
+			]) {
+				const documents = parseAllDocuments(rollback).map((doc) => doc.toJS());
+				const secret = documents.find(
+					(doc) =>
+						doc.kind === "Secret" && doc.metadata.name === "fixture-bootstrap",
+				);
+				assert(secret);
+				Object.assign(secret, invalidSecret);
+				peer = documents.map((doc) => stringify(doc)).join("---\n");
+				await assert.rejects(apply, /PREVIEW_NETWORKPOLICY_VALIDATION_FAILED/);
+				assert(!f.phase.includes("upgrade workload"));
+				assert(!f.phase.includes("pull secret"));
+			}
+
+			peer = render(false, "acs");
+			await assert.rejects(apply, /PREVIEW_NETWORKPOLICY_ADMISSION_INVALID/);
 			peer = rollback;
+			currentCandidate = render(true, "acs");
+			writeFileSync(manifestPath, currentCandidate);
+			await assert.rejects(apply, /PREVIEW_NETWORKPOLICY_ADMISSION_INVALID/);
+			assert.throws(
+				() =>
+					execFileSync(process.execPath, [realGate, "--acs-rollout"], {
+						env: {
+							...process.env,
+							ACK_NAMESPACE: namespace,
+							ACK_RENDERED_MANIFEST_FILE: manifestPath,
+							ACK_PREVIEW_EXTERNAL_AGENT_ADMISSION: slot,
+							PATH: `${bin}:${process.env.PATH}`,
+						},
+						encoding: "utf8",
+						stdio: ["ignore", "pipe", "pipe"],
+					}),
+				(error) => JSON.parse(error.stderr).code === "AGENT_ADMISSION_UNPROVEN",
+			);
+			assert(!f.phase.includes("upgrade workload"));
+			assert(!f.phase.includes("pull secret"));
+			currentCandidate = candidate;
+			writeFileSync(manifestPath, candidate);
 		}
 		writeFileSync(reads, "");
 		writeFileSync(diagnostic, "");

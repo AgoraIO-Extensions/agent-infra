@@ -75,6 +75,7 @@ kind: ConfigMap
 metadata:
   name: preview-agent-admission-ownership
 data:
+  compute: {{ .Values.agentWorkloadScheduling.compute | toJson | quote }}
   enabled: {{ .Values.agentWorkloadScheduling.enabled | toJson | quote }}
   manageAdmissionPolicy: {{ .Values.agentWorkloadScheduling.manageAdmissionPolicy | toJson | quote }}
 `);
@@ -100,7 +101,8 @@ data:
 			externalAgentAdmission = ownership.data.manageAdmissionPolicy === "false";
 			if (id === "p2") {
 				assert(ownership.data.enabled === "true" || ownership.data.enabled === "false", "PREVIEW_PLATFORM_TEMPLATE_INVALID");
-				assert(externalAgentAdmission === (ownership.data.enabled === "true"), "PREVIEW_PLATFORM_AGENT_OWNERSHIP_INVALID");
+				assert(externalAgentAdmission === (ownership.data.enabled === "true") &&
+					(!externalAgentAdmission || ownership.data.compute === '"eci"'), "PREVIEW_PLATFORM_AGENT_OWNERSHIP_INVALID");
 			}
 			if (externalAgentAdmission) {
 				const file = "templates/agent-workload-eci.yaml";

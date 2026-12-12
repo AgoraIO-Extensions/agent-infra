@@ -601,6 +601,7 @@ for (const slot of ["p1", "p2"]) {
 				{},
 				{ manageAdmissionPolicy: true },
 				{ manageAdmissionPolicy: "false" },
+				{ manageAdmissionPolicy: false, compute: "acs" },
 			]) {
 				writeFileSync(
 					f.genericValues,

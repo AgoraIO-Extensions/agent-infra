@@ -157,7 +157,7 @@ function verifyAgentPair(objects: Admission[], desired: Admission[]) {
 function renderAgentAdmission(overlays: unknown[], work: string, helm: (args: string[]) => string, kubeVersion: string) {
 	const projection = join(work, "agent-admission");
 	mkdirSync(join(projection, "templates"), { recursive: true });
-	for (const name of ["Chart.yaml", "values.yaml", "templates/_helpers.tpl", "templates/agent-workload-eci.yaml"])
+	for (const name of ["Chart.yaml", "values.yaml", "values.schema.json", "templates/_helpers.tpl", "templates/agent-workload-eci.yaml"])
 		copyFileSync(join(chart, name), join(projection, name));
 	writeFileSync(join(projection, "templates", "ownership.yaml"), `apiVersion: v1
 kind: ConfigMap
@@ -167,6 +167,7 @@ data:
   enabled: {{ .Values.agentWorkloadScheduling.enabled | toJson | quote }}
   managed: {{ .Values.agentWorkloadScheduling.manageAdmissionPolicy | toJson | quote }}
   compute: {{ .Values.agentWorkloadScheduling.compute | quote }}
+  architecture: {{ .Values.agentWorkloadScheduling.architecture | quote }}
 `);
 	const files = overlays.flatMap((overlay, index) => {
 		const values = record(overlay);
@@ -182,7 +183,8 @@ data:
 	assert(ownership.length === 1 && ownership[0]?.kind === "ConfigMap" &&
 		ownership[0].metadata.name === "preview-agent-admission-ownership" &&
 		ownership[0].data?.enabled === "true" && ownership[0].data?.managed === "false" &&
-		ownership[0].data?.compute === "eci", "SESSION_ECI_PLACEMENT_INVALID");
+		ownership[0].data?.compute === "eci" &&
+		["amd64", "arm64"].includes(ownership[0].data?.architecture), "SESSION_ECI_PLACEMENT_INVALID");
 	const rendered = helm([...args, "--show-only", "templates/agent-workload-eci.yaml",
 		"--set", "agentWorkloadScheduling.manageAdmissionPolicy=true"]);
 	const objects = previewChartDocuments(rendered, namespace) as Admission[];
@@ -328,8 +330,8 @@ function command(env: NodeJS.ProcessEnv, files: ReturnType<typeof installationFi
 			stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
 		});
 		if (result.status !== 0) {
-			const api = program === "kubectl" && args[3] === "create" && args[4] === "--raw" &&
-				resources.some(resource => args[5] === rawCreate(resource)) && args.at(-1) === createDiagnostics;
+			const api = program === "kubectl" && args[4] === "--raw" && args.at(-1) === mutationDiagnostics &&
+				recognizedAdmissionMutation(args[3], args[5]);
 			throw new Error("SESSION_ECI_COMMAND_FAILED", api ? { cause: { status: result.status, stderr: result.stderr } } : undefined);
 		}
 		return result.stdout;
@@ -514,32 +516,44 @@ function authorize(kube: Kube, resource: (typeof resources | typeof agentAdmissi
 	assert(status.allowed === true && status.denied !== true && !status.evaluationError, "SESSION_ECI_INSTALLER_DENIED");
 }
 
-// A raw POST avoids a discovery request being mistaken for rejection of the create itself.
-const rawCreate = (resource: string) => "/apis/" + apiVersion + "/" + resource + "?fieldManager=" + manager;
-// Client-go truncates bodies at lower levels. Capture this diagnostic only in the bounded
-// subprocess buffer for these two POSTs. Callers receive only a verified rejection code.
-const createDiagnostics = "--v=10";
-const createRejections = new Map([[400, "BadRequest"], [401, "Unauthorized"], [403, "Forbidden"],
+// Raw requests target a single endpoint, so discovery cannot be mistaken for a write result.
+const admissionEndpoint = (resource: string, name?: string) =>
+	"/apis/" + apiVersion + "/" + resource + (name === undefined ? "" : "/" + name) + "?fieldManager=" + manager;
+
+function recognizedAdmissionMutation(action: string | undefined, endpoint: string | undefined) {
+	return [...resources, ...agentAdmissionResources].some(resource => {
+		if (action === "create") return endpoint === admissionEndpoint(resource);
+		if (action !== "replace") return false;
+		if (agentAdmissionResources.some(agentResource => resource === agentResource))
+			return endpoint === admissionEndpoint(resource, p2AgentAdmissionName);
+		return (["p2", "p3", "p4", "p5"] as const).some(slot =>
+			endpoint === admissionEndpoint(resource, previewNamespace(slot) + "-session-eci"));
+	});
+}
+
+// Client-go truncates bodies at lower levels. Keep diagnostics in the bounded subprocess buffer.
+const mutationDiagnostics = "--v=10";
+const mutationRejections = new Map([[400, "BadRequest"], [401, "Unauthorized"], [403, "Forbidden"],
 	[409, "AlreadyExists"], [422, "Invalid"]]);
 
-function createRejection(error: unknown, resource: string) {
+function mutationRejection(error: unknown, action: "create" | "replace", endpoint: string) {
 	if (!(error instanceof Error) || !error.cause || typeof error.cause !== "object") return;
 	const { status, stderr } = error.cause as { status?: unknown; stderr?: unknown };
 	if (status !== 1 || typeof stderr !== "string") return;
 	const responses = [...stderr.matchAll(/^I\d{4} [^\n]*?round_trippers\.go:\d+\] "Response" verb="([^"\n]*)" url=("[^\n]*?") status="([^"\n]*)" headers=</gmu)];
-	const bodies = [...stderr.matchAll(/^I\d{4} [^\n]*?create\.go:\d+\] "Response Body" body=/gmu)];
-	if (responses.length !== 1 || bodies.length !== 1 || responses[0]!.index >= bodies[0]!.index) return;
+	const bodies = [...stderr.matchAll(/^I\d{4} [^\n]*?(create|replace)\.go:\d+\] "Response Body" body=/gmu)];
+	if (responses.length !== 1 || bodies.length !== 1 || bodies[0]![1] !== action || responses[0]!.index >= bodies[0]!.index) return;
 	const entry = bodies[0]!;
 	// The default JSON encoder ends its response with LF, so klog emits a tab-indented block.
 	const body = /^(?:("[^\n]+")|<\n((?:\t[^\n]*\n)+) >)(?=\n|$)/u.exec(stderr.slice(entry.index + entry[0].length));
 	if (!body) return;
 	const [, verb, requestUrl, statusText] = responses[0]!;
 	const code = Number(/^(\d{3}) /u.exec(statusText ?? "")?.[1]);
-	const reason = createRejections.get(code);
-	if (verb !== "POST" || !reason) return;
+	const reason = action === "replace" && code === 409 ? "Conflict" : mutationRejections.get(code);
+	if (verb !== (action === "create" ? "POST" : "PUT") || !reason) return;
 	try {
 		const request = new URL(JSON.parse(requestUrl!));
-		if (request.pathname + "?fieldManager=" + request.searchParams.get("fieldManager") !== rawCreate(resource)) return;
+		if (request.pathname + "?fieldManager=" + request.searchParams.get("fieldManager") !== endpoint) return;
 		const statusBody = body[1] === undefined ? body[2]!.replace(/^\t/gmu, "") : JSON.parse(body[1]);
 		const result = JSON.parse(statusBody);
 		if (result?.apiVersion === "v1" && result.kind === "Status" && result.status === "Failure" &&
@@ -584,18 +598,18 @@ function install(
 	const journal = (index: number, suffix: string) => join(directory, family[index] + "." + suffix);
 	const started = (index: number) => journal(index, "started");
 	const receipt = (index: number) => journal(index, "uid");
-	const createAttempt = (index: number) => {
+	const writeAttempt = (index: number, action: "create" | "replace") => {
 		for (let attempt = 1; ; attempt++) {
-			const begin = journal(index, "create-" + attempt);
+			const begin = journal(index, action + "-" + attempt);
 			const rejected = begin + ".rejected";
 			if (!existsSync(begin)) {
 				assert(!existsSync(rejected), "SESSION_ECI_OBJECT_CHANGED");
 				return { begin, rejected };
 			}
 			progress(begin, planId);
-			assert(existsSync(rejected), "SESSION_ECI_CREATE_UNKNOWN");
+			assert(existsSync(rejected), "SESSION_ECI_" + action.toUpperCase() + "_UNKNOWN");
 			const proof = JSON.parse(readFileSync(privatePath(rejected, false, true), "utf8"));
-			assert(createRejections.has(proof?.rejected), "SESSION_ECI_OBJECT_CHANGED");
+			assert(mutationRejections.has(proof?.rejected), "SESSION_ECI_OBJECT_CHANGED");
 			progress(rejected, planId, { rejected: proof.rejected });
 		}
 	};
@@ -605,8 +619,11 @@ function install(
 			const before = plan.resources[index];
 			const current = live && revision(live.metadata);
 			const checkpoint = receipt(index);
-			const began = existsSync(started(index));
-			if (began) progress(started(index), planId);
+			const legacyStarted = existsSync(started(index));
+			if (legacyStarted) progress(started(index), planId);
+			const firstReplace = journal(index, "replace-1");
+			const began = legacyStarted || existsSync(firstReplace);
+			if (began && !legacyStarted) progress(firstReplace, planId);
 			const isCurrent = live?.metadata.annotations?.[namespaceUidKey] === input.namespaceUid;
 			const matchesPlan = isCurrent && live?.metadata.annotations?.[ownerPlanKey] === planId;
 			if (existsSync(checkpoint)) {
@@ -616,15 +633,19 @@ function install(
 				progress(checkpoint, planId, { uid: current.uid });
 				return { current };
 			}
-			const pendingCreate = before === null ? createAttempt(index) : undefined;
 			if (began && matchesPlan && current && before?.uid === current.uid) {
 				// The API can commit a write even when kubectl loses the reply.
 				progress(checkpoint, planId, { uid: current.uid });
 				return { current };
 			}
+			const create = before === null ? writeAttempt(index, "create") : undefined;
 			assert(isDeepStrictEqual(current ?? null, before), "SESSION_ECI_OBJECT_CHANGED");
 			const verb: Mutation = current ? (isCurrent ? undefined : "update") : "create";
-			return { current, verb, pendingCreate };
+			if (legacyStarted) throw new Error("SESSION_ECI_REPLACE_UNKNOWN");
+			const action = verb === "create" ? "create" : verb === "update" ? "replace" : undefined;
+			const attempt = create ?? (action === "replace" ? writeAttempt(index, action) : undefined);
+			if (action && attempt) return { current, verb, write: { action, ...attempt } };
+			return { current };
 		});
 	};
 	const initial = snapshot();
@@ -634,18 +655,16 @@ function install(
 	for (const [index, object] of objects.entries()) {
 		verifyPrivate();
 		const state = snapshot()[index]!;
-		if (state.verb) {
+		if (state.verb && state.write) {
 			authorize(kube, family[index]!, state.verb, state.verb === "update" ? object.metadata.name : undefined);
 			target.verify();
-			const create = state.pendingCreate;
-			assert(state.verb !== "create" || create, "SESSION_ECI_OBJECT_CHANGED");
-			const began = progress(create?.begin ?? started(index), planId);
-			assert(!create || began, "SESSION_ECI_CREATE_UNKNOWN");
+			const { action, begin, rejected } = state.write;
+			const codePrefix = "SESSION_ECI_" + action.toUpperCase();
+			assert(progress(begin, planId), codePrefix + "_UNKNOWN");
+			const endpoint = admissionEndpoint(family[index]!, action === "replace" ? object.metadata.name : undefined);
 			const payload = state.current ? { ...object, metadata: { ...object.metadata, ...state.current } } : object;
 			try {
-				const args = create
-					? ["create", "--raw", rawCreate(family[index]!), "-f", "-", createDiagnostics]
-					: ["replace", "--field-manager=" + manager, "-f", "-", "-o", "json"];
+				const args = [action, "--raw", endpoint, "-f", "-", mutationDiagnostics];
 				const response = JSON.parse(kube(args, JSON.stringify(payload)));
 				const identity = revision(response?.metadata);
 				assert(response.kind === object.kind && response.apiVersion === apiVersion && response.metadata.name === object.metadata.name &&
@@ -653,15 +672,13 @@ function install(
 					(!state.current || state.current.uid === identity.uid), "SESSION_ECI_OBJECT_CHANGED");
 				progress(receipt(index), planId, { uid: identity.uid });
 			} catch (error) {
-				if (create && !existsSync(receipt(index))) {
-					const rejected = createRejection(error, family[index]!);
-					if (rejected) {
-						progress(create.rejected, planId, { rejected });
-						throw new Error("SESSION_ECI_CREATE_REJECTED");
-					}
-					throw new Error("SESSION_ECI_CREATE_UNKNOWN");
+				if (existsSync(receipt(index))) throw error;
+				const proof = mutationRejection(error, action, endpoint);
+				if (proof) {
+					progress(rejected, planId, { rejected: proof });
+					throw new Error(codePrefix + "_REJECTED");
 				}
-				throw error;
+				throw new Error(codePrefix + "_UNKNOWN");
 			}
 		} else {
 			assert(state.current, "SESSION_ECI_OBJECT_CHANGED");

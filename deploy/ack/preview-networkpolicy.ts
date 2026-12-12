@@ -24,11 +24,11 @@ function workloadAdmission(documents: Record<string, any>[], namespace: string, 
 		(doc.metadata.name === name || doc.spec?.policyName === name));
 	if (!entries.length && !policies.length && !bindings.length) return false;
 	assert(worker.length === 1 && entries.length === 1 && typeof entries[0].value === "string" && !entries[0].valueFrom, invalid);
-	const architecture = JSON.parse(entries[0].value)?.architecture;
+	const { architecture, compute = "eci" } = JSON.parse(entries[0].value);
 	assert(["amd64", "arm64"].includes(architecture), invalid);
 	if (externalAgentAdmission) {
 		// The enforcement command verifies the named live pair against this Worker placement.
-		assert(policies.length === 0 && bindings.length === 0, invalid);
+		assert((namespace !== previewNamespace("p2") || compute === "eci") && policies.length === 0 && bindings.length === 0, invalid);
 		return true;
 	}
 	assert(policies.length === 1 && bindings.length === 1, invalid);
