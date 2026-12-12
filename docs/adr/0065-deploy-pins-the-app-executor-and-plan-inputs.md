@@ -7,6 +7,7 @@
 生产测量 job 仍由部署仓库的预检入口构造期间，「受保护装配比对」在 Apply 登记补测意图之前执行，预检命令批迁移后
 再移到 Plan；部署仓库私有入口内部的渲染与 Registry 检查在各自命令迁移前照常运行。现行划分只在
 [工作流 Spec §10.3.4](../architecture/SPEC-ai-native-development-workflow.md#1034-plan-与-apply-的分工) 维护。
+2026-12-11 [ADR-0069](0069-deploy-runs-the-dispatch-executor-with-app-render-modules.md) 修订决定 1：编排、预检账本、门禁与回执取派单提交，只有 chart、预检 Pod 渲染与 `template-validation.mjs` 从 App 源提交加载；决定 2、3 不变。
 
 2026-12-05 至 12-08，生产 `deploy` 失败 16 次、成功 5 次，生产停在 v0.1.22。按执行器的错误行归类，多数失败来自
 部署规则本身，而不是要部署的内容有问题：

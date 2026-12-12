@@ -18,6 +18,7 @@ import { rootCertificates } from "node:tls";
 import { fileURLToPath } from "node:url";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { parse, parseAllDocuments } from "yaml";
+import { appSourceExports } from "../deploy/ack/app-executor.ts";
 import { previewPiCheckpointSampleSha256 } from "../deploy/ack/pi-checkpoint-pod-loss.ts";
 import {
 	piCheckpointSqlKey,
@@ -56,6 +57,13 @@ const writer = fileURLToPath(
 );
 const fixtureNamespaceUid = "12345678-1234-1234-1234-123456789abc";
 const fixtureClusterUid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+// #5506: App source scripts that export every function the dispatch commit calls (one line each).
+const appScriptBodies = Object.fromEntries(
+	Object.entries(appSourceExports).map(([script, names]) => [
+		script,
+		names.map((name) => `export function ${name}() {}`).join(" "),
+	]),
+);
 function inputs(t, slots = ["p1"]) {
 	const dir = mkdtempSync(join(tmpdir(), "preview-package-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -444,7 +452,7 @@ test("publisher and consumer bind recovery to its exact dispatch, target and pub
 	}
 });
 
-test("#5442 an App source executor reads recovery inputs bound to its dispatch commit", (t) => {
+test("#5506 recovery inputs bind to the running dispatch commit, not an inherited dispatch SHA", (t) => {
 	const { dir, commit, env, event } = publisher(t, "p2", "deploy");
 	const privateSha = commit();
 	const dispatch = "a".repeat(40);
@@ -472,9 +480,11 @@ test("#5442 an App source executor reads recovery inputs bound to its dispatch c
 			executor,
 			"p2",
 		);
+	assert.doesNotThrow(() => unpack({ ...env, GITHUB_SHA: dispatch }));
 	const appSource = { ...env, GITHUB_SHA: "f".repeat(40) };
-	assert.doesNotThrow(() =>
-		unpack({ ...appSource, AGENT_INFRA_DISPATCH_SHA: dispatch }),
+	assert.throws(
+		() => unpack({ ...appSource, AGENT_INFRA_DISPATCH_SHA: dispatch }),
+		/PREVIEW_DEPLOY_INPUT_INVALID/u,
 	);
 	assert.throws(() => unpack(appSource), /PREVIEW_DEPLOY_INPUT_INVALID/u);
 });
@@ -2149,7 +2159,7 @@ for (const oldPhase of ["deployed", "prepared"]) {
 			`import { registerHooks } from 'node:module';
 		const state=${JSON.stringify(state)};
 		const fake={
-			'./source-checkout.ts':\`import fs from 'node:fs';import {join} from 'node:path';export function checkoutSource(sha,dir){const root=join(dir,'deploy/ack');fs.mkdirSync(root,{recursive:true});fs.writeFileSync(join(root,'preview-material.ts'),'export const verifyPreviewSlotMaterial=()=>{}, verifyPreviewMaterialProjection=()=>({messagingEnabled:false});');fs.writeFileSync(join(root,'preview-registry-pull.ts'),'export const verifyPreviewPullImages=()=>{};');fs.writeFileSync(join(root,'preview-helm-write.ts'),\\\`import fs from 'node:fs';export async function applyPreviewHelm({env,namespaceUid}){const path=\${JSON.stringify(state)};const s=JSON.parse(fs.readFileSync(path));const release=JSON.parse(fs.readFileSync(env.AGENT_INFRA_RELEASE_FILE));s.business.push(namespaceUid);s.deployed={branch:release.source.branch,sourceSha:release.source.sha,recordRun:env.GITHUB_RUN_ID,recordAttempt:env.GITHUB_RUN_ATTEMPT};fs.writeFileSync(path,JSON.stringify(s));return {revision:1};}\\\`);}\`,
+			'./source-checkout.ts':\`import fs from 'node:fs';import {join} from 'node:path';export function checkoutSource(sha,dir){const root=join(dir,'deploy/ack');fs.mkdirSync(join(root,'chart'),{recursive:true});fs.writeFileSync(join(root,'chart/Chart.yaml'),'');for(const [m,body] of Object.entries(${JSON.stringify(appScriptBodies)}))fs.writeFileSync(join(dir,m),body);fs.writeFileSync(join(root,'preview-material.ts'),'export const verifyPreviewSlotMaterial=()=>{}, verifyPreviewMaterialProjection=()=>({messagingEnabled:false});');fs.writeFileSync(join(root,'preview-registry-pull.ts'),'export const verifyPreviewPullImages=()=>{};');fs.writeFileSync(join(root,'preview-helm-write.ts'),\\\`import fs from 'node:fs';export async function applyPreviewHelm({env,namespaceUid}){const path=\${JSON.stringify(state)};const s=JSON.parse(fs.readFileSync(path));const release=JSON.parse(fs.readFileSync(env.AGENT_INFRA_RELEASE_FILE));s.business.push(namespaceUid);s.deployed={branch:release.source.branch,sourceSha:release.source.sha,recordRun:env.GITHUB_RUN_ID,recordAttempt:env.GITHUB_RUN_ATTEMPT};fs.writeFileSync(path,JSON.stringify(s));return {revision:1};}\\\`);}\`,
 			'./preview-deploy-materials.ts':'export const projectPreviewDeployMaterials=()=>()=>{};',
 			'./preview-platform-access.ts':'export const verifyPreviewPlatformAccess=()=>{};',
 			'./preview-certificate.ts':'export const runPreviewCertificate=()=>{};',

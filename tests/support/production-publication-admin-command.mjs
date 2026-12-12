@@ -84,6 +84,8 @@ switch (tool) {
 					migration,
 				);
 			}
+			// The harness stub then adds the App source modules (#5506).
+			def();
 		} else def();
 		break;
 	}

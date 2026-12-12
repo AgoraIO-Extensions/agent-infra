@@ -9,6 +9,7 @@ import { activeArchive, type PreviewInstallationSlot } from "./preview-installat
 import { pack, preflightCapacityInputSha256, restore, type ResultSnapshot } from "./preflight-results.ts";
 import { previewImagePullContext, readPreviewInput } from "./preview-render-values.ts";
 import { previewTemplateBindings } from "./preview-template-inputs.ts";
+import { loadAppSourceModule } from "./app-executor.ts";
 import type { renderPreviewChart } from "./preview-chart.ts";
 import { formatPreviewPreflightFailure, readPreviewPreflightFailure } from "./template-preflight-failure-codes.mjs";
 
@@ -137,6 +138,9 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 	check();
 	const workspace = env.GITHUB_WORKSPACE;
 	assert(workspace, failure);
+	// Spec §10.2: the selected source validates its own measurements; the runner stays the dispatch commit's.
+	const app = env.AGENT_INFRA_SOURCE_WORKTREE;
+	assert(app, failure);
 	const [
 		{ renderedCodexAcsPlacementV1 },
 		{ prepareTemplatePreflight },
@@ -146,7 +150,9 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 	] = await Promise.all([
 		import("./networkpolicy-enforcement.mjs"),
 		import("./prepare-template-preflight.ts"),
-		import("./template-validation.mjs"),
+		loadAppSourceModule(app, "deploy/ack/template-validation.mjs",
+			["assertTemplateCapacityReceipt", "readTemplateValidationAdoptionInputs", "validateTemplateValidationExpectations"],
+			"PREVIEW_APP_SOURCE_UNSUPPORTED"),
 		import("./workload-capacity.ts"),
 		import(pathToFileURL(join(workspace, "packages/model-catalog/dist/index.mjs")).href),
 	]);
@@ -245,7 +251,7 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 			return save(join(stage, id + ".job.json"), encodedJson({
 				schemaVersion: 1, scope: "isolated-template-real-model", kubeconfig: slot.kubeconfig, namespace, sourceCommit: sourceSha,
 				templateId: id, driver, protocol, operatorApprovalRef: "agent-infra-" + selected + "-template-preflight-" + Date.now(),
-				worktree: workspace, outputDirectory: join(stage, id + "-measure"),
+				worktree: app, outputDirectory: join(stage, id + "-measure"),
 				imageReference: image.repository + "@" + image.digest, imageDigest: image.digest, ...(transport && { transport }),
 				...(sessionRuntimePlacement && { sessionRuntimePlacement }),
 				modelId: settings.modelId, modelOptionId: settings.modelOptionId, reasoningLevel: settings.reasoningLevel,
@@ -263,7 +269,7 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 		const list = save(join(stage, "jobs.json"), encodedJson({ schemaVersion: 1, jobs }));
 		const manifest = save(join(stage, "templates.json"), encodedJson({ schemaVersion: 1, commitSha: sourceSha, platform: "linux/amd64", images: jobImages }));
 		const target = save(join(stage, "target.json"), encodedJson({ namespace, clusterUid: context.clusterUid, installationId: context.installationId }));
-		const prepared = await prepareTemplatePreflight(list, manifest, evidence, workspace, sourceSha, slot.kubeconfig, namespace, target, undefined, chart.manifest);
+		const prepared = await prepareTemplatePreflight(list, manifest, evidence, app, sourceSha, slot.kubeconfig, namespace, target, undefined, chart.manifest);
 		const measurements = measurePreparedPreviewJobs({
 			prepared, stage, workspace, env, log, attempts: setting.attempts ?? 1, check, assertMaterialsCurrent, sessionCompute: compute?.session,
 		});

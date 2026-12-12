@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
+import { appSourceModules } from "../deploy/ack/app-executor.ts";
 import { fencePreviewNamespace } from "../deploy/ack/preview-namespace-fence.ts";
 import { admitPreviewRecovery } from "../deploy/ack/preview-recovery.ts";
 import { previewRecoveryBinding } from "../deploy/ack/preview-recovery-input.ts";
@@ -636,6 +637,8 @@ test("the real preview CLI rechecks recovery before the original first write and
 			"error codes: PREVIEW_FIXTURE_BUILD_FAILED\nPREVIEW_DEPLOYMENT_FAILED",
 			1,
 		],
+		["pull-failed", "PREVIEW_FIXTURE_PULL_FAILED", 1],
+		["app-scripts-unsupported", "PREVIEW_APP_SOURCE_UNSUPPORTED", 1],
 		["late-pvc", "PREVIEW_RECOVERY_OCCUPIED", 2],
 		...[
 			"pull-deleted",
@@ -745,6 +748,22 @@ test("the real preview CLI rechecks recovery before the original first write and
 			mode,
 		);
 		assert.equal(receipts.at(-1).passed, !error, mode);
+		// #5506: once the App source is selected, a result names it and lists only the modules loaded so far.
+		const loaded = {
+			"pull-failed": 1,
+			"dependency-failed": 1,
+			"app-scripts-unsupported": 2,
+			normal: 3,
+			"lost-committed": 3,
+		}[mode];
+		if (loaded) {
+			assert.equal(receipts.at(-1).sourceSha, inputs.source_sha, mode);
+			assert.deepEqual(
+				receipts.at(-1).appModules,
+				appSourceModules.slice(0, loaded),
+				mode,
+			);
+		}
 		if (mode === "dependency-failed") {
 			assert.deepEqual(
 				receipts.at(-1).errorCodes,
