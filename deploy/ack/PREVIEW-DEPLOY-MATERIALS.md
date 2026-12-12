@@ -106,7 +106,13 @@ File Exchange 配置声明的 checkpoint 凭据和私钥路径由同一具名材
 
 `terminal-evidence` 区分绑定的 Runtime 终态（`TEMPLATE_PREFLIGHT_RUNTIME_*`）、模型事实
 （`TEMPLATE_PREFLIGHT_MODEL_FACT_*`）、回复不匹配（`TEMPLATE_PREFLIGHT_REPLY_MISMATCH`）、
-事件读取、重放或绑定校验失败，以及证据读写失败。Runtime 终态和模型事实只描述本次操作已有的可信证据。
+事件读取、重放或绑定校验失败，以及证据读写失败。
+普通预览可从原生 Claude Pod 的原轮次中读取已有传输诊断，细分已观察到的模型事实 unknown。
+只有会话、轮次、模型配置和单个主模型请求的事实一致，且仍在原读证据时限内，才报告
+`TEMPLATE_PREFLIGHT_MODEL_FACT_UNKNOWN_UPSTREAM_HTTP_5XX`（观察到上游 HTTP 5xx）、
+`TEMPLATE_PREFLIGHT_MODEL_FACT_UNKNOWN_TRANSPORT`（传输异常）或
+`TEMPLATE_PREFLIGHT_MODEL_FACT_UNKNOWN_RESPONSE_VALIDATION`（响应类型或流校验失败）。
+诊断缺失、读取失败或归属不明时保留 `TEMPLATE_PREFLIGHT_MODEL_FACT_UNKNOWN`。
 `TEMPLATE_REAL_MODEL_TERMINAL_UNCONFIRMED` 表示观察到 Runtime 错误事件，终态仍待确认。
 这些分类无法单独确认模型供应方受理情况。提交、终态和清理以原测量证据为准，
 证据缺失时保持未知。重试遵循原提交意图与端口转发恢复条件及既有授权。诊断升级不授予再次提交旧未知请求的权限。
