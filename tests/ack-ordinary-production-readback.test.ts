@@ -6,6 +6,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { parseAllDocuments } from "yaml";
 import { readOrdinaryProductionTls } from "../deploy/ack/ordinary-production-readback.ts";
 
 test("ordinary production readback sends only its fixed request over the pinned TLS service identity", async (t) => {
@@ -71,7 +72,8 @@ test("ordinary production readback sends only its fixed request over the pinned 
 				port,
 				lookup(host, options, callback) {
 					hostname = host;
-					if (options.all) callback(null, [{ address: "127.0.0.1", family: 4 }], 4);
+					if (options.all)
+						callback(null, [{ address: "127.0.0.1", family: 4 }], 4);
 					else callback(null, "127.0.0.1", 4);
 				},
 			},
@@ -82,11 +84,11 @@ test("ordinary production readback sends only its fixed request over the pinned 
 	assert.equal(hostname, domain);
 	assert.partialDeepStrictEqual(received[0], {
 		method: "POST",
-		path: "/internal/ops/ordinary-deployment-readback",
+		path: "/internal/ops/session-compute-recovery",
 		headers: {
 			host: `${domain}:4443`,
 			authorization: "Bearer synthetic-token",
-			"content-type": "application/json",
+			"content-type": "application/vnd.agent-infra.ordinary-readback.v1+json",
 		},
 		body: "{}",
 	});
@@ -94,9 +96,90 @@ test("ordinary production readback sends only its fixed request over the pinned 
 		uid: `aabbccdd-dddd-4ddd-8ddd-${String(index).padStart(12, "0")}`,
 		capacitySha256: "a".repeat(64),
 	}));
-	response = JSON.stringify({ schemaVersion: 1, requestSha256: "b".repeat(64), workers: allWorkers });
+	response = JSON.stringify({
+		schemaVersion: 1,
+		requestSha256: "b".repeat(64),
+		workers: allWorkers,
+	});
 	assert(Buffer.byteLength(response) > 4_096);
 	assert.deepEqual(JSON.parse(await read(cert)).workers, allWorkers);
 	response = "€".repeat(16_384);
 	await assert.rejects(read(cert), /DEPLOY_ORDINARY_READBACK_UNAVAILABLE/u);
+});
+
+test("ordinary readback adoption preserves Helm resource names, permissions and proxy configuration", () => {
+	const deploymentRelease = { source: { sha: "a".repeat(40) } };
+	const automaticTemplatePublication = {
+		enabled: true,
+		origin: "https://agent-infra-template-publication.agent-infra.svc",
+		secretRef: { name: "publication-authority", key: "bindings" },
+		clusterTLS: {
+			deployerPort: true,
+			caConfigMapName: "publication-ca",
+			serverSecretName: "publication-server",
+		},
+	};
+	const render = (enabled: boolean) =>
+		parseAllDocuments(
+			execFileSync(
+				"helm",
+				[
+					"template",
+					"agent-infra",
+					"deploy/ack/chart",
+					"-n",
+					"agent-infra",
+					"--kube-version",
+					"1.36.1",
+					"-f",
+					"-",
+				],
+				{
+					input: JSON.stringify({
+						deploymentRelease,
+						automaticTemplatePublication,
+						configuration: {
+							enabled: true,
+							api: { "configuration.mjs": "ZXhwb3J0IHt9Ow==" },
+							worker: { "configuration.mjs": "ZXhwb3J0IHt9Ow==" },
+						},
+						...(enabled && {
+							ordinaryProductionReadback: {
+								enabled: true,
+								namespaceUid: "aabbccdd-dddd-4ddd-8ddd-000000000001",
+								directoryTokenSecretName: "ordinary-directory-fixture",
+							},
+						}),
+					}),
+					encoding: "utf8",
+				},
+			),
+		).map((doc) => doc.toJSON());
+	const previous = render(false);
+	const candidate = render(true);
+	assert.deepEqual(
+		candidate.map((o) => [o.kind, o.metadata.name]),
+		previous.map((o) => [o.kind, o.metadata.name]),
+	);
+	const unaffected = (objects: typeof candidate) =>
+		objects.filter((o) =>
+			["ConfigMap", "Role", "RoleBinding", "Service", "NetworkPolicy"].includes(
+				o.kind,
+			),
+		);
+	assert.deepEqual(unaffected(candidate), unaffected(previous));
+	const owner = candidate.find(
+		(o) => o.kind === "Deployment" && o.metadata.name === "agent-infra-worker",
+	);
+	assert.ok(
+		owner.metadata.annotations[
+			"agent-infra.agora.io/ordinary-readback-installation"
+		],
+	);
+	assert.equal(
+		owner.spec.template.metadata.annotations?.[
+			"agent-infra.agora.io/ordinary-readback-installation"
+		],
+		undefined,
+	);
 });

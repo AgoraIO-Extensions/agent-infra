@@ -206,7 +206,13 @@ spec:
             - name: PLATFORM_SESSION_RECOVERY_WRITER_POD_UID
               valueFrom: {fieldRef: {fieldPath: metadata.uid}}
             {{- if dig "enabled" false (.Values.ordinaryProductionReadback | default dict) }}
-            - {name: AGENT_INFRA_ORDINARY_READBACK, value: "true"}
+            {{- $namespace := include "ack.workloadNamespace" . }}
+            {{- $publication := .Values.automaticTemplatePublication }}
+            {{- if or (ne $namespace "agent-infra") (ne .Release.Name "agent-infra") (not $publication.enabled) (not (dig "deployerPort" false ($publication.clusterTLS | default dict))) }}
+            {{- fail "ordinaryProductionReadback requires the production release and publication deployer TLS port" }}
+            {{- end }}
+            - name: AGENT_INFRA_ORDINARY_READBACK_INSTALLATION
+              value: {{ dict "namespace" $namespace "namespaceUid" (required "ordinaryProductionReadback.namespaceUid is required" .Values.ordinaryProductionReadback.namespaceUid) "release" .Release.Name "workerReplicas" 1 "sourceSha" (required "ordinaryProductionReadback requires the App source" (dig "source" "sha" "" .Values.deploymentRelease)) | toJson | quote }}
             {{- end }}
             - {name: PLATFORM_API_PROXY_TOKEN_FILE, value: /var/run/agent-infra/proxy-token/token}
             {{- if .Values.platformApi.originalTurnArchiveRecoveryWrite }}
@@ -258,7 +264,6 @@ spec:
             {{- end }}
           volumeMounts:
             {{- if dig "enabled" false (.Values.ordinaryProductionReadback | default dict) }}
-            - {name: ordinary-production-readback, mountPath: /var/run/agent-infra/ordinary-readback, readOnly: true}
             - {name: ordinary-readback-directory-token, mountPath: /run/ordinary-readback, readOnly: true}
             {{- end }}
             {{- if $maintenance.enabled }}
@@ -328,7 +333,6 @@ spec:
         {{- end }}
       volumes:
         {{- if dig "enabled" false (.Values.ordinaryProductionReadback | default dict) }}
-        - {name: ordinary-production-readback, configMap: {name: agent-infra-ordinary-production-readback}}
         - name: ordinary-readback-directory-token
           secret:
             secretName: {{ required "ordinaryProductionReadback.directoryTokenSecretName is required" .Values.ordinaryProductionReadback.directoryTokenSecretName | quote }}

@@ -1,5 +1,5 @@
 {
-  "id": "4cb72818-f468-46ca-a219-d900e1262986",
+  "id": "b0cd95c0-d891-4869-84b6-951b980cf6b3",
   "prevId": "577108a8-beed-4083-81c0-2d9bc5f12bfd",
   "version": "7",
   "dialect": "postgresql",
@@ -9067,6 +9067,18 @@
         "ordinary_namespace_uid": {
           "name": "ordinary_namespace_uid",
           "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "ordinary_revision": {
+          "name": "ordinary_revision",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "ordinary_previous_at": {
+          "name": "ordinary_previous_at",
+          "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
         },

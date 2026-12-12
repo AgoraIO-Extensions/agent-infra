@@ -102,7 +102,11 @@ describe("directory service", () => {
 		).toBe(404);
 		expect((await service.app.request(path)).status).toBe(401);
 		expect(
-			(await service.app.request(path, { headers: { Authorization: `Bearer ${readToken}` } })).status,
+			(
+				await service.app.request(path, {
+					headers: { Authorization: `Bearer ${readToken}` },
+				})
+			).status,
 		).toBe(401);
 		expect(
 			(await service.app.request(`${path}?query=other`, { headers })).status,
@@ -114,11 +118,17 @@ describe("directory service", () => {
 			fetch: async (target, init) => service.app.request(String(target), init),
 		});
 		await expect(
-			client.readDeploymentMigrationTime(deploymentToken, AbortSignal.timeout(5_000)),
+			client.readDeploymentMigrationTime(
+				deploymentToken,
+				AbortSignal.timeout(5_000),
+			),
 		).resolves.toBe(1720206000000);
 		read.mockResolvedValueOnce(0);
 		await expect(
-			client.readDeploymentMigrationTime(deploymentToken, AbortSignal.timeout(5_000)),
+			client.readDeploymentMigrationTime(
+				deploymentToken,
+				AbortSignal.timeout(5_000),
+			),
 		).resolves.toBe(0);
 		read.mockRejectedValueOnce(new Error("private DB diagnostics"));
 		const response = await service.app.request(path, { headers });

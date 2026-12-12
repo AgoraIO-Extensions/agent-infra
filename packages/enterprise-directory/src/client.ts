@@ -72,7 +72,11 @@ export function createDirectoryClient(config: DirectoryClientConfig) {
 			deploymentToken: string,
 			parent: AbortSignal,
 		): Promise<number | null> {
-			if (Buffer.byteLength(deploymentToken) < 32 || deploymentToken === config.token) return null;
+			if (
+				Buffer.byteLength(deploymentToken) < 32 ||
+				deploymentToken === config.token
+			)
+				return null;
 			try {
 				const response = await fetcher(
 					new URL(directoryDeploymentMigrationPath, endpoint),

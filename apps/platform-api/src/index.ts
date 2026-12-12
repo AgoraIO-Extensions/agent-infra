@@ -28,7 +28,10 @@ import {
 	platformApiStartupFailureMessageV1,
 	withDeploymentDiagnosticV1,
 } from "./deployment-diagnostic.js";
-import { ordinaryProductionReadbackPath } from "./ordinary-production-readback.js";
+import {
+	ordinaryProductionReadbackContentType,
+	ordinaryProductionReadbackPath,
+} from "./ordinary-production-readback.js";
 import { startPlatformResourceSampling } from "./resource-sampler.js";
 import { SseResourceTracker } from "./sse-resource-tracker.js";
 
@@ -214,27 +217,34 @@ export function startPlatformApi(options: StartOptions) {
 		request,
 		bindings,
 	) => {
-		const path = new URL(request.url).pathname;
-		if (
-			path === sessionComputeRecoveryPathV1 ||
-			path === ordinaryProductionReadbackPath
-		) {
+		const url = new URL(request.url);
+		const path = url.pathname;
+		if (path === sessionComputeRecoveryPathV1) {
 			const peer = bindings.incoming.socket.remoteAddress;
-			const proxy =
-				path === ordinaryProductionReadbackPath
-					? "x-platform-ordinary-readback-proxy"
-					: "x-platform-recovery-proxy";
 			if (
 				standardTemplateReleaseApp &&
 				(peer === "127.0.0.1" || peer === "::ffff:127.0.0.1") &&
-				request.headers.get(proxy) === "1"
-			)
+				request.headers.get("x-platform-recovery-proxy") === "1"
+			) {
+				if (
+					request.headers.get("content-type") ===
+					ordinaryProductionReadbackContentType
+				) {
+					url.pathname = ordinaryProductionReadbackPath;
+					return standardTemplateReleaseApp.fetch(new Request(url, request));
+				}
 				return standardTemplateReleaseApp.fetch(request);
+			}
 			return new Response(null, {
 				status: 404,
 				headers: { "Cache-Control": "no-store" },
 			});
 		}
+		if (path === ordinaryProductionReadbackPath)
+			return new Response(null, {
+				status: 404,
+				headers: { "Cache-Control": "no-store" },
+			});
 		if (path === releaseNamespace || path.startsWith(releasePrefix)) {
 			if (standardTemplateReleaseApp)
 				return standardTemplateReleaseApp.fetch(request);

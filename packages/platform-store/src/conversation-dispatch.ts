@@ -266,6 +266,7 @@ export class PostgresConversationDispatchStoreV1
 			scopedConfigurationSha256?: string;
 			ordinaryCapacitySha256?: string;
 			ordinaryNamespaceUid?: string;
+			readOrdinaryRevision?: () => Promise<number | null>;
 		},
 		readState: () => SessionRecoveryWriterStateV1,
 	) {

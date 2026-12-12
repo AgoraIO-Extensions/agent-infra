@@ -12,6 +12,7 @@ export type SessionRecoveryWriterStateV1 = {
 	conversationClaims?: string[] | null;
 	conversationAdmissions?: SessionRecoveryConversationAdmissionsV1 | null;
 	reserveState?: SessionRecoveryReserveWriterStateV1 | null;
+	ordinaryRevision?: number | null;
 };
 type Writer = {
 	podUid: string;
@@ -23,6 +24,7 @@ type Writer = {
 			scopedConfigurationSha256?: never;
 			ordinaryCapacitySha256?: never;
 			ordinaryNamespaceUid?: never;
+			readOrdinaryRevision?: never;
 	  }
 	| {
 			component: "platform-worker";
@@ -30,6 +32,7 @@ type Writer = {
 			scopedConfigurationSha256?: string;
 			ordinaryCapacitySha256?: string;
 			ordinaryNamespaceUid?: string;
+			readOrdinaryRevision?: () => Promise<number | null>;
 	  }
 );
 
@@ -131,11 +134,11 @@ export function createSessionRecoveryWriterObserverV1(
 					with stamp as (select clock_timestamp() as at)
 					insert into platform.session_recovery_writer_observations as prior
 						(store_id, process_id, publication_id, pod_uid, component, lease_owner,
-						 configuration_sha256, scoped_configuration_sha256, ordinary_capacity_sha256, ordinary_namespace_uid, accepting, continuing,
+						 configuration_sha256, scoped_configuration_sha256, ordinary_capacity_sha256, ordinary_namespace_uid, ordinary_revision, accepting, continuing,
 						 conversation_claims, conversation_admissions, reserve_state, sequence, last_at, expires_at)
 					select ${storeId}, ${writerProcessId}, ${attempt}, ${writer.podUid}, ${writer.component},
 						${writer.leaseOwner ?? null}, ${writer.configurationSha256}, ${writer.scopedConfigurationSha256 ?? null},
-						${writer.ordinaryCapacitySha256 ?? null}, ${writer.ordinaryNamespaceUid ?? null},
+						${writer.ordinaryCapacitySha256 ?? null}, ${writer.ordinaryNamespaceUid ?? null}, ${state.ordinaryRevision ?? null},
 						${state.accepting}, ${state.continuing}, ${state.conversationClaims ?? null}::text[],
 						${state.conversationAdmissions ? tx.json(state.conversationAdmissions) : null}::jsonb,
 						${state.reserveState ? tx.json(state.reserveState) : null}::jsonb, ${sequence.toString()}::bigint, stamp.at,
@@ -145,9 +148,11 @@ export function createSessionRecoveryWriterObserverV1(
 					on conflict (store_id) do update set
 						publication_id = excluded.publication_id, sequence = excluded.sequence,
 						accepting = excluded.accepting, continuing = excluded.continuing,
+						ordinary_revision = excluded.ordinary_revision,
 						conversation_claims = excluded.conversation_claims, conversation_admissions = excluded.conversation_admissions,
 						reserve_state = excluded.reserve_state,
 						previous_at = case when ${previousSequence}::bigint = 0 then null else prior.last_at end,
+						ordinary_previous_at = case when ${previousSequence}::bigint = 0 or prior.ordinary_revision is distinct from excluded.ordinary_revision then null else prior.last_at end,
 						last_at = excluded.last_at, expires_at = excluded.expires_at
 					where prior.process_id = excluded.process_id and prior.pod_uid = excluded.pod_uid
 						and prior.component = excluded.component and prior.lease_owner is not distinct from excluded.lease_owner
@@ -199,10 +204,34 @@ export function startSessionRecoveryWriterObservationV1(
 	if (client.options.host.length !== 1) return async () => {};
 	const stop = new AbortController();
 	const observer = createSessionRecoveryWriterObserverV1(client, writer);
+	let observation: { revision: number | null; started: number } | undefined;
+	let reading = false;
+	const readOrdinaryRevision = writer.readOrdinaryRevision;
 	const task = (async () => {
 		while (!stop.signal.aborted) {
+			if (readOrdinaryRevision && !reading) {
+				reading = true;
+				const started = performance.now();
+				void Promise.resolve()
+					.then(readOrdinaryRevision)
+					.then((revision) => {
+						observation = { revision, started };
+					})
+					.catch(() => {
+						observation = undefined;
+					})
+					.finally(() => {
+						reading = false;
+					});
+			}
 			try {
-				await observer.publish(readState);
+				await observer.publish(() => ({
+					...readState(),
+					ordinaryRevision:
+						observation && performance.now() - observation.started < 1_500
+							? observation.revision
+							: null,
+				}));
 			} catch {
 				// Publication uncertainty supplies no new evidence and changes no business state.
 			}

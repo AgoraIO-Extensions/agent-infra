@@ -1523,6 +1523,26 @@ async function createPreparedOwning(
 			...(process.env.AGENT_INFRA_ORDINARY_READBACK_NAMESPACE_UID && {
 				ordinaryNamespaceUid:
 					process.env.AGENT_INFRA_ORDINARY_READBACK_NAMESPACE_UID,
+				async readOrdinaryRevision() {
+					const deployment = await workload.client.read(
+						"Deployment",
+						"agent-infra-worker",
+					);
+					const raw =
+						deployment?.metadata?.annotations?.[
+							"agent-infra.agora.io/ordinary-readback-installation"
+						];
+					if (!raw || deployment?.metadata?.deletionTimestamp) return null;
+					const binding = JSON.parse(raw);
+					return binding.namespaceUid ===
+						process.env.AGENT_INFRA_ORDINARY_READBACK_NAMESPACE_UID &&
+						binding.sourceSha ===
+							process.env.AGENT_INFRA_ORDINARY_READBACK_SOURCE_SHA &&
+						Number.isSafeInteger(binding.revision) &&
+						binding.revision > 0
+						? (binding.revision as number)
+						: null;
+				},
 				ordinaryCapacitySha256: ordinaryWorkerCapacitySha256V1(
 					workload.policy,
 					workload.executionCapacityProfiles ?? [],

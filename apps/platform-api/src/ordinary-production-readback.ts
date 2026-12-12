@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import { Hono } from "hono";
 import { createRemoteJWKSet, type JWTVerifyGetKey, jwtVerify } from "jose";
 import { z } from "zod";
+import { verifyOrdinaryNativeBinding } from "./ordinary-production-readback-github.js";
 import {
 	recoveryOwnerId,
 	recoveryRepository,
@@ -12,6 +13,8 @@ import {
 
 export const ordinaryProductionReadbackPath =
 	"/internal/ops/ordinary-deployment-readback";
+export const ordinaryProductionReadbackContentType =
+	"application/vnd.agent-infra.ordinary-readback.v1+json";
 const issuer = "https://token.actions.githubusercontent.com";
 const main = "refs/heads/main";
 const workflow = `${recoveryRepository}/${recoveryWorkflowPath}@${main}`;
@@ -28,7 +31,10 @@ const installedTarget = z.strictObject({
 	revision: z.number().int().positive(),
 	sourceSha: sha,
 });
-const respondingTarget = installedTarget.extend({ apiPodUid: z.uuid() });
+const respondingTarget = installedTarget.omit({ revision: true }).extend({
+	apiPodUid: z.uuid(),
+	workerReplicas: z.number().int().min(1).max(64),
+});
 const requestBinding = {
 	schemaVersion: z.literal(1),
 	phase: z.enum(["plan", "apply"]),
@@ -36,7 +42,9 @@ const requestBinding = {
 	run: id,
 	attempt: id,
 	target: installedTarget,
-	challenge: z.strictObject({ apiPodUid: z.uuid(), nonce: z.uuid() }).optional(),
+	challenge: z
+		.strictObject({ apiPodUid: z.uuid(), nonce: z.uuid() })
+		.optional(),
 };
 const requestSchema = z.discriminatedUnion("purpose", [
 	z.strictObject({
@@ -44,6 +52,10 @@ const requestSchema = z.discriminatedUnion("purpose", [
 		purpose: z.literal("gate"),
 		candidate: z.strictObject({
 			sourceSha: sha,
+			version: z
+				.string()
+				.regex(/^v\d+\.\d+\.\d+$/u)
+				.optional(),
 			renderSha256: z.string().regex(/^[a-f0-9]{64}$/u),
 		}),
 	}),
@@ -87,12 +99,14 @@ export function createOrdinaryProductionReadbackApp(
 			activeExecutions: number | null;
 		}>;
 		readDirectory: (signal: AbortSignal) => Promise<number | null>;
-		readWorkers?: (
+		readWorkers: (
 			namespaceUid: string,
-			uids: readonly string[],
+			revision: number,
+			replicas: number,
 			signal: AbortSignal,
 		) => Promise<Array<{ uid: string; capacitySha256: string }>>;
 		keys?: JWTVerifyGetKey;
+		verifyNativeBinding?: typeof verifyOrdinaryNativeBinding;
 	},
 ) {
 	const subject = `repo:AgoraIO-Extensions@${recoveryOwnerId}/agent-infra@${recoveryRepositoryId}:environment:production`;
@@ -109,6 +123,7 @@ export function createOrdinaryProductionReadbackApp(
 		let requestSha256: string;
 		let target: z.infer<typeof respondingTarget>;
 		let query: z.infer<typeof requestSchema>;
+		let nativeJob: string;
 		try {
 			const bearer = request.headers.get("authorization");
 			if (
@@ -116,14 +131,20 @@ export function createOrdinaryProductionReadbackApp(
 				bearer.length > 8192 ||
 				!/^Bearer [A-Za-z0-9._-]+$/u.test(bearer) ||
 				new URL(request.url).search ||
-				request.headers.get("content-type") !== "application/json"
+				request.headers.get("content-type") !==
+					ordinaryProductionReadbackContentType
 			)
 				return context.json(unavailable, 403);
 			const body = await readBody(request);
 			query = requestSchema.parse(JSON.parse(body));
 			target = respondingTarget.parse(readInstallation());
-			const { apiPodUid, ...installation } = target;
-			if (!isDeepStrictEqual(query.target, installation))
+			const { revision: _revision, ...requested } = query.target;
+			const {
+				apiPodUid,
+				workerReplicas: _workerReplicas,
+				...installation
+			} = target;
+			if (!isDeepStrictEqual(requested, installation))
 				return context.json(unavailable, 403);
 			requestSha256 = createHash("sha256").update(body).digest("hex");
 			const audience = `agent-infra:ordinary-production-readback:v1:${requestSha256}`;
@@ -140,6 +161,10 @@ export function createOrdinaryProductionReadbackApp(
 				},
 			);
 			const now = Date.now();
+			nativeJob =
+				typeof payload.check_run_id === "string"
+					? payload.check_run_id
+					: String(payload.check_run_id ?? "");
 			if (
 				payload.aud !== audience ||
 				payload.repository !== recoveryRepository ||
@@ -159,6 +184,7 @@ export function createOrdinaryProductionReadbackApp(
 				payload.sha !== query.dispatchSha ||
 				payload.run_id !== query.run ||
 				payload.run_attempt !== query.attempt ||
+				!id.safeParse(nativeJob).success ||
 				!payload.jti ||
 				payload.jti.length > 128 ||
 				!payload.exp ||
@@ -183,7 +209,11 @@ export function createOrdinaryProductionReadbackApp(
 				if (challenges.size >= 4_096) return context.json(unavailable, 503);
 				const nonce = randomUUID();
 				challenges.set(nonce, { expires: now + 45_000, binding });
-				return context.json({ schemaVersion: 1, requestSha256, challenge: { apiPodUid, nonce } });
+				return context.json({
+					schemaVersion: 1,
+					requestSha256,
+					challenge: { apiPodUid, nonce },
+				});
 			}
 			const issued = challenges.get(challenge.nonce);
 			if (!issued || issued.binding !== binding || issued.expires <= now)
@@ -197,6 +227,14 @@ export function createOrdinaryProductionReadbackApp(
 				request.signal,
 				AbortSignal.timeout(8_000),
 			]);
+			if (
+				!(await (input.verifyNativeBinding ?? verifyOrdinaryNativeBinding)(
+					query,
+					nativeJob,
+					signal,
+				))
+			)
+				return context.json(unavailable, 403);
 			let proof:
 				| { workers: Array<{ uid: string; capacitySha256: string }> }
 				| {
@@ -206,14 +244,22 @@ export function createOrdinaryProductionReadbackApp(
 							activeExecutions: number | null;
 						};
 				  };
+			const workers = await input.readWorkers(
+				target.namespaceUid,
+				query.target.revision,
+				target.workerReplicas,
+				signal,
+			);
 			if (query.purpose === "verify") {
-				if (!input.readWorkers) return context.json(unavailable, 503);
+				if (
+					!isDeepStrictEqual(
+						workers.map((worker) => worker.uid).sort(),
+						[...query.workerUids].sort(),
+					)
+				)
+					return context.json(unavailable, 403);
 				proof = {
-					workers: await input.readWorkers(
-						target.namespaceUid,
-						query.workerUids,
-						signal,
-					),
+					workers,
 				};
 			} else {
 				const [platform, directory] = await Promise.all([
@@ -229,7 +275,9 @@ export function createOrdinaryProductionReadbackApp(
 				};
 			}
 			signal.throwIfAborted();
-			if (!isDeepStrictEqual(target, respondingTarget.parse(readInstallation())))
+			if (
+				!isDeepStrictEqual(target, respondingTarget.parse(readInstallation()))
+			)
 				return context.json(unavailable, 503);
 			return context.json({
 				schemaVersion: 1,

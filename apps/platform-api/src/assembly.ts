@@ -2211,10 +2211,11 @@ export function assemblePlatformApi(
 		sessionComputeRecovery: conversationTransaction.sessionComputeRecovery,
 		readOrdinaryDeploymentState: (signal) =>
 			conversationTransaction.readOrdinaryDeploymentState(signal),
-		readOrdinaryWorkerCapacity: (namespaceUid, uids, signal) =>
+		readOrdinaryWorkerCapacity: (namespaceUid, revision, replicas, signal) =>
 			conversationTransaction.readOrdinaryWorkerCapacity(
 				namespaceUid,
-				uids,
+				revision,
+				replicas,
 				signal,
 			),
 		readResourceSnapshot: (signal) =>

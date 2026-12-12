@@ -511,7 +511,8 @@ export class PostgresConversationExecutionTransactionV1
 
 	async readOrdinaryWorkerCapacity(
 		namespaceUid: string,
-		podUids: readonly string[],
+		revision: number,
+		replicas: number,
 		parent: AbortSignal,
 	) {
 		const client = this.#client;
@@ -534,21 +535,22 @@ export class PostgresConversationExecutionTransactionV1
 					WITH observed AS (
 						SELECT *, count(*) OVER (PARTITION BY pod_uid) AS occupants
 						FROM platform.session_recovery_writer_observations
-						WHERE pod_uid = ANY(${podUids}::uuid[]) AND component = 'platform-worker'
+						WHERE ordinary_namespace_uid = ${namespaceUid}::uuid AND component = 'platform-worker'
 						AND last_at <= transaction_timestamp() AND expires_at > transaction_timestamp()
 					)
 					SELECT pod_uid AS uid, ordinary_capacity_sha256 AS "capacitySha256"
 					FROM observed
 					WHERE occupants = 1 AND sequence >= 2 AND ordinary_capacity_sha256 IS NOT NULL
-					AND ordinary_namespace_uid = ${namespaceUid}::uuid
-					AND previous_at > ${start.cutoff}::timestamptz AND previous_at < last_at
+					AND (SELECT count(*) FROM observed) = ${replicas}::bigint
+					AND ordinary_revision = ${revision}::bigint
+					AND ordinary_previous_at > ${start.cutoff}::timestamptz AND ordinary_previous_at < last_at
 					ORDER BY pod_uid
 				`;
 				},
 			),
 			signal,
 		);
-		if (rows.length !== podUids.length)
+		if (rows.length !== replicas)
 			throw new Error("ORDINARY_WORKER_CAPACITY_UNAVAILABLE");
 		return rows;
 	}

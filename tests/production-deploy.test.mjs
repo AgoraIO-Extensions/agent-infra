@@ -3061,6 +3061,33 @@ test("#5536 real production CLI requires the scoped bridge for gate and independ
 	}
 });
 
+test("#5536 ordinary Apply rechecks the scoped gate before requiring Verify of the installed revision", (t) => {
+	const h = harness({
+		acceptance: true,
+		ordinaryReadback: true,
+		logStorage: true,
+	});
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("apply", {
+			...deployApply,
+			APPROVAL_RESULT: "success",
+			PLANNED_REASONS: "active-executions",
+			PRODUCTION_DEPLOY_IDENTITY: "service-account",
+			PLANNED_DEPLOY_IDENTITY: "service-account",
+		}),
+		0,
+		h.receipt().error,
+	);
+	assert.ok(h.calls().some((call) => call.startsWith("deploy.sh prod gate")));
+	assert.ok(
+		h.calls().indexOf("deploy.sh prod deploy") <
+			h.calls().indexOf("deploy.sh prod verify"),
+	);
+	assert.equal(h.receipt().revisionAfter, 112);
+	assert.doesNotMatch(h.kubeCalls(), /\bexec\b/u);
+});
+
 test("#4630 a migrated release deploys and verifies its configured Helm history", (t) => {
 	const h = harness({
 		acceptance: true,

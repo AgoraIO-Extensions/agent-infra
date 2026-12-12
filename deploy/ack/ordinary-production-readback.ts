@@ -15,8 +15,9 @@ import { getSessionRecoveryOidcToken } from "./session-compute-projection.ts";
 
 const namespace = "agent-infra";
 const proxyHost = "agent-infra-template-publication.agent-infra.svc";
-const path = "/internal/ops/ordinary-deployment-readback";
-const installationConfigMap = "agent-infra-ordinary-production-readback";
+const path = "/internal/ops/session-compute-recovery";
+const contentType = "application/vnd.agent-infra.ordinary-readback.v1+json";
+const installationAnnotation = "agent-infra.agora.io/ordinary-readback-installation";
 const maximumResponseBytes = 16_384;
 const sha40 = /^[0-9a-f]{40}$/u;
 const uidPattern = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/u;
@@ -112,12 +113,16 @@ function liveDeployment(
 
 function apiTarget(cluster: ReturnType<typeof publicationCluster>, manifest: string, kubeconfig: string, revision: number) {
 	const api = liveDeployment(cluster, manifest, kubeconfig, "api");
-	const entries = api.documents.filter(doc => doc?.kind === "ConfigMap" && doc.metadata?.name === installationConfigMap);
-	if (entries.length !== 1 || (entries[0].metadata.namespace && entries[0].metadata.namespace !== namespace))
+	const workers = api.documents.filter(doc => doc?.kind === "Deployment" && doc.metadata?.name === "agent-infra-worker");
+	const [worker] = workers;
+	const live = cluster.get("Deployment", "agent-infra-worker");
+	const annotation = worker?.metadata?.annotations?.[installationAnnotation];
+	if (workers.length !== 1 || typeof annotation !== "string" ||
+		live.metadata?.annotations?.[installationAnnotation] !== annotation)
 		throw unavailable();
-	// The API independently reads the live volume and rejects a stale or changed installation.
-	const config = JSON.parse(entries[0].data?.["installation.json"] ?? "");
-	if (!sha40.test(config.sourceSha ?? "") || !isDeepStrictEqual(config, { namespace, namespaceUid: api.namespaceUid, release: namespace, revision, sourceSha: config.sourceSha })) throw unavailable();
+	const installed = JSON.parse(annotation);
+	if (!sha40.test(installed.sourceSha ?? "") || !isDeepStrictEqual(installed, { namespaceUid: api.namespaceUid, revision, sourceSha: installed.sourceSha })) throw unavailable();
+	const config = { namespace, release: namespace, ...installed };
 	return { config, apiPods: api.ready, deploymentUid: api.deploymentUid };
 }
 
@@ -131,7 +136,7 @@ export function readOrdinaryProductionTls(ca: string, body: string, token: strin
 			path, agent: false, signal, rejectUnauthorized: true,
 			headers: {
 				Host: `${proxyHost}:4443`, Authorization: `Bearer ${token}`,
-				"Content-Type": "application/json", "Content-Length": Buffer.byteLength(body),
+				"Content-Type": contentType, "Content-Length": Buffer.byteLength(body),
 			},
 		}, incoming => {
 			if (incoming.statusCode !== 200) {
@@ -241,7 +246,7 @@ async function projection(kind: "gate" | "verify", rendered: string, currentRevi
 	} else {
 		const candidate = JSON.parse(readFileSync(candidatePath, "utf8"));
 		if (!sha40.test(candidate.source?.sha ?? "")) throw unavailable();
-		binding = { candidate: { sourceSha: candidate.source.sha, renderSha256: sha256(readFileSync(rendered)) } };
+		binding = { candidate: { sourceSha: candidate.source.sha, version: candidate.version, renderSha256: sha256(readFileSync(rendered)) } };
 	}
 	const requestBinding = {
 		schemaVersion: 1,

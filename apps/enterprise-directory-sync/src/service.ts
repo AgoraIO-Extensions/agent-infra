@@ -42,7 +42,10 @@ export function createDirectoryService(input: DirectoryServiceInput) {
 	const readMigration = input.readDeploymentMigrationTime;
 	if (readMigration) {
 		const migrationToken = input.deploymentMigrationToken ?? "";
-		if (Buffer.byteLength(migrationToken) < 32 || migrationToken === input.readToken)
+		if (
+			Buffer.byteLength(migrationToken) < 32 ||
+			migrationToken === input.readToken
+		)
 			throw new Error("Directory deployment credential is invalid");
 		app.get(directoryDeploymentMigrationPath, async (context) => {
 			context.header("Cache-Control", "no-store");

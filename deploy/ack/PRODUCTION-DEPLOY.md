@@ -237,8 +237,10 @@ node --test --test-name-pattern='exact API image reads the signed bytes' tests/p
 
 此能力采用[工程 Spec §10.4.3](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#1043-普通生产部署只读核对)。
 生产环境在原发布 TLS 通道启用 `ordinaryProductionReadback.enabled`，并以当前安装的 namespace UID 设置
-`ordinaryProductionReadback.namespaceUid`。发布后回读 `agent-infra-ordinary-production-readback` ConfigMap 的
-revision、App source 及安装归属。API 通过整个目录挂载读取该对象，配置发布无需因 revision 变化额外滚动 Worker 或 API。
+`ordinaryProductionReadback.namespaceUid`。执行器核对 Helm manifest 与实际 Worker Deployment 的
+`agent-infra.agora.io/ordinary-readback-installation` 注解。Worker 通过现有具名 Deployment 读取为实际进程记录
+revision，API 在真实取证时查询同一安装的完整 Worker 集合。注解属于 Deployment 元数据，单独变化无需滚动 Worker 或 API。
+执行器通过现有发布 Service 的 4443 端口取证。版本化 Content-Type 选择普通核对用途，原代理配置无需改动。
 环境声明以 `ordinaryProductionReadback.directoryTokenSecretName` 引用具名 Secret，现有部署凭据管理负责提供
 `directory-token`。这一凭据仅挂载到 API 和 Directory 进程。目录快照凭据只用于原快照入口。
 
@@ -249,6 +251,7 @@ revision、App source 及安装归属。API 通过整个目录挂载读取该对
   `node "$AGENT_INFRA_ORDINARY_READBACK_ENTRY" gate <absolute-render> <current-revision>`。
   使用返回的 `platformMigrationTime`、`directoryMigrationTime` 和 `activeExecutions` 走原 journal 比较、
   滚动和审批逻辑。单项 `null` 沿原不可读语义。成功使用该投影时在 gate JSON 写入 `ordinaryReadback: 1`。
+  计算工作负载滚动时忽略 Worker Deployment 元数据上的只读核对注解，其余发布比较照常。
   正式 gate、preflight 写前和 deploy 写前的调用都使用同一读取。专用身份的现有安装缺少入口或调用失败直接退出。
   全新安装只在已确认 release 和数据库都未初始化时沿原 bootstrap 条件继续。
 - 普通 `--verify-live` 在 `AGENT_INFRA_ORDINARY_READBACK_VERIFY_ENTRY` 存在时仍运行原

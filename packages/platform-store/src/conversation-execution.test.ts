@@ -135,6 +135,7 @@ it("requires fresh process evidence from all selected Workers in this installati
 				configurationSha256: "d".repeat(64),
 				ordinaryNamespaceUid: namespaceUid,
 				ordinaryCapacitySha256: capacitySha256,
+				readOrdinaryRevision: async () => 123,
 			},
 			() => ({ accepting: true, continuing: false }),
 		),
@@ -142,14 +143,14 @@ it("requires fresh process evidence from all selected Workers in this installati
 	try {
 		const signal = AbortSignal.timeout(10_000);
 		await expect(
-			store.readOrdinaryWorkerCapacity(namespaceUid, uids, signal),
+			store.readOrdinaryWorkerCapacity(namespaceUid, 123, uids.length, signal),
 		).resolves.toEqual(uids.map((uid) => ({ uid, capacitySha256 })));
 		await expect(
-			store.readOrdinaryWorkerCapacity(randomUUID(), uids, signal),
+			store.readOrdinaryWorkerCapacity(randomUUID(), 123, uids.length, signal),
 		).rejects.toThrow("ORDINARY_WORKER_CAPACITY_UNAVAILABLE");
 		await stop[0]?.();
 		await expect(
-			store.readOrdinaryWorkerCapacity(namespaceUid, uids, signal),
+			store.readOrdinaryWorkerCapacity(namespaceUid, 123, uids.length, signal),
 		).rejects.toThrow("ORDINARY_WORKER_CAPACITY_UNAVAILABLE");
 	} finally {
 		await Promise.all(stop.map((end) => end()));

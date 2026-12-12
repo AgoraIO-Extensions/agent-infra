@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { types } from "node:util";
 import {
@@ -549,24 +548,27 @@ export function createDeploymentOperationsApp(
 ) {
 	const publication = assembleStandardTemplateReleaseApp();
 	const ordinary =
-		process.env.AGENT_INFRA_ORDINARY_READBACK === "true" &&
-		readOrdinaryDeploymentState
+		process.env.AGENT_INFRA_ORDINARY_READBACK_INSTALLATION &&
+		readOrdinaryDeploymentState &&
+		readOrdinaryWorkerCapacity
 			? createOrdinaryProductionReadbackApp(
 					() => ({
 						...JSON.parse(
-							readFileSync(
-								"/var/run/agent-infra/ordinary-readback/installation.json",
-								"utf8",
-							),
+							process.env.AGENT_INFRA_ORDINARY_READBACK_INSTALLATION ?? "",
 						),
 						apiPodUid: process.env.PLATFORM_SESSION_RECOVERY_WRITER_POD_UID,
 					}),
 					{
 						readPlatform: readOrdinaryDeploymentState,
-						readDirectory: async (signal) => employeeSnapshots.readDeploymentMigrationTime(
-							(await readFile("/run/ordinary-readback/directory-token", "utf8")).trim(),
-							signal,
-						).catch(() => null),
+						readDirectory: (signal) =>
+							readFile("/run/ordinary-readback/directory-token", "utf8")
+								.then((token) =>
+									employeeSnapshots.readDeploymentMigrationTime(
+										token.trim(),
+										signal,
+									),
+								)
+								.catch(() => null),
 						readWorkers: readOrdinaryWorkerCapacity,
 					},
 				)
