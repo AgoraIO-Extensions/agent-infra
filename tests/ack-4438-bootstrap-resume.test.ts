@@ -727,7 +727,7 @@ test("the original caller verifies all six before any RBAC plan and retracts eac
 	);
 });
 
-test("finish reads the prepared handoff with six native RBAC responses and rejects a replaced RBAC object", (t) => {
+test("the final handoff plans runtime adoption with kubectl stdin readback and rejects unsafe results", (t) => {
 	const { original, snapshot } = projectedAdmissions();
 	const { io, state } = simulatedInstaller(snapshot);
 	planBootstrapResume("probe-and-plan-rbac", original, desired, snapshot, io);
@@ -784,13 +784,22 @@ test("finish reads the prepared handoff with six native RBAC responses and rejec
 		[],
 	);
 	const request = io.request;
+	const list = (items: unknown[], metadata = {}) => ({
+		apiVersion: "v1",
+		kind: "List",
+		metadata,
+		items,
+	});
+	let wrapReadback = true;
 	io.request = (args, manifest) => {
 		if (args[0] === "get" && args[1] === "-f") {
 			const index = desired.indexOf(manifest as (typeof desired)[number]);
 			assert.ok(index >= 0);
 			return {
 				status: 0,
-				stdout: JSON.stringify(stored(state, index)),
+				stdout: JSON.stringify(
+					wrapReadback ? list([stored(state, index)]) : stored(state, index),
+				),
 				stderr: "",
 			};
 		}
@@ -825,6 +834,97 @@ test("finish reads the prepared handoff with six native RBAC responses and rejec
 			["replace", "/spec"],
 		],
 	);
+	wrapReadback = false;
+	assert.deepEqual(
+		planReceiverRuntimePolicy(original, desired, old, io, runtime),
+		planned,
+	);
+	wrapReadback = true;
+
+	const installedRequest = io.request;
+	for (const [expected, stdout, status = 0] of [
+		["runtime-installation-list-invalid", JSON.stringify(list([]))],
+		[
+			"runtime-installation-list-invalid",
+			JSON.stringify(list([stored(state, 0), stored(state, 0)])),
+		],
+		[
+			"runtime-installation-list-invalid",
+			JSON.stringify(list([stored(state, 0)], { continue: "next" })),
+		],
+		["runtime-installation-target-mismatch", JSON.stringify(list([null]))],
+		[
+			"runtime-installation-target-mismatch",
+			JSON.stringify(list([stored(state, 2)])),
+		],
+		[
+			"runtime-installation-target-mismatch",
+			JSON.stringify(
+				list([
+					{
+						...stored(state, 0),
+						apiVersion: "admissionregistration.k8s.io/v1beta1",
+					},
+				]),
+			),
+		],
+		[
+			"runtime-installation-target-mismatch",
+			JSON.stringify({ ...stored(state, 0), kind: "ConfigMap" }),
+		],
+		[
+			"runtime-installation-target-mismatch",
+			JSON.stringify(
+				list([
+					{
+						...stored(state, 0),
+						metadata: { ...stored(state, 0).metadata, namespace },
+					},
+				]),
+			),
+		],
+		[
+			"runtime-installation-drift",
+			JSON.stringify(
+				list([
+					{
+						...stored(state, 0),
+						metadata: {
+							...stored(state, 0).metadata,
+							uid: "11111111-1111-4111-8111-111111111111",
+						},
+					},
+				]),
+			),
+		],
+		[
+			"runtime-installation-drift",
+			JSON.stringify(list([{ ...stored(state, 0), spec: {} }])),
+		],
+		["invalid-json", "{"],
+		["invalid-json", ""],
+		["api-failed", JSON.stringify(list([stored(state, 0)])), 1],
+	] as const) {
+		io.request = (args, manifest) => {
+			assert.notEqual(args[0], "patch");
+			return args[0] === "get" && args[1] === "-f" && manifest === desired[0]
+				? { status, stdout, stderr: "" }
+				: installedRequest(args, manifest);
+		};
+		assert.throws(
+			() => planReceiverRuntimePolicy(original, desired, old, io, runtime),
+			{
+				failure: {
+					phase: "api",
+					object: desired[0].metadata.name,
+					result: expected,
+					exit: status || "unknown",
+				},
+			},
+		);
+	}
+	io.request = installedRequest;
+
 	const policy = stored(state, 4);
 	const stale = { ...old, live: [...old.live] };
 	stale.live[4] = {

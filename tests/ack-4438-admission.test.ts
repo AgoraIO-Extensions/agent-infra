@@ -17,6 +17,7 @@ import {
 	encodePolicyPatch,
 	type ProbeJournal,
 	probeJournalSource,
+	readRuntimeInstallationObject,
 	verifyReceiverDenials,
 } from "../deploy/ack/external-service-acceptance/bootstrap-resume.ts";
 import {
@@ -909,14 +910,23 @@ test("the observed Deployment Policy fixes both Kubernetes CEL warnings and enfo
 					object.metadata.name === name,
 			);
 			assert.ok(newPolicy);
-			const current = resultJson<StoredPolicy>(
-				kubectl(connection, [
-					"get",
-					"validatingadmissionpolicy",
-					name,
-					"-o",
-					"json",
-				]),
+			const clientVersion = resultJson<{
+				clientVersion: { gitVersion: string };
+			}>(kubectl(connection, ["version", "--client", "-o", "json"]))
+				.clientVersion.gitVersion;
+			const readback = {
+				request(args: string[], input?: unknown) {
+					return kubectl(connection, args, input);
+				},
+			};
+			const current = readRuntimeInstallationObject(readback, newPolicy);
+			assert.ok(
+				current.metadata.uid &&
+					current.metadata.resourceVersion &&
+					current.metadata.generation,
+			);
+			console.log(
+				`Receiver Policy readback: kubectl ${clientVersion} get -f - -o json`,
 			);
 			const write = await patch([
 				{
@@ -943,6 +953,16 @@ test("the observed Deployment Policy fixes both Kubernetes CEL warnings and enfo
 					?.expressionWarnings ?? [],
 				[],
 			);
+			const verified = readRuntimeInstallationObject(readback, newPolicy);
+			assert.equal(verified.metadata.uid, written.metadata.uid);
+			assert.equal(verified.metadata.generation, written.metadata.generation);
+			assert.ok(verified.metadata.resourceVersion);
+			assert.ok(
+				BigInt(verified.metadata.resourceVersion) >=
+					BigInt(written.metadata.resourceVersion),
+			);
+			assert.deepEqual(verified.spec, newPolicy.spec);
+
 			await awaitProbe(() => {
 				for (const manifest of deployments)
 					kindDenial(dryRun(connection, manifest), manifest);
@@ -953,6 +973,9 @@ test("the observed Deployment Policy fixes both Kubernetes CEL warnings and enfo
 					assert.equal(allowed.status, 0, allowed.stderr);
 				}
 			});
+			console.log(
+				"Policy kept its UID. Both old images were denied and both synchronized manifests were admitted.",
+			);
 		},
 	);
 
