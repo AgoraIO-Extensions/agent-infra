@@ -64,6 +64,7 @@ async function main() {
 	// A stable Git tag may promote latest only after every version index passes.
 	if (process.env.GITHUB_REF === `refs/tags/${tag}` && /^v[0-9]+\.[0-9]+\.[0-9]+$/.test(tag)) {
 		for (const {repository, digest} of verifiedIndexes) {
+			if (repository === `${prefix}/ack-4438-receiver`) continue;
 			const reference = `${repository}:latest`;
 			command(["create", "--tag", reference, `${repository}@${digest}`]);
 			const bytes = command(["inspect", "--raw", reference]);

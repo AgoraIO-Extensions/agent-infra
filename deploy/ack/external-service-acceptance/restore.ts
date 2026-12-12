@@ -73,6 +73,7 @@ type Input = {
 	declarationDigest: string;
 	codeDigest: string;
 	objects: Declaration[];
+	runtimeImage?: string;
 	original?: RestoreReceipt;
 	auditedCreation?: AuditedCreation;
 };
@@ -287,7 +288,7 @@ function confirmedReceipt(input: Input, keys: Set<string>) {
 			original.namespaceUid === input.namespaceUid &&
 			original.declarationDigest === input.declarationDigest &&
 			original.codeDigest === input.codeDigest &&
-			original.runtimeImage === image &&
+			original.runtimeImage === (input.runtimeImage ?? image) &&
 			(original.run.runId !== input.run.runId ||
 				Number(original.run.attempt) < Number(input.run.attempt)) &&
 			Array.isArray(original.resources),
@@ -353,7 +354,7 @@ export function runOperation(
 		declarationDigest,
 		codeDigest,
 		...(input.original ? { originalRun: input.original.run } : {}),
-		runtimeImage: image,
+		runtimeImage: input.runtimeImage ?? image,
 		plan: [],
 		resources: [],
 		observations: [],

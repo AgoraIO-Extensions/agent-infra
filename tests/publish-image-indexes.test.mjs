@@ -21,6 +21,7 @@ const names = [
 	"agent-runtime-pi",
 	"custom-agent-base",
 	"agents-anywhere-adapter",
+	"ack-4438-receiver",
 ];
 
 const publication = {
@@ -130,7 +131,7 @@ if(args[1] === 'imagetools' && args[2] === 'inspect') console.log(JSON.stringify
 			.split("\n")
 			.map(JSON.parse);
 		const creates = calls.filter((args) => args[2] === "create");
-		assert.equal(creates.length, 7);
+		assert.equal(creates.length, names.length);
 		for (const [index, args] of creates.entries())
 			assert.deepEqual(args, [
 				"buildx",
@@ -156,7 +157,8 @@ if(args[1] === 'imagetools' && args[2] === 'inspect') console.log(JSON.stringify
 		const latestCalls = releaseCalls.filter(
 			(args) => args[2] === "create" && args[4].endsWith(":latest"),
 		);
-		assert.equal(latestCalls.length, 7);
+		assert.equal(latestCalls.length, names.length - 1);
+		assert.ok(!release.stdout.includes("/ack-4438-receiver:latest"));
 		const versionIndexes = release.stdout
 			.trim()
 			.split("\n")

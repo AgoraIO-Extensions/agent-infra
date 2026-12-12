@@ -175,7 +175,7 @@ function declaration(
 	};
 }
 
-function deployment(side: Side, code: string) {
+function deployment(side: Side, code: string, runtimeImage: string) {
 	const name = resourceName(side);
 	const matchLabels = { [managedKey]: receiverName, [sideKey]: side };
 	return declaration("Deployment", name, code, {
@@ -206,7 +206,7 @@ function deployment(side: Side, code: string) {
 					containers: [
 						{
 							name: "receiver",
-							image,
+							image: runtimeImage,
 							imagePullPolicy: "IfNotPresent",
 							command: [
 								"node",
@@ -259,6 +259,7 @@ function deployment(side: Side, code: string) {
 
 export function declaredObjects(
 	code = readFileSync(new URL("./receiver.ts", import.meta.url), "utf8"),
+	runtimeImage = image,
 ) {
 	const codeDigest = sha256(code);
 	const hosts = sides.map(hostFor);
@@ -289,7 +290,7 @@ export function declaredObjects(
 				],
 			},
 		}),
-		...sides.map((side) => deployment(side, codeDigest)),
+		...sides.map((side) => deployment(side, codeDigest, runtimeImage)),
 		...sides.map((side) =>
 			declaration("Service", resourceName(side), codeDigest, {
 				spec: {
