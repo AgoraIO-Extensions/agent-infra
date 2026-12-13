@@ -1,14 +1,15 @@
 import { readFile } from "node:fs/promises";
-import {
-	TemplatePublicationBindingV1Schema,
-	TemplatePublicationDeploymentBindingV1Schema,
-} from "@agent-infra/contracts/pilot";
+import { TemplatePublicationBindingV1Schema } from "@agent-infra/contracts/pilot";
 import { createTemplatePublicationServiceTransportV1 } from "@agent-infra/platform-core";
 
 const mountedFile = "/var/run/agent-infra/template-publication/publications.json";
 const reference = /^[A-Za-z0-9._~:-]{1,128}$/;
 // The production executor selects version-derived IDs only for an App whose module derives their bindings.
 export const deploymentDerivedBindings = true;
+// Contract TemplatePublicationDeploymentBindingV1; built from the binding schema so older images can load this module.
+const deploymentBinding = TemplatePublicationBindingV1Schema.omit({
+	validationRef: true, expectedPreviousPublicationId: true, operatorIds: true,
+});
 
 function invalid() {
 	throw new Error("TEMPLATE_PUBLICATION_CONFIGURATION_INVALID");
@@ -30,11 +31,14 @@ function deploymentRecord(doc, publicationId, catalog) {
 		(standing.revokedPublicationIds !== undefined && !Array.isArray(standing.revokedPublicationIds)) ||
 		standing.revokedPublicationIds?.includes(publicationId) || targets[0].deploymentRef !== standing.deploymentRef) invalid();
 	const [target] = targets;
-	const binding = TemplatePublicationDeploymentBindingV1Schema.parse({
-		schemaVersion: 1, publicationId, deploymentRef: target.deploymentRef, catalogRevision: target.catalogRevision,
-		templateId: target.templateId, targetImageDigest: target.targetImageDigest, servicePrincipalRef: standing.principalRef,
-		authorizationRevision: standing.authorizationRevision, expiresAt: standing.expiresAt, authority: "deployment",
-	});
+	const binding = {
+		...deploymentBinding.parse({
+			schemaVersion: 1, publicationId, deploymentRef: target.deploymentRef, catalogRevision: target.catalogRevision,
+			templateId: target.templateId, targetImageDigest: target.targetImageDigest, servicePrincipalRef: standing.principalRef,
+			authorizationRevision: standing.authorizationRevision, expiresAt: standing.expiresAt,
+		}),
+		authority: "deployment",
+	};
 	return { binding, material: serviceMaterial(binding, binding.servicePrincipalRef, standing),
 		completedStatusReader: standing.completedStatusReader };
 }
