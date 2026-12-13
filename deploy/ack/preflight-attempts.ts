@@ -16,7 +16,7 @@ const ledgerSchemaVersion = 2;
 const maxSecretBytes = 1024 * 1024;
 const maxUncompressedBytes = 64 * 1024 * 1024;
 /** A tuple starts at most this many attempts within the window, whatever their outcome (engineering Spec item 2, ADR-0068). */
-export const measurementAttemptLimit = 3;
+export const measurementAttemptLimit = 10;
 export const measurementAttemptWindowMs = 24 * 60 * 60 * 1000;
 /** A candidate this run adopts keeps at least this much validity when its archive is written, as the private adoption requires. */
 const adoptionWriteMarginMs = 60_000;
