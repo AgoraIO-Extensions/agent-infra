@@ -275,8 +275,9 @@ Verify 先在关闭该描述符的 App 规划进程计算预期容量，再由�
 安装工作负载准入和缓存准入时，公共安装入口使用同一正式 chart 与渲染输入。启用普通核对的候选需要保留既定发布
 Service 的 443、4443、TLS 引用和发布应用身份，Directory 材料由受保护配置提供。工作负载安装器使用 Helm 的 dry-run 核对下一个
 revision 的来源和安装，固定 Worker Deployment 的顶层普通核对注解只接受活动、候选及正式回滚窗口内的已核对内容值。
-回滚窗口按最近十条历史计算，包含失败记录。窗口内的回滚记录可以引用更早的内容 revision。数据库引导归档提供初始 PostgreSQL，
-Worker 来自随后的完整 revision。安装前再次确认选定输入、namespace 和保留 Helm 历史。发现漂移时使用当前正式输入重新准备。
+回滚窗口按最近十条历史计算，包含失败记录。窗口内的回滚记录可以引用更早的内容 revision。数据库引导归档提供初始 PostgreSQL
+及已启用的对象存储，Worker 来自随后的完整 revision。归档对象省略 namespace 时沿已核对的 Helm release namespace 解析。
+安装前再次确认选定输入、namespace 和保留 Helm 历史。发现漂移时使用当前正式输入重新准备。
 
 ## 读取结果
 

@@ -17,6 +17,7 @@ const namespaceKey = "AGENT_INFRA_ORDINARY_READBACK_NAMESPACE_UID";
 const sourceKey = "AGENT_INFRA_ORDINARY_READBACK_SOURCE_SHA";
 const publicationService = "agent-infra-template-publication";
 const postgres = "agent-infra-postgres";
+const objectStorage = "agent-infra-minio";
 // Both production history namespaces use the private rollback command's last-ten window.
 const rollbackWindow = 10;
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u;
@@ -51,6 +52,7 @@ type Document = {
 type ReleaseValues = {
 	bootstrap?: { databaseOnly?: boolean };
 	postgres?: { enabled?: boolean };
+	skillHub?: { objectStorage?: { enabled?: boolean } };
 	ordinaryProductionReadback?: {
 		enabled?: boolean;
 		namespaceUid?: string;
@@ -69,7 +71,7 @@ type ReleaseValues = {
 	};
 };
 type ReleaseSource = NonNullable<ReleaseValues["deploymentRelease"]>["source"];
-type Archive = OrdinaryManifestArchive & { values: ReleaseValues };
+type Archive = OrdinaryManifestArchive & { values: ReleaseValues; namespace: string };
 type HelmRecord = {
 	name: string;
 	namespace: string;
@@ -110,12 +112,13 @@ function documents(manifest: string): Document[] {
 	});
 }
 
-function named(objects: Document[], kind: string, name: string) {
+function named(objects: Document[], kind: string, name: string, archiveNamespace?: string) {
 	const matches = objects.filter(
 		(entry) => entry.kind === kind && entry.metadata?.name === name,
 	);
 	const [entry] = matches;
-	if (matches.length !== 1 || entry?.metadata.namespace !== release)
+	const namespace = entry?.metadata.namespace;
+	if (matches.length !== 1 || (namespace === undefined ? archiveNamespace : namespace) !== release)
 		throw unavailable();
 	return entry;
 }
@@ -348,7 +351,8 @@ export function prepareProductionWorkloadAdoption(input: Input) {
 				typeof record.manifest !== "string" || !record.config)
 				throw unavailable();
 			result.set(revision, {
-				version: revision, info: record.info, manifest: record.manifest, values: record.config,
+				version: revision, info: record.info, manifest: record.manifest,
+				values: record.config, namespace: record.namespace,
 			});
 		}
 		return result;
@@ -382,15 +386,21 @@ export function prepareProductionWorkloadAdoption(input: Input) {
 		const objects = documents(archive.manifest);
 		if (archive.values.bootstrap?.databaseOnly === true) {
 			// The initial database-only Helm install has no Worker or eligible Worker rollback state.
-			if (archive.version !== 1 || archive === active ||
-				archive.values.postgres?.enabled !== true || objects.some(({ kind, metadata }) =>
-					workloadKinds.has(kind) && (kind !== "StatefulSet" || metadata?.name !== postgres),
-				)) throw unavailable();
-			named(objects, "StatefulSet", postgres);
-			named(objects, "Service", postgres);
+			if (archive.version !== 1 || archive === active || archive.values.postgres?.enabled !== true)
+				throw unavailable();
+			const database = named(objects, "StatefulSet", postgres, archive.namespace);
+			named(objects, "Service", postgres, archive.namespace);
+			const storage = archive.values.skillHub?.objectStorage?.enabled === true
+				? named(objects, "Deployment", objectStorage, archive.namespace) : undefined;
+			if (storage) {
+				named(objects, "Service", objectStorage, archive.namespace);
+				named(objects, "PersistentVolumeClaim", objectStorage, archive.namespace);
+			}
+			if (objects.some((entry) => workloadKinds.has(entry.kind) && entry !== database && entry !== storage))
+				throw unavailable();
 			continue;
 		}
-		const implementation = named(objects, "Deployment", worker);
+		const implementation = named(objects, "Deployment", worker, archive.namespace);
 		const stored = implementation.metadata.annotations?.[installation];
 		const eligible = archive === active || rollbackRevisions.has(archive.version);
 		if (archive.values?.ordinaryProductionReadback?.enabled === true) {

@@ -79,7 +79,11 @@ test("all 255 retained Worker annotations and the candidate fit in one CEL varia
 	}
 });
 
-function render(values: Record<string, unknown>, flags: readonly string[]) {
+function render(
+	values: Record<string, unknown>,
+	flags: readonly string[],
+	historyNamespace = "agent-infra-helm-history",
+) {
 	return spawnSync(
 		"helm",
 		[
@@ -87,7 +91,7 @@ function render(values: Record<string, unknown>, flags: readonly string[]) {
 			"agent-infra",
 			chart,
 			"-n",
-			"agent-infra-helm-history",
+			historyNamespace,
 			"--kube-version",
 			"1.36.1",
 			"-f",
@@ -489,6 +493,180 @@ else process.exit(3);
 		},
 	);
 	await t.test(
+		"same-namespace archives use the release namespace omitted by the chart",
+		() => {
+			const previousHistory = env.AGENT_INFRA_HELM_HISTORY_NAMESPACE;
+			env.AGENT_INFRA_HELM_HISTORY_NAMESPACE = "agent-infra";
+			try {
+				const base = {
+					...oldValues,
+					ordinaryProductionReadback: { enabled: false },
+					postgres: { enabled: true },
+				};
+				const bootstrap = { ...base, bootstrap: { databaseOnly: true } };
+				const bootstrapManifest = render(bootstrap, [], "agent-infra");
+				const completeManifest = render(base, [], "agent-infra");
+				assert.equal(bootstrapManifest.status, 0);
+				assert.equal(completeManifest.status, 0);
+				for (const [manifest, names] of [
+					[bootstrapManifest.stdout, ["agent-infra-postgres"]],
+					[completeManifest.stdout, ["agent-infra-worker"]],
+				] as const) {
+					const objects = parseAllDocuments(manifest).map((entry) =>
+						entry.toJS(),
+					);
+					for (const name of names) {
+						const matches = objects.filter(
+							(entry) => entry?.metadata?.name === name,
+						);
+						assert.ok(
+							matches.some((entry) =>
+								["Service", "StatefulSet", "Deployment"].includes(entry.kind),
+							),
+						);
+						assert.ok(
+							matches.every((entry) => entry.metadata.namespace === undefined),
+						);
+					}
+				}
+				const state = structuredClone(installation);
+				state.rows = [
+					{ revision: 1, status: "superseded" },
+					{ revision: 2, status: "deployed" },
+				];
+				const record = (revision: number, status: string) => ({
+					...releaseRecord(
+						revision,
+						status,
+						revision === 1 ? "Install complete" : "Upgrade complete",
+					),
+					namespace: "agent-infra",
+				});
+				Object.assign(state.archives, {
+					"1": {
+						record: record(1, "superseded"),
+						config: bootstrap,
+						manifest: bootstrapManifest.stdout,
+					},
+					"2": {
+						record: record(2, "deployed"),
+						config: base,
+						manifest: completeManifest.stdout,
+					},
+				});
+				state.candidate = {
+					...record(3, "pending-upgrade"),
+					config: values,
+					manifest: JSON.stringify(worker(3, sourceSha)),
+				};
+				Reflect.deleteProperty(state.live.metadata.annotations, annotation);
+				state.live.metadata.annotations["meta.helm.sh/release-namespace"] =
+					"agent-infra";
+				state.service.metadata.annotations["meta.helm.sh/release-namespace"] =
+					"agent-infra";
+				write(state);
+				const adopted = prepare();
+				assert.ok(adopted.workerAnnotationVariable);
+				assert.deepEqual(
+					JSON.parse(adopted.workerAnnotationVariable.expression),
+					{
+						[installationValue(3, sourceSha)]: sourceSha,
+					},
+				);
+
+				for (const revision of ["1", "2"]) {
+					const malformed = structuredClone(state);
+					const archived = (
+						malformed.archives as Record<string, { manifest: string }>
+					)[revision];
+					const manifests = parseAllDocuments(archived.manifest).map((entry) =>
+						entry.toJS(),
+					);
+					const target =
+						revision === "1"
+							? manifests.find(
+									(entry) =>
+										entry?.kind === "StatefulSet" &&
+										entry.metadata.name === "agent-infra-postgres",
+								)
+							: manifests.find(
+									(entry) =>
+										entry?.kind === "Deployment" &&
+										entry.metadata.name === "agent-infra-worker",
+								);
+					target.metadata.namespace = "different-namespace";
+					archived.manifest = manifests
+						.map((entry) => JSON.stringify(entry))
+						.join("\n---\n");
+					write(malformed);
+					assert.throws(
+						prepare,
+						/DEPLOY_PRODUCTION_WORKLOAD_ADOPTION_UNPROVEN/u,
+					);
+				}
+				Reflect.deleteProperty(state.live.metadata, "namespace");
+				write(state);
+				assert.throws(prepare, /DEPLOY_PRODUCTION_WORKLOAD_ADOPTION_UNPROVEN/u);
+			} finally {
+				if (previousHistory === undefined)
+					delete env.AGENT_INFRA_HELM_HISTORY_NAMESPACE;
+				else env.AGENT_INFRA_HELM_HISTORY_NAMESPACE = previousHistory;
+			}
+		},
+	);
+	await t.test(
+		"bootstrap accepts the enabled chart object store and rejects other workloads",
+		() => {
+			const bootstrap = {
+				...oldValues,
+				bootstrap: { databaseOnly: true },
+				postgres: { enabled: true },
+				skillHub: { enabled: true, objectStorage: { enabled: true } },
+			};
+			const rendered = render(bootstrap, [
+				"--set-string",
+				"workloadNamespace=agent-infra",
+				"--no-hooks",
+			]);
+			assert.equal(rendered.status, 0);
+			assert.match(
+				rendered.stdout,
+				/kind: Deployment[\s\S]*?name: agent-infra-minio/u,
+			);
+			const state = structuredClone(installation);
+			state.rows.unshift({ revision: 1, status: "superseded" });
+			const archive = {
+				record: releaseRecord(1, "superseded", "Install complete"),
+				config: bootstrap,
+				manifest: rendered.stdout,
+			};
+			Object.assign(state.archives, { "1": archive });
+			write(state);
+			assert.deepEqual(
+				prepare().workerAnnotationVariable,
+				prepared.workerAnnotationVariable,
+			);
+			const storageObjects = parseAllDocuments(rendered.stdout).map((entry) =>
+				entry.toJS(),
+			);
+			const pvc = storageObjects.find(
+				(entry) =>
+					entry?.kind === "PersistentVolumeClaim" &&
+					entry.metadata.name === "agent-infra-minio",
+			);
+			assert.ok(pvc);
+			pvc.metadata.namespace = "different-namespace";
+			archive.manifest = storageObjects
+				.map((entry) => JSON.stringify(entry))
+				.join("\n---\n");
+			write(state);
+			assert.throws(prepare, /DEPLOY_PRODUCTION_WORKLOAD_ADOPTION_UNPROVEN/u);
+			archive.manifest = `${rendered.stdout}\n---\n${JSON.stringify(worker(1, oldSha))}\n`;
+			write(state);
+			assert.throws(prepare, /DEPLOY_PRODUCTION_WORKLOAD_ADOPTION_UNPROVEN/u);
+		},
+	);
+	await t.test(
 		"only the actual last ten can grant a rollback annotation, while earlier archives remain bound",
 		() => {
 			const state = structuredClone(installation);
@@ -594,6 +772,13 @@ else process.exit(3);
 	);
 
 	for (const mutation of [
+		(state: typeof installation) => {
+			const implementation = worker(10, oldSha);
+			Reflect.deleteProperty(implementation.metadata, "namespace");
+			for (const record of Object.values(state.archives)) {
+				record.manifest = JSON.stringify(implementation);
+			}
+		},
 		(state: typeof installation) => {
 			state.archives[
 				"12"
