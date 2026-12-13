@@ -173,10 +173,15 @@ async function diagnose(kube: Kube, recipient: string) {
 		if (result.status !== 200) throw new OpsError(`PRODUCTION_OPS_READ_FAILED (HTTP ${result.status}) ${path.split("?")[0]}`);
 		return result.json?.items ?? [];
 	};
-	const history = (await list("/api/v1/namespaces/agent-infra-helm-history/secrets?labelSelector=owner%3Dhelm%2Cname%3Dagent-infra"))
-		.map((item: any) => ({ revision: Number(item.metadata.labels?.version), status: item.metadata.labels?.status, modified: item.metadata.labels?.modifiedAt }))
-		.sort((a: any, b: any) => a.revision - b.revision).slice(-5);
-	for (const row of history) console.log(`helm revision ${row.revision}: ${row.status}`);
+	// Production keeps its Helm history in the workload namespace (helm environments/prod/lane.json); the dedicated
+	// namespace only holds the copied history.
+	const history: any[] = [];
+	for (const historyNamespace of [namespace, "agent-infra-helm-history"])
+		history.push(...(await list(`/api/v1/namespaces/${historyNamespace}/secrets?labelSelector=owner%3Dhelm%2Cname%3Dagent-infra`))
+			.map((item: any) => ({ namespace: historyNamespace, revision: Number(item.metadata.labels?.version), status: item.metadata.labels?.status,
+				created: item.metadata.creationTimestamp, modified: item.metadata.labels?.modifiedAt }))
+			.sort((a: any, b: any) => a.revision - b.revision).slice(-8));
+	for (const row of history) console.log(`helm ${row.namespace} revision ${row.revision}: ${row.status} (created ${row.created})`);
 	const deployments = (await list(`/apis/apps/v1/namespaces/${namespace}/deployments`)).map((item: any) => ({
 		name: item.metadata.name, generation: item.metadata.generation, observed: item.status?.observedGeneration,
 		replicas: item.spec?.replicas, ready: item.status?.readyReplicas ?? 0, updated: item.status?.updatedReplicas ?? 0,
