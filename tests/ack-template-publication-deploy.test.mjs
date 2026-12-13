@@ -402,7 +402,7 @@ test("prepare checks all changed records and a bad read prevents any activation"
 	assert.deepEqual(seen, ["prepared-status", "prepared-status"]);
 });
 
-test("#5509 a deploy check reads each changed binding before its record and refuses a record that is not prepared", async () => {
+test("#5509 a deploy check reads each changed record first and refuses a record that is not prepared", async () => {
 	const plan = publicationPlan(
 		values(),
 		values({ pi: "b", codex: "b" }, { pi: "pi-1", codex: "codex-1" }),
@@ -422,12 +422,8 @@ test("#5509 a deploy check reads each changed binding before its record and refu
 		),
 		/pi-1 is revoked; only an absent or prepared record can be published/,
 	);
-	assert.deepEqual(seen, [
-		"binding",
-		"prepared-status",
-		"binding",
-		"prepared-status",
-	]);
+	// A readable record needs no binding the deploy could prepare.
+	assert.deepEqual(seen, ["prepared-status", "prepared-status"]);
 });
 
 test("#5509 AC-1 one deploy checks the standing identity before Helm, then prepares and activates without an administrator", async () => {
@@ -445,7 +441,7 @@ test("#5509 AC-1 one deploy checks the standing identity before Helm, then prepa
 		true,
 	);
 	assert.deepEqual(checked, []);
-	assert.deepEqual(checks, ["binding", "prepared-status"]);
+	assert.deepEqual(checks, ["prepared-status", "binding"]);
 	const waits = [];
 	const commands = [];
 	let prepares = 0;
@@ -555,9 +551,10 @@ test("#5509 AC-3 no Helm write without the standing identity and no activation w
 		),
 		/^Error: PRODUCTION_PUBLICATION_AUTHORITY_UNAVAILABLE$/u,
 	);
-	assert.deepEqual(reads, ["binding"]);
+	assert.deepEqual(reads, ["prepared-status", "binding"]);
 	// A preparation the API keeps refusing stops after 5 minutes without any activation.
 	let waits = 0;
+	let clock = 0;
 	const commands = [];
 	await assert.rejects(
 		runPublicationPhase(
@@ -567,14 +564,17 @@ test("#5509 AC-3 no Helm write without the standing identity and no activation w
 				commands.push(op);
 				throw new Error("protected API refused the operation");
 			},
-			async () => {
+			async (ms) => {
 				waits++;
+				clock += ms;
 			},
 			true,
+			() => clock,
 		),
 		/^Error: PRODUCTION_PUBLICATION_PREPARE_UNCONFIRMED$/u,
 	);
 	assert.equal(waits, 30);
+	assert.equal(clock, 300_000);
 	assert.ok(!commands.includes("activate"));
 	// A refused activation is not retried, with this or another key.
 	let activations = 0;
@@ -606,6 +606,112 @@ test("#5509 AC-3 no Helm write without the standing identity and no activation w
 		),
 		/pi-1 is revoked/,
 	);
+});
+
+test("#5509 slow requests use up the 5-minute preparation budget and a late preparation is not activated", async () => {
+	const plan = publicationPlan(values(), values({ pi: "b" }, { pi: "pi-1" }));
+	let clock = 0;
+	const calls = [];
+	const waits = [];
+	await assert.rejects(
+		runPublicationPhase(
+			"activate",
+			plan,
+			async (op, _item, _cursor, signal) => {
+				assert.ok(signal instanceof AbortSignal);
+				calls.push([op, clock]);
+				// Each request takes its full 30-second timeout.
+				clock += 30_000;
+				if (op === "status") throw new Error("no record yet");
+				if (op === "prepare" && clock > 300_000)
+					return { publicationId: "pi-1", status: "prepared" };
+				throw new Error("API not ready yet");
+			},
+			async (ms) => {
+				waits.push(ms);
+				clock += ms;
+			},
+			true,
+			() => clock,
+		),
+		/^Error: PRODUCTION_PUBLICATION_PREPARE_UNCONFIRMED$/u,
+	);
+	// Requests and waits share one deadline: five rounds, not 30 waits on top of the request time.
+	assert.deepEqual(waits, [10_000, 10_000, 10_000, 10_000]);
+	assert.equal(calls.filter(([op]) => op === "prepare").length, 5);
+	assert.ok(calls.every(([op]) => op !== "activate"));
+	assert.ok(calls.every(([, at]) => at < 300_000 + 30_000));
+});
+
+test("#5509 AC-1 a per-ID row is reused only with its prepared record and otherwise stops before Helm", async () => {
+	const plan = publicationPlan(values(), values({ pi: "b" }, { pi: "pi-1" }));
+	const explicit = {
+		schemaVersion: 1,
+		publicationId: "pi-1",
+		deploymentRef: "installation-1",
+		catalogRevision: "v1",
+		templateId: "pi",
+		targetImageDigest: hash("b"),
+		validationRef: "validation-1",
+		servicePrincipalRef: "row-publisher",
+		authorizationRevision: "row-1",
+		expiresAt: "2099-01-01T00:00:00.000Z",
+		expectedPreviousPublicationId: null,
+		operatorIds: ["operator-1"],
+	};
+	let record;
+	const sent = [];
+	const request = publicationPhaseRequest({
+		config: {
+			loadBinding: async () => explicit,
+			serviceAuthentication: { currentKey: async () => "row-key-fixture" },
+		},
+		createTransport: () => ({
+			request: async (request) => {
+				sent.push(new URL(request.url).pathname.split("/").at(-1));
+				if (!record) return new Response(null, { status: 503 });
+				const status = request.method === "GET" ? record : "active";
+				return Response.json(
+					{ publicationId: "pi-1", status, counts: {} },
+					{ status: request.method === "GET" ? 200 : 202 },
+				);
+			},
+		}),
+		parseStatus: (value) => value,
+		deployment: {
+			run: "47900000001",
+			attempt: "1",
+			approval: "skipped",
+			version: "v0.1.26",
+		},
+	});
+	const never = () => assert.fail("the deploy check never waits");
+	// The row binds the target, but without its prepared record this deploy cannot prepare it.
+	await assert.rejects(
+		runPublicationPhase("check", plan, request, never, true),
+		/^Error: PRODUCTION_PUBLICATION_AUTHORITY_UNAVAILABLE$/u,
+	);
+	assert.deepEqual(sent, ["status-automatic"]);
+	// A record its administrator already prepared is reused under the same ID and activated.
+	record = "prepared";
+	sent.length = 0;
+	assert.deepEqual(
+		await runPublicationPhase("check", plan, request, never, true),
+		[{ publicationId: "pi-1", status: "prepared", counts: {} }],
+	);
+	const [activated] = await runPublicationPhase(
+		"activate",
+		plan,
+		request,
+		never,
+		true,
+	);
+	assert.equal(activated.status, "active");
+	assert.deepEqual(sent, [
+		"status-automatic",
+		"status-automatic",
+		"activate-automatic",
+	]);
 });
 
 test("#5509 AC-3 AC-4 a derived binding is checked without transport and prepared with the run facts only", async () => {
@@ -681,6 +787,8 @@ test("#5509 AC-3 AC-4 a derived binding is checked without transport and prepare
 		offline({ ...derived, targetImageDigest: hash("c") }),
 		/does not match Helm target/,
 	);
+	// A per-ID row cannot be prepared by the deploy, so it does not pass as a binding to prepare.
+	await assert.rejects(offline(explicit), /not derived by the deployment/);
 	const bound = await offline(derived);
 	assert.deepEqual(bound, { bound: true });
 	assert.ok(!JSON.stringify(bound).includes(key));
@@ -702,6 +810,26 @@ test("#5509 AC-3 AC-4 a derived binding is checked without transport and prepare
 		],
 	]);
 	assert.ok(!JSON.stringify(sent).includes(key));
+	// The preparation deadline also ends the request.
+	let aborted;
+	await publicationPhaseRequest({
+		config: {
+			loadBinding: async () => derived,
+			serviceAuthentication: { currentKey: async () => key },
+		},
+		createTransport: () => ({
+			request: async (request) => {
+				aborted = request.signal.aborted;
+				return Response.json(
+					{ publicationId: "pi-1", status: "prepared", counts: {} },
+					{ status: 202 },
+				);
+			},
+		}),
+		parseStatus: (value) => value,
+		deployment,
+	})("prepare", item, undefined, AbortSignal.abort());
+	assert.equal(aborted, true);
 	// Only the deploy executor prepares, and only a deployment-derived binding.
 	await assert.rejects(
 		phase(derived)("prepare", item),

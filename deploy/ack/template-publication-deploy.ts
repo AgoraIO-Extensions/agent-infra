@@ -80,6 +80,7 @@ type PhaseRequest = (
 	command: PublicationCommand,
 	item: PublicationPlanItem,
 	cursor?: string | null,
+	signal?: AbortSignal,
 ) => Promise<PublicationPhaseResult>;
 type CurrentKey = () => Promise<TemplatePublicationServiceKeyV1>;
 type PublicationAuthentication = {
@@ -118,8 +119,8 @@ export type PublicationDeployment = {
 	approval: string;
 	version: string;
 };
-// Workflow Spec §10.3.3: the deploy executor confirms each preparation within 5 minutes.
-export const publicationPrepareWait = { intervalMs: 10_000, polls: 30 } as const;
+// Workflow Spec §10.3.3: the deploy executor confirms each preparation within 5 minutes, requests included.
+export const publicationPrepareWait = { intervalMs: 10_000, budgetMs: 300_000 } as const;
 
 function catalog(
 	values: HelmValues,
@@ -400,19 +401,28 @@ async function readable(read: () => Promise<PublicationPhaseResult>) {
 	}
 }
 
-/** Retries every interval and stops with the fixed code once the wait is over. */
+/**
+ * Retries every interval under one deadline that also bounds each request, and stops with the fixed
+ * code once it has passed; a result that arrives after the deadline is not confirmed.
+ */
 async function waitFor<T>(
-	attempt: () => Promise<T>,
+	attempt: (signal: AbortSignal) => Promise<T>,
 	wait: (milliseconds: number) => Promise<unknown>,
 	code: string,
+	now: () => number,
 ): Promise<T> {
-	for (let waits = 0; ; waits++) {
+	const deadline = now() + publicationPrepareWait.budgetMs;
+	for (;;) {
+		let result: { value: T } | undefined;
 		try {
-			return await attempt();
-		} catch {
-			if (waits === publicationPrepareWait.polls) throw new Error(code);
-		}
-		await wait(publicationPrepareWait.intervalMs);
+			result = {
+				value: await attempt(AbortSignal.timeout(Math.max(1, deadline - now()))),
+			};
+		} catch {}
+		const remaining = deadline - now();
+		if (remaining <= 0) throw new Error(code);
+		if (result) return result.value;
+		await wait(Math.min(publicationPrepareWait.intervalMs, remaining));
 	}
 }
 
@@ -422,6 +432,7 @@ export async function runPublicationPhase(
 	request: PhaseRequest,
 	wait: (milliseconds: number) => Promise<unknown> = sleep,
 	deploy = false,
+	now: () => number = Date.now,
 ) {
 	if (!["check", "activate", "status"].includes(phase))
 		throw new Error("invalid publication phase");
@@ -432,18 +443,17 @@ export async function runPublicationPhase(
 		// It prepares a record that is still absent and activates a prepared one under the same ID.
 		const authorized = deploy && !item.retiring && !item.successorOf;
 		if (phase === "check" && authorized) {
-			let existing = item.change
-				? undefined
-				: await readable(() => request("status", item));
-			if (!existing) {
+			// A readable record is reused under its ID. Without one, this deploy must be able to prepare
+			// the ID itself, so only a binding derived from the standing identity passes.
+			const existing = await readable(() =>
+				request(item.change ? "prepared-status" : "status", item),
+			);
+			if (!existing)
 				try {
 					await request("binding", item);
 				} catch {
 					throw new Error("PRODUCTION_PUBLICATION_AUTHORITY_UNAVAILABLE");
 				}
-				if (item.change)
-					existing = await readable(() => request("prepared-status", item));
-			}
 			if (
 				existing &&
 				existing.status !== "prepared" &&
@@ -458,11 +468,16 @@ export async function runPublicationPhase(
 		let result =
 			phase === "activate" && authorized
 				? await waitFor(
-						async () =>
-							(await readable(() => request("status", item))) ??
-							requireStatus(await request("prepare", item)),
+						async (signal) =>
+							(await readable(() =>
+								request("status", item, undefined, signal),
+							)) ??
+							requireStatus(
+								await request("prepare", item, undefined, signal),
+							),
 						wait,
 						"PRODUCTION_PUBLICATION_PREPARE_UNCONFIRMED",
+						now,
 					)
 				: requireStatus(
 						await request(
@@ -561,6 +576,7 @@ export async function publicationControlRequest(
 	}) => PublicationTransport,
 	cursor: string | null = null,
 	body: unknown = { schemaVersion: 1 },
+	signal?: AbortSignal,
 ) {
 	const id = binding.publicationId;
 	const read =
@@ -597,7 +613,10 @@ export async function publicationControlRequest(
 			method: read ? "GET" : "POST",
 			headers,
 			redirect: "error",
-			signal: AbortSignal.timeout(30_000),
+			// A caller's deadline (the preparation wait) also ends the request.
+			signal: signal
+				? AbortSignal.any([AbortSignal.timeout(30_000), signal])
+				: AbortSignal.timeout(30_000),
 			body: read ? undefined : JSON.stringify(body),
 		}),
 	);
@@ -611,7 +630,7 @@ export function publicationPhaseRequest({
 	parseStatus,
 	deployment,
 }: PublicationPhaseOptions): PhaseRequest {
-	return async (command, item, cursor) => {
+	return async (command, item, cursor, signal) => {
 		const successor = await config.loadBinding(item.publicationId);
 		// Workflow Spec §10.3.3: the API fixes a derived binding's validation and predecessor when it prepares.
 		const fixed = "authority" in successor ? undefined : successor;
@@ -628,6 +647,9 @@ export function publicationPhaseRequest({
 		)
 			throw new Error("mounted publication does not match Helm target");
 		if (command === "binding") {
+			// Without a record this deploy prepares the ID, which needs a binding derived from the standing identity.
+			if (!("authority" in successor))
+				throw new Error("mounted publication is not derived by the deployment");
 			if (!(Date.parse(successor.expiresAt) > Date.now()))
 				throw new Error("mounted publication authorization expired");
 			return { bound: true };
@@ -686,6 +708,7 @@ export function publicationPhaseRequest({
 			(options) => createTransport({ ...options, fetch: send }),
 			cursor,
 			command === "prepare" ? { schemaVersion: 1, deployment } : undefined,
+			signal,
 		);
 		if (
 			command === "activate" &&

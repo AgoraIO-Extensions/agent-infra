@@ -3,6 +3,8 @@ import {
 	type standardTemplateRegistrationActions,
 	type TemplatePublicationBindingV1,
 	TemplatePublicationBindingV1Schema,
+	type TemplatePublicationDeploymentPrepareV1,
+	TemplatePublicationDeploymentPrepareV1Schema,
 	type TemplatePublicationLeaseV1,
 	TemplatePublicationLeaseV1Schema,
 	type TemplatePublicationServiceIdentityV1,
@@ -199,14 +201,15 @@ export class PostgresTemplatePublicationsV1 {
 
 	/**
 	 * Prepares a record once. A deployment-derived publication is prepared by the deploy executor's service
-	 * identity (workflow Spec §10.3.3): its request nonce is consumed with the record, and the audit keeps the run facts.
+	 * identity (workflow Spec §10.3.3): its request nonce is consumed with the record, and the record and its
+	 * audit event keep the run facts of the first preparation; a retry under the same ID does not replace them.
 	 */
 	async prepare(
 		bindingInput: TemplatePublicationBindingV1,
 		approvedBy: string,
 		service?: {
 			readonly identity: TemplatePublicationServiceIdentityV1;
-			readonly deployment: Readonly<Record<string, string>>;
+			readonly deployment: TemplatePublicationDeploymentPrepareV1["deployment"];
 		},
 	) {
 		const binding = TemplatePublicationBindingV1Schema.parse(bindingInput);
@@ -221,8 +224,8 @@ export class PostgresTemplatePublicationsV1 {
 				if (existing.request_digest !== requestDigest)
 					throw new TemplatePublicationStoreError("conflict");
 			} else {
-				await sql`insert into platform.template_publications(id,template_id,binding,request_digest,approved_by)
-					values(${binding.publicationId},${binding.templateId},${sql.json(binding)},${requestDigest},${approvedBy})`;
+				await sql`insert into platform.template_publications(id,template_id,binding,request_digest,approved_by,deployment)
+					values(${binding.publicationId},${binding.templateId},${sql.json(binding)},${requestDigest},${approvedBy},${service ? sql.json(service.deployment) : null})`;
 				await sql`insert into platform.audit_events(id,trace_id,actor_type,actor_id,action,target_type,target_id,outcome,details)
 					values(${randomUUID()},${binding.publicationId},${service ? "service" : "user"},${approvedBy},'standard_template.publication.prepared',
 					'template_publication',${binding.publicationId},'succeeded',${sql.json({ authorizationRevision: binding.authorizationRevision, templateId: binding.templateId, targetImageDigest: binding.targetImageDigest, ...(service && { deployment: service.deployment }) })})`;
@@ -247,12 +250,19 @@ export class PostgresTemplatePublicationsV1 {
 
 	async binding(publicationId: string) {
 		const [row] = await this
-			.sql`select binding,approved_by,status from platform.template_publications where id=${publicationId}`;
+			.sql`select binding,approved_by,status,deployment from platform.template_publications where id=${publicationId}`;
 		if (!row) throw new TemplatePublicationStoreError();
 		return {
 			binding: TemplatePublicationBindingV1Schema.parse(row.binding),
 			approvedBy: String(row.approved_by),
 			status: String(row.status),
+			/** The run facts of the deploy that prepared a deployment-derived record; null for an administrator's. */
+			deployment:
+				row.deployment === null
+					? null
+					: TemplatePublicationDeploymentPrepareV1Schema.shape.deployment.parse(
+							row.deployment,
+						),
 		};
 	}
 

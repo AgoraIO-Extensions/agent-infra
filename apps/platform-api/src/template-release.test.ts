@@ -2557,6 +2557,12 @@ describe("production single-Agent template release over real HTTP and PostgreSQL
 			keyVersion: "standing-1",
 			key: randomBytes(32),
 		};
+		const reader = {
+			...material,
+			principalRef: "completion-reader",
+			keyVersion: "reader-1",
+			key: randomBytes(32),
+		};
 		const app = createProductionSingleAgentTemplateReleaseAppV1({
 			...input,
 			templates: input.templates.map(
@@ -2569,7 +2575,13 @@ describe("production single-Agent template release over real HTTP and PostgreSQL
 					return mounted;
 				},
 				resolveAdministrator: automaticInput().resolveAdministrator,
-				serviceAuthentication: { currentKey: async () => material },
+				serviceAuthentication: {
+					currentKey: async () => material,
+					completedStatusReader: async () => ({
+						material: reader,
+						expiresAt: automaticExpiresAt,
+					}),
+				},
 			} as unknown as AutomaticTemplatePublicationInputV1,
 		});
 		const signed: Request[] = [];
@@ -2584,7 +2596,13 @@ describe("production single-Agent template release over real HTTP and PostgreSQL
 				new Request(
 					`https://publication.test/internal/ops/standard-template-releases/${automaticPublicationId}/${operation}`,
 					operation === "status-automatic"
-						? {}
+						? key === reader
+							? {
+									headers: {
+										"x-platform-template-publication-completion": "1",
+									},
+								}
+							: {}
 						: {
 								method: "POST",
 								headers: { "content-type": "application/json" },
@@ -2597,6 +2615,7 @@ describe("production single-Agent template release over real HTTP and PostgreSQL
 			send,
 			signed,
 			material,
+			reader,
 			mount: (change: Record<string, unknown> | undefined) => {
 				mounted = change === undefined ? undefined : { ...facts, ...change };
 			},
@@ -2630,11 +2649,25 @@ describe("production single-Agent template release over real HTTP and PostgreSQL
 				publicationId: automaticPublicationId,
 				status: "prepared",
 			});
+			// A lost response is confirmed under the same ID by a later run; the first run's facts stay.
+			expect(
+				(
+					await send("prepare-automatic", {
+						...deploymentRun,
+						deployment: {
+							...deploymentRun.deployment,
+							run: "47900000002",
+							attempt: "2",
+						},
+					})
+				).status,
+			).toBe(202);
 			const [record] = await db.unsafe(
-				"select binding,approved_by from platform.template_publications where id=$1",
+				"select binding,approved_by,deployment from platform.template_publications where id=$1",
 				[automaticPublicationId],
 			);
 			expect(record?.approved_by).toBe("deployment-publisher");
+			expect(record?.deployment).toEqual(deploymentRun.deployment);
 			expect(record?.binding).toEqual({
 				schemaVersion: 1,
 				publicationId: automaticPublicationId,
@@ -2665,8 +2698,6 @@ describe("production single-Agent template release over real HTTP and PostgreSQL
 					},
 				},
 			]);
-			// A lost response is confirmed under the same ID by a fresh request.
-			expect((await send("prepare-automatic", deploymentRun)).status).toBe(202);
 			expect((await send("worker-ready", ready)).status).toBe(202);
 			const activated = await send("activate-automatic", {
 				schemaVersion: 1,
@@ -2754,6 +2785,56 @@ describe("production single-Agent template release over real HTTP and PostgreSQL
 				).status,
 			).toBe(403);
 			expect((await send("worker-ready", ready)).status).toBe(202);
+		} finally {
+			await app.close();
+		}
+	});
+	it("#5509 AC-3 a prepared publication stops when the standing authorization expires early or changes revision", async () => {
+		const { app, send, mount, reader } = deploymentPublication();
+		const past = new Date(Date.now() - 1_000).toISOString();
+		const activate = () => send("activate-automatic", { schemaVersion: 1 });
+		try {
+			expect((await send("prepare-automatic", deploymentRun)).status).toBe(202);
+			// The record keeps its own deadline; the standing identity now ends earlier.
+			mount({ expiresAt: past });
+			expect((await send("worker-ready", ready)).status).toBe(403);
+			expect((await send("prepare-automatic", deploymentRun)).status).toBe(403);
+			expect((await send("status-automatic")).status).toBe(403);
+			// A new authorization revision does not carry over the record prepared under the old one.
+			mount({ authorizationRevision: "deployment-2" });
+			expect((await send("worker-ready", ready)).status).toBe(403);
+			expect((await send("prepare-automatic", deploymentRun)).status).toBe(403);
+			expect((await send("status-automatic")).status).toBe(403);
+			// A shortened deadline that has not passed still authorizes the record.
+			mount({ expiresAt: new Date(Date.now() + 120_000).toISOString() });
+			expect((await send("worker-ready", ready)).status).toBe(202);
+			mount({ expiresAt: past });
+			expect((await activate()).status).toBe(403);
+			mount({ authorizationRevision: "deployment-2" });
+			expect((await activate()).status).toBe(403);
+			const status = async () =>
+				(
+					await db.unsafe(
+						"select status from platform.template_publications where id=$1",
+						[automaticPublicationId],
+					)
+				)[0]?.status;
+			expect(await status()).toBe("prepared");
+			mount({});
+			expect((await activate()).status).toBe(202);
+			// After the execution window only the separate reader sees a completed summary.
+			await db.unsafe(
+				"update platform.template_publications set status='completed' where id=$1",
+				[automaticPublicationId],
+			);
+			mount({ expiresAt: past });
+			expect((await send("status-automatic", undefined, reader)).status).toBe(
+				200,
+			);
+			mount({ expiresAt: past, authorizationRevision: "deployment-2" });
+			expect((await send("status-automatic", undefined, reader)).status).toBe(
+				403,
+			);
 		} finally {
 			await app.close();
 		}

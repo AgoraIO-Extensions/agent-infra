@@ -157,8 +157,8 @@ smoke 通过后，执行器准备每个新 ID 并激活，再执行 `verify`。
 | `deploymentRef` | 生产安装身份，等于各模板验证回执的 `adoption.target.installationId` |
 | `principalRef`、`issuer`、`keyVersion` | 新的发布服务主体与签名密钥标识，均匹配 `^[A-Za-z0-9._~:-]{1,128}$` |
 | `keyBase64` | 新生成的 32–128 字节随机密钥的标准 base64，不复用任何已有行的密钥 |
-| `authorizationRevision` | 本次授权的修订标识，格式同上 |
-| `expiresAt` | ISO 8601 时刻，按准备的发布需要持续的时间设定；准备后的记录沿用准备时的值 |
+| `authorizationRevision` | 本次授权的修订标识，格式同上；更换后，按原修订准备、尚未完成的发布不再被接受 |
+| `expiresAt` | ISO 8601 时刻，按准备的发布需要持续的时间设定；准备后的记录沿用准备时的值，常设身份提前到期后记录也不再被接受 |
 | `completedStatusReader` | `principalRef`、`issuer`、`keyVersion`、`keyBase64` 与 `expiresAt`；主体与密钥都不同于上面的发布主体 |
 | `revokedPublicationIds` | 可选的 ID 列表，列出的发布不再被接受 |
 
@@ -186,8 +186,8 @@ kubectl -n agent-infra get secret "$SECRET_NAME" -o jsonpath="{.data.${SECRET_KE
 
 | 原因 | 处理 |
 | --- | --- |
-| `PRODUCTION_PUBLICATION_AUTHORITY_UNAVAILABLE` | Helm 未写入：没有与本次目录一致、未过期的常设发布身份，或该 ID 已撤销；按上文供给或续期后重跑同一 `version`，已采用的测量复用 |
-| `PRODUCTION_PUBLICATION_PREPARE_UNCONFIRMED` | Helm 已升级，5 分钟内没有确认准备，存量 Agent 仍在原镜像；查明 API 状态后重跑同一 `version`，执行器按原 ID 继续准备与激活 |
+| `PRODUCTION_PUBLICATION_AUTHORITY_UNAVAILABLE` | Helm 未写入：没有与本次目录一致、未过期的常设发布身份，该 ID 已撤销，或该 ID 只有逐 ID 绑定却没有已准备的记录；按上文供给或续期后重跑同一 `version`，已采用的测量复用 |
+| `PRODUCTION_PUBLICATION_PREPARE_UNCONFIRMED` | Helm 已升级，5 分钟内（请求耗时计入）没有确认准备，存量 Agent 仍在原镜像；查明 API 状态后重跑同一 `version`，执行器按原 ID 继续准备与激活 |
 | `DEPLOY_PUBLICATION_IDS_INVALID` | 部署仓库 values 中的发布设置不可读，或无法从发布回执的版本选择发布 ID；核对 `values-prod.yaml` 与 `values-generic-chart-prod.yaml`，或改用正式 tag |
 | 激活时 `PRODUCTION_PUBLICATION_CHANNEL_UNAVAILABLE` | API 拒绝激活：授权过期、ID 已撤销，或绑定在准备后改变；核对后按上节续做，绑定已改变时同一版本不能换 ID，须发布新 tag |
 

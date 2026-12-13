@@ -824,12 +824,14 @@ OCI 同步、ECI 拉取与启动、真实网络结果及 A/B 恢复与 TLS/API �
   并沿用已有记录，不产生第二个发布；不同版本得到不同 ID。
 - **常设发布身份**：集群安装方在现有发布授权 Secret 中一次性供给部署级常设发布身份，包括服务主体、签名密钥、授权修订、有效期、安装身份与
   完成状态读取者，之后不再为新 ID 追加绑定。API、Worker 与执行器按已部署 Helm revision 的模板目录推导每个发布 ID 的绑定；Secret 中已有的
-  逐 ID 绑定照常优先使用。执行器对该 Secret 仍只有具名 `get`。Plan 的门禁与 Apply 写入 Helm 前的完整复检核对每个新 ID 都能推导出与本次
-  目录一致、未过期的绑定，否则以 `PRODUCTION_PUBLICATION_AUTHORITY_UNAVAILABLE` 停止；同 ID 已有可读记录时须为 prepared。
+  逐 ID 绑定照常优先使用。执行器对该 Secret 仍只有具名 `get`。Plan 的门禁与 Apply 写入 Helm 前的完整复检先读每个 ID 的记录：新 ID 的
+  可读记录须为 prepared，未变化的 ID 也可已开始，均按原 ID 接续；没有可读记录时须能由常设身份推导出与本次目录一致、未过期的绑定，只有
+  逐 ID 绑定的 ID 不能由本次 `deploy` 准备。不满足时以 `PRODUCTION_PUBLICATION_AUTHORITY_UNAVAILABLE` 停止。
 - **准备与激活**：Helm 升级与 smoke 通过后，执行器以常设身份经既有 TLS 签名通道请求准备每个新 ID。API 只接受其已部署目录中的 ID 与目标，
-  按模板当前就绪状态计算验证引用，以当前目录中该模板的发布为前一发布 ID；准备记录与审计事件记录派单运行与 attempt、审批结果和版本。
-  随后执行器按工程 Spec §10.4.2 以 CAS 激活，激活被拒绝时不换 key 重试。准备 5 分钟内未确认时以
-  `PRODUCTION_PUBLICATION_PREPARE_UNCONFIRMED` 停止，不激活。重跑同一版本时，已部署的同一 ID 若尚无记录或仍为 prepared，`deploy` 按原 ID
+  按模板当前就绪状态计算验证引用，以当前目录中该模板的发布为前一发布 ID；准备记录与审计事件记录派单运行与 attempt、审批结果和版本，
+  同 ID 重试保留首次准备的事实。随后执行器按工程 Spec §10.4.2 以 CAS 激活，激活被拒绝时不换 key 重试。确认准备的 5 分钟是同一个截止
+  时间，状态与准备请求的耗时和重试间隔都计入；截止前未确认（含截止后才返回的结果）时以 `PRODUCTION_PUBLICATION_PREPARE_UNCONFIRMED`
+  停止，不激活。重跑同一版本时，已部署的同一 ID 若尚无记录或仍为 prepared，`deploy` 按原 ID
   继续准备与激活；已准备、激活未完成的运行也可按「部署后发布续做」接续。执行器只在进程内存中使用签名材料，不写入磁盘、日志、回执或 Artifact。
 - **停止发布**：生产不提供按 ID 的撤销。需要停止某个发布时，集群安装方把该 ID 列入常设身份的 `revokedPublicationIds`，或移除常设身份，
   API 随即拒绝相应发布的请求。跨模板镜像的 `rollback` 仍按既有规则拒绝，修复以新版本前进发布。

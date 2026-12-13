@@ -142,6 +142,21 @@ export function createAutomaticTemplatePublicationAppV1(
 		deploymentBindings.add(binding);
 		return binding;
 	}
+	// Engineering Spec §10.4.2: after preparation every request re-checks the current standing authorization
+	// against the record; a changed authorization revision or an expired standing identity ends the publication.
+	// A completed summary has its own reader grant and is read after the execution window.
+	function preparedDeploymentBinding(
+		facts: TemplatePublicationDeploymentBindingV1,
+		record: TemplatePublicationBindingV1,
+		completion = false,
+	) {
+		if (
+			facts.authorizationRevision !== record.authorizationRevision ||
+			(!completion && !(Date.parse(facts.expiresAt) > Date.now()))
+		)
+			throw new TemplatePublicationStoreError("not_authorized");
+		return completeDeploymentBinding(facts, record);
+	}
 	async function preparedRecord(publicationId: string) {
 		try {
 			return await store.binding(publicationId);
@@ -154,13 +169,17 @@ export function createAutomaticTemplatePublicationAppV1(
 			throw error;
 		}
 	}
-	async function bindingFor(publicationId: string) {
+	async function bindingFor(publicationId: string, completion = false) {
 		const loaded = await loadedBinding(publicationId);
 		if (!loaded.deployment) return loaded.binding;
 		const original = await store.binding(publicationId);
 		if (original.approvedBy !== loaded.deployment.servicePrincipalRef)
 			throw new TemplatePublicationStoreError("not_authorized");
-		return completeDeploymentBinding(loaded.deployment, original.binding);
+		return preparedDeploymentBinding(
+			loaded.deployment,
+			original.binding,
+			completion,
+		);
 	}
 	/** The readiness revision of the adopted validation the API serves for this target. */
 	async function currentValidationRef(
@@ -355,17 +374,16 @@ export function createAutomaticTemplatePublicationAppV1(
 		const prepared = await preparedRecord(publicationId);
 		if (prepared && prepared.approvedBy !== facts.servicePrincipalRef)
 			throw new TemplatePublicationStoreError("not_authorized");
-		const binding = completeDeploymentBinding(
-			facts,
-			prepared?.binding ?? {
-				validationRef: await currentValidationRef(facts),
-				expectedPreviousPublicationId: await store.catalogPublication(
-					facts.templateId,
-				),
-				authorizationRevision: facts.authorizationRevision,
-				expiresAt: facts.expiresAt,
-			},
-		);
+		const binding = prepared
+			? preparedDeploymentBinding(facts, prepared.binding)
+			: completeDeploymentBinding(facts, {
+					validationRef: await currentValidationRef(facts),
+					expectedPreviousPublicationId: await store.catalogPublication(
+						facts.templateId,
+					),
+					authorizationRevision: facts.authorizationRevision,
+					expiresAt: facts.expiresAt,
+				});
 		await service(request, publicationId, "prepare", identity, binding);
 		return store.prepare(binding, binding.servicePrincipalRef, {
 			identity: nonce,
@@ -640,11 +658,11 @@ export function createAutomaticTemplatePublicationAppV1(
 		async (context) => {
 			try {
 				const publicationId = context.req.param("publicationId");
-				const binding = await bindingFor(publicationId);
-				if (
+				const completion =
 					context.req.header("x-platform-template-publication-completion") ===
-					"1"
-				)
+					"1";
+				const binding = await bindingFor(publicationId, completion);
+				if (completion)
 					return context.json(
 						await completedSummary(context.req.raw, binding),
 						200,

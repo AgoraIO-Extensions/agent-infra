@@ -24,7 +24,7 @@ digest）在受保护的生产 `deploy` 中已经由派单、评审过的版本�
 2. 受保护的生产 `deploy` 即授权该版本官方模板的发布。集群安装方在现有发布授权 Secret 中一次性供给部署级常设发布身份；API、Worker 与
    执行器按已部署 Helm revision 的模板目录推导每个 ID 的绑定，不再逐 ID 追加。
 3. Helm 升级与 smoke 通过后，执行器以常设身份签名请求准备。API 只接受其已部署目录中的 ID 与目标，自行计算验证引用、以当前目录取前一
-   发布 ID，在审计中记录派单运行、attempt、审批结果与版本；执行器随后以 CAS 激活。
+   发布 ID，在发布记录与审计中记录派单运行、attempt、审批结果与版本；执行器随后以 CAS 激活。
 4. 生产不提供按 ID 的撤销：停止发布改为把 ID 列入常设身份的 `revokedPublicationIds` 或移除常设身份，修复以新版本前进发布。管理员
    prepare 与 revoke 路由只留给隔离安装，生产不再渲染 `publicationAdminIngress`。
 5. 删除 `publication_prepare`、`publication_forward` 输入、只服务两阶段的执行器代码，以及工程 Spec §4.1.1 的 `--no-hooks` 例外。
@@ -41,7 +41,9 @@ digest）在受保护的生产 `deploy` 中已经由派单、评审过的版本�
 ## Consequences
 
 - 集群安装方须在合入后第一次含模板变化的生产 `deploy` 之前供给常设发布身份；缺少时 Plan 与 Apply 在写入 Helm 前以
-  `PRODUCTION_PUBLICATION_AUTHORITY_UNAVAILABLE` 停止。Secret 中已有的逐 ID 绑定照常优先使用。
+  `PRODUCTION_PUBLICATION_AUTHORITY_UNAVAILABLE` 停止。Secret 中已有的逐 ID 绑定照常优先使用，但只能接续已准备的记录。
+- 更换常设身份的 `authorizationRevision` 或让它提前到期，会停止按原修订准备、尚未完成的发布。
+- Platform DB 为发布记录增加保存运行事实的列（单向迁移），含本变更的版本经既有迁移审批上线。
 - 常设身份签名的请求只能作用于 API 自己已部署目录中的 ID 与目标；持有该密钥不能选择任意镜像或 Agent。
 - 同一版本的 ID 固定；准备未确认时重跑同一版本会按原 ID 继续。对较旧版本重新 `deploy` 会复用它原来的 ID，原记录已被取代时不能再次发布，
   回到旧镜像须发布新 tag。
