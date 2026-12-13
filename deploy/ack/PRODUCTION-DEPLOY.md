@@ -78,7 +78,7 @@ Plan 与 Apply 的分工见[工作流 Spec §10.3.4](../../docs/architecture/SPE
 
 部署仓库已提交 `agent-infra/.secrets/prod/release-config/<App source SHA>/image-bindings.json` 时，执行器照常使用该文件。
 文件不存在时，`diff` 与 `deploy` 在渲染前于本次检出中生成，新 tag 不再需要为镜像绑定提交部署仓库 PR；
-发布 ID 仍经部署仓库提交。生成规则见
+标准模板发布 ID 见下文「标准模板发布」。生成规则见
 [工作流 Spec §10.3](../../docs/architecture/SPEC-ai-native-development-workflow.md#103-生产部署执行器)「部署输入」。
 
 生成时，回执的 `imageBindings` 记录底稿 revision（`baseRevision`）及其 App source（`baseSourceSha`）、生成文件的 SHA-256 与
@@ -111,19 +111,13 @@ API、Worker 行数，Summary 显示为 `Image bindings` 一行；使用部署�
 | --- | --- |
 | `DEPLOY_RETAINED_TEMPLATES_INVALID` | 已部署 revision 的模板发布格式不符；或其 `deploymentRelease` 不带密钥基准元数据，不能作为补齐的底稿；或其密钥基准不可读、基准中的记录格式不符；或部署仓库已提交本次 App source 的记录文件。第一种在部署仓库提交该发布的 `releases/templates/<SHA>.json` 并列入 `lane.json`；第二种先完成一次带基准的部署，例如 `rollback` 到带基准的 revision；第三种由部署负责人核查密钥基准；第四种删除部署仓库中的该记录文件 |
 
-## 退场具名旧预检接收者
+## 具名 Agent 卷回收
 
-发布负责人在私有 Helm 仓库当前 main 的 `agent-infra/environments/prod/legacy-preflight-retirement.json`
-声明 `clusterUid`、`namespaceUid` 和 `installationId` 三项 UUID。此入口使用现行直接 OIDC
-身份。运行 `retirement-plan` 时，`retirement_target` 留空检查两项，或指定 `opencode`、`pi`
-检查其中一项。读取该运行的 `deploy-plan-receipt-1`，向用户呈现具体目标、保留对象、原运行证据和风险。
-
-用户确认该制品后，发布负责人单独派发 `retirement-apply`，将 `retirement_plan` 设为
-`run/attempt/artifact-id/sha256-hex`，其中摘要为原生制品 SHA-256 的 64 位十六进制值。
-Apply 继续走 `production-approval`。执行器按 Spec §10.3「具名旧预检接收者退场」核对源码、环境提交和目标，不符时拒绝。若已预留记录，
-执行器会在确认没有发出删除时保留此次未发送证据，允许生成新 Plan 并重新确认，原制品不可复用。
-若删除已开始，或执行器无法证实未发送，按 Apply 回执和原 UID 只读查证。预检结果库拒绝同一 UID 的后续删除。
-如果同批另一项尚未开始，可用独立的只读 Plan 核对该项。验收负责人复核原 UID 与保留证据。
+Agent 卷回收不在本 workflow 中运行。发布负责人从受保护 `main` 派发
+[`maintain-agent-volumes.yml`](../../.github/workflows/maintain-agent-volumes.yml)，规则见
+[工作流 Spec §10.3.5](../../docs/architecture/SPEC-ai-native-development-workflow.md#1035-具名-agent-卷回收维护)，命令与材料见
+[Agent 卷回收操作说明](../../docs/architecture/AGENT-volume-reclamation-deployment.md#已获批生产批次)。它的 Plan 与 Apply 使用下文
+「一次性配置」中的 `production` 与 `production-approval` Environment；Apply 与 `deploy`、`rollback`、`accept` 共用 `deploy-production` 队列。
 
 ## 续做已应用部署的模板发布
 
@@ -143,52 +137,69 @@ revision 证明部署来源，回读现有服务和模板发布状态。Apply �
 这些查询限定到原发布记录。远程 verify 仍读取运行中的 Worker 配置。生产身份缺少现有远程
 验证能力时，在激活前停止。中途结果不明时保留已查到的全批状态及尚未接续项。
 
-## 标准模板发布的管理员准备
+下文「标准模板发布」中已准备、激活未完成的运行同样按此续做。
 
-发布负责人使用 [工作流 Spec §10.3.3](../../docs/architecture/SPEC-ai-native-development-workflow.md#1033-标准模板发布的管理员准备与前进发布)
-规定的准备阶段。候选取部署仓库 main 的 `agent-infra/environments/prod/publication-admin-prepare.json`，
-版本与运行配置取该声明绑定的实装 Helm revision。Plan 冻结原记录、渲染差异、实际写集与复用的测量。
-Plan 的受保护日志保存经全部预期 API 副本核对的新授权引用，供外管授权维护方准备材料。
+## 标准模板发布
+
+改变标准模板镜像的 `deploy` 在同一次运行内由执行器完成发布，不需要管理员操作，规则见
+[工作流 Spec §10.3.3](../../docs/architecture/SPEC-ai-native-development-workflow.md#1033-标准模板自动发布)。发布 ID 由版本推导，例如
+`v0.1.26` 的 Codex 为 `v0-1-26-codex`，新 tag 不再为发布 ID 提交部署仓库 PR。Apply 开始写入前在运行日志列出本次发布的 ID；Helm 升级与
+smoke 通过后，执行器准备每个新 ID 并激活，再执行 `verify`。
+
+### 部署级常设发布身份
+
+集群安装方在第一次用含本规则的版本部署之前，一次性在 `agent-infra` namespace 的现有发布授权 Secret（生产值中
+`automaticTemplatePublication.secretRef` 指向的 `publications.json`）顶层增加 `deployment` 对象，保留 `schemaVersion` 与已有的
+`publications` 行不变：
+
+| 字段 | 要求 |
+| --- | --- |
+| `deploymentRef` | 生产安装身份，等于各模板验证回执的 `adoption.target.installationId` |
+| `principalRef`、`issuer`、`keyVersion` | 新的发布服务主体与签名密钥标识，均匹配 `^[A-Za-z0-9._~:-]{1,128}$` |
+| `keyBase64` | 新生成的 32–128 字节随机密钥的标准 base64，不复用任何已有行的密钥 |
+| `authorizationRevision` | 本次授权的修订标识，格式同上；更换后，按原修订准备、尚未完成的发布不再被接受 |
+| `expiresAt` | ISO 8601 时刻，按准备的发布需要持续的时间设定；准备后的记录沿用准备时的值，常设身份提前到期后记录也不再被接受 |
+| `completedStatusReader` | `principalRef`、`issuer`、`keyVersion`、`keyBase64` 与 `expiresAt`；主体与密钥都不同于上面的发布主体 |
+| `revokedPublicationIds` | 可选的 ID 列表，列出的发布不再被接受 |
+
+材料只经集群安装方的受保护渠道写入，不进入 GitHub、部署仓库、日志或回执。写入后，以 `SECRET_NAME`、`SECRET_KEY` 取 `secretRef` 的
+`name` 与 `key`，用当前 kubeconfig 在管道中核对结构，只输出结论：
 
 ```bash
-gh workflow run deploy-production.yml --ref main -f command=deploy -f publication_prepare=true
+kubectl -n agent-infra get secret "$SECRET_NAME" -o jsonpath="{.data.${SECRET_KEY//./\\.}}" \
+  | base64 -d | node -e '
+    const d = JSON.parse(require("node:fs").readFileSync(0, "utf8")).deployment ?? {};
+    const ref = (v) => typeof v === "string" && /^[A-Za-z0-9._~:-]{1,128}$/.test(v);
+    const key = (v) => typeof v === "string" && Buffer.from(v, "base64").length >= 32 && Buffer.from(v, "base64").length <= 128;
+    const r = d.completedStatusReader ?? {};
+    const ok = ["deploymentRef", "principalRef", "issuer", "keyVersion", "authorizationRevision"].every((k) => ref(d[k])) &&
+      key(d.keyBase64) && Date.parse(d.expiresAt) > Date.now() && ["principalRef", "issuer", "keyVersion"].every((k) => ref(r[k])) &&
+      key(r.keyBase64) && Date.parse(r.expiresAt) > Date.now() && r.principalRef !== d.principalRef && r.keyBase64 !== d.keyBase64 &&
+      (d.revokedPublicationIds === undefined || Array.isArray(d.revokedPublicationIds));
+    console.log(ok ? "deployment publication identity: ok" : "deployment publication identity: invalid");'
 ```
 
-Apply 回读本次 Plan 制品并核对审批后，记录
-`Approved administrator plan is verified. Waiting for the reviewed authority append before opening the route.`。
-外管授权维护方在此时沿原入口追加新 ID 的绑定，操作人名单只填原批准人，并保留已有记录。
-Apply 最多等待 25 分钟，核对全部 API 副本装载的单人名单、实际绑定和原管理员资格后安装入口。
-收到 `Approved administrator route and authority are verified. The original administrator may now prepare the new publication.`
-后，原管理员经实际 origin、TLS 和源网络向回执中的 Exact 路径提交准备请求。
-Apply 再以最多 25 分钟只读查询该 ID，核对原四项与冻结基线，
-并回读新记录的 prepared、WorkerReady 和计数。准备成功以当前 Apply 的最终验证与原生回执为准。
-Helm 升级失败时，回执另记已采用基线恢复情况及候选 ConfigMap 是否残留。没有可读证据时标记为未确认。
-
-## 标准模板前进发布
-
-管理员准备完成后，发布负责人将已评审的 `agent-infra/environments/prod/publication-forward.json` 和
-`agent-infra/values-prod.yaml` 变更合入部署仓库。声明绑定管理员准备 run/attempt、实装 Helm revision、
-App source、SDK digest 和前后 Codex ID。私有 values 只切换 Codex 自动选择，并记录准备阶段已经采用的管理员 ID 列表。
+也可以从受保护 `main` 派发 `production-ops.yml` 由生产 OIDC 身份完成同一供给：
 
 ```bash
-gh workflow run deploy-production.yml --ref main -f command=deploy -f publication_forward=true
+gh workflow run production-ops.yml --ref main -f task=publication-identity
 ```
 
-Plan 从正式准备回执和各就绪 API 的实际目录建立前序，核对现有四项和新 Codex 的绑定及原测量。
-Plan 锁定私有 main，允许独立 p1 的 API 和 Worker 配置并行更新，并精确核对两条获批生产输入路径。
-Plan 和 Apply 在部署写入前使用既有 TLS 签名入口读取原发布状态，并与持久记录核对。
-Apply 经过 `production-approval` 后，在首写前复核同一计划。计划冻结常规 Helm Hook Job 及其 Pod 的实际身份与内容、
-两份迁移账本、目录数据库三个对象的直接授权和桶版本控制，并记录正向和回退的 Helm history 写入。
-Apply 核对迁移 Job 已被替换、桶 Job 成功后已清理，以及三个目录授权对象的 ACL 和其他持久状态与计划一致。
-新选择就绪后，执行器通过既有签名 API 激活仍处于 prepared 的 Codex 新 ID、OpenCode 和 Pi。已开始的发布
-从原操作回读，响应丢失时按原 ID 对账。新 Helm revision 记录首次获批 Plan ZIP 的原生指针。再次派发时，
-执行器验证原审批和 Plan ZIP，按原批准的 Job 身份、两份迁移账本摘要和 ACL 基线复读已采用的 revision，再续做发布。
+它读取现有授权 Secret，取全部已有行共同的 `deploymentRef`，在内存中生成两组新密钥，按原 `resourceVersion` 条件写回并回读，
+只输出 `ok` 与到期时间；已有有效的 `deployment` 时不改动。`task=read-log` 把一份受保护部署日志用派发者给出的 RSA 公钥
+（SPKI DER 的 base64，`recipient` 输入）加密后作为保留一天的制品上传，私钥只在派发者本机解密。
 
-收到 `The new Codex catalog is verified. The original administrator may now revoke the displaced Codex ID through its retained Exact route.`
-后，原管理员经已实装的 Exact 路径提交一次撤销。放行要求发布及各自原 outbox 操作都已完成。
-路径见 Plan 回执的 `forwardPublication.revokePath`。
-响应不明时回查原记录。Apply 最多等待 25 分钟，并核对撤销审计、旧绑定和各发布的终态，再完成只读 verify。
-部分失败与最终 verify 分列于 Apply 回执。
+### 停止发布
+
+生产没有按 ID 的撤销入口。要停止某个发布，集群安装方把它的 ID 加入 `deployment.revokedPublicationIds`，或移除 `deployment` 对象；API
+随即拒绝相应发布的请求。修复以新版本前进发布，跨模板镜像的 `rollback` 仍被拒绝。
+
+| 原因 | 处理 |
+| --- | --- |
+| `PRODUCTION_PUBLICATION_AUTHORITY_UNAVAILABLE` | Helm 未写入：没有与本次目录一致、未过期的常设发布身份，该 ID 已撤销，或该 ID 只有逐 ID 绑定却没有已准备的记录；按上文供给或续期后重跑同一 `version`，已采用的测量复用 |
+| `PRODUCTION_PUBLICATION_PREPARE_UNCONFIRMED` | Helm 已升级，5 分钟内（请求耗时计入）没有确认准备，存量 Agent 仍在原镜像；查明 API 状态后重跑同一 `version`，执行器按原 ID 继续准备与激活 |
+| `DEPLOY_PUBLICATION_IDS_INVALID` | 部署仓库 values 中的发布设置不可读，或无法从发布回执的版本选择发布 ID；核对 `values-prod.yaml` 与 `values-generic-chart-prod.yaml`，或改用正式 tag |
+| 激活时 `PRODUCTION_PUBLICATION_CHANNEL_UNAVAILABLE` | API 拒绝激活：授权过期、ID 已撤销，或绑定在准备后改变；核对后按上节续做，绑定已改变时同一版本不能换 ID，须发布新 tag |
 
 ## 历史撤销回执 bundle
 

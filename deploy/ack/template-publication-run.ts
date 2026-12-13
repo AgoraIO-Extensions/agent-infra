@@ -13,6 +13,7 @@ import {
 	recoverPublicationChannel,
 } from "./publication-channel.ts";
 import {
+	type PublicationDeployment,
 	type PublicationPlanItem,
 	publicationPhaseRequest,
 	renderedPolicy,
@@ -63,7 +64,17 @@ export async function main(args: string[], env = process.env) {
 		if (result.status !== 0) throw new Error();
 		return result.stdout.trim();
 	}
-	return signedPhase(cluster, release, phase, items);
+	return signedPhase(cluster, release, phase, items, publicationDeployment(env.AGENT_INFRA_PUBLICATION_DEPLOYMENT));
+}
+
+/** The production executor's public run facts; their presence makes the deploy authorize its catalog (workflow Spec §10.3.3). */
+export function publicationDeployment(raw: string | undefined): PublicationDeployment | undefined {
+	if (raw === undefined) return undefined;
+	const value = JSON.parse(raw);
+	const keys = ["approval", "attempt", "run", "version"];
+	if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).sort().join() !== keys.join() ||
+		keys.some((key) => typeof value[key] !== "string")) throw new Error();
+	return { run: value.run, attempt: value.attempt, approval: value.approval, version: value.version };
 }
 
 type Cluster = ReturnType<typeof publicationCluster>;
@@ -89,7 +100,7 @@ export async function productionPublicationResume(
 		validationRef: catalog.get(item.publicationId)!.validationRef,
 		...(item.change && { expectedPreviousPublicationId: item.expectedPreviousPublicationId ?? null }),
 	}));
-	const { request, targets } = await signedRequest(cluster, release, candidates);
+	const { request, targets } = await signedRequest(cluster, release, candidates, { derive: true });
 	const verifyStatus = (item: PublicationPlanItem, result: Pick<PublicationObservation, "status">) => {
 		const expected = result.status === "prepared" ? item.expectedPreviousPublicationId ?? null : item.publicationId;
 		if (catalog.get(item.publicationId)?.catalogId !== expected)
@@ -175,14 +186,14 @@ function readRecoveryCatalog(cluster: Cluster, api: ApiDeployment, items: Public
 	return new Map(reference!.map(row => [row.publicationId, row]));
 }
 
-async function signedPhase(cluster: Cluster, release: Release, phase: string, items: PublicationPlanItem[]) {
-	const { request, targets } = await signedRequest(cluster, release, items);
-	return JSON.stringify(await runPublicationPhase(phase, targets, request));
+async function signedPhase(cluster: Cluster, release: Release, phase: string, items: PublicationPlanItem[], deployment?: PublicationDeployment) {
+	const { request, targets } = await signedRequest(cluster, release, items, { deployment, derive: deployment !== undefined });
+	return JSON.stringify(await runPublicationPhase(phase, targets, request, undefined, deployment !== undefined));
 }
 
+// With `derive`, IDs of this catalog without their own row are bound by the deployment's standing identity.
 export async function signedRequest(cluster: Cluster, release: Release, items: PublicationPlanItem[],
-	pin?: { bindingHashes: ReadonlyMap<string, string>; authorityFileSha256: string },
-) {
+	{ deployment, derive = false }: { deployment?: PublicationDeployment; derive?: boolean } = {}) {
 	if (publicationChannel(cluster, release, false) !== "tls") throw new Error();
 	const material = publicationMaterial(cluster, release);
 	const [{ createApiPublicationConfiguration, publicationFetchWithCa }, { createTemplatePublicationServiceTransportV1 }, { TemplatePublicationStatusV1Schema }] =
@@ -196,23 +207,15 @@ export async function signedRequest(cluster: Cluster, release: Release, items: P
 	const configure = createApiPublicationConfiguration as unknown as (
 		file: undefined,
 		read: () => Promise<string>,
+		catalog: unknown[],
 	) => ReturnType<typeof createApiPublicationConfiguration>;
-	const config = configure(undefined, async () => {
-		const authority = await material.readAuthority();
-		if (pin && createHash("sha256").update(authority).digest("hex") !== pin.authorityFileSha256)
-			throw new Error("protected authority changed after adoption");
-		return authority;
-	});
+	const catalog = derive ? items.map(({ templateId, publicationId, imageDigest, catalogRevision, deploymentRef }) =>
+		({ templateId, publicationId, targetImageDigest: imageDigest, catalogRevision, deploymentRef })) : [];
+	// The authority stays in this process's memory; nothing is written to disk.
+	const config = configure(undefined, () => material.readAuthority(), catalog);
 	const request = publicationPhaseRequest({
-		config: {
-			...config,
-			loadBinding: async (id: string) => {
-				const binding = await config.loadBinding(id);
-				if (pin && pin.bindingHashes.get(id) !== createHash("sha256").update(JSON.stringify(binding)).digest("hex"))
-					throw new Error("mounted authority differs from the approved publication");
-				return binding;
-			},
-		},
+		config,
+		deployment,
 		publicationFetch: async () => fetch,
 		createTransport: createTemplatePublicationServiceTransportV1,
 		parseStatus: (payload: unknown) => TemplatePublicationStatusV1Schema.parse(payload),
@@ -226,8 +229,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
 	try {
 		const output = await main(process.argv.slice(2));
 		process.stdout.write(output + "\n");
-	} catch {
-		process.stderr.write("PRODUCTION_PUBLICATION_CHANNEL_UNAVAILABLE\n");
+	} catch (error) {
+		// Only the fixed wait codes leave the process; other errors may name protected material.
+		const code = error instanceof Error && ["PRODUCTION_PUBLICATION_AUTHORITY_UNAVAILABLE", "PRODUCTION_PUBLICATION_PREPARE_UNCONFIRMED"].includes(error.message)
+			? error.message : "PRODUCTION_PUBLICATION_CHANNEL_UNAVAILABLE";
+		process.stderr.write(`${code}\n`);
 		process.exitCode = 1;
 	}
 }

@@ -1045,6 +1045,10 @@ const networkAssertion = Buffer.concat([Buffer.from("\n"), readFileSync(new URL(
 const checksDeclaredNetwork = (bytes) => bytes?.subarray(-networkAssertion.length).equals(networkAssertion);
 const trustedWorkerFields = readFileSync(new URL("./chart/files/worker-network-fields.mjs", import.meta.url));
 const trustedPublication = readFileSync(new URL("./chart/files/template-publication.mjs", import.meta.url));
+// #5509: installations assembled before deployment-derived bindings still mount the previous reviewed module.
+const previousTrustedPublicationSha256 = "21ca8ef64ef338b1f7b9db8b3270839a3c4907f36e6f1ae0e9e45421985dc1f2";
+const trustedCompanion = (bytes) => Buffer.isBuffer(bytes) &&
+	(bytes.equals(trustedPublication) || sha256(bytes) === previousTrustedPublicationSha256);
 
 function workerConfigurationDigest({ bytes, publication, modules = {} }) {
 	if (!checksDeclaredNetwork(bytes))
@@ -1060,7 +1064,7 @@ function workerNetworkModule(spec, source, code, publicationCompanionForImage) {
 	const worker = spec.containers.find((container) => container.name === "platform-worker");
 	const mounted = worker.volumeMounts?.some((m) => m.mountPath?.endsWith("/" + publicationFile));
 	const verifyCompanion = () => {
-		if (source.publication?.equals(trustedPublication) === true &&
+		if (trustedCompanion(source.publication) &&
 			(!publicationCompanionForImage || targetWorkerReleaseMatches(worker.image))) return;
 		const expected = publicationCompanionForImage?.(worker.image);
 		if (publicationCompanionForImage && !expected) workerProofFailure(code, "publication-source");

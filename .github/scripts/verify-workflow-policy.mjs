@@ -5,12 +5,13 @@ import { pathToFileURL } from "node:url";
 import YAML from "yaml";
 import { receiverEnvironment, receiverWorkflow, validReceiverWorkflow } from "./ack-4438-receiver-policy.mjs";
 import { directoryTlsWorkflow, validateDirectoryTlsWorkflow } from "./ack-directory-tls-policy.mjs";
+import { agentVolumeWorkflow, validateAgentVolumeWorkflow } from "./agent-volume-maintenance-policy.mjs";
 
 import { mirrorMinutes, previewPrepareMinutes } from "../../deploy/release/image-mirror-budgets.ts";
 
 import { assemblyEnvironment, assemblyWorkflow, validAssemblyWorkflow } from "./ack-publication-assembly-policy.mjs";
 
-const REQUIRED_WORKFLOWS = ["ack-image-cache.yml", assemblyWorkflow, "auto-merge.yml", "ci-runner-image.yml", "ci-runner.yml", "ci-waiver.yml", "ci.yml", "connection-github-e2e.yml", "daily-gate.yml", "deploy-preview.yml", "deploy-production.yml", "maintain-ack-4405.yml", "mirror-images.yml", "pr-agent-review.yml", "pr-gate-refresh.yml", "pr-gates.yml", "prepare-preview-images.yml", "preview-writer.yml", "publish-images.yml", "publish-signed-own-entry.yml", "qualify-runtime-file-bridge.yml", "release-admission.yml", directoryTlsWorkflow, receiverWorkflow, "secret-scan.yml"];
+const REQUIRED_WORKFLOWS = ["ack-image-cache.yml", assemblyWorkflow, "auto-merge.yml", "ci-runner-image.yml", "ci-runner.yml", "ci-waiver.yml", "ci.yml", "connection-github-e2e.yml", "daily-gate.yml", "deploy-preview.yml", "deploy-production.yml", "maintain-ack-4405.yml", agentVolumeWorkflow, "mirror-images.yml", "pr-agent-review.yml", "pr-gate-refresh.yml", "pr-gates.yml", "prepare-preview-images.yml", "preview-writer.yml", "production-ops.yml", "publish-images.yml", "publish-signed-own-entry.yml", "qualify-runtime-file-bridge.yml", "release-admission.yml", directoryTlsWorkflow, receiverWorkflow, "secret-scan.yml"];
 
 // Label events must never start a CI run: a newer run without the required CI
 // check hides the passing one and leaves the PR BLOCKED (#3935). ci:skip
@@ -232,9 +233,9 @@ function validateStepSecrets(errors, workflowName, jobName, step) {
 const DEPLOY_RUNNER = "agent-infra-deploy";
 const DEPLOY_JOB_PERMISSIONS = {contents: "read", actions: "read", "id-token": "write"};
 const DEPLOY_ADMISSION = "github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main'";
-const DEPLOY_CANDIDATE_ADMISSION = "inputs.command == 'deploy' && inputs.resume == '' && !inputs.publication_prepare && !inputs.publication_forward";
-const DEPLOY_PLAN_HANDOFF = `((${DEPLOY_CANDIDATE_ADMISSION} && needs.candidate.result == 'success') || ((inputs.command == 'rollback' || inputs.command == 'retirement-apply' || inputs.command == 'agent-volume-apply' || (inputs.command == 'deploy' && ((inputs.resume != '' && needs.plan.outputs.publication_resume != '') || (inputs.publication_prepare && needs.plan.outputs.publication_prepare != '') || (inputs.publication_forward && needs.plan.outputs.publication_forward != '')))) && needs.candidate.result == 'skipped'))`;
-const DEPLOY_APPLY_ADMISSION = `!cancelled() && needs.plan.result == 'success' && needs.plan.outputs.apply == 'true' && ${DEPLOY_PLAN_HANDOFF} && (needs.approve.result == 'success' || (needs.approve.result == 'skipped' && inputs.command != 'retirement-apply' && !inputs.publication_prepare && !inputs.publication_forward && needs.plan.outputs.approval_required == 'false'))`;
+const DEPLOY_CANDIDATE_ADMISSION = "inputs.command == 'deploy' && inputs.resume == ''";
+const DEPLOY_PLAN_HANDOFF = `((${DEPLOY_CANDIDATE_ADMISSION} && needs.candidate.result == 'success') || ((inputs.command == 'rollback' || (inputs.command == 'deploy' && inputs.resume != '' && needs.plan.outputs.publication_resume != '')) && needs.candidate.result == 'skipped'))`;
+const DEPLOY_APPLY_ADMISSION = `!cancelled() && needs.plan.result == 'success' && needs.plan.outputs.apply == 'true' && ${DEPLOY_PLAN_HANDOFF} && (needs.approve.result == 'success' || (needs.approve.result == 'skipped' && needs.plan.outputs.approval_required == 'false'))`;
 const DEPLOY_INPUT_ENV = {
   GH_TOKEN: "${{ github.token }}",
   DEPLOY_VERSION: "${{ inputs.version }}",
@@ -242,11 +243,6 @@ const DEPLOY_INPUT_ENV = {
   DEPLOY_HELM_COMMIT: "${{ inputs.helm_commit }}",
   DEPLOY_REVISION: "${{ inputs.revision }}",
   DEPLOY_RESUME: "${{ inputs.resume }}",
-  DEPLOY_PUBLICATION_PREPARE: "${{ inputs.publication_prepare }}",
-  DEPLOY_PUBLICATION_FORWARD: "${{ inputs.publication_forward }}",
-  DEPLOY_RETIREMENT_PLAN: "${{ inputs.retirement_plan }}",
-  DEPLOY_RETIREMENT_TARGET: "${{ inputs.retirement_target }}",
-  DEPLOY_AGENT_VOLUME_REFERENCE: "${{ inputs.agent_volume_reference }}",
   KUBERNETES_OIDC_AUDIENCE: "${{ vars.KUBERNETES_OIDC_AUDIENCE }}",
   PRODUCTION_DEPLOY_IDENTITY: "${{ vars.PRODUCTION_DEPLOY_IDENTITY }}",
 };
@@ -266,7 +262,7 @@ const DEPLOY_STEPS = {
   plan: [
     deploySetupSteps[0],
     { name: "Install deploy tools", if: "inputs.command != 'receiver-permission-check'", run: "bash deploy/ack/install-deploy-tools.sh" },
-    {name: "Plan", id: "plan", uses: "./deploy/ack/production-action", with: {phase: "plan"}, env: DEPLOY_INPUT_ENV},
+    {name: "Plan", id: "plan", uses: "./deploy/ack/production-action", with: {phase: "plan"}, env: {...DEPLOY_INPUT_ENV, ACK_4438_ISOLATION_CHECKPOINT: "${{ inputs.receiver_isolation_checkpoint }}"}},
     deployReceiptStep("plan"),
   ],
   apply: [...deploySetupSteps, {
@@ -279,8 +275,6 @@ const DEPLOY_STEPS = {
       PLANNED_RELEASE: "${{ needs.plan.outputs.release_identity }}",
       PLANNED_SESSION_RECOVERY: "${{ needs.plan.outputs.session_recovery }}",
       PLANNED_PUBLICATION_RESUME: "${{ needs.plan.outputs.publication_resume }}",
-      PLANNED_PUBLICATION_PREPARE: "${{ needs.plan.outputs.publication_prepare }}",
-      PLANNED_PUBLICATION_FORWARD: "${{ needs.plan.outputs.publication_forward }}",
       PLANNED_ARTIFACT_ID: "${{ needs.plan.outputs.plan_artifact_id }}",
       PLANNED_ARTIFACT_DIGEST: "${{ needs.plan.outputs.plan_artifact_digest }}",
       PLANNED_HISTORY_RECEIPT: "${{ needs.plan.outputs.history_receipt_plan }}",
@@ -412,6 +406,10 @@ function validateDeployProduction(errors, workflows) {
       const onDeployRunner = JSON.stringify(job["runs-on"] ?? "").includes(DEPLOY_RUNNER);
       const deployJob = name === "deploy-production.yml" && (jobName === "plan" || jobName === "apply");
       const approvalJob = name === "deploy-production.yml" && jobName === "approve";
+      const volumeJob = name === agentVolumeWorkflow && (jobName === "plan" || jobName === "apply");
+      const volumeApprovalJob = name === agentVolumeWorkflow && jobName === "approve";
+      // One-off production operations (deploy/ack/production-ops.ts) on the same OIDC identity as the deploy jobs.
+      const opsJob = name === "production-ops.yml" && jobName === "ops";
       const previewWorkflow = name === "deploy-preview.yml";
       const writer = name === "preview-writer.yml";
       const registryTarget = name === "prepare-preview-images.yml" && jobName === "registry_target";
@@ -435,10 +433,14 @@ function validateDeployProduction(errors, workflows) {
         errors.push(`${name}/${jobName}: only protected preview inputs and Registry target jobs may use the preview-inputs Environment`);
       if (typeof environment === "string" && environment.includes("${{"))
         errors.push(`${name}/${jobName}: protected deployment Environments require static names`);
-      if (onDeployRunner && !deployJob && !approvalJob && !previewJob && !maintenanceJob && !assemblyJob && !receiverJob)
+      if (onDeployRunner && !deployJob && !approvalJob && !volumeJob && !volumeApprovalJob && !opsJob && !previewJob && !maintenanceJob && !assemblyJob && !receiverJob)
         errors.push(`${name}/${jobName}: only protected production, preview, isolated maintenance and isolated publication assembly jobs or the isolated receiver job may use the ${DEPLOY_RUNNER} runner`);
-      if (environment === "production" && !deployJob)
-        errors.push(`${name}/${jobName}: only the deploy-production plan and apply jobs may use the production Environment`);
+      // GitHub Environment names are case-insensitive, so "Production" is the same protected Environment.
+      const environmentName = typeof environment === "string" ? environment.toLowerCase() : environment;
+      if (environmentName === "production" && !deployJob && !volumeJob && !opsJob)
+        errors.push(`${name}/${jobName}: only the deploy-production and Agent volume maintenance plan and apply jobs may use the production Environment`);
+      if (environmentName === "production-approval" && !approvalJob && !volumeApprovalJob)
+        errors.push(`${name}/${jobName}: only the deploy-production and Agent volume maintenance approve jobs may use the production-approval Environment`);
     }
   }
   const maintenance = workflows["maintain-ack-4405.yml"];
@@ -470,6 +472,7 @@ function validateDeployProduction(errors, workflows) {
   if (!validAssemblyWorkflow(workflows[assemblyWorkflow], deploySetupSteps))
     errors.push("Isolated ACK publication assembly requires its fixed queue, protected identity and bounded command");
   validateDirectoryTlsWorkflow(errors, workflows[directoryTlsWorkflow], TRUSTED_EXECUTOR_BOOTSTRAP);
+  validateAgentVolumeWorkflow(errors, workflows[agentVolumeWorkflow], TRUSTED_EXECUTOR_BOOTSTRAP);
   if (!validReceiverWorkflow(workflows[receiverWorkflow], TRUSTED_EXECUTOR_BOOTSTRAP))
     errors.push("Isolated ACK receivers require the fixed operations, protected identity, source, receipt and write queue");
   validatePreviewDeployment(errors, workflows["deploy-preview.yml"], workflows["preview-writer.yml"]);
@@ -484,15 +487,12 @@ function validateDeployProduction(errors, workflows) {
     JSON.stringify(job?.steps ?? []) === JSON.stringify(DEPLOY_STEPS[phase]);
   if (deploy?.name !== "Deploy production" ||
       Object.keys(deploy?.on ?? {}).join() !== "workflow_dispatch" ||
-      Object.keys(inputs).sort().join() !== "agent_volume_reference,command,helm_commit,publication_forward,publication_prepare,resume,retirement_plan,retirement_target,revision,version" ||
-      ![inputs.retirement_plan, inputs.retirement_target, inputs.agent_volume_reference].every(input =>
-        input?.type === "string" && input.required === false && input.default === "") ||
-      inputs.publication_forward?.type !== "boolean" || inputs.publication_forward?.default !== false ||
-      inputs.publication_prepare?.type !== "boolean" || inputs.publication_prepare?.default !== false ||
-      JSON.stringify(inputs.command?.options) !== JSON.stringify(["status", "diff", "deploy", "verify", "accept", "rollback", "retirement-plan", "retirement-apply", "agent-volume-plan", "agent-volume-apply", "agent-volume-status", "receiver-permission-check"]) ||
+      Object.keys(inputs).sort().join() !== "command,helm_commit,receiver_isolation_checkpoint,resume,revision,version" ||
+      !(inputs.receiver_isolation_checkpoint?.type === "string" && inputs.receiver_isolation_checkpoint.required === false && inputs.receiver_isolation_checkpoint.default === "") ||
+      JSON.stringify(inputs.command?.options) !== JSON.stringify(["status", "diff", "deploy", "verify", "accept", "rollback", "receiver-permission-check"]) ||
       !sameObject(deploy?.permissions, {}) ||
       !sameObject(deploy?.concurrency, {
-        group: "${{ github.ref == 'refs/heads/main' && (inputs.command == 'deploy' || inputs.command == 'rollback' || inputs.command == 'accept' || inputs.command == 'retirement-apply' || inputs.command == 'agent-volume-apply') && 'deploy-production' || format('read-production-{0}', github.run_id) }}",
+        group: "${{ github.ref == 'refs/heads/main' && (inputs.command == 'deploy' || inputs.command == 'rollback' || inputs.command == 'accept') && 'deploy-production' || format('read-production-{0}', github.run_id) }}",
         "cancel-in-progress": false,
       }) ||
       Object.values(jobs).some(job => job.concurrency !== undefined) ||
@@ -500,8 +500,6 @@ function validateDeployProduction(errors, workflows) {
       jobs.plan?.if !== DEPLOY_ADMISSION + " && github.ref_protected" ||
       jobs.plan?.outputs?.executor_sha !== "${{ steps.plan.outputs.executor_sha }}" ||
       jobs.plan?.outputs?.publication_resume !== "${{ steps.plan.outputs.publication_resume }}" ||
-      jobs.plan?.outputs?.publication_prepare !== "${{ steps.plan.outputs.publication_prepare }}" ||
-      jobs.plan?.outputs?.publication_forward !== "${{ steps.plan.outputs.publication_forward }}" ||
       jobs.plan?.outputs?.plan_artifact_id !== "${{ steps.plan_receipt.outputs.artifact-id }}" ||
       jobs.plan?.outputs?.plan_artifact_digest !== "${{ steps.plan_receipt.outputs.artifact-digest }}" ||
       jobs.candidate?.if !== DEPLOY_CANDIDATE_ADMISSION ||

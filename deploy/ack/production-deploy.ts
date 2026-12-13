@@ -1,32 +1,26 @@
 import { createHash } from "node:crypto";
-import { createRequire } from "node:module";
 import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, lstatSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { isDeepStrictEqual } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { setTimeout as delay } from "node:timers/promises";
 import { kubernetesRunnerCaFile, oidcKubeconfig } from "./github-oidc-credential.ts";
 import { composeAppChart, dispatchSha, loadAppSourceScripts, requireAppSourceChart } from "./app-executor.ts";
 import { exportSnapshot, pack, parseStatus, preflightCapacityInputSha256, profileKey, readMountedInputs, restore, snapshotAdoptionKeys, unpack, type ResultSnapshot } from "./preflight-results.ts";
 import { createPreflightAttemptStore, measurementAttemptLimit, measurementTupleKey, preflightResultByteLimit, type MeasurementTuple } from "./preflight-attempts.ts";
-import { applyLegacyRetirement, readLegacyRetirementPlan, type LegacyRetirementPlan } from "./production-preflight-retirement.ts";
-import { agentVolumeCliSource, agentVolumeDigest, agentVolumeMaterialKey, agentVolumeWorkflowPath, applyApprovedAgentVolumes,
-	approvedAgentVolumeBatch, inspectApprovedAgentVolumes, readAgentVolumeInstallation, readAgentVolumeMaterial,
-	requireAgentVolumeExecutor, requireAgentVolumeOutcome, requireAgentVolumePlan, type AgentVolumeCli } from "./production-agent-volume-reclamation.ts";
-import { openDatabasePortForward } from "./database-port-forward.ts";
 import { deploymentRepositoryHistory } from "./deployment-repository-history.ts";
 import { productionPreflightProtocolVersion, reclaimStalePreflightPods, type PreflightToolSource } from "./production-template-measurement.ts";
 import { openArtifactEnvironment } from "./production-action/artifact-environment.ts";
 import { type BaselineReceipt, baselineFiles, readBaselineFile, restoreSecretBaseline, syncSecretBaseline } from "./secret-baseline.ts";
 import { deriveImageBindings, releaseImageDigests } from "./release-image-bindings.ts";
+import { selectPublicationIds } from "./release-publication-ids.ts";
 import { deriveRetainedTemplateReleases, retainedRecordName, writeRetainedTemplateReleases } from "./retained-template-releases.ts";
 import { stepErrorCodes, stepErrorCodesText } from "./step-error-codes.ts";
 import { planFromPublication, validatePublicationRun } from "../release/image-mirror.ts";
 import { previewArtifactReader } from "../release/preview-artifact.ts";
 import { originalPublicationRun, requireOriginalImages, restorePublicationPlan, type PublicationObservation } from "./production-publication-resume.ts";
-import { legacyProductionEvaluationMaterial, productionEvaluationReference, productionPublicationWorkerValues, readProductionEvaluationInput, requireProductionEvaluationEnvironmentValues, requireProductionEvaluationRender,
+import { legacyProductionEvaluationMaterial, productionEvaluationReference, productionPublicationWorkerValues, readProductionEvaluationInput, readProductionPublicationSettings, requireProductionEvaluationEnvironmentValues, requireProductionEvaluationRender,
 	requireStagedProductionEvaluation, type ProductionEvaluationReceipt, type ProductionEvaluationReference } from "./production-evaluation-input.ts";
 import { namespace as receiverNamespace } from "./external-service-acceptance/objects.ts";
 import {
@@ -35,8 +29,6 @@ import {
 	receiverPermissionCommand,
 	type ReceiverPermissionReceipt,
 } from "./production-receiver-permissions.ts";
-import type { ForwardReceipt } from "./production-publication-forward.ts";
-import type { AdministratorPublicationState } from "./production-publication-admin-prepare.ts";
 
 // In-cluster deploy executor of the production lane (workflow Spec §10.3). It runs the Helm
 // deployment repository's own entry (`agent-infra/deploy.sh prod <command>`) on an ephemeral ACK
@@ -53,11 +45,10 @@ import type { AdministratorPublicationState } from "./production-publication-adm
 //
 //   node deploy/ack/production-deploy.ts <plan|apply>
 
-export const commands = ["status", "diff", "deploy", "verify", "accept", "rollback", "retirement-plan", "retirement-apply", "agent-volume-plan", "agent-volume-apply", "agent-volume-status", receiverPermissionCommand] as const;
+export const commands = ["status", "diff", "deploy", "verify", "accept", "rollback", receiverPermissionCommand] as const;
 export type Command = (typeof commands)[number];
 export type Phase = "plan" | "apply";
-type RetirementReference = { run: number; attempt: number; artifact: number; digest: string };
-export type Inputs = { agentVolumePlan?: RetirementReference; retirementPlan?: RetirementReference; retirementTarget?: "opencode" | "pi"; command: Command; helmCommit?: string; revision?: number; version?: string; resume?: { run: number; attempt: number }; publicationPrepare?: true; publicationForward?: true };
+export type Inputs = { command: Command; helmCommit?: string; revision?: number; version?: string; resume?: { run: number; attempt: number } };
 export type Step = { name: string; exitCode: number; seconds: number; errorCodes?: string[] };
 export type MigrationState = { pending: number; databaseAhead: boolean } | { unreadable: true };
 export type OfflineCheck = "executor" | "deployment-repository" | "render" | "image-bindings" | "cache-groups" | "preflight-results" | "registry" | "diff" | "approval";
@@ -101,6 +92,8 @@ export type Receipt = {
 	imageBindings?: { baseRevision: number; baseSourceSha: string; sha256: string; rows: { api: number; worker: number } };
 	// Present only when this run appended retained template releases (workflow Spec §10.3).
 	retainedTemplates?: { baseRevision: number; releases: string[]; sha256: string };
+	// Present when the executor selected the standard template publication IDs (workflow Spec §10.3.3).
+	templatePublication?: { publicationIds: Record<string, string>; changed: string[] };
 	evaluationStorageInput?: ProductionEvaluationReceipt;
 	sessionRecovery?: {
 		revision: number;
@@ -120,19 +113,6 @@ export type Receipt = {
 	preflightTool?: PreflightToolSource;
 	// Preflight Pods earlier runs left behind, reclaimed before this run measures (engineering Spec item 3).
 	preflightPodReclaim?: { deleted: number; failed: number } | "unavailable";
-	agentVolumeReclamation?: {
-		approvedSha256: string;
-		policySha256: string;
-		planSha256: string;
-		counts: Awaited<ReturnType<typeof inspectApprovedAgentVolumes>>;
-	};
-	retirement?: {
-		executorSha: string;
-		plan: LegacyRetirementPlan;
-		target?: Inputs["retirementTarget"];
-		originalPlan?: RetirementReference;
-		outcomes?: Array<{ uid: string; outcome: "accepted" | "original-absent" | "replacement" | "unknown" }>;
-	};
 	recovery?: {
 		original: { run: number; attempt: number; executor: string; helmCommit: string; artifacts: Array<{ id: number; digest: string }> };
 		helm: ReturnType<typeof restorePublicationPlan>["helm"];
@@ -140,27 +120,6 @@ export type Receipt = {
 		publications: PublicationObservation[];
 		verify?: "not-run" | "passed" | "failed";
 	};
-	administratorPreparation?: {
-		declarationSha256: string;
-		original: NonNullable<Receipt["recovery"]>["original"];
-		failedResume: { run: number; attempt: number; artifact: { id: number; digest: string } };
-		measurement: NonNullable<Receipt["recovery"]>["measurement"];
-		newPublicationId: string;
-		planSha256: string;
-		planArtifact?: { id: number; digest: string; executor: string; run: string; attempt: string };
-		authorityVerified?: boolean;
-		apiReplicas: number;
-		routes: "planned" | "installed";
-		preparePath: string;
-		originals: AdministratorPublicationState[];
-		writes: Array<{ verb: string; kind: string; name: string }>;
-		rollbackWrites: Array<{ verb: string; kind: string; name: string }>;
-		rollbackReadback?: { deployedBaseline: boolean | null; candidateConfigMapPresent: boolean | null };
-		ownershipNoops: number;
-		newPublication?: AdministratorPublicationState;
-		verify?: "not-run" | "passed" | "failed";
-	};
-	forwardPublication?: ForwardReceipt;
 	images?: ImageCheck;
 	imageCaches?: ImageCaches;
 	receiverPermissions?: ReceiverPermissionReceipt;
@@ -204,33 +163,11 @@ export function parseInputs(env: Record<string, string | undefined>): Inputs {
 	if (!(commands as readonly string[]).includes(command)) throw new DeployError("DEPLOY_INPUT_INVALID", "unknown command");
 	const helmCommit = env.DEPLOY_HELM_COMMIT ?? "";
 	if (helmCommit !== "" && !sha40.test(helmCommit)) throw new DeployError("DEPLOY_INPUT_INVALID", "helm_commit must be a full lowercase 40-hex commit");
-	const retirementPlan = env.DEPLOY_RETIREMENT_PLAN ?? "";
-	const retirementTarget = env.DEPLOY_RETIREMENT_TARGET ?? "";
-	const reference = /^([1-9]\d{0,14})\/([1-9]\d{0,5})\/([1-9]\d{0,14})\/([a-f0-9]{64})$/u.exec(retirementPlan);
-	if ((command === "retirement-apply" ? !reference : retirementPlan !== "") ||
-		(retirementTarget && (command !== "retirement-plan" || !["opencode", "pi"].includes(retirementTarget))))
-		throw new DeployError("DEPLOY_INPUT_INVALID", "retirement Apply needs a Plan run/attempt/artifact/digest and Plan accepts only opencode or pi as an optional target");
 	const revision = env.DEPLOY_REVISION ?? "";
 	const version = env.DEPLOY_VERSION ?? "";
 	const recovery = env.DEPLOY_RESUME ?? "";
-	const publicationPrepare = env.DEPLOY_PUBLICATION_PREPARE ?? "";
-	const publicationForward = env.DEPLOY_PUBLICATION_FORWARD ?? "";
-	const agentVolumeReference = env.DEPLOY_AGENT_VOLUME_REFERENCE ?? "";
 	if (command === receiverPermissionCommand && helmCommit)
 		throw new DeployError("DEPLOY_INPUT_INVALID", "receiver permission check accepts no deployment overrides");
-	const agentVolumePlan = /^4985\/([1-9]\d{0,14})\/([1-9]\d{0,5})\/([1-9]\d{0,14})\/([a-f0-9]{64})$/u.exec(agentVolumeReference);
-	const agentVolumeCommand = command.startsWith("agent-volume-");
-	if (agentVolumeCommand ? (
-		helmCommit || revision || version || recovery || publicationPrepare === "true" || publicationForward === "true" ||
-		(command === "agent-volume-apply" ? !agentVolumePlan : agentVolumeReference !== `${approvedAgentVolumeBatch.reference}/${approvedAgentVolumeBatch.sha256}`)
-	) : agentVolumeReference !== "")
-		throw new DeployError("DEPLOY_INPUT_INVALID", "agent volume operations accept only the named approved batch or its verified Plan reference");
-	if ((publicationForward && !["true", "false"].includes(publicationForward)) ||
-		(publicationForward === "true" && (command !== "deploy" || helmCommit || version || revision || recovery || publicationPrepare === "true")))
-		throw new DeployError("DEPLOY_INPUT_INVALID", "publication_forward requires deploy with no target overrides or other deploy purpose");
-	if ((publicationPrepare && !["true", "false"].includes(publicationPrepare)) ||
-		(publicationPrepare === "true" && (command !== "deploy" || helmCommit || version || revision || recovery)))
-		throw new DeployError("DEPLOY_INPUT_INVALID", "publication_prepare requires deploy with no target overrides");
 	const resume = /^([1-9]\d{0,14})\/([1-9]\d{0,5})$/u.exec(recovery);
 	if (recovery && (!resume || command !== "deploy" || helmCommit || version || revision))
 		throw new DeployError("DEPLOY_INPUT_INVALID", "resume requires deploy and the original run/attempt, with no target overrides");
@@ -241,20 +178,15 @@ export function parseInputs(env: Record<string, string | undefined>): Inputs {
 	if (command !== "rollback" && revision !== "") throw new DeployError("DEPLOY_INPUT_INVALID", "revision is only for rollback");
 	return {
 		command: command as Command,
-		...(agentVolumePlan ? { agentVolumePlan: { run: Number(agentVolumePlan[1]), attempt: Number(agentVolumePlan[2]), artifact: Number(agentVolumePlan[3]), digest: `sha256:${agentVolumePlan[4]}` } } : {}),
-		...(reference ? { retirementPlan: { run: Number(reference[1]), attempt: Number(reference[2]), artifact: Number(reference[3]), digest: `sha256:${reference[4]}` } } : {}),
-		...(retirementTarget === "opencode" || retirementTarget === "pi" ? { retirementTarget } : {}),
 		...(helmCommit ? { helmCommit } : {}),
 		...(version ? { version } : {}),
 		...(resume ? { resume: { run: Number(resume[1]), attempt: Number(resume[2]) } } : {}),
-		...(publicationPrepare === "true" ? { publicationPrepare: true } : {}),
-		...(publicationForward === "true" ? { publicationForward: true } : {}),
 		...(command === "rollback" ? { revision: Number(revision) } : {}),
 	};
 }
 
 /** Commands that write the cluster run again in the apply job, after the approval decision. */
-export const writes = (command: Command) => command === "deploy" || command === "rollback" || command === "retirement-apply" || command === "agent-volume-apply";
+export const writes = (command: Command) => command === "deploy" || command === "rollback";
 // Matches the exclusive deploy-production group in deploy-production.yml.
 export const usesProductionWriteQueue = (command: Command, ref: string | undefined) =>
 	ref === "refs/heads/main" && (writes(command) || command === "accept");
@@ -502,6 +434,11 @@ export function summaryMarkdown(receipt: Receipt): string {
 		const { baseRevision, releases, sha256 } = receipt.retainedTemplates;
 		lines.push(`| Retained templates | added ${releases.join(", ")} from revision ${baseRevision}; \`${sha256}\` |`);
 	}
+	if (receipt.templatePublication) {
+		const { publicationIds, changed } = receipt.templatePublication;
+		const entries = Object.entries(publicationIds).map(([template, id]) => `${template} ${id}${changed.includes(template) ? " (new)" : ""}`);
+		lines.push(`| Template publication | ${entries.join(", ")} |`);
+	}
 	if (receipt.images) {
 		const counts = Object.entries(receipt.images.counts).map(([status, count]) => `${count} ${status}`).join(", ");
 		const failed = receipt.images.images.filter((image) => image.status !== "present").map((image) => `${image.status} ${image.name}@${image.digest}`);
@@ -519,13 +456,6 @@ export function summaryMarkdown(receipt: Receipt): string {
 		if (accept.subjectCount !== undefined) lines.push(`| Acceptance subjects | ${accept.subjectCount} |`);
 		lines.push(`| Templates passed | ${accept.passedTemplateCount} |`);
 		if (accept.revision) lines.push(`| Accept revision | ${accept.revision} |`);
-	}
-	if (receipt.forwardPublication) {
-		const stage = receipt.forwardPublication;
-		lines.push(`| Forward publication | ${stage.selectedBefore.codex} → ${stage.selectedAfter.codex} (DB predecessor ${stage.predecessors.codex}) |`);
-		lines.push(`| Model and capacity measurement | reused ${stage.measurement.sha256} |`);
-		lines.push(`| Administrator revocation | ${stage.revocation} |`);
-		lines.push(`| Forward verify | ${stage.verify} |`);
 	}
 	if (receipt.sessionRecovery) {
 		const { revision, writes, restored } = receipt.sessionRecovery;
@@ -545,15 +475,6 @@ export function summaryMarkdown(receipt: Receipt): string {
 			`| Original measurement | ${measurement.outcome} (${measurement.sha256}) |`,
 			...publications.map(item => `| Publication ${item.publicationId} | ${item.status} (${item.action}) |`),
 			`| Final remote verify | ${verify ?? "pending"} |`);
-	}
-	if (receipt.administratorPreparation) {
-		const stage = receipt.administratorPreparation;
-		lines.push(`| Administrator Exact route | ${stage.routes} |`,
-			`| New publication | ${stage.newPublicationId} (${stage.newPublication?.status ?? "awaiting administrator"}) |`,
-			`| Verified API replicas | ${stage.apiReplicas} |`, `| Final remote verify | ${stage.verify ?? "pending"} |`);
-		if (stage.rollbackReadback) lines.push(
-			`| Rollback restored adopted baseline | ${stage.rollbackReadback.deployedBaseline ?? "unconfirmed"} |`,
-			`| Candidate ConfigMap still present | ${stage.rollbackReadback.candidateConfigMapPresent ?? "unconfirmed"} |`);
 	}
 	if (receipt.preflight) lines.push(`| Template preflight | ${receipt.preflight === "required" ? "required; final diff follows measurement" : receipt.preflight} |`);
 	if (receipt.preflightPodReclaim) lines.push(`| Stale preflight Pods | ${receipt.preflightPodReclaim === "unavailable" ? "unavailable"
@@ -608,6 +529,8 @@ type Context = {
 	deploymentHistory?: ReturnType<typeof deploymentRepositoryHistory>;
 	verifiedHelmMain?: string;
 	evaluationInput?: ReturnType<typeof readProductionEvaluationInput>;
+	// The selected App's publication module derives bindings from the deployment's standing identity (workflow Spec §10.3.3).
+	appDerivesPublication?: boolean;
 };
 
 /** Runs a command with its stderr in the private log; stdout is returned, never printed. */
@@ -722,8 +645,8 @@ function required(context: Context, name: string, args: string[]): string {
 
 /** Records offline checks an ordinary deploy or diff Plan completed (workflow Spec §10.3.4); Apply lists none. */
 function offlineCheck(context: Context, ...names: OfflineCheck[]): void {
-	const { command, resume, publicationPrepare, publicationForward } = context.inputs;
-	if (context.phase !== "plan" || (command !== "deploy" && command !== "diff") || resume || publicationPrepare || publicationForward) return;
+	const { command, resume } = context.inputs;
+	if (context.phase !== "plan" || (command !== "deploy" && command !== "diff") || resume) return;
 	const checks = context.receipt.offlineChecks ??= [];
 	for (const name of names) if (!checks.includes(name)) checks.push(name);
 }
@@ -1283,7 +1206,7 @@ function prepareRelease(context: Context, lane: ProductionLane): void {
 		}
 	}
 	const { secretBaselineSha256: _baseline, secretBaselineReleaseScoped: _scope, environmentCommit: _env, ...publication } = release;
-	const ordinaryDeploy = command === "deploy" && !context.inputs.resume && !context.inputs.publicationPrepare && !context.inputs.publicationForward;
+	const ordinaryDeploy = command === "deploy" && !context.inputs.resume;
 	const imageBindingsSha256 = command === "diff" || ordinaryDeploy ? prepareImageBindings(context, active.revision, live, release) : undefined;
 	const retainedTemplatesSha256 = command === "diff" || ordinaryDeploy ? prepareRetainedTemplates(context, active.revision, live, release) : undefined;
 	// Apply derives again in its own checkout; a different base or receipt changes this identity.
@@ -1400,7 +1323,7 @@ function bindPlannedExecutor(context: Context): void {
 }
 
 async function connect(context: Context): Promise<void> {
-	const ordinaryDeploy = context.inputs.command === "deploy" && !context.inputs.resume && !context.inputs.publicationPrepare && !context.inputs.publicationForward;
+	const ordinaryDeploy = context.inputs.command === "deploy" && !context.inputs.resume;
 	const audience = context.env.KUBERNETES_OIDC_AUDIENCE ?? "";
 	if (!/^[\w.:-]{1,128}$/u.test(audience)) throw new DeployError("DEPLOY_CONFIGURATION_MISSING", "Environment variable KUBERNETES_OIDC_AUDIENCE is not set");
 	const ca = context.env.KUBERNETES_CA_FILE || caFile;
@@ -1418,7 +1341,7 @@ async function connect(context: Context): Promise<void> {
 	writeFileSync(kubeconfigFile, config, { mode: 0o600 });
 	context.env.KUBECONFIG = kubeconfigFile;
 	context.env.AGENT_INFRA_KUBECONFIG = kubeconfigFile;
-	if (!retirementCommand(context.inputs.command) && !agentVolumeCommand(context.inputs.command)) context.initialLogNamespace = resolveLogNamespace(context);
+	context.initialLogNamespace = resolveLogNamespace(context);
 
 	const readsNetworkEvidence = ordinaryDeploy || context.inputs.command === "diff" || context.inputs.command === "rollback";
 	const readsAcceptance = context.inputs.command === "accept" ||
@@ -1456,7 +1379,7 @@ async function connect(context: Context): Promise<void> {
 	if (readsNetworkEvidence)
 		context.networkEvidence = Object.fromEntries(Object.values(networkEvidenceFiles).map(key => [key, value(key)]));
 	if (ordinaryDeploy || context.inputs.command === "rollback") prepareNetworkPolicyVerifier(context);
-	if (writes(context.inputs.command) && !retirementCommand(context.inputs.command) && !agentVolumeCommand(context.inputs.command)) buildExecutorVerifierDependencies(context);
+	if (writes(context.inputs.command)) buildExecutorVerifierDependencies(context);
 	delete context.env.AGENT_INFRA_TASK_ACCEPTANCE_FILE;
 	delete context.env.AGENT_INFRA_RELAY_KEY_FILE;
 	delete context.env.AGENT_INFRA_PREFLIGHT_PROTECTION_FILE;
@@ -1506,7 +1429,7 @@ async function connect(context: Context): Promise<void> {
 	if (pinned !== cloned) pinDeploymentCommit(context, pinned);
 	else if (context.phase === "plan") requireDeploymentInputs(context, pinned);
 	context.receipt.helmCommit = pinned;
-	if (!agentVolumeCommand(context.inputs.command)) context.receipt.deploymentRepositoryLayout = deploymentRepositoryLayout(context.helm);
+	context.receipt.deploymentRepositoryLayout = deploymentRepositoryLayout(context.helm);
 	// Spec §10.3.4 item 2 is complete; a later input failure keeps it in the Plan receipt.
 	offlineCheck(context, "deployment-repository");
 	if (!existsSync(join(context.helm,"agent-infra","scripts","deployment-release.mjs")))
@@ -1519,13 +1442,8 @@ async function connect(context: Context): Promise<void> {
 		throw new DeployError("DEPLOY_LANE_INVALID", "unsupported production Helm history namespace");
 	context.lane = { release: productionNamespace, namespace: productionNamespace, helmHistoryNamespace };
 	context.env.AGENT_INFRA_HELM_HISTORY_NAMESPACE = helmHistoryNamespace;
-	if (retirementCommand(context.inputs.command) || agentVolumeCommand(context.inputs.command)) {
-		if (lane.release !== productionNamespace || lane.namespace !== productionNamespace)
-			throw new DeployError("DEPLOY_LANE_INVALID", "the named operation must target the production installation");
-		return;
-	}
 	prepareRelease(context, context.lane);
-	if ((context.inputs.command === "verify" || context.inputs.resume || context.inputs.publicationPrepare || context.inputs.publicationForward) &&
+	if ((context.inputs.command === "verify" || context.inputs.resume) &&
 		context.liveEnvironmentCommit && context.liveEnvironmentCommit !== context.receipt.helmCommit) {
 		capture(context, "git", ["-C", context.helm, "fetch", "--quiet", "--depth", "1", "origin", context.liveEnvironmentCommit]);
 		capture(context, "git", ["-C", context.helm, "restore", "--worktree", "--source", context.liveEnvironmentCommit, "--", "agent-infra/environments/prod"]);
@@ -1570,6 +1488,7 @@ async function connect(context: Context): Promise<void> {
 		const git = (args: string[]) => capture(context, "git", ["--no-replace-objects", "-C", context.source, ...args]);
 		if (git(["ls-tree", checkoutSha, "--", path])) {
 			const publication = git(["show", checkoutSha + ":" + path]);
+			context.appDerivesPublication = /^export const deploymentDerivedBindings = true;$/mu.test(publication);
 			if (publication) {
 				const values = join(context.work, "publication-worker-values.json");
 				writeFileSync(values, JSON.stringify(productionPublicationWorkerValues(publication)), { mode: 0o600 });
@@ -1639,8 +1558,6 @@ function confirmDeploymentMain(context: Context): void {
 }
 
 const resultSecret = "production-preflight-results";
-const agentVolumeCommand = (command: string) => command === "agent-volume-plan" || command === "agent-volume-status" || command === "agent-volume-apply";
-const retirementCommand = (command: Command) => command === "retirement-plan" || command === "retirement-apply";
 
 const baselineKubectl = (context: Context) => (args: string[], input?: string) =>
 	capture(context, "kubectl", ["--request-timeout=30s", "-n", secretNamespace, ...args], { input, secret: true });
@@ -1785,6 +1702,43 @@ function prepareEvaluationInput(context: Context, verifiedPlan?: Receipt) {
 	}
 }
 
+/**
+ * Selects the version-derived publication IDs into the executor's render overlay, and lets the deploy authorize its
+ * catalog's publications, when the selected App derives their bindings (workflow Spec §10.3.3).
+ */
+function prepareTemplatePublicationIds(context: Context, verifiedPlan?: Receipt): void {
+	delete context.env.AGENT_INFRA_PUBLICATION_DEPLOYMENT;
+	let selection: ReturnType<typeof selectPublicationIds>;
+	if (context.appDerivesPublication) {
+		try {
+			selection = selectPublicationIds({
+				version: context.receipt.version,
+				environment: readProductionPublicationSettings(join(context.helm, "agent-infra")),
+				deployed: context.liveValues,
+				release: JSON.parse(readFileSync(context.env.AGENT_INFRA_RELEASE_FILE!, "utf8")),
+			});
+		} catch {
+			throw new DeployError("DEPLOY_PUBLICATION_IDS_INVALID", "cannot select the standard template publication IDs from the release version");
+		}
+	}
+	const selected = selection && { publicationIds: selection.publicationIds, changed: selection.changed };
+	if (verifiedPlan && !isDeepStrictEqual(verifiedPlan.templatePublication, selected))
+		throw new DeployError("DEPLOY_RELEASE_MOVED", "the standard template publication IDs differ from the Plan; start a new run");
+	if (context.appDerivesPublication && context.inputs.command === "deploy")
+		context.env.AGENT_INFRA_PUBLICATION_DEPLOYMENT = JSON.stringify({
+			run: context.receipt.run?.id ?? "", attempt: context.receipt.run?.attempt ?? "",
+			approval: context.phase === "apply" ? context.env.APPROVAL_RESULT ?? "" : "plan", version: context.receipt.version ?? "",
+		});
+	if (!selection || !selected) return;
+	const current = context.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE;
+	const file = current ?? join(context.work, "publication-worker-values.json");
+	const companion = current ? JSON.parse(readFileSync(current, "utf8")) : {};
+	writeFileSync(file, JSON.stringify({ ...companion, ...selection.values }), { mode: 0o600 });
+	context.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE = file;
+	context.receipt.templatePublication = selected;
+	appendFileSync(context.log, `\nstandard template publication IDs: ${JSON.stringify(selected)}\n`);
+}
+
 function confirmEvaluationInput(context: Context) {
 	if (!context.evaluationInput) return;
 	try {
@@ -1813,7 +1767,7 @@ function preparation(context: Context) {
 	const stored = unpack(encoded);
 	// Use the selected release's actual Worker manifest for both cache selection and measurement.
 	const manifest = join(context.work, "preflight-worker.yaml");
-	if (context.inputs.command === "verify" || context.inputs.resume || context.inputs.publicationPrepare || context.inputs.publicationForward) {
+	if (context.inputs.command === "verify" || context.inputs.resume) {
 		const lane = context.lane!;
 		if (!context.selectedRevision) throw new DeployError("DEPLOY_PREFLIGHT_INCOMPLETE", "no deployed revision to verify");
 		const deployed = capture(context, "helm", ["get", "manifest", lane.release, "-n", lane.helmHistoryNamespace ?? lane.namespace, "--revision", String(context.selectedRevision)], { secret: true });
@@ -1856,7 +1810,7 @@ function preparation(context: Context) {
 		AGENT_INFRA_PREFLIGHT_FORCE_CURRENT: forceCurrent ? "1" : "0",
 		AGENT_INFRA_PREFLIGHT_FORCE_RETAINED: forceRetained ? "1" : "0",
 	} }));
-	const verifying = context.inputs.command === "verify" || Boolean(context.inputs.resume || context.inputs.publicationPrepare || context.inputs.publicationForward);
+	const verifying = context.inputs.command === "verify" || Boolean(context.inputs.resume);
 	const archived = unpack(context.livePreflightArchive);
 	const live = context.livePreflight ?? {};
 	const matchesLive = (files: Record<string, string>, keys: string[]) =>
@@ -2332,1052 +2286,9 @@ async function recoverPublication(context: Context) {
 	}
 }
 
-function administratorAssertion(condition: unknown, detail: string): asserts condition {
-	if (!condition) throw new DeployError("DEPLOY_ADMIN_PREPARATION_REFUSED", detail);
-}
-
-function failedProductionResume(
-	reader: ReturnType<typeof previewArtifactReader>, reference: NonNullable<Inputs["resume"]>,
-	original: ReturnType<typeof originalProductionPublication>["original"],
-) {
-	const path = `actions/runs/${reference.run}/attempts/${reference.attempt}`;
-	const run = reader.json(path);
-	const workflow = reader.json("actions/workflows/deploy-production.yml");
-	const repo = run.repository;
-	administratorAssertion(run.id === reference.run && run.run_attempt === reference.attempt &&
-		run.workflow_id === workflow.id && run.path === ".github/workflows/deploy-production.yml" &&
-		run.event === "workflow_dispatch" && run.head_branch === "main" && sha40.test(run.head_sha) &&
-		run.status === "completed" && run.conclusion === "failure" &&
-		repo?.full_name === "AgoraIO-Extensions/agent-infra" && run.head_repository?.full_name === repo.full_name &&
-		Number.isSafeInteger(repo.id) && run.head_repository?.id === repo.id &&
-		["ahead", "identical"].includes(reader.json(`compare/${run.head_sha}...main`).status), "failed resume run is unproven");
-	const artifact = reader.readVerified(reference.run, `deploy-plan-receipt-${reference.attempt}`, "deploy-receipt.json");
-	administratorAssertion(artifact?.run?.id === reference.run && artifact.run.head_sha === run.head_sha &&
-		artifact.run.head_branch === "main" && artifact.run.repository_id === repo.id &&
-		artifact.run.head_repository_id === repo.id, "failed resume Plan artifact is unproven");
-	const plan = JSON.parse(artifact.text) as Receipt;
-	const recovery = plan.recovery;
-	administratorAssertion(plan.kind === "agent-infra-production-deploy" && plan.schemaVersion === 1 &&
-		plan.phase === "plan" && plan.command === "deploy" && plan.passed === false &&
-		plan.run?.id === String(reference.run) && plan.run.attempt === String(reference.attempt) &&
-		plan.sourceSha === original.plan.sourceSha && recovery?.original.executor === original.executor &&
-		isDeepStrictEqual(recovery.original.artifacts, original.artifacts) &&
-		recovery.helm.to === original.apply.revisionAfter &&
-		recovery.publications.length === 0 && recovery.verify === "not-run", "failed resume does not belong to the original release");
-	const jobs = reader.json(`${path}/jobs?per_page=100`);
-	administratorAssertion(Array.isArray(jobs.jobs) && jobs.total_count === jobs.jobs.length &&
-		["Plan", "Apply", "Approve"].every(name => jobs.jobs.filter((job: any) => job.name === name).length === 1) &&
-		jobs.jobs.some((job: any) => job.name === "Plan" && job.conclusion === "failure") &&
-		jobs.jobs.filter((job: any) => job.name === "Apply" || job.name === "Approve").every((job: any) => job.conclusion === "skipped"),
-		"failed resume may have advanced past Plan");
-	return { ...reference, artifact: { id: artifact.id, digest: artifact.digest } };
-}
-
-function administratorMigrations(context: Context, kubectl: (args: string[], input?: string) => string) {
-	const namespace = context.lane!.namespace;
-	const get = (kind: string, name: string) => JSON.parse(kubectl(["-n", namespace, "get", kind, name, "-o", "json"]));
-	const statefulSet = get("statefulset", "agent-infra-postgres");
-	const pod = get("pod", "agent-infra-postgres-0");
-	administratorAssertion(statefulSet.metadata?.uid && pod.metadata?.ownerReferences?.some((owner: any) =>
-		owner.controller === true && owner.kind === "StatefulSet" && owner.uid === statefulSet.metadata.uid) &&
-		pod.status?.conditions?.some((condition: any) => condition.type === "Ready" && condition.status === "True"),
-		"migration history source is not ready");
-	return Object.fromEntries([
-		["platform", "agent_infra_platform", "platform_migrations.history"],
-		["enterprise-directory", "agent_infra_directory", "enterprise_directory_migrations.history"],
-	].map(([component, database, table]) => {
-		const directory = join(context.source, "migrations", component!);
-		const journal = JSON.parse(readFileSync(join(directory, "meta", "_journal.json"), "utf8"));
-		administratorAssertion(Array.isArray(journal.entries) && journal.entries.length > 0 &&
-			journal.entries.every((entry: { tag: string; when: number }) =>
-				typeof entry.tag === "string" && /^[a-zA-Z0-9_]+$/u.test(entry.tag) && Number.isSafeInteger(entry.when)),
-			"the selected App has no trusted migration journal");
-		const expected = new Map<number, string>(journal.entries.map(({ when, tag }: { when: number; tag: string }) =>
-			[when, createHash("sha256").update(readFileSync(join(directory, `${tag}.sql`))).digest("hex")]));
-		const history: [number, string][] = JSON.parse(kubectl(["-n", namespace, "exec", "agent-infra-postgres-0", "-c", "postgres",
-			"--", "psql", "-U", "agent_infra_admin", "-d", database!, "-XqAt", "-v", "ON_ERROR_STOP=1",
-			"-c", "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL statement_timeout = '6s'; " +
-			`SELECT json_agg(json_build_array(created_at, hash) ORDER BY id) FROM ${table}; COMMIT;`]));
-		const applied = new Map(history);
-		administratorAssertion(Array.isArray(history) && history.length > 0 && applied.size === history.length &&
-			expected.size === journal.entries.length && [...expected].every(([when, hash]) => applied.get(when) === hash) &&
-			history.every(row => row.length === 2 && Number.isSafeInteger(row[0]) && /^[a-f0-9]{64}$/u.test(row[1])) &&
-			Math.max(...applied.keys()) === Math.max(...expected.keys()), "pending, advanced or unreadable migration state");
-		return [component, createHash("sha256").update(JSON.stringify(history)).digest("hex")];
-	}));
-}
-
-function readProtectedPublicationPlanArtifact(context: Context, reader: ReturnType<typeof previewArtifactReader>, planSha256: string,
-	stage: "administratorPreparation" | "forwardPublication") {
-	const run = context.receipt.run;
-	const executor = dispatchSha(context.env);
-	const repositoryId = Number(context.env.GITHUB_REPOSITORY_ID);
-	const id = Number(context.env.PLANNED_ARTIFACT_ID);
-	const digest = `sha256:${context.env.PLANNED_ARTIFACT_DIGEST?.replace(/^sha256:/u, "")}`;
-	administratorAssertion(run && executor && sha40.test(executor) && Number.isSafeInteger(repositoryId) && repositoryId > 0 &&
-		Number.isSafeInteger(id) && id > 0 && /^sha256:[a-f0-9]{64}$/u.test(digest), "the approved Plan ZIP outputs are unavailable");
-	const artifact = reader.readVerified(Number(run.id), `deploy-plan-receipt-${run.attempt}`, "deploy-receipt.json");
-	administratorAssertion(artifact?.id === id && artifact.digest === digest && artifact.run?.id === Number(run.id) &&
-		artifact.run.head_sha === executor && artifact.run.head_branch === "main" && artifact.run.repository_id === repositoryId &&
-		artifact.run.head_repository_id === repositoryId, "the current native Plan ZIP does not match the approved upload");
-	const planned = JSON.parse(artifact.text) as Receipt;
-	administratorAssertion(planned.kind === "agent-infra-production-deploy" && planned.schemaVersion === 1 &&
-		planned.phase === "plan" && planned.command === "deploy" && planned.passed === true && isDeepStrictEqual(planned.run, run) &&
-		planned.helmCommit === context.receipt.helmCommit && planned.sourceSha === context.receipt.sourceSha &&
-		planned.approval?.required === true && planned.approval.reasons.join(",") === context.env.PLANNED_REASONS &&
-		planned[stage]?.planSha256 === planSha256, "the Plan ZIP does not contain the approved publication plan");
-	return { id, digest, executor, run: run.id, attempt: run.attempt };
-}
-
-function administratorBucket(hook: Record<string, any> | undefined, kubectl: (args: string[], input?: string) => string) {
-	if (!hook) return null;
-	const query = (...args: string[]) => JSON.parse(kubectl(["-n", productionNamespace, "get", ...args, "-o", "json"]));
-	const deployment = query("deployment", "agent-infra-minio");
-	const service = query("service", "agent-infra-minio");
-	const pods = query("pods", "-l", "app.kubernetes.io/component=skill-object-storage").items;
-	const [pod] = pods;
-	const owner = pod?.metadata?.ownerReferences?.find((reference: any) => reference.kind === "ReplicaSet" && reference.controller === true);
-	administratorAssertion(pods.length === 1 && !pod.metadata.deletionTimestamp && owner && /^agent-infra-minio-[a-z0-9-]+$/u.test(owner.name) &&
-		/^agent-infra-minio-[a-z0-9-]+$/u.test(pod.metadata.name) && pod.status.conditions?.some((condition: any) =>
-			condition.type === "Ready" && condition.status === "True"), "the original MinIO instance is not ready");
-	const replicaSet = query("replicaset", owner.name);
-	const reader = pod.spec.containers.find((container: any) => container.name === "minio");
-	const hookContainer = hook.spec?.template?.spec?.containers?.[0];
-	const variables = (container: any) => container?.env?.filter((entry: any) => ["MINIO_ROOT_USER", "MINIO_ROOT_PASSWORD"].includes(entry.name));
-	const bucket = hookContainer?.env?.find((entry: any) => entry.name === "MINIO_BUCKET")?.value;
-	administratorAssertion(service.metadata?.uid && service.spec?.selector?.["app.kubernetes.io/component"] === "skill-object-storage" &&
-		Object.entries(service.spec.selector).every(([key, value]) => pod.metadata.labels?.[key] === value) &&
-		replicaSet.metadata.uid === owner.uid && replicaSet.metadata.ownerReferences?.some((owner: any) =>
-			owner.kind === "Deployment" && owner.controller === true && owner.uid === deployment.metadata?.uid) &&
-		reader?.image === hookContainer?.image && /@sha256:[a-f0-9]{64}$/u.test(reader.image) &&
-		variables(reader)?.length === 2 && isDeepStrictEqual(variables(reader), variables(hookContainer)) &&
-		typeof bucket === "string" && /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/u.test(bucket), "the adopted bucket hook scope cannot be verified");
-	const script = `
-import { readFileSync } from "node:fs";
-import { S3Client, HeadBucketCommand, GetBucketVersioningCommand } from "@aws-sdk/client-s3";
-const Bucket = readFileSync(0, "utf8");
-const { MINIO_ROOT_USER, MINIO_ROOT_PASSWORD } = process.env;
-if (!MINIO_ROOT_USER || !MINIO_ROOT_PASSWORD) throw new Error("BUCKET_READBACK_UNAVAILABLE");
-const client = new S3Client({endpoint:"http://127.0.0.1:9000",region:"us-east-1",forcePathStyle:true,maxAttempts:1,
-	credentials:{accessKeyId:MINIO_ROOT_USER,secretAccessKey:MINIO_ROOT_PASSWORD}});
-try {
-	const head = await client.send(new HeadBucketCommand({Bucket}), {abortSignal: AbortSignal.timeout(10000)});
-	const version = await client.send(new GetBucketVersioningCommand({Bucket}), {abortSignal: AbortSignal.timeout(10000)});
-	if (head.$metadata.httpStatusCode !== 200 || version.$metadata.httpStatusCode !== 200 || version.Status !== "Enabled")
-		throw new Error("BUCKET_READBACK_UNAVAILABLE");
-	process.stdout.write("versioning-enabled");
-} finally { client.destroy(); }
-`;
-	administratorAssertion(kubectl(["-n", productionNamespace, "exec", "-i", pod.metadata.name, "-c", "minio", "--",
-		"node", "--input-type=module", "-e", script], bucket) === "versioning-enabled", "the original bucket is missing or its versioning is not enabled");
-	return { hookSha256: createHash("sha256").update(JSON.stringify(hook)).digest("hex"),
-		serviceUid: service.metadata.uid, podUid: pod.metadata.uid, versioning: "enabled" };
-}
-
-async function preparePublicationAdministrator(context: Context) {
-	const { administratorDeclarationPath, administratorDeclaration, administratorRun, administratorCandidate,
-		releaseResources, requireAdministratorDiff, requireAdministratorLiveDiff, checkAdministratorNativeOwnership, readAdministratorInventory,
-		administratorUpgradeHooks, requireAdminConfigMapCreation, requireInstalledAdministratorResources,
-		requireAdministratorReadback } = await import("./production-publication-admin-prepare.ts");
-	const { matchesDeploymentTemplate } = await import("./publication-channel.ts");
-	const lane = context.lane!;
-	administratorAssertion(context.env.AGENT_INFRA_PRODUCTION_IDENTITY === "direct-oidc" &&
-		lane.helmHistoryNamespace === lane.namespace, "the selected production identity lacks the existing administrator readback path");
-	const kubectl = (args: string[], input?: string) => capture(context, "kubectl", ["--request-timeout=2m", ...args], { input, secret: true });
-	const helm = (args: string[], input?: string, env = context.env) =>
-		capture(context, "helm", [...args, "-n", lane.namespace], { input, env, secret: true });
-	administratorAssertion(kubectl(["-n", lane.namespace, "auth", "can-i", "create", "pods", "--subresource=exec"]).trim() === "yes",
-		"the current identity cannot use the existing production readback");
-	const sha = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
-	const raw = capture(context, "git", ["-C", context.helm, "show", `HEAD:${administratorDeclarationPath}`], { secret: true });
-	const proposal = administratorDeclaration(raw);
-	const originalReference = administratorRun(proposal.originalRunAttempt);
-	const { original, restored, protectedLog, reader, adopted } = originalProductionPublication(context, originalReference);
-	const failedResume = failedProductionResume(reader, administratorRun(proposal.failedResumeRunAttempt), original);
-	const revision = proposal.expectedDeployedRevision;
-	administratorAssertion(restored.helm.to === revision && context.receipt.sourceSha === proposal.appSourceSha &&
-		context.liveEnvironmentCommit === proposal.adoptedEnvironmentSha && original.plan.helmCommit === proposal.adoptedEnvironmentSha &&
-		restored.items.find(item => item.templateId === "codex")?.imageDigest === proposal.sdkDigest,
-		"the declared App, adopted environment or image differs from the original deployment");
-	administratorAssertion(preparation(context).ready, "the previously adopted validation and capacity evidence is unavailable");
-	required(context, "adopted deployment readback", ["verify"]);
-
-	const baseline = helm(["get", "manifest", lane.release, "--revision", String(revision)]);
-	administratorAssertion(sha(baseline) === restored.manifestSha256, "the original Helm manifest changed");
-	const deployedValues = JSON.parse(helm(["get", "values", lane.release, "--revision", String(revision), "-o", "json"]));
-	const candidateValues = administratorCandidate(deployedValues, proposal);
-	const kubeVersion = JSON.parse(kubectl(["version", "-o", "json"])).serverVersion?.gitVersion;
-	administratorAssertion(typeof kubeVersion === "string" && /^v\d+\.\d+\.\d+[-.a-zA-Z0-9]*$/u.test(kubeVersion),
-		"the live Kubernetes version is unavailable");
-	const chart = context.env.AGENT_INFRA_CHART_DIR!;
-	const render = (values: object, includeHooks = false) => helm(["template", lane.release, chart, "--is-upgrade", ...(includeHooks ? [] : ["--no-hooks"]),
-		"--kube-version", kubeVersion, "-f", "-"], JSON.stringify(values));
-	administratorAssertion(isDeepStrictEqual(releaseResources(baseline), releaseResources(render(deployedValues))),
-		"the trusted current chart cannot reproduce the adopted baseline");
-	const candidateManifest = render(candidateValues);
-	const hook = administratorUpgradeHooks(render(candidateValues, true), adopted.hooks);
-	administratorAssertion(Boolean(hook) === Boolean(deployedValues.skillHub?.objectStorage?.enabled) && !deployedValues.evaluationStorage?.enabled,
-		"the selected release has unproven object storage hooks");
-	const bucket = administratorBucket(hook, kubectl);
-	const candidate = requireAdministratorDiff(baseline, candidateManifest, proposal);
-	administratorAssertion(capture(context, "helm", ["version", "--short"], { secret: true }).trim() === "v3.18.5+gb78692c" &&
-		capture(context, "helm", ["diff", "version"], { secret: true }).trim() === "3.15.15", "the required Helm clients are not installed");
-	const inventory = (manifest: string) => readAdministratorInventory(manifest, kubectl);
-	const liveProof = checkAdministratorNativeOwnership(baseline, context.work, kubectl);
-	const liveDiff = (values: object) => helm(["diff", "upgrade", lane.release, chart,
-		"--reset-values", "--no-hooks", "--dry-run=server", "--three-way-merge", "--three-way-merge-mode=server",
-		"--output", "structured", "--show-secrets", "--no-color", "-f", "-"], JSON.stringify(values));
-	requireAdministratorLiveDiff(liveDiff(deployedValues), [], proposal, candidate.previousName);
-	requireAdministratorLiveDiff(liveDiff(candidateValues), candidate.writes, proposal, candidate.previousName);
-	const lookupAdminConfig = (name: string) => kubectl(["-n", lane.namespace, "get", "configmap", name, "--ignore-not-found", "-o", "name"]).trim();
-	administratorAssertion(!lookupAdminConfig(candidate.nextName) && lookupAdminConfig(candidate.previousName), "the approved administrator ConfigMap pair does not match live resources");
-	requireAdminConfigMapCreation(candidateManifest, candidate.nextName, object => JSON.parse(kubectl(
-		["-n", lane.namespace, "create", "--dry-run=server", "--field-manager=helm", "-f", "-", "-o", "json"], JSON.stringify(object))));
-	for (const write of candidate.rollbackWrites) {
-		const resource = { ConfigMap: "configmaps", Deployment: "deployments.apps", Ingress: "ingresses.networking.k8s.io" }[write.kind];
-		administratorAssertion(resource && kubectl(["-n", lane.namespace, "auth", "can-i", write.verb, `${resource}/${write.name}`]).trim() === "yes",
-			"the approved identity lacks an exact atomic rollback operation");
-	}
-	const items = restored.items.filter(item => !item.retiring).sort((a, b) => a.templateId.localeCompare(b.templateId));
-	const selectedIds = items.map(item => item.publicationId);
-	const pins = items.map(({ publicationId, templateId, imageDigest, catalogRevision, deploymentRef, expectedPreviousPublicationId }) =>
-		({ publicationId, templateId, imageDigest, catalogRevision, deploymentRef, expectedPreviousPublicationId: expectedPreviousPublicationId ?? null }));
-	administratorAssertion(items.length === 4 && items.every(item =>
-		deployedValues.automaticTemplatePublication.publicationIds[item.templateId] === item.publicationId), "the original four execution selections changed");
-
-	const api = [...releaseResources(candidateManifest).values()].find(item => item.kind === "Deployment" && item.metadata.name === "agent-infra-api");
-	const apiReplicas = api?.spec?.replicas;
-	const apiSecretName = api?.spec?.template?.spec?.volumes?.find((volume: any) => volume.name === "api-configuration")?.secret?.secretName;
-	const configuration = [...releaseResources(candidateManifest).values()].find(item => item.kind === "Secret" && item.metadata.name === apiSecretName);
-	administratorAssertion(api && Number.isSafeInteger(apiReplicas) && apiReplicas >= 2 &&
-		configuration?.immutable === true && typeof configuration.data?.["configuration.mjs"] === "string",
-		"the rendered API admission configuration is unproven");
-	const apiScript = readFileSync(new URL("./production-publication-admin-read.ts", import.meta.url), "utf8");
-	const apiRequest = JSON.stringify({ items: pins, newId: proposal.newCodexId,
-		configurationSha256: sha(Buffer.from(configuration.data["configuration.mjs"], "base64")) });
-	const get = (kind: string, name: string) => JSON.parse(kubectl(["-n", lane.namespace, "get", kind, name, "-o", "json"]));
-	const readApi = (frozen?: ReturnType<typeof requireAdministratorReadback>) => {
-		const deployed = get("deployment", "agent-infra-api");
-		const secret = get("secret", apiSecretName);
-		administratorAssertion(matchesDeploymentTemplate(deployed, api as Parameters<typeof matchesDeploymentTemplate>[1]) && deployed.metadata?.uid &&
-			deployed.status?.observedGeneration === deployed.metadata.generation && deployed.status?.updatedReplicas === apiReplicas &&
-			deployed.status?.readyReplicas === apiReplicas && deployed.status?.replicas === apiReplicas &&
-			secret.immutable === true && isDeepStrictEqual(secret.data, configuration.data), "API deployment or admission material changed");
-		const pods: any[] = JSON.parse(kubectl(["-n", lane.namespace, "get", "pods",
-			"-l", "app.kubernetes.io/component=platform-api", "-o", "json"])).items;
-		administratorAssertion(pods.length === apiReplicas && new Set(pods.map(pod => pod.metadata?.name)).size === apiReplicas,
-			"the full expected API replica set must be ready");
-		const ready = pods.map(pod => {
-			const owner = pod.metadata?.ownerReferences?.find((value: any) => value.controller === true && value.kind === "ReplicaSet");
-			administratorAssertion(owner && /^agent-infra-api-[a-z0-9-]+$/u.test(owner.name) &&
-				/^agent-infra-api-[a-z0-9-]+$/u.test(pod.metadata?.name) && !pod.metadata.deletionTimestamp &&
-				pod.metadata.namespace === lane.namespace && pod.status.conditions?.some((condition: any) =>
-					condition.type === "Ready" && condition.status === "True"), "an expected API replica is unverified");
-			const rs = get("replicaset", owner.name);
-			administratorAssertion(rs.metadata?.uid === owner.uid && rs.metadata.ownerReferences?.some((parent: any) =>
-				parent.controller === true && parent.kind === "Deployment" && parent.uid === deployed.metadata.uid) &&
-				pod.spec?.volumes?.some((volume: any) => volume.name === "api-configuration" && volume.secret?.secretName === apiSecretName) &&
-				pod.spec?.containers?.find((container: any) => container.name === "platform-api")?.image ===
-					api.spec.template.spec.containers.find((container: any) => container.name === "platform-api")?.image,
-				"an expected API replica does not belong to the frozen deployment");
-			return JSON.parse(kubectl(["-n", lane.namespace, "exec", "-i", pod.metadata.name, "-c", "platform-api", "--",
-				"node", "--input-type=module-typescript", "-e", apiScript], apiRequest));
-		});
-		if (context.phase === "plan") administratorAssertion(ready.every(item => item.authoritySha256 === null),
-			"the declared publication already exists in the external authority");
-		return requireAdministratorReadback(ready, apiReplicas, selectedIds, proposal, frozen);
-	};
-	const migrations = administratorMigrations(context, kubectl);
-	const readback = readApi();
-	const originalReceipt = { ...originalReference, executor: original.executor, helmCommit: original.plan.helmCommit, artifacts: original.artifacts };
-	const declarationSha256 = sha(raw);
-	const planSha256 = sha(JSON.stringify({
-		run: context.receipt.run, executor: context.env.GITHUB_SHA, environment: context.receipt.helmCommit,
-		originalReceipt, failedResume, declarationSha256, protectedLog: sha(protectedLog), revision,
-		baseline: sha(baseline), candidate: sha(candidateManifest), migrations, bucket,
-		publications: readback.originals, otherAuthoritySha256: readback.otherAuthoritySha256, references: readback.references, apiReplicas,
-		measurement: restored.measurement, liveProof, upgrade: candidate.writes, rollback: candidate.rollbackWrites,
-	}));
-	const stage: NonNullable<Receipt["administratorPreparation"]> = {
-		original: originalReceipt, failedResume, declarationSha256, planSha256, apiReplicas,
-		measurement: restored.measurement, newPublicationId: proposal.newCodexId,
-		routes: "planned", preparePath: candidate.preparePath, originals: readback.originals, verify: "not-run",
-		writes: candidate.writes, rollbackWrites: candidate.rollbackWrites, ownershipNoops: liveProof.reassertedOwnership,
-	};
-	context.receipt.administratorPreparation = stage;
-	const approved = context.env.APPROVAL_RESULT === "success";
-	const reason = "publication-administrator-preparation";
-	context.receipt.approval = { required: true, reasons: [reason], ...(context.phase === "apply" && { approved }) };
-	if (context.phase === "plan") {
-		appendFileSync(context.log, `\nVerified candidate authorization reference: ${readback.references[1]!.actual}\n`);
-		output(context, "helm_commit", context.receipt.helmCommit!);
-		output(context, "apply", "true");
-		output(context, "approval_required", "true");
-		output(context, "approval_reasons", reason);
-		output(context, "publication_prepare", planSha256);
-		return;
-	}
-	administratorAssertion(approved && context.env.PLANNED_REASONS === reason && context.env.PLANNED_PUBLICATION_PREPARE === planSha256,
-		"the approved administrator preparation plan differs from the live plan");
-	stage.planArtifact = readProtectedPublicationPlanArtifact(context, reader, planSha256, "administratorPreparation");
-	const announce = async (message: string) => {
-		appendFileSync(context.log, `\n${message}\n`);
-		await storeLog(context, false);
-		console.log(message);
-	};
-	await announce("Approved administrator plan is verified. Waiting for the reviewed authority append before opening the route.");
-	let authority = readback.authoritySha256;
-	const authorityDeadline = Date.now() + 25 * 60_000;
-	while (!authority) {
-		const current = readApi(readback);
-		administratorAssertion(!current.candidateExists, "the new publication was already prepared before authority approval");
-		authority = current.authoritySha256;
-		if (authority) break;
-		administratorAssertion(Date.now() < authorityDeadline, "the reviewed administrator authority did not converge");
-		await delay(10_000);
-	}
-	const approvedAuthority = readApi(readback);
-	administratorAssertion(!approvedAuthority.candidateExists && approvedAuthority.authoritySha256 === authority,
-		"the reviewed administrator authority changed before opening the route");
-	stage.authorityVerified = true;
-	confirmDeploymentMain(context);
-	administratorAssertion(deployedReleaseRevision(context) === revision, "the environment or deployed revision moved before administrator preparation");
-	administratorAssertion(isDeepStrictEqual(administratorBucket(hook, kubectl), bucket) &&
-		isDeepStrictEqual(administratorMigrations(context, kubectl), migrations), "the previously verified upgrade hook inputs changed");
-	liveProof.confirm();
-	// The inherited write path is deliberately limited to one Helm change. The administrator prepares separately.
-	try {
-		helm(["upgrade", lane.release, chart, "--reset-values", "--no-hooks", "--atomic", "--wait",
-			"--history-max", "0", "--timeout", "15m", "-f", "-"], JSON.stringify(candidateValues));
-	} catch (failure) {
-		const rollbackReadback: NonNullable<typeof stage.rollbackReadback> = { deployedBaseline: null, candidateConfigMapPresent: null };
-		stage.rollbackReadback = rollbackReadback;
-		try {
-			rollbackReadback.candidateConfigMapPresent = Boolean(lookupAdminConfig(candidate.nextName));
-		} catch { /* Preserve the Helm error and the unknown result. */ }
-		try {
-			const latest = readHistory(context, 1)?.at(-1);
-			context.receipt.revisionAfter = latest?.revision;
-			if (latest) {
-				if (latest.status === "deployed" && isDeepStrictEqual(
-					releaseResources(helm(["get", "manifest", lane.release, "--revision", String(latest.revision)])), releaseResources(baseline))) {
-					const live = inventory(baseline);
-					rollbackReadback.deployedBaseline = false;
-					requireInstalledAdministratorResources(baseline, live, liveProof.resources, []);
-					rollbackReadback.deployedBaseline = true;
-				} else rollbackReadback.deployedBaseline = false;
-			}
-		} catch { /* Keep the original failure even when readback is unavailable. */ }
-		throw failure;
-	}
-	context.receipt.revisionAfter = currentRevision(context);
-	const finalCheck = () => {
-		administratorAssertion(deployedReleaseRevision(context) === revision + 1 &&
-			isDeepStrictEqual(releaseResources(helm(["get", "manifest", lane.release, "--revision", String(revision + 1)])), releaseResources(candidateManifest)) &&
-			isDeepStrictEqual(JSON.parse(helm(["get", "values", lane.release, "--revision", String(revision + 1), "-o", "json"])), candidateValues) &&
-			isDeepStrictEqual(administratorMigrations(context, kubectl), migrations) &&
-			isDeepStrictEqual(administratorBucket(hook, kubectl), bucket) && lookupAdminConfig(candidate.previousName),
-			"the installed administrator revision differs from the approved write set");
-		requireInstalledAdministratorResources(candidateManifest, inventory(candidateManifest), liveProof.resources, candidate.writes);
-	};
-	finalCheck();
-	const installedReadback = readApi(readback);
-	administratorAssertion(!installedReadback.candidateExists && installedReadback.authoritySha256 === authority,
-		"the reviewed binding changed or the publication was prepared before the route was confirmed");
-	stage.routes = "installed";
-	await announce("Approved administrator route and authority are verified. The original administrator may now prepare the new publication.");
-	const deadline = Date.now() + 25 * 60_000;
-	while (!stage.newPublication) {
-		const current = readApi(readback);
-		administratorAssertion(current.authoritySha256 === authority, "the approved new authority changed after route installation");
-		stage.newPublication = current.candidate ?? undefined;
-		if (stage.newPublication) break;
-		administratorAssertion(Date.now() < deadline, "the approved administrator record is still unconfirmed");
-		await delay(10_000);
-	}
-	stage.verify = "failed";
-	required(context, "verify", ["verify"]);
-	finalCheck();
-	const verified = readApi(readback);
-	administratorAssertion(verified.authoritySha256 === authority && isDeepStrictEqual(verified.candidate, stage.newPublication),
-		"the prepared publication or authority changed during final verification");
-	stage.verify = "passed";
-}
-
-async function forwardProductionPublication(context: Context) {
-	const forward = await import("./production-publication-forward.ts");
-	const forwardCheck: typeof forward.forwardCheck = forward.forwardCheck;
-	const { forwardApproval, forwardDeclarationPath, forwardValuesPath, forwardSha, forwardDeclaration,
-		readForwardPreparation, forwardCandidate, requireForwardManifest, requireForwardLiveDiff, requireForwardReadback, checkForwardSecretCreation,
-		forwardTargets, forwardSelectedStates, executeForwardBatch, forwardCompletion, reconcileForwardReadback,
-		forwardHookEffects, forwardHelmHistoryWrites, requireForwardSignedReadback, readForwardHookJobs,
-		forwardDirectoryMigrationRoles, readForwardDirectoryAcl, forwardAdoptionDescription, readForwardAdoptionPlan } = forward;
-	const { administratorCandidate, administratorDeclaration, administratorDeclarationPath, administratorUpgradeHooks,
-		releaseResources, checkAdministratorNativeOwnership, readAdministratorInventory,
-		requireInstalledAdministratorResources } = await import("./production-publication-admin-prepare.ts");
-	const { publicationPlan } = await import("./template-publication-deploy.ts");
-	const { matchesDeploymentTemplate, publicationChannel, publicationCluster, publicationMaterial } = await import("./publication-channel.ts");
-	const { verifyRecoveryWorkloads, signedRequest } = await import("./template-publication-run.ts");
-	const lane = context.lane!;
-	const identity = context.env.AGENT_INFRA_PRODUCTION_IDENTITY;
-	const apply = context.phase === "apply";
-	forwardCheck(identity === "direct-oidc" && lane.helmHistoryNamespace === lane.namespace, "existing production reader identity unavailable");
-	const kubectl = (args: string[], input?: string, timeout?: number) => capture(context, "kubectl",
-		["--request-timeout=2m", "-n", lane.namespace, ...args], { input, secret: true, timeout });
-	const helm = (args: string[], input?: string) => capture(context, "helm", [...args, "-n", lane.namespace],
-		{ input, secret: true, timeout: args[0] === "upgrade" ? 35 * 60_000 : 2 * 60_000 });
-	forwardCheck(kubectl(["auth", "can-i", "create", "pods", "--subresource=exec"]).trim() === "yes",
-		"existing production readback permission is unavailable");
-	const git = (args: string[]) => capture(context, "git", ["-C", context.helm, ...args], { secret: true });
-	const show = (source: string, path: string) => git(["show", `${source}:${path}`]);
-	const reader = previewArtifactReader(context.env, context.env.GH_TOKEN, context.work);
-	const raw = show("HEAD", forwardDeclarationPath);
-	const declaration = forwardDeclaration(raw);
-	const { administrator, prepared, version, publication, writer } = readForwardPreparation(reader, declaration, identity);
-	const original = originalPublicationRun(prepared.original, reader);
-	forwardCheck(isDeepStrictEqual(prepared.original, { run: prepared.original.run, attempt: prepared.original.attempt,
-		executor: original.executor, helmCommit: original.plan.helmCommit, artifacts: original.artifacts }) && original.identity === identity &&
-		original.apply.revisionAfter === declaration.expectedDeployedRevision - 1 && original.plan.sourceSha === declaration.appSourceSha &&
-		isDeepStrictEqual(failedProductionResume(reader, prepared.failedResume, original), prepared.failedResume),
-		"the administrator preparation does not identify the original failed deployment and resume");
-	const revision = declaration.expectedDeployedRevision;
-	const selectedRevision = context.selectedRevision;
-	const adopted = selectedRevision === revision + 1;
-	forwardCheck((selectedRevision === revision || adopted) && context.receipt.sourceSha === declaration.appSourceSha &&
-		context.receipt.version === version && isDeepStrictEqual(context.receipt.publication, publication) &&
-		context.liveEnvironmentCommit === original.plan.helmCommit, "current production App, approved images or deployed revision changed");
-	git(["fetch", "--quiet", "--depth", "1", "origin", administrator.helmCommit]);
-	const previewConfigurationPaths = new Set([
-		"agent-infra/.secrets/p1/config/api/configuration.mjs",
-		"agent-infra/.secrets/p1/config/worker/configuration.mjs",
-	]);
-	// Compare both sides of a rename so a removed production source cannot disappear behind a preview destination.
-	const environmentChanges = git(["diff", "--name-only", "--no-renames", "-z", administrator.helmCommit, "HEAD", "--", "agent-infra"])
-		.split("\0").filter(path => path && !previewConfigurationPaths.has(path)).sort();
-	forwardCheck(isDeepStrictEqual(environmentChanges, [forwardDeclarationPath, forwardValuesPath].sort()),
-		"private release source changed outside the reviewed declaration and values");
-	const adminRaw = show(administrator.helmCommit, administratorDeclarationPath);
-	const admin = administratorDeclaration(adminRaw);
-	forwardCheck(forwardSha(adminRaw) === prepared.declarationSha256 && admin.newCodexId === declaration.newCodexId &&
-		admin.expectedDeployedRevision === revision - 1 && admin.sdkDigest === declaration.sdkDigest &&
-		admin.adoptedEnvironmentSha === original.plan.helmCommit && admin.appSourceSha === declaration.appSourceSha,
-		"the reviewed declaration differs from the administrator preparation");
-	const status = (revision: number) => JSON.parse(helm(["status", lane.release, "--revision", String(revision), "-o", "json"]));
-	const values = (revision: number) => JSON.parse(helm(["get", "values", lane.release, "--revision", String(revision), "-o", "json"]));
-	const manifest = (revision: number) => helm(["get", "manifest", lane.release, "--revision", String(revision)]);
-	const archive = status(revision);
-	const prior = status(revision - 1);
-	const beforeTime = Date.parse(archive.info?.last_deployed);
-	forwardCheck(archive.name === lane.release && archive.namespace === lane.namespace && archive.version === revision &&
-		archive.info?.status === (adopted ? "superseded" : "deployed") &&
-		beforeTime >= Date.parse(writer.started_at) && beforeTime <= Date.parse(writer.completed_at) &&
-		prior.name === lane.release && prior.namespace === lane.namespace && prior.version === revision - 1 && prior.info?.status === "superseded",
-		"authorized administrator Helm revision is unproven");
-	const baselineValues = values(revision);
-	forwardCheck(isDeepStrictEqual(administratorCandidate(values(revision - 1), admin), baselineValues) &&
-		baselineValues.deploymentRelease?.environmentCommit === original.plan.helmCommit &&
-		baselineValues.deploymentRelease?.manifests?.["templates-amd64"]?.images?.codex?.digest === declaration.sdkDigest &&
-		forwardSha(baselineValues.deploymentPreflightResults) === prepared.measurement.sha256 &&
-		context.livePreflightArchive === baselineValues.deploymentPreflightResults &&
-		typeof context.liveCapacityHash === "string" && preparation(context).ready,
-		"the original App, SDK, administrator change or archived measurement cannot be reused");
-	const deployed = validateDeploymentRelease(baselineValues.deploymentRelease);
-	const { secretBaselineSha256: _baseline, secretBaselineReleaseScoped: _scope, environmentCommit: _environment, ...release } = deployed;
-	forwardCheck(isDeepStrictEqual(release, tagRelease(context, version!)), "the deployed release differs from the original image publication");
-	requireOriginalImages([original.plan, original.apply], Object.values(deployed.manifests).flatMap(manifest => Object.values(manifest.images)));
-	required(context, "adopted deployment readback", ["verify"]);
-
-	const baseline = manifest(revision);
-	const revokePath = `/internal/ops/standard-template-releases/${declaration.oldCodexId}/revoke-automatic`;
-	const adminIngress = [...releaseResources(baseline).values()].find(item =>
-		item.kind === "Ingress" && item.metadata.name === "agent-infra-publication-admin");
-	forwardCheck(adminIngress?.spec?.rules.flatMap((rule: any) => rule.http?.paths ?? []).filter((entry: any) =>
-		entry.path === revokePath && entry.pathType === "Exact").length === 1, "retained administrator Exact revoke route is not installed");
-	const candidateValues = forwardCandidate(baselineValues, show(administrator.helmCommit, forwardValuesPath),
-		show("HEAD", forwardValuesPath), declaration);
-	const chart = context.env.AGENT_INFRA_CHART_DIR!;
-	const kubeVersion = JSON.parse(kubectl(["version", "-o", "json"])).serverVersion?.gitVersion;
-	forwardCheck(typeof kubeVersion === "string" && /^v\d+\.\d+\.\d+[-.a-zA-Z0-9]*$/u.test(kubeVersion) &&
-		helm(["version", "--short"]).trim() === "v3.18.5+gb78692c" && helm(["diff", "version"]).trim() === "3.15.15",
-		"trusted deployment tool or Kubernetes version unavailable");
-	const render = (input: object, hooks = false) => helm(["template", lane.release, chart, "--is-upgrade",
-		...(hooks ? [] : ["--no-hooks"]), "--kube-version", kubeVersion, "-f", "-"], JSON.stringify(input));
-	forwardCheck(isDeepStrictEqual(releaseResources(baseline), releaseResources(render(baselineValues))),
-		"the trusted chart does not reproduce the adopted administrator revision");
-	const candidate = render(candidateValues);
-	const hook = administratorUpgradeHooks(render(candidateValues, true), archive.hooks);
-	forwardCheck(Boolean(hook) === Boolean(baselineValues.skillHub?.objectStorage?.enabled) && !baselineValues.evaluationStorage?.enabled,
-		"unknown upgrade hook execution");
-	const archivedHooks = archive.hooks as Array<{ name: string; events: string[]; manifest: string }>;
-	const hookEffects = forwardHookEffects(archivedHooks);
-	const helmHistoryWrites = forwardHelmHistoryWrites(revision);
-	const hooks = archivedHooks.filter(hook => hook.events.includes("pre-upgrade") || hook.events.includes("post-upgrade"))
-		.map(hook => ({ name: hook.name, events: hook.events, manifestSha256: forwardSha(hook.manifest) }));
-	forwardCheck(hooks.some(hook => hook.name === "agent-infra-platform-migration") &&
-		hooks.some(hook => hook.name === "agent-infra-directory-migration"), "required migrations are not in the approved Helm hooks");
-	const scope = requireForwardManifest(baseline, candidate, declaration, candidateValues);
-	const rollbackWrites: ForwardReceipt["writes"] = scope.writes.map(write => ({
-		...write, verb: write.verb === "create" ? "delete" : write.verb === "delete" ? "create" : "patch",
-	}));
-	const expected = adopted ? candidate : baseline;
-	const expectedValues = adopted ? candidateValues : baselineValues;
-	const cluster = publicationCluster(context.env.KUBECONFIG!, lane.helmHistoryNamespace);
-	const requireInstalled = (number: number, expected: string, expectedValues: object) => {
-		const installed = cluster.readRelease();
-		forwardCheck(installed.version === number && deployedReleaseRevision(context) === number &&
-			isDeepStrictEqual(releaseResources(installed.manifest), releaseResources(expected)) &&
-			isDeepStrictEqual(installed.values, expectedValues), "the installed Helm selection or workload inputs changed");
-		verifyRecoveryWorkloads(cluster, installed.manifest);
-		forwardCheck(publicationChannel(cluster, installed, false) === "tls", "existing TLS publication channel is unproven");
-		return installed;
-	};
-	requireInstalled(selectedRevision!, expected, expectedValues);
-	const serverDiff = (input: object) => helm(["diff", "upgrade", lane.release, chart,
-		"--reset-values", "--no-hooks", "--dry-run=server", "--three-way-merge", "--three-way-merge-mode=server",
-		"--output", "structured", "--show-secrets", "--no-color", "-f", "-"], JSON.stringify(input));
-	const liveProof = checkAdministratorNativeOwnership(expected, context.work, (args, input) =>
-		capture(context, "kubectl", ["--request-timeout=2m", ...args], { input, secret: true }));
-	requireForwardLiveDiff(serverDiff(expectedValues));
-	if (!adopted) {
-		requireForwardLiveDiff(serverDiff(candidateValues), scope);
-		const creates = scope.writes.filter(write => write.verb === "create").map(write => write.name);
-		forwardCheck(creates.every(name => !kubectl(["get", "secret", name, "--ignore-not-found", "-o", "name"]).trim()),
-			"a candidate configuration Secret is already present");
-		checkForwardSecretCreation(candidate, creates, object => JSON.parse(kubectl(
-			["create", "--dry-run=server", "--field-manager=helm", "-f", "-", "-o", "json"], JSON.stringify(object))));
-		const writes = [...scope.writes, ...rollbackWrites, ...hookEffects.writes, ...hookEffects.rollbackWrites,
-			...helmHistoryWrites.writes, ...helmHistoryWrites.rollbackWrites];
-		for (const write of writes) {
-			const resource = write.kind === "Deployment" ? "deployments.apps" : write.kind === "Job" ? "jobs.batch" : "secrets";
-			const target = write.verb === "create" ? resource : `${resource}/${write.name}`;
-			forwardCheck(kubectl(["auth", "can-i", write.verb, target]).trim() === "yes", "the existing identity cannot perform the exact Helm write set");
-		}
-	}
-
-	const originalItems = publicationPlan(baselineValues, baselineValues);
-	const targetItems = publicationPlan(candidateValues, candidateValues);
-	const pins = originalItems.map(({ publicationId, templateId, imageDigest, catalogRevision, deploymentRef }, index) =>
-		({ publicationId, templateId, imageDigest, catalogRevision, deploymentRef,
-			expectedPreviousPublicationId: index === 0 ? null : prepared.originals[index]?.catalogId }));
-	const apiScript = readFileSync(new URL("./production-publication-admin-read.ts", import.meta.url), "utf8");
-	const get = (kind: string, name: string) => JSON.parse(kubectl(["get", kind, name, "-o", "json"]));
-	const mountedAuthority = "/var/run/agent-infra/template-publication/publications.json";
-	const readBatch = async (number: number, expected: string, selectedValues: object, adopted: boolean,
-		postWrite?: Parameters<typeof reconcileForwardReadback>[2]) => {
-		const installed = requireInstalled(number, expected, selectedValues);
-		const objects = [...releaseResources(expected).values()];
-		const ready = (component: "api" | "worker") => {
-			const workload = "agent-infra-" + component;
-			const containerName = "platform-" + component;
-			const target = objects.find(item => item.kind === "Deployment" && item.metadata.name === workload);
-			const volume = target?.spec.template.spec.volumes.find((entry: any) => entry.name === component + "-configuration");
-			const secretName = volume?.secret?.secretName;
-			const secret = objects.find(item => item.kind === "Secret" && item.metadata.name === secretName);
-			const live = get("deployment", workload);
-			const replicas = target?.spec.replicas;
-			forwardCheck(target && live.metadata?.uid && matchesDeploymentTemplate(live, target as Parameters<typeof matchesDeploymentTemplate>[1]) &&
-				secret?.immutable === true && typeof secret.data?.["configuration.mjs"] === "string", "the mounted publication configuration is unproven");
-			const rows: any[] = JSON.parse(kubectl(["get", "pods", "-l", "app.kubernetes.io/component=" + containerName, "-o", "json"])).items;
-			forwardCheck(rows.length === replicas && new Set(rows.map(pod => pod.metadata?.name)).size === replicas,
-				"the expected workload replicas are incomplete");
-			const names = rows.map(pod => {
-				const owner = pod.metadata?.ownerReferences?.find((entry: any) => entry.controller && entry.kind === "ReplicaSet");
-				const names = new RegExp(`^${workload}-[a-z0-9-]+$`, "u");
-				forwardCheck(owner && names.test(owner.name) && names.test(pod.metadata?.name) && !pod.metadata.deletionTimestamp &&
-					pod.metadata.namespace === lane.namespace && pod.status.conditions?.some((entry: any) => entry.type === "Ready" && entry.status === "True"),
-					"a workload replica is unverified");
-				const rs = get("replicaset", owner.name);
-				forwardCheck(rs.metadata?.uid === owner.uid && rs.metadata.ownerReferences?.some((parent: any) =>
-					parent.controller && parent.kind === "Deployment" && parent.uid === live.metadata.uid) &&
-					pod.spec?.volumes?.some((entry: any) => entry.name === volume.name && entry.secret?.secretName === secretName) &&
-					isDeepStrictEqual(pod.spec?.volumes?.find((entry: any) => entry.name === "template-publication")?.secret,
-						target.spec.template.spec.volumes.find((entry: any) => entry.name === "template-publication")?.secret) &&
-					pod.spec?.containers?.find((container: any) => container.name === containerName)?.image ===
-						target.spec.template.spec.containers.find((container: any) => container.name === containerName)?.image,
-					"a workload replica does not belong to the authorized deployment");
-				return pod.metadata.name as string;
-			});
-			return { names, configurationSha256: forwardSha(Buffer.from(secret.data["configuration.mjs"], "base64")) };
-		};
-		const api = ready("api");
-		const request = JSON.stringify({ items: pins, newId: declaration.newCodexId, configurationSha256: api.configurationSha256, forward: true });
-		function* reports(remaining?: () => number) {
-			for (const pod of api.names) {
-				const raw = kubectl(["exec", "-i", pod, "-c", "platform-api", "--",
-					"node", "--input-type=module-typescript", "-e", apiScript], request, remaining?.());
-				let report: import("./production-publication-forward.ts").ForwardReadback;
-				try {
-					report = JSON.parse(raw);
-				} catch {
-					throw new Error("PRODUCTION_PUBLICATION_FORWARD_REFUSED: an API readback report is malformed");
-				}
-				yield report;
-			}
-		}
-		const readback = postWrite ? await reconcileForwardReadback(reports, prepared, postWrite)
-			: requireForwardReadback([...reports()], prepared, adopted);
-		const authority = publicationMaterial(cluster, installed);
-		forwardCheck(forwardSha(await authority.readAuthority()) === readback.authorityFileSha256, "mounted API authority differs from the protected authority");
-		const worker = ready("worker");
-		for (const pod of worker.names) {
-			const script = 'const [fst, c] = await Promise.all([import("node:fs"), import("node:crypto")]);' +
-				'const hash = path => c.createHash("sha256").update(fst.readFileSync(path)).digest("hex");' +
-				'process.stdout.write(JSON.stringify([hash("/app/dist/configuration.mjs"), hash(' + JSON.stringify(mountedAuthority) + ')]));';
-			const mounted = JSON.parse(kubectl(["exec", pod, "-c", "platform-worker", "--", "node", "--input-type=module", "-e", script]));
-			forwardCheck(isDeepStrictEqual(mounted, [worker.configurationSha256, readback.authorityFileSha256]),
-				"the ready Worker has not mounted the approved configuration and authority");
-		}
-		return readback;
-	};
-	const gateFile = join(context.work, "forward-candidate.yaml");
-	writeFileSync(gateFile, candidate, { mode: 0o600, flag: "wx" });
-	const readGate = () => {
-		const raw = JSON.parse(capture(context, process.execPath, [join(context.helm, "agent-infra", "scripts", "deploy-gate.mjs"),
-			"--env", "prod", "--rendered", gateFile], { secret: true }));
-		const { summary, reasons } = gateSummary(raw);
-		forwardCheck(raw.currentRevision === selectedRevision && raw.sourceSha === declaration.appSourceSha &&
-			raw.release === lane.release && raw.namespace === lane.namespace && raw.schemaVersion === 1 &&
-			isDeepStrictEqual(summary.rolls.sort(), adopted ? [] : ["api", "worker"]) &&
-			Object.keys(summary.migrations).sort().join(",") === "directory,platform" &&
-			Object.values(summary.migrations).every(state => !("unreadable" in state) && state.pending === 0 && !state.databaseAhead) &&
-			reasons.every(reason => ["active-executions", "active-executions-unreadable"].includes(reason)),
-			"the existing production gate cannot account for the approved rollout and migrations");
-		context.receipt.gate = summary;
-		return [forwardApproval, ...failClosedReasons(reasons, summary)];
-	};
-	const reasons = readGate();
-	const nativeRead = (args: string[], input?: string) =>
-		capture(context, "kubectl", ["--request-timeout=2m", ...args], { input, secret: true });
-	const directoryRoles = forwardDirectoryMigrationRoles(archivedHooks, baseline, lane.namespace);
-	const readHookJobs = () => readForwardHookJobs(archivedHooks, lane.namespace, nativeRead);
-	const hookJobs = readHookJobs();
-	const checkAppliedHooks = (release: any, previous: ForwardReceipt["hookJobs"], jobs: ForwardReceipt["hookJobs"]) => {
-		const releaseTime = Date.parse(release.info?.last_deployed);
-		forwardCheck(release.version === revision + 1 && release.info?.status === "deployed" &&
-			jobs.length === hooks.length && previous.length === hooks.length && hooks.every((hook, index) => {
-				const record = release.hooks?.find((item: any) => item.name === hook.name);
-				const start = Date.parse(record?.last_run?.started_at);
-				const end = Date.parse(record?.last_run?.completed_at);
-				const current = jobs[index];
-				const old = previous[index];
-				const cleanup = hookEffects.writes.some(write => write.name === hook.name && write.phase === "hook-succeeded");
-				return record && isDeepStrictEqual(record.events, hook.events) && forwardSha(record.manifest) === hook.manifestSha256 &&
-					record.last_run?.phase === "Succeeded" && start >= releaseTime && end >= start &&
-					old?.name === hook.name && current?.name === hook.name && (cleanup ? current.job === null :
-						current.job && current.job.uid !== old.job?.uid &&
-						Date.parse(current.job.creationTimestamp) >= Math.floor(start / 1000) * 1000 &&
-						Date.parse(current.job.creationTimestamp) <= end);
-			}), "the completed Helm Hook Jobs were not replaced or cleaned up as approved");
-	};
-	const hookBaseline = () => ({
-		migrations: administratorMigrations(context, nativeRead),
-		directoryAclSha256: readForwardDirectoryAcl(lane.namespace, directoryRoles, nativeRead),
-		bucket: administratorBucket(hook, nativeRead),
-	});
-	const effectsBefore = hookBaseline();
-	const adoption = adopted ? status(revision + 1) : undefined;
-	const originalApproval = adoption && readForwardAdoptionPlan(reader, adoption.info?.description, Date.parse(adoption.info?.last_deployed));
-	if (originalApproval) {
-		const { receipt, original } = originalApproval;
-		forwardCheck(receipt.helmCommit === context.receipt.helmCommit && receipt.sourceSha === declaration.appSourceSha &&
-			receipt.version === version && isDeepStrictEqual(receipt.publication, publication) && receipt.revisionBefore === revision &&
-			original.baselineRevision === revision && original.declarationSha256 === forwardSha(raw) &&
-			isDeepStrictEqual(original.administrator, administrator) && isDeepStrictEqual(original.hooks, hooks) &&
-			isDeepStrictEqual(original.selectedBefore, baselineValues.automaticTemplatePublication.publicationIds) &&
-			isDeepStrictEqual(original.selectedAfter, candidateValues.automaticTemplatePublication.publicationIds),
-			"the deployed forward revision differs from the original approved Plan");
-		forwardCheck(original.directoryAclSha256 === effectsBefore.directoryAclSha256,
-			"the current directory migration ACL differs from the original approved Plan");
-		forwardCheck(isDeepStrictEqual(original.migrationLedgerSha256s, effectsBefore.migrations),
-			"the current migration ledgers differ from the original approved Plan");
-		checkAppliedHooks(adoption, original.hookJobs, hookJobs);
-	}
-	const before = await readBatch(selectedRevision!, expected, expectedValues, adopted);
-	const targets = forwardTargets(candidateValues, targetItems, prepared, before);
-	const oldCodex = before.originals[1]!;
-	const pin = (states: import("./production-publication-forward.ts").ForwardState[]) => ({
-		bindingHashes: new Map(states.map(state => [state.publicationId, state.bindingSha256])),
-		authorityFileSha256: before.authorityFileSha256,
-	});
-	const readSigned = async (readback: typeof before) => {
-		const states = [...forwardSelectedStates(readback), readback.originals[1]!];
-		const old = originalItems.find(item => item.templateId === "codex")!;
-		const installed = requireInstalled(selectedRevision!, expected, expectedValues);
-		const signed = await signedRequest(cluster, installed, [
-			...targets, { ...old, validationRef: oldCodex.validationRef, expectedPreviousPublicationId: prepared.originals[1]!.catalogId },
-		], pin(states));
-		return requireForwardSignedReadback(signed.targets, states, signed.request);
-	};
-	const signedReadback = await readSigned(before);
-	const stage: ForwardReceipt = {
-		administrator, original: prepared.original, failedResume: prepared.failedResume, measurement: prepared.measurement, sdkDigest: declaration.sdkDigest,
-		capacityInputSha256: context.liveCapacityHash,
-		declarationSha256: forwardSha(raw), planSha256: "", baselineRevision: revision,
-		selectedBefore: baselineValues.automaticTemplatePublication.publicationIds,
-		selectedAfter: candidateValues.automaticTemplatePublication.publicationIds,
-		predecessors: Object.fromEntries(targets.map(target => [target.templateId, target.expectedPreviousPublicationId ?? null])),
-		before, writes: adopted ? [] : scope.writes, rollbackWrites: adopted ? [] : rollbackWrites,
-		hooks, hookJobs, migrationLedgerSha256s: effectsBefore.migrations, directoryAclSha256: effectsBefore.directoryAclSha256,
-		...(originalApproval && { adoptionPlan: originalApproval.artifact }),
-		hookEffects: adopted ? { writes: [], rollbackWrites: [], persistentEffects: [] } : hookEffects,
-		helmHistoryWrites: adopted ? { writes: [], rollbackWrites: [] } : helmHistoryWrites,
-		signedReadback, ownershipNoops: liveProof.reassertedOwnership, helmUpgrade: adopted ? "already-adopted" : "planned",
-		publications: [], revokePath, revocation: "not-ready", verify: "not-run",
-	};
-	stage.planSha256 = forwardSha(JSON.stringify({
-		stage, run: context.receipt.run, executor: context.env.GITHUB_SHA, environment: context.receipt.helmCommit,
-		identity, selectedRevision, targets, baseline: forwardSha(baseline), candidate: forwardSha(candidate),
-		effectsBefore, ownership: liveProof.resources,
-	}));
-	context.receipt.forwardPublication = stage;
-	const approved = context.env.APPROVAL_RESULT === "success";
-	context.receipt.approval = { required: true, reasons, ...(apply && { approved }) };
-	if (!apply) {
-		output(context, "helm_commit", context.receipt.helmCommit!);
-		output(context, "apply", "true");
-		output(context, "approval_required", "true");
-		output(context, "approval_reasons", reasons.join(","));
-		output(context, "publication_forward", stage.planSha256);
-		return;
-	}
-	const plannedReasons = (context.env.PLANNED_REASONS ?? "").split(",").filter(Boolean);
-	forwardCheck(approved && plannedReasons.includes(forwardApproval) &&
-		!admissionError({ command: "deploy", approved, plannedReasons, currentReasons: reasons }) &&
-		context.env.PLANNED_PUBLICATION_FORWARD === stage.planSha256, "approval or Plan integrity changed before Apply");
-	stage.planArtifact = readProtectedPublicationPlanArtifact(context, reader, stage.planSha256, "forwardPublication");
-	const adoptionDescription = forwardAdoptionDescription(originalApproval?.artifact ?? stage.planArtifact);
-	const beforeWrite = await readBatch(selectedRevision!, expected, expectedValues, adopted);
-	forwardCheck(isDeepStrictEqual(beforeWrite, before) && isDeepStrictEqual(await readSigned(beforeWrite), signedReadback),
-		"the complete publication batch or signed readback changed before the first write");
-	liveProof.confirm();
-	confirmDeploymentMain(context);
-	forwardCheck(!admissionError({ command: "deploy", approved, plannedReasons, currentReasons: readGate() }),
-		"the rollout gate or environment changed before the first write");
-	forwardCheck(isDeepStrictEqual(readHookJobs(), hookJobs), "the live Helm Hook Job inventory changed before the first write");
-	forwardCheck(isDeepStrictEqual(hookBaseline(), effectsBefore),
-		"the approved migration ledger, directory migration ACL or bucket versioning changed before the first write");
-	if (!adopted) {
-		stage.helmUpgrade = "unconfirmed";
-		try {
-			helm(["upgrade", "--install", lane.release, chart, "--reset-values", "--atomic", "--wait",
-				"--history-max", "0", "--timeout", "15m", "--description", adoptionDescription, "-f", "-"], JSON.stringify(candidateValues));
-		} catch (error) {
-			context.receipt.revisionAfter = readHistory(context, 1)?.at(-1)?.revision;
-			throw error;
-		}
-	}
-	context.receipt.revisionAfter = revision + 1;
-	const installed = requireInstalled(revision + 1, candidate, candidateValues);
-	if (!adopted) stage.helmUpgrade = "confirmed";
-	if (!adopted) requireInstalledAdministratorResources(candidate, readAdministratorInventory(candidate, (args, input) =>
-		capture(context, "kubectl", ["--request-timeout=2m", ...args], { input, secret: true })), liveProof.resources, scope.writes);
-	const previousHookJobs = originalApproval?.original.hookJobs ?? hookJobs;
-	const readAppliedHooks = () => {
-		const observed = status(revision + 1);
-		forwardCheck(observed.info?.description === adoptionDescription, "the adopted Helm revision changed its approved Plan pointer");
-		const jobs = readHookJobs();
-		checkAppliedHooks(observed, previousHookJobs, jobs);
-		return jobs;
-	};
-	stage.appliedHookJobs = readAppliedHooks();
-	stage.appliedHooks = hooks.map(hook => hook.name);
-	const confirmPersistentHookEffects = () => forwardCheck(isDeepStrictEqual(hookBaseline(), effectsBefore),
-		"a required hook changed the adopted migration history, directory migration ACL or bucket");
-	confirmPersistentHookEffects();
-	const confirmAdoption = () => {
-		forwardCheck(isDeepStrictEqual(readAppliedHooks(), stage.appliedHookJobs),
-			"the adopted Helm Hook Job inventory changed");
-		confirmPersistentHookEffects();
-	};
-	const { request, targets: signed } = await signedRequest(cluster, installed, targets, pin(forwardSelectedStates(before)));
-	let attemptedPublication: string | undefined;
-	let activationAttempted = false;
-	const readCurrent = async () => {
-		const revocationAllowed = stage.revocation !== "not-ready";
-		const batch = await readBatch(revision + 1, candidate, candidateValues, true, activationAttempted || revocationAllowed ? {
-			previous: stage.after ?? before,
-			activation: attemptedPublication,
-			revocationAllowed,
-			differences: fields => {
-				stage.readbackDifferences = [...new Set([...(stage.readbackDifferences ?? []), ...fields])].sort();
-			},
-		} : undefined);
-		forwardCheck(batch.authorityFileSha256 === before.authorityFileSha256 && isDeepStrictEqual(batch.references, before.references) &&
-			isDeepStrictEqual(batch.originals[0], before.originals[0]), "adopted authority, admission or completed Claude operation changed");
-		stage.after = batch;
-		return batch;
-	};
-	let failure: unknown;
-	try {
-		const deadline = Date.now() + 2 * 60_000;
-		for (;;) {
-			const batch = await readCurrent();
-			forwardCheck(forwardSelectedStates(batch).every(state => state.counts.unknown === 0),
-				"an original publication has unknown target outcomes");
-			if (forwardSelectedStates(batch).every(state => state.workerReady)) break;
-			forwardCheck(Date.now() < deadline, "the approved Worker binding did not become ready");
-			await delay(5000);
-		}
-		confirmDeploymentMain(context);
-		confirmAdoption();
-		await executeForwardBatch(signed, readCurrent, request, event => {
-			stage.publications.push(event);
-			if (event.action === "attempted") {
-				activationAttempted = true;
-				attemptedPublication = event.publicationId;
-			}
-			if (event.action === "confirmed") attemptedPublication = undefined;
-		});
-		const completeBy = Date.now() + 15 * 60_000;
-		for (;;) {
-			const batch = await readCurrent();
-			stage.completion = forwardCompletion(forwardSelectedStates(batch));
-			if (stage.completion === "complete") break;
-			forwardCheck(stage.completion === "pending" && Date.now() < completeBy,
-				"the original publications or their durable outbox operations are not confirmed complete");
-			await delay(10000);
-		}
-	} catch (error) {
-		failure = error;
-		stage.completion ??= "unconfirmed";
-	}
-	stage.verify = "failed";
-	try {
-		required(context, "verify", ["verify"]);
-		await readCurrent();
-		stage.verify = "passed";
-	} catch (error) {
-		failure ??= error;
-	}
-	if (failure) throw failure;
-	forwardCheck(stage.after?.originals[1]?.bindingSha256 === oldCodex.bindingSha256 &&
-		stage.after.candidate.catalogId === declaration.newCodexId && forwardCompletion(forwardSelectedStates(stage.after)) === "complete",
-		"the displaced Codex row cannot be revoked before the new catalog is confirmed");
-	if (stage.after.originals[1]?.status !== "revoked") {
-		confirmAdoption();
-		stage.revocation = "awaiting-administrator";
-		const message = "The new Codex catalog is verified. The original administrator may now revoke the displaced Codex ID through its retained Exact route.";
-		appendFileSync(context.log, `\n${message}\n`);
-		await storeLog(context, false);
-		console.log(message);
-		const deadline = Date.now() + 25 * 60_000;
-		for (;;) {
-			if ((await readCurrent()).originals[1]?.status === "revoked") break;
-			forwardCheck(Date.now() < deadline, "the retained administrator revocation has not been confirmed");
-			await delay(10000);
-		}
-	}
-	stage.revocation = "confirmed";
-	stage.verify = "failed";
-	required(context, "verify after administrator revocation", ["verify"]);
-	const final = await readCurrent();
-	stage.completion = forwardCompletion(forwardSelectedStates(final));
-	forwardCheck(final.originals[1]?.status === "revoked" && stage.completion === "complete",
-		"the final verify did not read back the completed operations and administrator revocation");
-	stage.verify = "passed";
-}
-
-/** Spec §10.3 「源码传输」: the dispatch commit only needs to be in protected main's history, not at its tip. */
-export function dispatchOnProtectedMain(reader: { json(path: string): any }, executorSha: string): boolean {
-	return ["ahead", "identical"].includes(reader.json(`compare/${executorSha}...main`)?.status);
-}
-
-async function reclaimAgentVolumes(context: Context) {
-	const { executorSha, run, repositoryId, ownerId } = requireAgentVolumeExecutor(context.env);
-	const reference = context.inputs.agentVolumePlan;
-	if (context.phase === "apply" && (!reference || context.inputs.command !== "agent-volume-apply"))
-		throw new Error("AGENT_VOLUME_PLAN_UNVERIFIED");
-	const kube = (args: string[]) => capture(context, "kubectl", ["--request-timeout=30s", ...args], { secret: true });
-	const reader = previewArtifactReader(context.env, context.env.GH_TOKEN, context.work);
-	const workflow = reader.json("actions/workflows/deploy-production.yml");
-	const helmCommit = context.receipt.helmCommit;
-	if (!helmCommit || !Number.isSafeInteger(workflow?.id) || workflow.path !== agentVolumeWorkflowPath)
-		throw new Error("AGENT_VOLUME_EXECUTOR_UNCONFIRMED");
-	const identity = context.env.AGENT_INFRA_PRODUCTION_IDENTITY;
-	const expectedActor = identity === "service-account"
-		? productionDeployServiceAccount
-		: `github:repo:AgoraIO-Extensions@${ownerId}/agent-infra@${repositoryId}:environment:production`;
-	const readVerifiedActor = () => {
-		const actor: unknown = JSON.parse(kube(["auth", "whoami", "-o", "json"])).status?.userInfo?.username;
-		if (actor !== expectedActor || !dispatchOnProtectedMain(reader, executorSha)) throw new Error("AGENT_VOLUME_EXECUTOR_UNCONFIRMED");
-		try {
-			confirmDeploymentMain(context);
-		} catch {
-			throw new Error("AGENT_VOLUME_EXECUTOR_UNCONFIRMED");
-		}
-		return actor;
-	};
-	const readMaterial = () => Buffer.from(kube(["-n", secretNamespace, "get", "secret", secretName, "-o",
-		`jsonpath={.data.${agentVolumeMaterialKey.replaceAll(".", "\\.")}}`,
-	]), "base64").toString("utf8");
-	const actor = readVerifiedActor();
-	const material = readAgentVolumeMaterial(readMaterial());
-	const { approvedSha256, policySha256 } = material;
-	const installed = readAgentVolumeInstallation(kube, material.namespaceUid);
-	const planSha256 = agentVolumeDigest(JSON.stringify([
-		executorSha, repositoryId, workflow.id, helmCommit, actor, agentVolumeCliSource, approvedSha256, policySha256, installed.binding,
-	]));
-	if (reference) {
-		if (reference.run === Number(run)) throw new Error("AGENT_VOLUME_PLAN_UNVERIFIED");
-		requireAgentVolumePlan(reference,
-			reader.json(`actions/runs/${reference.run}/attempts/${reference.attempt}`),
-			reader.readVerified(reference.run, `deploy-plan-receipt-${reference.attempt}`, "deploy-receipt.json"),
-			{ workflowId: workflow.id, repositoryId, executorSha, policySha256, planSha256 });
-	}
-
-	// Build the pinned Worker CLI in the existing runner with its frozen dependencies.
-	const buildEnv = { PATH: context.env.PATH, HOME: context.env.HOME, pnpm_config_registry: "https://registry.npmmirror.com" };
-	capture(context, process.execPath, [fileURLToPath(new URL("./source-checkout.ts", import.meta.url)), agentVolumeCliSource, context.source],
-		{ env: { ...buildEnv, GH_TOKEN: context.env.GH_TOKEN }, secret: true });
-	const executor = context.env.GITHUB_WORKSPACE!;
-	for (const [cwd, filter] of [
-		[context.source, "@agent-infra/platform-worker..."],
-		// The protected executor supplies the original store adapter with explicit transport and silent notices.
-		[executor, "@agent-infra/platform-store..."],
-	]) for (const args of [
-		["install", "--frozen-lockfile", "--ignore-scripts", "--filter", filter],
-		["--filter", filter, "build"],
-	]) capture(context, "pnpm", args, { cwd, env: buildEnv, secret: true, timeout: 10 * 60 * 1000 });
-	const app = join(context.source, "apps", "platform-worker");
-	const workerRequire = createRequire(join(app, "package.json"));
-	const { KubeConfig } = await import(pathToFileURL(workerRequire.resolve("@kubernetes/client-node")).href);
-	const { PostgresAgentVolumeReclamationStoreV1 } = await import(pathToFileURL(join(executor, "packages", "platform-store", "dist", "index.mjs")).href);
-	const { runAgentVolumeReclamationV1 } = await import(pathToFileURL(join(app, "dist", "agentVolumeReclamation.mjs")).href);
-	const config = new KubeConfig();
-	config.loadFromFile(context.env.KUBECONFIG!);
-	const { tunnel, port, closed } = openDatabasePortForward(
-		context.env.KUBECONFIG!, productionNamespace, installed.postgresPod,
-		{ PATH: context.env.PATH, HOME: context.env.HOME, ACTIONS_ID_TOKEN_REQUEST_TOKEN: context.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN,
-			ACTIONS_ID_TOKEN_REQUEST_URL: context.env.ACTIONS_ID_TOKEN_REQUEST_URL },
-		"AGENT_VOLUME_DATABASE_TUNNEL_UNAVAILABLE",
-	);
-	try {
-		const database = new URL(installed.databaseUrl);
-		database.hostname = "127.0.0.1";
-		database.port = String(await port);
-		database.search = "";
-		const store = new PostgresAgentVolumeReclamationStoreV1(database.href, material.policy.namespaceRef,
-			"production-agent-volume-reclamation", installed.ssl);
-		try {
-			const apply = context.phase === "apply";
-			const checkBeforeWrite = () => {
-				const currentActor = readVerifiedActor();
-				const currentMaterial = readAgentVolumeMaterial(readMaterial());
-				if (currentActor !== actor || currentMaterial.approvedSha256 !== approvedSha256 ||
-					currentMaterial.policySha256 !== policySha256 ||
-					!isDeepStrictEqual(readAgentVolumeInstallation(kube, currentMaterial.namespaceUid).binding, installed.binding))
-					throw new Error("AGENT_VOLUME_INSTALLATION_CHANGED");
-			};
-			const cli: AgentVolumeCli = (mode, input) => runAgentVolumeReclamationV1(mode, material.policy, input, config, store);
-			const counts = apply
-				? await applyApprovedAgentVolumes(material.targets, cli, checkBeforeWrite)
-				: await inspectApprovedAgentVolumes(material.targets, cli);
-			context.receipt.agentVolumeReclamation = { approvedSha256, policySha256, planSha256, counts };
-			requireAgentVolumeOutcome(context.inputs.command, context.phase, counts);
-		} finally {
-			await store.close();
-		}
-	} finally {
-		tunnel.kill();
-		await closed;
-	}
-	if (context.phase === "plan") {
-		output(context, "helm_commit", helmCommit);
-		output(context, "apply", String(context.inputs.command === "agent-volume-apply"));
-		output(context, "approval_required", "false");
-	}
-}
-
-async function legacyReceiverRetirement(context: Context) {
-	const { GITHUB_SHA: executorSha, GITHUB_REPOSITORY_ID, GITHUB_REPOSITORY_OWNER_ID, GITHUB_WORKFLOW_REF, GITHUB_EVENT_NAME,
-		AGENT_INFRA_PRODUCTION_IDENTITY, APPROVAL_RESULT } = context.env;
-	const workflowPath = ".github/workflows/deploy-production.yml";
-	const repositoryId = Number(GITHUB_REPOSITORY_ID);
-	const run = context.receipt.run;
-	const artifact = context.inputs.retirementPlan;
-	if (!executorSha || !sha40.test(executorSha) || !run || !/^[1-9]\d{0,14}$/u.test(run.id) ||
-		!Number.isSafeInteger(repositoryId) || repositoryId <= 0 || !/^[1-9]\d{0,19}$/u.test(GITHUB_REPOSITORY_OWNER_ID ?? "") || run.attempt !== "1" ||
-		GITHUB_WORKFLOW_REF !== `AgoraIO-Extensions/agent-infra/${workflowPath}@refs/heads/main` ||
-		GITHUB_EVENT_NAME !== "workflow_dispatch" || AGENT_INFRA_PRODUCTION_IDENTITY !== "direct-oidc")
-		throw new DeployError("RETIREMENT_EXECUTOR_UNCONFIRMED", "retirement requires a fresh protected production dispatch");
-	if (context.phase === "apply" && (!artifact || APPROVAL_RESULT !== "success"))
-		throw new DeployError("RETIREMENT_APPROVAL_REQUIRED", "the production-approval environment must approve this Apply dispatch");
-
-	const reader = previewArtifactReader(context.env, context.env.GH_TOKEN, context.work);
-	const workflow = reader.json("actions/workflows/deploy-production.yml");
-	if (!Number.isSafeInteger(workflow?.id) || workflow.path !== workflowPath)
-		throw new DeployError("RETIREMENT_EXECUTOR_UNCONFIRMED", "cannot read the production workflow");
-	const checkSource = () => {
-		if (!dispatchOnProtectedMain(reader, executorSha))
-			throw new DeployError("RETIREMENT_EXECUTOR_CHANGED", "the dispatch commit is not in protected main's history");
-		confirmDeploymentMain(context);
-	};
-	checkSource();
-	let target = context.inputs.retirementTarget;
-	let original: LegacyRetirementPlan | undefined;
-	if (artifact) {
-		const native = reader.json(`actions/runs/${artifact.run}/attempts/${artifact.attempt}`);
-		const stored = reader.readVerified(artifact.run, `deploy-plan-receipt-${artifact.attempt}`, "deploy-receipt.json");
-		if (artifact.run === Number(run.id) || artifact.attempt !== 1 ||
-			native?.id !== artifact.run || native.run_attempt !== artifact.attempt || native.status !== "completed" ||
-			native.conclusion !== "success" || native.head_sha !== executorSha || native.workflow_id !== workflow.id ||
-			native.head_branch !== "main" || native.event !== "workflow_dispatch" ||
-			stored?.id !== artifact.artifact || stored.digest !== artifact.digest || stored.run?.id !== artifact.run ||
-			stored.run.head_sha !== executorSha || stored.run.head_branch !== "main" ||
-			stored.run.repository_id !== repositoryId || stored.run.head_repository_id !== repositoryId)
-			throw new DeployError("RETIREMENT_PLAN_UNVERIFIED", "cannot verify the reviewed native Plan artifact");
-		const receipt = JSON.parse(stored.text) as Receipt;
-		if (receipt.schemaVersion !== 1 || receipt.kind !== "agent-infra-production-deploy" ||
-			receipt.phase !== "plan" || receipt.command !== "retirement-plan" || receipt.passed !== true ||
-			receipt.run?.id !== String(artifact.run) || receipt.run.attempt !== String(artifact.attempt) ||
-			!sha40.test(receipt.helmCommit ?? "") || !receipt.retirement?.plan || receipt.retirement.executorSha !== executorSha || receipt.retirement.originalPlan ||
-			receipt.retirement.outcomes)
-			throw new DeployError("RETIREMENT_PLAN_UNVERIFIED", "the reviewed Plan source or declaration differs");
-		// The private environment commit is the confirmed Plan's; main's later changes follow the production path rule.
-		if (receipt.helmCommit !== context.receipt.helmCommit) pinDeploymentCommit(context, receipt.helmCommit!);
-		target = receipt.retirement.target;
-		original = receipt.retirement.plan;
-	}
-	const helmCommit = context.receipt.helmCommit!;
-	const path = "agent-infra/environments/prod/legacy-preflight-retirement.json";
-	const installation = JSON.parse(capture(context, "git", ["--no-replace-objects", "-C", context.helm, "show", `${helmCommit}:${path}`], { secret: true }));
-	const kube = (args: string[], input?: string) =>
-		capture(context, "kubectl", ["--request-timeout=30s", ...args], { input, secret: true });
-	const store = createPreflightAttemptStore(baselineKubectl(context));
-	const expectedActor = `github:repo:AgoraIO-Extensions@${GITHUB_REPOSITORY_OWNER_ID}/agent-infra@${repositoryId}:environment:production`;
-	const current = () => readLegacyRetirementPlan({ installation, target, workflowId: workflow.id, repositoryId, expectedActor }, kube, reader, store);
-	const reasons = artifact ? [`legacy-preflight-receiver-retirement-${artifact.digest.slice(7)}`] : [];
-	context.receipt.approval = { required: !!artifact, reasons, ...(context.phase === "apply" && { approved: true }) };
-	if (context.phase === "plan") {
-		const plan = await current();
-		if (original && !isDeepStrictEqual(original, plan))
-			throw new DeployError("RETIREMENT_PLAN_CHANGED", "live targets, identity or evidence differ from the reviewed Plan");
-		context.receipt.retirement = { executorSha, plan, ...(target && { target }), ...(artifact && { originalPlan: artifact }) };
-		output(context, "helm_commit", helmCommit ?? "");
-		output(context, "apply", String(!!artifact));
-		output(context, "approval_required", String(!!artifact));
-		output(context, "approval_reasons", reasons.join(","));
-		return;
-	}
-	if (!original || !artifact) throw new DeployError("RETIREMENT_PLAN_UNVERIFIED", "Apply needs the reviewed Plan");
-	const outcomes: NonNullable<NonNullable<Receipt["retirement"]>["outcomes"]> = [];
-	context.receipt.retirement = { executorSha, plan: original, ...(target && { target }), originalPlan: artifact, outcomes };
-	await applyLegacyRetirement(original, current, kube, store, {
-		run: String(artifact.run), attempt: String(artifact.attempt), executorSha, id: String(artifact.artifact), digest: artifact.digest,
-	}, run.id, checkSource, outcomes);
-}
-
 async function plan(context: Context): Promise<void> {
 	const { command } = context.inputs;
 	context.receipt.revisionBefore = currentRevision(context);
-	if (context.inputs.publicationForward) {
-		await forwardProductionPublication(context);
-		return;
-	}
-	if (context.inputs.publicationPrepare) {
-		await preparePublicationAdministrator(context);
-		return;
-	}
 	let reasons: string[] = [];
 	if (context.inputs.resume) {
 		await recoverPublication(context);
@@ -3392,7 +2303,10 @@ async function plan(context: Context): Promise<void> {
 		context.receipt.history = history?.slice(-10);
 		readImageCaches(context);
 	}
-	if (command === "diff" || command === "deploy") prepareEvaluationInput(context);
+	if (command === "diff" || command === "deploy") {
+		prepareEvaluationInput(context);
+		prepareTemplatePublicationIds(context);
+	}
 	const preflight = ["deploy","diff","verify"].includes(command) ? preparation(context) : undefined;
 	if (command === "diff") {
 		offlineCheck(context, "preflight-results");
@@ -3463,16 +2377,6 @@ function retainedBaselineHashes(context: Context): Set<string> {
 async function apply(context: Context): Promise<void> {
 	const { command } = context.inputs;
 	if (!writes(command)) throw new DeployError("DEPLOY_INPUT_INVALID", `${command} has no apply phase`);
-	if (context.inputs.publicationForward) {
-		context.receipt.revisionBefore = currentRevision(context);
-		await forwardProductionPublication(context);
-		return;
-	}
-	if (context.inputs.publicationPrepare) {
-		context.receipt.revisionBefore = currentRevision(context);
-		await preparePublicationAdministrator(context);
-		return;
-	}
 	if (context.inputs.resume) {
 		await recoverPublication(context);
 		return;
@@ -3524,6 +2428,15 @@ async function apply(context: Context): Promise<void> {
 			context.env.AGENT_INFRA_DEPLOY_APPROVAL_FILE = approvalFile;
 			const verifiedPlan = readProductionMeasurementPlan(context, true);
 			prepareEvaluationInput(context, verifiedPlan);
+			prepareTemplatePublicationIds(context, verifiedPlan);
+			const announced = context.receipt.templatePublication;
+			if (announced?.changed.length) {
+				const ids = announced.changed.map(template => announced.publicationIds[template]!);
+				const notice = `Standard template publication ${ids.join(", ")}: after the Helm upgrade and smoke this Apply prepares ` +
+					"each ID with the deployment publication identity and activates it; no administrator step is needed.";
+				console.log(notice);
+				appendFileSync(context.log, `\n${notice}\n`);
+			}
 			const preflight = preparation(context);
 			const history = await historyReceiptVerifier(context, preflight.manifest);
 			sessionRecovery = await prepareDeploySessionRecovery(context, preflight.manifest);
@@ -3676,27 +2589,9 @@ async function storeLog(context: Context, prune = true): Promise<void> {
 	}
 }
 
-function agentVolumePublicReceipt(command: string, receipt: Receipt) {
-	const phase = receipt.phase === "apply" ? "apply" :
-		command === "agent-volume-status" ? "status" : command === "agent-volume-apply" ? "apply-preflight" : "plan";
-	const result = receipt.passed ? "completed" : receipt.agentVolumeReclamation ? "incomplete" : "refused";
-	return { stage: `${phase}-${result}`, ...receipt.agentVolumeReclamation };
-}
-
-function agentVolumeSummary(receipt: ReturnType<typeof agentVolumePublicReceipt>) {
-	const lines = [`## Agent volume reclamation: ${receipt.stage}`];
-	if (receipt.counts) lines.push("",
-		`- Approved list SHA-256: ${receipt.approvedSha256}`,
-		`- Retention policy SHA-256: ${receipt.policySha256}`,
-		`- Plan SHA-256: ${receipt.planSha256}`,
-		`- Counts: ${Object.entries(receipt.counts).map(([outcome, count]) => `${outcome}: ${count}`).join(", ")}`);
-	return lines.join("\n") + "\n";
-}
-
 export async function main(phase: string, env: NodeJS.ProcessEnv = process.env, artifactEnvironment?: NodeJS.ProcessEnv): Promise<number> {
 	const temp = env.RUNNER_TEMP ?? "";
 	const command = env.DEPLOY_COMMAND ?? "";
-	const volumeRun = agentVolumeCommand(command);
 	const receiverRun = command === receiverPermissionCommand;
 	if (phase !== "plan" && phase !== "apply") throw new Error("usage: production-deploy.ts <plan|apply>");
 	if (!temp.startsWith("/")) throw new Error("RUNNER_TEMP must be an absolute path");
@@ -3727,6 +2622,7 @@ export async function main(phase: string, env: NodeJS.ProcessEnv = process.env, 
 	delete context.env.KUBECONFIG;
 	delete context.env.AGENT_INFRA_KUBECONFIG;
 	delete context.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE;
+	delete context.env.AGENT_INFRA_PUBLICATION_DEPLOYMENT;
 	delete context.env.AGENT_INFRA_EVALUATION_RENDERER_MODULE;
 	delete context.env.AGENT_INFRA_ORDINARY_READBACK_ENTRY;
 	delete context.env.AGENT_INFRA_ORDINARY_READBACK_VERIFY_ENTRY;
@@ -3748,33 +2644,23 @@ export async function main(phase: string, env: NodeJS.ProcessEnv = process.env, 
 			if (error) throw new DeployError(error, "the fixed receiver permission check did not pass");
 		} else {
 			recordExecutor(context);
-			if (agentVolumeCommand(context.inputs.command)) requireAgentVolumeExecutor(context.env);
 			await connect(context);
 			bindPlannedExecutor(context);
-			if (agentVolumeCommand(context.inputs.command)) await reclaimAgentVolumes(context);
-			else if (retirementCommand(context.inputs.command)) await legacyReceiverRetirement(context);
-			else if (phase === "plan") await plan(context);
+			if (phase === "plan") await plan(context);
 			else await apply(context);
 		}
 		receipt.passed = true;
 	} catch (error) {
 		receipt.passed = false;
-		const safeRefusal = error instanceof Error && (error.message.startsWith("PRODUCTION_PUBLICATION_FORWARD_REFUSED: ") ||
-			(retirementCommand(context.inputs.command) && /^(RETIREMENT_|PREFLIGHT_)[A-Z_]+$/u.test(error.message)));
-		receipt.error = volumeRun
-			? (error instanceof Error && /^AGENT_VOLUME_[A-Z_]+$/u.test(error.message) ? error.message : "AGENT_VOLUME_OPERATION_FAILED")
-			: (error instanceof DeployError || safeRefusal ? error.message : (retirementCommand(context.inputs.command) ? "RETIREMENT_EVIDENCE_UNAVAILABLE: protected input or readback failed" : "DEPLOY_FAILED: unexpected error; see the command output Secret")).slice(0, 500);
+		receipt.error = (error instanceof DeployError ? error.message : "DEPLOY_FAILED: unexpected error; see the command output Secret").slice(0, 500);
 		if (receiverRun && !(error instanceof DeployError)) receipt.error = "DEPLOY_RECEIVER_PERMISSION_CHECK_FAILED";
-		if (!volumeRun && !receiverRun) appendFileSync(context.log, `\n${error instanceof Error ? (error.stack ?? error.message) : String(error)}\n`);
+		if (!receiverRun) appendFileSync(context.log, `\n${error instanceof Error ? (error.stack ?? error.message) : String(error)}\n`);
 		console.error(receipt.error);
 	} finally {
 		for (const file of Object.values(networkEvidenceFiles)) rmSync(join(work, file), { force: true });
-		if (!volumeRun && !receiverRun) await storeLog(context);
-		const publicReceipt = volumeRun ? agentVolumePublicReceipt(command, receipt) : receipt;
-		writeFileSync(join(temp, "deploy-receipt.json"), `${JSON.stringify(publicReceipt, null, 2)}\n`, { mode: 0o600 });
-		if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, volumeRun
-			? agentVolumeSummary(agentVolumePublicReceipt(command, receipt))
-			: summaryMarkdown(receipt));
+		if (!receiverRun) await storeLog(context);
+		writeFileSync(join(temp, "deploy-receipt.json"), `${JSON.stringify(receipt, null, 2)}\n`, { mode: 0o600 });
+		if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, summaryMarkdown(receipt));
 	}
 	return receipt.passed ? 0 : 1;
 }

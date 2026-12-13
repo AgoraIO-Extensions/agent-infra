@@ -43,7 +43,6 @@ import {
 	commands,
 	deploymentRepositoryLayout,
 	diffChanges,
-	dispatchOnProtectedMain,
 	failClosedReasons,
 	gateSummary,
 	historySummary,
@@ -154,6 +153,10 @@ test("log pruning eligibility follows the hosted production workflow queue", () 
 			"utf8",
 		),
 	)[0].toJSON();
+	// #5508 AC-1: the executor accepts exactly the commands the deploy workflow offers.
+	assert.deepEqual(workflow.on.workflow_dispatch.inputs.command.options, [
+		...commands,
+	]);
 	const group = workflow.concurrency.group;
 	assert.match(group, /github\.ref == 'refs\/heads\/main'/u);
 	const exclusive = [...group.matchAll(/inputs\.command == '([^']+)'/gu)]
@@ -193,8 +196,25 @@ test("inputs accept only known commands, a full main commit and a rollback revis
 		parseInputs({ DEPLOY_COMMAND: "verify", DEPLOY_VERSION: "v1.2.3" }),
 		{ command: "verify", version: "v1.2.3" },
 	);
+	// #5509: the two publication purposes are gone; the workflow no longer passes them.
+	assert.deepEqual(
+		parseInputs({
+			DEPLOY_COMMAND: "deploy",
+			DEPLOY_PUBLICATION_PREPARE: "true",
+			DEPLOY_PUBLICATION_FORWARD: "true",
+		}),
+		{ command: "deploy" },
+	);
 	for (const env of [
 		{ DEPLOY_COMMAND: "cutover" },
+		// #5508: retirement is gone and Agent volumes have their own maintenance workflow.
+		...[
+			"retirement-plan",
+			"retirement-apply",
+			"agent-volume-plan",
+			"agent-volume-apply",
+			"agent-volume-status",
+		].map((command) => ({ DEPLOY_COMMAND: command })),
 		...["status", "accept"].map((command) => ({
 			DEPLOY_COMMAND: command,
 			DEPLOY_VERSION: "v1.2.3",
@@ -245,60 +265,6 @@ test("a deployment recovery selects only the original native run and attempt", (
 		},
 	])
 		assert.throws(() => parseInputs(env), /DEPLOY_INPUT_INVALID/u);
-});
-
-test("administrator preparation is a fixed deploy purpose without target overrides", () => {
-	assert.deepEqual(
-		parseInputs({
-			DEPLOY_COMMAND: "deploy",
-			DEPLOY_PUBLICATION_PREPARE: "true",
-		}),
-		{ command: "deploy", publicationPrepare: true },
-	);
-	for (const env of [
-		{ DEPLOY_COMMAND: "deploy", DEPLOY_PUBLICATION_PREPARE: "--no-hooks" },
-		{ DEPLOY_COMMAND: "verify", DEPLOY_PUBLICATION_PREPARE: "true" },
-		{
-			DEPLOY_COMMAND: "deploy",
-			DEPLOY_PUBLICATION_PREPARE: "true",
-			DEPLOY_RESUME: "47475325383/1",
-		},
-		{
-			DEPLOY_COMMAND: "deploy",
-			DEPLOY_PUBLICATION_PREPARE: "true",
-			DEPLOY_VERSION: "v0.1.22",
-		},
-		{
-			DEPLOY_COMMAND: "deploy",
-			DEPLOY_PUBLICATION_PREPARE: "true",
-			DEPLOY_HELM_COMMIT: helmSha,
-		},
-	])
-		assert.throws(() => parseInputs(env), /DEPLOY_INPUT_INVALID/u);
-});
-
-test("forward publication is a fixed deploy purpose mutually exclusive with all other inputs", () => {
-	const forward = {
-		DEPLOY_COMMAND: "deploy",
-		DEPLOY_PUBLICATION_FORWARD: "true",
-	};
-	assert.deepEqual(parseInputs(forward), {
-		command: "deploy",
-		publicationForward: true,
-	});
-	for (const overrides of [
-		{ DEPLOY_COMMAND: "verify" },
-		{ DEPLOY_PUBLICATION_FORWARD: "--no-hooks" },
-		{ DEPLOY_PUBLICATION_PREPARE: "true" },
-		{ DEPLOY_RESUME: "47475325383/1" },
-		{ DEPLOY_VERSION: "v0.1.22" },
-		{ DEPLOY_HELM_COMMIT: helmSha },
-		{ DEPLOY_REVISION: "166" },
-	])
-		assert.throws(
-			() => parseInputs({ ...forward, ...overrides }),
-			/DEPLOY_INPUT_INVALID/u,
-		);
 });
 
 test("source checkout and build cover the cache evaluator in plan and apply", () => {
@@ -627,7 +593,7 @@ function harness({
 	acceptRevision = 112,
 	postAcceptRevision,
 	standardTemplateRegistry = false,
-	forwardCodexDigest,
+	liveCodexDigest,
 	networkEvidence,
 	rollbackEvidence,
 	rollbackHistory,
@@ -654,12 +620,8 @@ function harness({
 	formalHelm,
 	outsideLayout = [],
 	publicationRecovery = false,
-	publicationAdministrator = false,
-	publicationForward = false,
+	templatePublication = false,
 	evaluationStaged = false,
-	retirementSource = executorSha,
-	executorAncestry = "ahead",
-	retirementFixture,
 	imageBindings = true,
 	omitPublishedImage,
 	appSource = {},
@@ -783,6 +745,27 @@ function harness({
 	const lane = join(fixture, "agent-infra");
 	for (const file of ["values-prod.yaml", "values-generic-chart-prod.yaml"])
 		writeFileSync(join(lane, file), "{}\n");
+	// #5509: hand-written IDs the executor must ignore; JSON is YAML.
+	if (templatePublication)
+		writeFileSync(
+			join(lane, "values-prod.yaml"),
+			JSON.stringify({
+				automaticTemplatePublication: {
+					enabled: true,
+					origin: "https://publication.test",
+					publicationIds: Object.fromEntries(
+						["claude", "codex", "opencode", "pi"].map((id) => [
+							id,
+							`old-${id}`,
+						]),
+					),
+				},
+				publicationAdminIngress: {
+					publicationIds: ["old-codex"],
+					sourceNetwork: { address: "127.0.0.1", prefixLength: 32 },
+				},
+			}),
+		);
 	const files = {
 		"worker/execution-capacity-profiles.json":
 			"config/worker/execution-capacity-profiles.json",
@@ -932,8 +915,6 @@ console.log(JSON.stringify(status));
 		),
 	};
 	const manifests = releaseManifests();
-	if (forwardCodexDigest)
-		manifests["templates-amd64"].images.codex.digest = forwardCodexDigest;
 	const current = {
 		source: {
 			sha: sourceSha,
@@ -944,19 +925,17 @@ console.log(JSON.stringify(status));
 		manifests,
 		...(liveVersion ? { version: liveVersion } : {}),
 	};
-	const recovery =
-		publicationRecovery || publicationAdministrator || publicationForward
-			? createRecoveryFixture({
-					root,
-					baseline,
-					current,
-					liveConfiguration,
-					clusterBaseline,
-					helmCommit: remoteMain,
-					executor: executorSha,
-					administrator: publicationAdministrator || publicationForward,
-				})
-			: undefined;
+	const recovery = publicationRecovery
+		? createRecoveryFixture({
+				root,
+				baseline,
+				current,
+				liveConfiguration,
+				clusterBaseline,
+				helmCommit: remoteMain,
+				executor: executorSha,
+			})
+		: undefined;
 	mkdirSync(join(fixture, "agent-infra", "releases"), { recursive: true });
 	for (const [name, manifest] of Object.entries(manifests))
 		writeFileSync(
@@ -1231,7 +1210,7 @@ if [[ "$2" == gate || "$2" == rollback || "$2" == deploy ]]; then
     const receipt=p=>p && {bytes:fs.readFileSync(p,"utf8"),mode:fs.statSync(p).mode & 0o777,path:p};
     fs.appendFileSync(process.argv[1], JSON.stringify({command:process.argv[2],tree:e.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE,
       chartDir:e.AGENT_INFRA_CHART_DIR,releaseFile:e.AGENT_INFRA_RELEASE_FILE,
-      publicationWorkerValues:receipt(e.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE),
+      publicationWorkerValues:receipt(e.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE),publicationDeployment:e.AGENT_INFRA_PUBLICATION_DEPLOYMENT,
       workspace:e.GITHUB_WORKSPACE,revisions:receipt(e.AGENT_INFRA_NETWORKPOLICY_RELEASE_REVISIONS),evidence:receipt(e.AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE),
       rollbackEvidence:receipt(e.AGENT_INFRA_NETWORKPOLICY_ROLLBACK_EVIDENCE_FILE),enforcerConfig:receipt(e.AGENT_INFRA_NETWORKPOLICY_ENFORCER_CONFIG_FILE)})+"\\n");' ${JSON.stringify(join(root, "network-inputs"))} "$2"
 fi
@@ -1248,8 +1227,8 @@ if [[ "$2" == rollback && "$4" != --check && "${Boolean(rollbackReadback)}" == t
 fi
 if [[ "$2" == gate ]]; then
   if [[ -n "\${GATE_FAILURE_OUTPUT:-}" ]]; then printf '%s\n' "$GATE_FAILURE_OUTPUT" >&2; exit 1; fi
-  if [[ "$3" != --preflight-pending && "\${TEMPLATE_PUBLICATION_UNPREPARED:-}" == 1 ]]; then
-    echo 'template publication must be prepared before the catalog switch'; exit 1
+  if [[ "$3" != --preflight-pending && "\${FULL_GATE_FAILURE:-}" == 1 ]]; then
+    echo 'PRODUCTION_PUBLICATION_AUTHORITY_UNAVAILABLE' >&2; exit 1
   fi
   printf '%s' '${JSON.stringify({ kind: "agent-infra-deploy-gate", currentRevision: installed ? 112 : null, approvalReasons: gateReasons, rolls: ["api"], activeExecutions: 0, migrations: { platform: { pending: 0, databaseAhead: false }, directory: { pending: 0, databaseAhead: false } } })}' > "\${@: -1}"
   if [[ "\${MOVE_AFTER_GATE_HISTORY:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "revision-moved"))}; fi
@@ -1434,19 +1413,10 @@ process.stdout.write(fields.map(field => {
 	writeFileSync(logCalls, "");
 	const kubeCalls = join(root, "kube-calls");
 	writeFileSync(kubeCalls, "");
-	const forwardSupport = new URL(
-		"./support/production-publication-forward-fixture.mjs",
-		import.meta.url,
-	).pathname;
-	const forwardFixture = join(root, "forward-fixture.json");
 	const stub = (name, body) => {
-		const forwardCommand =
-			publicationForward && ["git", "helm", "kubectl", "gh"].includes(name)
-				? `node ${JSON.stringify(forwardSupport)} ${JSON.stringify(forwardFixture)} ${name} "$@"\nrc=$?\n[[ "$rc" == 88 ]] || exit "$rc"\n`
-				: "";
 		writeFileSync(
 			join(bin, name),
-			`#!/usr/bin/env bash\n${forwardCommand}${recovery?.wrap(name, body) ?? body}\n`,
+			`#!/usr/bin/env bash\n${recovery?.wrap(name, body) ?? body}\n`,
 		);
 		chmodSync(join(bin, name), 0o755);
 	};
@@ -1462,15 +1432,6 @@ if [[ -f ${JSON.stringify(restored)} && "$1 $2 $3 $4" == "--request-timeout=30s 
   if [[ -f "$object" ]]; then cat "$object"; exit 0; fi
 fi
 case "$*" in
-  ${
-		retirementFixture
-			? `
-  *"get namespace kube-system -o json") printf '%s' '${JSON.stringify(retirementFixture.system)}' ;;
-  *"get namespace agent-infra -o json") printf '%s' '${JSON.stringify(retirementFixture.namespace)}' ;;
-  *"auth whoami -o json"*) printf '%s' '{"status":{"userInfo":{"username":"github:repo:AgoraIO-Extensions@99/agent-infra@1000:environment:production"}}}' ;;
-  *"get pod ack-preflight-opencode-cb3df379 -o json") printf '%s' '${JSON.stringify(retirementFixture.pod)}' ;;`
-			: ""
-	}
   *"get namespace kube-system"*) printf '%s' test-cluster ;;
   *"get namespace agent-infra -o json") printf '%s' '{"metadata":{"uid":"11111111-1111-4111-8111-111111111111","labels":{"agent-infra.agora.io/environment":"prod","agent-infra.agora.io/bootstrap-id":"fixture"}}}' ;;
   *"version -o json"*) printf '%s' '{"serverVersion":{"gitVersion":"v1.36.0"}}' ;;
@@ -1619,7 +1580,43 @@ esac`,
 	writeFileSync(
 		join(root, "initial-values.json"),
 		JSON.stringify({
-			...(legacy ? {} : { deploymentRelease: adopting(current) }),
+			// #5509: liveCodexDigest makes the deployed Codex image differ from the release's.
+			...(legacy
+				? {}
+				: {
+						deploymentRelease: adopting(
+							liveCodexDigest
+								? {
+										...current,
+										manifests: {
+											...current.manifests,
+											"templates-amd64": {
+												...current.manifests["templates-amd64"],
+												images: {
+													...current.manifests["templates-amd64"].images,
+													codex: {
+														...current.manifests["templates-amd64"].images
+															.codex,
+														digest: liveCodexDigest,
+													},
+												},
+											},
+										},
+									}
+								: current,
+						),
+					}),
+			...(templatePublication && {
+				automaticTemplatePublication: {
+					enabled: true,
+					publicationIds: Object.fromEntries(
+						["claude", "codex", "opencode", "pi"].map((id) => [
+							id,
+							`v1-2-2-${id}`,
+						]),
+					),
+				},
+			}),
 			...(ordinaryReadback && {
 				ordinaryProductionReadback: { enabled: true },
 			}),
@@ -1799,7 +1796,7 @@ fi
   node -e 'process.stdout.write(JSON.stringify({artifacts:[require(process.argv[1])]}))' ${JSON.stringify(root)}/plan-artifact-"$run".json ;;
 *"actions/artifacts/"*"/zip") path="\${@: -1}"; id="\${path#*actions/artifacts/}"; cat ${JSON.stringify(root)}/"\${id%%/*}".zip ;;
 *"run download"*) dest="\${@: -1}"; if [[ "\${EXECUTION_DURING_DOWNLOAD:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "new-execution"))}; fi; while [[ "$1" != --name ]]; do shift; done; stem="\${2%-${sourceSha}-1}"; mkdir -p "$dest"; test ! -e "$dest/$stem.jsonl" || exit 1; cp ${JSON.stringify(fixture)}/"$stem.jsonl" "$dest/" ;;
-*"git/ref/heads/main") printf '%s' '{"object":{"type":"commit","sha":"${retirementSource}"}}' ;;
+*"git/ref/heads/main") printf '%s' '{"object":{"type":"commit","sha":"${executorSha}"}}' ;;
 *"actions/workflows/deploy-production.yml") printf '%s' '{"id":2,"path":".github/workflows/deploy-production.yml"}' ;;
 *"actions/runs/124/attempts/1") printf '%s' '${JSON.stringify({ ...publicationRun(), id: 124, created_at: "2025-12-01T00:00:00Z" })}' ;;
 *"actions/runs/41/attempts/1") printf '%s' '{"id":41,"run_attempt":1,"workflow_id":2,"head_sha":"${executorSha}","head_branch":"main","event":"workflow_dispatch","status":"completed","conclusion":"success"}' ;;
@@ -1811,7 +1808,7 @@ fi
 *"git/commits/${executorSha}") printf '%s' '{"sha":"${executorSha}","tree":{"sha":"${executorTree}"},"verification":{"verified":false}}' ;;
 *"git/commits/${sourceSha}") printf '%s' '{"sha":"${sourceSha}","tree":{"sha":"${sourceSha}"},"verification":{"verified":false}}' ;;
 *"git/ref/tags/"*) printf '%s' '{"object":{"type":"commit","sha":"${sourceSha}"}}' ;;
-*"compare/${executorSha}...main") printf '%s' '{"status":"${executorAncestry}"}' ;;
+*"compare/${executorSha}...main") printf '%s' '{"status":"ahead"}' ;;
 *"compare/${sourceSha}...main") printf '%s' '{"status":"${sourceAncestry}"}' ;;
 *"compare/"*) printf '%s' '{"status":"ahead"}' ;;
 *"workflows/publish-images.yml/runs"*) printf '%s' '${JSON.stringify([{ workflow_runs: publication ? [publicationRun()] : [] }])}' ;;
@@ -1838,15 +1835,9 @@ case "$1" in
         rev-parse) echo ${executorTree} ;;
         cat-file) [[ "\${LEGACY_PREFLIGHT_APP:-}" != 1 ]] ;;
         ls-tree) if [[ "\${TEST_APP_COMPANION_MISSING:-}" != 1 ]]; then echo tracked; fi ;;
-        show) ${
-					retirementFixture
-						? `if [[ "$5" == *":agent-infra/environments/prod/legacy-preflight-retirement.json" ]]; then
-                printf '%s' '${JSON.stringify(retirementFixture.installation)}'; exit 0; fi`
-						: ""
-				}
-              [[ "$5" == "${sourceSha}:deploy/ack/chart/files/template-publication.mjs" ]] || exit 5
+        show) [[ "$5" == "${sourceSha}:deploy/ack/chart/files/template-publication.mjs" ]] || exit 5
               if [[ "\${TEST_APP_COMPANION_EMPTY:-}" == 1 ]]; then exit 0; fi
-              printf 'export const appPublication = true;\\n' ;;
+              printf '${templatePublication === true ? "export const appPublication = true;\\nexport const deploymentDerivedBindings = true;\\n" : "export const appPublication = true;\\n"}' ;;
         *) exit 5 ;;
       esac ;;
   -C) if [[ "$2" == *"/helm-history-"* ]]; then
@@ -1889,10 +1880,6 @@ esac`,
 			.update(JSON.stringify({ revision: 112, release: current }))
 			.digest("hex"),
 		...recovery?.env,
-		...(publicationForward && {
-			FORWARD_FIXTURE: forwardFixture,
-			NODE_OPTIONS: `--import=${forwardSupport}`,
-		}),
 		...extra,
 	});
 	let stdout;
@@ -1990,38 +1977,19 @@ esac`,
 				force: true,
 				recursive: true,
 			});
-			if (publicationAdministrator || publicationForward) {
-				rmSync(join(temp, "deploy-executor", "forward-candidate.yaml"), {
-					force: true,
-				});
-			}
 			const nativePlan =
 				phase === "apply" &&
 				extra?.DEPLOY_COMMAND === "deploy" &&
 				!extra.DEPLOY_RESUME &&
-				!extra.DEPLOY_PUBLICATION_PREPARE &&
-				!extra.DEPLOY_PUBLICATION_FORWARD &&
 				!extra.PLANNED_ARTIFACT_ID
 					? preflightPlan(extra)
 					: {};
 			const result = spawnSync(process.execPath, [executable, phase], {
 				env: env({ ...nativePlan, ...extra }),
 				encoding: "utf8",
-				...(publicationForward && {
-					timeout: forwardCodexDigest ? 150_000 : 90_000,
-				}),
 			});
 			stdout = result.stdout;
 			stderr = result.stderr;
-			if (publicationForward && result.error)
-				throw new Error(
-					`Forward CLI ${phase} could not complete: ${result.error.message}\n${stderr}\n${stdout}`,
-					{
-						cause: result.error,
-					},
-				);
-			if (publicationForward && result.signal)
-				throw new Error(`Forward CLI ${phase} terminated by ${result.signal}`);
 			return result.status;
 		},
 		stdout: () => stdout,
@@ -2056,10 +2024,6 @@ esac`,
 					return { command, sha, workspace, chart };
 				}),
 		kubeCalls: () => readFileSync(kubeCalls, "utf8"),
-		adminCalls: () =>
-			existsSync(join(root, "admin-calls"))
-				? readFileSync(join(root, "admin-calls"), "utf8").trim().split("\n")
-				: [],
 		resultSecret: () =>
 			JSON.parse(readFileSync(join(root, "cache.json"), "utf8")),
 		toolCalls: () => readFileSync(toolCalls, "utf8"),
@@ -2090,223 +2054,6 @@ const deployApply = {
 	APPROVAL_RESULT: "skipped",
 };
 
-test("the production CLI refuses retirement before mutation when approval or executor source is missing", (t) => {
-	const h = harness({
-		logStorage: true,
-		retirementSource: otherSha,
-		executorAncestry: "diverged",
-	});
-	t.after(h.cleanup);
-	const env = {
-		...deployApply,
-		DEPLOY_COMMAND: "retirement-apply",
-		DEPLOY_RETIREMENT_PLAN: `41/1/141/${"b".repeat(64)}`,
-		GITHUB_REPOSITORY_ID: "1000",
-		GITHUB_REPOSITORY_OWNER_ID: "99",
-		GITHUB_EVENT_NAME: "workflow_dispatch",
-		GITHUB_WORKFLOW_REF:
-			"AgoraIO-Extensions/agent-infra/.github/workflows/deploy-production.yml@refs/heads/main",
-	};
-	assert.equal(h.run("apply", env), 1);
-	assert.match(h.receipt().error, /RETIREMENT_APPROVAL_REQUIRED/u);
-	assert.equal(h.run("plan", env), 1);
-	assert.match(h.receipt().error, /RETIREMENT_EXECUTOR_CHANGED/u);
-	assert.deepEqual(h.calls(), []);
-	assert.equal(h.toolCalls(), "");
-	assert.doesNotMatch(h.kubeCalls(), / (?:apply|patch|delete|exec) /u);
-	assert.equal(h.logCalls(), "");
-});
-
-function retirementImageHarness(options = {}) {
-	const installation = {
-		clusterUid: "11111111-1111-4111-8111-111111111111",
-		namespaceUid: "22222222-2222-4222-8222-222222222222",
-		installationId: "33333333-3333-4333-8333-333333333333",
-	};
-	const namespace = (name, uid) => ({
-		kind: "Namespace",
-		metadata: {
-			name,
-			uid,
-			resourceVersion: "1",
-			labels: {
-				"agent-infra.agora.io/bootstrap-id": installation.installationId,
-			},
-		},
-	});
-	return harness({
-		...options,
-		retirementFixture: {
-			installation,
-			system: namespace("kube-system", installation.clusterUid),
-			namespace: namespace("agent-infra", installation.namespaceUid),
-			pod: {
-				kind: "Pod",
-				metadata: {
-					name: "ack-preflight-opencode-cb3df379",
-					namespace: "agent-infra",
-					uid: "47d9b405-5897-4340-9419-c7e81b54108c",
-					resourceVersion: "1",
-					labels: {
-						"agent-infra.validation-owner":
-							"cb3df379-df23-4797-9c95-bd07990116bd",
-						"agent-infra.validation-source":
-							"c6620f15744df7c2be01cdb2d0b142521b6df0f7",
-						"agent-infra.validation-scope": "isolated-template-real-model",
-					},
-				},
-				spec: {
-					containers: [
-						{
-							name: "runtime",
-							image:
-								"example.invalid/runtime@sha256:b2a2d645952e48f91622ed3f0db256dcbba2a8d88e2e3f2ded0d2d8131cc164c",
-						},
-					],
-				},
-				status: {
-					containerStatuses: [
-						{
-							name: "runtime",
-							ready: true,
-							state: { running: {} },
-							imageID: `example.invalid/runtime@sha256:${"f".repeat(64)}`,
-						},
-					],
-				},
-			},
-		},
-	});
-}
-
-const retirementDispatch = {
-	GITHUB_REPOSITORY_ID: "1000",
-	GITHUB_REPOSITORY_OWNER_ID: "99",
-	GITHUB_EVENT_NAME: "workflow_dispatch",
-	GITHUB_WORKFLOW_REF:
-		"AgoraIO-Extensions/agent-infra/.github/workflows/deploy-production.yml@refs/heads/main",
-};
-const retirementPlan = {
-	...retirementDispatch,
-	DEPLOY_COMMAND: "retirement-plan",
-	DEPLOY_RETIREMENT_TARGET: "opencode",
-};
-
-test("the production Plan CLI rejects a different running image with the approved image in Pod spec", (t) => {
-	const h = retirementImageHarness();
-	t.after(h.cleanup);
-	assert.equal(h.run("plan", retirementPlan), 1);
-	assert.match(h.receipt().error, /RETIREMENT_IMAGE_UNCONFIRMED/u);
-	assert.doesNotMatch(h.kubeCalls(), / (?:apply|patch|delete|exec) /u);
-	assert.deepEqual(h.calls(), []);
-});
-
-test("retirement Plan continues after public main advanced past a dispatch commit still on main", (t) => {
-	const h = retirementImageHarness({ retirementSource: otherSha });
-	t.after(h.cleanup);
-	assert.equal(h.run("plan", retirementPlan), 1);
-	assert.match(h.receipt().error, /RETIREMENT_IMAGE_UNCONFIRMED/u);
-	// #5442: retirement keeps the dispatch executor.
-	assert.deepEqual(h.receipt().executor, {
-		dispatchSha: executorSha,
-		sha: executorSha,
-		relation: "dispatch",
-	});
-});
-
-test("retirement refuses a dispatch commit outside protected main's history or from another ref", (t) => {
-	const h = retirementImageHarness({ executorAncestry: "diverged" });
-	t.after(h.cleanup);
-	assert.equal(h.run("plan", retirementPlan), 1);
-	assert.match(h.receipt().error, /RETIREMENT_EXECUTOR_CHANGED/u);
-	assert.equal(
-		h.run("plan", {
-			...retirementPlan,
-			GITHUB_WORKFLOW_REF:
-				"AgoraIO-Extensions/agent-infra/.github/workflows/deploy-production.yml@refs/heads/feature",
-		}),
-		1,
-	);
-	assert.match(h.receipt().error, /RETIREMENT_EXECUTOR_UNCONFIRMED/u);
-	assert.deepEqual(h.calls(), []);
-	assert.doesNotMatch(h.kubeCalls(), / (?:apply|patch|delete|exec) /u);
-});
-
-test("retirement Apply uses the confirmed Plan's deployment commit after main moved outside production paths", (t) => {
-	const h = retirementImageHarness();
-	t.after(h.cleanup);
-	const directory = join(h.env().RUNNER_TEMP, "confirmed-retirement-plan");
-	mkdirSync(directory, { recursive: true });
-	const confirmed = join(directory, "deploy-receipt.json");
-	writeFileSync(
-		confirmed,
-		JSON.stringify({
-			schemaVersion: 1,
-			kind: "agent-infra-production-deploy",
-			phase: "plan",
-			command: "retirement-plan",
-			passed: true,
-			run: { id: "41", attempt: "1" },
-			helmCommit: helmSha,
-			retirement: {
-				executorSha,
-				target: "opencode",
-				plan: { fixture: "confirmed" },
-			},
-		}),
-	);
-	const { PLANNED_ARTIFACT_DIGEST } = h.uploadAdministratorPlan(41, confirmed);
-	const env = {
-		...retirementDispatch,
-		DEPLOY_COMMAND: "retirement-apply",
-		DEPLOY_RETIREMENT_PLAN: `41/1/141/${PLANNED_ARTIFACT_DIGEST}`,
-		LATEST_ENV_SHA: otherSha,
-		HELM_CHANGED_PATHS: "agent-infra/values-p2.yaml agent-infra/runners/x.yaml",
-	};
-	assert.equal(h.run("plan", env), 1);
-	assert.match(h.receipt().error, /RETIREMENT_IMAGE_UNCONFIRMED/u);
-	assert.equal(h.receipt().helmCommit, helmSha);
-	assert.equal(
-		h.run("apply", {
-			...env,
-			PLANNED_HELM_COMMIT: helmSha,
-			APPROVAL_RESULT: "success",
-		}),
-		1,
-	);
-	assert.match(h.receipt().error, /RETIREMENT_IMAGE_UNCONFIRMED/u);
-	assert.equal(h.receipt().helmCommit, helmSha);
-	const { HELM_CHANGED_PATHS: _, ...production } = env;
-	assert.equal(h.run("plan", production), 1);
-	assert.match(
-		h.receipt().error,
-		/DEPLOY_HELM_MAIN_MOVED: main changed 1 production path/u,
-	);
-	assert.doesNotMatch(h.kubeCalls(), / (?:apply|patch|delete|exec) /u);
-	assert.deepEqual(h.calls(), []);
-});
-
-test("a dispatch commit is accepted while protected main contains it", () => {
-	const reader = (status) => ({
-		json: (path) => {
-			assert.equal(path, `compare/${executorSha}...main`);
-			return status === undefined ? {} : { status };
-		},
-	});
-	for (const [status, accepted] of [
-		["ahead", true],
-		["identical", true],
-		["behind", false],
-		["diverged", false],
-		[undefined, false],
-	])
-		assert.equal(
-			dispatchOnProtectedMain(reader(status), executorSha),
-			accepted,
-			status,
-		);
-});
-
 test("the real deploy CLI refuses recovery with missing original evidence before any deployment steps", (t) => {
 	const h = harness({ acceptance: true, liveVersion: "v1.2.3" });
 	t.after(h.cleanup);
@@ -2320,618 +2067,6 @@ test("the real deploy CLI refuses recovery with missing original evidence before
 		);
 		assert.doesNotMatch(h.output(), /^apply=true$/mu);
 	}
-});
-
-for (const scenario of [
-	"through signed API and real Store",
-	"with an unconfirmed original outbox",
-	"with divergent post-write readbacks",
-	"with a processing original target",
-])
-	test(`the protected forward CLI runs the approved synthetic stage ${scenario}`, {
-		timeout:
-			scenario === "through signed API and real Store" ? 660_000 : 480_000,
-	}, async (t) => {
-		const lostWorkerResponse =
-			scenario === "with an unconfirmed original outbox";
-		const divergentReadbacks =
-			scenario === "with divergent post-write readbacks";
-		const processingTarget = scenario === "with a processing original target";
-		if (process.env.FORWARD_INTEGRATION !== "1")
-			return t.skip("enable isolated PostgreSQL forward CLI regression");
-		const { createForwardFixture, forwardWorkerImageDigest } = await import(
-			"./support/production-publication-forward-fixture.mjs"
-		);
-		const { startPostgresTestDatabase, openPostgresTestClient } = await import(
-			"../packages/platform-store/src/postgres-test.ts"
-		);
-		const db = await startPostgresTestDatabase("forward-publication-cli");
-		t.after(db.stop);
-		const h = harness({
-			liveVersion: "v1.2.3",
-			publicationForward: true,
-			forwardCodexDigest: processingTarget
-				? forwardWorkerImageDigest
-				: undefined,
-		});
-		t.after(h.cleanup);
-		const fixture = await createForwardFixture(h.root, db, processingTarget);
-		const input = {
-			DEPLOY_COMMAND: "deploy",
-			DEPLOY_PUBLICATION_FORWARD: "true",
-		};
-		const eventsFile = join(h.root, "forward-events");
-		const events = () =>
-			existsSync(eventsFile)
-				? readFileSync(eventsFile, "utf8").trim().split("\n")
-				: [];
-		const nativePlan = (runId = 42) => {
-			const runInput = { ...input, GITHUB_RUN_ID: String(runId) };
-			assert.equal(
-				h.run("plan", runInput),
-				0,
-				`${h.stderr()}\n${readFileSync(join(h.root, "temp", "deploy-executor", "output.log"), "utf8").slice(-4000)}`,
-			);
-			const output = Object.fromEntries(
-				h
-					.output()
-					.trim()
-					.split("\n")
-					.map((line) => line.split("=")),
-			);
-			return {
-				...runInput,
-				...h.uploadAdministratorPlan(runId),
-				PLANNED_HELM_COMMIT: output.helm_commit,
-				PLANNED_RELEASE: output.release_identity,
-				PLANNED_REASONS: output.approval_reasons,
-				PLANNED_PUBLICATION_FORWARD: output.publication_forward,
-				APPROVAL_RESULT: "success",
-			};
-		};
-		for (const drift of lostWorkerResponse ||
-		divergentReadbacks ||
-		processingTarget
-			? []
-			: ["production-path", "tls", "hook-permission", "server-diff"]) {
-			assert.equal(h.run("plan", { ...input, FORWARD_DRIFT: drift }), 1);
-			assert.ok(!events().includes("helm upgrade"));
-			assert.match(
-				h.receipt().error,
-				{
-					"production-path":
-						/private release source changed outside the reviewed declaration and values/u,
-					tls: /signed publication status is unavailable/u,
-					"hook-permission": /exact Helm write set/u,
-					"server-diff": /native Helm diff disagrees/u,
-				}[drift],
-			);
-		}
-		const approved = nativePlan();
-		const plan = h.receipt().forwardPublication;
-		assert.equal(plan.predecessors.codex, fixture.originalPrior.codex);
-		assert.equal(plan.predecessors.opencode, fixture.originalPrior.opencode);
-		assert.equal(plan.predecessors.pi, fixture.originalPrior.pi);
-		assert.deepEqual(
-			plan.signedReadback.map((item) => item.publicationId).sort(),
-			[
-				...Object.values(
-					fixture.liveValues.automaticTemplatePublication.publicationIds,
-				),
-				fixture.candidateId,
-			].sort(),
-		);
-		assert.equal(plan.writes.length, 6);
-		assert.equal(plan.hookEffects.writes.length, 7);
-		assert.deepEqual(plan.hookEffects.rollbackWrites, []);
-		assert.deepEqual(
-			Object.fromEntries(
-				plan.hookJobs.map(({ name, job }) => [name, job?.uid ?? null]),
-			),
-			{
-				"agent-infra-platform-migration": "fixture-platform-job",
-				"agent-infra-directory-migration": "fixture-directory-job",
-				"agent-infra-minio-bucket": null,
-			},
-		);
-		assert.match(plan.directoryAclSha256, /^[a-f0-9]{64}$/u);
-		assert.deepEqual(Object.keys(plan.migrationLedgerSha256s).sort(), [
-			"enterprise-directory",
-			"platform",
-		]);
-		for (const sha of Object.values(plan.migrationLedgerSha256s))
-			assert.match(sha, /^[a-f0-9]{64}$/u);
-		if (processingTarget) {
-			assert.equal(
-				h.run("apply", { ...approved, FORWARD_DRIFT: "processing-readback" }),
-				0,
-				h.stderr() + "\n" + JSON.stringify(h.receipt().error),
-			);
-			const stage = h.receipt().forwardPublication;
-			assert.deepEqual(
-				events().filter((line) =>
-					line.startsWith("unknown from active Worker"),
-				),
-				[
-					"unknown from active Worker agent-infra-api-fixture-0",
-					"unknown from active Worker agent-infra-api-fixture-1",
-				],
-			);
-			assert.ok(stage.readbackDifferences.includes("codex.counts.unknown"));
-			assert.deepEqual(stage.after.candidate.counts, {
-				applied: 1,
-				rejected: 0,
-				pending: 0,
-				unknown: 0,
-			});
-			assert.equal(
-				stage.after.candidate.operationId,
-				"publication-next-codex-r2",
-			);
-			assert.equal(stage.after.candidate.operationStatus, "succeeded");
-			assert.equal(stage.verify, "passed");
-			assert.equal(stage.revocation, "confirmed");
-			assert.deepEqual(
-				events().filter((line) => line.startsWith("signed activate")),
-				[
-					"signed activate next-codex-r2",
-					"signed activate next-opencode",
-					"signed activate next-pi",
-				],
-			);
-			assert.equal(
-				events().filter((line) => line === "worker run next-codex-r2").length,
-				1,
-			);
-			assert.ok(
-				events().indexOf("worker run next-codex-r2") <
-					events().indexOf("signed activate next-opencode"),
-			);
-			const {
-				executeForwardBatch,
-				forwardSelectedStates,
-				requireForwardReadback,
-			} = await import("../deploy/ack/production-publication-forward.ts");
-			const readSample = (file) =>
-				JSON.parse(readFileSync(join(h.root, file), "utf8"));
-			const prepared = {
-				originals: plan.before.originals,
-				newPublication: plan.before.candidate,
-				apiReplicas: 2,
-			};
-			const beforeClaim = requireForwardReadback(
-				readSample("forward-before-worker-claim.json"),
-				prepared,
-				true,
-			);
-			assert.equal(beforeClaim.candidate.operationStatus, "pending");
-			assert.equal(beforeClaim.candidate.counts.unknown, 0);
-			const claimed = () =>
-				requireForwardReadback(
-					[0, 1].map((index) =>
-						readSample(`forward-claim-agent-infra-api-fixture-${index}.json`),
-					),
-					prepared,
-					true,
-				);
-			assert.equal(
-				claimed().candidate.operationId,
-				beforeClaim.candidate.operationId,
-			);
-			assert.equal(claimed().candidate.counts.unknown, 1);
-			assert.equal(claimed().originals[3].status, "prepared");
-			const posts = [];
-			await assert.rejects(
-				executeForwardBatch(
-					forwardSelectedStates(beforeClaim),
-					async () => claimed(),
-					async (_, target) => {
-						posts.push(target.publicationId);
-					},
-					() => {},
-				),
-				/an original publication has unknown target outcomes/u,
-			);
-			assert.deepEqual(posts, []);
-			return;
-		}
-		if (divergentReadbacks) {
-			for (const [drift, target, field, error] of [
-				[
-					"split-readback",
-					fixture.candidateId,
-					"codex.operationStatus",
-					/ready API replicas did not converge/u,
-				],
-				[
-					"operation-readback",
-					"next-opencode",
-					"opencode.operationId",
-					/original operation or catalog CAS diverged/u,
-				],
-				[
-					"unknown-readback",
-					"next-pi",
-					"pi.counts.unknown",
-					/an original publication has unknown target outcomes/u,
-				],
-			]) {
-				const approval =
-					drift === "split-readback"
-						? approved
-						: nativePlan(drift === "operation-readback" ? 43 : 44);
-				const prior = events().length;
-				assert.equal(
-					h.run("apply", { ...approval, FORWARD_DRIFT: drift }),
-					1,
-					h.stderr(),
-				);
-				const result = h.receipt();
-				assert.match(result.error, error);
-				assert.equal(result.forwardPublication.completion, "unconfirmed");
-				assert.equal(result.forwardPublication.revocation, "not-ready");
-				assert.ok(
-					result.forwardPublication.readbackDifferences.includes(field),
-				);
-				assert.deepEqual(result.forwardPublication.publications.slice(-2), [
-					{ publicationId: target, action: "attempted" },
-					{ publicationId: target, action: "unconfirmed" },
-				]);
-				const recorded = events().slice(prior);
-				assert.deepEqual(
-					recorded.filter((line) => line.startsWith("signed activate")),
-					[`signed activate ${target}`],
-				);
-				assert.deepEqual(
-					recorded.filter((line) => line.startsWith("worker run")),
-					[`worker run ${target}`],
-				);
-				assert.ok(!recorded.includes("administrator revoke"));
-				if (drift === "split-readback")
-					assert.equal(
-						recorded.filter((line) => line.startsWith("split report ")).length,
-						6,
-					);
-				if (drift === "operation-readback") {
-					assert.equal(
-						recorded.filter((line) => line.startsWith("operation-readback "))
-							.length,
-						2,
-					);
-					assert.doesNotMatch(
-						JSON.stringify(result),
-						/private-fixture-canary/u,
-					);
-				}
-			}
-			assert.equal(
-				events().filter((line) => line === "helm upgrade").length,
-				1,
-			);
-			return;
-		}
-		if (lostWorkerResponse) {
-			assert.equal(
-				h.run("apply", { ...approved, FORWARD_DRIFT: "completion-response" }),
-				1,
-				h.stderr(),
-			);
-			const result = h.receipt();
-			assert.match(
-				result.error,
-				/durable outbox operations are not confirmed complete/u,
-			);
-			assert.equal(
-				result.forwardPublication.after.candidate.status,
-				"completed",
-			);
-			assert.equal(
-				result.forwardPublication.after.candidate.operationStatus,
-				"retry_scheduled",
-			);
-			assert.equal(result.forwardPublication.completion, "unconfirmed");
-			assert.equal(result.forwardPublication.revocation, "not-ready");
-			assert.equal(result.forwardPublication.verify, "passed");
-			assert.ok(!events().includes("administrator revoke"));
-			const retry = nativePlan(43);
-			const priorEvents = events().filter(
-				(line) =>
-					line.includes("activate") ||
-					line.includes("upgrade") ||
-					line.includes("worker run"),
-			);
-			assert.equal(h.run("apply", retry), 1);
-			assert.match(
-				h.receipt().error,
-				/durable outbox operations are not confirmed complete/u,
-			);
-			assert.deepEqual(
-				events().filter(
-					(line) =>
-						line.includes("activate") ||
-						line.includes("upgrade") ||
-						line.includes("worker run"),
-				),
-				priorEvents,
-			);
-			assert.ok(!events().includes("administrator revoke"));
-			return;
-		}
-		assert.equal(
-			h.run("apply", { ...approved, PLANNED_ARTIFACT_DIGEST: "0".repeat(64) }),
-			1,
-		);
-		assert.ok(!events().includes("helm upgrade"));
-		for (const drift of [
-			"ledger",
-			"bucket",
-			"hook-job",
-			"hook-pod-label",
-			"directory-acl",
-		]) {
-			writeFileSync(eventsFile, "");
-			assert.equal(h.run("apply", { ...approved, FORWARD_DRIFT: drift }), 1);
-			assert.ok(!events().includes("helm upgrade"));
-			assert.match(
-				h.receipt().error,
-				{
-					ledger: /migration ledger|migration state/u,
-					bucket: /bucket.*versioning/u,
-					"hook-job": /live Helm Hook Job.*changed/u,
-					"hook-pod-label": /live Helm Hook Job dependents changed/u,
-					"directory-acl": /directory migration ACL/u,
-				}[drift],
-			);
-		}
-		writeFileSync(eventsFile, "");
-		assert.equal(
-			h.run("apply", { ...approved, FORWARD_DRIFT: "after-helm-ledger" }),
-			1,
-			h.stderr(),
-		);
-		assert.match(
-			h.receipt().error,
-			/a required hook changed.*migration history/u,
-		);
-		assert.equal(h.receipt().revisionAfter, 114);
-		assert.ok(
-			events().findIndex((line) => line === "helm upgrade") >
-				events().findLastIndex((line) => line.startsWith("signed status")),
-		);
-		assert.equal(
-			h.run("plan", { ...input, GITHUB_RUN_ID: "43" }),
-			1,
-			h.stderr(),
-		);
-		assert.match(
-			h.receipt().error,
-			/migration ledgers differ from the original approved Plan/u,
-		);
-		assert.ok(
-			!events().some((line) =>
-				/signed activate|administrator revoke/u.test(line),
-			),
-		);
-
-		const connection = openPostgresTestClient(db);
-		try {
-			await connection`update fixture_forward_migration_history set hash = ${"1".repeat(64)}
-				where ledger = 'platform' and created_at = 1`;
-			await connection.unsafe(
-				"GRANT UPDATE ON TABLE enterprise_directory.snapshots TO fixture_directory_runtime",
-			);
-			assert.equal(
-				h.run("plan", { ...input, GITHUB_RUN_ID: "43" }),
-				1,
-				h.stderr(),
-			);
-			assert.match(
-				h.receipt().error,
-				/directory migration ACL differs from the original approved Plan/u,
-			);
-			await connection.unsafe(
-				"REVOKE UPDATE ON TABLE enterprise_directory.snapshots FROM fixture_directory_runtime",
-			);
-		} finally {
-			await connection.end();
-		}
-		const resumed = nativePlan(44);
-		assert.equal(
-			h.run("apply", { ...resumed, FORWARD_DRIFT: "settling-readback" }),
-			0,
-			h.stderr() +
-				"\n" +
-				readFileSync(
-					join(h.root, "temp", "deploy-executor", "output.log"),
-					"utf8",
-				).slice(-4000),
-		);
-		const stage = h.receipt().forwardPublication;
-		assert.equal(stage.after.candidate.operationStatus, "succeeded");
-		assert.deepEqual(stage.readbackDifferences, [
-			"codex.operationStatus",
-			"codex.status",
-			"opencode.operationStatus",
-			"opencode.status",
-			"pi.operationStatus",
-			"pi.status",
-		]);
-		assert.equal(stage.completion, "complete");
-		assert.equal(stage.revocation, "confirmed");
-		assert.equal(stage.verify, "passed");
-		assert.equal(stage.planArtifact.id, 144);
-		assert.equal(stage.adoptionPlan.id, 84);
-		assert.equal(events().filter((line) => line === "helm upgrade").length, 1);
-		assert.deepEqual(
-			events().filter((line) => line.startsWith("helm hook ")),
-			[
-				"helm hook delete agent-infra-directory-migration",
-				"helm hook create agent-infra-directory-migration",
-				"helm hook delete agent-infra-platform-migration",
-				"helm hook create agent-infra-platform-migration",
-				"helm hook create agent-infra-minio-bucket",
-				"helm hook delete agent-infra-minio-bucket",
-			],
-		);
-		assert.equal(stage.directoryAclSha256, plan.directoryAclSha256);
-		assert.deepEqual(stage.migrationLedgerSha256s, plan.migrationLedgerSha256s);
-		assert.deepEqual(
-			events().filter((line) => line.startsWith("signed activate")),
-			[
-				`signed activate ${fixture.candidateId}`,
-				"signed activate next-opencode",
-				"signed activate next-pi",
-			],
-		);
-		const sql = openPostgresTestClient(db);
-		try {
-			const operations =
-				await sql`select id,status from platform.outbox_items where id like 'publication-next-%' order by id`;
-			assert.deepEqual(
-				operations.map((row) => [row.id, row.status]),
-				[
-					["publication-next-claude", "succeeded"],
-					["publication-next-codex-r2", "succeeded"],
-					["publication-next-opencode", "succeeded"],
-					["publication-next-pi", "succeeded"],
-				],
-			);
-		} finally {
-			await sql.end();
-		}
-		const priorEvents = events().filter((line) =>
-			/helm upgrade|signed activate|worker run|administrator revoke/u.test(
-				line,
-			),
-		);
-		const repeat = nativePlan(45);
-		assert.equal(h.run("apply", repeat), 0, h.stderr());
-		assert.equal(h.receipt().forwardPublication.helmUpgrade, "already-adopted");
-		assert.equal(h.receipt().forwardPublication.completion, "complete");
-		assert.deepEqual(
-			events().filter((line) =>
-				/helm upgrade|signed activate|worker run|administrator revoke/u.test(
-					line,
-				),
-			),
-			priorEvents,
-		);
-	});
-
-test("the real forward CLI refuses an environment without a reviewed declaration before any release write", (t) => {
-	const h = harness({ liveVersion: "v1.2.3" });
-	t.after(h.cleanup);
-	const input = { ...deployApply, DEPLOY_PUBLICATION_FORWARD: "true" };
-	for (const phase of ["plan", "apply"]) {
-		assert.equal(h.run(phase, input), 1);
-		assert.deepEqual(h.calls(), []);
-		assert.doesNotMatch(h.output(), /^apply=true$/mu);
-		assert.doesNotMatch(
-			h.kubeCalls(),
-			/patch secret production-(?:preflight-results|secret-baseline)/u,
-		);
-	}
-});
-
-test("the real deploy CLI prepares the administrator entry and waits for the same new ID without publishing", (t) => {
-	const h = harness({ liveVersion: "v1.2.3", publicationAdministrator: true });
-	t.after(h.cleanup);
-	const stage = {
-		DEPLOY_COMMAND: "deploy",
-		DEPLOY_PUBLICATION_PREPARE: "true",
-	};
-	assert.equal(h.run("plan", { ...stage, ADMIN_STAGE_DRIFT: "write-set" }), 1);
-	assert.equal(h.adminCalls().includes("helm upgrade"), false);
-	assert.equal(h.run("plan", { ...stage, ADMIN_STAGE_DRIFT: "replica" }), 1);
-	assert.equal(h.adminCalls().includes("helm upgrade"), false);
-	assert.equal(h.run("plan", stage), 0, h.stderr());
-	const before = h.receipt().administratorPreparation;
-	assert.equal(before.routes, "planned");
-	assert.equal(before.apiReplicas, 2);
-	assert.equal(before.originals.length, 4);
-	const output = Object.fromEntries(
-		h
-			.output()
-			.trim()
-			.split("\n")
-			.map((line) => line.split("=")),
-	);
-	assert.equal(output.publication_prepare, before.planSha256);
-	const approved = {
-		...stage,
-		...h.uploadAdministratorPlan(),
-		PLANNED_HELM_COMMIT: output.helm_commit,
-		PLANNED_RELEASE: output.release_identity,
-		PLANNED_REASONS: output.approval_reasons,
-		PLANNED_PUBLICATION_PREPARE: output.publication_prepare,
-		APPROVAL_RESULT: "success",
-	};
-	assert.equal(h.run("apply", { ...approved, APPROVAL_RESULT: "skipped" }), 1);
-	assert.equal(h.adminCalls().includes("helm upgrade"), false);
-	assert.equal(
-		h.run("apply", { ...approved, PLANNED_ARTIFACT_DIGEST: "a".repeat(64) }),
-		1,
-	);
-	assert.equal(
-		h.run("apply", { ...approved, ADMIN_STAGE_DRIFT: "authority" }),
-		1,
-	);
-	assert.equal(h.adminCalls().includes("helm upgrade"), false);
-	assert.equal(h.run("apply", approved), 0, h.stderr());
-	const receipt = h.receipt();
-	const verified = receipt.administratorPreparation;
-	assert.equal(receipt.revisionAfter, 113);
-	assert.equal(verified.routes, "installed");
-	assert.equal(verified.verify, "passed");
-	assert.equal(verified.authorityVerified, true);
-	assert.equal(verified.planArtifact.id, 84);
-	assert.deepEqual(verified.originals, before.originals);
-	assert.equal(verified.newPublication.status, "prepared");
-	assert.equal(verified.newPublication.workerReady, false);
-	assert.equal(verified.newPublication.activations, 0);
-	assert.equal(verified.newPublication.outbox, 0);
-	assert.deepEqual(
-		h.adminCalls().filter((call) => !call.endsWith("read only")),
-		[
-			"authority appended before route",
-			"helm upgrade",
-			"administrator prepared after route",
-		],
-	);
-	assert.ok(h.calls().every((call) => call === "deploy.sh prod verify"));
-});
-
-test("the administrator Apply reports rollback residue without announcing prepare", (t) => {
-	const h = harness({ liveVersion: "v1.2.3", publicationAdministrator: true });
-	t.after(h.cleanup);
-	const command = {
-		DEPLOY_COMMAND: "deploy",
-		DEPLOY_PUBLICATION_PREPARE: "true",
-	};
-	assert.equal(h.run("plan", command), 0, h.stderr());
-	const plan = h.receipt();
-	assert.equal(
-		h.run("apply", {
-			...command,
-			...h.uploadAdministratorPlan(),
-			PLANNED_HELM_COMMIT: plan.helmCommit,
-			PLANNED_PUBLICATION_PREPARE: plan.administratorPreparation.planSha256,
-			PLANNED_REASONS: plan.approval.reasons.join(","),
-			APPROVAL_RESULT: "success",
-			ADMIN_STAGE_DRIFT: "rollback-left-config",
-		}),
-		1,
-		h.stderr(),
-	);
-	const receipt = h.receipt();
-	assert.equal(receipt.revisionAfter, 114);
-	assert.equal(receipt.administratorPreparation.routes, "planned");
-	assert.deepEqual(receipt.administratorPreparation.rollbackReadback, {
-		deployedBaseline: true,
-		candidateConfigMapPresent: true,
-	});
-	assert.match(receipt.error, /helm upgrade exited 1/u);
-	assert.ok(!h.adminCalls().includes("administrator prepared after route"));
 });
 
 test("protected deploy recovery uses the real CLI and only activates original prepared IDs", (t) => {
@@ -4437,7 +3572,7 @@ test("an evicted cluster-only snapshot is recovered from the rolled back Helm re
 	);
 	assert.equal(h.receipt().preflight, "reuse");
 });
-test("#4916 Apply keeps complete measurements when a template publication is unprepared", (t) => {
+test("#5509 a full gate failure after adoption keeps the adopted measurements and the rerun reuses them", (t) => {
 	const capacity = '{"storageSize":"2Gi"}';
 	const measuredValidation = '{"measured":"private-fixture"}';
 	const h = harness({ acceptance: true, capacity, measuredValidation });
@@ -4448,19 +3583,18 @@ test("#4916 Apply keeps complete measurements when a template publication is unp
 		h.receipt().error,
 	);
 	assert.equal(h.receipt().preflight, "required");
-	assert.equal(
-		h.run("apply", { ...deployApply, TEMPLATE_PUBLICATION_UNPREPARED: "1" }),
-		1,
-	);
+	assert.equal(h.run("apply", { ...deployApply, FULL_GATE_FAILURE: "1" }), 1);
 	assert.match(h.receipt().error, /DEPLOY_STEP_FAILED: gate failed/u);
 	assert.equal(h.receipt().preflight, "measured");
 	const failedGate = h
 		.receipt()
 		.steps.find((step) => step.name === "gate" && step.exitCode !== 0);
-	assert.deepEqual(failedGate.errorCodes, []);
+	assert.deepEqual(failedGate.errorCodes, [
+		"PRODUCTION_PUBLICATION_AUTHORITY_UNAVAILABLE",
+	]);
 	assert.match(
 		h.summary(),
-		/\| Step gate \| exit 1, \d+s; error codes: none \|/u,
+		/\| Step gate \| exit 1, \d+s; error codes: PRODUCTION_PUBLICATION_AUTHORITY_UNAVAILABLE \|/u,
 	);
 	assert.ok(h.calls().includes("deploy.sh prod preflight"));
 	assert.ok(h.calls().includes("deploy.sh prod preflight-retained"));
@@ -7196,6 +6330,192 @@ test("the production deploy and rollback use the protected executor tree and pri
 	}
 });
 
+// #5509: the tag changes only the Codex image against the deployed revision, and
+// the selected App's publication module derives bindings from the standing identity.
+const liveCodexImage = `sha256:${"c".repeat(64)}`;
+const companionValues = {
+	configuration: {
+		worker: {
+			"template-publication.mjs": Buffer.from(
+				"export const appPublication = true;\nexport const deploymentDerivedBindings = true;\n",
+			).toString("base64"),
+		},
+	},
+};
+const derivedPublicationIds = {
+	claude: "v1-2-2-claude",
+	codex: "v1-2-3-codex",
+	opencode: "v1-2-2-opencode",
+	pi: "v1-2-2-pi",
+};
+
+test("#5509 AC-2 Plan selects version-derived IDs and the same tag yields the same IDs", (t) => {
+	const h = harness({
+		acceptance: true,
+		templatePublication: true,
+		liveCodexDigest: liveCodexImage,
+	});
+	t.after(h.cleanup);
+	const tag = { DEPLOY_COMMAND: "deploy", DEPLOY_VERSION: "v1.2.3" };
+	const planned = [];
+	for (let run = 0; run < 2; run++) {
+		assert.equal(h.run("plan", tag), 0, h.receipt().error);
+		const overlay = h.networkInputs().at(-1).publicationWorkerValues;
+		assert.equal(overlay.mode, 0o600);
+		planned.push([JSON.parse(overlay.bytes), h.receipt().templatePublication]);
+	}
+	assert.deepEqual(planned[0], planned[1]);
+	assert.deepEqual(planned[0], [
+		{
+			...companionValues,
+			automaticTemplatePublication: { publicationIds: derivedPublicationIds },
+		},
+		{ publicationIds: derivedPublicationIds, changed: ["codex"] },
+	]);
+	// The Plan gate checks the standing identity in deploy mode; it never prepares.
+	assert.deepEqual(JSON.parse(h.networkInputs().at(-1).publicationDeployment), {
+		run: "42",
+		attempt: "1",
+		approval: "plan",
+		version: "v1.2.3",
+	});
+	assert.match(
+		h.summary(),
+		/\| Template publication \| claude v1-2-2-claude, codex v1-2-3-codex \(new\), opencode v1-2-2-opencode, pi v1-2-2-pi \|/u,
+	);
+});
+
+test("#5509 AC-1 a deploy that publishes a changed template completes in one Apply", (t) => {
+	const h = harness({
+		acceptance: true,
+		templatePublication: true,
+		liveCodexDigest: liveCodexImage,
+		capacity: '{"storageSize":"2Gi"}',
+		measuredValidation: '{"measured":"private-fixture"}',
+	});
+	t.after(h.cleanup);
+	const tag = { DEPLOY_COMMAND: "deploy", DEPLOY_VERSION: "v1.2.3" };
+	assert.equal(h.run("plan", tag), 0, h.receipt().error);
+	assert.equal(h.receipt().preflight, "required");
+	const identity = h.output().match(/^release_identity=([a-f0-9]{64})$/mu)[1];
+	const before = h.calls().length;
+	assert.equal(
+		h.run("apply", {
+			...tag,
+			...h.uploadAdministratorPlan(),
+			PLANNED_RELEASE: identity,
+			PLANNED_EXECUTOR_SHA: executorSha,
+			PLANNED_HELM_COMMIT: helmSha,
+			APPROVAL_RESULT: "skipped",
+		}),
+		0,
+		h.receipt().error,
+	);
+	assert.equal(h.receipt().passed, true);
+	assert.equal(h.receipt().preflight, "measured");
+	assert.deepEqual(h.receipt().templatePublication, {
+		publicationIds: derivedPublicationIds,
+		changed: ["codex"],
+	});
+	// Measurement, adoption, the full gate and the Helm write all happen in this one Apply.
+	const calls = h.calls().slice(before);
+	assert.ok(calls.includes("deploy.sh prod preflight"));
+	assert.equal(
+		calls.filter((call) => call === "deploy.sh prod deploy").length,
+		1,
+	);
+	assert.ok(
+		calls.indexOf("deploy.sh prod preflight") <
+			calls.indexOf("deploy.sh prod deploy"),
+	);
+	const deployed = h
+		.networkInputs()
+		.filter((input) => input.command === "deploy");
+	assert.equal(deployed.length, 1);
+	assert.deepEqual(JSON.parse(deployed[0].publicationWorkerValues.bytes), {
+		...companionValues,
+		automaticTemplatePublication: { publicationIds: derivedPublicationIds },
+	});
+	// deploy.sh prepares and activates after the Helm upgrade with these public run facts.
+	assert.deepEqual(JSON.parse(deployed[0].publicationDeployment), {
+		run: "42",
+		attempt: "1",
+		approval: "skipped",
+		version: "v1.2.3",
+	});
+	assert.match(
+		h.stdout(),
+		/Standard template publication v1-2-3-codex: after the Helm upgrade and smoke this Apply prepares each ID with the deployment publication identity and activates it; no administrator step is needed\./u,
+	);
+	for (const output of [
+		h.stdout(),
+		h.stderr(),
+		JSON.stringify(h.receipt()),
+		h.summary(),
+	])
+		assert.doesNotMatch(output, /old-|127\.0\.0\.1|private-fixture/u);
+});
+
+test("#5509 Apply refuses publication IDs that differ from its Plan", (t) => {
+	const h = harness({
+		acceptance: true,
+		templatePublication: true,
+		liveCodexDigest: liveCodexImage,
+	});
+	t.after(h.cleanup);
+	const tag = { DEPLOY_COMMAND: "deploy", DEPLOY_VERSION: "v1.2.3" };
+	assert.equal(h.run("plan", tag), 0, h.receipt().error);
+	const identity = h.output().match(/^release_identity=([a-f0-9]{64})$/mu)[1];
+	const planPath = join(h.env().RUNNER_TEMP, "deploy-receipt.json");
+	const plan = JSON.parse(readFileSync(planPath, "utf8"));
+	plan.templatePublication.publicationIds.codex = "v1-2-4-codex";
+	writeFileSync(planPath, JSON.stringify(plan));
+	const before = h.calls().length;
+	assert.equal(
+		h.run("apply", {
+			...tag,
+			...h.uploadAdministratorPlan(),
+			PLANNED_RELEASE: identity,
+			PLANNED_EXECUTOR_SHA: executorSha,
+			PLANNED_HELM_COMMIT: helmSha,
+			APPROVAL_RESULT: "skipped",
+		}),
+		1,
+	);
+	assert.match(
+		h.receipt().error,
+		/^DEPLOY_RELEASE_MOVED: the standard template publication IDs differ from the Plan/u,
+	);
+	assert.ok(!h.calls().slice(before).includes("deploy.sh prod deploy"));
+});
+
+test("#5509 an App whose module cannot derive bindings keeps the deployment repository's publication IDs", (t) => {
+	// Publication is enabled with hand-written IDs, but the App predates derived bindings.
+	const h = harness({
+		acceptance: true,
+		templatePublication: "app-without-derived-bindings",
+		liveCodexDigest: liveCodexImage,
+	});
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "deploy", DEPLOY_VERSION: "v1.2.3" }),
+		0,
+		h.receipt().error,
+	);
+	assert.equal(h.receipt().templatePublication, undefined);
+	const input = h.networkInputs().at(-1);
+	assert.equal(input.publicationDeployment, undefined);
+	assert.deepEqual(JSON.parse(input.publicationWorkerValues.bytes), {
+		configuration: {
+			worker: {
+				"template-publication.mjs": Buffer.from(
+					"export const appPublication = true;\n",
+				).toString("base64"),
+			},
+		},
+	});
+});
+
 test("a selected App that predates the publication companion keeps the no-overlay path", (t) => {
 	const h = harness({ acceptance: true });
 	t.after(h.cleanup);
@@ -7634,7 +6954,7 @@ test("#5506 an inherited AGENT_INFRA_DISPATCH_SHA is ignored", (t) => {
 	assert.deepEqual(h.receipt().executor, dispatchExecutor);
 });
 
-test("#5506 status, rollback and retirement keep the dispatch executor and load nothing from the App source", (t) => {
+test("#5506 status and rollback keep the dispatch executor and load nothing from the App source", (t) => {
 	const h = harness();
 	t.after(h.cleanup);
 	for (const extra of [

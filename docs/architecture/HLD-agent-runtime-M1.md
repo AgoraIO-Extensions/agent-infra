@@ -88,18 +88,21 @@ Relay Key 仅在受保护的模型请求中使用。Paseo 持久化的启动配�
 
 Claude 的 `paseo-sdk-pod` 使用固定的 Paseo 客户端、会话私有 daemon 和内置 Claude Provider。RuntimeHost 为每次文本或压缩执行单独开放模型代理，终态关闭代理。目录内的 `compact` 可接受空参数，完成依据为本次请求的手动压缩事件与模型回执。Paseo 将 `goal` 分类为 Skill，M1 尚未开放该调用。
 Paseo v0.17.4 的公开会话协议支持 stdio、HTTP、SSE MCP，Claude Connection 所需的进程内 SDK server 和 Host 工具授权回调无法通过该协议传递。普通文本执行使用 Claude 的安全模式并关闭工具。浏览器执行须满足[工程 Spec §11.5](./SPEC-agent-infra-M1-engineering-architecture.md#115-browser-capability-边界)。Host 为该执行签发本地 HTTP MCP 网关凭据。Pod 在固定 Claude CLI 的最小模式下关闭内置工具，仅配置本次网关。模型请求按本次工具清单校验。网关在每次调用时检查会话绑定和外部操作授权，执行结束时关闭。最终回复中的报告沿会话结果文件链路交付。有效的 Connection 部署配置可用于核对普通消息的来源，Web 单独呈现工具缺失。
-ACK 的单 Agent 预检可记录此路径的源版本、镜像、执行与目标。四模板正式发布继续采用 Claude Native，生产原生工具的验收由 [#4614](https://github.com/AgoraIO-Extensions/agent-infra/issues/4614) 跟踪。
+ACK 的单 Agent 预检可记录此路径的源版本、镜像、执行与目标。具名隔离候选的选择与采用按[工程 Spec §10.4](SPEC-agent-infra-M1-engineering-architecture.md#具名-claude-paseo-浏览器隔离候选)。
+四模板正式发布继续采用 Claude Native，生产原生工具的验收由 [#4614](https://github.com/AgoraIO-Extensions/agent-infra/issues/4614) 跟踪。
 [Claude 选项](https://github.com/getpaseo/paseo/blob/v0.17.4/packages/server/src/server/agent/providers/claude/options.ts#L45-L91)、
 [原生 Query 装配](https://github.com/getpaseo/paseo/blob/v0.17.4/packages/server/src/server/agent/providers/claude/agent.ts#L4006-L4050)、
 [MCP 协议](https://github.com/getpaseo/paseo/blob/v0.17.4/packages/protocol/src/messages.ts#L515-L519)、
 [工程 Spec §13.5](SPEC-agent-infra-M1-engineering-architecture.md#135-platform-外部-connection-consumer-配置契约)。
 
-标准模板的部署维护绑定为 `(templateId, imageDigest, driver, protocol)`。`driver` 必填，
+标准模板的部署维护绑定包括 `templateId`、`imageDigest`、`driver`、`protocol` 及显式装配时的 `transport`。`driver` 必填，
 只接受上表的 `codex | claude | acp | pi`，不接受测试 Driver `fake`。该绑定由平台维护的
 Registry 和经准入的模板发布产生；Worker 按持久 candidate 的标准来源，以模板标识与
 已准入的不可变镜像 Digest 唯一匹配，并同时校验 Driver 与模型协议/profile 一致。
 缺失、未知、重复或歧义、模板/镜像不匹配及 Driver/profile 不符均拒绝，不按模型协议、
 模板名称、镜像内安装包或原生响应推断 Driver。
+上述唯一匹配适用于正式目录。具名 Claude 浏览器隔离候选沿工程 Spec §10.4 核对部署事实，
+按该节选择并冻结实际传输。已有 Session 的恢复和回读使用原绑定。
 
 Worker 将同一候选绑定的 `driver` 交给原标准 Pod renderer，生成平台保留环境变量
 `AGENT_INFRA_RUNTIME_DRIVER`，与原镜像 Digest 和版本化模型配置共同交付。Owner 的请求、
@@ -211,6 +214,11 @@ Browser Capability 使用 `packages/contracts/src/runtime/browser-capability.ts`
 Manifest declaration 不能证明浏览器已装配或可用。Worker/Host 只有在当前 Session-owned Sandbox 内的固定 Browser Runtime 完成 probe 后，才能把声明与实际结果取交集并向 Platform 返回 `available`。该契约不创建 Browser 专用调度器、不改变 Conversation/Execution/Sandbox 权威，也不把 BrowserContext、Cookie、Storage 或原生页面标识暴露给 Platform API。
 
 生产接收路径沿现有 signed readiness binding 传递准入后的 Manifest Browser declaration；RuntimeHost 返回的本地 probe evidence 只在同一 Agent、workload revision、fence 和 immutable image digest 下与该 declaration 组装。缺少 declaration 或 probe、binding 不匹配、receipt 过期或跨 Sandbox/镜像时，保持不可用状态，不能由查询参数、env 或 Owner 字段选择 `available`。
+
+具名 Claude Paseo 候选的浏览器准入与现场回执遵循
+[工程 Spec §11.5](SPEC-agent-infra-M1-engineering-architecture.md#115-browser-capability-边界)。
+候选撤销完成的依据见
+[工程 Spec §10.4](SPEC-agent-infra-M1-engineering-architecture.md#具名-claude-paseo-浏览器隔离候选)。
 
 ## 5. Platform Conversation Contract
 
@@ -711,6 +719,12 @@ execution/turn/digest 不匹配时整次拒绝。映射由部署提供受保护�
   最终探测都走只读路径，不能写工作区 Secret 或刷新、撤销、清除 Browser 装配、执行上下文、
   发布时钟及回执。目标不支持 V2 或探测、绑定复核失败时保留原意图与失败事实，不能回退到
   V1 或缓存。启用和回退遵循同一工程合同的版本兼容顺序。
+- 具名 Claude Paseo 候选的收口继续使用原冻结投影复核实际 Pod、Service、存储与
+  NetworkPolicy，并沿原主体、generation、fence 和签名校验读取结果、确认事件或停止。
+  当前目录、原业务租约和执行的既有受理状态都不能授权新的候选浏览器操作。
+  候选退役沿[工程 Spec §10.4](SPEC-agent-infra-M1-engineering-architecture.md#具名-claude-paseo-浏览器隔离候选)
+  核实旧授权失效。既有控制用途状态核实可按真实停止或任务授权撤销记录持久闩住原
+  Execution。只读 readiness V2 复核原路由和标识，保持 Browser 装配与执行状态。
 - Runtime 在事件读完前结束时，Host 不再续期原业务授权。Worker 以状态核实取得终态证明并在同一租约内持久化后，于同一次认领中改用控制用途 Grant 续读至终态事件，outbox 不重新排队（工程 Spec 9.3）；续期被拒但无法证明终态时，沿原恢复路径重新认领。每次认领在首个事件读取或确认前先续期一次业务授权：中断后重新认领时，原授权可能已过期，此时只续期仍在运行的原执行，并按上述规则处理续期被拒；业务授权已因停止或撤权失效时不续期，只经控制用途的状态核实闩住 Host，并用控制用途 Grant 续读；续期请求本身失败时重新认领，不把该 Turn 判为失败。
 - Worker 只能在上述事务提交后向 Runtime Host、Bridge 或原生 Runtime 确认已处理游标。Runtime 事件连接中断、Worker/Pod 重启或事件事务失败时，Adapter 从 Platform DB 最后已确认游标重放；事务已提交但 Runtime 确认前崩溃会产生可去重的重放，不能丢失事件。浏览器 SSE 连接状态不得推进该 Runtime 游标。确认是累计的：确认某个已提交游标即确认其前的全部事件，Worker 可以按批只确认最后已提交游标；Runtime 等待确认才继续的事实（如标准工具调用事实）和终态事件提交后立即确认，未确认事件数保持在 Host 上限以内。
 - 跨 Execution 或迟到的首次事件按实际持久化顺序追加。重复事件返回已有平台事件及原 `sequence` 和 `conversationCursor`，不能重新分配游标。

@@ -1,0 +1,1 @@
+ALTER TABLE "platform"."template_publications" ADD COLUMN "deployment" jsonb;

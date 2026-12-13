@@ -11,6 +11,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { oidcKubeconfig } from "../github-oidc-credential.ts";
 import {
 	admissionObjects,
+	installedNamespaceUid,
 	namespaceBindingLabel,
 	namespaceUidPattern,
 	policyName,
@@ -38,6 +39,8 @@ import {
 	workflow,
 	workflowPath,
 } from "./objects.ts";
+import { type PullMaterialReceipt, verifyPullMaterialReceipt } from "./pull-material.ts";
+import { collectPullReviews, isolationCheckpointPattern } from "./pull-isolation.ts";
 import { receiverRuntime, RuntimeVerificationError } from "./runtime.ts";
 import { hostFor, sides } from "./receiver.ts";
 import {
@@ -133,6 +136,7 @@ type Installation = {
 	networkControllerDigest: string;
 	materialReceiptSha256: string;
 	runtimePolicy?: Version & { generation: number };
+	pullMaterial?: PullMaterialReceipt;
 	cleanup?: {
 		runId: string;
 		attempt: string;
@@ -142,11 +146,11 @@ type Installation = {
 	};
 };
 
-function readInstallation(
+export function readInstallation(
 	env: Env,
 	operation: Operation,
 	original: Run | undefined,
-	declaredDigest: string,
+	runtime?: Pick<ReturnType<typeof receiverRuntime>, "image" | "mirrorReceiptSha256">,
 ) {
 	let binding: Installation;
 	try {
@@ -154,12 +158,18 @@ function readInstallation(
 	} catch {
 		throw new ReceiptError("ACK_4438_INSTALLER_EVIDENCE_REQUIRED");
 	}
+	const withPull = binding?.pullMaterial !== undefined;
+	const candidate = declaredObjects(undefined, runtime?.image, withPull);
 	ensure(
 		binding &&
 			namespaceUidPattern.test(binding.namespaceUid) &&
-			binding.declarationDigest === declaredDigest,
+			binding.declarationDigest === candidate.declarationDigest,
 		"ACK_4438_INSTALLER_BINDING_REQUIRED",
 	);
+	if (withPull || operation === "restore")
+		ensure(runtime && verifyPullMaterialReceipt(binding.pullMaterial, runtime.image, runtime.mirrorReceiptSha256) &&
+			binding.pullMaterial.namespaceUid === binding.namespaceUid,
+			"ACK_4438_PULL_MATERIAL_RECEIPT_REQUIRED");
 	if (operation !== "status")
 		ensure(activationComplete(binding), "ACK_4438_INSTALLER_EVIDENCE_REQUIRED");
 	if (operation === "restore")
@@ -188,7 +198,7 @@ function readInstallation(
 			);
 		}
 	}
-	return binding;
+	return { binding, candidate };
 }
 
 function activationComplete(binding: Installation) {
@@ -464,6 +474,10 @@ function kubernetes(
 			"json",
 		]);
 	return {
+		async pullIsolation() {
+			return await collectPullReviews(writer, async (declaration) =>
+				call(["create", "-f", "-", "-o", "json"], declaration));
+		},
 		readBoundary,
 		get,
 		verifyDryRun() {
@@ -622,9 +636,24 @@ export function verifyRuntimeForOperation(
 	}
 }
 
+export function statusUsesHistoricalDeclaration(env: Env, operation: Operation) {
+	if (operation !== "status") return false;
+	try {
+		const binding = JSON.parse(env.ACK_4438_INSTALLATION ?? "");
+		return binding?.namespaceUid === installedNamespaceUid &&
+			binding.declarationDigest === declaredObjects().declarationDigest &&
+			binding.runtimePolicy === undefined && binding.pullMaterial === undefined;
+	} catch {
+		return false;
+	}
+}
+
 async function main() {
 	const env = process.env;
 	const request = workflowInput(env);
+	const checkpoint = env.ACK_4438_ISOLATION_CHECKPOINT;
+	if (checkpoint) ensure(request.operation === "status" && !request.original &&
+		isolationCheckpointPattern.test(checkpoint), "ACK_4438_PULL_ISOLATION_CHECKPOINT_INVALID");
 	if (process.argv[2] === "authorize-original") {
 		if (request.original) await verifiedOriginalRun(request.original);
 		return;
@@ -636,15 +665,14 @@ async function main() {
 		"ACK_4438_EXECUTOR_CONFIGURATION",
 	);
 	const runFolder = join(env.RUNNER_TEMP, `ack4438-${runKey(request.run)}`);
-	const runtime = env.ACK_4438_RUNTIME || env.ACK_4438_RUNTIME_PREFIX || request.operation === "restore"
+	const runtime = !statusUsesHistoricalDeclaration(env, request.operation) && (env.ACK_4438_RUNTIME || env.ACK_4438_RUNTIME_PREFIX || request.operation === "restore")
 		? verifyRuntimeForOperation(env, request, join(runFolder, "receipt", "runtime.json"))
 		: undefined;
-	const candidate = declaredObjects(undefined, runtime?.image);
-	const binding = readInstallation(
+	const { binding, candidate } = readInstallation(
 		env,
 		request.operation,
 		request.original,
-		candidate.declarationDigest,
+		runtime,
 	);
 	if (runtime) {
 		const adopted = binding.runtimePolicy;
@@ -688,6 +716,9 @@ async function main() {
 		request.run,
 	);
 	const installationDigest = kube.readBoundary().installationDigest;
+	const pullIsolation = request.operation === "status" ? await kube.pullIsolation() : undefined;
+	if (request.operation === "status") ensure(pullIsolation, "ACK_4438_PULL_ISOLATION_UNVERIFIED");
+	if (pullIsolation && checkpoint) pullIsolation.checkpoint = checkpoint;
 	const preflight =
 		request.operation === "status" && !activationComplete(binding)
 			? kube.verifyDryRun()
@@ -709,7 +740,7 @@ async function main() {
 		(record) => {
 			writeFileSync(
 				`${receiptPath}.tmp`,
-				JSON.stringify({ ...record, ...(preflight && { preflight }) }, null, 2),
+				JSON.stringify({ ...record, ...(preflight && { preflight }), ...(pullIsolation && { pullIsolation }) }, null, 2),
 				{ mode: 0o600 },
 			);
 			renameSync(`${receiptPath}.tmp`, receiptPath);
