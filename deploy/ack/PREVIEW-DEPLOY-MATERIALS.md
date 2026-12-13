@@ -84,8 +84,9 @@ Worker 根据实际 Prepare run/attempt、当前用户和模板 digest 复核。
 `agentId`、`configurationRevision`、`templateId: claude`、`transport: paseo-sdk-pod`、
 `imageDigest` 与 `browserDeclarationSha256`。沿用 Scope 外层的 `namespace`、`source`、
 `releaseRun`、`attempt`、`validUntil` 与 `userIds`。这些值必须对应同一已选 Preview
-Prepare 发布和已获准的 Agent 当前修订。`browserDeclarationSha256` 是部署的
-`browser_declaration` 经预览发布工具序列化后的 SHA-256。选用已包含本能力的 App 和执行器，
+Prepare 发布和已获准的 Agent 当前修订。先回读该 Agent 已获准的镜像摘要与正式 Claude Native
+目录，须和所选 Prepare 中的 Claude 摘要一致。`browserDeclarationSha256` 是按 Runtime
+Browser declaration schema 解析并以 JSON 序列化后的 SHA-256。选用已包含本能力的 App 和执行器，
 分别沿普通预览的来源资格核对精确提交和同源回执。
 
 四模板普通预检仍执行原 Claude Native 校验。具名 Claude Paseo 使用同一安装的独立单 Agent

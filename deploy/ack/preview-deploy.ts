@@ -462,11 +462,13 @@ export async function deployPreview(original: NodeJS.ProcessEnv): Promise<void> 
 					: undefined;
 				const checkCandidate = async () => {
 					if (!claudePaseo) return;
-					const { previewBrowserBinding } = await import(pathToFileURL(join(checkout, "deploy/release/standard-browser.mjs")).href);
+					const { BrowserCapabilityDeclarationV1Schema } = await import(pathToFileURL(join(checkout, "packages/contracts/src/runtime/browser-capability.ts")).href);
 					const requested = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH!, "utf8")).inputs;
+					const declaration = BrowserCapabilityDeclarationV1Schema.safeParse(JSON.parse(requested.browser_declaration || "null"));
 					assert(!inputs.replace && !recovery && liveUid() === claudePaseo.claudePaseo.namespaceUid &&
 						Date.now() < claudePaseo.validUntil &&
-						previewBrowserBinding(requested.browser_declaration, inputs.slot) === claudePaseo.claudePaseo.browserDeclarationSha256,
+						declaration.success && createHash("sha256").update(JSON.stringify(declaration.data)).digest("hex") ===
+							claudePaseo.claudePaseo.browserDeclarationSha256,
 						"PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID");
 				};
 				if (claudePaseo) {

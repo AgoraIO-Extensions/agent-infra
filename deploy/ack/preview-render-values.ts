@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, realpathSync } from "node:fs";
 import { join, sep } from "node:path";
-import { BrowserReleaseCandidateV1Schema } from "../../packages/contracts/src/runtime/browser-release-adoption.ts";
 import { privateBytes } from "./private-input.ts";
 import { loadPreviewLane, type PreviewInstallationSlot } from "./preview-installation.ts";
 import { installedManifestImages } from "./preview-release.ts";
@@ -114,11 +113,12 @@ export async function previewImagePullContext(slot: PreviewInstallationSlot, rel
 	return { selected, sourceSha, scope, lane, root, environment, prefix, registry, rows, digests, reference };
 }
 
-export function previewClaudePaseoCandidate(
+async function previewClaudePaseoCandidate(
 	raw: unknown, input: { slot: string; clusterUid: string; namespace: string; installationId?: string; namespaceUid?: string;
 		source: string; releaseRun?: number; attempt?: number; imageDigest?: string }, now = Date.now(),
 ) {
 	if (raw === null || typeof raw !== "object" || !Object.hasOwn(raw, "claudePaseo")) return undefined;
+	const { BrowserReleaseCandidateV1Schema } = await import("../../packages/contracts/src/runtime/browser-release-adoption.ts");
 	const invalid = "PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID";
 	const parsed = BrowserReleaseCandidateV1Schema.safeParse(raw);
 	assert(parsed.success && parsed.data.claudePaseo, invalid);
@@ -137,7 +137,7 @@ export async function readPreviewClaudePaseoCandidate(slot: PreviewInstallationS
 	const scopePath = "config/worker/browser-conformance-candidate.json";
 	if (!existsSync(join(secrets, scopePath))) return undefined;
 	const installed = json(await readPreviewInput(secrets, "material/installation.json"));
-	const candidate = previewClaudePaseoCandidate(json(await readPreviewInput(secrets, scopePath)), {
+	const candidate = await previewClaudePaseoCandidate(json(await readPreviewInput(secrets, scopePath)), {
 		slot: selected, clusterUid: lane.cluster.kubeSystemUid, namespace: lane.namespace,
 		installationId: installed.installationId, namespaceUid: installed.namespaceUid, source: sourceSha,
 		releaseRun: release.source?.releaseRun, attempt: release.source?.attempt, imageDigest: digests.get("agent-runtime-claude"),

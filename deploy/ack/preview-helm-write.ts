@@ -110,7 +110,8 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 		const installed = helm(["list", "--all", ...namespaceArgs, "--filter", "^" + release + "$", "--short"]).trim();
 		assert(installed === release, candidateError);
 		const current = JSON.parse(helm(["get", "values", release, ...namespaceArgs, "-o", "json"]));
-		assert(!current?.configuration?.api?.["standard-template-target.json"], candidateError);
+		const api = current?.configuration?.api ?? {};
+		assert(!Object.hasOwn(api, "standard-template-target.json") && !Object.hasOwn(api, "standard-template-release.json"), candidateError);
 	}
 	await gate(staged);
 	const pullSecret = { namespace, release, name: lane.images.pullSecret };
@@ -132,7 +133,10 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 	assert(installed === "" || installed === release, invalid);
 	assert(!recovery || !installed, "PREVIEW_RECOVERY_OCCUPIED");
 	const current = installed ? JSON.parse(helm(["get", "values", release, ...namespaceArgs, "-o", "json"])) : null;
-	if (candidateBinding) assert(installed && !current?.configuration?.api?.["standard-template-target.json"], "PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID");
+	if (candidateBinding) {
+		const api = current?.configuration?.api ?? {};
+		assert(installed && !Object.hasOwn(api, "standard-template-target.json") && !Object.hasOwn(api, "standard-template-release.json"), candidateError);
+	}
 	const plan = publicationPlanForRender(current, final.values.values as HelmValues, final.manifest);
 	const publicationPhase = (phase: "check" | "activate", args: string[] = []) => {
 		if (!plan.length) return;
