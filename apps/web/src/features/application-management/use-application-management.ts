@@ -6,13 +6,13 @@ import {
 	retainContent,
 	retainedContentAt,
 } from "../background-read.js";
-import type {
-	ApplicationCredentialRequest,
-	ApplicationManagementState,
-} from "./application-management.js";
+import {
+	type DeliveryIntent,
+	prepareCredentialDelivery,
+} from "./application-credential-delivery.js";
+import type { ApplicationManagementState } from "./application-management.js";
 import {
 	disableOwnApplication,
-	issueOrRotateApplicationCredential,
 	loadOwnApplication,
 	registerOwnApplication,
 } from "./application-management.js";
@@ -132,36 +132,21 @@ export function useDisableOwnApplication(client?: Client) {
 	});
 }
 
-export function useIssueOrRotateApplicationCredential(client?: Client) {
-	const pending = useRef<
-		| {
-				applicationId: string;
-				body: ApplicationCredentialRequest;
-				idempotencyKey: string;
-		  }
-		| undefined
-	>(undefined);
+export function usePrepareCredentialDelivery(client?: Client) {
 	return useMutation({
-		mutationKey: ["application-management", "credential"],
+		mutationKey: ["application-management", "prepare-credential-delivery"],
+		retry: false,
+		networkMode: "always",
 		mutationFn: (input: {
 			applicationId: string;
-			body: ApplicationCredentialRequest;
-		}) => {
-			if (
-				pending.current?.applicationId !== input.applicationId ||
-				JSON.stringify(pending.current.body) !== JSON.stringify(input.body)
-			) {
-				pending.current = { ...input, idempotencyKey: crypto.randomUUID() };
-			}
-			return issueOrRotateApplicationCredential(
+			body: DeliveryIntent;
+			idempotencyKey: string;
+		}) =>
+			prepareCredentialDelivery(
 				input.applicationId,
 				input.body,
-				pending.current.idempotencyKey,
+				input.idempotencyKey,
 				client,
-			);
-		},
-		onSuccess: () => {
-			pending.current = undefined;
-		},
+			),
 	});
 }

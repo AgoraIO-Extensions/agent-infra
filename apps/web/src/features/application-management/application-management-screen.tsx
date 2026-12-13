@@ -33,13 +33,14 @@ import {
 	useDirectoryNames,
 } from "../directory-names.js";
 import { RecoveryButton } from "../recovery-button.js";
+import {
+	type DeliveryIntent,
+	type DeliveryMetadata,
+	readCredentialDelivery,
+} from "./application-credential-delivery.js";
 import { ApplicationCredentialList } from "./application-credential-list.js";
 import { ApplicationCredentialResult } from "./application-credential-result.js";
-import type {
-	ApplicationCredentialRequest,
-	ApplicationCredentialResponse,
-	ApplicationManagementState,
-} from "./application-management.js";
+import type { ApplicationManagementState } from "./application-management.js";
 
 export type ApplicationManagementViewState =
 	| ApplicationManagementState
@@ -57,8 +58,9 @@ type ApplicationManagementScreenProps = {
 	onDisable?: (applicationId: string) => Promise<ApplicationMetadataV1>;
 	onIssueCredential?: (input: {
 		applicationId: string;
-		body: ApplicationCredentialRequest;
-	}) => Promise<ApplicationCredentialResponse>;
+		body: DeliveryIntent;
+		idempotencyKey: string;
+	}) => Promise<DeliveryMetadata>;
 	isRegistering?: boolean;
 	isDisabling?: boolean;
 	isIssuingCredential?: boolean;
@@ -138,7 +140,6 @@ export function ApplicationManagementScreen({
 			setName("");
 		} catch {
 			focusTitleAfterRegister.current = false;
-			// The owner renders mutation errors through actionError.
 		}
 	}
 
@@ -360,7 +361,12 @@ function ApplicationDetails(props: ApplicationDetailsProps) {
 	const [expiresAt, setExpiresAt] = useState("");
 	const [operation, setOperation] = useState<"issue" | "rotate">("issue");
 	const [credentialResult, setCredentialResult] =
-		useState<ApplicationCredentialResponse | null>(null);
+		useState<DeliveryMetadata | null>(null);
+	const [prepareFailure, setPrepareFailure] = useState<string>();
+	const [statusRead, setStatusRead] = useState<"idle" | "busy" | "failed">(
+		"idle",
+	);
+	const statusRequest = useRef<AbortController | undefined>(undefined);
 	const [submitting, setSubmitting] = useState(false);
 	const [credentialRefresh, setCredentialRefresh] = useState(0);
 	// G4-26：签发或轮换成功后焦点交给「应用凭证结果」标题，不随提交按钮的禁用落到 body。
@@ -372,7 +378,7 @@ function ApplicationDetails(props: ApplicationDetailsProps) {
 		resultHeading.current?.focus();
 	}, [credentialResult]);
 	// 负责人与凭证接收用户合并读取一次目录，页面不显示用户 ID。
-	const recipient = credentialResult?.delivery.recipient;
+	const recipient = credentialResult?.recipient;
 	const userNames = useDirectoryNames("user", [
 		application.responsibleUserId,
 		...(recipient?.principalType === "user" ? [recipient.principalId] : []),
@@ -381,6 +387,7 @@ function ApplicationDetails(props: ApplicationDetailsProps) {
 		active.current = true;
 		return () => {
 			active.current = false;
+			statusRequest.current?.abort();
 		};
 	}, []);
 
@@ -389,6 +396,8 @@ function ApplicationDetails(props: ApplicationDetailsProps) {
 		if (
 			disabled ||
 			pending.current ||
+			credentialResult ||
+			prepareFailure ||
 			props.isIssuingCredential ||
 			!props.onIssueCredential ||
 			scopes.length === 0 ||
@@ -404,27 +413,28 @@ function ApplicationDetails(props: ApplicationDetailsProps) {
 			scopes,
 			expiresAt: expiresAt ? new Date(expiresAt).toISOString() : null,
 		};
-		const body: ApplicationCredentialRequest =
+		const body: DeliveryIntent =
 			operation === "issue"
 				? { ...request, operation }
 				: { ...request, operation, credentialId: credentialId.trim() };
 		pending.current = true;
 		setSubmitting(true);
-		setCredentialResult(null);
+		const idempotencyKey = crypto.randomUUID();
 		try {
 			const result = await props.onIssueCredential({
 				applicationId: application.applicationId,
 				body,
+				idempotencyKey,
 			});
 			if (
 				active.current &&
-				result.metadata.applicationId === application.applicationId
+				result.applicationId === application.applicationId
 			) {
 				focusResult.current = true;
 				setCredentialResult(result);
 			}
 		} catch {
-			// The owner renders mutation errors through actionError.
+			if (active.current) setPrepareFailure(idempotencyKey);
 		} finally {
 			pending.current = false;
 			if (active.current) {
@@ -445,11 +455,11 @@ function ApplicationDetails(props: ApplicationDetailsProps) {
 	function prepareRotation() {
 		if (!credentialResult) return;
 		setOperation("rotate");
-		setCredentialId(credentialResult.metadata.credentialId);
-		setRecipientType(credentialResult.delivery.recipient.principalType);
-		setRecipientId(credentialResult.delivery.recipient.principalId);
-		setScopes(credentialResult.metadata.scopes);
-		const expiry = credentialResult.metadata.expiresAt;
+		setCredentialId(credentialResult.credentialId);
+		setRecipientType(credentialResult.recipient.principalType);
+		setRecipientId(credentialResult.recipient.principalId);
+		setScopes(credentialResult.scopes);
+		const expiry = credentialResult.credentialExpiresAt;
 		setExpiresAt(
 			expiry
 				? new Date(
@@ -460,6 +470,30 @@ function ApplicationDetails(props: ApplicationDetailsProps) {
 						.slice(0, -1)
 				: "",
 		);
+		setCredentialResult(null);
+		setStatusRead("idle");
+	}
+
+	async function readOriginalDelivery() {
+		if (!credentialResult || statusRequest.current) return;
+		const controller = new AbortController();
+		statusRequest.current = controller;
+		setStatusRead("busy");
+		try {
+			const result = await readCredentialDelivery(
+				credentialResult,
+				controller.signal,
+				credentialResult,
+			);
+			if (controller.signal.aborted) return;
+			setCredentialResult(result);
+			setStatusRead("idle");
+			setCredentialRefresh((value) => value + 1);
+		} catch {
+			if (!controller.signal.aborted) setStatusRead("failed");
+		} finally {
+			statusRequest.current = undefined;
+		}
 	}
 	return (
 		<div className="space-y-6">
@@ -553,9 +587,17 @@ function ApplicationDetails(props: ApplicationDetailsProps) {
 				<ApplicationCredentialResult
 					headingRef={resultHeading}
 					names={userNames}
+					onRead={() => void readOriginalDelivery()}
+					readState={statusRead}
+					onNewIntent={() => {
+						setStatusRead("idle");
+						setCredentialResult(null);
+					}}
 					result={credentialResult}
 					onPrepareRotation={
-						props.onIssueCredential ? prepareRotation : undefined
+						props.onIssueCredential && credentialResult.status === "accepted"
+							? prepareRotation
+							: undefined
 					}
 				/>
 			) : null}
@@ -564,7 +606,23 @@ function ApplicationDetails(props: ApplicationDetailsProps) {
 					<EmptyTitle>应用已停用</EmptyTitle>
 					<EmptyDescription>停用后不能再签发或轮换应用凭证。</EmptyDescription>
 				</Empty>
-			) : (
+			) : prepareFailure ? (
+				<Alert tone="warn" role="alert">
+					<AlertDescription>
+						无法核实登记结果。请保留请求 ID <code>{prepareFailure}</code>，
+						核对原交付记录及凭证列表后再创建新意图。
+					</AlertDescription>
+					<AlertAction>
+						<Button
+							type="button"
+							variant="outline"
+							onClick={() => setPrepareFailure(undefined)}
+						>
+							开始新交付意图
+						</Button>
+					</AlertAction>
+				</Alert>
+			) : !credentialResult ? (
 				<form
 					className="max-w-3xl space-y-5 border-border border-t pt-5"
 					onSubmit={submitCredential}
@@ -572,8 +630,7 @@ function ApplicationDetails(props: ApplicationDetailsProps) {
 					<div>
 						<h3 className="application-section-title">应用凭证元数据</h3>
 						<p className="mt-2 text-[13px] text-muted-foreground">
-							当前接口只返回元数据和投递状态。请先由管理员授予 recipient
-							获取材料的权限。
+							当前接口只返回元数据。接收者需要独立材料授权，并在交付期限内前往接收区。
 						</p>
 					</div>
 					<fieldset className="space-y-3">
@@ -714,11 +771,11 @@ function ApplicationDetails(props: ApplicationDetailsProps) {
 						{props.isIssuingCredential || submitting
 							? "正在提交…"
 							: operation === "issue"
-								? "签发应用凭证"
-								: "轮换应用凭证"}
+								? "登记签发意图"
+								: "登记轮换意图"}
 					</Button>
 				</form>
-			)}
+			) : null}
 		</div>
 	);
 }

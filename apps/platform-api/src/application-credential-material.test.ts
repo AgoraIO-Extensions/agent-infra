@@ -327,6 +327,45 @@ it("rejects ungranted or changed identities, cross-application access and caller
 		await sql`select id from platform.platform_api_credentials`,
 	).toHaveLength(0);
 });
+it("requires the browser origin and session at the material endpoint", async () => {
+	const intent = ApplicationCredentialMaterialMetadataV1Schema.parse(
+		await (await post(path, command)).json(),
+	);
+	const original = `${path}/${intent.attemptId}/receive`;
+	for (const [target, headers, status] of [
+		[original, { Origin: "https://different.example.test" }, 403],
+		[original, { Origin: publicOrigin, Authorization: "Bearer fixture" }, 401],
+		[`${path}/different-attempt/receive`, { Origin: publicOrigin }, 404],
+	] as const) {
+		const response = await fetch(`${origin}${target}`, {
+			method: "POST",
+			headers: {
+				Cookie: "fixture=recipient",
+				"Content-Type": "application/json",
+				...headers,
+			},
+			body: JSON.stringify({ schemaVersion: 1 }),
+		});
+		expect(response.status).toBe(status);
+		expect(await response.json()).not.toHaveProperty("material");
+	}
+	const metadata = ApplicationCredentialMaterialMetadataV1Schema.parse(
+		await (
+			await fetch(`${origin}${path}/${intent.attemptId}`, {
+				headers: { Cookie: "fixture=recipient" },
+			})
+		).json(),
+	);
+	expect(metadata).toMatchObject({
+		attemptId: intent.attemptId,
+		expiresAt: intent.expiresAt,
+		status: "delivery_pending",
+	});
+	expect(
+		await sql`select id from platform.platform_api_credentials`,
+	).toHaveLength(0);
+});
+
 it("refuses receiving after formal grant revocation", async () => {
 	const intent = ApplicationCredentialMaterialMetadataV1Schema.parse(
 		await (await post(path, command)).json(),

@@ -6,18 +6,10 @@ import { Timestamp } from "@/components/ui/timestamp";
 import type { TimestampStyle } from "@/lib/format-time";
 import { personalApiCredentialScopeLabels } from "../api-credentials/api-credentials.js";
 import { type DirectoryNames, DirectoryNameText } from "../directory-names.js";
-import type { ApplicationCredentialResponse } from "./application-management.js";
-
-const deliveryLabels: Record<
-	ApplicationCredentialResponse["delivery"]["status"],
-	string
-> = {
-	delivery_pending: "等待投递",
-	delivery_in_flight: "投递中",
-	accepted: "投递通道已接收",
-	failed: "投递失败",
-	unknown: "投递结果未知",
-};
+import {
+	type DeliveryMetadata,
+	deliveryLabels,
+} from "./application-credential-delivery.js";
 
 function dateLabel(
 	value: string | null,
@@ -32,16 +24,22 @@ export function ApplicationCredentialResult({
 	result,
 	names,
 	onPrepareRotation,
+	onRead,
+	readState,
+	onNewIntent,
 }: {
 	/** 签发或轮换成功后的焦点目标（G4-26）。 */
 	headingRef?: Ref<HTMLHeadingElement>;
-	result: ApplicationCredentialResponse;
+	result: DeliveryMetadata;
+	onRead: () => void;
+	readState: "idle" | "busy" | "failed";
+	onNewIntent: () => void;
 	/** 页面级目录读取结果，用于把接收用户显示为姓名。 */
 	names: DirectoryNames;
 	onPrepareRotation?: () => void;
 }) {
 	const headingId = useId();
-	const { metadata, delivery } = result;
+	const { recipient } = result;
 	return (
 		<section
 			aria-labelledby={headingId}
@@ -58,33 +56,26 @@ export function ApplicationCredentialResult({
 				</h3>
 				<Badge
 					tone={
-						delivery.status === "accepted"
+						result.status === "accepted"
 							? "green"
-							: delivery.status === "failed"
+							: result.status === "failed"
 								? "red"
 								: "gray"
 					}
 				>
-					{deliveryLabels[delivery.status]}
+					{deliveryLabels[result.status]}
 				</Badge>
 			</div>
 			<p role="status" className="text-muted-foreground text-sm">
-				{result.replayed
-					? "当前展示原请求的回执，未再次签发。"
-					: "凭证元数据已保存。"}{" "}
-				凭证材料通过受控通道投递，管理页面不会显示凭证值。
+				{result.replayed ? "当前展示原交付记录。" : "已读取交付记录。"} 请将应用
+				ID 和交付记录 ID 提供给接收者。
 			</p>
-			{delivery.status === "unknown" || delivery.status === "failed" ? (
-				// 失败用 role="alert"；结果未知时相邻的回执已在播报，这里不再设 live 角色。
-				<Alert
-					tone={delivery.status === "failed" ? "danger" : "warn"}
-					role={delivery.status === "failed" ? "alert" : undefined}
-				>
+			{result.status === "unknown" ||
+			result.status === "failed" ||
+			readState === "failed" ? (
+				<Alert tone="warn" role="alert">
 					<AlertDescription>
-						{delivery.status === "unknown"
-							? "无法确认材料是否已投递，请联系管理员核实原投递结果。"
-							: "材料投递失败，请联系管理员核实接收者授权和投递通道。"}{" "}
-						页面不会自动重发；轮换须由你明确提交。
+						请读取原交付记录和凭证列表核实结果。页面不会自动重发。
 					</AlertDescription>
 				</Alert>
 			) : null}
@@ -92,53 +83,49 @@ export function ApplicationCredentialResult({
 				<div>
 					<dt>凭证 ID</dt>
 					<dd>
-						<code>{metadata.credentialId}</code>
+						<code>{result.credentialId}</code>
 					</dd>
 				</div>
 				<div>
 					<dt>所属应用 ID</dt>
 					<dd>
-						<code>{metadata.applicationId}</code>
+						<code>{result.applicationId}</code>
 					</dd>
 				</div>
 				<div>
 					<dt>权限范围</dt>
 					<dd>
-						{metadata.scopes
+						{result.scopes
 							.map((scope) => personalApiCredentialScopeLabels[scope])
 							.join("、")}
 					</dd>
 				</div>
 				<div>
-					<dt>过期时间</dt>
-					<dd>{dateLabel(metadata.expiresAt, "无到期时间", "absolute")}</dd>
+					<dt>凭证到期时间</dt>
+					<dd>
+						{dateLabel(result.credentialExpiresAt, "无到期时间", "absolute")}
+					</dd>
 				</div>
 				<div>
-					<dt>签发时间</dt>
-					<dd>{dateLabel(metadata.createdAt, "未提供")}</dd>
-				</div>
-				<div>
-					<dt>最近使用</dt>
-					<dd>{dateLabel(metadata.lastUsedAt, "尚未使用")}</dd>
-				</div>
-				<div>
-					<dt>撤销时间</dt>
-					<dd>{dateLabel(metadata.revokedAt, "未撤销")}</dd>
+					<dt>交付截止</dt>
+					<dd>
+						<Timestamp value={result.expiresAt} style="absolute" />
+					</dd>
 				</div>
 				<div>
 					<dt>接收者</dt>
 					<dd>
-						{delivery.recipient.principalType === "user" ? (
+						{recipient.principalType === "user" ? (
 							<>
 								用户 ·{" "}
 								<DirectoryNameText
-									name={names.resolve(delivery.recipient.principalId)}
+									name={names.resolve(recipient.principalId)}
 									status={names.status}
 								/>
 							</>
 						) : (
 							<>
-								应用 · <code>{delivery.recipient.principalId}</code>
+								应用 · <code>{recipient.principalId}</code>
 							</>
 						)}
 					</dd>
@@ -146,21 +133,45 @@ export function ApplicationCredentialResult({
 				<div>
 					<dt>投递记录 ID</dt>
 					<dd>
-						<code>{delivery.attemptId}</code>
+						<code>{result.attemptId}</code>
 					</dd>
 				</div>
 				<div>
 					<dt>材料授权版本</dt>
 					<dd>
-						<code>{delivery.grantRevision}</code>
+						<code>{result.grantRevision}</code>
 					</dd>
 				</div>
 			</dl>
-			{onPrepareRotation && !metadata.revokedAt ? (
-				<Button type="button" variant="outline" onClick={onPrepareRotation}>
-					使用此凭证 ID 轮换
+			<div className="flex flex-wrap gap-2">
+				<Button
+					type="button"
+					variant="outline"
+					onClick={onRead}
+					focusableWhenDisabled={readState === "busy"}
+					disabled={readState === "busy"}
+				>
+					{readState === "busy" ? "正在核对…" : "核对原交付状态"}
 				</Button>
-			) : null}
+				{onPrepareRotation ? (
+					<Button
+						type="button"
+						variant="outline"
+						onClick={onPrepareRotation}
+						disabled={readState === "busy"}
+					>
+						使用此凭证 ID 轮换
+					</Button>
+				) : null}
+				<Button
+					type="button"
+					variant="outline"
+					onClick={onNewIntent}
+					disabled={readState === "busy"}
+				>
+					开始新交付意图
+				</Button>
+			</div>
 		</section>
 	);
 }
