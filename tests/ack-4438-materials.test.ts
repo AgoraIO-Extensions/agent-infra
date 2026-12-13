@@ -32,6 +32,9 @@ test("materials resumes the exact immutable side and reserves only remaining Sec
 	const created = new Map<string, object>();
 	const attempts: string[] = [];
 	let allowB = false;
+	let tlsReady = false;
+	const tlsName = "aa4438-mock-tls";
+	const nextKey = "aa4438-mock-tls-next";
 	const kube = (args: string[], raw?: object) => {
 		if (args[1] === "namespace") return namespaceUid;
 		if (args[1] === "resourcequota")
@@ -40,13 +43,53 @@ test("materials resumes the exact immutable side and reserves only remaining Sec
 				spec: { hard: { "count/secrets": "80" } },
 				status: {
 					hard: { "count/secrets": "80" },
-					used: { "count/secrets": String(76 + created.size) },
+					used: {
+						"count/secrets": String(75 + created.size + (tlsReady ? 3 : 0)),
+					},
 				},
 			});
-		if (args[1] === "secret")
+		if (args[1] === "certificate.cert-manager.io") {
+			return tlsReady
+				? JSON.stringify({
+						apiVersion: "cert-manager.io/v1",
+						kind: "Certificate",
+						metadata: {
+							name: tlsName,
+							namespace: "agent-infra-ext4425",
+							uid: namespaceUid,
+						},
+						spec: { secretName: tlsName },
+						status: { nextPrivateKeySecretName: nextKey },
+					})
+				: "";
+		}
+		if (args[1] === "secret") {
+			if (tlsReady && args[2] === nextKey)
+				return JSON.stringify({
+					name: nextKey,
+					namespace: "agent-infra-ext4425",
+					uid: namespaceUid,
+					labels: { "cert-manager.io/next-private-key": "true" },
+					ownerReferences: [
+						{
+							apiVersion: "cert-manager.io/v1",
+							kind: "Certificate",
+							name: tlsName,
+							uid: namespaceUid,
+							controller: true,
+						},
+					],
+				});
+			if (
+				tlsReady &&
+				(args[2] === tlsName || args[2] === "aa4438-mock-runtime-pull")
+			)
+				return "secret/" + args[2];
 			return created.has(args[2] ?? "")
 				? JSON.stringify(created.get(args[2] ?? ""))
 				: "";
+		}
+
 		const secret = raw as {
 			metadata: { name: string };
 			stringData: Record<string, string>;
@@ -104,6 +147,8 @@ test("materials resumes the exact immutable side and reserves only remaining Sec
 			),
 		/OWNERSHIP_MISMATCH/,
 	);
+	// Pull, TLS, a native rotation slot and A now use 79/80, leaving only B's slot.
+	tlsReady = true;
 	const resumed: typeof original = [];
 	stageMaterials(namespaceUid, paths, original, kube, (record) =>
 		resumed.push(record),

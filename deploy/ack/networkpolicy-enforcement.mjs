@@ -1957,6 +1957,7 @@ const historicalWorkerNetworkMappings = new Set([
 	"ef1219a2eeb956eeab82a5b89473db9e33b6500ece38d213a95a318ac176f7fb", // a193b63d
 	"883ef6dfe2209b9b390a4d2c8ea1035fb771ad7116a54f07571fb363ebca65fe", // 0a1e7aca / dbd7deb6
 	"d6d681ed8beff1619b2192df764e08a35a4a83438c815eb30af0504d499551d3", // 0c9b3767 / 52f57b43
+	"8232a3b0d7611c9e89facf2abc8a6c06a530d3830f1fac20af03320c0b541af8", // 9bd93116 (v0.1.27) / e6ca3fb2
 ]);
 
 function workerNetworkMapping(git, cwd, ref) {

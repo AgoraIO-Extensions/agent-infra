@@ -20,8 +20,10 @@ import {
 	repository,
 	resourceTypes,
 	restPath,
+	runtimePullSecret,
 	tlsName,
 } from "./external-service-acceptance/objects.ts";
+import { collectPullReviews, isolationCheckpointPattern, type PullReviewMatrix } from "./external-service-acceptance/pull-isolation.ts";
 
 export const receiverPermissionCommand = "receiver-permission-check";
 const workflowRef = repository + "/.github/workflows/deploy-production.yml@refs/heads/main";
@@ -38,7 +40,7 @@ type Operation = (Write | Access) & {
 	outcome: "not-run" | "authorization-denied" | "unexpected-allow" | "unverified";
 	httpStatus?: number;
 };
-type Identity = { mode: Mode; verified: boolean; operations: Operation[] };
+type Identity = { mode: Mode; verified: boolean; operations: Operation[]; pullIsolation?: PullReviewMatrix };
 export type ReceiverPermissionReceipt = {
 	namespace: typeof namespace;
 	namespaceUid?: string;
@@ -139,7 +141,7 @@ function plannedOperations(objects: Declaration[]): Operation[] {
 		for (const verb of ["update", "patch", "delete"] as const)
 			operations.push({ kind, name, verb, outcome: "not-run" });
 	}
-	const names = [materialName("a"), materialName("b"), tlsName];
+	const names = [materialName("a"), materialName("b"), tlsName, runtimePullSecret];
 	for (const name of names) operations.push({ kind: "Secret", verb: "get", name, outcome: "not-run" });
 	for (const verb of ["list", "watch"] as const) {
 		operations.push({ kind: "Secret", verb, outcome: "not-run" });
@@ -235,6 +237,8 @@ async function reviewSecret(client: Client, { verb, name }: Access) {
 }
 
 export async function checkReceiverPermissions(receipt: ReceiverPermissionReceipt, phase: string, env: NodeJS.ProcessEnv): Promise<ResultCode | undefined> {
+	const checkpoint = env.ACK_4438_ISOLATION_CHECKPOINT;
+	if (checkpoint && !isolationCheckpointPattern.test(checkpoint)) return "DEPLOY_RECEIVER_SOURCE_INVALID";
 	const tree = receiverPermissionExecutorSource(phase, env);
 	if (!tree) return "DEPLOY_RECEIVER_SOURCE_INVALID";
 	receipt.tree = tree;
@@ -296,6 +300,18 @@ export async function checkReceiverPermissions(receipt: ReceiverPermissionReceip
 				break;
 			}
 		}
+		if (identity.operations.every(({ outcome }) => outcome === "authorization-denied")) {
+			try {
+				identity.pullIsolation = await collectPullReviews(actors[index]!, async (declaration) => {
+					const resource = declaration.kind === "SelfSubjectReview" ? "selfsubjectreviews" : "selfsubjectaccessreviews";
+					const response = await client("POST", `/apis/${declaration.apiVersion}/${resource}`, declaration);
+					return response.code === 201 ? response.object ?? {} : {};
+				});
+				if (identity.pullIsolation && checkpoint) identity.pullIsolation.checkpoint = checkpoint;
+			} catch {
+				// The regular permission rows still record the observed results.
+			}
+		}
 	}
 
 	// Preserve the actual observations on drift, while withholding a successful receipt.
@@ -307,4 +323,5 @@ export async function checkReceiverPermissions(receipt: ReceiverPermissionReceip
 	const operations = receipt.identities.flatMap(identity => identity.operations);
 	if (operations.some(row => row.outcome === "unexpected-allow")) return "DEPLOY_RECEIVER_UNEXPECTED_ACCESS";
 	if (operations.some(row => row.outcome !== "authorization-denied")) return "DEPLOY_RECEIVER_AUTHORIZATION_UNVERIFIED";
+	if (receipt.identities.some(({ pullIsolation }) => !pullIsolation)) return "DEPLOY_RECEIVER_AUTHORIZATION_UNVERIFIED";
 }

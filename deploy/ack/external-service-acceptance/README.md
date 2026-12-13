@@ -18,7 +18,8 @@
 | Certificate | `aa4438-mock-tls`，SAN 恰好为这两个主机 |
 | TLS Secret | `aa4438-mock-tls`，由 cert-manager 签发和续订 |
 | 应用 ConfigMap | `aa4438-mock-receiver`，只保存公开代码，以内容摘要核对 |
-| NetworkPolicy | `aa4438-mock-receiver`，只选中两个专用 Deployment 的 Pod。入站固定原 Ingress Controller 的 namespace、Pod selector 及接收端 TCP 端口，出站默认拒绝，仅按需放行固定集群 DNS 目标和端口 |
+| NetworkPolicy | `aa4438-mock-receiver`，选中两个专用 Deployment 和合成冷启动 Pod。入站固定原 Ingress Controller 的 namespace、Pod selector 及接收端 TCP 端口，出站默认拒绝，仅按需放行固定集群 DNS 目标和端口 |
+| 节点拉取 Secret | `aa4438-mock-runtime-pull`，原安装者供应，仅用于固定镜像拉取 |
 | 认证 Secret | `aa4438-mock-a-auth` 与 `aa4438-mock-b-auth`，安装者逐侧装配 |
 
 服务仅使用 ClusterIP。每个 Ingress 只转发到同侧 Service；共享双 SAN
@@ -84,7 +85,7 @@ aa4439、生产 Sub2API 或其他 Agent 的资源。
 每种身份核对六类合成对象创建，以及九个对象的 update、patch 和 delete。
 合成替换样本包含固定版本字段，以满足更新请求结构。对象缺失和版本冲突均不能签收拒绝。
 所有对象写请求仅使用服务端 dry-run。材料权限通过 SelfSubjectAccessReview
-核对三个具名 GET、namespace LIST/WATCH 和三个各自按 `metadata.name` 过滤的 LIST/WATCH。
+核对四个具名 GET、namespace LIST/WATCH 和四个各自按 `metadata.name` 过滤的 LIST/WATCH。
 请求只访问授权审查 API。
 
 Plan 的 `deploy-plan-receipt-<attempt>` 保留固定目标、两种身份模式、派单源码、
@@ -424,14 +425,114 @@ handoff_sha256=$(jq -er '.sha256' "$handoff_receipt")
    写入回执后再验证。按验证回执中的 `declarationDigest` 和 `runtimePolicy`，
    与原 `namespaceUid` 一起设置新的初始 `ACK_4438_INSTALLATION`，先跑
    `status`。按原现场门禁重新取证后再登记权限、网络和材料摘要。
-4. 发布 Agent 用已验证的私有引用和原虚拟节点放置跑无材料的冷启动对照。
-   覆盖 A/B 原落点和原四个候选虚拟节点，记录实际调度位置、架构、容器
-   `imageID`、Ready 状态及原生日志中的错误类别。由安装者沿原网络步骤
-   用同一放置与受审端口核对 Ingress Controller 允许、其他来源拒绝和未放行
-   出站拒绝。为每个临时对象记录 CREATE 返回的 UID，按该 UID 作删除前置条件，
-   清理后回读缺失。拉取超时、架构不符、无法观测 Ready、网络对照不完整或
-   回执缺失时保持恢复入口停用。保留 OCI 同步、ECI 冷启动、网络允许和拒绝及最终
-   A/B restore、TLS、API 的独立证据。
+
+### 固定拉取材料与冷启动
+
+原集群安装者沿 [#4506 已有供应记录](https://github.com/AgoraIO-Extensions/agent-infra/issues/4506)，
+从私有 Helm 的原受保护 `agent-infra/.secrets/prod/external/harbor-dockerconfig.json`
+读取现有 Harbor 认证。引用原路径，由安装者从原受保护 checkout 只读打开。文件、目录和符号链接按原路径校验，新回执使用私有权限。Registry 前缀和固定
+receiver 仓库的实际 pull 授权与正式同步回执同时核对。供应程序在内存中将同源认证条目
+定向到固定 receiver 仓库，接收 Secret 的值走 API 标准输入。原凭据的实际 Registry
+权限范围见 [只读授权回执](https://github.com/AgoraIO-Extensions/agent-infra/issues/5552#issuecomment-7658677819)。
+
+原安装者在原单一写入窗口，从受保护 main 运行以下步骤。保留原 18 项来源、最终交接
+与独立日志。从原已评审四个源记录按原顺序提取具名 ECI 节点至安装者私有 JSON 数组。
+`ACK_4438_RUNTIME`、`ACK_4438_RUNTIME_PREFIX` 与 `ACK_4438_REVIEWED_SHA` 沿用
+固定制品步骤的公开绑定。
+
+1. 先产生具名隔离 Policy/Binding 声明。核对声明，用原安装权限逐个独占创建，
+   保存原生响应，等待各 Policy 已观测该 generation 且类型检查无 warning。
+   原文件和新回执均位于原安装者持有的私有目录。
+
+   ```bash
+   set -euo pipefail
+   umask 077
+   set -o noclobber
+   material_tool=deploy/ack/external-service-acceptance/materials.ts
+   fixed_inputs=("$original_caller_receipt" "$protected_eci_nodes" "$owner_id" "$repository_id")
+   node "$material_tool" plan-pull-guard "${fixed_inputs[@]}" "$protected_guard_plan"
+   ```
+
+   原安装者回读同名状态，按评审过的声明逐个创建并留存对应原生响应。核对生效后运行以下命令。
+
+   ```bash
+   node "$material_tool" pull-isolation-inputs "${fixed_inputs[@]}" "$protected_isolation_inputs"
+   ```
+
+2. 在集群仍缺具名拉取材料时，核对各类 Binding 的实际服务端拒绝和存量引用。
+   从 `pull-isolation-inputs` 的结果读取 `checkpoint`。将原值传给正式
+   `receiver-permission-check` 的 `receiver_isolation_checkpoint` 和恢复
+   `status` 的 `pull-isolation-checkpoint`。使用同一安装窗口内受保护 main
+   的运行回执。普通身份也在该窗口核对，并在其私有身份回执附上该摘要。
+   按固定请求顺序保留实际 `SelfSubjectReview` 和每个 `SelfSubjectAccessReview` 的 API 响应。
+   采集 `restore`、直接 `production`、`productionDelegate` 及
+   `ordinary`（该 namespace 的 default ServiceAccount）四个实际身份。旧
+   production 授权与现用直接 OIDC 使用同一主体。正式生产 Plan 在两种身份的
+   `receiverPermissions.identities[].pullIsolation` 附上经过回显核对的授权结果。
+   用初始 18 项绑定先执行专用恢复工作流的 `status`，取其 `pullIsolation`。
+   保留这三份身份回执对应的具名运行、attempt 和源码。普通身份沿原安装通道核对 API 回显。
+   对实际可接触该命名空间的其他
+   相关无权路径，同样先检查直接读、改写、准入和间接消费。任一意外允许或来源
+   不明时停止。将身份响应和审查响应分别放入私有 JSON 的
+   `.actors.<role>.identity` 与 `.actors.<role>.reviews`，带入同一窗口的
+   `namespaceUid`、`guardSha256` 和 `authorizationSha256`。
+   具名授权回执须自带原 `checkpoint`。供给和探针规划重新读取各具名
+   Policy/Binding 和 RBAC，摘要变动后在同一入口重新取证。首次供应前复验各类
+   准入和已有引用。各项
+   具名材料的实时存在状态和配额版本写入供给前回执。将已占用的对象只计一次，
+   给缺少的拉取、两侧应用认证和 TLS 留出槽位。按原 Certificate 的状态、UID
+   和临时 Secret 归属判断签发或轮换槽位是否已占用。
+
+3. 沿下列固定入口供给 `aa4438-mock-runtime-pull`。保留脱敏材料回执，
+   包含原 namespace UID、具名 Secret UID/RV、同步回执摘要及隔离摘要。
+   值、类型、`immutable: true`、归属或版本无法确认时停止。写入结果不明时沿
+   原 ACK 记录核对原生创建响应和当前对象。
+
+   ```bash
+   node "$material_tool" stage-pull "${fixed_inputs[@]}" "$protected_pull_receipt" \
+     "$protected_isolation_receipt" "$protected_harbor_config"
+   ```
+
+   已有同名 Secret 且需刷新隔离时，保留原创建回执，以该回执重新取得检查摘要。
+   程序回读同一 UID，并用带 UID 和缺 UID 的 DELETE 服务端 dry-run 复验
+   Secret 策略。取得本轮四份授权回执后，在新路径保存更新后的绑定。
+
+   ```bash
+   node "$material_tool" pull-isolation-inputs "${fixed_inputs[@]}" \
+     "$protected_new_isolation_inputs" "$protected_pull_receipt"
+   node "$material_tool" stage-pull "${fixed_inputs[@]}" "$protected_new_pull_receipt" \
+     "$protected_new_isolation_receipt" "$protected_harbor_config" "$protected_pull_receipt"
+   ```
+
+   刷新回执沿用原创建 UID 和资源版本，并绑定本轮隔离摘要。后续探针规划和恢复
+   安装绑定使用当前回执。
+
+4. 用上文原 18 项的 Policy 接续步骤，命令改用 `plan-pull-policy` 和
+   `verify-pull-policy`。到 `handoff_sha256` 的参数相同。计划随后传
+   新计划输出、`-` 和原镜像 Policy 写入回执（若缺则传 `-`）。
+   验证随后传新验证回执输出、本次原生 Policy 写入、原镜像 Policy 写入
+   （若缺则传 `-`）、写前计划。保留完整旧 spec 和 UID/RV/generation
+   前置、服务端 dry-run、原生写入及同代读回。其余 17 项漂移或具名探针
+   未清理时停止。将验证回执与脱敏材料回执分别登记至
+   `ACK_4438_INSTALLATION` 的原声明回执字段和 `pullMaterial`。
+   先走 `status`，完成下述现场回执后才启用 `restore`。
+
+5. 发布 Agent 组织四节点冷启动。原安装者用 `plan-pull-probes` 生成逐节点
+   具名 Pod，参数同上，输出后依次附脱敏拉取回执和原隔离证明路径。逐条从该私有 JSON 的
+   `.pods` 取受审声明，用原安装 kubeconfig 创建。每轮回读实际节点、架构、
+   `imageID`、容器 Ready 及拉取结果。探针仅暴露 Pod IP 的 TCP 8080
+   `GET /readyz`。从原 Ingress Controller 验证健康允许，从原非允许源
+   验证拒绝。沿原网络步骤在同放置的对照验证受审 Ingress Controller
+   Service 目标可连接，再检查探针的 `EGRESS_TIMEOUT` 或
+   `EGRESS_ERROR` 及策略同效。任一允许对照失败、节点不符、拉取
+   失败、未就绪或无数据面证据，保持恢复入口停用。
+
+   每轮保存 CREATE 原生 UID 并用该 UID 清理。向固定 Pod DELETE 路径
+   提交 `v1/DeleteOptions`，在 `preconditions.uid` 传入本轮创建 UID。
+   原生 GET 确认缺失后才做下一轮。拉取 Secret 本身清理同样仅由
+   原安装者在 A/B 和探针均确认不再使用后，沿固定 Secret DELETE 路径
+   以原创建 UID 作前置条件。制品同步、四节点冷启动、网络、
+   A/B 恢复、TLS 和 API 各留现场证据。
 
 ### 发布与验收
 

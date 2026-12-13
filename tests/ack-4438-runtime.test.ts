@@ -1,15 +1,46 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { verifyRuntimeForOperation } from "../deploy/ack/external-service-acceptance/executor.ts";
+import { installedNamespaceUid } from "../deploy/ack/external-service-acceptance/bootstrap.ts";
 import {
+	readInstallation,
+	statusUsesHistoricalDeclaration,
+	verifyRuntimeForOperation,
+} from "../deploy/ack/external-service-acceptance/executor.ts";
+import {
+	existingPullConsumer,
+	pullQuota,
+} from "../deploy/ack/external-service-acceptance/materials.ts";
+import {
+	digest as declarationDigest,
 	declaredObjects,
+	namespace,
+	runtimePullSecret,
 	sha256,
+	tlsName,
 } from "../deploy/ack/external-service-acceptance/objects.ts";
+import {
+	collectPullReviews,
+	pullIsolationCheckpoint,
+	pullReviewDeclarations,
+	verifyPullIsolation,
+} from "../deploy/ack/external-service-acceptance/pull-isolation.ts";
+import {
+	readHarborSource,
+	stagePullMaterial,
+} from "../deploy/ack/external-service-acceptance/pull-material.ts";
 import { receiverRuntime } from "../deploy/ack/external-service-acceptance/runtime.ts";
 
 const sourceSha = "a".repeat(40);
@@ -282,4 +313,435 @@ test("executor persists separately redacted publication and mirror timeouts", (t
 		});
 		assert.ok(!written.includes(prefix));
 	}
+});
+
+test("restoration consumes only the fixed pull receipt with its mirrored image", () => {
+	const { env, reader } = fixture();
+	const runtime = receiverRuntime(env, sourceSha, reader);
+	const digest = (byte: string) => byte.repeat(64);
+	const prior = declaredObjects(undefined, runtime.image);
+	const candidate = declaredObjects(undefined, runtime.image, true);
+	const binding = {
+		namespaceUid: installedNamespaceUid,
+		declarationDigest: candidate.declarationDigest,
+		accessReceiptSha256: digest("a"),
+		networkReceiptSha256: digest("b"),
+		networkControllerDigest: digest("c"),
+		materialReceiptSha256: digest("d"),
+		pullMaterial: {
+			name: runtimePullSecret,
+			namespaceUid: installedNamespaceUid,
+			uid: "71324d7e-76f3-48bf-b6ec-0450fd9e0c81",
+			resourceVersion: "5",
+			runtime: declarationDigest(runtime.image),
+			mirrorReceiptSha256: runtime.mirrorReceiptSha256,
+			isolation: digest("e"),
+		},
+	};
+	const install = (
+		state: object,
+		operation: "restore" | "status" = "restore",
+	) =>
+		readInstallation(
+			{ ACK_4438_INSTALLATION: JSON.stringify(state) },
+			operation,
+			undefined,
+			runtime,
+		);
+	assert.deepEqual(install(binding).candidate.objects, candidate.objects);
+	assert.equal(
+		install(
+			{
+				...binding,
+				pullMaterial: undefined,
+				declarationDigest: prior.declarationDigest,
+			},
+			"status",
+		).candidate.declarationDigest,
+		prior.declarationDigest,
+	);
+	assert.throws(
+		() =>
+			install({
+				...binding,
+				pullMaterial: undefined,
+				declarationDigest: prior.declarationDigest,
+			}),
+		/PULL_MATERIAL_RECEIPT_REQUIRED/u,
+	);
+	for (const changed of [
+		{ name: "unexpected" },
+		{ namespaceUid: "71324d7e-76f3-48bf-b6ec-0450fd9e0c81" },
+		{ runtime: digest("f") },
+		{ mirrorReceiptSha256: digest("a") },
+		{ extra: "anything" },
+	])
+		assert.throws(
+			() =>
+				install({
+					...binding,
+					pullMaterial: { ...binding.pullMaterial, ...changed },
+				}),
+			/PULL_MATERIAL_RECEIPT_REQUIRED/u,
+		);
+});
+
+test("pull supply checks isolation and synthetic creation before reading the protected source", async () => {
+	const { env, reader } = fixture();
+	const runtime = receiverRuntime(env, sourceSha, reader);
+	const trace: string[] = [];
+	const auth = Buffer.from("synthetic:review").toString("base64");
+	const secret = JSON.stringify({
+		auths: { "registry.example.test": { auth } },
+	});
+	let live: ReturnType<typeof create> | undefined;
+	let blocked = false;
+	let drift = false;
+	let checkpoint = "a";
+	function create(
+		object: object,
+		dryRun: boolean,
+	): ReturnType<Parameters<typeof stagePullMaterial>[2]["create"]> {
+		trace.push(dryRun ? "synthetic" : "create");
+		const { stringData, ...request } = object as ReturnType<
+			Parameters<typeof stagePullMaterial>[2]["create"]
+		> & { stringData: Record<string, string> };
+		const response = {
+			...request,
+			metadata: {
+				...request.metadata,
+				resourceVersion: "31",
+				uid: "71324d7e-76f3-48bf-b6ec-0450fd9e0c81",
+			},
+			data: {
+				".dockerconfigjson": Buffer.from(
+					stringData[".dockerconfigjson"],
+				).toString("base64"),
+			},
+		};
+		if (!dryRun) live = response;
+		return response;
+	}
+	const io = {
+		protect() {
+			trace.push("isolation");
+			if (blocked) throw new Error("blocked");
+			return (drift && trace.includes("registry") ? "b" : checkpoint).repeat(
+				64,
+			);
+		},
+		quota() {
+			trace.push("quota");
+		},
+		read() {
+			trace.push("read");
+			return live;
+		},
+		source() {
+			trace.push("source");
+			return secret;
+		},
+		registry: async (image: string, actual: string) => {
+			assert.equal(image, runtime.image);
+			assert.equal(actual, auth);
+			trace.push("registry");
+		},
+		create,
+	};
+	blocked = true;
+	await assert.rejects(
+		stagePullMaterial(runtime.image, runtime.mirrorReceiptSha256, io),
+		/blocked/u,
+	);
+	assert.deepEqual(trace.splice(0), ["isolation"]);
+	blocked = false;
+	drift = true;
+	await assert.rejects(
+		stagePullMaterial(runtime.image, runtime.mirrorReceiptSha256, io),
+		/ISOLATION_DRIFT/u,
+	);
+	assert.deepEqual(trace.splice(0), [
+		"isolation",
+		"read",
+		"quota",
+		"synthetic",
+		"source",
+		"registry",
+		"isolation",
+	]);
+	drift = false;
+	const receipt = await stagePullMaterial(
+		runtime.image,
+		runtime.mirrorReceiptSha256,
+		io,
+	);
+	assert.deepEqual(trace.splice(0), [
+		"isolation",
+		"read",
+		"quota",
+		"synthetic",
+		"source",
+		"registry",
+		"isolation",
+		"quota",
+		"create",
+		"read",
+	]);
+	assert.equal(receipt.name, runtimePullSecret);
+	assert.equal(JSON.stringify(receipt).includes(auth), false);
+	assert.deepEqual(
+		JSON.parse(
+			Buffer.from(live!.data[".dockerconfigjson"], "base64").toString("utf8"),
+		),
+		{
+			auths: { [prefix + "/" + name]: { auth } },
+		},
+	);
+	assert.deepEqual(
+		await stagePullMaterial(
+			runtime.image,
+			runtime.mirrorReceiptSha256,
+			io,
+			receipt,
+		),
+		receipt,
+	);
+	trace.splice(0);
+	checkpoint = "c";
+	const renewed = await stagePullMaterial(
+		runtime.image,
+		runtime.mirrorReceiptSha256,
+		io,
+		receipt,
+	);
+	assert.deepEqual(renewed, { ...receipt, isolation: checkpoint.repeat(64) });
+	assert.equal(receipt.isolation, "a".repeat(64));
+	assert.deepEqual(trace.splice(0), [
+		"isolation",
+		"read",
+		"quota",
+		"source",
+		"registry",
+		"isolation",
+		"read",
+	]);
+	blocked = true;
+	await assert.rejects(
+		stagePullMaterial(runtime.image, runtime.mirrorReceiptSha256, io, receipt),
+		/blocked/u,
+	);
+	blocked = false;
+	const originalUid = live!.metadata.uid;
+	live!.metadata.uid = installedNamespaceUid;
+	await assert.rejects(
+		stagePullMaterial(runtime.image, runtime.mirrorReceiptSha256, io, receipt),
+		/OWNERSHIP_MISMATCH/u,
+	);
+	live!.metadata.uid = originalUid;
+
+	await assert.rejects(
+		stagePullMaterial(runtime.image, runtime.mirrorReceiptSha256, io),
+		/OWNERSHIP_MISMATCH/u,
+	);
+});
+
+test("installer material isolation binds live revisions and all native authorization targets", () => {
+	const guard = "a".repeat(64);
+	const auth = "b".repeat(64);
+	const actors = { first: "receiver", second: "production" };
+	const proof = {
+		namespaceUid: installedNamespaceUid,
+		guardSha256: guard,
+		authorizationSha256: auth,
+		actors: Object.fromEntries(
+			Object.entries(actors).map(([role, username]) => [
+				role,
+				{
+					checkpoint: pullIsolationCheckpoint(guard, auth),
+					identity: {
+						apiVersion: "authentication.k8s.io/v1",
+						kind: "SelfSubjectReview",
+						status: { userInfo: { username } },
+					},
+					reviews: pullReviewDeclarations().map((request) => ({
+						...request,
+						status: { allowed: false },
+					})),
+				},
+			]),
+		),
+	};
+	assert.match(
+		verifyPullIsolation(proof, guard, auth, actors),
+		/^[0-9a-f]{64}$/u,
+	);
+	assert.throws(
+		() => verifyPullIsolation(proof, auth, auth, actors),
+		/UNVERIFIED/u,
+	);
+	assert.throws(
+		() => verifyPullIsolation(proof, guard, guard, actors),
+		/UNVERIFIED/u,
+	);
+	const changed = structuredClone(proof);
+	delete changed.actors.first.reviews[3].spec.resourceAttributes.fieldSelector;
+	assert.throws(
+		() => verifyPullIsolation(changed, guard, auth, actors),
+		/UNVERIFIED/u,
+	);
+});
+
+test("status uses the original declaration even with the configured synchronized image", () => {
+	const { env } = fixture();
+	const historical = {
+		namespaceUid: installedNamespaceUid,
+		declarationDigest: declaredObjects().declarationDigest,
+	};
+	const setting = (binding: object) => ({
+		...env,
+		ACK_4438_INSTALLATION: JSON.stringify(binding),
+	});
+	assert.equal(
+		statusUsesHistoricalDeclaration(setting(historical), "status"),
+		true,
+	);
+	assert.equal(
+		statusUsesHistoricalDeclaration(setting(historical), "restore"),
+		false,
+	);
+	assert.equal(
+		statusUsesHistoricalDeclaration(
+			setting({ ...historical, runtimePolicy: {} }),
+			"status",
+		),
+		false,
+	);
+	assert.equal(
+		readInstallation(setting(historical), "status", undefined).candidate
+			.declarationDigest,
+		historical.declarationDigest,
+	);
+});
+
+test("native pull authorization checks the same API actor before and after preserving responses", async () => {
+	const identity = {
+		apiVersion: "authentication.k8s.io/v1",
+		kind: "SelfSubjectReview",
+		status: { userInfo: { username: "real" } },
+	};
+	let identities = 0;
+	let reviews = 0;
+	const request: Parameters<typeof collectPullReviews>[1] = async (
+		declaration,
+	) => {
+		if (declaration.kind === "SelfSubjectReview") {
+			identities++;
+			return identity;
+		}
+		reviews++;
+		return {
+			...declaration,
+			status: { allowed: false, denied: true, reason: "internal-only" },
+		};
+	};
+	assert.equal(await collectPullReviews("other", request), undefined);
+	assert.equal(reviews, 0);
+	const expected = await collectPullReviews("real", request);
+	assert.equal(identities, 3);
+	assert.equal(reviews, 10);
+	assert.equal(expected?.reviews?.[0].status?.denied, true);
+	assert.equal(JSON.stringify(expected).includes("internal-only"), false);
+	assert.equal(
+		await collectPullReviews("real", async (declaration) => {
+			const response = await request(declaration);
+			return declaration.kind === "SelfSubjectReview" && reviews === 20
+				? { ...identity, status: { userInfo: { username: "changed" } } }
+				: response;
+		}),
+		undefined,
+	);
+});
+
+test("the original Helm layout permits read-only source consumption without moving the file", (t) => {
+	const directory = realpathSync(mkdtempSync(join(tmpdir(), "pull-source-")));
+	t.after(() => rmSync(directory, { recursive: true, force: true }));
+	const parent = join(directory, "agent-infra", ".secrets", "prod", "external");
+	const path = join(parent, "harbor-dockerconfig.json");
+	mkdirSync(parent, { recursive: true, mode: 0o755 });
+	const data = JSON.stringify({ auths: {} });
+	writeFileSync(path, data, { mode: 0o644 });
+	assert.equal(readHarborSource(path), data);
+	const original = join(parent, "original.json");
+	writeFileSync(original, data);
+	rmSync(path);
+	symlinkSync(original, path);
+	assert.throws(() => readHarborSource(path), /SOURCE_MISMATCH/u);
+});
+
+test("pull quota reserves only the original certificate's missing temporary material", () => {
+	const certificate = {
+		apiVersion: "cert-manager.io/v1",
+		kind: "Certificate",
+		metadata: { namespace, name: tlsName, uid: installedNamespaceUid },
+		spec: { secretName: tlsName },
+		status: { nextPrivateKeySecretName: "certificate-next" },
+	};
+	const temporary = {
+		namespace,
+		name: "certificate-next",
+		uid: "71324d7e-76f3-48bf-b6ec-0450fd9e0c81",
+		labels: { "cert-manager.io/next-private-key": "true" },
+		ownerReferences: [
+			{
+				apiVersion: certificate.apiVersion,
+				kind: certificate.kind,
+				name: tlsName,
+				uid: certificate.metadata.uid,
+				controller: true,
+			},
+		],
+	};
+	let present = true;
+	const io = (args: string[]) => {
+		switch (args[1]) {
+			case "namespace":
+				return installedNamespaceUid;
+			case "resourcequota":
+				return JSON.stringify({
+					metadata: { resourceVersion: "10" },
+					status: {
+						hard: { "count/secrets": "80" },
+						used: { "count/secrets": "79" },
+					},
+					spec: { hard: { "count/secrets": "80" } },
+				});
+			case "certificate.cert-manager.io":
+				return JSON.stringify(certificate);
+			case "secret":
+				if (args[2] === temporary.name)
+					return present ? JSON.stringify(temporary) : "";
+				return args[2] === runtimePullSecret ? "" : "secret/" + args[2];
+			default:
+				throw new Error("unexpected");
+		}
+	};
+	assert.equal(pullQuota(installedNamespaceUid, io).requestedHard, 80);
+	present = false;
+	assert.equal(pullQuota(installedNamespaceUid, io).requestedHard, 81);
+	present = true;
+	temporary.ownerReferences[0].uid = temporary.uid;
+	assert.throws(
+		() => pullQuota(installedNamespaceUid, io),
+		/TLS_OWNERSHIP_MISMATCH/u,
+	);
+	assert.equal(
+		existingPullConsumer({
+			template: { spec: { imagePullSecrets: [{ name: runtimePullSecret }] } },
+		}),
+		true,
+	);
+	assert.equal(
+		existingPullConsumer({ imagePullSecrets: [{ name: "other" }] }),
+		false,
+	);
 });
