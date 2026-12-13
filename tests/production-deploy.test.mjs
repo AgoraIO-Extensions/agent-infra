@@ -3246,7 +3246,7 @@ test("earlier failed and unknown attempts are measured again and adopted by the 
 	assert.match(attempts[2].adoptedArchiveSha256, /^[a-f0-9]{64}$/u);
 });
 
-test("three attempts in 24 hours stop Plan and Apply with a public code until the oldest leaves the window", (t) => {
+test("ten attempts in 24 hours stop Plan and Apply with a public code until the oldest leaves the window", (t) => {
 	const key = measurementTupleKey(fixtureMeasurementTuple);
 	const limited = (h, startedAt) =>
 		seedLedger(
@@ -3254,9 +3254,10 @@ test("three attempts in 24 hours stop Plan and Apply with a public code until th
 			{
 				...otherRecord(productionPreflightCutoverBoundary),
 				[key]: {
-					attempts: [90, 91, 92].map((run) =>
-						previousAttempt(run, startedAt + run, { outcome: "failed" }),
-					),
+					attempts: Array.from({ length: 10 }, (_, index) => {
+						const run = 90 + index;
+						return previousAttempt(run, startedAt + run, { outcome: "failed" });
+					}),
 				},
 			},
 			2,
