@@ -3230,7 +3230,10 @@ describe("Conversation Worker dispatch", () => {
 						hostSessionRef: "host-session-conversation-1",
 						executionId: "execution-1",
 						outcome: "found",
-						status: revoked ? "completed" : "running",
+						status:
+							revoked && renewAuthorization.mock.calls.length > 0
+								? "completed"
+								: "running",
 					};
 				},
 				renewAuthorization,
