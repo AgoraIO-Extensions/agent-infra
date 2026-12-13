@@ -5,6 +5,7 @@ import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import type {
 	TemplatePublicationBindingV1,
+	TemplatePublicationDeploymentBindingV1,
 	TemplatePublicationStatusV1,
 } from "../../packages/contracts/src/pilot/template-publication.ts";
 import type { TemplatePublicationServiceKeyV1 } from "../../packages/platform-core/src/template-publication-service.ts";
@@ -63,7 +64,9 @@ type PublicationCommand =
 	| "status"
 	| "prepared-status"
 	| "predecessor-status"
-	| "activate";
+	| "activate"
+	| "prepare"
+	| "binding";
 type PublicationSummary = Pick<
 	TemplatePublicationStatusV1,
 	"publicationId" | "status" | "counts"
@@ -71,11 +74,13 @@ type PublicationSummary = Pick<
 type PublicationPhaseResult =
 	| PublicationSummary
 	| TemplatePublicationStatusV1
-	| { waitingForWorker: true };
+	| { waitingForWorker: true }
+	| { bound: true };
 type PhaseRequest = (
 	command: PublicationCommand,
 	item: PublicationPlanItem,
 	cursor?: string | null,
+	signal?: AbortSignal,
 ) => Promise<PublicationPhaseResult>;
 type CurrentKey = () => Promise<TemplatePublicationServiceKeyV1>;
 type PublicationAuthentication = {
@@ -89,7 +94,11 @@ type PublicationTransport = {
 };
 type PublicationPhaseOptions = {
 	config: {
-		loadBinding: (id: string) => Promise<TemplatePublicationBindingV1>;
+		loadBinding: (
+			id: string,
+		) => Promise<
+			TemplatePublicationBindingV1 | TemplatePublicationDeploymentBindingV1
+		>;
 		serviceAuthentication: PublicationAuthentication;
 	};
 	publicationFetch?: (origin: URL) => Promise<typeof fetch | undefined>;
@@ -98,9 +107,20 @@ type PublicationPhaseOptions = {
 		fetch?: typeof fetch;
 	}) => PublicationTransport;
 	parseStatus: (value: unknown) => TemplatePublicationStatusV1;
+	/** Audit facts the deploy executor sends when it prepares (workflow Spec §10.3.3). */
+	deployment?: PublicationDeployment;
 };
 const publicationIdPattern = /^(?!\.{1,2}$)[A-Za-z0-9._~-]{1,128}$/u;
 const cursorPattern = /^target-[a-f0-9]{64}$/u;
+/** Public facts of the production deploy run that authorizes its catalog's publications (workflow Spec §10.3.3). */
+export type PublicationDeployment = {
+	run: string;
+	attempt: string;
+	approval: string;
+	version: string;
+};
+// Workflow Spec §10.3.3: the deploy executor confirms each preparation within 5 minutes, requests included.
+export const publicationPrepareWait = { intervalMs: 10_000, budgetMs: 300_000 } as const;
 
 function catalog(
 	values: HelmValues,
@@ -368,9 +388,42 @@ async function verifyPredecessor(
 	} while (cursor !== null);
 }
 function requireStatus(result: PublicationPhaseResult): PublicationSummary {
-	if ("waitingForWorker" in result)
+	if ("waitingForWorker" in result || "bound" in result)
 		throw new Error("publication status missing");
 	return result;
+}
+
+async function readable(read: () => Promise<PublicationPhaseResult>) {
+	try {
+		return requireStatus(await read());
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Retries every interval under one deadline that also bounds each request, and stops with the fixed
+ * code once it has passed; a result that arrives after the deadline is not confirmed.
+ */
+async function waitFor<T>(
+	attempt: (signal: AbortSignal) => Promise<T>,
+	wait: (milliseconds: number) => Promise<unknown>,
+	code: string,
+	now: () => number,
+): Promise<T> {
+	const deadline = now() + publicationPrepareWait.budgetMs;
+	for (;;) {
+		let result: { value: T } | undefined;
+		try {
+			result = {
+				value: await attempt(AbortSignal.timeout(Math.max(1, deadline - now()))),
+			};
+		} catch {}
+		const remaining = deadline - now();
+		if (remaining <= 0) throw new Error(code);
+		if (result) return result.value;
+		await wait(Math.min(publicationPrepareWait.intervalMs, remaining));
+	}
 }
 
 export async function runPublicationPhase(
@@ -378,20 +431,62 @@ export async function runPublicationPhase(
 	plan: PublicationPlanItem[],
 	request: PhaseRequest,
 	wait: (milliseconds: number) => Promise<unknown> = sleep,
+	deploy = false,
+	now: () => number = Date.now,
 ) {
 	if (!["check", "activate", "status"].includes(phase))
 		throw new Error("invalid publication phase");
 	const results = [];
 	for (const item of plan) {
 		if (item.retiring && phase === "activate") continue;
-		let result = requireStatus(
-			await request(
-				phase === "check" && (item.change || item.replacing)
-					? "prepared-status"
-					: "status",
-				item,
-			),
-		);
+		// Workflow Spec §10.3.3: the production deploy itself authorizes its catalog's publications.
+		// It prepares a record that is still absent and activates a prepared one under the same ID.
+		const authorized = deploy && !item.retiring && !item.successorOf;
+		if (phase === "check" && authorized) {
+			// A readable record is reused under its ID. Without one, this deploy must be able to prepare
+			// the ID itself, so only a binding derived from the standing identity passes.
+			const existing = await readable(() =>
+				request(item.change ? "prepared-status" : "status", item),
+			);
+			if (!existing)
+				try {
+					await request("binding", item);
+				} catch {
+					throw new Error("PRODUCTION_PUBLICATION_AUTHORITY_UNAVAILABLE");
+				}
+			if (
+				existing &&
+				existing.status !== "prepared" &&
+				(item.change || !started.has(existing.status))
+			)
+				throw new Error(
+					`${item.publicationId} is ${existing.status}; only an absent or prepared record can be published`,
+				);
+			if (existing) results.push(existing);
+			continue;
+		}
+		let result =
+			phase === "activate" && authorized
+				? await waitFor(
+						async (signal) =>
+							(await readable(() =>
+								request("status", item, undefined, signal),
+							)) ??
+							requireStatus(
+								await request("prepare", item, undefined, signal),
+							),
+						wait,
+						"PRODUCTION_PUBLICATION_PREPARE_UNCONFIRMED",
+						now,
+					)
+				: requireStatus(
+						await request(
+							phase === "check" && (item.change || item.replacing)
+								? "prepared-status"
+								: "status",
+							item,
+						),
+					);
 		if (phase === "status") {
 			results.push(result);
 			continue;
@@ -418,7 +513,13 @@ export async function runPublicationPhase(
 			throw new Error(
 				`${item.publicationId} must be prepared before superseding ${item.successorOf}`,
 			);
-		if (phase === "activate" && !item.change && !item.replacing && !item.successorOf) {
+		if (
+			phase === "activate" &&
+			!item.change &&
+			!item.replacing &&
+			!item.successorOf &&
+			!(authorized && result.status === "prepared")
+		) {
 			// A configuration-only upgrade keeps the catalog binding unchanged.
 			// Read its status for the receipt, but never replay activation for the
 			// existing publication record.
@@ -474,13 +575,15 @@ export async function publicationControlRequest(
 		currentKey: CurrentKey;
 	}) => PublicationTransport,
 	cursor: string | null = null,
+	body: unknown = { schemaVersion: 1 },
+	signal?: AbortSignal,
 ) {
 	const id = binding.publicationId;
 	const read =
 		command === "status" ||
 		command === "prepared-status" ||
 		command === "predecessor-status";
-	if (!read && command !== "activate")
+	if (!read && command !== "activate" && command !== "prepare")
 		throw new Error("invalid publication operation");
 	if (
 		cursor !== null &&
@@ -501,7 +604,7 @@ export async function publicationControlRequest(
 			}
 		: () => auth.currentKey(id);
 	const endpoint = new URL(
-		`/internal/ops/standard-template-releases/${id}/${read ? "status" : "activate"}-automatic`,
+		`/internal/ops/standard-template-releases/${id}/${read ? "status" : command}-automatic`,
 		origin,
 	);
 	if (cursor !== null) endpoint.searchParams.set("cursor", cursor);
@@ -510,8 +613,11 @@ export async function publicationControlRequest(
 			method: read ? "GET" : "POST",
 			headers,
 			redirect: "error",
-			signal: AbortSignal.timeout(30_000),
-			body: read ? undefined : JSON.stringify({ schemaVersion: 1 }),
+			// A caller's deadline (the preparation wait) also ends the request.
+			signal: signal
+				? AbortSignal.any([AbortSignal.timeout(30_000), signal])
+				: AbortSignal.timeout(30_000),
+			body: read ? undefined : JSON.stringify(body),
 		}),
 	);
 	return { response, completedOnly };
@@ -522,30 +628,45 @@ export function publicationPhaseRequest({
 	publicationFetch,
 	createTransport,
 	parseStatus,
+	deployment,
 }: PublicationPhaseOptions): PhaseRequest {
-	return async (command, item, cursor) => {
+	return async (command, item, cursor, signal) => {
 		const successor = await config.loadBinding(item.publicationId);
+		// Workflow Spec §10.3.3: the API fixes a derived binding's validation and predecessor when it prepares.
+		const fixed = "authority" in successor ? undefined : successor;
 		if (
 			successor.publicationId !== item.publicationId ||
 			successor.templateId !== item.templateId ||
 			successor.catalogRevision !== item.catalogRevision ||
 			successor.targetImageDigest !== item.imageDigest ||
 			successor.deploymentRef !== item.deploymentRef ||
-			(item.validationRef !== undefined && successor.validationRef !== item.validationRef) ||
-			(item.expectedPreviousPublicationId !== undefined &&
-				successor.expectedPreviousPublicationId !==
+			(item.validationRef !== undefined && fixed && fixed.validationRef !== item.validationRef) ||
+			(item.expectedPreviousPublicationId !== undefined && fixed &&
+				fixed.expectedPreviousPublicationId !==
 					item.expectedPreviousPublicationId)
 		)
 			throw new Error("mounted publication does not match Helm target");
-		let binding = successor;
+		if (command === "binding") {
+			// Without a record this deploy prepares the ID, which needs a binding derived from the standing identity.
+			if (!("authority" in successor))
+				throw new Error("mounted publication is not derived by the deployment");
+			if (!(Date.parse(successor.expiresAt) > Date.now()))
+				throw new Error("mounted publication authorization expired");
+			return { bound: true };
+		}
+		if (command === "prepare" && (!deployment || !("authority" in successor)))
+			throw new Error("only the deploy executor prepares a deployment-derived publication");
+		let binding: Pick<TemplatePublicationBindingV1, "publicationId" | "expiresAt"> = successor;
 		if (
 			item.successorOf &&
 			(command === "predecessor-status" || command === "activate")
 		) {
 			const predecessor = await config.loadBinding(item.successorOf);
 			if (
+				!fixed ||
+				"authority" in predecessor ||
 				predecessor.publicationId !== item.successorOf ||
-				successor.expectedPreviousPublicationId !== item.successorOf ||
+				fixed.expectedPreviousPublicationId !== item.successorOf ||
 				(
 					[
 						"schemaVersion",
@@ -559,7 +680,7 @@ export function publicationPhaseRequest({
 						"expiresAt",
 						"operatorIds",
 					] as const
-				).some((key) => !isDeepStrictEqual(predecessor[key], successor[key])) ||
+				).some((key) => !isDeepStrictEqual(predecessor[key], fixed[key])) ||
 				!(Date.parse(predecessor.expiresAt) > Date.now())
 			)
 				throw new Error(
@@ -577,7 +698,7 @@ export function publicationPhaseRequest({
 			origin.hash
 		)
 			throw new Error("invalid publication origin");
-		const read = command !== "activate";
+		const read = command !== "activate" && command !== "prepare";
 		const send = await publicationFetch?.(origin);
 		const { response, completedOnly } = await publicationControlRequest(
 			command,
@@ -586,6 +707,8 @@ export function publicationPhaseRequest({
 			config.serviceAuthentication,
 			(options) => createTransport({ ...options, fetch: send }),
 			cursor,
+			command === "prepare" ? { schemaVersion: 1, deployment } : undefined,
+			signal,
 		);
 		if (
 			command === "activate" &&
