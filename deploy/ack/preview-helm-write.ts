@@ -6,7 +6,7 @@ import { runPreviewCertificate } from "./preview-certificate.ts";
 import { installBrowserSite, previewBrowserSiteNeedsRetirement, projectBrowserSite, retireBrowserSite, verifyBrowserSiteAdmission, type PreviewBrowserSite } from "./preview-browser-acceptance-site.ts";
 import { verifyPreviewBrowserSite, type BrowserSiteEvidence } from "./preview-browser-acceptance-evidence.ts";
 import { previewImagePullContext } from "./preview-render-values.ts";
-import { renderPreviewChart } from "./preview-chart.ts";
+import { previewChartDocuments, renderPreviewChart, verifyClaudePaseoRoleProjection } from "./preview-chart.ts";
 import { previewClusterInventory } from "./preview-cluster-objects.ts";
 import { deployedPreviewRevision, loadPreviewLane, verifyPreviewPreflight, type PreviewInstallationSlot } from "./preview-installation.ts";
 import type { PreviewMaterialProjection } from "./preview-material.ts";
@@ -17,6 +17,7 @@ import { verifyPreviewPullImages } from "./preview-registry-pull.ts";
 import type { PreviewRecoveryTarget } from "./preview-recovery-input.ts";
 import { previewSingleAgentRelease } from "./preview-single-agent.ts";
 import { previewSlot } from "./preview-slot.ts";
+import { unpack } from "./preflight-results.ts";
 import { updateSlot } from "./preview-slot-writer.ts";
 import { measurePreviewTemplatePreflight } from "./preview-template-preflight.ts";
 import { verifyPreviewWorkers } from "./preview-verify.ts";
@@ -86,9 +87,10 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 		namespaceUid, executorSha: env.GITHUB_SHA ?? "", sourceSha: target.source.sha,
 		image: (await previewImagePullContext(slot, target)).reference("platform-api"),
 	});
+	let candidateBinding: string | undefined;
 	const render = (pending: boolean, browserSiteRevision?: number) => renderPreviewChart({
 		slot, release: target, chart, work, ingressClassName: approved.ingressClassName, skillHubEnabled: approved.skillHubEnabled,
-		postgresInitializationSecret: approved.postgresInitializationSecret, options: { expectedUid: namespaceUid, pending }, provenance, kube, helm,
+		postgresInitializationSecret: approved.postgresInitializationSecret, options: { expectedUid: namespaceUid, pending, candidateBinding }, provenance, kube, helm,
 		browserSite: pending ? undefined : fixture, browserSiteRevision,
 	});
 	const gate = async (candidate: Awaited<ReturnType<typeof render>>) => {
@@ -99,14 +101,30 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 	};
 	report("preflight render");
 	const staged = await render(true);
+	const candidateError = "PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID";
+	const checkCandidate = () => {
+		if (staged.values.claudePaseoCandidate)
+			assert(Date.now() < staged.values.claudePaseoCandidate.validUntil, candidateError);
+	};
+	if (staged.values.claudePaseoCandidate) {
+		const installed = helm(["list", "--all", ...namespaceArgs, "--filter", "^" + release + "$", "--short"]).trim();
+		assert(installed === release, candidateError);
+		const current = JSON.parse(helm(["get", "values", release, ...namespaceArgs, "-o", "json"]));
+		assert(!current?.configuration?.api?.["standard-template-target.json"], candidateError);
+	}
 	await gate(staged);
 	const pullSecret = { namespace, release, name: lane.images.pullSecret };
 	assertMaterialsCurrent?.();
+	checkCandidate();
 	bootstrapPreviewRegistryPull(pullSecret, staged.documents, kube);
 	assertMaterialsCurrent?.();
 	const archive = await measurePreviewTemplatePreflight({
 		slot, release: target, chart: staged, work, env: mutationEnv, kube, log, assertMaterialsCurrent,
 	});
+	if (staged.values.claudePaseoCandidate) {
+		candidateBinding = unpack(readFileSync(archive, "utf8"))[0]?.files["api/claude-paseo-candidate-binding.json"];
+		assert(candidateBinding, "PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID");
+	}
 	report("deploy render");
 	const final = await render(false);
 	await gate(final);
@@ -114,6 +132,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 	assert(installed === "" || installed === release, invalid);
 	assert(!recovery || !installed, "PREVIEW_RECOVERY_OCCUPIED");
 	const current = installed ? JSON.parse(helm(["get", "values", release, ...namespaceArgs, "-o", "json"])) : null;
+	if (candidateBinding) assert(installed && !current?.configuration?.api?.["standard-template-target.json"], "PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID");
 	const plan = publicationPlanForRender(current, final.values.values as HelmValues, final.manifest);
 	const publicationPhase = (phase: "check" | "activate", args: string[] = []) => {
 		if (!plan.length) return;
@@ -121,13 +140,14 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 			namespace, JSON.stringify(plan), ...args], { env, timeout: 5 * 60_000, stdio: ["ignore", "pipe", "pipe"] });
 	};
 	publicationPhase("check", [final.manifestPath]);
-	const single = await previewSingleAgentRelease(slot, final, helm, kube);
+	const single = candidateBinding ? undefined : await previewSingleAgentRelease(slot, final, helm, kube);
 	const objects = previewClusterInventory(final.manifest, namespace, release, kube);
 	const inventory = join(work, "preview-planned-objects");
 	writeFileSync(inventory, objects.objects.join("\n") + "\n", { flag: "wx", mode: 0o600 });
 	const certificate = join(slot.laneRoot, "environments", selected, "certificate.json");
 	const firstInstall = !installed;
 	assertMaterialsCurrent?.();
+	checkCandidate();
 	let version = updateSlot("changing", namespace, release, mutationEnv);
 	assert(typeof version === "string" && version, invalid);
 	let verifiedRevision: number | undefined;
@@ -138,8 +158,9 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 		if (fixture || installed && previewBrowserSiteNeedsRetirement(namespace, namespaceUid, kube))
 			retireBrowserSite(namespace, namespaceUid, kube, checkState);
 		runPreviewCertificate(["restore", selected, namespace, certificate, namespaceUid], mutationEnv);
-		single.prepare(firstInstall);
+		single?.prepare(firstInstall);
 		assertMaterialsCurrent?.();
+		checkCandidate();
 		bootstrapPreviewRegistryPull(pullSecret, final.documents, kube);
 		checkState();
 		const fenced = updateSlot("helm-start", namespace, release, {
@@ -157,6 +178,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 			checkState();
 		}
 		assertMaterialsCurrent?.();
+		checkCandidate();
 		report("apply Helm");
 		helm([...targetArgs, "--set-file", "deploymentPreflightResults=" + archive, "--timeout", "45m"]);
 		helm(["test", release, ...namespaceArgs, "--timeout", "5m"]);
@@ -172,9 +194,12 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 			publicationPhase("activate");
 		}
 		assertMaterialsCurrent?.();
-		single.publish();
+		single?.publish();
 		const revision = deployedPreviewRevision(slot);
 		const manifest = helm(["get", "manifest", release, ...namespaceArgs, "--revision", String(revision)]);
+		if (candidateBinding)
+			verifyClaudePaseoRoleProjection(previewChartDocuments(manifest, namespace), candidateBinding,
+				final.values.values.configuration.worker?.["browser-conformance-candidate.json"]);
 		report("verify workers");
 		await verifyPreviewWorkers(slot, target, namespaceUid, manifest, approved.ingressClassName, kube);
 		verifyPreviewPreflight(slot, revision, archive);
@@ -195,6 +220,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 		}
 		checkState();
 		assertMaterialsCurrent?.();
+		checkCandidate();
 		verifiedRevision = revision;
 		return { revision, sourceSha: target.source.sha as string };
 	} finally {

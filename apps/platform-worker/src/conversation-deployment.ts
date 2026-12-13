@@ -801,6 +801,36 @@ export function createProductionConversationRuntimeResolverV2(options: {
 					workloadRevision: deployment.workloadRevision,
 					imageDigest: deployment.imageDigest,
 				};
+				if (
+					sessionBrowser?.modelBinding.driver === "claude" &&
+					[
+						"turn.submit",
+						"turn.supplement",
+						"native-capability.invoke",
+					].includes(input.command) &&
+					!workload.templateModelBindings.some((binding) =>
+						isDeepStrictEqual(binding, sessionBrowser.modelBinding),
+					)
+				) {
+					const scope = workload.claudePaseoCandidate;
+					if (
+						scope?.target.agentId !== input.agentId ||
+						scope.scope.validUntil <= Date.now() ||
+						scope.target.configurationRevision !==
+							state.candidate.configuration.revision ||
+						!scope.scope.userIds.includes(
+							sessionBrowserBinding.sessionUserId ?? "",
+						) ||
+						!workerTemplateBindingsForAgentV1(
+							workload,
+							input.agentId,
+							state.candidate.configuration.revision,
+						).some((binding) =>
+							isDeepStrictEqual(binding, sessionBrowser.modelBinding),
+						)
+					)
+						throw new Error();
+				}
 			}
 			// observe checks actual ownership, UID/generation, Pod/spec/Secret/network
 			// drift and health; the final control resolution adds signed Runtime readiness.
@@ -1201,6 +1231,7 @@ export function createSessionSandboxResourceInputResolverV1(
 		| "policy"
 		| "templateModelBindings"
 		| "singleAgentTemplateRelease"
+		| "claudePaseoCandidate"
 		| "committedTemplateReleases"
 		| "maintenanceViews"
 	>,
@@ -1342,8 +1373,12 @@ export function createSessionSandboxResourceInputResolverV1(
 			(workload.policy.nativeMetadataWorkerEgress !== undefined &&
 				!isNativeMetadataWorkerOriginV1(auth.nativeMetadataWorkerOrigin)) ||
 			(requireCurrentTemplateTrust &&
-				!workerTemplateBindingsForAgentV1(workload, binding.agentId).some(
-					(trusted) => isDeepStrictEqual({ ...trusted }, templateBinding),
+				!workerTemplateBindingsForAgentV1(
+					workload,
+					binding.agentId,
+					projection.configurationRevision,
+				).some((trusted) =>
+					isDeepStrictEqual({ ...trusted }, templateBinding),
 				)) ||
 			// Agent-level Secrets are never mounted into a Session Sandbox.
 			deployment.secretRefs.length > 0
@@ -1473,7 +1508,11 @@ export function createSessionSandboxResourceInputResolverV1(
 				? modelProjection.standardTemplateBinding.templateId
 				: undefined;
 		const templateBinding = projectedTemplateId
-			? workerTemplateBindingsForAgentV1(workload, binding.agentId).find(
+			? workerTemplateBindingsForAgentV1(
+					workload,
+					binding.agentId,
+					deployment.configRevision,
+				).find(
 					(candidate) =>
 						candidate.templateId === projectedTemplateId &&
 						candidate.imageDigest === deployment.imageDigest,
@@ -1502,6 +1541,29 @@ export function createSessionSandboxResourceInputResolverV1(
 		if (retainedTextOnly && !trialBinding)
 			throw new WorkloadKubernetesError("policy");
 		const skillSource = policy.frozenSkillSource ?? deployment;
+		if (
+			requireCurrentTemplateTrust &&
+			desiredState === "running" &&
+			templateBinding?.driver === "claude" &&
+			templateBinding.transport === "paseo-sdk-pod" &&
+			!workload.templateModelBindings.some((entry) =>
+				isDeepStrictEqual(entry, templateBinding),
+			)
+		) {
+			const principal = "principal" in binding ? binding.principal : undefined;
+			const scope = workload.claudePaseoCandidate;
+			if (
+				!scope ||
+				!principal ||
+				typeof principal !== "object" ||
+				!("kind" in principal) ||
+				principal.kind !== "user" ||
+				!("id" in principal) ||
+				typeof principal.id !== "string" ||
+				!scope.scope.userIds.includes(principal.id)
+			)
+				throw new WorkloadKubernetesError("policy");
+		}
 		if (skillSource.agentId !== binding.agentId)
 			throw new WorkloadKubernetesError("policy");
 		const skillHub = skillHubRuntimeBindingV1(skillSource);

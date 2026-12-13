@@ -315,6 +315,7 @@ function verifyBrowserCandidate(bytes: Buffer, namespace: string, source: unknow
 	const { BrowserReleaseCandidateV1Schema } = require(fileURLToPath(module)) as typeof import("../../packages/contracts/src/runtime/browser-release-adoption.ts");
 	const parsed = BrowserReleaseCandidateV1Schema.safeParse(JSON.parse(bytes.toString("utf8")));
 	check(parsed.success && parsed.data.namespace === namespace && parsed.data.source === source && parsed.data.validUntil > Date.now());
+	return parsed.data;
 }
 
 const namespaceInputs = (slot: PreviewSlot) => [
@@ -380,11 +381,17 @@ function publishableInputs(data: ReturnType<typeof previewData>, slot: PreviewSl
 		const candidateName = "browser-conformance-candidate.json";
 		const workerCandidate = "config/worker/" + candidateName;
 		check(!Object.hasOwn(descriptor.files, workerCandidate));
-		for (const path of ["config/api/" + candidateName, "config/api/browser-deployment-release.json", "config/worker/browser-deployment-release.json"]) {
+		for (const path of ["config/api/" + candidateName, ...["api", "worker"].flatMap(role =>
+			["browser-deployment-release.json", "claude-paseo-candidate-binding.json"].map(name => "config/" + role + "/" + name))]) {
 			check(!Object.hasOwn(descriptor.files, path) && !data.contains(paths.secrets + path));
 		}
 		const scope = read(paths.secrets + workerCandidate);
-		if (scope) verifyBrowserCandidate(scope, lane.namespace, sourceSha, env);
+		if (scope) {
+			const candidate = verifyBrowserCandidate(scope, lane.namespace, sourceSha, env).claudePaseo;
+			if (candidate) check(!replacing && candidate.slot === slot && candidate.clusterUid === lane.cluster?.kubeSystemUid &&
+				candidate.installationId === identity.installationId && candidate.namespaceUid === identity.namespaceUid &&
+				!data.contains(environment + "operator/single-agent-template-release.json"));
+		}
 
 		const targets = Object.keys(descriptor.files);
 		check(targets.length > 0 && targets.length <= 64 && targets.every(path =>

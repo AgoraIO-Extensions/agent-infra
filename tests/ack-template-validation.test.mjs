@@ -13,6 +13,11 @@ import {
 	templatePreflightValidationReceipt,
 	validateTemplateValidationExpectations,
 } from "../deploy/ack/template-validation.mjs";
+import {
+	adoptTemplateValidationV2,
+	parseClaudePaseoCandidateBindingV1,
+	resolveClaudePaseoCandidateModelBindingV1,
+} from "../packages/model-catalog/dist/index.mjs";
 
 import { workloadResourceConfigurationHashV1 } from "../packages/platform-core/src/workload-resource-configuration.ts";
 
@@ -386,6 +391,131 @@ test("Claude SDK text and command evidence qualifies a single Agent but cannot p
 	await assert.rejects(
 		readTemplateValidationAdoptionInputs(expectations, validationContext),
 		/CLAUDE_SDK_SINGLE_AGENT_ONLY/,
+	);
+});
+
+test("a scoped adoption resolves the named Claude binding for the approved user and revision", async (t) => {
+	const { directory, expectations } = await fixture();
+	t.after(() => rm(directory, { recursive: true, force: true }));
+	const row = expectations.templates.find(
+		(item) => item.templateId === "claude",
+	);
+	const now = Date.now();
+	const uid = "12345678-abcd-1234-abcd-123456abcdef";
+	const context = {
+		sourceCommit: sourceSha,
+		clusterUid: uid,
+		namespace: "agent-infra-preview-p2",
+		namespaceUid: uid,
+		installationId: uid,
+	};
+	const target = {
+		slot: "p2",
+		clusterUid: uid,
+		namespaceUid: uid,
+		installationId: uid,
+		agentId: "named-claude",
+		configurationRevision: 3,
+		templateId: "claude",
+		transport: "paseo-sdk-pod",
+		imageDigest,
+		browserDeclarationSha256: "c".repeat(64),
+	};
+	row.transport = target.transport;
+	const measured = templatePreflightValidationReceipt({
+		...JSON.parse(await readFile(row.preflightFile)),
+		executionId: "execution-claude",
+		transport: target.transport,
+		transportEvidence: "original-claude-driver-session",
+		validationTarget: context,
+	});
+	await writeFile(row.preflightFile, JSON.stringify(measured));
+	const evidence = await readSingleAgentTemplateValidationInput(
+		{ ...expectations, templates: [row] },
+		"claude",
+		context,
+	);
+	const raw = {
+		schemaVersion: 1,
+		target,
+		scope: {
+			schemaVersion: 1,
+			namespace: context.namespace,
+			source: sourceSha,
+			releaseRun: 123,
+			attempt: 1,
+			validUntil: now + 600_000,
+			userIds: ["approved-user"],
+		},
+		imageRepository: "registry.example/preview/p2/agent-runtime-claude",
+		validation: adoptTemplateValidationV2({
+			...evidence,
+			context,
+			adoptedAt: now,
+		}),
+		preflight: evidence.preflightBytes.toString("base64"),
+		capacity: {},
+	};
+	const base = {
+		templateId: "claude",
+		imageDigest,
+		driver: "claude",
+		protocol: "anthropic-messages-v1",
+	};
+	const binding = parseClaudePaseoCandidateBindingV1(raw, now);
+	const request = {
+		agentId: target.agentId,
+		revision: 3,
+		userId: "approved-user",
+		source: base,
+	};
+	assert.deepEqual(
+		resolveClaudePaseoCandidateModelBindingV1(binding, [base], request, now),
+		{
+			...base,
+			transport: "paseo-sdk-pod",
+		},
+	);
+	assert.equal(
+		resolveClaudePaseoCandidateModelBindingV1(
+			binding,
+			[base],
+			{ ...request, agentId: "other-agent" },
+			now,
+		),
+		undefined,
+	);
+	assert.equal(
+		resolveClaudePaseoCandidateModelBindingV1(undefined, [base], request, now),
+		undefined,
+	);
+	for (const denied of [
+		{ ...request, userId: "other-user" },
+		{ ...request, revision: 4 },
+	])
+		assert.throws(() =>
+			resolveClaudePaseoCandidateModelBindingV1(binding, [base], denied, now),
+		);
+	assert.throws(() =>
+		resolveClaudePaseoCandidateModelBindingV1(
+			binding,
+			[base],
+			request,
+			raw.scope.validUntil,
+		),
+	);
+	const native = Buffer.from(
+		JSON.stringify({
+			...measured,
+			transport: undefined,
+			transportEvidence: undefined,
+		}),
+	);
+	assert.throws(() =>
+		parseClaudePaseoCandidateBindingV1(
+			{ ...raw, preflight: native.toString("base64") },
+			now,
+		),
 	);
 });
 

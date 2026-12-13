@@ -2,6 +2,22 @@ import { z } from "zod";
 import { OpaqueIdV1Schema } from "../index.ts";
 
 const sha256 = z.string().regex(/^[a-f0-9]{64}$/u);
+const installationUid = z
+	.string()
+	.regex(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u);
+export const ClaudePaseoCandidateTargetV1Schema = z.strictObject({
+	slot: z.enum(["p2", "p3", "p4", "p5"]),
+	clusterUid: installationUid,
+	namespaceUid: installationUid,
+	installationId: installationUid,
+	agentId: OpaqueIdV1Schema,
+	configurationRevision: z.number().int().positive().safe(),
+	templateId: z.literal("claude"),
+	transport: z.literal("paseo-sdk-pod"),
+	imageDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/u),
+	browserDeclarationSha256: sha256,
+});
+
 /** Scope of first or renewed conformance runs in a deployment-owned test installation. */
 export const BrowserReleaseCandidateV1Schema = z.strictObject({
 	schemaVersion: z.literal(1),
@@ -11,6 +27,7 @@ export const BrowserReleaseCandidateV1Schema = z.strictObject({
 	attempt: z.number().int().positive().safe(),
 	validUntil: z.number().int().positive().safe(),
 	userIds: z.array(OpaqueIdV1Schema).nonempty(),
+	claudePaseo: ClaudePaseoCandidateTargetV1Schema.optional(),
 });
 export const BrowserReleaseAdoptionV1Schema = z.strictObject({
 	schemaVersion: z.literal(1),

@@ -455,6 +455,22 @@ export async function deployPreview(original: NodeJS.ProcessEnv): Promise<void> 
 				}
 				// Each script joins the result once it loads, so a later refusal still lists the earlier one.
 				await loadAppSourceScripts(app.root, "PREVIEW_APP_SOURCE_UNSUPPORTED", result.appModules);
+				const { readPreviewClaudePaseoCandidate } = await import(pathToFileURL(join(checkout, "deploy/ack/preview-render-values.ts")).href);
+				const claudePaseo = await readPreviewClaudePaseoCandidate(slot, target);
+				const checkCandidate = async () => {
+					if (!claudePaseo) return;
+					const { previewBrowserBinding } = await import(pathToFileURL(join(checkout, "deploy/release/standard-browser.mjs")).href);
+					const requested = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH!, "utf8")).inputs;
+					assert(!inputs.replace && !recovery && liveUid() === claudePaseo.claudePaseo.namespaceUid &&
+						Date.now() < claudePaseo.validUntil &&
+						previewBrowserBinding(requested.browser_declaration, inputs.slot) === claudePaseo.claudePaseo.browserDeclarationSha256,
+						"PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID");
+				};
+				if (claudePaseo) {
+					await checkCandidate();
+					const { loadAppSourceModule } = await import(pathToFileURL(join(checkout, "deploy/ack/app-executor.ts")).href);
+					await loadAppSourceModule(app.root, "packages/model-catalog/dist/index.mjs", ["readClaudePaseoCandidateBindingV1"], "PREVIEW_APP_SOURCE_UNSUPPORTED");
+				}
 				const { applyPreviewHelm } = await import(pathToFileURL(join(checkout, "deploy/ack/preview-helm-write.ts")).href);
 				const before = previewStatus("status", env);
 				assert("state" in before && before.slot === inputs.slot, "PREVIEW_STATUS_UNAVAILABLE");
@@ -471,6 +487,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv): Promise<void> 
 				}
 				assertMaterialsCurrent?.();
 				assertEvidenceCurrent();
+				await checkCandidate();
 				if (browserSite) assert(precheckBrowserSite(browserSite, inputs.branch, inputs.replace, kube) === fixtureUid, "PREVIEW_BROWSER_SITE_INVALID");
 				let replacement: PreviewReplacement | undefined;
 				const expectedUid = preparePreviewDeployment(slot, inputs.branch, before, inputs.replace, writer, uid => {

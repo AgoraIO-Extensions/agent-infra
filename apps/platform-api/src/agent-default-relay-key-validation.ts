@@ -31,6 +31,7 @@ export function createAgentDefaultRelayKeyCandidatesV1(
 			readonly reasoningLevels?: readonly string[];
 		})[];
 		readonly committedModelBinding?: ReadCommittedModelBindingV1;
+		readonly candidateModelBinding?: ReadCommittedModelBindingV1;
 		readonly validation: Parameters<
 			typeof createPersonalRelayKeyValidatorV1
 		>[0];
@@ -64,6 +65,14 @@ export function createAgentDefaultRelayKeyCandidatesV1(
 		source,
 		ownedAgentId,
 	}: Parameters<AgentDefaultRelayKeyDependenciesV1["candidates"]>[1]) {
+		if (
+			ownedAgentId &&
+			source.kind === "standard" &&
+			input.candidateModelBinding
+		) {
+			const selected = await input.candidateModelBinding(ownedAgentId, source);
+			if (selected) return readers([selected]);
+		}
 		if (
 			!ownedAgentId ||
 			source.kind !== "standard" ||

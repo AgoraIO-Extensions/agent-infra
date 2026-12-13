@@ -4,7 +4,9 @@ import { isDeepStrictEqual } from "node:util";
 import { validateImageRegistryAdmissionResultV1 } from "@agent-infra/contracts/workload";
 import type { ImageRegistryAdapterV1 } from "@agent-infra/image-registry";
 import {
+	type ClaudePaseoCandidateBindingV1,
 	parseAdoptedTemplateValidationV2,
+	resolveClaudePaseoCandidateModelBindingV1,
 	type StandardTemplateModelBindingV1,
 	standardTemplateDefinitionsV1,
 	standardTemplateReadinessV1,
@@ -131,6 +133,7 @@ export interface WorkerTemplateBindingSourceV1 {
 	readonly policy: { readonly namespace: string };
 	readonly templateModelBindings?: readonly StandardTemplateModelBindingV1[];
 	readonly singleAgentTemplateRelease?: WorkerSingleAgentTemplateReleaseV1;
+	readonly claudePaseoCandidate?: ClaudePaseoCandidateBindingV1;
 	readonly committedTemplateReleases?: ReadonlyMap<
 		string,
 		WorkerSingleAgentTemplateReleaseV1
@@ -209,8 +212,22 @@ function verifiedScopedBinding(
 export function workerTemplateBindingsForAgentV1(
 	source: WorkerTemplateBindingSourceV1,
 	agentId: string,
+	revision?: number,
 ) {
 	const catalog = source.templateModelBindings ?? [];
+	if (source.claudePaseoCandidate?.target.agentId === agentId) {
+		const others = catalog.filter((binding) => binding.templateId !== "claude");
+		try {
+			const scoped = resolveClaudePaseoCandidateModelBindingV1(
+				source.claudePaseoCandidate,
+				catalog,
+				{ agentId, revision },
+			);
+			return scoped ? [...others, scoped] : others;
+		} catch {
+			return others;
+		}
+	}
 	let bindings = catalog;
 	for (const scope of [
 		source.committedTemplateReleases?.get(agentId),

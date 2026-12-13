@@ -119,6 +119,57 @@ async function fixture(t) {
 	};
 }
 
+test("the scoped preview prepares one Claude Paseo job for the original installation and digest", async (t) => {
+	const f = await fixture(t);
+	const jobFile = f.jobs[1];
+	const job = JSON.parse(await readFile(jobFile));
+	const context = {
+		sourceCommit: sourceSha,
+		namespace: "agent-infra-preview-p2",
+		clusterUid: "cluster-uid",
+		namespaceUid: "namespace-uid",
+		installationId: "installation-uid",
+	};
+	const bootstrap = await f.save(join(f.root, "target.json"), context);
+	await f.save(f.list, { schemaVersion: 1, jobs: [jobFile] });
+	const candidate = {
+		namespaceUid: context.namespaceUid,
+		imageDigest: job.imageDigest,
+	};
+	const run = () =>
+		prepareTemplatePreflight(
+			f.list,
+			f.manifestFile,
+			f.evidence,
+			f.worktree,
+			sourceSha,
+			f.material,
+			context.namespace,
+			bootstrap,
+			undefined,
+			undefined,
+			undefined,
+			candidate,
+		);
+	await f.save(jobFile, {
+		...job,
+		namespace: context.namespace,
+		validationContext: context,
+	});
+	await assert.rejects(run(), /PREFLIGHT_JOB_BINDING_INVALID/);
+	await f.save(jobFile, {
+		...job,
+		namespace: context.namespace,
+		validationContext: context,
+		transport: "paseo-sdk-pod",
+	});
+	const [path] = await run();
+	const prepared = JSON.parse(await readFile(path));
+	assert.equal(prepared.transport, "paseo-sdk-pod");
+	assert.equal(prepared.imageDigest, candidate.imageDigest);
+	assert.deepEqual(prepared.validationContext, context);
+});
+
 test("each preflight run has fresh checkpoints and receipts while source jobs and earlier evidence remain intact", async (t) => {
 	const f = await fixture(t);
 	const original = await Promise.all(f.jobs.map((p) => readFile(p)));

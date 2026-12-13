@@ -35,7 +35,7 @@ export function preflightCapacityInputSha256(bytes: Uint8Array, compute?: { agen
 
 const digest = /^[a-f0-9]{64}$/u;
 const resultFile =
-	/^(?:api\/template-validation-(?:claude|codex|opencode|pi)\.json|worker\/execution-capacity-profiles\.json|evidence\/template-validation\/(?:claude|codex|opencode|pi)\/(?:candidate|preflight)\.json|evidence\/capacity\/[0-9a-f]{64}\.json)$/u;
+	/^(?:api\/template-validation-(?:claude|codex|opencode|pi)\.json|worker\/execution-capacity-profiles\.json|(?:api|worker)\/claude-paseo-candidate-binding\.json|evidence\/(?:template-validation\/(?:claude|codex|opencode|pi)|claude-paseo)\/(?:candidate|preflight)\.json|evidence\/capacity\/[0-9a-f]{64}\.json)$/u;
 // Round up from the 103-tuple compatible ECI plan. The Secret byte limits still apply.
 export const maxPreflightMeasurementBatch = 128;
 const maxSecretBytes = 1024 * 1024;
@@ -71,6 +71,11 @@ function validateSnapshot(snapshot: ResultSnapshot): void {
 			`evidence/template-validation/${id}/candidate.json`,
 		]),
 	];
+	const candidate = snapshot?.files?.["worker/claude-paseo-candidate-binding.json"];
+	if (keys.some(key => key.includes("claude-paseo")) &&
+		(!candidate || snapshot.codexOnly || candidate !== snapshot.files["api/claude-paseo-candidate-binding.json"] ||
+			!snapshot.files["evidence/claude-paseo/candidate.json"] || !snapshot.files["evidence/claude-paseo/preflight.json"]))
+		throw new Error("incomplete Claude Paseo preflight results");
 	if (
 		!snapshot ||
 		(snapshot.codexOnly !== undefined && snapshot.codexOnly !== true) ||
@@ -172,7 +177,8 @@ export const adoptionKeys = ["codex", "claude", "pi", "opencode"].map(
 );
 
 export function snapshotAdoptionKeys(result: { codexOnly?: true; files: Files }): string[] {
-	return result.codexOnly ? adoptionKeys.filter(key => key === "api/template-validation-codex.json" || Object.hasOwn(result.files, key)) : adoptionKeys;
+	const keys = result.codexOnly ? adoptionKeys.filter(key => key === "api/template-validation-codex.json" || Object.hasOwn(result.files, key)) : adoptionKeys;
+	return [...keys, ...["api", "worker"].map(role => role + "/claude-paseo-candidate-binding.json").filter(key => Object.hasOwn(result.files, key))];
 }
 
 export function readMountedInputs(

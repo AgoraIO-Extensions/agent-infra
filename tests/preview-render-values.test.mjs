@@ -6,6 +6,7 @@ import {
 	mkdtempSync,
 	readFileSync,
 	realpathSync,
+	unlinkSync,
 	rmSync,
 	symlinkSync,
 	writeFileSync,
@@ -168,6 +169,149 @@ function fixture(t, id) {
 		target,
 	};
 }
+
+test("render rejects a Claude Paseo candidate for another installation", async (t) => {
+	const f = fixture(t, "p2");
+	f.release.source.releaseRun = 123;
+	f.release.source.attempt = 1;
+	f.material("config/worker/browser-conformance-candidate.json", {
+		schemaVersion: 1,
+		namespace: f.namespace,
+		source: sha,
+		releaseRun: 123,
+		attempt: 1,
+		userIds: ["candidate-user"],
+		validUntil: Date.now() + 60_000,
+		claudePaseo: {
+			slot: "p2",
+			clusterUid: uid,
+			namespaceUid: uid,
+			installationId: uid,
+			agentId: "candidate-agent",
+			configurationRevision: 3,
+			templateId: "claude",
+			transport: "paseo-sdk-pod",
+			imageDigest: digest,
+			browserDeclarationSha256: "c".repeat(64),
+		},
+	});
+	await assert.rejects(
+		renderPreviewValues(f.slot, f.release, { pending: true }),
+		/PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID/,
+	);
+});
+
+test("strict preview Helm renders a Worker-only scope and two matching role bindings, then removes both on rollback", async (t) => {
+	const f = fixture(t, "p2");
+	const host = "preview-p2.example.test";
+	const ingressClassName = "p2-approved-nginx";
+	f.setLane({
+		...f.lane,
+		productionHosts: ["prod.example.test"],
+		standardTemplateRegistry: {
+			...f.lane.standardTemplateRegistry,
+			endpoint: "https://registry.example",
+			imageReferencePrefix: "registry.example",
+			authentication: {
+				realm: "https://registry.example/token",
+				service: "fixture",
+			},
+			credentialsSecretRef: {
+				name: "registry-reader",
+				key: "credentials.json",
+			},
+		},
+	});
+	f.config("values-p2.yaml", {
+		ingress: { enabled: true, className: ingressClassName },
+		configuration: { enabled: true },
+	});
+	f.config("values-generic-chart-p2.yaml", {});
+	f.config("environments/p2/certificate.json", {
+		publicOrigin: `https://${host}`,
+		ingress: { host, tlsSecret: "preview-tls" },
+		certificates: [
+			{
+				name: "preview-tls",
+				secretName: "preview-tls",
+				dnsNames: [host],
+				clusterIssuer: "test-issuer",
+			},
+		],
+	});
+	Object.assign(f.release.source, { releaseRun: 123, attempt: 1 });
+	const scope = {
+		schemaVersion: 1,
+		namespace: f.namespace,
+		source: sha,
+		releaseRun: 123,
+		attempt: 1,
+		validUntil: Date.now() + 600_000,
+		userIds: ["scope-user"],
+	};
+	const target = {
+		slot: "p2",
+		clusterUid: uid,
+		namespaceUid: uid,
+		installationId,
+		agentId: "named-claude",
+		configurationRevision: 3,
+		templateId: "claude",
+		transport: "paseo-sdk-pod",
+		imageDigest: digest,
+		browserDeclarationSha256: "c".repeat(64),
+	};
+	const rawScopeFile = f.material(
+		"config/worker/browser-conformance-candidate.json",
+		{ ...scope, claudePaseo: target },
+	);
+	const key = "claude-paseo-candidate-binding.json";
+	const render = (options) =>
+		renderPreviewChart({
+			slot: f.slot,
+			release: f.release,
+			chart,
+			work: f.root,
+			ingressClassName,
+			skillHubEnabled: false,
+			options,
+			helm: (args) =>
+				execFileSync("helm", args, {
+					encoding: "utf8",
+					stdio: ["ignore", "pipe", "pipe"],
+				}),
+			kube: () => JSON.stringify({ serverVersion: { gitVersion: "v1.36.0" } }),
+		});
+	const pending = await render({ pending: true });
+	const candidateBinding = Buffer.from(
+		JSON.stringify({
+			schemaVersion: 1,
+			target,
+			scope,
+			imageRepository: `${f.target}/agent-runtime-claude`,
+		}),
+	).toString("base64");
+	assert.equal(pending.values.values.configuration.api[key], undefined);
+	await assert.rejects(render({}), /PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID/);
+	const deployed = await render({ candidateBinding });
+	assert.equal(deployed.values.values.configuration.api[key], candidateBinding);
+	assert.equal(
+		deployed.values.values.configuration.worker[key],
+		candidateBinding,
+	);
+	assert.equal(
+		deployed.values.values.configuration.api["standard-template-target.json"],
+		undefined,
+	);
+	unlinkSync(rawScopeFile);
+	const restored = await render({});
+	assert.equal(restored.values.values.configuration.api[key], undefined);
+	assert.equal(restored.values.values.configuration.worker[key], undefined);
+	assert.deepEqual(
+		restored.values.values.chartSecrets,
+		deployed.values.values.chartSecrets,
+	);
+});
 
 test("render keeps the selected preview's images, validation and installation material together for every slot", async (t) => {
 	for (const id of ["p1", "p2", "p3", "p4", "p5"]) {

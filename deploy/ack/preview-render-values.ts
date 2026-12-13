@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, realpathSync } from "node:fs";
 import { join, sep } from "node:path";
+import { BrowserReleaseCandidateV1Schema } from "../../packages/contracts/src/runtime/browser-release-adoption.ts";
 import { privateBytes } from "./private-input.ts";
 import { loadPreviewLane, type PreviewInstallationSlot } from "./preview-installation.ts";
 import { installedManifestImages } from "./preview-release.ts";
@@ -77,8 +78,8 @@ function singleAgentTarget(record: any, source: string, digests: Map<string, str
 	return target;
 }
 
-type Release = { source?: { repository?: string; sha?: string; previewSlot?: string }; manifests?: unknown };
-type RenderOptions = { pending?: boolean; allowMissingNonCodex?: boolean; expectedUid?: string };
+type Release = { source?: { repository?: string; sha?: string; previewSlot?: string; releaseRun?: number; attempt?: number }; manifests?: unknown };
+type RenderOptions = { pending?: boolean; allowMissingNonCodex?: boolean; expectedUid?: string; candidateBinding?: string };
 
 export async function previewImagePullContext(slot: PreviewInstallationSlot, release: Release) {
 	const selected = previewSlot(slot.id);
@@ -113,10 +114,45 @@ export async function previewImagePullContext(slot: PreviewInstallationSlot, rel
 	return { selected, sourceSha, scope, lane, root, environment, prefix, registry, rows, digests, reference };
 }
 
+export function previewClaudePaseoCandidate(
+	raw: unknown, input: { slot: string; clusterUid: string; namespace: string; installationId?: string; namespaceUid?: string;
+		source: string; releaseRun?: number; attempt?: number; imageDigest?: string }, now = Date.now(),
+) {
+	if (raw === null || typeof raw !== "object" || !Object.hasOwn(raw, "claudePaseo")) return undefined;
+	const invalid = "PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID";
+	const parsed = BrowserReleaseCandidateV1Schema.safeParse(raw);
+	assert(parsed.success && parsed.data.claudePaseo, invalid);
+	const scope = parsed.data;
+	const target = parsed.data.claudePaseo;
+	assert(scope.namespace === input.namespace && scope.source === input.source && scope.validUntil > now &&
+		target.slot === input.slot && target.clusterUid === input.clusterUid && target.installationId === input.installationId &&
+		target.namespaceUid === input.namespaceUid && scope.releaseRun === input.releaseRun && scope.attempt === input.attempt &&
+		target.imageDigest === input.imageDigest && new Set(scope.userIds).size === scope.userIds.length, invalid);
+	return { ...scope, claudePaseo: target };
+}
+
+export async function readPreviewClaudePaseoCandidate(slot: PreviewInstallationSlot, release: Release, expectedUid?: string) {
+	const { selected, sourceSha, lane, root, environment, digests } = await previewImagePullContext(slot, release);
+	const secrets = join(root, ".secrets", selected);
+	const scopePath = "config/worker/browser-conformance-candidate.json";
+	if (!existsSync(join(secrets, scopePath))) return undefined;
+	const installed = json(await readPreviewInput(secrets, "material/installation.json"));
+	const candidate = previewClaudePaseoCandidate(json(await readPreviewInput(secrets, scopePath)), {
+		slot: selected, clusterUid: lane.cluster.kubeSystemUid, namespace: lane.namespace,
+		installationId: installed.installationId, namespaceUid: installed.namespaceUid, source: sourceSha,
+		releaseRun: release.source?.releaseRun, attempt: release.source?.attempt, imageDigest: digests.get("agent-runtime-claude"),
+	});
+	if (candidate) assert(installed.environment === selected && installed.namespace === lane.namespace &&
+		(!expectedUid || expectedUid === installed.namespaceUid) &&
+		!existsSync(join(environment, "operator/single-agent-template-release.json")), "PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID");
+	return candidate;
+}
+
 export async function renderPreviewValues(slot: PreviewInstallationSlot, release: Release, options: RenderOptions = {}) {
 	const { selected, sourceSha, scope, lane, root, environment, prefix, registry, rows, digests, reference } =
 		await previewImagePullContext(slot, release);
 	const secrets = join(root, ".secrets", selected);
+	const claudePaseoCandidate = await readPreviewClaudePaseoCandidate(slot, release, options.expectedUid);
 	const images = {
 		web: reference("web"), api: reference("platform-api"), worker: reference("platform-worker"),
 		directory: reference("enterprise-directory-sync"),
@@ -186,6 +222,19 @@ export async function renderPreviewValues(slot: PreviewInstallationSlot, release
 	const worker = configuration.worker!;
 	const api = configuration.api!;
 	const plain = (value?: string) => Buffer.from(value ?? "", "base64").toString("utf8");
+	const candidateFile = "claude-paseo-candidate-binding.json";
+	assert(!Object.hasOwn(api, candidateFile) && !Object.hasOwn(worker, candidateFile) &&
+		!Object.hasOwn(api, "browser-conformance-candidate.json"), "PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID");
+	if (options.candidateBinding || (claudePaseoCandidate && !options.pending)) {
+		const invalid = "PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID";
+		assert(claudePaseoCandidate && options.candidateBinding && !options.pending, invalid);
+		const prepared = json(plain(options.candidateBinding));
+		const { claudePaseo: target, ...scope } = claudePaseoCandidate;
+		assert(prepared.schemaVersion === 1 && JSON.stringify(prepared.target) === JSON.stringify(target) &&
+			JSON.stringify(prepared.scope) === JSON.stringify(scope) &&
+			prepared.imageRepository === prefix + "/agent-runtime-claude", invalid);
+		api[candidateFile] = worker[candidateFile] = options.candidateBinding;
+	}
 	const capacityImport = "import sessionCapacity from './session-capacity.json' with { type: 'json' };";
 	const network = plain(worker["worker-network.mjs"]);
 	if (network.startsWith(capacityImport + "\n")) {
@@ -228,7 +277,7 @@ export async function renderPreviewValues(slot: PreviewInstallationSlot, release
 		? json(await readPreviewInput(environment, "deploy-materials.json"))
 		: undefined;
 	if (configuredOperations) configuration.operations = operations;
-	return { prefix, releaseReferences: rows.map(image => reference(image.name)), missing, values: {
+	return { prefix, releaseReferences: rows.map(image => reference(image.name)), missing, claudePaseoCandidate, values: {
 		directory: { corpId }, ...(registry ? { standardTemplateRegistry: registry } : {}), deploymentRelease: release, images,
 		imageCaches: { pullSecret: lane.images.pullSecret, images: [...templateIds.map(id => reference("agent-runtime-" + id)),
 			reference("agent-runtime-host"), images.api, images.worker], groups: [...templates].map(image => [image, images.worker]) },

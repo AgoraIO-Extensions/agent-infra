@@ -399,6 +399,8 @@ export type WorkloadObservationV1 =
 	| WorkloadCertificateFailureV1;
 
 export interface WorkloadRuntimePortV1 {
+	/** Installed deployment facts can require another preflight at the current Agent configuration. */
+	deploymentBindingChanged?(state: WorkloadReconciliationStateV1): boolean;
 	/** Pure check of the retained deployment against the current public route policy. */
 	rollbackRouteCompatible?(state: WorkloadReconciliationStateV1): boolean;
 	capabilities(
@@ -959,6 +961,15 @@ export function createWorkloadReconciliationV1(dependencies: {
 							});
 						}
 						case "ready": {
+							if (!stopped && runtime.deploymentBindingChanged?.(state)) {
+								return advance("preflight", {
+									candidate: {
+										configuration: state.candidate.configuration,
+										deployment: null,
+									},
+									revision: nextRevision(state.revision),
+								});
+							}
 							const health = await observeWorkload();
 							if (health === "certificate-unavailable")
 								return await closeUnreadableCertificate();

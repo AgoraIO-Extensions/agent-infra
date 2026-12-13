@@ -20,7 +20,7 @@ export function cacheIdForTemplatePreflight(receipt: any, sourceSha: string, ima
 	return matches[0].id;
 }
 
-export async function prepareTemplatePreflight(listFile: string, manifestFile: string, evidenceDirectory: string, worktree: string, sourceSha: string, kubeconfig: string, namespace: string, bootstrapFile?: string, trial?: { trustedTrialTarget: string; qualification?: { scope: QualificationScope; beforeCredentialRead: (job: Record<string, any>) => void } }, renderedManifest?: string, cacheReceiptFile?: string) {
+export async function prepareTemplatePreflight(listFile: string, manifestFile: string, evidenceDirectory: string, worktree: string, sourceSha: string, kubeconfig: string, namespace: string, bootstrapFile?: string, trial?: { trustedTrialTarget: string; qualification?: { scope: QualificationScope; beforeCredentialRead: (job: Record<string, any>) => void } }, renderedManifest?: string, cacheReceiptFile?: string, claudePaseo?: { namespaceUid: string; imageDigest: string }) {
 	assert(/^[a-f0-9]{40}$/u.test(sourceSha) && isAbsolute(worktree) && isAbsolute(evidenceDirectory) && isAbsolute(kubeconfig));
 	assert([worktree, evidenceDirectory, kubeconfig].every((value) => !/[\r\n\0]/u.test(value)));
 	const stat = await lstat(evidenceDirectory);
@@ -36,7 +36,8 @@ export async function prepareTemplatePreflight(listFile: string, manifestFile: s
 	const cacheReceipt = cacheReceiptFile === undefined ? undefined : await privateJson(cacheReceiptFile);
 	const acs = renderedManifest === undefined ? undefined : renderedCodexAcsPlacementV1(renderedManifest, namespace);
 	if (acs) assert(bootstrap && !trial, "PREFLIGHT_TARGET_INVALID");
-	const count = trial || acs ? 1 : 4;
+	assert(!claudePaseo || (bootstrap && !trial && !acs), "PREFLIGHT_TARGET_INVALID");
+	const count = trial || acs || claudePaseo ? 1 : 4;
 	if (trial) assert(bootstrap && trusted && namespace === "ack-community-m1-4405", "PREFLIGHT_TARGET_INVALID");
 	assert(list.schemaVersion === 1 && Array.isArray(list.jobs) && list.jobs.length === count && new Set(list.jobs).size === count);
 	assert(manifest.schemaVersion === 1 && manifest.commitSha === sourceSha && manifest.platform === "linux/amd64");
@@ -56,6 +57,9 @@ export async function prepareTemplatePreflight(listFile: string, manifestFile: s
 		}
 		const image = manifest.images?.[job.templateId];
 		if (acs) assertAcsTemplatePreflightJob(job, acs.session);
+		if (claudePaseo) assert(job.templateId === "claude" && job.transport === "paseo-sdk-pod" &&
+			job.validationContext?.namespaceUid === claudePaseo.namespaceUid && job.imageDigest === claudePaseo.imageDigest,
+			"PREFLIGHT_JOB_BINDING_INVALID");
 		if (trial) {
 			assert.deepEqual(job.validationContext, trusted, "PREFLIGHT_TARGET_INVALID");
 			assert(job.templateId === "codex" && job.transport === "paseo-sdk-pod" &&

@@ -6,8 +6,10 @@ import {
 } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { isAbsolute } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { registeredSessionPodToken } from "@agent-infra/agent-runtime";
 import {
+	BrowserReleaseCandidateV1Schema,
 	PI_BROWSER_SESSION_READINESS_TIMEOUT_MS,
 	WorkloadReadinessGrantClaimsV1Schema,
 	WorkloadReadinessGrantClaimsV2Schema,
@@ -27,11 +29,14 @@ import { createOciImageRegistryAdapterV1 } from "@agent-infra/image-registry";
 import {
 	createDeploymentModelCatalogAdapterV1,
 	createModelAccessValidatorV1,
+	readClaudePaseoCandidateBindingV1,
 	validateStandardTemplateModelBindingsV1,
 } from "@agent-infra/model-catalog";
 import {
 	captureConnectionConsumerRegistrationPolicyV1,
 	parseEvaluationAnalysisPolicyV1,
+	parseWorkloadExecutionCapacityV1,
+	workloadResourceConfigurationHashV1,
 } from "@agent-infra/platform-core";
 import { createWorkloadSecretKeyringDecryptorV1 } from "@agent-infra/secret-store/worker";
 import { KubeConfig } from "@kubernetes/client-node";
@@ -287,6 +292,31 @@ export async function createProductionWorkloadWorkerOptionsV1(
 			...(input.browserBinding ? { browserBinding: input.browserBinding } : {}),
 		});
 		signal.throwIfAborted();
+		const roleDirectory = "file:///var/run/agent-infra/deployment/";
+		const claudePaseoCandidate =
+			await readClaudePaseoCandidateBindingV1(roleDirectory);
+		if (claudePaseoCandidate) {
+			const { target, scope, capacity } = claudePaseoCandidate;
+			const raw = BrowserReleaseCandidateV1Schema.parse(
+				JSON.parse(
+					await readFile(
+						new URL("browser-conformance-candidate.json", roleDirectory),
+						"utf8",
+					),
+				),
+			);
+			const approved = parseWorkloadExecutionCapacityV1(capacity);
+			if (
+				scope.namespace !== input.policy.namespace ||
+				!isDeepStrictEqual(raw, { ...scope, claudePaseo: target }) ||
+				approved.imageDigest !== target.imageDigest ||
+				approved.resourceProfileRef !== input.policy.resourceProfileRef ||
+				approved.maximumConcurrentExecutions !== 1 ||
+				approved.resourceConfigurationHash !==
+					workloadResourceConfigurationHashV1(input.policy)
+			)
+				throw new Error("CLAUDE_PASEO_CANDIDATE_BINDING_INVALID");
+		}
 		return {
 			databaseUrl: input.databaseUrl,
 			...(connectionConsumerRegistration !== undefined
@@ -310,6 +340,7 @@ export async function createProductionWorkloadWorkerOptionsV1(
 			admissionPolicyRef: input.admissionPolicyRef,
 			registrySubjectRef: input.registrySubjectRef,
 			templateModelBindings,
+			claudePaseoCandidate,
 			singleAgentReadiness: input.singleAgentReadiness,
 			singleAgentTemplateRelease: await readInstalledWorkerTemplateReleaseV1(
 				input.singleAgentTemplateRelease,

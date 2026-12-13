@@ -79,9 +79,22 @@ Operations 资源，并核对 Worker 实际挂载的配置来自所选槽位。�
 Worker 根据实际 Prepare run/attempt、当前用户和模板 digest 复核。原始
 `browser-conformance-candidate.json` 只挂载给 Worker。
 
-具名 Claude Paseo 浏览器候选的部署装配、正式采用与回滚要求见
+具名 Claude Paseo 浏览器候选使用已安装槽位的普通受保护预览部署。把 `claudePaseo` 加到
+上述 Worker Scope，填入 `slot`、`clusterUid`、`namespaceUid`、`installationId`、
+`agentId`、`configurationRevision`、`templateId: claude`、`transport: paseo-sdk-pod`、
+`imageDigest` 与 `browserDeclarationSha256`。沿用 Scope 外层的 `namespace`、`source`、
+`releaseRun`、`attempt`、`validUntil` 与 `userIds`。这些值必须对应同一已选 Preview
+Prepare 发布和已获准的 Agent 当前修订。`browserDeclarationSha256` 是部署的
+`browser_declaration` 经预览发布工具序列化后的 SHA-256。选用已包含本能力的 App 和执行器，
+分别沿普通预览的来源资格核对精确提交和同源回执。
+
+四模板普通预检仍执行原 Claude Native 校验。具名 Claude Paseo 使用同一安装的独立单 Agent
+测量，经正式模型和容量校验后派生 API/Worker 的只读配置。正式部署以原 Helm revision、
+预检归档及安装回读为准。交接时提供槽位与 namespace UID、App SHA、Prepare run/attempt、
+目标 Agent 与配置修订、Claude digest、采用归档和正式部署回执。候选只适用于原安装的
+同槽升级。退出候选时从受保护配置移除 `claudePaseo`，用原普通部署验证正式绑定。已受理
+操作沿原 Session/fence 核对。参见
 [工程 Spec §10.4](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#具名-claude-paseo-浏览器隔离候选)。
-实际支持入口由 [#5559](https://github.com/AgoraIO-Extensions/agent-infra/issues/5559) 交付。
 
 File Exchange 根据已投影的 `storage.credentialsFile` 读取对应文件，省略时由预览的 API 进程
 通过同一 S3 SDK client 解析部署身份的凭据链。缺少凭据的 API 在进入 Ready 前拒绝启动。需要 SDK 凭据链的预览探针从当前 API 的健康响应读取固定确认状态；

@@ -11,7 +11,10 @@ import {
 	bindStandardTemplateRegistryDeploymentV1,
 	readPublishedBrowserDeclarationV1,
 } from "@agent-infra/image-registry/deployment";
-import { createDeploymentBrowserReader } from "@agent-infra/model-catalog";
+import {
+	createDeploymentBrowserReader,
+	readClaudePaseoCandidateBindingV1,
+} from "@agent-infra/model-catalog";
 import { readOperationsConfigurationV2 } from "@agent-infra/observability/operations";
 import {
 	captureConnectionConsumerRegistrationPolicyV1,
@@ -118,6 +121,8 @@ const {
 
 const apiInput = {
 	...apiInputFromModule,
+	claudePaseoCandidate:
+		await readClaudePaseoCandidateBindingV1(configurationModule),
 	// §13.5.7: the approved deployment configuration selects the offline source.
 	connectionHistoricalRevocation,
 	readDeploymentBrowsers: createDeploymentBrowserReader(

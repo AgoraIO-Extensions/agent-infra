@@ -1,9 +1,12 @@
+import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { AgentResourceProfileProjectionV1Schema } from "@agent-infra/contracts/pilot";
 import { OciImageReferenceV1Schema } from "@agent-infra/contracts/workload";
 import {
 	type AgentDefaultRelayKeyEndpointPolicyV1,
+	type ClaudePaseoCandidateBindingV1,
 	createDeploymentModelDisplayNamesV1,
+	resolveClaudePaseoCandidateModelBindingV1,
 } from "@agent-infra/model-catalog";
 import {
 	type AgentConfigurationAuthorityContextV1,
@@ -15,7 +18,10 @@ import {
 	isSkillHubAgentVersionV1,
 	PersonalRelayKeyErrorV1,
 } from "@agent-infra/platform-core";
-import { PostgresPlatformUserDisablesV1 } from "@agent-infra/platform-store";
+import {
+	PostgresAgentConfigurationQueryV1,
+	PostgresPlatformUserDisablesV1,
+} from "@agent-infra/platform-store";
 import {
 	createRelayKeyEncryptorV1,
 	createSecretEncryptorV1,
@@ -94,6 +100,7 @@ export interface ProductionPlatformApiInputV1
 	readonly readDeploymentBrowsers?: import("@agent-infra/model-catalog").ReadDeploymentBrowsers;
 	/** Model reads on the committed single-Agent source, bound by the installed manual release. */
 	readonly committedModelBinding?: ReadCommittedModelBindingV1;
+	readonly claudePaseoCandidate?: ClaudePaseoCandidateBindingV1;
 	/** Deployment-owned operations configuration for the administrator resource projection. */
 	readonly operations?: PlatformApiAssemblyInput["operations"];
 	/** Trusted deployment-owned reserve policy; never populated from an HTTP request. */
@@ -477,6 +484,63 @@ export function createProductionPlatformApiAssemblyInputV1(
 		throw new Error("PLATFORM_DEPLOYMENT_CONFIGURATION_INVALID");
 	}
 	const identityScope = createDeploymentIdentityScope(input.identity);
+	const claudePaseo = input.claudePaseoCandidate;
+	const candidateModelBinding: ReadCommittedModelBindingV1 | undefined =
+		claudePaseo
+			? async (agentId, source) => {
+					if (agentId !== claudePaseo.target.agentId) return null;
+					const identity = await identityScope.currentIdentity(randomUUID());
+					const { scope, target } = claudePaseo;
+					if (
+						!scope.userIds.includes(identity.userId) ||
+						scope.validUntil <= Date.now()
+					)
+						throw new Error("CLAUDE_PASEO_CANDIDATE_BINDING_INVALID");
+					const template = input.templates.find(
+						(entry) => entry.templateId === "claude",
+					);
+					const context = template?.validationContext;
+					if (
+						!context ||
+						context.sourceCommit !== scope.source ||
+						context.clusterUid !== target.clusterUid ||
+						context.namespace !== scope.namespace ||
+						context.namespaceUid !== target.namespaceUid ||
+						context.installationId !== target.installationId
+					)
+						throw new Error("CLAUDE_PASEO_CANDIDATE_BINDING_INVALID");
+					const query = new PostgresAgentConfigurationQueryV1({
+						databaseUrl: input.databaseUrl,
+					});
+					try {
+						const current = await query.readVersionedAuthority({
+							agentId,
+							actorId: identity.userId,
+							organizationIds: identity.organizationIds,
+							isAdministrator: false,
+						});
+						if (
+							current.outcome !== "found" ||
+							!isDeepStrictEqual(source, current.configuration.source)
+						)
+							throw new Error("CLAUDE_PASEO_CANDIDATE_BINDING_INVALID");
+						return (
+							resolveClaudePaseoCandidateModelBindingV1(
+								claudePaseo,
+								input.agentDefaultRelayKeyPolicy?.templateBindings ?? [],
+								{
+									agentId,
+									source,
+									userId: identity.userId,
+									revision: current.configuration.revision,
+								},
+							) ?? null
+						);
+					} finally {
+						await query.close();
+					}
+				}
+			: undefined;
 	const readModelDisplayNames = createDeploymentModelDisplayNamesV1({
 		metadata: input.modelDisplayMetadata,
 		modelCatalog: { ...input.modelCatalog },
@@ -490,6 +554,7 @@ export function createProductionPlatformApiAssemblyInputV1(
 					modelCatalog: input.modelCatalog,
 					...input.agentDefaultRelayKeyPolicy,
 					committedModelBinding,
+					candidateModelBinding,
 					validation: input.personalRelayKeyValidation,
 				})
 			: undefined;
