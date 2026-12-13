@@ -243,7 +243,9 @@ test("The pinned tool profiles retain their artifact and download contracts", (t
 			profile ? [] : [`HELM_PLUGINS=${dir}/deploy-tools/helm-plugins`],
 		);
 		for (const call of downloads) {
-			assert.match(call, /--connect-timeout 10 --max-time 300/u);
+			// GitHub release assets get a longer resumable budget (#5590).
+			const budget = call.includes("https://api.github.com/") ? 600 : 300;
+			assert.match(call, new RegExp(`--connect-timeout 10 --max-time ${budget} `, "u"));
 			assert.doesNotMatch(call, /--speed-(?:time|limit)/u);
 		}
 	}

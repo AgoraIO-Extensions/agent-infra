@@ -44,7 +44,7 @@ jobs:
     if: github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected
     runs-on: agent-infra-deploy
     environment: production
-    timeout-minutes: 60
+    timeout-minutes: 120
     env:
       # Abort a GitHub fetch that stalls below 100 KiB/s for 20 s so it is retried, instead of
       # hanging until the connection resets (observed from the cluster).
@@ -77,7 +77,7 @@ jobs:
           [[ "$EXECUTOR_SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]
           archive="$RUNNER_TEMP/executor.tar.gz"
           curl --fail --location --proto '=https' --tlsv1.2 --silent --show-error \
-            --connect-timeout 10 --max-time 60 --retry 3 --retry-all-errors \
+            --connect-timeout 10 --speed-limit 4096 --speed-time 60 --max-time 1800 --retry 3 --retry-all-errors \
             "https://codeload.github.com/AgoraIO-Extensions/agent-infra/tar.gz/$EXECUTOR_SOURCE_SHA" --output "$archive"
           metadata="$RUNNER_TEMP/executor-commit.json"
           curl --fail --location --proto '=https' --tlsv1.2 --silent --show-error \
@@ -183,7 +183,7 @@ jobs:
           [[ "$EXECUTOR_SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]
           archive="$RUNNER_TEMP/executor.tar.gz"
           curl --fail --location --proto '=https' --tlsv1.2 --silent --show-error \
-            --connect-timeout 10 --max-time 60 --retry 3 --retry-all-errors \
+            --connect-timeout 10 --speed-limit 4096 --speed-time 60 --max-time 1800 --retry 3 --retry-all-errors \
             "https://codeload.github.com/AgoraIO-Extensions/agent-infra/tar.gz/$EXECUTOR_SOURCE_SHA" --output "$archive"
           metadata="$RUNNER_TEMP/executor-commit.json"
           curl --fail --location --proto '=https' --tlsv1.2 --silent --show-error \
