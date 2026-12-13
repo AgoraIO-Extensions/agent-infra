@@ -17,6 +17,10 @@ on:
         description: Attempt that produced the original restore receipt
         type: string
         required: false
+      pull-isolation-checkpoint:
+        description: Status only; SHA256 of the installer isolation snapshot
+        type: string
+        required: false
 permissions: {}
 concurrency:
   group: ${{ github.ref == 'refs/heads/main' && github.ref_protected && inputs.operation != 'status' && 'ack-4438-receivers-write' || format('ack-4438-receivers-read-{0}', github.run_id) }}
@@ -31,6 +35,7 @@ jobs:
       actions: read
       id-token: write
     env:
+      ACK_4438_ISOLATION_CHECKPOINT: ${{ inputs.pull-isolation-checkpoint }}
       ACK_4438_OPERATION: ${{ inputs.operation }}
       ACK_4438_ORIGINAL_RUN: ${{ inputs.original-run-id }}
       ACK_4438_ORIGINAL_ATTEMPT: ${{ inputs.original-attempt }}

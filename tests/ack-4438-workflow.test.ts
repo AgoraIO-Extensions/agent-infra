@@ -83,8 +83,9 @@ test("installer binds the exact ACK-mapped OIDC username in RBAC and admission",
 	const bundle = bootstrapObjects(uid, writerIdentity("10", "20"));
 	const bindings = bundle.filter((object) => "subjects" in object);
 	assert.equal(bindings.length, 3);
-	for (const { subjects } of bindings) {
-		assert.deepEqual(subjects, [
+	for (const binding of bindings) {
+		assert.ok("subjects" in binding);
+		assert.deepEqual(binding.subjects, [
 			{
 				apiGroup: "rbac.authorization.k8s.io",
 				kind: "User",
@@ -140,7 +141,20 @@ test("installer render binds only non-secret writer operations and the fixed can
 		"operation",
 		"original-attempt",
 		"original-run-id",
+		"pull-isolation-checkpoint",
 	]);
+	assert.deepEqual(
+		workflow.on.workflow_dispatch.inputs["pull-isolation-checkpoint"],
+		{
+			description: "Status only; SHA256 of the installer isolation snapshot",
+			type: "string",
+			required: false,
+		},
+	);
+	assert.equal(
+		workflow.jobs.receiver.env.ACK_4438_ISOLATION_CHECKPOINT,
+		"${{ inputs.pull-isolation-checkpoint }}",
+	);
 	assert.equal(workflow.jobs.receiver.environment, "ack-4438-receivers");
 	assert.equal(workflow.jobs.receiver["runs-on"], "agent-infra-deploy");
 	assert.match(workflow.jobs.receiver.if, /github\.ref_protected/);
@@ -159,7 +173,12 @@ test("the receiver Deployment policy closes each Pod security context to the rev
 			object.kind === "ValidatingAdmissionPolicy" &&
 			object.metadata.name === "ack-4438-receivers-deployment",
 	);
-	assert.ok(policy && "spec" in policy && "validations" in policy.spec);
+	assert.ok(
+		policy &&
+			"spec" in policy &&
+			"validations" in policy.spec &&
+			policy.spec.validations,
+	);
 	const validations = policy.spec.validations.filter(
 		({ message }) =>
 			message === "Receiver object differs from the reviewed declaration",
