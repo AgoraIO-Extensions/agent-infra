@@ -1856,8 +1856,9 @@ Registry 准入，并通过既有发布服务身份签署本次就绪回执。AP
 #### 具名 Claude Paseo 浏览器隔离候选
 
 获准的隔离预览槽位可为一个具名标准 Claude Agent 装配 `paseo-sdk-pod`，用于浏览器首次验收或复验。
-授权来自同槽受保护部署输入中的有限期候选 Scope，由现有部署 writer 核对并投影到实际安装的
-API 与 Worker 只读配置。该次选择同时绑定槽位、集群与安装 ID、namespace 及其 UID、具名
+授权来自同槽受保护部署输入中的有限期候选 Scope。原始 `browser-conformance-candidate.json`
+只挂载给 Worker。现有部署 writer 核对同一 Scope 与正式采用记录后，为实际安装的 API 和
+Worker 派生只读的具名绑定投影。该投影绑定槽位、集群与安装 ID、namespace 及其 UID、具名
 Agent、标准 Claude 模板、预期 Agent 配置修订、实际传输、不可变镜像与 Browser declaration，
 以及已准入的公开 App 仓库与源码提交、镜像发布 run/attempt 和 Scope 的获准用户与截止时间。
 采用事实沿原部署记录保存。Platform DB 继续保存 Agent 配置与业务状态。
@@ -1880,9 +1881,9 @@ Owner、消息、模型、环境变量或浏览器请求无权选择传输。采
 Agent 配置、目录与安装数据库的权威边界，禁止经旧单 Agent 镜像更新 SQL 或另设发布服务
 改变绑定。
 
-API 使用当前可信身份和权威 Agent 配置校验新候选请求的资格与配置修订。Worker 独立核对
-同一已采用绑定，通过原 Runtime/Workload 修订和 fence 验证后，把实际传输及镜像冻结在现有
-V4 模型投影及 Session 绑定。Host 核对 Worker 签发的作用域、原 Session/generation、
+API 从安装的只读投影校验当前可信主体的资格、具名目标、权威 Agent 配置修订与有效期。
+Worker 独立复核同一已采用绑定及原 Scope，通过原 Runtime/Workload 修订和 fence 验证后，
+把实际传输及镜像冻结在现有 V4 模型投影及 Session 绑定。Host 核对 Worker 签发的作用域、原 Session/generation、
 Execution Grant 和 fence，按冻结的传输运行。绑定变化须按 [§10.2](#102-期望状态)
 和原 Workload 调谐核验有效 Runtime 输入，采用前一修订的就绪结论不能准入新绑定。
 已分配的 Session 和已受理的 Execution 继续按其原冻结投影识别。
