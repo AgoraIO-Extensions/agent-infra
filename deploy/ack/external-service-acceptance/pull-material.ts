@@ -131,15 +131,21 @@ type PullMaterialInstallation = {
 	create: (secret: object, dryRun: boolean) => Secret;
 };
 
-function verifySecret(live: Secret | undefined, bytes: string, expectedUid?: string, dryRun = false) {
+export function verifyPullSecretMetadata(live: Omit<Secret, "data"> | undefined, expectedUid?: string, dryRun = false) {
 	requirePull(live?.apiVersion === "v1" && live.kind === "Secret" && live.immutable === true && live.type === type &&
 		live.metadata?.name === metadata.name && live.metadata.namespace === metadata.namespace &&
 		digest(live.metadata.labels) === digest(metadata.labels) && !live.metadata.deletionTimestamp &&
 		!live.metadata.ownerReferences?.length && namespaceUidPattern.test(live.metadata.uid ?? "") &&
-		(!expectedUid || live.metadata.uid === expectedUid) && (dryRun || positiveInteger.test(live.metadata.resourceVersion ?? "")) &&
-		digest(live.data) === digest({ [key]: Buffer.from(bytes).toString("base64") }),
+		(!expectedUid || live.metadata.uid === expectedUid) && (dryRun || positiveInteger.test(live.metadata.resourceVersion ?? "")),
 		"ACK_4438_PULL_SECRET_READBACK_MISMATCH");
 	return live.metadata;
+}
+
+function verifySecret(live: Secret | undefined, bytes: string, expectedUid?: string, dryRun = false) {
+	const metadata = verifyPullSecretMetadata(live, expectedUid, dryRun);
+	requirePull(digest(live?.data) === digest({ [key]: Buffer.from(bytes).toString("base64") }),
+		"ACK_4438_PULL_SECRET_READBACK_MISMATCH");
+	return metadata;
 }
 
 const desired = (config: string) => ({
@@ -157,7 +163,7 @@ export async function stagePullMaterial(
 	const fixture = Buffer.from(["dry-run", "synthetic"].join(":")).toString("base64");
 	const synthetic = JSON.stringify({ auths: { [pull.entry]: { auth: fixture } } });
 	const existing = io.read();
-	requirePull(previous ? verifyPullMaterialReceipt(previous, image, mirrorReceiptSha256) && existing?.metadata.uid === previous.uid && previous.isolation === isolation
+	requirePull(previous ? verifyPullMaterialReceipt(previous, image, mirrorReceiptSha256) && existing?.metadata.uid === previous.uid
 		: !existing, "ACK_4438_PULL_SECRET_OWNERSHIP_MISMATCH");
 	io.quota();
 	if (!previous) verifySecret(io.create(desired(synthetic), true), synthetic, undefined, true);
@@ -167,7 +173,7 @@ export async function stagePullMaterial(
 	if (previous) {
 		const live = verifySecret(io.read(), config, previous.uid);
 		requirePull(BigInt(live.resourceVersion) >= BigInt(previous.resourceVersion), "ACK_4438_PULL_SECRET_READBACK_MISMATCH");
-		return previous;
+		return { ...previous, isolation };
 	}
 	io.quota();
 	const { uid, resourceVersion } = verifySecret(io.create(desired(config), false), config);

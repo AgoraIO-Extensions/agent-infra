@@ -6,7 +6,7 @@ import { installedNamespaceUid, namespaceBindingLabel, namespaceUidPattern, posi
 import { readCaller, readPrivate, writeExclusiveOutput } from "./bootstrap-resume.ts";
 import { pullAdmissionObjects, pullGuardName, pullOwnerLabel, reviewedProbeNodes, runtimeColdStartPods, runtimeProbeName } from "./pull-admission.ts";
 import { pullIsolationCheckpoint, pullReviewDeclarations, verifyPullIsolation } from "./pull-isolation.ts";
-import { readHarborSource, stagePullMaterial, verifyPullMaterialReceipt, verifyRegistryPull } from "./pull-material.ts";
+import { readHarborSource, stagePullMaterial, verifyPullMaterialReceipt, verifyPullSecretMetadata, verifyRegistryPull } from "./pull-material.ts";
 import { receiverRuntime } from "./runtime.ts";
 import { productionDeployServiceAccount } from "../production-receiver-permissions.ts";
 import {
@@ -110,7 +110,7 @@ function verifyNamespace(namespaceUid: string, kube = kubectl) {
 	);
 }
 
-function quotaPlan(namespaceUid: string, needed = 4, kube = kubectl) {
+function quotaPlan(namespaceUid: string, needed: number, kube = kubectl) {
 	verifyNamespace(namespaceUid, kube);
 	const resource = JSON.parse(
 		kube(["get", "resourcequota", quota, "-o", "json"]),
@@ -201,7 +201,7 @@ export function stageMaterials(
 		if (known) emit({ kind: "Secret", name, namespaceUid, uid: known.uid });
 		else missing.push(object);
 	}
-	const plan = quotaPlan(namespaceUid, missing.length + 2, kube);
+	const plan = pullQuota(namespaceUid, kube);
 	check(
 		plan.hard === plan.requestedHard,
 		"ACK_4438_INSTALLER_SECRET_QUOTA_REQUIRED",
@@ -256,7 +256,8 @@ function authorizationState() {
 	}));
 }
 
-export function pullQuota(kube = kubectl) {
+export function pullQuota(namespaceUid: string, kube = kubectl) {
+	verifyNamespace(namespaceUid, kube);
 	const names = [...sides.map(materialName), tlsName, runtimePullSecret];
 	const missing = names.filter((name) => !kube(["get", "secret", name, "--ignore-not-found", "-o", "name"]));
 	const raw = kube(["get", "certificate.cert-manager.io", tlsName, "--ignore-not-found", "-o", "json"]);
@@ -286,7 +287,7 @@ export function pullQuota(kube = kubectl) {
 			reserve = 0;
 		}
 	}
-	return quotaPlan(installedNamespaceUid, missing.length + reserve, kube);
+	return quotaPlan(namespaceUid, missing.length + reserve, kube);
 }
 
 export function existingPullConsumer(value: unknown): boolean {
@@ -344,10 +345,22 @@ async function pullOperation(operation: string, args: string[]) {
 		return { guardSha256: verifyGuardObjects(guard), authorizationSha256: authorizationState() };
 	};
 	const dryRun = (object: object) => kubectl(["create", "--dry-run=server", "-f", "-", "-o", "name"], object);
-	const verifyGuards = () => {
+	const readPullMetadata = () => {
+		const raw = kubectl(["get", "secret", runtimePullSecret, "--ignore-not-found",
+			"-o", 'jsonpath={.apiVersion}|{.kind}|{.immutable}|{.type}|{.metadata}']);
+		if (!raw) return undefined;
+		const [apiVersion, kind, immutable, type, ...metadata] = raw.split("|");
+		return { apiVersion, kind, immutable: immutable === "true", type, metadata: JSON.parse(metadata.join("|")) };
+	};
+	const verifyExisting = (known: Parameters<typeof verifyPullSecretMetadata>[1], version?: string) => {
+		const revision = verifyPullSecretMetadata(readPullMetadata(), known);
+		check(version && BigInt(revision.resourceVersion) >= BigInt(version), "ACK_4438_PULL_SECRET_READBACK_MISMATCH");
+		return revision;
+	};
+	const verifyGuards = (material?: import("./pull-material.ts").PullMaterialReceipt) => {
 		verifyNoExistingPullConsumer();
-		const denied = (object: object, policy: string) => {
-			const result = kubectlResult(["create", "--dry-run=server", "-f", "-", "-o", "name"], object);
+		const denied = (object: object, policy: string, args = ["create", "--dry-run=server", "-f", "-", "-o", "name"]) => {
+			const result = kubectlResult(args, object);
 			check(result.status === 1 && result.stderr.includes(`ValidatingAdmissionPolicy '${policy}' with binding '${policy}'`) &&
 				result.stderr.includes("Receiver pull material is restricted to the reviewed installation"),
 				"ACK_4438_PULL_PROBE_DENIAL_UNVERIFIED");
@@ -375,8 +388,20 @@ async function pullOperation(operation: string, args: string[]) {
 				labels: { [managedKey]: receiverName, [pullOwnerLabel]: installedNamespaceUid } },
 			stringData: { ".dockerconfigjson": JSON.stringify({ auths: {} }) },
 		};
-		denied({ ...secret, immutable: false }, pullGuardName + "-secret");
-		dryRun(secret);
+		if (material) {
+			const before = verifyExisting(material.uid, material.resourceVersion);
+			const target = `/api/v1/namespaces/${namespace}/secrets/${runtimePullSecret}?dryRun=All`;
+			const args = ["delete", "--raw", target, "-f", "-"];
+			const deletion = { apiVersion: "v1", kind: "DeleteOptions", dryRun: ["All"] };
+			denied(deletion, pullGuardName + "-secret", args);
+			kubectl(args, { ...deletion, preconditions: { uid: material.uid } });
+			check(verifyExisting(material.uid, material.resourceVersion).resourceVersion === before.resourceVersion,
+				"ACK_4438_PULL_SECRET_READBACK_MISMATCH");
+		} else {
+			check(!readPullMetadata(), "ACK_4438_PULL_SECRET_OWNERSHIP_MISMATCH");
+			denied({ ...secret, immutable: false }, pullGuardName + "-secret");
+			dryRun(secret);
+		}
 		for (const deployment of deployments) {
 			const foreign = structuredClone(deployment);
 			foreign.metadata.name += "-synthetic";
@@ -386,11 +411,14 @@ async function pullOperation(operation: string, args: string[]) {
 	if (operation === "pull-isolation-inputs") {
 		absentProbe();
 		const snapshot = ledger();
-		verifyGuards();
+		const previous = proofPath ? JSON.parse(readPrivate(proofPath)) : undefined;
+		if (proofPath) check(verifyPullMaterialReceipt(previous, runtime.image, runtime.mirrorReceiptSha256),
+			"ACK_4438_PULL_MATERIAL_RECEIPT_REQUIRED");
+		verifyGuards(previous);
 		check(digest(ledger()) === digest(snapshot), "ACK_4438_PULL_ISOLATION_DRIFT");
 		save({ namespaceUid: installedNamespaceUid, ...snapshot,
 			checkpoint: pullIsolationCheckpoint(snapshot.guardSha256, snapshot.authorizationSha256),
-			reviews: pullReviewDeclarations(), quota: pullQuota() });
+			reviews: pullReviewDeclarations(), quota: pullQuota(installedNamespaceUid) });
 		return;
 	}
 
@@ -409,8 +437,7 @@ async function pullOperation(operation: string, args: string[]) {
 		check(sourcePath && verifyIsolation(JSON.parse(readPrivate(sourcePath))) === material.isolation,
 			"ACK_4438_PULL_ISOLATION_DRIFT");
 		verifyNoExistingPullConsumer();
-		check(kubectl(["get", "secret", runtimePullSecret, "-o", "jsonpath={.metadata.uid}|{.immutable}|{.type}"]) ===
-			material.uid + "|true|kubernetes.io/dockerconfigjson", "ACK_4438_PULL_SECRET_READBACK_MISMATCH");
+		verifyExisting(material.uid, material.resourceVersion);
 		for (const pod of pods) dryRun(pod);
 		save({ namespaceUid: installedNamespaceUid, controllerDigest, image: runtime.publicImage, pullUid: material.uid, pods });
 		return;
@@ -420,16 +447,18 @@ async function pullOperation(operation: string, args: string[]) {
 		sourcePath.endsWith("/agent-infra/.secrets/prod/external/harbor-dockerconfig.json"), "ACK_4438_PULL_INPUT_REQUIRED");
 	const proof = JSON.parse(readPrivate(proofPath));
 	const previous = previousPath ? JSON.parse(readPrivate(previousPath)) : undefined;
+	if (previousPath) check(verifyPullMaterialReceipt(previous, runtime.image, runtime.mirrorReceiptSha256),
+		"ACK_4438_PULL_MATERIAL_RECEIPT_REQUIRED");
 	const receipt = await stagePullMaterial(runtime.image, runtime.mirrorReceiptSha256, {
 		protect() {
 			absentProbe();
 			const isolation = verifyIsolation(proof);
-			if (!previous) verifyGuards();
+			verifyGuards(previous);
 			check(verifyIsolation(proof) === isolation, "ACK_4438_PULL_ISOLATION_DRIFT");
 			return isolation;
 		},
 		quota() {
-			const plan = pullQuota();
+			const plan = pullQuota(installedNamespaceUid);
 			check(plan.hard === plan.requestedHard, "ACK_4438_INSTALLER_SECRET_QUOTA_REQUIRED");
 			check(!kubectl(["get", "pod", runtimeProbeName, "--ignore-not-found", "-o", "name"]),
 				"ACK_4438_PULL_PROBE_PRESENT");
@@ -558,7 +587,7 @@ if (
 				await pullOperation(operation, args);
 				break;
 			case "quota-plan":
-				console.log(JSON.stringify(quotaPlan(args[0] ?? "")));
+				console.log(JSON.stringify(pullQuota(args[0] ?? "")));
 				break;
 			case "stage": {
 				check(

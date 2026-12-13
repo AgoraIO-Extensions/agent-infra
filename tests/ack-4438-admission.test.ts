@@ -1101,6 +1101,45 @@ test("the observed Deployment Policy fixes both Kubernetes CEL warnings and enfo
 			);
 			const allowed = dryCreate(secret);
 			assert.equal(allowed.status, 0, allowed.stderr);
+			const native = resultJson<{
+				metadata: { uid: string; resourceVersion: string };
+			}>(kubectl(connection, ["create", "-f", "-", "-o", "json"], secret));
+			const path = `/api/v1/namespaces/${namespace}/secrets/${runtimePullSecret}?dryRun=All`;
+			const deleteArgs = ["delete", "--raw", path, "-f", "-"];
+			const deletion = {
+				apiVersion: "v1",
+				kind: "DeleteOptions",
+				dryRun: ["All"],
+			};
+			const withoutUid = kubectl(connection, deleteArgs, deletion);
+			assert.equal(withoutUid.status, 1, withoutUid.stdout);
+			assert.ok(
+				withoutUid.stderr.includes(
+					`ValidatingAdmissionPolicy '${pullGuardName}-secret' with binding '${pullGuardName}-secret'`,
+				),
+			);
+			assert.match(withoutUid.stderr, /Receiver pull material is restricted/u);
+			const withUid = kubectl(connection, deleteArgs, {
+				...deletion,
+				preconditions: { uid: native.metadata.uid },
+			});
+			assert.equal(withUid.status, 0, withUid.stderr);
+			const after = resultJson<typeof native>(
+				kubectl(connection, [
+					"get",
+					"secret",
+					runtimePullSecret,
+					"-n",
+					namespace,
+					"-o",
+					"json",
+				]),
+			);
+			assert.equal(after.metadata.uid, native.metadata.uid);
+			assert.equal(
+				after.metadata.resourceVersion,
+				native.metadata.resourceVersion,
+			);
 		},
 	);
 

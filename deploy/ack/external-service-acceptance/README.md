@@ -485,13 +485,27 @@ receiver 仓库的实际 pull 授权与正式同步回执同时核对。供应�
 
 3. 沿下列固定入口供给 `aa4438-mock-runtime-pull`。保留脱敏材料回执，
    包含原 namespace UID、具名 Secret UID/RV、同步回执摘要及隔离摘要。
-   已有同名 Secret 时仅凭原创建回执接续，将其作为最后一个参数。值、
-   类型、`immutable: true`、归属或版本无法确认时停止。写入结果不明时沿
+   值、类型、`immutable: true`、归属或版本无法确认时停止。写入结果不明时沿
    原 ACK 记录核对原生创建响应和当前对象。
 
    ```bash
-   node "$material_tool" stage-pull "${fixed_inputs[@]}" "$protected_pull_receipt"      "$protected_isolation_receipt" "$protected_harbor_config"
+   node "$material_tool" stage-pull "${fixed_inputs[@]}" "$protected_pull_receipt" \
+     "$protected_isolation_receipt" "$protected_harbor_config"
    ```
+
+   已有同名 Secret 且需刷新隔离时，保留原创建回执，以该回执重新取得检查摘要。
+   程序回读同一 UID，并用带 UID 和缺 UID 的 DELETE 服务端 dry-run 复验
+   Secret 策略。取得本轮四份授权回执后，在新路径保存更新后的绑定。
+
+   ```bash
+   node "$material_tool" pull-isolation-inputs "${fixed_inputs[@]}" \
+     "$protected_new_isolation_inputs" "$protected_pull_receipt"
+   node "$material_tool" stage-pull "${fixed_inputs[@]}" "$protected_new_pull_receipt" \
+     "$protected_new_isolation_receipt" "$protected_harbor_config" "$protected_pull_receipt"
+   ```
+
+   刷新回执沿用原创建 UID 和资源版本，并绑定本轮隔离摘要。后续探针规划和恢复
+   安装绑定使用当前回执。
 
 4. 用上文原 18 项的 Policy 接续步骤，命令改用 `plan-pull-policy` 和
    `verify-pull-policy`。到 `handoff_sha256` 的参数相同。计划随后传

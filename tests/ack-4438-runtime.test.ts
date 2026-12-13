@@ -397,6 +397,7 @@ test("pull supply checks isolation and synthetic creation before reading the pro
 	let live: ReturnType<typeof create> | undefined;
 	let blocked = false;
 	let drift = false;
+	let checkpoint = "a";
 	function create(
 		object: object,
 		dryRun: boolean,
@@ -425,7 +426,9 @@ test("pull supply checks isolation and synthetic creation before reading the pro
 		protect() {
 			trace.push("isolation");
 			if (blocked) throw new Error("blocked");
-			return (drift && trace.includes("registry") ? "b" : "a").repeat(64);
+			return (drift && trace.includes("registry") ? "b" : checkpoint).repeat(
+				64,
+			);
 		},
 		quota() {
 			trace.push("quota");
@@ -503,6 +506,39 @@ test("pull supply checks isolation and synthetic creation before reading the pro
 		),
 		receipt,
 	);
+	trace.splice(0);
+	checkpoint = "c";
+	const renewed = await stagePullMaterial(
+		runtime.image,
+		runtime.mirrorReceiptSha256,
+		io,
+		receipt,
+	);
+	assert.deepEqual(renewed, { ...receipt, isolation: checkpoint.repeat(64) });
+	assert.equal(receipt.isolation, "a".repeat(64));
+	assert.deepEqual(trace.splice(0), [
+		"isolation",
+		"read",
+		"quota",
+		"source",
+		"registry",
+		"isolation",
+		"read",
+	]);
+	blocked = true;
+	await assert.rejects(
+		stagePullMaterial(runtime.image, runtime.mirrorReceiptSha256, io, receipt),
+		/blocked/u,
+	);
+	blocked = false;
+	const originalUid = live!.metadata.uid;
+	live!.metadata.uid = installedNamespaceUid;
+	await assert.rejects(
+		stagePullMaterial(runtime.image, runtime.mirrorReceiptSha256, io, receipt),
+		/OWNERSHIP_MISMATCH/u,
+	);
+	live!.metadata.uid = originalUid;
+
 	await assert.rejects(
 		stagePullMaterial(runtime.image, runtime.mirrorReceiptSha256, io),
 		/OWNERSHIP_MISMATCH/u,
@@ -689,12 +725,15 @@ test("pull quota reserves only the original certificate's missing temporary mate
 				throw new Error("unexpected");
 		}
 	};
-	assert.equal(pullQuota(io).requestedHard, 80);
+	assert.equal(pullQuota(installedNamespaceUid, io).requestedHard, 80);
 	present = false;
-	assert.equal(pullQuota(io).requestedHard, 81);
+	assert.equal(pullQuota(installedNamespaceUid, io).requestedHard, 81);
 	present = true;
 	temporary.ownerReferences[0].uid = temporary.uid;
-	assert.throws(() => pullQuota(io), /TLS_OWNERSHIP_MISMATCH/u);
+	assert.throws(
+		() => pullQuota(installedNamespaceUid, io),
+		/TLS_OWNERSHIP_MISMATCH/u,
+	);
 	assert.equal(
 		existingPullConsumer({
 			template: { spec: { imagePullSecrets: [{ name: runtimePullSecret }] } },
