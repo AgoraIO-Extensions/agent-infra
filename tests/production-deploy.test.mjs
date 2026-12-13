@@ -1231,7 +1231,7 @@ if [[ "$2" == gate ]]; then
   if [[ "$3" != --preflight-pending && "\${FULL_GATE_FAILURE:-}" == 1 ]]; then
     echo 'PRODUCTION_PUBLICATION_AUTHORITY_UNAVAILABLE' >&2; exit 1
   fi
-  printf '%s' '${JSON.stringify({ kind: "agent-infra-deploy-gate", currentRevision: installed ? 112 : null, approvalReasons: gateReasons, rolls: ["api"], activeExecutions: 0, migrations: { platform: { pending: 0, databaseAhead: false }, directory: { pending: 0, databaseAhead: false } } })}' > "\${@: -1}"
+  printf '%s' '${JSON.stringify({ kind: "agent-infra-deploy-gate", currentRevision: installed ? (settled ? 112 : 113) : null, approvalReasons: gateReasons, rolls: ["api"], activeExecutions: 0, migrations: { platform: { pending: 0, databaseAhead: false }, directory: { pending: 0, databaseAhead: false } } })}' > "\${@: -1}"
   if [[ "\${MOVE_AFTER_GATE_HISTORY:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "revision-moved"))}; fi
   if [[ "\${REMOVE_BASELINE_DURING_GATE:-}" == 1 ]]; then rm -f ${JSON.stringify(clusterBaseline)}; fi
   if [[ "\${REVISION_DURING_GATE:-}" == 1 ]]; then
@@ -7402,9 +7402,36 @@ test("empty version retains the deployed release even when the environment lane 
 test("a failed newer attempt is refused without inferring the production version from it", (t) => {
 	const h = harness({ settled: false });
 	t.after(h.cleanup);
-	assert.equal(h.run("plan", { DEPLOY_COMMAND: "deploy" }), 1);
+	// An unreadable failed-revision manifest cannot prove it is Helm's copy of the deployed one.
+	assert.equal(
+		h.run("plan", {
+			DEPLOY_COMMAND: "deploy",
+			MANIFEST_DIAGNOSTIC: "unreadable",
+		}),
+		1,
+	);
 	assert.match(h.receipt().error, /DEPLOY_RELEASE_NOT_SETTLED/u);
 	assert.deepEqual(h.calls(), []);
+});
+
+test("#5590 a failed attempt whose last revision carries the deployed manifest is the deploy base", (t) => {
+	const h = harness({ settled: false });
+	t.after(h.cleanup);
+	assert.equal(h.run("plan", { DEPLOY_COMMAND: "deploy" }), 0);
+	assert.equal(h.receipt().error, undefined);
+	assert.equal(h.receipt().revisionBefore, 113);
+	const identity = h.output().match(/^release_identity=([a-f0-9]{64})$/mu)[1];
+	h.run("apply", {
+		DEPLOY_COMMAND: "deploy",
+		PLANNED_RELEASE: identity,
+		PLANNED_HELM_COMMIT: helmSha,
+		APPROVAL_RESULT: "skipped",
+	});
+	// The write admission accepts the adopted failed revision; this stub's history stays failed after the upgrade.
+	assert.ok(
+		h.calls().includes("deploy.sh prod deploy"),
+		`${h.receipt().error}\n${h.calls().join("\n")}`,
+	);
 });
 
 test("a published tag plan binds apply to the same release and records tag and revision", (t) => {

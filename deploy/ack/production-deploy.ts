@@ -507,6 +507,8 @@ type Context = {
 	helm: string;
 	source: string;
 	selectedRevision?: number;
+	// A failed revision that carries the deployed manifest, adopted as the deploy base (#5590).
+	adoptedFailedRevision?: number;
 	liveCapacityHash?: string;
 	legacyCapacityHash?: string;
 	liveSource?: string;
@@ -1150,6 +1152,19 @@ function prepareRelease(context: Context, lane: ProductionLane): void {
 		if (Array.isArray(inventory) && inventory.length === 0) active={revision:0,status:"absent",updated:""};
 	}
 	// A failed/pending newer revision needs its owner's disposition before a new deployment.
+	// Exception (#5590): a failed upgrade whose --atomic rollback also failed leaves only failed revisions above the
+	// deployed one, the last being Helm's copy of the deployed manifest. deploy and diff continue from that copy.
+	const latest = history.at(-1);
+	const sameManifest = (a: number, b: number) => {
+		try { return releaseManifest(context, a) === releaseManifest(context, b); } catch { return false; }
+	};
+	if ((command === "deploy" || command === "diff") && active && active.revision > 0 && latest && latest.revision > active.revision &&
+		history.filter(entry => entry.revision > active!.revision).every(entry => entry.status === "failed") &&
+		sameManifest(latest.revision, active.revision)) {
+		appendFileSync(context.log, `\nfailed revision ${latest.revision} carries the manifest of deployed revision ${active.revision}; continuing from it\n`);
+		active = latest;
+		context.adoptedFailedRevision = latest.revision;
+	}
 	if (!active || (active.revision !== 0 && active.revision !== history.at(-1)?.revision))
 		throw new DeployError("DEPLOY_RELEASE_NOT_SETTLED", "production release needs its deployment owner's disposition");
 	const live = active.revision > 0 ? JSON.parse(capture(context, "helm", ["get", "values", lane.release, "-n", lane.helmHistoryNamespace, "--revision", String(active.revision), "-o", "json"])) : {};
@@ -2436,7 +2451,8 @@ async function apply(context: Context): Promise<void> {
 			const revision = context.selectedRevision!;
 			const lane = context.lane!;
 			const settled = revision === 0 ? JSON.parse(capture(context,"helm",["list","--all","--filter",`^${lane.release}$`,"-n",lane.helmHistoryNamespace,"-o","json"])) : readHistory(context,1);
-			if (!Array.isArray(settled) || (revision === 0 ? settled.length !== 0 : settled.at(-1)?.revision !== revision || settled.at(-1)?.status !== "deployed"))
+			if (!Array.isArray(settled) || (revision === 0 ? settled.length !== 0 : settled.at(-1)?.revision !== revision ||
+				(settled.at(-1)?.status !== "deployed" && !(settled.at(-1)?.status === "failed" && context.adoptedFailedRevision === revision))))
 				throw new DeployError("DEPLOY_RELEASE_MOVED","Helm revision changed after the approval check; start a new run");
 			if (context.tagPublication) {
 				const release = context.tagPublication.release;

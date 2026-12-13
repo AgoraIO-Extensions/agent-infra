@@ -245,7 +245,10 @@ test("The pinned tool profiles retain their artifact and download contracts", (t
 		for (const call of downloads) {
 			// GitHub release assets get a longer resumable budget (#5590).
 			const budget = call.includes("https://api.github.com/") ? 600 : 300;
-			assert.match(call, new RegExp(`--connect-timeout 10 --max-time ${budget} `, "u"));
+			assert.match(
+				call,
+				new RegExp(`--connect-timeout 10 --max-time ${budget} `, "u"),
+			);
 			assert.doesNotMatch(call, /--speed-(?:time|limit)/u);
 		}
 	}
