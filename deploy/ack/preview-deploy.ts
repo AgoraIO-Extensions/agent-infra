@@ -455,8 +455,11 @@ export async function deployPreview(original: NodeJS.ProcessEnv): Promise<void> 
 				}
 				// Each script joins the result once it loads, so a later refusal still lists the earlier one.
 				await loadAppSourceScripts(app.root, "PREVIEW_APP_SOURCE_UNSUPPORTED", result.appModules);
-				const { readPreviewClaudePaseoCandidate } = await import(pathToFileURL(join(checkout, "deploy/ack/preview-render-values.ts")).href);
-				const claudePaseo = await readPreviewClaudePaseoCandidate(slot, target);
+				const candidateFile = join(laneRoot, ".secrets", inputs.slot, "config/worker/browser-conformance-candidate.json");
+				const claudePaseo = lstatSync(candidateFile, { throwIfNoEntry: false })
+					? await (await import(pathToFileURL(join(checkout, "deploy/ack/preview-render-values.ts")).href))
+						.readPreviewClaudePaseoCandidate(slot, target)
+					: undefined;
 				const checkCandidate = async () => {
 					if (!claudePaseo) return;
 					const { previewBrowserBinding } = await import(pathToFileURL(join(checkout, "deploy/release/standard-browser.mjs")).href);

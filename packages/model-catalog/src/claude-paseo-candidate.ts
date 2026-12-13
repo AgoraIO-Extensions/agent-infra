@@ -5,6 +5,7 @@ import {
 	BrowserReleaseCandidateV1Schema,
 	ClaudePaseoCandidateTargetV1Schema,
 } from "@agent-infra/contracts/runtime";
+import { parseWorkloadExecutionCapacityV1 } from "@agent-infra/platform-core";
 import { z } from "zod";
 import type { StandardTemplateModelBindingV1 } from "./projection.js";
 import { parseAdoptedTemplateValidationV2 } from "./template-readiness.js";
@@ -44,6 +45,7 @@ export function parseClaudePaseoCandidateBindingV1(
 	const bytes = Buffer.from(binding.preflight, "base64");
 	const preflight = JSON.parse(bytes.toString("utf8"));
 	const candidate = record.candidate;
+	const capacity = parseWorkloadExecutionCapacityV1(binding.capacity);
 	if (
 		scope.namespace !== "agent-infra-preview-" + target.slot ||
 		!binding.imageRepository.endsWith(
@@ -56,6 +58,8 @@ export function parseClaudePaseoCandidateBindingV1(
 		candidate.driver !== "claude" ||
 		candidate.status !== "passed" ||
 		candidate.evidenceKind !== "real-runtime-model" ||
+		capacity.imageDigest !== target.imageDigest ||
+		capacity.maximumConcurrentExecutions !== 1 ||
 		bytes.toString("base64") !== binding.preflight ||
 		createHash("sha256").update(bytes).digest("hex") !==
 			record.adoption.provenance.preflightFileSha256 ||
@@ -76,7 +80,7 @@ export function parseClaudePaseoCandidateBindingV1(
 		!isDeepStrictEqual(preflight.validationTarget, context)
 	)
 		throw new Error("CLAUDE_PASEO_CANDIDATE_BINDING_INVALID");
-	return binding;
+	return { ...binding, capacity };
 }
 
 /** Read only the file supplied by the installed role configuration. */

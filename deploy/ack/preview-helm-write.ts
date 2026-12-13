@@ -17,7 +17,7 @@ import { verifyPreviewPullImages } from "./preview-registry-pull.ts";
 import type { PreviewRecoveryTarget } from "./preview-recovery-input.ts";
 import { previewSingleAgentRelease } from "./preview-single-agent.ts";
 import { previewSlot } from "./preview-slot.ts";
-import { unpack } from "./preflight-results.ts";
+import { previewClaudePaseoBindingFromArchive } from "./preflight-results.ts";
 import { updateSlot } from "./preview-slot-writer.ts";
 import { measurePreviewTemplatePreflight } from "./preview-template-preflight.ts";
 import { verifyPreviewWorkers } from "./preview-verify.ts";
@@ -122,7 +122,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 		slot, release: target, chart: staged, work, env: mutationEnv, kube, log, assertMaterialsCurrent,
 	});
 	if (staged.values.claudePaseoCandidate) {
-		candidateBinding = unpack(readFileSync(archive, "utf8"))[0]?.files["api/claude-paseo-candidate-binding.json"];
+		candidateBinding = previewClaudePaseoBindingFromArchive(readFileSync(archive, "utf8"));
 		assert(candidateBinding, "PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID");
 	}
 	report("deploy render");

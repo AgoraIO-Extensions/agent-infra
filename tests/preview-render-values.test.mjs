@@ -1,14 +1,15 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import {
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
 	realpathSync,
-	unlinkSync,
 	rmSync,
 	symlinkSync,
+	unlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { createServer } from "node:http";
@@ -21,9 +22,22 @@ import {
 	databaseInitialization,
 	previewDatabaseInitializationScript,
 } from "../deploy/ack/database-initialization.ts";
+import {
+	pack,
+	previewClaudePaseoBindingFromArchive,
+} from "../deploy/ack/preflight-results.ts";
 import { renderPreviewChart } from "../deploy/ack/preview-chart.ts";
 import { renderPreviewValues } from "../deploy/ack/preview-render-values.ts";
 import { verifyPreviewWorkers } from "../deploy/ack/preview-verify.ts";
+import {
+	readSingleAgentTemplateValidationInput,
+	templatePreflightValidationReceipt,
+} from "../deploy/ack/template-validation.mjs";
+import {
+	adoptTemplateValidationV2,
+	readClaudePaseoCandidateBindingV1,
+	resolveClaudePaseoCandidateModelBindingV1,
+} from "../packages/model-catalog/dist/index.mjs";
 import { workloadResourceConfigurationHashV1 } from "../packages/platform-core/src/workload-resource-configuration.ts";
 
 const chart = fileURLToPath(new URL("../deploy/ack/chart/", import.meta.url));
@@ -283,17 +297,162 @@ test("strict preview Helm renders a Worker-only scope and two matching role bind
 			kube: () => JSON.stringify({ serverVersion: { gitVersion: "v1.36.0" } }),
 		});
 	const pending = await render({ pending: true });
+	const context = {
+		sourceCommit: sha,
+		clusterUid: uid,
+		namespace: f.namespace,
+		namespaceUid: uid,
+		installationId,
+	};
+	const measured = {
+		templateId: "claude",
+		sourceCommit: sha,
+		imageDigest: digest,
+		configurationRevision: "template-1",
+		modelId: "test-model",
+		executionId: "test-execution",
+		validatedAt: Date.now(),
+	};
+	const validationFile = f.material("candidate-model.json", {
+		...measured,
+		schemaVersion: 1,
+		driver: "claude",
+		status: "passed",
+		evidenceKind: "real-runtime-model",
+		validUntil: measured.validatedAt + 600_000,
+	});
+	const preflightFile = f.material(
+		"measurement.json",
+		templatePreflightValidationReceipt({
+			...measured,
+			scope: "isolated-template-real-model",
+			terminalStatus: "completed",
+			modelFactSource: "protected-driver-journal",
+			modelOperationCount: 1,
+			transport: "paseo-sdk-pod",
+			transportEvidence: "original-claude-driver-session",
+			validationTarget: context,
+		}),
+	);
+	const evidence = await readSingleAgentTemplateValidationInput(
+		{
+			schemaVersion: 1,
+			sourceSha: sha,
+			minValidityMs: 60_000,
+			templates: [
+				{
+					templateId: "claude",
+					driver: "claude",
+					imageDigest: digest,
+					configurationRevision: measured.configurationRevision,
+					modelId: measured.modelId,
+					transport: "paseo-sdk-pod",
+					validationFile,
+					preflightFile,
+				},
+			],
+		},
+		"claude",
+		context,
+	);
+	const capacityBytes = Buffer.from(
+		JSON.stringify({
+			schemaVersion: 1,
+			sourceCommit: sha,
+			imageDigest: digest,
+			transport: target.transport,
+			scope: "ack-runtime-capacity",
+			terminalStatus: "completed",
+			replyMatched: true,
+			modelOperationCount: 1,
+			completedAt: measured.validatedAt,
+		}),
+	);
+	const capacityHash = createHash("sha256").update(capacityBytes).digest("hex");
 	const candidateBinding = Buffer.from(
 		JSON.stringify({
 			schemaVersion: 1,
 			target,
 			scope,
 			imageRepository: `${f.target}/agent-runtime-claude`,
+			validation: adoptTemplateValidationV2({
+				...evidence,
+				context,
+				adoptedAt: Date.now(),
+			}),
+			preflight: evidence.preflightBytes.toString("base64"),
+			capacity: {
+				schemaVersion: 1,
+				imageDigest: digest,
+				resourceProfileRef: "fixture",
+				resourceConfigurationHash: "a".repeat(64),
+				maximumConcurrentExecutions: 1,
+				conformanceEvidenceHash: capacityHash,
+			},
 		}),
 	).toString("base64");
 	assert.equal(pending.values.values.configuration.api[key], undefined);
 	await assert.rejects(render({}), /PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID/);
-	const deployed = await render({ candidateBinding });
+	const baseline = Buffer.from("{}").toString("base64");
+	const files = Object.fromEntries(
+		templateIds.flatMap((id) => [
+			[`api/template-validation-${id}.json`, baseline],
+			[`evidence/template-validation/${id}/candidate.json`, baseline],
+			[`evidence/template-validation/${id}/preflight.json`, baseline],
+		]),
+	);
+	Object.assign(files, {
+		"worker/execution-capacity-profiles.json": baseline,
+		[`api/${key}`]: candidateBinding,
+		[`worker/${key}`]: candidateBinding,
+		"evidence/claude-paseo/candidate.json":
+			evidence.candidateBytes.toString("base64"),
+		"evidence/claude-paseo/preflight.json":
+			evidence.preflightBytes.toString("base64"),
+		[`evidence/capacity/${capacityHash}.json`]:
+			capacityBytes.toString("base64"),
+	});
+	const snapshot = { source: sha, capacity: "a".repeat(64), files };
+	assert.throws(
+		() =>
+			pack(
+				{
+					...snapshot,
+					files: { ...files, "evidence/claude-paseo/preflight.json": baseline },
+				},
+				[],
+			),
+		/invalid Claude Paseo preflight evidence/,
+	);
+	const deployed = await render({
+		candidateBinding: previewClaudePaseoBindingFromArchive(pack(snapshot, [])),
+	});
+	for (const role of ["api", "worker"]) {
+		const adopted = await readClaudePaseoCandidateBindingV1(
+			new URL(
+				`file://${f.config(
+					`rendered-${role}/${key}`,
+					Buffer.from(
+						deployed.values.values.configuration[role][key],
+						"base64",
+					).toString(),
+				)}`,
+			),
+		);
+		const binding = resolveClaudePaseoCandidateModelBindingV1(
+			adopted,
+			[
+				{
+					templateId: "claude",
+					driver: "claude",
+					imageDigest: digest,
+					protocol: "anthropic-messages-v1",
+				},
+			],
+			{ agentId: target.agentId, userId: "scope-user", revision: 3 },
+		);
+		assert.equal(binding.transport, "paseo-sdk-pod");
+	}
 	assert.equal(deployed.values.values.configuration.api[key], candidateBinding);
 	assert.equal(
 		deployed.values.values.configuration.worker[key],

@@ -101,12 +101,15 @@ export function createAgentDefaultRelayKeyCandidatesV1(
 		async candidates(keyValue, configuration) {
 			const signal = AbortSignal.timeout(10_000);
 			try {
+				const scoped = input.candidateModelBinding
+					? await forConfiguration(configuration)
+					: undefined;
 				const validity = await validate(keyValue, signal);
 				if (validity !== "valid")
 					throw new AgentDefaultRelayKeyErrorV1(
 						validity === "invalid" ? "invalid_input" : "unavailable",
 					);
-				const { read } = await forConfiguration(configuration);
+				const { read } = scoped ?? (await forConfiguration(configuration));
 				return await read(keyValue, configuration, signal);
 			} catch (error) {
 				if (error instanceof AgentDefaultRelayKeyErrorV1) {

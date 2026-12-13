@@ -454,7 +454,14 @@ test("a scoped adoption resolves the named Claude binding for the approved user 
 			adoptedAt: now,
 		}),
 		preflight: evidence.preflightBytes.toString("base64"),
-		capacity: {},
+		capacity: {
+			schemaVersion: 1,
+			imageDigest,
+			resourceProfileRef: "fixture",
+			resourceConfigurationHash: "a".repeat(64),
+			maximumConcurrentExecutions: 1,
+			conformanceEvidenceHash: "b".repeat(64),
+		},
 	};
 	const base = {
 		templateId: "claude",

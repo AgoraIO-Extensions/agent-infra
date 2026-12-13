@@ -5650,6 +5650,154 @@ describe("full-key execution capacity", () => {
 			),
 		).toBe(false);
 	});
+	it("freezes the measured Paseo binding on the named Claude Workload", async () => {
+		const original = standardModelConfiguration();
+		assert(original.source.kind === "standard" && original.modelConfiguration);
+		const configuration = decodeAgentConfigurationRecordV3({
+			...original,
+			schemaVersion: 3,
+			source: { ...original.source, templateId: "claude" },
+			modelConfiguration: {
+				...original.modelConfiguration,
+				options: original.modelConfiguration.options.map(
+					({ credential: _, ...option }) => option,
+				),
+			},
+		});
+		const policy = {
+			...workloadTestPolicy,
+			namespace: "agent-infra-preview-p2",
+		};
+		const binding = {
+			templateId: "claude",
+			driver: "claude",
+			protocol: "anthropic-messages-v1",
+			imageDigest: capacity.imageDigest,
+		} as const;
+		const browser = {
+			schemaVersion: 1,
+			capabilityVersion: 1,
+			operations: ["navigate"],
+			policy: {
+				allowedOrigins: ["https://browser.example.test/"],
+				maxContexts: 1,
+				maxTabs: 1,
+				maxPages: 1,
+				maxViewportWidth: 1280,
+				maxViewportHeight: 720,
+				maxConcurrentActions: 1,
+				maxDownloads: 0,
+				maxDownloadBytes: 0,
+				maxUploadBytes: 0,
+				maxScreenshotBytes: 1024,
+				maxBrowserDurationMs: 60_000,
+				maxRetainedProfileBytes: 100_000,
+				navigationTimeoutMs: 15_000,
+				actionTimeoutMs: 5_000,
+				requireSideEffectConfirmation: true,
+				allowUserHandoff: false,
+			},
+		} satisfies BrowserCapabilityDeclarationV1;
+		const registry = workloadRegistryFixture({
+			schemaVersion: 1,
+			interactionMode: "platform-adapter",
+			protocol: "acp",
+			service: { port: 8080 },
+			health: { path: "/healthz" },
+			capabilities: { attachments: true, modelSelection: true, browser },
+		});
+		const catalog = catalogFixture();
+		catalog.endpoints = catalog.endpoints.map((e) => ({
+			...e,
+			protocol: binding.protocol,
+			authentication: "api-key",
+		}));
+		const measured = {
+			...capacity,
+			resourceProfileRef: policy.resourceProfileRef,
+			resourceConfigurationHash: workloadResourceConfigurationHashV1(policy),
+		};
+		const scopedCapacity = {
+			...measured,
+			conformanceEvidenceHash: "d".repeat(64),
+		};
+		const uid = "12345678-abcd-1234-abcd-123456abcdef";
+		const f = fixture(
+			{
+				policy,
+				registry,
+				client: { ...fakeKubernetesApi().client, namespace: policy.namespace },
+				templateModelBindings: [binding],
+				runtimeModelVersion: 4,
+				modelCatalog: createFakeModelCatalogAdapterV1(catalog),
+				executionCapacityProfiles: [measured],
+				claudePaseoCandidate: {
+					schemaVersion: 1,
+					imageRepository: "registry.example/preview/p2/agent-runtime-claude",
+					target: {
+						slot: "p2",
+						clusterUid: uid,
+						namespaceUid: uid,
+						installationId: uid,
+						agentId: configuration.agentId,
+						configurationRevision: configuration.revision,
+						templateId: "claude",
+						transport: "paseo-sdk-pod",
+						imageDigest: binding.imageDigest,
+						browserDeclarationSha256: createHash("sha256")
+							.update(JSON.stringify(browser))
+							.digest("hex"),
+					},
+					scope: {
+						schemaVersion: 1,
+						namespace: policy.namespace,
+						source: "b".repeat(40),
+						releaseRun: 123,
+						attempt: 1,
+						validUntil: Date.now() + 100_000,
+						userIds: ["owner-a"],
+					},
+					capacity: scopedCapacity,
+					preflight: "fixture",
+					validation: {},
+				},
+			},
+			{ configuration },
+		);
+		await f.tick(8);
+		f.roundTripState();
+		assert(
+			f.state?.verified,
+			JSON.stringify({
+				phase: f.state?.phase,
+				failure: f.state?.lastFailure,
+				code: f.state?.failureCode,
+				frozen: !!f.state?.candidate.modelProjection,
+			}),
+		);
+		expect(f.state.phase).toBe("ready");
+		expect(f.state.verified.executionCapacity).toEqual(scopedCapacity);
+		expect(
+			validateRuntimeModelProjectionV4(f.state.verified.modelProjection)
+				.standardTemplateBinding,
+		).toEqual({
+			...binding,
+			transport: "paseo-sdk-pod",
+		});
+		expect(isWorkloadExecutionCapacityCurrentV1(f.options, f.state)).toBe(true);
+		const removed = { ...f.options, claudePaseoCandidate: undefined };
+		expect(isWorkloadExecutionCapacityCurrentV1(removed, f.state)).toBe(false);
+		const runtime = createWorkloadRuntimeV1(removed);
+		expect(runtime.deploymentBindingChanged?.(f.state)).toBe(true);
+		await expect(runtime.observeVerifiedControl(f.state)).resolves.toBe(
+			"healthy",
+		);
+		expect(
+			validateRuntimeModelProjectionV4(f.state.verified.modelProjection)
+				.standardTemplateBinding.transport,
+		).toBe("paseo-sdk-pod");
+	});
+
 	it("persists approved SDK ACS and retained Native ECI capacity with Agent ECI and Session ACS", async () => {
 		const acsPolicy = {
 			...workloadTestPolicy,

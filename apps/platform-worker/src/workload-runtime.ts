@@ -1176,6 +1176,7 @@ export function createWorkloadRuntimeV1(
 			/** A control preparation's preflight has no signed readiness result. */
 			readonly defer?: true;
 			readonly archiveReadOnly?: true;
+			readonly retainScopedClaude?: boolean;
 			readonly reuse?: (podUid: string, podResourceVersion?: string) => boolean;
 			readonly passed?: (podUid: string, podResourceVersion?: string) => void;
 		},
@@ -1201,22 +1202,31 @@ export function createWorkloadRuntimeV1(
 								: undefined,
 						)
 				: undefined;
-		if (modelProjection && state && purpose === "authorize") {
-			const binding = standardTemplateModelBindingV1(
-				state.candidate.configuration.source,
-				agentBindings,
-			);
-			if (!isDeepStrictEqual(modelProjection.standardTemplateBinding, binding))
-				throw new ModelConfigurationErrorV1();
-		}
+		const frozenBinding = modelProjection?.standardTemplateBinding;
+		const scopedClaudeReadback =
+			readiness?.retainScopedClaude &&
+			state &&
+			frozenBinding?.driver === "claude" &&
+			/^agent-infra-preview-p[2-5]$/u.test(options.policy.namespace) &&
+			(frozenBinding.transport === "paseo-sdk-pod" ||
+				options.claudePaseoCandidate?.target.agentId ===
+					state.candidate.configuration.agentId);
 		const standardTemplateBinding =
 			state?.candidate.configuration.source.kind === "standard" &&
 			purpose === "authorize"
-				? standardTemplateModelBindingV1(
-						state.candidate.configuration.source,
-						agentBindings,
-					)
+				? scopedClaudeReadback
+					? frozenBinding
+					: standardTemplateModelBindingV1(
+							state.candidate.configuration.source,
+							agentBindings,
+						)
 				: undefined;
+		if (
+			modelProjection &&
+			purpose === "authorize" &&
+			!isDeepStrictEqual(frozenBinding, standardTemplateBinding)
+		)
+			throw new ModelConfigurationErrorV1();
 		return createKubernetesRuntimeAdapterV1({
 			connectionConsumerControl:
 				purpose === "cleanup" || connectionConsumerControl,
@@ -2150,12 +2160,11 @@ export function createWorkloadRuntimeV1(
 			"authorize",
 			true,
 			undefined,
-			mode === "signed"
-				? undefined
-				: {
-						defer: true,
-						...(archiveReadOnly ? { archiveReadOnly: true as const } : {}),
-					},
+			{
+				retainScopedClaude: true,
+				...(mode === "signed" ? {} : { defer: true as const }),
+				...(archiveReadOnly ? { archiveReadOnly: true as const } : {}),
+			},
 		);
 		const original = validateAgentWorkloadDesiredV1({
 			...deployment,

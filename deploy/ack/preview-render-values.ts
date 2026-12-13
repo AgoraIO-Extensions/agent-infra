@@ -228,7 +228,8 @@ export async function renderPreviewValues(slot: PreviewInstallationSlot, release
 	if (options.candidateBinding || (claudePaseoCandidate && !options.pending)) {
 		const invalid = "PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID";
 		assert(claudePaseoCandidate && options.candidateBinding && !options.pending, invalid);
-		const prepared = json(plain(options.candidateBinding));
+		const { parseClaudePaseoCandidateBindingV1 } = await import("../../packages/model-catalog/dist/index.mjs");
+		const prepared = parseClaudePaseoCandidateBindingV1(json(plain(options.candidateBinding)));
 		const { claudePaseo: target, ...scope } = claudePaseoCandidate;
 		assert(prepared.schemaVersion === 1 && JSON.stringify(prepared.target) === JSON.stringify(target) &&
 			JSON.stringify(prepared.scope) === JSON.stringify(scope) &&

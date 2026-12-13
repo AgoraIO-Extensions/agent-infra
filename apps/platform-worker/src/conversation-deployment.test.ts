@@ -401,6 +401,103 @@ function fixture(driver: "codex" | "claude" = "codex") {
 	};
 }
 
+it("renders only the named Claude candidate Session and retains its original Pod on withdrawal", async () => {
+	const f = fixture("claude");
+	const policy = { ...f.options.policy, namespace: "agent-infra-preview-p2" };
+	const deployment = validateAgentWorkloadDesiredV1(f.claim.deployment);
+	const modelProjection = sessionSandboxModelProjectionFixture({
+		agentId: deployment.agentId,
+		configurationRevision: deployment.configRevision,
+		imageDigest: deployment.imageDigest,
+		templateId: "claude",
+		driver: "claude",
+		transport: "paseo-sdk-pod",
+	});
+	const { transport: _, ...native } = modelProjection.standardTemplateBinding;
+	const uid = "12345678-abcd-1234-abcd-123456abcdef";
+	const options: WorkloadRuntimeOptionsV1 = {
+		...f.options,
+		policy,
+		client: { ...f.client, namespace: policy.namespace },
+		templateModelBindings: [native],
+		claudePaseoCandidate: {
+			schemaVersion: 1,
+			imageRepository: "registry.example/preview/p2/agent-runtime-claude",
+			target: {
+				slot: "p2",
+				clusterUid: uid,
+				namespaceUid: uid,
+				installationId: uid,
+				agentId: deployment.agentId,
+				configurationRevision: deployment.configRevision,
+				templateId: "claude",
+				transport: "paseo-sdk-pod",
+				imageDigest: deployment.imageDigest,
+				browserDeclarationSha256: "c".repeat(64),
+			},
+			scope: {
+				schemaVersion: 1,
+				namespace: policy.namespace,
+				source: "b".repeat(40),
+				releaseRun: 123,
+				attempt: 1,
+				validUntil: Date.now() + 100_000,
+				userIds: ["actor-a"],
+			},
+			capacity: {
+				schemaVersion: 1,
+				imageDigest: deployment.imageDigest,
+				resourceProfileRef: policy.resourceProfileRef,
+				resourceConfigurationHash: workloadResourceConfigurationHashV1(policy),
+				maximumConcurrentExecutions: 1,
+				conformanceEvidenceHash: "a".repeat(64),
+			},
+			preflight: "fixture",
+			validation: {},
+		},
+	};
+	const claim = {
+		...f.claim,
+		modelProjection,
+		policy: {
+			...f.claim.policy,
+			namespace: policy.namespace,
+			resourceConfigurationHash: workloadResourceConfigurationHashV1(policy),
+		},
+	};
+	const signal = new AbortController().signal;
+	const receiver = (input: WorkloadRuntimeOptionsV1) =>
+		createProductionSessionSandboxReceiverV1(input, {
+			serviceToken: sessionSandboxDeploymentTokenFixture,
+		});
+	await expect(
+		receiver(options)(
+			{
+				...claim,
+				sandbox: {
+					...claim.sandbox,
+					principal: { kind: "user", id: "other-user" },
+				},
+			},
+			signal,
+		),
+	).rejects.toMatchObject({ code: "policy" });
+	expect(f.writes).toHaveLength(0);
+	await receiver(options)(claim, signal);
+	const key = `Pod/${claim.sandbox.resourceName}`;
+	const pod = structuredClone(f.resources.get(key)) as V1Pod;
+	expect(pod.spec?.containers.map((container) => container.name)).toEqual([
+		"runtime",
+		"claude-paseo",
+	]);
+	const allocatedWrites = f.writes.length;
+	await expect(
+		receiver({ ...options, claudePaseoCandidate: undefined })(claim, signal),
+	).rejects.toMatchObject({ code: "policy" });
+	expect(f.writes).toHaveLength(allocatedWrites);
+	expect(f.resources.get(key)).toEqual(pod);
+});
+
 it("only reports a replaced Core Pod when the recorded Sandbox identity still owns it", async () => {
 	const f = fixture();
 	const namespace = f.client.namespace;
