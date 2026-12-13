@@ -42,7 +42,7 @@ const services = {
 	bootstrapPreviewRegistryPull, deployedPreviewRevision, measurePreviewTemplatePreflight, previewClusterInventory,
 	previewSingleAgentRelease, renderPreviewChart, runPreviewCertificate, runPreviewNetworkPolicy, updateSlot,
 	installBrowserSite, retireBrowserSite,
-	verifyPreviewPlatformAccess, verifyPreviewPreflight, verifyPreviewPullImages, verifyPreviewWorkers, verifyRenderedPreviewRegistry, verifyPreviewBrowserSite, verifyBrowserSiteAdmission, projectBrowserSite, previewImagePullContext,
+	verifyPreviewPlatformAccess, verifyPreviewPreflight, verifyPreviewPullImages, verifyPreviewWorkers, verifyPreviewClaudePaseoTarget, verifyLivePreviewClaudePaseo, verifyRenderedPreviewRegistry, verifyPreviewBrowserSite, verifyBrowserSiteAdmission, projectBrowserSite, previewImagePullContext,
 };
 
 export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved, kube, helm, log, browserSite, assertMaterialsCurrent, recovery }: Input, io = services) {
@@ -50,7 +50,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 		bootstrapPreviewRegistryPull, deployedPreviewRevision, measurePreviewTemplatePreflight, previewClusterInventory,
 		previewSingleAgentRelease, renderPreviewChart, runPreviewCertificate, runPreviewNetworkPolicy, updateSlot,
 		installBrowserSite, retireBrowserSite,
-		verifyPreviewPlatformAccess, verifyPreviewPreflight, verifyPreviewPullImages, verifyPreviewWorkers, verifyRenderedPreviewRegistry, verifyPreviewBrowserSite, verifyBrowserSiteAdmission, projectBrowserSite, previewImagePullContext,
+		verifyPreviewPlatformAccess, verifyPreviewPreflight, verifyPreviewPullImages, verifyPreviewWorkers, verifyPreviewClaudePaseoTarget, verifyLivePreviewClaudePaseo, verifyRenderedPreviewRegistry, verifyPreviewBrowserSite, verifyBrowserSiteAdmission, projectBrowserSite, previewImagePullContext,
 	} = io;
 	const selected = previewSlot(slot.id);
 	const lane = loadPreviewLane(slot);
@@ -103,23 +103,22 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 	const staged = await render(true);
 	const candidateError = "PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID";
 	const checkCandidate = () => {
+		assertMaterialsCurrent?.();
 		if (staged.values.claudePaseoCandidate)
-			assert(Date.now() < staged.values.claudePaseoCandidate.validUntil, candidateError);
+			verifyPreviewClaudePaseoTarget(staged.values.claudePaseoCandidate, release, kube, helm);
 	};
-	if (staged.values.claudePaseoCandidate)
-		verifyPreviewClaudePaseoTarget(staged.values.claudePaseoCandidate, release, kube, helm);
 	await gate(staged);
 	const pullSecret = { namespace, release, name: lane.images.pullSecret };
-	assertMaterialsCurrent?.();
 	checkCandidate();
 	bootstrapPreviewRegistryPull(pullSecret, staged.documents, kube);
 	assertMaterialsCurrent?.();
 	const archive = await measurePreviewTemplatePreflight({
 		slot, release: target, chart: staged, work, env: mutationEnv, kube, log, assertMaterialsCurrent,
+		assertCandidateCurrent: staged.values.claudePaseoCandidate ? checkCandidate : undefined,
 	});
 	if (staged.values.claudePaseoCandidate) {
 		candidateBinding = previewClaudePaseoBindingFromArchive(readFileSync(archive, "utf8"));
-		assert(candidateBinding, "PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID");
+		assert(candidateBinding, candidateError);
 	}
 	report("deploy render");
 	const final = await render(false);
@@ -145,7 +144,6 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 	writeFileSync(inventory, objects.objects.join("\n") + "\n", { flag: "wx", mode: 0o600 });
 	const certificate = join(slot.laneRoot, "environments", selected, "certificate.json");
 	const firstInstall = !installed;
-	assertMaterialsCurrent?.();
 	checkCandidate();
 	let version = updateSlot("changing", namespace, release, mutationEnv);
 	assert(typeof version === "string" && version, invalid);
@@ -158,7 +156,6 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 			retireBrowserSite(namespace, namespaceUid, kube, checkState);
 		runPreviewCertificate(["restore", selected, namespace, certificate, namespaceUid], mutationEnv);
 		single?.prepare(firstInstall);
-		assertMaterialsCurrent?.();
 		checkCandidate();
 		bootstrapPreviewRegistryPull(pullSecret, final.documents, kube);
 		checkState();
@@ -176,7 +173,6 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 			helm([...targetArgs, "--set", "bootstrap.databaseOnly=true", "--timeout", "10m"]);
 			checkState();
 		}
-		assertMaterialsCurrent?.();
 		checkCandidate();
 		report("apply Helm");
 		helm([...targetArgs, "--set-file", "deploymentPreflightResults=" + archive, "--timeout", "45m"]);
@@ -220,7 +216,6 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 			stillRegistered();
 		}
 		checkState();
-		assertMaterialsCurrent?.();
 		checkCandidate();
 		verifiedRevision = revision;
 		return { revision, sourceSha: target.source.sha as string };

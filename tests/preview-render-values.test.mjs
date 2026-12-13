@@ -1388,7 +1388,8 @@ test("Claude Paseo target admission requires the installed release and current A
 	};
 	const scope = {
 		namespace: f.namespace,
-		userIds: ["owner"],
+		userIds: ["authorized-non-owner"],
+		validUntil: Date.now() + 60_000,
 		claudePaseo: target,
 	};
 	const release = "agent-infra";
@@ -1420,8 +1421,11 @@ test("Claude Paseo target admission requires the installed release and current A
 				],
 			});
 		assert.equal(verb, "exec");
-		assert.equal(args.at(-2), target.agentId);
-		assert.deepEqual(JSON.parse(args.at(-1)), scope.userIds);
+		assert.equal(args.at(-3), target.agentId);
+		assert.equal(args.at(-2), target.templateId);
+		assert.equal(args.at(-1), String(scope.validUntil));
+		assert.ok(args.at(-4).includes("readStandardTemplateReleaseAuthority"));
+		assert.ok(!args.includes(scope.userIds[0]));
 		reads++;
 		return JSON.stringify(actual);
 	};

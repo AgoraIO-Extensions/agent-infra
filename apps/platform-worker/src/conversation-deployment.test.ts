@@ -1300,6 +1300,8 @@ async function prepareCoreSdkSession(
 	let browserAvailable = true;
 	const probeRuntime = vi.fn<WorkloadRuntimeOptionsV1["probeRuntime"]>(
 		async (input) => {
+			if (input.archiveSession)
+				return { core: sessionCore, capabilities: flags };
 			if (!input.sessionSandboxId)
 				return { core: "passed", capabilities: flags };
 			if (!browserAvailable) return { core: sessionCore, capabilities: flags };
@@ -1416,6 +1418,47 @@ async function prepareCoreSdkSession(
 		const ack = await rollback({ ...replay, command: "events.ack" });
 		expect(read).toMatchObject({ sessionBrowserFacts: true });
 		expect(ack).toEqual(read);
+		for (const command of ["turn.stop", "generation.cancel"] as const) {
+			await expect(
+				rollback({ ...replay, purpose: "control", command }),
+			).resolves.toMatchObject({
+				baseUrl: read.baseUrl,
+				serviceToken: read.serviceToken,
+			});
+		}
+		expect(probeRuntime).toHaveBeenCalledWith(
+			expect.objectContaining({
+				agentId: claim.sandbox.agentId,
+				fence: claim.resourceFence,
+				workloadRevision: deployment.workloadRevision,
+				imageDigest: deployment.imageDigest,
+				archiveSession: {
+					sandboxId: claim.sandbox.sandboxId,
+					serviceToken: read.serviceToken,
+				},
+			}),
+		);
+		sessionCore = "failed";
+		await expect(
+			rollback({
+				...replay,
+				command: "events.persist",
+				reuseSignedReadiness: true,
+			}),
+		).rejects.toMatchObject({
+			code: "RUNTIME_WORKLOAD_UNAVAILABLE",
+		});
+		await expect(
+			rollback({ ...replay, purpose: "control", command: "turn.stop" }),
+		).rejects.toMatchObject({
+			code: "RUNTIME_WORKLOAD_UNAVAILABLE",
+		});
+		await expect(
+			rollback({ ...replay, purpose: "control", command: "session.status" }),
+		).rejects.toMatchObject({
+			code: "RUNTIME_WORKLOAD_UNAVAILABLE",
+		});
+		sessionCore = "passed";
 		await expect(rollback(replay)).rejects.toMatchObject({
 			code: "RUNTIME_WORKLOAD_UNAVAILABLE",
 		});

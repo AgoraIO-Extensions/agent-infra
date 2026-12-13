@@ -90,18 +90,15 @@ function inspectRole(namespace: string, pod: string, role: Role, script: string,
 }
 
 const readCurrentClaudeTarget = `
-const [agentId, users] = process.argv.slice(1);
+const [agentId, templateId, expiresAt] = process.argv.slice(1);
 const { PostgresAgentConfigurationQueryV1 } = await import('@agent-infra/platform-store');
 const query = new PostgresAgentConfigurationQueryV1({ databaseUrl: process.env.PLATFORM_DATABASE_URL });
 let answer = null;
 try {
-	for (const actorId of JSON.parse(users)) {
-		const current = await query.readVersionedAuthority({ agentId, actorId, organizationIds: [], isAdministrator: false });
-		if (current.outcome === 'found') {
-			const { revision, source } = current.configuration;
-			answer = { revision, kind: source.kind, templateId: source.templateId, imageDigest: source.imageDigest };
-			break;
-		}
+	const current = await query.readStandardTemplateReleaseAuthority({ agentId, templateId, expiresAtMs: Number(expiresAt) });
+	if (current.outcome === 'found') {
+		const { configurationRevision: revision, source } = current;
+		answer = { revision, kind: source.kind, templateId: source.templateId, imageDigest: source.imageDigest };
 	}
 } finally {
 	await query.close();
@@ -115,9 +112,10 @@ export function verifyPreviewClaudePaseoTarget(
 	kube: KubeRead,
 	helm: KubeRead,
 ) {
-	const { namespace, claudePaseo: target, userIds } = scope;
+	const { namespace, claudePaseo: target, validUntil } = scope;
 	const invalid = "PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID";
-	const checkUid = () => assert(kube(["get", "namespace", namespace, "-o", "jsonpath={.metadata.uid}"]) === target.namespaceUid, invalid);
+	const checkUid = () => assert(Date.now() < validUntil &&
+		kube(["get", "namespace", namespace, "-o", "jsonpath={.metadata.uid}"]) === target.namespaceUid, invalid);
 	checkUid();
 	const rows = JSON.parse(helm(["list", "--deployed", "-n", namespace, "--filter", "^" + release + "$", "-o", "json"]));
 	assert(Array.isArray(rows) && rows.length === 1 && rows[0].name === release &&
@@ -130,7 +128,7 @@ export function verifyPreviewClaudePaseoTarget(
 	assert(pods.length > 0, invalid);
 	for (const pod of pods) {
 		const actual = inspectRole(namespace, pod.metadata.name, "platform-api", readCurrentClaudeTarget,
-			[target.agentId, JSON.stringify(userIds)], kube);
+			[target.agentId, target.templateId, String(validUntil)], kube);
 		assert(actual?.revision === target.configurationRevision && actual.kind === "standard" &&
 			actual.templateId === target.templateId && actual.imageDigest === target.imageDigest, invalid);
 	}

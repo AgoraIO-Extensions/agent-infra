@@ -510,7 +510,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 		return names.toSorted();
 	}
 
-	async function probeArchiveTarget(
+	async function probeOriginalSession(
 		input: Parameters<ConversationRuntimeOptionsV2["resolveRuntimeHost"]>[0],
 		deployment: ReturnType<typeof validateAgentWorkloadDesiredV1>,
 		identity: {
@@ -709,7 +709,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 					...target,
 					...(input.archiveRecovery && observedResources
 						? {
-								archiveTarget: await probeArchiveTarget(
+								archiveTarget: await probeOriginalSession(
 									input,
 									sourceDeployment,
 									{
@@ -739,7 +739,10 @@ export function createProductionConversationRuntimeResolverV2(options: {
 				!input.archiveRecovery &&
 				input.registeredRuntime &&
 				((drainCacheableCommands as ReadonlySet<string>).has(input.command) ||
-					input.command === "session.status")
+					input.command === "session.status" ||
+					(input.purpose === "control" &&
+						(input.command === "turn.stop" ||
+							input.command === "generation.cancel")))
 			) {
 				const deployment = validateAgentWorkloadDesiredV1(frozen.deployment);
 				const browser = sdkBrowserTemplate(deployment, frozen.modelProjection);
@@ -809,16 +812,28 @@ export function createProductionConversationRuntimeResolverV2(options: {
 				input.signal.throwIfAborted();
 				if (observed.status !== "ready")
 					throw new Error("Original Claude Paseo Session is unavailable");
+				const target = sessionTransport(
+					service.name,
+					service.namespace,
+					deployment.service.port,
+					sandbox.sandboxId,
+					false,
+					pod.uid,
+					input.registeredRuntime.sessionPodUid,
+				);
+				await probeOriginalSession(
+					input,
+					deployment,
+					{
+						sandboxId: sandbox.sandboxId,
+						resourceFence,
+						sourceResourceFence: resourceFence,
+					},
+					observed.resources,
+					target,
+				);
 				return {
-					...sessionTransport(
-						service.name,
-						service.namespace,
-						deployment.service.port,
-						sandbox.sandboxId,
-						false,
-						pod.uid,
-						input.registeredRuntime.sessionPodUid,
-					),
+					...target,
 					workerId: signing.workerId,
 					sessionBrowserFacts: true,
 					connectionConsumer,
@@ -1253,7 +1268,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 					...target,
 					...(input.archiveRecovery && observedResources
 						? {
-								archiveTarget: await probeArchiveTarget(
+								archiveTarget: await probeOriginalSession(
 									input,
 									deployment,
 									{

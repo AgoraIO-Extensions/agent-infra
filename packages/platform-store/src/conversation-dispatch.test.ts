@@ -43,6 +43,7 @@ import {
 	workloadResourceConfigurationHashV1,
 } from "../../../apps/platform-worker/src/workload-runtime.ts";
 import { workloadSkillFixtureV1 } from "../../../tests/fixtures/workload-skill.js";
+import { browserConformanceCapability } from "../../agent-runtime/src/browser-conformance.test-support.js";
 import { issueExecutorStartIdentityV1 } from "../../agent-runtime/src/codex-executor-bootstrap.js";
 import {
 	type ConversationDispatchAuthorizationPortV1,
@@ -12564,6 +12565,87 @@ describe("idle Session Sandbox upgrade (#1523)", () => {
 				})}, 'trace-prepared', 'request-prepared', 'succeeded', now(), now(), now())`;
 		return { itemId, resources, sandboxId: allocation.sandbox_id };
 	}
+
+	it.each(["processing", "unknown"] as const)(
+		"reads the registered Claude Paseo source for an original %s stop after rollback",
+		async (executionStatus) => {
+			const work = await seed("conversation.turn.submit.v1", {
+				executionStatus,
+				hostSessionRef: "original-paseo-host",
+			});
+			const policy = { ...sandboxPolicy, namespace: "agent-infra-preview-p2" };
+			const sandbox = await prepared(work, false, policy);
+			const pod = sandbox.resources.find((resource) => resource.kind === "Pod");
+			if (!pod) throw new Error("Expected original Pod");
+			const browser = {
+				schemaVersion: 1,
+				capabilityVersion: browserConformanceCapability.capabilityVersion,
+				operations: browserConformanceCapability.operations,
+				policy: browserConformanceCapability.policy,
+			};
+			const capabilities = {
+				modelSelection: false,
+				attachments: false,
+				connection: false,
+				resultFiles: false,
+				supplementaryInstruction: false,
+				browser,
+			};
+			const projection = {
+				standardTemplateBinding: {
+					driver: "claude",
+					transport: "paseo-sdk-pod",
+				},
+			} as const;
+			await client`update platform.outbox_items set payload = jsonb_set(
+				jsonb_set(
+					jsonb_set(payload, '{deployment,runtimeManifest,capabilities}', ${client.json(capabilities)}::jsonb),
+					'{deployment,registryAdmission,runtimeManifest,capabilities}', ${client.json(capabilities)}::jsonb
+				),
+				'{modelProjection}', ${client.json(projection)}::jsonb
+			) where id = ${sandbox.itemId}`;
+			await client`update platform.conversation_executions set
+				managed_runtime_target = jsonb_build_object('registration',
+					jsonb_build_object('podUid', 'original-workload-pod'), 'sessionPodUid', ${pod.uid}::text)
+				where execution_id = ${work.executionId}`;
+			await reverify();
+			await seedStop(work);
+			const store = sandboxStore(policy);
+			try {
+				const decision = await store.claim({
+					schemaVersion: 1,
+					itemId: `conversation:stop:${work.stopRequestId}`,
+					workerId: "paseo-stop",
+					leaseDurationMs: 30_000,
+				});
+				if (decision.outcome !== "claimed")
+					throw new Error("Expected original stop claim");
+				const saved = await store.readRuntimeState({ claim: decision.claim });
+				expect(saved).toMatchObject({
+					executionStatus,
+					registeredRuntime: {
+						sessionPodUid: pod.uid,
+						hostPodUid: "original-workload-pod",
+					},
+					sandboxResource: {
+						retainedPaseoSource: {
+							sandbox: { sandboxId: sandbox.sandboxId },
+							modelProjection: projection,
+							deployment: {
+								workloadRevision: 4,
+								runtimeManifest: { capabilities: { browser } },
+							},
+						},
+					},
+				});
+				expect(await dispatchState(work)).toMatchObject({
+					execution_status: executionStatus,
+				});
+			} finally {
+				await store.close();
+			}
+		},
+	);
 
 	/** A configuration change re-verifies the Workload at revision 7 while the
 	 * management lifecycle stays at revision 4 (#1480). */

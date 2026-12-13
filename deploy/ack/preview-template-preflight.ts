@@ -33,6 +33,7 @@ type Input = {
 	kube: Client;
 	log?: number;
 	assertMaterialsCurrent?: () => void;
+	assertCandidateCurrent?: () => void;
 };
 
 function verifyPreflightCaches(namespace: string, images: string[], documents: Record<string, any>[], kube: Client, strict: boolean) {
@@ -117,7 +118,7 @@ export function measurePreparedPreviewJobs({ prepared, stage, workspace, env, lo
 	return measurements;
 }
 
-export async function measurePreviewTemplatePreflight({ slot, release, chart, work, env, kube, log, assertMaterialsCurrent }: Input) {
+export async function measurePreviewTemplatePreflight({ slot, release, chart, work, env, kube, log, assertMaterialsCurrent, assertCandidateCurrent }: Input) {
 	const failure = "PREVIEW_PREFLIGHT_MEASUREMENT_FAILED";
 	const { root, selected, sourceSha, lane, prefix, environment, digests } = await previewImagePullContext(slot, release);
 	const { namespace, cluster } = lane;
@@ -252,7 +253,7 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 		}
 	}
 
-	async function measure(rows: typeof binding, directory: string, candidate = false) {
+	async function measure(rows: typeof binding, directory: string, checkTarget?: () => void) {
 		const grantFile = save(join(directory, "grant.pem"), generateKeyPairSync("ed25519").privateKey.export({ type: "pkcs8", format: "pem" }));
 		const serviceFile = save(join(directory, "service-token"), randomBytes(32).toString("base64url"));
 		try {
@@ -282,10 +283,10 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 				images: Object.fromEntries(rows.map(row => [row.id, jobImages[row.id]])) }));
 			const target = save(join(directory, "target.json"), encodedJson({ namespace, clusterUid: context.clusterUid, installationId: context.installationId }));
 			const prepared = await prepareTemplatePreflight(list, manifest, evidence, app, sourceSha, slot.kubeconfig, namespace, target, undefined,
-				chart.manifest, undefined, candidate ? claudePaseo?.claudePaseo : undefined);
+				chart.manifest, undefined, checkTarget ? claudePaseo?.claudePaseo : undefined);
 			return measurePreparedPreviewJobs({
-				prepared, stage: directory, workspace, env, log, attempts: candidate ? 1 : setting.attempts ?? 1,
-				check: candidate ? () => { check(); assert(claudePaseo && Date.now() < claudePaseo.validUntil, failure); } : check,
+				prepared, stage: directory, workspace, env, log, attempts: checkTarget ? 1 : setting.attempts ?? 1,
+				check: checkTarget ? () => { check(); checkTarget(); } : check,
 				assertMaterialsCurrent, sessionCompute: compute?.session,
 			});
 		} finally {
@@ -294,15 +295,17 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 		}
 	}
 	async function measurePaseo(row: typeof binding[number]) {
-		assert(claudePaseo && singleValidator, failure);
+		assert(claudePaseo && singleValidator && assertCandidateCurrent, failure);
+		assertCandidateCurrent();
 		const scopedStage = join(stage, "claude-paseo");
-		const [{ directory }] = await measure([row], scopedStage, true);
+		const [{ directory }] = await measure([row], scopedStage, assertCandidateCurrent);
 		const expectedReceipt = expected(row, directory);
 		const record = await singleValidator.readSingleAgentTemplateValidationInput(approval([expectedReceipt]), "claude", context);
 		const bytes = readFileSync(join(directory, "runtime-capacity.receipt.json"));
 		assertTemplateCapacityReceipt(json(bytes), json(readFileSync(expectedReceipt.preflightFile)), expectedReceipt, sourceSha);
 		const profile = profileFor(expectedReceipt, bytes);
 		checkCapacity(row, profile, bytes);
+		assertCandidateCurrent();
 		const adoptedAt = Date.now();
 		assert(claudePaseo.validUntil > adoptedAt && record.candidate.validUntil > adoptedAt + 60_000, failure);
 		const { claudePaseo: target, ...scope } = claudePaseo;

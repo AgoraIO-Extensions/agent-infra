@@ -270,6 +270,8 @@ describe("production Worker deployment", () => {
 			expect(admission).toHaveBeenCalledWith(
 				"file:///var/run/agent-infra/deployment/",
 				deployment.policy.namespace,
+				Date.now,
+				undefined,
 			);
 			expect(options.readStandardBrowserRelease).toBe(
 				admission.mock.results[0]?.value,

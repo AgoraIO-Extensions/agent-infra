@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import childProcess, { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
 	closeSync,
 	mkdirSync,
@@ -14,6 +15,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { parseAllDocuments, stringify } from "yaml";
+import { pack } from "../deploy/ack/preflight-results.ts";
 import { previewStepErrorCodes } from "../deploy/ack/preview-deploy.ts";
 import { applyPreviewHelm } from "../deploy/ack/preview-helm-write.ts";
 import { runPreviewNetworkPolicy } from "../deploy/ack/preview-networkpolicy.ts";
@@ -851,6 +853,103 @@ for (const slot of ["p2", "p5"]) {
 		]);
 	});
 }
+
+test("a candidate revision that changes after ordinary evidence or before Helm cannot be installed", async (t) => {
+	for (const when of [
+		"before scoped measurement",
+		"before adoption",
+		"before candidate install",
+	]) {
+		await t.test(when, async (nested) => {
+			const f = fixture(nested, "p2", "", undefined, "omitted");
+			const scope = {
+				claudePaseo: { agentId: "named", configurationRevision: 4 },
+			};
+			let revision = 4;
+			let measured = false;
+			let adopted = false;
+			await assert.rejects(
+				f.run({
+					renderPreviewChart({ options, release }) {
+						if (!options.pending) revision = 5;
+						return {
+							manifest: "",
+							valuesArgs: [],
+							documents: [],
+							values: {
+								claudePaseoCandidate: scope,
+								values: { deploymentRelease: release },
+							},
+						};
+					},
+					verifyPreviewClaudePaseoTarget(selected) {
+						assert.equal(selected, scope);
+						assert.equal(
+							revision,
+							selected.claudePaseo.configurationRevision,
+							"PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID",
+						);
+					},
+					measurePreviewTemplatePreflight({ work, assertCandidateCurrent }) {
+						if (when === "before scoped measurement") revision = 5;
+						assertCandidateCurrent();
+						measured = true;
+						if (when === "before adoption") revision = 5;
+						assertCandidateCurrent();
+						adopted = true;
+						const sample = Buffer.from("{}");
+						const sampleHash = createHash("sha256")
+							.update(sample)
+							.digest("hex");
+						const encoded = sample.toString("base64");
+						const projection = Buffer.from(
+							JSON.stringify({
+								scope: { source: f.sourceSha },
+								validation: {
+									adoption: {
+										provenance: {
+											preflightFileSha256: sampleHash,
+											candidateFileSha256: sampleHash,
+										},
+									},
+								},
+								preflight: encoded,
+								capacity: { conformanceEvidenceHash: sampleHash },
+							}),
+						).toString("base64");
+						const samples = Object.fromEntries(
+							["claude", "codex", "opencode", "pi"].flatMap((id) => [
+								[`api/template-validation-${id}.json`, encoded],
+								[`evidence/template-validation/${id}/candidate.json`, encoded],
+								[`evidence/template-validation/${id}/preflight.json`, encoded],
+							]),
+						);
+						const files = {
+							...samples,
+							"api/claude-paseo-candidate-binding.json": projection,
+							"worker/claude-paseo-candidate-binding.json": projection,
+							"worker/execution-capacity-profiles.json": encoded,
+							"evidence/claude-paseo/preflight.json": encoded,
+							"evidence/claude-paseo/candidate.json": encoded,
+							[`evidence/capacity/${sampleHash}.json`]: encoded,
+						};
+						const archive = join(work, "measured");
+						writeFileSync(
+							archive,
+							pack({ source: f.sourceSha, capacity: sampleHash, files }, []),
+						);
+						return archive;
+					},
+				}),
+				/PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID/,
+			);
+			assert.equal(measured, when !== "before scoped measurement");
+			assert.equal(adopted, when === "before candidate install");
+			assert.ok(!f.phase.includes("upgrade workload"));
+			assert.ok(!f.phase.includes("helm-start"));
+		});
+	}
+});
 
 test("#5443 a preview offline check failure stops before the pull Secret, measurement and Helm", async (t) => {
 	for (const [failure, message] of [
