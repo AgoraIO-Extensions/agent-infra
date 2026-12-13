@@ -4,6 +4,7 @@ import { BlockList, isIP } from "node:net";
 import { readFile, stat } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
+import { paseoAuthorizationRefusals } from "../../tests/support/runtime-file-bridge-probe.mjs";
 
 const runtimeDriver = Object.freeze({ claude: "claude", opencode: "acp" });
 const digest = /^sha256:(?!0{64}$)[a-f0-9]{64}$/;
@@ -103,7 +104,10 @@ export async function readPaseoQualificationProjection(path) {
 	}
 }
 
-export function validatePaseoFileProbe(evidence, admission) {
+export async function validatePaseoFileProbe(evidence, admission, window) {
+	const { RuntimeBrowserCapabilityProbeEvidenceV1Schema } = await import(
+		"../../packages/contracts/dist/runtime/index.mjs"
+	);
 	const expectedBinding = {
 		template: admission.role,
 		path: "paseo-sdk",
@@ -111,6 +115,12 @@ export function validatePaseoFileProbe(evidence, admission) {
 	};
 	const attachments = evidence?.attachments;
 	const results = evidence?.resultFiles;
+	const { requestId, issuedAt, expiresAt, ...browser } = evidence?.browserProbe ?? {};
+	const probe = RuntimeBrowserCapabilityProbeEvidenceV1Schema.parse(browser);
+	const verifiedAt = Date.parse(probe.conformance.verifiedAt);
+	const operation = evidence?.operation;
+	const recovery = evidence?.recovery;
+	const observed = recovery?.before;
 	if (!evidence ||
 		!isDeepStrictEqual(evidence.runtimeDriverBinding, expectedBinding) ||
 		evidence.transport !== admission.transport ||
@@ -119,19 +129,31 @@ export function validatePaseoFileProbe(evidence, admission) {
 		evidence.configVersion !== admission.configVersion ||
 		evidence.configurationSha256 !== admission.configurationSha256 ||
 		evidence.declarationSha256 !== admission.declarationSha256 ||
-		evidence.browserProbe?.manifestDigest !== admission.imageDigest ||
-		!evidence.browserProbe.operations?.includes("files") ||
-		!hexDigest.test(evidence.browserProbe.evidenceHash) ||
-		!isDeepStrictEqual(evidence.authorizationCases,
-			["missing-browser-binding", "wrong-session", "wrong-subject"]) ||
+		typeof requestId !== "string" || !/^[a-f0-9-]{36}$/.test(requestId) ||
+		probe.capabilityVersion !== admission.declaration.capabilityVersion ||
+		probe.provenance.imageDigest !== admission.imageDigest ||
+		probe.conformance.manifestDigest !== admission.imageDigest ||
+		!probe.operations.includes("files") || !probe.conformance.operations.includes("files") ||
+		!Number.isSafeInteger(issuedAt) || !Number.isSafeInteger(expiresAt) ||
+		expiresAt - issuedAt !== 30_000 || issuedAt < window.start ||
+		!(verifiedAt >= issuedAt && verifiedAt < expiresAt && verifiedAt <= window.end) ||
+		!operation || !operation.conversationId || !operation.executionId || !operation.turnId ||
+		operation.operationId !== operation.executionId ||
+		!hexDigest.test(operation.hostSessionRefSha256) ||
+		!isDeepStrictEqual(probe.binding, {
+			agentId: admission.agentId, sessionId: operation.conversationId,
+			sessionGeneration: 1, resourceFence: 1, workloadRevision: 1, imageDigest: admission.imageDigest,
+		}) ||
+		!isDeepStrictEqual(evidence.authorizationCases, paseoAuthorizationRefusals) ||
 		attachments?.status !== "passed" || attachments.source !== "runtime-file-exchange-read" ||
 		!hexDigest.test(attachments.sha256) ||
 		results?.status !== "passed" || results.source !== "runtime-file-exchange-result-completion" ||
-		results.sha256 !== attachments.sha256 ||
+		results.sha256 !== attachments.sha256 || typeof results.fileId !== "string" || !results.fileId ||
 		evidence.terminal !== "completed" ||
-		!isDeepStrictEqual(evidence.recovery, {
-			hostRestart: true, sameEvents: true, modelRequests: 0, fileRequests: 0,
-		}) ||
+		recovery?.hostRestart !== true || recovery.modelRequests !== 0 || recovery.fileRequests !== 0 ||
+		!Number.isSafeInteger(observed?.eventCount) || observed.eventCount < 2 ||
+		!hexDigest.test(observed.eventsSha256) || observed.terminal !== evidence.terminal ||
+		observed.resultFileId !== results.fileId || !isDeepStrictEqual(observed, recovery.after) ||
 		!Number.isSafeInteger(evidence.isolatedRelay?.localModelRequests) ||
 		evidence.isolatedRelay.localModelRequests <= 0 ||
 		evidence.isolatedRelay.resolution !== "loopback" ||
@@ -165,22 +187,40 @@ export async function projectPaseoFileCapabilityEvidence({
 		const workflow = ".github/workflows/qualify-runtime-file-bridge.yml";
 		const repo = "AgoraIO-Extensions/agent-infra";
 		const run = receipt.run;
+		const driver = evidence.fileBridgeOrigin?.drivers?.[0];
+		const window = { start: Date.parse(qualificationRun.run_started_at), end: Date.parse(qualificationRun.updated_at) };
+		const imageReceipt = receipt.image;
+		const installation = driver?.installation;
 		if (evidence.schemaVersion !== 1 ||
 			evidence.kind !== "runtime-image-file-bridge-qualification" ||
 			evidence.status !== "passed" || evidence.sourceRelation?.imageSourceInToolHistory !== true ||
 			evidence.tool?.sourceDirty !== false || !/^[a-f0-9]{40}$/.test(evidence.tool.commitSha) ||
+			!/^[a-f0-9]{40}$/.test(evidence.tool.sourceTree) ||
+			receipt.toolSource?.commit !== evidence.tool.commitSha || receipt.toolSource?.tree !== evidence.tool.sourceTree ||
 			evidence.image.platform !== "linux/amd64" ||
+			evidence.image.role !== role || !digest.test(evidence.image.imageId) ||
+			evidence.image.repository !== publishedReference.split("@")[0] ||
+			imageReceipt?.id !== evidence.image.imageId || imageReceipt.os !== "linux" ||
+			imageReceipt.architecture !== "amd64" || imageReceipt.revision !== evidence.image.sourceCommit ||
+			imageReceipt.standardTemplate !== role || !imageReceipt.repoDigests?.includes(publishedReference) ||
+			!digest.test(evidence.image.codexReleaseSha256) ||
+			installation?.codexReleaseSha256 !== evidence.image.codexReleaseSha256 ||
+			installation.architecture !== "amd64" || installation.platform !== "linux" ||
+			!digest.test(installation.runtimeHostEntrySha256) || !digest.test(installation.startScriptSha256) ||
 			evidence.image.sourceRepository !== `https://github.com/${repo}` ||
 			evidence.image.sourceCommit !== scope.source ||
 			evidence.image.reference !== publishedReference ||
 			evidence.fileBridgeOrigin?.namespace !== scope.namespace ||
 			evidence.fileBridgeOrigin?.imageReference !== publishedReference ||
 			evidence.fileBridgeOrigin?.role !== role ||
+			evidence.fileBridgeOrigin?.consumer !== "runtime-host" ||
+			evidence.fileBridgeOrigin?.cleanup?.status !== "passed" ||
 			evidence.fileBridgeOrigin.drivers?.length !== 1 ||
 			evidence.fileBridgeOrigin.drivers[0].status !== "passed" ||
 			evidence.fileBridgeOrigin.drivers[0].driver !== admission.driver ||
 			evidence.boundary?.network !== "shared-loopback" ||
 			evidence.boundary.externalModelRequests !== 0 ||
+			!(window.start < window.end && window.end <= now) ||
 			scope.validUntil <= now || scope.namespace === "agent-infra" ||
 			authorized.release.source.releaseRun !== scope.releaseRun ||
 			authorized.release.source.attempt !== scope.attempt ||
@@ -207,14 +247,14 @@ export async function projectPaseoFileCapabilityEvidence({
 			throw invalid();
 		const network = evidence.fileBridgeOrigin.browserHosts;
 		if (!Array.isArray(network) || network.some(({ resolvedAt }) =>
-			!Number.isFinite(Date.parse(resolvedAt)) || Date.parse(resolvedAt) > now))
+			!(Date.parse(resolvedAt) >= window.start && Date.parse(resolvedAt) <= window.end)))
 			throw invalid();
 		const hosts = await paseoBrowserHosts(admission, async (hostname) =>
 			network.find(({ host }) => host === hostname)?.addresses.map((address) => ({ address })) ?? []);
 		if (!isDeepStrictEqual(hosts.map(({ host, addresses }) => ({ host, addresses })),
 			network.map(({ host, addresses }) => ({ host, addresses }))))
 			throw invalid();
-		const runtimeDriverBinding = validatePaseoFileProbe(evidence.fileBridgeOrigin.drivers[0].paseo, admission);
+		const runtimeDriverBinding = await validatePaseoFileProbe(driver.paseo, admission, window);
 		if (!isDeepStrictEqual(reviewedEvidence.runtimeDriverBinding, runtimeDriverBinding) ||
 			reviewedEvidence.imageDigest !== imageDigest ||
 			reviewedEvidence.configurationRevision !== admission.configurationRevision ||

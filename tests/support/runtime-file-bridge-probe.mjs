@@ -1235,6 +1235,49 @@ export function createProbeProcesses({
 	return { outputs, spawn: spawnEntry, settle, killAll };
 }
 
+export const paseoAuthorizationRefusals = Object.freeze([
+	Object.freeze({
+		name: "missing-browser-binding",
+		status: 200,
+		code: "RUNTIME_TURN_NOT_SUBMITTED",
+		reason: "session_preparation_failed",
+	}),
+	Object.freeze({
+		name: "wrong-session",
+		status: 403,
+		code: "RUNTIME_GRANT_INVALID",
+		reason: "Runtime authorization does not match this deployment",
+	}),
+	Object.freeze({
+		name: "wrong-subject",
+		status: 200,
+		code: "RUNTIME_TURN_NOT_SUBMITTED",
+		reason: "session_preparation_failed",
+	}),
+]);
+
+export function readPaseoAuthorizationRefusal(contracts, name, response) {
+	const expected = paseoAuthorizationRefusals.find(
+		(candidate) => candidate.name === name,
+	);
+	assert.equal(response.status, expected.status);
+	if (expected.status === 403) {
+		assert.equal(response.json?.schemaVersion, 1);
+		assert.equal(response.json?.retryable, false);
+		assert.equal(response.json?.code, expected.code);
+		assert.equal(response.json?.message, expected.reason);
+		assert.match(response.json?.traceId ?? "", /^[a-f0-9-]{36}$/);
+	} else {
+		const { result } = contracts.RuntimeOperationResponseV4Schema.parse(
+			response.json,
+		);
+		assert.equal(result.outcome, "rejected");
+		assert.equal(result.code, expected.code);
+		assert.equal(result.reason, expected.reason);
+	}
+	return expected;
+}
+
 export async function runFileBridgeOriginProbe({
 	driver,
 	namespace,
@@ -1577,7 +1620,11 @@ export async function runFileBridgeOriginProbe({
 			);
 			const result = accepted.json?.result;
 			let outcome = { events: [], terminal: undefined };
-			if (accepted.status === 200 && result?.outcome === "accepted")
+			if (
+				accepted.status === 200 &&
+				result?.outcome === "accepted" &&
+				(!paseo || mode === "ok")
+			)
 				outcome = await readUntilTerminal(
 					submitted,
 					accepted.json.hostSessionRef,
@@ -1591,6 +1638,7 @@ export async function runFileBridgeOriginProbe({
 			const after = fixture.snapshot();
 			return {
 				accepted,
+				binding,
 				result,
 				...(paseo ? { submitted } : {}),
 				outcome,
@@ -1765,11 +1813,16 @@ export async function runFileBridgeOriginProbe({
 				assert.equal(checked.core, "passed");
 				assert.deepEqual(checked.capabilities.browser?.binding, browserBinding);
 				assert(checked.capabilities.browser.operations.includes("files"));
-				return checked.capabilities.browser.conformance;
+				return {
+					...checked.capabilities.browser,
+					requestId: checked.requestId,
+					issuedAt: claims.issuedAt,
+					expiresAt: claims.expiresAt,
+				};
 			}
 			const proveDenied = async (name, conversationId, options) => {
 				const result = await fileTurn(
-					name,
+					`paseo-${name}`,
 					session,
 					"denied",
 					conversationId,
@@ -1777,29 +1830,33 @@ export async function runFileBridgeOriginProbe({
 				);
 				assert.equal(result.modelRequests, 0);
 				assert.equal(result.delta.total, 0);
-				assert(
-					result.accepted.status !== 200 ||
-						result.result?.outcome !== "accepted" ||
-						result.outcome.terminal?.payload?.status === "failed",
-				);
+				assert.equal(result.trapHits, 0);
+				return readPaseoAuthorizationRefusal(contracts, name, result.accepted);
 			};
+			const authorizationCases = [];
 			let running = await probeStep("file-bridge-session-startup", () =>
 				launch(session.environment),
 			);
-			await probeStep("file-bridge-paseo-no-browser", () =>
-				proveDenied("paseo-no-browser", sessionConversationId),
+			authorizationCases.push(
+				await probeStep("file-bridge-paseo-no-browser", () =>
+					proveDenied("missing-browser-binding", sessionConversationId),
+				),
 			);
 			const browserProbe = await probeStep(
 				"file-bridge-paseo-readiness",
 				browserReadiness,
 			);
-			await probeStep("file-bridge-paseo-wrong-session", () =>
-				proveDenied("paseo-wrong-session", "other-session"),
+			authorizationCases.push(
+				await probeStep("file-bridge-paseo-wrong-session", () =>
+					proveDenied("wrong-session", "other-session"),
+				),
 			);
-			await probeStep("file-bridge-paseo-wrong-subject", () =>
-				proveDenied("paseo-wrong-subject", sessionConversationId, {
-					requestPrincipalId: "synthetic-other-owner",
-				}),
+			authorizationCases.push(
+				await probeStep("file-bridge-paseo-wrong-subject", () =>
+					proveDenied("wrong-subject", sessionConversationId, {
+						requestPrincipalId: "synthetic-other-owner",
+					}),
+				),
 			);
 			const turn = await probeStep("file-bridge-session-round-trip", () =>
 				fileTurn("paseo-positive", session, "ok", sessionConversationId),
@@ -1827,6 +1884,21 @@ export async function runFileBridgeOriginProbe({
 			assert.deepEqual(replay, turn.outcome);
 			assert.deepEqual(fixture.snapshot(), before);
 			assert.equal(model.state.requests, modelBefore);
+			const operation = contracts.RuntimeOperationResponseV4Schema.parse(
+				turn.accepted.json,
+			);
+			const operationIdentity = {
+				...turn.binding,
+				operationId: operation.operationId,
+				hostSessionRefSha256: sha256Hex(operation.hostSessionRef),
+			};
+			const eventObservation = ({ events, terminal }) => ({
+				eventCount: events.length,
+				eventsSha256: sha256Hex(JSON.stringify(events)),
+				terminal: terminal.payload.status,
+				resultFileId: events.find((event) => event.type === "file").payload
+					.fileId,
+			});
 			const restarted = await running.stop();
 			for (const record of outputs) {
 				for (const secret of [
@@ -1861,18 +1933,17 @@ export async function runFileBridgeOriginProbe({
 					},
 					resultFiles: {
 						status: "passed",
+						fileId: turn.resultFileId,
 						sha256: fixture.scenario.result.uploadedSha256,
 						source: "runtime-file-exchange-result-completion",
 					},
-					authorizationCases: [
-						"missing-browser-binding",
-						"wrong-session",
-						"wrong-subject",
-					],
+					authorizationCases,
+					operation: operationIdentity,
 					terminal: replay.terminal.payload.status,
 					recovery: {
 						hostRestart: true,
-						sameEvents: true,
+						before: eventObservation(turn.outcome),
+						after: eventObservation(replay),
 						modelRequests: 0,
 						fileRequests: 0,
 					},

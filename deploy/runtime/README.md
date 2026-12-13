@@ -301,7 +301,13 @@ TLS 证书。Hosted runner 只解析镜像 Browser 声明中的获准域名，�
 文件探针调用镜像的签名 Browser readiness，校验同 digest 与同会话的 `files`。它先检查缺 Browser 绑定、
 错会话与错主体请求，再用有效授权读取合成附件并获取已确认发布的结果。验算读取和写回的字节摘要、
 原终态，以及重启 Host 后取得同一操作的事件和文件结果。恢复期间要求模型和文件交换请求数不增加。
-Host 与 companion 的错误、超时或未知结果使本次资格失败。
+原始结果保留合成会话绑定、认证 readiness 回执、各负例实际拒绝码、原操作与结果标识，
+以及重启前后事件的摘要与计数。Host 与 companion 的共享目录使用 Docker 管理卷。
+回执单独记录清理结果。Host 与 companion 的错误、超时、未知结果或清理失败使本次资格失败。
+
+Hosted CI 的 `Build deployment images` 从当前提交构建两个正式模板 target，并为开发探针注入
+经校验的合成 Browser 声明。`paseo-file-development-<head>-<run>-<attempt>` 制品记录两个镜像的
+本地不可变身份与同一隔离探针结果。正式登记只读取下文受保护 main 资格工作流的原产物。
 
 采用时核对原生运行属于本仓库受保护 main 的 `qualify-runtime-file-bridge.yml`，以及当前 attempt 的
 `completed/success`。保存 GitHub 当前 run/attempt 返回的元数据和同一次的原始 artifact，核对
@@ -327,7 +333,8 @@ node deploy/release/paseo-file-qualification.mjs \
 `PROTECTED_BROWSER_SCOPE` 是同槽现有合格 `browser-conformance-candidate.json`，
 `PUBLISHED_BROWSER_RELEASE` 是它所绑定的原公开发布回执。已有 `REVIEWED_PROVIDER_ROW` 须由独立的证据
 支持同一 Driver、digest、配置版本的四项 `conformance`、`probe`、`recovery` 和 `result`。
-转换器核对未过期的 scope、发布 run/attempt、候选 digest、Browser 声明、V4 fingerprint 与专项回执，
+转换器以原运行时间核对认证 Browser readiness，以采用时刻核对当前 scope。它同时核对发布
+run/attempt、候选 digest、Browser 声明、V4 fingerprint 与专项回执，
 拷贝已有四项结果并补附件、结果文件两项。按原私有配置评审和受保护部署流程，将输出登记在既有
 `providerCapabilityEvidence`，确认同一绑定只有一行。沿现场验收再次核对获准 Owner、
 实际部署与 Browser scope，使用普通会话文件入口取得实际站点证据。

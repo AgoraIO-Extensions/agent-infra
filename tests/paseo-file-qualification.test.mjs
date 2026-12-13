@@ -2,14 +2,20 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
 import {
+	paseoDevelopmentBrowserDeclaration,
+	paseoDevelopmentProjection,
+} from "../deploy/release/ci-paseo-file-probe.mjs";
+import {
 	admitPaseoFileQualification,
 	paseoBrowserHosts,
 	projectPaseoFileCapabilityEvidence,
 } from "../deploy/release/paseo-file-qualification.mjs";
+import { paseoProbeResources } from "../deploy/release/runtime-probe.mjs";
 import {
 	projectProviderCapabilities,
 	selectProviderDeploymentBinding,
 } from "../packages/agent-runtime/src/provider-registry.ts";
+import { readPaseoAuthorizationRefusal } from "./support/runtime-file-bridge-probe.mjs";
 
 const imageDigest = "sha256:" + "a".repeat(64);
 const browser = {
@@ -109,6 +115,116 @@ for (const role of ["claude", "opencode"]) {
 	});
 }
 
+test("both CI projections pass the production admission for the image they bind", async () => {
+	const browser = JSON.parse(await paseoDevelopmentBrowserDeclaration());
+	for (const role of ["claude", "opencode"]) {
+		const result = await admitPaseoFileQualification({
+			role,
+			browser,
+			imageDigest,
+			projection: paseoDevelopmentProjection(role, imageDigest),
+		});
+		assert.equal(result.imageDigest, imageDigest);
+		assert.equal(result.transport, "paseo-sdk-pod");
+	}
+});
+
+test("the Paseo authorization observations accept only explicit production refusals", async () => {
+	const contracts = await import(
+		"../packages/contracts/dist/runtime/index.mjs"
+	);
+	const denied = {
+		status: 200,
+		json: {
+			schemaVersion: 4,
+			hostSessionRef: "session",
+			operationId: "op",
+			result: {
+				outcome: "rejected",
+				code: "RUNTIME_TURN_NOT_SUBMITTED",
+				message: "Runtime turn was not submitted",
+				reason: "session_preparation_failed",
+				retryable: true,
+			},
+		},
+	};
+	for (const name of ["missing-browser-binding", "wrong-subject"]) {
+		assert.equal(
+			readPaseoAuthorizationRefusal(contracts, name, denied).reason,
+			"session_preparation_failed",
+		);
+		for (const response of [
+			{ status: 500, json: denied.json },
+			{ status: 200, json: undefined },
+			{ status: 200, json: { ...denied.json, result: { outcome: "unknown" } } },
+			{
+				status: 200,
+				json: {
+					...denied.json,
+					result: { ...denied.json.result, reason: "file_input_unavailable" },
+				},
+			},
+		])
+			assert.throws(() =>
+				readPaseoAuthorizationRefusal(contracts, name, response),
+			);
+	}
+	const outOfScope = {
+		status: 403,
+		json: {
+			schemaVersion: 1,
+			code: "RUNTIME_GRANT_INVALID",
+			retryable: false,
+			message: "Runtime authorization does not match this deployment",
+			traceId: "b3dd88fc-959a-42f7-ab98-935a38f07c02",
+		},
+	};
+	assert.equal(
+		readPaseoAuthorizationRefusal(contracts, "wrong-session", outOfScope)
+			.status,
+		403,
+	);
+	assert.throws(() =>
+		readPaseoAuthorizationRefusal(contracts, "wrong-session", {
+			status: 403,
+			json: { ...outOfScope.json, message: "other cause" },
+		}),
+	);
+	assert.throws(() =>
+		readPaseoAuthorizationRefusal(contracts, "wrong-session", denied),
+	);
+});
+
+test("cleanup removes every Docker-owned directory without using the runner UID", () => {
+	const operations = [];
+	const resources = paseoProbeResources((args) => {
+		operations.push(args);
+		if (args[0] === "container" && args[1] === "rm")
+			throw new Error("Docker rejected removal");
+		if (args[0] === "container" && args[1] === "ls")
+			return args
+				.find((value) => value.startsWith("name="))
+				.slice(5)
+				.endsWith("-host")
+				? host
+				: "";
+		return "";
+	});
+	const mount = resources.volume("state", "32m");
+	const host = resources.container("host");
+	const companion = resources.container("companion");
+	assert.match(
+		mount("/var/lib/pi-state")[1],
+		/^type=volume,src=.+-state,dst=\/var\/lib\/pi-state,volume-nocopy$/,
+	);
+	assert.ok(operations[0].includes("o=uid=1000,gid=1000,mode=0700,size=32m"));
+	assert.deepEqual(resources.cleanup(), ["container"]);
+	assert.deepEqual(
+		operations.filter((args) => args[1] === "rm").map((args) => args.at(-1)),
+		[companion, host, operations[0].at(-1)],
+	);
+});
+
 const hash = (value) => createHash("sha256").update(value).digest("hex");
 
 async function syntheticConversionInput(role) {
@@ -142,11 +258,14 @@ async function syntheticConversionInput(role) {
 		schemaVersion: 1,
 		kind: "runtime-image-file-bridge-qualification",
 		status: "passed",
-		tool: { commitSha: tool, sourceDirty: false },
+		tool: { commitSha: tool, sourceDirty: false, sourceTree: "e".repeat(40) },
 		image: {
 			role,
 			reference: image,
+			repository: image.split("@")[0],
 			digest: imageDigest,
+			imageId: `sha256:${"b".repeat(64)}`,
+			codexReleaseSha256: `sha256:${"c".repeat(64)}`,
 			platform: "linux/amd64",
 			sourceCommit: source,
 			sourceRepository: `https://github.com/${repo}`,
@@ -155,6 +274,8 @@ async function syntheticConversionInput(role) {
 		boundary: { network: "shared-loopback", externalModelRequests: 0 },
 		fileBridgeOrigin: {
 			role,
+			consumer: "runtime-host",
+			cleanup: { status: "passed" },
 			namespace,
 			imageReference: image,
 			browserHosts: [
@@ -168,6 +289,13 @@ async function syntheticConversionInput(role) {
 				{
 					driver: admitted.driver,
 					status: "passed",
+					installation: {
+						platform: "linux",
+						architecture: "amd64",
+						codexReleaseSha256: `sha256:${"c".repeat(64)}`,
+						runtimeHostEntrySha256: `sha256:${"d".repeat(64)}`,
+						startScriptSha256: `sha256:${"e".repeat(64)}`,
+					},
 					paseo: {
 						runtimeDriverBinding,
 						transport: admitted.transport,
@@ -177,15 +305,62 @@ async function syntheticConversionInput(role) {
 						configurationSha256: admitted.configurationSha256,
 						declarationSha256: admitted.declarationSha256,
 						browserProbe: {
-							manifestDigest: imageDigest,
+							capabilityVersion: 1,
 							operations: ["files"],
-							evidenceHash: "e".repeat(64),
+							provenance: {
+								browser: "chromium",
+								chromiumVersion: "100",
+								playwrightVersion: "1",
+								imageDigest,
+							},
+							conformance: {
+								schemaVersion: 1,
+								receiptId: "probe-receipt",
+								probeVersion: "v1",
+								verifiedAt: new Date(500).toISOString(),
+								manifestDigest: imageDigest,
+								evidenceHash: "e".repeat(64),
+								operations: ["files"],
+							},
+							binding: {
+								agentId: admitted.agentId,
+								sessionId: "session",
+								sessionGeneration: 1,
+								resourceFence: 1,
+								workloadRevision: 1,
+								imageDigest,
+							},
+							requestId: "b3dd88fc-959a-42f7-ab98-935a38f07c02",
+							issuedAt: 400,
+							expiresAt: 30_400,
 						},
 						authorizationCases: [
-							"missing-browser-binding",
-							"wrong-session",
-							"wrong-subject",
+							{
+								name: "missing-browser-binding",
+								status: 200,
+								code: "RUNTIME_TURN_NOT_SUBMITTED",
+								reason: "session_preparation_failed",
+							},
+							{
+								name: "wrong-session",
+								status: 403,
+								code: "RUNTIME_GRANT_INVALID",
+								reason: "Runtime authorization does not match this deployment",
+							},
+							{
+								name: "wrong-subject",
+								status: 200,
+								code: "RUNTIME_TURN_NOT_SUBMITTED",
+								reason: "session_preparation_failed",
+							},
 						],
+						operation: {
+							operationId: "execution",
+							executionId: "execution",
+							turnId: "turn",
+							conversationId: "session",
+							hostSessionRefSha256: "d".repeat(64),
+						},
 						attachments: {
 							status: "passed",
 							sha256: hash("synthetic file"),
@@ -193,13 +368,25 @@ async function syntheticConversionInput(role) {
 						},
 						resultFiles: {
 							status: "passed",
+							fileId: "result-file",
 							sha256: hash("synthetic file"),
 							source: "runtime-file-exchange-result-completion",
 						},
 						terminal: "completed",
 						recovery: {
 							hostRestart: true,
-							sameEvents: true,
+							before: {
+								eventCount: 8,
+								eventsSha256: "d".repeat(64),
+								terminal: "completed",
+								resultFileId: "result-file",
+							},
+							after: {
+								eventCount: 8,
+								eventsSha256: "d".repeat(64),
+								terminal: "completed",
+								resultFileId: "result-file",
+							},
 							modelRequests: 0,
 							fileRequests: 0,
 						},
@@ -241,6 +428,15 @@ async function syntheticConversionInput(role) {
 				workflowSha: tool,
 			},
 			files: {},
+			toolSource: { commit: tool, tree: "e".repeat(40) },
+			image: {
+				id: `sha256:${"b".repeat(64)}`,
+				os: "linux",
+				architecture: "amd64",
+				revision: source,
+				standardTemplate: role,
+				repoDigests: [image],
+			},
 		},
 		qualificationRun: {
 			id: 100,
@@ -253,6 +449,8 @@ async function syntheticConversionInput(role) {
 			path: workflow,
 			status: "completed",
 			conclusion: "success",
+			run_started_at: new Date(100).toISOString(),
+			updated_at: new Date(800).toISOString(),
 		},
 		browserScope: {
 			schemaVersion: 1,
@@ -360,6 +558,19 @@ for (const role of ["claude", "opencode"]) {
 				},
 			},
 			{ receipt: { ...input.receipt, evidenceBoundToInputs: false } },
+			{ receipt: { ...input.receipt, toolSource: undefined } },
+			{
+				receipt: {
+					...input.receipt,
+					image: { ...input.receipt.image, standardTemplate: "pi" },
+				},
+			},
+			{
+				qualificationRun: {
+					...input.qualificationRun,
+					run_started_at: new Date(600).toISOString(),
+				},
+			},
 		])
 			await assert.rejects(
 				projectPaseoFileCapabilityEvidence({ ...input, ...invalid }),
@@ -367,15 +578,52 @@ for (const role of ["claude", "opencode"]) {
 			);
 		for (const invalid of [
 			{ terminal: "unknown" },
+			{
+				browserProbe: {
+					manifestDigest: imageDigest,
+					operations: ["files"],
+					evidenceHash: "e".repeat(64),
+				},
+			},
 			{ resultFiles: undefined },
 			{ attachments: { status: "failed" } },
 			{ fingerprint: "0".repeat(64) },
 			{ recovery: { hostRestart: true, sameEvents: false } },
+			{ authorizationCases: [] },
 		]) {
 			const result = structuredClone(fixture.evidence);
 			Object.assign(result.fileBridgeOrigin.drivers[0].paseo, invalid);
 			await assert.rejects(
 				projectPaseoFileCapabilityEvidence(fixture.withEvidence(result)),
+				/PASEO_FILE_QUALIFICATION_INVALID/,
+			);
+		}
+		for (const mutate of [
+			(evidence) => {
+				evidence.kind = "paseo-file-bridge-development-probe";
+			},
+			(evidence) => {
+				delete evidence.fileBridgeOrigin.drivers[0].installation;
+			},
+			(evidence) => {
+				evidence.fileBridgeOrigin.cleanup.status = "failed";
+			},
+			(evidence) => {
+				evidence.fileBridgeOrigin.drivers[0].paseo.browserProbe.binding.resourceFence = 2;
+			},
+			(evidence) => {
+				evidence.fileBridgeOrigin.drivers[0].paseo.browserProbe.conformance.verifiedAt =
+					new Date(850).toISOString();
+			},
+			(evidence) => {
+				evidence.fileBridgeOrigin.drivers[0].paseo.recovery.after.resultFileId =
+					"another-file";
+			},
+		]) {
+			const evidence = structuredClone(fixture.evidence);
+			mutate(evidence);
+			await assert.rejects(
+				projectPaseoFileCapabilityEvidence(fixture.withEvidence(evidence)),
 				/PASEO_FILE_QUALIFICATION_INVALID/,
 			);
 		}
