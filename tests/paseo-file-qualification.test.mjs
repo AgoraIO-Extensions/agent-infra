@@ -354,6 +354,7 @@ async function syntheticConversionInput(role) {
 								reason: "session_preparation_failed",
 							},
 						],
+						screenshotLimit: { limitBytes: 1, files: false },
 						operation: {
 							operationId: "execution",
 							executionId: "execution",

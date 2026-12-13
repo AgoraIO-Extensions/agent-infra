@@ -29,7 +29,7 @@ const browser = {
 		maxUploadBytes: 4096,
 		maxDownloads: 1,
 		maxDownloadBytes: 4096,
-		maxScreenshotBytes: 4096,
+		maxScreenshotBytes: 128 * 1024,
 		allowUserHandoff: false,
 	},
 };

@@ -134,6 +134,7 @@ export async function validatePaseoFileProbe(evidence, admission, window) {
 		probe.provenance.imageDigest !== admission.imageDigest ||
 		probe.conformance.manifestDigest !== admission.imageDigest ||
 		!probe.operations.includes("files") || !probe.conformance.operations.includes("files") ||
+		!isDeepStrictEqual(evidence.screenshotLimit, { limitBytes: 1, files: false }) ||
 		!Number.isSafeInteger(issuedAt) || !Number.isSafeInteger(expiresAt) ||
 		expiresAt - issuedAt !== 30_000 || issuedAt < window.start ||
 		!(verifiedAt >= issuedAt && verifiedAt < expiresAt && verifiedAt <= window.end) ||

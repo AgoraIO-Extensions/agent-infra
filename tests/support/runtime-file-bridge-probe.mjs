@@ -31,6 +31,7 @@ import { createServer } from "node:http";
 import { createServer as createTlsServer } from "node:https";
 import { connect } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
 import { gunzipSync, zstdDecompressSync } from "node:zlib";
 
 import { probeStep as runProbeStep } from "./runtime-probe-diagnostics.mjs";
@@ -1619,6 +1620,11 @@ export async function runFileBridgeOriginProbe({
 				assembly.transportToken,
 			);
 			const result = accepted.json?.result;
+			diagnostics.current = {
+				httpStatus: accepted.status,
+				responseCode: result?.code ?? accepted.json?.code,
+				responseReason: result?.reason,
+			};
 			let outcome = { events: [], terminal: undefined };
 			if (
 				accepted.status === 200 &&
@@ -1632,7 +1638,7 @@ export async function runFileBridgeOriginProbe({
 					mode === "ok" ? 120_000 : 30_000,
 				);
 			diagnostics.current = {
-				httpStatus: accepted.status,
+				...diagnostics.current,
 				resultStatus: outcome.terminal?.payload?.status,
 			};
 			const after = fixture.snapshot();
@@ -1761,8 +1767,7 @@ export async function runFileBridgeOriginProbe({
 				workloadRevision: 1,
 				imageDigest,
 			};
-			async function browserReadiness() {
-				const browserDeclaration = paseo.declaration;
+			async function browserReadiness(browserDeclaration = paseo.declaration) {
 				const now = Date.now();
 				const browserRelease = {
 					kind: "standard",
@@ -1806,18 +1811,34 @@ export async function runFileBridgeOriginProbe({
 					},
 					session.transportToken,
 				);
+				diagnostics.current = {
+					httpStatus: response.status,
+					responseCode: response.json?.code,
+				};
 				assert.equal(response.status, 200);
 				const checked = contracts.WorkloadReadinessResponseV1Schema.parse(
 					response.json,
 				);
 				assert.equal(checked.core, "passed");
-				assert.deepEqual(checked.capabilities.browser?.binding, browserBinding);
-				assert(checked.capabilities.browser.operations.includes("files"));
+				assert.equal(checked.requestId, fields.requestId);
+				const browser = checked.capabilities.browser;
+				const problem = !browser
+					? "browser-evidence-missing"
+					: !browser.binding ||
+							!isDeepStrictEqual(browser.binding, browserBinding)
+						? "browser-binding-mismatch"
+						: !browser.operations.includes("files")
+							? "browser-files-missing"
+							: undefined;
+				diagnostics.current.qualificationOutcome = problem;
 				return {
-					...checked.capabilities.browser,
-					requestId: checked.requestId,
-					issuedAt: claims.issuedAt,
-					expiresAt: claims.expiresAt,
+					problem,
+					evidence: {
+						...browser,
+						requestId: checked.requestId,
+						issuedAt: claims.issuedAt,
+						expiresAt: claims.expiresAt,
+					},
 				};
 			}
 			const proveDenied = async (name, conversationId, options) => {
@@ -1842,9 +1863,28 @@ export async function runFileBridgeOriginProbe({
 					proveDenied("missing-browser-binding", sessionConversationId),
 				),
 			);
+			const screenshotLimit = await probeStep(
+				"file-bridge-paseo-screenshot-limit",
+				async () => {
+					const limited = await browserReadiness({
+						...paseo.declaration,
+						policy: { ...paseo.declaration.policy, maxScreenshotBytes: 1 },
+					});
+					assert.ok(
+						["browser-evidence-missing", "browser-files-missing"].includes(
+							limited.problem,
+						),
+					);
+					return { limitBytes: 1, files: false };
+				},
+			);
 			const browserProbe = await probeStep(
 				"file-bridge-paseo-readiness",
-				browserReadiness,
+				async () => {
+					const browser = await browserReadiness();
+					assert.equal(browser.problem, undefined);
+					return browser.evidence;
+				},
 			);
 			authorizationCases.push(
 				await probeStep("file-bridge-paseo-wrong-session", () =>
@@ -1861,12 +1901,14 @@ export async function runFileBridgeOriginProbe({
 			const turn = await probeStep("file-bridge-session-round-trip", () =>
 				fileTurn("paseo-positive", session, "ok", sessionConversationId),
 			);
-			assertRoundTrip(turn);
-			assert.equal(
-				fixture.scenario.result.uploadedSha256,
-				turn.descriptor.sha256,
-			);
-			assert.ok(model.state.manifestSeen >= 1);
+			await probeStep("file-bridge-paseo-result", () => {
+				assertRoundTrip(turn);
+				assert.equal(
+					fixture.scenario.result.uploadedSha256,
+					turn.descriptor.sha256,
+				);
+				assert.ok(model.state.manifestSeen >= 1);
+			});
 			const before = fixture.snapshot();
 			const modelBefore = model.state.requests;
 			const stopped = await running.stop();
@@ -1926,6 +1968,7 @@ export async function runFileBridgeOriginProbe({
 					configurationSha256: configHash,
 					declarationSha256: sha256Hex(JSON.stringify(paseo.declaration)),
 					browserProbe,
+					screenshotLimit,
 					attachments: {
 						status: "passed",
 						sha256: turn.descriptor.sha256,

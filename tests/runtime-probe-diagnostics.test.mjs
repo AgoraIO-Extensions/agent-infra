@@ -153,6 +153,24 @@ test("probe diagnostic only retains bounded permitted fields", () => {
 		},
 	);
 });
+test("Paseo diagnostics preserve the failing stage and the known refusal", () => {
+	const refusal = {
+		status: "failed",
+		stage: "file-bridge-paseo-wrong-subject",
+		responseCode: "RUNTIME_TURN_NOT_SUBMITTED",
+		responseReason: "session_preparation_failed",
+		httpStatus: 200,
+	};
+	assert.deepEqual(
+		JSON.parse(safeRuntimeProbeFailure(JSON.stringify(refusal))),
+		refusal,
+	);
+	const redacted = safeRuntimeProbeFailure(
+		JSON.stringify({ ...refusal, responseReason: "synthetic-private" }),
+	);
+	assert.ok(!redacted.includes("synthetic-private"));
+});
+
 test("probe diagnostic rejects malformed, multiple, oversized or extended records", () => {
 	for (const text of [
 		"synthetic-credential",
