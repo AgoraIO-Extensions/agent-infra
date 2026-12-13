@@ -31,85 +31,79 @@ export function registerApplicationCredentialMaterialRoutesV1(
 	app: Hono,
 	input: ApplicationCredentialMaterialRouteDependenciesV1,
 ) {
-	app.post(
-		"/api/v2/applications/:applicationId/credential-material-deliveries",
-		async (context) => {
-			const request = context.req.raw;
-			const metadata = requestMetadata(request);
-			context.header("Cache-Control", "no-store");
-			context.header("Referrer-Policy", "no-referrer");
-			try {
-				if (request.headers.has("Authorization"))
-					throw new HttpProtocolError(
-						"AUTHENTICATION_REQUIRED",
-						metadata.traceId,
-					);
-				const identity = await resolveIdentity(
-					input.identity,
-					request,
-					metadata.traceId,
-				);
-				if (!input.delivery.publicOrigin)
-					throw new HttpProtocolError(
-						"DEPENDENCY_UNAVAILABLE",
-						metadata.traceId,
-					);
-				if (request.headers.get("Origin") !== input.delivery.publicOrigin)
-					throw new HttpProtocolError("FORBIDDEN", metadata.traceId);
-				const applicationId = OpaqueIdV1Schema.safeParse(
-					context.req.param("applicationId"),
-				);
-				const parsed = {
-					success: true as const,
-					data: (
-						await parseJson(
-							request,
-							ApplicationCredentialMaterialIntentV1Schema,
+	const collection =
+		"/api/v2/applications/:applicationId/credential-material-deliveries";
+	for (const lookupOnly of [false, true])
+		app.post(
+			lookupOnly ? `${collection}/lookup` : collection,
+			async (context) => {
+				const request = context.req.raw;
+				const metadata = requestMetadata(request);
+				context.header("Cache-Control", "no-store");
+				context.header("Referrer-Policy", "no-referrer");
+				try {
+					if (request.headers.has("Authorization"))
+						throw new HttpProtocolError(
+							"AUTHENTICATION_REQUIRED",
 							metadata.traceId,
-						)
-					).value,
-				};
-				if (
-					!applicationId.success ||
-					!parsed.success ||
-					new URL(request.url).search
-				)
-					throw new HttpProtocolError("INVALID_REQUEST", metadata.traceId);
-				const { schemaVersion: _version, ...command } = parsed.data;
-				const result = await input.delivery.prepare(
-					{
-						...metadata,
-						applicationId: applicationId.data,
-						userId: identity.userId,
-						idempotencyKey: parseIdempotencyKey(request, metadata.traceId),
-					},
-					command,
-				);
-				const response =
-					ApplicationCredentialMaterialMetadataV1Schema.parse(result);
-				return context.json(response, result.replayed ? 200 : 201);
-			} catch (error) {
-				const mapped =
-					error instanceof ApplicationApiCredentialErrorV1
-						? new HttpProtocolError(
-								(
-									{
-										invalid_input: "INVALID_REQUEST",
-										forbidden: "AUTHORIZATION_REVOKED",
-										not_found: "RESOURCE_UNAVAILABLE",
-										idempotency_conflict: "CONFLICT",
-										unavailable: "DEPENDENCY_UNAVAILABLE",
-									} as const
-								)[error.code],
-								metadata.traceId,
-							)
-						: error;
-				throw mapCoreError(mapped, metadata.traceId);
-			}
-		},
-	);
-	const path =
-		"/api/v2/applications/:applicationId/credential-material-deliveries/:attemptId";
+						);
+					const identity = await resolveIdentity(
+						input.identity,
+						request,
+						metadata.traceId,
+					);
+					if (!input.delivery.publicOrigin)
+						throw new HttpProtocolError(
+							"DEPENDENCY_UNAVAILABLE",
+							metadata.traceId,
+						);
+					if (request.headers.get("Origin") !== input.delivery.publicOrigin)
+						throw new HttpProtocolError("FORBIDDEN", metadata.traceId);
+					const applicationId = OpaqueIdV1Schema.safeParse(
+						context.req.param("applicationId"),
+					);
+					const { value } = await parseJson(
+						request,
+						ApplicationCredentialMaterialIntentV1Schema,
+						metadata.traceId,
+					);
+					if (!applicationId.success || new URL(request.url).search)
+						throw new HttpProtocolError("INVALID_REQUEST", metadata.traceId);
+					const { schemaVersion: _version, ...command } = value;
+					const result = await input.delivery.prepare(
+						{
+							...metadata,
+							applicationId: applicationId.data,
+							userId: identity.userId,
+							idempotencyKey: parseIdempotencyKey(request, metadata.traceId),
+						},
+						command,
+						lookupOnly,
+					);
+					const response =
+						ApplicationCredentialMaterialMetadataV1Schema.parse(result);
+					return context.json(response, result.replayed ? 200 : 201);
+				} catch (error) {
+					const mapped =
+						error instanceof ApplicationApiCredentialErrorV1
+							? new HttpProtocolError(
+									(
+										{
+											invalid_input: "INVALID_REQUEST",
+											forbidden: "AUTHORIZATION_REVOKED",
+											not_found: "RESOURCE_UNAVAILABLE",
+											idempotency_conflict: "CONFLICT",
+											unavailable: "DEPENDENCY_UNAVAILABLE",
+										} as const
+									)[error.code],
+									metadata.traceId,
+								)
+							: error;
+					throw mapCoreError(mapped, metadata.traceId);
+				}
+			},
+		);
+	const path = `${collection}/:attemptId`;
 	for (const operation of ["read", "receive", "confirm"] as const) {
 		app.on(
 			operation === "read" ? "GET" : "POST",

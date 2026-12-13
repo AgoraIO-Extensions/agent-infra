@@ -2115,6 +2115,26 @@ function isApplicationCredentialGovernanceV2OpenApiAddition(previous, current) {
 	return sameValue(previous, normalized);
 }
 
+// #5582 adds only read-only recovery of an existing material delivery intent.
+function isApplicationCredentialMaterialLookupV2OpenApiAddition(
+	previous,
+	current,
+) {
+	const path =
+		"/api/v2/applications/{applicationId}/credential-material-deliveries/lookup";
+	if (previous.paths?.[path] !== undefined) return false;
+	if (
+		createHash("sha256")
+			.update(JSON.stringify(current.paths?.[path] ?? null))
+			.digest("hex") !==
+		"c019307d5d17961e5e65e402b9485e3a85d04e5efa93d0f08a82b177e02bf630"
+	)
+		return false;
+	const normalized = structuredClone(current);
+	delete normalized.paths[path];
+	return sameValue(previous, normalized);
+}
+
 function isAgentLifecycleV2OpenApiAddition(previous, current) {
 	const paths = [
 		"/api/v2/admin/agent-applications",
@@ -9405,6 +9425,10 @@ function evaluateBreakingChanges(originalPrevious, currentDocument) {
 			!isApplicationMaterialGrantV2OpenApiAddition(previous, current) &&
 			!isApplicationCredentialIssuerV2OpenApiAddition(previous, current) &&
 			!isApplicationCredentialGovernanceV2OpenApiAddition(previous, current) &&
+			!isApplicationCredentialMaterialLookupV2OpenApiAddition(
+				previous,
+				current,
+			) &&
 			!isOwnApplicationDisableV2OpenApiAddition(previous, current) &&
 			!isAgentLifecycleV2OpenApiAddition(previous, current) &&
 			!isCustomManifestLifecycleCommandOpenApiAddition(previous, current) &&

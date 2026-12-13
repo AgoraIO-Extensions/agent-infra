@@ -117,7 +117,6 @@ function ApiCredentialsRoute() {
 				revokeError={revoke.error}
 			/>
 			<ApplicationManagementScreen
-				key={JSON.stringify([identityKey, session.user.userId])}
 				headingRef={applicationHeading}
 				state={application.state}
 				onRetry={() => void application.refetch()}
@@ -147,7 +146,6 @@ function ApiCredentialsRoute() {
 				actionError={register.error ?? disable.error ?? prepareDelivery.error}
 			/>
 			<ApplicationCredentialReceiver
-				key={JSON.stringify([identityKey, session.user.userId])}
 				userId={session.user.userId}
 				selectedApplicationId={requestedApplicationId}
 			/>

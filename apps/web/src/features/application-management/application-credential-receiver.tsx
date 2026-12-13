@@ -15,6 +15,7 @@ import { Timestamp } from "@/components/ui/timestamp";
 import {
 	confirmCredentialDelivery,
 	type DeliveryMetadata,
+	type DeliveryWindow,
 	deliveryDeadline,
 	deliveryLabels,
 	readCredentialDelivery,
@@ -42,6 +43,7 @@ export function ApplicationCredentialReceiver({
 	const [applicationId, setApplicationId] = useState("");
 	const [attemptId, setAttemptId] = useState("");
 	const [metadata, setMetadata] = useState<DeliveryMetadata>();
+	const [deliveryWindow, setDeliveryWindow] = useState<DeliveryWindow>();
 	const [busy, setBusy] = useState(false);
 	const [ready, setReady] = useState(false);
 	const [feedback, setFeedback] = useState<{
@@ -58,12 +60,22 @@ export function ApplicationCredentialReceiver({
 		(value) => OpaqueIdV1Schema.safeParse(value).success,
 	);
 	const key = JSON.stringify([path.applicationId, path.attemptId]);
+	function remainingTime(reference: DeliveryMetadata, window = deliveryWindow) {
+		if (!window) return 0;
+		const now = Date.now();
+		return Math.min(
+			deliveryDeadline(reference) - now,
+			window.localDeadline - now,
+			window.monotonicDeadline - performance.now(),
+		);
+	}
 	const canReceive =
 		metadata?.status === "delivery_pending" &&
 		metadata.phase === "pending" &&
 		metadata.fence === null &&
 		metadata.recipient.principalType === "user" &&
 		metadata.recipient.principalId === userId &&
+		remainingTime(metadata) > 0 &&
 		!attempted.current.has(key) &&
 		!busy;
 
@@ -96,6 +108,7 @@ export function ApplicationCredentialReceiver({
 		setBusy(false);
 		setReady(false);
 		setMetadata(undefined);
+		setDeliveryWindow(undefined);
 		setFeedback(undefined);
 	}, [selectedApplicationId, clearOperation]);
 
@@ -104,6 +117,7 @@ export function ApplicationCredentialReceiver({
 		setBusy(false);
 		setReady(false);
 		setMetadata(undefined);
+		setDeliveryWindow(undefined);
 		setFeedback(undefined);
 		setter(value);
 	}
@@ -129,10 +143,14 @@ export function ApplicationCredentialReceiver({
 		const operation = begin();
 		const signal = operation.controller.signal;
 		try {
-			const result = await readCredentialDelivery(path, signal);
+			const { metadata: result, window } = await readCredentialDelivery(
+				path,
+				signal,
+			);
 			if (signal.aborted) return;
 			setMetadata(result);
-			if (deliveryDeadline(result) <= Date.now()) end(expired, true);
+			setDeliveryWindow(window);
+			if (remainingTime(result, window) <= 0) end(expired, true);
 			else if (
 				result.recipient.principalType !== "user" ||
 				result.recipient.principalId !== userId
@@ -143,6 +161,7 @@ export function ApplicationCredentialReceiver({
 		} catch {
 			if (signal.aborted) return;
 			setMetadata(undefined);
+			setDeliveryWindow(undefined);
 			end(
 				"无法读取交付记录。请核对登录状态、应用 ID、交付记录 ID 和材料授权。",
 				true,
@@ -163,7 +182,7 @@ export function ApplicationCredentialReceiver({
 			});
 			return;
 		}
-		const remaining = deliveryDeadline(metadata) - Date.now();
+		const remaining = remainingTime(metadata);
 		if (remaining <= 0) {
 			attempted.current.add(key);
 			end(expired, true);
@@ -176,6 +195,10 @@ export function ApplicationCredentialReceiver({
 		try {
 			const result = await receiveCredentialDelivery(metadata, signal);
 			if (signal.aborted) return;
+			if (remainingTime(metadata) <= 0) {
+				end(expired, true);
+				return;
+			}
 			setMetadata(result.delivery);
 			if (result.kind === "metadata") {
 				end(`本次只返回元数据。${readOnly}`, true);
@@ -199,7 +222,8 @@ export function ApplicationCredentialReceiver({
 			busy
 		)
 			return;
-		if (deliveryDeadline(metadata) <= Date.now()) {
+		const hasTime = () => remainingTime(metadata) > 0;
+		if (!hasTime()) {
 			end(expired, true);
 			return;
 		}
@@ -211,8 +235,13 @@ export function ApplicationCredentialReceiver({
 		// Start the clipboard operation during the click. Supply its bytes only once the
 		// server has checked the current grant, confirmed the fence and returned accepted.
 		const blob = async () => {
-			const readback = await confirmCredentialDelivery(metadata, signal);
-			if (signal.aborted || !operation.material) throw new Error();
+			const readback = await confirmCredentialDelivery(
+				metadata,
+				signal,
+				hasTime,
+			);
+			if (signal.aborted || !hasTime() || !operation.material)
+				throw new Error();
 			setMetadata(readback);
 			const value = new Blob([operation.material], { type: "text/plain" });
 			operation.material = undefined;

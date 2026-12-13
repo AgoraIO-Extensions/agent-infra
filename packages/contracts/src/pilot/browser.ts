@@ -1818,6 +1818,29 @@ export const pilotBrowserHttpOpenApiPathsV2 = {
 			},
 		},
 	},
+	"/api/v2/applications/{applicationId}/credential-material-deliveries/lookup":
+		{
+			post: {
+				operationId: "lookupApplicationCredentialMaterialIntentV2",
+				description:
+					"Current browser session and Origin required. Look up an existing intent by original management actor, command and idempotency key. Returns metadata only and never creates an intent.",
+				security: personalCredentialSecurity,
+				requestParams: {
+					path: z.strictObject({ applicationId: pathId() }),
+					header: idempotencyHeader,
+				},
+				requestBody: requiredJsonRequestBody(
+					ApplicationCredentialMaterialIntentV1Schema,
+				),
+				responses: {
+					"200": jsonResponse(
+						"Original intent metadata",
+						ApplicationCredentialMaterialMetadataV1Schema,
+					),
+					...errorResponses,
+				},
+			},
+		},
 	"/api/v2/applications/{applicationId}/credential-material-deliveries/{attemptId}":
 		{
 			get: {

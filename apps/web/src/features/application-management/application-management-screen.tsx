@@ -36,6 +36,7 @@ import { RecoveryButton } from "../recovery-button.js";
 import {
 	type DeliveryIntent,
 	type DeliveryMetadata,
+	type DeliveryRegistration,
 	readCredentialDelivery,
 } from "./application-credential-delivery.js";
 import { ApplicationCredentialList } from "./application-credential-list.js";
@@ -56,11 +57,9 @@ type ApplicationManagementScreenProps = {
 	onOpenApplication?: (applicationId: string) => void;
 	onRegister?: (name: string) => Promise<ApplicationMetadataV1>;
 	onDisable?: (applicationId: string) => Promise<ApplicationMetadataV1>;
-	onIssueCredential?: (input: {
-		applicationId: string;
-		body: DeliveryIntent;
-		idempotencyKey: string;
-	}) => Promise<DeliveryMetadata>;
+	onIssueCredential?: (
+		input: DeliveryRegistration,
+	) => Promise<DeliveryMetadata>;
 	isRegistering?: boolean;
 	isDisabling?: boolean;
 	isIssuingCredential?: boolean;
@@ -362,7 +361,7 @@ function ApplicationDetails(props: ApplicationDetailsProps) {
 	const [operation, setOperation] = useState<"issue" | "rotate">("issue");
 	const [credentialResult, setCredentialResult] =
 		useState<DeliveryMetadata | null>(null);
-	const [prepareFailure, setPrepareFailure] = useState<string>();
+	const [prepareFailure, setPrepareFailure] = useState<DeliveryRegistration>();
 	const [statusRead, setStatusRead] = useState<"idle" | "busy" | "failed">(
 		"idle",
 	);
@@ -417,24 +416,29 @@ function ApplicationDetails(props: ApplicationDetailsProps) {
 			operation === "issue"
 				? { ...request, operation }
 				: { ...request, operation, credentialId: credentialId.trim() };
+		await registerIntent({
+			applicationId: application.applicationId,
+			body,
+			idempotencyKey: crypto.randomUUID(),
+		});
+	}
+
+	async function registerIntent(registration: DeliveryRegistration) {
+		if (pending.current || !props.onIssueCredential) return;
 		pending.current = true;
 		setSubmitting(true);
-		const idempotencyKey = crypto.randomUUID();
 		try {
-			const result = await props.onIssueCredential({
-				applicationId: application.applicationId,
-				body,
-				idempotencyKey,
-			});
+			const result = await props.onIssueCredential(registration);
 			if (
 				active.current &&
 				result.applicationId === application.applicationId
 			) {
 				focusResult.current = true;
 				setCredentialResult(result);
+				setPrepareFailure(undefined);
 			}
 		} catch {
-			if (active.current) setPrepareFailure(idempotencyKey);
+			if (active.current) setPrepareFailure(registration);
 		} finally {
 			pending.current = false;
 			if (active.current) {
@@ -480,7 +484,7 @@ function ApplicationDetails(props: ApplicationDetailsProps) {
 		statusRequest.current = controller;
 		setStatusRead("busy");
 		try {
-			const result = await readCredentialDelivery(
+			const { metadata: result } = await readCredentialDelivery(
 				credentialResult,
 				controller.signal,
 				credentialResult,
@@ -609,13 +613,25 @@ function ApplicationDetails(props: ApplicationDetailsProps) {
 			) : prepareFailure ? (
 				<Alert tone="warn" role="alert">
 					<AlertDescription>
-						无法核实登记结果。请保留请求 ID <code>{prepareFailure}</code>，
-						核对原交付记录及凭证列表后再创建新意图。
+						无法核实登记结果。请先核对原登记。请求 ID{" "}
+						<code>{prepareFailure.idempotencyKey}</code>。
 					</AlertDescription>
-					<AlertAction>
+					<AlertAction className="flex flex-wrap gap-2">
 						<Button
 							type="button"
 							variant="outline"
+							disabled={submitting}
+							focusableWhenDisabled={submitting}
+							onClick={() =>
+								void registerIntent({ ...prepareFailure, lookupOnly: true })
+							}
+						>
+							{submitting ? "正在核对原登记…" : "核对原登记"}
+						</Button>
+						<Button
+							type="button"
+							variant="outline"
+							disabled={submitting}
 							onClick={() => setPrepareFailure(undefined)}
 						>
 							开始新交付意图

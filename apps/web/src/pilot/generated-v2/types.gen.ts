@@ -7710,6 +7710,97 @@ export type PrepareApplicationCredentialMaterialV2Responses = {
 
 export type PrepareApplicationCredentialMaterialV2Response = PrepareApplicationCredentialMaterialV2Responses[keyof PrepareApplicationCredentialMaterialV2Responses];
 
+export type LookupApplicationCredentialMaterialIntentV2Data = {
+    body: {
+        expiresAt: string | null;
+        operation: 'issue';
+        recipient: {
+            principalId: string;
+            principalType: 'user' | 'application';
+        };
+        schemaVersion: 1;
+        scopes: Array<'agent:create' | 'agent:manage' | 'agent:use' | 'agent:read' | 'eval:data' | 'eval:run' | 'eval:score' | 'eval:review' | 'eval:analyze'>;
+    } | {
+        credentialId: string;
+        expiresAt: string | null;
+        operation: 'rotate';
+        recipient: {
+            principalId: string;
+            principalType: 'user' | 'application';
+        };
+        schemaVersion: 1;
+        scopes: Array<'agent:create' | 'agent:manage' | 'agent:use' | 'agent:read' | 'eval:data' | 'eval:run' | 'eval:score' | 'eval:review' | 'eval:analyze'>;
+    };
+    headers: {
+        'Idempotency-Key': string;
+    };
+    path: {
+        applicationId: string;
+    };
+    query?: never;
+    url: '/api/v2/applications/{applicationId}/credential-material-deliveries/lookup';
+};
+
+export type LookupApplicationCredentialMaterialIntentV2Errors = {
+    /**
+     * Invalid request
+     */
+    400: PilotProtocolErrorV1;
+    /**
+     * Authentication required
+     */
+    401: PilotProtocolErrorV1;
+    /**
+     * Request is not authorized
+     */
+    403: PilotProtocolErrorV1;
+    /**
+     * Resource is unavailable
+     */
+    404: PilotProtocolErrorV1;
+    /**
+     * Request conflicts with current state
+     */
+    409: PilotProtocolErrorV1;
+    /**
+     * Internal error
+     */
+    500: PilotInternalErrorV1;
+    /**
+     * Dependency is temporarily unavailable
+     */
+    503: PilotProtocolErrorV1;
+};
+
+export type LookupApplicationCredentialMaterialIntentV2Error = LookupApplicationCredentialMaterialIntentV2Errors[keyof LookupApplicationCredentialMaterialIntentV2Errors];
+
+export type LookupApplicationCredentialMaterialIntentV2Responses = {
+    /**
+     * Original intent metadata
+     */
+    200: {
+        applicationId: string;
+        attemptId: string;
+        createdAt: string;
+        credentialExpiresAt: string | null;
+        credentialId: string;
+        expiresAt: string;
+        fence: string | null;
+        grantRevision: string;
+        phase: 'pending' | 'claimed' | 'generated' | 'transmitted' | 'accepted';
+        recipient: {
+            principalId: string;
+            principalType: 'user' | 'application';
+        };
+        replayed: boolean;
+        schemaVersion: 1;
+        scopes: Array<'agent:create' | 'agent:manage' | 'agent:use' | 'agent:read' | 'eval:data' | 'eval:run' | 'eval:score' | 'eval:review' | 'eval:analyze'>;
+        status: 'delivery_pending' | 'delivery_in_flight' | 'accepted' | 'failed' | 'unknown';
+    };
+};
+
+export type LookupApplicationCredentialMaterialIntentV2Response = LookupApplicationCredentialMaterialIntentV2Responses[keyof LookupApplicationCredentialMaterialIntentV2Responses];
+
 export type ReadApplicationCredentialMaterialV2Data = {
     body?: never;
     path: {

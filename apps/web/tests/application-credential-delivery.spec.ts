@@ -10,6 +10,8 @@ type Fixture = {
 	receive?: "metadata" | "mismatch" | "disconnect" | "denied";
 	confirm?: "denied" | "disconnect";
 	created?: number;
+	serverTime?: number;
+	beforeReceiveResponse?: Promise<void>;
 };
 
 async function fixture(page: Page, options: Fixture = {}) {
@@ -40,6 +42,7 @@ async function fixture(page: Page, options: Fixture = {}) {
 	};
 	const accepted = { ...generated, phase: "accepted", status: "accepted" };
 	let confirmed = false;
+	let identity = options.user ?? recipient.principalId;
 	await page.route(/\/api\/v[12]\//, async (route) => {
 		const request = route.request();
 		const pathname = new URL(request.url()).pathname;
@@ -48,7 +51,7 @@ async function fixture(page: Page, options: Fixture = {}) {
 				json: {
 					schemaVersion: 1,
 					user: {
-						userId: options.user ?? recipient.principalId,
+						userId: identity,
 						displayName: "材料接收人",
 						roles: ["employee"],
 					},
@@ -62,10 +65,16 @@ async function fixture(page: Page, options: Fixture = {}) {
 			return route.fulfill({ json: { items: [], nextCursor: null } });
 		if (pathname === path) {
 			calls.push("read");
-			return route.fulfill({ json: confirmed ? accepted : pending });
+			return route.fulfill({
+				headers: {
+					Date: new Date(options.serverTime ?? Date.now()).toUTCString(),
+				},
+				json: confirmed ? accepted : pending,
+			});
 		}
 		if (pathname === `${path}/receive`) {
 			calls.push("receive");
+			await options.beforeReceiveResponse;
 			if (options.receive === "disconnect") return route.abort("failed");
 			if (options.receive === "denied") return route.fulfill({ status: 403 });
 			if (options.receive === "metadata")
@@ -102,7 +111,13 @@ async function fixture(page: Page, options: Fixture = {}) {
 		}
 		return route.fulfill({ status: 403 });
 	});
-	return { calls, secret };
+	return {
+		calls,
+		secret,
+		changeIdentity: (userId: string) => {
+			identity = userId;
+		},
+	};
 }
 
 async function openRecipient(page: Page) {
@@ -246,3 +261,74 @@ for (const change of [
 		await expect(copy).toBeDisabled();
 		expect(api.calls).toEqual(["read", "receive"]);
 	});
+
+test("a session switch clears material received by the original grantee in the same document", async ({
+	page,
+}) => {
+	const api = await fixture(page);
+	const region = await openRecipient(page);
+	await region.getByRole("button", { name: "接收一次" }).click();
+	const copy = region.getByRole("button", { name: "确认并复制材料" });
+	await expect(copy).toBeEnabled();
+	api.changeIdentity("browser-other");
+	await page.evaluate(() => {
+		let visibility = "hidden";
+		Object.defineProperty(document, "visibilityState", {
+			configurable: true,
+			get: () => visibility,
+		});
+		window.dispatchEvent(new Event("visibilitychange"));
+		visibility = "visible";
+		window.dispatchEvent(new Event("visibilitychange"));
+	});
+	await expect(region.getByLabel("交付记录 ID")).toHaveValue("");
+	await expect(copy).toBeDisabled();
+	await region.getByLabel("接收应用 ID").fill(applicationId);
+	await region.getByLabel("交付记录 ID").fill(attemptId);
+	await region.getByRole("button", { name: "读取交付记录" }).click();
+	await expect(region.getByRole("alert")).toContainText("指定的接收者");
+	await expect(region.getByRole("button", { name: "接收一次" })).toBeDisabled();
+	expect(api.calls).toEqual(["read", "receive", "read"]);
+});
+
+test("server time bounds retention for a browser clock that lags by five minutes", async ({
+	page,
+}) => {
+	const created = Math.floor(Date.now() / 1_000) * 1_000;
+	await page.clock.install({ time: created - 300_000 });
+	const api = await fixture(page, { created, serverTime: created + 25_000 });
+	const region = await openRecipient(page);
+	await region.getByRole("button", { name: "接收一次" }).click();
+	const copy = region.getByRole("button", { name: "确认并复制材料" });
+	await expect(copy).toBeEnabled();
+	await page.clock.fastForward(5_000);
+	await expect(region.getByRole("alert")).toContainText("交付期限已到");
+	await expect(copy).toBeDisabled();
+	expect(api.calls).toEqual(["read", "receive"]);
+});
+
+test("a receive response arriving after the original deadline never enables copy", async ({
+	page,
+}) => {
+	const created = Math.floor(Date.now() / 1_000) * 1_000;
+	await page.clock.install({ time: created - 300_000 });
+	let release = () => {};
+	const beforeReceiveResponse = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	const api = await fixture(page, {
+		created,
+		serverTime: created + 25_000,
+		beforeReceiveResponse,
+	});
+	const region = await openRecipient(page);
+	await region.getByRole("button", { name: "接收一次" }).click();
+	await expect.poll(() => api.calls).toEqual(["read", "receive"]);
+	await page.clock.fastForward(5_000);
+	release();
+	await expect(region.getByRole("alert")).toContainText("交付期限已到");
+	await expect(
+		region.getByRole("button", { name: "确认并复制材料" }),
+	).toBeDisabled();
+	expect(api.calls).toEqual(["read", "receive"]);
+});

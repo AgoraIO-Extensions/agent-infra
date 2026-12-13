@@ -5,6 +5,7 @@ import {
 import type { Client } from "../../pilot/generated-v2/client/index.js";
 import {
 	confirmApplicationCredentialMaterialV2,
+	lookupApplicationCredentialMaterialIntentV2,
 	prepareApplicationCredentialMaterialV2,
 	readApplicationCredentialMaterialV2,
 	receiveApplicationCredentialMaterialV2,
@@ -43,6 +44,18 @@ export const deliveryLabels: Record<DeliveryMetadata["status"], string> = {
 	unknown: "交付结果未知",
 };
 
+export type DeliveryWindow = {
+	monotonicDeadline: number;
+	localDeadline: number;
+};
+
+export type DeliveryRegistration = {
+	applicationId: string;
+	body: DeliveryIntent;
+	idempotencyKey: string;
+	lookupOnly?: boolean;
+};
+
 const requestOptions = {
 	cache: "no-store",
 	credentials: "same-origin",
@@ -62,11 +75,17 @@ function asMetadata(data: unknown) {
 	if (!parsed.success) return undefined;
 	const created = Date.parse(parsed.data.createdAt);
 	const deadline = deliveryDeadline(parsed.data);
-	const credentialExpiry = parsed.data.credentialExpiresAt;
+	const credentialExpiry =
+		parsed.data.credentialExpiresAt === null
+			? null
+			: Date.parse(parsed.data.credentialExpiresAt);
 	if (
+		!Number.isFinite(created) ||
+		!Number.isFinite(deadline) ||
 		deadline <= created ||
 		deadline > created + 30_000 ||
-		(credentialExpiry !== null && deadline > Date.parse(credentialExpiry))
+		(credentialExpiry !== null &&
+			(!Number.isFinite(credentialExpiry) || deadline > credentialExpiry))
 	)
 		return undefined;
 	return parsed.data;
@@ -123,12 +142,13 @@ function fail(status?: number): never {
 }
 
 export async function prepareCredentialDelivery(
-	applicationId: string,
-	body: DeliveryIntent,
-	idempotencyKey: string,
+	{ applicationId, body, idempotencyKey, lookupOnly }: DeliveryRegistration,
 	client?: Client,
 ) {
-	const result = await prepareApplicationCredentialMaterialV2({
+	const post = lookupOnly
+		? lookupApplicationCredentialMaterialIntentV2
+		: prepareApplicationCredentialMaterialV2;
+	const result = await post({
 		...requestOptions,
 		client,
 		path: { applicationId },
@@ -138,7 +158,8 @@ export async function prepareCredentialDelivery(
 	const status = result.response?.status;
 	const metadata = asMetadata(result.data);
 	if (
-		(status !== 200 && status !== 201) ||
+		(status !== 200 && (lookupOnly || status !== 201)) ||
+		(lookupOnly && !metadata?.replayed) ||
 		!metadata ||
 		metadata.applicationId !== applicationId ||
 		!matchesRecipient(metadata.recipient, body.recipient) ||
@@ -156,6 +177,8 @@ export async function readCredentialDelivery(
 	expected?: DeliveryMetadata,
 ) {
 	const path = { applicationId, attemptId };
+	const started = performance.now();
+	const localStarted = Date.now();
 	const result = await readApplicationCredentialMaterialV2({
 		...requestOptions,
 		path,
@@ -170,7 +193,20 @@ export async function readCredentialDelivery(
 		(expected && !matchesIntent(metadata, expected))
 	)
 		fail(status);
-	return metadata;
+	const serverDate = Date.parse(result.response?.headers.get("Date") ?? "");
+	// The HTTP date has second precision. Start the budget before the request so
+	// transport latency and the remaining fraction of that second cannot extend it.
+	const serverRemaining = deliveryDeadline(metadata) - serverDate - 999;
+	const budget = Number.isFinite(serverRemaining)
+		? Math.min(serverRemaining, 30_000)
+		: 0;
+	return {
+		metadata,
+		window: {
+			monotonicDeadline: started + budget,
+			localDeadline: localStarted + budget,
+		},
+	};
 }
 
 export async function receiveCredentialDelivery(
@@ -210,10 +246,10 @@ export async function receiveCredentialDelivery(
 export async function confirmCredentialDelivery(
 	delivery: DeliveryMetadata,
 	signal: AbortSignal,
+	hasTime: () => boolean,
 ) {
 	const { credentialId, fence } = delivery;
-	if (!fence || signal.aborted || deliveryDeadline(delivery) <= Date.now())
-		fail();
+	if (!fence || signal.aborted || !hasTime()) fail();
 	const result = await confirmApplicationCredentialMaterialV2({
 		...requestOptions,
 		signal,
@@ -225,15 +261,15 @@ export async function confirmCredentialDelivery(
 	});
 	const status = result.response?.status;
 	const confirmation = asMetadata(result.data);
-	if (status !== 200 || !confirmation || !isAccepted(confirmation))
-		fail(status);
-	const readback = await readCredentialDelivery(delivery, signal);
 	if (
-		!isAccepted(readback) ||
-		signal.aborted ||
-		deliveryDeadline(delivery) <= Date.now()
+		status !== 200 ||
+		!confirmation ||
+		!isAccepted(confirmation) ||
+		!hasTime()
 	)
-		fail();
+		fail(status);
+	const { metadata: readback } = await readCredentialDelivery(delivery, signal);
+	if (!isAccepted(readback) || signal.aborted || !hasTime()) fail();
 	return readback;
 
 	function isAccepted(metadata: DeliveryMetadata) {

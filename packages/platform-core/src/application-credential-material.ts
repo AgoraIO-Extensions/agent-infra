@@ -638,6 +638,7 @@ export function createApplicationCredentialMaterialDeliveryV1(input: {
 		async prepare(
 			request: ApplicationApiCredentialRequestV1,
 			commandInput: unknown,
+			lookupOnly = false,
 		): Promise<ApplicationCredentialMaterialMetadataV1> {
 			const command = parseApplicationApiCredentialCommandV1(commandInput);
 			if (!policy) fail("unavailable");
@@ -659,6 +660,7 @@ export function createApplicationCredentialMaterialDeliveryV1(input: {
 						throw new ApplicationApiCredentialErrorV1("idempotency_conflict");
 					return applicationCredentialMaterialMetadataV1(previous, true);
 				}
+				if (lookupOnly) fail("not_found");
 				const now = await tx.databaseTime();
 				requirePersonalApiCredentialFutureExpiryV1(command, now);
 				const record: ApplicationCredentialMaterialRecordV1 = {

@@ -45,11 +45,12 @@ const credential = ApplicationCredentialMaterialMetadataV1Schema.parse({
 	replayed: false,
 });
 
-async function fixture(page: Page) {
+async function fixture(page: Page, loseRegistration = false) {
 	const commands: {
 		applicationId: string;
 		body: unknown;
 		key: string | undefined;
+		lookup?: boolean;
 	}[] = [];
 	let nextGate: Promise<void> | undefined;
 	let release: (() => void) | undefined;
@@ -102,6 +103,15 @@ async function fixture(page: Page) {
 			return route.fulfill({
 				json: { ...credential, status: "accepted", phase: "accepted" },
 			});
+		if (path.endsWith("/credential-material-deliveries/lookup")) {
+			commands.push({
+				applicationId: application.applicationId,
+				body: request.postDataJSON(),
+				key: request.headers()["idempotency-key"],
+				lookup: true,
+			});
+			return route.fulfill({ json: { ...credential, replayed: true } });
+		}
 		const match =
 			/^\/api\/v2\/applications\/([^/]+)(\/credentials|\/credential-material-deliveries)?$/.exec(
 				path,
@@ -122,6 +132,7 @@ async function fixture(page: Page) {
 				});
 				await nextGate;
 				nextGate = undefined;
+				if (loseRegistration) return route.abort("failed");
 				return route.fulfill({
 					status: 201,
 					json: {
@@ -279,6 +290,25 @@ test("retains unknown delivery metadata, prepares rotation and wraps 390px resul
 		recipient: credential.recipient,
 	});
 	expect(api.commands[1]?.key).not.toBe(api.commands[0]?.key);
+});
+
+test("a lost registration reply is recovered by lookup with the original key and parameters", async ({
+	page,
+}) => {
+	const api = await fixture(page, true);
+	await page.goto(
+		`/my-settings/api-credentials?applicationId=${application.applicationId}`,
+	);
+	await submitCredential(page);
+	await page.getByRole("button", { name: "核对原登记" }).click();
+	const result = page.getByRole("region", { name: "应用凭证结果" });
+	await expect(result.getByText(credential.attemptId)).toBeVisible();
+	await expect(
+		result.locator(`time[datetime="${credential.expiresAt}"]`),
+	).toBeVisible();
+	expect(api.commands).toHaveLength(2);
+	expect(api.commands[1]).toEqual({ ...api.commands[0], lookup: true });
+	expect(api.commands[0]?.key).toBeTruthy();
 });
 
 test("navigation rejects late credential success and removes another application's metadata", async ({

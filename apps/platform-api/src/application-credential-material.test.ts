@@ -193,6 +193,33 @@ it("registers a grant-bound intent through the default assembly without creating
 	).toBe(409);
 });
 
+it("recovers only a saved intent after the registration reply is lost", async () => {
+	const lookup = `${path}/lookup`;
+	expect((await post(lookup, command)).status).toBe(404);
+	expect((await post(path, command)).status).toBe(201);
+	const saved = ApplicationCredentialMaterialMetadataV1Schema.parse(
+		await (await post(lookup, command)).json(),
+	);
+	expect(saved).toMatchObject({ replayed: true, status: "delivery_pending" });
+	const read = await fetch(`${origin}${path}/${saved.attemptId}`, {
+		headers: { Cookie: "fixture=manager" },
+	});
+	expect(await read.json()).toMatchObject({
+		attemptId: saved.attemptId,
+		expiresAt: saved.expiresAt,
+	});
+	expect(
+		(await post(lookup, { ...command, scopes: ["agent:use"] })).status,
+	).toBe(409);
+	expect((await post(lookup, command, "other")).ok).toBe(false);
+	expect((await post(lookup, command, "manager", "different-key")).status).toBe(
+		404,
+	);
+	expect(
+		await sql`select id from platform.platform_api_credentials`,
+	).toHaveLength(0);
+});
+
 it("carries the authorized material response through the production Node listener", async () => {
 	const intent = ApplicationCredentialMaterialMetadataV1Schema.parse(
 		await (await post(path, command)).json(),

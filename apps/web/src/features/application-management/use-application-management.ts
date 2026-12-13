@@ -7,7 +7,7 @@ import {
 	retainedContentAt,
 } from "../background-read.js";
 import {
-	type DeliveryIntent,
+	type DeliveryRegistration,
 	prepareCredentialDelivery,
 } from "./application-credential-delivery.js";
 import type { ApplicationManagementState } from "./application-management.js";
@@ -137,16 +137,7 @@ export function usePrepareCredentialDelivery(client?: Client) {
 		mutationKey: ["application-management", "prepare-credential-delivery"],
 		retry: false,
 		networkMode: "always",
-		mutationFn: (input: {
-			applicationId: string;
-			body: DeliveryIntent;
-			idempotencyKey: string;
-		}) =>
-			prepareCredentialDelivery(
-				input.applicationId,
-				input.body,
-				input.idempotencyKey,
-				client,
-			),
+		mutationFn: (input: DeliveryRegistration) =>
+			prepareCredentialDelivery(input, client),
 	});
 }
