@@ -1853,6 +1853,46 @@ Registry 准入，并通过既有发布服务身份签署本次就绪回执。AP
 发布资格的具名操作者决定是否按当前配置修订发起定向回滚。后续正式目录发布按 Agent
 当前镜像选择升级目标，已达目标摘要的 Agent 保留其修订。
 
+#### 具名 Claude Paseo 浏览器隔离候选
+
+获准的隔离预览槽位可为一个具名标准 Claude Agent 装配 `paseo-sdk-pod`，用于浏览器首次验收或复验。
+授权来自同槽受保护部署输入中的有限期候选 Scope，由现有部署 writer 核对并投影到实际安装的
+API 与 Worker 只读配置。该次选择同时绑定槽位、集群与安装 ID、namespace 及其 UID、具名
+Agent、标准 Claude 模板、预期 Agent 配置修订、实际传输、不可变镜像与 Browser declaration，
+以及已准入的公开 App 仓库与源码提交、镜像发布 run/attempt 和 Scope 的获准用户与截止时间。
+采用事实沿原部署记录保存。Platform DB 继续保存 Agent 配置与业务状态。
+
+部署在首次集群写入前核对输入的范围、来源和目标安装。在测量、采用及最终写入前按原围栏
+重新核对仍有效的输入。候选须复用现有普通预览的唯一 writer、App 与执行器模块来源资格、
+材料与 UID 围栏，以及标准模板模型、Registry、容量和网络门禁。测量 Job 须使用将装配的
+Paseo 镜像、模型配置及 Session 布局。正式单 Agent 模型证据须核对实际传输、真实终态与
+原有效期和尝试上限，并与容量、网络核验及不可变镜像的 Browser declaration 绑定到同一候选。
+安装完成须由原 Helm 发布记录与装配回读证明，核对采用记录及实际 API、Worker 配置。
+Native 或其它传输的记录、单项校验、静态声明或测试数据均不能代替该证明。浏览器现场结果
+另按 [§11.5](#115-browser-capability-边界) 取得。
+
+正式目录对同一模板和镜像仍只提供一个绑定。四模板默认发布继续采用 Claude Native，保留
+四模板验证对 Claude Paseo 的拒绝。候选仅在上述全部事实精确匹配且仍有效时，为具名
+Agent 选用该镜像的 Paseo 绑定。其余 Agent 依据正式目录解析。配置声明了候选却缺少授权或
+正式采用、声明重复或歧义、跨槽或跨主体、配置修订变化、来源或证据不符时，拒绝新候选准入。
+具名目标的候选核验失败不能触发 Native 降级。
+Owner、消息、模型、环境变量或浏览器请求无权选择传输。采用候选走原 Helm 部署，沿用原
+Agent 配置、目录与安装数据库的权威边界，禁止经旧单 Agent 镜像更新 SQL 或另设发布服务
+改变绑定。
+
+API 使用当前可信身份和权威 Agent 配置校验新候选请求的资格与配置修订。Worker 独立核对
+同一已采用绑定，通过原 Runtime/Workload 修订和 fence 验证后，把实际传输及镜像冻结在现有
+V4 模型投影及 Session 绑定。Host 核对 Worker 签发的作用域、原 Session/generation、
+Execution Grant 和 fence，按冻结的传输运行。绑定变化须按 [§10.2](#102-期望状态)
+和原 Workload 调谐核验有效 Runtime 输入，采用前一修订的就绪结论不能准入新绑定。
+已分配的 Session 和已受理的 Execution 继续按其原冻结投影识别。
+
+候选撤销、到期、采用失败或回滚后，拒绝新的候选 Session、Execution 与浏览器业务操作。
+经原流程验证的正式绑定仍可服务符合其准入条件的新会话。已有会话沿原传输、资源、身份与
+fence 读取结果、撤销或收口原操作。原绑定缺失或已不可恢复时，报告不可用并保留会话、
+持久记录、已知终态、`unknown` 与 fence。禁止把既有会话切到 Native、重放结果不明的操作，
+或把未能回读解释为失败、成功或未提交。恢复仍须满足原授权与受支持运行方式。
+
 #### 10.4.1 标准模板验证生命周期
 
 标准模板验证区分短期候选回执与当前登记的已采用验证结论。候选回执包含真实运行、模型
@@ -3066,6 +3106,7 @@ Browser Capability 复用 Platform Conversation Contract、Session-owned Sandbox
 - 生产接收路径复用 signed readiness binding：Worker 只从已准入 Runtime Manifest 注入可选 Browser declaration；RuntimeHost readiness 返回当前 Sandbox probe 的 provenance/receipt，并以同一 Agent、workload revision、fence 和 immutable image digest 交给 Host assembly。嵌套 declaration/evidence 必须按结构比较回读，不能按对象引用或调用方字段判断一致；任一 binding、声明、probe、receipt 或镜像不一致都 fail closed。
 - 具体 Agent 的 Browser projection 由 Worker 持久化在 verified Workload reconciliation state。API 通过既有 presentation snapshot 核对 Agent、Runtime、Workload 修订和 fence，过期或缺失时返回明确不可用状态。API 不直连 RuntimeHost，也不把客户端、Owner、env 或 prompt 字段作为能力来源。
 - 标准模板的首次验收及回执过期后的复验，在部署负责人控制的隔离候选安装中进行。该安装只向获授权的测试用户开放。用户在同一候选发布上从普通 Web 创建会话，按实际 Manifest、当前 Sandbox 探测与原会话授权完成各项操作并生成回执。验收范围由部署侧绑定到候选安装及发布，常规客户端无权选择或扩大该范围。正式安装取得有效回执后方可开放对应模板的浏览器。
+- 具名 Claude Paseo 候选沿原会话授权与签名探测接入浏览器。Worker 在授予候选会话的浏览器能力前，核对真实测试用户、原会话和实际装配与候选发布一致。候选现场回执须记录 Claude Query 经 Paseo MCP 到本 Session browser 的路径及相应的签名探测。候选范围只用于现场取证，正式目录仍须按下述发布采纳门禁判定浏览器状态。绑定选择、有效期和会话收口见 [§10.4](#具名-claude-paseo-浏览器隔离候选)。
 - 标准模板的浏览器验收由现有部署流程采纳，通过既有只读角色配置提供。部署从独立发布清单 `deploymentRelease` 读取源码提交、工作流运行 ID、尝试号、目标平台及各模板镜像摘要。逐模板校验原始回执中的发布与镜像、Chromium 和 Playwright 版本、能力修订、原 Agent、会话、执行和各项检查的证据摘要。采纳记录将原回执摘要与同次现场核实的 Runtime 路径和 Browser declaration 摘要关联。摘要覆盖实际操作集及完整策略，包括域、资源限制、接管和副作用确认规则。验证时间与有效期取自该次验收。
 - 目录按当前发布和已准入安装配置核对上述证据。只有该模板的全部检查通过、各项绑定一致且证据有效时才显示浏览器可用。四模板整体通过需要同一发布的四份完整回执。检查失败、受阻或待核实时保留该项状态和脱敏原因。其他模板须凭各自的完整回执判定通过。共同发布清单无法核实时，整批均不可用。
 - 普通 Web 读取版本化部署配置 API，在同一模板目录分别展示 Agent 创建资格和浏览器状态。新版本逐模板返回可用操作或脱敏原因，覆盖模板未登记、缺少回执、读取失败、绑定不符、过期和检查未通过。V2 客户端继续读取原响应格式。正式安装的服务端对新发起的每类操作检查该模板的当前采纳结果，包括文件、接管以及经用户确认的外部副作用。具体 Agent 还须满足当前 Sandbox 的签名探测、Manifest 和原会话操作授权。已发起操作的撤销、交回和只读核对沿用原契约。

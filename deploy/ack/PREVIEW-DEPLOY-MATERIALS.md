@@ -78,6 +78,10 @@ Operations 资源，并核对 Worker 实际挂载的配置来自所选槽位。�
 在归档时与所选 namespace、请求 source SHA 和有效期核对。部署 release 文件由 Chart 派生，
 Worker 根据实际 Prepare run/attempt、当前用户和模板 digest 复核。该候选 Scope 只投影给 Worker。
 
+具名 Claude Paseo 浏览器候选的部署装配、正式采用与回滚要求见
+[工程 Spec §10.4](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#具名-claude-paseo-浏览器隔离候选)。
+实际支持入口由 [#5559](https://github.com/AgoraIO-Extensions/agent-infra/issues/5559) 交付。
+
 File Exchange 根据已投影的 `storage.credentialsFile` 读取对应文件，省略时由预览的 API 进程
 通过同一 S3 SDK client 解析部署身份的凭据链。缺少凭据的 API 在进入 Ready 前拒绝启动。需要 SDK 凭据链的预览探针从当前 API 的健康响应读取固定确认状态；
 缺少确认的旧镜像无法通过该探针。固定文件分支仍沿用正常健康响应。
