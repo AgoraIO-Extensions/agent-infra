@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, lstatSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, lstatSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { isDeepStrictEqual } from "node:util";
@@ -1906,18 +1906,30 @@ function preparation(context: Context) {
 				capture(context, "pnpm", ["install", "--frozen-lockfile", "--ignore-scripts", "--filter", "agent-infra",
 					"--filter", "@agent-infra/platform-worker...", "--filter", "@agent-infra/model-catalog..."], { env, cwd });
 				capture(context, "pnpm", ["--filter", "@agent-infra/agent-runtime...", "--filter", "@agent-infra/model-catalog...", "run", "build"], { env, cwd });
+				// A real-model measurement fails on relay or turn-time noise; retry the step in this Apply, each round a new
+				// registered attempt (cap per tuple), measuring only what is still missing.
+				const transient = (codes: string[]) => !codes.includes("PREFLIGHT_ATTEMPT_LIMIT_REACHED") &&
+					codes.some(code => /^TEMPLATE_REAL_MODEL_[A-Z_]+$|^ACK_TEMPLATE_PREFLIGHT_[A-Z_]+_(RENEWAL_TIMEOUT|ABORTED)$/u.test(code));
 				const measure = (name: string, command: string) => {
-					admitMeasurement();
-					// Current preflight also uses this flag when replacing same-key capacity evidence.
-					const env = { ...context.env, AGENT_INFRA_PREFLIGHT_FORCE_RETAINED: remeasureRetained ? "1" : "0" };
-					const { exitCode, output } = step({ ...context, env }, name, [command]);
-					if (exitCode === 0) return;
-					// The registration CAS can reach the cap after the read before measuring (engineering Spec item 2).
-					// Search every code, since the step receipt keeps only the first three.
-					if (stepErrorCodes(output, Infinity).includes("PREFLIGHT_ATTEMPT_LIMIT_REACHED"))
-						throw new DeployError("DEPLOY_PREFLIGHT_ATTEMPT_LIMIT",
-							`a planned measurement reached ${measurementAttemptLimit} attempts in 24 hours when it was registered`);
-					throw new DeployError("DEPLOY_STEP_FAILED", `${name} failed; see the command output Secret`);
+					for (let round = 1; ; round++) {
+						admitMeasurement();
+						// Current preflight also uses this flag when replacing same-key capacity evidence.
+						const env = { ...context.env, AGENT_INFRA_PREFLIGHT_FORCE_RETAINED: remeasureRetained && round === 1 ? "1" : "0" };
+						const { exitCode, output } = step({ ...context, env }, name, [command]);
+						if (exitCode === 0) return;
+						appendMeasurementLogs(context, output);
+						// The registration CAS can reach the cap after the read before measuring (engineering Spec item 2).
+						// Search every code, since the step receipt keeps only the first three.
+						const codes = stepErrorCodes(output, Infinity);
+						if (codes.includes("PREFLIGHT_ATTEMPT_LIMIT_REACHED"))
+							throw new DeployError("DEPLOY_PREFLIGHT_ATTEMPT_LIMIT",
+								`a planned measurement reached ${measurementAttemptLimit} attempts in 24 hours when it was registered`);
+						if (round < measurementRounds && transient(codes)) {
+							console.log(`${name}: transient model failure, round ${round + 1} of ${measurementRounds}`);
+							continue;
+						}
+						throw new DeployError("DEPLOY_STEP_FAILED", `${name} failed; see the command output Secret`);
+					}
 				};
 				if (!current) measure("template preflight", "preflight");
 				if (remeasureRetained || !status().retained) measure("retained capacity preflight", "preflight-retained");
@@ -1965,6 +1977,34 @@ function preparation(context: Context) {
 			return context.receipt.preflight === "measured";
 		},
 	};
+}
+
+/** Rounds of one measurement step in an Apply; each round registers new attempts under the per-tuple cap. */
+const measurementRounds = 3;
+
+/** Copies the tail of each failed measurement's runner logs into the protected command output (it stays in the cluster). */
+function appendMeasurementLogs(context: Context, output: string): void {
+	const work = realpathSync(context.work);
+	const files = new Set<string>();
+	for (const [, file] of output.matchAll(/see (\/[^\s;]+\.log)\b/gu)) files.add(file!);
+	for (const [, directory] of output.matchAll(/^run directory: (\/\S+)$/gmu)) {
+		try {
+			for (const entry of readdirSync(directory!, { recursive: true, encoding: "utf8" }))
+				if (entry.endsWith(".log")) files.add(join(directory!, entry));
+		} catch {
+			appendFileSync(context.log, `\nmeasurement run directory ${directory} unreadable\n`);
+		}
+	}
+	for (const file of [...files].slice(0, 16)) {
+		try {
+			const path = realpathSync(file);
+			if (!path.startsWith(work + "/")) continue;
+			const text = readFileSync(path, "utf8");
+			appendFileSync(context.log, `\n--- measurement log ${path} (last 64 KiB) ---\n${redactEvaluationOutput(context, text.slice(-64 * 1024))}\n--- end ---\n`);
+		} catch {
+			appendFileSync(context.log, `\nmeasurement log ${file} unreadable\n`);
+		}
+	}
 }
 
 function requireOrdinaryReadback(context: Context, available: boolean): void {
