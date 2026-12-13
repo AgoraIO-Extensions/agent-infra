@@ -336,6 +336,8 @@ export async function createProductionWorkloadWorkerOptionsV1(
 			readStandardBrowserRelease: createStandardBrowserReleaseAdmission(
 				"file:///var/run/agent-infra/deployment/",
 				input.policy.namespace,
+				Date.now,
+				claudePaseoCandidate,
 			),
 			admissionPolicyRef: input.admissionPolicyRef,
 			registrySubjectRef: input.registrySubjectRef,

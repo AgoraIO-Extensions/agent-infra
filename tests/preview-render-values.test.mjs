@@ -28,7 +28,11 @@ import {
 } from "../deploy/ack/preflight-results.ts";
 import { renderPreviewChart } from "../deploy/ack/preview-chart.ts";
 import { renderPreviewValues } from "../deploy/ack/preview-render-values.ts";
-import { verifyPreviewWorkers } from "../deploy/ack/preview-verify.ts";
+import {
+	verifyLivePreviewClaudePaseo,
+	verifyPreviewClaudePaseoTarget,
+	verifyPreviewWorkers,
+} from "../deploy/ack/preview-verify.ts";
 import {
 	readSingleAgentTemplateValidationInput,
 	templatePreflightValidationReceipt,
@@ -1371,4 +1375,132 @@ test("the rendered preview probe rejects an old SDK image and still accepts an o
 		);
 	}
 	assert.deepEqual(requests, Array(5).fill("/healthz"));
+});
+
+test("Claude Paseo target admission requires the installed release and current Agent before any write", (t) => {
+	const f = fixture(t, "p2");
+	const target = {
+		agentId: "named-claude",
+		configurationRevision: 4,
+		imageDigest: digest,
+		templateId: "claude",
+		namespaceUid: uid,
+	};
+	const scope = {
+		namespace: f.namespace,
+		userIds: ["owner"],
+		claudePaseo: target,
+	};
+	const release = "agent-infra";
+	let installed = [
+		{ name: release, namespace: f.namespace, status: "deployed" },
+	];
+	let values = {};
+	const authoritative = {
+		kind: "standard",
+		templateId: "claude",
+		imageDigest: digest,
+		revision: 4,
+	};
+	let actual = authoritative;
+	let reads = 0;
+	const helm = ([verb]) => {
+		assert.ok(["list", "get"].includes(verb));
+		return JSON.stringify(verb === "list" ? installed : values);
+	};
+	const kube = ([verb, kind, ...args]) => {
+		if (verb === "get" && kind === "namespace") return uid;
+		if (verb === "get" && kind === "pods")
+			return JSON.stringify({
+				items: [
+					{
+						metadata: { namespace: f.namespace, name: "api-a" },
+						status: { conditions: [{ type: "Ready", status: "True" }] },
+					},
+				],
+			});
+		assert.equal(verb, "exec");
+		assert.equal(args.at(-2), target.agentId);
+		assert.deepEqual(JSON.parse(args.at(-1)), scope.userIds);
+		reads++;
+		return JSON.stringify(actual);
+	};
+	const verify = () =>
+		verifyPreviewClaudePaseoTarget(scope, release, kube, helm);
+	installed = [];
+	assert.throws(verify, /PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID/);
+	assert.equal(reads, 0);
+	installed = [{ name: release, namespace: f.namespace, status: "deployed" }];
+	values = {
+		configuration: {
+			api: { "standard-template-target.json": "legacy-release" },
+		},
+	};
+	assert.throws(verify, /PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID/);
+	assert.equal(reads, 0);
+	values = {};
+	for (const stale of [
+		null,
+		{ ...authoritative, revision: 3 },
+		{ ...authoritative, imageDigest: "sha256:" + "f".repeat(64) },
+	]) {
+		actual = stale;
+		assert.throws(verify, /PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID/);
+	}
+	actual = authoritative;
+	assert.doesNotThrow(verify);
+});
+
+test("verified Claude Paseo release requires the adopted projection in every ready API and Worker Pod", async (t) => {
+	const f = fixture(t, "p2");
+	const binding = Buffer.from("exact adopted candidate");
+	const sha256 = createHash("sha256").update(binding).digest("hex");
+	const reports = new Map([
+		["platform-api", sha256],
+		["platform-worker", sha256],
+	]);
+	const pods = new Set(reports.keys());
+	const kube = ([verb, kind, ...args]) => {
+		if (verb === "get" && kind === "namespace") return uid;
+		if (verb === "get" && kind === "pods") {
+			const role = args[args.indexOf("-l") + 1].split("component=")[1];
+			return JSON.stringify({
+				items: pods.has(role)
+					? [
+							{
+								metadata: { namespace: f.namespace, name: role + "-fixture" },
+								spec: {
+									containers: [
+										{ name: role, image: f.target + "/" + role + "@" + digest },
+									],
+								},
+								status: { conditions: [{ type: "Ready", status: "True" }] },
+							},
+						]
+					: [],
+			});
+		}
+		assert.equal(verb, "exec");
+		return JSON.stringify(reports.get(args.at(-1)) ?? null);
+	};
+	const verify = () =>
+		verifyLivePreviewClaudePaseo(
+			f.slot,
+			f.release,
+			uid,
+			binding.toString("base64"),
+			kube,
+		);
+	await verify();
+	for (const role of reports.keys()) {
+		pods.delete(role);
+		await assert.rejects(verify, /PREVIEW_LIVE_CLAUDE_PASEO_MISMATCH/);
+		pods.add(role);
+		reports.set(role, null);
+		await assert.rejects(verify, /PREVIEW_LIVE_CLAUDE_PASEO_MISMATCH/);
+		reports.set(role, "e".repeat(64));
+		await assert.rejects(verify, /PREVIEW_LIVE_CLAUDE_PASEO_MISMATCH/);
+		reports.set(role, sha256);
+	}
+	await verify();
 });

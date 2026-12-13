@@ -327,6 +327,8 @@ export interface SessionSandboxRuntimeStateV1 {
 	readonly executorInstance?: ExecutorInstanceStateV2;
 	/** Source facts only; require original control-purpose authority and live resource verification. */
 	readonly controlSource?: SessionSandboxSourceV1;
+	/** Original verified preparation for an already registered Claude Paseo operation. */
+	readonly retainedPaseoSource?: SessionSandboxSourceV1;
 	readonly sandbox: SessionSandboxBindingV1;
 	readonly resourceFence: number;
 	readonly desiredState: "running" | "stopped";

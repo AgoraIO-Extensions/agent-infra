@@ -20,7 +20,7 @@ import { previewSlot } from "./preview-slot.ts";
 import { previewClaudePaseoBindingFromArchive } from "./preflight-results.ts";
 import { updateSlot } from "./preview-slot-writer.ts";
 import { measurePreviewTemplatePreflight } from "./preview-template-preflight.ts";
-import { verifyPreviewWorkers } from "./preview-verify.ts";
+import { verifyLivePreviewClaudePaseo, verifyPreviewClaudePaseoTarget, verifyPreviewWorkers } from "./preview-verify.ts";
 import { publicationPlan, publicationPlanForRender, type HelmValues } from "./template-publication-deploy.ts";
 
 type Client = (args: string[], input?: string) => string;
@@ -106,13 +106,8 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 		if (staged.values.claudePaseoCandidate)
 			assert(Date.now() < staged.values.claudePaseoCandidate.validUntil, candidateError);
 	};
-	if (staged.values.claudePaseoCandidate) {
-		const installed = helm(["list", "--all", ...namespaceArgs, "--filter", "^" + release + "$", "--short"]).trim();
-		assert(installed === release, candidateError);
-		const current = JSON.parse(helm(["get", "values", release, ...namespaceArgs, "-o", "json"]));
-		const api = current?.configuration?.api ?? {};
-		assert(!Object.hasOwn(api, "standard-template-target.json") && !Object.hasOwn(api, "standard-template-release.json"), candidateError);
-	}
+	if (staged.values.claudePaseoCandidate)
+		verifyPreviewClaudePaseoTarget(staged.values.claudePaseoCandidate, release, kube, helm);
 	await gate(staged);
 	const pullSecret = { namespace, release, name: lane.images.pullSecret };
 	assertMaterialsCurrent?.();
@@ -201,9 +196,11 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 		single?.publish();
 		const revision = deployedPreviewRevision(slot);
 		const manifest = helm(["get", "manifest", release, ...namespaceArgs, "--revision", String(revision)]);
-		if (candidateBinding)
+		if (candidateBinding) {
 			verifyClaudePaseoRoleProjection(previewChartDocuments(manifest, namespace), candidateBinding,
 				final.values.values.configuration.worker?.["browser-conformance-candidate.json"]);
+			await verifyLivePreviewClaudePaseo(slot, target, namespaceUid, candidateBinding, kube);
+		}
 		report("verify workers");
 		await verifyPreviewWorkers(slot, target, namespaceUid, manifest, approved.ingressClassName, kube);
 		verifyPreviewPreflight(slot, revision, archive);

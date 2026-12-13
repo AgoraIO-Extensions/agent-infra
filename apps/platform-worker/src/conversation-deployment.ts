@@ -732,6 +732,98 @@ export function createProductionConversationRuntimeResolverV2(options: {
 					connectionConsumer,
 				};
 			}
+			const sandboxResourceForDrain = input.sandboxResource;
+			const frozen = sandboxResourceForDrain?.retainedPaseoSource;
+			if (
+				frozen &&
+				!input.archiveRecovery &&
+				input.registeredRuntime &&
+				((drainCacheableCommands as ReadonlySet<string>).has(input.command) ||
+					input.command === "session.status")
+			) {
+				const deployment = validateAgentWorkloadDesiredV1(frozen.deployment);
+				const browser = sdkBrowserTemplate(deployment, frozen.modelProjection);
+				const { sandbox, policy, observation, resourceFence } = frozen;
+				if (
+					!policy ||
+					!observation ||
+					browser?.modelBinding.driver !== "claude" ||
+					browser.modelBinding.transport !== "paseo-sdk-pod" ||
+					sandbox.agentId !== input.agentId ||
+					sandbox.sessionId !== input.conversationId ||
+					sandbox.generation !== input.sessionGeneration ||
+					sandbox.workspaceScope !== sandbox.sandboxId ||
+					!isDeepStrictEqual(input.principal, sandbox.principal) ||
+					!isDeepStrictEqual(sandbox, sandboxResourceForDrain.sandbox) ||
+					!isDeepStrictEqual(policy, sandboxResourceForDrain.policy) ||
+					!isDeepStrictEqual(
+						observation,
+						sandboxResourceForDrain.observation,
+					) ||
+					resourceFence !== sandboxResourceForDrain.resourceFence ||
+					policy.namespace !== workload.policy.namespace ||
+					policy.imageDigest !== deployment.imageDigest ||
+					policy.configurationRevision !== deployment.configRevision ||
+					policy.workloadRevision !== deployment.workloadRevision ||
+					observation.status !== "ready"
+				)
+					throw new Error("Original Claude Paseo Session is unavailable");
+				const pod = observation.resources.find(
+					(resource) => resource.kind === "Pod",
+				);
+				const service = observation.resources.find(
+					(resource) => resource.kind === "Service",
+				);
+				if (
+					pod?.uid !== input.registeredRuntime.sessionPodUid ||
+					pod.namespace !== policy.namespace ||
+					pod.name !== sandbox.resourceName ||
+					!service?.uid ||
+					service.name !== sandbox.resourceName ||
+					service.namespace !== policy.namespace
+				)
+					throw new Error("Original Claude Paseo resources changed");
+				const allocation = await allocationFor(
+					sandbox,
+					policy,
+					deployment,
+					frozen.modelProjection,
+					"running",
+					sandbox.generation,
+					resourceFence,
+					false,
+					observation.resources.find((resource) => resource.kind === "Secret"),
+					{
+						maintenanceBinding:
+							(await workload.readMaintenanceBinding?.(sandbox)) ?? null,
+					},
+					observation.resources.find((resource) => resource.kind === "Sandbox"),
+				);
+				const observed = await sandboxAdapter.observe(
+					allocation,
+					observation.resources,
+					"business",
+					async (proof) =>
+						isDeepStrictEqual(proof, observation.workspaceCheckpointRestore),
+				);
+				input.signal.throwIfAborted();
+				if (observed.status !== "ready")
+					throw new Error("Original Claude Paseo Session is unavailable");
+				return {
+					...sessionTransport(
+						service.name,
+						service.namespace,
+						deployment.service.port,
+						sandbox.sandboxId,
+						false,
+						pod.uid,
+						input.registeredRuntime.sessionPodUid,
+					),
+					workerId: signing.workerId,
+					sessionBrowserFacts: true,
+					connectionConsumer,
+				};
+			}
 			if (
 				!state ||
 				state.agentId !== input.agentId ||
@@ -1112,6 +1204,10 @@ export function createProductionConversationRuntimeResolverV2(options: {
 							? await workload.readStandardBrowserRelease(
 									sessionBrowser,
 									sessionUserId,
+									{
+										...binding,
+										configurationRevision: deployment.configRevision,
+									},
 								)
 							: deniedStandardBrowserRelease;
 					const probe = await workload.probeRuntime({

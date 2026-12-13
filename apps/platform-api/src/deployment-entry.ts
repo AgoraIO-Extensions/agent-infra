@@ -136,6 +136,10 @@ const apiInput = {
 	),
 };
 
+export function readPlatformClaudePaseoCandidateV1() {
+	return apiInput.claudePaseoCandidate;
+}
+
 const registrationInput = apiInput.connectionConsumerRegistration;
 const registrationMode =
 	registrationInput && !types.isProxy(registrationInput)

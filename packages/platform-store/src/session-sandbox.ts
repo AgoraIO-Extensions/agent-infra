@@ -252,10 +252,53 @@ export async function readSessionSandboxRuntimeState(
 		policy.namespace !== workerPolicy.namespace
 	)
 		return null;
+	const observation = row.resource_observation;
+	let retainedPaseoSource: SessionSandboxRuntimeStateV1["retainedPaseoSource"];
+	if (
+		originalExecutionRecovery &&
+		/^agent-infra-preview-p[2-5]$/u.test(policy.namespace) &&
+		row.status === "ready" &&
+		observation?.status === "ready"
+	) {
+		const preparations = await run(transaction<
+			{ deployment: unknown; model_projection: unknown }[]
+		>`
+			select payload->'deployment' as deployment, payload->'modelProjection' as model_projection
+			from platform.outbox_items where scope_type = 'conversation' and scope_id = ${sandbox.sessionId}
+				and operation = 'conversation.sandbox.reconcile.v1'
+				and payload->>'sessionGeneration' = ${String(sandbox.generation)}
+				and payload #>> '{modelProjection,standardTemplateBinding,driver}' = 'claude'
+				and payload #>> '{modelProjection,standardTemplateBinding,transport}' = 'paseo-sdk-pod'
+			limit 2`);
+		const prepared = preparations.length === 1 ? preparations[0] : undefined;
+		const original = AgentWorkloadDesiredV1Schema.safeParse(
+			prepared?.deployment,
+		);
+		if (
+			original.success &&
+			original.data.agentId === sandbox.agentId &&
+			original.data.imageDigest === policy.imageDigest &&
+			original.data.configRevision === policy.configurationRevision &&
+			original.data.workloadRevision === policy.workloadRevision &&
+			original.data.desiredState === "running" &&
+			original.data.runtimeManifest.interactionMode === "platform-adapter" &&
+			original.data.runtimeManifest.capabilities?.browser
+		) {
+			retainedPaseoSource = {
+				sandbox,
+				resourceFence,
+				policy,
+				observation,
+				deployment: original.data,
+				modelProjection: prepared?.model_projection,
+			};
+		}
+	}
 	// Read current facts without acquiring Agent locks after the Conversation mutex.
 	// The allocation retains its verified resource policy when a deployment default changes.
 	// This receipt never replaces the original prepareRuntimeDispatch authority recheck.
 	if (
+		!retainedPaseoSource &&
 		!isSessionSandboxPolicyCurrentV1({
 			agentId: sandbox.agentId,
 			policy,
@@ -273,7 +316,6 @@ export async function readSessionSandboxRuntimeState(
 		})
 	)
 		return null;
-	const observation = row.resource_observation;
 	if (
 		row.status === "ready" &&
 		(observation?.status !== "ready" ||
@@ -300,6 +342,7 @@ export async function readSessionSandboxRuntimeState(
 		policy,
 		observation,
 		...(executorInstance ? { executorInstance } : {}),
+		...(retainedPaseoSource ? { retainedPaseoSource } : {}),
 	};
 }
 

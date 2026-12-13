@@ -473,6 +473,8 @@ export async function deployPreview(original: NodeJS.ProcessEnv): Promise<void> 
 				};
 				if (claudePaseo) {
 					await checkCandidate();
+					const { verifyPreviewClaudePaseoTarget } = await import(pathToFileURL(join(checkout, "deploy/ack/preview-verify.ts")).href);
+					verifyPreviewClaudePaseoTarget(claudePaseo, lane.release, kube, helm);
 					const { loadAppSourceModule } = await import(pathToFileURL(join(checkout, "deploy/ack/app-executor.ts")).href);
 					await loadAppSourceModule(app.root, "packages/model-catalog/dist/index.mjs", ["readClaudePaseoCandidateBindingV1"], "PREVIEW_APP_SOURCE_UNSUPPORTED");
 				}

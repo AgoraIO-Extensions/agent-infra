@@ -332,6 +332,12 @@ function fixture(
 			assert.deepEqual(target, slot);
 			return 2;
 		},
+		verifyLivePreviewClaudePaseo() {
+			throw new Error("unexpected scoped candidate");
+		},
+		verifyPreviewClaudePaseoTarget() {
+			throw new Error("unexpected scoped candidate");
+		},
 		verifyPreviewWorkers(target, resolved, expected, live) {
 			assert.deepEqual(target, slot);
 			assert.deepEqual(resolved, release);

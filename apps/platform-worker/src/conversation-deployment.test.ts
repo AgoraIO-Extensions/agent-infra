@@ -754,15 +754,21 @@ it.each(["pi", "codex", "claude", "acp"] as const)(
 	(driver) => prepareCoreSdkSession(false, driver, true),
 );
 
+it("drains and acknowledges the original Claude Paseo Pod after a Native rollback", () =>
+	prepareCoreSdkSession(false, "claude", true, true));
+
 async function prepareCoreSdkSession(
 	trial: boolean,
 	driver: "codex" | "pi" | "claude" | "acp" = "codex",
 	browser = false,
+	scopedDrain = false,
 ) {
 	const browserAvailableForDriver = browser && driver !== "codex";
 	const template = driver === "acp" ? "opencode" : driver;
 	const f = fixture();
-	const namespace = "ack-community-m1-4405";
+	const namespace = scopedDrain
+		? "agent-infra-preview-p2"
+		: "ack-community-m1-4405";
 	const base = workloadDesiredFixture(1, "agent-a", "internal-only");
 	const declaration = {
 		schemaVersion: 1 as const,
@@ -1374,6 +1380,67 @@ async function prepareCoreSdkSession(
 			observation: ready,
 		},
 	};
+	if (scopedDrain) {
+		const podUid = ready.resources.find(
+			(resource) => resource.kind === "Pod",
+		)?.uid;
+		if (!podUid)
+			throw new Error("Original registered Session Pod UID is required");
+		const { transport: _, ...nativeBinding } =
+			projection.standardTemplateBinding;
+		const rollback = createProductionConversationRuntimeResolverV2({
+			...businessOptions,
+			workload: {
+				...businessOptions.workload,
+				templateModelBindings: [nativeBinding],
+			},
+		});
+		const replay = {
+			...businessRequest,
+			workload: null,
+			registeredRuntime: { hostPodUid: "original-host", sessionPodUid: podUid },
+			sandboxResource: {
+				...businessRequest.sandboxResource!,
+				retainedPaseoSource: {
+					sandbox: claim.sandbox,
+					resourceFence: claim.resourceFence,
+					policy: claim.policy,
+					observation: ready,
+					deployment,
+					modelProjection: projection,
+				},
+			},
+		};
+		const writes = f.writes.length;
+		const read = await rollback({ ...replay, command: "events.persist" });
+		const ack = await rollback({ ...replay, command: "events.ack" });
+		expect(read).toMatchObject({ sessionBrowserFacts: true });
+		expect(ack).toEqual(read);
+		await expect(rollback(replay)).rejects.toMatchObject({
+			code: "RUNTIME_WORKLOAD_UNAVAILABLE",
+		});
+		await expect(
+			rollback({
+				...replay,
+				command: "events.persist",
+				registeredRuntime: {
+					hostPodUid: "original-host",
+					sessionPodUid: "replacement",
+				},
+			}),
+		).rejects.toMatchObject({ code: "RUNTIME_WORKLOAD_UNAVAILABLE" });
+		const original = pod.status;
+		pod.status = {
+			phase: "Running",
+			conditions: [{ type: "Ready", status: "False" }],
+		};
+		await expect(
+			rollback({ ...replay, command: "events.ack" }),
+		).rejects.toMatchObject({ code: "RUNTIME_WORKLOAD_UNAVAILABLE" });
+		pod.status = original;
+		expect(f.writes).toHaveLength(writes);
+		return;
+	}
 	const businessTarget = await businessResolver(businessRequest);
 	const drainOptions = {
 		...businessOptions,
@@ -1520,6 +1587,12 @@ async function prepareCoreSdkSession(
 				browserDeclaration: declaration,
 			},
 			claim.sandbox.principal.id,
+			expect.objectContaining({
+				agentId: claim.sandbox.agentId,
+				sessionId: claim.sandbox.sessionId,
+				configurationRevision: deployment.configRevision,
+				resourceFence: claim.resourceFence,
+			}),
 		);
 		expect(probeRuntime).toHaveBeenCalledWith(
 			expect.objectContaining({
