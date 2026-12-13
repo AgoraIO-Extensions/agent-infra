@@ -63,7 +63,8 @@ type PublicationCommand =
 	| "status"
 	| "prepared-status"
 	| "predecessor-status"
-	| "activate";
+	| "activate"
+	| "binding";
 type PublicationSummary = Pick<
 	TemplatePublicationStatusV1,
 	"publicationId" | "status" | "counts"
@@ -71,7 +72,8 @@ type PublicationSummary = Pick<
 type PublicationPhaseResult =
 	| PublicationSummary
 	| TemplatePublicationStatusV1
-	| { waitingForWorker: true };
+	| { waitingForWorker: true }
+	| { bound: true };
 type PhaseRequest = (
 	command: PublicationCommand,
 	item: PublicationPlanItem,
@@ -101,6 +103,10 @@ type PublicationPhaseOptions = {
 };
 const publicationIdPattern = /^(?!\.{1,2}$)[A-Za-z0-9._~-]{1,128}$/u;
 const cursorPattern = /^target-[a-f0-9]{64}$/u;
+/** The production deploy phase the executor runs in; without it the phases keep their recovery behavior. */
+export type PublicationDeployMode = "plan" | "apply";
+// Workflow Spec §10.3.3: the authority binding and the administrator preparation each get 25 minutes.
+export const publicationWait = { intervalMs: 10_000, polls: 150 } as const;
 
 function catalog(
 	values: HelmValues,
@@ -368,9 +374,25 @@ async function verifyPredecessor(
 	} while (cursor !== null);
 }
 function requireStatus(result: PublicationPhaseResult): PublicationSummary {
-	if ("waitingForWorker" in result)
+	if ("waitingForWorker" in result || "bound" in result)
 		throw new Error("publication status missing");
 	return result;
+}
+
+/** Retries a read every interval and stops with the fixed code once the wait is over. */
+async function waitFor<T>(
+	read: () => Promise<T>,
+	wait: (milliseconds: number) => Promise<unknown>,
+	code: string,
+): Promise<T> {
+	for (let waits = 0; ; waits++) {
+		try {
+			return await read();
+		} catch {
+			if (waits === publicationWait.polls) throw new Error(code);
+		}
+		await wait(publicationWait.intervalMs);
+	}
 }
 
 export async function runPublicationPhase(
@@ -378,20 +400,56 @@ export async function runPublicationPhase(
 	plan: PublicationPlanItem[],
 	request: PhaseRequest,
 	wait: (milliseconds: number) => Promise<unknown> = sleep,
+	deploy?: PublicationDeployMode,
 ) {
 	if (!["check", "activate", "status"].includes(phase))
 		throw new Error("invalid publication phase");
 	const results = [];
 	for (const item of plan) {
 		if (item.retiring && phase === "activate") continue;
-		let result = requireStatus(
-			await request(
-				phase === "check" && (item.change || item.replacing)
-					? "prepared-status"
-					: "status",
-				item,
-			),
-		);
+		if (phase === "check" && deploy && item.change) {
+			// Workflow Spec §10.3.3: the authority binds the new ID after this run adopts
+			// its measurement; the administrator prepares it after the Helm upgrade.
+			if (deploy === "plan") {
+				try {
+					await request("binding", item);
+				} catch {
+					continue;
+				}
+			} else
+				await waitFor(
+					() => request("binding", item),
+					wait,
+					"PRODUCTION_PUBLICATION_BINDING_UNCONFIRMED",
+				);
+			let existing: PublicationSummary;
+			try {
+				existing = requireStatus(await request("prepared-status", item));
+			} catch {
+				continue;
+			}
+			if (existing.status !== "prepared")
+				throw new Error(
+					`${item.publicationId} is ${existing.status}; only an absent or prepared record can be published`,
+				);
+			results.push(existing);
+			continue;
+		}
+		let result =
+			phase === "activate" && deploy === "apply" && item.change
+				? await waitFor(
+						async () => requireStatus(await request("status", item)),
+						wait,
+						"PRODUCTION_PUBLICATION_APPROVAL_UNCONFIRMED",
+					)
+				: requireStatus(
+						await request(
+							phase === "check" && (item.change || item.replacing)
+								? "prepared-status"
+								: "status",
+							item,
+						),
+					);
 		if (phase === "status") {
 			results.push(result);
 			continue;
@@ -537,6 +595,11 @@ export function publicationPhaseRequest({
 					item.expectedPreviousPublicationId)
 		)
 			throw new Error("mounted publication does not match Helm target");
+		if (command === "binding") {
+			if (!(Date.parse(successor.expiresAt) > Date.now()))
+				throw new Error("mounted publication authorization expired");
+			return { bound: true };
+		}
 		let binding = successor;
 		if (
 			item.successorOf &&

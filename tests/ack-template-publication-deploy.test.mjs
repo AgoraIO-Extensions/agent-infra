@@ -402,6 +402,202 @@ test("prepare checks all changed records and a bad read prevents any activation"
 	assert.deepEqual(seen, ["prepared-status", "prepared-status"]);
 });
 
+test("#5509 a deploy check reads each changed binding before its record and refuses a record that is not prepared", async () => {
+	const plan = publicationPlan(
+		values(),
+		values({ pi: "b", codex: "b" }, { pi: "pi-1", codex: "codex-1" }),
+	);
+	const seen = [];
+	await assert.rejects(
+		runPublicationPhase(
+			"check",
+			plan,
+			async (op, item) => {
+				seen.push(op);
+				if (op === "binding") return { bound: true };
+				return { status: item.templateId === "pi" ? "revoked" : "prepared" };
+			},
+			() => assert.fail("a mounted binding needs no wait"),
+			"apply",
+		),
+		/pi-1 is revoked; only an absent or prepared record can be published/,
+	);
+	assert.deepEqual(seen, [
+		"binding",
+		"prepared-status",
+		"binding",
+		"prepared-status",
+	]);
+});
+
+test("#5509 AC-1 one deploy waits for the binding before Helm and for the administrator before activating", async () => {
+	const plan = publicationPlan(values(), values({ pi: "b" }, { pi: "pi-1" }));
+	const checkWaits = [];
+	let bindingReads = 0;
+	const checked = await runPublicationPhase(
+		"check",
+		plan,
+		async (op) => {
+			if (op === "binding") {
+				if (++bindingReads < 3) throw new Error("binding not mounted yet");
+				return { bound: true };
+			}
+			assert.equal(op, "prepared-status");
+			throw new Error("no record before the administrator prepares it");
+		},
+		async (ms) => checkWaits.push(ms),
+		"apply",
+	);
+	assert.deepEqual(checked, []);
+	assert.deepEqual(checkWaits, [10_000, 10_000]);
+	const activateWaits = [];
+	const commands = [];
+	let statusReads = 0;
+	const activated = await runPublicationPhase(
+		"activate",
+		plan,
+		async (op) => {
+			commands.push(op);
+			if (op === "status") {
+				if (++statusReads < 3) throw new Error("not prepared yet");
+				return { publicationId: "pi-1", status: "prepared" };
+			}
+			assert.equal(op, "activate");
+			return { publicationId: "pi-1", status: "active" };
+		},
+		async (ms) => activateWaits.push(ms),
+		"apply",
+	);
+	assert.deepEqual(activateWaits, [10_000, 10_000]);
+	assert.deepEqual(commands, ["status", "status", "status", "activate"]);
+	assert.deepEqual(
+		activated.map((result) => result.status),
+		["active"],
+	);
+});
+
+test("#5509 AC-3 no activation without a prepared record, a current binding or a still qualified approver", async () => {
+	const plan = publicationPlan(values(), values({ pi: "b" }, { pi: "pi-1" }));
+	// (a) Never prepared, or the API refuses status because the approver lost
+	// active system_admin, operator qualification or the authorization expired.
+	let waits = 0;
+	const commands = [];
+	await assert.rejects(
+		runPublicationPhase(
+			"activate",
+			plan,
+			async (op) => {
+				commands.push(op);
+				throw new Error("protected API refused the operation");
+			},
+			async () => {
+				waits++;
+			},
+			"apply",
+		),
+		/^Error: PRODUCTION_PUBLICATION_APPROVAL_UNCONFIRMED$/u,
+	);
+	assert.equal(waits, 150);
+	assert.ok(commands.every((op) => op === "status"));
+	// (b) No mounted, current binding: Helm is never reached.
+	waits = 0;
+	const reads = [];
+	await assert.rejects(
+		runPublicationPhase(
+			"check",
+			plan,
+			async (op) => {
+				reads.push(op);
+				throw new Error("mounted publication does not match Helm target");
+			},
+			async () => {
+				waits++;
+			},
+			"apply",
+		),
+		/^Error: PRODUCTION_PUBLICATION_BINDING_UNCONFIRMED$/u,
+	);
+	assert.equal(waits, 150);
+	assert.ok(reads.every((op) => op === "binding"));
+	// (c) Plan reports nothing for a missing binding and never waits.
+	assert.deepEqual(
+		await runPublicationPhase(
+			"check",
+			plan,
+			async () => {
+				throw new Error("binding not mounted yet");
+			},
+			() => assert.fail("Plan never waits"),
+			"plan",
+		),
+		[],
+	);
+	// (e) A refused activation is not retried, with this or another key.
+	let activations = 0;
+	let statusReads = 0;
+	await assert.rejects(
+		runPublicationPhase(
+			"activate",
+			plan,
+			async (op) => {
+				if (op === "activate") {
+					activations++;
+					throw new Error("protected API refused the operation");
+				}
+				if (++statusReads === 1)
+					return { publicationId: "pi-1", status: "prepared" };
+				throw new Error("approver is no longer an active system administrator");
+			},
+			() => assert.fail("a refused activation is not retried"),
+			"apply",
+		),
+		/no longer an active system administrator/,
+	);
+	assert.equal(activations, 1);
+});
+
+test("#5509 AC-3 AC-4 the binding check needs no transport and refuses an expired or changed binding", async () => {
+	const [item] = publicationPlan(values(), values({ pi: "b" }, { pi: "pi-1" }));
+	const key = "signing-key-material-fixture";
+	const mounted = {
+		schemaVersion: 1,
+		publicationId: "pi-1",
+		deploymentRef: "installation-1",
+		catalogRevision: "v1",
+		templateId: "pi",
+		targetImageDigest: hash("b"),
+		validationRef: "validation-1",
+		servicePrincipalRef: "principal-1",
+		authorizationRevision: "auth-1",
+		expiresAt: "2099-01-01T00:00:00.000Z",
+		expectedPreviousPublicationId: null,
+		operatorIds: ["operator-1"],
+	};
+	const check = (binding) =>
+		publicationPhaseRequest({
+			config: {
+				loadBinding: async () => binding,
+				serviceAuthentication: {
+					currentKey: async () => assert.fail(`no key read: ${key}`),
+				},
+			},
+			publicationFetch: async () => assert.fail("no network for a binding"),
+			createTransport: () => assert.fail("no transport for a binding"),
+			parseStatus: (value) => value,
+		})("binding", item);
+	await assert.rejects(
+		check({ ...mounted, expiresAt: "2000-01-01T00:00:00.000Z" }),
+		/mounted publication authorization expired/,
+	);
+	await assert.rejects(
+		check({ ...mounted, targetImageDigest: hash("c") }),
+		/does not match Helm target/,
+	);
+	const bound = await check(mounted);
+	assert.deepEqual(bound, { bound: true });
+	assert.ok(!JSON.stringify(bound).includes(key));
+});
+
 test("waits for Worker adoption on the original ID before activating every changed template", async () => {
 	const plan = publicationPlan(
 		values(),

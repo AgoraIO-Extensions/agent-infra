@@ -19,10 +19,6 @@ outputs:
     description: Planned history receipt
   publication_resume:
     description: Publication resume binding
-  publication_prepare:
-    description: Publication prepare binding
-  publication_forward:
-    description: Publication forward binding
   release:
     description: Candidate for release admission
   apply:

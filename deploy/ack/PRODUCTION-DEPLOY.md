@@ -78,7 +78,7 @@ Plan 与 Apply 的分工见[工作流 Spec §10.3.4](../../docs/architecture/SPE
 
 部署仓库已提交 `agent-infra/.secrets/prod/release-config/<App source SHA>/image-bindings.json` 时，执行器照常使用该文件。
 文件不存在时，`diff` 与 `deploy` 在渲染前于本次检出中生成，新 tag 不再需要为镜像绑定提交部署仓库 PR；
-发布 ID 仍经部署仓库提交。生成规则见
+标准模板发布 ID 见下文「标准模板发布」。生成规则见
 [工作流 Spec §10.3](../../docs/architecture/SPEC-ai-native-development-workflow.md#103-生产部署执行器)「部署输入」。
 
 生成时，回执的 `imageBindings` 记录底稿 revision（`baseRevision`）及其 App source（`baseSourceSha`）、生成文件的 SHA-256 与
@@ -137,52 +137,26 @@ revision 证明部署来源，回读现有服务和模板发布状态。Apply �
 这些查询限定到原发布记录。远程 verify 仍读取运行中的 Worker 配置。生产身份缺少现有远程
 验证能力时，在激活前停止。中途结果不明时保留已查到的全批状态及尚未接续项。
 
-## 标准模板发布的管理员准备
+下文「标准模板发布」中管理员准备超时的运行同样按此续做：管理员先按原 ID 准备，再派发 `resume`。
 
-发布负责人使用 [工作流 Spec §10.3.3](../../docs/architecture/SPEC-ai-native-development-workflow.md#1033-标准模板发布的管理员准备与前进发布)
-规定的准备阶段。候选取部署仓库 main 的 `agent-infra/environments/prod/publication-admin-prepare.json`，
-版本与运行配置取该声明绑定的实装 Helm revision。Plan 冻结原记录、渲染差异、实际写集与复用的测量。
-Plan 的受保护日志保存经全部预期 API 副本核对的新授权引用，供外管授权维护方准备材料。
+## 标准模板发布
 
-```bash
-gh workflow run deploy-production.yml --ref main -f command=deploy -f publication_prepare=true
-```
+改变标准模板镜像的 `deploy` 在同一次运行内完成发布，规则见
+[工作流 Spec §10.3.3](../../docs/architecture/SPEC-ai-native-development-workflow.md#1033-标准模板自动发布)。发布 ID 由版本推导，例如
+`v0.1.26` 的 Codex 为 `v0-1-26-codex`，新 tag 不再为发布 ID 或管理员入口 ID 提交部署仓库 PR。Apply 开始写入前在运行日志列出本次发布的 ID，随后：
 
-Apply 回读本次 Plan 制品并核对审批后，记录
-`Approved administrator plan is verified. Waiting for the reviewed authority append before opening the route.`。
-外管授权维护方在此时沿原入口追加新 ID 的绑定，操作人名单只填原批准人，并保留已有记录。
-Apply 最多等待 25 分钟，核对全部 API 副本装载的单人名单、实际绑定和原管理员资格后安装入口。
-收到 `Approved administrator route and authority are verified. The original administrator may now prepare the new publication.`
-后，原管理员经实际 origin、TLS 和源网络向回执中的 Exact 路径提交准备请求。
-Apply 再以最多 25 分钟只读查询该 ID，核对原四项与冻结基线，
-并回读新记录的 prepared、WorkerReady 和计数。准备成功以当前 Apply 的最终验证与原生回执为准。
-Helm 升级失败时，回执另记已采用基线恢复情况及候选 ConfigMap 是否残留。没有可读证据时标记为未确认。
+1. 测量采用后，外管发布授权维护方为每个新 ID 追加绑定：`validationRef` 取本运行采用的测量，前一发布 ID 取已部署 revision 的 ID，操作人名单
+   列出批准的系统管理员。Apply 最多等待 25 分钟。
+2. Helm 升级完成后，绑定中具名的 active 系统管理员在生产 Web 的正式 OIDC 会话内同源 POST 到
+   `/internal/ops/standard-template-releases/<ID>/prepare-automatic`，使用 `Content-Type: application/json` 和请求体 `{"schemaVersion":1}`。
+   Apply 最多等待 25 分钟，随后激活并执行 `verify`。
 
-## 标准模板前进发布
-
-管理员准备完成后，发布负责人将已评审的 `agent-infra/environments/prod/publication-forward.json` 和
-`agent-infra/values-prod.yaml` 变更合入部署仓库。声明绑定管理员准备 run/attempt、实装 Helm revision、
-App source、SDK digest 和前后 Codex ID。私有 values 只切换 Codex 自动选择，并记录准备阶段已经采用的管理员 ID 列表。
-
-```bash
-gh workflow run deploy-production.yml --ref main -f command=deploy -f publication_forward=true
-```
-
-Plan 从正式准备回执和各就绪 API 的实际目录建立前序，核对现有四项和新 Codex 的绑定及原测量。
-Plan 锁定私有 main，允许独立 p1 的 API 和 Worker 配置并行更新，并精确核对两条获批生产输入路径。
-Plan 和 Apply 在部署写入前使用既有 TLS 签名入口读取原发布状态，并与持久记录核对。
-Apply 经过 `production-approval` 后，在首写前复核同一计划。计划冻结常规 Helm Hook Job 及其 Pod 的实际身份与内容、
-两份迁移账本、目录数据库三个对象的直接授权和桶版本控制，并记录正向和回退的 Helm history 写入。
-Apply 核对迁移 Job 已被替换、桶 Job 成功后已清理，以及三个目录授权对象的 ACL 和其他持久状态与计划一致。
-新选择就绪后，执行器通过既有签名 API 激活仍处于 prepared 的 Codex 新 ID、OpenCode 和 Pi。已开始的发布
-从原操作回读，响应丢失时按原 ID 对账。新 Helm revision 记录首次获批 Plan ZIP 的原生指针。再次派发时，
-执行器验证原审批和 Plan ZIP，按原批准的 Job 身份、两份迁移账本摘要和 ACL 基线复读已采用的 revision，再续做发布。
-
-收到 `The new Codex catalog is verified. The original administrator may now revoke the displaced Codex ID through its retained Exact route.`
-后，原管理员经已实装的 Exact 路径提交一次撤销。放行要求发布及各自原 outbox 操作都已完成。
-路径见 Plan 回执的 `forwardPublication.revokePath`。
-响应不明时回查原记录。Apply 最多等待 25 分钟，并核对撤销审计、旧绑定和各发布的终态，再完成只读 verify。
-部分失败与最终 verify 分列于 Apply 回执。
+| 原因 | 处理 |
+| --- | --- |
+| `PRODUCTION_PUBLICATION_BINDING_UNCONFIRMED` | 25 分钟内没有读到与本次目录一致且未过期的绑定，Helm 未写入；补齐绑定后重跑同一 `version`，已采用的测量复用 |
+| `PRODUCTION_PUBLICATION_APPROVAL_UNCONFIRMED` | Helm 已升级，管理员 25 分钟内没有准备，存量 Agent 仍在原镜像；管理员按原 ID 准备后按上节续做 |
+| `DEPLOY_PUBLICATION_IDS_INVALID` | 部署仓库 values 中的发布设置不可读，或无法从发布回执的版本选择发布 ID；核对 `values-prod.yaml` 与 `values-generic-chart-prod.yaml`，或改用正式 tag |
+| 激活时 `PRODUCTION_PUBLICATION_CHANNEL_UNAVAILABLE` | API 拒绝激活：批准人不再是 active 系统管理员或失去运维资格、授权过期，或绑定在准备后改变；核对后续做，绑定已改变时同一版本不能换 ID，须发布新 tag |
 
 ## 历史撤销回执 bundle
 

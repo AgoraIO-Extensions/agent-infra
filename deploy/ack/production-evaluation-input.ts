@@ -134,6 +134,31 @@ export function requireProductionEvaluationEnvironmentValues(root: string, reser
 	}
 }
 
+/** The two publication settings of the environment values, merged in Helm's `-f` order (workflow Spec §10.3.3). */
+export function readProductionPublicationSettings(root: string): { automaticTemplatePublication?: unknown; publicationAdminIngress?: unknown } {
+	const merge = (base: unknown, overlay: unknown): unknown =>
+		object(base) && object(overlay)
+			? Object.fromEntries([...new Set([...Object.keys(base), ...Object.keys(overlay)])].map(key =>
+				[key, Object.hasOwn(overlay, key) ? merge(base[key], overlay[key]) : base[key]]))
+			: overlay;
+	const settings: { automaticTemplatePublication?: unknown; publicationAdminIngress?: unknown } = {};
+	try {
+		const { parseDocument }: typeof import("yaml") = requireFromRenderer(evaluationYamlLocation());
+		for (const file of ["values-prod.yaml", "values-generic-chart-prod.yaml"]) {
+			const doc = parseDocument(readFileSync(join(root, file), "utf8"), { version: "1.1", merge: true, logLevel: "silent" });
+			if (doc.errors.length) throw new Error();
+			const values: unknown = doc.toJS();
+			if (values === null) continue;
+			if (!object(values)) throw new Error();
+			for (const key of ["automaticTemplatePublication", "publicationAdminIngress"] as const)
+				if (Object.hasOwn(values, key)) settings[key] = merge(settings[key], values[key]);
+		}
+	} catch {
+		throw new Error("DEPLOY_PUBLICATION_ENVIRONMENT_INVALID");
+	}
+	return settings;
+}
+
 function verifyInput(reference: ProductionEvaluationReference, encoded: string) {
 	if (!encoded) throw new Error("DEPLOY_EVALUATION_INPUT_MISSING");
 	try {
