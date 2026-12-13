@@ -396,8 +396,8 @@ test("an earlier failed, unknown or unadopted attempt never blocks a later run's
 	}
 });
 
-test("a tuple starts at most three attempts in any 24 hours, whatever their outcome", async () => {
-	assert.equal(measurementAttemptLimit, 3);
+test("a tuple starts at most ten attempts in any 24 hours, whatever their outcome", async () => {
+	assert.equal(measurementAttemptLimit, 10);
 	assert.equal(measurementAttemptWindowMs, 24 * 60 * 60 * 1000);
 	const fixture = secret();
 	const time = clock();
@@ -406,7 +406,7 @@ test("a tuple starts at most three attempts in any 24 hours, whatever their outc
 	});
 	const other = { ...tuple, sessionCompute: "eci" };
 	const oldest = time.now();
-	for (const [index, terminal] of [
+	const outcomes = [
 		{ outcome: "failed" },
 		undefined,
 		{
@@ -414,7 +414,11 @@ test("a tuple starts at most three attempts in any 24 hours, whatever their outc
 			candidateSha256: "4".repeat(64),
 			capacitySha256: "5".repeat(64),
 		},
-	].entries()) {
+	];
+	for (const [index, terminal] of Array.from(
+		{ length: measurementAttemptLimit },
+		(_, index) => outcomes[index % outcomes.length],
+	).entries()) {
 		const { attemptId } = await store.startAttempt(tuple, {
 			...origin,
 			run: String(200 + index),
@@ -451,7 +455,7 @@ test("a tuple starts at most three attempts in any 24 hours, whatever their outc
 		run: "212",
 		validationId: "validation-after-window",
 	});
-	assert.equal((await store.read(tuple)).length, 4);
+	assert.equal((await store.read(tuple)).length, measurementAttemptLimit + 1);
 });
 
 test("a lost or conflicting CAS response keeps exactly one new attempt", async () => {
@@ -1310,7 +1314,7 @@ for (const [failure, scenario] of [
 	],
 	[
 		"attempt-limit",
-		"refuses a fourth attempt in 24 hours before any resource or model request",
+		"refuses an attempt past the 24-hour limit before any resource or model request",
 	],
 	[
 		"events",
@@ -1523,14 +1527,18 @@ for (const [failure, scenario] of [
 		const requests = () =>
 			JSON.parse(readFileSync(join(directory, "requests.json"), "utf8"));
 		if (failure === "attempt-limit") {
-			for (const run of ["91", "92", "93"]) {
+			const runs = Array.from(
+				{ length: measurementAttemptLimit },
+				(_, index) => String(91 + index),
+			);
+			for (const run of runs) {
 				const { attemptId } = await store.startAttempt(measured, {
 					...origin,
 					run,
 					validationId: `validation-${run}`,
 					principalRef: "production-direct-oidc",
 				});
-				if (run !== "93")
+				if (run !== runs.at(-1))
 					await store.recordTerminal(measured, attemptId, {
 						outcome: "failed",
 					});
