@@ -117,8 +117,9 @@ function named(objects: Document[], kind: string, name: string, archiveNamespace
 		(entry) => entry.kind === kind && entry.metadata?.name === name,
 	);
 	const [entry] = matches;
-	const namespace = entry?.metadata.namespace;
-	if (matches.length !== 1 || (namespace === undefined ? archiveNamespace : namespace) !== release)
+	if (!entry || matches.length !== 1) throw unavailable();
+	const namespace = entry.metadata.namespace;
+	if ((namespace === undefined ? archiveNamespace : namespace) !== release)
 		throw unavailable();
 	return entry;
 }
