@@ -61,10 +61,10 @@ export function createAgentDefaultRelayKeyCandidatesV1(
 		};
 	}
 	const ordinary = readers(bindings);
-	async function forConfiguration({
-		source,
-		ownedAgentId,
-	}: Parameters<AgentDefaultRelayKeyDependenciesV1["candidates"]>[1]) {
+	type Configuration = Parameters<
+		AgentDefaultRelayKeyDependenciesV1["candidates"]
+	>[1];
+	async function scopedCandidate({ source, ownedAgentId }: Configuration) {
 		if (
 			ownedAgentId &&
 			source.kind === "standard" &&
@@ -73,6 +73,8 @@ export function createAgentDefaultRelayKeyCandidatesV1(
 			const selected = await input.candidateModelBinding(ownedAgentId, source);
 			if (selected) return readers([selected]);
 		}
+	}
+	async function forConfiguration({ source, ownedAgentId }: Configuration) {
 		if (
 			!ownedAgentId ||
 			source.kind !== "standard" ||
@@ -101,9 +103,7 @@ export function createAgentDefaultRelayKeyCandidatesV1(
 		async candidates(keyValue, configuration) {
 			const signal = AbortSignal.timeout(10_000);
 			try {
-				const scoped = input.candidateModelBinding
-					? await forConfiguration(configuration)
-					: undefined;
+				const scoped = await scopedCandidate(configuration);
 				const validity = await validate(keyValue, signal);
 				if (validity !== "valid")
 					throw new AgentDefaultRelayKeyErrorV1(
@@ -126,7 +126,8 @@ export function createAgentDefaultRelayKeyCandidatesV1(
 		},
 		async verify(keyValue, configuration, combos) {
 			const signal = AbortSignal.timeout(verificationTimeoutMs);
-			const outcome = await forConfiguration(configuration)
+			const outcome = await scopedCandidate(configuration)
+				.then((scoped) => scoped ?? forConfiguration(configuration))
 				.then(({ probe }) => probe(keyValue, configuration, combos, signal))
 				.catch(() => "unavailable" as const);
 			if (outcome === "verified") return;

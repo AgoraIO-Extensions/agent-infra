@@ -1665,6 +1665,21 @@ test("a moved private main is not evaluated without a blob filter", (t) => {
 test("only the selected Worker candidate Scope can reach the deploy archive", (t) => {
 	const f = publisher(t, "p2", "deploy");
 	const path = ".secrets/p2/config/worker/browser-conformance-candidate.json";
+	const installationPath = f.file(".secrets/p2/material/installation.json");
+	const materialsPath = f.file("environments/p2/deploy-materials.json");
+	const installation = JSON.parse(readFileSync(installationPath));
+	const namespaceUid = installation.installationId;
+	writeFileSync(
+		installationPath,
+		JSON.stringify({ ...installation, namespaceUid }),
+	);
+	writeFileSync(
+		materialsPath,
+		JSON.stringify({
+			...JSON.parse(readFileSync(materialsPath)),
+			namespaceUid,
+		}),
+	);
 	const source = "c".repeat(40);
 	writeFileSync(
 		f.event,
@@ -1710,13 +1725,34 @@ test("only the selected Worker candidate Scope can reach the deploy archive", (t
 		assert.deepEqual(readFileSync(f.secretFile), withoutScope);
 		rmSync(f.file(wrongPath));
 	}
-	writeFileSync(f.file(path), JSON.stringify(scope));
+	const lane = JSON.parse(readFileSync(f.file("environments/p2/lane.json")));
+	const claudePaseo = {
+		slot: "p2",
+		clusterUid: lane.cluster.kubeSystemUid,
+		namespaceUid,
+		installationId: installation.installationId,
+		agentId: "named-claude",
+		configurationRevision: 1,
+		templateId: "claude",
+		transport: "paseo-sdk-pod",
+		imageDigest: `sha256:${"c".repeat(64)}`,
+		browserDeclarationSha256: "b".repeat(64),
+	};
+	writeFileSync(
+		f.file(path),
+		JSON.stringify({ ...scope, claudePaseo: { ...claudePaseo, slot: "p3" } }),
+	);
+	f.commit();
+	assert.throws(() => publishInputs(next), /PREVIEW_DEPLOY_INPUT_INVALID/);
+	assert.deepEqual(readFileSync(f.secretFile), withoutScope);
+	const namedScope = { ...scope, claudePaseo };
+	writeFileSync(f.file(path), JSON.stringify(namedScope));
 	const sha = f.commit();
 	assert.equal(publishInputs(next).commit, sha);
 	const unpack = join(f.dir, "candidate-projection");
 	mkdirSync(unpack);
 	const root = readInputs(unpack, "fake", sha, next, "p2");
-	assert.deepEqual(JSON.parse(readFileSync(join(root, path))), scope);
+	assert.deepEqual(JSON.parse(readFileSync(join(root, path))), namedScope);
 	assert.equal(
 		existsSync(join(root, path.replace("/worker/", "/api/"))),
 		false,
