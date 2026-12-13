@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { readFile, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -15,6 +16,7 @@ import {
 } from "../../tests/support/runtime-probe-diagnostics.mjs";
 export { safeRuntimeProbeFailure } from "../../tests/support/runtime-probe-diagnostics.mjs";
 
+import { admitPaseoFileQualification, paseoBrowserHosts, readPaseoQualificationProjection, validatePaseoFileProbe } from "./paseo-file-qualification.mjs";
 import { runCommand } from "./run-command.mjs";
 
 const root = resolve(import.meta.dirname, "../..");
@@ -302,6 +304,111 @@ const sessionLabels = () =>
 	process.env.AO_SESSION_ID
 		? ["--label", `ao.session=${process.env.AO_SESSION_ID}`]
 		: [];
+
+async function runPaseoFileBridgeQualification({
+	docker, imageId, platform, contextPath, role, namespace, imageReference,
+	architecture, expectedCodexReleaseSha256, admission,
+}) {
+	const browserHosts = await paseoBrowserHosts(admission);
+	const directory = await mkdtemp(join(tmpdir(), "paseo-file-qualification-"));
+	const command = (args, timeoutMs = 30_000) =>
+		runCommand(docker, args, { cwd: root, timeoutMs, name: "Paseo file qualification" });
+	const bind = (source, target, readOnly) => [
+		"--mount", `type=bind,src=${join(directory, source)},dst=${target}${readOnly ? ",readonly" : ""}`,
+	];
+	const restrictions = [
+		...sessionLabels(), "--pull=never", "--platform", platform, "--user", "1000:1000",
+		"--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+		"--tmpfs", "/tmp:size=128m,mode=1777",
+	];
+	let host;
+	let companion;
+	try {
+		for (const name of ["requests", "sockets", "workspaces", "state"]) {
+			const mount = join(directory, name);
+			await mkdir(mount);
+			// Only this runner and the two unprivileged containers can traverse the parent.
+			await chmod(mount, 0o777);
+		}
+		const endpoint = admission.modelEndpoint;
+		runCommand("openssl", [
+			"req", "-new", "-x509", "-nodes", "-newkey", "rsa:2048", "-days", "1",
+			"-subj", "/CN=agent-infra-file-qualification", "-addext", `subjectAltName=DNS:${endpoint.hostname}`,
+			"-keyout", join(directory, "relay.key"), "-out", join(directory, "relay.pem"),
+		], { cwd: root, timeoutMs: 30_000, name: "Isolated Paseo canary TLS setup" });
+		await chmod(join(directory, "relay.key"), 0o444);
+		await writeFile(join(directory, "paseo.json"), JSON.stringify({
+			...admission,
+			browserHosts,
+			modelEndpoint: undefined,
+			endpoint: endpoint.href,
+		}), { mode: 0o444 });
+		const origin = fileBridgeProbeOrigin(namespace);
+		host = command([
+			"run", "--detach", ...restrictions, "--network=none",
+			"--add-host", `${new URL(origin).hostname}:127.0.0.1`,
+			"--add-host", `${endpoint.hostname}:127.0.0.1`,
+			...browserHosts.flatMap(({ host, addresses }) =>
+				addresses.flatMap((address) => ["--add-host", `${host}:${address}`]),
+			),
+			"--tmpfs", "/workspace:size=256m,uid=1000,gid=1000,mode=0700",
+			"--tmpfs", "/var/lib/agent-runtime:size=256m,uid=1000,gid=1000,mode=0700",
+			...bind("requests", "/run/pi-requests", false),
+			...bind("sockets", "/run/pi-sockets", true),
+			...bind("workspaces", "/var/lib/pi-workspaces", false),
+			...bind("relay.key", "/probe/relay.key", true),
+			...bind("relay.pem", "/probe/relay.pem", true),
+			...bind("paseo.json", "/probe/paseo.json", true),
+			...probeMounts(contextPath),
+			imageId, "node", "/probe/runtime-image-probe.mjs", "--file-bridge-paseo",
+			admission.driver, namespace, imageReference,
+		]);
+		if (!/^[a-f0-9]{64}$/.test(host)) throw new Error("Paseo probe Host identity is invalid");
+		companion = command([
+			"run", "--detach", ...restrictions, "--network", `container:${host}`,
+			...bind("requests", "/run/pi-requests", true),
+			...bind("sockets", "/run/pi-sockets", false),
+			...bind("workspaces", "/var/lib/pi-workspaces", false),
+			...bind("state", "/var/lib/pi-state", false),
+			"--entrypoint", "/usr/bin/tini", imageId, "-s", "--", "/usr/local/bin/node",
+			"--disable-sigusr1", "/opt/paseo/companion.mjs", role,
+		]);
+		if (!/^[a-f0-9]{64}$/.test(companion)) throw new Error("Paseo probe companion identity is invalid");
+		if (command(["wait", host], 600_000) !== "0") {
+			const diagnostic = safeRuntimeProbeFailure(command(["logs", host]));
+			throw new RuntimeProbeFailure(diagnostic ?
+				`Paseo file probe failed: ${diagnostic}` : "Paseo file probe failed");
+		}
+		const result = JSON.parse(command(["logs", host]));
+		if (result.status !== "passed" || result.driver !== admission.driver ||
+			result.origin !== origin || result.installation?.architecture !== architecture ||
+			result.installation?.platform !== "linux" ||
+			result.installation?.codexReleaseSha256 !== expectedCodexReleaseSha256 ||
+			!digestPattern.test(result.installation.runtimeHostEntrySha256) ||
+			!digestPattern.test(result.installation.startScriptSha256))
+			throw new Error("Paseo file probe evidence is invalid");
+		validatePaseoFileProbe(result.paseo, admission);
+		return {
+			schemaVersion: 1, role, consumer: "runtime-host", nonConsumers: [],
+			namespace, origin, imageReference, browserHosts, drivers: [result],
+		};
+	} finally {
+		try {
+			const cleanupErrors = [];
+			for (const container of [companion, host]) {
+				if (!container || !/^[a-f0-9]{64}$/.test(container)) continue;
+				try {
+					command(["rm", "-f", "-v", container]);
+				} catch (error) {
+					cleanupErrors.push(error);
+				}
+			}
+			if (cleanupErrors.length) throw new AggregateError(cleanupErrors, "Paseo probe cleanup failed");
+		} finally {
+			await rm(directory, { recursive: true, force: true });
+		}
+	}
+}
 
 /**
  * Runs the in-image qualification once per Driver of the image's role. The
@@ -649,6 +756,7 @@ export async function qualifyRuntimeImageFileBridge({
 	platform,
 	namespace = fileBridgeProbeNamespace,
 	source,
+	paseoProjection,
 	contextPath = root,
 }) {
 	const match = imageReferencePattern.exec(reference ?? "");
@@ -743,7 +851,15 @@ export async function qualifyRuntimeImageFileBridge({
 		throw new Error("FileBridge origin image source does not match the input");
 	if (runtimeImageRole(labels) !== role)
 		throw new Error("FileBridge origin image role does not match the input");
-	const fileBridgeOrigin = runFileBridgeOriginQualification({
+	const admission = paseoProjection === undefined
+		? undefined
+		: await admitPaseoFileQualification({
+				role, imageDigest: digest, projection: paseoProjection,
+				browser: JSON.parse(labels["io.agora.agent.runtime.manifest"]).capabilities.browser,
+			});
+	const probe = admission ? runPaseoFileBridgeQualification : runFileBridgeOriginQualification;
+	const fileBridgeOrigin = await probe({
+		admission,
 		docker,
 		imageId: inspection.Id,
 		platform,
@@ -778,7 +894,7 @@ export async function qualifyRuntimeImageFileBridge({
 		},
 		fileBridgeOrigin,
 		boundary: {
-			network: "none",
+			network: admission ? "shared-loopback" : "none",
 			imagePulled: false,
 			externalModelRequests: 0,
 			registryWrites: 0,
@@ -798,7 +914,7 @@ function qualificationArguments(argv) {
 	for (let index = 0; index < argv.length; index++) {
 		const name = argv[index];
 		if (
-			["--role", "--image-source", "--platform", "--namespace"].includes(name)
+			["--role", "--image-source", "--platform", "--namespace", "--paseo-projection"].includes(name)
 		) {
 			if (Object.hasOwn(options, name) || index + 1 >= argv.length)
 				throw new Error("FileBridge origin qualification arguments are invalid");
@@ -809,7 +925,7 @@ function qualificationArguments(argv) {
 	}
 	if (positional.length !== 2)
 		throw new Error(
-			"usage: runtime-probe.mjs --file-bridge-qualification --role <role> --image-source <commit> --platform linux/<arch> [--namespace <namespace>] <repository@sha256:digest> <evidence.json>",
+			"usage: runtime-probe.mjs --file-bridge-qualification --role <role> --image-source <commit> --platform linux/<arch> [--namespace <namespace>] [--paseo-projection <projection.json>] <repository@sha256:digest> <evidence.json>",
 		);
 	return {
 		role: options["--role"],
@@ -818,6 +934,7 @@ function qualificationArguments(argv) {
 		namespace: options["--namespace"] ?? fileBridgeProbeNamespace,
 		reference: positional[0],
 		output: positional[1],
+		...(options["--paseo-projection"] && { paseoProjectionFile: options["--paseo-projection"] }),
 	};
 }
 
@@ -845,6 +962,9 @@ if (
 			const input = qualificationArguments(process.argv.slice(3));
 			const evidence = await qualifyRuntimeImageFileBridge({
 				...input,
+				...(input.paseoProjectionFile && {
+					paseoProjection: await readPaseoQualificationProjection(input.paseoProjectionFile),
+				}),
 				source: assertCleanRuntimeProbeSource(status(), commitSha),
 			});
 			assertCleanRuntimeProbeSource(status(), commitSha);

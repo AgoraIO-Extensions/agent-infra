@@ -273,6 +273,65 @@ gh workflow run qualify-runtime-file-bridge.yml --ref main \
 
 本验证不代表 #404 多人隔离验收、#194 完整 Pilot 或生产上线，也不执行镜像发布与共享环境部署。
 
+## Claude 与 OpenCode Paseo 文件资格
+
+发布负责人从已评审的候选取得无凭据的 Worker `RuntimeModelProjectionV4`、公开镜像发布回执和已批准的
+Browser 声明。投影须为准备部署的 Agent 配置修订，使用对应模板、该镜像 digest 和 `paseo-sdk-pod`。
+工作流是公开入口，只提交经审阅可公开的投影。调用方从各候选的 OCI revision 确定
+`IMAGE_SOURCE_SHA`，从包含本工具的干净 main 提交确定 `TOOL_SOURCE_SHA`。
+
+对 Claude 和 OpenCode 各执行一次现有工作流，分别设置 `ROLE=claude` 和 `ROLE=opencode`。
+
+```bash
+gh workflow run qualify-runtime-file-bridge.yml --ref main \
+  -f tool_source_sha="$TOOL_SOURCE_SHA" -f image="$IMAGE_REFERENCE" \
+  -f image_source_sha="$IMAGE_SOURCE_SHA" -f role="$ROLE" \
+  -f namespace="$TARGET_NAMESPACE" -f paseo_projection="$(cat "$PUBLIC_PROJECTION_JSON")"
+```
+
+探针读取该镜像的声明和实际架构，从相同不可变镜像启动 Host 和独立进程空间的 Paseo companion。
+两者只共享隔离 loopback，使用正式的会话工作区、请求与 socket 挂载方向。
+原 V4 投影经 Worker 使用的校验与转换生成配置，配置原字节交给 Host，回执核对 Host 实际报告的版本。
+模型探针在同一隔离网络把当前选项的 hostname 解析到 loopback，使用本次生成、只供探针 Host 信任的
+TLS 证书。Hosted runner 只解析镜像 Browser 声明中的获准域名，保留公网地址和解析时间。
+探针在隔离容器回读这些映射和唯一的 `lo` 接口。生产 Browser 守卫仍校验公网地址，readiness 使用
+现有 Playwright 拦截页面。合成模型请求数、DNS 映射和临时 TLS 信任边界随结果留证。
+真实站点、Relay、模型与容量沿各自的现场和预检入口取证。
+
+文件探针调用镜像的签名 Browser readiness，校验同 digest 与同会话的 `files`。它先检查缺 Browser 绑定、
+错会话与错主体请求，再用有效授权读取合成附件并获取已确认发布的结果。验算读取和写回的字节摘要、
+原终态，以及重启 Host 后取得同一操作的事件和文件结果。恢复期间要求模型和文件交换请求数不增加。
+Host 与 companion 的错误、超时或未知结果使本次资格失败。
+
+采用时核对原生运行属于本仓库受保护 main 的 `qualify-runtime-file-bridge.yml`，以及当前 attempt 的
+`completed/success`。保存 GitHub 当前 run/attempt 返回的元数据和同一次的原始 artifact，核对
+GitHub artifact 摘要与制品内 `SHA256SUMS`。下列命令读取经核对的原始文件和原受保护输入。
+
+```bash
+gh api "repos/AgoraIO-Extensions/agent-infra/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT" \
+  > "$EVIDENCE_DIR/run.json"
+gh run download "$RUN_ID" --repo AgoraIO-Extensions/agent-infra \
+  --name "runtime-file-bridge-qualification-$RUN_ID-$RUN_ATTEMPT" --dir "$EVIDENCE_DIR"
+(cd "$EVIDENCE_DIR" && shasum -a 256 -c SHA256SUMS)
+
+pnpm install --frozen-lockfile
+pnpm --filter '@agent-infra/model-catalog...' --filter '@agent-infra/platform-core...' build
+
+node deploy/release/paseo-file-qualification.mjs \
+  "$EVIDENCE_DIR/evidence.json" "$EVIDENCE_DIR/receipt.json" "$EVIDENCE_DIR/run.json" \
+  "$PUBLIC_PROJECTION_JSON" "$APPROVED_BROWSER_DECLARATION" \
+  "$PROTECTED_BROWSER_SCOPE" "$PUBLISHED_BROWSER_RELEASE" "$REVIEWED_PROVIDER_ROW" \
+  > "$EVIDENCE_DIR/provider-row.json"
+```
+
+`PROTECTED_BROWSER_SCOPE` 是同槽现有合格 `browser-conformance-candidate.json`，
+`PUBLISHED_BROWSER_RELEASE` 是它所绑定的原公开发布回执。已有 `REVIEWED_PROVIDER_ROW` 须由独立的证据
+支持同一 Driver、digest、配置版本的四项 `conformance`、`probe`、`recovery` 和 `result`。
+转换器核对未过期的 scope、发布 run/attempt、候选 digest、Browser 声明、V4 fingerprint 与专项回执，
+拷贝已有四项结果并补附件、结果文件两项。按原私有配置评审和受保护部署流程，将输出登记在既有
+`providerCapabilityEvidence`，确认同一绑定只有一行。沿现场验收再次核对获准 Owner、
+实际部署与 Browser scope，使用普通会话文件入口取得实际站点证据。
+
 ## Claude Native 核心验收
 
 Claude 静态绑定 `AGENT_INFRA_RUNTIME_DRIVER=claude`，只消费共享 Runtime 配置 V3 中

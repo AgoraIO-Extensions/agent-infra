@@ -28,6 +28,7 @@ import {
 import { lookup } from "node:dns/promises";
 import { readdirSync, readFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { createServer as createTlsServer } from "node:https";
 import { connect } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { gunzipSync, zstdDecompressSync } from "node:zlib";
@@ -782,7 +783,7 @@ function messagesEvents(sequence, model, text) {
  * 隔离的本地模型替身：只校验执行私有字段送达的 relay key，回答固定文本。正向 Turn 的
  * 回答以 `sandbox:` 引用平台刚物化的附件路径，从而驱动生产的结果发布路径。
  */
-export function createModelFixture() {
+export function createModelFixture(tls) {
 	const state = {
 		requests: 0,
 		authenticated: 0,
@@ -790,7 +791,7 @@ export function createModelFixture() {
 		unexpected: 0,
 		turn: undefined,
 	};
-	const server = createServer(async (request, response) => {
+	const handler = async (request, response) => {
 		state.requests++;
 		try {
 			const chunks = [];
@@ -805,7 +806,9 @@ export function createModelFixture() {
 			if (
 				!turn ||
 				request.method !== "POST" ||
-				request.headers.authorization !== `Bearer ${turn.relayKey}`
+				(tls?.authentication === "api-key"
+					? request.headers["x-api-key"] !== turn.relayKey
+					: request.headers.authorization !== `Bearer ${turn.relayKey}`)
 			) {
 				state.unexpected++;
 				response.writeHead(401, { "content-type": "application/json" });
@@ -844,8 +847,11 @@ export function createModelFixture() {
 			if (!response.headersSent) response.writeHead(500);
 			response.end();
 		}
-	});
-	return { server, state };
+	};
+	return {
+		server: tls ? createTlsServer(tls, handler) : createServer(handler),
+		state,
+	};
 }
 
 function listen(server, port, host = "127.0.0.1") {
@@ -883,16 +889,18 @@ export async function signedSubmitTurnV4({
 	selection,
 	relayKey,
 	hostSessionRef = null,
+	requestAgentId = agentId,
+	requestPrincipalId = principalId,
 	now = Date.now(),
 }) {
 	const request = {
 		schemaVersion: 4,
 		requestId: `request-${randomHex(12)}`,
 		traceId: `trace-${binding.executionId}`,
-		principal: { kind: "user", id: principalId },
+		principal: { kind: "user", id: requestPrincipalId },
 		executionSource: "web",
 		channelId: "web",
-		agentId,
+		agentId: requestAgentId,
 		conversationId: binding.conversationId,
 		executionId: binding.executionId,
 		turnId: binding.turnId,
@@ -906,7 +914,7 @@ export async function signedSubmitTurnV4({
 		},
 		keyBinding: {
 			purpose: "personal",
-			subjectId: principalId,
+			subjectId: requestPrincipalId,
 			ciphertextRef: "synthetic-relay-ciphertext",
 			version: 1,
 		},
@@ -930,7 +938,7 @@ export async function signedSubmitTurnV4({
 		expiresAt: now + contracts.RuntimeExecutionGrantMaximumLifetimeMsV4,
 		grantId: `grant-${randomHex(12)}`,
 		principal: request.principal,
-		agentId,
+		agentId: requestAgentId,
 		channelId: request.channelId,
 		conversationId: request.conversationId,
 		executionId: request.executionId,
@@ -967,7 +975,7 @@ export async function signedSubmitTurnV4({
 				principal: request.principal,
 				executionSource: request.executionSource,
 				channelId: request.channelId,
-				agentId,
+				agentId: requestAgentId,
 				conversationId: request.conversationId,
 				executionId: request.executionId,
 				turnId: request.turnId,
@@ -999,7 +1007,7 @@ export async function signedEventReadV4({
 		principal: original.principal,
 		executionSource: original.executionSource,
 		channelId: original.channelId,
-		agentId,
+		agentId: original.agentId,
 		conversationId: original.conversationId,
 		executionId: original.executionId,
 		turnId: original.turnId,
@@ -1025,7 +1033,7 @@ export async function signedEventReadV4({
 		grantId: `grant-${randomHex(12)}`,
 		workerId,
 		principal: original.principal,
-		agentId,
+		agentId: original.agentId,
 		channelId: original.channelId,
 		conversationId: original.conversationId,
 		executionId: original.executionId,
@@ -1231,6 +1239,7 @@ export async function runFileBridgeOriginProbe({
 	driver,
 	namespace,
 	imageReference,
+	paseo,
 	contracts,
 	runtime,
 	baseEnvironment = process.env,
@@ -1265,7 +1274,15 @@ export async function runFileBridgeOriginProbe({
 	});
 	const trapOrigin = `http://127.0.0.1:${trapPort}`;
 	const fixture = createFileBridgeFixture({ hostHeader, trapOrigin });
-	const model = createModelFixture();
+	const model = createModelFixture(
+		paseo
+			? {
+					key: readFileSync("/probe/relay.key"),
+					cert: readFileSync("/probe/relay.pem"),
+					authentication: paseo.authentication,
+				}
+			: undefined,
+	);
 	const probeStep = (name, operation) =>
 		step(name, operation, () => ({
 			...diagnostics.current,
@@ -1285,11 +1302,33 @@ export async function runFileBridgeOriginProbe({
 			await listen(fixture.server, fileBridgeProbeServicePort);
 			await listen(trap, trapPort);
 		});
-		const modelPort = await listen(model.server, 0);
-		const modelConfiguration = fileBridgeProbeModelConfiguration(
-			driver,
-			`http://127.0.0.1:${modelPort}`,
+		const relay = paseo && new URL(paseo.endpoint);
+		if (relay) {
+			assert.deepEqual(readdirSync("/sys/class/net"), ["lo"]);
+			assert.equal(
+				(await lookup(relay.hostname, { family: 4 })).address,
+				"127.0.0.1",
+			);
+			for (const { host, addresses } of paseo.browserHosts) {
+				const visible = await lookup(host, { all: true });
+				assert.deepEqual(
+					[...new Set(visible.map(({ address }) => address))].sort(),
+					[...addresses].sort(),
+				);
+			}
+		}
+		const modelPort = await listen(
+			model.server,
+			relay ? Number(relay.port || 443) : 0,
 		);
+		const modelConfiguration = paseo
+			? contracts.RuntimeModelConfigurationV4Schema.parse(
+					JSON.parse(paseo.configuration),
+				)
+			: fileBridgeProbeModelConfiguration(
+					driver,
+					`http://127.0.0.1:${modelPort}`,
+				);
 		const selection = {
 			schemaVersion: 1,
 			modelOptionId: modelConfiguration.defaultModelOptionId,
@@ -1481,7 +1520,13 @@ export async function runFileBridgeOriginProbe({
 			return { events, terminal: undefined };
 		}
 
-		async function fileTurn(name, assembly, mode, conversationId) {
+		async function fileTurn(
+			name,
+			assembly,
+			mode,
+			conversationId,
+			options = {},
+		) {
 			const binding = {
 				conversationId: conversationId ?? `conversation-${name}`,
 				executionId: `execution-${name}`,
@@ -1506,6 +1551,8 @@ export async function runFileBridgeOriginProbe({
 				attachments: [fileId],
 				selection,
 				relayKey,
+				requestAgentId: paseo?.agentId,
+				...options,
 			});
 			const before = fixture.snapshot();
 			const modelBefore = model.state.requests;
@@ -1545,6 +1592,7 @@ export async function runFileBridgeOriginProbe({
 			return {
 				accepted,
 				result,
+				...(paseo ? { submitted } : {}),
 				outcome,
 				delta: Object.fromEntries(
 					Object.keys(after).map((key) => [key, after[key] - before[key]]),
@@ -1604,6 +1652,244 @@ export async function runFileBridgeOriginProbe({
 			assert.ok(turn.delta.exchangeRead >= 1);
 			if (expected.contentRead === 0) assert.equal(turn.delta.contentRead, 0);
 			else assert.ok(turn.delta.contentRead >= expected.contentRead);
+		}
+
+		if (paseo) {
+			const session = assemble("session-sandbox");
+			const scope = `${paseo.agentId}:${sessionConversationId}`;
+			const configHash = sha256Hex(
+				session.environment.AGENT_INFRA_RUNTIME_MODEL_CONFIG,
+			);
+			assert.equal(configHash, paseo.configurationSha256);
+			const registration = runtime.resolveProviderRegistration(
+				paseo.role,
+				"paseo-sdk-pod",
+			);
+			assert.equal(registration.path, "paseo-sdk");
+			assert.equal(paseo.configVersion, modelConfiguration.configVersion);
+			const readiness = {
+				workerId,
+				agentId: paseo.agentId,
+				workloadRevision: 1,
+				fence: 1,
+				imageDigest,
+			};
+			Object.assign(session.environment, {
+				AGENT_INFRA_RUNTIME_AGENT_ID: paseo.agentId,
+				AGENT_INFRA_RUNTIME_TRANSPORT: "paseo-sdk-pod",
+				AGENT_INFRA_RUNTIME_SESSION_SCOPE: scope,
+				AGENT_INFRA_RUNTIME_SESSION_SCOPE_ATTESTATION: createHmac(
+					"sha256",
+					session.transportToken,
+				)
+					.update(`agent-infra-session-scope-v1\0${scope}`)
+					.digest("base64url"),
+				AGENT_INFRA_RUNTIME_READINESS_BINDING: JSON.stringify(readiness),
+				NODE_EXTRA_CA_CERTS: "/probe/relay.pem",
+			});
+			await probeStep("file-bridge-paseo-companion", async () => {
+				const deadline = Date.now() + 90_000;
+				while (Date.now() < deadline) {
+					const ready = await new Promise((resolve) => {
+						const socket = connect(37651, "127.0.0.1", () => socket.write("?"));
+						socket.setTimeout(1_000, () => socket.destroy());
+						socket.on("error", () => resolve(false));
+						socket.on("data", (bytes) => {
+							resolve(bytes.toString() === "R");
+							socket.destroy();
+						});
+						socket.on("close", () => resolve(false));
+					});
+					if (ready) return;
+					await delay(200);
+				}
+				throw new Error("Paseo companion is unavailable");
+			});
+			const browserBinding = {
+				agentId: paseo.agentId,
+				sessionId: sessionConversationId,
+				sessionGeneration: 1,
+				resourceFence: 1,
+				workloadRevision: 1,
+				imageDigest,
+			};
+			async function browserReadiness() {
+				const browserDeclaration = paseo.declaration;
+				const now = Date.now();
+				const browserRelease = {
+					kind: "standard",
+					candidateUserId: principalId,
+					validUntil: now + 300_000,
+				};
+				const fields = {
+					schemaVersion: 1,
+					...readiness,
+					requestId: randomUUID(),
+					traceId: randomHex(16),
+					browserDeclaration,
+					browserBinding,
+					browserRelease,
+				};
+				const claims = contracts.WorkloadReadinessGrantClaimsV1Schema.parse({
+					...fields,
+					issuer: grantIssuer,
+					audience: "runtime_host_readiness",
+					purpose: "readiness.read",
+					grantId: randomUUID(),
+					issuedAt: now,
+					expiresAt: now + 30_000,
+				});
+				const header = base64url({
+					alg: "EdDSA",
+					kid: grantKeyId,
+					typ: "workload-readiness+jws",
+				});
+				const unsigned = `${header}.${base64url(claims)}`;
+				const token = `${unsigned}.${sign(null, Buffer.from(unsigned, "ascii"), privateKey).toString("base64url")}`;
+				const response = await host(
+					"v1/readiness",
+					{
+						...fields,
+						grant: {
+							schemaVersion: 1,
+							format: "workload-readiness-jws",
+							token,
+						},
+					},
+					session.transportToken,
+				);
+				assert.equal(response.status, 200);
+				const checked = contracts.WorkloadReadinessResponseV1Schema.parse(
+					response.json,
+				);
+				assert.equal(checked.core, "passed");
+				assert.deepEqual(checked.capabilities.browser?.binding, browserBinding);
+				assert(checked.capabilities.browser.operations.includes("files"));
+				return checked.capabilities.browser.conformance;
+			}
+			const proveDenied = async (name, conversationId, options) => {
+				const result = await fileTurn(
+					name,
+					session,
+					"denied",
+					conversationId,
+					options,
+				);
+				assert.equal(result.modelRequests, 0);
+				assert.equal(result.delta.total, 0);
+				assert(
+					result.accepted.status !== 200 ||
+						result.result?.outcome !== "accepted" ||
+						result.outcome.terminal?.payload?.status === "failed",
+				);
+			};
+			let running = await probeStep("file-bridge-session-startup", () =>
+				launch(session.environment),
+			);
+			await probeStep("file-bridge-paseo-no-browser", () =>
+				proveDenied("paseo-no-browser", sessionConversationId),
+			);
+			const browserProbe = await probeStep(
+				"file-bridge-paseo-readiness",
+				browserReadiness,
+			);
+			await probeStep("file-bridge-paseo-wrong-session", () =>
+				proveDenied("paseo-wrong-session", "other-session"),
+			);
+			await probeStep("file-bridge-paseo-wrong-subject", () =>
+				proveDenied("paseo-wrong-subject", sessionConversationId, {
+					requestPrincipalId: "synthetic-other-owner",
+				}),
+			);
+			const turn = await probeStep("file-bridge-session-round-trip", () =>
+				fileTurn("paseo-positive", session, "ok", sessionConversationId),
+			);
+			assertRoundTrip(turn);
+			assert.equal(
+				fixture.scenario.result.uploadedSha256,
+				turn.descriptor.sha256,
+			);
+			assert.ok(model.state.manifestSeen >= 1);
+			const before = fixture.snapshot();
+			const modelBefore = model.state.requests;
+			const stopped = await running.stop();
+			running = await probeStep("file-bridge-paseo-restart", () =>
+				launch(session.environment),
+			);
+			const replay = await probeStep("file-bridge-paseo-recovery", () =>
+				readUntilTerminal(
+					turn.submitted,
+					turn.accepted.json.hostSessionRef,
+					session.transportToken,
+					30_000,
+				),
+			);
+			assert.deepEqual(replay, turn.outcome);
+			assert.deepEqual(fixture.snapshot(), before);
+			assert.equal(model.state.requests, modelBefore);
+			const restarted = await running.stop();
+			for (const record of outputs) {
+				for (const secret of [
+					relayKey,
+					deploymentServiceToken,
+					session.transportToken,
+					...fixture.secrets,
+				])
+					assert.ok(!record.output.includes(secret));
+			}
+			assert.equal(model.state.unexpected, 0);
+			return {
+				schemaVersion: 1,
+				status: "passed",
+				capability: "file-bridge-origin",
+				driver,
+				origin,
+				assemblies: ["session-sandbox"],
+				paseo: {
+					transport: paseo.transport,
+					runtimeDriverBinding: registration.runtimeDriverBinding,
+					configurationRevision: paseo.configurationRevision,
+					fingerprint: paseo.fingerprint,
+					configVersion: modelConfiguration.configVersion,
+					configurationSha256: configHash,
+					declarationSha256: sha256Hex(JSON.stringify(paseo.declaration)),
+					browserProbe,
+					attachments: {
+						status: "passed",
+						sha256: turn.descriptor.sha256,
+						source: "runtime-file-exchange-read",
+					},
+					resultFiles: {
+						status: "passed",
+						sha256: fixture.scenario.result.uploadedSha256,
+						source: "runtime-file-exchange-result-completion",
+					},
+					authorizationCases: [
+						"missing-browser-binding",
+						"wrong-session",
+						"wrong-subject",
+					],
+					terminal: replay.terminal.payload.status,
+					recovery: {
+						hostRestart: true,
+						sameEvents: true,
+						modelRequests: 0,
+						fileRequests: 0,
+					},
+					isolatedRelay: {
+						resolution: "loopback",
+						browserDns: "resolved-public-addresses",
+						interfaces: ["lo"],
+						tls: "probe-ca",
+						externalModelRequests: 0,
+						localModelRequests: model.state.requests,
+					},
+				},
+				stopExitCodes: {
+					sessionSandbox: stopped,
+					restartedSessionSandbox: restarted,
+				},
+			};
 		}
 
 		const rejectionToken = sessionSandboxProbeTokens({
