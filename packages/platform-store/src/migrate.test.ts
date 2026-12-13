@@ -2400,6 +2400,7 @@ describe("published Relay authority migration", () => {
 			122,
 			123,
 			124,
+			125,
 		]);
 		expect(journal.entries.find((entry) => entry.idx === 45)).toMatchObject({
 			idx: 45,
@@ -2637,13 +2638,17 @@ describe("published Relay authority migration", () => {
 			idx: 122,
 			tag: "0122_connection_same_principal_reauthorization",
 		});
-		expect(journal.entries.at(-2)).toMatchObject({
+		expect(journal.entries.find((entry) => entry.idx === 123)).toMatchObject({
 			idx: 123,
 			tag: "0123_session_recovery_writer_observations",
 		});
-		expect(journal.entries.at(-1)).toMatchObject({
+		expect(journal.entries.at(-2)).toMatchObject({
 			idx: 124,
 			tag: "0124_ordinary_worker_readback",
+		});
+		expect(journal.entries.at(-1)).toMatchObject({
+			idx: 125,
+			tag: "0125_template_publication_deployment",
 		});
 		const sourceJournal = await readFile(
 			resolve(sourceFolder, "meta/_journal.json"),
@@ -2667,6 +2672,7 @@ describe("published Relay authority migration", () => {
 			"0122_snapshot.json",
 			"0123_snapshot.json",
 			"0124_snapshot.json",
+			"0125_snapshot.json",
 		]) {
 			expect(await readFile(resolve(compiledFolder, "meta", name))).toEqual(
 				await readFile(resolve(sourceFolder, "meta", name)),
@@ -3706,6 +3712,7 @@ describe("published Relay authority migration", () => {
 					"created_at",
 					"updated_at",
 					"worker_receipt",
+					"deployment",
 				].map((name) => `template_publications:${name}`),
 			);
 			expectedDelta.checks.push(

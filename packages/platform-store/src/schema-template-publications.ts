@@ -32,6 +32,8 @@ export const templatePublications = platformSchema.table(
 			.defaultNow()
 			.notNull(),
 		workerReceipt: jsonb("worker_receipt"),
+		// Run facts of the protected deploy that prepared a deployment-derived publication (workflow Spec §10.3.3).
+		deployment: jsonb("deployment"),
 	},
 	(t) => [
 		check(

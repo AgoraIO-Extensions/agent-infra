@@ -4,6 +4,12 @@ import { createTemplatePublicationServiceTransportV1 } from "@agent-infra/platfo
 
 const mountedFile = "/var/run/agent-infra/template-publication/publications.json";
 const reference = /^[A-Za-z0-9._~:-]{1,128}$/;
+// The production executor selects version-derived IDs only for an App whose module derives their bindings.
+export const deploymentDerivedBindings = true;
+// Contract TemplatePublicationDeploymentBindingV1; built from the binding schema so older images can load this module.
+const deploymentBinding = TemplatePublicationBindingV1Schema.omit({
+	validationRef: true, expectedPreviousPublicationId: true, operatorIds: true,
+});
 
 function invalid() {
 	throw new Error("TEMPLATE_PUBLICATION_CONFIGURATION_INVALID");
@@ -17,12 +23,33 @@ function serviceMaterial(binding, principalRef, {issuer, keyVersion, keyBase64})
 	return {principalRef, issuer, keyVersion, key, publicationId: binding.publicationId, deploymentRef: binding.deploymentRef};
 }
 
+// Workflow Spec §10.3.3: a catalog ID without its own row is bound by the deployment's standing identity.
+function deploymentRecord(doc, publicationId, catalog) {
+	const standing = doc.deployment;
+	const targets = catalog.filter((target) => target.publicationId === publicationId);
+	if (!standing || typeof standing !== "object" || targets.length !== 1 ||
+		(standing.revokedPublicationIds !== undefined && !Array.isArray(standing.revokedPublicationIds)) ||
+		standing.revokedPublicationIds?.includes(publicationId) || targets[0].deploymentRef !== standing.deploymentRef) invalid();
+	const [target] = targets;
+	const binding = {
+		...deploymentBinding.parse({
+			schemaVersion: 1, publicationId, deploymentRef: target.deploymentRef, catalogRevision: target.catalogRevision,
+			templateId: target.templateId, targetImageDigest: target.targetImageDigest, servicePrincipalRef: standing.principalRef,
+			authorizationRevision: standing.authorizationRevision, expiresAt: standing.expiresAt,
+		}),
+		authority: "deployment",
+	};
+	return { binding, material: serviceMaterial(binding, binding.servicePrincipalRef, standing),
+		completedStatusReader: standing.completedStatusReader };
+}
+
 // Read the projected Secret on each authenticated request so revocation and key rotation take effect.
-async function loadRecord(publicationId, file, read = readFile) {
+async function loadRecord(publicationId, file, read = readFile, catalog = []) {
 	try {
 		const doc = JSON.parse(await read(file, "utf8"));
 		if (doc.schemaVersion !== 1 || !Array.isArray(doc.publications) || doc.publications.length > 64) invalid();
 		const matches = doc.publications.filter((row) => row.binding?.publicationId === publicationId);
+		if (!matches.length && catalog.length) return deploymentRecord(doc, publicationId, catalog);
 		if (matches.length !== 1) invalid();
 		const row = matches[0];
 		const binding = TemplatePublicationBindingV1Schema.parse(row.binding);
@@ -35,13 +62,14 @@ async function loadRecord(publicationId, file, read = readFile) {
 	}
 }
 
-export function createApiPublicationConfiguration(file = mountedFile, read = readFile) {
+// The catalog is the Helm revision's selected publications; without it only explicit rows bind.
+export function createApiPublicationConfiguration(file = mountedFile, read = readFile, catalog = []) {
 	return {
-		loadBinding: async (id) => (await loadRecord(id, file, read)).binding,
+		loadBinding: async (id) => (await loadRecord(id, file, read, catalog)).binding,
 		serviceAuthentication: {
-			currentKey: async (id) => (await loadRecord(id, file, read)).material,
+			currentKey: async (id) => (await loadRecord(id, file, read, catalog)).material,
 			async completedStatusReader(id) {
-				const { binding, material: publisher, completedStatusReader: reader } = await loadRecord(id, file, read);
+				const { binding, material: publisher, completedStatusReader: reader } = await loadRecord(id, file, read, catalog);
 				if (!reader || typeof reader.expiresAt !== "string" || !(Date.parse(reader.expiresAt) > Date.now())) invalid();
 				const material = serviceMaterial(binding, reader.principalRef, reader);
 				if (material.principalRef === publisher.principalRef || material.key.equals(publisher.key)) invalid();
@@ -85,7 +113,7 @@ export function createTemplatePublicationImageAuthorization(catalog, file = moun
 		if (matches.length !== 1) return denied;
 		const [target] = matches;
 		try {
-			const { binding } = await loadRecord(target.publicationId, file);
+			const { binding } = await loadRecord(target.publicationId, file, readFile, catalog);
 			const now = new Date();
 			if (
 				!matchesCatalog(binding, target) ||
@@ -126,7 +154,7 @@ export async function createWorkerPublicationConfiguration(origin, catalog, file
 		const { templateId, publicationId, catalogRevision, targetImageDigest, deploymentRef } = target;
 		// The Worker may retain many older digests. Only this Helm revision's adopted target can report ready.
 		async function currentKey() {
-			const row = await loadRecord(publicationId, file);
+			const row = await loadRecord(publicationId, file, readFile, catalog);
 			if (!matchesCatalog(row.binding, target)) invalid();
 			return row.material;
 		}

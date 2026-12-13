@@ -899,6 +899,63 @@ test("rendered API and Worker modules use the release-pinned binding and signed 
 	unlinkSync(authorityFile);
 	await deniedImage();
 	assert.equal(events.length, 2);
+	// #5509 workflow Spec §10.3.3: a catalog ID without its own row is bound by the deployment's standing identity.
+	const standing = {
+		deploymentRef,
+		principalRef: "deployment-publisher",
+		issuer: "deployment",
+		keyVersion: "standing-v1",
+		keyBase64: randomBytes(32).toString("base64"),
+		authorizationRevision: "deployment-permit-1",
+		expiresAt: "2099-03-01T00:00:00.000Z",
+	};
+	const saveStanding = (deployment, rows = []) =>
+		writeFileSync(
+			authorityFile,
+			JSON.stringify({ schemaVersion: 1, publications: rows, deployment }),
+			{ mode: 0o600 },
+		);
+	const derivedImage = {
+		...imageRequest,
+		subjectRef: "template-publication:deployment-publisher",
+	};
+	saveStanding(standing);
+	assert.deepEqual(await api.loadBinding(publicationId), {
+		schemaVersion: 1,
+		publicationId,
+		deploymentRef,
+		catalogRevision,
+		templateId,
+		targetImageDigest,
+		servicePrincipalRef: "deployment-publisher",
+		authorizationRevision: "deployment-permit-1",
+		expiresAt: standing.expiresAt,
+		authority: "deployment",
+	});
+	const derivedDecision = await authorizeImage(derivedImage);
+	assert.equal(derivedDecision.status, "admitted");
+	assert.equal(derivedDecision.decisionRef, "deployment-permit-1");
+	assert.equal((await call("worker-ready")).status, 200);
+	assert.deepEqual(events.at(-1).principalRef, "deployment-publisher");
+	assert.equal(events.at(-1).keyVersion, "standing-v1");
+	// Only this Helm revision's catalog derives a binding.
+	await assert.rejects(api.loadBinding(staged.publicationId));
+	for (const wrong of [
+		{ revokedPublicationIds: [publicationId] },
+		{ revokedPublicationIds: publicationId },
+		{ deploymentRef: "other-installation" },
+		{ keyBase64: "short" },
+	]) {
+		saveStanding({ ...standing, ...wrong });
+		await assert.rejects(api.loadBinding(publicationId), JSON.stringify(wrong));
+		assert.deepEqual(await authorizeImage(derivedImage), {
+			status: "rejected",
+		});
+	}
+	// An explicit row still takes precedence over the standing identity.
+	saveStanding(standing, [row(binding, "v1")]);
+	assert.deepEqual(await api.loadBinding(publicationId), binding);
+	unlinkSync(authorityFile);
 });
 test("the deployment listener shares the Service and rejects Worker operations", () => {
 	const values = fixture(
@@ -931,6 +988,12 @@ test("the deployment listener shares the Service and rejects Worker operations",
 		proxy.data["nginx.conf"].split("listen 8444 ssl;")[1];
 	assert.match(deploymentListener, /status-automatic/);
 	assert.match(deploymentListener, /activate-automatic/);
+	// #5509: only the deploy executor's listener prepares deployment-derived publications.
+	assert.match(deploymentListener, /prepare-automatic/);
+	assert.doesNotMatch(
+		proxy.data["nginx.conf"].split("listen 8444 ssl;")[0],
+		/prepare-automatic/,
+	);
 	assert.match(deploymentListener, /\$request_method != GET/);
 	assert.match(deploymentListener, /\$request_method != POST/);
 	assert.doesNotMatch(deploymentListener, /worker-ready|run-automatic/);

@@ -153,14 +153,6 @@ flowchart LR
 或对 release 对象执行 `kubectl patch/replace` 绕过 chart。生产切换前使用独立验收 host，切换到
 生产 host 必须是具名 owner 窗口中的显式步骤，且以当前 cluster/namespace/release/source/CAS 回读为准。
 
-仅[工作流 Spec §10.3.3](SPEC-ai-native-development-workflow.md#1033-标准模板发布的管理员准备与前进发布)
-的管理员准备可沿受保护执行器的固定入口使用 `--no-hooks`，保留 `--atomic --wait`。
-该入口只升级当前已部署的同一 release，保持 App 版本、source、镜像 Digest（含 SDK）、API/Worker 配置和迁移历史不变。
-Plan 冻结已部署 revision、来源、已应用迁移证据和实际写集，Apply 在首笔写入前逐项复核。
-存在待执行迁移或必须运行的其他 hooks，或无法确认来源或迁移历史时拒绝。
-升级及原子失败回退的实际写入仅限受审的 Web 管理员 Exact 入口、对应 Web 滚动及必要的 Helm revision 记录。
-回退目标及写集须在首笔写入前确认。调用方只选择受审用途，执行器固定命令及参数。
-
 本部署单元与旧的 `agent-infra-d-ws-1103` lane 并行存在一段受控窗口。用户已确定 A1：切换不迁移旧 lane 的
 数据库、Agent、Session、消息、快照或 PVC；用户在新 lane 重新登录并重新创建资源。旧 lane 停用后保留 3–7 天，
 再由单独的下线决定处理，旧 namespace 的清理不属于新 lane 的升级或 rollback。Helm rollback 只恢复
@@ -1853,6 +1845,47 @@ Registry 准入，并通过既有发布服务身份签署本次就绪回执。AP
 发布资格的具名操作者决定是否按当前配置修订发起定向回滚。后续正式目录发布按 Agent
 当前镜像选择升级目标，已达目标摘要的 Agent 保留其修订。
 
+#### 具名 Claude Paseo 浏览器隔离候选
+
+获准的隔离预览槽位可为一个具名标准 Claude Agent 装配 `paseo-sdk-pod`，用于浏览器首次验收或复验。
+授权来自同槽受保护部署输入中的有限期候选 Scope。原始 `browser-conformance-candidate.json`
+只挂载给 Worker。现有部署 writer 核对同一 Scope 与正式采用记录后，为实际安装的 API 和
+Worker 派生只读的具名绑定投影。该投影绑定槽位、集群与安装 ID、namespace 及其 UID、具名
+Agent、标准 Claude 模板、预期 Agent 配置修订、实际传输、不可变镜像与 Browser declaration，
+以及已准入的公开 App 仓库与源码提交、镜像发布 run/attempt 和 Scope 的获准用户与截止时间。
+采用事实沿原部署记录保存。Platform DB 继续保存 Agent 配置与业务状态。
+
+部署在首次集群写入前核对输入的范围、来源和目标安装。在测量、采用及最终写入前按原围栏
+重新核对仍有效的输入。候选须复用现有普通预览的唯一 writer、App 与执行器模块来源资格、
+材料与 UID 围栏，以及标准模板模型、Registry、容量和网络门禁。测量 Job 须使用将装配的
+Paseo 镜像、模型配置及 Session 布局。正式单 Agent 模型证据须核对实际传输、真实终态与
+原有效期和尝试上限，并与容量、网络核验及不可变镜像的 Browser declaration 绑定到同一候选。
+安装完成须由原 Helm 发布记录与装配回读证明，核对采用记录及实际 API、Worker 配置。
+Native 或其它传输的记录、单项校验、静态声明或测试数据均不能代替该证明。浏览器现场结果
+另按 [§11.5](#115-browser-capability-边界) 取得。
+
+正式目录对同一模板和镜像仍只提供一个绑定。四模板默认发布继续采用 Claude Native，保留
+四模板验证对 Claude Paseo 的拒绝。候选仅在上述全部事实精确匹配且仍有效时，为具名
+Agent 选用该镜像的 Paseo 绑定。其余 Agent 依据正式目录解析。配置声明了候选却缺少授权或
+正式采用、声明重复或歧义、跨槽或跨主体、配置修订变化、来源或证据不符时，拒绝新候选准入。
+具名目标的候选核验失败不能触发 Native 降级。
+Owner、消息、模型、环境变量或浏览器请求无权选择传输。采用候选走原 Helm 部署，沿用原
+Agent 配置、目录与安装数据库的权威边界，禁止经旧单 Agent 镜像更新 SQL 或另设发布服务
+改变绑定。
+
+API 从安装的只读投影校验当前可信主体的资格、具名目标、权威 Agent 配置修订与有效期。
+Worker 独立复核同一已采用绑定及原 Scope，通过原 Runtime/Workload 修订和 fence 验证后，
+把实际传输及镜像冻结在现有 V4 模型投影及 Session 绑定。Host 核对 Worker 签发的作用域、原 Session/generation、
+Execution Grant 和 fence，按冻结的传输运行。绑定变化须按 [§10.2](#102-期望状态)
+和原 Workload 调谐核验有效 Runtime 输入，采用前一修订的就绪结论不能准入新绑定。
+已分配的 Session 和已受理的 Execution 继续按其原冻结投影识别。
+
+候选撤销、到期、采用失败或回滚后，拒绝新的候选 Session、Execution 与浏览器业务操作。
+经原流程验证的正式绑定仍可服务符合其准入条件的新会话。已有会话沿原传输、资源、身份与
+fence 读取结果、撤销或收口原操作。原绑定缺失或已不可恢复时，报告不可用并保留会话、
+持久记录、已知终态、`unknown` 与 fence。禁止把既有会话切到 Native、重放结果不明的操作，
+或把未能回读解释为失败、成功或未提交。恢复仍须满足原授权与受支持运行方式。
+
 #### 10.4.1 标准模板验证生命周期
 
 标准模板验证区分短期候选回执与当前登记的已采用验证结论。候选回执包含真实运行、模型
@@ -1931,13 +1964,13 @@ grant 公钥、端口转发与 Runtime V4 协议。
    不保留接收端。需要补测的 Apply 在创建预检 Pod 前，回收受保护预检 namespace `agent-infra` 中带
    `agent-infra.validation-scope=isolated-template-real-model` 的遗留 Pod，以 UID 为删除前置条件，只删除这类
    Pod；回收失败只记入回执，不阻断测量。
-4. 测量结果只由测量它的运行采用。正式完整 diff 通过、写前复检除模板 publication 是否已准备外全部重新通过后，
-   Apply 以同一次 CAS 把本运行通过的尝试标记为已采用，并把结果写入成功归档；管理员据此取得本次测量的
-   `validationRef` 准备 publication。采用核对尝试属于本运行且已通过、tuple 的 App source 与成功归档一致、归档中的
+4. 测量结果只由测量它的运行采用。正式完整 diff 通过、写前复检除模板发布核对外全部重新通过后，
+   Apply 以同一次 CAS 把本运行通过的尝试标记为已采用，并把结果写入成功归档；切换后 API 准备发布时据此计算验证引用。
+   采用核对尝试属于本运行且已通过、tuple 的 App source 与成功归档一致、归档中的
    容量回执与该尝试记录的摘要一致；镜像 Digest 与配置由 tuple 绑定。本运行新采用的候选按
    [10.4.1](#1041-标准模板验证生命周期) 在每次写入时以执行器时钟再核对，剩余有效期不足 60 秒即拒绝。任一不符，
    或完整 diff 与上述复检失败时，预检结果库保持原状；其他运行不能采用或恢复本运行未采用的结果，之后的运行按
-   第 2 条重测。采用不表示 publication 已准备或可以发布：写入 Helm 前仍须通过含 publication 已准备的完整复检与
+   第 2 条重测。采用不表示发布已可激活：写入 Helm 前仍须通过含模板发布核对的完整复检与
    针对正式清单的门禁，失败时不写 Helm，已采用的结果保留，之后的运行按原规则复用。
 5. 持久存储缺空间、不可读或版本冲突不能核实时，不得发起测量。旧成功归档仍按原规则验证。账本按版本化格式
    保存。执行器读到不认识的账本格式时以 `PREFLIGHT_ATTEMPT_STORE_INVALID` 拒绝，不需要补测、只复用已有结果的
@@ -1998,8 +2031,8 @@ ServiceAccount 与 NetworkPolicy 的身份与规则（`PREFLIGHT_NETWORK_DRIFT`�
 Owner restart 或受控单 Agent 发布代替。模板验证结论仍只按 [10.4.1](#1041-标准模板验证生命周期)
 采用；本节定义的是采用之后的发布执行，不给验证器增加发布权限。
 
-**触发与权威。** 部署发布流程在切换目录前，经受保护的 Platform 运维入口准备版本化
-发布记录；Platform DB 是发布授权状态、进度和结果的权威，部署配置仍是模板目录及镜像政策的来源。
+**触发与权威。** 同一次部署运行先核对每个新发布的绑定再切换目录，切换后由部署执行器经受保护的
+Platform 运维入口准备版本化发布记录，再激活；Platform DB 是发布授权状态、进度和结果的权威，部署配置仍是模板目录及镜像政策的来源。
 记录固定 deployment/安装身份、目录修订、template ID、release ID、目标不可变 Digest、
 已采用验证来源及规范化发布摘要，不从 Kubernetes 当前镜像推导目标。
 API 与 Worker 都回读并接受同一目录修订及目标绑定后，部署流程按原记录 CAS 激活发布，
@@ -2007,12 +2040,18 @@ API 与 Worker 都回读并接受同一目录修订及目标绑定后，部署�
 切换后响应丢失、部署进程退出或 Worker 重启，均核对并恢复原记录，不能只依赖一次内存回调。
 输入未准备、两端目录不一致或验证/目标无法确认时不记激活成功，也不宣布部署升级闭环完成。
 
-**授权与执行身份。** 自动发布授权由真实身份入口解析的 active 系统管理员批准；该主体
-还须具备当前部署的模板发布运维资格。批准固定本次 deployment、目录修订、模板、目标
-Digest、执行服务身份及授权修订/有效期，不是对任意 Agent 配置的通用委托。
-自动执行者是部署绑定的专用服务身份，不能伪造批准人的用户会话、IdentityContext 或角色。
-批准与撤销经同一受保护运维入口持久保存授权修订；服务身份的签发方、验证身份与撤销状态
-由受信部署身份 Adapter 提供，不能从业务请求、Pod 标签或审批引用字符串推断。
+**授权与执行身份。** 受保护的生产 `deploy` 即授权该版本官方模板的自动发布，不需要人工批准
+（[开发工作流 §10.3.3](SPEC-ai-native-development-workflow.md#1033-标准模板自动发布)）。部署执行器以
+部署级常设发布身份签名请求准备；API 只接受其已部署目录中的发布 ID 与目标，按模板当前就绪状态计算验证引用，
+以当前目录中该模板的发布为前一发布 ID，并在发布记录与审计中记录派单运行、attempt、审批结果与版本；同 ID 重试保留首次准备的事实。
+发布记录固定本次 deployment、目录修订、模板、目标 Digest、执行服务身份、授权修订/有效期、验证引用与
+前一发布 ID，不是对任意 Agent 配置的通用委托。由管理员经 Exact 入口准备的记录（隔离安装及既有记录）
+仍须批准人由真实身份入口解析为 active 系统管理员、列在操作人名单中并具备当前部署的模板发布运维资格。
+自动执行者是部署绑定的专用服务身份，不能伪造用户会话、IdentityContext 或角色。
+常设身份与既有逐 ID 绑定由集群安装方供给在 Helm 外部管理的发布授权 Secret 中；常设身份列入
+`revokedPublicationIds` 的发布或移除常设身份后，API 拒绝相应发布的请求。常设身份推导的记录准备后，每次请求都复核当前常设身份：
+授权修订须与记录相同，常设身份与记录都未到期；过期后的完成摘要只经独立的完成状态读取者读取。服务身份的签发方、
+验证身份与撤销状态由受信部署身份 Adapter 提供，不能从业务请求、Pod 标签或审批引用字符串推断。
 跨进程请求沿受认证且保密的内部传输，校验签发方、audience、用途、时间、唯一请求引用、
 keyVersion、部署安装身份及发布绑定；原 key 的结果核实不免除当前认证与授权。
 身份材料只在发布控制面持有，不交给 Agent、模型、浏览器、Runtime 或业务 Grant。
@@ -2021,7 +2060,7 @@ Core 通过独立的 `standard_template.auto_publish` 用途取得受限 authori
 发布用例的准入和事务；人工 V1 入口仍要求原真实管理员及精确单 Agent binding。
 服务身份不调用普通 Owner update，也不能消费人工入口的 authority 或修改模型、Secret、
 Owner、可用范围、渠道及其他配置。每批认领、每个目标准入以及 Registry 返回后的提交前，
-重新核对执行服务、批准人当前账号及运维资格、授权修订/期限、当前有效目录与发布记录；
+重新核对执行服务、授权修订/期限、当前有效目录与发布记录，管理员准备的记录另核对批准人当前账号及运维资格；
 目录不可用、身份停用、资格撤销、授权超期或绑定变化一律拒绝继续提交，不缓存一次通过的授权。
 提交事务以发布授权/目录修订及 Agent 原修订 CAS，不能在复核后跨撤销或被取代的发布提交。
 
@@ -3066,6 +3105,7 @@ Browser Capability 复用 Platform Conversation Contract、Session-owned Sandbox
 - 生产接收路径复用 signed readiness binding：Worker 只从已准入 Runtime Manifest 注入可选 Browser declaration；RuntimeHost readiness 返回当前 Sandbox probe 的 provenance/receipt，并以同一 Agent、workload revision、fence 和 immutable image digest 交给 Host assembly。嵌套 declaration/evidence 必须按结构比较回读，不能按对象引用或调用方字段判断一致；任一 binding、声明、probe、receipt 或镜像不一致都 fail closed。
 - 具体 Agent 的 Browser projection 由 Worker 持久化在 verified Workload reconciliation state。API 通过既有 presentation snapshot 核对 Agent、Runtime、Workload 修订和 fence，过期或缺失时返回明确不可用状态。API 不直连 RuntimeHost，也不把客户端、Owner、env 或 prompt 字段作为能力来源。
 - 标准模板的首次验收及回执过期后的复验，在部署负责人控制的隔离候选安装中进行。该安装只向获授权的测试用户开放。用户在同一候选发布上从普通 Web 创建会话，按实际 Manifest、当前 Sandbox 探测与原会话授权完成各项操作并生成回执。验收范围由部署侧绑定到候选安装及发布，常规客户端无权选择或扩大该范围。正式安装取得有效回执后方可开放对应模板的浏览器。
+- 具名 Claude Paseo 候选沿原会话授权与签名探测接入浏览器。Worker 在授予候选会话的浏览器能力前，核对真实测试用户、原会话和实际装配与候选发布一致。候选现场回执须记录 Claude Query 经 Paseo MCP 到本 Session browser 的路径及相应的签名探测。候选范围只用于现场取证，正式目录仍须按下述发布采纳门禁判定浏览器状态。绑定选择、有效期和会话收口见 [§10.4](#具名-claude-paseo-浏览器隔离候选)。
 - 标准模板的浏览器验收由现有部署流程采纳，通过既有只读角色配置提供。部署从独立发布清单 `deploymentRelease` 读取源码提交、工作流运行 ID、尝试号、目标平台及各模板镜像摘要。逐模板校验原始回执中的发布与镜像、Chromium 和 Playwright 版本、能力修订、原 Agent、会话、执行和各项检查的证据摘要。采纳记录将原回执摘要与同次现场核实的 Runtime 路径和 Browser declaration 摘要关联。摘要覆盖实际操作集及完整策略，包括域、资源限制、接管和副作用确认规则。验证时间与有效期取自该次验收。
 - 目录按当前发布和已准入安装配置核对上述证据。只有该模板的全部检查通过、各项绑定一致且证据有效时才显示浏览器可用。四模板整体通过需要同一发布的四份完整回执。检查失败、受阻或待核实时保留该项状态和脱敏原因。其他模板须凭各自的完整回执判定通过。共同发布清单无法核实时，整批均不可用。
 - 普通 Web 读取版本化部署配置 API，在同一模板目录分别展示 Agent 创建资格和浏览器状态。新版本逐模板返回可用操作或脱敏原因，覆盖模板未登记、缺少回执、读取失败、绑定不符、过期和检查未通过。V2 客户端继续读取原响应格式。正式安装的服务端对新发起的每类操作检查该模板的当前采纳结果，包括文件、接管以及经用户确认的外部副作用。具体 Agent 还须满足当前 Sandbox 的签名探测、Manifest 和原会话操作授权。已发起操作的撤销、交回和只读核对沿用原契约。
@@ -6088,7 +6128,6 @@ main 提交的 `deploy/ack/chart`，values 来自部署仓库的环境数据与�
 `agent-infra` release；具体用法见[生产部署执行器说明](../../deploy/ack/PRODUCTION-DEPLOY.md)。
 
 生产安装与升级按 chart 声明在应用 rollout 前执行 Platform 与 Directory 迁移 hooks。
-仅 [§4.1.1](#411-正式-helm-native-部署单元) 的管理员准备适用固定例外，并按该条款核对升级和原子回退的写入范围。
 升级失败由 Helm 的 `--atomic` 恢复该 release 的上一版；owner 仍须回读 release、Pod、镜像、配置 Secret UID/RV 和迁移状态，不能把
 rollback 当作旧 lane 数据恢复。当前 lane 的 A1 数据不进入新 release，旧 lane 停用后的 3–7 天保留窗口由单独的
 下线流程负责。任何需要生产 host、DNS、外部 Connection 或业务验收的步骤都属于现场 owner 门禁，不由源码 PR 代签。
