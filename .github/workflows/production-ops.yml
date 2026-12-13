@@ -7,14 +7,14 @@ on:
         description: One-off production operation
         required: true
         type: choice
-        options: [publication-identity, read-log]
+        options: [publication-identity, read-log, diagnose]
       log:
         description: read-log only; deploy-log-<run>-<attempt>-<plan|apply>
         required: false
         type: string
         default: ""
       recipient:
-        description: read-log only; the dispatcher's RSA public key (SPKI DER, base64) the log is sealed to
+        description: read-log and diagnose; the dispatcher's RSA public key (SPKI DER, base64) the output is sealed to
         required: false
         type: string
         default: ""
@@ -61,12 +61,7 @@ jobs:
           if [[ "$TASK" == read-log ]]; then
             exec node deploy/ack/production-ops.ts read-log "$LOG_NAME" "$RECIPIENT"
           fi
+          if [[ "$TASK" == diagnose ]]; then
+            exec node deploy/ack/production-ops.ts diagnose "$RECIPIENT"
+          fi
           exec node deploy/ack/production-ops.ts "$TASK"
-      - name: Upload sealed output
-        if: ${{ always() && inputs.task == 'read-log' }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v4.6.2
-        with:
-          name: production-ops-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/production-ops/
-          if-no-files-found: ignore
-          retention-days: 1

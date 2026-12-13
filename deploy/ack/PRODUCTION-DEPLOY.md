@@ -186,8 +186,9 @@ gh workflow run production-ops.yml --ref main -f task=publication-identity
 ```
 
 它读取现有授权 Secret，取全部已有行共同的 `deploymentRef`，在内存中生成两组新密钥，按原 `resourceVersion` 条件写回并回读，
-只输出 `ok` 与到期时间；已有有效的 `deployment` 时不改动。`task=read-log` 把一份受保护部署日志用派发者给出的 RSA 公钥
-（SPKI DER 的 base64，`recipient` 输入）加密后作为保留一天的制品上传，私钥只在派发者本机解密。
+只输出 `ok` 与到期时间；已有有效的 `deployment` 时不改动。`task=read-log` 把一份受保护部署日志、`task=diagnose` 把生产
+namespace 的 Helm revision 状态、工作负载就绪、Warning 事件与未就绪 Pod 日志，用派发者给出的 RSA 公钥（SPKI DER 的 base64，
+`recipient` 输入）加密后以 `SEALED` 行写入运行日志，私钥只在派发者本机解密。
 
 ### 停止发布
 
