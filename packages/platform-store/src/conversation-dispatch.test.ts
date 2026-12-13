@@ -12642,12 +12642,14 @@ describe("idle Session Sandbox upgrade (#1523)", () => {
 				expect(await dispatchState(work)).toMatchObject({
 					execution_status: executionStatus,
 				});
-				const originalPolicy = saved.sandboxResource?.policy;
-				if (!originalPolicy) throw new Error("Expected original policy");
+				const original = saved?.sandboxResource;
+				const originalPolicy = original?.policy;
+				if (!original || !originalPolicy)
+					throw new Error("Expected original policy");
 				const scope = {
 					...policy,
 					databaseUrl,
-					agentId: saved.sandboxResource!.sandbox.agentId,
+					agentId: original.sandbox.agentId,
 					configurationRevision: originalPolicy.configurationRevision,
 					imageDigest: originalPolicy.imageDigest,
 				};
