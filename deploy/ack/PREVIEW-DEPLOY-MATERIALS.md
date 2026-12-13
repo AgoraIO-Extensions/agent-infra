@@ -81,6 +81,7 @@ Worker 根据实际 Prepare run/attempt、当前用户和模板 digest 复核。
 
 具名 Claude Paseo 浏览器候选的部署装配、正式采用与回滚要求见
 [工程 Spec §10.4](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#具名-claude-paseo-浏览器隔离候选)。
+同槽撤销使用该节规定的撤销完成证据。只提交材料或完成 Helm rollout 时，发布仍待核实。
 实际支持入口由 [#5559](https://github.com/AgoraIO-Extensions/agent-infra/issues/5559) 交付。
 
 File Exchange 根据已投影的 `storage.credentialsFile` 读取对应文件，省略时由预览的 API 进程
