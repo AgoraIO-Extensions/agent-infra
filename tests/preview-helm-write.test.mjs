@@ -565,11 +565,28 @@ PODS
 	);
 });
 
-for (const resume of [false, true]) {
-	test(`Claude withdrawal ${resume ? "resumes before the first Helm write" : "first upgrades with the production wrapper"}`, async (t) => {
+for (const resume of [false, "before write", "after atomic rollback"]) {
+	test(`Claude withdrawal ${resume ? `resumes ${resume}` : "first upgrades with the production wrapper"}`, async (t) => {
 		const f = fixture(t, "p2", "", undefined, "omitted");
 		const source = { branch: "topic/helm-fence", sourceSha: f.sourceSha };
+		const priorRevision = resume === "after atomic rollback" ? 4 : 2;
+		const nextRevision = priorRevision + 1;
 		const origin = { ...source, slot: "p2", runId: "42", attempt: "1" };
+		const bytes = Buffer.from("fixture evidence");
+		const file = bytes.toString("base64");
+		const files = Object.fromEntries(
+			["codex", "claude", "opencode", "pi"].flatMap((id) => [
+				["api/template-validation-" + id + ".json", file],
+				["evidence/template-validation/" + id + "/preflight.json", file],
+				["evidence/template-validation/" + id + "/candidate.json", file],
+			]),
+		);
+		files["worker/execution-capacity-profiles.json"] = file;
+		files[
+			"evidence/capacity/" +
+				createHash("sha256").update(bytes).digest("hex") +
+				".json"
+		] = file;
 		const record = {
 			scope: {
 				namespace: "agent-infra-preview-p2",
@@ -577,10 +594,13 @@ for (const resume of [false, true]) {
 				validUntil: 1234,
 			},
 			target: source,
-			writer: { runId: "42", attempt: "1" },
+			writer: { runId: resume ? "41" : "42", attempt: "1" },
 			revision: 3,
 			priorRevision: 2,
-			archive: "original-archive",
+			archive: pack(
+				{ source: f.sourceSha, capacity: "c".repeat(64), files },
+				[],
+			),
 			manifestSha256: createHash("sha256").update("").digest("hex"),
 		};
 		const original = {
@@ -598,9 +618,15 @@ for (const resume of [false, true]) {
 					upgraded
 						? [
 								{ status: "superseded", revision: 2 },
-								{ status: "deployed", revision: 3 },
+								{ status: "deployed", revision: nextRevision },
 							]
-						: [{ status: "deployed", revision: 2 }],
+						: priorRevision === 4
+							? [
+									{ status: "superseded", revision: 2 },
+									{ status: "failed", revision: 3 },
+									{ status: "deployed", revision: 4 },
+								]
+							: [{ status: "deployed", revision: 2 }],
 				);
 			if (args[1] === "values") {
 				return JSON.stringify(
@@ -608,7 +634,7 @@ for (const resume of [false, true]) {
 						? {
 								previewSlot: origin,
 								deploymentRelease: measuredRelease,
-								deploymentPreflightResults: "original-archive",
+								deploymentPreflightResults: record.archive,
 							}
 						: original,
 				);
@@ -634,13 +660,18 @@ for (const resume of [false, true]) {
 				readPendingClaudePaseoWithdrawal: () => (resume ? record : undefined),
 				readInstalledClaudePaseoScope: (values) =>
 					values?.configuration?.worker?.["browser-conformance-candidate.json"],
-				captureClaudePaseoWithdrawal: () => record,
+				captureClaudePaseoWithdrawal: ({ priorRevision }) => ({
+					...record,
+					priorRevision,
+					revision: priorRevision + 1,
+				}),
 				watchClaudePaseoSignerExit: () => ({
 					result: Promise.resolve("2026-12-01T00:00:00Z"),
 					stop() {},
 				}),
 				readClaudePaseoWithdrawalHosts: () => sealed,
-				deployedPreviewRevision: () => (upgraded ? 3 : 2),
+				deployedPreviewRevision: () =>
+					upgraded ? nextRevision : priorRevision,
 				measurePreviewTemplatePreflight: ({ release, work }) => {
 					assert.equal(
 						resume,
@@ -653,7 +684,7 @@ for (const resume of [false, true]) {
 					return archivePath;
 				},
 				verifyPreviewPreflight(_slot, rev) {
-					assert.equal(rev, 3);
+					assert.equal(rev, nextRevision);
 				},
 				updateSlot(phase, _ns, _release, env, _executor, _version, revision) {
 					if (phase === "values") return { previewSlot: origin };
@@ -663,8 +694,15 @@ for (const resume of [false, true]) {
 							JSON.parse(env.AGENT_INFRA_PREVIEW_WITHDRAWAL),
 							record,
 						);
+					if (phase === "withdrawal-prepare")
+						assert.deepEqual(JSON.parse(env.AGENT_INFRA_PREVIEW_WITHDRAWAL), {
+							...record,
+							priorRevision,
+							revision: nextRevision,
+							installationWriter: { runId: "42", attempt: "1" },
+						});
 					if (phase === "reconcile") {
-						assert.equal(revision, 3);
+						assert.equal(revision, nextRevision);
 						assert.equal(env.AGENT_INFRA_PREVIEW_WITHDRAWAL_HOSTS, sealed);
 					}
 					return phase;
@@ -672,12 +710,16 @@ for (const resume of [false, true]) {
 			},
 			{ helm },
 		);
-		assert.deepEqual(rollout, { revision: 3, sourceSha: f.sourceSha });
+		assert.deepEqual(rollout, {
+			revision: nextRevision,
+			sourceSha: f.sourceSha,
+		});
 		assert.deepEqual(
 			f.phase.filter((event) =>
 				[
 					"helm-start",
 					"withdrawal-resume",
+					"withdrawal-prepare",
 					"upgrade",
 					"withdrawal-exit",
 					"test",
@@ -686,7 +728,9 @@ for (const resume of [false, true]) {
 				].includes(event),
 			),
 			[
-				resume ? "withdrawal-resume" : "helm-start",
+				...(resume
+					? ["withdrawal-resume", "withdrawal-prepare"]
+					: ["helm-start"]),
 				"upgrade",
 				"withdrawal-exit",
 				"test",

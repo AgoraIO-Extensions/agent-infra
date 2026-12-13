@@ -259,11 +259,15 @@ export function decodePersistedWorkloadStateV1(
 		"fence",
 		"cleanupInterrupted",
 		"restartWorkspaceAdoption",
+		"attemptedDeploymentBinding",
 		"capabilities",
 		"lastFailure",
 	];
 	if (
 		required.some((key) => !Object.hasOwn(value, key)) ||
+		(value.attemptedDeploymentBinding !== undefined &&
+			(typeof value.attemptedDeploymentBinding !== "string" ||
+				!/^[a-f0-9]{64}$/u.test(value.attemptedDeploymentBinding))) ||
 		Object.keys(value).some(
 			(key) => !required.includes(key) && !optional.includes(key),
 		)

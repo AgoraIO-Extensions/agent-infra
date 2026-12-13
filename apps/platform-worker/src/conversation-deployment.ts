@@ -775,8 +775,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 					observation.status !== "ready"
 				)
 					throw new Error("Original Claude Paseo Session is unavailable");
-				let businessRenewalValidUntil: number | undefined;
-				if (input.command === "execution.renew") {
+				const currentBrowserDeadline = async () => {
 					const active = workload.claudePaseoCandidate;
 					const original = browser.modelBinding.claudePaseoScope;
 					if (
@@ -795,10 +794,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 							isDeepStrictEqual(binding, browser.modelBinding),
 						)
 					)
-						throw new ConversationRuntimeHostError(
-							"RUNTIME_CANDIDATE_RENEWAL_REVOKED",
-							true,
-						);
+						return undefined;
 					const binding = {
 						agentId: sandbox.agentId,
 						sessionId: sandbox.sessionId,
@@ -819,12 +815,19 @@ export function createProductionConversationRuntimeResolverV2(options: {
 						release.validUntil <= Date.now() ||
 						release.validUntil > original.validUntil
 					)
-						throw new ConversationRuntimeHostError(
-							"RUNTIME_CANDIDATE_RENEWAL_REVOKED",
-							true,
-						);
-					businessRenewalValidUntil = release.validUntil;
-				}
+						return undefined;
+					return release.validUntil;
+				};
+				const renew = input.command === "execution.renew";
+				const businessStatus =
+					input.command === "session.status" && input.purpose === "business";
+				const businessRenewalValidUntil =
+					renew || businessStatus ? await currentBrowserDeadline() : undefined;
+				if (renew && businessRenewalValidUntil === undefined)
+					throw new ConversationRuntimeHostError(
+						"RUNTIME_CANDIDATE_RENEWAL_REVOKED",
+						true,
+					);
 
 				const pod = observation.resources.find(
 					(resource) => resource.kind === "Pod",
@@ -895,7 +898,8 @@ export function createProductionConversationRuntimeResolverV2(options: {
 					...(businessRenewalValidUntil === undefined
 						? {}
 						: { businessRenewalValidUntil }),
-					...(input.command === "session.status"
+					...(input.command === "session.status" &&
+					businessRenewalValidUntil === undefined
 						? { originalStatusOnly: true as const }
 						: {}),
 					connectionConsumer,

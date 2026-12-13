@@ -9,7 +9,7 @@ import { installBrowserSite, previewBrowserSiteNeedsRetirement, projectBrowserSi
 import { verifyPreviewBrowserSite, type BrowserSiteEvidence } from "./preview-browser-acceptance-evidence.ts";
 import { previewImagePullContext } from "./preview-render-values.ts";
 import { previewChartDocuments, renderPreviewChart, verifyClaudePaseoRoleProjection } from "./preview-chart.ts";
-import { captureClaudePaseoWithdrawal, readClaudePaseoWithdrawalHosts, readPendingClaudePaseoWithdrawal, readInstalledClaudePaseoScope, readClaudePaseoSignerExit, watchClaudePaseoSignerExit, type ClaudePaseoWithdrawal } from "./preview-claude-paseo-withdrawal.ts";
+import { captureClaudePaseoWithdrawal, readClaudePaseoWithdrawalHosts, readPendingClaudePaseoWithdrawal, readInstalledClaudePaseoScope, readClaudePaseoSignerExit, watchClaudePaseoSignerExit, restoreClaudePaseoWithdrawalArchive, type ClaudePaseoWithdrawal } from "./preview-claude-paseo-withdrawal.ts";
 import { previewClusterInventory } from "./preview-cluster-objects.ts";
 import { deployedPreviewRevision, loadPreviewLane, verifyPreviewPreflight, type PreviewInstallationSlot } from "./preview-installation.ts";
 import type { PreviewMaterialProjection } from "./preview-material.ts";
@@ -90,8 +90,9 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 			record.revision === deployedPreviewRevision(slot), withdrawalError);
 		const values = JSON.parse(helm(["get", "values", release, ...namespaceArgs, "--revision", String(record.revision), "-o", "json"]));
 		const origin = values.previewSlot;
+		const installationWriter = record.installationWriter ?? record.writer;
 		assert(values.deploymentPreflightResults === record.archive && origin?.slot === selected && origin.branch === record.target.branch && origin.sourceSha === record.target.sourceSha &&
-			origin.runId === record.writer.runId && origin.attempt === record.writer.attempt && !values.bootstrap?.databaseOnly &&
+			origin.runId === installationWriter.runId && origin.attempt === installationWriter.attempt && !values.bootstrap?.databaseOnly &&
 			!["api", "worker"].some(role => ["browser-conformance-candidate.json", "claude-paseo-candidate-binding.json"]
 				.some(key => Object.hasOwn(values.configuration?.[role] ?? {}, key))), withdrawalError);
 		return values;
@@ -119,20 +120,35 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 		mutationEnv.AGENT_INFRA_PREVIEW_WITHDRAWAL_HOSTS = record.hostSet;
 	};
 	const pending = selected !== "p1" && readPendingClaudePaseoWithdrawal(namespace, kube);
-	const verifyOriginalSigner = (record: ClaudePaseoWithdrawal) => {
+	const valuesAt = (revision: number) =>
+		JSON.parse(helm(["get", "values", release, ...namespaceArgs, "--revision", String(revision), "-o", "json"]));
+	const manifestAt = (revision: number) =>
+		helm(["get", "manifest", release, ...namespaceArgs, "--revision", String(revision)]);
+	const verifyOriginalSigner = (record: ClaudePaseoWithdrawal, revision: number) => {
 		checkState();
 		assertMaterialsCurrent?.();
-		assert(!record.exit && !record.hostSet && record.priorRevision === deployedPreviewRevision(slot) &&
+		assert(!record.hostSet && revision === deployedPreviewRevision(slot) &&
 			record.target.branch === target.source.branch && record.target.sourceSha === target.source.sha, withdrawalError);
 		const history = JSON.parse(helm(["history", release, ...namespaceArgs, "--max", "10", "-o", "json"]));
 		assert(Array.isArray(history) && history.length > 0 &&
-			history.every(row => Number.isSafeInteger(row.revision) && row.revision <= record.priorRevision) &&
+			history.every(row => Number.isSafeInteger(row.revision) && row.revision <= revision) &&
 			history.filter(row => row.status === "deployed").length === 1 &&
-			history.some(row => row.revision === record.priorRevision && row.status === "deployed"), withdrawalError);
-		const current = JSON.parse(helm(["get", "values", release, ...namespaceArgs, "--revision", String(record.priorRevision), "-o", "json"]));
+			history.some(row => row.revision === revision && row.status === "deployed"), withdrawalError);
+		const current = valuesAt(revision);
+		const rolledBack = revision !== record.priorRevision;
+		if (rolledBack) {
+			assert(revision === record.revision + 1 &&
+				history.some(row => row.revision === record.revision && row.status === "failed") &&
+				history.some(row => row.revision === record.priorRevision && row.status === "superseded") &&
+				isDeepStrictEqual(current, valuesAt(record.priorRevision)) &&
+				manifestAt(revision) === manifestAt(record.priorRevision), withdrawalError);
+		}
 		const observed = captureClaudePaseoWithdrawal({ ...record.target, current, namespace, namespaceUid,
-			priorRevision: record.priorRevision, writer: record.writer, archive: record.archive, manifestSha256: record.manifestSha256, kube });
-		assert(isDeepStrictEqual(observed, record), withdrawalError);
+			priorRevision: revision, writer: record.writer, archive: record.archive, manifestSha256: record.manifestSha256, kube });
+		const sameWorker = isDeepStrictEqual(observed.worker, record.worker) && isDeepStrictEqual(observed.replicaSet, record.replicaSet);
+		assert(isDeepStrictEqual(observed.scope, record.scope) && observed.deploymentUid === record.deploymentUid &&
+			(sameWorker ? !record.exit : rolledBack && (record.exit || readClaudePaseoSignerExit(record, kube))), withdrawalError);
+		return observed;
 	};
 	const claimWithdrawal = (record: ClaudePaseoWithdrawal) => {
 		version = updateSlot("withdrawal-resume", namespace, release, {
@@ -140,13 +156,15 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 		}) as string;
 		assert(typeof version === "string" && version, withdrawalError);
 	};
-	const pendingInstall = pending && deployedPreviewRevision(slot) === pending.priorRevision ? pending : undefined;
-	if (pendingInstall) {
-		assert(!recovery && !browserSite, withdrawalError);
-		verifyOriginalSigner(pendingInstall);
-		claimWithdrawal(pendingInstall);
-		Object.assign(provenance.previewSlot, pendingInstall.writer);
+	const currentRevision = pending ? deployedPreviewRevision(slot) : undefined;
+	let pendingInstall: ClaudePaseoWithdrawal | undefined;
+	if (pending && currentRevision !== pending.revision) {
+		assert(!recovery && !browserSite && currentRevision !== undefined, withdrawalError);
+		pendingInstall = verifyOriginalSigner(pending, currentRevision);
+		claimWithdrawal(pending);
+		pendingInstall = { ...pendingInstall, installationWriter: hostedWriter(mutationEnv) };
 	}
+
 	if (pending && !pendingInstall) {
 		assert(!recovery && !browserSite, withdrawalError);
 		const values = checkWithdrawal(pending);
@@ -215,6 +233,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 	if (pendingInstall) {
 		archive = join(work, "preview-withdrawal-planned-archive");
 		writeFileSync(archive, pendingInstall.archive, { flag: "wx", mode: 0o600 });
+		restoreClaudePaseoWithdrawalArchive(slot.laneRoot, selected, pendingInstall.target.sourceSha, pendingInstall.archive);
 	} else {
 		bootstrapPreviewRegistryPull(pullSecret, staged.documents, kube);
 		assertMaterialsCurrent?.();
@@ -282,7 +301,15 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 			version = fenced;
 		} else {
 			assert(!plan.length && !candidateBinding, withdrawalError);
-			verifyOriginalSigner(pendingInstall);
+			assert(pending, withdrawalError);
+			assert(isDeepStrictEqual(
+				{ ...verifyOriginalSigner(pending, pendingInstall.priorRevision), installationWriter: pendingInstall.installationWriter },
+				pendingInstall,
+			), withdrawalError);
+			version = updateSlot("withdrawal-prepare", namespace, release, {
+				...mutationEnv, AGENT_INFRA_PREVIEW_WITHDRAWAL: JSON.stringify(pendingInstall),
+			}, undefined, version) as string;
+			assert(typeof version === "string" && version, withdrawalError);
 		}
 		const targetArgs = ["upgrade", "--install", release, chart, ...namespaceArgs, ...final.valuesArgs,
 			...(fixture ? ["--set-json", "browserAcceptanceSite=null"] : []),

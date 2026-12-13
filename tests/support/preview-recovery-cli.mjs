@@ -305,6 +305,10 @@ export function servePreviewRecovery(path) {
 					: "export const verifyPreviewPullImages = () => {};",
 			);
 			writeFileSync(
+				join(ack, "preview-claude-paseo-withdrawal.ts"),
+				"export const readPendingClaudePaseoWithdrawal = () => undefined;",
+			);
+			writeFileSync(
 				join(ack, "preview-helm-write.ts"),
 				`export { applyPreviewHelm } from "${import.meta.url}";`,
 			);

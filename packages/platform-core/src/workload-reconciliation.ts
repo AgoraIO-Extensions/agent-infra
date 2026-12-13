@@ -167,6 +167,8 @@ export interface WorkloadReconciliationStateV1 {
 	/** Management-owned fencing token; independent from the local Workload revision. */
 	readonly fence: number;
 	readonly phase: WorkloadPhaseV1;
+	/** Deployment binding whose bounded preflight/apply budget this input has used. */
+	readonly attemptedDeploymentBinding?: string;
 	readonly candidate: WorkloadVersionV1;
 	readonly verified: WorkloadVersionV1 | null;
 	readonly verifiedRevision: number | null;
@@ -401,6 +403,9 @@ export type WorkloadObservationV1 =
 export interface WorkloadRuntimePortV1 {
 	/** Installed deployment facts can require another preflight at the current Agent configuration. */
 	deploymentBindingChanged?(state: WorkloadReconciliationStateV1): boolean;
+	deploymentBindingFingerprint?(
+		state: WorkloadReconciliationStateV1,
+	): string | undefined;
 	/** Pure check of the retained deployment against the current public route policy. */
 	rollbackRouteCompatible?(state: WorkloadReconciliationStateV1): boolean;
 	capabilities(
@@ -556,31 +561,34 @@ export function createWorkloadReconciliationV1(dependencies: {
 				const { management, configuration } = input;
 				if (!Number.isSafeInteger(management.fence) || management.fence < 1)
 					throw new Error("Workload fence is unavailable");
-				let state = input.state;
+				let startingState = input.state;
 				const stopped =
 					management.desiredState === "stopped" ||
 					management.status === "disabled";
 				if (
-					!state ||
-					state.sourceConfigurationRevision !== configuration.revision ||
-					state.sourceLifecycleRevision !== management.workloadRevision ||
-					state.fence !== management.fence
+					!startingState ||
+					startingState.sourceConfigurationRevision !==
+						configuration.revision ||
+					startingState.sourceLifecycleRevision !==
+						management.workloadRevision ||
+					startingState.fence !== management.fence
 				) {
 					const restartWorkspaceAdoption =
 						!stopped &&
 						management.status === "available" &&
 						configuration.source.kind === "standard" &&
-						state &&
-						management.workloadRevision > state.sourceLifecycleRevision &&
-						management.fence > state.fence;
+						startingState &&
+						management.workloadRevision >
+							startingState.sourceLifecycleRevision &&
+						management.fence > startingState.fence;
 					const supersedesUnverifiedCandidate =
-						state &&
-						state.candidate.deployment !== null &&
-						(state.candidate.configuration.revision !==
-							state.verified?.configuration.revision ||
+						startingState &&
+						startingState.candidate.deployment !== null &&
+						(startingState.candidate.configuration.revision !==
+							startingState.verified?.configuration.revision ||
 							hasUnverifiedWorkloadSecretRecoveryV1(
-								state.candidate,
-								state.verified,
+								startingState.candidate,
+								startingState.verified,
 							)) &&
 						[
 							"closing",
@@ -588,21 +596,22 @@ export function createWorkloadReconciliationV1(dependencies: {
 							"observing",
 							"activating",
 							"promoting",
-						].includes(state.phase);
+						].includes(startingState.phase);
 					if (
-						state &&
-						(state.phase === "cleaning" ||
+						startingState &&
+						(startingState.phase === "cleaning" ||
 							hasUnverifiedWorkloadSecretRecoveryV1(
-								state.candidate,
-								state.verified,
+								startingState.candidate,
+								startingState.verified,
 							) ||
-							(!state.rollback && supersedesUnverifiedCandidate))
+							(!startingState.rollback && supersedesUnverifiedCandidate))
 					) {
 						const {
 							certificateWait: _,
 							restartWorkspaceAdoption: __,
+							attemptedDeploymentBinding: ___,
 							...retained
-						} = state;
+						} = startingState;
 						const interruptedState: WorkloadReconciliationStateV1 = {
 							...retained,
 							phase: "cleaning",
@@ -617,45 +626,47 @@ export function createWorkloadReconciliationV1(dependencies: {
 						await runtime.closeRoute(interruptedState);
 						return interruptedState;
 					}
-					state = {
+					startingState = {
 						schemaVersion: 1,
 						agentId: management.agentId,
 						sourceConfigurationRevision: configuration.revision,
 						sourceLifecycleRevision: management.workloadRevision,
-						revision: nextRevision(state?.revision ?? 0),
+						revision: nextRevision(startingState?.revision ?? 0),
 						fence: management.fence,
 						phase: stopped ? "closing" : "preflight",
 						...(restartWorkspaceAdoption
 							? { restartWorkspaceAdoption: true as const }
 							: {}),
 						candidate:
-							stopped && state
-								? state.candidate.deployment === null
-									? (state.verified ?? state.candidate)
-									: state.candidate
-								: state?.rollback &&
-										state.verified !== null &&
-										state.sourceConfigurationRevision ===
+							stopped && startingState
+								? startingState.candidate.deployment === null
+									? (startingState.verified ?? startingState.candidate)
+									: startingState.candidate
+								: startingState?.rollback &&
+										startingState.verified !== null &&
+										startingState.sourceConfigurationRevision ===
 											configuration.revision &&
-										state.verified.configuration.revision ===
+										startingState.verified.configuration.revision ===
 											configuration.revision &&
-										state.verified
-									? state.verified
+										startingState.verified
+									? startingState.verified
 									: { configuration, deployment: null },
-						verified: state?.verified ?? null,
-						verifiedRevision: state?.verifiedRevision ?? null,
-						identity: state?.identity ?? null,
+						verified: startingState?.verified ?? null,
+						verifiedRevision: startingState?.verifiedRevision ?? null,
+						identity: startingState?.identity ?? null,
 						rollback:
-							state?.sourceConfigurationRevision === configuration.revision &&
-							state?.verified?.configuration.revision ===
+							startingState?.sourceConfigurationRevision ===
 								configuration.revision &&
-							state.rollback,
+							startingState?.verified?.configuration.revision ===
+								configuration.revision &&
+							startingState.rollback,
 						failureCode: null,
 						attempts: 0,
-						capabilities: state?.capabilities,
+						capabilities: startingState?.capabilities,
 					};
-					return state;
+					return startingState;
 				}
+				let state: WorkloadReconciliationStateV1 = startingState;
 				const advance = (
 					phase: WorkloadPhaseV1,
 					changes: Partial<WorkloadReconciliationStateV1> = {},
@@ -777,11 +788,16 @@ export function createWorkloadReconciliationV1(dependencies: {
 					};
 				};
 				try {
+					const attemptedBinding = state.attemptedDeploymentBinding;
+					const deploymentBinding =
+						runtime.deploymentBindingFingerprint?.(state);
 					if (
 						!stopped &&
 						!state.retainedFailure &&
 						(state.phase === "ready" || state.phase === "failed") &&
-						runtime.deploymentBindingChanged?.(state)
+						runtime.deploymentBindingChanged?.(state) &&
+						(deploymentBinding === undefined ||
+							deploymentBinding !== attemptedBinding)
 					)
 						return advance("preflight", {
 							candidate: {
@@ -791,6 +807,9 @@ export function createWorkloadReconciliationV1(dependencies: {
 							revision: nextRevision(state.revision),
 							failureCode: null,
 							rollback: false,
+							...(deploymentBinding === undefined
+								? {}
+								: { attemptedDeploymentBinding: deploymentBinding }),
 						});
 					// A persisted rejection means the route was closed and no resource
 					// teardown is owed. New lifecycle intent still takes the normal path.
@@ -827,6 +846,14 @@ export function createWorkloadReconciliationV1(dependencies: {
 					}
 					switch (state.phase) {
 						case "preflight": {
+							if (
+								deploymentBinding !== undefined &&
+								deploymentBinding !== attemptedBinding
+							)
+								state = {
+									...state,
+									attemptedDeploymentBinding: deploymentBinding,
+								};
 							const candidate = await runtime.preflight(input, state);
 							if (
 								!isDeepStrictEqual(

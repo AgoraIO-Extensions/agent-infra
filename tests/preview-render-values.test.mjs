@@ -27,6 +27,7 @@ import {
 	previewClaudePaseoBindingFromArchive,
 } from "../deploy/ack/preflight-results.ts";
 import { renderPreviewChart } from "../deploy/ack/preview-chart.ts";
+import { restoreClaudePaseoWithdrawalArchive } from "../deploy/ack/preview-claude-paseo-withdrawal.ts";
 import { renderPreviewValues } from "../deploy/ack/preview-render-values.ts";
 import {
 	verifyLivePreviewClaudePaseo,
@@ -467,7 +468,37 @@ test("strict preview Helm renders a Worker-only scope and two matching role bind
 		undefined,
 	);
 	unlinkSync(rawScopeFile);
+	const archive = pack(
+		{
+			...snapshot,
+			files: Object.fromEntries(
+				Object.entries(files).filter(
+					([path]) => !path.includes("claude-paseo"),
+				),
+			),
+		},
+		[],
+	);
+	const restoreArchive = () =>
+		restoreClaudePaseoWithdrawalArchive(f.root, "p2", sha, archive);
+	restoreArchive();
 	const restored = await render({});
+	rmSync(join(f.root, ".secrets/p2/release-config", sha), { recursive: true });
+	restoreArchive();
+	const recovered = await render({});
+	assert.equal(recovered.manifest, restored.manifest);
+	assert.equal(
+		recovered.values.values.configuration.api[
+			"template-validation-claude.json"
+		],
+		baseline,
+	);
+	assert.equal(
+		recovered.values.values.configuration.worker[
+			"execution-capacity-profiles.json"
+		],
+		baseline,
+	);
 	assert.equal(restored.values.values.configuration.api[key], undefined);
 	assert.equal(restored.values.values.configuration.worker[key], undefined);
 	assert.deepEqual(

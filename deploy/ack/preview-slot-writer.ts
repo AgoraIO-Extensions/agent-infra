@@ -66,7 +66,7 @@ export function updateSlot(phase: string, namespace: string, release: string, en
 		return { previewSlot: { ...previewSource(source.branch, source.sha), ...writer,
 			...(selected === "p1" ? {} : { slot: selected }) } };
 	}
-	if (!["changing", "destroying", "helm-start", "reconcile", "destroy-receipt", "record-destroy", "withdrawal-resume", "withdrawal-exit", "withdrawal-targets"].includes(phase)) throw new Error("PREVIEW_PHASE_INVALID");
+	if (!["changing", "destroying", "helm-start", "reconcile", "destroy-receipt", "record-destroy", "withdrawal-resume", "withdrawal-prepare", "withdrawal-exit", "withdrawal-targets"].includes(phase)) throw new Error("PREVIEW_PHASE_INVALID");
 	const client = (tool: string, args: string[]) => run(tool, ["--kubeconfig", env.AGENT_INFRA_KUBECONFIG!, ...args]);
 	const target = ["secret", "preview-slot-status", "-n", namespace];
 	const expectedUid = env.AGENT_INFRA_PREVIEW_NAMESPACE_UID;
@@ -123,7 +123,7 @@ export function updateSlot(phase: string, namespace: string, release: string, en
 		const state = field("state");
 		const pendingWithdrawal = field("claudePaseoWithdrawal");
 		const withdrawal = pendingWithdrawal ? JSON.parse(pendingWithdrawal) : undefined;
-		if (withdrawal && !["withdrawal-resume", "withdrawal-exit", "withdrawal-targets", "reconcile"].includes(phase))
+		if (withdrawal && !["withdrawal-resume", "withdrawal-prepare", "withdrawal-exit", "withdrawal-targets", "reconcile"].includes(phase))
 			throw new Error();
 		if (phase === "withdrawal-resume" && (!withdrawal || expectedVersion || state !== "changing" ||
 			withdrawal.scope?.claudePaseo?.namespaceUid !== expectedUid ||
@@ -134,7 +134,7 @@ export function updateSlot(phase: string, namespace: string, release: string, en
 				recovery.resourceVersion !== version || state !== "changing" || field("freshDestroy") !== "false") throw new Error();
 		}
 		if (expectedVersion !== undefined) {
-			if (!["helm-start", "reconcile", "record-destroy", "withdrawal-exit", "withdrawal-targets"].includes(phase) || state !== "changing" || version !== expectedVersion ||
+			if (!["helm-start", "reconcile", "record-destroy", "withdrawal-prepare", "withdrawal-exit", "withdrawal-targets"].includes(phase) || state !== "changing" || version !== expectedVersion ||
 				field("runId") !== writer.runId || field("attempt") !== writer.attempt) throw new Error();
 		} else if (state === "changing") {
 			if (field("intent") === "destroy" && phase !== "destroying") throw new Error();
@@ -149,6 +149,7 @@ export function updateSlot(phase: string, namespace: string, release: string, en
 			...previewSource(field("branch"), field("sourceSha")),
 			...previewRun(field("installedRunId") || field("runId"), field("installedAttempt") || field("attempt")),
 			...(field("installedRunId") ? { verification: previewRun(field("runId"), field("attempt")) } : {}),
+			...(field("plannedRunId") ? { plan: previewRun(field("plannedRunId"), field("plannedAttempt")) } : {}),
 			revision: Number(field("revision")),
 		}) : field("previousDeployment");
 		const siteExpected = Boolean(marker.data?.browserSite) || field("browserSiteExpected") === "true" ||
@@ -166,6 +167,18 @@ export function updateSlot(phase: string, namespace: string, release: string, en
 		if (phase === "withdrawal-resume") {
 			if (!isDeepStrictEqual(JSON.parse(env.AGENT_INFRA_PREVIEW_WITHDRAWAL ?? ""), withdrawal)) throw new Error();
 			return patch({ state: "changing", ...writer, freshDestroy: "false" });
+		}
+		if (phase === "withdrawal-prepare") {
+			const next = JSON.parse(env.AGENT_INFRA_PREVIEW_WITHDRAWAL ?? "");
+			if (!expectedVersion || !withdrawal || withdrawal.hostSet ||
+				!isDeepStrictEqual(next.installationWriter, writer) ||
+				next.exit || next.hostSet || next.deploymentUid !== withdrawal.deploymentUid ||
+				!isDeepStrictEqual(next.target, withdrawal.target) || !isDeepStrictEqual(next.scope, withdrawal.scope) ||
+				!isDeepStrictEqual(next.writer, withdrawal.writer) || next.archive !== withdrawal.archive ||
+				next.manifestSha256 !== withdrawal.manifestSha256 || next.revision !== next.priorRevision + 1 ||
+				![withdrawal.priorRevision, withdrawal.revision + 1].includes(next.priorRevision))
+				throw new Error();
+			return patch({ state: "changing", ...writer, freshDestroy: "false", claudePaseoWithdrawal: JSON.stringify(next) });
 		}
 		if (phase === "withdrawal-exit") {
 			const exit = env.AGENT_INFRA_PREVIEW_WITHDRAWAL_EXIT;
@@ -230,15 +243,16 @@ export function updateSlot(phase: string, namespace: string, release: string, en
 		const source = previewSource(origin?.branch, origin?.sourceSha);
 		const installedWriter = previewRun(origin.runId, origin.attempt);
 		let verifiedWriter = withdrawal ? writer : undefined;
+		let plannedWriter = withdrawal ? previewRun(withdrawal.writer.runId, withdrawal.writer.attempt) : undefined;
 		if (verifiedRevision !== undefined) {
 			if (withdrawal && (withdrawal.revision !== verifiedRevision || !withdrawal.exit || !withdrawal.hostSet ||
 				env.AGENT_INFRA_PREVIEW_WITHDRAWAL_HOSTS !== withdrawal.hostSet)) throw new Error();
-			if (!expectedVersion || revision !== verifiedRevision || !isDeepStrictEqual(installedWriter, withdrawal?.writer ?? writer) ||
+			if (!expectedVersion || revision !== verifiedRevision || !isDeepStrictEqual(installedWriter, withdrawal?.installationWriter ?? withdrawal?.writer ?? writer) ||
 				source.branch !== inputs?.branch || source.sourceSha !== inputs?.source_sha) throw new Error();
 		} else {
 			// Helm can leave a newly installed but unverified revision as deployed. Only an exact prior release can recover.
 			const saved = previousDeployment ? JSON.parse(previousDeployment) : undefined;
-			const { verification, ...before } = saved ?? {};
+			const { verification, plan, ...before } = saved ?? {};
 			const manifestAt = (rev: number) => client("helm", ["get", "manifest", release, "-n", namespace, "--revision", String(rev)]);
 			if (!Number.isSafeInteger(before.revision) || before.revision < 1 ||
 				!isDeepStrictEqual({ ...source, ...installedWriter, revision: before.revision }, before) ||
@@ -250,6 +264,7 @@ export function updateSlot(phase: string, namespace: string, release: string, en
 				return;
 			}
 			verifiedWriter = verification && previewRun(verification.runId, verification.attempt);
+			plannedWriter = plan && previewRun(plan.runId, plan.attempt);
 			if (siteExpected) {
 				if (expectedVersion) patch({ state: "changing", ...writer, recoveredPlatformRevision: String(revision), freshDestroy: "false" });
 				return;
@@ -261,6 +276,7 @@ export function updateSlot(phase: string, namespace: string, release: string, en
 			browserSite.binding.executorSha !== env.GITHUB_SHA)) throw new Error();
 		patch({ state: "deployed", ...source, ...(verifiedWriter ?? installedWriter), revision: String(revision),
 			...(verifiedWriter ? { installedRunId: installedWriter.runId, installedAttempt: installedWriter.attempt } : {}),
+			...(plannedWriter ? { plannedRunId: plannedWriter.runId, plannedAttempt: plannedWriter.attempt } : {}),
 			...(browserSite ? { browserSite: JSON.stringify(browserSite) } : {}) });
 	} catch {
 		throw new Error("PREVIEW_STATE_UNAVAILABLE");

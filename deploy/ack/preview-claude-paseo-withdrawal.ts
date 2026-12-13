@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { BrowserReleaseCandidateV1Schema, ClaudePaseoCandidateTargetV1Schema, claudePaseoScopeIdentityPayloadV1 } from "../../packages/contracts/src/runtime/browser-release-adoption.ts";
+import { join } from "node:path";
+import { restore, unpack } from "./preflight-results.ts";
 import { previewRun, previewSource } from "./preview-status.ts";
 
 const invalid = "PREVIEW_CLAUDE_PASEO_WITHDRAWAL_UNAVAILABLE";
@@ -57,6 +59,7 @@ export function parseClaudePaseoWithdrawal(raw: string) {
 	const value = JSON.parse(raw);
 	const scope = scopeFrom(value.scope);
 	const writer = previewRun(value.writer?.runId, value.writer?.attempt);
+	const installationWriter = value.installationWriter && previewRun(value.installationWriter.runId, value.installationWriter.attempt);
 	const target = previewSource(value.target?.branch, value.target?.sourceSha);
 	assert(Number.isSafeInteger(value.priorRevision) && value.priorRevision >= 1 &&
 		value.revision === value.priorRevision + 1 && value.deploymentUid &&
@@ -65,7 +68,7 @@ export function parseClaudePaseoWithdrawal(raw: string) {
 		typeof value.manifestSha256 === "string" && /^[a-f0-9]{64}$/u.test(value.manifestSha256) &&
 		(value.exit === undefined || typeof value.exit === "string" && Number.isFinite(Date.parse(value.exit))) &&
 		(value.hostSet === undefined || value.exit && /^[a-f0-9]{64}$/u.test(value.hostSet)), invalid);
-	return { scope, writer, target, priorRevision: Number(value.priorRevision), revision: Number(value.revision),
+	return { scope, writer, ...(installationWriter ? { installationWriter } : {}), target, priorRevision: Number(value.priorRevision), revision: Number(value.revision),
 		deploymentUid: String(value.deploymentUid), worker: value.worker as {uid: string; name: string; containerId: string},
 		archive: value.archive as string, manifestSha256: value.manifestSha256 as string,
 		replicaSet: value.replicaSet as {uid: string; name: string}, exit: value.exit as string | undefined, hostSet: value.hostSet as string | undefined };
@@ -101,6 +104,12 @@ export function captureClaudePaseoWithdrawal(input: {
 		writer: input.writer,
 		target: { branch: input.branch, sourceSha: input.sourceSha }, priorRevision: input.priorRevision,
 		revision: input.priorRevision + 1, archive: input.archive, manifestSha256: input.manifestSha256, deploymentUid, worker: podIdentity(pod), replicaSet }));
+}
+
+export function restoreClaudePaseoWithdrawalArchive(laneRoot: string, slot: string, sourceSha: string, archive: string) {
+	const [snapshot, ...others] = unpack(archive);
+	assert(snapshot && others.length === 0 && snapshot.source === sourceSha, invalid);
+	restore(join(laneRoot, ".secrets", slot), sourceSha, true, snapshot);
 }
 
 function signerFinishedAt(record: ClaudePaseoWithdrawal, uid: string, phase: string, container: string, finishedAt: string) {

@@ -1461,6 +1461,13 @@ async function prepareCoreSdkSession(
 		expect(
 			await resolver(candidateA)({ ...replay, command: "execution.renew" }),
 		).toMatchObject({ businessRenewalValidUntil: browserRelease.validUntil });
+		expect(
+			await resolver(candidateA)({ ...replay, command: "session.status" }),
+		).toMatchObject({ businessRenewalValidUntil: browserRelease.validUntil });
+		expect(
+			await rollback({ ...replay, command: "session.status" }),
+		).toMatchObject({ originalStatusOnly: true });
+
 		const candidateB = {
 			...candidateA,
 			scope: {

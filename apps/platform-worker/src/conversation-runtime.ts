@@ -1623,6 +1623,8 @@ export function createConversationRuntimeV2(
 		const { context, state, authority, client, base, route } = prepared;
 		if (
 			!prepared.target.originalStatusOnly &&
+			(prepared.target.businessRenewalValidUntil === undefined ||
+				prepared.target.businessRenewalValidUntil > now()) &&
 			state.runtimeSubmitProtocol === "v4" &&
 			state.executionStatus === "processing" &&
 			authority.purpose === "business" &&

@@ -11,6 +11,7 @@ import {
 	createExecutionGrantVerifier,
 	createRuntimeExecutionGrantValidatorV4,
 	createRuntimeExecutionGrantVerifierV2,
+	createRuntimeExecutionKeyRecoveryValidatorV4,
 	FakeRuntimeDriver,
 	FileRuntimeStore,
 	RuntimeHost,
@@ -365,14 +366,36 @@ it.each([
 	["unknown", "running"],
 	["unknown", "unknown"],
 	["processing", "stop"],
+	["processing", "restarted-withdrawn"],
+	["processing", "restarted-authorized"],
 ] as const)(
-	"reconciles the original V4 %s execution after Scope withdrawal and Host %s",
+	"reconciles the original V4 %s execution with Host %s and the original Scope",
 	async (executionStatus, hostStatus) => {
-		const h = harness();
+		const restart = hostStatus.startsWith("restarted-");
+		const scopeCurrent = hostStatus === "restarted-authorized";
+		let readAccepted: NonNullable<
+			ConversationRuntimeOptionsV2["executionKeys"]
+		>["readAcceptedExecution"] = async () => null;
+		const readCiphertext = vi.fn(async () => ({
+			opaque: "encrypted-original",
+		}));
+		const h = harness(1, undefined, {
+			executionKeys: {
+				readAcceptedExecution: (request) => readAccepted(request),
+				readCiphertext,
+			},
+			relayKeyDecryptor: {
+				decrypt: async () => ({
+					outcome: "decrypted",
+					plaintext: new TextEncoder().encode(
+						"synthetic-private-admission-key",
+					),
+				}),
+			},
+		});
 		const directory = await mkdtemp(join(tmpdir(), "withdrawn-v4-host-"));
-		const runtimeStore = await FileRuntimeStore.open(
-			join(directory, "host.json"),
-		);
+		const storePath = join(directory, "host.json");
+		let runtimeStore = await FileRuntimeStore.open(storePath);
 		const driver = await FakeRuntimeDriver.open(join(directory, "driver.json"));
 		const publicKeys = new Map([["signing", keys.publicKey]]);
 		let clock = now - 60_000;
@@ -385,14 +408,19 @@ it.each([
 			publicKeys,
 			validation,
 		);
-		const host = await RuntimeHost.open({
-			store: runtimeStore,
-			driver,
-			grantValidation: { expectedIssuer: "platform" },
-			grantValidationV2: validation,
-			validateGrantV4,
-			allowLegacyBusiness: false,
-		});
+		const validateRecoveryGrantV4 =
+			createRuntimeExecutionKeyRecoveryValidatorV4(publicKeys, validation);
+		const openHost = () =>
+			RuntimeHost.open({
+				store: runtimeStore,
+				driver,
+				grantValidation: { expectedIssuer: "platform" },
+				grantValidationV2: validation,
+				validateGrantV4,
+				validateRecoveryGrantV4,
+				allowLegacyBusiness: false,
+			});
+		let host = await openHost();
 		const stop = hostStatus === "stop";
 		const keyBinding = {
 			purpose: "personal" as const,
@@ -426,7 +454,7 @@ it.each([
 				executionDeliveryFence: claim.executionDeliveryFence,
 			};
 			const binding = {
-				requestId: "original-admission",
+				requestId: claim.requestId,
 				traceId: claim.traceId,
 				principal: { kind: "user" as const, id: claim.actorId },
 				executionSource: "web" as const,
@@ -448,7 +476,7 @@ it.each([
 					format: "runtime-execution-jws",
 					token: "a.b.c",
 				},
-				input: { text: "original local test", attachments: [] },
+				input: claim.input,
 				selection: {
 					schemaVersion: 1,
 					modelOptionId: claim.modelOptionId,
@@ -532,6 +560,17 @@ it.each([
 			}
 			if (hostStatus === "unknown")
 				await driver.failStatusFor(claim.executionId);
+			if (restart) {
+				await host.close();
+				runtimeStore = await FileRuntimeStore.open(storePath);
+				host = await openHost();
+				readAccepted = async () => ({
+					scope: binding,
+					trustedHostSessionRef: hostSessionRef,
+					authorizationRecordId: h.record()!.authorizationRecordId,
+					selection: original.selection,
+				});
+			}
 			clock = now;
 			Object.assign(h.state, {
 				executionStatus,
@@ -549,9 +588,15 @@ it.each([
 						"RUNTIME_CANDIDATE_RENEWAL_REVOKED",
 						true,
 					);
-				return { ...(await resolved(input)), originalStatusOnly: true };
+				return {
+					...(await resolved(input)),
+					...(scopeCurrent && input.purpose === "business"
+						? { businessRenewalValidUntil: now + 30_000 }
+						: { originalStatusOnly: true }),
+				};
 			});
 			const paths: string[] = [];
+			const restoreStatuses: number[] = [];
 			const app = createRuntimeHostApp({
 				host,
 				runtimeWorkerId: "transport",
@@ -559,22 +604,37 @@ it.each([
 				verifyGrant: createExecutionGrantVerifier(publicKeys),
 				verifyGrantV2: verify,
 				verifyGrantV4: validateGrantV4,
+				verifyRecoveryGrantV4: validateRecoveryGrantV4,
 				logDiagnostic() {},
 			});
 			h.fetcher.mockImplementation(async (url, init) => {
 				const request = new Request(url, init);
 				const path = new URL(request.url).pathname;
 				paths.push(path);
-				expect(path).not.toMatch(
-					/\/authorizations\/renew$|\/restore|\/turns$/u,
-				);
+				expect(path).not.toMatch(/\/authorizations\/renew$|\/turns$/u);
+				if (!scopeCurrent) expect(path).not.toMatch(/\/restore$/u);
 				if (path.includes("/events/"))
 					expect(
 						verify(JSON.parse(await request.clone().text()).grant).claims
 							.purpose,
 					).toBe("control");
-				return app.fetch(request);
+				const response = await app.fetch(request);
+				if (path.endsWith("/restore")) restoreStatuses.push(response.status);
+				return response;
 			});
+			if (restart) {
+				await expect(
+					h.runtime.runtimeHost.recoverOriginalStatus?.({
+						...h.events(await h.authorize()),
+						schemaVersion: 2,
+						hostSessionRef,
+					}),
+				).resolves.toMatchObject({ outcome: "found", status: "running" });
+				expect(restoreStatuses).toEqual(scopeCurrent ? [200] : []);
+				expect(readCiphertext).toHaveBeenCalledTimes(scopeCurrent ? 1 : 0);
+				expect(await driver.sideEffectCount()).toBe(1);
+				return;
+			}
 			if (stop) {
 				Object.assign(h.claim, claim, {
 					operation: "conversation.turn.stop.v1",
