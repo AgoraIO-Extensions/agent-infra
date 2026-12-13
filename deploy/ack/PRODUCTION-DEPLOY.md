@@ -59,7 +59,7 @@ Plan 与 Apply 的分工见[工作流 Spec §10.3.4](../../docs/architecture/SPE
 ## 模板测量失败
 
 每次需要补测的 `deploy` 为每项测量登记新的尝试；测量失败或结果不明时，重跑 `deploy` 即可重测。同一项测量
-24 小时内最多尝试 3 次。Apply 补测前先回收遗留的预检 Pod，回执的 `preflightPodReclaim` 给出删除与失败的数量。规则见
+24 小时内最多尝试 10 次。Apply 补测前先回收遗留的预检 Pod，回执的 `preflightPodReclaim` 给出删除与失败的数量。规则见
 [工程 Spec「受保护生产预检的测量提交与恢复」](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#受保护生产预检的测量提交与恢复)
 与 [ADR-0068](../../docs/adr/0068-measure-production-templates-at-least-once.md)。
 回合须在 120 秒内完成；超时后执行器继续等待 Runtime 终态，最多 11 分钟，并把该尝试记为失败。
@@ -69,7 +69,7 @@ Plan 与 Apply 的分工见[工作流 Spec §10.3.4](../../docs/architecture/SPE
 | `TEMPLATE_REAL_MODEL_DEPENDENCY_UNAVAILABLE` | 模型中继或上游不可用；确认中继恢复后重跑 `deploy` |
 | `TEMPLATE_REAL_MODEL_TURN_OVER_WINDOW` | 回合超过 120 秒才结束，且没有其他模型失败；重跑 `deploy` |
 | `TEMPLATE_REAL_MODEL_TERMINAL_UNCONFIRMED`、`ACK_TEMPLATE_PREFLIGHT_<阶段>_RENEWAL_TIMEOUT`、`ACK_TEMPLATE_PREFLIGHT_<阶段>_ABORTED` | 没有取得 Runtime 终态，该尝试记为没有证据的失败；重跑 `deploy` |
-| `DEPLOY_PREFLIGHT_ATTEMPT_LIMIT` | 该项测量 24 小时内已尝试 3 次；先查明失败原因，最早一次尝试满 24 小时后再重跑 |
+| `DEPLOY_PREFLIGHT_ATTEMPT_LIMIT` | 该项测量 24 小时内已尝试 10 次；先查明失败原因，最早一次尝试满 24 小时后再重跑 |
 | `DEPLOY_PREFLIGHT_ADOPTION_UNCONFIRMED` | 完整 diff 之后的采用没有确认，预检结果库保持原状；受保护日志为 `PREFLIGHT_ATTEMPT_CANDIDATE_EXPIRED` 时，本运行的候选在写入前已不足 60 秒有效期。重跑 `deploy` 会重新测量 |
 | `DEPLOY_PREFLIGHT_STORE_INVALID` | 预检结果库或其账本不可读。受保护日志为 `PREFLIGHT_ATTEMPT_STORE_INVALID` 时，账本由更新的执行器写入，本版本不认识其格式；改用包含该格式的版本部署，回到旧版本用 `rollback` |
 | `DEPLOY_PREFLIGHT_CUTOVER_UNCONFIRMED` | 受保护日志为 `PREFLIGHT_CUTOVER_BOUNDARY_UNRECORDED`：预检结果库缺少切换边界记录（例如被替换或清空），停止发布并由部署负责人核查，重跑或重新批准不能解决 |
@@ -282,6 +282,13 @@ Verify 先在关闭该描述符的 App 规划进程计算预期容量，再由�
   实际运行镜像、挂载和进程证据，写入仅含 revision 和就绪副本数的 Verify 回执。调用失败即 Verify 失败。
 
 首次安装此能力沿原身份和部署流程。已验证具名 revision 后，由专用身份采用流程处理切换。
+
+安装工作负载准入和缓存准入时，公共安装入口使用同一正式 chart 与渲染输入。启用普通核对的候选需要保留既定发布
+Service 的 443、4443、TLS 引用和发布应用身份，Directory 材料由受保护配置提供。工作负载安装器使用 Helm 的 dry-run 核对下一个
+revision 的来源和安装，固定 Worker Deployment 的顶层普通核对注解只接受活动、候选及正式回滚窗口内的已核对内容值。
+回滚窗口按最近十条历史计算，包含失败记录。窗口内的回滚记录可以引用更早的内容 revision。数据库引导归档提供初始 PostgreSQL
+及已启用的对象存储，Worker 来自随后的完整 revision。归档对象省略 namespace 时沿已核对的 Helm release namespace 解析。
+安装前再次确认选定输入、namespace 和保留 Helm 历史。发现漂移时使用当前正式输入重新准备。
 
 ## 读取结果
 

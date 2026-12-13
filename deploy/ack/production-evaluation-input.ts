@@ -115,17 +115,23 @@ function evaluationYamlLocation() {
 	return inCheckout ? "yaml" : installerYamlEntry();
 }
 
+export function parseProductionEnvironmentValues(source: string, yaml = evaluationYamlLocation()) {
+	const { parseDocument }: typeof import("yaml") = requireFromRenderer(yaml);
+	const doc = parseDocument(source, { version: "1.1", merge: true, logLevel: "silent" });
+	if (doc.errors.length) throw new Error();
+	const values: unknown = doc.toJS();
+	if (values !== null && !object(values)) throw new Error();
+	return values;
+}
+
 /** The generated values are the only Helm layer allowed to supply a production Eval binding. */
 export function requireProductionEvaluationEnvironmentValues(root: string, reserveWorkerCompanion = false) {
 	const yaml = evaluationYamlLocation();
 	try {
-		const { parseDocument }: typeof import("yaml") = requireFromRenderer(yaml);
 		for (const file of ["values-prod.yaml", "values-generic-chart-prod.yaml"]) {
-			const doc = parseDocument(readFileSync(join(root, file), "utf8"), { version: "1.1", merge: true, logLevel: "silent" });
-			if (doc.errors.length) throw new Error();
-			const values: unknown = doc.toJS();
+			const values = parseProductionEnvironmentValues(readFileSync(join(root, file), "utf8"), yaml);
 			if (values === null) continue;
-			if (!object(values) || hasUnapprovedEvaluationValues(values)) throw new Error();
+			if (hasUnapprovedEvaluationValues(values)) throw new Error();
 			if (reserveWorkerCompanion && object(values.configuration) && object(values.configuration.worker) &&
 				Object.hasOwn(values.configuration.worker, workerCompanion)) throw new Error();
 		}
