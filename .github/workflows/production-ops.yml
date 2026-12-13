@@ -1,0 +1,67 @@
+name: Production ops
+run-name: ${{ github.event_name }} | production-ops | ${{ inputs.task }} ${{ inputs.log }}
+on:
+  workflow_dispatch:
+    inputs:
+      task:
+        description: One-off production operation
+        required: true
+        type: choice
+        options: [publication-identity, read-log]
+      log:
+        description: read-log only; deploy-log-<run>-<attempt>-<plan|apply>
+        required: false
+        type: string
+        default: ""
+      recipient:
+        description: read-log only; the dispatcher's RSA public key (SPKI DER, base64) the log is sealed to
+        required: false
+        type: string
+        default: ""
+permissions: {}
+concurrency:
+  group: ${{ inputs.task == 'publication-identity' && 'production-ops-publication-identity' || format('read-production-ops-{0}', github.run_id) }}
+  cancel-in-progress: false
+jobs:
+  ops:
+    name: Ops
+    if: github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected
+    runs-on: agent-infra-deploy
+    environment: production
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Download trusted executor code
+        env:
+          EXECUTOR_SOURCE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$EXECUTOR_SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]
+          archive="$RUNNER_TEMP/executor.tar.gz"
+          curl --fail --location --proto '=https' --tlsv1.2 --silent --show-error \
+            --connect-timeout 10 --max-time 60 --retry 3 --retry-all-errors \
+            "https://codeload.github.com/AgoraIO-Extensions/agent-infra/tar.gz/$EXECUTOR_SOURCE_SHA" --output "$archive"
+          tar -xzf "$archive" --strip-components=1 -C "$GITHUB_WORKSPACE"
+          echo /home/runner/externals/node24/bin >> "$GITHUB_PATH"
+      - name: Run
+        env:
+          TASK: ${{ inputs.task }}
+          LOG_NAME: ${{ inputs.log }}
+          RECIPIENT: ${{ inputs.recipient }}
+          KUBERNETES_OIDC_AUDIENCE: ${{ vars.KUBERNETES_OIDC_AUDIENCE }}
+        run: |
+          set -euo pipefail
+          if [[ "$TASK" == read-log ]]; then
+            exec node deploy/ack/production-ops.ts read-log "$LOG_NAME" "$RECIPIENT"
+          fi
+          exec node deploy/ack/production-ops.ts "$TASK"
+      - name: Upload sealed output
+        if: ${{ always() && inputs.task == 'read-log' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v4.6.2
+        with:
+          name: production-ops-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/production-ops/
+          if-no-files-found: ignore
+          retention-days: 1
