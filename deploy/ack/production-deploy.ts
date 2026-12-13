@@ -2526,7 +2526,21 @@ async function apply(context: Context): Promise<void> {
 			const releaseFile = context.env.AGENT_INFRA_RELEASE_FILE!;
 			const release = JSON.parse(readFileSync(releaseFile, "utf8"));
 			writeFileSync(releaseFile, JSON.stringify({ ...release, secretBaselineSha256: baseline.sha256, secretBaselineReleaseScoped: preflight.releaseScoped, environmentCommit: context.receipt.helmCommit }), { mode: 0o600 });
-			required(context, "deploy", ["deploy"]);
+			// Helm waits up to 45 minutes without saying which workload is unready; snapshot it into the protected output.
+			const watchFile = join(context.work, "deploy-watch.log");
+			const watchFd = openSync(watchFile, "w", 0o600);
+			const watcher = spawn("bash", ["-c", "while sleep 120; do date -u +%FT%TZ; " +
+				"kubectl --request-timeout=30s -n agent-infra get pods --no-headers 2>&1 | grep -v -E ' (Running|Completed) ' | grep -v '^agent-[0-9a-f]' | head -40; " +
+				"kubectl --request-timeout=30s -n agent-infra get deploy --no-headers 2>&1 | grep '^agent-infra-'; " +
+				"kubectl --request-timeout=30s -n agent-infra get events --field-selector type=Warning --sort-by=.lastTimestamp --no-headers 2>&1 | tail -25 | cut -c1-400; done"],
+			{ env: context.env, stdio: ["ignore", watchFd, watchFd] });
+			try {
+				required(context, "deploy", ["deploy"]);
+			} finally {
+				watcher.kill("SIGTERM");
+				closeSync(watchFd);
+				try { appendFileSync(context.log, `\n--- deploy watch ---\n${readFileSync(watchFile, "utf8").slice(-256 * 1024)}\n--- end ---\n`); } catch { /* best effort */ }
+			}
 			readImageCaches(context);
 			verifyOrdinaryDeployment(context, deployedReleaseRevision(context));
 			context.receipt.revisionAfter = deployedReleaseRevision(context);
