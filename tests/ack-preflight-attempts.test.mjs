@@ -1527,9 +1527,8 @@ for (const [failure, scenario] of [
 		const requests = () =>
 			JSON.parse(readFileSync(join(directory, "requests.json"), "utf8"));
 		if (failure === "attempt-limit") {
-			const runs = Array.from(
-				{ length: measurementAttemptLimit },
-				(_, index) => String(91 + index),
+			const runs = Array.from({ length: measurementAttemptLimit }, (_, index) =>
+				String(91 + index),
 			);
 			for (const run of runs) {
 				const { attemptId } = await store.startAttempt(measured, {
