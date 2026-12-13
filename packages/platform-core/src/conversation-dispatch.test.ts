@@ -3191,13 +3191,15 @@ describe("Conversation Worker dispatch", () => {
 	});
 
 	it.each([
-		["running", "processing", false, false],
-		["pending stop", "processing", true, false],
-		["unknown pending stop", "unknown", true, false],
-		["pending stop after lease loss", "unknown", true, true],
+		["running", "processing", false, false, false],
+		["revoked scope", "processing", false, false, true],
+		["revoked unknown", "unknown", false, false, true],
+		["pending stop", "processing", true, false, false],
+		["unknown pending stop", "unknown", true, false, false],
+		["pending stop after lease loss", "unknown", true, true, false],
 	] as const)(
 		"keeps a re-claimed %s drain leased without renewing stopped business authority",
-		async (_name, executionStatus, stopPending, loseLease) => {
+		async (_name, executionStatus, stopPending, loseLease, revoked) => {
 			vi.useFakeTimers();
 			const store = new MemoryDispatchStore(
 				claim({
@@ -3210,6 +3212,11 @@ describe("Conversation Worker dispatch", () => {
 			const submit = vi.fn();
 			const acknowledge = vi.fn(async () => {});
 			const renewAuthorization = vi.fn(async () => {
+				if (revoked)
+					throw new ConversationRuntimeHostError(
+						"RUNTIME_CANDIDATE_RENEWAL_REVOKED",
+						true,
+					);
 				if (stopPending)
 					throw new ConversationRuntimeHostError("AUTHORIZATION_REVOKED", true);
 			});
@@ -3253,7 +3260,9 @@ describe("Conversation Worker dispatch", () => {
 					outcome: loseLease ? "stale" : "accepted",
 				});
 				expect(submit).not.toHaveBeenCalled();
-				expect(renewAuthorization).toHaveBeenCalledTimes(stopPending ? 0 : 3);
+				expect(renewAuthorization).toHaveBeenCalledTimes(
+					stopPending ? 0 : revoked ? 1 : 3,
+				);
 				expect(renewLease).toHaveBeenCalledTimes(loseLease ? 2 : 3);
 				expect(events.persisted).toHaveLength(loseLease ? 0 : 1);
 				expect(acknowledge).toHaveBeenCalledTimes(loseLease ? 0 : 1);

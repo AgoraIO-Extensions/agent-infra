@@ -95,6 +95,24 @@ export function captureClaudePaseoWithdrawal(input: {
 		revision: input.priorRevision + 1, deploymentUid, worker: podIdentity(pod), replicaSet }));
 }
 
+function signerFinishedAt(record: ClaudePaseoWithdrawal, uid: string, phase: string, container: string, finishedAt: string) {
+	return uid === record.worker.uid && (phase === "Failed" || phase === "Succeeded") &&
+		container === record.worker.containerId && finishedAt && Number.isFinite(Date.parse(finishedAt))
+		? finishedAt : undefined;
+}
+
+export function readClaudePaseoSignerExit(record: ClaudePaseoWithdrawal, kube: Client) {
+	const { namespace } = record.scope;
+	const { name } = record.worker;
+	const output = kube(["get", "pod", name, "-n", namespace, "--ignore-not-found", "-o", "json"]);
+	if (!output) return undefined;
+	const pod = JSON.parse(output);
+	assert(pod.metadata?.name === name && pod.metadata.namespace === namespace, invalid);
+	const status = pod.status?.containerStatuses?.find((value: any) => value.name === "platform-worker");
+	return signerFinishedAt(record, pod.metadata.uid, pod.status?.phase,
+		status?.state?.terminated?.containerID, status?.state?.terminated?.finishedAt);
+}
+
 // kubelet reports the actual container exit before the controller removes its Pod.
 export function watchClaudePaseoSignerExit(record: ClaudePaseoWithdrawal, kubeconfig: string, env: NodeJS.ProcessEnv) {
 	const path = 'jsonpath={.metadata.uid}{"\\t"}{.status.phase}{"\\t"}{.status.containerStatuses[?(@.name=="platform-worker")].state.terminated.containerID}{"\\t"}{.status.containerStatuses[?(@.name=="platform-worker")].state.terminated.finishedAt}{"\\n"}';
@@ -108,11 +126,10 @@ export function watchClaudePaseoSignerExit(record: ClaudePaseoWithdrawal, kubeco
 			const lines = partial.split("\n");
 			partial = lines.pop() ?? "";
 			for (const line of lines) {
-				const [uid, phase, container, finishedAt] = line.split("\t");
-				if (uid === record.worker.uid && ["Failed", "Succeeded"].includes(phase ?? "") &&
-					container === record.worker.containerId &&
-					finishedAt && Number.isFinite(Date.parse(finishedAt))) {
-					resolve(finishedAt);
+				const [uid = "", phase = "", container = "", finishedAt = ""] = line.split("\t");
+				const exit = signerFinishedAt(record, uid, phase, container, finishedAt);
+				if (exit) {
+					resolve(exit);
 					child.kill();
 					break;
 				}

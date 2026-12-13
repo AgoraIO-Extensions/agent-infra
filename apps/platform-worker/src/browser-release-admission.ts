@@ -10,6 +10,7 @@ import { readPublishedBrowserDeclarationV1 } from "@agent-infra/image-registry/d
 import {
 	type BrowserReleaseTemplateBindingV1,
 	type ClaudePaseoCandidateBindingV1,
+	claudePaseoScopeIdentityV1,
 	createDeploymentBrowserReader,
 } from "@agent-infra/model-catalog";
 import { browserConformanceRelease } from "@agent-infra/platform-core";
@@ -41,11 +42,22 @@ export function createStandardBrowserReleaseAdmission(
 			now,
 		);
 		const adopted = (await reader()).get(template.templateId);
+		const pinned = template.modelBinding?.claudePaseoScope;
+		if (
+			pinned &&
+			(!claudePaseoCandidate ||
+				!isDeepStrictEqual(
+					pinned,
+					claudePaseoScopeIdentityV1(claudePaseoCandidate),
+				))
+		)
+			return deniedStandardBrowserRelease;
 		const namedPaseo =
-			claudePaseoCandidate !== undefined &&
-			session?.agentId === claudePaseoCandidate.target.agentId &&
-			template.modelBinding?.driver === "claude" &&
-			template.modelBinding.transport === "paseo-sdk-pod";
+			pinned !== undefined ||
+			(claudePaseoCandidate !== undefined &&
+				session?.agentId === claudePaseoCandidate.target.agentId &&
+				template.modelBinding?.driver === "claude" &&
+				template.modelBinding.transport === "paseo-sdk-pod");
 		if (adopted?.status === "available" && !namedPaseo)
 			return { kind: "standard", validUntil: adopted.validUntil };
 

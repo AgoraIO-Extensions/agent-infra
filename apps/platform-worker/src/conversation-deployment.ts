@@ -775,9 +775,13 @@ export function createProductionConversationRuntimeResolverV2(options: {
 					observation.status !== "ready"
 				)
 					throw new Error("Original Claude Paseo Session is unavailable");
+				let businessRenewalValidUntil: number | undefined;
 				if (input.command === "execution.renew") {
 					const active = workload.claudePaseoCandidate;
+					const original = browser.modelBinding.claudePaseoScope;
 					if (
+						!original ||
+						original.validUntil <= Date.now() ||
 						active?.target.agentId !== sandbox.agentId ||
 						active.target.configurationRevision !== deployment.configRevision ||
 						active.scope.validUntil <= Date.now() ||
@@ -791,7 +795,10 @@ export function createProductionConversationRuntimeResolverV2(options: {
 							isDeepStrictEqual(binding, browser.modelBinding),
 						)
 					)
-						throw new Error("Claude Paseo candidate is no longer authorized");
+						throw new ConversationRuntimeHostError(
+							"RUNTIME_CANDIDATE_RENEWAL_REVOKED",
+							true,
+						);
 					const binding = {
 						agentId: sandbox.agentId,
 						sessionId: sandbox.sessionId,
@@ -810,9 +817,13 @@ export function createProductionConversationRuntimeResolverV2(options: {
 						!release ||
 						release.candidateUserId !== sandbox.principal.id ||
 						release.validUntil <= Date.now() ||
-						release.validUntil > active.scope.validUntil
+						release.validUntil > original.validUntil
 					)
-						throw new Error("Claude Paseo candidate is no longer authorized");
+						throw new ConversationRuntimeHostError(
+							"RUNTIME_CANDIDATE_RENEWAL_REVOKED",
+							true,
+						);
+					businessRenewalValidUntil = release.validUntil;
 				}
 
 				const pod = observation.resources.find(
@@ -881,6 +892,9 @@ export function createProductionConversationRuntimeResolverV2(options: {
 					...target,
 					workerId: signing.workerId,
 					sessionBrowserFacts: true,
+					...(businessRenewalValidUntil === undefined
+						? {}
+						: { businessRenewalValidUntil }),
 					connectionConsumer,
 				};
 			}
@@ -907,6 +921,15 @@ export function createProductionConversationRuntimeResolverV2(options: {
 					? state.candidate.modelProjection
 					: state.verified?.modelProjection,
 			);
+
+			if (
+				input.command === "execution.renew" &&
+				sessionBrowser?.modelBinding.claudePaseoScope
+			)
+				throw new ConversationRuntimeHostError(
+					"RUNTIME_CANDIDATE_RENEWAL_REVOKED",
+					true,
+				);
 
 			if (
 				deployment.agentId !== input.agentId ||
@@ -1339,8 +1362,13 @@ export function createProductionConversationRuntimeResolverV2(options: {
 				workerId: signing.workerId,
 				connectionConsumer,
 			};
-		} catch {
+		} catch (error) {
 			input.signal.throwIfAborted();
+			if (
+				error instanceof ConversationRuntimeHostError &&
+				error.code === "RUNTIME_CANDIDATE_RENEWAL_REVOKED"
+			)
+				throw error;
 			throw new ConversationRuntimeHostError(
 				"RUNTIME_WORKLOAD_UNAVAILABLE",
 				true,

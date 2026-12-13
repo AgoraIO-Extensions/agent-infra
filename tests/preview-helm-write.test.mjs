@@ -20,6 +20,7 @@ import { watchClaudePaseoSignerExit } from "../deploy/ack/preview-claude-paseo-w
 import { previewStepErrorCodes } from "../deploy/ack/preview-deploy.ts";
 import { applyPreviewHelm } from "../deploy/ack/preview-helm-write.ts";
 import { runPreviewNetworkPolicy } from "../deploy/ack/preview-networkpolicy.ts";
+import { previewSingleAgentRelease } from "../deploy/ack/preview-single-agent.ts";
 import { updateSlot } from "../deploy/ack/preview-slot-writer.ts";
 import { main as previewStatus } from "../deploy/ack/preview-status.ts";
 import { measurePreparedPreviewJobs } from "../deploy/ack/preview-template-preflight.ts";
@@ -180,7 +181,7 @@ function fixture(
 				manifestPath: work + "/manifest",
 				valuesArgs: ["-f", `values-${id}.yaml`],
 				documents: [],
-				values: { values: { deploymentRelease: release } },
+				values: { values: { deploymentRelease: release, configuration: {} } },
 			};
 		},
 		retireBrowserSite(targetNamespace, targetUid) {
@@ -464,6 +465,7 @@ esac
 	t.after(() => closeSync(log));
 	return {
 		sourceSha,
+		release,
 		phase,
 		fixtureActive: () => fixtureActive,
 		marker: () => JSON.parse(readFileSync(markerFile, "utf8")),
@@ -553,6 +555,112 @@ PODS
 	);
 });
 
+test("the first Claude withdrawal upgrades with the ordinary production deployment wrapper", async (t) => {
+	const f = fixture(t, "p2", "", undefined, "omitted");
+	const source = { branch: "topic/helm-fence", sourceSha: f.sourceSha };
+	const origin = { ...source, slot: "p2", runId: "42", attempt: "1" };
+	const record = {
+		scope: {
+			namespace: "agent-infra-preview-p2",
+			claudePaseo: { namespaceUid: "test-uid" },
+			validUntil: 1234,
+		},
+		target: source,
+		writer: { runId: "42", attempt: "1" },
+		revision: 3,
+		priorRevision: 2,
+	};
+	const original = {
+		deploymentRelease: f.release,
+		configuration: {
+			worker: { "browser-conformance-candidate.json": "original" },
+		},
+	};
+	let upgraded = false;
+	const sealed = "b".repeat(64);
+	const helm = (args) => {
+		if (args[0] === "list") return "agent-infra";
+		if (args[0] === "history")
+			return JSON.stringify(
+				upgraded
+					? [
+							{ status: "superseded", revision: 2 },
+							{ status: "deployed", revision: 3 },
+						]
+					: [{ status: "deployed", revision: 2 }],
+			);
+		if (args[1] === "values") {
+			return JSON.stringify(
+				upgraded
+					? { previewSlot: origin, deploymentRelease: measuredRelease }
+					: original,
+			);
+		}
+		if (args[1] === "manifest") return "deployed manifest";
+		f.phase.push(args[0]);
+		if (args[0] === "upgrade") upgraded = true;
+		return "";
+	};
+	let measuredRelease;
+	const rollout = await f.run(
+		{
+			previewSingleAgentRelease,
+			readInstalledClaudePaseoScope: (values) =>
+				values?.configuration?.worker?.["browser-conformance-candidate.json"],
+			captureClaudePaseoWithdrawal: () => record,
+			watchClaudePaseoSignerExit: () => ({
+				result: Promise.resolve("2026-12-01T00:00:00Z"),
+				stop() {},
+			}),
+			readClaudePaseoWithdrawalHosts: () => sealed,
+			deployedPreviewRevision: () => (upgraded ? 3 : 2),
+			measurePreviewTemplatePreflight: ({ release, work }) => {
+				measuredRelease = release;
+				return join(work, "measured");
+			},
+			verifyPreviewPreflight(_slot, rev) {
+				assert.equal(rev, 3);
+			},
+			updateSlot(phase, _ns, _release, env, _executor, _version, revision) {
+				if (phase === "values") return { previewSlot: origin };
+				f.phase.push(phase);
+				if (phase === "helm-start")
+					assert.deepEqual(
+						JSON.parse(env.AGENT_INFRA_PREVIEW_WITHDRAWAL),
+						record,
+					);
+				if (phase === "reconcile") {
+					assert.equal(revision, 3);
+					assert.equal(env.AGENT_INFRA_PREVIEW_WITHDRAWAL_HOSTS, sealed);
+				}
+				return phase;
+			},
+		},
+		{ helm },
+	);
+	assert.deepEqual(rollout, { revision: 3, sourceSha: f.sourceSha });
+	assert.deepEqual(
+		f.phase.filter((event) =>
+			[
+				"helm-start",
+				"upgrade",
+				"withdrawal-exit",
+				"test",
+				"withdrawal-targets",
+				"reconcile",
+			].includes(event),
+		),
+		[
+			"helm-start",
+			"upgrade",
+			"withdrawal-exit",
+			"test",
+			"withdrawal-targets",
+			"reconcile",
+		],
+	);
+});
+
 test("pending Claude Paseo withdrawal resumes only the installed revision and sealed originals", async (t) => {
 	const f = fixture(t, "p2");
 	const origin = {
@@ -577,9 +685,15 @@ test("pending Claude Paseo withdrawal resumes only the installed revision and se
 	};
 	const phases = [];
 	let proofLost = false;
+	let smokeFailed = false;
+	let canReadExit = false;
 	let pending = record;
 	const services = {
 		readPendingClaudePaseoWithdrawal: () => pending,
+		readClaudePaseoSignerExit(value) {
+			assert.equal(value.revision, record.revision);
+			return canReadExit ? record.exit : undefined;
+		},
 		measurePreviewTemplatePreflight: () =>
 			assert.fail("must not repeat model preflight"),
 		verifyPreviewPreflight(_slot, revision, archive) {
@@ -599,6 +713,12 @@ test("pending Claude Paseo withdrawal resumes only the installed revision and se
 			if (phase === "values") return { previewSlot: origin };
 			phases.push(phase);
 			if (phase === "withdrawal-resume") return "resume-version";
+			if (phase === "withdrawal-exit") {
+				assert.equal(version, "resume-version");
+				assert.equal(env.AGENT_INFRA_PREVIEW_WITHDRAWAL_EXIT, record.exit);
+				pending = { ...pending, exit: record.exit };
+				return "exit-version";
+			}
 			assert.equal(env.AGENT_INFRA_PREVIEW_WITHDRAWAL_HOSTS, sealed);
 			if (phase === "withdrawal-targets") {
 				assert.equal(version, "resume-version");
@@ -611,6 +731,11 @@ test("pending Claude Paseo withdrawal resumes only the installed revision and se
 		},
 	};
 	const helm = (args) => {
+		if (args[0] === "test") {
+			phases.push("Helm smoke test");
+			if (smokeFailed) throw new Error("Helm smoke failed");
+			return "";
+		}
 		assert.equal(args[0], "get");
 		assert.equal(args[args.indexOf("--revision") + 1], "2");
 		return args[1] === "manifest"
@@ -632,6 +757,7 @@ test("pending Claude Paseo withdrawal resumes only the installed revision and se
 	);
 	assert.deepEqual(phases, [
 		"withdrawal-resume",
+		"Helm smoke test",
 		"seal original Hosts",
 		"withdrawal-targets",
 		"verify original Hosts",
@@ -644,17 +770,31 @@ test("pending Claude Paseo withdrawal resumes only the installed revision and se
 	});
 	assert.deepEqual(phases, [
 		"withdrawal-resume",
+		"Helm smoke test",
 		"verify original Hosts",
 		"reconcile",
 	]);
 
 	phases.length = 0;
-	pending = { ...pending, exit: undefined };
+	pending = { ...pending, exit: undefined, hostSet: undefined };
 	await assert.rejects(
 		f.run(services, { helm, work: retryWork() }),
 		/PREVIEW_CLAUDE_PASEO_WITHDRAWAL_UNAVAILABLE/u,
 	);
-	assert.deepEqual(phases, []);
+	assert.deepEqual(phases, ["withdrawal-resume"]);
+	phases.length = 0;
+	canReadExit = true;
+	smokeFailed = true;
+	await assert.rejects(
+		f.run(services, { helm, work: retryWork() }),
+		/Helm smoke failed/u,
+	);
+	assert.deepEqual(phases, [
+		"withdrawal-resume",
+		"withdrawal-exit",
+		"Helm smoke test",
+	]);
+	assert.equal(pending.exit, record.exit);
 });
 
 for (const slot of ["p1", "p2"]) {

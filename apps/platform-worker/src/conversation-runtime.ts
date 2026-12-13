@@ -228,6 +228,7 @@ export interface ConversationRuntimeOptionsV2 {
 		readonly baseUrl: string;
 		readonly archiveTarget?: ConversationArchiveTargetProofV1;
 		readonly sessionBrowserFacts?: true;
+		readonly businessRenewalValidUntil?: number;
 		readonly oauthServiceToken?: string;
 		readonly serviceToken: string;
 		readonly workerId: string;
@@ -2162,6 +2163,9 @@ export function createConversationRuntimeV2(
 				await latch(prepared, active);
 				denied();
 			}
+			const renewalDeadline = prepared.target.businessRenewalValidUntil;
+			if (renewalDeadline !== undefined && renewalDeadline <= Date.now())
+				denied("RUNTIME_CANDIDATE_RENEWAL_REVOKED");
 			if (!prepared.state.hostSessionRef)
 				unavailable("RUNTIME_ACCEPTANCE_UNKNOWN");
 			const body = {

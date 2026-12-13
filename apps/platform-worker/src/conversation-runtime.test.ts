@@ -21,6 +21,10 @@ import type {
 	TaskAuthorizationBoundaryV1,
 	WorkloadReconciliationStateV1,
 } from "@agent-infra/platform-core";
+import {
+	ConversationRuntimeHostError,
+	createConversationDispatchUseCaseV1 as createProductionConversationDispatch,
+} from "@agent-infra/platform-core";
 import { describe, expect, it, vi } from "vitest";
 import { createConversationDispatchUseCaseV1 } from "../../../packages/platform-core/src/conversation-dispatch.js";
 import { runtimeRequest } from "../../../packages/platform-core/src/conversation-dispatch-runtime.js";
@@ -339,6 +343,124 @@ function harness(
 		record: () => record,
 	};
 }
+
+it.each(["processing", "unknown"] as const)(
+	"continues the original %s V4 drain after candidate renewal is revoked",
+	async (executionStatus) => {
+		const h = harness();
+		Object.assign(h.state, { executionStatus });
+		const claim = { ...h.claim, executionStatus };
+		const resolved = h.resolver.getMockImplementation()!;
+		h.resolver.mockImplementation((input) => {
+			if (input.command === "execution.renew")
+				throw new ConversationRuntimeHostError(
+					"RUNTIME_CANDIDATE_RENEWAL_REVOKED",
+					true,
+				);
+			return resolved(input);
+		});
+		const acknowledged: string[] = [];
+		const persisted: string[] = [];
+		const completed = {
+			schemaVersion: 1,
+			adapterEventKey: "result",
+			cursor: "final",
+			executionId: claim.executionId,
+			occurredAt: "2026-09-14T12:00:01Z",
+			type: "completed",
+			payload: { status: "completed" },
+		};
+		h.fetcher.mockImplementation(async (url, init) => {
+			const path = new URL(String(url)).pathname;
+			const body = JSON.parse(init?.body as string);
+			const grant = verify(body.grant);
+			expect(grant.claims.executionId).toBe(claim.executionId);
+			if (path.endsWith("/events/stream"))
+				return new Response(
+					`id: final\nevent: completed\ndata: ${JSON.stringify(completed)}\n\n`,
+					{
+						headers: { "content-type": "text/event-stream" },
+					},
+				);
+			if (path.endsWith("/events/ack")) {
+				acknowledged.push(body.confirmedCursor);
+				return Response.json({
+					schemaVersion: 3,
+					executionId: claim.executionId,
+					confirmedCursor: body.confirmedCursor,
+				});
+			}
+			if (path.endsWith("/status"))
+				return Response.json({
+					schemaVersion: 3,
+					outcome: "found",
+					executionId: claim.executionId,
+					hostSessionRef: "host",
+					status: "running",
+				});
+			throw new Error(
+				"Only the original execution readback may contact the Host",
+			);
+		});
+		const dispatch = createProductionConversationDispatch({
+			authorization: h.runtime.authorization,
+			runtimeHost: h.runtime.runtimeHost,
+			store: {
+				claim: async () => ({ outcome: "claimed", claim }),
+				prepareRuntimeDispatch: async () => true,
+				recordRuntimeResponse: async () => true,
+				renew: async () => true,
+				cancelUnaccepted: async () => {
+					throw new Error("The original Turn was accepted");
+				},
+				retry: async (input) => {
+					throw new Error(input.errorCode);
+				},
+				finish: async () => true,
+			},
+			events: {
+				async persist(command) {
+					persisted.push(command.runtimeCursor);
+					Object.assign(h.state, {
+						runtimeCursor: command.runtimeCursor,
+						executionStatus: "completed",
+					});
+					return {
+						outcome: "accepted",
+						event: {
+							schemaVersion: 1,
+							eventId: command.adapterEventKey,
+							conversationId: command.conversationId,
+							executionId: command.executionId,
+							sequence: 1,
+							conversationCursor: 1,
+							occurredAt: command.occurredAt,
+							event: command.event,
+						},
+					};
+				},
+			},
+		});
+		try {
+			await expect(
+				dispatch.dispatch({
+					schemaVersion: 1,
+					itemId: claim.itemId,
+					workerId: claim.leaseOwner,
+				}),
+			).resolves.toMatchObject({ outcome: "accepted" });
+			expect(persisted).toEqual(["final"]);
+			expect(acknowledged).toEqual(["final"]);
+			expect(
+				h.resolver.mock.calls.some(
+					([input]) => input.command === "execution.renew",
+				),
+			).toBe(true);
+		} finally {
+			h.runtime.close();
+		}
+	},
+);
 
 describe("Trusted conversation Runtime adapter", () => {
 	it("reads the original Host page after an active handoff receipt was lost", async () => {

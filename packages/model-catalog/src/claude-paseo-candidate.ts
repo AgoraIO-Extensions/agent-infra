@@ -100,6 +100,18 @@ export async function readClaudePaseoCandidateBindingV1(
 	return parseClaudePaseoCandidateBindingV1(JSON.parse(raw));
 }
 
+export function claudePaseoScopeIdentityV1({
+	target,
+	scope,
+}: ClaudePaseoCandidateBindingV1) {
+	return {
+		sha256: createHash("sha256")
+			.update(JSON.stringify({ target, scope }))
+			.digest("hex"),
+		validUntil: scope.validUntil,
+	};
+}
+
 /** A named target must pass the current scope or be denied. Preserve the ordinary directory for other Agents. */
 export function resolveClaudePaseoCandidateModelBindingV1(
 	selection: ClaudePaseoCandidateBindingV1 | undefined,
@@ -138,5 +150,9 @@ export function resolveClaudePaseoCandidateModelBindingV1(
 			base.imageRepository !== selection.imageRepository)
 	)
 		throw new Error("CLAUDE_PASEO_CANDIDATE_BINDING_INVALID");
-	return { ...base, transport: target.transport };
+	return {
+		...base,
+		transport: target.transport,
+		claudePaseoScope: claudePaseoScopeIdentityV1(selection),
+	};
 }

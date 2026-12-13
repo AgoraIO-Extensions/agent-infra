@@ -35,6 +35,11 @@ export interface StandardTemplateModelBindingV1 {
 	readonly templateId: string;
 	/** Deployment selection included in the immutable V4 projection fingerprint. */
 	readonly transport?: "paseo-sdk" | "paseo-sdk-pod";
+	/** Fingerprint of the installed candidate authorization bound into a frozen V4 projection. */
+	readonly claudePaseoScope?: {
+		readonly sha256: string;
+		readonly validUntil: number;
+	};
 	readonly imageDigest: string;
 	/**
 	 * Optional pull repository for this template. Older single-repository
@@ -101,10 +106,20 @@ const templateBindingSchema = z
 		driver: z.enum(["codex", "claude", "acp", "pi"]),
 		protocol: RuntimeModelProtocolV1Schema,
 		transport: z.enum(["paseo-sdk", "paseo-sdk-pod"]).optional(),
+		claudePaseoScope: z
+			.strictObject({
+				sha256: z.string().regex(/^[a-f0-9]{64}$/u),
+				validUntil: z.number().int().positive().safe(),
+			})
+			.optional(),
 	})
 	.refine(
 		(binding) =>
 			binding.protocol === standardTemplateProtocol[binding.driver] &&
+			(!binding.claudePaseoScope ||
+				(binding.driver === "claude" &&
+					binding.templateId === "claude" &&
+					binding.transport === "paseo-sdk-pod")) &&
 			(binding.transport === undefined ||
 				binding.driver === "pi" ||
 				((binding.driver === "codex" ||

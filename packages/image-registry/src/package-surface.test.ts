@@ -1,9 +1,11 @@
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 
 import { describe, expect, it } from "vitest";
 
+const run = promisify(execFile);
 const manifestPath = fileURLToPath(new URL("../package.json", import.meta.url));
 const packageRoot = fileURLToPath(new URL("..", import.meta.url));
 
@@ -29,12 +31,12 @@ describe("image-registry package surface", () => {
 			"createOciImageRegistryAdapterV1",
 		]);
 
-		const pack = JSON.parse(
-			execFileSync("npm", ["pack", "--dry-run", "--json", "--ignore-scripts"], {
-				cwd: packageRoot,
-				encoding: "utf8",
-			}),
-		)[0];
+		const { stdout } = await run(
+			"npm",
+			["pack", "--dry-run", "--json", "--ignore-scripts"],
+			{ cwd: packageRoot, encoding: "utf8", timeout: 25_000 },
+		);
+		const [pack] = JSON.parse(stdout);
 		const packedFiles = pack.files.map((file: { path: string }) => file.path);
 		expect(packedFiles).toEqual(
 			expect.arrayContaining([
@@ -47,5 +49,5 @@ describe("image-registry package surface", () => {
 		expect(packedFiles.some((path: string) => path.includes("test"))).toBe(
 			false,
 		);
-	});
+	}, 30_000);
 });
