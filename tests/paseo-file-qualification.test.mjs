@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import {
 	paseoDevelopmentBrowserDeclaration,
@@ -15,7 +18,10 @@ import {
 	projectProviderCapabilities,
 	selectProviderDeploymentBinding,
 } from "../packages/agent-runtime/src/provider-registry.ts";
-import { readPaseoAuthorizationRefusal } from "./support/runtime-file-bridge-probe.mjs";
+import {
+	readPaseoAuthorizationRefusal,
+	signedSubmitTurnV4,
+} from "./support/runtime-file-bridge-probe.mjs";
 
 const imageDigest = "sha256:" + "a".repeat(64);
 const browser = {
@@ -148,34 +154,37 @@ test("the Paseo authorization observations accept only explicit production refus
 			},
 		},
 	};
-	for (const name of ["missing-browser-binding", "wrong-subject"]) {
-		assert.equal(
-			readPaseoAuthorizationRefusal(contracts, name, denied).reason,
-			"session_preparation_failed",
-		);
-		for (const response of [
-			{ status: 500, json: denied.json },
-			{ status: 200, json: undefined },
-			{ status: 200, json: { ...denied.json, result: { outcome: "unknown" } } },
-			{
-				status: 200,
-				json: {
-					...denied.json,
-					result: { ...denied.json.result, reason: "file_input_unavailable" },
-				},
+	assert.equal(
+		readPaseoAuthorizationRefusal(contracts, "missing-browser-binding", denied)
+			.reason,
+		"session_preparation_failed",
+	);
+	for (const response of [
+		{ status: 500, json: denied.json },
+		{ status: 200, json: undefined },
+		{ status: 200, json: { ...denied.json, result: { outcome: "unknown" } } },
+		{
+			status: 200,
+			json: {
+				...denied.json,
+				result: { ...denied.json.result, reason: "file_input_unavailable" },
 			},
-		])
-			assert.throws(() =>
-				readPaseoAuthorizationRefusal(contracts, name, response),
-			);
-	}
+		},
+	])
+		assert.throws(() =>
+			readPaseoAuthorizationRefusal(
+				contracts,
+				"missing-browser-binding",
+				response,
+			),
+		);
 	const outOfScope = {
 		status: 403,
 		json: {
 			schemaVersion: 1,
-			code: "RUNTIME_GRANT_INVALID",
+			code: "RUNTIME_SESSION_BINDING_MISMATCH",
 			retryable: false,
-			message: "Runtime authorization does not match this deployment",
+			message: "Runtime session does not match this request",
 			traceId: "b3dd88fc-959a-42f7-ab98-935a38f07c02",
 		},
 	};
@@ -193,6 +202,94 @@ test("the Paseo authorization observations accept only explicit production refus
 	assert.throws(() =>
 		readPaseoAuthorizationRefusal(contracts, "wrong-session", denied),
 	);
+	assert.throws(() =>
+		readPaseoAuthorizationRefusal(contracts, "wrong-subject", denied),
+	);
+});
+
+test("the signed probe requests reuse the original Runtime Host session across both explicit refusals", async (t) => {
+	const contracts = await import(
+		"../packages/contracts/dist/runtime/index.mjs"
+	);
+	const {
+		FileRuntimeStore,
+		FakeRuntimeDriver,
+		RuntimeHost,
+		createRuntimeExecutionGrantValidatorV4,
+	} = await import("../packages/agent-runtime/dist/index.mjs");
+	const root = await mkdtemp(join(tmpdir(), "paseo-session-binding-"));
+	t.after(() => rm(root, { recursive: true, force: true }));
+	const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+	const store = await FileRuntimeStore.open(join(root, "host.json"));
+	const selection = {
+		schemaVersion: 1,
+		modelOptionId: "fixture-model",
+		reasoningLevel: "high",
+	};
+	const driver = await FakeRuntimeDriver.open(join(root, "driver.json"), [
+		selection,
+	]);
+	const grantValidation = {
+		expectedIssuer: "synthetic-platform",
+		expectedWorkerId: "synthetic-worker",
+	};
+	const host = await RuntimeHost.open({
+		store,
+		driver,
+		grantValidation,
+		grantValidationV2: grantValidation,
+		validateGrantV4: createRuntimeExecutionGrantValidatorV4(
+			new Map([["file-bridge-probe-key", publicKey]]),
+			grantValidation,
+		),
+	});
+	try {
+		const submit = async (name, conversationId, options = {}) => {
+			const { transport } = await signedSubmitTurnV4({
+				contracts,
+				privateKey,
+				selection,
+				relayKey: "synthetic-canary",
+				attachments: [],
+				binding: {
+					conversationId,
+					executionId: `execution-${name}`,
+					turnId: `turn-${name}`,
+				},
+				...options,
+			});
+			return host.submitTurnV4(transport);
+		};
+		const original = await submit("original", "session-original");
+		assert.equal(original.result.outcome, "accepted");
+		const { hostSessionRef } = original;
+		for (const [name, conversation, options] of [
+			["wrong-session", "session-other", { hostSessionRef }],
+			[
+				"wrong-subject",
+				"session-original",
+				{ hostSessionRef, requestPrincipalId: "synthetic-other-owner" },
+			],
+		]) {
+			await assert.rejects(submit(name, conversation, options), (error) => {
+				readPaseoAuthorizationRefusal(contracts, name, {
+					status: error.httpStatus,
+					json: {
+						schemaVersion: 1,
+						code: error.code,
+						message: error.message,
+						retryable: error.retryable,
+						traceId: "b3dd88fc-959a-42f7-ab98-935a38f07c02",
+					},
+				});
+				return true;
+			});
+		}
+		assert.equal(await driver.sideEffectCount(), 1);
+	} finally {
+		await host.close();
+		await store.close();
+	}
 });
 
 test("cleanup removes every Docker-owned directory without using the runner UID", () => {
@@ -344,14 +441,15 @@ async function syntheticConversionInput(role) {
 							{
 								name: "wrong-session",
 								status: 403,
-								code: "RUNTIME_GRANT_INVALID",
-								reason: "Runtime authorization does not match this deployment",
+								code: "RUNTIME_SESSION_BINDING_MISMATCH",
+								reason: "Runtime session does not match this request",
 							},
 							{
 								name: "wrong-subject",
-								status: 200,
-								code: "RUNTIME_TURN_NOT_SUBMITTED",
-								reason: "session_preparation_failed",
+								status: 403,
+								code: "RUNTIME_GRANT_INVALID",
+								reason:
+									"Runtime authorization is unavailable or does not authorize this operation",
 							},
 						],
 						screenshotLimit: { limitBytes: 1, files: false },

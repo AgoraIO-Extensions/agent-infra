@@ -1246,14 +1246,15 @@ export const paseoAuthorizationRefusals = Object.freeze([
 	Object.freeze({
 		name: "wrong-session",
 		status: 403,
-		code: "RUNTIME_GRANT_INVALID",
-		reason: "Runtime authorization does not match this deployment",
+		code: "RUNTIME_SESSION_BINDING_MISMATCH",
+		reason: "Runtime session does not match this request",
 	}),
 	Object.freeze({
 		name: "wrong-subject",
-		status: 200,
-		code: "RUNTIME_TURN_NOT_SUBMITTED",
-		reason: "session_preparation_failed",
+		status: 403,
+		code: "RUNTIME_GRANT_INVALID",
+		reason:
+			"Runtime authorization is unavailable or does not authorize this operation",
 	}),
 ]);
 
@@ -1886,29 +1887,30 @@ export async function runFileBridgeOriginProbe({
 					return browser.evidence;
 				},
 			);
+			const turn = await probeStep("file-bridge-session-round-trip", () =>
+				fileTurn("paseo-positive", session, "ok", sessionConversationId),
+			);
+			const resultSha256 = await probeStep("file-bridge-paseo-result", () => {
+				assertRoundTrip(turn);
+				const uploaded = fixture.scenario.result.uploadedSha256;
+				assert.equal(uploaded, turn.descriptor.sha256);
+				assert.ok(model.state.manifestSeen >= 1);
+				return uploaded;
+			});
+			// Keep the original Host Session reference so both requests exercise
+			// its persisted authority. A null reference can create a new Session.
+			const hostSessionRef = turn.accepted.json.hostSessionRef;
 			authorizationCases.push(
 				await probeStep("file-bridge-paseo-wrong-session", () =>
-					proveDenied("wrong-session", "other-session"),
+					proveDenied("wrong-session", "other-session", { hostSessionRef }),
 				),
-			);
-			authorizationCases.push(
 				await probeStep("file-bridge-paseo-wrong-subject", () =>
 					proveDenied("wrong-subject", sessionConversationId, {
+						hostSessionRef,
 						requestPrincipalId: "synthetic-other-owner",
 					}),
 				),
 			);
-			const turn = await probeStep("file-bridge-session-round-trip", () =>
-				fileTurn("paseo-positive", session, "ok", sessionConversationId),
-			);
-			await probeStep("file-bridge-paseo-result", () => {
-				assertRoundTrip(turn);
-				assert.equal(
-					fixture.scenario.result.uploadedSha256,
-					turn.descriptor.sha256,
-				);
-				assert.ok(model.state.manifestSeen >= 1);
-			});
 			const before = fixture.snapshot();
 			const modelBefore = model.state.requests;
 			const stopped = await running.stop();
@@ -1977,7 +1979,7 @@ export async function runFileBridgeOriginProbe({
 					resultFiles: {
 						status: "passed",
 						fileId: turn.resultFileId,
-						sha256: fixture.scenario.result.uploadedSha256,
+						sha256: resultSha256,
 						source: "runtime-file-exchange-result-completion",
 					},
 					authorizationCases,
