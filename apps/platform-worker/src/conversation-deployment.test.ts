@@ -1390,13 +1390,27 @@ async function prepareCoreSdkSession(
 			throw new Error("Original registered Session Pod UID is required");
 		const { transport: _, ...nativeBinding } =
 			projection.standardTemplateBinding;
-		const rollback = createProductionConversationRuntimeResolverV2({
-			...businessOptions,
-			workload: {
-				...businessOptions.workload,
-				templateModelBindings: [nativeBinding],
+		const expired = {
+			scope: {
+				validUntil: Date.now() - 1,
+				userIds: [claim.sandbox.principal.id],
 			},
-		});
+			target: {
+				agentId: claim.sandbox.agentId,
+				configurationRevision: deployment.configRevision,
+			},
+		} as NonNullable<WorkloadRuntimeOptionsV1["claudePaseoCandidate"]>;
+		const resolver = (claudePaseoCandidate?: typeof expired) =>
+			createProductionConversationRuntimeResolverV2({
+				...businessOptions,
+				workload: {
+					...businessOptions.workload,
+					templateModelBindings: [nativeBinding],
+					claudePaseoCandidate,
+				},
+			});
+		const rollback = resolver();
+		const expiredMounted = resolver(expired);
 		const replay = {
 			...businessRequest,
 			workload: null,
@@ -1418,6 +1432,24 @@ async function prepareCoreSdkSession(
 		const ack = await rollback({ ...replay, command: "events.ack" });
 		expect(read).toMatchObject({ sessionBrowserFacts: true });
 		expect(ack).toEqual(read);
+		expect(
+			await expiredMounted({ ...replay, command: "events.persist" }),
+		).toEqual(read);
+		expect(
+			await expiredMounted({
+				...replay,
+				purpose: "control",
+				command: "turn.stop",
+			}),
+		).toEqual(read);
+		const originalNetworkRules = structuredClone(network.spec!.egress);
+		network.spec!.egress = [];
+		await expect(
+			expiredMounted({ ...replay, command: "events.persist" }),
+		).rejects.toMatchObject({
+			code: "RUNTIME_WORKLOAD_UNAVAILABLE",
+		});
+		network.spec!.egress = originalNetworkRules;
 		for (const command of ["turn.stop", "generation.cancel"] as const) {
 			await expect(
 				rollback({ ...replay, purpose: "control", command }),

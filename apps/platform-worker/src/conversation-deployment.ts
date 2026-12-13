@@ -797,6 +797,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 					false,
 					observation.resources.find((resource) => resource.kind === "Secret"),
 					{
+						retainedClaudePaseo: true,
 						maintenanceBinding:
 							(await workload.readMaintenanceBinding?.(sandbox)) ?? null,
 					},
@@ -1607,6 +1608,7 @@ export function createSessionSandboxResourceInputResolverV1(
 		resourceFence: number,
 		requireCurrentTemplateTrust = true,
 		retainedTextOnly = false,
+		retainedClaudePaseo = false,
 	): SessionSandboxResourceInputV1 => {
 		const projectedTemplateId =
 			modelProjection &&
@@ -1618,17 +1620,20 @@ export function createSessionSandboxResourceInputResolverV1(
 			typeof modelProjection.standardTemplateBinding.templateId === "string"
 				? modelProjection.standardTemplateBinding.templateId
 				: undefined;
-		const templateBinding = projectedTemplateId
-			? workerTemplateBindingsForAgentV1(
-					workload,
-					binding.agentId,
-					deployment.configRevision,
-				).find(
-					(candidate) =>
-						candidate.templateId === projectedTemplateId &&
-						candidate.imageDigest === deployment.imageDigest,
-				)
-			: undefined;
+		const templateBinding = retainedClaudePaseo
+			? validateRuntimeModelProjectionV4(modelProjection)
+					.standardTemplateBinding
+			: projectedTemplateId
+				? workerTemplateBindingsForAgentV1(
+						workload,
+						binding.agentId,
+						deployment.configRevision,
+					).find(
+						(candidate) =>
+							candidate.templateId === projectedTemplateId &&
+							candidate.imageDigest === deployment.imageDigest,
+					)
+				: undefined;
 		const sessionTrialImage = retainedTextOnly
 			? workload.policy.sigCoreRetainedSdkImage
 			: trialImage;
@@ -2066,6 +2071,7 @@ function createSessionSandboxAllocationResolverV1(
 		recordedSecret?: SessionSandboxResourceIdentityV1,
 		observation?: {
 			archiveReadOnly?: true;
+			retainedClaudePaseo?: true;
 			maintenanceBinding: Awaited<
 				ReturnType<
 					NonNullable<WorkloadRuntimeOptionsV1["readMaintenanceBinding"]>
@@ -2220,6 +2226,7 @@ function createSessionSandboxAllocationResolverV1(
 			resourceFence,
 			requireCurrentTemplateTrust,
 			retainedTextOnly,
+			observation?.retainedClaudePaseo,
 		);
 		if (
 			selectedProvisioning &&
