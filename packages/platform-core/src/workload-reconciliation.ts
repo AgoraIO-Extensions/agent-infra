@@ -777,6 +777,21 @@ export function createWorkloadReconciliationV1(dependencies: {
 					};
 				};
 				try {
+					if (
+						!stopped &&
+						!state.retainedFailure &&
+						(state.phase === "ready" || state.phase === "failed") &&
+						runtime.deploymentBindingChanged?.(state)
+					)
+						return advance("preflight", {
+							candidate: {
+								configuration: state.candidate.configuration,
+								deployment: null,
+							},
+							revision: nextRevision(state.revision),
+							failureCode: null,
+							rollback: false,
+						});
 					// A persisted rejection means the route was closed and no resource
 					// teardown is owed. New lifecycle intent still takes the normal path.
 					if (
@@ -961,15 +976,6 @@ export function createWorkloadReconciliationV1(dependencies: {
 							});
 						}
 						case "ready": {
-							if (!stopped && runtime.deploymentBindingChanged?.(state)) {
-								return advance("preflight", {
-									candidate: {
-										configuration: state.candidate.configuration,
-										deployment: null,
-									},
-									revision: nextRevision(state.revision),
-								});
-							}
 							const health = await observeWorkload();
 							if (health === "certificate-unavailable")
 								return await closeUnreadableCertificate();

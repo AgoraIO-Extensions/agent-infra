@@ -895,6 +895,9 @@ export function createProductionConversationRuntimeResolverV2(options: {
 					...(businessRenewalValidUntil === undefined
 						? {}
 						: { businessRenewalValidUntil }),
+					...(input.command === "session.status"
+						? { originalStatusOnly: true as const }
+						: {}),
 					connectionConsumer,
 				};
 			}

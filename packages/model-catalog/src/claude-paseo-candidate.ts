@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import {
 	BrowserReleaseCandidateV1Schema,
 	ClaudePaseoCandidateTargetV1Schema,
+	claudePaseoScopeIdentityPayloadV1,
 } from "@agent-infra/contracts/runtime";
 import { parseWorkloadExecutionCapacityV1 } from "@agent-infra/platform-core";
 import { z } from "zod";
@@ -106,7 +107,7 @@ export function claudePaseoScopeIdentityV1({
 }: ClaudePaseoCandidateBindingV1) {
 	return {
 		sha256: createHash("sha256")
-			.update(JSON.stringify({ target, scope }))
+			.update(claudePaseoScopeIdentityPayloadV1(target, scope))
 			.digest("hex"),
 		validUntil: scope.validUntil,
 	};

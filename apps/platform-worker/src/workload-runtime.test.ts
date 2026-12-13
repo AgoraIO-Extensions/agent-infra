@@ -28,6 +28,7 @@ import {
 import { createOciImageRegistryAdapterV1 } from "@agent-infra/image-registry";
 import {
 	adoptTemplateValidationV2,
+	claudePaseoScopeIdentityV1,
 	createDeploymentModelCatalogAdapterV1,
 	createFakeModelAccessValidatorV1,
 	createFakeModelCatalogAdapterV1,
@@ -5783,6 +5784,9 @@ describe("full-key execution capacity", () => {
 		).toEqual({
 			...binding,
 			transport: "paseo-sdk-pod",
+			claudePaseoScope: claudePaseoScopeIdentityV1(
+				f.options.claudePaseoCandidate!,
+			),
 		});
 		expect(isWorkloadExecutionCapacityCurrentV1(f.options, f.state)).toBe(true);
 		const removed = { ...f.options, claudePaseoCandidate: undefined };
@@ -5796,6 +5800,45 @@ describe("full-key execution capacity", () => {
 			validateRuntimeModelProjectionV4(f.state.verified.modelProjection)
 				.standardTemplateBinding.transport,
 		).toBe("paseo-sdk-pod");
+		const originalCandidate = f.options.claudePaseoCandidate;
+		assert(originalCandidate);
+		const nextCandidate = {
+			...originalCandidate,
+			scope: {
+				...originalCandidate.scope,
+				attempt: originalCandidate.scope.attempt + 1,
+			},
+		};
+		const frozen = f.state;
+		for (const phase of ["ready", "failed"] as const) {
+			for (const candidate of [undefined, nextCandidate]) {
+				const next = fixture(
+					{ ...f.options, claudePaseoCandidate: candidate },
+					{
+						configuration,
+						state: { ...frozen, phase },
+					},
+				);
+				await next.tick(1);
+				expect(next.state?.phase).toBe("preflight");
+				expect(next.state?.verified).toEqual(frozen.verified);
+				await next.tick(8);
+				expect(next.state?.phase).toBe("ready");
+				expect(
+					validateRuntimeModelProjectionV4(
+						next.state?.verified?.modelProjection,
+					).standardTemplateBinding,
+				).toEqual(
+					candidate
+						? {
+								...binding,
+								transport: "paseo-sdk-pod",
+								claudePaseoScope: claudePaseoScopeIdentityV1(candidate),
+							}
+						: binding,
+				);
+			}
+		}
 	});
 
 	it("persists approved SDK ACS and retained Native ECI capacity with Agent ECI and Session ACS", async () => {

@@ -354,7 +354,7 @@ export async function readClaudePaseoWithdrawalSessionsV1(input: {
 	namespace: string;
 	configurationRevision: number;
 	imageDigest: string;
-	resourceConfigurationHash: string;
+	scope: { sha256: string; validUntil: number };
 }) {
 	const client = postgres(input.databaseUrl, { max: 1 });
 	try {
@@ -364,17 +364,23 @@ export async function readClaudePaseoWithdrawalSessionsV1(input: {
 				const rows = await tx<
 					{
 						conversation_id: string;
-						bindings: { driver: string | null; transport: string | null }[];
+						resource_hash: string | null;
+						bindings: {
+							driver: string | null;
+							transport: string | null;
+							scope: unknown;
+						}[];
 						registrations: { hostPodUid: string; sessionPodUid: string }[];
 					}[]
 				>`
-				select a.conversation_id, coalesce(preparation.bindings, '[]'::jsonb) as bindings,
+				select a.conversation_id, a.resource_policy->>'resourceConfigurationHash' as resource_hash, coalesce(preparation.bindings, '[]'::jsonb) as bindings,
 					coalesce(registration.pods, '[]'::jsonb) as registrations
 				from platform.session_sandbox_allocations a
 				left join lateral (
 					select jsonb_agg(distinct jsonb_build_object(
 						'driver', model#>>'{standardTemplateBinding,driver}',
-						'transport', model#>>'{standardTemplateBinding,transport}')) as bindings
+						'transport', model#>>'{standardTemplateBinding,transport}',
+						'scope', model#>'{standardTemplateBinding,claudePaseoScope}')) as bindings
 					from (
 						select coalesce(o.payload#>'{lifecycle,source,modelProjection}', o.payload->'modelProjection') as model
 						from platform.outbox_items o
@@ -410,13 +416,41 @@ export async function readClaudePaseoWithdrawalSessionsV1(input: {
 					if (binding.transport === null) continue;
 					if (binding.transport !== "paseo-sdk-pod")
 						throw new Error("CLAUDE_PASEO_WITHDRAWAL_UNAVAILABLE");
+					const scope = binding.scope as {
+						sha256?: unknown;
+						validUntil?: unknown;
+					} | null;
+					if (
+						!scope ||
+						typeof scope.sha256 !== "string" ||
+						!/^[a-f0-9]{64}$/u.test(scope.sha256) ||
+						typeof scope.validUntil !== "number" ||
+						!Number.isSafeInteger(scope.validUntil) ||
+						scope.validUntil < 1
+					)
+						throw new Error("CLAUDE_PASEO_WITHDRAWAL_UNAVAILABLE");
+					if (
+						scope.sha256 !== input.scope.sha256 ||
+						scope.validUntil !== input.scope.validUntil
+					)
+						continue;
+					if (!row.resource_hash)
+						throw new Error("CLAUDE_PASEO_WITHDRAWAL_UNAVAILABLE");
 					const sandbox = await readSessionSandboxBinding(
 						tx,
 						row.conversation_id,
 					);
 					const state =
 						sandbox &&
-						(await readSessionSandboxRuntimeState(tx, sandbox, input, true));
+						(await readSessionSandboxRuntimeState(
+							tx,
+							sandbox,
+							{
+								namespace: input.namespace,
+								resourceConfigurationHash: row.resource_hash,
+							},
+							true,
+						));
 					const source = state?.retainedPaseoSource ?? state?.controlSource;
 					const pods = source?.observation?.resources.filter(
 						(resource) => resource.kind === "Pod",

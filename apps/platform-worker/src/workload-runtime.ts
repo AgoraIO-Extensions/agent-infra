@@ -2242,8 +2242,8 @@ export function createWorkloadRuntimeV1(
 			return capabilities;
 		},
 		deploymentBindingChanged(state) {
-			const configuration = state.verified?.configuration;
-			const projection = state.verified?.modelProjection;
+			const original = state.verified ?? state.candidate;
+			const { configuration, modelProjection: projection } = original;
 			if (
 				!configuration ||
 				configuration.source.kind !== "standard" ||
@@ -2262,9 +2262,9 @@ export function createWorkloadRuntimeV1(
 					bindingsForAgent(state.agentId, configuration.revision),
 				);
 				return (
-					frozen.transport !== current.transport &&
 					(frozen.transport === "paseo-sdk-pod" ||
-						current.transport === "paseo-sdk-pod")
+						current.transport === "paseo-sdk-pod") &&
+					!isDeepStrictEqual(frozen, current)
 				);
 			} catch {
 				return false;

@@ -12596,6 +12596,7 @@ describe("idle Session Sandbox upgrade (#1523)", () => {
 				standardTemplateBinding: {
 					driver: "claude",
 					transport: "paseo-sdk-pod",
+					claudePaseoScope: { sha256: "a".repeat(64), validUntil: 2_000 },
 				},
 			} as const;
 			await client`update platform.outbox_items set payload = jsonb_set(
@@ -12652,7 +12653,14 @@ describe("idle Session Sandbox upgrade (#1523)", () => {
 					agentId: original.sandbox.agentId,
 					configurationRevision: originalPolicy.configurationRevision,
 					imageDigest: originalPolicy.imageDigest,
+					scope: projection.standardTemplateBinding.claudePaseoScope,
 				};
+				expect(
+					await readClaudePaseoWithdrawalSessionsV1({
+						...scope,
+						scope: { sha256: "b".repeat(64), validUntil: 3_000 },
+					}),
+				).toEqual([]);
 				const originalHosts = await readClaudePaseoWithdrawalSessionsV1(scope);
 				expect(originalHosts).toMatchObject([
 					{

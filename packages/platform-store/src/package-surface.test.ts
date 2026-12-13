@@ -155,6 +155,7 @@ describe("platform-store package surface", () => {
 			"outboxWakeChannelV1",
 			"platformDatabaseUrlFromEnvironment",
 			"platformQueueResourceSnapshotTimeoutMs",
+			"readClaudePaseoWithdrawalSessionsV1",
 			"readConnectionConfirmedPrincipalsV1",
 			"readConnectionConsumerSourceSelectionV1",
 			"readConnectionManualInstallationEnvironmentV1",

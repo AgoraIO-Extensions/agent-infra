@@ -15,6 +15,7 @@ import {
 } from "../deploy/ack/template-validation.mjs";
 import {
 	adoptTemplateValidationV2,
+	claudePaseoScopeIdentityV1,
 	parseClaudePaseoCandidateBindingV1,
 	resolveClaudePaseoCandidateModelBindingV1,
 } from "../packages/model-catalog/dist/index.mjs";
@@ -481,6 +482,7 @@ test("a scoped adoption resolves the named Claude binding for the approved user 
 		{
 			...base,
 			transport: "paseo-sdk-pod",
+			claudePaseoScope: claudePaseoScopeIdentityV1(binding),
 		},
 	);
 	assert.equal(

@@ -1846,17 +1846,19 @@ export async function createPlatformWorkloadWorkerOptionsV1(
 /** The protected deployment writer executes this read within the installed replacement Worker. */
 export async function verifyClaudePaseoWithdrawalV1(
 	targetInput: unknown,
-	validUntil: number,
+	scope: { sha256: string; validUntil: number },
 	expectedHostSet: string | undefined,
 	signal: AbortSignal,
 ) {
+	const { sha256: scopeSha256, validUntil } = scope;
 	const target = ClaudePaseoCandidateTargetV1Schema.parse(targetInput);
 	const { workload } = await prepare(signal);
 	if (
 		workload.policy.namespace !== `agent-infra-preview-${target.slot}` ||
 		workload.claudePaseoCandidate ||
 		!Number.isSafeInteger(validUntil) ||
-		validUntil < 1
+		validUntil < 1 ||
+		!/^[a-f0-9]{64}$/u.test(scopeSha256)
 	)
 		throw new Error("CLAUDE_PASEO_WITHDRAWAL_UNAVAILABLE");
 	const read = () =>
@@ -1866,9 +1868,7 @@ export async function verifyClaudePaseoWithdrawalV1(
 			namespace: workload.policy.namespace,
 			configurationRevision: target.configurationRevision,
 			imageDigest: target.imageDigest,
-			resourceConfigurationHash: workloadResourceConfigurationHashV1(
-				workload.policy,
-			),
+			scope: { sha256: scopeSha256, validUntil },
 		});
 	const originals = await read();
 	const identity = originals.map(({ state, registeredRuntime }) => ({

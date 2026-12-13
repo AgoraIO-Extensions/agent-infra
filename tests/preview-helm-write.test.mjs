@@ -104,7 +104,10 @@ function fixture(
 			}),
 		);
 	const prior = { ...provenance, runId: "41", sourceSha: "8".repeat(40) };
-	const hadFixture = Boolean(priorFixture && priorFixture !== "omitted");
+	const verifiedWithdrawal = priorFixture === "verified-withdrawal";
+	const hadFixture = Boolean(
+		priorFixture && priorFixture !== "omitted" && !verifiedWithdrawal,
+	);
 	let fixtureActive = hadFixture && priorFixture !== "revoked";
 	saveMarker(
 		priorFixture
@@ -112,6 +115,12 @@ function fixture(
 					...prior,
 					state: "deployed",
 					revision: "2",
+					...(verifiedWithdrawal && {
+						runId: "40",
+						attempt: "2",
+						installedRunId: prior.runId,
+						installedAttempt: prior.attempt,
+					}),
 					...(hadFixture && {
 						browserSite: JSON.stringify({ fixture: priorFixture }),
 					}),
@@ -294,8 +303,8 @@ function fixture(
 					if (tool === "gh" && priorFixture)
 						return JSON.stringify({
 							status: "completed",
-							id: Number(prior.runId),
-							run_attempt: Number(prior.attempt),
+							id: verifiedWithdrawal ? 40 : Number(prior.runId),
+							run_attempt: verifiedWithdrawal ? 2 : Number(prior.attempt),
 							repository: { full_name: repository },
 							head_repository: { full_name: repository },
 							path: ".github/workflows/deploy-preview.yml",
@@ -432,10 +441,11 @@ function fixture(
 			if (failure === "fixture upgrade failure") {
 				if (priorFixture) {
 					assert.equal(fixtureActive, false);
-					history[0].status = "superseded";
+					const prior = history.at(-1);
+					prior.status = "superseded";
 					history.push(
-						{ revision: 3, status: "failed" },
-						{ revision: 4, status: "deployed" },
+						{ revision: prior.revision + 1, status: "failed" },
+						{ revision: prior.revision + 2, status: "deployed" },
 					);
 				}
 				throw Error(failure);
@@ -555,111 +565,137 @@ PODS
 	);
 });
 
-test("the first Claude withdrawal upgrades with the ordinary production deployment wrapper", async (t) => {
-	const f = fixture(t, "p2", "", undefined, "omitted");
-	const source = { branch: "topic/helm-fence", sourceSha: f.sourceSha };
-	const origin = { ...source, slot: "p2", runId: "42", attempt: "1" };
-	const record = {
-		scope: {
-			namespace: "agent-infra-preview-p2",
-			claudePaseo: { namespaceUid: "test-uid" },
-			validUntil: 1234,
-		},
-		target: source,
-		writer: { runId: "42", attempt: "1" },
-		revision: 3,
-		priorRevision: 2,
-	};
-	const original = {
-		deploymentRelease: f.release,
-		configuration: {
-			worker: { "browser-conformance-candidate.json": "original" },
-		},
-	};
-	let upgraded = false;
-	const sealed = "b".repeat(64);
-	const helm = (args) => {
-		if (args[0] === "list") return "agent-infra";
-		if (args[0] === "history")
-			return JSON.stringify(
-				upgraded
-					? [
-							{ status: "superseded", revision: 2 },
-							{ status: "deployed", revision: 3 },
-						]
-					: [{ status: "deployed", revision: 2 }],
-			);
-		if (args[1] === "values") {
-			return JSON.stringify(
-				upgraded
-					? { previewSlot: origin, deploymentRelease: measuredRelease }
-					: original,
-			);
-		}
-		if (args[1] === "manifest") return "deployed manifest";
-		f.phase.push(args[0]);
-		if (args[0] === "upgrade") upgraded = true;
-		return "";
-	};
-	let measuredRelease;
-	const rollout = await f.run(
-		{
-			previewSingleAgentRelease,
-			readInstalledClaudePaseoScope: (values) =>
-				values?.configuration?.worker?.["browser-conformance-candidate.json"],
-			captureClaudePaseoWithdrawal: () => record,
-			watchClaudePaseoSignerExit: () => ({
-				result: Promise.resolve("2026-12-01T00:00:00Z"),
-				stop() {},
-			}),
-			readClaudePaseoWithdrawalHosts: () => sealed,
-			deployedPreviewRevision: () => (upgraded ? 3 : 2),
-			measurePreviewTemplatePreflight: ({ release, work }) => {
-				measuredRelease = release;
-				return join(work, "measured");
+for (const resume of [false, true]) {
+	test(`Claude withdrawal ${resume ? "resumes before the first Helm write" : "first upgrades with the production wrapper"}`, async (t) => {
+		const f = fixture(t, "p2", "", undefined, "omitted");
+		const source = { branch: "topic/helm-fence", sourceSha: f.sourceSha };
+		const origin = { ...source, slot: "p2", runId: "42", attempt: "1" };
+		const record = {
+			scope: {
+				namespace: "agent-infra-preview-p2",
+				claudePaseo: { namespaceUid: "test-uid" },
+				validUntil: 1234,
 			},
-			verifyPreviewPreflight(_slot, rev) {
-				assert.equal(rev, 3);
+			target: source,
+			writer: { runId: "42", attempt: "1" },
+			revision: 3,
+			priorRevision: 2,
+			archive: "original-archive",
+			manifestSha256: createHash("sha256").update("").digest("hex"),
+		};
+		const original = {
+			deploymentRelease: f.release,
+			configuration: {
+				worker: { "browser-conformance-candidate.json": "original" },
 			},
-			updateSlot(phase, _ns, _release, env, _executor, _version, revision) {
-				if (phase === "values") return { previewSlot: origin };
-				f.phase.push(phase);
-				if (phase === "helm-start")
-					assert.deepEqual(
-						JSON.parse(env.AGENT_INFRA_PREVIEW_WITHDRAWAL),
-						record,
+		};
+		let upgraded = false;
+		const sealed = "b".repeat(64);
+		const helm = (args) => {
+			if (args[0] === "list") return "agent-infra";
+			if (args[0] === "history")
+				return JSON.stringify(
+					upgraded
+						? [
+								{ status: "superseded", revision: 2 },
+								{ status: "deployed", revision: 3 },
+							]
+						: [{ status: "deployed", revision: 2 }],
+				);
+			if (args[1] === "values") {
+				return JSON.stringify(
+					upgraded
+						? {
+								previewSlot: origin,
+								deploymentRelease: measuredRelease,
+								deploymentPreflightResults: "original-archive",
+							}
+						: original,
+				);
+			}
+			if (args[1] === "manifest") return "deployed manifest";
+			f.phase.push(args[0]);
+			if (args[0] === "upgrade") {
+				const archiveArgument = args.find((value) =>
+					value.startsWith("deploymentPreflightResults="),
+				);
+				assert.equal(
+					readFileSync(archiveArgument.split("=")[1], "utf8"),
+					record.archive,
+				);
+				upgraded = true;
+			}
+			return "";
+		};
+		let measuredRelease = f.release;
+		const rollout = await f.run(
+			{
+				previewSingleAgentRelease,
+				readPendingClaudePaseoWithdrawal: () => (resume ? record : undefined),
+				readInstalledClaudePaseoScope: (values) =>
+					values?.configuration?.worker?.["browser-conformance-candidate.json"],
+				captureClaudePaseoWithdrawal: () => record,
+				watchClaudePaseoSignerExit: () => ({
+					result: Promise.resolve("2026-12-01T00:00:00Z"),
+					stop() {},
+				}),
+				readClaudePaseoWithdrawalHosts: () => sealed,
+				deployedPreviewRevision: () => (upgraded ? 3 : 2),
+				measurePreviewTemplatePreflight: ({ release, work }) => {
+					assert.equal(
+						resume,
+						false,
+						"a resumed write reuses original model evidence",
 					);
-				if (phase === "reconcile") {
-					assert.equal(revision, 3);
-					assert.equal(env.AGENT_INFRA_PREVIEW_WITHDRAWAL_HOSTS, sealed);
-				}
-				return phase;
+					measuredRelease = release;
+					const archivePath = join(work, "measured");
+					writeFileSync(archivePath, record.archive);
+					return archivePath;
+				},
+				verifyPreviewPreflight(_slot, rev) {
+					assert.equal(rev, 3);
+				},
+				updateSlot(phase, _ns, _release, env, _executor, _version, revision) {
+					if (phase === "values") return { previewSlot: origin };
+					f.phase.push(phase);
+					if (phase === "helm-start")
+						assert.deepEqual(
+							JSON.parse(env.AGENT_INFRA_PREVIEW_WITHDRAWAL),
+							record,
+						);
+					if (phase === "reconcile") {
+						assert.equal(revision, 3);
+						assert.equal(env.AGENT_INFRA_PREVIEW_WITHDRAWAL_HOSTS, sealed);
+					}
+					return phase;
+				},
 			},
-		},
-		{ helm },
-	);
-	assert.deepEqual(rollout, { revision: 3, sourceSha: f.sourceSha });
-	assert.deepEqual(
-		f.phase.filter((event) =>
+			{ helm },
+		);
+		assert.deepEqual(rollout, { revision: 3, sourceSha: f.sourceSha });
+		assert.deepEqual(
+			f.phase.filter((event) =>
+				[
+					"helm-start",
+					"withdrawal-resume",
+					"upgrade",
+					"withdrawal-exit",
+					"test",
+					"withdrawal-targets",
+					"reconcile",
+				].includes(event),
+			),
 			[
-				"helm-start",
+				resume ? "withdrawal-resume" : "helm-start",
 				"upgrade",
 				"withdrawal-exit",
 				"test",
 				"withdrawal-targets",
 				"reconcile",
-			].includes(event),
-		),
-		[
-			"helm-start",
-			"upgrade",
-			"withdrawal-exit",
-			"test",
-			"withdrawal-targets",
-			"reconcile",
-		],
-	);
-});
+			],
+		);
+	});
+}
 
 test("pending Claude Paseo withdrawal resumes only the installed revision and sealed originals", async (t) => {
 	const f = fixture(t, "p2");
@@ -680,6 +716,7 @@ test("pending Claude Paseo withdrawal resumes only the installed revision and se
 		target: { branch: origin.branch, sourceSha: f.sourceSha },
 		writer: { runId: origin.runId, attempt: origin.attempt },
 		priorRevision: 1,
+		archive: "original-archive",
 		revision: 2,
 		exit: "2026-12-01T00:00:00Z",
 	};
@@ -1357,6 +1394,45 @@ for (const state of ["rotated", "revoked", "expired"]) {
 		);
 	});
 }
+
+test("two ordinary rollbacks preserve the original withdrawal installation and verification runs", async (t) => {
+	const f = fixture(
+		t,
+		"p2",
+		"fixture upgrade failure",
+		undefined,
+		"verified-withdrawal",
+	);
+	const fields = () =>
+		Object.fromEntries(
+			Object.entries(f.marker().data).map(([key, value]) => [
+				key,
+				Buffer.from(value, "base64").toString(),
+			]),
+		);
+	const expectVerified = () =>
+		assert.deepEqual(
+			Object.fromEntries(
+				["runId", "attempt", "installedRunId", "installedAttempt"].map(
+					(key) => [key, fields()[key]],
+				),
+			),
+			{
+				runId: "40",
+				attempt: "2",
+				installedRunId: "41",
+				installedAttempt: "1",
+			},
+		);
+	await assert.rejects(f.run(), /fixture upgrade failure/u);
+	expectVerified();
+	const prior = f.marker().metadata.resourceVersion;
+	const work = mkdtempSync(join(tmpdir(), "retry-verified-withdrawal-"));
+	t.after(() => rmSync(work, { recursive: true, force: true }));
+	await assert.rejects(f.run({}, { work }), /fixture upgrade failure/u);
+	expectVerified();
+	assert.notEqual(f.marker().metadata.resourceVersion, prior);
+});
 
 test("ordinary p1 rollback does not require inspection of unregistered fixture RBAC", async (t) => {
 	const f = fixture(t, "p1", "fixture upgrade failure", undefined, "omitted");

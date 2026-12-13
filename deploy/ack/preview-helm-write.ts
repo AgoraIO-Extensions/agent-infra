@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -88,7 +90,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 			record.revision === deployedPreviewRevision(slot), withdrawalError);
 		const values = JSON.parse(helm(["get", "values", release, ...namespaceArgs, "--revision", String(record.revision), "-o", "json"]));
 		const origin = values.previewSlot;
-		assert(origin?.slot === selected && origin.branch === record.target.branch && origin.sourceSha === record.target.sourceSha &&
+		assert(values.deploymentPreflightResults === record.archive && origin?.slot === selected && origin.branch === record.target.branch && origin.sourceSha === record.target.sourceSha &&
 			origin.runId === record.writer.runId && origin.attempt === record.writer.attempt && !values.bootstrap?.databaseOnly &&
 			!["api", "worker"].some(role => ["browser-conformance-candidate.json", "claude-paseo-candidate-binding.json"]
 				.some(key => Object.hasOwn(values.configuration?.[role] ?? {}, key))), withdrawalError);
@@ -116,20 +118,48 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 		checkWithdrawal(record);
 		mutationEnv.AGENT_INFRA_PREVIEW_WITHDRAWAL_HOSTS = record.hostSet;
 	};
-	let pending = selected !== "p1" && readPendingClaudePaseoWithdrawal(namespace, kube);
-	if (pending) {
+	const pending = selected !== "p1" && readPendingClaudePaseoWithdrawal(namespace, kube);
+	const verifyOriginalSigner = (record: ClaudePaseoWithdrawal) => {
+		checkState();
+		assertMaterialsCurrent?.();
+		assert(!record.exit && !record.hostSet && record.priorRevision === deployedPreviewRevision(slot) &&
+			record.target.branch === target.source.branch && record.target.sourceSha === target.source.sha, withdrawalError);
+		const history = JSON.parse(helm(["history", release, ...namespaceArgs, "--max", "10", "-o", "json"]));
+		assert(Array.isArray(history) && history.length > 0 &&
+			history.every(row => Number.isSafeInteger(row.revision) && row.revision <= record.priorRevision) &&
+			history.filter(row => row.status === "deployed").length === 1 &&
+			history.some(row => row.revision === record.priorRevision && row.status === "deployed"), withdrawalError);
+		const current = JSON.parse(helm(["get", "values", release, ...namespaceArgs, "--revision", String(record.priorRevision), "-o", "json"]));
+		const observed = captureClaudePaseoWithdrawal({ ...record.target, current, namespace, namespaceUid,
+			priorRevision: record.priorRevision, writer: record.writer, archive: record.archive, manifestSha256: record.manifestSha256, kube });
+		assert(isDeepStrictEqual(observed, record), withdrawalError);
+	};
+	const claimWithdrawal = (record: ClaudePaseoWithdrawal) => {
+		version = updateSlot("withdrawal-resume", namespace, release, {
+			...mutationEnv, AGENT_INFRA_PREVIEW_WITHDRAWAL: JSON.stringify(record),
+		}) as string;
+		assert(typeof version === "string" && version, withdrawalError);
+	};
+	const pendingInstall = pending && deployedPreviewRevision(slot) === pending.priorRevision ? pending : undefined;
+	if (pendingInstall) {
+		assert(!recovery && !browserSite, withdrawalError);
+		verifyOriginalSigner(pendingInstall);
+		claimWithdrawal(pendingInstall);
+		Object.assign(provenance.previewSlot, pendingInstall.writer);
+	}
+	if (pending && !pendingInstall) {
 		assert(!recovery && !browserSite, withdrawalError);
 		const values = checkWithdrawal(pending);
 		const archive = join(work, "preview-withdrawal-installed-archive");
 		assert(typeof values.deploymentPreflightResults === "string" && values.deploymentPreflightResults, withdrawalError);
 		writeFileSync(archive, values.deploymentPreflightResults, { flag: "wx", mode: 0o600 });
-		version = updateSlot("withdrawal-resume", namespace, release, mutationEnv) as string;
-		assert(typeof version === "string" && version, withdrawalError);
+		claimWithdrawal(pending);
+		let verified = pending;
 		if (!pending.exit) {
 			const exit = readClaudePaseoSignerExit(pending, kube);
 			assert(exit, withdrawalError);
 			checkWithdrawal(pending);
-			pending = recordSignerExit(pending, exit);
+			verified = recordSignerExit(pending, exit);
 		}
 		report("verify pending candidate withdrawal");
 		helm(["test", release, ...namespaceArgs, "--timeout", "5m"]);
@@ -137,7 +167,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 		const manifest = helm(["get", "manifest", release, ...namespaceArgs, "--revision", String(pending.revision)]);
 		await verifyPreviewWorkers(slot, target, namespaceUid, manifest, approved.ingressClassName, kube);
 		verifyPreviewPreflight(slot, pending.revision, archive);
-		verifyWithdrawal(pending);
+		verifyWithdrawal(verified);
 		updateSlot("reconcile", namespace, release, mutationEnv, undefined, version, pending.revision);
 		return { revision: pending.revision, sourceSha: pending.target.sourceSha };
 	}
@@ -181,18 +211,26 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 	await gate(staged);
 	const pullSecret = { namespace, release, name: lane.images.pullSecret };
 	checkCandidate();
-	bootstrapPreviewRegistryPull(pullSecret, staged.documents, kube);
-	assertMaterialsCurrent?.();
-	const archive = await measurePreviewTemplatePreflight({
-		slot, release: target, chart: staged, work, env: mutationEnv, kube, log, assertMaterialsCurrent,
-		assertCandidateCurrent: staged.values.claudePaseoCandidate ? checkCandidate : undefined,
-	});
+	let archive: string;
+	if (pendingInstall) {
+		archive = join(work, "preview-withdrawal-planned-archive");
+		writeFileSync(archive, pendingInstall.archive, { flag: "wx", mode: 0o600 });
+	} else {
+		bootstrapPreviewRegistryPull(pullSecret, staged.documents, kube);
+		assertMaterialsCurrent?.();
+		archive = await measurePreviewTemplatePreflight({
+			slot, release: target, chart: staged, work, env: mutationEnv, kube, log, assertMaterialsCurrent,
+			assertCandidateCurrent: staged.values.claudePaseoCandidate ? checkCandidate : undefined,
+		});
+	}
 	if (staged.values.claudePaseoCandidate) {
 		candidateBinding = previewClaudePaseoBindingFromArchive(readFileSync(archive, "utf8"));
 		assert(candidateBinding, candidateError);
 	}
 	report("deploy render");
 	const final = await render(false);
+	const manifestSha256 = createHash("sha256").update(final.manifest).digest("hex");
+	if (pendingInstall) assert(pendingInstall.manifestSha256 === manifestSha256, withdrawalError);
 	await gate(final);
 	if (candidateBinding) {
 		const api = current?.configuration?.api ?? {};
@@ -205,14 +243,14 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 			namespace, JSON.stringify(plan), ...args], { env, timeout: 5 * 60_000, stdio: ["ignore", "pipe", "pipe"] });
 	};
 	publicationPhase("check", [final.manifestPath]);
-	const single = candidateBinding ? undefined : await previewSingleAgentRelease(slot, final, helm, kube);
+	const single = candidateBinding || pendingInstall ? undefined : await previewSingleAgentRelease(slot, final, helm, kube);
 	const objects = previewClusterInventory(final.manifest, namespace, release, kube);
 	const inventory = join(work, "preview-planned-objects");
 	writeFileSync(inventory, objects.objects.join("\n") + "\n", { flag: "wx", mode: 0o600 });
 	const certificate = join(slot.laneRoot, "environments", selected, "certificate.json");
 	const firstInstall = !installed;
 	checkCandidate();
-	version = updateSlot("changing", namespace, release, mutationEnv) as string;
+	if (!pendingInstall) version = updateSlot("changing", namespace, release, mutationEnv) as string;
 	assert(typeof version === "string" && version, invalid);
 	let verifiedRevision: number | undefined;
 	let browserSiteEvidence: BrowserSiteEvidence | undefined;
@@ -220,26 +258,32 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 	let watchExit: ReturnType<typeof watchClaudePaseoSignerExit> | undefined;
 	try {
 		checkState();
-		if (fixture || installed && previewBrowserSiteNeedsRetirement(namespace, namespaceUid, kube))
-			retireBrowserSite(namespace, namespaceUid, kube, checkState);
-		runPreviewCertificate(["restore", selected, namespace, certificate, namespaceUid], mutationEnv);
-		single?.prepare(firstInstall);
-		checkCandidate();
-		bootstrapPreviewRegistryPull(pullSecret, final.documents, kube);
-		checkState();
-		let withdrawal = previousScope
-			? captureClaudePaseoWithdrawal({ current, namespace, namespaceUid, priorRevision: deployedPreviewRevision(slot),
-				branch: target.source.branch, sourceSha: target.source.sha, writer: hostedWriter(mutationEnv), kube })
-			: undefined;
-		assert(!withdrawal || !fixture && !plan.length &&
-			![current, final.values.values].some(value => ["standard-template-target.json", "standard-template-release.json"]
-				.some(key => Object.hasOwn(value?.configuration?.api ?? {}, key))), withdrawalError);
-		const fenced = updateSlot("helm-start", namespace, release, {
-			...mutationEnv, AGENT_INFRA_PREVIEW_FIRST_INSTALL: String(firstInstall), AGENT_INFRA_PREVIEW_OBJECTS: inventory,
-			...(withdrawal ? { AGENT_INFRA_PREVIEW_WITHDRAWAL: JSON.stringify(withdrawal) } : {}),
-		}, undefined, version);
-		assert(typeof fenced === "string" && fenced, invalid);
-		version = fenced;
+		let withdrawal: ClaudePaseoWithdrawal | undefined = pendingInstall;
+		if (!pendingInstall) {
+			if (fixture || installed && previewBrowserSiteNeedsRetirement(namespace, namespaceUid, kube))
+				retireBrowserSite(namespace, namespaceUid, kube, checkState);
+			runPreviewCertificate(["restore", selected, namespace, certificate, namespaceUid], mutationEnv);
+			single?.prepare(firstInstall);
+			checkCandidate();
+			bootstrapPreviewRegistryPull(pullSecret, final.documents, kube);
+			checkState();
+			withdrawal = previousScope
+				? captureClaudePaseoWithdrawal({ current, namespace, namespaceUid, priorRevision: deployedPreviewRevision(slot),
+					branch: target.source.branch, sourceSha: target.source.sha, writer: hostedWriter(mutationEnv), archive: readFileSync(archive, "utf8"), manifestSha256, kube })
+				: undefined;
+			assert(!withdrawal || !fixture && !plan.length &&
+				![current, final.values.values].some(value => ["standard-template-target.json", "standard-template-release.json"]
+					.some(key => Object.hasOwn(value?.configuration?.api ?? {}, key))), withdrawalError);
+			const fenced = updateSlot("helm-start", namespace, release, {
+				...mutationEnv, AGENT_INFRA_PREVIEW_FIRST_INSTALL: String(firstInstall), AGENT_INFRA_PREVIEW_OBJECTS: inventory,
+				...(withdrawal ? { AGENT_INFRA_PREVIEW_WITHDRAWAL: JSON.stringify(withdrawal) } : {}),
+			}, undefined, version);
+			assert(typeof fenced === "string" && fenced, invalid);
+			version = fenced;
+		} else {
+			assert(!plan.length && !candidateBinding, withdrawalError);
+			verifyOriginalSigner(pendingInstall);
+		}
 		const targetArgs = ["upgrade", "--install", release, chart, ...namespaceArgs, ...final.valuesArgs,
 			...(fixture ? ["--set-json", "browserAcceptanceSite=null"] : []),
 			"--atomic", "--wait", "--history-max", "10"];

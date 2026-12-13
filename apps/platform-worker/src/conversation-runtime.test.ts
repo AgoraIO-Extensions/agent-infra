@@ -1,15 +1,27 @@
-import { generateKeyPairSync } from "node:crypto";
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
 import {
 	createServer as createHttpsServer,
 	request as httpsRequest,
 } from "node:https";
 import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
+	createExecutionGrantVerifier,
+	createRuntimeExecutionGrantValidatorV4,
 	createRuntimeExecutionGrantVerifierV2,
+	FakeRuntimeDriver,
+	FileRuntimeStore,
+	RuntimeHost,
 	registeredSessionPodToken,
 } from "@agent-infra/agent-runtime";
 import { connectionConsumerProfileFingerprintV1 } from "@agent-infra/contracts/connection-consumer-profile";
-import type { RuntimeOAuthConfigurationV1 } from "@agent-infra/contracts/runtime";
+import {
+	type RuntimeOAuthConfigurationV1,
+	RuntimeSubmitTurnRequestV4Schema,
+	runtimeRequestSigningPayloadV4,
+} from "@agent-infra/contracts/runtime";
 import { runtimeOAuthConfigurationRevisionV1 } from "@agent-infra/contracts/runtime/oauth-installation-node";
 import type {
 	AgentConfigurationRecordV2,
@@ -29,7 +41,10 @@ import { describe, expect, it, vi } from "vitest";
 import { createConversationDispatchUseCaseV1 } from "../../../packages/platform-core/src/conversation-dispatch.js";
 import { runtimeRequest } from "../../../packages/platform-core/src/conversation-dispatch-runtime.js";
 import { runtimeTlsFixture } from "../../../tests/runtime-tls-fixture.js";
-import { runtimeServiceVerifier } from "../../agent-runtime-host/src/app.js";
+import {
+	createRuntimeHostApp,
+	runtimeServiceVerifier,
+} from "../../agent-runtime-host/src/app.js";
 import { createRuntimeOAuthGrantVerifier } from "../../agent-runtime-host/src/runtime-oauth-grant.js";
 import { createBrowserHandoffPageReader } from "./browser-handoff-page.js";
 import { resolveApprovedConnectionConsumerTargetV1 } from "./conversation-deployment.js";
@@ -344,122 +359,318 @@ function harness(
 	};
 }
 
-it.each(["processing", "unknown"] as const)(
-	"continues the original %s V4 drain after candidate renewal is revoked",
-	async (executionStatus) => {
+it.each([
+	["processing", "completed"],
+	["unknown", "completed"],
+	["unknown", "running"],
+	["unknown", "unknown"],
+	["processing", "stop"],
+] as const)(
+	"reconciles the original V4 %s execution after Scope withdrawal and Host %s",
+	async (executionStatus, hostStatus) => {
 		const h = harness();
-		Object.assign(h.state, { executionStatus });
-		const claim = { ...h.claim, executionStatus };
-		const resolved = h.resolver.getMockImplementation()!;
-		h.resolver.mockImplementation((input) => {
-			if (input.command === "execution.renew")
-				throw new ConversationRuntimeHostError(
-					"RUNTIME_CANDIDATE_RENEWAL_REVOKED",
-					true,
-				);
-			return resolved(input);
-		});
-		const acknowledged: string[] = [];
-		const persisted: string[] = [];
-		const completed = {
-			schemaVersion: 1,
-			adapterEventKey: "result",
-			cursor: "final",
-			executionId: claim.executionId,
-			occurredAt: "2026-09-14T12:00:01Z",
-			type: "completed",
-			payload: { status: "completed" },
+		const directory = await mkdtemp(join(tmpdir(), "withdrawn-v4-host-"));
+		const runtimeStore = await FileRuntimeStore.open(
+			join(directory, "host.json"),
+		);
+		const driver = await FakeRuntimeDriver.open(join(directory, "driver.json"));
+		const publicKeys = new Map([["signing", keys.publicKey]]);
+		let clock = now - 60_000;
+		const validation = {
+			expectedIssuer: "platform",
+			expectedWorkerId: "transport",
+			now: () => clock,
 		};
-		h.fetcher.mockImplementation(async (url, init) => {
-			const path = new URL(String(url)).pathname;
-			const body = JSON.parse(init?.body as string);
-			const grant = verify(body.grant);
-			expect(grant.claims.executionId).toBe(claim.executionId);
-			if (path.endsWith("/events/stream"))
-				return new Response(
-					`id: final\nevent: completed\ndata: ${JSON.stringify(completed)}\n\n`,
-					{
-						headers: { "content-type": "text/event-stream" },
+		const validateGrantV4 = createRuntimeExecutionGrantValidatorV4(
+			publicKeys,
+			validation,
+		);
+		const host = await RuntimeHost.open({
+			store: runtimeStore,
+			driver,
+			grantValidation: { expectedIssuer: "platform" },
+			grantValidationV2: validation,
+			validateGrantV4,
+			allowLegacyBusiness: false,
+		});
+		const stop = hostStatus === "stop";
+		const keyBinding = {
+			purpose: "personal" as const,
+			subjectId: "user",
+			ciphertextRef: "fixture-key",
+			version: 1,
+		};
+		const grantHeader = Buffer.from(
+			JSON.stringify({
+				alg: "EdDSA",
+				kid: "signing",
+				typ: "runtime-execution+jws",
+			}),
+		).toString("base64url");
+		try {
+			Object.assign(h.claim, {
+				executionSource: "web",
+				modelOptionId: "model-option-primary",
+				relayKeyBinding: {
+					purpose: keyBinding.purpose,
+					subjectId: keyBinding.subjectId,
+					keyId: keyBinding.ciphertextRef,
+					keyVersion: keyBinding.version,
+				},
+			});
+			const claim = { ...h.claim, executionStatus, stopPending: stop };
+			const operation = {
+				kind: "execution" as const,
+				id: claim.executionId,
+				deliveryFence: claim.deliveryFence,
+				executionDeliveryFence: claim.executionDeliveryFence,
+			};
+			const binding = {
+				requestId: "original-admission",
+				traceId: claim.traceId,
+				principal: { kind: "user" as const, id: claim.actorId },
+				executionSource: "web" as const,
+				channelId: claim.channelId,
+				agentId: claim.agentId,
+				conversationId: claim.conversationId,
+				executionId: claim.executionId,
+				turnId: claim.turnId,
+				sessionGeneration: claim.sessionGeneration,
+				hostSessionRef: null,
+				operation,
+				keyBinding,
+			};
+			const original = RuntimeSubmitTurnRequestV4Schema.parse({
+				schemaVersion: 4,
+				...binding,
+				grant: {
+					schemaVersion: 4,
+					format: "runtime-execution-jws",
+					token: "a.b.c",
+				},
+				input: { text: "original local test", attachments: [] },
+				selection: {
+					schemaVersion: 1,
+					modelOptionId: claim.modelOptionId,
+					reasoningLevel: claim.reasoningLevel,
+				},
+			});
+			const requestDigest = createHash("sha256")
+				.update(runtimeRequestSigningPayloadV4(original))
+				.digest("hex");
+			const claims = {
+				schemaVersion: 4,
+				...binding,
+				relayKeyBinding: keyBinding,
+				requestDigest,
+				issuer: "platform",
+				audience: "runtime_host",
+				workerId: "transport",
+				grantId: binding.requestId,
+				issuedAt: clock,
+				expiresAt: clock + 30_000,
+				purpose: "business",
+				allowedCommands: ["turn.submit"],
+				authorizationRecordId: h.record()?.authorizationRecordId,
+				attachments: [],
+			};
+			const {
+				requestId: _requestId,
+				keyBinding: _keyBinding,
+				...grantClaims
+			} = claims;
+			const unsigned =
+				grantHeader +
+				"." +
+				Buffer.from(JSON.stringify(grantClaims)).toString("base64url");
+			const token =
+				unsigned +
+				"." +
+				sign(null, Buffer.from(unsigned), keys.privateKey).toString(
+					"base64url",
+				);
+			const accepted = await host.submitTurnV4({
+				businessRequest: { ...original, grant: { ...original.grant, token } },
+				privateKeyField: {
+					schemaVersion: 1,
+					context: { ...binding, grantId: binding.requestId, requestDigest },
+					keyDelivery: { relayKey: "synthetic-private-admission-key" },
+				},
+			});
+			expect(accepted.result.outcome).toBe("accepted");
+			const hostSessionRef = accepted.hostSessionRef;
+			const originalOperationDigest = runtimeStore.getSessionForQuery(
+				hostSessionRef,
+				binding,
+				claim.executionDeliveryFence,
+			).operations[claim.executionId]?.requestDigest;
+			if (!originalOperationDigest)
+				throw new Error("Missing durable original operation");
+			if (hostStatus === "completed") {
+				const native = runtimeStore.nativeSessionRef(hostSessionRef);
+				if (!native) throw new Error("Missing original native Session");
+				const replay = driver.replayEvents.bind(driver);
+				vi.spyOn(driver, "replayEvents").mockImplementation(
+					async (...input) => {
+						const page = await replay(...input);
+						if (input[2] === "terminal") return page;
+						return [
+							...page,
+							{
+								schemaVersion: 1,
+								cursor: "terminal",
+								adapterEventKey: "terminal",
+								executionId: claim.executionId,
+								occurredAt: new Date(now).toISOString(),
+								type: "completed",
+								payload: { status: "completed" },
+							},
+						];
 					},
 				);
-			if (path.endsWith("/events/ack")) {
-				acknowledged.push(body.confirmedCursor);
-				return Response.json({
-					schemaVersion: 3,
-					executionId: claim.executionId,
-					confirmedCursor: body.confirmedCursor,
-				});
+				await driver.setOperationStatus(claim.executionId, "completed");
 			}
-			if (path.endsWith("/status"))
-				return Response.json({
-					schemaVersion: 3,
-					outcome: "found",
-					executionId: claim.executionId,
-					hostSessionRef: "host",
-					status: "running",
+			if (hostStatus === "unknown")
+				await driver.failStatusFor(claim.executionId);
+			clock = now;
+			Object.assign(h.state, {
+				executionStatus,
+				hostSessionRef,
+				originalOperationDigest,
+				runtimeSubmitProtocol: "v4",
+				stopPending: stop,
+				originalSubmitHostSessionRef: null,
+			});
+			Object.assign(claim, { hostSessionRef });
+			const resolved = h.resolver.getMockImplementation()!;
+			h.resolver.mockImplementation(async (input) => {
+				if (input.command === "execution.renew")
+					throw new ConversationRuntimeHostError(
+						"RUNTIME_CANDIDATE_RENEWAL_REVOKED",
+						true,
+					);
+				return { ...(await resolved(input)), originalStatusOnly: true };
+			});
+			const paths: string[] = [];
+			const app = createRuntimeHostApp({
+				host,
+				runtimeWorkerId: "transport",
+				serviceToken: "synthetic-transport-proof",
+				verifyGrant: createExecutionGrantVerifier(publicKeys),
+				verifyGrantV2: verify,
+				verifyGrantV4: validateGrantV4,
+				logDiagnostic() {},
+			});
+			h.fetcher.mockImplementation(async (url, init) => {
+				const request = new Request(url, init);
+				const path = new URL(request.url).pathname;
+				paths.push(path);
+				expect(path).not.toMatch(
+					/\/authorizations\/renew$|\/restore|\/turns$/u,
+				);
+				if (path.includes("/events/"))
+					expect(
+						verify(JSON.parse(await request.clone().text()).grant).claims
+							.purpose,
+					).toBe("control");
+				return app.fetch(request);
+			});
+			if (stop) {
+				Object.assign(h.claim, claim, {
+					operation: "conversation.turn.stop.v1",
+					stopRequestId: "original-stop",
 				});
-			throw new Error(
-				"Only the original execution readback may contact the Host",
-			);
-		});
-		const dispatch = createProductionConversationDispatch({
-			authorization: h.runtime.authorization,
-			runtimeHost: h.runtime.runtimeHost,
-			store: {
-				claim: async () => ({ outcome: "claimed", claim }),
-				prepareRuntimeDispatch: async () => true,
-				recordRuntimeResponse: async () => true,
-				renew: async () => true,
-				cancelUnaccepted: async () => {
-					throw new Error("The original Turn was accepted");
+				Object.assign(h.state, { stopRequestId: "original-stop" });
+				const authority = await h.authorize();
+				await expect(
+					h.runtime.runtimeHost.dispatch({
+						...h.request(authority),
+						hostSessionRef,
+						operation: "turn.stop",
+						stopRequestId: "original-stop",
+					}),
+				).resolves.toMatchObject({
+					result: { outcome: "accepted", status: "cancelled" },
+				});
+				Object.assign(h.state, { latchedControlReason: "stop" });
+			}
+			const persisted: string[] = [];
+			const dispatch = createProductionConversationDispatch({
+				authorization: h.runtime.authorization,
+				runtimeHost: h.runtime.runtimeHost,
+				store: {
+					claim: async () => ({ outcome: "claimed", claim }),
+					prepareRuntimeDispatch: async () => true,
+					recordRuntimeResponse: async ({ transition }) => {
+						if (transition.executionStatus)
+							Object.assign(h.state, {
+								executionStatus: transition.executionStatus,
+							});
+						return true;
+					},
+					renew: async () => true,
+					cancelUnaccepted: async () => {
+						throw new Error("Original Turn was accepted");
+					},
+					retry: async () => true,
+					finish: async () => true,
 				},
-				retry: async (input) => {
-					throw new Error(input.errorCode);
+				events: {
+					async persist(command) {
+						persisted.push(command.runtimeCursor);
+						Object.assign(h.state, {
+							runtimeCursor: command.runtimeCursor,
+							...command.transition,
+						});
+						return {
+							outcome: "accepted",
+							event: {
+								schemaVersion: 1,
+								eventId: command.adapterEventKey,
+								conversationId: command.conversationId,
+								executionId: command.executionId,
+								sequence: persisted.length,
+								conversationCursor: persisted.length,
+								occurredAt: command.occurredAt,
+								event: command.event,
+							},
+						};
+					},
 				},
-				finish: async () => true,
-			},
-			events: {
-				async persist(command) {
-					persisted.push(command.runtimeCursor);
-					Object.assign(h.state, {
-						runtimeCursor: command.runtimeCursor,
-						executionStatus: "completed",
-					});
-					return {
-						outcome: "accepted",
-						event: {
-							schemaVersion: 1,
-							eventId: command.adapterEventKey,
-							conversationId: command.conversationId,
-							executionId: command.executionId,
-							sequence: 1,
-							conversationCursor: 1,
-							occurredAt: command.occurredAt,
-							event: command.event,
-						},
-					};
-				},
-			},
-		});
-		try {
-			await expect(
-				dispatch.dispatch({
-					schemaVersion: 1,
-					itemId: claim.itemId,
-					workerId: claim.leaseOwner,
-				}),
-			).resolves.toMatchObject({ outcome: "accepted" });
-			expect(persisted).toEqual(["final"]);
-			expect(acknowledged).toEqual(["final"]);
-			expect(
-				h.resolver.mock.calls.some(
-					([input]) => input.command === "execution.renew",
-				),
-			).toBe(true);
+			});
+			const result = await dispatch.dispatch({
+				schemaVersion: 1,
+				itemId: claim.itemId,
+				workerId: claim.leaseOwner,
+			});
+			expect(paths).toContain("/internal/runtime/v3/status");
+			if (hostStatus === "running" || hostStatus === "unknown") {
+				expect(result.outcome).toBe("retry");
+				expect(h.state.executionStatus).toBe(
+					hostStatus === "running" ? "processing" : "unknown",
+				);
+				expect(paths.some((path) => path.includes("/events/"))).toBe(false);
+				expect(h.authorizationStore.recordControl).not.toHaveBeenCalled();
+			} else {
+				expect(result.outcome).toBe("accepted");
+				expect(persisted.length).toBeGreaterThan(0);
+				expect(paths).toContain("/internal/runtime/v4/events/read");
+				expect(paths).toContain("/internal/runtime/v4/events/ack");
+				const saved = runtimeStore.getSessionForQuery(
+					hostSessionRef,
+					binding,
+					claim.executionDeliveryFence,
+				).executionAuthorities?.[claim.executionId];
+				expect(saved?.acknowledgedCursors).toContain(persisted.at(-1));
+			}
+			expect(await driver.sideEffectCount()).toBe(stop ? 2 : 1);
 		} finally {
 			h.runtime.close();
+			await host.close();
+			await rm(directory, { recursive: true, force: true });
 		}
 	},
+	15_000,
 );
 
 describe("Trusted conversation Runtime adapter", () => {

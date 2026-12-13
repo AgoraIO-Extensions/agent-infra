@@ -229,6 +229,7 @@ export interface ConversationRuntimeOptionsV2 {
 		readonly archiveTarget?: ConversationArchiveTargetProofV1;
 		readonly sessionBrowserFacts?: true;
 		readonly businessRenewalValidUntil?: number;
+		readonly originalStatusOnly?: true;
 		readonly oauthServiceToken?: string;
 		readonly serviceToken: string;
 		readonly workerId: string;
@@ -1621,6 +1622,7 @@ export function createConversationRuntimeV2(
 		const prepared = await prepare(request, "session.status", active);
 		const { context, state, authority, client, base, route } = prepared;
 		if (
+			!prepared.target.originalStatusOnly &&
 			state.runtimeSubmitProtocol === "v4" &&
 			state.executionStatus === "processing" &&
 			authority.purpose === "business" &&

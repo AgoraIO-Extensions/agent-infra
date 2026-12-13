@@ -164,6 +164,7 @@ export function updateSlot(phase: string, namespace: string, release: string, en
 				path => client("kubectl", ["patch", ...target, "--type=merge", "--patch-file", path, "-o", "jsonpath={.metadata.resourceVersion}"]).trim());
 		}
 		if (phase === "withdrawal-resume") {
+			if (!isDeepStrictEqual(JSON.parse(env.AGENT_INFRA_PREVIEW_WITHDRAWAL ?? ""), withdrawal)) throw new Error();
 			return patch({ state: "changing", ...writer, freshDestroy: "false" });
 		}
 		if (phase === "withdrawal-exit") {
@@ -228,6 +229,7 @@ export function updateSlot(phase: string, namespace: string, release: string, en
 		if (!matchesInstalledPreviewSlot(origin?.slot, selected)) throw new Error();
 		const source = previewSource(origin?.branch, origin?.sourceSha);
 		const installedWriter = previewRun(origin.runId, origin.attempt);
+		let verifiedWriter = withdrawal ? writer : undefined;
 		if (verifiedRevision !== undefined) {
 			if (withdrawal && (withdrawal.revision !== verifiedRevision || !withdrawal.exit || !withdrawal.hostSet ||
 				env.AGENT_INFRA_PREVIEW_WITHDRAWAL_HOSTS !== withdrawal.hostSet)) throw new Error();
@@ -247,6 +249,7 @@ export function updateSlot(phase: string, namespace: string, release: string, en
 				if (expectedVersion && field("freshDestroy") === "true") patch({ state: "changing", ...writer, freshDestroy: "false" });
 				return;
 			}
+			verifiedWriter = verification && previewRun(verification.runId, verification.attempt);
 			if (siteExpected) {
 				if (expectedVersion) patch({ state: "changing", ...writer, recoveredPlatformRevision: String(revision), freshDestroy: "false" });
 				return;
@@ -256,8 +259,8 @@ export function updateSlot(phase: string, namespace: string, release: string, en
 			browserSite.binding.namespace !== namespace || browserSite.binding.namespaceUid !== expectedUid ||
 			browserSite.binding.revision !== revision || browserSite.binding.sourceSha !== source.sourceSha ||
 			browserSite.binding.executorSha !== env.GITHUB_SHA)) throw new Error();
-		patch({ state: "deployed", ...source, ...(withdrawal ? writer : installedWriter), revision: String(revision),
-			...(withdrawal ? { installedRunId: installedWriter.runId, installedAttempt: installedWriter.attempt } : {}),
+		patch({ state: "deployed", ...source, ...(verifiedWriter ?? installedWriter), revision: String(revision),
+			...(verifiedWriter ? { installedRunId: installedWriter.runId, installedAttempt: installedWriter.attempt } : {}),
 			...(browserSite ? { browserSite: JSON.stringify(browserSite) } : {}) });
 	} catch {
 		throw new Error("PREVIEW_STATE_UNAVAILABLE");

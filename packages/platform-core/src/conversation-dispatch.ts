@@ -332,7 +332,6 @@ export function createConversationDispatchUseCaseV1(
 		// ambiguous (finished, stopped, revoked or fenced); the drain loop
 		// resolves it before persisting the next event.
 		let renewalRefused = false;
-		let businessAuthorityRevoked = false;
 		let terminalEventSeen =
 			claim.runtimeTerminalEventSeen === true ||
 			claim.metadataRecovery !== undefined;
@@ -364,12 +363,7 @@ export function createConversationDispatchUseCaseV1(
 			!authority.controlOnly &&
 			dependencies.runtimeHost.renewAuthorization
 				? async (signal: AbortSignal) => {
-						if (
-							terminalCommitPossible ||
-							renewalRefused ||
-							businessAuthorityRevoked
-						)
-							return;
+						if (terminalCommitPossible || renewalRefused) return;
 						try {
 							await dependencies.runtimeHost.renewAuthorization?.(
 								eventRequest,
@@ -380,7 +374,9 @@ export function createConversationDispatchUseCaseV1(
 								error instanceof ConversationRuntimeHostError &&
 								error.code === "RUNTIME_CANDIDATE_RENEWAL_REVOKED"
 							) {
-								businessAuthorityRevoked = true;
+								// Scope expiry only denies business renewal. Original status must
+								// prove a terminal outcome before the control drain can begin.
+								renewalRefused = true;
 								return;
 							}
 							// The Host renews only a running Turn. A Turn that finished

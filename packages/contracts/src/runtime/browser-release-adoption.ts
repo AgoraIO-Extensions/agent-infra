@@ -29,6 +29,14 @@ export const BrowserReleaseCandidateV1Schema = z.strictObject({
 	userIds: z.array(OpaqueIdV1Schema).nonempty(),
 	claudePaseo: ClaudePaseoCandidateTargetV1Schema.optional(),
 });
+/** Canonical payload for the identity of a parsed named preview scope. */
+export function claudePaseoScopeIdentityPayloadV1(
+	target: z.infer<typeof ClaudePaseoCandidateTargetV1Schema>,
+	scope: Omit<z.infer<typeof BrowserReleaseCandidateV1Schema>, "claudePaseo">,
+) {
+	return JSON.stringify({ target, scope });
+}
+
 export const BrowserReleaseAdoptionV1Schema = z.strictObject({
 	schemaVersion: z.literal(1),
 	receiptSha256: sha256,
