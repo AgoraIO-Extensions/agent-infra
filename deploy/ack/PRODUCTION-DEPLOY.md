@@ -179,6 +179,16 @@ kubectl -n agent-infra get secret "$SECRET_NAME" -o jsonpath="{.data.${SECRET_KE
     console.log(ok ? "deployment publication identity: ok" : "deployment publication identity: invalid");'
 ```
 
+也可以从受保护 `main` 派发 `production-ops.yml` 由生产 OIDC 身份完成同一供给：
+
+```bash
+gh workflow run production-ops.yml --ref main -f task=publication-identity
+```
+
+它读取现有授权 Secret，取全部已有行共同的 `deploymentRef`，在内存中生成两组新密钥，按原 `resourceVersion` 条件写回并回读，
+只输出 `ok` 与到期时间；已有有效的 `deployment` 时不改动。`task=read-log` 把一份受保护部署日志用派发者给出的 RSA 公钥
+（SPKI DER 的 base64，`recipient` 输入）加密后作为保留一天的制品上传，私钥只在派发者本机解密。
+
 ### 停止发布
 
 生产没有按 ID 的撤销入口。要停止某个发布，集群安装方把它的 ID 加入 `deployment.revokedPublicationIds`，或移除 `deployment` 对象；API

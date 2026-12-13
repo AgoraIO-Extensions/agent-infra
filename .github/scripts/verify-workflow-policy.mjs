@@ -11,7 +11,7 @@ import { mirrorMinutes, previewPrepareMinutes } from "../../deploy/release/image
 
 import { assemblyEnvironment, assemblyWorkflow, validAssemblyWorkflow } from "./ack-publication-assembly-policy.mjs";
 
-const REQUIRED_WORKFLOWS = ["ack-image-cache.yml", assemblyWorkflow, "auto-merge.yml", "ci-runner-image.yml", "ci-runner.yml", "ci-waiver.yml", "ci.yml", "connection-github-e2e.yml", "daily-gate.yml", "deploy-preview.yml", "deploy-production.yml", "maintain-ack-4405.yml", agentVolumeWorkflow, "mirror-images.yml", "pr-agent-review.yml", "pr-gate-refresh.yml", "pr-gates.yml", "prepare-preview-images.yml", "preview-writer.yml", "publish-images.yml", "publish-signed-own-entry.yml", "qualify-runtime-file-bridge.yml", "release-admission.yml", directoryTlsWorkflow, receiverWorkflow, "secret-scan.yml"];
+const REQUIRED_WORKFLOWS = ["ack-image-cache.yml", assemblyWorkflow, "auto-merge.yml", "ci-runner-image.yml", "ci-runner.yml", "ci-waiver.yml", "ci.yml", "connection-github-e2e.yml", "daily-gate.yml", "deploy-preview.yml", "deploy-production.yml", "maintain-ack-4405.yml", agentVolumeWorkflow, "mirror-images.yml", "pr-agent-review.yml", "pr-gate-refresh.yml", "pr-gates.yml", "prepare-preview-images.yml", "preview-writer.yml", "production-ops.yml", "publish-images.yml", "publish-signed-own-entry.yml", "qualify-runtime-file-bridge.yml", "release-admission.yml", directoryTlsWorkflow, receiverWorkflow, "secret-scan.yml"];
 
 // Label events must never start a CI run: a newer run without the required CI
 // check hides the passing one and leaves the PR BLOCKED (#3935). ci:skip
@@ -408,6 +408,8 @@ function validateDeployProduction(errors, workflows) {
       const approvalJob = name === "deploy-production.yml" && jobName === "approve";
       const volumeJob = name === agentVolumeWorkflow && (jobName === "plan" || jobName === "apply");
       const volumeApprovalJob = name === agentVolumeWorkflow && jobName === "approve";
+      // One-off production operations (deploy/ack/production-ops.ts) on the same OIDC identity as the deploy jobs.
+      const opsJob = name === "production-ops.yml" && jobName === "ops";
       const previewWorkflow = name === "deploy-preview.yml";
       const writer = name === "preview-writer.yml";
       const registryTarget = name === "prepare-preview-images.yml" && jobName === "registry_target";
@@ -431,11 +433,11 @@ function validateDeployProduction(errors, workflows) {
         errors.push(`${name}/${jobName}: only protected preview inputs and Registry target jobs may use the preview-inputs Environment`);
       if (typeof environment === "string" && environment.includes("${{"))
         errors.push(`${name}/${jobName}: protected deployment Environments require static names`);
-      if (onDeployRunner && !deployJob && !approvalJob && !volumeJob && !volumeApprovalJob && !previewJob && !maintenanceJob && !assemblyJob && !receiverJob)
+      if (onDeployRunner && !deployJob && !approvalJob && !volumeJob && !volumeApprovalJob && !opsJob && !previewJob && !maintenanceJob && !assemblyJob && !receiverJob)
         errors.push(`${name}/${jobName}: only protected production, preview, isolated maintenance and isolated publication assembly jobs or the isolated receiver job may use the ${DEPLOY_RUNNER} runner`);
       // GitHub Environment names are case-insensitive, so "Production" is the same protected Environment.
       const environmentName = typeof environment === "string" ? environment.toLowerCase() : environment;
-      if (environmentName === "production" && !deployJob && !volumeJob)
+      if (environmentName === "production" && !deployJob && !volumeJob && !opsJob)
         errors.push(`${name}/${jobName}: only the deploy-production and Agent volume maintenance plan and apply jobs may use the production Environment`);
       if (environmentName === "production-approval" && !approvalJob && !volumeApprovalJob)
         errors.push(`${name}/${jobName}: only the deploy-production and Agent volume maintenance approve jobs may use the production-approval Environment`);
