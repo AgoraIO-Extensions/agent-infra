@@ -31,7 +31,6 @@ export function createRecoveryFixture({
 	clusterBaseline,
 	helmCommit,
 	executor,
-	administrator = false,
 }) {
 	const planner = new URL(
 		"../../deploy/ack/template-publication-deploy.ts",
@@ -158,12 +157,6 @@ export function createRecoveryFixture({
 			[],
 		),
 	};
-	if (administrator) {
-		after.publicationAdminIngress = {
-			publicationIds: Object.values(policy.publicationIds),
-		};
-		liveConfiguration.api["configuration.mjs"] = b64({ projected: true });
-	}
 	const before = {
 		automaticTemplatePublication: {
 			...policy,
@@ -179,12 +172,7 @@ export function createRecoveryFixture({
 		},
 	};
 	const resource = (kind, name, fields) => ({
-		apiVersion:
-			administrator && kind === "Deployment"
-				? "apps/v1"
-				: administrator && kind === "Ingress"
-					? "networking.k8s.io/v1"
-					: "v1",
+		apiVersion: "v1",
 		kind,
 		metadata: { namespace: "agent-infra", name },
 		...fields,
@@ -278,54 +266,6 @@ export function createRecoveryFixture({
 			},
 		}),
 	];
-	if (administrator) {
-		const adminName = "agent-infra-publication-admin-111111111111";
-		const web = workloads[2];
-		web.spec.template.spec.volumes = [
-			{ name: "publication-admin", configMap: { name: adminName } },
-		];
-		const adminPaths = after.publicationAdminIngress.publicationIds.flatMap(
-			(id) =>
-				["prepare", "revoke"].map(
-					(action) =>
-						`/internal/ops/standard-template-releases/${id}/${action}-automatic`,
-				),
-		);
-		resources.push(
-			resource("ConfigMap", adminName, {
-				immutable: true,
-				data: {
-					"admin.conf": adminPaths
-						.map(
-							(path) =>
-								`location = ${path} {\n  if ($request_uri != "${path}") { return 404; }\n}`,
-						)
-						.join("\n"),
-				},
-			}),
-			resource("Ingress", "agent-infra-publication-admin", {
-				spec: {
-					rules: [
-						{
-							host: "fixture.invalid",
-							http: {
-								paths: adminPaths.map((path) => ({
-									path,
-									pathType: "Exact",
-									backend: {
-										service: {
-											name: "agent-infra-web",
-											port: { number: 8081 },
-										},
-									},
-								})),
-							},
-						},
-					],
-				},
-			}),
-		);
-	}
 	const manifest = resources
 		.map((row) =>
 			stringify(row, {
@@ -570,59 +510,6 @@ export function createRecoveryFixture({
 		),
 	);
 	const fixture = join(root, "publication-fixture.json");
-	const admin = administrator
-		? {
-				declaration: {
-					schemaVersion: 1,
-					originalRunAttempt: "7001/2",
-					failedResumeRunAttempt: "7002/1",
-					expectedDeployedRevision: 112,
-					adoptedEnvironmentSha: helmCommit,
-					appSourceSha: current.source.sha,
-					sdkDigest: current.manifests["templates-amd64"].images.codex.digest,
-					replaceCompletedAdminId: "next-claude",
-					newCodexId: "next-codex-r2",
-				},
-			}
-		: undefined;
-	if (admin) {
-		const member = join(root, "deploy-receipt.json");
-		json(member, {
-			schemaVersion: 1,
-			kind: "agent-infra-production-deploy",
-			command: "deploy",
-			phase: "plan",
-			passed: false,
-			run: { id: "7002", attempt: "1" },
-			sourceSha: current.source.sha,
-			recovery: {
-				original: {
-					executor,
-					artifacts: Object.values(artifacts).map(({ id, digest }) => ({
-						id,
-						digest,
-					})),
-				},
-				helm: { to: 112 },
-				publications: [],
-				verify: "not-run",
-			},
-		});
-		const archive = join(root, "83.zip");
-		execFileSync("zip", ["-q", "-j", archive, member]);
-		const bytes = readFileSync(archive);
-		admin.artifact = {
-			...artifacts["deploy-plan-receipt-2"],
-			id: 83,
-			name: "deploy-plan-receipt-1",
-			size_in_bytes: bytes.length,
-			digest: "sha256:" + digest(bytes),
-			workflow_run: {
-				...artifacts["deploy-plan-receipt-2"].workflow_run,
-				id: 7002,
-			},
-		};
-	}
 	json(fixture, {
 		root,
 		after,
@@ -638,7 +525,6 @@ export function createRecoveryFixture({
 		records,
 		stateFile,
 		log: { data: { "output.log.gz": log } },
-		admin,
 	});
 	const remote = new URL(
 		"./production-publication-recovery-command.mjs",
@@ -648,10 +534,6 @@ export function createRecoveryFixture({
 		"./production-publication-recovery-fetch.mjs",
 		import.meta.url,
 	).pathname;
-	const adminCommand = new URL(
-		"./production-publication-admin-command.mjs",
-		import.meta.url,
-	).pathname;
 	const actual = (file) =>
 		readFileSync(join(root, file), "utf8").trim().split("\n").filter(Boolean);
 	return {
@@ -659,7 +541,7 @@ export function createRecoveryFixture({
 		wrap: (name, body) =>
 			!["git", "gh", "helm", "kubectl"].includes(name)
 				? body
-				: `${admin ? `node ${JSON.stringify(adminCommand)} ${JSON.stringify(fixture)} ${name} "$@"\nrc=$?\n[[ "$rc" == 88 ]] || exit "$rc"\n` : ""}node ${JSON.stringify(remote)} ${JSON.stringify(fixture)} ${name} "$@"\nrc=$?\n[[ "$rc" == 88 ]] || exit "$rc"\n${body}`,
+				: `node ${JSON.stringify(remote)} ${JSON.stringify(fixture)} ${name} "$@"\nrc=$?\n[[ "$rc" == 88 ]] || exit "$rc"\n${body}`,
 		env: { NODE_OPTIONS: "--import=" + http, RECOVERY_FIXTURE: fixture },
 		httpCalls: () => actual("publication-http.log"),
 		readerCalls: () =>

@@ -215,7 +215,10 @@ Manifest declaration 不能证明浏览器已装配或可用。Worker/Host 只�
 
 生产接收路径沿现有 signed readiness binding 传递准入后的 Manifest Browser declaration；RuntimeHost 返回的本地 probe evidence 只在同一 Agent、workload revision、fence 和 immutable image digest 下与该 declaration 组装。缺少 declaration 或 probe、binding 不匹配、receipt 过期或跨 Sandbox/镜像时，保持不可用状态，不能由查询参数、env 或 Owner 字段选择 `available`。
 
-具名 Claude Paseo 候选的浏览器准入与现场回执遵循[工程 Spec §11.5](SPEC-agent-infra-M1-engineering-architecture.md#115-browser-capability-边界)。
+具名 Claude Paseo 候选的浏览器准入与现场回执遵循
+[工程 Spec §11.5](SPEC-agent-infra-M1-engineering-architecture.md#115-browser-capability-边界)。
+候选撤销完成的依据见
+[工程 Spec §10.4](SPEC-agent-infra-M1-engineering-architecture.md#具名-claude-paseo-浏览器隔离候选)。
 
 ## 5. Platform Conversation Contract
 
@@ -716,6 +719,12 @@ execution/turn/digest 不匹配时整次拒绝。映射由部署提供受保护�
   最终探测都走只读路径，不能写工作区 Secret 或刷新、撤销、清除 Browser 装配、执行上下文、
   发布时钟及回执。目标不支持 V2 或探测、绑定复核失败时保留原意图与失败事实，不能回退到
   V1 或缓存。启用和回退遵循同一工程合同的版本兼容顺序。
+- 具名 Claude Paseo 候选的收口继续使用原冻结投影复核实际 Pod、Service、存储与
+  NetworkPolicy，并沿原主体、generation、fence 和签名校验读取结果、确认事件或停止。
+  当前目录、原业务租约和执行的既有受理状态都不能授权新的候选浏览器操作。
+  候选退役沿[工程 Spec §10.4](SPEC-agent-infra-M1-engineering-architecture.md#具名-claude-paseo-浏览器隔离候选)
+  核实旧授权失效。既有控制用途状态核实可按真实停止或任务授权撤销记录持久闩住原
+  Execution。只读 readiness V2 复核原路由和标识，保持 Browser 装配与执行状态。
 - Runtime 在事件读完前结束时，Host 不再续期原业务授权。Worker 以状态核实取得终态证明并在同一租约内持久化后，于同一次认领中改用控制用途 Grant 续读至终态事件，outbox 不重新排队（工程 Spec 9.3）；续期被拒但无法证明终态时，沿原恢复路径重新认领。每次认领在首个事件读取或确认前先续期一次业务授权：中断后重新认领时，原授权可能已过期，此时只续期仍在运行的原执行，并按上述规则处理续期被拒；业务授权已因停止或撤权失效时不续期，只经控制用途的状态核实闩住 Host，并用控制用途 Grant 续读；续期请求本身失败时重新认领，不把该 Turn 判为失败。
 - Worker 只能在上述事务提交后向 Runtime Host、Bridge 或原生 Runtime 确认已处理游标。Runtime 事件连接中断、Worker/Pod 重启或事件事务失败时，Adapter 从 Platform DB 最后已确认游标重放；事务已提交但 Runtime 确认前崩溃会产生可去重的重放，不能丢失事件。浏览器 SSE 连接状态不得推进该 Runtime 游标。确认是累计的：确认某个已提交游标即确认其前的全部事件，Worker 可以按批只确认最后已提交游标；Runtime 等待确认才继续的事实（如标准工具调用事实）和终态事件提交后立即确认，未确认事件数保持在 Host 上限以内。
 - 跨 Execution 或迟到的首次事件按实际持久化顺序追加。重复事件返回已有平台事件及原 `sequence` 和 `conversationCursor`，不能重新分配游标。

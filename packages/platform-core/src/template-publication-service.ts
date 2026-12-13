@@ -50,6 +50,8 @@ function purpose(
 	if (operation === "worker-ready") return "ready";
 	if (operation === "agent-worker-ready") return "agent_ready";
 	if (operation === "activate-automatic") return "activate";
+	// Workflow Spec §10.3.3: the deploy executor prepares deployment-derived publications.
+	if (operation === "prepare-automatic") return "prepare";
 	if (operation === "run-automatic") return "run";
 	return reject();
 }
