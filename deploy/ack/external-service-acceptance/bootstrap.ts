@@ -42,7 +42,7 @@ const size = (path: string, n: number) => `size(${path}) == ${n}`;
 // Compare declared fields against the typed CEL object. Map-valued selectors,
 // annotations and labels need equality on the entire map to exclude extra keys.
 // Closed objects check their keys separately and keep typed comparisons for their values.
-function declaredFields(
+export function declaredFields(
 	path: string,
 	value: unknown,
 	closedObjects = false,
@@ -80,12 +80,13 @@ function declaredFields(
 	];
 }
 
-function deploymentChecks(object: Declaration) {
+export function receiverPodTemplate(object: Declaration) {
 	const spec = object.spec as {
 		template: {
 			metadata: unknown;
 			spec: {
 				containers: [{ readinessProbe: { httpGet: Record<string, unknown> } }];
+				tolerations: Record<string, unknown>[];
 				volumes: [
 					{ configMap: Record<string, unknown> },
 					{ secret: Record<string, unknown> },
@@ -98,46 +99,45 @@ function deploymentChecks(object: Declaration) {
 	const [app, material] = pod.volumes;
 	const probe = receiver.readinessProbe;
 
-	// Admission sees the Deployment template after API defaulting. Compare the
-	// whole execution spec while treating top-level metadata and status separately.
-	return declaredFields(
-		"object.spec",
-		{
-			progressDeadlineSeconds: 600,
-			revisionHistoryLimit: 10,
-			...spec,
-			template: {
-				metadata: spec.template.metadata,
-				spec: {
-					dnsPolicy: "ClusterFirst",
-					restartPolicy: "Always",
-					schedulerName: "default-scheduler",
-					terminationGracePeriodSeconds: 30,
-					...pod,
-					containers: [
-						{
-							terminationMessagePath: "/dev/termination-log",
-							terminationMessagePolicy: "File",
-							...receiver,
-							readinessProbe: {
-								failureThreshold: 3,
-								periodSeconds: 10,
-								successThreshold: 1,
-								timeoutSeconds: 1,
-								...probe,
-								httpGet: { scheme: "HTTP", ...probe.httpGet },
-							},
-						},
-					],
-					volumes: [
-						{ ...app, configMap: { defaultMode: 0o644, ...app.configMap } },
-						{ ...material, secret: { defaultMode: 0o644, ...material.secret } },
-					],
+	return {
+		metadata: spec.template.metadata,
+		spec: {
+			dnsPolicy: "ClusterFirst",
+			restartPolicy: "Always",
+			schedulerName: "default-scheduler",
+			terminationGracePeriodSeconds: 30,
+			...pod,
+			containers: [
+				{
+					terminationMessagePath: "/dev/termination-log",
+					terminationMessagePolicy: "File",
+					...receiver,
+					readinessProbe: {
+						failureThreshold: 3,
+						periodSeconds: 10,
+						successThreshold: 1,
+						timeoutSeconds: 1,
+						...probe,
+						httpGet: { scheme: "HTTP", ...probe.httpGet },
+					},
 				},
-			},
+			],
+			volumes: [
+				{ ...app, configMap: { defaultMode: 0o644, ...app.configMap } },
+				{ ...material, secret: { defaultMode: 0o644, ...material.secret } },
+			],
 		},
-		true,
-	);
+	};
+}
+
+function deploymentChecks(object: Declaration) {
+	// Admission sees the Deployment template after API defaulting.
+	return declaredFields("object.spec", {
+		progressDeadlineSeconds: 600,
+		revisionHistoryLimit: 10,
+		...object.spec,
+		template: receiverPodTemplate(object),
+	}, true);
 }
 
 function objectChecks(object: Declaration): string[] {

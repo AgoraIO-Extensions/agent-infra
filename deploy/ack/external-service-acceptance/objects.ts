@@ -13,6 +13,7 @@ export const namespace = "agent-infra-ext4425";
 export const ingressClass = "new-magic-nginx";
 export const issuer = "letsencrypt-http01";
 export const tlsName = "aa4438-mock-tls";
+export const runtimePullSecret = "aa4438-mock-runtime-pull";
 export const receiverName = "aa4438-mock-receiver";
 export const runnerEnvironment = "ack-4438-receivers";
 export const repository = "AgoraIO-Extensions/agent-infra";
@@ -30,8 +31,8 @@ export const nodeSelector = { type: "virtual-kubelet" };
 export const image =
 	"docker.io/library/node:24-alpine@sha256:50c8e8ca1d27439048670df5883f32d57cf81cff6233222c893fd0d9884cbd81";
 
-const managedKey = "agent-infra.agora.io/acceptance-receiver";
-const sideKey = "agent-infra.agora.io/receiver-side";
+export const managedKey = "agent-infra.agora.io/acceptance-receiver";
+export const sideKey = "agent-infra.agora.io/receiver-side";
 const codeKey = "agent-infra.agora.io/receiver-code-sha256";
 
 export const resourceTypes = {
@@ -175,7 +176,7 @@ function declaration(
 	};
 }
 
-function deployment(side: Side, code: string, runtimeImage: string) {
+function deployment(side: Side, code: string, runtimeImage: string, pullMaterial: boolean) {
 	const name = resourceName(side);
 	const matchLabels = { [managedKey]: receiverName, [sideKey]: side };
 	return declaration("Deployment", name, code, {
@@ -187,6 +188,7 @@ function deployment(side: Side, code: string, runtimeImage: string) {
 				metadata: { labels: matchLabels, annotations: { [codeKey]: code } },
 				spec: {
 					automountServiceAccountToken: false,
+					...(pullMaterial && { imagePullSecrets: [{ name: runtimePullSecret }] }),
 					enableServiceLinks: false,
 					nodeSelector,
 					tolerations: [
@@ -260,6 +262,7 @@ function deployment(side: Side, code: string, runtimeImage: string) {
 export function declaredObjects(
 	code = readFileSync(new URL("./receiver.ts", import.meta.url), "utf8"),
 	runtimeImage = image,
+	pullMaterial = false,
 ) {
 	const codeDigest = sha256(code);
 	const hosts = sides.map(hostFor);
@@ -290,7 +293,7 @@ export function declaredObjects(
 				],
 			},
 		}),
-		...sides.map((side) => deployment(side, codeDigest, runtimeImage)),
+		...sides.map((side) => deployment(side, codeDigest, runtimeImage, pullMaterial)),
 		...sides.map((side) =>
 			declaration("Service", resourceName(side), codeDigest, {
 				spec: {

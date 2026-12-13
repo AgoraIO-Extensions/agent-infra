@@ -12,6 +12,12 @@ const repository = "AgoraIO-Extensions/agent-infra";
 const source = { sha: "a".repeat(40), tree: "b".repeat(40) };
 const command = "receiver-permission-check";
 const caPath = "/etc/agent-infra/kube-ca/ca.crt";
+
+import {
+	pullReviewDeclarations,
+	verifiedPullReviews,
+} from "../deploy/ack/external-service-acceptance/pull-isolation.ts";
+
 const actor =
 	"github:repo:AgoraIO-Extensions@110235789/agent-infra@1316991471:environment:production";
 const delegate =
@@ -226,7 +232,7 @@ test("the production permission command verifies both API identities and reports
 		receipt.receiverPermissions.identities.every(
 			(identity) =>
 				identity.verified &&
-				identity.operations.length === 44 &&
+				identity.operations.length === 47 &&
 				identity.operations.every(
 					({ outcome }) => outcome === "authorization-denied",
 				),
@@ -236,7 +242,15 @@ test("the production permission command verifies both API identities and reports
 
 test("the fixed Kubernetes request matrix uses dry-run and only reviews Secret permissions", async (t) => {
 	const fixture = runFixture(t);
-	assert.equal((await fixture.run()).code, 0);
+	const { code, receipt } = await fixture.run();
+	assert.equal(code, 0);
+	for (const [
+		index,
+		identity,
+	] of receipt.receiverPermissions.identities.entries())
+		assert.ok(
+			verifiedPullReviews(identity.pullIsolation, [actor, delegate][index]),
+		);
 	const targets = {
 		"/api/v1/namespaces/agent-infra-ext4425/configmaps": [
 			"aa4438-mock-receiver",
@@ -263,6 +277,7 @@ test("the fixed Kubernetes request matrix uses dry-run and only reviews Secret p
 		"aa4438-mock-a-auth",
 		"aa4438-mock-b-auth",
 		"aa4438-mock-tls",
+		"aa4438-mock-runtime-pull",
 	];
 	const reads = [
 		...secretNames.map((name) => ["get", name]),
@@ -307,7 +322,9 @@ test("the fixed Kubernetes request matrix uses dry-run and only reviews Secret p
 		);
 		const reviews = group.filter(({ path }) => path === accessReview);
 		assert.deepEqual(
-			reviews.map(({ method, query, body }) => [method, query, body]),
+			reviews
+				.slice(0, reads.length)
+				.map(({ method, query, body }) => [method, query, body]),
 			reads.map(([verb, name]) => [
 				"POST",
 				{},
@@ -334,6 +351,12 @@ test("the fixed Kubernetes request matrix uses dry-run and only reviews Secret p
 					},
 				},
 			]),
+		);
+		assert.deepEqual(
+			reviews
+				.slice(reads.length)
+				.map(({ method, query, body }) => [method, query, body]),
+			pullReviewDeclarations().map((declaration) => ["POST", {}, declaration]),
 		);
 	}
 	assert.ok(fixture.calls.every(({ path }) => !path.includes("/secrets")));
@@ -536,7 +559,12 @@ test("successful writes and Secret reviews, admission, quota, not found, and mal
 		rows
 			.filter(({ kind, verb }) => kind === "Secret" && verb === "get")
 			.map(({ outcome }) => outcome),
-		["unexpected-allow", "unverified", "authorization-denied"],
+		[
+			"unexpected-allow",
+			"unverified",
+			"authorization-denied",
+			"authorization-denied",
+		],
 	);
 	assert.doesNotMatch(
 		output,
@@ -673,6 +701,60 @@ test("Secret review denial is bound to the original resource and selector", asyn
 	}
 });
 
+test("each named Secret access rejects a changed target and a changed or missing required selector", async (t) => {
+	const names = [
+		"aa4438-mock-a-auth",
+		"aa4438-mock-b-auth",
+		"aa4438-mock-tls",
+		"aa4438-mock-runtime-pull",
+	];
+	for (const [index, name] of names.entries()) {
+		for (const verb of ["get", "list", "watch"]) {
+			await t.test(`${verb} ${name}`, async (sub) => {
+				const fixture = runFixture(sub, (call) => {
+					const reply = defaultReply(call);
+					const requested = call.body?.spec?.resourceAttributes;
+					if (requested?.name !== name || requested.verb !== verb) return reply;
+					const target = reply[1].spec.resourceAttributes;
+					if (call.user === actor)
+						target.name = names[(index + 1) % names.length];
+					else if (verb === "get") delete reply[1].spec.resourceAttributes;
+					else if (verb === "list") delete target.fieldSelector;
+					else
+						target.fieldSelector.requirements[0].values = [
+							names[(index + 1) % names.length],
+						];
+					return reply;
+				});
+				const { code, receipt } = await fixture.run();
+				assert.equal(code, 1);
+				assert.deepEqual(receipt.steps[0].errorCodes, [
+					"DEPLOY_RECEIVER_AUTHORIZATION_UNVERIFIED",
+				]);
+				for (const { operations } of receipt.receiverPermissions.identities) {
+					assert.deepEqual(
+						operations.filter(
+							({ outcome }) => outcome !== "authorization-denied",
+						),
+						[
+							{
+								kind: "Secret",
+								verb,
+								name,
+								outcome: "unverified",
+								httpStatus: 201,
+							},
+						],
+					);
+				}
+				assert.ok(
+					fixture.calls.every(({ path }) => !path.includes("/secrets")),
+				);
+			});
+		}
+	}
+});
+
 test("Secret review echoes may include equivalent empty API fields", async (t) => {
 	const fixture = runFixture(t, (call) => {
 		const response = defaultReply(call);
@@ -688,4 +770,26 @@ test("Secret review echoes may include equivalent empty API fields", async (t) =
 		return response;
 	});
 	assert.equal((await fixture.run()).code, 0);
+});
+
+test("an unexpected pull Secret write grant cannot sign the production isolation receipt", async (t) => {
+	const fixture = runFixture(t, (event) => {
+		const [code, body] = defaultReply(event);
+		if (
+			event.path === accessReview &&
+			event.body.spec.resourceAttributes.verb === "patch" &&
+			event.body.spec.resourceAttributes.name === "aa4438-mock-runtime-pull" &&
+			event.user === actor
+		) {
+			return [code, { ...body, status: { allowed: true } }];
+		}
+		return [code, body];
+	});
+	const { receipt, code } = await fixture.run();
+	assert.notEqual(code, 0);
+	assert.equal(
+		receipt.receiverPermissions.identities[0].pullIsolation,
+		undefined,
+	);
+	assert.ok(receipt.receiverPermissions.identities[1].pullIsolation);
 });

@@ -15,6 +15,7 @@ export function validReceiverWorkflow(workflow, bootstrap) {
       operation: { description: "Fixed receiver operation", required: true, type: "choice", options: ["status", "restore", "cleanup"], default: "status" },
       "original-run-id": { description: "Original restore run for status correlation, resume or cleanup", type: "string", required: false },
       "original-attempt": { description: "Attempt that produced the original restore receipt", type: "string", required: false },
+      "pull-isolation-checkpoint": { description: "Status only; SHA256 of the installer isolation snapshot", type: "string", required: false },
     } } },
     permissions: {},
     concurrency: {
@@ -29,6 +30,7 @@ export function validReceiverWorkflow(workflow, bootstrap) {
         "timeout-minutes": 20,
         permissions: { actions: "read", "id-token": "write" },
         env: {
+          ACK_4438_ISOLATION_CHECKPOINT: "${{ inputs.pull-isolation-checkpoint }}",
           ACK_4438_OPERATION: "${{ inputs.operation }}",
           ACK_4438_ORIGINAL_RUN: "${{ inputs.original-run-id }}",
           ACK_4438_ORIGINAL_ATTEMPT: "${{ inputs.original-attempt }}",

@@ -262,7 +262,7 @@ const DEPLOY_STEPS = {
   plan: [
     deploySetupSteps[0],
     { name: "Install deploy tools", if: "inputs.command != 'receiver-permission-check'", run: "bash deploy/ack/install-deploy-tools.sh" },
-    {name: "Plan", id: "plan", uses: "./deploy/ack/production-action", with: {phase: "plan"}, env: DEPLOY_INPUT_ENV},
+    {name: "Plan", id: "plan", uses: "./deploy/ack/production-action", with: {phase: "plan"}, env: {...DEPLOY_INPUT_ENV, ACK_4438_ISOLATION_CHECKPOINT: "${{ inputs.receiver_isolation_checkpoint }}"}},
     deployReceiptStep("plan"),
   ],
   apply: [...deploySetupSteps, {
@@ -487,7 +487,8 @@ function validateDeployProduction(errors, workflows) {
     JSON.stringify(job?.steps ?? []) === JSON.stringify(DEPLOY_STEPS[phase]);
   if (deploy?.name !== "Deploy production" ||
       Object.keys(deploy?.on ?? {}).join() !== "workflow_dispatch" ||
-      Object.keys(inputs).sort().join() !== "command,helm_commit,resume,revision,version" ||
+      Object.keys(inputs).sort().join() !== "command,helm_commit,receiver_isolation_checkpoint,resume,revision,version" ||
+      !(inputs.receiver_isolation_checkpoint?.type === "string" && inputs.receiver_isolation_checkpoint.required === false && inputs.receiver_isolation_checkpoint.default === "") ||
       JSON.stringify(inputs.command?.options) !== JSON.stringify(["status", "diff", "deploy", "verify", "accept", "rollback", "receiver-permission-check"]) ||
       !sameObject(deploy?.permissions, {}) ||
       !sameObject(deploy?.concurrency, {
