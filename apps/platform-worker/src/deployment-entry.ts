@@ -4,7 +4,10 @@ import {
 	type WorkspaceCheckpointPodProfileV1,
 	WorkspaceCheckpointPodProfileV1Schema,
 } from "@agent-infra/contracts/files";
-import { RuntimeOAuthConfigurationV1Schema } from "@agent-infra/contracts/runtime";
+import {
+	ClaudePaseoCandidateTargetV1Schema,
+	RuntimeOAuthConfigurationV1Schema,
+} from "@agent-infra/contracts/runtime";
 import { resolveCurrentTaskUserV1 } from "@agent-infra/identity";
 import { bindStandardTemplateRegistryDeploymentV1 } from "@agent-infra/image-registry/deployment";
 import type { AgentDefaultRelayKeyEndpointPolicyV1 } from "@agent-infra/model-catalog";
@@ -30,6 +33,7 @@ import {
 	PostgresEvaluationTaskAuthorityV1,
 	PostgresSessionOwnerSecretStoreV1,
 	PostgresWorkspaceCheckpointStoreV1,
+	readClaudePaseoWithdrawalSessionsV1,
 	readConnectionManualInstallationEnvironmentV1,
 	readConnectionSystemAccessEnvironmentConfigurationV1,
 } from "@agent-infra/platform-store";
@@ -1837,6 +1841,79 @@ export async function createPlatformWorkloadWorkerOptionsV1(
 	signal: AbortSignal,
 ) {
 	return (await prepare(signal)).workload;
+}
+
+/** The protected deployment writer executes this read within the installed replacement Worker. */
+export async function verifyClaudePaseoWithdrawalV1(
+	targetInput: unknown,
+	validUntil: number,
+	expectedHostSet: string | undefined,
+	signal: AbortSignal,
+) {
+	const target = ClaudePaseoCandidateTargetV1Schema.parse(targetInput);
+	const { workload } = await prepare(signal);
+	if (
+		workload.policy.namespace !== `agent-infra-preview-${target.slot}` ||
+		workload.claudePaseoCandidate ||
+		!Number.isSafeInteger(validUntil) ||
+		validUntil < 1
+	)
+		throw new Error("CLAUDE_PASEO_WITHDRAWAL_UNAVAILABLE");
+	const read = () =>
+		readClaudePaseoWithdrawalSessionsV1({
+			databaseUrl: workload.databaseUrl,
+			agentId: target.agentId,
+			namespace: workload.policy.namespace,
+			configurationRevision: target.configurationRevision,
+			imageDigest: target.imageDigest,
+			resourceConfigurationHash: workloadResourceConfigurationHashV1(
+				workload.policy,
+			),
+		});
+	const originals = await read();
+	const identity = originals.map(({ state, registeredRuntime }) => ({
+		sandbox: state.sandbox,
+		resourceFence: state.resourceFence,
+		workloadRevision: state.policy?.workloadRevision,
+		registeredRuntime,
+	}));
+	const sha256 = createHash("sha256")
+		.update(JSON.stringify(identity))
+		.digest("hex");
+	if (expectedHostSet === undefined)
+		return { sha256, checked: originals.length };
+	if (sha256 !== expectedHostSet)
+		throw new Error("CLAUDE_PASEO_WITHDRAWAL_UNAVAILABLE");
+	const resolve =
+		conversationDeployment.createProductionConversationRuntimeResolverV2({
+			workload,
+			signing,
+			serviceToken,
+			withdrawalValidUntil: validUntil,
+			...(manualInstallationBootstrap
+				? { connectionInstallBootstrap: manualInstallationBootstrap }
+				: {}),
+		});
+	for (const { state, registeredRuntime } of originals) {
+		signal.throwIfAborted();
+		const sandbox = state.sandbox;
+		await resolve({
+			agentId: sandbox.agentId,
+			conversationId: sandbox.sessionId,
+			principal: sandbox.principal,
+			sessionGeneration: sandbox.generation,
+			signal,
+			purpose: "control",
+			command: "session.status",
+			workload: null,
+			sandboxResource: state,
+			registeredRuntime,
+			...(state.controlSource ? { archiveRecovery: true as const } : {}),
+		});
+	}
+	if (JSON.stringify(originals) !== JSON.stringify(await read()))
+		throw new Error("CLAUDE_PASEO_WITHDRAWAL_UNAVAILABLE");
+	return { sha256, checked: originals.length };
 }
 
 export async function createPlatformConversationWorkerOptionsV2(

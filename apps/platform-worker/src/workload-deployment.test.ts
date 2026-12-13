@@ -7,9 +7,11 @@ import { join } from "node:path";
 import type { RuntimeBrowserCapabilityAssemblyV1 } from "@agent-infra/agent-runtime";
 import {
 	createWorkloadReadinessVerifierV1,
+	createWorkloadReadinessVerifierV2,
 	FakeRuntimeDriver,
 	FileRuntimeStore,
 	RuntimeHost,
+	registeredSessionPodToken,
 } from "@agent-infra/agent-runtime";
 import type {
 	BrowserCapabilityDeclarationV1,
@@ -671,6 +673,24 @@ describe("authenticated Workload Runtime probe", () => {
 		async (scope, registeredPodUid) => {
 			const directory = await temporaryDirectory();
 			const base = probeInput();
+			const candidate = scope === "session" && registeredPodUid !== undefined;
+			const browserRelease = {
+				kind: "standard" as const,
+				validUntil: 4_102_444_800_000,
+				...(candidate ? { candidateUserId: "scope-user" } : {}),
+			};
+			const grantIdentity = {
+				workerId: runtimeAuth.workerId,
+				agentId: base.agentId,
+				workloadRevision: base.workloadRevision,
+				fence: base.fence,
+				imageDigest: base.imageDigest,
+			};
+			const verification = {
+				binding: grantIdentity,
+				publicKeys: new Map([[runtimeAuth.grantKeyId, keys.publicKey]]),
+				expectedIssuer: runtimeAuth.grantIssuer,
+			};
 			const browserDeclaration: BrowserCapabilityDeclarationV1 = {
 				schemaVersion: 1,
 				capabilityVersion: 1,
@@ -733,9 +753,9 @@ describe("authenticated Workload Runtime probe", () => {
 				...(scope === "session"
 					? {
 							runtimeDriverBinding: {
-								template: "pi" as const,
+								template: "claude" as const,
 								path: "paseo-sdk" as const,
-								adapter: "pi-paseo-sdk" as const,
+								adapter: "claude-query" as const,
 							},
 						}
 					: {}),
@@ -754,6 +774,7 @@ describe("authenticated Workload Runtime probe", () => {
 					publicKeys: new Map([[runtimeAuth.grantKeyId, keys.publicKey]]),
 					expectedIssuer: runtimeAuth.grantIssuer,
 				}),
+				readinessVerifierV2: createWorkloadReadinessVerifierV2(verification),
 				onBrowserCapabilityAssembly: (input) => {
 					assembled = input;
 				},
@@ -763,6 +784,7 @@ describe("authenticated Workload Runtime probe", () => {
 				host,
 				registeredPodUid,
 				readinessWorkerId: runtimeAuth.workerId,
+				readinessWorkerIdV2: runtimeAuth.workerId,
 				serviceToken:
 					scope === "session"
 						? sessionSandboxServiceTokenV1(
@@ -795,7 +817,7 @@ describe("authenticated Workload Runtime probe", () => {
 							}
 						: {}),
 					browserBinding: browserProbe.binding,
-					browserRelease: { kind: "standard", validUntil: 4_102_444_800_000 },
+					browserRelease,
 					manifest: {
 						...base.manifest,
 						capabilities: {
@@ -816,11 +838,62 @@ describe("authenticated Workload Runtime probe", () => {
 			).toHaveLength(2);
 			expect(assembled).toEqual({
 				declaration: browserDeclaration,
-				browserRelease: { kind: "standard", validUntil: 4_102_444_800_000 },
+				browserRelease,
 				binding: browserProbe.binding,
 				manifestDigest: base.imageDigest,
 				probe: browserProbe,
 			});
+			if (candidate) {
+				const originalToken = registeredSessionPodToken(
+					sessionSandboxServiceTokenV1(
+						"synthetic-runtime-transport",
+						workloadTestPolicy.namespace,
+						sandboxId,
+					),
+					registeredPodUid,
+				);
+				const receiptAt = Date.now();
+				const archiveSession = { sandboxId, serviceToken: originalToken };
+				await expect(
+					probe({
+						...base,
+						baseUrl,
+						archiveSession: {
+							...archiveSession,
+							minimumIssuedAt: receiptAt + 60_000,
+						},
+					}),
+				).rejects.toThrow();
+				await expect(
+					probe({
+						...base,
+						baseUrl,
+						archiveSession: { ...archiveSession, minimumIssuedAt: receiptAt },
+					}),
+				).resolves.toMatchObject({ core: "passed" });
+				await expect(
+					probe({
+						...base,
+						baseUrl,
+						archiveSession: {
+							...archiveSession,
+							serviceToken: registeredSessionPodToken(
+								sessionSandboxServiceTokenV1(
+									"synthetic-runtime-transport",
+									workloadTestPolicy.namespace,
+									sandboxId,
+								),
+								"550e8400-e29b-41d4-a716-446655440001",
+							),
+							minimumIssuedAt: receiptAt,
+						},
+					}),
+				).rejects.toThrow();
+				expect(assembled).toMatchObject({
+					browserRelease,
+					binding: browserProbe.binding,
+				});
+			}
 			await host.close();
 		},
 	);

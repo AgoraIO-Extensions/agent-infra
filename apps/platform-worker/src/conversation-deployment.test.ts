@@ -1429,6 +1429,11 @@ async function prepareCoreSdkSession(
 		};
 		const writes = f.writes.length;
 		const read = await rollback({ ...replay, command: "events.persist" });
+		for (const resolver of [rollback, expiredMounted]) {
+			await expect(
+				resolver({ ...replay, command: "execution.renew" }),
+			).rejects.toMatchObject({ code: "RUNTIME_WORKLOAD_UNAVAILABLE" });
+		}
 		const ack = await rollback({ ...replay, command: "events.ack" });
 		expect(read).toMatchObject({ sessionBrowserFacts: true });
 		expect(ack).toEqual(read);

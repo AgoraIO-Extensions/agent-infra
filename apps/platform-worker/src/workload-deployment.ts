@@ -520,6 +520,12 @@ export function createWorkloadRuntimeProbeV1(options: {
 						),
 					);
 					if (
+						archive?.minimumIssuedAt !== undefined &&
+						(!Number.isSafeInteger(archive.minimumIssuedAt) ||
+							claims.issuedAt < archive.minimumIssuedAt)
+					)
+						throw new Error();
+					if (
 						Object.entries(request).some(
 							([field, value]) =>
 								JSON.stringify(claims[field as keyof typeof claims]) !==

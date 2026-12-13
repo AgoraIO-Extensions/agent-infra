@@ -81,6 +81,7 @@ import {
 	seedSessionSandboxFixture,
 } from "./session-sandbox.fixture.ts";
 import {
+	readClaudePaseoWithdrawalSessionsV1,
 	readSessionSandboxRuntimeState,
 	readSessionSandboxUpgrading,
 	requestSessionSandboxResume,
@@ -12641,6 +12642,35 @@ describe("idle Session Sandbox upgrade (#1523)", () => {
 				expect(await dispatchState(work)).toMatchObject({
 					execution_status: executionStatus,
 				});
+				const originalPolicy = saved.sandboxResource?.policy;
+				if (!originalPolicy) throw new Error("Expected original policy");
+				const scope = {
+					...policy,
+					databaseUrl,
+					agentId: saved.sandboxResource!.sandbox.agentId,
+					configurationRevision: originalPolicy.configurationRevision,
+					imageDigest: originalPolicy.imageDigest,
+				};
+				const originalHosts = await readClaudePaseoWithdrawalSessionsV1(scope);
+				expect(originalHosts).toMatchObject([
+					{
+						registeredRuntime: {
+							sessionPodUid: pod.uid,
+							hostPodUid: "original-workload-pod",
+						},
+						state: {
+							retainedPaseoSource: {
+								sandbox: { sandboxId: sandbox.sandboxId },
+							},
+						},
+					},
+				]);
+				await client`update platform.conversation_executions set managed_runtime_target =
+					jsonb_set(managed_runtime_target, '{sessionPodUid}', '"different-pod"'::jsonb)
+					where execution_id = ${work.executionId}`;
+				await expect(
+					readClaudePaseoWithdrawalSessionsV1(scope),
+				).rejects.toThrow("CLAUDE_PASEO_WITHDRAWAL_UNAVAILABLE");
 			} finally {
 				await store.close();
 			}

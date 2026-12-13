@@ -16,6 +16,7 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { parseAllDocuments, stringify } from "yaml";
 import { pack } from "../deploy/ack/preflight-results.ts";
+import { watchClaudePaseoSignerExit } from "../deploy/ack/preview-claude-paseo-withdrawal.ts";
 import { previewStepErrorCodes } from "../deploy/ack/preview-deploy.ts";
 import { applyPreviewHelm } from "../deploy/ack/preview-helm-write.ts";
 import { runPreviewNetworkPolicy } from "../deploy/ack/preview-networkpolicy.ts";
@@ -474,7 +475,7 @@ esac
 				PATH: `${work}:${process.env.PATH}`,
 				KUBERNETES_OIDC_AUDIENCE: "test-audience",
 			}),
-		run: (overrides = {}) =>
+		run: (overrides = {}, inputOverrides = {}) =>
 			applyPreviewHelm(
 				{
 					slot,
@@ -503,11 +504,158 @@ esac
 								if (phase.includes(boundary)) throw Error(failure);
 							}
 						: undefined,
+					...inputOverrides,
 				},
 				{ ...io, ...overrides },
 			),
 	};
 }
+
+test("withdrawal records actual termination of the old signer Pod and container", async (t) => {
+	const work = mkdtempSync(join(tmpdir(), "preview-signer-exit-"));
+	t.after(() => rmSync(work, { recursive: true, force: true }));
+	const binary = join(work, "kubectl");
+	const record = {
+		scope: { namespace: "agent-infra-preview-p2" },
+		worker: {
+			uid: "old-pod",
+			name: "worker-abc",
+			containerId: "containerd://old",
+		},
+	};
+	const env = { ...process.env, PATH: `${work}:${process.env.PATH}` };
+	const observed = "2026-12-01T00:00:00Z";
+	const watch = (lines) => {
+		writeFileSync(
+			binary,
+			`#!/bin/sh
+cat <<'PODS'
+${lines.join("\n")}
+PODS
+`,
+			{ mode: 0o700 },
+		);
+		return watchClaudePaseoSignerExit(record, "offline-kubeconfig", env).result;
+	};
+	const misleading = [
+		`new-pod\tSucceeded\tcontainerd://old\t${observed}`,
+		`old-pod\tSucceeded\tcontainerd://replacement\t${observed}`,
+		`old-pod\tRunning\tcontainerd://old\t${observed}`,
+		"old-pod\tFailed\t\t",
+	];
+	assert.equal(await watch(misleading), undefined);
+	assert.equal(
+		await watch([
+			...misleading,
+			`old-pod\tSucceeded\tcontainerd://old\t${observed}`,
+		]),
+		observed,
+	);
+});
+
+test("pending Claude Paseo withdrawal resumes only the installed revision and sealed originals", async (t) => {
+	const f = fixture(t, "p2");
+	const origin = {
+		slot: "p2",
+		branch: "topic/helm-fence",
+		sourceSha: f.sourceSha,
+		runId: "41",
+		attempt: "1",
+	};
+	const sealed = "b".repeat(64);
+	const record = {
+		scope: {
+			namespace: "agent-infra-preview-p2",
+			claudePaseo: { namespaceUid: "test-uid" },
+			validUntil: 1_800_000_000_000,
+		},
+		target: { branch: origin.branch, sourceSha: f.sourceSha },
+		writer: { runId: origin.runId, attempt: origin.attempt },
+		priorRevision: 1,
+		revision: 2,
+		exit: "2026-12-01T00:00:00Z",
+	};
+	const phases = [];
+	let proofLost = false;
+	let pending = record;
+	const services = {
+		readPendingClaudePaseoWithdrawal: () => pending,
+		measurePreviewTemplatePreflight: () =>
+			assert.fail("must not repeat model preflight"),
+		verifyPreviewPreflight(_slot, revision, archive) {
+			assert.equal(revision, 2);
+			assert.equal(readFileSync(archive, "utf8"), "original-archive");
+		},
+		readClaudePaseoWithdrawalHosts(value, _, verify) {
+			assert.deepEqual(value.scope, record.scope);
+			phases.push(verify ? "verify original Hosts" : "seal original Hosts");
+			if (verify) {
+				assert.equal(value.hostSet, sealed);
+				if (proofLost) throw new Error("signed readiness response lost");
+			}
+			return sealed;
+		},
+		updateSlot(phase, _namespace, _release, env, _run, version, revision) {
+			if (phase === "values") return { previewSlot: origin };
+			phases.push(phase);
+			if (phase === "withdrawal-resume") return "resume-version";
+			assert.equal(env.AGENT_INFRA_PREVIEW_WITHDRAWAL_HOSTS, sealed);
+			if (phase === "withdrawal-targets") {
+				assert.equal(version, "resume-version");
+				pending = { ...record, hostSet: sealed };
+				return "sealed-version";
+			}
+			assert.equal(phase, "reconcile");
+			assert.equal(revision, 2);
+			assert.equal(version, "resume-version");
+		},
+	};
+	const helm = (args) => {
+		assert.equal(args[0], "get");
+		assert.equal(args[args.indexOf("--revision") + 1], "2");
+		return args[1] === "manifest"
+			? "deployed manifest"
+			: JSON.stringify({
+					previewSlot: origin,
+					deploymentPreflightResults: "original-archive",
+				});
+	};
+	const retryWork = () => {
+		const dir = mkdtempSync(join(tmpdir(), "preview-withdrawal-"));
+		t.after(() => rmSync(dir, { recursive: true, force: true }));
+		return dir;
+	};
+	proofLost = true;
+	await assert.rejects(
+		f.run(services, { helm, work: retryWork() }),
+		/signed readiness response lost/u,
+	);
+	assert.deepEqual(phases, [
+		"withdrawal-resume",
+		"seal original Hosts",
+		"withdrawal-targets",
+		"verify original Hosts",
+	]);
+	phases.length = 0;
+	proofLost = false;
+	assert.deepEqual(await f.run(services, { helm, work: retryWork() }), {
+		revision: 2,
+		sourceSha: f.sourceSha,
+	});
+	assert.deepEqual(phases, [
+		"withdrawal-resume",
+		"verify original Hosts",
+		"reconcile",
+	]);
+
+	phases.length = 0;
+	pending = { ...pending, exit: undefined };
+	await assert.rejects(
+		f.run(services, { helm, work: retryWork() }),
+		/PREVIEW_CLAUDE_PASEO_WITHDRAWAL_UNAVAILABLE/u,
+	);
+	assert.deepEqual(phases, []);
+});
 
 for (const slot of ["p1", "p2"]) {
 	test(`${slot} external Agent ECI candidate and rollback clear the read-only gate before Helm upgrade`, async (t) => {

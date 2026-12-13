@@ -283,6 +283,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 	readonly workload: WorkloadRuntimeOptionsV1;
 	readonly signing: ConversationRuntimeOptionsV2["signing"];
 	readonly serviceToken: string;
+	readonly withdrawalValidUntil?: number;
 	readonly executorDrainStartupTimeoutMs?: number;
 	readonly connectionConsumerProfile?: unknown;
 	readonly connectionConsumerApproval?: unknown;
@@ -536,6 +537,9 @@ export function createProductionConversationRuntimeResolverV2(options: {
 				archiveSession: {
 					sandboxId: identity.sandboxId,
 					serviceToken: target.serviceToken,
+					...(options.withdrawalValidUntil === undefined
+						? {}
+						: { minimumIssuedAt: options.withdrawalValidUntil }),
 				},
 				signal: input.signal,
 			});
@@ -771,6 +775,46 @@ export function createProductionConversationRuntimeResolverV2(options: {
 					observation.status !== "ready"
 				)
 					throw new Error("Original Claude Paseo Session is unavailable");
+				if (input.command === "execution.renew") {
+					const active = workload.claudePaseoCandidate;
+					if (
+						active?.target.agentId !== sandbox.agentId ||
+						active.target.configurationRevision !== deployment.configRevision ||
+						active.scope.validUntil <= Date.now() ||
+						sandbox.principal.kind !== "user" ||
+						!active.scope.userIds.includes(sandbox.principal.id) ||
+						!workerTemplateBindingsForAgentV1(
+							workload,
+							sandbox.agentId,
+							deployment.configRevision,
+						).some((binding) =>
+							isDeepStrictEqual(binding, browser.modelBinding),
+						)
+					)
+						throw new Error("Claude Paseo candidate is no longer authorized");
+					const binding = {
+						agentId: sandbox.agentId,
+						sessionId: sandbox.sessionId,
+						sessionGeneration: sandbox.generation,
+						resourceFence,
+						workloadRevision: deployment.workloadRevision,
+						imageDigest: deployment.imageDigest,
+						configurationRevision: deployment.configRevision,
+					};
+					const release = await workload.readStandardBrowserRelease?.(
+						browser,
+						sandbox.principal.id,
+						binding,
+					);
+					if (
+						!release ||
+						release.candidateUserId !== sandbox.principal.id ||
+						release.validUntil <= Date.now() ||
+						release.validUntil > active.scope.validUntil
+					)
+						throw new Error("Claude Paseo candidate is no longer authorized");
+				}
+
 				const pod = observation.resources.find(
 					(resource) => resource.kind === "Pod",
 				);

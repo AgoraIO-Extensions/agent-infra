@@ -41,7 +41,12 @@ export function createStandardBrowserReleaseAdmission(
 			now,
 		);
 		const adopted = (await reader()).get(template.templateId);
-		if (adopted?.status === "available")
+		const namedPaseo =
+			claudePaseoCandidate !== undefined &&
+			session?.agentId === claudePaseoCandidate.target.agentId &&
+			template.modelBinding?.driver === "claude" &&
+			template.modelBinding.transport === "paseo-sdk-pod";
+		if (adopted?.status === "available" && !namedPaseo)
 			return { kind: "standard", validUntil: adopted.validUntil };
 
 		// Only an explicitly scoped, separate test installation can collect its first receipt.
@@ -67,6 +72,7 @@ export function createStandardBrowserReleaseAdmission(
 			)
 				return deniedStandardBrowserRelease;
 			const target = scope.claudePaseo;
+			if (namedPaseo && !target) return deniedStandardBrowserRelease;
 			if (
 				target &&
 				(!claudePaseoCandidate ||

@@ -256,6 +256,7 @@ export interface WorkloadRuntimeOptionsV1 {
 		readonly archiveSession?: {
 			readonly sandboxId: string;
 			readonly serviceToken: string;
+			readonly minimumIssuedAt?: number;
 		};
 		readonly browserBinding?: {
 			readonly agentId: string;

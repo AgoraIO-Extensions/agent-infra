@@ -15,6 +15,7 @@ import {
 	type WorkloadReconciliationStateV1,
 } from "@agent-infra/platform-core";
 import type { Transaction } from "./conversation-execution-common.js";
+import postgres from "./observed-postgres.js";
 import { noteSessionRecoveryWriteV1 } from "./session-recovery-write-transaction.js";
 import { reserveSessionSandboxResumeBudgetV1 } from "./session-sandbox-reserves.js";
 import {
@@ -344,6 +345,101 @@ export async function readSessionSandboxRuntimeState(
 		...(executorInstance ? { executorInstance } : {}),
 		...(retainedPaseoSource ? { retainedPaseoSource } : {}),
 	};
+}
+
+/** Close the affected original Host set after the candidate signer has stopped. */
+export async function readClaudePaseoWithdrawalSessionsV1(input: {
+	databaseUrl: string;
+	agentId: string;
+	namespace: string;
+	configurationRevision: number;
+	imageDigest: string;
+	resourceConfigurationHash: string;
+}) {
+	const client = postgres(input.databaseUrl, { max: 1 });
+	try {
+		return await client.begin(
+			"read only isolation level repeatable read",
+			async (tx) => {
+				const rows = await tx<
+					{
+						conversation_id: string;
+						bindings: { driver: string | null; transport: string | null }[];
+						registrations: { hostPodUid: string; sessionPodUid: string }[];
+					}[]
+				>`
+				select a.conversation_id, coalesce(preparation.bindings, '[]'::jsonb) as bindings,
+					coalesce(registration.pods, '[]'::jsonb) as registrations
+				from platform.session_sandbox_allocations a
+				left join lateral (
+					select jsonb_agg(distinct jsonb_build_object(
+						'driver', model#>>'{standardTemplateBinding,driver}',
+						'transport', model#>>'{standardTemplateBinding,transport}')) as bindings
+					from (
+						select coalesce(o.payload#>'{lifecycle,source,modelProjection}', o.payload->'modelProjection') as model
+						from platform.outbox_items o
+						where o.scope_type = 'conversation' and o.scope_id = a.conversation_id
+						  and o.operation = 'conversation.sandbox.reconcile.v1'
+						  and o.payload->>'sessionGeneration' = a.session_generation::text
+					) original
+				) preparation on true
+				left join lateral (
+					select jsonb_agg(distinct jsonb_build_object(
+						'hostPodUid', e.managed_runtime_target #>> '{registration,podUid}',
+						'sessionPodUid', e.managed_runtime_target->>'sessionPodUid')) as pods
+					from platform.conversation_executions e
+					where e.sandbox_id = a.sandbox_id and e.session_generation = a.session_generation
+					  and e.managed_runtime_target is not null
+				) registration on true
+				where a.agent_id = ${input.agentId}
+				  and (
+				    (a.resource_policy->>'namespace' = ${input.namespace}
+				       and a.resource_policy->>'configurationRevision' = ${String(input.configurationRevision)}
+				       and a.resource_policy->>'imageDigest' = ${input.imageDigest})
+				    or (a.resource_policy is null and registration.pods is not null)
+				  )
+				order by a.conversation_id`;
+				const sessions = [];
+				for (const row of rows) {
+					const [binding] = row.bindings;
+					if (row.bindings.length !== 1 || binding?.driver !== "claude") {
+						if (row.registrations.length)
+							throw new Error("CLAUDE_PASEO_WITHDRAWAL_UNAVAILABLE");
+						continue;
+					}
+					if (binding.transport === null) continue;
+					if (binding.transport !== "paseo-sdk-pod")
+						throw new Error("CLAUDE_PASEO_WITHDRAWAL_UNAVAILABLE");
+					const sandbox = await readSessionSandboxBinding(
+						tx,
+						row.conversation_id,
+					);
+					const state =
+						sandbox &&
+						(await readSessionSandboxRuntimeState(tx, sandbox, input, true));
+					const source = state?.retainedPaseoSource ?? state?.controlSource;
+					const pods = source?.observation?.resources.filter(
+						(resource) => resource.kind === "Pod",
+					);
+					if (
+						!state ||
+						!source ||
+						!pods ||
+						pods.length !== 1 ||
+						!pods[0]?.uid ||
+						row.registrations.length !== 1 ||
+						!row.registrations[0]?.hostPodUid ||
+						row.registrations[0].sessionPodUid !== pods[0].uid
+					)
+						throw new Error("CLAUDE_PASEO_WITHDRAWAL_UNAVAILABLE");
+					sessions.push({ state, registeredRuntime: row.registrations[0] });
+				}
+				return sessions;
+			},
+		);
+	} finally {
+		await client.end();
+	}
 }
 
 /** Read after locking Conversation so a resource observation cannot race this snapshot. */

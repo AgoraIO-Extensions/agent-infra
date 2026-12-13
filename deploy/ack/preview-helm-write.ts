@@ -7,6 +7,7 @@ import { installBrowserSite, previewBrowserSiteNeedsRetirement, projectBrowserSi
 import { verifyPreviewBrowserSite, type BrowserSiteEvidence } from "./preview-browser-acceptance-evidence.ts";
 import { previewImagePullContext } from "./preview-render-values.ts";
 import { previewChartDocuments, renderPreviewChart, verifyClaudePaseoRoleProjection } from "./preview-chart.ts";
+import { captureClaudePaseoWithdrawal, readClaudePaseoWithdrawalHosts, readPendingClaudePaseoWithdrawal, readInstalledClaudePaseoScope, watchClaudePaseoSignerExit, type ClaudePaseoWithdrawal } from "./preview-claude-paseo-withdrawal.ts";
 import { previewClusterInventory } from "./preview-cluster-objects.ts";
 import { deployedPreviewRevision, loadPreviewLane, verifyPreviewPreflight, type PreviewInstallationSlot } from "./preview-installation.ts";
 import type { PreviewMaterialProjection } from "./preview-material.ts";
@@ -18,7 +19,7 @@ import type { PreviewRecoveryTarget } from "./preview-recovery-input.ts";
 import { previewSingleAgentRelease } from "./preview-single-agent.ts";
 import { previewSlot } from "./preview-slot.ts";
 import { previewClaudePaseoBindingFromArchive } from "./preflight-results.ts";
-import { updateSlot } from "./preview-slot-writer.ts";
+import { hostedWriter, updateSlot } from "./preview-slot-writer.ts";
 import { measurePreviewTemplatePreflight } from "./preview-template-preflight.ts";
 import { verifyLivePreviewClaudePaseo, verifyPreviewClaudePaseoTarget, verifyPreviewWorkers } from "./preview-verify.ts";
 import { publicationPlan, publicationPlanForRender, type HelmValues } from "./template-publication-deploy.ts";
@@ -41,7 +42,7 @@ type Input = {
 const services = {
 	bootstrapPreviewRegistryPull, deployedPreviewRevision, measurePreviewTemplatePreflight, previewClusterInventory,
 	previewSingleAgentRelease, renderPreviewChart, runPreviewCertificate, runPreviewNetworkPolicy, updateSlot,
-	installBrowserSite, retireBrowserSite,
+	installBrowserSite, retireBrowserSite, captureClaudePaseoWithdrawal, readClaudePaseoWithdrawalHosts, readPendingClaudePaseoWithdrawal, readInstalledClaudePaseoScope, watchClaudePaseoSignerExit,
 	verifyPreviewPlatformAccess, verifyPreviewPreflight, verifyPreviewPullImages, verifyPreviewWorkers, verifyPreviewClaudePaseoTarget, verifyLivePreviewClaudePaseo, verifyRenderedPreviewRegistry, verifyPreviewBrowserSite, verifyBrowserSiteAdmission, projectBrowserSite, previewImagePullContext,
 };
 
@@ -49,9 +50,9 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 	const {
 		bootstrapPreviewRegistryPull, deployedPreviewRevision, measurePreviewTemplatePreflight, previewClusterInventory,
 		previewSingleAgentRelease, renderPreviewChart, runPreviewCertificate, runPreviewNetworkPolicy, updateSlot,
-		installBrowserSite, retireBrowserSite,
+		installBrowserSite, retireBrowserSite, captureClaudePaseoWithdrawal, readClaudePaseoWithdrawalHosts, readPendingClaudePaseoWithdrawal, readInstalledClaudePaseoScope, watchClaudePaseoSignerExit,
 		verifyPreviewPlatformAccess, verifyPreviewPreflight, verifyPreviewPullImages, verifyPreviewWorkers, verifyPreviewClaudePaseoTarget, verifyLivePreviewClaudePaseo, verifyRenderedPreviewRegistry, verifyPreviewBrowserSite, verifyBrowserSiteAdmission, projectBrowserSite, previewImagePullContext,
-	} = io;
+	} = { ...services, ...io };
 	const selected = previewSlot(slot.id);
 	const lane = loadPreviewLane(slot);
 	const { namespace, release, productionHosts, cluster } = lane;
@@ -76,6 +77,60 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 	const namespaceArgs = ["-n", namespace];
 	assertMaterialsCurrent?.();
 	checkState();
+
+	const withdrawalError = "PREVIEW_CLAUDE_PASEO_WITHDRAWAL_UNAVAILABLE";
+	let version: string | undefined;
+	const checkWithdrawal = (record: ClaudePaseoWithdrawal) => {
+		checkState();
+		assertMaterialsCurrent?.();
+		assert(record.scope.claudePaseo.namespaceUid === namespaceUid && record.scope.namespace === namespace &&
+			record.target.branch === target.source.branch && record.target.sourceSha === target.source.sha &&
+			record.revision === deployedPreviewRevision(slot), withdrawalError);
+		const values = JSON.parse(helm(["get", "values", release, ...namespaceArgs, "--revision", String(record.revision), "-o", "json"]));
+		const origin = values.previewSlot;
+		assert(origin?.slot === selected && origin.branch === record.target.branch && origin.sourceSha === record.target.sourceSha &&
+			origin.runId === record.writer.runId && origin.attempt === record.writer.attempt && !values.bootstrap?.databaseOnly &&
+			!["api", "worker"].some(role => ["browser-conformance-candidate.json", "claude-paseo-candidate-binding.json"]
+				.some(key => Object.hasOwn(values.configuration?.[role] ?? {}, key))), withdrawalError);
+		return values;
+	};
+	const verifyWithdrawal = (record: ClaudePaseoWithdrawal) => {
+		checkWithdrawal(record);
+		if (!record.hostSet) {
+			const hostSet = readClaudePaseoWithdrawalHosts(record, kube, false);
+			checkWithdrawal(record);
+			version = updateSlot("withdrawal-targets", namespace, release, {
+				...mutationEnv, AGENT_INFRA_PREVIEW_WITHDRAWAL_HOSTS: hostSet,
+			}, undefined, version) as string;
+			assert(typeof version === "string" && version, withdrawalError);
+			record = { ...record, hostSet };
+		}
+		readClaudePaseoWithdrawalHosts(record, kube, true);
+		checkWithdrawal(record);
+		mutationEnv.AGENT_INFRA_PREVIEW_WITHDRAWAL_HOSTS = record.hostSet;
+	};
+	const pending = selected !== "p1" && readPendingClaudePaseoWithdrawal(namespace, kube);
+	if (pending) {
+		assert(pending.exit && !recovery && !browserSite, withdrawalError);
+		const values = checkWithdrawal(pending);
+		const archive = join(work, "preview-withdrawal-installed-archive");
+		assert(typeof values.deploymentPreflightResults === "string" && values.deploymentPreflightResults, withdrawalError);
+		writeFileSync(archive, values.deploymentPreflightResults, { flag: "wx", mode: 0o600 });
+		version = updateSlot("withdrawal-resume", namespace, release, mutationEnv) as string;
+		assert(typeof version === "string" && version, withdrawalError);
+		report("verify pending candidate withdrawal");
+		const manifest = helm(["get", "manifest", release, ...namespaceArgs, "--revision", String(pending.revision)]);
+		await verifyPreviewWorkers(slot, target, namespaceUid, manifest, approved.ingressClassName, kube);
+		verifyPreviewPreflight(slot, pending.revision, archive);
+		verifyWithdrawal(pending);
+		updateSlot("reconcile", namespace, release, mutationEnv, undefined, version, pending.revision);
+		return { revision: pending.revision, sourceSha: pending.target.sourceSha };
+	}
+		const installed = helm(["list", "--all", ...namespaceArgs, "--filter", "^" + release + "$", "--short"]).trim();
+	assert(installed === "" || installed === release, invalid);
+	assert(!recovery || !installed, "PREVIEW_RECOVERY_OCCUPIED");
+	const current = installed ? JSON.parse(helm(["get", "values", release, ...namespaceArgs, "-o", "json"])) : null;
+	const previousScope = selected !== "p1" && readInstalledClaudePaseoScope(current);
 	const externalAgentAdmission = await verifyPreviewPlatformAccess({ id: selected, namespace, laneRoot: slot.laneRoot }, chart, work, env, kube);
 	const live = JSON.parse(kube(["get", "ingress", ...namespaceArgs, "-o", "json"]));
 	assert(Array.isArray(live.items) && live.items.every((object: any) => object.metadata.namespace === namespace &&
@@ -102,6 +157,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 	report("preflight render");
 	const staged = await render(true);
 	const candidateError = "PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID";
+	assert(!previousScope || !staged.values.claudePaseoCandidate, withdrawalError);
 	const checkCandidate = () => {
 		assertMaterialsCurrent?.();
 		if (staged.values.claudePaseoCandidate)
@@ -123,10 +179,6 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 	report("deploy render");
 	const final = await render(false);
 	await gate(final);
-	const installed = helm(["list", "--all", ...namespaceArgs, "--filter", "^" + release + "$", "--short"]).trim();
-	assert(installed === "" || installed === release, invalid);
-	assert(!recovery || !installed, "PREVIEW_RECOVERY_OCCUPIED");
-	const current = installed ? JSON.parse(helm(["get", "values", release, ...namespaceArgs, "-o", "json"])) : null;
 	if (candidateBinding) {
 		const api = current?.configuration?.api ?? {};
 		assert(installed && !Object.hasOwn(api, "standard-template-target.json") && !Object.hasOwn(api, "standard-template-release.json"), candidateError);
@@ -145,11 +197,12 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 	const certificate = join(slot.laneRoot, "environments", selected, "certificate.json");
 	const firstInstall = !installed;
 	checkCandidate();
-	let version = updateSlot("changing", namespace, release, mutationEnv);
+	version = updateSlot("changing", namespace, release, mutationEnv) as string;
 	assert(typeof version === "string" && version, invalid);
 	let verifiedRevision: number | undefined;
 	let browserSiteEvidence: BrowserSiteEvidence | undefined;
 	let startedSite = false;
+	let watchExit: ReturnType<typeof watchClaudePaseoSignerExit> | undefined;
 	try {
 		checkState();
 		if (fixture || installed && previewBrowserSiteNeedsRetirement(namespace, namespaceUid, kube))
@@ -159,8 +212,14 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 		checkCandidate();
 		bootstrapPreviewRegistryPull(pullSecret, final.documents, kube);
 		checkState();
+		let withdrawal = previousScope
+			? captureClaudePaseoWithdrawal({ current, namespace, namespaceUid, priorRevision: deployedPreviewRevision(slot),
+				branch: target.source.branch, sourceSha: target.source.sha, writer: hostedWriter(mutationEnv), kube })
+			: undefined;
+		assert(!withdrawal || !fixture && !plan.length && !single, withdrawalError);
 		const fenced = updateSlot("helm-start", namespace, release, {
 			...mutationEnv, AGENT_INFRA_PREVIEW_FIRST_INSTALL: String(firstInstall), AGENT_INFRA_PREVIEW_OBJECTS: inventory,
+			...(withdrawal ? { AGENT_INFRA_PREVIEW_WITHDRAWAL: JSON.stringify(withdrawal) } : {}),
 		}, undefined, version);
 		assert(typeof fenced === "string" && fenced, invalid);
 		version = fenced;
@@ -175,7 +234,23 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 		}
 		checkCandidate();
 		report("apply Helm");
-		helm([...targetArgs, "--set-file", "deploymentPreflightResults=" + archive, "--timeout", "45m"]);
+		if (withdrawal) watchExit = watchClaudePaseoSignerExit(withdrawal, slot.kubeconfig, env);
+		try {
+			helm([...targetArgs, "--set-file", "deploymentPreflightResults=" + archive, "--timeout", "45m"]);
+		} finally {
+			if (withdrawal && watchExit) {
+				const timer = setTimeout(() => watchExit?.stop(), 5_000);
+				const exit = await watchExit.result.finally(() => clearTimeout(timer));
+				if (exit) {
+					version = updateSlot("withdrawal-exit", namespace, release, {
+						...mutationEnv, AGENT_INFRA_PREVIEW_WITHDRAWAL_EXIT: exit,
+					}, undefined, version) as string;
+					assert(typeof version === "string" && version, withdrawalError);
+					withdrawal = { ...withdrawal, exit };
+				}
+			}
+		}
+		assert(!withdrawal || withdrawal.exit, withdrawalError);
 		helm(["test", release, ...namespaceArgs, "--timeout", "5m"]);
 		if (plan.length) {
 			const deployed = JSON.parse(helm(["get", "values", release, ...namespaceArgs, "-o", "json"]));
@@ -217,9 +292,11 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 		}
 		checkState();
 		checkCandidate();
+		if (withdrawal) verifyWithdrawal(withdrawal);
 		verifiedRevision = revision;
 		return { revision, sourceSha: target.source.sha as string };
 	} finally {
+		watchExit?.stop();
 		if (startedSite && verifiedRevision === undefined) {
 			try { retireBrowserSite(namespace, namespaceUid, kube, checkState); }
 			catch { report("preview browser acceptance site retirement incomplete"); }

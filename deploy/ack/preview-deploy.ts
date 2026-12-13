@@ -479,6 +479,28 @@ export async function deployPreview(original: NodeJS.ProcessEnv): Promise<void> 
 					await loadAppSourceModule(app.root, "packages/model-catalog/dist/index.mjs", ["readClaudePaseoCandidateBindingV1"], "PREVIEW_APP_SOURCE_UNSUPPORTED");
 				}
 				const { applyPreviewHelm } = await import(pathToFileURL(join(checkout, "deploy/ack/preview-helm-write.ts")).href);
+				const readRollout = (revision: number) => {
+					const after = previewStatus("status", env);
+					assert("state" in after && after.state === "deployed" && after.slot === inputs.slot && after.sourceSha === inputs.sourceSha &&
+						after.branchSha256 === branchHash(inputs.branch) && after.revision === revision && after.sourceRun ===
+						"https://github.com/" + repository + "/actions/runs/" + original.GITHUB_RUN_ID + "/attempts/" + original.GITHUB_RUN_ATTEMPT,
+						"PREVIEW_DEPLOYMENT_NOT_VERIFIED");
+					result.revision = after.revision;
+					result.sourceSha = after.sourceSha;
+				};
+				const { readPendingClaudePaseoWithdrawal } = await import(pathToFileURL(join(checkout, "deploy/ack/preview-claude-paseo-withdrawal.ts")).href);
+				const pendingWithdrawal = inputs.slot !== "p1" && liveUid() && readPendingClaudePaseoWithdrawal(namespace, kube);
+				if (pendingWithdrawal) {
+					assert(!inputs.replace && !inputs.recovery && !claudePaseo && !browserSite, "PREVIEW_CLAUDE_PASEO_WITHDRAWAL_UNAVAILABLE");
+					assertMaterialsCurrent?.();
+					assertEvidenceCurrent();
+					const uid = pendingWithdrawal.scope.claudePaseo.namespaceUid;
+					logsReady = true;
+					const rollout = await applyPreviewHelm({ slot, env, work, namespaceUid: uid, approved, kube, helm, log: fd, assertMaterialsCurrent });
+					readRollout(rollout.revision);
+					result.passed = true;
+					return;
+				}
 				const before = previewStatus("status", env);
 				assert("state" in before && before.slot === inputs.slot, "PREVIEW_STATUS_UNAVAILABLE");
 				if (before.state !== "deployed" && !continuedUid) {
@@ -528,13 +550,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv): Promise<void> 
 				assertEvidenceCurrent();
 				persistPreviewMaterial(slot, prepared);
 				const rollout = await applyPreviewHelm({ slot, env, work, namespaceUid: uid, approved, kube, helm, log: fd, browserSite, assertMaterialsCurrent, recovery: inputs.recovery });
-				const after = previewStatus("status", env);
-				assert("state" in after && after.state === "deployed" && after.slot === inputs.slot && after.sourceSha === inputs.sourceSha &&
-					after.branchSha256 === branchHash(inputs.branch) && after.revision === rollout.revision && after.sourceRun ===
-					"https://github.com/" + repository + "/actions/runs/" + original.GITHUB_RUN_ID + "/attempts/" + original.GITHUB_RUN_ATTEMPT,
-					"PREVIEW_DEPLOYMENT_NOT_VERIFIED");
-				result.revision = after.revision;
-				result.sourceSha = after.sourceSha;
+				readRollout(rollout.revision);
 			}
 		}
 		result.passed = true;
