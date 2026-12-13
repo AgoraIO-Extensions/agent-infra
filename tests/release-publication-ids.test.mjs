@@ -40,6 +40,7 @@ const environment = {
 			pi: "hand-pi",
 		},
 	},
+	// #5509 (2026-12-13): the administrator entry is no longer part of production publication.
 	publicationAdminIngress: {
 		publicationIds: ["hand-codex"],
 		sourceNetwork: { address: "127.0.0.1", prefixLength: 32 },
@@ -83,7 +84,6 @@ test("#5509 AC-2 the same tag yields the same IDs and a different tag a differen
 					pi: "v0-1-22-pi",
 				},
 			},
-			publicationAdminIngress: { publicationIds: ["v0-1-26-codex"] },
 		},
 		publicationIds: {
 			claude: "v0-1-22-claude",
@@ -107,8 +107,6 @@ test("#5509 an unchanged template keeps the deployed ID and the hand-written val
 		unchanged.publicationIds,
 		deployed.automaticTemplatePublication.publicationIds,
 	);
-	// The administrator entry follows the deployment repository unless a template changes.
-	assert.equal(unchanged.values.publicationAdminIngress, undefined);
 	// A redeploy after the switch finds the new digest deployed and keeps its ID.
 	const switched = structuredClone(deployed);
 	switched.deploymentRelease = {
@@ -123,10 +121,9 @@ test("#5509 an unchanged template keeps the deployed ID and the hand-written val
 	assert.deepEqual(select({ deployed: switched }).changed, []);
 });
 
-test("#5509 the deployment repository still chooses the templates and the administrator entry", () => {
+test("#5509 the deployment repository still chooses the templates and never the administrator entry", () => {
 	const piOnly = structuredClone(environment);
 	delete piOnly.automaticTemplatePublication.publicationIds.codex;
-	delete piOnly.publicationAdminIngress;
 	const selection = select({
 		environment: piOnly,
 		release: release({ codex: "b", pi: "c" }),
@@ -137,11 +134,12 @@ test("#5509 the deployment repository still chooses the templates and the admini
 		pi: "v0-1-26-pi",
 	});
 	assert.deepEqual(selection.changed, ["pi"]);
-	assert.equal(selection.values.publicationAdminIngress, undefined);
 	const several = select({ release: release({ codex: "b", claude: "c" }) });
-	assert.deepEqual(several.values.publicationAdminIngress, {
-		publicationIds: ["v0-1-26-claude", "v0-1-26-codex"],
-	});
+	assert.deepEqual(several.changed, ["claude", "codex"]);
+	for (const selected of [selection, several])
+		assert.deepEqual(Object.keys(selected.values), [
+			"automaticTemplatePublication",
+		]);
 });
 
 test("#5509 no selection where the deployment repository values decide", () => {

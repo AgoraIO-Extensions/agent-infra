@@ -1,14 +1,11 @@
 // Standard template publication IDs of the production lane (workflow Spec §10.3.3). The deployment
-// repository chooses which templates publish and whether the administrator entry exists; the executor
-// chooses the IDs from the release version, so one tag always yields the same IDs.
+// repository chooses which templates publish; the executor chooses the IDs from the release version,
+// so one tag always yields the same IDs.
 
 export const publicationTemplates = ["claude", "codex", "opencode", "pi"] as const;
 
 export type PublicationIdSelection = {
-	values: {
-		automaticTemplatePublication: { publicationIds: Record<string, string> };
-		publicationAdminIngress?: { publicationIds: string[] };
-	};
+	values: { automaticTemplatePublication: { publicationIds: Record<string, string> } };
 	publicationIds: Record<string, string>;
 	changed: string[];
 };
@@ -47,7 +44,7 @@ const templateDigest = (release: unknown, templateId: string) => {
  */
 export function selectPublicationIds(input: {
 	version?: string;
-	environment: { automaticTemplatePublication?: unknown; publicationAdminIngress?: unknown };
+	environment: { automaticTemplatePublication?: unknown };
 	deployed: unknown;
 	release: Release;
 }): PublicationIdSelection | undefined {
@@ -74,8 +71,5 @@ export function selectPublicationIds(input: {
 		} else if (typeof deployedIds[templateId] === "string") publicationIds[templateId] = deployedIds[templateId];
 	}
 	if (!Object.keys(publicationIds).length) return undefined;
-	const admin = changed.length > 0 && plain(input.environment.publicationAdminIngress)
-		? { publicationAdminIngress: { publicationIds: changed.map(templateId => publicationIds[templateId]!) } }
-		: {};
-	return { values: { automaticTemplatePublication: { publicationIds }, ...admin }, publicationIds, changed };
+	return { values: { automaticTemplatePublication: { publicationIds } }, publicationIds, changed };
 }

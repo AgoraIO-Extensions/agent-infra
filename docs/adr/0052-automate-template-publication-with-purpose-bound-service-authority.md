@@ -1,6 +1,8 @@
 # 以用途受限的服务身份续做标准模板发布
 
-状态：工程 Spec §10.4.2 已批准；实现随本变更评审。
+状态：工程 Spec §10.4.2 已批准；实现随本变更评审。2026-12-13 起，「真实管理员批准精确目录发布」与「在切换目录前准备」
+由 [ADR-0072](0072-deploy-completes-one-template-publication-per-run.md) 取代：受保护的生产 `deploy` 即授权发布，
+部署执行器在切换后准备并激活；其余决定不变。
 
 模板目录更新必须覆盖已有 Agent，部署进程退出也不能遗失升级进度。人工单 Agent 发布
 继续遵循 [ADR-0013](0013-isolate-standard-template-release-authority.md)；自动发布的完整规则

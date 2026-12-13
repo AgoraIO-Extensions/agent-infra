@@ -137,26 +137,59 @@ revision 证明部署来源，回读现有服务和模板发布状态。Apply �
 这些查询限定到原发布记录。远程 verify 仍读取运行中的 Worker 配置。生产身份缺少现有远程
 验证能力时，在激活前停止。中途结果不明时保留已查到的全批状态及尚未接续项。
 
-下文「标准模板发布」中管理员准备超时的运行同样按此续做：管理员先按原 ID 准备，再派发 `resume`。
+下文「标准模板发布」中已准备、激活未完成的运行同样按此续做。
 
 ## 标准模板发布
 
-改变标准模板镜像的 `deploy` 在同一次运行内完成发布，规则见
+改变标准模板镜像的 `deploy` 在同一次运行内由执行器完成发布，不需要管理员操作，规则见
 [工作流 Spec §10.3.3](../../docs/architecture/SPEC-ai-native-development-workflow.md#1033-标准模板自动发布)。发布 ID 由版本推导，例如
-`v0.1.26` 的 Codex 为 `v0-1-26-codex`，新 tag 不再为发布 ID 或管理员入口 ID 提交部署仓库 PR。Apply 开始写入前在运行日志列出本次发布的 ID，随后：
+`v0.1.26` 的 Codex 为 `v0-1-26-codex`，新 tag 不再为发布 ID 提交部署仓库 PR。Apply 开始写入前在运行日志列出本次发布的 ID；Helm 升级与
+smoke 通过后，执行器准备每个新 ID 并激活，再执行 `verify`。
 
-1. 测量采用后，外管发布授权维护方为每个新 ID 追加绑定：`validationRef` 取本运行采用的测量，前一发布 ID 取已部署 revision 的 ID，操作人名单
-   列出批准的系统管理员。Apply 最多等待 25 分钟。
-2. Helm 升级完成后，绑定中具名的 active 系统管理员在生产 Web 的正式 OIDC 会话内同源 POST 到
-   `/internal/ops/standard-template-releases/<ID>/prepare-automatic`，使用 `Content-Type: application/json` 和请求体 `{"schemaVersion":1}`。
-   Apply 最多等待 25 分钟，随后激活并执行 `verify`。
+### 部署级常设发布身份
+
+集群安装方在第一次用含本规则的版本部署之前，一次性在 `agent-infra` namespace 的现有发布授权 Secret（生产值中
+`automaticTemplatePublication.secretRef` 指向的 `publications.json`）顶层增加 `deployment` 对象，保留 `schemaVersion` 与已有的
+`publications` 行不变：
+
+| 字段 | 要求 |
+| --- | --- |
+| `deploymentRef` | 生产安装身份，等于各模板验证回执的 `adoption.target.installationId` |
+| `principalRef`、`issuer`、`keyVersion` | 新的发布服务主体与签名密钥标识，均匹配 `^[A-Za-z0-9._~:-]{1,128}$` |
+| `keyBase64` | 新生成的 32–128 字节随机密钥的标准 base64，不复用任何已有行的密钥 |
+| `authorizationRevision` | 本次授权的修订标识，格式同上 |
+| `expiresAt` | ISO 8601 时刻，按准备的发布需要持续的时间设定；准备后的记录沿用准备时的值 |
+| `completedStatusReader` | `principalRef`、`issuer`、`keyVersion`、`keyBase64` 与 `expiresAt`；主体与密钥都不同于上面的发布主体 |
+| `revokedPublicationIds` | 可选的 ID 列表，列出的发布不再被接受 |
+
+材料只经集群安装方的受保护渠道写入，不进入 GitHub、部署仓库、日志或回执。写入后，以 `SECRET_NAME`、`SECRET_KEY` 取 `secretRef` 的
+`name` 与 `key`，用当前 kubeconfig 在管道中核对结构，只输出结论：
+
+```bash
+kubectl -n agent-infra get secret "$SECRET_NAME" -o jsonpath="{.data.${SECRET_KEY//./\\.}}" \
+  | base64 -d | node -e '
+    const d = JSON.parse(require("node:fs").readFileSync(0, "utf8")).deployment ?? {};
+    const ref = (v) => typeof v === "string" && /^[A-Za-z0-9._~:-]{1,128}$/.test(v);
+    const key = (v) => typeof v === "string" && Buffer.from(v, "base64").length >= 32 && Buffer.from(v, "base64").length <= 128;
+    const r = d.completedStatusReader ?? {};
+    const ok = ["deploymentRef", "principalRef", "issuer", "keyVersion", "authorizationRevision"].every((k) => ref(d[k])) &&
+      key(d.keyBase64) && Date.parse(d.expiresAt) > Date.now() && ["principalRef", "issuer", "keyVersion"].every((k) => ref(r[k])) &&
+      key(r.keyBase64) && Date.parse(r.expiresAt) > Date.now() && r.principalRef !== d.principalRef && r.keyBase64 !== d.keyBase64 &&
+      (d.revokedPublicationIds === undefined || Array.isArray(d.revokedPublicationIds));
+    console.log(ok ? "deployment publication identity: ok" : "deployment publication identity: invalid");'
+```
+
+### 停止发布
+
+生产没有按 ID 的撤销入口。要停止某个发布，集群安装方把它的 ID 加入 `deployment.revokedPublicationIds`，或移除 `deployment` 对象；API
+随即拒绝相应发布的请求。修复以新版本前进发布，跨模板镜像的 `rollback` 仍被拒绝。
 
 | 原因 | 处理 |
 | --- | --- |
-| `PRODUCTION_PUBLICATION_BINDING_UNCONFIRMED` | 25 分钟内没有读到与本次目录一致且未过期的绑定，Helm 未写入；补齐绑定后重跑同一 `version`，已采用的测量复用 |
-| `PRODUCTION_PUBLICATION_APPROVAL_UNCONFIRMED` | Helm 已升级，管理员 25 分钟内没有准备，存量 Agent 仍在原镜像；管理员按原 ID 准备后按上节续做 |
+| `PRODUCTION_PUBLICATION_AUTHORITY_UNAVAILABLE` | Helm 未写入：没有与本次目录一致、未过期的常设发布身份，或该 ID 已撤销；按上文供给或续期后重跑同一 `version`，已采用的测量复用 |
+| `PRODUCTION_PUBLICATION_PREPARE_UNCONFIRMED` | Helm 已升级，5 分钟内没有确认准备，存量 Agent 仍在原镜像；查明 API 状态后重跑同一 `version`，执行器按原 ID 继续准备与激活 |
 | `DEPLOY_PUBLICATION_IDS_INVALID` | 部署仓库 values 中的发布设置不可读，或无法从发布回执的版本选择发布 ID；核对 `values-prod.yaml` 与 `values-generic-chart-prod.yaml`，或改用正式 tag |
-| 激活时 `PRODUCTION_PUBLICATION_CHANNEL_UNAVAILABLE` | API 拒绝激活：批准人不再是 active 系统管理员或失去运维资格、授权过期，或绑定在准备后改变；核对后续做，绑定已改变时同一版本不能换 ID，须发布新 tag |
+| 激活时 `PRODUCTION_PUBLICATION_CHANNEL_UNAVAILABLE` | API 拒绝激活：授权过期、ID 已撤销，或绑定在准备后改变；核对后按上节续做，绑定已改变时同一版本不能换 ID，须发布新 tag |
 
 ## 历史撤销回执 bundle
 

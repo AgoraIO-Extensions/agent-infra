@@ -520,8 +520,9 @@ Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 
   Secret 和发布 CA ConfigMap。两项引用来自受保护、已采用的生产配置，授权 Secret 保持 Helm 外部管理。
   job 仅在调用进程内存中读取原材料并签名，按发布 CA 验证服务证书及主机名。签名材料不得写入磁盘、
   环境变量、命令参数、日志或回执。专用 ServiceAccount 仍不得创建 `pods/exec`。两阶段均通过 TLS 查询
-  同一已批准发布记录的状态与准备情况。Apply 经原部署审批且回读已部署 revision 的目录绑定后才能请求激活。
-  API 继续核对管理员批准、发布绑定、有效期和撤销状态。Worker 经原路径报告就绪并续做。
+  同一发布记录的状态与准备情况。Apply 经原部署审批且回读已部署 revision 的目录绑定后才能请求准备与激活
+  （[§10.3.3](#1033-标准模板自动发布)）。API 继续核对发布绑定、有效期和撤销状态，管理员准备的记录另核对批准人。
+  Worker 经原路径报告就绪并续做。
   连接或校验失败时发布操作失败。激活结果未知时按原 publication ID 查证。
   首次采用使用同版本配置发布安装专用端口。升级前，仅当已部署 Helm revision 的配置与 manifest 均未声明专用端口，
   且仍使用第一期 OIDC 身份时，才沿原 `exec` 路径核对既有记录。部署后从新 revision 核对专用端口，
@@ -541,8 +542,8 @@ Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 
   专用身份只走受限操作，未采用该能力、认证失败或实装证据不符时停止。数据库单项不可读沿原审批规则。
   首次采用该能力沿原发布流程，确认具名 revision 支持该能力后再切专用身份。
 - **部署后发布续做**。已有 `deploy` 支持按原正式运行 ID 和 attempt 恢复已应用 Helm、
-  已通过 smoke、在模板发布阶段失败的运行。[§10.3.3](#1033-标准模板自动发布) 中 Helm 升级后没有等到管理员准备的运行
-  也属此类：管理员按原 ID 准备后再续做。Plan 从 GitHub 回读同 attempt 成功准入的
+  已通过 smoke、在模板发布阶段失败的运行。[§10.3.3](#1033-标准模板自动发布) 中已准备、激活未完成的运行也属此类。
+  Plan 从 GitHub 回读同 attempt 成功准入的
   Candidate、Plan、Apply 和原审批结果，核对制品完整性及原执行身份。原制品未保存逐模板计划时，
   用同一规划器、原部署入口和两份相邻 Helm revision 的实装值与渲染策略重建。原历史、制品、
   基线、验证与容量归档、当前 revision 或实装资源有偏差时，须在首次激活前拒绝。
@@ -810,26 +811,31 @@ OCI 同步、ECI 拉取与启动、真实网络结果及 A/B 恢复与 TLS/API �
 
 #### 10.3.3 标准模板自动发布
 
-改变标准模板镜像的 `deploy` 在同一次运行内完成发布绑定核对、管理员准备与激活，不另设准备或前进运行。理由见
+改变标准模板镜像的 `deploy` 在同一次运行内由执行器完成发布的准备与激活，不需要人工批准、Web 管理员入口或逐 ID 追加的发布绑定，
+也不另设准备或前进运行。生产 `deploy` 本身即授权该版本官方模板的自动发布：受保护 `main` 派单、已评审的版本与部署仓库输入、
+「审批模式」的 `production-approval`、唯一生产写入队列与受保护执行器身份。理由见
 [ADR-0072](../adr/0072-deploy-completes-one-template-publication-per-run.md)，发布执行规则见
 [工程 Spec §10.4.2](SPEC-agent-infra-M1-engineering-architecture.md#1042-标准模板自动发布)。
 
 - **发布 ID**：`diff` 与 `deploy` 为部署仓库 `automaticTemplatePublication.publicationIds` 列出的模板选择 ID。镜像 digest 相对已部署
-  revision 有变化的模板取 `<版本>-<模板>`，版本中的 `.` 换成 `-`，例如 `v0-1-26-codex`；没有变化的沿用已部署 revision 的 ID。
-  部署仓库配置了 `publicationAdminIngress` 且有模板变化时，管理员入口换成这些新 ID。部署仓库未启用自动发布、设置了
-  `bootstrapPrepareIds` 或 `successorOf`、首次安装或已部署 revision 不带 `deploymentRelease` 时不选择，沿用部署仓库的值。同一版本重跑得到
-  同一 ID 并沿用已有记录，不产生第二个发布；不同版本得到不同 ID。
-- **发布绑定**：外管发布授权维护方为每个新 ID 追加绑定，`validationRef` 取本运行采用的测量（[工程 Spec 测量提交与恢复](SPEC-agent-infra-M1-engineering-architecture.md#受保护生产预检的测量提交与恢复)
-  第 4 条），前一发布 ID 取已部署 revision 的 ID。Apply 写入 Helm 前的完整复检最多等待 25 分钟，直到每个新 ID 的已挂载绑定与本次目录的
-  模板、目标 digest、目录修订、安装身份和前一发布 ID 一致且授权未过期；超时以 `PRODUCTION_PUBLICATION_BINDING_UNCONFIRMED` 停止，不写 Helm。
-  同 ID 已有可读记录时须为 prepared。Plan 不等待，缺少绑定不使 Plan 失败。
-- **管理员准备**：Helm 升级在新 revision 中安装新 ID 的 Exact 管理员入口。Apply 随后最多等待 25 分钟，由绑定中具名、当前 active 的系统管理员
-  以正式 OIDC 会话经该入口准备同一 ID；超时以 `PRODUCTION_PUBLICATION_APPROVAL_UNCONFIRMED` 停止，不激活。此时新版本已部署，存量 Agent
-  仍在原镜像，管理员准备后按「部署后发布续做」接续。
-- **激活**：执行器以部署绑定的专用服务身份经既有 TLS 签名通道，按工程 Spec §10.4.2 以 CAS 激活。批准人不再是 active 系统管理员或失去运维资格、
-  授权超期，或已挂载绑定与准备时不同，API 拒绝，执行器不换 key 重试。签名材料只在执行器与 API 进程内存中使用，不写入磁盘、日志、回执或 Artifact。
-- **通知与回执**：Apply 写入前在公开日志列出本次发布的 ID 与两段等待。公开回执记录各模板的发布 ID 与有变化的模板；绑定内容、批准材料与原始渲染
-  只经受保护渠道。
+  revision 有变化的模板取 `<版本>-<模板>`，版本中的 `.` 换成 `-`，例如 `v0-1-26-codex`；没有变化的沿用已部署 revision 的 ID。部署仓库
+  未启用自动发布、设置了 `bootstrapPrepareIds` 或 `successorOf`、首次安装或已部署 revision 不带 `deploymentRelease` 时不选择，沿用部署仓库
+  的值；所选 App 源提交的发布模块早于本规则、不能按常设发布身份推导绑定时，同样不选择，也不按本节授权。同一版本重跑得到同一 ID
+  并沿用已有记录，不产生第二个发布；不同版本得到不同 ID。
+- **常设发布身份**：集群安装方在现有发布授权 Secret 中一次性供给部署级常设发布身份，包括服务主体、签名密钥、授权修订、有效期、安装身份与
+  完成状态读取者，之后不再为新 ID 追加绑定。API、Worker 与执行器按已部署 Helm revision 的模板目录推导每个发布 ID 的绑定；Secret 中已有的
+  逐 ID 绑定照常优先使用。执行器对该 Secret 仍只有具名 `get`。Plan 的门禁与 Apply 写入 Helm 前的完整复检核对每个新 ID 都能推导出与本次
+  目录一致、未过期的绑定，否则以 `PRODUCTION_PUBLICATION_AUTHORITY_UNAVAILABLE` 停止；同 ID 已有可读记录时须为 prepared。
+- **准备与激活**：Helm 升级与 smoke 通过后，执行器以常设身份经既有 TLS 签名通道请求准备每个新 ID。API 只接受其已部署目录中的 ID 与目标，
+  按模板当前就绪状态计算验证引用，以当前目录中该模板的发布为前一发布 ID；准备记录与审计事件记录派单运行与 attempt、审批结果和版本。
+  随后执行器按工程 Spec §10.4.2 以 CAS 激活，激活被拒绝时不换 key 重试。准备 5 分钟内未确认时以
+  `PRODUCTION_PUBLICATION_PREPARE_UNCONFIRMED` 停止，不激活。重跑同一版本时，已部署的同一 ID 若尚无记录或仍为 prepared，`deploy` 按原 ID
+  继续准备与激活；已准备、激活未完成的运行也可按「部署后发布续做」接续。执行器只在进程内存中使用签名材料，不写入磁盘、日志、回执或 Artifact。
+- **停止发布**：生产不提供按 ID 的撤销。需要停止某个发布时，集群安装方把该 ID 列入常设身份的 `revokedPublicationIds`，或移除常设身份，
+  API 随即拒绝相应发布的请求。跨模板镜像的 `rollback` 仍按既有规则拒绝，修复以新版本前进发布。
+- **管理员入口**：管理员 prepare 与 revoke 路由只供 [§10.3.1](#1031-原-sig-core-隔离安装维护) 的隔离安装，生产不再渲染
+  `publicationAdminIngress`。常设身份推导的发布不列操作人，管理员会话不能准备、撤销或读取它。
+- **通知与回执**：Apply 写入前在公开日志列出本次发布的 ID。公开回执记录各模板的发布 ID 与有变化的模板；授权材料与原始渲染只经受保护渠道。
 
 #### 10.3.4 Plan 与 Apply 的分工
 
@@ -873,10 +879,10 @@ Apply 不重做执行器在 Plan 完成的第 3、5–7 项，按顺序执行：
    `PREFLIGHT_PROTECTED_APP_DRIFT` 停止，不为该项登记尝试、不提交模型请求。比对逐项进行，同次 Apply 中先完成的
    其他测量的尝试留在账本，未采用的结果在重跑时重测。本步尚不把结果采用到预检结果库 `production-preflight-results`；
 5. 用同一输入和测量结果生成正式发布清单，执行正式完整 diff，再重做第 2 步的写前复检并确认密钥基准。有补测时这次
-   复检不含 [§10.3.3](#1033-标准模板自动发布) 的发布绑定，外管发布授权维护方才能用本运行的测量追加绑定；没有补测时为完整复检。通过后才把
+   复检使用关闭模板发布的预检渲染，不含 [§10.3.3](#1033-标准模板自动发布) 的发布核对；没有补测时为完整复检。通过后才把
    第 4 步的已有结果与本运行的补测结果持久采用到预检结果库；此前任一检查失败时停止，预检结果库保持原状。采用不表示
-   发布已可激活：写入 Helm 前仍须通过完整复检（含发布绑定，Apply 按 §10.3.3 在此等待）与上段针对正式清单的门禁和依赖
-   检查，再写入 Helm，按 §10.3.3 等待管理员准备并激活，执行 `verify` 并回读已部署的 Helm revision。写入 Helm 前失败时，
+   发布已可激活：写入 Helm 前仍须通过完整复检（含 §10.3.3 的发布核对）与上段针对正式清单的门禁和依赖
+   检查，再写入 Helm，按 §10.3.3 准备并激活，执行 `verify` 并回读已部署的 Helm revision。写入 Helm 前失败时，
    正式写入不开始，已采用的结果保留，之后的运行按测量合同复用。
 
 部署仓库提供的私有入口迁入本仓库之前，Apply 调用的 `preflight-manifest`、`gate`、`preflight` 与 `deploy` 仍在内部

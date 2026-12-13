@@ -1210,7 +1210,7 @@ if [[ "$2" == gate || "$2" == rollback || "$2" == deploy ]]; then
     const receipt=p=>p && {bytes:fs.readFileSync(p,"utf8"),mode:fs.statSync(p).mode & 0o777,path:p};
     fs.appendFileSync(process.argv[1], JSON.stringify({command:process.argv[2],tree:e.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE,
       chartDir:e.AGENT_INFRA_CHART_DIR,releaseFile:e.AGENT_INFRA_RELEASE_FILE,
-      publicationWorkerValues:receipt(e.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE),
+      publicationWorkerValues:receipt(e.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE),publicationDeployment:e.AGENT_INFRA_PUBLICATION_DEPLOYMENT,
       workspace:e.GITHUB_WORKSPACE,revisions:receipt(e.AGENT_INFRA_NETWORKPOLICY_RELEASE_REVISIONS),evidence:receipt(e.AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE),
       rollbackEvidence:receipt(e.AGENT_INFRA_NETWORKPOLICY_ROLLBACK_EVIDENCE_FILE),enforcerConfig:receipt(e.AGENT_INFRA_NETWORKPOLICY_ENFORCER_CONFIG_FILE)})+"\\n");' ${JSON.stringify(join(root, "network-inputs"))} "$2"
 fi
@@ -1228,7 +1228,7 @@ fi
 if [[ "$2" == gate ]]; then
   if [[ -n "\${GATE_FAILURE_OUTPUT:-}" ]]; then printf '%s\n' "$GATE_FAILURE_OUTPUT" >&2; exit 1; fi
   if [[ "$3" != --preflight-pending && "\${FULL_GATE_FAILURE:-}" == 1 ]]; then
-    echo 'PRODUCTION_PUBLICATION_BINDING_UNCONFIRMED' >&2; exit 1
+    echo 'PRODUCTION_PUBLICATION_AUTHORITY_UNAVAILABLE' >&2; exit 1
   fi
   printf '%s' '${JSON.stringify({ kind: "agent-infra-deploy-gate", currentRevision: installed ? 112 : null, approvalReasons: gateReasons, rolls: ["api"], activeExecutions: 0, migrations: { platform: { pending: 0, databaseAhead: false }, directory: { pending: 0, databaseAhead: false } } })}' > "\${@: -1}"
   if [[ "\${MOVE_AFTER_GATE_HISTORY:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "revision-moved"))}; fi
@@ -1837,7 +1837,7 @@ case "$1" in
         ls-tree) if [[ "\${TEST_APP_COMPANION_MISSING:-}" != 1 ]]; then echo tracked; fi ;;
         show) [[ "$5" == "${sourceSha}:deploy/ack/chart/files/template-publication.mjs" ]] || exit 5
               if [[ "\${TEST_APP_COMPANION_EMPTY:-}" == 1 ]]; then exit 0; fi
-              printf 'export const appPublication = true;\\n' ;;
+              printf '${templatePublication === true ? "export const appPublication = true;\\nexport const deploymentDerivedBindings = true;\\n" : "export const appPublication = true;\\n"}' ;;
         *) exit 5 ;;
       esac ;;
   -C) if [[ "$2" == *"/helm-history-"* ]]; then
@@ -3590,11 +3590,11 @@ test("#5509 a full gate failure after adoption keeps the adopted measurements an
 		.receipt()
 		.steps.find((step) => step.name === "gate" && step.exitCode !== 0);
 	assert.deepEqual(failedGate.errorCodes, [
-		"PRODUCTION_PUBLICATION_BINDING_UNCONFIRMED",
+		"PRODUCTION_PUBLICATION_AUTHORITY_UNAVAILABLE",
 	]);
 	assert.match(
 		h.summary(),
-		/\| Step gate \| exit 1, \d+s; error codes: PRODUCTION_PUBLICATION_BINDING_UNCONFIRMED \|/u,
+		/\| Step gate \| exit 1, \d+s; error codes: PRODUCTION_PUBLICATION_AUTHORITY_UNAVAILABLE \|/u,
 	);
 	assert.ok(h.calls().includes("deploy.sh prod preflight"));
 	assert.ok(h.calls().includes("deploy.sh prod preflight-retained"));
@@ -6330,13 +6330,14 @@ test("the production deploy and rollback use the protected executor tree and pri
 	}
 });
 
-// #5509: the tag changes only the Codex image against the deployed revision.
+// #5509: the tag changes only the Codex image against the deployed revision, and
+// the selected App's publication module derives bindings from the standing identity.
 const liveCodexImage = `sha256:${"c".repeat(64)}`;
 const companionValues = {
 	configuration: {
 		worker: {
 			"template-publication.mjs": Buffer.from(
-				"export const appPublication = true;\n",
+				"export const appPublication = true;\nexport const deploymentDerivedBindings = true;\n",
 			).toString("base64"),
 		},
 	},
@@ -6368,10 +6369,16 @@ test("#5509 AC-2 Plan selects version-derived IDs and the same tag yields the sa
 		{
 			...companionValues,
 			automaticTemplatePublication: { publicationIds: derivedPublicationIds },
-			publicationAdminIngress: { publicationIds: ["v1-2-3-codex"] },
 		},
 		{ publicationIds: derivedPublicationIds, changed: ["codex"] },
 	]);
+	// The Plan gate checks the standing identity in deploy mode; it never prepares.
+	assert.deepEqual(JSON.parse(h.networkInputs().at(-1).publicationDeployment), {
+		run: "42",
+		attempt: "1",
+		approval: "plan",
+		version: "v1.2.3",
+	});
 	assert.match(
 		h.summary(),
 		/\| Template publication \| claude v1-2-2-claude, codex v1-2-3-codex \(new\), opencode v1-2-2-opencode, pi v1-2-2-pi \|/u,
@@ -6428,11 +6435,17 @@ test("#5509 AC-1 a deploy that publishes a changed template completes in one App
 	assert.deepEqual(JSON.parse(deployed[0].publicationWorkerValues.bytes), {
 		...companionValues,
 		automaticTemplatePublication: { publicationIds: derivedPublicationIds },
-		publicationAdminIngress: { publicationIds: ["v1-2-3-codex"] },
+	});
+	// deploy.sh prepares and activates after the Helm upgrade with these public run facts.
+	assert.deepEqual(JSON.parse(deployed[0].publicationDeployment), {
+		run: "42",
+		attempt: "1",
+		approval: "skipped",
+		version: "v1.2.3",
 	});
 	assert.match(
 		h.stdout(),
-		/Standard template publication v1-2-3-codex: after measurement adoption Apply waits up to 25 minutes for the publication authority to bind each ID; after the Helm upgrade it waits up to 25 minutes for an active system administrator to prepare each ID at \/internal\/ops\/standard-template-releases\/v1-2-3-codex\/prepare-automatic\./u,
+		/Standard template publication v1-2-3-codex: after the Helm upgrade and smoke this Apply prepares each ID with the deployment publication identity and activates it; no administrator step is needed\./u,
 	);
 	for (const output of [
 		h.stdout(),
@@ -6474,6 +6487,33 @@ test("#5509 Apply refuses publication IDs that differ from its Plan", (t) => {
 		/^DEPLOY_RELEASE_MOVED: the standard template publication IDs differ from the Plan/u,
 	);
 	assert.ok(!h.calls().slice(before).includes("deploy.sh prod deploy"));
+});
+
+test("#5509 an App whose module cannot derive bindings keeps the deployment repository's publication IDs", (t) => {
+	// Publication is enabled with hand-written IDs, but the App predates derived bindings.
+	const h = harness({
+		acceptance: true,
+		templatePublication: "app-without-derived-bindings",
+		liveCodexDigest: liveCodexImage,
+	});
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "deploy", DEPLOY_VERSION: "v1.2.3" }),
+		0,
+		h.receipt().error,
+	);
+	assert.equal(h.receipt().templatePublication, undefined);
+	const input = h.networkInputs().at(-1);
+	assert.equal(input.publicationDeployment, undefined);
+	assert.deepEqual(JSON.parse(input.publicationWorkerValues.bytes), {
+		configuration: {
+			worker: {
+				"template-publication.mjs": Buffer.from(
+					"export const appPublication = true;\n",
+				).toString("base64"),
+			},
+		},
+	});
 });
 
 test("a selected App that predates the publication companion keeps the no-overlay path", (t) => {

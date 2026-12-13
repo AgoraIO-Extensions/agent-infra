@@ -529,6 +529,8 @@ type Context = {
 	deploymentHistory?: ReturnType<typeof deploymentRepositoryHistory>;
 	verifiedHelmMain?: string;
 	evaluationInput?: ReturnType<typeof readProductionEvaluationInput>;
+	// The selected App's publication module derives bindings from the deployment's standing identity (workflow Spec §10.3.3).
+	appDerivesPublication?: boolean;
 };
 
 /** Runs a command with its stderr in the private log; stdout is returned, never printed. */
@@ -1486,6 +1488,7 @@ async function connect(context: Context): Promise<void> {
 		const git = (args: string[]) => capture(context, "git", ["--no-replace-objects", "-C", context.source, ...args]);
 		if (git(["ls-tree", checkoutSha, "--", path])) {
 			const publication = git(["show", checkoutSha + ":" + path]);
+			context.appDerivesPublication = /^export const deploymentDerivedBindings = true;$/mu.test(publication);
 			if (publication) {
 				const values = join(context.work, "publication-worker-values.json");
 				writeFileSync(values, JSON.stringify(productionPublicationWorkerValues(publication)), { mode: 0o600 });
@@ -1699,22 +1702,33 @@ function prepareEvaluationInput(context: Context, verifiedPlan?: Receipt) {
 	}
 }
 
-/** Selects the version-derived publication IDs into the executor's render overlay (workflow Spec §10.3.3). */
+/**
+ * Selects the version-derived publication IDs into the executor's render overlay, and lets the deploy authorize its
+ * catalog's publications, when the selected App derives their bindings (workflow Spec §10.3.3).
+ */
 function prepareTemplatePublicationIds(context: Context, verifiedPlan?: Receipt): void {
+	delete context.env.AGENT_INFRA_PUBLICATION_DEPLOYMENT;
 	let selection: ReturnType<typeof selectPublicationIds>;
-	try {
-		selection = selectPublicationIds({
-			version: context.receipt.version,
-			environment: readProductionPublicationSettings(join(context.helm, "agent-infra")),
-			deployed: context.liveValues,
-			release: JSON.parse(readFileSync(context.env.AGENT_INFRA_RELEASE_FILE!, "utf8")),
-		});
-	} catch {
-		throw new DeployError("DEPLOY_PUBLICATION_IDS_INVALID", "cannot select the standard template publication IDs from the release version");
+	if (context.appDerivesPublication) {
+		try {
+			selection = selectPublicationIds({
+				version: context.receipt.version,
+				environment: readProductionPublicationSettings(join(context.helm, "agent-infra")),
+				deployed: context.liveValues,
+				release: JSON.parse(readFileSync(context.env.AGENT_INFRA_RELEASE_FILE!, "utf8")),
+			});
+		} catch {
+			throw new DeployError("DEPLOY_PUBLICATION_IDS_INVALID", "cannot select the standard template publication IDs from the release version");
+		}
 	}
 	const selected = selection && { publicationIds: selection.publicationIds, changed: selection.changed };
 	if (verifiedPlan && !isDeepStrictEqual(verifiedPlan.templatePublication, selected))
 		throw new DeployError("DEPLOY_RELEASE_MOVED", "the standard template publication IDs differ from the Plan; start a new run");
+	if (context.appDerivesPublication && context.inputs.command === "deploy")
+		context.env.AGENT_INFRA_PUBLICATION_DEPLOYMENT = JSON.stringify({
+			run: context.receipt.run?.id ?? "", attempt: context.receipt.run?.attempt ?? "",
+			approval: context.phase === "apply" ? context.env.APPROVAL_RESULT ?? "" : "plan", version: context.receipt.version ?? "",
+		});
 	if (!selection || !selected) return;
 	const current = context.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE;
 	const file = current ?? join(context.work, "publication-worker-values.json");
@@ -2418,8 +2432,8 @@ async function apply(context: Context): Promise<void> {
 			const announced = context.receipt.templatePublication;
 			if (announced?.changed.length) {
 				const ids = announced.changed.map(template => announced.publicationIds[template]!);
-				const notice = `Standard template publication ${ids.join(", ")}: after measurement adoption Apply waits up to 25 minutes for the publication authority to bind each ID; ` +
-					`after the Helm upgrade it waits up to 25 minutes for an active system administrator to prepare each ID at ${ids.map(id => `/internal/ops/standard-template-releases/${id}/prepare-automatic`).join(", ")}.`;
+				const notice = `Standard template publication ${ids.join(", ")}: after the Helm upgrade and smoke this Apply prepares ` +
+					"each ID with the deployment publication identity and activates it; no administrator step is needed.";
 				console.log(notice);
 				appendFileSync(context.log, `\n${notice}\n`);
 			}
@@ -2608,6 +2622,7 @@ export async function main(phase: string, env: NodeJS.ProcessEnv = process.env, 
 	delete context.env.KUBECONFIG;
 	delete context.env.AGENT_INFRA_KUBECONFIG;
 	delete context.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE;
+	delete context.env.AGENT_INFRA_PUBLICATION_DEPLOYMENT;
 	delete context.env.AGENT_INFRA_EVALUATION_RENDERER_MODULE;
 	delete context.env.AGENT_INFRA_ORDINARY_READBACK_ENTRY;
 	delete context.env.AGENT_INFRA_ORDINARY_READBACK_VERIFY_ENTRY;

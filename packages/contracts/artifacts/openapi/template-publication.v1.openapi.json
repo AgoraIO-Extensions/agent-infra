@@ -264,17 +264,66 @@
           "content": {
             "application/json": {
               "schema": {
-                "additionalProperties": false,
-                "properties": {
-                  "schemaVersion": {
-                    "const": 1,
-                    "type": "number"
+                "anyOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "schemaVersion": {
+                        "const": 1,
+                        "type": "number"
+                      }
+                    },
+                    "required": [
+                      "schemaVersion"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "deployment": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "approval": {
+                            "enum": [
+                              "success",
+                              "skipped"
+                            ],
+                            "type": "string"
+                          },
+                          "attempt": {
+                            "pattern": "^[1-9][0-9]{0,5}$",
+                            "type": "string"
+                          },
+                          "run": {
+                            "pattern": "^[1-9][0-9]{0,19}$",
+                            "type": "string"
+                          },
+                          "version": {
+                            "pattern": "^v(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "run",
+                          "attempt",
+                          "approval",
+                          "version"
+                        ],
+                        "type": "object"
+                      },
+                      "schemaVersion": {
+                        "const": 1,
+                        "type": "number"
+                      }
+                    },
+                    "required": [
+                      "schemaVersion",
+                      "deployment"
+                    ],
+                    "type": "object"
                   }
-                },
-                "required": [
-                  "schemaVersion"
-                ],
-                "type": "object"
+                ]
               }
             }
           },

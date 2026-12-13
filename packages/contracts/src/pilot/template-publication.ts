@@ -34,9 +34,38 @@ export type TemplatePublicationBindingV1 = z.infer<
 	typeof TemplatePublicationBindingV1Schema
 >;
 
+/**
+ * A binding the deployment derives from its deployed catalog and standing publication identity
+ * (workflow Spec §10.3.3). The API completes the validation reference and predecessor when it prepares.
+ */
+export const TemplatePublicationDeploymentBindingV1Schema =
+	TemplatePublicationBindingV1Schema.omit({
+		validationRef: true,
+		expectedPreviousPublicationId: true,
+		operatorIds: true,
+	}).extend({ authority: z.literal("deployment") });
+export type TemplatePublicationDeploymentBindingV1 = z.infer<
+	typeof TemplatePublicationDeploymentBindingV1Schema
+>;
+
 export const TemplatePublicationCommandV1Schema = z.strictObject({
 	schemaVersion: z.literal(1),
 });
+/** Audit facts of the protected production deploy that prepares a deployment-derived publication. */
+export const TemplatePublicationDeploymentPrepareV1Schema = z.strictObject({
+	schemaVersion: z.literal(1),
+	deployment: z.strictObject({
+		run: z.string().regex(/^[1-9][0-9]{0,19}$/),
+		attempt: z.string().regex(/^[1-9][0-9]{0,5}$/),
+		approval: z.enum(["success", "skipped"]),
+		version: z
+			.string()
+			.regex(/^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/),
+	}),
+});
+export type TemplatePublicationDeploymentPrepareV1 = z.infer<
+	typeof TemplatePublicationDeploymentPrepareV1Schema
+>;
 export const TemplatePublicationReadyV1Schema = z.strictObject({
 	schemaVersion: z.literal(1),
 	catalogRevision: ref,
@@ -76,7 +105,14 @@ export const TemplatePublicationServiceIdentityV1Schema = z.strictObject({
 	issuer: ref,
 	keyVersion: ref,
 	audience: z.literal("platform.template-publication.v1"),
-	purpose: z.enum(["ready", "activate", "run", "read", "agent_ready"]),
+	purpose: z.enum([
+		"ready",
+		"activate",
+		"run",
+		"read",
+		"agent_ready",
+		"prepare",
+	]),
 	requestRef: ref,
 	issuedAt: instant,
 	expiresAt: instant,
@@ -150,7 +186,12 @@ export const templatePublicationOpenApiPathsV1 = {
 										? TemplatePublicationReadyV1Schema
 										: command === "run-automatic"
 											? TemplatePublicationLeaseV1Schema
-											: TemplatePublicationCommandV1Schema,
+											: command === "prepare-automatic"
+												? z.union([
+														TemplatePublicationCommandV1Schema,
+														TemplatePublicationDeploymentPrepareV1Schema,
+													])
+												: TemplatePublicationCommandV1Schema,
 							},
 						},
 					},

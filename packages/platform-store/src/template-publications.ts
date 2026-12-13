@@ -197,9 +197,17 @@ export class PostgresTemplatePublicationsV1 {
 		return rows.length === 1;
 	}
 
+	/**
+	 * Prepares a record once. A deployment-derived publication is prepared by the deploy executor's service
+	 * identity (workflow Spec §10.3.3): its request nonce is consumed with the record, and the audit keeps the run facts.
+	 */
 	async prepare(
 		bindingInput: TemplatePublicationBindingV1,
 		approvedBy: string,
+		service?: {
+			readonly identity: TemplatePublicationServiceIdentityV1;
+			readonly deployment: Readonly<Record<string, string>>;
+		},
 	) {
 		const binding = TemplatePublicationBindingV1Schema.parse(bindingInput);
 		const requestDigest = createHash("sha256")
@@ -212,15 +220,29 @@ export class PostgresTemplatePublicationsV1 {
 			if (existing) {
 				if (existing.request_digest !== requestDigest)
 					throw new TemplatePublicationStoreError("conflict");
-				return;
+			} else {
+				await sql`insert into platform.template_publications(id,template_id,binding,request_digest,approved_by)
+					values(${binding.publicationId},${binding.templateId},${sql.json(binding)},${requestDigest},${approvedBy})`;
+				await sql`insert into platform.audit_events(id,trace_id,actor_type,actor_id,action,target_type,target_id,outcome,details)
+					values(${randomUUID()},${binding.publicationId},${service ? "service" : "user"},${approvedBy},'standard_template.publication.prepared',
+					'template_publication',${binding.publicationId},'succeeded',${sql.json({ authorizationRevision: binding.authorizationRevision, templateId: binding.templateId, targetImageDigest: binding.targetImageDigest, ...(service && { deployment: service.deployment }) })})`;
 			}
-			await sql`insert into platform.template_publications(id,template_id,binding,request_digest,approved_by)
-				values(${binding.publicationId},${binding.templateId},${sql.json(binding)},${requestDigest},${approvedBy})`;
-			await sql`insert into platform.audit_events(id,trace_id,actor_type,actor_id,action,target_type,target_id,outcome,details)
-				values(${randomUUID()},${binding.publicationId},'user',${approvedBy},'standard_template.publication.prepared',
-				'template_publication',${binding.publicationId},'succeeded',${sql.json({ authorizationRevision: binding.authorizationRevision, templateId: binding.templateId, targetImageDigest: binding.targetImageDigest })})`;
+			if (service) {
+				const nonce =
+					await sql`insert into platform.template_publication_nonces(id,publication_id,expires_at)
+					values(${service.identity.requestRef},${binding.publicationId},${service.identity.expiresAt}) on conflict do nothing returning id`;
+				if (nonce.length !== 1)
+					throw new TemplatePublicationStoreError("not_authorized");
+			}
 		});
 		return this.read(binding.publicationId);
+	}
+
+	/** The template's current catalog publication, which a new deployment-derived publication supersedes. */
+	async catalogPublication(templateId: string): Promise<string | null> {
+		const [row] = await this
+			.sql`select publication_id from platform.template_publication_catalog where template_id=${templateId}`;
+		return row ? String(row.publication_id) : null;
 	}
 
 	async binding(publicationId: string) {

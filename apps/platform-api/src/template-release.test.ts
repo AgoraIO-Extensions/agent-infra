@@ -2534,6 +2534,230 @@ describe("production single-Agent template release over real HTTP and PostgreSQL
 			await app.close();
 		}
 	});
+	// #5509 workflow Spec §10.3.3: the protected production deploy authorizes its deployed catalog.
+	function deploymentPublication() {
+		const facts = {
+			schemaVersion: 1 as const,
+			publicationId: automaticPublicationId,
+			deploymentRef: "deployment-test",
+			catalogRevision: "catalog-2",
+			templateId: target.templateId,
+			targetImageDigest: target.targetImageDigest,
+			servicePrincipalRef: "deployment-publisher",
+			authorizationRevision: "deployment-1",
+			expiresAt: automaticExpiresAt,
+			authority: "deployment" as const,
+		};
+		let mounted: unknown = facts;
+		const material = {
+			publicationId: automaticPublicationId,
+			deploymentRef: "deployment-test",
+			principalRef: "deployment-publisher",
+			issuer: "deployment",
+			keyVersion: "standing-1",
+			key: randomBytes(32),
+		};
+		const app = createProductionSingleAgentTemplateReleaseAppV1({
+			...input,
+			templates: input.templates.map(
+				() => automaticTemplate as NonNullable<typeof automaticTemplate>,
+			),
+			automaticPublication: {
+				loadBinding: async () => {
+					if (mounted === undefined)
+						throw new Error("TEMPLATE_PUBLICATION_CONFIGURATION_INVALID");
+					return mounted;
+				},
+				resolveAdministrator: automaticInput().resolveAdministrator,
+				serviceAuthentication: { currentKey: async () => material },
+			} as unknown as AutomaticTemplatePublicationInputV1,
+		});
+		const signed: Request[] = [];
+		const send = (operation: string, body?: unknown, key = material) =>
+			createTemplatePublicationServiceTransportV1({
+				currentKey: async () => key,
+				fetch: async (request) => {
+					signed.push((request as Request).clone());
+					return app.app.fetch(request as Request);
+				},
+			}).request(
+				new Request(
+					`https://publication.test/internal/ops/standard-template-releases/${automaticPublicationId}/${operation}`,
+					operation === "status-automatic"
+						? {}
+						: {
+								method: "POST",
+								headers: { "content-type": "application/json" },
+								body: JSON.stringify(body),
+							},
+				),
+			);
+		return {
+			app,
+			send,
+			signed,
+			material,
+			mount: (change: Record<string, unknown> | undefined) => {
+				mounted = change === undefined ? undefined : { ...facts, ...change };
+			},
+			mountRaw: (binding: unknown) => {
+				mounted = binding;
+			},
+		};
+	}
+	const deploymentRun = {
+		schemaVersion: 1,
+		deployment: {
+			run: "47900000001",
+			attempt: "1",
+			approval: "skipped",
+			version: "v0.1.26",
+		},
+	};
+	const ready = {
+		schemaVersion: 1,
+		catalogRevision: "catalog-2",
+		templateId: target.templateId,
+		targetImageDigest: target.targetImageDigest,
+	};
+	it("#5509 AC-1 the deploy executor prepares and activates its catalog's publication without an administrator", async () => {
+		automaticApprover = null;
+		const { app, send } = deploymentPublication();
+		try {
+			const prepared = await send("prepare-automatic", deploymentRun);
+			expect(prepared.status).toBe(202);
+			expect(await prepared.json()).toMatchObject({
+				publicationId: automaticPublicationId,
+				status: "prepared",
+			});
+			const [record] = await db.unsafe(
+				"select binding,approved_by from platform.template_publications where id=$1",
+				[automaticPublicationId],
+			);
+			expect(record?.approved_by).toBe("deployment-publisher");
+			expect(record?.binding).toEqual({
+				schemaVersion: 1,
+				publicationId: automaticPublicationId,
+				deploymentRef: "deployment-test",
+				catalogRevision: "catalog-2",
+				templateId: target.templateId,
+				targetImageDigest: target.targetImageDigest,
+				validationRef: automaticValidationRef,
+				servicePrincipalRef: "deployment-publisher",
+				authorizationRevision: "deployment-1",
+				expiresAt: automaticExpiresAt,
+				expectedPreviousPublicationId: null,
+				operatorIds: [],
+			});
+			expect(
+				await db.unsafe(
+					"select actor_type,actor_id,details from platform.audit_events where action='standard_template.publication.prepared'",
+				),
+			).toEqual([
+				{
+					actor_type: "service",
+					actor_id: "deployment-publisher",
+					details: {
+						authorizationRevision: "deployment-1",
+						templateId: target.templateId,
+						targetImageDigest: target.targetImageDigest,
+						deployment: deploymentRun.deployment,
+					},
+				},
+			]);
+			// A lost response is confirmed under the same ID by a fresh request.
+			expect((await send("prepare-automatic", deploymentRun)).status).toBe(202);
+			expect((await send("worker-ready", ready)).status).toBe(202);
+			const activated = await send("activate-automatic", {
+				schemaVersion: 1,
+			});
+			expect(activated.status).toBe(202);
+			expect(await activated.json()).toMatchObject({ status: "active" });
+			expect((await send("status-automatic")).status).toBe(200);
+		} finally {
+			await app.close();
+		}
+	});
+	it("#5509 AC-3 only the deploy executor's identity prepares a target of the deployed catalog", async () => {
+		const { app, send, signed, material, mount, mountRaw } =
+			deploymentPublication();
+		const records = async () =>
+			(await db.unsafe("select id from platform.template_publications")).length;
+		try {
+			// An administrator session cannot prepare it.
+			expect(
+				(await automaticRequest(app, "prepare-automatic")).status,
+			).not.toBe(202);
+			// Another key, missing run facts or a Plan approval are refused.
+			expect(
+				(
+					await send("prepare-automatic", deploymentRun, {
+						...material,
+						key: randomBytes(32),
+					})
+				).status,
+			).toBe(403);
+			expect(
+				(await send("prepare-automatic", { schemaVersion: 1 })).status,
+			).toBe(400);
+			expect(
+				(
+					await send("prepare-automatic", {
+						...deploymentRun,
+						deployment: { ...deploymentRun.deployment, approval: "plan" },
+					})
+				).status,
+			).toBe(400);
+			// A target this API does not serve as ready, or an expired or removed standing identity.
+			mount({ targetImageDigest: digest("other-target") });
+			expect((await send("prepare-automatic", deploymentRun)).status).toBe(409);
+			mount({ expiresAt: new Date(Date.now() - 1_000).toISOString() });
+			expect((await send("prepare-automatic", deploymentRun)).status).toBe(403);
+			mount(undefined);
+			expect((await send("prepare-automatic", deploymentRun)).status).not.toBe(
+				202,
+			);
+			// A row-bound publication stays with its administrator.
+			mountRaw(await automaticInput().loadBinding());
+			expect((await send("prepare-automatic", deploymentRun)).status).toBe(403);
+			expect(await records()).toBe(0);
+			mount({});
+			expect((await send("prepare-automatic", deploymentRun)).status).toBe(202);
+			// A replayed signed request is refused.
+			const replay = signed.at(-1);
+			if (!replay) throw new Error("expected a signed request");
+			expect((await app.app.fetch(replay)).status).toBe(403);
+			// Changed deployed facts after preparation stop the publication.
+			mount({ catalogRevision: "catalog-3" });
+			expect((await send("worker-ready", ready)).status).toBe(403);
+			mount({ servicePrincipalRef: "other-publisher" });
+			expect((await send("status-automatic")).status).toBe(403);
+			mount({});
+			// An administrator session can neither read nor revoke it.
+			expect(
+				(
+					await app.app.request(
+						`/internal/ops/standard-template-releases/${automaticPublicationId}/status-automatic`,
+					)
+				).status,
+			).toBe(403);
+			expect(
+				(
+					await app.app.request(
+						`/internal/ops/standard-template-releases/${automaticPublicationId}/revoke-automatic`,
+						{
+							method: "POST",
+							headers: { "content-type": "application/json" },
+							body: JSON.stringify({ schemaVersion: 1 }),
+						},
+					)
+				).status,
+			).toBe(403);
+			expect((await send("worker-ready", ready)).status).toBe(202);
+		} finally {
+			await app.close();
+		}
+	});
 	it("requires separate current read authority for an expired completed publication", async () => {
 		const original = await automaticInput().loadBinding();
 		const expired = new Date(Date.now() - 60_000).toISOString();

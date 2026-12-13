@@ -3,6 +3,9 @@ import {
 	type TemplatePublicationBindingV1,
 	TemplatePublicationBindingV1Schema,
 	TemplatePublicationCommandV1Schema,
+	type TemplatePublicationDeploymentBindingV1,
+	TemplatePublicationDeploymentBindingV1Schema,
+	TemplatePublicationDeploymentPrepareV1Schema,
 	TemplatePublicationIdV1Schema,
 	TemplatePublicationLeaseV1Schema,
 	TemplatePublicationReadyV1Schema,
@@ -42,7 +45,9 @@ import {
 export type AutomaticTemplatePublicationInputV1 = {
 	readonly loadBinding: (
 		publicationId: string,
-	) => Promise<TemplatePublicationBindingV1>;
+	) => Promise<
+		TemplatePublicationBindingV1 | TemplatePublicationDeploymentBindingV1
+	>;
 	readonly resolveAdministrator: (
 		actorId: string,
 	) => Promise<IdentityContext | null>;
@@ -69,6 +74,9 @@ export type AutomaticTemplatePublicationInputV1 = {
 	  }
 );
 
+// Signed deploy and Worker requests carry this header (platform-core template publication transport).
+const serviceHeader = "x-platform-template-publication";
+
 export function createAutomaticTemplatePublicationAppV1(
 	input: Omit<
 		DeploymentAdmissionInputV1,
@@ -90,19 +98,106 @@ export function createAutomaticTemplatePublicationAppV1(
 			consumeNonce: (identity) => store.consumeNonce(identity),
 		});
 	}
-	async function bindingFor(publicationId: string) {
+	async function loadedBinding(publicationId: string) {
 		if (
 			!TemplatePublicationIdV1Schema.safeParse(publicationId).success ||
 			publicationId === "." ||
 			publicationId === ".."
 		)
 			throw new TemplatePublicationStoreError("not_authorized");
-		const binding = TemplatePublicationBindingV1Schema.parse(
-			await options.loadBinding(publicationId),
-		);
+		const loaded = await options.loadBinding(publicationId);
+		const derived =
+			TemplatePublicationDeploymentBindingV1Schema.safeParse(loaded);
+		if (derived.success) {
+			if (derived.data.publicationId !== publicationId)
+				throw new TemplatePublicationStoreError("not_authorized");
+			return { deployment: derived.data, binding: undefined } as const;
+		}
+		const binding = TemplatePublicationBindingV1Schema.parse(loaded);
 		if (binding.publicationId !== publicationId)
 			throw new TemplatePublicationStoreError("not_authorized");
+		return { deployment: undefined, binding } as const;
+	}
+	// Workflow Spec §10.3.3: a deployment-derived binding carries no operators. Its validation reference,
+	// predecessor and authorization revision and deadline are fixed when the deploy executor prepares it.
+	const deploymentBindings = new WeakSet<TemplatePublicationBindingV1>();
+	function completeDeploymentBinding(
+		{ authority: _authority, ...facts }: TemplatePublicationDeploymentBindingV1,
+		fixed: Pick<
+			TemplatePublicationBindingV1,
+			| "validationRef"
+			| "expectedPreviousPublicationId"
+			| "authorizationRevision"
+			| "expiresAt"
+		>,
+	) {
+		const binding = TemplatePublicationBindingV1Schema.parse({
+			...facts,
+			validationRef: fixed.validationRef,
+			expectedPreviousPublicationId: fixed.expectedPreviousPublicationId,
+			authorizationRevision: fixed.authorizationRevision,
+			expiresAt: fixed.expiresAt,
+			operatorIds: [],
+		});
+		deploymentBindings.add(binding);
 		return binding;
+	}
+	async function preparedRecord(publicationId: string) {
+		try {
+			return await store.binding(publicationId);
+		} catch (error) {
+			if (
+				error instanceof TemplatePublicationStoreError &&
+				error.code === "unavailable"
+			)
+				return undefined;
+			throw error;
+		}
+	}
+	async function bindingFor(publicationId: string) {
+		const loaded = await loadedBinding(publicationId);
+		if (!loaded.deployment) return loaded.binding;
+		const original = await store.binding(publicationId);
+		if (original.approvedBy !== loaded.deployment.servicePrincipalRef)
+			throw new TemplatePublicationStoreError("not_authorized");
+		return completeDeploymentBinding(loaded.deployment, original.binding);
+	}
+	/** The readiness revision of the adopted validation the API serves for this target. */
+	async function currentValidationRef(
+		binding: Pick<
+			TemplatePublicationBindingV1,
+			"templateId" | "targetImageDigest" | "catalogRevision" | "deploymentRef"
+		>,
+	) {
+		const template = input.templates.find(
+			(template) =>
+				template.templateId === binding.templateId &&
+				template.imageDigest === binding.targetImageDigest &&
+				template.configurationRevision === binding.catalogRevision,
+		);
+		if (
+			!template?.loadValidation ||
+			template.validationContext?.installationId !== binding.deploymentRef
+		)
+			throw new TemplatePublicationStoreError("conflict");
+		const validation = template.loadValidation;
+		const readiness = await readTemplateReadiness({
+			...template,
+			loadValidation: async (signal) => {
+				const adopted = await validation(signal);
+				if (
+					!adopted ||
+					typeof adopted !== "object" ||
+					!("schemaVersion" in adopted) ||
+					adopted.schemaVersion !== 2
+				)
+					throw new Error("TEMPLATE_VALIDATION_NOT_ADOPTED");
+				return adopted;
+			},
+		});
+		if (readiness.state !== "ready" || !readiness.revision)
+			throw new TemplatePublicationStoreError("conflict");
+		return readiness.revision;
 	}
 	const query = new PostgresAgentConfigurationQueryV1(input);
 	const transaction = new PostgresAgentConfigurationTransactionV1(input);
@@ -111,8 +206,9 @@ export function createAutomaticTemplatePublicationAppV1(
 		publicationId: string,
 		purpose: TemplatePublicationServiceIdentityV1["purpose"],
 		verified?: TemplatePublicationServiceIdentityV1,
+		preparing?: TemplatePublicationBindingV1,
 	) {
-		const binding = await bindingFor(publicationId);
+		const binding = preparing ?? (await bindingFor(publicationId));
 		const authentication = authenticationFor(publicationId);
 		const raw = verified ?? (await authentication.resolveService(request));
 		const parsed = TemplatePublicationServiceIdentityV1Schema.safeParse(raw);
@@ -146,6 +242,7 @@ export function createAutomaticTemplatePublicationAppV1(
 			Date.parse(binding.expiresAt) <= now
 		)
 			throw new TemplatePublicationStoreError("not_authorized");
+		if (preparing) return { binding, identity: resolved };
 		const original = await approvedPublication(binding);
 		if (["revoked", "superseded", "blocked"].includes(original.status))
 			throw new TemplatePublicationStoreError("not_authorized");
@@ -153,6 +250,15 @@ export function createAutomaticTemplatePublicationAppV1(
 	}
 	async function approvedPublication(binding: TemplatePublicationBindingV1) {
 		const original = await store.binding(binding.publicationId);
+		// The protected production deploy authorized this record (workflow Spec §10.3.3).
+		if (
+			deploymentBindings.has(binding) &&
+			original.approvedBy === binding.servicePrincipalRef
+		) {
+			if (JSON.stringify(original.binding) !== JSON.stringify(binding))
+				throw new TemplatePublicationStoreError("not_authorized");
+			return original;
+		}
 		const actor = await input.automaticPublication.resolveAdministrator(
 			original.approvedBy,
 		);
@@ -220,10 +326,64 @@ export function createAutomaticTemplatePublicationAppV1(
 					: 503
 			: 503;
 	}
+	/** Workflow Spec §10.3.3: the deploy executor prepares a publication its deployed catalog derives. */
+	async function deploymentPrepare(request: Request, publicationId: string) {
+		const loaded = await loadedBinding(publicationId);
+		if (!loaded.deployment || !("serviceAuthentication" in options))
+			throw new TemplatePublicationStoreError("not_authorized");
+		const authentication = options.serviceAuthentication;
+		// The nonce table references the record, so the store consumes it with the record.
+		let nonce: TemplatePublicationServiceIdentityV1 | undefined;
+		const verifier = createTemplatePublicationServiceVerifierV1({
+			currentKey: () => authentication.currentKey(publicationId),
+			consumeNonce: async (identity) => {
+				nonce = identity;
+				return true;
+			},
+		});
+		const identity = await verifier.resolveService(request);
+		if (!identity || !nonce)
+			throw new TemplatePublicationStoreError("not_authorized");
+		const { deployment } = (
+			await parseJson(
+				request,
+				TemplatePublicationDeploymentPrepareV1Schema,
+				requestMetadata(request).traceId,
+			)
+		).value;
+		const facts = loaded.deployment;
+		const prepared = await preparedRecord(publicationId);
+		if (prepared && prepared.approvedBy !== facts.servicePrincipalRef)
+			throw new TemplatePublicationStoreError("not_authorized");
+		const binding = completeDeploymentBinding(
+			facts,
+			prepared?.binding ?? {
+				validationRef: await currentValidationRef(facts),
+				expectedPreviousPublicationId: await store.catalogPublication(
+					facts.templateId,
+				),
+				authorizationRevision: facts.authorizationRevision,
+				expiresAt: facts.expiresAt,
+			},
+		);
+		await service(request, publicationId, "prepare", identity, binding);
+		return store.prepare(binding, binding.servicePrincipalRef, {
+			identity: nonce,
+			deployment,
+		});
+	}
 	app.post(
 		"/internal/ops/standard-template-releases/:publicationId/prepare-automatic",
 		async (context) => {
 			try {
+				if (context.req.raw.headers.has(serviceHeader))
+					return context.json(
+						await deploymentPrepare(
+							context.req.raw,
+							context.req.param("publicationId"),
+						),
+						202,
+					);
 				const binding = await bindingFor(context.req.param("publicationId"));
 				const actor = await resolveIdentity(
 					input.identity,
@@ -304,36 +464,7 @@ export function createAutomaticTemplatePublicationAppV1(
 						requestMetadata(context.req.raw).traceId,
 					)
 				).value;
-				const template = input.templates.find(
-					(template) =>
-						template.templateId === binding.templateId &&
-						template.imageDigest === binding.targetImageDigest &&
-						template.configurationRevision === binding.catalogRevision,
-				);
-				if (
-					!template?.loadValidation ||
-					template.validationContext?.installationId !== binding.deploymentRef
-				)
-					throw new TemplatePublicationStoreError("conflict");
-				const validation = template.loadValidation;
-				const readiness = await readTemplateReadiness({
-					...template,
-					loadValidation: async (signal) => {
-						const adopted = await validation(signal);
-						if (
-							!adopted ||
-							typeof adopted !== "object" ||
-							!("schemaVersion" in adopted) ||
-							adopted.schemaVersion !== 2
-						)
-							throw new Error("TEMPLATE_VALIDATION_NOT_ADOPTED");
-						return adopted;
-					},
-				});
-				if (
-					readiness.state !== "ready" ||
-					readiness.revision !== binding.validationRef
-				)
+				if ((await currentValidationRef(binding)) !== binding.validationRef)
 					throw new TemplatePublicationStoreError("conflict");
 				await service(
 					context.req.raw,
