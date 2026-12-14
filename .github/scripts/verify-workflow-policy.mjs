@@ -332,9 +332,18 @@ const deploySetupSteps = [
   TRUSTED_EXECUTOR_BOOTSTRAP,
   {name: "Install deploy tools", run: "bash deploy/ack/install-deploy-tools.sh"},
 ];
-// The production deploy jobs let a slow executor archive finish and abort only on a stall (#5590).
+// Use the same sustained low-speed detection as production (#5590).
+const SLOW_EXECUTOR_ARCHIVE_OPTIONS = "--connect-timeout 10 --speed-limit 4096 --speed-time 60";
 const DEPLOY_EXECUTOR_BOOTSTRAP = {...TRUSTED_EXECUTOR_BOOTSTRAP, run: TRUSTED_EXECUTOR_BOOTSTRAP.run.replace(
-  "--connect-timeout 10 --max-time 60 --retry 3", "--connect-timeout 10 --speed-limit 4096 --speed-time 60 --max-time 1800 --retry 3")};
+  "--connect-timeout 10 --max-time 60 --retry 3", `${SLOW_EXECUTOR_ARCHIVE_OPTIONS} --max-time 1800 --retry 3`)};
+const MAINTENANCE_EXECUTOR_BOOTSTRAP = {
+  ...TRUSTED_EXECUTOR_BOOTSTRAP,
+  "timeout-minutes": 15,
+  run: TRUSTED_EXECUTOR_BOOTSTRAP.run.replace(
+    "--connect-timeout 10 --max-time 60 --retry 3",
+    `${SLOW_EXECUTOR_ARCHIVE_OPTIONS} \\\n  --max-time 480 --retry 3 --retry-max-time 300`,
+  ),
+};
 const deployReceiptStep = (phase) => ({
   name: `Upload ${phase} receipt`,
   ...(phase === "plan" && {id: "plan_receipt"}),
@@ -577,8 +586,10 @@ function validateDeployProduction(errors, workflows) {
       maintenanceJob?.env !== undefined || maintenanceJob?.defaults !== undefined || maintenanceJob?.concurrency !== undefined ||
       maintenanceJob?.if !== "github.repository == 'AgoraIO-Extensions/agent-infra' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.ref_protected && github.workflow_ref == 'AgoraIO-Extensions/agent-infra/.github/workflows/maintain-ack-4405.yml@refs/heads/main'" ||
       maintenanceJob?.["runs-on"] !== DEPLOY_RUNNER || maintenanceJob?.environment !== "ack-4405-maintenance" ||
+      maintenanceJob?.["timeout-minutes"] !== 90 ||
       !sameObject(maintenanceJob?.permissions, DEPLOY_JOB_PERMISSIONS) || !isDeepStrictEqual(maintenanceJob?.steps, [
-        ...deploySetupSteps,
+        MAINTENANCE_EXECUTOR_BOOTSTRAP,
+        deploySetupSteps[1],
         {name: "Install executor dependencies", run: "pnpm install --frozen-lockfile --ignore-scripts"},
         {name: "Build qualification dependencies", run: "pnpm build"},
         {name: "Maintain original ACK installation", env: {
