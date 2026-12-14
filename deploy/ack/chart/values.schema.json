@@ -730,7 +730,22 @@
         "images": {"type": "array", "maxItems": 16, "uniqueItems": true, "items": {"type": "string", "pattern": "^[a-z0-9./_-]+@sha256:[a-f0-9]{64}$"}},
         "retainedGroups": {"type": "array", "maxItems": 20, "uniqueItems": true, "items": {"$ref": "#/properties/imageCaches/properties/groups/items"}},
         "extraImages": {"type": "array", "maxItems": 25, "uniqueItems": true, "items": {"type": "string", "pattern": "^[a-z0-9./_-]+@sha256:[a-f0-9]{64}$"}},
-        "groups": {"type": "array", "items": {"type": "array", "minItems": 2, "maxItems": 4, "uniqueItems": true, "items": {"type": "string", "pattern": "^[a-z0-9./_-]+@sha256:[a-f0-9]{64}$"}}}
+        "groups": {"type": "array", "items": {"type": "array", "minItems": 2, "maxItems": 4, "uniqueItems": true, "items": {"type": "string", "pattern": "^[a-z0-9./_-]+@sha256:[a-f0-9]{64}$"}}},
+        "productionPrewarm": {
+          "oneOf": [
+            {"type": "object", "additionalProperties": false, "required": ["inspect"], "properties": {"inspect": {"const": true}}},
+            {"type": "object", "additionalProperties": false, "required": ["sha256", "historical"], "properties": {
+              "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+              "historical": {"type": "object", "additionalProperties": false, "patternProperties": {
+                "^[a-f0-9]{64}$": {"type": "object", "additionalProperties": false, "required": ["images", "pullSecret", "sizeGiB"], "properties": {
+                  "images": {"allOf": [{"$ref": "#/properties/imageCaches/properties/groups/items"}, {"maxItems": 2}]},
+                  "pullSecret": {"$ref": "#/properties/imageCaches/properties/pullSecret"},
+                  "sizeGiB": {"$ref": "#/properties/imageCaches/properties/sizeGiB"}
+                }}
+              }}
+            }}
+          ]
+        }
       }
     }
   }

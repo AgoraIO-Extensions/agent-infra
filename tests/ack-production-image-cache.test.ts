@@ -1,0 +1,335 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { parseAllDocuments, stringify } from "yaml";
+import {
+	type PrewarmValues,
+	planProductionImageCache,
+} from "../deploy/ack/production-image-cache.ts";
+import { renderAckChart } from "./support/ack-chart.ts";
+
+const scope = {
+	namespace: "agent-infra",
+	release: "agent-infra",
+	helmHistoryNamespace: "release-history",
+};
+const ref = (repository: string, value: number) =>
+	`registry.example.test/${repository}@sha256:${value.toString(16).padStart(64, "0")}`;
+const template = (index: number) =>
+	ref(["codex", "claude", "opencode", "pi"][index % 4]!, index);
+const history = Array.from({ length: 98 }, (_, index) => template(index));
+const current = Array.from({ length: 4 }, (_, index) => template(index + 100));
+const extraImages = Array.from({ length: 25 }, (_, index) =>
+	ref("explicit-image", index),
+);
+const retainedGroups = Array.from({ length: 20 }, (_, index) => [
+	ref("explicit-template", index),
+	ref("explicit-worker", index),
+]);
+const oldWorker = ref("worker", 1);
+const newWorker = ref("worker", 2);
+const oldReleaseTemplates = [
+	...history,
+	...Array.from({ length: 4 }, (_, index) => template(index + 200)),
+];
+
+function values(
+	templates: string[],
+	active: string[],
+	worker: string,
+	singleVersion: number,
+) {
+	return {
+		agentVersion: "1.0.0",
+		workloadNamespace: scope.namespace,
+		images: { worker },
+		skillHub: { enabled: true, scannerImage: ref("scanner", 1) },
+		imageCaches: {
+			enabled: true,
+			images: [
+				...active,
+				worker,
+				ref("api", singleVersion),
+				ref("host", singleVersion),
+			],
+			groups: templates.map((image) => [image, worker]),
+			extraImages,
+			retainedGroups,
+		},
+	};
+}
+
+function render(
+	values: ReturnType<typeof values>,
+	prewarm?: { inspect: true } | PrewarmValues,
+) {
+	const result = renderAckChart(
+		{
+			...values,
+			imageCaches: {
+				...values.imageCaches,
+				...(prewarm && { productionPrewarm: prewarm }),
+			},
+		},
+		scope.helmHistoryNamespace,
+	);
+	assert.equal(result.status, 0, result.stderr);
+	return result.stdout;
+}
+
+function caches(manifest: string) {
+	return parseAllDocuments(manifest)
+		.map((doc) => doc.toJSON())
+		.filter((resource) => resource?.kind === "ImageCache");
+}
+
+function inventory(manifest: string, absentTemplates: string[] = []) {
+	return {
+		apiVersion: "eci.alibabacloud.com/v1",
+		kind: "ImageCacheList",
+		metadata: { resourceVersion: "12" },
+		items: caches(manifest)
+			.filter(
+				(cache) =>
+					cache.spec.images.length !== 2 ||
+					!absentTemplates.includes(cache.spec.images[0]),
+			)
+			.map((cache, index) => ({
+				...cache,
+				metadata: {
+					...cache.metadata,
+					uid: `fixture-${index}`,
+					annotations: {
+						...cache.metadata.annotations,
+						"meta.helm.sh/release-name": scope.release,
+						"meta.helm.sh/release-namespace": scope.helmHistoryNamespace,
+					},
+				},
+			})),
+	};
+}
+
+test("the 98 historical templates keep exact existing specs or cold pull, and only four pair with the new Worker", () => {
+	const baselineValues = values(
+		oldReleaseTemplates,
+		history.slice(0, 4),
+		oldWorker,
+		1,
+	);
+	const baseline = render(baselineValues);
+	const candidateValues = values(
+		[...current, ...history],
+		current,
+		newWorker,
+		2,
+	);
+	const discovery = render(candidateValues, { inspect: true });
+	const baseByName = new Map(
+		caches(baseline).map((cache) => [cache.metadata.name, cache.spec]),
+	);
+	const legacy = caches(render(candidateValues));
+	assert.equal(
+		legacy.filter((cache) => !baseByName.has(cache.metadata.name)).length,
+		109,
+	);
+	for (const absent of [[], history]) {
+		const plan = planProductionImageCache({
+			scope,
+			revision: 172,
+			baseline: () => baseline,
+			baseValues: baselineValues,
+			candidate: discovery,
+			supported: true,
+			inventory: () => inventory(baseline, absent),
+		});
+		assert(plan.values);
+		const selected = render(candidateValues, plan.values);
+		const result = caches(selected);
+		const added = result.filter(
+			(cache) => !baseByName.has(cache.metadata.name),
+		);
+		assert.equal(added.length, 11);
+		assert.deepEqual(
+			added
+				.filter((cache) => cache.spec.images.length === 2)
+				.map((cache) => cache.spec.images),
+			current.map((template) => [template, newWorker]),
+		);
+		const exact = result.filter((cache) => cache.spec.images[1] === oldWorker);
+		assert.equal(exact.length, history.length - absent.length);
+		for (const cache of exact)
+			assert.deepEqual(cache.spec, baseByName.get(cache.metadata.name));
+		assert.deepEqual(
+			result
+				.filter((cache) => extraImages.includes(cache.spec.images[0]))
+				.map((cache) => cache.spec.images),
+			extraImages.map((image) => [image]),
+		);
+		assert.deepEqual(
+			result
+				.filter((cache) =>
+					retainedGroups.some((group) => group[0] === cache.spec.images[0]),
+				)
+				.map((cache) => cache.spec.images),
+			retainedGroups,
+		);
+		const report = plan.receipt(selected);
+		assert.deepEqual(report.history, {
+			retained: history.length - absent.length,
+			notPrewarmed: absent.length,
+		});
+		assert.deepEqual(report.manifest, {
+			added: 11,
+			removed: 11 + absent.length,
+			changed: 0,
+			unchanged: 143 - absent.length,
+		});
+		assert(!JSON.stringify(report).includes("registry.example.test"));
+	}
+});
+
+test("consecutive upgrades use the stored historical selection and deduplicate explicit overlaps", () => {
+	const active = [...current];
+	const template = history[0]!;
+	const baselineValues = values([...active, template], active, oldWorker, 1);
+	const baseline = render(baselineValues);
+	const firstValues = values([...active, template], active, newWorker, 1);
+	const first = planProductionImageCache({
+		scope,
+		revision: 172,
+		baseline: () => baseline,
+		baseValues: baselineValues,
+		candidate: render(firstValues, { inspect: true }),
+		supported: true,
+		inventory: () => inventory(baseline),
+	});
+	assert(first.values);
+	const firstRender = render(firstValues, first.values);
+	const subsequentWorker = ref("worker", 3);
+	const next = values([...active, template], active, subsequentWorker, 1);
+	next.imageCaches.retainedGroups = [
+		[template, oldWorker],
+		...retainedGroups.slice(1),
+	];
+	const second = planProductionImageCache({
+		scope,
+		revision: 173,
+		baseline: () => firstRender,
+		baseValues: {
+			...firstValues,
+			imageCaches: {
+				...firstValues.imageCaches,
+				productionPrewarm: first.values,
+			},
+		},
+		candidate: render(next, { inspect: true }),
+		supported: true,
+		inventory: () => inventory(firstRender),
+	});
+	assert(second.values);
+	assert.deepEqual(second.receipt(render(next, second.values)).history, {
+		retained: 1,
+		notPrewarmed: 0,
+	});
+	assert.deepEqual(
+		caches(render(next, second.values))
+			.filter((cache) => cache.spec.images[0] === template)
+			.map((cache) => cache.spec.images),
+		[[template, oldWorker]],
+	);
+	assert.deepEqual(
+		caches(render(next, second.values))
+			.filter((cache) => cache.spec.images[1] === subsequentWorker)
+			.map((cache) => cache.spec.images),
+		active.map((template) => [template, subsequentWorker]),
+	);
+});
+
+test("unknown evidence, same-name conflicts, strict mode and older charts never select a historical override", () => {
+	const active = [...current];
+	const template = history[0]!;
+	const baseValues = values([...active, template], active, oldWorker, 1);
+	const baseline = render(baseValues);
+	const candidateValues = values([...active, template], active, newWorker, 1);
+	const candidate = render(candidateValues, { inspect: true });
+	const read = () => inventory(baseline);
+	const input = {
+		scope,
+		revision: 172,
+		baseline: () => baseline,
+		baseValues,
+		candidate,
+		supported: true,
+		inventory: read,
+	};
+	assert.equal(
+		planProductionImageCache({
+			...input,
+			baseline: () => {
+				throw new Error("private diagnostic");
+			},
+		}).mode,
+		"unknown",
+	);
+	const truncated = read();
+	truncated.metadata = { ...truncated.metadata, ...{ continue: "next-page" } };
+	assert.equal(
+		planProductionImageCache({ ...input, inventory: () => truncated }).mode,
+		"unknown",
+	);
+	assert.equal(
+		planProductionImageCache({
+			...input,
+			inventory: () => {
+				throw new Error("private diagnostic");
+			},
+		}).mode,
+		"unknown",
+	);
+	for (const mismatch of ["wrong release", "wrong spec", "deleting"]) {
+		const list = read();
+		const old = list.items.find((cache) => cache.spec.images[0] === template);
+		assert(old);
+		if (mismatch === "wrong release")
+			old.metadata.annotations["meta.helm.sh/release-name"] = "other-release";
+		else if (mismatch === "wrong spec")
+			old.spec.images[1] = "registry.example.test/private:latest";
+		else old.metadata.deletionTimestamp = "2026-01-02T03:04:05Z";
+		const conflict = planProductionImageCache({
+			...input,
+			inventory: () => list,
+		});
+		assert.equal(conflict.values, undefined);
+		assert.deepEqual(conflict.receipt(candidate), {
+			baseRevision: 172,
+			mode: "conflict",
+			history: "unknown",
+			manifest: "unknown",
+		});
+	}
+	const policy = stringify({
+		apiVersion: "admissionregistration.k8s.io/v1",
+		kind: "ValidatingAdmissionPolicy",
+		metadata: { name: `${scope.namespace}-session-image-cache` },
+	});
+	for (const strict of [
+		{ ...input, baseline: () => `${baseline}\n---\n${policy}` },
+		{ ...input, candidate: `${candidate}\n---\n${policy}` },
+	]) {
+		const plan = planProductionImageCache({
+			...strict,
+			inventory: () => {
+				throw new Error("strict path must not use the non-strict inventory");
+			},
+		});
+		assert.equal(plan.mode, "strict");
+		assert.equal(plan.values, undefined);
+	}
+	assert.equal(
+		planProductionImageCache({
+			...input,
+			supported: false,
+			candidate: render(candidateValues),
+		}).mode,
+		"legacy",
+	);
+});
