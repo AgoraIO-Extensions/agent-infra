@@ -64,6 +64,8 @@ jobs:
       publication_resume: ${{ steps.plan.outputs.publication_resume }}
       plan_artifact_id: ${{ steps.plan_receipt.outputs.artifact-id }}
       plan_artifact_digest: ${{ steps.plan_receipt.outputs.artifact-digest }}
+      tool_artifact_id: ${{ steps.tool_archives.outputs.artifact-id }}
+      tool_artifact_digest: ${{ steps.tool_archives.outputs.artifact-digest }}
       release: ${{ steps.plan.outputs.release }}
       apply: ${{ steps.plan.outputs.apply }}
       approval_required: ${{ steps.plan.outputs.approval_required }}
@@ -98,8 +100,25 @@ jobs:
           "$runner_node/node" -e 'if(process.versions.node.split(".")[0]!=="24")process.exit(1)'
           echo "$runner_node" >> "$GITHUB_PATH"
       - name: Install deploy tools
+        id: install_tools
         if: inputs.command != 'receiver-permission-check'
+        env:
+          DEPLOY_TOOL_PUBLISH_ARCHIVES: ${{ inputs.command == 'deploy' && inputs.resume == '' && '1' || '' }}
         run: bash deploy/ack/install-deploy-tools.sh
+      - name: Upload verified deploy tool archives
+        id: tool_archives
+        if: inputs.command == 'deploy' && inputs.resume == '' && steps.install_tools.outputs.directory != ''
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v4.6.2
+        with:
+          name: deploy-tool-archives-${{ github.run_attempt }}
+          path: |
+            ${{ steps.install_tools.outputs.directory }}/gh.tgz
+            ${{ steps.install_tools.outputs.directory }}/helm-diff.tgz
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
       - name: Plan
         id: plan
         uses: ./deploy/ack/production-action
@@ -203,7 +222,19 @@ jobs:
           runner_node=/home/runner/externals/node24/bin
           "$runner_node/node" -e 'if(process.versions.node.split(".")[0]!=="24")process.exit(1)'
           echo "$runner_node" >> "$GITHUB_PATH"
+      - name: Read verified deploy tool archives
+        id: read_tool_archives
+        if: inputs.command == 'deploy' && inputs.resume == ''
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          DEPLOY_TOOL_ARTIFACT_ID: ${{ needs.plan.outputs.tool_artifact_id }}
+          DEPLOY_TOOL_ARTIFACT_DIGEST: ${{ needs.plan.outputs.tool_artifact_digest }}
+          DEPLOY_TOOL_ARTIFACT_TOKEN: ${{ github.token }}
+        run: bash deploy/ack/install-deploy-tools.sh read-plan-archives
       - name: Install deploy tools
+        env:
+          DEPLOY_TOOL_RESTORE_DIR: ${{ steps.read_tool_archives.outputs.directory }}
         run: bash deploy/ack/install-deploy-tools.sh
       - name: Apply
         uses: ./deploy/ack/production-action

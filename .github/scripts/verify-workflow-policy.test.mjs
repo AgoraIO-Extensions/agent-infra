@@ -767,6 +767,8 @@ test("signed entry dispatch rejects publication scope and source guard mutations
 
 test("production deploy runs only trusted main code with OIDC on the deploy runner and separate approval", async () => {
   const plan = (w) => w.jobs.plan.steps.find((step) => step.name === "Plan");
+  const upload = (w) => w.jobs.plan.steps.find((step) => step.id === "tool_archives");
+  const restore = (w) => w.jobs.apply.steps.find((step) => step.id === "read_tool_archives");
   for (const [name, mutate] of [
     ["any ref", (w) => { w.jobs.plan.if = "github.repository == 'AgoraIO-Extensions/agent-infra'"; }],
     ["push trigger", (w) => { w.on.push = {branches: ["main"]}; }],
@@ -805,6 +807,19 @@ test("production deploy runs only trusted main code with OIDC on the deploy runn
     ["apply without the Plan executor binding", (w) => { delete w.jobs.apply.steps.find(step => step.name === "Apply").env.PLANNED_EXECUTOR_SHA; }],
     ["executor binding from a dispatch input", (w) => { w.jobs.apply.steps.find(step => step.name === "Apply").env.PLANNED_EXECUTOR_SHA = "${{ inputs.version }}"; }],
     ["plan without executor output", (w) => { delete w.jobs.plan.outputs.executor_sha; }],
+    ["tool upload on resume", (w) => { upload(w).if = "inputs.command == 'deploy'"; }],
+    ["required tool upload", (w) => { upload(w)["continue-on-error"] = false; }],
+    ["unbounded tool upload", (w) => { delete upload(w)["timeout-minutes"]; }],
+    ["tool upload includes workspace", (w) => { upload(w).with.path = "${{ github.workspace }}"; }],
+    ["tool upload after Plan", (w) => { const i = w.jobs.plan.steps.indexOf(upload(w)); w.jobs.plan.steps.splice(i, 2, plan(w), upload(w)); }],
+    ["tool upload uses shared name", (w) => { upload(w).with.name = "deploy-tool-archives"; }],
+    ["tool upload retains artifacts past one day", (w) => { upload(w).with["retention-days"] = 90; }],
+    ["required tool download", (w) => { restore(w)["continue-on-error"] = false; }],
+    ["tool download on rollback", (w) => { restore(w).if += " || inputs.command == 'rollback'"; }],
+    ["tool download reads another artifact", (w) => { restore(w).env.DEPLOY_TOOL_ARTIFACT_ID = "${{ needs.plan.outputs.plan_artifact_id }}"; }],
+    ["tool download token reaches the installer", (w) => { w.jobs.apply.steps.find(step => step.name === "Install deploy tools").env.DEPLOY_TOOL_ARTIFACT_TOKEN = "${{ github.token }}"; }],
+    ["tool upload replaces deployed receipt output", (w) => { w.jobs.plan.outputs.plan_artifact_digest = w.jobs.plan.outputs.tool_artifact_digest; }],
+    ["tool archive omits digest output", (w) => { delete w.jobs.plan.outputs.tool_artifact_digest; }],
     ["apply bootstrap from the Plan executor", (w) => { w.jobs.apply.steps[0].env.EXECUTOR_SOURCE_SHA = "${{ needs.plan.outputs.executor_sha }}"; }],
     ["apply after cancel", (w) => { w.jobs.apply.if = w.jobs.apply.if.replace("!cancelled()", "always()"); }],
     ["extra job", (w) => { w.jobs.cutover = structuredClone(w.jobs.apply); }],

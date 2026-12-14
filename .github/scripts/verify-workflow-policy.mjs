@@ -264,11 +264,36 @@ const deployReceiptStep = (phase) => ({
 const DEPLOY_STEPS = {
   plan: [
     DEPLOY_EXECUTOR_BOOTSTRAP,
-    { name: "Install deploy tools", if: "inputs.command != 'receiver-permission-check'", run: "bash deploy/ack/install-deploy-tools.sh" },
+    {
+      ...deploySetupSteps[1], id: "install_tools", if: "inputs.command != 'receiver-permission-check'",
+      env: {DEPLOY_TOOL_PUBLISH_ARCHIVES: "${{ inputs.command == 'deploy' && inputs.resume == '' && '1' || '' }}"},
+    },
+    {
+      name: "Upload verified deploy tool archives", id: "tool_archives",
+      if: DEPLOY_CANDIDATE_ADMISSION + " && steps.install_tools.outputs.directory != ''",
+      "continue-on-error": true, "timeout-minutes": 1,
+      uses: "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a",
+      with: {
+        name: "deploy-tool-archives-${{ github.run_attempt }}",
+        path: "${{ steps.install_tools.outputs.directory }}/gh.tgz\n${{ steps.install_tools.outputs.directory }}/helm-diff.tgz\n",
+        "if-no-files-found": "error", "retention-days": 1, "compression-level": 0,
+      },
+    },
     {name: "Plan", id: "plan", uses: "./deploy/ack/production-action", with: {phase: "plan"}, env: {...DEPLOY_INPUT_ENV, ACK_4438_ISOLATION_CHECKPOINT: "${{ inputs.receiver_isolation_checkpoint }}"}},
     deployReceiptStep("plan"),
   ],
-  apply: [DEPLOY_EXECUTOR_BOOTSTRAP, deploySetupSteps[1], {
+  apply: [DEPLOY_EXECUTOR_BOOTSTRAP, {
+    name: "Read verified deploy tool archives", id: "read_tool_archives",
+    if: DEPLOY_CANDIDATE_ADMISSION, "continue-on-error": true, "timeout-minutes": 1,
+    env: {
+      DEPLOY_TOOL_ARTIFACT_ID: "${{ needs.plan.outputs.tool_artifact_id }}",
+      DEPLOY_TOOL_ARTIFACT_DIGEST: "${{ needs.plan.outputs.tool_artifact_digest }}",
+      DEPLOY_TOOL_ARTIFACT_TOKEN: "${{ github.token }}",
+    },
+    run: "bash deploy/ack/install-deploy-tools.sh read-plan-archives",
+  }, {
+    ...deploySetupSteps[1], env: {DEPLOY_TOOL_RESTORE_DIR: "${{ steps.read_tool_archives.outputs.directory }}"},
+  }, {
     name: "Apply",
     uses: "./deploy/ack/production-action",
     with: {phase: "apply"},
@@ -288,6 +313,15 @@ const DEPLOY_STEPS = {
     },
   }, deployReceiptStep("apply")],
 };
+const DEPLOY_PLAN_OUTPUTS = Object.fromEntries([
+  ...["helm_commit", "deploy_identity", "executor_sha", "release_identity", "session_recovery",
+    "history_receipt_plan", "publication_resume", "release", "apply", "approval_required", "approval_reasons"]
+    .map(name => [name, "${{ steps.plan.outputs." + name + " }}"]),
+  ["plan_artifact_id", "${{ steps.plan_receipt.outputs.artifact-id }}"],
+  ["plan_artifact_digest", "${{ steps.plan_receipt.outputs.artifact-digest }}"],
+  ["tool_artifact_id", "${{ steps.tool_archives.outputs.artifact-id }}"],
+  ["tool_artifact_digest", "${{ steps.tool_archives.outputs.artifact-digest }}"],
+]);
 
 function validatePreviewDeployment(errors, preview, writer) {
   const guarded = DEPLOY_ADMISSION + " && github.ref_protected";
@@ -487,7 +521,7 @@ function validateDeployProduction(errors, workflows) {
     sameObject(job?.env, {GIT_HTTP_LOW_SPEED_LIMIT: "102400", GIT_HTTP_LOW_SPEED_TIME: "20"}) &&
     job?.environment === "production" &&
     sameObject(job?.permissions, DEPLOY_JOB_PERMISSIONS) &&
-    JSON.stringify(job?.steps ?? []) === JSON.stringify(DEPLOY_STEPS[phase]);
+    isDeepStrictEqual(job?.steps, DEPLOY_STEPS[phase]);
   if (deploy?.name !== "Deploy production" ||
       Object.keys(deploy?.on ?? {}).join() !== "workflow_dispatch" ||
       Object.keys(inputs).sort().join() !== "command,helm_commit,receiver_isolation_checkpoint,resume,revision,version" ||
@@ -501,10 +535,7 @@ function validateDeployProduction(errors, workflows) {
       Object.values(jobs).some(job => job.concurrency !== undefined) ||
       Object.keys(jobs).sort().join() !== "apply,approve,candidate,plan" ||
       jobs.plan?.if !== DEPLOY_ADMISSION + " && github.ref_protected" ||
-      jobs.plan?.outputs?.executor_sha !== "${{ steps.plan.outputs.executor_sha }}" ||
-      jobs.plan?.outputs?.publication_resume !== "${{ steps.plan.outputs.publication_resume }}" ||
-      jobs.plan?.outputs?.plan_artifact_id !== "${{ steps.plan_receipt.outputs.artifact-id }}" ||
-      jobs.plan?.outputs?.plan_artifact_digest !== "${{ steps.plan_receipt.outputs.artifact-digest }}" ||
+      !sameObject(jobs.plan?.outputs, DEPLOY_PLAN_OUTPUTS) ||
       jobs.candidate?.if !== DEPLOY_CANDIDATE_ADMISSION ||
       !deployJobValid(jobs.plan, "plan") ||
       !isDeepStrictEqual(jobs.approve, {
