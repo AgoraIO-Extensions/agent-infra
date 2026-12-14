@@ -780,6 +780,82 @@ test("installed TLS, route, executable bytes, container and evidence must match 
 		}).map(([key, value]) => [key, Buffer.from(value).toString("base64")]),
 	);
 	assert.deepEqual(readPreviewBrowserEvidence("p2", kube), [startup, readback]);
+	const operatorUser = `preview-browser-p2-${"a".repeat(40)}`;
+	const legacyUser = rolebinding.subjects[0].name;
+	rolebinding.subjects[0].name = operatorUser;
+	const operatorProof = await verifyPreviewBrowserSite(
+		{ ...project, operatorUser },
+		1,
+		kube,
+		probe,
+	);
+	rolebinding.subjects[0].name = legacyUser;
+	assert.equal(operatorProof.operatorUser, operatorUser);
+	const legacyProof = marker.data.browserSite;
+	marker.data.browserSite = Buffer.from(JSON.stringify(operatorProof)).toString(
+		"base64",
+	);
+	let activeUser = operatorUser;
+	let extraSecret = false;
+	const operatorKube = (args, input) => {
+		if (args[0] === "auth")
+			return JSON.stringify({
+				apiVersion: "authentication.k8s.io/v1",
+				kind: "SelfSubjectReview",
+				status: {
+					userInfo: { username: activeUser, groups: ["system:authenticated"] },
+				},
+			});
+		if (args[0] === "create") {
+			const review = JSON.parse(input);
+			if (review.kind === "SelfSubjectRulesReview")
+				return JSON.stringify({
+					...review,
+					status: {
+						incomplete: false,
+						resourceRules: [],
+						nonResourceRules: [],
+					},
+				});
+			assert.equal(review.kind, "SelfSubjectAccessReview");
+			const { group, namespace, name, resource, verb } =
+				review.spec.resourceAttributes;
+			const allowed =
+				verb === "get" &&
+				((resource === "namespaces" && name === ns) ||
+					(namespace === ns &&
+						((resource === "pods" && name === "browser-acceptance-site-0") ||
+							(group === "apps" &&
+								resource === "statefulsets" &&
+								name === "browser-acceptance-site") ||
+							(resource === "secrets" &&
+								(name === "preview-slot-status" || extraSecret)))));
+			return JSON.stringify({ ...review, status: { allowed } });
+		}
+		if (
+			args[0] === "get" &&
+			args[1] === "namespace" &&
+			args.includes("jsonpath={.metadata.uid}")
+		)
+			return uid;
+		return kube(args);
+	};
+	assert.deepEqual(readPreviewBrowserEvidence("p2", operatorKube), [
+		startup,
+		readback,
+	]);
+	activeUser = "different-user";
+	assert.throws(
+		() => readPreviewBrowserEvidence("p2", operatorKube),
+		/OPERATOR_ACCESS_UNVERIFIED/u,
+	);
+	activeUser = operatorUser;
+	extraSecret = true;
+	assert.throws(
+		() => readPreviewBrowserEvidence("p2", operatorKube),
+		/OPERATOR_ACCESS_UNVERIFIED/u,
+	);
+	marker.data.browserSite = legacyProof;
 	assert.throws(() => readPreviewBrowserEvidence("p5", kube));
 	assert.throws(() =>
 		readPreviewBrowserEvidence("p2", () => {
