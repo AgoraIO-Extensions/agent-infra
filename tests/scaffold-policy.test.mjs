@@ -140,15 +140,30 @@ test("Node runtime images contain only production deployment artifacts", async (
 			dockerfile.includes(deployCommands.get(service)),
 			`${service} must prepare a production-only deployment`,
 		);
-		assert.match(
-			runtimeStage,
-			new RegExp(
-				`^COPY --from=builder --chown=node:node /prod/${service}/ \\./$`,
-				"m",
-			),
-			`${service} must copy only its deployment into the runtime stage`,
-		);
+		const deploymentCopy = `COPY --from=builder --chown=node:node /prod/${service}/ ./`;
+		assert.ok(runtimeStage.split("\n").includes(deploymentCopy));
 		assert.doesNotMatch(runtimeStage, /^COPY \. \.$/m);
+		if (service === "platform-worker") {
+			assert.deepEqual(runtimeStage.match(/^COPY .+$/gm), [
+				"COPY --from=builder --chown=node:node /prod/platform-worker-dependencies/ ./",
+				deploymentCopy,
+			]);
+			const normalize = dockerfile.indexOf(
+				"&& mv /prod/platform-worker-normalized /prod/platform-worker\n",
+			);
+			const split = dockerfile.indexOf(
+				"RUN node apps/platform-worker/split-deployment.mjs /prod/platform-worker /prod/platform-worker-dependencies\n",
+			);
+			assert.ok(
+				normalize !== -1 &&
+					split > normalize &&
+					split < dockerfile.lastIndexOf("\nFROM "),
+			);
+			assert.match(runtimeStage, /'libssl3=3\.5\.10-r0' tar \\$/m);
+			assert.match(runtimeStage, /^ENV NODE_ENV=production$/m);
+			assert.match(runtimeStage, /^WORKDIR \/app$/m);
+			assert.match(runtimeStage, /^CMD \["node", "dist\/index\.mjs"\]$/m);
+		}
 	}
 });
 
