@@ -302,6 +302,26 @@ export function installationBoundaryDigest(
 	});
 }
 
+export function receiverPullIsolation(
+	writer: string,
+	request: (args: string[], body: object) => { status: number | null; stdout: string },
+) {
+	return collectPullReviews(writer, async (declaration) => {
+		// A resource builder can discover CRDs before posting the review. The raw
+		// path uses the same kubeconfig and posts directly to these built-in APIs.
+		const path = declaration.kind === "SelfSubjectReview"
+			? "/apis/authentication.k8s.io/v1/selfsubjectreviews"
+			: "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews";
+		const result = request(["create", "--raw", path, "-f", "-"], declaration);
+		ensure(result.status === 0, "ACK_4438_KUBERNETES_REQUEST_FAILED");
+		try {
+			return JSON.parse(result.stdout);
+		} catch {
+			throw new ReceiptError("ACK_4438_PULL_REVIEW_RESPONSE_INVALID");
+		}
+	});
+}
+
 function kubernetes(
 	config: string,
 	writer: string,
@@ -475,8 +495,7 @@ function kubernetes(
 		]);
 	return {
 		async pullIsolation() {
-			return await collectPullReviews(writer, async (declaration) =>
-				call(["create", "-f", "-", "-o", "json"], declaration));
+			return receiverPullIsolation(writer, request);
 		},
 		readBoundary,
 		get,

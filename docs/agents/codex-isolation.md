@@ -7,8 +7,8 @@
 
 ## 运行
 
-在独立测试环境使用仓库要求的 Node 24、pnpm 11，以及 Bridge 中
-`CODEX_APP_SERVER_V2_PROVENANCE` 固定的原生 Codex 可执行文件。测试通过正式
+在独立 Darwin 测试环境使用 Node 24 和 pnpm 11。将 `CODEX_ISOLATION_BINARY` 设为 Bridge 中
+`CODEX_APP_SERVER_V2_PROVENANCE` 固定的原生 Codex 可执行文件的绝对路径。测试通过正式
 `CodexRuntimeDriver.open` 和 `CodexAppServerBridge.open` 校验版本及生成的协议 Schema 摘要。
 不使用个人 HOME、登录状态、API Key、真实会话或生产环境。
 
@@ -27,8 +27,9 @@ merge 是 `389b2b30890399270c645a32cd21ddf3a81dd41e`。入口固定核验后者�
 暂存或未跟踪改动时，总结果也保持 `unverified`。
 
 输出 JSON 包含仓库 commit、测试源码摘要、原生版本、有效线程配置、逐场景状态及总结果。
-退出码只有在所有场景通过且存在持久化版本证据时为 0。普通 `pnpm test` 未设置原生可执行
-文件时会跳过该入口；跳过、模拟测试通过和普通 CI 通过均不代表隔离验收通过。
+正式结果要求所有场景通过且存在持久化版本证据。在 Darwin 以外的平台或未设置
+`CODEX_ISOLATION_BINARY` 时，Vitest 跳过原生用例。原生用例跳过、模拟测试或普通 CI 通过时，
+隔离验收仍记为未验证。
 
 ## 验证边界
 
@@ -37,9 +38,9 @@ merge 是 `389b2b30890399270c645a32cd21ddf3a81dd41e`。入口固定核验后者�
 - 模型端是仅监听 loopback 的确定性 Responses API 替身。测试 launcher 原样转发原生协议字节，
   只通过 CLI flags 指定无凭证的本地模型 Provider，旁路观察配置和生命周期回包；不改变
   sandbox、审批、HOME、cwd、文件工具或 Bridge。模型替身不直接读写合成用户文件。
-- #406 的部署侧 model-input 接口尚未形成验收依据，也不会由此入口读取 endpoint 或 credential。
-  待其最终 committed head 集成后，必须保留原生 sandbox/cwd/HOME、不得加入 status fallback 或替换
-  native 回包；现场签收及后续版本回归遵循
+- [#406](https://github.com/AgoraIO-Extensions/agent-infra/issues/406) 记录部署侧模型输入装配的交付证据。
+  此入口使用合成模型输入。正式隔离验收必须保留原生 sandbox/cwd/HOME，直接使用 native 回包，
+  并禁止 status fallback。现场签收及后续版本回归遵循
   [工作流 Spec §10.2](../architecture/SPEC-ai-native-development-workflow.md#102-现场-ac-签收与版本回归)，
   配置解析或 fixture 通过不能代替现场证据。
 - #403 的正式装配由 `CodexRuntimeDriver.open` 从 `path` 派生 `dataDirectory: path + ".native"`，
