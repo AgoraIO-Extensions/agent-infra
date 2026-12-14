@@ -54,6 +54,15 @@ const probeStages = new Set([
 	"file-bridge-agent-round-trip",
 	"file-bridge-agent-stop",
 	"file-bridge-redaction",
+	"file-bridge-paseo-companion",
+	"file-bridge-paseo-no-browser",
+	"file-bridge-paseo-readiness",
+	"file-bridge-paseo-screenshot-limit",
+	"file-bridge-paseo-wrong-session",
+	"file-bridge-paseo-wrong-subject",
+	"file-bridge-paseo-result",
+	"file-bridge-paseo-restart",
+	"file-bridge-paseo-recovery",
 	...[
 		"default",
 		"selected",
@@ -115,6 +124,11 @@ const probeCodes = new Set([
 	"RUNTIME_FILE_INPUT_UNAVAILABLE",
 	"RUNTIME_FILE_INPUT_REJECTED",
 	"RUNTIME_TURN_NOT_SUBMITTED",
+	"RUNTIME_READINESS_UNAVAILABLE",
+	"RUNTIME_READINESS_GRANT_INVALID",
+	"RUNTIME_ACCEPTANCE_UNKNOWN",
+	"RUNTIME_INTERNAL_ERROR",
+	"RUNTIME_NATIVE_SESSION_UNAVAILABLE",
 ]);
 
 export function safeRuntimeProbeFailure(stderr) {
@@ -138,6 +152,7 @@ export function safeRuntimeProbeFailure(stderr) {
 					"startupCode",
 					"httpStatus",
 					"responseCode",
+					"responseReason",
 					"resultStatus",
 					"isolationFileKind",
 					"qualificationOutcome",
@@ -161,6 +176,24 @@ export function safeRuntimeProbeFailure(stderr) {
 		].includes(value.qualificationOutcome)
 	)
 		safe.qualificationOutcome = value.qualificationOutcome;
+	if (
+		value.stage === "file-bridge-paseo-readiness" &&
+		[
+			"browser-evidence-missing",
+			"browser-binding-mismatch",
+			"browser-files-missing",
+		].includes(value.qualificationOutcome)
+	)
+		safe.qualificationOutcome = value.qualificationOutcome;
+	if (
+		value.responseCode === "RUNTIME_TURN_NOT_SUBMITTED" &&
+		[
+			"session_preparation_failed",
+			"file_input_unavailable",
+			"authorization_expired",
+		].includes(value.responseReason)
+	)
+		safe.responseReason = value.responseReason;
 	if (typeof value.authenticated === "boolean")
 		safe.authenticated = value.authenticated;
 	if (

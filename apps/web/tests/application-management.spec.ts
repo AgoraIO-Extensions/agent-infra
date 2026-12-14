@@ -1,5 +1,5 @@
 import {
-	ApplicationApiCredentialResponseV1Schema,
+	ApplicationCredentialMaterialMetadataV1Schema,
 	ApplicationMetadataV1Schema,
 } from "@agent-infra/contracts/pilot";
 import { expect, type Page, test } from "@playwright/test";
@@ -28,30 +28,29 @@ const application = ApplicationMetadataV1Schema.parse({
 	updatedAt: "2026-10-10T00:00:00Z",
 });
 
-const credential = ApplicationApiCredentialResponseV1Schema.parse({
-	metadata: {
-		applicationId: application.applicationId,
-		credentialId: `credential-${"browser-id-".repeat(12)}`,
-		createdAt: "2026-10-10T00:00:00Z",
-		expiresAt: null,
-		lastUsedAt: null,
-		revokedAt: null,
-		scopes: ["agent:read"],
-	},
-	delivery: {
-		attemptId: "application-delivery-1",
-		grantRevision: "recipient-grant-1",
-		recipient: { principalType: "user", principalId: "browser-recipient-1" },
-		status: "unknown",
-	},
+const credential = ApplicationCredentialMaterialMetadataV1Schema.parse({
+	schemaVersion: 1,
+	applicationId: application.applicationId,
+	credentialId: `credential-${"browser-id-".repeat(12)}`,
+	createdAt: "2026-10-10T00:00:00Z",
+	expiresAt: "2026-10-10T00:00:30Z",
+	credentialExpiresAt: null,
+	scopes: ["agent:read"],
+	attemptId: "application-delivery-1",
+	grantRevision: "recipient-grant-1",
+	recipient: { principalType: "user", principalId: "browser-recipient-1" },
+	status: "unknown",
+	phase: "transmitted",
+	fence: "browser-fence",
 	replayed: false,
 });
 
-async function fixture(page: Page) {
+async function fixture(page: Page, loseRegistration = false) {
 	const commands: {
 		applicationId: string;
 		body: unknown;
 		key: string | undefined;
+		lookup?: boolean;
 	}[] = [];
 	let nextGate: Promise<void> | undefined;
 	let release: (() => void) | undefined;
@@ -90,7 +89,7 @@ async function fixture(page: Page) {
 						},
 						{
 							kind: "user",
-							canonicalId: credential.delivery.recipient.principalId,
+							canonicalId: credential.recipient.principalId,
 							displayName: "凭证接收人",
 							email: "recipient@example.test",
 						},
@@ -98,24 +97,51 @@ async function fixture(page: Page) {
 				),
 			});
 		}
-		const match = /^\/api\/v2\/applications\/([^/]+)(\/credentials)?$/.exec(
-			path,
-		);
+		if (
+			path.endsWith(`/credential-material-deliveries/${credential.attemptId}`)
+		)
+			return route.fulfill({
+				json: { ...credential, status: "accepted", phase: "accepted" },
+			});
+		if (path.endsWith("/credential-material-deliveries/lookup")) {
+			commands.push({
+				applicationId: application.applicationId,
+				body: request.postDataJSON(),
+				key: request.headers()["idempotency-key"],
+				lookup: true,
+			});
+			return route.fulfill({ json: { ...credential, replayed: true } });
+		}
+		const match =
+			/^\/api\/v2\/applications\/([^/]+)(\/credentials|\/credential-material-deliveries)?$/.exec(
+				path,
+			);
 		if (match) {
 			const applicationId = decodeURIComponent(match[1] ?? "");
-			if (match[2] && request.method() === "POST") {
+			if (match[2] === "/credentials")
+				return route.fulfill({ json: { items: [], nextCursor: null } });
+			if (
+				match[2] === "/credential-material-deliveries" &&
+				request.method() === "POST"
+			) {
+				const body = request.postDataJSON() as { operation: string };
 				commands.push({
 					applicationId,
-					body: request.postDataJSON(),
+					body,
 					key: request.headers()["idempotency-key"],
 				});
 				await nextGate;
 				nextGate = undefined;
+				if (loseRegistration) return route.abort("failed");
 				return route.fulfill({
 					status: 201,
 					json: {
 						...credential,
-						metadata: { ...credential.metadata, applicationId },
+						applicationId,
+						credentialId:
+							body.operation === "rotate"
+								? "rotated-browser-credential"
+								: credential.credentialId,
 					},
 				});
 			}
@@ -161,7 +187,7 @@ async function fixture(page: Page) {
 
 async function submitCredential(page: Page) {
 	await page.getByLabel("接收主体 ID").fill("browser-recipient-1");
-	await page.getByRole("button", { name: "签发应用凭证" }).click();
+	await page.getByRole("button", { name: "登记签发意图" }).click();
 }
 
 test("opens existing applications with keyboard, refresh and back preserving the URL scope", async ({
@@ -215,9 +241,9 @@ test("retains unknown delivery metadata, prepares rotation and wraps 390px resul
 	);
 	await expect(page.locator("main")).not.toContainText(application.createdAt);
 	await submitCredential(page);
-	await expect(page.getByText("投递结果未知", { exact: true })).toBeVisible();
+	await expect(page.getByText("交付结果未知", { exact: true })).toBeVisible();
 	await expect(
-		page.getByText(credential.metadata.credentialId, { exact: true }),
+		page.getByText(credential.credentialId, { exact: true }),
 	).toBeVisible();
 	await expect(
 		page.locator("dt", { hasText: "接收者" }).locator("+ dd"),
@@ -226,19 +252,12 @@ test("retains unknown delivery metadata, prepares rotation and wraps 390px resul
 		application.responsibleUserId,
 	);
 	await expect(page.locator("main")).not.toContainText(
-		credential.delivery.recipient.principalId,
+		credential.recipient.principalId,
 	);
 	await expect(
-		page.getByText(credential.delivery.attemptId, { exact: true }),
+		page.getByText(credential.attemptId, { exact: true }),
 	).toBeVisible();
 	await expect(page.getByText(/页面不会自动重发/)).toBeVisible();
-	expect(api.commands).toHaveLength(1);
-	const rotate = page.getByRole("button", { name: "使用此凭证 ID 轮换" });
-	await rotate.focus();
-	await page.keyboard.press("Enter");
-	await expect(page.getByLabel("要轮换的凭证 ID")).toHaveValue(
-		credential.metadata.credentialId,
-	);
 	expect(api.commands).toHaveLength(1);
 	for (const width of [1440, 390]) {
 		await page.setViewportSize({ width, height: 844 });
@@ -253,15 +272,43 @@ test("retains unknown delivery metadata, prepares rotation and wraps 390px resul
 			contentType: "image/png",
 		});
 	}
-	await page.getByRole("button", { name: "轮换应用凭证" }).click();
-	await expect(page.getByText("投递结果未知", { exact: true })).toBeVisible();
+	await page.getByRole("button", { name: "核对原交付状态" }).click();
+	const rotate = page.getByRole("button", { name: "使用此凭证 ID 轮换" });
+	await expect(rotate).toBeEnabled();
+	await rotate.focus();
+	await page.keyboard.press("Enter");
+	await expect(page.getByLabel("要轮换的凭证 ID")).toHaveValue(
+		credential.credentialId,
+	);
+	expect(api.commands).toHaveLength(1);
+	await page.getByRole("button", { name: "登记轮换意图" }).click();
+	await expect(page.getByText("交付结果未知", { exact: true })).toBeVisible();
 	expect(api.commands).toHaveLength(2);
 	expect(api.commands[1]?.body).toMatchObject({
 		operation: "rotate",
-		credentialId: credential.metadata.credentialId,
-		recipient: credential.delivery.recipient,
+		credentialId: credential.credentialId,
+		recipient: credential.recipient,
 	});
 	expect(api.commands[1]?.key).not.toBe(api.commands[0]?.key);
+});
+
+test("a lost registration reply is recovered by lookup with the original key and parameters", async ({
+	page,
+}) => {
+	const api = await fixture(page, true);
+	await page.goto(
+		`/my-settings/api-credentials?applicationId=${application.applicationId}`,
+	);
+	await submitCredential(page);
+	await page.getByRole("button", { name: "核对原登记" }).click();
+	const result = page.getByRole("region", { name: "应用凭证结果" });
+	await expect(result.getByText(credential.attemptId)).toBeVisible();
+	await expect(
+		result.locator(`time[datetime="${credential.expiresAt}"]`),
+	).toBeVisible();
+	expect(api.commands).toHaveLength(2);
+	expect(api.commands[1]).toEqual({ ...api.commands[0], lookup: true });
+	expect(api.commands[0]?.key).toBeTruthy();
 });
 
 test("navigation rejects late credential success and removes another application's metadata", async ({
@@ -285,7 +332,7 @@ test("navigation rejects late credential success and removes another application
 		0,
 	);
 	await expect(
-		page.getByText(credential.metadata.credentialId, { exact: true }),
+		page.getByText(credential.credentialId, { exact: true }),
 	).toHaveCount(0);
 	await page.goto(
 		`/my-settings/api-credentials?applicationId=${application.applicationId}`,
@@ -295,7 +342,7 @@ test("navigation rejects late credential success and removes another application
 	);
 	await submitCredential(page);
 	await expect(
-		page.getByText(credential.metadata.credentialId, { exact: true }),
+		page.getByText(credential.credentialId, { exact: true }),
 	).toBeVisible();
 	await page.goto(
 		"/my-settings/api-credentials?applicationId=application-denied",
@@ -459,7 +506,7 @@ test("application summary follows the design facts, headings and plain disable b
 	await expectCleanPage(page, errors);
 });
 
-// #3179 G4-26：签发 / 轮换应用凭证提交后，按钮在提交中用 aria-disabled 保持焦点，结果出现后焦点交给
+// #3179 G4-26：签发 / 登记轮换意图提交后，按钮在提交中用 aria-disabled 保持焦点，结果出现后焦点交给
 // 「应用凭证结果」标题；全程不落到 body。键盘 Enter 与点击两种方式都覆盖，两个视口都运行。
 for (const mode of ["keyboard", "click"] as const)
 	test(`issuing an application credential by ${mode} keeps focus off the body (G4-26)`, async ({
@@ -509,10 +556,11 @@ for (const mode of ["keyboard", "click"] as const)
 				expect(await activeElement()).toBe("h3:应用凭证结果");
 			}
 		};
-		await submit("签发应用凭证");
+		await submit("登记签发意图");
 		expect(api.commands).toHaveLength(1);
+		await page.getByRole("button", { name: "核对原交付状态" }).click();
 		await page.getByRole("button", { name: "使用此凭证 ID 轮换" }).click();
-		await submit("轮换应用凭证");
+		await submit("登记轮换意图");
 		expect(api.commands).toHaveLength(2);
 		expect(api.commands[1]?.body).toMatchObject({ operation: "rotate" });
 		await expectCleanPage(page, errors);
@@ -568,7 +616,7 @@ test("registering an application keeps focus on the pending button, then on the 
 	await expectCleanPage(page, errors);
 });
 
-// #3269 N8-3-09：「签发应用凭证」失败的提示在「应用管理」分区顶部、按钮在表单底部：失败提示出现后
+// #3269 N8-3-09：「登记签发意图」失败的提示在「应用管理」分区顶部、按钮在表单底部：失败提示出现后
 // 滚入视口（在吸顶顶栏之下）并接过焦点，不让焦点留在页底按钮上看不到原因。
 test("a failed application credential issue brings its failure into view and focuses it (N8-3-09)", async ({
 	page,
@@ -580,30 +628,32 @@ test("a failed application credential issue brings its failure into view and foc
 	);
 	const errors = trackPageErrors(page);
 	await fixture(page);
-	await page.route(/\/api\/v2\/applications\/[^/]+\/credentials$/, (route) =>
-		route.request().method() === "POST"
-			? route.fulfill({
-					status: 503,
-					json: {
-						schemaVersion: 1,
-						code: "DEPENDENCY_UNAVAILABLE",
-						message: "Controlled credential failure",
-						retryable: true,
-						traceId: "browser-credential-failure",
-					},
-				})
-			: route.fallback(),
+	await page.route(
+		/\/api\/v2\/applications\/[^/]+\/credential-material-deliveries$/,
+		(route) =>
+			route.request().method() === "POST"
+				? route.fulfill({
+						status: 503,
+						json: {
+							schemaVersion: 1,
+							code: "DEPENDENCY_UNAVAILABLE",
+							message: "Controlled credential failure",
+							retryable: true,
+							traceId: "browser-credential-failure",
+						},
+					})
+				: route.fallback(),
 	);
 	await page.goto(
 		`/my-settings/api-credentials?applicationId=${application.applicationId}`,
 	);
 	await page.getByLabel("接收主体 ID").fill("browser-recipient-1");
-	const issue = page.getByRole("button", { name: "签发应用凭证", exact: true });
+	const issue = page.getByRole("button", { name: "登记签发意图", exact: true });
 	await issue.focus();
 	await page.keyboard.press("Enter");
 	const section = page.getByRole("region", { name: "应用管理" });
 	const failure = section.getByRole("alert").first();
-	await expectFocusSettled(failure, "签发应用凭证失败");
+	await expectFocusSettled(failure, "登记签发意图失败");
 	const [box, topbar, height] = await Promise.all([
 		failure.boundingBox(),
 		page.locator(".platform-topbar").boundingBox(),

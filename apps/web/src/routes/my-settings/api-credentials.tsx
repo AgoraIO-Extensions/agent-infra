@@ -11,11 +11,12 @@ import {
 	useNarrowPersonalApiCredential,
 	useRevokePersonalApiCredential,
 } from "../../features/api-credentials/use-api-credentials.js";
+import { ApplicationCredentialReceiver } from "../../features/application-management/application-credential-receiver.js";
 import { ApplicationManagementScreen } from "../../features/application-management/application-management-screen.js";
 import {
 	useDisableOwnApplication,
-	useIssueOrRotateApplicationCredential,
 	useOwnApplication,
+	usePrepareCredentialDelivery,
 	useRegisterOwnApplication,
 } from "../../features/application-management/use-application-management.js";
 import { useApplicationSession } from "../../features/application-shell.js";
@@ -48,7 +49,7 @@ function ApiCredentialsRoute() {
 	});
 	const register = useRegisterOwnApplication();
 	const disable = useDisableOwnApplication();
-	const issueApplicationCredential = useIssueOrRotateApplicationCredential();
+	const prepareDelivery = usePrepareCredentialDelivery();
 	// 列表或应用读取 401 时经壳层重新确认会话；仍有效则解除锁定、重读两份读取（W-03，#3292 N9-3-04）。
 	const relogin = useSessionRecheck(() => {
 		void credentials.reload();
@@ -116,7 +117,6 @@ function ApiCredentialsRoute() {
 				revokeError={revoke.error}
 			/>
 			<ApplicationManagementScreen
-				key={identityKey}
 				headingRef={applicationHeading}
 				state={application.state}
 				onRetry={() => void application.refetch()}
@@ -139,13 +139,15 @@ function ApiCredentialsRoute() {
 					await application.refetch().catch(() => undefined);
 					return result;
 				}}
-				onIssueCredential={issueApplicationCredential.mutateAsync}
+				onIssueCredential={prepareDelivery.mutateAsync}
 				isRegistering={register.isPending}
 				isDisabling={disable.isPending}
-				isIssuingCredential={issueApplicationCredential.isPending}
-				actionError={
-					register.error ?? disable.error ?? issueApplicationCredential.error
-				}
+				isIssuingCredential={prepareDelivery.isPending}
+				actionError={register.error ?? disable.error ?? prepareDelivery.error}
+			/>
+			<ApplicationCredentialReceiver
+				userId={session.user.userId}
+				selectedApplicationId={requestedApplicationId}
 			/>
 		</main>
 	);

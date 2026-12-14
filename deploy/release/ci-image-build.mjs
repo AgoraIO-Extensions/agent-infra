@@ -7,6 +7,8 @@ import { pathToFileURL } from "node:url";
 import { parse } from "yaml";
 
 import { imageDockerfiles, imageNames, sha256 } from "./image-manifest.mjs";
+import { paseoDevelopmentBrowserDeclaration, paseoDevelopmentRoles } from "./ci-paseo-file-probe.mjs";
+import { browserBuildArgs } from "./standard-browser.mjs";
 
 export { imageNames };
 
@@ -89,13 +91,24 @@ async function build() {
     await mkdir(context);
     command("git", ["archive", "--format=tar", `--output=${archive}`, expected.commit]);
     command("tar", ["-xf", archive, "-C", context]);
-    const imageOption = process.argv.slice(3).find((value) => value.startsWith("--images="));
+    const options = process.argv.slice(3);
+    const imageOption = options.find((value) => value.startsWith("--images="));
+    const paseo = options.includes("--paseo-file-probes");
     assert.equal(
-      process.argv.length - 3,
-      imageOption === undefined ? 0 : 1,
-      "usage: ci-image-build.mjs build [--images=name,...]",
+      options.length,
+      Number(imageOption !== undefined) + Number(paseo),
+      "usage: ci-image-build.mjs build [--images=name,...] [--paseo-file-probes]",
     );
-    for (const name of selectedImageNames(imageOption)) {
+    const names = selectedImageNames(imageOption);
+    assert.ok(!paseo || names.includes("agent-runtime-host"));
+    const targets = names.map((name) => ({ name, dockerfile: imageDockerfiles[name] }));
+    if (paseo) {
+      for (const role of paseoDevelopmentRoles) {
+        targets.push({ name: `agent-runtime-${role}`, dockerfile: imageDockerfiles["agent-runtime-host"], role });
+      }
+    }
+    const declaration = paseo ? await paseoDevelopmentBrowserDeclaration() : undefined;
+    for (const { name, dockerfile, role } of targets) {
       const iid = join(temp, `${name}.id`);
       const cacheArgs = process.env.GITHUB_ACTIONS === "true"
         ? [
@@ -118,7 +131,8 @@ async function build() {
       command("docker", [
         ...buildCommand,
         "--file",
-        join(context, imageDockerfiles[name]),
+        join(context, dockerfile),
+        ...(role ? ["--target", role, "--platform", "linux/amd64", ...browserBuildArgs(declaration)] : []),
         "--build-arg",
         `SOURCE_COMMIT=${expected.commit}`,
         "--iidfile",
@@ -149,6 +163,7 @@ async function build() {
         diffIds: image.RootFS.Layers,
         os: image.Os,
         architecture: image.Architecture,
+        ...(role && { templateTarget: role }),
       });
       await writeFile(join(directory, "build.json"), `${JSON.stringify(manifest, null, 2)}\n`);
     }
