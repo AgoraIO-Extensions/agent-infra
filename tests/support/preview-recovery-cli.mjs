@@ -10,8 +10,8 @@ import {
 import { registerHooks, syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { appSourceExports } from "../../deploy/ack/app-executor.ts";
-import { applyPreviewHelm as applyProductionPreviewHelm } from "../../deploy/ack/preview-helm-write.ts";
 import { pack, unpack } from "../../deploy/ack/preflight-results.ts";
+import { applyPreviewHelm as applyProductionPreviewHelm } from "../../deploy/ack/preview-helm-write.ts";
 import { updateSlot } from "../../deploy/ack/preview-slot-writer.ts";
 import { previewCandidateAdoptionCoordinator } from "../../packages/model-catalog/src/preview-candidate-adoption.ts";
 
