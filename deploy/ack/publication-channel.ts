@@ -73,8 +73,17 @@ export function publicationCluster(kubeconfig: string, history: string): Cluster
 	return {
 		readRelease() {
 			const { version, info } = JSON.parse(helm("status", namespace, "-o", "json"));
-			if (info?.status !== "deployed") unavailable();
-			return release(version, info);
+			if (info?.status === "deployed") return release(version, info);
+			// #5590: a failed upgrade whose --atomic rollback also failed leaves only failed revisions above the
+			// deployed one, the last being Helm's copy of the deployed manifest. Deploy continues from that copy.
+			if (info?.status !== "failed") unavailable();
+			const history: Array<{ revision: number; status: string }> = JSON.parse(helm("history", namespace, "--max", "20", "-o", "json"));
+			const deployed = history.filter((entry) => entry.status === "deployed");
+			if (deployed.length !== 1 || history.at(-1)?.revision !== version ||
+				!history.every((entry) => entry.revision <= deployed[0].revision || entry.status === "failed")) unavailable();
+			const copy = release(version, info);
+			if (copy.manifest !== helm("get", "manifest", namespace, "--revision", String(deployed[0].revision))) unavailable();
+			return copy;
 		},
 		readArchive(expected) {
 			if (!Number.isSafeInteger(expected) || expected <= 0) unavailable();
