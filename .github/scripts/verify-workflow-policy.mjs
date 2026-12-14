@@ -40,9 +40,14 @@ const FULL_SHA_ACTION = /^[^@]+@[0-9a-f]{40}$/;
 const RUNNER_IMAGE = "ghcr.io/agoraio-extensions/agent-infra/ci-runner";
 const DEPLOY_RUNNER_DOCKERFILE = new URL("../../deploy/deploy-runner/Dockerfile", import.meta.url);
 const DEPLOY_TOOL_INSTALLER = new URL("../../deploy/ack/install-deploy-tools.sh", import.meta.url);
+const MIRROR_TOOL_INSTALLER = new URL("./install-mirror-tools.sh", import.meta.url);
 const DEPLOY_TOOL_ARCHIVES = [
   ["gh_sha", "https://github.com/cli/cli/releases/download/v2.103.3/gh_2.103.3_linux_amd64.tar.gz", "gh.tgz"],
   ["helm_diff_sha", "https://github.com/databus23/helm-diff/releases/download/v3.15.15/helm-diff-linux-amd64.tgz", "helm-diff.tgz"],
+];
+const MIRROR_TOOL_ARCHIVES = [
+  ["crane_sha", "https://github.com/google/go-containerregistry/releases/download/v0.22.1/go-containerregistry_Linux_x86_64.tar.gz", "mirror-crane.tgz"],
+  ["gh_sha", "https://github.com/cli/cli/releases/download/v2.105.0/gh_2.105.0_linux_amd64.tar.gz", "mirror-gh.tgz"],
 ];
 const RUNNER_IMAGE_PATHS = ["deploy/ci-runner/**", "deploy/deploy-runner/**", ".github/workflows/ci-runner-image.yml"];
 const RUNNER_IMAGE_STEPS = [
@@ -93,7 +98,7 @@ const RUNNER_IMAGE_STEPS = [
   },
 ];
 
-function validateDeployRunnerArchive(errors, workflows, dockerfile, installer) {
+function validateDeployRunnerArchive(errors, workflows, dockerfile, installer, mirrorInstaller) {
   const cache = "/opt/runner-action-archives";
   const repository = `${cache}/actions_upload-artifact`;
   const toolCache = "/opt/deploy-tool-archives";
@@ -102,8 +107,8 @@ function validateDeployRunnerArchive(errors, workflows, dockerfile, installer) {
     .filter((line) => line && (!line.startsWith("#") || /^#\s*[\w-]+\s*=/u.test(line)));
   const add = instructions[4];
   const source = add?.match(/^ADD --checksum=sha256:[0-9a-f]{64} --chown=0:0 --chmod=0444 https:\/\/codeload\.github\.com\/actions\/upload-artifact\/tar\.gz\/([0-9a-f]{40}) (\S+)$/u);
-  const toolAdds = DEPLOY_TOOL_ARCHIVES.map(([pin, url, name]) => {
-    const digest = installer.match(new RegExp(`^${pin}=([0-9a-f]{64})$`, "mu"))?.[1];
+  const archiveInstructions = (archives, install) => archives.map(([pin, url, name]) => {
+    const digest = install.match(new RegExp(`^${pin}=([0-9a-f]{64})$`, "mu"))?.[1];
     return digest && `ADD --checksum=sha256:${digest} --chown=0:0 --chmod=0444 ${url} ${toolCache}/${name}`;
   });
   if (!source || source[2] !== `${repository}/${source[1]}.tar.gz` ||
@@ -113,7 +118,8 @@ function validateDeployRunnerArchive(errors, workflows, dockerfile, installer) {
         "USER root",
         `RUN install -d -o root -g root -m 0555 ${cache} ${repository} ${toolCache}`,
         add,
-        ...toolAdds,
+        ...archiveInstructions(DEPLOY_TOOL_ARCHIVES, installer),
+        ...archiveInstructions(MIRROR_TOOL_ARCHIVES, mirrorInstaller),
         "USER runner",
       ])) {
     errors.push("Deploy runner image must add only the official checksum-pinned action and tool archives in their root-owned read-only caches");
@@ -685,7 +691,7 @@ function validateDeployProduction(errors, workflows) {
     errors.push("Deploy production must run only trusted main code on the credential-free deploy runner with OIDC and separate approval");
 }
 
-export function validateWorkflowDocuments(workflows, deployRunnerDockerfile = readFileSync(DEPLOY_RUNNER_DOCKERFILE, "utf8"), deployToolInstaller = readFileSync(DEPLOY_TOOL_INSTALLER, "utf8")) {
+export function validateWorkflowDocuments(workflows, deployRunnerDockerfile = readFileSync(DEPLOY_RUNNER_DOCKERFILE, "utf8"), deployToolInstaller = readFileSync(DEPLOY_TOOL_INSTALLER, "utf8"), mirrorToolInstaller = readFileSync(MIRROR_TOOL_INSTALLER, "utf8")) {
   const errors = [];
   if (Object.keys(workflows).sort().join("\0") !== REQUIRED_WORKFLOWS.join("\0")) {
     errors.push(`Expected workflows: ${REQUIRED_WORKFLOWS.join(", ")}`);
@@ -755,7 +761,7 @@ export function validateWorkflowDocuments(workflows, deployRunnerDockerfile = re
       !isDeepStrictEqual(runnerImageJob?.steps, RUNNER_IMAGE_STEPS) ||
       referencedSecrets(JSON.stringify(runnerImageJob)).length)
     errors.push("CI runner image must publish only trusted main on a hosted runner, retain CI verification, and test the separate deployment image before push");
-  validateDeployRunnerArchive(errors, workflows, deployRunnerDockerfile, deployToolInstaller);
+  validateDeployRunnerArchive(errors, workflows, deployRunnerDockerfile, deployToolInstaller, mirrorToolInstaller);
   const refresh = workflows["pr-gate-refresh.yml"];
   const refreshJob = refresh?.jobs?.refresh;
   const refreshStep = refreshJob?.steps?.find((step) => step.name === "Rerun PR Gate of the current head");
