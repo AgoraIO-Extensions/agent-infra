@@ -50,7 +50,8 @@ archive_dir="$tools/download"
 restore_dir=${DEPLOY_TOOL_RESTORE_DIR:-}
 restore_prefix="$RUNNER_TEMP/deploy-tool-restore-"
 if [[ -z "$profile" && "$restore_dir" == "$restore_prefix"* && "${restore_dir#"$restore_prefix"}" =~ ^[[:alnum:]]+$ && ! -L "$restore_dir" ]]; then
-	trap 'rm -rf -- "$restore_dir"' EXIT
+	# Cleanup is best-effort and must preserve the install status.
+	trap 'rm -rf -- "$restore_dir" 2>/dev/null || printf "%s\n" "Deploy tool artifact: cleanup failed" >&2 || :' EXIT
 	if { matches_archive "$restore_dir/gh.tgz" "$gh_sha" &&
 		matches_archive "$restore_dir/helm-diff.tgz" "$helm_diff_sha"; } 2>/dev/null; then
 		archive_dir=$restore_dir

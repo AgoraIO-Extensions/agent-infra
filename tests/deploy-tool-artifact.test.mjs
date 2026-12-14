@@ -164,13 +164,30 @@ test("downloads and exposes the two verified Plan archives from this attempt", (
 
 function install(
 	f,
-	{ directory = "", publish = "", profile = "", fetchFailure = "" } = {},
+	{
+		directory = "",
+		publish = "",
+		profile = "",
+		fetchFailure = "",
+		cleanupFailure = false,
+	} = {},
 ) {
 	const ack = join(f.dir, "ack");
 	mkdirSync(ack, { recursive: true });
 	const bin = join(f.dir, "bin");
 	mkdirSync(bin, { recursive: true });
 	writeFileSync(join(bin, "dpkg-deb"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+	writeFileSync(
+		join(bin, "rm"),
+		`#!/bin/bash
+	if [[ "$FIXTURE_CLEANUP_FAILURE" == 1 && "$3" == "$DEPLOY_TOOL_RESTORE_DIR" ]]; then
+		printf '%s: fixture permission denied\\n' "$3" >&2
+		exit 1
+	fi
+	exec /bin/rm "$@"
+	`,
+		{ mode: 0o755 },
+	);
 	writeFileSync(
 		join(bin, "tar"),
 		`#!/bin/bash
@@ -206,7 +223,7 @@ function install(
 		if printenv DEPLOY_TOOL_ARTIFACT_TOKEN >/dev/null; then return 99; fi
 		printf '%s\\n' "$1" >> "$FIXTURE_RELEASE_LOG"
 		local name=$(basename "$3")
-		[[ "$FIXTURE_FETCH_FAILURE" != "$name" ]] || return 1
+		[[ "$FIXTURE_FETCH_FAILURE" != "$name" ]] || return 42
 		if [[ -f "$FIXTURE_DIR/$name" ]]; then
 			cp "$FIXTURE_DIR/$name" "$3"
 		else
@@ -232,6 +249,7 @@ function install(
 			DEPLOY_TOOL_RESTORE_DIR: directory,
 			FIXTURE_RELEASE_LOG: releaseLog,
 			FIXTURE_FETCH_FAILURE: fetchFailure,
+			FIXTURE_CLEANUP_FAILURE: cleanupFailure ? "1" : "",
 			FIXTURE_DIR: f.dir,
 		},
 	});
@@ -358,6 +376,34 @@ test("installer treats a changed restored file as a full miss and cleans up", (t
 		githubRelease,
 	);
 	assert.ok(!readdirSync(f.temp).includes(result.directory.split("/").at(-1)));
+});
+
+test("restore cleanup failure preserves the fallback status and redacts the error", (t) => {
+	const f = fixture(t);
+	const directory = join(f.temp, "deploy-tool-restore-fixture");
+	mkdirSync(directory);
+	writeFileSync(join(directory, "gh.tgz"), f.gh);
+	writeFileSync(join(directory, "helm-diff.tgz"), "wrong checksum");
+	for (const [fetchFailure, expectedStatus] of [
+		["", 0],
+		["helm-diff.tgz", 42],
+	]) {
+		const fallback = install(f, {
+			directory,
+			fetchFailure,
+			cleanupFailure: true,
+		});
+		assert.equal(fallback.code, expectedStatus);
+		assert.deepEqual(
+			fallback.urls.filter((url) => githubRelease.includes(url)),
+			githubRelease,
+		);
+		assert.match(fallback.log, /Deploy tool artifact: cleanup failed/u);
+		assert.doesNotMatch(
+			fallback.log,
+			/fixture permission denied|deploy-tool-restore-fixture/u,
+		);
+	}
 });
 
 test("receiver and reduced installer profiles use their original tool sources", (t) => {
