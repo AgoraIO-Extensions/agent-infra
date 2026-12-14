@@ -16,3 +16,11 @@ export function previewNamespace(slot: PreviewSlot) {
 export function matchesInstalledPreviewSlot(value: unknown, slot: PreviewSlot) {
 	return value === slot || (slot === "p1" && value === undefined);
 }
+
+export function matchesPreviewCandidateInstallation(
+	target: { slot: string; clusterUid: string; namespaceUid: string; installationId: string },
+	installation: { slot: string; clusterUid: string; namespaceUid?: string; installationId?: string },
+) {
+	return target.slot === installation.slot && target.clusterUid === installation.clusterUid &&
+		target.namespaceUid === installation.namespaceUid && target.installationId === installation.installationId;
+}

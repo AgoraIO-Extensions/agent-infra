@@ -37,6 +37,7 @@ import {
 	reconcileProtectedPreviewSourceRun,
 	verifyDeliveredPreviewSourceChallenge,
 } from "../deploy/ack/preview-source-sampling.ts";
+import { BrowserCapabilityDeclarationV1Schema } from "../packages/contracts/src/runtime/browser-capability.ts";
 import { runtimeTlsFixture } from "./runtime-tls-fixture.ts";
 import { publisher } from "./support/preview-input-publisher.mjs";
 import {
@@ -556,6 +557,33 @@ test("the protected sampling command uses the original release, real TLS client 
 	const namespace = placement.namespace;
 	const registry = "registry.example.test";
 	const branch = "feature/p1";
+	const declaration = BrowserCapabilityDeclarationV1Schema.parse({
+		schemaVersion: 1,
+		capabilityVersion: 1,
+		operations: ["navigate"],
+		policy: {
+			allowedOrigins: [target.origin + "/"],
+			maxContexts: 1,
+			maxTabs: 1,
+			maxPages: 1,
+			maxViewportWidth: 640,
+			maxViewportHeight: 480,
+			maxConcurrentActions: 1,
+			maxDownloads: 0,
+			maxDownloadBytes: 0,
+			maxUploadBytes: 0,
+			maxScreenshotBytes: 0,
+			maxBrowserDurationMs: 60_000,
+			maxRetainedProfileBytes: 0,
+			navigationTimeoutMs: 500,
+			actionTimeoutMs: 500,
+			requireSideEffectConfirmation: true,
+			allowUserHandoff: false,
+		},
+	});
+	const declarationSha = createHash("sha256")
+		.update(JSON.stringify(declaration))
+		.digest("hex");
 	const env = {
 		...material.env,
 		GITHUB_SHA: executor,
@@ -569,6 +597,7 @@ test("the protected sampling command uses the original release, real TLS client 
 				slot: "p2",
 				branch,
 				source_sha: source,
+				browser_declaration: JSON.stringify(declaration),
 			},
 		}),
 	);
@@ -592,7 +621,7 @@ test("the protected sampling command uses the original release, real TLS client 
 		modelBinding: {
 			templateId: id,
 			imageDigest: digestOf("agent-runtime-" + id),
-			...(id === "claude" ? { transport: "paseo-sdk-pod" } : {}),
+			...(id === "opencode" ? { transport: "paseo-sdk-pod" } : {}),
 		},
 	}));
 	write("environments/p2/lane.json", {
@@ -624,10 +653,24 @@ test("the protected sampling command uses the original release, real TLS client 
 		operator: operatorIdentity.subject,
 		operatorUser: operatorIdentity.user,
 		operatorPublicKey: operatorIdentity.publicKey,
-		templates: ["claude"],
+		templates: ["claude", "opencode"],
 		controllerNamespace: "ingress-namespace",
 	});
-	write(".secrets/p2/config/worker/browser-conformance-candidate.json", {
+	const scopePath =
+		".secrets/p2/config/worker/browser-conformance-candidate.json";
+	const namedTarget = {
+		slot: "p2",
+		clusterUid,
+		namespaceUid: nsUid,
+		installationId: installId,
+		agentId: "approved-claude",
+		configurationRevision: 1,
+		templateId: "claude",
+		transport: "paseo-sdk-pod",
+		imageDigest: digestOf("agent-runtime-claude"),
+		browserDeclarationSha256: declarationSha,
+	};
+	const scope = {
 		schemaVersion: 1,
 		namespace,
 		source,
@@ -635,7 +678,9 @@ test("the protected sampling command uses the original release, real TLS client 
 		releaseRun: 71,
 		attempt: 1,
 		userIds: [operatorIdentity.subject],
-	});
+		claudePaseo: namedTarget,
+	};
+	write(scopePath, scope);
 	write(".secrets/p2/material/installation.json", {
 		schemaVersion: 1,
 		environment: "p2",
@@ -655,7 +700,7 @@ test("the protected sampling command uses the original release, real TLS client 
 					templateId: id,
 					imageRepository: registry + "/project/preview/p2/agent-runtime-" + id,
 					imageDigest: digestOf("agent-runtime-" + id),
-					...(id === "claude" ? { transport: "paseo-sdk-pod" } : {}),
+					...(id === "opencode" ? { transport: "paseo-sdk-pod" } : {}),
 				})),
 			) +
 			";",
@@ -716,8 +761,18 @@ test("the protected sampling command uses the original release, real TLS client 
 	publication.prepare.display_title = "preview-images | p2";
 	Object.assign(
 		publication.files.get(publication.prepareArtifacts[0].id).value,
-		{ slot: "p2", previewSlot: "p2" },
+		{ slot: "p2", previewSlot: "p2", browserDeclarationSha256: declarationSha },
 	);
+	for (const row of publication.rows) {
+		if (
+			[
+				"agent-runtime-claude",
+				"agent-runtime-opencode",
+				"agent-runtime-pi",
+			].includes(row.name)
+		)
+			row.browserDeclarationSha256 = declarationSha;
+	}
 	publication.receipt.previewSlot = "p2";
 	await publication.execute();
 	assert.deepEqual(publication.dispatches, []);
@@ -752,7 +807,12 @@ else process.exit(1);
 		uid: "route-object",
 		resourceVersion: "8",
 	};
-	const { objects, kube } = fakePlacementKube((args, raw) => {
+	let namedLookups = 0;
+	const {
+		objects,
+		kube,
+		requests: kubeActions,
+	} = fakePlacementKube((args, raw) => {
 		const [action, kind, name] = args;
 		if (action === "auth") return "yes";
 		if (action === "create" && kind === "-n" && name === namespace + "-logs") {
@@ -766,6 +826,39 @@ else process.exit(1);
 			args.includes("jsonpath={.metadata.uid}")
 		)
 			return clusterUid;
+		if (
+			action === "get" &&
+			kind === "namespace" &&
+			name === namespace &&
+			args.includes("jsonpath={.metadata.uid}")
+		)
+			return nsUid;
+		if (
+			action === "get" &&
+			kind === "pods" &&
+			args.some((arg) => arg.includes("component=platform-api"))
+		)
+			return JSON.stringify({
+				items: [
+					{
+						metadata: { namespace, name: "current-api" },
+						status: { conditions: [{ type: "Ready", status: "True" }] },
+					},
+				],
+			});
+		if (action === "exec") {
+			assert.deepEqual(args.slice(-3, -1), [
+				namedTarget.agentId,
+				namedTarget.templateId,
+			]);
+			namedLookups++;
+			return JSON.stringify({
+				revision: namedTarget.configurationRevision,
+				kind: "standard",
+				templateId: namedTarget.templateId,
+				imageDigest: namedTarget.imageDigest,
+			});
+		}
 		if (action === "create" && kind === "--dry-run=server")
 			throw Object.assign(new Error("denied"), {
 				stderr: "P2_SOURCE_SAMPLE_SCOPE",
@@ -915,8 +1008,10 @@ else process.exit(1);
 			);
 		},
 		samplingNetwork: {
-			execute(tool) {
+			execute(tool, args) {
 				if (tool === "git") return source;
+				if (tool === "helm" && args.includes("values"))
+					return JSON.stringify({ configuration: { api: {} } });
 				if (tool === "helm")
 					return JSON.stringify([
 						{
@@ -954,6 +1049,7 @@ else process.exit(1);
 		},
 	};
 	await deployPreview(writerEnv, writerIo);
+	assert.ok(namedLookups >= 2);
 	const readJournal = (args) => {
 		assert.equal(args[1], "secret");
 		const entry = retained.find((item) => item.metadata.name === args[2]);
@@ -970,6 +1066,17 @@ else process.exit(1);
 		journal.find((row) => row.binding?.kind === "runner").binding.requestPath,
 	]);
 	const terminal = journal.find((row) => row.phase === "placement-terminal");
+	assert.deepEqual(
+		journal
+			.filter((row) => row.phase === "placement-terminal")
+			.map((row) => row.template),
+		["claude", "opencode"],
+	);
+	assert.equal(
+		journal.find((row) => row.phase === "sampling-binding")
+			.candidateBrowserDeclarationSha256,
+		declarationSha,
+	);
 	assert.equal(terminal.status, "Succeeded");
 	assert.equal(
 		terminal.imageID,
@@ -1147,6 +1254,11 @@ else process.exit(1);
 	assert.equal(
 		receipt.observations.find((row) => row.kind === "sandbox").template,
 		"claude",
+	);
+	assert.ok(
+		receipt.observations.some(
+			(row) => row.kind === "sandbox" && row.template === "opencode",
+		),
 	);
 	assert.equal(
 		receipt.observations.find((row) => row.kind === "outside").address,
@@ -1341,6 +1453,75 @@ process.stdout.write(responses[key]);
 	missingStart = false;
 	restart = true;
 	assert.throws(reconcile, /PREVIEW_SOURCE_LOG_INVALID/u);
+	const pendingEvent = readFileSync(material.event);
+	const fixedRequests = requestPaths.length;
+	const fixedCreates = kubeActions.filter(
+		(action) => action === "create",
+	).length;
+	for (const [field, value] of Object.entries({
+		slot: "p3",
+		clusterUid: "99999999-9999-9999-9999-999999999999",
+		namespaceUid: "99999999-9999-9999-9999-999999999999",
+		installationId: "99999999-9999-9999-9999-999999999999",
+		browserDeclarationSha256: "f".repeat(64),
+	})) {
+		write(scopePath, {
+			...scope,
+			claudePaseo: { ...namedTarget, [field]: value },
+		});
+		const wrongSource = material.commit();
+		const wrongEnv = {
+			...writerEnv,
+			GITHUB_RUN_ID: "45",
+			PREVIEW_PRIVATE_SHA: wrongSource,
+			GITHUB_OUTPUT: join(work, `rejected-${field}`),
+		};
+		assert.throws(
+			() =>
+				execFileSync(
+					process.execPath,
+					["deploy/ack/preview-deployment-inputs.ts", "precheck"],
+					{ env: wrongEnv, stdio: "pipe" },
+				),
+			/PREVIEW_INPUT_PUBLICATION_FAILED/u,
+		);
+	}
+	write(scopePath, {
+		...scope,
+		claudePaseo: { ...namedTarget, imageDigest: `sha256:${"f".repeat(64)}` },
+	});
+	const wrongDigest = material.commit();
+	const wrongImageEnv = {
+		...writerEnv,
+		GITHUB_RUN_ID: "45",
+		PREVIEW_PRIVATE_SHA: wrongDigest,
+		GITHUB_OUTPUT: join(work, "wrong-image-precheck"),
+	};
+	execFileSync(
+		process.execPath,
+		["deploy/ack/preview-deployment-inputs.ts", "precheck"],
+		{ env: wrongImageEnv },
+	);
+	wrongImageEnv.PREVIEW_SITE_PRECHECK = readFileSync(
+		wrongImageEnv.GITHUB_OUTPUT,
+		"utf8",
+	)
+		.trim()
+		.slice("site_precheck=".length);
+	publishInputs(wrongImageEnv);
+	await assert.rejects(
+		deployPreview(wrongImageEnv, writerIo),
+		/PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID/u,
+	);
+	assert.equal(requestPaths.length, fixedRequests);
+	// The rejected writer can preserve diagnostics, but cannot create a candidate or reach its admission probe.
+	assert.equal(
+		kubeActions.filter((action) => action === "create").length,
+		fixedCreates + 1,
+	);
+	assert.equal(objects.size, 0);
+	write(scopePath, scope);
+	writeFileSync(material.event, pendingEvent);
 	const capacityFile = material.file(
 		".secrets/p2/config/worker/session-capacity.json",
 	);
@@ -1356,9 +1537,9 @@ process.stdout.write(responses[key]);
 	const badInput = material.commit();
 	const badEnv = {
 		...writerEnv,
-		GITHUB_RUN_ID: "43",
+		GITHUB_RUN_ID: "46",
 		PREVIEW_PRIVATE_SHA: badInput,
-		PREVIEW_SITE_PRECHECK: `43/1/sample/${badInput}/71/1`,
+		PREVIEW_SITE_PRECHECK: `46/1/sample/${badInput}/71/1`,
 		GITHUB_OUTPUT: join(work, "precheck-rejected"),
 	};
 	execFileSync(
@@ -1392,7 +1573,7 @@ export const workloadInput = { policy: { ...${JSON.stringify(selectors)}, native
 	const protectedWorkerEnv = {
 		...writerEnv,
 		PREVIEW_PRIVATE_SHA: protectedInput,
-		GITHUB_RUN_ID: "44",
+		GITHUB_RUN_ID: "47",
 		GITHUB_OUTPUT: join(work, "precheck-projected-network"),
 	};
 	execFileSync(

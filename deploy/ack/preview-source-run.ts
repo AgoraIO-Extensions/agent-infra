@@ -12,11 +12,12 @@ import { deployedPreviewRevision, type PreviewInstallationSlot } from "./preview
 import { recoverPreviewSourcePlacement, renderPreviewSourcePlacement, requirePreviewSourceAdmission, samplePreviewPlacement } from "./preview-source-placement.ts";
 import { previewSamplingOrigin, probePreviewPlatformHealth } from "./preview-source-probe.ts";
 import { bindPreviewSourceSample, readPreviewSamplingRoute, readPreviewSourceRunRecords } from "./preview-source-sampling.ts";
-import { inlinePreviewWorkerNetwork, previewImagePullContext, projectPreviewPlacementTokens, projectPreviewRoleConfiguration, readPreviewInput } from "./preview-render-values.ts";
+import { inlinePreviewWorkerNetwork, previewClaudePaseoCandidate, previewClaudePaseoDeclarationVerifier, previewImagePullContext, projectPreviewPlacementTokens, projectPreviewRoleConfiguration, readPreviewInput } from "./preview-render-values.ts";
 import { matchesInstalledPreviewSlot, previewSlot } from "./preview-slot.ts";
 import { completedAttempt } from "./preview-slot-writer.ts";
-import { previewTemplateBindings } from "./preview-template-inputs.ts";
+import { previewClaudePaseoBinding, previewTemplateBindings } from "./preview-template-inputs.ts";
 import { validatePreviewCapacity } from "./preview-material.ts";
+import { verifyPreviewClaudePaseoTarget } from "./preview-verify.ts";
 
 type Kube = (args: string[], input?: string) => string;
 const invalid = "PREVIEW_SOURCE_SAMPLING_TARGET_INVALID";
@@ -64,7 +65,7 @@ async function resolveSampleAddresses(origin: string) {
 	return addresses;
 }
 
-export async function samplePreviewBrowserSources({ slot, app, release, executor, kube, run, runner, runnerEnvironment, journal, external }: {
+export async function samplePreviewBrowserSources({ slot, app, release, executor, kube, run, runner, runnerEnvironment, browserDeclaration, journal, external }: {
 	slot: PreviewInstallationSlot;
 	app: string;
 	release: Parameters<typeof previewImagePullContext>[1];
@@ -73,6 +74,7 @@ export async function samplePreviewBrowserSources({ slot, app, release, executor
 	run: { runId: string; attempt: string };
 	runner?: string;
 	runnerEnvironment?: string;
+	browserDeclaration?: unknown;
 	journal: (entry: object) => void;
 	external?: {
 		execute: (tool: string, args: string[]) => string;
@@ -105,6 +107,21 @@ export async function samplePreviewBrowserSources({ slot, app, release, executor
 	const actual = readPreviewSamplingInstallation(kube, target);
 	assert(completedAttempt(actual.installedRun, actual.installedAttempt, external?.execute, selected, true), invalid);
 	assert(release.source.releaseRun === sampling.scopeReleaseRun && release.source.attempt === sampling.scopeReleaseAttempt, invalid);
+	const named = sampling.claudePaseo === undefined ? undefined : await previewClaudePaseoCandidate({
+		schemaVersion: 1, namespace, source: sourceSha, releaseRun: sampling.scopeReleaseRun,
+		attempt: sampling.scopeReleaseAttempt, validUntil: sampling.scopeExpiresAt,
+		userIds: [sampling.operator], claudePaseo: sampling.claudePaseo,
+	}, { ...target, source: sourceSha, releaseRun: release.source.releaseRun, attempt: release.source.attempt,
+		imageDigest: digests.get("agent-runtime-claude") });
+	const execute = external?.execute ?? ((tool, args) => execFileSync(tool, args, { encoding: "utf8", stdio: "pipe", timeout: 60_000 }));
+	const checkCandidateTarget = () => {
+		if (named) verifyPreviewClaudePaseoTarget(named, lane.release, kube,
+			args => execute("helm", ["--kubeconfig", slot.kubeconfig, ...args]));
+	};
+	if (named) {
+		const verifyDeclaration = await previewClaudePaseoDeclarationVerifier();
+		verifyDeclaration(browserDeclaration, named.claudePaseo.browserDeclarationSha256);
+	}
 	const checkInstallation = () => assert(deployedPreviewRevision(slot, external?.execute) === revision &&
 		isDeepStrictEqual(readPreviewSamplingInstallation(kube, target), actual), invalid);
 	const checkCurrent = () => {
@@ -140,12 +157,13 @@ export async function samplePreviewBrowserSources({ slot, app, release, executor
 			role, tokens, scope, digests);
 	const [api, worker] = await Promise.all([readRole("api"), readRole("worker")]);
 	const compute = codexAcsPlacementV1(installedWorker, namespace);
-	const templates = previewTemplateBindings({ api, worker, images, settings, capacity, compute })
-		.filter(binding => sampling.templates.includes(binding.id));
+	const bindings = previewTemplateBindings({ api, worker, images, settings, capacity, compute });
+	const paseo = previewClaudePaseoBinding(bindings, named?.claudePaseo);
+	const templates = bindings.filter(binding => sampling.templates.includes(binding.id))
+		.map(binding => binding.id === "claude" && paseo ? paseo : binding);
 	assert(templates.length === sampling.templates.length &&
 		templates.every(item => item.transport === "paseo-sdk-pod"), invalid);
-	const readRef = external?.execute ?? ((tool, args) => execFileSync(tool, args, { encoding: "utf8", stdio: "pipe" }));
-	assert(readRef("git", ["-C", app, "rev-parse", "--verify", "HEAD"]).trim() === sourceSha, invalid);
+	assert(execute("git", ["-C", app, "rev-parse", "--verify", "HEAD"]).trim() === sourceSha, invalid);
 	const addresses = await (external?.resolve ?? resolveSampleAddresses)(target.origin);
 	const tokenTarget = { run: run.runId, attempt: run.attempt, origin: target.origin, controllerPodUid: "" };
 	const placementFor = (template: typeof templates[number]) => ({
@@ -177,12 +195,15 @@ export async function samplePreviewBrowserSources({ slot, app, release, executor
 		throw new Error("PREVIEW_SOURCE_OPERATION_UNCONFIRMED");
 	}
 	checkCurrent();
+	checkCandidateTarget();
 	assert(local.items.length === 0, "PREVIEW_SOURCE_OPERATION_UNCONFIRMED");
 	journal({ phase: "sampling-binding", ...target, controllerNamespace: sampling.controllerNamespace,
 		scopeExpiresAt: sampling.scopeExpiresAt, scopeReleaseRun: sampling.scopeReleaseRun, scopeReleaseAttempt: sampling.scopeReleaseAttempt,
 		operatorIdentity: { subject: sampling.operator, publicKey: sampling.operatorPublicKey, user: sampling.operatorUser },
 		...actual, run: run.runId, attempt: run.attempt, executor, sourceSha, runner, instance: hostname(),
 		workerNetworkConfigSha256: networkSha, workerUid: installedWorker.metadata.uid,
+		...(named && { candidateImageDigest: named.claudePaseo.imageDigest,
+			candidateBrowserDeclarationSha256: named.claudePaseo.browserDeclarationSha256 }),
 		runnerPool: "agent-infra-deploy", addresses });
 	for (const endpoint of addresses) {
 		checkCurrent();
@@ -207,6 +228,7 @@ export async function samplePreviewBrowserSources({ slot, app, release, executor
 		}
 	}
 	checkCurrent();
+	checkCandidateTarget();
 	const readbackWorker = readWorker();
 	assert(readbackWorker.metadata?.uid === installedWorker.metadata.uid && readbackWorker.metadata?.resourceVersion === installedWorker.metadata.resourceVersion,
 		"PREVIEW_SOURCE_EFFECTIVE_EGRESS_UNCONFIRMED");

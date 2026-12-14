@@ -5,7 +5,7 @@ import { join, sep } from "node:path";
 import { privateBytes } from "./private-input.ts";
 import { loadPreviewLane, type PreviewInstallationSlot } from "./preview-installation.ts";
 import { installedManifestImages } from "./preview-release.ts";
-import { matchesInstalledPreviewSlot, previewSlot } from "./preview-slot.ts";
+import { matchesInstalledPreviewSlot, matchesPreviewCandidateInstallation, previewSlot } from "./preview-slot.ts";
 
 const templateIds = ["codex", "claude", "opencode", "pi"];
 const roles = ["api", "worker"] as const;
@@ -153,7 +153,7 @@ export function inlinePreviewWorkerNetwork(network: string, readCapacity: () => 
 	return "const sessionCapacity = " + JSON.stringify({ modelEgress, dnsEgress, workspaceSnapshotEgress }) + ";" + network.slice(capacityImport.length);
 }
 
-async function previewClaudePaseoCandidate(
+export async function previewClaudePaseoCandidate(
 	raw: unknown, input: { slot: string; clusterUid: string; namespace: string; installationId?: string; namespaceUid?: string;
 		source: string; releaseRun?: number; attempt?: number; imageDigest?: string }, now = Date.now(),
 ) {
@@ -165,10 +165,18 @@ async function previewClaudePaseoCandidate(
 	const scope = parsed.data;
 	const target = parsed.data.claudePaseo;
 	assert(scope.namespace === input.namespace && scope.source === input.source && scope.validUntil > now &&
-		target.slot === input.slot && target.clusterUid === input.clusterUid && target.installationId === input.installationId &&
-		target.namespaceUid === input.namespaceUid && scope.releaseRun === input.releaseRun && scope.attempt === input.attempt &&
+		matchesPreviewCandidateInstallation(target, input) && scope.releaseRun === input.releaseRun && scope.attempt === input.attempt &&
 		target.imageDigest === input.imageDigest && new Set(scope.userIds).size === scope.userIds.length, invalid);
 	return { ...scope, claudePaseo: target };
+}
+
+export async function previewClaudePaseoDeclarationVerifier() {
+	const { BrowserCapabilityDeclarationV1Schema } = await import("../../packages/contracts/src/runtime/browser-capability.ts");
+	return (value: unknown, expected: string) => {
+		const declaration = BrowserCapabilityDeclarationV1Schema.safeParse(JSON.parse(typeof value === "string" && value ? value : "null"));
+		assert(declaration.success && createHash("sha256").update(JSON.stringify(declaration.data)).digest("hex") === expected,
+			"PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID");
+	};
 }
 
 export async function readExpiredPreviewClaudePaseoScope(bytes: Buffer) {

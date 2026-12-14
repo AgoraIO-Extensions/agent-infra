@@ -8,6 +8,7 @@ import { isDeepStrictEqual } from "node:util";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { parseNetworkPolicyDeploymentConfigV1 } from "../../packages/platform-core/src/workload-network-policy.ts";
 import { prefixPattern } from "../release/image-mirror.ts";
+import { previewBrowserBinding } from "../release/standard-browser.mjs";
 import { dispatchSha } from "./app-executor.ts";
 import { deploymentRepositoryHistory } from "./deployment-repository-history.ts";
 import { oidcKubeconfig } from "./github-oidc-credential.ts";
@@ -17,7 +18,7 @@ import { piCheckpointSqlKey, piCheckpointSqlPath } from "./pi-checkpoint-readonl
 import { parsePreviewBrowserSite, precheckBrowserSite } from "./preview-browser-acceptance-site.ts";
 import { browserOperatorKeyIdentity } from "./preview-browser-operator.ts";
 import { previewRecoveryBinding } from "./preview-recovery-input.ts";
-import { previewNamespace, previewSlot, type PreviewSlot } from "./preview-slot.ts";
+import { matchesPreviewCandidateInstallation, previewNamespace, previewSlot, type PreviewSlot } from "./preview-slot.ts";
 
 const repository = "AgoraIO-Extensions/agent-infra";
 const control = "agent-infra-preview-control";
@@ -453,6 +454,15 @@ function packSourceSamplingInputs(data: ReturnType<typeof previewData>, slot: Pr
 	const candidate = data.read(`.secrets/${slot}/config/worker/browser-conformance-candidate.json`);
 	check(candidate);
 	const scope = verifyBrowserCandidate(candidate, previewNamespace(slot), sourceSha, env, false);
+	const named = scope.claudePaseo;
+	if (named) {
+		const { inputs } = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH!, "utf8"));
+		check(matchesPreviewCandidateInstallation(named, { slot, clusterUid: lane.cluster.kubeSystemUid,
+			installationId: installation.installationId, namespaceUid: installation.namespaceUid }) &&
+			previewBrowserBinding(inputs?.browser_declaration, slot) === named.browserDeclarationSha256 &&
+			new Set(scope.userIds).size === scope.userIds.length &&
+			!data.contains(`environments/${slot}/operator/single-agent-template-release.json`));
+	}
 	check(typeof settings.operator === "string" && scope.userIds.includes(settings.operator) &&
 		typeof settings.operatorPublicKey === "string" && settings.operatorPublicKey.length <= 1024 &&
 		/^-----BEGIN PUBLIC KEY-----\r?\n[A-Za-z0-9+/=\r\n]+-----END PUBLIC KEY-----\s*$/u.test(settings.operatorPublicKey) &&
@@ -464,7 +474,7 @@ function packSourceSamplingInputs(data: ReturnType<typeof previewData>, slot: Pr
 		settings.templates.every((template: string) => ["claude", "opencode"].includes(template)) &&
 		Object.keys(settings).sort().join(",") === "controllerNamespace,operator,operatorPublicKey,operatorUser,templates");
 	files[operatorPath] = Buffer.from(JSON.stringify({ ...settings, scopeExpiresAt: scope.validUntil,
-		scopeReleaseRun: scope.releaseRun, scopeReleaseAttempt: scope.attempt })).toString("base64");
+		scopeReleaseRun: scope.releaseRun, scopeReleaseAttempt: scope.attempt, ...(named && { claudePaseo: named }) })).toString("base64");
 	return { bytes: packedInputs(files, slot), releaseRun: scope.releaseRun, releaseAttempt: scope.attempt };
 }
 
@@ -534,8 +544,8 @@ function publishableInputs(data: ReturnType<typeof previewData>, slot: PreviewSl
 		const scope = read(paths.secrets + workerCandidate);
 		if (scope) {
 			const candidate = verifyBrowserCandidate(scope, lane.namespace, sourceSha, env, !replacing && !recovery).claudePaseo;
-			if (candidate) check(!replacing && candidate.slot === slot && candidate.clusterUid === lane.cluster?.kubeSystemUid &&
-				candidate.installationId === identity.installationId && candidate.namespaceUid === identity.namespaceUid &&
+			if (candidate) check(!replacing && matchesPreviewCandidateInstallation(candidate, { slot, clusterUid: lane.cluster?.kubeSystemUid,
+				installationId: identity.installationId, namespaceUid: identity.namespaceUid }) &&
 				!data.contains(environment + "operator/single-agent-template-release.json"));
 		}
 

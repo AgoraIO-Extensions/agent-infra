@@ -322,10 +322,12 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 			writeRelease(releaseFile, original.PREVIEW_RELEASE ?? "", inputs.branch, inputs.sourceSha, lane.images, inputs.slot);
 			buildPreflight(checkout, original);
 			const { samplePreviewBrowserSources } = await import(pathToFileURL(join(checkout, "deploy/ack/preview-source-run.ts")).href);
+			const { inputs: requested } = JSON.parse(readFileSync(original.GITHUB_EVENT_PATH!, "utf8"));
 			const receipt = await samplePreviewBrowserSources({
 				slot, app: app.root, release: JSON.parse(readFileSync(releaseFile, "utf8")), executor: dispatch, kube,
 				run: previewRun(original.GITHUB_RUN_ID, original.GITHUB_RUN_ATTEMPT),
 				runner: original.RUNNER_NAME, runnerEnvironment: original.RUNNER_ENVIRONMENT,
+				browserDeclaration: requested.browser_declaration,
 				external: io.samplingNetwork,
 				journal: (entry: object) => appendFileSync(fd, JSON.stringify(entry) + "\n"),
 			});
@@ -503,7 +505,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 					: undefined;
 				const checkCandidate = await (async () => {
 					if (!claudePaseo || !candidateBytes) return () => {};
-					const { BrowserCapabilityDeclarationV1Schema } = await import(pathToFileURL(join(checkout, "packages/contracts/src/runtime/browser-capability.ts")).href);
+					const verifyDeclaration = await candidateMaterial.previewClaudePaseoDeclarationVerifier();
 					const { verifyPreviewClaudePaseoTarget } = await import(pathToFileURL(join(checkout, "deploy/ack/preview-verify.ts")).href);
 					const { namespaceUid, installationId, browserDeclarationSha256 } = claudePaseo.claudePaseo;
 					const invalid = "PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID";
@@ -511,7 +513,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 						assertMaterialsCurrent?.();
 						assertEvidenceCurrent();
 						const requested = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH!, "utf8")).inputs;
-						const declaration = BrowserCapabilityDeclarationV1Schema.safeParse(JSON.parse(requested.browser_declaration || "null"));
+						verifyDeclaration(requested.browser_declaration, browserDeclarationSha256);
 						const installation = JSON.parse(candidateBytes(join(laneRoot, ".secrets", inputs.slot, "material/installation.json")).toString("utf8"));
 						const live = readNamespace();
 						assert(!inputs.replace && !recovery && live?.uid === namespaceUid && !live.deletionTimestamp &&
@@ -519,8 +521,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 							live.labels["agent-infra.agora.io/preview-status"] === "ready" &&
 							installation.installationId === installationId && installation.namespaceUid === namespaceUid &&
 							installation.environment === inputs.slot && installation.namespace === namespace &&
-							originalScope && realpathSync(candidateFile) === candidateFile && candidateBytes(candidateFile).equals(originalScope) &&
-							declaration.success && createHash("sha256").update(JSON.stringify(declaration.data)).digest("hex") === browserDeclarationSha256, invalid);
+							originalScope && realpathSync(candidateFile) === candidateFile && candidateBytes(candidateFile).equals(originalScope), invalid);
 						verifyPreviewClaudePaseoTarget(claudePaseo, lane.release, kube, helm);
 					};
 				})();
