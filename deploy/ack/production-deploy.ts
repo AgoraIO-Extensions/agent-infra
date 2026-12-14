@@ -1816,12 +1816,20 @@ function preflightManifest(context: Context, manifest: string): void {
 	}
 }
 
-async function prepareProductionImageCaches(context: Context, planned?: Receipt) {
+async function prepareProductionImageCaches(context: Context, planned?: Receipt): Promise<{ manifest?: string; confirm?: () => void }> {
+	const planMoved = () => new DeployError("DEPLOY_IMAGE_CACHE_PLAN_MOVED", "production ImageCache selection changed after Plan");
+	const omitPreparation = (manifest?: string) => {
+		if (planned?.imageCachePreparation) throw planMoved();
+		return { manifest };
+	};
+	const schemaPath = join(context.env.AGENT_INFRA_CHART_DIR!, "values.schema.json");
+	if (!existsSync(schemaPath)) return omitPreparation();
+	const schema = JSON.parse(readFileSync(schemaPath, "utf8"));
+	if (!schema.properties?.imageCaches?.properties?.productionPrewarm) return omitPreparation();
+
 	const scope = context.lane!;
 	const revision = context.selectedRevision!;
 	const manifest = join(context.work, "preflight-worker.yaml");
-	const schema = JSON.parse(readFileSync(join(context.env.AGENT_INFRA_CHART_DIR!, "values.schema.json"), "utf8"));
-	const supported = Boolean(schema.properties?.imageCaches?.properties?.productionPrewarm);
 	const existing = context.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE;
 	const companion = existing ? JSON.parse(readFileSync(existing, "utf8")) : {};
 	const overlay = join(context.work, "production-prewarm-values.json");
@@ -1829,7 +1837,7 @@ async function prepareProductionImageCaches(context: Context, planned?: Receipt)
 		writeFileSync(overlay, JSON.stringify({ ...companion, imageCaches: { ...companion.imageCaches, productionPrewarm } }), { mode: 0o600 });
 		context.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE = overlay;
 	};
-	if (supported) useOverlay({ inspect: true });
+	useOverlay({ inspect: true });
 	try {
 		preflightManifest(context, manifest);
 	} finally {
@@ -1837,10 +1845,12 @@ async function prepareProductionImageCaches(context: Context, planned?: Receipt)
 		else delete context.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE;
 	}
 	const candidate = readFileSync(manifest, "utf8");
+	// No ImageCache inputs were emitted. Reuse the rendered Worker for the existing preflight.
+	if (!/^# agent-infra-image-cache-inputs: /mu.test(candidate)) return omitPreparation(manifest);
 	prepareExecutorYaml(context);
 	const { planProductionImageCache } = await import("./production-image-cache.ts");
 	const select = () => planProductionImageCache({
-		scope, revision, candidate, supported, baseValues: context.liveValues,
+		scope, revision, candidate, supported: true, baseValues: context.liveValues,
 		compatibilityOnly: planned?.imageCachePreparation?.mode === "unknown",
 		baseline: () => releaseManifest(context, revision),
 		liveStrict: () => {
@@ -1869,7 +1879,7 @@ async function prepareProductionImageCaches(context: Context, planned?: Receipt)
 		throw new DeployError("DEPLOY_IMAGE_CACHE_CONFLICT", "a historical production ImageCache has conflicting identity or spec");
 	if (context.phase === "apply" && (planned?.imageCachePreparation || report.sha256) &&
 		!isDeepStrictEqual(planned?.imageCachePreparation, report))
-		throw new DeployError("DEPLOY_IMAGE_CACHE_PLAN_MOVED", "production ImageCache selection changed after Plan");
+		throw planMoved();
 	return {
 		manifest,
 		confirm() {
@@ -2553,7 +2563,7 @@ async function apply(context: Context): Promise<void> {
 		}
 		confirmDeploymentMain(context);
 		confirmEvaluationInput(context);
-		cache?.confirm();
+		cache?.confirm?.();
 	};
 	try {
 		if (command === "rollback") {
@@ -2642,7 +2652,7 @@ async function apply(context: Context): Promise<void> {
 				"kubectl --request-timeout=30s -n agent-infra get events --field-selector type=Warning --sort-by=.lastTimestamp --no-headers 2>&1 | tail -25 | cut -c1-400; done"],
 			{ env: context.env, stdio: ["ignore", watchFd, watchFd] });
 			try {
-				cache.confirm();
+				cache.confirm?.();
 				required(context, "deploy", ["deploy"]);
 			} finally {
 				watcher.kill("SIGTERM");
