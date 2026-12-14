@@ -258,37 +258,108 @@ test("consecutive upgrades use the stored historical selection and deduplicate e
 	);
 });
 
-test("an explicit old pair stays in the manifest when its historical cache is absent", () => {
+test("an explicit old pair carries through upgrades without becoming automatic reuse evidence", () => {
 	const [historical] = history;
 	assert(historical);
 	const templates = [...current, historical];
-	const baseValues = values(templates, current, oldWorker, 1);
-	const baseline = render(baseValues);
-	const candidateValues = values(templates, current, newWorker, 1);
-	candidateValues.imageCaches.retainedGroups = [
-		[historical, oldWorker],
-		...retainedGroups.slice(1),
-	];
-	const candidate = render(candidateValues, { inspect: true });
-	const plan = planProductionImageCache({
+	const explicitOldPair = [historical, oldWorker];
+	let baseValues: ReturnType<typeof values> & {
+		imageCaches: { productionPrewarm?: PrewarmValues };
+	} = values(templates, current, oldWorker, 1);
+	let baseline = render(baseValues);
+	for (const revision of [172, 173, 174]) {
+		const candidateValues = values(
+			templates,
+			current,
+			ref("worker", revision - 170),
+			1,
+		);
+		candidateValues.imageCaches.retainedGroups = [
+			explicitOldPair,
+			...retainedGroups.slice(1),
+		];
+		const plan = planProductionImageCache({
+			scope,
+			revision,
+			baseline: () => baseline,
+			baseValues,
+			candidate: render(candidateValues, { inspect: true }),
+			supported: true,
+			inventory: () =>
+				inventory(baseline, revision === 172 ? [historical] : []),
+		});
+		assert(plan.values);
+		assert.deepEqual(plan.values.historical, {});
+		const selected = render(candidateValues, plan.values);
+		assert.deepEqual(
+			caches(selected).find((cache) => cache.spec.images[0] === historical)
+				?.spec.images,
+			explicitOldPair,
+		);
+		assert.deepEqual(
+			plan.receipt(selected).history,
+			{ retained: 0, notPrewarmed: 0 },
+			`base revision ${revision}`,
+		);
+		baseValues = {
+			...candidateValues,
+			imageCaches: {
+				...candidateValues.imageCaches,
+				productionPrewarm: plan.values,
+			},
+		};
+		baseline = selected;
+	}
+
+	const removed = values(templates, current, ref("worker", 5), 1);
+	const removedPlan = planProductionImageCache({
 		scope,
-		revision: 172,
+		revision: 175,
 		baseline: () => baseline,
 		baseValues,
-		candidate,
+		candidate: render(removed, { inspect: true }),
 		supported: true,
-		inventory: () => inventory(baseline, [historical]),
+		inventory: () => inventory(baseline),
+	});
+	assert(removedPlan.values);
+	const removedManifest = render(removed, removedPlan.values);
+	assert(
+		!caches(removedManifest).some((cache) =>
+			cache.spec.images.includes(historical),
+		),
+	);
+	assert.deepEqual(removedPlan.receipt(removedManifest).history, {
+		retained: 0,
+		notPrewarmed: 1,
+	});
+
+	const candidateValues = values(templates, current, ref("worker", 5), 1);
+	const differentRepository = [historical, ref("other/worker", 1)];
+	candidateValues.imageCaches.retainedGroups = [
+		differentRepository,
+		...retainedGroups.slice(1),
+	];
+	const plan = planProductionImageCache({
+		scope,
+		revision: 175,
+		baseline: () => baseline,
+		baseValues,
+		candidate: render(candidateValues, { inspect: true }),
+		supported: true,
+		inventory: () => inventory(baseline),
 	});
 	assert(plan.values);
+	assert.deepEqual(plan.values.historical, {});
 	const selected = render(candidateValues, plan.values);
 	assert.deepEqual(
-		caches(selected).find((cache) => cache.spec.images[0] === historical)?.spec
-			.images,
-		[historical, oldWorker],
+		caches(selected)
+			.filter((cache) => cache.spec.images[0] === historical)
+			.map((cache) => cache.spec.images),
+		[differentRepository],
 	);
 	assert.deepEqual(plan.receipt(selected).history, {
 		retained: 0,
-		notPrewarmed: 0,
+		notPrewarmed: 1,
 	});
 });
 

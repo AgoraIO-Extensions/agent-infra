@@ -161,6 +161,8 @@ function selectHistory(scope: Scope, inspected: Inspection, base: CacheManifest,
 	const historical: PrewarmValues["historical"] = {};
 	const evidence: Array<[string, string]> = [];
 	const explicit = new Set(inputs.retainedGroups.map(group => cacheName(scope.namespace, group)));
+	const workerRepository = inputs.worker.split("@")[0];
+	const workerPrefix = workerRepository + "@";
 	let retained = 0;
 	let notPrewarmed = 0;
 	for (const template of templates) {
@@ -178,9 +180,13 @@ function selectHistory(scope: Scope, inspected: Inspection, base: CacheManifest,
 			historical[hash(template)] = settings;
 			evidence.push([name, live.metadata.uid!]);
 			retained++;
-		} else if (!(name && explicit.has(name)) && !explicit.has(cacheName(scope.namespace, [template, inputs.worker]))) {
-			notPrewarmed++;
+			continue;
 		}
+		// Explicit prewarm affects the count even after its previous automatic provenance is gone.
+		const explicitlyPrewarmed = (name && explicit.has(name)) || inputs.retainedGroups.some(group =>
+			group.length === 2 && group.includes(template) &&
+			group.some(image => image !== template && image.startsWith(workerPrefix) && imageRef.test(image)));
+		if (!explicitlyPrewarmed) notPrewarmed++;
 	}
 	const values = { sha256, historical };
 	return { mode: "reuse", values, history: { retained, notPrewarmed }, sha256: hash(JSON.stringify([values, evidence])) };
