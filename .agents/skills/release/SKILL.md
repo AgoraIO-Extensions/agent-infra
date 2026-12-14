@@ -121,7 +121,8 @@ node scripts/dev-agents/state.mjs blocker list
    生产按第 1 步回读。仍缺提交的 Issue 继续等待，已覆盖且未关闭的现场 Issue 记为
    `state.mjs set <issue> waiting="验收 <目标>" --agent releaser`，已关闭的现场 AC 由 Daily 验收会话处理。
 2. 已解除的卡点执行 `state.mjs blocker update deploy-<目标> resolved --conclusion "<运行编号> 成功"`。
-3. 生产部署或回滚后，用共享信息里的企业微信命令通知用户，附版本号、运行编号与覆盖的 Issue，随后交回主会话。
+3. 生产部署或回滚后，按[通知用户本人](../../../docs/agents/development-harness.md#通知用户本人)发送版本号、运行编号与覆盖的 Issue。
+   交回主会话时附发送结果。
 
 ## 私有 helm 仓库
 
