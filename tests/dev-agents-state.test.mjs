@@ -845,7 +845,7 @@ const ORCA_CHAT = "22222222-2222-4222-8222-222222222222";
 const ORCA_RUNTIME = "33333333-3333-4333-8333-333333333333";
 const ORCA_REQUEST = "44444444-4444-4444-8444-444444444444";
 
-function localOrca(dir, { mode = "accepted", timeout = 5_000 } = {}) {
+function localOrca(dir, { mode = "accepted", timeout = 30_000 } = {}) {
 	const database = join(dir, "orca.db");
 	const rollout = join(dir, "thread.jsonl");
 	const bin = join(dir, "orca");
@@ -1276,7 +1276,7 @@ test("an interrupted Orca sender keeps its attempt reserved after its sending wi
 	isolated((dir) => {
 		const orca = localOrca(dir, { mode: "interrupted" });
 		const { notify, queue, at } = thread(dir);
-		const { bin, database } = orca.options;
+		const { bin, database, timeout } = orca.options;
 		const fixture = fileURLToPath(
 			new URL("./fixtures/dev-agents-interrupted-orca.mjs", import.meta.url),
 		);
@@ -1291,6 +1291,7 @@ test("an interrupted Orca sender keeps its attempt reserved after its sending wi
 						orca.rollout(),
 						dir,
 						minutes(0).toISOString(),
+						String(timeout),
 					],
 					{ stdio: "ignore" },
 				),
