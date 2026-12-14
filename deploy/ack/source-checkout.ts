@@ -9,8 +9,8 @@ import { pathToFileURL } from "node:url";
 // Recreate the original signed commit object and require the archive's complete Git tree to match.
 const repository = "AgoraIO-Extensions/agent-infra";
 const sha40 = /^[a-f0-9]{40}$/u;
-const run = (command: string, args: string[], cwd: string, input?: string) => execFileSync(command, args, {
-	cwd, input, encoding: "utf8", timeout: 90_000, maxBuffer: 4 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"],
+const run = (command: string, args: string[], cwd: string, input?: string, timeout = 90_000) => execFileSync(command, args, {
+	cwd, input, encoding: "utf8", timeout, maxBuffer: 4 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"],
 });
 const check = (ok: unknown, code: string) => { if (!ok) throw new Error(code); };
 
@@ -47,7 +47,10 @@ export function checkoutSource(sha: string, directory: string): void {
 	const temporary = mkdtempSync(join(tmpdir(), "deploy-source-"));
 	try {
 		const archive = join(temporary, "source.tar.gz");
-		run("curl", ["--fail", "--location", "--proto", "=https", "--tlsv1.2", "--silent", "--show-error", "--connect-timeout", "10", "--max-time", "20", "--retry", "2", "--retry-all-errors", "--output", archive, `https://codeload.github.com/${repository}/tar.gz/${sha}`], directory);
+		// The cluster's GitHub route can drop to ~10 KB/s for hours (#5590): give up only on a stall, not a slow archive.
+		run("curl", ["--fail", "--location", "--proto", "=https", "--tlsv1.2", "--silent", "--show-error", "--connect-timeout", "10",
+			"--speed-limit", "4096", "--speed-time", "60", "--max-time", "1200", "--retry", "3", "--retry-all-errors",
+			"--output", archive, `https://codeload.github.com/${repository}/tar.gz/${sha}`], directory, undefined, 4 * 1_230_000);
 		run("tar", ["-xzf", archive, "--strip-components=1", "-C", directory], directory);
 		run("git", ["init", "--quiet"], directory);
 		run("git", ["-c", "core.autocrlf=false", "-c", "core.filemode=true", "add", "--force", "--all"], directory);
