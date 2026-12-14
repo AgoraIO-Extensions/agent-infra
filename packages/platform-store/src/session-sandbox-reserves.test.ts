@@ -92,8 +92,8 @@ import {
 } from "./session-sandbox-reserves.js";
 import { persistSessionSandboxUpgradeIntents } from "./session-sandbox-upgrade.js";
 import { PostgresSessionWorkspaceReclamationStoreV1 } from "./session-workspace-reclamation.js";
-import { PostgresWorkspaceCheckpointStoreV1 } from "./workspace-checkpoint-store.js";
 import { openPostgresWorkloadReconciliationStoreV1 } from "./workload-reconciliation.js";
+import { PostgresWorkspaceCheckpointStoreV1 } from "./workspace-checkpoint-store.js";
 
 const imageDigest = `sha256:${"a".repeat(64)}`;
 const resourceHash = "b".repeat(64);
