@@ -58,6 +58,7 @@ export function orcaWake({
 		"agent-session-domain.db",
 	),
 	timeout = 5_000,
+	spawn = spawnSync,
 } = {}) {
 	// Use the bundled CLI's local defaults, including when patrol runs outside
 	// Orca. In particular, the launcher can delegate via ORCA_CLI_COMMAND.
@@ -67,7 +68,7 @@ export function orcaWake({
 		PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
 	};
 	const run = (method, address, ...args) => {
-		const result = spawnSync(
+		const result = spawn(
 			bin,
 			["agent", method, address, ...args, "--environment", "local", "--json"],
 			{
@@ -129,10 +130,14 @@ export function orcaWake({
 			)
 				return null;
 			return ["idle", "done", "working"].includes(place.state)
-				? { chatId, runtime, working: place.state === "working" }
+				? { chatId, runtime, thread, working: place.state === "working" }
 				: null;
 		},
-		send({ chatId, runtime }, message) {
+		send({ chatId, runtime, thread }, message) {
+			// The caller has reserved the Orca attempt. Until the CLI starts,
+			// a failed binding check can still hand that reservation to Codex.
+			if (!currentBinding(database, thread, chatId))
+				return { state: "not-started" };
 			const { status, output } = run(
 				"send",
 				`orca_session_id:${chatId}`,

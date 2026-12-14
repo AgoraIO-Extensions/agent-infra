@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
 	appendFileSync,
 	chmodSync,
@@ -924,7 +924,6 @@ if (method === "show") {
 		db.prepare("UPDATE agent_session_records SET record_json = json_set(record_json, '$.providerHandleChain[0].handle.threadId', ?)").run("${ORCA_REQUEST}");
 		db.close();
 	}
-	if (mode === "timeout") { setTimeout(() => {}, 10_000); return; }
 	if (mode === "interrupted") { process.kill(process.ppid, "SIGKILL"); process.exit(1); }
 	if (mode === "refused") {
 		console.log(JSON.stringify({ ok: false, error: { code: "agent_unavailable", data: { effectsApplied: false } }, _meta: runtime }));
@@ -944,9 +943,20 @@ if (method === "show") {
 `,
 		{ mode: 0o755 },
 	);
+	const spawn = (command, args, options) => {
+		assert.equal(options.timeout, timeout);
+		if (
+			(mode === "timeout" && args[1] === "send") ||
+			(mode === "show-timeout" && args[1] === "show")
+		) {
+			appendFileSync(calls, `${JSON.stringify(args)}\n`);
+			return { error: { code: "ETIMEDOUT" }, signal: options.killSignal };
+		}
+		return spawnSync(command, args, options);
+	};
 	return {
 		options: { bin, database, timeout },
-		orca: orcaWake({ bin, database, timeout }),
+		orca: orcaWake({ bin, database, timeout, spawn }),
 		rollout: () => rollout,
 		writeMeta,
 		bind,
@@ -996,6 +1006,7 @@ test("a stopped Orca owner gets one prompt and its hook takes the latest notice"
 test("unconfirmed Orca targets retain the normal Codex path", async (t) => {
 	for (const [mode, setup] of [
 		["bad-code"],
+		["show-timeout"],
 		["arbitrary-message"],
 		["closed"],
 		["duplicate"],
@@ -1063,6 +1074,46 @@ test("a change after the Orca probe prevents its send and preserves Codex fallba
 		assert.equal(queue.length, 1);
 	}));
 
+test("a rebind after writing the Orca marker falls back before launching its CLI", () =>
+	isolated((dir) => {
+		const local = localOrca(dir);
+		const { notify, queue } = thread(dir);
+		const marker = join(dir, "notice-wakes", `${TARGET}.json`);
+		const record = () => JSON.parse(readFileSync(marker, "utf8"));
+		const orca = {
+			...local.orca,
+			send: (target, prompt) => {
+				assert.equal(record().transport, "orca");
+				assert.equal(record().state, "sending");
+				local.bind(ORCA_REQUEST);
+				return local.orca.send(target, prompt);
+			},
+		};
+		const result = notify("notification", {
+			...local,
+			orca,
+			send: (_session, prompt) => {
+				assert.equal(record().transport, undefined);
+				assert.equal(record().chatId, undefined);
+				assert.equal(record().state, "sending");
+				queue.push(prompt);
+				return true;
+			},
+		});
+		assert.deepEqual(result, {
+			delivered: "notice",
+			session: TARGET,
+			woke: true,
+		});
+		assert.deepEqual(
+			local.reads().map((call) => call[1]),
+			["show", "show"],
+		);
+		assert.equal(queue.length, 1);
+		assert.equal(record().state, "queued");
+		assert.equal(record().token, tokenOf(queue[0]));
+	}));
+
 test("Orca working may lag the last Stop, but a newer running turn gets no wake", () =>
 	isolated(async (dir) => {
 		const { notify, hook, at, queue } = thread(dir);
@@ -1126,7 +1177,12 @@ test("another thread blocks a known Orca wake before taking any notices", () =>
 				{ dir, rules: () => "" },
 			);
 		assert.equal((await otherPrompt(wake))?.decision, "block");
-		assert.equal((await otherPrompt(wake, dir))?.decision, "block");
+		assert.equal(await otherPrompt(wake, dir), null);
+		own(777, ORCA_REQUEST, { dir });
+		assert.equal(
+			(await otherPrompt(wake, join(dir, "deleted")))?.decision,
+			"block",
+		);
 		assert.equal(peekNotices(ORCA_REQUEST, { dir }).length, 1);
 		assert.equal(peekNotices(TARGET, { dir, now: minutes(0) }).length, 1);
 		const legacy = wake.replace(tokenOf(wake), ORCA_RUNTIME);
@@ -1175,10 +1231,7 @@ test("Orca outcomes survive expiry and only the matching hook releases the wake-
 	]) {
 		await t.test(mode, () =>
 			isolated(async (dir) => {
-				const orca = localOrca(dir, {
-					mode,
-					timeout: mode === "timeout" ? 2_500 : 5_000,
-				});
+				const orca = localOrca(dir, { mode });
 				const { notify, queue, at, hook } = thread(dir);
 				const result = notify("expires", { ...orca, ttl: 1 });
 				assert.equal(result.woke, false);

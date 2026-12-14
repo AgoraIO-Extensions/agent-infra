@@ -1615,7 +1615,6 @@ export function queueWake(
 				rmSync(path, { force: true });
 				return false;
 			}
-			if (!orca.stillBound(session, target)) return "codex";
 			writeAtomic(
 				path,
 				`${JSON.stringify({
@@ -1624,12 +1623,20 @@ export function queueWake(
 					chatId: target.chatId,
 				})}\n`,
 			);
-			return "orca";
+			return true;
 		});
 		if (!selected)
 			return { woke: false, reason: "会话正在跑回合或唤醒标记已变更" };
-		if (selected === "orca")
-			return sendOrcaWake({ dir, session, token, path, orca, target, unread });
+		const result = sendOrcaWake({
+			dir,
+			session,
+			token,
+			path,
+			orca,
+			target,
+			unread,
+		});
+		if (result) return result;
 	}
 	const outcome = send(session, noticeWake(token, unread));
 	const warning = outcome?.unresumed;
@@ -1658,16 +1665,27 @@ function sendOrcaWake({ dir, session, token, path, orca, target, unread }) {
 	let outcome;
 	try {
 		outcome = orca.send(target, noticeWake(token, unread));
-		if (outcome.state !== "unconfirmed" && !orca.stillBound(session, target))
+		if (
+			outcome.state !== "not-started" &&
+			outcome.state !== "unconfirmed" &&
+			!orca.stillBound(session, target)
+		)
 			outcome = { ...outcome, state: "unconfirmed" };
 	} catch {
 		outcome = { state: "unconfirmed" };
 	}
-	withLock(dir, `notices-${session}`, () => {
+	const fallback = outcome.state === "not-started";
+	const updated = withLock(dir, `notices-${session}`, () => {
 		const marker = readJson(path, null);
-		if (marker?.token === token)
-			writeAtomic(path, `${JSON.stringify({ ...marker, ...outcome })}\n`);
+		if (marker?.token !== token) return false;
+		const next = fallback
+			? { token, state: "sending", at: marker.at }
+			: { ...marker, ...outcome };
+		writeAtomic(path, `${JSON.stringify(next)}\n`);
+		return true;
 	});
+	if (fallback)
+		return updated ? null : { woke: false, reason: "唤醒标记已变更" };
 	const result = {
 		transport: "orca",
 		...(outcome.requestId ? { requestId: outcome.requestId } : {}),
