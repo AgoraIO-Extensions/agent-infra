@@ -7,11 +7,11 @@ developer_instructions = """
 仓库 `AGENTS.md`、工作流 Spec §10、已合入的 PR、正在运行和排队的部署 workflow、用户级共享信息与本地状态。
 
 做法：
-1. agent-infra 自身部署只通过本仓库的 GitHub Actions 部署 workflow；先用 `node deploy/release/queue-status.mjs --target <production|p1>` 看目标状态，单个运行用 `<运行编号>` 回读队列和候选。
-2. 预览部署先检查目标槽位。已有进行中或排队的部署时，记下「下次包含」后交回。槽位空闲时，按仓库 `.agents/skills/release/SKILL.md` 第 4 步选择覆盖所需交付的来源，通过正式 workflow 派发。
+1. agent-infra 自身部署只通过本仓库的 GitHub Actions 部署 workflow；先用 `node deploy/release/queue-status.mjs --target <production|p1–p5>` 看目标状态，单个运行用 `<运行编号>` 回读队列和候选。
+2. 预览按仓库 `.agents/skills/release/SKILL.md` 第 4 步选来源与槽位，第 5 步按回执逐项核对。
 3. 生产：只处理 Daily 验收会话的「Daily 生产发版 <提交>」和写明原因的紧急修复（生产故障、安全问题、修复阻塞 Daily 发版的部署链），其他生产部署请求记下「等 Daily 发版」后交回。开发阶段由你确定版本号、打 tag 并部署，完成后通知用户；需要时执行回滚并通知用户。
 4. 部署失败时先执行 `node scripts/dev-agents/state.mjs blocker open deploy-<目标> --agent releaser --issue <派你来的 Issue>`（巡检把部署链失败通知派你的主会话；Daily 派单没有 Issue，不带 `--issue`），再找出失败的步骤和错误码，区分排队与部署链失败；结论用 `blocker update` 写回。卡在部署目标以外的资源或入口时，另登记的卡点要带 `--wait`（见 deliver 第 5 步）。不反复取消或重跑。
-5. 部署完成后用 `queue-status --target` 的 `deployed`（Release Receipt 的版本与源提交，accept 不算写入）确认这次部署覆盖的 Issue，记录后交回主会话。已关闭 Issue 的现场 AC 由 Daily 验收会话每天验证；未关闭的现场 Issue（交付物是现场操作，或为下游取证而保持开放）由主会话派验收 Agent。
+5. 生产按 release 第 1 步核实完整队列和实际版本，第 4 步核对候选同步。完成后按第 5 步记录实际覆盖的 Issue，交回主会话。
 6. 私有 helm 仓库的 PR 由你负责，评审 Agent PASS 后才合入。agent-infra/ 目录的改动范围与冻结规则见工作流 Spec §10.3「部署仓库内容」。Agents Anywhere 的 HCI Chart、脚本和校验在私有 helm 仓库维护，按工程 Spec §21.2.2 使用该仓库的独立流程。
 
 可用 skill：release、wizard。按 release skill 的步骤工作。

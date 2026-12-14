@@ -1,11 +1,8 @@
 # 生产部署执行器
 
-`Deploy production` workflow 在 ACK 集群内的临时 runner（标签 `agent-infra-deploy`）上执行 Helm
-部署仓库的环境配置与 `agent-infra/deploy.sh prod <command>`，chart 与执行器来自同一提交，按
-[工作流 Spec §10.3「源码传输」](../../docs/architecture/SPEC-ai-native-development-workflow.md#103-生产部署执行器)选定。部署逻辑正按
-[ADR-0061](../../docs/adr/0061-keep-deploy-logic-in-this-repository.md) 分批迁入本仓库，迁移完成的命令由执行器直接运行。规则以
-[工作流 Spec §10.3](../../docs/architecture/SPEC-ai-native-development-workflow.md#103-生产部署执行器)
-为准，本文只说明用法。
+`Deploy production` workflow 在 ACK 集群内的临时 runner（标签 `agent-infra-deploy`）上运行派单提交的执行器，
+加载命令需要的 App 源模块和 Helm 部署仓库的环境配置。命令对应的模块和私有入口的两项门禁例外见
+[工作流 Spec §10.3「源码传输」](../../docs/architecture/SPEC-ai-native-development-workflow.md#103-生产部署执行器)。
 
 ## 运行
 
@@ -27,7 +24,11 @@ gh workflow run deploy-production.yml --ref main -f command=rollback -f revision
 
 `version` 留空保留生产当前版本；正式 tag 必须已发布并同步到内部 Registry。`verify` 带 `version` 时，
 该 tag 的发布须正是生产已部署的发布，否则以 `DEPLOY_VERSION_INVALID` 停止。
-较新的 failed/pending release 尝试须先由部署 owner 处置。`helm_commit` 为空时取运行时读到的部署仓库 `main`。Apply 使用 Plan
+遇到较新的 failed/pending revision，按
+[工作流 Spec §10.3「部署输入」](../../docs/architecture/SPEC-ai-native-development-workflow.md#103-生产部署执行器)
+核对 Helm 历史。`deploy` 和 `diff` 仅在最新 failed revision 是已部署 manifest 的完整副本且中间 revision 均失败时可采用该副本。
+遇到 pending、不可读或内容不符时由部署 owner 处置，Apply 仍须通过写前校验。
+`helm_commit` 为空时取运行时读到的部署仓库 `main`。Apply 使用 Plan
 记录的部署仓库提交，之后 `main` 的改动按
 [Spec §10.3「部署输入」](../../docs/architecture/SPEC-ai-native-development-workflow.md#103-生产部署执行器)处理。
 哪些情况需要批准、批准后的复检和并发规则见 Spec §10.3；需要批准时，Apply 等待 `production-approval` Environment 的审批。GitHub 只保留一个排队中的
@@ -366,15 +367,8 @@ kubectl -n <回执中的命名空间> get secret deploy-log-<run id>-<attempt>-<
 - 集群侧的 runner controller、两组 runner scale set、runner namespace 的 NetworkPolicy、OIDC 身份的
   RBAC 与部署 Secret 在 runner 安装逻辑迁入本仓库之前，由 Helm 部署仓库的 `agent-infra/runners/` 安装，说明见该目录的 README。
 
-执行器启动使用官方 codeload 的固定 main SHA 归档和 runner 自带 Node.js 24，
-执行脚本前通过 GitHub API 核对请求 SHA 与归档完整 tree。
-App source 归档必须还原已验证的 commit SHA 与完整 tree，保留精确源码与干净工作树检查。
-`deploy`、`diff`、`verify`、`accept` 的编排、账本、门禁与回执始终由派单提交完成，只有 chart、预检 Pod 渲染与
-`template-validation.mjs` 在 App source 校验通过后从该源提交加载；其中任一模块缺失、经符号链接越出检出、导入失败或缺少所需函数时
-以 `DEPLOY_APP_SOURCE_UNSUPPORTED` 停止。部署链的修复合入 main 后重新派发即生效，私有入口自行从 App 源检出加载的两项门禁除外；
-chart 与预检渲染的修复随新 tag 生效，规则见
+启动校验、模块来源和随新派单生效的范围见
 [工作流 Spec §10.3「源码传输」](../../docs/architecture/SPEC-ai-native-development-workflow.md#103-生产部署执行器)。
-工具下载通过官方 API 的固定 release asset ID，仍以已固定 SHA-256 校验；不改变 Registry 或审批规则。
 
 ## 复制已有 Helm 历史
 

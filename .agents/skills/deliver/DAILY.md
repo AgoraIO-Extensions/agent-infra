@@ -1,6 +1,6 @@
 # Daily 验收
 
-**Daily 验收会话**每天先把最近一次通过 Daily Gate 的提交发到生产，再执行一轮 Field Acceptance，规则见
+**Daily 验收会话**每天按生产状态发版并执行 Field Acceptance，规则见
 [工作流 Spec §10.2](../../../docs/architecture/SPEC-ai-native-development-workflow.md#102-现场-ac-签收与版本回归)。
 它是主会话，按 [SKILL.md](SKILL.md) 的身份规则派 Agent，只处理带 `acceptance:pending` 的已关闭 Issue，不认领其他 Issue。
 
@@ -22,23 +22,18 @@
 `/deliver daily`：每小时被叫醒一次，每次都按当前状态判断。发版可以重复派单，由发布 Agent 按 release skill 续做。
 
 1. **读状态**：
-   - 生产是否忙：按[验收轮第 1 步](#验收轮)的命令核对，任一生产写入（deploy、rollback、accept，以及 `maintain-agent-volumes.yml` 的 agent-volume-apply）进行中或排队即为忙。
-   - 部署链：`node deploy/release/queue-status.mjs --target production` 的状态是否为 `chain-failed`。
-   - 生产版本：逐页读取全部生产运行（不带 `status` 筛选，带筛选的查询最多返回 1000 条），取最近一次成功的 `deploy` 或 `rollback`：
-     `gh api --paginate 'repos/{owner}/{repo}/actions/workflows/deploy-production.yml/runs?per_page=100' --jq '.workflow_runs[] | select(.conclusion == "success" and (.display_title | test("\\| (deploy|rollback)$"))) | {id, run_attempt, display_title}'`
-     输出的第一条。读取失败或找不到时按 `rollback` 处理，不发版。
-     它是 `deploy` 时读该运行的回执：`gh run download <运行编号> -n deploy-apply-receipt-<attempt> -D <临时目录>`，取
-     `deploy-receipt.json` 的 `sourceSha`（`passed` 不能为 `false`）。它是 `rollback`，或回执读不到时，改用
-     [acceptance 第 2 步](../acceptance/SKILL.md#2-确认部署包含所需提交)的 `status` 运行读到的版本。
+   - 生产队列与版本按 [release 第 1 步](../release/SKILL.md#1-读目标状态)核对完整队列、`status`、`deployed`、
+     `findings` 及实际写入 attempt。记录已部署版本或回读缺项，并确定最后一次可确认的版本变更是部署还是回滚。
    - 当日候选：本对话当天第一次读状态时，取最近一次成功的定时 Daily Gate 的受测提交，即
      `gh run list --workflow daily-gate.yml --branch main --event schedule --status success --limit 1 --json displayTitle` 标题末尾的提交，
      并在回复里写明。当天之后的唤醒沿用它，即使又有 Daily Gate 通过，第二天再重新选。
 2. **发版**：生产忙时结束本次。否则按顺序取第一个符合的情况：
    - `chain-failed`：派 releaser，派单写「Daily 排查生产部署链」，同一个失败运行只派一次。本次发版记为失败，进入第 3 步。
-   - 最近一次成功的版本变更是 `rollback`：不发版，等出现新的成功 `deploy`（例如紧急修复）。在汇总里写明，进入第 3 步。
+   - 最后一次确认的版本变更为 `rollback` 时暂停发版，直至核实后续成功的 `deploy`（例如紧急修复）。在汇总里写明，进入第 3 步。
+   - 版本或写入顺序待核实则先按 release 第 1 步回读生产，记录未就绪。发版与生产验收等待证据，继续核对 p1。
    - 生产版本包含当日候选（`git merge-base --is-ancestor <当日候选> <生产源提交>` 成立）：发版已完成，进入第 3 步。
    - 当日候选 tag 的发布运行已失败，或对应的同步运行只有失败、没有成功也没有仍在运行的（按
-     [release skill 第 4 步](../release/SKILL.md#4-部署)读取；发布刚成功、还没有同步运行时算作仍在进行）：派 releaser，派单写「Daily 生产发版 <当日候选>」，由它找到失败运行并排查，同一个
+     [release「核对生产镜像同步」](../release/SKILL.md#核对生产镜像同步)读取；发布刚成功、还没有同步运行时算作仍在进行）：派 releaser，派单写「Daily 生产发版 <当日候选>」，由它找到失败运行并排查，同一个
      失败运行只派一次。本次发版记为失败，进入第 3 步。
    - 其余情况：派 releaser，派单写「Daily 生产发版 <当日候选>」。北京时间 18:00 之前结束本次，等发版结束；18:00 之后进入第 3 步，
      在当前版本上验收。
@@ -46,11 +41,9 @@
 
 ## 验收轮
 
-1. **冒烟**：对 `queued`、`in_progress`、`waiting`、`pending`、`requested` 逐个运行
-   `gh run list --workflow deploy-production.yml --status <状态> --json displayTitle -q '[.[] | select(.displayTitle | test("\\| (deploy|rollback|accept)$"))] | length'` 和
-   `gh run list --workflow maintain-agent-volumes.yml --status <状态> --json displayTitle -q '[.[] | select(.displayTitle | test("\\| agent-volume-apply$"))] | length'`。
-   全部为 0 时，派 verifier 执行一次生产 `accept` 冒烟（派单写明「生产 accept 冒烟」）；否则本轮跳过冒烟，避免替换排队中的写入，
-   并在汇总里写明。
+1. **冒烟**按 [release 第 1 步](../release/SKILL.md#1-读目标状态)核对完整生产队列。
+   没有排队或进行中的生产写入且生产就绪时，派 verifier 执行一次「生产 accept 冒烟」。
+   否则本轮跳过冒烟，汇总写明原因。
 2. **待验 AC**：读取全部分页结果
    `gh api --paginate 'repos/{owner}/{repo}/issues?state=closed&labels=acceptance%3Apending&per_page=100' --jq '.[] | select(.pull_request == null) | {number, title, body, closed_at}'`。
    每个 Issue 的待验 AC 是标为 `（现场）`、未勾选、也没有标「失败，转 #」的 AC。
@@ -60,7 +53,8 @@
    - **生产**：AC 可在生产验证，且生产版本已包含所需提交；
    - **p1**：AC 只能在预览验证，且 p1 版本已包含所需提交；
    - **未部署**：所需提交尚未部署到 AC 要求的环境。
-4. **p1 部署**：未部署组里有只能在预览验证的 AC、且 p1 没有进行中或排队的部署时，派 releaser 把 main 部署到 p1，派单写在等的 Issue。
+4. **p1 部署**：未部署组有只在预览验证的 AC、且 p1 无进行中或排队的写入时，派 releaser 按 release 第 4 步部署 p1，
+   派单写在等的 Issue。
    p1 仍缺所需提交时，之后每次唤醒照此再派；部署完成后的唤醒中验证这些 AC。
 5. **验证**：按 Issue 为生产组和 p1 组派 verifier，派单写 Issue 链接，以及本轮要验的 AC 编号和各自的环境，按 acceptance skill 验证。
    生产组逐个派发，上一个交回后再派下一个。
