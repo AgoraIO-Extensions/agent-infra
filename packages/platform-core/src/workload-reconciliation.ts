@@ -791,12 +791,9 @@ export function createWorkloadReconciliationV1(dependencies: {
 				};
 				try {
 					const attemptedBinding = state.attemptedDeploymentBinding;
+					const fingerprint = runtime.deploymentBindingFingerprint?.(state);
 					const deploymentBinding =
-						state.phase === "ready" ||
-						state.phase === "failed" ||
-						state.phase === "rejected"
-							? await runtime.deploymentBindingFingerprint?.(state)
-							: undefined;
+						typeof fingerprint === "object" ? await fingerprint : fingerprint;
 					const needsBindingPreflight =
 						state.phase === "failed" || state.phase === "rejected"
 							? deploymentBinding !== undefined &&

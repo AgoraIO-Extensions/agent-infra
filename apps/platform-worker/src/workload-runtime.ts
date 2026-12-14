@@ -2308,7 +2308,7 @@ export function createWorkloadRuntimeV1(
 			observedCapabilities.delete(state);
 			return capabilities;
 		},
-		async deploymentBindingFingerprint(state) {
+		deploymentBindingFingerprint(state) {
 			const source = state.candidate.configuration.source;
 			if (
 				source.kind !== "standard" ||
@@ -2316,20 +2316,22 @@ export function createWorkloadRuntimeV1(
 				!/^agent-infra-preview-p[2-5]$/u.test(options.policy.namespace)
 			)
 				return undefined;
-			try {
-				const binding = standardTemplateModelBindingV1(
-					source,
-					bindingsForAgent(
-						state.agentId,
-						await currentClaudeRevision(state.agentId),
-					),
-				);
-				return createHash("sha256")
-					.update(JSON.stringify(binding))
-					.digest("hex");
-			} catch {
-				return undefined;
-			}
+			const fingerprint = (currentConfigurationRevision?: number) => {
+				try {
+					const binding = standardTemplateModelBindingV1(
+						source,
+						bindingsForAgent(state.agentId, currentConfigurationRevision),
+					);
+					return createHash("sha256")
+						.update(JSON.stringify(binding))
+						.digest("hex");
+				} catch {
+					return undefined;
+				}
+			};
+			return options.claudePaseoCandidate?.target.agentId === state.agentId
+				? currentClaudeRevision(state.agentId).then(fingerprint)
+				: fingerprint();
 		},
 		async deploymentBindingChanged(state) {
 			const original = state.verified ?? state.candidate;
