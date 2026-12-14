@@ -31,25 +31,26 @@ node scripts/dev-preflight.mjs plan
 按 receipt 的 `required` 执行检查，记录 `sourceSha` 和 `skipped` 中每项的 reason。
 跳过的项目不能作为通过证据。常用情形如下。
 
-- 改动全部是计划识别的 Markdown（`README.md`、`AGENTS.md` 以及 `.github/`、`docs/`、`deploy/` 下的 Markdown）时，
+- 改动全部符合[共享 Markdown 路径规则](../../scripts/markdown-files.mjs)时，
   仅要求空白检查、Markdown lint 和链接检查，`skipped` 为空。
-- 其他改动按实际路径和依赖选择检查，并列出相应的跳过项。比如加入角色 TOML 的文档 PR，仍须运行上述三项检查，
+- 其他改动按实际路径和依赖选择检查，并列出相应的跳过项。例如同时修改受检 Markdown 和角色 TOML，仍须运行上述三项检查，
   receipt 同时列出应用构建和本地 Docker 构建等跳过项。
 - 只改仓库脚本及其测试时，执行 `pnpm check`、针对性测试与 `pnpm test:meta`，类型检查、构建和 smoke 列为跳过项。
   脚本测试按实际加载的模块判断。`tests/` 下的 JavaScript 模块须加载 `scripts/` 或 `.github/scripts/`，
   其余只加载 Node 内置模块、第三方包和同类测试模块，并且只被同类测试或脚本加载。
   加载工作区包、`apps/`、`packages/` 或 `deploy/` 的模块，或被应用测试加载的测试，按应用测试处理。
 
-receipt 要求 Markdown 检查时，使用仓库根目录的命令。
+receipt 要求 Markdown 检查时，在仓库根目录执行下列命令。新 worktree 或锁文件变化后，先运行
+`pnpm install --frozen-lockfile` 安装链接检查所需的解析依赖。
 
 ```bash
 git diff --check
-npx --yes markdownlint-cli2@0.23.2 README.md AGENTS.md ".github/**/*.md" "docs/**/*.md"
+npx --yes markdownlint-cli2@0.23.2
 npx --yes --package=markdown-link-check@3.15.0 -c \
   "node .github/scripts/check-markdown-links.mjs \"\$(command -v markdown-link-check)\""
 ```
 
-两条 Markdown 命令的默认路径如上。任务要求检查其他改动 Markdown 时，将相应路径纳入验证。
+预检和两项 Markdown 检查共用上述路径规则。链接检查验证本地目标。
 其余检查按 receipt 使用仓库的 `pnpm` 脚本和 [CI 的工作流检查命令](../../.github/workflows/ci.yml)。
 
 `pnpm docker:build` 用于本地排查镜像问题。纯文档 receipt 省略该命令，其他 receipt 把它列为跳过项。
@@ -82,6 +83,12 @@ node scripts/dev-preflight.mjs plan   # 不再带 node 字段
 [AGENTS.md](../../AGENTS.md#codex-agents)。巡检为归档、找不到或租约过期且通知积压的主会话开出的接替会话按
 [工作流 Spec §6](../architecture/SPEC-ai-native-development-workflow.md#6-本地实现与验证) 视同由人发起。外部要求后台
 implementer/merger subagent、无人值守修复或自动合并的通用 skill 仍不适用，除非负责人另行确认并更新本仓库 workflow Spec。
+
+## 通知用户本人
+
+交付巡检、生产部署与回滚通知、Daily 汇总使用用户级共享信息中指定的发送命令，从 stdin 传入脱敏正文。
+命令成功只表示发送请求已被接受。会话接收不代表手机已读。
+没有可用命令或发送失败时，保留待办并在当前对话说明原因，恢复后沿同一方式发送。
 
 ## Codex hooks
 
@@ -230,7 +237,7 @@ HEAD。这一步运行的是本地 `main` 里的 hook，所以本地 `main` 至�
   事件，末尾最多读 64 MiB），找不到回合事件时为 idle；读不了 rollout 时沿用上一轮巡检读到的回合时间（`patrol/turns.json`），没有时按 rollout 的最新写入时间，读取出错不改变会话状态；有了租约后，没有租约的线程为 idle。过期的租约不删除，仍负责 Issue 的会话显示 idle 而不是 unknown。Kiro 等非 Codex 会话用
   `state.mjs renew --session <id>` 续约，从未续约时为 unknown；巡检只唤醒 Codex 线程。
 
-只有以下几类合成一条消息，经 `--notify` 命令发给人，消息从 stdin 传入：
+巡检只将以下几类合成一条消息，经 `--notify` 命令发给用户本人。发送方式见[通知用户本人](#通知用户本人)。
 
 - 人工事项、封禁提示和全局条件。
 - 接替没有生效：请求或对话超时，或者同一 Issue 24 小时内第二次需要接替。会话按 rollout 文件名中的线程 ID 识别，续写分段
@@ -335,3 +342,37 @@ PR Gate 的跳过理由见该 PR 的 GitHub Actions Summary。复现性质测试
 用 `node deploy/release/queue-status.mjs <Actions 运行编号>` 回读单个运行及候选。
 从 [release 第 1 步](../../.agents/skills/release/SKILL.md#1-读目标状态)查看目标队列和实际部署。
 脚本的发现文案供巡检定位，预览源按 release 第 4 步选，PR 覆盖按第 5 步逐一核对。
+
+## 部署与镜像同步 runner 镜像
+
+合入后，从对应 main 提交的 [CI runner image 工作流](../../.github/workflows/ci-runner-image.yml)
+成功运行的 Summary 读取 `Published deployment runner` 回执。`deploy-<完整提交>` 用于定位该次发布。
+以回执中的 `ghcr.io/agoraio-extensions/agent-infra/ci-runner@sha256:<digest>` 为准，从公开包拉取
+`linux/amd64` 镜像。用同一提交的测试脚本再次以镜像默认用户离线核对缓存。
+
+```bash
+docker pull --platform linux/amd64 "$image_ref"
+docker run --rm --pull=never --platform linux/amd64 --network none \
+  --entrypoint bash -i "$image_ref" -es < deploy/deploy-runner/check-archive.sh
+```
+
+分别检查私有部署仓库中 `agent-infra-deploy` 和 `agent-infra-mirror` 的 runner Pod 模板。
+确认目标为 `linux/amd64`，runner 以默认非 root 用户启动，缓存环境变量沿用镜像值，
+卷挂载不覆盖 `/opt/runner-action-archives` 或其父目录，缓存只来自镜像层。
+采用后分别回读新 runner Pod 实际使用的镜像摘要。镜像已构建以成功的发布回执和按摘要复核为证，
+私有配置已采用以各机池模板和 Pod 镜像摘要为证，现场 runner 命中以两组新 runner 的任务日志为证。
+在生产 Plan、Apply 和镜像同步的自然运行中，核对 `Set up job` 的 Runner 调试输出
+`Copied action archive`，其原始路径须对应 `actions_upload-artifact/<完整提交>.tar.gz`。
+可读取 Runner job telemetry 时，核对同一 action 的 `use cache True`。同时核对工作流原有回执。
+
+更新 action pin 时，从固定官方 codeload 地址取得新提交的原始 `tar.gz`，独立计算字节数和 SHA-256。
+在同一 PR 同步生产 Plan、Apply、镜像同步的 `uses` 及其工作流策略、
+[Runner Dockerfile](../../deploy/deploy-runner/Dockerfile) 的地址、目标文件名和校验值，
+以及[离线检查](../../deploy/deploy-runner/check-archive.sh)的提交、字节数、校验值和官方上传入口。
+按新发布回执更新两个机池的镜像摘要。遇到 cache miss 或复制失败时，上游 Runner 会按原路径下载
+action 归档。执行器源码、工具下载和 artifact 服务继续依赖网络。
+[Runner 2.338.2 的归档读取逻辑](https://github.com/actions/runner/blob/v2.338.2/src/Runner.Worker/ActionManager.cs#L1228-L1314)
+
+回退时，在私有部署仓库把受影响机池的镜像引用恢复为原官方摘要
+`ghcr.io/actions/actions-runner@sha256:4037925f16bd0626196684aff1853dabd242675c82efe08f0a2d376694738d19`，
+按原变更流程发布配置并回读新 Pod 的镜像摘要。回退后的 runner 继续从上游下载 action 归档。

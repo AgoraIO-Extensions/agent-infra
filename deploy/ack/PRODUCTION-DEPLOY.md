@@ -38,6 +38,15 @@ gh workflow run deploy-production.yml --ref main -f command=rollback -f revision
 同次 Apply 先完成的其他测量的尝试留在账本，未采用的结果在重跑时重测。
 Plan 与 Apply 的分工见[工作流 Spec §10.3.4](../../docs/architecture/SPEC-ai-native-development-workflow.md#1034-plan-与-apply-的分工)。
 
+`deploy` 未指定 `resume` 时，Plan 可在部署计划开始前上传已校验的 `gh.tgz` 与 `helm-diff.tgz`。
+`deploy-tool-archives-<attempt>` 保留一天，上传上限一分钟。Apply 按 Plan 给出的 ID 和摘要尝试读取，
+核对 run、attempt、派单提交及两个工具各自的固定 SHA-256。读取与校验共用 30 秒预算，ZIP 下载和两份归档的读出量各限 50 MiB。
+归档缺失或校验失败时，Apply 通过原有的固定摘要、重试与断点续传路径直接下载。
+
+在下一次正式的普通发布中，查看 Plan 的 `Upload verified deploy tool archives` 和 Apply 的
+`Read verified deploy tool archives`、`Install deploy tools`。安装日志中的 `hit (2 archives)` 表示省去两次 GitHub release asset
+请求，`miss` 记录回退原因。分别记录归档上传、读取和工具安装耗时，再与近期普通发布的安装耗时对照。
+
 `deploy` 首次使用集群内的预检结果库时，先将当前 Helm revision 中四个模板的验证记录和 Worker 容量配置与部署输入逐项核对。
 执行器在 Apply 中将核对通过的历史证据导入 `agent-infra-deployer/production-preflight-results`。
 后续 `diff`、`deploy` 与 `verify` 从该 Secret 读取并复核模板和保留镜像的测量结果。

@@ -618,11 +618,62 @@ test("CI runner image builds only main on a hosted runner without Secrets", asyn
     (workflow) => { workflow.jobs.publish.if = "true"; },
     (workflow) => { workflow.jobs.publish["runs-on"] = "ack-eci"; },
     (workflow) => { workflow.jobs.publish.permissions["id-token"] = "write"; },
+    (workflow) => { workflow.jobs.publish.steps[0].with.ref = "${{ inputs.ref }}"; },
+    (workflow) => { workflow.jobs.publish.steps.push({ run: "docker push other-image" }); },
+    (workflow) => { workflow.defaults = { run: { shell: "bash -e {0}" } }; },
     (workflow) => { workflow.jobs.publish.steps[1].env.GITHUB_TOKEN = "${{ secrets.GHCR_TOKEN }}"; },
   ]) {
     const workflows = await actualWorkflows();
     mutate(workflows["ci-runner-image.yml"]);
     assert(validateWorkflowDocuments(workflows).some((error) => error.startsWith("CI runner image")));
+  }
+});
+
+test("deploy runner publication must test offline before pushing its own commit tag", async () => {
+  const original = await actualWorkflows();
+  for (const [from, to] of [
+    ["deploy-$GITHUB_SHA", "$GITHUB_SHA"],
+    ["--network none", "--network host"],
+    ["< deploy/deploy-runner/check-archive.sh", "< /dev/null"],
+    ['docker push "$image"', 'docker push "$image" || true'],
+    ["[[ \"$digest\" =~ ^sha256:[0-9a-f]{64}$ ]]", "true"],
+  ]) {
+    const workflows = structuredClone(original);
+    const publish = workflows["ci-runner-image.yml"].jobs.publish.steps.at(-1);
+    assert(publish.run.includes(from), from);
+    publish.run = publish.run.replace(from, to);
+    assert(validateWorkflowDocuments(workflows).some((error) => error.startsWith("CI runner image")), from);
+  }
+});
+
+test("deploy runner image rejects unsafe archive locations and download instructions", async () => {
+  const workflows = await actualWorkflows();
+  const dockerfile = await fs.readFile("deploy/deploy-runner/Dockerfile", "utf8");
+  for (const [from, to] of [
+    ["-m 0555", "-m 0777"],
+    ["--chmod=0444", "--chmod=0644"],
+    ["--chown=0:0", "--chown=runner:runner"],
+    [/--checksum=sha256:[0-9a-f]{64} /u, ""],
+    ["https://codeload.github.com", "https://downloads.example.com"],
+    [/^( +)\/opt\/runner-action-archives\/actions_upload-artifact\//mu, "$1/tmp/actions_upload-artifact/"],
+    ["USER runner", "VOLUME /opt/runner-action-archives\nUSER runner"],
+    ["USER runner", "USER root"],
+  ]) {
+    const mutated = dockerfile.replace(from, to);
+    assert.notEqual(mutated, dockerfile, String(from));
+    assert(validateWorkflowDocuments(workflows, mutated).some((error) => error.startsWith("Deploy runner image")), String(from));
+  }
+});
+
+test("deploy runner archive pin must match Plan, Apply and mirror uploads", async () => {
+  const original = await actualWorkflows();
+  for (const [workflow, job] of [
+    ["deploy-production.yml", "plan"], ["deploy-production.yml", "apply"], ["mirror-images.yml", "mirror"],
+  ]) {
+    const workflows = structuredClone(original);
+    const upload = workflows[workflow].jobs[job].steps.find((step) => step.uses?.startsWith("actions/upload-artifact@"));
+    upload.uses = "actions/upload-artifact@" + "a".repeat(40);
+    assert(validateWorkflowDocuments(workflows).some((error) => error.startsWith("Deploy runner archive pin")), job);
   }
 });
 
@@ -767,6 +818,8 @@ test("signed entry dispatch rejects publication scope and source guard mutations
 
 test("production deploy runs only trusted main code with OIDC on the deploy runner and separate approval", async () => {
   const plan = (w) => w.jobs.plan.steps.find((step) => step.name === "Plan");
+  const upload = (w) => w.jobs.plan.steps.find((step) => step.id === "tool_archives");
+  const restore = (w) => w.jobs.apply.steps.find((step) => step.id === "read_tool_archives");
   for (const [name, mutate] of [
     ["any ref", (w) => { w.jobs.plan.if = "github.repository == 'AgoraIO-Extensions/agent-infra'"; }],
     ["push trigger", (w) => { w.on.push = {branches: ["main"]}; }],
@@ -805,6 +858,19 @@ test("production deploy runs only trusted main code with OIDC on the deploy runn
     ["apply without the Plan executor binding", (w) => { delete w.jobs.apply.steps.find(step => step.name === "Apply").env.PLANNED_EXECUTOR_SHA; }],
     ["executor binding from a dispatch input", (w) => { w.jobs.apply.steps.find(step => step.name === "Apply").env.PLANNED_EXECUTOR_SHA = "${{ inputs.version }}"; }],
     ["plan without executor output", (w) => { delete w.jobs.plan.outputs.executor_sha; }],
+    ["tool upload on resume", (w) => { upload(w).if = "inputs.command == 'deploy'"; }],
+    ["required tool upload", (w) => { upload(w)["continue-on-error"] = false; }],
+    ["unbounded tool upload", (w) => { delete upload(w)["timeout-minutes"]; }],
+    ["tool upload includes workspace", (w) => { upload(w).with.path = "${{ github.workspace }}"; }],
+    ["tool upload after Plan", (w) => { const i = w.jobs.plan.steps.indexOf(upload(w)); w.jobs.plan.steps.splice(i, 2, plan(w), upload(w)); }],
+    ["tool upload uses shared name", (w) => { upload(w).with.name = "deploy-tool-archives"; }],
+    ["tool upload retains artifacts past one day", (w) => { upload(w).with["retention-days"] = 90; }],
+    ["required tool download", (w) => { restore(w)["continue-on-error"] = false; }],
+    ["tool download on rollback", (w) => { restore(w).if += " || inputs.command == 'rollback'"; }],
+    ["tool download reads another artifact", (w) => { restore(w).env.DEPLOY_TOOL_ARTIFACT_ID = "${{ needs.plan.outputs.plan_artifact_id }}"; }],
+    ["tool download token reaches the installer", (w) => { w.jobs.apply.steps.find(step => step.name === "Install deploy tools").env.DEPLOY_TOOL_ARTIFACT_TOKEN = "${{ github.token }}"; }],
+    ["tool upload replaces deployed receipt output", (w) => { w.jobs.plan.outputs.plan_artifact_digest = w.jobs.plan.outputs.tool_artifact_digest; }],
+    ["tool archive omits digest output", (w) => { delete w.jobs.plan.outputs.tool_artifact_digest; }],
     ["apply bootstrap from the Plan executor", (w) => { w.jobs.apply.steps[0].env.EXECUTOR_SOURCE_SHA = "${{ needs.plan.outputs.executor_sha }}"; }],
     ["apply after cancel", (w) => { w.jobs.apply.if = w.jobs.apply.if.replace("!cancelled()", "always()"); }],
     ["extra job", (w) => { w.jobs.cutover = structuredClone(w.jobs.apply); }],
