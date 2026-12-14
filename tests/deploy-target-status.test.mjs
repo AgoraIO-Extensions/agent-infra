@@ -252,11 +252,39 @@ test("a failed write names its job, step and error code for the releaser", () =>
 		result.findings[0].next,
 		/`state\.mjs blocker open deploy-p1 --agent releaser --issue <派单 Issue>`/,
 	);
+	assert.doesNotMatch(
+		result.findings[0].next,
+		/Daily|deploy-p1 --agent releaser`/,
+	);
 	assert.match(
 		result.findings[0].detail,
 		/write \/ apply \/ Apply p1 command」，错误码 PREVIEW_CHILD_TIMEOUT。$/,
 	);
 	assert.equal(result.failure.stepCodes, null);
+});
+
+test("production chain failure gives separate registration commands for Issue and Daily dispatches", () => {
+	const result = targetStatus("production", {
+		api: fakeApi({ production: [prod(9, "deploy", "completed", "failure")] }),
+		receipts: noReceipts,
+		now,
+	});
+
+	assert.equal(result.status, "chain-failed");
+	assert.deepEqual(kinds(result), ["chain-failed:releaser"]);
+	const { next } = result.findings[0];
+	assert.match(
+		next,
+		/带 Issue 的派单.*`state\.mjs blocker open deploy-production --agent releaser --issue <派单 Issue>`/,
+	);
+	assert.match(
+		next,
+		/无 Issue 的 Daily 派单.*`state\.mjs blocker open deploy-production --agent releaser`/,
+	);
+	assert.match(
+		next,
+		/生产发版仍须有 Daily 生产发版派单或写明原因的紧急修复派单/,
+	);
 });
 
 test("#5178 queue-status and the patrol list the error codes a failed step logged", () => {
@@ -406,6 +434,7 @@ test("queued and running writes are reported as waits, not failures", () => {
 	assert.match(result.findings[0].next, /不要再触发或取消/);
 	assert.match(result.findings[0].next, /可能替换尚未开始的同组请求/);
 	assert.doesNotMatch(result.findings[0].next, /queue: max/);
+	assert.match(result.findings[1].next, /不要触发、取消或重跑/);
 });
 
 test("retirement apply occupies the production queue", () => {
@@ -673,6 +702,47 @@ test("only a mirror bound to the selected publication attempt verifies a rerun",
 	assert.equal(manual.mirrorRun, 205);
 });
 
+test("cancelled rollback, retirement and preview destroy keep the original request", () => {
+	for (const [target, command, api] of [
+		[
+			"production",
+			"rollback",
+			fakeApi({ production: [prod(81, "rollback", "completed", "cancelled")] }),
+		],
+		[
+			"production",
+			"retirement-apply",
+			fakeApi({
+				production: [prod(81, "retirement-apply", "completed", "cancelled")],
+			}),
+		],
+		[
+			"p1",
+			"destroy",
+			fakeApi({
+				preview: [
+					run(81, "deploy-preview | p1 | destroy", "completed", "cancelled"),
+				],
+			}),
+		],
+	]) {
+		const result = targetStatus(target, { api, receipts: noReceipts, now });
+		assert.equal(result.status, "idle", command);
+		assert.deepEqual(result.lastWrite, { run: 81, conclusion: "cancelled" });
+		assert.deepEqual(
+			kinds(result),
+			command === "rollback"
+				? ["cancelled:releaser", "status-readback:releaser"]
+				: ["cancelled:releaser"],
+		);
+		const { detail, next } = result.findings[0];
+		assert.match(detail, /写入 81 被取消/);
+		assert.match(next, /先核对原命令、取消原因和当前队列/);
+		assert.match(next, /按原请求及授权范围处理/);
+		assert.doesNotMatch(next, /重新提交一次部署|再次部署/);
+	}
+});
+
 test("missing mirrors and undeployed merges go to the releaser", () => {
 	const api = fakeApi({
 		production: [
@@ -723,6 +793,14 @@ test("missing mirrors and undeployed merges go to the releaser", () => {
 	assert.match(next, /等 Daily 验收会话发版/);
 	assert.match(next, /紧急修复.*写明原因后派发布 Agent/);
 	assert.equal(result.images.mirror, "missing");
+	const mirror = result.findings.find((item) => item.kind === "mirror");
+	assert.match(
+		mirror.detail,
+		/最新发布 v0\.1\.14（运行 100）的镜像同步状态为 missing/,
+	);
+	assert.match(mirror.next, /最新发布仅供定位/);
+	assert.match(mirror.next, /已派单候选的标签、发布运行与尝试次数.*同步回执/);
+	assert.match(mirror.next, /沿用该候选/);
 	assert.throws(() => targetStatus("staging", { api }), /production or p1-p5/);
 });
 

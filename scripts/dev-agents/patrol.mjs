@@ -779,7 +779,7 @@ function blockerFinding(record, context, now) {
 				subject,
 				[...problems.map((item) => item.text), ...expired],
 				[
-					`发布 Agent 按 \`node deploy/release/queue-status.mjs --target ${target}\` 的结论修复部署链`,
+					`发布 Agent 按 \`node deploy/release/queue-status.mjs --target ${target}\` 的下一步处理`,
 				],
 			),
 			sessions: registrarSessions(record, context),
@@ -1162,15 +1162,25 @@ export function evaluate(snapshot, now = new Date()) {
 			evaluated.add(`deploy-${target}`);
 			const problems = deployProblems(result);
 			if (problems.length === 0) continue;
+			const register = `state.mjs blocker open deploy-${target} --agent releaser`;
+			const next = [
+				`主会话派发布 Agent 排查。带 Issue 的派单先用 \`${register} --issue <派单 Issue>\` 登记`,
+			];
+			if (target === "production")
+				next.push(
+					`无 Issue 的 Daily 派单按 release 第 2 步用 \`${register}\` 登记`,
+					"生产发版仍须有 Daily 生产发版派单或写明原因的紧急修复派单",
+				);
+			next.push(
+				`再看 \`node deploy/release/queue-status.mjs --target ${target}\``,
+			);
 			findings.push({
 				key: `deploy-${target}`,
 				state: problems.map((item) => item.state).join(","),
 				text: line(
 					`部署目标 ${target}`,
 					problems.map((item) => item.text),
-					[
-						`在主会话派发布 Agent 排查：先 \`state.mjs blocker open deploy-${target} --agent releaser --issue <派单 Issue>\`，再看 \`node deploy/release/queue-status.mjs --target ${target}\``,
-					],
+					next,
 				),
 				// No blocker names who hears about this target, so the finding
 				// stays in the patrol's result: only a registered person's task

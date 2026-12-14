@@ -302,23 +302,28 @@ export function targetStatus(target, { api = github, logs = (id) => ghText(`acti
 				? "新请求可能替换尚未开始的同组请求。"
 				: "预览按槽位使用 `queue: max` 排队。";
 			add("queued", `运行 ${item.run}（${item.command}）已排队 ${item.minutes} 分钟。`, "github", `${queue} 排队中，不要再触发或取消，也不要重跑。`);
-		} else add("running", `运行 ${item.run}（${item.command}）进行中，已 ${item.minutes} 分钟。`, "github", "等待结束，不要取消或重跑。");
+		} else add("running", `运行 ${item.run}（${item.command}）进行中，已 ${item.minutes} 分钟。`, "github", "等待结束。运行中不要触发、取消或重跑。");
 	}
 	let failure = null;
 	if (last && last.conclusion === "failure") {
 		failure = { run: last.id, attempt: last.run_attempt, ...failureDetail(last, api, logs) };
+		const register = `state.mjs blocker open deploy-${target} --agent releaser`;
+		const issueRegistration = `带 Issue 的派单用 \`${register} --issue <派单 Issue>\` 登记。`;
+		const registration = target === "production"
+			? `${issueRegistration} 无 Issue 的 Daily 派单按 release 第 2 步用 \`${register}\` 登记。生产发版仍须有 Daily 生产发版派单或写明原因的紧急修复派单。`
+			: issueRegistration;
 		add(
 			"chain-failed",
 			`最近一次写入 ${last.id}${last.run_attempt > 1 ? `（第 ${last.run_attempt} 次运行）` : ""} 失败在「${failure.job ?? "未知 job"} / ${failure.step ?? "未知步骤"}」${failure.codes.length ? `，错误码 ${failure.codes.join("、")}` : ""}${failure.stepCodes ? `，步骤错误码 ${failure.stepCodes.join("、") || "none"}` : ""}。`,
 			"releaser",
-			`登记 \`state.mjs blocker open deploy-${target} --agent releaser --issue <派单 Issue>\`，按错误码修复部署链后再部署；不要反复重跑。`,
+			`${registration} 按 release 第 3 步和错误码排查。不要反复重跑。`,
 		);
 	} else if (last && last.conclusion === "cancelled" && active.length === 0) {
-		add("cancelled", `最近一次写入 ${last.id} 被取消，当前没有排队的写入。`, "releaser", "确认取消原因后重新提交一次部署。");
+		add("cancelled", `最近一次写入 ${last.id} 被取消，当前没有排队的写入。`, "releaser", "先核对原命令、取消原因和当前队列。按原请求及授权范围处理。队列有排队或运行中的写入时等待。");
 	}
 	const images = target === "production" ? publication(api) : null;
 	if (images && images.mirror !== "succeeded") {
-		add("mirror", `最新发布 ${images.tag}（运行 ${images.run}）的镜像同步状态为 ${images.mirror}。`, "releaser", "镜像同步成功后再部署该版本。");
+		add("mirror", `最新发布 ${images.tag}（运行 ${images.run}）的镜像同步状态为 ${images.mirror}。`, "releaser", "最新发布仅供定位。按 release 第 4 步核对已派单候选的标签、发布运行与尝试次数，以及对应的镜像同步回执。沿用该候选，等待匹配的同步成功。");
 	}
 	if (versionReadback) {
 		add("status-readback", versionReadback.unknown, "releaser", "使用 Deploy production 的 status 回读 Helm 当前版本和源提交。");
