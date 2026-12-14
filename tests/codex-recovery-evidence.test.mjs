@@ -165,7 +165,7 @@ test("passive snapshots distinguish a failed seed, closing transport, and first 
 			rollout,
 			rows.map((row) => JSON.stringify(row)).join("\n") + "\n",
 		);
-	const writeDriver = (status, phase, failureCode) =>
+	const writeDriver = (status, ...operations) =>
 		writeFileSync(
 			path,
 			JSON.stringify({
@@ -181,16 +181,14 @@ test("passive snapshots distinguish a failed seed, closing transport, and first 
 						},
 						journals: {
 							[turnId]: {
-								events: [
-									{
-										type: "operation",
-										payload: {
-											phase,
-											failureCode,
-											credential: "private-credential",
-										},
+								events: operations.map(([phase, failureCode]) => ({
+									type: "operation",
+									payload: {
+										phase,
+										failureCode,
+										credential: "private-credential",
 									},
-								],
+								})),
 							},
 						},
 					},
@@ -219,15 +217,21 @@ test("passive snapshots distinguish a failed seed, closing transport, and first 
 		event("task_complete", { error: { message: "private-provider-error" } }),
 	);
 	writeRollout();
-	writeDriver("failed", "failed", "request_rejected");
+	writeDriver("failed", ["failed", "request_rejected"]);
 	capture("close", "before-close");
 
 	rows.pop();
 	writeRollout();
-	writeDriver("running", "started");
+	writeDriver("running", ["started"]);
 	capture("crash", "before-close");
 	provider.push({ phase: "response-close", requestOrdinal: 1 });
-	writeDriver("running", "unknown", "response_incomplete");
+	writeDriver(
+		"running",
+		["completed"],
+		["unknown", "response_incomplete"],
+		["unknown", "recovery_unconfirmed"],
+		["private-unknown-phase", "private-unknown-failure"],
+	);
 	capture("crash", "after-close", "returned");
 	rows.push(
 		event("turn_aborted", { turn_id: "private-unrelated-turn" }),
@@ -235,7 +239,7 @@ test("passive snapshots distinguish a failed seed, closing transport, and first 
 	);
 	writeRollout();
 	capture("crash", "before-reopen", "returned");
-	writeDriver("failed", "failed", "response_incomplete");
+	writeDriver("failed", ["failed", "response_incomplete"]);
 	capture("crash", "first-read", "returned", "failed");
 
 	const raw = readFileSync(output, "utf8");
@@ -247,7 +251,17 @@ test("passive snapshots distinguish a failed seed, closing transport, and first 
 	assert.equal(failedBeforeClose.driver.status, "failed");
 	assert.equal(failedBeforeClose.nativeHistory.status, "failed");
 	assert.equal(beforeClose.nativeHistory.status, "running");
-	assert.deepEqual(afterClose.driver.failureCodes, ["response_incomplete"]);
+	assert.deepEqual(afterClose.driver.phases, [
+		"completed",
+		"unknown",
+		"unknown",
+		"other",
+	]);
+	assert.deepEqual(afterClose.driver.failureCodes, [
+		"response_incomplete",
+		"recovery_unconfirmed",
+		"other",
+	]);
 	assert.deepEqual(
 		afterClose.provider.map(({ phase }) => phase),
 		["request", "response-close"],

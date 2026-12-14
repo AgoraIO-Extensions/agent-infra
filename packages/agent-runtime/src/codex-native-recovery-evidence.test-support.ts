@@ -13,6 +13,7 @@ const recordedStatus = z.enum([...statuses, "missing", "other"]);
 const operationPhase = z.enum([
 	"intent",
 	"started",
+	"completed",
 	"succeeded",
 	"failed",
 	"unknown",
@@ -25,6 +26,7 @@ const failureCode = z.enum([
 	"dependency_unavailable",
 	"response_incomplete",
 	"interrupted",
+	"recovery_unconfirmed",
 	"other",
 ]);
 const traceItem = z.strictObject({
