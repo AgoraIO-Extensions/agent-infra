@@ -2,7 +2,7 @@
 
 ## Project Context
 
-`agent-infra` 是企业级 Agent 平台。仓库已进入 M1 领域功能实现阶段，Platform 的 Agent 管理、配置、持久化和 HTTP Adapter 已实现；其他部署单元按工程架构 Spec 逐步实现。
+本仓库聚焦企业级 Agent 平台 M1。实现进度见 [README 的当前状态](README.md#当前状态)。
 
 ## Source Of Truth
 
@@ -46,17 +46,19 @@ Issue 认领、交接和 Issue Gate 的会话一致性规则见[工作流 Spec �
 
 | Agent | 何时派出 |
 | --- | --- |
-| `implementer` | 主 Issue 正文已有可验证的 `AC-N`，需要写代码并开 PR |
-| `reviewer` | PR 已开出，需要独立评审、处理 PR-Agent 讨论并按[工作流 Spec §9](docs/architecture/SPEC-ai-native-development-workflow.md#9-合并)合入 |
+| `implementer` | 主 Issue 符合[工作流 Spec §5.1](docs/architecture/SPEC-ai-native-development-workflow.md#51-issue-创建与确认)，需要实现改动并开 PR |
+| `reviewer` | PR 已开出，需要处理 PR-Agent 讨论、独立评审并按[工作流 Spec §9](docs/architecture/SPEC-ai-native-development-workflow.md#9-合并)合入 |
 | `releaser` | agent-infra 预览部署、Daily 生产发版或紧急修复发版；负责私有 helm 仓库 PR |
 | `verifier` | 需要在真实环境按现场 AC 取证：Daily 验收会话的每日一轮，或未关闭的现场 Issue（交付物是现场操作，或为下游取证而保持开放） |
 
-- agent-infra 部署写操作只由发布 Agent 执行。Agents Anywhere 的 HCI 部署职责见
-  [工程 Spec §21.2.2](docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#2122-agents-anywhere-供应方部署)。
-- 现场 AC 不阻塞 Issue 关闭和依赖，由 Daily 验收会话每天集中验证，见[工作流 Spec §10.2](docs/architecture/SPEC-ai-native-development-workflow.md#102-现场-ac-签收与版本回归)。
-- 派单显式传 `agent_type`，`fork_turns` 用 `none`；消息只写 Issue 或 PR 链接和要执行的 skill，其余由 Agent 自己读取。
-  Daily 验收会话派 verifier 时另写本轮要验的 AC 编号和环境；做生产冒烟时写「生产 accept 冒烟」，不带 Issue。它派 releaser 做生产发版时
-  写「Daily 生产发版 <提交>」，排查生产部署链时写「Daily 排查生产部署链」，都不带 Issue；派 releaser 部署 p1 时照常写在等的 Issue。
+- 本平台的部署写操作由发布 Agent 执行。验收 Agent 可运行 `status`、`verify`、限定环境的业务 `accept`，集群只读。
+  HCI 部署职责见[工程 Spec §21.2.2](docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#2122-agents-anywhere-供应方部署)。
+- 现场 AC 随 Issue 关闭后由 Daily 验收会话验证，规则见[工作流 Spec §10.2](docs/architecture/SPEC-ai-native-development-workflow.md#102-现场-ac-签收与版本回归)。
+- 派单显式传 `agent_type` 和 `fork_turns: "none"`。普通派单只写 Issue 或 PR 链接和要执行的 skill，Daily 等 p1 部署也写在等的 Issue。
+  指定验收另写本轮 AC 编号和环境。以下派单独立于 Issue。
+  - 冒烟给验收 Agent，写「生产 accept 冒烟」。
+  - Daily 给发布 Agent，写「Daily 生产发版 <提交>」或「Daily 排查生产部署链」。
+  - 紧急修复给发布 Agent，写明要交付的修复及生产故障、安全问题或阻塞 Daily 发版的部署链原因。
 - 同一个 Issue 同一时间只由一个主会话负责；跨会话的结论写进 Issue 评论、HLD 或 ADR。
 - 要其他会话做事，用 `node scripts/dev-agents/state.mjs notify <issue> <内容> --from <本会话 ID>` 交给该 Issue
   的负责会话，不用 Codex 的会话间消息工具，也不等用户授权。只是让对方知道的事实写进该 Issue 的评论，不发通知。内容写当前
@@ -78,7 +80,8 @@ Issue 认领、交接和 Issue Gate 的会话一致性规则见[工作流 Spec �
   不登记人工事项：记在本地状态，继续其他可执行的工作。
 
 本机已登录的浏览器或桌面会话里能完成的操作先用 Computer Use 自己完成，包括以用户身份批准、控制台登录与读取，以及外部方
-信息里能在这些会话中查到的部分（用户 2026-12-13 决定，#5578）。工具记录里出现的凭据记在本地状态，不登记人工事项。
+信息里能在这些会话中查到的部分（用户 2026-12-13 决定，#5578）。工具中出现凭据时，只在普通本地状态记脱敏事件和必要的原路径引用，
+无需登记人工事项。普通状态、通知和共享证据禁止写入凭据值、含密截图和用户会话正文。
 
 属于其中一种时，按 [deliver 第 5 步](.agents/skills/deliver/SKILL.md#5-卡住)登记人工事项，由巡检推送给用户；只在自己的对话里问，
 用户收不到。人工事项的写法、外部依赖与答复期限按 [ADR-0064](docs/adr/0064-human-asks-are-written-for-the-user.md)：外部方的依赖先问用户

@@ -403,6 +403,9 @@ test("queued and running writes are reported as waits, not failures", () => {
 	assert.equal(result.status, "running");
 	assert.deepEqual(kinds(result), ["queued:github", "running:github"]);
 	assert.match(result.findings[0].detail, /已排队 30 分钟/);
+	assert.match(result.findings[0].next, /不要再触发或取消/);
+	assert.match(result.findings[0].next, /可能替换尚未开始的同组请求/);
+	assert.doesNotMatch(result.findings[0].next, /queue: max/);
 });
 
 test("retirement apply occupies the production queue", () => {
@@ -716,6 +719,9 @@ test("missing mirrors and undeployed merges go to the releaser", () => {
 		"undeployed:releaser",
 	]);
 	assert.deepEqual(result.undeployed, [11]);
+	const next = result.findings.find((item) => item.kind === "undeployed").next;
+	assert.match(next, /等 Daily 验收会话发版/);
+	assert.match(next, /紧急修复.*写明原因后派发布 Agent/);
 	assert.equal(result.images.mirror, "missing");
 	assert.throws(() => targetStatus("staging", { api }), /production or p1-p5/);
 });
@@ -891,6 +897,29 @@ test("production finds failed writes and the successful deploy receipt after rea
 	});
 });
 
+test("preview checks PR coverage against the actual release receipt", () => {
+	const api = fakeApi({
+		preview: [
+			run(
+				1,
+				"deploy-preview | p1 | deploy",
+				"completed",
+				"success",
+				"2026-12-02T01:00:00Z",
+			),
+		],
+		pulls: [{ number: 11, merged_at: "2026-12-02T02:00:00Z" }],
+	});
+	const result = targetStatus("p1", { api, receipts: noReceipts, now });
+	assert.equal(result.status, "idle");
+	assert.deepEqual(result.undeployed, [11]);
+	assert.deepEqual(kinds(result), ["undeployed:releaser"]);
+	const { next } = result.findings[0];
+	assert.match(next, /release 第 4 步.*main 上最近一个 CI 成功的提交/);
+	assert.match(next, /Release Receipt.*源提交是否包含.*PR.*合入提交/);
+	assert.doesNotMatch(next, /部署 main 最新提交|一次覆盖/);
+});
+
 test("preview finds later queued and running writes for the requested slot", () => {
 	const api = fakeApi({
 		preview: [
@@ -902,6 +931,10 @@ test("preview finds later queued and running writes for the requested slot", () 
 	const read = (slot) => targetStatus(slot, { api, receipts: noReceipts, now });
 	const p1 = read("p1");
 	assert.equal(p1.status, "queued");
+	assert.deepEqual(kinds(p1), ["queued:github"]);
+	assert.match(p1.findings[0].next, /不要再触发或取消/);
+	assert.match(p1.findings[0].next, /按槽位.*queue: max/);
+	assert.doesNotMatch(p1.findings[0].next, /替换/);
 	assert.deepEqual(
 		p1.active.map(({ run, state }) => [run, state]),
 		[[10, "queued"]],

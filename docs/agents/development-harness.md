@@ -28,14 +28,17 @@ node scripts/dev-preflight.mjs verify /absolute/path/to/worktree <source-sha>
 node scripts/dev-preflight.mjs plan
 ```
 
-输出包含 `sourceSha`、`required` 和 `skipped`。`skipped` 每项必须带 reason；跳过不是通过，
-receipt 只表示选择结果。命令复用仓库已有检查，不删除安全、类型、测试、构建或部署门禁。
-只改仓库脚本（`scripts/`）及其测试时，要求 `pnpm check`、针对性测试与 `pnpm test:meta`，`pnpm check-types`、`pnpm build`
-与 `pnpm smoke` 写进 `skipped`；`pnpm docker:build` 在任何改动下都写进 `skipped`，部署镜像以 CI 构建为准（见 AGENTS.md）。脚本测试按实际加载的模块判断，与文件名无关：`tests/` 下的 JavaScript
-模块加载了 `scripts/` 或 `.github/scripts/`，其余只加载 Node 内置模块、第三方包和同类测试模块，并且只被同类测试或脚本加载。
-加载工作区包、`apps/`、`packages/` 或 `deploy/` 的模块，或被应用测试加载的模块，按应用测试处理。跳过的依据是最终产物的
-依赖关系：工作区构建、类型检查和 smoke 入口都不加载这些文件；镜像的 builder 阶段随整个检出复制它们，但没有构建步骤运行
-它们，最终镜像阶段也不复制它们。
+按 receipt 的 `required` 执行检查，记录 `sourceSha` 和 `skipped` 中每项的 reason。
+跳过的项目不能作为通过证据。常用情形如下。
+
+- 改动全部符合[共享 Markdown 路径规则](../../scripts/markdown-files.mjs)时，
+  仅要求空白检查、Markdown lint 和链接检查，`skipped` 为空。
+- 其他改动按实际路径和依赖选择检查，并列出相应的跳过项。例如同时修改受检 Markdown 和角色 TOML，仍须运行上述三项检查，
+  receipt 同时列出应用构建和本地 Docker 构建等跳过项。
+- 只改仓库脚本及其测试时，执行 `pnpm check`、针对性测试与 `pnpm test:meta`，类型检查、构建和 smoke 列为跳过项。
+  脚本测试按实际加载的模块判断。`tests/` 下的 JavaScript 模块须加载 `scripts/` 或 `.github/scripts/`，
+  其余只加载 Node 内置模块、第三方包和同类测试模块，并且只被同类测试或脚本加载。
+  加载工作区包、`apps/`、`packages/` 或 `deploy/` 的模块，或被应用测试加载的测试，按应用测试处理。
 
 receipt 要求 Markdown 检查时，在仓库根目录执行下列命令。新 worktree 或锁文件变化后，先运行
 `pnpm install --frozen-lockfile` 安装链接检查所需的解析依赖。
@@ -47,8 +50,11 @@ npx --yes --package=markdown-link-check@3.15.0 -c \
   "node .github/scripts/check-markdown-links.mjs \"\$(command -v markdown-link-check)\""
 ```
 
-预检、lint 和链接检查共用 [Markdown 路径匹配规则](../../scripts/markdown-files.mjs)。链接检查验证本地目标。
+预检和两项 Markdown 检查共用上述路径规则。链接检查验证本地目标。
 其余检查按 receipt 使用仓库的 `pnpm` 脚本和 [CI 的工作流检查命令](../../.github/workflows/ci.yml)。
+
+`pnpm docker:build` 用于本地排查镜像问题。纯文档 receipt 省略该命令，其他 receipt 把它列为跳过项。
+受影响的部署镜像由 CI heavy validation 在当前 PR head 构建，PR Gate 核对其结果。
 
 本机 Node 主版本与 `.node-version` 不一致时，receipt 多一个 `node` 字段（期望与实际版本、切换方式），stderr 同时提示。
 CI 用 `.node-version` 的版本；带 `node` 字段时的本机检查结果不能记为通过，按 `node.fix` 切换版本再重跑，例如用 nvm 时：
@@ -74,7 +80,7 @@ node scripts/dev-preflight.mjs plan   # 不再带 node 字段
 ## 适用性
 
 本仓库的本地开发由人发起的主会话驱动，可派出 `.codex/agents/` 定义的四个 Codex Agent，规则见
-[AGENTS.md](../../AGENTS.md#codex-agents)。巡检为失效主会话开出的接替会话按
+[AGENTS.md](../../AGENTS.md#codex-agents)。巡检为归档、找不到或租约过期且通知积压的主会话开出的接替会话按
 [工作流 Spec §6](../architecture/SPEC-ai-native-development-workflow.md#6-本地实现与验证) 视同由人发起。外部要求后台
 implementer/merger subagent、无人值守修复或自动合并的通用 skill 仍不适用，除非负责人另行确认并更新本仓库 workflow Spec。
 
@@ -244,8 +250,8 @@ HEAD。这一步运行的是本地 `main` 里的 hook，所以本地 `main` 至�
 
 通知要等会话下一次有动作时才注入，已经停下的会话收不到。`--wake` 补上这一点：本轮给一个会话写了解除、复查或补登记通知，或需派评审、
 检查已结束的 PR 发现，或需要它处理的部署链发现（见上文 `deploy-<目标>`）时，按下一段 `state.mjs notify` 的规则给它排一条不带内容的唤醒，一轮每个会话最多一条；排唤醒失败记入本轮错误，
-由这个会话的下一条通知重排；未 resume 的唤醒不记入错误，由之后一轮的 Codex 唤醒一项报给人。唤醒排在 Codex 队列里期间状态变了，
-会话的 hook 注入的也只是当时的通知。
+重排条件取决于发送路径；未 resume 的唤醒不记入错误，由之后一轮的 Codex 唤醒一项报给人。排队期间状态变动时，
+会话的 hook 注入当时有效的通知。
 
 主会话之间用 `state.mjs notify` 传话，消息也写成负责会话的本地通知，不直接排进 Codex 线程：key 由发送方、Issue 和可选的
 `--key <话题>` 组成，同 key 的未读通知被新的替换，缺省 24 小时（`--ttl <小时>`，最长 168）后过期丢弃，因此内容按
@@ -253,8 +259,34 @@ HEAD。这一步运行的是本地 `main` 里的 hook，所以本地 `main` 至�
 `notify` 的通知和巡检按 Issue 负责关系发的通知记下它们关于哪些 Issue。`state.mjs own <n> --session <新会话> --force` 换掉负责会话时，原会话
 关于 #n 的未读通知转给新会话：只关于 #n 的从原会话移走，同时关于原会话其他 Issue 的两边都留；新会话自己发给原会话的不转回，留在原会话。
 命令输出的 `moved` 是转过去的条数；转交失败时负责关系照样生效，输出带 `moveError`。
-负责会话停着时，用 `codex queue --resume` 排一条不带通知内容的唤醒，写明入队时有几条未读通知，并带本次唤醒标记的 token。
-标记只由该唤醒开始的回合清除（`UserPromptSubmit` 的 prompt 带同一 token），旧唤醒的回合不清除新标记。唤醒仍在
+负责会话停着时，巡检与 `state.mjs notify` 共用一套规则。唤醒只包含入队时的未读条数、标记 token 和原有提示。
+
+- 本机标准安装的 macOS Orca 可直接用于唤醒，巡检进程可以在 Orca 外运行。先确认 Codex rollout 来自 Orca 主线程，再以线程 ID
+  执行 `orca agent show <线程 ID> --environment local --json`。Orca 1.4.309 返回 `agent_provider_id` 时，按固定格式
+  提取唯一 Orca 地址。用同一本机运行时按地址回读，确认聊天只有一个在场位置，且为本机 Codex chat。再只读核对 Orca
+  `agent-session-domain.db` 里的当前绑定。清空聊天可能保留历史别名，每次都重查当前绑定。发送使用 `orca agent send`
+  和 `--environment local`，每条 CLI 调用限时 5 秒。
+- 发送前找不到可确认的 Orca 聊天时，走原有 `codex queue --resume` 路径。没有匹配的本机应用或版本时也走 Codex 路径。
+- 已核实的 Orca 聊天正在跑回合时，由 hook 收取通知。刚通过最后一次 `Stop` 的线程可能仍显示 `working`。这时以本地 Stop 标记
+  和 rollout 为准。如果 Stop 后没有新的进行中回合，仍可排唤醒。
+
+Orca 唤醒的标记位于状态目录的 `notice-wakes/<Codex 线程 ID>.json`，以 `transport: "orca"` 标识。先写 `sending`，再在
+启动 CLI 前核对原线程绑定。该次检查无法确认绑定时，将同一标记改回 Codex 路径再排唤醒。收到有效回执后再次核对原线程绑定，
+绑定一致才更新为 `accepted`。发送中改绑或回读不明时记为
+`unconfirmed`，保留可用的请求 ID。Orca 1.4.309 的 `agent send` 按聊天 ID 入队，无法传入预期的 Codex 线程 ID。
+两次核对之间仍可能清空并复用该聊天 ID。见 [Orca CLI](https://orca.dev/docs/cli/reference#agents-by-id)。
+
+受理后消息可能仍在 Orca 内等待。只有原线程的 `UserPromptSubmit` 收到同一 token 才确认消费并清除标记。其他线程收到可从标记确认的
+Orca 唤醒时，本仓库的 hook 会在读取通知前拦截，缺失工作目录的既有例外也适用。普通 prompt 仍可取走该线程的未读通知，旧 token 保留新标记。
+见 [Codex UserPromptSubmit](https://developers.openai.com/codex/hooks#userpromptsubmit)。
+
+核查 Orca 唤醒时，`refused` 表示明确拒绝，`unconfirmed` 或留存超过 5 分钟的 `sending` 表示结果未知。标记保留时间、Orca 聊天 ID
+以及可核实的请求 ID，通知仍按原期限保留。拿到请求 ID 时，可用 `orca agent wait <requestId> --timeout 5 --environment local --json`
+只读核查。没有请求 ID 时，在对应的聊天查看原唤醒 token 是否已出现。仍待确认时，在原会话开始普通回合即可让 hook 注入有效通知。
+只有独立确认唤醒已处理完或确实未受理，且发送已结束时，才可手动清理同一 token 的标记。Orca 路径上的标记不会因为 Codex 队列为空、
+发来新通知或旧通知过期而重排，也不会转投 Codex 队列。
+
+Codex 路径仍按原有规则管理唤醒标记。匹配同一 token 的回合会清除标记。唤醒仍在
 Codex 队列里（只读查询 `$CODEX_HOME/queue_1.sqlite`，不写入）时不再排第二条，不论等多久。`codex queue` 失败、超时或被杀时
 唤醒可能已经入队，标记保留为待核实；发送中途进程退出、超过 5 分钟的发送标记同样处理。`codex queue` 只在控制 socket
 （`$CODEX_HOME/app-server-control/app-server-control.sock`）存在时带 `--remote`；它以 0 退出、但 stderr 说明消息已入队而线程
@@ -273,7 +305,9 @@ Codex 队列里（只读查询 `$CODEX_HOME/queue_1.sqlite`，不写入）时不
 `state.mjs inbox [--session <id>]` 列出某会话未读、未过期的通知，在 Codex 会话里省略时取本会话。已经排进 Codex 队列的旧消息
 由用户在 Codex Desktop 处理。
 
-负责会话失效（已归档或找不到），或 Codex 负责会话租约已过期（idle）且有超过 2 小时未读的通知（原因写「租约过期且有积压通知」），且仍负责未关闭 Issue 时，巡检先把接替请求写进 `patrol/takeover-waiting.json` 等 30 分钟：
+满足[工作流 Spec §6](../architecture/SPEC-ai-native-development-workflow.md#6-本地实现与验证) 的接替条件时，
+巡检先把请求写进 `patrol/takeover-waiting.json` 等 30 分钟。租约过期且通知积压时，原因写「租约过期且有积压通知」。
+等待期间按下列规则复查。
 其间有会话按 §5.3 认领了这些 Issue（例如用户刚开的会话执行了 `/deliver #N`），原会话不再算失效，请求随之取消。30 分钟内
 有过 §5.3 认领（交接评论或 Issue 创建）的 Issue 不进请求，认领满 30 分钟后再纳入。写入前巡检重新读取这些 Issue 的认领（不用评论缓存）与本地
 负责关系，只有读到 Issue 正文、Issue 作者的类型与 ID 和认领评论才算读到：仍全部归原会话、30 分钟内没有新认领时，才把请求移进 `patrol/takeover.json`，否则本轮继续等待；重新读取失败时
@@ -299,5 +333,6 @@ main 中的 detached checkout）的 worktree，已合入 PR 且提交一致的�
 
 PR Gate 的跳过理由见该 PR 的 GitHub Actions Summary。复现性质测试时，在对应提交使用
 `PROPERTY_SEED=<seed> node scripts/gate-properties.mjs full`。也可以用 `node tests/properties/run.mjs <样本文件>` 回放失败输入。
-用 `node deploy/release/queue-status.mjs <Actions运行编号>` 回读目标队列和候选；用 `--target <production|p1>` 查看目标为何没有推进：在跑与排队的写入、最近一次写入（accept 只核对已部署的版本，不算写入）、最近一次失败的 job、步骤和错误码（含该步骤输出中的错误码）、最近一次成功 deploy 的 Release Receipt 记下的版本与源提交（生产读 apply 回执 artifact，预览槽位读写入 job 日志末尾的回读结果；读不到时写明原因；预览槽位之后成功 destroy 时写明已销毁，destroy 开始后没有成功结束时要求用 status 回读）、镜像同步状态，以及上次成功部署后合入的 PR。发布门禁见
-[工作流 Spec §10](../architecture/SPEC-ai-native-development-workflow.md)。
+用 `node deploy/release/queue-status.mjs <Actions 运行编号>` 回读单个运行及候选。
+从 [release 第 1 步](../../.agents/skills/release/SKILL.md#1-读目标状态)查看目标队列和实际部署。
+脚本的发现文案供巡检定位，预览源按 release 第 4 步选，PR 覆盖按第 5 步逐一核对。
