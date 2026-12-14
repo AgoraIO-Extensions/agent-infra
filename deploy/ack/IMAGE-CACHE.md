@@ -11,6 +11,11 @@
 下文的实时 Ready 检查、启用新镜像门禁与禁止冷拉要求，仅适用于显式启用严格缓存准入的路径。
 缓存准备工具自身失败仍保留失败回执，不代表预热完成，也不自动改变业务部署模式。
 
+生产 Plan 的 ImageCache 清单报告以选定的 Helm revision 为基准，按名称和规格列出声明的增减。
+现场报告另列证据支持的历史保留数与未主动预热数。库存读取失败时沿用完整兼容渲染，仍用可读的清单对比声明，
+现场统计记为未知。Registry 扫描继续核对冷拉模板的精确引用，引用来自 Helm 渲染文本。
+发布后的实际覆盖和命中仍按下文的取证规则确认。
+
 1. 正式 `Publish images` 成功后，独立 `ACK image cache plan` workflow 校验同 run/attempt 的
    发布索引回执。回执包含六个基础镜像，可按发布版本追加 adapter、receiver，并可带稳定版本的完整 latest 晋级记录。
    计划取六个基础镜像的 `linux/amd64` child digest，上传不可变 cache plan artifact；workflow 不取得
