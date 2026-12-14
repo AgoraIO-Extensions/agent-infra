@@ -1,5 +1,11 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+	appendFileSync,
+	existsSync,
+	mkdirSync,
+	readFileSync,
+	writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { handle } from "../scripts/dev-agents/hook.mjs";
@@ -7,7 +13,12 @@ import {
 	markTakeover,
 	TAKEOVER_GRACE_MINUTES,
 } from "../scripts/dev-agents/patrol.mjs";
-import { NOTICE_WAKE_PREFIX, utcNow } from "../scripts/dev-agents/state.mjs";
+import {
+	NOTICE_WAKE_PREFIX,
+	sessionInTurn,
+	takeNotices,
+	utcNow,
+} from "../scripts/dev-agents/state.mjs";
 import {
 	agentPull,
 	HOUR,
@@ -417,6 +428,70 @@ test("a wake-up that waits in the Codex queue unresumed, or after its deep link,
 		);
 		assert.equal(run.messages.length, 3);
 		assert.equal("human|codex-wake" in sent(), false);
+	} finally {
+		run.close();
+	}
+});
+
+// #5595, replaying #5143 on 2026-12-13: the turn a wake-up started ended
+// without its hook clearing the marker, and later rounds did not wake the
+// owner until its lease expired and it was listed for takeover.
+test("a round replaces a wake-up marker whose turn ended without clearing it, and queues none while that turn runs", async () => {
+	const world = {
+		sessions: { [OWNER]: { mtimeMs: Date.now() - HOUR } },
+		prs: { 57: MERGED },
+		issues: { 4770: issue(OWNER) },
+		closed: [520],
+	};
+	const run = harness(world);
+	// The owner's rollout, which the round reads for its turns.
+	const rollout = join(run.dir, "rollout.jsonl");
+	writeFileSync(rollout, "");
+	world.sessions[OWNER].path = rollout;
+	run.codex.inTurn = (path) => sessionInTurn(path);
+	const event = (type, now) =>
+		appendFileSync(
+			rollout,
+			`${JSON.stringify({ timestamp: now.toISOString(), type: "event_msg", payload: { type } })}\n`,
+		);
+	const declare = (key, ...wait) =>
+		run.state(
+			...["blocker", "open", key, "--agent", "main", "--issue", "4770"],
+			...wait,
+		);
+	const token = () =>
+		JSON.parse(
+			readFileSync(join(run.dir, "notice-wakes", `${OWNER}.json`), "utf8"),
+		).token;
+	try {
+		const start = Date.now();
+		const at = (minutes) => new Date(start + minutes * 60_000);
+		run.state("own", "4770", "--session", OWNER);
+		// The owner's last turn has ended: its Stop hook marked it stopped,
+		// and a resolution wakes it.
+		takeNotices(OWNER, { dir: run.dir, ending: true });
+		declare("relay-4770", "--wait", "pr:57");
+		assert.deepEqual((await run.round(at(0))).wakes, [{ session: OWNER }]);
+		const first = token();
+		// Codex takes the wake-up off the queue and its turn starts, and the
+		// turn's hook does not run: while the turn runs, a round queues none.
+		run.codex.queued.length = 0;
+		event("task_started", at(1));
+		declare("relay2-4770", "--wait", "issue:520");
+		assert.deepEqual((await run.round(at(2))).wakes, []);
+		assert.equal(token(), first);
+		assert.equal(run.codex.queued.length, 0);
+		// The turn ends with the marker left: the next round's resolution
+		// wakes the owner under a new marker.
+		event("task_complete", at(3));
+		declare("relay3-4770", "--wait", "issue:520");
+		const ended = await run.round(at(4));
+		assert.deepEqual(ended.errors, []);
+		assert.deepEqual(ended.wakes, [{ session: OWNER }]);
+		assert.notEqual(token(), first);
+		const [wake] = run.wakes(OWNER);
+		assert.ok(wake.message.includes(token()), wake.message);
+		assert.equal(run.codex.queued.length, 1);
 	} finally {
 		run.close();
 	}
