@@ -8,9 +8,9 @@ set -euo pipefail
 profile=${1:-}
 gh_sha=4c806978ffce1cec70853302a56d70ac6da4f19bae7adca4e1a8ab00633dd91d
 helm_diff_sha=504e99410611daa70702362e1b10dc74929df8a912cb3f6b5d21d1ee9d0cb7d9
-if [[ "$profile" == read-plan-archives ]]; then
-	exec node "${BASH_SOURCE[0]%/*}/read-plan-deploy-tools.ts" "$gh_sha" "$helm_diff_sha"
-fi
+image_cache=/opt/deploy-tool-archives
+image_gh_archive="$image_cache/gh.tgz"
+image_helm_diff_archive="$image_cache/helm-diff.tgz"
 
 matches_archive() {
 	local file=$1 expected=$2 actual
@@ -19,12 +19,26 @@ matches_archive() {
 	[[ "$actual" == "$expected "* ]]
 }
 
+matches_image_archive() {
+	[[ ! -L "$image_cache" ]] && matches_archive "$@" 2>/dev/null
+}
+
+if [[ "$profile" == read-plan-archives ]]; then
+	# Apply can skip downloading even a valid Plan artifact when its image has both tools.
+	if [[ -n ${DEPLOY_TOOL_ARTIFACT_ID:-} ]] &&
+		matches_image_archive "$image_gh_archive" "$gh_sha" &&
+		matches_image_archive "$image_helm_diff_archive" "$helm_diff_sha"; then
+		exit 0
+	fi
+	exec node "${BASH_SOURCE[0]%/*}/read-plan-deploy-tools.ts" "$gh_sha" "$helm_diff_sha"
+fi
+
 stage_plan_archives() (
 	local directory
 	[[ -f "$gh_archive" && ! -L "$gh_archive" && -f "$helm_diff_archive" && ! -L "$helm_diff_archive" ]] || return 1
 	directory=$(mktemp -d "$RUNNER_TEMP/deploy-tool-publish-XXXXXX") || return 1
 	trap 'rm -rf -- "$directory"' EXIT
-	mv "$gh_archive" "$helm_diff_archive" "$directory" || return 1
+	install -m 0600 "$gh_archive" "$helm_diff_archive" "$directory" || return 1
 	printf 'directory=%s\n' "$directory" >> "$GITHUB_OUTPUT" || return 1
 	trap - EXIT
 )
@@ -83,6 +97,21 @@ if [[ -z "$profile" && "$restore_dir" == "$restore_prefix"* && "${restore_dir#"$
 fi
 gh_archive="$archive_dir/gh.tgz"
 helm_diff_archive="$archive_dir/helm-diff.tgz"
+image_hits=0
+if (( install_gh )) && matches_image_archive "$image_gh_archive" "$gh_sha"; then
+	gh_archive=$image_gh_archive
+	(( image_hits += 1 ))
+fi
+if (( install_helm_diff )) && matches_image_archive "$image_helm_diff_archive" "$helm_diff_sha"; then
+	helm_diff_archive=$image_helm_diff_archive
+	(( image_hits += 1 ))
+fi
+image_candidates=$(( install_gh + install_helm_diff ))
+if (( image_hits > 0 )); then
+	echo "Deploy tool image cache: hit ($image_hits/$image_candidates archives)"
+elif (( image_candidates > 0 )); then
+	echo "Deploy tool image cache: miss (requested archives unavailable or invalid)"
+fi
 
 fetch https://mirrors.aliyun.com/kubernetes-new/core/stable/v1.36/deb/amd64/kubectl_1.36.6-1.1_amd64.deb \
 	0588c400146c5287c40deaa007bdff8aecdf8a93d5ae0e374a99c61b76b8d83a "$tools/download/kubectl.deb" "${kubectl_limits[@]}"
@@ -96,7 +125,7 @@ install -m 0755 "$tools/download/usr/bin/kubectl" "$tools/bin/kubectl"
 # GitHub release assets resume across attempts; the cluster's GitHub route can drop to ~10 KB/s (#5590).
 github_limits=(600 0 0 8)
 if (( install_gh )); then
-	if [[ "$archive_dir" == "$tools/download" ]]; then
+	if [[ "$gh_archive" == "$tools/download/gh.tgz" ]]; then
 		fetch https://api.github.com/repos/cli/cli/releases/assets/679195621 "$gh_sha" "$gh_archive" "${github_limits[@]}"
 	fi
 	tar -xzf "$gh_archive" -C "$tools/bin" --strip-components=2 gh_2.103.3_linux_amd64/bin/gh
@@ -114,7 +143,7 @@ if (( install_helm )); then
 fi
 
 if (( install_helm_diff )); then
-	if [[ "$archive_dir" == "$tools/download" ]]; then
+	if [[ "$helm_diff_archive" == "$tools/download/helm-diff.tgz" ]]; then
 		fetch https://api.github.com/repos/databus23/helm-diff/releases/assets/589788383 "$helm_diff_sha" "$helm_diff_archive" "${github_limits[@]}"
 	fi
 	tar -xzf "$helm_diff_archive" -C "$tools/helm-plugins" diff/plugin.yaml diff/bin/diff
@@ -129,7 +158,7 @@ if (( install_pnpm )); then
 	chmod 0755 "$tools/bin/pnpm"
 fi
 
-if [[ -z "$profile" && ${DEPLOY_TOOL_PUBLISH_ARCHIVES:-} == 1 && -n ${GITHUB_OUTPUT:-} ]]; then
+if [[ -z "$profile" && ${DEPLOY_TOOL_PUBLISH_ARCHIVES:-} == 1 && -n ${GITHUB_OUTPUT:-} ]] && (( image_hits < image_candidates )); then
 	stage_plan_archives 2>/dev/null || echo "Deploy tool artifact: miss (staging unavailable)"
 fi
 rm -rf "$tools/download"

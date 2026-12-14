@@ -8,10 +8,11 @@ import {
 	readdirSync,
 	readFileSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 
 const installer = new URL(
@@ -35,6 +36,24 @@ const pnpmUrl = "https://registry.npmmirror.com/pnpm/-/pnpm-11.20.0.tgz";
 const token = "fixture-read-token";
 const head = "a".repeat(40);
 
+function toolArchive(dir, name, entries) {
+	const memberDir = join(dir, name + "-members");
+	for (const [member, contents] of Object.entries(entries)) {
+		const entry = join(memberDir, member);
+		mkdirSync(dirname(entry), { recursive: true });
+		writeFileSync(entry, contents, { mode: 0o755 });
+	}
+	const archive = join(dir, name);
+	execFileSync("tar", [
+		"-czf",
+		archive,
+		"-C",
+		memberDir,
+		...Object.keys(entries),
+	]);
+	return readFileSync(archive);
+}
+
 function fixture(t) {
 	const dir = mkdtempSync(join(tmpdir(), "deploy-tool-artifact-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -42,10 +61,13 @@ function fixture(t) {
 	mkdirSync(temp);
 	const output = join(dir, "output");
 	const fetchLog = join(dir, "fetch.log");
-	const gh = Buffer.from("gh archive");
-	const diff = Buffer.from("helm-diff archive");
-	writeFileSync(join(dir, "gh.tgz"), gh);
-	writeFileSync(join(dir, "helm-diff.tgz"), diff);
+	const gh = toolArchive(dir, "gh.tgz", {
+		"gh_2.103.3_linux_amd64/bin/gh": "fixture gh",
+	});
+	const diff = toolArchive(dir, "helm-diff.tgz", {
+		"diff/plugin.yaml": "name: diff\n",
+		"diff/bin/diff": "fixture diff",
+	});
 	const archive = (...members) => {
 		const zip = join(dir, "artifact.zip");
 		rmSync(zip, { force: true });
@@ -216,12 +238,8 @@ function install(
 	fi
 	[[ "$1" == "-xzf" && "$3" == "-C" && -s "$2" ]]
 	case "$(basename "$2")" in
-		gh.tgz) printf gh > "$4/gh" ;;
+		gh.tgz|helm-diff.tgz) exec /usr/bin/tar "$@" ;;
 		helm.tgz) printf helm > "$4/helm" ;;
-		helm-diff.tgz)
-			mkdir -p "$4/diff/bin"
-			printf diff > "$4/diff/bin/diff"
-			;;
 		pnpm.tgz) mkdir -p "$4/bin" ;;
 		*) exit 99 ;;
 	esac
@@ -230,6 +248,7 @@ function install(
 	);
 	const script = join(ack, "install-deploy-tools.sh");
 	const source = readFileSync(installer, "utf8")
+		.replace("/opt/deploy-tool-archives", join(f.dir, "image-cache"))
 		.replace(
 			"4c806978ffce1cec70853302a56d70ac6da4f19bae7adca4e1a8ab00633dd91d",
 			sha256(f.gh),
@@ -293,6 +312,8 @@ function install(
 			GITHUB_OUTPUT: output,
 			DEPLOY_TOOL_PUBLISH_ARCHIVES: publish,
 			DEPLOY_TOOL_RESTORE_DIR: directory,
+			DEPLOY_TOOL_ARCHIVE_DIR: f.dir,
+			DEPLOY_TOOL_ARTIFACT_ID: profile === "read-plan-archives" ? "45" : "",
 			FIXTURE_RELEASE_LOG: releaseLog,
 			FIXTURE_FETCH_FAILURE: fetchFailure,
 			FIXTURE_CLEANUP_FAILURE: cleanupFailure ? "1" : "",
@@ -302,7 +323,10 @@ function install(
 	});
 	const tools = join(f.temp, "deploy-tools");
 	return {
-		bins: readdirSync(join(tools, "bin")).sort(),
+		bins:
+			profile === "read-plan-archives"
+				? []
+				: readdirSync(join(tools, "bin")).sort(),
 		helmPlugins: readFileSync(join(f.dir, "env"), "utf8"),
 		code: result.status,
 		log: result.stdout + result.stderr,
@@ -315,6 +339,128 @@ const githubRelease = [
 	"https://api.github.com/repos/cli/cli/releases/assets/679195621",
 	"https://api.github.com/repos/databus23/helm-diff/releases/assets/589788383",
 ];
+
+function imageCache(f) {
+	const cache = join(f.dir, "image-cache");
+	mkdirSync(cache);
+	return cache;
+}
+
+test("Plan omits the tool artifact and Apply uses the image when both archives match", (t) => {
+	const f = fixture(t);
+	const cache = imageCache(f);
+	writeFileSync(join(cache, "gh.tgz"), f.gh, { mode: 0o444 });
+	writeFileSync(join(cache, "helm-diff.tgz"), f.diff, { mode: 0o444 });
+	for (const publish of ["1", ""]) {
+		const result = install(f, { publish });
+		assert.equal(result.code, 0, result.log);
+		assert.deepEqual(result.urls, [kubectlUrl, helmUrl, pnpmUrl]);
+		assert.deepEqual(result.bins, ["gh", "helm", "kubectl", "pnpm"]);
+		assert.match(result.log, /Deploy tool image cache: hit \(2\/2 archives\)/u);
+		assert.equal(result.directory, undefined);
+		assert.equal(
+			readFileSync(join(f.temp, "deploy-tools/bin/gh"), "utf8"),
+			"fixture gh",
+		);
+		assert.equal(
+			readFileSync(
+				join(f.temp, "deploy-tools/helm-plugins/diff/plugin.yaml"),
+				"utf8",
+			),
+			"name: diff\n",
+		);
+		assert.equal(
+			readFileSync(
+				join(f.temp, "deploy-tools/helm-plugins/diff/bin/diff"),
+				"utf8",
+			),
+			"fixture diff",
+		);
+		assert.deepEqual(readFileSync(join(cache, "gh.tgz")), f.gh);
+		assert.deepEqual(readFileSync(join(cache, "helm-diff.tgz")), f.diff);
+	}
+	const read = install(f, { profile: "read-plan-archives" });
+	assert.equal(read.code, 0, read.log);
+	assert.deepEqual(read.urls, []);
+	assert.equal(read.directory, undefined);
+});
+
+test("Plan fetches only missing or invalid image archives and stages both for older Apply images", (t) => {
+	const f = fixture(t);
+	const cache = imageCache(f);
+	const gh = join(cache, "gh.tgz");
+	const diff = join(cache, "helm-diff.tgz");
+	writeFileSync(gh, f.gh, { mode: 0o444 });
+	const olderDiff = toolArchive(f.dir, "older-helm-diff.tgz", {
+		"diff/plugin.yaml": "name: diff\n",
+		"diff/bin/diff": "older fixture diff",
+	});
+	for (const [condition, create] of [
+		["absent", () => {}],
+		["corrupt", () => writeFileSync(diff, f.diff.subarray(1), { mode: 0o444 })],
+		["changed version", () => writeFileSync(diff, olderDiff, { mode: 0o444 })],
+		["directory", () => mkdirSync(diff)],
+		["symlink", () => symlinkSync(join(f.dir, "helm-diff.tgz"), diff)],
+	]) {
+		create();
+		const plan = install(f, { publish: "1" });
+		assert.equal(plan.code, 0, condition + plan.log);
+		assert.deepEqual(
+			plan.urls,
+			[kubectlUrl, helmUrl, githubRelease[1], pnpmUrl],
+			condition,
+		);
+		assert.match(plan.log, /Deploy tool image cache: hit \(1\/2 archives\)/u);
+		assert.ok(plan.directory, condition);
+		assert.deepEqual(
+			readFileSync(join(plan.directory, "gh.tgz")),
+			f.gh,
+			condition,
+		);
+		assert.deepEqual(
+			readFileSync(join(plan.directory, "helm-diff.tgz")),
+			f.diff,
+			condition,
+		);
+		assert.deepEqual(readFileSync(gh), f.gh, condition);
+		rmSync(diff, { force: true, recursive: true });
+	}
+	const apply = f.run(f.archive("gh.tgz", "helm-diff.tgz"));
+	const mixedApply = install(f, { directory: apply.directory });
+	assert.equal(mixedApply.code, 0, mixedApply.log);
+	assert.deepEqual(mixedApply.urls, [kubectlUrl, helmUrl, pnpmUrl]);
+	assert.match(mixedApply.log, /Deploy tool artifact: hit \(2 archives\)/u);
+});
+
+test("reduced profiles verify only the image archives they need", (t) => {
+	const f = fixture(t);
+	const cache = imageCache(f);
+	writeFileSync(join(cache, "gh.tgz"), f.gh, { mode: 0o444 });
+	writeFileSync(join(cache, "helm-diff.tgz"), f.diff, { mode: 0o444 });
+	for (const [profile, urls, bins, hit] of [
+		["production-status", [kubectlUrl, helmUrl], ["helm", "kubectl"], false],
+		[
+			"production-accept",
+			[kubectlUrl, helmUrl],
+			["gh", "helm", "kubectl"],
+			true,
+		],
+		["receiver", [kubectlUrl], ["gh", "kubectl"], true],
+		["kubectl-pnpm", [kubectlUrl, pnpmUrl], ["kubectl", "pnpm"], false],
+	]) {
+		const result = install(f, { profile, publish: "1" });
+		assert.equal(result.code, 0, result.log);
+		assert.deepEqual(result.urls, urls, profile);
+		assert.deepEqual(result.bins, bins, profile);
+		assert.equal(
+			result.log.includes("Deploy tool image cache: hit (1/1 archives)"),
+			hit,
+			profile,
+		);
+		assert.equal(result.helmPlugins, "");
+		assert.equal(result.directory, undefined);
+	}
+});
 
 test("Plan stages only the verified archives and Apply skips the two GitHub release assets", (t) => {
 	const f = fixture(t);
@@ -333,7 +479,7 @@ test("Plan stages only the verified archives and Apply skips the two GitHub rele
 			join(f.temp, "deploy-tools", "helm-plugins", "diff", "bin", "diff"),
 			"utf8",
 		),
-		"diff",
+		"fixture diff",
 	);
 	assert.ok(plan.directory?.startsWith(`${f.temp}/`));
 	assert.deepEqual(readdirSync(plan.directory).sort(), [
@@ -350,7 +496,7 @@ test("Plan stages only the verified archives and Apply skips the two GitHub rele
 			join(f.temp, "deploy-tools", "helm-plugins", "diff", "bin", "diff"),
 			"utf8",
 		),
-		"diff",
+		"fixture diff",
 	);
 	assert.deepEqual(
 		result.urls,

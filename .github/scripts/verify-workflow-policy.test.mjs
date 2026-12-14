@@ -677,6 +677,35 @@ test("deploy runner archive pin must match Plan, Apply and mirror uploads", asyn
   }
 });
 
+test("deploy runner tool archives use the official releases, fixed paths, and installer digests", async () => {
+  const workflows = await actualWorkflows();
+  const dockerfile = await fs.readFile("deploy/deploy-runner/Dockerfile", "utf8");
+  const installer = await fs.readFile("deploy/ack/install-deploy-tools.sh", "utf8");
+  for (const [name, source] of [
+    ["gh.tgz", "https://github.com/cli/cli/releases/download/v2.103.3/gh_2.103.3_linux_amd64.tar.gz"],
+    ["helm-diff.tgz", "https://github.com/databus23/helm-diff/releases/download/v3.15.15/helm-diff-linux-amd64.tgz"],
+  ]) {
+    const destination = `/opt/deploy-tool-archives/${name}`;
+    const add = dockerfile.split("\n").find((line, index, lines) => lines[index + 1]?.trim() === `${source} \\`);
+    assert.ok(add, source);
+    for (const [from, to] of [
+      [source, source.replace("github.com", "downloads.example.com")],
+      [source, source.replace("amd64", "arm64")],
+      [destination, `/tmp/${name}`],
+      [add, add.replace(/(--checksum=sha256:)[0-9a-f]{64}/u, "$1" + "f".repeat(64))],
+      [add, add.replace("--chmod=0444", "--chmod=0644")],
+      [add, add.replace("--chown=0:0", "--chown=1001:1001")],
+    ]) {
+      const mutated = dockerfile.replace(from, to);
+      assert.notEqual(mutated, dockerfile, String(from));
+      assert(validateWorkflowDocuments(workflows, mutated).some((error) => error.startsWith("Deploy runner image")), String(from));
+    }
+  }
+  const driftedInstaller = installer.replace(/^(gh_sha=)[0-9a-f]{64}$/mu, "$1" + "e".repeat(64));
+  assert.notEqual(driftedInstaller, installer);
+  assert(validateWorkflowDocuments(workflows, dockerfile, driftedInstaller).some((error) => error.startsWith("Deploy runner image")));
+});
+
 test("privileged pull_request_target jobs never run on the shared ECI pool", async () => {
   for (const [name, job] of [["pr-gate-refresh.yml", "refresh"], ["ci-waiver.yml", "rerun"], ["pr-gates.yml", "issue"], ["auto-merge.yml", "cancel"]]) {
     const workflows = await actualWorkflows();
