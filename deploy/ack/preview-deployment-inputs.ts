@@ -27,6 +27,72 @@ function check(value: unknown): asserts value {
 	if (!value) throw new Error("PREVIEW_DEPLOY_INPUT_INVALID");
 }
 
+type RegistryTargetStage = "identity" | "input" | "private_git" | "binding" | "source";
+type RegistryTargetReason =
+	| "KUBECONFIG_PREPARATION_FAILED"
+	| "OIDC_CREDENTIAL_TIMEOUT"
+	| "KUBERNETES_AUTHENTICATION_FAILED"
+	| "KUBERNETES_READ_DENIED"
+	| "KUBERNETES_READ_TIMEOUT"
+	| "KUBERNETES_INPUT_READ_FAILED"
+	| "KUBERNETES_INPUT_INVALID"
+	| "PRIVATE_MAIN_READ_FAILED"
+	| "PRIVATE_MAIN_REF_INVALID"
+	| "PRIVATE_HISTORY_CHECK_FAILED"
+	| "PREVIEW_PRIVATE_MAIN_MOVED"
+	| "PRIVATE_ARCHIVE_READ_FAILED"
+	| "PRIVATE_ARCHIVE_COMMIT_INVALID"
+	| "PRIVATE_ARCHIVE_CONTENT_INVALID"
+	| "PREVIEW_SLOT_REGISTRY_NOT_CONFIGURED";
+
+export class PreviewRegistryTargetFailure extends Error {
+	readonly stage: RegistryTargetStage;
+	readonly reason: RegistryTargetReason;
+
+	constructor(stage: RegistryTargetStage, reason: RegistryTargetReason) {
+		super(reason);
+		this.stage = stage;
+		this.reason = reason;
+	}
+}
+
+function registryBoundary<T>(
+	stage: RegistryTargetStage,
+	reason: RegistryTargetReason,
+	action: () => T,
+): T {
+	try {
+		return action();
+	} catch (error) {
+		if (error instanceof PreviewRegistryTargetFailure) throw error;
+		throw new PreviewRegistryTargetFailure(stage, reason);
+	}
+}
+
+function registryInputSource(config: string, slot: PreviewSlot, env: NodeJS.ProcessEnv) {
+	const resource = slot + "-input-source";
+	let response: string;
+	try {
+		response = readSecret(config, resource, env);
+	} catch (error) {
+		const failure = error as { code?: string; stderr?: Buffer };
+		// Use only recognized kubectl diagnostics for attribution. The original
+		// error and output may include private input material or runner paths.
+		const stderr = failure.stderr?.toString("utf8") ?? "";
+		if (/^(?:github-oidc-credential: The operation was aborted due to timeout|.*getting credentials: .*context deadline exceeded)/imu.test(stderr))
+			throw new PreviewRegistryTargetFailure("identity", "OIDC_CREDENTIAL_TIMEOUT");
+		if (/^github-oidc-credential:|getting credentials: exec:|^Error from server \(Unauthorized\):|^error: You must be logged in/imu.test(stderr))
+			throw new PreviewRegistryTargetFailure("identity", "KUBERNETES_AUTHENTICATION_FAILED");
+		if (/^Error from server \(Forbidden\):/mu.test(stderr))
+			throw new PreviewRegistryTargetFailure("input", "KUBERNETES_READ_DENIED");
+		if (failure.code === "ETIMEDOUT" || /context deadline exceeded|Client\.Timeout exceeded/iu.test(stderr))
+			throw new PreviewRegistryTargetFailure("input", "KUBERNETES_READ_TIMEOUT");
+		throw new PreviewRegistryTargetFailure("input", "KUBERNETES_INPUT_READ_FAILED");
+	}
+	return registryBoundary("input", "KUBERNETES_INPUT_INVALID", () =>
+		parseSecret(response, resource).data);
+}
+
 function slotPaths(slot: PreviewSlot) {
 	const secrets = `.secrets/${slot}/`;
 	const environment = `environments/${slot}/`;
@@ -157,35 +223,54 @@ function decode(value: unknown) {
 	return bytes;
 }
 
-function getSecret(config: string, resource: string, env: NodeJS.ProcessEnv) {
-	const object = JSON.parse(client(config, ["get", "secret", resource, "-o", "json"], env));
-	check(object.type === "Opaque" && object.metadata?.namespace === control && object.metadata.name === resource &&
+function readSecret(config: string, resource: string, env: NodeJS.ProcessEnv) {
+	return client(config, ["get", "secret", resource, "-o", "json"], env);
+}
+
+function parseSecret(response: string, resource: string) {
+	const object = JSON.parse(response);
+	check(object?.type === "Opaque" && object.metadata?.namespace === control && object.metadata.name === resource &&
 		typeof object.metadata.resourceVersion === "string" && object.metadata.resourceVersion.length > 0);
 	return object;
 }
 
-function previewData(work: string, config: string, slot: PreviewSlot, env: NodeJS.ProcessEnv) {
-	const source = getSecret(config, slot + "-input-source", env).data;
-	check(source && !Object.hasOwn(source, piCheckpointSqlKey));
-	const remote = decode(source?.["helm-repository"]).toString("utf8").trim();
-	check(/^ssh:\/\/[a-zA-Z0-9._@:/-]+$/u.test(remote));
+function getSecret(config: string, resource: string, env: NodeJS.ProcessEnv) {
+	return parseSecret(readSecret(config, resource, env), resource);
+}
+
+function previewData(work: string, config: string, slot: PreviewSlot, env: NodeJS.ProcessEnv, registryDiagnostics = false) {
+	const source = registryDiagnostics
+		? registryInputSource(config, slot, env)
+		: getSecret(config, slot + "-input-source", env).data;
+	const atBoundary = registryDiagnostics ? registryBoundary : <T>(
+		_stage: RegistryTargetStage, _reason: RegistryTargetReason, action: () => T,
+	) => action();
 	const key = join(work, "id"), hosts = join(work, "known_hosts");
-	writeFileSync(key, decode(source?.["helm-deploy-key"]), {mode:0o600});
-	writeFileSync(hosts, decode(source?.["known-hosts"]), {mode:0o600});
+	const remote = atBoundary("input", "KUBERNETES_INPUT_INVALID", () => {
+		check(source && !Object.hasOwn(source, piCheckpointSqlKey));
+		const remote = decode(source?.["helm-repository"]).toString("utf8").trim();
+		check(/^ssh:\/\/[a-zA-Z0-9._@:/-]+$/u.test(remote));
+		writeFileSync(key, decode(source?.["helm-deploy-key"]), {mode:0o600});
+		writeFileSync(hosts, decode(source?.["known-hosts"]), {mode:0o600});
+		return remote;
+	});
 	const quote = (path: string) => "'" + path.replaceAll("'", "'\\''") + "'";
 	const gitEnv = { PATH: env.PATH, HOME: work, GIT_CONFIG_NOSYSTEM:"1", GIT_TERMINAL_PROMPT:"0",
 		GIT_SSH_COMMAND: "ssh -F /dev/null -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=" + quote(hosts) + " -i " + quote(key) };
 	const remoteHead = () => {
-		const row = run("git", ["ls-remote", "--exit-code", remote, "refs/heads/main"], gitEnv).toString("utf8").trim();
-		const match = /^([a-f0-9]{40})\trefs\/heads\/main$/u.exec(row);
-		check(match);
-		return match[1]!;
+		const row = atBoundary("private_git", "PRIVATE_MAIN_READ_FAILED", () =>
+			run("git", ["ls-remote", "--exit-code", remote, "refs/heads/main"], gitEnv).toString("utf8").trim());
+		return atBoundary("source", "PRIVATE_MAIN_REF_INVALID", () => {
+			const match = /^([a-f0-9]{40})\trefs\/heads\/main$/u.exec(row);
+			check(match);
+			return match[1]!;
+		});
 	};
 	const commit = remoteHead();
 	let history: ReturnType<typeof deploymentRepositoryHistory> | undefined;
 	const verified = new Set<string>();
 	// Spec §10.3: the run keeps the private commit it recorded while later commits leave this slot's input paths unchanged.
-	const unchangedSince = (from: string, to: string) => {
+	const unchangedSince = (from: string, to: string) => atBoundary("source", "PRIVATE_HISTORY_CHECK_FAILED", () => {
 		check(/^[a-f0-9]{40}$/u.test(from) && /^[a-f0-9]{40}$/u.test(to));
 		if (from === to || verified.has(from + ".." + to)) return;
 		if (!history) {
@@ -203,12 +288,13 @@ function previewData(work: string, config: string, slot: PreviewSlot, env: NodeJ
 			throw new Error("PREVIEW_DEPLOY_INPUT_INVALID");
 		}
 		if (!drift || drift.changed > 0) {
+			if (registryDiagnostics) throw new PreviewRegistryTargetFailure("source", "PREVIEW_PRIVATE_MAIN_MOVED");
 			console.error(drift ? `private main changed ${drift.changed} ${slot} input path(s) during this run; dispatch again`
 				: "the recorded private commit is not in private main's history; dispatch again");
 			throw new Error("PREVIEW_PRIVATE_MAIN_MOVED");
 		}
 		verified.add(from + ".." + to);
-	};
+	});
 	const current = () => unchangedSince(commit, remoteHead());
 	const archive = (paths: string[], exclude = false): Buffer | undefined => {
 		const include = paths.map(path => ":(literal)agent-infra/" + path);
@@ -220,20 +306,25 @@ function previewData(work: string, config: string, slot: PreviewSlot, env: NodeJ
 			const stderr = (error as { stderr?: Buffer }).stderr?.toString() ?? "";
 			if (paths.length === 1 && stderr.split("\n").some(line =>
 				line.trim().endsWith("pathspec '" + include[0] + "' did not match any files"))) return;
+			if (registryDiagnostics) throw new PreviewRegistryTargetFailure("private_git", "PRIVATE_ARCHIVE_READ_FAILED");
 			throw new Error("PREVIEW_DEPLOY_INPUT_INVALID");
 		}
-		unchangedSince(commit, run("git", ["get-tar-commit-id"], gitEnv, tar).toString().trim());
+		const archivedCommit = atBoundary("source", "PRIVATE_ARCHIVE_COMMIT_INVALID", () =>
+			run("git", ["get-tar-commit-id"], gitEnv, tar).toString().trim());
+		unchangedSince(commit, archivedCommit);
 		return tar;
 	};
 	const read = (path: string) => {
 		const payload = archive([path]);
 		if (!payload) return;
-		const file = "agent-infra/" + path;
-		const contents = run("tar", ["-tf", "-"], gitEnv, payload).toString().trimEnd().split("\n");
-		check(contents.filter(name => !name.endsWith("/")).join("\n") === file);
-		const value = run("tar", ["-xOf", "-", "--", file], gitEnv, payload);
-		check(value.length > 0);
-		return value;
+		return atBoundary("private_git", "PRIVATE_ARCHIVE_CONTENT_INVALID", () => {
+			const file = "agent-infra/" + path;
+			const contents = run("tar", ["-tf", "-"], gitEnv, payload).toString().trimEnd().split("\n");
+			check(contents.filter(name => !name.endsWith("/")).join("\n") === file);
+			const value = run("tar", ["-xOf", "-", "--", file], gitEnv, payload);
+			check(value.length > 0);
+			return value;
+		});
 	};
 	const contains = (path: string) => {
 		// A matching include is validated by upload-archive before its paired exclusion removes the blob.
@@ -264,17 +355,19 @@ function configuredRegistryBinding(data: ReturnType<typeof previewData>, slot: P
 			typeof base !== "string" || !prefixPattern.test(base) || prefix !== base + "/preview/" + slot) throw new Error(error);
 		return { ...id, slot, prefixSha256: sha(Buffer.from(prefix)) };
 	} catch (cause) {
-		if (cause instanceof Error && cause.message === "PREVIEW_PRIVATE_MAIN_MOVED") throw cause;
+		if (cause instanceof PreviewRegistryTargetFailure || (cause instanceof Error && cause.message === "PREVIEW_PRIVATE_MAIN_MOVED")) throw cause;
 		throw new Error(error);
 	}
 }
 
 export function readPreviewRegistryBinding(slot: PreviewSlot, env: NodeJS.ProcessEnv, id: { run: string; attempt: string }) {
-	const work = mkdtempSync(join(env.RUNNER_TEMP!, "preview-registry-target-"));
+	const work = registryBoundary("identity", "KUBECONFIG_PREPARATION_FAILED", () =>
+		mkdtempSync(join(env.RUNNER_TEMP!, "preview-registry-target-")));
 	try {
-		const config = slotKubeconfig(work, env);
-		const data = previewData(work, config, slot, env);
-		const binding = configuredRegistryBinding(data, slot, id);
+		const config = registryBoundary("identity", "KUBECONFIG_PREPARATION_FAILED", () => slotKubeconfig(work, env));
+		const data = previewData(work, config, slot, env, true);
+		const binding = registryBoundary("binding", "PREVIEW_SLOT_REGISTRY_NOT_CONFIGURED", () =>
+			configuredRegistryBinding(data, slot, id));
 		data.current();
 		return binding;
 	} finally {
