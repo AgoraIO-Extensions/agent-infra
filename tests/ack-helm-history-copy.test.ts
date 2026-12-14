@@ -1,9 +1,17 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { gunzipSync } from "node:zlib";
 import { parseAllDocuments } from "yaml";
-import { copyHistory } from "../deploy/ack/copy-helm-history.ts";
+import {
+	applyHistoryRefresh,
+	copyHistory,
+	prepareHistoryRefresh,
+} from "../deploy/ack/copy-helm-history.ts";
 import {
 	planOwnership,
 	setOwnership,
@@ -77,8 +85,11 @@ const record = {
 
 function fixture() {
 	const source = structuredClone(record);
+	const sources = new Map([[first, source]]);
 	const copies = new Map<string, typeof record>();
 	const writes: string[] = [];
+	const owners = new Map<string, string>();
+	let sequence = 50;
 	function kubectl(args: string[], input?: string) {
 		const path = args.join(" ");
 		if (path.includes("--raw=/api/v1"))
@@ -96,18 +107,26 @@ function fixture() {
 				metadata: { name: args[2], uid: `uid-${args[2]}` },
 			});
 		const old = args[1] === "123";
+		if (
+			args[0] === "get" ||
+			(args[2] === "get" && args[3] !== "secret" && args[3] !== "secrets")
+		) {
+			const owner = owners.get(args[0] === "get" ? args[1] : args[3]);
+			return owner ? "workload-uid|23|Helm|fixture|" + owner + "|" : "";
+		}
 		if (args[3] === "secrets")
-			return (old ? [first] : [...copies.keys()])
+			return (old ? [...sources.keys()] : [...copies.keys()])
 				.map((n) => `secret/${n}`)
 				.join("\n");
 		if (args[2] === "get" && args[3] === "secret")
-			return JSON.stringify(old ? source : copies.get(args[4]));
+			return JSON.stringify(old ? sources.get(args[4]) : copies.get(args[4]));
 		const received = JSON.parse(input ?? "");
 		const n = received.metadata.name;
 		if (args[2] === "create") {
 			assert.deepEqual(args, ["-n", "true", "create", "-f", "-", "-o", "json"]);
 			assert.ok(!copies.has(n) && !received.data);
-			received.metadata.uid = "target-uid";
+			received.metadata.uid =
+				n === first ? "target-uid" : "target-" + ++sequence;
 			received.metadata.resourceVersion = "11";
 			copies.set(n, received);
 			return JSON.stringify(received);
@@ -119,12 +138,12 @@ function fixture() {
 				received.metadata.uid === current.metadata.uid &&
 				received.metadata.resourceVersion === current.metadata.resourceVersion,
 		);
-		received.metadata.resourceVersion = "12";
+		received.metadata.resourceVersion = n === first ? "12" : String(++sequence);
 		copies.set(n, received);
 		writes.push(n);
 		return "secret/replaced";
 	}
-	return { source, copies, writes, kubectl };
+	return { source, sources, copies, writes, owners, kubectl };
 }
 
 test("history copy preserves release values, external targets, cluster scope and Hook identity", () => {
@@ -433,18 +452,38 @@ test("production handoff omits the named pairs only after checking every retaine
 		metadata: { name, labels },
 		spec: { policyName: name },
 	};
-	const validatingName = "agent-infra-session-network-compute";
-	const validatingPolicy = {
-		...policy,
-		kind: "ValidatingAdmissionPolicy",
-		metadata: { name: validatingName },
-	};
-	const validatingBinding = {
-		...binding,
-		kind: "ValidatingAdmissionPolicyBinding",
-		metadata: { name: validatingName },
-		spec: { policyName: validatingName },
-	};
+	const rendered = (dual: boolean) =>
+		parseAllDocuments(
+			execFileSync(
+				"helm",
+				[
+					"template",
+					releaseName,
+					"deploy/ack/chart",
+					"-n",
+					releaseName,
+					"--kube-version",
+					"1.36.0",
+					"--set",
+					"sessionRuntimeScheduling.enabled=true",
+					"--set",
+					"sessionRuntimeScheduling.manageAdmissionPolicy=true",
+					"--set",
+					"agentWorkloadScheduling.enabled=true",
+					"--set",
+					"sessionRuntimeScheduling.retainBothComputes=" + dual,
+					"-s",
+					"templates/session-networkpolicy-compute.yaml",
+				],
+				{ encoding: "utf8" },
+			),
+		).map((doc) => doc.toJSON());
+	const [validatingPolicy, validatingBinding] = rendered(true);
+	const [oldValidatingPolicy] = rendered(false);
+	const defaulted = (spec: typeof validatingPolicy.spec) => ({
+		...spec,
+		matchConstraints: { matchPolicy: "Equivalent", ...spec.matchConstraints },
+	});
 	const config = {
 		apiVersion: "v1",
 		kind: "ConfigMap",
@@ -464,6 +503,12 @@ test("production handoff omits the named pairs only after checking every retaine
 	const visited: string[] = [];
 	let dryRuns = 0;
 	let validatingFailurePolicy = "Fail";
+	let activeStatus = "failed";
+	let dryRunUid: string | undefined;
+	let deployedPolicy = validatingPolicy;
+	const stored = new Map();
+	const nameOf = (revision: number) =>
+		"sh.helm.release.v1.agent-infra.v" + revision;
 	const kubectl = (args: string[], input?: string) => {
 		if (args[1] === "namespace")
 			return JSON.stringify({ metadata: { name: args[2], uid: args[2] } });
@@ -472,8 +517,10 @@ test("production handoff omits the named pairs only after checking every retaine
 				? [1, 2]
 						.map((i) => "secret/sh.helm.release.v1.agent-infra.v" + i)
 						.join("\n")
-				: "";
+				: [...stored.keys()].map((name) => "secret/" + name).join("\n");
 		if (args[3] === "secret") {
+			if (args[1] === production.historyNamespace)
+				return JSON.stringify(stored.get(args[4]));
 			const revision = args[4]?.endsWith(".v1") ? 1 : 2;
 			const docs = revision === 1 ? previous : old;
 			return JSON.stringify({
@@ -486,6 +533,7 @@ test("production handoff omits the named pairs only after checking every retaine
 						...metadata.labels,
 						name: releaseName,
 						version: String(revision),
+						status: revision === 2 ? activeStatus : "failed",
 					},
 				},
 				data: {
@@ -494,12 +542,22 @@ test("production handoff omits the named pairs only after checking every retaine
 						name: releaseName,
 						namespace: releaseName,
 						version: revision,
+						info: { status: revision === 2 ? activeStatus : "failed" },
 						manifest: docs.map((doc) => JSON.stringify(doc)).join("\n---\n"),
 						hooks: [],
 					}),
 				},
 			});
 		}
+		if (args[1] === production.historyNamespace) {
+			const entry = JSON.parse(input ?? "");
+			assert.ok(["create", "replace"].includes(args[2] ?? ""));
+			entry.metadata.uid = "staged-" + entry.metadata.name;
+			entry.metadata.resourceVersion = "21";
+			stored.set(entry.metadata.name, entry);
+			return JSON.stringify(entry);
+		}
+		if (args[3] === "configmaps/retained") return "";
 		if (args[1] === "--raw=/api/v1")
 			return JSON.stringify({
 				groupVersion: "v1",
@@ -544,6 +602,10 @@ test("production handoff omits the named pairs only after checking every retaine
 			]);
 			dryRuns++;
 			const candidate = JSON.parse(input!);
+			if (candidate.kind === "ValidatingAdmissionPolicy") {
+				candidate.spec = defaulted(candidate.spec);
+				if (dryRunUid) candidate.metadata.uid = dryRunUid;
+			}
 			return JSON.stringify(candidate);
 		}
 		const object = [policy, binding, validatingPolicy, validatingBinding].find(
@@ -573,7 +635,10 @@ test("production handoff omits the named pairs only after checking every retaine
 				object === policy
 					? { failurePolicy }
 					: object === validatingPolicy
-						? { failurePolicy: validatingFailurePolicy }
+						? defaulted({
+								...deployedPolicy.spec,
+								failurePolicy: validatingFailurePolicy,
+							})
 						: object.spec,
 		});
 	};
@@ -620,4 +685,610 @@ test("production handoff omits the named pairs only after checking every retaine
 		() => copyHistory(kubectl, { ...production, release: "different" }),
 		/PLACEMENT_TARGET_INVALID/,
 	);
+
+	// A retained ECI-only validation predates the active archive which allows ECI and ACS.
+	previous.push(oldValidatingPolicy, validatingBinding);
+	old.splice(
+		0,
+		old.length,
+		policy,
+		binding,
+		config,
+		validatingPolicy,
+		validatingBinding,
+	);
+	activeStatus = "deployed";
+	assert.throws(
+		() => copyHistory(kubectl, production),
+		/PLACEMENT_LIVE_DIFFERS/u,
+	);
+	const evolution = { ...production, allowEciToAcsPlacement: true as const };
+	assert.equal(copyHistory(kubectl, evolution).revisions.length, 2);
+	activeStatus = "failed";
+	assert.throws(
+		() => copyHistory(kubectl, evolution),
+		/PLACEMENT_DEPLOYED_REQUIRED/u,
+	);
+	activeStatus = "deployed";
+	validatingFailurePolicy = "Ignore";
+	assert.throws(
+		() => copyHistory(kubectl, evolution),
+		/PLACEMENT_LIVE_DIFFERS/u,
+	);
+	validatingFailurePolicy = "Fail";
+	dryRunUid = "different";
+	assert.throws(
+		() => copyHistory(kubectl, evolution),
+		/PLACEMENT_LIVE_DIFFERS/u,
+	);
+	dryRunUid = undefined;
+	for (const drift of [
+		(policy: typeof oldValidatingPolicy) => {
+			policy.spec.validations[0].expression += " || true";
+		},
+		(policy: typeof oldValidatingPolicy) => {
+			policy.spec.matchConstraints.namespaceSelector = {};
+		},
+		(policy: typeof oldValidatingPolicy) => {
+			policy.spec.validations[0].message = "unknown";
+		},
+		(policy: typeof oldValidatingPolicy) => {
+			policy.spec.failurePolicy = "Ignore";
+		},
+	]) {
+		const changed = structuredClone(oldValidatingPolicy);
+		drift(changed);
+		previous[previous.length - 2] = changed;
+		assert.throws(
+			() => copyHistory(kubectl, evolution),
+			/RETAINED_PLACEMENT_DIFFERS/u,
+		);
+	}
+
+	previous[previous.length - 2] = oldValidatingPolicy;
+	old[old.length - 2] = oldValidatingPolicy;
+	deployedPolicy = oldValidatingPolicy;
+	// The exact old executor input can be reconstructed from its independent
+	// metadata receipt, even though the transformed byte hashes were omitted.
+	const prior = copyHistory(kubectl, production);
+	copyHistory(kubectl, production, prior.planSha256);
+	const hash = (data: string) =>
+		createHash("sha256").update(data).digest("hex");
+	const proof = {
+		sourceUid: releaseName,
+		targetUid: production.historyNamespace,
+		sourceBefore: [1, 2].map((revision) => {
+			const priorRecord = JSON.parse(
+				kubectl(["-n", releaseName, "get", "secret", nameOf(revision)]),
+			);
+			return {
+				revision,
+				status: priorRecord.metadata.labels.status,
+				uid: priorRecord.metadata.uid,
+				resourceVersion: priorRecord.metadata.resourceVersion,
+				payloadSha256: hash(priorRecord.data.release),
+			};
+		}),
+		platformBefore: [
+			policy,
+			binding,
+			oldValidatingPolicy,
+			validatingBinding,
+		].map((doc) => {
+			const live = JSON.parse(
+				kubectl(["get", doc.kind, doc.metadata.name, "-o", "json"]),
+			);
+			const canonical = execFileSync(
+				"python3",
+				[
+					"-c",
+					"import json, sys; sys.stdout.write(json.dumps(json.load(sys.stdin), sort_keys=True))",
+				],
+				{
+					input: JSON.stringify(live.spec),
+					encoding: "utf8",
+				},
+			);
+			return {
+				kind: live.kind,
+				name: live.metadata.name,
+				uid: live.metadata.uid,
+				resourceVersion: live.metadata.resourceVersion,
+				canonicalSpecSha256: hash(canonical),
+			};
+		}),
+	};
+	old[old.length - 2] = validatingPolicy;
+	deployedPolicy = validatingPolicy;
+	const prepared = prepareHistoryRefresh(
+		kubectl,
+		evolution,
+		proof,
+		prior.planSha256,
+	);
+	assert.deepEqual(
+		prepared.plan.actions.map((row) => row.action),
+		["keep", "keep"],
+	);
+	const wrongPlatform = structuredClone(proof);
+	const stamped = wrongPlatform.platformBefore.find(
+		(item) => item.kind === validatingPolicy.kind,
+	);
+	assert.ok(stamped);
+	stamped.canonicalSpecSha256 = "a".repeat(64);
+	assert.throws(
+		() =>
+			prepareHistoryRefresh(
+				kubectl,
+				evolution,
+				wrongPlatform,
+				prior.planSha256,
+			),
+		/ORIGINAL_PLACEMENT_UNVERIFIED/u,
+	);
+	assert.equal(
+		applyHistoryRefresh(kubectl, evolution, prepared.plan, prepared.planSha256)
+			.changed,
+		0,
+	);
+	assert.equal(copyHistory(kubectl, evolution).remaining, 0);
+	assert.equal(planOwnership(kubectl, evolution).objects.length, 0);
+	const mixedHistoryCopy = copyHistory(kubectl, evolution);
+	assert.equal(
+		prepareHistoryRefresh(
+			kubectl,
+			evolution,
+			{
+				...proof,
+				sourceBefore: proof.sourceBefore.map((entry) => {
+					const current = JSON.parse(
+						kubectl([
+							"-n",
+							releaseName,
+							"get",
+							"secret",
+							nameOf(entry.revision),
+						]),
+					);
+					return { ...entry, payloadSha256: hash(current.data.release) };
+				}),
+				platformBefore: proof.platformBefore.map((entry) => {
+					if (entry.kind !== validatingPolicy.kind) return entry;
+					const live = JSON.parse(
+						kubectl(["get", entry.kind, entry.name, "-o", "json"]),
+					);
+					const canonical = execFileSync(
+						"python3",
+						[
+							"-c",
+							"import json, sys; sys.stdout.write(json.dumps(json.load(sys.stdin), sort_keys=True))",
+						],
+						{ input: JSON.stringify(live.spec), encoding: "utf8" },
+					);
+					return { ...entry, canonicalSpecSha256: hash(canonical) };
+				}),
+			},
+			mixedHistoryCopy.planSha256,
+		).plan.actions.length,
+		2,
+	);
+
+	validatingFailurePolicy = "Ignore";
+	assert.throws(
+		() => planOwnership(kubectl, evolution),
+		/PLACEMENT_LIVE_DIFFERS/u,
+	);
+});
+
+test("refresh plans the complete retained history against the staged copy", () => {
+	const { kubectl, sources, copies, owners, writes } = fixture();
+	function insert(revision: number, status: string) {
+		const name = "sh.helm.release.v1.fixture.v" + revision;
+		sources.set(name, {
+			...record,
+			metadata: {
+				...metadata,
+				name,
+				uid: "source-" + revision,
+				resourceVersion: String(revision),
+				labels: { ...metadata.labels, version: String(revision), status },
+			},
+			data: {
+				release: encode({
+					...release,
+					version: revision,
+					info: { status },
+					manifest: JSON.stringify(documents[0]),
+				}),
+			},
+		});
+	}
+	sources.clear();
+	for (let i = 161; i <= 170; i++)
+		insert(i, i === 170 ? "deployed" : "superseded");
+	const initial = copyHistory(kubectl, target);
+	copyHistory(kubectl, target, initial.planSha256);
+	const proof = {
+		sourceUid: "uid-123",
+		targetUid: "uid-true",
+		sourceBefore: [...sources.values()].map((row) => ({
+			revision: Number(row.metadata.labels.version),
+			status: row.metadata.labels.status,
+			uid: row.metadata.uid,
+			resourceVersion: row.metadata.resourceVersion,
+			payloadSha256: createHash("sha256")
+				.update(row.data.release)
+				.digest("hex"),
+		})),
+	};
+	for (let i = 161; i <= 166; i++)
+		sources.delete("sh.helm.release.v1.fixture.v" + i);
+	for (let i = 170; i <= 176; i++)
+		insert(
+			i,
+			i === 176 ? "deployed" : i === 170 || i === 175 ? "superseded" : "failed",
+		);
+	assert.throws(
+		() => copyHistory(kubectl, target),
+		/UNEXPECTED_TARGET_SECRET/u,
+	);
+	writes.length = 0;
+	const prepared = prepareHistoryRefresh(
+		kubectl,
+		target,
+		proof,
+		initial.planSha256,
+	);
+	assert.deepEqual(
+		prepared.plan.actions.map(({ revision, action, status }) => [
+			revision,
+			action,
+			status,
+		]),
+		[
+			[161, "retire", "superseded"],
+			[162, "retire", "superseded"],
+			[163, "retire", "superseded"],
+			[164, "retire", "superseded"],
+			[165, "retire", "superseded"],
+			[166, "retire", "superseded"],
+			[167, "keep", "superseded"],
+			[168, "keep", "superseded"],
+			[169, "keep", "superseded"],
+			[170, "replace", "superseded"],
+			[171, "create", "failed"],
+			[172, "create", "failed"],
+			[173, "create", "failed"],
+			[174, "create", "failed"],
+			[175, "create", "superseded"],
+			[176, "create", "deployed"],
+		],
+	);
+	assert.equal(
+		prepared.plan.actions.find((row) => row.revision === 170)?.previous?.status,
+		"deployed",
+	);
+	assert.equal(writes.length, 0);
+	assert.doesNotMatch(JSON.stringify(prepared), new RegExp(synthetic));
+
+	const nameOf = (revision: number) =>
+		"sh.helm.release.v1.fixture.v" + revision;
+	const prepare = () =>
+		prepareHistoryRefresh(kubectl, target, proof, initial.planSha256);
+	const apply = (request = kubectl) =>
+		applyHistoryRefresh(request, target, prepared.plan, prepared.planSha256);
+	assert.throws(
+		() => prepareHistoryRefresh(kubectl, target, proof, "a".repeat(64)),
+		/ORIGINAL_COPY_UNVERIFIED/u,
+	);
+	assert.throws(
+		() =>
+			prepareHistoryRefresh(
+				kubectl,
+				target,
+				{ ...proof, targetUid: "recreated" },
+				initial.planSha256,
+			),
+		/ORIGINAL_COPY_UNVERIFIED/u,
+	);
+	const badOrigin = structuredClone(proof);
+	badOrigin.sourceBefore[0]!.payloadSha256 = "a".repeat(64);
+	assert.throws(
+		() => prepareHistoryRefresh(kubectl, target, badOrigin, initial.planSha256),
+		/ORIGINAL_COPY_UNVERIFIED/u,
+	);
+	const replacedSource = sources.get(nameOf(167))!;
+	replacedSource.metadata.uid = "replacement";
+	assert.throws(prepare, /SOURCE_RECORD_REPLACED/u);
+	replacedSource.metadata.uid = "source-167";
+
+	const savedSources = [...sources];
+	sources.clear();
+	insert(1, "deployed");
+	assert.throws(prepare, /SOURCE_INSTALLATION_UNVERIFIED/u);
+	sources.clear();
+	for (const [name, row] of savedSources) sources.set(name, row);
+
+	const obsolete = copies.get(nameOf(161))!;
+	const originalData = obsolete.data.release;
+	obsolete.data.release = "forged";
+	assert.throws(prepare, /ORIGINAL_COPY_UNVERIFIED/u);
+	obsolete.data.release = originalData;
+	copies.set("foreign", obsolete);
+	assert.throws(prepare, /UNEXPECTED_TARGET_SECRET/u);
+	copies.delete("foreign");
+	owners.set("secrets/operations-hash", target.historyNamespace);
+	assert.throws(prepare, /TARGET_ALREADY_ADOPTED/u);
+	assert.throws(apply, /TARGET_ALREADY_ADOPTED/u);
+	owners.set("secrets/operations-hash", target.workloadNamespace);
+	assert.throws(apply, /RETIREMENT_REQUIRES_SEPARATE_AUTHORIZATION/u);
+	assert.equal(writes.length, 0);
+	for (let i = 161; i <= 166; i++) copies.delete(nameOf(i)); // Separately authorized retirement.
+
+	const old167 = copies.get(nameOf(167))!;
+	const previousMetadata = { ...old167.metadata };
+	old167.metadata.resourceVersion = "concurrent";
+	assert.throws(apply, /TARGET_RECORD_CONFLICT/u);
+	old167.metadata = { ...previousMetadata, uid: "replacement" };
+	assert.throws(apply, /TARGET_RECORD_CONFLICT/u);
+	old167.metadata = previousMetadata;
+	const source176 = sources.get(nameOf(176))!;
+	source176.metadata.resourceVersion = "concurrent";
+	assert.throws(apply, /SOURCE_HISTORY_CHANGED/u);
+	source176.metadata.resourceVersion = "176";
+	assert.equal(writes.length, 0);
+
+	const beforeApply = structuredClone([...copies]);
+	const resetTarget = () => {
+		copies.clear();
+		for (const [name, row] of structuredClone(beforeApply))
+			copies.set(name, row);
+		writes.length = 0;
+	};
+	assert.throws(
+		() =>
+			apply((args, input) => {
+				const output = kubectl(args, input);
+				if (args[2] === "create")
+					owners.set("secrets/operations-hash", target.historyNamespace);
+				return output;
+			}),
+		/TARGET_ALREADY_ADOPTED/u,
+	);
+	assert.equal(copies.get(nameOf(171))?.data, undefined);
+	assert.deepEqual(writes, [nameOf(170)]);
+	owners.set("secrets/operations-hash", target.workloadNamespace);
+	resetTarget();
+	assert.throws(
+		() =>
+			apply((args, input) => {
+				const output = kubectl(args, input);
+				if (args[2] === "create") {
+					const reservation = copies.get(nameOf(171));
+					assert.ok(reservation);
+					reservation.metadata.resourceVersion = "concurrent-reservation";
+				}
+				return output;
+			}),
+		/TARGET_RECORD_CONFLICT/u,
+	);
+	assert.equal(copies.get(nameOf(171))?.data, undefined);
+	assert.deepEqual(writes, [nameOf(170)]);
+	resetTarget();
+	for (const drift of ["delete", "replace"] as const) {
+		let removed = false;
+		assert.throws(
+			() =>
+				apply((args, input) => {
+					const output = kubectl(args, input);
+					if (
+						!removed &&
+						args[1] === target.historyNamespace &&
+						args[2] === "get" &&
+						args[3] === "secret" &&
+						args[4] === nameOf(171) &&
+						writes.includes(nameOf(171))
+					) {
+						removed = true;
+						if (drift === "delete") copies.delete(nameOf(171));
+						else {
+							const entry = copies.get(nameOf(171));
+							assert.ok(entry);
+							entry.metadata.uid = "concurrent-replacement";
+							entry.metadata.resourceVersion = "concurrent";
+						}
+					}
+					return output;
+				}),
+			/TARGET_RECORD_CONFLICT/u,
+		);
+		assert.deepEqual(writes, [nameOf(170), nameOf(171)]);
+		resetTarget();
+	}
+
+	const exactSource = structuredClone([...sources]);
+	let failOnce = true;
+	assert.throws(
+		() =>
+			apply((args, input) => {
+				const output = kubectl(args, input);
+				if (failOnce && args[2] === "replace") {
+					failOnce = false;
+					throw new Error("lost synthetic PUT response");
+				}
+				return output;
+			}),
+		/lost synthetic PUT response/u,
+	);
+	assert.deepEqual(writes, [nameOf(170)]);
+	failOnce = true;
+	assert.throws(
+		() =>
+			apply((args, input) => {
+				const output = kubectl(args, input);
+				if (failOnce && args[2] === "create") {
+					failOnce = false;
+					throw new Error("lost synthetic reservation");
+				}
+				return output;
+			}),
+		/lost synthetic reservation/u,
+	);
+	assert.deepEqual(writes, [nameOf(170)]);
+	assert.equal(copies.get(nameOf(171))?.data, undefined);
+	assert.deepEqual(apply(), {
+		planSha256: prepared.planSha256,
+		changed: 6,
+		remaining: 0,
+	});
+	assert.equal(apply().changed, 0);
+	assert.deepEqual(
+		[...copies.keys()],
+		Array.from({ length: 10 }, (_, offset) => nameOf(167 + offset)),
+	);
+	assert.deepEqual([...sources], exactSource);
+	assert.equal(copyHistory(kubectl, target).remaining, 0);
+	assert.equal(planOwnership(kubectl, target).objects.length, 1);
+	copies.set("foreign", obsolete);
+	assert.throws(
+		() => planOwnership(kubectl, target),
+		/UNEXPECTED_TARGET_SECRET/u,
+	);
+});
+
+test("copy CLI prepares and applies a refresh that the ownership CLI consumes", (t) => {
+	const temp = mkdtempSync(join(tmpdir(), "helm-history-cli-"));
+	t.after(() => rmSync(temp, { force: true, recursive: true }));
+	const state = join(temp, "state.json");
+	const preload = join(temp, "kubectl.mjs");
+	writeFileSync(
+		preload,
+		[
+			'import { readFileSync, writeFileSync } from "node:fs";',
+			'import { syncBuiltinESMExports } from "node:module";',
+			'const child = process.getBuiltinModule("node:child_process");',
+			"child.spawnSync = (command, argv, { input }) => {",
+			' if (command !== "kubectl") throw Error("unexpected command");',
+			" const args = argv.slice(3), file = process.env.SYNTHETIC_HISTORY;",
+			" const db = JSON.parse(readFileSync(file)), output = value => ({ status: 0, stdout: JSON.stringify(value) });",
+			' if (args[1] === "namespace") return output({ metadata: { name: args[2], uid: "uid-" + args[2] } });',
+			' if (args[1] === "--raw=/api/v1") return output({ groupVersion: "v1", resources: [{name: "secrets", kind: "Secret", namespaced: true}] });',
+			" const ns = args[1], storage = db[ns];",
+			' if (args[2] === "get" && args[3] === "secrets") return { status: 0, stdout: Object.keys(storage).map(name => "secret/" + name).join("\\n") };',
+			' if (args[2] === "get" && args[3] === "secret") return output(storage[args[4]]);',
+			' if (args[2] === "get" && args[3] === "secrets/operations-hash") return { status: 0, stdout: "app|10|Helm|fixture|123|" };',
+			' if (ns !== "true") throw Error("write to source");',
+			" const desired = JSON.parse(input), name = desired.metadata.name, current = storage[name];",
+			' if (args[2] === "create" && !current && !desired.data) desired.metadata.uid = "target-" + name;',
+			' else if (args[2] !== "replace" || desired.metadata.uid !== current?.metadata.uid || desired.metadata.resourceVersion !== current.metadata.resourceVersion) throw Error("CAS");',
+			" desired.metadata.resourceVersion = String(Number(current?.metadata.resourceVersion ?? 0) + 1);",
+			" storage[name] = desired; writeFileSync(file, JSON.stringify(db)); return output(desired);",
+			"};",
+			"syncBuiltinESMExports();",
+		].join("\n"),
+	);
+	const run = (file: string, ...args: string[]) =>
+		JSON.parse(
+			execFileSync(
+				process.execPath,
+				[
+					"--import",
+					preload,
+					file,
+					"--kubeconfig",
+					join(temp, "kubeconfig"),
+					"--release",
+					target.release,
+					"--workload-namespace",
+					target.workloadNamespace,
+					"--history-namespace",
+					target.historyNamespace,
+					...args,
+				],
+				{ env: { ...process.env, SYNTHETIC_HISTORY: state }, encoding: "utf8" },
+			),
+		);
+	const revision = (version: number, status: string) => ({
+		...record,
+		metadata: {
+			...metadata,
+			name: "sh.helm.release.v1.fixture.v" + version,
+			uid: "source-" + version,
+			labels: { ...metadata.labels, version: String(version), status },
+		},
+		data: {
+			release: encode({
+				...release,
+				manifest: JSON.stringify(documents[0]),
+				hooks: [],
+				version,
+				info: { status },
+			}),
+		},
+	});
+	const copy = "deploy/ack/copy-helm-history.ts";
+	const stage = revision(1, "deployed");
+	writeFileSync(state, JSON.stringify({ "123": { [first]: stage }, true: {} }));
+	const original = run(copy).planSha256;
+	run(copy, "--apply", original);
+	const db = JSON.parse(readFileSync(state, "utf8"));
+	const proof = join(temp, "original.json");
+	writeFileSync(
+		proof,
+		JSON.stringify({
+			sourceUid: "uid-123",
+			targetUid: "uid-true",
+			sourceBefore: [
+				{
+					revision: 1,
+					status: "deployed",
+					uid: stage.metadata.uid,
+					resourceVersion: stage.metadata.resourceVersion,
+					payloadSha256: createHash("sha256")
+						.update(stage.data.release)
+						.digest("hex"),
+				},
+			],
+		}),
+	);
+	const active = revision(2, "deployed");
+	db["123"] = {
+		[first]: revision(1, "superseded"),
+		[active.metadata.name]: active,
+	};
+	writeFileSync(state, JSON.stringify(db));
+	const planFile = join(temp, "plan.json");
+	const refresh = run(
+		copy,
+		"--refresh-from",
+		original,
+		"--refresh-proof",
+		proof,
+		"--refresh-plan",
+		planFile,
+	);
+	assert.deepEqual(
+		refresh.actions.map((step: { action: string }) => step.action),
+		["replace", "create"],
+	);
+	assert.equal(
+		run(copy, "--refresh-plan", planFile, "--apply", refresh.planSha256)
+			.changed,
+		2,
+	);
+	assert.equal(
+		run(copy, "--refresh-plan", planFile, "--apply", refresh.planSha256)
+			.changed,
+		0,
+	);
+	assert.equal(run(copy).remaining, 0);
+	assert.equal(
+		run(
+			"deploy/ack/helm-object-ownership.ts",
+			"--plan",
+			join(temp, "owners.json"),
+		).objects,
+		1,
+	);
+	assert.deepEqual(JSON.parse(readFileSync(state, "utf8"))["123"], db["123"]);
 });

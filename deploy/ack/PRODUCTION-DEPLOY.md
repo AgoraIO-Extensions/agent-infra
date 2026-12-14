@@ -464,6 +464,9 @@ node deploy/ack/copy-helm-history.ts "${history_args[@]}" --apply "$PLAN_SHA256"
 
 工具逐版核对两对声明。旧 revision 可以完整缺少验证准入对。工具使用服务器 dry-run
 比较默认化后的实际规格和当前归属，把对象 UID 与规格绑定到计划摘要，再从目标历史副本省略由平台维护的对象。
+保留历史跨过 ECI-only 到 ECI/ACS 的准入演进时，将 `--allow-eci-to-acs-placement` 加入同一组参数。
+工具以唯一已部署归档核对现场四个对象。旧 `agent-infra-session-network-compute` 只允许该验证表达式的算力集合为 ECI，
+其余规格仍须一致。复制、核验、归属与恢复均使用同一组参数。
 原存储保留完整清单，平台沿用现场对象及原 Helm 归属注解，支持在新存储产生 revision 前放弃切换。
 运维在生产窗口用具名只读权限复核两对规格，并用受控 Session 的 server-side dry-run 核对调度。
 后续回滚使用专用存储中的 revision，平台继续维护两对准入。原存储记录可供核查和切换前恢复。
@@ -476,7 +479,38 @@ node deploy/ack/copy-helm-history.ts "${history_args[@]}" --apply "$PLAN_SHA256"
 内容冲突、运行中的 revision 或计划变化均须查明后再继续。工具只写目标历史 Secret。
 原存储在正式切换前仍是权威来源。
 
-复制完成后，在同一暂停写入的窗口准备实际对象的 Helm 归属。部署负责人使用上述运维
+### 刷新尚未采用的暂存副本
+
+源历史推进后，部署负责人在原发布窗口确认私有配置仍使用业务命名空间中的 Helm 历史，并暂停该 release 的写入。
+使用原冻结复制批准的摘要及当时独立保存的脱敏回执。回执包含两侧 namespace UID、原源每条 revision 的状态、
+UID、resourceVersion 和 `.data.release` 字符串 SHA-256。接管平台准入时，还包含四个原准入对象的名称、
+UID、resourceVersion 和规范化规格摘要。工具以原回执及候选副本字节重算旧批准摘要，并用仍保留的原源记录 UID
+确认同一安装。证据不足或已开始改签时停止。
+
+```bash
+node deploy/ack/copy-helm-history.ts "${history_args[@]}" \
+  --refresh-from "$ORIGINAL_PLAN_SHA256" --refresh-proof "$ORIGINAL_COPY_RECEIPT" \
+  --refresh-plan "$REFRESH_PLAN"
+```
+
+回读计划中的每条 revision 与两侧摘要。`retire` 记录已经离开权威保留集，需要按现行不可逆操作授权，
+先按计划 UID、resourceVersion 和摘要核对并保护原记录，再由运维从暂存位置单独退役。
+工具在这些记录仍存在时暂停所有刷新写入。刷新仅允许在同一受保护的窗口使用已复核的计划和摘要。
+
+```bash
+node deploy/ack/copy-helm-history.ts "${history_args[@]}" \
+  --refresh-plan "$REFRESH_PLAN" --apply "$REFRESH_PLAN_SHA256"
+node deploy/ack/copy-helm-history.ts "${history_args[@]}"
+```
+
+响应中断时保留原计划并重复 apply。空占位后，工具再核对源、目标和归属才填充记录。
+工具逐字节回读已写记录，遇到 UID、resourceVersion、
+历史、平台准入或归属漂移时停止。源记录仍可用作正式切换前的权威历史。专用存储开始采用后，
+使用正式发布入口的恢复路径，暂停刷新操作。
+
+### 接续对象归属
+
+复制或刷新完成后，在同一暂停写入的窗口准备实际对象的 Helm 归属。部署负责人使用上述运维
 kubeconfig 和同一 release 参数，在受保护的本地目录保存原始计划。计划文件只包含
 对象定位、UID、原 Helm 归属与历史摘要。命令会核对全部保留 revision 的复制结果，
 通过 API discovery 区分集群和业务对象。仅当前仍由该 release 管理的存量对象会进入计划。

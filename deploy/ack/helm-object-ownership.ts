@@ -6,6 +6,7 @@ import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import {
 	copyHistory,
+	readHelmOwnership,
 	type Kubectl,
 	type RetainedObject,
 	type Target,
@@ -25,40 +26,6 @@ const key = (item: Resource) =>
 const args = (object: Resource) =>
 	object.namespace ? ["-n", object.namespace] : [];
 const helmNamespace = "/metadata/annotations/meta.helm.sh~1release-namespace";
-
-function metadata(kubectl: Kubectl, object: Resource) {
-	// Project just ownership and preconditions, including when the object is a Secret.
-	const fields = [
-		"{{.metadata.uid}}",
-		"{{.metadata.resourceVersion}}",
-		'{{with .metadata.labels}}{{or (index . "app.kubernetes.io/managed-by") ""}}{{end}}',
-		'{{with .metadata.annotations}}{{or (index . "meta.helm.sh/release-name") ""}}{{end}}',
-		'{{with .metadata.annotations}}{{or (index . "meta.helm.sh/release-namespace") ""}}{{end}}',
-		"{{if .metadata.deletionTimestamp}}deleting{{end}}",
-	];
-	const format = fields.join("|");
-	const text = kubectl([
-		...args(object),
-		"get",
-		object.resource + "/" + object.name,
-		"--ignore-not-found",
-		"-o",
-		"go-template=" + format,
-	]);
-	if (!text) return undefined;
-	const parts = text.split("|");
-	check(
-		parts.length === 6 && parts[0] && parts[1] && !parts[5],
-		"OBJECT_UNAVAILABLE",
-	);
-	return {
-		uid: parts[0],
-		rv: parts[1],
-		manager: parts[2],
-		release: parts[3],
-		owner: parts[4] ?? "",
-	};
-}
 
 export function planOwnership(kubectl: Kubectl, target: Target): Plan {
 	const resources = new Map<
@@ -91,7 +58,8 @@ export function planOwnership(kubectl: Kubectl, target: Target): Plan {
 			!resource.namespace || resource.namespace === target.workloadNamespace,
 			"UNEXPECTED_OBJECT_NAMESPACE",
 		);
-		const meta = metadata(kubectl, resource);
+		const meta = readHelmOwnership(kubectl, resource);
+		check(meta !== null, "OBJECT_UNAVAILABLE");
 		if (!meta) continue;
 		const owned =
 			meta.manager === "Helm" &&
@@ -150,7 +118,8 @@ export function setOwnership(
 	for (const [i, object] of plan.objects.entries()) {
 		const desired = restore ? object.owner : target.historyNamespace;
 		if (before[i]?.owner === desired) continue;
-		const current = metadata(kubectl, object);
+		const current = readHelmOwnership(kubectl, object);
+		check(current !== null, "OBJECT_UNAVAILABLE");
 		check(
 			current?.uid === object.uid &&
 				current.manager === "Helm" &&
@@ -176,7 +145,8 @@ export function setOwnership(
 			"-o",
 			"name",
 		]);
-		const updated = metadata(kubectl, object);
+		const updated = readHelmOwnership(kubectl, object);
+		check(updated !== null, "OBJECT_UNAVAILABLE");
 		check(
 			updated?.uid === current.uid && updated.owner === desired,
 			"OBJECT_READBACK_CHANGED",
@@ -207,6 +177,7 @@ if (
 				"workload-namespace": { type: "string" },
 				"history-namespace": { type: "string" },
 				"platform-session-placement": { type: "boolean" },
+				"allow-eci-to-acs-placement": { type: "boolean" },
 				plan: { type: "string" },
 				apply: { type: "string" },
 				restore: { type: "string" },
@@ -237,6 +208,9 @@ if (
 			historyNamespace,
 			...(values["platform-session-placement"]
 				? { platformSessionPlacement: true }
+				: {}),
+			...(values["allow-eci-to-acs-placement"]
+				? { allowEciToAcsPlacement: true }
 				: {}),
 		};
 		const kubectl: Kubectl = (argv, input) => {
