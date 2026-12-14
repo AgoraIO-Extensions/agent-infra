@@ -148,7 +148,7 @@ Issue 认领、交接和 Issue Gate 的会话一致性规则见[工作流 Spec �
 ## 本地验证
 
 提交前运行 `node scripts/dev-preflight.mjs plan`，按 receipt 执行 required 项并记录 skipped 的理由。
-验证边界与本地 Docker 的用途见[开发 Harness](docs/agents/development-harness.md#验证计划)。
+验证命令、适用范围及本地 Docker 的用途见[开发 Harness](docs/agents/development-harness.md#验证计划)。
 
 ## Local E2E Harness
 

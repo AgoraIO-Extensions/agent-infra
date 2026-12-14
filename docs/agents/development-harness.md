@@ -28,14 +28,32 @@ node scripts/dev-preflight.mjs verify /absolute/path/to/worktree <source-sha>
 node scripts/dev-preflight.mjs plan
 ```
 
-输出包含 `sourceSha`、`required` 和 `skipped`。`skipped` 每项必须带 reason；跳过不是通过，
-receipt 只表示选择结果。命令复用仓库已有检查，不删除安全、类型、测试、构建或部署门禁。
-只改仓库脚本（`scripts/`）及其测试时，要求 `pnpm check`、针对性测试与 `pnpm test:meta`，`pnpm check-types`、`pnpm build`
-与 `pnpm smoke` 写进 `skipped`；`pnpm docker:build` 在任何改动下都写进 `skipped`，本地 Docker 构建用于排查镜像问题，部署镜像以当前 PR head 的 CI heavy validation 为准。脚本测试按实际加载的模块判断，与文件名无关：`tests/` 下的 JavaScript
-模块加载了 `scripts/` 或 `.github/scripts/`，其余只加载 Node 内置模块、第三方包和同类测试模块，并且只被同类测试或脚本加载。
-加载工作区包、`apps/`、`packages/` 或 `deploy/` 的模块，或被应用测试加载的模块，按应用测试处理。跳过的依据是最终产物的
-依赖关系：工作区构建、类型检查和 smoke 入口都不加载这些文件；镜像的 builder 阶段随整个检出复制它们，但没有构建步骤运行
-它们，最终镜像阶段也不复制它们。
+按 receipt 的 `required` 执行检查，记录 `sourceSha` 和 `skipped` 中每项的 reason。
+跳过的项目不能作为通过证据。常用情形如下。
+
+- 改动全部是计划识别的 Markdown（`README.md`、`AGENTS.md` 以及 `.github/`、`docs/`、`deploy/` 下的 Markdown）时，
+  仅要求空白检查、Markdown lint 和链接检查，`skipped` 为空。
+- 其他改动按实际路径和依赖选择检查，并列出相应的跳过项。比如加入角色 TOML 的文档 PR，仍须运行上述三项检查，
+  receipt 同时列出应用构建和本地 Docker 构建等跳过项。
+- 只改仓库脚本及其测试时，执行 `pnpm check`、针对性测试与 `pnpm test:meta`，类型检查、构建和 smoke 列为跳过项。
+  脚本测试按实际加载的模块判断。`tests/` 下的 JavaScript 模块须加载 `scripts/` 或 `.github/scripts/`，
+  其余只加载 Node 内置模块、第三方包和同类测试模块，并且只被同类测试或脚本加载。
+  加载工作区包、`apps/`、`packages/` 或 `deploy/` 的模块，或被应用测试加载的测试，按应用测试处理。
+
+receipt 要求 Markdown 检查时，使用仓库根目录的命令。
+
+```bash
+git diff --check
+npx --yes markdownlint-cli2@0.23.2 README.md AGENTS.md ".github/**/*.md" "docs/**/*.md"
+npx --yes --package=markdown-link-check@3.15.0 -c \
+  "node .github/scripts/check-markdown-links.mjs \"\$(command -v markdown-link-check)\""
+```
+
+两条 Markdown 命令的默认路径如上。任务要求检查其他改动 Markdown 时，将相应路径纳入验证。
+其余检查按 receipt 使用仓库的 `pnpm` 脚本和 [CI 的工作流检查命令](../../.github/workflows/ci.yml)。
+
+`pnpm docker:build` 用于本地排查镜像问题。纯文档 receipt 省略该命令，其他 receipt 把它列为跳过项。
+受影响的部署镜像由 CI heavy validation 在当前 PR head 构建，PR Gate 核对其结果。
 
 本机 Node 主版本与 `.node-version` 不一致时，receipt 多一个 `node` 字段（期望与实际版本、切换方式），stderr 同时提示。
 CI 用 `.node-version` 的版本；带 `node` 字段时的本机检查结果不能记为通过，按 `node.fix` 切换版本再重跑，例如用 nvm 时：
