@@ -363,6 +363,7 @@ kubectl -n agent-infra-deployer get secret production-secret-baseline -o json |
 | `DEPLOY_STAGE_APP_SOURCE` | App 源码与依赖 |
 | `DEPLOY_STAGE_RENDER_INPUTS` | 渲染覆盖与模板发布 ID |
 | `DEPLOY_STAGE_RENDER` | `preflight-manifest` 调用与渲染结果 |
+| `DEPLOY_STAGE_IMAGE_CACHE` | ImageCache 选择与 Apply 写前复核 |
 | `DEPLOY_STAGE_PREFLIGHT_RESULTS` | 预检存储、`template-preflight.mjs` 缓存状态与现有证据 |
 | `DEPLOY_STAGE_MEASUREMENT` | 测量账本、工具与测量准备 |
 | `DEPLOY_STAGE_TEMPLATE_PREFLIGHT` | `deploy.sh preflight` |

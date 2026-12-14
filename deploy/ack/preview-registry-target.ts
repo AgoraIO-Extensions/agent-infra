@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { readPreviewRegistryBinding } from "./preview-deployment-inputs.ts";
+import { PreviewRegistryTargetFailure, readPreviewRegistryBinding } from "./preview-deployment-inputs.ts";
 import { previewSlot } from "./preview-slot.ts";
 import { previewRun } from "./preview-status.ts";
 
@@ -26,8 +26,13 @@ if (import.meta.main) {
 		const binding = resolvePreviewRegistryTarget(process.env);
 		writeFileSync(join(process.env.RUNNER_TEMP!, "preview-registry-target.json"), JSON.stringify(binding) + "\n", { mode: 0o600 });
 	} catch (error) {
-		const message = error instanceof Error ? error.message : "";
-		console.error(/^PREVIEW_[A-Z_]+$/u.test(message) ? message : "PREVIEW_REGISTRY_TARGET_UNAVAILABLE");
+		if (error instanceof PreviewRegistryTargetFailure) {
+			console.error(`PREVIEW_REGISTRY_TARGET_FAILED stage=${error.stage} reason=${error.reason}`);
+		} else if (error instanceof Error && ["PREVIEW_REGISTRY_ORIGIN_INVALID", "PREVIEW_RUN_INVALID", "PREVIEW_SLOT_INVALID"].includes(error.message)) {
+			console.error(`PREVIEW_REGISTRY_TARGET_FAILED stage=source reason=${error.message}`);
+		} else {
+			console.error("PREVIEW_REGISTRY_TARGET_UNAVAILABLE");
+		}
 		process.exitCode = 1;
 	}
 }

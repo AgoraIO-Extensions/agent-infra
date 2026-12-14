@@ -10,6 +10,7 @@ import { composeAppChart, dispatchSha, loadAppSourceScripts, requireAppSourceCha
 import { exportSnapshot, pack, parseStatus, preflightCapacityInputSha256, profileKey, readMountedInputs, restore, snapshotAdoptionKeys, unpack, type ResultSnapshot } from "./preflight-results.ts";
 import { createPreflightAttemptStore, measurementAttemptLimit, measurementTupleKey, preflightResultByteLimit, type MeasurementTuple } from "./preflight-attempts.ts";
 import { deploymentRepositoryHistory } from "./deployment-repository-history.ts";
+import type { CachePreparationReceipt } from "./production-image-cache.ts";
 import { productionPreflightProtocolVersion, reclaimStalePreflightPods, type PreflightToolSource } from "./production-template-measurement.ts";
 import { openArtifactEnvironment } from "./production-action/artifact-environment.ts";
 import { type BaselineReceipt, baselineFiles, readBaselineFile, restoreSecretBaseline, syncSecretBaseline } from "./secret-baseline.ts";
@@ -123,6 +124,7 @@ export type Receipt = {
 	};
 	images?: ImageCheck;
 	imageCaches?: ImageCaches;
+	imageCachePreparation?: CachePreparationReceipt;
 	receiverPermissions?: ReceiverPermissionReceipt;
 	log?: string;
 	logNamespace?: string;
@@ -140,6 +142,7 @@ const deployStages = {
 	"App source": "DEPLOY_STAGE_APP_SOURCE",
 	"render inputs": "DEPLOY_STAGE_RENDER_INPUTS",
 	"preflight-manifest": "DEPLOY_STAGE_RENDER",
+	"image cache selection": "DEPLOY_STAGE_IMAGE_CACHE",
 	"preflight results": "DEPLOY_STAGE_PREFLIGHT_RESULTS",
 	"preflight measurement": "DEPLOY_STAGE_MEASUREMENT",
 	"template preflight": "DEPLOY_STAGE_TEMPLATE_PREFLIGHT",
@@ -479,6 +482,12 @@ export function summaryMarkdown(receipt: Receipt): string {
 		const failed = receipt.images.images.filter((image) => image.status !== "present").map((image) => `${image.status} ${image.name}@${image.digest}`);
 		lines.push(`| Internal registry | ${receipt.images.passed ? "passed" : "failed"}: ${receipt.images.checked} digests (${counts})${failed.length ? `<br>${failed.join("<br>")}` : ""} |`);
 	}
+	if (receipt.imageCachePreparation) {
+		const { baseRevision, mode, manifest, history } = receipt.imageCachePreparation;
+		lines.push(`| ImageCache baseline | revision ${baseRevision}, ${mode} |`);
+		lines.push(`| ImageCache manifest | ${manifest === "unknown" ? manifest : `+${manifest.added}, -${manifest.removed}, ${manifest.changed} changed, ${manifest.unchanged} unchanged`} |`);
+		lines.push(`| ImageCache history | ${history === "unknown" ? history : `${history.retained} retained, ${history.notPrewarmed} not prewarmed`} |`);
+	}
 	if (receipt.imageCaches) {
 		const caches = "unreadable" in receipt.imageCaches ? "unreadable"
 			: `${receipt.imageCaches.total} (${Object.entries(receipt.imageCaches.phases).map(([phase, count]) => `${count} ${phase}`).join(", ") || "none"})`;
@@ -569,6 +578,7 @@ type Context = {
 	evaluationInput?: ReturnType<typeof readProductionEvaluationInput>;
 	// The selected App's publication module derives bindings from the deployment's standing identity (workflow Spec §10.3.3).
 	appDerivesPublication?: boolean;
+	executorYamlPrepared?: boolean;
 };
 
 // The cursor is shared by command contexts that supply their own environment.
@@ -1314,14 +1324,9 @@ function resolveLogNamespace(context: Context): string {
 	throw new DeployError("DEPLOY_LOG_STORAGE_UNAVAILABLE", "restore the dedicated log installation before continuing");
 }
 
-function prepareNetworkPolicyVerifier(context: Context): void {
-	if (context.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE) return;
-	// Both jobs verified this archive against the running executor's commit.
-	const workspace = context.env.GITHUB_WORKSPACE;
-	const metadata = JSON.parse(readFileSync(join(context.env.RUNNER_TEMP!, "executor-commit.json"), "utf8"));
-	if (!workspace?.startsWith("/") || !sha40.test(context.env.GITHUB_SHA ?? "") || metadata.sha !== context.env.GITHUB_SHA || !sha40.test(metadata.tree?.sha ?? ""))
-		throw new DeployError("DEPLOY_EXECUTOR_SOURCE_INVALID", "the protected executor source tree is unavailable");
-	context.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE = metadata.tree.sha;
+function prepareExecutorYaml(context: Context): void {
+	if (context.executorYamlPrepared) return;
+	const workspace = context.env.GITHUB_WORKSPACE!;
 	const yamlPackage = join(workspace, "node_modules", "yaml");
 	const archive = join(context.work, "yaml.tgz");
 	// This is the root lockfile's yaml@2.8.3 tarball, the verifier's only external dependency.
@@ -1330,6 +1335,18 @@ function prepareNetworkPolicyVerifier(context: Context): void {
 		"https://registry.npmmirror.com/yaml/-/yaml-2.8.3.tgz", "9539805d7447def2bed5c5b4acacc283362c5e80abc5d93472b2f35f0cbf85ad", archive]);
 	mkdirSync(yamlPackage, { recursive: true });
 	capture(context, "tar", ["-xzf", archive, "--strip-components=1", "-C", yamlPackage]);
+	context.executorYamlPrepared = true;
+}
+
+function prepareNetworkPolicyVerifier(context: Context): void {
+	if (context.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE) return;
+	// Both jobs verified this archive against the running executor's commit.
+	const workspace = context.env.GITHUB_WORKSPACE;
+	const metadata = JSON.parse(readFileSync(join(context.env.RUNNER_TEMP!, "executor-commit.json"), "utf8"));
+	if (!workspace?.startsWith("/") || !sha40.test(context.env.GITHUB_SHA ?? "") || metadata.sha !== context.env.GITHUB_SHA || !sha40.test(metadata.tree?.sha ?? ""))
+		throw new DeployError("DEPLOY_EXECUTOR_SOURCE_INVALID", "the protected executor source tree is unavailable");
+	context.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE = metadata.tree.sha;
+	prepareExecutorYaml(context);
 	for (const [name, key] of Object.entries(networkEvidenceFiles)) {
 		const evidence = context.networkEvidence?.[key];
 		if (evidence !== undefined) {
@@ -1835,19 +1852,9 @@ function redactEvaluationOutput(context: Context, content: string) {
 	return content;
 }
 
-function preparation(context: Context) {
-	startStage(context, "preflight results");
+function preflightManifest(context: Context, manifest: string): void {
+	startStage(context, "preflight-manifest");
 	const laneRoot = join(context.helm, "agent-infra");
-	const root = join(laneRoot, ".secrets", "prod");
-	const source = context.receipt.sourceSha!;
-	const kubectl = ["--request-timeout=30s", "-n", secretNamespace];
-	const secret = JSON.parse(capture(context, "kubectl", [...kubectl, "get", "secret", resultSecret, "-o", "json"], { secret: true }));
-	const version = secret.metadata?.resourceVersion;
-	if (typeof version !== "string" || !version) throw new DeployError("DEPLOY_PREFLIGHT_STORE_INVALID", "missing result Secret version");
-	const encoded = secret.data?.["results.gz"];
-	const stored = unpack(encoded);
-	// Use the selected release's actual Worker manifest for both cache selection and measurement.
-	const manifest = join(context.work, "preflight-worker.yaml");
 	if (context.inputs.command === "verify" || context.inputs.resume) {
 		const lane = context.lane!;
 		if (!context.selectedRevision) throw new DeployError("DEPLOY_PREFLIGHT_INCOMPLETE", "no deployed revision to verify");
@@ -1874,6 +1881,102 @@ function preparation(context: Context) {
 		capture(context, join(laneRoot, "deploy.sh"), ["prod", "preflight-manifest", manifest], { secret: true, step: "preflight-manifest" });
 		offlineCheck(context, "render", "image-bindings", "cache-groups");
 	}
+}
+
+async function prepareProductionImageCaches(context: Context, planned?: Receipt): Promise<{ manifest?: string; confirm?: () => void }> {
+	startStage(context, "image cache selection");
+	const planMoved = () => new DeployError("DEPLOY_IMAGE_CACHE_PLAN_MOVED", "production ImageCache selection changed after Plan");
+	const schemaPath = join(context.env.AGENT_INFRA_CHART_DIR!, "values.schema.json");
+	const schema = existsSync(schemaPath) ? JSON.parse(readFileSync(schemaPath, "utf8")) : undefined;
+	const supported = Boolean(schema?.properties?.imageCaches?.properties?.productionPrewarm);
+
+	const scope = context.lane!;
+	const revision = context.selectedRevision!;
+	const manifest = join(context.work, "preflight-worker.yaml");
+	const existing = context.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE;
+	const companion = supported && existing ? JSON.parse(readFileSync(existing, "utf8")) : {};
+	const overlay = join(context.work, "production-prewarm-values.json");
+	const useOverlay = (productionPrewarm: unknown) => {
+		writeFileSync(overlay, JSON.stringify({ ...companion, imageCaches: { ...companion.imageCaches, productionPrewarm } }), { mode: 0o600 });
+		context.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE = overlay;
+	};
+	if (supported) useOverlay({ inspect: true });
+	try {
+		preflightManifest(context, manifest);
+	} finally {
+		if (existing) context.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE = existing;
+		else delete context.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE;
+	}
+	const candidate = readFileSync(manifest, "utf8");
+	startStage(context, "image cache selection");
+	const inspected = supported && /^# agent-infra-image-cache-inputs: /mu.test(candidate);
+	// Read the stored manifest for a cache comparison only when the adopted values or rendered candidate declare caches.
+	const baselineMayHaveCaches = revision > 0 && context.liveValues?.imageCaches?.enabled === true;
+	const candidateMayHaveCaches = /^kind:[ 	]*(?:ImageCache|"ImageCache"|'ImageCache')[ 	]*(?:#.*)?$/mu.test(candidate);
+	if (!inspected && planned?.imageCachePreparation?.sha256) throw planMoved();
+	if (!inspected && !baselineMayHaveCaches && !candidateMayHaveCaches && !planned?.imageCachePreparation)
+		return { manifest };
+	prepareExecutorYaml(context);
+	const { planProductionImageCache } = await import("./production-image-cache.ts");
+	const select = () => planProductionImageCache({
+		scope, revision, candidate, supported, baseValues: context.liveValues,
+		compatibilityOnly: planned?.imageCachePreparation?.mode === "unknown",
+		baseline: () => releaseManifest(context, revision),
+		liveStrict: () => {
+			const name = `${scope.namespace}-session-image-cache`;
+			const raw = capture(context, "kubectl", [
+				"--request-timeout=30s", "get", "validatingadmissionpolicy", name, "--ignore-not-found", "-o", "json",
+			], { secret: true });
+			if (!raw.trim()) return context.env.ACK_IMAGE_CACHE_REQUIRED === "true";
+			const resource = JSON.parse(raw);
+			if (resource.kind !== "ValidatingAdmissionPolicy" || resource.metadata?.name !== name)
+				throw new Error("DEPLOY_IMAGE_CACHE_EVIDENCE_INVALID");
+			return true;
+		},
+		inventory: () => JSON.parse(capture(context, "kubectl", [
+			"--request-timeout=30s", "get", "--raw", "/apis/eci.alibabacloud.com/v1/imagecaches",
+		], { secret: true })),
+	});
+	const selection = select();
+	if (selection.values) {
+		useOverlay(selection.values);
+		preflightManifest(context, manifest);
+	}
+	startStage(context, "image cache selection");
+	const report = selection.receipt(readFileSync(manifest, "utf8"));
+	context.receipt.imageCachePreparation = report;
+	if (context.inputs.command === "deploy" && report.mode === "conflict")
+		throw new DeployError("DEPLOY_IMAGE_CACHE_CONFLICT", "a historical production ImageCache has conflicting identity or spec");
+	if (context.phase === "apply" && (planned?.imageCachePreparation || report.sha256) &&
+		!isDeepStrictEqual(planned?.imageCachePreparation, report))
+		throw planMoved();
+	return {
+		manifest,
+		confirm() {
+			if (!selection.sha256) return;
+			startStage(context, "image cache selection");
+			const observed = select();
+			if (context.selectedRevision !== revision || observed.sha256 !== selection.sha256)
+				throw new DeployError("DEPLOY_IMAGE_CACHE_PLAN_MOVED", "production ImageCache selection changed before the write");
+		},
+	};
+}
+
+function preparation(context: Context, renderedCandidate?: string) {
+	startStage(context, "preflight results");
+	const laneRoot = join(context.helm, "agent-infra");
+	const root = join(laneRoot, ".secrets", "prod");
+	const source = context.receipt.sourceSha!;
+	const kubectl = ["--request-timeout=30s", "-n", secretNamespace];
+	const secret = JSON.parse(capture(context, "kubectl", [...kubectl, "get", "secret", resultSecret, "-o", "json"], { secret: true }));
+	const version = secret.metadata?.resourceVersion;
+	if (typeof version !== "string" || !version) throw new DeployError("DEPLOY_PREFLIGHT_STORE_INVALID", "missing result Secret version");
+	const encoded = secret.data?.["results.gz"];
+	const stored = unpack(encoded);
+
+	// Use the selected release's actual Worker manifest for both cache selection and measurement.
+	const manifest = renderedCandidate ?? join(context.work, "preflight-worker.yaml");
+	if (!renderedCandidate) preflightManifest(context, manifest);
 	// Select the dependency from the chart's actual rendered CREATE validation,
 	// including when diff is proposing a dual-compute candidate over a single-compute
 	// release. The recovery helper independently verifies the policy and binding.
@@ -2455,7 +2558,8 @@ async function plan(context: Context): Promise<void> {
 		prepareEvaluationInput(context);
 		prepareTemplatePublicationIds(context);
 	}
-	const preflight = ["deploy","diff","verify"].includes(command) ? preparation(context) : undefined;
+	const cache = command === "deploy" || command === "diff" ? await prepareProductionImageCaches(context) : undefined;
+	const preflight = ["deploy","diff","verify"].includes(command) ? preparation(context, cache?.manifest) : undefined;
 	if (command === "diff") {
 		offlineCheck(context, "preflight-results");
 		if (preflight?.ready) {
@@ -2538,6 +2642,7 @@ async function apply(context: Context): Promise<void> {
 	const plannedReasons = (context.env.PLANNED_REASONS ?? "").split(",").filter(Boolean);
 	context.receipt.revisionBefore = currentRevision(context);
 	let sessionRecovery: Awaited<ReturnType<typeof prepareDeploySessionRecovery>>;
+	let cache: Awaited<ReturnType<typeof prepareProductionImageCaches>> | undefined;
 	const admitWrite = (pending = false) => {
 		startStage(context, "approval");
 		if (command === "deploy") prepareRelease(context, context.lane!);
@@ -2564,6 +2669,7 @@ async function apply(context: Context): Promise<void> {
 		}
 		confirmDeploymentMain(context);
 		confirmEvaluationInput(context);
+		cache?.confirm?.();
 	};
 	try {
 		if (command === "rollback") {
@@ -2595,7 +2701,8 @@ async function apply(context: Context): Promise<void> {
 				console.log(notice);
 				appendFileSync(context.log, `\n${notice}\n`);
 			}
-			const preflight = preparation(context);
+			cache = await prepareProductionImageCaches(context, verifiedPlan);
+			const preflight = preparation(context, cache.manifest);
 			startStage(context, "recovery evidence");
 			const history = await historyReceiptVerifier(context, preflight.manifest);
 			sessionRecovery = await prepareDeploySessionRecovery(context, preflight.manifest);
@@ -2662,6 +2769,7 @@ async function apply(context: Context): Promise<void> {
 				"kubectl --request-timeout=30s -n agent-infra get events --field-selector type=Warning --sort-by=.lastTimestamp --no-headers 2>&1 | tail -25 | cut -c1-400; done"],
 			{ env: context.env, stdio: ["ignore", watchFd, watchFd] });
 			try {
+				cache.confirm?.();
 				required(context, "deploy", ["deploy"]);
 			} finally {
 				watcher.kill("SIGTERM");

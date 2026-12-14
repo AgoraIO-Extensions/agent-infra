@@ -72,6 +72,7 @@ import {
 	piContainerResources,
 	workloadResourceConfigurationHashV1,
 } from "../packages/platform-core/src/workload-resource-configuration.ts";
+import { renderAckChart } from "./support/ack-chart.ts";
 
 import {
 	createRecoveryFixture,
@@ -620,6 +621,7 @@ function harness({
 	historyInput,
 	historyManifest,
 	formalHelm,
+	cachePreparation,
 	outsideLayout = [],
 	publicationRecovery = false,
 	templatePublication = false,
@@ -1138,6 +1140,12 @@ if (process.argv[2] && process.argv[2] !== "-") writeFileSync(process.argv[2], "
 		recursive: true,
 	});
 	appendFileSync(join(appAck, "chart", "Chart.yaml"), "# app-source-fixture\n");
+	if (cachePreparation?.legacyChart) {
+		const schemaPath = join(appAck, "chart", "values.schema.json");
+		const schema = JSON.parse(readFileSync(schemaPath, "utf8"));
+		delete schema.properties.imageCaches.properties.productionPrewarm;
+		writeFileSync(schemaPath, JSON.stringify(schema));
+	}
 	for (const [module, names] of Object.entries(appSourceExports))
 		writeFileSync(
 			join(appFixture, module),
@@ -1175,6 +1183,19 @@ process.exit(3);
 		writeFileSync(renderedHistory, historyManifest);
 	const calls = join(root, "calls");
 	writeFileSync(calls, "");
+	const cacheInventory = join(root, "imagecache-inventory.json");
+	const cacheBaseline = join(root, "imagecache-baseline.yaml");
+	const cacheCandidate = join(root, "imagecache-candidate.json");
+	const realHelm =
+		cachePreparation &&
+		execFileSync("/bin/sh", ["-c", "command -v helm"], {
+			encoding: "utf8",
+		}).trim();
+	if (cachePreparation) {
+		writeFileSync(cacheInventory, JSON.stringify(cachePreparation.inventory));
+		writeFileSync(cacheBaseline, cachePreparation.baseline);
+		writeFileSync(cacheCandidate, JSON.stringify(cachePreparation.candidate));
+	}
 	const executorCalls = join(root, "executor-calls");
 	writeFileSync(executorCalls, "");
 	writeFileSync(
@@ -1193,6 +1214,12 @@ if [[ -n "$AGENT_INFRA_EVALUATION_RENDERER_MODULE" && "$EVAL_IGNORE_RENDERER" !=
 fi
 if [[ "$2" == preflight-manifest || "$2" == diff ]] && [[ -x "$(dirname "$0")/render-deploy.sh" ]]; then
   exec "$(dirname "$0")/render-deploy.sh" "$@"
+fi
+if [[ "$2" == preflight-manifest && "${Boolean(cachePreparation)}" == true ]]; then
+  args=(-f ${JSON.stringify(cacheCandidate)})
+  if [[ -n "$AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE" ]]; then args+=(-f "$AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE"); fi
+  ${JSON.stringify(realHelm ?? "helm")} template agent-infra "$AGENT_INFRA_CHART_DIR" -n "$AGENT_INFRA_HELM_HISTORY_NAMESPACE" "\${args[@]}" > "$3"
+  exit 0
 fi
 if [[ "$2" == preflight-manifest && -n "$MANIFEST_DIAGNOSTIC" ]]; then echo "$MANIFEST_DIAGNOSTIC" >&2; exit 8; fi
 if [[ "$2" == preflight-manifest ]]; then
@@ -1444,6 +1471,10 @@ if [[ -f ${JSON.stringify(restored)} && "$1 $2 $3 $4" == "--request-timeout=30s 
   if [[ -f "$object" ]]; then cat "$object"; exit 0; fi
 fi
 case "$*" in
+  *"get --raw /apis/eci.alibabacloud.com/v1/imagecaches"*)
+    if [[ "$CACHE_INVENTORY_UNREADABLE" == 1 ]]; then echo rejected-private-registry-host >&2; exit 8; fi
+    cat ${JSON.stringify(cacheInventory)} ;;
+  *"get validatingadmissionpolicy agent-infra-session-image-cache --ignore-not-found"*) ;;
   *"get namespace kube-system"*) printf '%s' test-cluster ;;
   *"get namespace agent-infra -o json") printf '%s' '{"metadata":{"uid":"11111111-1111-4111-8111-111111111111","labels":{"agent-infra.agora.io/environment":"prod","agent-infra.agora.io/bootstrap-id":"fixture"}}}' ;;
   *"version -o json"*) printf '%s' '{"serverVersion":{"gitVersion":"v1.36.0"}}' ;;
@@ -1690,6 +1721,18 @@ esac`,
 					ref(manifests["platform-amd64"].images.platformApi),
 				],
 			},
+			...(cachePreparation && {
+				images: {
+					web: ref(manifests["platform-amd64"].images.web),
+					api: ref(manifests["platform-amd64"].images.platformApi),
+					directory: ref(
+						manifests["platform-amd64"].images.enterpriseDirectorySync,
+					),
+					runtimeHost: manifests["runtime-host"].images.runtimeHost,
+					...cachePreparation.values.images,
+				},
+				imageCaches: cachePreparation.values.imageCaches,
+			}),
 		}),
 	);
 	const platformHelm = platformSessionAdmission.length
@@ -1735,6 +1778,7 @@ if [[ "$1" == get && "${Boolean(rollbackHistory)}" == true ]]; then
   exit $?
 fi
 if [[ "$1" == history && -f ${JSON.stringify(join(root, "accept-receipt.json"))} && "${postAcceptRevision ?? ""}" != "" ]]; then printf '%s' '${JSON.stringify([{ revision: postAcceptRevision, status: "deployed" }])}'; exit 0; fi
+if [[ "$1 $2" == "get manifest" && "${Boolean(cachePreparation)}" == true ]]; then cat ${JSON.stringify(cacheBaseline)}; exit 0; fi
 if [[ "$1 $2" == "get manifest" && -n "$MANIFEST_DIAGNOSTIC" ]]; then echo "$MANIFEST_DIAGNOSTIC" >&2; exit 8; fi
 if [[ "$1 $2" == "get manifest" && "${Boolean(sessionRecoveryManifest)}" == true ]]; then cat ${JSON.stringify(join(root, "session-recovery-manifest"))}; exit 0; fi
 if [[ "$1 $2" == "get values" && -f ${JSON.stringify(join(root, "applied-release.json"))} ]]; then node -e 'console.log(JSON.stringify({...require(process.argv[1]),deploymentRelease:require(process.argv[2]),...(require("node:fs").existsSync(process.argv[3])?{deploymentPreflightResults:require("node:fs").readFileSync(process.argv[3],"utf8")}:{})}))' ${JSON.stringify(join(root, "initial-values.json"))} ${JSON.stringify(join(root, "applied-release.json"))} ${JSON.stringify(join(root, "current-archive"))}; exit 0; fi
@@ -1966,6 +2010,8 @@ esac`,
 		recovery,
 		baseline,
 		currentRelease: current,
+		setCacheInventory: (value) =>
+			writeFileSync(cacheInventory, JSON.stringify(value)),
 		clusterBaseline,
 		evaluationInputFile,
 		historyConfigMap,
@@ -9843,6 +9889,8 @@ test("#5510 formal diff setup failure belongs to the diff stage", (t) => {
 		"cat",
 		"cp",
 		"dirname",
+		// GNU tar calls gzip through PATH.
+		"gzip",
 		"mkdir",
 		"rm",
 		"tar",
@@ -9871,4 +9919,178 @@ test("#5510 formal diff setup failure belongs to the diff stage", (t) => {
 		["deploy.sh prod gate"],
 	);
 	assertFailureStage(h, "DEPLOY_STAGE_DIFF");
+});
+
+function productionImageCacheFixture() {
+	const image = (name, char) =>
+		`registry.example.test/${name}@sha256:${char.repeat(64)}`;
+	const manifests = releaseManifests();
+	const current = Object.values(manifests["templates-amd64"].images).map(
+		({ repository, digest }) => `${repository}@${digest}`,
+	);
+	const historical = image("codex", "b");
+	const values = (worker) => ({
+		agentVersion: "1.0.0",
+		images: { worker },
+		skillHub: { enabled: true, scannerImage: image("scanner", "a") },
+		imageCaches: {
+			enabled: true,
+			images: current,
+			groups: [...current, historical].map((template) => [template, worker]),
+		},
+	});
+	const { repository, digest } =
+		manifests["platform-amd64"].images.platformWorker;
+	const adopted = values(`${repository}@${digest}`);
+	const candidate = values(image("worker", "b"));
+	const baseline = renderAckChart(adopted);
+	assert.equal(baseline.status, 0, baseline.stderr);
+	const caches = parseAllDocuments(baseline.stdout)
+		.map((doc) => doc.toJSON())
+		.filter((resource) => resource?.kind === "ImageCache");
+	const inventory = {
+		apiVersion: "eci.alibabacloud.com/v1",
+		kind: "ImageCacheList",
+		metadata: { resourceVersion: "42" },
+		items: caches.map((cache, index) => ({
+			...cache,
+			metadata: {
+				...cache.metadata,
+				uid: `cache-${index}`,
+				annotations: {
+					...cache.metadata.annotations,
+					"meta.helm.sh/release-name": "agent-infra",
+					"meta.helm.sh/release-namespace": "agent-infra",
+				},
+			},
+		})),
+	};
+	return { values: adopted, baseline: baseline.stdout, inventory, candidate };
+}
+
+test("production Apply binds the selected historical caches to its native Plan and rejects inventory drift", (t) => {
+	const fixture = productionImageCacheFixture();
+	const h = harness({ cachePreparation: fixture });
+	t.after(h.cleanup);
+	assert.equal(h.run("plan", { DEPLOY_COMMAND: "deploy" }), 0, h.stderr());
+	const receipt = h.receipt().imageCachePreparation;
+	assert.equal(receipt.mode, "reuse");
+	assert.deepEqual(receipt.history, { retained: 1, notPrewarmed: 0 });
+	assert.deepEqual(receipt.manifest, {
+		added: 4,
+		removed: 4,
+		changed: 0,
+		unchanged: 5,
+	});
+	const output = Object.fromEntries(
+		h
+			.output()
+			.trim()
+			.split("\n")
+			.map((line) => line.split("=")),
+	);
+	const apply = {
+		...deployApply,
+		...h.uploadAdministratorPlan(),
+		PLANNED_RELEASE: output.release_identity,
+	};
+	h.setCacheInventory({ ...fixture.inventory, items: [] });
+	assert.equal(h.run("apply", apply), 1);
+	assert.match(h.receipt().error, /DEPLOY_IMAGE_CACHE_PLAN_MOVED/u);
+	assertFailureStage(h, "DEPLOY_STAGE_IMAGE_CACHE");
+	assert(!h.calls().includes("deploy.sh prod deploy"));
+	h.setCacheInventory(fixture.inventory);
+	const candidateFile = join(h.root, "imagecache-candidate.json");
+	writeFileSync(
+		candidateFile,
+		JSON.stringify({
+			...fixture.candidate,
+			imageCaches: { ...fixture.candidate.imageCaches, enabled: false },
+		}),
+	);
+	assert.equal(h.run("apply", apply), 1);
+	assert.match(h.receipt().error, /DEPLOY_IMAGE_CACHE_PLAN_MOVED/u);
+	assertFailureStage(h, "DEPLOY_STAGE_IMAGE_CACHE");
+	assert(!h.calls().includes("deploy.sh prod deploy"));
+	writeFileSync(candidateFile, JSON.stringify(fixture.candidate));
+
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "diff", CACHE_INVENTORY_UNREADABLE: "1" }),
+		0,
+		h.stderr(),
+	);
+	assert.deepEqual(h.receipt().imageCachePreparation, {
+		baseRevision: 112,
+		mode: "unknown",
+		history: "unknown",
+		manifest: { added: 5, removed: 5, changed: 0, unchanged: 4 },
+	});
+	assert.equal(
+		h.run("plan", {
+			DEPLOY_COMMAND: "deploy",
+			CACHE_INVENTORY_UNREADABLE: "1",
+		}),
+		0,
+		h.stderr(),
+	);
+	const fallbackPlan = h.receipt().imageCachePreparation;
+	assert.equal(fallbackPlan.mode, "unknown");
+	const fallbackOutputs = Object.fromEntries(
+		h
+			.output()
+			.trim()
+			.split("\n")
+			.map((line) => line.split("=")),
+	);
+	const fallbackApply = {
+		...deployApply,
+		...h.uploadAdministratorPlan(),
+		PLANNED_RELEASE: fallbackOutputs.release_identity,
+	};
+	for (const unreadable of ["1", "0"]) {
+		h.setCacheInventory(fixture.inventory);
+		assert.equal(
+			h.run("apply", {
+				...fallbackApply,
+				CACHE_INVENTORY_UNREADABLE: unreadable,
+			}),
+			0,
+		);
+		assert.deepEqual(h.receipt().imageCachePreparation, fallbackPlan);
+		assert(h.calls().includes("deploy.sh prod deploy"));
+	}
+
+	assert.doesNotMatch(
+		h.stdout() + h.stderr() + h.summary() + JSON.stringify(h.receipt()),
+		/rejected-private-registry-host|registry.example.test/u,
+	);
+});
+
+test("production Plan reports exact legacy ImageCache changes without live inventory", (t) => {
+	const fixture = productionImageCacheFixture();
+	const h = harness({ cachePreparation: { ...fixture, legacyChart: true } });
+	t.after(h.cleanup);
+	assert.equal(h.run("plan", { DEPLOY_COMMAND: "diff" }), 0, h.stderr());
+	assert.deepEqual(h.receipt().imageCachePreparation, {
+		baseRevision: 112,
+		mode: "legacy",
+		history: "unknown",
+		manifest: { added: 5, removed: 5, changed: 0, unchanged: 4 },
+	});
+	assert.doesNotMatch(h.kubeCalls(), /get --raw .*imagecaches/u);
+});
+
+test("production Plan reports all previous ImageCaches removed when the candidate disables them", (t) => {
+	const fixture = productionImageCacheFixture();
+	fixture.candidate.imageCaches.enabled = false;
+	const h = harness({ cachePreparation: fixture });
+	t.after(h.cleanup);
+	assert.equal(h.run("plan", { DEPLOY_COMMAND: "deploy" }), 0, h.stderr());
+	assert.deepEqual(h.receipt().imageCachePreparation, {
+		baseRevision: 112,
+		mode: "inactive",
+		history: "unknown",
+		manifest: { added: 0, removed: 9, changed: 0, unchanged: 0 },
+	});
+	assert.doesNotMatch(h.kubeCalls(), /get --raw .*imagecaches/u);
 });
