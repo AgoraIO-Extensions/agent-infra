@@ -470,6 +470,8 @@ receiver 仓库的实际 pull 授权与正式同步回执同时核对。供应�
    production 授权与现用直接 OIDC 使用同一主体。正式生产 Plan 在两种身份的
    `receiverPermissions.identities[].pullIsolation` 附上经过回显核对的授权结果。
    用初始 18 项绑定先执行专用恢复工作流的 `status`，取其 `pullIsolation`。
+   执行器沿原专用 OIDC 凭据和 API CA 直接向两个固定 v1 审查端点提交
+   请求。服务端身份、审核目标及判定全部核对后才能取得隔离回执。
    保留这三份身份回执对应的具名运行、attempt 和源码。普通身份沿原安装通道核对 API 回显。
    对实际可接触该命名空间的其他
    相关无权路径，同样先检查直接读、改写、准入和间接消费。任一意外允许或来源
