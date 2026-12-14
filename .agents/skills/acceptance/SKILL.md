@@ -6,7 +6,7 @@ description: 在预览槽位或生产环境按 Issue 正文的现场 AC 验收�
 # 验收
 
 验收环境与签收规则见[工作流 Spec §10.2](../../../docs/architecture/SPEC-ai-native-development-workflow.md#102-现场-ac-签收与版本回归)。
-只用测试账号，只走产品正式入口；集群只读。
+用测试账号走产品正式入口。验收 Agent 通过 `accept` 执行业务验收，集群只读。
 
 ## 1. 读 AC 与环境
 
@@ -22,9 +22,10 @@ description: 在预览槽位或生产环境按 Issue 正文的现场 AC 验收�
 
 ## 2. 确认部署包含所需提交
 
-1. 读目标状态：`node deploy/release/queue-status.mjs --target <production|p1>`，最近一次写入应为成功。
+1. 读目标队列和部署证据：`node deploy/release/queue-status.mjs --target <production|p1–p5> --json`。
+   生产按 [release 第 1 步](../release/SKILL.md#1-读目标状态)读回实际版本，预览只核对本次所选槽位。
 2. 读实际运行版本：
-   - 预览：`gh workflow run deploy-preview.yml -f slot=p1 -f command=status`，在运行结果里读 source SHA 与 Helm revision。
+   - 预览：`gh workflow run deploy-preview.yml -f slot=<所选槽位> -f command=status`，在运行结果里读 source SHA 与 Helm revision。
    - 生产：`gh workflow run deploy-production.yml -f command=status`，读版本与 Helm revision。
 3. Issue 或其 sub-issue 有交付 PR 时，确认每个合入提交都已部署：本仓库的提交用 `git merge-base --is-ancestor <合入 SHA> <部署的 source SHA>`；
    部署仓库的提交与目标环境部署回执记录的部署仓库提交核对。
@@ -44,14 +45,17 @@ description: 在预览槽位或生产环境按 Issue 正文的现场 AC 验收�
 ## 3. 取证
 
 - 按 AC 写明的方式验证，保存可回读的结果：请求与响应摘要、Session 或 Execution 标识、截图、日志位置。
-- 需要业务验收时使用部署 workflow 的 `accept` 命令：`gh workflow run deploy-preview.yml -f slot=p1 -f command=accept`，或 `deploy-production.yml -f command=accept`。
-  预览 workflow 按槽位排队，不会替换排队中的运行。生产 workflow 的写入共用一个并发组，新请求可以取代尚未开始的运行：
-  运行生产 `accept` 前按 [Daily 验收轮第 1 步](../deliver/DAILY.md#验收轮)的命令核对，有进行中或排队的写入时不运行，该 AC 记为未就绪。
+- 业务验收使用 `gh workflow run deploy-preview.yml -f slot=<所选槽位> -f command=accept`，或
+  `gh workflow run deploy-production.yml -f command=accept`。预览按所选槽位排队，`status`、`accept` 与回执都使用同一槽位。
+  生产可替换排队中的写入，运行 `accept` 前按 [release 第 1 步](../release/SKILL.md#1-读目标状态)核对完整队列。
+  有排队或进行中的生产写入，或队列不可读时，记为未就绪。
 - 签收前用本次验收回执记录的 source SHA 与 Helm revision 重新核对第 2 步的所需提交；验收开始前槽位或生产已换成不包含
   所需提交的版本时，该 AC 记为未就绪，不算通过或失败。
-- 需要用户本人登录或扫码时，写清打开哪个页面、做哪一步，交回主会话。已关闭且带 `acceptance:pending` 的 Issue 由 Daily 验收会话
+- 身份步骤先按 [AGENTS.md](../../../AGENTS.md#何时停下来问人) 使用本机已登录会话。
+  仅剩用户本人才能完成的身份动作时，写清打开哪个页面、做哪一步，交回主会话。已关闭且带 `acceptance:pending` 的 Issue 由 Daily 验收会话
   写进当天给用户的汇总；未关闭的 Issue 由主会话按 deliver 第 5 步登记人工事项（`--who user --reason identity`）。用户完成后继续。
-- 证据只写脱敏内容；敏感细节记在本地状态，不写进 GitHub。
+- 证据和普通本地状态只写脱敏事件与必要的原路径引用。禁止保存凭据值、含密截图或用户会话正文。
+  工具中出现凭据按 [AGENTS.md](../../../AGENTS.md#何时停下来问人) 记录事件。
 
 完成条件：每条 AC 都有通过或失败的证据，或已交回主会话等用户的一步。环境或前置能力尚未就绪、无法取证时
 （不是被测能力本身失败），记为未就绪并写明缺什么，不算失败。

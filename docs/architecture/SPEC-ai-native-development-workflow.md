@@ -44,6 +44,7 @@ Implementation Issue 包含唯一的 `Problem`、`Scope`、`Acceptance criteria`
 `Blocked by` 二级标题。验收标准使用唯一且稳定的 `AC-N`，写清可观察结果和验证方式。
 只能在已部署环境、真实账号或外部系统上取证的 AC 是现场 AC，写成
 `- [ ] **AC-N:** （现场）…`；现场 AC 不是关闭条件，验证规则见 [§10.2](#102-现场-ac-签收与版本回归)。
+创建时使用[仓库模板](../../.github/ISSUE_TEMPLATE/implementation.md)，来源按 [Issue Tracker](../agents/issue-tracker.md#agent-provenance)。
 负责人确认内容后再实现。
 
 ### 5.2 实现标签
@@ -95,9 +96,11 @@ GitHub 不自动生成 Patch、维护 checkpoint 或推送修复。
 本仓库不适用要求后台 implementer/merger subagent、无人值守修复或自动合并的通用开发 skill。
 例外是仓库 `.codex/agents/` 定义的四个 Codex Agent：它们由人发起的主会话派出，按
 [ADR-0059](../adr/0059-repository-codex-agents-guarded-by-hooks.md) 的边界工作，评审 Agent 按
-[§9](#9-合并) 执行原生合入。主会话失效（已归档或找不到）时，用户执行 `/deliver setup` 登记的巡检
-heartbeat 为它开出的接替会话视同由人发起的主会话：它沿用原会话的 goal，按 [§5.3](#53-issue-认领与交接) 交接认领原会话负责的
-Issue，不扩大范围（2026-12-05 负责人确认，#5175）。被服务端封禁的主会话不接替，巡检只提示用户（#5226）。其他例外必须先更新本 Spec 并取得负责人确认；skill 的默认行为
+[§9](#9-合并) 执行原生合入。用户执行 `/deliver setup` 登记的巡检 heartbeat 可为仍负责未关闭 Issue 的主会话开出接替会话，视同由人发起。
+适用条件为原会话已归档或找不到（#5175），或者 Codex 主会话租约已过期且有超过 2 小时未读的通知（#5317）。
+巡检先等待 30 分钟，重新核对有效认领与本地负责关系，开会话前再次复查。接替会话沿用原 goal，按
+[§5.3](#53-issue-认领与交接) 认领原会话负责的 Issue。封禁只提示用户（#5226）。执行细节见
+[开发 Harness](../agents/development-harness.md#codex-hooks)。其他例外必须先更新本 Spec 并取得负责人确认；skill 的默认行为
 不能改变本仓库的 Issue → 实现与验证 → PR 流程。
 
 ## 7. Pull Request
@@ -193,7 +196,9 @@ Daily 回执绑定受测 SHA、验证器 SHA、run 和 attempt；每个 release 
   YAML 中，使用固定 digest 的官方 Action 镜像，不修改上游 runtime。
 - 同仓、非 Bot、open 且非 Draft PR 在 `opened`、`reopened`、`ready_for_review` 自动运行。
   仓库 OWNER、MEMBER 或 COLLABORATOR 可以在 open PR 下发送准确的 `/review` 或 `/improve`
-  评论请求重跑；其他命令、参数和 Bot 评论不触发。连续 push 不自动重跑模型。
+  评论请求评审。其他命令、参数和 Bot 评论不触发。连续 push 不自动重跑模型。当前完整 head 没有对应运行时，由能发有效评论的评审 Agent 请求
+  `/review`，否则交主会话由有权限者请求。当前 head 已有对应请求或运行时沿用它，等结果再处理讨论。
+  CI 只提供独立的检查结果。
 - 官方 Action 通过 API 获取 PR，不 checkout 或执行 PR 代码，不加载 PR 的配置文件或 wiki
   配置。保留既有模型、API Secret、超时与 context 上限，写权限只用于原生评论和 Review。
 - PR-Agent 不维护自定义 Analysis/Publisher、primary Issue 输入、增量 scope、receipt、Coverage、
@@ -226,7 +231,8 @@ CI 或实现验证失败时由负责人、本地 Agent 查看原生日志和评�
 
 当前 head 通过分支保护规定的检查（CI 可按 §7.2.1 豁免）且所有讨论解决后，才允许合并。
 人工事前评审和 CODEOWNER approval 都不是合并条件。同仓库、目标为默认分支的非 Draft PR
-由独立评审 Agent 完成当前 head 的 Standards 和 Spec 评审、PR-Agent 与讨论处理。
+由独立评审 Agent 等待当前完整 head 的 PR-Agent 评审，按 [§7.3](#73-automated-pr-review) 处理讨论，
+再完成同一 head 的 Standards 和 Spec 独立评审。
 required checks 尚未通过时，主会话等待并在检查通过后唤醒同一评审 Agent。等待期间不登记 auto-merge。
 评审 Agent 合入前回读当前完整 head、评审 PASS、讨论状态和全部 required checks。确认条件均满足后，
 执行 `gh pr merge <PR> --squash --match-head-commit <已评审的完整 head SHA>`。
@@ -276,15 +282,15 @@ Agents Anywhere 的 HCI 供应方部署遵循[工程 Spec §21.2.2](SPEC-agent-i
 head 和检查回执，以及该 App SHA 的 Daily 回执。Squash 合并通过 GitHub 的 merge commit
 关联 PR head。缺少 Daily 结果时，发布请求复用进行中的运行或触发指定 SHA 的 Daily。
 
-Release Queue 使用 GitHub Actions concurrency。同一生产环境或预览槽位的发布、回滚和业务验收
-在工作流开始时排队。获得槽位后完成该命令所需的镜像准备、Daily 验证、审批和环境写入。
-运行中的写入执行到结束。GitHub 可用新请求取代尚未开始的同组请求；队列状态从 Actions run
-和取消原因回读。只读查询独立执行。各主会话继续推进自己的地图和其余 AC，仅需该目标环境的
-AC 等待对应 run。
+Release Queue 使用 GitHub Actions concurrency。生产 `deploy`、`rollback`、`accept` 和卷维护
+`agent-volume-apply` 共用一组，新请求可替换同组尚未开始的请求。预览写操作按槽位使用
+`queue: max`，包括该槽位的 `accept`。运行中的写入执行到结束，只读查询独立执行。
+获得槽位后完成该命令所需的镜像准备、验证、审批和环境操作。队列状态从 Actions run 和取消原因回读。
+主会话在等待该环境时继续推进其余工作。
 
 - `pull_request_target` 使用默认分支可信代码，不 checkout 或执行 PR head。
 - GitHub 对 public 仓库默认阻断 `pull_request_target`。本仓库用仓库级 Actions 事件策略，只为
-  `pr-gates.yml`、`auto-merge.yml`、`ci-waiver.yml` 和 `pr-agent-review.yml` 显式允许
+  `pr-gates.yml`、`pr-gate-refresh.yml`、`auto-merge.yml`、`ci-waiver.yml` 和 `pr-agent-review.yml` 显式允许
   `pull_request_target`、`pull_request_review`、`pull_request_review_comment` 与 `issue_comment`。
   新增、改名或删除使用这些事件的 workflow 时，同步更新该策略，并用 hosted 运行验证。
 - Actions 固定完整 commit SHA，Docker Action 固定 image digest；凭证只传给必要步骤。
@@ -335,19 +341,21 @@ Issue（例如运维清理、部署配置）在操作完成并取证后关闭，
 
 Daily 验收会话是负责人开启、专门执行现场验收的主会话，由该对话上的 Codex Desktop 定时任务在北京时间 10:00–22:00
 每小时叫醒一次，每次按当前状态判断，设置见 [deliver](../../.agents/skills/deliver/DAILY.md)。当日候选是当天第一次唤醒时最近一次
-成功的定时 Daily Gate 的受测提交，当天不再更换。任一生产写入（deploy、rollback、accept 与 [§10.3.5](#1035-具名-agent-卷回收维护) 的 agent-volume-apply）进行中或排队时本次结束。生产版本按最近一次成功的
-deploy 或 rollback 判断；不包含当日候选时，它派发布 Agent 为该提交发版，之后的唤醒中重复派单，由发布 Agent 续做，已有版本 tag 时
-不另打 tag。部署链失败或该版本发布、同步失败时派发布 Agent 排查，本次发版记为失败；最近一次版本变更是 rollback 时不发版，等出现新的
-成功 deploy。发版完成、失败、暂停，或到北京时间 18:00 仍未完成时，在当前生产版本上执行验收轮，同一生产版本每天一次；只能在预览
-验证的现场 AC 在 p1 包含所需提交后的唤醒中验证。生产发版默认由它发起；其他主会话只在紧急修复
-（生产故障、安全问题、修复阻塞 Daily 发版的部署链）时派发布 Agent 发生产版本，照常走 Release Queue；预览槽位部署不变。
+成功的定时 Daily Gate 的受测提交，当天不再更换。生产有 [§10](#10-安全与验证) 所列运行中或排队的写入时，本次结束。
+按 [release 第 1 步](../../.agents/skills/release/SKILL.md#1-读目标状态) 查完整队列、实际写入 attempt 与 Helm 回读。
+最后一次确认的版本变更为 rollback 时暂停发版，直到确认后续 deploy 成功。版本或顺序待核实则先补读。
+生产未包含当日候选时派发布 Agent 为该提交发版，已有版本 tag 时沿用；之后的唤醒按候选的发布与镜像同步回执续做。
+部署链失败或候选发布、同步失败时派发布 Agent 排查。发版完成、失败、暂停，或北京时间 18:00 仍未完成时，
+在已核实的当前生产版本上执行验收轮，同一生产版本每天一次；只能在预览验证的现场 AC 在 p1 包含所需提交后的唤醒中验证。
+其他主会话仅在[根规则](../../AGENTS.md#codex-agents)所列紧急修复场景派发布 Agent 发生产版本，照常走 Release Queue。
 每个验收轮：
 
-1. 生产部署 workflow 没有进行中或排队的写入运行时，执行一次 `accept` 冒烟；否则本轮跳过冒烟。之后每次运行生产 `accept` 前同样核对。
+1. 核实完整生产队列无进行中或排队的写入时，执行一次 `accept` 冒烟；否则本轮跳过。每次运行生产 `accept` 前同样核对。
    核对后仍被新请求取代的尚未开始的运行，按上文 Release Queue 规则由原请求方从取消原因回读后重新提交。
 2. 查询 `is:issue is:closed label:acceptance:pending`，回读生产和 p1 的实际运行版本，选出 AC 要求的环境已部署
    所需提交（Issue 及其 sub-issue 的交付 PR 合入提交）的现场 AC，派非实现者的验收 Agent 逐项验证。只能在预览验证的现场 AC 用 p1
-   验证；p1 未包含所需提交时，先派发布 Agent 部署 main，部署完成后的下一次唤醒中验证。环境或前置能力未就绪、无法取证的
+   验证；p1 未包含所需提交时，先派发布 Agent 按 [release 第 4 步](../../.agents/skills/release/SKILL.md#4-部署) 部署 p1，
+   再按实际回执核对各合入提交，在满足条件的下一次唤醒中验证。环境或前置能力未就绪、无法取证的
    AC 记为未就绪，下一次验收轮再验，不算失败。
 3. 通过的 AC 勾选并附证据。失败的 AC 标为「失败，转 #<新 Issue>」：新 Issue 链接原 Issue、部署版本和失败证据，
    优先级按影响确定，安全类现场 AC 失败时为 `priority:P0`；原 Issue 不重开，
@@ -356,7 +364,7 @@ deploy 或 rollback 判断；不包含当日候选时，它派发布 Agent 为�
 5. 本轮验收中需要人参与的步骤汇总成一条消息发给负责人，写明做什么、在哪做、截止时间。已关闭 Issue 上的现场 AC
    不阻塞任何 Issue，不登记为卡点；其他卡点的人工事项仍按 [ADR-0062](../adr/0062-blockers-declare-a-wait-condition.md) 推送。
 
-可在正式预览槽位验证的现场 AC，凭该槽位的部署与验收回执签收。明确要求生产部署、生产数据或生产运行结果的
+可在正式预览槽位验证的现场 AC，使用同一槽位的 `status`、`accept` 与回执签收。明确要求生产部署、生产数据或生产运行结果的
 AC，在 ACK 生产 lane（namespace/release 均为 `agent-infra`）验证。CI、单元测试、本地
 Harness、kind 和 fixture 用于开发验证。决定见 [ADR-0063](../adr/0063-field-acceptance-does-not-block-closing.md)。
 
@@ -486,8 +494,8 @@ Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 
 ### 10.3 生产部署执行器
 
 生产 lane（namespace/release 均为 `agent-infra`）的部署由本仓库的部署 workflow 触发，
-在 ACK 集群内的临时 self-hosted runner 上执行本仓库受保护 main 上的通用 chart 与 Helm 部署仓库 main 上的环境配置，
-所用提交按下文「源码传输」与「部署输入」选定。决策背景见
+在 ACK 集群内的临时 self-hosted runner 上运行派单提交的执行器，加载命令需要的 App 源模块和部署仓库的环境配置。
+输入提交按下文「源码传输」与「部署输入」选定。决策背景见
 [ADR-0055](../adr/0055-deploy-production-from-an-in-cluster-runner.md)；部署逻辑与部署仓库的分工见
 [ADR-0061](../adr/0061-keep-deploy-logic-in-this-repository.md)；执行器与输入提交的选择见
 [ADR-0065](../adr/0065-deploy-pins-the-app-executor-and-plan-inputs.md)，编排与 App 模块的拆分见 [ADR-0069](../adr/0069-deploy-runs-the-dispatch-executor-with-app-render-modules.md)。
@@ -616,7 +624,14 @@ Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 
   创建正式 tag 即批准日常版本发布，符合下方审批条件的变更另经审批 Environment。空版本从生产已部署 revision 的
   `deploymentRelease` 读回版本与镜像；旧 release 首次迁移须逐镜像核对现场与迁移回执一致，
   不从 `lane.json` 推断版本。较新的 failed/pending revision 须先由部署 owner 处置。
+  `deploy` 和 `diff` 有一项例外。已有 deployed revision 且其上的每一条 revision 均为 `failed` 时，
+  仅当最新一条的 Helm manifest 可读且与 deployed revision 逐字节一致，才可把该 failed revision 作基线（#5590）。
+  `pending`、历史或 manifest 不可读、内容不一致时均拒绝采用，历史不可读也不能当作首次安装。
+  该路径上的发布通道核对另读 Helm status 和历史，要求最新 revision 为该 failed 副本且只有一个 deployed revision，
+  再核对 manifest 与发布配置。读失败或校验不符时拒绝（#5597）。
   计划绑定生产 revision、发布回执及执行器生成的镜像绑定与保留模板发布，Apply 重新解析且必须一致。
+  写入前重新校验基线、审批及最新 revision 的编号和状态，并核对发布 run、attempt、版本和源 SHA；
+  不一致时停止本次写入。
   环境输入依次为 `values-prod.yaml`、`values-generic-chart-prod.yaml` 与渲染输出。渲染输出在迁移到本仓库之前
   仍由部署仓库 `scripts/render-values.mjs` 生成；域名授权与公共仓库变量由环境目录提供。
   所选 App source 在部署仓库没有 `.secrets/prod/release-config/<App source SHA>/image-bindings.json` 时，

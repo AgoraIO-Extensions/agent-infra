@@ -6,6 +6,8 @@ labels: ""
 assignees: ""
 ---
 
+<!-- 按工作流 Spec §5.1 保留以下五个唯一的二级标题。Agent 创建时按 docs/agents/issue-tracker.md 添加唯一 agent:* 标签及 provenance 块。现有 Issue 的当前认领按工作流 Spec §5.3 回读。 -->
+
 ## Problem
 
 描述问题和可观察影响。
