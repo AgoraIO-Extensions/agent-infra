@@ -461,6 +461,40 @@ Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 
 验收人员按槽位读取具名合成证据，槽位状态、公开日志和 Summary
 不承载证据全文。真实 Sandbox 浏览器结果仍按[工程 Spec §11.5](SPEC-agent-infra-M1-engineering-architecture.md#115-browser-capability-边界)验收。
 
+#### 预览浏览器站点供应顺序
+
+1. 维护者在原受保护 `Deploy preview` 选择登记前来源采样，提交所选槽位和原部署要求的 App exact SHA。
+   该分支进入同一槽位写队列。在原 `preview-inputs` 身份下复用
+   `preview-deployment-inputs.ts` 核实该槽现有 Platform origin、输入来源和安装身份，
+   只投递采样所需的具名材料，不要求站点配置、登记、证书或 operator。执行器、App 及镜像
+   仍沿原受保护来源、镜像发布回执与实际摘要门禁。采样开始前核实已可用的原 Platform 入口。
+2. 部署验证端的取样在复用 `preview-writer.yml` 的受保护部署 runner 发起，核实与正常站点
+   部署后验证使用同一网络放置。原 `preview` writer 在相同安装内负责合成候选放置。复用
+   `prepare-template-preflight.ts` 的受信布局投影和 `template-model-preflight-runner.mts`
+   的实际放置回读，在模型阶段之前切出网络采样。HTTPS 复用
+   `preview-browser-acceptance-evidence.ts` 的严格 TLS 校验和有界读取。生产模型预检、
+   `status`、通用 NetworkPolicy TCP 探针和托管镜像资格各沿其原用途。
+   三条采样路径和控制器日志匹配按
+   [工程 Spec §11.5](SPEC-agent-infra-M1-engineering-architecture.md#预览浏览器站点登记前的入口来源采样)
+   取证。控制器日志由原有获准读取者对账，部署 runner、采样 Pod 与后续站点 operator
+   不需要新增入口控制器日志访问权。原读取权限不足时保留未知。
+3. writer 在同一槽位和原 namespace UID 围栏内，仅按 run/attempt 建立受原准入限制的具名
+   临时 Pod 和所需的探针输入、NetworkPolicy。核对清单、所有权和实际对象 UID/RV 后受限启动，
+   由执行器在固定期限内停止采样、回读取证并清理。Pod 设置执行上限，临时对象记录过期时间
+   及原操作归属。清理各对象使用其实际 UID/RV 前置条件。超时、部分写入或响应未知时，先按
+   同一原操作回读目标、对象和日志，确认原运行已结束再收口。对象归属或版本无法证实时保留
+   待处理，不换名重建或删除。采样阶段保持当前 Helm revision，并保留原 namespace、站点、
+   PVC 及数据库。所需准入调整仅覆盖本次采样对象及原身份，禁止扩大云权限。记录仅存受保护
+   回执，公开输出保留脱敏状态。
+4. 只对可区分且通过核验的来源提交所选槽位的私有配置，使用精确地址及原有效期合同。
+   原 ACK 安装者可先预留 operator 名称，回读私有 main 已独立审合后，才正式签发短期
+   operator 并供应同槽登记。所选私有提交、已核实来源、安装和短期用途须一致。
+   初样缺失、共享出口或配置漂移时保留未完成，不提交占位来源。
+5. 经原已登记站点路径运行正式 `deploy`。writer 核对同一登记、配置来源、当前 UID 和已验证
+   Platform 发布，再部署站点。正式验证 runner 核对实际 HTTPS 入口和站点实例，获授权会话
+   再取得该候选 Sandbox 的 Browser 正例与独立规则外来源的拒绝回执，均按工程 Spec 的事实
+   边界签收。回滚和失效沿本站点原退役流程。
+
 生产验收用部署配置中登记的专用应用主体，经正式 API 创建 Agent 和提交任务。每个标准模板首次预置一个
 固定验收 Agent，按同一主体、请求和模板专属的固定 `Idempotency-Key` 重放，记录原 Agent ID。
 后续验收复用原 Agent。验收前通过
