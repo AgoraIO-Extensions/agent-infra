@@ -223,7 +223,7 @@ function protectedExecutor(output: string, env: NodeJS.ProcessEnv) {
 function parentRequest(output: string, env: NodeJS.ProcessEnv) {
 	const { parentRunId, parentAttempt, mainSha } = protectedExecutor(output, env);
 	const { inputs } = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH!, "utf8"));
-	assert(inputs?.command === "deploy", "PREVIEW_COMMAND_INVALID");
+	assert(inputs?.command === "deploy" || inputs?.command === "sample-browser-source", "PREVIEW_COMMAND_INVALID");
 	const branch: unknown = inputs.branch;
 	const sourceSha: unknown = inputs.source_sha;
 	assert(typeof branch === "string" && branch.length, "PREVIEW_BRANCH_INVALID");
@@ -686,9 +686,12 @@ export async function previewRelease(output: string, env: NodeJS.ProcessEnv, act
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
 	Promise.resolve().then(() => {
 		const { parentRunId, parentAttempt } = protectedExecutor(process.argv.at(-1) ?? "", process.env);
-		const [run, attempt, site, extra] = (process.env.PREVIEW_SITE_PRECHECK ?? "").split("/");
-		assert(run === String(parentRunId) && attempt === String(parentAttempt) &&
-			(site === "none" || typeof site === "string" && sha40.test(site)) && extra === undefined, "PREVIEW_BROWSER_SITE_INVALID");
+		const { inputs } = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH!, "utf8"));
+		const [run, attempt, site, source, ...extra] = (process.env.PREVIEW_SITE_PRECHECK ?? "").split("/");
+		const matched = inputs?.command === "sample-browser-source"
+			? site === "sample" && sha40.test(source ?? "")
+			: (site === "none" || typeof site === "string" && sha40.test(site)) && source === undefined;
+		assert(run === String(parentRunId) && attempt === String(parentAttempt) && matched && extra.length === 0, "PREVIEW_BROWSER_SITE_INVALID");
 		if (process.argv[2] === "prepare") {
 			assert(process.argv.length === 4, "PREVIEW_ARGUMENTS_INVALID");
 			return preparePreviewRelease(process.argv[3]!, process.env);

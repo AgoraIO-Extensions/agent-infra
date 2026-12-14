@@ -9,7 +9,29 @@
 登记前先在所选槽位原有 Platform HTTPS 入口，分别取证部署验证端、候选 Sandbox 网络放置
 和获授权测试操作者。固定目标、回执绑定和可登记条件见
 [工程 Spec §11.5](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#预览浏览器站点登记前的入口来源采样)。
-该采样入口由后续实现交付。现有 `status` 和 `configure` 分别用于状态回读和已批准登记的供应。
+
+使用现有 Deploy preview 的 `sample-browser-source`，沿原部署规则填写 `slot`、`branch`
+和完整 `source_sha`。该命令复用同槽队列、原输入发布身份和部署 writer。私有
+`environments/<slot>/operator/preview-source-sampling.json` 指定本次获准的 `operator`、
+实际 `controllerNamespace` 和 `templates`。材料发布端使用所选 source 的现有
+`browser-conformance-candidate.json` 验证测试用户授权。用该部署的实际镜像、位置和网络材料，
+并先由原安装者通过既有输入安装更新具名资源准入。采样拒绝仍在使用旧准入的槽位。
+
+经原受保护日志入口读取该 run/attempt 的 `sample-challenge`。原授权操作者从验收网络向
+该挑战给出的固定健康地址发起请求，将本人发起回执经既有受保护材料入口交给日志读取者。
+从独立规则外路径使用为该路径分配的挑战。在同一取样窗口，原获准读取者读取实际控制器
+访问日志并执行对账。输入的本人发起回执须由读取者从原受保护材料取得，包含
+`subject`、`testAuthorized` 和 `initiations`。各地址族的记录包含已核验的 `subject`、`token`、
+`run`、`attempt`、`origin`、`requestPath` 与 `requestedAt`。
+
+```bash
+node deploy/ack/preview-source-sampling.ts "$slot" "$run" "$attempt" "$log_parts" \
+  "$reader_kubeconfig" "$controller_pod" "$operator_receipt" "$output_file"
+```
+
+控制器日志须提供实际客户端地址、入口 host、请求行、响应状态和时间。对账只接受完整有效
+的匹配记录，输出为本机新建的 0600 文件。未确认的操作沿原 run、对象名、UID 和版本回读，
+确认运行已结束后再按原围栏收口。现有 `status` 和 `configure` 分别用于状态回读和已批准登记的供应。
 
 来源核验后走原私有配置评审，再由原安装者签发短期 operator 并供应登记。原 writer
 部署站点后，仍需收集实际部署验证端、普通 Web 候选会话 Browser 正例和规则外拒绝。

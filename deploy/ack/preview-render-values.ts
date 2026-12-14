@@ -113,6 +113,35 @@ export async function previewImagePullContext(slot: PreviewInstallationSlot, rel
 	return { selected, sourceSha, scope, lane, root, environment, prefix, registry, rows, digests, reference };
 }
 
+export function projectPreviewRoleConfiguration(
+	text: string,
+	role: typeof roles[number],
+	tokens: Readonly<Record<string, string>>,
+	scope: string,
+	digests: ReadonlyMap<string, string>,
+) {
+	const transport = "/*@@IMAGE_CODEX_TRANSPORT@@*/";
+	assert(role === "api" || !text.includes(transport), "PREVIEW_RENDER_BINDING_INVALID");
+	const result = projectPreviewPlacementTokens(text, tokens).replaceAll(transport, "").replaceAll("/*@@IMAGE_BINDINGS@@*/", "")
+		.replaceAll("@@IMAGE_PREVIEW_PATH@@", scope)
+		.replaceAll("@@IMAGE_REGISTRY_ENDPOINT@@", "https://ghcr.io")
+		.replaceAll("@@IMAGE_REGISTRY_PREFIX@@", "ghcr.io")
+		.replace(/@@IMAGE_(CODEX|CLAUDE|OPENCODE|PI|WORKER|RUNTIME_HOST)_DIGEST@@/gu, (_, name: keyof typeof imageNames) => {
+			const digest = digests.get(imageNames[name]);
+			assert(digest, "PREVIEW_RENDER_BINDING_INVALID");
+			return digest;
+		});
+	assert(!result.includes("@@IMAGE_") && !result.includes("@@AGENT_INFRA_"), "PREVIEW_RENDER_BINDING_INVALID");
+	return result;
+}
+
+function projectPreviewPlacementTokens(text: string, tokens: Readonly<Record<string, string>>) {
+	return text.replace(/@@(AGENT_INFRA_[A-Z_]+)@@/gu, (_, name) => {
+		assert(Object.hasOwn(tokens, name) && tokens[name], "PREVIEW_RENDER_BINDING_INVALID");
+		return tokens[name]!;
+	});
+}
+
 export async function renderPreviewValues(slot: PreviewInstallationSlot, release: Release, options: RenderOptions = {}) {
 	const { selected, sourceSha, scope, lane, root, environment, prefix, registry, rows, digests, reference } =
 		await previewImagePullContext(slot, release);
@@ -133,23 +162,11 @@ export async function renderPreviewValues(slot: PreviewInstallationSlot, release
 		AGENT_INFRA_INSTALLATION_ID: installed.installationId,
 	};
 	const encode = (bytes: Buffer, role?: typeof roles[number]) => {
-		let text = bytes.toString("utf8");
+		const text = bytes.toString("utf8");
 		if (!text.includes("@@AGENT_INFRA_") && !(role && text.includes("@@IMAGE_"))) return bytes.toString("base64");
-		text = text.replace(/@@(AGENT_INFRA_[A-Z_]+)@@/gu, (_, name) => {
-			assert(Object.hasOwn(tokens, name) && tokens[name], "PREVIEW_RENDER_BINDING_INVALID");
-			return tokens[name]!;
-		});
-		if (role) {
-			const transport = "/*@@IMAGE_CODEX_TRANSPORT@@*/";
-			assert(role === "api" || !text.includes(transport), "PREVIEW_RENDER_BINDING_INVALID");
-			text = text.replaceAll(transport, "").replaceAll("/*@@IMAGE_BINDINGS@@*/", "")
-				.replaceAll("@@IMAGE_PREVIEW_PATH@@", scope)
-				.replaceAll("@@IMAGE_REGISTRY_ENDPOINT@@", "https://ghcr.io")
-				.replaceAll("@@IMAGE_REGISTRY_PREFIX@@", "ghcr.io")
-				.replace(/@@IMAGE_(CODEX|CLAUDE|OPENCODE|PI|WORKER|RUNTIME_HOST)_DIGEST@@/gu, (_, name: keyof typeof imageNames) => digests.get(imageNames[name])!);
-		}
-		assert(!text.includes("@@AGENT_INFRA_") && !(role && text.includes("@@IMAGE_")), "PREVIEW_RENDER_BINDING_INVALID");
-		return Buffer.from(text).toString("base64");
+		const result = role ? projectPreviewRoleConfiguration(text, role, tokens, scope, digests) : projectPreviewPlacementTokens(text, tokens);
+		assert(!result.includes("@@AGENT_INFRA_"), "PREVIEW_RENDER_BINDING_INVALID");
+		return Buffer.from(result).toString("base64");
 	};
 
 	const manifest = json<{ items: Record<string, { type?: string; keep?: boolean; keys: Record<string, string> }> }>(await readPreviewInput(secrets, "secrets.json"));

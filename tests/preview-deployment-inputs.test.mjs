@@ -1889,6 +1889,105 @@ test("a moved private main is not evaluated without a blob filter", (t) => {
 	assert.deepEqual(readFileSync(f.secretFile), saved);
 });
 
+test("the source sampling publisher verifies the candidate and omits all site and runtime credentials", (t) => {
+	const fixture = publisher(t, "p2", "sample-browser-source");
+	const source = "c".repeat(40);
+	writeFileSync(
+		fixture.event,
+		JSON.stringify({
+			inputs: {
+				command: "sample-browser-source",
+				slot: "p2",
+				source_sha: source,
+				branch: "main",
+			},
+		}),
+	);
+	const scope = {
+		schemaVersion: 1,
+		namespace: "agent-infra-preview-p2",
+		source,
+		releaseRun: 98,
+		attempt: 2,
+		validUntil: Date.now() + 30 * 60_000,
+		userIds: ["authorized-tester"],
+	};
+	const scopePath =
+		".secrets/p2/config/worker/browser-conformance-candidate.json";
+	const configPath = "environments/p2/operator/preview-source-sampling.json";
+	const settings = {
+		operator: "authorized-tester",
+		controllerNamespace: "ingress-namespace",
+		templates: ["claude"],
+	};
+	const lane = fixture.file("environments/p2/lane.json");
+	writeFileSync(
+		lane,
+		JSON.stringify({
+			...JSON.parse(readFileSync(lane)),
+			release: "agent-infra",
+		}),
+	);
+	const identity = fixture.file(".secrets/p2/material/installation.json");
+	writeFileSync(
+		identity,
+		JSON.stringify({
+			...JSON.parse(readFileSync(identity)),
+			namespaceUid: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+		}),
+	);
+	for (const [path, content] of [
+		[scopePath, JSON.stringify(scope)],
+		[configPath, JSON.stringify(settings)],
+		["environments/p2/template-preflight.json", "{}"],
+		[".secrets/p2/config/api/configuration.mjs", "export const apiInput = {};"],
+		[
+			".secrets/p2/config/worker/configuration.mjs",
+			"const templateModelBindings=[];",
+		],
+		[".secrets/p2/config/worker/session-capacity.json", "{}"],
+		[".secrets/p2/networkpolicy-config.json", "{}"],
+	]) {
+		mkdirSync(dirname(fixture.file(path)), { recursive: true });
+		writeFileSync(fixture.file(path), content);
+	}
+	const sha = fixture.commit();
+	const environment = {
+		...fixture.env,
+		PREVIEW_SITE_PRECHECK: `42/2/sample/${sha}`,
+	};
+	assert.equal(publishInputs(environment).commit, sha);
+	const unpack = join(fixture.dir, "source-sampling-inputs");
+	mkdirSync(unpack);
+	const root = readInputs(unpack, "fake", sha, environment, "p2");
+	assert.deepEqual(JSON.parse(readFileSync(join(root, configPath))), {
+		...settings,
+		scopeExpiresAt: scope.validUntil,
+	});
+	for (const path of [
+		scopePath,
+		".secrets/p2/material/relay-key",
+		"environments/p2/browser-acceptance-site.json",
+	]) {
+		assert.equal(existsSync(join(root, path)), false);
+	}
+
+	writeFileSync(
+		fixture.file(configPath),
+		JSON.stringify({ ...settings, operator: "unauthorized" }),
+	);
+	const rejectedCommit = fixture.commit();
+	assert.throws(
+		() =>
+			publishInputs({
+				...environment,
+				GITHUB_RUN_ID: "43",
+				PREVIEW_SITE_PRECHECK: `43/2/sample/${rejectedCommit}`,
+			}),
+		/PREVIEW_DEPLOY_INPUT_INVALID/u,
+	);
+});
+
 test("only the selected Worker candidate Scope can reach the deploy archive", (t) => {
 	const f = publisher(t, "p2", "deploy");
 	const path = ".secrets/p2/config/worker/browser-conformance-candidate.json";

@@ -15,7 +15,7 @@ on:
       command:
         description: Preview action
         type: choice
-        options: [status, prepare-namespace, deploy, accept, destroy]
+        options: [status, prepare-namespace, deploy, sample-browser-source, accept, destroy]
         default: status
         required: true
       pi_checkpoint_sample_sha256:
@@ -102,7 +102,7 @@ jobs:
           PREVIEW_QUERY: ${{ inputs.check_access && 'access' || 'status' }}
         run: exec node deploy/ack/preview-status.ts "$PREVIEW_QUERY"
   precheck_browser_site:
-    if: github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected && contains(fromJSON('["p1","p2","p3","p4","p5"]'), inputs.slot || 'p1') && inputs.command == 'deploy'
+    if: github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected && contains(fromJSON('["p1","p2","p3","p4","p5"]'), inputs.slot || 'p1') && (inputs.command == 'deploy' || inputs.command == 'sample-browser-source')
     runs-on: agent-infra-deploy
     environment: preview-inputs
     timeout-minutes: 10
@@ -120,7 +120,7 @@ jobs:
         run: exec node deploy/ack/preview-deployment-inputs.ts precheck
   prepare:
     needs: precheck_browser_site
-    if: github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected && contains(fromJSON('["p1","p2","p3","p4","p5"]'), inputs.slot || 'p1') && inputs.command == 'deploy'
+    if: github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected && contains(fromJSON('["p1","p2","p3","p4","p5"]'), inputs.slot || 'p1') && (inputs.command == 'deploy' || inputs.command == 'sample-browser-source')
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     permissions:
@@ -204,7 +204,7 @@ jobs:
     needs: [prepare, candidate, namespace_source]
     if: >-
       !cancelled() && github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected && contains(fromJSON('["p1","p2","p3","p4","p5"]'), inputs.slot || 'p1') &&
-      ((inputs.command == 'deploy' && needs.prepare.result == 'success' && needs.candidate.result == 'success' && needs.namespace_source.result == 'skipped') ||
+      (((inputs.command == 'deploy' || inputs.command == 'sample-browser-source') && needs.prepare.result == 'success' && needs.candidate.result == 'success' && needs.namespace_source.result == 'skipped') ||
       (inputs.command == 'prepare-namespace' && needs.namespace_source.result == 'success' && needs.prepare.result == 'skipped' && needs.candidate.result == 'skipped') ||
       ((inputs.command == 'destroy' || inputs.command == 'accept') && needs.prepare.result == 'skipped' && needs.candidate.result == 'skipped' && needs.namespace_source.result == 'skipped'))
     uses: ./.github/workflows/preview-writer.yml

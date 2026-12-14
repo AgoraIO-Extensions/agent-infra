@@ -651,7 +651,7 @@ export function renderTemplatePreflightPod({ job: input, owner, publicKey, model
 			automountServiceAccountToken: false,
 			restartPolicy: "Never",
 			imagePullSecrets: job.imagePullSecret ? [{ name: job.imagePullSecret }] : [],
-			...(job.placement === undefined ? {} : { nodeSelector: job.placement.nodeSelector, tolerations: job.placement.tolerations ?? [] }),
+			...templatePreflightPlacementFields(job),
 			securityContext: { fsGroup: 1000, runAsGroup: 1000, runAsNonRoot: true, runAsUser: 1000, seccompProfile: { type: "RuntimeDefault" } },
 			containers: [{
 				name: "runtime",
@@ -774,6 +774,13 @@ export function renderTemplatePreflightPod({ job: input, owner, publicKey, model
 		pod.metadata.annotations = { ...pod.metadata.annotations, "k8s.aliyun.com/eci-auto-imc": "false", ...imageCacheAnnotations };
 	}
 	return { pod, binding, pvc, serviceAccount, networkPolicy, attestation };
+}
+
+export function templatePreflightPlacementFields(job) {
+	return job.placement === undefined ? {} : {
+		nodeSelector: job.placement.nodeSelector,
+		tolerations: job.placement.tolerations ?? [],
+	};
 }
 
 export function qualificationDryRunObjects(job, scope) {

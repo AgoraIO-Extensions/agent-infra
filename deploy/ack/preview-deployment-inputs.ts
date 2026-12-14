@@ -16,7 +16,7 @@ import { previewPiCheckpointSample, previewPiCheckpointSelection } from "./pi-ch
 import { piCheckpointSqlKey, piCheckpointSqlPath } from "./pi-checkpoint-readonly.ts";
 import { parsePreviewBrowserSite, precheckBrowserSite } from "./preview-browser-acceptance-site.ts";
 import { previewRecoveryBinding } from "./preview-recovery-input.ts";
-import { previewSlot, type PreviewSlot } from "./preview-slot.ts";
+import { previewNamespace, previewSlot, type PreviewSlot } from "./preview-slot.ts";
 
 const repository = "AgoraIO-Extensions/agent-infra";
 const control = "agent-infra-preview-control";
@@ -408,11 +408,56 @@ function verifyBrowserCandidate(bytes: Buffer, namespace: string, source: unknow
 	const { BrowserReleaseCandidateV1Schema } = require(fileURLToPath(module)) as typeof import("../../packages/contracts/src/runtime/browser-release-adoption.ts");
 	const parsed = BrowserReleaseCandidateV1Schema.safeParse(JSON.parse(bytes.toString("utf8")));
 	check(parsed.success && parsed.data.namespace === namespace && parsed.data.source === source && parsed.data.validUntil > Date.now());
+	return parsed.data;
 }
 
 const namespaceInputs = (slot: PreviewSlot) => [
 	`environments/${slot}/lane.json`, `.secrets/${slot}/material/installation.json`,
 ];
+
+const sourceSamplingInputs = (slot: PreviewSlot) => [
+	...namespaceInputs(slot),
+	`environments/${slot}/certificate.json`,
+	`environments/${slot}/template-preflight.json`,
+	`.secrets/${slot}/config/api/configuration.mjs`,
+	`.secrets/${slot}/config/worker/configuration.mjs`,
+	`.secrets/${slot}/config/worker/session-capacity.json`,
+	`.secrets/${slot}/networkpolicy-config.json`,
+	`environments/${slot}/operator/preview-source-sampling.json`,
+];
+
+function packSourceSamplingInputs(data: ReturnType<typeof previewData>, slot: PreviewSlot, sourceSha: unknown, env: NodeJS.ProcessEnv) {
+	const paths = sourceSamplingInputs(slot);
+	const files = Object.fromEntries(paths.map(path => {
+		const bytes = data.read(path);
+		if (!bytes) throw new Error("PREVIEW_SLOT_CONFIGURATION_NOT_READY");
+		return [path, bytes.toString("base64")];
+	}));
+	const operatorPath = paths.at(-1)!;
+	const read = (path: string) => JSON.parse(Buffer.from(files[path]!, "base64").toString("utf8"));
+	const lane = read(`environments/${slot}/lane.json`);
+	const installation = read(`.secrets/${slot}/material/installation.json`);
+	const certificate = read(`environments/${slot}/certificate.json`);
+	check(lane.namespace === previewNamespace(slot) && lane.release === "agent-infra" &&
+		(lane.environment === slot || (slot === "p1" && lane.environment === undefined)) &&
+		identityPattern.test(lane.cluster?.kubeSystemUid) && installation.schemaVersion === 1 &&
+		installation.environment === slot && installation.namespace === lane.namespace &&
+		identityPattern.test(installation.installationId) && identityPattern.test(installation.namespaceUid) &&
+		typeof certificate.ingress?.host === "string" && certificate.publicOrigin === "https://" + certificate.ingress.host &&
+		!lane.productionHosts?.includes(certificate.ingress.host));
+	const settings = read(operatorPath);
+	const candidate = data.read(`.secrets/${slot}/config/worker/browser-conformance-candidate.json`);
+	check(candidate);
+	const scope = verifyBrowserCandidate(candidate, previewNamespace(slot), sourceSha, env);
+	check(typeof settings.operator === "string" && scope.userIds.includes(settings.operator) &&
+		typeof settings.controllerNamespace === "string" && /^[a-z0-9][a-z0-9-]{0,62}$/u.test(settings.controllerNamespace) &&
+		Array.isArray(settings.templates) && settings.templates.length > 0 && settings.templates.length <= 2 &&
+		new Set(settings.templates).size === settings.templates.length &&
+		settings.templates.every((template: string) => ["claude", "opencode"].includes(template)) &&
+		Object.keys(settings).sort().join(",") === "controllerNamespace,operator,templates");
+	files[operatorPath] = Buffer.from(JSON.stringify({ ...settings, scopeExpiresAt: scope.validUntil })).toString("base64");
+	return packedInputs(files, slot);
+}
 
 function packNamespaceInputs(data: ReturnType<typeof previewData>, slot: PreviewSlot) {
 	const [lanePath, installationPath] = namespaceInputs(slot) as [string, string];
@@ -577,12 +622,17 @@ function checkedBrowserSiteConfig(data: ReturnType<typeof previewData>, slot: Pr
 function checkBrowserSiteBeforeImages(env: NodeJS.ProcessEnv) {
 	const id = runIdentity(env);
 	const { inputs } = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH!, "utf8"));
-	check(inputs?.command === "deploy");
+	check(inputs?.command === "deploy" || inputs?.command === "sample-browser-source");
 	const slot = previewSlot(inputs.slot);
 	const work = mkdtempSync(join(env.RUNNER_TEMP!, "preview-browser-precheck-"));
 	try {
 		const config = slotKubeconfig(work, env);
 		const data = previewData(work, config, slot, env);
+		if (inputs.command === "sample-browser-source") {
+			packSourceSamplingInputs(data, slot, inputs.source_sha, env);
+			data.current();
+			return `${id.run}/${id.attempt}/sample/${data.commit}`;
+		}
 		const site = checkedBrowserSiteConfig(data, slot, inputs, args => client(config, args, env));
 		data.current();
 		return `${id.run}/${id.attempt}/${site}`;
@@ -599,8 +649,8 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 	const checkpoint = previewPiCheckpointSelection(inputs, id.attempt);
 	const name = slot + "-deploy-input";
 	if (inputs?.command === "destroy" && inputs.confirm_slot !== slot) throw new Error("PREVIEW_DESTROY_CONFIRMATION_REQUIRED");
-	check(inputs?.command === "deploy" || inputs?.command === "destroy" || inputs?.command === "accept" || inputs?.command === "prepare-namespace");
-	if (inputs.command === "prepare-namespace") {
+	check(inputs?.command === "deploy" || inputs?.command === "sample-browser-source" || inputs?.command === "destroy" || inputs?.command === "accept" || inputs?.command === "prepare-namespace");
+	if (inputs.command === "prepare-namespace" || inputs.command === "sample-browser-source") {
 		check([undefined, false, "false"].includes(inputs.replace) && !inputs.confirm_slot);
 	}
 	const work = mkdtempSync(join(env.RUNNER_TEMP!, "preview-inputs-"));
@@ -619,10 +669,17 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 				if (checked !== "none") data.unchangedSince(checked, site);
 			}
 		}
-		const registryBinding = inputs.command === "deploy" ? configuredRegistryBinding(data, slot, id) : undefined;
+		if (inputs.command === "sample-browser-source") {
+			const [run, attempt, mode, commit, ...trailing] = (env.PREVIEW_SITE_PRECHECK ?? "").split("/");
+			check(run === id.run && attempt === id.attempt && mode === "sample" &&
+				/^[a-f0-9]{40}$/u.test(commit ?? "") && trailing.length === 0);
+			data.unchangedSince(commit!, data.commit);
+		}
+		const registryBinding = ["deploy", "sample-browser-source"].includes(inputs.command) ? configuredRegistryBinding(data, slot, id) : undefined;
 		const acceptance = inputs.command === "accept" ? source : undefined;
-		const legacy = slot === "p1" && inputs.command !== "prepare-namespace" ? data.legacy() : undefined;
+		const legacy = slot === "p1" && !["prepare-namespace", "sample-browser-source"].includes(inputs.command) ? data.legacy() : undefined;
 		const bytes = inputs.command === "prepare-namespace" ? packNamespaceInputs(data, slot)
+			: inputs.command === "sample-browser-source" ? packSourceSamplingInputs(data, slot, inputs.source_sha, env)
 			: legacy ? packInputs(legacy.repo, legacy.head, slot, acceptance, checkpoint)
 			: publishableInputs(data, slot, inputs.command, inputs.source_sha, env, acceptance, inputs.replace === true || inputs.replace === "true");
 		const target = getSecret(config, name, env);
@@ -672,9 +729,10 @@ export function readInputs(work: string, config: string, expectedCommit: string,
 	check(sha(packed) === bind.sha256);
 	const files = JSON.parse(gunzipSync(packed,{maxOutputLength:maxBytes}).toString("utf8"));
 	const preparing = inputs.command === "prepare-namespace";
-	const required = preparing ? namespaceInputs(slot) : paths.required;
+	const sampling = inputs.command === "sample-browser-source";
+	const required = preparing ? namespaceInputs(slot) : sampling ? sourceSamplingInputs(slot) : paths.required;
 	check(files && typeof files === "object" && !Array.isArray(files) && required.every(path => Object.hasOwn(files, path)));
-	check(Object.keys(files).every(preparing ? path => required.includes(path) : paths.allowed));
+	check(Object.keys(files).every(preparing || sampling ? path => required.includes(path) : paths.allowed));
 	if (checkpoint !== undefined) {
 		previewPiCheckpointSample(JSON.parse(decode(files[".secrets/p1/material/task-acceptance.json"]).toString("utf8")), checkpoint);
 	}

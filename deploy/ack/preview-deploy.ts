@@ -32,7 +32,7 @@ import { stepErrorCodes, stepErrorCodesText } from "./step-error-codes.ts";
 const repository = "AgoraIO-Extensions/agent-infra";
 const gitSha = /^[a-f0-9]{40}$/u;
 const branchHash = (branch: string) => createHash("sha256").update(branch).digest("hex");
-export type Inputs = { slot: PreviewSlot } & ({ command: "deploy"; branch: string; sourceSha: string; replace: boolean; recovery?: PreviewRecoveryTarget } | { command: "prepare-namespace"; branch: string; sourceSha: string } | { command: "destroy" } | { command: "accept"; checkpoint?: string });
+export type Inputs = { slot: PreviewSlot } & ({ command: "deploy"; branch: string; sourceSha: string; replace: boolean; recovery?: PreviewRecoveryTarget } | { command: "prepare-namespace"; branch: string; sourceSha: string } | { command: "sample-browser-source"; branch: string; sourceSha: string } | { command: "destroy" } | { command: "accept"; checkpoint?: string });
 
 type NetworkPolicyEnvironment = {
 	AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE: string;
@@ -89,6 +89,12 @@ export function previewCommand(env: NodeJS.ProcessEnv): Inputs {
 	if (inputs?.command === "prepare-namespace") {
 		assert([undefined, false, "false"].includes(inputs.replace) && !inputs.confirm_slot, "PREVIEW_NAMESPACE_PREPARE_INVALID");
 		return { slot, command: "prepare-namespace", ...previewSource(inputs.branch, inputs.source_sha) };
+	}
+	if (inputs?.command === "sample-browser-source") {
+		assert([undefined, false, "false"].includes(inputs.replace) && !inputs.confirm_slot &&
+			!inputs.recovery_target && !inputs.pi_checkpoint_sample_sha256 && ![true, "true"].includes(inputs.check_access),
+			"PREVIEW_SOURCE_SAMPLING_INPUT_INVALID");
+		return { slot, command: "sample-browser-source", ...previewSource(inputs.branch, inputs.source_sha) };
 	}
 	assert(inputs?.command === "deploy", "PREVIEW_COMMAND_INVALID");
 	assert([undefined, false, true, "false", "true"].includes(inputs.replace), "PREVIEW_REPLACE_INPUT_INVALID");
@@ -293,6 +299,28 @@ export async function deployPreview(original: NodeJS.ProcessEnv): Promise<void> 
 			"PREVIEW_TARGET_INVALID");
 		const checkout = join(work, "main");
 		const releaseFile = join(work, "release.json");
+		const filters = ["--filter", "@agent-infra/platform-core...", "--filter", "@agent-infra/agent-runtime...",
+			"--filter", "@agent-infra/model-catalog...", "--filter", "@agent-infra/image-registry..."];
+		const buildPreflight = (cwd: string, env: NodeJS.ProcessEnv) => {
+			const options = { env, cwd, timeout: 15 * 60_000 };
+			loggedChild(log, fd, "pnpm", ["install", "--frozen-lockfile", "--ignore-scripts", "--filter", ".", "--filter", "@agent-infra/platform-worker", ...filters], options);
+			loggedChild(log, fd, "pnpm", [...filters, "run", "build"], options);
+		};
+		if (inputs.command === "sample-browser-source") {
+			verifyPreparationSource(inputs.branch, inputs.sourceSha, original);
+			checkoutSource(original.GITHUB_SHA!, checkout);
+			const app = selectPreviewAppSource(inputs.sourceSha, checkout, work, original);
+			writeRelease(releaseFile, original.PREVIEW_RELEASE ?? "", inputs.branch, inputs.sourceSha, lane.images, inputs.slot);
+			buildPreflight(checkout, original);
+			const { samplePreviewBrowserSources } = await import(pathToFileURL(join(checkout, "deploy/ack/preview-source-run.ts")).href);
+			const receipt = await samplePreviewBrowserSources({
+				slot, app: app.root, release: JSON.parse(readFileSync(releaseFile, "utf8")), executor: dispatch, kube,
+				run: previewRun(original.GITHUB_RUN_ID, original.GITHUB_RUN_ATTEMPT),
+				runner: original.RUNNER_NAME, journal: (entry: object) => appendFileSync(fd, JSON.stringify(entry) + "\n"),
+			});
+			Object.assign(result, { sourceSha: inputs.sourceSha, namespace, namespaceUid: receipt.namespaceUid, passed: true });
+			return;
+		}
 		const env: NodeJS.ProcessEnv = {
 			...original, PREVIEW_SLOT: inputs.slot, GITHUB_WORKSPACE: checkout, AGENT_INFRA_KUBECONFIG: config,
 			AGENT_INFRA_RELEASE_FILE: releaseFile,
@@ -445,13 +473,9 @@ export async function deployPreview(original: NodeJS.ProcessEnv): Promise<void> 
 				await verifyPreviewSlotMaterial(slot, approved.messagingEnabled);
 				appendFileSync(fd, "check release images\n");
 				await verifyPreviewPullImages(slot, target, { postgresImage: approved.postgresImage });
-				const filters = ["--filter", "@agent-infra/platform-core...", "--filter", "@agent-infra/agent-runtime...",
-					"--filter", "@agent-infra/model-catalog...", "--filter", "@agent-infra/image-registry..."];
-				const dependency = (args: string[], cwd: string) => loggedChild(log, fd, "pnpm", args, { env, cwd, timeout: 15 * 60_000 });
 				// The App source modules import their own source's packages.
 				for (const cwd of new Set([checkout, app.root])) {
-					dependency(["install", "--frozen-lockfile", "--ignore-scripts", "--filter", ".", "--filter", "@agent-infra/platform-worker", ...filters], cwd);
-					dependency([...filters, "run", "build"], cwd);
+					buildPreflight(cwd, env);
 				}
 				// Each script joins the result once it loads, so a later refusal still lists the earlier one.
 				await loadAppSourceScripts(app.root, "PREVIEW_APP_SOURCE_UNSUPPORTED", result.appModules);
