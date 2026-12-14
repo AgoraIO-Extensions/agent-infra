@@ -818,6 +818,9 @@ test("signed entry dispatch rejects publication scope and source guard mutations
 
 test("production deploy runs only trusted main code with OIDC on the deploy runner and separate approval", async () => {
   const plan = (w) => w.jobs.plan.steps.find((step) => step.name === "Plan");
+  const install = (w) => w.jobs.plan.steps.find((step) => step.id === "install_tools");
+  const installStatus = (w) => w.jobs.plan.steps.find((step) => step.name === "Install production status tools");
+  const installAccept = (w) => w.jobs.plan.steps.find((step) => step.name === "Install production accept tools");
   const upload = (w) => w.jobs.plan.steps.find((step) => step.id === "tool_archives");
   const restore = (w) => w.jobs.apply.steps.find((step) => step.id === "read_tool_archives");
   for (const [name, mutate] of [
@@ -829,12 +832,25 @@ test("production deploy runs only trusted main code with OIDC on the deploy runn
     ["plan environment", (w) => { w.jobs.plan.environment = "production-approval"; }],
     ["caller checkout", (w) => { w.jobs.plan.steps[0].env.EXECUTOR_SOURCE_SHA = "${{ inputs.helm_commit }}"; }],
     ["persisted token", (w) => { w.jobs.plan.steps[0].run += "\ngit config credential.helper store"; }],
-    ["extra plan step", (w) => { w.jobs.plan.steps.splice(3, 0, {run: "env"}); }],
+    ["extra plan step", (w) => { w.jobs.plan.steps.splice(w.jobs.plan.steps.indexOf(plan(w)), 0, {run: "env"}); }],
     ["changed plan command", (w) => { plan(w).run += " --verbose"; }],
     ["GitHub Secret", (w) => { plan(w).env.KUBECONFIG_DATA = "${{ secrets.KUBECONFIG }}"; }],
     ["new command", (w) => { w.on.workflow_dispatch.inputs.command.options.push("destroy"); }],
     ["permission check missing from fixed commands", (w) => { w.on.workflow_dispatch.inputs.command.options = w.on.workflow_dispatch.inputs.command.options.filter(command => command !== "receiver-permission-check"); }],
-    ["permission check installs deploy tools", (w) => { delete w.jobs.plan.steps[1].if; }],
+    ["permission check installs deploy tools", (w) => { delete install(w).if; }],
+    ["status also installs the full tool set", (w) => { install(w).if = install(w).if.replace(" && inputs.command != 'status'", ""); }],
+    ["accept also installs the full tool set", (w) => { install(w).if = install(w).if.replace(" && inputs.command != 'accept'", ""); }],
+    ["status or accept can use the other command's tools", (w) => {
+      [installStatus(w).run, installAccept(w).run] = [installAccept(w).run, installStatus(w).run];
+    }],
+    ["accept installer runs for another command", (w) => { installAccept(w).if += " || inputs.command == 'deploy'"; }],
+    ["dispatch input is interpolated by the installer shell", (w) => {
+      installStatus(w).run = "bash deploy/ack/install-deploy-tools.sh ${{ inputs.command }}";
+    }],
+    ["tool install failures are ignored", (w) => { installAccept(w)["continue-on-error"] = true; }],
+    ["Apply uses the reduced tool set", (w) => {
+      w.jobs.apply.steps.find(step => step.name === "Install deploy tools").run = installAccept(w).run;
+    }],
     ["permission check enters Apply", (w) => { w.jobs.apply.if = "inputs.command == 'receiver-permission-check' || (" + w.jobs.apply.if + ")"; }],
     ["administrator preparation input in the deploy workflow", (w) => { w.on.workflow_dispatch.inputs.publication_prepare = {type: "boolean", required: false, default: false}; }],
     ["forward publication input in the deploy workflow", (w) => { w.on.workflow_dispatch.inputs.publication_forward = {type: "boolean", required: false, default: false}; }],

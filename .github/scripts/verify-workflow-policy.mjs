@@ -346,7 +346,16 @@ const DEPLOY_STEPS = {
   plan: [
     DEPLOY_EXECUTOR_BOOTSTRAP,
     {
-      ...deploySetupSteps[1], id: "install_tools", if: "inputs.command != 'receiver-permission-check'",
+      name: "Install production status tools", if: "inputs.command == 'status'",
+      run: "bash deploy/ack/install-deploy-tools.sh production-status",
+    },
+    {
+      name: "Install production accept tools", if: "inputs.command == 'accept'",
+      run: "bash deploy/ack/install-deploy-tools.sh production-accept",
+    },
+    {
+      ...deploySetupSteps[1], id: "install_tools",
+      if: "inputs.command != 'receiver-permission-check' && inputs.command != 'status' && inputs.command != 'accept'",
       env: {DEPLOY_TOOL_PUBLISH_ARCHIVES: "${{ inputs.command == 'deploy' && inputs.resume == '' && '1' || '' }}"},
     },
     {
