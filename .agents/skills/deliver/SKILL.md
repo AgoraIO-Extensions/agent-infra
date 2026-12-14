@@ -14,7 +14,8 @@ description: 推进一个 Issue 或一张地图到合入、部署与验收，或
 - **续跑**：compact 后或新会话从第 1 步重新执行，以 GitHub 当前状态为准。
 - **设置**：`/deliver setup` 按 [SETUP.md](SETUP.md) 为本机启用巡检定时任务与 hooks，不执行下面的步骤。
 - **Daily 验收**：`/deliver daily` 和 `/deliver daily setup` 按 [DAILY.md](DAILY.md) 执行，不执行下面的步骤。
-- 现场 AC 不阻塞关闭和依赖：交付票的代码合入、非现场 AC 有证据后即关闭，未验的现场 AC 由 Daily 验收会话处理，本流程不等它们。
+- 交付票在代码合入且非现场 AC 有证据后关闭。未验的现场 AC 交 Daily，依赖可随 Issue 关闭推进。
+- **本机 Orca 主会话**在第 3 步认领回读后，按 [Orca 工作区](ORCA.md) 显示入口、子项、PR 和进展。
 
 ## 1. 身份与入口
 
@@ -79,61 +80,28 @@ description: 推进一个 Issue 或一张地图到合入、部署与验收，或
    在等本会话负责的 PR 的必需检查时不必登记卡点，结束本轮即可：检查在本会话最后一次 hook 之后结束时，巡检把结果通知本会话。
    在等部署或其他运行结果时，按第 5 步登记卡点后结束本轮，不在 goal 回合里轮询；条件满足时巡检叫回本会话。
 3. 第 2 步算不出 frontier 时：有待关闭地图或入口地图的子 Issue 全部关闭，进入第 7 步；入口是单个 Issue 且已关闭，
-   汇报结果并结束；其余进入第 5 步。
+   回读关闭状态后更新本机 Orca 卡片，再汇报结束。其余进入第 5 步。
+
+本机 Orca 按已确认的实施、评审或等待状态更新卡片。Agent 结果先按本流程核对，合入、发布和现场验收由对应角色执行。
 
 完成条件：本批每个子 Issue 都已派出 Agent，或已记下在等什么。
 
 ## 5. 卡住
 
 1. PR 合不进去交 reviewer，部署卡点交 releaser，它们按各自的定义登记和排查卡点。
-2. 其他卡点登记时声明一个等待条件（[ADR-0062](../../../docs/adr/0062-blockers-declare-a-wait-condition.md)），巡检按它复查，
-   满足时解除并叫回本会话；登记后结束本轮，不在回合里轮询 CI、部署或其他运行：
-
-   ```bash
-   node scripts/dev-agents/state.mjs blocker open <key> --agent main --issue <n> --wait pr:<PR>        # 本仓库的 PR 合入、关闭或不再受阻
-   node scripts/dev-agents/state.mjs blocker open <key> --agent main --issue <n> --wait deployed:<目标>:<PR>  # PR 已部署到 production 或 p1–p5
-   node scripts/dev-agents/state.mjs blocker open <key> --agent main --issue <n> --wait issue:<Issue>  # Issue 关闭
-   node scripts/dev-agents/state.mjs blocker open <key> --agent main --issue <n> --wait blocker:<key>  # 另一个卡点解除
-   node scripts/dev-agents/state.mjs blocker open <key> --agent main --issue <n> --wait event \
-     --conclusion "<在等什么>" [--check-at <带时区的 ISO 时间>]                                              # 自然触发
-   ```
-
-   其他仓库的 PR 用 `event`。等部署的 Issue 登记 `deployed:`，不挂在 `deploy-<目标>` 上：后者只是发布 Agent 排查部署链的记录。自然触发到复查时间时巡检叫回本会话核对（规则见
-   [开发 Harness](../../../docs/agents/development-harness.md#codex-hooks)）：已发生就 resolved，仍在等就带新的 `--check-at` 重新登记。
-   说不出等待条件的不是卡点，由本会话继续处理。
-3. 人工事项：只有 AGENTS.md「何时停下来问人」的四种原因可以等人，内容按
-   [ADR-0064](../../../docs/adr/0064-human-asks-are-written-for-the-user.md) 写给用户本人。外部方的依赖先登记为用户的决定
-   （`--who user --reason scope`，请求写“是否保留对 <外部方> 的依赖”），用户保留后再登记外部方事项。满足 ADR-0064
-   到期按推荐执行的三个条件时写明答复期限，到期按推荐执行；缺任一条件写 `--deadline none`。`--action` 写那句业务语言的请求
-   （80 字以内，不以编号、哈希或运行 ID 为主）；推荐答案、不做会怎样、考虑过的绕过方式（以及为什么不能自己绕过）与是否可回退
-   用下面的选项登记，编号、链接等细节写进该 Issue 的评论。可回退时答复期限缺省 24 小时，不可回退、身份动作和不可逆操作没有期限：
-
-   ```bash
-   node scripts/dev-agents/state.mjs blocker open human-<n> --agent main --issue <n> \
-     --who user --action "<用户要做的一件事>" --reason irreversible|identity|scope \
-     --recommend "<推荐答案>" --if-not "<不做会怎样>" --workaround "<考虑过的绕过方式，为什么不能自己绕过>" \
-     --reversible yes|no [--deadline <带时区的 ISO 时间>|none]
-   node scripts/dev-agents/state.mjs blocker open human-<n> --agent main --issue <n> \
-     --who "<外部方>" --action "<外部方要交付或回复什么>" --reason external \
-     --recommend "<推荐答案>" --if-not "<不做会怎样>" --workaround "<考虑过的绕过方式，为什么不能自己绕过>" \
-     --reversible yes|no [--deadline <带时区的 ISO 时间>|none]
-   ```
-
-   用户可以在任意会话答复：收到答复的会话执行 `node scripts/dev-agents/state.mjs answer human-<n> "<答复原文>" --from user`，
-   人工事项随之标为 resolved，等它的 Issue 的负责会话收到含答复原文的通知。负责会话（包括自己收到答复时）当轮把答复写进该 Issue
-   正文的「已定 / 不做」一节。
-   用户本人的事项有答复期限时，到期巡检叫回本会话（“已到答复期限，按推荐执行”），并在给用户的推送里写明已按推荐执行、回复可否决。
-   本会话按推荐答案继续，执行 `node scripts/dev-agents/state.mjs answer human-<n> "按推荐默认执行：<推荐答案>" --from <本会话 ID>`
-   记下，当轮写进该 Issue 正文的「已定 / 不做」一节并标明用户可以否决；用户否决时按否决回退。没有答复期限的事项（不可逆操作、
-   身份动作和其他不可回退的决定）不按推荐执行，一直等用户答复：到复查时间只叫回本会话核对，登记 24 小时后再提醒用户一次。
-   外部方事项沿用原有的提醒间隔，到答复期限也不按推荐执行。
-   缺项或原因不符时登记被拒，这件事由本会话自己处理。巡检把登记的事项推送给用户，不需要本会话另行汇报；到复查时间
-   （可用 `--check-at` 指定）叫回本会话核对。处理完后 `state.mjs blocker update human-<n> resolved --conclusion "<结果>"`。
-   已关闭 Issue 上现场 AC 的人工步骤不登记，由 Daily 验收会话汇总给用户。
+2. 其他卡点按 [ADR-0062](../../../docs/adr/0062-blockers-declare-a-wait-condition.md) 声明一个可复查的等待条件。
+   用 `node scripts/dev-agents/state.mjs blocker open <key> --agent main --issue <n> --wait <条件>` 登记。
+   条件可用 `pr:<PR>`（本仓库）、`deployed:<目标>:<PR>`、`issue:<Issue>`、`blocker:<key>` 或 `event`。
+   其他仓库的 PR 用 `event`。部署链由发布 Agent 用 `deploy-<目标>` 排查，等部署的 Issue 用 `deployed:`。
+   `event` 加 `--conclusion "<在等什么>"`，可用 `--check-at <带时区的 ISO 时间>` 指定复查时间。
+   登记后结束本轮，由巡检复查和唤醒。自然触发复查时，已发生就标记 resolved，仍在等就用新的复查时间重新登记。
+   缺少可复查条件时由本会话继续处理。
+3. 只有 AGENTS.md「何时停下来问人」的四种原因可以等人。**登记、人工答复、到期或复查**按
+   [人工事项](HUMAN-ASKS.md) 办。其他会话收到答复也走该指引，负责会话当轮把决定写入 Issue 的「已定 / 不做」。
 4. 需要其他会话做的事，用 `state.mjs notify <issue> <内容> --from <本会话 ID>` 交给该 Issue 的负责会话；内容写当前完整状态，
    规则见 AGENTS.md「Codex Agents」。
 5. 仍有未关闭子项却没有 frontier 时，用 `state.mjs log <N> "卡点：<清单>" --agent main` 记下每个卡点和处理后从哪一步继续，
-   然后结束本轮。卡点标为 resolved 后，巡检的 `--wake` 会把本会话叫回来。
+   然后更新本机 Orca 的等待状态并结束本轮。卡点标为 resolved 后，巡检的 `--wake` 会把本会话叫回来。
 
 完成条件：每个卡住的子 Issue 都有带等待条件的卡点记录，需要人的都已登记为人工事项。
 
@@ -153,6 +121,6 @@ description: 推进一个 Issue 或一张地图到合入、部署与验收，或
 1. 逐个关闭待关闭地图：在正文写明以 not planned 关闭的子 Issue 及原因，然后关闭。
 2. 入口地图的子 Issue 全部关闭后：正文有 `AC-N` 时，非现场 AC 已由子项证据覆盖就关闭它，仍有未勾选的现场 AC 时先加
    `acceptance:pending`；还需要自身改动时当作交付票按第 3、4 步推进。没有 AC 时按上一条关闭。
-3. 仍有未关闭的子 Issue 时回到第 2 步。
+3. 回读入口地图关闭后更新本机 Orca 的关闭状态。仍有未关闭的子 Issue 时回到第 2 步。
 
 完成条件：本轮关闭的地图正文都写明了 not planned 子项及原因；入口地图已关闭或已作为交付票派出，或已回到第 2 步。
