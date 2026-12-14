@@ -335,3 +335,37 @@ PR Gate 的跳过理由见该 PR 的 GitHub Actions Summary。复现性质测试
 用 `node deploy/release/queue-status.mjs <Actions 运行编号>` 回读单个运行及候选。
 从 [release 第 1 步](../../.agents/skills/release/SKILL.md#1-读目标状态)查看目标队列和实际部署。
 脚本的发现文案供巡检定位，预览源按 release 第 4 步选，PR 覆盖按第 5 步逐一核对。
+
+## 部署与镜像同步 runner 镜像
+
+合入后，从对应 main 提交的 [CI runner image 工作流](../../.github/workflows/ci-runner-image.yml)
+成功运行的 Summary 读取 `Published deployment runner` 回执。`deploy-<完整提交>` 用于定位该次发布。
+以回执中的 `ghcr.io/agoraio-extensions/agent-infra/ci-runner@sha256:<digest>` 为准，从公开包拉取
+`linux/amd64` 镜像。用同一提交的测试脚本再次以镜像默认用户离线核对缓存。
+
+```bash
+docker pull --platform linux/amd64 "$image_ref"
+docker run --rm --pull=never --platform linux/amd64 --network none \
+  --entrypoint bash -i "$image_ref" -es < deploy/deploy-runner/check-archive.sh
+```
+
+分别检查私有部署仓库中 `agent-infra-deploy` 和 `agent-infra-mirror` 的 runner Pod 模板。
+确认目标为 `linux/amd64`，runner 以默认非 root 用户启动，缓存环境变量沿用镜像值，
+卷挂载不覆盖 `/opt/runner-action-archives` 或其父目录，缓存只来自镜像层。
+采用后分别回读新 runner Pod 实际使用的镜像摘要。镜像已构建以成功的发布回执和按摘要复核为证，
+私有配置已采用以各机池模板和 Pod 镜像摘要为证，现场 runner 命中以两组新 runner 的任务日志为证。
+在生产 Plan、Apply 和镜像同步的自然运行中，核对 `Set up job` 的 Runner 调试输出
+`Copied action archive`，其原始路径须对应 `actions_upload-artifact/<完整提交>.tar.gz`。
+可读取 Runner job telemetry 时，核对同一 action 的 `use cache True`。同时核对工作流原有回执。
+
+更新 action pin 时，从固定官方 codeload 地址取得新提交的原始 `tar.gz`，独立计算字节数和 SHA-256。
+在同一 PR 同步生产 Plan、Apply、镜像同步的 `uses` 及其工作流策略、
+[Runner Dockerfile](../../deploy/deploy-runner/Dockerfile) 的地址、目标文件名和校验值，
+以及[离线检查](../../deploy/deploy-runner/check-archive.sh)的提交、字节数、校验值和官方上传入口。
+按新发布回执更新两个机池的镜像摘要。遇到 cache miss 或复制失败时，上游 Runner 会按原路径下载
+action 归档。执行器源码、工具下载和 artifact 服务继续依赖网络。
+[Runner 2.338.2 的归档读取逻辑](https://github.com/actions/runner/blob/v2.338.2/src/Runner.Worker/ActionManager.cs#L1228-L1314)
+
+回退时，在私有部署仓库把受影响机池的镜像引用恢复为原官方摘要
+`ghcr.io/actions/actions-runner@sha256:4037925f16bd0626196684aff1853dabd242675c82efe08f0a2d376694738d19`，
+按原变更流程发布配置并回读新 Pod 的镜像摘要。回退后的 runner 继续从上游下载 action 归档。

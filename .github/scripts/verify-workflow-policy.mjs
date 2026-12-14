@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
+import { readFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -35,6 +36,86 @@ const CI_JOB_CONDITIONS = {
 };
 
 const FULL_SHA_ACTION = /^[^@]+@[0-9a-f]{40}$/;
+
+const RUNNER_IMAGE = "ghcr.io/agoraio-extensions/agent-infra/ci-runner";
+const DEPLOY_RUNNER_DOCKERFILE = new URL("../../deploy/deploy-runner/Dockerfile", import.meta.url);
+const RUNNER_IMAGE_PATHS = ["deploy/ci-runner/**", "deploy/deploy-runner/**", ".github/workflows/ci-runner-image.yml"];
+const RUNNER_IMAGE_STEPS = [
+  {
+    name: "Checkout repository",
+    uses: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+    with: {"persist-credentials": false},
+  },
+  {
+    name: "Log in to GHCR",
+    env: {GITHUB_TOKEN: "${{ github.token }}"},
+    run: 'echo "$GITHUB_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin',
+  },
+  {
+    name: "Build and push the image",
+    env: {IMAGE: RUNNER_IMAGE},
+    run: [
+      'set -euo pipefail',
+      'docker buildx build --platform linux/amd64 --provenance=false --push \\',
+      '  --label "org.opencontainers.image.revision=$GITHUB_SHA" \\',
+      '  --metadata-file "$RUNNER_TEMP/metadata.json" \\',
+      '  --tag "$IMAGE:$GITHUB_SHA" deploy/ci-runner',
+      'digest=$(jq -er \'."containerimage.digest"\' "$RUNNER_TEMP/metadata.json")',
+      '[[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]',
+      'node_version=$(docker run --rm --entrypoint bash "$IMAGE@$digest" -c \'"$RUNNER_TOOL_CACHE"/node/*/x64/bin/node --version\')',
+      'echo "Published \\`$IMAGE@$digest\\` (Node.js $node_version in the tool cache)." >> "$GITHUB_STEP_SUMMARY"',
+      '',
+    ].join("\n"),
+  },
+  {
+    name: "Test and publish the deployment runner image",
+    env: {IMAGE: RUNNER_IMAGE},
+    run: [
+      'set -euo pipefail',
+      'tag="deploy-$GITHUB_SHA"',
+      'image="$IMAGE:$tag"',
+      'docker buildx build --platform linux/amd64 --provenance=false --load \\',
+      '  --label "org.opencontainers.image.revision=$GITHUB_SHA" \\',
+      '  --tag "$image" deploy/deploy-runner',
+      'docker run --rm --platform linux/amd64 --network none --entrypoint bash -i "$image" -es \\',
+      '  < deploy/deploy-runner/check-archive.sh',
+      'docker push "$image" | tee "$RUNNER_TEMP/deploy-runner-push.log"',
+      'digest=$(awk -v tag="$tag:" \'$1 == tag && $2 == "digest:" {print $3}\' "$RUNNER_TEMP/deploy-runner-push.log")',
+      '[[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]',
+      'printf "Published deployment runner \\`%s@%s\\` (tag \\`%s\\`).\\n" "$IMAGE" "$digest" "$tag" >> "$GITHUB_STEP_SUMMARY"',
+      '',
+    ].join("\n"),
+  },
+];
+
+function validateDeployRunnerArchive(errors, workflows, dockerfile) {
+  const cache = "/opt/runner-action-archives";
+  const repository = `${cache}/actions_upload-artifact`;
+  const instructions = dockerfile.replaceAll(/\\\r?\n[ \t]*/gu, " ").split(/\r?\n/u)
+    .map((line) => line.trim().replaceAll(/[ \t]+/gu, " "))
+    .filter((line) => line && (!line.startsWith("#") || /^#\s*[\w-]+\s*=/u.test(line)));
+  const add = instructions[4];
+  const source = add?.match(/^ADD --checksum=sha256:[0-9a-f]{64} --chown=0:0 --chmod=0444 https:\/\/codeload\.github\.com\/actions\/upload-artifact\/tar\.gz\/([0-9a-f]{40}) (\S+)$/u);
+  if (!source || source[2] !== `${repository}/${source[1]}.tar.gz` ||
+      !isDeepStrictEqual(instructions, [
+        "FROM ghcr.io/actions/actions-runner:2.338.2@sha256:4037925f16bd0626196684aff1853dabd242675c82efe08f0a2d376694738d19",
+        `ENV ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE=${cache}`,
+        "USER root",
+        `RUN install -d -o root -g root -m 0555 ${cache} ${repository}`,
+        add,
+        "USER runner",
+      ])) {
+    errors.push("Deploy runner image must add one checksum-pinned official archive in a root-owned read-only cache");
+    return;
+  }
+  for (const [workflow, job] of [["deploy-production.yml", "plan"], ["deploy-production.yml", "apply"], ["mirror-images.yml", "mirror"]]) {
+    const uploads = (workflows[workflow]?.jobs?.[job]?.steps ?? [])
+      .filter((step) => step.uses?.startsWith("actions/upload-artifact@"));
+    if (!uploads.length || uploads.some((step) => step.uses !== `actions/upload-artifact@${source[1]}`)) {
+      errors.push(`Deploy runner archive pin must match ${workflow}/${job} upload-artifact`);
+    }
+  }
+}
 
 const PR_AGENT_ACTION =
   "docker://pragent/pr-agent@sha256:31b9aac6ab067bada9a0c1b001d30ebc500ea4487e00a93c18c59b9ef5fa66db";
@@ -561,7 +642,7 @@ function validateDeployProduction(errors, workflows) {
     errors.push("Deploy production must run only trusted main code on the credential-free deploy runner with OIDC and separate approval");
 }
 
-export function validateWorkflowDocuments(workflows) {
+export function validateWorkflowDocuments(workflows, deployRunnerDockerfile = readFileSync(DEPLOY_RUNNER_DOCKERFILE, "utf8")) {
   const errors = [];
   if (Object.keys(workflows).sort().join("\0") !== REQUIRED_WORKFLOWS.join("\0")) {
     errors.push(`Expected workflows: ${REQUIRED_WORKFLOWS.join(", ")}`);
@@ -615,16 +696,23 @@ export function validateWorkflowDocuments(workflows) {
   }
   const runnerImage = workflows["ci-runner-image.yml"];
   const runnerImageJob = runnerImage?.jobs?.publish;
-  if (runnerImage?.name !== "CI runner image" ||
-      Object.keys(runnerImage?.on ?? {}).sort().join() !== "push,workflow_dispatch" ||
-      JSON.stringify(runnerImage?.on?.push?.branches) !== JSON.stringify(["main"]) ||
+  if (!sameObjectKeys(runnerImage, ["name", "run-name", "on", "permissions", "concurrency", "jobs"]) ||
+      runnerImage?.name !== "CI runner image" ||
+      runnerImage?.["run-name"] !== "${{ github.event_name }} | ci-runner-image | ${{ github.sha }}" ||
+      !isDeepStrictEqual(runnerImage?.on, {push: {branches: ["main"], paths: RUNNER_IMAGE_PATHS}, workflow_dispatch: null}) ||
       JSON.stringify(runnerImage?.permissions) !== "{}" ||
+      !sameObject(runnerImage?.concurrency, {group: "ci-runner-image", "cancel-in-progress": false}) ||
       Object.keys(runnerImage?.jobs ?? {}).join() !== "publish" ||
+      !sameObjectKeys(runnerImageJob, ["if", "name", "runs-on", "timeout-minutes", "permissions", "steps"]) ||
       runnerImageJob?.if !== "github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main'" ||
+      runnerImageJob?.name !== "Publish CI runner image" ||
       runnerImageJob?.["runs-on"] !== "ubuntu-24.04" ||
+      runnerImageJob?.["timeout-minutes"] !== 20 ||
       !sameObject(runnerImageJob?.permissions, {contents: "read", packages: "write"}) ||
+      !isDeepStrictEqual(runnerImageJob?.steps, RUNNER_IMAGE_STEPS) ||
       referencedSecrets(JSON.stringify(runnerImageJob)).length)
-    errors.push("CI runner image must build only main on a hosted runner with package write and no Secrets");
+    errors.push("CI runner image must publish only trusted main on a hosted runner, retain CI verification, and test the separate deployment image before push");
+  validateDeployRunnerArchive(errors, workflows, deployRunnerDockerfile);
   const refresh = workflows["pr-gate-refresh.yml"];
   const refreshJob = refresh?.jobs?.refresh;
   const refreshStep = refreshJob?.steps?.find((step) => step.name === "Rerun PR Gate of the current head");

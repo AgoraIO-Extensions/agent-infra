@@ -1,13 +1,14 @@
 name: CI runner image
 run-name: ${{ github.event_name }} | ci-runner-image | ${{ github.sha }}
 
-# Builds the ECI CI runner image (deploy/ci-runner) on a hosted runner and pushes it by
-# commit. The deployment repository pins the resulting digest in agent-infra/runners.
+# Builds the CI and deployment runner images on a hosted runner and publishes them by
+# commit. The deployment repository pins the resulting digests in agent-infra/runners.
 on:
   push:
     branches: [main]
     paths:
       - deploy/ci-runner/**
+      - deploy/deploy-runner/**
       - .github/workflows/ci-runner-image.yml
   workflow_dispatch:
 
@@ -50,3 +51,20 @@ jobs:
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
           node_version=$(docker run --rm --entrypoint bash "$IMAGE@$digest" -c '"$RUNNER_TOOL_CACHE"/node/*/x64/bin/node --version')
           echo "Published \`$IMAGE@$digest\` (Node.js $node_version in the tool cache)." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Test and publish the deployment runner image
+        env:
+          IMAGE: ghcr.io/agoraio-extensions/agent-infra/ci-runner
+        run: |
+          set -euo pipefail
+          tag="deploy-$GITHUB_SHA"
+          image="$IMAGE:$tag"
+          docker buildx build --platform linux/amd64 --provenance=false --load \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --tag "$image" deploy/deploy-runner
+          docker run --rm --platform linux/amd64 --network none --entrypoint bash -i "$image" -es \
+            < deploy/deploy-runner/check-archive.sh
+          docker push "$image" | tee "$RUNNER_TEMP/deploy-runner-push.log"
+          digest=$(awk -v tag="$tag:" '$1 == tag && $2 == "digest:" {print $3}' "$RUNNER_TEMP/deploy-runner-push.log")
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf "Published deployment runner \`%s@%s\` (tag \`%s\`).\n" "$IMAGE" "$digest" "$tag" >> "$GITHUB_STEP_SUMMARY"
