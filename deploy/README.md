@@ -1,10 +1,11 @@
 # Kubernetes 交付拓扑
 
-`deploy/helm/agent-infra` 提供 M1 Platform 的 Kubernetes 配置入口。它固定以下边界：
+[`ack/redeploy.sh`](ack/redeploy.sh) 提供 ACK 空环境重建入口，串联镜像校验、ACK preflight、
+Helm rollout、四模板真实 Runtime preflight、API Agent 创建及浏览器和自有入口检查。
+环境输入与回执保存在仓库外。每次真实上线验收须回读本轮源码、镜像、配置及业务结果。
+[ACK 重部署工作流](ack/ACK-REDEPLOY-WORKFLOW.md) · [历次演练与实测范围](ack/ACK-REDEPLOY-LESSONS.md)
 
-ACK 重部署工具草稿见 [`ack/ACK-REDEPLOY-WORKFLOW.md`](ack/ACK-REDEPLOY-WORKFLOW.md)，
-脚本为 [`ack/redeploy.sh`](ack/redeploy.sh)。当前串联镜像校验、ACK preflight、Helm rollout、单轮浏览器和自定义入口检查；
-从空环境恢复与完整业务验收仍待实现，环境输入放在仓库外。
+M1 Platform 的 Kubernetes 配置由 `deploy/helm/agent-infra` 管理，遵循以下边界。
 
 - `platform-worker` 始终部署在 Workload Plane，并只获得 release namespace 内的 RBAC。
 - Web 与 `platform-api` 分别选择 `external` 或 `in-cluster`，两者不获得 Kubernetes API 凭证。
@@ -54,6 +55,9 @@ Digest、已存在的独立运行数据库角色 `runtimeDatabaseRole`，并预�
 `docker compose --profile enterprise-directory config --quiet` 的结构检查，不能作为业务运行证据。
 
 ## Helm 检查
+
+开发变更按 `node scripts/dev-preflight.mjs plan` 的回执执行适用检查。部署镜像以 CI 构建为准，
+本地 `pnpm docker:build` 只用于排查镜像问题。[开发验证规则](../docs/agents/development-harness.md#验证计划)
 
 ```bash
 helm lint deploy/helm/agent-infra \
@@ -329,9 +333,9 @@ UNKNOWN、错主体或实例、供应漂移均不回退；该路径不自动登�
 运行期候选失败则把已验证配置作为新的 Workload revision 调谐。新建失败清理完成后
 才记录创建失败。Secret 明文只在 Worker 解密和 Kubernetes Secret 写入期间存在。
 
-Agent 默认拒绝全部 egress，Profile 不接受 Owner 提交的任意网络规则。唯一受控出站的
-交付与验收见[阶段安排 #144](https://github.com/AgoraIO-Extensions/agent-infra/issues/144)，当前
-Workload 调谐不开放直接 DNS 或可选代理出站，也不宣称完成外部模型与 Connection 出站能力。
+Agent 默认拒绝全部 egress，Profile 不接受 Owner 提交的任意网络规则。这里的 Workload 调谐
+范围限于既有受控出站路径，直接 DNS 和可选代理均未开放。外部模型与 Connection 出站能力须
+通过实际部署的业务验证。
 
 独立的生命周期与网络测试使用 kind v0.30.0、Kubernetes v1.33.4 和 Calico v3.30.3：
 
