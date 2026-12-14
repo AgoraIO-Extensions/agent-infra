@@ -252,6 +252,7 @@ export interface WorkloadRuntimeOptionsV1 {
 		readonly imageDigest: string;
 		readonly manifest: AgentWorkloadDesiredV1["runtimeManifest"];
 		readonly browserRelease?: WorkloadReadinessRequestV1["browserRelease"];
+		readonly candidateReadinessDecision?: import("./conversation-runtime.js").CandidateReadinessDecisionV1;
 		/** Store-owned Sandbox identifier supplied only after live Service identity verification. */
 		readonly sessionSandboxId?: string;
 		readonly registeredSessionPodUid?: string;

@@ -244,6 +244,7 @@ test("strict preview Helm renders a Worker-only scope and two matching role bind
 	f.config("values-p2.yaml", {
 		ingress: { enabled: true, className: ingressClassName },
 		configuration: { enabled: true },
+		worker: { nativeMetadataGateway: { enabled: true } },
 	});
 	f.config("values-generic-chart-p2.yaml", {});
 	f.config("environments/p2/certificate.json", {
@@ -1525,7 +1526,13 @@ test("verified Claude Paseo release requires the adopted projection in every rea
 											name: role,
 											image: f.target + "/" + role + "@" + digest,
 											volumeMounts: [
-												{ name: "configuration", mountPath: "/app/deployment" },
+												{
+													name: "configuration",
+													mountPath:
+														role === "platform-worker"
+															? "/var/run/agent-infra/deployment"
+															: "/app/deployment",
+												},
 											],
 										},
 									],

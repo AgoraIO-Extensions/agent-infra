@@ -326,6 +326,7 @@ beforeAll(async () => {
 	});
 	for (const name of [
 		"browser-handoff-page",
+		"preview-candidate-adoption",
 		"maintenance-session-view",
 		"maintenance-terminal-gateway",
 		"session-workspace-retention",

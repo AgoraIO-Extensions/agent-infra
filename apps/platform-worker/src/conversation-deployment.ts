@@ -833,7 +833,8 @@ export function createProductionConversationRuntimeResolverV2(options: {
 				const businessStatus =
 					input.command === "session.status" &&
 					input.purpose === "business" &&
-					!workload.holdCandidateDecision;
+					(!workload.holdCandidateDecision ||
+						input.candidateBusinessDecision === true);
 				const businessRenewalValidUntil =
 					renew || businessStatus ? await currentBrowserDeadline() : undefined;
 				if (renew && businessRenewalValidUntil === undefined)
@@ -1335,6 +1336,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 						registeredSessionPodUid: input.registeredRuntime?.sessionPodUid,
 						browserBinding: binding,
 						browserRelease,
+						candidateReadinessDecision: input.candidateReadinessDecision,
 						signal: input.signal,
 					});
 					if (probe.core !== "passed") throw new Error();

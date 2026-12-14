@@ -797,40 +797,64 @@ describe("authenticated Workload Runtime probe", () => {
 					new Map([[runtimeAuth.grantKeyId, keys.publicKey]]),
 				),
 			});
+			let discardResponse = false;
+			let rejectBeforeSigning = false;
+			const beforeSign = vi.fn(() => {
+				if (rejectBeforeSigning) throw new Error("the decision expired");
+			});
+			const confirmed = vi.fn();
+			const sending = vi.fn(() => confirmed);
+			const upstream = vi.fn(
+				async (url: URL | Request | string, init?: RequestInit) => {
+					const response = await app.request(String(url), init);
+					if (discardResponse)
+						throw new Error("response lost past RuntimeHost");
+					return response;
+				},
+			);
 			const probe = createWorkloadRuntimeProbeV1({
 				namespace: workloadTestPolicy.namespace,
 				workerId: runtimeAuth.workerId,
 				authorization: authorize(),
-				fetch: async (url, init) => app.request(String(url), init),
+				fetch: upstream,
 			});
 			const baseUrl = `http://sandbox-${sandboxId}.${workloadTestPolicy.namespace}.svc:${base.manifest.service.port}`;
 			// A cold Session launch takes longer than the 10s Agent probe.
 			using deadlines = vi.spyOn(AbortSignal, "timeout");
-			await expect(
-				probe({
-					...base,
-					...(scope === "session"
-						? {
-								baseUrl,
-								sessionSandboxId: sandboxId,
-								registeredSessionPodUid: registeredPodUid,
-							}
-						: {}),
-					browserBinding: browserProbe.binding,
-					browserRelease,
-					manifest: {
-						...base.manifest,
-						capabilities: {
-							modelSelection: false,
-							attachments: false,
-							resultFiles: false,
-							connection: false,
-							supplementaryInstruction: false,
-							browser: browserDeclaration,
-						},
+			const probeCase = {
+				...base,
+				...(scope === "session"
+					? {
+							baseUrl,
+							sessionSandboxId: sandboxId,
+							registeredSessionPodUid: registeredPodUid,
+						}
+					: {}),
+				browserBinding: browserProbe.binding,
+				browserRelease,
+				...(candidate
+					? {
+							candidateReadinessDecision: {
+								assertCurrent: beforeSign,
+								sent: sending,
+							},
+						}
+					: {}),
+				manifest: {
+					...base.manifest,
+					capabilities: {
+						modelSelection: false,
+						attachments: false,
+						resultFiles: false,
+						connection: false,
+						supplementaryInstruction: false,
+						browser: browserDeclaration,
 					},
-				}),
-			).resolves.toMatchObject({ capabilities: { browser: browserProbe } });
+				},
+			};
+			await expect(probe(probeCase)).resolves.toMatchObject({
+				capabilities: { browser: browserProbe },
+			});
 			expect(
 				deadlines.mock.calls.filter(
 					([ms]) => ms === (scope === "session" ? 25_000 : 10_000),
@@ -844,6 +868,21 @@ describe("authenticated Workload Runtime probe", () => {
 				probe: browserProbe,
 			});
 			if (candidate) {
+				expect(beforeSign).toHaveBeenCalledOnce();
+				expect(sending).toHaveBeenCalledOnce();
+				expect(confirmed).toHaveBeenCalledOnce();
+				discardResponse = true;
+				await expect(probe(probeCase)).rejects.toThrow();
+				expect(sending).toHaveBeenCalledTimes(2);
+				expect(confirmed).toHaveBeenCalledOnce();
+				expect(upstream).toHaveBeenCalledTimes(2);
+				rejectBeforeSigning = true;
+				await expect(probe(probeCase)).rejects.toThrow();
+				expect(sending).toHaveBeenCalledTimes(2);
+				expect(upstream).toHaveBeenCalledTimes(2);
+				rejectBeforeSigning = false;
+				discardResponse = false;
+
 				const originalToken = registeredSessionPodToken(
 					sessionSandboxServiceTokenV1(
 						"synthetic-runtime-transport",

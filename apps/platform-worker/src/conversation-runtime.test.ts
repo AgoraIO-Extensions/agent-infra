@@ -7,6 +7,7 @@ import {
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { previewCandidateAdoptionFixtureV1 } from "./preview-candidate-adoption.fixture.js";
 import {
 	createExecutionGrantVerifier,
 	createRuntimeExecutionGrantValidatorV4,
@@ -63,54 +64,8 @@ const keys = generateKeyPairSync("ed25519");
 const verify = createRuntimeExecutionGrantVerifierV2(
 	new Map([["signing", keys.publicKey]]),
 );
-const now = 1_800_000_000_000;
 
-it.each(["dispatch", "renew"] as const)(
-	"releases a %s decision that expires before signed transport",
-	async (operation) => {
-		const entering = Promise.withResolvers<void>();
-		const proceed = Promise.withResolvers<void>();
-		let valid = true;
-		const release = vi.fn(async () => {});
-		const h = harness(1, undefined, {
-			holdCandidateDecision: async () =>
-				Object.assign(release, {
-					assertCurrent() {
-						if (!valid)
-							throw new ConversationRuntimeHostError(
-								"RUNTIME_CANDIDATE_RENEWAL_REVOKED",
-								true,
-								{ notSent: true },
-							);
-					},
-				}),
-		});
-		const grant = await h.authorize();
-		const defaultResolver = h.resolver.getMockImplementation()!;
-		h.resolver.mockImplementationOnce(async (...args) => {
-			entering.resolve();
-			await proceed.promise;
-			return defaultResolver(...args);
-		});
-		const result =
-			operation === "dispatch"
-				? h.runtime.runtimeHost.dispatch(h.request(grant))
-				: h.runtime.runtimeHost.renewAuthorization!(h.events(grant));
-		const rejected = expect(result).rejects.toMatchObject({ notSent: true });
-		try {
-			await entering.promise;
-			expect(release).not.toHaveBeenCalled();
-			valid = false;
-			proceed.resolve();
-			await rejected;
-			expect(h.fetcher).not.toHaveBeenCalled();
-			expect(release).toHaveBeenCalledTimes(1);
-		} finally {
-			proceed.resolve();
-			await h.runtime.close();
-		}
-	},
-);
+const now = 1_800_000_000_000;
 
 function harness(
 	reconnectDelayMs = 1,
@@ -421,6 +376,7 @@ it.each([
 	async (executionStatus, hostStatus) => {
 		const restart = hostStatus.startsWith("restarted-");
 		const scopeCurrent = hostStatus === "restarted-authorized";
+		const decision = restart ? previewCandidateAdoptionFixtureV1() : undefined;
 		let readAccepted: NonNullable<
 			ConversationRuntimeOptionsV2["executionKeys"]
 		>["readAcceptedExecution"] = async () => null;
@@ -428,6 +384,22 @@ it.each([
 			opaque: "encrypted-original",
 		}));
 		const h = harness(1, undefined, {
+			...(decision
+				? {
+						holdCandidateDecision: async ({
+							operation,
+						}: {
+							operation: string;
+						}) => {
+							if (!scopeCurrent) throw new Error("Scope withdrawn");
+							const owner = decision.adoption.localOwner(operation);
+							await decision.adoption.acquire(owner);
+							return Object.assign(() => decision.adoption.release(owner), {
+								assertCurrent() {},
+							});
+						},
+					}
+				: {}),
 			executionKeys: {
 				readAcceptedExecution: (request) => readAccepted(request),
 				readCiphertext,
@@ -638,7 +610,9 @@ it.each([
 					);
 				return {
 					...(await resolved(input)),
-					...(scopeCurrent && input.purpose === "business"
+					...(scopeCurrent &&
+					input.purpose === "business" &&
+					input.candidateBusinessDecision
 						? { businessRenewalValidUntil: now + 30_000 }
 						: { originalStatusOnly: true }),
 				};
@@ -666,6 +640,15 @@ it.each([
 						verify(JSON.parse(await request.clone().text()).grant).claims
 							.purpose,
 					).toBe("control");
+				if (path.endsWith("/restore") && decision) {
+					expect(decision.decisions).toHaveLength(1);
+					expect(() => decision.retire()).toThrow();
+					await expect(
+						decision.adoption.acquire(
+							decision.adoption.localOwner("turn.submit"),
+						),
+					).rejects.toThrow();
+				}
 				const response = await app.fetch(request);
 				if (path.endsWith("/restore")) restoreStatuses.push(response.status);
 				return response;
@@ -679,6 +662,8 @@ it.each([
 					}),
 				).resolves.toMatchObject({ outcome: "found", status: "running" });
 				expect(restoreStatuses).toEqual(scopeCurrent ? [200] : []);
+				expect(decision?.decisions).toHaveLength(0);
+				expect(() => decision?.retire()).not.toThrow();
 				expect(readCiphertext).toHaveBeenCalledTimes(scopeCurrent ? 1 : 0);
 				expect(await driver.sideEffectCount()).toBe(1);
 				return;

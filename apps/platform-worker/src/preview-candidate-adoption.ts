@@ -334,7 +334,11 @@ export function createWorkerPreviewCandidateAdoptionV1(options: {
 			for (let attempt = 0; attempt < 4; attempt++) {
 				const snapshot = attempt === 0 ? initial : await coordinator();
 				const { object, state } = snapshot;
-				if (object.metadata?.uid !== coordinatorUid) throw invalid();
+				if (
+					object.metadata?.uid !== coordinatorUid ||
+					!isDeepStrictEqual(state.gate, initial.state.gate)
+				)
+					throw invalid();
 				if (attempted && state.decisions[owner.decision] === entry) {
 					held = snapshot;
 					break;
@@ -356,6 +360,15 @@ export function createWorkerPreviewCandidateAdoptionV1(options: {
 				} catch {
 					// Only the CAS just issued by this invocation is eligible for readback.
 				}
+			}
+			if (!held && attempted) {
+				const observed = await coordinator();
+				if (
+					observed.object.metadata?.uid === coordinatorUid &&
+					isDeepStrictEqual(observed.state.gate, initial.state.gate) &&
+					observed.state.decisions[owner.decision] === entry
+				)
+					held = observed;
 			}
 			if (!held) throw invalid();
 		} catch (error) {

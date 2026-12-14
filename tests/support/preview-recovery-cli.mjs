@@ -9,6 +9,8 @@ import {
 import { registerHooks, syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { appSourceExports } from "../../deploy/ack/app-executor.ts";
+import { applyPreviewHelm as applyProductionPreviewHelm } from "../../deploy/ack/preview-helm-write.ts";
+import { updateSlot } from "../../deploy/ack/preview-slot-writer.ts";
 import { previewCandidateAdoptionCoordinator } from "../../packages/model-catalog/src/preview-candidate-adoption.ts";
 
 export function servePreviewRecovery(path) {
@@ -24,6 +26,7 @@ export function servePreviewRecovery(path) {
 		branch,
 		candidate,
 		candidateScope,
+		candidateInstallation,
 		coordinator,
 		verificationRun,
 		principal,
@@ -285,6 +288,208 @@ export function servePreviewRecovery(path) {
 		},
 	});
 
+	async function candidateHelm(options) {
+		assert.equal(options.namespaceUid, live.metadata.uid);
+		assert.equal(typeof options.assertCandidateMaterialsCurrent, "function");
+		options.assertCandidateMaterialsCurrent();
+		const { archive, files, manifest, roles, original } = candidateInstallation;
+		const { env } = options;
+		const target = JSON.parse(
+			readFileSync(env.AGENT_INFRA_RELEASE_FILE, "utf8"),
+		);
+		target.manifests = {
+			"templates-amd64": {
+				images: Object.fromEntries(
+					["claude", "codex", "opencode", "pi"].map((template) => [
+						template,
+						{ digest: candidateScope.claudePaseo.imageDigest },
+					]),
+				),
+			},
+		};
+		const encode = (value) => Buffer.from(String(value)).toString("base64");
+		let deployed = mode !== "candidate-before-helm";
+		let installed = original;
+		let gate = coordinator;
+		const selected = () => (deployed ? 3 : 2);
+		const helm = (args) => {
+			if (args.includes("list")) return "agent-infra";
+			if (args.includes("history"))
+				return JSON.stringify([
+					{ revision: 2, status: deployed ? "superseded" : "deployed" },
+					...(deployed ? [{ revision: 3, status: "deployed" }] : []),
+				]);
+			if (args.includes("manifest")) return manifest;
+			if (args.includes("values"))
+				return JSON.stringify(
+					deployed
+						? {
+								previewSlot: {
+									slot: "p2",
+									branch,
+									sourceSha: candidate,
+									...installed,
+								},
+								deploymentRelease: target,
+								deploymentPreflightResults: archive,
+								configuration: files,
+							}
+						: {
+								previewSlot: {
+									slot: "p2",
+									branch,
+									sourceSha: candidate,
+									...original,
+								},
+								deploymentRelease: target,
+								configuration: {},
+							},
+				);
+			if (args.includes("test")) {
+				trace({ helmSmoke: selected() });
+				return "";
+			}
+			assert.ok(args.includes("upgrade"));
+			assert.equal(deployed, false);
+			const archiveFile = args.find((arg) =>
+				arg.startsWith("deploymentPreflightResults="),
+			);
+			assert.equal(readFileSync(archiveFile.split("=")[1], "utf8"), archive);
+			trace({ helmUpgrade: true });
+			installed = { runId: env.GITHUB_RUN_ID, attempt: env.GITHUB_RUN_ATTEMPT };
+			deployed = true;
+			return "";
+		};
+		const kube = (args) => {
+			const [operation, kind, name] = args;
+			if (
+				operation === "get" &&
+				kind === "secret" &&
+				name === "preview-slot-status"
+			)
+				return JSON.stringify(marker);
+			if (
+				operation === "get" &&
+				kind === "configmap" &&
+				name === previewCandidateAdoptionCoordinator
+			)
+				return gate ? JSON.stringify(gate) : "";
+			if (operation === "get" && kind === "ingress")
+				return JSON.stringify({ items: [] });
+			if (operation === "patch" && kind === "secret") {
+				const patch = JSON.parse(
+					readFileSync(args[args.indexOf("--patch-file") + 1], "utf8"),
+				);
+				assert.deepEqual(patch.metadata, {
+					uid: marker.metadata.uid,
+					resourceVersion: marker.metadata.resourceVersion,
+				});
+				marker.metadata.resourceVersion = String(
+					Number(marker.metadata.resourceVersion) + 1,
+				);
+				marker.data = Object.fromEntries(
+					Object.entries(patch.stringData).map(([key, value]) => [
+						key,
+						encode(value),
+					]),
+				);
+				return marker.metadata.resourceVersion;
+			}
+			if (operation === "replace" || operation === "create") {
+				const proposal = JSON.parse(readFileSync(name, "utf8"));
+				assert.equal(
+					proposal.metadata.name,
+					previewCandidateAdoptionCoordinator,
+				);
+				if (operation === "replace")
+					assert.equal(
+						proposal.metadata.resourceVersion,
+						gate.metadata.resourceVersion,
+					);
+				gate = {
+					...proposal,
+					metadata: {
+						...proposal.metadata,
+						uid: fixture.clusterUid,
+						resourceVersion: String(
+							Number(gate?.metadata.resourceVersion ?? 0) + 1,
+						),
+					},
+				};
+				return JSON.stringify(gate);
+			}
+			const output = kubectl(args);
+			return typeof output === "string" ? output : JSON.stringify(output);
+		};
+		const invoke = (tool, args) => {
+			if (tool === "helm") return helm(args.slice(2));
+			if (tool === "kubectl") return kube(args.slice(2));
+			const match = /runs\/(\d+)\/attempts\/(\d+)$/u.exec(args.at(-1));
+			assert.ok(match);
+			return JSON.stringify({
+				id: Number(match[1]),
+				run_attempt: Number(match[2]),
+				status: "completed",
+				repository: { full_name: env.GITHUB_REPOSITORY },
+				head_repository: { full_name: env.GITHUB_REPOSITORY },
+				path: ".github/workflows/deploy-preview.yml",
+				event: "workflow_dispatch",
+				head_branch: "main",
+				display_title: "deploy-preview | p2 | deploy",
+			});
+		};
+		const remote = (message) => () => trace({ remote: message });
+		const result = await applyProductionPreviewHelm(
+			{ ...options, helm, kube },
+			{
+				verifyPreviewPlatformAccess: () => false,
+				readPreviewClaudePaseoCandidate: async () => candidateScope,
+				deployedPreviewRevision: selected,
+				renderPreviewChart: async ({ options: render }) => ({
+					values: {
+						claudePaseoCandidate: candidateScope,
+						values: {
+							deploymentRelease: target,
+							configuration: render.pending ? {} : files,
+						},
+					},
+					manifest,
+					documents: [],
+					manifestPath: "",
+					valuesArgs: [],
+				}),
+				verifyRenderedPreviewRegistry: remote("registry"),
+				verifyPreviewPullImages: remote("images"),
+				runPreviewNetworkPolicy: remote("network"),
+				previewClusterInventory: () => ({ objects: [] }),
+				verifyPreviewCandidateRecordProtection: remote("admission protection"),
+				verifyPreviewClaudePaseoTarget: () => 7,
+				verifyLivePreviewClaudePaseo: async () => roles,
+				verifyPreviewWorkers: remote("Worker proof"),
+				verifyPreviewPreflight: (_slot, revision, path) => {
+					assert.equal(revision, 3);
+					assert.equal(readFileSync(path, "utf8"), archive);
+				},
+				measurePreviewTemplatePreflight: () => {
+					throw new Error("Candidate continuation cannot measure again");
+				},
+				updateSlot: (phase, namespace, release, runtime, _unused, ...rest) => {
+					trace({ slotPhase: phase });
+					return updateSlot(
+						phase,
+						namespace,
+						release,
+						runtime,
+						invoke,
+						...rest,
+					);
+				},
+			},
+		);
+		trace({ adoptionContinuation: true, registrationOpen: gate?.data.open });
+		return result;
+	}
+
 	return {
 		checkout(dir) {
 			const ack = join(dir, "deploy", "ack");
@@ -353,14 +558,19 @@ export function servePreviewRecovery(path) {
 				`export { applyPreviewHelm } from "${import.meta.url}";`,
 			);
 		},
-		helm({ recovery, namespaceUid, env, assertCandidateMaterialsCurrent }) {
+		helm(options) {
+			const { recovery, namespaceUid, env } = options;
+			if (candidateScope)
+				return candidateHelm(options).catch((error) => {
+					trace({
+						adoptionFixtureError: String(error.stack ?? error)
+							.split("\n")
+							.slice(0, 4),
+					});
+					throw error;
+				});
 			trace({ helm: recovery, namespaceUid, marker: marker.data });
 			assert.equal(namespaceUid, live.metadata.uid);
-			if (candidateScope) {
-				assert.equal(typeof assertCandidateMaterialsCurrent, "function");
-				assertCandidateMaterialsCurrent();
-				trace({ adoptionContinuation: true });
-			}
 			marker.metadata.resourceVersion = "125";
 			const published = {
 				state: "deployed",

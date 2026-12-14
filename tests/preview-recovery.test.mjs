@@ -19,10 +19,13 @@ import { admitPreviewRecovery } from "../deploy/ack/preview-recovery.ts";
 import { previewRecoveryBinding } from "../deploy/ack/preview-recovery-input.ts";
 import { claudePaseoScopeIdentityPayloadV1 } from "../packages/contracts/src/runtime/browser-release-adoption.ts";
 import {
+	previewCandidateAdoptionCoordinator,
 	previewCandidateReceiptDigest,
 	writePreviewCandidateDecisionsV1,
 } from "../packages/model-catalog/src/preview-candidate-adoption.ts";
 import { writeNetworkPolicyEvidence } from "./support/networkpolicy-evidence.mjs";
+
+import { previewCandidateArchiveFixture } from "./support/preview-candidate-archive.mjs";
 
 const encode = (value) => Buffer.from(value).toString("base64");
 const namespace = "agent-infra-preview-p2";
@@ -676,6 +679,77 @@ test("the real preview CLI rechecks recovery before the original first write and
 	};
 	const planWriter = { runId: "981", attempt: "3" };
 	const verifier = { runId: "982", attempt: "1" };
+	const candidateArchive = await previewCandidateArchiveFixture(
+		laneRoot,
+		terms,
+		target,
+	);
+	const files = {
+		api: {
+			"claude-paseo-candidate-binding.json": candidateArchive.candidateBinding,
+		},
+		worker: {
+			"claude-paseo-candidate-binding.json": candidateArchive.candidateBinding,
+			"browser-conformance-candidate.json": enc({
+				...terms,
+				claudePaseo: target,
+			}),
+		},
+	};
+	const candidateManifest = ["api", "worker"]
+		.flatMap((role) => {
+			const name = "agent-infra-" + role;
+			return [
+				{
+					apiVersion: "v1",
+					kind: "Secret",
+					metadata: { name: name + "-configuration", namespace },
+					data: files[role],
+				},
+				{
+					apiVersion: "apps/v1",
+					kind: "Deployment",
+					metadata: { name, namespace },
+					spec: {
+						template: {
+							spec: {
+								containers: [
+									{
+										name: "platform-" + role,
+										volumeMounts: [
+											{
+												name: role + "-configuration",
+												readOnly: true,
+												mountPath:
+													role === "api"
+														? "/app/deployment"
+														: "/var/run/agent-infra/deployment",
+											},
+										],
+										env: [
+											{
+												name:
+													role === "api"
+														? "PLATFORM_API_NATIVE_METADATA_INSTANCE_UID"
+														: "PLATFORM_WORKER_CANDIDATE_INSTANCE_UID",
+												valueFrom: { fieldRef: { fieldPath: "metadata.uid" } },
+											},
+										],
+									},
+								],
+								volumes: [
+									{
+										name: role + "-configuration",
+										secret: { secretName: name + "-configuration" },
+									},
+								],
+							},
+						},
+					},
+				},
+			].map((value) => JSON.stringify(value));
+		})
+		.join("\n---\n");
 	const adoptionPlan = {
 		plan: planWriter,
 		slot: "p2",
@@ -684,8 +758,10 @@ test("the real preview CLI rechecks recovery before the original first write and
 		source: inputs.source_sha,
 		scopeSha256: digest(claudePaseoScopeIdentityPayloadV1(target, terms)),
 		validUntil: terms.validUntil,
-		bindingSha256: digest("binding"),
-		archiveSha256: digest("archive"),
+		bindingSha256: digest(
+			Buffer.from(candidateArchive.candidateBinding, "base64"),
+		),
+		archiveSha256: digest(candidateArchive.archive),
 	};
 	const role = {
 		image: "registry.example/image@sha256:" + digest("image"),
@@ -699,12 +775,12 @@ test("the real preview CLI rechecks recovery before the original first write and
 		clusterUid,
 		markerUid,
 		release: "agent-infra",
-		revision: 1,
+		revision: 3,
 		agentId: target.agentId,
 		configurationRevision: 8,
 		runtimeRevision: 7,
 		imageDigest: target.imageDigest,
-		manifestSha256: digest("manifest"),
+		manifestSha256: digest(candidateManifest),
 		installed: planWriter,
 		verified: verifier,
 		scopeRelease: planWriter,
@@ -787,13 +863,30 @@ test("the real preview CLI rechecks recovery before the original first write and
 					data: {
 						...marker.data,
 						state: encode("deployed"),
-						revision: encode("1"),
+						revision: encode("3"),
+						runId: encode(verifier.runId),
+						attempt: encode(verifier.attempt),
+						installedRunId: encode(planWriter.runId),
+						installedAttempt: encode(planWriter.attempt),
+						branch: encode(inputs.branch),
+						sourceSha: encode(inputs.source_sha),
 						claudePaseoAdoption: enc(receipt),
 					},
 				}
 			: {
 					...marker,
-					data: { ...marker.data, claudePaseoPlan: enc(adoptionPlan) },
+					data: {
+						...marker.data,
+						claudePaseoPlan: enc({
+							...adoptionPlan,
+							installation: {
+								archive: candidateArchive.archive,
+								assemblySha256: digest("[]"),
+								priorRevision: 2,
+								writer: planWriter,
+							},
+						}),
+					},
 				};
 		writeFileSync(env.GITHUB_EVENT_PATH, JSON.stringify({ inputs: params }));
 		const control = "agent-infra-preview-control";
@@ -823,19 +916,54 @@ test("the real preview CLI rechecks recovery before the original first write and
 				live: currentNamespace,
 				marker: adoption ? candidateMarker : marker,
 				candidateScope,
+				candidateInstallation: adoption
+					? {
+							...candidateArchive,
+							files,
+							manifest: candidateManifest,
+							roles: { api: role, worker: role },
+							original: planWriter,
+						}
+					: undefined,
 				verificationRun: verified ? verifier : undefined,
 				coordinator: verified
 					? {
+							apiVersion: "v1",
+							kind: "ConfigMap",
+							metadata: {
+								name: previewCandidateAdoptionCoordinator,
+								namespace,
+								uid: clusterUid,
+								resourceVersion: "123",
+								ownerReferences: [
+									{
+										apiVersion: "v1",
+										kind: "Namespace",
+										name: namespace,
+										uid: namespaceUid,
+									},
+								],
+							},
 							data: writePreviewCandidateDecisionsV1({
 								gate: {
 									namespaceUid,
 									installationId,
 									markerUid,
-									markerVersion: marker.metadata.resourceVersion,
-									receiptSha256: previewCandidateReceiptDigest(receipt),
-									scopeSha256: receipt.scopeSha256,
+									markerVersion:
+										mode === "candidate-verified"
+											? "122"
+											: marker.metadata.resourceVersion,
+									receiptSha256:
+										mode === "candidate-verified"
+											? digest("older receipt")
+											: previewCandidateReceiptDigest(receipt),
+									scopeSha256:
+										mode === "candidate-verified"
+											? digest("older Scope")
+											: receipt.scopeSha256,
 								},
 								open: mode === "candidate-open",
+								retired: mode === "candidate-verified",
 								decisions: {},
 							}),
 						}
@@ -911,7 +1039,31 @@ test("the real preview CLI rechecks recovery before the original first write and
 			);
 			const receipt = JSON.parse(run.stdout.trim().split("\n").at(-1));
 			assert.equal(receipt.passed, !error, mode);
-			if (!error) assert.equal(receipt.revision, 1, mode);
+			if (!error) {
+				assert.equal(receipt.revision, 3, mode);
+				assert.equal(
+					trace.find((row) => row.adoptionContinuation)?.registrationOpen,
+					"true",
+					mode,
+				);
+				assert.equal(
+					trace.filter((row) => row.helmUpgrade).length,
+					mode === "candidate-before-helm" ? 1 : 0,
+					mode,
+				);
+				assert.equal(
+					trace.filter((row) => row.helmSmoke).length,
+					verified ? 0 : 1,
+					mode,
+				);
+				assert.deepEqual(
+					trace.filter((row) => row.slotPhase).map((row) => row.slotPhase),
+					verified
+						? ["values", "adoption-open"]
+						: ["values", "adoption-resume", "reconcile"],
+					mode,
+				);
+			}
 			continue;
 		}
 

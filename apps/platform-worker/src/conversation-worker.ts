@@ -1072,6 +1072,8 @@ export function createPlatformConversationWorkerV2(
 			try {
 				releaseCandidateDecision?.assertCurrent();
 			} catch {
+				clearInterval(renewal);
+				renewal = undefined;
 				await releaseCandidateDecision?.();
 				return;
 			}

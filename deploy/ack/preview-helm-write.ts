@@ -50,7 +50,7 @@ type Input = {
 
 const services = {
 	bootstrapPreviewRegistryPull, deployedPreviewRevision, measurePreviewTemplatePreflight, previewClusterInventory,
-	previewSingleAgentRelease, renderPreviewChart, runPreviewCertificate, runPreviewNetworkPolicy, updateSlot,
+	previewSingleAgentRelease, readPreviewClaudePaseoCandidate, renderPreviewChart, runPreviewCertificate, runPreviewNetworkPolicy, updateSlot,
 	installBrowserSite, retireBrowserSite, captureClaudePaseoWithdrawal, readClaudePaseoWithdrawalHosts, readPendingClaudePaseoWithdrawal, readInstalledClaudePaseoScope, readClaudePaseoSignerExit, watchClaudePaseoSignerExit,
 	verifyPreviewCandidateRecordProtection, verifyPreviewPlatformAccess, verifyPreviewPreflight, verifyPreviewPullImages, verifyPreviewWorkers, verifyPreviewClaudePaseoTarget, verifyLivePreviewClaudePaseo, verifyRenderedPreviewRegistry, verifyPreviewBrowserSite, verifyBrowserSiteAdmission, projectBrowserSite, previewImagePullContext,
 };
@@ -73,7 +73,7 @@ function adoptionAssemblySha256(valuesArgs: readonly string[]) {
 export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved, kube, helm, log, browserSite, assertMaterialsCurrent, assertCandidateMaterialsCurrent, checkCandidateApp, recovery }: Input, io = services) {
 	const {
 		bootstrapPreviewRegistryPull, deployedPreviewRevision, measurePreviewTemplatePreflight, previewClusterInventory,
-		previewSingleAgentRelease, renderPreviewChart, runPreviewCertificate, runPreviewNetworkPolicy, updateSlot,
+		previewSingleAgentRelease, readPreviewClaudePaseoCandidate, renderPreviewChart, runPreviewCertificate, runPreviewNetworkPolicy, updateSlot,
 		installBrowserSite, retireBrowserSite, captureClaudePaseoWithdrawal, readClaudePaseoWithdrawalHosts, readPendingClaudePaseoWithdrawal, readInstalledClaudePaseoScope, readClaudePaseoSignerExit, watchClaudePaseoSignerExit,
 		verifyPreviewCandidateRecordProtection, verifyPreviewPlatformAccess, verifyPreviewPreflight, verifyPreviewPullImages, verifyPreviewWorkers, verifyPreviewClaudePaseoTarget, verifyLivePreviewClaudePaseo, verifyRenderedPreviewRegistry, verifyPreviewBrowserSite, verifyBrowserSiteAdmission, projectBrowserSite, previewImagePullContext,
 	} = { ...services, ...io };

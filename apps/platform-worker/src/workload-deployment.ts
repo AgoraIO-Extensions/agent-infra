@@ -484,7 +484,14 @@ export function createWorkloadRuntimeProbeV1(options: {
 							input.browserBinding.imageDigest !== input.imageDigest)
 					)
 						throw new Error();
+					const candidateDecision =
+						request.schemaVersion === 1 &&
+						request.browserRelease?.kind === "standard" &&
+						request.browserRelease.candidateUserId
+							? input.candidateReadinessDecision
+							: undefined;
 					phase = "authorization";
+					candidateDecision?.assertCurrent();
 					const authorization =
 						request.schemaVersion === 2
 							? await options.authorization.authorizeV2?.({ request }, signal)
@@ -548,6 +555,7 @@ export function createWorkloadRuntimeProbeV1(options: {
 							);
 					}
 					phase = "transport";
+					const completeDecision = candidateDecision?.sent();
 					const response = await (options.fetch ?? inClusterRuntimeFetch)(
 						`${origin}${archive ? workloadReadinessV2Path : "/internal/runtime/v1/readiness"}`,
 						{
@@ -563,6 +571,7 @@ export function createWorkloadRuntimeProbeV1(options: {
 						},
 					);
 					const status = response.status;
+					if (status === 401 || status === 403) completeDecision?.();
 					if (Number.isInteger(status) && status >= 100 && status <= 599)
 						httpStatus = status;
 					if (httpStatus !== undefined)
@@ -624,6 +633,7 @@ export function createWorkloadRuntimeProbeV1(options: {
 								Date.now() >= claims.expiresAt)
 						)
 							throw new Error();
+						completeDecision?.();
 						return {
 							core: "passed" as const,
 							capabilities:

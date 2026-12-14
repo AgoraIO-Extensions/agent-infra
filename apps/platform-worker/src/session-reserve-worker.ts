@@ -1143,8 +1143,8 @@ export function createPlatformSessionReserveWorkerV1(options: {
 						);
 					} catch (error) {
 						if (
-							!(error instanceof ConversationRuntimeHostError) ||
-							!error.notSent
+							!definiteCreateRejection(error) &&
+							!(error instanceof ConversationRuntimeHostError && error.notSent)
 						)
 							throw error;
 						nextError = error;

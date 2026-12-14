@@ -54,6 +54,12 @@ function gateFor(marker: Marker, receipt: PreviewCandidateAdoptionReceiptV1): Pr
 	};
 }
 
+function previousGateDrained(state: PreviewCandidateDecisionsV1, gate: PreviewCandidateDecisionGateV1) {
+	return state.retired === true && !state.open && Object.keys(state.decisions).length === 0 &&
+		state.gate.markerUid === gate.markerUid && state.gate.namespaceUid === gate.namespaceUid &&
+		state.gate.installationId === gate.installationId && !isDeepStrictEqual(state.gate, gate);
+}
+
 export function previewCandidateReleaseCoordinator(namespace: string, namespaceUid: string, kube: Kubectl, withFile: WriteFile) {
 	const target = ["configmap", previewCandidateAdoptionCoordinator, "-n", namespace];
 	const owner = { apiVersion: "v1", kind: "Namespace", name: namespace, uid: namespaceUid };
@@ -83,7 +89,8 @@ export function previewCandidateReleaseCoordinator(namespace: string, namespaceU
 			let coordinatorUid: string | undefined;
 			for (let attempt = 0; attempt < 20; attempt++) {
 				const existing = get();
-				if (!existing || !isDeepStrictEqual(existing.state.gate, gate) ||
+				if (!existing ||
+					(!isDeepStrictEqual(existing.state.gate, gate) && !previousGateDrained(existing.state, gate)) ||
 					(coordinatorUid !== undefined && existing.object.metadata.uid !== coordinatorUid))
 					throw invalid();
 				coordinatorUid = existing.object.metadata.uid;
@@ -113,7 +120,10 @@ export function previewCandidateReleaseCoordinator(namespace: string, namespaceU
 			const boundToReceipt = existing && isDeepStrictEqual(existing.state.gate, gate);
 			if (boundToReceipt && existing.state.retired) throw invalid();
 			const state = { gate, open: false, decisions: {} };
-			if (existing && !boundToReceipt) put(existing.object, state);
+			if (existing && !boundToReceipt) {
+				if (!previousGateDrained(existing.state, gate)) throw invalid();
+				put(existing.object, state);
+			}
 			else if (!existing) {
 				withFile({
 					apiVersion: "v1",
@@ -221,8 +231,10 @@ export function readPendingPreviewCandidateAdoption(
 			"--ignore-not-found", "-o", "json"]);
 		if (rawCoordinator) {
 			const coordinator = readPreviewCandidateDecisionsV1(JSON.parse(rawCoordinator).data);
-			if (coordinator.retired || (coordinator.open && !includeOpen)) return undefined;
-			if (coordinator.open && !isDeepStrictEqual(coordinator.gate, gateFor(marker, adopted))) throw invalid();
+			const gate = gateFor(marker, adopted);
+			if (isDeepStrictEqual(coordinator.gate, gate)) {
+				if (coordinator.retired || (coordinator.open && !includeOpen)) return undefined;
+			} else if (!previousGateDrained(coordinator, gate)) throw invalid();
 		}
 		return { receipt: adopted, plan: adopted, markerUid: marker.metadata.uid, markerVersion: marker.metadata.resourceVersion };
 	}

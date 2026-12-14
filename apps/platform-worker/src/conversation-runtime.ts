@@ -160,6 +160,11 @@ export type CandidateDecisionHoldV1 = (() => Promise<void>) & {
 	assertCurrent(): void;
 };
 
+export interface CandidateReadinessDecisionV1 {
+	assertCurrent(): void;
+	sent(): () => void;
+}
+
 export interface ConversationRuntimeOptionsV2 {
 	readonly holdCandidateDecision?: (input: {
 		readonly agentId: string;
@@ -225,6 +230,8 @@ export interface ConversationRuntimeOptionsV2 {
 		readonly sandboxResource?: SessionSandboxRuntimeStateV1 | null;
 		readonly purpose: "business" | "control";
 		readonly command: RuntimeBusinessCommandV2 | RuntimeControlCommandV2;
+		readonly candidateReadinessDecision?: CandidateReadinessDecisionV1;
+		readonly candidateBusinessDecision?: true;
 		/**
 		 * 同一次准备中，发送前最后一次解析之外的解析可沿用同进程最近一次通过的签名
 		 * readiness（#2134）；未设置时按命令执行完整观测。
@@ -477,11 +484,42 @@ export function createConversationRuntimeV2(
 	const candidateDecision = new AsyncLocalStorage<{
 		hold: CandidateDecisionHoldV1;
 		sent: boolean;
+		pendingReadiness: number;
+		closed: boolean;
 	}>();
+	function assertCandidateCurrent() {
+		const decision = candidateDecision.getStore();
+		if (decision?.closed)
+			throw new ConversationRuntimeHostError(
+				"RUNTIME_CANDIDATE_RENEWAL_REVOKED",
+				true,
+				{ notSent: true },
+			);
+		decision?.hold.assertCurrent();
+	}
+	function readinessDecision(): CandidateReadinessDecisionV1 | undefined {
+		const decision = candidateDecision.getStore();
+		return (
+			decision && {
+				assertCurrent: assertCandidateCurrent,
+				sent() {
+					assertCandidateCurrent();
+					decision.pendingReadiness++;
+					return () => {
+						decision.pendingReadiness--;
+					};
+				},
+			}
+		);
+	}
 	const fetchWithCandidateDeadline: typeof fetch = (input, init) => {
 		const decision = candidateDecision.getStore();
-		if (decision) {
-			decision.hold.assertCurrent();
+		const url = input instanceof Request ? input.url : String(input);
+		if (
+			decision &&
+			!new URL(url).pathname.endsWith("/internal/runtime/v3/status")
+		) {
+			assertCandidateCurrent();
 			decision.sent = true;
 		}
 		return (options.fetch ?? fetch)(input, init);
@@ -500,7 +538,7 @@ export function createConversationRuntimeV2(
 		: controller.signal;
 	const signRuntimeRequest = createWorkerRuntimeGrantSignerV2(options.signing);
 	const signRequest: typeof signRuntimeRequest = (...args) => {
-		candidateDecision.getStore()?.hold.assertCurrent();
+		if (args[2] !== "session.status") assertCandidateCurrent();
 		return signRuntimeRequest(...args);
 	};
 	const signV4 = createWorkerRuntimeGrantSignerV4(options.signing);
@@ -730,6 +768,10 @@ export function createConversationRuntimeV2(
 		let authority = beforeRoute.authority;
 		const target = await bounded(
 			options.resolveRuntimeHost({
+				candidateReadinessDecision: readinessDecision(),
+				...(candidateDecision.getStore()
+					? { candidateBusinessDecision: true as const }
+					: {}),
 				agentId: context.claim.agentId,
 				conversationId: context.claim.conversationId,
 				actorId: context.claim.actorId,
@@ -794,6 +836,10 @@ export function createConversationRuntimeV2(
 				command === "native-capability.invoke");
 		const finalTarget = await bounded(
 			options.resolveRuntimeHost({
+				candidateReadinessDecision: readinessDecision(),
+				...(candidateDecision.getStore()
+					? { candidateBusinessDecision: true as const }
+					: {}),
 				agentId: context.claim.agentId,
 				conversationId: context.claim.conversationId,
 				actorId: context.claim.actorId,
@@ -863,6 +909,10 @@ export function createConversationRuntimeV2(
 			routeObservedAt = now();
 			postTarget = await bounded(
 				options.resolveRuntimeHost({
+					candidateReadinessDecision: readinessDecision(),
+					...(candidateDecision.getStore()
+						? { candidateBusinessDecision: true as const }
+						: {}),
 					agentId: context.claim.agentId,
 					conversationId: context.claim.conversationId,
 					actorId: context.claim.actorId,
@@ -1063,6 +1113,10 @@ export function createConversationRuntimeV2(
 			routeObservedAt = now();
 			const target = await bounded(
 				options.resolveRuntimeHost({
+					candidateReadinessDecision: readinessDecision(),
+					...(candidateDecision.getStore()
+						? { candidateBusinessDecision: true as const }
+						: {}),
 					agentId: prepared.context.claim.agentId,
 					conversationId: prepared.context.claim.conversationId,
 					actorId: prepared.context.claim.actorId,
@@ -1261,27 +1315,31 @@ export function createConversationRuntimeV2(
 				acceptedHostSessionRef,
 				acceptedOperationDigest,
 				authorizationRecordId,
-			) =>
-				signV4.signRecovery(
+			) => {
+				assertCandidateCurrent();
+				return signV4.signRecovery(
 					originalRequest,
 					acceptedHostSessionRef,
 					acceptedOperationDigest,
 					authorizationRecordId,
-				),
+				);
+			},
 			signRecoveryV5: (
 				originalRequest,
 				acceptedHostSessionRef,
 				acceptedOperationDigest,
 				acceptedAttachmentIds,
 				authorizationRecordId,
-			) =>
-				signV4.signRecoveryV5(
+			) => {
+				assertCandidateCurrent();
+				return signV4.signRecoveryV5(
 					originalRequest,
 					acceptedHostSessionRef,
 					acceptedOperationDigest,
 					acceptedAttachmentIds,
 					authorizationRecordId,
-				),
+				);
+			},
 		});
 	}
 	function v6Client(
@@ -1302,7 +1360,7 @@ export function createConversationRuntimeV2(
 			executionKeys: keys,
 			decryptor,
 			signGrant: (request, authorizationRecordId) => {
-				candidateDecision.getStore()?.hold.assertCurrent();
+				assertCandidateCurrent();
 				return signV4.signV6(request, authorizationRecordId);
 			},
 			verifyGrant: signV4.verifyV6,
@@ -1314,7 +1372,7 @@ export function createConversationRuntimeV2(
 		signal: AbortSignal,
 	) {
 		const { context, state, authority, base } = prepared;
-		candidateDecision.getStore()?.hold.assertCurrent();
+		assertCandidateCurrent();
 		if (authority.purpose !== "business")
 			denied("TASK_AUTHORIZATION_CONTROL_ONLY");
 		const claim = context.claim;
@@ -1656,11 +1714,8 @@ export function createConversationRuntimeV2(
 	) {
 		const active = combined(signal);
 		const prepared = await prepare(request, "session.status", active);
-		const { context, state, authority, client, base, route } = prepared;
-		if (
-			!prepared.target.originalStatusOnly &&
-			(prepared.target.businessRenewalValidUntil === undefined ||
-				prepared.target.businessRenewalValidUntil > now()) &&
+		const { context, state, authority, client, route } = prepared;
+		const canRestoreOriginalKey =
 			state.runtimeSubmitProtocol === "v4" &&
 			state.executionStatus === "processing" &&
 			authority.purpose === "business" &&
@@ -1669,14 +1724,27 @@ export function createConversationRuntimeV2(
 			context.claim.relayKeyBinding &&
 			state.hostSessionRef !== null &&
 			state.originalSubmitHostSessionRef !== undefined &&
-			state.originalOperationDigest
+			Boolean(state.originalOperationDigest);
+		async function restoreOriginalKey(
+			target: Awaited<ReturnType<typeof prepare>>,
 		) {
+			const { context, state, authority, base } = target;
+			if (
+				target.target.originalStatusOnly ||
+				(target.target.businessRenewalValidUntil !== undefined &&
+					target.target.businessRenewalValidUntil <= now()) ||
+				authority.purpose !== "business" ||
+				state.hostSessionRef === null ||
+				state.originalSubmitHostSessionRef === undefined ||
+				!state.originalOperationDigest
+			)
+				return false;
 			const claim = context.claim;
 			const originalHostSessionRef = state.originalSubmitHostSessionRef;
 			const common = () => ({
 				...base,
 				schemaVersion: 4 as const,
-				...keyedIdentity(prepared),
+				...keyedIdentity(target),
 				hostSessionRef: originalHostSessionRef,
 				grant: {
 					schemaVersion: 4 as const,
@@ -1709,10 +1777,8 @@ export function createConversationRuntimeV2(
 					})),
 				};
 				try {
-					await v4Client(
-						prepared,
-						"native-capability.invoke",
-						active,
+					await v4Client(target, "native-capability.invoke", active, () =>
+						assertCurrentPrepared(target, "session.status", active),
 					).restoreExecutionKeyV5(
 						originalV5,
 						state.hostSessionRef,
@@ -1721,6 +1787,7 @@ export function createConversationRuntimeV2(
 					);
 				} catch (error) {
 					if (!(error instanceof ConversationRuntimeHostError)) throw error;
+					return false;
 				}
 			}
 			let originalRequest:
@@ -1763,11 +1830,12 @@ export function createConversationRuntimeV2(
 				if (originalRequest) {
 					try {
 						await v4Client(
-							prepared,
+							target,
 							"capabilityId" in originalRequest
 								? "native-capability.invoke"
 								: "turn.submit",
 							active,
+							() => assertCurrentPrepared(target, "session.status", active),
 						).restoreExecutionKey(
 							originalRequest,
 							state.hostSessionRef,
@@ -1778,9 +1846,46 @@ export function createConversationRuntimeV2(
 						// A terminal transition can race this read-only Key restore. The
 						// following status query is authoritative and must still reconcile it.
 						if (!(error instanceof ConversationRuntimeHostError)) throw error;
+						return false;
 					}
 				}
 			}
+			return true;
+		}
+		if (canRestoreOriginalKey) {
+			if (prepared.target.originalStatusOnly && options.holdCandidateDecision) {
+				const claim = context.claim;
+				const hold = await options
+					.holdCandidateDecision({
+						agentId: claim.agentId,
+						actorId: claim.actorId,
+						principalKind: claim.principal?.kind ?? "user",
+						operation: "execution.restore-key",
+					})
+					.catch(() => undefined);
+				if (hold) {
+					await withCandidateTransport(
+						hold,
+						async () => {
+							const current = await prepare(request, "session.status", active);
+							if (
+								current.state.hostSessionRef !== state.hostSessionRef ||
+								current.state.originalOperationDigest !==
+									state.originalOperationDigest ||
+								current.state.originalSubmitHostSessionRef !==
+									state.originalSubmitHostSessionRef ||
+								current.state.executionStatus !== "processing" ||
+								!isDeepStrictEqual(current.route, route)
+							)
+								return false;
+							return restoreOriginalKey(current);
+						},
+						(result) => result,
+					).catch((error: unknown) => {
+						if (!(error instanceof ConversationRuntimeHostError)) throw error;
+					});
+				}
+			} else await restoreOriginalKey(prepared);
 		}
 		const body = originalStatusBody(prepared);
 		if (
@@ -1920,18 +2025,29 @@ export function createConversationRuntimeV2(
 		action: () => Promise<T>,
 		completed: (result: T) => boolean,
 	): Promise<T> {
-		const decision = { hold, sent: false };
+		const decision = { hold, sent: false, pendingReadiness: 0, closed: false };
 		let result: T;
 		try {
 			result = await candidateDecision.run(decision, action);
 		} catch (error) {
-			if (!decision.sent) {
+			if (
+				!decision.sent &&
+				decision.pendingReadiness === 0 &&
+				!(error instanceof ConversationRuntimeHostError && !error.notSent)
+			) {
+				decision.closed = true;
 				await hold().catch(() => {});
 				throw unsentFailure(error);
 			}
 			throw error;
 		}
-		if (!decision.sent || completed(result)) await hold().catch(() => {});
+		if (
+			decision.pendingReadiness === 0 &&
+			(!decision.sent || completed(result))
+		) {
+			decision.closed = true;
+			await hold().catch(() => {});
+		}
 		return result;
 	}
 
@@ -1988,10 +2104,10 @@ export function createConversationRuntimeV2(
 					expectedOperation,
 					active,
 				).catch((error: unknown) => {
-					throw unsentFailure(error);
+					throw candidateDecision.getStore() ? error : unsentFailure(error);
 				});
 				const { state, authority, client, base } = prepared;
-				candidateDecision.getStore()?.hold.assertCurrent();
+				assertCandidateCurrent();
 				if (
 					authority.purpose === "control" &&
 					request.operation !== "turn.stop"
@@ -2273,7 +2389,7 @@ export function createConversationRuntimeV2(
 						"execution.renew",
 						active,
 					).catch((error: unknown) => {
-						throw unsentFailure(error);
+						throw candidateDecision.getStore() ? error : unsentFailure(error);
 					});
 					if (prepared.authority.purpose === "control") {
 						await latch(prepared, active);
@@ -2286,7 +2402,7 @@ export function createConversationRuntimeV2(
 							true,
 							{ notSent: true },
 						);
-					candidateDecision.getStore()?.hold.assertCurrent();
+					assertCandidateCurrent();
 					if (!prepared.state.hostSessionRef)
 						unavailable("RUNTIME_ACCEPTANCE_UNKNOWN");
 					const body = {
