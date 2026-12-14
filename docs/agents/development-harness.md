@@ -83,6 +83,12 @@ node scripts/dev-preflight.mjs plan   # 不再带 node 字段
 [工作流 Spec §6](../architecture/SPEC-ai-native-development-workflow.md#6-本地实现与验证) 视同由人发起。外部要求后台
 implementer/merger subagent、无人值守修复或自动合并的通用 skill 仍不适用，除非负责人另行确认并更新本仓库 workflow Spec。
 
+## 通知用户本人
+
+交付巡检、生产部署与回滚通知、Daily 汇总使用用户级共享信息中指定的发送命令，从 stdin 传入脱敏正文。
+命令成功只表示发送请求已被接受。会话接收不代表手机已读。
+没有可用命令或发送失败时，保留待办并在当前对话说明原因，恢复后沿同一方式发送。
+
 ## Codex hooks
 
 Codex 只从受信任的主仓库根目录加载项目级 `.codex/hooks.json`，不读取 worktree 中的副本（2026-12-02
@@ -230,7 +236,7 @@ HEAD。这一步运行的是本地 `main` 里的 hook，所以本地 `main` 至�
   事件，末尾最多读 64 MiB），找不到回合事件时为 idle；读不了 rollout 时沿用上一轮巡检读到的回合时间（`patrol/turns.json`），没有时按 rollout 的最新写入时间，读取出错不改变会话状态；有了租约后，没有租约的线程为 idle。过期的租约不删除，仍负责 Issue 的会话显示 idle 而不是 unknown。Kiro 等非 Codex 会话用
   `state.mjs renew --session <id>` 续约，从未续约时为 unknown；巡检只唤醒 Codex 线程。
 
-只有以下几类合成一条消息，经 `--notify` 命令发给人，消息从 stdin 传入：
+巡检只将以下几类合成一条消息，经 `--notify` 命令发给用户本人。发送方式见[通知用户本人](#通知用户本人)。
 
 - 人工事项、封禁提示和全局条件。
 - 接替没有生效：请求或对话超时，或者同一 Issue 24 小时内第二次需要接替。会话按 rollout 文件名中的线程 ID 识别，续写分段

@@ -19,7 +19,7 @@
   是否都指向 `<checkout>/scripts/dev-agents/hook.mjs`。
 - 定时任务：`automation_update` 查看是否已有名为 `agent-infra 巡检` 的任务，记下 id、目标对话和状态。
 - 命令：`command -v node gh git codex` 都有结果。`codex` 用于唤醒。
-- 通知：用户级共享信息里给人的发送命令（例如企业微信），消息从 stdin 传入。
+- 按用户级共享信息确认发给用户本人的命令，只读检查它是否可用以及是否从 stdin 读取正文。见[通知用户本人](../../../docs/agents/development-harness.md#通知用户本人)。
 - 旧任务：macOS 上 `launchctl list | grep -i agent-infra` 列出的巡检或唤醒任务。
 - 状态目录：`node <checkout>/scripts/dev-agents/state.mjs --help` 第一行给出的目录。
 
@@ -35,7 +35,7 @@
   main。本地 `main` 有 `origin/main` 之外的提交时只报告。
 - **B. hooks**：推荐按开发 Harness 的四个入口登记，合并进已有 `hooks.json`，保留其他条目。
 - **C. 巡检**：推荐 heartbeat，每 15 分钟一次，目标为本对话。
-- **D. 通知**：推荐使用探查到的发送命令；没有就不配，需要人处理的事项只写本地。
+- **D. 通知**使用用户级共享信息指定且可用的发送命令，从 stdin 接收脱敏正文。没有可用命令时省略 `--notify`，保留待办并在当前对话说明原因。
 - **E. 旧任务**：推荐在首次 heartbeat 巡检成功后卸载并停用（`launchctl disable`，登录后也不再加载，plist 原样保留）探查到的
   旧巡检和唤醒任务。
 
@@ -51,10 +51,12 @@
 2. B：合并写入 `hooks.json`，写完回读确认是合法 JSON，原有其他条目仍在。
 3. C：调用 `automation_update`。已有任务用 `mode: "update"` 和原 id，否则用 `mode: "create"`；`kind: "heartbeat"`、
    `destination: "thread"`、`targetThreadId` 为本对话 ID、`name: "agent-infra 巡检"`、`rrule: "FREQ=MINUTELY;INTERVAL=15"`、
-   `status: "ACTIVE"`。prompt 写成下面这段，`--notify` 只在 D 配了命令时加：
+   `status: "ACTIVE"`。使用下面的 prompt。D 有可用命令时，用指定命令替换 `<发送命令>`，由巡检把脱敏正文从 stdin 传给它。
+   否则从 prompt 中移除整个 `--notify '<发送命令>'` 参数。
 
    ```text
-   运行 node <checkout>/scripts/dev-agents/patrol.mjs --refresh --wake --notify '<发送命令>'，把输出的第一行原样汇报一句。
+   运行 node <checkout>/scripts/dev-agents/patrol.mjs --refresh --wake --notify '<发送命令>'，汇报输出的第一行。
+   即使退出码为 0，也要检查输出的“通知”行。若有需要人处理的事项未发送，保留待办并在当前对话补充脱敏后的原因。
    若 <状态目录>/patrol/retire-launchd.txt 存在且本次巡检退出码为 0，对其中每行的 label 执行
    launchctl bootout gui/$(id -u)/<label> 和 launchctl disable gui/$(id -u)/<label>，再删除该文件。
    读 <状态目录>/patrol/takeover.json，对其中没有 dispatchedAt 和 completedAt 的每一项（键是失效的会话 ID）：
@@ -73,6 +75,6 @@
 
 1. 用 `automation_update` 回读任务：状态 ACTIVE、目标为本对话，rrule 和 prompt 与第 3 步一致。
 2. 手动运行一次 prompt 里的巡检命令：退出码为 0（2 表示有读取失败，按输出的“未完成”项排查后重跑），
-   `<状态目录>/patrol/last.json` 的 `at` 是本次运行时间。
+   `<状态目录>/patrol/last.json` 的 `at` 是本次运行时间。按 prompt 检查“通知”行并报告发送问题。
 
 完成条件：两项都通过。向用户汇报写入了什么，并说明首次 heartbeat 会在 15 分钟内于本对话运行，成功后按 E 卸载旧任务。
