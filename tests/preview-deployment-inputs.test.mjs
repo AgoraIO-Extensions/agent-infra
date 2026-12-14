@@ -5,8 +5,10 @@ import {
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
+	readdirSync,
 	readFileSync,
 	realpathSync,
+	renameSync,
 	rmSync,
 	symlinkSync,
 	writeFileSync,
@@ -488,6 +490,199 @@ test("#5506 recovery inputs bind to the running dispatch commit, not an inherite
 	);
 	assert.throws(() => unpack(appSource), /PREVIEW_DEPLOY_INPUT_INVALID/u);
 });
+
+const diagnosticMarker = "synthetic-private-registry-diagnostic";
+
+function registryFailure(result, diagnostic) {
+	assert.equal(result.error, undefined);
+	assert.equal(result.signal, null);
+	assert.equal(result.status, 1);
+	assert.equal(result.stdout, "");
+	assert.equal(result.stderr, diagnostic + "\n");
+}
+
+for (const [name, stderr, expected] of [
+	[
+		"denied input",
+		"Error from server (Forbidden):",
+		"stage=input reason=KUBERNETES_READ_DENIED",
+	],
+	[
+		"OIDC failure",
+		"github-oidc-credential: OIDC token request failed",
+		"stage=identity reason=KUBERNETES_AUTHENTICATION_FAILED",
+	],
+	[
+		"OIDC timeout",
+		"github-oidc-credential: The operation was aborted due to timeout",
+		"stage=identity reason=OIDC_CREDENTIAL_TIMEOUT",
+	],
+	[
+		"API authentication",
+		"Error from server (Unauthorized):",
+		"stage=identity reason=KUBERNETES_AUTHENTICATION_FAILED",
+	],
+	[
+		"input timeout",
+		"Unable to connect to the server: context deadline exceeded",
+		"stage=input reason=KUBERNETES_READ_TIMEOUT",
+	],
+	[
+		"unrecognized input failure",
+		"PREVIEW_SYNTHETIC_STDERR",
+		"stage=input reason=KUBERNETES_INPUT_READ_FAILED",
+	],
+]) {
+	test(`the Registry target CLI reports ${name} without leaking process output`, (t) => {
+		const fixture = registryTargetFixture(t);
+		writeFileSync(
+			join(fixture.dir, "fake-bin", "kubectl"),
+			`#!/bin/sh
+printf '%s\\n' '${diagnosticMarker}'
+printf '%s\\n' '${stderr} ${diagnosticMarker}' >&2
+exit 1
+`,
+		);
+		registryFailure(
+			fixture.invoke(),
+			"PREVIEW_REGISTRY_TARGET_FAILED " + expected,
+		);
+		fixture.assertCleanFailure();
+	});
+}
+
+test("the Registry target CLI reports kubeconfig preparation and rejects malformed protected provenance", (t) => {
+	const fixture = registryTargetFixture(t);
+	registryFailure(
+		fixture.invoke({ KUBERNETES_OIDC_AUDIENCE: "!" + diagnosticMarker }),
+		"PREVIEW_REGISTRY_TARGET_FAILED stage=identity reason=KUBECONFIG_PREPARATION_FAILED",
+	);
+	registryFailure(
+		fixture.invoke({ PREVIEW_SHA: "b".repeat(40) }),
+		"PREVIEW_REGISTRY_TARGET_FAILED stage=source reason=PREVIEW_REGISTRY_ORIGIN_INVALID",
+	);
+	writeFileSync(fixture.event, `{ "${diagnosticMarker}"`);
+	registryFailure(fixture.invoke(), "PREVIEW_REGISTRY_TARGET_UNAVAILABLE");
+	assert.equal(existsSync(fixture.kubeRequests), false);
+	fixture.assertCleanFailure();
+});
+
+for (const [command, reason] of [
+	["ls-remote", "PRIVATE_MAIN_READ_FAILED"],
+	["archive", "PRIVATE_ARCHIVE_READ_FAILED"],
+]) {
+	test(`the Registry target CLI diagnoses failed private Git ${command} and removes temporary SSH material`, (t) => {
+		const fixture = registryTargetFixture(t);
+		const git = join(fixture.dir, "fake-bin", "git");
+		renameSync(git, git + "-fixture");
+		writeFileSync(
+			git,
+			`#!/bin/sh
+if [ "$1" = "${command}" ]; then
+	printf '%s\\n' '${diagnosticMarker}'
+	printf '%s\\n' '${diagnosticMarker}' >&2
+	exit 128
+fi
+exec "$0-fixture" "$@"
+`,
+			{ mode: 0o700 },
+		);
+		registryFailure(
+			fixture.invoke(),
+			"PREVIEW_REGISTRY_TARGET_FAILED stage=private_git reason=" + reason,
+		);
+		fixture.assertCleanFailure();
+	});
+}
+
+test("the Registry target CLI rejects a malformed lane and detects private main drift", (t) => {
+	const fixture = registryTargetFixture(t);
+	const lane = fixture.file("environments/p2/lane.json");
+	const original = readFileSync(lane);
+	writeFileSync(lane, `{ "${diagnosticMarker}"`);
+	fixture.commit();
+	registryFailure(
+		fixture.invoke(),
+		"PREVIEW_REGISTRY_TARGET_FAILED stage=binding reason=PREVIEW_SLOT_REGISTRY_NOT_CONFIGURED",
+	);
+	fixture.assertCleanFailure();
+	writeFileSync(lane, original);
+	fixture.commit();
+	privateMainMove(fixture, {
+		on: "ls-remote",
+		at: 2,
+		path: "environments/p2/notes.txt",
+	});
+	registryFailure(
+		fixture.invoke(),
+		"PREVIEW_REGISTRY_TARGET_FAILED stage=source reason=PREVIEW_PRIVATE_MAIN_MOVED",
+	);
+	fixture.assertCleanFailure();
+});
+
+test("the Registry target CLI keeps the artifact contract and removes temporary SSH material on success", (t) => {
+	const fixture = registryTargetFixture(t);
+	const result = fixture.invoke();
+	assert.equal(result.status, 0, result.stderr);
+	assert.equal(result.stdout, "");
+	assert.equal(result.stderr, "");
+	assert.deepEqual(JSON.parse(readFileSync(fixture.artifact, "utf8")), {
+		run: "42",
+		attempt: "2",
+		slot: "p2",
+		sourceSha: fixture.env.PREVIEW_SHA,
+		prefixSha256: createHash("sha256")
+			.update("registry.example/project/agent-infra/preview/p2")
+			.digest("hex"),
+	});
+	fixture.assertCleanWork();
+});
+
+function registryTargetFixture(t) {
+	const fixture = publisher(t, "p2", "deploy");
+	fixture.commit();
+	const env = {
+		...fixture.env,
+		GITHUB_WORKFLOW_REF:
+			repository +
+			"/.github/workflows/prepare-preview-images.yml@refs/heads/main",
+		PREVIEW_SHA: "a".repeat(40),
+	};
+	writeFileSync(
+		fixture.event,
+		JSON.stringify({
+			inputs: { slot: "p2", source_sha: env.PREVIEW_SHA },
+		}),
+	);
+	const artifact = join(fixture.dir, "preview-registry-target.json");
+	const cli = new URL(
+		"../deploy/ack/preview-registry-target.ts",
+		import.meta.url,
+	);
+	return {
+		...fixture,
+		env,
+		artifact,
+		invoke: (overrides = {}) =>
+			spawnSync(process.execPath, [fileURLToPath(cli)], {
+				env: { ...env, ...overrides },
+				encoding: "utf8",
+				timeout: 20_000,
+			}),
+		assertCleanFailure() {
+			assert.equal(existsSync(artifact), false);
+			this.assertCleanWork();
+		},
+		assertCleanWork() {
+			assert.equal(
+				readdirSync(fixture.dir).some((name) =>
+					name.startsWith("preview-registry-target-"),
+				),
+				false,
+			);
+		},
+	};
+}
 
 test("the protected Prepare resolver hashes the selected lane and rejects a foreign prefix", (t) => {
 	const { env, event, secretFile, commit, file, requests } = publisher(
