@@ -5,16 +5,19 @@ import { existsSync, readFileSync } from "node:fs";
 import { builtinModules } from "node:module";
 import { join, posix, resolve } from "node:path";
 
+import { isCheckedMarkdown } from "./markdown-files.mjs";
+
 const repositoryRoot = resolve(import.meta.dirname, "..");
 const gitBin = "git";
 
 function runGit(args, options = {}) {
-	return execFileSync(gitBin, args, {
+	const output = execFileSync(gitBin, args, {
 		cwd: options.cwd ?? repositoryRoot,
 		encoding: "utf8",
 		stdio: options.stdio ?? ["ignore", "pipe", "pipe"],
 		timeout: options.timeout ?? 30_000,
-	}).trim();
+	});
+	return options.raw ? output : output.trim();
 }
 
 function fail(message) {
@@ -194,15 +197,18 @@ function checkoutScriptTests() {
 }
 
 function changedFiles(base) {
-	const names = [
-		runGit(["diff", "--name-only", `${base}...HEAD`]),
-		runGit(["diff", "--name-only"]),
-		runGit(["diff", "--name-only", "--cached"]),
-		runGit(["ls-files", "--others", "--exclude-standard"]),
+	const changeSources = [
+		["diff", "--name-only", `${base}...HEAD`],
+		["diff", "--name-only"],
+		["diff", "--name-only", "--cached"],
+		["ls-files", "--others", "--exclude-standard"],
 	];
-	return [
-		...new Set(names.flatMap((value) => value.split("\n").filter(Boolean))),
-	];
+	const names = changeSources.flatMap((args) =>
+		runGit([...args, "-z"], { raw: true })
+			.split("\0")
+			.filter(Boolean),
+	);
+	return [...new Set(names)];
 }
 
 export function validationPlan(files, sourceSha, options = {}) {
@@ -212,10 +218,8 @@ export function validationPlan(files, sourceSha, options = {}) {
 		classifier ??= checkoutScriptTests();
 		return classifier(file);
 	};
-	const isMarkdown = (file) =>
-		/^(README\.md|AGENTS\.md|(?:\.github|docs|deploy)\/.*\.md)$/.test(file);
-	const docsOnly = names.length > 0 && names.every(isMarkdown);
-	const markdownChanged = names.some(isMarkdown);
+	const docsOnly = names.length > 0 && names.every(isCheckedMarkdown);
+	const markdownChanged = names.some(isCheckedMarkdown);
 	const workflowChanged = names.some(
 		(file) =>
 			file.startsWith(".github/workflows/") ||
@@ -236,7 +240,7 @@ export function validationPlan(files, sourceSha, options = {}) {
 	);
 	const deployChanged = names.some(
 		(file) =>
-			!isMarkdown(file) &&
+			!isCheckedMarkdown(file) &&
 			/^(deploy|docker-compose\.ya?ml|Dockerfile)/.test(file),
 	);
 	const required = new Set(["git diff --check"]);
