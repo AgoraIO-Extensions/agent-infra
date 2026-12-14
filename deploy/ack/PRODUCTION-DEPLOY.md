@@ -356,9 +356,9 @@ kubectl -n agent-infra-deployer get secret production-secret-baseline -o json |
 | 阶段码 | 核对项 |
 | --- | --- |
 | `DEPLOY_STAGE_INPUT` | 派发输入 |
-| `DEPLOY_STAGE_EXECUTOR` | 执行器源码与 Plan 绑定 |
+| `DEPLOY_STAGE_EXECUTOR` | 执行器源码、验证器依赖与 Plan 绑定 |
 | `DEPLOY_STAGE_CONNECTION` | 执行身份与部署凭据 |
-| `DEPLOY_STAGE_REPOSITORY` | 私有环境仓库提交与 lane 合同 |
+| `DEPLOY_STAGE_REPOSITORY` | 私有环境仓库提交、lane 配置与回读合同 |
 | `DEPLOY_STAGE_RELEASE` | Helm 历史、版本、发布回执与镜像绑定 |
 | `DEPLOY_STAGE_APP_SOURCE` | App 源码与依赖 |
 | `DEPLOY_STAGE_RENDER_INPUTS` | 渲染覆盖与模板发布 ID |
@@ -369,7 +369,7 @@ kubectl -n agent-infra-deployer get secret production-secret-baseline -o json |
 | `DEPLOY_STAGE_RETAINED_PREFLIGHT` | `deploy.sh preflight-retained` |
 | `DEPLOY_STAGE_RECOVERY_EVIDENCE` | 历史撤销回执与 Session 恢复证据 |
 | `DEPLOY_STAGE_GATE` | `deploy.sh gate`、Registry 核对与门禁回读 |
-| `DEPLOY_STAGE_DIFF` | `deploy.sh diff`、Registry 核对与 diff 回读 |
+| `DEPLOY_STAGE_DIFF` | Helm diff 准备、`deploy.sh diff`、Registry 核对与 diff 回读 |
 | `DEPLOY_STAGE_APPROVAL` | Plan 输出或 Apply 写前批准与来源复核 |
 | `DEPLOY_STAGE_BASELINE` | Secret 基准同步与验证 |
 | `DEPLOY_STAGE_RESULT_PUBLISH` | 预检结果或历史回执写入 |

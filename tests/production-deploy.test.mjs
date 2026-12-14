@@ -1237,6 +1237,7 @@ if [[ "$2" == rollback && "$4" != --check && "${Boolean(rollbackReadback)}" == t
 fi
 if [[ "$2" == gate ]]; then
   if [[ -n "\${GATE_FAILURE_OUTPUT:-}" ]]; then printf '%s\n' "$GATE_FAILURE_OUTPUT" >&2; exit 1; fi
+  if [[ "$REMOVE_HELM_DURING_GATE" == 1 ]]; then rm -f ${JSON.stringify(join(bin, "helm"))}; fi
   if [[ "$3" != --preflight-pending && "\${FULL_GATE_FAILURE:-}" == 1 ]]; then
     echo 'PRODUCTION_PUBLICATION_AUTHORITY_UNAVAILABLE' >&2; exit 1
   fi
@@ -9783,4 +9784,91 @@ test("#5510 executor failures between private commands also identify a fixed sta
 		assert.equal(h.run(phase, { ...deployApply, ...input }), 1, h.stderr());
 		assertFailureStage(h, stage);
 	}
+});
+
+test("#5510 the private lane target belongs to the deployment repository stage", (t) => {
+	const h = harness();
+	t.after(h.cleanup);
+	const laneFile = join(h.baseline, "../../environments/prod/lane.json");
+	const lane = JSON.parse(readFileSync(laneFile, "utf8"));
+	writeFileSync(laneFile, JSON.stringify({ ...lane, namespace: "elsewhere" }));
+
+	assert.equal(h.run("plan", { DEPLOY_COMMAND: "deploy" }), 1);
+	assert.match(h.receipt().error, /^DEPLOY_LANE_INVALID:/u);
+	assertFailureStage(h, "DEPLOY_STAGE_REPOSITORY");
+	assert.deepEqual(h.calls(), []);
+});
+
+test("#5510 the private readback contract belongs to the deployment repository stage", (t) => {
+	const h = harness({ logStorage: true });
+	t.after(h.cleanup);
+
+	assert.equal(
+		h.run("plan", {
+			DEPLOY_COMMAND: "deploy",
+			PRODUCTION_DEPLOY_IDENTITY: "service-account",
+		}),
+		1,
+	);
+	assert.match(h.receipt().error, /^DEPLOY_ORDINARY_READBACK_UNAVAILABLE:/u);
+	assertFailureStage(h, "DEPLOY_STAGE_REPOSITORY");
+	assert.deepEqual(h.calls(), []);
+});
+
+test("#5510 verifier source binding belongs to the executor stage", (t) => {
+	const h = harness();
+	t.after(h.cleanup);
+	writeFileSync(
+		join(h.env().RUNNER_TEMP, "executor-commit.json"),
+		JSON.stringify({ sha: executorSha, tree: { sha: "invalid" } }),
+	);
+
+	assert.equal(h.run("plan", { DEPLOY_COMMAND: "deploy" }), 1);
+	assert.match(h.receipt().error, /^DEPLOY_EXECUTOR_SOURCE_INVALID:/u);
+	assertFailureStage(h, "DEPLOY_STAGE_EXECUTOR");
+	assert.deepEqual(h.calls(), []);
+});
+
+test("#5510 formal diff setup failure belongs to the diff stage", (t) => {
+	const h = harness({
+		historyInput: historyEnvelope,
+		historyManifest: renderHistory(),
+	});
+	t.after(h.cleanup);
+	// Keep Helm available for release selection, then remove it before the formal diff.
+	const bin = join(h.root, "bin");
+	symlinkSync(process.execPath, join(bin, "node"));
+	for (const tool of [
+		"bash",
+		"cat",
+		"cp",
+		"dirname",
+		"mkdir",
+		"rm",
+		"tar",
+		"touch",
+	]) {
+		const executable = execFileSync(
+			"/bin/sh",
+			["-c", 'command -v "$1"', "resolve-tool", tool],
+			{ encoding: "utf8" },
+		).trim();
+		symlinkSync(executable, join(bin, tool));
+	}
+
+	assert.equal(
+		h.run("plan", {
+			DEPLOY_COMMAND: "deploy",
+			PATH: bin,
+			REMOVE_HELM_DURING_GATE: "1",
+		}),
+		1,
+		h.stderr(),
+	);
+	assert.match(h.receipt().error, /^DEPLOY_COMMAND_FAILED:/u);
+	assert.deepEqual(
+		h.calls().map((call) => call.split(" ").slice(0, 3).join(" ")),
+		["deploy.sh prod gate"],
+	);
+	assertFailureStage(h, "DEPLOY_STAGE_DIFF");
 });

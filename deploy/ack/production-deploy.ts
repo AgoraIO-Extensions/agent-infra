@@ -1450,8 +1450,10 @@ async function connect(context: Context): Promise<void> {
 	for (const name of Object.keys(networkEvidenceFiles)) delete context.env[name];
 	if (readsNetworkEvidence)
 		context.networkEvidence = Object.fromEntries(Object.values(networkEvidenceFiles).map(key => [key, value(key)]));
+	startStage(context, "executor binding");
 	if (ordinaryDeploy || context.inputs.command === "rollback") prepareNetworkPolicyVerifier(context);
 	if (writes(context.inputs.command)) buildExecutorVerifierDependencies(context);
+	startStage(context, "cluster connection");
 	delete context.env.AGENT_INFRA_TASK_ACCEPTANCE_FILE;
 	delete context.env.AGENT_INFRA_RELAY_KEY_FILE;
 	delete context.env.AGENT_INFRA_PREFLIGHT_PROTECTION_FILE;
@@ -1517,7 +1519,7 @@ async function connect(context: Context): Promise<void> {
 	context.env.AGENT_INFRA_HELM_HISTORY_NAMESPACE = helmHistoryNamespace;
 	startStage(context, context.inputs.command === "accept" ? "acceptance release" : "release selection");
 	prepareRelease(context, context.lane);
-	startStage(context, "App source");
+	startStage(context, "deployment repository");
 	if ((context.inputs.command === "verify" || context.inputs.resume) &&
 		context.liveEnvironmentCommit && context.liveEnvironmentCommit !== context.receipt.helmCommit) {
 		capture(context, "git", ["-C", context.helm, "fetch", "--quiet", "--depth", "1", "origin", context.liveEnvironmentCommit]);
@@ -1530,12 +1532,14 @@ async function connect(context: Context): Promise<void> {
 	if (ordinaryDeploy || context.inputs.command === "verify") requireOrdinaryReadback(context, paired);
 	if (paired && (ordinaryDeploy || context.inputs.command === "diff" || context.inputs.command === "verify")) {
 		const entry = fileURLToPath(new URL("./ordinary-production-readback.ts", import.meta.url));
+		startStage(context, "executor binding");
 		prepareNetworkPolicyVerifier(context);
 		capture(context, "pnpm", ["--filter", "agent-infra", "--filter", "@agent-infra/production-action", "install", "--frozen-lockfile", "--ignore-scripts"],
 			{ cwd: context.env.GITHUB_WORKSPACE, env: { ...context.env, pnpm_config_registry: "https://registry.npmmirror.com" }, secret: true });
 		if (ordinaryDeploy || context.inputs.command === "verify")
 			context.env.AGENT_INFRA_ORDINARY_READBACK_VERIFY_ENTRY = entry;
 		if (context.selectedRevision && (ordinaryDeploy || context.inputs.command === "diff")) {
+			startStage(context, "deployment repository");
 			const values = JSON.parse(capture(context, "helm", ["get", "values", context.lane.release,
 				"-n", context.lane.helmHistoryNamespace, "--revision", String(context.selectedRevision), "-o", "json"], { secret: true }));
 			const activeReadback = values.ordinaryProductionReadback?.enabled === true;
@@ -1547,6 +1551,7 @@ async function connect(context: Context): Promise<void> {
 
 	const needs = sourceNeeds(context.inputs.command);
 	if (!needs.checkout) return;
+	startStage(context, "App source");
 	// Rollback gates validate the currently trusted enforcement code even when the target release predates it.
 	const checkoutSha = sourceCheckoutSha(context.inputs.command, sourceSha, context.env.GITHUB_SHA);
 	capture(context, process.execPath, [fileURLToPath(new URL("./source-checkout.ts", import.meta.url)), checkoutSha, context.source]);
@@ -2251,6 +2256,7 @@ async function historyReceiptVerifier(context: Context, pendingPath: string) {
 
 /** Observe the one common deploy/diff Helm template invocation using the existing values and identity. */
 function captureProductionDiff(context: Context) {
+	startStage(context, "diff");
 	const directory = mkdtempSync(join(context.work, "formal-render-"));
 	try {
 		const helm = capture(context, "/bin/sh", ["-c", "command -v helm"], { secret: true }).trim();
