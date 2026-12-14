@@ -437,9 +437,66 @@ test("Secret scan and PR Gate follow the run's single runner selection", () => {
   assert.deepEqual(workflow.jobs["secret-scan"].with, { linux: "${{ needs.ci-exemption.outputs.linux }}" });
   const gate = workflow.jobs["pr-gate"];
   assert.equal(gate["runs-on"], "${{ needs.ci-exemption.outputs.linux || 'ubuntu-24.04' }}");
-  assert.equal(gate.steps[0].with.ref, "${{ github.event.repository.default_branch }}");
-  const node = gate.steps.find((value) => value.uses?.startsWith("actions/setup-node@"));
+  assert.equal(gate["timeout-minutes"], 5);
+  assert.deepEqual(gate.permissions, { contents: "read", issues: "read", "pull-requests": "read" });
+  assert.deepEqual(gate.steps[0].with, {
+    ref: "${{ github.event.repository.default_branch }}",
+    "persist-credentials": false,
+  });
+});
+
+test("PR Gate does not download a Node setup action during job preparation", () => {
+  const gate = workflow.jobs["pr-gate"];
+  assert.equal(gate.steps.some((value) => /^actions\/setup-node@/i.test(value.uses)), false);
+});
+
+test("PR Gate selects the runner image's completed Node cache offline on self-hosted runners", async (t) => {
+  const gate = workflow.jobs["pr-gate"];
+  const node = gate.steps.find((value) => value.name === "Use cached Node.js on self-hosted runners");
+  assert(node);
   assert.equal(node.if, "runner.environment == 'self-hosted'");
+  assert(gate.steps.indexOf(node) < gate.steps.findIndex((value) => value.run?.startsWith("node ")));
+
+  const dockerfile = await fs.readFile("deploy/ci-runner/Dockerfile", "utf8");
+  const [, cacheRoot] = dockerfile.match(/^ENV RUNNER_TOOL_CACHE=(\S+)$/m);
+  const [, version] = dockerfile.match(/^ARG NODE_VERSION=(24\.\d+\.\d+)$/m);
+  assert(node.run.includes(cacheRoot));
+
+  for (const [scenario, binaryVersion, mode, complete, error] of [
+    ["valid", version, 0o755, true, null],
+    ["missing executable", null, 0, true, /missing or incomplete/],
+    ["non-executable", version, 0o644, true, /missing or incomplete/],
+    ["version mismatch", "24.0.0", 0o755, true, /expected v24\..*, got v24\.0\.0/],
+    ["missing completion marker", version, 0o755, false, /missing or incomplete/],
+  ]) {
+    await t.test(scenario, async (scenarioTest) => {
+      const dir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-gate-cache-"));
+      scenarioTest.after(() => fs.rm(dir, { recursive: true, force: true }));
+      const bin = path.join(dir, "node", version, "x64", "bin");
+      const githubPath = path.join(dir, "github-path");
+      const pathTrap = path.join(dir, "path-trap");
+      const unexpected = path.join(dir, "unexpected-command");
+      await fs.mkdir(bin, { recursive: true });
+      await fs.mkdir(pathTrap);
+      await fs.writeFile(githubPath, "");
+      await fs.writeFile(unexpected, "");
+      for (const name of ["curl", "wget", "node"]) {
+        await fs.writeFile(path.join(pathTrap, name), '#!/bin/bash\nprintf "%s\\n" "$0" >> "$UNEXPECTED_COMMAND"\nexit 99\n', { mode: 0o755 });
+      }
+      if (complete) await fs.writeFile(path.join(bin, "..") + ".complete", "");
+      if (binaryVersion) {
+        await fs.writeFile(path.join(bin, "node"), `#!/bin/bash\n[[ "$*" == --version ]] || exit 99\nprintf 'v${binaryVersion}\\n'\n`, { mode });
+      }
+
+      const run = exec("/bin/bash", ["--noprofile", "--norc", "-eo", "pipefail", "-c", node.run.replaceAll(cacheRoot, dir)], {
+        env: { GITHUB_PATH: githubPath, PATH: pathTrap, RUNNER_TOOL_CACHE: pathTrap, UNEXPECTED_COMMAND: unexpected },
+      });
+      if (error) await assert.rejects(run, { code: 1, stderr: error });
+      else await run;
+      assert.equal(await fs.readFile(githubPath, "utf8"), error ? "" : `${bin}\n`);
+      assert.equal(await fs.readFile(unexpected, "utf8"), "");
+    });
+  }
 });
 
 test("Docker and kind run on hosted Ubuntu in both routing modes", () => {
