@@ -39,8 +39,10 @@ if [[ "$profile" == kubectl ]]; then
 fi
 
 if [[ "$profile" != directory-tls && "$profile" != kubectl-pnpm ]]; then
+	# GitHub release assets resume across attempts; the cluster's GitHub route can drop to ~10 KB/s (#5590).
+	github_limits=(600 0 0 8)
 	fetch https://api.github.com/repos/cli/cli/releases/assets/679195621 \
-		4c806978ffce1cec70853302a56d70ac6da4f19bae7adca4e1a8ab00633dd91d "$tools/download/gh.tgz"
+		4c806978ffce1cec70853302a56d70ac6da4f19bae7adca4e1a8ab00633dd91d "$tools/download/gh.tgz" "${github_limits[@]}"
 	tar -xzf "$tools/download/gh.tgz" -C "$tools/bin" --strip-components=2 gh_2.103.3_linux_amd64/bin/gh
 
 	if [[ "$profile" == receiver ]]; then
@@ -50,12 +52,13 @@ if [[ "$profile" != directory-tls && "$profile" != kubectl-pnpm ]]; then
 		exit 0
 	fi
 
-	fetch https://get.helm.sh/helm-v3.18.5-linux-amd64.tar.gz \
+	# Huawei Cloud mirrors get.helm.sh byte for byte and is local to the cluster; the SHA-256 stays the official one.
+	fetch https://mirrors.huaweicloud.com/helm/v3.18.5/helm-v3.18.5-linux-amd64.tar.gz \
 		9879bf9c471cdecbbee5ee17cf1de1849b0ffd12871ea01f17ede6861d7134f5 "$tools/download/helm.tgz"
 	tar -xzf "$tools/download/helm.tgz" -C "$tools/bin" --strip-components=1 linux-amd64/helm
 
 	fetch https://api.github.com/repos/databus23/helm-diff/releases/assets/589788383 \
-		504e99410611daa70702362e1b10dc74929df8a912cb3f6b5d21d1ee9d0cb7d9 "$tools/download/helm-diff.tgz"
+		504e99410611daa70702362e1b10dc74929df8a912cb3f6b5d21d1ee9d0cb7d9 "$tools/download/helm-diff.tgz" "${github_limits[@]}"
 	tar -xzf "$tools/download/helm-diff.tgz" -C "$tools/helm-plugins" diff/plugin.yaml diff/bin/diff
 fi
 

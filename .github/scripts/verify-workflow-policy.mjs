@@ -251,6 +251,9 @@ const deploySetupSteps = [
   TRUSTED_EXECUTOR_BOOTSTRAP,
   {name: "Install deploy tools", run: "bash deploy/ack/install-deploy-tools.sh"},
 ];
+// The production deploy jobs let a slow executor archive finish and abort only on a stall (#5590).
+const DEPLOY_EXECUTOR_BOOTSTRAP = {...TRUSTED_EXECUTOR_BOOTSTRAP, run: TRUSTED_EXECUTOR_BOOTSTRAP.run.replace(
+  "--connect-timeout 10 --max-time 60 --retry 3", "--connect-timeout 10 --speed-limit 4096 --speed-time 60 --max-time 1800 --retry 3")};
 const deployReceiptStep = (phase) => ({
   name: `Upload ${phase} receipt`,
   ...(phase === "plan" && {id: "plan_receipt"}),
@@ -260,12 +263,12 @@ const deployReceiptStep = (phase) => ({
 });
 const DEPLOY_STEPS = {
   plan: [
-    deploySetupSteps[0],
+    DEPLOY_EXECUTOR_BOOTSTRAP,
     { name: "Install deploy tools", if: "inputs.command != 'receiver-permission-check'", run: "bash deploy/ack/install-deploy-tools.sh" },
     {name: "Plan", id: "plan", uses: "./deploy/ack/production-action", with: {phase: "plan"}, env: {...DEPLOY_INPUT_ENV, ACK_4438_ISOLATION_CHECKPOINT: "${{ inputs.receiver_isolation_checkpoint }}"}},
     deployReceiptStep("plan"),
   ],
-  apply: [...deploySetupSteps, {
+  apply: [DEPLOY_EXECUTOR_BOOTSTRAP, deploySetupSteps[1], {
     name: "Apply",
     uses: "./deploy/ack/production-action",
     with: {phase: "apply"},
