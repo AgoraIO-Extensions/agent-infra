@@ -50,10 +50,60 @@ RoleBinding 的准入与读权限，再配置同槽位既有准入的窄范围�
 Ingress 控制器的 TCP 8080 并禁止站点外联。run UUID 用于证据关联。发起实际普通 Web 验收前，从候选
 Sandbox 正向核实访问，从规则外来源核实拒绝。部署验证端按系统 TLS 信任链核对 hostname 和实际实例。
 
+## 准备短期 operator
+
+原 ACK 预览安装者从已审合的公共源码执行本节，沿工作流的具名站点供应边界和[工程 Spec §11.5](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#115-browser-capability-边界)的隔离候选只读范围。
+先确认同槽位写队列空闲，核对实际 `kube-system` UID、工作负载 namespace UID、原安装者和实际入口来源。
+使用 Node.js 24、kubectl 与 OpenSSL。为本次安装选择尚不存在的 private inbox 子目录。
+
+```bash
+umask 077
+node deploy/ack/preview-browser-acceptance-control.ts reserve-operator "$slot" "$operator_dir"
+```
+
+命令只输出新用户名。用该名称和已核实来源完成该槽位私有配置的批准流程。
+在 private inbox 根目录创建 0600 的独立登记 `$operator_registration`，在原登记字段上增加
+`issuerUser`（原获准安装者在 Kubernetes `auth whoami` 中的用户名），并填写本次实际
+`namespaceUid`。原 configure/revoke 登记使用同一组字段，省略 `issuerUser`。
+
+```bash
+export AGENT_INFRA_KUBECONFIG
+node deploy/ack/preview-browser-acceptance-control.ts prepare-operator "$slot" "$lane_root" "$private_sha" \
+  "$operator_registration" "$input_descriptor" "$operator_dir"
+node deploy/ack/preview-browser-acceptance-control.ts configure "$slot" "$lane_root" "$private_sha" \
+  "$registration" "$input_descriptor" "$operator_dir"
+```
+
+p1 的两条命令都省略 `"$input_descriptor"`。p2–p5 使用原预装 0600 描述文件，额外比对原安装者用户名及组的摘要。
+安装者的 kubeconfig 用于读取绑定和提交 Kubernetes 原生客户端 CSR。新身份只有 CN，签发请求为两小时。
+准备命令固定私有 main、实际集群、namespace UID、原安装 ID、已核实来源与发行者，检查该用户名和
+`system:authenticated` 的已有授权，随后比对 CSR 的 UID、修订、CSR 字节与 signer 并审批。
+只采纳 API 返回的匹配客户端证书，并用其独立 kubeconfig 执行 `auth whoami` 和授权复核。
+配置后本身份只具名 GET 目标 namespace，writer 部署后才可读取具名 fixture 和唯一状态记录。
+配置及取证检查非 fixture Secret、Deployment 写入和跨槽读取的授权拒绝。授权规则回读不完整时命令失败。
+
+同一目录保留请求、CSR UID、审批和证书回执。生成的目录为 0700，文件为 0600。
+`operator.json` 为取证使用的 kubeconfig。回执包含实际证书起止时间与指纹，证书可用时间以回读为准。
+若创建或审批响应未知，沿完全相同的参数复跑原准备命令。命令回读原对象，未找到原对象时报告未知。
+批准的对象等待 signer 时报告 `PREVIEW_BROWSER_OPERATOR_SIGNING_PENDING`。保留原对象与本机回执，
+由同一发布维护者查明未完成的签发或审批。原目录不能用于重新创建、换槽或延长有效期。
+
+验收后先按原 `revoke` 命令撤销站点并移除读绑定，再使用同一目标核验撤销或过期。
+
+```bash
+node deploy/ack/preview-browser-acceptance-control.ts check-retired-operator "$slot" "$lane_root" "$private_sha" \
+  "$operator_registration" "$input_descriptor" "$operator_dir"
+```
+
+p1 省略 `"$input_descriptor"`。证书未到期时会使用原 operator 认证并核对已撤的权限。过期时按原回执核对有效期，
+同时回读原绑定已撤。Kubernetes 客户端证书的认证持续至到期。保留脱敏回执后，由发布维护者按本地凭据规程
+清理本次 inbox 目录独占的密钥和 kubeconfig。原 kubeconfig、原发行者、预装描述文件及其他安装不在清理范围内。
+
 ## 具名 operator 证据
 
 部署时为登记的 operator 绑定同槽位 `browser-acceptance-site-reader` Role。安装命令提供该槽位具名
 namespace 的最小读取权限。使用可信的公有源码 checkout 和此只读身份。
+短期 operator 使用上一步目录中的 `operator.json`。
 
 ```bash
 node deploy/ack/preview-browser-acceptance-evidence.ts p2 /absolute/path/kubeconfig /absolute/path/evidence.jsonl

@@ -7,16 +7,18 @@ import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import { labelsSatisfySelectorV1 } from "../../packages/platform-core/src/workload-network-policy.ts";
 import { browserSiteName, ownedBrowserSiteObject, validateBrowserSiteIngress, type BrowserSiteProjection } from "./preview-browser-acceptance-site.ts";
+import { reviewOperatorAccess, verifyOperatorIdentity } from "./preview-browser-operator-access.ts";
+import { isReservedBrowserOperator } from "./preview-browser-operator.ts";
 import { previewNamespace, previewSlot } from "./preview-slot.ts";
 
 const invalid = "PREVIEW_BROWSER_SITE_UNVERIFIED";
 const podName = browserSiteName + "-0";
 const maxLog = 1024 * 1024;
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
-type Kube = (args: string[]) => string;
+type Kube = (args: string[], input?: string) => string;
 type Binding = BrowserSiteProjection["binding"] & { revision: number };
 export type BrowserSiteEvidence = {
-	binding: Binding; podUid: string; instance: string; expiresAt: string; runs: BrowserSiteProjection["runs"];
+	binding: Binding; podUid: string; instance: string; expiresAt: string; runs: BrowserSiteProjection["runs"]; operatorUser?: string;
 };
 
 function verifyBrowserIsolation(site: BrowserSiteProjection, labels: Record<string, string>, kube: Kube) {
@@ -206,7 +208,8 @@ export async function verifyPreviewBrowserSite(site: BrowserSiteProjection, revi
 	validateBrowserSiteIngress(site, finalRoute, true);
 	assert(isolationUid === verifyBrowserIsolation(site, installed.pod.labels, kube) &&
 		isDeepStrictEqual(installed.pod, installedPod(binding, kube)), invalid);
-	return { ...evidence, podUid: installed.pod.uid, instance: installed.instance };
+	return { ...evidence, podUid: installed.pod.uid, instance: installed.instance,
+		...(isReservedBrowserOperator(site.operatorUser) && { operatorUser: site.operatorUser }) };
 }
 
 export function readPreviewBrowserEvidence(selected: string, kube: Kube) {
@@ -221,6 +224,12 @@ export function readPreviewBrowserEvidence(selected: string, kube: Kube) {
 	const proof: BrowserSiteEvidence = JSON.parse(field("browserSite"));
 	assert(proof.binding.slot === slot && proof.binding.namespace === namespace && proof.binding.revision === Number(field("revision")) &&
 		proof.binding.sourceSha === field("sourceSha") && proof.instance && proof.podUid, invalid);
+	if (proof.operatorUser !== undefined) {
+		assert(isReservedBrowserOperator(proof.operatorUser), invalid);
+		verifyOperatorIdentity(kube, proof.operatorUser);
+		reviewOperatorAccess(kube, slot, "deployed");
+		assert(kube(["get", "namespace", namespace, "-o", "jsonpath={.metadata.uid}"]).trim() === proof.binding.namespaceUid, invalid);
+	}
 	const { rows } = readEvidence(proof, kube);
 	assert(isDeepStrictEqual(object.metadata, marker().metadata), invalid);
 	return rows;
@@ -230,8 +239,8 @@ if (import.meta.main) {
 	try {
 		const [slot, kubeconfig, output] = process.argv.slice(2);
 		assert(process.argv.length === 5 && slot && kubeconfig && isAbsolute(kubeconfig) && output && isAbsolute(output), invalid);
-		const kube = (args: string[]) => execFileSync("kubectl", ["--kubeconfig", kubeconfig, "--request-timeout=15s", ...args], {
-			encoding: "utf8", maxBuffer: maxLog + 64 * 1024, timeout: 20_000, stdio: ["ignore", "pipe", "pipe"],
+		const kube: Kube = (args, input) => execFileSync("kubectl", ["--kubeconfig", kubeconfig, "--request-timeout=15s", ...args], {
+			input, encoding: "utf8", maxBuffer: maxLog + 64 * 1024, timeout: 20_000, stdio: ["pipe", "pipe", "pipe"],
 		});
 		const rows = readPreviewBrowserEvidence(slot, kube);
 		writeFileSync(output, rows.map(row => JSON.stringify(row)).join("\n") + "\n", { flag: "wx", mode: 0o600 });
