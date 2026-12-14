@@ -327,7 +327,13 @@ Summary 和 Artifact `deploy-plan-receipt-*`、`deploy-apply-receipt-*` 记录�
 Apply 只运行 Plan 输出 `executor_sha` 记录的执行器提交，不一致时以 `DEPLOY_EXECUTOR_CHANGED` 拒绝。
 `diff` 与 `deploy` 还记录部署入口在比较或写入前的内部 Registry 核对：每个渲染 digest 的镜像名（不含
 Registry 主机）、digest 与状态；任一 digest 缺失时该步骤失败，不写集群。`deploy` 与 `status` 记录本 lane
-ImageCache 按状态的计数；部署不等待缓存 Ready。
+ImageCache 按状态的库存计数。生产 `deploy` 在 Helm 升级前有限预热，选组、轮询预算和停止条件见
+[工作流 Spec §10.3](../../docs/architecture/SPEC-ai-native-development-workflow.md#103-生产部署执行器)。
+
+ImageCache Ready 记录缓存对象的就绪状态。Pod 实际命中按同一 Pod UID、精确镜像 digest 和启动事件核对，缺少证据时记为未知。
+业务就绪按现有 `verify` 与 `accept` 回执判断。严格缓存准入、来源与 digest 校验及非严格模式规则见
+[工作流 Spec §10.1](../../docs/architecture/SPEC-ai-native-development-workflow.md#101-ack-镜像缓存部署)。
+
 Apply 回执的 `secretBaseline.updated` 与 `removed` 记录相对 `.secrets/prod/` 的路径和 SHA-256。
 执行器生成镜像绑定时，回执另有 `imageBindings`，见[新版本的镜像绑定](#新版本的镜像绑定)；补齐保留模板发布时另有
 `retainedTemplates`，见[新版本的保留模板发布](#新版本的保留模板发布)。
