@@ -111,7 +111,10 @@ function *bindingList(kube: OperatorKube, kind: "ClusterRoleBinding" | "RoleBind
 			(version === undefined || result.metadata.resourceVersion === version), invalid);
 		version = result.metadata.resourceVersion;
 		for (const item of result.items) {
-			assert(item.kind === kind && item.apiVersion === rbac + "/v1" && typeof item.metadata?.name === "string" &&
+			// Native homogeneous lists can omit TypeMeta on individual items.
+			assert(item && (item.kind === undefined || item.kind === kind) &&
+				(item.apiVersion === undefined || item.apiVersion === rbac + "/v1") &&
+				typeof item.metadata?.name === "string" && item.metadata.name &&
 				(kind === "RoleBinding" ? typeof item.metadata.namespace === "string" : item.metadata.namespace === undefined) &&
 				(item.subjects === undefined || Array.isArray(item.subjects)), invalid);
 			yield item;

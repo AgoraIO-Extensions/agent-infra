@@ -16,6 +16,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { parsePreviewBrowserSite } from "../deploy/ack/preview-browser-acceptance-site.ts";
 import { prepareBrowserOperator } from "../deploy/ack/preview-browser-operator.ts";
+import { auditOperatorBindings } from "../deploy/ack/preview-browser-operator-access.ts";
 
 const command = "deploy/ack/preview-browser-acceptance-control.ts";
 
@@ -183,8 +184,20 @@ function fixture(t) {
 				items: inherited,
 			});
 		}
-		if (args[0] === "get" && args[1].startsWith("certificatesigningrequests."))
+		if (
+			args[0] === "get" &&
+			args[1].startsWith("certificatesigningrequests.")
+		) {
+			if (csr && mode.failFirstRead) {
+				mode.failFirstRead = false;
+				throw new Error("fixture lost first read");
+			}
+			if (csr && mode.replaceOnFirstRead) {
+				mode.replaceOnFirstRead = false;
+				csr.metadata.uid = namespaceUid;
+			}
 			return csr ? JSON.stringify(csr) : "";
+		}
 		if (
 			args[2]?.includes("accessreviews") ||
 			args[2]?.includes("selfsubjectrulesreviews")
@@ -221,6 +234,8 @@ function fixture(t) {
 		}
 		if (args[0] === "replace" && args[2].endsWith("/approval")) {
 			approvalCount++;
+			if (mode.lostBeforeApproval)
+				throw new Error("fixture lost approval request");
 			const body = JSON.parse(input);
 			assert.equal(body.metadata.uid, csrUid);
 			assert.equal(body.metadata.resourceVersion, "2");
@@ -357,6 +372,159 @@ ${extensions}`,
 	]);
 }
 
+test("native RBAC lists omit item types and preserve original named grants", (t) => {
+	const data = fixture(t);
+	const namespace = data.site.namespace;
+	const group = "rbac.authorization.k8s.io";
+	const fixtureName = "browser-acceptance-site";
+	const operator = `${namespace}-browser-acceptance-operator`;
+	const reader = `${fixtureName}-reader`;
+	const owner = {
+		apiVersion: "v1",
+		kind: "Namespace",
+		name: namespace,
+		uid: namespaceUid,
+	};
+	const subject = { apiGroup: group, kind: "User", name: data.user };
+	const reference = (kind, name) => ({ apiGroup: group, kind, name });
+	const managed = {
+		namespace,
+		uid: csrUid,
+		labels: { "app.kubernetes.io/managed-by": "agent-infra-preview-writer" },
+		ownerReferences: [owner],
+	};
+	const basic = {
+		metadata: { name: "system:basic-user" },
+		roleRef: reference("ClusterRole", "system:basic-user"),
+		subjects: [
+			{ apiGroup: group, kind: "Group", name: "system:authenticated" },
+		],
+	};
+	const clusterGrant = {
+		metadata: { name: operator },
+		roleRef: reference("ClusterRole", operator),
+		subjects: [subject],
+	};
+	const readerGrant = {
+		metadata: { name: reader, ...managed },
+		roleRef: reference("Role", reader),
+		subjects: [subject],
+	};
+	const otherGrant = {
+		...readerGrant,
+		subjects: [{ ...subject, name: "other-user" }],
+	};
+	const rule = (apiGroup, resources, name) => ({
+		apiGroups: [apiGroup],
+		resources,
+		resourceNames: [name],
+		verbs: ["get"],
+	});
+	const rules = [
+		rule("", ["pods", "pods/log"], `${fixtureName}-0`),
+		rule("apps", ["statefulsets"], fixtureName),
+		rule("", ["secrets"], "preview-slot-status"),
+	];
+	const lists = {
+		clusterrolebindings: { kind: "ClusterRoleBindingList", items: [basic] },
+		rolebindings: { kind: "RoleBindingList", items: [otherGrant] },
+	};
+	const objects = {
+		"system:basic-user": {
+			kind: "ClusterRole",
+			metadata: { name: "system:basic-user" },
+			rules: [
+				{
+					verbs: ["create"],
+					apiGroups: ["authentication.k8s.io"],
+					resources: ["selfsubjectreviews"],
+				},
+			],
+		},
+		[operator]: {
+			kind: "ClusterRole",
+			metadata: { name: operator },
+			rules: [rule("", ["namespaces"], namespace)],
+		},
+		[reader]: { kind: "Role", metadata: { name: reader, ...managed }, rules },
+	};
+	const kube = (args) => {
+		assert.deepEqual(args.slice(0, 2), ["get", "--raw"]);
+		const name = args[2].split("/").at(-1).split("?")[0];
+		return JSON.stringify({
+			apiVersion: rbac,
+			metadata: { resourceVersion: "91" },
+			...(lists[name] ?? objects[name]),
+		});
+	};
+	assert.equal(auditOperatorBindings(kube, "p2", data.user), "unbound");
+	lists.clusterrolebindings.items.push(clusterGrant);
+	assert.equal(
+		auditOperatorBindings(kube, "p2", data.user, namespaceUid),
+		"configured",
+	);
+	lists.rolebindings.items.push(readerGrant);
+	assert.equal(
+		auditOperatorBindings(kube, "p2", data.user, namespaceUid),
+		"deployed",
+	);
+	basic.kind = "RoleBinding";
+	assert.throws(
+		() => auditOperatorBindings(kube, "p2", data.user, namespaceUid),
+		/ACCESS_UNVERIFIED/u,
+	);
+	basic.kind = "ClusterRoleBinding";
+	readerGrant.apiVersion = "rbac.authorization.k8s.io/v1beta1";
+	assert.throws(
+		() => auditOperatorBindings(kube, "p2", data.user, namespaceUid),
+		/ACCESS_UNVERIFIED/u,
+	);
+	readerGrant.apiVersion = rbac;
+	rules.push(rule("", ["secrets"], "*"));
+	assert.throws(
+		() => auditOperatorBindings(kube, "p2", data.user, namespaceUid),
+		/ACCESS_UNVERIFIED/u,
+	);
+});
+
+test("a successful create response pins its UID before the first read", async (t) => {
+	for (const scenario of ["failFirstRead", "replaceOnFirstRead"]) {
+		const data = fixture(t);
+		data.mode[scenario] = true;
+		await assert.rejects(data.run());
+		const pin = JSON.parse(readFileSync(join(data.dir, "csr.json"), "utf8"));
+		assert.equal(pin.uid, csrUid);
+		assert.equal(pin.resourceVersion, "2");
+		data.csr.metadata.uid = namespaceUid;
+		await assert.rejects(data.run(), /OPERATOR_INVALID/u);
+		assert.equal(data.approvals, 0);
+	}
+});
+
+test("a signed CSR with a public marker cannot stand in for this command's approval", async (t) => {
+	const data = fixture(t);
+	data.mode.lostCreate = true;
+	await assert.rejects(data.run(), /CREATE_OUTCOME_UNKNOWN/u);
+	data.csr.status = {
+		conditions: [
+			{
+				type: "Approved",
+				status: "True",
+				reason: "PreviewBrowserAcceptanceOperator",
+				message:
+					data.csr.metadata.annotations[
+						"agent-infra.agora.io/browser-operator-binding"
+					],
+				lastUpdateTime: new Date().toISOString(),
+			},
+		],
+	};
+	data.sign();
+	await assert.rejects(data.run(), /CSR_REJECTED/u);
+	assert.equal(data.approvals, 0);
+	assert.equal(existsSync(join(data.dir, "operator.json")), false);
+});
+
 test("an unknown create and approval are reconciled once against the exact native request", async (t) => {
 	const data = fixture(t);
 	data.mode.lostCreate = true;
@@ -376,9 +544,24 @@ test("an unknown create and approval are reconciled once against the exact nativ
 	assert.equal(receipt.resourceVersion, "4");
 	assert.equal(receipt.fingerprint, new X509Certificate(cert).fingerprint256);
 	assert.equal(receipt.binding.user, data.user);
+	assert.deepEqual(receipt.approval.approver, issuer);
+	assert.equal(receipt.approval.uid, csrUid);
+	assert.equal(receipt.approval.resourceVersion, "2");
+	assert.equal(receipt.approval.id, data.csr.status.conditions[0].message);
+	assert.equal(lstatSync(join(data.dir, "approval.json")).mode & 0o777, 0o600);
 	assert.equal(lstatSync(join(data.dir, "operator.json")).mode & 0o777, 0o600);
 	assert.equal(data.creates, 1);
 	assert.equal(data.approvals, 1);
+});
+
+test("an unconfirmed approval with no matching result stays unknown without another PUT", async (t) => {
+	const data = fixture(t);
+	data.mode.lostBeforeApproval = true;
+	await assert.rejects(data.run(), /APPROVAL_OUTCOME_UNKNOWN/u);
+	data.mode.lostBeforeApproval = false;
+	await assert.rejects(data.run(), /APPROVAL_OUTCOME_UNKNOWN/u);
+	assert.equal(data.approvals, 1);
+	assert.equal(existsSync(join(data.dir, "operator.json")), false);
 });
 
 test("the prepared privilege and provenance fences reject before CSR writes", async (t) => {

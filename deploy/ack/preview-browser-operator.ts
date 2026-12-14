@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, X509Certificate } from "node:crypto";
+import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomUUID, X509Certificate } from "node:crypto";
 import { closeSync, constants, fsyncSync, lstatSync, mkdirSync, openSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, normalize } from "node:path";
@@ -147,13 +147,32 @@ export async function prepareBrowserOperator(
 	const previous = await local(intentPath);
 	const pinPath = join(directory, "csr.json");
 	const previousPin = await local(pinPath);
+	const approvalPath = join(directory, "approval.json");
+	const previousApproval = await local(approvalPath);
 	const intent = previous ? JSON.parse(previous.toString()) : { binding, started: Date.now() };
 	assert(isDeepStrictEqual(intent.binding, binding) && Number.isSafeInteger(intent.started) &&
 		intent.started <= Date.now() && intent.started + approvalWindowMs + lifetimeSeconds * 1000 <= Date.parse(site.expiresAt), invalid);
 	const mark = sha(JSON.stringify(intent));
 	const spec = { request, signerName: signer, expirationSeconds: lifetimeSeconds, usages: ["client auth"] };
 	const desired = { apiVersion, kind: "CertificateSigningRequest", metadata: { name: user, annotations: { [annotation]: mark } }, spec };
-	const pin = previousPin && JSON.parse(previousPin.toString());
+	type CsrPin = { uid: string; resourceVersion: string; mark: string };
+	type ApprovalIntent = { uid: string; resourceVersion: string; approver: typeof issuer; id: string; time: string };
+	let pin: CsrPin | undefined = previousPin && JSON.parse(previousPin.toString());
+	let approvalIntent: ApprovalIntent | undefined = previousApproval && JSON.parse(previousApproval.toString());
+	assert(!pin || (previous && uuid.test(pin.uid) && typeof pin.resourceVersion === "string" &&
+		pin.resourceVersion && pin.mark === mark), invalid);
+	if (approvalIntent) {
+		assert(pin && approvalIntent.uid === pin.uid && typeof approvalIntent.resourceVersion === "string" &&
+			approvalIntent.resourceVersion && uuid.test(approvalIntent.id) &&
+			isDeepStrictEqual(approvalIntent.approver, issuer) &&
+			Date.parse(approvalIntent.time) >= intent.started - 1000 &&
+			Date.parse(approvalIntent.time) <= intent.started + approvalWindowMs, invalid);
+	}
+	const rememberCsr = (metadata: { uid: string; resourceVersion: string }) => {
+		const saved = { uid: metadata.uid, resourceVersion: metadata.resourceVersion, mark };
+		save(pinPath, JSON.stringify(saved));
+		return saved;
+	};
 	const ensureWindow = () => assert(Date.now() < intent.started + approvalWindowMs, "PREVIEW_BROWSER_OPERATOR_APPROVAL_WINDOW_CLOSED");
 	function verifyCsr(csr: any, uid?: string) {
 		const metadata = csr?.metadata;
@@ -167,12 +186,14 @@ export async function prepareBrowserOperator(
 			actual?.username === issuer.username && (actual.uid ?? "") === (issuer.uid ?? "") &&
 			isDeepStrictEqual(actual.groups ?? [], issuer.groups ?? []) && isDeepStrictEqual(actual.extra ?? {}, issuer.extra ?? {}) &&
 			Object.entries(spec).every(([name, value]) => isDeepStrictEqual(actual[name], value)), invalid);
+	}
+	function verifyApproval(csr: any) {
 		const conditions = csr.status?.conditions ?? [];
 		assert(Array.isArray(conditions) && conditions.length <= 1 && conditions.every((condition: any) =>
 			condition.type === "Approved" && condition.status === "True" && condition.reason === reason &&
-			condition.message === mark && Number.isFinite(Date.parse(condition.lastUpdateTime)) &&
-			Date.parse(condition.lastUpdateTime) >= intent.started - 1000 &&
-			Date.parse(condition.lastUpdateTime) <= intent.started + approvalWindowMs) &&
+			approvalIntent && csr.metadata.resourceVersion !== approvalIntent.resourceVersion &&
+			condition.message === approvalIntent.id &&
+			Math.floor(Date.parse(condition.lastUpdateTime) / 1000) === Math.floor(Date.parse(approvalIntent.time) / 1000)) &&
 			(!csr.status?.certificate || conditions.length === 1), "PREVIEW_BROWSER_OPERATOR_CSR_REJECTED");
 		return conditions[0];
 	}
@@ -194,38 +215,46 @@ export async function prepareBrowserOperator(
 		}
 		const created = JSON.parse(response);
 		verifyCsr(created);
+		pin = rememberCsr(created.metadata);
+		verifyApproval(created);
 		csr = get();
-		verifyCsr(csr, created.metadata.uid);
 	}
 	assert(csr, "PREVIEW_BROWSER_OPERATOR_CSR_OUTCOME_UNKNOWN");
-	let approved = verifyCsr(csr, pin?.uid);
-	if (!pin) save(pinPath, JSON.stringify({ uid: csr.metadata.uid, resourceVersion: csr.metadata.resourceVersion, mark }));
-	else assert(pin.mark === mark && pin.resourceVersion, invalid);
-	const uid = csr.metadata.uid;
-	if (!approved) {
+	verifyCsr(csr, pin?.uid);
+	pin ??= rememberCsr(csr.metadata);
+	const uid = pin.uid;
+	if (!verifyApproval(csr)) {
+		assert(!approvalIntent, "PREVIEW_BROWSER_OPERATOR_APPROVAL_OUTCOME_UNKNOWN");
 		ensureWindow();
 		fence();
 		assert(isDeepStrictEqual(issuerIdentity(kube, expectedIssuer), issuer), invalid);
 		verifyUnboundOperator(kube, site.slot, user);
 		csr = get();
-		approved = verifyCsr(csr, uid);
-		if (!approved) {
-			ensureWindow();
-			const approval = { type: "Approved", status: "True", reason, message: mark, lastUpdateTime: new Date().toISOString() };
-			// The native approval PUT tests the resourceVersion of the exact validated object.
-			let response: string;
-			try {
-				response = kube(["replace", "--raw", csrPath + "/approval", "-f", "-"],
-					JSON.stringify({ ...csr, status: { conditions: [approval] } }));
-			} catch {
-				throw new Error("PREVIEW_BROWSER_OPERATOR_APPROVAL_OUTCOME_UNKNOWN");
-			}
-			assert(verifyCsr(JSON.parse(response), uid), invalid);
+		verifyCsr(csr, uid);
+		assert(!verifyApproval(csr), invalid);
+		ensureWindow();
+		approvalIntent = {
+			uid, resourceVersion: csr.metadata.resourceVersion, approver: issuer, id: randomUUID(),
+			time: new Date(Math.floor(Date.now() / 1000) * 1000).toISOString(),
+		};
+		// Persist the unique approval intent before the one permitted resourceVersion-conditional PUT.
+		save(approvalPath, JSON.stringify(approvalIntent));
+		const approval = { type: "Approved", status: "True", reason, message: approvalIntent.id, lastUpdateTime: approvalIntent.time };
+		let response: string;
+		try {
+			response = kube(["replace", "--raw", csrPath + "/approval", "-f", "-"],
+				JSON.stringify({ ...csr, status: { conditions: [approval] } }));
+		} catch {
+			throw new Error("PREVIEW_BROWSER_OPERATOR_APPROVAL_OUTCOME_UNKNOWN");
 		}
+		const updated = JSON.parse(response);
+		verifyCsr(updated, uid);
+		assert(verifyApproval(updated), invalid);
 	}
 	csr = get();
-	approved = verifyCsr(csr, uid);
-	assert(approved && csr.status?.certificate, "PREVIEW_BROWSER_OPERATOR_SIGNING_PENDING");
+	verifyCsr(csr, uid);
+	const approved = verifyApproval(csr);
+	assert(approved && approvalIntent && csr.status?.certificate, "PREVIEW_BROWSER_OPERATOR_SIGNING_PENDING");
 
 	const certificate = Buffer.from(csr.status.certificate, "base64");
 	assert(/^-----BEGIN CERTIFICATE-----\r?\n[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----\s*$/u.test(certificate.toString()), invalid);
@@ -252,7 +281,7 @@ export async function prepareBrowserOperator(
 	verifyOperatorIdentity(reader, user);
 	reviewOperatorAccess(reader, site.slot, "unbound");
 	fence();
-	const receipt = JSON.stringify({ binding, csrUid: uid, resourceVersion: csr.metadata.resourceVersion, approved,
+	const receipt = JSON.stringify({ binding, csrUid: uid, resourceVersion: csr.metadata.resourceVersion, approved, approval: approvalIntent,
 		signer, certificateIssuer: cert.issuer, fingerprint: cert.fingerprint256, validFrom, validTo, configHash: sha(config) });
 	const receiptPath = join(directory, "receipt.json");
 	const saved = await local(receiptPath);
