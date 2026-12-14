@@ -31,25 +31,26 @@ node scripts/dev-preflight.mjs plan
 按 receipt 的 `required` 执行检查，记录 `sourceSha` 和 `skipped` 中每项的 reason。
 跳过的项目不能作为通过证据。常用情形如下。
 
-- 改动全部是计划识别的 Markdown（`README.md`、`AGENTS.md` 以及 `.github/`、`docs/`、`deploy/` 下的 Markdown）时，
+- 改动全部符合[共享 Markdown 路径规则](../../scripts/markdown-files.mjs)时，
   仅要求空白检查、Markdown lint 和链接检查，`skipped` 为空。
-- 其他改动按实际路径和依赖选择检查，并列出相应的跳过项。比如加入角色 TOML 的文档 PR，仍须运行上述三项检查，
+- 其他改动按实际路径和依赖选择检查，并列出相应的跳过项。例如同时修改受检 Markdown 和角色 TOML，仍须运行上述三项检查，
   receipt 同时列出应用构建和本地 Docker 构建等跳过项。
 - 只改仓库脚本及其测试时，执行 `pnpm check`、针对性测试与 `pnpm test:meta`，类型检查、构建和 smoke 列为跳过项。
   脚本测试按实际加载的模块判断。`tests/` 下的 JavaScript 模块须加载 `scripts/` 或 `.github/scripts/`，
   其余只加载 Node 内置模块、第三方包和同类测试模块，并且只被同类测试或脚本加载。
   加载工作区包、`apps/`、`packages/` 或 `deploy/` 的模块，或被应用测试加载的测试，按应用测试处理。
 
-receipt 要求 Markdown 检查时，使用仓库根目录的命令。
+receipt 要求 Markdown 检查时，在仓库根目录执行下列命令。新 worktree 或锁文件变化后，先运行
+`pnpm install --frozen-lockfile` 安装链接检查所需的解析依赖。
 
 ```bash
 git diff --check
-npx --yes markdownlint-cli2@0.23.2 README.md AGENTS.md ".github/**/*.md" "docs/**/*.md"
+npx --yes markdownlint-cli2@0.23.2
 npx --yes --package=markdown-link-check@3.15.0 -c \
   "node .github/scripts/check-markdown-links.mjs \"\$(command -v markdown-link-check)\""
 ```
 
-两条 Markdown 命令的默认路径如上。任务要求检查其他改动 Markdown 时，将相应路径纳入验证。
+预检和两项 Markdown 检查共用上述路径规则。链接检查验证本地目标。
 其余检查按 receipt 使用仓库的 `pnpm` 脚本和 [CI 的工作流检查命令](../../.github/workflows/ci.yml)。
 
 `pnpm docker:build` 用于本地排查镜像问题。纯文档 receipt 省略该命令，其他 receipt 把它列为跳过项。
