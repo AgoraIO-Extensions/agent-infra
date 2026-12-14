@@ -231,8 +231,8 @@ HEAD。这一步运行的是本地 `main` 里的 hook，所以本地 `main` 至�
 
 通知要等会话下一次有动作时才注入，已经停下的会话收不到。`--wake` 补上这一点：本轮给一个会话写了解除、复查或补登记通知，或需派评审、
 检查已结束的 PR 发现，或需要它处理的部署链发现（见上文 `deploy-<目标>`）时，按下一段 `state.mjs notify` 的规则给它排一条不带内容的唤醒，一轮每个会话最多一条；排唤醒失败记入本轮错误，
-由这个会话的下一条通知重排；未 resume 的唤醒不记入错误，由之后一轮的 Codex 唤醒一项报给人。唤醒排在 Codex 队列里期间状态变了，
-会话的 hook 注入的也只是当时的通知。
+重排条件取决于发送路径；未 resume 的唤醒不记入错误，由之后一轮的 Codex 唤醒一项报给人。排队期间状态变动时，
+会话的 hook 注入当时有效的通知。
 
 主会话之间用 `state.mjs notify` 传话，消息也写成负责会话的本地通知，不直接排进 Codex 线程：key 由发送方、Issue 和可选的
 `--key <话题>` 组成，同 key 的未读通知被新的替换，缺省 24 小时（`--ttl <小时>`，最长 168）后过期丢弃，因此内容按
@@ -240,8 +240,27 @@ HEAD。这一步运行的是本地 `main` 里的 hook，所以本地 `main` 至�
 `notify` 的通知和巡检按 Issue 负责关系发的通知记下它们关于哪些 Issue。`state.mjs own <n> --session <新会话> --force` 换掉负责会话时，原会话
 关于 #n 的未读通知转给新会话：只关于 #n 的从原会话移走，同时关于原会话其他 Issue 的两边都留；新会话自己发给原会话的不转回，留在原会话。
 命令输出的 `moved` 是转过去的条数；转交失败时负责关系照样生效，输出带 `moveError`。
-负责会话停着时，用 `codex queue --resume` 排一条不带通知内容的唤醒，写明入队时有几条未读通知，并带本次唤醒标记的 token。
-标记只由该唤醒开始的回合清除（`UserPromptSubmit` 的 prompt 带同一 token），旧唤醒的回合不清除新标记。唤醒仍在
+负责会话停着时，巡检与 `state.mjs notify` 共用一套规则。唤醒只包含入队时的未读条数、标记 token 和原有提示。
+
+- 本机标准安装的 macOS Orca 可直接用于唤醒，巡检进程可以在 Orca 外运行。先确认 Codex rollout 来自 Orca 主线程，再以线程 ID
+  执行 `orca agent show <线程 ID> --environment local --json`。Orca 1.4.309 返回 `agent_provider_id` 时，按固定格式
+  提取唯一 Orca 地址。用同一本机运行时按地址回读，确认聊天只有一个在场位置，且为本机 Codex chat。再只读核对 Orca
+  `agent-session-domain.db` 里的当前绑定。清空聊天可能保留历史别名，每次都重查当前绑定。发送使用 `orca agent send`
+  和 `--environment local`，每条 CLI 调用限时 5 秒。
+- 发送前找不到可确认的 Orca 聊天时，走原有 `codex queue --resume` 路径。已核实的 Orca 聊天正在跑回合时，由它的 hook
+  收取通知。没有匹配的本机应用或版本时也走 Codex 路径。
+
+Orca 唤醒的标记位于状态目录的 `notice-wakes/<Codex 线程 ID>.json`，以 `transport: "orca"` 标识。发送前写 `sending`，
+只有本次聊天的有效回执才更新为 `accepted`。受理后消息可能仍在 Orca 内等待。只有 `UserPromptSubmit` 收到同一 token 才确认消费并
+清除标记。普通 prompt 仍可取走未读通知。旧 token 保留新标记。
+
+核查 Orca 唤醒时，`refused` 表示明确拒绝，`unconfirmed` 或留存超过 5 分钟的 `sending` 表示结果未知。标记保留时间、Orca 聊天 ID
+以及可核实的请求 ID，通知仍按原期限保留。拿到请求 ID 时，可用 `orca agent wait <requestId> --timeout 5 --environment local --json`
+只读核查。没有请求 ID 时，在对应的聊天查看原唤醒 token 是否已出现。仍待确认时，在原会话开始普通回合即可让 hook 注入有效通知。
+只有独立确认唤醒已处理完或确实未受理，且发送已结束时，才可手动清理同一 token 的标记。Orca 路径上的标记不会因为 Codex 队列为空、
+发来新通知或旧通知过期而重排，也不会转投 Codex 队列。
+
+Codex 路径仍按原有规则管理唤醒标记。匹配同一 token 的回合会清除标记。唤醒仍在
 Codex 队列里（只读查询 `$CODEX_HOME/queue_1.sqlite`，不写入）时不再排第二条，不论等多久。`codex queue` 失败、超时或被杀时
 唤醒可能已经入队，标记保留为待核实；发送中途进程退出、超过 5 分钟的发送标记同样处理。`codex queue` 只在控制 socket
 （`$CODEX_HOME/app-server-control/app-server-control.sock`）存在时带 `--remote`；它以 0 退出、但 stderr 说明消息已入队而线程
