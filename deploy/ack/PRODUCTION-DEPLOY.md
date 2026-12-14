@@ -364,6 +364,48 @@ kubectl -n agent-infra-deployer get secret production-secret-baseline -o json |
   ' "$file" | cmp -s - "agent-infra/.secrets/prod/$file"
 ```
 
+### 生产失败阶段码
+
+生产 `deploy` 的 Plan 与 Apply 和独立 `accept` 在失败步骤中记录 `stageCode`。Summary 与 run 日志在原 `error codes` 后显示
+独立的 `stage code`。按下表找到失败边界，再用同一 run 和 attempt 的受保护日志核对具体原因。
+
+| 阶段码 | 核对项 |
+| --- | --- |
+| `DEPLOY_STAGE_INPUT` | 派发输入 |
+| `DEPLOY_STAGE_EXECUTOR` | 执行器源码、验证器依赖与 Plan 绑定 |
+| `DEPLOY_STAGE_CONNECTION` | 执行身份与部署凭据 |
+| `DEPLOY_STAGE_REPOSITORY` | 私有环境仓库提交、lane 配置与回读合同 |
+| `DEPLOY_STAGE_RELEASE` | Helm 历史、版本、发布回执与镜像绑定 |
+| `DEPLOY_STAGE_APP_SOURCE` | App 源码与依赖 |
+| `DEPLOY_STAGE_RENDER_INPUTS` | 渲染覆盖与模板发布 ID |
+| `DEPLOY_STAGE_RENDER` | `preflight-manifest` 调用与渲染结果 |
+| `DEPLOY_STAGE_IMAGE_CACHE` | ImageCache 选择与 Apply 写前复核 |
+| `DEPLOY_STAGE_PREFLIGHT_RESULTS` | 预检存储、`template-preflight.mjs` 缓存状态与现有证据 |
+| `DEPLOY_STAGE_MEASUREMENT` | 测量账本、工具与测量准备 |
+| `DEPLOY_STAGE_TEMPLATE_PREFLIGHT` | `deploy.sh preflight` |
+| `DEPLOY_STAGE_RETAINED_PREFLIGHT` | `deploy.sh preflight-retained` |
+| `DEPLOY_STAGE_RECOVERY_EVIDENCE` | 历史撤销回执与 Session 恢复证据 |
+| `DEPLOY_STAGE_GATE` | `deploy.sh gate`、Registry 核对与门禁回读 |
+| `DEPLOY_STAGE_DIFF` | Helm diff 准备、`deploy.sh diff`、Registry 核对与 diff 回读 |
+| `DEPLOY_STAGE_APPROVAL` | Plan 输出或 Apply 写前批准与来源复核 |
+| `DEPLOY_STAGE_BASELINE` | Secret 基准同步与验证 |
+| `DEPLOY_STAGE_RESULT_PUBLISH` | 预检结果或历史回执写入 |
+| `DEPLOY_STAGE_UPGRADE` | `deploy.sh deploy`、Registry 核对与 rollout 输出 |
+| `DEPLOY_STAGE_VERIFY` | `deploy.sh verify` 或实装核对 |
+| `DEPLOY_STAGE_REVISION` | 最终部署 revision 和版本回读 |
+| `DEPLOY_STAGE_PUBLICATION_RESUME` | 模板发布续做的原回执及恢复进度 |
+| `ACCEPT_STAGE_INPUT` | 授权材料与回执绑定输入 |
+| `ACCEPT_STAGE_RELEASE` | 当前实装版本与验收前后 revision |
+| `ACCEPT_STAGE_COMMAND` | `deploy.sh accept --task-api` 的进程退出 |
+| `ACCEPT_STAGE_RECEIPT` | 缺失、不可读、不匹配或总体结论不通过的业务回执 |
+| `ACCEPT_STAGE_NO_TEMPLATE_RESULTS` | 本次回执缺少四个标准模板的任何结论 |
+| `ACCEPT_STAGE_NO_SUBJECTS` | 有模板结论但已核验的业务主体数为零 |
+| `ACCEPT_STAGE_TEMPLATE_FAILED` | 已核验业务主体，但至少一个模板缺少通过证据 |
+| `DEPLOY_STAGE_LOG_STORAGE` | 专用日志 Secret 保存或权限 |
+
+验收结果按无模板结论、无已核验主体、模板失败的顺序分类。若同一回执同时缺少模板结论和主体，
+公开步骤记录 `ACCEPT_STAGE_NO_TEMPLATE_RESULTS`。请按同一次运行的受保护回执确定原 Task 受理状态，再决定如何接续。
+
 部署入口的原始输出保存在集群内，用运维 kubeconfig 读取：
 
 ```bash
