@@ -747,16 +747,51 @@ jobs:
           retention-days: 14
 
       - name: Verify native Codex recovery
+        id: codex_native_recovery
         if: ${{ needs.changes.outputs.runtime == 'true' }}
+        shell: bash
+        env:
+          SOURCE_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
-          docker run --rm --pull=never --network=none --read-only \
-            --user 1000:1000 --cap-drop=ALL --security-opt=no-new-privileges \
-            --tmpfs /tmp:rw,exec,size=256m,mode=1777 \
-            --env AGENT_INFRA_CODEX_NATIVE_TEST=1 \
-            --env PATH=/opt/codex/bin:/usr/local/bin:/usr/bin:/bin \
-            agent-infra-codex-native-test \
-            pnpm --filter @agent-infra/agent-runtime exec vitest run \
-            src/codex-native-recovery.test.ts --cache=false
+          set -euo pipefail
+          scratch="$(mktemp -d)"
+          trap 'rm -rf "$scratch"' EXIT
+          evidence="$RUNNER_TEMP/codex-native-recovery-evidence"
+          mkdir -p "$evidence"
+          touch "$scratch/snapshots.jsonl" "$scratch/native.sha256"
+          chmod 0622 "$scratch/snapshots.jsonl" "$scratch/native.sha256"
+          RECOVERY_SOURCE="$(git rev-parse HEAD)"
+          RECOVERY_IMAGE="$(docker image inspect agent-infra-codex-native-test --format '{{.Id}} {{.Os}} {{.Architecture}}' || true)"
+          status=125
+          if [[ "$RECOVERY_SOURCE" == "$SOURCE_COMMIT" && "$RECOVERY_IMAGE" =~ ^sha256:[0-9a-f]{64}\ linux\ amd64$ ]]; then
+            set +e
+            docker run --rm --pull=never --network=none --read-only \
+              --user 1000:1000 --cap-drop=ALL --security-opt=no-new-privileges \
+              --tmpfs /tmp:rw,exec,size=256m,mode=1777 \
+              --mount "type=bind,source=$scratch/snapshots.jsonl,target=/recovery-snapshots.jsonl" \
+              --mount "type=bind,source=$scratch/native.sha256,target=/recovery-native.sha256" \
+              --env AGENT_INFRA_CODEX_NATIVE_TEST=1 \
+              --env AGENT_INFRA_CODEX_RECOVERY_EVIDENCE=/recovery-snapshots.jsonl \
+              --env PATH=/opt/codex/bin:/usr/local/bin:/usr/bin:/bin \
+              "${RECOVERY_IMAGE%% *}" sh -ec '
+                sha256sum /opt/codex/bin/codex /opt/codex/share/release.json > /recovery-native.sha256
+                exec pnpm --filter @agent-infra/agent-runtime exec vitest run \
+                  src/codex-native-recovery.test.ts --cache=false
+              '
+            status=$?
+            set -e
+          fi
+          RECOVERY_EXIT="$status" RECOVERY_SOURCE="$RECOVERY_SOURCE" RECOVERY_IMAGE="$RECOVERY_IMAGE" \
+            node .github/scripts/codex-recovery-evidence.mjs "$scratch" "$evidence"
+
+      - name: Upload Codex recovery evidence
+        if: ${{ !cancelled() && steps.codex_native_recovery.outcome != 'skipped' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: codex-native-recovery-${{ github.event.pull_request.head.sha || github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/codex-native-recovery-evidence/recovery.json
+          if-no-files-found: error
+          retention-days: 14
 
       - name: Verify native Claude conformance in the pinned Linux image
         if: ${{ !cancelled() && needs.changes.outputs.runtime == 'true' && steps.native_test_image.outcome == 'success' }}
