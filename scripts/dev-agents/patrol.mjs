@@ -2423,6 +2423,7 @@ export async function patrol({
 	dir = stateDir(),
 	github = null,
 	codex = null,
+	orca,
 	checkout = repositoryRoot(fileURLToPath(new URL("../..", import.meta.url))),
 	diskPath = homedir(),
 	targets = DEPLOY_TARGETS,
@@ -2837,7 +2838,7 @@ export async function patrol({
 				return null;
 			}
 		};
-		const queuedWakes = new Set();
+		const queuedWakes = new Map();
 		const wakeErrors = [];
 		const wakeUp = (session) => {
 			let unread = 1;
@@ -2861,8 +2862,16 @@ export async function patrol({
 				status,
 				inTurn,
 				unread,
+				rollout: path,
+				orca,
 			});
-			if (result.woke) queuedWakes.add(session);
+			if (result.woke)
+				queuedWakes.set(session, {
+					session,
+					...(result.transport === "orca"
+						? { transport: result.transport, requestId: result.requestId }
+						: {}),
+				});
 			else if (result.failed)
 				wakeErrors.push(`wake → ${session}: ${result.reason}`);
 		};
@@ -2921,7 +2930,7 @@ export async function patrol({
 					!inTurn(session) &&
 					codex.inQueue(session) !== true
 				)
-					queuedWakes.add(session);
+					queuedWakes.set(session, { session });
 		const report = {
 			at: utcNow(now),
 			dryRun,
@@ -2937,7 +2946,7 @@ export async function patrol({
 			resolutions,
 			cleanup,
 			delivery: { ...delivery, notices },
-			wakes: [...queuedWakes].map((session) => ({ session })),
+			wakes: [...queuedWakes.values()],
 			takeover: pendingTakeovers(takeover?.requests).map(
 				({ session, reason, issues, dispatchedAt, thread }) => ({
 					session,
@@ -3010,7 +3019,7 @@ export function formatReport(report) {
 		);
 	for (const item of report.wakes ?? [])
 		lines.push(
-			`- ${report.dryRun ? "将唤醒" : "已唤醒"}会话 ${item.session}（不带内容，通知由它的 hook 注入）`,
+			`- ${report.dryRun ? "将唤醒" : item.transport === "orca" ? "Orca 已受理唤醒" : "已排唤醒"}会话 ${item.session}（不带内容，通知由它的 hook 注入）`,
 		);
 	for (const item of report.delivery.withdrawn ?? [])
 		lines.push(
@@ -3041,7 +3050,7 @@ const usage = `用法：node scripts/dev-agents/patrol.mjs [--refresh] [--wake] 
        node scripts/dev-agents/patrol.mjs --takeover-check <原会话 ID>
        node scripts/dev-agents/patrol.mjs --takeover-done <原会话 ID> <接替对话 ID>
   --refresh  先按开发 Harness 的刷新规则刷新脚本所在的 checkout（干净且停在 detached HEAD 或本地 main 时切到最新 main 的 detached HEAD），供下一轮使用。
-  --wake     负责会话停着且有新的需要它处理的通知（卡点解除、到复查时间、补登记提醒、需派评审、检查结束，或部署链失败、被取消、镜像未同步、需要 status 回读）时，用 \`codex queue --resume\` 排一条不带内容的唤醒，通知由它的 hook 注入；未能 resume 的 Codex Desktop 线程用 \`open "codex://threads/<线程 ID>"\` 打开一次。\`CODEX_BIN\` 可指定 codex 路径，\`CODEX_OPEN_BIN\` 可替换 \`open\`。
+  --wake     负责会话停着且有新通知需要处理时排一条不带内容的唤醒，由 hook 注入。已核实的本机 Orca chat 用 \`orca agent send\`；其余用 \`codex queue --resume\`。未能 resume 的 Codex Desktop 线程用 \`open "codex://threads/<线程 ID>"\` 打开一次。\`CODEX_BIN\` 可指定 codex 路径，\`CODEX_OPEN_BIN\` 可替换 \`open\`。
   --notify   需要人处理的事项通过该命令发送，消息从 stdin 传入；同一事项同一状态只发送一次。
   --dry-run  只输出发现、将写入与撤回的通知和将唤醒的会话，不写通知、不发送、不唤醒、不更新卡点和接替请求，也不执行磁盘清理。
   --takeover-check 开接替对话前重新核对认领与本地负责关系；退出码 0 时输出一行 JSON（prompt、issues），只用其中的 prompt 开对话，否则请求退回等待。
