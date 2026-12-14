@@ -76,6 +76,11 @@ test("PR Web changes retain their lanes and images without main-only Worker chan
   assert.equal(result.output, "source=true\nweb=true\nruntime=false\nworkload=false\nimages=web,agent-runtime-host\n");
 });
 
+test("shared pnpm deployment script selects Worker and all images required by runtime probes", async () => {
+  const result = await runScopeStep({ changedPath: "scripts/split-pnpm-deployment.mjs" });
+  assert.equal(result.output, "source=true\nweb=false\nruntime=true\nworkload=true\nimages=agent-runtime-host,custom-agent-base,platform-worker\n");
+});
+
 test("main pushes retain full validation regardless of PR path scope", async () => {
   const result = await runScopeStep({ event: "push" });
   assert.equal(result.output, `source=true\nweb=true\nruntime=true\nworkload=true\nimages=${imageNames.join(",")}\n`);

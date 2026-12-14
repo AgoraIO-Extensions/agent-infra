@@ -686,6 +686,9 @@ test("build reuses dependency-equivalent Worker and verify binds current-profile
 			await mkdir(path, { recursive: true });
 			await writeFile(join(path, "package.json"), JSON.stringify({ name }));
 		}
+		const splitter = join(repository, "scripts/split-pnpm-deployment.mjs");
+		await mkdir(join(repository, "scripts"), { recursive: true });
+		await writeFile(splitter, "// initial split policy\n");
 		await symlink(
 			resolve("node_modules"),
 			join(repository, "node_modules"),
@@ -1133,6 +1136,33 @@ fs.writeFileSync(statePath, JSON.stringify(images));
 					}
 				},
 			);
+		await t.test(
+			"a splitter-only change invalidates only the local Worker image",
+			async () => {
+				await writeFile(splitter, "// revised split policy\n");
+				await runGit(["add", "scripts/split-pnpm-deployment.mjs"]);
+				await runGit(["commit", "-m", "split policy change"]);
+				const splitSha = (await runGit(["rev-parse", "HEAD"])).stdout.trim();
+				await cli("sync");
+				await writeFile(log, "");
+				await cli("build");
+				const after = JSON.parse(
+					await readFile(
+						join(state, `platform-images-${splitSha}.json`),
+						"utf8",
+					),
+				);
+				assert.notEqual(after.worker.inputHash, second.worker.inputHash);
+				assert.equal(after.worker.buildSourceSha, splitSha);
+				const built = (await readFile(log, "utf8"))
+					.trim()
+					.split("\n")
+					.map(JSON.parse)
+					.filter((args) => args[0] === "build");
+				assert.equal(built.length, 1);
+				assert.ok(built[0].includes("agent-infra-e2e-platform-worker"));
+			},
+		);
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}

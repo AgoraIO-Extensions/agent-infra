@@ -181,7 +181,7 @@ jobs:
                     runtime=true
                     add_image agent-runtime-host custom-agent-base
                     ;;
-                  packages/agent-runtime/*)
+                  packages/agent-runtime/*|scripts/split-pnpm-deployment.mjs)
                     source=true
                     runtime=true
                     workload=true
