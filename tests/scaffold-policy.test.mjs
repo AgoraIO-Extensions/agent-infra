@@ -148,16 +148,20 @@ test("Node runtime images contain only production deployment artifacts", async (
 				"COPY --from=builder --chown=node:node /prod/platform-worker-dependencies/ ./",
 				deploymentCopy,
 			]);
-			const normalize = dockerfile.indexOf(
-				"&& mv /prod/platform-worker-normalized /prod/platform-worker\n",
-			);
-			const split = dockerfile.indexOf(
-				"RUN node apps/platform-worker/split-deployment.mjs /prod/platform-worker /prod/platform-worker-dependencies\n",
-			);
+			const builderInstructions = dockerfile
+				.slice(0, dockerfile.lastIndexOf("\nFROM "))
+				.replace(/\\\n[ \t]*/g, "")
+				.split("\n");
 			assert.ok(
-				normalize !== -1 &&
-					split > normalize &&
-					split < dockerfile.lastIndexOf("\nFROM "),
+				builderInstructions.includes(
+					[
+						"RUN cp -R /prod/platform-worker /prod/platform-worker-normalized",
+						"&& rm -r /prod/platform-worker",
+						"&& mv /prod/platform-worker-normalized /prod/platform-worker",
+						"&& node apps/platform-worker/split-deployment.mjs /prod/platform-worker /prod/platform-worker-dependencies",
+					].join(" "),
+				),
+				"the Worker must move package directories in the RUN that creates them",
 			);
 			assert.match(runtimeStage, /'libssl3=3\.5\.10-r0' tar \\$/m);
 			assert.match(runtimeStage, /^ENV NODE_ENV=production$/m);
