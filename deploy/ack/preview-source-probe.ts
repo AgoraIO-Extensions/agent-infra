@@ -37,8 +37,11 @@ export function previewSamplingRequestPath(token: string) {
 export type SourceRequestWindow = { requestedAt: string; completedAt: string };
 
 export class SourceProbeFailure extends Error {
-	constructor(readonly beforeRequest: boolean) {
+	readonly beforeRequest: boolean;
+
+	constructor(beforeRequest: boolean) {
 		super(invalid);
+		this.beforeRequest = beforeRequest;
 	}
 }
 
