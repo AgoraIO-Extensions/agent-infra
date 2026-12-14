@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { acceptanceCriteriaNotPassed } from "../.github/scripts/pr-gates.mjs";
 import {
 	checkPullRequestCreate,
@@ -1275,36 +1276,25 @@ test("an interrupted Orca sender keeps its attempt reserved after its sending wi
 	isolated((dir) => {
 		const orca = localOrca(dir, { mode: "interrupted" });
 		const { notify, queue, at } = thread(dir);
-		const [bin, database, rollout, context] = [
-			orca.options.bin,
-			orca.options.database,
-			orca.rollout(),
-			dir,
-		];
-		assert.throws(() =>
-			execFileSync(
-				process.execPath,
-				[
-					"--input-type=module",
-					"-e",
-					`
-				import { orcaWake } from "./scripts/dev-agents/orca-wake.mjs";
-				import { notifyOwner } from "./scripts/dev-agents/state.mjs";
-				const [bin, database, rolloutPath, dir, now] = process.argv.slice(1);
-				notifyOwner(4666, "interrupted", {
-					from: "sess_kiro-notify", dir, now: new Date(now),
-					orca: orcaWake({ bin, database }), rollout: () => rolloutPath,
-					status: () => "idle", inTurn: () => false,
-				});
-			`,
-					bin,
-					database,
-					rollout,
-					context,
-					minutes(0).toISOString(),
-				],
-				{ stdio: "ignore" },
-			),
+		const { bin, database } = orca.options;
+		const fixture = fileURLToPath(
+			new URL("./fixtures/dev-agents-interrupted-orca.mjs", import.meta.url),
+		);
+		assert.throws(
+			() =>
+				execFileSync(
+					process.execPath,
+					[
+						fixture,
+						bin,
+						database,
+						orca.rollout(),
+						dir,
+						minutes(0).toISOString(),
+					],
+					{ stdio: "ignore" },
+				),
+			{ signal: "SIGKILL" },
 		);
 		const marker = join(dir, "notice-wakes", `${TARGET}.json`);
 		assert.equal(JSON.parse(readFileSync(marker, "utf8")).transport, "orca");
