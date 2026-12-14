@@ -370,9 +370,34 @@ docker run --rm --pull=never --platform linux/amd64 --network none \
 [Runner Dockerfile](../../deploy/deploy-runner/Dockerfile) 的地址、目标文件名和校验值，
 以及[离线检查](../../deploy/deploy-runner/check-archive.sh)的提交、字节数、校验值和官方上传入口。
 按新发布回执更新两个机池的镜像摘要。遇到 cache miss 或复制失败时，上游 Runner 会按原路径下载
-action 归档。执行器源码、工具下载和 artifact 服务继续依赖网络。
+action 归档。执行器源码和 artifact 服务继续依赖网络。
 [Runner 2.338.2 的归档读取逻辑](https://github.com/actions/runner/blob/v2.338.2/src/Runner.Worker/ActionManager.cs#L1228-L1314)
 
 回退时，在私有部署仓库把受影响机池的镜像引用恢复为原官方摘要
 `ghcr.io/actions/actions-runner@sha256:4037925f16bd0626196684aff1853dabd242675c82efe08f0a2d376694738d19`，
 按原变更流程发布配置并回读新 Pod 的镜像摘要。回退后的 runner 继续从上游下载 action 归档。
+
+### 部署工具归档
+
+部署 Runner 镜像在 `/opt/deploy-tool-archives` 以只读原文件保存官方 Linux amd64 版
+gh 和 helm-diff。两份原始归档合计 49,705,958 字节，占用两个新增镜像层。
+发布前的离线检查以默认 runner 用户验证原 Action 与两份工具归档的权限、大小、
+SHA-256 和归档入口。发布后按回执摘要复跑上面的离线命令，再用 `docker image history`
+核对两个新增层对应的文件。
+
+普通 Plan 完整命中时省去两次 GitHub 文件下载和本次 Plan 工具工件的上传。
+Apply 根据自己镜像的校验结果复用本机归档、同次 Plan 工件或官方直连下载。
+精简命令只验证它实际需要的工具归档。安装器日志给出本机命中数或固定缺失原因。
+离线回归核对下载请求和安装内容。现场采用后，从自然运行的作业日志核对命中，
+再比较 Runner 冷启动与工具安装的合计耗时，包含冷拉镜像时新增两层的代价。
+
+新的镜像摘要由发布 Agent 在私有部署仓库单独用于 `agent-infra-deploy`。回读实际 Pod
+镜像摘要并确认卷未覆盖工具目录及其父目录。同步机池 `agent-infra-mirror` 继续按自身
+节奏采用 Action 缓存镜像，CI 机池使用独立的 CI runner 镜像。需要回退工具缓存时，
+恢复部署机池上一个已验证的镜像摘要，按原流程发布配置并回读 Pod。
+
+升级工具时，从官方发行页获取原文件并独立计算字节数与 SHA-256。同一 PR 更新
+[镜像来源与构建校验](../../deploy/deploy-runner/Dockerfile)、
+[非 root 离线检查](../../deploy/deploy-runner/check-archive.sh)、
+[安装摘要、归档入口与直连资产](../../deploy/ack/install-deploy-tools.sh)和对应工作流策略。
+新旧执行器各自使用自身工具摘要，镜像归档缺失、损坏或版本不符时走原有回退流程。
