@@ -313,6 +313,47 @@ describe("Conversation Worker discovery and shutdown", () => {
 			}),
 		);
 	});
+	it("stops renewing the sandbox lease when the final candidate deadline refuses", async () => {
+		vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+		const release = vi.fn(async () => {});
+		const receiveSandbox = vi.fn(options.receiveSandbox);
+		mocks.find.mockResolvedValue([
+			{
+				itemId: "sandbox-expired",
+				operation: "conversation.sandbox.reconcile.v1",
+			},
+		]);
+		mocks.claimSandbox.mockResolvedValue({
+			schemaVersion: 1,
+			purpose: "prepare",
+			desiredState: "running",
+			sandbox: {
+				agentId: "agent-a",
+				principal: { kind: "user", id: "actor-a" },
+			},
+		});
+		const worker = createPlatformConversationWorkerV2({
+			...options,
+			receiveSandbox,
+			leaseDurationMs: 300,
+			holdCandidateDecision: async () =>
+				Object.assign(release, {
+					assertCurrent() {
+						throw new Error("deadline reached");
+					},
+				}),
+		});
+		try {
+			expect(await worker.tick()).toBe(1);
+			await vi.waitFor(() => expect(release).toHaveBeenCalledOnce());
+			const leaseChecks = mocks.prepareSandbox.mock.calls.length;
+			await vi.advanceTimersByTimeAsync(250);
+			expect(mocks.prepareSandbox).toHaveBeenCalledTimes(leaseChecks);
+			expect(receiveSandbox).not.toHaveBeenCalled();
+		} finally {
+			await worker.stop();
+		}
+	});
 	it("records actual snapshot init duration once across repeated Session preparation polls", async () => {
 		const claim = {
 			schemaVersion: 1,

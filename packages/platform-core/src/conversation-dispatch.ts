@@ -370,6 +370,15 @@ export function createConversationDispatchUseCaseV1(
 								signal,
 							);
 						} catch (error) {
+							if (
+								error instanceof ConversationRuntimeHostError &&
+								error.code === "RUNTIME_CANDIDATE_RENEWAL_REVOKED"
+							) {
+								// Scope expiry only denies business renewal. Original status must
+								// prove a terminal outcome before the control drain can begin.
+								renewalRefused = true;
+								return;
+							}
 							// The Host renews only a running Turn. A Turn that finished
 							// before its events were read is drained in this same claim
 							// once the Host confirms the finish (Spec §9.3).

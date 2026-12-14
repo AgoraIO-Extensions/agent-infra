@@ -37,6 +37,9 @@ function fixture(
 		allowedModels?: readonly string[] | null;
 		policy?: AgentDefaultRelayKeyEndpointPolicyV1;
 		responses?: (body: Record<string, unknown>) => Response;
+		candidateModelBinding?: Parameters<
+			typeof createAgentDefaultRelayKeyCandidatesV1
+		>[0]["candidateModelBinding"];
 		committedModelBinding?: Parameters<
 			typeof createAgentDefaultRelayKeyCandidatesV1
 		>[0]["committedModelBinding"];
@@ -70,6 +73,7 @@ function fixture(
 	});
 	const relay = createAgentDefaultRelayKeyCandidatesV1({
 		committedModelBinding: options.committedModelBinding,
+		candidateModelBinding: options.candidateModelBinding,
 		...(options.policy ?? {
 			relayEndpointId: "endpoint_01",
 			relayBaseUrl: "https://relay.example.test/v1",
@@ -119,6 +123,30 @@ function fixture(
 }
 const fixedLevels = ["low", "medium", "high", "xhigh", "max"];
 describe("default Key visibility with controlled Relay responses", () => {
+	it("checks a named candidate before billing or probing and keeps ordinary model reads", async () => {
+		const current = {
+			source: configuration.source,
+			ownedAgentId: configuration.agentId,
+		};
+		const selected = vi.fn(async (agentId: string) => {
+			if (agentId !== current.ownedAgentId) return null;
+			throw new Error("CLAUDE_PASEO_CANDIDATE_BINDING_INVALID");
+		});
+		const f = fixture("valid", { candidateModelBinding: selected });
+		const model = [
+			{ endpointId: "endpoint_01", modelId: "gpt-5", reasoningLevel: "low" },
+		];
+		await expect(f.candidates(key, current)).rejects.toMatchObject({
+			code: "unavailable",
+		});
+		await expect(f.verify(key, current, model)).rejects.toMatchObject({
+			code: "unavailable",
+		});
+		expect(f.fetcher).not.toHaveBeenCalled();
+		await expect(
+			f.candidates(key, { ...current, ownedAgentId: "ordinary-agent" }),
+		).resolves.toMatchObject([{ modelId: "gpt-5" }, { modelId: "hidden" }]);
+	});
 	it("lists and verifies a new Key on the existing Agent's committed image", async () => {
 		const imageDigest = "sha256:" + "b".repeat(64);
 		const source = { ...configuration.source, imageDigest };

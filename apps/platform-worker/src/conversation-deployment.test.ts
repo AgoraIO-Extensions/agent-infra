@@ -31,6 +31,7 @@ import {
 } from "@agent-infra/contracts/runtime";
 import { validateAgentWorkloadDesiredV1 } from "@agent-infra/contracts/workload";
 import {
+	claudePaseoScopeIdentityV1,
 	createFakeModelCatalogAdapterV1,
 	runtimeModelInjectionV4,
 } from "@agent-infra/model-catalog";
@@ -401,6 +402,126 @@ function fixture(driver: "codex" | "claude" = "codex") {
 	};
 }
 
+it("renders only the named Claude candidate Session and retains its original Pod on withdrawal", async () => {
+	const f = fixture("claude");
+	const policy = { ...f.options.policy, namespace: "agent-infra-preview-p2" };
+	const deployment = validateAgentWorkloadDesiredV1(f.claim.deployment);
+	const uid = "12345678-abcd-1234-abcd-123456abcdef";
+	const claudePaseoCandidate: NonNullable<
+		WorkloadRuntimeOptionsV1["claudePaseoCandidate"]
+	> = {
+		schemaVersion: 1,
+		imageRepository: "registry.example/preview/p2/agent-runtime-claude",
+		target: {
+			slot: "p2",
+			clusterUid: uid,
+			namespaceUid: uid,
+			installationId: uid,
+			agentId: deployment.agentId,
+			configurationRevision: deployment.configRevision + 1,
+			templateId: "claude",
+			transport: "paseo-sdk-pod",
+			imageDigest: deployment.imageDigest,
+			browserDeclarationSha256: "c".repeat(64),
+		},
+		scope: {
+			schemaVersion: 1,
+			namespace: policy.namespace,
+			source: "b".repeat(40),
+			releaseRun: 123,
+			attempt: 1,
+			validUntil: Date.now() + 100_000,
+			userIds: ["actor-a"],
+		},
+		capacity: {
+			schemaVersion: 1,
+			imageDigest: deployment.imageDigest,
+			resourceProfileRef: policy.resourceProfileRef,
+			resourceConfigurationHash: workloadResourceConfigurationHashV1(policy),
+			maximumConcurrentExecutions: 1,
+			conformanceEvidenceHash: "a".repeat(64),
+		},
+		preflight: "fixture",
+		validation: {},
+	};
+	const modelProjection = sessionSandboxModelProjectionFixture({
+		agentId: deployment.agentId,
+		configurationRevision: deployment.configRevision,
+		imageDigest: deployment.imageDigest,
+		templateId: "claude",
+		driver: "claude",
+		transport: "paseo-sdk-pod",
+		claudePaseoScope: claudePaseoScopeIdentityV1(claudePaseoCandidate),
+	});
+	const {
+		transport: _,
+		claudePaseoScope: _scope,
+		...native
+	} = modelProjection.standardTemplateBinding;
+	const options: WorkloadRuntimeOptionsV1 = {
+		...f.options,
+		policy,
+		client: { ...f.client, namespace: policy.namespace },
+		templateModelBindings: [native],
+		claudePaseoCandidate,
+		readStandardTemplateReleaseAuthority: async () => ({
+			outcome: "found",
+			authorizationRevision: "scope-a",
+			configurationRevision: deployment.configRevision + 1,
+			source: {
+				kind: "standard",
+				templateId: "claude",
+				imageDigest: deployment.imageDigest,
+				admissionRevision: "admitted",
+				allowedEnvironmentKeys: [],
+				allowedSecretKeys: [],
+				platformManagedKeys: [],
+				connectionEnabled: false,
+			},
+		}),
+	};
+	const claim = {
+		...f.claim,
+		modelProjection,
+		policy: {
+			...f.claim.policy,
+			namespace: policy.namespace,
+			resourceConfigurationHash: workloadResourceConfigurationHashV1(policy),
+		},
+	};
+	const signal = new AbortController().signal;
+	const receiver = (input: WorkloadRuntimeOptionsV1) =>
+		createProductionSessionSandboxReceiverV1(input, {
+			serviceToken: sessionSandboxDeploymentTokenFixture,
+		});
+	await expect(
+		receiver(options)(
+			{
+				...claim,
+				sandbox: {
+					...claim.sandbox,
+					principal: { kind: "user", id: "other-user" },
+				},
+			},
+			signal,
+		),
+	).rejects.toMatchObject({ code: "policy" });
+	expect(f.writes).toHaveLength(0);
+	await receiver(options)(claim, signal);
+	const key = `Pod/${claim.sandbox.resourceName}`;
+	const pod = structuredClone(f.resources.get(key)) as V1Pod;
+	expect(pod.spec?.containers.map((container) => container.name)).toEqual([
+		"runtime",
+		"claude-paseo",
+	]);
+	const allocatedWrites = f.writes.length;
+	await expect(
+		receiver({ ...options, claudePaseoCandidate: undefined })(claim, signal),
+	).rejects.toMatchObject({ code: "policy" });
+	expect(f.writes).toHaveLength(allocatedWrites);
+	expect(f.resources.get(key)).toEqual(pod);
+});
+
 it("only reports a replaced Core Pod when the recorded Sandbox identity still owns it", async () => {
 	const f = fixture();
 	const namespace = f.client.namespace;
@@ -657,15 +778,21 @@ it.each(["pi", "codex", "claude", "acp"] as const)(
 	(driver) => prepareCoreSdkSession(false, driver, true),
 );
 
+it("drains and acknowledges the original Claude Paseo Pod after a Native rollback", () =>
+	prepareCoreSdkSession(false, "claude", true, true));
+
 async function prepareCoreSdkSession(
 	trial: boolean,
 	driver: "codex" | "pi" | "claude" | "acp" = "codex",
 	browser = false,
+	scopedDrain = false,
 ) {
 	const browserAvailableForDriver = browser && driver !== "codex";
 	const template = driver === "acp" ? "opencode" : driver;
 	const f = fixture();
-	const namespace = "ack-community-m1-4405";
+	const namespace = scopedDrain
+		? "agent-infra-preview-p2"
+		: "ack-community-m1-4405";
 	const base = workloadDesiredFixture(1, "agent-a", "internal-only");
 	const declaration = {
 		schemaVersion: 1 as const,
@@ -713,11 +840,27 @@ async function prepareCoreSdkSession(
 				registryAdmission: { ...base.registryAdmission, runtimeManifest },
 			}
 		: base;
+	const candidateA = scopedDrain
+		? ({
+				scope: { validUntil: Date.now() + 120_000, userIds: ["actor-a"] },
+				target: {
+					agentId: deployment.agentId,
+					configurationRevision: deployment.configRevision + 1,
+					templateId: "claude",
+					imageDigest: deployment.imageDigest,
+					transport: "paseo-sdk-pod",
+				},
+				imageRepository:
+					"registry.example.test/preview/p2/agent-runtime-claude",
+			} as NonNullable<WorkloadRuntimeOptionsV1["claudePaseoCandidate"]>)
+		: undefined;
+	const frozenScope = candidateA && claudePaseoScopeIdentityV1(candidateA);
 	const projection = sessionSandboxModelProjectionFixture({
 		agentId: deployment.agentId,
 		configurationRevision: deployment.configRevision,
 		imageDigest: deployment.imageDigest,
 		transport: "paseo-sdk-pod",
+		claudePaseoScope: frozenScope,
 		driver,
 		templateId: template,
 	});
@@ -1197,6 +1340,8 @@ async function prepareCoreSdkSession(
 	let browserAvailable = true;
 	const probeRuntime = vi.fn<WorkloadRuntimeOptionsV1["probeRuntime"]>(
 		async (input) => {
+			if (input.archiveSession)
+				return { core: sessionCore, capabilities: flags };
 			if (!input.sessionSandboxId)
 				return { core: "passed", capabilities: flags };
 			if (!browserAvailable) return { core: sessionCore, capabilities: flags };
@@ -1277,6 +1422,194 @@ async function prepareCoreSdkSession(
 			observation: ready,
 		},
 	};
+	if (scopedDrain) {
+		const podUid = ready.resources.find(
+			(resource) => resource.kind === "Pod",
+		)?.uid;
+		if (!podUid)
+			throw new Error("Original registered Session Pod UID is required");
+		const {
+			transport: _,
+			claudePaseoScope: _scope,
+			...nativeBinding
+		} = projection.standardTemplateBinding;
+		const expired = {
+			scope: {
+				validUntil: Date.now() - 1,
+				userIds: [claim.sandbox.principal.id],
+			},
+			target: {
+				agentId: claim.sandbox.agentId,
+				configurationRevision: deployment.configRevision,
+			},
+		} as NonNullable<WorkloadRuntimeOptionsV1["claudePaseoCandidate"]>;
+		const resolver = (
+			claudePaseoCandidate?: typeof expired,
+			currentRevision?: number,
+		) =>
+			createProductionConversationRuntimeResolverV2({
+				...businessOptions,
+				workload: {
+					...businessOptions.workload,
+					templateModelBindings: [nativeBinding],
+					claudePaseoCandidate: claudePaseoCandidate && {
+						...claudePaseoCandidate,
+						capacity,
+					},
+					readStandardTemplateReleaseAuthority: async () => ({
+						outcome: "found",
+						authorizationRevision: "scope-a",
+						configurationRevision:
+							currentRevision ??
+							candidateA?.target.configurationRevision ??
+							deployment.configRevision,
+						source: configuration.source,
+					}),
+				},
+			});
+		const rollback = resolver();
+		const expiredMounted = resolver(expired);
+		const replay = {
+			...businessRequest,
+			workload: null,
+			registeredRuntime: { hostPodUid: "original-host", sessionPodUid: podUid },
+			sandboxResource: {
+				...businessRequest.sandboxResource!,
+				retainedPaseoSource: {
+					sandbox: claim.sandbox,
+					resourceFence: claim.resourceFence,
+					policy: claim.policy,
+					observation: ready,
+					deployment,
+					modelProjection: projection,
+				},
+			},
+		};
+		const writes = f.writes.length;
+		const read = await rollback({ ...replay, command: "events.persist" });
+		if (!candidateA) throw new Error("Expected the original candidate");
+		const scopedSubmit = await resolver(candidateA)(businessRequest);
+		expect(scopedSubmit).toMatchObject({ sessionBrowserFacts: true });
+		await expect(
+			resolver(candidateA, deployment.configRevision)(businessRequest),
+		).rejects.toMatchObject({ code: "RUNTIME_WORKLOAD_UNAVAILABLE" });
+		expect(
+			await resolver(candidateA)({ ...replay, command: "execution.renew" }),
+		).toMatchObject({ businessRenewalValidUntil: browserRelease.validUntil });
+		expect(
+			await resolver(candidateA)({ ...replay, command: "session.status" }),
+		).toMatchObject({ businessRenewalValidUntil: browserRelease.validUntil });
+		expect(
+			await rollback({ ...replay, command: "session.status" }),
+		).toMatchObject({ originalStatusOnly: true });
+
+		const candidateB = {
+			...candidateA,
+			scope: {
+				...candidateA.scope,
+				validUntil: candidateA.scope.validUntil + 60_000,
+			},
+		};
+		for (const resolve of [
+			rollback,
+			expiredMounted,
+			resolver(candidateB),
+			resolver(candidateA, deployment.configRevision),
+		]) {
+			await expect(
+				resolve({ ...replay, command: "execution.renew" }),
+			).rejects.toMatchObject({ code: "RUNTIME_CANDIDATE_RENEWAL_REVOKED" });
+			expect(await resolve({ ...replay, command: "events.persist" })).toEqual(
+				read,
+			);
+		}
+		const ack = await rollback({ ...replay, command: "events.ack" });
+		expect(read).toMatchObject({ sessionBrowserFacts: true });
+		expect(ack).toEqual(read);
+		expect(
+			await expiredMounted({ ...replay, command: "events.persist" }),
+		).toEqual(read);
+		expect(
+			await expiredMounted({
+				...replay,
+				purpose: "control",
+				command: "turn.stop",
+			}),
+		).toEqual(read);
+		const originalNetworkRules = structuredClone(network.spec!.egress);
+		network.spec!.egress = [];
+		await expect(
+			expiredMounted({ ...replay, command: "events.persist" }),
+		).rejects.toMatchObject({
+			code: "RUNTIME_WORKLOAD_UNAVAILABLE",
+		});
+		network.spec!.egress = originalNetworkRules;
+		for (const command of ["turn.stop", "generation.cancel"] as const) {
+			await expect(
+				rollback({ ...replay, purpose: "control", command }),
+			).resolves.toMatchObject({
+				baseUrl: read.baseUrl,
+				serviceToken: read.serviceToken,
+			});
+		}
+		expect(probeRuntime).toHaveBeenCalledWith(
+			expect.objectContaining({
+				agentId: claim.sandbox.agentId,
+				fence: claim.resourceFence,
+				workloadRevision: deployment.workloadRevision,
+				imageDigest: deployment.imageDigest,
+				archiveSession: {
+					sandboxId: claim.sandbox.sandboxId,
+					serviceToken: read.serviceToken,
+				},
+			}),
+		);
+		sessionCore = "failed";
+		await expect(
+			rollback({
+				...replay,
+				command: "events.persist",
+				reuseSignedReadiness: true,
+			}),
+		).rejects.toMatchObject({
+			code: "RUNTIME_WORKLOAD_UNAVAILABLE",
+		});
+		await expect(
+			rollback({ ...replay, purpose: "control", command: "turn.stop" }),
+		).rejects.toMatchObject({
+			code: "RUNTIME_WORKLOAD_UNAVAILABLE",
+		});
+		await expect(
+			rollback({ ...replay, purpose: "control", command: "session.status" }),
+		).rejects.toMatchObject({
+			code: "RUNTIME_WORKLOAD_UNAVAILABLE",
+		});
+		sessionCore = "passed";
+		await expect(rollback(replay)).rejects.toMatchObject({
+			code: "RUNTIME_WORKLOAD_UNAVAILABLE",
+		});
+		await expect(
+			rollback({
+				...replay,
+				command: "events.persist",
+				registeredRuntime: {
+					hostPodUid: "original-host",
+					sessionPodUid: "replacement",
+				},
+			}),
+		).rejects.toMatchObject({ code: "RUNTIME_WORKLOAD_UNAVAILABLE" });
+		const original = pod.status;
+		pod.status = {
+			phase: "Running",
+			conditions: [{ type: "Ready", status: "False" }],
+		};
+		await expect(
+			rollback({ ...replay, command: "events.ack" }),
+		).rejects.toMatchObject({ code: "RUNTIME_WORKLOAD_UNAVAILABLE" });
+		pod.status = original;
+		expect(f.writes).toHaveLength(writes);
+		return;
+	}
 	const businessTarget = await businessResolver(businessRequest);
 	const drainOptions = {
 		...businessOptions,
@@ -1423,6 +1756,12 @@ async function prepareCoreSdkSession(
 				browserDeclaration: declaration,
 			},
 			claim.sandbox.principal.id,
+			expect.objectContaining({
+				agentId: claim.sandbox.agentId,
+				sessionId: claim.sandbox.sessionId,
+				configurationRevision: deployment.configRevision,
+				resourceFence: claim.resourceFence,
+			}),
 		);
 		expect(probeRuntime).toHaveBeenCalledWith(
 			expect.objectContaining({

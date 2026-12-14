@@ -12,6 +12,7 @@ import { dispatchSha, loadAppSourceScripts, requireAppSourceChart } from "./app-
 import { parseNetworkPolicyEvidence, verifyNetworkPolicyEvidenceTime } from "./networkpolicy-evidence.ts";
 import type { PreviewAcceptance } from "./preview-accept.ts";
 import { precheckBrowserSite, readPreviewBrowserSite } from "./preview-browser-acceptance-site.ts";
+import { readPreviewCandidateWithdrawalAdoption, readPendingPreviewCandidateAdoption, verifyPreviewCandidatePlanScope } from "./preview-candidate-adoption.ts";
 import { bootstrapPreviewInstallation, preparePreviewNamespace, prepareReplacementNamespace, validatePreviewRoleBindings } from "./preview-bootstrap.ts";
 import { projectPreviewDeployMaterials } from "./preview-deploy-materials.ts";
 import { previewPiCheckpointSelection } from "./pi-checkpoint-pod-loss.ts";
@@ -489,9 +490,120 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 				}
 				// Each script joins the result once it loads, so a later refusal still lists the earlier one.
 				await loadAppSourceScripts(app.root, "PREVIEW_APP_SOURCE_UNSUPPORTED", result.appModules);
+				const candidateFile = join(laneRoot, ".secrets", inputs.slot, "config/worker/browser-conformance-candidate.json");
+				const candidatePresent = lstatSync(candidateFile, { throwIfNoEntry: false });
+				if (candidatePresent) logsReady = false;
+				const candidateBytes = candidatePresent ? (await import("./private-input.ts")).privateBytesSync : undefined;
+				const originalScope = candidateBytes && realpathSync(candidateFile) === candidateFile ? candidateBytes(candidateFile) : undefined;
+				assert(!candidatePresent || originalScope, "PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID");
+				const candidateMaterial = originalScope && await import(pathToFileURL(join(checkout, "deploy/ack/preview-render-values.ts")).href);
+				const expiredCandidateScopeSha256 = originalScope && candidateMaterial && await candidateMaterial.readExpiredPreviewClaudePaseoScope(originalScope);
+				const claudePaseo = candidateMaterial && !expiredCandidateScopeSha256
+					? await candidateMaterial.readPreviewClaudePaseoCandidate(slot, target)
+					: undefined;
+				const checkCandidate = await (async () => {
+					if (!claudePaseo || !candidateBytes) return () => {};
+					const { BrowserCapabilityDeclarationV1Schema } = await import(pathToFileURL(join(checkout, "packages/contracts/src/runtime/browser-capability.ts")).href);
+					const { verifyPreviewClaudePaseoTarget } = await import(pathToFileURL(join(checkout, "deploy/ack/preview-verify.ts")).href);
+					const { namespaceUid, installationId, browserDeclarationSha256 } = claudePaseo.claudePaseo;
+					const invalid = "PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID";
+					return () => {
+						assertMaterialsCurrent?.();
+						assertEvidenceCurrent();
+						const requested = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH!, "utf8")).inputs;
+						const declaration = BrowserCapabilityDeclarationV1Schema.safeParse(JSON.parse(requested.browser_declaration || "null"));
+						const installation = JSON.parse(candidateBytes(join(laneRoot, ".secrets", inputs.slot, "material/installation.json")).toString("utf8"));
+						const live = readNamespace();
+						assert(!inputs.replace && !recovery && live?.uid === namespaceUid && !live.deletionTimestamp &&
+							live.labels?.["agent-infra.agora.io/bootstrap-id"] === installationId &&
+							live.labels["agent-infra.agora.io/preview-status"] === "ready" &&
+							installation.installationId === installationId && installation.namespaceUid === namespaceUid &&
+							installation.environment === inputs.slot && installation.namespace === namespace &&
+							originalScope && realpathSync(candidateFile) === candidateFile && candidateBytes(candidateFile).equals(originalScope) &&
+							declaration.success && createHash("sha256").update(JSON.stringify(declaration.data)).digest("hex") === browserDeclarationSha256, invalid);
+						verifyPreviewClaudePaseoTarget(claudePaseo, lane.release, kube, helm);
+					};
+				})();
+				const checkCandidateApp = async () => {
+					const { loadAppSourceModule } = await import(pathToFileURL(join(checkout, "deploy/ack/app-executor.ts")).href);
+					await loadAppSourceModule(app.root, "packages/model-catalog/dist/index.mjs", ["readClaudePaseoCandidateBindingV1"], "PREVIEW_APP_SOURCE_UNSUPPORTED");
+					await loadAppSourceModule(app.root, "packages/contracts/dist/runtime/index.mjs", ["parsePreviewCandidateDecisionRequestV1"], "PREVIEW_APP_SOURCE_UNSUPPORTED");
+				};
+				if (claudePaseo) {
+					checkCandidate();
+					await checkCandidateApp();
+				} else if (candidatePresent) logsReady = !recovery;
 				const { applyPreviewHelm } = await import(pathToFileURL(join(checkout, "deploy/ack/preview-helm-write.ts")).href);
+				const readRollout = ({ revision, verificationRun = writer }: Awaited<ReturnType<typeof applyPreviewHelm>>) => {
+					const after = previewStatus("status", env);
+					assert("state" in after && after.state === "deployed" && after.slot === inputs.slot && after.sourceSha === inputs.sourceSha &&
+						after.branchSha256 === branchHash(inputs.branch) && after.revision === revision && (after.verificationRun ?? after.sourceRun) ===
+						"https://github.com/" + repository + "/actions/runs/" + verificationRun.runId + "/attempts/" + verificationRun.attempt,
+						"PREVIEW_DEPLOYMENT_NOT_VERIFIED");
+					result.revision = after.revision;
+					result.sourceSha = after.sourceSha;
+				};
+				const installedUid = claudePaseo?.claudePaseo.namespaceUid;
+				const pendingAdoption = installedUid && readPendingPreviewCandidateAdoption(namespace, installedUid, kube, true);
+				if (pendingAdoption && claudePaseo) {
+					assert(!inputs.replace && !inputs.recovery && !browserSite, "PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE");
+					checkCandidate();
+					const { claudePaseoScopeIdentityPayloadV1 } =
+						await import(pathToFileURL(join(checkout, "packages/contracts/src/runtime/browser-release-adoption.ts")).href);
+					const { claudePaseo: candidate, ...scope } = claudePaseo;
+					verifyPreviewCandidatePlanScope(pendingAdoption.plan, {
+						scope: claudePaseo, scopePayload: claudePaseoScopeIdentityPayloadV1(candidate, scope),
+					});
+					network ??= networkPolicyEnvironment(laneRoot, inputs.slot);
+					Object.assign(env, network);
+					const uid = claudePaseo.claudePaseo.namespaceUid;
+					restorePreviewMaterial(slot, uid);
+					checkCandidate();
+					logsReady = true;
+					readRollout(await applyPreviewHelm({ slot, env, work, namespaceUid: uid, approved, kube, helm, log: fd,
+						assertMaterialsCurrent, assertCandidateMaterialsCurrent: checkCandidate, checkCandidateApp }));
+					result.passed = true;
+					return;
+				}
+				const { readPendingClaudePaseoWithdrawal } = await import(pathToFileURL(join(checkout, "deploy/ack/preview-claude-paseo-withdrawal.ts")).href);
+				const pendingWithdrawal = inputs.slot !== "p1" && liveUid() && readPendingClaudePaseoWithdrawal(namespace, kube);
+				if (pendingWithdrawal) {
+					assert(!inputs.replace && !inputs.recovery && !claudePaseo && !browserSite, "PREVIEW_CLAUDE_PASEO_WITHDRAWAL_UNAVAILABLE");
+					assertMaterialsCurrent?.();
+					assertEvidenceCurrent();
+					const uid = pendingWithdrawal.scope.claudePaseo.namespaceUid;
+					restorePreviewMaterial(slot, uid);
+					assertMaterialsCurrent?.();
+					assertEvidenceCurrent();
+					logsReady = true;
+					readRollout(await applyPreviewHelm({ slot, env, work, namespaceUid: uid, approved, kube, helm, log: fd, assertMaterialsCurrent, checkCandidateApp, expiredCandidateScopeSha256 }));
+					result.passed = true;
+					return;
+				}
+				const currentUid = inputs.slot !== "p1" && liveUid();
+				const withdrawing = !claudePaseo && !inputs.replace && !inputs.recovery && !browserSite && currentUid &&
+					readPreviewCandidateWithdrawalAdoption(namespace, currentUid, kube);
+				assert(!expiredCandidateScopeSha256 || withdrawing, "PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID");
 				const before = previewStatus("status", env);
 				assert("state" in before && before.slot === inputs.slot, "PREVIEW_STATUS_UNAVAILABLE");
+				if (withdrawing) {
+					const uid = withdrawing.receipt.namespaceUid;
+					assert(withdrawing.branch !== undefined
+						? before.state === "incomplete" && withdrawing.branch === inputs.branch
+						: before.state === "deployed" && before.branchSha256 === branchHash(inputs.branch) &&
+							before.revision === withdrawing.receipt.revision, "PREVIEW_CLAUDE_PASEO_WITHDRAWAL_UNAVAILABLE");
+					network ??= networkPolicyEnvironment(laneRoot, inputs.slot);
+					Object.assign(env, network);
+					assertMaterialsCurrent?.();
+					assertEvidenceCurrent();
+					restorePreviewMaterial(slot, uid);
+					logsReady = true;
+					readRollout(await applyPreviewHelm({ slot, env, work, namespaceUid: uid, approved, kube, helm, log: fd,
+						assertMaterialsCurrent, checkCandidateApp, expiredCandidateScopeSha256 }));
+					result.passed = true;
+					return;
+				}
+				assert(!expiredCandidateScopeSha256, "PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID");
 				if (before.state !== "deployed" && !continuedUid) {
 					const live = readNamespace();
 					if (live?.annotations?.[annotation("previous-uid")] && live.annotations[annotation("prepared-source")]) {
@@ -505,6 +617,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 				}
 				assertMaterialsCurrent?.();
 				assertEvidenceCurrent();
+				checkCandidate();
 				if (browserSite) assert(precheckBrowserSite(browserSite, inputs.branch, inputs.replace, kube) === fixtureUid, "PREVIEW_BROWSER_SITE_INVALID");
 				let replacement: PreviewReplacement | undefined;
 				const expectedUid = preparePreviewDeployment(slot, inputs.branch, before, inputs.replace, writer, uid => {
@@ -514,7 +627,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 					replacement = record.reserve({ slot: inputs.slot, namespace, oldUid: uid, installationId: installed.installationId,
 						branchSha256: branchHash(inputs.branch), sourceSha: inputs.sourceSha, ...writer });
 					destroy(uid);
-				}, (runId, attempt) => bootstrapBranchHash(runId, attempt, original, undefined, inputs.slot), fixtureUid, admitted);
+				}, (runId, attempt) => bootstrapBranchHash(runId, attempt, original, undefined, inputs.slot), fixtureUid ?? claudePaseo?.claudePaseo.namespaceUid, admitted, Boolean(claudePaseo));
 				if (replacement) {
 					prepareReplacement(replacement);
 					return;
@@ -532,19 +645,13 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 					Object.assign(recovery, admitted, { outcome: "admitted" });
 					return admitted;
 				} : undefined;
-				const uid = await bootstrapPreviewInstallation(slot, work, env, kube, recheckRecovery);
+				const uid = await bootstrapPreviewInstallation(slot, work, env, kube, recheckRecovery, claudePaseo ? checkCandidate : undefined);
 				logsReady = true;
 				assert(fixtureUid === undefined || fixtureUid === uid, "PREVIEW_BROWSER_SITE_INVALID");
 				assertEvidenceCurrent();
 				persistPreviewMaterial(slot, prepared);
-				const rollout = await applyPreviewHelm({ slot, env, work, namespaceUid: uid, approved, kube, helm, log: fd, browserSite, assertMaterialsCurrent, recovery: inputs.recovery });
-				const after = previewStatus("status", env);
-				assert("state" in after && after.state === "deployed" && after.slot === inputs.slot && after.sourceSha === inputs.sourceSha &&
-					after.branchSha256 === branchHash(inputs.branch) && after.revision === rollout.revision && after.sourceRun ===
-					"https://github.com/" + repository + "/actions/runs/" + original.GITHUB_RUN_ID + "/attempts/" + original.GITHUB_RUN_ATTEMPT,
-					"PREVIEW_DEPLOYMENT_NOT_VERIFIED");
-				result.revision = after.revision;
-				result.sourceSha = after.sourceSha;
+				readRollout(await applyPreviewHelm({ slot, env, work, namespaceUid: uid, approved, kube, helm, log: fd, browserSite, assertMaterialsCurrent,
+					assertCandidateMaterialsCurrent: claudePaseo ? checkCandidate : undefined, checkCandidateApp, recovery: inputs.recovery }));
 			}
 		}
 		result.passed = true;

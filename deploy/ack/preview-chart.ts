@@ -45,6 +45,32 @@ export function previewChartDocuments(manifest: string, namespace: string) {
 	return resources;
 }
 
+export function verifyClaudePaseoRoleProjection(
+	documents: Record<string, any>[], expected: string | undefined, rawScope?: string,
+) {
+	const key = "claude-paseo-candidate-binding.json";
+	const scopeKey = "browser-conformance-candidate.json";
+	const invalid = "PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID";
+	for (const role of ["api", "worker"] as const) {
+		const pod = documents.find(object => object.kind === "Deployment" &&
+			object.metadata.name === "agent-infra-" + role)?.spec?.template?.spec;
+		const name = role + "-configuration";
+		const volume = pod?.volumes?.find((entry: any) => entry.name === name);
+		const secret = documents.find(object => object.kind === "Secret" && object.metadata.name === volume?.secret?.secretName);
+		assert(secret?.data?.[key] === expected, invalid);
+		if (role === "api") assert(!secret?.data?.[scopeKey], invalid);
+		if (rawScope && role === "worker") assert(secret?.data?.[scopeKey] === rawScope, invalid);
+		if (!expected) continue;
+		const container = pod?.containers?.find((entry: any) => entry.name === "platform-" + role);
+		const mount = container?.volumeMounts?.find((entry: any) =>
+			entry.name === name && entry.readOnly === true && !entry.subPath && !entry.subPathExpr &&
+			entry.mountPath === (role === "worker" ? "/var/run/agent-infra/deployment" : "/app/deployment"));
+		assert(mount && !volume.secret.items, invalid);
+		const uid = role === "api" ? "PLATFORM_API_NATIVE_METADATA_INSTANCE_UID" : "PLATFORM_WORKER_CANDIDATE_INSTANCE_UID";
+		assert(container.env?.some((entry: any) => entry.name === uid && entry.valueFrom?.fieldRef?.fieldPath === "metadata.uid"), invalid);
+	}
+}
+
 export async function renderPreviewChart({ slot, release, chart, work, ingressClassName, skillHubEnabled, postgresInitializationSecret, options, provenance, browserSite, browserSiteRevision, helm, kube }: Render) {
 	const selected = previewSlot(slot.id);
 	const root = realpathSync(slot.laneRoot);
@@ -92,6 +118,8 @@ export async function renderPreviewChart({ slot, release, chart, work, ingressCl
 	const args = [...targetArgs, ...valuesArgs];
 	const manifest = helm(["template", name, chart, ...args]);
 	const documents = previewChartDocuments(manifest, namespace);
+	verifyClaudePaseoRoleProjection(documents, options?.candidateBinding,
+		values.claudePaseoCandidate ? values.values.configuration.worker?.["browser-conformance-candidate.json"] : undefined);
 	const ingresses = documents.filter(object => object.kind === "Ingress");
 	const siteIngress = ingresses.find(object => object.metadata.name === browserSiteName);
 	if (browserSite) {

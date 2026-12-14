@@ -39,6 +39,7 @@ export function createBrowserHandoffPageReader(options: {
 	sandboxPolicy: NativeMetadataRuntimeTargetScopeRequestV1["sandboxPolicy"];
 	directory: ConversationRuntimeOptionsV2["directory"];
 	resolveRuntimeHost: ConversationRuntimeOptionsV2["resolveRuntimeHost"];
+	holdCandidateDecision?: ConversationRuntimeOptionsV2["holdCandidateDecision"];
 	signing: ConversationRuntimeOptionsV2["signing"];
 	fetch?: typeof fetch;
 }) {
@@ -205,6 +206,21 @@ export function createBrowserHandoffPageReader(options: {
 				command: input.command,
 			},
 		};
+		const release =
+			input.command.kind === "view"
+				? undefined
+				: await options.holdCandidateDecision?.({
+						agentId: input.agentId,
+						actorId: input.actorId,
+						principalKind: "user",
+						operation: "browser.handoff.page",
+					});
+		try {
+			release?.assertCurrent();
+		} catch (error) {
+			await release?.();
+			throw error;
+		}
 		const grant = sign(
 			wire,
 			{
@@ -214,10 +230,23 @@ export function createBrowserHandoffPageReader(options: {
 			},
 			"browser.handoff",
 		);
+		let sent = false;
 		const result = await createWorkerRuntimeHostClientV3({
 			...live,
-			fetch: options.fetch,
-		}).browserHandoff({ ...wire, grant }, signal);
+			fetch: release
+				? (request, init) => {
+						release.assertCurrent();
+						sent = true;
+						return (options.fetch ?? fetch)(request, init);
+					}
+				: options.fetch,
+		})
+			.browserHandoff({ ...wire, grant }, signal)
+			.catch(async (error: unknown) => {
+				if (!sent) await release?.().catch(() => {});
+				throw error;
+			});
+		await release?.().catch(() => {});
 		if (
 			result.hostSessionRef !== wire.hostSessionRef ||
 			result.executionId !== input.executionId ||

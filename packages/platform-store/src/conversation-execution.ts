@@ -169,6 +169,10 @@ import {
 	resolvePersonalApiTaskAdmissionAuthorityV1,
 } from "./personal-api-task-authorization.js";
 import {
+	type CandidateAdmission,
+	runCandidateAdmissionTransaction,
+} from "./preview-candidate-admission.js";
+import {
 	type RelayKeyVersionBindingV1,
 	type RelayKeyVersionCiphertextV1,
 	readRelayKeyVersionInTransaction,
@@ -371,6 +375,7 @@ function validateNativeAdmissionPlan(
 import type { RelayDirectoryReader } from "./personal-relay-selection.js";
 
 export interface PostgresConversationExecutionOptionsV1 {
+	readonly candidateAdmission?: CandidateAdmission;
 	readonly archiveRecoveryWriteEnabled?: boolean;
 	readonly relayDirectory?: RelayDirectoryReader;
 	readonly confirmSavedPersonalRelayKey?: ConfirmSavedPersonalRelayKeyV1;
@@ -399,6 +404,7 @@ export class PostgresConversationExecutionTransactionV1
 		| undefined;
 	readonly #evaluationPolicy: EvaluationCurrentPolicyReaderV1 | undefined;
 	readonly #archiveRecoveryWriteEnabled: boolean;
+	readonly #candidateAdmission: CandidateAdmission | undefined;
 	readonly #client: ReturnType<typeof postgres> | undefined;
 	#activeSessionRecoveryWrites = 0;
 	readonly #existingTransaction: Transaction | undefined;
@@ -428,6 +434,8 @@ export class PostgresConversationExecutionTransactionV1
 					readonly signal?: AbortSignal;
 			  },
 	) {
+		this.#candidateAdmission =
+			"candidateAdmission" in options ? options.candidateAdmission : undefined;
 		this.#archiveRecoveryWriteEnabled =
 			!("transaction" in options) &&
 			options.archiveRecoveryWriteEnabled !== false;
@@ -848,7 +856,10 @@ export class PostgresConversationExecutionTransactionV1
 			};
 		};
 		return observeNativeAdmissionV1(request.observe, "store.transaction", () =>
-			this.#transaction(work),
+			this.#candidateTransaction(
+				request.authority,
+				"native-capability.invoke",
+			)(work),
 		);
 	}
 
@@ -966,7 +977,10 @@ export class PostgresConversationExecutionTransactionV1
 		) => Promise<boolean>,
 	): Promise<NativeCapabilityAdmissionV6Decision> {
 		const input = structuredClone(candidate);
-		return this.#transaction(async (transaction) => {
+		return this.#candidateTransaction(
+			input.authority,
+			"native-capability.invoke",
+		)(async (transaction) => {
 			validateNativeCapabilityInvocationPlanV6(input.plan, input);
 			// Governance and ordinary execution admission lock Agent before Conversation.
 			const agent = await lockAgentConfiguration(
@@ -1520,7 +1534,10 @@ export class PostgresConversationExecutionTransactionV1
 		request: CreateRequest,
 		decide: CreateDecide,
 	): Promise<CreateConversationDecisionV1> {
-		return this.#transaction(async (transaction) => {
+		return this.#candidateTransaction(
+			request.authority,
+			"conversation.create",
+		)(async (transaction) => {
 			const authority = parseAuthority(request.authority);
 			if (request.command.agentId !== authority.agentId) {
 				return { outcome: "denied" };
@@ -1647,7 +1664,10 @@ export class PostgresConversationExecutionTransactionV1
 		request: MessageRequest,
 		decide: MessageDecide,
 	): Promise<ConversationCommandDecisionV1> {
-		return this.#transaction(async (transaction) => {
+		return this.#candidateTransaction(
+			request.authority,
+			"turn.submit",
+		)(async (transaction) => {
 			const authority = parseAuthority(request.authority);
 			// API governance locks precede Agent; Agent still precedes Conversation.
 			await this.#requireCurrentPersonalApiAdmission(transaction, authority);
@@ -2243,7 +2263,10 @@ export class PostgresConversationExecutionTransactionV1
 		request: RegenerationRequest,
 		decide: RegenerationDecide,
 	): Promise<ConversationCommandDecisionV1> {
-		return this.#transaction(async (transaction) => {
+		return this.#candidateTransaction(
+			request.authority,
+			"turn.regenerate",
+		)(async (transaction) => {
 			const authority = parseAuthority(request.authority);
 			// API governance locks precede Agent; Agent still precedes Conversation.
 			await this.#requireCurrentPersonalApiAdmission(transaction, authority);
@@ -2953,7 +2976,10 @@ export class PostgresConversationExecutionTransactionV1
 			ConversationTaskAdmissionTransactionPortV1["submitTask"]
 		>[1],
 	) {
-		return this.#transaction((transaction) =>
+		return this.#candidateTransaction(
+			request.authority,
+			"execution.submit",
+		)((transaction) =>
 			submitConversationTask(
 				transaction,
 				request,
@@ -3044,6 +3070,34 @@ export class PostgresConversationExecutionTransactionV1
 					)
 			`;
 		});
+	}
+
+	#candidateTransaction(input: unknown, operation: string) {
+		return async <T>(
+			work: (transaction: Transaction) => Promise<T>,
+		): Promise<T> => {
+			if (!this.#candidateAdmission) return this.#transaction(work);
+			const authority = parseAuthority(input);
+			const admission = await this.#candidateAdmission({
+				agentId: authority.agentId,
+				actorId: authority.actorId,
+				principalKind: authority.taskBoundary?.principal.kind,
+				operation,
+			}).catch(() => unavailable());
+			return runCandidateAdmissionTransaction(
+				(callback) => this.#transaction(callback),
+				admission,
+				authority.agentId,
+				work,
+			).catch((error: unknown) => {
+				if (
+					error instanceof ConversationExecutionError ||
+					error instanceof PersonalApiCredentialErrorV1
+				)
+					throw error;
+				return unavailable();
+			});
+		};
 	}
 
 	async #transaction<T>(

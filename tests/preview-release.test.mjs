@@ -1878,6 +1878,47 @@ test("installed p1 release restores only the selected successful deploy attempt 
 	run.display_title = "deploy-preview | p1 | deploy";
 	release.source.previewSlot = "p1";
 	writeFileSync(f.env.GITHUB_EVENT_PATH, JSON.stringify({ inputs: f.inputs }));
+	const verifier = {
+		...f.run(
+			88,
+			workflow,
+			"workflow_dispatch",
+			"deploy-preview | p1 | deploy",
+			15,
+		),
+		run_attempt: 3,
+	};
+	const verifierPath = "actions/runs/88/attempts/3";
+	f.replies.set(verifierPath, verifier);
+	f.artifacts(verifier, [
+		[
+			"preview-release-3",
+			"preview-release.json",
+			{
+				...release,
+				source: {
+					...release.source,
+					releaseRun: release.source.releaseRun + 1,
+					attempt: 3,
+				},
+			},
+		],
+	]);
+	run.conclusion = "failure";
+	const verifiedState = {
+		...state,
+		verificationRun: `https://github.com/${repository}/actions/runs/88/attempts/3`,
+	};
+	installedPreviewRelease(output, verifiedState, f.env, actions);
+	assert.deepEqual(JSON.parse(readFileSync(output, "utf8")), release);
+	rmSync(output);
+	verifier.conclusion = "failure";
+	assert.throws(
+		() => installedPreviewRelease(output, verifiedState, f.env, actions),
+		/PREVIEW_INSTALLED_PRODUCER_INVALID/u,
+	);
+	run.conclusion = "success";
+
 	const row = artifacts[0];
 	for (const [target, key, invalid] of [
 		[state, "sourceRun", state.sourceRun.replace(repository, "foreign/repo")],

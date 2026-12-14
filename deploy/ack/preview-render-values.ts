@@ -77,8 +77,8 @@ function singleAgentTarget(record: any, source: string, digests: Map<string, str
 	return target;
 }
 
-type Release = { source?: { repository?: string; sha?: string; previewSlot?: string }; manifests?: unknown };
-type RenderOptions = { pending?: boolean; allowMissingNonCodex?: boolean; expectedUid?: string };
+type Release = { source?: { repository?: string; sha?: string; previewSlot?: string; releaseRun?: number; attempt?: number }; manifests?: unknown };
+type RenderOptions = { pending?: boolean; allowMissingNonCodex?: boolean; expectedUid?: string; candidateBinding?: string; candidateAdoptionToken?: string; expiredCandidateScopeSha256?: string };
 
 export async function previewImagePullContext(slot: PreviewInstallationSlot, release: Release) {
 	const selected = previewSlot(slot.id);
@@ -151,10 +151,64 @@ export function inlinePreviewWorkerNetwork(network: string, readCapacity: () => 
 	return "const sessionCapacity = " + JSON.stringify({ modelEgress, dnsEgress, workspaceSnapshotEgress }) + ";" + network.slice(capacityImport.length);
 }
 
+async function previewClaudePaseoCandidate(
+	raw: unknown, input: { slot: string; clusterUid: string; namespace: string; installationId?: string; namespaceUid?: string;
+		source: string; releaseRun?: number; attempt?: number; imageDigest?: string }, now = Date.now(),
+) {
+	if (raw === null || typeof raw !== "object" || !Object.hasOwn(raw, "claudePaseo")) return undefined;
+	const { BrowserReleaseCandidateV1Schema } = await import("../../packages/contracts/src/runtime/browser-release-adoption.ts");
+	const invalid = "PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID";
+	const parsed = BrowserReleaseCandidateV1Schema.safeParse(raw);
+	assert(parsed.success && parsed.data.claudePaseo, invalid);
+	const scope = parsed.data;
+	const target = parsed.data.claudePaseo;
+	assert(scope.namespace === input.namespace && scope.source === input.source && scope.validUntil > now &&
+		target.slot === input.slot && target.clusterUid === input.clusterUid && target.installationId === input.installationId &&
+		target.namespaceUid === input.namespaceUid && scope.releaseRun === input.releaseRun && scope.attempt === input.attempt &&
+		target.imageDigest === input.imageDigest && new Set(scope.userIds).size === scope.userIds.length, invalid);
+	return { ...scope, claudePaseo: target };
+}
+
+export async function readExpiredPreviewClaudePaseoScope(bytes: Buffer) {
+	const raw = json(bytes);
+	if (raw === null || typeof raw !== "object" || !Object.hasOwn(raw, "claudePaseo")) return;
+	const { BrowserReleaseCandidateV1Schema } = await import("../../packages/contracts/src/runtime/browser-release-adoption.ts");
+	const parsed = BrowserReleaseCandidateV1Schema.safeParse(raw);
+	assert(parsed.success && parsed.data.claudePaseo, "PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID");
+	if (parsed.data.validUntil <= Date.now())
+		return createHash("sha256").update(bytes).digest("hex");
+}
+
+export async function readPreviewClaudePaseoCandidate(slot: PreviewInstallationSlot, release: Release, expectedUid?: string) {
+	const { selected, sourceSha, lane, root, environment, digests } = await previewImagePullContext(slot, release);
+	const secrets = join(root, ".secrets", selected);
+	const scopePath = "config/worker/browser-conformance-candidate.json";
+	if (!existsSync(join(secrets, scopePath))) return undefined;
+	const installed = json(await readPreviewInput(secrets, "material/installation.json"));
+	const candidate = await previewClaudePaseoCandidate(json(await readPreviewInput(secrets, scopePath)), {
+		slot: selected, clusterUid: lane.cluster.kubeSystemUid, namespace: lane.namespace,
+		installationId: installed.installationId, namespaceUid: installed.namespaceUid, source: sourceSha,
+		releaseRun: release.source?.releaseRun, attempt: release.source?.attempt, imageDigest: digests.get("agent-runtime-claude"),
+	});
+	if (candidate) assert(installed.environment === selected && installed.namespace === lane.namespace &&
+		(!expectedUid || expectedUid === installed.namespaceUid) &&
+		!existsSync(join(environment, "operator/single-agent-template-release.json")), "PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID");
+	return candidate;
+}
+
 export async function renderPreviewValues(slot: PreviewInstallationSlot, release: Release, options: RenderOptions = {}) {
 	const { selected, sourceSha, scope, lane, root, environment, prefix, registry, rows, digests, reference } =
 		await previewImagePullContext(slot, release);
 	const secrets = join(root, ".secrets", selected);
+	const { expiredCandidateScopeSha256 } = options;
+	const scopeFile = "browser-conformance-candidate.json";
+	if (expiredCandidateScopeSha256) {
+		const bytes = await readPreviewInput(secrets, "config/worker/" + scopeFile);
+		assert(await readExpiredPreviewClaudePaseoScope(bytes) === expiredCandidateScopeSha256,
+			"PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID");
+	}
+	const claudePaseoCandidate = expiredCandidateScopeSha256 ? undefined :
+		await readPreviewClaudePaseoCandidate(slot, release, options.expectedUid);
 	const images = {
 		web: reference("web"), api: reference("platform-api"), worker: reference("platform-worker"),
 		directory: reference("enterprise-directory-sync"),
@@ -210,8 +264,32 @@ export async function renderPreviewValues(slot: PreviewInstallationSlot, release
 		configuration[role] = files;
 	}
 	const worker = configuration.worker!;
+	if (expiredCandidateScopeSha256) delete worker[scopeFile];
 	const api = configuration.api!;
 	const plain = (value?: string) => Buffer.from(value ?? "", "base64").toString("utf8");
+	const candidateFile = "claude-paseo-candidate-binding.json";
+	const tokenFile = "claude-paseo-adoption-token";
+	const targetFile = "claude-paseo-adoption-target";
+	assert(!Object.hasOwn(api, candidateFile) && !Object.hasOwn(worker, candidateFile) &&
+		!Object.hasOwn(api, tokenFile) && !Object.hasOwn(worker, tokenFile) &&
+		!Object.hasOwn(api, targetFile) && !Object.hasOwn(worker, targetFile) &&
+		!Object.hasOwn(api, "browser-conformance-candidate.json"), "PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID");
+	if (options.candidateBinding || (claudePaseoCandidate && !options.pending)) {
+		const invalid = "PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID";
+		assert(claudePaseoCandidate && options.candidateBinding && !options.pending, invalid);
+		const { parseClaudePaseoCandidateBindingV1 } = await import("../../packages/model-catalog/dist/index.mjs");
+		const prepared = parseClaudePaseoCandidateBindingV1(json(plain(options.candidateBinding)));
+		const { claudePaseo: target, ...scope } = claudePaseoCandidate;
+		assert(prepared.schemaVersion === 1 && JSON.stringify(prepared.target) === JSON.stringify(target) &&
+			JSON.stringify(prepared.scope) === JSON.stringify(scope) &&
+			prepared.imageRepository === prefix + "/agent-runtime-claude", invalid);
+		api[candidateFile] = worker[candidateFile] = options.candidateBinding;
+		if (options.candidateAdoptionToken) {
+			assert(/^[a-f0-9]{64}$/u.test(options.candidateAdoptionToken), invalid);
+			api[tokenFile] = worker[tokenFile] = Buffer.from(options.candidateAdoptionToken).toString("base64");
+			api[targetFile] = worker[targetFile] = Buffer.from(target.agentId).toString("base64");
+		}
+	}
 	if (worker["worker-network.mjs"]) worker["worker-network.mjs"] = Buffer.from(
 		inlinePreviewWorkerNetwork(plain(worker["worker-network.mjs"]), () => json(plain(worker["session-capacity.json"])))).toString("base64");
 	const templates = new Set(templateIds.map(id => reference("agent-runtime-" + id)));
@@ -247,7 +325,7 @@ export async function renderPreviewValues(slot: PreviewInstallationSlot, release
 		? json(await readPreviewInput(environment, "deploy-materials.json"))
 		: undefined;
 	if (configuredOperations) configuration.operations = operations;
-	return { prefix, releaseReferences: rows.map(image => reference(image.name)), missing, values: {
+	return { prefix, releaseReferences: rows.map(image => reference(image.name)), missing, claudePaseoCandidate, values: {
 		directory: { corpId }, ...(registry ? { standardTemplateRegistry: registry } : {}), deploymentRelease: release, images,
 		imageCaches: { pullSecret: lane.images.pullSecret, images: [...templateIds.map(id => reference("agent-runtime-" + id)),
 			reference("agent-runtime-host"), images.api, images.worker], groups: [...templates].map(image => [image, images.worker]) },

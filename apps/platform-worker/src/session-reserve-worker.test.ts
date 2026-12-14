@@ -535,6 +535,17 @@ describe("Session reserve Worker", () => {
 
 	it("retires definite admission rejection and keeps raw errors out of diagnostics", async () => {
 		const f = fixture();
+		const release = vi.fn(async () => {});
+		const hold = vi.fn(async () =>
+			Object.assign(release, { assertCurrent() {} }),
+		);
+		Object.assign(f.adapter, { holdCandidatePreparation: hold });
+		f.store.inspect.mockImplementationOnce(async () => ({
+			...f.claim,
+			status: "retiring",
+			operations: structuredClone(f.claim.operations),
+			currentProfileDigest: f.row.profileDigest,
+		}));
 		f.adapter.create.mockRejectedValueOnce(
 			new WorkloadKubernetesError("unavailable", {
 				status: 403,
@@ -548,6 +559,9 @@ describe("Session reserve Worker", () => {
 			expect.objectContaining({ response: "rejected", resource: null }),
 		);
 		expect(f.store.retire).toHaveBeenCalledOnce();
+		expect(f.store.inspect).toHaveBeenCalled();
+		expect(hold).toHaveBeenCalled();
+		expect(release.mock.calls.length).toBe(hold.mock.calls.length);
 	});
 
 	it("persists a retiring intent before conditional deletion and verifies absence", async () => {

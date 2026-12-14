@@ -1743,6 +1743,21 @@ test("the source sampling publisher verifies the candidate and omits all site an
 test("only the selected Worker candidate Scope can reach the deploy archive", (t) => {
 	const f = publisher(t, "p2", "deploy");
 	const path = ".secrets/p2/config/worker/browser-conformance-candidate.json";
+	const installationPath = f.file(".secrets/p2/material/installation.json");
+	const materialsPath = f.file("environments/p2/deploy-materials.json");
+	const installation = JSON.parse(readFileSync(installationPath));
+	const namespaceUid = installation.installationId;
+	writeFileSync(
+		installationPath,
+		JSON.stringify({ ...installation, namespaceUid }),
+	);
+	writeFileSync(
+		materialsPath,
+		JSON.stringify({
+			...JSON.parse(readFileSync(materialsPath)),
+			namespaceUid,
+		}),
+	);
 	const source = "c".repeat(40);
 	writeFileSync(
 		f.event,
@@ -1788,16 +1803,70 @@ test("only the selected Worker candidate Scope can reach the deploy archive", (t
 		assert.deepEqual(readFileSync(f.secretFile), withoutScope);
 		rmSync(f.file(wrongPath));
 	}
-	writeFileSync(f.file(path), JSON.stringify(scope));
+	const lane = JSON.parse(readFileSync(f.file("environments/p2/lane.json")));
+	const claudePaseo = {
+		slot: "p2",
+		clusterUid: lane.cluster.kubeSystemUid,
+		namespaceUid,
+		installationId: installation.installationId,
+		agentId: "named-claude",
+		configurationRevision: 1,
+		templateId: "claude",
+		transport: "paseo-sdk-pod",
+		imageDigest: `sha256:${"c".repeat(64)}`,
+		browserDeclarationSha256: "b".repeat(64),
+	};
+	writeFileSync(
+		f.file(path),
+		JSON.stringify({ ...scope, claudePaseo: { ...claudePaseo, slot: "p3" } }),
+	);
+	f.commit();
+	assert.throws(() => publishInputs(next), /PREVIEW_DEPLOY_INPUT_INVALID/);
+	assert.deepEqual(readFileSync(f.secretFile), withoutScope);
+	const namedScope = { ...scope, claudePaseo };
+	writeFileSync(f.file(path), JSON.stringify(namedScope));
 	const sha = f.commit();
 	assert.equal(publishInputs(next).commit, sha);
 	const unpack = join(f.dir, "candidate-projection");
 	mkdirSync(unpack);
 	const root = readInputs(unpack, "fake", sha, next, "p2");
-	assert.deepEqual(JSON.parse(readFileSync(join(root, path))), scope);
+	assert.deepEqual(JSON.parse(readFileSync(join(root, path))), namedScope);
 	assert.equal(
 		existsSync(join(root, path.replace("/worker/", "/api/"))),
 		false,
+	);
+
+	const advance = Date.now();
+	t.mock.method(Date, "now", () => advance + 31 * 60_000);
+	const expiredRun = { ...next, GITHUB_RUN_ID: "44" };
+	assert.equal(publishInputs(expiredRun).commit, sha);
+	const withdrawnProjection = join(f.dir, "withdrawal-projection");
+	mkdirSync(withdrawnProjection);
+	const withdrawalRoot = readInputs(
+		withdrawnProjection,
+		"fake",
+		sha,
+		expiredRun,
+		"p2",
+	);
+	assert.deepEqual(
+		JSON.parse(readFileSync(join(withdrawalRoot, path))),
+		namedScope,
+	);
+	writeFileSync(
+		f.event,
+		JSON.stringify({
+			inputs: {
+				command: "deploy",
+				slot: "p2",
+				source_sha: source,
+				replace: true,
+			},
+		}),
+	);
+	assert.throws(
+		() => publishInputs({ ...expiredRun, GITHUB_RUN_ID: "45" }),
+		/PREVIEW_DEPLOY_INPUT_INVALID/,
 	);
 });
 
@@ -2237,7 +2306,7 @@ for (const oldPhase of ["deployed", "prepared"]) {
 			`import { registerHooks } from 'node:module';
 		const state=${JSON.stringify(state)};
 		const fake={
-			'./source-checkout.ts':\`import fs from 'node:fs';import {join} from 'node:path';export function checkoutSource(sha,dir){const root=join(dir,'deploy/ack');fs.mkdirSync(join(root,'chart'),{recursive:true});fs.writeFileSync(join(root,'chart/Chart.yaml'),'');for(const [m,body] of Object.entries(${JSON.stringify(appScriptBodies)}))fs.writeFileSync(join(dir,m),body);fs.writeFileSync(join(root,'preview-material.ts'),'export const verifyPreviewSlotMaterial=()=>{}, verifyPreviewMaterialProjection=()=>({messagingEnabled:false});');fs.writeFileSync(join(root,'preview-registry-pull.ts'),'export const verifyPreviewPullImages=()=>{};');fs.writeFileSync(join(root,'preview-helm-write.ts'),\\\`import fs from 'node:fs';export async function applyPreviewHelm({env,namespaceUid}){const path=\${JSON.stringify(state)};const s=JSON.parse(fs.readFileSync(path));const release=JSON.parse(fs.readFileSync(env.AGENT_INFRA_RELEASE_FILE));s.business.push(namespaceUid);s.deployed={branch:release.source.branch,sourceSha:release.source.sha,recordRun:env.GITHUB_RUN_ID,recordAttempt:env.GITHUB_RUN_ATTEMPT};fs.writeFileSync(path,JSON.stringify(s));return {revision:1};}\\\`);}\`,
+			'./source-checkout.ts':\`import fs from 'node:fs';import {join} from 'node:path';export function checkoutSource(sha,dir){const root=join(dir,'deploy/ack');fs.mkdirSync(join(root,'chart'),{recursive:true});fs.writeFileSync(join(root,'chart/Chart.yaml'),'');for(const [m,body] of Object.entries(${JSON.stringify(appScriptBodies)}))fs.writeFileSync(join(dir,m),body);fs.writeFileSync(join(root,'preview-material.ts'),'export const verifyPreviewSlotMaterial=()=>{}, verifyPreviewMaterialProjection=()=>({messagingEnabled:false});');fs.writeFileSync(join(root,'preview-registry-pull.ts'),'export const verifyPreviewPullImages=()=>{};');fs.writeFileSync(join(root,'preview-claude-paseo-withdrawal.ts'),'export const readPendingClaudePaseoWithdrawal=()=>undefined;');fs.writeFileSync(join(root,'preview-helm-write.ts'),\\\`import fs from 'node:fs';export async function applyPreviewHelm({env,namespaceUid}){const path=\${JSON.stringify(state)};const s=JSON.parse(fs.readFileSync(path));const release=JSON.parse(fs.readFileSync(env.AGENT_INFRA_RELEASE_FILE));s.business.push(namespaceUid);s.deployed={branch:release.source.branch,sourceSha:release.source.sha,recordRun:env.GITHUB_RUN_ID,recordAttempt:env.GITHUB_RUN_ATTEMPT};fs.writeFileSync(path,JSON.stringify(s));return {revision:1};}\\\`);}\`,
 			'./preview-deploy-materials.ts':'export const projectPreviewDeployMaterials=()=>()=>{};',
 			'./preview-platform-access.ts':'export const verifyPreviewPlatformAccess=()=>{};',
 			'./preview-certificate.ts':'export const runPreviewCertificate=()=>{};',

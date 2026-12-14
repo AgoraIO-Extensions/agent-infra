@@ -240,8 +240,13 @@ spec:
             - name: AGENT_INFRA_OPERATIONS_NAMESPACE
               valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
             {{- end }}
+            {{- with index (.Values.configuration.worker | default dict) "claude-paseo-adoption-target" }}
+            - {name: PLATFORM_WORKER_CLAUDE_PASEO_TARGET, value: {{ . | b64dec | quote }}}
+            {{- end }}
             {{- if $nativeMetadata.enabled }}
             - {name: PLATFORM_WORKER_NATIVE_METADATA_GATEWAY_ENABLED, value: "true"}
+            - name: PLATFORM_WORKER_CANDIDATE_INSTANCE_UID
+              valueFrom: {fieldRef: {fieldPath: metadata.uid}}
             - {name: PLATFORM_WORKER_NATIVE_METADATA_GATEWAY_PORT, value: {{ $nativeMetadata.port | quote }}}
             - {name: PLATFORM_WORKER_NATIVE_METADATA_GATEWAY_ORIGIN, value: {{ printf "http://%s" (include "agentInfra.nativeMetadataServiceName" .) | quote }}}
             - {name: PLATFORM_WORKER_RELEASE_NAME, value: {{ .Release.Name | quote }}}
@@ -447,6 +452,9 @@ metadata:{{ include "ack.workloadNamespaceField" $ }}
     app.kubernetes.io/component: platform-worker
 spec:
   type: ClusterIP
+  {{- if hasKey (.Values.configuration.worker | default dict) "claude-paseo-adoption-token" }}
+  sessionAffinity: ClientIP
+  {{- end }}
   selector:
     app.kubernetes.io/name: agent-infra
     app.kubernetes.io/component: platform-worker

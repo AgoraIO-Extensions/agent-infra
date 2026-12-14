@@ -43,7 +43,10 @@ import {
 	// This adapter deliberately consumes the resource-only renderer; it never
 	// manufactures a principal or channel for an unclaimed reserve.
 } from "./session-workload-adapter.js";
-import { workerTemplateBindingsForAgentV1 } from "./single-agent-template-binding.js";
+import {
+	readClaudePaseoConfigurationRevisionV1,
+	workerTemplateBindingsForAgentV1,
+} from "./single-agent-template-binding.js";
 import { readSkillHubDeliveryV1 } from "./skill-hub-delivery.js";
 import {
 	hasAdditionalEgressPolicyV1,
@@ -64,6 +67,9 @@ export interface SessionSandboxReserveAdapterOptionsV1 {
 		| "client"
 		| "policy"
 		| "templateModelBindings"
+		| "claudePaseoCandidate"
+		| "readStandardTemplateReleaseAuthority"
+		| "holdCandidateDecision"
 		| "singleAgentTemplateRelease"
 		| "committedTemplateReleases"
 		| "fetch"
@@ -163,9 +169,11 @@ function reserveTemplateBindingSha256s(
 	options: SessionSandboxReserveAdapterOptionsV1,
 	agentId: string,
 ) {
-	return workerTemplateBindingsForAgentV1(options.workload, agentId).map(
-		(binding) => sessionSandboxReserveDigestV1([agentId, binding]),
-	);
+	return workerTemplateBindingsForAgentV1(
+		options.workload,
+		agentId,
+		options.workload.claudePaseoCandidate?.target.configurationRevision,
+	).map((binding) => sessionSandboxReserveDigestV1([agentId, binding]));
 }
 
 function reserveResourceInput(
@@ -252,6 +260,10 @@ function reserveResourceInput(
 		"running",
 		1,
 		1,
+		true,
+		false,
+		false,
+		options.workload.claudePaseoCandidate?.target.configurationRevision,
 	);
 	if (claim.profile.maintenanceView && !resources.maintenanceView)
 		throw new WorkloadKubernetesError("policy");
@@ -419,6 +431,15 @@ function assembleReserveAdapter(
 		claim: SessionSandboxReserveObservationV1,
 	): Promise<boolean> => {
 		identityClaim(claim);
+		const candidate = options.workload.claudePaseoCandidate;
+		if (
+			candidate?.target.agentId === claim.agentId &&
+			(await readClaudePaseoConfigurationRevisionV1(
+				options.workload,
+				claim.agentId,
+			)) !== candidate.target.configurationRevision
+		)
+			return false;
 		const current = options.workload.connectionDeliveryCurrent;
 		if (!current) return true;
 		const input = preparation
@@ -522,6 +543,15 @@ function assembleReserveAdapter(
 			})
 		: undefined;
 	return {
+		holdCandidatePreparation: options.workload.holdCandidateDecision
+			? (agentId: string) =>
+					options.workload.holdCandidateDecision!({
+						agentId,
+						actorId: "",
+						principalKind: "worker",
+						operation: "session.reserve",
+					})
+			: undefined,
 		...(executor ? { executor } : {}),
 		...(!preparation && {
 			recoveryTemplateBindings: (agentIds: readonly string[]) =>

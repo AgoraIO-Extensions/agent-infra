@@ -183,6 +183,8 @@ interface AssemblyQueries {
 }
 
 export interface PlatformApiAssemblyInput {
+	readonly candidateAgentId?: string;
+	readonly candidateAdmission?: import("@agent-infra/platform-store").PostgresConversationExecutionOptionsV1["candidateAdmission"];
 	readonly connectionRegistrationOwnerRead?: {
 		readonly readOnlyPolicy?: PlatformApiAssemblyInput["connectionConsumerRegistration"];
 		readonly credentialHash: string;
@@ -466,6 +468,7 @@ export function assemblePlatformApi(
 		wecomDeployment && resolveWecomBinding
 			? assembleWecomApiV1(input.databaseUrl, {
 					...wecomDeployment,
+					candidateAgentId: input.candidateAgentId,
 					workspaceCheckpointProfile,
 					confirmSavedPersonalRelayKey:
 						savedKeyCandidatesTransport?.confirmSavedPersonalRelayKey,
@@ -498,6 +501,7 @@ export function assemblePlatformApi(
 		? {
 				databaseUrl: input.databaseUrl,
 				directory: userDirectory,
+				candidateAgentId: input.candidateAgentId,
 				loadDataPolicy: input.evaluation.loadPolicy,
 				relayDirectory: externalStore,
 				loadExperimentPolicy: input.evaluation.loadExperimentPolicy,
@@ -806,6 +810,7 @@ export function assemblePlatformApi(
 		};
 	const conversationTransaction =
 		new PostgresConversationExecutionTransactionV1({
+			candidateAdmission: input.candidateAdmission,
 			archiveRecoveryWriteEnabled:
 				process.env.PLATFORM_ORIGINAL_TURN_ARCHIVE_RECOVERY_WRITE === "true",
 			relayDirectory: externalStore,
@@ -1535,6 +1540,7 @@ export function assemblePlatformApi(
 		input.browserCommands ??
 		createPostgresBrowserCommandAdmissionV1({
 			databaseUrl: input.databaseUrl,
+			candidateAdmission: input.candidateAdmission,
 			authorization: conversationAuthorization,
 		});
 	const browserCommandStore =

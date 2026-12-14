@@ -79,10 +79,39 @@ Operations 资源，并核对 Worker 实际挂载的配置来自所选槽位。�
 Worker 根据实际 Prepare run/attempt、当前用户和模板 digest 复核。原始
 `browser-conformance-candidate.json` 只挂载给 Worker。
 
-具名 Claude Paseo 浏览器候选的部署装配、正式采用与回滚要求见
+具名 Claude Paseo 浏览器候选使用已安装槽位的普通受保护预览部署。把 `claudePaseo` 加到
+上述 Worker Scope，填入 `slot`、`clusterUid`、`namespaceUid`、`installationId`、
+`agentId`、`configurationRevision`、`templateId: claude`、`transport: paseo-sdk-pod`、
+`imageDigest` 与 `browserDeclarationSha256`。沿用 Scope 外层的 `namespace`、`source`、
+`releaseRun`、`attempt`、`validUntil` 与 `userIds`。这些值必须对应同一已选 Preview
+Prepare 发布和已获准的 Agent 当前修订。测试者须持有该 Agent 的使用权限，并列在 Scope。
+部署身份按当前正式目录只读核对目标。先回读该 Agent 已获准的镜像摘要与正式 Claude Native
+目录，须和所选 Prepare 中的 Claude 摘要一致。仍使用旧摘要时，先从 Agent 配置提交正式标准模板升级，
+待当前修订和镜像回读一致后再签发候选 Scope。`browserDeclarationSha256` 是按 Runtime
+Browser declaration schema 解析并以 JSON 序列化后的 SHA-256。选用已包含本能力的 App 和执行器，
+分别沿普通预览的来源资格核对精确提交和同源回执。
+
+四模板普通预检仍执行原 Claude Native 校验。具名 Claude Paseo 使用同一安装的独立单 Agent
+测量，经正式模型和容量校验后派生 API/Worker 的只读配置。正式部署以原 Helm revision、
+预检归档及安装回读为准。交接时提供槽位与 namespace UID、App SHA、Prepare run/attempt、
+目标 Agent 与配置修订、Claude digest、采用归档和正式部署回执。候选只适用于原安装的
+同槽升级。退出候选时从受保护配置移除整个 Worker `browser-conformance-candidate.json`，
+用原普通部署验证正式绑定。已受理操作沿原 Session/fence 核对。参见
 [工程 Spec §10.4](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#具名-claude-paseo-浏览器隔离候选)。
 同槽撤销使用该节规定的撤销完成证据。只提交材料或完成 Helm rollout 时，发布仍待核实。
-实际支持入口由 [#5559](https://github.com/AgoraIO-Extensions/agent-infra/issues/5559) 交付。
+候选 App 必须启用 `worker.nativeMetadataGateway.enabled`。API 通过该内部网关用安装专用凭据登记决定，
+Worker 从固定标记读回部署完成回执。原始 Scope 仅挂载到 Worker，派生绑定分别挂载到 API 的
+`/app/deployment` 和 Worker 的 `/var/run/agent-infra/deployment`。部署前通过原受保护配置流程安装
+`<namespace>-candidate-marker` 和 `<namespace>-candidate-operations` 两份准入策略及同名绑定。
+前者限制完成标记写入，后者限制决定登记的关闭和更新。使用包含候选决定接口及两个读取端的 App 源码。
+
+续办继续使用普通 `deploy` 命令、原槽位、分支、App SHA 和同一仍生效的受保护 Scope。部署按
+原 namespace UID、安装与发布围栏识别原计划、实际 Helm 修订、已提交回执和登记状态，回读原预检归档。
+只有当前 Scope 和已核实证据仍匹配，才补全同一次采用。回执已发布且登记已打开时，读取原核实运行。
+回退到旧 App 前，先用支持该接口的 App 撤下候选，确认原 Host 授权失效和槽位状态 `deployed`，
+再用去掉候选材料的正常部署路径更换 App。
+槽位状态的 `sourceRun` 提供实际 Helm 安装运行，供普通验收读取该次 Prepare 制品。
+核实由后续运行完成时，槽位另保留 `verificationRun`。
 
 File Exchange 根据已投影的 `storage.credentialsFile` 读取对应文件，省略时由预览的 API 进程
 通过同一 S3 SDK client 解析部署身份的凭据链。缺少凭据的 API 在进入 Ready 前拒绝启动。需要 SDK 凭据链的预览探针从当前 API 的健康响应读取固定确认状态；

@@ -15,6 +15,7 @@ import {
 	type WorkloadReconciliationStateV1,
 } from "@agent-infra/platform-core";
 import type { Transaction } from "./conversation-execution-common.js";
+import postgres from "./observed-postgres.js";
 import { noteSessionRecoveryWriteV1 } from "./session-recovery-write-transaction.js";
 import { reserveSessionSandboxResumeBudgetV1 } from "./session-sandbox-reserves.js";
 import {
@@ -51,6 +52,7 @@ export interface SessionSandboxWorkerPolicyV1 extends SessionSandboxPolicyV1 {
 	/** Checks the Worker-selected deployment approval for an unprepared allocation. */
 	readonly selectedCapacityCurrent?: (
 		state: WorkloadReconciliationStateV1,
+		currentConfigurationRevision: number,
 	) => boolean;
 	/** Compatibility with the current Worker even after a capacity approval is withdrawn. */
 	readonly sessionComputeCompatible?: (
@@ -252,10 +254,53 @@ export async function readSessionSandboxRuntimeState(
 		policy.namespace !== workerPolicy.namespace
 	)
 		return null;
+	const observation = row.resource_observation;
+	let retainedPaseoSource: SessionSandboxRuntimeStateV1["retainedPaseoSource"];
+	if (
+		originalExecutionRecovery &&
+		/^agent-infra-preview-p[2-5]$/u.test(policy.namespace) &&
+		row.status === "ready" &&
+		observation?.status === "ready"
+	) {
+		const preparations = await run(transaction<
+			{ deployment: unknown; model_projection: unknown }[]
+		>`
+			select payload->'deployment' as deployment, payload->'modelProjection' as model_projection
+			from platform.outbox_items where scope_type = 'conversation' and scope_id = ${sandbox.sessionId}
+				and operation = 'conversation.sandbox.reconcile.v1'
+				and payload->>'sessionGeneration' = ${String(sandbox.generation)}
+				and payload #>> '{modelProjection,standardTemplateBinding,driver}' = 'claude'
+				and payload #>> '{modelProjection,standardTemplateBinding,transport}' = 'paseo-sdk-pod'
+			limit 2`);
+		const prepared = preparations.length === 1 ? preparations[0] : undefined;
+		const original = AgentWorkloadDesiredV1Schema.safeParse(
+			prepared?.deployment,
+		);
+		if (
+			original.success &&
+			original.data.agentId === sandbox.agentId &&
+			original.data.imageDigest === policy.imageDigest &&
+			original.data.configRevision === policy.configurationRevision &&
+			original.data.workloadRevision === policy.workloadRevision &&
+			original.data.desiredState === "running" &&
+			original.data.runtimeManifest.interactionMode === "platform-adapter" &&
+			original.data.runtimeManifest.capabilities?.browser
+		) {
+			retainedPaseoSource = {
+				sandbox,
+				resourceFence,
+				policy,
+				observation,
+				deployment: original.data,
+				modelProjection: prepared?.model_projection,
+			};
+		}
+	}
 	// Read current facts without acquiring Agent locks after the Conversation mutex.
 	// The allocation retains its verified resource policy when a deployment default changes.
 	// This receipt never replaces the original prepareRuntimeDispatch authority recheck.
 	if (
+		!retainedPaseoSource &&
 		!isSessionSandboxPolicyCurrentV1({
 			agentId: sandbox.agentId,
 			policy,
@@ -273,7 +318,6 @@ export async function readSessionSandboxRuntimeState(
 		})
 	)
 		return null;
-	const observation = row.resource_observation;
 	if (
 		row.status === "ready" &&
 		(observation?.status !== "ready" ||
@@ -300,7 +344,139 @@ export async function readSessionSandboxRuntimeState(
 		policy,
 		observation,
 		...(executorInstance ? { executorInstance } : {}),
+		...(retainedPaseoSource ? { retainedPaseoSource } : {}),
 	};
+}
+
+/**
+ * Close the affected original Host set after the candidate signer has stopped.
+ * The frozen Scope identifies the affected preparation. The Session's resource
+ * policy carries its Runtime revision (ADR-0028).
+ */
+export async function readClaudePaseoWithdrawalSessionsV1(input: {
+	databaseUrl: string;
+	agentId: string;
+	namespace: string;
+	imageDigest: string;
+	scope: { sha256: string; validUntil: number };
+}) {
+	const client = postgres(input.databaseUrl, { max: 1 });
+	try {
+		return await client.begin(
+			"read only isolation level repeatable read",
+			async (tx) => {
+				const rows = await tx<
+					{
+						conversation_id: string;
+						resource_hash: string | null;
+						bindings: {
+							driver: string | null;
+							transport: string | null;
+							scope: unknown;
+						}[];
+						registrations: { hostPodUid: string; sessionPodUid: string }[];
+					}[]
+				>`
+				select a.conversation_id, a.resource_policy->>'resourceConfigurationHash' as resource_hash, coalesce(preparation.bindings, '[]'::jsonb) as bindings,
+					coalesce(registration.pods, '[]'::jsonb) as registrations
+				from platform.session_sandbox_allocations a
+				left join lateral (
+					select jsonb_agg(distinct jsonb_build_object(
+						'driver', model#>>'{standardTemplateBinding,driver}',
+						'transport', model#>>'{standardTemplateBinding,transport}',
+						'scope', model#>'{standardTemplateBinding,claudePaseoScope}')) as bindings
+					from (
+						select coalesce(o.payload#>'{lifecycle,source,modelProjection}', o.payload->'modelProjection') as model
+						from platform.outbox_items o
+						where o.scope_type = 'conversation' and o.scope_id = a.conversation_id
+						  and o.operation = 'conversation.sandbox.reconcile.v1'
+						  and o.payload->>'sessionGeneration' = a.session_generation::text
+					) original
+				) preparation on true
+				left join lateral (
+					select jsonb_agg(distinct jsonb_build_object(
+						'hostPodUid', e.managed_runtime_target #>> '{registration,podUid}',
+						'sessionPodUid', e.managed_runtime_target->>'sessionPodUid')) as pods
+					from platform.conversation_executions e
+					where e.sandbox_id = a.sandbox_id and e.session_generation = a.session_generation
+					  and e.managed_runtime_target is not null
+				) registration on true
+				where a.agent_id = ${input.agentId}
+				  and (
+				    (a.resource_policy->>'namespace' = ${input.namespace}
+				       and a.resource_policy->>'imageDigest' = ${input.imageDigest})
+				    or (a.resource_policy is null and registration.pods is not null)
+				  )
+				order by a.conversation_id`;
+				const sessions = [];
+				for (const row of rows) {
+					const [binding] = row.bindings;
+					if (row.bindings.length !== 1 || binding?.driver !== "claude") {
+						if (row.registrations.length)
+							throw new Error("CLAUDE_PASEO_WITHDRAWAL_UNAVAILABLE");
+						continue;
+					}
+					if (binding.transport === null) continue;
+					if (binding.transport !== "paseo-sdk-pod")
+						throw new Error("CLAUDE_PASEO_WITHDRAWAL_UNAVAILABLE");
+					const scope = binding.scope as {
+						sha256?: unknown;
+						validUntil?: unknown;
+					} | null;
+					if (
+						!scope ||
+						typeof scope.sha256 !== "string" ||
+						!/^[a-f0-9]{64}$/u.test(scope.sha256) ||
+						typeof scope.validUntil !== "number" ||
+						!Number.isSafeInteger(scope.validUntil) ||
+						scope.validUntil < 1
+					)
+						throw new Error("CLAUDE_PASEO_WITHDRAWAL_UNAVAILABLE");
+					if (
+						scope.sha256 !== input.scope.sha256 ||
+						scope.validUntil !== input.scope.validUntil
+					)
+						continue;
+					if (!row.resource_hash)
+						throw new Error("CLAUDE_PASEO_WITHDRAWAL_UNAVAILABLE");
+					const sandbox = await readSessionSandboxBinding(
+						tx,
+						row.conversation_id,
+					);
+					const state =
+						sandbox &&
+						(await readSessionSandboxRuntimeState(
+							tx,
+							sandbox,
+							{
+								namespace: input.namespace,
+								resourceConfigurationHash: row.resource_hash,
+							},
+							true,
+						));
+					const source = state?.retainedPaseoSource ?? state?.controlSource;
+					const pods = source?.observation?.resources.filter(
+						(resource) => resource.kind === "Pod",
+					);
+					if (
+						!state ||
+						!source ||
+						!pods ||
+						pods.length !== 1 ||
+						!pods[0]?.uid ||
+						row.registrations.length !== 1 ||
+						!row.registrations[0]?.hostPodUid ||
+						row.registrations[0].sessionPodUid !== pods[0].uid
+					)
+						throw new Error("CLAUDE_PASEO_WITHDRAWAL_UNAVAILABLE");
+					sessions.push({ state, registeredRuntime: row.registrations[0] });
+				}
+				return sessions;
+			},
+		);
+	} finally {
+		await client.end();
+	}
 }
 
 /** Read after locking Conversation so a resource observation cannot race this snapshot. */

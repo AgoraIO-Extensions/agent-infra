@@ -19,6 +19,7 @@ import {
 	createConversationExecutionUseCaseV1,
 	createConversationTaskAdmissionUseCaseV1,
 	createSessionWorkspaceReclamationV1,
+	createWorkloadReconciliationV1,
 	decodeAgentConfigurationRecordV3,
 	type SessionSandboxReconciliationClaimV1,
 	type SessionSandboxReserveConfigurationV1,
@@ -91,6 +92,7 @@ import {
 } from "./session-sandbox-reserves.js";
 import { persistSessionSandboxUpgradeIntents } from "./session-sandbox-upgrade.js";
 import { PostgresSessionWorkspaceReclamationStoreV1 } from "./session-workspace-reclamation.js";
+import { openPostgresWorkloadReconciliationStoreV1 } from "./workload-reconciliation.js";
 import { PostgresWorkspaceCheckpointStoreV1 } from "./workspace-checkpoint-store.js";
 
 const imageDigest = `sha256:${"a".repeat(64)}`;
@@ -3603,6 +3605,44 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 			);
 		expect(await read(matching)).toMatchObject({ kind: "refill" });
 		expect(await read(drifted)).toBeUndefined();
+
+		await sql`
+			update platform.workload_reconciliations
+			set state = state || '{"phase":"rejected","rollback":true,"failureCode":"reconciliation_failed"}'::jsonb,
+				next_attempt_at = clock_timestamp()
+			where agent_id = 'agent'
+		`;
+		expect(await read(matching)).toBeUndefined();
+		expect(await store.prepare("agent")).toBeNull();
+		const work = openPostgresWorkloadReconciliationStoreV1({
+			databaseUrl: database.databaseUrl,
+			monitorDelayMs: 0,
+			retryDelayMs: 0,
+		});
+		stores.push(work);
+		const worker = createWorkloadReconciliationV1({
+			store: work,
+			runtime: {
+				deploymentBindingFingerprint: () =>
+					sessionSandboxReserveDigestV1(matches),
+				deploymentBindingChanged: () => false,
+				async preflight(_input, state) {
+					if (!state.verified)
+						throw new Error("Expected verified Native binding");
+					return state.verified;
+				},
+				closeRoute: async () => {},
+				apply: async () => ({ uid: "workload-agent", generation: 1 }),
+				observe: async () => "healthy",
+				capabilities: async () => ({}),
+				activateSecrets: async () => "active",
+				promote: async () => {},
+				discardUnactivatedSecrets: async () => true,
+				cleanup: async () => true,
+			},
+		});
+		for (let step = 0; step < 7; step++) await worker.tick("workload-recovery");
+		expect(await read(matching)).toMatchObject({ kind: "refill" });
 		const id = await store.prepare("agent");
 		if (!id) throw new Error("Expected reserve");
 		const claim = await store.claimLease({

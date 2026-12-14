@@ -125,6 +125,110 @@ beforeEach(async () => {
 	await sql`insert into platform.outbox_items(id, scope_type, scope_id, operation, payload, trace_id, request_id) values ('task-a', 'agent', 'agent-a', 'agent.workload.reconcile.v1', ${sql.json({ schemaVersion: 1, agentId: "agent-a", revision: 1, workloadRevision: 1, fence: 1, desiredState: "running" })}, 'trace-a', 'request-a')`;
 });
 
+it("keeps attempted deployment metadata out of the V1 row and invalidates it after a legacy write", async () => {
+	const fingerprint = "b".repeat(64);
+	const worker = createWorkloadReconciliationV1({
+		store: first,
+		runtime: { ...runtime(), deploymentBindingFingerprint: () => fingerprint },
+	});
+	const legacyStoreModule = process.env.WORKLOAD_LEGACY_STORE_MODULE;
+	const legacyCoreModule = process.env.WORKLOAD_LEGACY_CORE_MODULE;
+	expect(Boolean(legacyStoreModule)).toBe(Boolean(legacyCoreModule));
+	const priorStore: typeof import("@agent-infra/platform-store") | undefined =
+		legacyStoreModule
+			? await import(pathToFileURL(legacyStoreModule).href)
+			: undefined;
+	const priorCore: typeof import("@agent-infra/platform-core") | undefined =
+		legacyCoreModule
+			? await import(pathToFileURL(legacyCoreModule).href)
+			: undefined;
+	const priorWriter = priorStore?.openPostgresWorkloadReconciliationStoreV1({
+		...database,
+		retryDelayMs: 0,
+		monitorDelayMs: 0,
+	});
+	const reader = (
+		priorStore?.openPostgresWorkloadStateReaderV1 ??
+		openPostgresWorkloadStateReaderV1
+	)(database);
+	const transaction = new PostgresAgentManagementTransactionV1(database);
+	const currentReconciliation = () =>
+		sql`
+		select revision::text, state, updated_at::text,
+			attempted_deployment_binding,
+			attempted_deployment_binding->'updatedAt' = to_jsonb(extract(epoch from updated_at)) as bound
+		from platform.workload_reconciliations where agent_id = 'agent-a'
+	`.then((rows) => rows[0]!);
+	try {
+		for (let index = 0; index < 8; index++) await worker.tick("worker-current");
+		const saved = await currentReconciliation();
+		expect(saved).toMatchObject({ state: { phase: "ready" }, bound: true });
+		expect(saved.state).not.toHaveProperty("attemptedDeploymentBinding");
+		expect(saved.attempted_deployment_binding.fingerprint).toBe(fingerprint);
+		expect(await reader.readCurrentState("agent-a")).toEqual(saved.state);
+		const prior = (
+			priorCore?.createWorkloadReconciliationV1 ??
+			createWorkloadReconciliationV1
+		)({
+			store: priorWriter ?? first,
+			runtime: runtime(),
+		});
+		if (priorWriter) {
+			expect(await prior.tick("worker-original")).toBe("advanced");
+		} else {
+			// Emulate the legacy state write with unchanged state and revision.
+			await sql`update platform.workload_reconciliations
+				set updated_at = statement_timestamp()
+				where agent_id = 'agent-a' and revision = ${saved.revision}`;
+		}
+		const changed = await currentReconciliation();
+		expect(changed).toMatchObject({ revision: saved.revision, bound: false });
+		expect(changed.state).toEqual(saved.state);
+		expect(changed.attempted_deployment_binding).toEqual(
+			saved.attempted_deployment_binding,
+		);
+		let reloaded: WorkloadReconciliationStateV1 | null = null;
+		await first.runNext("worker-check-metadata", async (input) => {
+			reloaded = input.state;
+			if (!input.state) throw new Error("Missing Workload");
+			return input.state;
+		});
+		expect(reloaded).not.toBeNull();
+		expect(reloaded).not.toHaveProperty("attemptedDeploymentBinding");
+		const manage = createAgentManagementV1(transaction);
+		const [agent] =
+			await sql`select management_revision::int as revision from platform.agent_applications where agent_id = 'agent-a'`;
+		const stopped = await manage.executeManagementCommand(
+			{
+				schemaVersion: 1,
+				agentId: "agent-a",
+				command: "stop_agent",
+				expectedRevision: agent!.revision,
+				idempotencyKey: "compatible-stop",
+				requestId: "compatible-stop",
+				traceId: "compatible-stop",
+			},
+			{
+				schemaVersion: 1,
+				userId: "owner-a",
+				accountStatus: "active",
+				organizationIds: [],
+				isAdministrator: false,
+			},
+		);
+		expect(stopped.outcome).toBe("accepted");
+		for (let index = 0; index < 8; index++) await prior.tick("worker-original");
+		expect(await reader.readCurrentState("agent-a")).toMatchObject({
+			phase: "stopped",
+			fence: 2,
+		});
+	} finally {
+		await transaction.close();
+		await reader.close();
+		await priorWriter?.close();
+	}
+});
+
 const certificateHandoffModes = [
 	"pending",
 	"retained",

@@ -396,7 +396,7 @@ const modelEvidenceFiles = new Map([
 const materialTarget = /^(?:material|config\/(?:api|worker))\/[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/u;
 const identityPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
 
-function verifyBrowserCandidate(bytes: Buffer, namespace: string, source: unknown, env: NodeJS.ProcessEnv) {
+function verifyBrowserCandidate(bytes: Buffer, namespace: string, source: unknown, env: NodeJS.ProcessEnv, withdrawalEligible: boolean) {
 	const module = new URL("../../packages/contracts/src/runtime/browser-release-adoption.ts", import.meta.url);
 	const require = createRequire(module);
 	try {
@@ -408,7 +408,9 @@ function verifyBrowserCandidate(bytes: Buffer, namespace: string, source: unknow
 	}
 	const { BrowserReleaseCandidateV1Schema } = require(fileURLToPath(module)) as typeof import("../../packages/contracts/src/runtime/browser-release-adoption.ts");
 	const parsed = BrowserReleaseCandidateV1Schema.safeParse(JSON.parse(bytes.toString("utf8")));
-	check(parsed.success && parsed.data.namespace === namespace && parsed.data.source === source && parsed.data.validUntil > Date.now());
+	check(parsed.success && parsed.data.namespace === namespace);
+	const expired = parsed.data.validUntil <= Date.now();
+	check(expired ? withdrawalEligible && parsed.data.claudePaseo : parsed.data.source === source);
 	return parsed.data;
 }
 
@@ -450,7 +452,7 @@ function packSourceSamplingInputs(data: ReturnType<typeof previewData>, slot: Pr
 	const settings = read(operatorPath);
 	const candidate = data.read(`.secrets/${slot}/config/worker/browser-conformance-candidate.json`);
 	check(candidate);
-	const scope = verifyBrowserCandidate(candidate, previewNamespace(slot), sourceSha, env);
+	const scope = verifyBrowserCandidate(candidate, previewNamespace(slot), sourceSha, env, false);
 	check(typeof settings.operator === "string" && scope.userIds.includes(settings.operator) &&
 		typeof settings.operatorPublicKey === "string" && settings.operatorPublicKey.length <= 1024 &&
 		/^-----BEGIN PUBLIC KEY-----\r?\n[A-Za-z0-9+/=\r\n]+-----END PUBLIC KEY-----\s*$/u.test(settings.operatorPublicKey) &&
@@ -485,7 +487,7 @@ function packNamespaceInputs(data: ReturnType<typeof previewData>, slot: Preview
 	return packedInputs({ [lanePath]: laneBytes.toString("base64"), [installationPath]: installationBytes.toString("base64") }, slot);
 }
 
-function publishableInputs(data: ReturnType<typeof previewData>, slot: PreviewSlot, command: "deploy" | "accept" | "destroy", sourceSha: unknown, env: NodeJS.ProcessEnv, acceptance?: Record<string, unknown>, replacing = false) {
+function publishableInputs(data: ReturnType<typeof previewData>, slot: PreviewSlot, command: "deploy" | "accept" | "destroy", sourceSha: unknown, env: NodeJS.ProcessEnv, acceptance?: Record<string, unknown>, replacing = false, recovery = false) {
 	const paths = slotPaths(slot);
 	const environment = `environments/${slot}/`;
 	const files: Record<string, string> = Object.create(null);
@@ -525,11 +527,17 @@ function publishableInputs(data: ReturnType<typeof previewData>, slot: PreviewSl
 		const candidateName = "browser-conformance-candidate.json";
 		const workerCandidate = "config/worker/" + candidateName;
 		check(!Object.hasOwn(descriptor.files, workerCandidate));
-		for (const path of ["config/api/" + candidateName, "config/api/browser-deployment-release.json", "config/worker/browser-deployment-release.json"]) {
+		for (const path of ["config/api/" + candidateName, ...["api", "worker"].flatMap(role =>
+			["browser-deployment-release.json", "claude-paseo-candidate-binding.json"].map(name => "config/" + role + "/" + name))]) {
 			check(!Object.hasOwn(descriptor.files, path) && !data.contains(paths.secrets + path));
 		}
 		const scope = read(paths.secrets + workerCandidate);
-		if (scope) verifyBrowserCandidate(scope, lane.namespace, sourceSha, env);
+		if (scope) {
+			const candidate = verifyBrowserCandidate(scope, lane.namespace, sourceSha, env, !replacing && !recovery).claudePaseo;
+			if (candidate) check(!replacing && candidate.slot === slot && candidate.clusterUid === lane.cluster?.kubeSystemUid &&
+				candidate.installationId === identity.installationId && candidate.namespaceUid === identity.namespaceUid &&
+				!data.contains(environment + "operator/single-agent-template-release.json"));
+		}
 
 		const targets = Object.keys(descriptor.files);
 		check(targets.length > 0 && targets.length <= 64 && targets.every(path =>
@@ -690,7 +698,7 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 		const bytes = inputs.command === "prepare-namespace" ? packNamespaceInputs(data, slot)
 			: sampling ? sampling.bytes
 			: legacy ? packInputs(legacy.repo, legacy.head, slot, acceptance, checkpoint)
-			: publishableInputs(data, slot, inputs.command, inputs.source_sha, env, acceptance, inputs.replace === true || inputs.replace === "true");
+			: publishableInputs(data, slot, inputs.command, inputs.source_sha, env, acceptance, inputs.replace === true || inputs.replace === "true", Boolean(recovery));
 		const target = getSecret(config, name, env);
 		data.current();
 		const bind = {

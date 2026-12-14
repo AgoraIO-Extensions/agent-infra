@@ -9,15 +9,33 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { gzipSync } from "node:zlib";
+import { gunzipSync, gzipSync } from "node:zlib";
 import { appSourceModules } from "../deploy/ack/app-executor.ts";
 import { fencePreviewNamespace } from "../deploy/ack/preview-namespace-fence.ts";
 import { admitPreviewRecovery } from "../deploy/ack/preview-recovery.ts";
 import { previewRecoveryBinding } from "../deploy/ack/preview-recovery-input.ts";
+import { renderPreviewValues } from "../deploy/ack/preview-render-values.ts";
+import { claudePaseoScopeIdentityPayloadV1 } from "../packages/contracts/src/runtime/browser-release-adoption.ts";
+import {
+	previewCandidateAdoptionCoordinator,
+	previewCandidateReceiptDigest,
+	previewCandidateRoleAssemblyV1,
+	writePreviewCandidateDecisionsV1,
+} from "../packages/model-catalog/src/preview-candidate-adoption.ts";
 import { writeNetworkPolicyEvidence } from "./support/networkpolicy-evidence.mjs";
+import {
+	candidateReleaseManifests,
+	previewCandidateArchiveFixture,
+} from "./support/preview-candidate-archive.mjs";
+import {
+	apiConfiguration,
+	readActiveRoleBinding,
+	workerConfiguration,
+	writeRoleMount,
+} from "./support/preview-candidate-role.mjs";
 
 const encode = (value) => Buffer.from(value).toString("base64");
 const namespace = "agent-infra-preview-p2";
@@ -483,6 +501,13 @@ test("the real preview CLI rechecks recovery before the original first write and
 		pullPrefix: prefix,
 		releasePullPrefix: prefix + "/preview/p2",
 	});
+	lane.standardTemplateRegistry = {
+		repositories: [
+			prefix.split("/").slice(1).join("/") + "/agent-runtime-claude",
+		],
+	};
+	lane.images.retainedTemplateReleases = [];
+
 	const rbac = "rbac.authorization.k8s.io/v1";
 	const deployer = {
 		apiVersion: rbac,
@@ -518,26 +543,28 @@ test("the real preview CLI rechecks recovery before the original first write and
 		Buffer.from(
 			typeof value === "string" ? value : JSON.stringify(value),
 		).toString("base64");
-	const contents = gzipSync(
-		JSON.stringify(
-			Object.fromEntries(
-				Object.entries({
-					"values-p2.yaml": "{}",
-					"values-generic-chart-p2.yaml": "{}",
-					"environments/p2/lane.json": lane,
-					"environments/p2/certificate.json": {
-						publicOrigin: "https://p2.example.test",
-						ingress: { host: "p2.example.test" },
-					},
-					"environments/p2/deploy-access.yaml": deployer,
-					"environments/p2/status-access.yaml": statusAccess,
-					".secrets/p2/secrets.json": {},
-					".secrets/p2/material/installation.json": f.material,
-					".secrets/p2/evidence.json": readFileSync(evidence, "utf8"),
-				}).map(([key, value]) => [key, enc(value)]),
+	const archive = (extra = {}) =>
+		gzipSync(
+			JSON.stringify(
+				Object.fromEntries(
+					Object.entries({
+						"values-p2.yaml": "{}",
+						"values-generic-chart-p2.yaml": "{}",
+						"environments/p2/lane.json": lane,
+						"environments/p2/certificate.json": {
+							publicOrigin: "https://p2.example.test",
+							ingress: { host: "p2.example.test" },
+						},
+						"environments/p2/deploy-access.yaml": deployer,
+						"environments/p2/status-access.yaml": statusAccess,
+						".secrets/p2/secrets.json": {},
+						".secrets/p2/material/installation.json": f.material,
+						".secrets/p2/evidence.json": readFileSync(evidence, "utf8"),
+						...extra,
+					}).map(([key, value]) => [key, enc(value)]),
+				),
 			),
-		),
-	);
+		);
 	const digest = (value) => createHash("sha256").update(value).digest("hex");
 	const historicMain = "f".repeat(40);
 	const historicSource = "d".repeat(40);
@@ -622,6 +649,320 @@ test("the real preview CLI rechecks recovery before the original first write and
 		// #5442: the App source is checked against main before the executor is chosen.
 		[`compare/${inputs.source_sha}...main`]: { status: "ahead" },
 	};
+	const declaration = {
+		schemaVersion: 1,
+		capabilityVersion: 1,
+		operations: ["navigate"],
+		policy: {
+			allowedOrigins: [],
+			maxContexts: 1,
+			maxTabs: 1,
+			maxPages: 1,
+			maxViewportWidth: 320,
+			maxViewportHeight: 240,
+			maxConcurrentActions: 1,
+			maxDownloads: 0,
+			maxDownloadBytes: 0,
+			maxUploadBytes: 0,
+			maxScreenshotBytes: 0,
+			maxBrowserDurationMs: 1000,
+			maxRetainedProfileBytes: 0,
+			navigationTimeoutMs: 100,
+			actionTimeoutMs: 100,
+			requireSideEffectConfirmation: true,
+			allowUserHandoff: false,
+		},
+	};
+	const terms = {
+		schemaVersion: 1,
+		namespace,
+		source: inputs.source_sha,
+		releaseRun: 981,
+		attempt: 3,
+		validUntil: Date.now() + 120_000,
+		userIds: ["fixture-user"],
+	};
+	const target = {
+		slot: "p2",
+		clusterUid,
+		namespaceUid,
+		installationId,
+		agentId: "agent-1",
+		configurationRevision: 8,
+		templateId: "claude",
+		transport: "paseo-sdk-pod",
+		imageDigest: "sha256:" + digest("model"),
+		browserDeclarationSha256: digest(JSON.stringify(declaration)),
+	};
+	const planWriter = { runId: "981", attempt: "3" };
+	const verifier = { runId: "982", attempt: "1" };
+	async function prepareCandidate(terms) {
+		const candidateArchive = await previewCandidateArchiveFixture(
+			laneRoot,
+			terms,
+			target,
+			prefix + "/preview/p2",
+		);
+		const configPath = join(laneRoot, "role-kubeconfig.json");
+		writeFileSync(
+			configPath,
+			JSON.stringify({
+				apiVersion: "v1",
+				kind: "Config",
+				clusters: [
+					{ name: "fixture", cluster: { server: "http://127.0.0.1:1" } },
+				],
+				contexts: [
+					{
+						name: "fixture",
+						context: { cluster: "fixture", user: "fixture", namespace },
+					},
+				],
+				users: [{ name: "fixture", user: { token: "synthetic" } }],
+				"current-context": "fixture",
+			}),
+			{ mode: 0o600 },
+		);
+		const rolePolicy = {
+			...JSON.parse(candidateArchive.capacityInput),
+			namespace,
+			namespaceRef: "pilot",
+			storageProfileRef: "persistent",
+			networkPolicyRef: "isolated",
+			imageRepository: prefix + "/preview/p2/agent-runtime-host",
+			workerSelector: { component: "worker" },
+			platformApiSelector: { component: "platform-api" },
+			routeNamespace: "routes",
+			routeSelector: { component: "gateway" },
+			ingressClassName: "fixture-nginx",
+			routeHostSuffix: "agent.example.test",
+			tlsSecretName: "workload-tls",
+			platformAuthAnnotations: {
+				"nginx.ingress.kubernetes.io/auth-url":
+					"https://auth.example.test/verify",
+			},
+		};
+		const apiSource =
+			candidateArchive.apiConfiguration + "\n" + apiConfiguration;
+		const workerSource =
+			workerConfiguration({
+				policy: rolePolicy,
+				modelBindings: candidateArchive.modelBindings,
+				kubeconfig: configPath,
+			}) +
+			'\nconst runtimeHostDigest = "sha256:' +
+			digest("agent-runtime-host") +
+			'";';
+		const candidateToken = "a".repeat(64);
+		const adoptionRoot = join(laneRoot, "original-installation");
+		const originalRoleFiles = {
+			"environments/p2/lane.json": enc(lane),
+			".secrets/p2/material/installation.json": enc({
+				...f.material,
+				namespaceUid,
+			}),
+			".secrets/p2/secrets.json": enc({ items: {} }),
+			".secrets/p2/config/api/configuration.mjs": enc(apiSource),
+			".secrets/p2/config/worker/configuration.mjs": enc(workerSource),
+			".secrets/p2/config/api/oidc.json": enc({
+				corporationId: "fixture-corporation",
+			}),
+			".secrets/p2/config/worker/oidc.json": enc({
+				corporationId: "fixture-corporation",
+			}),
+			".secrets/p2/config/worker/session-capacity.json": enc(
+				candidateArchive.capacityInput,
+			),
+			".secrets/p2/config/worker/browser-conformance-candidate.json": enc({
+				...terms,
+				claudePaseo: target,
+			}),
+		};
+		for (const [relative, value] of Object.entries(
+			candidateArchive.nativeFiles,
+		)) {
+			if (relative.startsWith("api/") || relative.startsWith("worker/"))
+				originalRoleFiles[
+					".secrets/p2/release-config/" + terms.source + "/" + relative
+				] = value;
+		}
+		for (const [relative, value] of Object.entries(originalRoleFiles)) {
+			const destination = join(adoptionRoot, relative);
+			mkdirSync(dirname(destination), { recursive: true, mode: 0o700 });
+			writeFileSync(destination, Buffer.from(value, "base64"), { mode: 0o600 });
+		}
+		const release = {
+			source: {
+				repository,
+				sha: terms.source,
+				previewSlot: "p2",
+				releaseRun: terms.releaseRun,
+				attempt: terms.attempt,
+			},
+			manifests: candidateReleaseManifests(
+				terms.source,
+				candidateArchive.images,
+			),
+		};
+		const slot = { id: "p2", laneRoot: adoptionRoot, kubeconfig: configPath };
+		const projected = await renderPreviewValues(slot, release, {
+			expectedUid: namespaceUid,
+			candidateBinding: candidateArchive.candidateBinding,
+			candidateAdoptionToken: candidateToken,
+		});
+		const files = projected.values.configuration;
+		assert.equal(
+			files.api["claude-paseo-adoption-token"],
+			files.worker["claude-paseo-adoption-token"],
+		);
+		assert.equal(
+			files.api["claude-paseo-adoption-target"],
+			enc(target.agentId),
+		);
+		const activeBindings = [];
+		const clock = Date.now();
+		for (const role of ["api", "worker"]) {
+			const mount = join(adoptionRoot, role);
+			writeRoleMount(mount, files[role]);
+			activeBindings.push(
+				readActiveRoleBinding({
+					mount,
+					namespace,
+					installationUid: installationId,
+					clock,
+					role,
+					actorId: terms.userIds[0],
+					target,
+				}),
+			);
+		}
+		assert.deepEqual(activeBindings[0], activeBindings[1]);
+		const candidateManifest = ["api", "worker"]
+			.flatMap((role) => {
+				const name = "agent-infra-" + role;
+				return [
+					{
+						apiVersion: "v1",
+						kind: "Secret",
+						metadata: { name: name + "-configuration", namespace },
+						data: files[role],
+					},
+					{
+						apiVersion: "apps/v1",
+						kind: "Deployment",
+						metadata: { name, namespace },
+						spec: {
+							template: {
+								spec: {
+									containers: [
+										{
+											name: "platform-" + role,
+											image:
+												prefix +
+												"/preview/p2/platform-" +
+												role +
+												"@sha256:" +
+												digest("platform-" + role),
+											volumeMounts: [
+												{
+													name: role + "-configuration",
+													readOnly: true,
+													mountPath:
+														role === "api"
+															? "/app/deployment"
+															: "/var/run/agent-infra/deployment",
+												},
+											],
+											env: [
+												{
+													name:
+														role === "api"
+															? "PLATFORM_API_NATIVE_METADATA_INSTANCE_UID"
+															: "PLATFORM_WORKER_CANDIDATE_INSTANCE_UID",
+													valueFrom: {
+														fieldRef: { fieldPath: "metadata.uid" },
+													},
+												},
+											],
+										},
+									],
+									volumes: [
+										{
+											name: role + "-configuration",
+											secret: { secretName: name + "-configuration" },
+										},
+									],
+								},
+							},
+						},
+					},
+				].map((value) => JSON.stringify(value));
+			})
+			.join("\n---\n");
+		const adoptionPlan = {
+			plan: planWriter,
+			slot: "p2",
+			namespaceUid,
+			installationId,
+			source: inputs.source_sha,
+			scopeSha256: digest(claudePaseoScopeIdentityPayloadV1(target, terms)),
+			validUntil: terms.validUntil,
+			bindingSha256: digest(
+				Buffer.from(candidateArchive.candidateBinding, "base64"),
+			),
+			archiveSha256: digest(candidateArchive.archive),
+		};
+		const pods = Object.fromEntries(
+			candidateManifest
+				.split("\n---\n")
+				.map((value) => JSON.parse(value))
+				.filter((value) => value.kind === "Deployment")
+				.map((value) => [
+					value.metadata.name.endsWith("-api") ? "api" : "worker",
+					{
+						metadata: { namespace, name: value.metadata.name },
+						spec: value.spec.template.spec,
+						status: { conditions: [{ type: "Ready", status: "True" }] },
+					},
+				]),
+		);
+		const roles = Object.fromEntries(
+			Object.entries(pods).map(([role, pod]) => {
+				const { configurationSecret: _ignored, ...assembly } =
+					previewCandidateRoleAssemblyV1(pod, "platform-" + role);
+				return [role, { ...assembly, configurationUid: installationId }];
+			}),
+		);
+		const receipt = {
+			...adoptionPlan,
+			schemaVersion: 1,
+			namespace,
+			clusterUid,
+			markerUid,
+			release: "agent-infra",
+			revision: 3,
+			agentId: target.agentId,
+			configurationRevision: 8,
+			runtimeRevision: 7,
+			imageDigest: target.imageDigest,
+			manifestSha256: digest(candidateManifest),
+			installed: planWriter,
+			verified: verifier,
+			scopeRelease: planWriter,
+			...roles,
+		};
+		return {
+			candidateArchive,
+			files,
+			candidateManifest,
+			adoptionPlan,
+			roles,
+			pods,
+			receipt,
+		};
+	}
+	const active = await prepareCandidate(terms);
+	const afterExpiry = Date.now() + 11 * 60_000;
 	for (const [mode, error, reads] of [
 		["ordinary", "PREVIEW_SLOT_HISTORY_INVALID", 0],
 		["occupied", "PREVIEW_RECOVERY_OCCUPIED", 1],
@@ -651,9 +992,142 @@ test("the real preview CLI rechecks recovery before the original first write and
 		["lost-committed", "", 2],
 		["lost-unreadable", "PREVIEW_RECOVERY_FIRST_WRITE_UNKNOWN", 2],
 		["lost-mismatch", "PREVIEW_RECOVERY_FIRST_WRITE_UNKNOWN", 2],
+		...["before-helm", "after-helm", "verified", "open"].map((stage) => [
+			"candidate-" + stage,
+			"",
+			0,
+		]),
+		["candidate-changed-scope", "PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE", 0],
+		["candidate-old-app", "PREVIEW_APP_SOURCE_UNSUPPORTED", 0],
+		["candidate-no-scope", "PREVIEW_SLOT_HISTORY_INVALID", 0],
+		["candidate-withdrawn", "", 0],
+		["candidate-expired", "", 0],
+		["candidate-withdrawal-unknown", "PREVIEW_STATE_UNAVAILABLE", 0],
+		[
+			"candidate-withdrawal-policy-drift",
+			"PREVIEW_LIVE_CLAUDE_PASEO_MISMATCH",
+			0,
+		],
+		["candidate-withdrawal-lost-changing", "", 0],
+		["candidate-withdrawal-after-changing", "", 0],
 	]) {
 		const params = { ...inputs };
-		if (mode === "ordinary") delete params.recovery_target;
+		const adoption = mode.startsWith("candidate-");
+		const withdrawing = [
+			"candidate-withdrawn",
+			"candidate-expired",
+			"candidate-withdrawal-unknown",
+			"candidate-withdrawal-policy-drift",
+			"candidate-withdrawal-lost-changing",
+			"candidate-withdrawal-after-changing",
+		].includes(mode);
+		const interruptChanging =
+			mode === "candidate-withdrawal-lost-changing"
+				? "lost-response"
+				: mode === "candidate-withdrawal-after-changing"
+					? "after-response"
+					: undefined;
+		const verified =
+			mode === "candidate-verified" || mode === "candidate-open" || withdrawing;
+		const scopeTerms = terms;
+		const {
+			candidateArchive,
+			files,
+			candidateManifest,
+			adoptionPlan,
+			roles,
+			pods,
+			receipt,
+		} = active;
+		const candidateScope =
+			adoption &&
+			(!withdrawing || mode === "candidate-expired") &&
+			mode !== "candidate-no-scope"
+				? {
+						...scopeTerms,
+						claudePaseo: target,
+						...(mode === "candidate-changed-scope"
+							? { userIds: ["another-user"] }
+							: {}),
+					}
+				: undefined;
+		if (mode === "ordinary" || adoption) delete params.recovery_target;
+		if (candidateScope)
+			params.browser_declaration = JSON.stringify(declaration);
+		const contents = archive(
+			adoption
+				? {
+						".secrets/p2/material/installation.json": {
+							...f.material,
+							namespaceUid,
+						},
+						"environments/p2/template-preflight.json":
+							candidateArchive.settings,
+						".secrets/p2/config/api/configuration.mjs": Buffer.from(
+							files.api["configuration.mjs"],
+							"base64",
+						).toString(),
+						".secrets/p2/config/worker/configuration.mjs": Buffer.from(
+							files.worker["configuration.mjs"],
+							"base64",
+						).toString(),
+						".secrets/p2/config/api/oidc.json": {
+							corporationId: "fixture-corporation",
+						},
+						".secrets/p2/config/worker/oidc.json": {
+							corporationId: "fixture-corporation",
+						},
+
+						".secrets/p2/config/worker/session-capacity.json":
+							candidateArchive.capacityInput,
+						"environments/p2/deploy-materials.json": {
+							...f.material,
+							slot: "p2",
+							namespaceUid,
+							version: markerUid,
+							files: { "material/relay-key": "text" },
+						},
+						".secrets/p2/secrets.json": { items: {} },
+						...(candidateScope
+							? {
+									".secrets/p2/config/worker/browser-conformance-candidate.json":
+										candidateScope,
+								}
+							: {}),
+					}
+				: {},
+		);
+		const candidateMarker = verified
+			? {
+					...marker,
+					data: {
+						...marker.data,
+						state: encode("deployed"),
+						revision: encode("3"),
+						runId: encode(verifier.runId),
+						attempt: encode(verifier.attempt),
+						installedRunId: encode(planWriter.runId),
+						installedAttempt: encode(planWriter.attempt),
+						branch: encode(inputs.branch),
+						sourceSha: encode(inputs.source_sha),
+						claudePaseoAdoption: enc(receipt),
+					},
+				}
+			: {
+					...marker,
+					data: {
+						...marker.data,
+						claudePaseoPlan: enc({
+							...adoptionPlan,
+							installation: {
+								archive: candidateArchive.archive,
+								assemblySha256: digest("[]"),
+								priorRevision: 2,
+								writer: planWriter,
+							},
+						}),
+					},
+				};
 		writeFileSync(env.GITHUB_EVENT_PATH, JSON.stringify({ inputs: params }));
 		const control = "agent-infra-preview-control";
 		const input = {
@@ -675,12 +1149,107 @@ test("the real preview CLI rechecks recovery before the original first write and
 				}),
 			},
 		};
+		let privateRepo;
+		let privateSha = env.PREVIEW_PRIVATE_SHA;
+		if (withdrawing) {
+			privateRepo = join(laneRoot, mode + "-private");
+			mkdirSync(privateRepo);
+			for (const [relative, value] of Object.entries(
+				JSON.parse(gunzipSync(contents)),
+			)) {
+				const file = join(privateRepo, "agent-infra", relative);
+				mkdirSync(dirname(file), { recursive: true });
+				writeFileSync(file, Buffer.from(value, "base64"), { mode: 0o600 });
+			}
+			const git = (...args) =>
+				execFileSync("git", ["-C", privateRepo, ...args], { encoding: "utf8" });
+			git("init", "--quiet", "--initial-branch=main");
+			git("add", ".");
+			git(
+				"-c",
+				"user.name=Fixture",
+				"-c",
+				"user.email=fixture@example.invalid",
+				"commit",
+				"-qm",
+				"protected inputs",
+			);
+			privateSha = git("rev-parse", "HEAD").trim();
+			input.data = {};
+		}
 		const file = join(laneRoot, mode + ".json");
 		writeFileSync(
 			file,
 			JSON.stringify({
 				live: currentNamespace,
-				marker,
+				marker: adoption ? candidateMarker : marker,
+				candidateScope,
+				withdrawing,
+				privateRepo,
+				interruptChanging,
+				clock: withdrawing ? afterExpiry : undefined,
+				candidateInstallation: adoption
+					? {
+							...candidateArchive,
+							files,
+							manifest: candidateManifest,
+							roles,
+							pods,
+							original: planWriter,
+						}
+					: undefined,
+				verificationRun: verified ? verifier : undefined,
+				coordinator: verified
+					? {
+							apiVersion: "v1",
+							kind: "ConfigMap",
+							metadata: {
+								name: previewCandidateAdoptionCoordinator,
+								namespace,
+								uid: clusterUid,
+								resourceVersion: "123",
+								ownerReferences: [
+									{
+										apiVersion: "v1",
+										kind: "Namespace",
+										name: namespace,
+										uid: namespaceUid,
+									},
+								],
+							},
+							data: writePreviewCandidateDecisionsV1({
+								gate: {
+									namespaceUid,
+									installationId,
+									markerUid,
+									markerVersion:
+										mode === "candidate-verified" ||
+										(withdrawing && mode !== "candidate-withdrawal-unknown")
+											? "122"
+											: marker.metadata.resourceVersion,
+									receiptSha256:
+										mode === "candidate-verified" ||
+										(withdrawing && mode !== "candidate-withdrawal-unknown")
+											? digest("older receipt")
+											: previewCandidateReceiptDigest(receipt),
+									scopeSha256:
+										mode === "candidate-verified" ||
+										(withdrawing && mode !== "candidate-withdrawal-unknown")
+											? digest("older Scope")
+											: receipt.scopeSha256,
+								},
+								open: mode === "candidate-open",
+								retired: mode === "candidate-verified" || withdrawing,
+								decisions:
+									mode === "candidate-withdrawal-unknown"
+										? {
+												[namespaceUid]:
+													installationId + "." + digest("original owner"),
+											}
+										: {},
+							}),
+						}
+					: undefined,
 				installation: f.replies.get(`/api/v1/namespaces/${namespace}/secrets`)
 					.items[1],
 				input,
@@ -688,6 +1257,7 @@ test("the real preview CLI rechecks recovery before the original first write and
 				mode,
 				listKinds,
 				clusterUid,
+				installationUid: installationId,
 				principal,
 				branch: inputs.branch,
 				candidate: inputs.source_sha,
@@ -698,24 +1268,53 @@ test("the real preview CLI rechecks recovery before the original first write and
 			hook,
 			`import { installPreviewRecoveryFixture } from ${JSON.stringify(support)}; installPreviewRecoveryFixture(${JSON.stringify(file)});`,
 		);
-		const run = spawnSync(process.execPath, ["--import", hook, writerPath], {
-			encoding: "utf8",
-			env: {
-				...process.env,
-				...env,
-				RUNNER_TEMP: laneRoot,
-				KUBERNETES_OIDC_AUDIENCE: "fixture",
-				GITHUB_STEP_SUMMARY: file + ".summary",
-				PREVIEW_RELEASE: enc({
-					source: {
-						repository,
-						sha: inputs.source_sha,
-						branchSha256: f.binding.branchSha256,
-						previewSlot: "p2",
-					},
-				}),
-			},
-		});
+		const invokeWriter = (runId = env.GITHUB_RUN_ID) =>
+			spawnSync(process.execPath, ["--import", hook, writerPath], {
+				encoding: "utf8",
+				env: {
+					...process.env,
+					...env,
+					PREVIEW_PRIVATE_SHA: privateSha,
+					GITHUB_RUN_ID: runId,
+					RUNNER_TEMP: laneRoot,
+					KUBERNETES_OIDC_AUDIENCE: "fixture",
+					GITHUB_STEP_SUMMARY: file + ".summary",
+					PREVIEW_RELEASE: enc({
+						source: {
+							repository,
+							sha: inputs.source_sha,
+							branchSha256: f.binding.branchSha256,
+							previewSlot: "p2",
+						},
+					}),
+				},
+			});
+		let run = invokeWriter();
+		if (interruptChanging) {
+			assert.equal(run.status, 1, run.stderr);
+			assert.match(run.stderr.trim(), /PREVIEW_STATE_UNAVAILABLE$/u);
+			const transcript = readFileSync(file + ".trace", "utf8");
+			assert.doesNotMatch(
+				transcript,
+				/helmUpgrade|helm-start|newModelMeasurement/u,
+			);
+			const state = JSON.parse(readFileSync(file + ".interrupted", "utf8"));
+			assert.equal(
+				Buffer.from(state.marker.data.state, "base64").toString(),
+				"changing",
+			);
+			assert.ok(state.marker.data.previousClaudePaseoAdoption);
+			assert.equal(state.marker.data.claudePaseoWithdrawal, undefined);
+			assert.equal(state.coordinator.data.retired, "true");
+			const input = JSON.parse(readFileSync(file, "utf8"));
+			const nextRun = String(Number(env.GITHUB_RUN_ID) + 1);
+			writeFileSync(
+				file,
+				JSON.stringify({ ...input, ...state, interruptChanging: undefined }),
+			);
+			writeFileSync(file + ".trace", "");
+			run = invokeWriter(nextRun);
+		}
 		const trace = readFileSync(file + ".trace", "utf8")
 			.trim()
 			.split("\n")
@@ -737,6 +1336,113 @@ test("the real preview CLI rechecks recovery before the original first write and
 				["apply", "patch"].includes(row.operation) ||
 				(row.operation === "create" && row.kind !== "--dry-run=client"),
 		);
+		if (adoption) {
+			assert.equal(
+				trace.some((row) => row.adoptionContinuation),
+				!error,
+				mode,
+			);
+			assert.equal(
+				writes.some(
+					(row) =>
+						(row.operation === "patch" && row.name !== "p2-deploy-input") ||
+						row.operation === "apply",
+				),
+				false,
+				mode,
+			);
+			const receipt = JSON.parse(run.stdout.trim().split("\n").at(-1));
+			assert.equal(receipt.passed, !error, mode);
+			if (withdrawing) {
+				assert.ok(
+					trace.some((row) => row.protectedInputsPublished),
+					mode,
+				);
+				const final = trace.find((row) => row.adoptionContinuation);
+				assert.equal(
+					trace.some((row) => row.newModelMeasurement),
+					false,
+					mode,
+				);
+				if (error) {
+					assert.equal(
+						trace.some((row) => row.helmUpgrade),
+						false,
+						mode,
+					);
+					if (mode === "candidate-withdrawal-policy-drift") {
+						assert.deepEqual(
+							trace.find((row) => row.roleRejection),
+							{
+								roleRejection: "worker",
+								reason: "WORKER_CONFIGURATION_INVALID",
+							},
+						);
+					} else {
+						assert.equal(
+							trace.find((row) => row.adoptionFixtureFailure)?.pendingDecisions,
+							1,
+							mode,
+						);
+					}
+					continue;
+				}
+				assert.deepEqual(
+					trace
+						.filter((row) => row.roleAssembly)
+						.map((row) => row.roleAssembly),
+					["api", "worker"],
+					mode,
+				);
+				assert.ok(
+					trace.some((row) => row.renderedWithdrawal),
+					mode,
+				);
+				assert.equal(receipt.revision, 4, mode);
+				assert.equal(final.registrationOpen, "false", mode);
+				assert.equal(final.retiredScope, adoptionPlan.scopeSha256, mode);
+				assert.deepEqual(
+					trace.filter((row) => row.slotPhase).map((row) => row.slotPhase),
+					[
+						"values",
+						"changing",
+						"helm-start",
+						"withdrawal-exit",
+						"withdrawal-targets",
+						"reconcile",
+					],
+					mode,
+				);
+				continue;
+			}
+			if (!error) {
+				assert.equal(receipt.revision, 3, mode);
+				assert.equal(
+					trace.find((row) => row.adoptionContinuation)?.registrationOpen,
+					"true",
+					mode,
+				);
+				assert.equal(
+					trace.filter((row) => row.helmUpgrade).length,
+					mode === "candidate-before-helm" ? 1 : 0,
+					mode,
+				);
+				assert.equal(
+					trace.filter((row) => row.helmSmoke).length,
+					verified ? 0 : 1,
+					mode,
+				);
+				assert.deepEqual(
+					trace.filter((row) => row.slotPhase).map((row) => row.slotPhase),
+					verified
+						? ["values", "adoption-open"]
+						: ["values", "adoption-resume", "reconcile"],
+					mode,
+				);
+			}
+			continue;
+		}
+
 		const hold = trace.findIndex((row) => row.fence === "hold");
 		const receipts = run.stdout
 			.trim()

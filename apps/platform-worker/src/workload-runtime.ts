@@ -21,11 +21,13 @@ import {
 } from "@agent-infra/contracts/workload";
 import type { ImageRegistryAdapterV1 } from "@agent-infra/image-registry";
 import {
+	type ClaudePaseoCandidateBindingV1,
 	type ModelAccessValidatorV1,
 	type ModelCatalogAdapterV1,
 	ModelConfigurationErrorV1,
 	projectRuntimeModelConfigurationV1,
 	projectRuntimeModelConfigurationV4,
+	resolveClaudePaseoCandidateModelBindingV1,
 	revalidateRuntimeModelCatalogV1,
 	revalidateRuntimeModelCatalogV4,
 	type StandardTemplateModelBindingV1,
@@ -43,6 +45,7 @@ import {
 	isRejectedWorkloadRouteClosedForCertificateV1,
 	matchingWorkloadExecutionCapacityV1,
 	openCodeCompanionResourceProfileRefV1,
+	parseWorkloadExecutionCapacityV1,
 	parseWorkloadSecretRecoveriesV1,
 	planMissingWorkloadSecretRecoveryV1,
 	resolveNewSessionCapacityV1,
@@ -92,6 +95,7 @@ import {
 import { runtimeFetch } from "./runtime-transport.js";
 import { matchesSigCoreSdkTrialBinding } from "./sig-core-sdk-trial.js";
 import {
+	readClaudePaseoConfigurationRevisionV1,
 	type WorkerSingleAgentTemplateReleaseV1,
 	type WorkerTemplateBindingSourceV1,
 	workerTemplateBindingsForAgentV1,
@@ -167,6 +171,8 @@ export interface SessionOwnerSecretSourceV1 {
 }
 
 export interface WorkloadRuntimeOptionsV1 {
+	readonly holdCandidateDecision?: import("./conversation-runtime.js").ConversationRuntimeOptionsV2["holdCandidateDecision"];
+	readonly readStandardTemplateReleaseAuthority?: WorkerTemplateBindingSourceV1["readStandardTemplateReleaseAuthority"];
 	readonly maintenanceViews?: ReturnType<typeof createSessionMaintenanceViews>;
 	readonly readMaintenanceBinding?: import("@agent-infra/platform-store").PostgresAgentConfigurationQueryV1["readSessionMaintenanceBinding"];
 	/** Deployment-owned service token used only for Codex container-boundary attestations. */
@@ -199,6 +205,7 @@ export interface WorkloadRuntimeOptionsV1 {
 	readonly runtimeModelVersion?: 4;
 	/** Trusted template/digest profiles; an explicit empty list supports custom Agents only. */
 	readonly singleAgentTemplateRelease?: WorkerSingleAgentTemplateReleaseV1;
+	readonly claudePaseoCandidate?: ClaudePaseoCandidateBindingV1;
 	readonly committedTemplateReleases?: ReadonlyMap<
 		string,
 		WorkerSingleAgentTemplateReleaseV1
@@ -245,6 +252,7 @@ export interface WorkloadRuntimeOptionsV1 {
 		readonly imageDigest: string;
 		readonly manifest: AgentWorkloadDesiredV1["runtimeManifest"];
 		readonly browserRelease?: WorkloadReadinessRequestV1["browserRelease"];
+		readonly candidateReadinessDecision?: import("./conversation-runtime.js").CandidateReadinessDecisionV1;
 		/** Store-owned Sandbox identifier supplied only after live Service identity verification. */
 		readonly sessionSandboxId?: string;
 		readonly registeredSessionPodUid?: string;
@@ -252,6 +260,7 @@ export interface WorkloadRuntimeOptionsV1 {
 		readonly archiveSession?: {
 			readonly sandboxId: string;
 			readonly serviceToken: string;
+			readonly minimumIssuedAt?: number;
 		};
 		readonly browserBinding?: {
 			readonly agentId: string;
@@ -410,8 +419,25 @@ export function resolveWorkloadExecutionCapacityV1(
 
 type WorkerCapacityPolicy = Pick<
 	WorkloadRuntimeOptionsV1,
-	"policy" | "executionCapacityProfiles"
+	"policy" | "executionCapacityProfiles" | "claudePaseoCandidate"
 >;
+
+function capacityForBinding(
+	options: WorkerCapacityPolicy,
+	binding: StandardTemplateModelBindingV1 | undefined,
+) {
+	const candidate = options.claudePaseoCandidate;
+	if (
+		candidate &&
+		binding?.templateId === candidate.target.templateId &&
+		binding.imageDigest === candidate.target.imageDigest &&
+		binding.transport === candidate.target.transport
+	) {
+		const profile = parseWorkloadExecutionCapacityV1(candidate.capacity);
+		return { ...options, executionCapacityProfiles: [profile] };
+	}
+	return options;
+}
 
 export function isRetainedSessionCapacityCurrentV1(
 	workload: WorkerCapacityPolicy,
@@ -460,7 +486,7 @@ export function createSessionSandboxWorkerPolicyV1(
 			workload.policy,
 		),
 		sessionComputeCompatible,
-		selectedCapacityCurrent(state) {
+		selectedCapacityCurrent(state, currentConfigurationRevision) {
 			const verified = state.verified;
 			const capacity = verified?.executionCapacity;
 			if (
@@ -471,14 +497,18 @@ export function createSessionSandboxWorkerPolicyV1(
 			const bindings = workerTemplateBindingsForAgentV1(
 				workload,
 				state.agentId,
+				currentConfigurationRevision,
 			);
 			const binding = verifiedCapacityTemplateBinding(bindings, state);
-			if (verified.configuration.source.kind === "standard" && !binding)
+			if (
+				(verified.configuration.source.kind === "standard" && !binding) ||
+				!verifiedClaudeBindingCurrent(verified, binding)
+			)
 				return false;
 			return isDeepStrictEqual(
 				capacity,
 				resolveNewSessionCapacityV1(
-					workload,
+					capacityForBinding(workload, binding),
 					capacity.imageDigest,
 					binding,
 					bindings,
@@ -503,7 +533,7 @@ export function sessionRecoveryConversationAdmissionsV1(
 			selected.add(key);
 			try {
 				const capacity = resolveNewSessionCapacityV1(
-					workload,
+					capacityForBinding(workload, binding),
 					binding.imageDigest,
 					binding,
 					bindings,
@@ -519,13 +549,21 @@ export function sessionRecoveryConversationAdmissionsV1(
 	const agentIds = new Set(workload.committedTemplateReleases?.keys());
 	if (workload.singleAgentTemplateRelease)
 		agentIds.add(workload.singleAgentTemplateRelease.target.agentId);
+	if (workload.claudePaseoCandidate)
+		agentIds.add(workload.claudePaseoCandidate.target.agentId);
 	const defaults = admissions(workload.templateModelBindings ?? []);
 	const scoped = Object.fromEntries(
 		[...agentIds]
 			.sort()
 			.map((agentId) => [
 				sessionSandboxReserveDigestV1(agentId),
-				admissions(workerTemplateBindingsForAgentV1(workload, agentId)),
+				admissions(
+					workerTemplateBindingsForAgentV1(
+						workload,
+						agentId,
+						workload.claudePaseoCandidate?.target.configurationRevision,
+					),
+				),
 			]),
 	);
 	// Unbounded or unavailable proof cannot establish a current writer.
@@ -556,23 +594,53 @@ function verifiedCapacityTemplateBinding(
 		: undefined;
 }
 
+function verifiedClaudeBindingCurrent(
+	verified: WorkloadReconciliationStateV1["verified"],
+	selected: StandardTemplateModelBindingV1 | undefined,
+) {
+	if (
+		verified?.configuration.source.kind !== "standard" ||
+		verified.configuration.source.templateId !== "claude"
+	)
+		return true;
+	try {
+		const frozen = validateRuntimeModelProjectionV4(
+			verified.modelProjection,
+			verified.configuration,
+		).standardTemplateBinding;
+		return (
+			(!frozen.claudePaseoScope && !selected?.claudePaseoScope) ||
+			isDeepStrictEqual(frozen, selected)
+		);
+	} catch {
+		return !selected?.claudePaseoScope;
+	}
+}
+
 /** Capacity approval can be withdrawn without preventing the original execution's controls. */
 export function isWorkloadExecutionCapacityCurrentV1(
 	options: WorkerCapacityPolicy & WorkerTemplateBindingSourceV1,
 	state: WorkloadReconciliationStateV1,
+	currentConfigurationRevision?: number,
 ): boolean {
 	const persisted = state.verified?.executionCapacity;
+	const binding = verifiedCapacityTemplateBinding(
+		workerTemplateBindingsForAgentV1(
+			options,
+			state.agentId,
+			currentConfigurationRevision,
+		),
+		state,
+	);
 	return (
 		!!persisted &&
+		verifiedClaudeBindingCurrent(state.verified, binding) &&
 		isDeepStrictEqual(
 			persisted,
 			resolveWorkloadExecutionCapacityV1(
-				options,
+				capacityForBinding(options, binding),
 				state.verified?.configuration.source.imageDigest ?? "",
-				verifiedCapacityTemplateBinding(
-					workerTemplateBindingsForAgentV1(options, state.agentId),
-					state,
-				),
+				binding,
 			),
 		)
 	);
@@ -975,9 +1043,21 @@ export function createWorkloadRuntimeV1(
 		singleAgentTemplateRelease: structuredClone(
 			options.singleAgentTemplateRelease,
 		),
+		claudePaseoCandidate: options.claudePaseoCandidate,
+		readStandardTemplateReleaseAuthority:
+			options.readStandardTemplateReleaseAuthority,
 	};
-	const bindingsForAgent = (agentId: string) =>
-		workerTemplateBindingsForAgentV1(catalog, agentId);
+	const currentClaudeRevision = (agentId: string) =>
+		readClaudePaseoConfigurationRevisionV1(catalog, agentId);
+	const bindingsForAgent = (
+		agentId: string,
+		currentConfigurationRevision?: number,
+	) =>
+		workerTemplateBindingsForAgentV1(
+			catalog,
+			agentId,
+			currentConfigurationRevision,
+		);
 
 	const multiServiceFor = (state: WorkloadReconciliationStateV1) =>
 		createMultiServiceRuntimeOperations({
@@ -1146,13 +1226,19 @@ export function createWorkloadRuntimeV1(
 			/** A control preparation's preflight has no signed readiness result. */
 			readonly defer?: true;
 			readonly archiveReadOnly?: true;
+			readonly retainScopedClaude?: boolean;
 			readonly reuse?: (podUid: string, podResourceVersion?: string) => boolean;
 			readonly passed?: (podUid: string, podResourceVersion?: string) => void;
 		},
+		currentConfigurationRevision?: number,
 	) {
-		const agentBindings = state
-			? bindingsForAgent(state.candidate.configuration.agentId)
-			: templateModelBindings;
+		const agentBindings =
+			state && purpose === "authorize"
+				? bindingsForAgent(
+						state.candidate.configuration.agentId,
+						currentConfigurationRevision,
+					)
+				: templateModelBindings;
 		const modelProjection =
 			state?.candidate.configuration.source.kind === "standard"
 				? candidateKeyless(state)
@@ -1167,22 +1253,31 @@ export function createWorkloadRuntimeV1(
 								: undefined,
 						)
 				: undefined;
-		if (modelProjection && state && purpose === "authorize") {
-			const binding = standardTemplateModelBindingV1(
-				state.candidate.configuration.source,
-				agentBindings,
-			);
-			if (!isDeepStrictEqual(modelProjection.standardTemplateBinding, binding))
-				throw new ModelConfigurationErrorV1();
-		}
+		const frozenBinding = modelProjection?.standardTemplateBinding;
+		const scopedClaudeReadback =
+			readiness?.retainScopedClaude &&
+			state &&
+			frozenBinding?.driver === "claude" &&
+			/^agent-infra-preview-p[2-5]$/u.test(options.policy.namespace) &&
+			(frozenBinding.transport === "paseo-sdk-pod" ||
+				options.claudePaseoCandidate?.target.agentId ===
+					state.candidate.configuration.agentId);
 		const standardTemplateBinding =
 			state?.candidate.configuration.source.kind === "standard" &&
 			purpose === "authorize"
-				? standardTemplateModelBindingV1(
-						state.candidate.configuration.source,
-						agentBindings,
-					)
+				? scopedClaudeReadback
+					? frozenBinding
+					: standardTemplateModelBindingV1(
+							state.candidate.configuration.source,
+							agentBindings,
+						)
 				: undefined;
+		if (
+			modelProjection &&
+			purpose === "authorize" &&
+			!isDeepStrictEqual(frozenBinding, standardTemplateBinding)
+		)
+			throw new ModelConfigurationErrorV1();
 		return createKubernetesRuntimeAdapterV1({
 			connectionConsumerControl:
 				purpose === "cleanup" || connectionConsumerControl,
@@ -1500,6 +1595,7 @@ export function createWorkloadRuntimeV1(
 	}
 	async function revalidateCandidateCatalog(
 		state: WorkloadReconciliationStateV1,
+		currentConfigurationRevision: number | undefined,
 		force = false,
 	) {
 		if (
@@ -1518,7 +1614,7 @@ export function createWorkloadRuntimeV1(
 			);
 			const binding = standardTemplateModelBindingV1(
 				state.candidate.configuration.source,
-				bindingsForAgent(state.agentId),
+				bindingsForAgent(state.agentId, currentConfigurationRevision),
 			);
 			if (!isDeepStrictEqual(projection.standardTemplateBinding, binding))
 				throw new ModelConfigurationErrorV1();
@@ -1849,7 +1945,15 @@ export function createWorkloadRuntimeV1(
 		const values = recoveriesFor(state);
 		if (!values.length) return true;
 		const workload = desiredForRecovery(state);
-		const currentAdapter = createAdapter(undefined, state);
+		const currentAdapter = createAdapter(
+			undefined,
+			state,
+			"authorize",
+			false,
+			undefined,
+			undefined,
+			await currentClaudeRevision(state.agentId),
+		);
 		for (const recovery of values) {
 			const activationFence = recoveryActivationFence(recovery);
 			if (
@@ -1927,8 +2031,15 @@ export function createWorkloadRuntimeV1(
 					);
 				return health;
 			}
+			const currentConfigurationRevision = await currentClaudeRevision(
+				state.agentId,
+			);
 			if (state.phase === "ready" && candidateKeyless(state))
-				await revalidateCandidateCatalog(state, true);
+				await revalidateCandidateCatalog(
+					state,
+					currentConfigurationRevision,
+					true,
+				);
 			let capabilities: WorkloadCapabilitiesV1 | undefined;
 			let passedPodUid: string | undefined;
 			let passed: ReadinessPass | undefined;
@@ -1951,6 +2062,7 @@ export function createWorkloadRuntimeV1(
 							};
 					},
 				},
+				currentConfigurationRevision,
 			);
 			const health = await observation.observe(
 				desiredForRecovery(state),
@@ -2048,6 +2160,7 @@ export function createWorkloadRuntimeV1(
 					passedPodUid = podUid;
 				},
 			},
+			await currentClaudeRevision(state.agentId),
 		).observe(
 			desired(state),
 			{ uid: binding.workloadUid, generation: binding.workloadGeneration },
@@ -2116,12 +2229,11 @@ export function createWorkloadRuntimeV1(
 			"authorize",
 			true,
 			undefined,
-			mode === "signed"
-				? undefined
-				: {
-						defer: true,
-						...(archiveReadOnly ? { archiveReadOnly: true as const } : {}),
-					},
+			{
+				retainScopedClaude: true,
+				...(mode === "signed" ? {} : { defer: true as const }),
+				...(archiveReadOnly ? { archiveReadOnly: true as const } : {}),
+			},
 		);
 		const original = validateAgentWorkloadDesiredV1({
 			...deployment,
@@ -2196,6 +2308,63 @@ export function createWorkloadRuntimeV1(
 				);
 			observedCapabilities.delete(state);
 			return capabilities;
+		},
+		deploymentBindingFingerprint(state) {
+			const source = state.candidate.configuration.source;
+			if (
+				source.kind !== "standard" ||
+				source.templateId !== "claude" ||
+				!/^agent-infra-preview-p[2-5]$/u.test(options.policy.namespace)
+			)
+				return undefined;
+			const fingerprint = (currentConfigurationRevision?: number) => {
+				try {
+					const binding = standardTemplateModelBindingV1(
+						source,
+						bindingsForAgent(state.agentId, currentConfigurationRevision),
+					);
+					return createHash("sha256")
+						.update(JSON.stringify(binding))
+						.digest("hex");
+				} catch {
+					return undefined;
+				}
+			};
+			return options.claudePaseoCandidate?.target.agentId === state.agentId
+				? currentClaudeRevision(state.agentId).then(fingerprint)
+				: fingerprint();
+		},
+		async deploymentBindingChanged(state) {
+			const original = state.verified ?? state.candidate;
+			const { configuration, modelProjection: projection } = original;
+			if (
+				!configuration ||
+				configuration.source.kind !== "standard" ||
+				configuration.source.templateId !== "claude" ||
+				!projection ||
+				!/^agent-infra-preview-p[2-5]$/u.test(options.policy.namespace)
+			)
+				return false;
+			try {
+				const frozen = validateRuntimeModelProjectionV4(
+					projection,
+					configuration,
+				).standardTemplateBinding;
+				const current = standardTemplateModelBindingV1(
+					configuration.source,
+					bindingsForAgent(
+						state.agentId,
+						await currentClaudeRevision(state.agentId),
+					),
+				);
+				return (
+					(frozen.transport === "paseo-sdk-pod" ||
+						current.transport === "paseo-sdk-pod") &&
+					!isDeepStrictEqual(frozen, current)
+				);
+			} catch {
+				return false;
+			}
 		},
 		async preflight(input, state) {
 			if (input.management.desiredState === "running")
@@ -2401,7 +2570,17 @@ export function createWorkloadRuntimeV1(
 				}
 			}
 			const source = configuration.source;
-			const agentBindings = bindingsForAgent(state.agentId);
+			const scoped =
+				options.claudePaseoCandidate?.target.agentId === state.agentId
+					? options.claudePaseoCandidate
+					: undefined;
+			const currentConfigurationRevision = scoped
+				? await currentClaudeRevision(state.agentId)
+				: undefined;
+			const agentBindings = bindingsForAgent(
+				state.agentId,
+				currentConfigurationRevision,
+			);
 			const templateBinding =
 				source.kind === "standard"
 					? agentBindings.find(
@@ -2461,6 +2640,39 @@ export function createWorkloadRuntimeV1(
 					: configuration.source.interactionMode;
 			if (admission.runtimeManifest.interactionMode !== mode)
 				throw new WorkloadPreflightRejectedErrorV1("registry-admission");
+			if (
+				scoped &&
+				configuration.source.kind === "standard" &&
+				configuration.source.templateId === "claude"
+			) {
+				let valid = false;
+				try {
+					const latestConfigurationRevision = await currentClaudeRevision(
+						state.agentId,
+					);
+					const binding =
+						latestConfigurationRevision === undefined
+							? undefined
+							: resolveClaudePaseoCandidateModelBindingV1(
+									scoped,
+									templateModelBindings,
+									{
+										agentId: state.agentId,
+										revision: latestConfigurationRevision,
+										source: configuration.source,
+									},
+								);
+					const declaration = admission.runtimeManifest.capabilities?.browser;
+					valid =
+						!!binding &&
+						!!declaration &&
+						createHash("sha256")
+							.update(JSON.stringify(declaration))
+							.digest("hex") === scoped.target.browserDeclarationSha256;
+				} catch {}
+				if (!valid)
+					throw new WorkloadPreflightRejectedErrorV1("registry-admission");
+			}
 			let modelProjection: unknown;
 			if (configuration.source.kind === "standard") {
 				if (!options.modelCatalog)
@@ -2603,7 +2815,7 @@ export function createWorkloadRuntimeV1(
 				throw new WorkloadPreflightRejectedErrorV1("desired-workload");
 			try {
 				const executionCapacity = resolveNewSessionCapacityV1(
-					options,
+					capacityForBinding(options, templateBinding),
 					configuration.source.imageDigest,
 					templateBinding,
 					agentBindings,
@@ -2722,8 +2934,19 @@ export function createWorkloadRuntimeV1(
 					replicas: 1,
 				});
 			await restoreSnapshotProjection(state);
-			const adapter = createAdapter(undefined, state);
-			await revalidateCandidateCatalog(state);
+			const currentConfigurationRevision = await currentClaudeRevision(
+				state.agentId,
+			);
+			const adapter = createAdapter(
+				undefined,
+				state,
+				"authorize",
+				false,
+				undefined,
+				undefined,
+				currentConfigurationRevision,
+			);
+			await revalidateCandidateCatalog(state, currentConfigurationRevision);
 			const bindings = bindingsFor(state, input, candidateKeyless(state));
 			const sources = recoverySourcesFor(bindings);
 			const recoveries = recoveriesFor(state);
@@ -3014,8 +3237,19 @@ export function createWorkloadRuntimeV1(
 		async activateSecrets(state, input) {
 			assertCandidateMaterializationAllowed(state);
 			await restoreSnapshotProjection(state);
-			const adapter = createAdapter(undefined, state);
-			await revalidateCandidateCatalog(state);
+			const currentConfigurationRevision = await currentClaudeRevision(
+				state.agentId,
+			);
+			const adapter = createAdapter(
+				undefined,
+				state,
+				"authorize",
+				false,
+				undefined,
+				undefined,
+				currentConfigurationRevision,
+			);
+			await revalidateCandidateCatalog(state, currentConfigurationRevision);
 			const bindings = bindingsFor(state, input, candidateKeyless(state));
 			if (!bindings.length) return "active";
 			if (!input.secrets || !state.identity) return "failed";
@@ -3163,6 +3397,9 @@ export function createWorkloadRuntimeV1(
 				return;
 			}
 			// 只在本次晋升的短窗口内复用未变化 Pod 的证明；仍核对资源与 HTTP health。
+			const currentConfigurationRevision = await currentClaudeRevision(
+				state.agentId,
+			);
 			const adapter = createAdapter(
 				undefined,
 				state,
@@ -3191,8 +3428,9 @@ export function createWorkloadRuntimeV1(
 							: undefined;
 					},
 				},
+				currentConfigurationRevision,
 			);
-			await revalidateCandidateCatalog(state);
+			await revalidateCandidateCatalog(state, currentConfigurationRevision);
 			if (!state.identity || !(await observeRecoveryBindings(state)))
 				throw new WorkloadKubernetesError("conflict");
 			if (

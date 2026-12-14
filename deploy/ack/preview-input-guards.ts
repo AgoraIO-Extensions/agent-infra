@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { createHash } from "node:crypto";
 import type { PreviewSlot } from "./preview-slot.ts";
 
@@ -242,6 +243,70 @@ export function previewInputVolumeValidation(slot: InputSlot, storageClass: stri
 	`);
 }
 
+function namespaceObjectGarbageCollector() {
+	return `request.operation == 'DELETE' && has(namespaceObject.metadata.deletionTimestamp) &&
+		request.userInfo.username in ['system:serviceaccount:kube-system:namespace-controller',
+		'system:serviceaccount:kube-system:generic-garbage-collector','system:kube-controller-manager']`;
+}
+
+export function candidateMarker(profile: Pick<GuardProfile, "slot">): AdmissionSpec {
+	const namespace = namespaceFor(profile.slot);
+	return {
+		matchConstraints: { resourceRules: [rule([""], ["secrets"], lifecycle)] },
+		matchConditions: [condition("candidate-marker", `request.namespace == '${namespace}' &&
+			${target}.metadata.name == 'preview-slot-status'`)],
+		validations: [validation(profile.slot, "CANDIDATE_MARKER_WRITER", `
+			${active} || (${namespaceObjectGarbageCollector()})
+		`)],
+	};
+}
+
+export function candidateOperations(profile: Pick<GuardProfile, "slot">): AdmissionSpec {
+	const namespace = namespaceFor(profile.slot);
+	const deployer = `(${active})`;
+	const worker = `request.userInfo.username == 'system:serviceaccount:${namespace}:agent-infra-worker' &&
+		'authentication.kubernetes.io/pod-uid' in request.userInfo.extra &&
+		size(request.userInfo.extra['authentication.kubernetes.io/pod-uid']) == 1`;
+	const podUid = "request.userInfo.extra['authentication.kubernetes.io/pod-uid'][0] + '.'";
+	const safeEntries = `object.data.all(k, k in ['gate','open','retired'] ||
+		(k.matches('^decision[.][a-f0-9-]{36}$') && object.data[k].matches('^[a-f0-9-]{36}[.][a-f0-9]{64}$')))`;
+	return {
+		matchConstraints: { resourceRules: [rule([""], ["configmaps"], lifecycle)] },
+		matchConditions: [condition("candidate-decisions", `request.namespace == '${namespace}' &&
+			${target}.metadata.name == 'preview-claude-paseo-decisions'`)],
+		validations: [validation(profile.slot, "CANDIDATE_RECORD_WRITER", `
+			(${namespaceObjectGarbageCollector()}) ||
+			(
+				(request.operation == 'CREATE' && ${deployer} && 'gate' in object.data &&
+					object.data['open'] == 'false' && !has(object.binaryData) &&
+					(size(object.data) == 2 || (size(object.data) == 3 && 'retired' in object.data && object.data['retired'] == 'true'))) ||
+				(request.operation == 'UPDATE' && ${safeEntries} &&
+					size(object.data) <= 131 && 'gate' in object.data && object.data['open'] in ['true','false'] &&
+					(!('retired' in object.data) || (object.data['retired'] == 'true' && object.data['open'] == 'false')) &&
+					!has(object.binaryData) && object.metadata.?ownerReferences == oldObject.metadata.?ownerReferences &&
+					(
+						(${deployer} && oldObject.data.all(k, k in ['gate','open','retired'] || (k in object.data && oldObject.data[k] == object.data[k])) &&
+							object.data.all(k, k in ['gate','open','retired'] || (k in oldObject.data && oldObject.data[k] == object.data[k])) &&
+							((object.data['gate'] == oldObject.data['gate'] &&
+								(!('retired' in oldObject.data) || ('retired' in object.data && object.data['retired'] == 'true'))) ||
+								(oldObject.data['open'] == 'false' && 'retired' in oldObject.data &&
+									object.data['open'] == 'false' && size(oldObject.data) == 3))) ||
+						(${worker} && object.data['gate'] == oldObject.data['gate'] && object.data['open'] == oldObject.data['open'] &&
+							(oldObject.data.all(k, k in object.data && oldObject.data[k] == object.data[k]) &&
+								oldObject.data['open'] == 'true' && size(object.data) == size(oldObject.data) + 1 &&
+								object.data.all(k, k in oldObject.data || object.data[k].startsWith(${podUid})) ||
+								object.data.all(k, k in oldObject.data && oldObject.data[k] == object.data[k]) &&
+								size(object.data) == size(oldObject.data) - 1 &&
+								oldObject.data.all(k, k in object.data || oldObject.data[k].startsWith(${podUid}))))
+					)
+				) ||
+				(request.operation == 'DELETE' && ${deployer} && oldObject.data['open'] == 'false' &&
+					'retired' in oldObject.data && size(oldObject.data) == 3)
+			)
+		`)],
+	};
+}
+
 export function previewResourceScope(profile: GuardProfile, sampling = true): AdmissionSpec {
 	const { slot, host, ingressClass, issuer, storageClass, releasePrefix } = profile;
 	const namespace = namespaceFor(slot);
@@ -434,6 +499,8 @@ export function installationObjects(profile: GuardProfile, sourceData: Fields, n
 		creator: creator(profile),
 		"deploy-scope": deployment(profile),
 		"resource-scope": previewResourceScope(profile),
+		"candidate-marker": candidateMarker(profile),
+		"candidate-operations": candidateOperations(profile),
 		"log-secrets": logAdmission(slot),
 	}).flatMap(([suffix, spec]) => {
 		const name = namespace + "-" + suffix;
@@ -512,6 +579,8 @@ export function installationObjects(profile: GuardProfile, sourceData: Fields, n
 				["get"],
 				[
 					namespace + "-agent-workload-eci",
+					namespace + "-candidate-marker",
+					namespace + "-candidate-operations",
 					namespace + "-session-image-cache",
 					maintenance,
 					namespace + "-session-network-compute",
@@ -529,4 +598,18 @@ export function installationObjects(profile: GuardProfile, sourceData: Fields, n
 			binding(inventory, namespace, writer),
 		].map(object => ({ ...object, metadata: meta(inventory, namespace, { [inventoryNamespace]: namespaceUid }) })) : []),
 	];
+}
+
+export function previewInputPolicyContents(object: KubeObject) {
+	const { metadata, status, ...payload } = structuredClone(object);
+	const match = payload.spec?.matchConstraints;
+	if (match?.matchPolicy === "Equivalent") delete match.matchPolicy;
+	for (const rule of match?.resourceRules ?? []) if (rule.scope === "*") delete rule.scope;
+	if (payload.spec) {
+		for (const field of ["namespaceSelector", "objectSelector"] as const) {
+			const constraints = match as Record<string, unknown> | undefined;
+			if (constraints?.[field] && isDeepStrictEqual(constraints[field], {})) delete constraints[field];
+		}
+	}
+	return payload;
 }

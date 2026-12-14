@@ -57,7 +57,7 @@ export function requireAppSourceChart(root: string, failure: string): AppSourceM
 }
 
 /** Imports an App source script that exports every named function; any other outcome is `failure`. */
-export async function loadAppSourceModule(root: string, path: AppSourceScript,
+export async function loadAppSourceModule(root: string, path: AppSourceScript | "packages/model-catalog/dist/index.mjs" | "packages/contracts/dist/runtime/index.mjs",
 	names: readonly string[], failure: string): Promise<Record<string, any>> {
 	if (!plainPath(root, path, "file")) throw new Error(failure);
 	let module: Record<string, any>;

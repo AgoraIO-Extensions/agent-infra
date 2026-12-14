@@ -1,0 +1,1 @@
+ALTER TABLE "platform"."workload_reconciliations" ADD COLUMN "attempted_deployment_binding" jsonb;

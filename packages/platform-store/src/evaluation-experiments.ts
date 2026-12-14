@@ -42,6 +42,7 @@ export interface EvaluationExperimentStoreOptionsV1 {
 	loadExperimentPolicy: () => Promise<unknown>;
 	storage: EvaluationStorageV1;
 	workspaceCheckpointProfile?: WorkspaceCheckpointPodProfileV1;
+	candidateAgentId?: string;
 	taskPolicy: ConversationTaskAdmissionPolicyV1;
 }
 export class PostgresEvaluationExperimentsV1
@@ -471,6 +472,8 @@ export class PostgresEvaluationExperimentsV1
 					};
 				},
 				agentAuthority: async (agentId) => {
+					if (this.options.candidateAgentId === agentId)
+						throw new EvaluationDataErrorV1("denied");
 					const grant = await readCurrentTaskApiUseGrantV1(tx, {
 						principal: authenticated.principal,
 						agentId,
@@ -519,6 +522,8 @@ export class PostgresEvaluationExperimentsV1
 					await tx`insert into platform.evaluation_sample_tasks(id,experiment_id,sample_id,variant_id,binding,data)values(${id},${binding.experimentId},${binding.sampleId},${binding.variantId},${tx.json(binding as unknown as postgres.JSONValue)},'{}')`;
 				},
 				submitTask: async (authority, command) => {
+					if (this.options.candidateAgentId === authority.agentId)
+						throw new EvaluationDataErrorV1("denied");
 					const transaction = new PostgresConversationExecutionTransactionV1({
 						transaction: tx,
 						userDirectory: this.options.directory,

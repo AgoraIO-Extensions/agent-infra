@@ -847,10 +847,14 @@ export function preparePreviewDeployment(
 	creatorBranchHash: (runId: string, attempt: string) => string,
 	requiredUid?: string,
 	recovery?: PreviewRecoveryAdmission,
+	requireReadyInstallation = false,
 ): string | null {
 	const { namespace } = loadPreviewLane(slot);
 	const selected = selection(slot);
 	const meta = liveNamespace(slot);
+	check(!requireReadyInstallation || (status.state === "deployed" &&
+		meta?.labels["agent-infra.agora.io/preview-status"] === "ready" && meta.uid === requiredUid),
+		"PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID");
 	check(!requiredUid || meta?.uid === requiredUid, "PREVIEW_INSTALLATION_ID_MISMATCH");
 	check(!recovery || meta, "PREVIEW_RECOVERY_TARGET_INVALID");
 	if (!meta) {

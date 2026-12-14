@@ -19,6 +19,7 @@ import {
 	prepareReplacementNamespace,
 } from "../deploy/ack/preview-bootstrap.ts";
 import { previewReplacementRecord } from "../deploy/ack/preview-replacement.ts";
+import { verifyPreviewClaudePaseoTarget } from "../deploy/ack/preview-verify.ts";
 
 test("the protected preview CLI reaches its command guard from a cold source archive", (t) => {
 	const root = fileURLToPath(new URL("../", import.meta.url));
@@ -434,6 +435,104 @@ test("p2 Bootstrap accepts only the explicit external pair for the current insta
 		"get ValidatingAdmissionPolicy",
 		"get ValidatingAdmissionPolicyBinding",
 	]);
+});
+
+test("Scoped Claude bootstrap rechecks expiry and Agent revision after slow cluster preflight with no writes", async (t) => {
+	for (const change of ["expiry", "expiry-during-last-uid", "revision"]) {
+		await t.test(change, async (scenario) => {
+			const f = fixture(scenario, "p2", { agentAdmission: true });
+			const installed = JSON.parse(readFileSync(f.installFile, "utf8"));
+			const digest = `sha256:${"a".repeat(64)}`;
+			const scope = {
+				namespace: f.namespace,
+				validUntil: Date.now() + 60_000,
+				claudePaseo: {
+					agentId: "named-claude",
+					namespaceUid: f.uid,
+					installationId: installed.installationId,
+					configurationRevision: 3,
+					templateId: "claude",
+					imageDigest: digest,
+				},
+			};
+			let elapsed = false;
+			let uidReadsAfterPreflight = 0;
+			const clock = scenario.mock.method(Date, "now", () =>
+				(elapsed && change === "expiry") ||
+				(change === "expiry-during-last-uid" && uidReadsAfterPreflight === 2)
+					? scope.validUntil
+					: scope.validUntil - 60_000,
+			);
+			const kube = (args, input) => {
+				if (
+					args[1] === "namespace" &&
+					args[2] === f.namespace &&
+					args.includes("jsonpath={.metadata.uid}")
+				) {
+					if (elapsed) uidReadsAfterPreflight++;
+					return f.uid;
+				}
+				if (args[1] === "pods")
+					return JSON.stringify({
+						items: [
+							{
+								metadata: { name: "api-ready", namespace: f.namespace },
+								status: { conditions: [{ type: "Ready", status: "True" }] },
+							},
+						],
+					});
+				if (args[0] === "exec")
+					return JSON.stringify({
+						revision: elapsed && change === "revision" ? 4 : 3,
+						kind: "standard",
+						templateId: "claude",
+						imageDigest: digest,
+					});
+				const result = f.kube(args, input);
+				if (
+					args[1]
+						?.toLowerCase()
+						.startsWith("validatingadmissionpolicybinding") &&
+					args[0] === "get"
+				)
+					elapsed = true;
+				return result;
+			};
+			const check = () =>
+				verifyPreviewClaudePaseoTarget(scope, "agent-infra", kube, (args) =>
+					args[0] === "list"
+						? JSON.stringify([
+								{
+									name: "agent-infra",
+									namespace: f.namespace,
+									status: "deployed",
+								},
+							])
+						: "{}",
+				);
+			try {
+				check();
+				await assert.rejects(
+					bootstrapPreviewInstallation(
+						f.slot,
+						f.slot.laneRoot,
+						f.env,
+						kube,
+						undefined,
+						check,
+					),
+					/PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID/u,
+				);
+				assert.equal(elapsed, true);
+				assert.deepEqual(f.calls, [
+					"get ValidatingAdmissionPolicy",
+					"get ValidatingAdmissionPolicyBinding",
+				]);
+			} finally {
+				clock.mock.restore();
+			}
+		});
+	}
 });
 
 for (const slot of ["p1", "p2"]) {
