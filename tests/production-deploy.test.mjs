@@ -593,6 +593,7 @@ function harness({
 	acceptance = false,
 	acceptExit = 0,
 	acceptRevision = 112,
+	acceptFields = {},
 	postAcceptRevision,
 	standardTemplateRegistry = false,
 	liveCodexDigest,
@@ -841,6 +842,7 @@ function harness({
 		`
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
 const files = ${JSON.stringify(files)};
+if (process.env.FAIL_CACHE_STATUS === "yes") process.exit(8);
 if (process.env.CHECK_SESSION_RECOVERY_VERIFY === "1" &&
     (process.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE !== "${executorTree}" ||
      !existsSync(process.env.GITHUB_WORKSPACE + "/node_modules/yaml/package.json"))) process.exit(7);
@@ -1230,6 +1232,10 @@ if [[ "$2" == preflight-manifest ]]; then
 fi
 if [[ "$2" == deploy && "${Boolean(bridgeMeasured)}" == false && -f ${JSON.stringify(renderedHistory)} && ! -f ${JSON.stringify(historyConfigMap)} ]]; then exit 13; fi
 echo "deploy.sh $*" >> ${JSON.stringify(calls)}
+if [[ "$2" == "$FAIL_PRIVATE_STAGE" ]]; then
+  echo 'TASK_ACCEPTANCE_FAILED: private-session-5510 https://private-5510.invalid token=private-key-5510' >&2
+  exit 19
+fi
 if [[ "$2" == gate && "$EVAL_DRIFT_AT_GATE" == 1 ]]; then touch ${JSON.stringify(join(root, "evaluation-drift"))}; fi
 if [[ "${projectionRetainedMisses !== undefined}" == true ]]; then
   node -e 'const fs=require("node:fs"),[path,command]=process.argv.slice(1);
@@ -1258,6 +1264,7 @@ if [[ "$2" == rollback && "$4" != --check && "${Boolean(rollbackReadback)}" == t
 fi
 if [[ "$2" == gate ]]; then
   if [[ -n "\${GATE_FAILURE_OUTPUT:-}" ]]; then printf '%s\n' "$GATE_FAILURE_OUTPUT" >&2; exit 1; fi
+  if [[ "$REMOVE_HELM_DURING_GATE" == 1 ]]; then rm -f ${JSON.stringify(join(bin, "helm"))}; fi
   if [[ "$3" != --preflight-pending && "\${FULL_GATE_FAILURE:-}" == 1 ]]; then
     echo 'PRODUCTION_PUBLICATION_AUTHORITY_UNAVAILABLE' >&2; exit 1
   fi
@@ -1375,6 +1382,7 @@ if [[ "$2" == diff ]]; then
   fi
   echo "agent-infra, agent-infra-api, Deployment (apps) has changed:"
 fi
+if [[ "$2" == verify && "$LOSE_HISTORY_AFTER_VERIFY" == 1 ]]; then touch "$RUNNER_TEMP/verify-failed"; fi
 if [[ "$2" == verify && "$LOSE_FINAL_HISTORY" == 1 ]]; then touch "$RUNNER_TEMP/verify-failed"; exit 1; fi
 if [[ "$2" == verify && "${Boolean(bridgeMeasured)}" == true && "$CHECK_ACS_PREFLIGHT_RUNTIME" == 1 ]]; then
   test -f "$AGENT_INFRA_SOURCE_WORKTREE/packages/agent-runtime/dist/index.mjs" || exit 8
@@ -1392,7 +1400,7 @@ if [[ "$2" == accept ]]; then
   test "$AGENT_INFRA_ACCEPTANCE_REVISION" = "112"
   node -e 'const f=require("node:fs"),r=JSON.parse(f.readFileSync(process.env.AGENT_INFRA_RELEASE_FILE)); const template={passed:true,persistedReply:true,releaseImage:true,modelCompleted:true};
     f.writeFileSync(process.argv[1],JSON.stringify({kind:"agent-infra-hosted-task-accept",version:r.version??null,sourceSha:r.source.sha,revision:${acceptRevision},
-    run:"42",attempt:"1",passed:true,subjectCount:1,primarySubjectVerified:true,oidcReceiptSha256:"a".repeat(64),templates:Object.fromEntries(["codex","claude","opencode","pi"].map(id=>[id,template]))}));' ${JSON.stringify(join(root, "accept-receipt.json"))}
+    run:"42",attempt:"1",passed:true,subjectCount:1,primarySubjectVerified:true,oidcReceiptSha256:"a".repeat(64),templates:Object.fromEntries(["codex","claude","opencode","pi"].map(id=>[id,template])),...JSON.parse(process.argv[2])}));' ${JSON.stringify(join(root, "accept-receipt.json"))} ${JSON.stringify(JSON.stringify(acceptFields))}
   echo 'receipt: ${join(root, "accept-receipt.json")}'
   exit ${acceptExit}
 fi
@@ -1520,6 +1528,7 @@ case "$*" in
       current.data=changes[2].value;fs.writeFileSync(file,JSON.stringify(current));' "$2" ${JSON.stringify(join(root, "cache.json"))} || exit 1
     if [[ "\${EXECUTION_AFTER_RESULTS:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "new-execution"))}; fi ;;
   *"patch secret production-preflight-results"*)
+    [[ "$FAIL_RESULT_PUBLISH" != yes ]] || exit 8;
     while [[ "$1" != "--patch-file" ]]; do shift; done
     node -e 'const fs=require("node:fs"),[patch,file]=process.argv.slice(1);
       const update=JSON.parse(fs.readFileSync(patch));
@@ -1747,7 +1756,7 @@ fi
 if [[ "$1" == --kubeconfig && "$3" == plugin && "$4" == list ]]; then echo diff; exit 0; fi
 if [[ "$1" == --kubeconfig && "$3" == diff ]]; then exit 0; fi
 [[ " $* " == *" -n \${EXPECT_HISTORY_NAMESPACE:-agent-infra} "* ]] || exit 1
-if [[ "$1" == "history" && "$LOSE_FINAL_HISTORY" == "1" && -f "$RUNNER_TEMP/verify-failed" ]]; then exit 1; fi
+if [[ "$1" == "history" && ( "$LOSE_FINAL_HISTORY" == "1" || "$LOSE_HISTORY_AFTER_VERIFY" == "1" ) && -f "$RUNNER_TEMP/verify-failed" ]]; then exit 1; fi
 if [[ "$1" == "list" ]]; then printf '%s' '${JSON.stringify(installed ? [{ name: "agent-infra" }] : [])}'; exit 0; fi
 if [[ "$1" == "history" && "$2" != "agent-infra" ]]; then exit 1; fi
 if [[ "$1" == "history" && -f ${JSON.stringify(join(root, "revision-moved"))} ]]; then printf '%s' '[{"revision":113,"status":"deployed"}]'; exit 0; fi
@@ -2111,6 +2120,7 @@ test("the real deploy CLI refuses recovery with missing original evidence before
 		assert.equal(h.run(phase, { ...deployApply, DEPLOY_RESUME: "7001/2" }), 1);
 		assert.deepEqual(h.calls(), []);
 		assert.equal(h.receipt().command, "deploy");
+		assertFailureStage(h, "DEPLOY_STAGE_PUBLICATION_RESUME");
 		assert.doesNotMatch(
 			h.kubeCalls(),
 			/patch secret production-(?:preflight-results|secret-baseline)|pods\/exec/u,
@@ -2659,6 +2669,7 @@ test("the production Plan refuses a declared Eval input when its protected field
 	);
 	assert.equal(h.run("plan", { DEPLOY_COMMAND: "deploy" }), 1);
 	assert.match(h.receipt().error, /DEPLOY_EVALUATION_INPUT_MISSING/u);
+	assertFailureStage(h, "DEPLOY_STAGE_RENDER_INPUTS");
 	assert.match(
 		h.kubeCalls(),
 		/get secret production-deployer -o jsonpath=\{\.metadata\.uid\}.*\{\.data\.evaluation-storage-runtime-v1\}/u,
@@ -3334,6 +3345,7 @@ test("the attempt limit in 24 hours stops Plan and Apply with a public code unti
 	seedAttempts(plan, recent);
 	assert.equal(plan.run("plan", { DEPLOY_COMMAND: "deploy" }), 1);
 	assert.match(plan.receipt().error, /DEPLOY_PREFLIGHT_ATTEMPT_LIMIT/u);
+	assertFailureStage(plan, "DEPLOY_STAGE_MEASUREMENT");
 	assert.match(plan.summary(), /DEPLOY_PREFLIGHT_ATTEMPT_LIMIT/u);
 	assert.doesNotMatch(
 		plan.kubeCalls(),
@@ -3662,7 +3674,7 @@ test("#5509 a full gate failure after adoption keeps the adopted measurements an
 	]);
 	assert.match(
 		h.summary(),
-		/\| Step gate \| exit 1, \d+s; error codes: PRODUCTION_PUBLICATION_AUTHORITY_UNAVAILABLE \|/u,
+		/\| Step gate \| exit 1, \d+s; error codes: PRODUCTION_PUBLICATION_AUTHORITY_UNAVAILABLE; stage code: DEPLOY_STAGE_GATE \|/u,
 	);
 	assert.ok(h.calls().includes("deploy.sh prod preflight"));
 	assert.ok(h.calls().includes("deploy.sh prod preflight-retained"));
@@ -3762,7 +3774,7 @@ test("#5178 a failed step lists its first three output error codes and nothing e
 		assert.deepEqual(step.errorCodes, []);
 	}
 	const codes =
-		"error codes: CACHE_GROUP_LIMIT_EXCEEDED, P1_RETAINED_BINDING_UNEXPECTED, WORKER_NETWORK_CAPACITY_INVALID";
+		"error codes: CACHE_GROUP_LIMIT_EXCEEDED, P1_RETAINED_BINDING_UNEXPECTED, WORKER_NETWORK_CAPACITY_INVALID; stage code: DEPLOY_STAGE_GATE";
 	assert.match(
 		h.stdout(),
 		new RegExp(`gate: exit 1 after \\d+s; ${codes}`, "u"),
@@ -3812,15 +3824,16 @@ test("#5178 a failed preflight-manifest lists its error codes and keeps its diag
 	assert.match(receipt.error, /^DEPLOY_COMMAND_FAILED: /u);
 	const failed = receipt.steps.at(-1);
 	assert.equal(failed.name, "preflight-manifest");
+	assert.equal(failed.stageCode, "DEPLOY_STAGE_RENDER");
 	assert.equal(failed.exitCode, 8);
 	assert.deepEqual(failed.errorCodes, ["CACHE_GROUP_LIMIT_EXCEEDED"]);
 	assert.match(
 		h.stdout(),
-		/preflight-manifest: exit 8 after \d+s; error codes: CACHE_GROUP_LIMIT_EXCEEDED\n/u,
+		/preflight-manifest: exit 8 after \d+s; error codes: CACHE_GROUP_LIMIT_EXCEEDED; stage code: DEPLOY_STAGE_RENDER\n/u,
 	);
 	assert.match(
 		h.summary(),
-		/\| Step preflight-manifest \| exit 8, \d+s; error codes: CACHE_GROUP_LIMIT_EXCEEDED \|/u,
+		/\| Step preflight-manifest \| exit 8, \d+s; error codes: CACHE_GROUP_LIMIT_EXCEEDED; stage code: DEPLOY_STAGE_RENDER \|/u,
 	);
 	const log = gunzipSync(
 		Buffer.from(h.logSecret().data["output.log.gz"], "base64"),
@@ -4533,6 +4546,7 @@ test("production rejects missing ordinary keys from the full Helm render before 
 				h.receipt().error,
 			);
 			assert.match(h.receipt().error, /DEPLOY_HISTORY_RECEIPT_INVALID/u);
+			assertFailureStage(h, "DEPLOY_STAGE_RECOVERY_EVIDENCE");
 			assert.equal(
 				h.run("apply", {
 					...deployApply,
@@ -5372,6 +5386,7 @@ test("apply refuses to write without the approval the gate needs", (t) => {
 		["diff", "gate"],
 	);
 	assert.match(h.receipt().error, /DEPLOY_APPROVAL_REQUIRED/u);
+	assertFailureStage(h, "DEPLOY_STAGE_APPROVAL");
 	assert.equal(existsSync(h.clusterBaseline), false);
 });
 
@@ -7004,6 +7019,7 @@ test("#5506 Apply runs only the executor commit its Plan recorded", (t) => {
 			1,
 		);
 		assert.match(h.receipt().error, /^DEPLOY_EXECUTOR_CHANGED: /u);
+		assertFailureStage(h, "DEPLOY_STAGE_EXECUTOR");
 		assert.equal(h.calls().includes("deploy.sh prod deploy"), false);
 	}
 });
@@ -7148,6 +7164,7 @@ test("a nonzero accept command overrides a passing business receipt", (t) => {
 	assert.equal(h.run("plan", { DEPLOY_COMMAND: "accept" }), 1);
 	assert.equal(h.receipt().accept.passed, false);
 	assert.match(h.receipt().error, /DEPLOY_ACCEPT_FAILED/u);
+	assertFailureStage(h, "ACCEPT_STAGE_COMMAND");
 });
 
 test("standalone accept uses the public Task API against the deployed release without a browser", (t) => {
@@ -7186,6 +7203,7 @@ test("legacy browser-only input stops before the first Task", (t) => {
 	assert.doesNotMatch(h.toolCalls(), /\bpnpm\b/u);
 	assert.equal(h.receipt().accept.passed, false);
 	assert.match(h.receipt().error, /DEPLOY_ACCEPT_INPUT_REQUIRED/u);
+	assertFailureStage(h, "ACCEPT_STAGE_INPUT");
 });
 
 test("a stale private receipt and a revision changed during the journey fail closed", (t) => {
@@ -7197,6 +7215,10 @@ test("a stale private receipt and a revision changed during the journey fail clo
 		t.after(h.cleanup);
 		assert.equal(h.run("plan", { DEPLOY_COMMAND: "accept" }), 1);
 		assert.equal(h.receipt().accept.passed, false);
+		assertFailureStage(
+			h,
+			options.acceptRevision ? "ACCEPT_STAGE_RECEIPT" : "ACCEPT_STAGE_RELEASE",
+		);
 	}
 });
 
@@ -7435,6 +7457,7 @@ test("an unpublished tag is refused before any deployment entry runs", (t) => {
 		1,
 	);
 	assert.deepEqual(h.calls(), []);
+	assertFailureStage(h, "DEPLOY_STAGE_RELEASE");
 	assert.match(h.receipt().error, /DEPLOY_VERSION_UNPUBLISHED/u);
 });
 
@@ -8057,6 +8080,7 @@ test("#4562 a rejected baseline readback stops both measurements", (t) => {
 		1,
 	);
 	assert.equal(h.receipt().secretBaseline.readbackVerified, false);
+	assertFailureStage(h, "DEPLOY_STAGE_BASELINE");
 	assert.ok(h.calls().length > 0);
 	assert.ok(h.calls().every((call) => call.startsWith("deploy.sh prod gate ")));
 	assert.doesNotMatch(
@@ -9598,6 +9622,7 @@ test("#5443 a Plan whose App source dependencies fail after it kept the executor
 	);
 	const receipt = h.receipt();
 	assert.equal(receipt.error, "DEPLOY_COMMAND_FAILED: pnpm install exited 37");
+	assertFailureStage(h, "DEPLOY_STAGE_APP_SOURCE");
 	assert.equal(receipt.executor.relation, "dispatch");
 	// The scripts load only after the dependencies they import are installed.
 	assert.deepEqual(receipt.appModules, ["deploy/ack/chart"]);
@@ -9692,6 +9717,210 @@ test("#5443 AC-3: a matching Apply runs only its own deployment entries and list
 	);
 });
 
+function assertFailureStage(h, stageCode) {
+	const failures = h
+		.receipt()
+		.steps.filter((step) => step.stageCode === stageCode);
+	assert.equal(failures.length, 1, JSON.stringify(h.receipt().steps));
+	assert.notEqual(failures[0].exitCode, 0);
+	for (const output of [h.stdout(), h.summary()])
+		assert.ok(output.includes(`stage code: ${stageCode}`));
+	return failures[0];
+}
+
+test("#5510 structured acceptance failures identify observed results", (t) => {
+	for (const [acceptFields, stage] of [
+		[
+			{ templates: {}, subjectCount: 0, primarySubjectVerified: false },
+			"ACCEPT_STAGE_NO_TEMPLATE_RESULTS",
+		],
+		[
+			{ subjectCount: 0, primarySubjectVerified: false },
+			"ACCEPT_STAGE_NO_SUBJECTS",
+		],
+		[
+			{ templates: { codex: { passed: false } } },
+			"ACCEPT_STAGE_TEMPLATE_FAILED",
+		],
+	]) {
+		const h = harness({ acceptance: true, acceptFields, acceptExit: 1 });
+		t.after(h.cleanup);
+		assert.equal(h.run("plan", { DEPLOY_COMMAND: "accept" }), 1);
+		assertFailureStage(h, stage);
+		assert.equal(h.receipt().accept.passed, false);
+	}
+});
+
+test("#5510 private deploy subprocess boundaries choose fixed public stage codes", (t) => {
+	for (const [command, phase, stage] of [
+		["gate", "plan", "DEPLOY_STAGE_GATE"],
+		["diff", "plan", "DEPLOY_STAGE_DIFF"],
+		["preflight", "apply", "DEPLOY_STAGE_TEMPLATE_PREFLIGHT"],
+		["preflight-retained", "apply", "DEPLOY_STAGE_RETAINED_PREFLIGHT"],
+		["deploy", "apply", "DEPLOY_STAGE_UPGRADE"],
+		["verify", "apply", "DEPLOY_STAGE_VERIFY"],
+		["accept", "plan", "ACCEPT_STAGE_COMMAND"],
+	]) {
+		const measured =
+			command === "preflight" || command === "preflight-retained";
+		const h = harness({
+			acceptance: true,
+			...(measured && { preflightReady: false, retainedReady: false }),
+		});
+		t.after(h.cleanup);
+		assert.equal(
+			h.run(phase, {
+				...(phase === "apply" && deployApply),
+				DEPLOY_COMMAND: command === "accept" ? "accept" : "deploy",
+				FAIL_PRIVATE_STAGE: command,
+			}),
+			1,
+			`${phase}/${command}: ${h.receipt().error ?? h.calls().join(", ")}`,
+		);
+		assert.deepEqual(assertFailureStage(h, stage).errorCodes, [
+			"TASK_ACCEPTANCE_FAILED",
+		]);
+		for (const output of [
+			h.stdout(),
+			h.stderr(),
+			h.summary(),
+			JSON.stringify(h.receipt()),
+		])
+			assert.doesNotMatch(
+				output,
+				/private-session-5510|private-5510.invalid|private-key-5510/u,
+			);
+		const protectedOutput = gunzipSync(
+			Buffer.from(h.logSecret().data["output.log.gz"], "base64"),
+		).toString("utf8");
+		assert.match(
+			protectedOutput,
+			/private-session-5510.*private-5510.invalid.*private-key-5510/u,
+		);
+	}
+});
+
+test("#5510 executor failures between private commands also identify a fixed stage", (t) => {
+	for (const [phase, options, input, stage] of [
+		["plan", {}, { DEPLOY_HELM_COMMIT: "invalid" }, "DEPLOY_STAGE_INPUT"],
+		["plan", {}, { KUBERNETES_OIDC_AUDIENCE: "" }, "DEPLOY_STAGE_CONNECTION"],
+		["plan", { contract: false }, {}, "DEPLOY_STAGE_REPOSITORY"],
+		[
+			"plan",
+			{},
+			{ FAIL_CACHE_STATUS: "yes" },
+			"DEPLOY_STAGE_PREFLIGHT_RESULTS",
+		],
+		[
+			"apply",
+			{},
+			{ FAIL_RESULT_PUBLISH: "yes" },
+			"DEPLOY_STAGE_RESULT_PUBLISH",
+		],
+		["apply", {}, { LOSE_HISTORY_AFTER_VERIFY: "1" }, "DEPLOY_STAGE_REVISION"],
+		[
+			"plan",
+			{ logStorage: true },
+			{ FAIL_LOG_SAVE: "yes" },
+			"DEPLOY_STAGE_LOG_STORAGE",
+		],
+	]) {
+		const h = harness({ acceptance: true, ...options });
+		t.after(h.cleanup);
+		assert.equal(h.run(phase, { ...deployApply, ...input }), 1, h.stderr());
+		assertFailureStage(h, stage);
+	}
+});
+
+test("#5510 the private lane target belongs to the deployment repository stage", (t) => {
+	const h = harness();
+	t.after(h.cleanup);
+	const laneFile = join(h.baseline, "../../environments/prod/lane.json");
+	const lane = JSON.parse(readFileSync(laneFile, "utf8"));
+	writeFileSync(laneFile, JSON.stringify({ ...lane, namespace: "elsewhere" }));
+
+	assert.equal(h.run("plan", { DEPLOY_COMMAND: "deploy" }), 1);
+	assert.match(h.receipt().error, /^DEPLOY_LANE_INVALID:/u);
+	assertFailureStage(h, "DEPLOY_STAGE_REPOSITORY");
+	assert.deepEqual(h.calls(), []);
+});
+
+test("#5510 the private readback contract belongs to the deployment repository stage", (t) => {
+	const h = harness({ logStorage: true });
+	t.after(h.cleanup);
+
+	assert.equal(
+		h.run("plan", {
+			DEPLOY_COMMAND: "deploy",
+			PRODUCTION_DEPLOY_IDENTITY: "service-account",
+		}),
+		1,
+	);
+	assert.match(h.receipt().error, /^DEPLOY_ORDINARY_READBACK_UNAVAILABLE:/u);
+	assertFailureStage(h, "DEPLOY_STAGE_REPOSITORY");
+	assert.deepEqual(h.calls(), []);
+});
+
+test("#5510 verifier source binding belongs to the executor stage", (t) => {
+	const h = harness();
+	t.after(h.cleanup);
+	writeFileSync(
+		join(h.env().RUNNER_TEMP, "executor-commit.json"),
+		JSON.stringify({ sha: executorSha, tree: { sha: "invalid" } }),
+	);
+
+	assert.equal(h.run("plan", { DEPLOY_COMMAND: "deploy" }), 1);
+	assert.match(h.receipt().error, /^DEPLOY_EXECUTOR_SOURCE_INVALID:/u);
+	assertFailureStage(h, "DEPLOY_STAGE_EXECUTOR");
+	assert.deepEqual(h.calls(), []);
+});
+
+test("#5510 formal diff setup failure belongs to the diff stage", (t) => {
+	const h = harness({
+		historyInput: historyEnvelope,
+		historyManifest: renderHistory(),
+	});
+	t.after(h.cleanup);
+	// Keep Helm available for release selection, then remove it before the formal diff.
+	const bin = join(h.root, "bin");
+	symlinkSync(process.execPath, join(bin, "node"));
+	for (const tool of [
+		"bash",
+		"cat",
+		"cp",
+		"dirname",
+		// GNU tar calls gzip through PATH.
+		"gzip",
+		"mkdir",
+		"rm",
+		"tar",
+		"touch",
+	]) {
+		const executable = execFileSync(
+			"/bin/sh",
+			["-c", 'command -v "$1"', "resolve-tool", tool],
+			{ encoding: "utf8" },
+		).trim();
+		symlinkSync(executable, join(bin, tool));
+	}
+
+	assert.equal(
+		h.run("plan", {
+			DEPLOY_COMMAND: "deploy",
+			PATH: bin,
+			REMOVE_HELM_DURING_GATE: "1",
+		}),
+		1,
+		h.stderr(),
+	);
+	assert.match(h.receipt().error, /^DEPLOY_COMMAND_FAILED:/u);
+	assert.deepEqual(
+		h.calls().map((call) => call.split(" ").slice(0, 3).join(" ")),
+		["deploy.sh prod gate"],
+	);
+	assertFailureStage(h, "DEPLOY_STAGE_DIFF");
+});
+
 function productionImageCacheFixture() {
 	const image = (name, char) =>
 		`registry.example.test/${name}@sha256:${char.repeat(64)}`;
@@ -9768,6 +9997,7 @@ test("production Apply binds the selected historical caches to its native Plan a
 	h.setCacheInventory({ ...fixture.inventory, items: [] });
 	assert.equal(h.run("apply", apply), 1);
 	assert.match(h.receipt().error, /DEPLOY_IMAGE_CACHE_PLAN_MOVED/u);
+	assertFailureStage(h, "DEPLOY_STAGE_IMAGE_CACHE");
 	assert(!h.calls().includes("deploy.sh prod deploy"));
 	h.setCacheInventory(fixture.inventory);
 	const candidateFile = join(h.root, "imagecache-candidate.json");
@@ -9780,6 +10010,7 @@ test("production Apply binds the selected historical caches to its native Plan a
 	);
 	assert.equal(h.run("apply", apply), 1);
 	assert.match(h.receipt().error, /DEPLOY_IMAGE_CACHE_PLAN_MOVED/u);
+	assertFailureStage(h, "DEPLOY_STAGE_IMAGE_CACHE");
 	assert(!h.calls().includes("deploy.sh prod deploy"));
 	writeFileSync(candidateFile, JSON.stringify(fixture.candidate));
 
