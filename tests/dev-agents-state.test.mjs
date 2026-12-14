@@ -1039,13 +1039,18 @@ test("a wake-up removed from the Codex queue does not block later ones", () =>
 test("a wake-up that left the queue to start a turn is not replaced before that turn's hook", () =>
 	isolated(async (dir) => {
 		const { queue, turns, at, notify, hook } = thread(dir);
+		// The session's last turn has ended: its Stop hook marked it stopped,
+		// and a notice wakes it.
+		takeNotices(TARGET, { dir, ending: true });
 		assert.equal(notify("状态 1").woke, true);
 		// Codex takes the wake-up off the queue and its turn starts; the next
-		// notice comes before that turn's hook runs.
+		// notice comes while that turn runs, before its hook.
 		const wake = queue.shift();
 		turns.push(minutes(1).getTime());
 		at(2);
-		assert.equal(notify("状态 2").woke, false);
+		const running = notify("状态 2", { inTurn: () => true });
+		assert.equal(running.woke, false);
+		assert.match(running.reason, /等该回合的 hook/);
 		assert.equal(queue.length, 0);
 		// The hook clears the marker and injects the notice; after the turn the
 		// next notice wakes the session.
@@ -1316,6 +1321,44 @@ test("state.mjs notify waits for the hook of the turn a wake-up started", () =>
 			event("task_complete");
 			await hook({ hook_event_name: "Stop", stop_hook_active: false });
 			assert.equal(notify("状态 3").woke, true);
+			assert.equal(rows().length, 1);
+		} finally {
+			db.close();
+		}
+	}));
+
+// #5595, replaying #5143 on 2026-12-11: the turn a wake-up started ran
+// without its hook (its working directory was gone, #5502), so its marker
+// stayed after the turn ended and no later notice woke the session.
+test("state.mjs notify replaces a wake-up marker whose turn ended without clearing it", () =>
+	isolated((dir) => {
+		const { db, marker, rows, notify, event } = codexThread(dir);
+		const token = () => JSON.parse(readFileSync(marker, "utf8")).token;
+		try {
+			// The session's last turn has ended: its Stop hook marked it
+			// stopped, and a notice wakes it.
+			takeNotices(TARGET, { dir: join(dir, "state"), ending: true });
+			assert.equal(notify("状态 1").woke, true);
+			const first = token();
+			// Codex takes the wake-up off the queue and its turn starts, and
+			// the turn's hook does not run: while the turn runs, a notice
+			// queues nothing.
+			db.exec("DELETE FROM queued_items");
+			event("task_started");
+			const running = notify("状态 2");
+			assert.equal(running.woke, false);
+			assert.match(running.reason, /等该回合的 hook/);
+			assert.equal(token(), first);
+			assert.equal(rows().length, 0);
+			// The turn ends with the marker left: the next notice queues a
+			// wake-up under a new marker, and the one after it queues none.
+			event("task_complete");
+			assert.equal(notify("状态 3").woke, true);
+			assert.notEqual(token(), first);
+			const queued = rows();
+			assert.equal(queued.length, 1);
+			assert.equal(tokenOf(queued[0][1]), token());
+			assert.equal(notify("状态 4").woke, false);
 			assert.equal(rows().length, 1);
 		} finally {
 			db.close();

@@ -2828,11 +2828,13 @@ export async function patrol({
 		// current at its turn, so a wake-up that waited in the queue brings no
 		// stale state (#5316).
 		const path = (id) => snapshot.sessions.get(id)?.path;
+		// null when the rollout cannot be read: the session is woken, and a
+		// marker whose turn may still run is kept (#5595).
 		const inTurn = (id) => {
 			try {
 				return codex.inTurn(path(id));
 			} catch {
-				return false;
+				return null;
 			}
 		};
 		const queuedWakes = new Set();
