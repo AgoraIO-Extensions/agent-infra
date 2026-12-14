@@ -20,19 +20,19 @@
 - [ADR: Connection 使用单一账号级权威](docs/adr/0005-use-one-account-backed-connection-authority.md)
 - [ADR: 独立部署 Connection Web](docs/adr/0006-deploy-connection-web-independently.md)
 - [AI 主导开发工作流 Spec](docs/architecture/SPEC-ai-native-development-workflow.md)
-- [M1 交付路线与阶段验收](https://github.com/AgoraIO-Extensions/agent-infra/issues/144)
+- [M1 历史里程碑 #144](https://github.com/AgoraIO-Extensions/agent-infra/issues/144)
 
 ## 当前状态
 
-仓库已进入 M1 领域功能实现阶段，已交付 Platform 管理、配置、Conversation 持久化与
-HTTP/SSE、RuntimeHost 和 Codex Driver 组件。主系统本地整装、P0 首发真实环境闭环和完整
-M1 上线是独立验收层次，当前仍有未完成门禁，见 [阶段验收与交付边界 #144](https://github.com/AgoraIO-Extensions/agent-infra/issues/144)。
+本仓库包含 M1 Platform 的 Web、API、Worker 和 RuntimeHost 实现，以及 ACK 重建入口。
+本地整装、ACK 重建演练和真实环境上线验收各有独立证据。上线验收按具名环境、实际部署版本和业务回执签收。
+[现场验收规则](docs/architecture/SPEC-ai-native-development-workflow.md#102-现场-ac-签收与版本回归)
 
 | 部署单元 | 目录 | 当前能力 |
 | --- | --- | --- |
-| Web | `apps/web` | Agent 列表、申请/审批和 Owner 配置；对话页面与设计确认待交付 |
+| Web | `apps/web` | Agent 列表、申请与审批、Owner 配置，以及支持历史回读与流式回复的对话页 |
 | Platform API | `apps/platform-api` | Agent 管理、配置、Conversation、审计 HTTP API 与 SSE；真实 Store/Registry/模型/Secret 和部署身份装配 |
-| Platform Worker | `apps/platform-worker` | 持久 Workload 调谐、Secret/模型候选验证、受控网络与就绪探测；任务生产循环单独交付 |
+| Platform Worker | `apps/platform-worker` | 持久 Workload 调谐、Secret 与模型候选验证、受控网络与就绪探测，以及持久任务认领与投递循环 |
 | Agent RuntimeHost | `apps/agent-runtime-host` | HTTP/SSE Host、持久 store、Codex/Claude Driver 与不可变 Codex 镜像入口；只读 Workload 就绪授权 |
 
 Connection 服务源码已迁至独立私有仓库 `AI/agora-connector`，本仓库不再提供其服务端脚手架。
@@ -45,17 +45,9 @@ Agent 平台保留 Connection consumer 集成与共享调用契约；独立部�
 Workload 交付见 [Kubernetes 交付拓扑](deploy/README.md)。真实身份、模型和独立
 Connection 仍需部署输入与端到端验收，健康检查和组件测试不替代真实业务闭环。
 
-使用 Node.js 24 和 pnpm 11：
-
-```bash
-pnpm install --frozen-lockfile
-pnpm check
-pnpm check-types
-pnpm test
-pnpm build
-pnpm smoke
-pnpm docker:build
-```
+使用 Node.js 24 和 pnpm 11。在开发 worktree 根目录运行 `node scripts/dev-preflight.mjs plan`，
+按回执执行适用检查。本地 `pnpm docker:build` 只用于排查镜像问题，部署镜像以 CI 构建为准。
+[开发验证规则](docs/agents/development-harness.md#验证计划)
 
 ### Codex 原生恢复验证
 
