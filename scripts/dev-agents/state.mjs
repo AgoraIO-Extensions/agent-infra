@@ -106,7 +106,7 @@ function writeAtomic(path, text) {
 	renameSync(temp, path);
 }
 
-function withLock(dir, name, action) {
+export function withLock(dir, name, action) {
 	const lock = join(dir, `.${name}.lock`);
 	for (let attempt = 0; attempt < 100; attempt += 1) {
 		try {
