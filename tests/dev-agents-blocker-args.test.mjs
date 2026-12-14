@@ -219,29 +219,44 @@ test("a PR has one blocker key, so a round reports it once", async () => {
 	}
 });
 
-test("the registration commands the patrol prints name the Issue", async () => {
+test("patrol registration keeps the dispatch Issue and allows production Daily dispatches without one", async () => {
+	const failure = (target, id) => ({
+		target,
+		status: "chain-failed",
+		active: [],
+		lastWrite: { run: id, conclusion: "failure" },
+		failure: { run: id },
+		findings: [{ kind: "chain-failed", detail: `最近一次写入 ${id} 失败。` }],
+	});
 	const run = harness({
-		targets: ["production"],
-		deploy: {
-			production: {
-				target: "production",
-				status: "chain-failed",
-				active: [],
-				lastWrite: { run: 88, conclusion: "failure" },
-				failure: { run: 88 },
-				findings: [{ kind: "chain-failed", detail: "最近一次写入 88 失败。" }],
-			},
-		},
+		targets: ["production", "p1"],
+		deploy: { production: failure("production", 88), p1: failure("p1", 89) },
 	});
 	try {
 		const report = await run.round();
-		const finding = report.findings.find(
+		const production = report.findings.find(
 			(item) => item.key === "deploy-production",
 		);
+		assert.equal(production.state, "chain-failed:88");
 		assert.match(
-			finding?.text ?? "",
-			/`state\.mjs blocker open deploy-production --agent releaser --issue <派单 Issue>`/,
+			production.text,
+			/带 Issue 的派单.*`state\.mjs blocker open deploy-production --agent releaser --issue <派单 Issue>`/,
 		);
+		assert.match(
+			production.text,
+			/无 Issue 的 Daily 派单.*`state\.mjs blocker open deploy-production --agent releaser`/,
+		);
+		assert.match(
+			production.text,
+			/生产发版仍须有 Daily 生产发版派单或写明原因的紧急修复派单/,
+		);
+		const preview = report.findings.find((item) => item.key === "deploy-p1");
+		assert.equal(preview.state, "chain-failed:89");
+		assert.match(
+			preview.text,
+			/`state\.mjs blocker open deploy-p1 --agent releaser --issue <派单 Issue>`/,
+		);
+		assert.doesNotMatch(preview.text, /Daily|deploy-p1 --agent releaser`/);
 	} finally {
 		run.close();
 	}
