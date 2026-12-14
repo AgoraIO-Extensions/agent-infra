@@ -55,14 +55,14 @@ test("the plan reads object ownership and records the selected guards without wr
 	assert.equal(JSON.stringify(plan).includes("fake-private-key"), false);
 });
 
-function selectedNamespace(namespace, installationId) {
+function selectedNamespace(namespace, installationId, slot = "p2") {
 	return {
 		apiVersion: "v1",
 		kind: "Namespace",
 		metadata: {
 			name: namespace,
 			labels: {
-				"agent-infra.agora.io/environment": "p2",
+				"agent-infra.agora.io/environment": slot,
 				"agent-infra.agora.io/bootstrap-id": installationId,
 			},
 		},
@@ -348,7 +348,8 @@ function applyRecordedPatch(object, operations) {
 		else {
 			assert.ok(
 				(op === "replace" &&
-					/^\/spec\/validations\/[0-2]\/expression$/u.test(path)) ||
+					(/^\/rules\/\d+\/resourceNames$/u.test(path) ||
+						/^\/spec\/validations\/[0-2]\/expression$/u.test(path))) ||
 					(op === "add" &&
 						/^\/metadata\/annotations(?:\/agent-infra\.agora\.io~1preview-deploy-scope-slots)?$/u.test(
 							path,
@@ -601,15 +602,21 @@ async function fixture(slot) {
 				save(next, previous.metadata.uid);
 				return args[2];
 			}
-			assert.equal(args[1], `validatingadmissionpolicies.${admission}`);
-			assert.equal(args[2], legacyName);
+			assert.ok(
+				limitedInstall({
+					group: args[1].slice(args[1].indexOf(".") + 1),
+					resource: args[1].split(".")[0],
+					verb: "patch",
+					name: args[2],
+				}),
+			);
 			assert.ok(args.includes("--patch-file=/dev/stdin"));
 			const id = objectId(args[1], args[2]);
 			const previous = objects.get(id);
 			save(applyRecordedPatch(previous, body), previous.metadata.uid);
-			if (options.afterWrite === legacyName)
+			if (options.afterWrite === args[2])
 				throw Error("PREVIEW_INPUT_INSTALLATION_READBACK_UNKNOWN");
-			return legacyName;
+			return args[2];
 		}
 		const id = objectId(body.kind, body.metadata.name, body.metadata.namespace);
 		assert.equal(args[0], "create");
@@ -978,6 +985,329 @@ test("p2 browser registration preserves p2 readback and p5 installation", async 
 	assert.equal(installPreviewInputs("plan", target, io).slot, "p2");
 	assert.equal(installPreviewInputs("plan", p5, io).slot, "p5");
 	assert.equal(writes.length, beforeRevoked);
+});
+
+test("p2 and p5 migrate the published bootstrap role with namespace GET and no candidate reads", async () => {
+	const { installPreviewInputs } = await import(entry);
+	for (const slot of ["p2", "p5"]) {
+		const { io, target, writes, objects, save, options, allowed } =
+			await fixture(slot);
+		const namespace = `agent-infra-preview-${slot}`;
+		save(
+			selectedNamespace(namespace, target.profile.installationId, slot),
+			uid(12),
+		);
+		const initial = installPreviewInputs("plan", target, io);
+		assert.equal(initial.bootstrapMigration, undefined);
+		installPreviewInputs("apply", target, io, initial);
+		assert.equal(
+			installPreviewInputs("plan", target, io).bootstrapMigration,
+			undefined,
+		);
+		const bootstrap = `${namespace}-bootstrap`;
+		const roleId = `clusterrole//${bootstrap}`;
+		const current = structuredClone(objects.get(roleId));
+		const names = [
+			namespace + "-candidate-marker",
+			namespace + "-candidate-operations",
+		];
+		const rules = structuredClone(current.rules);
+		const ruleIndex = rules.findIndex((rule) =>
+			rule.resources.includes("validatingadmissionpolicies"),
+		);
+		rules[ruleIndex].resourceNames = rules[ruleIndex].resourceNames.filter(
+			(name) => !names.includes(name),
+		);
+		const legacy = save({ ...current, rules }, current.metadata.uid);
+		const candidateIds = names.flatMap((name) => [
+			`validatingadmissionpolicy//${name}`,
+			`validatingadmissionpolicybinding//${name}`,
+		]);
+		const candidateObjects = candidateIds.map((id) => objects.get(id));
+		for (const id of candidateIds) objects.delete(id);
+		const before = writes.length;
+		const plan = installPreviewInputs("plan", target, io);
+		assert.equal(writes.length, before);
+		assert.equal(plan.namespaceUid, uid(12));
+		assert.equal(plan.sourceTrustSha256, target.sourceTrustSha256);
+		assert.deepEqual(plan.bootstrapMigration, {
+			name: bootstrap,
+			uid: legacy.metadata.uid,
+			resourceVersion: legacy.metadata.resourceVersion,
+			rules: legacy.rules,
+			candidateReads: {
+				ruleIndex,
+				resourceNames: current.rules[ruleIndex].resourceNames,
+			},
+		});
+		assert.throws(
+			() => installPreviewInputs("readback", target, io, plan),
+			/INCOMPLETE/u,
+		);
+		const check = [];
+		const traced = {
+			...io,
+			kube(args, input) {
+				if (args[0] === "create" && args[1] === "--raw")
+					check.push(JSON.parse(input).spec);
+				return io.kube(args, input);
+			},
+		};
+		if (slot === "p2") {
+			for (const change of [
+				(role) => {
+					role.metadata.uid = uid(78);
+				},
+				(role) => {
+					role.metadata.resourceVersion = "99";
+				},
+				(role) => {
+					role.metadata.annotations[
+						"agent-infra.agora.io/preview-input-installation"
+					] = uid(78);
+				},
+				(role) => {
+					role.metadata.labels = {
+						"rbac.authorization.k8s.io/aggregate-to-view": "true",
+					};
+				},
+				(role) => {
+					role.rules.push(current.rules[0]);
+				},
+				(role) => {
+					role.rules[ruleIndex].verbs.push("list");
+				},
+				(role) => {
+					role.rules[ruleIndex].resourceNames.push(
+						"agent-infra-preview-p5-candidate-marker",
+					);
+				},
+				(role) => {
+					role.rules[ruleIndex].resourceNames.push(names[0]);
+				},
+				(role) => {
+					role.rules[ruleIndex].resourceNames.shift();
+				},
+			]) {
+				const drifted = structuredClone(legacy);
+				change(drifted);
+				objects.set(roleId, drifted);
+				assert.throws(
+					() => installPreviewInputs("apply", target, io, plan),
+					/OWNERSHIP_CHANGED/u,
+				);
+				assert.equal(writes.length, before);
+			}
+			objects.set(roleId, legacy);
+			assert.throws(
+				() =>
+					installPreviewInputs(
+						"apply",
+						{ ...target, sourceTrustSha256: "c".repeat(64) },
+						io,
+						plan,
+					),
+				/SOURCE_INVALID/u,
+			);
+			assert.throws(
+				() =>
+					installPreviewInputs(
+						"apply",
+						{ ...target, profile: { ...target.profile, slot: "p5" } },
+						io,
+						plan,
+					),
+				/OWNERSHIP_CHANGED/u,
+			);
+			options.user = "different-installer";
+			assert.throws(
+				() => installPreviewInputs("apply", target, io, plan),
+				/ACCESS_DENIED/u,
+			);
+			options.user = "authorized-installer";
+			assert.equal(writes.length, before);
+		}
+		if (slot === "p2") {
+			const unavailable = {
+				...io,
+				kube(args, input) {
+					if (args[0] === "patch" && args[2] === bootstrap)
+						throw Error("PREVIEW_INPUT_INSTALLATION_READBACK_UNKNOWN");
+					return io.kube(args, input);
+				},
+			};
+			assert.throws(
+				() => installPreviewInputs("apply", target, unavailable, plan),
+				/READBACK_UNKNOWN/u,
+			);
+			assert.deepEqual(objects.get(roleId), legacy);
+			assert.equal(writes.length, before);
+		}
+		options.afterWrite = bootstrap;
+		const installed = installPreviewInputs("apply", target, traced, plan);
+		assert.equal(installed.state, "installed");
+		assert.deepEqual(writes[before].body, [
+			{ op: "test", path: "/metadata/uid", value: legacy.metadata.uid },
+			{
+				op: "test",
+				path: "/metadata/resourceVersion",
+				value: legacy.metadata.resourceVersion,
+			},
+			{ op: "test", path: "/rules", value: legacy.rules },
+			{
+				op: "replace",
+				path: `/rules/${ruleIndex}/resourceNames`,
+				value: current.rules[ruleIndex].resourceNames,
+			},
+		]);
+		assert.equal(writes.length, before + 5);
+		const upgraded = objects.get(roleId);
+		assert.deepEqual(upgraded, {
+			...current,
+			metadata: {
+				...current.metadata,
+				resourceVersion: upgraded.metadata.resourceVersion,
+			},
+		});
+		for (const [index, id] of candidateIds.entries()) {
+			const object = objects.get(id);
+			assert.ok(object);
+			assert.deepEqual(object.spec, candidateObjects[index].spec);
+			assert.ok(
+				installed.objects.some(
+					(reference) =>
+						reference.name === object.metadata.name &&
+						reference.kind === object.kind &&
+						reference.uid === object.metadata.uid,
+				),
+			);
+		}
+		for (const resource of [
+			"validatingadmissionpolicies",
+			"validatingadmissionpolicybindings",
+		]) {
+			for (const name of names) {
+				assert.ok(
+					check.some(
+						(review) =>
+							review.user === deployed &&
+							JSON.stringify(review.resourceAttributes) ===
+								JSON.stringify({
+									group: admission,
+									resource,
+									verb: "get",
+									name,
+								}),
+					),
+				);
+				for (const verb of ["create", "patch", "update", "delete"])
+					assert.equal(
+						allowed(deployed, { group: admission, resource, verb, name }),
+						false,
+					);
+			}
+			for (const name of [
+				undefined,
+				`agent-infra-preview-${slot === "p2" ? "p5" : "p2"}-candidate-marker`,
+			])
+				assert.equal(
+					allowed(deployed, { group: admission, resource, verb: "get", name }),
+					false,
+				);
+			for (const verb of ["list", "watch"])
+				assert.equal(
+					allowed(deployed, { group: admission, resource, verb }),
+					false,
+				);
+		}
+		assert.equal(
+			allowed(deployed, {
+				group: "",
+				resource: "secrets",
+				verb: "get",
+				namespace: control,
+				name: slot + "-input-source",
+			}),
+			false,
+		);
+		const denied = {
+			...io,
+			kube(args, input) {
+				const response = io.kube(args, input);
+				if (args[0] === "create" && args[1] === "--raw") {
+					const { user, resourceAttributes } = JSON.parse(input).spec;
+					if (
+						user === deployed &&
+						resourceAttributes.name === names[1] &&
+						resourceAttributes.resource === "validatingadmissionpolicybindings"
+					) {
+						const review = JSON.parse(response);
+						return JSON.stringify({ ...review, status: { allowed: false } });
+					}
+				}
+				return response;
+			},
+		};
+		assert.throws(
+			() => installPreviewInputs("readback", target, denied, installed),
+			/ACCESS_DENIED/u,
+		);
+		assert.equal(
+			installPreviewInputs("readback", target, traced, plan).state,
+			"installed",
+		);
+		assert.equal(
+			installPreviewInputs("apply", target, traced, plan).state,
+			"installed",
+		);
+		assert.equal(writes.length, before + 5);
+		objects.set(roleId, {
+			...upgraded,
+			metadata: { ...upgraded.metadata, uid: uid(90) },
+		});
+		assert.throws(
+			() => installPreviewInputs("readback", target, io, plan),
+			/OWNERSHIP_CHANGED/u,
+		);
+	}
+});
+
+test("a bootstrap role from before namespace GET can acquire both published grants in one migration", async () => {
+	const { installPreviewInputs } = await import(entry);
+	const { io, target, writes, objects, save } = await fixture("p2");
+	installPreviewInputs(
+		"apply",
+		target,
+		io,
+		installPreviewInputs("plan", target, io),
+	);
+	const id = "clusterrole//agent-infra-preview-p2-bootstrap";
+	const current = objects.get(id);
+	const rules = structuredClone(current.rules);
+	const namespaceGet = rules.pop();
+	const validating = rules.find((rule) =>
+		rule.resources.includes("validatingadmissionpolicies"),
+	);
+	validating.resourceNames = validating.resourceNames.filter(
+		(name) =>
+			!name.endsWith("-candidate-marker") &&
+			!name.endsWith("-candidate-operations"),
+	);
+	const previous = save({ ...current, rules }, current.metadata.uid);
+	const before = writes.length;
+	const plan = installPreviewInputs("plan", target, io);
+	assert.equal(plan.bootstrapMigration.uid, previous.metadata.uid);
+	assert.deepEqual(plan.bootstrapMigration.add, namespaceGet);
+	assert.equal(
+		installPreviewInputs("apply", target, io, plan).state,
+		"installed",
+	);
+	assert.equal(writes.length, before + 1);
+	assert.deepEqual(objects.get(id).rules, current.rules);
+	assert.equal(
+		installPreviewInputs("readback", target, io, plan).state,
+		"installed",
+	);
 });
 
 test("p2 and p5 install isolated grants, route admission and retain publisher-owned payloads", async () => {

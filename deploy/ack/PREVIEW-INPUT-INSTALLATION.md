@@ -55,11 +55,16 @@ stdout 列出来源、目标、对象引用与状态。命令将原共享策略 
 与同槽位对象。已有回执时一并传入，额外核对各个已安装对象的 UID。遇到 403、未知归属、UID 更替或
 无法读回时，由同一安装者检查原对象。命令按原名称检查未知写入，并保留 publisher 已投递的数据。
 
-升级已预装槽位时，从新公共 main 创建新的 0600 计划。现役 bootstrap ClusterRole 的规则、标签与本槽位安装标识均须匹配公开旧模板。
-符合条件时，计划中的 `bootstrapMigration` 会列出原 UID、resourceVersion、完整原规则和待追加的本槽位具名 namespace GET。
-由同一安装者检查计划及该具名 ClusterRole 的 patch 权限，再按以上 apply、readback 命令执行。
-apply 在写前重新核对旧角色，并在一个 JSON Patch 中测试原 UID、resourceVersion 和完整规则，只追加该条 GET。
-迁移后回读同一 UID、完整新规则与受保护 writer 的实际权限。
+升级已预装槽位时，从已审合的公共 main 选定准确 SHA，并沿上述 `plan` 命令创建新的 0600 计划。
+安装器核对现役 bootstrap ClusterRole 的完整规则、标签及本槽位安装标识。接受的旧版本包括缺本槽位具名 namespace GET 的历史角色，
+以及已含 namespace GET、原 validating admission GET 规则缺候选名称的角色。已匹配当前规则的角色无需迁移。
+
+原安装者复核 `bootstrapMigration` 记录的原 UID、resourceVersion、完整原规则和计划内改动，确认对具名 ClusterRole 的 patch 权限，
+再沿上述 `apply` 和 `readback` 命令接续。候选迁移在同一个 JSON Patch 中测试原 UID、resourceVersion 和完整规则，
+仅把 `<namespace>-candidate-marker` 与 `<namespace>-candidate-operations` 加入原 validating admission GET 规则的 `resourceNames`。
+更早的精确旧版本需要的 namespace GET 也随原计划补齐。安装器沿原对象供应路径创建缺失的两件 ValidatingAdmissionPolicy 和同名 Binding，
+回读同一角色 UID、完整新规则及四件候选对象。用受保护 `preview` writer 的 SubjectAccessReview 核对两个名称分别对
+`validatingadmissionpolicies` 和 `validatingadmissionpolicybindings` 的 `get`。
 
 若迁移结果未知，先用原计划运行 readback。若角色仍匹配计划的旧规则、UID 和 resourceVersion，
 readback 返回 `PREVIEW_INPUT_INSTALLATION_INCOMPLETE`，可沿原计划续做 apply。
@@ -98,7 +103,8 @@ DaemonSet、CronJob 和 ReplicationController 的 `list`。已预装的 deployer
 回执 `installed` 要求受保护 writer 的本槽位 namespace GET 通过有效授权回读，并验证 namespaces list/watch 被拒绝。若同槽位其它工作已启用业务材料供应，
 依旧按 `PREVIEW-DEPLOY-MATERIALS.md` 中的非 Git 材料入口供应。实际发布方接着用受保护
 `Deploy preview` 的 `prepare-namespace` 读取真实工作负载 namespace UID，再按候选计划供应
-Session ECI、网络证据和业务材料。现场安装证据与候选部署回执关联到实际发布 Issue。
+Session ECI、网络证据和业务材料。迁移的离线验证覆盖计划、条件写入、准入对象回读和具名读取。原发布 Agent 执行现场 plan、apply、readback 与授权核对，
+并将实际安装证据与候选部署回执关联到实际发布 Issue。
 p2 启用 Agent Workload ECI 时，另由原安装者沿[有限准入入口](PREVIEW-SESSION-ECI.md#p2-agent-workload-eci)
 供应该槽位的验证策略和绑定。所选 p2 writer 沿用现有具名读取规则。
 

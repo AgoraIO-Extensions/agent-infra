@@ -422,6 +422,15 @@ export function bootstrapNamespaceGet(slot: InputSlot) {
 	return permission("", ["namespaces"], ["get"], [namespaceFor(slot)]);
 }
 
+export const candidateAdmissionReadResources = [
+	"validatingadmissionpolicies", "validatingadmissionpolicybindings",
+] as const;
+const candidateAdmissionSuffixes = ["candidate-marker", "candidate-operations"] as const;
+
+export function candidateAdmissionNames(slot: InputSlot) {
+	return candidateAdmissionSuffixes.map(suffix => `${namespaceFor(slot)}-${suffix}`);
+}
+
 export function installationObjects(profile: GuardProfile, sourceData: Fields, namespaceUid?: string | null): KubeObject[] {
 	const { slot, installationId } = profile;
 	const namespace = namespaceFor(slot);
@@ -538,12 +547,11 @@ export function installationObjects(profile: GuardProfile, sourceData: Fields, n
 			),
 			permission(
 				admission,
-				["validatingadmissionpolicies", "validatingadmissionpolicybindings"],
+				[...candidateAdmissionReadResources],
 				["get"],
 				[
 					namespace + "-agent-workload-eci",
-					namespace + "-candidate-marker",
-					namespace + "-candidate-operations",
+					...candidateAdmissionNames(slot),
 					namespace + "-session-image-cache",
 					maintenance,
 					namespace + "-session-network-compute",

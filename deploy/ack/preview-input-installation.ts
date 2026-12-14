@@ -15,6 +15,8 @@ import { privateBytes } from "./private-input.ts";
 import {
 	admission,
 	bootstrapNamespaceGet,
+	candidateAdmissionNames,
+	candidateAdmissionReadResources,
 	control,
 	deployMatch,
 	deployValidations,
@@ -73,12 +75,15 @@ type ObjectReference = {
 };
 type LegacyPredicates = { route: string; expressions: string[] };
 type LegacyBaseline = LegacyPredicates & { resourceVersion: string };
-type BootstrapMigration = {
+type BootstrapChanges = {
+	rules: NonNullable<KubeObject["rules"]>;
+	add?: ReturnType<typeof bootstrapNamespaceGet>;
+	candidateReads?: { ruleIndex: number; resourceNames: string[] };
+};
+type BootstrapMigration = BootstrapChanges & {
 	name: string;
 	uid: string;
 	resourceVersion: string;
-	rules: NonNullable<KubeObject["rules"]>;
-	add: ReturnType<typeof bootstrapNamespaceGet>;
 };
 type Receipt = {
 	slot: InputSlot;
@@ -379,6 +384,10 @@ function verifyGrant(kube: Kube, slot: InputSlot, namespaceUid: string | null) {
 	checkNamespace("patch", false, "agent-infra");
 	checkNamespace("list", false);
 	checkNamespace("watch", false);
+	for (const resource of candidateAdmissionReadResources) {
+		for (const name of candidateAdmissionNames(slot))
+			review(kube, writer, { group: admission, resource, verb: "get", name }, true);
+	}
 	if (namespaceUid) {
 		for (const [group, resource] of recoveryInventoryResources)
 			review(kube, writer, { group, resource, verb: "list", namespace: namespaceFor(slot) }, true);
@@ -432,7 +441,12 @@ function patchBootstrap(kube: Kube, role: KubeObject, migration: BootstrapMigrat
 			{ op: "test", path: "/metadata/uid", value: migration.uid },
 			{ op: "test", path: "/metadata/resourceVersion", value: migration.resourceVersion },
 			{ op: "test", path: "/rules", value: migration.rules },
-			{ op: "add", path: "/rules/-", value: migration.add },
+			...(migration.candidateReads ? [{
+				op: "replace",
+				path: `/rules/${migration.candidateReads.ruleIndex}/resourceNames`,
+				value: migration.candidateReads.resourceNames,
+			}] : []),
+			...(migration.add ? [{ op: "add", path: "/rules/-", value: migration.add }] : []),
 		]),
 	);
 }
@@ -539,20 +553,36 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 		return found;
 	};
 	const add = bootstrapNamespaceGet(slot);
-	const rules = bootstrap.rules.filter((rule) => !isDeepStrictEqual(rule, add));
-	const previousBootstrap = { ...bootstrap, rules };
+	const withoutNamespaceGet = (rules: BootstrapChanges["rules"]) =>
+		rules.filter(rule => !isDeepStrictEqual(rule, add));
+	const candidateNames = candidateAdmissionNames(slot);
+	const ruleIndex = bootstrap.rules.findIndex(rule =>
+		isDeepStrictEqual(rule.apiGroups, [admission]) &&
+		isDeepStrictEqual(rule.resources, candidateAdmissionReadResources) &&
+		isDeepStrictEqual(rule.verbs, ["get"]));
+	const resourceNames = bootstrap.rules[ruleIndex]?.resourceNames;
+	requireValue(resourceNames && candidateNames.every(name => resourceNames.includes(name)), codes.drift);
+	const candidateReads = { ruleIndex, resourceNames };
+	const withoutCandidateReads = bootstrap.rules.map((rule, index) => index === ruleIndex ? {
+		...rule, resourceNames: resourceNames.filter(name => !candidateNames.includes(name)),
+	} : rule);
+	// Exact projections before #5262, before #5562, and for the namespace-only migration.
+	const knownChanges: BootstrapChanges[] = [
+		{ rules: withoutNamespaceGet(withoutCandidateReads), add, candidateReads },
+		{ rules: withoutCandidateReads, candidateReads },
+		{ rules: withoutNamespaceGet(bootstrap.rules), add },
+	];
 	const foundBootstrap = read(kube, bootstrap);
-	const legacyBootstrap = foundBootstrap && isDeepStrictEqual(foundBootstrap.rules, rules);
+	const changes = foundBootstrap && knownChanges.find(({ rules }) => isDeepStrictEqual(foundBootstrap.rules, rules));
 	if (foundBootstrap)
-		verifyBootstrap(foundBootstrap, legacyBootstrap ? previousBootstrap : bootstrap);
-	const bootstrapSnapshot = (current: KubeObject, resourceVersion = current.metadata.resourceVersion!): BootstrapMigration => ({
+		verifyBootstrap(foundBootstrap, changes ? { ...bootstrap, rules: changes.rules } : bootstrap);
+	const bootstrapSnapshot = (current: KubeObject, changes: BootstrapChanges, resourceVersion = current.metadata.resourceVersion!): BootstrapMigration => ({
 		name: bootstrap.metadata.name,
 		uid: current.metadata.uid!,
 		resourceVersion,
-		rules,
-		add,
+		...changes,
 	});
-	const bootstrapMigration = legacyBootstrap ? bootstrapSnapshot(foundBootstrap) : undefined;
+	const bootstrapMigration = changes && foundBootstrap ? bootstrapSnapshot(foundBootstrap, changes) : undefined;
 	const receipts = desired.map((object) =>
 		reference(object, object === bootstrap ? foundBootstrap : readOwned(object)));
 	const share = legacyState(target, io, verifySite);
@@ -596,10 +626,11 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 			? foundBootstrap &&
 				typeof approvedMigration.resourceVersion === "string" &&
 				approvedMigration.resourceVersion.length > 0 &&
-				isDeepStrictEqual(approvedMigration, bootstrapSnapshot(foundBootstrap, approvedMigration.resourceVersion)) &&
 				(bootstrapMigration
-					? bootstrapMigration.resourceVersion === approvedMigration.resourceVersion
-					: foundBootstrap.metadata.resourceVersion !== approvedMigration.resourceVersion)
+					? isDeepStrictEqual(approvedMigration, bootstrapMigration)
+					: foundBootstrap.metadata.resourceVersion !== approvedMigration.resourceVersion &&
+						knownChanges.some(change => isDeepStrictEqual(approvedMigration,
+							bootstrapSnapshot(foundBootstrap, change, approvedMigration.resourceVersion))))
 			: !bootstrapMigration,
 		codes.drift,
 	);
@@ -638,7 +669,7 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 				before.metadata.resourceVersion === bootstrapMigration.resourceVersion,
 			codes.drift,
 		);
-		verifyBootstrap(before, previousBootstrap);
+		verifyBootstrap(before, { ...bootstrap, rules: bootstrapMigration.rules });
 		verifyOwnedReferences(inventoryObject);
 		let failure: unknown;
 		try {
