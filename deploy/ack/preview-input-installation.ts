@@ -521,7 +521,7 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 					requireValue(live, codes.drift);
 					const verifyBoundSite = (boundSlot: PreviewSlot) => requireValue(boundSlot === siteSlot, codes.drift);
 					const previous = expected.metadata.name === siteNamespace + "-resource-scope" && legacySamplingScope(expected, siteProfile);
-					verifyOwned(live, previous && isDeepStrictEqual(policyContents(live, verifyBoundSite), contents(previous)) ? previous : expected,
+					verifyOwned(live, previous && isDeepStrictEqual(policyContents(live, verifyBoundSite), previewInputPolicyContents(previous)) ? previous : expected,
 						siteSlot, verifyBoundSite);
 				}
 				verified = siteProfile;
@@ -552,8 +552,8 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 		{ desired: logRole, previous: previousLogRole, field: "rules" as const },
 	].map(entry => {
 		const found = read(kube, entry.desired);
-		const observed = found && (entry.field === "spec" ? policyContents(found, verifySite) : contents(found));
-		const migration = found && isDeepStrictEqual(observed, contents(entry.previous))
+		const observed = found && (entry.field === "spec" ? policyContents(found, verifySite) : previewInputPolicyContents(found));
+		const migration = found && isDeepStrictEqual(observed, previewInputPolicyContents(entry.previous))
 			? { name: found.metadata.name, uid: found.metadata.uid!, resourceVersion: found.metadata.resourceVersion!,
 				baselineSha256: createHash("sha256").update(JSON.stringify(found[entry.field])).digest("hex") }
 			: undefined;
