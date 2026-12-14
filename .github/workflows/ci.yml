@@ -1192,9 +1192,7 @@ jobs:
           retention-days: 14
 
       - name: Lint Markdown
-        run: >-
-          npx --yes markdownlint-cli2@0.23.2
-          README.md AGENTS.md ".github/**/*.md" "docs/**/*.md"
+        run: npx --yes markdownlint-cli2@0.23.2
 
       - name: Check Markdown links
         shell: bash

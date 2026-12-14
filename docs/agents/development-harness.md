@@ -37,6 +37,10 @@ receipt 只表示选择结果。命令复用仓库已有检查，不删除安全
 依赖关系：工作区构建、类型检查和 smoke 入口都不加载这些文件；镜像的 builder 阶段随整个检出复制它们，但没有构建步骤运行
 它们，最终镜像阶段也不复制它们。
 
+receipt 要求 `markdownlint` 和 `markdown-link-check` 时，在仓库根目录执行
+[验证命令](../../AGENTS.md#current-validation-commands)中的两项。两个入口自动使用预检的 Markdown 范围，
+链接检查只验证本地目标。
+
 本机 Node 主版本与 `.node-version` 不一致时，receipt 多一个 `node` 字段（期望与实际版本、切换方式），stderr 同时提示。
 CI 用 `.node-version` 的版本；带 `node` 字段时的本机检查结果不能记为通过，按 `node.fix` 切换版本再重跑，例如用 nvm 时：
 

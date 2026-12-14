@@ -153,7 +153,7 @@ pnpm check-types
 pnpm test
 pnpm build
 pnpm smoke
-npx --yes markdownlint-cli2@0.23.2 README.md AGENTS.md ".github/**/*.md" "docs/**/*.md"
+npx --yes markdownlint-cli2@0.23.2
 npx --yes --package=markdown-link-check@3.15.0 -c \
   "node .github/scripts/check-markdown-links.mjs \"\$(command -v markdown-link-check)\""
 node .github/scripts/verify-workflow-policy.mjs

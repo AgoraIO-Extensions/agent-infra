@@ -42,6 +42,21 @@ test("validation plan keeps documentation changes narrow", () => {
 	assert.equal(plan.sourceSha, sourceSha);
 });
 
+test("skills and root guides each require the two Markdown checks", () => {
+	for (const file of [
+		".agents/skills/deliver/references/steps.md",
+		"CODING_STANDARDS.md",
+		"CONTEXT.md",
+		"GLOSSARY.md",
+	]) {
+		assert.deepEqual(
+			validationPlan([file], sourceSha).required,
+			["git diff --check", "markdownlint", "markdown-link-check"],
+			file,
+		);
+	}
+});
+
 test("validation plan selects code, workflow, and deploy checks", () => {
 	const plan = validationPlan(
 		[
@@ -156,7 +171,13 @@ test("a test that loads anything besides scripts is not a test of the scripts", 
 
 test("validation plan keeps Markdown checks for mixed changes", () => {
 	const plan = validationPlan(
-		["AGENTS.md", "packages/example/src/index.ts"],
+		[
+			".agents/skills/deliver/SKILL.md",
+			"packages/example/src/index.ts",
+			"scripts/dev-preflight.mjs",
+			".github/workflows/ci.yml",
+			"deploy/ack/redeploy.sh",
+		],
 		sourceSha,
 	);
 	assert.ok(plan.required.includes("markdownlint"));
@@ -165,6 +186,10 @@ test("validation plan keeps Markdown checks for mixed changes", () => {
 		plan.skipped.some((entry) => entry.command === "markdownlint"),
 		false,
 	);
+	assert.ok(plan.required.includes("pnpm test:meta"));
+	assert.ok(plan.required.includes("pnpm check-types"));
+	assert.ok(plan.required.includes("workflow policy and actionlint"));
+	assertImagesBuiltInCi(plan);
 });
 
 test("deployment Markdown uses documentation checks without image builds", () => {

@@ -5,6 +5,8 @@ import { existsSync, readFileSync } from "node:fs";
 import { builtinModules } from "node:module";
 import { join, posix, resolve } from "node:path";
 
+import { isCheckedMarkdown } from "./markdown-files.mjs";
+
 const repositoryRoot = resolve(import.meta.dirname, "..");
 const gitBin = "git";
 
@@ -212,10 +214,8 @@ export function validationPlan(files, sourceSha, options = {}) {
 		classifier ??= checkoutScriptTests();
 		return classifier(file);
 	};
-	const isMarkdown = (file) =>
-		/^(README\.md|AGENTS\.md|(?:\.github|docs|deploy)\/.*\.md)$/.test(file);
-	const docsOnly = names.length > 0 && names.every(isMarkdown);
-	const markdownChanged = names.some(isMarkdown);
+	const docsOnly = names.length > 0 && names.every(isCheckedMarkdown);
+	const markdownChanged = names.some(isCheckedMarkdown);
 	const workflowChanged = names.some(
 		(file) =>
 			file.startsWith(".github/workflows/") ||
@@ -236,7 +236,7 @@ export function validationPlan(files, sourceSha, options = {}) {
 	);
 	const deployChanged = names.some(
 		(file) =>
-			!isMarkdown(file) &&
+			!isCheckedMarkdown(file) &&
 			/^(deploy|docker-compose\.ya?ml|Dockerfile)/.test(file),
 	);
 	const required = new Set(["git diff --check"]);
