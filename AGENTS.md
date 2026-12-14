@@ -142,27 +142,10 @@ Issue 认领、交接和 Issue Gate 的会话一致性规则见[工作流 Spec �
 - 不提交聊天记录、调研过程、临时方案、个人路径或机器状态。
 - `archive/` 和 `research/` 保持本地且不进入 Git 历史。
 
-## Current Validation Commands
+## 本地验证
 
-修改仓库内容后，从仓库根目录按顺序执行：
-
-```bash
-pnpm install --frozen-lockfile
-pnpm check
-pnpm check-types
-pnpm test
-pnpm build
-pnpm smoke
-npx --yes markdownlint-cli2@0.23.2
-npx --yes --package=markdown-link-check@3.15.0 -c \
-  "node .github/scripts/check-markdown-links.mjs \"\$(command -v markdown-link-check)\""
-node .github/scripts/verify-workflow-policy.mjs
-.github/scripts/run-actionlint.sh
-git diff --check
-```
-
-部署镜像以 CI 构建为准：CI heavy validation 在 PR head 上构建受影响的部署镜像（「Build deployment images」），
-PR Gate 要求它通过。本地 `pnpm docker:build` 只用于排查镜像问题，不是提交前的必跑项。
+提交前运行 `node scripts/dev-preflight.mjs plan`，按 receipt 执行 required 项并记录 skipped 的理由。
+验证命令、适用范围及本地 Docker 的用途见[开发 Harness](docs/agents/development-harness.md#验证计划)。
 
 ## Local E2E Harness
 
