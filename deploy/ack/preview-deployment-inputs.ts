@@ -395,7 +395,7 @@ const modelEvidenceFiles = new Map([
 const materialTarget = /^(?:material|config\/(?:api|worker))\/[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/u;
 const identityPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
 
-function verifyBrowserCandidate(bytes: Buffer, namespace: string, source: unknown, env: NodeJS.ProcessEnv) {
+function verifyBrowserCandidate(bytes: Buffer, namespace: string, source: unknown, env: NodeJS.ProcessEnv, withdrawalEligible: boolean) {
 	const module = new URL("../../packages/contracts/src/runtime/browser-release-adoption.ts", import.meta.url);
 	const require = createRequire(module);
 	try {
@@ -407,7 +407,9 @@ function verifyBrowserCandidate(bytes: Buffer, namespace: string, source: unknow
 	}
 	const { BrowserReleaseCandidateV1Schema } = require(fileURLToPath(module)) as typeof import("../../packages/contracts/src/runtime/browser-release-adoption.ts");
 	const parsed = BrowserReleaseCandidateV1Schema.safeParse(JSON.parse(bytes.toString("utf8")));
-	check(parsed.success && parsed.data.namespace === namespace && parsed.data.source === source && parsed.data.validUntil > Date.now());
+	check(parsed.success && parsed.data.namespace === namespace);
+	const expired = parsed.data.validUntil <= Date.now();
+	check(expired ? withdrawalEligible && parsed.data.claudePaseo : parsed.data.source === source);
 	return parsed.data;
 }
 
@@ -434,7 +436,7 @@ function packNamespaceInputs(data: ReturnType<typeof previewData>, slot: Preview
 	return packedInputs({ [lanePath]: laneBytes.toString("base64"), [installationPath]: installationBytes.toString("base64") }, slot);
 }
 
-function publishableInputs(data: ReturnType<typeof previewData>, slot: PreviewSlot, command: "deploy" | "accept" | "destroy", sourceSha: unknown, env: NodeJS.ProcessEnv, acceptance?: Record<string, unknown>, replacing = false) {
+function publishableInputs(data: ReturnType<typeof previewData>, slot: PreviewSlot, command: "deploy" | "accept" | "destroy", sourceSha: unknown, env: NodeJS.ProcessEnv, acceptance?: Record<string, unknown>, replacing = false, recovery = false) {
 	const paths = slotPaths(slot);
 	const environment = `environments/${slot}/`;
 	const files: Record<string, string> = Object.create(null);
@@ -480,7 +482,7 @@ function publishableInputs(data: ReturnType<typeof previewData>, slot: PreviewSl
 		}
 		const scope = read(paths.secrets + workerCandidate);
 		if (scope) {
-			const candidate = verifyBrowserCandidate(scope, lane.namespace, sourceSha, env).claudePaseo;
+			const candidate = verifyBrowserCandidate(scope, lane.namespace, sourceSha, env, !replacing && !recovery).claudePaseo;
 			if (candidate) check(!replacing && candidate.slot === slot && candidate.clusterUid === lane.cluster?.kubeSystemUid &&
 				candidate.installationId === identity.installationId && candidate.namespaceUid === identity.namespaceUid &&
 				!data.contains(environment + "operator/single-agent-template-release.json"));
@@ -631,7 +633,7 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 		const legacy = slot === "p1" && inputs.command !== "prepare-namespace" ? data.legacy() : undefined;
 		const bytes = inputs.command === "prepare-namespace" ? packNamespaceInputs(data, slot)
 			: legacy ? packInputs(legacy.repo, legacy.head, slot, acceptance, checkpoint)
-			: publishableInputs(data, slot, inputs.command, inputs.source_sha, env, acceptance, inputs.replace === true || inputs.replace === "true");
+			: publishableInputs(data, slot, inputs.command, inputs.source_sha, env, acceptance, inputs.replace === true || inputs.replace === "true", Boolean(recovery));
 		const target = getSecret(config, name, env);
 		data.current();
 		const bind = {

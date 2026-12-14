@@ -1984,6 +1984,39 @@ test("only the selected Worker candidate Scope can reach the deploy archive", (t
 		existsSync(join(root, path.replace("/worker/", "/api/"))),
 		false,
 	);
+
+	const advance = Date.now();
+	t.mock.method(Date, "now", () => advance + 31 * 60_000);
+	const expiredRun = { ...next, GITHUB_RUN_ID: "44" };
+	assert.equal(publishInputs(expiredRun).commit, sha);
+	const withdrawnProjection = join(f.dir, "withdrawal-projection");
+	mkdirSync(withdrawnProjection);
+	const withdrawalRoot = readInputs(
+		withdrawnProjection,
+		"fake",
+		sha,
+		expiredRun,
+		"p2",
+	);
+	assert.deepEqual(
+		JSON.parse(readFileSync(join(withdrawalRoot, path))),
+		namedScope,
+	);
+	writeFileSync(
+		f.event,
+		JSON.stringify({
+			inputs: {
+				command: "deploy",
+				slot: "p2",
+				source_sha: source,
+				replace: true,
+			},
+		}),
+	);
+	assert.throws(
+		() => publishInputs({ ...expiredRun, GITHUB_RUN_ID: "45" }),
+		/PREVIEW_DEPLOY_INPUT_INVALID/,
+	);
 });
 
 test("the approved Git Owner identity survives publication and Helm projection without permitting material overrides", async (t) => {

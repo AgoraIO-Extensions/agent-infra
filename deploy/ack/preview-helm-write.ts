@@ -2,7 +2,7 @@ import {
 	previewCandidateSha256,
 	type PreviewCandidateAdoptionReceiptV1,
 } from "../../packages/model-catalog/src/preview-candidate-adoption.ts";
-import { readPendingPreviewCandidateAdoption, readPreviousPreviewCandidateAdoption, verifyPreviewCandidatePlanScope, verifyPreviewCandidateRecordProtection, type PreviewCandidatePlan } from "./preview-candidate-adoption.ts";
+import { readPreviewCandidateWithdrawalAdoption, readPendingPreviewCandidateAdoption, readPreviousPreviewCandidateAdoption, verifyPreviewCandidatePlanScope, verifyPreviewCandidateRecordProtection, type PreviewCandidatePlan } from "./preview-candidate-adoption.ts";
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -233,8 +233,11 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 	const authorized = selected !== "p1" && assertCandidateMaterialsCurrent
 		? await readPreviewClaudePaseoCandidate(slot, target, namespaceUid)
 		: undefined;
-	const pendingAdoption = selected !== "p1"
-		? readPendingPreviewCandidateAdoption(namespace, namespaceUid, kube, true, !authorized)
+	const withdrawalAdoption = selected !== "p1" && !authorized && !browserSite && !recovery
+		? readPreviewCandidateWithdrawalAdoption(namespace, namespaceUid, kube)
+		: undefined;
+	const pendingAdoption = selected !== "p1" && !withdrawalAdoption
+		? readPendingPreviewCandidateAdoption(namespace, namespaceUid, kube, true)
 		: undefined;
 	const freshScope = async (plan: PreviewCandidatePlan, releaseTarget = target) => {
 		assertMaterialsCurrent?.();
@@ -249,7 +252,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 		});
 		return scope;
 	};
-	const withdrawing = !authorized ? pendingAdoption?.receipt : undefined;
+	const withdrawing = withdrawalAdoption?.receipt;
 	assert(!expiredCandidateScopeSha256 || withdrawing || pending, withdrawalError);
 	if (pendingAdoption && !withdrawing)
 		await freshScope(pendingAdoption.plan);
@@ -322,6 +325,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 		const encoded = current.configuration?.worker?.["claude-paseo-candidate-binding.json"];
 		const archive = current.deploymentPreflightResults;
 		assert(revision === withdrawing.revision && isDeepStrictEqual(current, valuesAt(revision)) &&
+			(withdrawalAdoption.branch === undefined || withdrawalAdoption.branch === target.source.branch) &&
 			current.previewSlot?.slot === selected && current.previewSlot?.sourceSha === withdrawing.source &&
 			current.previewSlot?.branch === target.source.branch &&
 			current.previewSlot?.runId === withdrawing.installed.runId && current.previewSlot?.attempt === withdrawing.installed.attempt &&
@@ -514,10 +518,10 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 		assertMaterialsCurrent?.();
 		checkState();
 		if (withdrawing) assert(verifiedWithdrawal?.revision === deployedPreviewRevision(slot), withdrawalError);
-		version = updateSlot("changing", namespace, release, withdrawing && pendingAdoption ? {
+		version = updateSlot("changing", namespace, release, withdrawalAdoption ? {
 			...mutationEnv,
-			AGENT_INFRA_PREVIEW_ADOPTION_MARKER_UID: pendingAdoption.markerUid,
-			AGENT_INFRA_PREVIEW_ADOPTION_MARKER_VERSION: pendingAdoption.markerVersion,
+			AGENT_INFRA_PREVIEW_ADOPTION_MARKER_UID: withdrawalAdoption.markerUid,
+			AGENT_INFRA_PREVIEW_ADOPTION_MARKER_VERSION: withdrawalAdoption.markerVersion,
 		} : mutationEnv) as string;
 	}
 	let adoption: Omit<PreviewCandidateAdoptionReceiptV1, "markerUid"> | undefined;

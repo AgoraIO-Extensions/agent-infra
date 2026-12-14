@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { workloadResourceConfigurationHashV1 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
@@ -148,7 +149,7 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 		{ prepareTemplatePreflight },
 		{ assertTemplateCapacityReceipt, readTemplateValidationAdoptionInputs, validateTemplateValidationExpectations },
 		{ validateCapacityBindings },
-		{ adoptTemplateValidationV2 },
+		{ adoptTemplateValidationV2, parseAdoptedTemplateValidationV2 },
 	] = await Promise.all([
 		import("./networkpolicy-enforcement.mjs"),
 		import("./prepare-template-preflight.ts"),
@@ -234,14 +235,25 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 				save(record.preflightFile, read(folder + "/preflight.json"));
 				return record;
 			}));
-			assert((await validateTemplateValidationExpectations(expectations, { acs: Boolean(compute) })).pass, failure);
+			if (!installedWithdrawalArchive)
+				assert((await validateTemplateValidationExpectations(expectations, { acs: Boolean(compute) })).pass, failure);
 			const adopted = await readTemplateValidationAdoptionInputs(expectations, context, false, Boolean(compute));
 			const profiles = json(read("worker/execution-capacity-profiles.json")).profiles;
 			for (const input of adopted) {
 				const applied = json(read("api/template-validation-" + input.templateId + ".json"));
 				const record = expected(binding.find(row => row.id === input.templateId)!, stage);
 				const priorAdoptedAt = applied.adoption?.adoptedAt;
-				assert(Number.isFinite(priorAdoptedAt) && JSON.stringify(adoptTemplateValidationV2({ ...input, context, adoptedAt: priorAdoptedAt })) === JSON.stringify(applied), failure);
+				if (installedWithdrawalArchive) {
+					const accepted = parseAdoptedTemplateValidationV2(applied, context, Date.now());
+					assert(isDeepStrictEqual(accepted.candidate, input.candidate) &&
+						accepted.adoption.provenance.candidateFileSha256 === input.candidateFileSha256 &&
+						accepted.adoption.provenance.preflightFileSha256 === input.preflightFileSha256, failure);
+					assert(accepted.candidate.validUntil > accepted.adoption.adoptedAt + 60_000, failure);
+				} else {
+					assert(Number.isFinite(priorAdoptedAt) && JSON.stringify(adoptTemplateValidationV2({
+						...input, context, adoptedAt: priorAdoptedAt,
+					})) === JSON.stringify(applied), failure);
+				}
 				const matches = profiles.filter((profile: any) => profile.imageDigest === record.imageDigest && profile.resourceConfigurationHash === resourceHash &&
 					profile.resourceProfileRef === policy.resourceProfileRef);
 				assert(matches.length === 1 && /^[0-9a-f]{64}$/u.test(matches[0].conformanceEvidenceHash), failure);

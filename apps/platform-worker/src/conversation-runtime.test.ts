@@ -739,6 +739,8 @@ it.each([
 	["processing", "restarted-authorized"],
 	["processing", "restarted-authorized-completed"],
 	["processing", "restarted-authorized-completed-lost"],
+	["processing", "restarted-authorized-failed"],
+	["processing", "restarted-authorized-cancelled"],
 	["processing", "restarted-authorized-expired"],
 	["processing", "restarted-authorized-dispatch"],
 	["processing", "restarted-authorized-dispatch-lost"],
@@ -747,9 +749,14 @@ it.each([
 	async (executionStatus, hostStatus) => {
 		const restart = hostStatus.startsWith("restarted-");
 		const scopeCurrent = hostStatus.startsWith("restarted-authorized");
-		const completedBeforeRestore = hostStatus.startsWith(
-			"restarted-authorized-completed",
-		);
+		const terminalBeforeRestore =
+			hostStatus === "restarted-authorized-failed"
+				? "failed"
+				: hostStatus === "restarted-authorized-cancelled"
+					? "cancelled"
+					: hostStatus.startsWith("restarted-authorized-completed")
+						? "completed"
+						: undefined;
 		const lostRefusal = hostStatus === "restarted-authorized-completed-lost";
 		const expiresDuringRestore = hostStatus === "restarted-authorized-expired";
 		const dispatchOriginal = hostStatus.startsWith(
@@ -933,7 +940,8 @@ it.each([
 			).operations[claim.executionId]?.requestDigest;
 			if (!originalOperationDigest)
 				throw new Error("Missing durable original operation");
-			if (hostStatus === "completed" || completedBeforeRestore) {
+			if (hostStatus === "completed" || terminalBeforeRestore) {
+				const terminal = terminalBeforeRestore ?? "completed";
 				const native = runtimeStore.nativeSessionRef(hostSessionRef);
 				if (!native) throw new Error("Missing original native Session");
 				const replay = driver.replayEvents.bind(driver);
@@ -950,12 +958,12 @@ it.each([
 								executionId: claim.executionId,
 								occurredAt: new Date(now).toISOString(),
 								type: "completed",
-								payload: { status: "completed" },
+								payload: { status: terminal },
 							},
 						];
 					},
 				);
-				await driver.setOperationStatus(claim.executionId, "completed");
+				await driver.setOperationStatus(claim.executionId, terminal);
 			}
 			if (hostStatus === "unknown")
 				await driver.failStatusFor(claim.executionId);
@@ -1096,11 +1104,11 @@ it.each([
 					}),
 				).resolves.toMatchObject({
 					outcome: "found",
-					status: completedBeforeRestore ? "completed" : "running",
+					status: terminalBeforeRestore ?? "running",
 				});
 				expect(restoreStatuses).toEqual(
 					scopeCurrent && !expiresDuringRestore
-						? [completedBeforeRestore ? 403 : 200]
+						? [terminalBeforeRestore ? 403 : 200]
 						: [],
 				);
 				expect(decision?.decisions).toHaveLength(lostRefusal ? 1 : 0);

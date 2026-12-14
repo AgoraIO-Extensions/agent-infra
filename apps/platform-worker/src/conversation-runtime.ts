@@ -1900,10 +1900,10 @@ export function createConversationRuntimeV2(
 								),
 							);
 							// A verified refusal leaves no installed Key. Settle it only
-							// after the same fenced operation reports completion.
+							// after the same fenced operation reports a terminal outcome.
 							if (
 								status.outcome !== "found" ||
-								status.status !== "completed" ||
+								!executionStatusTerminal(status.status) ||
 								status.executionId !== context.claim.executionId ||
 								status.hostSessionRef !== state.hostSessionRef
 							)

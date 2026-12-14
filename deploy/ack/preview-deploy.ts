@@ -12,7 +12,7 @@ import { dispatchSha, loadAppSourceScripts, requireAppSourceChart } from "./app-
 import { parseNetworkPolicyEvidence, verifyNetworkPolicyEvidenceTime } from "./networkpolicy-evidence.ts";
 import type { PreviewAcceptance } from "./preview-accept.ts";
 import { precheckBrowserSite, readPreviewBrowserSite } from "./preview-browser-acceptance-site.ts";
-import { readPendingPreviewCandidateAdoption, verifyPreviewCandidatePlanScope } from "./preview-candidate-adoption.ts";
+import { readPreviewCandidateWithdrawalAdoption, readPendingPreviewCandidateAdoption, verifyPreviewCandidatePlanScope } from "./preview-candidate-adoption.ts";
 import { bootstrapPreviewInstallation, preparePreviewNamespace, prepareReplacementNamespace, validatePreviewRoleBindings } from "./preview-bootstrap.ts";
 import { projectPreviewDeployMaterials } from "./preview-deploy-materials.ts";
 import { previewPiCheckpointSelection } from "./pi-checkpoint-pod-loss.ts";
@@ -547,15 +547,17 @@ export async function deployPreview(original: NodeJS.ProcessEnv): Promise<void> 
 					return;
 				}
 				const currentUid = inputs.slot !== "p1" && liveUid();
-				const withdrawing = !claudePaseo && currentUid &&
-					readPendingPreviewCandidateAdoption(namespace, currentUid, kube, true, true)?.receipt;
+				const withdrawing = !claudePaseo && !inputs.replace && !inputs.recovery && !browserSite && currentUid &&
+					readPreviewCandidateWithdrawalAdoption(namespace, currentUid, kube);
 				assert(!expiredCandidateScopeSha256 || withdrawing, "PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID");
 				const before = previewStatus("status", env);
 				assert("state" in before && before.slot === inputs.slot, "PREVIEW_STATUS_UNAVAILABLE");
-				if (withdrawing && !inputs.replace && !inputs.recovery && !browserSite) {
-					const uid = withdrawing.namespaceUid;
-					assert(before.state === "deployed" && before.branchSha256 === branchHash(inputs.branch) &&
-						before.revision === withdrawing.revision, "PREVIEW_CLAUDE_PASEO_WITHDRAWAL_UNAVAILABLE");
+				if (withdrawing) {
+					const uid = withdrawing.receipt.namespaceUid;
+					assert(withdrawing.branch !== undefined
+						? before.state === "incomplete" && withdrawing.branch === inputs.branch
+						: before.state === "deployed" && before.branchSha256 === branchHash(inputs.branch) &&
+							before.revision === withdrawing.receipt.revision, "PREVIEW_CLAUDE_PASEO_WITHDRAWAL_UNAVAILABLE");
 					network ??= networkPolicyEnvironment(laneRoot, inputs.slot);
 					Object.assign(env, network);
 					assertMaterialsCurrent?.();

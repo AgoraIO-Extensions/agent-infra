@@ -253,6 +253,48 @@ export function readPendingPreviewCandidateAdoption(
 
 export const previewPreviousAdoptionKey = "previousClaudePaseoAdoption";
 
+export function readPreviewCandidateWithdrawalAdoption(namespace: string, namespaceUid: string, kube: Kubectl) {
+	const raw = kube(["get", "secret", previewCandidateAdoptionMarker, "-n", namespace,
+		"--ignore-not-found", "-o", "json"]);
+	if (!raw) return undefined;
+	const marker: Marker = JSON.parse(raw);
+	// Ordinary slots and replacements have no candidate receipt to withdraw.
+	if (field(marker, "state") === "deployed" && field(marker, previewCandidateAdoptionReceiptKey)) {
+		const current = readPendingPreviewCandidateAdoption(namespace, namespaceUid, kube, true, true);
+		return current?.receipt && { ...current, receipt: current.receipt, branch: undefined };
+	}
+	const resumed = previousPreviewCandidateWithdrawal(marker, namespace, namespaceUid, kube);
+	return resumed && { ...resumed, markerUid: marker.metadata.uid, markerVersion: marker.metadata.resourceVersion };
+}
+
+export function previousPreviewCandidateWithdrawal(marker: Marker, namespace: string, namespaceUid: string, kube: Kubectl) {
+	const raw = field(marker, previewPreviousAdoptionKey);
+	if (field(marker, "state") !== "changing" || !raw || field(marker, "intent") ||
+		field(marker, previewCandidatePlanKey) || field(marker, "claudePaseoWithdrawal")) return undefined;
+	if (marker.metadata.name !== previewCandidateAdoptionMarker || marker.metadata.namespace !== namespace ||
+		!marker.metadata.uid || !marker.metadata.resourceVersion || marker.metadata.deletionTimestamp ||
+		field(marker, "namespaceUid") !== namespaceUid) throw invalid();
+	const receipt = parsePreviewCandidateAdoptionReceiptV1(JSON.parse(raw));
+	const prior = JSON.parse(field(marker, "previousDeployment"));
+	const priorVerification = prior.verification ?? { runId: prior.runId, attempt: prior.attempt };
+	if (receipt.markerUid !== marker.metadata.uid || receipt.namespace !== namespace || receipt.namespaceUid !== namespaceUid ||
+		receipt.revision !== prior.revision || receipt.source !== prior.sourceSha ||
+		receipt.installed.runId !== prior.runId || receipt.installed.attempt !== prior.attempt ||
+		!isDeepStrictEqual(receipt.verified, priorVerification)) throw invalid();
+	const current: Coordinator = JSON.parse(kube(["get", "configmap", previewCandidateAdoptionCoordinator, "-n", namespace, "-o", "json"]));
+	const owner = { apiVersion: "v1", kind: "Namespace", name: namespace, uid: namespaceUid };
+	if (current.kind !== "ConfigMap" || current.apiVersion !== "v1" ||
+		current.metadata?.name !== previewCandidateAdoptionCoordinator || current.metadata.namespace !== namespace ||
+		!current.metadata.uid || !current.metadata.resourceVersion || current.metadata.deletionTimestamp ||
+		!isDeepStrictEqual(current.metadata.ownerReferences, [owner])) throw invalid();
+	const state = readPreviewCandidateDecisionsV1(current.data);
+	if (!state.retired || state.open || Object.keys(state.decisions).length ||
+		state.gate.markerUid !== receipt.markerUid || state.gate.namespaceUid !== receipt.namespaceUid ||
+		state.gate.installationId !== receipt.installationId || state.gate.scopeSha256 !== receipt.scopeSha256 ||
+		state.gate.receiptSha256 !== previewCandidateReceiptDigest(receipt)) throw invalid();
+	return { receipt, branch: prior.branch as string };
+}
+
 export function readPreviousPreviewCandidateAdoption(namespace: string, namespaceUid: string, kube: Kubectl) {
 	const raw = kube(["get", "secret", previewCandidateAdoptionMarker, "-n", namespace, "-o", "json"]);
 	const marker: Marker = JSON.parse(raw);

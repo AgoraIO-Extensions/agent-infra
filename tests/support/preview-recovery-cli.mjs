@@ -10,9 +10,11 @@ import {
 import { registerHooks, syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { appSourceExports } from "../../deploy/ack/app-executor.ts";
-import { pack, unpack } from "../../deploy/ack/preflight-results.ts";
+import { unpack } from "../../deploy/ack/preflight-results.ts";
+import { publishInputs } from "../../deploy/ack/preview-deployment-inputs.ts";
 import { applyPreviewHelm as applyProductionPreviewHelm } from "../../deploy/ack/preview-helm-write.ts";
 import { updateSlot } from "../../deploy/ack/preview-slot-writer.ts";
+import { parseClaudePaseoCandidateBindingV1 } from "../../packages/model-catalog/dist/index.mjs";
 import { previewCandidateAdoptionCoordinator } from "../../packages/model-catalog/src/preview-candidate-adoption.ts";
 
 export function servePreviewRecovery(path) {
@@ -29,11 +31,15 @@ export function servePreviewRecovery(path) {
 		candidate,
 		candidateScope,
 		withdrawing,
+		clock,
+		privateRepo,
 		candidateInstallation,
 		coordinator,
 		verificationRun,
 		principal,
 	} = fixture;
+	if (clock) Date.now = () => clock;
+	let actualHelm;
 	const trace = (value) =>
 		appendFileSync(path + ".trace", JSON.stringify(value) + "\n");
 	const ns = live.metadata.name;
@@ -150,6 +156,37 @@ export function servePreviewRecovery(path) {
 				items,
 			};
 		}
+		if (privateRepo && name === "p2-input-source" && operation === "get")
+			return {
+				type: "Opaque",
+				metadata: {
+					namespace: "agent-infra-preview-control",
+					name,
+					resourceVersion: "1",
+				},
+				data: Object.fromEntries(
+					Object.entries({
+						"helm-repository": "ssh://fixture.invalid/private",
+						"helm-deploy-key": "synthetic",
+						"known-hosts": "synthetic",
+					}).map(([key, value]) => [
+						key,
+						Buffer.from(value).toString("base64"),
+					]),
+				),
+			};
+		if (privateRepo && name === "p2-deploy-input" && operation === "patch") {
+			const patch = JSON.parse(
+				readFileSync(args[args.indexOf("--patch-file") + 1], "utf8"),
+			);
+			assert.equal(
+				patch.metadata.resourceVersion,
+				input.metadata.resourceVersion,
+			);
+			input.data = patch.data;
+			trace({ protectedInputsPublished: true });
+			return "secret/p2-deploy-input";
+		}
 		if (operation === "get") {
 			const output = args[args.indexOf("-o") + 1];
 			if (kind === "namespace" && name === "kube-system") {
@@ -219,8 +256,11 @@ export function servePreviewRecovery(path) {
 		let value;
 		if (tool === "kubectl") value = kubectl(args, options.input);
 		else if (tool === "helm") {
-			assert(args.includes("list"));
-			value = [];
+			if (actualHelm) value = actualHelm(args.slice(2));
+			else {
+				assert(args.includes("list"));
+				value = [];
+			}
 		} else if (tool === "gh") {
 			const route = args.at(-1).split("/agent-infra/").at(-1);
 			trace({ github: route });
@@ -242,9 +282,25 @@ export function servePreviewRecovery(path) {
 				});
 			}
 			value = "";
+		} else if (
+			tool === "git" &&
+			privateRepo &&
+			["ls-remote", "archive"].includes(args[0])
+		) {
+			const request = args.map((arg) =>
+				arg === "ssh://fixture.invalid/private"
+					? privateRepo
+					: arg === "--remote=ssh://fixture.invalid/private"
+						? "--remote=" + privateRepo
+						: arg,
+			);
+			return execFileSync("git", request, options);
 		} else {
 			assert(
-				tool === "unzip" || (tool === "git" && args[0] === "check-ref-format"),
+				tool === "unzip" ||
+					tool === "tar" ||
+					(tool === "git" && args[0] === "get-tar-commit-id") ||
+					(tool === "git" && args[0] === "check-ref-format"),
 				tool + " " + args.join(" "),
 			);
 			return fallback();
@@ -290,6 +346,10 @@ export function servePreviewRecovery(path) {
 				: next(specifier, context);
 		},
 	});
+	if (privateRepo) {
+		const { commit } = publishInputs(process.env);
+		assert.equal(commit, process.env.PREVIEW_PRIVATE_SHA);
+	}
 
 	async function candidateHelm(options) {
 		assert.equal(options.namespaceUid, live.metadata.uid);
@@ -305,31 +365,74 @@ export function servePreviewRecovery(path) {
 		const target = JSON.parse(
 			readFileSync(env.AGENT_INFRA_RELEASE_FILE, "utf8"),
 		);
-		target.manifests = {
-			"templates-amd64": {
-				images: Object.fromEntries(
-					["claude", "codex", "opencode", "pi"].map((template) => [
-						template,
-						{
-							digest: JSON.parse(
-								Buffer.from(
-									files.worker["browser-conformance-candidate.json"],
-									"base64",
-								),
-							).claudePaseo.imageDigest,
-						},
-					]),
-				),
+		const digest = (value) =>
+			"sha256:" + createHash("sha256").update(value).digest("hex");
+		const manifestImage = (name, hash = digest(name)) => ({
+			repository: "ghcr.io/agoraio-extensions/agent-infra/" + name,
+			digest: hash,
+		});
+		const groups = {
+			"platform-amd64": {
+				web: manifestImage("web"),
+				platformApi: manifestImage("platform-api"),
+				platformWorker: manifestImage("platform-worker"),
+				enterpriseDirectorySync: manifestImage("enterprise-directory-sync"),
 			},
+			"runtime-host": {
+				runtimeHost: manifestImage("agent-runtime-host"),
+				customBase: manifestImage("custom-agent-base"),
+			},
+			"templates-amd64": Object.fromEntries(
+				Object.entries(candidateInstallation.images).map(([id, image]) => [
+					id,
+					manifestImage("agent-runtime-" + id, image),
+				]),
+			),
 		};
+		target.manifests = Object.fromEntries(
+			Object.entries(groups).map(([name, images]) => [
+				name,
+				{
+					schemaVersion: 1,
+					commitSha: candidate,
+					platform: "linux/amd64",
+					images,
+				},
+			]),
+		);
+		writeFileSync(env.AGENT_INFRA_RELEASE_FILE, JSON.stringify(target));
 		const encode = (value) => Buffer.from(String(value)).toString("base64");
 		let deployed = mode !== "candidate-before-helm";
 		let installed = original;
 		let nativeArchive;
 		let gate = coordinator;
 		const selected = () => (nativeArchive ? 4 : deployed ? 3 : 2);
+		const nativeConfig = () => ({
+			api: Object.fromEntries(
+				Object.entries(files.api).filter(
+					([key]) => !key.startsWith("claude-paseo"),
+				),
+			),
+			worker: Object.fromEntries(
+				Object.entries(files.worker).filter(
+					([key]) =>
+						!key.startsWith("claude-paseo") &&
+						!key.startsWith("browser-conformance"),
+				),
+			),
+		});
 		const helm = (args) => {
-			if (args.includes("list")) return "agent-infra";
+			if (args.includes("list"))
+				return args.includes("json")
+					? JSON.stringify([
+							{
+								name: "agent-infra",
+								namespace: ns,
+								revision: selected(),
+								status: "deployed",
+							},
+						])
+					: "agent-infra";
 			if (args.includes("history"))
 				return JSON.stringify([
 					{ revision: 2, status: deployed ? "superseded" : "deployed" },
@@ -356,7 +459,7 @@ export function servePreviewRecovery(path) {
 								},
 								deploymentRelease: target,
 								deploymentPreflightResults: nativeArchive ?? archive,
-								configuration: nativeArchive ? {} : files,
+								configuration: nativeArchive ? nativeConfig() : files,
 							}
 						: {
 								previewSlot: {
@@ -421,6 +524,13 @@ export function servePreviewRecovery(path) {
 						observedGeneration: 1,
 					},
 				});
+			if (
+				withdrawing &&
+				operation === "get" &&
+				kind === "pods" &&
+				args.find((arg) => arg.endsWith("component=platform-api"))
+			)
+				return JSON.stringify({ items: [candidateInstallation.pods.api] });
 			if (withdrawing && operation === "get" && kind === "pods")
 				return JSON.stringify({
 					items: [
@@ -438,6 +548,7 @@ export function servePreviewRecovery(path) {
 									},
 								],
 							},
+							spec: candidateInstallation.pods.worker.spec,
 							status: {
 								conditions: [{ type: "Ready", status: "True" }],
 								containerStatuses: [
@@ -461,6 +572,40 @@ export function servePreviewRecovery(path) {
 						],
 					},
 				});
+			if (
+				withdrawing &&
+				operation === "get" &&
+				kind === "secret" &&
+				[
+					"agent-infra-api-configuration",
+					"agent-infra-worker-configuration",
+				].includes(name)
+			) {
+				const role = name.includes("-api-") ? "api" : "worker";
+				return JSON.stringify({
+					kind: "Secret",
+					immutable: true,
+					metadata: { name, namespace: ns, uid: fixture.installationUid },
+					data: files[role],
+				});
+			}
+			if (
+				withdrawing &&
+				operation === "exec" &&
+				args.includes("--input-type=module")
+			) {
+				const role =
+					args[args.indexOf("-c") + 1] === "platform-api" ? "api" : "worker";
+				const bytes = Buffer.from(
+					files[role]["claude-paseo-candidate-binding.json"],
+					"base64",
+				);
+				const installed = parseClaudePaseoCandidateBindingV1(
+					JSON.parse(bytes.toString("utf8")),
+				);
+				assert.equal(installed.scope.source, candidate);
+				return JSON.stringify(createHash("sha256").update(bytes).digest("hex"));
+			}
 			if (withdrawing && operation === "exec")
 				return createHash("sha256")
 					.update(
@@ -501,6 +646,19 @@ export function servePreviewRecovery(path) {
 						encode(value),
 					]),
 				);
+				if (
+					fixture.interruptChanging === "lost-response" &&
+					patch.stringData.state === "changing"
+				) {
+					writeFileSync(
+						path + ".interrupted",
+						JSON.stringify({ marker, coordinator: gate }),
+						{ mode: 0o600 },
+					);
+					throw new Error(
+						"the first changing CAS committed but its response was lost",
+					);
+				}
 				return marker.metadata.resourceVersion;
 			}
 			if (operation === "replace" || operation === "create") {
@@ -547,6 +705,7 @@ export function servePreviewRecovery(path) {
 			});
 		};
 		const remote = (message) => () => trace({ remote: message });
+		if (withdrawing) actualHelm = helm;
 		const result = await applyProductionPreviewHelm(
 			{ ...options, helm, kube },
 			{
@@ -558,7 +717,11 @@ export function servePreviewRecovery(path) {
 						claudePaseoCandidate: withdrawing ? undefined : candidateScope,
 						values: {
 							deploymentRelease: target,
-							configuration: render.pending || withdrawing ? {} : files,
+							configuration: withdrawing
+								? nativeConfig()
+								: render.pending
+									? {}
+									: files,
 						},
 					},
 					manifest,
@@ -572,7 +735,9 @@ export function servePreviewRecovery(path) {
 				previewClusterInventory: () => ({ objects: [] }),
 				verifyPreviewCandidateRecordProtection: remote("admission protection"),
 				verifyPreviewClaudePaseoTarget: () => 7,
-				verifyLivePreviewClaudePaseo: async () => roles,
+				...(!withdrawing && {
+					verifyLivePreviewClaudePaseo: async () => roles,
+				}),
 				verifyPreviewWorkers: remote("Worker proof"),
 				verifyPreviewPreflight: (_slot, revision, path) => {
 					assert.equal(revision, selected());
@@ -594,30 +759,14 @@ export function servePreviewRecovery(path) {
 					if (verify) assert.equal(record.hostSet, digest);
 					return digest;
 				},
-				measurePreviewTemplatePreflight: ({
-					installedWithdrawalArchive,
-					work,
-				}) => {
-					if (!installedWithdrawalArchive) {
-						trace({ newModelMeasurement: true });
+				...(!withdrawing && {
+					measurePreviewTemplatePreflight: () => {
 						throw new Error("Candidate continuation cannot measure again");
-					}
-					assert.equal(installedWithdrawalArchive, archive);
-					const [original] = unpack(installedWithdrawalArchive);
-					const files = Object.fromEntries(
-						Object.entries(original.files).filter(
-							([name]) => !name.includes("claude-paseo"),
-						),
-					);
-					const path = join(work, "reused-native-archive");
-					writeFileSync(path, pack({ ...original, files }, []), {
-						mode: 0o600,
-					});
-					return path;
-				},
+					},
+				}),
 				updateSlot: (phase, namespace, release, runtime, _unused, ...rest) => {
 					trace({ slotPhase: phase });
-					return updateSlot(
+					const version = updateSlot(
 						phase,
 						namespace,
 						release,
@@ -625,6 +774,18 @@ export function servePreviewRecovery(path) {
 						invoke,
 						...rest,
 					);
+					if (
+						fixture.interruptChanging === "after-response" &&
+						phase === "changing"
+					) {
+						writeFileSync(
+							path + ".interrupted",
+							JSON.stringify({ marker, coordinator: gate }),
+							{ mode: 0o600 },
+						);
+						throw new Error("PREVIEW_STATE_UNAVAILABLE");
+					}
+					return version;
 				},
 			},
 		).catch((error) => {
@@ -674,6 +835,26 @@ export function servePreviewRecovery(path) {
 				"export const readPendingClaudePaseoWithdrawal = () => undefined;",
 			);
 			if (candidateScope || withdrawing) {
+				if (withdrawing) {
+					const validator = new URL(
+						"../../deploy/ack/template-validation.mjs",
+						import.meta.url,
+					);
+					writeFileSync(
+						join(ack, "template-validation.mjs"),
+						`export * from "${validator.href}";`,
+					);
+					const catalog = join(dir, "packages/model-catalog/dist");
+					mkdirSync(catalog, { recursive: true });
+					const library = new URL(
+						"../../packages/model-catalog/dist/index.mjs",
+						import.meta.url,
+					);
+					writeFileSync(
+						join(catalog, "index.mjs"),
+						`export * from "${library.href}";`,
+					);
+				}
 				writeFileSync(
 					join(ack, "app-executor.ts"),
 					mode === "candidate-old-app"

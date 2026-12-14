@@ -10,7 +10,7 @@ import {
 	previewCandidateAdoptionReceiptKey,
 	type PreviewCandidateAdoptionReceiptV1,
 } from "../../packages/model-catalog/src/preview-candidate-adoption.ts";
-import { parsePreviewCandidatePlan, previewCandidatePlanKey, previewPreviousAdoptionKey, previewCandidateReleaseCoordinator } from "./preview-candidate-adoption.ts";
+import { previousPreviewCandidateWithdrawal, parsePreviewCandidatePlan, previewCandidatePlanKey, previewPreviousAdoptionKey, previewCandidateReleaseCoordinator } from "./preview-candidate-adoption.ts";
 import type { BrowserSiteEvidence } from "./preview-browser-acceptance-evidence.ts";
 import { previewRecoveryTarget } from "./preview-recovery-input.ts";
 import { matchesInstalledPreviewSlot, previewNamespace, previewSlot, type PreviewSlot } from "./preview-slot.ts";
@@ -275,10 +275,13 @@ export function updateSlot(phase: string, namespace: string, release: string, en
 		if (phase === "changing" || phase === "destroying") {
 			const adoptionUid = env.AGENT_INFRA_PREVIEW_ADOPTION_MARKER_UID;
 			const adoptionVersion = env.AGENT_INFRA_PREVIEW_ADOPTION_MARKER_VERSION;
-			if ((adoptionUid || adoptionVersion) &&
-				(phase !== "changing" || state !== "deployed" || adoptionUid !== uid || adoptionVersion !== version ||
-					!field(previewCandidateAdoptionReceiptKey)))
-				throw new Error();
+			if (adoptionUid || adoptionVersion) {
+				if (phase !== "changing" || adoptionUid !== uid || adoptionVersion !== version) throw new Error();
+				if (state === "changing") {
+					const previous = previousPreviewCandidateWithdrawal(marker, namespace, expectedUid!, args => client("kubectl", args));
+					if (!previous || previous.branch !== inputs?.branch) throw new Error();
+				} else if (state !== "deployed" || !field(previewCandidateAdoptionReceiptKey)) throw new Error();
+			}
 			if (field(previewCandidateAdoptionReceiptKey))
 				previewCandidateReleaseCoordinator(namespace, expectedUid!, args => client("kubectl", args), withPrivateJson).close(marker);
 			return patch({ state: "changing", ...writer, ...(phase === "destroying" ? { intent: "destroy" } : {}), freshDestroy: String(field("freshDestroy") === "true") });
