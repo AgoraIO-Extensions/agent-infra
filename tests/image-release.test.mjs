@@ -413,6 +413,20 @@ test("image build validates reproducibility and read-only non-root execution", a
 				assert.match(args.at(-1), /dist\/index\.mjs/);
 			} else {
 				assert.equal(args[referenceIndex + 1], "node");
+				if (args[referenceIndex].includes("/platform-worker:")) {
+					assert.deepEqual(args.slice(referenceIndex + 2, -1), [
+						"--input-type=module",
+						"-e",
+					]);
+					assert.ok(
+						args
+							.at(-1)
+							.endsWith(
+								"const {startPlatformWorker}=await import('./dist/index.mjs');const worker=startPlatformWorker({log(){}});worker.stop()",
+							),
+						"the production Worker probe must import, start and stop the Worker",
+					);
+				}
 				if (
 					args[referenceIndex].includes("/platform-api:") ||
 					args[referenceIndex].includes("/platform-worker:") ||
