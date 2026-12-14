@@ -217,7 +217,7 @@ Manifest declaration 不能证明浏览器已装配或可用。Worker/Host 只�
 
 具名 Claude Paseo 候选的浏览器准入与现场回执遵循
 [工程 Spec §11.5](SPEC-agent-infra-M1-engineering-architecture.md#115-browser-capability-边界)。
-候选撤销完成的依据见
+新业务由 API 与 Worker 核对当前采用完成回执，候选撤销沿原签发方和 Host 核实授权失效。见
 [工程 Spec §10.4](SPEC-agent-infra-M1-engineering-architecture.md#具名-claude-paseo-浏览器隔离候选)。
 
 ## 5. Platform Conversation Contract
@@ -721,7 +721,8 @@ execution/turn/digest 不匹配时整次拒绝。映射由部署提供受保护�
   V1 或缓存。启用和回退遵循同一工程合同的版本兼容顺序。
 - 具名 Claude Paseo 候选的收口继续使用原冻结投影复核实际 Pod、Service、存储与
   NetworkPolicy，并沿原主体、generation、fence 和签名校验读取结果、确认事件或停止。
-  当前目录、原业务租约和执行的既有受理状态都不能授权新的候选浏览器操作。
+  既有控制依据仍适用于采用完成回执撤下后的收口。新的候选浏览器操作和业务续签
+  须核验当前采用完成回执。
   候选退役沿[工程 Spec §10.4](SPEC-agent-infra-M1-engineering-architecture.md#具名-claude-paseo-浏览器隔离候选)
   核实旧授权失效。既有控制用途状态核实可按真实停止或任务授权撤销记录持久闩住原
   Execution。只读 readiness V2 复核原路由和标识，保持 Browser 装配与执行状态。
