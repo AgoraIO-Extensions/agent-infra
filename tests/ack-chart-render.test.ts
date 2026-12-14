@@ -837,3 +837,48 @@ test("explicit ImageCache groups have a separate finite budget and require immut
 		assert.match(rejected.stderr, /retainedGroups/);
 	}
 });
+
+test("production Helm can inspect all automatic bindings and render the selected historical prewarm subset", () => {
+	const worker = image.replace("/image@", "/worker@");
+	const historical = image.replace("/image@", "/historical@");
+	const values = {
+		agentVersion: "1.0.0",
+		images: { worker },
+		skillHub: { enabled: true, scannerImage: image },
+		imageCaches: {
+			enabled: true,
+			images: [image],
+			groups: [
+				[image, worker],
+				[historical, worker],
+			],
+		},
+	};
+	const discovery = renderAckChart({
+		...values,
+		imageCaches: {
+			...values.imageCaches,
+			productionPrewarm: { inspect: true },
+		},
+	});
+	assert.equal(discovery.status, 0, discovery.stderr);
+	const fingerprint = discovery.stdout.match(
+		/^# agent-infra-image-cache-inputs: (.+)$/mu,
+	)?.[1];
+	assert(fingerprint);
+	assert.equal(JSON.parse(fingerprint).inputs.groups.length, 2);
+	const caches = render({
+		...values,
+		imageCaches: {
+			...values.imageCaches,
+			productionPrewarm: {
+				sha256: JSON.parse(fingerprint).sha256,
+				historical: {},
+			},
+		},
+	}).filter((resource) => resource.kind === "ImageCache");
+	assert.deepEqual(
+		caches.map((cache) => cache.spec.images),
+		[[image], [image, worker]],
+	);
+});

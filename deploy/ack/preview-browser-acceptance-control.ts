@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { lstatSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
@@ -9,6 +10,9 @@ import { approvedPreviewConfig } from "./preview-deploy-materials.ts";
 import { isPreviewInputStorageClass, parsePreviewInputDescriptor, previewInputVolumeValidation, type InputSlot } from "./preview-input-guards.ts";
 import { previewNamespace, previewSlot, type PreviewSlot } from "./preview-slot.ts";
 import { privateBytes } from "./private-input.ts";
+import { auditOperatorBindings, operatorWhoami, reviewOperatorAccess, verifyOperatorIdentity } from "./preview-browser-operator-access.ts";
+import { browserKubectl, checkRetiredBrowserOperator, isReservedBrowserOperator, loadBrowserOperator,
+	prepareBrowserOperator, readBrowserOperatorRegistration, reserveBrowserOperator } from "./preview-browser-operator.ts";
 
 const invalid = "PREVIEW_BROWSER_SITE_CONTROL_INVALID";
 const group = "rbac.authorization.k8s.io";
@@ -384,7 +388,7 @@ export function configurePreviewBrowserSite(site: SiteIdentity & { namespaceUid?
 	}
 }
 
-async function approvedInputStorageClass(slot: InputSlot, descriptorPath: string, laneRoot: string, source: string, kube: Kube) {
+async function approvedInputDescriptor(slot: InputSlot, descriptorPath: string, laneRoot: string, source: string, kube: Kube) {
 	const inbox = realpathSync(join(homedir(), ".local/state/agent-infra/private/inbox"));
 	const directory = lstatSync(inbox);
 	assert(directory.isDirectory() && directory.uid === process.getuid?.() && (directory.mode & 0o077) === 0 &&
@@ -408,36 +412,102 @@ async function approvedInputStorageClass(slot: InputSlot, descriptorPath: string
 	assert(uuid.test(descriptor.controlUid) && uuid.test(descriptor.legacyUid) &&
 		get("namespace", browserSiteControlNamespace, kube)?.metadata.uid === descriptor.controlUid &&
 		get("validatingadmissionpolicy", "agent-infra-preview-p1-deploy-scope", kube)?.metadata.uid === descriptor.legacyUid, invalid);
-	return descriptor.storageClass;
+	return descriptor;
 }
 
 if (import.meta.main) {
 	try {
-		const [operation, slotName, laneRoot, privateCommit, recordPath, descriptorPath] = process.argv.slice(2);
-		const kubeconfig = process.env.AGENT_INFRA_KUBECONFIG;
-		assert((operation === "configure" || operation === "revoke") &&
-			slotName && laneRoot && isAbsolute(laneRoot) && privateCommit &&
-			recordPath && isAbsolute(recordPath) && kubeconfig && isAbsolute(kubeconfig), invalid);
+		const [operation, slotName, laneRoot, privateCommit, recordPath, descriptorPath, operatorDir] = process.argv.slice(2);
+		assert(slotName, invalid);
 		const slot = previewSlot(slotName);
-		const needsDescriptor = operation === "configure" && slot !== "p1";
-		assert(process.argv.length === (needsDescriptor ? 8 : 7) && (!needsDescriptor || descriptorPath), invalid);
-		const approved = approvedPreviewConfig(slot, laneRoot, privateCommit, operation === "revoke");
-		const base = `environments/${slot}/`;
-		const lane = JSON.parse(approved(base + "lane.json").toString("utf8"));
-		const config = JSON.parse(approved(base + "browser-acceptance-site.json").toString("utf8"));
-		const certificate = JSON.parse(approved(base + "certificate.json").toString("utf8"));
-		const registration = JSON.parse((await privateBytes(recordPath)).toString("utf8"));
-		const site = parsePreviewBrowserSite(slot, config, lane, certificate,
-			operation === "revoke" ? Date.parse(config.expiresAt) - 1000 : Date.now());
-		assert(site.namespace === previewNamespace(slot), invalid);
-		const kube: Kube = (args, input) => execFileSync("kubectl", ["--kubeconfig", kubeconfig, "--request-timeout=20s", ...args], {
-			input, encoding: "utf8", timeout: 25_000, maxBuffer: 2 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"],
-		});
-		const storageClass = needsDescriptor ? await approvedInputStorageClass(slot, descriptorPath!, laneRoot, privateCommit, kube) : undefined;
-		configurePreviewBrowserSite(site, registration, operation, kube, privateCommit, storageClass);
-		console.log(operation === "configure" ? "PREVIEW_BROWSER_SITE_CONFIGURED" : "PREVIEW_BROWSER_SITE_REVOKED");
-	} catch {
-		console.error(invalid);
+		if (operation === "reserve-operator") {
+			assert(process.argv.length === 5 && laneRoot, invalid);
+			console.log(reserveBrowserOperator(slot, laneRoot));
+		} else {
+			const kubeconfig = process.env.AGENT_INFRA_KUBECONFIG;
+			const preparation = operation === "prepare-operator" || operation === "check-retired-operator";
+			const historical = operation === "revoke" || operation === "check-retired-operator";
+			assert((operation === "configure" || operation === "revoke" || preparation) &&
+				laneRoot && isAbsolute(laneRoot) && privateCommit && recordPath && isAbsolute(recordPath) &&
+				kubeconfig && isAbsolute(kubeconfig), invalid);
+			const approved = approvedPreviewConfig(slot, laneRoot, privateCommit, historical);
+			const base = `environments/${slot}/`;
+			const lane = JSON.parse(approved(base + "lane.json").toString("utf8"));
+			const config = JSON.parse(approved(base + "browser-acceptance-site.json").toString("utf8"));
+			const certificate = JSON.parse(approved(base + "certificate.json").toString("utf8"));
+			const site = parsePreviewBrowserSite(slot, config, lane, certificate,
+				historical ? Date.parse(config.expiresAt) - 1000 : Date.now());
+			assert(site.namespace === previewNamespace(slot), invalid);
+			const reserved = isReservedBrowserOperator(site.registration.operatorUser);
+			const kube = browserKubectl(kubeconfig);
+			const installation = reserved && operation !== "revoke" ?
+				JSON.parse(approved(`.secrets/${slot}/material/installation.json`).toString("utf8")) : undefined;
+			const checkInstallation = (uid: string) => {
+				assert(installation?.schemaVersion === 1 && installation.environment === slot &&
+					installation.namespace === site.namespace && uuid.test(installation.installationId) &&
+					(installation.namespaceUid === undefined || installation.namespaceUid === uid), invalid);
+				assert(kube(["get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}"]).trim() === site.clusterUid, invalid);
+				const target = get("namespace", site.namespace, kube);
+				assert(target?.kind === "Namespace" && target.apiVersion === "v1" && target.metadata.uid === uid &&
+					target.metadata.labels?.["agent-infra.agora.io/environment"] === slot &&
+					target.metadata.labels?.["agent-infra.agora.io/bootstrap-id"] === installation.installationId &&
+					(site.namespaceUid === undefined || site.namespaceUid === uid), invalid);
+				return { namespaceUid: uid, installationId: installation.installationId as string };
+			};
+			if (preparation) {
+				const needsDescriptor = slot !== "p1";
+				const directory = needsDescriptor ? operatorDir : descriptorPath;
+				assert(reserved && process.argv.length === 8 + Number(needsDescriptor) && directory, invalid);
+				const descriptor = needsDescriptor ? await approvedInputDescriptor(slot, descriptorPath!, laneRoot, privateCommit, kube) : undefined;
+				const { issuerUser, ...registration } = await readBrowserOperatorRegistration(recordPath);
+				const uid = registrationPin(site, registration);
+				assert(uid && typeof issuerUser === "string" && issuerUser, invalid);
+				const installed = checkInstallation(uid);
+				const fence = () => {
+					checkInstallation(uid);
+					// Recheck that the same reviewed source is still authoritative before each mutation.
+					if (!historical) approvedPreviewConfig(slot, laneRoot, privateCommit);
+					if (descriptor) {
+						const issuer = operatorWhoami(kube);
+						const hash = (value: string) => createHash("sha256").update(value).digest("hex");
+						assert(hash(issuer.username) === descriptor.installerSha256 &&
+							hash(JSON.stringify([...(issuer.groups ?? [])].sort())) === descriptor.installerGroupsSha256, invalid);
+					}
+				};
+				if (operation === "prepare-operator") {
+					await prepareBrowserOperator(site, privateCommit, installed, issuerUser, directory, kube, fence);
+					console.log("PREVIEW_BROWSER_OPERATOR_PREPARED");
+				} else {
+					fence();
+					console.log(await checkRetiredBrowserOperator(site, privateCommit, installed, issuerUser, directory, kube));
+				}
+			} else {
+				const needsDescriptor = operation === "configure" && slot !== "p1";
+				const needsOperator = operation === "configure" && reserved;
+				const directory = needsDescriptor ? operatorDir : descriptorPath;
+				assert(process.argv.length === 7 + Number(needsDescriptor) + Number(needsOperator), invalid);
+				const descriptor = needsDescriptor ? await approvedInputDescriptor(slot, descriptorPath!, laneRoot, privateCommit, kube) : undefined;
+				const registration = JSON.parse((await privateBytes(recordPath)).toString("utf8"));
+				const uid = registrationPin(site, registration);
+				const operator = needsOperator && uid && directory ? await loadBrowserOperator(site, privateCommit, checkInstallation(uid), directory, kube) : undefined;
+				assert(!needsOperator || operator, invalid);
+				if (operator) {
+					verifyOperatorIdentity(operator, site.registration.operatorUser);
+					const stage = auditOperatorBindings(kube, slot, site.registration.operatorUser, uid);
+					reviewOperatorAccess(operator, slot, stage);
+				}
+				configurePreviewBrowserSite(site, registration, operation, kube, privateCommit, descriptor?.storageClass);
+				if (operator) {
+					const stage = auditOperatorBindings(kube, slot, site.registration.operatorUser, uid);
+					assert(stage !== "unbound", invalid);
+					reviewOperatorAccess(operator, slot, stage);
+				}
+				console.log(operation === "configure" ? "PREVIEW_BROWSER_SITE_CONFIGURED" : "PREVIEW_BROWSER_SITE_REVOKED");
+			}
+		}
+	} catch (error) {
+		const message = error instanceof Error ? error.message : "";
+		console.error(/^PREVIEW_BROWSER_[A-Z_]+$/u.test(message) ? message : invalid);
 		process.exitCode = 1;
 	}
 }
