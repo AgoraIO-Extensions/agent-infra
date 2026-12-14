@@ -37,7 +37,8 @@ receipt 只表示选择结果。命令复用仓库已有检查，不删除安全
 依赖关系：工作区构建、类型检查和 smoke 入口都不加载这些文件；镜像的 builder 阶段随整个检出复制它们，但没有构建步骤运行
 它们，最终镜像阶段也不复制它们。
 
-receipt 要求 Markdown 检查时，在仓库根目录执行下列命令。
+receipt 要求 Markdown 检查时，在仓库根目录执行下列命令。新 worktree 或锁文件变化后，先运行
+`pnpm install --frozen-lockfile` 安装链接检查所需的解析依赖。
 
 ```bash
 git diff --check
