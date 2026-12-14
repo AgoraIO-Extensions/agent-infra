@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { WorkspaceCheckpointPodProfileV1 } from "@agent-infra/contracts/files";
 import type { ExecutorInstanceMutationV2 } from "@agent-infra/contracts/runtime";
 import {
+	ConversationRuntimeHostError,
 	parseSessionSandboxReserveConfigurationV1,
 	type SessionRecoveryReserveWriterStateV1,
 	type SessionSandboxInstanceEvidenceV1,
@@ -20,6 +21,7 @@ import {
 	type SessionSandboxReserveWorkerClaimV1,
 } from "@agent-infra/platform-store";
 import type { KubernetesObject } from "@kubernetes/client-node";
+import type { CandidateDecisionHoldV1 } from "./conversation-runtime.js";
 import { WorkloadKubernetesError } from "./kubernetes-client.js";
 import type { SessionSandboxReserveObservationV1 } from "./session-reserve-adapter.js";
 
@@ -93,6 +95,9 @@ export interface SessionReserveExecutorAdapterV1 {
 }
 /** The adapter verifies current resource ownership/spec and never retries mutations. */
 export interface SessionReserveAdapterV1 {
+	readonly holdCandidatePreparation?: (
+		agentId: string,
+	) => Promise<CandidateDecisionHoldV1 | undefined>;
 	readonly recoveryTemplateBindings?: (agentIds: readonly string[]) => string[];
 	readonly recoveryPolicy?: Pick<
 		SessionRecoveryReserveWriterStateV1,
@@ -595,6 +600,7 @@ export function createPlatformSessionReserveWorkerV1(options: {
 		initialClaim: Claim,
 		result: SessionReserveReconcileResultV1,
 		guard: () => Promise<void>,
+		assertCandidateCurrent?: () => void,
 	) {
 		let claim = initialClaim;
 		// Retire before any write: nothing was created for this reserve with the old Consumer.
@@ -607,6 +613,7 @@ export function createPlatformSessionReserveWorkerV1(options: {
 		const startupPlan = await adapter.executor?.startup(claim);
 		if (startupPlan) {
 			await guard();
+			assertCandidateCurrent?.();
 			if (
 				!(await executorStore().transitionExecutorReserveInstanceV2(
 					claim,
@@ -680,6 +687,7 @@ export function createPlatformSessionReserveWorkerV1(options: {
 					absent: false,
 				};
 				await guard();
+				assertCandidateCurrent?.();
 				if (kind === "Pod" && claim.executorStartup?.instance) {
 					const instance = claim.executorStartup.instance;
 					const pending =
@@ -706,6 +714,7 @@ export function createPlatformSessionReserveWorkerV1(options: {
 							desired,
 							abortController.signal,
 							() => {
+								assertCandidateCurrent?.();
 								createAttemptSha256 = sessionRecoveryClaimSha256V1(
 									operation.attemptId,
 									claim.deliveryFence,
@@ -713,7 +722,10 @@ export function createPlatformSessionReserveWorkerV1(options: {
 							},
 						);
 					} catch (error) {
-						if (definiteCreateRejection(error)) {
+						if (
+							definiteCreateRejection(error) ||
+							(error instanceof ConversationRuntimeHostError && error.notSent)
+						) {
 							await store.recordCreateResponse(claim, {
 								attemptId: operation.attemptId,
 								response: "rejected",
@@ -798,6 +810,7 @@ export function createPlatformSessionReserveWorkerV1(options: {
 			claim.deliveryFence,
 		);
 		try {
+			assertCandidateCurrent?.();
 			if (await store.markReady(claim, evidence)) result.ready++;
 		} finally {
 			heldClaimSha256 = undefined;
@@ -1115,13 +1128,40 @@ export function createPlatformSessionReserveWorkerV1(options: {
 					leaseDurationMs,
 				});
 				if (!claim || stopped) continue;
-				await withLease(claim, (guard) =>
-					claim.status === "retiring"
-						? clean(claim, result, guard)
-						: claim.status === "unknown"
-							? observeUnknown(claim, guard)
-							: prepare(claim, result, guard),
-				);
+				if (claim.status === "retiring")
+					await withLease(claim, (guard) => clean(claim, result, guard));
+				else if (claim.status === "unknown")
+					await withLease(claim, (guard) => observeUnknown(claim, guard));
+				else {
+					const release = await adapter.holdCandidatePreparation?.(
+						claim.agentId,
+					);
+					let nextError: unknown;
+					try {
+						await withLease(claim, (guard) =>
+							prepare(claim, result, guard, release?.assertCurrent),
+						);
+					} catch (error) {
+						if (
+							!definiteCreateRejection(error) &&
+							!(error instanceof ConversationRuntimeHostError && error.notSent)
+						)
+							throw error;
+						nextError = error;
+					}
+					const settled = release && (await store.inspect(claim.sandboxId));
+					if (
+						settled &&
+						settled.status !== "unknown" &&
+						settled.operations.every(
+							(entry) =>
+								entry.writeCompletion !== "pending" &&
+								entry.status !== "unknown",
+						)
+					)
+						await release?.().catch(() => {});
+					if (nextError) throw nextError;
+				}
 			} catch (error) {
 				if (!(error instanceof LeaseLost) && !stopped) {
 					result.unavailable++;
@@ -1139,7 +1179,17 @@ export function createPlatformSessionReserveWorkerV1(options: {
 			if ((backoff.get(profile.agentId) ?? 0) > now()) continue;
 			while (result.prepared < configuration.maximumConcurrentCreates) {
 				try {
+					const hold = await adapter.holdCandidatePreparation?.(
+						profile.agentId,
+					);
+					try {
+						hold?.assertCurrent();
+					} catch (error) {
+						await hold?.().catch(() => {});
+						throw error;
+					}
 					const capacity = await store.reconcileCapacity(profile.agentId);
+					await hold?.().catch(() => {});
 					result.prepared += capacity.prepared;
 					result.retired += capacity.retired;
 					if (!capacity.prepared) break;

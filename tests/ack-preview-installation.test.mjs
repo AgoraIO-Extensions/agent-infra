@@ -157,7 +157,24 @@ for (const selected of ["p2", "p3", "p4", "p5"]) {
 		const { store } = f.state();
 		assert.equal(store.metadata.namespace, target);
 		assert.equal(store.metadata.ownerReferences[0].uid, uid);
-		assert.equal(restorePreviewMaterial(f.options).identity.uid, uid);
+		f.write(
+			"installation.json",
+			JSON.stringify({
+				schemaVersion: 1,
+				environment: selected,
+				namespace: target,
+				installationId: id,
+			}),
+		);
+		assert.throws(
+			() => restorePreviewMaterial(f.options, "recreated-namespace"),
+			/PREVIEW_INSTALLATION_NAMESPACE_CHANGED/,
+		);
+		assert.equal(restorePreviewMaterial(f.options, uid).identity.uid, uid);
+		assert.equal(
+			JSON.parse(readFileSync(f.installation, "utf8")).namespaceUid,
+			uid,
+		);
 
 		store.metadata.namespace =
 			selected === "p2" ? "agent-infra-preview-p3" : "agent-infra";

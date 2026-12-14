@@ -31,6 +31,7 @@ export function createAgentDefaultRelayKeyCandidatesV1(
 			readonly reasoningLevels?: readonly string[];
 		})[];
 		readonly committedModelBinding?: ReadCommittedModelBindingV1;
+		readonly candidateModelBinding?: ReadCommittedModelBindingV1;
 		readonly validation: Parameters<
 			typeof createPersonalRelayKeyValidatorV1
 		>[0];
@@ -60,10 +61,20 @@ export function createAgentDefaultRelayKeyCandidatesV1(
 		};
 	}
 	const ordinary = readers(bindings);
-	async function forConfiguration({
-		source,
-		ownedAgentId,
-	}: Parameters<AgentDefaultRelayKeyDependenciesV1["candidates"]>[1]) {
+	type Configuration = Parameters<
+		AgentDefaultRelayKeyDependenciesV1["candidates"]
+	>[1];
+	async function scopedCandidate({ source, ownedAgentId }: Configuration) {
+		if (
+			ownedAgentId &&
+			source.kind === "standard" &&
+			input.candidateModelBinding
+		) {
+			const selected = await input.candidateModelBinding(ownedAgentId, source);
+			if (selected) return readers([selected]);
+		}
+	}
+	async function forConfiguration({ source, ownedAgentId }: Configuration) {
 		if (
 			!ownedAgentId ||
 			source.kind !== "standard" ||
@@ -92,12 +103,13 @@ export function createAgentDefaultRelayKeyCandidatesV1(
 		async candidates(keyValue, configuration) {
 			const signal = AbortSignal.timeout(10_000);
 			try {
+				const scoped = await scopedCandidate(configuration);
 				const validity = await validate(keyValue, signal);
 				if (validity !== "valid")
 					throw new AgentDefaultRelayKeyErrorV1(
 						validity === "invalid" ? "invalid_input" : "unavailable",
 					);
-				const { read } = await forConfiguration(configuration);
+				const { read } = scoped ?? (await forConfiguration(configuration));
 				return await read(keyValue, configuration, signal);
 			} catch (error) {
 				if (error instanceof AgentDefaultRelayKeyErrorV1) {
@@ -114,7 +126,8 @@ export function createAgentDefaultRelayKeyCandidatesV1(
 		},
 		async verify(keyValue, configuration, combos) {
 			const signal = AbortSignal.timeout(verificationTimeoutMs);
-			const outcome = await forConfiguration(configuration)
+			const outcome = await scopedCandidate(configuration)
+				.then((scoped) => scoped ?? forConfiguration(configuration))
 				.then(({ probe }) => probe(keyValue, configuration, combos, signal))
 				.catch(() => "unavailable" as const);
 			if (outcome === "verified") return;

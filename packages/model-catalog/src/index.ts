@@ -36,6 +36,7 @@ export {
 } from "./agent-default-candidates.js";
 export * from "./browser-release-adoption.js";
 export * from "./catalog.js";
+export * from "./claude-paseo-candidate.js";
 export {
 	type EvaluationModelScoreV1,
 	EvaluationModelScoringErrorV1,
@@ -47,6 +48,7 @@ export {
 	createDeploymentModelDisplayNamesV1,
 	type ModelDisplayNameLookupV1,
 } from "./model-display-names.js";
+export * from "./preview-candidate-adoption.js";
 export {
 	consumesMaintenanceViewV1,
 	maintenanceConsumerDigestsV1,

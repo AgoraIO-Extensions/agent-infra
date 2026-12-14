@@ -99,7 +99,10 @@ export function main(phase: string, env: NodeJS.ProcessEnv) {
 		if (field("state") !== "deployed" || !Number.isSafeInteger(revision) || revision < 1 ||
 			!createdAt || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z$/u.test(createdAt)) throw new Error();
 		const { branch, sourceSha } = previewSource(field("branch"), field("sourceSha"));
-		const { runId, attempt } = previewRun(field("runId"), field("attempt"));
+		const verified = previewRun(field("runId"), field("attempt"));
+		const installedRunId = field("installedRunId");
+		const installedAttempt = field("installedAttempt");
+		const installed = installedRunId || installedAttempt ? previewRun(installedRunId, installedAttempt) : verified;
 		const workloads: Record<string, { ready: number; desired: number }> = {};
 		let complete = true;
 		try {
@@ -130,9 +133,12 @@ export function main(phase: string, env: NodeJS.ProcessEnv) {
 		}
 		if (!complete) throw new Error();
 		const repository = "https://github.com/AgoraIO-Extensions/agent-infra";
+		const runUrl = ({ runId, attempt }: ReturnType<typeof previewRun>) => repository + "/actions/runs/" + runId + "/attempts/" + attempt;
 		return {
 			slot, state: "deployed", branchSha256: createHash("sha256").update(branch).digest("hex"),
-			sourceSha, commit: repository + "/commit/" + sourceSha, sourceRun: repository + "/actions/runs/" + runId + "/attempts/" + attempt,
+			sourceSha, commit: repository + "/commit/" + sourceSha, sourceRun: runUrl(installed),
+			...(installed.runId !== verified.runId || installed.attempt !== verified.attempt
+				? { verificationRun: runUrl(verified) } : {}),
 			revision, createdAt, workloads,
 		};
 	} catch {

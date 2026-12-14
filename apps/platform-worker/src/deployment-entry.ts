@@ -1,15 +1,25 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import {
 	type WorkspaceCheckpointPodProfileV1,
 	WorkspaceCheckpointPodProfileV1Schema,
 } from "@agent-infra/contracts/files";
-import { RuntimeOAuthConfigurationV1Schema } from "@agent-infra/contracts/runtime";
+import {
+	ClaudePaseoCandidateTargetV1Schema,
+	previewCandidateDecisionPath,
+	RuntimeOAuthConfigurationV1Schema,
+} from "@agent-infra/contracts/runtime";
 import { resolveCurrentTaskUserV1 } from "@agent-infra/identity";
 import { bindStandardTemplateRegistryDeploymentV1 } from "@agent-infra/image-registry/deployment";
 import type { AgentDefaultRelayKeyEndpointPolicyV1 } from "@agent-infra/model-catalog";
+import {
+	previewCandidateDecisionTokenFile,
+	previewCandidateSha256,
+} from "@agent-infra/model-catalog";
 import { requireEvaluationObjectStorageV1 } from "@agent-infra/object-storage";
 import {
+	ConversationRuntimeHostError,
 	captureConnectionConsumerRegistrationPolicyV1,
 	ordinaryWorkerCapacitySha256V1,
 	parseEvaluationExperimentPolicyV1,
@@ -30,6 +40,7 @@ import {
 	PostgresEvaluationTaskAuthorityV1,
 	PostgresSessionOwnerSecretStoreV1,
 	PostgresWorkspaceCheckpointStoreV1,
+	readClaudePaseoWithdrawalSessionsV1,
 	readConnectionManualInstallationEnvironmentV1,
 	readConnectionSystemAccessEnvironmentConfigurationV1,
 } from "@agent-infra/platform-store";
@@ -83,6 +94,10 @@ import {
 	type PlatformWorkerNativeMetadataGatewayPortsV1,
 } from "./native-metadata-deployment-assembly.js";
 import type { WecomEmployeeConfiguration } from "./oidc-wecom-identity.js";
+import {
+	createPreviewCandidateDecisionApp,
+	createWorkerPreviewCandidateAdoptionV1,
+} from "./preview-candidate-adoption.js";
 import {
 	createPlatformRuntimeModelDirectoryGatewayV1,
 	createPlatformRuntimeModelDirectoryPortsV1,
@@ -1214,8 +1229,88 @@ async function createPreparedOwning(
 	const maintenanceReader = new PostgresAgentConfigurationQueryV1({
 		databaseUrl: productionWorkload.databaseUrl,
 	});
+	const candidate = productionWorkload.claudePaseoCandidate;
+	const candidateInstance = process.env.PLATFORM_WORKER_CANDIDATE_INSTANCE_UID;
+	const candidateDirectory = new URL("file:///var/run/agent-infra/deployment/");
+	const expectedCandidateTarget =
+		process.env.PLATFORM_WORKER_CLAUDE_PASEO_TARGET;
+	const [candidateBytes, candidateCredential] = candidate
+		? await Promise.all([
+				readFile(
+					new URL("claude-paseo-candidate-binding.json", candidateDirectory),
+				).catch(() => undefined),
+				readFile(
+					new URL(previewCandidateDecisionTokenFile, candidateDirectory),
+					"utf8",
+				).catch(() => ""),
+			])
+		: [undefined, ""];
+	const candidateAdoption =
+		candidate &&
+		expectedCandidateTarget === candidate.target.agentId &&
+		candidateBytes &&
+		candidateInstance
+			? createWorkerPreviewCandidateAdoptionV1({
+					client: productionWorkload.client,
+					binding: candidate,
+					bindingSha256: previewCandidateSha256(candidateBytes),
+					instance: candidateInstance,
+					async readCurrent() {
+						const current =
+							await maintenanceReader.readStandardTemplateReleaseAuthority({
+								agentId: candidate.target.agentId,
+								templateId: candidate.target.templateId,
+								expiresAtMs: candidate.scope.validUntil,
+							});
+						return current.outcome === "found" &&
+							current.source.imageDigest === candidate.target.imageDigest
+							? current
+							: undefined;
+					},
+				})
+			: undefined;
+	const candidateDecisionApp =
+		candidateAdoption && /^[a-f0-9]{64}$/u.test(candidateCredential)
+			? createPreviewCandidateDecisionApp(
+					candidateAdoption,
+					candidateCredential,
+				)
+			: undefined;
+	const holdCandidateDecision: ConversationRuntimeOptionsV2["holdCandidateDecision"] =
+		candidate || expectedCandidateTarget
+			? async ({ agentId, actorId, principalKind, operation }) => {
+					if (
+						agentId !== (candidate?.target.agentId ?? expectedCandidateTarget)
+					)
+						return undefined;
+					if (
+						!candidate ||
+						!candidateAdoption ||
+						(!(operation === "session.reserve" && principalKind === "worker") &&
+							(principalKind !== "user" ||
+								!candidate.scope.userIds.includes(actorId)))
+					)
+						throw new Error("PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE");
+					const owner = candidateAdoption.localOwner(operation);
+					const { receipt } = await candidateAdoption.acquire(owner);
+					return Object.assign(() => candidateAdoption.release(owner), {
+						assertCurrent() {
+							if (receipt.validUntil <= Date.now())
+								throw new ConversationRuntimeHostError(
+									"RUNTIME_CANDIDATE_RENEWAL_REVOKED",
+									true,
+									{ notSent: true },
+								);
+						},
+					});
+				}
+			: undefined;
+
 	const workload = {
 		...productionWorkload,
+		candidateAdoption,
+		candidateDecisionApp,
+		holdCandidateDecision,
 		supportsRelayIssuer: configuration.relayAuthorizationIssuer?.supports.bind(
 			configuration.relayAuthorizationIssuer,
 		),
@@ -1224,6 +1319,10 @@ async function createPreparedOwning(
 			productionWorkload.templateModelBindings,
 			productionWorkload.policy.namespace,
 		),
+		readStandardTemplateReleaseAuthority:
+			maintenanceReader.readStandardTemplateReleaseAuthority.bind(
+				maintenanceReader,
+			),
 		readMaintenanceBinding:
 			maintenanceReader.readSessionMaintenanceBinding.bind(maintenanceReader),
 		...(maintenanceConsumer
@@ -1296,6 +1395,7 @@ async function createPreparedOwning(
 			? () => (directoryClosing ??= employeeAuthority.close())
 			: undefined;
 	const wecomDeployment = createWecomDeploymentCoordinatorV1({
+		candidateAgentId: expectedCandidateTarget ?? candidate?.target.agentId,
 		databaseUrl: workload.databaseUrl,
 		configuration: wecom,
 		confirmSavedPersonalRelayKey: savedPersonalKeyConfirmation?.confirm,
@@ -1519,6 +1619,7 @@ async function createPreparedOwning(
 				: {}),
 		},
 		conversation: {
+			holdCandidateDecision,
 			databaseUrl: workload.databaseUrl,
 			...(process.env.AGENT_INFRA_ORDINARY_READBACK_NAMESPACE_UID && {
 				ordinaryNamespaceUid:
@@ -1839,6 +1940,78 @@ export async function createPlatformWorkloadWorkerOptionsV1(
 	return (await prepare(signal)).workload;
 }
 
+/** The protected deployment writer executes this read within the installed replacement Worker. */
+export async function verifyClaudePaseoWithdrawalV1(
+	targetInput: unknown,
+	scope: { sha256: string; validUntil: number },
+	expectedHostSet: string | undefined,
+	signal: AbortSignal,
+) {
+	const { sha256: scopeSha256, validUntil } = scope;
+	const target = ClaudePaseoCandidateTargetV1Schema.parse(targetInput);
+	const { workload } = await prepare(signal);
+	if (
+		workload.policy.namespace !== `agent-infra-preview-${target.slot}` ||
+		workload.claudePaseoCandidate ||
+		!Number.isSafeInteger(validUntil) ||
+		validUntil < 1 ||
+		!/^[a-f0-9]{64}$/u.test(scopeSha256)
+	)
+		throw new Error("CLAUDE_PASEO_WITHDRAWAL_UNAVAILABLE");
+	const read = () =>
+		readClaudePaseoWithdrawalSessionsV1({
+			databaseUrl: workload.databaseUrl,
+			agentId: target.agentId,
+			namespace: workload.policy.namespace,
+			imageDigest: target.imageDigest,
+			scope: { sha256: scopeSha256, validUntil },
+		});
+	const originals = await read();
+	const identity = originals.map(({ state, registeredRuntime }) => ({
+		sandbox: state.sandbox,
+		resourceFence: state.resourceFence,
+		workloadRevision: state.policy?.workloadRevision,
+		registeredRuntime,
+	}));
+	const sha256 = createHash("sha256")
+		.update(JSON.stringify(identity))
+		.digest("hex");
+	if (expectedHostSet === undefined)
+		return { sha256, checked: originals.length };
+	if (sha256 !== expectedHostSet)
+		throw new Error("CLAUDE_PASEO_WITHDRAWAL_UNAVAILABLE");
+	const resolve =
+		conversationDeployment.createProductionConversationRuntimeResolverV2({
+			workload,
+			signing,
+			serviceToken,
+			withdrawalValidUntil: validUntil,
+			...(manualInstallationBootstrap
+				? { connectionInstallBootstrap: manualInstallationBootstrap }
+				: {}),
+		});
+	for (const { state, registeredRuntime } of originals) {
+		signal.throwIfAborted();
+		const sandbox = state.sandbox;
+		await resolve({
+			agentId: sandbox.agentId,
+			conversationId: sandbox.sessionId,
+			principal: sandbox.principal,
+			sessionGeneration: sandbox.generation,
+			signal,
+			purpose: "control",
+			command: "session.status",
+			workload: null,
+			sandboxResource: state,
+			registeredRuntime,
+			...(state.controlSource ? { archiveRecovery: true as const } : {}),
+		});
+	}
+	if (JSON.stringify(originals) !== JSON.stringify(await read()))
+		throw new Error("CLAUDE_PASEO_WITHDRAWAL_UNAVAILABLE");
+	return { sha256, checked: originals.length };
+}
+
 export async function createPlatformConversationWorkerOptionsV2(
 	signal: AbortSignal,
 ) {
@@ -1861,6 +2034,9 @@ export async function createPlatformNativeMetadataGatewayOptionsV1(
 ) {
 	signal.throwIfAborted();
 	if (!nativeMetadataGateway) return undefined;
+	let candidateApp: Awaited<
+		ReturnType<typeof prepare>
+	>["workload"]["candidateDecisionApp"];
 	let pageDirectory: ConversationRuntimeOptionsV2["directory"] | undefined;
 	let defaultRuntimeTarget:
 		| Parameters<
@@ -1870,6 +2046,7 @@ export async function createPlatformNativeMetadataGatewayOptionsV1(
 	if (process.env.PLATFORM_DATABASE_URL) {
 		const deployment = await prepare(signal);
 		pageDirectory = deployment.conversation.directory;
+		candidateApp = deployment.workload.candidateDecisionApp;
 		defaultRuntimeTarget = {
 			workload: deployment.workload,
 			resolveConversationRuntimeHost:
@@ -1885,7 +2062,7 @@ export async function createPlatformNativeMetadataGatewayOptionsV1(
 				}),
 		};
 	}
-	return createPlatformNativeMetadataGatewayAssemblyV1({
+	const gateway = createPlatformNativeMetadataGatewayAssemblyV1({
 		serviceToken,
 		namespace: process.env.PLATFORM_WORKER_NAMESPACE,
 		signing,
@@ -1911,6 +2088,17 @@ export async function createPlatformNativeMetadataGatewayOptionsV1(
 					}
 				: nativeMetadataGateway,
 	});
+	if (!gateway || !candidateApp) return gateway;
+	const app = candidateApp;
+	return {
+		...gateway,
+		app: {
+			fetch: (request: Request) =>
+				new URL(request.url).pathname === previewCandidateDecisionPath
+					? app.fetch(request)
+					: gateway.app.fetch(request),
+		},
+	};
 }
 
 export async function createPlatformRuntimeModelDirectoryOptionsV1(

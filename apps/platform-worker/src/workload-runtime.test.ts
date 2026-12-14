@@ -28,6 +28,7 @@ import {
 import { createOciImageRegistryAdapterV1 } from "@agent-infra/image-registry";
 import {
 	adoptTemplateValidationV2,
+	claudePaseoScopeIdentityV1,
 	createDeploymentModelCatalogAdapterV1,
 	createFakeModelAccessValidatorV1,
 	createFakeModelCatalogAdapterV1,
@@ -5650,6 +5651,361 @@ describe("full-key execution capacity", () => {
 			),
 		).toBe(false);
 	});
+	it("freezes the measured Paseo binding on the named Claude Workload", async () => {
+		const original = standardModelConfiguration();
+		assert(original.source.kind === "standard" && original.modelConfiguration);
+		const configuration = decodeAgentConfigurationRecordV3({
+			...original,
+			schemaVersion: 3,
+			revision: 7,
+			source: { ...original.source, templateId: "claude" },
+			modelConfiguration: {
+				...original.modelConfiguration,
+				options: original.modelConfiguration.options.map(
+					({ credential: _, ...option }) => option,
+				),
+			},
+		});
+		const policy = {
+			...workloadTestPolicy,
+			namespace: "agent-infra-preview-p2",
+		};
+		const binding = {
+			templateId: "claude",
+			driver: "claude",
+			protocol: "anthropic-messages-v1",
+			imageDigest: capacity.imageDigest,
+		} as const;
+		const browser = {
+			schemaVersion: 1,
+			capabilityVersion: 1,
+			operations: ["navigate"],
+			policy: {
+				allowedOrigins: ["https://browser.example.test/"],
+				maxContexts: 1,
+				maxTabs: 1,
+				maxPages: 1,
+				maxViewportWidth: 1280,
+				maxViewportHeight: 720,
+				maxConcurrentActions: 1,
+				maxDownloads: 0,
+				maxDownloadBytes: 0,
+				maxUploadBytes: 0,
+				maxScreenshotBytes: 1024,
+				maxBrowserDurationMs: 60_000,
+				maxRetainedProfileBytes: 100_000,
+				navigationTimeoutMs: 15_000,
+				actionTimeoutMs: 5_000,
+				requireSideEffectConfirmation: true,
+				allowUserHandoff: false,
+			},
+		} satisfies BrowserCapabilityDeclarationV1;
+		const registry = workloadRegistryFixture({
+			schemaVersion: 1,
+			interactionMode: "platform-adapter",
+			protocol: "acp",
+			service: { port: 8080 },
+			health: { path: "/healthz" },
+			capabilities: { attachments: true, modelSelection: true, browser },
+		});
+		const catalog = catalogFixture();
+		catalog.endpoints = catalog.endpoints.map((e) => ({
+			...e,
+			protocol: binding.protocol,
+			authentication: "api-key",
+		}));
+		const measured = {
+			...capacity,
+			resourceProfileRef: policy.resourceProfileRef,
+			resourceConfigurationHash: workloadResourceConfigurationHashV1(policy),
+		};
+		const scopedCapacity = {
+			...measured,
+			conformanceEvidenceHash: "d".repeat(64),
+		};
+		const uid = "12345678-abcd-1234-abcd-123456abcdef";
+		const f = fixture(
+			{
+				policy,
+				registry,
+				client: { ...fakeKubernetesApi().client, namespace: policy.namespace },
+				templateModelBindings: [binding],
+				runtimeModelVersion: 4,
+				modelCatalog: createFakeModelCatalogAdapterV1(catalog),
+				executionCapacityProfiles: [measured],
+				readStandardTemplateReleaseAuthority: async () => ({
+					outcome: "found",
+					authorizationRevision: "scope-a",
+					configurationRevision: 8,
+					source: {
+						...configuration.source,
+						kind: "standard",
+						templateId: "claude",
+					},
+				}),
+				claudePaseoCandidate: {
+					schemaVersion: 1,
+					imageRepository: "registry.example/preview/p2/agent-runtime-claude",
+					target: {
+						slot: "p2",
+						clusterUid: uid,
+						namespaceUid: uid,
+						installationId: uid,
+						agentId: configuration.agentId,
+						configurationRevision: 8,
+						templateId: "claude",
+						transport: "paseo-sdk-pod",
+						imageDigest: binding.imageDigest,
+						browserDeclarationSha256: createHash("sha256")
+							.update(JSON.stringify(browser))
+							.digest("hex"),
+					},
+					scope: {
+						schemaVersion: 1,
+						namespace: policy.namespace,
+						source: "b".repeat(40),
+						releaseRun: 123,
+						attempt: 1,
+						validUntil: Date.now() + 100_000,
+						userIds: ["owner-a"],
+					},
+					capacity: scopedCapacity,
+					preflight: "fixture",
+					validation: {},
+				},
+			},
+			{ configuration },
+		);
+		await f.tick(8);
+		f.roundTripState();
+		assert(
+			f.state?.verified,
+			JSON.stringify({
+				phase: f.state?.phase,
+				failure: f.state?.lastFailure,
+				code: f.state?.failureCode,
+				frozen: !!f.state?.candidate.modelProjection,
+			}),
+		);
+		expect(f.state.phase).toBe("ready");
+		expect(f.state.verified.executionCapacity).toEqual(scopedCapacity);
+		expect(
+			validateRuntimeModelProjectionV4(f.state.verified.modelProjection)
+				.standardTemplateBinding,
+		).toEqual({
+			...binding,
+			transport: "paseo-sdk-pod",
+			claudePaseoScope: claudePaseoScopeIdentityV1(
+				f.options.claudePaseoCandidate!,
+			),
+		});
+		expect(f.state.verified.configuration.revision).toBe(7);
+		expect(isWorkloadExecutionCapacityCurrentV1(f.options, f.state, 8)).toBe(
+			true,
+		);
+		expect(isWorkloadExecutionCapacityCurrentV1(f.options, f.state, 7)).toBe(
+			false,
+		);
+		const stale = fixture(
+			{
+				...f.options,
+				claudePaseoCandidate: {
+					...f.options.claudePaseoCandidate!,
+					target: {
+						...f.options.claudePaseoCandidate!.target,
+						configurationRevision: 7,
+					},
+				},
+			},
+			{ configuration },
+		);
+		await stale.tick(2);
+		expect(stale.writes).toHaveLength(0);
+		expect(stale.state?.candidate.modelProjection).toBeUndefined();
+		const removed = { ...f.options, claudePaseoCandidate: undefined };
+		expect(isWorkloadExecutionCapacityCurrentV1(removed, f.state)).toBe(false);
+		const runtime = createWorkloadRuntimeV1(removed);
+		expect(await runtime.deploymentBindingChanged?.(f.state)).toBe(true);
+		await expect(runtime.observeVerifiedControl(f.state)).resolves.toBe(
+			"healthy",
+		);
+		expect(
+			validateRuntimeModelProjectionV4(f.state.verified.modelProjection)
+				.standardTemplateBinding.transport,
+		).toBe("paseo-sdk-pod");
+		const originalCandidate = f.options.claudePaseoCandidate;
+		assert(originalCandidate);
+		const nextCandidate = {
+			...originalCandidate,
+			scope: {
+				...originalCandidate.scope,
+				attempt: originalCandidate.scope.attempt + 1,
+			},
+		};
+		const frozen = f.state;
+		let nativeReady: WorkloadReconciliationStateV1 | null = null;
+		for (const phase of ["ready", "failed"] as const) {
+			for (const candidate of [undefined, nextCandidate]) {
+				const next = fixture(
+					{ ...f.options, claudePaseoCandidate: candidate },
+					{
+						configuration,
+						state: { ...frozen, phase },
+					},
+				);
+				await next.tick(1);
+				expect(next.state?.phase).toBe("preflight");
+				expect(next.state?.verified).toEqual(frozen.verified);
+				await next.tick(8);
+				expect(next.state?.phase).toBe("ready");
+				if (!candidate) nativeReady = next.state;
+				expect(
+					validateRuntimeModelProjectionV4(
+						next.state?.verified?.modelProjection,
+					).standardTemplateBinding,
+				).toEqual(
+					candidate
+						? {
+								...binding,
+								transport: "paseo-sdk-pod",
+								claudePaseoScope: claudePaseoScopeIdentityV1(candidate),
+							}
+						: binding,
+				);
+			}
+		}
+		const rejected = fixture(
+			{ ...f.options, registry: rejectedRegistry() },
+			{ configuration },
+		);
+		const cleanupWithoutResources = {
+			createCore: createWorkloadReconciliationV1,
+			createRuntime: (options: WorkloadRuntimeOptionsV1) => ({
+				...createWorkloadRuntimeV1(options),
+				closeRoute: async () => {},
+				cleanup: async () => true,
+			}),
+		};
+		await rejected.tick(8, true, cleanupWithoutResources);
+		expect(rejected.state).toMatchObject({ phase: "failed", verified: null });
+		expect(rejected.state?.candidate.modelProjection).toBeUndefined();
+		const initialRevision = rejected.state?.revision;
+		await rejected.tick(12, true, cleanupWithoutResources);
+		expect(rejected.state?.revision).toBe(initialRevision);
+		Object.assign(rejected.options, {
+			registry,
+			claudePaseoCandidate: nextCandidate,
+		});
+		expect(
+			await createWorkloadRuntimeV1(
+				rejected.options,
+			).deploymentBindingChanged?.(rejected.state!),
+		).toBe(false);
+		await rejected.tick(9);
+		expect(rejected.state?.phase).toBe("ready");
+
+		assert(nativeReady);
+		const native = fixture(removed, { configuration, state: nativeReady });
+		expect(native.state?.phase).toBe("ready");
+		Object.assign(native.options, { claudePaseoCandidate: originalCandidate });
+		await native.tick(40, true, {
+			createCore: createWorkloadReconciliationV1,
+			createRuntime(options) {
+				return {
+					...createWorkloadRuntimeV1(options),
+					apply: async () => "pending",
+					closeRoute: async () => {},
+					cleanup: async () => true,
+					discardUnactivatedSecrets: async () => true,
+				};
+			},
+		});
+		expect(native.state?.phase).toBe("failed");
+		expect(native.state?.attemptedDeploymentBinding).toBe(
+			await createWorkloadRuntimeV1(
+				native.options,
+			).deploymentBindingFingerprint?.(native.state!),
+		);
+		Object.assign(native.options, { claudePaseoCandidate: undefined });
+		expect(
+			await createWorkloadRuntimeV1(native.options).deploymentBindingChanged?.(
+				native.state!,
+			),
+		).toBe(false);
+		await native.tick(9);
+		expect(native.state?.phase).toBe("ready");
+		expect(
+			validateRuntimeModelProjectionV4(native.state?.verified?.modelProjection)
+				.standardTemplateBinding,
+		).toEqual(binding);
+		const expired = fixture(
+			{
+				...f.options,
+				claudePaseoCandidate: {
+					...originalCandidate,
+					scope: { ...originalCandidate.scope, validUntil: Date.now() - 1 },
+				},
+			},
+			{ configuration },
+		);
+		await expired.tick(8, true, cleanupWithoutResources);
+		expect(expired.state).toMatchObject({ phase: "failed", verified: null });
+		expect(expired.state?.attemptedDeploymentBinding).toBeUndefined();
+		Object.assign(expired.options, { claudePaseoCandidate: undefined });
+		await expired.tick(1);
+		expect(expired.state?.phase).toBe("preflight");
+		await expired.tick(1);
+		expect(expired.state?.phase).toBe("closing");
+		expect(
+			validateRuntimeModelProjectionV4(expired.state?.candidate.modelProjection)
+				.standardTemplateBinding,
+		).toEqual(binding);
+
+		const deterministic = fixture(removed, {
+			configuration,
+			state: nativeReady,
+		});
+		Object.assign(deterministic.options, {
+			claudePaseoCandidate: originalCandidate,
+			registry: rejectedRegistry(),
+		});
+		await deterministic.tick(2);
+		expect(deterministic.state?.phase).toBe("rejected");
+		const rejectedRevision = deterministic.state?.revision;
+		await deterministic.tick(12, true, {
+			createCore: createWorkloadReconciliationV1,
+			createRuntime: (options) => ({
+				...createWorkloadRuntimeV1(options),
+				observe: async () => "healthy",
+				promote: async () => {},
+			}),
+		});
+		expect(deterministic.state?.revision).toBe(rejectedRevision);
+		expect(deterministic.state?.phase).toBe("rejected");
+		Object.assign(deterministic.options, {
+			claudePaseoCandidate: undefined,
+			registry,
+		});
+		await deterministic.tick(9, true, {
+			createCore: createWorkloadReconciliationV1,
+			createRuntime: (options) => ({
+				...createWorkloadRuntimeV1(options),
+				closeRoute: async () => {},
+				apply: async () => ({ uid: "native-recovered", generation: 1 }),
+				observe: async () => "healthy",
+				capabilities: async () => ({}),
+				activateSecrets: async () => "active",
+				promote: async () => {},
+			}),
+		});
+		expect(deterministic.state?.phase).toBe("ready");
+		expect(
+			validateRuntimeModelProjectionV4(
+				deterministic.state?.verified?.modelProjection,
+			).standardTemplateBinding,
+		).toEqual(binding);
+	});
+
 	it("persists approved SDK ACS and retained Native ECI capacity with Agent ECI and Session ACS", async () => {
 		const acsPolicy = {
 			...workloadTestPolicy,

@@ -28,6 +28,7 @@ import {
 	type GuardProfile,
 	type InputSlot,
 	type KubeObject,
+	previewInputPolicyContents,
 } from "./preview-input-guards.ts";
 import { isPreviewSlot, type PreviewSlot } from "./preview-slot.ts";
 
@@ -193,24 +194,12 @@ const namespaceRef = (name: string) => ({
 	metadata: { name },
 });
 
-function contents(object: KubeObject) {
-	const { metadata, status, ...payload } = structuredClone(object);
-	const match = payload.spec?.matchConstraints;
-	if (match?.matchPolicy === "Equivalent") delete match.matchPolicy;
-	for (const rule of match?.resourceRules ?? []) if (rule.scope === "*") delete rule.scope;
-	if (payload.spec) {
-		for (const field of ["namespaceSelector", "objectSelector"] as const) {
-			const constraints = match as Record<string, unknown> | undefined;
-			if (constraints?.[field] && isDeepStrictEqual(constraints[field], {})) delete constraints[field];
-		}
-	}
-	return payload;
-}
+
 type VerifyBrowserSite = (slot: PreviewSlot) => void;
 type VerifiedBrowserSiteProfile = (slot: PreviewSlot) => GuardProfile | undefined;
 
 function policyContents(object: KubeObject, verifySite: VerifyBrowserSite) {
-	const actual = contents(object);
+	const actual = previewInputPolicyContents(object);
 	const seen = new Set<PreviewSlot>();
 	if (actual.spec?.matchConditions) {
 		actual.spec.matchConditions = actual.spec.matchConditions.filter((condition) => {
@@ -235,7 +224,7 @@ function verifyOwned(object: KubeObject, expected: KubeObject, slot: InputSlot, 
 		requireValue(object.metadata.annotations?.[key] === value, codes.drift);
 	if (expected.kind === "Namespace") return;
 	const actual = expected.kind === "ValidatingAdmissionPolicy"
-		? policyContents(object, verifySite) : contents(object);
+		? policyContents(object, verifySite) : previewInputPolicyContents(object);
 	if (expected.kind === "ClusterRole" && expected.metadata.name === namespaceFor(slot) + "-deployer" &&
 		"rules" in actual && Array.isArray(actual.rules)) {
 		const baseline = actual.rules.filter((rule) => !isDeepStrictEqual(rule, browserSiteDeployerRule));
@@ -250,7 +239,7 @@ function verifyOwned(object: KubeObject, expected: KubeObject, slot: InputSlot, 
 		delete actual.data;
 		delete actual.immutable;
 	}
-	requireValue(isDeepStrictEqual(actual, contents(expected)), codes.drift);
+	requireValue(isDeepStrictEqual(actual, previewInputPolicyContents(expected)), codes.drift);
 }
 
 function routeLegacy(base: KubeObject, slots: InputSlot[], profile: Adapter["profile"]) {
@@ -279,7 +268,7 @@ function legacyState(target: Target, io: Adapter, verifySite: VerifiedBrowserSit
 	requireValue(
 		current?.metadata.uid === target.legacyUid &&
 			liveBinding &&
-			isDeepStrictEqual(contents(liveBinding), contents(binding)),
+			isDeepStrictEqual(previewInputPolicyContents(liveBinding), previewInputPolicyContents(binding)),
 		codes.drift,
 	);
 	const active = current.metadata.annotations?.[routeAnnotation];
@@ -297,7 +286,7 @@ function legacyState(target: Target, io: Adapter, verifySite: VerifiedBrowserSit
 	// A pending private-main change cannot alter another slot's installed predicates.
 	const profile = (slot: InputSlot) =>
 		slot === target.profile.slot ? target.profile : registered.get(slot) ?? io.profile(slot);
-	requireValue(isDeepStrictEqual(actual, contents(routeLegacy(base, slots, profile))), codes.drift);
+	requireValue(isDeepStrictEqual(actual, previewInputPolicyContents(routeLegacy(base, slots, profile))), codes.drift);
 	const selected = [...new Set([...slots, target.profile.slot])].sort();
 	return {
 		current,

@@ -11,6 +11,10 @@ import {
 	StandardTemplateReleaseApplyAllResponseV2Schema,
 	StandardTemplateReleaseApplyResponseV1Schema,
 } from "./pilot/template-release.ts";
+import {
+	parsePreviewCandidateDecisionRequestV1,
+	previewCandidateDecisionPath,
+} from "./runtime/preview-candidate-decision.ts";
 
 const generatorPath = fileURLToPath(new URL("./generate.mjs", import.meta.url));
 const schemaNames = [
@@ -33,6 +37,34 @@ function generate() {
 }
 
 describe("standard contract artifacts", () => {
+	it("publishes the same candidate decision messages that the internal handler accepts", () => {
+		const api = JSON.parse(generate()).previewCandidateDecisionOpenapi;
+		expect(api.openapi).toBe("3.1.0");
+		expect(api.security).toEqual([{ PreviewCandidateApiBearer: [] }]);
+		const post = api.paths[previewCandidateDecisionPath].post;
+		const matches = new Ajv2020({ strictTuples: false }).compile(
+			post.requestBody.content["application/json"].schema,
+		);
+		const id = "12345678-abcd-1234-abcd-123456abcdef";
+		const acquire = {
+			action: "acquire",
+			instance: id,
+			process: id,
+			decision: id,
+			issuedAt: 1000,
+			operation: "execution.renew",
+		};
+		for (const [body, valid] of [
+			[acquire, true],
+			[{ ...acquire, action: "release", token: id }, true],
+			[{ ...acquire, action: "release" }, false],
+			[{ ...acquire, token: id }, false],
+			[{ ...acquire, issuedAt: 0 }, false],
+		] as const) {
+			expect(parsePreviewCandidateDecisionRequestV1(body).success).toBe(valid);
+			expect(matches(body)).toBe(valid);
+		}
+	}, 30_000);
 	it("publishes the exact Task C path/schema set with Bearer authentication", () => {
 		const document = JSON.parse(generate()).pilotBrowserOpenapi;
 		expect(

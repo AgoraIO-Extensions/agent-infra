@@ -188,6 +188,21 @@ test("status reports the deployed source, active revision and live ready replica
 	assert.equal(calls.filter((c) => c.includes("/status")).length, 5);
 	assert.doesNotMatch(JSON.stringify(result), /PRIVATE-CANARY|ns-id/);
 });
+test("status publishes the installed run independently of the later verifier", (t) => {
+	const data = {
+		...secret.data,
+		installedRunId: field("42"),
+		installedAttempt: field("3"),
+	};
+	const recovered = run(t, {
+		namespace,
+		secret: { ...secret, data },
+		names,
+	}).result;
+	assert.match(recovered.sourceRun, /runs\/42\/attempts\/3$/u);
+	assert.match(recovered.verificationRun, /runs\/43\/attempts\/2$/u);
+});
+
 test("missing or pending state and terminating namespaces do not advertise availability", (t) => {
 	for (const record of [
 		undefined,

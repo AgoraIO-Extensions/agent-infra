@@ -64,6 +64,7 @@ function requireWecomConfiguration(
 
 /** Shares one channel authority instance with the Conversation Worker. */
 export function createWecomDeploymentCoordinatorV1(options: {
+	readonly candidateAgentId?: string;
 	readonly databaseUrl: string;
 	readonly configuration: unknown;
 	readonly employeeAuthority?: EmployeeAuthority;
@@ -101,6 +102,7 @@ export function createWecomDeploymentCoordinatorV1(options: {
 			try {
 				const started = createPlatformWecomWorkerV1({
 					...configuration,
+					candidateAgentId: options.candidateAgentId,
 					databaseUrl: options.databaseUrl,
 					sessionSandboxReserves: options.sessionSandboxReserves,
 					workspaceCheckpointProfile: options.workspaceCheckpointProfile,

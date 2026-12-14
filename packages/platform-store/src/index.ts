@@ -280,7 +280,10 @@ export {
 	type SessionOwnerSecretReferenceV1,
 } from "./session-owner-secrets.ts";
 export type { SessionSandboxWorkerPolicyV1 } from "./session-sandbox.js";
-export { requestSessionSandboxResume } from "./session-sandbox.js";
+export {
+	readClaudePaseoWithdrawalSessionsV1,
+	requestSessionSandboxResume,
+} from "./session-sandbox.js";
 export {
 	openPostgresSessionSandboxImageReaderV1,
 	type SessionSandboxImageProjectionInputV1,

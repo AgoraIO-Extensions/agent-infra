@@ -522,19 +522,31 @@ export function installedManifestImages(manifests: unknown, sourceSha: string, s
 }
 
 // Read only the producer named by the installed revision. Recovery never starts a build.
-export function installedPreviewRelease(output: string, state: { sourceRun: string; sourceSha: string; branchSha256: string }, env: NodeJS.ProcessEnv, actions = github(env)) {
+export function installedPreviewRelease(output: string, state: { sourceRun: string; verificationRun?: string; sourceSha: string; branchSha256: string }, env: NodeJS.ProcessEnv, actions = github(env)) {
 	const { mainSha } = protectedExecutor(output, env);
-	const match = /^https:\/\/github\.com\/AgoraIO-Extensions\/agent-infra\/actions\/runs\/([1-9]\d*)\/attempts\/([1-9]\d*)$/u.exec(state.sourceRun);
-	assert(match && sha40.test(state.sourceSha) && /^[0-9a-f]{64}$/u.test(state.branchSha256), "PREVIEW_INSTALLED_SOURCE_INVALID");
-	const runId = Number(match[1]);
-	const attempt = Number(match[2]);
-	assert(positive(runId) && positive(attempt), "PREVIEW_INSTALLED_SOURCE_INVALID");
+	assert(sha40.test(state.sourceSha) && /^[0-9a-f]{64}$/u.test(state.branchSha256), "PREVIEW_INSTALLED_SOURCE_INVALID");
 	const slot = previewSlot(JSON.parse(readFileSync(env.GITHUB_EVENT_PATH!, "utf8")).inputs?.slot);
 	const definition = workflow(actions, "deploy-preview.yml", "Deploy preview", "workflow_dispatch", `deploy-preview | ${slot} | deploy`);
-	const run: Run = actions.api(`actions/runs/${runId}/attempts/${attempt}`);
-	assert(trusted(run, definition) && run.id === runId && run.run_attempt === attempt &&
-		run.status === "completed" && run.conclusion === "success", "PREVIEW_INSTALLED_PRODUCER_INVALID");
-	if (run.head_sha !== mainSha) assertSourceOnMain(actions.api(`compare/${run.head_sha}...${mainSha}`));
+	const readCompleted = (url: string) => {
+		const match = /^https:\/\/github\.com\/AgoraIO-Extensions\/agent-infra\/actions\/runs\/([1-9]\d*)\/attempts\/([1-9]\d*)$/u.exec(url);
+		assert(match, "PREVIEW_INSTALLED_SOURCE_INVALID");
+		const runId = Number(match[1]);
+		const attempt = Number(match[2]);
+		assert(positive(runId) && positive(attempt), "PREVIEW_INSTALLED_SOURCE_INVALID");
+		const run: Run = actions.api(`actions/runs/${runId}/attempts/${attempt}`);
+		assert(trusted(run, definition) && run.id === runId && run.run_attempt === attempt &&
+			run.status === "completed", "PREVIEW_INSTALLED_PRODUCER_INVALID");
+		if (run.head_sha !== mainSha) assertSourceOnMain(actions.api(`compare/${run.head_sha}...${mainSha}`));
+		return run;
+	};
+	const run = readCompleted(state.sourceRun);
+	const verified = state.verificationRun ? readCompleted(state.verificationRun) : run;
+	// The installed job can finish unsuccessfully after writing Helm. The
+	// independently verified slot and the original successful Prepare still fence recovery.
+	assert(verified.conclusion === "success" && (run.conclusion === "success" ||
+		(state.verificationRun && state.verificationRun !== state.sourceRun &&
+			["failure", "cancelled", "timed_out"].includes(run.conclusion ?? ""))),
+		"PREVIEW_INSTALLED_PRODUCER_INVALID");
 	const name = `preview-release-${installedPrepareAttempt(run, definition, actions)}`;
 	const listed = artifacts(actions, run);
 	assert(listed.some(item => item.name === name && !item.expired), "PREVIEW_INSTALLED_RELEASE_MISSING");

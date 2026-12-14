@@ -6,8 +6,10 @@ import {
 } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { isAbsolute } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { registeredSessionPodToken } from "@agent-infra/agent-runtime";
 import {
+	BrowserReleaseCandidateV1Schema,
 	PI_BROWSER_SESSION_READINESS_TIMEOUT_MS,
 	WorkloadReadinessGrantClaimsV1Schema,
 	WorkloadReadinessGrantClaimsV2Schema,
@@ -27,11 +29,14 @@ import { createOciImageRegistryAdapterV1 } from "@agent-infra/image-registry";
 import {
 	createDeploymentModelCatalogAdapterV1,
 	createModelAccessValidatorV1,
+	readClaudePaseoCandidateBindingV1,
 	validateStandardTemplateModelBindingsV1,
 } from "@agent-infra/model-catalog";
 import {
 	captureConnectionConsumerRegistrationPolicyV1,
 	parseEvaluationAnalysisPolicyV1,
+	parseWorkloadExecutionCapacityV1,
+	workloadResourceConfigurationHashV1,
 } from "@agent-infra/platform-core";
 import { createWorkloadSecretKeyringDecryptorV1 } from "@agent-infra/secret-store/worker";
 import { KubeConfig } from "@kubernetes/client-node";
@@ -287,6 +292,31 @@ export async function createProductionWorkloadWorkerOptionsV1(
 			...(input.browserBinding ? { browserBinding: input.browserBinding } : {}),
 		});
 		signal.throwIfAborted();
+		const roleDirectory = "file:///var/run/agent-infra/deployment/";
+		const claudePaseoCandidate =
+			await readClaudePaseoCandidateBindingV1(roleDirectory);
+		if (claudePaseoCandidate) {
+			const { target, scope, capacity } = claudePaseoCandidate;
+			const raw = BrowserReleaseCandidateV1Schema.parse(
+				JSON.parse(
+					await readFile(
+						new URL("browser-conformance-candidate.json", roleDirectory),
+						"utf8",
+					),
+				),
+			);
+			const approved = parseWorkloadExecutionCapacityV1(capacity);
+			if (
+				scope.namespace !== input.policy.namespace ||
+				!isDeepStrictEqual(raw, { ...scope, claudePaseo: target }) ||
+				approved.imageDigest !== target.imageDigest ||
+				approved.resourceProfileRef !== input.policy.resourceProfileRef ||
+				approved.maximumConcurrentExecutions !== 1 ||
+				approved.resourceConfigurationHash !==
+					workloadResourceConfigurationHashV1(input.policy)
+			)
+				throw new Error("CLAUDE_PASEO_CANDIDATE_BINDING_INVALID");
+		}
 		return {
 			databaseUrl: input.databaseUrl,
 			...(connectionConsumerRegistration !== undefined
@@ -306,10 +336,13 @@ export async function createProductionWorkloadWorkerOptionsV1(
 			readStandardBrowserRelease: createStandardBrowserReleaseAdmission(
 				"file:///var/run/agent-infra/deployment/",
 				input.policy.namespace,
+				Date.now,
+				claudePaseoCandidate,
 			),
 			admissionPolicyRef: input.admissionPolicyRef,
 			registrySubjectRef: input.registrySubjectRef,
 			templateModelBindings,
+			claudePaseoCandidate,
 			singleAgentReadiness: input.singleAgentReadiness,
 			singleAgentTemplateRelease: await readInstalledWorkerTemplateReleaseV1(
 				input.singleAgentTemplateRelease,
@@ -451,7 +484,14 @@ export function createWorkloadRuntimeProbeV1(options: {
 							input.browserBinding.imageDigest !== input.imageDigest)
 					)
 						throw new Error();
+					const candidateDecision =
+						request.schemaVersion === 1 &&
+						request.browserRelease?.kind === "standard" &&
+						request.browserRelease.candidateUserId
+							? input.candidateReadinessDecision
+							: undefined;
 					phase = "authorization";
+					candidateDecision?.assertCurrent();
 					const authorization =
 						request.schemaVersion === 2
 							? await options.authorization.authorizeV2?.({ request }, signal)
@@ -487,6 +527,12 @@ export function createWorkloadRuntimeProbeV1(options: {
 						),
 					);
 					if (
+						archive?.minimumIssuedAt !== undefined &&
+						(!Number.isSafeInteger(archive.minimumIssuedAt) ||
+							claims.issuedAt < archive.minimumIssuedAt)
+					)
+						throw new Error();
+					if (
 						Object.entries(request).some(
 							([field, value]) =>
 								JSON.stringify(claims[field as keyof typeof claims]) !==
@@ -509,6 +555,7 @@ export function createWorkloadRuntimeProbeV1(options: {
 							);
 					}
 					phase = "transport";
+					const completeDecision = candidateDecision?.sent();
 					const response = await (options.fetch ?? inClusterRuntimeFetch)(
 						`${origin}${archive ? workloadReadinessV2Path : "/internal/runtime/v1/readiness"}`,
 						{
@@ -524,6 +571,7 @@ export function createWorkloadRuntimeProbeV1(options: {
 						},
 					);
 					const status = response.status;
+					if (status === 401 || status === 403) completeDecision?.();
 					if (Number.isInteger(status) && status >= 100 && status <= 599)
 						httpStatus = status;
 					if (httpStatus !== undefined)
@@ -585,6 +633,7 @@ export function createWorkloadRuntimeProbeV1(options: {
 								Date.now() >= claims.expiresAt)
 						)
 							throw new Error();
+						completeDecision?.();
 						return {
 							core: "passed" as const,
 							capabilities:

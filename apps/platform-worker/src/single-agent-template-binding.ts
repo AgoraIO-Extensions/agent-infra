@@ -4,7 +4,9 @@ import { isDeepStrictEqual } from "node:util";
 import { validateImageRegistryAdmissionResultV1 } from "@agent-infra/contracts/workload";
 import type { ImageRegistryAdapterV1 } from "@agent-infra/image-registry";
 import {
+	type ClaudePaseoCandidateBindingV1,
 	parseAdoptedTemplateValidationV2,
+	resolveClaudePaseoCandidateModelBindingV1,
 	type StandardTemplateModelBindingV1,
 	standardTemplateDefinitionsV1,
 	standardTemplateReadinessV1,
@@ -128,9 +130,23 @@ export async function recoverWorkerTemplateReleasesV1(
 }
 
 export interface WorkerTemplateBindingSourceV1 {
+	readonly readStandardTemplateReleaseAuthority?: (
+		input: Parameters<
+			PostgresAgentConfigurationQueryV1["readStandardTemplateReleaseAuthority"]
+		>[0],
+	) => Promise<
+		| { outcome: "unavailable" }
+		| {
+				outcome: "found";
+				configurationRevision: number;
+				runtimeRevision?: number;
+				source: { imageDigest: string };
+		  }
+	>;
 	readonly policy: { readonly namespace: string };
 	readonly templateModelBindings?: readonly StandardTemplateModelBindingV1[];
 	readonly singleAgentTemplateRelease?: WorkerSingleAgentTemplateReleaseV1;
+	readonly claudePaseoCandidate?: ClaudePaseoCandidateBindingV1;
 	readonly committedTemplateReleases?: ReadonlyMap<
 		string,
 		WorkerSingleAgentTemplateReleaseV1
@@ -206,11 +222,50 @@ function verifiedScopedBinding(
 	}
 }
 
-export function workerTemplateBindingsForAgentV1(
+/** A current Scope follows Agent configuration revisions, even when Runtime inputs are unchanged. */
+export async function readClaudePaseoConfigurationRevisionV1(
 	source: WorkerTemplateBindingSourceV1,
 	agentId: string,
 ) {
+	const candidate = source.claudePaseoCandidate;
+	if (candidate?.target.agentId !== agentId) return undefined;
+	try {
+		const current = await source.readStandardTemplateReleaseAuthority?.({
+			agentId,
+			templateId: candidate.target.templateId,
+			expiresAtMs: candidate.scope.validUntil,
+		});
+		if (
+			current?.outcome === "found" &&
+			current.source.imageDigest === candidate.target.imageDigest
+		)
+			return current.configurationRevision;
+	} catch {
+		// An unreadable current revision closes new candidate use.
+	}
+	return undefined;
+}
+
+export function workerTemplateBindingsForAgentV1(
+	source: WorkerTemplateBindingSourceV1,
+	agentId: string,
+	currentConfigurationRevision?: number,
+) {
 	const catalog = source.templateModelBindings ?? [];
+	if (source.claudePaseoCandidate?.target.agentId === agentId) {
+		const others = catalog.filter((binding) => binding.templateId !== "claude");
+		if (currentConfigurationRevision === undefined) return others;
+		try {
+			const scoped = resolveClaudePaseoCandidateModelBindingV1(
+				source.claudePaseoCandidate,
+				catalog,
+				{ agentId, revision: currentConfigurationRevision },
+			);
+			return scoped ? [...others, scoped] : others;
+		} catch {
+			return others;
+		}
+	}
 	let bindings = catalog;
 	for (const scope of [
 		source.committedTemplateReleases?.get(agentId),

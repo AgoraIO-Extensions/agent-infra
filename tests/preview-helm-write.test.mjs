@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import childProcess, { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
 	closeSync,
 	mkdirSync,
@@ -14,12 +15,17 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { parseAllDocuments, stringify } from "yaml";
+import { pack } from "../deploy/ack/preflight-results.ts";
+import { watchClaudePaseoSignerExit } from "../deploy/ack/preview-claude-paseo-withdrawal.ts";
 import { previewStepErrorCodes } from "../deploy/ack/preview-deploy.ts";
 import { applyPreviewHelm } from "../deploy/ack/preview-helm-write.ts";
 import { runPreviewNetworkPolicy } from "../deploy/ack/preview-networkpolicy.ts";
+import { previewSingleAgentRelease } from "../deploy/ack/preview-single-agent.ts";
 import { updateSlot } from "../deploy/ack/preview-slot-writer.ts";
 import { main as previewStatus } from "../deploy/ack/preview-status.ts";
 import { measurePreparedPreviewJobs } from "../deploy/ack/preview-template-preflight.ts";
+import { verifyPreviewWorkers } from "../deploy/ack/preview-verify.ts";
+import { workloadResourceConfigurationHashV1 } from "../packages/platform-core/src/workload-resource-configuration.ts";
 import {
 	networkPolicyDeploymentConfig,
 	previewPlatformAdmission,
@@ -100,7 +106,10 @@ function fixture(
 			}),
 		);
 	const prior = { ...provenance, runId: "41", sourceSha: "8".repeat(40) };
-	const hadFixture = Boolean(priorFixture && priorFixture !== "omitted");
+	const verifiedWithdrawal = priorFixture === "verified-withdrawal";
+	const hadFixture = Boolean(
+		priorFixture && priorFixture !== "omitted" && !verifiedWithdrawal,
+	);
 	let fixtureActive = hadFixture && priorFixture !== "revoked";
 	saveMarker(
 		priorFixture
@@ -108,6 +117,12 @@ function fixture(
 					...prior,
 					state: "deployed",
 					revision: "2",
+					...(verifiedWithdrawal && {
+						runId: "40",
+						attempt: "2",
+						installedRunId: prior.runId,
+						installedAttempt: prior.attempt,
+					}),
 					...(hadFixture && {
 						browserSite: JSON.stringify({ fixture: priorFixture }),
 					}),
@@ -177,7 +192,7 @@ function fixture(
 				manifestPath: work + "/manifest",
 				valuesArgs: ["-f", `values-${id}.yaml`],
 				documents: [],
-				values: { values: { deploymentRelease: release } },
+				values: { values: { deploymentRelease: release, configuration: {} } },
 			};
 		},
 		retireBrowserSite(targetNamespace, targetUid) {
@@ -290,8 +305,8 @@ function fixture(
 					if (tool === "gh" && priorFixture)
 						return JSON.stringify({
 							status: "completed",
-							id: Number(prior.runId),
-							run_attempt: Number(prior.attempt),
+							id: verifiedWithdrawal ? 40 : Number(prior.runId),
+							run_attempt: verifiedWithdrawal ? 2 : Number(prior.attempt),
 							repository: { full_name: repository },
 							head_repository: { full_name: repository },
 							path: ".github/workflows/deploy-preview.yml",
@@ -331,6 +346,12 @@ function fixture(
 		deployedPreviewRevision(target) {
 			assert.deepEqual(target, slot);
 			return 2;
+		},
+		verifyLivePreviewClaudePaseo() {
+			throw new Error("unexpected scoped candidate");
+		},
+		verifyPreviewClaudePaseoTarget() {
+			throw new Error("unexpected scoped candidate");
 		},
 		verifyPreviewWorkers(target, resolved, expected, live) {
 			assert.deepEqual(target, slot);
@@ -422,10 +443,11 @@ function fixture(
 			if (failure === "fixture upgrade failure") {
 				if (priorFixture) {
 					assert.equal(fixtureActive, false);
-					history[0].status = "superseded";
+					const prior = history.at(-1);
+					prior.status = "superseded";
 					history.push(
-						{ revision: 3, status: "failed" },
-						{ revision: 4, status: "deployed" },
+						{ revision: prior.revision + 1, status: "failed" },
+						{ revision: prior.revision + 2, status: "deployed" },
 					);
 				}
 				throw Error(failure);
@@ -455,6 +477,9 @@ esac
 	t.after(() => closeSync(log));
 	return {
 		sourceSha,
+		release,
+		slot,
+		kube,
 		phase,
 		fixtureActive: () => fixtureActive,
 		marker: () => JSON.parse(readFileSync(markerFile, "utf8")),
@@ -466,7 +491,7 @@ esac
 				PATH: `${work}:${process.env.PATH}`,
 				KUBERNETES_OIDC_AUDIENCE: "test-audience",
 			}),
-		run: (overrides = {}) =>
+		run: (overrides = {}, inputOverrides = {}) =>
 			applyPreviewHelm(
 				{
 					slot,
@@ -495,11 +520,506 @@ esac
 								if (phase.includes(boundary)) throw Error(failure);
 							}
 						: undefined,
+					...inputOverrides,
 				},
 				{ ...io, ...overrides },
 			),
 	};
 }
+
+test("withdrawal records actual termination of the old signer Pod and container", async (t) => {
+	const work = mkdtempSync(join(tmpdir(), "preview-signer-exit-"));
+	t.after(() => rmSync(work, { recursive: true, force: true }));
+	const binary = join(work, "kubectl");
+	const record = {
+		scope: { namespace: "agent-infra-preview-p2" },
+		worker: {
+			uid: "old-pod",
+			name: "worker-abc",
+			containerId: "containerd://old",
+		},
+	};
+	const env = { ...process.env, PATH: `${work}:${process.env.PATH}` };
+	const observed = "2026-12-01T00:00:00Z";
+	const watch = (lines) => {
+		writeFileSync(
+			binary,
+			`#!/bin/sh
+cat <<'PODS'
+${lines.join("\n")}
+PODS
+`,
+			{ mode: 0o700 },
+		);
+		return watchClaudePaseoSignerExit(record, "offline-kubeconfig", env).result;
+	};
+	const misleading = [
+		`new-pod\tSucceeded\tcontainerd://old\t${observed}`,
+		`old-pod\tSucceeded\tcontainerd://replacement\t${observed}`,
+		`old-pod\tRunning\tcontainerd://old\t${observed}`,
+		"old-pod\tFailed\t\t",
+	];
+	assert.equal(await watch(misleading), undefined);
+	assert.equal(
+		await watch([
+			...misleading,
+			`old-pod\tSucceeded\tcontainerd://old\t${observed}`,
+		]),
+		observed,
+	);
+});
+
+for (const resume of [false, "before write", "after atomic rollback"]) {
+	test(`Claude withdrawal ${resume ? `resumes ${resume}` : "first upgrades with the production wrapper"}`, async (t) => {
+		const f = fixture(t, "p2", "", undefined, "omitted");
+		const source = { branch: "topic/helm-fence", sourceSha: f.sourceSha };
+		const priorRevision = resume === "after atomic rollback" ? 4 : 2;
+		const nextRevision = priorRevision + 1;
+		const origin = { ...source, slot: "p2", runId: "42", attempt: "1" };
+		const bytes = Buffer.from("fixture evidence");
+		const file = bytes.toString("base64");
+		const files = Object.fromEntries(
+			["codex", "claude", "opencode", "pi"].flatMap((id) => [
+				["api/template-validation-" + id + ".json", file],
+				["evidence/template-validation/" + id + "/preflight.json", file],
+				["evidence/template-validation/" + id + "/candidate.json", file],
+			]),
+		);
+		files["worker/execution-capacity-profiles.json"] = file;
+		files[
+			"evidence/capacity/" +
+				createHash("sha256").update(bytes).digest("hex") +
+				".json"
+		] = file;
+		const record = {
+			scope: {
+				namespace: "agent-infra-preview-p2",
+				claudePaseo: { namespaceUid: "test-uid" },
+				validUntil: 1234,
+			},
+			target: source,
+			writer: { runId: resume ? "41" : "42", attempt: "1" },
+			revision: 3,
+			priorRevision: 2,
+			archive: pack(
+				{ source: f.sourceSha, capacity: "c".repeat(64), files },
+				[],
+			),
+			manifestSha256: createHash("sha256").update("").digest("hex"),
+		};
+		const original = {
+			deploymentRelease: f.release,
+			configuration: {
+				worker: { "browser-conformance-candidate.json": "original" },
+			},
+		};
+		let upgraded = false;
+		const sealed = "b".repeat(64);
+		const helm = (args) => {
+			if (args[0] === "list") return "agent-infra";
+			if (args[0] === "history")
+				return JSON.stringify(
+					upgraded
+						? [
+								{ status: "superseded", revision: 2 },
+								{ status: "deployed", revision: nextRevision },
+							]
+						: priorRevision === 4
+							? [
+									{ status: "superseded", revision: 2 },
+									{ status: "failed", revision: 3 },
+									{ status: "deployed", revision: 4 },
+								]
+							: [{ status: "deployed", revision: 2 }],
+				);
+			if (args[1] === "values") {
+				return JSON.stringify(
+					upgraded
+						? {
+								previewSlot: origin,
+								deploymentRelease: measuredRelease,
+								deploymentPreflightResults: record.archive,
+							}
+						: original,
+				);
+			}
+			if (args[1] === "manifest") return "deployed manifest";
+			f.phase.push(args[0]);
+			if (args[0] === "upgrade") {
+				const archiveArgument = args.find((value) =>
+					value.startsWith("deploymentPreflightResults="),
+				);
+				assert.equal(
+					readFileSync(archiveArgument.split("=")[1], "utf8"),
+					record.archive,
+				);
+				upgraded = true;
+			}
+			return "";
+		};
+		let measuredRelease = f.release;
+		const rollout = await f.run(
+			{
+				previewSingleAgentRelease,
+				readPendingClaudePaseoWithdrawal: () => (resume ? record : undefined),
+				readInstalledClaudePaseoScope: (values) =>
+					values?.configuration?.worker?.["browser-conformance-candidate.json"],
+				captureClaudePaseoWithdrawal: ({ priorRevision }) => ({
+					...record,
+					priorRevision,
+					revision: priorRevision + 1,
+				}),
+				watchClaudePaseoSignerExit: () => ({
+					result: Promise.resolve("2026-12-01T00:00:00Z"),
+					stop() {},
+				}),
+				readClaudePaseoWithdrawalHosts: () => sealed,
+				deployedPreviewRevision: () =>
+					upgraded ? nextRevision : priorRevision,
+				measurePreviewTemplatePreflight: ({ release, work }) => {
+					assert.equal(
+						resume,
+						false,
+						"a resumed write reuses original model evidence",
+					);
+					measuredRelease = release;
+					const archivePath = join(work, "measured");
+					writeFileSync(archivePath, record.archive);
+					return archivePath;
+				},
+				verifyPreviewPreflight(_slot, rev) {
+					assert.equal(rev, nextRevision);
+				},
+				updateSlot(phase, _ns, _release, env, _executor, _version, revision) {
+					if (phase === "values") return { previewSlot: origin };
+					f.phase.push(phase);
+					if (phase === "helm-start")
+						assert.deepEqual(
+							JSON.parse(env.AGENT_INFRA_PREVIEW_WITHDRAWAL),
+							record,
+						);
+					if (phase === "withdrawal-prepare")
+						assert.deepEqual(JSON.parse(env.AGENT_INFRA_PREVIEW_WITHDRAWAL), {
+							...record,
+							priorRevision,
+							revision: nextRevision,
+							installationWriter: { runId: "42", attempt: "1" },
+						});
+					if (phase === "reconcile") {
+						assert.equal(revision, nextRevision);
+						assert.equal(env.AGENT_INFRA_PREVIEW_WITHDRAWAL_HOSTS, sealed);
+					}
+					return phase;
+				},
+			},
+			{ helm },
+		);
+		assert.deepEqual(rollout, {
+			revision: nextRevision,
+			sourceSha: f.sourceSha,
+		});
+		assert.deepEqual(
+			f.phase.filter((event) =>
+				[
+					"helm-start",
+					"withdrawal-resume",
+					"withdrawal-prepare",
+					"upgrade",
+					"withdrawal-exit",
+					"test",
+					"withdrawal-targets",
+					"reconcile",
+				].includes(event),
+			),
+			[
+				...(resume
+					? ["withdrawal-resume", "withdrawal-prepare"]
+					: ["helm-start"]),
+				"upgrade",
+				"withdrawal-exit",
+				"test",
+				"withdrawal-targets",
+				"reconcile",
+			],
+		);
+	});
+}
+
+test("pending Claude Paseo withdrawal resumes only the installed revision and sealed originals", async (t) => {
+	const f = fixture(t, "p2");
+	const origin = {
+		slot: "p2",
+		branch: "topic/helm-fence",
+		sourceSha: f.sourceSha,
+		runId: "41",
+		attempt: "1",
+	};
+	const sealed = "b".repeat(64);
+	const capacity = {
+		schemaVersion: 1,
+		resourceProfileRef: "fixture",
+		resources: {
+			requests: { cpu: "500m", memory: "1Gi" },
+			limits: { cpu: "1", memory: "2Gi" },
+		},
+		storageSize: "2Gi",
+		storageClassName: "fixture-storage",
+	};
+	const digest = `sha256:${"d".repeat(64)}`;
+	const profiles = [
+		{
+			imageDigest: digest,
+			resourceProfileRef: capacity.resourceProfileRef,
+			resourceConfigurationHash: workloadResourceConfigurationHashV1(capacity),
+		},
+	];
+	const encode = (value) =>
+		Buffer.from(JSON.stringify(value)).toString("base64");
+	const evidence = encode({ synthetic: true });
+	const evidenceSha = createHash("sha256")
+		.update(Buffer.from(evidence, "base64"))
+		.digest("hex");
+	const files = Object.fromEntries(
+		["claude", "codex", "opencode", "pi"].flatMap((id) => [
+			[`api/template-validation-${id}.json`, evidence],
+			[`evidence/template-validation/${id}/preflight.json`, evidence],
+			[`evidence/template-validation/${id}/candidate.json`, evidence],
+		]),
+	);
+	files["worker/execution-capacity-profiles.json"] = encode({ profiles });
+	files[`evidence/capacity/${evidenceSha}.json`] = evidence;
+	const archive = pack(
+		{ files, source: f.sourceSha, capacity: evidenceSha },
+		[],
+	);
+	const sourceRepos = "ghcr.io/agoraio-extensions/agent-infra/";
+	const manifest = (roles) => ({
+		schemaVersion: 1,
+		commitSha: f.sourceSha,
+		platform: "linux/amd64",
+		images: Object.fromEntries(
+			Object.entries(roles).map(([role, name]) => [
+				role,
+				{ repository: sourceRepos + name, digest },
+			]),
+		),
+	});
+	const installedRelease = {
+		source: { ...f.release.source, releaseRun: 81, attempt: 2 },
+		manifests: {
+			"platform-amd64": manifest({
+				web: "web",
+				platformApi: "platform-api",
+				platformWorker: "platform-worker",
+				enterpriseDirectorySync: "enterprise-directory-sync",
+			}),
+			"runtime-host": manifest({
+				runtimeHost: "agent-runtime-host",
+				customBase: "custom-agent-base",
+			}),
+			"templates-amd64": manifest({
+				claude: "agent-runtime-claude",
+				pi: "agent-runtime-pi",
+				opencode: "agent-runtime-opencode",
+				codex: "agent-runtime-codex",
+			}),
+		},
+	};
+	const laneFile = join(f.slot.laneRoot, "environments/p2/lane.json");
+	const lane = JSON.parse(readFileSync(laneFile, "utf8"));
+	const prefix = "registry.example.test/agent-infra";
+	lane.images = {
+		...lane.images,
+		pullPrefix: prefix,
+		releasePullPrefix: prefix + "/preview/p2",
+		retainedTemplateReleases: [],
+	};
+	lane.standardTemplateRegistry = {
+		repositories: ["agent-infra/agent-runtime-claude"],
+	};
+	writeFileSync(laneFile, JSON.stringify(lane));
+	const workerDirectory = join(f.slot.laneRoot, ".secrets/p2/config/worker");
+	mkdirSync(workerDirectory, { recursive: true });
+	writeFileSync(
+		join(workerDirectory, "session-capacity.json"),
+		JSON.stringify(capacity),
+		{ mode: 0o600 },
+	);
+	const workerSpec = {
+		containers: [
+			{
+				name: "platform-worker",
+				image: prefix + "/preview/p2/platform-worker@" + digest,
+			},
+		],
+	};
+	const installedManifest = JSON.stringify({
+		kind: "Deployment",
+		metadata: { name: "agent-infra-worker", namespace: lane.namespace },
+		spec: { template: { spec: workerSpec } },
+	});
+	const kube = (args, input) => {
+		if (
+			args[1] === "namespace" &&
+			args[2] === lane.namespace &&
+			args.includes("jsonpath={.metadata.uid}")
+		)
+			return "test-uid";
+		if (args[1] === "pods")
+			return JSON.stringify({
+				items: [
+					{
+						metadata: { name: "worker-pod", namespace: lane.namespace },
+						spec: workerSpec,
+						status: { conditions: [{ type: "Ready", status: "True" }] },
+					},
+				],
+			});
+		if (args[0] === "exec")
+			return JSON.stringify({
+				...capacity,
+				namespace: lane.namespace,
+				ingressClassName: "fixture-nginx",
+				profiles,
+			});
+		return f.kube(args, input);
+	};
+	const record = {
+		scope: {
+			namespace: "agent-infra-preview-p2",
+			claudePaseo: { namespaceUid: "test-uid" },
+			validUntil: 1_800_000_000_000,
+		},
+		target: { branch: origin.branch, sourceSha: f.sourceSha },
+		writer: { runId: origin.runId, attempt: origin.attempt },
+		priorRevision: 1,
+		archive,
+		revision: 2,
+		exit: "2026-12-01T00:00:00Z",
+	};
+	const phases = [];
+	let proofLost = false;
+	let smokeFailed = false;
+	let canReadExit = false;
+	let pending = record;
+	const services = {
+		verifyPreviewWorkers,
+		readPendingClaudePaseoWithdrawal: () => pending,
+		readClaudePaseoSignerExit(value) {
+			assert.equal(value.revision, record.revision);
+			return canReadExit ? record.exit : undefined;
+		},
+		measurePreviewTemplatePreflight: () =>
+			assert.fail("must not repeat model preflight"),
+		verifyPreviewPreflight(_slot, revision, archivePath) {
+			assert.equal(revision, 2);
+			assert.equal(readFileSync(archivePath, "utf8"), archive);
+		},
+		readClaudePaseoWithdrawalHosts(value, _, verify) {
+			assert.deepEqual(value.scope, record.scope);
+			phases.push(verify ? "verify original Hosts" : "seal original Hosts");
+			if (verify) {
+				assert.equal(value.hostSet, sealed);
+				if (proofLost) throw new Error("signed readiness response lost");
+			}
+			return sealed;
+		},
+		updateSlot(phase, _namespace, _release, env, _run, version, revision) {
+			if (phase === "values") return { previewSlot: origin };
+			phases.push(phase);
+			if (phase === "withdrawal-resume") return "resume-version";
+			if (phase === "withdrawal-exit") {
+				assert.equal(version, "resume-version");
+				assert.equal(env.AGENT_INFRA_PREVIEW_WITHDRAWAL_EXIT, record.exit);
+				pending = { ...pending, exit: record.exit };
+				return "exit-version";
+			}
+			assert.equal(env.AGENT_INFRA_PREVIEW_WITHDRAWAL_HOSTS, sealed);
+			if (phase === "withdrawal-targets") {
+				assert.equal(version, "resume-version");
+				pending = { ...record, hostSet: sealed };
+				return "sealed-version";
+			}
+			assert.equal(phase, "reconcile");
+			assert.equal(revision, 2);
+			assert.equal(version, "resume-version");
+		},
+	};
+	const helm = (args) => {
+		if (args[0] === "test") {
+			phases.push("Helm smoke test");
+			if (smokeFailed) throw new Error("Helm smoke failed");
+			return "";
+		}
+		assert.equal(args[0], "get");
+		assert.equal(args[args.indexOf("--revision") + 1], "2");
+		return args[1] === "manifest"
+			? installedManifest
+			: JSON.stringify({
+					previewSlot: origin,
+					deploymentPreflightResults: archive,
+					deploymentRelease: installedRelease,
+				});
+	};
+	const retryWork = () => {
+		const dir = mkdtempSync(join(tmpdir(), "preview-withdrawal-"));
+		t.after(() => rmSync(dir, { recursive: true, force: true }));
+		return dir;
+	};
+	proofLost = true;
+	await assert.rejects(
+		f.run(services, { helm, kube, work: retryWork() }),
+		/signed readiness response lost/u,
+	);
+	assert.deepEqual(phases, [
+		"withdrawal-resume",
+		"Helm smoke test",
+		"seal original Hosts",
+		"withdrawal-targets",
+		"verify original Hosts",
+	]);
+	phases.length = 0;
+	proofLost = false;
+	rmSync(join(f.slot.laneRoot, ".secrets/p2/release-config", f.sourceSha), {
+		recursive: true,
+	});
+	writeFileSync(
+		join(workerDirectory, "execution-capacity-profiles.json"),
+		'{"profiles":[]}',
+		{ mode: 0o600 },
+	);
+	assert.deepEqual(await f.run(services, { helm, kube, work: retryWork() }), {
+		revision: 2,
+		sourceSha: f.sourceSha,
+	});
+	assert.deepEqual(phases, [
+		"withdrawal-resume",
+		"Helm smoke test",
+		"verify original Hosts",
+		"reconcile",
+	]);
+
+	phases.length = 0;
+	pending = { ...pending, exit: undefined, hostSet: undefined };
+	await assert.rejects(
+		f.run(services, { helm, kube, work: retryWork() }),
+		/PREVIEW_CLAUDE_PASEO_WITHDRAWAL_UNAVAILABLE/u,
+	);
+	assert.deepEqual(phases, ["withdrawal-resume"]);
+	phases.length = 0;
+	canReadExit = true;
+	smokeFailed = true;
+	await assert.rejects(
+		f.run(services, { helm, kube, work: retryWork() }),
+		/Helm smoke failed/u,
+	);
+	assert.deepEqual(phases, [
+		"withdrawal-resume",
+		"withdrawal-exit",
+		"Helm smoke test",
+	]);
+	assert.equal(pending.exit, record.exit);
+});
 
 for (const slot of ["p1", "p2"]) {
 	test(`${slot} external Agent ECI candidate and rollback clear the read-only gate before Helm upgrade`, async (t) => {
@@ -846,6 +1366,107 @@ for (const slot of ["p2", "p5"]) {
 	});
 }
 
+test("a candidate revision that changes after ordinary evidence or before Helm cannot be installed", async (t) => {
+	for (const when of [
+		"before scoped measurement",
+		"before adoption",
+		"before candidate install",
+	]) {
+		await t.test(when, async (nested) => {
+			const f = fixture(nested, "p2", "", undefined, "omitted");
+			const scope = {
+				claudePaseo: { agentId: "named", configurationRevision: 4 },
+			};
+			let revision = 4;
+			let measured = false;
+			let adopted = false;
+			await assert.rejects(
+				f.run({
+					renderPreviewChart({ options, release }) {
+						if (!options.pending) revision = 5;
+						return {
+							manifest: "",
+							valuesArgs: [],
+							documents: [],
+							values: {
+								claudePaseoCandidate: scope,
+								values: { deploymentRelease: release },
+							},
+						};
+					},
+					verifyPreviewCandidateRecordProtection(selected, namespace) {
+						assert.equal(selected, "p2");
+						assert.equal(namespace, "agent-infra-preview-p2");
+					},
+					verifyPreviewClaudePaseoTarget(selected) {
+						assert.equal(selected, scope);
+						assert.equal(
+							revision,
+							selected.claudePaseo.configurationRevision,
+							"PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID",
+						);
+					},
+					measurePreviewTemplatePreflight({ work, assertCandidateCurrent }) {
+						if (when === "before scoped measurement") revision = 5;
+						assertCandidateCurrent();
+						measured = true;
+						if (when === "before adoption") revision = 5;
+						assertCandidateCurrent();
+						adopted = true;
+						const sample = Buffer.from("{}");
+						const sampleHash = createHash("sha256")
+							.update(sample)
+							.digest("hex");
+						const encoded = sample.toString("base64");
+						const projection = Buffer.from(
+							JSON.stringify({
+								scope: { source: f.sourceSha },
+								validation: {
+									adoption: {
+										provenance: {
+											preflightFileSha256: sampleHash,
+											candidateFileSha256: sampleHash,
+										},
+									},
+								},
+								preflight: encoded,
+								capacity: { conformanceEvidenceHash: sampleHash },
+							}),
+						).toString("base64");
+						const samples = Object.fromEntries(
+							["claude", "codex", "opencode", "pi"].flatMap((id) => [
+								[`api/template-validation-${id}.json`, encoded],
+								[`evidence/template-validation/${id}/candidate.json`, encoded],
+								[`evidence/template-validation/${id}/preflight.json`, encoded],
+							]),
+						);
+						const files = {
+							...samples,
+							"api/claude-paseo-candidate-binding.json": projection,
+							"worker/claude-paseo-candidate-binding.json": projection,
+							"worker/execution-capacity-profiles.json": encoded,
+							"evidence/claude-paseo/preflight.json": encoded,
+							"evidence/claude-paseo/candidate.json": encoded,
+							[`evidence/capacity/${sampleHash}.json`]: encoded,
+						};
+						const archive = join(work, "measured");
+						writeFileSync(
+							archive,
+							pack({ source: f.sourceSha, capacity: sampleHash, files }, []),
+						);
+						return archive;
+					},
+				}),
+				/PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID/,
+			);
+			assert.equal(measured, when !== "before scoped measurement");
+			assert.equal(adopted, when === "before candidate install");
+			assert.ok(!f.phase.includes("upgrade workload"));
+			assert.ok(!f.phase.includes("helm-start"));
+		});
+	}
+});
+
 test("#5443 a preview offline check failure stops before the pull Secret, measurement and Helm", async (t) => {
 	for (const [failure, message] of [
 		["preflight render", /^PREVIEW_RENDER_CACHE_LIMIT: /u],
@@ -964,6 +1585,45 @@ for (const state of ["rotated", "revoked", "expired"]) {
 		);
 	});
 }
+
+test("two ordinary rollbacks preserve the original withdrawal installation and verification runs", async (t) => {
+	const f = fixture(
+		t,
+		"p2",
+		"fixture upgrade failure",
+		undefined,
+		"verified-withdrawal",
+	);
+	const fields = () =>
+		Object.fromEntries(
+			Object.entries(f.marker().data).map(([key, value]) => [
+				key,
+				Buffer.from(value, "base64").toString(),
+			]),
+		);
+	const expectVerified = () =>
+		assert.deepEqual(
+			Object.fromEntries(
+				["runId", "attempt", "installedRunId", "installedAttempt"].map(
+					(key) => [key, fields()[key]],
+				),
+			),
+			{
+				runId: "40",
+				attempt: "2",
+				installedRunId: "41",
+				installedAttempt: "1",
+			},
+		);
+	await assert.rejects(f.run(), /fixture upgrade failure/u);
+	expectVerified();
+	const prior = f.marker().metadata.resourceVersion;
+	const work = mkdtempSync(join(tmpdir(), "retry-verified-withdrawal-"));
+	t.after(() => rmSync(work, { recursive: true, force: true }));
+	await assert.rejects(f.run({}, { work }), /fixture upgrade failure/u);
+	expectVerified();
+	assert.notEqual(f.marker().metadata.resourceVersion, prior);
+});
 
 test("ordinary p1 rollback does not require inspection of unregistered fixture RBAC", async (t) => {
 	const f = fixture(t, "p1", "fixture upgrade failure", undefined, "omitted");

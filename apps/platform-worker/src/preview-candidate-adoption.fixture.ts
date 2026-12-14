@@ -1,0 +1,421 @@
+import { fileURLToPath } from "node:url";
+import { gzipSync } from "node:zlib";
+import {
+	type ClaudePaseoCandidateBindingV1,
+	claudePaseoScopeIdentityV1,
+	type PreviewCandidateAdoptionReceiptV1,
+	previewCandidateAdoptionCoordinator,
+	previewCandidateAdoptionMarker,
+	previewCandidateAdoptionReceiptKey,
+	previewCandidateReceiptDigest,
+	previewCandidateRoleAssemblyV1,
+	previewCandidateSha256,
+	writePreviewCandidateDecisionsV1,
+} from "@agent-infra/model-catalog";
+import type { PostgresConversationExecutionOptionsV1 } from "@agent-infra/platform-store";
+import {
+	type KubernetesObject,
+	KubernetesObjectApi,
+	V1OwnerReference,
+} from "@kubernetes/client-node";
+import { expect } from "vitest";
+import type { WorkerKubernetesClientV1 } from "./kubernetes-client.js";
+import {
+	createPreviewCandidateDecisionApp,
+	createWorkerPreviewCandidateAdoptionV1,
+} from "./preview-candidate-adoption.js";
+
+// The ACK writer is a Node TypeScript entry, outside the Worker's tsc package.
+const writerModule = fileURLToPath(
+	new URL("../../../deploy/ack/preview-candidate-adoption.ts", import.meta.url),
+);
+const { previewCandidateReleaseCoordinator } = (await import(writerModule)) as {
+	previewCandidateReleaseCoordinator: (
+		namespace: string,
+		uid: string,
+		kube: (args: string[]) => string,
+		withFile: (value: unknown, write: (path: string) => string) => string,
+	) => { close(marker: unknown): void };
+};
+
+export const uid = "12345678-abcd-1234-abcd-123456abcdef";
+export const other = "aaaaaaaa-abcd-1234-abcd-123456abcdef";
+const namespace = "agent-infra-preview-p2";
+export const now = 2000;
+const image = "sha256:" + "b".repeat(64);
+const wire = { runId: "101", attempt: "2" };
+const binding = {
+	schemaVersion: 1,
+	target: {
+		slot: "p2",
+		namespaceUid: uid,
+		clusterUid: uid,
+		installationId: uid,
+		agentId: "named-claude",
+		configurationRevision: 8,
+		templateId: "claude",
+		transport: "paseo-sdk-pod",
+		imageDigest: image,
+		browserDeclarationSha256: "c".repeat(64),
+	},
+	scope: {
+		schemaVersion: 1,
+		namespace,
+		source: "a".repeat(40),
+		releaseRun: 101,
+		attempt: 2,
+		validUntil: 10000,
+		userIds: ["tester"],
+	},
+	imageRepository: "registry.example/agent-runtime-claude",
+} as ClaudePaseoCandidateBindingV1;
+
+export function previewCandidateAdoptionFixtureV1(
+	input: {
+		agentId?: string;
+		userId?: string;
+		configurationRevision?: number;
+		runtimeRevision?: number;
+		validUntil?: number;
+		time?: number;
+	} = {},
+) {
+	const configurationRevision = input.configurationRevision ?? 8;
+	const runtimeRevision = input.runtimeRevision ?? 7;
+	const configured: ClaudePaseoCandidateBindingV1 = {
+		...binding,
+		target: {
+			...binding.target,
+			agentId: input.agentId ?? binding.target.agentId,
+			configurationRevision,
+		},
+		scope: {
+			...binding.scope,
+			userIds: input.userId ? [input.userId] : binding.scope.userIds,
+			validUntil: input.validUntil ?? binding.scope.validUntil,
+		},
+	};
+	const identity = claudePaseoScopeIdentityV1(configured);
+	const name = "candidate-bindings";
+	const bindingFile = Buffer.from("bound trusted fixture");
+	const config = {
+		apiVersion: "v1",
+		kind: "Secret",
+		immutable: true,
+		metadata: { name, namespace, uid, resourceVersion: "15" },
+		data: {
+			"claude-paseo-candidate-binding.json": bindingFile.toString("base64"),
+		},
+	};
+	const pod = (role: "platform-api" | "platform-worker") => ({
+		metadata: {
+			name: role,
+			namespace,
+			uid: role === "platform-worker" ? uid : other,
+		},
+		spec: {
+			volumes: [{ name: "bound", secret: { secretName: name } }],
+			containers: [
+				{
+					name: role,
+					image: "registry.example/" + role + "@" + image,
+					volumeMounts: [
+						{
+							name: "bound",
+							mountPath:
+								role === "platform-worker"
+									? "/var/run/agent-infra/deployment"
+									: "/app/deployment",
+						},
+					],
+				},
+			],
+		},
+		status: { conditions: [{ type: "Ready", status: "True" }] },
+	});
+	const role = (name: "platform-api" | "platform-worker") => {
+		const { configurationSecret: _, ...assembly } =
+			previewCandidateRoleAssemblyV1(pod(name), name);
+		return { ...assembly, configurationUid: uid };
+	};
+	const receipt: PreviewCandidateAdoptionReceiptV1 = {
+		schemaVersion: 1,
+		slot: "p2",
+		namespace,
+		namespaceUid: uid,
+		installationId: uid,
+		clusterUid: uid,
+		markerUid: uid,
+		release: "agent-infra",
+		revision: 3,
+		source: binding.scope.source,
+		agentId: configured.target.agentId,
+		configurationRevision,
+		runtimeRevision,
+		imageDigest: image,
+		scopeSha256: identity.sha256,
+		validUntil: identity.validUntil,
+		bindingSha256: previewCandidateSha256(bindingFile),
+		archiveSha256: previewCandidateSha256("verified archive"),
+		manifestSha256: previewCandidateSha256("live manifest"),
+		plan: wire,
+		installed: wire,
+		verified: wire,
+		scopeRelease: wire,
+		api: role("platform-api"),
+		worker: role("platform-worker"),
+	};
+	const rawRelease = {
+		metadata: { name: "sh.helm.release.v1.agent-infra.v3", namespace },
+		data: {
+			release: Buffer.from(
+				gzipSync(
+					JSON.stringify({
+						name: "agent-infra",
+						namespace,
+						version: 3,
+						info: { status: "deployed" },
+						manifest: "live manifest",
+						config: {
+							previewSlot: { ...wire, slot: "p2", sourceSha: receipt.source },
+							deploymentPreflightResults: "verified archive",
+						},
+					}),
+				).toString("base64"),
+			).toString("base64"),
+		},
+	};
+	const marker = {
+		metadata: {
+			name: previewCandidateAdoptionMarker,
+			namespace,
+			uid,
+			resourceVersion: "13",
+		},
+		data: Object.fromEntries(
+			Object.entries({
+				state: "deployed",
+				namespaceUid: uid,
+				revision: "3",
+				sourceSha: receipt.source,
+				runId: wire.runId,
+				attempt: wire.attempt,
+				[previewCandidateAdoptionReceiptKey]: JSON.stringify(receipt),
+			}).map(([key, value]) => [key, Buffer.from(value).toString("base64")]),
+		),
+	};
+	let map = {
+		apiVersion: "v1",
+		kind: "ConfigMap",
+		metadata: {
+			name: previewCandidateAdoptionCoordinator,
+			namespace,
+			uid,
+			resourceVersion: "21",
+			ownerReferences: [
+				{ apiVersion: "v1", kind: "Namespace", name: namespace, uid },
+			],
+		},
+		data: writePreviewCandidateDecisionsV1({
+			open: true,
+			decisions: {},
+			gate: {
+				namespaceUid: uid,
+				installationId: uid,
+				markerUid: uid,
+				markerVersion: "13",
+				receiptSha256: previewCandidateReceiptDigest(receipt),
+				scopeSha256: identity.sha256,
+			},
+		}),
+	};
+	let markerReads = 0;
+	let coordinatorReads = 0;
+	const assumptions = {
+		roleMismatch: false,
+		markerMoved: false,
+		stale: false,
+		time: input.time ?? now,
+		expireAtLastRead: false,
+		lostReplace: false,
+		conflictsBeforeWrite: 0,
+		notReady: false,
+	};
+	const client: WorkerKubernetesClientV1 = {
+		namespace,
+		async read<T extends KubernetesObject>(kind: string, name: string) {
+			if (name === previewCandidateAdoptionCoordinator) {
+				coordinatorReads++;
+				if (coordinatorReads === 2 && assumptions.expireAtLastRead)
+					assumptions.time = 10001;
+				// Run the Kubernetes client's actual response deserializer without a live cluster.
+				const processResponse = Reflect.get(
+					KubernetesObjectApi.prototype,
+					"processResponse",
+				);
+				const model = await processResponse({
+					httpStatusCode: 200,
+					headers: { "content-type": "application/json" },
+					body: { text: async () => JSON.stringify(map) },
+				});
+				expect(model.metadata.ownerReferences[0]).toBeInstanceOf(
+					V1OwnerReference,
+				);
+				return model as T;
+			}
+			if (name === previewCandidateAdoptionMarker) {
+				markerReads++;
+				const copy = structuredClone(marker);
+				if (markerReads === 2 && assumptions.markerMoved)
+					copy.metadata.resourceVersion = "14";
+				return copy as unknown as T;
+			}
+			if (kind === "Secret") return structuredClone(config) as unknown as T;
+			throw new Error("unexpected read");
+		},
+		async list<T extends KubernetesObject>(kind: string, selector: string) {
+			if (kind === "Secret")
+				return [structuredClone(rawRelease)] as unknown as T[];
+			const role = selector.endsWith("platform-api")
+				? "platform-api"
+				: "platform-worker";
+			const selected = pod(role);
+			if (role === "platform-api" && assumptions.roleMismatch)
+				selected.spec.containers[0]!.image += "0";
+			return [
+				selected,
+				...(role === "platform-worker" && assumptions.notReady
+					? [
+							{
+								...pod(role),
+								status: { conditions: [{ type: "Ready", status: "False" }] },
+							},
+						]
+					: []),
+			] as unknown as T[];
+		},
+		async replace<T extends KubernetesObject>(object: T) {
+			if (assumptions.conflictsBeforeWrite > 0) {
+				assumptions.conflictsBeforeWrite--;
+				throw new Error("conflict before replace");
+			}
+			if (object.metadata?.resourceVersion !== map.metadata.resourceVersion)
+				throw new Error("conflict");
+			const next = structuredClone(object) as unknown as typeof map;
+			next.metadata.resourceVersion = String(
+				Number(map.metadata.resourceVersion) + 1,
+			);
+			map = next;
+			if (assumptions.lostReplace) {
+				assumptions.lostReplace = false;
+				throw new Error("response lost after replace");
+			}
+			return structuredClone(next) as unknown as T;
+		},
+		async create() {
+			throw new Error("unexpected create");
+		},
+		async delete() {
+			throw new Error("unexpected delete");
+		},
+	};
+	const assemble = (instance: string) =>
+		createWorkerPreviewCandidateAdoptionV1({
+			client,
+			binding: configured,
+			bindingSha256: receipt.bindingSha256,
+			instance,
+			readCurrent: async () => ({
+				configurationRevision:
+					configurationRevision + (assumptions.stale ? 1 : 0),
+				runtimeRevision,
+			}),
+			now: () => assumptions.time,
+		});
+	const adoption = assemble(uid);
+	return {
+		receipt,
+		adoption,
+		async apiAdmission(beforeRelease?: () => Promise<void>) {
+			const apiModule = fileURLToPath(
+				new URL(
+					"../../platform-api/src/preview-candidate-adoption.ts",
+					import.meta.url,
+				),
+			);
+			const { createApiPreviewCandidateAdmissionV1 } = (await import(
+				apiModule
+			)) as {
+				createApiPreviewCandidateAdmissionV1(input: {
+					binding: ClaudePaseoCandidateBindingV1;
+					bindingSha256: string;
+					instance: string;
+					origin: string;
+					credential: string;
+					fetch: typeof fetch;
+				}): NonNullable<
+					PostgresConversationExecutionOptionsV1["candidateAdmission"]
+				>;
+			};
+			const credential = "c".repeat(64);
+			const app = createPreviewCandidateDecisionApp(adoption, credential);
+			return createApiPreviewCandidateAdmissionV1({
+				binding: configured,
+				bindingSha256: receipt.bindingSha256,
+				credential,
+				instance: other,
+				origin: "http://worker.test",
+				async fetch(url, init) {
+					const request = new Request(url, init);
+					if (beforeRelease) {
+						const body = await request.clone().json();
+						if (
+							typeof body === "object" &&
+							body &&
+							"action" in body &&
+							body.action === "release"
+						)
+							await beforeRelease();
+					}
+					return app.fetch(request);
+				},
+			});
+		},
+		replacement: assemble(uid),
+		assumptions,
+		get decisions() {
+			return Object.keys(map.data).filter((key) => key.startsWith("decision."));
+		},
+		close() {
+			map.data.open = "false";
+		},
+		retire() {
+			let proposed: typeof map;
+			const writer = previewCandidateReleaseCoordinator(
+				namespace,
+				uid,
+				([method, kind]) => {
+					if (method === "get")
+						return JSON.stringify(kind === "secret" ? marker : map);
+					expect(method).toBe("replace");
+					expect(proposed.metadata.resourceVersion).toBe(
+						map.metadata.resourceVersion,
+					);
+					map = {
+						...proposed,
+						metadata: {
+							...proposed.metadata,
+							resourceVersion: String(Number(map.metadata.resourceVersion) + 1),
+						},
+					};
+					return JSON.stringify(map);
+				},
+				(value, write) => {
+					proposed = value as typeof map;
+					return write("fixture");
+				},
+			);
+			writer.close(marker);
+		},
+	};
+}

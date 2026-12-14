@@ -24,6 +24,7 @@ import {
 } from "@agent-infra/wecom";
 import type { WecomRoutesDependenciesV1 } from "./http/wecom-routes.js";
 export interface WecomApiDeploymentV1 {
+	readonly candidateAgentId?: string;
 	/** Current target receipts mounted by the deployment, shared with the Worker. */
 	readonly activeResultEvidenceFile?: string;
 	readonly maximumWaitingTasksPerAgent?: number;
@@ -99,6 +100,7 @@ export function assembleWecomApiV1(
 		deployment.maximumWaitingTasksPerAgent,
 		deployment.confirmSavedPersonalRelayKey,
 		deployment.workspaceCheckpointProfile,
+		deployment.candidateAgentId,
 	);
 	const { store, authorization } = receipts;
 	// #3375：与 Web 读取同一 Runtime 展示投影中的补充指令能力。
@@ -148,8 +150,10 @@ export function assembleWecomReceiptApiV1(
 	maximumWaitingTasksPerAgent?: number,
 	confirmSavedPersonalRelayKey?: ConfirmSavedPersonalRelayKeyV1,
 	workspaceCheckpointProfile?: WorkspaceCheckpointPodProfileV1,
+	candidateAgentId?: string,
 ) {
 	const store = new PostgresWecomChannelV1({
+		candidateAgentId,
 		sessionSandboxReserves,
 		workspaceCheckpointProfile,
 		databaseUrl,

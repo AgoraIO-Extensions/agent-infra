@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import {
 	mkdirSync,
@@ -8,6 +9,7 @@ import {
 	realpathSync,
 	rmSync,
 	symlinkSync,
+	unlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { createServer } from "node:http";
@@ -20,9 +22,27 @@ import {
 	databaseInitialization,
 	previewDatabaseInitializationScript,
 } from "../deploy/ack/database-initialization.ts";
+import {
+	pack,
+	previewClaudePaseoBindingFromArchive,
+} from "../deploy/ack/preflight-results.ts";
 import { renderPreviewChart } from "../deploy/ack/preview-chart.ts";
+import { restoreClaudePaseoWithdrawalArchive } from "../deploy/ack/preview-claude-paseo-withdrawal.ts";
 import { renderPreviewValues } from "../deploy/ack/preview-render-values.ts";
-import { verifyPreviewWorkers } from "../deploy/ack/preview-verify.ts";
+import {
+	verifyLivePreviewClaudePaseo,
+	verifyPreviewClaudePaseoTarget,
+	verifyPreviewWorkers,
+} from "../deploy/ack/preview-verify.ts";
+import {
+	readSingleAgentTemplateValidationInput,
+	templatePreflightValidationReceipt,
+} from "../deploy/ack/template-validation.mjs";
+import {
+	adoptTemplateValidationV2,
+	readClaudePaseoCandidateBindingV1,
+	resolveClaudePaseoCandidateModelBindingV1,
+} from "../packages/model-catalog/dist/index.mjs";
 import { workloadResourceConfigurationHashV1 } from "../packages/platform-core/src/workload-resource-configuration.ts";
 
 const chart = fileURLToPath(new URL("../deploy/ack/chart/", import.meta.url));
@@ -168,6 +188,325 @@ function fixture(t, id) {
 		target,
 	};
 }
+
+test("render rejects a Claude Paseo candidate for another installation", async (t) => {
+	const f = fixture(t, "p2");
+	f.release.source.releaseRun = 123;
+	f.release.source.attempt = 1;
+	f.material("config/worker/browser-conformance-candidate.json", {
+		schemaVersion: 1,
+		namespace: f.namespace,
+		source: sha,
+		releaseRun: 123,
+		attempt: 1,
+		userIds: ["candidate-user"],
+		validUntil: Date.now() + 60_000,
+		claudePaseo: {
+			slot: "p2",
+			clusterUid: uid,
+			namespaceUid: uid,
+			installationId: uid,
+			agentId: "candidate-agent",
+			configurationRevision: 3,
+			templateId: "claude",
+			transport: "paseo-sdk-pod",
+			imageDigest: digest,
+			browserDeclarationSha256: "c".repeat(64),
+		},
+	});
+	await assert.rejects(
+		renderPreviewValues(f.slot, f.release, { pending: true }),
+		/PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID/,
+	);
+});
+
+test("strict preview Helm renders a Worker-only scope and two matching role bindings, then removes both on rollback", async (t) => {
+	const f = fixture(t, "p2");
+	const host = "preview-p2.example.test";
+	const ingressClassName = "p2-approved-nginx";
+	f.setLane({
+		...f.lane,
+		productionHosts: ["prod.example.test"],
+		standardTemplateRegistry: {
+			...f.lane.standardTemplateRegistry,
+			endpoint: "https://registry.example",
+			imageReferencePrefix: "registry.example",
+			authentication: {
+				realm: "https://registry.example/token",
+				service: "fixture",
+			},
+			credentialsSecretRef: {
+				name: "registry-reader",
+				key: "credentials.json",
+			},
+		},
+	});
+	f.config("values-p2.yaml", {
+		ingress: { enabled: true, className: ingressClassName },
+		configuration: { enabled: true },
+		worker: { nativeMetadataGateway: { enabled: true } },
+	});
+	f.config("values-generic-chart-p2.yaml", {});
+	f.config("environments/p2/certificate.json", {
+		publicOrigin: `https://${host}`,
+		ingress: { host, tlsSecret: "preview-tls" },
+		certificates: [
+			{
+				name: "preview-tls",
+				secretName: "preview-tls",
+				dnsNames: [host],
+				clusterIssuer: "test-issuer",
+			},
+		],
+	});
+	Object.assign(f.release.source, { releaseRun: 123, attempt: 1 });
+	const scope = {
+		schemaVersion: 1,
+		namespace: f.namespace,
+		source: sha,
+		releaseRun: 123,
+		attempt: 1,
+		validUntil: Date.now() + 600_000,
+		userIds: ["scope-user"],
+	};
+	const target = {
+		slot: "p2",
+		clusterUid: uid,
+		namespaceUid: uid,
+		installationId,
+		agentId: "named-claude",
+		configurationRevision: 3,
+		templateId: "claude",
+		transport: "paseo-sdk-pod",
+		imageDigest: digest,
+		browserDeclarationSha256: "c".repeat(64),
+	};
+	const rawScopeFile = f.material(
+		"config/worker/browser-conformance-candidate.json",
+		{ ...scope, claudePaseo: target },
+	);
+	const key = "claude-paseo-candidate-binding.json";
+	const render = (options) =>
+		renderPreviewChart({
+			slot: f.slot,
+			release: f.release,
+			chart,
+			work: f.root,
+			ingressClassName,
+			skillHubEnabled: false,
+			options,
+			helm: (args) =>
+				execFileSync("helm", args, {
+					encoding: "utf8",
+					stdio: ["ignore", "pipe", "pipe"],
+				}),
+			kube: () => JSON.stringify({ serverVersion: { gitVersion: "v1.36.0" } }),
+		});
+	const pending = await render({ pending: true });
+	const context = {
+		sourceCommit: sha,
+		clusterUid: uid,
+		namespace: f.namespace,
+		namespaceUid: uid,
+		installationId,
+	};
+	const measured = {
+		templateId: "claude",
+		sourceCommit: sha,
+		imageDigest: digest,
+		configurationRevision: "template-1",
+		modelId: "test-model",
+		executionId: "test-execution",
+		validatedAt: Date.now(),
+	};
+	const validationFile = f.material("candidate-model.json", {
+		...measured,
+		schemaVersion: 1,
+		driver: "claude",
+		status: "passed",
+		evidenceKind: "real-runtime-model",
+		validUntil: measured.validatedAt + 600_000,
+	});
+	const preflightFile = f.material(
+		"measurement.json",
+		templatePreflightValidationReceipt({
+			...measured,
+			scope: "isolated-template-real-model",
+			terminalStatus: "completed",
+			modelFactSource: "protected-driver-journal",
+			modelOperationCount: 1,
+			transport: "paseo-sdk-pod",
+			transportEvidence: "original-claude-driver-session",
+			validationTarget: context,
+		}),
+	);
+	const evidence = await readSingleAgentTemplateValidationInput(
+		{
+			schemaVersion: 1,
+			sourceSha: sha,
+			minValidityMs: 60_000,
+			templates: [
+				{
+					templateId: "claude",
+					driver: "claude",
+					imageDigest: digest,
+					configurationRevision: measured.configurationRevision,
+					modelId: measured.modelId,
+					transport: "paseo-sdk-pod",
+					validationFile,
+					preflightFile,
+				},
+			],
+		},
+		"claude",
+		context,
+	);
+	const capacityBytes = Buffer.from(
+		JSON.stringify({
+			schemaVersion: 1,
+			sourceCommit: sha,
+			imageDigest: digest,
+			transport: target.transport,
+			scope: "ack-runtime-capacity",
+			terminalStatus: "completed",
+			replyMatched: true,
+			modelOperationCount: 1,
+			completedAt: measured.validatedAt,
+		}),
+	);
+	const capacityHash = createHash("sha256").update(capacityBytes).digest("hex");
+	const candidateBinding = Buffer.from(
+		JSON.stringify({
+			schemaVersion: 1,
+			target,
+			scope,
+			imageRepository: `${f.target}/agent-runtime-claude`,
+			validation: adoptTemplateValidationV2({
+				...evidence,
+				context,
+				adoptedAt: Date.now(),
+			}),
+			preflight: evidence.preflightBytes.toString("base64"),
+			capacity: {
+				schemaVersion: 1,
+				imageDigest: digest,
+				resourceProfileRef: "fixture",
+				resourceConfigurationHash: "a".repeat(64),
+				maximumConcurrentExecutions: 1,
+				conformanceEvidenceHash: capacityHash,
+			},
+		}),
+	).toString("base64");
+	assert.equal(pending.values.values.configuration.api[key], undefined);
+	await assert.rejects(render({}), /PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID/);
+	const baseline = Buffer.from("{}").toString("base64");
+	const files = Object.fromEntries(
+		templateIds.flatMap((id) => [
+			[`api/template-validation-${id}.json`, baseline],
+			[`evidence/template-validation/${id}/candidate.json`, baseline],
+			[`evidence/template-validation/${id}/preflight.json`, baseline],
+		]),
+	);
+	Object.assign(files, {
+		"worker/execution-capacity-profiles.json": baseline,
+		[`api/${key}`]: candidateBinding,
+		[`worker/${key}`]: candidateBinding,
+		"evidence/claude-paseo/candidate.json":
+			evidence.candidateBytes.toString("base64"),
+		"evidence/claude-paseo/preflight.json":
+			evidence.preflightBytes.toString("base64"),
+		[`evidence/capacity/${capacityHash}.json`]:
+			capacityBytes.toString("base64"),
+	});
+	const snapshot = { source: sha, capacity: "a".repeat(64), files };
+	assert.throws(
+		() =>
+			pack(
+				{
+					...snapshot,
+					files: { ...files, "evidence/claude-paseo/preflight.json": baseline },
+				},
+				[],
+			),
+		/invalid Claude Paseo preflight evidence/,
+	);
+	const deployed = await render({
+		candidateBinding: previewClaudePaseoBindingFromArchive(pack(snapshot, [])),
+	});
+	for (const role of ["api", "worker"]) {
+		const adopted = await readClaudePaseoCandidateBindingV1(
+			new URL(
+				`file://${f.config(
+					`rendered-${role}/${key}`,
+					Buffer.from(
+						deployed.values.values.configuration[role][key],
+						"base64",
+					).toString(),
+				)}`,
+			),
+		);
+		const binding = resolveClaudePaseoCandidateModelBindingV1(
+			adopted,
+			[
+				{
+					templateId: "claude",
+					driver: "claude",
+					imageDigest: digest,
+					protocol: "anthropic-messages-v1",
+				},
+			],
+			{ agentId: target.agentId, userId: "scope-user", revision: 3 },
+		);
+		assert.equal(binding.transport, "paseo-sdk-pod");
+	}
+	assert.equal(deployed.values.values.configuration.api[key], candidateBinding);
+	assert.equal(
+		deployed.values.values.configuration.worker[key],
+		candidateBinding,
+	);
+	assert.equal(
+		deployed.values.values.configuration.api["standard-template-target.json"],
+		undefined,
+	);
+	unlinkSync(rawScopeFile);
+	const archive = pack(
+		{
+			...snapshot,
+			files: Object.fromEntries(
+				Object.entries(files).filter(
+					([path]) => !path.includes("claude-paseo"),
+				),
+			),
+		},
+		[],
+	);
+	const restoreArchive = () =>
+		restoreClaudePaseoWithdrawalArchive(f.root, "p2", sha, archive);
+	restoreArchive();
+	const restored = await render({});
+	rmSync(join(f.root, ".secrets/p2/release-config", sha), { recursive: true });
+	restoreArchive();
+	const recovered = await render({});
+	assert.equal(recovered.manifest, restored.manifest);
+	assert.equal(
+		recovered.values.values.configuration.api[
+			"template-validation-claude.json"
+		],
+		baseline,
+	);
+	assert.equal(
+		recovered.values.values.configuration.worker[
+			"execution-capacity-profiles.json"
+		],
+		baseline,
+	);
+	assert.equal(restored.values.values.configuration.api[key], undefined);
+	assert.equal(restored.values.values.configuration.worker[key], undefined);
+	assert.deepEqual(
+		restored.values.values.chartSecrets,
+		deployed.values.values.chartSecrets,
+	);
+});
 
 test("render keeps the selected preview's images, validation and installation material together for every slot", async (t) => {
 	for (const id of ["p1", "p2", "p3", "p4", "p5"]) {
@@ -1068,4 +1407,163 @@ test("the rendered preview probe rejects an old SDK image and still accepts an o
 		);
 	}
 	assert.deepEqual(requests, Array(5).fill("/healthz"));
+});
+
+test("Claude Paseo target admission requires the installed release and current Agent before any write", (t) => {
+	const f = fixture(t, "p2");
+	const target = {
+		agentId: "named-claude",
+		configurationRevision: 4,
+		imageDigest: digest,
+		templateId: "claude",
+		namespaceUid: uid,
+	};
+	const scope = {
+		namespace: f.namespace,
+		userIds: ["authorized-non-owner"],
+		validUntil: Date.now() + 60_000,
+		claudePaseo: target,
+	};
+	const release = "agent-infra";
+	let installed = [
+		{ name: release, namespace: f.namespace, status: "deployed" },
+	];
+	let values = {};
+	const authoritative = {
+		kind: "standard",
+		templateId: "claude",
+		imageDigest: digest,
+		revision: 4,
+	};
+	let actual = authoritative;
+	let reads = 0;
+	const helm = ([verb]) => {
+		assert.ok(["list", "get"].includes(verb));
+		return JSON.stringify(verb === "list" ? installed : values);
+	};
+	const kube = ([verb, kind, ...args]) => {
+		if (verb === "get" && kind === "namespace") return uid;
+		if (verb === "get" && kind === "pods")
+			return JSON.stringify({
+				items: [
+					{
+						metadata: { namespace: f.namespace, name: "api-a" },
+						status: { conditions: [{ type: "Ready", status: "True" }] },
+					},
+				],
+			});
+		assert.equal(verb, "exec");
+		assert.equal(args.at(-3), target.agentId);
+		assert.equal(args.at(-2), target.templateId);
+		assert.equal(args.at(-1), String(scope.validUntil));
+		assert.ok(args.at(-4).includes("readStandardTemplateReleaseAuthority"));
+		assert.ok(!args.includes(scope.userIds[0]));
+		reads++;
+		return JSON.stringify(actual);
+	};
+	const verify = () =>
+		verifyPreviewClaudePaseoTarget(scope, release, kube, helm);
+	installed = [];
+	assert.throws(verify, /PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID/);
+	assert.equal(reads, 0);
+	installed = [{ name: release, namespace: f.namespace, status: "deployed" }];
+	values = {
+		configuration: {
+			api: { "standard-template-target.json": "legacy-release" },
+		},
+	};
+	assert.throws(verify, /PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID/);
+	assert.equal(reads, 0);
+	values = {};
+	for (const stale of [
+		null,
+		{ ...authoritative, revision: 3 },
+		{ ...authoritative, imageDigest: "sha256:" + "f".repeat(64) },
+	]) {
+		actual = stale;
+		assert.throws(verify, /PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID/);
+	}
+	actual = authoritative;
+	assert.doesNotThrow(verify);
+});
+
+test("verified Claude Paseo release requires the adopted projection in every ready API and Worker Pod", async (t) => {
+	const f = fixture(t, "p2");
+	const binding = Buffer.from("exact adopted candidate");
+	const sha256 = createHash("sha256").update(binding).digest("hex");
+	const reports = new Map([
+		["platform-api", sha256],
+		["platform-worker", sha256],
+	]);
+	const pods = new Set(reports.keys());
+	const kube = ([verb, kind, ...args]) => {
+		if (verb === "get" && kind === "namespace") return uid;
+		if (verb === "get" && kind === "secret")
+			return JSON.stringify({
+				kind: "Secret",
+				immutable: true,
+				metadata: { namespace: f.namespace, name: args[0], uid },
+				data: {
+					"claude-paseo-candidate-binding.json": binding.toString("base64"),
+				},
+			});
+		if (verb === "get" && kind === "pods") {
+			const role = args[args.indexOf("-l") + 1].split("component=")[1];
+			return JSON.stringify({
+				items: pods.has(role)
+					? [
+							{
+								metadata: { namespace: f.namespace, name: role + "-fixture" },
+								spec: {
+									volumes: [
+										{
+											name: "configuration",
+											secret: { secretName: role + "-configuration" },
+										},
+									],
+									containers: [
+										{
+											name: role,
+											image: f.target + "/" + role + "@" + digest,
+											volumeMounts: [
+												{
+													name: "configuration",
+													mountPath:
+														role === "platform-worker"
+															? "/var/run/agent-infra/deployment"
+															: "/app/deployment",
+												},
+											],
+										},
+									],
+								},
+								status: { conditions: [{ type: "Ready", status: "True" }] },
+							},
+						]
+					: [],
+			});
+		}
+		assert.equal(verb, "exec");
+		return JSON.stringify(reports.get(args.at(-1)) ?? null);
+	};
+	const verify = () =>
+		verifyLivePreviewClaudePaseo(
+			f.slot,
+			f.release,
+			uid,
+			binding.toString("base64"),
+			kube,
+		);
+	await verify();
+	for (const role of reports.keys()) {
+		pods.delete(role);
+		await assert.rejects(verify, /PREVIEW_LIVE_CLAUDE_PASEO_MISMATCH/);
+		pods.add(role);
+		reports.set(role, null);
+		await assert.rejects(verify, /PREVIEW_LIVE_CLAUDE_PASEO_MISMATCH/);
+		reports.set(role, "e".repeat(64));
+		await assert.rejects(verify, /PREVIEW_LIVE_CLAUDE_PASEO_MISMATCH/);
+		reports.set(role, sha256);
+	}
+	await verify();
 });

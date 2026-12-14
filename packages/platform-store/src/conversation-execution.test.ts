@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { fileURLToPath } from "node:url";
 import {
 	type ConversationExecutionAuthorityV1,
 	type ConversationExecutionTransactionPortV1,
@@ -721,6 +722,7 @@ function tamperedTransaction(
 function createConversation(
 	resolvedAuthority: ConversationExecutionAuthorityV1 = authority,
 	options: {
+		readonly candidateAdmission?: PostgresConversationExecutionOptionsV1["candidateAdmission"];
 		readonly sandbox?: "preparing" | "ready";
 		readonly userDirectory?: PostgresConversationExecutionOptionsV1["userDirectory"];
 		readonly readRequestedModelDisplayName?: PostgresConversationExecutionOptionsV1["readRequestedModelDisplayName"];
@@ -734,6 +736,7 @@ function createConversation(
 	let nextId = 1;
 	const transaction = new PostgresConversationExecutionTransactionV1({
 		confirmSavedPersonalRelayKey: async () => true,
+		candidateAdmission: options.candidateAdmission,
 		databaseUrl,
 		...(options.readRequestedModelDisplayName
 			? { readRequestedModelDisplayName: options.readRequestedModelDisplayName }
@@ -831,6 +834,166 @@ async function commandEffectCounts() {
 }
 
 describe("PostgreSQL Conversation command transaction", () => {
+	it.each(["commit", "expire"] as const)(
+		"settles actual API and Worker registration after a paused Conversation transaction: %s",
+		async (outcome) => {
+			await persistConformanceModelConfiguration(undefined, authority);
+			const before = await commandEffectCounts();
+			const releases: number[] = [];
+			const workerFixture = fileURLToPath(
+				new URL(
+					"../../../apps/platform-worker/src/preview-candidate-adoption.fixture.ts",
+					import.meta.url,
+				),
+			);
+			const { previewCandidateAdoptionFixtureV1 } = (await import(
+				workerFixture
+			)) as {
+				previewCandidateAdoptionFixtureV1(input: {
+					agentId: string;
+					userId: string;
+					configurationRevision: number;
+					runtimeRevision: number;
+					validUntil: number;
+					time: number;
+				}): {
+					readonly decisions: string[];
+					apiAdmission(
+						callback: () => Promise<void>,
+					): Promise<
+						NonNullable<
+							PostgresConversationExecutionOptionsV1["candidateAdmission"]
+						>
+					>;
+					retire(): void;
+				};
+			};
+			const time = Date.now();
+			const until = time + (outcome === "expire" ? 4_000 : 60_000);
+			const fixture = previewCandidateAdoptionFixtureV1({
+				agentId: authority.agentId,
+				userId: authority.actorId,
+				configurationRevision: 1,
+				runtimeRevision: 1,
+				validUntil: until,
+				time,
+			});
+			const candidateAdmission = await fixture.apiAdmission(async () => {
+				releases.push((await commandEffectCounts()).conversations);
+			});
+			const { transaction, useCase } = createConversation(authority, {
+				candidateAdmission,
+			});
+			await client`create function platform.candidate_conversation_pause() returns trigger language plpgsql as $$
+			begin perform pg_advisory_xact_lock(5559); return new; end $$`;
+			await client`create trigger candidate_conversation_pause before insert on platform.conversations
+			for each row execute function platform.candidate_conversation_pause()`;
+			const blocker = postgres(databaseUrl, { max: 1 });
+			try {
+				await blocker`select pg_advisory_lock(5559)`;
+				const request = useCase.createConversation({
+					schemaVersion: 1,
+					agentId: authority.agentId,
+					idempotencyKey: "candidate-paused",
+					requestId: "candidate-paused",
+					traceId: "candidate-paused",
+				});
+				const completed =
+					outcome === "expire"
+						? expect(request).rejects.toThrow()
+						: expect(request).resolves.toMatchObject({ outcome: "accepted" });
+				try {
+					await vi.waitFor(async () => {
+						const [state] =
+							await client`select exists(select 1 from pg_locks where locktype = 'advisory' and objid = 5559 and not granted) as waiting`;
+						expect(state?.waiting).toBe(true);
+					});
+					expect(releases).toEqual([]);
+					expect(await commandEffectCounts()).toEqual(before);
+					expect(fixture.decisions).toHaveLength(1);
+					expect(() => fixture.retire()).toThrow(
+						"PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE",
+					);
+					await expect(
+						candidateAdmission({
+							agentId: authority.agentId,
+							actorId: authority.actorId,
+							operation: "conversation.create",
+						}),
+					).rejects.toThrow("PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE");
+					if (outcome === "expire")
+						await vi.waitFor(
+							() => expect(Date.now()).toBeGreaterThanOrEqual(until),
+							{ timeout: 4_000 },
+						);
+				} finally {
+					await blocker`select pg_advisory_unlock(5559)`;
+					await completed;
+				}
+				const expectedConversations =
+					before.conversations + (outcome === "commit" ? 1 : 0);
+				if (outcome === "expire")
+					expect(await commandEffectCounts()).toEqual(before);
+				expect((await commandEffectCounts()).conversations).toBe(
+					expectedConversations,
+				);
+				expect(releases).toEqual([expectedConversations]);
+				expect(fixture.decisions).toHaveLength(0);
+				expect(() => fixture.retire()).not.toThrow();
+			} finally {
+				await blocker.end();
+				await transaction.close();
+				await client`drop trigger candidate_conversation_pause on platform.conversations`;
+				await client`drop function platform.candidate_conversation_pause()`;
+			}
+		},
+	);
+
+	it("holds candidate admission until the actual Conversation write finishes", async () => {
+		await persistConformanceModelConfiguration(undefined, authority);
+		const before = await commandEffectCounts();
+		const releases: number[] = [];
+		let revision = 1;
+		const { transaction, useCase } = createConversation(authority, {
+			candidateAdmission: async (request) => {
+				expect(request).toMatchObject({
+					agentId: authority.agentId,
+					actorId: authority.actorId,
+					operation: "conversation.create",
+				});
+				return {
+					configurationRevision: revision,
+					runtimeRevision: 1,
+					validUntil: Date.now() + 60_000,
+					async release() {
+						releases.push((await commandEffectCounts()).conversations);
+					},
+				};
+			},
+		});
+		const open = (id: string) =>
+			useCase.createConversation({
+				schemaVersion: 1,
+				agentId: authority.agentId,
+				idempotencyKey: id,
+				requestId: id,
+				traceId: id,
+			});
+		try {
+			expect((await open("candidate-accepted")).outcome).toBe("accepted");
+			expect(releases).toEqual([before.conversations + 1]);
+			const settled = await commandEffectCounts();
+			revision = 2;
+			await expect(open("candidate-stale")).rejects.toThrow();
+			expect(await commandEffectCounts()).toEqual(settled);
+			expect(releases).toEqual([
+				before.conversations + 1,
+				before.conversations + 1,
+			]);
+		} finally {
+			await transaction.close();
+		}
+	});
 	it("pins the Core choice only at cold allocation and preserves it across rollback and replay", async () => {
 		await persistConformanceModelConfiguration(undefined, authority);
 		const { transaction, useCase } = createConversation();

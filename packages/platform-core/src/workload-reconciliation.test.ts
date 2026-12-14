@@ -741,6 +741,56 @@ describe("durable Workload reconciliation", () => {
 		expect(f.state).toMatchObject({ revision: 3, fence: 42 });
 	});
 
+	it("preflights an installed binding change while retaining the verified Workload", async () => {
+		const f = fixture();
+		await f.tick(7);
+		const old = f.state;
+		expect(old?.phase).toBe("ready");
+		const change = vi.fn().mockReturnValueOnce(true).mockReturnValue(false);
+		f.runtime.deploymentBindingChanged = change;
+		vi.mocked(f.runtime.closeRoute).mockClear();
+		await f.tick();
+		expect(f.state).toMatchObject({
+			phase: "preflight",
+			revision: 2,
+			fence: old?.fence,
+			candidate: {
+				configuration: old?.candidate.configuration,
+				deployment: null,
+			},
+			verified: old?.verified,
+			verifiedRevision: old?.verifiedRevision,
+		});
+		expect(f.runtime.closeRoute).not.toHaveBeenCalled();
+		await f.tick();
+		expect(f.state?.phase).toBe("closing");
+		expect(f.state?.verified).toEqual(old?.verified);
+	});
+
+	it("does not renew the budget for an unchanged failed deployment binding", async () => {
+		const f = fixture(undefined, undefined, { maximumAttempts: 2 });
+		await f.tick(7);
+		expect(f.state?.phase).toBe("ready");
+		f.runtime.deploymentBindingChanged = () => true;
+		let binding = "b".repeat(64);
+		f.runtime.deploymentBindingFingerprint = () => binding;
+		vi.mocked(f.runtime.preflight).mockClear();
+		vi.mocked(f.runtime.apply).mockReset().mockResolvedValue("pending");
+		await f.tick(40);
+		expect(f.state).toMatchObject({
+			phase: "failed",
+			attemptedDeploymentBinding: binding,
+		});
+		expect(f.runtime.preflight).toHaveBeenCalledTimes(1);
+		expect(vi.mocked(f.runtime.apply).mock.calls.length).toBeLessThan(8);
+		binding = "c".repeat(64);
+		await f.tick(1);
+		expect(f.state).toMatchObject({
+			phase: "preflight",
+			attemptedDeploymentBinding: binding,
+		});
+	});
+
 	it("repairs the verified route after rejection and reapplies it if its workload is lost", async () => {
 		const f = fixture();
 		await f.tick(7);

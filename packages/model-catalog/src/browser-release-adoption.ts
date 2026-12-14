@@ -10,17 +10,16 @@ import {
 	BrowserTemplateAdoptionV1Schema,
 } from "@agent-infra/contracts/runtime";
 import { readBrowserTemplateConformanceV2 } from "@agent-infra/platform-core";
+import type { StandardTemplateModelBindingV1 } from "./projection.js";
 import { standardTemplateDefinitionsV1 } from "./standard-templates.js";
 
 export type BrowserReleaseTemplateBindingV1 = {
 	readonly templateId: string;
 	readonly imageDigest: string;
-	readonly modelBinding?: {
-		readonly templateId: string;
-		readonly driver: "codex" | "claude" | "acp" | "pi";
-		readonly transport?: "paseo-sdk" | "paseo-sdk-pod";
-		readonly imageDigest: string;
-	};
+	readonly modelBinding?: Pick<
+		StandardTemplateModelBindingV1,
+		"templateId" | "driver" | "transport" | "imageDigest" | "claudePaseoScope"
+	>;
 	readonly browserDeclaration?: BrowserCapabilityDeclarationV1;
 };
 type ReadPublishedBrowserDeclaration = (

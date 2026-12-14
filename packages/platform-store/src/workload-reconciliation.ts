@@ -517,6 +517,8 @@ interface PersistedWorkloadRowV1 {
 	readonly revision: string;
 	readonly state: unknown;
 	readonly certificate_reconciliation: unknown;
+	readonly attempted_deployment_binding: string | null;
+	readonly updated_at: string;
 }
 
 // Keep the state JSON readable by deployed V1 readers. A legacy writer
@@ -524,6 +526,11 @@ interface PersistedWorkloadRowV1 {
 const currentCertificateReconciliationV1 = `
 	case when certificate_reconciliation->'updatedAt' = to_jsonb(extract(epoch from updated_at))
 		then certificate_reconciliation->'data' else null end
+`;
+
+const currentAttemptedDeploymentBindingV1 = `
+	case when attempted_deployment_binding->'updatedAt' = to_jsonb(extract(epoch from updated_at))
+		then attempted_deployment_binding->>'fingerprint' else null end
 `;
 
 function withCertificateReconciliationV1(
@@ -886,7 +893,10 @@ export function openPostgresWorkloadReconciliationStoreV1(options: {
 				throw new Error();
 			const [persistedRow] = await sql<
 				PersistedWorkloadRowV1[]
-			>`select revision::text, state, ${sql.unsafe(currentCertificateReconciliationV1)} as certificate_reconciliation from platform.workload_reconciliations where agent_id = ${agent.id}`;
+			>`select revision::text, state, updated_at::text,
+				${sql.unsafe(currentCertificateReconciliationV1)} as certificate_reconciliation,
+				${sql.unsafe(currentAttemptedDeploymentBindingV1)} as attempted_deployment_binding
+				from platform.workload_reconciliations where agent_id = ${agent.id}`;
 			let persisted = persistedRow ?? null;
 			const decodedState = decodePersistedWorkloadStateV1(
 				persisted?.state,
@@ -946,7 +956,8 @@ export function openPostgresWorkloadReconciliationStoreV1(options: {
 					set state = ${sql.json(state as unknown as postgres.JSONValue)}, updated_at = clock_timestamp()
 					where agent_id = ${agent.id} and revision = ${persisted?.revision ?? null}
 						and state = ${sql.json(persisted?.state as postgres.JSONValue)}
-					returning revision::text, state, null as certificate_reconciliation
+					returning revision::text, state, updated_at::text,
+						null as certificate_reconciliation, null as attempted_deployment_binding
 				`;
 				if (!normalized) throw new Error();
 				persisted = normalized;
@@ -958,6 +969,12 @@ export function openPostgresWorkloadReconciliationStoreV1(options: {
 					decodedState.state,
 					persisted?.certificate_reconciliation,
 				);
+				const fingerprint = persisted?.attempted_deployment_binding;
+				if (fingerprint !== null && fingerprint !== undefined) {
+					if (!/^[a-f0-9]{64}$/u.test(fingerprint))
+						throw new Error("Invalid attempted Workload deployment binding");
+					state = { ...state, attemptedDeploymentBinding: fingerprint };
+				}
 				if (state.fence > management.fence) throw new Error();
 			}
 			const [candidate] = await sql<{ id: string; delivery_fence: string }[]>`
@@ -1249,7 +1266,10 @@ export function openPostgresWorkloadReconciliationStoreV1(options: {
 					const current = await readAgentManagementState(database, agentId);
 					const [row] = await sql<
 						PersistedWorkloadRowV1[]
-					>`select revision::text, state, ${sql.unsafe(currentCertificateReconciliationV1)} as certificate_reconciliation from platform.workload_reconciliations where agent_id = ${agentId} for update`;
+					>`select revision::text, state, updated_at::text,
+				${sql.unsafe(currentCertificateReconciliationV1)} as certificate_reconciliation,
+				${sql.unsafe(currentAttemptedDeploymentBindingV1)} as attempted_deployment_binding
+				from platform.workload_reconciliations where agent_id = ${agentId} for update`;
 					// Writers may commit while the step runs. Persist only a result
 					// derived from inputs that are still current; otherwise the next
 					// step converges on the newer intent from the stored state. A
@@ -1263,6 +1283,9 @@ export function openPostgresWorkloadReconciliationStoreV1(options: {
 							? row !== undefined
 							: !row ||
 								row.revision !== persisted.revision ||
+								row.updated_at !== persisted.updated_at ||
+								row.attempted_deployment_binding !==
+									persisted.attempted_deployment_binding ||
 								!isDeepStrictEqual(row.state, persisted.state) ||
 								!isDeepStrictEqual(
 									row.certificate_reconciliation,
@@ -1294,6 +1317,7 @@ export function openPostgresWorkloadReconciliationStoreV1(options: {
 						certificateWait,
 						retainedFailure,
 						cleanupInterrupted,
+						attemptedDeploymentBinding,
 						...stateWithoutCertificate
 					} = next;
 					const preservingCleanup =
@@ -1331,7 +1355,7 @@ export function openPostgresWorkloadReconciliationStoreV1(options: {
 						certificateReconciliation !== null && !continuingStop;
 					await sql`
 						insert into platform.workload_reconciliations
-							(agent_id, revision, state, registered_pod_uid, next_attempt_at, updated_at, certificate_reconciliation)
+							(agent_id, revision, state, registered_pod_uid, next_attempt_at, updated_at, certificate_reconciliation, attempted_deployment_binding)
 						values (
 							${agentId}, ${next.revision}, ${sql.json(baseState as unknown as postgres.JSONValue)}, ${registeredPodUid ?? null},
 							case when ${parkLegacyWorker} then 'infinity'::timestamptz
@@ -1342,11 +1366,16 @@ export function openPostgresWorkloadReconciliationStoreV1(options: {
 								'dueAt', case when ${next.phase !== "failed"}
 									then extract(epoch from statement_timestamp() + ${delay} * interval '1 millisecond') end,
 								'data', ${sql.json(certificateReconciliation as unknown as postgres.JSONValue)}
+							) end,
+							case when ${attemptedDeploymentBinding ?? null}::text is not null then jsonb_build_object(
+								'updatedAt', extract(epoch from statement_timestamp()),
+								'fingerprint', ${attemptedDeploymentBinding ?? null}::text
 							) end
 						)
 						on conflict (agent_id) do update set revision = excluded.revision,
 							state = excluded.state, registered_pod_uid = excluded.registered_pod_uid, next_attempt_at = excluded.next_attempt_at,
-							updated_at = excluded.updated_at, certificate_reconciliation = excluded.certificate_reconciliation
+							updated_at = excluded.updated_at, certificate_reconciliation = excluded.certificate_reconciliation,
+							attempted_deployment_binding = excluded.attempted_deployment_binding
 					`;
 					// Idle Session Sandboxes follow a ready verified deployment in
 					// this same transaction; periodic monitor write-backs retry the

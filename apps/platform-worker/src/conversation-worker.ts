@@ -119,6 +119,7 @@ export interface PlatformConversationWorkerOptionsV2
 			mutation: ExecutorInstanceMutationV2,
 		) => Promise<{ state: ExecutorInstanceStateV2; permit: boolean } | null>,
 		observeVolumeUsage?: (event: OperationalEvent) => void,
+		beforeCandidateWrite?: () => void,
 	) => Promise<SessionSandboxObservationV1>;
 	readonly pollIntervalMs?: number;
 	/** Discover work as soon as an outbox commit wakes the Worker (#1561);
@@ -657,18 +658,48 @@ export function createPlatformConversationWorkerV2(
 		const browserHandoffExecutor: ConversationBrowserHandoffExecutorV1 = {
 			invoke: async ({ claim, authority, signal }) => {
 				if (!claim.browserHandoff) return { outcome: "unavailable" };
-				if (
-					claim.browserHandoff.command === "confirm_side_effect" ||
-					claim.browserHandoff.command === "reject_side_effect" ||
-					claim.browserHandoff.command === "cancel_side_effect"
-				) {
-					const result = await browserSideEffectExecutor.invoke({
+				const command = claim.browserHandoff;
+				const run = async (): ReturnType<
+					ConversationBrowserHandoffExecutorV1["invoke"]
+				> => {
+					if (
+						command.command === "confirm_side_effect" ||
+						command.command === "reject_side_effect" ||
+						command.command === "cancel_side_effect"
+					) {
+						const result = await browserSideEffectExecutor.invoke({
+							identity: { userId: claim.actorId },
+							conversationId: claim.conversationId,
+							command: command,
+							idempotencyKey: claim.itemId,
+							requestId: claim.requestId,
+							traceId: claim.traceId,
+							signal: signal ?? AbortSignal.timeout(30_000),
+							agentId: claim.agentId,
+							channelId: claim.channelId,
+							executionId: claim.executionId,
+							turnId: claim.turnId,
+							sessionGeneration: claim.sessionGeneration,
+							deliveryFence: claim.executionDeliveryFence,
+							hostSessionRef: claim.hostSessionRef,
+							runtimeGrant: authority.runtimeGrant,
+							claim,
+						});
+						return result.outcome === "accepted" ||
+							result.outcome === "replayed"
+							? { outcome: result.outcome }
+							: result.outcome === "unknown"
+								? { outcome: "unknown" as const }
+								: { outcome: "unavailable" as const };
+					}
+					const result = await browserCommandExecutor.invoke({
 						identity: { userId: claim.actorId },
 						conversationId: claim.conversationId,
-						command: claim.browserHandoff,
+						command: command,
 						idempotencyKey: claim.itemId,
 						requestId: claim.requestId,
 						traceId: claim.traceId,
+						...(claim.traceParent ? { traceParent: claim.traceParent } : {}),
 						signal: signal ?? AbortSignal.timeout(30_000),
 						agentId: claim.agentId,
 						channelId: claim.channelId,
@@ -685,31 +716,33 @@ export function createPlatformConversationWorkerV2(
 						: result.outcome === "unknown"
 							? { outcome: "unknown" as const }
 							: { outcome: "unavailable" as const };
+				};
+				const candidateAction =
+					command.command === "take_over" ||
+					command.command === "return_to_agent" ||
+					command.command === "confirm_side_effect";
+				if (!candidateAction || !options.holdCandidateDecision) return run();
+				let release: Awaited<
+					ReturnType<NonNullable<typeof options.holdCandidateDecision>>
+				>;
+				try {
+					release = await options.holdCandidateDecision({
+						agentId: claim.agentId,
+						actorId: claim.actorId,
+						principalKind: claim.principal?.kind ?? "user",
+						operation: "browser.handoff",
+					});
+				} catch {
+					return { outcome: "unavailable" };
 				}
-				const result = await browserCommandExecutor.invoke({
-					identity: { userId: claim.actorId },
-					conversationId: claim.conversationId,
-					command: claim.browserHandoff,
-					idempotencyKey: claim.itemId,
-					requestId: claim.requestId,
-					traceId: claim.traceId,
-					...(claim.traceParent ? { traceParent: claim.traceParent } : {}),
-					signal: signal ?? AbortSignal.timeout(30_000),
-					agentId: claim.agentId,
-					channelId: claim.channelId,
-					executionId: claim.executionId,
-					turnId: claim.turnId,
-					sessionGeneration: claim.sessionGeneration,
-					deliveryFence: claim.executionDeliveryFence,
-					hostSessionRef: claim.hostSessionRef,
-					runtimeGrant: authority.runtimeGrant,
-					claim,
-				});
-				return result.outcome === "accepted" || result.outcome === "replayed"
-					? { outcome: result.outcome }
-					: result.outcome === "unknown"
-						? { outcome: "unknown" as const }
-						: { outcome: "unavailable" as const };
+				return release
+					? runtime!.withCandidateTransport(
+							release,
+							run,
+							(result) =>
+								result.outcome === "accepted" || result.outcome === "replayed",
+						)
+					: run();
 			},
 		};
 		dispatch = createConversationDispatchUseCaseV1(
@@ -977,6 +1010,22 @@ export function createPlatformConversationWorkerV2(
 			}))
 		)
 			return;
+		let releaseCandidateDecision: Awaited<
+			ReturnType<NonNullable<typeof options.holdCandidateDecision>>
+		>;
+		let issuedCandidateWrite = false;
+		if (claim.purpose === "prepare" && claim.desiredState === "running") {
+			try {
+				releaseCandidateDecision = await options.holdCandidateDecision?.({
+					agentId: claim.sandbox.agentId,
+					actorId: claim.sandbox.principal.id,
+					principalKind: claim.sandbox.principal.kind,
+					operation: "session.prepare",
+				});
+			} catch {
+				return;
+			}
+		}
 		let observation: SessionSandboxObservationV1;
 		let renewal: ReturnType<typeof setInterval> | undefined;
 		let reconciliationFailed = false;
@@ -991,8 +1040,10 @@ export function createPlatformConversationWorkerV2(
 					claim,
 					leaseDurationMs,
 				}))
-			)
+			) {
+				await releaseCandidateDecision?.();
 				return;
+			}
 			let leaseLost = false;
 			sandboxClaims.set(
 				item.itemId,
@@ -1018,6 +1069,14 @@ export function createPlatformConversationWorkerV2(
 				},
 				Math.max(100, Math.floor(leaseDurationMs / 3)),
 			);
+			try {
+				releaseCandidateDecision?.assertCurrent();
+			} catch {
+				clearInterval(renewal);
+				renewal = undefined;
+				await releaseCandidateDecision?.();
+				return;
+			}
 			observation = await options.receiveSandbox(
 				claim,
 				// Kubernetes mutations are not cancellable by the client. Keep the
@@ -1054,6 +1113,11 @@ export function createPlatformConversationWorkerV2(
 						: null;
 				},
 				observeVolumeUsage,
+				releaseCandidateDecision &&
+					(() => {
+						releaseCandidateDecision!.assertCurrent();
+						issuedCandidateWrite = true;
+					}),
 			);
 			clearInterval(renewal);
 			renewal = undefined;
@@ -1073,6 +1137,12 @@ export function createPlatformConversationWorkerV2(
 		} catch (error) {
 			reconciliationFailed = true;
 			if (renewal) clearInterval(renewal);
+			if (
+				!issuedCandidateWrite &&
+				error instanceof ConversationRuntimeHostError &&
+				error.notSent
+			)
+				await releaseCandidateDecision?.().catch(() => {});
 			// 只记录有界的类名与失败原因，不记录消息、栈或资源名（#2733）。之前这里静默吞掉，
 			// 调谐一直失败时 Worker 日志里一行都没有。
 			try {
@@ -1129,6 +1199,8 @@ export function createPlatformConversationWorkerV2(
 			sessionRecoveryClaimSha256V1(item.itemId, claim.deliveryFence),
 		);
 		await store.recordSandboxObservation({ claim, observation });
+		if (!reconciliationFailed && observation.status !== "unknown")
+			await releaseCandidateDecision?.();
 		if (!reconciliationFailed && observation.workspaceSnapshot)
 			observeSnapshot({
 				...observation.workspaceSnapshot,

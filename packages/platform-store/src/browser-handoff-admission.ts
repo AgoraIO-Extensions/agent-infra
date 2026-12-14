@@ -15,6 +15,10 @@ import {
 	reserveIdempotency,
 } from "./conversation-execution-sql.js";
 import postgres from "./observed-postgres.js";
+import {
+	type CandidateAdmission,
+	runCandidateAdmissionTransaction,
+} from "./preview-candidate-admission.js";
 
 function digest(value: unknown): string {
 	return createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -137,8 +141,14 @@ export class PostgresBrowserHandoffAdmissionTransactionV1
 {
 	readonly #client: ReturnType<typeof postgres>;
 
-	constructor(options: { readonly databaseUrl: string }) {
+	readonly #candidateAdmission: CandidateAdmission | undefined;
+
+	constructor(options: {
+		readonly databaseUrl: string;
+		readonly candidateAdmission?: CandidateAdmission;
+	}) {
 		this.#client = postgres(options.databaseUrl, { max: 10 });
+		this.#candidateAdmission = options.candidateAdmission;
 	}
 
 	/** Read the current binding for API preflight; admission rechecks it in one transaction. */
@@ -230,8 +240,29 @@ export class PostgresBrowserHandoffAdmissionTransactionV1
 			BrowserHandoffAdmissionTransactionPortV1["admit"]
 		>[2],
 	): Promise<BrowserHandoffAdmissionDecisionV1> {
-		return this.#client.begin(async (transaction) =>
-			this.#admitInTransaction(transaction, request, decide, isAuthorized),
+		const command = request.command.command.command;
+		const requiresCandidate =
+			command === "take_over" ||
+			command === "return_to_agent" ||
+			command === "confirm_side_effect";
+		const admission = requiresCandidate
+			? await this.#candidateAdmission?.({
+					agentId: request.authority.agentId,
+					actorId: request.authority.actorId,
+					operation: "browser.handoff",
+				})
+			: undefined;
+		return runCandidateAdmissionTransaction(
+			(callback) =>
+				this.#client
+					.begin(async (transaction) => ({
+						result: await callback(transaction),
+					}))
+					.then(({ result }) => result),
+			admission,
+			request.authority.agentId,
+			(transaction) =>
+				this.#admitInTransaction(transaction, request, decide, isAuthorized),
 		);
 	}
 
