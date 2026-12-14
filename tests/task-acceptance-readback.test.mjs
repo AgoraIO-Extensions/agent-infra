@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+	acceptanceResultStage,
 	agentTemplateImageMatches,
 	taskAcceptanceReadback,
 } from "../deploy/ack/task-acceptance-readback.ts";
@@ -401,5 +402,38 @@ test("application readback rejects a foreign original principal, actor, executio
 			executionId,
 		),
 		false,
+	);
+});
+
+test("#5510 classifies only bound observations from the expected templates", () => {
+	const noSubject = {
+		passed: false,
+		subjectCount: 0,
+		templates: { codex: false },
+	};
+	const templateFailure = { ...noSubject, subjectCount: 1 };
+	assert.equal(
+		acceptanceResultStage({ templates: {} }, noSubject),
+		"ACCEPT_STAGE_NO_TEMPLATE_RESULTS",
+	);
+	assert.equal(
+		acceptanceResultStage(
+			{ templates: { unknown: { passed: true } } },
+			noSubject,
+		),
+		"ACCEPT_STAGE_NO_TEMPLATE_RESULTS",
+	);
+	const receipt = { templates: { codex: { passed: false } } };
+	assert.equal(
+		acceptanceResultStage(receipt, noSubject),
+		"ACCEPT_STAGE_NO_SUBJECTS",
+	);
+	assert.equal(
+		acceptanceResultStage(receipt, templateFailure),
+		"ACCEPT_STAGE_TEMPLATE_FAILED",
+	);
+	assert.equal(
+		acceptanceResultStage(receipt, { passed: false, templates: {} }),
+		undefined,
 	);
 });

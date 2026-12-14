@@ -4,6 +4,7 @@ import {
 	loggedStepErrorCodes,
 	stepErrorCodes,
 	stepErrorCodesText,
+	stepFailureText,
 } from "../deploy/ack/step-error-codes.ts";
 
 const output = [
@@ -146,6 +147,25 @@ test("#5475 the exact template-preflight prefix opens a code; other word prefixe
 				"  template-preflight: SECRET_VALUE_9",
 			].join("\n"),
 		),
+		[],
+	);
+});
+
+test("#5510 stage codes follow the existing error codes without changing their parsing", () => {
+	const failure = stepFailureText(
+		["CACHE_GROUP_LIMIT_EXCEEDED", "P1_RETAINED_BINDING_UNEXPECTED"],
+		"DEPLOY_STAGE_GATE",
+	);
+	assert.equal(
+		failure,
+		"error codes: CACHE_GROUP_LIMIT_EXCEEDED, P1_RETAINED_BINDING_UNEXPECTED; stage code: DEPLOY_STAGE_GATE",
+	);
+	assert.deepEqual(loggedStepErrorCodes(failure), [
+		"CACHE_GROUP_LIMIT_EXCEEDED",
+		"P1_RETAINED_BINDING_UNEXPECTED",
+	]);
+	assert.deepEqual(
+		loggedStepErrorCodes(stepFailureText([], "ACCEPT_STAGE_COMMAND")),
 		[],
 	);
 });

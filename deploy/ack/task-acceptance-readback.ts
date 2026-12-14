@@ -21,6 +21,20 @@ function object(value: unknown): Record<string, unknown> | undefined {
 		return value as Record<string, unknown>;
 }
 
+/** Classify bounded observations from a receipt already checked against this run. */
+export function acceptanceResultStage(
+	receipt: unknown,
+	result: { passed: boolean; subjectCount?: number; templates: Record<string, boolean> },
+) {
+	if (result.passed || result.subjectCount === undefined) return;
+	const templates = object(object(receipt)?.templates);
+	const ids = Object.keys(result.templates);
+	if (!ids.some(id => typeof object(templates?.[id])?.passed === "boolean"))
+		return "ACCEPT_STAGE_NO_TEMPLATE_RESULTS";
+	if (result.subjectCount === 0) return "ACCEPT_STAGE_NO_SUBJECTS";
+	if (ids.some(id => !result.templates[id])) return "ACCEPT_STAGE_TEMPLATE_FAILED";
+}
+
 function nonEmpty(value: unknown): value is string {
 	return typeof value === "string" && value.trim().length > 0;
 }

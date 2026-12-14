@@ -22,6 +22,10 @@ export function stepErrorCodesText(codes: readonly string[]): string {
 	return "error codes: " + (codes.length ? codes.join(", ") : "none");
 }
 
+export function stepFailureText(codes: readonly string[], stageCode?: string): string {
+	return stepErrorCodesText(codes) + (stageCode ? `; stage code: ${stageCode}` : "");
+}
+
 export function loggedStepErrorCodes(log: string): string[] | undefined {
 	const last = [...log.matchAll(logged)].at(-1)?.[1];
 	if (last === undefined) return undefined;

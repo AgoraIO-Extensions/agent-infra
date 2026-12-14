@@ -712,7 +712,11 @@ Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 
   diff、Pod 与节点地址、内部主机）只保存在集群内的日志 Secret。步骤失败时，回执的该步骤记录、Summary 与 run
   日志另列该步骤输出中的错误码：只取位于输出行首（可带 `Error:` 类前缀、`deploy.sh:` 这类带扩展名的脚本名前缀，或私有模板预检的精确前缀 `template-preflight:`；其他 `word:` 形式不算前缀）、其后为冒号或行尾的
   `ABC_DEF` 形大写 token，每行最多一个，不取其后文本，也不取赋值、引号或结构化字段中的值；按出现顺序最多 3 个，
-  没有时为 `none`。输出由执行器直接捕获的 `preflight-manifest` 失败时同样记为失败步骤，其原始输出仍不进入任何日志；预览
+  没有时为 `none`。生产 `deploy` 和 `accept` 的失败步骤另在回执的 `stageCode`、Summary 与 run 日志记录固定阶段码。
+  阶段码由执行器按调用边界或已绑定的验收回读结果选取，独立于从输出提取的错误码。阶段码只标识失败阶段或观察到的结果，
+  例如缺少模板结论、缺少已核验业务主体或有模板失败。生产验收阶段码本身不能证明 Task 有无受理。阶段码及处置见
+  [生产部署手册](../../deploy/ack/PRODUCTION-DEPLOY.md#生产失败阶段码)。
+  输出由执行器直接捕获的 `preflight-manifest` 失败时同样记为失败步骤，其原始输出仍不进入任何日志；预览
   写入的结果行沿用同一规则。基准同步的公开回执另列变化文件的相对路径、
   SHA-256 与字节回读结论；执行器生成镜像绑定时另记底稿 revision、其 App source 与文件 SHA-256；补齐保留模板发布时另记来源 revision、追加的 App source 与记录文件 SHA-256；选择标准模板发布 ID 时另记各模板的 ID 与镜像有变化的模板。日志 Secret 位于执行器专用的日志 namespace，部署凭据保存在独立 namespace。独立 `accept` 仅在已授权验收 Agent 上创建业务 Task，
   `status`、`diff`、`verify` 继续只读。
