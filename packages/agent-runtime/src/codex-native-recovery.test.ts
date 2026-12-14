@@ -22,6 +22,7 @@ import {
 	codexConversationKey,
 } from "./codex-app-server-bridge.js";
 import { syntheticCodexContainerBoundary } from "./codex-container-boundary.test-support.js";
+import { recordRecoverySnapshot } from "./codex-native-recovery-evidence.test-support.js";
 import { CodexRuntimeDriver } from "./codex-runtime-driver.js";
 import type { RuntimeDriverCommand } from "./driver.js";
 import { FileRuntimeStore } from "./file-runtime-store.js";
@@ -608,8 +609,26 @@ async function waitForNativeHistorySeed(
 		);
 }
 
-async function seedDriver(path: string) {
-	await loopbackResponsesProvider(dirname(path));
+async function seedDriver(path: string, scenario?: "close" | "crash") {
+	const provider = await loopbackResponsesProvider(dirname(path));
+	let closeResult: "not-run" | "returned" | "threw" = "not-run";
+	const record = (
+		point: "before-close" | "after-close" | "before-reopen" | "first-read",
+		firstRead?: unknown,
+	) => {
+		if (!scenario) return;
+		recordRecoverySnapshot({
+			path,
+			home: nativeHome(path),
+			executionId: "synthetic-execution",
+			scenario,
+			point,
+			firstRead,
+			closeResult,
+			provider: provider.trace(),
+			providerRequests: provider.requestCount(),
+		});
+	};
 	const driver = await nativeDriver(path);
 	const accepted = await driver.execute(submit());
 	expect(accepted.result.outcome).toBe("accepted");
@@ -642,8 +661,15 @@ async function seedDriver(path: string) {
 		)
 		.toBe(true);
 	// Closing the real native process cancels its Turn and flushes native history.
-	await driver.close();
-	return accepted;
+	record("before-close");
+	closeResult = "threw";
+	try {
+		await driver.close();
+		closeResult = "returned";
+	} finally {
+		record("after-close");
+	}
+	return { accepted, record };
 }
 
 afterEach(async () => {
@@ -1084,7 +1110,7 @@ describe
 			expect(afterStop.operationPhases).not.toContain("cancelled");
 		}, 90_000);
 
-		it.each(["close", "crash"])(
+		it.each(["close", "crash"] as const)(
 			"restores durable native Session, Turn, history and workspace after %s",
 			async (exit) => {
 				const root = await directory();
@@ -1104,20 +1130,26 @@ describe
 				vi.stubEnv("CODEX_HOME", personal);
 				vi.stubEnv("OPENAI_API_KEY", "synthetic-parent-credential");
 				vi.stubEnv("TMPDIR", scratch);
-				const accepted = await seedDriver(path);
+				const { accepted, record } = await seedDriver(path, exit);
 				expect(await readdir(scratch)).toEqual([]);
 				if (!accepted.nativeSessionRef)
 					throw new Error("Expected session reference");
 				const original = await mapping(path);
 				const workspace = join(nativeWorkspace(path), "synthetic.txt");
 				await writeFile(workspace, "synthetic workspace");
+				record("before-reopen");
 				const first = await nativeDriver(path);
-				expect(
-					await first.getStatus(
+				let firstStatus: Awaited<ReturnType<typeof first.getStatus>> | "threw" =
+					"threw";
+				try {
+					firstStatus = await first.getStatus(
 						accepted.nativeSessionRef,
 						"synthetic-execution",
-					),
-				).toBe("cancelled");
+					);
+				} finally {
+					record("first-read", firstStatus);
+				}
+				expect(firstStatus).toBe("cancelled");
 				expect(ownedNativeProcesses()).toHaveLength(1);
 				if (exit === "close") await first.close();
 				else await crash();
@@ -1180,7 +1212,7 @@ describe
 			"fails closed on %s native history without replacing the Session",
 			async (damage) => {
 				const path = join(await directory(), "driver.json");
-				const accepted = await seedDriver(path);
+				const { accepted } = await seedDriver(path);
 				const original = await mapping(path);
 				const home = nativeHome(path);
 				const rollouts = (await readdir(home, { recursive: true })).filter(
