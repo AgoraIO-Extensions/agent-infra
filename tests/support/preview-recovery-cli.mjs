@@ -3,19 +3,22 @@ import { createHash } from "node:crypto";
 import {
 	appendFileSync,
 	mkdirSync,
+	mkdtempSync,
 	readFileSync,
 	writeFileSync,
 	writeSync,
 } from "node:fs";
 import { registerHooks, syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { appSourceExports } from "../../deploy/ack/app-executor.ts";
 import { unpack } from "../../deploy/ack/preflight-results.ts";
 import { publishInputs } from "../../deploy/ack/preview-deployment-inputs.ts";
 import { applyPreviewHelm as applyProductionPreviewHelm } from "../../deploy/ack/preview-helm-write.ts";
+import { renderPreviewValues } from "../../deploy/ack/preview-render-values.ts";
 import { updateSlot } from "../../deploy/ack/preview-slot-writer.ts";
-import { parseClaudePaseoCandidateBindingV1 } from "../../packages/model-catalog/dist/index.mjs";
 import { previewCandidateAdoptionCoordinator } from "../../packages/model-catalog/src/preview-candidate-adoption.ts";
+import { candidateReleaseManifests } from "./preview-candidate-archive.mjs";
 
 export function servePreviewRecovery(path) {
 	const fixture = JSON.parse(readFileSync(path));
@@ -283,6 +286,12 @@ export function servePreviewRecovery(path) {
 			}
 			value = "";
 		} else if (
+			tool === process.execPath &&
+			args[0]?.endsWith("/template-model-preflight.mjs")
+		) {
+			trace({ newModelMeasurement: true });
+			throw new Error("Unexpected model preflight during candidate withdrawal");
+		} else if (
 			tool === "git" &&
 			privateRepo &&
 			["ls-remote", "archive"].includes(args[0])
@@ -365,40 +374,9 @@ export function servePreviewRecovery(path) {
 		const target = JSON.parse(
 			readFileSync(env.AGENT_INFRA_RELEASE_FILE, "utf8"),
 		);
-		const digest = (value) =>
-			"sha256:" + createHash("sha256").update(value).digest("hex");
-		const manifestImage = (name, hash = digest(name)) => ({
-			repository: "ghcr.io/agoraio-extensions/agent-infra/" + name,
-			digest: hash,
-		});
-		const groups = {
-			"platform-amd64": {
-				web: manifestImage("web"),
-				platformApi: manifestImage("platform-api"),
-				platformWorker: manifestImage("platform-worker"),
-				enterpriseDirectorySync: manifestImage("enterprise-directory-sync"),
-			},
-			"runtime-host": {
-				runtimeHost: manifestImage("agent-runtime-host"),
-				customBase: manifestImage("custom-agent-base"),
-			},
-			"templates-amd64": Object.fromEntries(
-				Object.entries(candidateInstallation.images).map(([id, image]) => [
-					id,
-					manifestImage("agent-runtime-" + id, image),
-				]),
-			),
-		};
-		target.manifests = Object.fromEntries(
-			Object.entries(groups).map(([name, images]) => [
-				name,
-				{
-					schemaVersion: 1,
-					commitSha: candidate,
-					platform: "linux/amd64",
-					images,
-				},
-			]),
+		target.manifests = candidateReleaseManifests(
+			candidate,
+			candidateInstallation.images,
 		);
 		writeFileSync(env.AGENT_INFRA_RELEASE_FILE, JSON.stringify(target));
 		const encode = (value) => Buffer.from(String(value)).toString("base64");
@@ -407,20 +385,25 @@ export function servePreviewRecovery(path) {
 		let nativeArchive;
 		let gate = coordinator;
 		const selected = () => (nativeArchive ? 4 : deployed ? 3 : 2);
-		const nativeConfig = () => ({
-			api: Object.fromEntries(
-				Object.entries(files.api).filter(
-					([key]) => !key.startsWith("claude-paseo"),
-				),
-			),
-			worker: Object.fromEntries(
-				Object.entries(files.worker).filter(
-					([key]) =>
-						!key.startsWith("claude-paseo") &&
-						!key.startsWith("browser-conformance"),
-				),
-			),
-		});
+		let nativeConfig;
+		const roleRoot = mkdtempSync(join(options.work, "candidate-role-"));
+		if (withdrawing) {
+			for (const [role, configuration] of Object.entries(files)) {
+				const mount = join(roleRoot, role);
+				mkdirSync(mount);
+				for (const [name, bytes] of Object.entries(configuration)) {
+					const content = Buffer.from(bytes, "base64");
+					const mounted =
+						mode === "candidate-withdrawal-policy-drift" &&
+						role === "worker" &&
+						name === "configuration.mjs"
+							? content.toString() +
+								'\nworkloadInput.policy.resources.limits.cpu = "2";'
+							: content;
+					writeFileSync(join(mount, name), mounted, { mode: 0o600 });
+				}
+			}
+		}
 		const helm = (args) => {
 			if (args.includes("list"))
 				return args.includes("json")
@@ -459,7 +442,7 @@ export function servePreviewRecovery(path) {
 								},
 								deploymentRelease: target,
 								deploymentPreflightResults: nativeArchive ?? archive,
-								configuration: nativeArchive ? nativeConfig() : files,
+								configuration: nativeArchive ? nativeConfig : files,
 							}
 						: {
 								previewSlot: {
@@ -596,15 +579,68 @@ export function servePreviewRecovery(path) {
 			) {
 				const role =
 					args[args.indexOf("-c") + 1] === "platform-api" ? "api" : "worker";
-				const bytes = Buffer.from(
-					files[role]["claude-paseo-candidate-binding.json"],
-					"base64",
+				const mount = join(roleRoot, role);
+				const token = join(mount, "claude-paseo-adoption-token");
+				const [script, ...scriptArgs] = args.slice(args.indexOf("-e") + 1);
+				const launch = spawnSync(
+					process.execPath,
+					[
+						"--import",
+						fileURLToPath(
+							new URL("./preview-candidate-role.mjs", import.meta.url),
+						),
+						"--input-type=module",
+						"-e",
+						script,
+						...scriptArgs,
+					],
+					{
+						encoding: "utf8",
+						env: {
+							PATH: process.env.PATH,
+							FIXTURE_ROLE_MOUNT: mount,
+							PLATFORM_API_CONFIGURATION_MODULE: pathToFileURL(
+								join(mount, "configuration.mjs"),
+							).href,
+							PLATFORM_API_DEPLOYMENT_MODULE: new URL(
+								"../../apps/platform-api/dist/deployment.mjs",
+								import.meta.url,
+							).href,
+							PLATFORM_WORKER_DEPLOYMENT_MODULE: new URL(
+								"../../apps/platform-worker/dist/deployment.mjs",
+								import.meta.url,
+							).href,
+							PLATFORM_API_PROXY_TOKEN_FILE: token,
+							PLATFORM_API_NATIVE_METADATA_WORKER_ORIGIN:
+								"http://platform-worker-native-metadata",
+							PLATFORM_API_NATIVE_METADATA_WORKER_SERVICE_TOKEN_FILE: token,
+							PLATFORM_WORKER_NAMESPACE: ns,
+							PLATFORM_DATABASE_URL:
+								"postgresql://fixture:fixture@127.0.0.1:1/platform",
+							PLATFORM_API_NATIVE_METADATA_INSTANCE_UID:
+								fixture.installationUid,
+							PLATFORM_WORKER_CANDIDATE_INSTANCE_UID: fixture.installationUid,
+							PLATFORM_API_CLAUDE_PASEO_TARGET: readFileSync(
+								join(mount, "claude-paseo-adoption-target"),
+								"utf8",
+							),
+							PLATFORM_WORKER_CLAUDE_PASEO_TARGET: readFileSync(
+								join(mount, "claude-paseo-adoption-target"),
+								"utf8",
+							),
+						},
+					},
 				);
-				const installed = parseClaudePaseoCandidateBindingV1(
-					JSON.parse(bytes.toString("utf8")),
-				);
-				assert.equal(installed.scope.source, candidate);
-				return JSON.stringify(createHash("sha256").update(bytes).digest("hex"));
+				if (launch.status !== 0) {
+					// The exec boundary reports the exit status, never private process output.
+					const reason = launch.stderr.match(
+						/WorkloadDeploymentErrorV1: ([A-Z_]+)/u,
+					)?.[1];
+					if (reason) trace({ roleRejection: role, reason });
+					throw new Error("PREVIEW_LIVE_CLAUDE_PASEO_MISMATCH");
+				}
+				trace({ roleAssembly: role });
+				return launch.stdout;
 			}
 			if (withdrawing && operation === "exec")
 				return createHash("sha256")
@@ -712,23 +748,38 @@ export function servePreviewRecovery(path) {
 				verifyPreviewPlatformAccess: () => false,
 				readPreviewClaudePaseoCandidate: async () => candidateScope,
 				deployedPreviewRevision: selected,
-				renderPreviewChart: async ({ options: render }) => ({
-					values: {
-						claudePaseoCandidate: withdrawing ? undefined : candidateScope,
-						values: {
-							deploymentRelease: target,
-							configuration: withdrawing
-								? nativeConfig()
-								: render.pending
-									? {}
-									: files,
-						},
-					},
-					manifest,
-					documents: [],
-					manifestPath: "",
-					valuesArgs: [],
-				}),
+				renderPreviewChart: async ({ slot, release, options: render }) => {
+					const values = withdrawing
+						? await renderPreviewValues(slot, release, render)
+						: {
+								claudePaseoCandidate: candidateScope,
+								values: {
+									deploymentRelease: target,
+									configuration: render.pending ? {} : files,
+								},
+							};
+					if (withdrawing && !render.pending) {
+						nativeConfig = values.values.configuration;
+						for (const role of ["api", "worker"]) {
+							assert.ok(nativeConfig[role]["configuration.mjs"]);
+							for (const key of [
+								"browser-conformance-candidate.json",
+								"claude-paseo-candidate-binding.json",
+								"claude-paseo-adoption-token",
+								"claude-paseo-adoption-target",
+							])
+								assert.equal(nativeConfig[role][key], undefined);
+						}
+						trace({ renderedWithdrawal: true });
+					}
+					return {
+						values,
+						manifest,
+						documents: [],
+						manifestPath: "",
+						valuesArgs: [],
+					};
+				},
 				verifyRenderedPreviewRegistry: remote("registry"),
 				verifyPreviewPullImages: remote("images"),
 				runPreviewNetworkPolicy: remote("network"),

@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -6,11 +7,57 @@ import {
 	preflightCapacityInputSha256,
 } from "../../deploy/ack/preflight-results.ts";
 import {
+	assertTemplateCapacityReceipt,
 	readSingleAgentTemplateValidationInput,
+	readTemplateValidationAdoptionInputs,
 	templatePreflightValidationReceipt,
+	validateTemplateValidationExpectations,
 } from "../../deploy/ack/template-validation.mjs";
+import { validateCapacityBindings } from "../../deploy/ack/workload-capacity.ts";
 import { adoptTemplateValidationV2 } from "../../packages/model-catalog/dist/index.mjs";
-import { workloadResourceConfigurationHashV1 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
+import {
+	piContainerResources,
+	workloadResourceConfigurationHashV1,
+} from "../../packages/platform-core/src/workload-resource-configuration.ts";
+
+export function candidateReleaseManifests(sourceSha, templates) {
+	const pinnedImage = (
+		name,
+		digest = "sha256:" + createHash("sha256").update(name).digest("hex"),
+	) => ({
+		repository: "ghcr.io/agoraio-extensions/agent-infra/" + name,
+		digest,
+	});
+	const groups = {
+		"platform-amd64": {
+			web: pinnedImage("web"),
+			platformApi: pinnedImage("platform-api"),
+			platformWorker: pinnedImage("platform-worker"),
+			enterpriseDirectorySync: pinnedImage("enterprise-directory-sync"),
+		},
+		"runtime-host": {
+			runtimeHost: pinnedImage("agent-runtime-host"),
+			customBase: pinnedImage("custom-agent-base"),
+		},
+		"templates-amd64": Object.fromEntries(
+			Object.entries(templates).map(([id, image]) => [
+				id,
+				pinnedImage("agent-runtime-" + id, image),
+			]),
+		),
+	};
+	return Object.fromEntries(
+		Object.entries(groups).map(([name, images]) => [
+			name,
+			{
+				schemaVersion: 1,
+				commitSha: sourceSha,
+				platform: "linux/amd64",
+				images,
+			},
+		]),
+	);
+}
 
 export async function previewCandidateArchiveFixture(
 	directory,
@@ -82,42 +129,6 @@ export async function previewCandidateArchiveFixture(
 		"claude",
 		context,
 	);
-	const capacityBytes = Buffer.from(
-		JSON.stringify({
-			schemaVersion: 1,
-			sourceCommit: scope.source,
-			imageDigest: target.imageDigest,
-			transport: target.transport,
-			scope: "ack-runtime-capacity",
-			terminalStatus: "completed",
-			replyMatched: true,
-			modelOperationCount: 1,
-			completedAt: measured.validatedAt,
-		}),
-	);
-	const capacityHash = createHash("sha256").update(capacityBytes).digest("hex");
-	const candidateBinding = Buffer.from(
-		JSON.stringify({
-			schemaVersion: 1,
-			target,
-			scope,
-			imageRepository: `registry.example/project/preview/${target.slot}/agent-runtime-claude`,
-			validation: adoptTemplateValidationV2({
-				...evidence,
-				context,
-				adoptedAt: Date.now(),
-			}),
-			preflight: evidence.preflightBytes.toString("base64"),
-			capacity: {
-				schemaVersion: 1,
-				imageDigest: target.imageDigest,
-				resourceProfileRef: "fixture",
-				resourceConfigurationHash: "a".repeat(64),
-				maximumConcurrentExecutions: 1,
-				conformanceEvidenceHash: capacityHash,
-			},
-		}),
-	).toString("base64");
 	const capacity = {
 		schemaVersion: 1,
 		resourceProfileRef: "fixture",
@@ -128,10 +139,101 @@ export async function previewCandidateArchiveFixture(
 		storageSize: "2Gi",
 		storageClassName: "fixture-storage",
 	};
+	const resourceConfigurationHash =
+		workloadResourceConfigurationHashV1(capacity);
+	const capacityProfile = (imageDigest, bytes) => ({
+		schemaVersion: 1,
+		imageDigest,
+		resourceProfileRef: capacity.resourceProfileRef,
+		resourceConfigurationHash,
+		maximumConcurrentExecutions: 1,
+		conformanceEvidenceHash: createHash("sha256").update(bytes).digest("hex"),
+	});
+	const verifyCapacity = (template, preflight, receipt, bytes) => {
+		const profile = capacityProfile(template.imageDigest, bytes);
+		assertTemplateCapacityReceipt(
+			receipt,
+			preflight,
+			template,
+			scope.source,
+			undefined,
+			capacity,
+		);
+		validateCapacityBindings(
+			[{ source: { kind: "standard", templateId: template.templateId } }],
+			[template],
+			capacity,
+			[profile],
+			new Map([[template.imageDigest, bytes]]),
+		);
+		return profile;
+	};
+	const measurement = (imageDigest) => ({
+		schemaVersion: 1,
+		imageDigest,
+		sourceCommit: scope.source,
+		scope: "ack-runtime-capacity",
+		maximumConcurrentExecutions: 1,
+		terminalStatus: "completed",
+		replyMatched: true,
+		submittedAt: measured.validatedAt,
+		completedAt: measured.validatedAt,
+		modelOperationCount: 1,
+		observedResources: capacity.resources,
+		storageSize: capacity.storageSize,
+		storageClassName: capacity.storageClassName,
+	});
+	const candidateMeasurement = {
+		...measurement(target.imageDigest),
+		transport: target.transport,
+		observedContainerResources: [
+			{
+				name: "runtime",
+				resources: piContainerResources(capacity.resources, "host"),
+			},
+			{
+				name: "claude-paseo",
+				resources: piContainerResources(capacity.resources, "pi"),
+			},
+		],
+	};
+	const capacityBytes = Buffer.from(JSON.stringify(candidateMeasurement));
+	const candidateProfile = verifyCapacity(
+		{
+			templateId: "claude",
+			imageDigest: target.imageDigest,
+			transport: target.transport,
+		},
+		evidence.preflight,
+		candidateMeasurement,
+		capacityBytes,
+	);
+	const capacityHash = candidateProfile.conformanceEvidenceHash;
+	const candidateBinding = Buffer.from(
+		JSON.stringify({
+			schemaVersion: 1,
+			target,
+			scope,
+			imageRepository: registry + "/agent-runtime-claude",
+			validation: adoptTemplateValidationV2({
+				...evidence,
+				context,
+				adoptedAt: Date.now(),
+			}),
+			preflight: evidence.preflightBytes.toString("base64"),
+			capacity: candidateProfile,
+		}),
+	).toString("base64");
 	const nativeFiles = {};
 	const profiles = [];
 	const templates = {};
 	const modelBindings = [];
+	const expectations = {
+		schemaVersion: 1,
+		sourceSha: scope.source,
+		minValidityMs: 300_000,
+		templates: [],
+	};
 	for (const templateId of templateIds) {
 		const driver = templateId === "opencode" ? "acp" : templateId;
 		const imageDigest =
@@ -156,49 +258,30 @@ export async function previewCandidateArchiveFixture(
 			modelOperationCount: 1,
 			validationTarget: context,
 		});
-		const encode = (value) =>
-			Buffer.from(JSON.stringify(value)).toString("base64");
-		const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
-		const candidateBytes = JSON.stringify(candidate);
-		const preflightBytes = JSON.stringify(nativePreflight);
-		nativeFiles[`evidence/template-validation/${templateId}/candidate.json`] =
-			encode(candidate);
-		nativeFiles[`evidence/template-validation/${templateId}/preflight.json`] =
-			encode(nativePreflight);
-		nativeFiles[`api/template-validation-${templateId}.json`] = encode(
-			adoptTemplateValidationV2({
-				candidate,
-				context,
-				adoptedAt: measured.validatedAt,
-				candidateFileSha256: hash(candidateBytes),
-				preflightFileSha256: hash(preflightBytes),
-			}),
-		);
-		const capacityReceipt = {
-			schemaVersion: 1,
-			scope: "ack-runtime-capacity",
+		const template = {
+			templateId,
 			imageDigest,
-			maximumConcurrentExecutions: 1,
-			terminalStatus: "completed",
-			replyMatched: true,
-			submittedAt: measured.validatedAt,
-			completedAt: measured.validatedAt,
-			modelOperationCount: 1,
-			observedResources: capacity.resources,
-			storageSize: capacity.storageSize,
-			storageClassName: capacity.storageClassName,
+			driver,
+			configurationRevision: candidate.configurationRevision,
+			modelId: candidate.modelId,
+			validationFile: write(templateId + "-native-model.json", candidate),
+			preflightFile: write(
+				templateId + "-native-preflight.json",
+				nativePreflight,
+			),
 		};
-		const conformanceEvidenceHash = hash(JSON.stringify(capacityReceipt));
-		nativeFiles[`evidence/capacity/${conformanceEvidenceHash}.json`] =
-			encode(capacityReceipt);
-		profiles.push({
-			schemaVersion: 1,
-			imageDigest,
-			resourceProfileRef: capacity.resourceProfileRef,
-			resourceConfigurationHash: workloadResourceConfigurationHashV1(capacity),
-			maximumConcurrentExecutions: 1,
-			conformanceEvidenceHash,
-		});
+		expectations.templates.push(template);
+		const capacityReceipt = measurement(imageDigest);
+		const bytes = Buffer.from(JSON.stringify(capacityReceipt));
+		const profile = verifyCapacity(
+			template,
+			nativePreflight,
+			capacityReceipt,
+			bytes,
+		);
+		nativeFiles[`evidence/capacity/${profile.conformanceEvidenceHash}.json`] =
+			bytes.toString("base64");
+		profiles.push(profile);
 		templates[templateId] = {
 			configurationRevision: candidate.configurationRevision,
 			modelId: candidate.modelId,
@@ -207,7 +290,33 @@ export async function previewCandidateArchiveFixture(
 			templateId,
 			imageDigest,
 			imageRepository: registry + "/agent-runtime-" + templateId,
+			driver,
+			protocol:
+				templateId === "codex"
+					? "openai-responses-v1"
+					: "anthropic-messages-v1",
 		});
+	}
+	const checked = await validateTemplateValidationExpectations(expectations);
+	assert.equal(checked.pass, true, JSON.stringify(checked.results));
+	for (const approved of await readTemplateValidationAdoptionInputs(
+		expectations,
+		context,
+	)) {
+		const id = approved.templateId;
+		nativeFiles[`evidence/template-validation/${id}/candidate.json`] =
+			approved.candidateBytes.toString("base64");
+		nativeFiles[`evidence/template-validation/${id}/preflight.json`] =
+			approved.preflightBytes.toString("base64");
+		nativeFiles[`api/template-validation-${id}.json`] = Buffer.from(
+			JSON.stringify(
+				adoptTemplateValidationV2({
+					...approved,
+					context,
+					adoptedAt: Date.now(),
+				}),
+			),
+		).toString("base64");
 	}
 	nativeFiles["worker/execution-capacity-profiles.json"] = Buffer.from(
 		JSON.stringify({ schemaVersion: 1, profiles }),
@@ -225,8 +334,6 @@ export async function previewCandidateArchiveFixture(
 			})),
 		}) +
 		";";
-	const workerConfiguration =
-		"const templateModelBindings=" + JSON.stringify(modelBindings) + ";";
 	const files = { ...nativeFiles };
 	Object.assign(files, {
 		["api/claude-paseo-candidate-binding.json"]: candidateBinding,
@@ -248,8 +355,8 @@ export async function previewCandidateArchiveFixture(
 		archive: pack(snapshot, []),
 		nativeFiles,
 		capacityInput,
+		modelBindings,
 		apiConfiguration,
-		workerConfiguration,
 		settings: { schemaVersion: 1, templates },
 		images: Object.fromEntries(
 			modelBindings.map((item) => [item.templateId, item.imageDigest]),

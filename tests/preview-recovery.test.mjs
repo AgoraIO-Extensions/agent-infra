@@ -17,6 +17,7 @@ import { appSourceModules } from "../deploy/ack/app-executor.ts";
 import { fencePreviewNamespace } from "../deploy/ack/preview-namespace-fence.ts";
 import { admitPreviewRecovery } from "../deploy/ack/preview-recovery.ts";
 import { previewRecoveryBinding } from "../deploy/ack/preview-recovery-input.ts";
+import { renderPreviewValues } from "../deploy/ack/preview-render-values.ts";
 import { claudePaseoScopeIdentityPayloadV1 } from "../packages/contracts/src/runtime/browser-release-adoption.ts";
 import {
 	previewCandidateAdoptionCoordinator,
@@ -25,8 +26,14 @@ import {
 	writePreviewCandidateDecisionsV1,
 } from "../packages/model-catalog/src/preview-candidate-adoption.ts";
 import { writeNetworkPolicyEvidence } from "./support/networkpolicy-evidence.mjs";
-
-import { previewCandidateArchiveFixture } from "./support/preview-candidate-archive.mjs";
+import {
+	candidateReleaseManifests,
+	previewCandidateArchiveFixture,
+} from "./support/preview-candidate-archive.mjs";
+import {
+	apiConfiguration,
+	workerConfiguration,
+} from "./support/preview-candidate-role.mjs";
 
 const encode = (value) => Buffer.from(value).toString("base64");
 const namespace = "agent-infra-preview-p2";
@@ -694,29 +701,122 @@ test("the real preview CLI rechecks recovery before the original first write and
 			target,
 			prefix + "/preview/p2",
 		);
-		const files = {
-			api: {
-				"claude-paseo-candidate-binding.json":
-					candidateArchive.candidateBinding,
-			},
-			worker: {
-				"claude-paseo-candidate-binding.json":
-					candidateArchive.candidateBinding,
-				"browser-conformance-candidate.json": enc({
-					...terms,
-					claudePaseo: target,
-				}),
+		const configPath = join(laneRoot, "role-kubeconfig.json");
+		writeFileSync(
+			configPath,
+			JSON.stringify({
+				apiVersion: "v1",
+				kind: "Config",
+				clusters: [
+					{ name: "fixture", cluster: { server: "http://127.0.0.1:1" } },
+				],
+				contexts: [
+					{
+						name: "fixture",
+						context: { cluster: "fixture", user: "fixture", namespace },
+					},
+				],
+				users: [{ name: "fixture", user: { token: "synthetic" } }],
+				"current-context": "fixture",
+			}),
+			{ mode: 0o600 },
+		);
+		const rolePolicy = {
+			...JSON.parse(candidateArchive.capacityInput),
+			namespace,
+			namespaceRef: "pilot",
+			storageProfileRef: "persistent",
+			networkPolicyRef: "isolated",
+			imageRepository: prefix + "/preview/p2/agent-runtime-host",
+			workerSelector: { component: "worker" },
+			platformApiSelector: { component: "platform-api" },
+			routeNamespace: "routes",
+			routeSelector: { component: "gateway" },
+			ingressClassName: "fixture-nginx",
+			routeHostSuffix: "agent.example.test",
+			tlsSecretName: "workload-tls",
+			platformAuthAnnotations: {
+				"nginx.ingress.kubernetes.io/auth-url":
+					"https://auth.example.test/verify",
 			},
 		};
-		for (const [path, value] of Object.entries(candidateArchive.nativeFiles)) {
-			const [role, name] = path.split("/");
-			if (files[role]) files[role][name] = value;
+		const apiSource =
+			candidateArchive.apiConfiguration + "\n" + apiConfiguration;
+		const workerSource =
+			workerConfiguration({
+				policy: rolePolicy,
+				modelBindings: candidateArchive.modelBindings,
+				kubeconfig: configPath,
+			}) +
+			'\nconst runtimeHostDigest = "sha256:' +
+			digest("agent-runtime-host") +
+			'";';
+		const candidateToken = "a".repeat(64);
+		const adoptionRoot = join(laneRoot, "original-installation");
+		const originalRoleFiles = {
+			"environments/p2/lane.json": enc(lane),
+			".secrets/p2/material/installation.json": enc({
+				...f.material,
+				namespaceUid,
+			}),
+			".secrets/p2/secrets.json": enc({ items: {} }),
+			".secrets/p2/config/api/configuration.mjs": enc(apiSource),
+			".secrets/p2/config/worker/configuration.mjs": enc(workerSource),
+			".secrets/p2/config/api/oidc.json": enc({
+				corporationId: "fixture-corporation",
+			}),
+			".secrets/p2/config/worker/oidc.json": enc({
+				corporationId: "fixture-corporation",
+			}),
+			".secrets/p2/config/worker/session-capacity.json": enc(
+				candidateArchive.capacityInput,
+			),
+			".secrets/p2/config/worker/browser-conformance-candidate.json": enc({
+				...terms,
+				claudePaseo: target,
+			}),
+		};
+		for (const [relative, value] of Object.entries(
+			candidateArchive.nativeFiles,
+		)) {
+			if (relative.startsWith("api/") || relative.startsWith("worker/"))
+				originalRoleFiles[
+					".secrets/p2/release-config/" + terms.source + "/" + relative
+				] = value;
 		}
-		files.api["configuration.mjs"] = enc(candidateArchive.apiConfiguration);
-		files.worker["configuration.mjs"] = enc(
-			candidateArchive.workerConfiguration,
+		for (const [relative, value] of Object.entries(originalRoleFiles)) {
+			const destination = join(adoptionRoot, relative);
+			mkdirSync(dirname(destination), { recursive: true, mode: 0o700 });
+			writeFileSync(destination, Buffer.from(value, "base64"), { mode: 0o600 });
+		}
+		const release = {
+			source: {
+				repository,
+				sha: terms.source,
+				previewSlot: "p2",
+				releaseRun: terms.releaseRun,
+				attempt: terms.attempt,
+			},
+			manifests: candidateReleaseManifests(
+				terms.source,
+				candidateArchive.images,
+			),
+		};
+		const slot = { id: "p2", laneRoot: adoptionRoot, kubeconfig: configPath };
+		const projected = await renderPreviewValues(slot, release, {
+			expectedUid: namespaceUid,
+			candidateBinding: candidateArchive.candidateBinding,
+			candidateAdoptionToken: candidateToken,
+		});
+		const files = projected.values.configuration;
+		assert.equal(
+			files.api["claude-paseo-adoption-token"],
+			files.worker["claude-paseo-adoption-token"],
 		);
-		files.worker["session-capacity.json"] = enc(candidateArchive.capacityInput);
+		assert.equal(
+			files.api["claude-paseo-adoption-target"],
+			enc(target.agentId),
+		);
 		const candidateManifest = ["api", "worker"]
 			.flatMap((role) => {
 				const name = "agent-infra-" + role;
@@ -883,6 +983,11 @@ test("the real preview CLI rechecks recovery before the original first write and
 		["candidate-withdrawn", "", 0],
 		["candidate-expired", "", 0],
 		["candidate-withdrawal-unknown", "PREVIEW_STATE_UNAVAILABLE", 0],
+		[
+			"candidate-withdrawal-policy-drift",
+			"PREVIEW_LIVE_CLAUDE_PASEO_MISMATCH",
+			0,
+		],
 		["candidate-withdrawal-lost-changing", "", 0],
 		["candidate-withdrawal-after-changing", "", 0],
 	]) {
@@ -892,6 +997,7 @@ test("the real preview CLI rechecks recovery before the original first write and
 			"candidate-withdrawn",
 			"candidate-expired",
 			"candidate-withdrawal-unknown",
+			"candidate-withdrawal-policy-drift",
 			"candidate-withdrawal-lost-changing",
 			"candidate-withdrawal-after-changing",
 		].includes(mode);
@@ -937,6 +1043,21 @@ test("the real preview CLI rechecks recovery before the original first write and
 						},
 						"environments/p2/template-preflight.json":
 							candidateArchive.settings,
+						".secrets/p2/config/api/configuration.mjs": Buffer.from(
+							files.api["configuration.mjs"],
+							"base64",
+						).toString(),
+						".secrets/p2/config/worker/configuration.mjs": Buffer.from(
+							files.worker["configuration.mjs"],
+							"base64",
+						).toString(),
+						".secrets/p2/config/api/oidc.json": {
+							corporationId: "fixture-corporation",
+						},
+						".secrets/p2/config/worker/oidc.json": {
+							corporationId: "fixture-corporation",
+						},
+
 						".secrets/p2/config/worker/session-capacity.json":
 							candidateArchive.capacityInput,
 						"environments/p2/deploy-materials.json": {
@@ -1153,7 +1274,10 @@ test("the real preview CLI rechecks recovery before the original first write and
 			assert.equal(run.status, 1, run.stderr);
 			assert.match(run.stderr.trim(), /PREVIEW_STATE_UNAVAILABLE$/u);
 			const transcript = readFileSync(file + ".trace", "utf8");
-			assert.doesNotMatch(transcript, /helmUpgrade|helm-start/u);
+			assert.doesNotMatch(
+				transcript,
+				/helmUpgrade|helm-start|newModelMeasurement/u,
+			);
 			const state = JSON.parse(readFileSync(file + ".interrupted", "utf8"));
 			assert.equal(
 				Buffer.from(state.marker.data.state, "base64").toString(),
@@ -1226,13 +1350,34 @@ test("the real preview CLI rechecks recovery before the original first write and
 						false,
 						mode,
 					);
-					assert.equal(
-						trace.find((row) => row.adoptionFixtureFailure)?.pendingDecisions,
-						1,
-						mode,
-					);
+					if (mode === "candidate-withdrawal-policy-drift") {
+						assert.deepEqual(
+							trace.find((row) => row.roleRejection),
+							{
+								roleRejection: "worker",
+								reason: "WORKER_CONFIGURATION_INVALID",
+							},
+						);
+					} else {
+						assert.equal(
+							trace.find((row) => row.adoptionFixtureFailure)?.pendingDecisions,
+							1,
+							mode,
+						);
+					}
 					continue;
 				}
+				assert.deepEqual(
+					trace
+						.filter((row) => row.roleAssembly)
+						.map((row) => row.roleAssembly),
+					["api", "worker"],
+					mode,
+				);
+				assert.ok(
+					trace.some((row) => row.renderedWithdrawal),
+					mode,
+				);
 				assert.equal(receipt.revision, 4, mode);
 				assert.equal(final.registrationOpen, "false", mode);
 				assert.equal(final.retiredScope, adoptionPlan.scopeSha256, mode);
