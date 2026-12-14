@@ -80,3 +80,13 @@ export function previewTemplateBindings({
 		};
 	});
 }
+
+export function previewClaudePaseoBinding(bindings: ReturnType<typeof previewTemplateBindings>, target: {
+	templateId: "claude"; transport: "paseo-sdk-pod"; imageDigest: string;
+} | undefined) {
+	if (!target) return;
+	const native = bindings.find(row => row.id === target.templateId);
+	assert(native && native.transport === undefined && native.image.digest === target.imageDigest,
+		"PREVIEW_PREFLIGHT_TEMPLATE_BINDING_INVALID");
+	return { ...native, transport: target.transport };
+}

@@ -327,7 +327,15 @@ function limitedInstall(attributes) {
 		attributes.verb === "patch" &&
 		((attributes.group === admission &&
 			attributes.resource === "validatingadmissionpolicies" &&
-			attributes.name === legacyName) ||
+			(attributes.name === legacyName ||
+				/^agent-infra-preview-p[2-5]-resource-scope$/u.test(
+					attributes.name,
+				))) ||
+			(attributes.group === "rbac.authorization.k8s.io" &&
+				attributes.resource === "roles" &&
+				/^p[2-5]-log-writer$/u.test(attributes.name) &&
+				attributes.namespace ===
+					`agent-infra-preview-${attributes.name.slice(0, 2)}-logs`) ||
 			(attributes.group === "rbac.authorization.k8s.io" &&
 				attributes.resource === "clusterroles" &&
 				/^agent-infra-preview-p[2-5]-bootstrap$/u.test(attributes.name)))
@@ -348,7 +356,9 @@ function applyRecordedPatch(object, operations) {
 		else {
 			assert.ok(
 				(op === "replace" &&
-					/^\/spec\/validations\/[0-2]\/expression$/u.test(path)) ||
+					/^(?:\/spec\/validations\/[0-2]\/expression|\/spec|\/rules)$/u.test(
+						path,
+					)) ||
 					(op === "add" &&
 						/^\/metadata\/annotations(?:\/agent-infra\.agora\.io~1preview-deploy-scope-slots)?$/u.test(
 							path,
@@ -601,15 +611,22 @@ async function fixture(slot) {
 				save(next, previous.metadata.uid);
 				return args[2];
 			}
-			assert.equal(args[1], `validatingadmissionpolicies.${admission}`);
-			assert.equal(args[2], legacyName);
+			assert.ok(
+				args[2] === legacyName ||
+					args[2] === `agent-infra-preview-${slot}-resource-scope` ||
+					args[2] === `${slot}-log-writer`,
+			);
 			assert.ok(args.includes("--patch-file=/dev/stdin"));
-			const id = objectId(args[1], args[2]);
+			const id = objectId(
+				args[1],
+				args[2],
+				args.includes("-n") ? args[4] : undefined,
+			);
 			const previous = objects.get(id);
 			save(applyRecordedPatch(previous, body), previous.metadata.uid);
-			if (options.afterWrite === legacyName)
+			if (options.afterWrite === args[2])
 				throw Error("PREVIEW_INPUT_INSTALLATION_READBACK_UNKNOWN");
-			return legacyName;
+			return args[2];
 		}
 		const id = objectId(body.kind, body.metadata.name, body.metadata.namespace);
 		assert.equal(args[0], "create");
@@ -745,6 +762,56 @@ test("p2 browser registration preserves p2 readback and p5 installation", async 
 		target.profile.storageClass,
 	);
 	options.siteInstaller = false;
+
+	const { previewResourceScope } = await import(
+		"../deploy/ack/preview-input-guards.ts"
+	);
+	const registeredPolicy = [...objects.values()].find(
+		(object) =>
+			object.kind === "ValidatingAdmissionPolicy" &&
+			object.metadata.name === `${namespace}-resource-scope`,
+	);
+	const exceptions = registeredPolicy.spec.matchConditions.filter((condition) =>
+		condition.name.startsWith("browser-acceptance-"),
+	);
+	assert.equal(exceptions.length, 1);
+	const exactOld = previewResourceScope(target.profile, false);
+	const legacyPolicy = save(
+		{
+			...registeredPolicy,
+			spec: {
+				...registeredPolicy.spec,
+				...exactOld,
+				matchConditions: [...exactOld.matchConditions, ...exceptions],
+			},
+		},
+		registeredPolicy.metadata.uid,
+	);
+	assert.equal(installPreviewInputs("plan", p5, io).slot, "p5");
+	const migration = installPreviewInputs("plan", target, io);
+	assert.deepEqual(
+		migration.samplingMigrations.map((entry) => entry.resourceVersion),
+		[legacyPolicy.metadata.resourceVersion],
+	);
+	assert.equal(
+		installPreviewInputs("apply", target, io, migration).state,
+		"installed",
+	);
+	const updatedPolicy = [...objects.values()].find(
+		(object) => object.metadata.uid === registeredPolicy.metadata.uid,
+	);
+	assert.deepEqual(
+		updatedPolicy.spec.matchConditions.filter((condition) =>
+			condition.name.startsWith("browser-acceptance-"),
+		),
+		exceptions,
+	);
+	const migratedWrites = writes.length;
+	assert.equal(
+		installPreviewInputs("apply", target, io, migration).state,
+		"installed",
+	);
+	assert.equal(writes.length, migratedWrites);
 
 	options.approvedSource = nextSource;
 	const snapshot = structuredClone(objects);
@@ -978,6 +1045,87 @@ test("p2 browser registration preserves p2 readback and p5 installation", async 
 	assert.equal(installPreviewInputs("plan", target, io).slot, "p2");
 	assert.equal(installPreviewInputs("plan", p5, io).slot, "p5");
 	assert.equal(writes.length, beforeRevoked);
+});
+
+test("the original installer migrates exact old sampling policies with UID and version tests", async () => {
+	const { installPreviewInputs } = await import(entry);
+	const { previewResourceScope } = await import(
+		"../deploy/ack/preview-input-guards.ts"
+	);
+	const { io, target, objects, writes, options, save } = await fixture("p2");
+	installPreviewInputs(
+		"apply",
+		target,
+		io,
+		installPreviewInputs("plan", target, io),
+	);
+	const guards = [...objects.values()].filter(
+		({ kind, metadata }) =>
+			(kind === "ValidatingAdmissionPolicy" &&
+				metadata.name === "agent-infra-preview-p2-resource-scope") ||
+			(kind === "Role" && metadata.name === "p2-log-writer"),
+	);
+	assert.equal(guards.length, 2);
+	const scope = guards.find(
+		(object) => object.kind === "ValidatingAdmissionPolicy",
+	);
+	const role = guards.find((object) => object.kind === "Role");
+	const previousScope = {
+		...scope,
+		spec: { ...scope.spec, ...previewResourceScope(target.profile, false) },
+	};
+	const previousRole = {
+		...role,
+		rules: [{ ...role.rules[0], verbs: ["create"] }],
+	};
+	save(previousScope, scope.metadata.uid);
+	save(previousRole, role.metadata.uid);
+	const plan = installPreviewInputs("plan", target, io);
+	assert.deepEqual(
+		plan.samplingMigrations.map((entry) => entry.name).sort(),
+		guards.map((entry) => entry.metadata.name).sort(),
+	);
+	save(previousScope, scope.metadata.uid);
+	const start = writes.length;
+	assert.throws(
+		() => installPreviewInputs("apply", target, io, plan),
+		/OWNERSHIP_CHANGED/u,
+	);
+	assert.equal(writes.length, start);
+	const drift = structuredClone(previousScope);
+	drift.spec.validations[0].expression = "true";
+	save(drift, scope.metadata.uid);
+	assert.throws(
+		() => installPreviewInputs("plan", target, io),
+		/OWNERSHIP_CHANGED/u,
+	);
+	save(previousScope, scope.metadata.uid);
+	const approved = installPreviewInputs("plan", target, io);
+	options.afterWrite = scope.metadata.name;
+	assert.equal(
+		installPreviewInputs("apply", target, io, approved).state,
+		"installed",
+	);
+	assert.deepEqual(
+		writes
+			.slice(start)
+			.map(({ args, body }) => [args[2], body.map((item) => item.path)]),
+		[
+			[
+				scope.metadata.name,
+				["/metadata/uid", "/metadata/resourceVersion", "/spec"],
+			],
+			[
+				role.metadata.name,
+				["/metadata/uid", "/metadata/resourceVersion", "/rules"],
+			],
+		],
+	);
+	assert.equal(
+		installPreviewInputs("apply", target, io, approved).state,
+		"installed",
+	);
+	assert.equal(writes.length, start + 2);
 });
 
 test("p2 and p5 install isolated grants, route admission and retain publisher-owned payloads", async () => {

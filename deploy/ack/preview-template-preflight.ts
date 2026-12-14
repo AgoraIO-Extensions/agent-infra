@@ -9,7 +9,7 @@ import { workloadResourceConfigurationHashV1 } from "../../packages/platform-cor
 import { activeArchive, type PreviewInstallationSlot } from "./preview-installation.ts";
 import { pack, preflightCapacityInputSha256, restore, type ResultSnapshot } from "./preflight-results.ts";
 import { previewImagePullContext, readPreviewInput } from "./preview-render-values.ts";
-import { previewTemplateBindings } from "./preview-template-inputs.ts";
+import { previewClaudePaseoBinding, previewTemplateBindings } from "./preview-template-inputs.ts";
 import { loadAppSourceModule } from "./app-executor.ts";
 import type { renderPreviewChart } from "./preview-chart.ts";
 import { formatPreviewPreflightFailure, readPreviewPreflightFailure } from "./template-preflight-failure-codes.mjs";
@@ -177,9 +177,7 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 		api: decode(config.api!["configuration.mjs"]!), worker: decode(config.worker!["configuration.mjs"]!),
 		images, settings: setting, compute, capacity,
 	});
-	const nativeClaude = binding.find(row => row.id === "claude");
-	assert(!claudePaseo || (!compute && nativeClaude && nativeClaude.transport === undefined), failure);
-	const paseo = claudePaseo && nativeClaude && { ...nativeClaude, transport: claudePaseo.claudePaseo.transport };
+	const paseo = previewClaudePaseoBinding(binding, claudePaseo?.claudePaseo);
 	const jobImages: Record<string, { repository: string; digest: string }> = Object.fromEntries(binding.map(row => {
 		const publishedCodex = row.id === "codex" && capacity.codexSessionExecutor !== undefined;
 		return [row.id, publishedCodex ? { ...row.image, repository: "ghcr.io/agoraio-extensions/agent-infra/agent-runtime-codex" } : row.image];
