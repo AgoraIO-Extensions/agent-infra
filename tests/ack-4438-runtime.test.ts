@@ -16,6 +16,7 @@ import test from "node:test";
 import { installedNamespaceUid } from "../deploy/ack/external-service-acceptance/bootstrap.ts";
 import {
 	readInstallation,
+	receiverPullIsolation,
 	statusUsesHistoricalDeclaration,
 	verifyRuntimeForOperation,
 } from "../deploy/ack/external-service-acceptance/executor.ts";
@@ -744,4 +745,140 @@ test("pull quota reserves only the original certificate's missing temporary mate
 		existingPullConsumer({ imagePullSecrets: [{ name: "other" }] }),
 		false,
 	);
+});
+
+test("the receiver submits fixed reviews without permission to list CRDs", async () => {
+	const identityPath = "/apis/authentication.k8s.io/v1/selfsubjectreviews";
+	const accessPath = "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews";
+	const calls: Array<{ args: string[]; body: object }> = [];
+	const identity = {
+		apiVersion: "authentication.k8s.io/v1",
+		kind: "SelfSubjectReview",
+	};
+	const writer = "receiver";
+	const review = await receiverPullIsolation(writer, (args, body) => {
+		calls.push({ args, body });
+		const [operation, mode, path, from, stdin] = args;
+		if (
+			operation !== "create" ||
+			mode !== "--raw" ||
+			from !== "-f" ||
+			stdin !== "-"
+		)
+			return {
+				status: 1,
+				stdout: "",
+				stderr: "discovery: cannot list customresourcedefinitions",
+			};
+		if (path === identityPath)
+			return {
+				status: 0,
+				stdout: JSON.stringify({
+					...body,
+					status: { userInfo: { username: writer } },
+				}),
+			};
+		assert.equal(path, accessPath);
+		return {
+			status: 0,
+			stdout: JSON.stringify({
+				...body,
+				status: { allowed: false, denied: true },
+			}),
+		};
+	});
+	assert.deepEqual(
+		calls.map(({ args }) => args),
+		[
+			["create", "--raw", identityPath, "-f", "-"],
+			...Array.from({ length: 10 }, () => [
+				"create",
+				"--raw",
+				accessPath,
+				"-f",
+				"-",
+			]),
+			["create", "--raw", identityPath, "-f", "-"],
+		],
+	);
+	assert.deepEqual(
+		calls.map(({ body }) => body),
+		[identity, ...pullReviewDeclarations(), identity],
+	);
+	assert.equal(review?.identity?.status?.userInfo?.username, writer);
+	assert.equal(review?.reviews?.length, 10);
+	assert.equal(review?.reviews?.[0].status?.denied, true);
+});
+
+test("a failed or mismatched fixed review cannot produce receiver isolation evidence", async (t) => {
+	const writer = "receiver";
+	const identityPath = "/apis/authentication.k8s.io/v1/selfsubjectreviews";
+	const localDetail = "private diagnostic detail";
+	const reply = (body: object) => ({ status: 0, stdout: JSON.stringify(body) });
+	for (const [label, change] of [
+		["allowed", (body: object) => ({ ...body, status: { allowed: true } })],
+		[
+			"evaluation error",
+			(body: object) => ({
+				...body,
+				status: { allowed: false, evaluationError: localDetail },
+			}),
+		],
+		[
+			"target",
+			(body: object) => ({
+				...body,
+				spec: { resourceAttributes: { namespace: "other" } },
+				status: { allowed: false },
+			}),
+		],
+		[
+			"selector",
+			(body: object) => ({
+				...body,
+				spec: {
+					resourceAttributes: {
+						...(body as ReturnType<typeof pullReviewDeclarations>[number]).spec
+							.resourceAttributes,
+						fieldSelector: "invalid",
+					},
+				},
+				status: { allowed: false },
+			}),
+		],
+	] as const) {
+		await t.test(label, async () => {
+			const result = await receiverPullIsolation(writer, (args, body) =>
+				args[2] === identityPath
+					? reply({ ...body, status: { userInfo: { username: writer } } })
+					: reply(change(body)),
+			);
+			assert.equal(result, undefined);
+		});
+	}
+	let calls = 0;
+	assert.equal(
+		await receiverPullIsolation(writer, (_args, body) => {
+			calls++;
+			return reply({ ...body, status: { userInfo: { username: "another" } } });
+		}),
+		undefined,
+	);
+	assert.equal(calls, 1);
+	for (const [result, reason] of [
+		[{ status: 1, stdout: localDetail }, "ACK_4438_KUBERNETES_REQUEST_FAILED"],
+		[
+			{ status: null, stdout: localDetail },
+			"ACK_4438_KUBERNETES_REQUEST_FAILED",
+		],
+		[
+			{ status: 0, stdout: localDetail },
+			"ACK_4438_PULL_REVIEW_RESPONSE_INVALID",
+		],
+	] as const) {
+		await assert.rejects(
+			receiverPullIsolation(writer, () => result),
+			{ message: reason },
+		);
+	}
 });

@@ -54,6 +54,9 @@ function matchingAccess(review: Review, expected: ReturnType<typeof pullReviewDe
 		(review.status?.denied !== undefined && typeof review.status.denied !== "boolean") ||
 		(review.status?.evaluationError !== undefined && review.status.evaluationError !== "")) return false;
 	const { fieldSelector, labelSelector, subresource, ...attributes } = actual;
+	for (const selector of [fieldSelector, labelSelector]) {
+		if (selector != null && (typeof selector !== "object" || Array.isArray(selector))) return false;
+	}
 	const normalized = { group: "", name: "", ...attributes };
 	const expectedAttributes = expected.spec.resourceAttributes;
 	const selector = fieldSelector as { requirements?: unknown; rawSelector?: string } | undefined;
