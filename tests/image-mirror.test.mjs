@@ -1837,6 +1837,34 @@ test("copy CLI finishes a socket stream that exceeds the old command deadline", 
 	assert.equal(receipt.images[0].status, "copied");
 	assert.equal(destinationReads, 2);
 	assert(durationMs >= 1_500);
+	const rows = result.stdout.trim().split("\n").map(JSON.parse);
+	const progress = rows.filter(({ event }) => event === "mirror_copy_progress");
+	assert(progress.length >= 2);
+	assert(progress.some(({ processRead }) => processRead === "advanced"));
+	let previousElapsed = 0;
+	for (const row of progress) {
+		assert.deepEqual(row, {
+			event: "mirror_copy_progress",
+			name: "web",
+			stage: "copy",
+			source: 1,
+			attempt: 1,
+			elapsedMs: row.elapsedMs,
+			processRead: row.processRead,
+		});
+		assert(
+			Number.isSafeInteger(row.elapsedMs) &&
+				row.elapsedMs - previousElapsed >= 300,
+		);
+		assert(["advanced", "unchanged"].includes(row.processRead));
+		previousElapsed = row.elapsedMs;
+	}
+	const copyStart = rows.findIndex(({ stage }) => stage === "copy");
+	assert.deepEqual(
+		rows.slice(copyStart + 1, copyStart + 1 + progress.length),
+		progress,
+	);
+	assert.equal(rows[copyStart + 1 + progress.length].stage, "target_readback");
 });
 
 test("copy CLI verifies a successful copy when proc I/O disappears before completion is reported", {
@@ -1877,18 +1905,50 @@ test("copy CLI reaps a stalled copy even when it logs and tries the next source"
 		"second.example",
 	]);
 	assert(!result.stderr.includes("fixture-private-log"));
+	const rows = result.stdout.trim().split("\n").map(JSON.parse);
+	assert(rows.some(({ processRead }) => processRead === "unchanged"));
+	assert.deepEqual(
+		rows
+			.filter(
+				({ event, stage }) => event === "mirror_operation" && stage === "copy",
+			)
+			.map(({ source, attempt }) => [source, attempt]),
+		[
+			[1, 1],
+			[1, 2],
+			[1, 3],
+			[2, 1],
+		],
+	);
 });
 
 test("copy CLI kills an active stream at the total budget with no retry or target readback", {
 	skip: process.platform !== "linux",
 }, async (t) => {
 	const { result, receipt, sources, destinationReads, completedStreams } =
-		await runStreamingCopyCli(t, { budgetMs: 1_350 });
+		await runStreamingCopyCli(t, { budgetMs: 1_350, extraImage: true });
 	assert.equal(result.status, 1);
 	assert.equal(receipt.images[0].reason, "MIRROR_TOTAL_TIMEOUT");
 	assert.deepEqual(sources, ["first.example"]);
 	assert.equal(destinationReads, 1);
 	assert.equal(completedStreams, 0);
+	const rows = result.stdout.trim().split("\n").map(JSON.parse);
+	assert.deepEqual(
+		rows
+			.filter(({ event }) => event === "mirror_operation")
+			.map(({ name, stage }) => [name, stage]),
+		[
+			["web", "target_manifest"],
+			["web", "source_platform"],
+			["web", "copy"],
+		],
+	);
+	assert.deepEqual(
+		rows
+			.filter(({ name }) => name === "platform-api")
+			.map(({ status }) => status),
+		["failed"],
+	);
 });
 
 test("copy CLI keeps the original deadline if process I/O progress cannot be read", {
@@ -1907,6 +1967,12 @@ test("copy CLI keeps the original deadline if process I/O progress cannot be rea
 		"second.example",
 	]);
 	assert.equal(destinationReads, 1);
+	const rows = result.stdout.trim().split("\n").map(JSON.parse);
+	const progress = rows.filter(({ event }) => event === "mirror_copy_progress");
+	assert.deepEqual(
+		[...new Set(progress.map(({ processRead }) => processRead))],
+		["unavailable"],
+	);
 });
 
 for (const mode of ["stdout", "stderr"]) {
@@ -1932,6 +1998,7 @@ async function runStreamingCopyCli(
 		mode = "slow",
 		progressUnreadable = false,
 		delayClose = false,
+		extraImage = false,
 	} = {},
 ) {
 	const directory = mkdtempSync(join(tmpdir(), "image-mirror-stream-"));
@@ -1950,7 +2017,18 @@ async function runStreamingCopyCli(
 		JSON.stringify({
 			schemaVersion: 1,
 			status: "planned",
-			images: [{ name: "web", digest, source: `${ghcr}/web@${digest}` }],
+			images: [
+				{ name: "web", digest, source: `${ghcr}/web@${digest}` },
+				...(extraImage
+					? [
+							{
+								name: "platform-api",
+								digest,
+								source: `${ghcr}/platform-api@${digest}`,
+							},
+						]
+					: []),
+			],
 		}),
 	);
 	writeFileSync(
@@ -2101,7 +2179,8 @@ registerHooks({ load(url, context, nextLoad) {
 	const source = loaded.source.toString()
 		.replace("mirrorCommandTimeoutMs = 5 * 60_000", "mirrorCommandTimeoutMs = 1_000")
 		.replace("mirrorBudgetMs = 75 * 60_000", "mirrorBudgetMs = ${budgetMs}")
-		.replace("mirrorProgressPollMs = 1_000", "mirrorProgressPollMs = 50");
+		.replace("mirrorProgressPollMs = 1_000", "mirrorProgressPollMs = 50")
+		.replace("mirrorProgressReportMs = 60_000", "mirrorProgressReportMs = 300");
 	return { ...loaded, source };
 } });
 `;
@@ -2109,7 +2188,15 @@ registerHooks({ load(url, context, nextLoad) {
 
 function runCopyCli(
 	t,
-	{ sources, stderr, timeout = false, targetSlot, historical = false },
+	{
+		sources,
+		stderr,
+		timeout = false,
+		targetSlot,
+		historical = false,
+		sourceReadError = false,
+		badReadback = false,
+	},
 ) {
 	const directory = mkdtempSync(join(tmpdir(), "image-mirror-copy-"));
 	t.after(() => rmSync(directory, { recursive: true, force: true }));
@@ -2117,6 +2204,7 @@ function runCopyCli(
 	const receipt = join(directory, "receipt.json");
 	const crane = join(directory, "crane");
 	const calls = join(directory, "calls.log");
+	const summary = join(directory, "summary.md");
 	const manifest = '{"mediaType":"application/vnd.oci.image.manifest.v1+json"}';
 	const digest = digestOf(manifest);
 	writeFileSync(
@@ -2142,10 +2230,19 @@ function runCopyCli(
 		crane,
 		`#!/bin/sh
 case "$1" in
-	auth) exit 0 ;;
+	auth) /bin/cat >/dev/null ;;
 	manifest)
 		case "$2" in
-			registry.example/*) test -f "$DOCKER_CONFIG/copied" || exit 1 ;;
+			registry.example/*)
+				test -f "$DOCKER_CONFIG/copied" || exit 1
+				if [ "$BAD_READBACK" = yes ]; then printf '%s' 'fixture-altered-manifest'; exit 0; fi
+				;;
+			first.example/*)
+				if [ "$SOURCE_READ_ERROR" = yes ]; then
+					printf '%s' 'https://first.example/private-source: fixture-source-read-error' >&2
+					exit 1
+				fi
+				;;
 		esac
 		printf '%s' '${manifest}'
 		;;
@@ -2158,6 +2255,7 @@ case "$1" in
 				if [ "$COPY_TIMES_OUT" = yes ]; then exec /bin/sleep 10; fi
 				exit 1 ;;
 		esac
+		printf '%s' 'fixture-private-copy-output'
 		: > "$DOCKER_CONFIG/copied"
 		;;
 esac
@@ -2183,12 +2281,18 @@ esac
 				COPY_CALLS: calls,
 				COPY_STDERR: stderr,
 				COPY_TIMES_OUT: timeout ? "yes" : "no",
+				SOURCE_READ_ERROR: sourceReadError ? "yes" : "no",
+				BAD_READBACK: badReadback ? "yes" : "no",
+				MIRROR_REGISTRY_USERNAME: "fixture-private-username",
+				MIRROR_REGISTRY_PASSWORD: "fixture-private-password",
+				GITHUB_STEP_SUMMARY: summary,
 				MIRROR_REPOSITORY_PREFIX: "registry.example/team/agent-infra",
 				MIRROR_SOURCE_PREFIXES: sources.join(" "),
 			},
 			encoding: "utf8",
 		},
 	);
+	assert.ok(statSync(receipt, { throwIfNoEntry: false }), result.stderr);
 	const saved = JSON.parse(readFileSync(receipt, "utf8"));
 	return {
 		result,
@@ -2196,11 +2300,12 @@ esac
 		calls: readFileSync(calls, "utf8").trim().split("\n"),
 		image: saved.images[0],
 		digest,
+		summary: readFileSync(summary, "utf8"),
 	};
 }
 
 test("copy CLI streams logical image names and statuses without registry errors", (t) => {
-	const { result, saved } = runCopyCli(t, {
+	const { result, saved, summary } = runCopyCli(t, {
 		sources: ["first.example/agent-infra"],
 		stderr: "registry.example: 403 DENIED opaque-auth-material",
 	});
@@ -2208,23 +2313,89 @@ test("copy CLI streams logical image names and statuses without registry errors"
 	assert.equal(saved.status, "failed");
 	const rows = result.stdout.trim().split("\n").map(JSON.parse);
 	assert.deepEqual(
-		rows.filter(({ name }) => name).map(({ name, status }) => [name, status]),
+		rows
+			.filter(({ status, name }) => status && name)
+			.map(({ name, status }) => [name, status]),
 		[
 			["web", "processing"],
 			["web", "failed"],
 		],
 	);
+	assert.deepEqual(
+		rows.filter(({ event }) => event),
+		[
+			{ event: "mirror_operation", name: "web", stage: "target_manifest" },
+			{
+				event: "mirror_operation",
+				name: "web",
+				stage: "source_platform",
+				source: 1,
+				attempt: 1,
+			},
+			{
+				event: "mirror_operation",
+				name: "web",
+				stage: "copy",
+				source: 1,
+				attempt: 1,
+			},
+		],
+	);
 	assert(
 		rows
-			.filter(({ name }) => name)
+			.filter(({ status, name }) => status && name)
 			.every(
 				({ durationSeconds }) =>
 					Number.isFinite(durationSeconds) && durationSeconds >= 0,
 			),
 	);
 	assert.doesNotMatch(
+		result.stdout + result.stderr + JSON.stringify(saved) + summary,
+		/opaque-auth-material|registry\.example|first\.example|fixture-private-/u,
+	);
+});
+
+test("copy CLI numbers source platform retries and preserves the successful fallback", (t) => {
+	const { result, saved, summary } = runCopyCli(t, {
+		sources: ["first.example/private-source", "second.example/private-source"],
+		sourceReadError: true,
+	});
+	assert.equal(result.status, 0);
+	assert.equal(saved.images[0].status, "copied");
+	const rows = result.stdout.trim().split("\n").map(JSON.parse);
+	assert.deepEqual(
+		rows
+			.filter(({ source }) => source)
+			.map(({ stage, source, attempt }) => [stage, source, attempt]),
+		[
+			["source_platform", 1, 1],
+			["source_platform", 1, 2],
+			["source_platform", 2, 1],
+			["copy", 2, 1],
+			["target_readback", 2, 1],
+		],
+	);
+	assert.doesNotMatch(
+		result.stdout + result.stderr + JSON.stringify(saved) + summary,
+		/(registry|first|second)\.example|private-source|fixture-private-|fixture-source-read-error/u,
+	);
+});
+
+test("copy CLI reports readback before failing a mismatched digest", (t) => {
+	const { result, image } = runCopyCli(t, {
+		sources: ["second.example/agent-infra"],
+		badReadback: true,
+	});
+	assert.equal(result.status, 1);
+	assert.equal(image.reason, "MIRROR_DIGEST_MISMATCH");
+	const rows = result.stdout.trim().split("\n").map(JSON.parse);
+	assert.deepEqual(
+		rows.slice(-3).map(({ stage, status }) => stage ?? status),
+		["target_readback", "failed", "failed"],
+	);
+	assert.doesNotMatch(
 		result.stdout + result.stderr,
-		/opaque-auth-material|registry\.example|first\.example/u,
+		/fixture-altered-manifest/u,
 	);
 });
 
@@ -2239,6 +2410,22 @@ test("copy accepts the exact protected p2 target and publishes a slot-scoped rec
 	assert.equal(saved.schemaVersion, 2);
 	assert.equal(saved.previewSlot, "p2");
 	assert(!JSON.stringify(saved).includes("registry.example"));
+	assert.deepEqual(
+		result.stdout
+			.trim()
+			.split("\n")
+			.map(JSON.parse)
+			.map(({ stage, status }) => stage ?? status),
+		[
+			"processing",
+			"target_manifest",
+			"source_platform",
+			"copy",
+			"target_readback",
+			"copied",
+			"passed",
+		],
+	);
 });
 
 test("a verified historical p1 plan can still publish a scoped receipt without target proof", (t) => {
