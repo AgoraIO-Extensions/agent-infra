@@ -497,6 +497,63 @@ test("a round replaces a wake-up marker whose turn ended without clearing it, an
 	}
 });
 
+test("patrol sends the same content-free Orca wake as notify", async () => {
+	const sent = [];
+	const requestId = "22222222-2222-4222-8222-222222222222";
+	const target = { chatId: "33333333-3333-4333-8333-333333333333" };
+	const world = {
+		sessions: { [OWNER]: { mtimeMs: Date.now() - HOUR } },
+		prs: { 57: MERGED },
+		issues: { 4770: issue(OWNER) },
+		orca: {
+			locate: (session) => {
+				assert.equal(session, OWNER);
+				return target;
+			},
+			stillBound: (session) => session === OWNER,
+			send: (chat, prompt) => {
+				assert.equal(chat, target);
+				sent.push(prompt);
+				return { state: "accepted", requestId };
+			},
+		},
+	};
+	const run = harness(world);
+	try {
+		const rollout = join(run.dir, "rollout.jsonl");
+		writeFileSync(
+			rollout,
+			JSON.stringify({
+				type: "session_meta",
+				payload: { id: OWNER, originator: "orca_desktop", source: "vscode" },
+			}) + "\n",
+		);
+		world.sessions[OWNER].path = rollout;
+		run.state("own", "4770", "--session", OWNER);
+		run.state(
+			"blocker",
+			"open",
+			"relay-4770",
+			"--agent",
+			"main",
+			"--issue",
+			"4770",
+			"--wait",
+			"pr:57",
+		);
+		const report = await run.round();
+		assert.deepEqual(report.wakes, [
+			{ session: OWNER, transport: "orca", requestId },
+		]);
+		assert.equal(run.codex.queued.length, 0);
+		assert.equal(sent.length, 1);
+		assert.ok(sent[0].startsWith(NOTICE_WAKE_PREFIX));
+		assert.doesNotMatch(sent[0], /4770|relay/);
+	} finally {
+		run.close();
+	}
+});
+
 test("state.mjs own hands the old owner's unread notices about the Issue to the new owner", async () => {
 	const NEW = KEEPER;
 	const world = {

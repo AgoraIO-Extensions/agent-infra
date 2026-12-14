@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
 	appendFileSync,
 	chmodSync,
@@ -14,12 +14,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { acceptanceCriteriaNotPassed } from "../.github/scripts/pr-gates.mjs";
 import {
 	checkPullRequestCreate,
 	fetchMain,
 	handle,
 } from "../scripts/dev-agents/hook.mjs";
+import { orcaWake } from "../scripts/dev-agents/orca-wake.mjs";
 import {
 	addNotice,
 	codexQueued,
@@ -838,6 +840,470 @@ function thread(dir) {
 		},
 	};
 }
+
+const ORCA_CHAT = "22222222-2222-4222-8222-222222222222";
+const ORCA_RUNTIME = "33333333-3333-4333-8333-333333333333";
+const ORCA_REQUEST = "44444444-4444-4444-8444-444444444444";
+
+function localOrca(dir, { mode = "accepted", timeout = 30_000 } = {}) {
+	const database = join(dir, "orca.db");
+	const rollout = join(dir, "thread.jsonl");
+	const bin = join(dir, "orca");
+	const calls = join(dir, "orca-calls.jsonl");
+	const db = new DatabaseSync(database);
+	db.exec(`
+		CREATE TABLE agent_session_records (
+			session_id TEXT PRIMARY KEY,
+			record_json TEXT NOT NULL,
+			adopted_native_id TEXT GENERATED ALWAYS AS
+				(json_extract(record_json, '$.providerHandleChain[#-1].handle.threadId'))
+		)
+	`);
+	db.close();
+	const bind = (threadId = TARGET, chatId = ORCA_CHAT, record = {}) => {
+		const db = new DatabaseSync(database);
+		try {
+			db.prepare(
+				"INSERT OR REPLACE INTO agent_session_records VALUES (?, ?)",
+			).run(
+				chatId,
+				JSON.stringify({
+					provider: "codex",
+					location: { workspaceId: "workspace" },
+					providerHandleChain: [{ handle: { threadId } }],
+					...record,
+				}),
+			);
+		} finally {
+			db.close();
+		}
+	};
+	bind();
+	const writeMeta = (source = "vscode", originator = "orca_desktop") =>
+		writeFileSync(
+			rollout,
+			JSON.stringify({
+				type: "session_meta",
+				payload: { id: TARGET, originator, source },
+			}) + "\n",
+		);
+	writeMeta();
+	writeFileSync(
+		bin,
+		`#!${process.execPath}
+const { appendFileSync } = require("node:fs");
+const args = process.argv.slice(2);
+const [group, method, address] = args;
+appendFileSync(${JSON.stringify(calls)}, JSON.stringify(args) + "\\n");
+if (group !== "agent" || args.at(-3) !== "--environment" ||
+	args.at(-2) !== "local" || args.at(-1) !== "--json") process.exit(2);
+const chat = "${ORCA_CHAT}";
+const mode = ${JSON.stringify(mode)};
+const runtime = { runtimeId: "${ORCA_RUNTIME}" };
+const place = {
+	orcaSessionId: chat, kind: "chat", agent: "codex", hostId: "local",
+	state: "done", paneKey: "structured-agent-session-" + chat + ":pane"
+};
+if (method === "show" && address === "${TARGET}") {
+	let code = mode === "bad-code" ? "agent_unknown" : "agent_provider_id";
+	let message = address + " is the agent's own conversation id, not its Orca session ID. Address it as orca_session_id:" + chat + ".";
+	if (mode === "arbitrary-message") message = "Use orca_session_id:" + chat + ".";
+	console.log(JSON.stringify({ ok: false, error: { code, message, data: { effectsApplied: false } }, _meta: runtime }));
+	process.exit(1);
+}
+if (address !== "orca_session_id:" + chat) process.exit(3);
+if (method === "show") {
+	if (mode === "remote") place.hostId = "remote";
+	if (mode === "non-codex") place.agent = "claude";
+	if (mode === "working") place.state = "working";
+	const places = mode === "duplicate" ? [place, place] : mode === "closed" ? [] : [place];
+	console.log(JSON.stringify({ ok: true, result: { orcaSessionId: chat, kind: "chat", places }, _meta: runtime }));
+} else if (method === "send") {
+	if (mode === "rebind-during-send") {
+		const { DatabaseSync } = require("node:sqlite");
+		const db = new DatabaseSync(${JSON.stringify(database)});
+		db.prepare("UPDATE agent_session_records SET record_json = json_set(record_json, '$.providerHandleChain[0].handle.threadId', ?)").run("${ORCA_REQUEST}");
+		db.close();
+	}
+	if (mode === "interrupted") { process.kill(process.ppid, "SIGKILL"); process.exit(1); }
+	if (mode === "refused") {
+		console.log(JSON.stringify({ ok: false, error: { code: "agent_unavailable", data: { effectsApplied: false } }, _meta: runtime }));
+		process.exit(1);
+	}
+	if (mode === "unknown") {
+		console.log(JSON.stringify({ ok: false, error: { code: "operation_unknown", message: "private output", data: { requestId: "${ORCA_REQUEST}" } }, _meta: runtime }));
+		process.exit(1);
+	}
+	const receipt = {
+		v: 1, kind: "chat", orcaSessionId: mode === "wrong-receipt" ? "${ORCA_RUNTIME}" : chat,
+		requestId: "${ORCA_REQUEST}", delivery: "admitted_submitted",
+		chat: { sessionId: chat, operationId: "op", fingerprint: "fingerprint", epoch: "epoch", fence: 1 }
+	};
+	console.log(JSON.stringify({ ok: true, result: { status: "accepted", receipt }, _meta: runtime }));
+}
+`,
+		{ mode: 0o755 },
+	);
+	const spawn = (command, args, options) => {
+		assert.equal(options.timeout, timeout);
+		if (
+			(mode === "timeout" && args[1] === "send") ||
+			(mode === "show-timeout" && args[1] === "show")
+		) {
+			appendFileSync(calls, `${JSON.stringify(args)}\n`);
+			return { error: { code: "ETIMEDOUT" }, signal: options.killSignal };
+		}
+		return spawnSync(command, args, options);
+	};
+	return {
+		options: { bin, database, timeout },
+		orca: orcaWake({ bin, database, timeout, spawn }),
+		rollout: () => rollout,
+		writeMeta,
+		bind,
+		reads: () =>
+			existsSync(calls)
+				? readFileSync(calls, "utf8").trim().split("\n").map(JSON.parse)
+				: [],
+	};
+}
+
+test("a stopped Orca owner gets one prompt and its hook takes the latest notice", () =>
+	isolated(async (dir) => {
+		const { notify, hook, queue, at } = thread(dir);
+		const orca = localOrca(dir);
+		const first = notify("private notice v1", orca);
+		assert.equal(first.woke, true);
+		assert.equal(first.transport, "orca");
+		assert.equal(first.requestId, ORCA_REQUEST);
+		at(1);
+		assert.equal(notify("private notice v2", orca).woke, false);
+		assert.deepEqual(queue, []);
+		const [provider, chat, send] = orca.reads();
+		assert.equal(orca.reads().length, 3);
+		assert.deepEqual(provider, [
+			"agent",
+			"show",
+			TARGET,
+			"--environment",
+			"local",
+			"--json",
+		]);
+		assert.equal(chat[2], `orca_session_id:${ORCA_CHAT}`);
+		assert.equal(send[1], "send");
+		assert.equal(send[2], chat[2]);
+		assert.ok(tokenOf(send[3]));
+		assert.doesNotMatch(send[3], /private notice/);
+		const injected = await hook({
+			hook_event_name: "UserPromptSubmit",
+			prompt: send[3],
+		});
+		assert.match(JSON.stringify(injected), /private notice v2/);
+		assert.doesNotMatch(JSON.stringify(injected), /private notice v1/);
+		at(2);
+		assert.equal(notify("third notice", orca).woke, true);
+	}));
+
+test("unconfirmed Orca targets retain the normal Codex path", async (t) => {
+	for (const [mode, setup] of [
+		["bad-code"],
+		["show-timeout"],
+		["arbitrary-message"],
+		["closed"],
+		["duplicate"],
+		["remote"],
+		["non-codex"],
+		["rebound", (orca) => orca.bind(ORCA_REQUEST)],
+		["duplicate binding", (orca) => orca.bind(TARGET, ORCA_REQUEST)],
+		["subagent", (orca) => orca.writeMeta({ subagent: { thread_spawn: {} } })],
+		["other client", (orca) => orca.writeMeta("vscode", "Codex Desktop")],
+	]) {
+		await t.test(mode, () =>
+			isolated((dir) => {
+				const orca = localOrca(dir, { mode });
+				setup?.(orca);
+				const { notify, queue } = thread(dir);
+				assert.deepEqual(notify("notification", orca), {
+					delivered: "notice",
+					session: TARGET,
+					woke: true,
+				});
+				assert.equal(queue.length, 1);
+				assert.equal(
+					orca.reads().some((call) => call[1] === "send"),
+					false,
+				);
+				if (mode === "subagent" || mode === "other client")
+					assert.deepEqual(orca.reads(), []);
+			}),
+		);
+	}
+});
+
+test("a working Orca chat and ineligible Codex threads get no wake-up", () =>
+	isolated((dir) => {
+		const orca = localOrca(dir, { mode: "working" });
+		const { notify, queue } = thread(dir);
+		for (const options of [
+			{ inTurn: () => true },
+			{ status: () => "gone" },
+			{ status: () => "blocked" },
+		]) {
+			assert.equal(notify("notification", { ...orca, ...options }).woke, false);
+		}
+		assert.deepEqual(orca.reads(), []);
+		assert.equal(notify("working", orca).woke, false);
+		assert.equal(orca.reads().length, 2);
+		assert.deepEqual(queue, []);
+	}));
+
+test("a change after the Orca probe prevents its send and preserves Codex fallback", () =>
+	isolated((dir) => {
+		const local = localOrca(dir);
+		const { notify, queue } = thread(dir);
+		const orca = {
+			...local.orca,
+			locate: (session) => {
+				const candidate = local.orca.locate(session);
+				assert.ok(candidate?.chatId);
+				local.bind(ORCA_REQUEST);
+				return candidate;
+			},
+		};
+		assert.equal(notify("notification", { ...local, orca }).woke, true);
+		assert.equal(local.reads().length, 2);
+		assert.equal(queue.length, 1);
+	}));
+
+test("a rebind after writing the Orca marker falls back before launching its CLI", () =>
+	isolated((dir) => {
+		const local = localOrca(dir);
+		const { notify, queue } = thread(dir);
+		const marker = join(dir, "notice-wakes", `${TARGET}.json`);
+		const record = () => JSON.parse(readFileSync(marker, "utf8"));
+		const orca = {
+			...local.orca,
+			send: (target, prompt) => {
+				assert.equal(record().transport, "orca");
+				assert.equal(record().state, "sending");
+				local.bind(ORCA_REQUEST);
+				return local.orca.send(target, prompt);
+			},
+		};
+		const result = notify("notification", {
+			...local,
+			orca,
+			send: (_session, prompt) => {
+				assert.equal(record().transport, undefined);
+				assert.equal(record().chatId, undefined);
+				assert.equal(record().state, "sending");
+				queue.push(prompt);
+				return true;
+			},
+		});
+		assert.deepEqual(result, {
+			delivered: "notice",
+			session: TARGET,
+			woke: true,
+		});
+		assert.deepEqual(
+			local.reads().map((call) => call[1]),
+			["show", "show"],
+		);
+		assert.equal(queue.length, 1);
+		assert.equal(record().state, "queued");
+		assert.equal(record().token, tokenOf(queue[0]));
+	}));
+
+test("Orca working may lag the last Stop, but a newer running turn gets no wake", () =>
+	isolated(async (dir) => {
+		const { notify, hook, at, queue } = thread(dir);
+		const orca = localOrca(dir, { mode: "working" });
+		assert.equal(
+			await hook({ hook_event_name: "Stop", stop_hook_active: true }),
+			null,
+		);
+		at(1);
+		const running = { ...orca, inTurn: () => true };
+		assert.equal(
+			notify("new turn", { ...running, startedSince: () => true }).woke,
+			false,
+		);
+		assert.equal(
+			orca.reads().some((call) => call[1] === "send"),
+			false,
+		);
+		assert.equal(
+			notify("last Stop", { ...running, startedSince: () => false }).woke,
+			true,
+		);
+		assert.equal(orca.reads().filter((call) => call[1] === "send").length, 1);
+		assert.deepEqual(queue, []);
+	}));
+
+test("a valid Orca receipt after a rebind remains unconfirmed and is never replayed", () =>
+	isolated((dir) => {
+		const { notify, at, queue } = thread(dir);
+		const orca = localOrca(dir, { mode: "rebind-during-send" });
+		const result = notify("original thread notification", orca);
+		assert.equal(result.woke, false);
+		assert.equal(result.requestId, ORCA_REQUEST);
+		const marker = join(dir, "notice-wakes", `${TARGET}.json`);
+		assert.equal(JSON.parse(readFileSync(marker, "utf8")).state, "unconfirmed");
+		at(10);
+		assert.equal(notify("latest notice", orca).woke, false);
+		assert.equal(orca.reads().filter((call) => call[1] === "send").length, 1);
+		assert.deepEqual(queue, []);
+	}));
+
+test("another thread blocks a known Orca wake before taking any notices", () =>
+	isolated(async (dir) => {
+		const { notify, hook } = thread(dir);
+		const orca = localOrca(dir, { mode: "rebind-during-send" });
+		assert.equal(notify("notice for original thread", orca).woke, false);
+		const wake = orca.reads()[2][3];
+		addNotice(
+			ORCA_REQUEST,
+			{ key: "replacement", state: "new", text: "replacement thread notice" },
+			{ dir },
+		);
+		const otherPrompt = (prompt, cwd = process.cwd()) =>
+			handle(
+				{
+					session_id: ORCA_REQUEST,
+					cwd,
+					hook_event_name: "UserPromptSubmit",
+					prompt,
+				},
+				{ dir, rules: () => "" },
+			);
+		assert.equal((await otherPrompt(wake))?.decision, "block");
+		assert.equal(await otherPrompt(wake, dir), null);
+		own(777, ORCA_REQUEST, { dir });
+		assert.equal(
+			(await otherPrompt(wake, join(dir, "deleted")))?.decision,
+			"block",
+		);
+		assert.equal(peekNotices(ORCA_REQUEST, { dir }).length, 1);
+		assert.equal(peekNotices(TARGET, { dir, now: minutes(0) }).length, 1);
+		const legacy = wake.replace(tokenOf(wake), ORCA_RUNTIME);
+		assert.match(
+			JSON.stringify(await otherPrompt(legacy)),
+			/replacement thread notice/,
+		);
+		assert.match(
+			JSON.stringify(
+				await hook({ hook_event_name: "UserPromptSubmit", prompt: wake }),
+			),
+			/notice for original thread/,
+		);
+		assert.equal(
+			existsSync(join(dir, "notice-wakes", `${TARGET}.json`)),
+			false,
+		);
+	}));
+
+test("a concurrent notice and an early hook do not duplicate or restore an Orca wake", () =>
+	isolated((dir) => {
+		const local = localOrca(dir);
+		const { notify, queue } = thread(dir);
+		const marker = join(dir, "notice-wakes", `${TARGET}.json`);
+		const orca = {
+			...local.orca,
+			send: (target, prompt) => {
+				assert.equal(notify("concurrent", local).woke, false);
+				const result = local.orca.send(target, prompt);
+				assert.equal(consumeWake(TARGET, prompt, { dir }), true);
+				return result;
+			},
+		};
+		assert.equal(notify("initial", { ...local, orca }).woke, true);
+		assert.equal(existsSync(marker), false);
+		assert.equal(local.reads().length, 3);
+		assert.deepEqual(queue, []);
+	}));
+
+test("Orca outcomes survive expiry and only the matching hook releases the wake-up", async (t) => {
+	for (const [mode, state] of [
+		["refused", "refused"],
+		["wrong-receipt", "unconfirmed"],
+		["unknown", "unconfirmed"],
+		["timeout", "unconfirmed"],
+	]) {
+		await t.test(mode, () =>
+			isolated(async (dir) => {
+				const orca = localOrca(dir, { mode });
+				const { notify, queue, at, hook } = thread(dir);
+				const result = notify("expires", { ...orca, ttl: 1 });
+				assert.equal(result.woke, false);
+				assert.equal(result.failed, true);
+				const marker = join(dir, "notice-wakes", `${TARGET}.json`);
+				const record = JSON.parse(readFileSync(marker, "utf8"));
+				assert.equal(record.state, state);
+				assert.equal(record.transport, "orca");
+				assert.equal(record.chatId, ORCA_CHAT);
+				assert.equal(
+					record.requestId,
+					mode === "unknown" ? ORCA_REQUEST : undefined,
+				);
+				assert.doesNotMatch(
+					JSON.stringify({ result, record }),
+					/private output/,
+				);
+				const wake = orca.reads()[2][3];
+				at(61);
+				assert.deepEqual(peekNotices(TARGET, { dir, now: minutes(61) }), []);
+				assert.equal(notify("new", orca).woke, false);
+				await hook({
+					hook_event_name: "UserPromptSubmit",
+					prompt: "ordinary prompt",
+				});
+				await hook({
+					hook_event_name: "UserPromptSubmit",
+					prompt: wake.replace(tokenOf(wake), ORCA_REQUEST),
+				});
+				assert.equal(notify("still waiting", orca).woke, false);
+				assert.equal(orca.reads().length, 3);
+				assert.deepEqual(queue, []);
+				await hook({ hook_event_name: "UserPromptSubmit", prompt: wake });
+				assert.equal(existsSync(marker), false);
+			}),
+		);
+	}
+});
+
+test("an interrupted Orca sender keeps its attempt reserved after its sending window", () =>
+	isolated((dir) => {
+		const orca = localOrca(dir, { mode: "interrupted" });
+		const { notify, queue, at } = thread(dir);
+		const { bin, database, timeout } = orca.options;
+		const fixture = fileURLToPath(
+			new URL("./fixtures/dev-agents-interrupted-orca.mjs", import.meta.url),
+		);
+		assert.throws(
+			() =>
+				execFileSync(
+					process.execPath,
+					[
+						fixture,
+						bin,
+						database,
+						orca.rollout(),
+						dir,
+						minutes(0).toISOString(),
+						String(timeout),
+					],
+					{ stdio: "ignore" },
+				),
+			{ signal: "SIGKILL" },
+		);
+		const marker = join(dir, "notice-wakes", `${TARGET}.json`);
+		assert.equal(JSON.parse(readFileSync(marker, "utf8")).transport, "orca");
+		at(10);
+		assert.equal(notify("another", orca).woke, false);
+		assert.equal(orca.reads().length, 3);
+		assert.deepEqual(queue, []);
+	}));
 
 // #5454: a session whose working directory was deleted (its worktree cleaned
 // up) while it owns Issues is handled from the hook's own checkout.
