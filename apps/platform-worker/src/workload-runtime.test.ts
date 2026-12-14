@@ -5905,6 +5905,72 @@ describe("full-key execution capacity", () => {
 			validateRuntimeModelProjectionV4(native.state?.verified?.modelProjection)
 				.standardTemplateBinding,
 		).toEqual(binding);
+		const expired = fixture(
+			{
+				...f.options,
+				claudePaseoCandidate: {
+					...originalCandidate,
+					scope: { ...originalCandidate.scope, validUntil: Date.now() - 1 },
+				},
+			},
+			{ configuration },
+		);
+		await expired.tick(8, true, cleanupWithoutResources);
+		expect(expired.state).toMatchObject({ phase: "failed", verified: null });
+		expect(expired.state?.attemptedDeploymentBinding).toBeUndefined();
+		Object.assign(expired.options, { claudePaseoCandidate: undefined });
+		await expired.tick(1);
+		expect(expired.state?.phase).toBe("preflight");
+		await expired.tick(1);
+		expect(expired.state?.phase).toBe("closing");
+		expect(
+			validateRuntimeModelProjectionV4(expired.state?.candidate.modelProjection)
+				.standardTemplateBinding,
+		).toEqual(binding);
+
+		const deterministic = fixture(removed, {
+			configuration,
+			state: nativeReady,
+		});
+		Object.assign(deterministic.options, {
+			claudePaseoCandidate: originalCandidate,
+			registry: rejectedRegistry(),
+		});
+		await deterministic.tick(2);
+		expect(deterministic.state?.phase).toBe("rejected");
+		const rejectedRevision = deterministic.state?.revision;
+		await deterministic.tick(12, true, {
+			createCore: createWorkloadReconciliationV1,
+			createRuntime: (options) => ({
+				...createWorkloadRuntimeV1(options),
+				observe: async () => "healthy",
+				promote: async () => {},
+			}),
+		});
+		expect(deterministic.state?.revision).toBe(rejectedRevision);
+		expect(deterministic.state?.phase).toBe("rejected");
+		Object.assign(deterministic.options, {
+			claudePaseoCandidate: undefined,
+			registry,
+		});
+		await deterministic.tick(9, true, {
+			createCore: createWorkloadReconciliationV1,
+			createRuntime: (options) => ({
+				...createWorkloadRuntimeV1(options),
+				closeRoute: async () => {},
+				apply: async () => ({ uid: "native-recovered", generation: 1 }),
+				observe: async () => "healthy",
+				capabilities: async () => ({}),
+				activateSecrets: async () => "active",
+				promote: async () => {},
+			}),
+		});
+		expect(deterministic.state?.phase).toBe("ready");
+		expect(
+			validateRuntimeModelProjectionV4(
+				deterministic.state?.verified?.modelProjection,
+			).standardTemplateBinding,
+		).toEqual(binding);
 	});
 
 	it("persists approved SDK ACS and retained Native ECI capacity with Agent ECI and Session ACS", async () => {

@@ -791,21 +791,15 @@ export function createWorkloadReconciliationV1(dependencies: {
 					const attemptedBinding = state.attemptedDeploymentBinding;
 					const deploymentBinding =
 						runtime.deploymentBindingFingerprint?.(state);
-					const failedBindingChanged =
-						state.phase === "failed" &&
-						attemptedBinding !== undefined &&
-						deploymentBinding !== undefined &&
-						deploymentBinding !== attemptedBinding;
-					if (
-						!stopped &&
-						!state.retainedFailure &&
-						(state.phase === "ready" || state.phase === "failed") &&
-						(deploymentBinding === undefined ||
-							deploymentBinding !== attemptedBinding) &&
-						(failedBindingChanged ||
-							(state.phase === "ready" &&
-								runtime.deploymentBindingChanged?.(state)))
-					)
+					const needsBindingPreflight =
+						state.phase === "failed" || state.phase === "rejected"
+							? deploymentBinding !== undefined &&
+								deploymentBinding !== attemptedBinding
+							: state.phase === "ready" &&
+								(deploymentBinding === undefined ||
+									deploymentBinding !== attemptedBinding) &&
+								runtime.deploymentBindingChanged?.(state);
+					if (!stopped && !state.retainedFailure && needsBindingPreflight)
 						return advance("preflight", {
 							candidate: {
 								configuration: state.candidate.configuration,

@@ -456,28 +456,43 @@ export async function deployPreview(original: NodeJS.ProcessEnv): Promise<void> 
 				// Each script joins the result once it loads, so a later refusal still lists the earlier one.
 				await loadAppSourceScripts(app.root, "PREVIEW_APP_SOURCE_UNSUPPORTED", result.appModules);
 				const candidateFile = join(laneRoot, ".secrets", inputs.slot, "config/worker/browser-conformance-candidate.json");
-				const claudePaseo = lstatSync(candidateFile, { throwIfNoEntry: false })
+				const candidatePresent = lstatSync(candidateFile, { throwIfNoEntry: false });
+				if (candidatePresent) logsReady = false;
+				const candidateBytes = candidatePresent ? (await import("./private-input.ts")).privateBytesSync : undefined;
+				const originalScope = candidateBytes && realpathSync(candidateFile) === candidateFile ? candidateBytes(candidateFile) : undefined;
+				assert(!candidatePresent || originalScope, "PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID");
+				const claudePaseo = originalScope
 					? await (await import(pathToFileURL(join(checkout, "deploy/ack/preview-render-values.ts")).href))
 						.readPreviewClaudePaseoCandidate(slot, target)
 					: undefined;
-				const checkCandidate = async () => {
-					if (!claudePaseo) return;
+				const checkCandidate = await (async () => {
+					if (!claudePaseo || !candidateBytes) return () => {};
 					const { BrowserCapabilityDeclarationV1Schema } = await import(pathToFileURL(join(checkout, "packages/contracts/src/runtime/browser-capability.ts")).href);
-					const requested = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH!, "utf8")).inputs;
-					const declaration = BrowserCapabilityDeclarationV1Schema.safeParse(JSON.parse(requested.browser_declaration || "null"));
-					assert(!inputs.replace && !recovery && liveUid() === claudePaseo.claudePaseo.namespaceUid &&
-						Date.now() < claudePaseo.validUntil &&
-						declaration.success && createHash("sha256").update(JSON.stringify(declaration.data)).digest("hex") ===
-							claudePaseo.claudePaseo.browserDeclarationSha256,
-						"PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID");
-				};
-				if (claudePaseo) {
-					await checkCandidate();
 					const { verifyPreviewClaudePaseoTarget } = await import(pathToFileURL(join(checkout, "deploy/ack/preview-verify.ts")).href);
-					verifyPreviewClaudePaseoTarget(claudePaseo, lane.release, kube, helm);
+					const { namespaceUid, installationId, browserDeclarationSha256 } = claudePaseo.claudePaseo;
+					const invalid = "PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID";
+					return () => {
+						assertMaterialsCurrent?.();
+						assertEvidenceCurrent();
+						const requested = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH!, "utf8")).inputs;
+						const declaration = BrowserCapabilityDeclarationV1Schema.safeParse(JSON.parse(requested.browser_declaration || "null"));
+						const installation = JSON.parse(candidateBytes(join(laneRoot, ".secrets", inputs.slot, "material/installation.json")).toString("utf8"));
+						const live = readNamespace();
+						assert(!inputs.replace && !recovery && live?.uid === namespaceUid && !live.deletionTimestamp &&
+							live.labels?.["agent-infra.agora.io/bootstrap-id"] === installationId &&
+							live.labels["agent-infra.agora.io/preview-status"] === "ready" &&
+							installation.installationId === installationId && installation.namespaceUid === namespaceUid &&
+							installation.environment === inputs.slot && installation.namespace === namespace &&
+							originalScope && realpathSync(candidateFile) === candidateFile && candidateBytes(candidateFile).equals(originalScope) &&
+							declaration.success && createHash("sha256").update(JSON.stringify(declaration.data)).digest("hex") === browserDeclarationSha256, invalid);
+						verifyPreviewClaudePaseoTarget(claudePaseo, lane.release, kube, helm);
+					};
+				})();
+				if (claudePaseo) {
+					checkCandidate();
 					const { loadAppSourceModule } = await import(pathToFileURL(join(checkout, "deploy/ack/app-executor.ts")).href);
 					await loadAppSourceModule(app.root, "packages/model-catalog/dist/index.mjs", ["readClaudePaseoCandidateBindingV1"], "PREVIEW_APP_SOURCE_UNSUPPORTED");
-				}
+				} else if (candidatePresent) logsReady = !recovery;
 				const { applyPreviewHelm } = await import(pathToFileURL(join(checkout, "deploy/ack/preview-helm-write.ts")).href);
 				const readRollout = (revision: number) => {
 					const after = previewStatus("status", env);
@@ -519,7 +534,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv): Promise<void> 
 				}
 				assertMaterialsCurrent?.();
 				assertEvidenceCurrent();
-				await checkCandidate();
+				checkCandidate();
 				if (browserSite) assert(precheckBrowserSite(browserSite, inputs.branch, inputs.replace, kube) === fixtureUid, "PREVIEW_BROWSER_SITE_INVALID");
 				let replacement: PreviewReplacement | undefined;
 				const expectedUid = preparePreviewDeployment(slot, inputs.branch, before, inputs.replace, writer, uid => {
@@ -529,7 +544,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv): Promise<void> 
 					replacement = record.reserve({ slot: inputs.slot, namespace, oldUid: uid, installationId: installed.installationId,
 						branchSha256: branchHash(inputs.branch), sourceSha: inputs.sourceSha, ...writer });
 					destroy(uid);
-				}, (runId, attempt) => bootstrapBranchHash(runId, attempt, original, undefined, inputs.slot), fixtureUid, admitted);
+				}, (runId, attempt) => bootstrapBranchHash(runId, attempt, original, undefined, inputs.slot), fixtureUid ?? claudePaseo?.claudePaseo.namespaceUid, admitted, Boolean(claudePaseo));
 				if (replacement) {
 					prepareReplacement(replacement);
 					return;
@@ -547,7 +562,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv): Promise<void> 
 					Object.assign(recovery, admitted, { outcome: "admitted" });
 					return admitted;
 				} : undefined;
-				const uid = await bootstrapPreviewInstallation(slot, work, env, kube, recheckRecovery);
+				const uid = await bootstrapPreviewInstallation(slot, work, env, kube, recheckRecovery, claudePaseo ? checkCandidate : undefined);
 				logsReady = true;
 				assert(fixtureUid === undefined || fixtureUid === uid, "PREVIEW_BROWSER_SITE_INVALID");
 				assertEvidenceCurrent();

@@ -2401,6 +2401,7 @@ describe("published Relay authority migration", () => {
 			123,
 			124,
 			125,
+			126,
 		]);
 		expect(journal.entries.find((entry) => entry.idx === 45)).toMatchObject({
 			idx: 45,

@@ -538,8 +538,8 @@ export const workloadReconciliations = platformSchema.table(
 			.defaultNow()
 			.notNull(),
 		certificateReconciliation: jsonb("certificate_reconciliation"),
-		attemptedDeploymentBinding: jsonb("attempted_deployment_binding"),
 		registeredPodUid: text("registered_pod_uid"),
+		attemptedDeploymentBinding: jsonb("attempted_deployment_binding"),
 	},
 	(table) => [
 		check(

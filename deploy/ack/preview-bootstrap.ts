@@ -167,7 +167,7 @@ function prepareNamespace(slot: PreviewInstallationSlot, kube: Client, writer: W
 }
 
 export async function bootstrapPreviewInstallation(slot: PreviewInstallationSlot, work: string, env: NodeJS.ProcessEnv, kube: Client,
-	recheckRecovery?: () => PreviewRecoveryAdmission) {
+	recheckRecovery?: () => PreviewRecoveryAdmission, beforeFirstWrite?: () => void) {
 	const selected = previewSlot(slot.id);
 	const { namespace, release, cluster, productionHosts } = loadPreviewLane(slot);
 	const writer = hostedWriter(env);
@@ -192,6 +192,14 @@ export async function bootstrapPreviewInstallation(slot: PreviewInstallationSlot
 	const externalAgentAdmission = await verifyPreviewPlatformAccess({ id: selected, namespace, laneRoot: slot.laneRoot }, env.AGENT_INFRA_CHART_DIR, work, env, kube);
 	verifyClusterObjects(namespace, release, kube, externalAgentAdmission);
 
+	let writeChecked = false;
+	const fencedClient: Client = (args, input) => {
+		if (!writeChecked && ["patch", "create", "apply"].includes(args[0] ?? "")) {
+			beforeFirstWrite?.();
+			writeChecked = true;
+		}
+		return kube(args, input);
+	};
 	const read = () => readNamespaceMetadata(kube(["get", "namespace", namespace, "--ignore-not-found", "-o", "json"]), installed);
 	let metadata = read();
 	const recovery = recheckRecovery?.();
@@ -203,10 +211,10 @@ export async function bootstrapPreviewInstallation(slot: PreviewInstallationSlot
 			"PREVIEW_BOOTSTRAP_PREDECESSOR_UNVERIFIED");
 		if (metadata) fencePreviewNamespace("recover", target(metadata.uid), env, kube);
 	}
-	if (!metadata) metadata = createNamespace(installed, writer, branchHash, kube);
+	if (!metadata) metadata = createNamespace(installed, writer, branchHash, fencedClient);
 	assert(metadata?.uid, invalid);
 	const uid = metadata.uid;
-	fencePreviewNamespace("hold", { ...target(uid), resourceVersion: recovery?.namespaceResourceVersion }, env, kube);
+	fencePreviewNamespace("hold", { ...target(uid), resourceVersion: recovery?.namespaceResourceVersion }, env, fencedClient);
 	const current: Installation = JSON.parse(readFileSync(installFile, "utf8"));
 	assert(current.installationId === installed.installationId && current.namespace === namespace && current.environment === selected &&
 		[previousUid, uid].includes(current.namespaceUid), invalid);
@@ -214,7 +222,7 @@ export async function bootstrapPreviewInstallation(slot: PreviewInstallationSlot
 	assert(read()?.uid === uid, invalid);
 
 	for (const [mode, data] of [["deploy", deployAccess], ["status", statusAccess]]) {
-		kube(["apply", "--server-side", "--field-manager=agent-infra-preview-" + mode, "-f", "-", "-o", "name"], data);
+		fencedClient(["apply", "--server-side", "--field-manager=agent-infra-preview-" + mode, "-f", "-", "-o", "name"], data);
 	}
 	const markerName = "preview-slot-status";
 	let marker = kube(["get", "secret", markerName, "-n", namespace, "--ignore-not-found", "-o", "json"]);

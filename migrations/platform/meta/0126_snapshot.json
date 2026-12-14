@@ -11540,15 +11540,15 @@
           "primaryKey": false,
           "notNull": false
         },
-        "attempted_deployment_binding": {
-          "name": "attempted_deployment_binding",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
-        },
         "registered_pod_uid": {
           "name": "registered_pod_uid",
           "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "attempted_deployment_binding": {
+          "name": "attempted_deployment_binding",
+          "type": "jsonb",
           "primaryKey": false,
           "notNull": false
         }
