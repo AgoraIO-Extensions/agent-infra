@@ -77,7 +77,18 @@ export async function protectedJobOidcToken(audience: string, signal: AbortSigna
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-	kubernetesOidcToken(process.argv[2] ?? "").then(token => {
+	// The cluster's route to GitHub drops requests at times; a failed refresh fails Helm's wait and rollback.
+	const withRetry = async (audience: string) => {
+		for (let attempt = 1; ; attempt++) {
+			try {
+				return await kubernetesOidcToken(audience);
+			} catch (error) {
+				if (attempt >= 5) throw error;
+				await new Promise(resolve => setTimeout(resolve, 2_000 * attempt));
+			}
+		}
+	};
+	withRetry(process.argv[2] ?? "").then(token => {
 		process.stdout.write(`${execCredential(token, Date.now())}\n`);
 	}).catch((error: unknown) => {
 		console.error(`github-oidc-credential: ${error instanceof Error ? error.message : String(error)}`);
