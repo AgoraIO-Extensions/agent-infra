@@ -96,7 +96,10 @@ const issue = {
 	labels: state.githubLabels ?? [],
 };
 if (api.endsWith("/issues/101")) console.log(JSON.stringify(issue));
-else if (api.endsWith("/issues/101/comments")) console.log(JSON.stringify([[]]));
+else if (api.endsWith("/issues/101/comments")) {
+	const comments = process.argv.includes("--cache") ? state.cachedGitHubComments : state.githubComments;
+	console.log(JSON.stringify([comments ?? []]));
+}
 else process.exitCode = 1;
 `,
 		{ mode: 0o700 },
@@ -194,6 +197,41 @@ test("each checkpoint updates the entry card and closed state comes from the ent
 	orca.set({ githubLabels: [{ name: "acceptance:pending" }] });
 	assert.equal(orca.run({ entry: 101, phase: "closed" }).status, "synced");
 	assert.equal(orca.read().comment, "交付 #101 · 开发关闭 · 待现场验收");
+});
+
+test("closing ignores a cached handoff when its GitHub comment was edited", (t) => {
+	const otherSession = "10000000-0000-4000-8000-000000000001";
+	const handoff = {
+		body: [
+			"<!-- agent-claim:start -->",
+			`Claimed-By-Session: ${otherSession}`,
+			`Handoff-From: ${session}`,
+			"<!-- agent-claim:end -->",
+		].join("\n"),
+		author_association: "MEMBER",
+		user: { id: 1, type: "User" },
+		created_at: "2026-12-14T06:00:00Z",
+		updated_at: "2026-12-14T06:00:00Z",
+	};
+	const orca = harness(t, {
+		githubState: "closed",
+		githubCommentCount: 1,
+		cachedGitHubComments: [handoff],
+		githubComments: [{ ...handoff, updated_at: "2026-12-14T06:01:00Z" }],
+	});
+	orca.releaseOwner();
+
+	const closed = { entry: 101, phase: "closed" };
+	assert.deepEqual(
+		orca.run(closed, { env: { CODEX_THREAD_ID: otherSession } }),
+		{
+			status: "skipped",
+			reason: "entry-not-closed-by-owner",
+		},
+	);
+	assert.deepEqual(orca.read().calls, []);
+	assert.equal(orca.run(closed).status, "synced");
+	assert.equal(orca.read().comment, "交付 #101 · 开发关闭");
 });
 
 test("an existing user comment or another delivery card still permits reference updates", (t) => {

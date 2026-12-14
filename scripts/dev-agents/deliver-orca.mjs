@@ -66,6 +66,7 @@ function workspaceSelector(row, root) {
 function closedPhase(entry, session) {
 	// Patrol removes closed Issues from the owners cache. Re-read this entry's
 	// GitHub claim, even if the last checkpoint still has a cached owner.
+	// An edited comment can invalidate a handoff without changing the count.
 	const endpoint = `${REPO_PATH}/issues/${entry}`;
 	const issue = JSON.parse(
 		execFileSync(
@@ -92,8 +93,6 @@ function closedPhase(entry, session) {
 				"api",
 				"--hostname",
 				"github.com",
-				"--cache",
-				"5m",
 				"--paginate",
 				"--slurp",
 				`${endpoint}/comments`,
