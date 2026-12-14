@@ -466,12 +466,15 @@ async function fixture(slot) {
 		roleRef: { kind: "ClusterRole", name: "p1-baseline" },
 	});
 	const writes = [];
-	const options = { user: "authorized-installer" };
+	const options = {
+		user: "authorized-installer",
+		groups: ["system:authenticated"],
+	};
 	const browserSites = new Map();
 	function allowed(user, attributes) {
 		if (!user)
 			return (
-				options.user === "authorized-installer" &&
+				["authorized-installer", "second-installer"].includes(options.user) &&
 				!options.deny &&
 				limitedInstall(attributes)
 			);
@@ -522,7 +525,7 @@ async function fixture(slot) {
 				status: {
 					userInfo: {
 						username: options.user,
-						groups: ["system:authenticated"],
+						groups: options.groups,
 					},
 				},
 			});
@@ -1044,12 +1047,12 @@ test("p2 and p5 migrate the published bootstrap role with namespace GET and no c
 			() => installPreviewInputs("readback", target, io, plan),
 			/INCOMPLETE/u,
 		);
-		const check = [];
+		const accessReviews = [];
 		const traced = {
 			...io,
 			kube(args, input) {
 				if (args[0] === "create" && args[1] === "--raw")
-					check.push(JSON.parse(input).spec);
+					accessReviews.push(JSON.parse(input).spec);
 				return io.kube(args, input);
 			},
 		};
@@ -1188,7 +1191,7 @@ test("p2 and p5 migrate the published bootstrap role with namespace GET and no c
 		]) {
 			for (const name of names) {
 				assert.ok(
-					check.some(
+					accessReviews.some(
 						(review) =>
 							review.user === deployed &&
 							JSON.stringify(review.resourceAttributes) ===
@@ -1270,6 +1273,73 @@ test("p2 and p5 migrate the published bootstrap role with namespace GET and no c
 			/OWNERSHIP_CHANGED/u,
 		);
 	}
+});
+
+test("an approved bootstrap migration stays bound to the installer username and groups", async () => {
+	const { installPreviewInputs } = await import(entry);
+	const { io, target, writes, objects, save, options } = await fixture("p2");
+	const hash = (value) => createHash("sha256").update(value).digest("hex");
+	const username = options.user;
+	const groups = ["preview-installers", "system:authenticated"];
+	options.groups = [...groups].reverse();
+	target.installerGroupsSha256 = hash(JSON.stringify(groups));
+	installPreviewInputs(
+		"apply",
+		target,
+		io,
+		installPreviewInputs("plan", target, io),
+	);
+	const id = "clusterrole//agent-infra-preview-p2-bootstrap";
+	const current = objects.get(id);
+	const legacyRules = structuredClone(current.rules);
+	const validating = legacyRules.find((rule) =>
+		rule.resources.includes("validatingadmissionpolicies"),
+	);
+	validating.resourceNames = validating.resourceNames.filter(
+		(name) =>
+			!name.endsWith("-candidate-marker") &&
+			!name.endsWith("-candidate-operations"),
+	);
+	const previous = save(
+		{ ...current, rules: legacyRules },
+		current.metadata.uid,
+	);
+	const plan = installPreviewInputs("plan", target, io);
+	const before = writes.length;
+	const reject = (descriptor, approved) => {
+		for (const operation of ["apply", "readback"])
+			assert.throws(
+				() => installPreviewInputs(operation, descriptor, io, approved),
+				/ACCESS_DENIED/u,
+			);
+		assert.equal(writes.length, before);
+		assert.deepEqual(objects.get(id), previous);
+	};
+	options.user = "second-installer";
+	reject({ ...target, installerSha256: hash(options.user) }, plan);
+	options.user = username;
+	options.groups = ["other-preview-installers", "system:authenticated"];
+	reject(
+		{ ...target, installerGroupsSha256: hash(JSON.stringify(options.groups)) },
+		plan,
+	);
+	options.groups = groups;
+	for (const field of ["installerSha256", "installerGroupsSha256"]) {
+		assert.equal(plan[field], target[field]);
+		const withoutIdentity = { ...plan };
+		delete withoutIdentity[field];
+		reject(target, withoutIdentity);
+		reject(target, { ...plan, [field]: "d".repeat(64) });
+	}
+	assert.equal(
+		installPreviewInputs("apply", target, io, plan).state,
+		"installed",
+	);
+	assert.equal(
+		installPreviewInputs("readback", target, io, plan).state,
+		"installed",
+	);
+	assert.equal(writes.length, before + 1);
 });
 
 test("a bootstrap role from before namespace GET can acquire both published grants in one migration", async () => {
@@ -1622,7 +1692,7 @@ test("the cold CLI binds the protected key and exact public/private source witho
 const { basename } = require("node:path");
 const { appendFileSync, readFileSync, writeFileSync } = require("node:fs");
 const { spawnSync } = require("node:child_process");
-const { root, target, legacy, key, slots, credentials, failure, repository, store, browser, useProxy } = JSON.parse(readFileSync(${JSON.stringify(join(root, "fixture.json"))}));
+const { root, target, legacy, key, slots, credentials, failure, repository, store, browser, useProxy, alternateInstaller } = JSON.parse(readFileSync(${JSON.stringify(join(root, "fixture.json"))}));
 const proxy = ${JSON.stringify(proxy)};
 const args = process.argv.slice(2);
 const print = value => process.stdout.write(typeof value === "string" ? value : JSON.stringify(value));
@@ -1762,7 +1832,7 @@ switch (basename(process.argv[1])) {
 		} else if (args.includes("--dry-run=client")) {
 			print(legacy[readFileSync(0, "utf8").trim() === "policy" ? 0 : 1]);
 		} else if (args.includes("whoami")) {
-			print({ kind: "SelfSubjectReview", status: { userInfo: { username: "authorized-installer", groups: ["system:authenticated"] } } });
+			print({ kind: "SelfSubjectReview", status: { userInfo: { username: alternateInstaller ?? "authorized-installer", groups: ["system:authenticated"] } } });
 		} else if (args.includes("get")) {
 			const [kind, name] = args.slice(find("get") + 1);
 			const objectId = id(kind, name, args.includes("-n") ? args[find("-n") + 1] : undefined);
@@ -1869,6 +1939,7 @@ switch (basename(process.argv[1])) {
 					key: reviewedKey.toString("base64"),
 					failure,
 					useProxy: source.useProxy,
+					alternateInstaller: source.installer,
 				}),
 				{ mode: 0o600 },
 			);
@@ -1879,6 +1950,9 @@ switch (basename(process.argv[1])) {
 					slot,
 					privateSource: source.privateSource ?? target.privateSource,
 					storageClass: source.storageClass ?? descriptor.storageClass,
+					installerSha256: source.installer
+						? createHash("sha256").update(source.installer).digest("hex")
+						: descriptor.installerSha256,
 					repository: reviewedRepository,
 					keyFingerprint: `SHA256:${createHash("sha256").update(reviewedKey).digest("base64").replace(/=+$/u, "")}`,
 				}),
@@ -1963,6 +2037,22 @@ switch (basename(process.argv[1])) {
 					assert.deepEqual(readFileSync(store), original);
 					assert.deepEqual(readFileSync(planFile), approved);
 				}
+				for (const field of ["installerSha256", "installerGroupsSha256"]) {
+					assert.equal(JSON.parse(approved)[field], descriptor[field]);
+					assert.equal(JSON.parse(result.stdout)[field], undefined);
+				}
+				const otherInstaller = launch(slot, "", "apply", {
+					installer: "second-installer",
+					useProxy: true,
+				});
+				assert.equal(otherInstaller.status, 1);
+				assert.equal(otherInstaller.stdout, "");
+				assert.equal(
+					otherInstaller.stderr.trim(),
+					"PREVIEW_INPUT_INSTALLATION_ACCESS_DENIED",
+				);
+				assert.deepEqual(readFileSync(store), original);
+				assert.deepEqual(readFileSync(planFile), approved);
 				const installed = launch(slot, "", "apply", { useProxy: true });
 				assert.equal(installed.status, 0, installed.stderr);
 				assert.equal(JSON.parse(installed.stdout).state, "installed");

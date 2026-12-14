@@ -99,6 +99,8 @@ type Receipt = {
 	objects: ObjectReference[];
 };
 type Plan = Receipt & {
+	installerSha256: string;
+	installerGroupsSha256: string;
 	sourceTrustSha256: string;
 	legacyBaseline: LegacyBaseline;
 	proposed: LegacyPredicates;
@@ -452,7 +454,11 @@ function patchBootstrap(kube: Kube, role: KubeObject, migration: BootstrapMigrat
 }
 
 function toReceipt(plan: Plan): Receipt {
-	const { legacyBaseline, proposed, sourceTrustSha256, bootstrapMigration, ...receipt } = plan;
+	const {
+		legacyBaseline, proposed, sourceTrustSha256, bootstrapMigration,
+		installerSha256, installerGroupsSha256,
+		...receipt
+	} = plan;
 	return receipt;
 }
 
@@ -476,6 +482,7 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 	const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 	requireValue(
 		identity.kind === "SelfSubjectReview" &&
+			typeof username === "string" &&
 			username &&
 			!username.startsWith("github:") &&
 			!username.startsWith("system:serviceaccount:") &&
@@ -483,6 +490,12 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 			Array.isArray(groups) &&
 			groups.every((group) => typeof group === "string") &&
 			hash(JSON.stringify([...groups].sort())) === installerGroupsSha256,
+		codes.denied,
+	);
+
+	requireValue(
+		operation === "plan" ||
+			(approved?.installerSha256 === installerSha256 && approved.installerGroupsSha256 === installerGroupsSha256),
 		codes.denied,
 	);
 
@@ -601,6 +614,8 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 		...header,
 		state: "planned",
 		objects: receipts,
+		installerSha256,
+		installerGroupsSha256,
 		sourceTrustSha256,
 		legacyBaseline: share.baseline,
 		proposed: share.proposed,
@@ -752,6 +767,8 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 		...header,
 		state: "installed",
 		objects: receipts,
+		installerSha256,
+		installerGroupsSha256,
 		sourceTrustSha256,
 		legacyBaseline: applied.baseline,
 		proposed: applied.proposed,

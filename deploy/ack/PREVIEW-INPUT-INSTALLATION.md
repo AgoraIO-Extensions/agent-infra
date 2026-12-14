@@ -48,7 +48,9 @@ node deploy/ack/preview-input-installation.ts readback "$slot" "$helm_root" "$pu
 
 stdout 列出来源、目标、对象引用与状态。命令将原共享策略 UID、resourceVersion、完整受影响表达式及
 拟议表达式保存在 inbox 的 0600 计划文件中。计划同样保存获准仓库、公钥指纹和 `known_hosts` 的
-合并摘要。任一材料变化后先重新核对来源，再创建新计划。执行前复核原计划及安装者权限，在同槽位
+合并摘要，以及经过 `kubectl auth whoami` 核实的安装者用户名和排序后组列表的 SHA-256 摘要。
+`apply` 和 `readback` 都核对当前安装者与描述文件和原计划一致。缺少安装者绑定的历史计划须用当前受保护
+入口重新生成，并复核新计划后执行。任一来源材料变化后先重新核对来源，再创建新计划。在同槽位
 独立准入和 binding 已完整回读后，用具名 JSON Patch 测试原 UID、resourceVersion 和表达式再更新共享策略。
 
 中断后沿原计划恢复。若 apply 输出回执丢失，readback 可以只带原计划路径，核对已完整落地的拟议表达式
