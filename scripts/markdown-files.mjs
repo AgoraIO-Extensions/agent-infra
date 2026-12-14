@@ -16,7 +16,7 @@ export function isCheckedMarkdown(file) {
 	if (excludedDirectory.test(file)) return false;
 	return (
 		rootGuides.has(file) ||
-		/^(?:\.agents\/skills|\.github|docs|deploy)\/.+\.md$/.test(file)
+		/^(?:\.agents\/skills|\.github|docs|deploy)\/.+\.md$/s.test(file)
 	);
 }
 

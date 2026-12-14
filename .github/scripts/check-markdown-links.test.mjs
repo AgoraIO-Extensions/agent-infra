@@ -151,3 +151,40 @@ test("checks new nested guides without traversing excluded folders or symlinks",
   assert.equal(run.status, 0, run.stderr);
   assert.match(run.stdout, /Checked 9 Markdown files, 9 links/);
 });
+
+test("reports a readable fragment and the original checker target", async (t) => {
+  const encoded = "./sections.md#%E6%97%A7%E7%AB%A0%E8%8A%82";
+  const malformed = "./sections.md#bad%ZZ";
+  const { root, cli } = await fixture(t, "alive", [encoded, malformed]);
+  await writeFile(join(root, "sections.md"), "# 现有章节\n");
+  await writeFile(join(root, "docs/nested/sections.md"), "# 现有章节\n");
+  await writeFile(join(root, ".github/nested/sections.md"), "# 现有章节\n");
+  const run = spawnSync(process.execPath, [script, cli], { cwd: root, encoding: "utf8" });
+  assert.equal(run.status, 1);
+  assert.match(run.stderr, /README\.md: missing section .*旧章节/);
+  assert.ok(run.stderr.includes(encoded), run.stderr);
+  assert.ok(run.stderr.includes(`README.md: missing section ${malformed}`), run.stderr);
+});
+
+test("the installed link checker reports a readable Chinese anchor", {
+  skip: !process.env.MARKDOWN_LINK_CHECK_CLI,
+}, async (t) => {
+  const { root } = await fixture(t);
+  const source = "docs/nested/check.md";
+  await writeFile(join(root, "docs/nested/sections.md"), "# 现有章节\n");
+  await writeFile(join(root, source), [
+    "# Source",
+    "",
+    "[Existing][working] and [Stale][broken].",
+    "",
+    "[working]: ./sections.md#现有章节",
+    "[broken]: ./sections.md#旧章节",
+    "",
+  ].join("\n"));
+  const run = spawnSync(process.execPath, [script, process.env.MARKDOWN_LINK_CHECK_CLI], {
+    cwd: root, encoding: "utf8",
+  });
+  assert.equal(run.status, 1, run.stderr);
+  assert.match(run.stderr, /docs\/nested\/check\.md: missing section \.\/sections\.md#%E6%97%A7%E7%AB%A0%E8%8A%82 \(anchor "旧章节"\)/u);
+  assert.equal(run.stderr.trim().split("\n").length, 1, run.stderr);
+});

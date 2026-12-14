@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -305,4 +305,53 @@ test("the plan flags a Node major version other than .node-version", () => {
 			[plan.node.actual, plan.node.expected],
 			[process.versions.node, expected],
 		);
+});
+
+test("plan discovers unusual Markdown paths through Git in every change set", async (t) => {
+	const root = await mkdtemp(join(tmpdir(), "agent-infra-doc-paths-"));
+	t.after(() => rm(root, { recursive: true, force: true }));
+	const git = (...args) =>
+		execFileSync("git", args, { cwd: root, stdio: "pipe" });
+	git("init", "--quiet", "--initial-branch=main");
+	git("config", "user.email", "preflight@example.invalid");
+	git("config", "user.name", "Preflight Fixture");
+	await mkdir(join(root, "scripts"));
+	for (const script of ["dev-preflight.mjs", "markdown-files.mjs"]) {
+		await copyFile(
+			new URL(`../scripts/${script}`, import.meta.url),
+			join(root, "scripts", script),
+		);
+	}
+	const folder = ".agents/skills/demo";
+	await mkdir(join(root, folder), { recursive: true });
+	const files = [
+		"提交.md",
+		"未暂存\t路径.md",
+		"暂存.md",
+		"未跟踪\n路径.md",
+	].map((name) => `${folder}/${name}`);
+	for (const file of files.slice(0, 3))
+		await writeFile(join(root, file), "# Initial\n");
+	git("add", ".");
+	git("commit", "--quiet", "-m", "Fixture base");
+	git("update-ref", "refs/remotes/origin/main", "HEAD");
+	await writeFile(join(root, files[0]), "# Committed\n");
+	git("add", "--", files[0]);
+	git("commit", "--quiet", "-m", "Change committed guide");
+	for (const file of files.slice(1))
+		await writeFile(join(root, file), "# Changed\n");
+	git("add", "--", files[2]);
+	const receipt = JSON.parse(
+		execFileSync(
+			process.execPath,
+			[join(root, "scripts/dev-preflight.mjs"), "plan"],
+			{ cwd: root, encoding: "utf8" },
+		),
+	);
+	assert.deepEqual(receipt.files.sort(), files.sort());
+	assert.deepEqual(receipt.required, [
+		"git diff --check",
+		"markdownlint",
+		"markdown-link-check",
+	]);
 });

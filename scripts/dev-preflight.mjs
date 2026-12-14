@@ -11,12 +11,13 @@ const repositoryRoot = resolve(import.meta.dirname, "..");
 const gitBin = "git";
 
 function runGit(args, options = {}) {
-	return execFileSync(gitBin, args, {
+	const output = execFileSync(gitBin, args, {
 		cwd: options.cwd ?? repositoryRoot,
 		encoding: "utf8",
 		stdio: options.stdio ?? ["ignore", "pipe", "pipe"],
 		timeout: options.timeout ?? 30_000,
-	}).trim();
+	});
+	return options.raw ? output : output.trim();
 }
 
 function fail(message) {
@@ -196,15 +197,18 @@ function checkoutScriptTests() {
 }
 
 function changedFiles(base) {
-	const names = [
-		runGit(["diff", "--name-only", `${base}...HEAD`]),
-		runGit(["diff", "--name-only"]),
-		runGit(["diff", "--name-only", "--cached"]),
-		runGit(["ls-files", "--others", "--exclude-standard"]),
+	const changeSources = [
+		["diff", "--name-only", `${base}...HEAD`],
+		["diff", "--name-only"],
+		["diff", "--name-only", "--cached"],
+		["ls-files", "--others", "--exclude-standard"],
 	];
-	return [
-		...new Set(names.flatMap((value) => value.split("\n").filter(Boolean))),
-	];
+	const names = changeSources.flatMap((args) =>
+		runGit([...args, "-z"], { raw: true })
+			.split("\0")
+			.filter(Boolean),
+	);
+	return [...new Set(names)];
 }
 
 export function validationPlan(files, sourceSha, options = {}) {

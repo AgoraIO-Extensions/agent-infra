@@ -52,16 +52,16 @@ async function sectionExists(file, link) {
     return;
   }
   if (!markdownFiles.has(target)) return;
-  if (!hash) return true;
+  if (!hash) return { exists: true, fragment: "" };
   try {
     hash = decodeURIComponent(hash);
   } catch {
-    return false;
+    return { exists: false, fragment: hash };
   }
   if (!anchorsByFile.has(target)) {
     anchorsByFile.set(target, documentAnchors(await readFile(target, "utf8")));
   }
-  return anchorsByFile.get(target).has(hash);
+  return { exists: anchorsByFile.get(target).has(hash), fragment: hash };
 }
 
 let links = 0;
@@ -79,8 +79,16 @@ for (const file of files) {
       if (status === "ignored") continue;
       // 复用路径 checker 提取的目标；Markdown 章节按 GitHub 的 slug 单独判断。
       const section = status === "error" ? undefined : await sectionExists(file, link);
-      if (section === true || (section === undefined && status !== "dead" && status !== "error")) continue;
-      console.error(`${file}: ${section === false ? "missing section" : status} ${link}`);
+      if (section?.exists || (section === undefined && status !== "dead" && status !== "error")) continue;
+      if (section) {
+        const originalFragment = link.slice(link.indexOf("#") + 1);
+        const readable = originalFragment === section.fragment
+          ? ""
+          : ` (anchor ${JSON.stringify(section.fragment)})`;
+        console.error(`${file}: missing section ${link}${readable}`);
+      } else {
+        console.error(`${file}: ${status} ${link}`);
+      }
       process.exitCode = 1;
     }
   } catch {
