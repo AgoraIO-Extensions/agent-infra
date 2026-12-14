@@ -72,6 +72,186 @@ test("cache plans retain the current cache inventory while preparing one new rel
 	);
 });
 
+const releasedCacheImages = [
+	"agent-runtime-host",
+	"agent-runtime-codex",
+	"agent-runtime-claude",
+	"agent-runtime-opencode",
+	"agent-runtime-pi",
+	"custom-agent-base",
+	"agents-anywhere-adapter",
+	"ack-4438-receiver",
+];
+const releaseRepository = "ghcr.io/agoraio-extensions/agent-infra";
+const encodeIndexes = (rows) =>
+	rows.map((row) => JSON.stringify(row)).join("\n");
+
+function publishedIndexes(count, tag) {
+	return releasedCacheImages.slice(0, count).map((name, index) => {
+		const indexDigest = `sha256:${"c".repeat(63)}${index}`;
+		const platformDigests = {
+			"linux/amd64": `sha256:${"a".repeat(63)}${index}`,
+			"linux/arm64": `sha256:${"b".repeat(63)}${index}`,
+		};
+		return {
+			commitSha: sha,
+			reference: `${releaseRepository}/${name}:${tag}`,
+			digest: indexDigest,
+			indexDigest,
+			platforms: platformDigests,
+			platformDigests,
+		};
+	});
+}
+
+function promotedIndexes(rows) {
+	return rows
+		.filter(({ reference }) => !reference.includes("/ack-4438-receiver:"))
+		.map(({ commitSha, reference, digest }) => {
+			const [repository, sourceTag] = reference.split(":");
+			return {
+				commitSha,
+				reference: `${repository}:latest`,
+				sourceTag,
+				digest,
+			};
+		});
+}
+
+test("release catalog plans the six immutable amd64 caches from each publisher shape", () => {
+	const expected = {
+		...plan,
+		groups: releasedCacheImages
+			.slice(0, 6)
+			.map((name, index) => [
+				`${releaseRepository}/${name}@sha256:${"a".repeat(63)}${index}`,
+			]),
+	};
+	for (const count of [6, 7, 8]) {
+		const stable = publishedIndexes(count, "v1.2.3");
+		for (const rows of [
+			publishedIndexes(count, `release-${sha}`),
+			publishedIndexes(count, "v1.2.3-rc.1"),
+			stable,
+			[...stable, ...promotedIndexes(stable).reverse()],
+		]) {
+			assert.deepEqual(
+				planFromIndexes(encodeIndexes(rows), sha),
+				expected,
+				`${count} indexes, ${rows.length} rows`,
+			);
+		}
+	}
+});
+
+test("release catalog rejects incomplete and mismatched version indexes", () => {
+	const rows = publishedIndexes(8, "v1.2.3");
+	const replacement = (change) => [
+		...rows.slice(0, -1),
+		{ ...rows.at(-1), ...change },
+	];
+	for (const [label, invalid] of [
+		["missing required image", rows.slice(1)],
+		["receiver without adapter", rows.filter((_, index) => index !== 6)],
+		["duplicate image", [...rows.slice(0, -1), rows[0]]],
+		[
+			"foreign repository",
+			replacement({ reference: "ghcr.io/other/ack-4438-receiver:v1.2.3" }),
+		],
+		[
+			"unknown image",
+			replacement({ reference: `${releaseRepository}/other-image:v1.2.3` }),
+		],
+		[
+			"mixed versions",
+			replacement({
+				reference: `${releaseRepository}/ack-4438-receiver:v1.2.4`,
+			}),
+		],
+		["foreign source", replacement({ commitSha: "d".repeat(40) })],
+		["index digest mismatch", replacement({ digest: rows[0].digest })],
+		[
+			"invalid index digest",
+			replacement({ digest: "invalid", indexDigest: "invalid" }),
+		],
+		[
+			"arm64-only index",
+			replacement({
+				platformDigests: {
+					"linux/arm64": rows[7].platformDigests["linux/arm64"],
+				},
+			}),
+		],
+		[
+			"index digest used as amd64",
+			replacement({
+				platformDigests: {
+					...rows[7].platformDigests,
+					"linux/amd64": rows[7].indexDigest,
+				},
+			}),
+		],
+		[
+			"invalid arm64 digest",
+			replacement({
+				platformDigests: {
+					...rows[7].platformDigests,
+					"linux/arm64": "invalid",
+				},
+			}),
+		],
+		[
+			"conflicting platform fields",
+			replacement({ platforms: rows[0].platforms }),
+		],
+	]) {
+		assert.throws(
+			() => planFromIndexes(encodeIndexes(invalid), sha),
+			/CACHE_RELEASE_/u,
+			label,
+		);
+	}
+});
+
+test("release catalog rejects partial, duplicate, mismatched and unexpected latest promotions", () => {
+	const rows = publishedIndexes(8, "v1.2.3");
+	const promotions = promotedIndexes(rows);
+	const [first, ...rest] = promotions;
+	const receiverPromotion = {
+		...first,
+		reference: `${releaseRepository}/ack-4438-receiver:latest`,
+		digest: rows[7].digest,
+	};
+	for (const [label, invalid] of [
+		["partial", rest],
+		["duplicate", [first, first, ...rest.slice(1)]],
+		["foreign source", [{ ...first, commitSha: "d".repeat(40) }, ...rest]],
+		["wrong tag", [{ ...first, sourceTag: "v1.2.4" }, ...rest]],
+		["wrong digest", [{ ...first, digest: rows[7].digest }, ...rest]],
+		[
+			"version reference",
+			[{ ...first, reference: rows[0].reference }, ...rest],
+		],
+		["receiver replaces a promotion", [receiverPromotion, ...rest]],
+		["extra receiver promotion", [...promotions, receiverPromotion]],
+	]) {
+		assert.throws(
+			() => planFromIndexes(encodeIndexes([...rows, ...invalid]), sha),
+			/CACHE_PROMOTION_INVALID/u,
+			label,
+		);
+	}
+	const prerelease = publishedIndexes(6, "v1.2.3-rc.1");
+	assert.throws(
+		() =>
+			planFromIndexes(
+				encodeIndexes([...prerelease, ...promotedIndexes(prerelease)]),
+				sha,
+			),
+		/CACHE_PROMOTION_INVALID/u,
+	);
+});
+
 test("release catalog accepts only the complete source-bound architecture receipts", () => {
 	const names = [
 		"agent-runtime-host",
