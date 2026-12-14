@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFile, execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs/promises";
+import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { promisify } from "node:util";
 import YAML from "yaml";
 
 import {
@@ -858,6 +860,161 @@ test("keeps isolated maintenance on protected main and the original 4405 queue",
   const workflows = await actualWorkflows();
   workflows["ci.yml"].jobs.ci.environment = "ack-4405-maintenance";
   assert.ok(validateWorkflowDocuments(workflows).some(error => error.includes("4405 Environment")));
+});
+
+test("isolated maintenance bounds download and retry time and requires trusted code before setup", async () => {
+  const original = await actualWorkflows();
+  const maintenance = original["maintain-ack-4405.yml"].jobs.maintain;
+  const bootstrap = maintenance.steps[0];
+  const archive = bootstrap.run.split("\nmetadata=")[0];
+  const option = (name) => Number(archive.match(new RegExp("--" + name + " (\\d+)"))?.[1]);
+  assert.equal(maintenance["timeout-minutes"], 90);
+  assert.equal(bootstrap["timeout-minutes"], 15);
+  assert.equal(option("speed-limit"), 4096);
+  assert.equal(option("speed-time"), 60);
+  assert.ok(option("max-time") > option("speed-time"));
+  assert.ok(option("connect-timeout") > 0 && option("connect-timeout") < option("speed-time"));
+  assert.ok(option("retry") > 0 && option("retry") <= 3);
+  assert.ok(option("retry-max-time") > 0);
+  // A retry started inside the window can still use the entire per-transfer limit.
+  assert.ok(option("retry-max-time") + option("max-time") + 4 * 20 + 7 < bootstrap["timeout-minutes"] * 60);
+
+  const changeRun = (before, after) => (_, step) => {
+    assert.ok(step.run.includes(before), before);
+    step.run = step.run.replace(before, after);
+  };
+  for (const [name, mutate] of [
+    ["longer job", (job) => { job["timeout-minutes"] = 120; }],
+    ["default job timeout", (job) => { delete job["timeout-minutes"]; }],
+    ["longer bootstrap", (_, step) => { step["timeout-minutes"] = 45; }],
+    ["default step timeout", (_, step) => { delete step["timeout-minutes"]; }],
+    ["no connection timeout", changeRun("--connect-timeout 10 ", "")],
+    ["no per-transfer cap", changeRun("--max-time 480 ", "")],
+    ["30-minute attempt", changeRun("--max-time 480", "--max-time 1800")],
+    ["uncapped retry window", changeRun("--retry-max-time 300 ", "")],
+    ["unbounded retry window", changeRun("--retry-max-time 300", "--retry-max-time 0")],
+    ["longer retry window", changeRun("--retry-max-time 300", "--retry-max-time 1800")],
+    ["no low-speed detection", changeRun("--speed-limit 4096 --speed-time 60 ", "")],
+    ["retry count increased", changeRun("--retry 3", "--retry 9")],
+    ["continue on download failure", (_, step) => { step["continue-on-error"] = true; }],
+    ["install tools after failure", (job) => { job.steps[1].if = "always()"; }],
+    ["skip TLS verification", changeRun("--tlsv1.2", "--tlsv1.2 --insecure")],
+    ["permit HTTP redirects", changeRun("--proto '=https'", "--proto '=http,https'")],
+    ["unprotected main", (job) => { job.if = job.if.replace(" && github.ref_protected", ""); }],
+    ["input source reference", (_, step) => { step.env.EXECUTOR_SOURCE_SHA = "${{ inputs.command }}"; }],
+    ["short source SHA", changeRun("^[a-f0-9]{40}$", "^[a-f0-9]{7,40}$")],
+    ["source ref instead of commit SHA", changeRun("/tar.gz/$EXECUTOR_SOURCE_SHA", "/tar.gz/main")],
+    ["unverified commit identity", changeRun("m.sha!==process.env.EXECUTOR_SOURCE_SHA||", "")],
+    ["no independent commit metadata", changeRun("https://api.github.com/", "https://codeload.github.com/")],
+    ["no tree verification", changeRun('!= "$expected_tree"', '!= "$(git -C "$GITHUB_WORKSPACE" write-tree)"')],
+    ["different maintenance Environment", (job) => { job.environment = "production"; }],
+    ["additional contents permission", (job) => { job.permissions.contents = "write"; }],
+    ["different OIDC audience", (job) => { job.steps.at(-1).env.KUBERNETES_OIDC_AUDIENCE = "other"; }],
+    ["change namespace through env", (job) => { job.steps.at(-1).env.ACK_4405_NAMESPACE = "other"; }],
+  ]) {
+    const workflows = structuredClone(original);
+    const job = workflows["maintain-ack-4405.yml"].jobs.maintain;
+    mutate(job, job.steps[0]);
+    assert.ok(validateWorkflowDocuments(workflows).some(error => error.startsWith("Isolated ACK maintenance")), name);
+  }
+});
+
+test("isolated bootstrap downloads a progressing archive and fails closed on stalled or untrusted source", async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "maintenance-bootstrap-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const fixture = path.join(root, "fixture");
+  const env = {
+    PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", LANG: "C",
+  };
+  await fs.mkdir(fixture);
+  await fs.writeFile(path.join(fixture, "executor"), "isolated maintenance fixture\n");
+  execFileSync("git", ["-C", fixture, "init", "--quiet"], { env });
+  execFileSync("git", ["-C", fixture, "add", "executor"], { env });
+  const tree = execFileSync("git", ["-C", fixture, "write-tree"], { env, encoding: "utf8" }).trim();
+  const content = execFileSync("git", ["-C", fixture, "archive", "--format=tar.gz", "--prefix=fixture/", tree], { env });
+  const source = "a".repeat(40);
+  const mismatch = "b".repeat(40);
+  const download = "/AgoraIO-Extensions/agent-infra/tar.gz/" + source;
+  const metadata = "/repos/AgoraIO-Extensions/agent-infra/git/commits/" + source;
+  const workflow = YAML.parse(await fs.readFile(path.join(workflowDirectory, "maintain-ack-4405.yml"), "utf8"));
+
+  for (const [name, failure, fetchedMetadata] of [
+    ["progress", undefined, true],
+    ["stall", /curl: \(28\).*Operation too slow/, false],
+    ["http-error", /curl: \(22\)/, false],
+    ["bad-commit", /EXECUTOR_SOURCE_COMMIT_MISMATCH/, true],
+    ["bad-archive", /tar:/, true],
+    ["bad-tree", /EXECUTOR_SOURCE_TREE_MISMATCH/, true],
+  ]) {
+    await t.test(name, async () => {
+      const workspace = await fs.mkdtemp(path.join(root, "workspace-"));
+      const runnerTemp = await fs.mkdtemp(path.join(root, "runner-"));
+      const receipt = path.join(runnerTemp, "github-path");
+      const requests = [];
+      const server = createServer((request, response) => {
+        requests.push(request.url);
+        if (request.url === metadata) {
+          response.end(JSON.stringify({
+            sha: name === "bad-commit" ? mismatch : source,
+            tree: { sha: name === "bad-tree" ? mismatch : tree },
+          }));
+        } else if (request.url === download && name !== "http-error") {
+          if (name === "progress" || name === "stall") {
+            response.setHeader("Content-Length", content.length);
+            response.write(content.subarray(0, 1));
+            if (name === "progress") {
+              let offset = 1;
+              const interval = setInterval(() => {
+                if (offset === 8) {
+                  response.end(content.subarray(offset));
+                } else {
+                  response.write(content.subarray(offset, offset + 1));
+                  offset += 1;
+                }
+              }, 200);
+              response.once("close", () => clearInterval(interval));
+            }
+          } else {
+            response.end(name === "bad-archive" ? "invalid archive" : content);
+          }
+        } else {
+          response.writeHead(503).end();
+        }
+      });
+      await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+      try {
+        const origin = "http://127.0.0.1:" + server.address().port;
+        // Run the real bootstrap against fixture endpoints with a 60x faster archive clock.
+        // The policy tests above pin production TLS and retry settings.
+        const script = workflow.jobs.maintain.steps[0].run
+          .replaceAll(/https:\/\/(?:codeload|api)\.github\.com/g, origin)
+          .replaceAll("--proto '=https'", "--proto '=http'")
+          .replace(/--max-time (\d+)/, (_, seconds) => "--max-time " + Number(seconds) / 60)
+          .replace("--speed-time 60", "--speed-time 1")
+          .replace("--speed-limit 4096", "--speed-limit 1")
+          .replaceAll("--retry 3", "--retry 0")
+          .replaceAll("/home/runner/externals/node24/bin", path.dirname(process.execPath));
+        const result = promisify(execFile)("bash", ["--noprofile", "--norc", "-c", script], {
+          env: {
+            ...env, RUNNER_TEMP: runnerTemp, GITHUB_WORKSPACE: workspace,
+            GITHUB_PATH: receipt, EXECUTOR_SOURCE_SHA: source,
+          },
+          timeout: 12_000,
+        });
+        if (failure) {
+          await assert.rejects(result, { stderr: failure });
+          await assert.rejects(fs.access(receipt), { code: "ENOENT" });
+        } else {
+          await result;
+          assert.equal((await fs.readFile(receipt, "utf8")).trim(), path.dirname(process.execPath));
+        }
+        assert.deepEqual(requests, fetchedMetadata ? [download, metadata] : [download]);
+      } finally {
+        server.closeAllConnections();
+        await new Promise(resolve => server.close(resolve));
+      }
+    });
+  }
 });
 
 test("Agent volume maintenance runs only from protected main, keeps its Environments and shares the production write queue", async () => {
