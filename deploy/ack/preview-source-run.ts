@@ -17,7 +17,6 @@ import { matchesInstalledPreviewSlot, previewSlot } from "./preview-slot.ts";
 import { completedAttempt } from "./preview-slot-writer.ts";
 import { previewClaudePaseoBinding, previewTemplateBindings } from "./preview-template-inputs.ts";
 import { validatePreviewCapacity } from "./preview-material.ts";
-import { verifyPreviewClaudePaseoTarget } from "./preview-verify.ts";
 
 type Kube = (args: string[], input?: string) => string;
 const invalid = "PREVIEW_SOURCE_SAMPLING_TARGET_INVALID";
@@ -114,10 +113,6 @@ export async function samplePreviewBrowserSources({ slot, app, release, executor
 	}, { ...target, source: sourceSha, releaseRun: release.source.releaseRun, attempt: release.source.attempt,
 		imageDigest: digests.get("agent-runtime-claude") });
 	const execute = external?.execute ?? ((tool, args) => execFileSync(tool, args, { encoding: "utf8", stdio: "pipe", timeout: 60_000 }));
-	const checkCandidateTarget = () => {
-		if (named) verifyPreviewClaudePaseoTarget(named, lane.release, kube,
-			args => execute("helm", ["--kubeconfig", slot.kubeconfig, ...args]));
-	};
 	if (named) {
 		const verifyDeclaration = await previewClaudePaseoDeclarationVerifier();
 		verifyDeclaration(browserDeclaration, named.claudePaseo.browserDeclarationSha256);
@@ -195,7 +190,6 @@ export async function samplePreviewBrowserSources({ slot, app, release, executor
 		throw new Error("PREVIEW_SOURCE_OPERATION_UNCONFIRMED");
 	}
 	checkCurrent();
-	checkCandidateTarget();
 	assert(local.items.length === 0, "PREVIEW_SOURCE_OPERATION_UNCONFIRMED");
 	journal({ phase: "sampling-binding", ...target, controllerNamespace: sampling.controllerNamespace,
 		scopeExpiresAt: sampling.scopeExpiresAt, scopeReleaseRun: sampling.scopeReleaseRun, scopeReleaseAttempt: sampling.scopeReleaseAttempt,
@@ -228,7 +222,6 @@ export async function samplePreviewBrowserSources({ slot, app, release, executor
 		}
 	}
 	checkCurrent();
-	checkCandidateTarget();
 	const readbackWorker = readWorker();
 	assert(readbackWorker.metadata?.uid === installedWorker.metadata.uid && readbackWorker.metadata?.resourceVersion === installedWorker.metadata.resourceVersion,
 		"PREVIEW_SOURCE_EFFECTIVE_EGRESS_UNCONFIRMED");

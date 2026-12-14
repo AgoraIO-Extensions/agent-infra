@@ -807,14 +807,25 @@ else process.exit(1);
 		uid: "route-object",
 		resourceVersion: "8",
 	};
-	let namedLookups = 0;
+	const unexpectedAccess = [];
+	const rejectUnexpectedAccess = (tool, args) => {
+		unexpectedAccess.push([tool, ...args]);
+		throw new Error(`Unexpected ${tool} access during source sampling`);
+	};
 	const {
 		objects,
 		kube,
 		requests: kubeActions,
 	} = fakePlacementKube((args, raw) => {
 		const [action, kind, name] = args;
-		if (action === "auth") return "yes";
+		if (
+			action === "auth" &&
+			kind === "can-i" &&
+			name === "create" &&
+			args[3] === "secrets" &&
+			args[5] === namespace + "-logs"
+		)
+			return "yes";
 		if (action === "create" && kind === "-n" && name === namespace + "-logs") {
 			retained.push(JSON.parse(raw));
 			return "logged";
@@ -826,44 +837,16 @@ else process.exit(1);
 			args.includes("jsonpath={.metadata.uid}")
 		)
 			return clusterUid;
-		if (
-			action === "get" &&
-			kind === "namespace" &&
-			name === namespace &&
-			args.includes("jsonpath={.metadata.uid}")
-		)
-			return nsUid;
-		if (
-			action === "get" &&
-			kind === "pods" &&
-			args.some((arg) => arg.includes("component=platform-api"))
-		)
-			return JSON.stringify({
-				items: [
-					{
-						metadata: { namespace, name: "current-api" },
-						status: { conditions: [{ type: "Ready", status: "True" }] },
-					},
-				],
-			});
-		if (action === "exec") {
-			assert.deepEqual(args.slice(-3, -1), [
-				namedTarget.agentId,
-				namedTarget.templateId,
-			]);
-			namedLookups++;
-			return JSON.stringify({
-				revision: namedTarget.configurationRevision,
-				kind: "standard",
-				templateId: namedTarget.templateId,
-				imageDigest: namedTarget.imageDigest,
-			});
-		}
 		if (action === "create" && kind === "--dry-run=server")
 			throw Object.assign(new Error("denied"), {
 				stderr: "P2_SOURCE_SAMPLE_SCOPE",
 			});
-		if (action === "get" && kind === "deployment")
+		if (
+			action === "get" &&
+			kind === "deployment" &&
+			name === "agent-infra-worker" &&
+			args[4] === namespace
+		)
 			return JSON.stringify({
 				metadata: {
 					namespace,
@@ -874,7 +857,11 @@ else process.exit(1);
 					template: { spec: { containers: [{ name: "platform-worker" }] } },
 				},
 			});
-		if (action === "get" && kind === "namespace")
+		if (
+			action === "get" &&
+			kind === "namespace" &&
+			[namespace, "kube-system"].includes(name)
+		)
 			return JSON.stringify({
 				metadata:
 					name === "kube-system"
@@ -889,7 +876,12 @@ else process.exit(1);
 								},
 							},
 			});
-		if (action === "get" && kind === "secret")
+		if (
+			action === "get" &&
+			kind === "secret" &&
+			name === "preview-slot-status" &&
+			args[4] === namespace
+		)
 			return JSON.stringify({
 				metadata: { uid: "marker-id", resourceVersion: "50" },
 				data: expectedMarker,
@@ -958,7 +950,11 @@ else process.exit(1);
 					},
 				],
 			});
-		if (action === "logs") {
+		if (
+			action === "logs" &&
+			kind.startsWith("preview-source-") &&
+			args.includes("source-sample")
+		) {
 			const now = new Date().toISOString();
 			return JSON.stringify({
 				status: 200,
@@ -966,6 +962,27 @@ else process.exit(1);
 				completedAt: now,
 			});
 		}
+		const placementNames = [kind, name].some((value) =>
+			value?.startsWith("preview-source-"),
+		);
+		const placementGet =
+			action === "get" &&
+			(kind === "nodes" ||
+				(kind === "networkpolicy" && name === "-n" && args[3] === namespace) ||
+				(["pod", "configmap", "networkpolicy"].includes(kind) &&
+					placementNames));
+		const placementWrite =
+			(action === "create" &&
+				kind === "-f" &&
+				JSON.parse(raw).metadata?.name?.startsWith("preview-source-")) ||
+			(["patch", "wait"].includes(action) &&
+				kind === "pod" &&
+				placementNames) ||
+			(action === "delete" &&
+				kind === "--raw" &&
+				name.split("/").at(-1).startsWith("preview-source-"));
+		if (!placementGet && !placementWrite)
+			rejectUnexpectedAccess("kubectl", args);
 	});
 	const tls = await runtimeTlsFixture({ dnsNames: ["preview.example.test"] });
 	t.after(tls.cleanup);
@@ -1010,9 +1027,12 @@ else process.exit(1);
 		samplingNetwork: {
 			execute(tool, args) {
 				if (tool === "git") return source;
-				if (tool === "helm" && args.includes("values"))
-					return JSON.stringify({ configuration: { api: {} } });
-				if (tool === "helm")
+				if (
+					tool === "helm" &&
+					args[2] === "list" &&
+					args.includes("--all") &&
+					args.includes(namespace)
+				)
 					return JSON.stringify([
 						{
 							namespace,
@@ -1021,7 +1041,7 @@ else process.exit(1);
 							status: "deployed",
 						},
 					]);
-				assert.equal(tool, "gh");
+				if (tool !== "gh") rejectUnexpectedAccess(tool, args);
 				return JSON.stringify({
 					status: "completed",
 					id: 41,
@@ -1049,7 +1069,7 @@ else process.exit(1);
 		},
 	};
 	await deployPreview(writerEnv, writerIo);
-	assert.ok(namedLookups >= 2);
+	assert.deepEqual(unexpectedAccess, []);
 	const readJournal = (args) => {
 		assert.equal(args[1], "secret");
 		const entry = retained.find((item) => item.metadata.name === args[2]);
@@ -1594,6 +1614,7 @@ export const workloadInput = { policy: { ...${JSON.stringify(selectors)}, native
 	);
 	assert.equal(requestPaths.length, count);
 	assert.equal(objects.size, 0);
+	assert.deepEqual(unexpectedAccess, []);
 });
 
 test("a validated TLS connection cannot send a GET after the bound expiry", async (t) => {

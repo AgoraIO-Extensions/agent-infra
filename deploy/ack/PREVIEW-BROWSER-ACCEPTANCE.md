@@ -17,6 +17,8 @@
 材料发布端使用所选 source 的 `browser-conformance-candidate.json` 验证测试用户授权，
 并核对 `reserve-operator` 原预留用户名和公钥是否一致。预检将授权中已完成、已确认的
 Prepare run 和 attempt 交给原镜像准备入口。该入口读取同一候选的发布回执及镜像摘要。
+具名 Claude Paseo 候选还须在 Deploy preview 的 `browser_declaration` 输入提供该 Prepare run
+使用的同一份声明 JSON，按原 `BrowserCapabilityDeclarationV1Schema` 序列化。采样核对该声明与原候选授权及发布镜像。
 原安装者先按[槽位输入安装与升级](PREVIEW-INPUT-INSTALLATION.md#执行与回读)更新具名资源准入。
 
 原获准读取者使用该次 writer 的 run、attempt 和日志分片数分别导出两个 0600 挑战文件。
