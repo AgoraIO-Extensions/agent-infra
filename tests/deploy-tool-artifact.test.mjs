@@ -23,6 +23,15 @@ const reader = new URL(
 	import.meta.url,
 );
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
+const fetchTool = new URL(
+	"../deploy/ack/fetch-deploy-tool.sh",
+	import.meta.url,
+);
+const kubectlUrl =
+	"https://mirrors.aliyun.com/kubernetes-new/core/stable/v1.36/deb/amd64/kubectl_1.36.6-1.1_amd64.deb";
+const helmUrl =
+	"https://mirrors.huaweicloud.com/helm/v3.18.5/helm-v3.18.5-linux-amd64.tar.gz";
+const pnpmUrl = "https://registry.npmmirror.com/pnpm/-/pnpm-11.20.0.tgz";
 const token = "fixture-read-token";
 const head = "a".repeat(40);
 
@@ -165,6 +174,7 @@ test("downloads and exposes the two verified Plan archives from this attempt", (
 function install(
 	f,
 	{
+		badDigest = "",
 		directory = "",
 		publish = "",
 		profile = "",
@@ -176,6 +186,13 @@ function install(
 	mkdirSync(ack, { recursive: true });
 	const bin = join(f.dir, "bin");
 	mkdirSync(bin, { recursive: true });
+	for (const name of ["kubectl.deb", "helm.tgz", "pnpm.tgz"]) {
+		writeFileSync(join(f.dir, name), name);
+	}
+	rmSync(join(f.temp, "deploy-tools"), { force: true, recursive: true });
+	writeFileSync(join(f.dir, "env"), "");
+	writeFileSync(join(f.dir, "path"), "");
+	writeFileSync(join(bin, "sleep"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
 	writeFileSync(join(bin, "dpkg-deb"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
 	writeFileSync(
 		join(bin, "rm"),
@@ -195,9 +212,19 @@ function install(
 	if [[ "$1" == "-x" ]]; then
 		mkdir -p "$3/usr/bin"
 		printf kubectl > "$3/usr/bin/kubectl"
-	else
-		[[ -f "$2" ]]
+		exit
 	fi
+	[[ "$1" == "-xzf" && "$3" == "-C" && -s "$2" ]]
+	case "$(basename "$2")" in
+		gh.tgz) printf gh > "$4/gh" ;;
+		helm.tgz) printf helm > "$4/helm" ;;
+		helm-diff.tgz)
+			mkdir -p "$4/diff/bin"
+			printf diff > "$4/diff/bin/diff"
+			;;
+		pnpm.tgz) mkdir -p "$4/bin" ;;
+		*) exit 99 ;;
+	esac
 	`,
 		{ mode: 0o755 },
 	);
@@ -214,23 +241,42 @@ function install(
 		.replace(
 			"29818b6729dc9262b692307470d0558d027725e738be5dd47c760261868a2634",
 			sha256("kubectl"),
+		)
+		.replace(
+			"0588c400146c5287c40deaa007bdff8aecdf8a93d5ae0e374a99c61b76b8d83a",
+			sha256("kubectl.deb"),
+		)
+		.replace(
+			"9879bf9c471cdecbbee5ee17cf1de1849b0ffd12871ea01f17ede6861d7134f5",
+			sha256("helm.tgz"),
+		)
+		.replace(
+			"34e198cb1e43237517ecedfd31f9ae26a6c0a3e5366ce58a2d05f4b21fb5f19a",
+			sha256("pnpm.tgz"),
 		);
 	writeFileSync(script, source);
+	writeFileSync(join(ack, "fetch-deploy-tool.sh"), readFileSync(fetchTool));
 	writeFileSync(
-		join(ack, "fetch-deploy-tool.sh"),
-		`
-	fetch() {
-		if printenv DEPLOY_TOOL_ARTIFACT_TOKEN >/dev/null; then return 99; fi
-		printf '%s\\n' "$1" >> "$FIXTURE_RELEASE_LOG"
-		local name=$(basename "$3")
-		[[ "$FIXTURE_FETCH_FAILURE" != "$name" ]] || return 42
-		if [[ -f "$FIXTURE_DIR/$name" ]]; then
-			cp "$FIXTURE_DIR/$name" "$3"
-		else
-			touch "$3"
-		fi
-	}
+		join(bin, "curl"),
+		`#!/bin/bash
+	set -eu
+	if printenv DEPLOY_TOOL_ARTIFACT_TOKEN >/dev/null; then exit 99; fi
+	while (( $# )); do
+		case "$1" in
+			--output) output=$2; shift ;;
+			https://*) url=$1 ;;
+		esac
+		shift
+	done
+	printf '%s\\n' "$url" >> "$FIXTURE_RELEASE_LOG"
+	name=$(basename "$output")
+	name=\${name%.part.*}
+	if [[ "$FIXTURE_FETCH_FAILURE" == "$name" ]]; then exit 42; fi
+	cp "$FIXTURE_DIR/$name" "$output"
+	if [[ "$FIXTURE_BAD_DIGEST" == "$name" ]]; then printf changed >> "$output"; fi
+	printf 200
 	`,
+		{ mode: 0o755 },
 	);
 	const releaseLog = join(f.dir, "release.log");
 	const output = join(f.dir, "installer-output");
@@ -250,10 +296,14 @@ function install(
 			FIXTURE_RELEASE_LOG: releaseLog,
 			FIXTURE_FETCH_FAILURE: fetchFailure,
 			FIXTURE_CLEANUP_FAILURE: cleanupFailure ? "1" : "",
+			FIXTURE_BAD_DIGEST: badDigest,
 			FIXTURE_DIR: f.dir,
 		},
 	});
+	const tools = join(f.temp, "deploy-tools");
 	return {
+		bins: readdirSync(join(tools, "bin")).sort(),
+		helmPlugins: readFileSync(join(f.dir, "env"), "utf8"),
 		code: result.status,
 		log: result.stdout + result.stderr,
 		urls: readFileSync(releaseLog, "utf8").trim().split(/\n/u).filter(Boolean),
@@ -270,9 +320,20 @@ test("Plan stages only the verified archives and Apply skips the two GitHub rele
 	const f = fixture(t);
 	const plan = install(f, { publish: "1" });
 	assert.equal(plan.code, 0, plan.log);
-	assert.deepEqual(
-		plan.urls.filter((url) => githubRelease.includes(url)),
-		githubRelease,
+	assert.deepEqual(plan.urls, [
+		kubectlUrl,
+		githubRelease[0],
+		helmUrl,
+		githubRelease[1],
+		pnpmUrl,
+	]);
+	assert.deepEqual(plan.bins, ["gh", "helm", "kubectl", "pnpm"]);
+	assert.equal(
+		readFileSync(
+			join(f.temp, "deploy-tools", "helm-plugins", "diff", "bin", "diff"),
+			"utf8",
+		),
+		"diff",
 	);
 	assert.ok(plan.directory?.startsWith(`${f.temp}/`));
 	assert.deepEqual(readdirSync(plan.directory).sort(), [
@@ -283,6 +344,14 @@ test("Plan stages only the verified archives and Apply skips the two GitHub rele
 	assert.ok(apply.directory);
 	const result = install(f, { directory: apply.directory });
 	assert.equal(result.code, 0, result.log);
+	assert.deepEqual(result.bins, plan.bins);
+	assert.equal(
+		readFileSync(
+			join(f.temp, "deploy-tools", "helm-plugins", "diff", "bin", "diff"),
+			"utf8",
+		),
+		"diff",
+	);
 	assert.deepEqual(
 		result.urls,
 		plan.urls.filter((url) => !githubRelease.includes(url)),
@@ -396,7 +465,9 @@ test("restore cleanup failure preserves the fallback status and redacts the erro
 		assert.equal(fallback.code, expectedStatus);
 		assert.deepEqual(
 			fallback.urls.filter((url) => githubRelease.includes(url)),
-			githubRelease,
+			fetchFailure
+				? [githubRelease[0], ...Array(8).fill(githubRelease[1])]
+				: githubRelease,
 		);
 		assert.match(fallback.log, /Deploy tool artifact: cleanup failed/u);
 		assert.doesNotMatch(
@@ -423,4 +494,57 @@ test("receiver and reduced installer profiles use their original tool sources", 
 			expectedGh,
 		);
 	}
+});
+
+test("production status installs Helm and kubectl without consuming or publishing Plan archives", (t) => {
+	const f = fixture(t);
+	const { directory } = f.run(f.archive("gh.tgz", "helm-diff.tgz"));
+	assert.ok(directory);
+	const result = install(f, {
+		profile: "production-status",
+		directory,
+		publish: "1",
+	});
+	assert.equal(result.code, 0, result.log);
+	assert.deepEqual(result.urls, [kubectlUrl, helmUrl]);
+	assert.deepEqual(result.bins, ["helm", "kubectl"]);
+	assert.equal(result.helmPlugins, "");
+	assert.equal(result.directory, undefined);
+	assert.deepEqual(readdirSync(directory).sort(), ["gh.tgz", "helm-diff.tgz"]);
+});
+
+test("production accept installs gh, Helm and kubectl without consuming or publishing Plan archives", (t) => {
+	const f = fixture(t);
+	const { directory } = f.run(f.archive("gh.tgz", "helm-diff.tgz"));
+	assert.ok(directory);
+	const result = install(f, {
+		profile: "production-accept",
+		directory,
+		publish: "1",
+	});
+	assert.equal(result.code, 0, result.log);
+	assert.deepEqual(result.urls, [kubectlUrl, githubRelease[0], helmUrl]);
+	assert.deepEqual(result.bins, ["gh", "helm", "kubectl"]);
+	assert.equal(result.helmPlugins, "");
+	assert.equal(result.directory, undefined);
+	assert.deepEqual(readdirSync(directory).sort(), ["gh.tgz", "helm-diff.tgz"]);
+});
+
+test("production status and accept stop on required download and verification failures", (t) => {
+	const f = fixture(t);
+	const status = install(f, {
+		profile: "production-status",
+		fetchFailure: "helm.tgz",
+	});
+	assert.equal(status.code, 42, status.log);
+	assert.match(status.log, /download failed/u);
+	assert.deepEqual(status.bins, ["kubectl"]);
+	const accept = install(f, {
+		profile: "production-accept",
+		badDigest: "gh.tgz",
+	});
+	assert.equal(accept.code, 1, accept.log);
+	assert.match(accept.log, /checksum mismatch/u);
+	assert.deepEqual(accept.urls, [kubectlUrl, githubRelease[0]]);
+	assert.deepEqual(accept.bins, ["kubectl"]);
 });
