@@ -7,7 +7,6 @@ import {
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { previewCandidateAdoptionFixtureV1 } from "./preview-candidate-adoption.fixture.js";
 import {
 	createExecutionGrantVerifier,
 	createRuntimeExecutionGrantValidatorV4,
@@ -57,6 +56,7 @@ import {
 	type ConversationRuntimeStateV2,
 	createConversationRuntimeV2,
 } from "./conversation-runtime.js";
+import { previewCandidateAdoptionFixtureV1 } from "./preview-candidate-adoption.fixture.js";
 import { sessionSandboxModelProjectionFixture } from "./test-support/session-sandbox-v4.js";
 import { createWecomDeploymentCoordinatorV1 } from "./wecom-deployment.js";
 
