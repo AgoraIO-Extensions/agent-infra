@@ -203,6 +203,9 @@ spec:
             {{- end }}
             - {name: PLATFORM_API_DEPLOYMENT_MODULE, value: {{ ternary "file:///app/deployment/bootstrap-deployment.mjs" "file:///app/dist/deployment.mjs" (and .Values.automaticTemplatePublication.enabled (not (empty .Values.automaticTemplatePublication.bootstrapPrepareIds))) | quote }} }
             - {name: PLATFORM_API_CONFIGURATION_MODULE, value: file:///app/deployment/configuration.mjs}
+            {{- with index (.Values.configuration.api | default dict) "claude-paseo-adoption-target" }}
+            - {name: PLATFORM_API_CLAUDE_PASEO_TARGET, value: {{ . | b64dec | quote }}}
+            {{- end }}
             - name: PLATFORM_SESSION_RECOVERY_WRITER_POD_UID
               valueFrom: {fieldRef: {fieldPath: metadata.uid}}
             {{- if dig "enabled" false (.Values.ordinaryProductionReadback | default dict) }}

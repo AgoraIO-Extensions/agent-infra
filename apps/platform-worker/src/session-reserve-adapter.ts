@@ -69,6 +69,7 @@ export interface SessionSandboxReserveAdapterOptionsV1 {
 		| "templateModelBindings"
 		| "claudePaseoCandidate"
 		| "readStandardTemplateReleaseAuthority"
+		| "holdCandidateDecision"
 		| "singleAgentTemplateRelease"
 		| "committedTemplateReleases"
 		| "fetch"
@@ -542,6 +543,15 @@ function assembleReserveAdapter(
 			})
 		: undefined;
 	return {
+		holdCandidatePreparation: options.workload.holdCandidateDecision
+			? (agentId: string) =>
+					options.workload.holdCandidateDecision!({
+						agentId,
+						actorId: "",
+						principalKind: "worker",
+						operation: "session.reserve",
+					})
+			: undefined,
 		...(executor ? { executor } : {}),
 		...(!preparation && {
 			recoveryTemplateBindings: (agentIds: readonly string[]) =>

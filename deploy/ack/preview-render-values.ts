@@ -78,7 +78,7 @@ function singleAgentTarget(record: any, source: string, digests: Map<string, str
 }
 
 type Release = { source?: { repository?: string; sha?: string; previewSlot?: string; releaseRun?: number; attempt?: number }; manifests?: unknown };
-type RenderOptions = { pending?: boolean; allowMissingNonCodex?: boolean; expectedUid?: string; candidateBinding?: string };
+type RenderOptions = { pending?: boolean; allowMissingNonCodex?: boolean; expectedUid?: string; candidateBinding?: string; candidateAdoptionToken?: string };
 
 export async function previewImagePullContext(slot: PreviewInstallationSlot, release: Release) {
 	const selected = previewSlot(slot.id);
@@ -223,7 +223,11 @@ export async function renderPreviewValues(slot: PreviewInstallationSlot, release
 	const api = configuration.api!;
 	const plain = (value?: string) => Buffer.from(value ?? "", "base64").toString("utf8");
 	const candidateFile = "claude-paseo-candidate-binding.json";
+	const tokenFile = "claude-paseo-adoption-token";
+	const targetFile = "claude-paseo-adoption-target";
 	assert(!Object.hasOwn(api, candidateFile) && !Object.hasOwn(worker, candidateFile) &&
+		!Object.hasOwn(api, tokenFile) && !Object.hasOwn(worker, tokenFile) &&
+		!Object.hasOwn(api, targetFile) && !Object.hasOwn(worker, targetFile) &&
 		!Object.hasOwn(api, "browser-conformance-candidate.json"), "PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID");
 	if (options.candidateBinding || (claudePaseoCandidate && !options.pending)) {
 		const invalid = "PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID";
@@ -235,6 +239,11 @@ export async function renderPreviewValues(slot: PreviewInstallationSlot, release
 			JSON.stringify(prepared.scope) === JSON.stringify(scope) &&
 			prepared.imageRepository === prefix + "/agent-runtime-claude", invalid);
 		api[candidateFile] = worker[candidateFile] = options.candidateBinding;
+		if (options.candidateAdoptionToken) {
+			assert(/^[a-f0-9]{64}$/u.test(options.candidateAdoptionToken), invalid);
+			api[tokenFile] = worker[tokenFile] = Buffer.from(options.candidateAdoptionToken).toString("base64");
+			api[targetFile] = worker[targetFile] = Buffer.from(target.agentId).toString("base64");
+		}
 	}
 	const capacityImport = "import sessionCapacity from './session-capacity.json' with { type: 'json' };";
 	const network = plain(worker["worker-network.mjs"]);

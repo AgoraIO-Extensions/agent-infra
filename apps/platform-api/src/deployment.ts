@@ -101,6 +101,7 @@ export interface ProductionPlatformApiInputV1
 	/** Model reads on the committed single-Agent source, bound by the installed manual release. */
 	readonly committedModelBinding?: ReadCommittedModelBindingV1;
 	readonly claudePaseoCandidate?: ClaudePaseoCandidateBindingV1;
+	readonly candidateAdmission?: PlatformApiAssemblyInput["candidateAdmission"];
 	/** Deployment-owned operations configuration for the administrator resource projection. */
 	readonly operations?: PlatformApiAssemblyInput["operations"];
 	/** Trusted deployment-owned reserve policy; never populated from an HTTP request. */
@@ -759,6 +760,7 @@ export function createProductionPlatformApiAssemblyInputV1(
 		return { ...authority, users };
 	};
 	return {
+		candidateAdmission: input.candidateAdmission,
 		...(input.connectionConsumerRegistration !== undefined
 			? {
 					connectionConsumerRegistration:

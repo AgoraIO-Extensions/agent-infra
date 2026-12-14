@@ -93,6 +93,9 @@ export interface SessionReserveExecutorAdapterV1 {
 }
 /** The adapter verifies current resource ownership/spec and never retries mutations. */
 export interface SessionReserveAdapterV1 {
+	readonly holdCandidatePreparation?: (
+		agentId: string,
+	) => Promise<(() => Promise<void>) | undefined>;
 	readonly recoveryTemplateBindings?: (agentIds: readonly string[]) => string[];
 	readonly recoveryPolicy?: Pick<
 		SessionRecoveryReserveWriterStateV1,
@@ -1115,13 +1118,27 @@ export function createPlatformSessionReserveWorkerV1(options: {
 					leaseDurationMs,
 				});
 				if (!claim || stopped) continue;
-				await withLease(claim, (guard) =>
-					claim.status === "retiring"
-						? clean(claim, result, guard)
-						: claim.status === "unknown"
-							? observeUnknown(claim, guard)
-							: prepare(claim, result, guard),
-				);
+				if (claim.status === "retiring")
+					await withLease(claim, (guard) => clean(claim, result, guard));
+				else if (claim.status === "unknown")
+					await withLease(claim, (guard) => observeUnknown(claim, guard));
+				else {
+					const release = await adapter.holdCandidatePreparation?.(
+						claim.agentId,
+					);
+					await withLease(claim, (guard) => prepare(claim, result, guard));
+					const settled = release && (await store.inspect(claim.sandboxId));
+					if (
+						settled &&
+						settled.status !== "unknown" &&
+						settled.operations.every(
+							(entry) =>
+								entry.writeCompletion !== "pending" &&
+								entry.status !== "unknown",
+						)
+					)
+						await release?.();
+				}
 			} catch (error) {
 				if (!(error instanceof LeaseLost) && !stopped) {
 					result.unavailable++;

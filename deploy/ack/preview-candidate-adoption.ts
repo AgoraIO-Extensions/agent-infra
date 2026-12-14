@@ -1,0 +1,229 @@
+import { candidateMarker, candidateOperations, type InputSlot } from "./preview-input-guards.ts";
+import { isDeepStrictEqual } from "node:util";
+import {
+	parsePreviewCandidateAdoptionReceiptV1,
+	previewCandidateAdoptionCoordinator,
+	previewCandidateAdoptionMarker,
+	previewCandidateAdoptionReceiptKey,
+	previewCandidateReceiptDigest,
+	type PreviewCandidateAdoptionReceiptV1,
+	type PreviewCandidateDecisionGateV1,
+	type PreviewCandidateDecisionsV1,
+	readPreviewCandidateDecisionsV1,
+	writePreviewCandidateDecisionsV1,
+} from "../../packages/model-catalog/src/preview-candidate-adoption.ts";
+
+type Kubectl = (args: string[]) => string;
+type ObjectMetadata = {
+	name: string;
+	namespace: string;
+	uid: string;
+	resourceVersion: string;
+	deletionTimestamp?: string;
+	ownerReferences?: { apiVersion: string; kind: string; name: string; uid: string }[];
+};
+type Marker = { metadata: ObjectMetadata; data: Record<string, string> };
+type Coordinator = { apiVersion: "v1"; kind: "ConfigMap"; metadata: ObjectMetadata; data: Record<string, string> };
+type WriteFile = <T>(value: unknown, use: (path: string) => T) => T;
+
+const invalid = () => new Error("PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE");
+
+function field(marker: Marker, key: string) {
+	return Buffer.from(marker.data?.[key] ?? "", "base64").toString("utf8");
+}
+
+function gateFor(marker: Marker, receipt: PreviewCandidateAdoptionReceiptV1): PreviewCandidateDecisionGateV1 {
+	if (marker.metadata.name !== previewCandidateAdoptionMarker ||
+		marker.metadata.namespace !== receipt.namespace ||
+		marker.metadata.uid !== receipt.markerUid ||
+		marker.metadata.deletionTimestamp ||
+		!marker.metadata.resourceVersion ||
+		field(marker, "state") !== "deployed" ||
+		field(marker, "namespaceUid") !== receipt.namespaceUid ||
+		field(marker, "revision") !== String(receipt.revision) ||
+		!isDeepStrictEqual(parsePreviewCandidateAdoptionReceiptV1(JSON.parse(field(marker, previewCandidateAdoptionReceiptKey))), receipt))
+		throw invalid();
+	return {
+		namespaceUid: receipt.namespaceUid,
+		installationId: receipt.installationId,
+		markerUid: receipt.markerUid,
+		markerVersion: marker.metadata.resourceVersion,
+		receiptSha256: previewCandidateReceiptDigest(receipt),
+		scopeSha256: receipt.scopeSha256,
+	};
+}
+
+export function previewCandidateReleaseCoordinator(namespace: string, namespaceUid: string, kube: Kubectl, withFile: WriteFile) {
+	const target = ["configmap", previewCandidateAdoptionCoordinator, "-n", namespace];
+	const owner = { apiVersion: "v1", kind: "Namespace", name: namespace, uid: namespaceUid };
+	const get = () => {
+		const raw = kube(["get", ...target, "--ignore-not-found", "-o", "json"]);
+		if (!raw) return null;
+		const object: Coordinator = JSON.parse(raw);
+		const meta = object.metadata;
+		if (object.kind !== "ConfigMap" || object.apiVersion !== "v1" ||
+			meta.name !== previewCandidateAdoptionCoordinator || meta.namespace !== namespace ||
+			!meta.uid || !meta.resourceVersion || meta.deletionTimestamp ||
+			!isDeepStrictEqual(meta.ownerReferences, [owner]))
+			throw invalid();
+		return { object, state: readPreviewCandidateDecisionsV1(object.data) };
+	};
+	const put = (object: Coordinator, state: PreviewCandidateDecisionsV1) => withFile(
+		{ ...object, data: writePreviewCandidateDecisionsV1(state) },
+		path => kube(["replace", "-f", path, "-o", "json"]),
+	);
+	const marker = (): Marker => JSON.parse(kube(["get", "secret", previewCandidateAdoptionMarker, "-n", namespace, "-o", "json"]));
+	return {
+		close(current: Marker) {
+			const rawReceipt = field(current, previewCandidateAdoptionReceiptKey);
+			if (!rawReceipt) return;
+			const receipt = parsePreviewCandidateAdoptionReceiptV1(JSON.parse(rawReceipt));
+			const gate = gateFor(current, receipt);
+			let coordinatorUid: string | undefined;
+			for (let attempt = 0; attempt < 20; attempt++) {
+				const existing = get();
+				if (!existing || !isDeepStrictEqual(existing.state.gate, gate) ||
+					(coordinatorUid !== undefined && existing.object.metadata.uid !== coordinatorUid))
+					throw invalid();
+				coordinatorUid = existing.object.metadata.uid;
+				if (!existing.state.retired) {
+					try {
+						put(existing.object, { ...existing.state, open: false, retired: true });
+					} catch {
+						// A concurrent registration or lost response requires a fresh observation.
+					}
+				} else if (Object.keys(existing.state.decisions).length === 0) {
+					if (!isDeepStrictEqual(gateFor(marker(), receipt), gate)) throw invalid();
+					return;
+				}
+				Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+			}
+			throw invalid();
+		},
+		open(receipt: PreviewCandidateAdoptionReceiptV1) {
+			const gate = gateFor(marker(), receipt);
+			const existing = get();
+			if (existing?.state.open) {
+				if (!isDeepStrictEqual(existing.state.gate, gate)) throw invalid();
+				return;
+			}
+			if (existing && Object.keys(existing.state.decisions).length) throw invalid();
+			// A closed gate for this exact version stays closed across writer retries.
+			const boundToReceipt = existing && isDeepStrictEqual(existing.state.gate, gate);
+			if (boundToReceipt && existing.state.retired) throw invalid();
+			const state = { gate, open: false, decisions: {} };
+			if (existing && !boundToReceipt) put(existing.object, state);
+			else if (!existing) {
+				withFile({
+					apiVersion: "v1",
+					kind: "ConfigMap",
+					metadata: { name: previewCandidateAdoptionCoordinator, namespace, ownerReferences: [owner] },
+					data: writePreviewCandidateDecisionsV1(state),
+				}, path => kube(["create", "-f", path, "-o", "json"]));
+			}
+			const bound = get();
+			if (!bound || !isDeepStrictEqual(bound.state, state) ||
+				!isDeepStrictEqual(gateFor(marker(), receipt), gate))
+				throw invalid();
+			put(bound.object, { ...state, open: true });
+			const opened = get();
+			if (!opened || opened.object.metadata.uid !== bound.object.metadata.uid ||
+				!opened.state.open || !isDeepStrictEqual(opened.state.gate, gate) ||
+				!isDeepStrictEqual(gateFor(marker(), receipt), gate))
+				throw invalid();
+		},
+	};
+}
+
+export function verifyPreviewCandidateRecordProtection(slot: InputSlot, namespace: string, kube: Kubectl) {
+	for (const [suffix, rule] of Object.entries({
+		"candidate-marker": candidateMarker({ slot }),
+		"candidate-operations": candidateOperations({ slot }),
+	})) {
+		const name = namespace + "-" + suffix;
+	const policy = JSON.parse(kube(["get", "validatingadmissionpolicy", name, "-o", "json"]));
+	const binding = JSON.parse(kube(["get", "validatingadmissionpolicybinding", name, "-o", "json"]));
+	const spec = structuredClone(policy.spec);
+	if (spec?.matchConstraints?.matchPolicy === "Equivalent") delete spec.matchConstraints.matchPolicy;
+	for (const rule of spec?.matchConstraints?.resourceRules ?? [])
+		if (rule.scope === "*") delete rule.scope;
+	if (policy.apiVersion !== "admissionregistration.k8s.io/v1" ||
+		binding.apiVersion !== "admissionregistration.k8s.io/v1" ||
+		policy.metadata?.name !== name || binding.metadata?.name !== name ||
+		policy.metadata?.deletionTimestamp || binding.metadata?.deletionTimestamp ||
+		(policy.status?.typeChecking?.expressionWarnings ?? []).length !== 0 ||
+		policy.status?.observedGeneration !== policy.metadata?.generation ||
+		!isDeepStrictEqual(spec, { failurePolicy: "Fail", ...rule }) ||
+		!isDeepStrictEqual(binding.spec, { policyName: name, validationActions: ["Deny"] }))
+		throw invalid();
+	}
+}
+
+export const previewCandidatePlanKey = "claudePaseoPlan";
+
+export type PreviewCandidatePlan = Pick<
+	PreviewCandidateAdoptionReceiptV1,
+	"plan" | "slot" | "namespaceUid" | "installationId" | "scopeSha256" |
+	"validUntil" | "source" | "bindingSha256" | "archiveSha256"
+>;
+
+export function parsePreviewCandidatePlan(raw: string): PreviewCandidatePlan {
+	const value = JSON.parse(raw) as PreviewCandidatePlan;
+	if (!value || Object.keys(value).length !== 9 || !["p2", "p3", "p4", "p5"].includes(value.slot) ||
+		![value.namespaceUid, value.installationId].every((field) => typeof field === "string" && /^[a-f0-9-]{36}$/u.test(field)) ||
+		![value.scopeSha256, value.bindingSha256, value.archiveSha256].every((field) => typeof field === "string" && /^[a-f0-9]{64}$/u.test(field)) ||
+		typeof value.source !== "string" || !/^[a-f0-9]{40}$/u.test(value.source) ||
+		!Number.isSafeInteger(value.validUntil) || value.validUntil <= 0 ||
+		!value.plan || Object.keys(value.plan).length !== 2 ||
+		![value.plan.runId, value.plan.attempt].every((field) => typeof field === "string" && /^[1-9][0-9]{0,19}$/u.test(field)))
+		throw invalid();
+	return value;
+}
+
+export function readPendingPreviewCandidateAdoption(
+	namespace: string,
+	namespaceUid: string,
+	kube: Kubectl,
+) {
+	const raw = kube(["get", "secret", previewCandidateAdoptionMarker, "-n", namespace,
+		"--ignore-not-found", "-o", "json"]);
+	if (!raw) return undefined;
+	const marker: Marker = JSON.parse(raw);
+	if (marker.metadata.namespace !== namespace ||
+		marker.metadata.name !== previewCandidateAdoptionMarker ||
+		marker.metadata.deletionTimestamp || !marker.metadata.uid ||
+		!marker.metadata.resourceVersion || field(marker, "namespaceUid") !== namespaceUid)
+		throw invalid();
+	const state = field(marker, "state");
+	const plan = field(marker, previewCandidatePlanKey);
+	if (state === "changing" && plan)
+		return { plan: parsePreviewCandidatePlan(plan), markerVersion: marker.metadata.resourceVersion };
+	const receipt = field(marker, previewCandidateAdoptionReceiptKey);
+	if (state === "deployed" && receipt) {
+		const adopted = parsePreviewCandidateAdoptionReceiptV1(JSON.parse(receipt));
+		const rawCoordinator = kube(["get", "configmap", previewCandidateAdoptionCoordinator, "-n", namespace,
+			"--ignore-not-found", "-o", "json"]);
+		if (rawCoordinator) {
+			const coordinator = readPreviewCandidateDecisionsV1(JSON.parse(rawCoordinator).data);
+			if (coordinator.open || coordinator.retired) return undefined;
+		}
+		return { receipt: adopted, plan: adopted, markerVersion: marker.metadata.resourceVersion };
+	}
+	return undefined;
+}
+
+export const previewPreviousAdoptionKey = "previousClaudePaseoAdoption";
+
+export function readPreviousPreviewCandidateAdoption(namespace: string, namespaceUid: string, kube: Kubectl) {
+	const raw = kube(["get", "secret", previewCandidateAdoptionMarker, "-n", namespace, "-o", "json"]);
+	const marker: Marker = JSON.parse(raw);
+	if (marker.metadata.namespace !== namespace || marker.metadata.name !== previewCandidateAdoptionMarker ||
+		marker.metadata.deletionTimestamp || field(marker, "namespaceUid") !== namespaceUid ||
+		field(marker, "state") !== "changing") throw invalid();
+	const value = field(marker, previewPreviousAdoptionKey);
+	if (!value) return undefined;
+	const receipt = parsePreviewCandidateAdoptionReceiptV1(JSON.parse(value));
+	if (receipt.markerUid !== marker.metadata.uid || receipt.namespaceUid !== namespaceUid || receipt.namespace !== namespace)
+		throw invalid();
+	return receipt;
+}

@@ -831,7 +831,9 @@ export function createProductionConversationRuntimeResolverV2(options: {
 				};
 				const renew = input.command === "execution.renew";
 				const businessStatus =
-					input.command === "session.status" && input.purpose === "business";
+					input.command === "session.status" &&
+					input.purpose === "business" &&
+					!workload.holdCandidateDecision;
 				const businessRenewalValidUntil =
 					renew || businessStatus ? await currentBrowserDeadline() : undefined;
 				if (renew && businessRenewalValidUntil === undefined)

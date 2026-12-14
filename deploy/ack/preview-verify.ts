@@ -1,3 +1,4 @@
+import { previewCandidateRoleAssemblyV1 } from "../../packages/model-catalog/src/preview-candidate-adoption.ts";
 import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { existsSync, realpathSync } from "node:fs";
@@ -97,8 +98,8 @@ let answer = null;
 try {
 	const current = await query.readStandardTemplateReleaseAuthority({ agentId, templateId, expiresAtMs: Number(expiresAt) });
 	if (current.outcome === 'found') {
-		const { configurationRevision: revision, source } = current;
-		answer = { revision, kind: source.kind, templateId: source.templateId, imageDigest: source.imageDigest };
+		const { configurationRevision: revision, runtimeRevision, source } = current;
+		answer = { revision, runtimeRevision, kind: source.kind, templateId: source.templateId, imageDigest: source.imageDigest };
 	}
 } finally {
 	await query.close();
@@ -128,13 +129,20 @@ export function verifyPreviewClaudePaseoTarget(
 		!Object.hasOwn(api, "standard-template-release.json"), invalid);
 	const pods = readyRolePods(namespace, "platform-api", kube);
 	assert(pods.length > 0, invalid);
+	let runtimeRevision: number | undefined;
 	for (const pod of pods) {
 		const actual = inspectRole(namespace, pod.metadata.name, "platform-api", readCurrentClaudeTarget,
 			[target.agentId, target.templateId, String(validUntil)], kube);
 		assert(actual?.revision === target.configurationRevision && actual.kind === "standard" &&
 			actual.templateId === target.templateId && actual.imageDigest === target.imageDigest, invalid);
+		if (actual.runtimeRevision !== undefined) {
+			assert(Number.isSafeInteger(actual.runtimeRevision) && actual.runtimeRevision > 0 &&
+				(runtimeRevision === undefined || runtimeRevision === actual.runtimeRevision), invalid);
+			runtimeRevision = actual.runtimeRevision;
+		}
 	}
 	checkUid();
+	return runtimeRevision;
 }
 
 const readInstalledClaudePaseo = `
@@ -146,11 +154,13 @@ let mount;
 if (role === 'platform-api') {
 	const entry = await import(process.env.PLATFORM_API_DEPLOYMENT_MODULE);
 	loaded = entry.readPlatformClaudePaseoCandidateV1();
+	if (!entry.readPlatformClaudePaseoCoordinatorV1()) throw new Error('PREVIEW_LIVE_CLAUDE_PASEO_MISMATCH');
 	mount = new URL('claude-paseo-candidate-binding.json', process.env.PLATFORM_API_CONFIGURATION_MODULE);
 } else {
 	const entry = await import(process.env.PLATFORM_WORKER_DEPLOYMENT_MODULE);
 	const options = await entry.createPlatformWorkloadWorkerOptionsV1(AbortSignal.timeout(20000));
 	loaded = options.claudePaseoCandidate;
+	if (!options.candidateAdoption || !options.candidateDecisionApp) throw new Error('PREVIEW_LIVE_CLAUDE_PASEO_MISMATCH');
 	mount = new URL('file:///var/run/agent-infra/deployment/claude-paseo-candidate-binding.json');
 }
 if (!loaded) throw new Error('PREVIEW_LIVE_CLAUDE_PASEO_MISMATCH');
@@ -175,6 +185,7 @@ export async function verifyLivePreviewClaudePaseo(
 	const invalid = "PREVIEW_LIVE_CLAUDE_PASEO_MISMATCH";
 	const checkUid = () => assert(kube(["get", "namespace", namespace, "-o", "jsonpath={.metadata.uid}"]) === namespaceUid, invalid);
 	checkUid();
+	const assemblies: Record<string, { image: string; assemblySha256: string; configurationUid: string }> = {};
 	for (const role of ["platform-api", "platform-worker"] as const) {
 		const pods = readyRolePods(namespace, role, kube);
 		assert(pods.length > 0, invalid);
@@ -182,7 +193,20 @@ export async function verifyLivePreviewClaudePaseo(
 			const containers = pod.spec?.containers?.filter((container: any) => container.name === role);
 			assert(containers?.length === 1 && containers[0].image === reference(role), invalid);
 			assert(inspectRole(namespace, pod.metadata.name, role, readInstalledClaudePaseo, [role], kube) === expected, invalid);
+			const { image, assemblySha256, mounts } = previewCandidateRoleAssemblyV1(pod, role);
+			const config = mounts.find(({ mountPath }) => mountPath === "/app/deployment");
+			assert(config, invalid);
+			const secret = JSON.parse(kube(["get", "secret", config.secret, "-n", namespace, "-o", "json"]));
+			assert(secret.kind === "Secret" && secret.metadata?.name === config.secret &&
+				secret.metadata.namespace === namespace && secret.metadata.uid &&
+				!secret.metadata.deletionTimestamp && secret.immutable === true &&
+				createHash("sha256").update(Buffer.from(secret.data?.["claude-paseo-candidate-binding.json"] ?? "", "base64")).digest("hex") === expected,
+				invalid);
+			const current = { image, assemblySha256, configurationUid: secret.metadata.uid };
+			assert(!assemblies[role] || isDeepStrictEqual(assemblies[role], current), invalid);
+			assemblies[role] = current;
 		}
 	}
 	checkUid();
+	return { api: assemblies["platform-api"]!, worker: assemblies["platform-worker"]! };
 }

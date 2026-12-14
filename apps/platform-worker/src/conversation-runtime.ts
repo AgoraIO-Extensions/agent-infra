@@ -156,6 +156,12 @@ export interface ConversationLegacyControlStoreV2 {
 }
 
 export interface ConversationRuntimeOptionsV2 {
+	readonly holdCandidateDecision?: (input: {
+		readonly agentId: string;
+		readonly operation: string;
+		readonly principalKind: string;
+		readonly actorId: string;
+	}) => Promise<(() => Promise<void>) | undefined>;
 	/** Bounded drain timing; identifiers and durations only. */
 	readonly recordDrainStage?: (
 		observation: ConversationDrainStageObservationV1,
@@ -1879,6 +1885,39 @@ export function createConversationRuntimeV2(
 			}
 		},
 	};
+	async function confirmCandidateDispatch<T>(
+		input: {
+			agentId: string;
+			actorId: string;
+			principalKind: string;
+			operation: string;
+		},
+		action: () => Promise<T>,
+	): Promise<T> {
+		const release = await options.holdCandidateDecision?.(input).catch(() => {
+			throw new ConversationRuntimeHostError(
+				"RUNTIME_WORKLOAD_UNAVAILABLE",
+				true,
+				{ notSent: true },
+			);
+		});
+		let result: T;
+		try {
+			result = await action();
+		} catch (error) {
+			if (
+				error instanceof ConversationRuntimeHostError &&
+				error.notSent === true
+			)
+				await release?.();
+			throw error;
+		}
+		// The Host handoff ended. A failed release leaves the coordination entry
+		// for recovery but does not change the observed business result.
+		await release?.().catch(() => {});
+		return result;
+	}
+
 	const runtimeHost: ConversationRuntimeHostPortV1 = {
 		async dispatch(request, signal) {
 			const active = combined(signal);
@@ -1901,204 +1940,224 @@ export function createConversationRuntimeV2(
 					context.claim.executionDeliveryFence
 			)
 				denied("RUNTIME_FENCE_STALE");
-			// prepare() only reads authority, routes and Kubernetes state; nothing
-			// reaches the Runtime Host until the request below is sent.
-			const prepared = await prepare(request, expectedOperation, active).catch(
-				(error: unknown) => {
+			const send = async (): Promise<
+				Awaited<ReturnType<ConversationRuntimeHostPortV1["dispatch"]>>
+			> => {
+				// prepare() only reads authority, routes and Kubernetes state; nothing
+				// reaches the Runtime Host until the request below is sent.
+				const prepared = await prepare(
+					request,
+					expectedOperation,
+					active,
+				).catch((error: unknown) => {
 					throw unsentFailure(error);
-				},
-			);
-			const { state, authority, client, base } = prepared;
-			if (
-				authority.purpose === "control" &&
-				request.operation !== "turn.stop"
-			) {
-				try {
-					await latch(prepared, active);
-				} catch (error) {
-					// 会话从未原生绑定、原执行也没有提交引用：latch 因未绑定被拒，但这次业务请求
-					// 确定没有发出。按未发送交还 Core，由已受理的 stop 收敛为取消，不判为失败（#3199）。
-					if (
-						error instanceof ConversationRuntimeHostError &&
-						error.code === "RUNTIME_SESSION_UNAVAILABLE" &&
-						state.hostSessionRef === null &&
-						state.originalSubmitHostSessionRef == null
-					)
-						throw new ConversationRuntimeHostError(
-							"AUTHORIZATION_REVOKED",
-							true,
-							{ notSent: true },
-						);
-					throw error;
+				});
+				const { state, authority, client, base } = prepared;
+				if (
+					authority.purpose === "control" &&
+					request.operation !== "turn.stop"
+				) {
+					try {
+						await latch(prepared, active);
+					} catch (error) {
+						// 会话从未原生绑定、原执行也没有提交引用：latch 因未绑定被拒，但这次业务请求
+						// 确定没有发出。按未发送交还 Core，由已受理的 stop 收敛为取消，不判为失败（#3199）。
+						if (
+							error instanceof ConversationRuntimeHostError &&
+							error.code === "RUNTIME_SESSION_UNAVAILABLE" &&
+							state.hostSessionRef === null &&
+							state.originalSubmitHostSessionRef == null
+						)
+							throw new ConversationRuntimeHostError(
+								"AUTHORIZATION_REVOKED",
+								true,
+								{ notSent: true },
+							);
+						throw error;
+					}
+					denied();
 				}
-				denied();
-			}
-			if (request.operation === "native-capability.invoke") {
-				if (context.claim.nativeCapabilityV6) {
-					const binding = context.claim.nativeCapabilityV6;
-					if (!state.hostSessionRef || authority.purpose !== "business")
+				if (request.operation === "native-capability.invoke") {
+					if (context.claim.nativeCapabilityV6) {
+						const binding = context.claim.nativeCapabilityV6;
+						if (!state.hostSessionRef || authority.purpose !== "business")
+							unavailable("RUNTIME_REQUEST_INVALID");
+						const unsigned: RuntimeNativeCapabilityRequestV6 = {
+							...(state.workspaceCheckpoint && {
+								workspaceCheckpoint: state.workspaceCheckpoint,
+							}),
+							...base,
+							schemaVersion: 6,
+							principal: context.claim
+								.principal as RuntimeNativeCapabilityRequestV6["principal"],
+							executionSource: binding.executionSource,
+							channelId: context.claim.channelId,
+							agentId: context.claim.agentId,
+							conversationId: context.claim.conversationId,
+							executionId: context.claim.executionId,
+							turnId: context.claim.turnId,
+							sessionGeneration: context.claim.sessionGeneration,
+							hostSessionRef: state.hostSessionRef,
+							operation: {
+								...binding.operation,
+								deliveryFence: context.claim.deliveryFence,
+								executionDeliveryFence: context.claim.executionDeliveryFence,
+							},
+							grant: {
+								schemaVersion: 6,
+								format: "runtime-execution-jws",
+								token: "unsigned.unsigned.unsigned",
+							},
+							keyBinding: binding.keyBinding,
+							capabilityId: binding.capabilityId,
+							capabilityKind: "command",
+							directoryRevision: binding.directoryRevision,
+							parameters: binding.parameters,
+							parametersDigest: binding.parametersDigest,
+							capabilitySourceVersion: binding.capabilitySourceVersion,
+							selection: {
+								schemaVersion: 1,
+								modelOptionId: binding.modelOptionId,
+								reasoningLevel: binding.reasoningLevel,
+							},
+							configVersion: binding.configVersion,
+						};
+						const response = await v6Client(prepared, active).nativeCapability(
+							unsigned,
+							active,
+						);
+						return { ...response, schemaVersion: 1 };
+					}
+					if (state.runtimeSubmitProtocol === "v4")
+						return dispatchBusinessV4(prepared, active);
+					if (
+						!state.hostSessionRef ||
+						!context.claim.nativeCapability ||
+						!request.nativeCapability ||
+						JSON.stringify(request.nativeCapability) !==
+							JSON.stringify(context.claim.nativeCapability)
+					)
 						unavailable("RUNTIME_REQUEST_INVALID");
-					const unsigned: RuntimeNativeCapabilityRequestV6 = {
-						...(state.workspaceCheckpoint && {
-							workspaceCheckpoint: state.workspaceCheckpoint,
-						}),
+					if (
+						context.claim.nativeCapability.capabilityKind !== "skill" &&
+						context.claim.nativeCapability.capabilityKind !== "command"
+					)
+						unavailable("RUNTIME_NATIVE_CAPABILITY_UNSUPPORTED");
+					const body = {
 						...base,
-						schemaVersion: 6,
-						principal: context.claim
-							.principal as RuntimeNativeCapabilityRequestV6["principal"],
-						executionSource: binding.executionSource,
-						channelId: context.claim.channelId,
-						agentId: context.claim.agentId,
-						conversationId: context.claim.conversationId,
-						executionId: context.claim.executionId,
-						turnId: context.claim.turnId,
-						sessionGeneration: context.claim.sessionGeneration,
+						hostSessionRef: state.hostSessionRef,
+						capabilityId: context.claim.nativeCapability.capabilityId,
+						capabilityKind: context.claim.nativeCapability.capabilityKind,
+						directoryRevision: context.claim.nativeCapability.directoryRevision,
+						capabilitySourceVersion:
+							context.claim.nativeCapability.capabilitySourceVersion,
+						parameters: context.claim.nativeCapability.parameters,
+						parametersDigest: context.claim.nativeCapability.parametersDigest,
+					};
+					return {
+						...(await client.nativeCapability(
+							{
+								...body,
+								grant: signRequest(body, authority, "native-capability.invoke"),
+							},
+							active,
+						)),
+						schemaVersion: 1,
+					};
+				}
+				if (request.operation === "turn.submit") {
+					if (!customBusiness(prepared))
+						return dispatchBusinessV4(prepared, active);
+					if (!context.claim.input) unavailable("RUNTIME_REQUEST_INVALID");
+					const body = {
+						...base,
+						input: runtimeInputV1(context.claim.input),
+						...(context.claim.modelOptionId && context.claim.reasoningLevel
+							? {
+									selection: {
+										schemaVersion: 1 as const,
+										modelOptionId: context.claim.modelOptionId,
+										reasoningLevel: context.claim.reasoningLevel,
+									},
+								}
+							: {}),
+					};
+					const response = await client.submitTurn(
+						{ ...body, grant: signRequest(body, authority, "turn.submit") },
+						active,
+					);
+					return { ...response, schemaVersion: body.selection ? 2 : 1 };
+				}
+				if (!state.hostSessionRef) unavailable("RUNTIME_ACCEPTANCE_UNKNOWN");
+				if (request.operation === "turn.stop")
+					await assertStopPrepared(prepared, active).catch((error: unknown) => {
+						throw unsentFailure(error);
+					});
+				if (request.operation === "turn.supplement") {
+					if (
+						!context.claim.input ||
+						!context.claim.messageId ||
+						request.messageId !== context.claim.messageId
+					)
+						unavailable("RUNTIME_REQUEST_INVALID");
+					if (!customBusiness(prepared))
+						return dispatchBusinessV4(prepared, active);
+					const body = {
+						...base,
 						hostSessionRef: state.hostSessionRef,
 						operation: {
-							...binding.operation,
+							kind: "message" as const,
+							id: context.claim.messageId,
 							deliveryFence: context.claim.deliveryFence,
 							executionDeliveryFence: context.claim.executionDeliveryFence,
 						},
-						grant: {
-							schemaVersion: 6,
-							format: "runtime-execution-jws",
-							token: "unsigned.unsigned.unsigned",
-						},
-						keyBinding: binding.keyBinding,
-						capabilityId: binding.capabilityId,
-						capabilityKind: "command",
-						directoryRevision: binding.directoryRevision,
-						parameters: binding.parameters,
-						parametersDigest: binding.parametersDigest,
-						capabilitySourceVersion: binding.capabilitySourceVersion,
-						selection: {
-							schemaVersion: 1,
-							modelOptionId: binding.modelOptionId,
-							reasoningLevel: binding.reasoningLevel,
-						},
-						configVersion: binding.configVersion,
+						input: runtimeInputV1(context.claim.input),
 					};
-					const response = await v6Client(prepared, active).nativeCapability(
-						unsigned,
-						active,
-					);
-					return { ...response, schemaVersion: 1 };
+					return {
+						...(await client.supplement(
+							{
+								...body,
+								grant: signRequest(body, authority, "turn.supplement"),
+							},
+							active,
+						)),
+						schemaVersion: 1,
+					};
 				}
-				if (state.runtimeSubmitProtocol === "v4")
-					return dispatchBusinessV4(prepared, active);
 				if (
-					!state.hostSessionRef ||
-					!context.claim.nativeCapability ||
-					!request.nativeCapability ||
-					JSON.stringify(request.nativeCapability) !==
-						JSON.stringify(context.claim.nativeCapability)
+					!context.claim.stopRequestId ||
+					request.stopRequestId !== context.claim.stopRequestId
 				)
 					unavailable("RUNTIME_REQUEST_INVALID");
-				if (
-					context.claim.nativeCapability.capabilityKind !== "skill" &&
-					context.claim.nativeCapability.capabilityKind !== "command"
-				)
-					unavailable("RUNTIME_NATIVE_CAPABILITY_UNSUPPORTED");
-				const body = {
-					...base,
-					hostSessionRef: state.hostSessionRef,
-					capabilityId: context.claim.nativeCapability.capabilityId,
-					capabilityKind: context.claim.nativeCapability.capabilityKind,
-					directoryRevision: context.claim.nativeCapability.directoryRevision,
-					capabilitySourceVersion:
-						context.claim.nativeCapability.capabilitySourceVersion,
-					parameters: context.claim.nativeCapability.parameters,
-					parametersDigest: context.claim.nativeCapability.parametersDigest,
-				};
-				return {
-					...(await client.nativeCapability(
-						{
-							...body,
-							grant: signRequest(body, authority, "native-capability.invoke"),
-						},
-						active,
-					)),
-					schemaVersion: 1,
-				};
-			}
-			if (request.operation === "turn.submit") {
-				if (!customBusiness(prepared))
-					return dispatchBusinessV4(prepared, active);
-				if (!context.claim.input) unavailable("RUNTIME_REQUEST_INVALID");
-				const body = {
-					...base,
-					input: runtimeInputV1(context.claim.input),
-					...(context.claim.modelOptionId && context.claim.reasoningLevel
-						? {
-								selection: {
-									schemaVersion: 1 as const,
-									modelOptionId: context.claim.modelOptionId,
-									reasoningLevel: context.claim.reasoningLevel,
-								},
-							}
-						: {}),
-				};
-				const response = await client.submitTurn(
-					{ ...body, grant: signRequest(body, authority, "turn.submit") },
-					active,
-				);
-				return { ...response, schemaVersion: body.selection ? 2 : 1 };
-			}
-			if (!state.hostSessionRef) unavailable("RUNTIME_ACCEPTANCE_UNKNOWN");
-			if (request.operation === "turn.stop")
-				await assertStopPrepared(prepared, active).catch((error: unknown) => {
-					throw unsentFailure(error);
-				});
-			if (request.operation === "turn.supplement") {
-				if (
-					!context.claim.input ||
-					!context.claim.messageId ||
-					request.messageId !== context.claim.messageId
-				)
-					unavailable("RUNTIME_REQUEST_INVALID");
-				if (!customBusiness(prepared))
-					return dispatchBusinessV4(prepared, active);
 				const body = {
 					...base,
 					hostSessionRef: state.hostSessionRef,
 					operation: {
-						kind: "message" as const,
-						id: context.claim.messageId,
+						kind: "stop" as const,
+						id: context.claim.stopRequestId,
 						deliveryFence: context.claim.deliveryFence,
 						executionDeliveryFence: context.claim.executionDeliveryFence,
 					},
-					input: runtimeInputV1(context.claim.input),
 				};
 				return {
-					...(await client.supplement(
-						{ ...body, grant: signRequest(body, authority, "turn.supplement") },
+					...(await client.stop(
+						{ ...body, grant: signRequest(body, authority, "turn.stop") },
 						active,
 					)),
 					schemaVersion: 1,
 				};
-			}
-			if (
-				!context.claim.stopRequestId ||
-				request.stopRequestId !== context.claim.stopRequestId
-			)
-				unavailable("RUNTIME_REQUEST_INVALID");
-			const body = {
-				...base,
-				hostSessionRef: state.hostSessionRef,
-				operation: {
-					kind: "stop" as const,
-					id: context.claim.stopRequestId,
-					deliveryFence: context.claim.deliveryFence,
-					executionDeliveryFence: context.claim.executionDeliveryFence,
+			};
+			if (expectedOperation === "turn.stop" || !options.holdCandidateDecision)
+				return send();
+			return confirmCandidateDispatch(
+				{
+					agentId: context.claim.agentId,
+					actorId: context.claim.actorId,
+					principalKind: context.claim.principal?.kind ?? "user",
+					operation: expectedOperation,
 				},
-			};
-			return {
-				...(await client.stop(
-					{ ...body, grant: signRequest(body, authority, "turn.stop") },
-					active,
-				)),
-				schemaVersion: 1,
-			};
+				send,
+			);
 		},
 		async cancelGeneration(request, signal) {
 			const active = combined(signal);
@@ -2162,26 +2221,42 @@ export function createConversationRuntimeV2(
 				await latch(await prepare(request, "session.status", active), active);
 				denied();
 			}
-			const prepared = await prepare(request, "execution.renew", active);
-			if (prepared.authority.purpose === "control") {
-				await latch(prepared, active);
-				denied();
-			}
-			const renewalDeadline = prepared.target.businessRenewalValidUntil;
-			if (renewalDeadline !== undefined && renewalDeadline <= Date.now())
-				denied("RUNTIME_CANDIDATE_RENEWAL_REVOKED");
-			if (!prepared.state.hostSessionRef)
-				unavailable("RUNTIME_ACCEPTANCE_UNKNOWN");
-			const body = {
-				...prepared.base,
-				hostSessionRef: prepared.state.hostSessionRef,
-			};
-			await prepared.client.renewAuthorization(
+			return confirmCandidateDispatch(
 				{
-					...body,
-					grant: signRequest(body, prepared.authority, "execution.renew"),
+					agentId: context.claim.agentId,
+					actorId: context.claim.actorId,
+					principalKind: context.claim.principal?.kind ?? "user",
+					operation: "execution.renew",
 				},
-				active,
+				async () => {
+					const prepared = await prepare(
+						request,
+						"execution.renew",
+						active,
+					).catch((error: unknown) => {
+						throw unsentFailure(error);
+					});
+					if (prepared.authority.purpose === "control") {
+						await latch(prepared, active);
+						denied();
+					}
+					const renewalDeadline = prepared.target.businessRenewalValidUntil;
+					if (renewalDeadline !== undefined && renewalDeadline <= Date.now())
+						denied("RUNTIME_CANDIDATE_RENEWAL_REVOKED");
+					if (!prepared.state.hostSessionRef)
+						unavailable("RUNTIME_ACCEPTANCE_UNKNOWN");
+					const body = {
+						...prepared.base,
+						hostSessionRef: prepared.state.hostSessionRef,
+					};
+					await prepared.client.renewAuthorization(
+						{
+							...body,
+							grant: signRequest(body, prepared.authority, "execution.renew"),
+						},
+						active,
+					);
+				},
 			);
 		},
 		async acknowledge(request, signal, archiveTarget) {

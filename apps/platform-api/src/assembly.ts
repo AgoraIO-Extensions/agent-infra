@@ -183,6 +183,7 @@ interface AssemblyQueries {
 }
 
 export interface PlatformApiAssemblyInput {
+	readonly candidateAdmission?: import("@agent-infra/platform-store").PostgresConversationExecutionOptionsV1["candidateAdmission"];
 	readonly connectionRegistrationOwnerRead?: {
 		readonly readOnlyPolicy?: PlatformApiAssemblyInput["connectionConsumerRegistration"];
 		readonly credentialHash: string;
@@ -806,6 +807,7 @@ export function assemblePlatformApi(
 		};
 	const conversationTransaction =
 		new PostgresConversationExecutionTransactionV1({
+			candidateAdmission: input.candidateAdmission,
 			archiveRecoveryWriteEnabled:
 				process.env.PLATFORM_ORIGINAL_TURN_ARCHIVE_RECOVERY_WRITE === "true",
 			relayDirectory: externalStore,
@@ -1535,6 +1537,7 @@ export function assemblePlatformApi(
 		input.browserCommands ??
 		createPostgresBrowserCommandAdmissionV1({
 			databaseUrl: input.databaseUrl,
+			candidateAdmission: input.candidateAdmission,
 			authorization: conversationAuthorization,
 		});
 	const browserCommandStore =

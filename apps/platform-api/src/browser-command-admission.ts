@@ -114,12 +114,16 @@ function decision(
  */
 export function createPostgresBrowserCommandAdmissionV1(input: {
 	readonly databaseUrl: string;
+	readonly candidateAdmission?: ConstructorParameters<
+		typeof PostgresBrowserHandoffAdmissionTransactionV1
+	>[0]["candidateAdmission"];
 	readonly authorization: ConversationAuthorization;
 }): ConversationBrowserCommandPortV1 & {
 	readonly store: BrowserHandoffStoreV1;
 } {
 	const store = new PostgresBrowserHandoffAdmissionTransactionV1({
 		databaseUrl: input.databaseUrl,
+		candidateAdmission: input.candidateAdmission,
 	});
 	return {
 		store,

@@ -1497,6 +1497,15 @@ test("verified Claude Paseo release requires the adopted projection in every rea
 	const pods = new Set(reports.keys());
 	const kube = ([verb, kind, ...args]) => {
 		if (verb === "get" && kind === "namespace") return uid;
+		if (verb === "get" && kind === "secret")
+			return JSON.stringify({
+				kind: "Secret",
+				immutable: true,
+				metadata: { namespace: f.namespace, name: args[0], uid },
+				data: {
+					"claude-paseo-candidate-binding.json": binding.toString("base64"),
+				},
+			});
 		if (verb === "get" && kind === "pods") {
 			const role = args[args.indexOf("-l") + 1].split("component=")[1];
 			return JSON.stringify({
@@ -1505,8 +1514,20 @@ test("verified Claude Paseo release requires the adopted projection in every rea
 							{
 								metadata: { namespace: f.namespace, name: role + "-fixture" },
 								spec: {
+									volumes: [
+										{
+											name: "configuration",
+											secret: { secretName: role + "-configuration" },
+										},
+									],
 									containers: [
-										{ name: role, image: f.target + "/" + role + "@" + digest },
+										{
+											name: role,
+											image: f.target + "/" + role + "@" + digest,
+											volumeMounts: [
+												{ name: "configuration", mountPath: "/app/deployment" },
+											],
+										},
 									],
 								},
 								status: { conditions: [{ type: "Ready", status: "True" }] },

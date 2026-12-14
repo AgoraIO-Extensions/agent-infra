@@ -171,6 +171,7 @@ export interface SessionOwnerSecretSourceV1 {
 }
 
 export interface WorkloadRuntimeOptionsV1 {
+	readonly holdCandidateDecision?: import("./conversation-runtime.js").ConversationRuntimeOptionsV2["holdCandidateDecision"];
 	readonly readStandardTemplateReleaseAuthority?: WorkerTemplateBindingSourceV1["readStandardTemplateReleaseAuthority"];
 	readonly maintenanceViews?: ReturnType<typeof createSessionMaintenanceViews>;
 	readonly readMaintenanceBinding?: import("@agent-infra/platform-store").PostgresAgentConfigurationQueryV1["readSessionMaintenanceBinding"];

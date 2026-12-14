@@ -506,6 +506,7 @@ export function createPlatformNativeMetadataGatewayAssemblyV1(options: {
 				signing: options.browserPage.signing,
 				sandboxPolicy: createSessionSandboxWorkerPolicyV1(pageTarget.workload),
 				resolveRuntimeHost: pageTarget.resolveConversationRuntimeHost,
+				holdCandidateDecision: pageTarget.workload.holdCandidateDecision,
 			});
 		}
 		return {

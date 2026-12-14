@@ -657,18 +657,48 @@ export function createPlatformConversationWorkerV2(
 		const browserHandoffExecutor: ConversationBrowserHandoffExecutorV1 = {
 			invoke: async ({ claim, authority, signal }) => {
 				if (!claim.browserHandoff) return { outcome: "unavailable" };
-				if (
-					claim.browserHandoff.command === "confirm_side_effect" ||
-					claim.browserHandoff.command === "reject_side_effect" ||
-					claim.browserHandoff.command === "cancel_side_effect"
-				) {
-					const result = await browserSideEffectExecutor.invoke({
+				const command = claim.browserHandoff;
+				const run = async (): ReturnType<
+					ConversationBrowserHandoffExecutorV1["invoke"]
+				> => {
+					if (
+						command.command === "confirm_side_effect" ||
+						command.command === "reject_side_effect" ||
+						command.command === "cancel_side_effect"
+					) {
+						const result = await browserSideEffectExecutor.invoke({
+							identity: { userId: claim.actorId },
+							conversationId: claim.conversationId,
+							command: command,
+							idempotencyKey: claim.itemId,
+							requestId: claim.requestId,
+							traceId: claim.traceId,
+							signal: signal ?? AbortSignal.timeout(30_000),
+							agentId: claim.agentId,
+							channelId: claim.channelId,
+							executionId: claim.executionId,
+							turnId: claim.turnId,
+							sessionGeneration: claim.sessionGeneration,
+							deliveryFence: claim.executionDeliveryFence,
+							hostSessionRef: claim.hostSessionRef,
+							runtimeGrant: authority.runtimeGrant,
+							claim,
+						});
+						return result.outcome === "accepted" ||
+							result.outcome === "replayed"
+							? { outcome: result.outcome }
+							: result.outcome === "unknown"
+								? { outcome: "unknown" as const }
+								: { outcome: "unavailable" as const };
+					}
+					const result = await browserCommandExecutor.invoke({
 						identity: { userId: claim.actorId },
 						conversationId: claim.conversationId,
-						command: claim.browserHandoff,
+						command: command,
 						idempotencyKey: claim.itemId,
 						requestId: claim.requestId,
 						traceId: claim.traceId,
+						...(claim.traceParent ? { traceParent: claim.traceParent } : {}),
 						signal: signal ?? AbortSignal.timeout(30_000),
 						agentId: claim.agentId,
 						channelId: claim.channelId,
@@ -685,31 +715,27 @@ export function createPlatformConversationWorkerV2(
 						: result.outcome === "unknown"
 							? { outcome: "unknown" as const }
 							: { outcome: "unavailable" as const };
+				};
+				const candidateAction =
+					command.command === "take_over" ||
+					command.command === "return_to_agent" ||
+					command.command === "confirm_side_effect";
+				if (!candidateAction || !options.holdCandidateDecision) return run();
+				let release: (() => Promise<void>) | undefined;
+				try {
+					release = await options.holdCandidateDecision({
+						agentId: claim.agentId,
+						actorId: claim.actorId,
+						principalKind: claim.principal?.kind ?? "user",
+						operation: "browser.handoff",
+					});
+				} catch {
+					return { outcome: "unavailable" };
 				}
-				const result = await browserCommandExecutor.invoke({
-					identity: { userId: claim.actorId },
-					conversationId: claim.conversationId,
-					command: claim.browserHandoff,
-					idempotencyKey: claim.itemId,
-					requestId: claim.requestId,
-					traceId: claim.traceId,
-					...(claim.traceParent ? { traceParent: claim.traceParent } : {}),
-					signal: signal ?? AbortSignal.timeout(30_000),
-					agentId: claim.agentId,
-					channelId: claim.channelId,
-					executionId: claim.executionId,
-					turnId: claim.turnId,
-					sessionGeneration: claim.sessionGeneration,
-					deliveryFence: claim.executionDeliveryFence,
-					hostSessionRef: claim.hostSessionRef,
-					runtimeGrant: authority.runtimeGrant,
-					claim,
-				});
-				return result.outcome === "accepted" || result.outcome === "replayed"
-					? { outcome: result.outcome }
-					: result.outcome === "unknown"
-						? { outcome: "unknown" as const }
-						: { outcome: "unavailable" as const };
+				const result = await run();
+				if (result.outcome === "accepted" || result.outcome === "replayed")
+					await release?.();
+				return result;
 			},
 		};
 		dispatch = createConversationDispatchUseCaseV1(
@@ -977,6 +1003,19 @@ export function createPlatformConversationWorkerV2(
 			}))
 		)
 			return;
+		let releaseCandidateDecision: (() => Promise<void>) | undefined;
+		if (claim.purpose === "prepare" && claim.desiredState === "running") {
+			try {
+				releaseCandidateDecision = await options.holdCandidateDecision?.({
+					agentId: claim.sandbox.agentId,
+					actorId: claim.sandbox.principal.id,
+					principalKind: claim.sandbox.principal.kind,
+					operation: "session.prepare",
+				});
+			} catch {
+				return;
+			}
+		}
 		let observation: SessionSandboxObservationV1;
 		let renewal: ReturnType<typeof setInterval> | undefined;
 		let reconciliationFailed = false;
@@ -991,8 +1030,10 @@ export function createPlatformConversationWorkerV2(
 					claim,
 					leaseDurationMs,
 				}))
-			)
+			) {
+				await releaseCandidateDecision?.();
 				return;
+			}
 			let leaseLost = false;
 			sandboxClaims.set(
 				item.itemId,
@@ -1129,6 +1170,8 @@ export function createPlatformConversationWorkerV2(
 			sessionRecoveryClaimSha256V1(item.itemId, claim.deliveryFence),
 		);
 		await store.recordSandboxObservation({ claim, observation });
+		if (!reconciliationFailed && observation.status !== "unknown")
+			await releaseCandidateDecision?.();
 		if (!reconciliationFailed && observation.workspaceSnapshot)
 			observeSnapshot({
 				...observation.workspaceSnapshot,

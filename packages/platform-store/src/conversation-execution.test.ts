@@ -721,6 +721,7 @@ function tamperedTransaction(
 function createConversation(
 	resolvedAuthority: ConversationExecutionAuthorityV1 = authority,
 	options: {
+		readonly candidateAdmission?: PostgresConversationExecutionOptionsV1["candidateAdmission"];
 		readonly sandbox?: "preparing" | "ready";
 		readonly userDirectory?: PostgresConversationExecutionOptionsV1["userDirectory"];
 		readonly readRequestedModelDisplayName?: PostgresConversationExecutionOptionsV1["readRequestedModelDisplayName"];
@@ -734,6 +735,7 @@ function createConversation(
 	let nextId = 1;
 	const transaction = new PostgresConversationExecutionTransactionV1({
 		confirmSavedPersonalRelayKey: async () => true,
+		candidateAdmission: options.candidateAdmission,
 		databaseUrl,
 		...(options.readRequestedModelDisplayName
 			? { readRequestedModelDisplayName: options.readRequestedModelDisplayName }
@@ -831,6 +833,51 @@ async function commandEffectCounts() {
 }
 
 describe("PostgreSQL Conversation command transaction", () => {
+	it("holds candidate admission until the actual Conversation write finishes", async () => {
+		await persistConformanceModelConfiguration(undefined, authority);
+		const before = await commandEffectCounts();
+		const releases: number[] = [];
+		let revision = 1;
+		const { transaction, useCase } = createConversation(authority, {
+			candidateAdmission: async (request) => {
+				expect(request).toMatchObject({
+					agentId: authority.agentId,
+					actorId: authority.actorId,
+					operation: "conversation.create",
+				});
+				return {
+					configurationRevision: revision,
+					runtimeRevision: 1,
+					validUntil: Date.now() + 60_000,
+					async release() {
+						releases.push((await commandEffectCounts()).conversations);
+					},
+				};
+			},
+		});
+		const open = (id: string) =>
+			useCase.createConversation({
+				schemaVersion: 1,
+				agentId: authority.agentId,
+				idempotencyKey: id,
+				requestId: id,
+				traceId: id,
+			});
+		try {
+			expect((await open("candidate-accepted")).outcome).toBe("accepted");
+			expect(releases).toEqual([before.conversations + 1]);
+			const settled = await commandEffectCounts();
+			revision = 2;
+			await expect(open("candidate-stale")).rejects.toThrow();
+			expect(await commandEffectCounts()).toEqual(settled);
+			expect(releases).toEqual([
+				before.conversations + 1,
+				before.conversations + 1,
+			]);
+		} finally {
+			await transaction.close();
+		}
+	});
 	it("pins the Core choice only at cold allocation and preserves it across rollback and replay", async () => {
 		await persistConformanceModelConfiguration(undefined, authority);
 		const { transaction, useCase } = createConversation();

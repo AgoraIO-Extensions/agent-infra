@@ -1394,6 +1394,10 @@ test("a candidate revision that changes after ordinary evidence or before Helm c
 							},
 						};
 					},
+					verifyPreviewCandidateRecordProtection(selected, namespace) {
+						assert.equal(selected, "p2");
+						assert.equal(namespace, "agent-infra-preview-p2");
+					},
 					verifyPreviewClaudePaseoTarget(selected) {
 						assert.equal(selected, scope);
 						assert.equal(

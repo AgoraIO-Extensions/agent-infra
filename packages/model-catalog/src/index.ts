@@ -48,6 +48,7 @@ export {
 	createDeploymentModelDisplayNamesV1,
 	type ModelDisplayNameLookupV1,
 } from "./model-display-names.js";
+export * from "./preview-candidate-adoption.js";
 export {
 	consumesMaintenanceViewV1,
 	maintenanceConsumerDigestsV1,

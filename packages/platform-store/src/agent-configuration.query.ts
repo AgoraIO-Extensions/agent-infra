@@ -539,6 +539,7 @@ export class PostgresAgentConfigurationQueryV1 {
 				readonly outcome: "found";
 				readonly authorizationRevision: string;
 				readonly configurationRevision: number;
+				readonly runtimeRevision: number;
 				readonly source: Extract<
 					AgentConfigurationRecord["source"],
 					{ kind: "standard" }
@@ -553,6 +554,7 @@ export class PostgresAgentConfigurationQueryV1 {
 				.select({
 					configuration: agentConfigurationRevisions.configuration,
 					revision: agents.currentConfigurationRevision,
+					runtimeRevision: agentConfigurationRevisions.runtimeRevision,
 					sourceReference: agentConfigurationRevisions.sourceReference,
 					authorizationRevision: agents.authorizationRevision,
 				})
@@ -596,6 +598,7 @@ export class PostgresAgentConfigurationQueryV1 {
 				outcome: "found",
 				authorizationRevision: current.authorizationRevision,
 				configurationRevision: current.revision,
+				runtimeRevision: current.runtimeRevision,
 				source: configuration.source,
 			};
 		} catch {

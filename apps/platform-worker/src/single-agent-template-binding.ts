@@ -130,7 +130,19 @@ export async function recoverWorkerTemplateReleasesV1(
 }
 
 export interface WorkerTemplateBindingSourceV1 {
-	readonly readStandardTemplateReleaseAuthority?: PostgresAgentConfigurationQueryV1["readStandardTemplateReleaseAuthority"];
+	readonly readStandardTemplateReleaseAuthority?: (
+		input: Parameters<
+			PostgresAgentConfigurationQueryV1["readStandardTemplateReleaseAuthority"]
+		>[0],
+	) => Promise<
+		| { outcome: "unavailable" }
+		| {
+				outcome: "found";
+				configurationRevision: number;
+				runtimeRevision?: number;
+				source: { imageDigest: string };
+		  }
+	>;
 	readonly policy: { readonly namespace: string };
 	readonly templateModelBindings?: readonly StandardTemplateModelBindingV1[];
 	readonly singleAgentTemplateRelease?: WorkerSingleAgentTemplateReleaseV1;

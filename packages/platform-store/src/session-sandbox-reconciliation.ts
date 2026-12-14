@@ -138,11 +138,11 @@ async function reconciliationContext(
 	const [agent] = await transaction<
 		{
 			authorization_revision: string;
-			configuration_revision: number;
+			configuration_revision: string;
 			runtime_revision: string;
 		}[]
 	>`
-		select a.authorization_revision, a.current_configuration_revision as configuration_revision,
+		select a.authorization_revision, a.current_configuration_revision::text as configuration_revision,
 			coalesce((select cr.runtime_revision from platform.agent_configuration_revisions cr
 			where cr.agent_id = a.id and cr.revision = a.current_configuration_revision
 		), a.current_configuration_revision)::text as runtime_revision
@@ -514,7 +514,10 @@ async function reconciliationContext(
 			return waiting("policy_changed");
 	} else if (
 		!(
-			policy.selectedCapacityCurrent?.(state, agent.configuration_revision) ??
+			policy.selectedCapacityCurrent?.(
+				state,
+				Number(agent.configuration_revision),
+			) ??
 			capacity.resourceConfigurationHash === policy.resourceConfigurationHash
 		)
 	) {
