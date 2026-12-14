@@ -13,11 +13,21 @@ agent-infra 自身部署按第 1–5 步执行，环境写入使用本仓库的 
 ## 1. 读目标状态
 
 ```bash
-node deploy/release/queue-status.mjs --target <production|p1>
+node deploy/release/queue-status.mjs --target <production|p1–p5> --json
 node scripts/dev-agents/state.mjs blocker list
 ```
 
-完成条件：知道目标是 `idle`、`queued`、`running` 还是 `chain-failed`，并列出在等这个目标的 Issue。
+生产按完整队列读取 `status`、`active`、`deployed` 和 `findings`。有排队或运行中的
+`deploy`、`rollback`、`accept`、`agent-volume-apply` 即为忙。读取不完整时先补读。
+`chain-failed` 用于排查部署链；`idle` 只说明队列状态，`lastWrite` 只用于定位最近报告的终态。
+
+生产版本先核对 `deployed` 指向的运行与实际 attempt 的成功 Apply 回执。
+遇到回滚、失败重跑可能遮住前次结果、执行时段重叠、回执不可读或 `findings` 要求回读时，
+通过生产 `status` 命令读实际 Helm revision 和 source SHA。用 `actions/runs/<run>/attempts/<attempt>` 和同次 jobs、回执
+核对版本变更的结果和时间，包括可能被重跑遮住的前次 attempt。运行创建顺序无法确定重跑后的执行顺序。
+已回读到运行版本但仍无法确认回滚之后有成功 deploy 时，保留 Daily 暂停。
+
+完成条件：记录队列状态、实际版本证据或缺项，以及等待该目标的 Issue。
 
 ## 2. 选择动作
 
@@ -28,8 +38,8 @@ node scripts/dev-agents/state.mjs blocker list
   Daily 派单没有 Issue，登记 `deploy-production` 卡点时不带 `--issue`。
 - 生产只在收到「Daily 生产发版」或写明原因的紧急修复（生产故障、安全问题、修复阻塞 Daily 发版的部署链）时部署；其他生产部署请求
   给在等的 Issue 记一条 `state.mjs log <issue> "等 Daily 发版" --agent releaser`，交回主会话。
-- 预览 `idle` 且有未部署的已合入 PR，或生产收到上一条允许的派单：进入第 4 步。
-- 最近一次写入成功且还有 Issue 在等：进入第 5 步。
+- 预览 `idle` 且有待部署的交付，或生产收到上一条允许的派单时，进入第 4 步。
+- 有可核对的实际部署回执且还有 Issue 在等时，进入第 5 步。
 - 主会话为交付物本身是现场操作的 Issue 派来一个具体写操作（例如回滚演练、销毁后重建）：目标 `idle` 时按该 Issue 的 AC
   运行对应的部署 workflow 命令，不可逆的操作须在 Issue 中有用户的明确批准；然后进入第 5 步。
 
@@ -56,28 +66,20 @@ node scripts/dev-agents/state.mjs blocker list
   先确认最新 main 的 CI 已通过，再用该提交的完整 SHA 派发。
 
   ```bash
-  gh workflow run deploy-preview.yml -f slot=p1 -f command=deploy -f branch=main -f source_sha=<SHA>
+  gh workflow run deploy-preview.yml -f slot=<槽位> -f command=deploy -f branch=main -f source_sha=<SHA>
   ```
 
-  一次部署覆盖所有在等的已合入 PR。
+  全程使用派单所选槽位。部署完成后按第 5 步逐一核对各交付 PR 的合入提交。
 
 - **生产**：开发阶段由你确定版本号。
-  1. Daily 派来的提交：同一提交会被重复派单，每次按当前状态续做。`git fetch --tags` 后用 `git tag --points-at <提交> 'v*'` 找版本。
-     - 没有 tag：先按本条最后一项核对，满足后确定版本号，在该提交上打 tag 并推送，交回主会话等镜像。
-     - 有 tag：读该 tag 最近一次发布运行
-       `gh run list --workflow publish-images.yml --branch <tag> --limit 1 --json databaseId,attempt,status,conclusion,updatedAt`。
-       失败时按第 3 步排查该运行，仍在运行时交回主会话。成功时读同步运行
-       `gh run list --workflow mirror-images.yml --limit 50 --json databaseId,displayTitle,status,conclusion,createdAt`，只看对应该次
-       发布 attempt 的运行：自动同步的标题以 `| <发布运行编号>` 结尾、且创建时间不早于发布运行的 `updatedAt`；手动补同步的标题以
-       `| <发布运行编号> | <attempt>` 结尾。其中有成功的就部署该版本；有仍在运行的，或发布刚成功、还没有对应同步运行时，交回主会话；
-       只有失败的同步运行时按第 3 步排查该运行。不用 `queue-status` 的 `images`，它只描述最近一次发布。
-     - 推送 tag 和提交部署命令之前各核对一次，任一项不满足就不执行、交回主会话：没有生产写入进行中或排队（命令见 Daily 验收轮第 1 步），
-       最近一次成功的版本变更（deploy 或 rollback）不是 `rollback`，生产版本（读法见 Daily 每次唤醒第 1 步）仍不包含该提交。
-  2. 紧急修复：已有发布且镜像同步成功的版本（`queue-status` 的 `images.mirror` 为 `succeeded`）包含修复时直接部署；否则在包含修复的
-     main 最新提交上打 `vX.Y.Z` 并推送 tag，等 Publish images 与 Mirror images 成功后再部署。
+  1. Daily 使用派单冻结的提交。`git fetch --tags` 后用 `git tag --points-at <提交> 'v*'` 找候选 tag。
+     每次推送 tag 或派生产部署之前，按第 1 步确认队列有完整读回且空闲、上一次确认的版本变更为部署、
+     生产仍未包含该提交。回滚后暂停 Daily 发版，直至确认后续成功 `deploy`。写入顺序或生产状态待核实则先等查证。
+     没有 tag 时，满足条件后确定版本号、在该提交打 tag 并推送，交回主会话等镜像。有 tag 时按本节「核对生产镜像同步」续做。
+  2. 紧急修复使用包含该修复的已发布版本，或在包含修复的最新 main 提交上创建正式 tag。
+     按第 1 步确认生产队列空闲，并用本节「核对生产镜像同步」验证本次冻结的候选。
 
-  3. 部署链改动先上预览槽位：提交生产部署命令前，按 [Daily 每次唤醒第 1 步](../deliver/DAILY.md#每次唤醒)「生产版本」读出生产实际的源提交
-     （最近一次成功的 `deploy` 读其回执；是 `rollback` 或回执读不到时读 `status` 运行的版本），与该版本的提交执行
+  3. 部署链改动先上预览槽位。提交生产部署命令前，按第 1 步核实生产实际的源提交，与候选执行
      `git diff --name-only <生产源提交>..<版本提交> -- deploy/ack deploy/release '.github/workflows/deploy-*.yml' '.github/workflows/*images*.yml'`。
      读不到生产源提交时按有改动处理。有改动时，先在一个空闲的 p2–p5 槽位用该版本的提交部署一次：
      `gh workflow run deploy-preview.yml -f slot=<槽位> -f command=deploy -f branch=main -f source_sha=<版本提交>`。
@@ -97,14 +99,29 @@ node scripts/dev-agents/state.mjs blocker list
 完成条件：部署运行已提交，运行编号记入每个在等 Issue 的本地状态，然后交回主会话。生产部署先上了预览槽位时，
 回执同时写明槽位、预览运行编号和生产运行编号；直接部署生产时写明原因。
 
+### 核对生产镜像同步
+
+1. 按冻结候选查 `publish-images.yml` 的 tag push 运行，核对 tag、源 SHA、发布 run 和最新执行 attempt。
+   成功且同 attempt 的发布回执可读才查同步；进行中等结果，失败按第 3 步交回或排查。
+2. 逐页读 `mirror-images.yml` 的运行（`gh api --paginate 'repos/{owner}/{repo}/actions/workflows/mirror-images.yml/runs?per_page=100'`）。
+   手动同步的标题为 `workflow_dispatch | mirror-images | main | <发布 run> | <发布 attempt>`。
+   自动同步的标题为 `workflow_run | mirror-images | main | <发布 run>`，从对应同步运行的实际 attempt 的 jobs 核对
+   `mirror publication <发布 run> attempt <发布 attempt>`，用
+   `actions/runs/<同步 run>/attempts/<同步 attempt>/jobs?per_page=100` 读完整分页。
+   发布 attempt 为 1 时可按自动标题定位；发布重跑时用具名 job 排除其他发布 attempt。
+3. 核对匹配的同步 job 成功，并读取同次 `mirror-receipt-<同步 attempt>` 的 `status: passed`、源 SHA 和镜像结果。
+   匹配的运行还在进行或刚发布成功、同步还未出现时交回等待。只有匹配的失败时按第 3 步排查；
+   分页、job 或回执不可读时记待核实。其他 tag 或发布 attempt 的成功无法为本候选取证。
+   `queue-status` 的 `images` 面向最新发布的巡检信息，候选以本节的完整证据为准。
+
 ## 5. 部署完成后
 
-1. `queue-status --target` 显示最近一次写入成功（accept 不算写入）、`deployed` 给出这次部署的源提交后，把这次部署覆盖的未关闭现场 Issue
-   （交付物是现场操作，或为下游取证而保持开放）逐个更新为 `state.mjs set <issue> waiting="验收 <目标>" --agent releaser`。
-   已关闭 Issue 的现场 AC 由 Daily 验收会话处理，不用记。
-2. 有卡点记录时执行 `state.mjs blocker update deploy-<目标> resolved --conclusion "<运行编号> 成功"`。
-3. 生产部署或回滚后，用共享信息里的企业微信命令通知用户：版本号、运行编号、覆盖的 Issue。
-4. 交回主会话：列出第 1 条记下的 Issue，由主会话派验收 Agent。
+1. 核对本次目标的实际部署回执。预览沿用同一槽位，按回执的 source SHA 对每个等待的 PR 检查
+   `git merge-base --is-ancestor <合入 SHA> <部署源 SHA>`；私有仓库交付按回执记录的部署仓库提交核对。
+   生产按第 1 步回读。仍缺提交的 Issue 继续等待，已覆盖且未关闭的现场 Issue 记为
+   `state.mjs set <issue> waiting="验收 <目标>" --agent releaser`，已关闭的现场 AC 由 Daily 验收会话处理。
+2. 已解除的卡点执行 `state.mjs blocker update deploy-<目标> resolved --conclusion "<运行编号> 成功"`。
+3. 生产部署或回滚后，用共享信息里的企业微信命令通知用户，附版本号、运行编号与覆盖的 Issue，随后交回主会话。
 
 ## 私有 helm 仓库
 

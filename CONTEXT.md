@@ -42,7 +42,8 @@ _Avoid_：发布、上线
 
 ## 预览 lane
 
-预览 lane 是维护者通过受保护的 `main` 执行器，将本仓库的分支提交部署到固定槽位的临时环境。
+预览 lane 是使用受保护 `main` 上的执行器部署本仓库所选提交的固定槽位。普通部署的来源选择和逐个 PR 的回执核对见
+[release 第 4–5 步](.agents/skills/release/SKILL.md#4-部署)。
 每个槽位使用独立的 Kubernetes namespace、数据库和存储。预览验收与版本记录见
 [工作流 Spec §10.2](docs/architecture/SPEC-ai-native-development-workflow.md#102-现场-ac-签收与版本回归)。
 
