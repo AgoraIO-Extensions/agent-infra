@@ -13,6 +13,7 @@ prewarm from within the full, Registry-checked template bindings.
 {{- $caches := list }}
 {{- $settings := dict }}
 {{- $used := dict }}
+{{- $coldPullTemplates := list }}
 {{- range $image := concat $options.images ($options.extraImages | default list) | uniq }}
 {{- $caches = append $caches (list $image) }}
 {{- end }}
@@ -43,6 +44,8 @@ prewarm from within the full, Registry-checked template bindings.
 {{- $caches = append $caches $old.images }}
 {{- $_ = set $settings (join "," $old.images) $old }}
 {{- end }}
+{{- else }}
+{{- $coldPullTemplates = append $coldPullTemplates $template }}
 {{- end }}
 {{- end }}
 {{- end }}
@@ -60,6 +63,12 @@ prewarm from within the full, Registry-checked template bindings.
 ---
 {{- if and $prewarm.inspect (eq $index 0) }}
 # agent-infra-image-cache-inputs: {{ dict "inputs" $inputs "sha256" $sha | toJson }}
+{{- end }}
+{{- /* The production Registry gate scans the rendered text for digest references. */}}
+{{- if eq $index 0 }}
+{{- range $template := $coldPullTemplates }}
+# Registry admission for a cold-pull template: {{ $template }}
+{{- end }}
 {{- end }}
 apiVersion: eci.alibabacloud.com/v1
 kind: ImageCache

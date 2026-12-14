@@ -126,12 +126,18 @@ test("the 98 historical templates keep exact existing specs or cold pull, and on
 	const baseByName = new Map(
 		caches(baseline).map((cache) => [cache.metadata.name, cache.spec]),
 	);
-	const legacy = caches(render(candidateValues));
+	const legacyManifest = render(candidateValues);
+	const legacy = caches(legacyManifest);
+	const registryReferences = (manifest: string) =>
+		new Set(manifest.match(/[a-z0-9][a-z0-9.:/_-]*@sha256:[a-f0-9]{64}/gu));
+	const originalReferences = registryReferences(legacyManifest);
+	assert(history.every((image) => originalReferences.has(image)));
+	assert(!originalReferences.has(oldWorker));
 	assert.equal(
 		legacy.filter((cache) => !baseByName.has(cache.metadata.name)).length,
 		109,
 	);
-	for (const absent of [[], history]) {
+	for (const absent of [[], history.slice(0, 49), history]) {
 		const plan = planProductionImageCache({
 			scope,
 			revision: 172,
@@ -144,6 +150,14 @@ test("the 98 historical templates keep exact existing specs or cold pull, and on
 		assert(plan.values);
 		const selected = render(candidateValues, plan.values);
 		const result = caches(selected);
+		assert.deepEqual(
+			registryReferences(selected),
+			new Set([
+				...originalReferences,
+				...(absent.length < history.length ? [oldWorker] : []),
+			]),
+			`Registry scan with ${absent.length} of 98 historical groups absent`,
+		);
 		const added = result.filter(
 			(cache) => !baseByName.has(cache.metadata.name),
 		);
@@ -242,6 +256,67 @@ test("consecutive upgrades use the stored historical selection and deduplicate e
 			.map((cache) => cache.spec.images),
 		active.map((template) => [template, subsequentWorker]),
 	);
+});
+
+test("an explicit old pair stays in the manifest when its historical cache is absent", () => {
+	const [historical] = history;
+	assert(historical);
+	const templates = [...current, historical];
+	const baseValues = values(templates, current, oldWorker, 1);
+	const baseline = render(baseValues);
+	const candidateValues = values(templates, current, newWorker, 1);
+	candidateValues.imageCaches.retainedGroups = [
+		[historical, oldWorker],
+		...retainedGroups.slice(1),
+	];
+	const candidate = render(candidateValues, { inspect: true });
+	const plan = planProductionImageCache({
+		scope,
+		revision: 172,
+		baseline: () => baseline,
+		baseValues,
+		candidate,
+		supported: true,
+		inventory: () => inventory(baseline, [historical]),
+	});
+	assert(plan.values);
+	const selected = render(candidateValues, plan.values);
+	assert.deepEqual(
+		caches(selected).find((cache) => cache.spec.images[0] === historical)?.spec
+			.images,
+		[historical, oldWorker],
+	);
+	assert.deepEqual(plan.receipt(selected).history, {
+		retained: 0,
+		notPrewarmed: 0,
+	});
+});
+
+test("inventory failure preserves the exact manifest comparison and reports history unknown", () => {
+	const [historical] = history;
+	assert(historical);
+	const templates = [...current, historical];
+	const baseValues = values(templates, current, oldWorker, 1);
+	const baseline = render(baseValues);
+	const candidateValues = values(templates, current, newWorker, 1);
+	const candidate = render(candidateValues, { inspect: true });
+	const plan = planProductionImageCache({
+		scope,
+		revision: 172,
+		baseline: () => baseline,
+		baseValues,
+		candidate,
+		supported: true,
+		inventory: () => {
+			throw new Error("fixture inventory unavailable");
+		},
+	});
+	assert.deepEqual(plan.receipt(render(candidateValues)), {
+		baseRevision: 172,
+		mode: "unknown",
+		history: "unknown",
+		manifest: { added: 6, removed: 6, changed: 0, unchanged: 51 },
+	});
 });
 
 test("unknown evidence, same-name conflicts, strict mode and older charts never select a historical override", () => {

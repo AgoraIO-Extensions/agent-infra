@@ -173,14 +173,12 @@ function selectHistory(scope: Scope, inspected: Inspection, base: CacheManifest,
 			const settings = previousSettings(scope.namespace, stored, oldPair);
 			if (!settings || !cacheIdentity(stored, scope) || !releaseOwnsCache(live, scope) ||
 				!isDeepStrictEqual(live.spec, stored.spec)) return { mode: "conflict" };
-			if (explicit.has(name) && (settings.pullSecret !== inputs.pullSecret || settings.sizeGiB !== inputs.sizeGiB)) {
-				notPrewarmed++;
-				continue;
-			}
+			// The explicit declaration supplies its own settings.
+			if (explicit.has(name) && (settings.pullSecret !== inputs.pullSecret || settings.sizeGiB !== inputs.sizeGiB)) continue;
 			historical[hash(template)] = settings;
 			evidence.push([name, live.metadata.uid!]);
 			retained++;
-		} else if (!explicit.has(cacheName(scope.namespace, [template, inputs.worker]))) {
+		} else if (!(name && explicit.has(name)) && !explicit.has(cacheName(scope.namespace, [template, inputs.worker]))) {
 			notPrewarmed++;
 		}
 	}
@@ -229,7 +227,7 @@ export function planProductionImageCache(input: {
 		receipt(finalManifest: string): CachePreparationReceipt {
 			const { mode, history, sha256 } = selection;
 			let manifest: CachePreparationReceipt["manifest"] = "unknown";
-			if (base && mode !== "unknown" && mode !== "conflict") {
+			if (base && mode !== "conflict") {
 				const final = imageCacheManifest(finalManifest, scope).caches;
 				const changes: Change = { added: 0, removed: 0, changed: 0, unchanged: 0 };
 				for (const [name, cache] of final) {

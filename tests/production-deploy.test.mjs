@@ -9763,7 +9763,7 @@ test("production Apply binds the selected historical caches to its native Plan a
 		baseRevision: 112,
 		mode: "unknown",
 		history: "unknown",
-		manifest: "unknown",
+		manifest: { added: 5, removed: 5, changed: 0, unchanged: 4 },
 	});
 	assert.equal(
 		h.run("plan", {
