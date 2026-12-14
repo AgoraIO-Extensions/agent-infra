@@ -34,6 +34,7 @@ type Input = {
 	log?: number;
 	assertMaterialsCurrent?: () => void;
 	assertCandidateCurrent?: () => void;
+	installedWithdrawalArchive?: string;
 };
 
 function verifyPreflightCaches(namespace: string, images: string[], documents: Record<string, any>[], kube: Client, strict: boolean) {
@@ -118,7 +119,7 @@ export function measurePreparedPreviewJobs({ prepared, stage, workspace, env, lo
 	return measurements;
 }
 
-export async function measurePreviewTemplatePreflight({ slot, release, chart, work, env, kube, log, assertMaterialsCurrent, assertCandidateCurrent }: Input) {
+export async function measurePreviewTemplatePreflight({ slot, release, chart, work, env, kube, log, assertMaterialsCurrent, assertCandidateCurrent, installedWithdrawalArchive }: Input) {
 	const failure = "PREVIEW_PREFLIGHT_MEASUREMENT_FAILED";
 	const { root, selected, sourceSha, lane, prefix, environment, digests } = await previewImagePullContext(slot, release);
 	const { namespace, cluster } = lane;
@@ -188,6 +189,8 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 	const evidence = join(stage, "evidence");
 	mkdirSync(evidence, { mode: 0o700 });
 	const prior = activeArchive(slot);
+	if (installedWithdrawalArchive)
+		assert(!claudePaseo && prior?.encoded === installedWithdrawalArchive, failure);
 	let reusable: ResultSnapshot | undefined;
 	const expected = (record: typeof binding[number], directory: string) => {
 		const id = record.id;
@@ -321,6 +324,7 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 		};
 	}
 	if (reusable) return archive(reusable);
+	if (installedWithdrawalArchive) throw new Error(failure);
 	const measurements = await measure(binding, stage);
 	assert(measurements.length === binding.length, failure);
 	const expectations = approval(measurements.map(item => expected(binding.find(row => row.id === item.job.templateId)!, item.directory)));

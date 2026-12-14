@@ -273,6 +273,12 @@ export function updateSlot(phase: string, namespace: string, release: string, en
 				plannedObjects: names.join("\n"), freshDestroy: String(first === "true" && field("freshDestroy") === "true") });
 		}
 		if (phase === "changing" || phase === "destroying") {
+			const adoptionUid = env.AGENT_INFRA_PREVIEW_ADOPTION_MARKER_UID;
+			const adoptionVersion = env.AGENT_INFRA_PREVIEW_ADOPTION_MARKER_VERSION;
+			if ((adoptionUid || adoptionVersion) &&
+				(phase !== "changing" || state !== "deployed" || adoptionUid !== uid || adoptionVersion !== version ||
+					!field(previewCandidateAdoptionReceiptKey)))
+				throw new Error();
 			if (field(previewCandidateAdoptionReceiptKey))
 				previewCandidateReleaseCoordinator(namespace, expectedUid!, args => client("kubectl", args), withPrivateJson).close(marker);
 			return patch({ state: "changing", ...writer, ...(phase === "destroying" ? { intent: "destroy" } : {}), freshDestroy: String(field("freshDestroy") === "true") });

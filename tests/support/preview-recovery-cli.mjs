@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import {
 	appendFileSync,
 	mkdirSync,
@@ -10,6 +11,7 @@ import { registerHooks, syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { appSourceExports } from "../../deploy/ack/app-executor.ts";
 import { applyPreviewHelm as applyProductionPreviewHelm } from "../../deploy/ack/preview-helm-write.ts";
+import { pack, unpack } from "../../deploy/ack/preflight-results.ts";
 import { updateSlot } from "../../deploy/ack/preview-slot-writer.ts";
 import { previewCandidateAdoptionCoordinator } from "../../packages/model-catalog/src/preview-candidate-adoption.ts";
 
@@ -26,6 +28,7 @@ export function servePreviewRecovery(path) {
 		branch,
 		candidate,
 		candidateScope,
+		withdrawing,
 		candidateInstallation,
 		coordinator,
 		verificationRun,
@@ -290,8 +293,13 @@ export function servePreviewRecovery(path) {
 
 	async function candidateHelm(options) {
 		assert.equal(options.namespaceUid, live.metadata.uid);
-		assert.equal(typeof options.assertCandidateMaterialsCurrent, "function");
-		options.assertCandidateMaterialsCurrent();
+		assert.equal(
+			typeof options.assertCandidateMaterialsCurrent,
+			withdrawing ? "undefined" : "function",
+		);
+		options.assertCandidateMaterialsCurrent?.();
+		if (mode === "candidate-expired")
+			assert.match(options.expiredCandidateScopeSha256, /^[a-f0-9]{64}$/u);
 		const { archive, files, manifest, roles, original } = candidateInstallation;
 		const { env } = options;
 		const target = JSON.parse(
@@ -302,7 +310,14 @@ export function servePreviewRecovery(path) {
 				images: Object.fromEntries(
 					["claude", "codex", "opencode", "pi"].map((template) => [
 						template,
-						{ digest: candidateScope.claudePaseo.imageDigest },
+						{
+							digest: JSON.parse(
+								Buffer.from(
+									files.worker["browser-conformance-candidate.json"],
+									"base64",
+								),
+							).claudePaseo.imageDigest,
+						},
 					]),
 				),
 			},
@@ -310,14 +325,23 @@ export function servePreviewRecovery(path) {
 		const encode = (value) => Buffer.from(String(value)).toString("base64");
 		let deployed = mode !== "candidate-before-helm";
 		let installed = original;
+		let nativeArchive;
 		let gate = coordinator;
-		const selected = () => (deployed ? 3 : 2);
+		const selected = () => (nativeArchive ? 4 : deployed ? 3 : 2);
 		const helm = (args) => {
 			if (args.includes("list")) return "agent-infra";
 			if (args.includes("history"))
 				return JSON.stringify([
 					{ revision: 2, status: deployed ? "superseded" : "deployed" },
-					...(deployed ? [{ revision: 3, status: "deployed" }] : []),
+					...(deployed
+						? [
+								{
+									revision: 3,
+									status: nativeArchive ? "superseded" : "deployed",
+								},
+							]
+						: []),
+					...(nativeArchive ? [{ revision: 4, status: "deployed" }] : []),
 				]);
 			if (args.includes("manifest")) return manifest;
 			if (args.includes("values"))
@@ -331,8 +355,8 @@ export function servePreviewRecovery(path) {
 									...installed,
 								},
 								deploymentRelease: target,
-								deploymentPreflightResults: archive,
-								configuration: files,
+								deploymentPreflightResults: nativeArchive ?? archive,
+								configuration: nativeArchive ? {} : files,
 							}
 						: {
 								previewSlot: {
@@ -350,11 +374,28 @@ export function servePreviewRecovery(path) {
 				return "";
 			}
 			assert.ok(args.includes("upgrade"));
-			assert.equal(deployed, false);
+			assert.equal(deployed, Boolean(withdrawing));
 			const archiveFile = args.find((arg) =>
 				arg.startsWith("deploymentPreflightResults="),
 			);
-			assert.equal(readFileSync(archiveFile.split("=")[1], "utf8"), archive);
+			const supplied = readFileSync(archiveFile.split("=")[1], "utf8");
+			if (withdrawing) {
+				assert.equal(gate.data.open, "false");
+				assert.equal(gate.data.retired, "true");
+				assert.equal(
+					JSON.parse(gate.data.gate).scopeSha256,
+					JSON.parse(
+						Buffer.from(marker.data.previousClaudePaseoAdoption, "base64"),
+					).scopeSha256,
+				);
+				assert.equal(
+					unpack(supplied)[0].files[
+						"worker/claude-paseo-candidate-binding.json"
+					],
+					undefined,
+				);
+				nativeArchive = supplied;
+			} else assert.equal(supplied, archive);
 			trace({ helmUpgrade: true });
 			installed = { runId: env.GITHUB_RUN_ID, attempt: env.GITHUB_RUN_ATTEMPT };
 			deployed = true;
@@ -362,6 +403,73 @@ export function servePreviewRecovery(path) {
 		};
 		const kube = (args) => {
 			const [operation, kind, name] = args;
+			if (operation === "create" && kind === "--raw") {
+				assert.match(name, /selfsubjectaccessreviews$/u);
+				return JSON.stringify({
+					apiVersion: "authorization.k8s.io/v1",
+					kind: "SelfSubjectAccessReview",
+					status: { allowed: false },
+				});
+			}
+			if (withdrawing && operation === "get" && kind === "deployment")
+				return JSON.stringify({
+					metadata: { namespace: ns, uid: fixture.clusterUid, generation: 1 },
+					spec: { replicas: 1, strategy: { type: "Recreate" } },
+					status: {
+						updatedReplicas: 1,
+						readyReplicas: 1,
+						observedGeneration: 1,
+					},
+				});
+			if (withdrawing && operation === "get" && kind === "pods")
+				return JSON.stringify({
+					items: [
+						{
+							metadata: {
+								name: "old-worker",
+								namespace: ns,
+								uid: fixture.clusterUid,
+								ownerReferences: [
+									{
+										controller: true,
+										kind: "ReplicaSet",
+										name: "old-worker-set",
+										uid: fixture.clusterUid,
+									},
+								],
+							},
+							status: {
+								conditions: [{ type: "Ready", status: "True" }],
+								containerStatuses: [
+									{
+										name: "platform-worker",
+										containerID: "containerd://old",
+										state: { running: { startedAt: "2026-12-01T00:00:00Z" } },
+									},
+								],
+							},
+						},
+					],
+				});
+			if (withdrawing && operation === "get" && kind === "replicaset")
+				return JSON.stringify({
+					metadata: {
+						namespace: ns,
+						uid: fixture.clusterUid,
+						ownerReferences: [
+							{ controller: true, kind: "Deployment", uid: fixture.clusterUid },
+						],
+					},
+				});
+			if (withdrawing && operation === "exec")
+				return createHash("sha256")
+					.update(
+						Buffer.from(
+							files.worker["browser-conformance-candidate.json"],
+							"base64",
+						),
+					)
+					.digest("hex");
 			if (
 				operation === "get" &&
 				kind === "secret" &&
@@ -447,10 +555,10 @@ export function servePreviewRecovery(path) {
 				deployedPreviewRevision: selected,
 				renderPreviewChart: async ({ options: render }) => ({
 					values: {
-						claudePaseoCandidate: candidateScope,
+						claudePaseoCandidate: withdrawing ? undefined : candidateScope,
 						values: {
 							deploymentRelease: target,
-							configuration: render.pending ? {} : files,
+							configuration: render.pending || withdrawing ? {} : files,
 						},
 					},
 					manifest,
@@ -467,11 +575,45 @@ export function servePreviewRecovery(path) {
 				verifyLivePreviewClaudePaseo: async () => roles,
 				verifyPreviewWorkers: remote("Worker proof"),
 				verifyPreviewPreflight: (_slot, revision, path) => {
-					assert.equal(revision, 3);
-					assert.equal(readFileSync(path, "utf8"), archive);
+					assert.equal(revision, selected());
+					assert.equal(readFileSync(path, "utf8"), nativeArchive ?? archive);
 				},
-				measurePreviewTemplatePreflight: () => {
-					throw new Error("Candidate continuation cannot measure again");
+				runPreviewCertificate() {},
+				bootstrapPreviewRegistryPull() {},
+				previewSingleAgentRelease: async () => ({ prepare() {}, publish() {} }),
+				watchClaudePaseoSignerExit: () => ({
+					result: Promise.resolve("2026-12-13T00:00:00Z"),
+					stop() {},
+				}),
+				readClaudePaseoWithdrawalHosts: (record, _kube, verify) => {
+					assert.equal(
+						record.scope.identitySha256,
+						JSON.parse(gate.data.gate).scopeSha256,
+					);
+					const digest = "e".repeat(64);
+					if (verify) assert.equal(record.hostSet, digest);
+					return digest;
+				},
+				measurePreviewTemplatePreflight: ({
+					installedWithdrawalArchive,
+					work,
+				}) => {
+					if (!installedWithdrawalArchive) {
+						trace({ newModelMeasurement: true });
+						throw new Error("Candidate continuation cannot measure again");
+					}
+					assert.equal(installedWithdrawalArchive, archive);
+					const [original] = unpack(installedWithdrawalArchive);
+					const files = Object.fromEntries(
+						Object.entries(original.files).filter(
+							([name]) => !name.includes("claude-paseo"),
+						),
+					);
+					const path = join(work, "reused-native-archive");
+					writeFileSync(path, pack({ ...original, files }, []), {
+						mode: 0o600,
+					});
+					return path;
 				},
 				updateSlot: (phase, namespace, release, runtime, _unused, ...rest) => {
 					trace({ slotPhase: phase });
@@ -485,8 +627,20 @@ export function servePreviewRecovery(path) {
 					);
 				},
 			},
-		);
-		trace({ adoptionContinuation: true, registrationOpen: gate?.data.open });
+		).catch((error) => {
+			trace({
+				adoptionFixtureFailure: true,
+				pendingDecisions: Object.keys(gate?.data ?? {}).filter((field) =>
+					field.startsWith("decision."),
+				).length,
+			});
+			throw error;
+		});
+		trace({
+			adoptionContinuation: true,
+			registrationOpen: gate?.data.open,
+			retiredScope: gate && JSON.parse(gate.data.gate).scopeSha256,
+		});
 		return result;
 	}
 
@@ -519,7 +673,7 @@ export function servePreviewRecovery(path) {
 				join(ack, "preview-claude-paseo-withdrawal.ts"),
 				"export const readPendingClaudePaseoWithdrawal = () => undefined;",
 			);
-			if (candidateScope) {
+			if (candidateScope || withdrawing) {
 				writeFileSync(
 					join(ack, "app-executor.ts"),
 					mode === "candidate-old-app"
@@ -528,9 +682,8 @@ export function servePreviewRecovery(path) {
 				);
 				writeFileSync(
 					join(ack, "preview-render-values.ts"),
-					"export const readPreviewClaudePaseoCandidate = () => (" +
-						JSON.stringify(candidateScope) +
-						");",
+					`export { readExpiredPreviewClaudePaseoScope } from "${new URL("../../deploy/ack/preview-render-values.ts", import.meta.url).href}";
+export const readPreviewClaudePaseoCandidate = () => (${JSON.stringify(candidateScope)});`,
 				);
 				writeFileSync(
 					join(ack, "preview-verify.ts"),
@@ -560,7 +713,7 @@ export function servePreviewRecovery(path) {
 		},
 		helm(options) {
 			const { recovery, namespaceUid, env } = options;
-			if (candidateScope)
+			if (candidateScope || withdrawing)
 				return candidateHelm(options).catch((error) => {
 					trace({
 						adoptionFixtureError: String(error.stack ?? error)

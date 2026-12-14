@@ -12,6 +12,7 @@ import {
 	createRuntimeExecutionGrantValidatorV4,
 	createRuntimeExecutionGrantVerifierV2,
 	createRuntimeExecutionKeyRecoveryValidatorV4,
+	createWorkloadReadinessVerifierV1,
 	FakeRuntimeDriver,
 	FileRuntimeStore,
 	RuntimeHost,
@@ -56,9 +57,18 @@ import {
 	type ConversationRuntimeStateV2,
 	createConversationRuntimeV2,
 } from "./conversation-runtime.js";
+import {
+	workloadDesiredFixture,
+	workloadTestPolicy,
+} from "./kubernetes.fixture.js";
 import { previewCandidateAdoptionFixtureV1 } from "./preview-candidate-adoption.fixture.js";
+import { sessionSandboxServiceTokenV1 } from "./session-workload-adapter.js";
 import { sessionSandboxModelProjectionFixture } from "./test-support/session-sandbox-v4.js";
 import { createWecomDeploymentCoordinatorV1 } from "./wecom-deployment.js";
+import {
+	createWorkloadReadinessAuthorizationV1,
+	createWorkloadRuntimeProbeV1,
+} from "./workload-deployment.js";
 
 const keys = generateKeyPairSync("ed25519");
 const verify = createRuntimeExecutionGrantVerifierV2(
@@ -107,6 +117,321 @@ it.each(["dispatch", "renew"] as const)(
 		}
 	},
 );
+
+it.each(["dispatch", "renew"] as const)(
+	"settles an unsent %s after its last awaited route read crosses Scope expiry",
+	async (operation) => {
+		const fixture = previewCandidateAdoptionFixtureV1();
+		const entering = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		const h = harness(1, undefined, {
+			holdCandidateDecision: ({ operation }) =>
+				holdFixtureDecision(fixture, operation),
+		});
+		const grant = await h.authorize();
+		const resolve = h.resolver.getMockImplementation();
+		if (!resolve) throw new Error("Missing Runtime resolver");
+		h.resolver.mockImplementationOnce(async (input) => {
+			const route = await resolve(input);
+			expect(input.candidateBusinessDecision).toBe(true);
+			entering.resolve();
+			await proceed.promise;
+			return route;
+		});
+		const result =
+			operation === "dispatch"
+				? h.runtime.runtimeHost.dispatch(h.request(grant))
+				: h.runtime.runtimeHost.renewAuthorization?.(h.events(grant));
+		const rejected = expect(result).rejects.toMatchObject({
+			code: "RUNTIME_CANDIDATE_RENEWAL_REVOKED",
+			notSent: true,
+		});
+		try {
+			await entering.promise;
+			expect(fixture.decisions).toHaveLength(1);
+			expect(() => fixture.retire()).toThrow(
+				"PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE",
+			);
+			await expect(
+				fixture.adoption.acquire(fixture.adoption.localOwner(operation)),
+			).rejects.toThrow();
+			fixture.assumptions.time = fixture.receipt.validUntil;
+			proceed.resolve();
+			await rejected;
+			expect(h.fetcher).not.toHaveBeenCalled();
+			expect(fixture.decisions).toHaveLength(0);
+			expect(() => fixture.retire()).not.toThrow();
+		} finally {
+			proceed.resolve();
+			await h.runtime.close();
+		}
+	},
+);
+
+it.each(["confirmed", "lost"] as const)(
+	"holds a %s signed business renewal on the real deployment gate",
+	async (reply) => {
+		const fixture = previewCandidateAdoptionFixtureV1();
+		const entered = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		const h = harness(1, undefined, {
+			holdCandidateDecision: ({ operation }) =>
+				holdFixtureDecision(fixture, operation),
+		});
+		const fetch = h.fetcher.getMockImplementation();
+		if (!fetch) throw new Error("Missing Runtime transport");
+		h.fetcher.mockImplementation(async (url, init) => {
+			expect(String(url)).toMatch(/\/authorizations\/renew$/u);
+			const request = JSON.parse(String(init?.body));
+			expect(verify(request.grant).claims).toMatchObject({
+				purpose: "business",
+				operation: { id: h.claim.executionId },
+			});
+			entered.resolve();
+			await proceed.promise;
+			if (reply === "lost") throw new Error("renewal response lost");
+			return fetch(url, init);
+		});
+		const result = h.runtime.runtimeHost.renewAuthorization?.(
+			h.events(await h.authorize()),
+		);
+		const done =
+			reply === "confirmed"
+				? expect(result).resolves.toBeUndefined()
+				: expect(result).rejects.toMatchObject({ code: "RUNTIME_UNAVAILABLE" });
+		try {
+			await entered.promise;
+			expect(fixture.decisions).toHaveLength(1);
+			expect(() => fixture.retire()).toThrow(
+				"PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE",
+			);
+			await expect(
+				fixture.adoption.acquire(
+					fixture.adoption.localOwner("execution.renew"),
+				),
+			).rejects.toThrow();
+			proceed.resolve();
+			await done;
+			expect(fixture.decisions).toHaveLength(reply === "lost" ? 1 : 0);
+			if (reply === "confirmed") expect(() => fixture.retire()).not.toThrow();
+		} finally {
+			proceed.resolve();
+			await h.runtime.close();
+		}
+	},
+);
+
+it.each(["confirmed", "lost"] as const)(
+	"keeps the deployment gate occupied across an actual signed candidate readiness response: %s",
+	async (reply) => {
+		const fixture = previewCandidateAdoptionFixtureV1();
+		const h = harness(1, undefined, {
+			holdCandidateDecision: ({ operation }) =>
+				holdFixtureDecision(fixture, operation),
+		});
+		const directory = await mkdtemp(
+			join(tmpdir(), "candidate-readiness-host-"),
+		);
+		const desired = workloadDesiredFixture(2, "agent-a", "internal-only");
+		const sandbox = "01451701-1234-4321-8765-000000000001";
+		const pod = "550e8400-e29b-41d4-a716-446655440000";
+		const transport = "synthetic-candidate-readiness-proof";
+		const hostname = `sandbox-${sandbox}.${workloadTestPolicy.namespace}.svc`;
+		const workerId = "transport";
+		const issuer = "platform";
+		const credential = {
+			agentId: desired.agentId,
+			workerId,
+			workloadRevision: desired.workloadRevision,
+			fence: desired.fence,
+			imageDigest: desired.imageDigest,
+		};
+		const declaration = {
+			schemaVersion: 1 as const,
+			capabilityVersion: 1 as const,
+			operations: ["navigate" as const],
+			policy: {
+				allowedOrigins: ["https://example.test/"],
+				maxContexts: 1,
+				maxTabs: 1,
+				maxPages: 1,
+				maxViewportWidth: 320,
+				maxViewportHeight: 240,
+				maxConcurrentActions: 1,
+				maxDownloads: 0,
+				maxDownloadBytes: 0,
+				maxUploadBytes: 0,
+				maxScreenshotBytes: 0,
+				maxBrowserDurationMs: 1000,
+				maxRetainedProfileBytes: 0,
+				navigationTimeoutMs: 100,
+				actionTimeoutMs: 100,
+				requireSideEffectConfirmation: true,
+				allowUserHandoff: false,
+			},
+		};
+		const binding = {
+			agentId: desired.agentId,
+			sessionId: "session-a",
+			sessionGeneration: 1,
+			resourceFence: desired.fence,
+			workloadRevision: desired.workloadRevision,
+			imageDigest: desired.imageDigest,
+		};
+		const manifest = {
+			...desired.runtimeManifest,
+			capabilities: {
+				modelSelection: false,
+				attachments: false,
+				resultFiles: false,
+				connection: false,
+				supplementaryInstruction: false,
+				browser: declaration,
+			},
+		};
+		const driver = await FakeRuntimeDriver.open(join(directory, "driver.json"));
+		Object.assign(driver, { probeReadiness: () => driver.getCapabilities() });
+		const host = await RuntimeHost.open({
+			driver,
+			store: await FileRuntimeStore.open(join(directory, "host.json")),
+			grantValidation: { expectedIssuer: issuer },
+			readinessVerifier: createWorkloadReadinessVerifierV1({
+				binding: credential,
+				expectedIssuer: issuer,
+				publicKeys: new Map([["signing", keys.publicKey]]),
+			}),
+			runtimeDriverBinding: {
+				template: "claude",
+				path: "paseo-sdk",
+				adapter: "claude-query",
+			},
+			probeBrowserCapability: async () => ({
+				capabilityVersion: 1,
+				operations: ["navigate"],
+				provenance: {
+					browser: "chromium",
+					chromiumVersion: "153.0.8010.12",
+					playwrightVersion: "1.63.0",
+					imageDigest: desired.imageDigest,
+				},
+				conformance: {
+					schemaVersion: 1,
+					receiptId: "browser-receipt",
+					probeVersion: "browser-probe",
+					verifiedAt: new Date().toISOString(),
+					manifestDigest: desired.imageDigest,
+					evidenceHash: "b".repeat(64),
+					operations: ["navigate"],
+				},
+				binding,
+			}),
+		});
+		const app = createRuntimeHostApp({
+			host,
+			registeredPodUid: pod,
+			readinessWorkerId: workerId,
+			serviceToken: sessionSandboxServiceTokenV1(
+				transport,
+				workloadTestPolicy.namespace,
+				sandbox,
+			),
+			verifyGrant: createExecutionGrantVerifier(
+				new Map([["signing", keys.publicKey]]),
+			),
+		});
+		const entered = Promise.withResolvers<number>();
+		const proceed = Promise.withResolvers<void>();
+		const probe = createWorkloadRuntimeProbeV1({
+			namespace: workloadTestPolicy.namespace,
+			workerId,
+			authorization: createWorkloadReadinessAuthorizationV1({
+				workerId,
+				issuer,
+				keyId: "signing",
+				privateKey: keys.privateKey,
+				serviceToken: transport,
+			}),
+			async fetch(url, init) {
+				const response = await app.fetch(new Request(url, init));
+				entered.resolve(response.status);
+				await proceed.promise;
+				if (reply === "lost") throw new Error("signed readiness reply lost");
+				return response;
+			},
+		});
+		try {
+			const resolve = h.resolver.getMockImplementation();
+			if (!resolve) throw new Error("Missing Runtime resolver");
+			h.resolver.mockImplementationOnce(async (input) => {
+				expect(input.candidateBusinessDecision).toBe(true);
+				expect(input.candidateReadinessDecision).toBeDefined();
+				await probe({
+					...credential,
+					baseUrl: `http://${hostname}:${manifest.service.port}`,
+					manifest,
+					browserBinding: binding,
+					browserRelease: {
+						kind: "standard",
+						validUntil: Date.now() + 60_000,
+						candidateUserId: h.claim.actorId,
+					},
+					sessionSandboxId: sandbox,
+					registeredSessionPodUid: pod,
+					candidateReadinessDecision: input.candidateReadinessDecision,
+					signal: input.signal,
+				});
+				return resolve(input);
+			});
+			const result = h.runtime.runtimeHost.renewAuthorization?.(
+				h.events(await h.authorize()),
+			);
+			const done =
+				reply === "lost"
+					? expect(result).rejects.toThrow()
+					: expect(result).resolves.toBeUndefined();
+			expect(
+				await Promise.race([entered.promise, done.then(() => undefined)]),
+			).toBe(200);
+			expect(fixture.decisions).toHaveLength(1);
+			expect(() => fixture.retire()).toThrow(
+				"PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE",
+			);
+			await expect(
+				fixture.adoption.acquire(
+					fixture.adoption.localOwner("execution.renew"),
+				),
+			).rejects.toThrow();
+			expect(h.fetcher).not.toHaveBeenCalled();
+			proceed.resolve();
+			await done;
+			expect(fixture.decisions).toHaveLength(reply === "lost" ? 1 : 0);
+			if (reply === "confirmed") expect(() => fixture.retire()).not.toThrow();
+		} finally {
+			proceed.resolve();
+			await h.runtime.close();
+			await host.close();
+			await rm(directory, { recursive: true, force: true });
+		}
+	},
+);
+
+async function holdFixtureDecision(
+	fixture: ReturnType<typeof previewCandidateAdoptionFixtureV1>,
+	operation: string,
+) {
+	const owner = fixture.adoption.localOwner(operation);
+	const { receipt } = await fixture.adoption.acquire(owner);
+	return Object.assign(() => fixture.adoption.release(owner), {
+		assertCurrent() {
+			if (receipt.validUntil <= fixture.assumptions.time)
+				throw new ConversationRuntimeHostError(
+					"RUNTIME_CANDIDATE_RENEWAL_REVOKED",
+					true,
+					{ notSent: true },
+				);
+		},
+	});
+}
 
 function harness(
 	reconnectDelayMs = 1,
@@ -412,11 +737,28 @@ it.each([
 	["processing", "stop"],
 	["processing", "restarted-withdrawn"],
 	["processing", "restarted-authorized"],
+	["processing", "restarted-authorized-completed"],
+	["processing", "restarted-authorized-completed-lost"],
+	["processing", "restarted-authorized-expired"],
+	["processing", "restarted-authorized-dispatch"],
+	["processing", "restarted-authorized-dispatch-lost"],
 ] as const)(
 	"reconciles the original V4 %s execution with Host %s and the original Scope",
 	async (executionStatus, hostStatus) => {
 		const restart = hostStatus.startsWith("restarted-");
-		const scopeCurrent = hostStatus === "restarted-authorized";
+		const scopeCurrent = hostStatus.startsWith("restarted-authorized");
+		const completedBeforeRestore = hostStatus.startsWith(
+			"restarted-authorized-completed",
+		);
+		const lostRefusal = hostStatus === "restarted-authorized-completed-lost";
+		const expiresDuringRestore = hostStatus === "restarted-authorized-expired";
+		const dispatchOriginal = hostStatus.startsWith(
+			"restarted-authorized-dispatch",
+		);
+		const dispatchLost = hostStatus === "restarted-authorized-dispatch-lost";
+		const sentDispatch = Promise.withResolvers<void>();
+		const completeDispatch = Promise.withResolvers<void>();
+		const dispatchReplies: number[] = [];
 		const decision = restart ? previewCandidateAdoptionFixtureV1() : undefined;
 		let readAccepted: NonNullable<
 			ConversationRuntimeOptionsV2["executionKeys"]
@@ -433,11 +775,7 @@ it.each([
 							operation: string;
 						}) => {
 							if (!scopeCurrent) throw new Error("Scope withdrawn");
-							const owner = decision.adoption.localOwner(operation);
-							await decision.adoption.acquire(owner);
-							return Object.assign(() => decision.adoption.release(owner), {
-								assertCurrent() {},
-							});
+							return holdFixtureDecision(decision, operation);
 						},
 					}
 				: {}),
@@ -595,7 +933,7 @@ it.each([
 			).operations[claim.executionId]?.requestDigest;
 			if (!originalOperationDigest)
 				throw new Error("Missing durable original operation");
-			if (hostStatus === "completed") {
+			if (hostStatus === "completed" || completedBeforeRestore) {
 				const native = runtimeStore.nativeSessionRef(hostSessionRef);
 				if (!native) throw new Error("Missing original native Session");
 				const replay = driver.replayEvents.bind(driver);
@@ -625,12 +963,21 @@ it.each([
 				await host.close();
 				runtimeStore = await FileRuntimeStore.open(storePath);
 				host = await openHost();
-				readAccepted = async () => ({
-					scope: binding,
-					trustedHostSessionRef: hostSessionRef,
-					authorizationRecordId: h.record()!.authorizationRecordId,
-					selection: original.selection,
-				});
+				readAccepted = async () => {
+					// This is an awaited Store read after the final registration
+					// readback, with the original operation already accepted.
+					if (expiresDuringRestore && decision) {
+						expect(decision.decisions).toHaveLength(1);
+						expect(() => decision.retire()).toThrow();
+						decision.assumptions.time = decision.receipt.validUntil;
+					}
+					return {
+						scope: binding,
+						trustedHostSessionRef: dispatchOriginal ? null : hostSessionRef,
+						authorizationRecordId: h.record()!.authorizationRecordId,
+						selection: original.selection,
+					};
+				};
 			}
 			clock = now;
 			Object.assign(h.state, {
@@ -674,6 +1021,14 @@ it.each([
 				const request = new Request(url, init);
 				const path = new URL(request.url).pathname;
 				paths.push(path);
+				if (dispatchOriginal && path.endsWith("/turns")) {
+					const response = await app.fetch(request);
+					dispatchReplies.push(response.status);
+					sentDispatch.resolve();
+					await completeDispatch.promise;
+					if (dispatchLost) throw new Error("dispatch reply lost");
+					return response;
+				}
 				expect(path).not.toMatch(/\/authorizations\/renew$|\/turns$/u);
 				if (!scopeCurrent) expect(path).not.toMatch(/\/restore$/u);
 				if (path.includes("/events/"))
@@ -691,9 +1046,47 @@ it.each([
 					).rejects.toThrow();
 				}
 				const response = await app.fetch(request);
-				if (path.endsWith("/restore")) restoreStatuses.push(response.status);
+				if (path.endsWith("/restore")) {
+					restoreStatuses.push(response.status);
+					if (lostRefusal)
+						throw new Error("the original refusal response was lost");
+				}
 				return response;
 			});
+			if (dispatchOriginal && decision) {
+				const pending = h.runtime.runtimeHost.dispatch({
+					...h.request(await h.authorize()),
+					hostSessionRef,
+				});
+				const done = dispatchLost
+					? expect(pending).rejects.toThrow()
+					: expect(pending).resolves.toMatchObject({
+							result: { outcome: "accepted" },
+						});
+				try {
+					await Promise.race([
+						sentDispatch.promise,
+						done.then(() => {
+							throw new Error("No actual V4 dispatch");
+						}),
+					]);
+					expect(dispatchReplies).toEqual([200]);
+					expect(decision.decisions).toHaveLength(1);
+					expect(() => decision.retire()).toThrow();
+					await expect(
+						decision.adoption.acquire(
+							decision.adoption.localOwner("turn.submit"),
+						),
+					).rejects.toThrow();
+					expect(await driver.sideEffectCount()).toBe(1);
+				} finally {
+					completeDispatch.resolve();
+				}
+				await done;
+				expect(decision.decisions).toHaveLength(dispatchLost ? 1 : 0);
+				if (!dispatchLost) expect(() => decision.retire()).not.toThrow();
+				return;
+			}
 			if (restart) {
 				await expect(
 					h.runtime.runtimeHost.recoverOriginalStatus?.({
@@ -701,10 +1094,17 @@ it.each([
 						schemaVersion: 2,
 						hostSessionRef,
 					}),
-				).resolves.toMatchObject({ outcome: "found", status: "running" });
-				expect(restoreStatuses).toEqual(scopeCurrent ? [200] : []);
-				expect(decision?.decisions).toHaveLength(0);
-				expect(() => decision?.retire()).not.toThrow();
+				).resolves.toMatchObject({
+					outcome: "found",
+					status: completedBeforeRestore ? "completed" : "running",
+				});
+				expect(restoreStatuses).toEqual(
+					scopeCurrent && !expiresDuringRestore
+						? [completedBeforeRestore ? 403 : 200]
+						: [],
+				);
+				expect(decision?.decisions).toHaveLength(lostRefusal ? 1 : 0);
+				if (!lostRefusal) expect(() => decision?.retire()).not.toThrow();
 				expect(readCiphertext).toHaveBeenCalledTimes(scopeCurrent ? 1 : 0);
 				expect(await driver.sideEffectCount()).toBe(1);
 				return;

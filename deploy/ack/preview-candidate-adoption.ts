@@ -54,10 +54,19 @@ function gateFor(marker: Marker, receipt: PreviewCandidateAdoptionReceiptV1): Pr
 	};
 }
 
+function sameInstallation(left: PreviewCandidateDecisionGateV1, right: PreviewCandidateDecisionGateV1) {
+	return left.markerUid === right.markerUid && left.namespaceUid === right.namespaceUid &&
+		left.installationId === right.installationId;
+}
+
+function sameReceipt(left: PreviewCandidateDecisionGateV1, right: PreviewCandidateDecisionGateV1) {
+	return sameInstallation(left, right) && left.receiptSha256 === right.receiptSha256 &&
+		left.scopeSha256 === right.scopeSha256;
+}
+
 function previousGateDrained(state: PreviewCandidateDecisionsV1, gate: PreviewCandidateDecisionGateV1) {
 	return state.retired === true && !state.open && Object.keys(state.decisions).length === 0 &&
-		state.gate.markerUid === gate.markerUid && state.gate.namespaceUid === gate.namespaceUid &&
-		state.gate.installationId === gate.installationId && !isDeepStrictEqual(state.gate, gate);
+		sameInstallation(state.gate, gate) && !sameReceipt(state.gate, gate);
 }
 
 export function previewCandidateReleaseCoordinator(namespace: string, namespaceUid: string, kube: Kubectl, withFile: WriteFile) {
@@ -79,6 +88,12 @@ export function previewCandidateReleaseCoordinator(namespace: string, namespaceU
 		{ ...object, data: writePreviewCandidateDecisionsV1(state) },
 		path => kube(["replace", "-f", path, "-o", "json"]),
 	);
+	const create = (state: PreviewCandidateDecisionsV1) => withFile({
+		apiVersion: "v1",
+		kind: "ConfigMap",
+		metadata: { name: previewCandidateAdoptionCoordinator, namespace, ownerReferences: [owner] },
+		data: writePreviewCandidateDecisionsV1(state),
+	}, path => kube(["create", "-f", path, "-o", "json"]));
 	const marker = (): Marker => JSON.parse(kube(["get", "secret", previewCandidateAdoptionMarker, "-n", namespace, "-o", "json"]));
 	return {
 		close(current: Marker) {
@@ -89,20 +104,20 @@ export function previewCandidateReleaseCoordinator(namespace: string, namespaceU
 			let coordinatorUid: string | undefined;
 			for (let attempt = 0; attempt < 20; attempt++) {
 				const existing = get();
-				if (!existing ||
-					(!isDeepStrictEqual(existing.state.gate, gate) && !previousGateDrained(existing.state, gate)) ||
-					(coordinatorUid !== undefined && existing.object.metadata.uid !== coordinatorUid))
+				if (coordinatorUid !== undefined && existing?.object.metadata.uid !== coordinatorUid)
 					throw invalid();
-				coordinatorUid = existing.object.metadata.uid;
-				if (!existing.state.retired) {
-					try {
-						put(existing.object, { ...existing.state, open: false, retired: true });
-					} catch {
-						// A concurrent registration or lost response requires a fresh observation.
-					}
-				} else if (Object.keys(existing.state.decisions).length === 0) {
-					if (!isDeepStrictEqual(gateFor(marker(), receipt), gate)) throw invalid();
+				if (!isDeepStrictEqual(gateFor(marker(), receipt), gate)) throw invalid();
+				if (existing) coordinatorUid = existing.object.metadata.uid;
+				const bound = existing && sameReceipt(existing.state.gate, gate);
+				if (existing && !bound && !previousGateDrained(existing.state, gate)) throw invalid();
+				if (bound && existing.state.retired && Object.keys(existing.state.decisions).length === 0)
 					return;
+				try {
+					if (!existing) create({ gate, open: false, retired: true, decisions: {} });
+					else if (!bound) put(existing.object, { gate, open: false, retired: true, decisions: {} });
+					else if (!existing.state.retired) put(existing.object, { ...existing.state, open: false, retired: true });
+				} catch {
+					// A concurrent registration or lost response requires a fresh observation.
 				}
 				Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
 			}
@@ -116,22 +131,15 @@ export function previewCandidateReleaseCoordinator(namespace: string, namespaceU
 				return;
 			}
 			if (existing && Object.keys(existing.state.decisions).length) throw invalid();
-			// A closed gate for this exact version stays closed across writer retries.
-			const boundToReceipt = existing && isDeepStrictEqual(existing.state.gate, gate);
-			if (boundToReceipt && existing.state.retired) throw invalid();
+			// ResourceVersion fences the write. Only a new receipt can replace a retired gate.
+			const boundToReceipt = existing && sameReceipt(existing.state.gate, gate);
+			if (boundToReceipt && (existing.state.retired || !isDeepStrictEqual(existing.state.gate, gate)))
+				throw invalid();
 			const state = { gate, open: false, decisions: {} };
 			if (existing && !boundToReceipt) {
 				if (!previousGateDrained(existing.state, gate)) throw invalid();
 				put(existing.object, state);
-			}
-			else if (!existing) {
-				withFile({
-					apiVersion: "v1",
-					kind: "ConfigMap",
-					metadata: { name: previewCandidateAdoptionCoordinator, namespace, ownerReferences: [owner] },
-					data: writePreviewCandidateDecisionsV1(state),
-				}, path => kube(["create", "-f", path, "-o", "json"]));
-			}
+			} else if (!existing) create(state);
 			const bound = get();
 			if (!bound || !isDeepStrictEqual(bound.state, state) ||
 				!isDeepStrictEqual(gateFor(marker(), receipt), gate))
@@ -210,6 +218,7 @@ export function readPendingPreviewCandidateAdoption(
 	namespaceUid: string,
 	kube: Kubectl,
 	includeOpen = false,
+	includeRetired = false,
 ) {
 	const raw = kube(["get", "secret", previewCandidateAdoptionMarker, "-n", namespace,
 		"--ignore-not-found", "-o", "json"]);
@@ -232,8 +241,9 @@ export function readPendingPreviewCandidateAdoption(
 		if (rawCoordinator) {
 			const coordinator = readPreviewCandidateDecisionsV1(JSON.parse(rawCoordinator).data);
 			const gate = gateFor(marker, adopted);
-			if (isDeepStrictEqual(coordinator.gate, gate)) {
-				if (coordinator.retired || (coordinator.open && !includeOpen)) return undefined;
+			if (sameReceipt(coordinator.gate, gate)) {
+				if ((coordinator.retired && !includeRetired) || (coordinator.open && !includeOpen)) return undefined;
+				if (!includeRetired && !isDeepStrictEqual(coordinator.gate, gate)) throw invalid();
 			} else if (!previousGateDrained(coordinator, gate)) throw invalid();
 		}
 		return { receipt: adopted, plan: adopted, markerUid: marker.metadata.uid, markerVersion: marker.metadata.resourceVersion };

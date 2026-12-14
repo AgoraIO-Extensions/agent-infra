@@ -366,9 +366,16 @@ function unsent(error: ConversationRuntimeHostError) {
 		: error;
 }
 
+export class RuntimeExecutionKeyRestoreRefused extends ConversationRuntimeHostError {
+	constructor() {
+		super("RUNTIME_GRANT_INVALID", false);
+	}
+}
+
 async function responseFailure(
 	response: Response,
 	expectedTraceId?: string,
+	restore = false,
 ): Promise<never> {
 	let text: string;
 	try {
@@ -378,6 +385,16 @@ async function responseFailure(
 	}
 	try {
 		const parsed = ProtocolErrorV1Schema.parse(JSON.parse(text));
+		if (
+			restore &&
+			response.status === 403 &&
+			parsed.traceId === expectedTraceId &&
+			parsed.code === "RUNTIME_GRANT_INVALID" &&
+			!parsed.retryable &&
+			parsed.message ===
+				"Runtime authorization is unavailable or does not authorize this operation"
+		)
+			throw new RuntimeExecutionKeyRestoreRefused();
 		// This dispatch code is derived locally from a verified original-operation refusal.
 		if (parsed.code === "RUNTIME_NATIVE_COMMAND_AUTHORIZATION_EXPIRED")
 			return failure("RUNTIME_RESPONSE_INVALID", true);
@@ -569,9 +586,13 @@ async function post(
 		return failure("RUNTIME_UNAVAILABLE", true);
 	}
 	if (!response.ok) {
+		const restoresExecutionKey =
+			url.pathname.endsWith("/internal/runtime/v4/execution-key/restore") ||
+			url.pathname.endsWith("/internal/runtime/v5/execution-key/restore");
 		return responseFailure(
 			response,
-			readsOriginalCommand ? traceId : undefined,
+			readsOriginalCommand || restoresExecutionKey ? traceId : undefined,
+			restoresExecutionKey,
 		);
 	}
 	return response;

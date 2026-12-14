@@ -679,114 +679,131 @@ test("the real preview CLI rechecks recovery before the original first write and
 	};
 	const planWriter = { runId: "981", attempt: "3" };
 	const verifier = { runId: "982", attempt: "1" };
-	const candidateArchive = await previewCandidateArchiveFixture(
-		laneRoot,
-		terms,
-		target,
-	);
-	const files = {
-		api: {
-			"claude-paseo-candidate-binding.json": candidateArchive.candidateBinding,
-		},
-		worker: {
-			"claude-paseo-candidate-binding.json": candidateArchive.candidateBinding,
-			"browser-conformance-candidate.json": enc({
-				...terms,
-				claudePaseo: target,
-			}),
-		},
-	};
-	const candidateManifest = ["api", "worker"]
-		.flatMap((role) => {
-			const name = "agent-infra-" + role;
-			return [
-				{
-					apiVersion: "v1",
-					kind: "Secret",
-					metadata: { name: name + "-configuration", namespace },
-					data: files[role],
-				},
-				{
-					apiVersion: "apps/v1",
-					kind: "Deployment",
-					metadata: { name, namespace },
-					spec: {
-						template: {
-							spec: {
-								containers: [
-									{
-										name: "platform-" + role,
-										volumeMounts: [
-											{
-												name: role + "-configuration",
-												readOnly: true,
-												mountPath:
-													role === "api"
-														? "/app/deployment"
-														: "/var/run/agent-infra/deployment",
-											},
-										],
-										env: [
-											{
-												name:
-													role === "api"
-														? "PLATFORM_API_NATIVE_METADATA_INSTANCE_UID"
-														: "PLATFORM_WORKER_CANDIDATE_INSTANCE_UID",
-												valueFrom: { fieldRef: { fieldPath: "metadata.uid" } },
-											},
-										],
-									},
-								],
-								volumes: [
-									{
-										name: role + "-configuration",
-										secret: { secretName: name + "-configuration" },
-									},
-								],
+	async function prepareCandidate(terms) {
+		const candidateArchive = await previewCandidateArchiveFixture(
+			laneRoot,
+			terms,
+			target,
+		);
+		const files = {
+			api: {
+				"claude-paseo-candidate-binding.json":
+					candidateArchive.candidateBinding,
+			},
+			worker: {
+				"claude-paseo-candidate-binding.json":
+					candidateArchive.candidateBinding,
+				"browser-conformance-candidate.json": enc({
+					...terms,
+					claudePaseo: target,
+				}),
+			},
+		};
+		const candidateManifest = ["api", "worker"]
+			.flatMap((role) => {
+				const name = "agent-infra-" + role;
+				return [
+					{
+						apiVersion: "v1",
+						kind: "Secret",
+						metadata: { name: name + "-configuration", namespace },
+						data: files[role],
+					},
+					{
+						apiVersion: "apps/v1",
+						kind: "Deployment",
+						metadata: { name, namespace },
+						spec: {
+							template: {
+								spec: {
+									containers: [
+										{
+											name: "platform-" + role,
+											volumeMounts: [
+												{
+													name: role + "-configuration",
+													readOnly: true,
+													mountPath:
+														role === "api"
+															? "/app/deployment"
+															: "/var/run/agent-infra/deployment",
+												},
+											],
+											env: [
+												{
+													name:
+														role === "api"
+															? "PLATFORM_API_NATIVE_METADATA_INSTANCE_UID"
+															: "PLATFORM_WORKER_CANDIDATE_INSTANCE_UID",
+													valueFrom: {
+														fieldRef: { fieldPath: "metadata.uid" },
+													},
+												},
+											],
+										},
+									],
+									volumes: [
+										{
+											name: role + "-configuration",
+											secret: { secretName: name + "-configuration" },
+										},
+									],
+								},
 							},
 						},
 					},
-				},
-			].map((value) => JSON.stringify(value));
-		})
-		.join("\n---\n");
-	const adoptionPlan = {
-		plan: planWriter,
-		slot: "p2",
-		namespaceUid,
-		installationId,
-		source: inputs.source_sha,
-		scopeSha256: digest(claudePaseoScopeIdentityPayloadV1(target, terms)),
-		validUntil: terms.validUntil,
-		bindingSha256: digest(
-			Buffer.from(candidateArchive.candidateBinding, "base64"),
-		),
-		archiveSha256: digest(candidateArchive.archive),
-	};
-	const role = {
-		image: "registry.example/image@sha256:" + digest("image"),
-		assemblySha256: digest("assembly"),
-		configurationUid: installationId,
-	};
-	const receipt = {
-		...adoptionPlan,
-		schemaVersion: 1,
-		namespace,
-		clusterUid,
-		markerUid,
-		release: "agent-infra",
-		revision: 3,
-		agentId: target.agentId,
-		configurationRevision: 8,
-		runtimeRevision: 7,
-		imageDigest: target.imageDigest,
-		manifestSha256: digest(candidateManifest),
-		installed: planWriter,
-		verified: verifier,
-		scopeRelease: planWriter,
-		api: role,
-		worker: role,
-	};
+				].map((value) => JSON.stringify(value));
+			})
+			.join("\n---\n");
+		const adoptionPlan = {
+			plan: planWriter,
+			slot: "p2",
+			namespaceUid,
+			installationId,
+			source: inputs.source_sha,
+			scopeSha256: digest(claudePaseoScopeIdentityPayloadV1(target, terms)),
+			validUntil: terms.validUntil,
+			bindingSha256: digest(
+				Buffer.from(candidateArchive.candidateBinding, "base64"),
+			),
+			archiveSha256: digest(candidateArchive.archive),
+		};
+		const role = {
+			image: "registry.example/image@sha256:" + digest("image"),
+			assemblySha256: digest("assembly"),
+			configurationUid: installationId,
+		};
+		const receipt = {
+			...adoptionPlan,
+			schemaVersion: 1,
+			namespace,
+			clusterUid,
+			markerUid,
+			release: "agent-infra",
+			revision: 3,
+			agentId: target.agentId,
+			configurationRevision: 8,
+			runtimeRevision: 7,
+			imageDigest: target.imageDigest,
+			manifestSha256: digest(candidateManifest),
+			installed: planWriter,
+			verified: verifier,
+			scopeRelease: planWriter,
+			api: role,
+			worker: role,
+		};
+		return {
+			candidateArchive,
+			files,
+			candidateManifest,
+			adoptionPlan,
+			role,
+			receipt,
+		};
+	}
+	const active = await prepareCandidate(terms);
+	const expiredTerms = { ...terms, validUntil: Date.now() - 1 };
+	const expired = await prepareCandidate(expiredTerms);
 	for (const [mode, error, reads] of [
 		["ordinary", "PREVIEW_SLOT_HISTORY_INVALID", 0],
 		["occupied", "PREVIEW_RECOVERY_OCCUPIED", 1],
@@ -824,14 +841,34 @@ test("the real preview CLI rechecks recovery before the original first write and
 		["candidate-changed-scope", "PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE", 0],
 		["candidate-old-app", "PREVIEW_APP_SOURCE_UNSUPPORTED", 0],
 		["candidate-no-scope", "PREVIEW_SLOT_HISTORY_INVALID", 0],
+		["candidate-withdrawn", "", 0],
+		["candidate-expired", "", 0],
+		["candidate-withdrawal-unknown", "PREVIEW_STATE_UNAVAILABLE", 0],
 	]) {
 		const params = { ...inputs };
 		const adoption = mode.startsWith("candidate-");
-		const verified = mode === "candidate-verified" || mode === "candidate-open";
+		const withdrawing = [
+			"candidate-withdrawn",
+			"candidate-expired",
+			"candidate-withdrawal-unknown",
+		].includes(mode);
+		const verified =
+			mode === "candidate-verified" || mode === "candidate-open" || withdrawing;
+		const scopeTerms = mode === "candidate-expired" ? expiredTerms : terms;
+		const {
+			candidateArchive,
+			files,
+			candidateManifest,
+			adoptionPlan,
+			role,
+			receipt,
+		} = mode === "candidate-expired" ? expired : active;
 		const candidateScope =
-			adoption && mode !== "candidate-no-scope"
+			adoption &&
+			(!withdrawing || mode === "candidate-expired") &&
+			mode !== "candidate-no-scope"
 				? {
-						...terms,
+						...scopeTerms,
 						claudePaseo: target,
 						...(mode === "candidate-changed-scope"
 							? { userIds: ["another-user"] }
@@ -916,6 +953,7 @@ test("the real preview CLI rechecks recovery before the original first write and
 				live: currentNamespace,
 				marker: adoption ? candidateMarker : marker,
 				candidateScope,
+				withdrawing,
 				candidateInstallation: adoption
 					? {
 							...candidateArchive,
@@ -950,21 +988,30 @@ test("the real preview CLI rechecks recovery before the original first write and
 									installationId,
 									markerUid,
 									markerVersion:
-										mode === "candidate-verified"
+										mode === "candidate-verified" ||
+										(withdrawing && mode !== "candidate-withdrawal-unknown")
 											? "122"
 											: marker.metadata.resourceVersion,
 									receiptSha256:
-										mode === "candidate-verified"
+										mode === "candidate-verified" ||
+										(withdrawing && mode !== "candidate-withdrawal-unknown")
 											? digest("older receipt")
 											: previewCandidateReceiptDigest(receipt),
 									scopeSha256:
-										mode === "candidate-verified"
+										mode === "candidate-verified" ||
+										(withdrawing && mode !== "candidate-withdrawal-unknown")
 											? digest("older Scope")
 											: receipt.scopeSha256,
 								},
 								open: mode === "candidate-open",
-								retired: mode === "candidate-verified",
-								decisions: {},
+								retired: mode === "candidate-verified" || withdrawing,
+								decisions:
+									mode === "candidate-withdrawal-unknown"
+										? {
+												[namespaceUid]:
+													installationId + "." + digest("original owner"),
+											}
+										: {},
 							}),
 						}
 					: undefined,
@@ -1039,6 +1086,43 @@ test("the real preview CLI rechecks recovery before the original first write and
 			);
 			const receipt = JSON.parse(run.stdout.trim().split("\n").at(-1));
 			assert.equal(receipt.passed, !error, mode);
+			if (withdrawing) {
+				const final = trace.find((row) => row.adoptionContinuation);
+				assert.equal(
+					trace.some((row) => row.newModelMeasurement),
+					false,
+					mode,
+				);
+				if (error) {
+					assert.equal(
+						trace.some((row) => row.helmUpgrade),
+						false,
+						mode,
+					);
+					assert.equal(
+						trace.find((row) => row.adoptionFixtureFailure)?.pendingDecisions,
+						1,
+						mode,
+					);
+					continue;
+				}
+				assert.equal(receipt.revision, 4, mode);
+				assert.equal(final.registrationOpen, "false", mode);
+				assert.equal(final.retiredScope, adoptionPlan.scopeSha256, mode);
+				assert.deepEqual(
+					trace.filter((row) => row.slotPhase).map((row) => row.slotPhase),
+					[
+						"values",
+						"changing",
+						"helm-start",
+						"withdrawal-exit",
+						"withdrawal-targets",
+						"reconcile",
+					],
+					mode,
+				);
+				continue;
+			}
 			if (!error) {
 				assert.equal(receipt.revision, 3, mode);
 				assert.equal(

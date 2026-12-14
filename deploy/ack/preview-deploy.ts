@@ -462,9 +462,10 @@ export async function deployPreview(original: NodeJS.ProcessEnv): Promise<void> 
 				const candidateBytes = candidatePresent ? (await import("./private-input.ts")).privateBytesSync : undefined;
 				const originalScope = candidateBytes && realpathSync(candidateFile) === candidateFile ? candidateBytes(candidateFile) : undefined;
 				assert(!candidatePresent || originalScope, "PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID");
-				const claudePaseo = originalScope
-					? await (await import(pathToFileURL(join(checkout, "deploy/ack/preview-render-values.ts")).href))
-						.readPreviewClaudePaseoCandidate(slot, target)
+				const candidateMaterial = originalScope && await import(pathToFileURL(join(checkout, "deploy/ack/preview-render-values.ts")).href);
+				const expiredCandidateScopeSha256 = originalScope && candidateMaterial && await candidateMaterial.readExpiredPreviewClaudePaseoScope(originalScope);
+				const claudePaseo = candidateMaterial && !expiredCandidateScopeSha256
+					? await candidateMaterial.readPreviewClaudePaseoCandidate(slot, target)
 					: undefined;
 				const checkCandidate = await (async () => {
 					if (!claudePaseo || !candidateBytes) return () => {};
@@ -541,12 +542,32 @@ export async function deployPreview(original: NodeJS.ProcessEnv): Promise<void> 
 					assertMaterialsCurrent?.();
 					assertEvidenceCurrent();
 					logsReady = true;
-					readRollout(await applyPreviewHelm({ slot, env, work, namespaceUid: uid, approved, kube, helm, log: fd, assertMaterialsCurrent, checkCandidateApp }));
+					readRollout(await applyPreviewHelm({ slot, env, work, namespaceUid: uid, approved, kube, helm, log: fd, assertMaterialsCurrent, checkCandidateApp, expiredCandidateScopeSha256 }));
 					result.passed = true;
 					return;
 				}
+				const currentUid = inputs.slot !== "p1" && liveUid();
+				const withdrawing = !claudePaseo && currentUid &&
+					readPendingPreviewCandidateAdoption(namespace, currentUid, kube, true, true)?.receipt;
+				assert(!expiredCandidateScopeSha256 || withdrawing, "PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID");
 				const before = previewStatus("status", env);
 				assert("state" in before && before.slot === inputs.slot, "PREVIEW_STATUS_UNAVAILABLE");
+				if (withdrawing && !inputs.replace && !inputs.recovery && !browserSite) {
+					const uid = withdrawing.namespaceUid;
+					assert(before.state === "deployed" && before.branchSha256 === branchHash(inputs.branch) &&
+						before.revision === withdrawing.revision, "PREVIEW_CLAUDE_PASEO_WITHDRAWAL_UNAVAILABLE");
+					network ??= networkPolicyEnvironment(laneRoot, inputs.slot);
+					Object.assign(env, network);
+					assertMaterialsCurrent?.();
+					assertEvidenceCurrent();
+					restorePreviewMaterial(slot, uid);
+					logsReady = true;
+					readRollout(await applyPreviewHelm({ slot, env, work, namespaceUid: uid, approved, kube, helm, log: fd,
+						assertMaterialsCurrent, checkCandidateApp, expiredCandidateScopeSha256 }));
+					result.passed = true;
+					return;
+				}
+				assert(!expiredCandidateScopeSha256, "PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID");
 				if (before.state !== "deployed" && !continuedUid) {
 					const live = readNamespace();
 					if (live?.annotations?.[annotation("previous-uid")] && live.annotations[annotation("prepared-source")]) {

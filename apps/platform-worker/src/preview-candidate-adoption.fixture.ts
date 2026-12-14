@@ -12,6 +12,7 @@ import {
 	previewCandidateSha256,
 	writePreviewCandidateDecisionsV1,
 } from "@agent-infra/model-catalog";
+import type { PostgresConversationExecutionOptionsV1 } from "@agent-infra/platform-store";
 import {
 	type KubernetesObject,
 	KubernetesObjectApi,
@@ -19,7 +20,10 @@ import {
 } from "@kubernetes/client-node";
 import { expect } from "vitest";
 import type { WorkerKubernetesClientV1 } from "./kubernetes-client.js";
-import { createWorkerPreviewCandidateAdoptionV1 } from "./preview-candidate-adoption.js";
+import {
+	createPreviewCandidateDecisionApp,
+	createWorkerPreviewCandidateAdoptionV1,
+} from "./preview-candidate-adoption.js";
 
 // The ACK writer is a Node TypeScript entry, outside the Worker's tsc package.
 const writerModule = fileURLToPath(
@@ -66,8 +70,32 @@ const binding = {
 	imageRepository: "registry.example/agent-runtime-claude",
 } as ClaudePaseoCandidateBindingV1;
 
-export function previewCandidateAdoptionFixtureV1() {
-	const identity = claudePaseoScopeIdentityV1(binding);
+export function previewCandidateAdoptionFixtureV1(
+	input: {
+		agentId?: string;
+		userId?: string;
+		configurationRevision?: number;
+		runtimeRevision?: number;
+		validUntil?: number;
+		time?: number;
+	} = {},
+) {
+	const configurationRevision = input.configurationRevision ?? 8;
+	const runtimeRevision = input.runtimeRevision ?? 7;
+	const configured: ClaudePaseoCandidateBindingV1 = {
+		...binding,
+		target: {
+			...binding.target,
+			agentId: input.agentId ?? binding.target.agentId,
+			configurationRevision,
+		},
+		scope: {
+			...binding.scope,
+			userIds: input.userId ? [input.userId] : binding.scope.userIds,
+			validUntil: input.validUntil ?? binding.scope.validUntil,
+		},
+	};
+	const identity = claudePaseoScopeIdentityV1(configured);
 	const name = "candidate-bindings";
 	const bindingFile = Buffer.from("bound trusted fixture");
 	const config = {
@@ -121,9 +149,9 @@ export function previewCandidateAdoptionFixtureV1() {
 		release: "agent-infra",
 		revision: 3,
 		source: binding.scope.source,
-		agentId: binding.target.agentId,
-		configurationRevision: 8,
-		runtimeRevision: 7,
+		agentId: configured.target.agentId,
+		configurationRevision,
+		runtimeRevision,
 		imageDigest: image,
 		scopeSha256: identity.sha256,
 		validUntil: identity.validUntil,
@@ -207,7 +235,7 @@ export function previewCandidateAdoptionFixtureV1() {
 		roleMismatch: false,
 		markerMoved: false,
 		stale: false,
-		time: now,
+		time: input.time ?? now,
 		expireAtLastRead: false,
 		lostReplace: false,
 		conflictsBeforeWrite: 0,
@@ -294,18 +322,65 @@ export function previewCandidateAdoptionFixtureV1() {
 	const assemble = (instance: string) =>
 		createWorkerPreviewCandidateAdoptionV1({
 			client,
-			binding,
+			binding: configured,
 			bindingSha256: receipt.bindingSha256,
 			instance,
 			readCurrent: async () => ({
-				configurationRevision: assumptions.stale ? 9 : 8,
-				runtimeRevision: 7,
+				configurationRevision:
+					configurationRevision + (assumptions.stale ? 1 : 0),
+				runtimeRevision,
 			}),
 			now: () => assumptions.time,
 		});
+	const adoption = assemble(uid);
 	return {
 		receipt,
-		adoption: assemble(uid),
+		adoption,
+		async apiAdmission(beforeRelease?: () => Promise<void>) {
+			const apiModule = fileURLToPath(
+				new URL(
+					"../../platform-api/src/preview-candidate-adoption.ts",
+					import.meta.url,
+				),
+			);
+			const { createApiPreviewCandidateAdmissionV1 } = (await import(
+				apiModule
+			)) as {
+				createApiPreviewCandidateAdmissionV1(input: {
+					binding: ClaudePaseoCandidateBindingV1;
+					bindingSha256: string;
+					instance: string;
+					origin: string;
+					credential: string;
+					fetch: typeof fetch;
+				}): NonNullable<
+					PostgresConversationExecutionOptionsV1["candidateAdmission"]
+				>;
+			};
+			const credential = "c".repeat(64);
+			const app = createPreviewCandidateDecisionApp(adoption, credential);
+			return createApiPreviewCandidateAdmissionV1({
+				binding: configured,
+				bindingSha256: receipt.bindingSha256,
+				credential,
+				instance: other,
+				origin: "http://worker.test",
+				async fetch(url, init) {
+					const request = new Request(url, init);
+					if (beforeRelease) {
+						const body = await request.clone().json();
+						if (
+							typeof body === "object" &&
+							body &&
+							"action" in body &&
+							body.action === "release"
+						)
+							await beforeRelease();
+					}
+					return app.fetch(request);
+				},
+			});
+		},
 		replacement: assemble(uid),
 		assumptions,
 		get decisions() {

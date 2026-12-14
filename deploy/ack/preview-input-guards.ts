@@ -277,7 +277,9 @@ export function candidateOperations(profile: Pick<GuardProfile, "slot">): Admiss
 		validations: [validation(profile.slot, "CANDIDATE_RECORD_WRITER", `
 			(${namespaceObjectGarbageCollector()}) ||
 			(
-				(request.operation == 'CREATE' && ${deployer} && object.data['open'] == 'false' && size(object.data) == 2) ||
+				(request.operation == 'CREATE' && ${deployer} && 'gate' in object.data &&
+					object.data['open'] == 'false' && !has(object.binaryData) &&
+					(size(object.data) == 2 || (size(object.data) == 3 && 'retired' in object.data && object.data['retired'] == 'true'))) ||
 				(request.operation == 'UPDATE' && ${safeEntries} &&
 					size(object.data) <= 131 && 'gate' in object.data && object.data['open'] in ['true','false'] &&
 					(!('retired' in object.data) || (object.data['retired'] == 'true' && object.data['open'] == 'false')) &&
@@ -288,7 +290,7 @@ export function candidateOperations(profile: Pick<GuardProfile, "slot">): Admiss
 							((object.data['gate'] == oldObject.data['gate'] &&
 								(!('retired' in oldObject.data) || ('retired' in object.data && object.data['retired'] == 'true'))) ||
 								(oldObject.data['open'] == 'false' && 'retired' in oldObject.data &&
-									object.data['open'] == 'false' && !('retired' in object.data) && size(oldObject.data) == 3))) ||
+									object.data['open'] == 'false' && size(oldObject.data) == 3))) ||
 						(${worker} && object.data['gate'] == oldObject.data['gate'] && object.data['open'] == oldObject.data['open'] &&
 							(oldObject.data.all(k, k in object.data && oldObject.data[k] == object.data[k]) &&
 								oldObject.data['open'] == 'true' && size(object.data) == size(oldObject.data) + 1 &&

@@ -59,6 +59,7 @@ import {
 	createWorkerRuntimeHostClientV3,
 	createWorkerRuntimeHostClientV4,
 	createWorkerRuntimeHostClientV6,
+	RuntimeExecutionKeyRestoreRefused,
 	type WorkerExecutionKeyReaderV4,
 	type WorkerExecutionKeyReaderV6,
 	type WorkerRuntimeHostClientOptionsV1,
@@ -1786,6 +1787,8 @@ export function createConversationRuntimeV2(
 						active,
 					);
 				} catch (error) {
+					if (error instanceof RuntimeExecutionKeyRestoreRefused)
+						return "refused";
 					if (!(error instanceof ConversationRuntimeHostError)) throw error;
 					return false;
 				}
@@ -1845,6 +1848,8 @@ export function createConversationRuntimeV2(
 					} catch (error) {
 						// A terminal transition can race this read-only Key restore. The
 						// following status query is authoritative and must still reconcile it.
+						if (error instanceof RuntimeExecutionKeyRestoreRefused)
+							return "refused";
 						if (!(error instanceof ConversationRuntimeHostError)) throw error;
 						return false;
 					}
@@ -1852,6 +1857,10 @@ export function createConversationRuntimeV2(
 			}
 			return true;
 		}
+		const body = originalStatusBody(prepared);
+		let confirmedStatus:
+			| Awaited<ReturnType<typeof client.recoverStatus>>
+			| undefined;
 		if (canRestoreOriginalKey) {
 			if (prepared.target.originalStatusOnly && options.holdCandidateDecision) {
 				const claim = context.claim;
@@ -1875,10 +1884,32 @@ export function createConversationRuntimeV2(
 								current.state.originalSubmitHostSessionRef !==
 									state.originalSubmitHostSessionRef ||
 								current.state.executionStatus !== "processing" ||
-								!isDeepStrictEqual(current.route, route)
+								!isDeepStrictEqual(current.route, route) ||
+								!isDeepStrictEqual(originalStatusBody(current), body)
 							)
 								return false;
-							return restoreOriginalKey(current);
+							const restored = await restoreOriginalKey(current);
+							if (restored !== "refused") return restored;
+							const status = await candidateDecision.exit(() =>
+								client.recoverStatus(
+									{
+										...body,
+										grant: signRequest(body, authority, "session.status"),
+									},
+									active,
+								),
+							);
+							// A verified refusal leaves no installed Key. Settle it only
+							// after the same fenced operation reports completion.
+							if (
+								status.outcome !== "found" ||
+								status.status !== "completed" ||
+								status.executionId !== context.claim.executionId ||
+								status.hostSessionRef !== state.hostSessionRef
+							)
+								return false;
+							confirmedStatus = status;
+							return true;
 						},
 						(result) => result,
 					).catch((error: unknown) => {
@@ -1887,7 +1918,6 @@ export function createConversationRuntimeV2(
 				}
 			} else await restoreOriginalKey(prepared);
 		}
-		const body = originalStatusBody(prepared);
 		if (
 			state.hostSessionRef === null &&
 			authority.purpose === "control" &&
@@ -1922,10 +1952,12 @@ export function createConversationRuntimeV2(
 				unavailable("RUNTIME_ROUTE_STALE");
 			return { ...binding, schemaVersion: 2 as const };
 		}
-		const response = await client.recoverStatus(
-			{ ...body, grant: signRequest(body, authority, "session.status") },
-			active,
-		);
+		const response =
+			confirmedStatus ??
+			(await client.recoverStatus(
+				{ ...body, grant: signRequest(body, authority, "session.status") },
+				active,
+			));
 		if (context.claim.archiveRecovery?.preflightFence !== undefined) {
 			// Match the original signed route and durable operation again after the remote wait.
 			const afterProof = await prepare(request, "session.status", active);

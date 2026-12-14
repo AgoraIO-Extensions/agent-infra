@@ -45,6 +45,7 @@ type Input = {
 	assertMaterialsCurrent?: () => void;
 	assertCandidateMaterialsCurrent?: () => void;
 	checkCandidateApp?: () => Promise<void>;
+	expiredCandidateScopeSha256?: string;
 	recovery?: PreviewRecoveryTarget;
 };
 
@@ -70,7 +71,7 @@ function adoptionAssemblySha256(valuesArgs: readonly string[]) {
 	return previewCandidateSha256(JSON.stringify(recipe));
 }
 
-export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved, kube, helm, log, browserSite, assertMaterialsCurrent, assertCandidateMaterialsCurrent, checkCandidateApp, recovery }: Input, io = services) {
+export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved, kube, helm, log, browserSite, assertMaterialsCurrent, assertCandidateMaterialsCurrent, checkCandidateApp, expiredCandidateScopeSha256, recovery }: Input, io = services) {
 	const {
 		bootstrapPreviewRegistryPull, deployedPreviewRevision, measurePreviewTemplatePreflight, previewClusterInventory,
 		previewSingleAgentRelease, readPreviewClaudePaseoCandidate, renderPreviewChart, runPreviewCertificate, runPreviewNetworkPolicy, updateSlot,
@@ -186,7 +187,10 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 			throw new Error("PREVIEW_CANDIDATE_COMPATIBLE_WITHDRAWAL_REQUIRED", { cause });
 		}
 	};
-	if (pending) await assertCompatibleWithdrawal();
+	if (pending) {
+		assert(!expiredCandidateScopeSha256 || expiredCandidateScopeSha256 === pending.scope.sha256, withdrawalError);
+		await assertCompatibleWithdrawal();
+	}
 	const currentRevision = pending ? deployedPreviewRevision(slot) : undefined;
 	let pendingInstall: ClaudePaseoWithdrawal | undefined;
 	if (pending && currentRevision !== pending.revision) {
@@ -230,7 +234,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 		? await readPreviewClaudePaseoCandidate(slot, target, namespaceUid)
 		: undefined;
 	const pendingAdoption = selected !== "p1"
-		? readPendingPreviewCandidateAdoption(namespace, namespaceUid, kube, Boolean(authorized))
+		? readPendingPreviewCandidateAdoption(namespace, namespaceUid, kube, true, !authorized)
 		: undefined;
 	const freshScope = async (plan: PreviewCandidatePlan, releaseTarget = target) => {
 		assertMaterialsCurrent?.();
@@ -245,7 +249,9 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 		});
 		return scope;
 	};
-	if (pendingAdoption)
+	const withdrawing = !authorized ? pendingAdoption?.receipt : undefined;
+	assert(!expiredCandidateScopeSha256 || withdrawing || pending, withdrawalError);
+	if (pendingAdoption && !withdrawing)
 		await freshScope(pendingAdoption.plan);
 	const externalAgentAdmission = await verifyPreviewPlatformAccess({ id: selected, namespace, laneRoot: slot.laneRoot }, chart, work, env, kube);
 	const live = JSON.parse(kube(["get", "ingress", ...namespaceArgs, "-o", "json"]));
@@ -290,7 +296,51 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 			...roles,
 		};
 	};
-	if (pendingAdoption && previousScope) {
+	let verifiedWithdrawal: { revision: number; archive: string } | undefined;
+	if (withdrawing) {
+		const candidate = previousScope?.candidate;
+		const { BrowserReleaseCandidateV1Schema, claudePaseoScopeIdentityPayloadV1 } =
+			await import("../../packages/contracts/src/runtime/browser-release-adoption.ts");
+		assert(!authorized && !browserSite && !recovery && candidate?.claudePaseo && previousScope &&
+			BrowserReleaseCandidateV1Schema.safeParse(candidate).success &&
+			(!expiredCandidateScopeSha256 ||
+				expiredCandidateScopeSha256 === previewCandidateSha256(previousScope.bytes) && candidate.validUntil <= Date.now()) &&
+			candidate.claudePaseo.slot === selected && candidate.claudePaseo.clusterUid === cluster.kubeSystemUid &&
+			candidate.namespace === namespace && candidate.claudePaseo.namespaceUid === namespaceUid &&
+			candidate.claudePaseo.installationId === withdrawing.installationId &&
+			candidate.claudePaseo.agentId === withdrawing.agentId &&
+			candidate.claudePaseo.configurationRevision === withdrawing.configurationRevision &&
+			candidate.claudePaseo.imageDigest === withdrawing.imageDigest &&
+			candidate.source === withdrawing.source && candidate.validUntil === withdrawing.validUntil &&
+			String(candidate.releaseRun) === withdrawing.scopeRelease.runId &&
+			String(candidate.attempt) === withdrawing.scopeRelease.attempt, withdrawalError);
+		const { claudePaseo, ...terms } = candidate;
+		assert(previewCandidateSha256(claudePaseoScopeIdentityPayloadV1(claudePaseo, terms)) === withdrawing.scopeSha256,
+			withdrawalError);
+		verifyPreviewCandidateRecordProtection(selected, namespace, kube);
+		const revision = deployedPreviewRevision(slot);
+		const encoded = current.configuration?.worker?.["claude-paseo-candidate-binding.json"];
+		const archive = current.deploymentPreflightResults;
+		assert(revision === withdrawing.revision && isDeepStrictEqual(current, valuesAt(revision)) &&
+			current.previewSlot?.slot === selected && current.previewSlot?.sourceSha === withdrawing.source &&
+			current.previewSlot?.branch === target.source.branch &&
+			current.previewSlot?.runId === withdrawing.installed.runId && current.previewSlot?.attempt === withdrawing.installed.attempt &&
+			current.deploymentRelease?.source?.sha === withdrawing.source &&
+			typeof encoded === "string" && encoded === current.configuration?.api?.["claude-paseo-candidate-binding.json"] &&
+			previewCandidateSha256(Buffer.from(encoded, "base64")) === withdrawing.bindingSha256 &&
+			typeof archive === "string" && previewCandidateSha256(archive) === withdrawing.archiveSha256 &&
+			previewClaudePaseoBindingFromArchive(archive) === encoded, withdrawalError);
+		const manifest = manifestAt(revision);
+		assert(previewCandidateSha256(manifest.trimEnd()) === withdrawing.manifestSha256, withdrawalError);
+		verifyClaudePaseoRoleProjection(previewChartDocuments(manifest, namespace), encoded, previousScope.bytes.toString("base64"));
+		const { api, worker } = await verifyLivePreviewClaudePaseo(slot, current.deploymentRelease, namespaceUid, encoded, kube);
+		assert(isDeepStrictEqual(api, withdrawing.api) && isDeepStrictEqual(worker, withdrawing.worker), withdrawalError);
+		const file = join(work, "preview-withdrawal-original-archive");
+		writeFileSync(file, archive, { flag: "wx", mode: 0o600 });
+		verifyPreviewPreflight(slot, revision, file);
+		verifiedWithdrawal = { revision, archive };
+	}
+	if (pendingAdoption && previousScope && !withdrawing) {
 		const error = "PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE";
 		const plan = pendingAdoption.plan;
 		const installedWriter = pendingAdoption.receipt?.installed ?? plan.installation?.writer ?? plan.plan;
@@ -341,8 +391,8 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 			updateSlot("reconcile", namespace, release, mutationEnv, undefined, version, revision, undefined, evidence);
 		return { revision, sourceSha: plan.source, verificationRun: receipt?.verified ?? writer };
 	}
-	const interruptedInstall = pendingAdoption && !previousScope ? pendingAdoption.plan.installation : undefined;
-	if (pendingAdoption && !previousScope) {
+	const interruptedInstall = pendingAdoption && !previousScope && !withdrawing ? pendingAdoption.plan.installation : undefined;
+	if (pendingAdoption && !previousScope && !withdrawing) {
 		assert(interruptedInstall && !pendingAdoption.receipt && !browserSite &&
 			deployedPreviewRevision(slot) === interruptedInstall.priorRevision, "PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE");
 	}
@@ -355,7 +405,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 	let candidatePlan: PreviewCandidatePlan | undefined;
 	const render = (pending: boolean, browserSiteRevision?: number) => renderPreviewChart({
 		slot, release: target, chart, work, ingressClassName: approved.ingressClassName, skillHubEnabled: approved.skillHubEnabled,
-		postgresInitializationSecret: approved.postgresInitializationSecret, options: { expectedUid: namespaceUid, pending, candidateBinding, candidateAdoptionToken }, provenance, kube, helm,
+		postgresInitializationSecret: approved.postgresInitializationSecret, options: { expectedUid: namespaceUid, pending, candidateBinding, candidateAdoptionToken, expiredCandidateScopeSha256 }, provenance, kube, helm,
 		browserSite: pending ? undefined : fixture, browserSiteRevision,
 	});
 	const gate = async (candidate: Awaited<ReturnType<typeof render>>) => {
@@ -390,11 +440,13 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 		writeFileSync(archive, pendingInstall.archive, { flag: "wx", mode: 0o600 });
 		restoreClaudePaseoWithdrawalArchive(slot.laneRoot, selected, pendingInstall.target.sourceSha, pendingInstall.archive);
 	} else {
-		bootstrapPreviewRegistryPull(pullSecret, staged.documents, kube);
+		const installedWithdrawalArchive = withdrawing?.source === target.source.sha ? verifiedWithdrawal?.archive : undefined;
+		if (!installedWithdrawalArchive) bootstrapPreviewRegistryPull(pullSecret, staged.documents, kube);
 		assertMaterialsCurrent?.();
 		archive = await measurePreviewTemplatePreflight({
 			slot, release: target, chart: staged, work, env: mutationEnv, kube, log, assertMaterialsCurrent,
 			assertCandidateCurrent: staged.values.claudePaseoCandidate ? checkCandidate : undefined,
+			installedWithdrawalArchive,
 		});
 	}
 	if (staged.values.claudePaseoCandidate) {
@@ -458,7 +510,16 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 			AGENT_INFRA_PREVIEW_ADOPTION_MARKER_VERSION: pendingAdoption.markerVersion,
 			AGENT_INFRA_PREVIEW_CANDIDATE_RESUME_INSTALL: "true",
 		}) as string;
-	} else if (!pendingInstall) version = updateSlot("changing", namespace, release, mutationEnv) as string;
+	} else if (!pendingInstall) {
+		assertMaterialsCurrent?.();
+		checkState();
+		if (withdrawing) assert(verifiedWithdrawal?.revision === deployedPreviewRevision(slot), withdrawalError);
+		version = updateSlot("changing", namespace, release, withdrawing && pendingAdoption ? {
+			...mutationEnv,
+			AGENT_INFRA_PREVIEW_ADOPTION_MARKER_UID: pendingAdoption.markerUid,
+			AGENT_INFRA_PREVIEW_ADOPTION_MARKER_VERSION: pendingAdoption.markerVersion,
+		} : mutationEnv) as string;
+	}
 	let adoption: Omit<PreviewCandidateAdoptionReceiptV1, "markerUid"> | undefined;
 	assert(typeof version === "string" && version, invalid);
 	let verifiedRevision: number | undefined;

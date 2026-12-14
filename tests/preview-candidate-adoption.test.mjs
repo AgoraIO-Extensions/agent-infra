@@ -220,78 +220,111 @@ test("the writer closes registration and waits for the actual decision endpoint"
 	);
 });
 
-test("an old drained gate permits a verified new receipt to resume after its marker write", () => {
-	const current = structuredClone(marker);
-	let coordinator;
-	let payload;
-	const write = (value, apply) => {
-		payload = value;
-		return apply("private-fixture.json");
-	};
-	const kube = ([verb, kind]) => {
-		if (verb === "get" && kind === "secret") return JSON.stringify(current);
-		if (verb === "get" && kind === "configmap")
-			return coordinator ? JSON.stringify(coordinator) : "";
-		if (verb === "replace")
-			assert.equal(
-				payload.metadata.resourceVersion,
-				coordinator.metadata.resourceVersion,
+for (const closeBeforeOpen of [false, true])
+	test(
+		"a genuinely new receipt has its own durable gate (close first: " +
+			closeBeforeOpen +
+			")",
+		() => {
+			const current = structuredClone(marker);
+			let coordinator;
+			let payload;
+			const write = (value, apply) => {
+				payload = value;
+				return apply("private-fixture.json");
+			};
+			const kube = ([verb, kind]) => {
+				if (verb === "get" && kind === "secret") return JSON.stringify(current);
+				if (verb === "get" && kind === "configmap")
+					return coordinator ? JSON.stringify(coordinator) : "";
+				if (verb === "replace")
+					assert.equal(
+						payload.metadata.resourceVersion,
+						coordinator.metadata.resourceVersion,
+					);
+				if (verb === "create") assert.equal(coordinator, undefined);
+				const resourceVersion = String(
+					Number(coordinator?.metadata.resourceVersion ?? 0) + 1,
+				);
+				coordinator = {
+					...payload,
+					metadata: { ...payload.metadata, uid, resourceVersion },
+				};
+				return JSON.stringify(coordinator);
+			};
+			const writer = previewCandidateReleaseCoordinator(name, uid, kube, write);
+			writer.open(receipt);
+			writer.close(current);
+			assert.throws(
+				() => writer.open(receipt),
+				/PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE/u,
 			);
-		if (verb === "create") assert.equal(coordinator, undefined);
-		const resourceVersion = String(
-			Number(coordinator?.metadata.resourceVersion ?? 0) + 1,
-		);
-		coordinator = {
-			...payload,
-			metadata: { ...payload.metadata, uid, resourceVersion },
-		};
-		return JSON.stringify(coordinator);
-	};
-	const writer = previewCandidateReleaseCoordinator(name, uid, kube, write);
-	writer.open(receipt);
-	writer.close(current);
-	assert.throws(
-		() => writer.open(receipt),
-		/PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE/u,
-	);
-	assert.equal(
-		readPendingPreviewCandidateAdoption(name, uid, kube, true),
-		undefined,
+			assert.equal(
+				readPendingPreviewCandidateAdoption(name, uid, kube, true),
+				undefined,
+			);
+
+			current.metadata.resourceVersion = "70";
+			writer.close(current);
+			assert.equal(
+				readPendingPreviewCandidateAdoption(name, uid, kube, true),
+				undefined,
+			);
+			assert.throws(
+				() => writer.open(receipt),
+				/PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE/u,
+			);
+
+			const next = {
+				...receipt,
+				scopeSha256: "f".repeat(64),
+				revision: 3,
+				installed: { runId: "22", attempt: "1" },
+			};
+			current.metadata.resourceVersion = "71";
+			current.data.revision = Buffer.from("3").toString("base64");
+			current.data[previewCandidateAdoptionReceiptKey] = Buffer.from(
+				JSON.stringify(next),
+			).toString("base64");
+
+			assert.deepEqual(
+				readPendingPreviewCandidateAdoption(name, uid, kube)?.receipt,
+				next,
+			);
+			if (!closeBeforeOpen) {
+				writer.open(next);
+				assert.equal(coordinator.data.open, "true");
+				assert.equal(
+					readPendingPreviewCandidateAdoption(name, uid, kube),
+					undefined,
+				);
+				assert.deepEqual(
+					readPendingPreviewCandidateAdoption(name, uid, kube, true)?.receipt,
+					next,
+				);
+			}
+			writer.close(current);
+			assert.equal(coordinator.data.open, "false");
+			assert.equal(coordinator.data.retired, "true");
+			assert.equal(
+				JSON.parse(coordinator.data.gate).scopeSha256,
+				next.scopeSha256,
+			);
+			assert.equal(
+				readPendingPreviewCandidateAdoption(name, uid, kube, true),
+				undefined,
+			);
+			// The marker CAS was interrupted and retried. B stays retired.
+			current.metadata.resourceVersion = "72";
+			writer.close(current);
+			assert.throws(
+				() => writer.open(next),
+				/PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE/u,
+			);
+		},
 	);
 
-	const next = {
-		...receipt,
-		scopeSha256: "f".repeat(64),
-		revision: 3,
-		installed: { runId: "22", attempt: "1" },
-	};
-	current.metadata.resourceVersion = "71";
-	current.data.revision = Buffer.from("3").toString("base64");
-	current.data[previewCandidateAdoptionReceiptKey] = Buffer.from(
-		JSON.stringify(next),
-	).toString("base64");
-
-	assert.deepEqual(
-		readPendingPreviewCandidateAdoption(name, uid, kube)?.receipt,
-		next,
-	);
-	writer.close(current); // A is fully drained. B's receipt was committed, with no registration yet.
-	assert.equal(coordinator.data.open, "false");
-	writer.open(next);
-	assert.equal(coordinator.data.open, "true");
-	assert.equal(readPendingPreviewCandidateAdoption(name, uid, kube), undefined);
-	assert.deepEqual(
-		readPendingPreviewCandidateAdoption(name, uid, kube, true)?.receipt,
-		next,
-	);
-	writer.close(current);
-	assert.throws(
-		() => writer.open(next),
-		/PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE/u,
-	);
-});
-
-test("an active decision survives a permanently unknown endpoint and prevents retirement", () => {
+test("a writer requires persistent retirement before departing an unopened receipt", () => {
 	const source = JSON.parse(
 		Buffer.from(
 			marker.data[previewCandidateAdoptionReceiptKey],
@@ -308,7 +341,9 @@ test("an active decision survives a permanently unknown endpoint and prevents re
 				if (args[1] === "configmap") return "";
 				return JSON.stringify(marker);
 			},
-			() => assert.fail("an unreadable coordinator cannot be replaced"),
+			() => {
+				throw new Error("coordinator write did not persist");
+			},
 		).close(marker),
 	);
 });

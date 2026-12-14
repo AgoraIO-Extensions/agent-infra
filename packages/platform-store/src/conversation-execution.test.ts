@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { fileURLToPath } from "node:url";
 import {
 	type ConversationExecutionAuthorityV1,
 	type ConversationExecutionTransactionPortV1,
@@ -833,62 +834,120 @@ async function commandEffectCounts() {
 }
 
 describe("PostgreSQL Conversation command transaction", () => {
-	it("settles an expired candidate only after the paused real transaction rolls back", async () => {
-		await persistConformanceModelConfiguration(undefined, authority);
-		const before = await commandEffectCounts();
-		const releases: number[] = [];
-		let until = 0;
-		const { transaction, useCase } = createConversation(authority, {
-			candidateAdmission: async () => ({
+	it.each(["commit", "expire"] as const)(
+		"settles actual API and Worker registration after a paused Conversation transaction: %s",
+		async (outcome) => {
+			await persistConformanceModelConfiguration(undefined, authority);
+			const before = await commandEffectCounts();
+			const releases: number[] = [];
+			const workerFixture = fileURLToPath(
+				new URL(
+					"../../../apps/platform-worker/src/preview-candidate-adoption.fixture.ts",
+					import.meta.url,
+				),
+			);
+			const { previewCandidateAdoptionFixtureV1 } = (await import(
+				workerFixture
+			)) as {
+				previewCandidateAdoptionFixtureV1(input: {
+					agentId: string;
+					userId: string;
+					configurationRevision: number;
+					runtimeRevision: number;
+					validUntil: number;
+					time: number;
+				}): {
+					readonly decisions: string[];
+					apiAdmission(
+						callback: () => Promise<void>,
+					): Promise<
+						NonNullable<
+							PostgresConversationExecutionOptionsV1["candidateAdmission"]
+						>
+					>;
+					retire(): void;
+				};
+			};
+			const time = Date.now();
+			const until = time + (outcome === "expire" ? 4_000 : 60_000);
+			const fixture = previewCandidateAdoptionFixtureV1({
+				agentId: authority.agentId,
+				userId: authority.actorId,
 				configurationRevision: 1,
 				runtimeRevision: 1,
 				validUntil: until,
-				async release() {
-					releases.push((await commandEffectCounts()).conversations);
-				},
-			}),
-		});
-		await client`create function platform.candidate_conversation_pause() returns trigger language plpgsql as $$
-			begin perform pg_advisory_xact_lock(5559); return new; end $$`;
-		await client`create trigger candidate_conversation_pause before insert on platform.conversations
-			for each row execute function platform.candidate_conversation_pause()`;
-		const blocker = postgres(databaseUrl, { max: 1 });
-		try {
-			await blocker`select pg_advisory_lock(5559)`;
-			until = Date.now() + 1500;
-			const request = useCase.createConversation({
-				schemaVersion: 1,
-				agentId: authority.agentId,
-				idempotencyKey: "candidate-paused",
-				requestId: "candidate-paused",
-				traceId: "candidate-paused",
+				time,
 			});
-			const rejected = expect(request).rejects.toThrow();
+			const candidateAdmission = await fixture.apiAdmission(async () => {
+				releases.push((await commandEffectCounts()).conversations);
+			});
+			const { transaction, useCase } = createConversation(authority, {
+				candidateAdmission,
+			});
+			await client`create function platform.candidate_conversation_pause() returns trigger language plpgsql as $$
+			begin perform pg_advisory_xact_lock(5559); return new; end $$`;
+			await client`create trigger candidate_conversation_pause before insert on platform.conversations
+			for each row execute function platform.candidate_conversation_pause()`;
+			const blocker = postgres(databaseUrl, { max: 1 });
 			try {
-				await vi.waitFor(async () => {
-					const [state] =
-						await client`select exists(select 1 from pg_locks where locktype = 'advisory' and objid = 5559 and not granted) as waiting`;
-					expect(state?.waiting).toBe(true);
+				await blocker`select pg_advisory_lock(5559)`;
+				const request = useCase.createConversation({
+					schemaVersion: 1,
+					agentId: authority.agentId,
+					idempotencyKey: "candidate-paused",
+					requestId: "candidate-paused",
+					traceId: "candidate-paused",
 				});
-				expect(releases).toEqual([]);
-				expect(await commandEffectCounts()).toEqual(before);
-				await vi.waitFor(
-					() => expect(Date.now()).toBeGreaterThanOrEqual(until),
-					{ timeout: 3000 },
+				const completed =
+					outcome === "expire"
+						? expect(request).rejects.toThrow()
+						: expect(request).resolves.toMatchObject({ outcome: "accepted" });
+				try {
+					await vi.waitFor(async () => {
+						const [state] =
+							await client`select exists(select 1 from pg_locks where locktype = 'advisory' and objid = 5559 and not granted) as waiting`;
+						expect(state?.waiting).toBe(true);
+					});
+					expect(releases).toEqual([]);
+					expect(await commandEffectCounts()).toEqual(before);
+					expect(fixture.decisions).toHaveLength(1);
+					expect(() => fixture.retire()).toThrow(
+						"PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE",
+					);
+					await expect(
+						candidateAdmission({
+							agentId: authority.agentId,
+							actorId: authority.actorId,
+							operation: "conversation.create",
+						}),
+					).rejects.toThrow("PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE");
+					if (outcome === "expire")
+						await vi.waitFor(
+							() => expect(Date.now()).toBeGreaterThanOrEqual(until),
+							{ timeout: 4_000 },
+						);
+				} finally {
+					await blocker`select pg_advisory_unlock(5559)`;
+					await completed;
+				}
+				const expectedConversations =
+					before.conversations + (outcome === "commit" ? 1 : 0);
+				if (outcome === "expire")
+					expect(await commandEffectCounts()).toEqual(before);
+				expect((await commandEffectCounts()).conversations).toBe(
+					expectedConversations,
 				);
+				expect(releases).toEqual([expectedConversations]);
+				expect(fixture.decisions).toHaveLength(0);
+				expect(() => fixture.retire()).not.toThrow();
 			} finally {
-				await blocker`select pg_advisory_unlock(5559)`;
-				await rejected;
+				await blocker.end();
+				await transaction.close();
+				await client`drop trigger candidate_conversation_pause on platform.conversations`;
+				await client`drop function platform.candidate_conversation_pause()`;
 			}
-			expect(await commandEffectCounts()).toEqual(before);
-			expect(releases).toEqual([before.conversations]);
-		} finally {
-			await blocker.end();
-			await transaction.close();
-			await client`drop trigger candidate_conversation_pause on platform.conversations`;
-			await client`drop function platform.candidate_conversation_pause()`;
-		}
-	});
+		},
+	);
 
 	it("holds candidate admission until the actual Conversation write finishes", async () => {
 		await persistConformanceModelConfiguration(undefined, authority);

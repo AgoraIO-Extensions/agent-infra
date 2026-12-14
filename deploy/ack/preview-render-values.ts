@@ -78,7 +78,7 @@ function singleAgentTarget(record: any, source: string, digests: Map<string, str
 }
 
 type Release = { source?: { repository?: string; sha?: string; previewSlot?: string; releaseRun?: number; attempt?: number }; manifests?: unknown };
-type RenderOptions = { pending?: boolean; allowMissingNonCodex?: boolean; expectedUid?: string; candidateBinding?: string; candidateAdoptionToken?: string };
+type RenderOptions = { pending?: boolean; allowMissingNonCodex?: boolean; expectedUid?: string; candidateBinding?: string; candidateAdoptionToken?: string; expiredCandidateScopeSha256?: string };
 
 export async function previewImagePullContext(slot: PreviewInstallationSlot, release: Release) {
 	const selected = previewSlot(slot.id);
@@ -131,6 +131,16 @@ async function previewClaudePaseoCandidate(
 	return { ...scope, claudePaseo: target };
 }
 
+export async function readExpiredPreviewClaudePaseoScope(bytes: Buffer) {
+	const raw = json(bytes);
+	if (raw === null || typeof raw !== "object" || !Object.hasOwn(raw, "claudePaseo")) return;
+	const { BrowserReleaseCandidateV1Schema } = await import("../../packages/contracts/src/runtime/browser-release-adoption.ts");
+	const parsed = BrowserReleaseCandidateV1Schema.safeParse(raw);
+	assert(parsed.success && parsed.data.claudePaseo, "PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID");
+	if (parsed.data.validUntil <= Date.now())
+		return createHash("sha256").update(bytes).digest("hex");
+}
+
 export async function readPreviewClaudePaseoCandidate(slot: PreviewInstallationSlot, release: Release, expectedUid?: string) {
 	const { selected, sourceSha, lane, root, environment, digests } = await previewImagePullContext(slot, release);
 	const secrets = join(root, ".secrets", selected);
@@ -152,7 +162,15 @@ export async function renderPreviewValues(slot: PreviewInstallationSlot, release
 	const { selected, sourceSha, scope, lane, root, environment, prefix, registry, rows, digests, reference } =
 		await previewImagePullContext(slot, release);
 	const secrets = join(root, ".secrets", selected);
-	const claudePaseoCandidate = await readPreviewClaudePaseoCandidate(slot, release, options.expectedUid);
+	const { expiredCandidateScopeSha256 } = options;
+	const scopeFile = "browser-conformance-candidate.json";
+	if (expiredCandidateScopeSha256) {
+		const bytes = await readPreviewInput(secrets, "config/worker/" + scopeFile);
+		assert(await readExpiredPreviewClaudePaseoScope(bytes) === expiredCandidateScopeSha256,
+			"PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID");
+	}
+	const claudePaseoCandidate = expiredCandidateScopeSha256 ? undefined :
+		await readPreviewClaudePaseoCandidate(slot, release, options.expectedUid);
 	const images = {
 		web: reference("web"), api: reference("platform-api"), worker: reference("platform-worker"),
 		directory: reference("enterprise-directory-sync"),
@@ -220,6 +238,7 @@ export async function renderPreviewValues(slot: PreviewInstallationSlot, release
 		configuration[role] = files;
 	}
 	const worker = configuration.worker!;
+	if (expiredCandidateScopeSha256) delete worker[scopeFile];
 	const api = configuration.api!;
 	const plain = (value?: string) => Buffer.from(value ?? "", "base64").toString("utf8");
 	const candidateFile = "claude-paseo-candidate-binding.json";
