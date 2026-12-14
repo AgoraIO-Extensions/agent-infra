@@ -70,8 +70,10 @@ function registryBoundary<T>(
 }
 
 function registryInputSource(config: string, slot: PreviewSlot, env: NodeJS.ProcessEnv) {
+	const resource = slot + "-input-source";
+	let response: string;
 	try {
-		return getSecret(config, slot + "-input-source", env).data;
+		response = readSecret(config, resource, env);
 	} catch (error) {
 		const failure = error as { code?: string; stderr?: Buffer };
 		// Use only recognized kubectl diagnostics for attribution. The original
@@ -87,6 +89,8 @@ function registryInputSource(config: string, slot: PreviewSlot, env: NodeJS.Proc
 			throw new PreviewRegistryTargetFailure("input", "KUBERNETES_READ_TIMEOUT");
 		throw new PreviewRegistryTargetFailure("input", "KUBERNETES_INPUT_READ_FAILED");
 	}
+	return registryBoundary("input", "KUBERNETES_INPUT_INVALID", () =>
+		parseSecret(response, resource).data);
 }
 
 function slotPaths(slot: PreviewSlot) {
@@ -219,11 +223,19 @@ function decode(value: unknown) {
 	return bytes;
 }
 
-function getSecret(config: string, resource: string, env: NodeJS.ProcessEnv) {
-	const object = JSON.parse(client(config, ["get", "secret", resource, "-o", "json"], env));
-	check(object.type === "Opaque" && object.metadata?.namespace === control && object.metadata.name === resource &&
+function readSecret(config: string, resource: string, env: NodeJS.ProcessEnv) {
+	return client(config, ["get", "secret", resource, "-o", "json"], env);
+}
+
+function parseSecret(response: string, resource: string) {
+	const object = JSON.parse(response);
+	check(object?.type === "Opaque" && object.metadata?.namespace === control && object.metadata.name === resource &&
 		typeof object.metadata.resourceVersion === "string" && object.metadata.resourceVersion.length > 0);
 	return object;
+}
+
+function getSecret(config: string, resource: string, env: NodeJS.ProcessEnv) {
+	return parseSecret(readSecret(config, resource, env), resource);
 }
 
 function previewData(work: string, config: string, slot: PreviewSlot, env: NodeJS.ProcessEnv, registryDiagnostics = false) {

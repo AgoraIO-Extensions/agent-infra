@@ -551,6 +551,38 @@ exit 1
 	});
 }
 
+test("the Registry target CLI classifies invalid Secret responses after a successful read", (t) => {
+	const fixture = registryTargetFixture(t);
+	const kubectl = join(fixture.dir, "fake-bin", "kubectl");
+	for (const output of [
+		`{ "${diagnosticMarker}"`,
+		"null",
+		JSON.stringify({
+			type: "Opaque",
+			metadata: {
+				namespace: "agent-infra-preview-control",
+				name: diagnosticMarker,
+				resourceVersion: "7",
+			},
+			data: {},
+		}),
+	]) {
+		writeFileSync(
+			kubectl,
+			`#!/bin/sh
+printf '%s\\n' '${output}'
+printf '%s\\n' '${diagnosticMarker}' >&2
+`,
+		);
+		registryFailure(
+			fixture.invoke(),
+			"PREVIEW_REGISTRY_TARGET_FAILED stage=input reason=KUBERNETES_INPUT_INVALID",
+		);
+		assert.equal(existsSync(fixture.requests), false);
+		fixture.assertCleanFailure();
+	}
+});
+
 test("the Registry target CLI reports kubeconfig preparation and rejects malformed protected provenance", (t) => {
 	const fixture = registryTargetFixture(t);
 	registryFailure(
