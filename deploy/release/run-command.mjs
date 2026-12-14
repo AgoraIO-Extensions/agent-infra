@@ -30,5 +30,6 @@ export function runCommand(command, args, options) {
 		});
 		throw new Error(`${options.name} failed with exit status ${result.status}`);
 	}
-	return options.trimOutput === false ? result.stdout : result.stdout.trim();
+	const output = options.includeStderr ? result.stdout + result.stderr : result.stdout;
+	return options.trimOutput === false ? output : output.trim();
 }

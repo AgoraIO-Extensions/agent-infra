@@ -39,6 +39,7 @@ const job = workflow.jobs.qualify;
 const pins = [
 	"actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
 	"actions/setup-node@820762786026740c76f36085b0efc47a31fe5020",
+	"pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda",
 	"actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a",
 ];
 const stepNames = [
@@ -46,6 +47,7 @@ const stepNames = [
 	"Checkout tool source",
 	"Verify merged tool source",
 	"Set up Node.js",
+	"Set up pnpm for Paseo projection validation",
 	"Pull the exact image",
 	"Qualify FileBridge origin",
 	"Write qualification receipt",
@@ -148,10 +150,11 @@ test("the qualification workflow is a main-only linux/amd64 dispatch with read-o
 		"image",
 		"image_source_sha",
 		"role",
+		"paseo_projection",
 		"namespace",
 	]);
 	for (const [name, input] of Object.entries(inputs)) {
-		assert.equal(input.required, true, name);
+		assert.equal(input.required, name !== "paseo_projection", name);
 		assert.equal(Object.hasOwn(input, "default"), false, name);
 		assert.equal(input.type, name === "role" ? "choice" : "string", name);
 	}
@@ -170,7 +173,7 @@ test("the qualification workflow is a main-only linux/amd64 dispatch with read-o
 	assert.deepEqual(Object.keys(workflow.jobs), ["qualify"]);
 	assert.equal(
 		job.if,
-		"github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main'",
+		"github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected",
 	);
 	assert.equal(job["runs-on"], "ubuntu-24.04");
 	assert.deepEqual(job.permissions, { contents: "read", packages: "read" });
@@ -183,6 +186,7 @@ test("the qualification workflow is a main-only linux/amd64 dispatch with read-o
 		IMAGE_ROLE: "${{ inputs.role }}",
 		TARGET_NAMESPACE: "${{ inputs.namespace }}",
 		PLATFORM: "linux/amd64",
+		PASEO_PROJECTION: "${{ inputs.paseo_projection }}",
 	});
 	// Finite: every step budget fits inside the job budget.
 	assert.equal(job["timeout-minutes"], 60);
@@ -223,9 +227,16 @@ test("inputs reach scripts only as environment values and only the pull step hol
 	});
 	// Validation runs first and unconditionally; any failure skips the rest
 	// until the receipt, which only records validated inputs.
-	for (const name of stepNames.slice(0, 6))
-		assert.equal(step(name).if, undefined, name);
-	for (const name of stepNames.slice(6))
+	for (const name of stepNames.slice(0, 7)) {
+		assert.equal(
+			step(name).if,
+			name === "Set up pnpm for Paseo projection validation"
+				? "${{ inputs.paseo_projection != '' }}"
+				: undefined,
+			name,
+		);
+	}
+	for (const name of stepNames.slice(7))
 		assert.equal(
 			step(name).if,
 			"${{ always() && steps.validate.outcome == 'success' }}",
@@ -247,8 +258,12 @@ test("the workflow pulls only the exact image and never builds, tags or publishe
 		.join("\n");
 	assert.doesNotMatch(
 		scripts,
-		/\bdocker\s+(?:build|buildx|push|tag|save|load|import|commit|run|exec|compose|manifest)\b|\bbuildx\b|build-images\.mjs|custom-base-image\.mjs|\bkubectl\b|\bhelm\b|\bcurl\b|\bwget\b|\bgh\s|\b(?:npm|pnpm|npx|yarn)\b|\b(?:cosign|oras|crane|skopeo|regctl)\b/,
+		/\bdocker\s+(?:build|buildx|push|tag|save|load|import|commit|run|exec|compose|manifest)\b|\bbuildx\b|build-images\.mjs|custom-base-image\.mjs|\bkubectl\b|\bhelm\b|\bcurl\b|\bwget\b|\bgh\s|\b(?:npm|npx|yarn)\b|\b(?:cosign|oras|crane|skopeo|regctl)\b/,
 	);
+	assert.deepEqual(scripts.match(/pnpm [^\n]*/g), [
+		"pnpm --filter '@agent-infra/model-catalog...' install --frozen-lockfile --ignore-scripts",
+		"pnpm --filter '@agent-infra/model-catalog...' build",
+	]);
 	assert.deepEqual(scripts.match(/docker pull[^\n]*/g), [
 		'docker pull --platform "$PLATFORM" "$IMAGE_REFERENCE"',
 	]);
