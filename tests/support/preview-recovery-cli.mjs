@@ -871,7 +871,7 @@ export function servePreviewRecovery(path) {
 				);
 				writeFileSync(
 					join(ack, "preview-render-values.ts"),
-					`export { readExpiredPreviewClaudePaseoScope } from "${new URL("../../deploy/ack/preview-render-values.ts", import.meta.url).href}";
+					`export { previewClaudePaseoDeclarationVerifier, readExpiredPreviewClaudePaseoScope } from "${new URL("../../deploy/ack/preview-render-values.ts", import.meta.url).href}";
 export const readPreviewClaudePaseoCandidate = () => (${JSON.stringify(candidateScope)});`,
 				);
 				writeFileSync(

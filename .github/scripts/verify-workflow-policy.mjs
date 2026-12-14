@@ -40,9 +40,14 @@ const FULL_SHA_ACTION = /^[^@]+@[0-9a-f]{40}$/;
 const RUNNER_IMAGE = "ghcr.io/agoraio-extensions/agent-infra/ci-runner";
 const DEPLOY_RUNNER_DOCKERFILE = new URL("../../deploy/deploy-runner/Dockerfile", import.meta.url);
 const DEPLOY_TOOL_INSTALLER = new URL("../../deploy/ack/install-deploy-tools.sh", import.meta.url);
+const MIRROR_TOOL_INSTALLER = new URL("./install-mirror-tools.sh", import.meta.url);
 const DEPLOY_TOOL_ARCHIVES = [
   ["gh_sha", "https://github.com/cli/cli/releases/download/v2.103.3/gh_2.103.3_linux_amd64.tar.gz", "gh.tgz"],
   ["helm_diff_sha", "https://github.com/databus23/helm-diff/releases/download/v3.15.15/helm-diff-linux-amd64.tgz", "helm-diff.tgz"],
+];
+const MIRROR_TOOL_ARCHIVES = [
+  ["crane_sha", "https://github.com/google/go-containerregistry/releases/download/v0.22.1/go-containerregistry_Linux_x86_64.tar.gz", "mirror-crane.tgz"],
+  ["gh_sha", "https://github.com/cli/cli/releases/download/v2.105.0/gh_2.105.0_linux_amd64.tar.gz", "mirror-gh.tgz"],
 ];
 const RUNNER_IMAGE_PATHS = ["deploy/ci-runner/**", "deploy/deploy-runner/**", ".github/workflows/ci-runner-image.yml"];
 const RUNNER_IMAGE_STEPS = [
@@ -93,7 +98,7 @@ const RUNNER_IMAGE_STEPS = [
   },
 ];
 
-function validateDeployRunnerArchive(errors, workflows, dockerfile, installer) {
+function validateDeployRunnerArchive(errors, workflows, dockerfile, installer, mirrorInstaller) {
   const cache = "/opt/runner-action-archives";
   const repository = `${cache}/actions_upload-artifact`;
   const toolCache = "/opt/deploy-tool-archives";
@@ -102,8 +107,8 @@ function validateDeployRunnerArchive(errors, workflows, dockerfile, installer) {
     .filter((line) => line && (!line.startsWith("#") || /^#\s*[\w-]+\s*=/u.test(line)));
   const add = instructions[4];
   const source = add?.match(/^ADD --checksum=sha256:[0-9a-f]{64} --chown=0:0 --chmod=0444 https:\/\/codeload\.github\.com\/actions\/upload-artifact\/tar\.gz\/([0-9a-f]{40}) (\S+)$/u);
-  const toolAdds = DEPLOY_TOOL_ARCHIVES.map(([pin, url, name]) => {
-    const digest = installer.match(new RegExp(`^${pin}=([0-9a-f]{64})$`, "mu"))?.[1];
+  const archiveInstructions = (archives, install) => archives.map(([pin, url, name]) => {
+    const digest = install.match(new RegExp(`^${pin}=([0-9a-f]{64})$`, "mu"))?.[1];
     return digest && `ADD --checksum=sha256:${digest} --chown=0:0 --chmod=0444 ${url} ${toolCache}/${name}`;
   });
   if (!source || source[2] !== `${repository}/${source[1]}.tar.gz` ||
@@ -113,7 +118,8 @@ function validateDeployRunnerArchive(errors, workflows, dockerfile, installer) {
         "USER root",
         `RUN install -d -o root -g root -m 0555 ${cache} ${repository} ${toolCache}`,
         add,
-        ...toolAdds,
+        ...archiveInstructions(DEPLOY_TOOL_ARCHIVES, installer),
+        ...archiveInstructions(MIRROR_TOOL_ARCHIVES, mirrorInstaller),
         "USER runner",
       ])) {
     errors.push("Deploy runner image must add only the official checksum-pinned action and tool archives in their root-owned read-only caches");
@@ -447,7 +453,7 @@ const DEPLOY_PLAN_OUTPUTS = Object.fromEntries([
 
 function validatePreviewDeployment(errors, preview, writer) {
   const guarded = DEPLOY_ADMISSION + " && github.ref_protected";
-  const preparedCommand = "((inputs.command == 'deploy' && needs.prepare.result == 'success' && needs.candidate.result == 'success' && needs.namespace_source.result == 'skipped') || " +
+  const preparedCommand = "(((inputs.command == 'deploy' || inputs.command == 'sample-browser-source') && needs.prepare.result == 'success' && needs.candidate.result == 'success' && needs.namespace_source.result == 'skipped') || " +
     "(inputs.command == 'prepare-namespace' && needs.namespace_source.result == 'success' && needs.prepare.result == 'skipped' && needs.candidate.result == 'skipped') || " +
     "((inputs.command == 'destroy' || inputs.command == 'accept') && needs.prepare.result == 'skipped' && needs.candidate.result == 'skipped' && needs.namespace_source.result == 'skipped'))";
   const enabled = "contains(fromJSON('[\"p1\",\"p2\",\"p3\",\"p4\",\"p5\"]'), inputs.slot || 'p1')";
@@ -455,12 +461,12 @@ function validatePreviewDeployment(errors, preview, writer) {
   const oidcEnv = {KUBERNETES_OIDC_AUDIENCE: DEPLOY_INPUT_ENV.KUBERNETES_OIDC_AUDIENCE};
   const oidcOnly = {"id-token": "write"};
   const sitePrecheckEnv = {GH_TOKEN: DEPLOY_INPUT_ENV.GH_TOKEN, PREVIEW_SITE_PRECHECK: "${{ needs.precheck_browser_site.outputs.site_precheck }}"};
-  const deployGuard = guarded + " && " + enabled + " && inputs.command == 'deploy'";
+  const deployGuard = guarded + " && " + enabled + " && (inputs.command == 'deploy' || inputs.command == 'sample-browser-source')";
   const kubectlSetup = [TRUSTED_EXECUTOR_BOOTSTRAP, {name: "Install kubectl", run: "bash deploy/ack/install-deploy-tools.sh kubectl"}];
   const statusStep = {name: "Read preview slot status or check access", env: {...oidcEnv, PREVIEW_SLOT: "${{ inputs.slot || 'p1' }}", PREVIEW_QUERY: "${{ inputs.check_access && 'access' || 'status' }}"}, run: 'exec node deploy/ack/preview-status.ts "$PREVIEW_QUERY"'};
   const inputs = {
     slot: {description: "Preview slot", type: "choice", options: ["p1","p2","p3","p4","p5"], default: "p1"},
-    command: {description: "Preview action", type: "choice", options: ["status", "prepare-namespace", "deploy", "accept", "destroy"], default: "status", required: true},
+    command: {description: "Preview action", type: "choice", options: ["status", "prepare-namespace", "deploy", "sample-browser-source", "accept", "destroy"], default: "status", required: true},
     pi_checkpoint_sample_sha256: {description: "Approved p1 Pi checkpoint sample SHA-256 for a first accept attempt", type: "string"},
     browser_declaration: {description: "Optional browser capability JSON for the selected slot's Pi, Claude and OpenCode runtime images", type: "string"},
     branch: {description: "Repository branch for deploy or namespace preparation", type: "string"},
@@ -494,7 +500,7 @@ function validatePreviewDeployment(errors, preview, writer) {
   if (!isDeepStrictEqual(jobs?.precheck_browser_site, {
     if: deployGuard, "runs-on": DEPLOY_RUNNER, environment: "preview-inputs", "timeout-minutes": 10,
     permissions: oidcOnly, outputs: {site_precheck: "${{ steps.site.outputs.site_precheck }}"},
-    steps: [...kubectlSetup, {name: "Check the selected browser site before preparing images", id: "site", env: oidcEnv, run: "exec node deploy/ack/preview-deployment-inputs.ts precheck"}],
+    steps: [TRUSTED_EXECUTOR_BOOTSTRAP, {name: "Install kubectl and pnpm", run: "bash deploy/ack/install-deploy-tools.sh kubectl-pnpm"}, {name: "Check the selected browser site before preparing images", id: "site", env: oidcEnv, run: "exec node deploy/ack/preview-deployment-inputs.ts precheck"}],
   })) errors.push("Preview browser site must be checked read-only from trusted main before preview image writes");
   if (!isDeepStrictEqual(jobs?.namespace_source, {
     if: guarded + " && " + enabled + " && inputs.command == 'prepare-namespace'", "runs-on": "ubuntu-24.04", "timeout-minutes": 10,
@@ -529,14 +535,14 @@ function validatePreviewDeployment(errors, preview, writer) {
   const writerGuard = guarded + " && github.workflow_ref == 'AgoraIO-Extensions/agent-infra/.github/workflows/deploy-preview.yml@refs/heads/main'" + " && " + "contains(fromJSON('[\"p1\",\"p2\",\"p3\",\"p4\",\"p5\"]'), github.event.inputs.slot || 'p1')";
   const registryJob = {"runs-on": "agent-infra-mirror", environment: "internal-registry-mirror", concurrency: {group: "registry-preview-p1", queue: "max", "cancel-in-progress": false}};
   if (!isDeepStrictEqual(writer?.jobs?.ensure_images, {
-    ...registryJob, needs: "publish_inputs", if: writerGuard + " && github.event.inputs.command == 'deploy'", "timeout-minutes": mirrorMinutes.ensureJob, permissions: {packages: "read"},
+    ...registryJob, needs: "publish_inputs", if: writerGuard + " && (github.event.inputs.command == 'deploy' || github.event.inputs.command == 'sample-browser-source')", "timeout-minutes": mirrorMinutes.ensureJob, permissions: {packages: "read"},
     outputs: {attempt: "${{ steps.ensure.outputs.attempt }}"}, steps: [{...TRUSTED_EXECUTOR_BOOTSTRAP, "timeout-minutes": mirrorMinutes.source}, {name: "Install mirror tools", "timeout-minutes": mirrorMinutes.tools, run: "bash .github/scripts/install-mirror-tools.sh"}, PREVIEW_ENSURE_STEP],
   }) || !isDeepStrictEqual(writer?.jobs?.cleanup_images, {
     ...registryJob, needs: "apply", if: writerGuard + " && github.event.inputs.command == 'destroy' && github.event.inputs.confirm_slot == (github.event.inputs.slot || 'p1') && !cancelled() && needs.apply.result == 'success'",
     "timeout-minutes": 30, permissions: {}, steps: [TRUSTED_EXECUTOR_BOOTSTRAP, PREVIEW_CLEANUP_STEP],
   })) errors.push("Preview registry jobs must use the shared preview Registry queue, admitted images and the confirmed destroy result");
   if (!isDeepStrictEqual(writer?.jobs?.apply, {
-    needs: ["publish_inputs", "ensure_images"], if: "!cancelled() && needs.publish_inputs.result == 'success' && ((github.event.inputs.command == 'deploy' && needs.ensure_images.result == 'success') || github.event.inputs.command == 'prepare-namespace' || github.event.inputs.command == 'accept' || (github.event.inputs.command == 'destroy' && github.event.inputs.confirm_slot == (github.event.inputs.slot || 'p1')))",
+    needs: ["publish_inputs", "ensure_images"], if: "!cancelled() && needs.publish_inputs.result == 'success' && (((github.event.inputs.command == 'deploy' || github.event.inputs.command == 'sample-browser-source') && needs.ensure_images.result == 'success') || github.event.inputs.command == 'prepare-namespace' || github.event.inputs.command == 'accept' || (github.event.inputs.command == 'destroy' && github.event.inputs.confirm_slot == (github.event.inputs.slot || 'p1')))",
     "runs-on": DEPLOY_RUNNER, environment: "preview", "timeout-minutes": 120, permissions: DEPLOY_JOB_PERMISSIONS,
     outputs: {attempt: "${{ steps.apply.outputs.attempt }}", cleanup_images: "${{ steps.apply.outputs.cleanup_images }}"},
     steps: [...deploySetupSteps, {
@@ -552,7 +558,7 @@ function validatePreviewDeployment(errors, preview, writer) {
       GH_TOKEN: DEPLOY_INPUT_ENV.GH_TOKEN, ...oidcEnv, PREVIEW_PRIVATE_SHA: "${{ needs.publish_inputs.outputs.private_sha }}",
       PREVIEW_RELEASE: "${{ inputs.release }}",
     }, run: [
-      "set -euo pipefail", `if [[ "\${{ github.event.inputs.command == 'deploy' }}" == true && "$ENSURED_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then`,
+      "set -euo pipefail", `if [[ "\${{ (github.event.inputs.command == 'deploy' || github.event.inputs.command == 'sample-browser-source') }}" == true && "$ENSURED_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then`,
       '  echo "Rerun all jobs to ensure preview images in this writer attempt." >&2', "  exit 1", "fi", "node deploy/ack/preview-deploy.ts",
       'echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"', "",
     ].join("\n")}],
@@ -685,7 +691,7 @@ function validateDeployProduction(errors, workflows) {
     errors.push("Deploy production must run only trusted main code on the credential-free deploy runner with OIDC and separate approval");
 }
 
-export function validateWorkflowDocuments(workflows, deployRunnerDockerfile = readFileSync(DEPLOY_RUNNER_DOCKERFILE, "utf8"), deployToolInstaller = readFileSync(DEPLOY_TOOL_INSTALLER, "utf8")) {
+export function validateWorkflowDocuments(workflows, deployRunnerDockerfile = readFileSync(DEPLOY_RUNNER_DOCKERFILE, "utf8"), deployToolInstaller = readFileSync(DEPLOY_TOOL_INSTALLER, "utf8"), mirrorToolInstaller = readFileSync(MIRROR_TOOL_INSTALLER, "utf8")) {
   const errors = [];
   if (Object.keys(workflows).sort().join("\0") !== REQUIRED_WORKFLOWS.join("\0")) {
     errors.push(`Expected workflows: ${REQUIRED_WORKFLOWS.join(", ")}`);
@@ -755,7 +761,7 @@ export function validateWorkflowDocuments(workflows, deployRunnerDockerfile = re
       !isDeepStrictEqual(runnerImageJob?.steps, RUNNER_IMAGE_STEPS) ||
       referencedSecrets(JSON.stringify(runnerImageJob)).length)
     errors.push("CI runner image must publish only trusted main on a hosted runner, retain CI verification, and test the separate deployment image before push");
-  validateDeployRunnerArchive(errors, workflows, deployRunnerDockerfile, deployToolInstaller);
+  validateDeployRunnerArchive(errors, workflows, deployRunnerDockerfile, deployToolInstaller, mirrorToolInstaller);
   const refresh = workflows["pr-gate-refresh.yml"];
   const refreshJob = refresh?.jobs?.refresh;
   const refreshStep = refreshJob?.steps?.find((step) => step.name === "Rerun PR Gate of the current head");

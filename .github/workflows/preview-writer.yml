@@ -61,7 +61,7 @@ jobs:
         run: exec node deploy/ack/preview-deployment-inputs.ts
   ensure_images:
     needs: publish_inputs
-    if: github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected && github.workflow_ref == 'AgoraIO-Extensions/agent-infra/.github/workflows/deploy-preview.yml@refs/heads/main' && contains(fromJSON('["p1","p2","p3","p4","p5"]'), github.event.inputs.slot || 'p1') && github.event.inputs.command == 'deploy'
+    if: github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected && github.workflow_ref == 'AgoraIO-Extensions/agent-infra/.github/workflows/deploy-preview.yml@refs/heads/main' && contains(fromJSON('["p1","p2","p3","p4","p5"]'), github.event.inputs.slot || 'p1') && (github.event.inputs.command == 'deploy' || github.event.inputs.command == 'sample-browser-source')
     runs-on: agent-infra-mirror
     environment: internal-registry-mirror
     timeout-minutes: 135
@@ -102,7 +102,7 @@ jobs:
   apply:
     needs: [publish_inputs, ensure_images]
     if: >-
-      !cancelled() && needs.publish_inputs.result == 'success' && ((github.event.inputs.command == 'deploy' && needs.ensure_images.result == 'success') || github.event.inputs.command == 'prepare-namespace' || github.event.inputs.command == 'accept' ||
+      !cancelled() && needs.publish_inputs.result == 'success' && (((github.event.inputs.command == 'deploy' || github.event.inputs.command == 'sample-browser-source') && needs.ensure_images.result == 'success') || github.event.inputs.command == 'prepare-namespace' || github.event.inputs.command == 'accept' ||
       (github.event.inputs.command == 'destroy' && github.event.inputs.confirm_slot == (github.event.inputs.slot || 'p1')))
     runs-on: agent-infra-deploy
     environment: preview
@@ -142,7 +142,7 @@ jobs:
           PREVIEW_RELEASE: ${{ inputs.release }}
         run: |
           set -euo pipefail
-          if [[ "${{ github.event.inputs.command == 'deploy' }}" == true && "$ENSURED_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then
+          if [[ "${{ (github.event.inputs.command == 'deploy' || github.event.inputs.command == 'sample-browser-source') }}" == true && "$ENSURED_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then
             echo "Rerun all jobs to ensure preview images in this writer attempt." >&2
             exit 1
           fi

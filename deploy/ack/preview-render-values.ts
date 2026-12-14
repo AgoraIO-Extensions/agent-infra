@@ -5,7 +5,7 @@ import { join, sep } from "node:path";
 import { privateBytes } from "./private-input.ts";
 import { loadPreviewLane, type PreviewInstallationSlot } from "./preview-installation.ts";
 import { installedManifestImages } from "./preview-release.ts";
-import { matchesInstalledPreviewSlot, previewSlot } from "./preview-slot.ts";
+import { matchesInstalledPreviewSlot, matchesPreviewCandidateInstallation, previewSlot } from "./preview-slot.ts";
 
 const templateIds = ["codex", "claude", "opencode", "pi"];
 const roles = ["api", "worker"] as const;
@@ -113,7 +113,47 @@ export async function previewImagePullContext(slot: PreviewInstallationSlot, rel
 	return { selected, sourceSha, scope, lane, root, environment, prefix, registry, rows, digests, reference };
 }
 
-async function previewClaudePaseoCandidate(
+export function projectPreviewRoleConfiguration(
+	text: string,
+	role: typeof roles[number],
+	tokens: Readonly<Record<string, string>>,
+	scope: string,
+	digests: ReadonlyMap<string, string>,
+) {
+	const transport = "/*@@IMAGE_CODEX_TRANSPORT@@*/";
+	assert(role === "api" || !text.includes(transport), "PREVIEW_RENDER_BINDING_INVALID");
+	const result = projectPreviewPlacementTokens(text, tokens).replaceAll(transport, "").replaceAll("/*@@IMAGE_BINDINGS@@*/", "")
+		.replaceAll("@@IMAGE_PREVIEW_PATH@@", scope)
+		.replaceAll("@@IMAGE_REGISTRY_ENDPOINT@@", "https://ghcr.io")
+		.replaceAll("@@IMAGE_REGISTRY_PREFIX@@", "ghcr.io")
+		.replace(/@@IMAGE_(CODEX|CLAUDE|OPENCODE|PI|WORKER|RUNTIME_HOST)_DIGEST@@/gu, (_, name: keyof typeof imageNames) => {
+			const digest = digests.get(imageNames[name]);
+			assert(digest, "PREVIEW_RENDER_BINDING_INVALID");
+			return digest;
+		});
+	assert(!result.includes("@@IMAGE_") && !result.includes("@@AGENT_INFRA_"), "PREVIEW_RENDER_BINDING_INVALID");
+	return result;
+}
+
+export function projectPreviewPlacementTokens(text: string, tokens: Readonly<Record<string, string>>) {
+	const result = text.replace(/@@(AGENT_INFRA_[A-Z_]+)@@/gu, (_, name) => {
+		assert(Object.hasOwn(tokens, name) && tokens[name], "PREVIEW_RENDER_BINDING_INVALID");
+		return tokens[name]!;
+	});
+	assert(!result.includes("@@AGENT_INFRA_"), "PREVIEW_RENDER_BINDING_INVALID");
+	return result;
+}
+
+export function inlinePreviewWorkerNetwork(network: string, readCapacity: () => unknown) {
+	const capacityImport = "import sessionCapacity from './session-capacity.json' with { type: 'json' };";
+	if (!network.startsWith(capacityImport + "\n")) return network;
+	const config = readCapacity() as Record<string, unknown>;
+	assert(config?.schemaVersion === 1, "PREVIEW_RENDER_NETWORK_INVALID");
+	const { modelEgress, dnsEgress, workspaceSnapshotEgress } = config;
+	return "const sessionCapacity = " + JSON.stringify({ modelEgress, dnsEgress, workspaceSnapshotEgress }) + ";" + network.slice(capacityImport.length);
+}
+
+export async function previewClaudePaseoCandidate(
 	raw: unknown, input: { slot: string; clusterUid: string; namespace: string; installationId?: string; namespaceUid?: string;
 		source: string; releaseRun?: number; attempt?: number; imageDigest?: string }, now = Date.now(),
 ) {
@@ -125,10 +165,18 @@ async function previewClaudePaseoCandidate(
 	const scope = parsed.data;
 	const target = parsed.data.claudePaseo;
 	assert(scope.namespace === input.namespace && scope.source === input.source && scope.validUntil > now &&
-		target.slot === input.slot && target.clusterUid === input.clusterUid && target.installationId === input.installationId &&
-		target.namespaceUid === input.namespaceUid && scope.releaseRun === input.releaseRun && scope.attempt === input.attempt &&
+		matchesPreviewCandidateInstallation(target, input) && scope.releaseRun === input.releaseRun && scope.attempt === input.attempt &&
 		target.imageDigest === input.imageDigest && new Set(scope.userIds).size === scope.userIds.length, invalid);
 	return { ...scope, claudePaseo: target };
+}
+
+export async function previewClaudePaseoDeclarationVerifier() {
+	const { BrowserCapabilityDeclarationV1Schema } = await import("../../packages/contracts/src/runtime/browser-capability.ts");
+	return (value: unknown, expected: string) => {
+		const declaration = BrowserCapabilityDeclarationV1Schema.safeParse(JSON.parse(typeof value === "string" && value ? value : "null"));
+		assert(declaration.success && createHash("sha256").update(JSON.stringify(declaration.data)).digest("hex") === expected,
+			"PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID");
+	};
 }
 
 export async function readExpiredPreviewClaudePaseoScope(bytes: Buffer) {
@@ -187,23 +235,11 @@ export async function renderPreviewValues(slot: PreviewInstallationSlot, release
 		AGENT_INFRA_INSTALLATION_ID: installed.installationId,
 	};
 	const encode = (bytes: Buffer, role?: typeof roles[number]) => {
-		let text = bytes.toString("utf8");
+		const text = bytes.toString("utf8");
 		if (!text.includes("@@AGENT_INFRA_") && !(role && text.includes("@@IMAGE_"))) return bytes.toString("base64");
-		text = text.replace(/@@(AGENT_INFRA_[A-Z_]+)@@/gu, (_, name) => {
-			assert(Object.hasOwn(tokens, name) && tokens[name], "PREVIEW_RENDER_BINDING_INVALID");
-			return tokens[name]!;
-		});
-		if (role) {
-			const transport = "/*@@IMAGE_CODEX_TRANSPORT@@*/";
-			assert(role === "api" || !text.includes(transport), "PREVIEW_RENDER_BINDING_INVALID");
-			text = text.replaceAll(transport, "").replaceAll("/*@@IMAGE_BINDINGS@@*/", "")
-				.replaceAll("@@IMAGE_PREVIEW_PATH@@", scope)
-				.replaceAll("@@IMAGE_REGISTRY_ENDPOINT@@", "https://ghcr.io")
-				.replaceAll("@@IMAGE_REGISTRY_PREFIX@@", "ghcr.io")
-				.replace(/@@IMAGE_(CODEX|CLAUDE|OPENCODE|PI|WORKER|RUNTIME_HOST)_DIGEST@@/gu, (_, name: keyof typeof imageNames) => digests.get(imageNames[name])!);
-		}
-		assert(!text.includes("@@AGENT_INFRA_") && !(role && text.includes("@@IMAGE_")), "PREVIEW_RENDER_BINDING_INVALID");
-		return Buffer.from(text).toString("base64");
+		const result = role ? projectPreviewRoleConfiguration(text, role, tokens, scope, digests) : projectPreviewPlacementTokens(text, tokens);
+		assert(!result.includes("@@AGENT_INFRA_"), "PREVIEW_RENDER_BINDING_INVALID");
+		return Buffer.from(result).toString("base64");
 	};
 
 	const manifest = json<{ items: Record<string, { type?: string; keep?: boolean; keys: Record<string, string> }> }>(await readPreviewInput(secrets, "secrets.json"));
@@ -264,15 +300,8 @@ export async function renderPreviewValues(slot: PreviewInstallationSlot, release
 			api[targetFile] = worker[targetFile] = Buffer.from(target.agentId).toString("base64");
 		}
 	}
-	const capacityImport = "import sessionCapacity from './session-capacity.json' with { type: 'json' };";
-	const network = plain(worker["worker-network.mjs"]);
-	if (network.startsWith(capacityImport + "\n")) {
-		const capacity = json(plain(worker["session-capacity.json"]));
-		assert(capacity?.schemaVersion === 1, "PREVIEW_RENDER_NETWORK_INVALID");
-		const { modelEgress, dnsEgress, workspaceSnapshotEgress } = capacity;
-		const inline = JSON.stringify({ modelEgress, dnsEgress, workspaceSnapshotEgress });
-		worker["worker-network.mjs"] = Buffer.from("const sessionCapacity = " + inline + ";" + network.slice(capacityImport.length)).toString("base64");
-	}
+	if (worker["worker-network.mjs"]) worker["worker-network.mjs"] = Buffer.from(
+		inlinePreviewWorkerNetwork(plain(worker["worker-network.mjs"]), () => json(plain(worker["session-capacity.json"])))).toString("base64");
 	const templates = new Set(templateIds.map(id => reference("agent-runtime-" + id)));
 	const workerText = plain(worker["configuration.mjs"]);
 	const apiText = plain(api["configuration.mjs"]);

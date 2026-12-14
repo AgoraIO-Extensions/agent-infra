@@ -307,16 +307,24 @@ export function candidateOperations(profile: Pick<GuardProfile, "slot">): Admiss
 	};
 }
 
-function resources(profile: GuardProfile): AdmissionSpec {
-	const { slot, host, ingressClass, issuer, storageClass } = profile;
+export function previewResourceScope(profile: GuardProfile, sampling = true): AdmissionSpec {
+	const { slot, host, ingressClass, issuer, storageClass, releasePrefix } = profile;
 	const namespace = namespaceFor(slot);
 	const resource = "request.resource.resource";
+	const sampleName = "^preview-source-[0-9a-f]{32}$";
+	const sample = `${target}.metadata.name.matches('${sampleName}')`;
+	const sampleLabel = annotation + "preview-source-sample";
 	const qualifiedHost = (name: string) => `(${name} == '${host}' || ${name}.endsWith('.${host}'))`;
 	return {
 		matchConstraints: {
 			resourceRules: [
 				rule([""], ["pods", "services", "persistentvolumeclaims"], currentWrite),
 				rule([""], ["secrets"], lifecycle),
+				...(sampling ? [
+					rule([""], ["configmaps"], lifecycle),
+					rule([""], ["pods"], ["DELETE"]),
+					rule(["networking.k8s.io"], ["networkpolicies"], lifecycle),
+				] : []),
 				rule(["networking.k8s.io"], ["ingresses"], currentWrite),
 				rule(["cert-manager.io"], ["certificates"], currentWrite),
 			],
@@ -324,12 +332,41 @@ function resources(profile: GuardProfile): AdmissionSpec {
 		matchConditions: [
 			condition(
 				"selected-workloads",
-				`request.namespace == '${namespace}' && (${resource} in ['pods','secrets'] || ` +
+				`request.namespace == '${namespace}' && ` + (sampling ? `((${resource} in ['pods','configmaps','networkpolicies'] && ${sample}) || ` +
+					`(!(${resource} in ['configmaps','networkpolicies']) && ` : '') + `(${resource} in ['pods','secrets'] || ` +
 					`(${resource} == 'persistentvolumeclaims' && request.operation == 'CREATE') || ${active} || ` +
-					`request.userInfo.username.startsWith('system:serviceaccount:${namespace}:'))`,
+					`request.userInfo.username.startsWith('system:serviceaccount:${namespace}:'))` + (sampling ? '))' : ''),
 			),
 		],
 		validations: [
+			...(sampling ? [validation(slot, "SOURCE_SAMPLE_SCOPE", `
+				!(${resource} in ['pods','configmaps','networkpolicies']) || !(${sample}) ||
+				(${active} && has(${target}.metadata.labels) &&
+				 has(${target}.metadata.annotations) &&
+				 ${target}.metadata.labels['${sampleLabel}'] == ${target}.metadata.name &&
+				 ${target}.metadata.annotations['${annotation}source-sample-binding'].matches('^[0-9a-f]{64}$') &&
+				 ${target}.metadata.annotations['${annotation}source-sample-expires-at'].matches('^[0-9TZ:.-]{20,24}$')) ||
+				(request.operation == 'DELETE' && has(namespaceObject.metadata.deletionTimestamp) &&
+				 request.userInfo.username in ['system:serviceaccount:kube-system:namespace-controller',
+				  'system:serviceaccount:kube-system:generic-garbage-collector','system:kube-controller-manager'])
+			`),
+			validation(slot, "SOURCE_SAMPLE_POD", `
+				request.operation == 'DELETE' || ${resource} != 'pods' || !(${sample}) ||
+				(has(object.spec.automountServiceAccountToken) && !object.spec.automountServiceAccountToken &&
+				 has(object.spec.activeDeadlineSeconds) && object.spec.activeDeadlineSeconds <= 120 &&
+				 object.spec.restartPolicy == 'Never' &&
+				 (!has(object.spec.initContainers) || size(object.spec.initContainers) == 0) &&
+				 size(object.spec.containers) == 1 &&
+				 object.spec.containers.all(c, c.name == 'source-sample' &&
+				 c.image.startsWith('${releasePrefix}/agent-runtime-') && c.image.matches('@sha256:[0-9a-f]{64}$') &&
+				 c.command == ['/usr/local/bin/node','/probe/probe.ts','/probe/probe.json'] &&
+				 (!has(c.env) || size(c.env) == 0) && (!has(c.envFrom) || size(c.envFrom) == 0)) &&
+				 size(object.spec.volumes) == 1 && object.spec.volumes.all(v, v.name == 'probe' &&
+				 has(v.configMap) && v.configMap.name == object.metadata.name) &&
+				 (request.operation != 'CREATE' ||
+				  (has(object.spec.schedulingGates) && size(object.spec.schedulingGates) == 1 &&
+				   object.spec.schedulingGates[0].name == '${annotation}source-sample')))
+			`)] : []),
 			validation(
 				slot,
 				"ACCEPT_RECEIPT_WRITER",
@@ -344,7 +381,7 @@ function resources(profile: GuardProfile): AdmissionSpec {
 				slot,
 				"POD_VOLUMES",
 				`
-				${resource} != 'pods' || !has(object.spec.volumes) || object.spec.volumes.all(v,
+				${sampling ? "request.operation == 'DELETE' || " : ''}${resource} != 'pods' || !has(object.spec.volumes) || object.spec.volumes.all(v,
 				has(v.emptyDir) || has(v.secret) || has(v.configMap) || has(v.projected) ||
 				has(v.downwardAPI) || has(v.persistentVolumeClaim))
 			`,
@@ -470,7 +507,7 @@ export function installationObjects(profile: GuardProfile, sourceData: Fields, n
 	const policies = Object.entries({
 		creator: creator(profile),
 		"deploy-scope": deployment(profile),
-		"resource-scope": resources(profile),
+		"resource-scope": previewResourceScope(profile),
 		"candidate-marker": candidateMarker(profile),
 		"candidate-operations": candidateOperations(profile),
 		"log-secrets": logAdmission(slot),
@@ -508,7 +545,7 @@ export function installationObjects(profile: GuardProfile, sourceData: Fields, n
 		role(slot + "-input-publisher", control, [namedSecret(source, ["get"]), namedSecret(input, ["get", "patch"])]),
 		role(slot + "-input-reader", control, [namedSecret(input, ["get"])]),
 		role(backup, control, [namedSecret(backup, ["get", "update"])]),
-		role(slot + "-log-writer", log, [permission("", ["secrets"], ["create"])]),
+		role(slot + "-log-writer", log, [permission("", ["secrets"], ["create", "get"])]),
 		role(deployer, undefined, [
 			permission(
 				"",

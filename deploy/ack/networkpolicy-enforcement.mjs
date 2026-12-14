@@ -1229,6 +1229,12 @@ function effectiveWorkerNetworkConfig(projected, environment) {
 	return config;
 }
 
+/** Reuses the deployed projection for the named network module, without reading Worker secrets. */
+export function projectNamedWorkerNetworkConfigV1(network, worker, namespace) {
+	const environment = workerNetworkEnvironmentV1(worker, namespace);
+	return effectiveWorkerNetworkConfig(projectWorkerNetworkInputs(Buffer.from(network), environment, false), environment);
+}
+
 /** The Worker pod labels, rendered Deployment selector and every Service that selects the Worker. */
 function workerSelectors(rendered) {
 	const podLabels = rendered.worker.spec?.template?.metadata?.labels ?? {};

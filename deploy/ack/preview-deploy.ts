@@ -25,6 +25,7 @@ import { admitPreviewRecovery } from "./preview-recovery.ts";
 import { bootstrapBranchHash, readDestroyTarget } from "./preview-release.ts";
 import { acceptPreviewPiCheckpointIfSelected } from "./preview-pi-checkpoint-accept.ts";
 import { previewNamespace, previewSlot, type PreviewSlot } from "./preview-slot.ts";
+import type { samplePreviewBrowserSources } from "./preview-source-run.ts";
 import { completedAttempt, updateSlot } from "./preview-slot-writer.ts";
 import { main as previewStatus, previewRun, previewSource } from "./preview-status.ts";
 import { checkoutSource } from "./source-checkout.ts";
@@ -33,7 +34,7 @@ import { stepErrorCodes, stepErrorCodesText } from "./step-error-codes.ts";
 const repository = "AgoraIO-Extensions/agent-infra";
 const gitSha = /^[a-f0-9]{40}$/u;
 const branchHash = (branch: string) => createHash("sha256").update(branch).digest("hex");
-export type Inputs = { slot: PreviewSlot } & ({ command: "deploy"; branch: string; sourceSha: string; replace: boolean; recovery?: PreviewRecoveryTarget } | { command: "prepare-namespace"; branch: string; sourceSha: string } | { command: "destroy" } | { command: "accept"; checkpoint?: string });
+export type Inputs = { slot: PreviewSlot } & ({ command: "deploy"; branch: string; sourceSha: string; replace: boolean; recovery?: PreviewRecoveryTarget } | { command: "prepare-namespace"; branch: string; sourceSha: string } | { command: "sample-browser-source"; branch: string; sourceSha: string } | { command: "destroy" } | { command: "accept"; checkpoint?: string });
 
 type NetworkPolicyEnvironment = {
 	AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE: string;
@@ -90,6 +91,12 @@ export function previewCommand(env: NodeJS.ProcessEnv): Inputs {
 	if (inputs?.command === "prepare-namespace") {
 		assert([undefined, false, "false"].includes(inputs.replace) && !inputs.confirm_slot, "PREVIEW_NAMESPACE_PREPARE_INVALID");
 		return { slot, command: "prepare-namespace", ...previewSource(inputs.branch, inputs.source_sha) };
+	}
+	if (inputs?.command === "sample-browser-source") {
+		assert([undefined, false, "false"].includes(inputs.replace) && !inputs.confirm_slot &&
+			!inputs.recovery_target && !inputs.pi_checkpoint_sample_sha256 && ![true, "true"].includes(inputs.check_access),
+			"PREVIEW_SOURCE_SAMPLING_INPUT_INVALID");
+		return { slot, command: "sample-browser-source", ...previewSource(inputs.branch, inputs.source_sha) };
 	}
 	assert(inputs?.command === "deploy", "PREVIEW_COMMAND_INVALID");
 	assert([undefined, false, true, "false", "true"].includes(inputs.replace), "PREVIEW_REPLACE_INPUT_INVALID");
@@ -255,7 +262,13 @@ export function verifyPreviewEvidenceNamespace(evidenceFile: string, slot: Previ
 	}
 }
 
-export async function deployPreview(original: NodeJS.ProcessEnv): Promise<void> {
+type PreviewWriterIo = {
+	checkout?: PreviewAppSourceIo["checkout"];
+	kube?: (args: string[], input?: string) => string;
+	samplingNetwork?: Parameters<typeof samplePreviewBrowserSources>[0]["external"];
+};
+
+export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWriterIo = {}): Promise<void> {
 	const inputs = previewCommand(original);
 	const dispatch = dispatchSha(original)!;
 	const namespace = previewNamespace(inputs.slot);
@@ -273,9 +286,9 @@ export async function deployPreview(original: NodeJS.ProcessEnv): Promise<void> 
 	const result: { slot: PreviewSlot; command: string; passed: boolean; executor: PreviewExecutor; appModules?: string[]; revision?: number; sourceSha?: string; logParts?: number; accept?: PreviewAcceptance; piCheckpointPodLoss?: { boundary: "midturn" | "after-confirm"; deletion: "accepted" }; state?: "destroyed" | "empty" | "namespace-prepared" | "replacement-prepared"; namespace?: string; namespaceUid?: string; errorCodes?: string[] } = {
 		slot: inputs.slot, command: inputs.command, passed: false, executor: { dispatchSha: dispatch, sha: dispatch, relation: "dispatch" },
 	};
-	const kube = (args: string[], input?: string) => execFileSync("kubectl",
+	const kube = io.kube ?? ((args: string[], input?: string) => execFileSync("kubectl",
 		["--kubeconfig", config!, "--request-timeout=30s", ...args], { input, env: original, encoding: "utf8",
-			timeout: 60_000, maxBuffer: 32 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"] }).trim();
+			timeout: 60_000, maxBuffer: 32 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"] }).trim());
 	try {
 		config = slotKubeconfig(work, original);
 		if (inputs.command === "prepare-namespace") {
@@ -294,6 +307,33 @@ export async function deployPreview(original: NodeJS.ProcessEnv): Promise<void> 
 			"PREVIEW_TARGET_INVALID");
 		const checkout = join(work, "main");
 		const releaseFile = join(work, "release.json");
+		const filters = ["--filter", "@agent-infra/platform-core...", "--filter", "@agent-infra/agent-runtime...",
+			"--filter", "@agent-infra/model-catalog...", "--filter", "@agent-infra/image-registry..."];
+		const buildPreflight = (cwd: string, env: NodeJS.ProcessEnv) => {
+			const options = { env, cwd, timeout: 15 * 60_000 };
+			loggedChild(log, fd, "pnpm", ["install", "--frozen-lockfile", "--ignore-scripts", "--filter", ".", "--filter", "@agent-infra/platform-worker", ...filters], options);
+			loggedChild(log, fd, "pnpm", [...filters, "run", "build"], options);
+		};
+		if (inputs.command === "sample-browser-source") {
+			verifyPreparationSource(inputs.branch, inputs.sourceSha, original);
+			const checkoutCommit = io.checkout ?? checkoutSource;
+			checkoutCommit(original.GITHUB_SHA!, checkout);
+			const app = selectPreviewAppSource(inputs.sourceSha, checkout, work, original, { ...previewAppSourceIo, checkout: checkoutCommit });
+			writeRelease(releaseFile, original.PREVIEW_RELEASE ?? "", inputs.branch, inputs.sourceSha, lane.images, inputs.slot);
+			buildPreflight(checkout, original);
+			const { samplePreviewBrowserSources } = await import(pathToFileURL(join(checkout, "deploy/ack/preview-source-run.ts")).href);
+			const { inputs: requested } = JSON.parse(readFileSync(original.GITHUB_EVENT_PATH!, "utf8"));
+			const receipt = await samplePreviewBrowserSources({
+				slot, app: app.root, release: JSON.parse(readFileSync(releaseFile, "utf8")), executor: dispatch, kube,
+				run: previewRun(original.GITHUB_RUN_ID, original.GITHUB_RUN_ATTEMPT),
+				runner: original.RUNNER_NAME, runnerEnvironment: original.RUNNER_ENVIRONMENT,
+				browserDeclaration: requested.browser_declaration,
+				external: io.samplingNetwork,
+				journal: (entry: object) => appendFileSync(fd, JSON.stringify(entry) + "\n"),
+			});
+			Object.assign(result, { sourceSha: inputs.sourceSha, namespace, namespaceUid: receipt.namespaceUid, passed: true });
+			return;
+		}
 		const env: NodeJS.ProcessEnv = {
 			...original, PREVIEW_SLOT: inputs.slot, GITHUB_WORKSPACE: checkout, AGENT_INFRA_KUBECONFIG: config,
 			AGENT_INFRA_RELEASE_FILE: releaseFile,
@@ -446,13 +486,9 @@ export async function deployPreview(original: NodeJS.ProcessEnv): Promise<void> 
 				await verifyPreviewSlotMaterial(slot, approved.messagingEnabled);
 				appendFileSync(fd, "check release images\n");
 				await verifyPreviewPullImages(slot, target, { postgresImage: approved.postgresImage });
-				const filters = ["--filter", "@agent-infra/platform-core...", "--filter", "@agent-infra/agent-runtime...",
-					"--filter", "@agent-infra/model-catalog...", "--filter", "@agent-infra/image-registry..."];
-				const dependency = (args: string[], cwd: string) => loggedChild(log, fd, "pnpm", args, { env, cwd, timeout: 15 * 60_000 });
 				// The App source modules import their own source's packages.
 				for (const cwd of new Set([checkout, app.root])) {
-					dependency(["install", "--frozen-lockfile", "--ignore-scripts", "--filter", ".", "--filter", "@agent-infra/platform-worker", ...filters], cwd);
-					dependency([...filters, "run", "build"], cwd);
+					buildPreflight(cwd, env);
 				}
 				// Each script joins the result once it loads, so a later refusal still lists the earlier one.
 				await loadAppSourceScripts(app.root, "PREVIEW_APP_SOURCE_UNSUPPORTED", result.appModules);
@@ -469,7 +505,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv): Promise<void> 
 					: undefined;
 				const checkCandidate = await (async () => {
 					if (!claudePaseo || !candidateBytes) return () => {};
-					const { BrowserCapabilityDeclarationV1Schema } = await import(pathToFileURL(join(checkout, "packages/contracts/src/runtime/browser-capability.ts")).href);
+					const verifyDeclaration = await candidateMaterial.previewClaudePaseoDeclarationVerifier();
 					const { verifyPreviewClaudePaseoTarget } = await import(pathToFileURL(join(checkout, "deploy/ack/preview-verify.ts")).href);
 					const { namespaceUid, installationId, browserDeclarationSha256 } = claudePaseo.claudePaseo;
 					const invalid = "PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID";
@@ -477,7 +513,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv): Promise<void> 
 						assertMaterialsCurrent?.();
 						assertEvidenceCurrent();
 						const requested = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH!, "utf8")).inputs;
-						const declaration = BrowserCapabilityDeclarationV1Schema.safeParse(JSON.parse(requested.browser_declaration || "null"));
+						verifyDeclaration(requested.browser_declaration, browserDeclarationSha256);
 						const installation = JSON.parse(candidateBytes(join(laneRoot, ".secrets", inputs.slot, "material/installation.json")).toString("utf8"));
 						const live = readNamespace();
 						assert(!inputs.replace && !recovery && live?.uid === namespaceUid && !live.deletionTimestamp &&
@@ -485,8 +521,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv): Promise<void> 
 							live.labels["agent-infra.agora.io/preview-status"] === "ready" &&
 							installation.installationId === installationId && installation.namespaceUid === namespaceUid &&
 							installation.environment === inputs.slot && installation.namespace === namespace &&
-							originalScope && realpathSync(candidateFile) === candidateFile && candidateBytes(candidateFile).equals(originalScope) &&
-							declaration.success && createHash("sha256").update(JSON.stringify(declaration.data)).digest("hex") === browserDeclarationSha256, invalid);
+							originalScope && realpathSync(candidateFile) === candidateFile && candidateBytes(candidateFile).equals(originalScope), invalid);
 						verifyPreviewClaudePaseoTarget(claudePaseo, lane.release, kube, helm);
 					};
 				})();

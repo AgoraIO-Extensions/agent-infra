@@ -9,7 +9,58 @@
 登记前先在所选槽位原有 Platform HTTPS 入口，分别取证部署验证端、候选 Sandbox 网络放置
 和获授权测试操作者。固定目标、回执绑定和可登记条件见
 [工程 Spec §11.5](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#预览浏览器站点登记前的入口来源采样)。
-该采样入口由后续实现交付。现有 `status` 和 `configure` 分别用于状态回读和已批准登记的供应。
+
+使用现有 Deploy preview 的 `sample-browser-source`，沿原部署规则填写 `slot`、`branch`
+和完整 `source_sha`。该命令复用同槽队列、原输入发布身份和部署 writer。私有
+`environments/<slot>/operator/preview-source-sampling.json` 指定本次获准的 `operator`、
+`operatorUser`、`operatorPublicKey`、实际 `controllerNamespace` 和 `templates`。
+材料发布端使用所选 source 的 `browser-conformance-candidate.json` 验证测试用户授权，
+并核对 `reserve-operator` 原预留用户名和公钥是否一致。预检将授权中已完成、已确认的
+Prepare run 和 attempt 交给原镜像准备入口。该入口读取同一候选的发布回执及镜像摘要。
+具名 Claude Paseo 候选还须在 Deploy preview 的 `browser_declaration` 输入提供该 Prepare run
+使用的同一份声明 JSON，按原 `BrowserCapabilityDeclarationV1Schema` 序列化。采样核对该声明与原候选授权及发布镜像。
+原安装者先按[槽位输入安装与升级](PREVIEW-INPUT-INSTALLATION.md#执行与回读)更新具名资源准入。
+
+原获准读取者使用该次 writer 的 run、attempt 和日志分片数分别导出两个 0600 挑战文件。
+通过原保护材料入口，将每份挑战仅交给该路径的执行者。通过该次受保护回执核对
+读取者输出的槽位、run、attempt、路径和完整 `sha256`，再作为独立参数传给发起命令。有效期取挑战与
+候选授权的较早截止时间，并绑定已核实的入口、地址和地址族。
+
+```bash
+node deploy/ack/preview-source-sampling.ts challenges "$slot" "$run" "$attempt" "$log_parts" \
+  operator "$reader_kubeconfig" "$operator_challenge"
+node deploy/ack/preview-source-sampling.ts challenges "$slot" "$run" "$attempt" "$log_parts" \
+  outside "$reader_kubeconfig" "$outside_challenge"
+node deploy/ack/preview-source-sampling.ts operator "$slot" "$run" "$attempt" "$operator_challenge_sha256" \
+  "$operator_challenge" "$operator_dir" "$operator_receipt"
+node deploy/ack/preview-source-sampling.ts outside "$slot" "$run" "$attempt" "$outside_challenge_sha256" \
+  "$outside_challenge" "$outside_operation_dir" "$outside_receipt"
+```
+
+获准操作者从实际验收网络使用 `$operator_dir` 中的原预留密钥发起请求，可在签发证书前完成。
+从独立规则外网络运行 `outside`，用该路径固定的 0700 目录保存操作。两条路径各在相同目录保留
+此前标记的请求记录。失响应时保留原操作目录和挑战。TLS 校验后确实发出请求时，操作者可在挑战有效期内
+把持久化的发起签名导出到尚不存在的回执路径，由原获准读取者与实际请求窗口内的控制器日志对账。
+若只有发起意图，原请求保持未确认。已知不合规的 HTTP 响应或超限响应按失败处理。以下命令只读原操作记录，不发送请求。
+
+```bash
+node deploy/ack/preview-source-sampling.ts recover-operator "$slot" "$run" "$attempt" "$operator_challenge_sha256" \
+  "$operator_challenge" "$operator_dir" "$recovered_operator_receipt"
+```
+
+读取者在对账时使用实际收到的回执路径。正常发起使用 `$operator_receipt`，恢复后使用
+`$recovered_operator_receipt`。将对应路径设为 `$receipt_for_reconciliation`。
+
+```bash
+node deploy/ack/preview-source-sampling.ts "$slot" "$run" "$attempt" "$log_parts" \
+  "$reader_kubeconfig" "$controller_pod" "$receipt_for_reconciliation" "$output_file"
+```
+
+对账核对现有 NGINX 默认访问日志和控制器实际覆盖的 Ingress，使用目标上游及 Service endpoint
+验证无 Host 字段的访问行。输出为 0600 文件，逐条保留实例、路径、时间和来源地址。遇到跨副本重复、
+窗口内重启、路由歧义或读取权限不足时保留未确认。部署 runner 的实测实例和本地地址随样本记录，
+采用前须与实际站点验证端重新比对网络放置。未确认的临时对象沿原 run、名称、UID 和版本回读，
+确认原运行已结束后按原围栏收口。现有 `status` 和 `configure` 用于状态回读及已批准登记的供应。
 
 来源核验后走原私有配置评审，再由原安装者签发短期 operator 并供应登记。原 writer
 部署站点后，仍需收集实际部署验证端、普通 Web 候选会话 Browser 正例和规则外拒绝。

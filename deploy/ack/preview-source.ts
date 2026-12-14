@@ -33,7 +33,8 @@ async function parentSource(env: NodeJS.ProcessEnv, slot: PreviewSlot, parentRun
 		parent.workflow_id === workflow.id && [parentPath, parentPath + "@main", parentPath + "@refs/heads/main"].includes(parent.path) &&
 		parent.id === parentRunId && parent.run_attempt === parentAttempt && parent.head_branch === "main" &&
 		parent.repository?.full_name === repository && parent.head_repository?.full_name === repository &&
-		parent.event === "workflow_dispatch" && parent.display_title === `deploy-preview | ${slot} | deploy` &&
+		parent.event === "workflow_dispatch" &&
+		["deploy", "sample-browser-source"].some(command => parent.display_title === `deploy-preview | ${slot} | ${command}`) &&
 		typeof parent.head_sha === "string" && sha40.test(parent.head_sha), "PREVIEW_PARENT_UNTRUSTED");
 	const requireAncestor = (base: string, head: string) => {
 		if (base !== head) assert(json(`compare/${base}...${head}?per_page=1`).status === "ahead", "PREVIEW_PARENT_ANCESTRY_INVALID");
