@@ -686,13 +686,15 @@ test("deploy runner tool archives use the official releases, fixed paths, and in
   for (const [name, source] of [
     ["gh.tgz", "https://github.com/cli/cli/releases/download/v2.103.3/gh_2.103.3_linux_amd64.tar.gz"],
     ["helm-diff.tgz", "https://github.com/databus23/helm-diff/releases/download/v3.15.15/helm-diff-linux-amd64.tgz"],
+    ["mirror-crane.tgz", "https://github.com/google/go-containerregistry/releases/download/v0.22.1/go-containerregistry_Linux_x86_64.tar.gz"],
+    ["mirror-gh.tgz", "https://github.com/cli/cli/releases/download/v2.105.0/gh_2.105.0_linux_amd64.tar.gz"],
   ]) {
     const destination = `/opt/deploy-tool-archives/${name}`;
     const add = dockerfile.split("\n").find((line, index, lines) => lines[index + 1]?.trim() === `${source} \\`);
     assert.ok(add, source);
     for (const [from, to] of [
       [source, source.replace("github.com", "downloads.example.com")],
-      [source, source.replace("amd64", "arm64")],
+      [source, source.replace(/amd64|x86_64/u, "arm64")],
       [destination, `/tmp/${name}`],
       [add, add.replace(/(--checksum=sha256:)[0-9a-f]{64}/u, "$1" + "f".repeat(64))],
       [add, add.replace("--chmod=0444", "--chmod=0644")],
@@ -706,6 +708,13 @@ test("deploy runner tool archives use the official releases, fixed paths, and in
   const driftedInstaller = installer.replace(/^(gh_sha=)[0-9a-f]{64}$/mu, "$1" + "e".repeat(64));
   assert.notEqual(driftedInstaller, installer);
   assert(validateWorkflowDocuments(workflows, dockerfile, driftedInstaller).some((error) => error.startsWith("Deploy runner image")));
+  const mirror = await fs.readFile(".github/scripts/install-mirror-tools.sh", "utf8");
+  for (const pin of ["crane_sha", "gh_sha"]) {
+    const driftedMirror = mirror.replace(new RegExp(`^${pin}=[0-9a-f]{64}$`, "mu"), `${pin}=${"e".repeat(64)}`);
+    assert.notEqual(driftedMirror, mirror);
+    assert(validateWorkflowDocuments(workflows, dockerfile, installer, driftedMirror)
+      .some((error) => error.startsWith("Deploy runner image")), pin);
+  }
 });
 
 test("privileged pull_request_target jobs never run on the shared ECI pool", async () => {
