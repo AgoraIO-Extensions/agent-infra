@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 import { PreviewCandidateDecisionResponseV1Schema } from "@agent-infra/contracts/runtime";
 import {
@@ -18,12 +19,24 @@ import {
 	V1OwnerReference,
 } from "@kubernetes/client-node";
 import { expect, it } from "vitest";
-import { previewCandidateReleaseCoordinator } from "../../../deploy/ack/preview-candidate-adoption.ts";
 import type { WorkerKubernetesClientV1 } from "./kubernetes-client.js";
 import {
 	createPreviewCandidateDecisionApp,
 	createWorkerPreviewCandidateAdoptionV1,
 } from "./preview-candidate-adoption.js";
+
+// The ACK writer is a Node TypeScript entry, outside the Worker's tsc package.
+const writerModule = fileURLToPath(
+	new URL("../../../deploy/ack/preview-candidate-adoption.ts", import.meta.url),
+);
+const { previewCandidateReleaseCoordinator } = (await import(writerModule)) as {
+	previewCandidateReleaseCoordinator: (
+		namespace: string,
+		uid: string,
+		kube: (args: string[]) => string,
+		withFile: (value: unknown, write: (path: string) => string) => string,
+	) => { close(marker: unknown): void };
+};
 
 const uid = "12345678-abcd-1234-abcd-123456abcdef";
 const other = "aaaaaaaa-abcd-1234-abcd-123456abcdef";
