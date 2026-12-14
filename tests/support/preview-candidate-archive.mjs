@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -322,18 +322,78 @@ export async function previewCandidateArchiveFixture(
 		JSON.stringify({ schemaVersion: 1, profiles }),
 	).toString("base64");
 	const capacityInput = JSON.stringify(capacity);
+	const { publicKey } = generateKeyPairSync("rsa", { modulusLength: 3072 });
+	const publicKeyDer = publicKey.export({ format: "der", type: "spki" });
+	const encryptionKeys = {
+		schemaVersion: 1,
+		activeWrappingKeyVersion: "fixture-key",
+		keys: [
+			{
+				schemaVersion: 1,
+				keyVersion: "fixture-key",
+				wrappingAlgorithmVersion: "rsa-oaep-sha256:v1",
+				publicKeySpkiDerBase64: publicKeyDer.toString("base64"),
+				publicKeyFingerprint: createHash("sha256")
+					.update(publicKeyDer)
+					.digest("hex"),
+				rsaModulusBits: 3072,
+				status: "active",
+			},
+		],
+	};
 	const apiConfiguration =
 		"export const apiInput=" +
 		JSON.stringify({
 			templates: modelBindings.map((modelBinding) => ({
 				templateId: modelBinding.templateId,
 				imageDigest: modelBinding.imageDigest,
+				imageReference: `${modelBinding.imageRepository}@${modelBinding.imageDigest}`,
+				allowedEnvironmentKeys: [],
+				allowedSecretKeys: [],
+				platformManagedKeys: [],
+				connectionEnabled: false,
+				validationContext: context,
 				modelBinding,
 				configurationRevision:
 					templates[modelBinding.templateId].configurationRevision,
 			})),
+			imageRepository: registry + "/agent-runtime-claude",
+			registry: {
+				endpoint: `https://${registry.split("/")[0]}`,
+				imageReferencePrefix: registry,
+				admissionPolicyRef: "fixture-policy",
+			},
+			taskAdmissionPolicy: {
+				maximumWaitingTasksPerAgent: 2,
+				waitingTimeoutMs: 60_000,
+			},
+			resourceProfile: {
+				profileId: "fixture",
+				displayName: "Fixture",
+				estimatedResources: {
+					cpuMillicores: 500,
+					memoryMiB: 1024,
+					storageGiB: 2,
+				},
+			},
+			channelPolicy: { revision: "fixture-channel", bindings: [] },
+			encryptionKeys,
+			modelCatalog: { revision: "fixture-catalog" },
+			agentDefaultRelayKeyPolicy: {
+				templateBindings: modelBindings,
+				relayEndpointId: "fixture-endpoint",
+				relayBaseUrl: "https://relay.example.test/v1",
+			},
+			personalRelayKeyValidation: {
+				profile: "sub2api-key-billing-v1",
+				billingUrl: "https://billing.example.test/v1/sub2api/billing",
+			},
 		}) +
-		";";
+		`;
+apiInput.loadAuthorityContext = async () => ({ schemaVersion: 1, users: [], organizationIds: [] });
+apiInput.modelCatalog.load = async () => { throw new Error("Unexpected catalog I/O"); };
+apiInput.registry.policy = { authorize: async () => ({ status: "rejected" }) };
+`;
 	const files = { ...nativeFiles };
 	Object.assign(files, {
 		["api/claude-paseo-candidate-binding.json"]: candidateBinding,

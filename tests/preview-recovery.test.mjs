@@ -32,7 +32,9 @@ import {
 } from "./support/preview-candidate-archive.mjs";
 import {
 	apiConfiguration,
+	readActiveRoleBinding,
 	workerConfiguration,
+	writeRoleMount,
 } from "./support/preview-candidate-role.mjs";
 
 const encode = (value) => Buffer.from(value).toString("base64");
@@ -817,6 +819,24 @@ test("the real preview CLI rechecks recovery before the original first write and
 			files.api["claude-paseo-adoption-target"],
 			enc(target.agentId),
 		);
+		const activeBindings = [];
+		const clock = Date.now();
+		for (const role of ["api", "worker"]) {
+			const mount = join(adoptionRoot, role);
+			writeRoleMount(mount, files[role]);
+			activeBindings.push(
+				readActiveRoleBinding({
+					mount,
+					namespace,
+					installationUid: installationId,
+					clock,
+					role,
+					actorId: terms.userIds[0],
+					target,
+				}),
+			);
+		}
+		assert.deepEqual(activeBindings[0], activeBindings[1]);
 		const candidateManifest = ["api", "worker"]
 			.flatMap((role) => {
 				const name = "agent-infra-" + role;

@@ -10,7 +10,6 @@ import {
 } from "node:fs";
 import { registerHooks, syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
 import { appSourceExports } from "../../deploy/ack/app-executor.ts";
 import { unpack } from "../../deploy/ack/preflight-results.ts";
 import { publishInputs } from "../../deploy/ack/preview-deployment-inputs.ts";
@@ -19,6 +18,7 @@ import { renderPreviewValues } from "../../deploy/ack/preview-render-values.ts";
 import { updateSlot } from "../../deploy/ack/preview-slot-writer.ts";
 import { previewCandidateAdoptionCoordinator } from "../../packages/model-catalog/src/preview-candidate-adoption.ts";
 import { candidateReleaseManifests } from "./preview-candidate-archive.mjs";
+import { inspectRoleProcess } from "./preview-candidate-role.mjs";
 
 export function servePreviewRecovery(path) {
 	const fixture = JSON.parse(readFileSync(path));
@@ -579,58 +579,15 @@ export function servePreviewRecovery(path) {
 			) {
 				const role =
 					args[args.indexOf("-c") + 1] === "platform-api" ? "api" : "worker";
-				const mount = join(roleRoot, role);
-				const token = join(mount, "claude-paseo-adoption-token");
 				const [script, ...scriptArgs] = args.slice(args.indexOf("-e") + 1);
-				const launch = spawnSync(
-					process.execPath,
-					[
-						"--import",
-						fileURLToPath(
-							new URL("./preview-candidate-role.mjs", import.meta.url),
-						),
-						"--input-type=module",
-						"-e",
-						script,
-						...scriptArgs,
-					],
-					{
-						encoding: "utf8",
-						env: {
-							PATH: process.env.PATH,
-							FIXTURE_ROLE_MOUNT: mount,
-							PLATFORM_API_CONFIGURATION_MODULE: pathToFileURL(
-								join(mount, "configuration.mjs"),
-							).href,
-							PLATFORM_API_DEPLOYMENT_MODULE: new URL(
-								"../../apps/platform-api/dist/deployment.mjs",
-								import.meta.url,
-							).href,
-							PLATFORM_WORKER_DEPLOYMENT_MODULE: new URL(
-								"../../apps/platform-worker/dist/deployment.mjs",
-								import.meta.url,
-							).href,
-							PLATFORM_API_PROXY_TOKEN_FILE: token,
-							PLATFORM_API_NATIVE_METADATA_WORKER_ORIGIN:
-								"http://platform-worker-native-metadata",
-							PLATFORM_API_NATIVE_METADATA_WORKER_SERVICE_TOKEN_FILE: token,
-							PLATFORM_WORKER_NAMESPACE: ns,
-							PLATFORM_DATABASE_URL:
-								"postgresql://fixture:fixture@127.0.0.1:1/platform",
-							PLATFORM_API_NATIVE_METADATA_INSTANCE_UID:
-								fixture.installationUid,
-							PLATFORM_WORKER_CANDIDATE_INSTANCE_UID: fixture.installationUid,
-							PLATFORM_API_CLAUDE_PASEO_TARGET: readFileSync(
-								join(mount, "claude-paseo-adoption-target"),
-								"utf8",
-							),
-							PLATFORM_WORKER_CLAUDE_PASEO_TARGET: readFileSync(
-								join(mount, "claude-paseo-adoption-target"),
-								"utf8",
-							),
-						},
-					},
-				);
+				const launch = inspectRoleProcess({
+					mount: join(roleRoot, role),
+					namespace: ns,
+					installationUid: fixture.installationUid,
+					clock: Date.now(),
+					script,
+					args: scriptArgs,
+				});
 				if (launch.status !== 0) {
 					// The exec boundary reports the exit status, never private process output.
 					const reason = launch.stderr.match(
