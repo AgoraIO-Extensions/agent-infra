@@ -49,6 +49,7 @@ const stateRoot = resolve(
 const ghcrPrefix =
 	process.env.AGENT_INFRA_GHCR_PREFIX ??
 	"ghcr.io/agoraio-extensions/agent-infra";
+const splitPnpmDeployment = "scripts/split-pnpm-deployment.mjs";
 const infrastructureImages = [
 	["runtimeHost", "agent-runtime-host"],
 	["codex", "agent-runtime-codex"],
@@ -514,16 +515,18 @@ function targetProfile() {
 }
 
 function workspaceInputs(source, service) {
-	const manifests = git([
+	const tracked = git([
 		"ls-tree",
 		"-r",
 		"--name-only",
 		source.sha,
 		"apps",
 		"packages",
-	])
-		.split("\n")
-		.filter((path) => /^(apps|packages)\/[^/]+\/package\.json$/.test(path));
+		splitPnpmDeployment,
+	]).split("\n");
+	const manifests = tracked.filter((path) =>
+		/^(apps|packages)\/[^/]+\/package\.json$/.test(path),
+	);
 	const workspaces = manifests.map((path) => ({
 		path: path.slice(0, -"/package.json".length),
 		manifest: JSON.parse(git(["show", `${source.sha}:${path}`])),
@@ -537,6 +540,9 @@ function workspaceInputs(source, service) {
 				path,
 			),
 		);
+	if (service === "platform-worker" && tracked.includes(splitPnpmDeployment)) {
+		shared.push(splitPnpmDeployment);
+	}
 	const dockerfile = `apps/${service}/Dockerfile`;
 	return [...paths, ...shared, dockerfile].map((path) => ({
 		path,
@@ -1243,7 +1249,7 @@ function assertAppLane(source, action) {
 	const receipt = requiredAbsoluteEnv("E2E_HARNESS_SHARED_BASE_RECEIPT");
 	if (!tryCommand("test", ["-r", receipt])) fail("APP_BASE_UNAVAILABLE: shared base receipt is missing");
 	const changed = git(["diff", "--name-only", `${source.upstream}...${source.sha}`]).split("\n").filter(Boolean);
-	const unsafe = changed.filter((path) => /^(apps\/(platform-api|platform-worker|enterprise-directory-sync|connection-api)|packages\/(platform-|identity|contracts)|migrations\/|deploy\/helm|deploy\/local\/(environment|platform-worker))/.test(path));
+	const unsafe = changed.filter((path) => path === splitPnpmDeployment || /^(apps\/(platform-api|platform-worker|enterprise-directory-sync|connection-api)|packages\/(platform-|identity|contracts)|migrations\/|deploy\/helm|deploy\/local\/(environment|platform-worker))/.test(path));
 	if (unsafe.length) fail(`APP_LANE_UNSAFE_CHANGE: ${unsafe.join(", ")}`);
 	const port = Number(process.env.E2E_HARNESS_APP_PORT);
 	if (!Number.isInteger(port) || port < 1024 || port > 65535) fail("E2E_HARNESS_APP_PORT must be a valid unprivileged port");

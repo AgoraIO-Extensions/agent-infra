@@ -43,6 +43,11 @@ RUN cd /prod/agent-runtime-host && node --input-type=module -e 'import {verifyPi
 
 RUN cd /prod/agent-runtime-host && node --input-type=module -e 'import {verifyOpenCodeInstallation} from "@agent-infra/agent-runtime"; import {execFileSync} from "node:child_process"; const p = await verifyOpenCodeInstallation("/opt/opencode/bin/opencode"); if (execFileSync(p.executable, ["--version"], {encoding:"utf8"}).trim() !== p.nativeVersion) throw new Error("RUNTIME_OPENCODE_PROVENANCE_MISMATCH");'
 
+FROM builder AS runtime-deployment
+# Split the normalized copy in one RUN so the directories can be renamed in the writable layer.
+RUN cp -a /prod/agent-runtime-host /prod/agent-runtime-host-app \
+    && node scripts/split-pnpm-deployment.mjs /prod/agent-runtime-host-app /prod/agent-runtime-host-dependencies
+
 FROM node:24-bookworm-slim@sha256:d6aa754f16b3197301076f047b5def2f02ea1dbbc2ca920407d46d7ec7f87b20 AS runtime
 ARG SOURCE_COMMIT=unknown
 ARG SOURCE_DATE_EPOCH=0
@@ -102,7 +107,8 @@ RUN chown -R 0:0 /opt/codex/agent-infra-skills \
     && chmod 0444 /opt/codex/agent-infra-skills/workspace-summary/SKILL.md \
        /opt/codex/agent-infra-skills/workspace-summary.manifest.json /opt/codex/share/workspace-summary-build.json
 ENV AGENT_INFRA_RUNTIME_INSTALLED_SKILL=workspace-summary-v1
-COPY --from=builder --chown=node:node /prod/agent-runtime-host/ ./
+COPY --from=runtime-deployment --chown=node:node /prod/agent-runtime-host-dependencies/ ./
+COPY --from=runtime-deployment --chown=node:node /prod/agent-runtime-host-app/ ./
 RUN printf 'Acquire::Retries "3";\n' > /tmp/chromium-apt.conf \
     && APT_CONFIG=/tmp/chromium-apt.conf node --input-type=module -e 'import {createRequire} from "node:module"; import {dirname,join} from "node:path"; import {execFileSync} from "node:child_process"; const runtimeRequire=createRequire(import.meta.resolve("@agent-infra/agent-runtime")); const cli=join(dirname(runtimeRequire.resolve("playwright-core/package.json")),"cli.js"); execFileSync(process.execPath,[cli,"install-deps","chromium"],{stdio:"inherit"});' \
     && rm -rf /tmp/chromium-apt.conf /var/lib/apt/lists/* /var/log/* \

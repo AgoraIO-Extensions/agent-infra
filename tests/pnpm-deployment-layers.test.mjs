@@ -19,7 +19,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 const splitDeployment = fileURLToPath(
-	new URL("../apps/platform-worker/split-deployment.mjs", import.meta.url),
+	new URL("../scripts/split-pnpm-deployment.mjs", import.meta.url),
 );
 const store = "node_modules/.pnpm";
 
@@ -31,7 +31,7 @@ async function fixture(
 	const codec = `@vendor+codec@2.0.0_helper@${version}/node_modules`;
 	const local = "@agent-infra+fixture@file++++app+packages+fixture";
 	const files = {
-		"dist/index.mjs": `import '@agent-infra/fixture'; // worker ${app}\n`,
+		"dist/index.mjs": `import '@agent-infra/fixture'; // app ${app}\n`,
 		"package.json": '{"type":"module"}',
 		"node_modules/.bin/helper":
 			'#!/bin/sh\nexec node "$(dirname "$0")/../helper/bin.js" "$@"',
@@ -46,6 +46,7 @@ async function fixture(
 		await writeFile(path, contents);
 	}
 	await chmod(join(root, store, tool), 0o755);
+	await chmod(join(root, store, codec, "@vendor/codec"), 0o750);
 	await chmod(join(root, "node_modules/.bin/helper"), 0o755);
 	const links = {
 		[`${store}/${codec}/helper`]: `../../helper@${version}/node_modules/helper`,
@@ -79,8 +80,8 @@ async function tree(root, directory = "") {
 	return entries;
 }
 
-test("Worker dependency layer is insensitive to workspace and deployment metadata changes", async (t) => {
-	const temp = await mkdtemp(join(tmpdir(), "platform-worker-image-layers-"));
+test("pnpm dependency layer is insensitive to workspace and deployment metadata changes", async (t) => {
+	const temp = await mkdtemp(join(tmpdir(), "pnpm-deployment-layers-"));
 	t.after(() => rm(temp, { recursive: true, force: true }));
 
 	async function split(name, options) {
@@ -118,11 +119,20 @@ test("Worker dependency layer is insensitive to workspace and deployment metadat
 		},
 	);
 	assert.equal(
+		baseline[
+			`${store}/@vendor+codec@2.0.0_helper@1.0.0/node_modules/@vendor/codec`
+		].mode,
+		0o750,
+	);
+	assert.equal(
 		baseline[`${store}/@vendor+codec@2.0.0_helper@1.0.0/node_modules/helper`]
 			.target,
 		"../../helper@1.0.0/node_modules/helper",
 	);
-	assert.deepEqual(await split("worker artifact", { app: "two" }), baseline);
+	assert.deepEqual(
+		await split("application artifact", { app: "two" }),
+		baseline,
+	);
 	assert.deepEqual(await split("workspace", { workspace: "two" }), baseline);
 	assert.deepEqual(await split("metadata", { lock: "two" }), baseline);
 	const updated = await split("dependency", { version: "1.1.0" });
