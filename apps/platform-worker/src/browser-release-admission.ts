@@ -19,7 +19,10 @@ type BrowserRelease = NonNullable<WorkloadReadinessRequestV1["browserRelease"]>;
 export type ReadStandardBrowserRelease = (
 	template: BrowserReleaseTemplateBindingV1,
 	sessionUserId?: string,
-	session?: BrowserCapabilityBindingV1 & { configurationRevision: number },
+	session?: BrowserCapabilityBindingV1 & {
+		configurationRevision: number;
+		currentConfigurationRevision?: number;
+	},
 ) => Promise<Extract<BrowserRelease, { kind: "standard" }>>;
 
 export const deniedStandardBrowserRelease = {
@@ -93,7 +96,8 @@ export function createStandardBrowserReleaseAdmission(
 						claudePaseo: claudePaseoCandidate.target,
 					}) ||
 					session?.agentId !== target.agentId ||
-					session.configurationRevision !== target.configurationRevision ||
+					session.currentConfigurationRevision !==
+						target.configurationRevision ||
 					session.imageDigest !== target.imageDigest ||
 					template.templateId !== target.templateId ||
 					template.modelBinding?.driver !== "claude" ||

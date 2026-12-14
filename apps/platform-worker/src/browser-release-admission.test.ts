@@ -183,7 +183,8 @@ it("binds a Claude candidate to the installed adoption and the original named Se
 		sessionGeneration: 3,
 		workloadRevision: 8,
 		imageDigest: digest,
-		configurationRevision: target.configurationRevision,
+		configurationRevision: target.configurationRevision - 1,
+		currentConfigurationRevision: target.configurationRevision,
 	};
 	await writeFile(
 		join(dir, "browser-conformance-candidate.json"),
@@ -218,7 +219,7 @@ it("binds a Claude candidate to the installed adoption and the original named Se
 	expect(
 		await read(claudeTemplate, "tester", {
 			...session,
-			configurationRevision: 8,
+			currentConfigurationRevision: 8,
 		}),
 	).toEqual(denied);
 	expect(await read(claudeTemplate, "tester")).toEqual(denied);

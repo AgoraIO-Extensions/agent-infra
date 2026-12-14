@@ -438,7 +438,7 @@ test("p2 Bootstrap accepts only the explicit external pair for the current insta
 });
 
 test("Scoped Claude bootstrap rechecks expiry and Agent revision after slow cluster preflight with no writes", async (t) => {
-	for (const change of ["expiry", "revision"]) {
+	for (const change of ["expiry", "expiry-during-last-uid", "revision"]) {
 		await t.test(change, async (scenario) => {
 			const f = fixture(scenario, "p2", { agentAdmission: true });
 			const installed = JSON.parse(readFileSync(f.installFile, "utf8"));
@@ -456,8 +456,10 @@ test("Scoped Claude bootstrap rechecks expiry and Agent revision after slow clus
 				},
 			};
 			let elapsed = false;
+			let uidReadsAfterPreflight = 0;
 			const clock = scenario.mock.method(Date, "now", () =>
-				elapsed && change === "expiry"
+				(elapsed && change === "expiry") ||
+				(change === "expiry-during-last-uid" && uidReadsAfterPreflight === 2)
 					? scope.validUntil
 					: scope.validUntil - 60_000,
 			);
@@ -466,8 +468,10 @@ test("Scoped Claude bootstrap rechecks expiry and Agent revision after slow clus
 					args[1] === "namespace" &&
 					args[2] === f.namespace &&
 					args.includes("jsonpath={.metadata.uid}")
-				)
+				) {
+					if (elapsed) uidReadsAfterPreflight++;
 					return f.uid;
+				}
 				if (args[1] === "pods")
 					return JSON.stringify({
 						items: [

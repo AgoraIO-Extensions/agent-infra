@@ -117,7 +117,10 @@ import {
 	runtimeTextOnlyEnv,
 	sigCoreSdkTrialImageFromDeployment,
 } from "./sig-core-sdk-trial.js";
-import { workerTemplateBindingsForAgentV1 } from "./single-agent-template-binding.js";
+import {
+	readClaudePaseoConfigurationRevisionV1,
+	workerTemplateBindingsForAgentV1,
+} from "./single-agent-template-binding.js";
 import { workloadEgressRulesV1 } from "./workload-network.js";
 import {
 	createWorkloadRuntimeV1,
@@ -564,6 +567,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 			)
 				throw new Error("Original Session control route is required");
 			const state = input.workload;
+			let currentConfigurationRevision: number | undefined;
 			const ordinarySession =
 				input.purpose === "business" &&
 				input.conversationId !== undefined &&
@@ -776,20 +780,26 @@ export function createProductionConversationRuntimeResolverV2(options: {
 				)
 					throw new Error("Original Claude Paseo Session is unavailable");
 				const currentBrowserDeadline = async () => {
+					const currentConfigurationRevision =
+						await readClaudePaseoConfigurationRevisionV1(
+							workload,
+							sandbox.agentId,
+						);
 					const active = workload.claudePaseoCandidate;
 					const original = browser.modelBinding.claudePaseoScope;
 					if (
 						!original ||
 						original.validUntil <= Date.now() ||
 						active?.target.agentId !== sandbox.agentId ||
-						active.target.configurationRevision !== deployment.configRevision ||
+						active.target.configurationRevision !==
+							currentConfigurationRevision ||
 						active.scope.validUntil <= Date.now() ||
 						sandbox.principal.kind !== "user" ||
 						!active.scope.userIds.includes(sandbox.principal.id) ||
 						!workerTemplateBindingsForAgentV1(
 							workload,
 							sandbox.agentId,
-							deployment.configRevision,
+							currentConfigurationRevision,
 						).some((binding) =>
 							isDeepStrictEqual(binding, browser.modelBinding),
 						)
@@ -803,6 +813,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 						workloadRevision: deployment.workloadRevision,
 						imageDigest: deployment.imageDigest,
 						configurationRevision: deployment.configRevision,
+						currentConfigurationRevision,
 					};
 					const release = await workload.readStandardBrowserRelease?.(
 						browser,
@@ -995,18 +1006,23 @@ export function createProductionConversationRuntimeResolverV2(options: {
 					)
 				) {
 					const scope = workload.claudePaseoCandidate;
+					currentConfigurationRevision =
+						await readClaudePaseoConfigurationRevisionV1(
+							workload,
+							input.agentId,
+						);
 					if (
 						scope?.target.agentId !== input.agentId ||
 						scope.scope.validUntil <= Date.now() ||
 						scope.target.configurationRevision !==
-							state.candidate.configuration.revision ||
+							currentConfigurationRevision ||
 						!scope.scope.userIds.includes(
 							sessionBrowserBinding.sessionUserId ?? "",
 						) ||
 						!workerTemplateBindingsForAgentV1(
 							workload,
 							input.agentId,
-							state.candidate.configuration.revision,
+							currentConfigurationRevision,
 						).some((binding) =>
 							isDeepStrictEqual(binding, sessionBrowser.modelBinding),
 						)
@@ -1065,6 +1081,11 @@ export function createProductionConversationRuntimeResolverV2(options: {
 					!isWorkloadExecutionCapacityCurrentV1(
 						{ ...workload, policy: agentPolicy },
 						state,
+						currentConfigurationRevision ??
+							(await readClaudePaseoConfigurationRevisionV1(
+								workload,
+								input.agentId,
+							)),
 					)
 				)
 					throw new Error();
@@ -1297,6 +1318,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 									{
 										...binding,
 										configurationRevision: deployment.configRevision,
+										currentConfigurationRevision,
 									},
 								)
 							: deniedStandardBrowserRelease;
@@ -1466,6 +1488,7 @@ export function createSessionSandboxResourceInputResolverV1(
 		requireCurrentTemplateTrust: boolean,
 		generation: number,
 		resourceFence: number,
+		currentConfigurationRevision: number | undefined,
 	): SessionSandboxRuntimeInputV1 | null => {
 		const auth = workload.policy.runtimeAuth;
 		// #3276：文件交换 origin 与 Agent Workload 同源（policy.runtimeAuth，已合并固定环境的
@@ -1567,7 +1590,7 @@ export function createSessionSandboxResourceInputResolverV1(
 				!workerTemplateBindingsForAgentV1(
 					workload,
 					binding.agentId,
-					projection.configurationRevision,
+					currentConfigurationRevision,
 				).some((trusted) =>
 					isDeepStrictEqual({ ...trusted }, templateBinding),
 				)) ||
@@ -1688,6 +1711,7 @@ export function createSessionSandboxResourceInputResolverV1(
 		requireCurrentTemplateTrust = true,
 		retainedTextOnly = false,
 		retainedClaudePaseo = false,
+		currentConfigurationRevision?: number,
 	): SessionSandboxResourceInputV1 => {
 		const projectedTemplateId =
 			modelProjection &&
@@ -1706,7 +1730,7 @@ export function createSessionSandboxResourceInputResolverV1(
 				? workerTemplateBindingsForAgentV1(
 						workload,
 						binding.agentId,
-						deployment.configRevision,
+						currentConfigurationRevision,
 					).find(
 						(candidate) =>
 							candidate.templateId === projectedTemplateId &&
@@ -1777,6 +1801,7 @@ export function createSessionSandboxResourceInputResolverV1(
 			requireCurrentTemplateTrust,
 			generation,
 			resourceFence,
+			currentConfigurationRevision,
 		);
 		const runtime = runtimeInput && {
 			...runtimeInput,
@@ -2306,6 +2331,12 @@ function createSessionSandboxAllocationResolverV1(
 			requireCurrentTemplateTrust,
 			retainedTextOnly,
 			observation?.retainedClaudePaseo,
+			requireCurrentTemplateTrust
+				? await readClaudePaseoConfigurationRevisionV1(
+						workload,
+						binding.agentId,
+					)
+				: undefined,
 		);
 		if (
 			selectedProvisioning &&

@@ -5657,6 +5657,7 @@ describe("full-key execution capacity", () => {
 		const configuration = decodeAgentConfigurationRecordV3({
 			...original,
 			schemaVersion: 3,
+			revision: 7,
 			source: { ...original.source, templateId: "claude" },
 			modelConfiguration: {
 				...original.modelConfiguration,
@@ -5732,6 +5733,16 @@ describe("full-key execution capacity", () => {
 				runtimeModelVersion: 4,
 				modelCatalog: createFakeModelCatalogAdapterV1(catalog),
 				executionCapacityProfiles: [measured],
+				readStandardTemplateReleaseAuthority: async () => ({
+					outcome: "found",
+					authorizationRevision: "scope-a",
+					configurationRevision: 8,
+					source: {
+						...configuration.source,
+						kind: "standard",
+						templateId: "claude",
+					},
+				}),
 				claudePaseoCandidate: {
 					schemaVersion: 1,
 					imageRepository: "registry.example/preview/p2/agent-runtime-claude",
@@ -5741,7 +5752,7 @@ describe("full-key execution capacity", () => {
 						namespaceUid: uid,
 						installationId: uid,
 						agentId: configuration.agentId,
-						configurationRevision: configuration.revision,
+						configurationRevision: 8,
 						templateId: "claude",
 						transport: "paseo-sdk-pod",
 						imageDigest: binding.imageDigest,
@@ -5788,11 +5799,33 @@ describe("full-key execution capacity", () => {
 				f.options.claudePaseoCandidate!,
 			),
 		});
-		expect(isWorkloadExecutionCapacityCurrentV1(f.options, f.state)).toBe(true);
+		expect(f.state.verified.configuration.revision).toBe(7);
+		expect(isWorkloadExecutionCapacityCurrentV1(f.options, f.state, 8)).toBe(
+			true,
+		);
+		expect(isWorkloadExecutionCapacityCurrentV1(f.options, f.state, 7)).toBe(
+			false,
+		);
+		const stale = fixture(
+			{
+				...f.options,
+				claudePaseoCandidate: {
+					...f.options.claudePaseoCandidate!,
+					target: {
+						...f.options.claudePaseoCandidate!.target,
+						configurationRevision: 7,
+					},
+				},
+			},
+			{ configuration },
+		);
+		await stale.tick(2);
+		expect(stale.writes).toHaveLength(0);
+		expect(stale.state?.candidate.modelProjection).toBeUndefined();
 		const removed = { ...f.options, claudePaseoCandidate: undefined };
 		expect(isWorkloadExecutionCapacityCurrentV1(removed, f.state)).toBe(false);
 		const runtime = createWorkloadRuntimeV1(removed);
-		expect(runtime.deploymentBindingChanged?.(f.state)).toBe(true);
+		expect(await runtime.deploymentBindingChanged?.(f.state)).toBe(true);
 		await expect(runtime.observeVerifiedControl(f.state)).resolves.toBe(
 			"healthy",
 		);
@@ -5864,9 +5897,9 @@ describe("full-key execution capacity", () => {
 			claudePaseoCandidate: nextCandidate,
 		});
 		expect(
-			createWorkloadRuntimeV1(rejected.options).deploymentBindingChanged?.(
-				rejected.state!,
-			),
+			await createWorkloadRuntimeV1(
+				rejected.options,
+			).deploymentBindingChanged?.(rejected.state!),
 		).toBe(false);
 		await rejected.tick(9);
 		expect(rejected.state?.phase).toBe("ready");
@@ -5889,13 +5922,13 @@ describe("full-key execution capacity", () => {
 		});
 		expect(native.state?.phase).toBe("failed");
 		expect(native.state?.attemptedDeploymentBinding).toBe(
-			createWorkloadRuntimeV1(native.options).deploymentBindingFingerprint?.(
-				native.state!,
-			),
+			await createWorkloadRuntimeV1(
+				native.options,
+			).deploymentBindingFingerprint?.(native.state!),
 		);
 		Object.assign(native.options, { claudePaseoCandidate: undefined });
 		expect(
-			createWorkloadRuntimeV1(native.options).deploymentBindingChanged?.(
+			await createWorkloadRuntimeV1(native.options).deploymentBindingChanged?.(
 				native.state!,
 			),
 		).toBe(false);

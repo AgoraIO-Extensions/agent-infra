@@ -1228,6 +1228,10 @@ async function createPreparedOwning(
 			productionWorkload.templateModelBindings,
 			productionWorkload.policy.namespace,
 		),
+		readStandardTemplateReleaseAuthority:
+			maintenanceReader.readStandardTemplateReleaseAuthority.bind(
+				maintenanceReader,
+			),
 		readMaintenanceBinding:
 			maintenanceReader.readSessionMaintenanceBinding.bind(maintenanceReader),
 		...(maintenanceConsumer
@@ -1866,7 +1870,6 @@ export async function verifyClaudePaseoWithdrawalV1(
 			databaseUrl: workload.databaseUrl,
 			agentId: target.agentId,
 			namespace: workload.policy.namespace,
-			configurationRevision: target.configurationRevision,
 			imageDigest: target.imageDigest,
 			scope: { sha256: scopeSha256, validUntil },
 		});

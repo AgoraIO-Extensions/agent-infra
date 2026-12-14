@@ -52,6 +52,7 @@ export interface SessionSandboxWorkerPolicyV1 extends SessionSandboxPolicyV1 {
 	/** Checks the Worker-selected deployment approval for an unprepared allocation. */
 	readonly selectedCapacityCurrent?: (
 		state: WorkloadReconciliationStateV1,
+		currentConfigurationRevision: number,
 	) => boolean;
 	/** Compatibility with the current Worker even after a capacity approval is withdrawn. */
 	readonly sessionComputeCompatible?: (
@@ -347,12 +348,15 @@ export async function readSessionSandboxRuntimeState(
 	};
 }
 
-/** Close the affected original Host set after the candidate signer has stopped. */
+/**
+ * Close the affected original Host set after the candidate signer has stopped.
+ * The frozen Scope identifies the affected preparation. The Session's resource
+ * policy carries its Runtime revision (ADR-0028).
+ */
 export async function readClaudePaseoWithdrawalSessionsV1(input: {
 	databaseUrl: string;
 	agentId: string;
 	namespace: string;
-	configurationRevision: number;
 	imageDigest: string;
 	scope: { sha256: string; validUntil: number };
 }) {
@@ -400,7 +404,6 @@ export async function readClaudePaseoWithdrawalSessionsV1(input: {
 				where a.agent_id = ${input.agentId}
 				  and (
 				    (a.resource_policy->>'namespace' = ${input.namespace}
-				       and a.resource_policy->>'configurationRevision' = ${String(input.configurationRevision)}
 				       and a.resource_policy->>'imageDigest' = ${input.imageDigest})
 				    or (a.resource_policy is null and registration.pods is not null)
 				  )

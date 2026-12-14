@@ -12610,6 +12610,7 @@ describe("idle Session Sandbox upgrade (#1523)", () => {
 				managed_runtime_target = jsonb_build_object('registration',
 					jsonb_build_object('podUid', 'original-workload-pod'), 'sessionPodUid', ${pod.uid}::text)
 				where execution_id = ${work.executionId}`;
+			await reviseConfiguration();
 			await reverify();
 			await seedStop(work);
 			const store = sandboxStore(policy);
@@ -12647,11 +12648,16 @@ describe("idle Session Sandbox upgrade (#1523)", () => {
 				const originalPolicy = original?.policy;
 				if (!original || !originalPolicy)
 					throw new Error("Expected original policy");
+				const [revision] = await client<{ configuration_revision: string }[]>`
+					select current_configuration_revision::text as configuration_revision
+					from platform.agents where id = ${original.sandbox.agentId}`;
+				expect(Number(revision?.configuration_revision)).toBeGreaterThan(
+					originalPolicy.configurationRevision,
+				);
 				const scope = {
 					...policy,
 					databaseUrl,
 					agentId: original.sandbox.agentId,
-					configurationRevision: originalPolicy.configurationRevision,
 					imageDigest: originalPolicy.imageDigest,
 					scope: projection.standardTemplateBinding.claudePaseoScope,
 				};

@@ -95,6 +95,7 @@ import {
 import { runtimeFetch } from "./runtime-transport.js";
 import { matchesSigCoreSdkTrialBinding } from "./sig-core-sdk-trial.js";
 import {
+	readClaudePaseoConfigurationRevisionV1,
 	type WorkerSingleAgentTemplateReleaseV1,
 	type WorkerTemplateBindingSourceV1,
 	workerTemplateBindingsForAgentV1,
@@ -170,6 +171,7 @@ export interface SessionOwnerSecretSourceV1 {
 }
 
 export interface WorkloadRuntimeOptionsV1 {
+	readonly readStandardTemplateReleaseAuthority?: WorkerTemplateBindingSourceV1["readStandardTemplateReleaseAuthority"];
 	readonly maintenanceViews?: ReturnType<typeof createSessionMaintenanceViews>;
 	readonly readMaintenanceBinding?: import("@agent-infra/platform-store").PostgresAgentConfigurationQueryV1["readSessionMaintenanceBinding"];
 	/** Deployment-owned service token used only for Codex container-boundary attestations. */
@@ -482,7 +484,7 @@ export function createSessionSandboxWorkerPolicyV1(
 			workload.policy,
 		),
 		sessionComputeCompatible,
-		selectedCapacityCurrent(state) {
+		selectedCapacityCurrent(state, currentConfigurationRevision) {
 			const verified = state.verified;
 			const capacity = verified?.executionCapacity;
 			if (
@@ -493,10 +495,13 @@ export function createSessionSandboxWorkerPolicyV1(
 			const bindings = workerTemplateBindingsForAgentV1(
 				workload,
 				state.agentId,
-				verified.configuration.revision,
+				currentConfigurationRevision,
 			);
 			const binding = verifiedCapacityTemplateBinding(bindings, state);
-			if (verified.configuration.source.kind === "standard" && !binding)
+			if (
+				(verified.configuration.source.kind === "standard" && !binding) ||
+				!verifiedClaudeBindingCurrent(verified, binding)
+			)
 				return false;
 			return isDeepStrictEqual(
 				capacity,
@@ -550,7 +555,13 @@ export function sessionRecoveryConversationAdmissionsV1(
 			.sort()
 			.map((agentId) => [
 				sessionSandboxReserveDigestV1(agentId),
-				admissions(workerTemplateBindingsForAgentV1(workload, agentId)),
+				admissions(
+					workerTemplateBindingsForAgentV1(
+						workload,
+						agentId,
+						workload.claudePaseoCandidate?.target.configurationRevision,
+					),
+				),
 			]),
 	);
 	// Unbounded or unavailable proof cannot establish a current writer.
@@ -581,22 +592,47 @@ function verifiedCapacityTemplateBinding(
 		: undefined;
 }
 
+function verifiedClaudeBindingCurrent(
+	verified: WorkloadReconciliationStateV1["verified"],
+	selected: StandardTemplateModelBindingV1 | undefined,
+) {
+	if (
+		verified?.configuration.source.kind !== "standard" ||
+		verified.configuration.source.templateId !== "claude"
+	)
+		return true;
+	try {
+		const frozen = validateRuntimeModelProjectionV4(
+			verified.modelProjection,
+			verified.configuration,
+		).standardTemplateBinding;
+		return (
+			(!frozen.claudePaseoScope && !selected?.claudePaseoScope) ||
+			isDeepStrictEqual(frozen, selected)
+		);
+	} catch {
+		return !selected?.claudePaseoScope;
+	}
+}
+
 /** Capacity approval can be withdrawn without preventing the original execution's controls. */
 export function isWorkloadExecutionCapacityCurrentV1(
 	options: WorkerCapacityPolicy & WorkerTemplateBindingSourceV1,
 	state: WorkloadReconciliationStateV1,
+	currentConfigurationRevision?: number,
 ): boolean {
 	const persisted = state.verified?.executionCapacity;
 	const binding = verifiedCapacityTemplateBinding(
 		workerTemplateBindingsForAgentV1(
 			options,
 			state.agentId,
-			state.verified?.configuration.revision,
+			currentConfigurationRevision,
 		),
 		state,
 	);
 	return (
 		!!persisted &&
+		verifiedClaudeBindingCurrent(state.verified, binding) &&
 		isDeepStrictEqual(
 			persisted,
 			resolveWorkloadExecutionCapacityV1(
@@ -1006,9 +1042,20 @@ export function createWorkloadRuntimeV1(
 			options.singleAgentTemplateRelease,
 		),
 		claudePaseoCandidate: options.claudePaseoCandidate,
+		readStandardTemplateReleaseAuthority:
+			options.readStandardTemplateReleaseAuthority,
 	};
-	const bindingsForAgent = (agentId: string, revision: number) =>
-		workerTemplateBindingsForAgentV1(catalog, agentId, revision);
+	const currentClaudeRevision = (agentId: string) =>
+		readClaudePaseoConfigurationRevisionV1(catalog, agentId);
+	const bindingsForAgent = (
+		agentId: string,
+		currentConfigurationRevision?: number,
+	) =>
+		workerTemplateBindingsForAgentV1(
+			catalog,
+			agentId,
+			currentConfigurationRevision,
+		);
 
 	const multiServiceFor = (state: WorkloadReconciliationStateV1) =>
 		createMultiServiceRuntimeOperations({
@@ -1181,12 +1228,13 @@ export function createWorkloadRuntimeV1(
 			readonly reuse?: (podUid: string, podResourceVersion?: string) => boolean;
 			readonly passed?: (podUid: string, podResourceVersion?: string) => void;
 		},
+		currentConfigurationRevision?: number,
 	) {
 		const agentBindings =
 			state && purpose === "authorize"
 				? bindingsForAgent(
 						state.candidate.configuration.agentId,
-						state.candidate.configuration.revision,
+						currentConfigurationRevision,
 					)
 				: templateModelBindings;
 		const modelProjection =
@@ -1545,6 +1593,7 @@ export function createWorkloadRuntimeV1(
 	}
 	async function revalidateCandidateCatalog(
 		state: WorkloadReconciliationStateV1,
+		currentConfigurationRevision: number | undefined,
 		force = false,
 	) {
 		if (
@@ -1563,7 +1612,7 @@ export function createWorkloadRuntimeV1(
 			);
 			const binding = standardTemplateModelBindingV1(
 				state.candidate.configuration.source,
-				bindingsForAgent(state.agentId, state.candidate.configuration.revision),
+				bindingsForAgent(state.agentId, currentConfigurationRevision),
 			);
 			if (!isDeepStrictEqual(projection.standardTemplateBinding, binding))
 				throw new ModelConfigurationErrorV1();
@@ -1894,7 +1943,15 @@ export function createWorkloadRuntimeV1(
 		const values = recoveriesFor(state);
 		if (!values.length) return true;
 		const workload = desiredForRecovery(state);
-		const currentAdapter = createAdapter(undefined, state);
+		const currentAdapter = createAdapter(
+			undefined,
+			state,
+			"authorize",
+			false,
+			undefined,
+			undefined,
+			await currentClaudeRevision(state.agentId),
+		);
 		for (const recovery of values) {
 			const activationFence = recoveryActivationFence(recovery);
 			if (
@@ -1972,8 +2029,15 @@ export function createWorkloadRuntimeV1(
 					);
 				return health;
 			}
+			const currentConfigurationRevision = await currentClaudeRevision(
+				state.agentId,
+			);
 			if (state.phase === "ready" && candidateKeyless(state))
-				await revalidateCandidateCatalog(state, true);
+				await revalidateCandidateCatalog(
+					state,
+					currentConfigurationRevision,
+					true,
+				);
 			let capabilities: WorkloadCapabilitiesV1 | undefined;
 			let passedPodUid: string | undefined;
 			let passed: ReadinessPass | undefined;
@@ -1996,6 +2060,7 @@ export function createWorkloadRuntimeV1(
 							};
 					},
 				},
+				currentConfigurationRevision,
 			);
 			const health = await observation.observe(
 				desiredForRecovery(state),
@@ -2093,6 +2158,7 @@ export function createWorkloadRuntimeV1(
 					passedPodUid = podUid;
 				},
 			},
+			await currentClaudeRevision(state.agentId),
 		).observe(
 			desired(state),
 			{ uid: binding.workloadUid, generation: binding.workloadGeneration },
@@ -2241,7 +2307,7 @@ export function createWorkloadRuntimeV1(
 			observedCapabilities.delete(state);
 			return capabilities;
 		},
-		deploymentBindingFingerprint(state) {
+		async deploymentBindingFingerprint(state) {
 			const source = state.candidate.configuration.source;
 			if (
 				source.kind !== "standard" ||
@@ -2254,7 +2320,7 @@ export function createWorkloadRuntimeV1(
 					source,
 					bindingsForAgent(
 						state.agentId,
-						state.candidate.configuration.revision,
+						await currentClaudeRevision(state.agentId),
 					),
 				);
 				return createHash("sha256")
@@ -2264,7 +2330,7 @@ export function createWorkloadRuntimeV1(
 				return undefined;
 			}
 		},
-		deploymentBindingChanged(state) {
+		async deploymentBindingChanged(state) {
 			const original = state.verified ?? state.candidate;
 			const { configuration, modelProjection: projection } = original;
 			if (
@@ -2282,7 +2348,10 @@ export function createWorkloadRuntimeV1(
 				).standardTemplateBinding;
 				const current = standardTemplateModelBindingV1(
 					configuration.source,
-					bindingsForAgent(state.agentId, configuration.revision),
+					bindingsForAgent(
+						state.agentId,
+						await currentClaudeRevision(state.agentId),
+					),
 				);
 				return (
 					(frozen.transport === "paseo-sdk-pod" ||
@@ -2497,9 +2566,16 @@ export function createWorkloadRuntimeV1(
 				}
 			}
 			const source = configuration.source;
+			const scoped =
+				options.claudePaseoCandidate?.target.agentId === state.agentId
+					? options.claudePaseoCandidate
+					: undefined;
+			const currentConfigurationRevision = scoped
+				? await currentClaudeRevision(state.agentId)
+				: undefined;
 			const agentBindings = bindingsForAgent(
 				state.agentId,
-				configuration.revision,
+				currentConfigurationRevision,
 			);
 			const templateBinding =
 				source.kind === "standard"
@@ -2560,23 +2636,28 @@ export function createWorkloadRuntimeV1(
 					: configuration.source.interactionMode;
 			if (admission.runtimeManifest.interactionMode !== mode)
 				throw new WorkloadPreflightRejectedErrorV1("registry-admission");
-			const scoped = options.claudePaseoCandidate;
 			if (
-				scoped?.target.agentId === state.agentId &&
+				scoped &&
 				configuration.source.kind === "standard" &&
 				configuration.source.templateId === "claude"
 			) {
 				let valid = false;
 				try {
-					const binding = resolveClaudePaseoCandidateModelBindingV1(
-						scoped,
-						templateModelBindings,
-						{
-							agentId: state.agentId,
-							revision: configuration.revision,
-							source: configuration.source,
-						},
+					const latestConfigurationRevision = await currentClaudeRevision(
+						state.agentId,
 					);
+					const binding =
+						latestConfigurationRevision === undefined
+							? undefined
+							: resolveClaudePaseoCandidateModelBindingV1(
+									scoped,
+									templateModelBindings,
+									{
+										agentId: state.agentId,
+										revision: latestConfigurationRevision,
+										source: configuration.source,
+									},
+								);
 					const declaration = admission.runtimeManifest.capabilities?.browser;
 					valid =
 						!!binding &&
@@ -2849,8 +2930,19 @@ export function createWorkloadRuntimeV1(
 					replicas: 1,
 				});
 			await restoreSnapshotProjection(state);
-			const adapter = createAdapter(undefined, state);
-			await revalidateCandidateCatalog(state);
+			const currentConfigurationRevision = await currentClaudeRevision(
+				state.agentId,
+			);
+			const adapter = createAdapter(
+				undefined,
+				state,
+				"authorize",
+				false,
+				undefined,
+				undefined,
+				currentConfigurationRevision,
+			);
+			await revalidateCandidateCatalog(state, currentConfigurationRevision);
 			const bindings = bindingsFor(state, input, candidateKeyless(state));
 			const sources = recoverySourcesFor(bindings);
 			const recoveries = recoveriesFor(state);
@@ -3141,8 +3233,19 @@ export function createWorkloadRuntimeV1(
 		async activateSecrets(state, input) {
 			assertCandidateMaterializationAllowed(state);
 			await restoreSnapshotProjection(state);
-			const adapter = createAdapter(undefined, state);
-			await revalidateCandidateCatalog(state);
+			const currentConfigurationRevision = await currentClaudeRevision(
+				state.agentId,
+			);
+			const adapter = createAdapter(
+				undefined,
+				state,
+				"authorize",
+				false,
+				undefined,
+				undefined,
+				currentConfigurationRevision,
+			);
+			await revalidateCandidateCatalog(state, currentConfigurationRevision);
 			const bindings = bindingsFor(state, input, candidateKeyless(state));
 			if (!bindings.length) return "active";
 			if (!input.secrets || !state.identity) return "failed";
@@ -3290,6 +3393,9 @@ export function createWorkloadRuntimeV1(
 				return;
 			}
 			// 只在本次晋升的短窗口内复用未变化 Pod 的证明；仍核对资源与 HTTP health。
+			const currentConfigurationRevision = await currentClaudeRevision(
+				state.agentId,
+			);
 			const adapter = createAdapter(
 				undefined,
 				state,
@@ -3318,8 +3424,9 @@ export function createWorkloadRuntimeV1(
 							: undefined;
 					},
 				},
+				currentConfigurationRevision,
 			);
-			await revalidateCandidateCatalog(state);
+			await revalidateCandidateCatalog(state, currentConfigurationRevision);
 			if (!state.identity || !(await observeRecoveryBindings(state)))
 				throw new WorkloadKubernetesError("conflict");
 			if (

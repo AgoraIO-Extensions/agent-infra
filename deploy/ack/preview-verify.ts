@@ -114,8 +114,10 @@ export function verifyPreviewClaudePaseoTarget(
 ) {
 	const { namespace, claudePaseo: target, validUntil } = scope;
 	const invalid = "PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID";
-	const checkUid = () => assert(Date.now() < validUntil &&
-		kube(["get", "namespace", namespace, "-o", "jsonpath={.metadata.uid}"]) === target.namespaceUid, invalid);
+	const checkUid = () => {
+		const uid = kube(["get", "namespace", namespace, "-o", "jsonpath={.metadata.uid}"]);
+		assert(uid === target.namespaceUid && Date.now() < validUntil, invalid);
+	};
 	checkUid();
 	const rows = JSON.parse(helm(["list", "--deployed", "-n", namespace, "--filter", "^" + release + "$", "-o", "json"]));
 	assert(Array.isArray(rows) && rows.length === 1 && rows[0].name === release &&

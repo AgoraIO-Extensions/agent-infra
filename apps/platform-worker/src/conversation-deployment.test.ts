@@ -418,7 +418,7 @@ it("renders only the named Claude candidate Session and retains its original Pod
 			namespaceUid: uid,
 			installationId: uid,
 			agentId: deployment.agentId,
-			configurationRevision: deployment.configRevision,
+			configurationRevision: deployment.configRevision + 1,
 			templateId: "claude",
 			transport: "paseo-sdk-pod",
 			imageDigest: deployment.imageDigest,
@@ -464,6 +464,21 @@ it("renders only the named Claude candidate Session and retains its original Pod
 		client: { ...f.client, namespace: policy.namespace },
 		templateModelBindings: [native],
 		claudePaseoCandidate,
+		readStandardTemplateReleaseAuthority: async () => ({
+			outcome: "found",
+			authorizationRevision: "scope-a",
+			configurationRevision: deployment.configRevision + 1,
+			source: {
+				kind: "standard",
+				templateId: "claude",
+				imageDigest: deployment.imageDigest,
+				admissionRevision: "admitted",
+				allowedEnvironmentKeys: [],
+				allowedSecretKeys: [],
+				platformManagedKeys: [],
+				connectionEnabled: false,
+			},
+		}),
 	};
 	const claim = {
 		...f.claim,
@@ -830,7 +845,7 @@ async function prepareCoreSdkSession(
 				scope: { validUntil: Date.now() + 120_000, userIds: ["actor-a"] },
 				target: {
 					agentId: deployment.agentId,
-					configurationRevision: deployment.configRevision,
+					configurationRevision: deployment.configRevision + 1,
 					templateId: "claude",
 					imageDigest: deployment.imageDigest,
 					transport: "paseo-sdk-pod",
@@ -1428,13 +1443,28 @@ async function prepareCoreSdkSession(
 				configurationRevision: deployment.configRevision,
 			},
 		} as NonNullable<WorkloadRuntimeOptionsV1["claudePaseoCandidate"]>;
-		const resolver = (claudePaseoCandidate?: typeof expired) =>
+		const resolver = (
+			claudePaseoCandidate?: typeof expired,
+			currentRevision?: number,
+		) =>
 			createProductionConversationRuntimeResolverV2({
 				...businessOptions,
 				workload: {
 					...businessOptions.workload,
 					templateModelBindings: [nativeBinding],
-					claudePaseoCandidate,
+					claudePaseoCandidate: claudePaseoCandidate && {
+						...claudePaseoCandidate,
+						capacity,
+					},
+					readStandardTemplateReleaseAuthority: async () => ({
+						outcome: "found",
+						authorizationRevision: "scope-a",
+						configurationRevision:
+							currentRevision ??
+							candidateA?.target.configurationRevision ??
+							deployment.configRevision,
+						source: configuration.source,
+					}),
 				},
 			});
 		const rollback = resolver();
@@ -1458,6 +1488,11 @@ async function prepareCoreSdkSession(
 		const writes = f.writes.length;
 		const read = await rollback({ ...replay, command: "events.persist" });
 		if (!candidateA) throw new Error("Expected the original candidate");
+		const scopedSubmit = await resolver(candidateA)(businessRequest);
+		expect(scopedSubmit).toMatchObject({ sessionBrowserFacts: true });
+		await expect(
+			resolver(candidateA, deployment.configRevision)(businessRequest),
+		).rejects.toMatchObject({ code: "RUNTIME_WORKLOAD_UNAVAILABLE" });
 		expect(
 			await resolver(candidateA)({ ...replay, command: "execution.renew" }),
 		).toMatchObject({ businessRenewalValidUntil: browserRelease.validUntil });
@@ -1475,7 +1510,12 @@ async function prepareCoreSdkSession(
 				validUntil: candidateA.scope.validUntil + 60_000,
 			},
 		};
-		for (const resolve of [rollback, expiredMounted, resolver(candidateB)]) {
+		for (const resolve of [
+			rollback,
+			expiredMounted,
+			resolver(candidateB),
+			resolver(candidateA, deployment.configRevision),
+		]) {
 			await expect(
 				resolve({ ...replay, command: "execution.renew" }),
 			).rejects.toMatchObject({ code: "RUNTIME_CANDIDATE_RENEWAL_REVOKED" });

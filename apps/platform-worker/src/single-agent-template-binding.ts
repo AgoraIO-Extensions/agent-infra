@@ -130,6 +130,7 @@ export async function recoverWorkerTemplateReleasesV1(
 }
 
 export interface WorkerTemplateBindingSourceV1 {
+	readonly readStandardTemplateReleaseAuthority?: PostgresAgentConfigurationQueryV1["readStandardTemplateReleaseAuthority"];
 	readonly policy: { readonly namespace: string };
 	readonly templateModelBindings?: readonly StandardTemplateModelBindingV1[];
 	readonly singleAgentTemplateRelease?: WorkerSingleAgentTemplateReleaseV1;
@@ -209,19 +210,44 @@ function verifiedScopedBinding(
 	}
 }
 
+/** A current Scope follows Agent configuration revisions, even when Runtime inputs are unchanged. */
+export async function readClaudePaseoConfigurationRevisionV1(
+	source: WorkerTemplateBindingSourceV1,
+	agentId: string,
+) {
+	const candidate = source.claudePaseoCandidate;
+	if (candidate?.target.agentId !== agentId) return undefined;
+	try {
+		const current = await source.readStandardTemplateReleaseAuthority?.({
+			agentId,
+			templateId: candidate.target.templateId,
+			expiresAtMs: candidate.scope.validUntil,
+		});
+		if (
+			current?.outcome === "found" &&
+			current.source.imageDigest === candidate.target.imageDigest
+		)
+			return current.configurationRevision;
+	} catch {
+		// An unreadable current revision closes new candidate use.
+	}
+	return undefined;
+}
+
 export function workerTemplateBindingsForAgentV1(
 	source: WorkerTemplateBindingSourceV1,
 	agentId: string,
-	revision?: number,
+	currentConfigurationRevision?: number,
 ) {
 	const catalog = source.templateModelBindings ?? [];
 	if (source.claudePaseoCandidate?.target.agentId === agentId) {
 		const others = catalog.filter((binding) => binding.templateId !== "claude");
+		if (currentConfigurationRevision === undefined) return others;
 		try {
 			const scoped = resolveClaudePaseoCandidateModelBindingV1(
 				source.claudePaseoCandidate,
 				catalog,
-				{ agentId, revision },
+				{ agentId, revision: currentConfigurationRevision },
 			);
 			return scoped ? [...others, scoped] : others;
 		} catch {

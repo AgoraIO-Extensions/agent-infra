@@ -402,10 +402,12 @@ export type WorkloadObservationV1 =
 
 export interface WorkloadRuntimePortV1 {
 	/** Installed deployment facts can require another preflight at the current Agent configuration. */
-	deploymentBindingChanged?(state: WorkloadReconciliationStateV1): boolean;
+	deploymentBindingChanged?(
+		state: WorkloadReconciliationStateV1,
+	): boolean | Promise<boolean>;
 	deploymentBindingFingerprint?(
 		state: WorkloadReconciliationStateV1,
-	): string | undefined;
+	): string | undefined | Promise<string | undefined>;
 	/** Pure check of the retained deployment against the current public route policy. */
 	rollbackRouteCompatible?(state: WorkloadReconciliationStateV1): boolean;
 	capabilities(
@@ -790,7 +792,11 @@ export function createWorkloadReconciliationV1(dependencies: {
 				try {
 					const attemptedBinding = state.attemptedDeploymentBinding;
 					const deploymentBinding =
-						runtime.deploymentBindingFingerprint?.(state);
+						state.phase === "ready" ||
+						state.phase === "failed" ||
+						state.phase === "rejected"
+							? await runtime.deploymentBindingFingerprint?.(state)
+							: undefined;
 					const needsBindingPreflight =
 						state.phase === "failed" || state.phase === "rejected"
 							? deploymentBinding !== undefined &&
@@ -798,7 +804,7 @@ export function createWorkloadReconciliationV1(dependencies: {
 							: state.phase === "ready" &&
 								(deploymentBinding === undefined ||
 									deploymentBinding !== attemptedBinding) &&
-								runtime.deploymentBindingChanged?.(state);
+								(await runtime.deploymentBindingChanged?.(state));
 					if (!stopped && !state.retainedFailure && needsBindingPreflight)
 						return advance("preflight", {
 							candidate: {
