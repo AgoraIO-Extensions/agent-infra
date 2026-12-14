@@ -15,6 +15,7 @@ import { parseNetworkPolicyEvidence, verifyNetworkPolicyEvidenceTime } from "./n
 import { previewPiCheckpointSample, previewPiCheckpointSelection } from "./pi-checkpoint-pod-loss.ts";
 import { piCheckpointSqlKey, piCheckpointSqlPath } from "./pi-checkpoint-readonly.ts";
 import { parsePreviewBrowserSite, precheckBrowserSite } from "./preview-browser-acceptance-site.ts";
+import { browserOperatorKeyIdentity } from "./preview-browser-operator.ts";
 import { previewRecoveryBinding } from "./preview-recovery-input.ts";
 import { previewNamespace, previewSlot, type PreviewSlot } from "./preview-slot.ts";
 
@@ -450,11 +451,15 @@ function packSourceSamplingInputs(data: ReturnType<typeof previewData>, slot: Pr
 	check(candidate);
 	const scope = verifyBrowserCandidate(candidate, previewNamespace(slot), sourceSha, env);
 	check(typeof settings.operator === "string" && scope.userIds.includes(settings.operator) &&
+		typeof settings.operatorPublicKey === "string" && settings.operatorPublicKey.length <= 1024 &&
+		/^-----BEGIN PUBLIC KEY-----\r?\n[A-Za-z0-9+/=\r\n]+-----END PUBLIC KEY-----\s*$/u.test(settings.operatorPublicKey) &&
+		createPublicKey(settings.operatorPublicKey).asymmetricKeyType === "rsa" &&
+		browserOperatorKeyIdentity(slot, settings.operatorPublicKey) === settings.operatorUser &&
 		typeof settings.controllerNamespace === "string" && /^[a-z0-9][a-z0-9-]{0,62}$/u.test(settings.controllerNamespace) &&
 		Array.isArray(settings.templates) && settings.templates.length > 0 && settings.templates.length <= 2 &&
 		new Set(settings.templates).size === settings.templates.length &&
 		settings.templates.every((template: string) => ["claude", "opencode"].includes(template)) &&
-		Object.keys(settings).sort().join(",") === "controllerNamespace,operator,templates");
+		Object.keys(settings).sort().join(",") === "controllerNamespace,operator,operatorPublicKey,operatorUser,templates");
 	files[operatorPath] = Buffer.from(JSON.stringify({ ...settings, scopeExpiresAt: scope.validUntil })).toString("base64");
 	return packedInputs(files, slot);
 }

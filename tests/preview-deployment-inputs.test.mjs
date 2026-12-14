@@ -27,6 +27,7 @@ import {
 	piCheckpointSqlPath,
 } from "../deploy/ack/pi-checkpoint-readonly.ts";
 import { browserSiteAdmissionName } from "../deploy/ack/preview-browser-acceptance-site.ts";
+import { browserOperatorKeyIdentity } from "../deploy/ack/preview-browser-operator.ts";
 import {
 	networkPolicyEnvironment,
 	verifyPreviewEvidenceNamespace,
@@ -1915,8 +1916,13 @@ test("the source sampling publisher verifies the candidate and omits all site an
 	const scopePath =
 		".secrets/p2/config/worker/browser-conformance-candidate.json";
 	const configPath = "environments/p2/operator/preview-source-sampling.json";
+	const operatorPublicKey = generateKeyPairSync("rsa", {
+		modulusLength: 2048,
+	}).publicKey.export({ type: "spki", format: "pem" });
 	const settings = {
 		operator: "authorized-tester",
+		operatorPublicKey,
+		operatorUser: browserOperatorKeyIdentity("p2", operatorPublicKey),
 		controllerNamespace: "ingress-namespace",
 		templates: ["claude"],
 	};

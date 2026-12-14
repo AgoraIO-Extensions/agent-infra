@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { Resolver } from "node:dns/promises";
+import { request } from "node:https";
 import { hostname } from "node:os";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -8,7 +9,7 @@ import { parseNetworkPolicyDeploymentConfigV1 } from "../../packages/platform-co
 import { deployedPreviewRevision, type PreviewInstallationSlot } from "./preview-installation.ts";
 import { recoverPreviewSourcePlacement, renderPreviewSourcePlacement, requirePreviewSourceAdmission, samplePreviewPlacement } from "./preview-source-placement.ts";
 import { previewSamplingOrigin, probePreviewPlatformHealth } from "./preview-source-probe.ts";
-import { bindPreviewSourceSample } from "./preview-source-sampling.ts";
+import { bindPreviewSourceSample, readPreviewSamplingRoute } from "./preview-source-sampling.ts";
 import { previewImagePullContext, projectPreviewRoleConfiguration, readPreviewInput } from "./preview-render-values.ts";
 import { matchesInstalledPreviewSlot, previewSlot } from "./preview-slot.ts";
 import { completedAttempt } from "./preview-slot-writer.ts";
@@ -36,19 +37,10 @@ export function readPreviewSamplingInstallation(kube: Kube, input: {
 		matchesInstalledPreviewSlot(read("slot") || undefined, previewSlot(input.slot)) &&
 		read("revision") === String(input.revision) && /^[a-f0-9]{40}$/u.test(read("sourceSha")) &&
 		/^[1-9]\d{0,15}$/u.test(read("runId")) && /^[1-9]\d{0,8}$/u.test(read("attempt")), invalid);
-	const host = previewSamplingOrigin(input.origin).hostname;
-	const ingress = JSON.parse(kube(["get", "ingress", "agent-infra-web", "-n", input.namespace, "-o", "json"]));
-	assert(ingress.metadata?.name === "agent-infra-web" && ingress.metadata.namespace === input.namespace &&
-		ingress.metadata.uid && ingress.metadata.resourceVersion && !ingress.metadata.deletionTimestamp &&
-		ingress.spec?.ingressClassName === input.ingressClass &&
-		ingress.spec.rules?.length === 1 && ingress.spec.rules[0]?.host === host &&
-		isDeepStrictEqual(ingress.spec.tls, [{ hosts: [host], secretName: input.tlsSecret }]) &&
-		ingress.metadata.annotations?.["meta.helm.sh/release-name"] === "agent-infra" &&
-		ingress.metadata.annotations?.["meta.helm.sh/release-namespace"] === input.namespace, invalid);
 	return {
 		installedSourceSha: read("sourceSha"), markerUid: marker.metadata.uid, markerVersion: marker.metadata.resourceVersion,
 		installedRun: read("runId"), installedAttempt: read("attempt"),
-		ingressUid: ingress.metadata.uid, ingressVersion: ingress.metadata.resourceVersion,
+		route: readPreviewSamplingRoute(kube, input),
 	};
 }
 
@@ -70,7 +62,7 @@ async function resolveSampleAddresses(origin: string) {
 	return addresses;
 }
 
-export async function samplePreviewBrowserSources({ slot, app, release, executor, kube, run, runner, journal }: {
+export async function samplePreviewBrowserSources({ slot, app, release, executor, kube, run, runner, journal, external }: {
 	slot: PreviewInstallationSlot;
 	app: string;
 	release: Parameters<typeof previewImagePullContext>[1];
@@ -79,6 +71,11 @@ export async function samplePreviewBrowserSources({ slot, app, release, executor
 	run: { runId: string; attempt: string };
 	runner?: string;
 	journal: (entry: object) => void;
+	external?: {
+		execute: (tool: string, args: string[]) => string;
+		resolve: typeof resolveSampleAddresses;
+		connect: typeof request;
+	};
 }) {
 	const context = await previewImagePullContext(slot, release);
 	const { root, selected, sourceSha, lane, environment, digests, prefix, scope } = context;
@@ -96,16 +93,16 @@ export async function samplePreviewBrowserSources({ slot, app, release, executor
 		!lane.productionHosts.includes(certificate.ingress.host) && identity.namespace === namespace &&
 		identity.schemaVersion === 1 && identity.environment === selected && runner &&
 		identity.namespaceUid && identity.installationId, invalid);
-	const revision = deployedPreviewRevision(slot);
+	const revision = deployedPreviewRevision(slot, external?.execute);
 	const target = {
 		slot: selected, namespace, clusterUid: cluster.kubeSystemUid, namespaceUid: identity.namespaceUid,
 		installationId: identity.installationId, origin: certificate.publicOrigin,
 		ingressClass, tlsSecret: certificate.ingress.tlsSecret, revision,
 	};
 	const actual = readPreviewSamplingInstallation(kube, target);
-	assert(completedAttempt(actual.installedRun, actual.installedAttempt, undefined, selected, true), invalid);
+	assert(completedAttempt(actual.installedRun, actual.installedAttempt, external?.execute, selected, true), invalid);
 	const checkCurrent = () => assert(Number.isSafeInteger(sampling.scopeExpiresAt) && sampling.scopeExpiresAt > Date.now() &&
-		deployedPreviewRevision(slot) === revision &&
+		deployedPreviewRevision(slot, external?.execute) === revision &&
 		isDeepStrictEqual(readPreviewSamplingInstallation(kube, target), actual), invalid);
 	const egress = parseNetworkPolicyDeploymentConfigV1(policyConfig).egress;
 	validatePreviewCapacity(capacity, settings);
@@ -125,8 +122,9 @@ export async function samplePreviewBrowserSources({ slot, app, release, executor
 		.filter(binding => sampling.templates.includes(binding.id));
 	assert(templates.length === sampling.templates.length &&
 		templates.every(item => item.transport === "paseo-sdk-pod"), invalid);
-	assert(execFileSync("git", ["-C", app, "rev-parse", "--verify", "HEAD"], { encoding: "utf8", stdio: "pipe" }).trim() === sourceSha, invalid);
-	const addresses = await resolveSampleAddresses(target.origin);
+	const readRef = external?.execute ?? ((tool, args) => execFileSync(tool, args, { encoding: "utf8", stdio: "pipe" }));
+	assert(readRef("git", ["-C", app, "rev-parse", "--verify", "HEAD"]).trim() === sourceSha, invalid);
+	const addresses = await (external?.resolve ?? resolveSampleAddresses)(target.origin);
 	const tokenTarget = { run: run.runId, attempt: run.attempt, origin: target.origin, controllerPodUid: "" };
 	const placementFor = (template: typeof templates[number]) => ({
 		namespace, sourceCommit: sourceSha, templateId: template.id, imageReference: template.image.repository + "@" + template.image.digest,
@@ -153,6 +151,7 @@ export async function samplePreviewBrowserSources({ slot, app, release, executor
 	}
 	assert(local.items.length === 0, "PREVIEW_SOURCE_OPERATION_UNCONFIRMED");
 	journal({ phase: "sampling-binding", ...target, controllerNamespace: sampling.controllerNamespace,
+		operatorIdentity: { subject: sampling.operator, publicKey: sampling.operatorPublicKey, user: sampling.operatorUser },
 		...actual, run: run.runId, attempt: run.attempt, executor, sourceSha, runner, instance: hostname(), addresses });
 	for (const endpoint of addresses) {
 		checkCurrent();
@@ -165,7 +164,7 @@ export async function samplePreviewBrowserSources({ slot, app, release, executor
 		const probe = { origin: target.origin, token: runnerSample.token, ...endpoint };
 		for (const template of templates)
 			renderPreviewSourcePlacement(placementFor(template), probe, operationFor(runnerSample.expiresAt));
-		const result = await probePreviewPlatformHealth(probe);
+		const result = await probePreviewPlatformHealth(probe, external?.connect);
 		journal({ phase: "runner-terminal", token: runnerSample.token, ...result });
 		for (const template of templates) {
 			const sample = bindPreviewSourceSample(tokenTarget,

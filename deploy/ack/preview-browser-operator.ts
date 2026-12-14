@@ -23,7 +23,9 @@ const backdateMs = 5 * 60_000;
 
 const sha = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
 const pem = (key: ReturnType<typeof createPublicKey>) => key.export({ type: "spki", format: "der" });
-const username = (slot: PreviewSlot, key: Buffer) => `preview-browser-${slot}-${sha(pem(createPublicKey(key))).slice(0, 40)}`;
+export const browserOperatorKeyIdentity = (slot: PreviewSlot, key: Buffer | string) =>
+	`preview-browser-${slot}-${sha(pem(createPublicKey(key))).slice(0, 40)}`;
+const username = browserOperatorKeyIdentity;
 
 export function isReservedBrowserOperator(user: string) {
 	return /^preview-browser-p[1-5]-[a-f0-9]{40}$/u.test(user);
@@ -62,6 +64,14 @@ async function local(path: string) {
 	if (!stat) return;
 	assert(stat.isFile() && stat.nlink === 1 && (stat.mode & 0o777) === 0o600, invalid);
 	return privateBytes(path);
+}
+
+export async function readReservedBrowserOperatorKey(directory: string) {
+	inboxEntry(directory);
+	secureDirectory(directory);
+	const key = await local(join(directory, "client-key.pem"));
+	assert(key, invalid);
+	return key;
 }
 
 export function reserveBrowserOperator(slot: PreviewSlot, directory: string) {

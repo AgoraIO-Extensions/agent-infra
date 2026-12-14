@@ -254,10 +254,10 @@ function validateMaterials(data: Materials): Materials {
 	);
 	return data;
 }
-function revisions(slot: Slot) {
+function revisions(slot: Slot, run = capture) {
 	const { release, namespace } = loadPreviewLane(slot);
 	const rows = json(
-		capture("helm", [
+		run("helm", [
 			"--kubeconfig",
 			slot.kubeconfig,
 			"list",
@@ -280,8 +280,8 @@ function revisions(slot: Slot) {
 	);
 	return rows;
 }
-export function deployedPreviewRevision(slot: Slot): number {
-	const [row] = revisions(slot);
+export function deployedPreviewRevision(slot: Slot, run = capture): number {
+	const [row] = revisions(slot, run);
 	const revision = Number(row?.revision);
 	check(row?.status === "deployed" && Number.isSafeInteger(revision) && revision > 0,
 		"PREVIEW_ACCEPT_REVISION_UNAVAILABLE");
