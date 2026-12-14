@@ -1,7 +1,13 @@
 # Connection Provider 测试计划
 
-本文落实 [Connection M1 HLD 的测试策略](HLD-connection-M1.md#31-测试策略与验证证据)，不改变
-Provider、授权、Credential、Effect 或恢复边界。
+本文是 Provider catalog 的通用测试计划，测试范围按各 Provider 与 Action 的批准记录确定。
+现行 Connection 的独立身份、授权与执行边界见 [Connection M1 HLD §1](HLD-connection-M1.md#1-状态与权威)
+和[工程 Spec §13.4](SPEC-agent-infra-M1-engineering-architecture.md#134-实现与详细设计归属)。
+
+首个 GitHub Pilot 的 Provider 与 Action 范围按 [HLD §9](HLD-connection-M1.md#9-provider-pilot) 执行，
+验收和成功声明以 [Connection PRD §10](../prd/PRD-connection-M1.md#10-首个-github-pilot-验收)
+和 [HLD §13](HLD-connection-M1.md#13-pilot-验收与成功声明) 为准。下文的 GitHub Actions E2E
+记录通用计划中的一条生命周期测试入口，Pilot 仍须逐项取证。
 
 ## 测试清单
 

@@ -157,6 +157,7 @@ export function harness(world = {}) {
 				dir,
 				github,
 				codex,
+				orca: world.orca,
 				checkout: "/checkout",
 				diskPath: dir,
 				targets: world.targets ?? [],

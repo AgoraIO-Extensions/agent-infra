@@ -20,6 +20,7 @@ import {
 	readRuntimeInstallationObject,
 	verifyReceiverDenials,
 } from "../deploy/ack/external-service-acceptance/bootstrap-resume.ts";
+import { receiverPullIsolation } from "../deploy/ack/external-service-acceptance/executor.ts";
 import {
 	type Declaration,
 	declaredObjects,
@@ -877,6 +878,35 @@ test("the observed Deployment Policy fixes both Kubernetes CEL warnings and enfo
 		)
 			create(object);
 	}
+	await t.test(
+		"the installed writer reviews its own access without CRD list permission",
+		async () => {
+			const asReceiver = [
+				...connection,
+				`--as=${writer}`,
+				"--as-group=system:authenticated",
+			];
+			const denied = kubectl(asReceiver, [
+				"get",
+				"--raw",
+				"/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+			]);
+			assert.equal(denied.status, 1, denied.stdout);
+			assert.match(
+				denied.stderr,
+				/cannot list resource "customresourcedefinitions"/u,
+			);
+			const receipt = await receiverPullIsolation(writer, (args, body) =>
+				kubectl(asReceiver, args, body),
+			);
+			assert.equal(receipt?.identity?.status?.userInfo?.username, writer);
+			assert.equal(receipt?.reviews?.length, 10);
+			assert.ok(
+				receipt?.reviews?.every(({ status }) => status?.allowed === false),
+			);
+		},
+	);
+
 	const deployments = declaredObjects().objects.filter(
 		(object) => object.kind === "Deployment",
 	);

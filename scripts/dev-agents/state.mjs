@@ -23,6 +23,7 @@ import {
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { orcaWake } from "./orca-wake.mjs";
 
 export const FIELDS = ["pr", "worktree", "waiting", "next", "skill"];
 export const BLOCKER_TTL_MINUTES = { pr: 30, deploy: 90, global: 30 };
@@ -105,7 +106,7 @@ function writeAtomic(path, text) {
 	renameSync(temp, path);
 }
 
-function withLock(dir, name, action) {
+export function withLock(dir, name, action) {
 	const lock = join(dir, `.${name}.lock`);
 	for (let attempt = 0; attempt < 100; attempt += 1) {
 		try {
@@ -1012,11 +1013,9 @@ const UNRESUMED_WARNING = /message was queued, but could not resume thread/i;
 const HEAD_CHUNK = 64 * 1024;
 const HEAD_MAX_BYTES = 4 * 1024 * 1024;
 
-// desktopThread() tells whether a rollout belongs to a root thread Codex
-// Desktop started: its first line is the session_meta, which names the client
-// (`originator`) and, for a subagent, the thread that spawned it (`source`).
-export function desktopThread(path) {
-	if (!path?.endsWith(".jsonl")) return false;
+// The first line names the client and, for subagents, their parent.
+function rootThreadMeta(path) {
+	if (!path?.endsWith(".jsonl")) return null;
 	let fd;
 	try {
 		fd = openSync(path, "r");
@@ -1032,17 +1031,20 @@ export function desktopThread(path) {
 			head.subarray(0, end < 0 ? head.length : end).toString("utf8"),
 		);
 		const source = meta.payload?.source;
-		return (
-			meta.type === "session_meta" &&
-			meta.payload?.originator === "Codex Desktop" &&
+		return meta.type === "session_meta" &&
 			!(source && typeof source === "object" && "subagent" in source)
-		);
+			? meta.payload
+			: null;
 	} catch {
 		// An unreadable rollout or one cut before its first line ends.
-		return false;
+		return null;
 	} finally {
 		if (fd !== undefined) closeSync(fd);
 	}
+}
+
+export function desktopThread(path) {
+	return rootThreadMeta(path)?.originator === "Codex Desktop";
 }
 
 // codexOpen() asks Codex Desktop to open a thread through its deep link, so
@@ -1424,7 +1426,7 @@ export function takeNotices(
 		const unread = notices.filter(current(now));
 		if (ending && unread.length === 0) {
 			ensureDir(join(dir, "notice-stops"));
-			writeAtomic(stopped, `${JSON.stringify({ at: utcNow(now) })}\n`);
+			writeAtomic(stopped, `${JSON.stringify({ at: now.toISOString() })}\n`);
 		} else rmSync(stopped, { force: true });
 		return unread;
 	});
@@ -1469,12 +1471,42 @@ export const noticeWake = (token, unread) =>
 	`${NOTICE_WAKE_PREFIX} ${token}：入队时有 ${unread} 条未读通知，由 hook 在本回合注入；本回合没有注入通知，说明已在上一回合送达，忽略本条。`;
 const WAKE_TOKEN = /^\[agent-infra\] 通知唤醒 ([0-9a-f-]{36})：/;
 
+function orcaWakeToken(prompt) {
+	const token = WAKE_TOKEN.exec(prompt)?.[1];
+	const unread = /：入队时有 ([1-9]\d*) 条未读通知，/.exec(prompt)?.[1];
+	return token && unread && prompt === noticeWake(token, unread) ? token : null;
+}
+
+// A chat may have been cleared after sending started. Only a known Orca wake
+// for another thread is blocked. Ordinary prompts and legacy queue prompts
+// still enter the usual hook flow.
+export function isForeignOrcaWake(session, prompt, { dir = stateDir() } = {}) {
+	if (typeof prompt !== "string" || !prompt.startsWith(NOTICE_WAKE_PREFIX))
+		return false;
+	const token = orcaWakeToken(prompt);
+	if (!token) return false;
+	const folder = join(dir, "notice-wakes");
+	if (!existsSync(folder)) return false;
+	return readdirSync(folder, { withFileTypes: true }).some((entry) => {
+		if (!entry.isFile() || !entry.name.endsWith(".json")) return false;
+		const owner = entry.name.slice(0, -".json".length);
+		if (!UUID.test(owner) || owner === session) return false;
+		try {
+			const marker = readJson(wakePath(dir, owner), null);
+			return marker?.transport === "orca" && marker.token === token;
+		} catch {
+			return false;
+		}
+	});
+}
+
 // consumeWake() runs in the UserPromptSubmit hook. A wake-up's own turn clears
 // its marker; a wake-up with another token is an older one, and its turn
 // leaves a newer marker alone. A turn started by any other prompt clears a
-// marker whose wake-up is confirmed gone from the queue: turns run one at a
+// Codex marker whose wake-up is confirmed gone from the queue: turns run one at a
 // time, so a wake-up that had started a turn was cleared by that turn's hook,
-// and this one was removed in Codex Desktop or never queued.
+// and this one was removed in Codex Desktop or never queued. Orca markers
+// can only be consumed by a matching prompt.
 export function consumeWake(
 	session,
 	prompt,
@@ -1488,8 +1520,16 @@ export function consumeWake(
 		const marker = readJson(path, null);
 		if (!marker) return false;
 		if (wake) {
-			if (marker.token !== WAKE_TOKEN.exec(text)?.[1]) return false;
-		} else if (sendingNow(marker, now) || queued(session) !== false)
+			const token =
+				marker.transport === "orca"
+					? orcaWakeToken(text)
+					: WAKE_TOKEN.exec(text)?.[1];
+			if (marker.token !== token) return false;
+		} else if (
+			marker.transport === "orca" ||
+			sendingNow(marker, now) ||
+			queued(session) !== false
+		)
 			return false;
 		rmSync(path, { force: true });
 		return true;
@@ -1497,7 +1537,8 @@ export function consumeWake(
 }
 
 // queueWake() queues one wake-up for a session unless one is already queued
-// or being sent. A marked wake-up that is not in Codex's queue either started
+// or being sent. An Orca attempt remains reserved even when its outcome is
+// unknown. A Codex wake-up that is no longer in its queue either started
 // a turn, whose hook clears the marker, or is lost (removed in Codex Desktop,
 // or never queued); it is lost when the session's rollout records no turn
 // starting since the marker was written. A turn that started since then and
@@ -1517,6 +1558,8 @@ export function queueWake(
 		startedSince = rolloutStartedSince,
 		inTurn = rolloutInTurn,
 		unread = 1,
+		locateOrca = () => null,
+		orca,
 	} = {},
 ) {
 	const path = wakePath(dir, session);
@@ -1525,6 +1568,10 @@ export function queueWake(
 		const marker = readJson(path, null);
 		if (marker) {
 			if (sendingNow(marker, now)) return "另一条通知正在排唤醒";
+			if (marker.transport === "orca")
+				return marker.state === "accepted"
+					? "Orca 已受理唤醒，等同一 token 的 hook"
+					: "上次 Orca 唤醒仍待核查，见 notice-wakes 标记";
 			// An unresumed wake-up reached the queue: it waits there until the
 			// thread is opened, and the patrol tells the user.
 			const unresumed = marker.state === "unresumed";
@@ -1554,6 +1601,43 @@ export function queueWake(
 		return null;
 	});
 	if (pending) return { woke: false, reason: pending };
+	const target = locateOrca();
+	if (target) {
+		const selected = withLock(dir, `notices-${session}`, () => {
+			const marker = readJson(path, null);
+			if (marker?.token !== token) return false;
+			const stop = readJson(stopPath(dir, session), null);
+			const running = inTurn(session);
+			const newerTurn = stop
+				? running !== false && startedSince(session, stop.at)
+				: running || target.working;
+			if (newerTurn) {
+				rmSync(path, { force: true });
+				return false;
+			}
+			writeAtomic(
+				path,
+				`${JSON.stringify({
+					...marker,
+					transport: "orca",
+					chatId: target.chatId,
+				})}\n`,
+			);
+			return true;
+		});
+		if (!selected)
+			return { woke: false, reason: "会话正在跑回合或唤醒标记已变更" };
+		const result = sendOrcaWake({
+			dir,
+			session,
+			token,
+			path,
+			orca,
+			target,
+			unread,
+		});
+		if (result) return result;
+	}
 	const outcome = send(session, noticeWake(token, unread));
 	const warning = outcome?.unresumed;
 	const opened = outcome?.opened === true;
@@ -1575,6 +1659,47 @@ export function queueWake(
 	if (opened) return { woke: true, opened: true };
 	if (warning) return { woke: false, unresumed: true, reason: warning };
 	return { woke: false, failed: true, reason: String(outcome) };
+}
+
+function sendOrcaWake({ dir, session, token, path, orca, target, unread }) {
+	let outcome;
+	try {
+		outcome = orca.send(target, noticeWake(token, unread));
+		if (
+			outcome.state !== "not-started" &&
+			outcome.state !== "unconfirmed" &&
+			!orca.stillBound(session, target)
+		)
+			outcome = { ...outcome, state: "unconfirmed" };
+	} catch {
+		outcome = { state: "unconfirmed" };
+	}
+	const fallback = outcome.state === "not-started";
+	const updated = withLock(dir, `notices-${session}`, () => {
+		const marker = readJson(path, null);
+		if (marker?.token !== token) return false;
+		const next = fallback
+			? { token, state: "sending", at: marker.at }
+			: { ...marker, ...outcome };
+		writeAtomic(path, `${JSON.stringify(next)}\n`);
+		return true;
+	});
+	if (fallback)
+		return updated ? null : { woke: false, reason: "唤醒标记已变更" };
+	const result = {
+		transport: "orca",
+		...(outcome.requestId ? { requestId: outcome.requestId } : {}),
+	};
+	if (outcome.state === "accepted") return { woke: true, ...result };
+	return {
+		woke: false,
+		...result,
+		failed: true,
+		reason:
+			outcome.state === "refused"
+				? "Orca 拒绝唤醒，见 notice-wakes 标记"
+				: "Orca 唤醒结果未确认，见 notice-wakes 标记",
+	};
 }
 
 // waitingWakes() lists the wake-ups that may wait in Codex's queue without
@@ -1630,7 +1755,18 @@ function rolloutInTurn(id) {
 // next owner. `inTurn` is null when the rollout cannot tell.
 export function wakeForNotices(
 	session,
-	{ dir, now, send, queued, startedSince, status, inTurn, unread },
+	{
+		dir,
+		now,
+		send,
+		queued,
+		startedSince,
+		status,
+		inTurn,
+		unread,
+		rollout = (id) => codexSessions(codexHome()).get(id)?.path,
+		orca = orcaWake(),
+	},
 ) {
 	if (!UUID.test(session)) return { woke: false, reason: "不是 Codex 会话" };
 	const state = status(session);
@@ -1646,6 +1782,15 @@ export function wakeForNotices(
 		startedSince,
 		inTurn,
 		unread,
+		orca,
+		locateOrca: () => {
+			const meta = rootThreadMeta(rollout(session));
+			return meta?.id === session &&
+				meta.originator === "orca_desktop" &&
+				typeof meta.source === "string"
+				? orca.locate(session)
+				: null;
+		},
 	});
 }
 
@@ -1685,6 +1830,8 @@ export function notifyOwner(
 		status = (id) =>
 			sessionStatus(id, markBlocked(codexSessions(codexHome()), [id]), now),
 		inTurn = rolloutInTurn,
+		rollout,
+		orca,
 	} = {},
 ) {
 	const number = issueNumber(issue);
@@ -1738,6 +1885,8 @@ export function notifyOwner(
 			startedSince,
 			status,
 			inTurn,
+			rollout,
+			orca,
 			unread,
 		}),
 	};

@@ -2,8 +2,9 @@
 
 ## `sourceRevision`
 
-当前 worktree branch 的 upstream 最新 commit SHA。Harness 在运行开始 fetch 并只允许快进
-到这个 SHA；它不固定为 `main`。
+同步后的当前 worktree `HEAD` 的 commit SHA。Harness 同步当前分支配置的 upstream。
+本地与 upstream 同步时沿用当前提交，本地领先时保留本地提交，落后时快进到 upstream，
+双方分叉时中止运行。[同步与来源固定规则](../../deploy/local/E2E-HARNESS.md)
 
 ## `imageBundle`
 
