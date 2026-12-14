@@ -158,7 +158,7 @@ test("Node runtime images contain only production deployment artifacts", async (
 						"RUN cp -R /prod/platform-worker /prod/platform-worker-normalized",
 						"&& rm -r /prod/platform-worker",
 						"&& mv /prod/platform-worker-normalized /prod/platform-worker",
-						"&& node apps/platform-worker/split-deployment.mjs /prod/platform-worker /prod/platform-worker-dependencies",
+						"&& node scripts/split-pnpm-deployment.mjs /prod/platform-worker /prod/platform-worker-dependencies",
 					].join(" "),
 				),
 				"the Worker must move package directories in the RUN that creates them",
@@ -222,6 +222,54 @@ test("Agents Anywhere adapter deployment discards compile-time metadata", async 
 		dockerfile,
 		/\/prod\/adapter-normalized/,
 		"agents-anywhere-adapter must normalize the copied deployment tree",
+	);
+});
+
+test("RuntimeHost layers its normalized deployment after the full builder checks", async () => {
+	const dockerfile = await readFile(
+		"apps/agent-runtime-host/Dockerfile",
+		"utf8",
+	);
+	const stages = dockerfile.split(/(?=^FROM )/m);
+	const builder = stages.find((stage) => /^FROM .+ AS builder$/m.test(stage));
+	const split = stages.find((stage) =>
+		stage.startsWith("FROM builder AS runtime-deployment\n"),
+	);
+	const runtime = stages.find((stage) => /^FROM .+ AS runtime$/m.test(stage));
+	assert.ok(
+		builder && split && runtime,
+		"builder, runtime-deployment and runtime stages are required",
+	);
+	assert.doesNotMatch(builder, /split-pnpm-deployment/);
+	for (const native of ["Claude", "Pi", "OpenCode"]) {
+		assert.match(
+			builder,
+			new RegExp(
+				`^RUN cd /prod/agent-runtime-host && .*verify${native}Installation`,
+				"m",
+			),
+		);
+	}
+	assert.match(dockerfile, /^FROM builder AS installed-skill-test$/m);
+	assert.ok(
+		split
+			.replace(/\\\n[ \t]*/g, "")
+			.split("\n")
+			.includes(
+				"RUN cp -a /prod/agent-runtime-host /prod/agent-runtime-host-app " +
+					"&& node scripts/split-pnpm-deployment.mjs /prod/agent-runtime-host-app /prod/agent-runtime-host-dependencies",
+			),
+		"RuntimeHost must move package directories in the RUN that creates them",
+	);
+	const copies = [
+		"COPY --from=runtime-deployment --chown=node:node /prod/agent-runtime-host-dependencies/ ./",
+		"COPY --from=runtime-deployment --chown=node:node /prod/agent-runtime-host-app/ ./",
+	];
+	assert.deepEqual(dockerfile.match(/^COPY .* \/prod\/.*$/gm), copies);
+	assert.ok(runtime.includes(`${copies.join("\n")}\nRUN printf`));
+	assert.match(
+		runtime,
+		/runtimeRequire\.resolve\("playwright-core\/package\.json"\)/,
 	);
 });
 

@@ -168,6 +168,12 @@ jobs:
                     source=true
                     add_image agents-anywhere-adapter
                     ;;
+                  scripts/split-pnpm-deployment.mjs)
+                    source=true
+                    runtime=true
+                    workload=true
+                    add_image platform-worker agent-runtime-host
+                    ;;
                   deploy/images/*|deploy/release/*)
                     # Release/image tooling changes can affect every image surface.
                     source=true
