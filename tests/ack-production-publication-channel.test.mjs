@@ -347,3 +347,51 @@ test("material uses only named reads and loads the original Secret on each reque
 		Array(2).fill(["Secret", "publication-authority"]),
 	);
 });
+
+test("#5590 the release reader accepts only a failed --atomic rollback copy of the deployed manifest", async (t) => {
+	const { mkdtempSync, writeFileSync, chmodSync, rmSync } = await import(
+		"node:fs"
+	);
+	const { tmpdir } = await import("node:os");
+	const { join } = await import("node:path");
+	const { publicationCluster } = await import(
+		"../deploy/ack/publication-channel.ts"
+	);
+	const dir = mkdtempSync(join(tmpdir(), "publication-release-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	writeFileSync(
+		join(dir, "helm"),
+		`#!/usr/bin/env bash
+case "$5 $6" in
+  "status agent-infra") printf '{"version":172,"info":{"status":"failed","description":"Rollback to 170"}}' ;;
+  "history agent-infra") printf '[{"revision":170,"status":"deployed"},{"revision":171,"status":"failed"},{"revision":172,"status":"'"$LATEST_STATUS"'"}]' ;;
+  "get manifest") [[ "$9" == 171 ]] && echo upgraded || echo "kind: ConfigMap" ;;
+  "get values") echo '{}' ;;
+  *) exit 9 ;;
+esac
+`,
+	);
+	chmodSync(join(dir, "helm"), 0o755);
+	const read = (env) => {
+		const saved = {
+			PATH: process.env.PATH,
+			LATEST_STATUS: process.env.LATEST_STATUS,
+		};
+		Object.assign(process.env, { PATH: `${dir}:${process.env.PATH}`, ...env });
+		try {
+			return publicationCluster(
+				join(dir, "kubeconfig"),
+				namespace,
+			).readRelease();
+		} finally {
+			for (const [key, value] of Object.entries(saved))
+				if (value === undefined) delete process.env[key];
+				else process.env[key] = value;
+		}
+	};
+	assert.equal(read({ LATEST_STATUS: "failed" }).version, 172);
+	assert.throws(
+		() => read({ LATEST_STATUS: "pending-rollback" }),
+		/PRODUCTION_PUBLICATION_CHANNEL_UNAVAILABLE/u,
+	);
+});

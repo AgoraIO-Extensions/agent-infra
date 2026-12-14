@@ -70,10 +70,20 @@ export function publicationCluster(kubeconfig: string, history: string): Cluster
 		if (Boolean(policy.clusterTLS?.deployerPort) !== Boolean(values.automaticTemplatePublication?.clusterTLS?.deployerPort)) unavailable();
 		return { version, info, manifest, policy, values };
 	}
+	// #5590: a failed upgrade whose --atomic rollback also failed leaves only failed revisions above the deployed one,
+	// the last being Helm's copy of the deployed manifest. production-deploy continues from that copy.
+	function failedDeployedCopy(latest: number) {
+		const history: Array<{ revision: number; status: string }> = JSON.parse(helm("history", namespace, "--max", "20", "-o", "json"));
+		const deployed = history.filter((entry) => entry.status === "deployed").at(-1);
+		if (!deployed || history.at(-1)?.revision !== latest || latest <= deployed.revision ||
+			!history.filter((entry) => entry.revision > deployed.revision).every((entry) => entry.status === "failed")) return false;
+		return helm("get", "manifest", namespace, "--revision", String(latest)) ===
+			helm("get", "manifest", namespace, "--revision", String(deployed.revision));
+	}
 	return {
 		readRelease() {
 			const { version, info } = JSON.parse(helm("status", namespace, "-o", "json"));
-			if (info?.status !== "deployed") unavailable();
+			if (info?.status !== "deployed" && !(info?.status === "failed" && failedDeployedCopy(version))) unavailable();
 			return release(version, info);
 		},
 		readArchive(expected) {
