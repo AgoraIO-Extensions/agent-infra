@@ -1138,6 +1138,12 @@ if (process.argv[2] && process.argv[2] !== "-") writeFileSync(process.argv[2], "
 		recursive: true,
 	});
 	appendFileSync(join(appAck, "chart", "Chart.yaml"), "# app-source-fixture\n");
+	if (cachePreparation?.legacyChart) {
+		const schemaPath = join(appAck, "chart", "values.schema.json");
+		const schema = JSON.parse(readFileSync(schemaPath, "utf8"));
+		delete schema.properties.imageCaches.properties.productionPrewarm;
+		writeFileSync(schemaPath, JSON.stringify(schema));
+	}
 	for (const [module, names] of Object.entries(appSourceExports))
 		writeFileSync(
 			join(appFixture, module),
@@ -9686,7 +9692,7 @@ test("#5443 AC-3: a matching Apply runs only its own deployment entries and list
 	);
 });
 
-test("production Apply binds the selected historical caches to its native Plan and rejects inventory drift", (t) => {
+function productionImageCacheFixture() {
 	const image = (name, char) =>
 		`registry.example.test/${name}@sha256:${char.repeat(64)}`;
 	const manifests = releaseManifests();
@@ -9730,14 +9736,12 @@ test("production Apply binds the selected historical caches to its native Plan a
 			},
 		})),
 	};
-	const h = harness({
-		cachePreparation: {
-			values: adopted,
-			baseline: baseline.stdout,
-			inventory,
-			candidate,
-		},
-	});
+	return { values: adopted, baseline: baseline.stdout, inventory, candidate };
+}
+
+test("production Apply binds the selected historical caches to its native Plan and rejects inventory drift", (t) => {
+	const fixture = productionImageCacheFixture();
+	const h = harness({ cachePreparation: fixture });
 	t.after(h.cleanup);
 	assert.equal(h.run("plan", { DEPLOY_COMMAND: "deploy" }), 0, h.stderr());
 	const receipt = h.receipt().imageCachePreparation;
@@ -9761,10 +9765,24 @@ test("production Apply binds the selected historical caches to its native Plan a
 		...h.uploadAdministratorPlan(),
 		PLANNED_RELEASE: output.release_identity,
 	};
-	h.setCacheInventory({ ...inventory, items: [] });
+	h.setCacheInventory({ ...fixture.inventory, items: [] });
 	assert.equal(h.run("apply", apply), 1);
 	assert.match(h.receipt().error, /DEPLOY_IMAGE_CACHE_PLAN_MOVED/u);
 	assert(!h.calls().includes("deploy.sh prod deploy"));
+	h.setCacheInventory(fixture.inventory);
+	const candidateFile = join(h.root, "imagecache-candidate.json");
+	writeFileSync(
+		candidateFile,
+		JSON.stringify({
+			...fixture.candidate,
+			imageCaches: { ...fixture.candidate.imageCaches, enabled: false },
+		}),
+	);
+	assert.equal(h.run("apply", apply), 1);
+	assert.match(h.receipt().error, /DEPLOY_IMAGE_CACHE_PLAN_MOVED/u);
+	assert(!h.calls().includes("deploy.sh prod deploy"));
+	writeFileSync(candidateFile, JSON.stringify(fixture.candidate));
+
 	assert.equal(
 		h.run("plan", { DEPLOY_COMMAND: "diff", CACHE_INVENTORY_UNREADABLE: "1" }),
 		0,
@@ -9799,7 +9817,7 @@ test("production Apply binds the selected historical caches to its native Plan a
 		PLANNED_RELEASE: fallbackOutputs.release_identity,
 	};
 	for (const unreadable of ["1", "0"]) {
-		h.setCacheInventory(inventory);
+		h.setCacheInventory(fixture.inventory);
 		assert.equal(
 			h.run("apply", {
 				...fallbackApply,
@@ -9815,4 +9833,33 @@ test("production Apply binds the selected historical caches to its native Plan a
 		h.stdout() + h.stderr() + h.summary() + JSON.stringify(h.receipt()),
 		/rejected-private-registry-host|registry.example.test/u,
 	);
+});
+
+test("production Plan reports exact legacy ImageCache changes without live inventory", (t) => {
+	const fixture = productionImageCacheFixture();
+	const h = harness({ cachePreparation: { ...fixture, legacyChart: true } });
+	t.after(h.cleanup);
+	assert.equal(h.run("plan", { DEPLOY_COMMAND: "diff" }), 0, h.stderr());
+	assert.deepEqual(h.receipt().imageCachePreparation, {
+		baseRevision: 112,
+		mode: "legacy",
+		history: "unknown",
+		manifest: { added: 5, removed: 5, changed: 0, unchanged: 4 },
+	});
+	assert.doesNotMatch(h.kubeCalls(), /get --raw .*imagecaches/u);
+});
+
+test("production Plan reports all previous ImageCaches removed when the candidate disables them", (t) => {
+	const fixture = productionImageCacheFixture();
+	fixture.candidate.imageCaches.enabled = false;
+	const h = harness({ cachePreparation: fixture });
+	t.after(h.cleanup);
+	assert.equal(h.run("plan", { DEPLOY_COMMAND: "deploy" }), 0, h.stderr());
+	assert.deepEqual(h.receipt().imageCachePreparation, {
+		baseRevision: 112,
+		mode: "inactive",
+		history: "unknown",
+		manifest: { added: 0, removed: 9, changed: 0, unchanged: 0 },
+	});
+	assert.doesNotMatch(h.kubeCalls(), /get --raw .*imagecaches/u);
 });
