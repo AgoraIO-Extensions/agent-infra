@@ -297,8 +297,12 @@ export function targetStatus(target, { api = github, logs = (id) => ghText(`acti
 	const findings = [];
 	const add = (kind, detail, owner, next) => findings.push({ kind, detail, owner, next });
 	for (const item of active) {
-		if (item.state === "queued") add("queued", `运行 ${item.run}（${item.command}）已排队 ${item.minutes} 分钟。`, "github", "排队中，不要再触发或取消；新请求会替换尚未开始的同组请求。");
-		else add("running", `运行 ${item.run}（${item.command}）进行中，已 ${item.minutes} 分钟。`, "github", "等待结束，不要取消或重跑。");
+		if (item.state === "queued") {
+			const queue = target === "production"
+				? "新请求可能替换尚未开始的同组请求。"
+				: "预览按槽位使用 `queue: max` 排队。";
+			add("queued", `运行 ${item.run}（${item.command}）已排队 ${item.minutes} 分钟。`, "github", `${queue} 排队中，不要再触发或取消，也不要重跑。`);
+		} else add("running", `运行 ${item.run}（${item.command}）进行中，已 ${item.minutes} 分钟。`, "github", "等待结束，不要取消或重跑。");
 	}
 	let failure = null;
 	if (last && last.conclusion === "failure") {
@@ -321,7 +325,7 @@ export function targetStatus(target, { api = github, logs = (id) => ghText(`acti
 	}
 	const undeployed = versionReadback || destroy ? [] : mergedSince(lastVersionWrite?.created_at, api);
 	if (undeployed.length > 0 && active.length === 0) {
-		add("undeployed", `上次成功部署后合入了 ${undeployed.length} 个 PR：${undeployed.slice(0, 10).map((n) => `#${n}`).join("、")}${undeployed.length > 10 ? " 等" : ""}。`, "releaser", target === "production" ? "等 Daily 验收会话发版；紧急修复由主会话写明原因后派发布 Agent。" : "部署 main 最新提交，一次覆盖这些 PR。");
+		add("undeployed", `上次成功部署后合入了 ${undeployed.length} 个 PR：${undeployed.slice(0, 10).map((n) => `#${n}`).join("、")}${undeployed.length > 10 ? " 等" : ""}。`, "releaser", target === "production" ? "等 Daily 验收会话发版；紧急修复由主会话写明原因后派发布 Agent。" : "按 release 第 4 步选择预览源提交。普通预览取 main 上最近一个 CI 成功的提交。部署后用实际 Release Receipt 核对源提交是否包含各 PR 的合入提交。");
 	}
 	const status = active.some((item) => item.state !== "queued") ? "running" : active.length ? "queued" : failure ? "chain-failed" : "idle";
 	const deployed = versionReadback ?? destroy ?? deployedSource(target, lastVersionWrite, { reader: () => receipts ?? defaultReader(), api, logs });
