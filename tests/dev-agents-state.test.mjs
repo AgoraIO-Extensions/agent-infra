@@ -918,6 +918,12 @@ if (method === "show") {
 	const places = mode === "duplicate" ? [place, place] : mode === "closed" ? [] : [place];
 	console.log(JSON.stringify({ ok: true, result: { orcaSessionId: chat, kind: "chat", places }, _meta: runtime }));
 } else if (method === "send") {
+	if (mode === "rebind-during-send") {
+		const { DatabaseSync } = require("node:sqlite");
+		const db = new DatabaseSync(${JSON.stringify(database)});
+		db.prepare("UPDATE agent_session_records SET record_json = json_set(record_json, '$.providerHandleChain[0].handle.threadId', ?)").run("${ORCA_REQUEST}");
+		db.close();
+	}
 	if (mode === "timeout") { setTimeout(() => {}, 10_000); return; }
 	if (mode === "interrupted") { process.kill(process.ppid, "SIGKILL"); process.exit(1); }
 	if (mode === "refused") {
@@ -1055,6 +1061,89 @@ test("a change after the Orca probe prevents its send and preserves Codex fallba
 		assert.equal(notify("notification", { ...local, orca }).woke, true);
 		assert.equal(local.reads().length, 2);
 		assert.equal(queue.length, 1);
+	}));
+
+test("Orca working may lag the last Stop, but a newer running turn gets no wake", () =>
+	isolated(async (dir) => {
+		const { notify, hook, at, queue } = thread(dir);
+		const orca = localOrca(dir, { mode: "working" });
+		assert.equal(
+			await hook({ hook_event_name: "Stop", stop_hook_active: true }),
+			null,
+		);
+		at(1);
+		const running = { ...orca, inTurn: () => true };
+		assert.equal(
+			notify("new turn", { ...running, startedSince: () => true }).woke,
+			false,
+		);
+		assert.equal(
+			orca.reads().some((call) => call[1] === "send"),
+			false,
+		);
+		assert.equal(
+			notify("last Stop", { ...running, startedSince: () => false }).woke,
+			true,
+		);
+		assert.equal(orca.reads().filter((call) => call[1] === "send").length, 1);
+		assert.deepEqual(queue, []);
+	}));
+
+test("a valid Orca receipt after a rebind remains unconfirmed and is never replayed", () =>
+	isolated((dir) => {
+		const { notify, at, queue } = thread(dir);
+		const orca = localOrca(dir, { mode: "rebind-during-send" });
+		const result = notify("original thread notification", orca);
+		assert.equal(result.woke, false);
+		assert.equal(result.requestId, ORCA_REQUEST);
+		const marker = join(dir, "notice-wakes", `${TARGET}.json`);
+		assert.equal(JSON.parse(readFileSync(marker, "utf8")).state, "unconfirmed");
+		at(10);
+		assert.equal(notify("latest notice", orca).woke, false);
+		assert.equal(orca.reads().filter((call) => call[1] === "send").length, 1);
+		assert.deepEqual(queue, []);
+	}));
+
+test("another thread blocks a known Orca wake before taking any notices", () =>
+	isolated(async (dir) => {
+		const { notify, hook } = thread(dir);
+		const orca = localOrca(dir, { mode: "rebind-during-send" });
+		assert.equal(notify("notice for original thread", orca).woke, false);
+		const wake = orca.reads()[2][3];
+		addNotice(
+			ORCA_REQUEST,
+			{ key: "replacement", state: "new", text: "replacement thread notice" },
+			{ dir },
+		);
+		const otherPrompt = (prompt, cwd = process.cwd()) =>
+			handle(
+				{
+					session_id: ORCA_REQUEST,
+					cwd,
+					hook_event_name: "UserPromptSubmit",
+					prompt,
+				},
+				{ dir, rules: () => "" },
+			);
+		assert.equal((await otherPrompt(wake))?.decision, "block");
+		assert.equal((await otherPrompt(wake, dir))?.decision, "block");
+		assert.equal(peekNotices(ORCA_REQUEST, { dir }).length, 1);
+		assert.equal(peekNotices(TARGET, { dir, now: minutes(0) }).length, 1);
+		const legacy = wake.replace(tokenOf(wake), ORCA_RUNTIME);
+		assert.match(
+			JSON.stringify(await otherPrompt(legacy)),
+			/replacement thread notice/,
+		);
+		assert.match(
+			JSON.stringify(
+				await hook({ hook_event_name: "UserPromptSubmit", prompt: wake }),
+			),
+			/notice for original thread/,
+		);
+		assert.equal(
+			existsSync(join(dir, "notice-wakes", `${TARGET}.json`)),
+			false,
+		);
 	}));
 
 test("a concurrent notice and an early hook do not duplicate or restore an Orca wake", () =>

@@ -1426,7 +1426,7 @@ export function takeNotices(
 		const unread = notices.filter(current(now));
 		if (ending && unread.length === 0) {
 			ensureDir(join(dir, "notice-stops"));
-			writeAtomic(stopped, `${JSON.stringify({ at: utcNow(now) })}\n`);
+			writeAtomic(stopped, `${JSON.stringify({ at: now.toISOString() })}\n`);
 		} else rmSync(stopped, { force: true });
 		return unread;
 	});
@@ -1471,6 +1471,35 @@ export const noticeWake = (token, unread) =>
 	`${NOTICE_WAKE_PREFIX} ${token}：入队时有 ${unread} 条未读通知，由 hook 在本回合注入；本回合没有注入通知，说明已在上一回合送达，忽略本条。`;
 const WAKE_TOKEN = /^\[agent-infra\] 通知唤醒 ([0-9a-f-]{36})：/;
 
+function orcaWakeToken(prompt) {
+	const token = WAKE_TOKEN.exec(prompt)?.[1];
+	const unread = /：入队时有 ([1-9]\d*) 条未读通知，/.exec(prompt)?.[1];
+	return token && unread && prompt === noticeWake(token, unread) ? token : null;
+}
+
+// A chat may have been cleared after sending started. Only a known Orca wake
+// for another thread is blocked. Ordinary prompts and legacy queue prompts
+// still enter the usual hook flow.
+export function isForeignOrcaWake(session, prompt, { dir = stateDir() } = {}) {
+	if (typeof prompt !== "string" || !prompt.startsWith(NOTICE_WAKE_PREFIX))
+		return false;
+	const token = orcaWakeToken(prompt);
+	if (!token) return false;
+	const folder = join(dir, "notice-wakes");
+	if (!existsSync(folder)) return false;
+	return readdirSync(folder, { withFileTypes: true }).some((entry) => {
+		if (!entry.isFile() || !entry.name.endsWith(".json")) return false;
+		const owner = entry.name.slice(0, -".json".length);
+		if (!UUID.test(owner) || owner === session) return false;
+		try {
+			const marker = readJson(wakePath(dir, owner), null);
+			return marker?.transport === "orca" && marker.token === token;
+		} catch {
+			return false;
+		}
+	});
+}
+
 // consumeWake() runs in the UserPromptSubmit hook. A wake-up's own turn clears
 // its marker; a wake-up with another token is an older one, and its turn
 // leaves a newer marker alone. A turn started by any other prompt clears a
@@ -1491,7 +1520,11 @@ export function consumeWake(
 		const marker = readJson(path, null);
 		if (!marker) return false;
 		if (wake) {
-			if (marker.token !== WAKE_TOKEN.exec(text)?.[1]) return false;
+			const token =
+				marker.transport === "orca"
+					? orcaWakeToken(text)
+					: WAKE_TOKEN.exec(text)?.[1];
+			if (marker.token !== token) return false;
 		} else if (
 			marker.transport === "orca" ||
 			sendingNow(marker, now) ||
@@ -1573,10 +1606,12 @@ export function queueWake(
 		const selected = withLock(dir, `notices-${session}`, () => {
 			const marker = readJson(path, null);
 			if (marker?.token !== token) return false;
-			if (
-				target.working ||
-				(!existsSync(stopPath(dir, session)) && inTurn(session))
-			) {
+			const stop = readJson(stopPath(dir, session), null);
+			const running = inTurn(session);
+			const newerTurn = stop
+				? running !== false && startedSince(session, stop.at)
+				: running || target.working;
+			if (newerTurn) {
 				rmSync(path, { force: true });
 				return false;
 			}
@@ -1623,6 +1658,8 @@ function sendOrcaWake({ dir, session, token, path, orca, target, unread }) {
 	let outcome;
 	try {
 		outcome = orca.send(target, noticeWake(token, unread));
+		if (outcome.state !== "unconfirmed" && !orca.stillBound(session, target))
+			outcome = { ...outcome, state: "unconfirmed" };
 	} catch {
 		outcome = { state: "unconfirmed" };
 	}

@@ -128,9 +128,8 @@ export function orcaWake({
 				!currentBinding(database, thread, chatId)
 			)
 				return null;
-			if (place.state === "working") return { working: true };
-			return ["idle", "done"].includes(place.state)
-				? { chatId, runtime }
+			return ["idle", "done", "working"].includes(place.state)
+				? { chatId, runtime, working: place.state === "working" }
 				: null;
 		},
 		send({ chatId, runtime }, message) {

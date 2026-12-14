@@ -247,12 +247,18 @@ HEAD。这一步运行的是本地 `main` 里的 hook，所以本地 `main` 至�
   提取唯一 Orca 地址。用同一本机运行时按地址回读，确认聊天只有一个在场位置，且为本机 Codex chat。再只读核对 Orca
   `agent-session-domain.db` 里的当前绑定。清空聊天可能保留历史别名，每次都重查当前绑定。发送使用 `orca agent send`
   和 `--environment local`，每条 CLI 调用限时 5 秒。
-- 发送前找不到可确认的 Orca 聊天时，走原有 `codex queue --resume` 路径。已核实的 Orca 聊天正在跑回合时，由它的 hook
-  收取通知。没有匹配的本机应用或版本时也走 Codex 路径。
+- 发送前找不到可确认的 Orca 聊天时，走原有 `codex queue --resume` 路径。没有匹配的本机应用或版本时也走 Codex 路径。
+- 已核实的 Orca 聊天正在跑回合时，由 hook 收取通知。刚通过最后一次 `Stop` 的线程可能仍显示 `working`。这时以本地 Stop 标记
+  和 rollout 为准。如果 Stop 后没有新的进行中回合，仍可排唤醒。
 
 Orca 唤醒的标记位于状态目录的 `notice-wakes/<Codex 线程 ID>.json`，以 `transport: "orca"` 标识。发送前写 `sending`，
-只有本次聊天的有效回执才更新为 `accepted`。受理后消息可能仍在 Orca 内等待。只有 `UserPromptSubmit` 收到同一 token 才确认消费并
-清除标记。普通 prompt 仍可取走未读通知。旧 token 保留新标记。
+最后一次发送前检查通过才调用 CLI。收到有效回执后再次核对原线程绑定，绑定一致才更新为 `accepted`。发送中改绑或回读不明时记为
+`unconfirmed`，保留可用的请求 ID。Orca 1.4.309 的 `agent send` 按聊天 ID 入队，无法传入预期的 Codex 线程 ID。
+两次核对之间仍可能清空并复用该聊天 ID。见 [Orca CLI](https://orca.dev/docs/cli/reference#agents-by-id)。
+
+受理后消息可能仍在 Orca 内等待。只有原线程的 `UserPromptSubmit` 收到同一 token 才确认消费并清除标记。其他线程收到可从标记确认的
+Orca 唤醒时，hook 会在读取通知前拦截。普通 prompt 仍可取走该线程的未读通知，旧 token 保留新标记。
+见 [Codex UserPromptSubmit](https://developers.openai.com/codex/hooks#userpromptsubmit)。
 
 核查 Orca 唤醒时，`refused` 表示明确拒绝，`unconfirmed` 或留存超过 5 分钟的 `sending` 表示结果未知。标记保留时间、Orca 聊天 ID
 以及可核实的请求 ID，通知仍按原期限保留。拿到请求 ID 时，可用 `orca agent wait <requestId> --timeout 5 --environment local --json`
