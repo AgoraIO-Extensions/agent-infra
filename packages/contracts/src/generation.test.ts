@@ -361,6 +361,7 @@ describe("standard contract artifacts", () => {
 			"/api/v2/applications",
 			"/api/v2/applications/{applicationId}",
 			"/api/v2/applications/{applicationId}/credential-material-deliveries",
+			"/api/v2/applications/{applicationId}/credential-material-deliveries/lookup",
 			"/api/v2/applications/{applicationId}/credential-material-deliveries/{attemptId}",
 			"/api/v2/applications/{applicationId}/credential-material-deliveries/{attemptId}/confirm",
 			"/api/v2/applications/{applicationId}/credential-material-deliveries/{attemptId}/receive",

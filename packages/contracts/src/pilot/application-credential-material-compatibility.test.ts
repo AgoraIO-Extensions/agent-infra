@@ -7,6 +7,8 @@ import { expect, it } from "vitest";
 
 const materialPath =
 	"/api/v2/applications/{applicationId}/credential-material-deliveries/{attemptId}/receive";
+const lookupPath =
+	"/api/v2/applications/{applicationId}/credential-material-deliveries/lookup";
 const applicationsPath = "/api/v2/applications";
 type PilotDocument = {
 	paths: Record<string, { post: { security: unknown[] } }>;
@@ -31,6 +33,19 @@ const cases = [
 		failure: "removed published application material endpoint",
 		mutate: (document: PilotDocument) => {
 			delete document.paths[materialPath];
+		},
+	},
+	{
+		case: "removing authentication from the material intent lookup",
+		failure: "changed OpenAPI contract",
+		mutate: (document: PilotDocument) =>
+			clearAuthentication(document, lookupPath),
+	},
+	{
+		case: "removing the published material intent lookup",
+		failure: "removed published application material endpoint",
+		mutate: (document: PilotDocument) => {
+			delete document.paths[lookupPath];
 		},
 	},
 	{
