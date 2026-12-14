@@ -3272,6 +3272,48 @@ Browser Capability 复用 Platform Conversation Contract、Session-owned Sandbox
 - 截图、下载和上传只能经现有 File Grant。Runtime 不能读取任意 Sandbox 路径、枚举对象或取得长期对象存储凭证；File Grant 的对象、主体、Execution、generation 和 operation 绑定保持不变。
 - Web/API 只消费版本化 projection；能力状态读取失败必须明确报错，不能返回空能力或由 prompt、env、Skill、Owner 配置伪造。四个标准模板和 `platform-adapter` 的实际可用能力取 Manifest、probe 和启动 conformance 的交集。
 
+#### 预览浏览器站点登记前的入口来源采样
+
+沿原受保护预览部署和所选槽位的具名材料入口，在登记合成站点前取样。原 writer 在同槽写队列内
+核对现有安装、候选来源和不可变镜像，分开记录部署验证 runner、候选网络放置和获授权操作者
+的实际入口来源。业务 Web/API 入口无此用途。发布、材料审批和登记顺序见
+[工作流 Spec §10.2](SPEC-ai-native-development-workflow.md#102-现场-ac-签收与版本回归)。
+
+各路径在各自有路由的地址族逐次执行固定 `GET /healthz`，仅向所选安装已回读的 Platform HTTPS
+origin 发送，查询串只带本次生成的短期一次性关联标记。目标来自当前已部署的 Platform 入口
+及其安装绑定。核对实际 Ingress、控制器和 TLS hostname，使用受信证书，限制请求总时限及
+响应大小。只接受预期健康状态。拒绝重定向、任意目标、额外参数、认证头及代理改写。
+采样不读取业务文件、凭据或用户数据，不启动 RuntimeHost、
+Driver 或工具，不提交 Session、Execution 或模型请求。
+
+候选路径复用正式预检的布局渲染和实际回读，在读取模型服务令牌或启动模型阶段之前分开。
+writer 仅创建具名、短期合成探针。Pod 使用实际候选镜像的不可变摘要及固定探针程序，
+禁用 ServiceAccount token 自动挂载，且不交付业务材料。调度前后按本次 Pod 实际标签核对
+适用 NetworkPolicy 和其它可能匹配的出站策略。比对候选要求的架构、计算类型、节点或虚拟
+计算实例、网络放置、解析结果和目标路径的策略。临时探针只允许所需 DNS 和固定目的地的
+HTTPS，收窄后仍须能核实该目的地与预定候选使用相同出口。探针缺少实际镜像、Pod/实例回读，
+或布局、策略、出口等价性无法证明时，记录不匹配或未知，禁止用其它节点、通用探针或模板代替。
+
+受保护回执分别绑定执行器和 App 源提交、原 run/attempt、槽位、集群、安装及 namespace UID、
+当前入口与候选来源、实际部署验证 runner 的实例及网络放置。候选回执另绑定模板、实际 Pod UID
+和计算实例、容器 `imageID`、布局摘要及相关 NetworkPolicy 的 UID/修订与规则摘要。操作者
+单列其来源证据。后续运行复用样本前须重新比对这些路径相关事实和有效期。
+
+仅由原获准的入口日志读取主体读取实际控制器访问日志，限定采样窗口、字节数和查询时限。
+按入口 host、方法、完整固定路径及查询串精确匹配请求行，核对控制器 Pod UID、请求时间和
+预期成功状态。Referer 或其它字段内出现标记不计。地址取控制器匹配来源规则实际使用的
+客户端地址字段，核对现行可信代理配置。缺失、重复、过期、日志截断、控制器身份不符和
+客户端可伪造的头均不得成为来源证据。只保留最少匹配记录及绑定，公开输出只报状态和脱敏原因。
+
+只有目标站点拟用的控制器、外部入口、地址族与客户端地址判定路径均可核实与样本等价，且
+规则外对照可被区分时，才将合成放置的实测地址作为私有登记的候选地址。各路径及有路由的
+地址族分别取证。不同主体共享 SNAT 以致来源规则不能区分时记为失败，不扩大网段、不放行。
+登记采用经核实的精确地址。保留样本对应的对照路径和控制器实际判定的来源，供实际站点复核。
+实际部署后的验证 runner、获授权普通 Web 会话中实际候选
+Sandbox 的 Browser 正例，以及来自独立规则外路径的拒绝，仍分别在实际站点上取证。
+真实 Sandbox 回执绑定 Session generation、fence、实际镜像、网络策略与该次运行。
+合成采样只用于入口来源，正式模型、容量和 Browser 能力分别沿原合同取证。
+
 ### 11.6 Skill Hub、版本绑定与 Worker 装配
 
 Skill Hub 是 Platform DB、版本化 S3 兼容对象存储、Platform API/Web、Platform Worker 和 Sandbox Runtime 的组合能力，不是第二个调度器、权限主体、Connection Store、MCP Server 或 Agent Pod。跨模块决策记录在 [ADR-0019](ADR-0019-magic-aligned-skill-hub.md)。
