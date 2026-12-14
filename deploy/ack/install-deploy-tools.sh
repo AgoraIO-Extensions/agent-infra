@@ -25,9 +25,12 @@ matches_image_archive() {
 
 if [[ "$profile" == read-plan-archives ]]; then
 	# Apply can skip downloading even a valid Plan artifact when its image has both tools.
-	if [[ -n ${DEPLOY_TOOL_ARTIFACT_ID:-} ]] &&
+	if [[ -n ${DEPLOY_TOOL_ARTIFACT_ID:-} ]] && (
+		# Only the artifact reader below needs the credential.
+		unset DEPLOY_TOOL_ARTIFACT_TOKEN
 		matches_image_archive "$image_gh_archive" "$gh_sha" &&
-		matches_image_archive "$image_helm_diff_archive" "$helm_diff_sha"; then
+			matches_image_archive "$image_helm_diff_archive" "$helm_diff_sha"
+	); then
 		exit 0
 	fi
 	exec node "${BASH_SOURCE[0]%/*}/read-plan-deploy-tools.ts" "$gh_sha" "$helm_diff_sha"

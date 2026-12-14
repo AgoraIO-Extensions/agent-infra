@@ -14,6 +14,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 
 const installer = new URL(
 	"../deploy/ack/install-deploy-tools.sh",
@@ -54,6 +55,42 @@ function toolArchive(dir, name, entries) {
 	return readFileSync(archive);
 }
 
+function fixtureInstaller(f) {
+	const ack = join(f.dir, "ack");
+	mkdirSync(ack, { recursive: true });
+	const script = join(ack, "install-deploy-tools.sh");
+	const source = readFileSync(installer, "utf8")
+		.replace("/opt/deploy-tool-archives", join(f.dir, "image-cache"))
+		.replace(
+			"4c806978ffce1cec70853302a56d70ac6da4f19bae7adca4e1a8ab00633dd91d",
+			sha256(f.gh),
+		)
+		.replace(
+			"504e99410611daa70702362e1b10dc74929df8a912cb3f6b5d21d1ee9d0cb7d9",
+			sha256(f.diff),
+		)
+		.replace(
+			"29818b6729dc9262b692307470d0558d027725e738be5dd47c760261868a2634",
+			sha256("kubectl"),
+		)
+		.replace(
+			"0588c400146c5287c40deaa007bdff8aecdf8a93d5ae0e374a99c61b76b8d83a",
+			sha256("kubectl.deb"),
+		)
+		.replace(
+			"9879bf9c471cdecbbee5ee17cf1de1849b0ffd12871ea01f17ede6861d7134f5",
+			sha256("helm.tgz"),
+		)
+		.replace(
+			"34e198cb1e43237517ecedfd31f9ae26a6c0a3e5366ce58a2d05f4b21fb5f19a",
+			sha256("pnpm.tgz"),
+		);
+	writeFileSync(script, source);
+	writeFileSync(join(ack, "fetch-deploy-tool.sh"), readFileSync(fetchTool));
+	writeFileSync(join(ack, "read-plan-deploy-tools.ts"), readFileSync(reader));
+	return script;
+}
+
 function fixture(t) {
 	const dir = mkdtempSync(join(tmpdir(), "deploy-tool-artifact-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -68,6 +105,25 @@ function fixture(t) {
 		"diff/plugin.yaml": "name: diff\n",
 		"diff/bin/diff": "fixture diff",
 	});
+	const script = fixtureInstaller({ dir, gh, diff });
+	const probeBin = join(dir, "checksum-bin");
+	const checksumLog = join(dir, "checksums");
+	const checksum = execFileSync("which", ["sha256sum"], {
+		encoding: "utf8",
+	}).trim();
+	mkdirSync(probeBin);
+	writeFileSync(
+		join(probeBin, "sha256sum"),
+		`#!/bin/bash
+		if [[ \${DEPLOY_TOOL_ARTIFACT_TOKEN+x} == x ]]; then
+			printf 'present\\n' >> "$FIXTURE_CHECKSUM_LOG"
+		else
+			printf 'absent\\n' >> "$FIXTURE_CHECKSUM_LOG"
+		fi
+		exec "$FIXTURE_CHECKSUM" "$@"
+		`,
+		{ mode: 0o755 },
+	);
 	const archive = (...members) => {
 		const zip = join(dir, "artifact.zip");
 		rmSync(zip, { force: true });
@@ -136,30 +192,31 @@ function fixture(t) {
 		);
 		writeFileSync(output, "");
 		writeFileSync(fetchLog, "");
-		const result = spawnSync(
-			process.execPath,
-			["--import", preload, reader.pathname, sha256(gh), sha256(diff)],
-			{
-				encoding: "utf8",
-				env: {
-					...process.env,
-					RUNNER_TEMP: temp,
-					GITHUB_OUTPUT: output,
-					GITHUB_RUN_ID: "456",
-					GITHUB_RUN_ATTEMPT: "2",
-					GITHUB_REPOSITORY_ID: "999",
-					GITHUB_SHA: head,
-					DEPLOY_TOOL_ARTIFACT_ID: "45",
-					DEPLOY_TOOL_ARTIFACT_DIGEST: sha256(bytes),
-					DEPLOY_TOOL_ARTIFACT_TOKEN: token,
-					FIXTURE_METADATA: join(dir, "metadata.json"),
-					FIXTURE_ZIP: join(dir, "artifact.zip"),
-					FIXTURE_FETCH_LOG: fetchLog,
-					FIXTURE_RESPONSE: response,
-					...env,
-				},
+		writeFileSync(checksumLog, "");
+		const result = spawnSync("bash", [script, "read-plan-archives"], {
+			encoding: "utf8",
+			env: {
+				...process.env,
+				PATH: `${probeBin}:${dirname(process.execPath)}:${process.env.PATH}`,
+				NODE_OPTIONS: `--import=${pathToFileURL(preload)}`,
+				FIXTURE_CHECKSUM: checksum,
+				FIXTURE_CHECKSUM_LOG: checksumLog,
+				RUNNER_TEMP: temp,
+				GITHUB_OUTPUT: output,
+				GITHUB_RUN_ID: "456",
+				GITHUB_RUN_ATTEMPT: "2",
+				GITHUB_REPOSITORY_ID: "999",
+				GITHUB_SHA: head,
+				DEPLOY_TOOL_ARTIFACT_ID: "45",
+				DEPLOY_TOOL_ARTIFACT_DIGEST: sha256(bytes),
+				DEPLOY_TOOL_ARTIFACT_TOKEN: token,
+				FIXTURE_METADATA: join(dir, "metadata.json"),
+				FIXTURE_ZIP: join(dir, "artifact.zip"),
+				FIXTURE_FETCH_LOG: fetchLog,
+				FIXTURE_RESPONSE: response,
+				...env,
 			},
-		);
+		});
 		assert.equal(result.status, 0, result.stderr);
 		assert.doesNotMatch(
 			result.stdout + result.stderr,
@@ -167,6 +224,10 @@ function fixture(t) {
 		);
 		return {
 			log: result.stdout,
+			checksumToken: readFileSync(checksumLog, "utf8")
+				.trim()
+				.split(/\s+/u)
+				.filter(Boolean),
 			directory: readFileSync(output, "utf8").match(/^directory=(.*)$/mu)?.[1],
 			requests: readFileSync(fetchLog, "utf8")
 				.trim()
@@ -204,8 +265,6 @@ function install(
 		cleanupFailure = false,
 	} = {},
 ) {
-	const ack = join(f.dir, "ack");
-	mkdirSync(ack, { recursive: true });
 	const bin = join(f.dir, "bin");
 	mkdirSync(bin, { recursive: true });
 	for (const name of ["kubectl.deb", "helm.tgz", "pnpm.tgz"]) {
@@ -246,35 +305,7 @@ function install(
 	`,
 		{ mode: 0o755 },
 	);
-	const script = join(ack, "install-deploy-tools.sh");
-	const source = readFileSync(installer, "utf8")
-		.replace("/opt/deploy-tool-archives", join(f.dir, "image-cache"))
-		.replace(
-			"4c806978ffce1cec70853302a56d70ac6da4f19bae7adca4e1a8ab00633dd91d",
-			sha256(f.gh),
-		)
-		.replace(
-			"504e99410611daa70702362e1b10dc74929df8a912cb3f6b5d21d1ee9d0cb7d9",
-			sha256(f.diff),
-		)
-		.replace(
-			"29818b6729dc9262b692307470d0558d027725e738be5dd47c760261868a2634",
-			sha256("kubectl"),
-		)
-		.replace(
-			"0588c400146c5287c40deaa007bdff8aecdf8a93d5ae0e374a99c61b76b8d83a",
-			sha256("kubectl.deb"),
-		)
-		.replace(
-			"9879bf9c471cdecbbee5ee17cf1de1849b0ffd12871ea01f17ede6861d7134f5",
-			sha256("helm.tgz"),
-		)
-		.replace(
-			"34e198cb1e43237517ecedfd31f9ae26a6c0a3e5366ce58a2d05f4b21fb5f19a",
-			sha256("pnpm.tgz"),
-		);
-	writeFileSync(script, source);
-	writeFileSync(join(ack, "fetch-deploy-tool.sh"), readFileSync(fetchTool));
+	const script = fixtureInstaller(f);
 	writeFileSync(
 		join(bin, "curl"),
 		`#!/bin/bash
@@ -313,7 +344,6 @@ function install(
 			DEPLOY_TOOL_PUBLISH_ARCHIVES: publish,
 			DEPLOY_TOOL_RESTORE_DIR: directory,
 			DEPLOY_TOOL_ARCHIVE_DIR: f.dir,
-			DEPLOY_TOOL_ARTIFACT_ID: profile === "read-plan-archives" ? "45" : "",
 			FIXTURE_RELEASE_LOG: releaseLog,
 			FIXTURE_FETCH_FAILURE: fetchFailure,
 			FIXTURE_CLEANUP_FAILURE: cleanupFailure ? "1" : "",
@@ -323,10 +353,7 @@ function install(
 	});
 	const tools = join(f.temp, "deploy-tools");
 	return {
-		bins:
-			profile === "read-plan-archives"
-				? []
-				: readdirSync(join(tools, "bin")).sort(),
+		bins: readdirSync(join(tools, "bin")).sort(),
 		helmPlugins: readFileSync(join(f.dir, "env"), "utf8"),
 		code: result.status,
 		log: result.stdout + result.stderr,
@@ -379,10 +406,27 @@ test("Plan omits the tool artifact and Apply uses the image when both archives m
 		assert.deepEqual(readFileSync(join(cache, "gh.tgz")), f.gh);
 		assert.deepEqual(readFileSync(join(cache, "helm-diff.tgz")), f.diff);
 	}
-	const read = install(f, { profile: "read-plan-archives" });
-	assert.equal(read.code, 0, read.log);
-	assert.deepEqual(read.urls, []);
-	assert.equal(read.directory, undefined);
+});
+
+test("Apply keeps the artifact token out of both image checksum processes", (t) => {
+	const f = fixture(t);
+	const cache = imageCache(f);
+	const diff = join(cache, "helm-diff.tgz");
+	writeFileSync(join(cache, "gh.tgz"), f.gh, { mode: 0o444 });
+	writeFileSync(diff, f.diff, { mode: 0o444 });
+	const zip = f.archive("gh.tgz", "helm-diff.tgz");
+
+	const fullHit = f.run(zip);
+	assert.deepEqual(fullHit.checksumToken, ["absent", "absent"]);
+	assert.deepEqual(fullHit.requests, []);
+	assert.equal(fullHit.directory, undefined);
+
+	rmSync(diff);
+	writeFileSync(diff, "corrupt", { mode: 0o444 });
+	const partialHit = f.run(zip);
+	assert.deepEqual(partialHit.checksumToken, ["absent", "absent"]);
+	assert.deepEqual(partialHit.requests, ["metadata", "redirect", "blob"]);
+	assert.ok(partialHit.directory);
 });
 
 test("Plan fetches only missing or invalid image archives and stages both for older Apply images", (t) => {
