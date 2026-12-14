@@ -434,6 +434,18 @@ function targetRecord(
 	};
 }
 
+function copyPlanDigest(
+	target: Target,
+	sourceUid: string,
+	targetUid: string,
+	placementFields: string[][][],
+	records: (number | string | string[][])[][],
+) {
+	return digest(
+		JSON.stringify([target, sourceUid, targetUid, ...placementFields, records]),
+	);
+}
+
 function historyAccess(kubectl: Kubectl, target: Target) {
 	const { release, workloadNamespace, historyNamespace } = target;
 	const dnsLabel = /^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$/;
@@ -489,22 +501,18 @@ function historyAccess(kubectl: Kubectl, target: Target) {
 			.map((source) => targetRecord(source, target, scope, placement, visit))
 			.sort((a, b) => a.revision - b.revision);
 		requireValue(records.length, "SOURCE_HISTORY_EMPTY");
-		const planSha256 = digest(
-			JSON.stringify([
-				target,
-				sourceUid,
-				targetUid,
-				...(target.platformSessionPlacement
-					? [[...placement.stamps].sort()]
-					: []),
-				records.map((row) => [
-					row.revision,
-					row.uid,
-					row.resourceVersion,
-					row.sourceDigest,
-					labels(row.secret.metadata),
-					digest(row.secret.data.release),
-				]),
+		const planSha256 = copyPlanDigest(
+			target,
+			sourceUid,
+			targetUid,
+			target.platformSessionPlacement ? [[...placement.stamps].sort()] : [],
+			records.map((row) => [
+				row.revision,
+				row.uid,
+				row.resourceVersion,
+				row.sourceDigest,
+				labels(row.secret.metadata),
+				digest(row.secret.data.release),
 			]),
 		);
 		return {
@@ -953,16 +961,29 @@ export function prepareHistoryRefresh(
 		original.platformBefore,
 	);
 	requireValue(
-		digest(
-			JSON.stringify([
-				legacyTarget,
-				source.sourceUid,
-				source.targetUid,
-				...stamps,
-				oldFields,
-			]),
-		) === originalPlanSha256,
+		[target, legacyTarget].some(
+			(initialTarget) =>
+				copyPlanDigest(
+					initialTarget,
+					source.sourceUid,
+					source.targetUid,
+					stamps,
+					oldFields,
+				) === originalPlanSha256,
+		),
 		"ORIGINAL_COPY_UNVERIFIED",
+	);
+
+	// Helm prunes old revisions and resets revision numbers on a fresh install.
+	// Keep at least one original Secret UID as a link to the staged installation.
+	const priorByRevision = new Map(prior.map((row) => [row.revision, row]));
+	const overlap = source.records.filter((row) =>
+		priorByRevision.has(row.revision),
+	);
+	requireValue(overlap.length, "SOURCE_INSTALLATION_UNVERIFIED");
+	requireValue(
+		overlap.every((row) => priorByRevision.get(row.revision)?.uid === row.uid),
+		"SOURCE_RECORD_REPLACED",
 	);
 
 	const scope = discoverScopes(kubectl);
@@ -1008,11 +1029,6 @@ export function prepareHistoryRefresh(
 			});
 			continue;
 		}
-		requireValue(
-			prior.find((original) => original.revision === row.revision)?.uid ===
-				row.uid,
-			"SOURCE_RECORD_REPLACED",
-		);
 		actions.push({
 			revision: row.revision,
 			status: row.status,
@@ -1025,12 +1041,12 @@ export function prepareHistoryRefresh(
 		previous.delete(row.revision);
 	}
 	for (const [revision, record] of previous) {
-		const previous = recordStamp(record);
+		const previousStamp = recordStamp(record);
 		actions.push({
 			revision,
-			status: previous.status,
+			status: previousStamp.status,
 			action: "retire",
-			previous,
+			previous: previousStamp,
 		});
 	}
 	actions.sort((a, b) => a.revision - b.revision);
@@ -1059,6 +1075,8 @@ export function applyHistoryRefresh(
 	);
 	const ns = target.historyNamespace;
 	const access = historyAccess(kubectl, target);
+	// Once read back during this invocation, a record must keep that exact identity.
+	const confirmed = new Map<string, RecordStamp>();
 	function reconcile() {
 		const source = access.sourceSnapshot();
 		requireValue(
@@ -1096,6 +1114,13 @@ export function applyHistoryRefresh(
 					isDeepStrictEqual(desiredRecord(row), step.desired),
 				"PLAN_CHANGED",
 			);
+			const confirmedStamp = confirmed.get(name);
+			if (confirmedStamp)
+				requireValue(
+					found?.metadata.annotations?.[refreshedBy] === approved &&
+						isDeepStrictEqual(recordStamp(found), confirmedStamp),
+					"TARGET_RECORD_CONFLICT",
+				);
 			if (step.action === "keep") {
 				requireValue(
 					found &&
@@ -1114,6 +1139,7 @@ export function applyHistoryRefresh(
 						(!step.previous || found.metadata.uid === step.previous.uid),
 					"TARGET_RECORD_CONFLICT",
 				);
+				confirmed.set(name, recordStamp(found));
 				continue;
 			}
 			requireValue(
@@ -1144,9 +1170,14 @@ export function applyHistoryRefresh(
 				isReservation(reserved, name, approved, ns),
 				"TARGET_RECORD_CONFLICT",
 			);
+			const [checked] = reconcile();
 			requireValue(
-				access.sourceSnapshot().planSha256 === plan.sourcePlanSha256,
-				"SOURCE_HISTORY_CHANGED",
+				checked?.name === name &&
+					checked.existing &&
+					checked.existing.metadata.uid === reserved.metadata.uid &&
+					checked.existing.metadata.resourceVersion ===
+						reserved.metadata.resourceVersion,
+				"TARGET_RECORD_CONFLICT",
 			);
 		}
 		requireValue(
@@ -1170,6 +1201,7 @@ export function applyHistoryRefresh(
 				copyMatches(secret, updated, ns),
 			"HISTORY_READBACK_CHANGED",
 		);
+		confirmed.set(name, recordStamp(updated));
 		changed++;
 	}
 }

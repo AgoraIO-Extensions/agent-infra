@@ -484,7 +484,8 @@ node deploy/ack/copy-helm-history.ts "${history_args[@]}" --apply "$PLAN_SHA256"
 源历史推进后，部署负责人在原发布窗口确认私有配置仍使用业务命名空间中的 Helm 历史，并暂停该 release 的写入。
 使用原冻结复制批准的摘要及当时独立保存的脱敏回执。回执包含两侧 namespace UID、原源每条 revision 的状态、
 UID、resourceVersion 和 `.data.release` 字符串 SHA-256。接管平台准入时，还包含四个原准入对象的名称、
-UID、resourceVersion 和规范化规格摘要。工具以原回执及候选副本字节重算旧批准摘要，证据不足或已开始改签时停止。
+UID、resourceVersion 和规范化规格摘要。工具以原回执及候选副本字节重算旧批准摘要，并用仍保留的原源记录 UID
+确认同一安装。证据不足或已开始改签时停止。
 
 ```bash
 node deploy/ack/copy-helm-history.ts "${history_args[@]}" \
@@ -502,7 +503,8 @@ node deploy/ack/copy-helm-history.ts "${history_args[@]}" \
 node deploy/ack/copy-helm-history.ts "${history_args[@]}"
 ```
 
-响应中断时保留原计划并重复 apply。工具逐字节回读已写记录，遇到 UID、resourceVersion、
+响应中断时保留原计划并重复 apply。空占位后，工具再核对源、目标和归属才填充记录。
+工具逐字节回读已写记录，遇到 UID、resourceVersion、
 历史、平台准入或归属漂移时停止。源记录仍可用作正式切换前的权威历史。专用存储开始采用后，
 使用正式发布入口的恢复路径，暂停刷新操作。
 

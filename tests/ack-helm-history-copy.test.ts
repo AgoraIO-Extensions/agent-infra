@@ -833,6 +833,46 @@ test("production handoff omits the named pairs only after checking every retaine
 	);
 	assert.equal(copyHistory(kubectl, evolution).remaining, 0);
 	assert.equal(planOwnership(kubectl, evolution).objects.length, 0);
+	const mixedHistoryCopy = copyHistory(kubectl, evolution);
+	assert.equal(
+		prepareHistoryRefresh(
+			kubectl,
+			evolution,
+			{
+				...proof,
+				sourceBefore: proof.sourceBefore.map((entry) => {
+					const current = JSON.parse(
+						kubectl([
+							"-n",
+							releaseName,
+							"get",
+							"secret",
+							nameOf(entry.revision),
+						]),
+					);
+					return { ...entry, payloadSha256: hash(current.data.release) };
+				}),
+				platformBefore: proof.platformBefore.map((entry) => {
+					if (entry.kind !== validatingPolicy.kind) return entry;
+					const live = JSON.parse(
+						kubectl(["get", entry.kind, entry.name, "-o", "json"]),
+					);
+					const canonical = execFileSync(
+						"python3",
+						[
+							"-c",
+							"import json, sys; sys.stdout.write(json.dumps(json.load(sys.stdin), sort_keys=True))",
+						],
+						{ input: JSON.stringify(live.spec), encoding: "utf8" },
+					);
+					return { ...entry, canonicalSpecSha256: hash(canonical) };
+				}),
+			},
+			mixedHistoryCopy.planSha256,
+		).plan.actions.length,
+		2,
+	);
+
 	validatingFailurePolicy = "Ignore";
 	assert.throws(
 		() => planOwnership(kubectl, evolution),
@@ -962,6 +1002,13 @@ test("refresh plans the complete retained history against the staged copy", () =
 	assert.throws(prepare, /SOURCE_RECORD_REPLACED/u);
 	replacedSource.metadata.uid = "source-167";
 
+	const savedSources = [...sources];
+	sources.clear();
+	insert(1, "deployed");
+	assert.throws(prepare, /SOURCE_INSTALLATION_UNVERIFIED/u);
+	sources.clear();
+	for (const [name, row] of savedSources) sources.set(name, row);
+
 	const obsolete = copies.get(nameOf(161))!;
 	const originalData = obsolete.data.release;
 	obsolete.data.release = "forged";
@@ -990,6 +1037,74 @@ test("refresh plans the complete retained history against the staged copy", () =
 	assert.throws(apply, /SOURCE_HISTORY_CHANGED/u);
 	source176.metadata.resourceVersion = "176";
 	assert.equal(writes.length, 0);
+
+	const beforeApply = structuredClone([...copies]);
+	const resetTarget = () => {
+		copies.clear();
+		for (const [name, row] of structuredClone(beforeApply))
+			copies.set(name, row);
+		writes.length = 0;
+	};
+	assert.throws(
+		() =>
+			apply((args, input) => {
+				const output = kubectl(args, input);
+				if (args[2] === "create")
+					owners.set("secrets/operations-hash", target.historyNamespace);
+				return output;
+			}),
+		/TARGET_ALREADY_ADOPTED/u,
+	);
+	assert.equal(copies.get(nameOf(171))?.data, undefined);
+	assert.deepEqual(writes, [nameOf(170)]);
+	owners.set("secrets/operations-hash", target.workloadNamespace);
+	resetTarget();
+	assert.throws(
+		() =>
+			apply((args, input) => {
+				const output = kubectl(args, input);
+				if (args[2] === "create") {
+					const reservation = copies.get(nameOf(171));
+					assert.ok(reservation);
+					reservation.metadata.resourceVersion = "concurrent-reservation";
+				}
+				return output;
+			}),
+		/TARGET_RECORD_CONFLICT/u,
+	);
+	assert.equal(copies.get(nameOf(171))?.data, undefined);
+	assert.deepEqual(writes, [nameOf(170)]);
+	resetTarget();
+	for (const drift of ["delete", "replace"] as const) {
+		let removed = false;
+		assert.throws(
+			() =>
+				apply((args, input) => {
+					const output = kubectl(args, input);
+					if (
+						!removed &&
+						args[1] === target.historyNamespace &&
+						args[2] === "get" &&
+						args[3] === "secret" &&
+						args[4] === nameOf(171) &&
+						writes.includes(nameOf(171))
+					) {
+						removed = true;
+						if (drift === "delete") copies.delete(nameOf(171));
+						else {
+							const entry = copies.get(nameOf(171));
+							assert.ok(entry);
+							entry.metadata.uid = "concurrent-replacement";
+							entry.metadata.resourceVersion = "concurrent";
+						}
+					}
+					return output;
+				}),
+			/TARGET_RECORD_CONFLICT/u,
+		);
+		assert.deepEqual(writes, [nameOf(170), nameOf(171)]);
+		resetTarget();
+	}
 
 	const exactSource = structuredClone([...sources]);
 	let failOnce = true;
