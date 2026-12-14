@@ -332,16 +332,28 @@ const deploySetupSteps = [
   TRUSTED_EXECUTOR_BOOTSTRAP,
   {name: "Install deploy tools", run: "bash deploy/ack/install-deploy-tools.sh"},
 ];
-// The production deploy jobs let a slow executor archive finish and abort only on a stall (#5590).
+// Use the same sustained low-speed detection as production (#5590).
+const SLOW_EXECUTOR_ARCHIVE_OPTIONS = "--connect-timeout 10 --speed-limit 4096 --speed-time 60";
 const DEPLOY_EXECUTOR_BOOTSTRAP = {...TRUSTED_EXECUTOR_BOOTSTRAP, run: TRUSTED_EXECUTOR_BOOTSTRAP.run.replace(
-  "--connect-timeout 10 --max-time 60 --retry 3", "--connect-timeout 10 --speed-limit 4096 --speed-time 60 --max-time 1800 --retry 3")};
+  "--connect-timeout 10 --max-time 60 --retry 3", `${SLOW_EXECUTOR_ARCHIVE_OPTIONS} --max-time 1800 --retry 3`)};
+const MAINTENANCE_EXECUTOR_BOOTSTRAP = {
+  ...TRUSTED_EXECUTOR_BOOTSTRAP,
+  "timeout-minutes": 15,
+  run: TRUSTED_EXECUTOR_BOOTSTRAP.run.replace(
+    "--connect-timeout 10 --max-time 60 --retry 3",
+    `${SLOW_EXECUTOR_ARCHIVE_OPTIONS} \\\n  --max-time 480 --retry 3 --retry-max-time 300`,
+  ),
+};
 const RECEIVER_EXECUTOR_BOOTSTRAP = {
   ...TRUSTED_EXECUTOR_BOOTSTRAP,
   "timeout-minutes": 8,
   run: TRUSTED_EXECUTOR_BOOTSTRAP.run
     .replace("^[a-f0-9]{40}$ ]]", "^[a-f0-9]{40}$ ]] || { echo EXECUTOR_SOURCE_SHA_INVALID >&2; exit 1; }")
     .replaceAll("curl --fail", "curl --disable --fail")
-    .replace("--max-time 60 --retry 3", "--speed-limit 4096 --speed-time 60 --max-time 180 --retry 1 --retry-delay 2")
+    .replace(
+      "--connect-timeout 10 --max-time 60 --retry 3",
+      `${SLOW_EXECUTOR_ARCHIVE_OPTIONS} --max-time 180 --retry 1 --retry-delay 2`,
+    )
     .replace("--max-time 20 --retry 3", "--max-time 20 --retry 1 --retry-delay 2"),
 };
 const deployReceiptStep = (phase) => ({
@@ -355,7 +367,16 @@ const DEPLOY_STEPS = {
   plan: [
     DEPLOY_EXECUTOR_BOOTSTRAP,
     {
-      ...deploySetupSteps[1], id: "install_tools", if: "inputs.command != 'receiver-permission-check'",
+      name: "Install production status tools", if: "inputs.command == 'status'",
+      run: "bash deploy/ack/install-deploy-tools.sh production-status",
+    },
+    {
+      name: "Install production accept tools", if: "inputs.command == 'accept'",
+      run: "bash deploy/ack/install-deploy-tools.sh production-accept",
+    },
+    {
+      ...deploySetupSteps[1], id: "install_tools",
+      if: "inputs.command != 'receiver-permission-check' && inputs.command != 'status' && inputs.command != 'accept'",
       env: {DEPLOY_TOOL_PUBLISH_ARCHIVES: "${{ inputs.command == 'deploy' && inputs.resume == '' && '1' || '' }}"},
     },
     {
@@ -586,8 +607,10 @@ function validateDeployProduction(errors, workflows) {
       maintenanceJob?.env !== undefined || maintenanceJob?.defaults !== undefined || maintenanceJob?.concurrency !== undefined ||
       maintenanceJob?.if !== "github.repository == 'AgoraIO-Extensions/agent-infra' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.ref_protected && github.workflow_ref == 'AgoraIO-Extensions/agent-infra/.github/workflows/maintain-ack-4405.yml@refs/heads/main'" ||
       maintenanceJob?.["runs-on"] !== DEPLOY_RUNNER || maintenanceJob?.environment !== "ack-4405-maintenance" ||
+      maintenanceJob?.["timeout-minutes"] !== 90 ||
       !sameObject(maintenanceJob?.permissions, DEPLOY_JOB_PERMISSIONS) || !isDeepStrictEqual(maintenanceJob?.steps, [
-        ...deploySetupSteps,
+        MAINTENANCE_EXECUTOR_BOOTSTRAP,
+        deploySetupSteps[1],
         {name: "Install executor dependencies", run: "pnpm install --frozen-lockfile --ignore-scripts"},
         {name: "Build qualification dependencies", run: "pnpm build"},
         {name: "Maintain original ACK installation", env: {

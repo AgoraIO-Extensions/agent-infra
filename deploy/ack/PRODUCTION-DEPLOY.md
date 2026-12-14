@@ -38,6 +38,22 @@ gh workflow run deploy-production.yml --ref main -f command=rollback -f revision
 同次 Apply 先完成的其他测量的尝试留在账本，未采用的结果在重跑时重测。
 Plan 与 Apply 的分工见[工作流 Spec §10.3.4](../../docs/architecture/SPEC-ai-native-development-workflow.md#1034-plan-与-apply-的分工)。
 
+生产 Plan 按命令安装以下工具。请求数按安装器对固定来源发起的下载计数，不含重试和重定向。
+
+| 生产入口 | 安装工具 | 工具下载请求数 | 相比完整安装少下载的归档字节 |
+| --- | --- | ---: | ---: |
+| `status` | Helm、kubectl | 2 | 58,490,822 |
+| 独立 `accept` | Helm、kubectl、gh | 3 | 43,458,850 |
+| 完整安装，例如普通 `deploy` 的 Plan | Helm、kubectl、gh、helm-diff、pnpm | 5 | 0 |
+
+字节数取自固定版本的公开归档大小。gh 为 15,031,972 字节，helm-diff 为 34,673,986 字节，
+pnpm 为 8,784,864 字节。既有生产运行记录了 helm-diff 的归档大小。
+[生产运行 49270560791/1](https://github.com/AgoraIO-Extensions/agent-infra/actions/runs/49270560791/job/151587461383)
+
+两个入口仍需从 GitHub 下载并校验派单执行器、访问 Helm 和 kubectl 镜像、通过 OIDC 访问集群、
+从私有 Helm 仓库读取部署配置，以及上传正式回执。独立 `accept` 还需从 GitHub 下载 gh、
+获取并校验 App 源码，并访问验收所需的业务服务。必要工具的下载或校验失败会终止 Plan。
+
 `deploy` 未指定 `resume` 时，Plan 可在部署计划开始前上传已校验的 `gh.tgz` 与 `helm-diff.tgz`。
 `deploy-tool-archives-<attempt>` 保留一天，上传上限一分钟。Apply 按 Plan 给出的 ID 和摘要尝试读取，
 核对 run、attempt、派单提交及两个工具各自的固定 SHA-256。读取与校验共用 30 秒预算，ZIP 下载和两份归档的读出量各限 50 MiB。

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Pinned client tools for the in-cluster deploy executor (workflow Spec §10.3): Helm with the
-# helm-diff plugin, kubectl and pnpm. Every download is checked against a fixed SHA-256 before use.
+# Pinned client tools for the in-cluster deploy executor (workflow Spec §10.3).
+# Every download is checked against a fixed SHA-256 before use.
 # kubectl comes from the Aliyun mirror of pkgs.k8s.io because dl.k8s.io is slow from the cluster;
 # the extracted binary must also match the official dl.k8s.io checksum.
 set -euo pipefail
@@ -38,9 +38,30 @@ if [[ "$profile" == directory-tls ]]; then
 	pnpm_limits=("${limits[@]}" pnpm)
 fi
 
+install_gh=0
+install_helm=0
+install_helm_diff=0
+install_pnpm=0
+case "$profile" in
+	kubectl) ;;
+	directory-tls|kubectl-pnpm) install_pnpm=1 ;;
+	receiver) install_gh=1 ;;
+	production-status) install_helm=1 ;;
+	production-accept)
+		install_gh=1
+		install_helm=1
+		;;
+	*)
+		install_gh=1
+		install_helm=1
+		install_helm_diff=1
+		install_pnpm=1
+		;;
+esac
+
 tools="${RUNNER_TEMP:?}/deploy-tools"
 mkdir -p "$tools/bin" "$tools/download"
-if [[ "$profile" != directory-tls && "$profile" != kubectl-pnpm && "$profile" != receiver ]]; then
+if (( install_helm_diff )) || [[ "$profile" == kubectl || "$profile" == receiver ]]; then
 	mkdir -p "$tools/helm-plugins"
 fi
 
@@ -72,15 +93,9 @@ if [[ "$(sha256sum "$tools/download/usr/bin/kubectl" | awk '{print $1}')" != 298
 fi
 install -m 0755 "$tools/download/usr/bin/kubectl" "$tools/bin/kubectl"
 
-if [[ "$profile" == kubectl ]]; then
-	rm -rf "$tools/download"
-	echo "$tools/bin" >> "${GITHUB_PATH:?}"
-	exit 0
-fi
-
-if [[ "$profile" != directory-tls && "$profile" != kubectl-pnpm ]]; then
-	# GitHub release assets resume across attempts; the cluster's GitHub route can drop to ~10 KB/s (#5590).
-	github_limits=(600 0 0 8)
+# GitHub release assets resume across attempts; the cluster's GitHub route can drop to ~10 KB/s (#5590).
+github_limits=(600 0 0 8)
+if (( install_gh )); then
 	if [[ "$archive_dir" == "$tools/download" ]]; then
 		fetch https://api.github.com/repos/cli/cli/releases/assets/679195621 "$gh_sha" "$gh_archive" "${github_limits[@]}"
 	fi
@@ -88,34 +103,37 @@ if [[ "$profile" != directory-tls && "$profile" != kubectl-pnpm ]]; then
 
 	if [[ "$profile" == receiver ]]; then
 		command -v unzip >/dev/null || { echo "Receiver artifact reader requires unzip" >&2; exit 1; }
-		rm -rf "$tools/download"
-		echo "$tools/bin" >> "${GITHUB_PATH:?}"
-		exit 0
 	fi
+fi
 
+if (( install_helm )); then
 	# Huawei Cloud mirrors get.helm.sh byte for byte and is local to the cluster; the SHA-256 stays the official one.
 	fetch https://mirrors.huaweicloud.com/helm/v3.18.5/helm-v3.18.5-linux-amd64.tar.gz \
 		9879bf9c471cdecbbee5ee17cf1de1849b0ffd12871ea01f17ede6861d7134f5 "$tools/download/helm.tgz"
 	tar -xzf "$tools/download/helm.tgz" -C "$tools/bin" --strip-components=1 linux-amd64/helm
+fi
 
+if (( install_helm_diff )); then
 	if [[ "$archive_dir" == "$tools/download" ]]; then
 		fetch https://api.github.com/repos/databus23/helm-diff/releases/assets/589788383 "$helm_diff_sha" "$helm_diff_archive" "${github_limits[@]}"
 	fi
 	tar -xzf "$helm_diff_archive" -C "$tools/helm-plugins" diff/plugin.yaml diff/bin/diff
 fi
 
-fetch https://registry.npmmirror.com/pnpm/-/pnpm-11.20.0.tgz \
-	34e198cb1e43237517ecedfd31f9ae26a6c0a3e5366ce58a2d05f4b21fb5f19a "$tools/download/pnpm.tgz" "${pnpm_limits[@]}"
-mkdir -p "$tools/pnpm"
-tar -xzf "$tools/download/pnpm.tgz" -C "$tools/pnpm" --strip-components=1
-printf '#!/usr/bin/env bash\nexec node %q "$@"\n' "$tools/pnpm/bin/pnpm.mjs" > "$tools/bin/pnpm"
-chmod 0755 "$tools/bin/pnpm"
+if (( install_pnpm )); then
+	fetch https://registry.npmmirror.com/pnpm/-/pnpm-11.20.0.tgz \
+		34e198cb1e43237517ecedfd31f9ae26a6c0a3e5366ce58a2d05f4b21fb5f19a "$tools/download/pnpm.tgz" "${pnpm_limits[@]}"
+	mkdir -p "$tools/pnpm"
+	tar -xzf "$tools/download/pnpm.tgz" -C "$tools/pnpm" --strip-components=1
+	printf '#!/usr/bin/env bash\nexec node %q "$@"\n' "$tools/pnpm/bin/pnpm.mjs" > "$tools/bin/pnpm"
+	chmod 0755 "$tools/bin/pnpm"
+fi
 
 if [[ -z "$profile" && ${DEPLOY_TOOL_PUBLISH_ARCHIVES:-} == 1 && -n ${GITHUB_OUTPUT:-} ]]; then
 	stage_plan_archives 2>/dev/null || echo "Deploy tool artifact: miss (staging unavailable)"
 fi
 rm -rf "$tools/download"
 echo "$tools/bin" >> "${GITHUB_PATH:?}"
-if [[ "$profile" != directory-tls && "$profile" != kubectl-pnpm ]]; then
+if (( install_helm_diff )); then
 	echo "HELM_PLUGINS=$tools/helm-plugins" >> "${GITHUB_ENV:?}"
 fi

@@ -96,6 +96,10 @@ test("a failed, cancelled or unmirrored deploy chain wakes its stopped registrar
 		});
 		const cancelled = await run.round(at(60));
 		assert.deepEqual(cancelled.wakes, [{ session: OWNER }]);
+		assert.match(
+			run.notices(OWNER).find((item) => item.state === "cancelled:91").text,
+			/`node deploy\/release\/queue-status\.mjs --target p2` 的下一步处理/,
+		);
 		await turn(at(61));
 		world.deploy.p2 = deploy({
 			status: "idle",
@@ -105,6 +109,10 @@ test("a failed, cancelled or unmirrored deploy chain wakes its stopped registrar
 		});
 		const mirror = await run.round(at(75));
 		assert.deepEqual(mirror.wakes, [{ session: OWNER }]);
+		assert.match(
+			run.notices(OWNER).find((item) => item.state === "mirror:93:failed").text,
+			/`node deploy\/release\/queue-status\.mjs --target p2` 的下一步处理/,
+		);
 	} finally {
 		run.close();
 	}

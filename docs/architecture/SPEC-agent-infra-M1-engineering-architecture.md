@@ -1006,7 +1006,7 @@ Web 与 `platform-api` 是位置无关的 Platform 服务；`platform-worker`、
   身份、容器与安全字段仍精确校验。既有 Pod 不受创建
   策略影响。缓存准备不赋予产品 Worker 集群级权限，不改变会话、持久卷、凭据或 reserve 归属。
   发布计划及部署运维身份边界见[开发工作流 §10.1](SPEC-ai-native-development-workflow.md#101-ack-镜像缓存部署)。
-- Helm 渲染为每个获准的标准模板 digest 建一组 Session 组合缓存（`imageCaches.groups`），与 Worker 镜像配对。
+- 受保护渲染先为每个获准的标准模板 digest 生成候选缓存组（`imageCaches.groups`），与本次 Worker 镜像配对。
   组数上限来自该环境 lane 的模板保留声明 `images.retainedTemplateReleases`：四个标准模板乘以当前发布与所列保留
   发布的个数之和。生产 lane 的保留声明含执行器在渲染前补齐的保留发布，见
   [开发工作流 §10.3](SPEC-ai-native-development-workflow.md#103-生产部署执行器)「部署输入」。
@@ -1016,6 +1016,10 @@ Web 与 `platform-api` 是位置无关的 Platform 服务；`platform-worker`、
   `imageCaches`。Worker 绑定须属于当前或保留发布，仍由部署前的标准模板 Registry 准入
   逐项核对（[§6.3.1](#631-私有标准模板镜像准入)）；`retainedGroups`、`extraImages` 的条目上限与运维预热每份计划
   48 组的对象预算各自独立，不受此上限影响。
+  支持缓存选择的 chart 在生产非严格部署中为当前四个模板主动预热本次 Worker 配对。仍在候选绑定内的历史模板只保留
+  经选定 Helm 基准 revision 和完整现场库存共同确认的旧配对，沿用精确不可变镜像、名称和规格。旧会话 Skill 初始化镜像
+  仍按 §11.6 冻结。现场已确认缺失的历史自动组由旧模板按原规则冷拉，完整绑定与 Registry 准入继续按上述规则验证。
+  显式单镜像与组按原声明渲染。生产执行器的取证与兼容规则见开发工作流 §10.3。
 - 平台会话的工作区独立归属于会话，存储形态见 [§10.1.1](#1011-session-owned-sandbox-权威与资源绑定)。Runtime 内的文件与进程防护继续有效，不能以 Pod 分离代替必要负向验证。
 
 Owner 不能修改 CPU、内存、副本数和存储规格。资源规格由平台按 Agent 类型选择预设 Profile，Web 审批页展示该配置；API 创建复用相同规格选择，不增加审批。
