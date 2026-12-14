@@ -92,8 +92,7 @@ jobs:
           runner_node=/home/runner/externals/node24/bin
           "$runner_node/node" -e 'if(process.versions.node.split(".")[0]!=="24")process.exit(1)'
           echo "$runner_node" >> "$GITHUB_PATH"
-      - &install_kubectl
-        name: Install kubectl
+      - name: Install kubectl
         run: bash deploy/ack/install-deploy-tools.sh kubectl
       - name: Read preview slot status or check access
         env:
