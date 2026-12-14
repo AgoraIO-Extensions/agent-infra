@@ -11,6 +11,7 @@ import { ordinaryWorkerCapacitySha256V1 } from "../../packages/platform-core/src
 import { dispatchSha } from "./app-executor.ts";
 import { configurationMount } from "./configuration-mount.ts";
 import { codexAcsPlacementV1 } from "./networkpolicy-enforcement.mjs";
+import { ordinaryManifestRevision } from "./ordinary-manifest-revision.ts";
 import { registerOrdinaryReadback } from "./production-action/register.ts";
 import { matchesDeploymentTemplate, publicationCluster, publicationMaterial } from "./publication-channel.ts";
 import { protectedJobOidcToken } from "./github-oidc-credential.ts";
@@ -113,21 +114,7 @@ function liveDeployment(
 	return { ready, deploymentUid: live.metadata.uid, namespaceUid, documents, stored };
 }
 
-type ManifestArchive = { version: number; info: { description?: string }; manifest: string; values: unknown };
-
-export function ordinaryManifestRevision(active: ManifestArchive, readArchive: (revision: number) => ManifestArchive | undefined) {
-	let current = active;
-	for (let depth = 0; depth < 10; depth++) {
-		const description = current.info.description ?? "";
-		if (!description.startsWith("Rollback to ")) return current.version;
-		const previous = Number(/^Rollback to ([1-9][0-9]*)$/u.exec(description)?.[1]);
-		if (!Number.isSafeInteger(previous) || previous >= current.version) throw unavailable();
-		const archive = readArchive(previous);
-		if (archive?.version !== previous || archive.manifest !== active.manifest || !isDeepStrictEqual(archive.values, active.values)) throw unavailable();
-		current = archive;
-	}
-	throw unavailable();
-}
+export { ordinaryManifestRevision };
 
 function apiTarget(cluster: ReturnType<typeof publicationCluster>, manifest: string, kubeconfig: string, revision: number, manifestRevision: number) {
 	const api = liveDeployment(cluster, manifest, kubeconfig, "api");

@@ -7,14 +7,14 @@ on:
         description: One-off production operation
         required: true
         type: choice
-        options: [publication-identity, read-log]
+        options: [publication-identity, read-log, diagnose, network-probe]
       log:
         description: read-log only; deploy-log-<run>-<attempt>-<plan|apply>
         required: false
         type: string
         default: ""
       recipient:
-        description: read-log only; the dispatcher's RSA public key (SPKI DER, base64) the log is sealed to
+        description: read-log and diagnose; the dispatcher's RSA public key (SPKI DER, base64) the output is sealed to
         required: false
         type: string
         default: ""
@@ -31,21 +31,59 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+      actions: read
       id-token: write
     steps:
+      - name: Probe download hosts
+        if: inputs.task == 'network-probe'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Bounded 20 s downloads from each host the deploy jobs use; prints throughput only.
+          probe() {
+            local label=$1; shift
+            local out
+            out=$(curl --location --proto '=https' --tlsv1.2 --silent --output /dev/null --connect-timeout 10 --max-time 20 \
+              --write-out 'http=%{http_code} bytes=%{size_download} connect=%{time_connect}s ttfb=%{time_starttransfer}s total=%{time_total}s speed=%{speed_download}B/s ip=%{remote_ip}' \
+              "$@" 2>/dev/null) || true
+            echo "probe $label: $out"
+          }
+          auth=(-H "Authorization: Bearer $GH_TOKEN")
+          probe codeload "https://codeload.github.com/AgoraIO-Extensions/agent-infra/tar.gz/$GITHUB_SHA"
+          probe api-contents "${auth[@]}" -H 'Accept: application/vnd.github.raw' \
+            "https://api.github.com/repos/AgoraIO-Extensions/agent-infra/contents/pnpm-lock.yaml?ref=$GITHUB_SHA"
+          probe release-asset-gh "${auth[@]}" -H 'Accept: application/octet-stream' https://api.github.com/repos/cli/cli/releases/assets/679195621
+          probe actions-artifact "${auth[@]}" https://api.github.com/repos/AgoraIO-Extensions/agent-infra/actions/artifacts/16691152461/zip
+          probe github-git "https://github.com/AgoraIO-Extensions/agent-infra.git/info/refs?service=git-upload-pack"
+          probe get-helm-sh https://get.helm.sh/helm-v3.18.5-linux-amd64.tar.gz
+          probe huaweicloud-helm https://mirrors.huaweicloud.com/helm/v3.18.5/helm-v3.18.5-linux-amd64.tar.gz
+          probe aliyun-kubectl https://mirrors.aliyun.com/kubernetes-new/core/stable/v1.36/deb/amd64/kubectl_1.36.6-1.1_amd64.deb
+          probe npmmirror-pnpm https://registry.npmmirror.com/pnpm/-/pnpm-11.20.0.tgz
+          probe npmmirror-node https://registry.npmmirror.com/-/binary/node/v24.12.0/node-v24.12.0-linux-x64.tar.xz
+          probe hub-agoralab https://hub.agoralab.co/v2/
+          probe ghcr https://ghcr.io/v2/
+          for i in 1 2 3 4; do probe "codeload-parallel-$i" "https://codeload.github.com/AgoraIO-Extensions/agent-infra/tar.gz/$GITHUB_SHA" & done
+          wait
       - name: Download trusted executor code
+        if: inputs.task != 'network-probe'
         env:
           EXECUTOR_SOURCE_SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           [[ "$EXECUTOR_SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]
-          archive="$RUNNER_TEMP/executor.tar.gz"
-          curl --fail --location --proto '=https' --tlsv1.2 --silent --show-error \
-            --connect-timeout 10 --max-time 60 --retry 3 --retry-all-errors \
-            "https://codeload.github.com/AgoraIO-Extensions/agent-infra/tar.gz/$EXECUTOR_SOURCE_SHA" --output "$archive"
-          tar -xzf "$archive" --strip-components=1 -C "$GITHUB_WORKSPACE"
+          # Only the two ops modules at the exact commit; the full archive is slow from the cluster.
+          mkdir -p "$GITHUB_WORKSPACE/deploy/ack"
+          for file in deploy/ack/production-ops.ts deploy/ack/github-oidc-credential.ts; do
+            curl --fail --location --proto '=https' --tlsv1.2 --silent --show-error \
+              --connect-timeout 10 --max-time 60 --retry 5 --retry-all-errors \
+              -H 'Accept: application/vnd.github.raw' -H "Authorization: Bearer $GH_TOKEN" \
+              "https://api.github.com/repos/AgoraIO-Extensions/agent-infra/contents/$file?ref=$EXECUTOR_SOURCE_SHA" \
+              --output "$GITHUB_WORKSPACE/$file"
+          done
           echo /home/runner/externals/node24/bin >> "$GITHUB_PATH"
       - name: Run
+        if: inputs.task != 'network-probe'
         env:
           TASK: ${{ inputs.task }}
           LOG_NAME: ${{ inputs.log }}
@@ -56,12 +94,7 @@ jobs:
           if [[ "$TASK" == read-log ]]; then
             exec node deploy/ack/production-ops.ts read-log "$LOG_NAME" "$RECIPIENT"
           fi
+          if [[ "$TASK" == diagnose ]]; then
+            exec node deploy/ack/production-ops.ts diagnose "$RECIPIENT"
+          fi
           exec node deploy/ack/production-ops.ts "$TASK"
-      - name: Upload sealed output
-        if: ${{ always() && inputs.task == 'read-log' }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v4.6.2
-        with:
-          name: production-ops-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/production-ops/
-          if-no-files-found: ignore
-          retention-days: 1

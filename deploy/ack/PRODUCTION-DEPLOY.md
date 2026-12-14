@@ -186,8 +186,9 @@ gh workflow run production-ops.yml --ref main -f task=publication-identity
 ```
 
 它读取现有授权 Secret，取全部已有行共同的 `deploymentRef`，在内存中生成两组新密钥，按原 `resourceVersion` 条件写回并回读，
-只输出 `ok` 与到期时间；已有有效的 `deployment` 时不改动。`task=read-log` 把一份受保护部署日志用派发者给出的 RSA 公钥
-（SPKI DER 的 base64，`recipient` 输入）加密后作为保留一天的制品上传，私钥只在派发者本机解密。
+只输出 `ok` 与到期时间；已有有效的 `deployment` 时不改动。`task=read-log` 把一份受保护部署日志、`task=diagnose` 把生产
+namespace 的 Helm revision 状态、工作负载就绪、Warning 事件与未就绪 Pod 日志，用派发者给出的 RSA 公钥（SPKI DER 的 base64，
+`recipient` 输入）加密后以 `SEALED` 行写入运行日志，私钥只在派发者本机解密。
 
 ### 停止发布
 
@@ -282,6 +283,13 @@ Verify 先在关闭该描述符的 App 规划进程计算预期容量，再由�
   实际运行镜像、挂载和进程证据，写入仅含 revision 和就绪副本数的 Verify 回执。调用失败即 Verify 失败。
 
 首次安装此能力沿原身份和部署流程。已验证具名 revision 后，由专用身份采用流程处理切换。
+
+安装工作负载准入和缓存准入时，公共安装入口使用同一正式 chart 与渲染输入。启用普通核对的候选需要保留既定发布
+Service 的 443、4443、TLS 引用和发布应用身份，Directory 材料由受保护配置提供。工作负载安装器使用 Helm 的 dry-run 核对下一个
+revision 的来源和安装，固定 Worker Deployment 的顶层普通核对注解只接受活动、候选及正式回滚窗口内的已核对内容值。
+回滚窗口按最近十条历史计算，包含失败记录。窗口内的回滚记录可以引用更早的内容 revision。数据库引导归档提供初始 PostgreSQL
+及已启用的对象存储，Worker 来自随后的完整 revision。归档对象省略 namespace 时沿已核对的 Helm release namespace 解析。
+安装前再次确认选定输入、namespace 和保留 Helm 历史。发现漂移时使用当前正式输入重新准备。
 
 ## 读取结果
 
