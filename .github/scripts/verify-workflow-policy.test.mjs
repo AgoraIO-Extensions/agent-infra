@@ -1272,6 +1272,7 @@ test("preview protects source preparation, input publisher, cluster writes and e
     ["status becomes apply", w => { w.jobs.status.steps.at(-1).run = "node deploy/ack/preview-deploy.ts"; }],
     ["candidate controls checkout", w => { w.jobs.prepare.steps[0].with.ref = "${{ inputs.source_sha }}"; }],
     ["prepare bypasses the browser site precheck", w => { delete w.jobs.prepare.needs; }],
+    ["the clean site precheck skips pnpm installation", w => { w.jobs.precheck_browser_site.steps[1].run = "bash deploy/ack/install-deploy-tools.sh kubectl"; }],
     ["site precheck obtains the writer identity", w => { w.jobs.precheck_browser_site.environment = "preview"; }],
     ["image resolution drops the same-attempt browser precheck", w => { delete w.jobs.prepare.steps[4].env.PREVIEW_SITE_PRECHECK; }],
     ["publisher loses the selected browser configuration binding", (_, w) => { delete w.jobs.publish_inputs.steps.at(-1).env.PREVIEW_SITE_PRECHECK; }],

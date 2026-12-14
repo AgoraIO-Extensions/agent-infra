@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { randomBytes, sign, verify } from "node:crypto";
-import { closeSync, openSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes, sign, verify } from "node:crypto";
+import { closeSync, fsyncSync, lstatSync, openSync, realpathSync, writeFileSync } from "node:fs";
 import { isIP } from "node:net";
-import { isAbsolute } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { gunzipSync } from "node:zlib";
 import { browserOperatorKeyIdentity, readReservedBrowserOperatorKey } from "./preview-browser-operator.ts";
@@ -32,6 +32,7 @@ type Sample = SamplePath & {
 	requestPath: string;
 	issuedAt: string;
 	expiresAt: string;
+	address?: string;
 };
 
 type OperatorIdentity = { subject: string; user: string; publicKey: string };
@@ -43,9 +44,9 @@ type OperatorInitiation = {
 	attempt: string;
 	origin: string;
 	family: AddressFamily;
+	address: string;
 	requestPath: string;
 	requestedAt: string;
-	completedAt: string;
 	signature: string;
 };
 type Kube = (args: string[]) => string;
@@ -64,6 +65,7 @@ type Route = {
 const tokenPattern = /^[a-f0-9]{64}$/u;
 const maxSampleAge = 15 * 60_000;
 const maxLogBytes = 512 * 1024;
+const logLeadInMs = 60_000;
 const matchInvalid = "PREVIEW_SOURCE_LOG_MATCH_INVALID";
 const routeInvalid = "PREVIEW_SOURCE_ROUTE_INVALID";
 
@@ -127,6 +129,36 @@ export function readPreviewSamplingRoute(kube: Kube, { origin, namespace, ingres
 	};
 }
 
+function verifyControllerRouteUniqueness(kube: Kube, route: Route, input: RouteInput, watchedNamespace?: string) {
+	const origin = previewSamplingOrigin(input.origin);
+	const flags = watchedNamespace ? ["-n", watchedNamespace] : ["-A"];
+	const { items } = JSON.parse(kube(["get", "ingress", ...flags, "--chunk-size=0", "-o", "json"]));
+	assert(Array.isArray(items) && items.length <= 2_000, routeInvalid);
+	const count = items.filter(item => item.metadata?.uid === route.ingressUid);
+	assert(count.length === 1 && count[0].metadata.resourceVersion === route.ingressVersion, routeInvalid);
+	const backends = new Set<string>();
+	for (const ingress of items) {
+		if (ingress.metadata?.uid === route.ingressUid) continue;
+		const namespace = ingress.metadata?.namespace;
+		assert(typeof namespace === "string" && namespace, routeInvalid);
+		const rules = ingress.spec?.rules ?? [];
+		for (const rule of rules) {
+			const host = rule.host;
+			const overlap = !host || host === origin.hostname || (host.startsWith("*.") && origin.hostname.endsWith(host.slice(1)));
+			for (const path of rule.http?.paths ?? []) {
+				const backend = path.backend?.service;
+				const selector = backend?.port?.number ?? backend?.port?.name;
+				if (backend?.name && selector != null) backends.add(`${namespace}-${backend.name}-${selector}`);
+				assert(!overlap || path.pathType === "Exact" && path.path !== "/healthz" ||
+					path.pathType === "Prefix" && path.path !== "/" && path.path !== "/healthz", routeInvalid);
+			}
+		}
+		const backend = ingress.spec?.defaultBackend?.service;
+		if (backend?.name) backends.add(`${namespace}-${backend.name}-${backend.port?.number ?? backend.port?.name}`);
+	}
+	assert(!backends.has(route.upstream) && !backends.has(route.upstream.replace(/-8080$/u, "-http")), routeInvalid);
+}
+
 const defaultAccessStart = /^(?<time>\S+) (?<remote>\S+) - \S+ \[(?<nginxTime>[^\]]+)\] "(?<request>[^"]+)" (?<tail>.*)$/u;
 const defaultAccessTail = /^(?<status>\d{3}) \d+ "[^"]*" "[^"]*" \d+ \d+(?:\.\d+)? \[(?<upstream>[^\]]+)\] \[(?<alternative>[^\]]*)\] (?<upstreamAddr>\S+) \d+ \d+(?:\.\d+)? (?<upstreamStatus>\d{3}) \S+$/u;
 const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -145,15 +177,17 @@ function observedLogTime(value: string): number {
 	return time;
 }
 
-export function bindPreviewSourceSample(target: Target, path: SamplePath, now: Date): Sample {
+export function bindPreviewSourceSample(target: Target, path: SamplePath, now: Date, limit = Infinity, address?: string): Sample {
 	previewSamplingOrigin(target.origin);
 	assert(/^[1-9]\d{0,15}$/u.test(target.run) && /^[1-9]\d{0,8}$/u.test(target.attempt),
 		"PREVIEW_SOURCE_BINDING_INVALID");
 	const token = randomBytes(32).toString("hex");
+	const expires = Math.min(now.getTime() + maxSampleAge, limit);
+	assert(expires > now.getTime() && (address === undefined || isIP(address) === path.family), "PREVIEW_SOURCE_BINDING_INVALID");
 	return {
 		...path, token, run: target.run, attempt: target.attempt, origin: target.origin,
 		requestPath: previewSamplingRequestPath(token), issuedAt: now.toISOString(),
-		expiresAt: new Date(now.getTime() + maxSampleAge).toISOString(),
+		expiresAt: new Date(expires).toISOString(), ...(address ? { address } : {}),
 	};
 }
 
@@ -166,7 +200,7 @@ function sampleTime(value: string): number {
 function operatorPayload(entry: Omit<OperatorInitiation, "signature">) {
 	return Buffer.from(JSON.stringify(["agent-infra/preview-source-operator/v1",
 		entry.subject, entry.user, entry.token, entry.run, entry.attempt, entry.origin,
-		entry.family, entry.requestPath, entry.requestedAt, entry.completedAt]));
+		entry.family, entry.address, entry.requestPath, entry.requestedAt]));
 }
 
 function assertOperator(sample: Sample & { kind: "operator" }, evidence: {
@@ -177,34 +211,39 @@ function assertOperator(sample: Sample & { kind: "operator" }, evidence: {
 	const matches = evidence.initiations.filter(entry => entry?.token === sample.token);
 	const [entry] = matches;
 	assert(matches.length === 1 && entry && evidence.identity.subject === sample.operator && entry.subject === sample.operator &&
-		entry.user === evidence.identity.user && entry.family === sample.family &&
+		entry.user === evidence.identity.user && entry.family === sample.family && entry.address === sample.address &&
 		entry.token === sample.token && entry.run === sample.run && entry.attempt === sample.attempt &&
 		entry.origin === sample.origin && entry.requestPath === sample.requestPath &&
 		typeof entry.signature === "string" && /^[a-zA-Z0-9_-]{342}$/u.test(entry.signature) &&
 		verify("sha256", operatorPayload(entry), evidence.identity.publicKey, Buffer.from(entry.signature, "base64url")),
 		"PREVIEW_SOURCE_OPERATOR_INVALID");
 	const requested = sampleTime(entry.requestedAt);
-	const completed = sampleTime(entry.completedAt);
-	assert(requested >= sampleTime(sample.issuedAt) && completed <= sampleTime(sample.expiresAt) &&
-		completed >= requested && completed - requested <= 5000,
+	assert(requested >= sampleTime(sample.issuedAt) && requested < sampleTime(sample.expiresAt),
 		"PREVIEW_SOURCE_OPERATOR_INVALID");
 	return requested;
 }
 
-export async function initiatePreviewOperatorSample({ slot, sample, user, key, address, probe = probePreviewPlatformHealth, now = Date.now }: {
+export async function initiatePreviewOperatorSample({ slot, sample, user, key, address, probe = probePreviewPlatformHealth, now = Date.now, persist }: {
 	slot: string; sample: Sample; user: string; key: Buffer; address: string; probe?: typeof probePreviewPlatformHealth;
 	now?: () => number;
+	persist?: (entry: OperatorInitiation) => void;
 }): Promise<OperatorInitiation> {
+	const requestedAt = now();
 	assert(sample.kind === "operator" && sample.operator && browserOperatorKeyIdentity(previewSlot(slot), key) === user &&
-		sample.requestPath === previewSamplingRequestPath(sample.token) && now() < sampleTime(sample.expiresAt),
+		sample.requestPath === previewSamplingRequestPath(sample.token) && requestedAt >= sampleTime(sample.issuedAt) &&
+		requestedAt < sampleTime(sample.expiresAt) &&
+		address === sample.address && isIP(address) === sample.family,
 		"PREVIEW_SOURCE_OPERATOR_INVALID");
-	const receipt = await probe({ origin: sample.origin, token: sample.token, family: sample.family, address });
 	const entry = {
 		subject: sample.operator, user, token: sample.token, run: sample.run, attempt: sample.attempt,
-		origin: sample.origin, family: sample.family, requestPath: sample.requestPath,
-		requestedAt: receipt.requestedAt, completedAt: receipt.completedAt,
+		origin: sample.origin, family: sample.family, address, requestPath: sample.requestPath,
+		requestedAt: new Date(requestedAt).toISOString(),
 	};
-	return { ...entry, signature: sign("sha256", operatorPayload(entry), key).toString("base64url") };
+	const signed = { ...entry, signature: sign("sha256", operatorPayload(entry), key).toString("base64url") };
+	persist?.(signed);
+	assert(now() < sampleTime(sample.expiresAt), "PREVIEW_SOURCE_OPERATOR_INVALID");
+	await probe({ origin: sample.origin, token: sample.token, family: sample.family, address });
+	return signed;
 }
 
 function observedAddress(value: string, family: AddressFamily): string {
@@ -215,36 +254,41 @@ function observedAddress(value: string, family: AddressFamily): string {
 	return canonical + "/128";
 }
 
-export function reconcilePreviewSourceSamples({ target, samples, controller, operator, now, route }: {
+type ControllerLog = { uid: string; truncated: boolean; bytes: string; containerId?: string; startedAt?: string };
+
+export function reconcilePreviewSourceSamples({ target, samples, controller, controllers = controller ? [controller] : [], operator, now, route }: {
 	target: Target;
 	samples: readonly Sample[];
-	controller: { uid: string; truncated: boolean; bytes: string };
+	controller?: ControllerLog;
+	controllers?: readonly ControllerLog[];
 	operator: Parameters<typeof assertOperator>[1];
 	now: Date;
 	route?: Route;
 }) {
 	const hostname = previewSamplingOrigin(target.origin).hostname;
-	assert(controller.uid && controller.uid === target.controllerPodUid && !controller.truncated &&
-		Buffer.byteLength(controller.bytes) <= maxLogBytes && controller.bytes.endsWith("\n"),
+	assert(controllers.length > 0 && controllers.some(entry => entry.uid === target.controllerPodUid) &&
+		new Set(controllers.map(entry => entry.uid)).size === controllers.length &&
+		controllers.every(entry => !!entry.uid && !entry.truncated && (!entry.bytes || entry.bytes.endsWith("\n"))) &&
+		controllers.reduce((sum, entry) => sum + Buffer.byteLength(entry.bytes), 0) <= maxLogBytes,
 		"PREVIEW_SOURCE_LOG_INVALID");
 	assert(samples.length <= 12 && new Set(samples.map(sample => sample.token)).size === samples.length,
 		"PREVIEW_SOURCE_BINDING_INVALID");
-	const lines = controller.bytes.trimEnd().split("\n").flatMap(line => {
+	const lines = controllers.flatMap(origin => origin.bytes.trimEnd().split("\n").filter(Boolean).flatMap(line => {
 		if (route) {
 			const entry = defaultAccessStart.exec(line)?.groups;
 			if (!entry) return [];
 			assert(line.length <= 8192, matchInvalid);
-			return [entry];
+			return [{ ...entry, controller: origin }];
 		}
-		try { return [JSON.parse(line)]; } catch { throw new Error("PREVIEW_SOURCE_LOG_INVALID"); }
-	});
+		try { return [{ ...JSON.parse(line), controller: origin }]; } catch { throw new Error("PREVIEW_SOURCE_LOG_INVALID"); }
+	}));
 	const observed = samples.map(sample => {
 		assert(tokenPattern.test(sample.token) && sample.run === target.run &&
 			sample.attempt === target.attempt && sample.origin === target.origin &&
 			sample.requestPath === previewSamplingRequestPath(sample.token), "PREVIEW_SOURCE_BINDING_INVALID");
 		const start = sampleTime(sample.issuedAt);
 		const expires = sampleTime(sample.expiresAt);
-		assert(expires - start === maxSampleAge && now.getTime() >= start && now.getTime() <= expires, matchInvalid);
+		assert(expires > start && expires - start <= maxSampleAge && now.getTime() >= start && now.getTime() <= expires, matchInvalid);
 		const requests = lines.filter(line => typeof line?.request === "string" &&
 			line.request.split(" ")[1]?.includes("preview_source_probe=" + sample.token));
 		assert(requests.length === 1, matchInvalid);
@@ -263,7 +307,10 @@ export function reconcilePreviewSourceSamples({ target, samples, controller, ope
 		if (sample.kind === "operator") {
 			assert(Math.abs(time - assertOperator(sample, operator)) <= 5_000, "PREVIEW_SOURCE_OPERATOR_INVALID");
 		}
-		return { kind: sample.kind, family: sample.family, address: observedAddress(route ? line.remote : line.remote_addr, sample.family) };
+		return { kind: sample.kind, family: sample.family, address: observedAddress(route ? line.remote : line.remote_addr, sample.family),
+			...(sample.kind === "sandbox" ? { template: sample.template } : {}),
+			controllerPodUid: line.controller.uid, controllerContainerId: line.controller.containerId,
+			request: line.request, observedAt: new Date(time).toISOString(), origin: sample.origin, targetAddress: sample.address };
 	});
 	assert(observed.length > 0, matchInvalid);
 	const families = new Set(observed.map(entry => entry.family));
@@ -277,40 +324,128 @@ export function reconcilePreviewSourceSamples({ target, samples, controller, ope
 		}
 	}
 	return {
+		observations: observed,
 		sandboxCidrs: [...new Set(observed.filter(entry => entry.kind === "sandbox").map(entry => entry.address))],
 		operatorCidrs: [...new Set(observed.filter(entry => entry.kind === "runner" || entry.kind === "operator").map(entry => entry.address))],
 	};
+}
+
+export function readPreviewSourceRunRecords(slot: string, run: string, attempt: string, kube: Kube, logParts?: number) {
+	assert(/^[1-9]\d{0,15}$/u.test(run) && /^[1-9]\d{0,8}$/u.test(attempt) &&
+		(logParts === undefined || Number.isSafeInteger(logParts) && logParts > 0 && logParts <= 4),
+		"PREVIEW_SOURCE_BINDING_INVALID");
+	const selected = previewSlot(slot);
+	const logNamespace = previewNamespace(selected) + "-logs";
+	const records: any[] = [];
+	const chunks = [];
+	for (let index = 0; index < (logParts ?? 5); index++) {
+		const name = "preview-log-" + run + "-" + attempt + "-" + (index + 1);
+		const raw = kube(["get", "secret", name, "-n", logNamespace, "--ignore-not-found", "-o", "json"]);
+		if (!raw && logParts === undefined && chunks.length > 0) break;
+		assert(raw && index < 4, "PREVIEW_SOURCE_LOG_INVALID");
+		const item = JSON.parse(raw);
+		assert(item.kind === "Secret" && item.immutable === true && item.metadata?.name === name &&
+			item.metadata.namespace === logNamespace && item.metadata.uid &&
+			item.metadata.labels?.["agent-infra.agora.io/preview-log"] === selected, "PREVIEW_SOURCE_LOG_INVALID");
+		chunks.push(gunzipSync(Buffer.from(item.data?.["output.log.gz"] ?? "", "base64"), { maxOutputLength: maxLogBytes }));
+	}
+	for (const row of Buffer.concat(chunks).toString("utf8").split("\n")) {
+		if (row.startsWith("{\"phase\":")) records.push(JSON.parse(row));
+	}
+	return records;
+}
+
+function oneRecord(records: readonly any[], phase: string) {
+	const values = records.filter(entry => entry.phase === phase);
+	assert(values.length === 1, "PREVIEW_SOURCE_BINDING_INVALID");
+	return values[0];
+}
+
+export function previewSourceChallenges(slot: string, run: string, attempt: string, records: readonly any[], now = Date.now()) {
+	const binding = oneRecord(records, "sampling-binding");
+	const end = oneRecord(records, "sampling-awaiting-controller-reconciliation");
+	assert(binding.slot === slot && binding.namespace === previewNamespace(previewSlot(slot)) &&
+		binding.run === run && binding.attempt === attempt && end.run === run && end.attempt === attempt &&
+		binding.namespaceUid && binding.installationId && /^[a-f0-9]{40}$/u.test(binding.sourceSha) &&
+		Number.isSafeInteger(binding.scopeExpiresAt) && now < binding.scopeExpiresAt &&
+		browserOperatorKeyIdentity(previewSlot(slot), binding.operatorIdentity.publicKey) === binding.operatorIdentity.user,
+		"PREVIEW_SOURCE_BINDING_INVALID");
+	const samples: Sample[] = records.filter(entry => entry.phase === "sample-challenge" &&
+		["operator", "outside"].includes(entry.binding?.kind)).map(entry => entry.binding);
+	const challenge = { slot, run, attempt, origin: binding.origin, scopeExpiresAt: binding.scopeExpiresAt,
+		namespaceUid: binding.namespaceUid, installationId: binding.installationId, sourceSha: binding.sourceSha,
+		scopeReleaseRun: binding.scopeReleaseRun, scopeReleaseAttempt: binding.scopeReleaseAttempt,
+		addresses: binding.addresses, identity: binding.operatorIdentity, samples };
+	verifySourceChallenge(challenge, slot, now);
+	return challenge;
+}
+
+function verifySourceChallenge(challenge: ReturnType<typeof previewSourceChallenges>, slot: string, now: number) {
+	previewSamplingOrigin(challenge.origin);
+	assert(challenge.slot === slot && /^[1-9]\d{0,15}$/u.test(challenge.run) && /^[1-9]\d{0,8}$/u.test(challenge.attempt) &&
+		challenge.namespaceUid && challenge.installationId && /^[a-f0-9]{40}$/u.test(challenge.sourceSha) &&
+		Number.isSafeInteger(challenge.scopeReleaseRun) && challenge.scopeReleaseRun > 0 &&
+		Number.isSafeInteger(challenge.scopeReleaseAttempt) && challenge.scopeReleaseAttempt > 0 &&
+		Number.isSafeInteger(challenge.scopeExpiresAt) && now < challenge.scopeExpiresAt &&
+		challenge.identity?.subject && browserOperatorKeyIdentity(previewSlot(slot), challenge.identity.publicKey) === challenge.identity.user &&
+		Array.isArray(challenge.samples) && challenge.samples.length >= 2 && challenge.samples.length <= 4 &&
+		Array.isArray(challenge.addresses) && challenge.addresses.length > 0 && challenge.addresses.length <= 2 &&
+		new Set(challenge.samples.map(sample => sample.token)).size === challenge.samples.length &&
+		new Set(challenge.addresses.map(endpoint => endpoint.family)).size === challenge.addresses.length &&
+		challenge.addresses.every(endpoint => ["operator", "outside"].every(kind =>
+			challenge.samples.filter(sample => sample.kind === kind && sample.family === endpoint.family).length === 1)) &&
+		challenge.samples.every(sample =>
+			sample.run === challenge.run && sample.attempt === challenge.attempt && sample.origin === challenge.origin &&
+			["operator", "outside"].includes(sample.kind) &&
+			(sample.kind !== "operator" || sample.operator === challenge.identity.subject) &&
+			sample.requestPath === previewSamplingRequestPath(sample.token) &&
+			sampleTime(sample.issuedAt) <= now && now < sampleTime(sample.expiresAt) &&
+			sampleTime(sample.expiresAt) <= challenge.scopeExpiresAt &&
+			challenge.addresses.some((entry: { family: number; address: string }) => entry.family === sample.family &&
+				entry.address === sample.address && isIP(entry.address) === entry.family)), "PREVIEW_SOURCE_BINDING_INVALID");
+}
+
+function sha256(bytes: Buffer) {
+	return createHash("sha256").update(bytes).digest("hex");
+}
+
+export function verifyDeliveredPreviewSourceChallenge(bytes: Buffer, slot: string, run: string, attempt: string,
+	deliveredSha256: string, now = Date.now()) {
+	assert(/^[a-f0-9]{64}$/u.test(deliveredSha256) && sha256(bytes) === deliveredSha256, "PREVIEW_SOURCE_BINDING_INVALID");
+	const challenge = JSON.parse(bytes.toString("utf8")) as ReturnType<typeof previewSourceChallenges>;
+	assert(challenge.run === run && challenge.attempt === attempt, "PREVIEW_SOURCE_BINDING_INVALID");
+	verifySourceChallenge(challenge, slot, now);
+	return challenge;
+}
+
+function recordSampleIntent(directory: string, sample: Sample, initiation?: OperatorInitiation) {
+	const info = lstatSync(directory);
+	assert(info.isDirectory() && (info.mode & 0o077) === 0 && info.uid === process.getuid?.() &&
+		realpathSync(directory) === directory, "PREVIEW_SOURCE_OPERATION_UNCONFIRMED");
+	const path = sampleIntentPath(directory, sample);
+	const file = openSync(path, "wx", 0o600);
+	try {
+		writeFileSync(file, JSON.stringify({ state: "request-outcome-pending", sample, initiation }) + "\n");
+		fsyncSync(file);
+	} finally {
+		closeSync(file);
+	}
+}
+
+function sampleIntentPath(directory: string, sample: Sample) {
+	return join(directory, "preview-source-" + sample.run + "-" + sample.attempt + "-" + sample.token + ".json");
 }
 
 export function reconcileProtectedPreviewSourceRun({ slot, run, attempt, logParts, operator, pod, kube, now }: {
 	slot: string; run: string; attempt: string; logParts: number; operator: readonly OperatorInitiation[];
 	pod: string; kube: Kube; now: Date;
 }) {
-	assert(/^[1-9]\d{0,15}$/u.test(run) && /^[1-9]\d{0,8}$/u.test(attempt) &&
-		Number.isSafeInteger(logParts) && logParts > 0 && logParts <= 4 &&
-		/^[a-z0-9][a-z0-9.-]{0,252}$/u.test(pod), "PREVIEW_SOURCE_BINDING_INVALID");
+	assert(/^[a-z0-9][a-z0-9.-]{0,252}$/u.test(pod), "PREVIEW_SOURCE_BINDING_INVALID");
 	const selected = previewSlot(slot);
 	const namespace = previewNamespace(selected);
-	const logNamespace = namespace + "-logs";
-	const records: any[] = [];
-	const log = Buffer.concat(Array.from({ length: logParts }, (_, index) => {
-		const name = "preview-log-" + run + "-" + attempt + "-" + (index + 1);
-		const item = JSON.parse(kube(["get", "secret", name, "-n", logNamespace, "-o", "json"]));
-		assert(item.kind === "Secret" && item.immutable === true && item.metadata?.name === name &&
-			item.metadata.namespace === logNamespace && item.metadata.uid &&
-			item.metadata.labels?.["agent-infra.agora.io/preview-log"] === selected, "PREVIEW_SOURCE_LOG_INVALID");
-		return gunzipSync(Buffer.from(item.data?.["output.log.gz"] ?? "", "base64"), { maxOutputLength: maxLogBytes });
-	})).toString("utf8");
-	for (const row of log.split("\n")) {
-		if (row.startsWith("{\"phase\":")) records.push(JSON.parse(row));
-	}
-	const one = (phase: string) => {
-		const values = records.filter(entry => entry.phase === phase);
-		assert(values.length === 1, "PREVIEW_SOURCE_BINDING_INVALID");
-		return values[0];
-	};
-	const binding = one("sampling-binding");
-	const completed = one("sampling-awaiting-controller-reconciliation");
+	const records = readPreviewSourceRunRecords(slot, run, attempt, kube, logParts);
+	const binding = oneRecord(records, "sampling-binding");
+	const completed = oneRecord(records, "sampling-awaiting-controller-reconciliation");
 	assert(binding.run === run && binding.attempt === attempt && binding.namespace === namespace &&
 		completed.run === run && completed.attempt === attempt && binding.namespaceUid && binding.installationId &&
 		/^[a-z0-9][a-z0-9-]{0,62}$/u.test(binding.controllerNamespace) &&
@@ -361,7 +496,13 @@ export function reconcileProtectedPreviewSourceRun({ slot, run, attempt, logPart
 		assert(map.kind === "ConfigMap" && map.metadata?.name === configName && map.metadata.namespace === binding.controllerNamespace &&
 			map.metadata.uid && map.metadata.resourceVersion && !map.metadata.deletionTimestamp &&
 			Object.keys(map.data ?? {}).length === 0 && Object.keys(map.binaryData ?? {}).length === 0, "PREVIEW_SOURCE_LOG_INVALID");
-		return { uid: observed.metadata.uid, containerId: container.containerID, restartCount: container.restartCount,
+		const startedAt = container.state?.running?.startedAt;
+		const watched = args.filter((arg: string) => arg.startsWith("--watch-namespace="));
+		const watchedNamespace = watched[0]?.slice("--watch-namespace=".length) || undefined;
+		assert(watched.length <= 1 && (!watchedNamespace || watchedNamespace === binding.namespace) &&
+			!args.some((arg: string) => arg.startsWith("--watch-namespace-selector")) &&
+			typeof startedAt === "string", "PREVIEW_SOURCE_LOG_INVALID");
+		return { uid: observed.metadata.uid, containerId: container.containerID, restartCount: container.restartCount, startedAt, watchedNamespace,
 			imageID: container.imageID, configUid: map.metadata.uid, configVersion: map.metadata.resourceVersion,
 			ingressClassUid: ingressClass.metadata.uid, ingressClassVersion: ingressClass.metadata.resourceVersion };
 	};
@@ -376,52 +517,107 @@ export function reconcileProtectedPreviewSourceRun({ slot, run, attempt, logPart
 	const pods = listPods();
 	const current = currentPod(pod);
 	const earliest = Math.min(...samples.map(sample => sampleTime(sample.issuedAt)));
-	assert(now.getTime() - earliest <= maxSampleAge && earliest <= now.getTime(), matchInvalid);
+	assert(now.getTime() - earliest <= maxSampleAge && earliest <= now.getTime() &&
+		Number.isSafeInteger(binding.scopeExpiresAt) && now.getTime() <= binding.scopeExpiresAt &&
+		Number.isSafeInteger(binding.scopeReleaseRun) && binding.scopeReleaseRun > 0 &&
+		Number.isSafeInteger(binding.scopeReleaseAttempt) && binding.scopeReleaseAttempt > 0 &&
+		samples.every(sample => sampleTime(sample.expiresAt) <= binding.scopeExpiresAt), matchInvalid);
+	verifyControllerRouteUniqueness(kube, route, binding, current.watchedNamespace);
 	let remaining = maxLogBytes;
-	const chunks = [];
+	const controllers: ControllerLog[] = [];
 	const controllerUids = [];
 	for (const name of pods) {
 		const before = currentPod(name);
-		assert(before.configUid === current.configUid && before.ingressClassUid === current.ingressClassUid, "PREVIEW_SOURCE_LOG_INVALID");
+		assert(before.configUid === current.configUid && before.configVersion === current.configVersion &&
+			before.ingressClassUid === current.ingressClassUid && before.ingressClassVersion === current.ingressClassVersion &&
+			before.watchedNamespace === current.watchedNamespace && observedLogTime(before.startedAt) <= earliest, "PREVIEW_SOURCE_LOG_INVALID");
 		const bytes = kube(["logs", name, "-n", binding.controllerNamespace, "-c", "controller", "--timestamps=true",
-			"--since-time=" + new Date(earliest).toISOString(), "--limit-bytes=" + (remaining + 1)]);
+			"--since-time=" + new Date(earliest - logLeadInMs).toISOString(), "--limit-bytes=" + (remaining + 1)]);
 		const after = currentPod(name);
 		remaining -= Buffer.byteLength(bytes);
-		assert(isDeepStrictEqual(before, after) && remaining > 0 && (!bytes || bytes.endsWith("\n")), "PREVIEW_SOURCE_LOG_INVALID");
-		chunks.push(bytes);
+		const firstTimestamp = bytes.split(/\s/u, 1)[0];
+		assert(isDeepStrictEqual(before, after) && remaining > 0 && bytes.endsWith("\n") && firstTimestamp &&
+			observedLogTime(firstTimestamp) <= earliest, "PREVIEW_SOURCE_LOG_INVALID");
+		controllers.push({ uid: before.uid, containerId: before.containerId, startedAt: before.startedAt, truncated: false, bytes });
 		controllerUids.push(before.uid);
 	}
 	assert(isDeepStrictEqual(listPods(), pods) && isDeepStrictEqual(currentPod(pod), current), "PREVIEW_SOURCE_LOG_INVALID");
-	const bytes = chunks.join("");
 	checkRoute();
+	verifyControllerRouteUniqueness(kube, route, binding, current.watchedNamespace);
 	const target = { run, attempt, origin: binding.origin, controllerPodUid: current.uid };
 	const candidate = reconcilePreviewSourceSamples({ target, samples, operator: { identity: binding.operatorIdentity, initiations: operator }, now, route,
-		controller: { uid: current.uid, truncated: Buffer.byteLength(bytes) >= maxLogBytes, bytes } });
+		controllers });
 	return {
 		kind: "preview-browser-source-observations",
 		slot: selected, namespaceUid: binding.namespaceUid, installationId: binding.installationId,
-		run, attempt, source: binding.sourceSha, executor: binding.executor, origin: target.origin, controllerPodUid: current.uid,
+		run, attempt, source: binding.sourceSha, executor: binding.executor, origin: target.origin,
 		controllerImageId: current.imageID, controllerConfigUid: current.configUid, controllerUids, route,
+		scopeReleaseRun: binding.scopeReleaseRun, scopeReleaseAttempt: binding.scopeReleaseAttempt,
 		verifiedAt: now.toISOString(), validUntil: new Date(Math.min(...samples.map(sample => sampleTime(sample.expiresAt)))).toISOString(),
-		...candidate,
+		observations: candidate.observations,
+		runnerPlacement: { state: "unconfirmed", pool: binding.runnerPool, name: binding.runner, instance: binding.instance,
+			connections: records.filter(entry => entry.phase === "runner-terminal").map(({ family, localAddress }) => ({ family, localAddress })) },
+		candidatePlacements: records.filter(entry => entry.phase === "placement-terminal"),
 	};
 }
 
-if (import.meta.main) {
+async function main() {
 	try {
-		if (process.argv[2] === "operator") {
-			const [slot, challengeFile, directory, output] = process.argv.slice(3);
-			assert(process.argv.length === 7 && [challengeFile, directory, output].every(path => path && isAbsolute(path)),
+		if (process.argv[2] === "challenges") {
+			const [slot, run, attempt, parts, kubeconfig, output] = process.argv.slice(3);
+			assert(process.argv.length === 9 && [kubeconfig, output].every(path => path && isAbsolute(path)), "PREVIEW_SOURCE_BINDING_INVALID");
+			await privateBytes(kubeconfig!);
+			const kube: Kube = args => execFileSync("kubectl", ["--kubeconfig", kubeconfig!, "--request-timeout=10s", ...args],
+				{ encoding: "utf8", timeout: 15_000, maxBuffer: 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] });
+			const records = readPreviewSourceRunRecords(slot!, run!, attempt!, kube, Number(parts));
+			const binding = oneRecord(records, "sampling-binding");
+			assert(isDeepStrictEqual(readPreviewSamplingRoute(kube, binding), binding.route), routeInvalid);
+			const bytes = Buffer.from(JSON.stringify(previewSourceChallenges(slot!, run!, attempt!, records)) + "\n");
+			writeFileSync(output!, bytes, { flag: "wx", mode: 0o600 });
+			process.stdout.write(JSON.stringify({ slot, run, attempt, sha256: sha256(bytes) }) + "\n");
+		} else if (process.argv[2] === "operator" || process.argv[2] === "recover-operator") {
+			const [slot, run, attempt, expectedSha256, challengeFile, directory, output] = process.argv.slice(3);
+			assert(process.argv.length === 10 && [challengeFile, directory, output].every(path => path && isAbsolute(path)),
 				"PREVIEW_SOURCE_OPERATOR_INVALID");
-			const { samples, user } = await privateJson(challengeFile!);
-			assert(Array.isArray(samples) && samples.length > 0 && samples.length <= 2, "PREVIEW_SOURCE_OPERATOR_INVALID");
+			const challenge = verifyDeliveredPreviewSourceChallenge(await privateBytes(challengeFile!), slot!, run!, attempt!, expectedSha256!);
+			if (process.argv[2] === "recover-operator") {
+				const recovered = [];
+				for (const sample of challenge.samples.filter((entry: Sample) => entry.kind === "operator")) {
+					const intent = await privateJson(sampleIntentPath(directory!, sample));
+					assert(intent.state === "request-outcome-pending" && isDeepStrictEqual(intent.sample, sample), "PREVIEW_SOURCE_OPERATION_UNCONFIRMED");
+					assertOperator(sample, { identity: challenge.identity, initiations: [intent.initiation] });
+					recovered.push(intent.initiation);
+				}
+				writeFileSync(output!, JSON.stringify(recovered) + "\n", { flag: "wx", mode: 0o600 });
+				return;
+			}
 			const key = await readReservedBrowserOperatorKey(directory!);
 			const file = openSync(output!, "wx", 0o600);
 			try {
 				const receipts = [];
-				for (const { address, ...sample } of samples)
-					receipts.push(await initiatePreviewOperatorSample({ slot: slot!, sample, address, user, key }));
+				for (const sample of challenge.samples.filter((entry: Sample) => entry.kind === "operator")) {
+					const receipt = await initiatePreviewOperatorSample({ slot: slot!, sample, address: sample.address!, user: challenge.identity.user, key,
+						persist: initiation => recordSampleIntent(directory!, sample, initiation) });
+					receipts.push(receipt);
+				}
 				writeFileSync(file, JSON.stringify(receipts) + "\n");
+			} finally {
+				closeSync(file);
+			}
+		} else if (process.argv[2] === "outside") {
+			const [slot, run, attempt, expectedSha256, challengeFile, directory, output] = process.argv.slice(3);
+			assert(process.argv.length === 10 && [challengeFile, directory, output].every(path => path && isAbsolute(path)), "PREVIEW_SOURCE_BINDING_INVALID");
+			const challenge = verifyDeliveredPreviewSourceChallenge(await privateBytes(challengeFile!), slot!, run!, attempt!, expectedSha256!);
+			const file = openSync(output!, "wx", 0o600);
+			try {
+				const results = [];
+				for (const sample of challenge.samples.filter((entry: Sample) => entry.kind === "outside")) {
+					assert(Date.now() < sampleTime(sample.expiresAt), "PREVIEW_SOURCE_OPERATION_UNCONFIRMED");
+					recordSampleIntent(directory!, sample);
+					results.push(await probePreviewPlatformHealth({ origin: sample.origin, token: sample.token,
+						family: sample.family, address: sample.address! }));
+				}
+				writeFileSync(file, JSON.stringify(results) + "\n");
 			} finally {
 				closeSync(file);
 			}
@@ -443,3 +639,5 @@ if (import.meta.main) {
 		process.exitCode = 1;
 	}
 }
+
+if (import.meta.main) await main();

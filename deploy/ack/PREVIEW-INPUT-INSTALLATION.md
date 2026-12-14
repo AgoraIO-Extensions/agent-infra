@@ -61,6 +61,11 @@ stdout 列出来源、目标、对象引用与状态。命令将原共享策略 
 apply 在写前重新核对旧角色，并在一个 JSON Patch 中测试原 UID、resourceVersion 和完整规则，只追加该条 GET。
 迁移后回读同一 UID、完整新规则与受保护 writer 的实际权限。
 
+已预装槽位的来源采样升级沿同一计划。`samplingMigrations` 记录原 `-resource-scope` Policy、
+日志 namespace 中原 `-log-writer` Role 的 UID、resourceVersion 及旧内容摘要。原安装者须具有这两个
+具名对象的 patch 权限。安装器只接受准确旧内容，保留经核验的站点例外，并回读更新后的内容。
+writer 用日志 Role 回读本槽原操作的具名受保护日志。入口控制器日志仍由原获准读取者读取。
+
 若迁移结果未知，先用原计划运行 readback。若角色仍匹配计划的旧规则、UID 和 resourceVersion，
 readback 返回 `PREVIEW_INPUT_INSTALLATION_INCOMPLETE`，可沿原计划续做 apply。
 已迁移的角色会在原计划的 apply 或 readback 中通过回读。遇到原角色归属、UID、resourceVersion、规则或标签漂移，

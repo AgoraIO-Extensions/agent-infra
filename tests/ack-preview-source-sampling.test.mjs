@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
-import { generateKeyPairSync } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { createHash, generateKeyPairSync } from "node:crypto";
 import {
 	mkdirSync,
 	mkdtempSync,
+	readFileSync,
 	realpathSync,
 	rmSync,
 	writeFileSync,
@@ -12,9 +14,18 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { gzipSync } from "node:zlib";
+import { eciPlacementFieldsV1 } from "../deploy/ack/networkpolicy-enforcement.mjs";
 import { browserOperatorKeyIdentity } from "../deploy/ack/preview-browser-operator.ts";
-import { previewCommand } from "../deploy/ack/preview-deploy.ts";
 import {
+	previewCommand,
+	savePreviewLog,
+} from "../deploy/ack/preview-deploy.ts";
+import {
+	publishInputs,
+	readInputs,
+} from "../deploy/ack/preview-deployment-inputs.ts";
+import {
+	recoverPreviewSourcePlacement,
 	renderPreviewSourcePlacement,
 	samplePreviewPlacement,
 } from "../deploy/ack/preview-source-placement.ts";
@@ -23,11 +34,15 @@ import { samplePreviewBrowserSources } from "../deploy/ack/preview-source-run.ts
 import {
 	bindPreviewSourceSample,
 	initiatePreviewOperatorSample,
+	previewSourceChallenges,
 	readPreviewSamplingRoute,
+	readPreviewSourceRunRecords,
 	reconcilePreviewSourceSamples,
 	reconcileProtectedPreviewSourceRun,
+	verifyDeliveredPreviewSourceChallenge,
 } from "../deploy/ack/preview-source-sampling.ts";
 import { runtimeTlsFixture } from "./runtime-tls-fixture.ts";
+import { publisher } from "./support/preview-input-publisher.mjs";
 
 const imageDigest = `sha256:${"a".repeat(64)}`;
 const placement = {
@@ -43,9 +58,7 @@ const placement = {
 	},
 	transport: "paseo-sdk-pod",
 	expectedNodePrefix: "virtual-kubelet-",
-	placement: {
-		nodeSelector: { type: "virtual-kubelet", "kubernetes.io/arch": "amd64" },
-	},
+	placement: eciPlacementFieldsV1("amd64"),
 	egress: {
 		nativeEgress: {
 			mode: "public-web",
@@ -117,6 +130,23 @@ test("projects only the fixed probe on the approved candidate image and limits i
 			),
 		/PREVIEW_SOURCE_PLACEMENT_INVALID/u,
 	);
+	assert.throws(
+		() =>
+			renderPreviewSourcePlacement(
+				{
+					...placement,
+					egress: {
+						...placement.egress,
+						connectionEgress: [
+							{ destination: { ip: probe.address }, port: 8443 },
+						],
+					},
+				},
+				probe,
+				operation,
+			),
+		/PREVIEW_SOURCE_PLACEMENT_INVALID/u,
+	);
 	assert.equal(
 		renderPreviewSourcePlacement(placement, probe, {
 			...operation,
@@ -181,6 +211,8 @@ function samples() {
 			target,
 			{ kind: "operator", family: 4, operator: "approved-tester" },
 			start,
+			Number.POSITIVE_INFINITY,
+			"192.0.2.3",
 		),
 		bindPreviewSourceSample(target, { kind: "outside", family: 4 }, start),
 	];
@@ -200,6 +232,7 @@ function fakePlacementKube(fallback) {
 		if (external !== undefined) return external;
 		if (args[0] === "create") {
 			const resource = JSON.parse(raw);
+			if (resource.kind === "NetworkPolicy") delete resource.spec.ingress;
 			objects.set(resource.kind, {
 				...resource,
 				metadata: {
@@ -208,7 +241,7 @@ function fakePlacementKube(fallback) {
 					resourceVersion: "1",
 				},
 			});
-			return resource.metadata.name;
+			return JSON.stringify(objects.get(resource.kind));
 		}
 		if (args[0] === "get" && args[1] === "nodes")
 			return JSON.stringify({
@@ -217,7 +250,10 @@ function fakePlacementKube(fallback) {
 						metadata: {
 							name: "virtual-kubelet-xyz",
 							uid: "node-uid",
-							labels: { "kubernetes.io/arch": "amd64" },
+							labels: {
+								type: "virtual-kubelet",
+								"kubernetes.io/arch": "amd64",
+							},
 						},
 					},
 				],
@@ -276,6 +312,72 @@ function fakePlacementKube(fallback) {
 	return { objects, requests, kube };
 }
 
+function accessLog(sample, address, route, time) {
+	const timestamp = time.toISOString();
+	const date =
+		timestamp.slice(8, 10) +
+		"/" +
+		time.toLocaleDateString("en-US", { month: "short", timeZone: "UTC" }) +
+		"/" +
+		timestamp.slice(0, 4) +
+		":" +
+		timestamp.slice(11, 19) +
+		" +0000";
+	return `${timestamp} ${address} - - [${date}] "GET ${sample.requestPath} HTTP/2.0" 200 2 "-" "fixture" 64 0.001 [${route.upstream}] [] ${route.addresses[0]} 2 0.001 200 request-abc\n`;
+}
+
+function controllerResource(args, startTime) {
+	const namespace = "ingress-namespace";
+	if (args[1] === "pod")
+		return JSON.stringify({
+			metadata: {
+				name: args[2],
+				namespace,
+				uid: args[2] + "-uid",
+				labels: { "app.kubernetes.io/name": "ingress-nginx" },
+			},
+			status: {
+				containerStatuses: [
+					{
+						name: "controller",
+						ready: true,
+						containerID: args[2] + "-container",
+						imageID: imageDigest,
+						restartCount: 0,
+						state: { running: { startedAt: startTime } },
+					},
+				],
+			},
+			spec: {
+				containers: [
+					{
+						name: "controller",
+						args: ["--configmap=$(POD_NAMESPACE)/controller-cfg"],
+					},
+				],
+			},
+		});
+	if (args[1] === "ingressclass")
+		return JSON.stringify({
+			metadata: {
+				name: args[2],
+				uid: "ingress-class-uid",
+				resourceVersion: "1",
+			},
+			spec: { controller: "k8s.io/ingress-nginx" },
+		});
+	if (args[1] === "configmap")
+		return JSON.stringify({
+			kind: "ConfigMap",
+			metadata: {
+				name: args[2],
+				namespace,
+				uid: "controller-config",
+				resourceVersion: "1",
+			},
+		});
+}
+
 test("creates the guarded candidate, reads its exact running layout and cleans it by UID and version", () => {
 	const operation = {
 		run: target.run,
@@ -311,19 +413,101 @@ test("creates the guarded candidate, reads its exact running layout and cleans i
 	assert.equal(result.imageID, placement.imageReference);
 	assert.equal(objects.size, 0);
 	assert.ok(requests.indexOf("logs") < requests.indexOf("delete"));
-	assert.deepEqual(sequence.slice(-2), [
+	assert.deepEqual(sequence.slice(-3), [
 		"placement-terminal",
+		"placement-delete-intent",
 		"placement-cleaned",
 	]);
 });
 
+test("a completed attempt can only clean a gated Pod or a reverified terminal layout with original UIDs", () => {
+	const operation = {
+		run: target.run,
+		attempt: "1",
+		namespaceUid: "target-uid",
+		installationId: "install-uid",
+		expiresAt: new Date(Date.now() + 100_000).toISOString(),
+	};
+	const sample = bindPreviewSourceSample(
+		target,
+		{ kind: "sandbox", template: "claude", family: 4 },
+		start,
+	);
+	const probe = {
+		origin: target.origin,
+		token: sample.token,
+		family: 4,
+		address: "8.8.4.4",
+	};
+	for (const state of ["gated", "terminal"]) {
+		const { objects, requests, kube } = fakePlacementKube();
+		const recorded = [];
+		assert.throws(
+			() =>
+				samplePreviewPlacement(
+					placement,
+					probe,
+					operation,
+					kube,
+					() => {},
+					(entry) => {
+						recorded.push(entry);
+						if (state === "gated" && entry.kind === "Pod")
+							throw new Error("interrupted");
+						if (
+							state === "terminal" &&
+							entry.phase === "placement-delete-intent"
+						) {
+							const policy = objects.get("NetworkPolicy");
+							policy.metadata.resourceVersion = "99";
+							policy.spec.egress = [];
+						}
+					},
+				),
+			/PREVIEW_SOURCE_OPERATION_UNCONFIRMED|interrupted/u,
+		);
+		assert.equal(objects.has("NetworkPolicy"), true);
+		const recover = (records) =>
+			recoverPreviewSourcePlacement({
+				resources: [...objects.values()],
+				placements: [placement],
+				operation: { ...operation, attempt: "2" },
+				kube,
+				checkCurrent() {},
+				journal() {},
+				readOriginal: () => records,
+			});
+		assert.throws(() => recover([]), /PREVIEW_SOURCE_OPERATION_UNCONFIRMED/u);
+		if (state === "terminal") {
+			assert.throws(
+				() => recover(recorded),
+				/PREVIEW_SOURCE_OPERATION_UNCONFIRMED/u,
+			);
+			assert.equal(objects.has("NetworkPolicy"), true);
+			continue;
+		}
+		assert.ok(!requests.includes("patch"));
+		const pod = objects.get("Pod");
+		pod.metadata.uid = "replacement";
+		assert.throws(
+			() => recover(recorded),
+			/PREVIEW_SOURCE_OPERATION_UNCONFIRMED/u,
+		);
+		pod.metadata.uid = recorded.find((entry) => entry.kind === "Pod").uid;
+		recover(recorded);
+		assert.equal(objects.size, 0);
+		assert.equal(requests.filter((action) => action === "create").length, 3);
+	}
+});
+
 test("the protected sampling command uses the original release, real TLS client and candidate writer paths", async (t) => {
-	const root = realpathSync(
+	const material = publisher(t, "p2", "sample-browser-source");
+	const work = realpathSync(
 		mkdtempSync(join(tmpdir(), "preview-sampling-writer-")),
 	);
-	t.after(() => rmSync(root, { recursive: true, force: true }));
+	t.after(() => rmSync(work, { recursive: true, force: true }));
 	const write = (path, value) => {
-		const file = join(root, path);
+		const file = material.file(path);
 		mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
 		writeFileSync(
 			file,
@@ -339,19 +523,14 @@ test("the protected sampling command uses the original release, real TLS client 
 	const registry = "registry.example.test";
 	const prefix = registry + "/preview/p2";
 	const branch = "main";
-	const command = previewCommand({
-		GITHUB_REPOSITORY: repository,
-		GITHUB_REF: "refs/heads/main",
-		GITHUB_REF_PROTECTED: "true",
-		GITHUB_EVENT_NAME: "workflow_dispatch",
-		GITHUB_WORKFLOW_REF:
-			repository + "/.github/workflows/deploy-preview.yml@refs/heads/main",
+	const env = {
+		...material.env,
 		GITHUB_SHA: executor,
-		PREVIEW_PRIVATE_SHA: "a".repeat(40),
-		GITHUB_RUN_ID: "42",
 		GITHUB_RUN_ATTEMPT: "1",
-		RUNNER_TEMP: root,
-		GITHUB_EVENT_PATH: write("event", {
+	};
+	writeFileSync(
+		material.event,
+		JSON.stringify({
 			inputs: {
 				command: "sample-browser-source",
 				slot: "p2",
@@ -359,9 +538,7 @@ test("the protected sampling command uses the original release, real TLS client 
 				source_sha: source,
 			},
 		}),
-	});
-	assert.equal(command.command, "sample-browser-source");
-	assert.equal(command.sourceSha, source);
+	);
 	const ids = ["codex", "claude", "opencode", "pi"];
 	const imageRoles = {
 		"platform-amd64": {
@@ -379,7 +556,13 @@ test("the protected sampling command uses the original release, real TLS client 
 		),
 	};
 	const release = {
-		source: { repository, sha: source, previewSlot: "p2" },
+		source: {
+			repository,
+			sha: source,
+			previewSlot: "p2",
+			releaseRun: 44,
+			attempt: 1,
+		},
 		manifests: Object.fromEntries(
 			Object.entries(imageRoles).map(([name, roles]) => [
 				name,
@@ -453,7 +636,15 @@ test("the protected sampling command uses the original release, real TLS client 
 		operatorPublicKey: operatorIdentity.publicKey,
 		templates: ["claude"],
 		controllerNamespace: "ingress-namespace",
-		scopeExpiresAt: Date.now() + 300_000,
+	});
+	write(".secrets/p2/config/worker/browser-conformance-candidate.json", {
+		schemaVersion: 1,
+		namespace,
+		source,
+		validUntil: Date.now() + 300_000,
+		releaseRun: release.source.releaseRun,
+		attempt: release.source.attempt,
+		userIds: [operatorIdentity.subject],
 	});
 	write(".secrets/p2/material/installation.json", {
 		schemaVersion: 1,
@@ -494,6 +685,25 @@ test("the protected sampling command uses the original release, real TLS client 
 		workerSelector: { app: "worker" },
 		egress: { ...placement.egress, dnsEgress: [{ ip: "10.40.0.1" }] },
 	});
+	const commit = material.commit();
+	const precheckFile = join(work, "precheck");
+	execFileSync(
+		process.execPath,
+		["deploy/ack/preview-deployment-inputs.ts", "precheck"],
+		{ env: { ...env, GITHUB_OUTPUT: precheckFile } },
+	);
+	const protectedEnv = {
+		...env,
+		PREVIEW_PRIVATE_SHA: commit,
+		PREVIEW_SITE_PRECHECK: readFileSync(precheckFile, "utf8")
+			.trim()
+			.slice("site_precheck=".length),
+	};
+	assert.equal(publishInputs(protectedEnv).commit, commit);
+	const root = readInputs(work, "offline", commit, protectedEnv, "p2");
+	const command = previewCommand(protectedEnv);
+	assert.equal(command.command, "sample-browser-source");
+	assert.equal(command.sourceSha, source);
 	const journal = [];
 	const expectedMarker = Object.fromEntries(
 		Object.entries({
@@ -631,6 +841,7 @@ test("the protected sampling command uses the original release, real TLS client 
 		kube,
 		run: { runId: "42", attempt: "1" },
 		runner: "approved-runner",
+		runnerEnvironment: "self-hosted",
 		journal: (row) => journal.push(row),
 		external: {
 			execute(tool) {
@@ -686,6 +897,164 @@ test("the protected sampling command uses the original release, real TLS client 
 		journal.at(-1).phase,
 		"sampling-awaiting-controller-reconciliation",
 	);
+	const journalFile = join(work, "sampling.log");
+	writeFileSync(
+		journalFile,
+		journal.map((row) => JSON.stringify(row)).join("\n") + "\n",
+		{ mode: 0o600 },
+	);
+	const retained = [];
+	assert.equal(
+		savePreviewLog(
+			journalFile,
+			"42",
+			"1",
+			(body) => retained.push(JSON.parse(body)),
+			"p2",
+		),
+		1,
+	);
+	assert.equal(retained[0].metadata.name, "preview-log-42-1-1");
+	assert.equal(retained[0].immutable, true);
+	const now = new Date();
+	const initial = new Date(now.getTime() - 300_000).toISOString();
+	const names = ["controller-1", "controller-2"];
+	const sampling = journal
+		.filter((row) => row.phase === "sample-challenge")
+		.map((row) => row.binding);
+	const route = journal.find((row) => row.phase === "sampling-binding").route;
+	const logRows = sampling.map((sample, index) =>
+		accessLog(sample, `192.0.2.${index + 1}`, route, now),
+	);
+	let replay = false;
+	let restart = false;
+	let missingStart = false;
+	const leadIn = `${new Date(now.getTime() - 2000).toISOString()} controller active\n`;
+	const reader = (args) => {
+		if (["ingress", "service", "endpoints"].includes(args[1]))
+			return kube(args);
+		if (args[1] === "secret")
+			return JSON.stringify({
+				...retained[0],
+				metadata: { ...retained[0].metadata, uid: "journal-uid" },
+			});
+		if (args[1] === "pods")
+			return JSON.stringify({
+				items: names.map((name) => ({ metadata: { name } })),
+			});
+		if (args[0] === "logs")
+			return (
+				(missingStart ? "" : leadIn) +
+				(args[1] === names[1] ? logRows.join("") : replay ? logRows[0] : "")
+			);
+		return controllerResource(
+			args,
+			restart && args[2] === names[1]
+				? new Date(now.getTime() + 1).toISOString()
+				: initial,
+		);
+	};
+	const records = readPreviewSourceRunRecords("p2", "42", "1", reader, 1);
+	const challenge = previewSourceChallenges(
+		"p2",
+		"42",
+		"1",
+		records,
+		now.getTime(),
+	);
+	const bytes = Buffer.from(JSON.stringify(challenge));
+	const digest = createHash("sha256").update(bytes).digest("hex");
+	assert.deepEqual(
+		verifyDeliveredPreviewSourceChallenge(
+			bytes,
+			"p2",
+			"42",
+			"1",
+			digest,
+			now.getTime(),
+		),
+		challenge,
+	);
+	assert.throws(
+		() =>
+			verifyDeliveredPreviewSourceChallenge(
+				Buffer.from(
+					JSON.stringify({
+						...challenge,
+						origin: "https://other.example.test",
+					}),
+				),
+				"p2",
+				"42",
+				"1",
+				digest,
+				now.getTime(),
+			),
+		/PREVIEW_SOURCE_BINDING_INVALID/u,
+	);
+	assert.throws(
+		() =>
+			verifyDeliveredPreviewSourceChallenge(
+				bytes,
+				"p2",
+				"42",
+				"1",
+				digest,
+				challenge.scopeExpiresAt,
+			),
+		/PREVIEW_SOURCE_BINDING_INVALID/u,
+	);
+	const operator = await initiatePreviewOperatorSample({
+		slot: "p2",
+		sample: challenge.samples.find((item) => item.kind === "operator"),
+		address: "8.8.4.4",
+		user: operatorIdentity.user,
+		key: Buffer.from(keys.privateKey),
+		probe: (input) =>
+			probePreviewPlatformHealth(input, (options, receive) =>
+				request(
+					{
+						...options,
+						ca: tls.ca,
+						port: server.address().port,
+						lookup: (_host, _opts, done) => done(null, "127.0.0.1", 4),
+					},
+					receive,
+				),
+			),
+	});
+	const reconcile = () =>
+		reconcileProtectedPreviewSourceRun({
+			slot: "p2",
+			run: "42",
+			attempt: "1",
+			logParts: 1,
+			operator: [operator],
+			pod: names[0],
+			now: new Date(),
+			kube: reader,
+		});
+	const receipt = reconcile();
+	assert.deepEqual(
+		receipt.observations.map((row) => row.controllerPodUid),
+		sampling.map(() => "controller-2-uid"),
+	);
+	assert.equal(
+		receipt.observations.find((row) => row.kind === "sandbox").template,
+		"claude",
+	);
+	assert.equal(
+		receipt.observations.find((row) => row.kind === "outside").address,
+		"192.0.2.2/32",
+	);
+	replay = true;
+	assert.throws(reconcile, /PREVIEW_SOURCE_LOG_MATCH_INVALID/u);
+	replay = false;
+	missingStart = true;
+	assert.throws(reconcile, /PREVIEW_SOURCE_LOG_INVALID/u);
+	missingStart = false;
+	restart = true;
+	assert.throws(reconcile, /PREVIEW_SOURCE_LOG_INVALID/u);
 });
 
 function log(samples, addresses) {
@@ -838,6 +1207,9 @@ test("reads immutable original writer and controller evidence through the existi
 			namespaceUid,
 			installationId: "installation-id",
 			controllerNamespace: "ingress-namespace",
+			scopeExpiresAt: start.getTime() + 15 * 60_000,
+			scopeReleaseRun: 44,
+			scopeReleaseAttempt: 1,
 			operatorIdentity,
 			ingressClass,
 			tlsSecret,
@@ -923,6 +1295,7 @@ test("reads immutable original writer and controller evidence through the existi
 							containerID: "live-container",
 							imageID: imageDigest,
 							restartCount: 0,
+							state: { running: { startedAt: "2026-12-14T11:59:00.000Z" } },
 						},
 					],
 				},
@@ -956,8 +1329,8 @@ test("reads immutable original writer and controller evidence through the existi
 			});
 		assert.equal(args[0], "logs");
 		assert.ok(args.includes("--limit-bytes=524289"));
-		assert.ok(args.includes("--since-time=2026-12-14T12:00:00.000Z"));
-		return controllerLogs;
+		assert.ok(args.includes("--since-time=2026-12-14T11:59:00.000Z"));
+		return `2026-12-14T11:59:59.000Z controller active\n${controllerLogs}`;
 	};
 	const operator = (await input(requests, controllerLogs)).operator.initiations;
 	const reconcile = () =>
@@ -972,7 +1345,11 @@ test("reads immutable original writer and controller evidence through the existi
 			operator,
 		});
 	const receipt = reconcile();
-	assert.deepEqual(receipt.sandboxCidrs, ["192.0.2.2/32"]);
+	assert.equal(
+		receipt.observations.find((entry) => entry.kind === "sandbox").address,
+		"192.0.2.2/32",
+	);
+	assert.equal(receipt.runnerPlacement.state, "unconfirmed");
 	assert.deepEqual(requestArgs.filter((args) => args[0] === "logs").length, 1);
 	aliased = true;
 	assert.throws(reconcile, /PREVIEW_SOURCE_ROUTE_INVALID/u);

@@ -397,6 +397,26 @@ test("the automatic mirror binds its attempt when GitHub reports a later attempt
 	assert.equal(JSON.parse(readFileSync(f.output)).source.sha, sha);
 });
 
+test("sampling resolves only the completed Prepare run authorized by the protected precheck", async (t) => {
+	for (const requestedAttempt of [1, 2]) {
+		const f = fixture(t);
+		writeFileSync(
+			f.env.GITHUB_EVENT_PATH,
+			JSON.stringify({
+				inputs: { ...f.inputs, command: "sample-browser-source" },
+			}),
+		);
+		f.env.PREVIEW_SITE_PRECHECK = `51/1/sample/${"a".repeat(40)}/71/${requestedAttempt}`;
+		if (requestedAttempt === 1) {
+			await f.execute();
+			assert.equal(JSON.parse(readFileSync(f.output)).source.releaseRun, 71);
+		} else {
+			await assert.rejects(f.execute(), /PREVIEW_PREPARE_UNTRUSTED/u);
+		}
+		assert.deepEqual(f.dispatches, []);
+	}
+});
+
 test("a p5 Browser declaration dispatches a p5 Prepare and binds its parent receipt", async (t) => {
 	const x = fixture(t);
 	x.previousPrepare();

@@ -494,7 +494,7 @@ function validatePreviewDeployment(errors, preview, writer) {
   if (!isDeepStrictEqual(jobs?.precheck_browser_site, {
     if: deployGuard, "runs-on": DEPLOY_RUNNER, environment: "preview-inputs", "timeout-minutes": 10,
     permissions: oidcOnly, outputs: {site_precheck: "${{ steps.site.outputs.site_precheck }}"},
-    steps: [...kubectlSetup, {name: "Check the selected browser site before preparing images", id: "site", env: oidcEnv, run: "exec node deploy/ack/preview-deployment-inputs.ts precheck"}],
+    steps: [TRUSTED_EXECUTOR_BOOTSTRAP, {name: "Install kubectl and pnpm", run: "bash deploy/ack/install-deploy-tools.sh kubectl-pnpm"}, {name: "Check the selected browser site before preparing images", id: "site", env: oidcEnv, run: "exec node deploy/ack/preview-deployment-inputs.ts precheck"}],
   })) errors.push("Preview browser site must be checked read-only from trusted main before preview image writes");
   if (!isDeepStrictEqual(jobs?.namespace_source, {
     if: guarded + " && " + enabled + " && inputs.command == 'prepare-namespace'", "runs-on": "ubuntu-24.04", "timeout-minutes": 10,

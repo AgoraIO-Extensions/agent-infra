@@ -43,7 +43,7 @@ const namePattern = /^(?:ack-preflight-|sandbox-preflight-)[a-z0-9-]+$/u;
 const controlResources = (job) => job.resources ?? { requests: { cpu: "100m", memory: "128Mi" }, limits: job.expectedResourceLimits };
 const usesExecutor = (job) => job.templateId === "codex" && job.transport === undefined && job.codexSessionExecutor !== undefined;
 const inheritsPlacement = (job) => job.codexSessionExecutor !== undefined && job.codexSessionExecutor.placement === undefined && job.placement === undefined;
-const isDefaultNodeToleration = (entry) => ["node.kubernetes.io/not-ready", "node.kubernetes.io/unreachable"].includes(entry.key) && entry.operator === "Exists" && entry.effect === "NoExecute" && (entry.tolerationSeconds === undefined || entry.tolerationSeconds === 300) && Object.keys(entry).every((key) => ["key", "operator", "effect", "tolerationSeconds"].includes(key));
+export const isDefaultNodeToleration = (entry) => ["node.kubernetes.io/not-ready", "node.kubernetes.io/unreachable"].includes(entry.key) && entry.operator === "Exists" && entry.effect === "NoExecute" && (entry.tolerationSeconds === undefined || entry.tolerationSeconds === 300) && Object.keys(entry).every((key) => ["key", "operator", "effect", "tolerationSeconds"].includes(key));
 const startupEventReasons = new Set([
 	"Pulling", "Pulled", "SuccessfulHitImageCache", "ImageCacheNotFullMatch",
 	"ImageCacheAutoCreated", "ImageCacheAutoEliminated",
@@ -822,6 +822,10 @@ function assertProjection(actual, expected, code) {
  * with the render on the whitelist of engineering Spec 「预检 Pod 布局回读」 only; every other field, including the defaults
  * a provider or the API writes (#4093 tolerations, #4454 empty imagePullSecrets, #5476 ACS ephemeral-storage), is not read.
  */
+export function normalizeTemplatePreflightNetworkSpec(spec) {
+	return { ...spec, ingress: spec?.ingress ?? [] };
+}
+
 export function observeTemplatePreflightLayout(job, expected, observed, pvc, serviceAccount, networkPolicy, node) {
 	if (job.resourceProfileRef === undefined) return {};
 	sameLayout(observed.metadata?.name, expected.pod.metadata.name, layoutDrift("POD_IDENTITY"));
@@ -889,7 +893,7 @@ export function observeTemplatePreflightLayout(job, expected, observed, pvc, ser
 	}
 	assert.equal(serviceAccount.automountServiceAccountToken, false, "PREFLIGHT_NETWORK_DRIFT");
 	assert(!serviceAccount.secrets?.length, "PREFLIGHT_NETWORK_DRIFT");
-	const actualNetwork = { ...networkPolicy.spec, ingress: networkPolicy.spec?.ingress ?? [] };
+	const actualNetwork = normalizeTemplatePreflightNetworkSpec(networkPolicy.spec);
 	assert.deepEqual(actualNetwork, expected.networkPolicy.spec, "PREFLIGHT_NETWORK_DRIFT");
 	const network = { ...placement, serviceAccountUidSha256: createHash("sha256").update(serviceAccount.metadata.uid).digest("hex"), networkPolicyUidSha256: createHash("sha256").update(networkPolicy.metadata.uid).digest("hex"), networkPolicySpecSha256: createHash("sha256").update(JSON.stringify(actualNetwork)).digest("hex"), networkDataplaneVerified: false };
 	assert.equal(pvc?.metadata?.name, expected.pvc.metadata.name, "EXECUTOR_PVC_DRIFT");

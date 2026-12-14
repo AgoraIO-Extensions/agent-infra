@@ -112,7 +112,8 @@ jobs:
       site_precheck: ${{ steps.site.outputs.site_precheck }}
     steps:
       - *trusted_executor
-      - *install_kubectl
+      - name: Install kubectl and pnpm
+        run: bash deploy/ack/install-deploy-tools.sh kubectl-pnpm
       - name: Check the selected browser site before preparing images
         id: site
         env:

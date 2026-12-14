@@ -316,7 +316,8 @@ export async function deployPreview(original: NodeJS.ProcessEnv): Promise<void> 
 			const receipt = await samplePreviewBrowserSources({
 				slot, app: app.root, release: JSON.parse(readFileSync(releaseFile, "utf8")), executor: dispatch, kube,
 				run: previewRun(original.GITHUB_RUN_ID, original.GITHUB_RUN_ATTEMPT),
-				runner: original.RUNNER_NAME, journal: (entry: object) => appendFileSync(fd, JSON.stringify(entry) + "\n"),
+				runner: original.RUNNER_NAME, runnerEnvironment: original.RUNNER_ENVIRONMENT,
+				journal: (entry: object) => appendFileSync(fd, JSON.stringify(entry) + "\n"),
 			});
 			Object.assign(result, { sourceSha: inputs.sourceSha, namespace, namespaceUid: receipt.namespaceUid, passed: true });
 			return;

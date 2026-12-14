@@ -460,8 +460,9 @@ function packSourceSamplingInputs(data: ReturnType<typeof previewData>, slot: Pr
 		new Set(settings.templates).size === settings.templates.length &&
 		settings.templates.every((template: string) => ["claude", "opencode"].includes(template)) &&
 		Object.keys(settings).sort().join(",") === "controllerNamespace,operator,operatorPublicKey,operatorUser,templates");
-	files[operatorPath] = Buffer.from(JSON.stringify({ ...settings, scopeExpiresAt: scope.validUntil })).toString("base64");
-	return packedInputs(files, slot);
+	files[operatorPath] = Buffer.from(JSON.stringify({ ...settings, scopeExpiresAt: scope.validUntil,
+		scopeReleaseRun: scope.releaseRun, scopeReleaseAttempt: scope.attempt })).toString("base64");
+	return { bytes: packedInputs(files, slot), releaseRun: scope.releaseRun, releaseAttempt: scope.attempt };
 }
 
 function packNamespaceInputs(data: ReturnType<typeof previewData>, slot: PreviewSlot) {
@@ -634,9 +635,9 @@ function checkBrowserSiteBeforeImages(env: NodeJS.ProcessEnv) {
 		const config = slotKubeconfig(work, env);
 		const data = previewData(work, config, slot, env);
 		if (inputs.command === "sample-browser-source") {
-			packSourceSamplingInputs(data, slot, inputs.source_sha, env);
+			const { releaseRun, releaseAttempt } = packSourceSamplingInputs(data, slot, inputs.source_sha, env);
 			data.current();
-			return `${id.run}/${id.attempt}/sample/${data.commit}`;
+			return `${id.run}/${id.attempt}/sample/${data.commit}/${releaseRun}/${releaseAttempt}`;
 		}
 		const site = checkedBrowserSiteConfig(data, slot, inputs, args => client(config, args, env));
 		data.current();
@@ -674,17 +675,19 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 				if (checked !== "none") data.unchangedSince(checked, site);
 			}
 		}
-		if (inputs.command === "sample-browser-source") {
-			const [run, attempt, mode, commit, ...trailing] = (env.PREVIEW_SITE_PRECHECK ?? "").split("/");
+		const sampling = inputs.command === "sample-browser-source" ? packSourceSamplingInputs(data, slot, inputs.source_sha, env) : undefined;
+		if (sampling) {
+			const [run, attempt, mode, commit, releaseRun, releaseAttempt, ...trailing] = (env.PREVIEW_SITE_PRECHECK ?? "").split("/");
 			check(run === id.run && attempt === id.attempt && mode === "sample" &&
-				/^[a-f0-9]{40}$/u.test(commit ?? "") && trailing.length === 0);
+				/^[a-f0-9]{40}$/u.test(commit ?? "") && releaseRun === String(sampling.releaseRun) &&
+				releaseAttempt === String(sampling.releaseAttempt) && trailing.length === 0);
 			data.unchangedSince(commit!, data.commit);
 		}
 		const registryBinding = ["deploy", "sample-browser-source"].includes(inputs.command) ? configuredRegistryBinding(data, slot, id) : undefined;
 		const acceptance = inputs.command === "accept" ? source : undefined;
 		const legacy = slot === "p1" && !["prepare-namespace", "sample-browser-source"].includes(inputs.command) ? data.legacy() : undefined;
 		const bytes = inputs.command === "prepare-namespace" ? packNamespaceInputs(data, slot)
-			: inputs.command === "sample-browser-source" ? packSourceSamplingInputs(data, slot, inputs.source_sha, env)
+			: sampling ? sampling.bytes
 			: legacy ? packInputs(legacy.repo, legacy.head, slot, acceptance, checkpoint)
 			: publishableInputs(data, slot, inputs.command, inputs.source_sha, env, acceptance, inputs.replace === true || inputs.replace === "true");
 		const target = getSecret(config, name, env);

@@ -231,7 +231,16 @@ function parentRequest(output: string, env: NodeJS.ProcessEnv) {
 	const branchSha256 = createHash("sha256").update(branch).digest("hex");
 	const slot = previewSlot(inputs.slot);
 	const browserDeclarationSha256 = previewBrowserBinding(inputs.browser_declaration, slot);
-	return { branch, browserDeclaration: inputs.browser_declaration as string | undefined, binding: { slot, ...(browserDeclarationSha256 ? { browserDeclarationSha256 } : {}), previewSlot: slot, mainSha, sourceSha, branchSha256, parentRunId, parentAttempt } };
+	let samplingRelease: { run: number; attempt: number } | undefined;
+	if (inputs.command === "sample-browser-source") {
+		const [run, attempt, mode, source, releaseRun, releaseAttempt, ...extra] = (env.PREVIEW_SITE_PRECHECK ?? "").split("/");
+		assert(run === String(parentRunId) && attempt === String(parentAttempt) && mode === "sample" && sha40.test(source ?? "") &&
+			positive(Number(releaseRun)) && String(Number(releaseRun)) === releaseRun &&
+			positive(Number(releaseAttempt)) && String(Number(releaseAttempt)) === releaseAttempt && !extra.length,
+		"PREVIEW_BROWSER_SITE_INVALID");
+		samplingRelease = { run: Number(releaseRun), attempt: Number(releaseAttempt) };
+	}
+	return { branch, browserDeclaration: inputs.browser_declaration as string | undefined, samplingRelease, binding: { slot, ...(browserDeclarationSha256 ? { browserDeclarationSha256 } : {}), previewSlot: slot, mainSha, sourceSha, branchSha256, parentRunId, parentAttempt } };
 }
 type ParentRequest = ReturnType<typeof parentRequest>;
 
@@ -557,14 +566,25 @@ export async function preparePreviewRelease(output: string, env: NodeJS.ProcessE
 	const source = jsonObject(readFileSync(join(env.RUNNER_TEMP!, "preview-source.json"), "utf8"), "PREVIEW_SOURCE_INVALID");
 	assert(matchesSource(source, request.binding.slot, request.binding.mainSha, request.binding.sourceSha, request.binding.browserDeclarationSha256), "PREVIEW_SOURCE_INVALID");
 	assert(remaining() > 0, "PREVIEW_CHILD_TIMEOUT");
-	const id = await prepareId(actions ?? github(env, remaining), env, request, wait, remaining);
+	const reader = actions ?? github(env, remaining);
+	const { samplingRelease, binding } = request;
+	let id: number;
+	if (samplingRelease) {
+		id = samplingRelease.run;
+		const definition = prepareWorkflow(reader, binding.slot);
+		const release: Run = reader.api(`actions/runs/${id}`);
+		assert(release.id === id && release.run_attempt === samplingRelease.attempt && trusted(release, definition) &&
+			release.status === "completed" && completed(release), "PREVIEW_PREPARE_UNTRUSTED");
+		if (release.head_sha !== binding.mainSha) assertSourceOnMain(reader.api(`compare/${release.head_sha}...${binding.mainSha}`));
+		await preparePlan(reader, release, artifacts(reader, release), binding.slot, binding.sourceSha, binding.browserDeclarationSha256);
+	} else id = await prepareId(reader, env, request, wait, remaining);
 	assert(remaining() > 0, "PREVIEW_CHILD_TIMEOUT");
 	writeJson(output, { ...request.binding, branchTipSha: source.branchTipSha, prepareRunId: id });
 	console.info(JSON.stringify({ prepareRun: id, status: "selected" }));
 }
 
 async function releaseSelected(output: string, env: NodeJS.ProcessEnv, injectedActions: Actions | undefined, wait: Wait, now: () => number) {
-	const { binding } = parentRequest(output, env);
+	const { binding, samplingRelease } = parentRequest(output, env);
 	const path = join(env.RUNNER_TEMP!, parentFile);
 	assert(existsSync(path), "PREVIEW_PARENT_SOURCE_MISSING");
 	const selected = jsonObject(readFileSync(path, "utf8"), "PREVIEW_PARENT_SOURCE_INVALID");
@@ -572,6 +592,7 @@ async function releaseSelected(output: string, env: NodeJS.ProcessEnv, injectedA
 		typeof selected.branchTipSha === "string" && sha40.test(selected.branchTipSha) &&
 		positive(selected.prepareRunId), "PREVIEW_PARENT_SOURCE_INVALID");
 	const id: number = selected.prepareRunId;
+	assert(!samplingRelease || id === samplingRelease.run, "PREVIEW_PARENT_SOURCE_INVALID");
 	const { sourceSha } = binding;
 	const buildStarted = now();
 	let remaining = () => buildStarted + previewPrepareMinutes.buildWait * 60_000 - now();
@@ -582,7 +603,7 @@ async function releaseSelected(output: string, env: NodeJS.ProcessEnv, injectedA
 		assert(run?.id === id, "PREVIEW_PREPARE_UNTRUSTED");
 		// GitHub can expose the selected run before its queued metadata is populated.
 		if (run.status === "queued") return undefined;
-		assert(trusted(run, build), "PREVIEW_PREPARE_UNTRUSTED");
+		assert(trusted(run, build) && (!samplingRelease || run.run_attempt === samplingRelease.attempt), "PREVIEW_PREPARE_UNTRUSTED");
 		return completed(run) ? run : undefined;
 	}, wait, remaining);
 	const buildElapsedMinutes = (now() - buildStarted) / 60_000;
@@ -689,9 +710,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 		const { inputs } = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH!, "utf8"));
 		const [run, attempt, site, source, ...extra] = (process.env.PREVIEW_SITE_PRECHECK ?? "").split("/");
 		const matched = inputs?.command === "sample-browser-source"
-			? site === "sample" && sha40.test(source ?? "")
+			? site === "sample" && sha40.test(source ?? "") && extra.length === 2
 			: (site === "none" || typeof site === "string" && sha40.test(site)) && source === undefined;
-		assert(run === String(parentRunId) && attempt === String(parentAttempt) && matched && extra.length === 0, "PREVIEW_BROWSER_SITE_INVALID");
+		assert(run === String(parentRunId) && attempt === String(parentAttempt) && matched, "PREVIEW_BROWSER_SITE_INVALID");
 		if (process.argv[2] === "prepare") {
 			assert(process.argv.length === 4, "PREVIEW_ARGUMENTS_INVALID");
 			return preparePreviewRelease(process.argv[3]!, process.env);

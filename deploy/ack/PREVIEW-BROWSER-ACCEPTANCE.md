@@ -15,31 +15,39 @@
 `environments/<slot>/operator/preview-source-sampling.json` 指定本次获准的 `operator`、
 `operatorUser`、`operatorPublicKey`、实际 `controllerNamespace` 和 `templates`。
 材料发布端使用所选 source 的 `browser-conformance-candidate.json` 验证测试用户授权，
-并核对 `reserve-operator` 原预留用户名和公钥是否一致。用该部署的实际镜像、位置和网络材料，
-并先由原安装者通过既有输入安装更新具名资源准入。采样拒绝仍在使用旧准入的槽位。
+并核对 `reserve-operator` 原预留用户名和公钥是否一致。预检将授权中已完成、已确认的
+Prepare run 和 attempt 交给原镜像准备入口。该入口读取同一候选的发布回执及镜像摘要。
+原安装者先按[槽位输入安装与升级](PREVIEW-INPUT-INSTALLATION.md#执行与回读)更新具名资源准入。
 
-经原受保护日志入口读取该 run/attempt 的操作者 `sample-challenge`，将原投影中的用户名
-保存为 `user`，将各地址族的 `binding` 连同同次 `addresses` 对应的 `address` 保存到
-0600 挑战文件的 `samples`。获准操作者从实际验收网络执行固定请求，使用本地预留密钥
-产生绑定本次请求的短期发起回执。此步骤可在签发客户端证书前完成。
+原获准读取者使用该次 writer 的 run、attempt 和日志分片数导出 0600 挑战文件。
+用原保护材料入口将文件交给获准操作者和规则外对照路径的执行者。通过该次受保护回执核对
+读取者输出的槽位、run、attempt 和完整 `sha256`，再作为独立参数传给发起命令。有效期取挑战与
+候选授权的较早截止时间，并绑定已核实的入口、地址和地址族。
 
 ```bash
-node deploy/ack/preview-source-sampling.ts operator "$slot" "$challenge_file" \
-  "$operator_dir" "$operator_receipt"
+node deploy/ack/preview-source-sampling.ts challenges "$slot" "$run" "$attempt" "$log_parts" \
+  "$reader_kubeconfig" "$challenge_file"
+node deploy/ack/preview-source-sampling.ts operator "$slot" "$run" "$attempt" "$challenge_sha256" \
+  "$challenge_file" "$operator_dir" "$operator_receipt"
+node deploy/ack/preview-source-sampling.ts outside "$slot" "$run" "$attempt" "$challenge_sha256" \
+  "$challenge_file" "$outside_operation_dir" "$outside_receipt"
 ```
 
-由原保护材料入口交付已签名的发起回执。从独立规则外路径使用为该路径分配的挑战。
-在同一取样窗口，原获准读取者读取实际控制器日志并核对签名和受保护身份绑定。
+获准操作者从实际验收网络使用 `$operator_dir` 中的原预留密钥发起请求，可在签发证书前完成。
+从独立规则外网络运行 `outside`，用该路径固定的 0700 目录保存操作。两条路径各在相同目录保留
+此前标记的请求记录。失响应时保留原请求，操作者可在挑战有效期内以同样参数运行
+`recover-operator`，输出已持久化的发起签名，交给原获准读取者与控制器日志对账。
 
 ```bash
 node deploy/ack/preview-source-sampling.ts "$slot" "$run" "$attempt" "$log_parts" \
   "$reader_kubeconfig" "$controller_pod" "$operator_receipt" "$output_file"
 ```
 
-对账支持现有 NGINX 默认访问日志。目标由同槽唯一 Ingress Host、路由对应的上游名称及
-实际 Service endpoint 证明。控制器 UID、实际启动实例、默认日志配置、请求行、时间和
-状态需要精确匹配。输出为本机新建的 0600 文件。未确认的操作沿原 run、对象名、UID 和版本回读，
-确认运行已结束后再按原围栏收口。现有 `status` 和 `configure` 分别用于状态回读和已批准登记的供应。
+对账核对现有 NGINX 默认访问日志和控制器实际覆盖的 Ingress，使用目标上游及 Service endpoint
+验证无 Host 字段的访问行。输出为 0600 文件，逐条保留实例、路径、时间和来源地址。遇到跨副本重复、
+窗口内重启、路由歧义或读取权限不足时保留未确认。部署 runner 的实测实例和本地地址随样本记录，
+采用前须与实际站点验证端重新比对网络放置。未确认的临时对象沿原 run、名称、UID 和版本回读，
+确认原运行已结束后按原围栏收口。现有 `status` 和 `configure` 用于状态回读及已批准登记的供应。
 
 来源核验后走原私有配置评审，再由原安装者签发短期 operator 并供应登记。原 writer
 部署站点后，仍需收集实际部署验证端、普通 Web 候选会话 Browser 正例和规则外拒绝。

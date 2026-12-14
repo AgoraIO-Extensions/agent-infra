@@ -22,6 +22,7 @@ import {
 	inventoryNamespace,
 	namespaceFor,
 	parsePreviewInputDescriptor,
+	previewResourceScope,
 	publisher,
 	recoveryInventoryResources,
 	writer,
@@ -97,6 +98,7 @@ type Plan = Receipt & {
 	legacyBaseline: LegacyBaseline;
 	proposed: LegacyPredicates;
 	bootstrapMigration?: BootstrapMigration;
+	samplingMigrations?: { name: string; uid: string; resourceVersion: string; baselineSha256: string }[];
 };
 type Adapter = {
 	kube: Kube;
@@ -449,7 +451,7 @@ function patchBootstrap(kube: Kube, role: KubeObject, migration: BootstrapMigrat
 }
 
 function toReceipt(plan: Plan): Receipt {
-	const { legacyBaseline, proposed, sourceTrustSha256, bootstrapMigration, ...receipt } = plan;
+	const { legacyBaseline, proposed, sourceTrustSha256, bootstrapMigration, samplingMigrations, ...receipt } = plan;
 	return receipt;
 }
 
@@ -543,10 +545,31 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 		requireValue(isDeepStrictEqual(actual.metadata.labels ?? {}, expected.metadata.labels ?? {}), codes.drift);
 		verifyOwned(actual, expected, slot, verifySite);
 	};
+	const resourceScope = desired.find(object => object.kind === "ValidatingAdmissionPolicy" && object.metadata.name === namespace + "-resource-scope");
+	requireValue(resourceScope?.spec, codes.drift);
+	const previousResourceScope = { ...resourceScope, spec: { ...resourceScope.spec, ...previewResourceScope(profile, false) } };
+	const logRole = desired.find(object => object.kind === "Role" && object.metadata.name === slot + "-log-writer");
+	requireValue(logRole?.rules?.length === 1, codes.drift);
+	const previousLogRole = { ...logRole, rules: [{ ...logRole.rules[0]!, verbs: ["create"] }] };
+	const sampling = [
+		{ desired: resourceScope, previous: previousResourceScope, field: "spec" as const },
+		{ desired: logRole, previous: previousLogRole, field: "rules" as const },
+	].map(entry => {
+		const found = read(kube, entry.desired);
+		const observed = found && (entry.field === "spec" ? policyContents(found, verifySite) : contents(found));
+		const migration = found && isDeepStrictEqual(observed, contents(entry.previous))
+			? { name: found.metadata.name, uid: found.metadata.uid!, resourceVersion: found.metadata.resourceVersion!,
+				baselineSha256: createHash("sha256").update(JSON.stringify(found[entry.field])).digest("hex") }
+			: undefined;
+		return { ...entry, found, migration };
+	});
 	const readOwned = (object: KubeObject) => {
 		const found = read(kube, object);
 		if (found && object === bootstrap) verifyBootstrap(found, object);
-		else if (found) verifyOwned(found, object, slot, verifySite);
+		else if (found) {
+			const entry = sampling.find(candidate => candidate.desired === object && candidate.migration?.resourceVersion === found.metadata.resourceVersion);
+			verifyOwned(found, entry?.previous ?? object, slot, verifySite);
+		}
 		return found;
 	};
 	const add = bootstrapNamespaceGet(slot);
@@ -586,6 +609,7 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 		legacyBaseline: share.baseline,
 		proposed: share.proposed,
 		...(bootstrapMigration ? { bootstrapMigration } : {}),
+		...(sampling.some(entry => entry.migration) ? { samplingMigrations: sampling.flatMap(entry => entry.migration ? [entry.migration] : []) } : {}),
 	};
 	if (operation === "plan") return plan;
 	requireValue(
@@ -615,6 +639,17 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 		codes.drift,
 	);
 	if (operation === "readback") requireValue(!bootstrapMigration, codes.incomplete);
+	const approvedSampling = approved.samplingMigrations ?? [];
+	requireValue(Array.isArray(approvedSampling) && new Set(approvedSampling.map(entry => entry.name)).size === approvedSampling.length &&
+		approvedSampling.every(entry => sampling.some(candidate => candidate.desired.metadata.name === entry.name)), codes.drift);
+	for (const entry of sampling) {
+		const authorization = approvedSampling.find(candidate => candidate.name === entry.desired.metadata.name);
+		requireValue(authorization
+			? entry.found?.metadata.uid === authorization.uid &&
+				(entry.migration ? isDeepStrictEqual(authorization, entry.migration) : entry.found.metadata.resourceVersion !== authorization.resourceVersion)
+			: !entry.migration, codes.drift);
+		if (operation === "readback") requireValue(!entry.migration, codes.incomplete);
+	}
 
 	const alreadyInstalled =
 		share.active &&
@@ -635,6 +670,9 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 	if (operation === "apply" && !alreadyInstalled) {
 		for (const [index, object] of desired.entries()) if (!receipts[index]!.uid) resourceAccess(kube, object, "create");
 		if (!share.active) resourceAccess(kube, share.current, "patch");
+	}
+	if (operation === "apply") {
+		for (const { desired: object, migration } of sampling) if (migration) resourceAccess(kube, object, "patch");
 	}
 	if (operation === "apply" && (!alreadyInstalled || bootstrapMigration) && namespaceUid) {
 		requireValue(fence() === namespaceUid, codes.drift);
@@ -663,6 +701,33 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 		if (failure && after.metadata.resourceVersion === bootstrapMigration.resourceVersion) throw failure;
 		requireValue(after.metadata.resourceVersion !== bootstrapMigration.resourceVersion, codes.drift);
 		verifyBootstrap(after, bootstrap);
+	}
+	for (const { desired: object, previous, field, migration } of sampling) {
+		if (operation !== "apply" || !migration) continue;
+		requireValue(fence() === namespaceUid, codes.drift);
+		const before = read(kube, object);
+		requireValue(before?.metadata.uid === migration.uid && before.metadata.resourceVersion === migration.resourceVersion &&
+			createHash("sha256").update(JSON.stringify(before[field])).digest("hex") === migration.baselineSha256, codes.drift);
+		verifyOwned(before, previous, slot, verifySite);
+		const exceptions = before.spec?.matchConditions?.filter(condition => condition.name.startsWith("browser-acceptance-")) ?? [];
+		const value = field === "spec" ? { ...object.spec, matchConditions: [...(object.spec?.matchConditions ?? []), ...exceptions] } : object.rules;
+		let failure: unknown;
+		try {
+			kube(["patch", ...locator(object), "--type=json", "--patch-file=/dev/stdin", "-o", "name"], JSON.stringify([
+				{ op: "test", path: "/metadata/uid", value: migration.uid },
+				{ op: "test", path: "/metadata/resourceVersion", value: migration.resourceVersion },
+				{ op: "replace", path: "/" + field, value },
+			]));
+		} catch (error) {
+			failure = error;
+		}
+		const after = read(kube, object);
+		if (failure instanceof InstallationError && failure.message === codes.denied) throw failure;
+		requireValue(after?.metadata.uid === migration.uid, codes.drift);
+		if (failure && after.metadata.resourceVersion === migration.resourceVersion) throw failure;
+		requireValue(after.metadata.resourceVersion !== migration.resourceVersion, codes.drift);
+		verifyOwned(after, object, slot, verifySite);
+		requireValue(isDeepStrictEqual(after.spec?.matchConditions?.filter(condition => condition.name.startsWith("browser-acceptance-")) ?? [], exceptions), codes.drift);
 	}
 	if (operation === "apply" && !alreadyInstalled) {
 		for (const [index, object] of desired.entries()) {
@@ -736,6 +801,7 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 		legacyBaseline: applied.baseline,
 		proposed: applied.proposed,
 		...(approvedMigration ? { bootstrapMigration: approvedMigration } : {}),
+		...(approvedSampling.length ? { samplingMigrations: approvedSampling } : {}),
 	};
 }
 

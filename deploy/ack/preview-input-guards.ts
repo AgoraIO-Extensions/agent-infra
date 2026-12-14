@@ -242,7 +242,7 @@ export function previewInputVolumeValidation(slot: InputSlot, storageClass: stri
 	`);
 }
 
-function resources(profile: GuardProfile): AdmissionSpec {
+export function previewResourceScope(profile: GuardProfile, sampling = true): AdmissionSpec {
 	const { slot, host, ingressClass, issuer, storageClass, releasePrefix } = profile;
 	const namespace = namespaceFor(slot);
 	const resource = "request.resource.resource";
@@ -255,9 +255,11 @@ function resources(profile: GuardProfile): AdmissionSpec {
 			resourceRules: [
 				rule([""], ["pods", "services", "persistentvolumeclaims"], currentWrite),
 				rule([""], ["secrets"], lifecycle),
-				rule([""], ["configmaps"], lifecycle),
-				rule([""], ["pods"], ["DELETE"]),
-				rule(["networking.k8s.io"], ["networkpolicies"], lifecycle),
+				...(sampling ? [
+					rule([""], ["configmaps"], lifecycle),
+					rule([""], ["pods"], ["DELETE"]),
+					rule(["networking.k8s.io"], ["networkpolicies"], lifecycle),
+				] : []),
 				rule(["networking.k8s.io"], ["ingresses"], currentWrite),
 				rule(["cert-manager.io"], ["certificates"], currentWrite),
 			],
@@ -265,14 +267,14 @@ function resources(profile: GuardProfile): AdmissionSpec {
 		matchConditions: [
 			condition(
 				"selected-workloads",
-				`request.namespace == '${namespace}' && ((${resource} in ['pods','configmaps','networkpolicies'] && ${sample}) || ` +
-					`(!(${resource} in ['configmaps','networkpolicies']) && (${resource} in ['pods','secrets'] || ` +
+				`request.namespace == '${namespace}' && ` + (sampling ? `((${resource} in ['pods','configmaps','networkpolicies'] && ${sample}) || ` +
+					`(!(${resource} in ['configmaps','networkpolicies']) && ` : '') + `(${resource} in ['pods','secrets'] || ` +
 					`(${resource} == 'persistentvolumeclaims' && request.operation == 'CREATE') || ${active} || ` +
-					`request.userInfo.username.startsWith('system:serviceaccount:${namespace}:'))))`,
+					`request.userInfo.username.startsWith('system:serviceaccount:${namespace}:'))` + (sampling ? '))' : ''),
 			),
 		],
 		validations: [
-			validation(slot, "SOURCE_SAMPLE_SCOPE", `
+			...(sampling ? [validation(slot, "SOURCE_SAMPLE_SCOPE", `
 				!(${resource} in ['pods','configmaps','networkpolicies']) || !(${sample}) ||
 				(${active} && has(${target}.metadata.labels) &&
 				 has(${target}.metadata.annotations) &&
@@ -299,7 +301,7 @@ function resources(profile: GuardProfile): AdmissionSpec {
 				 (request.operation != 'CREATE' ||
 				  (has(object.spec.schedulingGates) && size(object.spec.schedulingGates) == 1 &&
 				   object.spec.schedulingGates[0].name == '${annotation}source-sample')))
-			`),
+			`)] : []),
 			validation(
 				slot,
 				"ACCEPT_RECEIPT_WRITER",
@@ -314,7 +316,7 @@ function resources(profile: GuardProfile): AdmissionSpec {
 				slot,
 				"POD_VOLUMES",
 				`
-				request.operation == 'DELETE' || ${resource} != 'pods' || !has(object.spec.volumes) || object.spec.volumes.all(v,
+				${sampling ? "request.operation == 'DELETE' || " : ''}${resource} != 'pods' || !has(object.spec.volumes) || object.spec.volumes.all(v,
 				has(v.emptyDir) || has(v.secret) || has(v.configMap) || has(v.projected) ||
 				has(v.downwardAPI) || has(v.persistentVolumeClaim))
 			`,
@@ -431,7 +433,7 @@ export function installationObjects(profile: GuardProfile, sourceData: Fields, n
 	const policies = Object.entries({
 		creator: creator(profile),
 		"deploy-scope": deployment(profile),
-		"resource-scope": resources(profile),
+		"resource-scope": previewResourceScope(profile),
 		"log-secrets": logAdmission(slot),
 	}).flatMap(([suffix, spec]) => {
 		const name = namespace + "-" + suffix;
@@ -467,7 +469,7 @@ export function installationObjects(profile: GuardProfile, sourceData: Fields, n
 		role(slot + "-input-publisher", control, [namedSecret(source, ["get"]), namedSecret(input, ["get", "patch"])]),
 		role(slot + "-input-reader", control, [namedSecret(input, ["get"])]),
 		role(backup, control, [namedSecret(backup, ["get", "update"])]),
-		role(slot + "-log-writer", log, [permission("", ["secrets"], ["create"])]),
+		role(slot + "-log-writer", log, [permission("", ["secrets"], ["create", "get"])]),
 		role(deployer, undefined, [
 			permission(
 				"",
