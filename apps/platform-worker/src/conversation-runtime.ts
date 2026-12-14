@@ -2030,15 +2030,13 @@ export function createConversationRuntimeV2(
 		try {
 			result = await candidateDecision.run(decision, action);
 		} catch (error) {
-			if (
-				!decision.sent &&
-				decision.pendingReadiness === 0 &&
-				!(error instanceof ConversationRuntimeHostError && !error.notSent)
-			) {
+			if (!decision.sent && decision.pendingReadiness === 0) {
 				decision.closed = true;
 				await hold().catch(() => {});
 				throw unsentFailure(error);
 			}
+			if (error instanceof ConversationRuntimeHostError && error.notSent)
+				throw new ConversationRuntimeHostError(error.code, error.retryable);
 			throw error;
 		}
 		if (

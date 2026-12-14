@@ -67,6 +67,47 @@ const verify = createRuntimeExecutionGrantVerifierV2(
 
 const now = 1_800_000_000_000;
 
+it.each(["dispatch", "renew"] as const)(
+	"settles the original %s decision after a control status read and no business send",
+	async (operation) => {
+		const fixture = previewCandidateAdoptionFixtureV1();
+		const h = harness(1, undefined, {
+			holdCandidateDecision: async ({ operation }) => {
+				const owner = fixture.adoption.localOwner(operation);
+				await fixture.adoption.acquire(owner);
+				expect(() => fixture.retire()).toThrow();
+				const authority = h.record();
+				if (!authority) throw new Error("Missing original authority");
+				authority.agent = { ...authority.agent, availability: [] };
+				return Object.assign(() => fixture.adoption.release(owner), {
+					assertCurrent() {},
+				});
+			},
+		});
+		try {
+			const grant = await h.authorize();
+			const result =
+				operation === "dispatch"
+					? h.runtime.runtimeHost.dispatch(h.request(grant))
+					: h.runtime.runtimeHost.renewAuthorization!(h.events(grant));
+			await expect(result).rejects.toMatchObject({
+				code: "AUTHORIZATION_REVOKED",
+				notSent: true,
+			});
+			expect(h.fetcher).toHaveBeenCalled();
+			expect(
+				h.fetcher.mock.calls.every(([url]) =>
+					String(url).endsWith("/internal/runtime/v3/status"),
+				),
+			).toBe(true);
+			expect(fixture.decisions).toHaveLength(0);
+			expect(() => fixture.retire()).not.toThrow();
+		} finally {
+			await h.runtime.close();
+		}
+	},
+);
+
 function harness(
 	reconnectDelayMs = 1,
 	channelAuthorizationCurrent:
