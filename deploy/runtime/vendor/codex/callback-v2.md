@@ -29,7 +29,7 @@ replay、日志或错误 echo，完整 UTF-8 帧含换行不超过 16 KiB。
 
 native 向固定 HTTPS origin 的 `/api/client/identity` 核对原独立授权的
 principal、Actor、Consumer、client、issuer/resource、凭据 revision 和期限，
-遵循 [Connection HLD §7.1](../../../../docs/architecture/HLD-connection-M1.md#71-客户端认证与主体映射)。
+对应[历史 Connection HLD §7.1](https://github.com/AgoraIO-Extensions/agent-infra/blob/281f12d855785af08f3553e6f1219d9e8c1a62ff/docs/architecture/HLD-connection-M1.md#71-客户端认证与主体映射)。
 响应是独立的严格对象，所有字段必填；`expiresAt` 为正整数 Unix 毫秒：
 
 ```json

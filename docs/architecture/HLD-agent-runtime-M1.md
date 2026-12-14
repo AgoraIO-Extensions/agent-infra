@@ -284,7 +284,7 @@ Codex Driver 把补充指令映射为固定版本 app-server 的 [`turn/steer`](
 
 ### 5.1 命令与 Skill 目录及调用
 
-本节细化 [工程 Spec §11.4](SPEC-agent-infra-M1-engineering-architecture.md#114-原生命令与已安装-skill-边界) 与 [工程 Spec §11.6](SPEC-agent-infra-M1-engineering-architecture.md#116-skill-hub-版本绑定与-worker-装配)。Hub 来源的目录与调用要求不可变 Skill Version、Agent Version 绑定和 Worker Applied。Agent 自有来源遵循 [§7.1.1](#711-新会话的-agent-维护文件)；#992 的 Web 会话 command/skill 消费这些同一修订，不建立第二套目录或绑定。固定 Driver 的能力目录是受控装配与原生实际发现的交集，不动态发现 Driver。平台控制保持既有入口，命令目录不能注册第二个停止、补充指令或重新生成实现。
+本节细化 [工程 Spec §11.4](SPEC-agent-infra-M1-engineering-architecture.md#114-原生命令与已安装-skill-边界) 与 [工程 Spec §11.6](SPEC-agent-infra-M1-engineering-architecture.md#116-skill-hub版本绑定与-worker-装配)。Hub 来源的目录与调用要求不可变 Skill Version、Agent Version 绑定和 Worker Applied。Agent 自有来源遵循 [§7.1.1](#711-新会话的-agent-维护文件)；#992 的 Web 会话 command/skill 消费这些同一修订，不建立第二套目录或绑定。固定 Driver 的能力目录是受控装配与原生实际发现的交集，不动态发现 Driver。平台控制保持既有入口，命令目录不能注册第二个停止、补充指令或重新生成实现。
 
 | 契约 | 最小语义 |
 | --- | --- |
@@ -427,7 +427,7 @@ assembly 已通过 Invocation V3、Native V6 和 Driver V2 接通 state-changing
 原生 Goal 可产生后续 Turn，每次续跑仍须受平台业务 Execution 的持久受理和当前授权约束。
 后续设计见已推迟的 [ADR-0039](../adr/0039-native-command-discovery-and-goal-lifecycle.md)。
 
-Codex 的 workspace-summary 仍是当前固定安装 Skill 的兼容验收包，但不再是 Skill Hub 的权威模型。Skill Hub 的运行时投影遵循工程 Spec §11.6：Platform DB 保存 Skill Version 与 Agent Version 绑定，Platform Worker 消费不可变包对象版本、manifest、digest/signature 和只读策略，异步 materialize 到 Agent project 的 `.agents/skills/<name>` 并维护 `.agents/SKILLS.md`，再随受控 workspace 挂载到 Sandbox。`.magic/skills` 不属于本平台规范路径。固定 `extraRoot` 与 Hub root 的共存、同名冲突和显式迁移以 [ADR-0019 的路径决策](ADR-0019-magic-aligned-skill-hub.md#固定-extraroot-与-hub-agentskills-共存) 为准。
+Codex 的 workspace-summary 仍是当前固定安装 Skill 的兼容验收包，但不再是 Skill Hub 的权威模型。Skill Hub 的运行时投影遵循工程 Spec §11.6：Platform DB 保存 Skill Version 与 Agent Version 绑定，Platform Worker 消费不可变包对象版本、manifest、digest/signature 和只读策略，异步 materialize 到 Agent project 的 `.agents/skills/<name>` 并维护 `.agents/SKILLS.md`，再随受控 workspace 挂载到 Sandbox。`.magic/skills` 不属于本平台规范路径。固定 `extraRoot` 与 Hub root 的共存、同名冲突和显式迁移以 [ADR-0019 的路径决策](ADR-0019-magic-aligned-skill-hub.md#固定-extraroot-与-hub-agentsskills-共存) 为准。
 
 每个 Conversation 的独立 Runtime 进程只接收已核实来源并获准的只读 Skill 根。调用前复核 Runtime 实际返回的目录修订、enabled 状态和该来源冻结的绑定。Host 将能力 ID 解析为受控相对路径，向固定 Driver 传递已选内容标识与有界任务文本。路径不由 Web 提供，Runtime 不能静默下载、改写或替换 Skill。初始 Prompt 只包含有界 metadata，read_skills 按需读取正文和配套资源。受控工作区样本、真实包摘要、只读挂载、跨 Conversation 文件隔离、实际 Skill 加载和工具结果必须分别验证。
 

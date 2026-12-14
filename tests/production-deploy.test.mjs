@@ -3289,18 +3289,16 @@ test("earlier failed and unknown attempts are measured again and adopted by the 
 
 test("the attempt limit in 24 hours stops Plan and Apply with a public code until the oldest leaves the window", (t) => {
 	const key = measurementTupleKey(fixtureMeasurementTuple);
-	const limited = (h, startedAt) =>
+	const seedAttempts = (h, startedAt, count = measurementAttemptLimit) =>
 		seedLedger(
 			h,
 			{
 				...otherRecord(productionPreflightCutoverBoundary),
 				[key]: {
-					attempts: Array.from(
-						{ length: measurementAttemptLimit },
-						(_, index) =>
-							previousAttempt(90 + index, startedAt + 90 + index, {
-								outcome: "failed",
-							}),
+					attempts: Array.from({ length: count }, (_, index) =>
+						previousAttempt(90 + index, startedAt + 90 + index, {
+							outcome: "failed",
+						}),
 					),
 				},
 			},
@@ -3308,7 +3306,15 @@ test("the attempt limit in 24 hours stops Plan and Apply with a public code unti
 		);
 	const plan = harness({ acceptance: true, preflightReady: false });
 	t.after(plan.cleanup);
-	limited(plan, Date.now() - 60 * 60 * 1000);
+	const recent = Date.now() - 60 * 60 * 1000;
+	seedAttempts(plan, recent, measurementAttemptLimit - 1);
+	assert.equal(
+		plan.run("plan", { DEPLOY_COMMAND: "deploy" }),
+		0,
+		plan.receipt().error,
+	);
+	assert.equal(plan.receipt().preflight, "required");
+	seedAttempts(plan, recent);
 	assert.equal(plan.run("plan", { DEPLOY_COMMAND: "deploy" }), 1);
 	assert.match(plan.receipt().error, /DEPLOY_PREFLIGHT_ATTEMPT_LIMIT/u);
 	assert.match(plan.summary(), /DEPLOY_PREFLIGHT_ATTEMPT_LIMIT/u);
@@ -3319,14 +3325,14 @@ test("the attempt limit in 24 hours stops Plan and Apply with a public code unti
 
 	const apply = harness({ acceptance: true, preflightReady: false });
 	t.after(apply.cleanup);
-	limited(apply, Date.now() - 25 * 60 * 60 * 1000);
+	seedAttempts(apply, Date.now() - 25 * 60 * 60 * 1000);
 	assert.equal(
 		apply.run("plan", { DEPLOY_COMMAND: "deploy" }),
 		0,
 		apply.receipt().error,
 	);
 	assert.equal(apply.receipt().preflight, "required");
-	limited(apply, Date.now() - 60 * 60 * 1000);
+	seedAttempts(apply, Date.now() - 60 * 60 * 1000);
 	const artifact = apply.uploadAdministratorPlan();
 	assert.equal(apply.run("apply", { ...deployApply, ...artifact }), 1);
 	assert.match(apply.receipt().error, /DEPLOY_PREFLIGHT_ATTEMPT_LIMIT/u);
