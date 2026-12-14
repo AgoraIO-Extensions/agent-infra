@@ -254,9 +254,13 @@ export function previewCandidateDecisionOwner(value: {
 	readonly process: string;
 	readonly instance: string;
 	readonly decision: string;
+	readonly issuedAt: number;
 	readonly operation: string;
 }) {
-	return previewCandidateSha256(JSON.stringify(value));
+	const { role, process, instance, decision, issuedAt, operation } = value;
+	return previewCandidateSha256(
+		JSON.stringify({ role, process, instance, decision, issuedAt, operation }),
+	);
 }
 
 /** The same stable mounted configuration is compared on every ready role Pod. */
@@ -270,6 +274,7 @@ export function previewCandidateRoleAssemblyV1(
 					readonly name: string;
 					readonly mountPath: string;
 					readonly subPath?: string;
+					readonly subPathExpr?: string;
 				}[];
 			}[];
 			readonly volumes?: readonly {
@@ -285,42 +290,38 @@ export function previewCandidateRoleAssemblyV1(
 	if (!container || others.length)
 		throw new Error("PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE");
 	const mounts = (container.volumeMounts ?? [])
-		.flatMap(({ name, mountPath, subPath }) => {
+		.flatMap(({ name, mountPath, subPath, subPathExpr }) => {
 			const secret = pod.spec?.volumes?.find((entry) => entry.name === name)
 				?.secret?.secretName;
 			if (!secret) return [];
-			return [{ name, mountPath, subPath: subPath ?? "", secret }];
+			return [
+				{
+					name,
+					mountPath,
+					subPath: subPath ?? "",
+					subPathExpr: subPathExpr ?? "",
+					secret,
+				},
+			];
 		})
 		.sort((left, right) => left.mountPath.localeCompare(right.mountPath, "en"));
+	const path =
+		roleName === "platform-api"
+			? "/app/deployment"
+			: "/var/run/agent-infra/deployment";
+	const [configuration, ...duplicates] = mounts.filter(
+		(mount) =>
+			mount.mountPath === path &&
+			mount.subPath === "" &&
+			mount.subPathExpr === "",
+	);
+	if (!configuration || duplicates.length)
+		throw new Error("PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE");
 	return {
 		image: matching(container.image, immutableImage),
 		assemblySha256: previewCandidateSha256(JSON.stringify(mounts)),
-		mounts,
+		configurationSecret: configuration.secret,
 	};
 }
 
-export const previewCandidateDecisionPath =
-	"/internal/worker/v1/preview-candidate-decision";
 export const previewCandidateDecisionTokenFile = "claude-paseo-adoption-token";
-
-export function parsePreviewCandidateApiDecisionV1(value: unknown) {
-	const data = fields(value, [
-		"action",
-		"instance",
-		"process",
-		"decision",
-		"operation",
-	]);
-	if (data.action !== "acquire" && data.action !== "release")
-		throw new Error("PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE");
-	return {
-		action: data.action,
-		owner: {
-			role: "api" as const,
-			instance: matching(data.instance, uuid),
-			process: matching(data.process, uuid),
-			decision: matching(data.decision, uuid),
-			operation: matching(data.operation, /^[a-z][a-z.-]{1,63}$/u),
-		},
-	};
-}

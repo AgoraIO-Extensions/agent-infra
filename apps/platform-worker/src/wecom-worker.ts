@@ -36,6 +36,7 @@ import {
 } from "./wecom-setup.js";
 
 export interface WecomWorkerDeploymentV1 {
+	readonly candidateAgentId?: string;
 	readonly maximumWaitingTasksPerAgent?: number;
 	readonly identity: WecomIdentityPortV1;
 	readonly workspaceCheckpointProfile?: WorkspaceCheckpointPodProfileV1;
@@ -70,6 +71,7 @@ export function createPlatformWecomWorkerV1(
 		throw new Error("Invalid WeCom application reply Agent IDs");
 	const connectionHolderId = randomUUID();
 	const store = new PostgresWecomChannelV1({
+		candidateAgentId: options.candidateAgentId,
 		connectionHolderId,
 		databaseUrl: options.databaseUrl,
 		sessionSandboxReserves: options.sessionSandboxReserves,

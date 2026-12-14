@@ -183,6 +183,7 @@ interface AssemblyQueries {
 }
 
 export interface PlatformApiAssemblyInput {
+	readonly candidateAgentId?: string;
 	readonly candidateAdmission?: import("@agent-infra/platform-store").PostgresConversationExecutionOptionsV1["candidateAdmission"];
 	readonly connectionRegistrationOwnerRead?: {
 		readonly readOnlyPolicy?: PlatformApiAssemblyInput["connectionConsumerRegistration"];
@@ -467,6 +468,7 @@ export function assemblePlatformApi(
 		wecomDeployment && resolveWecomBinding
 			? assembleWecomApiV1(input.databaseUrl, {
 					...wecomDeployment,
+					candidateAgentId: input.candidateAgentId,
 					workspaceCheckpointProfile,
 					confirmSavedPersonalRelayKey:
 						savedKeyCandidatesTransport?.confirmSavedPersonalRelayKey,
@@ -499,6 +501,7 @@ export function assemblePlatformApi(
 		? {
 				databaseUrl: input.databaseUrl,
 				directory: userDirectory,
+				candidateAgentId: input.candidateAgentId,
 				loadDataPolicy: input.evaluation.loadPolicy,
 				relayDirectory: externalStore,
 				loadExperimentPolicy: input.evaluation.loadExperimentPolicy,

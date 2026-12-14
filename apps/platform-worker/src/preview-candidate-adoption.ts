@@ -2,13 +2,16 @@ import { randomUUID, timingSafeEqual } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { gunzipSync } from "node:zlib";
 import {
+	PreviewCandidateDecisionResponseV1Schema,
+	parsePreviewCandidateDecisionRequestV1,
+} from "@agent-infra/contracts/runtime";
+import {
 	type ClaudePaseoCandidateBindingV1,
 	claudePaseoScopeIdentityV1,
 	type PreviewCandidateAdoptionReceiptV1,
 	type PreviewCandidateDecisionGateV1,
 	type PreviewCandidateDecisionsV1,
 	parsePreviewCandidateAdoptionReceiptV1,
-	parsePreviewCandidateApiDecisionV1,
 	previewCandidateAdoptionCoordinator,
 	previewCandidateAdoptionMarker,
 	previewCandidateAdoptionReceiptKey,
@@ -24,6 +27,7 @@ import type { V1ConfigMap, V1Pod, V1Secret } from "@kubernetes/client-node";
 import type { WorkerKubernetesClientV1 } from "./kubernetes-client.js";
 
 const invalid = () => new Error("PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE");
+const acquisitionWindowMs = 30_000;
 
 function field(secret: V1Secret, key: string) {
 	return Buffer.from(secret.data?.[key] ?? "", "base64").toString("utf8");
@@ -45,13 +49,25 @@ export function createWorkerPreviewCandidateAdoptionV1(options: {
 	const identity = claudePaseoScopeIdentityV1(binding);
 	const process = randomUUID();
 	const now = options.now ?? Date.now;
-	const boundDecisions = new Set<string>();
-	const decisionEntry = (owner: DecisionOwner) =>
-		options.instance + "." + previewCandidateDecisionOwner(owner);
+	// Kept only by the process that issued this registration. The Kubernetes
+	// record survives restarts and cannot be picked up by a replacement process.
+	const boundDecisions = new Map<
+		string,
+		{
+			entry: string;
+			coordinatorUid: string;
+			token: string;
+			issuedAt: number;
+			phase: "acquiring" | "held" | "terminal";
+			released?: boolean;
+		}
+	>();
+	const key = previewCandidateDecisionOwner;
 	const coordinatorName = previewCandidateAdoptionCoordinator;
 
 	async function coordinator() {
 		const object = await client.read<V1ConfigMap>("ConfigMap", coordinatorName);
+		const [owner, ...others] = object?.metadata?.ownerReferences ?? [];
 		if (
 			!object ||
 			object.metadata?.namespace !== client.namespace ||
@@ -59,14 +75,13 @@ export function createWorkerPreviewCandidateAdoptionV1(options: {
 			!object.metadata.uid ||
 			!object.metadata.resourceVersion ||
 			object.metadata.deletionTimestamp ||
-			!isDeepStrictEqual(object.metadata.ownerReferences, [
-				{
-					apiVersion: "v1",
-					kind: "Namespace",
-					name: client.namespace,
-					uid: binding.target.namespaceUid,
-				},
-			])
+			others.length ||
+			owner?.apiVersion !== "v1" ||
+			owner.kind !== "Namespace" ||
+			owner.name !== client.namespace ||
+			owner.uid !== binding.target.namespaceUid ||
+			owner.controller === true ||
+			owner.blockOwnerDeletion === true
 		)
 			throw invalid();
 		const state = readPreviewCandidateDecisionsV1(object.data);
@@ -185,6 +200,7 @@ export function createWorkerPreviewCandidateAdoptionV1(options: {
 	async function readActualRole(
 		receipt: PreviewCandidateAdoptionReceiptV1,
 		role: "api" | "worker",
+		instance?: string,
 	) {
 		const component = role === "api" ? "platform-api" : "platform-worker";
 		const pods = (
@@ -192,36 +208,44 @@ export function createWorkerPreviewCandidateAdoptionV1(options: {
 				"Pod",
 				`app.kubernetes.io/name=agent-infra,app.kubernetes.io/component=${component}`,
 			)
-		).filter(
-			(pod) =>
-				pod.metadata?.namespace === client.namespace &&
-				!pod.metadata.deletionTimestamp &&
-				pod.status?.conditions?.some(
+		).filter((pod) => {
+			if (pod.metadata?.namespace !== client.namespace) throw invalid();
+			const current = pod.status?.containerStatuses?.find(
+				(entry) => entry.name === component,
+			);
+			return !(
+				["Failed", "Succeeded"].includes(pod.status?.phase ?? "") &&
+				current?.state?.terminated?.finishedAt
+			);
+		});
+		if (
+			!pods.length ||
+			pods.length > 16 ||
+			(instance && !pods.some((pod) => pod.metadata?.uid === instance))
+		)
+			throw invalid();
+		for (const pod of pods) {
+			if (
+				pod.metadata?.deletionTimestamp ||
+				!pod.status?.conditions?.some(
 					(condition) =>
 						condition.type === "Ready" && condition.status === "True",
-				),
-		);
-		if (!pods.length || pods.length > 16) throw invalid();
-		for (const pod of pods) {
-			const { image, assemblySha256, mounts } = previewCandidateRoleAssemblyV1(
-				pod,
-				component,
-			);
-			const relevant = mounts.find(
-				({ mountPath }) => mountPath === "/app/deployment",
-			);
+				)
+			)
+				throw invalid();
+			const { image, assemblySha256, configurationSecret } =
+				previewCandidateRoleAssemblyV1(pod, component);
 			if (
-				!relevant ||
 				image !== receipt[role].image ||
 				assemblySha256 !== receipt[role].assemblySha256
 			)
 				throw invalid();
-			const secret = await client.read<V1Secret>("Secret", relevant.secret);
+			const secret = await client.read<V1Secret>("Secret", configurationSecret);
 			const payload = secret?.data?.["claude-paseo-candidate-binding.json"];
 			if (
 				!secret ||
 				secret.metadata?.namespace !== client.namespace ||
-				secret.metadata.name !== relevant.secret ||
+				secret.metadata.name !== configurationSecret ||
 				secret.metadata.uid !== receipt[role].configurationUid ||
 				secret.metadata.deletionTimestamp ||
 				secret.immutable !== true ||
@@ -233,68 +257,124 @@ export function createWorkerPreviewCandidateAdoptionV1(options: {
 		}
 	}
 
-	async function release(owner: DecisionOwner) {
-		const ownerDigest = decisionEntry(owner);
-		if (!boundDecisions.has(ownerDigest)) throw invalid();
+	async function release(owner: DecisionOwner, token?: string) {
+		const ownerKey = key(owner);
+		const held = boundDecisions.get(ownerKey);
+		if (
+			!held ||
+			held.phase === "acquiring" ||
+			(token !== undefined && held.token !== token)
+		)
+			throw invalid();
+		held.phase = "terminal";
 		for (let attempt = 0; attempt < 4; attempt++) {
 			const { object, state } = await coordinator();
+			if (object.metadata?.uid !== held.coordinatorUid) throw invalid();
 			const original = state.decisions[owner.decision];
 			if (original === undefined) {
-				boundDecisions.delete(ownerDigest);
+				held.released = true;
 				return;
 			}
-			if (original !== ownerDigest) throw invalid();
+			if (original !== held.entry) throw invalid();
 			const decisions = { ...state.decisions };
 			delete decisions[owner.decision];
 			try {
 				await replace(object, { ...state, decisions });
-				boundDecisions.delete(ownerDigest);
+				held.released = true;
 				return;
 			} catch {
-				// Observe the same decision after an update conflict or an uncertain response.
+				// Observe only this process's completion after a lost response.
 			}
 		}
 		throw invalid();
 	}
 
 	async function acquire(owner: DecisionOwner) {
-		const entry = decisionEntry(owner);
-		if (boundDecisions.has(entry)) throw invalid();
-		let held: Awaited<ReturnType<typeof coordinator>> | undefined;
-		for (let attempt = 0; attempt < 4; attempt++) {
-			const snapshot = await coordinator();
-			const { object, state } = snapshot;
-			if (state.decisions[owner.decision] === entry) {
-				held = snapshot;
-				break;
-			}
+		const ownerKey = key(owner);
+		const initial = await coordinator();
+		const coordinatorUid = initial.object.metadata?.uid;
+		const observedAt = now();
+		for (const [key, registration] of boundDecisions) {
 			if (
-				!state.open ||
-				state.decisions[owner.decision] !== undefined ||
-				Object.keys(state.decisions).length >= previewCandidateDecisionLimit
+				registration.released &&
+				registration.issuedAt + acquisitionWindowMs <= observedAt
 			)
-				throw invalid();
-			try {
-				await replace(object, {
-					...state,
-					decisions: { ...state.decisions, [owner.decision]: entry },
-				});
-				held = snapshot;
-				break;
-			} catch {
-				// Never use a decision if registration could not be confirmed.
-			}
+				boundDecisions.delete(key);
 		}
-		if (!held) throw invalid();
-		boundDecisions.add(entry);
+		if (
+			!coordinatorUid ||
+			boundDecisions.has(ownerKey) ||
+			owner.issuedAt + acquisitionWindowMs <= observedAt ||
+			owner.issuedAt > observedAt + acquisitionWindowMs
+		)
+			throw invalid();
+		const token = randomUUID();
+		const entry =
+			options.instance +
+			"." +
+			previewCandidateSha256(
+				JSON.stringify({
+					ownerKey,
+					coordinatorUid,
+					process,
+					token,
+				}),
+			);
+		const registration = {
+			entry,
+			coordinatorUid,
+			token,
+			issuedAt: owner.issuedAt,
+			phase: "acquiring" as "acquiring" | "held" | "terminal",
+		};
+		boundDecisions.set(ownerKey, registration);
+		let attempted = false;
+		let held: Awaited<ReturnType<typeof coordinator>> | undefined;
+		try {
+			for (let attempt = 0; attempt < 4; attempt++) {
+				const snapshot = attempt === 0 ? initial : await coordinator();
+				const { object, state } = snapshot;
+				if (object.metadata?.uid !== coordinatorUid) throw invalid();
+				if (attempted && state.decisions[owner.decision] === entry) {
+					held = snapshot;
+					break;
+				}
+				if (
+					!state.open ||
+					state.decisions[owner.decision] !== undefined ||
+					Object.keys(state.decisions).length >= previewCandidateDecisionLimit
+				)
+					throw invalid();
+				attempted = true;
+				try {
+					await replace(object, {
+						...state,
+						decisions: { ...state.decisions, [owner.decision]: entry },
+					});
+					held = snapshot;
+					break;
+				} catch {
+					// Only the CAS just issued by this invocation is eligible for readback.
+				}
+			}
+			if (!held) throw invalid();
+		} catch (error) {
+			if (!attempted) boundDecisions.delete(ownerKey);
+			throw error;
+		}
+		registration.phase = "held";
 		const { gate } = held.state;
 		try {
 			const receipt = await readMarker(gate);
 			const [current] = await Promise.all([
 				options.readCurrent(),
 				readActualRelease(receipt),
-				readActualRole(receipt, "api"),
-				readActualRole(receipt, "worker"),
+				readActualRole(
+					receipt,
+					"api",
+					owner.role === "api" ? owner.instance : undefined,
+				),
+				readActualRole(receipt, "worker", options.instance),
 			]);
 			if (
 				!current ||
@@ -307,10 +387,11 @@ export function createWorkerPreviewCandidateAdoptionV1(options: {
 			if (
 				latest.object.metadata?.uid !== held.object.metadata?.uid ||
 				!isDeepStrictEqual(latest.state.gate, gate) ||
-				latest.state.decisions[owner.decision] !== entry
+				latest.state.decisions[owner.decision] !== entry ||
+				receipt.validUntil <= now()
 			)
 				throw invalid();
-			return receipt;
+			return { receipt, token };
 		} catch (error) {
 			// No candidate side effect has started if the current projection was denied.
 			await release(owner);
@@ -327,6 +408,7 @@ export function createWorkerPreviewCandidateAdoptionV1(options: {
 				instance: options.instance,
 				process,
 				decision: randomUUID(),
+				issuedAt: now(),
 				operation,
 			};
 		},
@@ -352,16 +434,29 @@ export function createPreviewCandidateDecisionApp(
 					throw invalid();
 				const raw = await request.text();
 				if (Buffer.byteLength(raw) > 2048) throw invalid();
-				const { action, owner } = parsePreviewCandidateApiDecisionV1(
-					JSON.parse(raw),
-				);
-				if (action === "release") {
-					await adoption.release(owner);
+				const parsed = parsePreviewCandidateDecisionRequestV1(JSON.parse(raw));
+				if (!parsed.success) throw invalid();
+				const { instance, process, decision, issuedAt, operation } =
+					parsed.data;
+				const owner = {
+					role: "api" as const,
+					instance,
+					process,
+					decision,
+					issuedAt,
+					operation,
+				};
+				if (parsed.data.action === "release") {
+					await adoption.release(owner, parsed.data.token);
 					return new Response(null, { status: 204 });
 				}
-				const receipt = await adoption.acquire(owner);
+				const { receipt, token } = await adoption.acquire(owner);
 				return Response.json(
-					{ decision: owner.decision, receipt },
+					PreviewCandidateDecisionResponseV1Schema.parse({
+						decision,
+						receipt,
+						token,
+					}),
 					{
 						headers: { "cache-control": "no-store" },
 					},

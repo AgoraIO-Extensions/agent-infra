@@ -833,6 +833,63 @@ async function commandEffectCounts() {
 }
 
 describe("PostgreSQL Conversation command transaction", () => {
+	it("settles an expired candidate only after the paused real transaction rolls back", async () => {
+		await persistConformanceModelConfiguration(undefined, authority);
+		const before = await commandEffectCounts();
+		const releases: number[] = [];
+		let until = 0;
+		const { transaction, useCase } = createConversation(authority, {
+			candidateAdmission: async () => ({
+				configurationRevision: 1,
+				runtimeRevision: 1,
+				validUntil: until,
+				async release() {
+					releases.push((await commandEffectCounts()).conversations);
+				},
+			}),
+		});
+		await client`create function platform.candidate_conversation_pause() returns trigger language plpgsql as $$
+			begin perform pg_advisory_xact_lock(5559); return new; end $$`;
+		await client`create trigger candidate_conversation_pause before insert on platform.conversations
+			for each row execute function platform.candidate_conversation_pause()`;
+		const blocker = postgres(databaseUrl, { max: 1 });
+		try {
+			await blocker`select pg_advisory_lock(5559)`;
+			until = Date.now() + 1500;
+			const request = useCase.createConversation({
+				schemaVersion: 1,
+				agentId: authority.agentId,
+				idempotencyKey: "candidate-paused",
+				requestId: "candidate-paused",
+				traceId: "candidate-paused",
+			});
+			const rejected = expect(request).rejects.toThrow();
+			try {
+				await vi.waitFor(async () => {
+					const [state] =
+						await client`select exists(select 1 from pg_locks where locktype = 'advisory' and objid = 5559 and not granted) as waiting`;
+					expect(state?.waiting).toBe(true);
+				});
+				expect(releases).toEqual([]);
+				expect(await commandEffectCounts()).toEqual(before);
+				await vi.waitFor(
+					() => expect(Date.now()).toBeGreaterThanOrEqual(until),
+					{ timeout: 3000 },
+				);
+			} finally {
+				await blocker`select pg_advisory_unlock(5559)`;
+				await rejected;
+			}
+			expect(await commandEffectCounts()).toEqual(before);
+			expect(releases).toEqual([before.conversations]);
+		} finally {
+			await blocker.end();
+			await transaction.close();
+			await client`drop trigger candidate_conversation_pause on platform.conversations`;
+			await client`drop function platform.candidate_conversation_pause()`;
+		}
+	});
+
 	it("holds candidate admission until the actual Conversation write finishes", async () => {
 		await persistConformanceModelConfiguration(undefined, authority);
 		const before = await commandEffectCounts();

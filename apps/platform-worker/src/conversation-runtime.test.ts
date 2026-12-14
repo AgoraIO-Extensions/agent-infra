@@ -64,6 +64,54 @@ const verify = createRuntimeExecutionGrantVerifierV2(
 	new Map([["signing", keys.publicKey]]),
 );
 const now = 1_800_000_000_000;
+
+it.each(["dispatch", "renew"] as const)(
+	"releases a %s decision that expires before signed transport",
+	async (operation) => {
+		const entering = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		let valid = true;
+		const release = vi.fn(async () => {});
+		const h = harness(1, undefined, {
+			holdCandidateDecision: async () =>
+				Object.assign(release, {
+					assertCurrent() {
+						if (!valid)
+							throw new ConversationRuntimeHostError(
+								"RUNTIME_CANDIDATE_RENEWAL_REVOKED",
+								true,
+								{ notSent: true },
+							);
+					},
+				}),
+		});
+		const grant = await h.authorize();
+		const defaultResolver = h.resolver.getMockImplementation()!;
+		h.resolver.mockImplementationOnce(async (...args) => {
+			entering.resolve();
+			await proceed.promise;
+			return defaultResolver(...args);
+		});
+		const result =
+			operation === "dispatch"
+				? h.runtime.runtimeHost.dispatch(h.request(grant))
+				: h.runtime.runtimeHost.renewAuthorization!(h.events(grant));
+		const rejected = expect(result).rejects.toMatchObject({ notSent: true });
+		try {
+			await entering.promise;
+			expect(release).not.toHaveBeenCalled();
+			valid = false;
+			proceed.resolve();
+			await rejected;
+			expect(h.fetcher).not.toHaveBeenCalled();
+			expect(release).toHaveBeenCalledTimes(1);
+		} finally {
+			proceed.resolve();
+			await h.runtime.close();
+		}
+	},
+);
+
 function harness(
 	reconnectDelayMs = 1,
 	channelAuthorizationCurrent:

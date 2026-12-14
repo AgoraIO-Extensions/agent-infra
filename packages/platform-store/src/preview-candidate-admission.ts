@@ -49,6 +49,8 @@ export async function runCandidateAdmissionTransaction<T>(
 	const settled = await run(async (transaction) => {
 		try {
 			const value = await transaction.savepoint(async (child) => {
+				if (!(await authorized(child)))
+					throw new Error("PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE");
 				const result = await work(child);
 				if (!(await authorized(child)))
 					throw new Error("PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE");
@@ -59,7 +61,7 @@ export async function runCandidateAdmissionTransaction<T>(
 			return { outcome: "failure" as const, error };
 		}
 	});
-	await admission.release();
+	await admission.release().catch(() => {});
 	if (settled.outcome === "failure") throw settled.error;
 	return settled.value;
 }

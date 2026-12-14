@@ -1,4 +1,4 @@
-import { candidateMarker, candidateOperations, type InputSlot } from "./preview-input-guards.ts";
+import { candidateMarker, candidateOperations, previewInputPolicyContents, type InputSlot } from "./preview-input-guards.ts";
 import { isDeepStrictEqual } from "node:util";
 import {
 	parsePreviewCandidateAdoptionReceiptV1,
@@ -6,6 +6,7 @@ import {
 	previewCandidateAdoptionMarker,
 	previewCandidateAdoptionReceiptKey,
 	previewCandidateReceiptDigest,
+	previewCandidateSha256,
 	type PreviewCandidateAdoptionReceiptV1,
 	type PreviewCandidateDecisionGateV1,
 	type PreviewCandidateDecisionsV1,
@@ -141,21 +142,18 @@ export function verifyPreviewCandidateRecordProtection(slot: InputSlot, namespac
 		"candidate-operations": candidateOperations({ slot }),
 	})) {
 		const name = namespace + "-" + suffix;
-	const policy = JSON.parse(kube(["get", "validatingadmissionpolicy", name, "-o", "json"]));
-	const binding = JSON.parse(kube(["get", "validatingadmissionpolicybinding", name, "-o", "json"]));
-	const spec = structuredClone(policy.spec);
-	if (spec?.matchConstraints?.matchPolicy === "Equivalent") delete spec.matchConstraints.matchPolicy;
-	for (const rule of spec?.matchConstraints?.resourceRules ?? [])
-		if (rule.scope === "*") delete rule.scope;
-	if (policy.apiVersion !== "admissionregistration.k8s.io/v1" ||
-		binding.apiVersion !== "admissionregistration.k8s.io/v1" ||
-		policy.metadata?.name !== name || binding.metadata?.name !== name ||
-		policy.metadata?.deletionTimestamp || binding.metadata?.deletionTimestamp ||
-		(policy.status?.typeChecking?.expressionWarnings ?? []).length !== 0 ||
-		policy.status?.observedGeneration !== policy.metadata?.generation ||
-		!isDeepStrictEqual(spec, { failurePolicy: "Fail", ...rule }) ||
-		!isDeepStrictEqual(binding.spec, { policyName: name, validationActions: ["Deny"] }))
-		throw invalid();
+		const policy = JSON.parse(kube(["get", "validatingadmissionpolicy", name, "-o", "json"]));
+		const binding = JSON.parse(kube(["get", "validatingadmissionpolicybinding", name, "-o", "json"]));
+		const { spec } = previewInputPolicyContents(policy);
+		if (policy.apiVersion !== "admissionregistration.k8s.io/v1" ||
+			binding.apiVersion !== "admissionregistration.k8s.io/v1" ||
+			policy.metadata?.name !== name || binding.metadata?.name !== name ||
+			policy.metadata?.deletionTimestamp || binding.metadata?.deletionTimestamp ||
+			(policy.status?.typeChecking?.expressionWarnings ?? []).length !== 0 ||
+			policy.status?.observedGeneration !== policy.metadata?.generation ||
+			!isDeepStrictEqual(spec, { failurePolicy: "Fail", ...rule }) ||
+			!isDeepStrictEqual(binding.spec, { policyName: name, validationActions: ["Deny"] }))
+			throw invalid();
 	}
 }
 
@@ -165,17 +163,34 @@ export type PreviewCandidatePlan = Pick<
 	PreviewCandidateAdoptionReceiptV1,
 	"plan" | "slot" | "namespaceUid" | "installationId" | "scopeSha256" |
 	"validUntil" | "source" | "bindingSha256" | "archiveSha256"
->;
+> & {
+	installation?: {
+		archive: string;
+		assemblySha256: string;
+		priorRevision: number;
+		writer: PreviewCandidateAdoptionReceiptV1["installed"];
+	};
+};
+
+function writer(value?: PreviewCandidateAdoptionReceiptV1["installed"]) {
+	return value && Object.keys(value).length === 2 &&
+		[value.runId, value.attempt].every(field => typeof field === "string" && /^[1-9][0-9]{0,19}$/u.test(field));
+}
 
 export function parsePreviewCandidatePlan(raw: string): PreviewCandidatePlan {
 	const value = JSON.parse(raw) as PreviewCandidatePlan;
-	if (!value || Object.keys(value).length !== 9 || !["p2", "p3", "p4", "p5"].includes(value.slot) ||
+	if (!value || Object.keys(value).length !== (value.installation ? 10 : 9) || !["p2", "p3", "p4", "p5"].includes(value.slot) ||
 		![value.namespaceUid, value.installationId].every((field) => typeof field === "string" && /^[a-f0-9-]{36}$/u.test(field)) ||
 		![value.scopeSha256, value.bindingSha256, value.archiveSha256].every((field) => typeof field === "string" && /^[a-f0-9]{64}$/u.test(field)) ||
 		typeof value.source !== "string" || !/^[a-f0-9]{40}$/u.test(value.source) ||
 		!Number.isSafeInteger(value.validUntil) || value.validUntil <= 0 ||
-		!value.plan || Object.keys(value.plan).length !== 2 ||
-		![value.plan.runId, value.plan.attempt].every((field) => typeof field === "string" && /^[1-9][0-9]{0,19}$/u.test(field)))
+		!writer(value.plan) || (value.installation && (
+			Object.keys(value.installation).length !== 4 || !writer(value.installation.writer) ||
+			typeof value.installation.assemblySha256 !== "string" || !/^[a-f0-9]{64}$/u.test(value.installation.assemblySha256) ||
+			!Number.isSafeInteger(value.installation.priorRevision) || value.installation.priorRevision < 1 ||
+			typeof value.installation.archive !== "string" || !value.installation.archive ||
+			Buffer.byteLength(value.installation.archive) > 1000 * 1024 ||
+			previewCandidateSha256(value.installation.archive) !== value.archiveSha256)))
 		throw invalid();
 	return value;
 }
@@ -184,6 +199,7 @@ export function readPendingPreviewCandidateAdoption(
 	namespace: string,
 	namespaceUid: string,
 	kube: Kubectl,
+	includeOpen = false,
 ) {
 	const raw = kube(["get", "secret", previewCandidateAdoptionMarker, "-n", namespace,
 		"--ignore-not-found", "-o", "json"]);
@@ -197,7 +213,7 @@ export function readPendingPreviewCandidateAdoption(
 	const state = field(marker, "state");
 	const plan = field(marker, previewCandidatePlanKey);
 	if (state === "changing" && plan)
-		return { plan: parsePreviewCandidatePlan(plan), markerVersion: marker.metadata.resourceVersion };
+		return { plan: parsePreviewCandidatePlan(plan), markerUid: marker.metadata.uid, markerVersion: marker.metadata.resourceVersion };
 	const receipt = field(marker, previewCandidateAdoptionReceiptKey);
 	if (state === "deployed" && receipt) {
 		const adopted = parsePreviewCandidateAdoptionReceiptV1(JSON.parse(receipt));
@@ -205,9 +221,10 @@ export function readPendingPreviewCandidateAdoption(
 			"--ignore-not-found", "-o", "json"]);
 		if (rawCoordinator) {
 			const coordinator = readPreviewCandidateDecisionsV1(JSON.parse(rawCoordinator).data);
-			if (coordinator.open || coordinator.retired) return undefined;
+			if (coordinator.retired || (coordinator.open && !includeOpen)) return undefined;
+			if (coordinator.open && !isDeepStrictEqual(coordinator.gate, gateFor(marker, adopted))) throw invalid();
 		}
-		return { receipt: adopted, plan: adopted, markerVersion: marker.metadata.resourceVersion };
+		return { receipt: adopted, plan: adopted, markerUid: marker.metadata.uid, markerVersion: marker.metadata.resourceVersion };
 	}
 	return undefined;
 }
@@ -226,4 +243,16 @@ export function readPreviousPreviewCandidateAdoption(namespace: string, namespac
 	if (receipt.markerUid !== marker.metadata.uid || receipt.namespaceUid !== namespaceUid || receipt.namespace !== namespace)
 		throw invalid();
 	return receipt;
+}
+
+export function verifyPreviewCandidatePlanScope(plan: PreviewCandidatePlan, input: {
+	readonly scope: { readonly claudePaseo: { readonly installationId: string; readonly namespaceUid: string }; readonly source: string; readonly validUntil: number };
+	readonly scopePayload: string;
+}, now = Date.now()) {
+	const scope = input.scope;
+	if (scope.claudePaseo.namespaceUid !== plan.namespaceUid ||
+		scope.claudePaseo.installationId !== plan.installationId ||
+		scope.source !== plan.source || scope.validUntil !== plan.validUntil ||
+		scope.validUntil <= now || previewCandidateSha256(input.scopePayload) !== plan.scopeSha256)
+		throw invalid();
 }

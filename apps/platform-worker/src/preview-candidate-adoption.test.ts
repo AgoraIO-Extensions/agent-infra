@@ -1,4 +1,5 @@
 import { gzipSync } from "node:zlib";
+import { PreviewCandidateDecisionResponseV1Schema } from "@agent-infra/contracts/runtime";
 import {
 	type ClaudePaseoCandidateBindingV1,
 	claudePaseoScopeIdentityV1,
@@ -11,8 +12,13 @@ import {
 	previewCandidateSha256,
 	writePreviewCandidateDecisionsV1,
 } from "@agent-infra/model-catalog";
-import type { KubernetesObject } from "@kubernetes/client-node";
+import {
+	type KubernetesObject,
+	KubernetesObjectApi,
+	V1OwnerReference,
+} from "@kubernetes/client-node";
 import { expect, it } from "vitest";
+import { previewCandidateReleaseCoordinator } from "../../../deploy/ack/preview-candidate-adoption.ts";
 import type { WorkerKubernetesClientV1 } from "./kubernetes-client.js";
 import {
 	createPreviewCandidateDecisionApp,
@@ -65,24 +71,34 @@ function fixture() {
 		},
 	};
 	const pod = (role: "platform-api" | "platform-worker") => ({
-		metadata: { name: role, namespace },
+		metadata: {
+			name: role,
+			namespace,
+			uid: role === "platform-worker" ? uid : other,
+		},
 		spec: {
 			volumes: [{ name: "bound", secret: { secretName: name } }],
 			containers: [
 				{
 					name: role,
 					image: "registry.example/" + role + "@" + image,
-					volumeMounts: [{ name: "bound", mountPath: "/app/deployment" }],
+					volumeMounts: [
+						{
+							name: "bound",
+							mountPath:
+								role === "platform-worker"
+									? "/var/run/agent-infra/deployment"
+									: "/app/deployment",
+						},
+					],
 				},
 			],
 		},
 		status: { conditions: [{ type: "Ready", status: "True" }] },
 	});
 	const role = (name: "platform-api" | "platform-worker") => {
-		const { mounts: _, ...assembly } = previewCandidateRoleAssemblyV1(
-			pod(name),
-			name,
-		);
+		const { configurationSecret: _, ...assembly } =
+			previewCandidateRoleAssemblyV1(pod(name), name);
 		return { ...assembly, configurationUid: uid };
 	};
 	const receipt: PreviewCandidateAdoptionReceiptV1 = {
@@ -142,6 +158,7 @@ function fixture() {
 		data: Object.fromEntries(
 			Object.entries({
 				state: "deployed",
+				namespaceUid: uid,
 				revision: "3",
 				sourceSha: receipt.source,
 				runId: wire.runId,
@@ -176,17 +193,38 @@ function fixture() {
 		}),
 	};
 	let markerReads = 0;
+	let coordinatorReads = 0;
 	const assumptions = {
 		roleMismatch: false,
 		markerMoved: false,
 		stale: false,
 		time: now,
+		expireAtLastRead: false,
+		lostReplace: false,
+		notReady: false,
 	};
 	const client: WorkerKubernetesClientV1 = {
 		namespace,
 		async read<T extends KubernetesObject>(kind: string, name: string) {
-			if (name === previewCandidateAdoptionCoordinator)
-				return structuredClone(map) as unknown as T;
+			if (name === previewCandidateAdoptionCoordinator) {
+				coordinatorReads++;
+				if (coordinatorReads === 2 && assumptions.expireAtLastRead)
+					assumptions.time = 10001;
+				// Run the Kubernetes client's actual response deserializer without a live cluster.
+				const processResponse = Reflect.get(
+					KubernetesObjectApi.prototype,
+					"processResponse",
+				);
+				const model = await processResponse({
+					httpStatusCode: 200,
+					headers: { "content-type": "application/json" },
+					body: { text: async () => JSON.stringify(map) },
+				});
+				expect(model.metadata.ownerReferences[0]).toBeInstanceOf(
+					V1OwnerReference,
+				);
+				return model as T;
+			}
 			if (name === previewCandidateAdoptionMarker) {
 				markerReads++;
 				const copy = structuredClone(marker);
@@ -206,7 +244,17 @@ function fixture() {
 			const selected = pod(role);
 			if (role === "platform-api" && assumptions.roleMismatch)
 				selected.spec.containers[0]!.image += "0";
-			return [selected] as unknown as T[];
+			return [
+				selected,
+				...(role === "platform-worker" && assumptions.notReady
+					? [
+							{
+								...pod(role),
+								status: { conditions: [{ type: "Ready", status: "False" }] },
+							},
+						]
+					: []),
+			] as unknown as T[];
 		},
 		async replace<T extends KubernetesObject>(object: T) {
 			if (object.metadata?.resourceVersion !== map.metadata.resourceVersion)
@@ -216,6 +264,10 @@ function fixture() {
 				Number(map.metadata.resourceVersion) + 1,
 			);
 			map = next;
+			if (assumptions.lostReplace) {
+				assumptions.lostReplace = false;
+				throw new Error("response lost after replace");
+			}
 			return structuredClone(next) as unknown as T;
 		},
 		async create() {
@@ -240,13 +292,41 @@ function fixture() {
 	return {
 		receipt,
 		adoption: assemble(uid),
-		replacement: assemble(other),
+		replacement: assemble(uid),
 		assumptions,
 		get decisions() {
 			return Object.keys(map.data).filter((key) => key.startsWith("decision."));
 		},
 		close() {
 			map.data.open = "false";
+		},
+		retire() {
+			let proposed: typeof map;
+			const writer = previewCandidateReleaseCoordinator(
+				namespace,
+				uid,
+				([method, kind]) => {
+					if (method === "get")
+						return JSON.stringify(kind === "secret" ? marker : map);
+					expect(method).toBe("replace");
+					expect(proposed.metadata.resourceVersion).toBe(
+						map.metadata.resourceVersion,
+					);
+					map = {
+						...proposed,
+						metadata: {
+							...proposed.metadata,
+							resourceVersion: String(Number(map.metadata.resourceVersion) + 1),
+						},
+					};
+					return JSON.stringify(map);
+				},
+				(value, write) => {
+					proposed = value as typeof map;
+					return write("fixture");
+				},
+			);
+			writer.close(marker);
 		},
 	};
 }
@@ -263,33 +343,57 @@ it("correlates API acquisition and its terminal confirmation to the same Worker 
 		process: uid,
 		instance: other,
 		decision: uid,
+		issuedAt: now,
 		operation: "turn.submit",
 	};
-	const call = (action: "acquire" | "release", token = credential, use = app) =>
+	const call = (
+		action: "acquire" | "release",
+		token?: string,
+		use = app,
+		authorization = credential,
+	) =>
 		use.fetch(
 			new Request(
 				"http://worker/internal/worker/v1/preview-candidate-decision",
 				{
 					method: "POST",
-					body: JSON.stringify({ action, ...context }),
-					headers: { authorization: "Bearer " + token },
+					body: JSON.stringify({
+						action,
+						...context,
+						...(token ? { token } : {}),
+					}),
+					headers: { authorization: "Bearer " + authorization },
 				},
 			),
 		);
-	expect((await call("acquire", "wrong")).status).toBe(403);
+	expect((await call("acquire", undefined, app, "wrong")).status).toBe(403);
 	expect(f.decisions).toHaveLength(0);
 	const acquired = await call("acquire");
 	expect(acquired.status).toBe(200);
-	expect(await acquired.json()).toEqual({ decision: uid, receipt: f.receipt });
+	const { token, receipt } = PreviewCandidateDecisionResponseV1Schema.parse(
+		await acquired.json(),
+	);
+	expect(receipt).toEqual(f.receipt);
+	expect((await call("acquire")).status).toBe(503);
+	expect((await call("acquire", undefined, replacement)).status).toBe(503);
 	f.close();
-	expect((await call("release", credential, replacement)).status).toBe(503);
+	expect((await call("release", token, replacement)).status).toBe(503);
 	expect(f.decisions).toHaveLength(1);
-	expect((await call("release")).status).toBe(204);
+	expect((await call("release", uid)).status).toBe(503);
+	f.assumptions.lostReplace = true;
+	expect((await call("release", token)).status).toBe(204);
+	expect((await call("release", token)).status).toBe(204);
 	expect(f.decisions).toHaveLength(0);
 	expect((await call("acquire")).status).toBe(503);
 });
 
-it.each(["roleMismatch", "markerMoved", "stale"] as const)(
+it.each([
+	"roleMismatch",
+	"markerMoved",
+	"stale",
+	"notReady",
+	"expireAtLastRead",
+] as const)(
 	"denies and settles preflight when %s is observed",
 	async (drift) => {
 		const f = fixture();
@@ -299,3 +403,31 @@ it.each(["roleMismatch", "markerMoved", "stale"] as const)(
 		expect(f.decisions).toHaveLength(0);
 	},
 );
+
+it("accepts readback only for the original CAS after a lost response", async () => {
+	const f = fixture();
+	const owner = f.adoption.localOwner("execution.renew");
+	f.assumptions.lostReplace = true;
+	await expect(f.adoption.acquire(owner)).resolves.toMatchObject({
+		receipt: f.receipt,
+	});
+	await expect(f.replacement.acquire(owner)).rejects.toThrow();
+	expect(f.decisions).toHaveLength(1);
+	await f.adoption.release(owner);
+	expect(f.decisions).toHaveLength(0);
+});
+
+it("blocks the deployment writer until the actual original Worker decision is terminal", async () => {
+	const f = fixture();
+	const owner = f.adoption.localOwner("execution.renew");
+	await f.adoption.acquire(owner);
+	expect(() => f.retire()).toThrow("PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE");
+	await expect(f.replacement.release(owner)).rejects.toThrow();
+	await expect(
+		f.adoption.acquire(f.adoption.localOwner("turn.submit")),
+	).rejects.toThrow();
+	expect(f.decisions).toHaveLength(1);
+	await f.adoption.release(owner);
+	expect(() => f.retire()).not.toThrow();
+	expect(f.decisions).toHaveLength(0);
+});

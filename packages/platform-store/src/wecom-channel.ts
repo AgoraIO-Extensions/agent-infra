@@ -435,6 +435,7 @@ export class PostgresWecomChannelV1
 	readonly #connectionHolderId: string | null;
 	readonly #userDirectory: TaskUserDirectoryV1 | undefined;
 	readonly #identity: WecomIdentityPortV1;
+	readonly #candidateAgentId: string | undefined;
 	readonly #maximumWaitingTasksPerAgent: number | undefined;
 	readonly #connectionAuthorization:
 		| WecomConnectionAuthorizationPortV1
@@ -446,6 +447,7 @@ export class PostgresWecomChannelV1
 		readonly databaseUrl: string;
 		readonly userDirectory?: TaskUserDirectoryV1;
 		readonly identity: WecomIdentityPortV1;
+		readonly candidateAgentId?: string;
 		readonly confirmSavedPersonalRelayKey?: ConfirmSavedPersonalRelayKeyV1;
 		readonly maximumWaitingTasksPerAgent?: number;
 		readonly connectionAuthorization?: WecomConnectionAuthorizationPortV1;
@@ -458,6 +460,7 @@ export class PostgresWecomChannelV1
 		this.#connectionHolderId = options.connectionHolderId ?? null;
 		this.#userDirectory = options.userDirectory;
 		this.#identity = options.identity;
+		this.#candidateAgentId = options.candidateAgentId;
 		this.#maximumWaitingTasksPerAgent = options.maximumWaitingTasksPerAgent;
 		this.#connectionAuthorization = options.connectionAuthorization;
 		this.#observe = (status) => {
@@ -688,6 +691,8 @@ export class PostgresWecomChannelV1
 			  },
 		callerSignal?: AbortSignal,
 	): Promise<WecomAcceptanceV1 | WecomConversationPreparationV1> {
+		if (this.#candidateAgentId === plan.authority.actor.agentId)
+			return { outcome: "denied" };
 		if (this.#closed) throw new TaskAuthorizationStoreError();
 		const deadlineAt = Date.now() + 10_000;
 		const deadline = AbortSignal.timeout(10_000);

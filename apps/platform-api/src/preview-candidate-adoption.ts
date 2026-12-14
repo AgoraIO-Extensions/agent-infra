@@ -1,9 +1,12 @@
 import { randomUUID } from "node:crypto";
 import {
+	PreviewCandidateDecisionRequestV1Schema,
+	PreviewCandidateDecisionResponseV1Schema,
+	previewCandidateDecisionPath,
+} from "@agent-infra/contracts/runtime";
+import {
 	type ClaudePaseoCandidateBindingV1,
 	claudePaseoScopeIdentityV1,
-	parsePreviewCandidateAdoptionReceiptV1,
-	previewCandidateDecisionPath,
 } from "@agent-infra/model-catalog";
 import type { PostgresConversationExecutionOptionsV1 } from "@agent-infra/platform-store";
 
@@ -31,9 +34,12 @@ export function createApiPreviewCandidateAdmissionV1(options: {
 			process,
 			instance: options.instance,
 			decision: randomUUID(),
+			issuedAt: Date.now(),
 			operation,
 		};
-		const call = (action: "acquire" | "release") =>
+		const call = (
+			message: { action: "acquire" } | { action: "release"; token: string },
+		) =>
 			(options.fetch ?? fetch)(url, {
 				method: "POST",
 				redirect: "error",
@@ -42,27 +48,29 @@ export function createApiPreviewCandidateAdmissionV1(options: {
 					authorization: `Bearer ${options.credential}`,
 					"content-type": "application/json",
 				},
-				body: JSON.stringify({ ...wire, action }),
+				body: JSON.stringify(
+					PreviewCandidateDecisionRequestV1Schema.parse({
+						...wire,
+						...message,
+					}),
+				),
 			});
-		const response = await call("acquire");
+		const response = await call({ action: "acquire" });
 		if (!response.ok) throw new Error("PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE");
-		const received: unknown = await response.json();
+		const { decision, token, receipt } =
+			PreviewCandidateDecisionResponseV1Schema.parse(await response.json());
 		const release = async () => {
-			const reply = await call("release");
-			if (reply.status !== 204)
-				throw new Error("PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE");
+			for (let retry = 0; retry < 3; retry++) {
+				const reply = await call({ action: "release", token }).catch(
+					() => undefined,
+				);
+				if (reply?.status === 204) return;
+			}
+			throw new Error("PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE");
 		};
 		try {
-			if (
-				!received ||
-				typeof received !== "object" ||
-				Object.keys(received).length !== 2 ||
-				!("decision" in received) ||
-				received.decision !== wire.decision ||
-				!("receipt" in received)
-			)
+			if (decision !== wire.decision)
 				throw new Error("PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE");
-			const receipt = parsePreviewCandidateAdoptionReceiptV1(received.receipt);
 			if (
 				receipt.agentId !== target.agentId ||
 				receipt.slot !== target.slot ||

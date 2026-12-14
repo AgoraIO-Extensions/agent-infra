@@ -12,6 +12,7 @@ import { dispatchSha, loadAppSourceScripts, requireAppSourceChart } from "./app-
 import { parseNetworkPolicyEvidence, verifyNetworkPolicyEvidenceTime } from "./networkpolicy-evidence.ts";
 import type { PreviewAcceptance } from "./preview-accept.ts";
 import { precheckBrowserSite, readPreviewBrowserSite } from "./preview-browser-acceptance-site.ts";
+import { readPendingPreviewCandidateAdoption, verifyPreviewCandidatePlanScope } from "./preview-candidate-adoption.ts";
 import { bootstrapPreviewInstallation, preparePreviewNamespace, prepareReplacementNamespace, validatePreviewRoleBindings } from "./preview-bootstrap.ts";
 import { projectPreviewDeployMaterials } from "./preview-deploy-materials.ts";
 import { previewPiCheckpointSelection } from "./pi-checkpoint-pod-loss.ts";
@@ -488,21 +489,47 @@ export async function deployPreview(original: NodeJS.ProcessEnv): Promise<void> 
 						verifyPreviewClaudePaseoTarget(claudePaseo, lane.release, kube, helm);
 					};
 				})();
-				if (claudePaseo) {
-					checkCandidate();
+				const checkCandidateApp = async () => {
 					const { loadAppSourceModule } = await import(pathToFileURL(join(checkout, "deploy/ack/app-executor.ts")).href);
 					await loadAppSourceModule(app.root, "packages/model-catalog/dist/index.mjs", ["readClaudePaseoCandidateBindingV1"], "PREVIEW_APP_SOURCE_UNSUPPORTED");
+					await loadAppSourceModule(app.root, "packages/contracts/dist/runtime/index.mjs", ["parsePreviewCandidateDecisionRequestV1"], "PREVIEW_APP_SOURCE_UNSUPPORTED");
+				};
+				if (claudePaseo) {
+					checkCandidate();
+					await checkCandidateApp();
 				} else if (candidatePresent) logsReady = !recovery;
 				const { applyPreviewHelm } = await import(pathToFileURL(join(checkout, "deploy/ack/preview-helm-write.ts")).href);
-				const readRollout = (revision: number) => {
+				const readRollout = ({ revision, verificationRun = writer }: Awaited<ReturnType<typeof applyPreviewHelm>>) => {
 					const after = previewStatus("status", env);
 					assert("state" in after && after.state === "deployed" && after.slot === inputs.slot && after.sourceSha === inputs.sourceSha &&
 						after.branchSha256 === branchHash(inputs.branch) && after.revision === revision && (after.verificationRun ?? after.sourceRun) ===
-						"https://github.com/" + repository + "/actions/runs/" + original.GITHUB_RUN_ID + "/attempts/" + original.GITHUB_RUN_ATTEMPT,
+						"https://github.com/" + repository + "/actions/runs/" + verificationRun.runId + "/attempts/" + verificationRun.attempt,
 						"PREVIEW_DEPLOYMENT_NOT_VERIFIED");
 					result.revision = after.revision;
 					result.sourceSha = after.sourceSha;
 				};
+				const installedUid = claudePaseo?.claudePaseo.namespaceUid;
+				const pendingAdoption = installedUid && readPendingPreviewCandidateAdoption(namespace, installedUid, kube, true);
+				if (pendingAdoption && claudePaseo) {
+					assert(!inputs.replace && !inputs.recovery && !browserSite, "PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE");
+					checkCandidate();
+					const { claudePaseoScopeIdentityPayloadV1 } =
+						await import(pathToFileURL(join(checkout, "packages/contracts/src/runtime/browser-release-adoption.ts")).href);
+					const { claudePaseo: candidate, ...scope } = claudePaseo;
+					verifyPreviewCandidatePlanScope(pendingAdoption.plan, {
+						scope: claudePaseo, scopePayload: claudePaseoScopeIdentityPayloadV1(candidate, scope),
+					});
+					network ??= networkPolicyEnvironment(laneRoot, inputs.slot);
+					Object.assign(env, network);
+					const uid = claudePaseo.claudePaseo.namespaceUid;
+					restorePreviewMaterial(slot, uid);
+					checkCandidate();
+					logsReady = true;
+					readRollout(await applyPreviewHelm({ slot, env, work, namespaceUid: uid, approved, kube, helm, log: fd,
+						assertMaterialsCurrent, assertCandidateMaterialsCurrent: checkCandidate, checkCandidateApp }));
+					result.passed = true;
+					return;
+				}
 				const { readPendingClaudePaseoWithdrawal } = await import(pathToFileURL(join(checkout, "deploy/ack/preview-claude-paseo-withdrawal.ts")).href);
 				const pendingWithdrawal = inputs.slot !== "p1" && liveUid() && readPendingClaudePaseoWithdrawal(namespace, kube);
 				if (pendingWithdrawal) {
@@ -514,8 +541,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv): Promise<void> 
 					assertMaterialsCurrent?.();
 					assertEvidenceCurrent();
 					logsReady = true;
-					const rollout = await applyPreviewHelm({ slot, env, work, namespaceUid: uid, approved, kube, helm, log: fd, assertMaterialsCurrent });
-					readRollout(rollout.revision);
+					readRollout(await applyPreviewHelm({ slot, env, work, namespaceUid: uid, approved, kube, helm, log: fd, assertMaterialsCurrent, checkCandidateApp }));
 					result.passed = true;
 					return;
 				}
@@ -567,8 +593,8 @@ export async function deployPreview(original: NodeJS.ProcessEnv): Promise<void> 
 				assert(fixtureUid === undefined || fixtureUid === uid, "PREVIEW_BROWSER_SITE_INVALID");
 				assertEvidenceCurrent();
 				persistPreviewMaterial(slot, prepared);
-				const rollout = await applyPreviewHelm({ slot, env, work, namespaceUid: uid, approved, kube, helm, log: fd, browserSite, assertMaterialsCurrent, recovery: inputs.recovery });
-				readRollout(rollout.revision);
+				readRollout(await applyPreviewHelm({ slot, env, work, namespaceUid: uid, approved, kube, helm, log: fd, browserSite, assertMaterialsCurrent,
+					assertCandidateMaterialsCurrent: claudePaseo ? checkCandidate : undefined, checkCandidateApp, recovery: inputs.recovery }));
 			}
 		}
 		result.passed = true;

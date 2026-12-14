@@ -2528,12 +2528,13 @@ export function createProductionSessionSandboxReceiverV1(
 		workload.policy.executorInstanceStartupApprovals === undefined
 	)
 		throw new Error("WORKER_EXECUTOR_V2_APPROVALS_REQUIRED");
-	const adapter = createSessionSandboxWorkloadAdapterV1({
+	const adapterOptions = {
 		fetch: workload.fetch,
 		client: workload.client,
 		executorIdentityIssuer: options.executorIdentityIssuer,
 		connectionPublicationProofKey: options.serviceToken,
-	});
+	};
+	const defaultAdapter = createSessionSandboxWorkloadAdapterV1(adapterOptions);
 	const allocationFor = createSessionSandboxAllocationResolverV1(
 		workload,
 		options,
@@ -2554,8 +2555,39 @@ export function createProductionSessionSandboxReceiverV1(
 		readExecutorRetirement?: () => Promise<boolean>,
 		executorInstances?: ExecutorInstanceLedgerV2,
 		observeVolumeUsage?: (event: OperationalEvent) => void,
+		beforeCandidateWrite?: () => void,
 	): Promise<SessionSandboxObservationV1> => {
 		signal.throwIfAborted();
+		const client = workload.client;
+		const adapter = beforeCandidateWrite
+			? createSessionSandboxWorkloadAdapterV1({
+					...adapterOptions,
+					client: {
+						namespace: client.namespace,
+						read: client.read.bind(client),
+						readMetadata: client.readMetadata?.bind(client),
+						list: client.list.bind(client),
+						create(object) {
+							beforeCandidateWrite();
+							return client.create(object);
+						},
+						replace(object) {
+							beforeCandidateWrite();
+							return client.replace(object);
+						},
+						delete(object) {
+							beforeCandidateWrite();
+							return client.delete(object);
+						},
+						deleteResult:
+							client.deleteResult &&
+							((object) => {
+								beforeCandidateWrite();
+								return client.deleteResult!(object);
+							}),
+					},
+				})
+			: defaultAdapter;
 		if (claim.execution !== null)
 			throw new Error("Sandbox reconcile has no execution");
 		if (claim.purpose === "drain") {

@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { createHash } from "node:crypto";
 import type { PreviewSlot } from "./preview-slot.ts";
 
@@ -558,4 +559,18 @@ export function installationObjects(profile: GuardProfile, sourceData: Fields, n
 			binding(inventory, namespace, writer),
 		].map(object => ({ ...object, metadata: meta(inventory, namespace, { [inventoryNamespace]: namespaceUid }) })) : []),
 	];
+}
+
+export function previewInputPolicyContents(object: KubeObject) {
+	const { metadata, status, ...payload } = structuredClone(object);
+	const match = payload.spec?.matchConstraints;
+	if (match?.matchPolicy === "Equivalent") delete match.matchPolicy;
+	for (const rule of match?.resourceRules ?? []) if (rule.scope === "*") delete rule.scope;
+	if (payload.spec) {
+		for (const field of ["namespaceSelector", "objectSelector"] as const) {
+			const constraints = match as Record<string, unknown> | undefined;
+			if (constraints?.[field] && isDeepStrictEqual(constraints[field], {})) delete constraints[field];
+		}
+	}
+	return payload;
 }

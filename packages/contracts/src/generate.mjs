@@ -193,6 +193,9 @@ import {
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const command = process.argv[2];
 const rootOption = process.argv.indexOf("--root");
+
+import { previewCandidateDecisionOpenApiPathsV1 } from "./runtime/preview-candidate-decision.ts";
+
 const artifactRoot =
 	rootOption === -1
 		? resolve(packageRoot, "artifacts")
@@ -216,6 +219,10 @@ const artifactPaths = {
 	browserCapabilityJsonSchema: resolve(
 		artifactRoot,
 		"json-schema/browser-capability.v1.schema.json",
+	),
+	previewCandidateDecisionOpenapi: resolve(
+		artifactRoot,
+		"openapi/preview-candidate-decision.v1.openapi.json",
 	),
 	browserCapabilityOpenapi: resolve(
 		artifactRoot,
@@ -1188,6 +1195,20 @@ function buildArtifacts() {
 				BrowserCapabilityProjectionV1: BrowserCapabilityProjectionV1Schema,
 				BrowserCapabilityProvenanceV1: BrowserCapabilityProvenanceV1Schema,
 				BrowserCapabilityUnavailableV1: BrowserCapabilityUnavailableV1Schema,
+			},
+		}),
+		previewCandidateDecisionOpenapi: createDocument({
+			openapi: "3.1.0",
+			info: {
+				title: "Agent Infra Preview Candidate Decision",
+				version: "1.0.0",
+			},
+			security: [{ PreviewCandidateApiBearer: [] }],
+			paths: previewCandidateDecisionOpenApiPathsV1,
+			components: {
+				securitySchemes: {
+					PreviewCandidateApiBearer: { type: "http", scheme: "bearer" },
+				},
 			},
 		}),
 		browserCapabilityOpenapi: createDocument({

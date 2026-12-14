@@ -17,6 +17,11 @@ import { appSourceModules } from "../deploy/ack/app-executor.ts";
 import { fencePreviewNamespace } from "../deploy/ack/preview-namespace-fence.ts";
 import { admitPreviewRecovery } from "../deploy/ack/preview-recovery.ts";
 import { previewRecoveryBinding } from "../deploy/ack/preview-recovery-input.ts";
+import { claudePaseoScopeIdentityPayloadV1 } from "../packages/contracts/src/runtime/browser-release-adoption.ts";
+import {
+	previewCandidateReceiptDigest,
+	writePreviewCandidateDecisionsV1,
+} from "../packages/model-catalog/src/preview-candidate-adoption.ts";
 import { writeNetworkPolicyEvidence } from "./support/networkpolicy-evidence.mjs";
 
 const encode = (value) => Buffer.from(value).toString("base64");
@@ -518,26 +523,28 @@ test("the real preview CLI rechecks recovery before the original first write and
 		Buffer.from(
 			typeof value === "string" ? value : JSON.stringify(value),
 		).toString("base64");
-	const contents = gzipSync(
-		JSON.stringify(
-			Object.fromEntries(
-				Object.entries({
-					"values-p2.yaml": "{}",
-					"values-generic-chart-p2.yaml": "{}",
-					"environments/p2/lane.json": lane,
-					"environments/p2/certificate.json": {
-						publicOrigin: "https://p2.example.test",
-						ingress: { host: "p2.example.test" },
-					},
-					"environments/p2/deploy-access.yaml": deployer,
-					"environments/p2/status-access.yaml": statusAccess,
-					".secrets/p2/secrets.json": {},
-					".secrets/p2/material/installation.json": f.material,
-					".secrets/p2/evidence.json": readFileSync(evidence, "utf8"),
-				}).map(([key, value]) => [key, enc(value)]),
+	const archive = (extra = {}) =>
+		gzipSync(
+			JSON.stringify(
+				Object.fromEntries(
+					Object.entries({
+						"values-p2.yaml": "{}",
+						"values-generic-chart-p2.yaml": "{}",
+						"environments/p2/lane.json": lane,
+						"environments/p2/certificate.json": {
+							publicOrigin: "https://p2.example.test",
+							ingress: { host: "p2.example.test" },
+						},
+						"environments/p2/deploy-access.yaml": deployer,
+						"environments/p2/status-access.yaml": statusAccess,
+						".secrets/p2/secrets.json": {},
+						".secrets/p2/material/installation.json": f.material,
+						".secrets/p2/evidence.json": readFileSync(evidence, "utf8"),
+						...extra,
+					}).map(([key, value]) => [key, enc(value)]),
+				),
 			),
-		),
-	);
+		);
 	const digest = (value) => createHash("sha256").update(value).digest("hex");
 	const historicMain = "f".repeat(40);
 	const historicSource = "d".repeat(40);
@@ -622,6 +629,88 @@ test("the real preview CLI rechecks recovery before the original first write and
 		// #5442: the App source is checked against main before the executor is chosen.
 		[`compare/${inputs.source_sha}...main`]: { status: "ahead" },
 	};
+	const declaration = {
+		schemaVersion: 1,
+		capabilityVersion: 1,
+		operations: ["navigate"],
+		policy: {
+			allowedOrigins: [],
+			maxContexts: 1,
+			maxTabs: 1,
+			maxPages: 1,
+			maxViewportWidth: 320,
+			maxViewportHeight: 240,
+			maxConcurrentActions: 1,
+			maxDownloads: 0,
+			maxDownloadBytes: 0,
+			maxUploadBytes: 0,
+			maxScreenshotBytes: 0,
+			maxBrowserDurationMs: 1000,
+			maxRetainedProfileBytes: 0,
+			navigationTimeoutMs: 100,
+			actionTimeoutMs: 100,
+			requireSideEffectConfirmation: true,
+			allowUserHandoff: false,
+		},
+	};
+	const terms = {
+		schemaVersion: 1,
+		namespace,
+		source: inputs.source_sha,
+		releaseRun: 981,
+		attempt: 3,
+		validUntil: Date.now() + 120_000,
+		userIds: ["fixture-user"],
+	};
+	const target = {
+		slot: "p2",
+		clusterUid,
+		namespaceUid,
+		installationId,
+		agentId: "agent-1",
+		configurationRevision: 8,
+		templateId: "claude",
+		transport: "paseo-sdk-pod",
+		imageDigest: "sha256:" + digest("model"),
+		browserDeclarationSha256: digest(JSON.stringify(declaration)),
+	};
+	const planWriter = { runId: "981", attempt: "3" };
+	const verifier = { runId: "982", attempt: "1" };
+	const adoptionPlan = {
+		plan: planWriter,
+		slot: "p2",
+		namespaceUid,
+		installationId,
+		source: inputs.source_sha,
+		scopeSha256: digest(claudePaseoScopeIdentityPayloadV1(target, terms)),
+		validUntil: terms.validUntil,
+		bindingSha256: digest("binding"),
+		archiveSha256: digest("archive"),
+	};
+	const role = {
+		image: "registry.example/image@sha256:" + digest("image"),
+		assemblySha256: digest("assembly"),
+		configurationUid: installationId,
+	};
+	const receipt = {
+		...adoptionPlan,
+		schemaVersion: 1,
+		namespace,
+		clusterUid,
+		markerUid,
+		release: "agent-infra",
+		revision: 1,
+		agentId: target.agentId,
+		configurationRevision: 8,
+		runtimeRevision: 7,
+		imageDigest: target.imageDigest,
+		manifestSha256: digest("manifest"),
+		installed: planWriter,
+		verified: verifier,
+		scopeRelease: planWriter,
+		api: role,
+		worker: role,
+	};
 	for (const [mode, error, reads] of [
 		["ordinary", "PREVIEW_SLOT_HISTORY_INVALID", 0],
 		["occupied", "PREVIEW_RECOVERY_OCCUPIED", 1],
@@ -651,9 +740,61 @@ test("the real preview CLI rechecks recovery before the original first write and
 		["lost-committed", "", 2],
 		["lost-unreadable", "PREVIEW_RECOVERY_FIRST_WRITE_UNKNOWN", 2],
 		["lost-mismatch", "PREVIEW_RECOVERY_FIRST_WRITE_UNKNOWN", 2],
+		...["before-helm", "after-helm", "verified", "open"].map((stage) => [
+			"candidate-" + stage,
+			"",
+			0,
+		]),
+		["candidate-changed-scope", "PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE", 0],
+		["candidate-old-app", "PREVIEW_APP_SOURCE_UNSUPPORTED", 0],
+		["candidate-no-scope", "PREVIEW_SLOT_HISTORY_INVALID", 0],
 	]) {
 		const params = { ...inputs };
-		if (mode === "ordinary") delete params.recovery_target;
+		const adoption = mode.startsWith("candidate-");
+		const verified = mode === "candidate-verified" || mode === "candidate-open";
+		const candidateScope =
+			adoption && mode !== "candidate-no-scope"
+				? {
+						...terms,
+						claudePaseo: target,
+						...(mode === "candidate-changed-scope"
+							? { userIds: ["another-user"] }
+							: {}),
+					}
+				: undefined;
+		if (mode === "ordinary" || adoption) delete params.recovery_target;
+		if (candidateScope)
+			params.browser_declaration = JSON.stringify(declaration);
+		const contents = archive(
+			adoption
+				? {
+						".secrets/p2/material/installation.json": {
+							...f.material,
+							namespaceUid,
+						},
+						...(candidateScope
+							? {
+									".secrets/p2/config/worker/browser-conformance-candidate.json":
+										candidateScope,
+								}
+							: {}),
+					}
+				: {},
+		);
+		const candidateMarker = verified
+			? {
+					...marker,
+					data: {
+						...marker.data,
+						state: encode("deployed"),
+						revision: encode("1"),
+						claudePaseoAdoption: enc(receipt),
+					},
+				}
+			: {
+					...marker,
+					data: { ...marker.data, claudePaseoPlan: enc(adoptionPlan) },
+				};
 		writeFileSync(env.GITHUB_EVENT_PATH, JSON.stringify({ inputs: params }));
 		const control = "agent-infra-preview-control";
 		const input = {
@@ -680,7 +821,25 @@ test("the real preview CLI rechecks recovery before the original first write and
 			file,
 			JSON.stringify({
 				live: currentNamespace,
-				marker,
+				marker: adoption ? candidateMarker : marker,
+				candidateScope,
+				verificationRun: verified ? verifier : undefined,
+				coordinator: verified
+					? {
+							data: writePreviewCandidateDecisionsV1({
+								gate: {
+									namespaceUid,
+									installationId,
+									markerUid,
+									markerVersion: marker.metadata.resourceVersion,
+									receiptSha256: previewCandidateReceiptDigest(receipt),
+									scopeSha256: receipt.scopeSha256,
+								},
+								open: mode === "candidate-open",
+								decisions: {},
+							}),
+						}
+					: undefined,
 				installation: f.replies.get(`/api/v1/namespaces/${namespace}/secrets`)
 					.items[1],
 				input,
@@ -737,6 +896,25 @@ test("the real preview CLI rechecks recovery before the original first write and
 				["apply", "patch"].includes(row.operation) ||
 				(row.operation === "create" && row.kind !== "--dry-run=client"),
 		);
+		if (adoption) {
+			assert.equal(
+				trace.some((row) => row.adoptionContinuation),
+				!error,
+				mode,
+			);
+			assert.equal(
+				writes.some(
+					(row) => row.operation === "patch" || row.operation === "apply",
+				),
+				false,
+				mode,
+			);
+			const receipt = JSON.parse(run.stdout.trim().split("\n").at(-1));
+			assert.equal(receipt.passed, !error, mode);
+			if (!error) assert.equal(receipt.revision, 1, mode);
+			continue;
+		}
+
 		const hold = trace.findIndex((row) => row.fence === "hold");
 		const receipts = run.stdout
 			.trim()

@@ -727,6 +727,8 @@ export function createPlatformApiAssemblyInput() {
 	const productionInput: ProductionPlatformApiInputV1 = {
 		...configuredApiInput,
 		candidateAdmission,
+		candidateAgentId:
+			expectedCandidateTarget ?? apiInput.claudePaseoCandidate?.target.agentId,
 		workspaceCheckpointProfile,
 		committedModelBinding:
 			manualStandardTemplateRelease?.readCommittedModelBinding ??

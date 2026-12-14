@@ -9,6 +9,7 @@ import {
 import { registerHooks, syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { appSourceExports } from "../../deploy/ack/app-executor.ts";
+import { previewCandidateAdoptionCoordinator } from "../../packages/model-catalog/src/preview-candidate-adoption.ts";
 
 export function servePreviewRecovery(path) {
 	const fixture = JSON.parse(readFileSync(path));
@@ -22,6 +23,9 @@ export function servePreviewRecovery(path) {
 		listKinds,
 		branch,
 		candidate,
+		candidateScope,
+		coordinator,
+		verificationRun,
 		principal,
 	} = fixture;
 	const trace = (value) =>
@@ -154,6 +158,8 @@ export function servePreviewRecovery(path) {
 			}
 			if (name === "p2-deploy-input") return input;
 			if (name === "preview-slot-status") return marker;
+			if (name === previewCandidateAdoptionCoordinator)
+				return coordinator ?? "";
 			if (name === "preview-installation-material") return installation;
 			if (args.includes("--ignore-not-found") || kind === "secrets") return "";
 		}
@@ -308,14 +314,53 @@ export function servePreviewRecovery(path) {
 				join(ack, "preview-claude-paseo-withdrawal.ts"),
 				"export const readPendingClaudePaseoWithdrawal = () => undefined;",
 			);
+			if (candidateScope) {
+				writeFileSync(
+					join(ack, "app-executor.ts"),
+					mode === "candidate-old-app"
+						? 'export const loadAppSourceModule = () => { throw new Error("PREVIEW_APP_SOURCE_UNSUPPORTED"); };'
+						: "export const loadAppSourceModule = () => ({});",
+				);
+				writeFileSync(
+					join(ack, "preview-render-values.ts"),
+					"export const readPreviewClaudePaseoCandidate = () => (" +
+						JSON.stringify(candidateScope) +
+						");",
+				);
+				writeFileSync(
+					join(ack, "preview-verify.ts"),
+					"export const verifyPreviewClaudePaseoTarget = () => 7;",
+				);
+				const contracts = join(dir, "packages/contracts/src/runtime");
+				mkdirSync(contracts, { recursive: true });
+				for (const filename of [
+					"browser-capability.ts",
+					"browser-release-adoption.ts",
+				]) {
+					const target = new URL(
+						"../../packages/contracts/src/runtime/" + filename,
+						import.meta.url,
+					);
+					writeFileSync(
+						join(contracts, filename),
+						`export * from "${target.href}";`,
+					);
+				}
+			}
+
 			writeFileSync(
 				join(ack, "preview-helm-write.ts"),
 				`export { applyPreviewHelm } from "${import.meta.url}";`,
 			);
 		},
-		helm({ recovery, namespaceUid, env }) {
+		helm({ recovery, namespaceUid, env, assertCandidateMaterialsCurrent }) {
 			trace({ helm: recovery, namespaceUid, marker: marker.data });
 			assert.equal(namespaceUid, live.metadata.uid);
+			if (candidateScope) {
+				assert.equal(typeof assertCandidateMaterialsCurrent, "function");
+				assertCandidateMaterialsCurrent();
+				trace({ adoptionContinuation: true });
+			}
 			marker.metadata.resourceVersion = "125";
 			const published = {
 				state: "deployed",
@@ -324,8 +369,11 @@ export function servePreviewRecovery(path) {
 				namespaceUid,
 				branch,
 				sourceSha: candidate,
-				runId: env.GITHUB_RUN_ID,
-				attempt: env.GITHUB_RUN_ATTEMPT,
+				runId: verificationRun?.runId ?? env.GITHUB_RUN_ID,
+				attempt: verificationRun?.attempt ?? env.GITHUB_RUN_ATTEMPT,
+				...(verificationRun
+					? { installedRunId: "981", installedAttempt: "3" }
+					: {}),
 			};
 			marker.data = Object.fromEntries(
 				Object.entries(published).map(([name, val]) => [
@@ -333,7 +381,7 @@ export function servePreviewRecovery(path) {
 					Buffer.from(val).toString("base64"),
 				]),
 			);
-			return { revision: 1 };
+			return { revision: 1, verificationRun };
 		},
 	};
 }

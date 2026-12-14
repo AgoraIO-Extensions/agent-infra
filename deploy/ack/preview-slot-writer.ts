@@ -191,9 +191,19 @@ export function updateSlot(phase: string, namespace: string, release: string, en
 		if (phase === "adoption-resume") {
 			const plan = parsePreviewCandidatePlan(env.AGENT_INFRA_PREVIEW_CANDIDATE_PLAN ?? "");
 			if (expectedVersion || state !== "changing" ||
+				env.AGENT_INFRA_PREVIEW_ADOPTION_MARKER_UID !== uid || env.AGENT_INFRA_PREVIEW_ADOPTION_MARKER_VERSION !== version ||
 				!isDeepStrictEqual(plan, parsePreviewCandidatePlan(storedPlan)) ||
 				plan.slot !== selected || plan.namespaceUid !== expectedUid ||
 				plan.source !== inputs?.source_sha || plan.validUntil <= Date.now()) throw new Error();
+			if (env.AGENT_INFRA_PREVIEW_CANDIDATE_RESUME_INSTALL === "true") {
+				const installation = plan.installation;
+				const rows: { revision: number; status: string }[] = JSON.parse(client("helm", ["history", release, "-n", namespace, "--max", "10", "-o", "json"]));
+				if (!installation || rows.filter(row => row.status === "deployed").length !== 1 ||
+					!rows.some(row => row.status === "deployed" && row.revision === installation.priorRevision) ||
+					rows.some(row => !Number.isSafeInteger(row.revision) || row.revision > installation.priorRevision)) throw new Error();
+				return patch({ state: "changing", ...writer, freshDestroy: "false",
+					[previewCandidatePlanKey]: JSON.stringify({ ...plan, installation: { ...installation, writer } }) });
+			}
 			return patch({ state: "changing", ...writer, freshDestroy: "false" });
 		}
 		if (phase === "withdrawal-resume") {
@@ -255,6 +265,7 @@ export function updateSlot(phase: string, namespace: string, release: string, en
 				const plan = parsePreviewCandidatePlan(rawPlan);
 				if (request || storedPlan || plan.namespaceUid !== expectedUid || plan.slot !== selected ||
 					plan.source !== inputs?.source_sha || !isDeepStrictEqual(plan.plan, writer) ||
+					(plan.installation && !isDeepStrictEqual(plan.installation.writer, writer)) ||
 					plan.validUntil <= Date.now()) throw new Error();
 			}
 			return patch({ state: "changing", ...writer, ...(request ? { claudePaseoWithdrawal: request } : {}),
@@ -293,7 +304,7 @@ export function updateSlot(phase: string, namespace: string, release: string, en
 				env.AGENT_INFRA_PREVIEW_WITHDRAWAL_HOSTS !== withdrawal.hostSet)) throw new Error();
 			const adoptionPlan = storedPlan ? parsePreviewCandidatePlan(storedPlan) : undefined;
 			if (adoptionPlan && !candidate) throw new Error();
-			if (!expectedVersion || revision !== verifiedRevision || !isDeepStrictEqual(installedWriter, withdrawal?.installationWriter ?? withdrawal?.writer ?? adoptionPlan?.plan ?? writer) ||
+			if (!expectedVersion || revision !== verifiedRevision || !isDeepStrictEqual(installedWriter, withdrawal?.installationWriter ?? withdrawal?.writer ?? adoptionPlan?.installation?.writer ?? adoptionPlan?.plan ?? writer) ||
 				source.branch !== inputs?.branch || source.sourceSha !== inputs?.source_sha) throw new Error();
 		} else {
 			// Helm can leave a newly installed but unverified revision as deployed. Only an exact prior release can recover.

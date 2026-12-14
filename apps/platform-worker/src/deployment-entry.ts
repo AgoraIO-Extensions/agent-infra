@@ -7,18 +7,19 @@ import {
 } from "@agent-infra/contracts/files";
 import {
 	ClaudePaseoCandidateTargetV1Schema,
+	previewCandidateDecisionPath,
 	RuntimeOAuthConfigurationV1Schema,
 } from "@agent-infra/contracts/runtime";
 import { resolveCurrentTaskUserV1 } from "@agent-infra/identity";
 import { bindStandardTemplateRegistryDeploymentV1 } from "@agent-infra/image-registry/deployment";
 import type { AgentDefaultRelayKeyEndpointPolicyV1 } from "@agent-infra/model-catalog";
 import {
-	previewCandidateDecisionPath,
 	previewCandidateDecisionTokenFile,
 	previewCandidateSha256,
 } from "@agent-infra/model-catalog";
 import { requireEvaluationObjectStorageV1 } from "@agent-infra/object-storage";
 import {
+	ConversationRuntimeHostError,
 	captureConnectionConsumerRegistrationPolicyV1,
 	ordinaryWorkerCapacitySha256V1,
 	parseEvaluationExperimentPolicyV1,
@@ -1291,8 +1292,17 @@ async function createPreparedOwning(
 					)
 						throw new Error("PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE");
 					const owner = candidateAdoption.localOwner(operation);
-					await candidateAdoption.acquire(owner);
-					return () => candidateAdoption.release(owner);
+					const { receipt } = await candidateAdoption.acquire(owner);
+					return Object.assign(() => candidateAdoption.release(owner), {
+						assertCurrent() {
+							if (receipt.validUntil <= Date.now())
+								throw new ConversationRuntimeHostError(
+									"RUNTIME_CANDIDATE_RENEWAL_REVOKED",
+									true,
+									{ notSent: true },
+								);
+						},
+					});
 				}
 			: undefined;
 
@@ -1385,6 +1395,7 @@ async function createPreparedOwning(
 			? () => (directoryClosing ??= employeeAuthority.close())
 			: undefined;
 	const wecomDeployment = createWecomDeploymentCoordinatorV1({
+		candidateAgentId: expectedCandidateTarget ?? candidate?.target.agentId,
 		databaseUrl: workload.databaseUrl,
 		configuration: wecom,
 		confirmSavedPersonalRelayKey: savedPersonalKeyConfirmation?.confirm,

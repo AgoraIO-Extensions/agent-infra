@@ -5,11 +5,74 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { parseAllDocuments } from "yaml";
 import { compareChartManifestsV1 } from "../deploy/ack/compare-chart.ts";
+import { verifyClaudePaseoRoleProjection } from "../deploy/ack/preview-chart.ts";
+import { previewCandidateRoleAssemblyV1 } from "../packages/model-catalog/src/preview-candidate-adoption.ts";
 import { productionChartValues } from "./fixtures/ack-chart-values.ts";
 import { renderAckChart } from "./support/ack-chart.ts";
 
 const b64 = (value: string) => Buffer.from(value).toString("base64");
 const image = `registry.example.test/image@sha256:${"a".repeat(64)}`;
+
+test("candidate adoption reads the distinct role configuration mounts from the rendered chart", () => {
+	const fixture = productionChartValues();
+	const binding = b64("synthetic candidate binding");
+	const scope = b64("synthetic Worker Scope");
+	const values = {
+		...fixture,
+		configuration: {
+			...fixture.configuration,
+			api: {
+				...fixture.configuration.api,
+				"claude-paseo-candidate-binding.json": binding,
+			},
+			worker: {
+				...fixture.configuration.worker,
+				"claude-paseo-candidate-binding.json": binding,
+				"browser-conformance-candidate.json": scope,
+			},
+		},
+		worker: { nativeMetadataGateway: { enabled: true } },
+	};
+	const documents = render(values);
+	verifyClaudePaseoRoleProjection(documents, binding, scope);
+	for (const role of ["api", "worker"] as const) {
+		const name = `platform-${role}` as const;
+		const pod = documents.find(
+			(object) =>
+				object.kind === "Deployment" &&
+				object.metadata.name === `agent-infra-${role}`,
+		).spec.template;
+		const mount = previewCandidateRoleAssemblyV1(pod, name);
+		assert.ok(
+			mount.configurationSecret.startsWith(`agent-infra-${role}-configuration`),
+		);
+		const main = pod.spec.containers.find(
+			(container: { name: string }) => container.name === name,
+		);
+		const projection = main.volumeMounts.find(
+			(entry: { name: string; subPath?: string }) =>
+				entry.name === `${role}-configuration` && !entry.subPath,
+		);
+		projection.mountPath =
+			role === "api" ? "/var/run/agent-infra/deployment" : "/app/deployment";
+		assert.throws(
+			() => previewCandidateRoleAssemblyV1(pod, name),
+			/PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE/u,
+		);
+	}
+	assert.throws(
+		() =>
+			verifyClaudePaseoRoleProjection(
+				render({
+					...values,
+					worker: { nativeMetadataGateway: { enabled: false } },
+				}),
+				binding,
+				scope,
+			),
+		/PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID/u,
+	);
+});
 
 test("private production inputs equal the frozen live release, including hooks", {
 	skip:

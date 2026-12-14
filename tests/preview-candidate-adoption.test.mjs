@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { previewCandidateReleaseCoordinator } from "../deploy/ack/preview-candidate-adoption.ts";
+import {
+	previewCandidateReleaseCoordinator,
+	verifyPreviewCandidatePlanScope,
+	verifyPreviewCandidateRecordProtection,
+} from "../deploy/ack/preview-candidate-adoption.ts";
+import {
+	candidateMarker,
+	candidateOperations,
+} from "../deploy/ack/preview-input-guards.ts";
 import {
 	previewCandidateAdoptionCoordinator,
 	previewCandidateAdoptionMarker,
@@ -61,6 +69,89 @@ const marker = {
 		}).map(([key, value]) => [key, Buffer.from(value).toString("base64")]),
 	),
 };
+
+test("candidate policies accept server-defaulted selectors and refuse any selector that narrows protection", () => {
+	const rules = {
+		"candidate-marker": candidateMarker({ slot: "p2" }),
+		"candidate-operations": candidateOperations({ slot: "p2" }),
+	};
+	let namespaceSelector = {};
+	const read = ([, kind, target]) => {
+		const apiVersion = "admissionregistration.k8s.io/v1";
+		const metadata = { name: target, generation: 1 };
+		const rule = rules[target.slice(name.length + 1)];
+		return JSON.stringify(
+			kind === "validatingadmissionpolicy"
+				? {
+						apiVersion,
+						metadata,
+						status: {
+							observedGeneration: 1,
+							typeChecking: { expressionWarnings: [] },
+						},
+						spec: {
+							failurePolicy: "Fail",
+							...rule,
+							matchConstraints: {
+								...rule.matchConstraints,
+								namespaceSelector,
+								objectSelector: {},
+							},
+						},
+					}
+				: {
+						apiVersion,
+						metadata,
+						spec: { policyName: target, validationActions: ["Deny"] },
+					},
+		);
+	};
+	verifyPreviewCandidateRecordProtection("p2", name, read);
+	namespaceSelector = { matchLabels: { unrelated: "value" } };
+	assert.throws(
+		() => verifyPreviewCandidateRecordProtection("p2", name, read),
+		/PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE/u,
+	);
+});
+
+test("a pending plan requires the same current trusted Scope before any recovery stage", () => {
+	const scopePayload = JSON.stringify({ allowed: ["original"] });
+	const candidate = {
+		claudePaseo: { namespaceUid: uid, installationId: uid },
+		source: receipt.source,
+		validUntil: 5000,
+	};
+	const plan = {
+		...receipt,
+		scopeSha256: previewCandidateSha256(scopePayload),
+	};
+	verifyPreviewCandidatePlanScope(
+		plan,
+		{ scope: candidate, scopePayload },
+		4999,
+	);
+	for (const [current, raw, instant] of [
+		[candidate, scopePayload, 5000],
+		[candidate, JSON.stringify({ allowed: ["changed"] }), 4999],
+		[
+			{
+				...candidate,
+				claudePaseo: { ...candidate.claudePaseo, namespaceUid: reader },
+			},
+			scopePayload,
+			4999,
+		],
+	])
+		assert.throws(
+			() =>
+				verifyPreviewCandidatePlanScope(
+					plan,
+					{ scope: current, scopePayload: raw },
+					instant,
+				),
+			/PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE/u,
+		);
+});
 
 test("the writer closes registration and waits for the actual decision endpoint", () => {
 	let submitted;

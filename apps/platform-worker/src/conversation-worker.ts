@@ -119,6 +119,7 @@ export interface PlatformConversationWorkerOptionsV2
 			mutation: ExecutorInstanceMutationV2,
 		) => Promise<{ state: ExecutorInstanceStateV2; permit: boolean } | null>,
 		observeVolumeUsage?: (event: OperationalEvent) => void,
+		beforeCandidateWrite?: () => void,
 	) => Promise<SessionSandboxObservationV1>;
 	readonly pollIntervalMs?: number;
 	/** Discover work as soon as an outbox commit wakes the Worker (#1561);
@@ -721,7 +722,9 @@ export function createPlatformConversationWorkerV2(
 					command.command === "return_to_agent" ||
 					command.command === "confirm_side_effect";
 				if (!candidateAction || !options.holdCandidateDecision) return run();
-				let release: (() => Promise<void>) | undefined;
+				let release: Awaited<
+					ReturnType<NonNullable<typeof options.holdCandidateDecision>>
+				>;
 				try {
 					release = await options.holdCandidateDecision({
 						agentId: claim.agentId,
@@ -732,10 +735,14 @@ export function createPlatformConversationWorkerV2(
 				} catch {
 					return { outcome: "unavailable" };
 				}
-				const result = await run();
-				if (result.outcome === "accepted" || result.outcome === "replayed")
-					await release?.();
-				return result;
+				return release
+					? runtime!.withCandidateTransport(
+							release,
+							run,
+							(result) =>
+								result.outcome === "accepted" || result.outcome === "replayed",
+						)
+					: run();
 			},
 		};
 		dispatch = createConversationDispatchUseCaseV1(
@@ -1003,7 +1010,10 @@ export function createPlatformConversationWorkerV2(
 			}))
 		)
 			return;
-		let releaseCandidateDecision: (() => Promise<void>) | undefined;
+		let releaseCandidateDecision: Awaited<
+			ReturnType<NonNullable<typeof options.holdCandidateDecision>>
+		>;
+		let issuedCandidateWrite = false;
 		if (claim.purpose === "prepare" && claim.desiredState === "running") {
 			try {
 				releaseCandidateDecision = await options.holdCandidateDecision?.({
@@ -1059,6 +1069,12 @@ export function createPlatformConversationWorkerV2(
 				},
 				Math.max(100, Math.floor(leaseDurationMs / 3)),
 			);
+			try {
+				releaseCandidateDecision?.assertCurrent();
+			} catch {
+				await releaseCandidateDecision?.();
+				return;
+			}
 			observation = await options.receiveSandbox(
 				claim,
 				// Kubernetes mutations are not cancellable by the client. Keep the
@@ -1095,6 +1111,11 @@ export function createPlatformConversationWorkerV2(
 						: null;
 				},
 				observeVolumeUsage,
+				releaseCandidateDecision &&
+					(() => {
+						releaseCandidateDecision!.assertCurrent();
+						issuedCandidateWrite = true;
+					}),
 			);
 			clearInterval(renewal);
 			renewal = undefined;
@@ -1114,6 +1135,12 @@ export function createPlatformConversationWorkerV2(
 		} catch (error) {
 			reconciliationFailed = true;
 			if (renewal) clearInterval(renewal);
+			if (
+				!issuedCandidateWrite &&
+				error instanceof ConversationRuntimeHostError &&
+				error.notSent
+			)
+				await releaseCandidateDecision?.().catch(() => {});
 			// 只记录有界的类名与失败原因，不记录消息、栈或资源名（#2733）。之前这里静默吞掉，
 			// 调谐一直失败时 Worker 日志里一行都没有。
 			try {

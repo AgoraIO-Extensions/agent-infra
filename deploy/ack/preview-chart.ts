@@ -61,10 +61,13 @@ export function verifyClaudePaseoRoleProjection(
 		if (role === "api") assert(!secret?.data?.[scopeKey], invalid);
 		if (rawScope && role === "worker") assert(secret?.data?.[scopeKey] === rawScope, invalid);
 		if (!expected) continue;
-		const mount = pod?.containers?.find((entry: any) => entry.name === "platform-" + role)?.volumeMounts?.find((entry: any) =>
+		const container = pod?.containers?.find((entry: any) => entry.name === "platform-" + role);
+		const mount = container?.volumeMounts?.find((entry: any) =>
 			entry.name === name && entry.readOnly === true && !entry.subPath && !entry.subPathExpr &&
 			entry.mountPath === (role === "worker" ? "/var/run/agent-infra/deployment" : "/app/deployment"));
 		assert(mount && !volume.secret.items, invalid);
+		const uid = role === "api" ? "PLATFORM_API_NATIVE_METADATA_INSTANCE_UID" : "PLATFORM_WORKER_CANDIDATE_INSTANCE_UID";
+		assert(container.env?.some((entry: any) => entry.name === uid && entry.valueFrom?.fieldRef?.fieldPath === "metadata.uid"), invalid);
 	}
 }
 

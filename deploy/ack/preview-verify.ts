@@ -85,6 +85,16 @@ function readyRolePods(namespace: string, role: Role, kube: KubeRead) {
 		pod.status?.conditions?.some((condition: any) => condition.type === "Ready" && condition.status === "True"));
 }
 
+function candidateRolePods(namespace: string, role: Role, kube: KubeRead) {
+	const { items } = JSON.parse(kube(["get", "pods", "-n", namespace, "-l",
+		"app.kubernetes.io/name=agent-infra,app.kubernetes.io/component=" + role, "-o", "json"]));
+	return items.filter((pod: any) => {
+		assert(pod.metadata?.namespace === namespace, "PREVIEW_LIVE_CLAUDE_PASEO_MISMATCH");
+		const status = pod.status?.containerStatuses?.find((entry: any) => entry.name === role);
+		return !(["Failed", "Succeeded"].includes(pod.status?.phase) && status?.state?.terminated?.finishedAt);
+	});
+}
+
 function inspectRole(namespace: string, pod: string, role: Role, script: string, inputs: string[], kube: KubeRead) {
 	return JSON.parse(kube(["exec", "-n", namespace, pod, "-c", role,
 		"--", "node", "--input-type=module", "-e", script, ...inputs]));
@@ -187,17 +197,17 @@ export async function verifyLivePreviewClaudePaseo(
 	checkUid();
 	const assemblies: Record<string, { image: string; assemblySha256: string; configurationUid: string }> = {};
 	for (const role of ["platform-api", "platform-worker"] as const) {
-		const pods = readyRolePods(namespace, role, kube);
+		const pods = candidateRolePods(namespace, role, kube);
 		assert(pods.length > 0, invalid);
 		for (const pod of pods) {
+			assert(!pod.metadata.deletionTimestamp &&
+				pod.status?.conditions?.some((condition: any) => condition.type === "Ready" && condition.status === "True"), invalid);
 			const containers = pod.spec?.containers?.filter((container: any) => container.name === role);
 			assert(containers?.length === 1 && containers[0].image === reference(role), invalid);
 			assert(inspectRole(namespace, pod.metadata.name, role, readInstalledClaudePaseo, [role], kube) === expected, invalid);
-			const { image, assemblySha256, mounts } = previewCandidateRoleAssemblyV1(pod, role);
-			const config = mounts.find(({ mountPath }) => mountPath === "/app/deployment");
-			assert(config, invalid);
-			const secret = JSON.parse(kube(["get", "secret", config.secret, "-n", namespace, "-o", "json"]));
-			assert(secret.kind === "Secret" && secret.metadata?.name === config.secret &&
+			const { image, assemblySha256, configurationSecret } = previewCandidateRoleAssemblyV1(pod, role);
+			const secret = JSON.parse(kube(["get", "secret", configurationSecret, "-n", namespace, "-o", "json"]));
+			assert(secret.kind === "Secret" && secret.metadata?.name === configurationSecret &&
 				secret.metadata.namespace === namespace && secret.metadata.uid &&
 				!secret.metadata.deletionTimestamp && secret.immutable === true &&
 				createHash("sha256").update(Buffer.from(secret.data?.["claude-paseo-candidate-binding.json"] ?? "", "base64")).digest("hex") === expected,

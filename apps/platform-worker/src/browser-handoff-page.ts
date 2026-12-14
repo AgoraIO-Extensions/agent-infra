@@ -215,6 +215,12 @@ export function createBrowserHandoffPageReader(options: {
 						principalKind: "user",
 						operation: "browser.handoff.page",
 					});
+		try {
+			release?.assertCurrent();
+		} catch (error) {
+			await release?.();
+			throw error;
+		}
 		const grant = sign(
 			wire,
 			{
@@ -224,11 +230,23 @@ export function createBrowserHandoffPageReader(options: {
 			},
 			"browser.handoff",
 		);
+		let sent = false;
 		const result = await createWorkerRuntimeHostClientV3({
 			...live,
-			fetch: options.fetch,
-		}).browserHandoff({ ...wire, grant }, signal);
-		await release?.();
+			fetch: release
+				? (request, init) => {
+						release.assertCurrent();
+						sent = true;
+						return (options.fetch ?? fetch)(request, init);
+					}
+				: options.fetch,
+		})
+			.browserHandoff({ ...wire, grant }, signal)
+			.catch(async (error: unknown) => {
+				if (!sent) await release?.().catch(() => {});
+				throw error;
+			});
+		await release?.().catch(() => {});
 		if (
 			result.hostSessionRef !== wire.hostSessionRef ||
 			result.executionId !== input.executionId ||

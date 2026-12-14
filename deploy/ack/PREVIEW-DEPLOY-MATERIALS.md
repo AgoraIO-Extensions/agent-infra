@@ -99,7 +99,17 @@ Browser declaration schema 解析并以 JSON 序列化后的 SHA-256。选用已
 用原普通部署验证正式绑定。已受理操作沿原 Session/fence 核对。参见
 [工程 Spec §10.4](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#具名-claude-paseo-浏览器隔离候选)。
 同槽撤销使用该节规定的撤销完成证据。只提交材料或完成 Helm rollout 时，发布仍待核实。
-续办沿原安装的 namespace UID 恢复本地投影，并从原预检归档复核已安装 Worker 的容量规则。
+候选 App 必须启用 `worker.nativeMetadataGateway.enabled`。API 通过该内部网关用安装专用凭据登记决定，
+Worker 从固定标记读回部署完成回执。原始 Scope 仅挂载到 Worker，派生绑定分别挂载到 API 的
+`/app/deployment` 和 Worker 的 `/var/run/agent-infra/deployment`。部署前通过原受保护配置流程安装
+`<namespace>-candidate-marker` 和 `<namespace>-candidate-operations` 两份准入策略及同名绑定。
+前者限制完成标记写入，后者限制决定登记的关闭和更新。使用包含候选决定接口及两个读取端的 App 源码。
+
+续办继续使用普通 `deploy` 命令、原槽位、分支、App SHA 和同一仍生效的受保护 Scope。部署按
+原 namespace UID、安装与发布围栏识别原计划、实际 Helm 修订、已提交回执和登记状态，回读原预检归档。
+只有当前 Scope 和已核实证据仍匹配，才补全同一次采用。回执已发布且登记已打开时，读取原核实运行。
+回退到旧 App 前，先用支持该接口的 App 撤下候选，确认原 Host 授权失效和槽位状态 `deployed`，
+再用去掉候选材料的正常部署路径更换 App。
 槽位状态的 `sourceRun` 提供实际 Helm 安装运行，供普通验收读取该次 Prepare 制品。
 核实由后续运行完成时，槽位另保留 `verificationRun`。
 

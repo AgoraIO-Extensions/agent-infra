@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { KeyObject } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { isDeepStrictEqual } from "node:util";
@@ -155,13 +156,17 @@ export interface ConversationLegacyControlStoreV2 {
 	): Promise<ConversationLegacyControlRecoveryV2 | null>;
 }
 
+export type CandidateDecisionHoldV1 = (() => Promise<void>) & {
+	assertCurrent(): void;
+};
+
 export interface ConversationRuntimeOptionsV2 {
 	readonly holdCandidateDecision?: (input: {
 		readonly agentId: string;
 		readonly operation: string;
 		readonly principalKind: string;
 		readonly actorId: string;
-	}) => Promise<(() => Promise<void>) | undefined>;
+	}) => Promise<CandidateDecisionHoldV1 | undefined>;
 	/** Bounded drain timing; identifiers and durations only. */
 	readonly recordDrainStage?: (
 		observation: ConversationDrainStageObservationV1,
@@ -469,6 +474,18 @@ export function createConversationRuntimeV2(
 		reconnectDelayMs > 30_000
 	)
 		throw new TypeError("Conversation reconnect interval is invalid");
+	const candidateDecision = new AsyncLocalStorage<{
+		hold: CandidateDecisionHoldV1;
+		sent: boolean;
+	}>();
+	const fetchWithCandidateDeadline: typeof fetch = (input, init) => {
+		const decision = candidateDecision.getStore();
+		if (decision) {
+			decision.hold.assertCurrent();
+			decision.sent = true;
+		}
+		return (options.fetch ?? fetch)(input, init);
+	};
 	const contexts = new WeakMap<object, Context>();
 	const activeInstallations = new Map<
 		string,
@@ -481,7 +498,11 @@ export function createConversationRuntimeV2(
 	const lifetime = options.signal
 		? AbortSignal.any([controller.signal, options.signal])
 		: controller.signal;
-	const signRequest = createWorkerRuntimeGrantSignerV2(options.signing);
+	const signRuntimeRequest = createWorkerRuntimeGrantSignerV2(options.signing);
+	const signRequest: typeof signRuntimeRequest = (...args) => {
+		candidateDecision.getStore()?.hold.assertCurrent();
+		return signRuntimeRequest(...args);
+	};
 	const signV4 = createWorkerRuntimeGrantSignerV4(options.signing);
 	const installation = options.connectionInstallation;
 	const installationAuthorize = installation?.authorize;
@@ -910,7 +931,9 @@ export function createConversationRuntimeV2(
 		const client = createWorkerRuntimeHostClientV3({
 			...postTarget,
 			nativeToolTemplate,
-			fetch: options.fetch,
+			fetch: options.holdCandidateDecision
+				? fetchWithCandidateDeadline
+				: options.fetch,
 		});
 		const base = {
 			schemaVersion: 3 as const,
@@ -1216,7 +1239,9 @@ export function createConversationRuntimeV2(
 		return createWorkerRuntimeHostClientV4({
 			...prepared.target,
 			nativeToolTemplate: prepared.nativeToolTemplate,
-			fetch: options.fetch,
+			fetch: options.holdCandidateDecision
+				? fetchWithCandidateDeadline
+				: options.fetch,
 			verifyGrant: signV4.verify,
 			verifyGrantV5: signV4.verifyV5,
 			executionKeys,
@@ -1271,11 +1296,15 @@ export function createConversationRuntimeV2(
 		if (!keys || !decryptor) unavailable("RUNTIME_KEY_UNAVAILABLE");
 		return createWorkerRuntimeHostClientV6({
 			...prepared.target,
-			fetch: options.fetch,
+			fetch: options.holdCandidateDecision
+				? fetchWithCandidateDeadline
+				: options.fetch,
 			executionKeys: keys,
 			decryptor,
-			signGrant: (request, authorizationRecordId) =>
-				signV4.signV6(request, authorizationRecordId),
+			signGrant: (request, authorizationRecordId) => {
+				candidateDecision.getStore()?.hold.assertCurrent();
+				return signV4.signV6(request, authorizationRecordId);
+			},
 			verifyGrant: signV4.verifyV6,
 			assertCurrentAuthorization: assertCurrent,
 		});
@@ -1285,6 +1314,7 @@ export function createConversationRuntimeV2(
 		signal: AbortSignal,
 	) {
 		const { context, state, authority, base } = prepared;
+		candidateDecision.getStore()?.hold.assertCurrent();
 		if (authority.purpose !== "business")
 			denied("TASK_AUTHORIZATION_CONTROL_ONLY");
 		const claim = context.claim;
@@ -1885,6 +1915,26 @@ export function createConversationRuntimeV2(
 			}
 		},
 	};
+	async function withCandidateTransport<T>(
+		hold: CandidateDecisionHoldV1,
+		action: () => Promise<T>,
+		completed: (result: T) => boolean,
+	): Promise<T> {
+		const decision = { hold, sent: false };
+		let result: T;
+		try {
+			result = await candidateDecision.run(decision, action);
+		} catch (error) {
+			if (!decision.sent) {
+				await hold().catch(() => {});
+				throw unsentFailure(error);
+			}
+			throw error;
+		}
+		if (!decision.sent || completed(result)) await hold().catch(() => {});
+		return result;
+	}
+
 	async function confirmCandidateDispatch<T>(
 		input: {
 			agentId: string;
@@ -1901,21 +1951,9 @@ export function createConversationRuntimeV2(
 				{ notSent: true },
 			);
 		});
-		let result: T;
-		try {
-			result = await action();
-		} catch (error) {
-			if (
-				error instanceof ConversationRuntimeHostError &&
-				error.notSent === true
-			)
-				await release?.();
-			throw error;
-		}
-		// The Host handoff ended. A failed release leaves the coordination entry
-		// for recovery but does not change the observed business result.
-		await release?.().catch(() => {});
-		return result;
+		return release
+			? withCandidateTransport(release, action, () => true)
+			: action();
 	}
 
 	const runtimeHost: ConversationRuntimeHostPortV1 = {
@@ -1953,6 +1991,7 @@ export function createConversationRuntimeV2(
 					throw unsentFailure(error);
 				});
 				const { state, authority, client, base } = prepared;
+				candidateDecision.getStore()?.hold.assertCurrent();
 				if (
 					authority.purpose === "control" &&
 					request.operation !== "turn.stop"
@@ -2242,7 +2281,12 @@ export function createConversationRuntimeV2(
 					}
 					const renewalDeadline = prepared.target.businessRenewalValidUntil;
 					if (renewalDeadline !== undefined && renewalDeadline <= Date.now())
-						denied("RUNTIME_CANDIDATE_RENEWAL_REVOKED");
+						throw new ConversationRuntimeHostError(
+							"RUNTIME_CANDIDATE_RENEWAL_REVOKED",
+							true,
+							{ notSent: true },
+						);
+					candidateDecision.getStore()?.hold.assertCurrent();
 					if (!prepared.state.hostSessionRef)
 						unavailable("RUNTIME_ACCEPTANCE_UNKNOWN");
 					const body = {
@@ -2918,6 +2962,7 @@ export function createConversationRuntimeV2(
 		runtimeHost,
 		browserHandoff,
 		browserSideEffect,
+		withCandidateTransport,
 		async close() {
 			controller.abort();
 			await Promise.allSettled([...keyDependencies]);
