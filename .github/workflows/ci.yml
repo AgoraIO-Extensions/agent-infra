@@ -1274,12 +1274,24 @@ jobs:
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
-      - name: Bootstrap Node.js on self-hosted runners
+      - name: Use cached Node.js on self-hosted runners
         if: runner.environment == 'self-hosted'
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: 24
-          package-manager-cache: false
+        shell: bash
+        run: |
+          # Match deploy/ci-runner/Dockerfile. Actions download before step conditions are evaluated.
+          version=24.23.0
+          target="/opt/hostedtoolcache/node/$version/x64"
+          node="$target/bin/node"
+          if [[ ! -d "$target" || ! -f "$target.complete" || ! -f "$node" || ! -x "$node" ]]; then
+            echo "::error::Runner Node.js cache is missing or incomplete at $target" >&2
+            exit 1
+          fi
+          actual=$("$node" --version)
+          if [[ "$actual" != "v$version" ]]; then
+            echo "::error::Runner Node.js version mismatch: expected v$version, got $actual" >&2
+            exit 1
+          fi
+          printf '%s\n' "$target/bin" >> "$GITHUB_PATH"
       - name: Summarize native validation and live Issue ownership
         env:
           GITHUB_TOKEN: ${{ github.token }}

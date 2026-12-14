@@ -6276,9 +6276,9 @@ CI 仍验证构建出的镜像、不可变 image ID、Runtime probe、Web smoke�
 #### 21.2.1 正式 lane 发布流程
 
 正式生产 lane 的 namespace/release、chart Secret 归属和迁移顺序遵循[§4.1.1 正式 Helm-native 部署单元](#411-正式-helm-native-部署单元)。
-生产发布由[生产部署执行器](SPEC-ai-native-development-workflow.md#103-生产部署执行器)执行：chart 取执行器所在受保护
-main 提交的 `deploy/ack/chart`，values 来自部署仓库的环境数据与渲染输出，分工见
-[ADR-0061](../adr/0061-keep-deploy-logic-in-this-repository.md)。执行器先完成目标 cluster、namespace
+生产发布由派单提交的执行器编排，部署 chart 取所选 App 源提交，values 来自部署仓库的环境数据与渲染输出。
+各命令加载的模块和私有入口例外见[工作流 Spec §10.3「源码传输」](SPEC-ai-native-development-workflow.md#103-生产部署执行器)，
+决策见 [ADR-0069](../adr/0069-deploy-runs-the-dispatch-executor-with-app-render-modules.md)。执行器先完成目标 cluster、namespace
 标签、release/CAS、镜像 Digest、迁移历史和 hooks 的检查，再按 [§4.1.1](#411-正式-helm-native-部署单元) 的 Helm 参数与 hooks 约束升级
 `agent-infra` release；具体用法见[生产部署执行器说明](../../deploy/ack/PRODUCTION-DEPLOY.md)。
 

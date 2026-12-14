@@ -16,8 +16,9 @@
 现场统计记为未知。Registry 扫描继续核对冷拉模板的精确引用，引用来自 Helm 渲染文本。
 发布后的实际覆盖和命中仍按下文的取证规则确认。
 
-1. 正式 `Publish images` 成功后，独立 `ACK image cache plan` workflow 校验同 run/attempt 的六镜像
-   index 回执，选择 `linux/amd64` child digest，上传不可变 cache plan artifact；workflow 不取得
+1. 正式 `Publish images` 成功后，独立 `ACK image cache plan` workflow 校验同 run/attempt 的
+   发布索引回执。回执包含六个基础镜像，可按发布版本追加 adapter、receiver，并可带稳定版本的完整 latest 晋级记录。
+   计划取六个基础镜像的 `linux/amd64` child digest，上传不可变 cache plan artifact；workflow 不取得
    云身份、Kubernetes 凭据或 registry pull secret，也不执行缓存创建或退休。受控 ACK 运维机或
    现有部署入口校验目标后消费该计划，在同一缓存池创建或复用缓存并等待 Ready。
 2. 部署入口设置 `ACK_IMAGE_CACHE_REQUIRED=true` 后，从同源 Runtime/模板 manifest 和已批准的

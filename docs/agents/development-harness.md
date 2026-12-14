@@ -28,14 +28,32 @@ node scripts/dev-preflight.mjs verify /absolute/path/to/worktree <source-sha>
 node scripts/dev-preflight.mjs plan
 ```
 
-输出包含 `sourceSha`、`required` 和 `skipped`。`skipped` 每项必须带 reason；跳过不是通过，
-receipt 只表示选择结果。命令复用仓库已有检查，不删除安全、类型、测试、构建或部署门禁。
-只改仓库脚本（`scripts/`）及其测试时，要求 `pnpm check`、针对性测试与 `pnpm test:meta`，`pnpm check-types`、`pnpm build`
-与 `pnpm smoke` 写进 `skipped`；`pnpm docker:build` 在任何改动下都写进 `skipped`，部署镜像以 CI 构建为准（见 AGENTS.md）。脚本测试按实际加载的模块判断，与文件名无关：`tests/` 下的 JavaScript
-模块加载了 `scripts/` 或 `.github/scripts/`，其余只加载 Node 内置模块、第三方包和同类测试模块，并且只被同类测试或脚本加载。
-加载工作区包、`apps/`、`packages/` 或 `deploy/` 的模块，或被应用测试加载的模块，按应用测试处理。跳过的依据是最终产物的
-依赖关系：工作区构建、类型检查和 smoke 入口都不加载这些文件；镜像的 builder 阶段随整个检出复制它们，但没有构建步骤运行
-它们，最终镜像阶段也不复制它们。
+按 receipt 的 `required` 执行检查，记录 `sourceSha` 和 `skipped` 中每项的 reason。
+跳过的项目不能作为通过证据。常用情形如下。
+
+- 改动全部是计划识别的 Markdown（`README.md`、`AGENTS.md` 以及 `.github/`、`docs/`、`deploy/` 下的 Markdown）时，
+  仅要求空白检查、Markdown lint 和链接检查，`skipped` 为空。
+- 其他改动按实际路径和依赖选择检查，并列出相应的跳过项。比如加入角色 TOML 的文档 PR，仍须运行上述三项检查，
+  receipt 同时列出应用构建和本地 Docker 构建等跳过项。
+- 只改仓库脚本及其测试时，执行 `pnpm check`、针对性测试与 `pnpm test:meta`，类型检查、构建和 smoke 列为跳过项。
+  脚本测试按实际加载的模块判断。`tests/` 下的 JavaScript 模块须加载 `scripts/` 或 `.github/scripts/`，
+  其余只加载 Node 内置模块、第三方包和同类测试模块，并且只被同类测试或脚本加载。
+  加载工作区包、`apps/`、`packages/` 或 `deploy/` 的模块，或被应用测试加载的测试，按应用测试处理。
+
+receipt 要求 Markdown 检查时，使用仓库根目录的命令。
+
+```bash
+git diff --check
+npx --yes markdownlint-cli2@0.23.2 README.md AGENTS.md ".github/**/*.md" "docs/**/*.md"
+npx --yes --package=markdown-link-check@3.15.0 -c \
+  "node .github/scripts/check-markdown-links.mjs \"\$(command -v markdown-link-check)\""
+```
+
+两条 Markdown 命令的默认路径如上。任务要求检查其他改动 Markdown 时，将相应路径纳入验证。
+其余检查按 receipt 使用仓库的 `pnpm` 脚本和 [CI 的工作流检查命令](../../.github/workflows/ci.yml)。
+
+`pnpm docker:build` 用于本地排查镜像问题。纯文档 receipt 省略该命令，其他 receipt 把它列为跳过项。
+受影响的部署镜像由 CI heavy validation 在当前 PR head 构建，PR Gate 核对其结果。
 
 本机 Node 主版本与 `.node-version` 不一致时，receipt 多一个 `node` 字段（期望与实际版本、切换方式），stderr 同时提示。
 CI 用 `.node-version` 的版本；带 `node` 字段时的本机检查结果不能记为通过，按 `node.fix` 切换版本再重跑，例如用 nvm 时：
@@ -61,7 +79,7 @@ node scripts/dev-preflight.mjs plan   # 不再带 node 字段
 ## 适用性
 
 本仓库的本地开发由人发起的主会话驱动，可派出 `.codex/agents/` 定义的四个 Codex Agent，规则见
-[AGENTS.md](../../AGENTS.md#codex-agents)。巡检为失效主会话开出的接替会话按
+[AGENTS.md](../../AGENTS.md#codex-agents)。巡检为归档、找不到或租约过期且通知积压的主会话开出的接替会话按
 [工作流 Spec §6](../architecture/SPEC-ai-native-development-workflow.md#6-本地实现与验证) 视同由人发起。外部要求后台
 implementer/merger subagent、无人值守修复或自动合并的通用 skill 仍不适用，除非负责人另行确认并更新本仓库 workflow Spec。
 
@@ -286,7 +304,9 @@ Codex 队列里（只读查询 `$CODEX_HOME/queue_1.sqlite`，不写入）时不
 `state.mjs inbox [--session <id>]` 列出某会话未读、未过期的通知，在 Codex 会话里省略时取本会话。已经排进 Codex 队列的旧消息
 由用户在 Codex Desktop 处理。
 
-负责会话失效（已归档或找不到），或 Codex 负责会话租约已过期（idle）且有超过 2 小时未读的通知（原因写「租约过期且有积压通知」），且仍负责未关闭 Issue 时，巡检先把接替请求写进 `patrol/takeover-waiting.json` 等 30 分钟：
+满足[工作流 Spec §6](../architecture/SPEC-ai-native-development-workflow.md#6-本地实现与验证) 的接替条件时，
+巡检先把请求写进 `patrol/takeover-waiting.json` 等 30 分钟。租约过期且通知积压时，原因写「租约过期且有积压通知」。
+等待期间按下列规则复查。
 其间有会话按 §5.3 认领了这些 Issue（例如用户刚开的会话执行了 `/deliver #N`），原会话不再算失效，请求随之取消。30 分钟内
 有过 §5.3 认领（交接评论或 Issue 创建）的 Issue 不进请求，认领满 30 分钟后再纳入。写入前巡检重新读取这些 Issue 的认领（不用评论缓存）与本地
 负责关系，只有读到 Issue 正文、Issue 作者的类型与 ID 和认领评论才算读到：仍全部归原会话、30 分钟内没有新认领时，才把请求移进 `patrol/takeover.json`，否则本轮继续等待；重新读取失败时
@@ -312,5 +332,6 @@ main 中的 detached checkout）的 worktree，已合入 PR 且提交一致的�
 
 PR Gate 的跳过理由见该 PR 的 GitHub Actions Summary。复现性质测试时，在对应提交使用
 `PROPERTY_SEED=<seed> node scripts/gate-properties.mjs full`。也可以用 `node tests/properties/run.mjs <样本文件>` 回放失败输入。
-用 `node deploy/release/queue-status.mjs <Actions运行编号>` 回读目标队列和候选；用 `--target <production|p1>` 查看目标为何没有推进：在跑与排队的写入、最近一次写入（accept 只核对已部署的版本，不算写入）、最近一次失败的 job、步骤和错误码（含该步骤输出中的错误码）、最近一次成功 deploy 的 Release Receipt 记下的版本与源提交（生产读 apply 回执 artifact，预览槽位读写入 job 日志末尾的回读结果；读不到时写明原因；预览槽位之后成功 destroy 时写明已销毁，destroy 开始后没有成功结束时要求用 status 回读）、镜像同步状态，以及上次成功部署后合入的 PR。发布门禁见
-[工作流 Spec §10](../architecture/SPEC-ai-native-development-workflow.md)。
+用 `node deploy/release/queue-status.mjs <Actions 运行编号>` 回读单个运行及候选。
+从 [release 第 1 步](../../.agents/skills/release/SKILL.md#1-读目标状态)查看目标队列和实际部署。
+脚本的发现文案供巡检定位，预览源按 release 第 4 步选，PR 覆盖按第 5 步逐一核对。

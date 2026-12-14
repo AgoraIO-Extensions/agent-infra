@@ -6,6 +6,29 @@
 set -euo pipefail
 
 profile=${1:-}
+gh_sha=4c806978ffce1cec70853302a56d70ac6da4f19bae7adca4e1a8ab00633dd91d
+helm_diff_sha=504e99410611daa70702362e1b10dc74929df8a912cb3f6b5d21d1ee9d0cb7d9
+if [[ "$profile" == read-plan-archives ]]; then
+	exec node "${BASH_SOURCE[0]%/*}/read-plan-deploy-tools.ts" "$gh_sha" "$helm_diff_sha"
+fi
+
+matches_archive() {
+	local file=$1 expected=$2 actual
+	[[ -f "$file" && ! -L "$file" ]] || return 1
+	actual=$(sha256sum "$file") || return 1
+	[[ "$actual" == "$expected "* ]]
+}
+
+stage_plan_archives() (
+	local directory
+	[[ -f "$gh_archive" && ! -L "$gh_archive" && -f "$helm_diff_archive" && ! -L "$helm_diff_archive" ]] || return 1
+	directory=$(mktemp -d "$RUNNER_TEMP/deploy-tool-publish-XXXXXX") || return 1
+	trap 'rm -rf -- "$directory"' EXIT
+	mv "$gh_archive" "$helm_diff_archive" "$directory" || return 1
+	printf 'directory=%s\n' "$directory" >> "$GITHUB_OUTPUT" || return 1
+	trap - EXIT
+)
+
 kubectl_limits=("")
 pnpm_limits=("")
 if [[ "$profile" == directory-tls ]]; then
@@ -22,6 +45,23 @@ if [[ "$profile" != directory-tls && "$profile" != kubectl-pnpm && "$profile" !=
 fi
 
 source "$(dirname "${BASH_SOURCE[0]}")/fetch-deploy-tool.sh"
+
+archive_dir="$tools/download"
+restore_dir=${DEPLOY_TOOL_RESTORE_DIR:-}
+restore_prefix="$RUNNER_TEMP/deploy-tool-restore-"
+if [[ -z "$profile" && "$restore_dir" == "$restore_prefix"* && "${restore_dir#"$restore_prefix"}" =~ ^[[:alnum:]]+$ && ! -L "$restore_dir" ]]; then
+	# Cleanup is best-effort and must preserve the install status.
+	trap 'rm -rf -- "$restore_dir" 2>/dev/null || printf "%s\n" "Deploy tool artifact: cleanup failed" >&2 || :' EXIT
+	if { matches_archive "$restore_dir/gh.tgz" "$gh_sha" &&
+		matches_archive "$restore_dir/helm-diff.tgz" "$helm_diff_sha"; } 2>/dev/null; then
+		archive_dir=$restore_dir
+		echo "Deploy tool artifact: hit (2 archives)"
+	else
+		echo "Deploy tool artifact: miss (staged archives invalid)"
+	fi
+fi
+gh_archive="$archive_dir/gh.tgz"
+helm_diff_archive="$archive_dir/helm-diff.tgz"
 
 fetch https://mirrors.aliyun.com/kubernetes-new/core/stable/v1.36/deb/amd64/kubectl_1.36.6-1.1_amd64.deb \
 	0588c400146c5287c40deaa007bdff8aecdf8a93d5ae0e374a99c61b76b8d83a "$tools/download/kubectl.deb" "${kubectl_limits[@]}"
@@ -41,9 +81,10 @@ fi
 if [[ "$profile" != directory-tls && "$profile" != kubectl-pnpm ]]; then
 	# GitHub release assets resume across attempts; the cluster's GitHub route can drop to ~10 KB/s (#5590).
 	github_limits=(600 0 0 8)
-	fetch https://api.github.com/repos/cli/cli/releases/assets/679195621 \
-		4c806978ffce1cec70853302a56d70ac6da4f19bae7adca4e1a8ab00633dd91d "$tools/download/gh.tgz" "${github_limits[@]}"
-	tar -xzf "$tools/download/gh.tgz" -C "$tools/bin" --strip-components=2 gh_2.103.3_linux_amd64/bin/gh
+	if [[ "$archive_dir" == "$tools/download" ]]; then
+		fetch https://api.github.com/repos/cli/cli/releases/assets/679195621 "$gh_sha" "$gh_archive" "${github_limits[@]}"
+	fi
+	tar -xzf "$gh_archive" -C "$tools/bin" --strip-components=2 gh_2.103.3_linux_amd64/bin/gh
 
 	if [[ "$profile" == receiver ]]; then
 		command -v unzip >/dev/null || { echo "Receiver artifact reader requires unzip" >&2; exit 1; }
@@ -57,9 +98,10 @@ if [[ "$profile" != directory-tls && "$profile" != kubectl-pnpm ]]; then
 		9879bf9c471cdecbbee5ee17cf1de1849b0ffd12871ea01f17ede6861d7134f5 "$tools/download/helm.tgz"
 	tar -xzf "$tools/download/helm.tgz" -C "$tools/bin" --strip-components=1 linux-amd64/helm
 
-	fetch https://api.github.com/repos/databus23/helm-diff/releases/assets/589788383 \
-		504e99410611daa70702362e1b10dc74929df8a912cb3f6b5d21d1ee9d0cb7d9 "$tools/download/helm-diff.tgz" "${github_limits[@]}"
-	tar -xzf "$tools/download/helm-diff.tgz" -C "$tools/helm-plugins" diff/plugin.yaml diff/bin/diff
+	if [[ "$archive_dir" == "$tools/download" ]]; then
+		fetch https://api.github.com/repos/databus23/helm-diff/releases/assets/589788383 "$helm_diff_sha" "$helm_diff_archive" "${github_limits[@]}"
+	fi
+	tar -xzf "$helm_diff_archive" -C "$tools/helm-plugins" diff/plugin.yaml diff/bin/diff
 fi
 
 fetch https://registry.npmmirror.com/pnpm/-/pnpm-11.20.0.tgz \
@@ -69,6 +111,9 @@ tar -xzf "$tools/download/pnpm.tgz" -C "$tools/pnpm" --strip-components=1
 printf '#!/usr/bin/env bash\nexec node %q "$@"\n' "$tools/pnpm/bin/pnpm.mjs" > "$tools/bin/pnpm"
 chmod 0755 "$tools/bin/pnpm"
 
+if [[ -z "$profile" && ${DEPLOY_TOOL_PUBLISH_ARCHIVES:-} == 1 && -n ${GITHUB_OUTPUT:-} ]]; then
+	stage_plan_archives 2>/dev/null || echo "Deploy tool artifact: miss (staging unavailable)"
+fi
 rm -rf "$tools/download"
 echo "$tools/bin" >> "${GITHUB_PATH:?}"
 if [[ "$profile" != directory-tls && "$profile" != kubectl-pnpm ]]; then

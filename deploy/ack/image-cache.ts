@@ -28,27 +28,69 @@ export function parseCachePlan(value: any): CachePlan {
 	return { schemaVersion: 1, sourceSha: value.sourceSha, platform: "linux/amd64", groups: uniqueGroups };
 }
 
+const cacheReleaseNames = [
+	"agent-runtime-host",
+	"agent-runtime-codex",
+	"agent-runtime-claude",
+	"agent-runtime-opencode",
+	"agent-runtime-pi",
+	"custom-agent-base",
+];
+const releaseOnlyNames = ["agents-anywhere-adapter", "ack-4438-receiver"];
+const releaseRepositoryPrefix = "ghcr.io/agoraio-extensions/agent-infra/";
+const versionTag = /^v[0-9]+\.[0-9]+\.[0-9]+(?:[-.][a-zA-Z0-9.-]+)?$/u;
+const stableTag = /^v[0-9]+\.[0-9]+\.[0-9]+$/u;
+
 export function planFromIndexes(lines: string, sourceSha: string): CachePlan {
 	const rows = lines.trim().split("\n").map((line) => JSON.parse(line));
-	const entries = rows.filter(entry => !entry.sourceTag);
-	assert(entries.length === 6 && (rows.length === 6 || rows.length === 12), "CACHE_RELEASE_INCOMPLETE");
-	const promotions = rows.filter(entry => entry.sourceTag);
-	assert(new Set(promotions.map(entry => entry.reference)).size === promotions.length, "CACHE_RELEASE_INCOMPLETE");
-	for (const promotion of promotions) {
-		const original = entries.find(entry => entry.reference === `${promotion.reference?.replace(/:latest$/u, "")}:${promotion.sourceTag}`);
-		assert(promotion.commitSha === sourceSha && promotion.reference?.endsWith(":latest") && original?.digest === promotion.digest && /^v[0-9]+\.[0-9]+\.[0-9]+$/u.test(promotion.sourceTag), "CACHE_PROMOTION_INVALID");
-	}
-	const names = new Set(["agent-runtime-host", "agent-runtime-codex", "agent-runtime-claude", "agent-runtime-opencode", "agent-runtime-pi", "custom-agent-base"]);
+	const entries = rows.filter((row) => !Object.hasOwn(row, "sourceTag"));
+	const promotions = rows.filter((row) => Object.hasOwn(row, "sourceTag"));
+
+	// Each historical catalog is a prefix of the publisher's current image list.
+	const additions = entries.length - cacheReleaseNames.length;
+	assert(additions >= 0 && additions <= releaseOnlyNames.length, "CACHE_RELEASE_INCOMPLETE");
+	const names = new Set([...cacheReleaseNames, ...releaseOnlyNames.slice(0, additions)]);
+	const latestDigests = new Map<string, string>();
 	const groups: string[][] = [];
+	let releaseTag: string | undefined;
+
 	for (const entry of entries) {
-		assert(entry.commitSha === sourceSha && digest.test(entry.indexDigest) && entry.digest === entry.indexDigest, "CACHE_RELEASE_SOURCE_MISMATCH");
-		const repository = entry.reference?.split(":")[0];
-		const name = repository?.split("/").at(-1);
-		assert(names.delete(name) && digest.test(entry.platformDigests?.["linux/amd64"]), "CACHE_RELEASE_INCOMPLETE");
-		assert(entry.reference === `${repository}:release-${sourceSha}` || /^v\d+\.\d+\.\d+(?:[-.][a-zA-Z0-9.-]+)?$/u.test(entry.reference.slice(repository.length + 1)), "CACHE_RELEASE_TAG_INVALID");
-		groups.push([`${repository}@${entry.platformDigests["linux/amd64"]}`]);
+		assert(entry.commitSha === sourceSha && typeof entry.indexDigest === "string" &&
+			digest.test(entry.indexDigest) && entry.digest === entry.indexDigest, "CACHE_RELEASE_SOURCE_MISMATCH");
+		assert(typeof entry.reference === "string" && entry.reference.startsWith(releaseRepositoryPrefix), "CACHE_RELEASE_INCOMPLETE");
+		const [name, tag, extra] = entry.reference.slice(releaseRepositoryPrefix.length).split(":");
+		assert(names.delete(name), "CACHE_RELEASE_INCOMPLETE");
+		assert(extra === undefined && (tag === `release-${sourceSha}` || versionTag.test(tag)), "CACHE_RELEASE_TAG_INVALID");
+		releaseTag ??= tag;
+		assert(tag === releaseTag, "CACHE_RELEASE_TAG_INVALID");
+
+		const amd64 = entry.platformDigests?.["linux/amd64"];
+		const arm64 = entry.platformDigests?.["linux/arm64"];
+		assert(typeof amd64 === "string" && digest.test(amd64) && amd64 !== entry.indexDigest, "CACHE_RELEASE_ARCH_INVALID");
+		if (arm64 !== undefined || Object.hasOwn(entry, "platforms")) {
+			assert(typeof arm64 === "string" && digest.test(arm64) && arm64 !== entry.indexDigest &&
+				arm64 !== amd64, "CACHE_RELEASE_ARCH_INVALID");
+		}
+		if (Object.hasOwn(entry, "platforms")) {
+			assert(entry.platforms?.["linux/amd64"] === amd64 &&
+				entry.platforms?.["linux/arm64"] === arm64, "CACHE_RELEASE_ARCH_INVALID");
+		}
+
+		const repository = `${releaseRepositoryPrefix}${name}`;
+		if (cacheReleaseNames.includes(name)) groups.push([`${repository}@${amd64}`]);
+		if (name !== "ack-4438-receiver") latestDigests.set(`${repository}:latest`, entry.indexDigest);
 	}
-	assert(names.size === 0, "CACHE_RELEASE_INCOMPLETE");
+
+	if (promotions.length > 0) {
+		assert(releaseTag && stableTag.test(releaseTag) && promotions.length === latestDigests.size, "CACHE_PROMOTION_INVALID");
+		for (const promotion of promotions) {
+			const indexDigest = latestDigests.get(promotion.reference);
+			assert(indexDigest && promotion.digest === indexDigest && promotion.sourceTag === releaseTag &&
+				promotion.commitSha === sourceSha, "CACHE_PROMOTION_INVALID");
+			latestDigests.delete(promotion.reference);
+		}
+	}
+
 	return parseCachePlan({ schemaVersion: 1, sourceSha, platform: "linux/amd64", groups });
 }
 
