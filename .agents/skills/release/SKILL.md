@@ -90,6 +90,14 @@ node scripts/dev-agents/state.mjs blocker list
      - 其他失败：按第 3 步排查该槽位，不部署生产。
      - p2–p5 都不空闲或都已拒绝：在回执中写明各槽位的原因，直接部署生产。
 
+  4. 派发正式生产 `deploy` 前（含同版本配置发布和预览后续做），仅用已有获准的交付记录或已有的受保护回读，
+     按[ACK Runtime 隔离预检](../../../deploy/ack/RUNTIME-PREFLIGHT.md#networkpolicy-执行证据门禁)分别核对升级目标与适用的 Helm 原子恢复目标（最近一次成功 revision）。
+     核对实际生效的回执与各方向算力、清单绑定及回执时效。升级用 `evidence.json`，恢复优先用已单配的
+     `rollback-evidence.json`，未单配则沿用升级回执并核对其是否覆盖恢复方向。仅凭历史文件同名无法确认适用，回执须匹配本次版本与方向。
+     已确认回执过期或绑定不符时，按[第 3 步](#3-排查部署链失败)处理输入问题，只修正受影响方向，保留有效方向。
+     修正后再派发，原有效期与门禁照常适用。首装无恢复版本时仅核对本次目标。材料不足或检查不适用时沿原规则派单。
+     核对沿用现有权限及 Secret 读取和脱敏输出范围，复用已有材料。正式 Plan 与 Apply 照原规则检查。
+
   ```bash
   gh workflow run deploy-production.yml -f command=deploy -f version=<vX.Y.Z>
   ```
