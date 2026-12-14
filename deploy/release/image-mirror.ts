@@ -25,6 +25,16 @@ const previewBuildJobs = new Map(previewImageNames.map((image) => [`build (${ima
 const maximumReferences = 200;
 
 type PublicationAttempt = { run: string; attempt: string };
+type MirrorOperation =
+	| { stage: "target_manifest" | "target_platform" }
+	| { stage: "mount"; source: number }
+	| { stage: "source_platform" | "copy" | "target_readback"; source: number; attempt: number };
+type CopyProgress = { elapsedMs: number; processRead: "advanced" | "unchanged" | "unavailable" };
+type ReportCopyProgress = (progress: CopyProgress) => void;
+type MirrorProgress =
+	| ({ event: "mirror_operation" } & MirrorOperation)
+	| ({ event: "mirror_copy_progress"; stage: "copy"; source: number; attempt: number } & CopyProgress);
+type ReportProgress = (name: string, progress: MirrorProgress) => void;
 export type MirrorImage = { name: string; digest: string; source: string };
 export type MirrorPlan =
 	| { schemaVersion: 1; status: "planned"; previewSlot?: PreviewSlot; previewRegistryPrefixSha256?: string; historicalScopedPreview?: true; publication?: PublicationAttempt; sourceSha?: string; images: MirrorImage[] }
@@ -40,7 +50,7 @@ export type MirrorRegistry = {
 	 */
 	platform(source: string, deadline: number): { mediaType?: string; os?: string; architecture?: string; blobs?: string[] };
 	/** The deadline uses the same clock as the mirror. */
-	copy(source: string, tag: string, pinned: string, deadline: number): Promise<void> | void;
+	copy(source: string, tag: string, pinned: string, deadline: number, reportProgress?: ReportCopyProgress): Promise<void> | void;
 	/**
 	 * Mounts a blob another repository of the destination already holds into `repository` (OCI cross-repository
 	 * mount), so the copy does not read it from the source. True only when the registry mounted it; any failure
@@ -66,6 +76,7 @@ export function manifestBlobs(bytes: Buffer | string | undefined): string[] {
 }
 export const mirrorCommandTimeoutMs = 5 * 60_000;
 const mirrorProgressPollMs = 1_000;
+const mirrorProgressReportMs = 60_000;
 const mirrorMaxBuffer = 16 * 1024 * 1024;
 export const mirrorSourceReadTimeoutMs = 60_000;
 export const mirrorSourceReadAttempts = 2;
@@ -308,7 +319,8 @@ export function parseSourcePrefixes(text: string | undefined) {
 type ReportImage = (name: string, status: "processing" | MirrorResult["status"], durationSeconds: number) => void;
 
 /** Results never carry the internal prefix, a source mirror or registry output: the receipt and summary are public. */
-export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: MirrorRegistry, now = Date.now, sources = [sourcePrefix], report?: ReportImage): Promise<MirrorReceipt> {
+export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: MirrorRegistry, now = Date.now, sources = [sourcePrefix],
+	report?: ReportImage, reportProgress?: ReportProgress): Promise<MirrorReceipt> {
 	if (plan.status === "skipped") return { schemaVersion: 1, status: "skipped", reason: plan.reason, sourceSha: plan.sourceSha, images: [] };
 	assert(plan.previewSlot === undefined || isPreviewSlot(plan.previewSlot), "MIRROR_PLAN_INVALID");
 	const destination = plan.previewSlot ? prefix + "/preview/" + plan.previewSlot : prefix;
@@ -329,7 +341,8 @@ export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: M
 	const copyDeadline = () => deadline + mountSpent;
 	let declined = 0;
 	let mounting = Boolean(registry.mount);
-	async function mountShared(blobs: string[] | undefined, repository: string) {
+	async function mountShared(blobs: string[] | undefined, repository: string, reportStart: () => void) {
+		let reported = false;
 		for (const digest of blobs ?? []) {
 			if (!mounting || !registry.mount) return;
 			const from = held.get(digest);
@@ -337,6 +350,10 @@ export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: M
 			const begin = now();
 			const limit = begin + mirrorMountBudgetMs - mountSpent;
 			if (limit <= begin) { mounting = false; return; }
+			if (!reported) {
+				reportStart();
+				reported = true;
+			}
 			try {
 				const mounted = await registry.mount(repository, digest, from, limit);
 				declined = mounted ? 0 : declined + 1;
@@ -351,17 +368,21 @@ export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: M
 	}
 	async function mirrorImage(image: MirrorImage): Promise<MirrorResult> {
 		const begin = now();
+		const reportOperation = (operation: MirrorOperation) =>
+			reportProgress?.(image.name, { event: "mirror_operation", ...operation });
 		const result = (status: MirrorResult["status"], reason?: string): MirrorResult =>
 			({ name: image.name, digest: image.digest, status, ...(reason ? { reason } : {}), durationSeconds: (now() - begin) / 1000 });
 		if (now() >= copyDeadline()) return result("failed", "MIRROR_TOTAL_TIMEOUT");
 		const target = targetReference(destination, image);
 		const repository = target.pinned.slice(0, target.pinned.lastIndexOf("@"));
+		reportOperation({ stage: "target_manifest" });
 		const existing = registry.manifest(target.pinned, copyDeadline());
 		if (now() >= copyDeadline()) return result("failed", "MIRROR_TOTAL_TIMEOUT");
 		if (existing !== undefined) {
 			if (sha256(existing) !== image.digest) return result("failed", "MIRROR_DIGEST_MISMATCH");
 			if (image.name === receiverRuntimeImageName) {
 				try {
+					reportOperation({ stage: "target_platform" });
 					const platform = registry.platform(target.pinned, copyDeadline());
 					if (now() >= copyDeadline()) return result("failed", "MIRROR_TOTAL_TIMEOUT");
 					if (!isLinuxAmd64Manifest(platform))
@@ -374,13 +395,15 @@ export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: M
 			return result("present");
 		}
 		let reason = "MIRROR_SOURCE_UNREADABLE";
-		for (const source of sources) {
+		for (const [index, source] of sources.entries()) {
 			if (now() >= copyDeadline()) return result("failed", "MIRROR_TOTAL_TIMEOUT");
+			const sourceNumber = index + 1;
 			const reference = `${source}/${image.name}@${image.digest}`;
 			let platform;
 			let sourceReadError: unknown;
 			for (let attempt = 0; attempt < mirrorSourceReadAttempts; attempt++) {
 				try {
+					reportOperation({ stage: "source_platform", source: sourceNumber, attempt: attempt + 1 });
 					platform = registry.platform(reference, copyDeadline());
 					sourceReadError = undefined;
 					break;
@@ -398,11 +421,15 @@ export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: M
 				continue;
 			}
 			if (!isLinuxAmd64Manifest(platform)) return result("failed", "MIRROR_PLATFORM_INVALID");
-			await mountShared(platform.blobs, repository);
+			await mountShared(platform.blobs, repository, () => reportOperation({ stage: "mount", source: sourceNumber }));
 			for (let attempt = 0; attempt < 3; attempt++) {
 				if (now() >= copyDeadline()) return result("failed", "MIRROR_TOTAL_TIMEOUT");
+				const sequence = { source: sourceNumber, attempt: attempt + 1 };
 				try {
-					await registry.copy(reference, target.tag, target.pinned, copyDeadline());
+					reportOperation({ stage: "copy", ...sequence });
+					await registry.copy(reference, target.tag, target.pinned, copyDeadline(),
+						reportProgress && ((progress) =>
+							reportProgress(image.name, { event: "mirror_copy_progress", stage: "copy", ...sequence, ...progress })));
 				} catch (error) {
 					if ((error instanceof Error && error.message === "MIRROR_TOTAL_TIMEOUT") ||
 						now() >= copyDeadline()) return result("failed", "MIRROR_TOTAL_TIMEOUT");
@@ -414,6 +441,7 @@ export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: M
 					break;
 				}
 				if (now() >= copyDeadline()) return result("failed", "MIRROR_TOTAL_TIMEOUT");
+				reportOperation({ stage: "target_readback", ...sequence });
 				const copied = registry.manifest(target.pinned, copyDeadline());
 				if (now() >= copyDeadline()) return result("failed", "MIRROR_TOTAL_TIMEOUT");
 				if (copied === undefined || sha256(copied) !== image.digest) return result("failed", "MIRROR_DIGEST_MISMATCH");
@@ -475,7 +503,7 @@ function command(file: string, args: string[], options: { input?: string; env?: 
 	return execFileSync(file, args, { input: options.input, env: options.env, timeout: options.timeoutMs ?? mirrorCommandTimeoutMs, maxBuffer: mirrorMaxBuffer, killSignal: "SIGKILL", stdio: ["pipe", "pipe", "pipe"] });
 }
 
-// rchar counts bytes read by crane, including socket reads. It does not count writes to its log streams.
+// rchar includes socket reads and other process read activity. It measures neither image transfer nor successful copying.
 function copyBytesRead(pid: number | undefined) {
 	if (process.platform !== "linux" || pid === undefined) return undefined;
 	try {
@@ -488,7 +516,7 @@ function copyBytesRead(pid: number | undefined) {
 }
 
 function copyWithDeadline(crane: string, source: string, tag: string, env: NodeJS.ProcessEnv,
-	deadline: number, targetHost: string, sourceHosts: string[]) {
+	deadline: number, targetHost: string, sourceHosts: string[], reportProgress?: ReportCopyProgress) {
 	return new Promise<void>((resolve, reject) => {
 		const started = performance.now();
 		let idleDeadline = started + mirrorCommandTimeoutMs;
@@ -508,6 +536,8 @@ function copyWithDeadline(crane: string, source: string, tag: string, env: NodeJ
 		});
 		child.stdin?.end();
 		let bytesRead = copyBytesRead(child.pid);
+		let reportedBytesRead = bytesRead;
+		let reportAt = started + mirrorProgressReportMs;
 
 		function checkProgress() {
 			const now = performance.now();
@@ -525,14 +555,27 @@ function copyWithDeadline(crane: string, source: string, tag: string, env: NodeJ
 				}
 				if (now >= idleDeadline) timeout = "idle";
 			}
-			if (timeout) killedForTimeout = child.kill("SIGKILL");
-			else scheduleCheck();
+			if (timeout) {
+				killedForTimeout = child.kill("SIGKILL");
+				return;
+			}
+			if (reportProgress && now >= reportAt && child.exitCode === null && child.signalCode === null) {
+				const processRead = bytesRead === undefined ? "unavailable" : bytesRead === reportedBytesRead ? "unchanged" : "advanced";
+				reportProgress({ elapsedMs: Math.floor(now - started), processRead });
+				reportedBytesRead = bytesRead;
+				reportAt = now + mirrorProgressReportMs;
+			}
+			scheduleCheck();
 		}
 
 		function scheduleCheck() {
 			const limit = Math.min(deadline, idleDeadline);
-			const delay = limit - performance.now();
-			timer = setTimeout(checkProgress, Math.ceil(bytesRead === undefined ? delay : Math.min(delay, mirrorProgressPollMs)));
+			const now = performance.now();
+			let delay = limit - now;
+			if (bytesRead !== undefined) delay = Math.min(delay, mirrorProgressPollMs);
+			else if (reportProgress && child.exitCode === null && child.signalCode === null)
+				delay = Math.min(delay, reportAt - now);
+			timer = setTimeout(checkProgress, Math.ceil(delay));
 		}
 
 		scheduleCheck();
@@ -817,15 +860,17 @@ async function copyCommand(plan: MirrorPlan, output: string) {
 				const config = JSON.parse(boundedRead(["config", source], deadline, mirrorSourceReadTimeoutMs).toString("utf8"));
 				return { mediaType: manifest.mediaType, os: config.os, architecture: config.architecture, blobs: manifestBlobs(JSON.stringify(manifest)) };
 			},
-			copy(source, tag, _pinned, deadline) {
-				return copyWithDeadline(crane, source, tag, env, deadline, prefix.split("/")[0] as string, sourceHosts);
+			copy(source, tag, _pinned, deadline, reportProgress) {
+				return copyWithDeadline(crane, source, tag, env, deadline, prefix.split("/")[0] as string, sourceHosts, reportProgress);
 			},
 			mount(repository, digest, from, deadline) {
 				return mountBlob(repository, digest, from, {
 					username: process.env.MIRROR_REGISTRY_USERNAME ?? "", password: process.env.MIRROR_REGISTRY_PASSWORD ?? "",
 				}, deadline, now);
 			},
-		}, now, sources, (name, status, durationSeconds) => console.info(JSON.stringify({ name, status, durationSeconds })));
+		}, now, sources,
+		(name, status, durationSeconds) => console.info(JSON.stringify({ name, status, durationSeconds })),
+		(name, progress) => console.info(JSON.stringify({ name, ...progress })));
 	} finally {
 		await rm(config, { recursive: true, force: true });
 	}
