@@ -8380,13 +8380,15 @@ function normalizeOperations4178(previous, current) {
 	};
 }
 
-// #4264: exact additive material endpoints and audit actions; unrelated changes remain checked.
+// #4264 and #5582 pin the material endpoints and audit actions before comparing older contracts.
 function normalizeMaterialDelivery4264(document) {
 	if (!document.openapi) return document;
 	const copy = structuredClone(document);
 	const paths = {
 		"/api/v2/applications/{applicationId}/credential-material-deliveries":
 			"2968dcd12d52924abf943953c8fbe2d9b784a441378cee11098c964c7b7ae01d",
+		"/api/v2/applications/{applicationId}/credential-material-deliveries/lookup":
+			"c019307d5d17961e5e65e402b9485e3a85d04e5efa93d0f08a82b177e02bf630",
 		"/api/v2/applications/{applicationId}/credential-material-deliveries/{attemptId}":
 			"ea3a6d6f243a1d7104dbff615b6b92dd812ecd395193bbdda60018d37e26f39c",
 		"/api/v2/applications/{applicationId}/credential-material-deliveries/{attemptId}/confirm":
