@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import {
 	mkdirSync,
@@ -7,30 +7,25 @@ import {
 	readFileSync,
 	realpathSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { createServer, request } from "node:https";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { promisify } from "node:util";
 import { gzipSync } from "node:zlib";
 import { eciPlacementFieldsV1 } from "../deploy/ack/networkpolicy-enforcement.mjs";
 import { browserOperatorKeyIdentity } from "../deploy/ack/preview-browser-operator.ts";
-import {
-	previewCommand,
-	savePreviewLog,
-} from "../deploy/ack/preview-deploy.ts";
-import {
-	publishInputs,
-	readInputs,
-} from "../deploy/ack/preview-deployment-inputs.ts";
+import { deployPreview } from "../deploy/ack/preview-deploy.ts";
+import { publishInputs } from "../deploy/ack/preview-deployment-inputs.ts";
 import {
 	recoverPreviewSourcePlacement,
 	renderPreviewSourcePlacement,
 	samplePreviewPlacement,
 } from "../deploy/ack/preview-source-placement.ts";
 import { probePreviewPlatformHealth } from "../deploy/ack/preview-source-probe.ts";
-import { samplePreviewBrowserSources } from "../deploy/ack/preview-source-run.ts";
 import {
 	bindPreviewSourceSample,
 	initiatePreviewOperatorSample,
@@ -43,6 +38,12 @@ import {
 } from "../deploy/ack/preview-source-sampling.ts";
 import { runtimeTlsFixture } from "./runtime-tls-fixture.ts";
 import { publisher } from "./support/preview-input-publisher.mjs";
+import {
+	digestOf,
+	main as executor,
+	sha as publishedSource,
+	fixture as releaseFixture,
+} from "./support/preview-release-fixture.mjs";
 
 const imageDigest = `sha256:${"a".repeat(64)}`;
 const placement = {
@@ -265,8 +266,19 @@ function fakePlacementKube(fallback) {
 				),
 			});
 		}
-		if (args[0] === "get")
-			return JSON.stringify(objects.get(kindFor[args[1]])) ?? "";
+		if (args[0] === "get") {
+			const object = objects.get(kindFor[args[1]]);
+			if (object?.kind !== "Pod") return JSON.stringify(object) ?? "";
+			const reordered = structuredClone(object);
+			reordered.spec.tolerations = reordered.spec.tolerations.map((entry) =>
+				Object.fromEntries(
+					Object.entries(entry).sort(([first], [second]) =>
+						first.localeCompare(second),
+					),
+				),
+			);
+			return JSON.stringify(reordered);
+		}
 		const pod = objects.get("Pod");
 		if (args[0] === "patch") {
 			assert.equal(pod.spec.schedulingGates.length, 1);
@@ -517,12 +529,10 @@ test("the protected sampling command uses the original release, real TLS client 
 		return file;
 	};
 	const repository = "AgoraIO-Extensions/agent-infra";
-	const source = placement.sourceCommit;
-	const executor = "d".repeat(40);
+	const source = publishedSource;
 	const namespace = placement.namespace;
 	const registry = "registry.example.test";
-	const prefix = registry + "/preview/p2";
-	const branch = "main";
+	const branch = "feature/p1";
 	const env = {
 		...material.env,
 		GITHUB_SHA: executor,
@@ -540,49 +550,6 @@ test("the protected sampling command uses the original release, real TLS client 
 		}),
 	);
 	const ids = ["codex", "claude", "opencode", "pi"];
-	const imageRoles = {
-		"platform-amd64": {
-			web: "web",
-			platformApi: "platform-api",
-			platformWorker: "platform-worker",
-			enterpriseDirectorySync: "enterprise-directory-sync",
-		},
-		"runtime-host": {
-			runtimeHost: "agent-runtime-host",
-			customBase: "custom-agent-base",
-		},
-		"templates-amd64": Object.fromEntries(
-			ids.map((id) => [id, "agent-runtime-" + id]),
-		),
-	};
-	const release = {
-		source: {
-			repository,
-			sha: source,
-			previewSlot: "p2",
-			releaseRun: 44,
-			attempt: 1,
-		},
-		manifests: Object.fromEntries(
-			Object.entries(imageRoles).map(([name, roles]) => [
-				name,
-				{
-					schemaVersion: 1,
-					commitSha: source,
-					platform: "linux/amd64",
-					images: Object.fromEntries(
-						Object.entries(roles).map(([role, image]) => [
-							role,
-							{
-								repository: "ghcr.io/agoraio-extensions/agent-infra/" + image,
-								digest: imageDigest,
-							},
-						]),
-					),
-				},
-			]),
-		),
-	};
 	const nsUid = "33333333-3333-3333-3333-333333333333";
 	const clusterUid = "11111111-1111-1111-1111-111111111111";
 	const installId = "22222222-2222-2222-2222-222222222222";
@@ -597,11 +564,11 @@ test("the protected sampling command uses the original release, real TLS client 
 	};
 	const api = ids.map((id) => ({
 		templateId: id,
-		imageDigest,
+		imageDigest: digestOf("agent-runtime-" + id),
 		configurationRevision: "revision-" + id,
 		modelBinding: {
 			templateId: id,
-			imageDigest,
+			imageDigest: digestOf("agent-runtime-" + id),
 			...(id === "claude" ? { transport: "paseo-sdk-pod" } : {}),
 		},
 	}));
@@ -642,8 +609,8 @@ test("the protected sampling command uses the original release, real TLS client 
 		namespace,
 		source,
 		validUntil: Date.now() + 300_000,
-		releaseRun: release.source.releaseRun,
-		attempt: release.source.attempt,
+		releaseRun: 71,
+		attempt: 1,
 		userIds: [operatorIdentity.subject],
 	});
 	write(".secrets/p2/material/installation.json", {
@@ -664,7 +631,7 @@ test("the protected sampling command uses the original release, real TLS client 
 				ids.map((id) => ({
 					templateId: id,
 					imageRepository: registry + "/project/preview/p2/agent-runtime-" + id,
-					imageDigest,
+					imageDigest: digestOf("agent-runtime-" + id),
 					...(id === "claude" ? { transport: "paseo-sdk-pod" } : {}),
 				})),
 			) +
@@ -679,12 +646,27 @@ test("the protected sampling command uses the original release, real TLS client 
 		modelEgress: [{ destination: { ip: "192.0.2.100" }, port: 443 }],
 		dnsEgress: [{ ip: "10.40.0.1" }],
 	});
-	write(".secrets/p2/networkpolicy-config.json", {
+	const egress = {
+		...placement.egress,
+		dnsEgress: [{ ip: "10.40.0.1" }],
+		modelEgress: [{ destination: { ip: "192.0.2.100" }, port: 443 }],
+	};
+	const selectors = {
 		routeNamespace: "ingress-namespace",
 		routeSelector: { app: "ingress" },
 		workerSelector: { app: "worker" },
-		egress: { ...placement.egress, dnsEgress: [{ ip: "10.40.0.1" }] },
-	});
+	};
+	write(".secrets/p2/networkpolicy-config.json", { ...selectors, egress });
+	write(
+		".secrets/p2/config/worker/worker-network.mjs",
+		"import sessionCapacity from './session-capacity.json' with { type: 'json' };\n" +
+			"export const workloadInput = { policy: { ..." +
+			JSON.stringify(selectors) +
+			", nativeEgress: " +
+			JSON.stringify(egress.nativeEgress) +
+			", ...sessionCapacity } };",
+	);
+
 	const commit = material.commit();
 	const precheckFile = join(work, "precheck");
 	execFileSync(
@@ -700,11 +682,34 @@ test("the protected sampling command uses the original release, real TLS client 
 			.slice("site_precheck=".length),
 	};
 	assert.equal(publishInputs(protectedEnv).commit, commit);
-	const root = readInputs(work, "offline", commit, protectedEnv, "p2");
-	const command = previewCommand(protectedEnv);
-	assert.equal(command.command, "sample-browser-source");
-	assert.equal(command.sourceSha, source);
-	const journal = [];
+	const publication = releaseFixture(t);
+	writeFileSync(
+		publication.env.GITHUB_EVENT_PATH,
+		readFileSync(material.event),
+	);
+	publication.env.PREVIEW_SITE_PRECHECK = `51/1/sample/${commit}/71/1`;
+	publication.prepare.display_title = "preview-images | p2";
+	Object.assign(
+		publication.files.get(publication.prepareArtifacts[0].id).value,
+		{ slot: "p2", previewSlot: "p2" },
+	);
+	publication.receipt.previewSlot = "p2";
+	await publication.execute();
+	assert.deepEqual(publication.dispatches, []);
+	const retained = [];
+	const fakeBin = protectedEnv.PATH.split(":")[0];
+	writeFileSync(join(fakeBin, "pnpm"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+	writeFileSync(
+		join(fakeBin, "gh"),
+		`#!${process.execPath}
+const address=process.argv.at(-1);
+const branch=${JSON.stringify(branch)};
+if (address.endsWith("git/ref/heads/" + branch)) process.stdout.write(JSON.stringify({ref:"refs/heads/" + branch, object:{type:"commit",sha:${JSON.stringify(source)}}}));
+else if (address.includes("/compare/")) process.stdout.write(JSON.stringify({status:"ahead"}));
+else process.exit(1);
+`,
+		{ mode: 0o700 },
+	);
 	const expectedMarker = Object.fromEntries(
 		Object.entries({
 			state: "deployed",
@@ -722,11 +727,34 @@ test("the protected sampling command uses the original release, real TLS client 
 		uid: "route-object",
 		resourceVersion: "8",
 	};
-	const { objects, kube } = fakePlacementKube((args) => {
+	const { objects, kube } = fakePlacementKube((args, raw) => {
 		const [action, kind, name] = args;
+		if (action === "auth") return "yes";
+		if (action === "create" && kind === "-n" && name === namespace + "-logs") {
+			retained.push(JSON.parse(raw));
+			return "logged";
+		}
+		if (
+			action === "get" &&
+			kind === "namespace" &&
+			name === "kube-system" &&
+			args.includes("jsonpath={.metadata.uid}")
+		)
+			return clusterUid;
 		if (action === "create" && kind === "--dry-run=server")
 			throw Object.assign(new Error("denied"), {
 				stderr: "P2_SOURCE_SAMPLE_SCOPE",
+			});
+		if (action === "get" && kind === "deployment")
+			return JSON.stringify({
+				metadata: {
+					namespace,
+					uid: "installed-worker-uid",
+					resourceVersion: "16",
+				},
+				spec: {
+					template: { spec: { containers: [{ name: "platform-worker" }] } },
+				},
 			});
 		if (action === "get" && kind === "namespace")
 			return JSON.stringify({
@@ -824,26 +852,39 @@ test("the protected sampling command uses the original release, real TLS client 
 	const tls = await runtimeTlsFixture({ dnsNames: ["preview.example.test"] });
 	t.after(tls.cleanup);
 	const requestPaths = [];
+	let loseResponse = false;
 	const server = createServer(
 		{ cert: tls.cert, key: tls.key },
 		(incoming, outgoing) => {
 			requestPaths.push(incoming.url);
+			if (loseResponse) {
+				outgoing.destroy();
+				return;
+			}
 			outgoing.end("discard this response");
 		},
 	);
 	await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
 	t.after(() => new Promise((resolve) => server.close(resolve)));
-	const result = await samplePreviewBrowserSources({
-		slot: { laneRoot: root, id: command.slot, kubeconfig: "offline" },
-		app: root,
-		release,
-		executor,
+	const writerEnv = {
+		...protectedEnv,
+		GH_TOKEN: "fixture",
+		PREVIEW_RELEASE: readFileSync(publication.output).toString("base64"),
+		RUNNER_NAME: "approved-runner",
+		RUNNER_ENVIRONMENT: "self-hosted",
+	};
+	const writerIo = {
 		kube,
-		run: { runId: "42", attempt: "1" },
-		runner: "approved-runner",
-		runnerEnvironment: "self-hosted",
-		journal: (row) => journal.push(row),
-		external: {
+		checkout(_sha, directory) {
+			const ack = join(directory, "deploy/ack");
+			mkdirSync(join(ack, "chart"), { recursive: true });
+			writeFileSync(join(ack, "chart", "Chart.yaml"), "apiVersion: v2\n");
+			symlinkSync(
+				join(process.cwd(), "deploy/ack/preview-source-run.ts"),
+				join(ack, "preview-source-run.ts"),
+			);
+		},
+		samplingNetwork: {
 			execute(tool) {
 				if (tool === "git") return source;
 				if (tool === "helm")
@@ -881,8 +922,19 @@ test("the protected sampling command uses the original release, real TLS client 
 					receive,
 				),
 		},
-	});
-	assert.equal(result.namespaceUid, nsUid);
+	};
+	await deployPreview(writerEnv, writerIo);
+	const readJournal = (args) => {
+		assert.equal(args[1], "secret");
+		const entry = retained.find((item) => item.metadata.name === args[2]);
+		return entry
+			? JSON.stringify({
+					...entry,
+					metadata: { ...entry.metadata, uid: "journal-uid" },
+				})
+			: "";
+	};
+	const journal = readPreviewSourceRunRecords("p2", "42", "1", readJournal, 1);
 	assert.equal(objects.size, 0);
 	assert.deepEqual(requestPaths, [
 		journal.find((row) => row.binding?.kind === "runner").binding.requestPath,
@@ -891,28 +943,13 @@ test("the protected sampling command uses the original release, real TLS client 
 	assert.equal(terminal.status, "Succeeded");
 	assert.equal(
 		terminal.imageID,
-		registry + "/project/preview/p2/agent-runtime-claude@" + imageDigest,
+		registry +
+			"/project/preview/p2/agent-runtime-claude@" +
+			digestOf("agent-runtime-claude"),
 	);
 	assert.equal(
 		journal.at(-1).phase,
 		"sampling-awaiting-controller-reconciliation",
-	);
-	const journalFile = join(work, "sampling.log");
-	writeFileSync(
-		journalFile,
-		journal.map((row) => JSON.stringify(row)).join("\n") + "\n",
-		{ mode: 0o600 },
-	);
-	const retained = [];
-	assert.equal(
-		savePreviewLog(
-			journalFile,
-			"42",
-			"1",
-			(body) => retained.push(JSON.parse(body)),
-			"p2",
-		),
-		1,
 	);
 	assert.equal(retained[0].metadata.name, "preview-log-42-1-1");
 	assert.equal(retained[0].immutable, true);
@@ -923,9 +960,7 @@ test("the protected sampling command uses the original release, real TLS client 
 		.filter((row) => row.phase === "sample-challenge")
 		.map((row) => row.binding);
 	const route = journal.find((row) => row.phase === "sampling-binding").route;
-	const logRows = sampling.map((sample, index) =>
-		accessLog(sample, `192.0.2.${index + 1}`, route, now),
-	);
+	let logRows;
 	let replay = false;
 	let restart = false;
 	let missingStart = false;
@@ -960,10 +995,29 @@ test("the protected sampling command uses the original release, real TLS client 
 		"42",
 		"1",
 		records,
+		"operator",
 		now.getTime(),
 	);
 	const bytes = Buffer.from(JSON.stringify(challenge));
 	const digest = createHash("sha256").update(bytes).digest("hex");
+	const outsideChallenge = previewSourceChallenges(
+		"p2",
+		"42",
+		"1",
+		records,
+		"outside",
+		now.getTime(),
+	);
+	assert.ok(
+		outsideChallenge.samples.every((sample) => sample.kind === "outside"),
+	);
+	assert.ok(
+		challenge.samples.every(
+			(sample) =>
+				sample.kind === "operator" &&
+				!outsideChallenge.samples.some((other) => other.token === sample.token),
+		),
+	);
 	assert.deepEqual(
 		verifyDeliveredPreviewSourceChallenge(
 			bytes,
@@ -1010,7 +1064,7 @@ test("the protected sampling command uses the original release, real TLS client 
 		address: "8.8.4.4",
 		user: operatorIdentity.user,
 		key: Buffer.from(keys.privateKey),
-		probe: (input) =>
+		probe: (input, _connect, observe) =>
 			probePreviewPlatformHealth(input, (options, receive) =>
 				request(
 					{
@@ -1023,7 +1077,24 @@ test("the protected sampling command uses the original release, real TLS client 
 				),
 			),
 	});
-	const reconcile = () =>
+	const actualRequest = (sample) => {
+		if (sample.kind === "operator") return operator.requestedAt;
+		const result = journal.find(
+			(row) => row.token === sample.token && row.phase.endsWith("-terminal"),
+		);
+		return (
+			result?.request?.requestedAt ?? result?.requestedAt ?? sample.issuedAt
+		);
+	};
+	logRows = sampling.map((sample, index) =>
+		accessLog(
+			sample,
+			`192.0.2.${index + 1}`,
+			route,
+			new Date(actualRequest(sample)),
+		),
+	);
+	const reconcile = (clock = () => new Date()) =>
 		reconcileProtectedPreviewSourceRun({
 			slot: "p2",
 			run: "42",
@@ -1031,7 +1102,7 @@ test("the protected sampling command uses the original release, real TLS client 
 			logParts: 1,
 			operator: [operator],
 			pod: names[0],
-			now: new Date(),
+			clock,
 			kube: reader,
 		});
 	const receipt = reconcile();
@@ -1047,6 +1118,120 @@ test("the protected sampling command uses the original release, real TLS client 
 		receipt.observations.find((row) => row.kind === "outside").address,
 		"192.0.2.2/32",
 	);
+	const canonicalLogs = logRows;
+	for (const kind of ["runner", "sandbox", "operator"]) {
+		logRows = sampling.map((sample, index) =>
+			sample.kind === kind
+				? accessLog(
+						sample,
+						`192.0.2.${index + 1}`,
+						route,
+						new Date(
+							Date.parse(actualRequest(sample)) +
+								(kind === "operator" ? -1 : 120_000),
+						),
+					)
+				: canonicalLogs[index],
+		);
+		assert.throws(
+			() => reconcile(() => new Date(now.getTime() + 121_000)),
+			/PREVIEW_SOURCE_LOG_MATCH_INVALID/u,
+		);
+	}
+	logRows = canonicalLogs;
+	let finished = false;
+	assert.throws(
+		() =>
+			reconcile(() => {
+				const result = finished ? challenge.scopeExpiresAt : Date.now();
+				finished = true;
+				return new Date(result);
+			}),
+		/PREVIEW_SOURCE_LOG_MATCH_INVALID/u,
+	);
+	const appHome = join(work, "home-fixture");
+	loseResponse = true;
+	const inbox = join(appHome, ".local/state/agent-infra/private/inbox");
+	mkdirSync(inbox, { recursive: true, mode: 0o700 });
+	const ca = join(work, "fixture-ca.pem");
+	writeFileSync(ca, tls.ca, { mode: 0o600 });
+	const network = join(work, "connect.cjs");
+	writeFileSync(
+		network,
+		`const os=require('node:os');
+const https=require('node:https');
+const fs=require('node:fs');
+const request=https.request;
+os.homedir=()=>process.env.PREVIEW_FIXTURE_HOME;
+https.request=(options, receive)=>request({...options, port:Number(process.env.PREVIEW_FIXTURE_PORT), lookup:(_name,_opts,done)=>done(null,'127.0.0.1',4),
+  ca:process.env.PREVIEW_FIXTURE_TLS==='trusted'?fs.readFileSync(process.env.PREVIEW_FIXTURE_CA):undefined}, receive);
+require('node:module').syncBuiltinESMExports();
+`,
+	);
+	for (const trusted of [false, true]) {
+		const directory = join(inbox, trusted ? "trusted" : "untrusted");
+		mkdirSync(directory, { mode: 0o700 });
+		writeFileSync(join(directory, "client-key.pem"), keys.privateKey, {
+			mode: 0o600,
+		});
+		const file = join(directory, "challenge.json");
+		writeFileSync(file, bytes, { mode: 0o600 });
+		const entry = "deploy/ack/preview-source-sampling.ts";
+		const runCli = (command, output) =>
+			promisify(execFile)(
+				process.execPath,
+				[
+					"--require",
+					network,
+					entry,
+					command,
+					"p2",
+					"42",
+					"1",
+					digest,
+					file,
+					directory,
+					output,
+				],
+				{
+					env: {
+						...process.env,
+						PREVIEW_FIXTURE_HOME: appHome,
+						PREVIEW_FIXTURE_PORT: String(server.address().port),
+						PREVIEW_FIXTURE_CA: ca,
+						PREVIEW_FIXTURE_TLS: trusted ? "trusted" : "untrusted",
+					},
+				},
+			);
+		const before = requestPaths.length;
+		const receiptFile = join(directory, "operator-receipt.json");
+		const recoveryFile = join(directory, "recovered.json");
+		await assert.rejects(
+			runCli("operator", receiptFile),
+			/PREVIEW_SOURCE_HTTPS_FAILED/u,
+		);
+		assert.equal(requestPaths.length, before + Number(trusted));
+		if (trusted) {
+			await runCli("recover-operator", recoveryFile);
+			const [recovered] = JSON.parse(readFileSync(recoveryFile, "utf8"));
+			assert.equal(recovered.response, "unknown");
+			assert.equal(recovered.token, challenge.samples[0].token);
+		} else {
+			await assert.rejects(
+				runCli("recover-operator", recoveryFile),
+				/PREVIEW_SOURCE_OPERATION_UNCONFIRMED/u,
+			);
+		}
+		await assert.rejects(
+			runCli("operator", join(directory, "different-output.json")),
+			/PREVIEW_SOURCE_OPERATION_UNCONFIRMED/u,
+		);
+		assert.equal(requestPaths.length, before + Number(trusted));
+		await assert.rejects(
+			runCli("outside", join(directory, "wrong-path.json")),
+			/PREVIEW_SOURCE_BINDING_INVALID/u,
+		);
+	}
 	replay = true;
 	assert.throws(reconcile, /PREVIEW_SOURCE_LOG_MATCH_INVALID/u);
 	replay = false;
@@ -1055,6 +1240,43 @@ test("the protected sampling command uses the original release, real TLS client 
 	missingStart = false;
 	restart = true;
 	assert.throws(reconcile, /PREVIEW_SOURCE_LOG_INVALID/u);
+	const capacityFile = material.file(
+		".secrets/p2/config/worker/session-capacity.json",
+	);
+	const capacity = JSON.parse(readFileSync(capacityFile, "utf8"));
+	write(".secrets/p2/config/worker/session-capacity.json", {
+		...capacity,
+		modelEgress: [{ destination: { ip: "8.8.4.4" }, port: 8443 }],
+	});
+	write("environments/p2/template-preflight.json", {
+		...settings,
+		approvedRelayOrigin: "https://relay.invalid:8443",
+	});
+	const badInput = material.commit();
+	const badEnv = {
+		...writerEnv,
+		GITHUB_RUN_ID: "43",
+		PREVIEW_PRIVATE_SHA: badInput,
+		PREVIEW_SITE_PRECHECK: `43/1/sample/${badInput}/71/1`,
+		GITHUB_OUTPUT: join(work, "precheck-rejected"),
+	};
+	execFileSync(
+		process.execPath,
+		["deploy/ack/preview-deployment-inputs.ts", "precheck"],
+		{ env: badEnv },
+	);
+	assert.equal(
+		readFileSync(badEnv.GITHUB_OUTPUT, "utf8").trim(),
+		`site_precheck=${badEnv.PREVIEW_SITE_PRECHECK}`,
+	);
+	publishInputs(badEnv);
+	const count = requestPaths.length;
+	await assert.rejects(
+		deployPreview(badEnv, writerIo),
+		/PREVIEW_SOURCE_EFFECTIVE_EGRESS_UNCONFIRMED/u,
+	);
+	assert.equal(requestPaths.length, count);
+	assert.equal(objects.size, 0);
 });
 
 function log(samples, addresses) {
@@ -1101,7 +1323,7 @@ async function input(samples, bytes) {
 					now: () => start.getTime(),
 					probe: async () => ({
 						requestedAt: observedAt,
-						completedAt: observedAt,
+						completedAt: "2026-12-14T12:00:01.020Z",
 						status: 200,
 					}),
 				}),
@@ -1216,13 +1438,23 @@ test("reads immutable original writer and controller evidence through the existi
 			route,
 		},
 		...requests.map((binding) => ({ phase: "sample-challenge", binding })),
-		{ phase: "runner-terminal", token: requests[0].token, status: 200 },
+		{
+			phase: "runner-terminal",
+			token: requests[0].token,
+			status: 200,
+			requestedAt: observedAt,
+			completedAt: "2026-12-14T12:00:01.020Z",
+		},
 		{
 			phase: "placement-terminal",
 			token: requests[1].token,
 			status: "Succeeded",
 			template: "claude",
 			name: "sample",
+			request: {
+				requestedAt: observedAt,
+				completedAt: "2026-12-14T12:00:01.020Z",
+			},
 		},
 		{ phase: "placement-cleaned", name: "sample" },
 		{
@@ -1340,7 +1572,7 @@ test("reads immutable original writer and controller evidence through the existi
 			attempt: target.attempt,
 			logParts: 1,
 			pod: "controller-1",
-			now: new Date("2026-12-14T12:00:02.000Z"),
+			clock: () => new Date("2026-12-14T12:00:02.000Z"),
 			kube,
 			operator,
 		});

@@ -139,7 +139,6 @@ function assertPod(wanted: Resource, live: any, allowedTopology: Record<string, 
 	const expected = wanted.spec!;
 	const actualContainer = spec?.containers?.[0];
 	const renderedContainer = (expected.containers as Record<string, unknown>[])[0]!;
-	const sort = (values: unknown[]) => [...values].map(entry => JSON.stringify(entry)).sort();
 	assert(spec && Array.isArray(spec.containers), failure);
 	const tolerations = (spec.tolerations ?? []).filter((entry: any) => !isDefaultNodeToleration(entry));
 	assert(spec.containers.length === 1 && !spec.ephemeralContainers?.length && !spec.initContainers?.length &&
@@ -149,7 +148,7 @@ function assertPod(wanted: Resource, live: any, allowedTopology: Record<string, 
 		["automountServiceAccountToken", "enableServiceLinks", "restartPolicy", "activeDeadlineSeconds", "imagePullSecrets",
 			"securityContext", "nodeSelector", "affinity", "topologySpreadConstraints", "priorityClassName"].every(key => isDeepStrictEqual(spec[key], expected[key])) &&
 		(spec.schedulerName ?? "default-scheduler") === "default-scheduler" &&
-		isDeepStrictEqual(sort(tolerations), sort(expected.tolerations as unknown[] ?? [])) &&
+		isDeepStrictEqual(new Set(tolerations), new Set(expected.tolerations as unknown[] ?? [])) &&
 		Object.entries(renderedContainer).every(([key, value]) => isDeepStrictEqual(actualContainer[key], value)) &&
 		!actualContainer.args?.length && !actualContainer.env && !actualContainer.envFrom && !actualContainer.lifecycle && !actualContainer.ports?.length &&
 		!actualContainer.workingDir && !actualContainer.stdin && !actualContainer.tty && !actualContainer.volumeDevices?.length &&

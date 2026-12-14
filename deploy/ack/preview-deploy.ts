@@ -24,6 +24,7 @@ import { admitPreviewRecovery } from "./preview-recovery.ts";
 import { bootstrapBranchHash, readDestroyTarget } from "./preview-release.ts";
 import { acceptPreviewPiCheckpointIfSelected } from "./preview-pi-checkpoint-accept.ts";
 import { previewNamespace, previewSlot, type PreviewSlot } from "./preview-slot.ts";
+import type { samplePreviewBrowserSources } from "./preview-source-run.ts";
 import { completedAttempt, updateSlot } from "./preview-slot-writer.ts";
 import { main as previewStatus, previewRun, previewSource } from "./preview-status.ts";
 import { checkoutSource } from "./source-checkout.ts";
@@ -260,7 +261,13 @@ export function verifyPreviewEvidenceNamespace(evidenceFile: string, slot: Previ
 	}
 }
 
-export async function deployPreview(original: NodeJS.ProcessEnv): Promise<void> {
+type PreviewWriterIo = {
+	checkout?: PreviewAppSourceIo["checkout"];
+	kube?: (args: string[], input?: string) => string;
+	samplingNetwork?: Parameters<typeof samplePreviewBrowserSources>[0]["external"];
+};
+
+export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWriterIo = {}): Promise<void> {
 	const inputs = previewCommand(original);
 	const dispatch = dispatchSha(original)!;
 	const namespace = previewNamespace(inputs.slot);
@@ -278,9 +285,9 @@ export async function deployPreview(original: NodeJS.ProcessEnv): Promise<void> 
 	const result: { slot: PreviewSlot; command: string; passed: boolean; executor: PreviewExecutor; appModules?: string[]; revision?: number; sourceSha?: string; logParts?: number; accept?: PreviewAcceptance; piCheckpointPodLoss?: { boundary: "midturn" | "after-confirm"; deletion: "accepted" }; state?: "destroyed" | "empty" | "namespace-prepared" | "replacement-prepared"; namespace?: string; namespaceUid?: string; errorCodes?: string[] } = {
 		slot: inputs.slot, command: inputs.command, passed: false, executor: { dispatchSha: dispatch, sha: dispatch, relation: "dispatch" },
 	};
-	const kube = (args: string[], input?: string) => execFileSync("kubectl",
+	const kube = io.kube ?? ((args: string[], input?: string) => execFileSync("kubectl",
 		["--kubeconfig", config!, "--request-timeout=30s", ...args], { input, env: original, encoding: "utf8",
-			timeout: 60_000, maxBuffer: 32 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"] }).trim();
+			timeout: 60_000, maxBuffer: 32 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"] }).trim());
 	try {
 		config = slotKubeconfig(work, original);
 		if (inputs.command === "prepare-namespace") {
@@ -308,8 +315,9 @@ export async function deployPreview(original: NodeJS.ProcessEnv): Promise<void> 
 		};
 		if (inputs.command === "sample-browser-source") {
 			verifyPreparationSource(inputs.branch, inputs.sourceSha, original);
-			checkoutSource(original.GITHUB_SHA!, checkout);
-			const app = selectPreviewAppSource(inputs.sourceSha, checkout, work, original);
+			const checkoutCommit = io.checkout ?? checkoutSource;
+			checkoutCommit(original.GITHUB_SHA!, checkout);
+			const app = selectPreviewAppSource(inputs.sourceSha, checkout, work, original, { ...previewAppSourceIo, checkout: checkoutCommit });
 			writeRelease(releaseFile, original.PREVIEW_RELEASE ?? "", inputs.branch, inputs.sourceSha, lane.images, inputs.slot);
 			buildPreflight(checkout, original);
 			const { samplePreviewBrowserSources } = await import(pathToFileURL(join(checkout, "deploy/ack/preview-source-run.ts")).href);
@@ -317,6 +325,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv): Promise<void> 
 				slot, app: app.root, release: JSON.parse(readFileSync(releaseFile, "utf8")), executor: dispatch, kube,
 				run: previewRun(original.GITHUB_RUN_ID, original.GITHUB_RUN_ATTEMPT),
 				runner: original.RUNNER_NAME, runnerEnvironment: original.RUNNER_ENVIRONMENT,
+				external: io.samplingNetwork,
 				journal: (entry: object) => appendFileSync(fd, JSON.stringify(entry) + "\n"),
 			});
 			Object.assign(result, { sourceSha: inputs.sourceSha, namespace, namespaceUid: receipt.namespaceUid, passed: true });

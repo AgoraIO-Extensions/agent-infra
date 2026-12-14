@@ -763,6 +763,56 @@ test("p2 browser registration preserves p2 readback and p5 installation", async 
 	);
 	options.siteInstaller = false;
 
+	const { previewResourceScope } = await import(
+		"../deploy/ack/preview-input-guards.ts"
+	);
+	const registeredPolicy = [...objects.values()].find(
+		(object) =>
+			object.kind === "ValidatingAdmissionPolicy" &&
+			object.metadata.name === `${namespace}-resource-scope`,
+	);
+	const exceptions = registeredPolicy.spec.matchConditions.filter((condition) =>
+		condition.name.startsWith("browser-acceptance-"),
+	);
+	assert.equal(exceptions.length, 1);
+	const exactOld = previewResourceScope(target.profile, false);
+	const legacyPolicy = save(
+		{
+			...registeredPolicy,
+			spec: {
+				...registeredPolicy.spec,
+				...exactOld,
+				matchConditions: [...exactOld.matchConditions, ...exceptions],
+			},
+		},
+		registeredPolicy.metadata.uid,
+	);
+	assert.equal(installPreviewInputs("plan", p5, io).slot, "p5");
+	const migration = installPreviewInputs("plan", target, io);
+	assert.deepEqual(
+		migration.samplingMigrations.map((entry) => entry.resourceVersion),
+		[legacyPolicy.metadata.resourceVersion],
+	);
+	assert.equal(
+		installPreviewInputs("apply", target, io, migration).state,
+		"installed",
+	);
+	const updatedPolicy = [...objects.values()].find(
+		(object) => object.metadata.uid === registeredPolicy.metadata.uid,
+	);
+	assert.deepEqual(
+		updatedPolicy.spec.matchConditions.filter((condition) =>
+			condition.name.startsWith("browser-acceptance-"),
+		),
+		exceptions,
+	);
+	const migratedWrites = writes.length;
+	assert.equal(
+		installPreviewInputs("apply", target, io, migration).state,
+		"installed",
+	);
+	assert.equal(writes.length, migratedWrites);
+
 	options.approvedSource = nextSource;
 	const snapshot = structuredClone(objects);
 	const before = writes.length;

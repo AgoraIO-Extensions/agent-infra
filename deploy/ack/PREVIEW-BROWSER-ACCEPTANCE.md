@@ -19,24 +19,32 @@
 Prepare run 和 attempt 交给原镜像准备入口。该入口读取同一候选的发布回执及镜像摘要。
 原安装者先按[槽位输入安装与升级](PREVIEW-INPUT-INSTALLATION.md#执行与回读)更新具名资源准入。
 
-原获准读取者使用该次 writer 的 run、attempt 和日志分片数导出 0600 挑战文件。
-用原保护材料入口将文件交给获准操作者和规则外对照路径的执行者。通过该次受保护回执核对
-读取者输出的槽位、run、attempt 和完整 `sha256`，再作为独立参数传给发起命令。有效期取挑战与
+原获准读取者使用该次 writer 的 run、attempt 和日志分片数分别导出两个 0600 挑战文件。
+通过原保护材料入口，将每份挑战仅交给该路径的执行者。通过该次受保护回执核对
+读取者输出的槽位、run、attempt、路径和完整 `sha256`，再作为独立参数传给发起命令。有效期取挑战与
 候选授权的较早截止时间，并绑定已核实的入口、地址和地址族。
 
 ```bash
 node deploy/ack/preview-source-sampling.ts challenges "$slot" "$run" "$attempt" "$log_parts" \
-  "$reader_kubeconfig" "$challenge_file"
-node deploy/ack/preview-source-sampling.ts operator "$slot" "$run" "$attempt" "$challenge_sha256" \
-  "$challenge_file" "$operator_dir" "$operator_receipt"
-node deploy/ack/preview-source-sampling.ts outside "$slot" "$run" "$attempt" "$challenge_sha256" \
-  "$challenge_file" "$outside_operation_dir" "$outside_receipt"
+  operator "$reader_kubeconfig" "$operator_challenge"
+node deploy/ack/preview-source-sampling.ts challenges "$slot" "$run" "$attempt" "$log_parts" \
+  outside "$reader_kubeconfig" "$outside_challenge"
+node deploy/ack/preview-source-sampling.ts operator "$slot" "$run" "$attempt" "$operator_challenge_sha256" \
+  "$operator_challenge" "$operator_dir" "$operator_receipt"
+node deploy/ack/preview-source-sampling.ts outside "$slot" "$run" "$attempt" "$outside_challenge_sha256" \
+  "$outside_challenge" "$outside_operation_dir" "$outside_receipt"
 ```
 
 获准操作者从实际验收网络使用 `$operator_dir` 中的原预留密钥发起请求，可在签发证书前完成。
 从独立规则外网络运行 `outside`，用该路径固定的 0700 目录保存操作。两条路径各在相同目录保留
-此前标记的请求记录。失响应时保留原请求，操作者可在挑战有效期内以同样参数运行
-`recover-operator`，输出已持久化的发起签名，交给原获准读取者与控制器日志对账。
+此前标记的请求记录。失响应时保留原操作目录和挑战。TLS 校验后确实发出请求时，操作者可在挑战有效期内
+把持久化的发起签名导出到尚不存在的回执路径，由原获准读取者与实际请求窗口内的控制器日志对账。
+若只有发起意图，原请求保持未确认。以下命令只读原操作记录，不发送请求。
+
+```bash
+node deploy/ack/preview-source-sampling.ts recover-operator "$slot" "$run" "$attempt" "$operator_challenge_sha256" \
+  "$operator_challenge" "$operator_dir" "$recovered_operator_receipt"
+```
 
 ```bash
 node deploy/ack/preview-source-sampling.ts "$slot" "$run" "$attempt" "$log_parts" \

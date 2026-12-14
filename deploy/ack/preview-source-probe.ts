@@ -3,6 +3,7 @@ import { Resolver } from "node:dns/promises";
 import { request, type RequestOptions } from "node:https";
 import { isIP } from "node:net";
 import { readFileSync } from "node:fs";
+import { TLSSocket } from "node:tls";
 
 const invalid = "PREVIEW_SOURCE_HTTPS_FAILED";
 const marker = /^[a-f0-9]{64}$/u;
@@ -33,7 +34,16 @@ export function previewSamplingRequestPath(token: string) {
 	return "/healthz?preview_source_probe=" + token;
 }
 
-export async function probePreviewPlatformHealth(input: SourceProbe, connect = request) {
+export type SourceRequestWindow = { requestedAt: string; completedAt: string };
+
+export class SourceProbeFailure extends Error {
+	constructor(readonly beforeRequest: boolean) {
+		super(invalid);
+	}
+}
+
+export async function probePreviewPlatformHealth(input: SourceProbe, connect = request,
+	observe?: (window: SourceRequestWindow, response: "accepted" | "unknown") => void) {
 	const url = previewSamplingOrigin(input.origin);
 	assert((input.family === 4 || input.family === 6) && isIP(input.address) === input.family, invalid);
 	const path = previewSamplingRequestPath(input.token);
@@ -45,9 +55,10 @@ export async function probePreviewPlatformHealth(input: SourceProbe, connect = r
 		},
 		signal: AbortSignal.timeout(5_000),
 	};
-	const requestedAt = new Date().toISOString();
+	let requestedAt: string | undefined;
+	let sent = false;
 	let localAddress: string | undefined;
-	await new Promise<void>((resolve, reject) => {
+	const completion = new Promise<void>((resolve, reject) => {
 		const fail = () => reject(new Error(invalid));
 		const outgoing = connect(options, response => {
 			localAddress = response.socket.localAddress;
@@ -69,9 +80,32 @@ export async function probePreviewPlatformHealth(input: SourceProbe, connect = r
 			response.on("end", resolve);
 		});
 		outgoing.on("error", fail);
-		outgoing.end();
+		outgoing.once("finish", () => { sent = true; });
+		outgoing.once("socket", socket => {
+			if (!(socket instanceof TLSSocket)) {
+				outgoing.destroy(new Error(invalid));
+				return;
+			}
+			socket.once("secureConnect", () => {
+				if (!socket.authorized) {
+					outgoing.destroy(new Error(invalid));
+					return;
+				}
+				requestedAt = new Date().toISOString();
+				outgoing.end();
+			});
+		});
 	});
-	return { requestedAt, completedAt: new Date().toISOString(), status: 200 as const, localAddress };
+	try {
+		await completion;
+	} catch {
+		if (requestedAt && sent) observe?.({ requestedAt, completedAt: new Date().toISOString() }, "unknown");
+		throw new SourceProbeFailure(requestedAt === undefined);
+	}
+	assert(requestedAt && sent, invalid);
+	const window = { requestedAt, completedAt: new Date().toISOString() };
+	observe?.(window, "accepted");
+	return { ...window, status: 200 as const, localAddress };
 }
 
 if (import.meta.main) {

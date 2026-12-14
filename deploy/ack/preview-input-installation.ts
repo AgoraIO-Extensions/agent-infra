@@ -232,6 +232,10 @@ function policyContents(object: KubeObject, verifySite: VerifyBrowserSite) {
 	return actual;
 }
 
+function legacySamplingScope(object: KubeObject, profile: GuardProfile): KubeObject {
+	return { ...object, spec: { ...object.spec, ...previewResourceScope(profile, false) } };
+}
+
 function verifyOwned(object: KubeObject, expected: KubeObject, slot: InputSlot, verifySite: VerifyBrowserSite) {
 	for (const [key, value] of Object.entries(expected.metadata.annotations ?? {}))
 		requireValue(object.metadata.annotations?.[key] === value, codes.drift);
@@ -526,7 +530,10 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 						object.metadata.name === siteNamespace + suffix))) {
 					const live = read(kube, expected);
 					requireValue(live, codes.drift);
-					verifyOwned(live, expected, siteSlot, (boundSlot) => requireValue(boundSlot === siteSlot, codes.drift));
+					const verifyBoundSite = (boundSlot: PreviewSlot) => requireValue(boundSlot === siteSlot, codes.drift);
+					const previous = expected.metadata.name === siteNamespace + "-resource-scope" && legacySamplingScope(expected, siteProfile);
+					verifyOwned(live, previous && isDeepStrictEqual(policyContents(live, verifyBoundSite), contents(previous)) ? previous : expected,
+						siteSlot, verifyBoundSite);
 				}
 				verified = siteProfile;
 			}
@@ -547,7 +554,7 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 	};
 	const resourceScope = desired.find(object => object.kind === "ValidatingAdmissionPolicy" && object.metadata.name === namespace + "-resource-scope");
 	requireValue(resourceScope?.spec, codes.drift);
-	const previousResourceScope = { ...resourceScope, spec: { ...resourceScope.spec, ...previewResourceScope(profile, false) } };
+	const previousResourceScope = legacySamplingScope(resourceScope, profile);
 	const logRole = desired.find(object => object.kind === "Role" && object.metadata.name === slot + "-log-writer");
 	requireValue(logRole?.rules?.length === 1, codes.drift);
 	const previousLogRole = { ...logRole, rules: [{ ...logRole.rules[0]!, verbs: ["create"] }] };

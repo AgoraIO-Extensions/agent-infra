@@ -422,6 +422,7 @@ const sourceSamplingInputs = (slot: PreviewSlot) => [
 	`environments/${slot}/template-preflight.json`,
 	`.secrets/${slot}/config/api/configuration.mjs`,
 	`.secrets/${slot}/config/worker/configuration.mjs`,
+	`.secrets/${slot}/config/worker/worker-network.mjs`,
 	`.secrets/${slot}/config/worker/session-capacity.json`,
 	`.secrets/${slot}/networkpolicy-config.json`,
 	`environments/${slot}/operator/preview-source-sampling.json`,

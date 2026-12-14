@@ -1676,6 +1676,10 @@ test("the source sampling publisher verifies the candidate and omits all site an
 		],
 		[".secrets/p2/config/worker/session-capacity.json", "{}"],
 		[".secrets/p2/networkpolicy-config.json", "{}"],
+		[
+			".secrets/p2/config/worker/worker-network.mjs",
+			"export const workloadInput={};",
+		],
 	]) {
 		mkdirSync(dirname(fixture.file(path)), { recursive: true });
 		writeFileSync(fixture.file(path), content);

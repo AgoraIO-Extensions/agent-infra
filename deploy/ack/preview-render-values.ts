@@ -142,6 +142,15 @@ function projectPreviewPlacementTokens(text: string, tokens: Readonly<Record<str
 	});
 }
 
+export function inlinePreviewWorkerNetwork(network: string, readCapacity: () => unknown) {
+	const capacityImport = "import sessionCapacity from './session-capacity.json' with { type: 'json' };";
+	if (!network.startsWith(capacityImport + "\n")) return network;
+	const config = readCapacity() as Record<string, unknown>;
+	assert(config?.schemaVersion === 1, "PREVIEW_RENDER_NETWORK_INVALID");
+	const { modelEgress, dnsEgress, workspaceSnapshotEgress } = config;
+	return "const sessionCapacity = " + JSON.stringify({ modelEgress, dnsEgress, workspaceSnapshotEgress }) + ";" + network.slice(capacityImport.length);
+}
+
 export async function renderPreviewValues(slot: PreviewInstallationSlot, release: Release, options: RenderOptions = {}) {
 	const { selected, sourceSha, scope, lane, root, environment, prefix, registry, rows, digests, reference } =
 		await previewImagePullContext(slot, release);
@@ -203,15 +212,8 @@ export async function renderPreviewValues(slot: PreviewInstallationSlot, release
 	const worker = configuration.worker!;
 	const api = configuration.api!;
 	const plain = (value?: string) => Buffer.from(value ?? "", "base64").toString("utf8");
-	const capacityImport = "import sessionCapacity from './session-capacity.json' with { type: 'json' };";
-	const network = plain(worker["worker-network.mjs"]);
-	if (network.startsWith(capacityImport + "\n")) {
-		const capacity = json(plain(worker["session-capacity.json"]));
-		assert(capacity?.schemaVersion === 1, "PREVIEW_RENDER_NETWORK_INVALID");
-		const { modelEgress, dnsEgress, workspaceSnapshotEgress } = capacity;
-		const inline = JSON.stringify({ modelEgress, dnsEgress, workspaceSnapshotEgress });
-		worker["worker-network.mjs"] = Buffer.from("const sessionCapacity = " + inline + ";" + network.slice(capacityImport.length)).toString("base64");
-	}
+	if (worker["worker-network.mjs"]) worker["worker-network.mjs"] = Buffer.from(
+		inlinePreviewWorkerNetwork(plain(worker["worker-network.mjs"]), () => json(plain(worker["session-capacity.json"])))).toString("base64");
 	const templates = new Set(templateIds.map(id => reference("agent-runtime-" + id)));
 	const workerText = plain(worker["configuration.mjs"]);
 	const apiText = plain(api["configuration.mjs"]);

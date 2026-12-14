@@ -6,12 +6,13 @@ import { isIP } from "node:net";
 import { hostname } from "node:os";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { parseNetworkPolicyDeploymentConfigV1 } from "../../packages/platform-core/src/workload-network-policy.ts";
+import { networkPolicySpecSha256V1, parseNetworkPolicyDeploymentConfigV1 } from "../../packages/platform-core/src/workload-network-policy.ts";
+import { codexAcsPlacementV1, projectNamedWorkerNetworkConfigV1 } from "./networkpolicy-enforcement.mjs";
 import { deployedPreviewRevision, type PreviewInstallationSlot } from "./preview-installation.ts";
 import { recoverPreviewSourcePlacement, renderPreviewSourcePlacement, requirePreviewSourceAdmission, samplePreviewPlacement } from "./preview-source-placement.ts";
 import { previewSamplingOrigin, probePreviewPlatformHealth } from "./preview-source-probe.ts";
 import { bindPreviewSourceSample, readPreviewSamplingRoute, readPreviewSourceRunRecords } from "./preview-source-sampling.ts";
-import { previewImagePullContext, projectPreviewRoleConfiguration, readPreviewInput } from "./preview-render-values.ts";
+import { inlinePreviewWorkerNetwork, previewImagePullContext, projectPreviewRoleConfiguration, readPreviewInput } from "./preview-render-values.ts";
 import { matchesInstalledPreviewSlot, previewSlot } from "./preview-slot.ts";
 import { completedAttempt } from "./preview-slot-writer.ts";
 import { previewTemplateBindings } from "./preview-template-inputs.ts";
@@ -110,8 +111,21 @@ export async function samplePreviewBrowserSources({ slot, app, release, executor
 		assert(Number.isSafeInteger(sampling.scopeExpiresAt) && sampling.scopeExpiresAt > Date.now(), invalid);
 		checkInstallation();
 	};
-	const egress = parseNetworkPolicyDeploymentConfigV1(policyConfig).egress;
 	validatePreviewCapacity(capacity, settings);
+	const workerNetwork = inlinePreviewWorkerNetwork((await readPreviewInput(privateRoot, "config/worker/worker-network.mjs")).toString("utf8"), () => capacity);
+	const readWorker = () => JSON.parse(kube(["get", "deployment", "agent-infra-worker", "-n", namespace, "-o", "json"]));
+	const installedWorker = readWorker();
+	const workers = installedWorker.spec?.template?.spec?.containers?.filter((container: any) => container.name === "platform-worker");
+	assert(installedWorker.metadata?.uid && installedWorker.metadata.resourceVersion && !installedWorker.metadata.deletionTimestamp &&
+		installedWorker.metadata.namespace === namespace && workers?.length === 1, invalid);
+	const liveNetwork = projectNamedWorkerNetworkConfigV1(workerNetwork, workers[0], namespace);
+	const declaredNetwork = parseNetworkPolicyDeploymentConfigV1(policyConfig);
+	const networkSha = networkPolicySpecSha256V1(liveNetwork);
+	assert(networkSha === networkPolicySpecSha256V1({ workspaceSnapshotProjection: false, ...declaredNetwork }) &&
+		["modelEgress", "dnsEgress", "workspaceSnapshotEgress"].every(key =>
+			networkPolicySpecSha256V1(capacity[key] ?? []) === networkPolicySpecSha256V1(liveNetwork.egress[key] ?? [])),
+		"PREVIEW_SOURCE_EFFECTIVE_EGRESS_UNCONFIRMED");
+	const { egress } = liveNetwork;
 	const images = Object.fromEntries(["codex", "claude", "opencode", "pi"].map(id => [id, {
 		repository: prefix + "/agent-runtime-" + id, digest: digests.get("agent-runtime-" + id)!,
 	}])) as Parameters<typeof previewTemplateBindings>[0]["images"];
@@ -124,7 +138,8 @@ export async function samplePreviewBrowserSources({ slot, app, release, executor
 		projectPreviewRoleConfiguration((await readPreviewInput(privateRoot, "config/" + role + "/configuration.mjs")).toString("utf8"),
 			role, tokens, scope, digests);
 	const [api, worker] = await Promise.all([readRole("api"), readRole("worker")]);
-	const templates = previewTemplateBindings({ api, worker, images, settings, capacity })
+	const compute = codexAcsPlacementV1(installedWorker, namespace);
+	const templates = previewTemplateBindings({ api, worker, images, settings, capacity, compute })
 		.filter(binding => sampling.templates.includes(binding.id));
 	assert(templates.length === sampling.templates.length &&
 		templates.every(item => item.transport === "paseo-sdk-pod"), invalid);
@@ -166,6 +181,7 @@ export async function samplePreviewBrowserSources({ slot, app, release, executor
 		scopeExpiresAt: sampling.scopeExpiresAt, scopeReleaseRun: sampling.scopeReleaseRun, scopeReleaseAttempt: sampling.scopeReleaseAttempt,
 		operatorIdentity: { subject: sampling.operator, publicKey: sampling.operatorPublicKey, user: sampling.operatorUser },
 		...actual, run: run.runId, attempt: run.attempt, executor, sourceSha, runner, instance: hostname(),
+		workerNetworkConfigSha256: networkSha, workerUid: installedWorker.metadata.uid,
 		runnerPool: "agent-infra-deploy", addresses });
 	for (const endpoint of addresses) {
 		checkCurrent();
@@ -190,6 +206,9 @@ export async function samplePreviewBrowserSources({ slot, app, release, executor
 		}
 	}
 	checkCurrent();
+	const readbackWorker = readWorker();
+	assert(readbackWorker.metadata?.uid === installedWorker.metadata.uid && readbackWorker.metadata?.resourceVersion === installedWorker.metadata.resourceVersion,
+		"PREVIEW_SOURCE_EFFECTIVE_EGRESS_UNCONFIRMED");
 	journal({ phase: "sampling-awaiting-controller-reconciliation", run: run.runId, attempt: run.attempt });
 	return { namespaceUid: identity.namespaceUid };
 }
