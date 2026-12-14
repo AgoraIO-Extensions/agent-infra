@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync } from "node:crypto";
+import { once } from "node:events";
 import {
 	mkdir,
 	mkdtemp,
@@ -8,6 +9,7 @@ import {
 	symlink,
 	writeFile,
 } from "node:fs/promises";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
@@ -40,6 +42,23 @@ import {
 import { workloadResourceConfigurationHashV1 } from "./workload-runtime.js";
 
 vi.setConfig({ testTimeout: 15_000 });
+
+const manualFixtureErrors = [
+	"CONNECTION_MANUAL_INSTALLATION_WORKER_UNAVAILABLE",
+	"WORKER_READBACK_FIXTURE_NOT_LISTENING",
+	"WORKER_READBACK_FIXTURE_NOT_CLOSED",
+	"controlled manual source unavailable",
+	"unclassified",
+];
+const manualFixtureStages = [
+	"deployment-import",
+	"workload-assembly",
+	"worker-assembly",
+	"readback-listen",
+	"route-assertions",
+	"readback-close",
+];
+const readbackListenErrors = ["EADDRINUSE", "EACCES", "EADDRNOTAVAIL", "other"];
 
 let directory: string;
 const platformStoreDistPath = new URL(
@@ -713,7 +732,32 @@ export const createWecomDeploymentCoordinatorV1 = (input) => { globalThis.calls.
 	await writeFile(
 		join(directory, "run.mjs"),
 		`
+import { tracingChannel } from 'node:diagnostics_channel';
+import { Server as HttpsServer } from 'node:https';
 globalThis.calls = [];
+const manualReadbackPort = process.env.RUN_MANUAL_READBACK_PORT;
+let manualStage = 'deployment-import';
+let readbackServer;
+let readbackClosed = false;
+let readbackListenError;
+if (manualReadbackPort !== undefined) {
+  // Observe the real listener before Worker assembly sanitizes network errors.
+  tracingChannel('net.server.listen').subscribe({
+    asyncStart({ server, options }) {
+      if (server instanceof HttpsServer && Number(options.port) === Number(manualReadbackPort)) {
+        manualStage = 'readback-listen';
+        readbackServer = server;
+        server.once('close', () => { readbackClosed = true; });
+      }
+    },
+    error({ server, error }) {
+      if (server === readbackServer && readbackListenError === undefined) {
+        readbackListenError = ${JSON.stringify(readbackListenErrors)}.includes(error.code)
+          ? error.code : 'other';
+      }
+    },
+  });
+}
 try {
  // This deployment fixture has no committed releases in its synthetic database.
  const { PostgresAgentConfigurationQueryV1, PostgresOidcIdentityStore } = await import('@agent-infra/platform-store');
@@ -780,6 +824,7 @@ try {
    console.log(JSON.stringify({ configured: reserves !== undefined, namespace: reserves?.configuration.namespace, revision: reserves?.configuration.revision, enabled: reserves?.configuration.enabled, databaseUrl: reserves?.databaseUrl }));
    process.exit(0);
  }
+ manualStage = 'workload-assembly';
  const workload = await entry.createPlatformWorkloadWorkerOptionsV1(signal);
  if (process.env.RUN_UNCONFIGURED_CONNECTION === 'true') {
    const unconfigured = workload.connectionUnconfiguredCurrent;
@@ -914,6 +959,7 @@ try {
    await conversation.closeDeployment?.();
    process.exit(0);
  }
+	manualStage = 'worker-assembly';
 	const conversation = await entry.createPlatformConversationWorkerOptionsV2(signal);
  if (process.env.RUN_ARCHIVE_DISCOVERY === 'true') {
    try {
@@ -935,9 +981,21 @@ try {
  }
 	if (process.env.RUN_MANUAL_ENABLED) {
 	 const bootstrap = globalThis.manualBootstrap;
+	 let result;
 	 try {
-	 console.log(JSON.stringify({ manualDrain: typeof conversation.connectionInstallation?.manual?.drain === 'function', standard: conversation.connectionInstallation?.configuration?.clientId ?? null, bootstrap: bootstrap ? { port: bootstrap.port, workerOrigin: bootstrap.workerOrigin, clientName: bootstrap.clientName, configuration: bootstrap.configuration, approval: bootstrap.approval } : null, ...(globalThis.manualPublication ? { publication: { contract: globalThis.manualPublication.contract, associated: await globalThis.manualPublication.associated(process.env.RUN_PUBLICATION_AGENT ?? 'none') } } : {}), ...(process.env.RUN_MANUAL_COEXISTENCE ? { manualCurrent: await workload.connectionManualCurrent?.(process.env.RUN_PUBLICATION_AGENT), snapshots:globalThis.snapshots, installations:globalThis.installations } : {}) }));
+	   manualStage = 'readback-listen';
+	   if (bootstrap) {
+	     const address = readbackServer?.address();
+	     if (!address || typeof address === 'string' || address.port <= 0)
+	       throw new Error('WORKER_READBACK_FIXTURE_NOT_LISTENING');
+	   }
+	   manualStage = 'route-assertions';
+	   result = { manualDrain: typeof conversation.connectionInstallation?.manual?.drain === 'function', standard: conversation.connectionInstallation?.configuration?.clientId ?? null, bootstrap: bootstrap ? { port: bootstrap.port, workerOrigin: bootstrap.workerOrigin, clientName: bootstrap.clientName, configuration: bootstrap.configuration, approval: bootstrap.approval } : null, ...(globalThis.manualPublication ? { publication: { contract: globalThis.manualPublication.contract, associated: await globalThis.manualPublication.associated(process.env.RUN_PUBLICATION_AGENT ?? 'none') } } : {}), ...(process.env.RUN_MANUAL_COEXISTENCE ? { manualCurrent: await workload.connectionManualCurrent?.(process.env.RUN_PUBLICATION_AGENT), snapshots:globalThis.snapshots, installations:globalThis.installations } : {}) };
 	 } finally { await conversation.closeDeployment?.(); }
+	 manualStage = 'readback-close';
+	 if (bootstrap && !readbackClosed)
+	   throw new Error('WORKER_READBACK_FIXTURE_NOT_CLOSED');
+	 console.log(JSON.stringify(result));
 	 process.exit(0);
 	}
 	if (process.env.RUN_MANUAL_DORMANCY) {
@@ -1002,9 +1060,19 @@ try {
 	}
  console.log(JSON.stringify({ databases: [workload.databaseUrl, conversation.databaseUrl, globalThis.wecomDatabase], calls: globalThis.calls, connection: globalThis.connection, snapshot: globalThis.snapshot ? JSON.parse(globalThis.snapshot) : null, installation: globalThis.installation, snapshots: globalThis.snapshots, installations: globalThis.installations, installationConfigured: typeof conversation.connectionInstallation?.authorize === 'function', ...(process.env.REPORT_ASSOCIATION ? { associationOpens: globalThis.associationSourceOpens, associationCloses: globalThis.associationSourceCloses ?? 0 } : {}) }));
 } catch (error) {
+ if (manualReadbackPort !== undefined) {
+   const knownErrors = ${JSON.stringify(manualFixtureErrors)};
+   console.log(JSON.stringify({
+     error: knownErrors.includes(error?.message) ? error.message : 'unclassified',
+     stage: manualStage,
+     ...(readbackListenError ? { readbackListenError } : {}),
+   }));
+   process.exitCode = 1;
+ } else {
  console.log(JSON.stringify({ error: error.message, calls: globalThis.calls, ...(process.env.REPORT_ASSOCIATION ? { associationOpens: globalThis.associationSourceOpens, associationCloses: globalThis.associationSourceCloses ?? 0 } : {}) }));
  if (process.env.RUN_EVALUATION === 'enabled') process.exit(1);
  process.exitCode = 1;
+ }
 }
 `,
 	);
@@ -3754,7 +3822,8 @@ it("assembles the exception route exactly when the shared gate opens it", async 
 		const keyringKey = generateKeyPairSync("rsa", { modulusLength: 3072 })
 			.privateKey.export({ format: "der", type: "pkcs8" })
 			.toString("base64");
-		const readbackPort = 40_000 + Math.floor(Math.random() * 20_000);
+		// The real HTTPS listener owns its OS-assigned port for its whole lifetime.
+		const readbackPort = 0;
 		// The legacy shared profile is not part of system access mode.
 		const base = original
 			.replace(/export const connectionConsumerProfile = [^\n]*\n/, "")
@@ -3782,6 +3851,7 @@ export const serviceToken = ${JSON.stringify(serviceToken)};`,
 		};
 		const environment = (record: unknown) => ({
 			RUN_MANUAL_ENABLED: "true",
+			RUN_MANUAL_READBACK_PORT: String(readbackPort),
 			PLATFORM_DATABASE_URL: realDatabase.databaseUrl,
 			AGENT_INFRA_CONNECTION_SYSTEM_ACCESS: JSON.stringify(systemAccess),
 			AGENT_INFRA_CONNECTION_SYSTEM_ACCESS_APPROVAL: JSON.stringify(approval),
@@ -3799,6 +3869,47 @@ export const serviceToken = ${JSON.stringify(serviceToken)};`,
 			});
 		const lastLine = (stdout: string) =>
 			JSON.parse(stdout.trim().split("\n").at(-1) ?? "null");
+		const runManual = (
+			stage: string,
+			env: Record<string, string | undefined>,
+			expectedStatus: 0 | 1 | "nonzero" = 0,
+		) => {
+			const result = run(env);
+			const matches =
+				expectedStatus === "nonzero"
+					? result.status !== 0
+					: result.status === expectedStatus;
+			if (!matches) {
+				let diagnostic: unknown;
+				try {
+					const { error, stage, readbackListenError } = lastLine(result.stdout);
+					diagnostic = {
+						error: manualFixtureErrors.includes(error) ? error : undefined,
+						stage: manualFixtureStages.includes(stage) ? stage : undefined,
+						readbackListenError: readbackListenErrors.includes(
+							readbackListenError,
+						)
+							? readbackListenError
+							: undefined,
+					};
+				} catch {
+					// A process may exit before emitting its diagnostic.
+				}
+				expect(
+					matches,
+					JSON.stringify({
+						stage,
+						expectedStatus,
+						status: result.status,
+						signal: result.signal,
+						spawnError: (result.error as NodeJS.ErrnoException | undefined)
+							?.code,
+						diagnostic,
+					}),
+				).toBe(true);
+			}
+			return result;
+		};
 		const secrets = [serviceToken, keyringKey, tls.key];
 
 		// Enabled: the drain is wired and the Sandbox bootstrap carries the gate's values.
@@ -3807,8 +3918,7 @@ export const serviceToken = ${JSON.stringify(serviceToken)};`,
 			`${base}\n${transport.bootstrap}\n${transport.worker}`,
 		);
 		expect((await sameAsApi(exceptionApproval)).status).toBe("enabled");
-		const enabled = run(environment(exceptionApproval));
-		expect(enabled.status, enabled.stderr).toBe(0);
+		const enabled = runManual("enabled", environment(exceptionApproval));
 		expect(lastLine(enabled.stdout)).toEqual({
 			manualDrain: true,
 			standard: null,
@@ -3857,14 +3967,19 @@ export const serviceToken = ${JSON.stringify(serviceToken)};`,
 			record: unknown,
 			value: string | undefined,
 			agent: string,
+			stage = "publication",
 		) =>
-			run({
+			runManual(stage, {
 				...environment(record),
 				AGENT_INFRA_CONNECTION_MANUAL_PUBLICATION_CONTRACT: value,
 				RUN_PUBLICATION_AGENT: agent,
 			});
-		const associatedRun = published(exceptionApproval, contract, "agent-alice");
-		expect(associatedRun.status, associatedRun.stderr).toBe(0);
+		const associatedRun = published(
+			exceptionApproval,
+			contract,
+			"agent-alice",
+			"associated",
+		);
 		expect(lastLine(associatedRun.stdout).publication).toEqual({
 			contract,
 			associated: true,
@@ -3887,16 +4002,22 @@ export async function resolveConnectionConsumerBindingsByAgent() {
 }
 `;
 		await writeFile(path, automaticModule);
-		const currentManual = (extra: Record<string, string | undefined> = {}) =>
-			run({
-				...environment(exceptionApproval),
-				AGENT_INFRA_CONNECTION_MANUAL_PUBLICATION_CONTRACT: contract,
-				RUN_PUBLICATION_AGENT: "agent-alice",
-				RUN_MANUAL_COEXISTENCE: "true",
-				...extra,
-			});
+		const currentManual = (
+			extra: Record<string, string | undefined> = {},
+			expectedStatus: 0 | "nonzero" = 0,
+		) =>
+			runManual(
+				"manual-coexistence",
+				{
+					...environment(exceptionApproval),
+					AGENT_INFRA_CONNECTION_MANUAL_PUBLICATION_CONTRACT: contract,
+					RUN_PUBLICATION_AGENT: "agent-alice",
+					RUN_MANUAL_COEXISTENCE: "true",
+					...extra,
+				},
+				expectedStatus,
+			);
 		const coexistence = currentManual();
-		expect(coexistence.status, coexistence.stderr).toBe(0);
 		const selected = lastLine(coexistence.stdout);
 		const applyManual = async (value: typeof selected, allowed: boolean) => {
 			const api = fakeKubernetesApi();
@@ -3935,7 +4056,6 @@ export async function resolveConnectionConsumerBindingsByAgent() {
 		const failedAutomatic = currentManual({
 			REGISTERED_RESOLVER_FAILS: "true",
 		});
-		expect(failedAutomatic.status, failedAutomatic.stderr).toBe(0);
 		await applyManual(lastLine(failedAutomatic.stdout), false);
 		await writeFile(path, automaticModule);
 		await applyManual(
@@ -3953,8 +4073,10 @@ export async function resolveConnectionConsumerBindingsByAgent() {
 			),
 			false,
 		);
-		const failedManual = currentManual({ MANUAL_SOURCE_FAILS: "true" });
-		expect(failedManual.status).not.toBe(0);
+		const failedManual = currentManual(
+			{ MANUAL_SOURCE_FAILS: "true" },
+			"nonzero",
+		);
 		expect(failedManual.stdout).toContain(
 			"controlled manual source unavailable",
 		);
@@ -4004,7 +4126,6 @@ export async function resolveConnectionConsumerBindingsByAgent() {
 			contract.replace('"revision":"1"', '"revision":"2"'),
 		]) {
 			const refused = published(exceptionApproval, invalid, "agent-alice");
-			expect(refused.status, refused.stderr).toBe(0);
 			expect(lastLine(refused.stdout)).not.toHaveProperty("publication");
 			expect(refused.stderr).toContain(
 				JSON.stringify({
@@ -4020,7 +4141,6 @@ export async function resolveConnectionConsumerBindingsByAgent() {
 			contract,
 			"agent-alice",
 		);
-		expect(closed.status, closed.stderr).toBe(0);
 		expect(lastLine(closed.stdout)).toEqual({
 			manualDrain: false,
 			standard: null,
@@ -4038,15 +4158,52 @@ export async function resolveConnectionConsumerBindingsByAgent() {
 			`${base}\n${transport.bootstrap}\n${transport.worker.replace(join(tls.directory, "tls.key"), "/missing/tls.key")}`,
 		]) {
 			await writeFile(path, module);
-			const refused = run(environment(exceptionApproval));
-			expect(refused.status).not.toBe(0);
+			const refused = runManual(
+				"invalid-transport",
+				environment(exceptionApproval),
+				"nonzero",
+			);
 			expect(lastLine(refused.stdout)).toMatchObject({
 				error: "CONNECTION_MANUAL_INSTALLATION_WORKER_UNAVAILABLE",
 			});
+			expect(lastLine(refused.stdout)).not.toHaveProperty(
+				"readbackListenError",
+			);
 			for (const secret of [...secrets, "/missing/tls.key"]) {
 				expect(refused.stdout).not.toContain(secret);
 				expect(refused.stderr).not.toContain(secret);
 			}
+		}
+
+		// Hold an OS-assigned port through an explicit bind failure.
+		const occupied = createServer();
+		try {
+			occupied.listen(0);
+			await once(occupied, "listening");
+			const address = occupied.address();
+			if (!address || typeof address === "string")
+				throw new Error("Readback collision fixture did not bind a TCP port");
+			await writeFile(
+				path,
+				`${base}\n${transport.bootstrap.replace(`:${readbackPort}/`, `:${address.port}/`)}\n${transport.worker}`,
+			);
+			const refused = runManual(
+				"occupied-port",
+				{
+					...environment(exceptionApproval),
+					RUN_MANUAL_READBACK_PORT: String(address.port),
+				},
+				1,
+			);
+			expect(lastLine(refused.stdout)).toEqual({
+				error: "CONNECTION_MANUAL_INSTALLATION_WORKER_UNAVAILABLE",
+				stage: "readback-listen",
+				readbackListenError: "EADDRINUSE",
+			});
+		} finally {
+			await new Promise<void>((resolve, reject) =>
+				occupied.close((error) => (error ? reject(error) : resolve())),
+			);
 		}
 
 		// Dormant exactly when the API is: nothing is assembled and the reason is logged.
@@ -4071,8 +4228,7 @@ export async function resolveConnectionConsumerBindingsByAgent() {
 		] as const;
 		for (const [record, reason] of dormant) {
 			expect(await sameAsApi(record)).toEqual({ status: "dormant", reason });
-			const result = run(environment(record));
-			expect(result.status, result.stderr).toBe(0);
+			const result = runManual("dormant", environment(record));
 			expect(lastLine(result.stdout)).toEqual({
 				manualDrain: false,
 				standard: null,
@@ -4104,8 +4260,10 @@ export async function resolveConnectionConsumerBindingsByAgent() {
 			status: "dormant",
 			reason: "confirmed_principals_unresolvable",
 		});
-		const unresolved = run(environment(exceptionApproval));
-		expect(unresolved.status, unresolved.stderr).toBe(0);
+		const unresolved = runManual(
+			"unresolved-principals",
+			environment(exceptionApproval),
+		);
 		expect(lastLine(unresolved.stdout)).toMatchObject({
 			manualDrain: false,
 			bootstrap: null,

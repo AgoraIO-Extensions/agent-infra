@@ -4,6 +4,18 @@
 在所选预览槽位启用合成站点。省略 `environments/<slot>/browser-acceptance-site.json` 时原流程保持不变。
 站点的 origin 和证书需有实际登记。站点和业务 API 使用独立 HTTPS origin。
 
+## 登记前来源采样
+
+登记前先在所选槽位原有 Platform HTTPS 入口，分别取证部署验证端、候选 Sandbox 网络放置
+和获授权测试操作者。固定目标、回执绑定和可登记条件见
+[工程 Spec §11.5](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#预览浏览器站点登记前的入口来源采样)。
+该采样入口由后续实现交付。现有 `status` 和 `configure` 分别用于状态回读和已批准登记的供应。
+
+来源核验后走原私有配置评审，再由原安装者签发短期 operator 并供应登记。原 writer
+部署站点后，仍需收集实际部署验证端、普通 Web 候选会话 Browser 正例和规则外拒绝。
+先后顺序和临时资源收口见
+[工作流 Spec §10.2](../../docs/architecture/SPEC-ai-native-development-workflow.md#预览浏览器站点供应顺序)。
+
 ## 受保护输入
 
 `browser-acceptance-site.json` 只含 `schemaVersion: 1`、`slot`、`origin`、`accessRule`、UTC `expiresAt`、

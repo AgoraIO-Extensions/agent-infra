@@ -25,6 +25,8 @@ jobs:
       id-token: write
     steps:
       - name: Download trusted executor code
+        # Leave 75 minutes of the job for setup, maintenance and cleanup.
+        timeout-minutes: 15
         env:
           EXECUTOR_SOURCE_SHA: ${{ github.sha }}
         run: |
@@ -32,7 +34,8 @@ jobs:
           [[ "$EXECUTOR_SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]
           archive="$RUNNER_TEMP/executor.tar.gz"
           curl --fail --location --proto '=https' --tlsv1.2 --silent --show-error \
-            --connect-timeout 10 --max-time 60 --retry 3 --retry-all-errors \
+            --connect-timeout 10 --speed-limit 4096 --speed-time 60 \
+            --max-time 480 --retry 3 --retry-max-time 300 --retry-all-errors \
             "https://codeload.github.com/AgoraIO-Extensions/agent-infra/tar.gz/$EXECUTOR_SOURCE_SHA" --output "$archive"
           metadata="$RUNNER_TEMP/executor-commit.json"
           curl --fail --location --proto '=https' --tlsv1.2 --silent --show-error \
