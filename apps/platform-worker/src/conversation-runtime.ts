@@ -17,6 +17,7 @@ import type {
 	RuntimeNativeCapabilityRequestV5,
 	RuntimeNativeCapabilityRequestV6,
 	RuntimeRestoreExecutionKeyRequestV4,
+	RuntimeStatusV1,
 } from "@agent-infra/contracts/runtime";
 import {
 	RuntimeEventAckRequestV4Schema,
@@ -105,7 +106,7 @@ function nativeToolTemplate(
 }
 
 function executionStatusTerminal(
-	status: ConversationRuntimeStateV2["executionStatus"],
+	status: ConversationRuntimeStateV2["executionStatus"] | RuntimeStatusV1,
 ) {
 	return (
 		status === "completed" || status === "failed" || status === "cancelled"
