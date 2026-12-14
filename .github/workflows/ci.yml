@@ -810,9 +810,34 @@ jobs:
           SOURCE_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
           CI_CACHE_WRITE: ${{ github.event_name == 'push' }}
           IMAGE_NAMES: ${{ needs.changes.outputs.images }}
+          RUNTIME_CHANGED: ${{ needs.changes.outputs.runtime }}
         run: |
-          node deploy/release/ci-image-build.mjs build --images="${IMAGE_NAMES}"
+          set -euo pipefail
+          args=(--images="$IMAGE_NAMES")
+          if [[ "$RUNTIME_CHANGED" == 'true' ]]; then
+            args+=(--paseo-file-probes)
+          fi
+          node deploy/release/ci-image-build.mjs build "${args[@]}"
           df -Pk "$(docker info --format '{{.DockerRootDir}}')" | awk 'NR==2 {print "runner-disk: phase=after-deployment-images available_kib=" $4}'
+
+      - name: Probe Claude and OpenCode Paseo development images
+        id: paseo_file_probe
+        if: ${{ steps.images.outcome == 'success' && needs.changes.outputs.runtime == 'true' }}
+        timeout-minutes: 24
+        run: |
+          set -euo pipefail
+          output="$RUNNER_TEMP/paseo-file-development"
+          mkdir -p "$output"
+          node deploy/release/ci-paseo-file-probe.mjs .ci-images/build.json "$output" 2>&1 | tee "$output/probe.log"
+
+      - name: Preserve Paseo development evidence
+        if: ${{ !cancelled() && steps.paseo_file_probe.outcome != 'skipped' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: paseo-file-development-${{ env.SOURCE_COMMIT }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/paseo-file-development/
+          if-no-files-found: error
+          retention-days: 14
 
       - name: Verify built Web image compatibility
         if: ${{ steps.images.outcome == 'success' && needs.changes.outputs.web == 'true' }}

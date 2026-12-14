@@ -1975,6 +1975,9 @@ async function runFileBridgeImageProbe() {
 		driver,
 		namespace,
 		imageReference,
+		...(process.argv[2] === "--file-bridge-paseo" && {
+			paseo: JSON.parse(await readFile("/probe/paseo.json", "utf8")),
+		}),
 		contracts,
 		runtime,
 	});
@@ -2007,7 +2010,9 @@ async function runFileBridgeImageProbe() {
 const entrypoint = process.argv[1];
 if (entrypoint && import.meta.url === pathToFileURL(entrypoint).href) {
 	try {
-		if (process.argv[2] === "--file-bridge-origin")
+		if (
+			["--file-bridge-origin", "--file-bridge-paseo"].includes(process.argv[2])
+		)
 			await runFileBridgeImageProbe();
 		else if (process.argv[2] === "--peer-hold") await delay(240_000);
 		else if (
@@ -2060,6 +2065,9 @@ if (entrypoint && import.meta.url === pathToFileURL(entrypoint).href) {
 		model.closeAllConnections();
 		await new Promise((resolve) => model.close(resolve));
 		// Every child process group is gone; do not wait on any inherited handle.
-		if (process.argv[2] === "--file-bridge-origin") process.exit();
+		if (
+			["--file-bridge-origin", "--file-bridge-paseo"].includes(process.argv[2])
+		)
+			process.exit();
 	}
 }

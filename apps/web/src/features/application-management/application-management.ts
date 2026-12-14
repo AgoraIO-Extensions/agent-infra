@@ -1,6 +1,5 @@
 import {
 	ApplicationApiCredentialPageV1Schema,
-	ApplicationApiCredentialResponseV1Schema,
 	ApplicationApiCredentialRevocationV1Schema,
 	ApplicationMetadataV1Schema,
 	ApplicationRegistrationResponseV1Schema,
@@ -13,7 +12,6 @@ import type {
 import {
 	disableOwnApplicationV2,
 	getOwnApplicationV2,
-	issueOrRotateApplicationApiCredentialV2,
 	listApplicationApiCredentialsV2,
 	registerApplicationV2,
 	revokeApplicationApiCredentialV2,
@@ -24,9 +22,6 @@ import type {
 	DisableOwnApplicationV2Responses,
 	GetOwnApplicationV2Errors,
 	GetOwnApplicationV2Responses,
-	IssueOrRotateApplicationApiCredentialV2Data,
-	IssueOrRotateApplicationApiCredentialV2Errors,
-	IssueOrRotateApplicationApiCredentialV2Responses,
 	RegisterApplicationV2Errors,
 	RegisterApplicationV2Responses,
 } from "../../pilot/generated-v2/types.gen.js";
@@ -140,43 +135,6 @@ export async function disableOwnApplication(
 	if (
 		!result.data ||
 		!ApplicationMetadataV1Schema.safeParse(result.data).success
-	) {
-		throw requestError({
-			code: result.error?.code,
-			retryable: result.error?.retryable,
-		});
-	}
-	return result.data;
-}
-
-export type ApplicationCredentialRequest =
-	IssueOrRotateApplicationApiCredentialV2Data["body"];
-export type ApplicationCredentialResponse =
-	IssueOrRotateApplicationApiCredentialV2Responses[keyof IssueOrRotateApplicationApiCredentialV2Responses];
-
-export async function issueOrRotateApplicationCredential(
-	applicationId: string,
-	body: ApplicationCredentialRequest,
-	idempotencyKey: string,
-	client?: Client,
-): Promise<ApplicationCredentialResponse> {
-	const result: Awaited<
-		RequestResult<
-			IssueOrRotateApplicationApiCredentialV2Responses,
-			IssueOrRotateApplicationApiCredentialV2Errors,
-			false
-		>
-	> = await issueOrRotateApplicationApiCredentialV2({
-		client,
-		path: { applicationId },
-		body,
-		headers: { "Idempotency-Key": idempotencyKey },
-		responseStyle: "fields",
-		throwOnError: false,
-	});
-	if (
-		!result.data ||
-		!ApplicationApiCredentialResponseV1Schema.safeParse(result.data).success
 	) {
 		throw requestError({
 			code: result.error?.code,

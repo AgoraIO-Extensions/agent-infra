@@ -31,6 +31,10 @@ on:
           - claude
           - opencode
           - pi
+      paseo_projection:
+        description: Optional reviewed public, keyless RuntimeModelProjectionV4 JSON for a Claude or OpenCode SDK Session
+        required: false
+        type: string
       namespace:
         description: Target namespace, used only for the fixture Service DNS name
         required: true
@@ -44,7 +48,7 @@ concurrency:
 
 jobs:
   qualify:
-    if: github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main'
+    if: github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected
     name: Qualify FileBridge origin (linux/amd64)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -59,6 +63,7 @@ jobs:
       IMAGE_ROLE: ${{ inputs.role }}
       TARGET_NAMESPACE: ${{ inputs.namespace }}
       PLATFORM: linux/amd64
+      PASEO_PROJECTION: ${{ inputs.paseo_projection }}
     steps:
       - name: Validate qualification inputs
         id: validate
@@ -80,6 +85,10 @@ jobs:
           esac
           [[ "$TARGET_NAMESPACE" =~ $namespace ]] || fail "namespace must be a DNS label"
           [[ "$PLATFORM" == linux/amd64 ]] || fail "platform must be linux/amd64"
+          if [[ -n "${PASEO_PROJECTION:-}" ]]; then
+            [[ "$IMAGE_ROLE" == claude || "$IMAGE_ROLE" == opencode ]] || fail "Paseo qualification needs a Claude or OpenCode image"
+            (( ${#PASEO_PROJECTION} <= 32768 )) || fail "Paseo projection exceeds the input limit"
+          fi
       - name: Checkout tool source
         id: checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -98,6 +107,11 @@ jobs:
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: 24
+      - name: Set up pnpm for Paseo projection validation
+        if: ${{ inputs.paseo_projection != '' }}
+        uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
+        with:
+          version: 11.20.0
       - name: Pull the exact image
         id: pull
         timeout-minutes: 15
@@ -118,10 +132,18 @@ jobs:
           test "$(git rev-parse HEAD)" = "$TOOL_SOURCE_SHA"
           directory="$RUNNER_TEMP/file-bridge-qualification"
           mkdir -p "$directory"
+          args=(--role "$IMAGE_ROLE" --image-source "$IMAGE_SOURCE_SHA"
+            --platform "$PLATFORM" --namespace "$TARGET_NAMESPACE")
+          if [[ -n "${PASEO_PROJECTION:-}" ]]; then
+            pnpm --filter '@agent-infra/model-catalog...' install --frozen-lockfile --ignore-scripts
+            pnpm --filter '@agent-infra/model-catalog...' build
+            input="$RUNNER_TEMP/paseo-file-projection.json"
+            (umask 077 && printf '%s' "$PASEO_PROJECTION" > "$input")
+            trap 'rm -f "$input"' EXIT
+            args+=(--paseo-projection "$input")
+          fi
           node deploy/release/runtime-probe.mjs --file-bridge-qualification \
-            --role "$IMAGE_ROLE" --image-source "$IMAGE_SOURCE_SHA" \
-            --platform "$PLATFORM" --namespace "$TARGET_NAMESPACE" \
-            "$IMAGE_REFERENCE" "$directory/evidence.json" 2>&1 |
+            "${args[@]}" "$IMAGE_REFERENCE" "$directory/evidence.json" 2>&1 |
             tee "$directory/qualification.log"
       - name: Write qualification receipt
         id: receipt
@@ -167,6 +189,10 @@ jobs:
           const evidence = existsSync(join(directory, "evidence.json"))
             ? parse(readFileSync(join(directory, "evidence.json"), "utf8"))
             : null;
+          const projection = env.PASEO_PROJECTION ? parse(env.PASEO_PROJECTION) : undefined;
+          const projectionDigest = env.PASEO_PROJECTION
+            ? createHash("sha256").update(JSON.stringify(projection ?? null)).digest("hex")
+            : undefined;
           const inputs = {
             toolSourceSha: env.TOOL_SOURCE_SHA,
             image: env.IMAGE_REFERENCE,
@@ -174,10 +200,20 @@ jobs:
             role: env.IMAGE_ROLE,
             namespace: env.TARGET_NAMESPACE,
             platform: env.PLATFORM,
+            ...(projectionDigest && { paseoProjectionSha256: projectionDigest }),
           };
           // The CLI already enforces these; the receipt only passes when the
           // evidence it carries is bound to exactly the dispatched inputs.
+          const driver = evidence?.fileBridgeOrigin?.drivers?.[0];
+          const paseoBinding = projectionDigest
+            ? evidence?.boundary?.network === "shared-loopback" &&
+              evidence.fileBridgeOrigin?.drivers?.length === 1 &&
+              driver?.paseo?.transport === "paseo-sdk-pod" &&
+              driver?.paseo?.configurationRevision === projection?.configurationRevision &&
+              driver?.paseo?.fingerprint === projection?.fingerprint
+            : evidence?.boundary?.network !== "shared-loopback";
           const bound =
+            paseoBinding &&
             evidence?.kind === "runtime-image-file-bridge-qualification" &&
             evidence.status === "passed" &&
             evidence.tool?.commitSha === inputs.toolSourceSha &&

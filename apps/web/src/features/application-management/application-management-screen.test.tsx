@@ -16,7 +16,7 @@ import {
 	directoryRequestUrl,
 	directorySearchResponse,
 } from "../directory-test-fixtures.js";
-import type { ApplicationCredentialResponse } from "./application-management.js";
+import type { DeliveryMetadata } from "./application-credential-delivery.js";
 import type { ApplicationManagementViewState } from "./application-management-screen.js";
 import { ApplicationManagementScreen } from "./application-management-screen.js";
 
@@ -80,33 +80,28 @@ const metadata: ApplicationMetadataV1 = {
 	updatedAt: "2026-10-10T00:00:00Z",
 };
 
-const response: ApplicationCredentialResponse = {
-	metadata: {
-		applicationId: metadata.applicationId,
-		credentialId: "application-credential-1",
-		createdAt: "2026-10-10T00:00:00Z",
-		expiresAt: "2027-01-01T00:00:23.135Z",
-		lastUsedAt: null,
-		revokedAt: null,
-		scopes: ["agent:read", "agent:use"],
-	},
-	delivery: {
-		attemptId: "delivery-attempt-1",
-		grantRevision: "material-grant-1",
-		recipient: {
-			principalType: "application",
-			principalId: "recipient-service",
-		},
-		status: "accepted",
-	},
-	replayed: false,
+const response: DeliveryMetadata = {
+	schemaVersion: 1,
+	applicationId: metadata.applicationId,
+	credentialId: "application-credential-1",
+	createdAt: "2026-10-10T00:00:00Z",
+	expiresAt: "2026-10-10T00:00:30Z",
+	credentialExpiresAt: "2027-01-01T00:00:23.135Z",
+	scopes: ["agent:read", "agent:use"],
+	attemptId: "delivery-attempt-1",
+	grantRevision: "material-grant-1",
+	recipient: { principalType: "application", principalId: "recipient-service" },
+	status: "accepted",
+	phase: "accepted",
+	fence: "fence-1",
+	replayed: true,
 };
 
 function submitCredential() {
 	fireEvent.change(screen.getByLabelText("接收主体 ID"), {
 		target: { value: "recipient-1" },
 	});
-	fireEvent.click(screen.getByRole("button", { name: "签发应用凭证" }));
+	fireEvent.click(screen.getByRole("button", { name: "登记签发意图" }));
 }
 
 const changedScopes: {
@@ -294,7 +289,7 @@ describe("ApplicationManagementScreen", () => {
 		);
 
 		expect(screen.getByText("应用已停用")).toBeTruthy();
-		expect(screen.queryByRole("button", { name: "签发应用凭证" })).toBeNull();
+		expect(screen.queryByRole("button", { name: "登记签发意图" })).toBeNull();
 	});
 
 	it("opens a trimmed existing ID without registering or assuming access", () => {
@@ -380,14 +375,13 @@ describe("ApplicationManagementScreen", () => {
 	});
 
 	it("retains safe response metadata and prepares an explicit rotation of its returned ID", async () => {
-		const rotated: ApplicationCredentialResponse = {
+		const rotated: DeliveryMetadata = {
 			...response,
-			metadata: { ...response.metadata, credentialId: "rotated-credential-2" },
-			delivery: {
-				...response.delivery,
-				attemptId: "rotation-attempt-2",
-				status: "delivery_pending",
-			},
+			credentialId: "rotated-credential-2",
+			attemptId: "rotation-attempt-2",
+			status: "delivery_pending",
+			phase: "pending",
+			fence: null,
 		};
 		const onIssueCredential = vi
 			.fn()
@@ -403,13 +397,11 @@ describe("ApplicationManagementScreen", () => {
 			/>,
 		);
 		submitCredential();
-		await screen.findByText(response.metadata.credentialId);
+		await screen.findByText(response.credentialId);
 		for (const value of [
-			response.delivery.recipient.principalId,
-			response.delivery.attemptId,
-			response.delivery.grantRevision,
-			"尚未使用",
-			"未撤销",
+			response.recipient.principalId,
+			response.attemptId,
+			response.grantRevision,
 			"读取 Agent、使用 Agent",
 		])
 			expect(screen.getByText(value)).toBeTruthy();
@@ -417,36 +409,36 @@ describe("ApplicationManagementScreen", () => {
 		fireEvent.click(screen.getByRole("button", { name: "使用此凭证 ID 轮换" }));
 		expect(
 			(screen.getByLabelText("要轮换的凭证 ID") as HTMLInputElement).value,
-		).toBe(response.metadata.credentialId);
+		).toBe(response.credentialId);
 		expect(onIssueCredential).toHaveBeenCalledTimes(1);
-		fireEvent.click(screen.getByRole("button", { name: "轮换应用凭证" }));
-		await screen.findByText(rotated.metadata.credentialId);
-		expect(onIssueCredential.mock.calls[1]?.[0]).toEqual({
+		fireEvent.click(screen.getByRole("button", { name: "登记轮换意图" }));
+		await screen.findByText(rotated.credentialId);
+		expect(onIssueCredential.mock.calls[1]?.[0]).toMatchObject({
 			applicationId: metadata.applicationId,
 			body: {
 				operation: "rotate",
-				credentialId: response.metadata.credentialId,
-				recipient: response.delivery.recipient,
-				scopes: response.metadata.scopes,
-				expiresAt: response.metadata.expiresAt,
+				credentialId: response.credentialId,
+				recipient: response.recipient,
+				scopes: response.scopes,
+				expiresAt: response.credentialExpiresAt,
 			},
 		});
-		expect(screen.queryByText(response.metadata.credentialId)).toBeNull();
+		expect(screen.queryByText(response.credentialId)).toBeNull();
 	});
 
 	it.each([
-		["delivery_pending", "等待投递"],
-		["delivery_in_flight", "投递中"],
-		["accepted", "投递通道已接收"],
-		["failed", "投递失败"],
-		["unknown", "投递结果未知"],
+		["delivery_pending", "等待接收"],
+		["delivery_in_flight", "交付进行中"],
+		["accepted", "接收者已确认"],
+		["failed", "交付失败"],
+		["unknown", "交付结果未知"],
 	] as const)(
 		"shows actual %s status without retrying the operation",
 		async (status, label) => {
 			const onIssueCredential = vi.fn().mockResolvedValue({
 				...response,
 				replayed: true,
-				delivery: { ...response.delivery, status },
+				status,
 			});
 			render(
 				<ApplicationManagementScreen
@@ -456,11 +448,11 @@ describe("ApplicationManagementScreen", () => {
 			);
 			submitCredential();
 			await screen.findByText(label);
-			expect(screen.getByText(/当前展示原请求的回执/).textContent).toContain(
-				"原请求的回执，未再次签发",
+			expect(screen.getByText(/当前展示原交付记录/).textContent).toContain(
+				"当前展示原交付记录",
 			);
 			if (status === "unknown")
-				expect(screen.getByText(/无法确认材料是否已投递/)).toBeTruthy();
+				expect(screen.getByText(/请读取原交付记录和凭证列表/)).toBeTruthy();
 			expect(screen.queryByRole("button", { name: /重发|重试/ })).toBeNull();
 			expect(onIssueCredential).toHaveBeenCalledTimes(1);
 		},
@@ -477,7 +469,7 @@ describe("ApplicationManagementScreen", () => {
 				/>,
 			);
 			submitCredential();
-			await screen.findByText(response.metadata.credentialId);
+			await screen.findByText(response.credentialId);
 			view.rerender(
 				<ApplicationManagementScreen
 					state={state}
@@ -493,7 +485,7 @@ describe("ApplicationManagementScreen", () => {
 					onIssueCredential={onIssueCredential}
 				/>,
 			);
-			expect(screen.queryByText(response.metadata.credentialId)).toBeNull();
+			expect(screen.queryByText(response.credentialId)).toBeNull();
 			expect(
 				(screen.getByLabelText("接收主体 ID") as HTMLInputElement).value,
 			).toBe("");
@@ -503,10 +495,10 @@ describe("ApplicationManagementScreen", () => {
 	it.each(changedScopes)(
 		"ignores late success after $label",
 		async ({ state }) => {
-			let resolve: (value: ApplicationCredentialResponse) => void = () => {};
+			let resolve: (value: DeliveryMetadata) => void = () => {};
 			const onIssueCredential = vi.fn(
 				() =>
-					new Promise<ApplicationCredentialResponse>((done) => {
+					new Promise<DeliveryMetadata>((done) => {
 						resolve = done;
 					}),
 			);
@@ -532,7 +524,7 @@ describe("ApplicationManagementScreen", () => {
 			await act(async () => {
 				resolve(response);
 			});
-			expect(screen.queryByText(response.metadata.credentialId)).toBeNull();
+			expect(screen.queryByText(response.credentialId)).toBeNull();
 			expect(
 				screen.queryByRole("heading", { name: "应用凭证结果" }),
 			).toBeNull();
@@ -540,18 +532,18 @@ describe("ApplicationManagementScreen", () => {
 	);
 
 	it("does not retain results through unmount or accept another application's receipt", async () => {
-		let resolve: (value: ApplicationCredentialResponse) => void = () => {};
+		let resolve: (value: DeliveryMetadata) => void = () => {};
 		const onIssueCredential = vi
 			.fn()
 			.mockImplementationOnce(
 				() =>
-					new Promise<ApplicationCredentialResponse>((done) => {
+					new Promise<DeliveryMetadata>((done) => {
 						resolve = done;
 					}),
 			)
 			.mockResolvedValueOnce({
 				...response,
-				metadata: { ...response.metadata, applicationId: "wrong-application" },
+				applicationId: "wrong-application",
 			});
 		const view = render(
 			<ApplicationManagementScreen
@@ -570,13 +562,13 @@ describe("ApplicationManagementScreen", () => {
 		await act(async () => {
 			resolve(response);
 		});
-		expect(screen.queryByText(response.metadata.credentialId)).toBeNull();
+		expect(screen.queryByText(response.credentialId)).toBeNull();
 		submitCredential();
 		await waitFor(() =>
 			expect(
 				(
 					screen.getByRole("button", {
-						name: "签发应用凭证",
+						name: "登记签发意图",
 					}) as HTMLButtonElement
 				).disabled,
 			).toBe(false),
@@ -597,11 +589,11 @@ describe("ApplicationManagementScreen", () => {
 		);
 		submitCredential();
 		fireEvent.click(screen.getByRole("button", { name: "正在提交…" }));
-		await screen.findByText(response.metadata.credentialId);
+		await screen.findByText(response.credentialId);
 		expect(onIssueCredential).toHaveBeenCalledTimes(1);
 		fireEvent.click(screen.getByRole("button", { name: "使用此凭证 ID 轮换" }));
-		fireEvent.click(screen.getByRole("button", { name: "轮换应用凭证" }));
+		fireEvent.click(screen.getByRole("button", { name: "登记轮换意图" }));
 		await waitFor(() => expect(onIssueCredential).toHaveBeenCalledTimes(2));
-		expect(screen.queryByText(response.metadata.credentialId)).toBeNull();
+		expect(screen.queryByText(response.credentialId)).toBeNull();
 	});
 });
