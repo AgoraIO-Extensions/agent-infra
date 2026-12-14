@@ -142,7 +142,10 @@ test("failed and queued checks are named with who acts", () => {
 		},
 		now,
 	);
-	assert.deepEqual(kinds(queued), ["runner-queue:user"]);
+	assert.deepEqual(kinds(queued), ["runner-queue:github"]);
+	assert.match(queued.blockers[0].detail, /最长 30 分钟/);
+	assert.match(queued.blockers[0].next, /主会话.*当前 head.*巡检/);
+	assert.doesNotMatch(queued.blockers[0].next, /容量不足|全局卡点/);
 	const running = diagnose(
 		{
 			repository: rules(),
@@ -287,6 +290,8 @@ test("reruns, grouped failures and missing required checks", () => {
 		cancelled.blockers[0].detail,
 		/^1 个检查未通过：PR Gate（CANCELLED）/,
 	);
+	assert.match(cancelled.blockers[0].next, /全部被取消时.*交回主会话/);
+	assert.doesNotMatch(cancelled.blockers[0].next, /重跑一次/);
 	const missing = diagnose(
 		{
 			repository: rules(),
@@ -294,7 +299,10 @@ test("reruns, grouped failures and missing required checks", () => {
 		},
 		now,
 	);
-	assert.deepEqual(kinds(missing), ["required-missing:implementer"]);
+	assert.deepEqual(kinds(missing), ["required-missing:reviewer"]);
+	assert.match(missing.blockers[0].detail, /必需检查 PR Gate.*当前 head/);
+	assert.match(missing.blockers[0].next, /核对当前 head.*缺失原因/);
+	assert.match(missing.blockers[0].next, /主会话/);
 	const run = (name, status, conclusion, databaseId, createdAt) => ({
 		...check(name, status, conclusion, createdAt),
 		checkSuite: {

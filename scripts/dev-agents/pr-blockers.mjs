@@ -240,7 +240,7 @@ export function diagnose(
 			"check-failed",
 			`${failed.length} 个检查未通过：${failed.map((check) => `${check.name}（${check.conclusion}）`).join("、")}。${first ? ` 日志：${first}` : ""}`,
 			"implementer",
-			"读失败 job 的日志并修复；全部为 CANCELLED 且没有新提交时，重跑一次即可。",
+			"读失败 job 的日志，确认需要改代码时再修复。全部被取消时，记录当前 head 和运行结果后交回主会话。",
 		);
 	}
 	const queued = requiredChecks
@@ -255,8 +255,8 @@ export function diagnose(
 		add(
 			"runner-queue",
 			`${queued.length} 个检查排队超过 ${QUEUE_ALERT_MINUTES} 分钟（最长 ${Math.max(...queued.map((check) => check.waited))} 分钟）。`,
-			"user",
-			"runner 容量不足，登记全局卡点 `runner`，不要反复重跑。",
+			"github",
+			"由主会话记录当前 head 和待通过的检查，结束本轮，等巡检通知结果。排队期间不要取消或重跑。",
 		);
 	}
 	const names = new Set(requiredChecks.map((check) => check.name));
@@ -277,8 +277,8 @@ export function diagnose(
 		add(
 			"required-missing",
 			`必需检查 ${missing.join("、")} 没有出现在当前 head 上。`,
-			"implementer",
-			"推送新提交或重跑 CI，让必需检查在当前 head 上运行。",
+			"reviewer",
+			"核对当前 head 上的 workflow 触发条件、运行记录和必需检查名称，查明缺失原因后交回主会话。排查时保留当前提交和权限设置，勿取消或重跑运行。",
 		);
 	}
 	const open = pr.reviewThreads.nodes.filter((thread) => !thread.isResolved);

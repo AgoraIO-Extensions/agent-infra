@@ -32,6 +32,7 @@ import {
 	ASK_REASONS,
 	codexQueued,
 	consumeWake,
+	isForeignOrcaWake,
 	ownedAsks,
 	ownedBy,
 	renderNotices,
@@ -504,6 +505,7 @@ export async function handle(
 			repositoryRoot(fileURLToPath(new URL(".", import.meta.url))),
 	} = {},
 ) {
+	const event = payload?.hook_event_name;
 	const cwd = typeof payload?.cwd === "string" ? payload.cwd : process.cwd();
 	// A session whose working directory is gone (its worktree was cleaned up)
 	// but that still owns Issues is handled from the checkout this hook runs
@@ -517,7 +519,14 @@ export async function handle(
 			? repositoryRoot(cwd)
 			: null;
 	if (!root) return null;
-	const event = payload?.hook_event_name;
+	if (
+		event === "UserPromptSubmit" &&
+		isForeignOrcaWake(payload.session_id, payload.prompt, { dir })
+	)
+		return {
+			decision: "block",
+			reason: "这条 Orca 唤醒属于另一个 Codex 线程。",
+		};
 	// Every hook event renews the session's lease, so the lease is the time of
 	// its last hook event and a session that is working is never judged idle.
 	try {
