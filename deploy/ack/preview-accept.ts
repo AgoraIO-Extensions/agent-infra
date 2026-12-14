@@ -44,6 +44,7 @@ function deployed(context: Context) {
 		sourceSha: state.sourceSha,
 		branchSha256: state.branchSha256,
 		sourceRun: state.sourceRun,
+		...(state.verificationRun ? { verificationRun: state.verificationRun } : {}),
 	};
 }
 

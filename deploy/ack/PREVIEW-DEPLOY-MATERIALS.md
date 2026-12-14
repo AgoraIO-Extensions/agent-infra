@@ -99,6 +99,9 @@ Browser declaration schema 解析并以 JSON 序列化后的 SHA-256。选用已
 用原普通部署验证正式绑定。已受理操作沿原 Session/fence 核对。参见
 [工程 Spec §10.4](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#具名-claude-paseo-浏览器隔离候选)。
 同槽撤销使用该节规定的撤销完成证据。只提交材料或完成 Helm rollout 时，发布仍待核实。
+续办沿原安装的 namespace UID 恢复本地投影，并从原预检归档复核已安装 Worker 的容量规则。
+槽位状态的 `sourceRun` 提供实际 Helm 安装运行，供普通验收读取该次 Prepare 制品。
+核实由后续运行完成时，槽位另保留 `verificationRun`。
 
 File Exchange 根据已投影的 `storage.credentialsFile` 读取对应文件，省略时由预览的 API 进程
 通过同一 S3 SDK client 解析部署身份的凭据链。缺少凭据的 API 在进入 Ready 前拒绝启动。需要 SDK 凭据链的预览探针从当前 API 的健康响应读取固定确认状态；

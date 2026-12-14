@@ -169,8 +169,8 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 		assert(!recovery && !browserSite, withdrawalError);
 		const values = checkWithdrawal(pending);
 		const archive = join(work, "preview-withdrawal-installed-archive");
-		assert(typeof values.deploymentPreflightResults === "string" && values.deploymentPreflightResults, withdrawalError);
-		writeFileSync(archive, values.deploymentPreflightResults, { flag: "wx", mode: 0o600 });
+		writeFileSync(archive, pending.archive, { flag: "wx", mode: 0o600 });
+		restoreClaudePaseoWithdrawalArchive(slot.laneRoot, selected, pending.target.sourceSha, pending.archive);
 		claimWithdrawal(pending);
 		let verified = pending;
 		if (!pending.exit) {
@@ -183,7 +183,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 		helm(["test", release, ...namespaceArgs, "--timeout", "5m"]);
 		checkWithdrawal(pending);
 		const manifest = helm(["get", "manifest", release, ...namespaceArgs, "--revision", String(pending.revision)]);
-		await verifyPreviewWorkers(slot, target, namespaceUid, manifest, approved.ingressClassName, kube);
+		await verifyPreviewWorkers(slot, values.deploymentRelease, namespaceUid, manifest, approved.ingressClassName, kube);
 		verifyPreviewPreflight(slot, pending.revision, archive);
 		verifyWithdrawal(verified);
 		updateSlot("reconcile", namespace, release, mutationEnv, undefined, version, pending.revision);

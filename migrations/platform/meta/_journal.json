@@ -855,6 +855,13 @@
       "when": 1797137557764,
       "tag": "0125_template_publication_deployment",
       "breakpoints": true
+    },
+    {
+      "idx": 126,
+      "version": "7",
+      "when": 1797215964352,
+      "tag": "0126_workload_attempted_deployment_binding",
+      "breakpoints": true
     }
   ]
 }

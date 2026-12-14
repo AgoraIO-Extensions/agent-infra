@@ -24,6 +24,8 @@ import { previewSingleAgentRelease } from "../deploy/ack/preview-single-agent.ts
 import { updateSlot } from "../deploy/ack/preview-slot-writer.ts";
 import { main as previewStatus } from "../deploy/ack/preview-status.ts";
 import { measurePreparedPreviewJobs } from "../deploy/ack/preview-template-preflight.ts";
+import { verifyPreviewWorkers } from "../deploy/ack/preview-verify.ts";
+import { workloadResourceConfigurationHashV1 } from "../packages/platform-core/src/workload-resource-configuration.ts";
 import {
 	networkPolicyDeploymentConfig,
 	previewPlatformAdmission,
@@ -476,6 +478,8 @@ esac
 	return {
 		sourceSha,
 		release,
+		slot,
+		kube,
 		phase,
 		fixtureActive: () => fixtureActive,
 		marker: () => JSON.parse(readFileSync(markerFile, "utf8")),
@@ -751,6 +755,135 @@ test("pending Claude Paseo withdrawal resumes only the installed revision and se
 		attempt: "1",
 	};
 	const sealed = "b".repeat(64);
+	const capacity = {
+		schemaVersion: 1,
+		resourceProfileRef: "fixture",
+		resources: {
+			requests: { cpu: "500m", memory: "1Gi" },
+			limits: { cpu: "1", memory: "2Gi" },
+		},
+		storageSize: "2Gi",
+		storageClassName: "fixture-storage",
+	};
+	const digest = `sha256:${"d".repeat(64)}`;
+	const profiles = [
+		{
+			imageDigest: digest,
+			resourceProfileRef: capacity.resourceProfileRef,
+			resourceConfigurationHash: workloadResourceConfigurationHashV1(capacity),
+		},
+	];
+	const encode = (value) =>
+		Buffer.from(JSON.stringify(value)).toString("base64");
+	const evidence = encode({ synthetic: true });
+	const evidenceSha = createHash("sha256")
+		.update(Buffer.from(evidence, "base64"))
+		.digest("hex");
+	const files = Object.fromEntries(
+		["claude", "codex", "opencode", "pi"].flatMap((id) => [
+			[`api/template-validation-${id}.json`, evidence],
+			[`evidence/template-validation/${id}/preflight.json`, evidence],
+			[`evidence/template-validation/${id}/candidate.json`, evidence],
+		]),
+	);
+	files["worker/execution-capacity-profiles.json"] = encode({ profiles });
+	files[`evidence/capacity/${evidenceSha}.json`] = evidence;
+	const archive = pack(
+		{ files, source: f.sourceSha, capacity: evidenceSha },
+		[],
+	);
+	const sourceRepos = "ghcr.io/agoraio-extensions/agent-infra/";
+	const manifest = (roles) => ({
+		schemaVersion: 1,
+		commitSha: f.sourceSha,
+		platform: "linux/amd64",
+		images: Object.fromEntries(
+			Object.entries(roles).map(([role, name]) => [
+				role,
+				{ repository: sourceRepos + name, digest },
+			]),
+		),
+	});
+	const installedRelease = {
+		source: { ...f.release.source, releaseRun: 81, attempt: 2 },
+		manifests: {
+			"platform-amd64": manifest({
+				web: "web",
+				platformApi: "platform-api",
+				platformWorker: "platform-worker",
+				enterpriseDirectorySync: "enterprise-directory-sync",
+			}),
+			"runtime-host": manifest({
+				runtimeHost: "agent-runtime-host",
+				customBase: "custom-agent-base",
+			}),
+			"templates-amd64": manifest({
+				claude: "agent-runtime-claude",
+				pi: "agent-runtime-pi",
+				opencode: "agent-runtime-opencode",
+				codex: "agent-runtime-codex",
+			}),
+		},
+	};
+	const laneFile = join(f.slot.laneRoot, "environments/p2/lane.json");
+	const lane = JSON.parse(readFileSync(laneFile, "utf8"));
+	const prefix = "registry.example.test/agent-infra";
+	lane.images = {
+		...lane.images,
+		pullPrefix: prefix,
+		releasePullPrefix: prefix + "/preview/p2",
+		retainedTemplateReleases: [],
+	};
+	lane.standardTemplateRegistry = {
+		repositories: ["agent-infra/agent-runtime-claude"],
+	};
+	writeFileSync(laneFile, JSON.stringify(lane));
+	const workerDirectory = join(f.slot.laneRoot, ".secrets/p2/config/worker");
+	mkdirSync(workerDirectory, { recursive: true });
+	writeFileSync(
+		join(workerDirectory, "session-capacity.json"),
+		JSON.stringify(capacity),
+		{ mode: 0o600 },
+	);
+	const workerSpec = {
+		containers: [
+			{
+				name: "platform-worker",
+				image: prefix + "/preview/p2/platform-worker@" + digest,
+			},
+		],
+	};
+	const installedManifest = JSON.stringify({
+		kind: "Deployment",
+		metadata: { name: "agent-infra-worker", namespace: lane.namespace },
+		spec: { template: { spec: workerSpec } },
+	});
+	const kube = (args, input) => {
+		if (
+			args[1] === "namespace" &&
+			args[2] === lane.namespace &&
+			args.includes("jsonpath={.metadata.uid}")
+		)
+			return "test-uid";
+		if (args[1] === "pods")
+			return JSON.stringify({
+				items: [
+					{
+						metadata: { name: "worker-pod", namespace: lane.namespace },
+						spec: workerSpec,
+						status: { conditions: [{ type: "Ready", status: "True" }] },
+					},
+				],
+			});
+		if (args[0] === "exec")
+			return JSON.stringify({
+				...capacity,
+				namespace: lane.namespace,
+				ingressClassName: "fixture-nginx",
+				profiles,
+			});
+		return f.kube(args, input);
+	};
 	const record = {
 		scope: {
 			namespace: "agent-infra-preview-p2",
@@ -760,7 +893,7 @@ test("pending Claude Paseo withdrawal resumes only the installed revision and se
 		target: { branch: origin.branch, sourceSha: f.sourceSha },
 		writer: { runId: origin.runId, attempt: origin.attempt },
 		priorRevision: 1,
-		archive: "original-archive",
+		archive,
 		revision: 2,
 		exit: "2026-12-01T00:00:00Z",
 	};
@@ -770,6 +903,7 @@ test("pending Claude Paseo withdrawal resumes only the installed revision and se
 	let canReadExit = false;
 	let pending = record;
 	const services = {
+		verifyPreviewWorkers,
 		readPendingClaudePaseoWithdrawal: () => pending,
 		readClaudePaseoSignerExit(value) {
 			assert.equal(value.revision, record.revision);
@@ -777,9 +911,9 @@ test("pending Claude Paseo withdrawal resumes only the installed revision and se
 		},
 		measurePreviewTemplatePreflight: () =>
 			assert.fail("must not repeat model preflight"),
-		verifyPreviewPreflight(_slot, revision, archive) {
+		verifyPreviewPreflight(_slot, revision, archivePath) {
 			assert.equal(revision, 2);
-			assert.equal(readFileSync(archive, "utf8"), "original-archive");
+			assert.equal(readFileSync(archivePath, "utf8"), archive);
 		},
 		readClaudePaseoWithdrawalHosts(value, _, verify) {
 			assert.deepEqual(value.scope, record.scope);
@@ -820,10 +954,11 @@ test("pending Claude Paseo withdrawal resumes only the installed revision and se
 		assert.equal(args[0], "get");
 		assert.equal(args[args.indexOf("--revision") + 1], "2");
 		return args[1] === "manifest"
-			? "deployed manifest"
+			? installedManifest
 			: JSON.stringify({
 					previewSlot: origin,
-					deploymentPreflightResults: "original-archive",
+					deploymentPreflightResults: archive,
+					deploymentRelease: installedRelease,
 				});
 	};
 	const retryWork = () => {
@@ -833,7 +968,7 @@ test("pending Claude Paseo withdrawal resumes only the installed revision and se
 	};
 	proofLost = true;
 	await assert.rejects(
-		f.run(services, { helm, work: retryWork() }),
+		f.run(services, { helm, kube, work: retryWork() }),
 		/signed readiness response lost/u,
 	);
 	assert.deepEqual(phases, [
@@ -845,7 +980,15 @@ test("pending Claude Paseo withdrawal resumes only the installed revision and se
 	]);
 	phases.length = 0;
 	proofLost = false;
-	assert.deepEqual(await f.run(services, { helm, work: retryWork() }), {
+	rmSync(join(f.slot.laneRoot, ".secrets/p2/release-config", f.sourceSha), {
+		recursive: true,
+	});
+	writeFileSync(
+		join(workerDirectory, "execution-capacity-profiles.json"),
+		'{"profiles":[]}',
+		{ mode: 0o600 },
+	);
+	assert.deepEqual(await f.run(services, { helm, kube, work: retryWork() }), {
 		revision: 2,
 		sourceSha: f.sourceSha,
 	});
@@ -859,7 +1002,7 @@ test("pending Claude Paseo withdrawal resumes only the installed revision and se
 	phases.length = 0;
 	pending = { ...pending, exit: undefined, hostSet: undefined };
 	await assert.rejects(
-		f.run(services, { helm, work: retryWork() }),
+		f.run(services, { helm, kube, work: retryWork() }),
 		/PREVIEW_CLAUDE_PASEO_WITHDRAWAL_UNAVAILABLE/u,
 	);
 	assert.deepEqual(phases, ["withdrawal-resume"]);
@@ -867,7 +1010,7 @@ test("pending Claude Paseo withdrawal resumes only the installed revision and se
 	canReadExit = true;
 	smokeFailed = true;
 	await assert.rejects(
-		f.run(services, { helm, work: retryWork() }),
+		f.run(services, { helm, kube, work: retryWork() }),
 		/Helm smoke failed/u,
 	);
 	assert.deepEqual(phases, [

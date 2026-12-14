@@ -5810,6 +5810,7 @@ describe("full-key execution capacity", () => {
 			},
 		};
 		const frozen = f.state;
+		let nativeReady: WorkloadReconciliationStateV1 | null = null;
 		for (const phase of ["ready", "failed"] as const) {
 			for (const candidate of [undefined, nextCandidate]) {
 				const next = fixture(
@@ -5824,6 +5825,7 @@ describe("full-key execution capacity", () => {
 				expect(next.state?.verified).toEqual(frozen.verified);
 				await next.tick(8);
 				expect(next.state?.phase).toBe("ready");
+				if (!candidate) nativeReady = next.state;
 				expect(
 					validateRuntimeModelProjectionV4(
 						next.state?.verified?.modelProjection,
@@ -5839,6 +5841,70 @@ describe("full-key execution capacity", () => {
 				);
 			}
 		}
+		const rejected = fixture(
+			{ ...f.options, registry: rejectedRegistry() },
+			{ configuration },
+		);
+		const cleanupWithoutResources = {
+			createCore: createWorkloadReconciliationV1,
+			createRuntime: (options: WorkloadRuntimeOptionsV1) => ({
+				...createWorkloadRuntimeV1(options),
+				closeRoute: async () => {},
+				cleanup: async () => true,
+			}),
+		};
+		await rejected.tick(8, true, cleanupWithoutResources);
+		expect(rejected.state).toMatchObject({ phase: "failed", verified: null });
+		expect(rejected.state?.candidate.modelProjection).toBeUndefined();
+		const initialRevision = rejected.state?.revision;
+		await rejected.tick(12, true, cleanupWithoutResources);
+		expect(rejected.state?.revision).toBe(initialRevision);
+		Object.assign(rejected.options, {
+			registry,
+			claudePaseoCandidate: nextCandidate,
+		});
+		expect(
+			createWorkloadRuntimeV1(rejected.options).deploymentBindingChanged?.(
+				rejected.state!,
+			),
+		).toBe(false);
+		await rejected.tick(9);
+		expect(rejected.state?.phase).toBe("ready");
+
+		assert(nativeReady);
+		const native = fixture(removed, { configuration, state: nativeReady });
+		expect(native.state?.phase).toBe("ready");
+		Object.assign(native.options, { claudePaseoCandidate: originalCandidate });
+		await native.tick(40, true, {
+			createCore: createWorkloadReconciliationV1,
+			createRuntime(options) {
+				return {
+					...createWorkloadRuntimeV1(options),
+					apply: async () => "pending",
+					closeRoute: async () => {},
+					cleanup: async () => true,
+					discardUnactivatedSecrets: async () => true,
+				};
+			},
+		});
+		expect(native.state?.phase).toBe("failed");
+		expect(native.state?.attemptedDeploymentBinding).toBe(
+			createWorkloadRuntimeV1(native.options).deploymentBindingFingerprint?.(
+				native.state!,
+			),
+		);
+		Object.assign(native.options, { claudePaseoCandidate: undefined });
+		expect(
+			createWorkloadRuntimeV1(native.options).deploymentBindingChanged?.(
+				native.state!,
+			),
+		).toBe(false);
+		await native.tick(9);
+		expect(native.state?.phase).toBe("ready");
+		expect(
+			validateRuntimeModelProjectionV4(native.state?.verified?.modelProjection)
+				.standardTemplateBinding,
+		).toEqual(binding);
 	});
 
 	it("persists approved SDK ACS and retained Native ECI capacity with Agent ECI and Session ACS", async () => {

@@ -482,7 +482,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv): Promise<void> 
 				const readRollout = (revision: number) => {
 					const after = previewStatus("status", env);
 					assert("state" in after && after.state === "deployed" && after.slot === inputs.slot && after.sourceSha === inputs.sourceSha &&
-						after.branchSha256 === branchHash(inputs.branch) && after.revision === revision && after.sourceRun ===
+						after.branchSha256 === branchHash(inputs.branch) && after.revision === revision && (after.verificationRun ?? after.sourceRun) ===
 						"https://github.com/" + repository + "/actions/runs/" + original.GITHUB_RUN_ID + "/attempts/" + original.GITHUB_RUN_ATTEMPT,
 						"PREVIEW_DEPLOYMENT_NOT_VERIFIED");
 					result.revision = after.revision;
@@ -495,6 +495,9 @@ export async function deployPreview(original: NodeJS.ProcessEnv): Promise<void> 
 					assertMaterialsCurrent?.();
 					assertEvidenceCurrent();
 					const uid = pendingWithdrawal.scope.claudePaseo.namespaceUid;
+					restorePreviewMaterial(slot, uid);
+					assertMaterialsCurrent?.();
+					assertEvidenceCurrent();
 					logsReady = true;
 					const rollout = await applyPreviewHelm({ slot, env, work, namespaceUid: uid, approved, kube, helm, log: fd, assertMaterialsCurrent });
 					readRollout(rollout.revision);
