@@ -973,6 +973,41 @@ test("isolated receivers cannot widen their operations, source, material access 
   assert.ok(validateWorkflowDocuments(original).some((error) => error.includes("receiver Environment")));
 });
 
+test("isolated receiver source bootstrap requires bounded transfer and exact source verification", async () => {
+  const original = await actualWorkflows();
+  for (const [name, mutate] of [
+    ["missing step deadline", (job) => { delete job.steps[0]["timeout-minutes"]; }],
+    ["expanded step deadline", (job) => { job.steps[0]["timeout-minutes"] = 9; }],
+    ["expanded job deadline", (job) => { job["timeout-minutes"] = 30; }],
+    ["ignored failure", (job) => { job.steps[0]["continue-on-error"] = true; }],
+    ["dispatch SHA", (job) => { job.steps[0].env.EXECUTOR_SOURCE_SHA = "${{ inputs.sha }}"; }],
+  ]) {
+    const workflows = structuredClone(original);
+    mutate(workflows["restore-ack-4438-receivers.yml"].jobs.receiver);
+    assert.ok(validateWorkflowDocuments(workflows).some((error) => error.includes("Isolated ACK receivers")), name);
+  }
+
+  for (const [expected, weakened] of [
+    ["--speed-limit 4096 --speed-time 60 ", ""],
+    ["--max-time 180", "--max-time 1800"],
+    ["--max-time 20 ", "--max-time 200 "],
+    ["--retry 1 --retry-delay 2", "--retry 3 --retry-delay 2"],
+    ["--retry-delay 2", "--retry-delay 0"],
+    ["--proto '=https' --tlsv1.2", "--insecure"],
+    ["https://codeload.github.com/AgoraIO-Extensions/agent-infra", "https://codeload.github.com/fork/agent-infra"],
+    ["/git/commits/$EXECUTOR_SOURCE_SHA", "/git/commits/main"],
+    ["^[a-f0-9]{40}$", "^[a-f0-9]{12,40}$"],
+    ["m.sha!==process.env.EXECUTOR_SOURCE_SHA||", ""],
+    ['!= "$expected_tree"', '!= "$expected_tree" && false'],
+  ]) {
+    const workflows = structuredClone(original);
+    const step = workflows["restore-ack-4438-receivers.yml"].jobs.receiver.steps[0];
+    assert.ok(step.run.includes(expected), expected);
+    step.run = step.run.replace(expected, weakened);
+    assert.ok(validateWorkflowDocuments(workflows).some((error) => error.includes("Isolated ACK receivers")), weakened);
+  }
+});
+
 test("p1 status accepts only trusted protected main and a read-only executor on the preview identity", async () => {
   for (const mutate of [
     workflow => { workflow.on.push = {}; },

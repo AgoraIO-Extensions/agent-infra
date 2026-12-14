@@ -335,6 +335,15 @@ const deploySetupSteps = [
 // The production deploy jobs let a slow executor archive finish and abort only on a stall (#5590).
 const DEPLOY_EXECUTOR_BOOTSTRAP = {...TRUSTED_EXECUTOR_BOOTSTRAP, run: TRUSTED_EXECUTOR_BOOTSTRAP.run.replace(
   "--connect-timeout 10 --max-time 60 --retry 3", "--connect-timeout 10 --speed-limit 4096 --speed-time 60 --max-time 1800 --retry 3")};
+const RECEIVER_EXECUTOR_BOOTSTRAP = {
+  ...TRUSTED_EXECUTOR_BOOTSTRAP,
+  "timeout-minutes": 8,
+  run: TRUSTED_EXECUTOR_BOOTSTRAP.run
+    .replace("^[a-f0-9]{40}$ ]]", "^[a-f0-9]{40}$ ]] || { echo EXECUTOR_SOURCE_SHA_INVALID >&2; exit 1; }")
+    .replaceAll("curl --fail", "curl --disable --fail")
+    .replace("--max-time 60 --retry 3", "--speed-limit 4096 --speed-time 60 --max-time 180 --retry 1 --retry-delay 2")
+    .replace("--max-time 20 --retry 3", "--max-time 20 --retry 1 --retry-delay 2"),
+};
 const deployReceiptStep = (phase) => ({
   name: `Upload ${phase} receipt`,
   ...(phase === "plan" && {id: "plan_receipt"}),
@@ -591,7 +600,7 @@ function validateDeployProduction(errors, workflows) {
     errors.push("Isolated ACK publication assembly requires its fixed queue, protected identity and bounded command");
   validateDirectoryTlsWorkflow(errors, workflows[directoryTlsWorkflow], TRUSTED_EXECUTOR_BOOTSTRAP);
   validateAgentVolumeWorkflow(errors, workflows[agentVolumeWorkflow], TRUSTED_EXECUTOR_BOOTSTRAP);
-  if (!validReceiverWorkflow(workflows[receiverWorkflow], TRUSTED_EXECUTOR_BOOTSTRAP))
+  if (!validReceiverWorkflow(workflows[receiverWorkflow], RECEIVER_EXECUTOR_BOOTSTRAP))
     errors.push("Isolated ACK receivers require the fixed operations, protected identity, source, receipt and write queue");
   validatePreviewDeployment(errors, workflows["deploy-preview.yml"], workflows["preview-writer.yml"]);
   const deploy = workflows["deploy-production.yml"];

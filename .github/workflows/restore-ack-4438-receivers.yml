@@ -41,18 +41,20 @@ jobs:
       ACK_4438_ORIGINAL_ATTEMPT: ${{ inputs.original-attempt }}
     steps:
       - name: Download trusted executor code
+        # Leave 12 minutes of the job budget for later steps.
+        timeout-minutes: 8
         env:
           EXECUTOR_SOURCE_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          [[ "$EXECUTOR_SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$EXECUTOR_SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]] || { echo EXECUTOR_SOURCE_SHA_INVALID >&2; exit 1; }
           archive="$RUNNER_TEMP/executor.tar.gz"
-          curl --fail --location --proto '=https' --tlsv1.2 --silent --show-error \
-            --connect-timeout 10 --max-time 60 --retry 3 --retry-all-errors \
+          curl --disable --fail --location --proto '=https' --tlsv1.2 --silent --show-error \
+            --connect-timeout 10 --speed-limit 4096 --speed-time 60 --max-time 180 --retry 1 --retry-delay 2 --retry-all-errors \
             "https://codeload.github.com/AgoraIO-Extensions/agent-infra/tar.gz/$EXECUTOR_SOURCE_SHA" --output "$archive"
           metadata="$RUNNER_TEMP/executor-commit.json"
-          curl --fail --location --proto '=https' --tlsv1.2 --silent --show-error \
-            --connect-timeout 10 --max-time 20 --retry 3 --retry-all-errors \
+          curl --disable --fail --location --proto '=https' --tlsv1.2 --silent --show-error \
+            --connect-timeout 10 --max-time 20 --retry 1 --retry-delay 2 --retry-all-errors \
             "https://api.github.com/repos/AgoraIO-Extensions/agent-infra/git/commits/$EXECUTOR_SOURCE_SHA" --output "$metadata"
           expected_tree=$(/home/runner/externals/node24/bin/node -e '
             const m=JSON.parse(require("node:fs").readFileSync(process.argv[1],"utf8"));
