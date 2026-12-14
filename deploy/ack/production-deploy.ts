@@ -1330,6 +1330,8 @@ function selectAppSource(context: Context, sourceSha: string): void {
 		throw new DeployError("DEPLOY_APP_SOURCE_UNSUPPORTED", "the App source chart is missing or reaches outside its checkout");
 	}
 	context.env.AGENT_INFRA_CHART_DIR = composeAppChart(context.source, dirname(executorChart), join(context.work, "app-chart"));
+	// Pending renders use the protected executor's decision with the selected App chart.
+	context.env.AGENT_INFRA_PRODUCTION_PENDING_RENDER = fileURLToPath(new URL("./production-pending-render.ts", import.meta.url));
 	context.receipt.appModules = modules;
 }
 
@@ -2796,6 +2798,7 @@ export async function main(phase: string, env: NodeJS.ProcessEnv = process.env, 
 	delete context.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE;
 	delete context.env.AGENT_INFRA_PUBLICATION_DEPLOYMENT;
 	delete context.env.AGENT_INFRA_EVALUATION_RENDERER_MODULE;
+	delete context.env.AGENT_INFRA_PRODUCTION_PENDING_RENDER;
 	delete context.env.AGENT_INFRA_ORDINARY_READBACK_ENTRY;
 	delete context.env.AGENT_INFRA_ORDINARY_READBACK_VERIFY_ENTRY;
 	delete context.env.AGENT_INFRA_ORDINARY_READBACK_VERIFY_OUTPUT;

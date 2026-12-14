@@ -1195,6 +1195,9 @@ process.exit(3);
 		`#!/usr/bin/env bash
 set -e
 printf '%s %s %s %s\\n' "$2" "$GITHUB_SHA" "$GITHUB_WORKSPACE" "$AGENT_INFRA_CHART_DIR" >> ${JSON.stringify(executorCalls)}
+if [[ "$2" == preflight-manifest && -n "$EXPECT_PRODUCTION_PENDING_RENDER" ]]; then
+  [[ "$AGENT_INFRA_PRODUCTION_PENDING_RENDER" == "$EXPECT_PRODUCTION_PENDING_RENDER" ]] || exit 14
+fi
 if [[ -n "$AGENT_INFRA_EVALUATION_RENDERER_MODULE" && "$EVAL_IGNORE_RENDERER" != 1 ]]; then
   case "$2" in
     preflight-manifest) node "$(dirname "$0")/scripts/render-evaluation.mjs" "$3"; exit ;;
@@ -2678,8 +2681,16 @@ test("production Eval deploy stages the retained Secret and then renders the sam
 		const h = harness({ evaluationStaged: enabled });
 		t.after(h.cleanup);
 		declareEvaluation(h, enabled);
+		const pendingRender = {
+			AGENT_INFRA_PRODUCTION_PENDING_RENDER:
+				"/untrusted/production-pending-render.ts",
+			EXPECT_PRODUCTION_PENDING_RENDER: join(
+				dirname(deployScript),
+				"production-pending-render.ts",
+			),
+		};
 		assert.equal(
-			h.run("plan", { DEPLOY_COMMAND: "deploy" }),
+			h.run("plan", { DEPLOY_COMMAND: "deploy", ...pendingRender }),
 			0,
 			h.receipt().error,
 		);
@@ -2692,7 +2703,7 @@ test("production Eval deploy stages the retained Secret and then renders the sam
 		});
 		const artifact = h.uploadAdministratorPlan();
 		assert.equal(
-			h.run("apply", { ...deployApply, ...artifact }),
+			h.run("apply", { ...deployApply, ...artifact, ...pendingRender }),
 			0,
 			h.receipt().error,
 		);
