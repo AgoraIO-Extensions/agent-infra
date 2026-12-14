@@ -22,10 +22,7 @@ import { gunzipSync, gzipSync } from "node:zlib";
 import { parse, parseAllDocuments } from "yaml";
 import { appSourceExports } from "../deploy/ack/app-executor.ts";
 import { previewPiCheckpointSampleSha256 } from "../deploy/ack/pi-checkpoint-pod-loss.ts";
-import {
-	piCheckpointSqlKey,
-	piCheckpointSqlPath,
-} from "../deploy/ack/pi-checkpoint-readonly.ts";
+import { piCheckpointSqlPath } from "../deploy/ack/pi-checkpoint-readonly.ts";
 import { browserSiteAdmissionName } from "../deploy/ack/preview-browser-acceptance-site.ts";
 import { browserOperatorKeyIdentity } from "../deploy/ack/preview-browser-operator.ts";
 import {
