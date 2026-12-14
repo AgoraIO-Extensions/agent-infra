@@ -14,6 +14,7 @@ import { createServer, request } from "node:https";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { createSecureContext } from "node:tls";
 import { promisify } from "node:util";
 import { gzipSync } from "node:zlib";
 import { eciPlacementFieldsV1 } from "../deploy/ack/networkpolicy-enforcement.mjs";
@@ -451,8 +452,20 @@ test("a completed attempt can only clean a gated Pod or a reverified terminal la
 		family: 4,
 		address: "8.8.4.4",
 	};
-	for (const state of ["gated", "terminal"]) {
-		const { objects, requests, kube } = fakePlacementKube();
+	for (const state of ["gated", "first-read", "terminal"]) {
+		let lookupFailed = false;
+		const { objects, requests, kube } = fakePlacementKube((args) => {
+			if (
+				state === "first-read" &&
+				!lookupFailed &&
+				args[0] === "get" &&
+				args[1] === "pod" &&
+				objects.has("Pod")
+			) {
+				lookupFailed = true;
+				throw new Error("transient GET failure");
+			}
+		});
 		const recorded = [];
 		assert.throws(
 			() =>
@@ -476,7 +489,7 @@ test("a completed attempt can only clean a gated Pod or a reverified terminal la
 						}
 					},
 				),
-			/PREVIEW_SOURCE_OPERATION_UNCONFIRMED|interrupted/u,
+			/PREVIEW_SOURCE_OPERATION_UNCONFIRMED|interrupted|transient GET failure/u,
 		);
 		assert.equal(objects.has("NetworkPolicy"), true);
 		const recover = (records) =>
@@ -500,6 +513,16 @@ test("a completed attempt can only clean a gated Pod or a reverified terminal la
 		}
 		assert.ok(!requests.includes("patch"));
 		const pod = objects.get("Pod");
+		assert.deepEqual(
+			recorded.find((entry) => entry.kind === "Pod"),
+			{
+				phase: "placement-object",
+				name: pod.metadata.name,
+				kind: "Pod",
+				uid: "uid-Pod",
+				resourceVersion: "1",
+			},
+		);
 		pod.metadata.uid = "replacement";
 		assert.throws(
 			() => recover(recorded),
@@ -687,7 +710,9 @@ test("the protected sampling command uses the original release, real TLS client 
 		publication.env.GITHUB_EVENT_PATH,
 		readFileSync(material.event),
 	);
-	publication.env.PREVIEW_SITE_PRECHECK = `51/1/sample/${commit}/71/1`;
+	publication.env.GITHUB_RUN_ID = protectedEnv.GITHUB_RUN_ID;
+	publication.env.GITHUB_RUN_ATTEMPT = protectedEnv.GITHUB_RUN_ATTEMPT;
+	publication.env.PREVIEW_SITE_PRECHECK = protectedEnv.PREVIEW_SITE_PRECHECK;
 	publication.prepare.display_title = "preview-images | p2";
 	Object.assign(
 		publication.files.get(publication.prepareArtifacts[0].id).value,
@@ -853,12 +878,17 @@ else process.exit(1);
 	t.after(tls.cleanup);
 	const requestPaths = [];
 	let loseResponse = false;
+	let oversizedResponse = false;
 	const server = createServer(
 		{ cert: tls.cert, key: tls.key },
 		(incoming, outgoing) => {
 			requestPaths.push(incoming.url);
 			if (loseResponse) {
 				outgoing.destroy();
+				return;
+			}
+			if (oversizedResponse) {
+				outgoing.end(Buffer.alloc(32 * 1024 + 1));
 				return;
 			}
 			outgoing.end("discard this response");
@@ -1094,16 +1124,20 @@ else process.exit(1);
 			new Date(actualRequest(sample)),
 		),
 	);
-	const reconcile = (clock = () => new Date()) =>
+	const reconcile = (
+		clock = () => new Date(),
+		initiations = [operator],
+		kubeReader = reader,
+	) =>
 		reconcileProtectedPreviewSourceRun({
 			slot: "p2",
 			run: "42",
 			attempt: "1",
 			logParts: 1,
-			operator: [operator],
+			operator: initiations,
 			pod: names[0],
 			clock,
-			kube: reader,
+			kube: kubeReader,
 		});
 	const receipt = reconcile();
 	assert.deepEqual(
@@ -1168,8 +1202,11 @@ https.request=(options, receive)=>request({...options, port:Number(process.env.P
 require('node:module').syncBuiltinESMExports();
 `,
 	);
-	for (const trusted of [false, true]) {
-		const directory = join(inbox, trusted ? "trusted" : "untrusted");
+	for (const outcome of ["untrusted", "lost", "oversized"]) {
+		const trusted = outcome !== "untrusted";
+		loseResponse = outcome === "lost";
+		oversizedResponse = outcome === "oversized";
+		const directory = join(inbox, outcome);
 		mkdirSync(directory, { mode: 0o700 });
 		writeFileSync(join(directory, "client-key.pem"), keys.privateKey, {
 			mode: 0o600,
@@ -1211,11 +1248,75 @@ require('node:module').syncBuiltinESMExports();
 			/PREVIEW_SOURCE_HTTPS_FAILED/u,
 		);
 		assert.equal(requestPaths.length, before + Number(trusted));
-		if (trusted) {
+		assert.equal(readFileSync(receiptFile, "utf8"), "");
+		if (outcome === "lost") {
 			await runCli("recover-operator", recoveryFile);
 			const [recovered] = JSON.parse(readFileSync(recoveryFile, "utf8"));
 			assert.equal(recovered.response, "unknown");
 			assert.equal(recovered.token, challenge.samples[0].token);
+			logRows = sampling.map((sample, index) =>
+				sample.kind === "operator"
+					? accessLog(
+							sample,
+							`192.0.2.${index + 1}`,
+							route,
+							new Date(recovered.requestedAt),
+						)
+					: canonicalLogs[index],
+			);
+			const responses = {};
+			reconcile(
+				() => new Date(),
+				[recovered],
+				(args) => {
+					const output = reader(args);
+					responses[JSON.stringify(args)] = output;
+					return output;
+				},
+			);
+			const readerBin = join(directory, "bin");
+			mkdirSync(readerBin, { mode: 0o700 });
+			writeFileSync(
+				join(readerBin, "readback-requests.json"),
+				JSON.stringify(responses),
+				{ mode: 0o600 },
+			);
+			writeFileSync(
+				join(readerBin, "kubectl"),
+				`#!${process.execPath}
+const fs = require("node:fs");
+const responses = JSON.parse(fs.readFileSync(${JSON.stringify(join(readerBin, "readback-requests.json"))}, "utf8"));
+const key = JSON.stringify(process.argv.slice(5));
+if (!Object.hasOwn(responses, key)) process.exit(1);
+process.stdout.write(responses[key]);
+`,
+				{ mode: 0o700 },
+			);
+			const readerConfig = join(directory, "reader.yaml");
+			writeFileSync(readerConfig, "fixture", { mode: 0o600 });
+			const output = join(directory, "reconciled.json");
+			await promisify(execFile)(
+				process.execPath,
+				[
+					entry,
+					"p2",
+					"42",
+					"1",
+					"1",
+					readerConfig,
+					names[0],
+					recoveryFile,
+					output,
+				],
+				{ env: { ...process.env, PATH: `${readerBin}:${protectedEnv.PATH}` } },
+			);
+			const reconciled = JSON.parse(readFileSync(output, "utf8"));
+			assert.equal(
+				reconciled.observations.find((entry) => entry.kind === "operator")
+					.observedAt,
+				recovered.requestedAt,
+			);
+			logRows = canonicalLogs;
 		} else {
 			await assert.rejects(
 				runCli("recover-operator", recoveryFile),
@@ -1277,6 +1378,91 @@ require('node:module').syncBuiltinESMExports();
 	);
 	assert.equal(requestPaths.length, count);
 	assert.equal(objects.size, 0);
+	write(".secrets/p2/config/worker/session-capacity.json", capacity);
+	write("environments/p2/template-preflight.json", settings);
+	write(
+		".secrets/p2/config/worker/worker-network.mjs",
+		`import sessionCapacity from './session-capacity.json' with { type: 'json' };
+const nativeEgress = ${JSON.stringify(egress.nativeEgress)};
+if ("@@AGENT_INFRA_NAMESPACE@@" === "agent-infra-preview-p2") nativeEgress.protectedNetworks.platformDatabase.push("8.8.4.4/32");
+export const workloadInput = { policy: { ...${JSON.stringify(selectors)}, nativeEgress, ...sessionCapacity } };
+`,
+	);
+	const protectedInput = material.commit();
+	const protectedWorkerEnv = {
+		...writerEnv,
+		PREVIEW_PRIVATE_SHA: protectedInput,
+		GITHUB_RUN_ID: "44",
+		GITHUB_OUTPUT: join(work, "precheck-projected-network"),
+	};
+	execFileSync(
+		process.execPath,
+		["deploy/ack/preview-deployment-inputs.ts", "precheck"],
+		{ env: protectedWorkerEnv },
+	);
+	protectedWorkerEnv.PREVIEW_SITE_PRECHECK = readFileSync(
+		protectedWorkerEnv.GITHUB_OUTPUT,
+		"utf8",
+	)
+		.trim()
+		.slice("site_precheck=".length);
+	publishInputs(protectedWorkerEnv);
+	await assert.rejects(
+		deployPreview(protectedWorkerEnv, writerIo),
+		/PREVIEW_SOURCE_EFFECTIVE_EGRESS_UNCONFIRMED/u,
+	);
+	assert.equal(requestPaths.length, count);
+	assert.equal(objects.size, 0);
+});
+
+test("a validated TLS connection cannot send a GET after the bound expiry", async (t) => {
+	const tls = await runtimeTlsFixture({ dnsNames: ["preview.example.test"] });
+	t.after(tls.cleanup);
+	const context = createSecureContext({ cert: tls.cert, key: tls.key });
+	const handshakes = [];
+	const requests = [];
+	const server = createServer(
+		{
+			SNICallback(_host, complete) {
+				setTimeout(() => {
+					handshakes.push(Date.now());
+					complete(null, context);
+				}, 150);
+			},
+		},
+		(incoming, outgoing) => {
+			requests.push(incoming.url);
+			outgoing.end("ok");
+		},
+	);
+	await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+	t.after(() => new Promise((resolve) => server.close(resolve)));
+	const expiry = Date.now() + 75;
+	await assert.rejects(
+		probePreviewPlatformHealth(
+			{
+				origin: target.origin,
+				family: 4,
+				address: "8.8.4.4",
+				token: "f".repeat(64),
+				validUntil: expiry,
+			},
+			(options, receive) =>
+				request(
+					{
+						...options,
+						port: server.address().port,
+						ca: tls.ca,
+						lookup: (_name, _opts, done) => done(null, "127.0.0.1", 4),
+					},
+					receive,
+				),
+		),
+		/PREVIEW_SOURCE_HTTPS_FAILED/u,
+	);
+	assert.equal(handshakes.length, 1);
+	assert.ok(handshakes[0] >= expiry);
+	assert.deepEqual(requests, []);
 });
 
 function log(samples, addresses) {

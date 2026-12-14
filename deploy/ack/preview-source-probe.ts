@@ -14,6 +14,7 @@ type SourceProbe = {
 	token: string;
 	family: 4 | 6;
 	address: string;
+	validUntil?: number;
 };
 
 export function previewSamplingOrigin(origin: string): URL {
@@ -60,12 +61,14 @@ export async function probePreviewPlatformHealth(input: SourceProbe, connect = r
 	};
 	let requestedAt: string | undefined;
 	let sent = false;
+	let invalidResponse = false;
 	let localAddress: string | undefined;
 	const completion = new Promise<void>((resolve, reject) => {
 		const fail = () => reject(new Error(invalid));
 		const outgoing = connect(options, response => {
 			localAddress = response.socket.localAddress;
 			if (response.statusCode !== 200) {
+				invalidResponse = true;
 				response.destroy();
 				fail();
 				return;
@@ -74,6 +77,7 @@ export async function probePreviewPlatformHealth(input: SourceProbe, connect = r
 			response.on("data", (chunk: Buffer) => {
 				received += chunk.length;
 				if (received > limit) {
+					invalidResponse = true;
 					response.destroy();
 					fail();
 				}
@@ -90,11 +94,13 @@ export async function probePreviewPlatformHealth(input: SourceProbe, connect = r
 				return;
 			}
 			socket.once("secureConnect", () => {
-				if (!socket.authorized) {
+				const sendAt = Date.now();
+				if (!socket.authorized || (input.validUntil !== undefined &&
+					(!Number.isSafeInteger(input.validUntil) || sendAt >= input.validUntil))) {
 					outgoing.destroy(new Error(invalid));
 					return;
 				}
-				requestedAt = new Date().toISOString();
+				requestedAt = new Date(sendAt).toISOString();
 				outgoing.end();
 			});
 		});
@@ -102,7 +108,7 @@ export async function probePreviewPlatformHealth(input: SourceProbe, connect = r
 	try {
 		await completion;
 	} catch {
-		if (requestedAt && sent) observe?.({ requestedAt, completedAt: new Date().toISOString() }, "unknown");
+		if (requestedAt && sent && !invalidResponse) observe?.({ requestedAt, completedAt: new Date().toISOString() }, "unknown");
 		throw new SourceProbeFailure(requestedAt === undefined);
 	}
 	assert(requestedAt && sent, invalid);

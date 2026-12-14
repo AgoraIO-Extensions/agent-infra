@@ -86,7 +86,7 @@ export function renderPreviewSourcePlacement(placement: Placement, probe: Probe,
 	};
 	const config: Resource = {
 		apiVersion: "v1", kind: "ConfigMap", metadata, immutable: true,
-		data: { "probe.ts": readFileSync(program, "utf8"), "probe.json": JSON.stringify(probe) },
+		data: { "probe.ts": readFileSync(program, "utf8"), "probe.json": JSON.stringify({ ...probe, validUntil: Date.parse(operation.expiresAt) }) },
 	};
 	const policy: Resource = {
 		apiVersion: "networking.k8s.io/v1", kind: "NetworkPolicy", metadata,
@@ -194,18 +194,21 @@ export function samplePreviewPlacement(placement: Placement, probe: Probe, opera
 	for (const object of objects) {
 		checkCurrent();
 		assert(!readObject(kube, object), pending);
-		let createdUid: string | undefined;
+		let response;
 		try {
-			createdUid = JSON.parse(kube(["create", "-f", "-", "-o", "json"], JSON.stringify(object))).metadata?.uid;
+			response = JSON.parse(kube(["create", "-f", "-", "-o", "json"], JSON.stringify(object)));
 		} catch {
 			const uncertain = readObject(kube, object);
 			journal({ phase: "placement-create-unknown", name, kind: object.kind, observedUid: uncertain?.metadata.uid });
 			throw new Error(pending);
 		}
+		const identity = response?.metadata;
+		assert(response?.kind === object.kind && identity?.name === object.metadata.name && identity.namespace === namespace &&
+			typeof identity.uid === "string" && identity.uid && typeof identity.resourceVersion === "string" && identity.resourceVersion, pending);
+		journal({ phase: "placement-object", name, kind: object.kind, uid: identity.uid, resourceVersion: identity.resourceVersion });
 		const live = readObject(kube, object);
-		assert(createdUid && live?.metadata.uid === createdUid, pending);
-		created.set(object, live.metadata.uid);
-		journal({ phase: "placement-object", name, kind: object.kind, uid: live.metadata.uid, resourceVersion: live.metadata.resourceVersion });
+		assert(live?.metadata.uid === identity.uid, pending);
+		created.set(object, identity.uid);
 	}
 	const mounted = readObject(kube, config);
 	const current = readObject(kube, policy);
@@ -332,7 +335,8 @@ export function recoverPreviewSourcePlacement({
 			starts[0].operation?.expiresAt === expiresAt &&
 			starts[0].operation?.namespaceUid === operation.namespaceUid && starts[0].operation?.installationId === operation.installationId &&
 			(terminalPod && deletion || !released && (!livePod || gated)), pending);
-		const probe = JSON.parse(config.data["probe.json"]);
+		const { validUntil, ...probe } = JSON.parse(config.data["probe.json"]);
+		assert(validUntil === Date.parse(expiresAt), pending);
 		const candidates = placements.map(placement =>
 			renderPreviewSourcePlacement(placement, probe, { ...operation, expiresAt, attempt: prior }));
 		const rendered = candidates.find(item => item.config.metadata.name === name);

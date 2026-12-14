@@ -253,7 +253,8 @@ export async function initiatePreviewOperatorSample({ slot, sample, user, key, a
 		persist?.(signed);
 		return signed;
 	};
-	const window = await probe({ origin: sample.origin, token: sample.token, family: sample.family, address }, undefined,
+	const window = await probe({ origin: sample.origin, token: sample.token, family: sample.family, address,
+		validUntil: sampleTime(sample.expiresAt) }, undefined,
 		(observed, response) => { if (response === "unknown") signInitiation(observed, response); });
 	return signInitiation(window, "accepted");
 }
@@ -655,7 +656,7 @@ async function main() {
 					assert(Date.now() < sampleTime(sample.expiresAt), "PREVIEW_SOURCE_OPERATION_UNCONFIRMED");
 					recordSampleIntent(directory!, sample);
 					results.push(await probePreviewPlatformHealth({ origin: sample.origin, token: sample.token,
-						family: sample.family, address: sample.address! }));
+						family: sample.family, address: sample.address!, validUntil: sampleTime(sample.expiresAt) }));
 				}
 				writeFileSync(file, JSON.stringify(results) + "\n");
 			} finally {

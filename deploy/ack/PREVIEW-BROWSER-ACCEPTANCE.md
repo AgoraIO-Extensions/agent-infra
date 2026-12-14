@@ -39,16 +39,19 @@ node deploy/ack/preview-source-sampling.ts outside "$slot" "$run" "$attempt" "$o
 从独立规则外网络运行 `outside`，用该路径固定的 0700 目录保存操作。两条路径各在相同目录保留
 此前标记的请求记录。失响应时保留原操作目录和挑战。TLS 校验后确实发出请求时，操作者可在挑战有效期内
 把持久化的发起签名导出到尚不存在的回执路径，由原获准读取者与实际请求窗口内的控制器日志对账。
-若只有发起意图，原请求保持未确认。以下命令只读原操作记录，不发送请求。
+若只有发起意图，原请求保持未确认。已知不合规的 HTTP 响应或超限响应按失败处理。以下命令只读原操作记录，不发送请求。
 
 ```bash
 node deploy/ack/preview-source-sampling.ts recover-operator "$slot" "$run" "$attempt" "$operator_challenge_sha256" \
   "$operator_challenge" "$operator_dir" "$recovered_operator_receipt"
 ```
 
+读取者在对账时使用实际收到的回执路径。正常发起使用 `$operator_receipt`，恢复后使用
+`$recovered_operator_receipt`。将对应路径设为 `$receipt_for_reconciliation`。
+
 ```bash
 node deploy/ack/preview-source-sampling.ts "$slot" "$run" "$attempt" "$log_parts" \
-  "$reader_kubeconfig" "$controller_pod" "$operator_receipt" "$output_file"
+  "$reader_kubeconfig" "$controller_pod" "$receipt_for_reconciliation" "$output_file"
 ```
 
 对账核对现有 NGINX 默认访问日志和控制器实际覆盖的 Ingress，使用目标上游及 Service endpoint

@@ -12,7 +12,7 @@ import { deployedPreviewRevision, type PreviewInstallationSlot } from "./preview
 import { recoverPreviewSourcePlacement, renderPreviewSourcePlacement, requirePreviewSourceAdmission, samplePreviewPlacement } from "./preview-source-placement.ts";
 import { previewSamplingOrigin, probePreviewPlatformHealth } from "./preview-source-probe.ts";
 import { bindPreviewSourceSample, readPreviewSamplingRoute, readPreviewSourceRunRecords } from "./preview-source-sampling.ts";
-import { inlinePreviewWorkerNetwork, previewImagePullContext, projectPreviewRoleConfiguration, readPreviewInput } from "./preview-render-values.ts";
+import { inlinePreviewWorkerNetwork, previewImagePullContext, projectPreviewPlacementTokens, projectPreviewRoleConfiguration, readPreviewInput } from "./preview-render-values.ts";
 import { matchesInstalledPreviewSlot, previewSlot } from "./preview-slot.ts";
 import { completedAttempt } from "./preview-slot-writer.ts";
 import { previewTemplateBindings } from "./preview-template-inputs.ts";
@@ -112,7 +112,13 @@ export async function samplePreviewBrowserSources({ slot, app, release, executor
 		checkInstallation();
 	};
 	validatePreviewCapacity(capacity, settings);
-	const workerNetwork = inlinePreviewWorkerNetwork((await readPreviewInput(privateRoot, "config/worker/worker-network.mjs")).toString("utf8"), () => capacity);
+	const tokens = {
+		AGENT_INFRA_SOURCE_SHA: sourceSha, AGENT_INFRA_CLUSTER_UID: cluster.kubeSystemUid,
+		AGENT_INFRA_NAMESPACE: namespace, AGENT_INFRA_NAMESPACE_UID: identity.namespaceUid,
+		AGENT_INFRA_INSTALLATION_ID: identity.installationId,
+	};
+	const rawNetwork = (await readPreviewInput(privateRoot, "config/worker/worker-network.mjs")).toString("utf8");
+	const workerNetwork = inlinePreviewWorkerNetwork(projectPreviewPlacementTokens(rawNetwork, tokens), () => capacity);
 	const readWorker = () => JSON.parse(kube(["get", "deployment", "agent-infra-worker", "-n", namespace, "-o", "json"]));
 	const installedWorker = readWorker();
 	const workers = installedWorker.spec?.template?.spec?.containers?.filter((container: any) => container.name === "platform-worker");
@@ -129,11 +135,6 @@ export async function samplePreviewBrowserSources({ slot, app, release, executor
 	const images = Object.fromEntries(["codex", "claude", "opencode", "pi"].map(id => [id, {
 		repository: prefix + "/agent-runtime-" + id, digest: digests.get("agent-runtime-" + id)!,
 	}])) as Parameters<typeof previewTemplateBindings>[0]["images"];
-	const tokens = {
-		AGENT_INFRA_SOURCE_SHA: sourceSha, AGENT_INFRA_CLUSTER_UID: cluster.kubeSystemUid,
-		AGENT_INFRA_NAMESPACE: namespace, AGENT_INFRA_NAMESPACE_UID: identity.namespaceUid,
-		AGENT_INFRA_INSTALLATION_ID: identity.installationId,
-	};
 	const readRole = async (role: "api" | "worker") =>
 		projectPreviewRoleConfiguration((await readPreviewInput(privateRoot, "config/" + role + "/configuration.mjs")).toString("utf8"),
 			role, tokens, scope, digests);
@@ -194,7 +195,7 @@ export async function samplePreviewBrowserSources({ slot, app, release, executor
 		const probe = { origin: target.origin, token: runnerSample.token, ...endpoint };
 		for (const template of templates)
 			renderPreviewSourcePlacement(placementFor(template), probe, operationFor(runnerSample.expiresAt));
-		const result = await probePreviewPlatformHealth(probe, external?.connect);
+		const result = await probePreviewPlatformHealth({ ...probe, validUntil: Date.parse(runnerSample.expiresAt) }, external?.connect);
 		assert(result.localAddress && isIP(result.localAddress) === endpoint.family, "PREVIEW_SOURCE_OPERATION_UNCONFIRMED");
 		journal({ phase: "runner-terminal", token: runnerSample.token, family: endpoint.family, ...result });
 		for (const template of templates) {

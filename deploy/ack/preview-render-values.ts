@@ -135,11 +135,13 @@ export function projectPreviewRoleConfiguration(
 	return result;
 }
 
-function projectPreviewPlacementTokens(text: string, tokens: Readonly<Record<string, string>>) {
-	return text.replace(/@@(AGENT_INFRA_[A-Z_]+)@@/gu, (_, name) => {
+export function projectPreviewPlacementTokens(text: string, tokens: Readonly<Record<string, string>>) {
+	const result = text.replace(/@@(AGENT_INFRA_[A-Z_]+)@@/gu, (_, name) => {
 		assert(Object.hasOwn(tokens, name) && tokens[name], "PREVIEW_RENDER_BINDING_INVALID");
 		return tokens[name]!;
 	});
+	assert(!result.includes("@@AGENT_INFRA_"), "PREVIEW_RENDER_BINDING_INVALID");
+	return result;
 }
 
 export function inlinePreviewWorkerNetwork(network: string, readCapacity: () => unknown) {
