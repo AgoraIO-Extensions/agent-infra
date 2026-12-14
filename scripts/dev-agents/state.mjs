@@ -1499,12 +1499,14 @@ export function consumeWake(
 // queueWake() queues one wake-up for a session unless one is already queued
 // or being sent. A marked wake-up that is not in Codex's queue either started
 // a turn, whose hook clears the marker, or is lost (removed in Codex Desktop,
-// or never queued); it is lost only when the session's rollout records no
-// turn starting since the marker was written. When the queue cannot be read,
-// no marker is replaced. The marker is written before sending so the lock is
-// not held while codex runs; afterwards only this send's own marker is
-// updated, so a marker that a consumed wake-up removed or a later send
-// replaced stays.
+// or never queued); it is lost when the session's rollout records no turn
+// starting since the marker was written. A turn that started since then and
+// has ended without its hook clearing the marker left it stale, and it is
+// replaced too (#5595); while that turn runs, or the rollout cannot tell, its
+// hook is waited for. When the queue cannot be read, no marker is replaced.
+// The marker is written before sending so the lock is not held while codex
+// runs; afterwards only this send's own marker is updated, so a marker that a
+// consumed wake-up removed or a later send replaced stays.
 export function queueWake(
 	session,
 	{
@@ -1513,6 +1515,7 @@ export function queueWake(
 		send = codexQueue(),
 		queued = codexQueued(),
 		startedSince = rolloutStartedSince,
+		inTurn = rolloutInTurn,
 		unread = 1,
 	} = {},
 ) {
@@ -1540,7 +1543,7 @@ export function queueWake(
 					: unresumed
 						? WAKE_UNRESUMED
 						: "读不到 Codex 队列，无法确认上一次排唤醒的结果，不再排第二条";
-			if (startedSince(session, marker.at))
+			if (startedSince(session, marker.at) && inTurn(session) !== false)
 				return "唤醒已开始一个回合，等该回合的 hook";
 		}
 		ensureDir(join(dir, "notice-wakes"));
@@ -1610,12 +1613,21 @@ function rolloutStartedSince(id, since) {
 	}
 }
 
+// Whether the session runs a turn now; null when its rollout cannot be read.
+function rolloutInTurn(id) {
+	try {
+		return sessionInTurn(codexSessions(codexHome()).get(id)?.path);
+	} catch {
+		return null;
+	}
+}
+
 // wakeForNotices() wakes a stopped owner for a new notice. A session running
 // a turn gets none: its Stop hook injects the notice. A session whose last
 // Stop hook let the turn end is stopped, even while its rollout has not yet
 // recorded the turn's end. Archived or missing threads and non-Codex sessions
 // get none either: nothing would run them, and the notice waits for their
-// next owner.
+// next owner. `inTurn` is null when the rollout cannot tell.
 export function wakeForNotices(
 	session,
 	{ dir, now, send, queued, startedSince, status, inTurn, unread },
@@ -1626,7 +1638,15 @@ export function wakeForNotices(
 		return { woke: false, reason: `会话已归档或找不到（${state}）` };
 	if (!existsSync(stopPath(dir, session)) && inTurn(session))
 		return { woke: false, reason: "会话正在跑回合，回合结束时由 hook 注入" };
-	return queueWake(session, { dir, now, send, queued, startedSince, unread });
+	return queueWake(session, {
+		dir,
+		now,
+		send,
+		queued,
+		startedSince,
+		inTurn,
+		unread,
+	});
 }
 
 // ownedAsks() lists the open person's tasks (for the user or an external
@@ -1664,13 +1684,7 @@ export function notifyOwner(
 		startedSince = rolloutStartedSince,
 		status = (id) =>
 			sessionStatus(id, markBlocked(codexSessions(codexHome()), [id]), now),
-		inTurn = (id) => {
-			try {
-				return sessionInTurn(codexSessions(codexHome()).get(id)?.path);
-			} catch {
-				return false;
-			}
-		},
+		inTurn = rolloutInTurn,
 	} = {},
 ) {
 	const number = issueNumber(issue);
