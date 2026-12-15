@@ -2856,6 +2856,7 @@ test("published historical Workers pass explicit and atomic rollback without a D
 		// The mirror planner runs from this committed tree with its runtime imports.
 		"deploy/release/image-mirror.ts",
 		"deploy/release/image-mirror-budgets.ts",
+		"deploy/release/image-mirror-diagnostics.ts",
 		"deploy/release/preview-artifact.ts",
 		"deploy/ack/preview-slot.ts",
 		"deploy/ack/source-checkout.ts",
