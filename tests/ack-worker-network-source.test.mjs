@@ -203,6 +203,21 @@ test("the executable setup cannot rewrite inputs through new aliases or the envi
 	);
 });
 
+test("called helpers cannot mutate the environment or replace imported dependencies", () => {
+	const path = worker + "deployment-entry.ts";
+	const marker = 'if (!("workerCredentialSource" in config)) return config;';
+	for (const line of [
+		'process.env.PLATFORM_WORKER_NATIVE_METADATA_GATEWAY_PORT = "9001";',
+		'const env = process.env; env.PLATFORM_WORKER_NATIVE_METADATA_GATEWAY_PORT = "9001";',
+		'const labels = config.workloadInput.policy.workerSelector; labels.app = "other";',
+	])
+		assert.equal(compare(path, marker, line + "\n" + marker), false);
+	assert.equal(
+		compare(path, 'from "node:fs";', 'from "./elsewhere.js";'),
+		false,
+	);
+});
+
 test("non-writing archive and capacity changes do not mask policy overrides", () => {
 	const client = worker + "kubernetes-client.ts";
 	assert.equal(compare(client, '"workspace-archive",', ""), true);

@@ -276,6 +276,61 @@ function initialization(tree: ts.SourceFile) {
 	return sequence;
 }
 
+// A helper invoked during initialization executes before the egress inputs are
+// captured. Keep its entire implementation, including reads through aliases.
+// Only declarations on independently observed capacity, archive, conversation
+// and readiness paths have a narrower comparison. Those paths must still not
+// write to policy or process state.
+function localWiring(tree: ts.SourceFile) {
+	const imports = new Map<string, string>();
+	const functions = new Map<string, string>();
+	const references = new Map<string, number>();
+	const separate = new Set([
+		"createPreparedOwning", "createProductionWorkloadWorkerOptionsV1", "createWorkloadRuntimeV1", "createAdapter",
+		"createConversationPrepared", "closePlatformWorkerSharedDeploymentV1", "createPlatformSessionReserveWorkerOptionsV1",
+		"createPlatformNativeMetadataGatewayOptionsV1", "verifyClaudePaseoWithdrawalV1",
+		"resolveWorkloadExecutionCapacityV1", "matchingCapacity", "isRetainedSessionCapacityCurrentV1",
+		"supportsAcsSession", "resolveNewSessionCapacity", "createSessionSandboxWorkerPolicyV1",
+		"isWorkloadExecutionCapacityCurrentV1", "revalidateCandidateCatalog", "observeRecoveryBindings",
+		"observe", "observeForDrain", "observeVerifiedControl", "sessionRecoveryConversationAdmissionsV1",
+		"capacityForBinding", "alternateCodexSessionCapacity", "verifiedClaudeBindingCurrent",
+		"createWorkloadRuntimeProbeV1", "createWorkloadReadinessAuthorizationV1", "signReadiness",
+	]);
+	function visit(node: ts.Node) {
+		if (ts.isIdentifier(node)) references.set(node.text, (references.get(node.text) ?? 0) + 1);
+		if (ts.isImportDeclaration(node) && !node.importClause?.isTypeOnly) {
+			const bindings = node.importClause?.namedBindings;
+			if (bindings && ts.isNamedImports(bindings)) for (const binding of bindings.elements) {
+				if (binding.isTypeOnly) continue;
+				const name = binding.name.text;
+				assert(!imports.has(name));
+				if (name === "isOpenCodePaseoPodBinding" && node.moduleSpecifier.getText(tree) === '"./pi-pod.js"') continue;
+				imports.set(name, JSON.stringify([binding.getText(tree), node.moduleSpecifier.getText(tree)]));
+			}
+		}
+		if (ts.isFunctionDeclaration(node) && node.name && node.body && !separate.has(node.name.text)) {
+			const key = node.name.text;
+			functions.set(key, (functions.get(key) ?? "") + tokens(node, tree));
+		}
+		ts.forEachChild(node, visit);
+	}
+	visit(tree);
+	return { imports, functions, references };
+}
+
+function matchingWiring(before: ts.SourceFile, after: ts.SourceFile) {
+	const a = localWiring(before);
+	const b = localWiring(after);
+	// Unreferenced declarations cannot run during initialization. Direct
+	// exports that are Worker entry points are checked separately below.
+	for (const name of new Set([...a.functions.keys(), ...b.functions.keys()])) {
+		if (a.functions.get(name) === b.functions.get(name)) continue;
+		if (a.functions.has(name) && b.functions.has(name)) return false;
+		if ((a.references.get(name) ?? 0) + (b.references.get(name) ?? 0) !== 1) return false;
+	}
+	return [...a.imports].every(([name, binding]) => b.imports.get(name) === binding);
+}
+
 function projection(path: string, source: string) {
 	const parsed = checkedSource(path, source);
 	const tree = path.endsWith("/workload-runtime.ts") ? writePath(parsed) : parsed;
@@ -434,7 +489,7 @@ function projection(path: string, source: string) {
 			ts.isCallExpression(node) && ["Object.assign", "Object.defineProperty", "Reflect.set"].includes(node.expression.getText(tree))) {
 			const target = ts.isBinaryExpression(node) ? node.left : node;
 			assert(target);
-			if (/policy|workload|options|input|snapshot|egress|network|adapter|prepared|readiness|\bruntime\b|purpose/i.test(target.getText(tree))) emit(node);
+			if (/policy|workload|options|input|snapshot|egress|network|adapter|prepared|readiness|\bruntime\b|purpose|process|metadataGateway/i.test(target.getText(tree))) emit(node);
 		}
 		ts.forEachChild(node, visit);
 	}
@@ -538,6 +593,9 @@ export function equivalentWorkerFile(path: string, previous: Read, executor: Rea
 	const left = previous(path);
 	const right = executor(path);
 	if (left === right && path !== "apps/platform-worker/Dockerfile") return true;
+	if (["apps/platform-worker/src/deployment-entry.ts", "apps/platform-worker/src/workload-runtime.ts",
+		"apps/platform-worker/src/workload-deployment.ts"].includes(path) &&
+		!matchingWiring(checkedSource(path, left), checkedSource(path, right))) return false;
 	if (["packages/platform-core/src/index.ts", "packages/contracts/src/pilot/index.ts",
 		"packages/platform-core/src/workload-resource-configuration.ts"].includes(path))
 		return additiveSource(path, left, right);
