@@ -3466,6 +3466,47 @@ test("measurement logs keep each named UTF-8 tail apart from the directory budge
 	);
 });
 
+test("measurement logs preserve the named tail when directory logs overflow the Secret budget", (t) => {
+	const h = harness({
+		acceptance: true,
+		preflightReady: false,
+		logStorage: true,
+	});
+	t.after(h.cleanup);
+	const root = join(h.env({}).RUNNER_TEMP, "deploy-executor", "measure");
+	mkdirSync(root, { recursive: true });
+	const named = join(root, "codex.log");
+	writeFileSync(named, "private-named-tail");
+	for (let i = 0; i < 16; i++)
+		writeFileSync(
+			join(root, `discovered-${i}.log`),
+			randomBytes(48 * 1024).toString("base64"),
+		);
+	assert.equal(
+		h.run("apply", {
+			...deployApply,
+			PREFLIGHT_DIAGNOSTIC: `run directory: ${root}\nsee ${named}`,
+		}),
+		1,
+	);
+	const zipped = Buffer.from(h.logSecret().data["output.log.gz"], "base64");
+	assert.ok(zipped.length <= 700 * 1024);
+	const text = gunzipSync(zipped).toString();
+	const retained = text.match(/discovered-\d+\.log \(last 64 KiB\)/gu) ?? [];
+	assert.ok(retained.length > 0 && retained.length < 16);
+	assert.equal(text.split("private-named-tail").length, 2);
+	assert.doesNotMatch(
+		JSON.stringify([
+			h.stdout(),
+			h.stderr(),
+			h.receipt(),
+			h.output(),
+			h.summary(),
+		]),
+		/private-named-tail|codex\.log|discovered-/u,
+	);
+});
+
 test("measurement logs stay protected when the compressed output exceeds the Secret budget", (t) => {
 	const h = harness({
 		acceptance: true,
