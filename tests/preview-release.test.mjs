@@ -675,6 +675,701 @@ function addManualMirror(f, id, minute, receipt) {
 	return run;
 }
 
+function failedAutomaticRetry(f) {
+	f.env.GITHUB_RUN_ATTEMPT = "2";
+	f.prior.push(f.prepare);
+	f.mirror.conclusion = "failure";
+	f.mirrorJob.conclusion = "failure";
+	const failed = {
+		...f.mirror,
+		run_attempt: 2,
+		run_started_at: at(4),
+	};
+	const job = {
+		...f.job(failed, f.mirrorJob.name, 1, 4),
+		conclusion: "failure",
+	};
+	f.mirrors[0] = failed;
+	f.replies.set("actions/runs/81/attempts/2", failed);
+	f.replies.set("actions/runs/81/attempts/2/jobs?per_page=100", f.jobs([job]));
+	return { failed, job };
+}
+
+function setRetryCommand(f, command) {
+	if (command === "sample-browser-source") {
+		writeFileSync(
+			f.env.GITHUB_EVENT_PATH,
+			JSON.stringify({
+				inputs: { ...f.inputs, command },
+			}),
+		);
+		f.env.PREVIEW_SITE_PRECHECK = `51/2/sample/${main}/71/1`;
+	}
+}
+
+function observeMirrorSelection(t, f) {
+	const reads = [];
+	const read = f.actions.read;
+	f.actions.read = (artifact, file) => {
+		if (file === "mirror-receipt.json") reads.push(artifact);
+		return read(artifact, file);
+	};
+	const log = t.mock.method(console, "info");
+	return (expectedReceipts, producer) => {
+		assert.deepEqual(reads, expectedReceipts);
+		assert.deepEqual(f.dispatches, []);
+		assert.deepEqual(f.mirrorDispatches, []);
+		if (!producer) {
+			assert.equal(existsSync(f.output), false);
+			return;
+		}
+		assert.deepEqual(JSON.parse(log.mock.calls.at(-1).arguments[0]), {
+			prepareRun: 71,
+			attempt: 1,
+			...producer,
+			status: "passed",
+		});
+		const { source } = JSON.parse(readFileSync(f.output, "utf8"));
+		assert.deepEqual(source, {
+			previewSlot: "p1",
+			repository,
+			branchSha256: createHash("sha256").update(f.inputs.branch).digest("hex"),
+			sha,
+			releaseRun: 71,
+			attempt: 1,
+		});
+	};
+}
+
+for (const command of ["deploy", "sample-browser-source"]) {
+	test(`a ${command} parent retry uses an existing successful manual mirror after a verified automatic failure`, async (t) => {
+		const f = fixture(t);
+		const { failed, job } = failedAutomaticRetry(f);
+		setRetryCommand(f, command);
+		addManualMirror(f, 83, 7, f.receipt);
+		f.replies.get(
+			"actions/runs/83/attempts/1/jobs?per_page=100",
+		)[0].jobs[0].steps = [];
+		const manual = addManualMirror(f, 82, 5, f.receipt);
+		manual.run_attempt = 2;
+		manual.run_started_at = at(6);
+		f.replies.set("actions/runs/82/attempts/1", { ...manual, run_attempt: 1 });
+		f.replies.set("actions/runs/82/attempts/2", manual);
+		f.replies.set(
+			"actions/runs/82/attempts/2/jobs?per_page=100",
+			f.jobs([f.job(manual, "mirror", 2, 6, f.mirrorJob.steps)]),
+		);
+		const [, receipt] = f.artifacts(manual, [
+			[
+				"mirror-receipt-1",
+				"mirror-receipt.json",
+				{ ...f.receipt, status: "failed" },
+			],
+			["mirror-receipt-2", "mirror-receipt.json", f.receipt],
+		]);
+		const calls = [];
+		const api = f.actions.api;
+		const read = f.actions.read;
+		f.actions.api = (path, ...args) => {
+			calls.push(path);
+			return api(path, ...args);
+		};
+		const receipts = [];
+		f.actions.read = (artifact, file) => {
+			if (file === "mirror-receipt.json") receipts.push(artifact);
+			return read(artifact, file);
+		};
+
+		await f.execute();
+
+		assert.deepEqual(receipts, [receipt]);
+		assert(calls.includes("actions/runs/81/attempts/2/jobs?per_page=100"));
+		assert(calls.includes("actions/runs/82/attempts/2/jobs?per_page=100"));
+		assert(!calls.includes("actions/runs/81/artifacts?per_page=100"));
+		assert.equal(failed.conclusion, "failure");
+		assert.equal(job.conclusion, "failure");
+		assert.deepEqual(f.dispatches, []);
+		assert.deepEqual(f.mirrorDispatches, []);
+		const release = JSON.parse(readFileSync(f.output, "utf8"));
+		assert.deepEqual(release.source, {
+			previewSlot: "p1",
+			repository,
+			branchSha256: createHash("sha256").update(f.inputs.branch).digest("hex"),
+			sha,
+			releaseRun: 71,
+			attempt: 1,
+		});
+		const manifests = Object.values(release.manifests);
+		assert.equal(manifests.length, 3);
+		for (const manifest of manifests) {
+			assert.equal(manifest.commitSha, sha);
+			assert.equal(manifest.platform, "linux/amd64");
+		}
+		assert.deepEqual(
+			manifests.flatMap(({ images }) => Object.values(images)),
+			names.map((name) => ({
+				repository: prefix + name,
+				digest: digestOf(name),
+			})),
+		);
+	});
+
+	test(`a ${command} parent retry prefers the actual successful automatic rerun to a successful manual mirror`, async (t) => {
+		const f = fixture(t);
+		const { failed: automatic, job } = failedAutomaticRetry(f);
+		setRetryCommand(f, command);
+		automatic.conclusion = job.conclusion = "success";
+		job.steps = f.mirrorJob.steps;
+		addManualMirror(f, 82, 5, f.receipt);
+		const [, receipt] = f.artifacts(automatic, [
+			[
+				"mirror-receipt-1",
+				"mirror-receipt.json",
+				{ ...f.receipt, status: "failed" },
+			],
+			["mirror-receipt-2", "mirror-receipt.json", f.receipt],
+		]);
+		const api = f.actions.api;
+		f.actions.api = (path, ...args) => {
+			assert(
+				!path.startsWith("actions/workflows/62/runs?event=workflow_dispatch"),
+				path,
+			);
+			return api(path, ...args);
+		};
+		const expectSelection = observeMirrorSelection(t, f);
+
+		await f.execute();
+
+		assert.equal(f.mirror.conclusion, "failure");
+		assert.equal(f.mirrorJob.conclusion, "failure");
+		assert(Date.parse(job.started_at) >= Date.parse(automatic.run_started_at));
+		expectSelection([receipt], { mirrorRun: 81, mirrorAttempt: 2 });
+	});
+}
+
+function inheritedManualRetry(f) {
+	failedAutomaticRetry(f);
+	const first = addManualMirror(f, 82, 5, f.receipt);
+	const firstJob = f.replies.get(
+		"actions/runs/82/attempts/1/jobs?per_page=100",
+	)[0].jobs[0];
+	const later = { ...first, run_attempt: 2, run_started_at: at(6) };
+	const laterJob = { ...firstJob, id: firstJob.id + 1, run_attempt: 2 };
+	f.manualMirrors[0] = later;
+	f.replies.set("actions/runs/82/attempts/2", later);
+	f.replies.set(
+		"actions/runs/82/attempts/2/jobs?per_page=100",
+		f.jobs([laterJob]),
+	);
+	return { firstJob, later, laterJob };
+}
+
+test("a manual rerun with inherited job times only reads the original producer's receipt", async (t) => {
+	for (const shadowReceipt of [false, true]) {
+		await t.test(
+			shadowReceipt ? "newer receipt exists" : "only original receipt exists",
+			async (t) => {
+				const f = fixture(t);
+				const { later } = inheritedManualRetry(f);
+				const entries = [
+					["mirror-receipt-1", "mirror-receipt.json", f.receipt],
+				];
+				if (shadowReceipt)
+					entries.push(["mirror-receipt-2", "mirror-receipt.json", f.receipt]);
+				const [original] = f.artifacts(later, entries);
+				const expectSelection = observeMirrorSelection(t, f);
+
+				await f.execute();
+
+				expectSelection([original], { mirrorRun: 82, mirrorAttempt: 1 });
+			},
+		);
+	}
+});
+
+test("a manual rerun cannot establish a producer or substitute a newer receipt from invalid job evidence", async (t) => {
+	for (const [label, breakEvidence] of [
+		[
+			"missing completion time",
+			(_f, { laterJob }) => {
+				laterJob.completed_at = null;
+			},
+		],
+		[
+			"completion time before start",
+			(_f, { laterJob }) => {
+				laterJob.completed_at = at(5);
+			},
+		],
+		[
+			"unconfirmed original job",
+			(_f, { firstJob }) => {
+				firstJob.completed_at = at(5, 31);
+			},
+		],
+		[
+			"original upload failed",
+			(_f, { firstJob }) => {
+				firstJob.steps = [{ ...firstJob.steps[0], conclusion: "failure" }];
+			},
+		],
+		["original receipt missing", () => {}],
+	]) {
+		await t.test(label, async (t) => {
+			const f = fixture(t);
+			const mirrors = inheritedManualRetry(f);
+			breakEvidence(f, mirrors);
+			const entries = [["mirror-receipt-2", "mirror-receipt.json", f.receipt]];
+			if (label !== "original receipt missing") {
+				entries.unshift(["mirror-receipt-1", "mirror-receipt.json", f.receipt]);
+			}
+			f.artifacts(mirrors.later, entries);
+			const expectSelection = observeMirrorSelection(t, f);
+
+			await assert.rejects(f.execute(), /PREVIEW_CHILD_FAILED/u);
+
+			expectSelection([]);
+		});
+	}
+});
+
+for (const command of ["deploy", "sample-browser-source"]) {
+	test(`the ${command} release CLI stops when a historical manual producer lookup fails`, async (t) => {
+		const f = fixture(t);
+		inheritedManualRetry(f);
+		setRetryCommand(f, command);
+		await f.select();
+		const dir = f.env.RUNNER_TEMP;
+		const calls = join(dir, "gh-calls");
+		const failureFile = join(dir, "gh-failure.json");
+		const later = addManualMirror(f, 83, 7, f.receipt);
+		const receipts = (id) =>
+			f.replies.get(`actions/runs/${id}/artifacts?per_page=100`)[0].artifacts;
+		for (const artifact of [
+			...f.prepareArtifacts,
+			...receipts(82),
+			...receipts(later.id),
+		]) {
+			const { file, value } = f.files.get(artifact.id);
+			writeFileSync(join(dir, file), JSON.stringify(value));
+			const archive = join(dir, artifact.id + ".zip");
+			execFileSync("zip", ["-q", archive, file], { cwd: dir });
+			const bytes = readFileSync(archive);
+			artifact.digest = digestOf(bytes);
+			artifact.size_in_bytes = bytes.length;
+		}
+		writeFileSync(
+			join(dir, "replies.json"),
+			JSON.stringify({
+				endpoints: Object.fromEntries(f.replies),
+				manualMirrors: f.manualMirrors,
+			}),
+		);
+		writeFileSync(
+			join(dir, "gh"),
+			`#!${process.execPath}
+const fs = require("node:fs");
+const path = require("node:path");
+const key = process.argv.at(-1).slice("repos/${repository}/".length);
+fs.appendFileSync(path.join(__dirname, "gh-calls"), key + "\\n");
+const failure = require("./gh-failure.json");
+const { endpoints, manualMirrors } = require("./replies.json");
+if (key === failure.endpoint) {
+  console.error("gh: lookup failed (HTTP " + failure.status + ")");
+  process.exitCode = 1;
+} else if (key.startsWith("actions/workflows/62/runs?")) {
+  const historical = failure.endpoint.endsWith("/zip") ? manualMirrors : manualMirrors.slice(0, 1);
+  const runs = key.includes("event=workflow_dispatch") ? historical : [];
+  process.stdout.write(JSON.stringify([{ workflow_runs: runs }]));
+} else if (key.endsWith("/zip")) {
+  process.stdout.write(fs.readFileSync(path.join(__dirname, key.split("/")[2] + ".zip")));
+} else if (Object.hasOwn(endpoints, key)) {
+  process.stdout.write(JSON.stringify(endpoints[key]));
+} else {
+  console.error("gh: unexpected request (HTTP 500)");
+  process.exitCode = 1;
+}
+`,
+			{ mode: 0o700 },
+		);
+		const skipPollInterval = join(dir, "skip-poll.cjs");
+		writeFileSync(
+			skipPollInterval,
+			`
+require("node:timers/promises").setTimeout = async () => {};
+require("node:module").syncBuiltinESMExports();
+`,
+		);
+		const run = (failure) => {
+			rmSync(f.output, { force: true });
+			rmSync(join(dir, "preview-mirror-51-2.json"), { force: true });
+			writeFileSync(calls, "");
+			writeFileSync(failureFile, JSON.stringify(failure));
+			return spawnSync(
+				process.execPath,
+				[
+					...process.execArgv,
+					"--require",
+					skipPollInterval,
+					"deploy/ack/preview-release.ts",
+					f.output,
+				],
+				{
+					env: {
+						...f.env,
+						PREVIEW_SITE_PRECHECK: f.env.PREVIEW_SITE_PRECHECK ?? "51/2/none",
+					},
+					encoding: "utf8",
+					timeout: 35_000,
+				},
+			);
+		};
+		const assertLookupWithoutDispatch = (endpoint) => {
+			const queried = readFileSync(calls, "utf8").trim().split("\n");
+			assert(queried.includes(endpoint));
+			assert(
+				!queried.some((key) => key.endsWith("/dispatches")),
+				queried.join("\n"),
+			);
+		};
+		for (const suffix of ["", "/jobs?per_page=100"]) {
+			const endpoint = "actions/runs/82/attempts/1" + suffix;
+			for (const status of [404, 410]) {
+				await t.test(`${suffix ? "jobs" : "attempt"} HTTP ${status}`, () => {
+					const result = run({ endpoint, status });
+					assertLookupWithoutDispatch(endpoint);
+					assert.equal(result.status, 1, result.stderr);
+					assert.equal(result.stderr.trim(), "PREVIEW_ACTIONS_UNAVAILABLE");
+					assert.equal(existsSync(f.output), false);
+				});
+			}
+		}
+		await t.test(
+			"a genuinely missing receipt allows the next completed historical mirror",
+			() => {
+				const endpoint = `actions/artifacts/${receipts(82)[0].id}/zip`;
+				const result = run({ endpoint, status: 410 });
+				assertLookupWithoutDispatch(endpoint);
+				assert.equal(result.status, 0, result.stderr);
+				assert.deepEqual(JSON.parse(result.stdout), {
+					prepareRun: 71,
+					attempt: 1,
+					mirrorRun: 83,
+					mirrorAttempt: 1,
+					status: "passed",
+				});
+			},
+		);
+	});
+}
+
+test("only a trusted terminal failure permits the parent retry to look up historical manual mirrors", async (t) => {
+	for (const [label, change, error] of [
+		[
+			"first parent attempt",
+			(f) => {
+				f.env.GITHUB_RUN_ATTEMPT = "1";
+			},
+			/PREVIEW_CHILD_FAILED/u,
+		],
+		[
+			"cancelled automatic",
+			(_f, { failed }) => {
+				failed.conclusion = "cancelled";
+			},
+			/PREVIEW_CHILD_FAILED/u,
+		],
+		[
+			"unknown status",
+			(_f, { failed }) => {
+				failed.status = "unknown";
+			},
+			/PREVIEW_CHILD_INVALID/u,
+		],
+		[
+			"foreign repository",
+			(_f, { failed }) => {
+				failed.head_repository = { full_name: "other/repo" };
+			},
+			/PREVIEW_MIRROR_UNTRUSTED/u,
+		],
+		[
+			"wrong workflow",
+			(_f, { failed }) => {
+				failed.workflow_id = 63;
+			},
+			/PREVIEW_MIRROR_UNTRUSTED/u,
+		],
+		[
+			"wrong event",
+			(_f, { failed }) => {
+				failed.event = "workflow_dispatch";
+			},
+			/PREVIEW_MIRROR_UNTRUSTED/u,
+		],
+		[
+			"untrusted ancestry",
+			(f, { failed, job }) => {
+				failed.head_sha = job.head_sha = "c".repeat(40);
+				f.replies.set(`compare/${failed.head_sha}...${main}`, {
+					status: "diverged",
+				});
+			},
+			/MIRROR_RUN_SOURCE_NOT_ON_MAIN/u,
+		],
+		[
+			"wrong attempt metadata",
+			(f, { failed }) => {
+				f.replies.set("actions/runs/81/attempts/2", {
+					...failed,
+					run_attempt: 1,
+				});
+			},
+			/PREVIEW_MIRROR_UNTRUSTED/u,
+		],
+		[
+			"wrong attempt title",
+			(f, { failed }) => {
+				f.replies.set("actions/runs/81/attempts/2", {
+					...failed,
+					display_title: "workflow_run | mirror-images | main | 70",
+				});
+			},
+			/PREVIEW_MIRROR_UNTRUSTED/u,
+		],
+		[
+			"missing job",
+			(f) => {
+				f.replies.set(
+					"actions/runs/81/attempts/2/jobs?per_page=100",
+					f.jobs([]),
+				);
+			},
+			/PREVIEW_MIRROR_JOB_INVALID/u,
+		],
+		[
+			"wrong job attempt",
+			(_f, { job }) => {
+				job.run_attempt = 1;
+			},
+			/MIRROR_PREVIEW_JOB_INVALID/u,
+		],
+		[
+			"wrong Prepare run",
+			(_f, { job }) => {
+				job.name = "mirror preview 70 attempt 1";
+			},
+			/PREVIEW_MIRROR_JOB_INVALID/u,
+		],
+		[
+			"wrong Prepare attempt",
+			(_f, { job }) => {
+				job.name = "mirror preview 71 attempt 2";
+			},
+			/PREVIEW_MIRROR_JOB_INVALID/u,
+		],
+		[
+			"incomplete job",
+			(_f, { job }) => {
+				job.status = "in_progress";
+				job.conclusion = null;
+			},
+			/PREVIEW_CHILD_FAILED/u,
+		],
+		[
+			"skipped job",
+			(_f, { job }) => {
+				job.conclusion = "skipped";
+			},
+			/PREVIEW_CHILD_FAILED/u,
+		],
+		[
+			"invalid job times",
+			(_f, { job }) => {
+				job.completed_at = at(4);
+			},
+			/PREVIEW_MIRROR_JOB_INVALID/u,
+		],
+		[
+			"job lookup unavailable",
+			(f) => {
+				const api = f.actions.api;
+				f.actions.api = (path, ...args) => {
+					if (path === "actions/runs/81/attempts/2/jobs?per_page=100")
+						throw new Error("PREVIEW_ACTIONS_UNAVAILABLE");
+					return api(path, ...args);
+				};
+			},
+			/PREVIEW_ACTIONS_UNAVAILABLE/u,
+		],
+	]) {
+		await t.test(label, async (t) => {
+			const f = fixture(t);
+			const automatic = failedAutomaticRetry(f);
+			addManualMirror(f, 82, 5, f.receipt);
+			change(f, automatic);
+			await f.select();
+			const api = f.actions.api;
+			f.actions.api = (path, ...args) => {
+				assert(
+					!path.startsWith("actions/workflows/62/runs?event=workflow_dispatch"),
+					path,
+				);
+				return api(path, ...args);
+			};
+
+			await assert.rejects(f.execute(), error);
+			assert.equal(existsSync(f.output), false);
+			assert.deepEqual(f.dispatches, []);
+			assert.deepEqual(f.mirrorDispatches, []);
+		});
+	}
+});
+
+test("a verified automatic failure still fails when historical mirrors have no acceptable completed receipt", async (t) => {
+	const artifactsPath = "actions/runs/82/artifacts?per_page=100";
+	const jobsPath = "actions/runs/82/attempts/1/jobs?per_page=100";
+	for (const [label, change] of [
+		[
+			"missing run",
+			(f) => {
+				f.manualMirrors.length = 0;
+			},
+		],
+		[
+			"manual in progress",
+			(_f, run) => {
+				run.status = "in_progress";
+				run.conclusion = null;
+			},
+		],
+		[
+			"manual failed",
+			(_f, run) => {
+				run.conclusion = "failure";
+			},
+		],
+		[
+			"wrong Prepare attempt",
+			(_f, run) => {
+				run.display_title = "workflow_dispatch | mirror-images | main | 71 | 2";
+			},
+		],
+		[
+			"wrong source",
+			(f) => {
+				f.receipt.sourceSha = main;
+			},
+		],
+		[
+			"wrong slot",
+			(f) => {
+				f.receipt.previewSlot = "p2";
+			},
+		],
+		[
+			"wrong image digest",
+			(f) => {
+				f.receipt.images[0].digest = digestOf("other");
+			},
+		],
+		[
+			"missing image",
+			(f) => {
+				f.receipt.images.pop();
+			},
+		],
+		[
+			"wrong job",
+			(f) => {
+				f.replies.get(jobsPath)[0].jobs[0].name = "other";
+			},
+		],
+		[
+			"upload pending",
+			(f) => {
+				f.replies.get(jobsPath)[0].jobs[0].steps = [];
+			},
+		],
+		[
+			"upload failed",
+			(f) => {
+				f.replies.get(jobsPath)[0].jobs[0].steps = [
+					{
+						name: "Upload mirror receipt",
+						status: "completed",
+						conclusion: "failure",
+					},
+				];
+			},
+		],
+		[
+			"wrong artifact attempt",
+			(f) => {
+				f.replies.get(artifactsPath)[0].artifacts[0].name = "mirror-receipt-2";
+			},
+		],
+		[
+			"missing artifact",
+			(f) => {
+				f.replies.get(artifactsPath)[0].artifacts.length = 0;
+			},
+		],
+		[
+			"expired artifact",
+			(f) => {
+				f.replies.get(artifactsPath)[0].artifacts[0].expired = true;
+			},
+		],
+		[
+			"foreign artifact",
+			(f) => {
+				f.replies.get(artifactsPath)[0].artifacts[0].workflow_run.id = 81;
+			},
+		],
+		[
+			"artifact digest mismatch",
+			(f) => {
+				const read = f.actions.read;
+				f.actions.read = (artifact, file) => {
+					if (file === "mirror-receipt.json")
+						throw new Error("PREVIEW_ARTIFACT_DIGEST_INVALID");
+					return read(artifact, file);
+				};
+			},
+		],
+	]) {
+		await t.test(label, async (t) => {
+			const f = fixture(t);
+			failedAutomaticRetry(f);
+			change(f, addManualMirror(f, 82, 5, f.receipt));
+
+			await assert.rejects(f.execute(), /PREVIEW_CHILD_FAILED/u);
+			assert.equal(existsSync(f.output), false);
+			assert.deepEqual(f.dispatches, []);
+			assert.deepEqual(f.mirrorDispatches, []);
+		});
+	}
+});
+
+test("manual receipt discovery errors after a verified automatic failure propagate without dispatch", async (t) => {
+	const f = fixture(t);
+	failedAutomaticRetry(f);
+	const api = f.actions.api;
+	f.actions.api = (path, ...args) => {
+		if (path.startsWith("actions/workflows/62/runs?event=workflow_dispatch")) {
+			throw new Error("PREVIEW_ACTIONS_UNAVAILABLE");
+		}
+		return api(path, ...args);
+	};
+
+	await assert.rejects(f.execute(), /PREVIEW_ACTIONS_UNAVAILABLE/u);
+	assert.equal(existsSync(f.output), false);
+	assert.deepEqual(f.dispatches, []);
+	assert.deepEqual(f.mirrorDispatches, []);
+});
+
 test("waits for the selected automatic mirror even when it disappears from discovery", async (t) => {
 	const f = fixture(t);
 	const [upload] = f.mirrorJob.steps;
