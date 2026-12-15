@@ -65,43 +65,56 @@ function stopReason(budget: Budget): Reason | undefined {
 	if (budget.remaining <= 0) return "batch_bytes";
 }
 
-function get(url: URL, headers: Record<string, string>, signal: AbortSignal): Promise<IncomingMessage> {
+function get(url: URL, headers: Record<string, string>, budget: Budget, signal: AbortSignal): Promise<IncomingMessage> {
+	const stopped = stopReason(budget);
+	if (stopped) throw new ReadFailure(stopped);
+	signal.throwIfAborted();
 	const request = url.protocol === "https:" ? httpsGet : httpGet;
 	return new Promise((resolve, reject) => {
 		request(url, { headers, signal, agent: false }, resolve).on("error", reject);
 	});
 }
 
-async function readToken(response: IncomingMessage, budget: Budget): Promise<string> {
-	const chunks: Buffer[] = [];
-	let size = 0;
+// Every HTTP response spends the same batch budget, including bodies discarded during authentication and redirects.
+async function readBody(response: IncomingMessage, budget: Budget, limit: number, signal: AbortSignal,
+	consume?: (chunk: Buffer) => void) {
+	let remaining = limit;
 	try {
-		if (response.statusCode !== 200) throw new ReadFailure("denied");
 		for await (const chunk of response) {
-			if (chunk.length > budget.remaining) {
-				budget.remaining = 0;
-				throw new ReadFailure("batch_bytes");
-			}
-			budget.remaining -= chunk.length;
-			size += chunk.length;
-			if (size > registryTokenCap) throw new ReadFailure("response_limit");
-			chunks.push(chunk);
+			const received = Math.min(chunk.length, budget.remaining);
+			budget.remaining -= received;
+			const accepted = Math.min(received, remaining);
+			remaining -= accepted;
+			if (accepted > 0) consume?.(chunk.subarray(0, accepted));
+			if (chunk.length > accepted)
+				throw new ReadFailure(budget.remaining === 0 ? "batch_bytes" : "response_limit");
 		}
-		const json = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-		const token = json?.token ?? json?.access_token;
-		if (typeof token !== "string" || !/^[0-9A-Za-z._~+/-]+=*$/u.test(token))
-			throw new ReadFailure("denied");
-		return token;
+		signal.throwIfAborted();
+		if (!response.complete) throw new ReadFailure("interrupted");
 	} finally {
 		response.destroy();
 	}
+}
+
+async function readToken(response: IncomingMessage, budget: Budget, signal: AbortSignal): Promise<string> {
+	const chunks: Buffer[] = [];
+	if (response.statusCode !== 200) {
+		await readBody(response, budget, registryTokenCap, signal);
+		throw new ReadFailure("denied");
+	}
+	await readBody(response, budget, registryTokenCap, signal, (chunk) => chunks.push(chunk));
+	const json = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+	const token = json?.token ?? json?.access_token;
+	if (typeof token !== "string" || !/^[0-9A-Za-z._~+/-]+=*$/u.test(token))
+		throw new ReadFailure("denied");
+	return token;
 }
 
 function bearerUrl(challenge: string | undefined, source: URL, name: string) {
 	if (!challenge || !/^Bearer /iu.test(challenge)) throw new ReadFailure("denied");
 	const fields = Object.fromEntries([...challenge.matchAll(/(\w+)="([^"]*)"/gu)].map((field) => [field[1], field[2]]));
 	const realm = fields.realm === "" && source.origin === "https://ghcr.io" ? "/token" : fields.realm;
-	const url = URL.parse(realm ?? "", source);
+	const url = URL.parse(realm ?? "", source.href);
 	if (!realm || !url || url.origin !== source.origin || url.username || url.password || url.search || url.hash ||
 		(source.origin === "https://ghcr.io" ? url.pathname !== "/token" : !["/token", "/service/token"].includes(url.pathname)))
 		throw new ReadFailure("auth_restricted");
@@ -113,38 +126,38 @@ function bearerUrl(challenge: string | undefined, source: URL, name: string) {
 const redirects = new Set([301, 302, 303, 307, 308]);
 
 async function sourceResponse(source: URL, path: string, repository: string, phase: Row["phase"],
-	budget: Budget, signal: AbortSignal, ghcrToken?: string) {
+	budget: Budget, responseLimit: number, signal: AbortSignal, ghcrToken?: string) {
 	const origin = new URL(path, source);
 	const headers: Record<string, string> = {
 		accept: phase === "manifest" ? manifestTypes.join(", ") : "application/octet-stream",
 		"accept-encoding": "identity",
 	};
-	let response = await get(origin, headers, signal);
+	let response = await get(origin, headers, budget, signal);
 	if (response.statusCode === 401) {
 		const challenge = response.headers["www-authenticate"];
-		response.destroy();
+		await readBody(response, budget, responseLimit, signal);
 		const url = bearerUrl(challenge, source, repository);
-		const auth = source.origin === "https://ghcr.io" && ghcrToken
+		const auth: Record<string, string> = source.origin === "https://ghcr.io" && ghcrToken
 			? { authorization: "Basic " + Buffer.from("github-actions:" + ghcrToken).toString("base64") }
 			: {};
-		headers.authorization = "Bearer " + await readToken(await get(url, auth, signal), budget);
-		response = await get(origin, headers, signal);
+		headers.authorization = "Bearer " + await readToken(await get(url, auth, budget, signal), budget, signal);
+		response = await get(origin, headers, budget, signal);
 	}
 	if (redirects.has(response.statusCode ?? 0)) {
 		const location = response.headers.location;
-		response.destroy();
+		await readBody(response, budget, responseLimit, signal);
 		if (!location) throw new ReadFailure("redirect_blocked");
-		const target = URL.parse(location, origin);
+		const target = URL.parse(location, origin.href);
 		// GHCR blob downloads use a signed CDN URL. No credentials are sent with the redirect.
 		if (source.origin !== "https://ghcr.io" || phase !== "object" || !target ||
 			target.origin !== "https://pkg-containers.githubusercontent.com" || target.username || target.password ||
 			!target.pathname.endsWith(origin.pathname.slice(origin.pathname.lastIndexOf("/blobs/"))))
 			throw new ReadFailure("redirect_blocked");
-		response = await get(target, { "accept-encoding": "identity" }, signal);
+		response = await get(target, { "accept-encoding": "identity" }, budget, signal);
 	}
 	if (response.statusCode === 200) return response;
 	const status = response.statusCode ?? 0;
-	response.destroy();
+	await readBody(response, budget, responseLimit, signal);
 	if (redirects.has(status)) throw new ReadFailure("redirect_blocked");
 	throw new ReadFailure([401, 403].includes(status) ? "denied" : "unavailable");
 }
@@ -172,29 +185,16 @@ async function readApprovedDigest(prefix: string, selection: Selection, row: Row
 	const repository = prefix.slice(firstSlash + 1) + "/" + selection.name;
 	const protocol = options.sourceProtocol === "http:" && /^127\.0\.0\.1:\d+$/u.test(host) ? "http:" : "https:";
 	const path = "/v2/" + repository + "/" + (row.phase === "manifest" ? "manifests" : "blobs") + "/" + row.digest;
-	let response: IncomingMessage | undefined;
 	try {
 		const source = new URL(protocol + "//" + host);
-		response = await sourceResponse(source, path, repository, row.phase, budget, signal, options.ghcrToken);
-		const contentLength = Number(response.headers["content-length"]);
-		if (contentLength > Math.min(limits.objectBytes, budget.remaining)) {
-			throw new ReadFailure(budget.remaining <= limits.objectBytes ? "batch_bytes" : "response_limit");
-		}
+		const response = await sourceResponse(source, path, repository, row.phase, budget, limits.objectBytes, signal, options.ghcrToken);
 		const hash = createHash("sha256");
 		const manifest: Buffer[] = [];
-		for await (const chunk of response) {
-			signal.throwIfAborted();
-			const capacity = Math.min(limits.objectBytes - row.bytes, budget.remaining);
-			const consumed = Math.min(capacity, chunk.length);
-			row.bytes += consumed;
-			budget.remaining -= consumed;
-			if (chunk.length > capacity)
-				throw new ReadFailure(budget.remaining === 0 ? "batch_bytes" : "response_limit");
+		await readBody(response, budget, limits.objectBytes, signal, (chunk) => {
+			row.bytes += chunk.length;
 			hash.update(chunk);
 			if (row.phase === "manifest") manifest.push(chunk);
-		}
-		signal.throwIfAborted();
-		if (!response.complete) throw new ReadFailure("interrupted");
+		});
 		row.observation = "complete";
 		if ("sha256:" + hash.digest("hex") !== row.digest) {
 			row.integrity = "mismatch";
@@ -212,7 +212,6 @@ async function readApprovedDigest(prefix: string, selection: Selection, row: Row
 			(error instanceof ReadFailure ? error.reason : row.bytes > 0 ? "interrupted" : "unavailable");
 		if (row.observation !== "complete") row.observation = row.bytes > 0 ? "partial" : "none";
 	} finally {
-		response?.destroy();
 		row.elapsedMs = Math.floor(performance.now() - started);
 	}
 }
@@ -265,7 +264,9 @@ export async function probeMirrorSources(selection: Selection, sourcePrefixes: s
 		}
 		if (stop) break;
 	}
-	const reason = stop ?? rows.find((row) => row.reason !== "ok")?.reason ?? "ok";
+	const firstFailure = rows.find(({ reason }) => reason !== "ok")?.reason;
+	const batchExhausted = rows.some(({ reason }) => reason === "batch_bytes");
+	const reason = stop ?? (batchExhausted ? "batch_bytes" : firstFailure ?? "ok");
 	return { status: reason === "ok" ? "verified" : "incomplete", reason, bytes: limits.batchBytes - budget.remaining, rows };
 }
 
@@ -280,7 +281,7 @@ const shaPattern = /^[a-f0-9]{40}$/u;
 
 function publicEvidence(admission: Admission) {
 	const { run, attempt, sourceSha, slot } = admission.producer;
-	const { name, digest, objects } = admission.image;
+	const { name, digest } = admission.image;
 	const executor = {
 		sha: process.env.GITHUB_SHA,
 		run: process.env.GITHUB_RUN_ID,
@@ -294,7 +295,7 @@ function publicEvidence(admission: Admission) {
 		typeof sourceSha === "string" && shaPattern.test(sourceSha) &&
 		(slot === undefined || isPreviewSlot(slot)), "MIRROR_SOURCE_CHECK_SELECTION_INVALID");
 	validateSelection(admission.image);
-	return { executor, producer: { run, attempt, sourceSha, slot }, image: { name, digest, objects } };
+	return { executor, producer: { run, attempt, sourceSha, slot }, image: { name, digest } };
 }
 
 async function admit(output: string) {

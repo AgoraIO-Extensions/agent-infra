@@ -90,7 +90,7 @@ main 手动填写成功 Publish images 或 Prepare preview images 的运行号�
 可加最多三个 SHA-256 摘要，用空格或逗号分隔。摘要必须属于已按原始字节核验的镜像 manifest 的 config 或层。
 作业核对同一次 producer 的制品，按当前来源配置顺序检查。配置为空时读取 GHCR。
 
-读取阶段总限五分钟，单次读取限一分钟。累计最多读取 256 MiB，单个 manifest 或对象最多读取 64 MiB。
+读取阶段总限五分钟，单次读取限一分钟。累计最多读取 256 MiB，含认证、跳转和错误响应正文。单个 manifest 或对象最多读取 64 MiB。
 受控 HTTPS GET 使用既有 GHCR 只读身份。GHCR 对象允许一次既有 CDN 跳转，跳转时省略认证头。
 其他来源的认证需要与来源同源的受支持 token 端点。超出认证或跳转范围时，结果记录 `auth_restricted`
 或 `redirect_blocked`，完整性为 `unknown`。

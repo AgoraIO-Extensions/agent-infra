@@ -261,42 +261,11 @@ test("per-request timeout, batch timeout, and cancellation preserve partial outc
 		],
 	);
 });
-test("the CLI scopes GHCR authentication and keeps transport data out of all three reports", async (t) => {
+const workflowToken = "private-fixture-workflow";
+
+async function runCheckCli(t, upstream, objects, cdn) {
 	const directory = await mkdtemp(join(tmpdir(), "mirror-source-check-cli-"));
 	t.after(() => rm(directory, { recursive: true, force: true }));
-	const authorization = [];
-	const cdn = await registry(t, (request, response) => {
-		authorization.push(request.headers.authorization);
-		response
-			.writeHead(403, { "x-poison": "private-fixture-header" })
-			.end("private-fixture-error");
-	});
-	const upstream = await registry(t, (request, response) => {
-		authorization.push(request.headers.authorization);
-		const url = new URL(request.url, "http://localhost");
-		if (url.pathname === "/token") {
-			assert.equal(
-				url.searchParams.get("scope"),
-				"repository:agoraio-extensions/agent-infra/platform-api:pull",
-			);
-			return response.end(JSON.stringify({ token: "private-fixture-bearer" }));
-		}
-		if (!request.headers.authorization) {
-			return response
-				.writeHead(401, {
-					"www-authenticate":
-						'Bearer realm="",service="ghcr.io",scope="repository:private-fixture-wrong:push"',
-				})
-				.end();
-		}
-		if (url.pathname.endsWith(`/manifests/${manifestDigest}`))
-			return response.end(manifest);
-		response
-			.writeHead(307, {
-				location: `https://pkg-containers.githubusercontent.com/ghcr1/blobs/${blobDigest}?private-fixture-redirect`,
-			})
-			.end();
-	});
 	const preload = join(directory, "transport.mjs");
 	await writeFile(
 		preload,
@@ -325,10 +294,9 @@ test("the CLI scopes GHCR authentication and keeps transport data out of all thr
 				sourceSha: "a".repeat(40),
 				slot: "p1",
 			},
-			image: { name: image, digest: manifestDigest, objects: [blobDigest] },
+			image: { name: image, digest: manifestDigest, objects },
 		}),
 	);
-	const workflowToken = "private-fixture-workflow";
 	const run = await execute(
 		process.execPath,
 		[
@@ -347,7 +315,7 @@ test("the CLI scopes GHCR authentication and keeps transport data out of all thr
 				GITHUB_STEP_SUMMARY: summary,
 				GHCR_TOKEN: workflowToken,
 				FIXTURE_UPSTREAM: upstream.host,
-				FIXTURE_CDN: cdn.host,
+				FIXTURE_CDN: cdn?.host,
 			},
 		},
 	).catch((error) => error);
@@ -360,9 +328,63 @@ test("the CLI scopes GHCR authentication and keeps transport data out of all thr
 		run.stdout + run.stderr + artifact + stepSummary,
 		/private-fixture|127\.0\.0\.1|githubusercontent|Authorization/u,
 	);
+	return {
+		artifact,
+		stdout: run.stdout,
+		stderr: run.stderr,
+		summary: stepSummary,
+	};
+}
+
+test("the CLI scopes GHCR authentication and keeps transport data out of all three reports", async (t) => {
+	const challengeBody = "private-fixture-challenge";
+	const redirectBody = "private-fixture-redirect-body";
+	const errorBody = "private-fixture-error";
+	const tokenBody = JSON.stringify({ token: "private-fixture-bearer" });
+	const authorization = [];
+	const cdn = await registry(t, (request, response) => {
+		authorization.push(request.headers.authorization);
+		response
+			.writeHead(403, { "x-poison": "private-fixture-header" })
+			.end(errorBody);
+	});
+	const upstream = await registry(t, (request, response) => {
+		authorization.push(request.headers.authorization);
+		const url = new URL(request.url, "http://localhost");
+		if (url.pathname === "/token") {
+			assert.equal(
+				url.searchParams.get("scope"),
+				"repository:agoraio-extensions/agent-infra/platform-api:pull",
+			);
+			return response.end(tokenBody);
+		}
+		if (!request.headers.authorization) {
+			return response
+				.writeHead(401, {
+					"www-authenticate":
+						'Bearer realm="",service="ghcr.io",scope="repository:private-fixture-wrong:push"',
+				})
+				.end(challengeBody);
+		}
+		if (url.pathname.endsWith(`/manifests/${manifestDigest}`))
+			return response.end(manifest);
+		response
+			.writeHead(307, {
+				location: `https://pkg-containers.githubusercontent.com/ghcr1/blobs/${blobDigest}?private-fixture-redirect`,
+			})
+			.end(redirectBody);
+	});
+	const { artifact } = await runCheckCli(t, upstream, [blobDigest], cdn);
 	const parsed = JSON.parse(artifact);
 	assert.equal(parsed.kind, "mirror-source-check");
 	assert.equal(parsed.status, "incomplete");
+	assert.equal(
+		parsed.bytes,
+		manifest.length +
+			2 * (challengeBody.length + tokenBody.length) +
+			redirectBody.length +
+			errorBody.length,
+	);
 	assert.deepEqual(
 		parsed.rows.map(({ reason, integrity }) => [reason, integrity]),
 		[
@@ -385,4 +407,71 @@ test("the CLI scopes GHCR authentication and keeps transport data out of all thr
 			([method]) => method === "GET",
 		),
 	);
+});
+
+test("an exhausted response budget stops the authentication chain before another GET", async (t) => {
+	const challenge = "challenge body";
+	const token = JSON.stringify({ token: "fixture-token" });
+	const upstream = await registry(t, (request, response) => {
+		const route = new URL(request.url, "http://localhost").pathname;
+		if (route === "/token") return response.end(token);
+		if (request.headers.authorization) return response.end(manifest);
+		response.writeHead(401, { "www-authenticate": 'Bearer realm="/token"' });
+		response.end(challenge);
+	});
+	for (const [batchBytes, expectedRequests] of [
+		[challenge.length, 1],
+		[challenge.length + token.length, 2],
+	]) {
+		upstream.requests.length = 0;
+		const result = await probe([upstream], { limits: { batchBytes } });
+		assert.equal(result.status, "incomplete");
+		assert.equal(result.reason, "batch_bytes");
+		assert.equal(result.bytes, batchBytes);
+		assert.equal(upstream.requests.length, expectedRequests);
+		assert.equal(result.rows[0].integrity, "unknown");
+	}
+});
+
+test("discarded error bodies run through the shared byte budget", async (t) => {
+	const denied = await registry(t, (_request, response) => {
+		response.writeHead(403);
+		response.write(Buffer.alloc(1000));
+		response.end();
+	});
+	const untouched = await source(t);
+	const { status, reason, bytes, rows } = await probe([denied, untouched], {
+		limits: { batchBytes: 300 },
+	});
+	assert.equal(status, "incomplete");
+	assert.equal(reason, "batch_bytes");
+	assert.equal(bytes, 300);
+	assert.equal(rows[0].integrity, "unknown");
+	assert.deepEqual(untouched.requests, []);
+});
+
+test("the CLI reports approved digests even when a manifest or selection fails validation", async (t) => {
+	const rejected = digestOf("unapproved-input");
+	for (const [body, reason, requested] of [
+		[manifest, "object_not_listed", [blobDigest, rejected]],
+		[Buffer.from("different manifest"), "digest_mismatch", [blobDigest]],
+	]) {
+		const upstream = await registry(t, (_request, response) =>
+			response.end(body),
+		);
+		const { artifact, stdout, stderr, summary } = await runCheckCli(
+			t,
+			upstream,
+			requested,
+		);
+		assert.equal(JSON.parse(artifact).reason, reason);
+		for (const digest of requested) {
+			assert.ok(
+				[artifact, stdout, stderr, summary].every(
+					(output) => !output.includes(digest),
+				),
+			);
+		}
+		assert.equal(upstream.requests.length, 1);
+	}
 });
