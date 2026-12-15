@@ -73,12 +73,33 @@ const publication = z.object({
 
 const stableMetadata = new Map<string, { expires: number; value: unknown }>();
 
+export type OrdinaryNativeBindingRejection =
+	| {
+			reason:
+				| "native_run_job_mismatch"
+				| "native_scope_mismatch"
+				| "native_plan_mismatch"
+				| "native_candidate_mismatch"
+				| "native_metadata_invalid"
+				| "native_metadata_timeout"
+				| "unknown";
+	  }
+	| { reason: "native_metadata_http"; httpStatus: number };
+
+class NativeMetadataHttpError extends Error {
+	constructor(readonly status: number) {
+		super("ORDINARY_NATIVE_METADATA_HTTP");
+	}
+}
+
+class NativeMetadataJsonError extends Error {}
+
 export async function verifyOrdinaryNativeBinding(
 	scope: OrdinaryReadbackScopeV1,
 	jobId: string,
 	parent: AbortSignal,
 	fetchMetadata: typeof fetch = fetch,
-): Promise<boolean> {
+): Promise<true | OrdinaryNativeBindingRejection> {
 	const origin = `https://api.github.com/repos/${recoveryRepository}`;
 	const signal = AbortSignal.any([parent, AbortSignal.timeout(4_000)]);
 	const read = async (path: string) => {
@@ -90,8 +111,13 @@ export async function verifyOrdinaryNativeBinding(
 				"X-GitHub-Api-Version": "2022-11-28",
 			},
 		});
-		if (!response.ok) throw new Error("ORDINARY_NATIVE_BINDING_UNAVAILABLE");
-		return response.json();
+		if (!response.ok) throw new NativeMetadataHttpError(response.status);
+		try {
+			return await response.json();
+		} catch (error) {
+			if (error instanceof SyntaxError) throw new NativeMetadataJsonError();
+			throw error;
+		}
 	};
 	// Jobs and artifact registrations are always read live. Reuse only repository
 	// and publication provenance within one attempt to stay inside the public API quota.
@@ -153,13 +179,13 @@ export async function verifyOrdinaryNativeBinding(
 			!job.started_at ||
 			registered.total_count !== registered.artifacts.length
 		)
-			return false;
+			return { reason: "native_run_job_mismatch" };
 		const exactRegistration = (
 			matches: typeof registered.artifacts,
 			name: string,
 			start: number,
 			end: number,
-		) => {
+		): boolean => {
 			const [artifact] = matches;
 			if (
 				matches.length !== 1 ||
@@ -194,7 +220,7 @@ export async function verifyOrdinaryNativeBinding(
 				now + 1_000,
 			)
 		)
-			return false;
+			return { reason: "native_scope_mismatch" };
 		if (purpose === "verify") return true;
 		const candidate = scope.candidate;
 		const planName = await ordinaryReadbackPlanNameV1(scope);
@@ -222,11 +248,14 @@ export async function verifyOrdinaryNativeBinding(
 					Date.parse(plan.completed_at),
 				)
 			)
-				return false;
+				return { reason: "native_plan_mismatch" };
 		} else if (!exactRegistration(selections, planName, started, now + 1_000)) {
-			return false;
+			return { reason: "native_plan_mismatch" };
 		}
-		if (!candidate.version) return candidate.sourceSha === target.sourceSha;
+		if (!candidate.version)
+			return candidate.sourceSha === target.sourceSha
+				? true
+				: { reason: "native_candidate_mismatch" };
 		const [tag, published] = await Promise.all([
 			stableRead(attemptPath, `git/ref/tags/${candidate.version}`).then(
 				tagInfo.parse,
@@ -241,11 +270,12 @@ export async function verifyOrdinaryNativeBinding(
 			const annotated = annotatedTag.parse(
 				await stableRead(attemptPath, `git/tags/${object.sha}`),
 			);
-			if (annotated.sha !== object.sha) return false;
+			if (annotated.sha !== object.sha)
+				return { reason: "native_candidate_mismatch" };
 			object = annotated.object;
 		}
 		const release = published.workflow_runs?.[0];
-		return (
+		const matches =
 			tag.ref === `refs/tags/${candidate.version}` &&
 			object.type === "commit" &&
 			object.sha === candidate.sourceSha &&
@@ -253,9 +283,20 @@ export async function verifyOrdinaryNativeBinding(
 			release.head_branch === candidate.version &&
 			release.event === "push" &&
 			release.conclusion === "success" &&
-			release.head_repository?.id === recoveryRepositoryId
-		);
-	} catch {
-		return false;
+			release.head_repository?.id === recoveryRepositoryId;
+		return matches ? true : { reason: "native_candidate_mismatch" };
+	} catch (error) {
+		if (error instanceof NativeMetadataHttpError)
+			return { reason: "native_metadata_http", httpStatus: error.status };
+		if (error instanceof NativeMetadataJsonError || error instanceof z.ZodError)
+			return { reason: "native_metadata_invalid" };
+		if (
+			signal.aborted &&
+			error === signal.reason &&
+			error instanceof DOMException &&
+			error.name === "TimeoutError"
+		)
+			return { reason: "native_metadata_timeout" };
+		return { reason: "unknown" };
 	}
 }

@@ -1,9 +1,17 @@
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { Hono } from "hono";
-import { createRemoteJWKSet, type JWTVerifyGetKey, jwtVerify } from "jose";
+import {
+	createRemoteJWKSet,
+	errors,
+	type JWTVerifyGetKey,
+	jwtVerify,
+} from "jose";
 import { z } from "zod";
-import { verifyOrdinaryNativeBinding } from "./ordinary-production-readback-github.js";
+import {
+	type OrdinaryNativeBindingRejection,
+	verifyOrdinaryNativeBinding,
+} from "./ordinary-production-readback-github.js";
 import {
 	recoveryOwnerId,
 	recoveryRepository,
@@ -74,10 +82,27 @@ const requestSchema = z.discriminatedUnion("purpose", [
 	}),
 ]);
 
+type ReadbackRejection =
+	| OrdinaryNativeBindingRejection
+	| {
+			reason:
+				| "request_invalid"
+				| "installation_invalid"
+				| "installation_mismatch"
+				| "jwt_verification"
+				| "jwt_claims"
+				| "jwt_replay"
+				| "replay_capacity"
+				| "challenge_invalid"
+				| "workers_mismatch";
+	  };
+
+class InvalidReadbackRequest extends Error {}
+
 const maximumBytes = 4_096;
 async function readBody(request: Request) {
 	const stream = request.body?.getReader();
-	if (!stream) throw new Error("READBACK_REQUEST_INVALID");
+	if (!stream) throw new InvalidReadbackRequest();
 	const chunks: Uint8Array[] = [];
 	let total = 0;
 	for (;;) {
@@ -86,13 +111,28 @@ async function readBody(request: Request) {
 		total += value.length;
 		if (total > maximumBytes) {
 			void stream.cancel().catch(() => {});
-			throw new Error("READBACK_REQUEST_INVALID");
+			throw new InvalidReadbackRequest();
 		}
 		chunks.push(value);
 	}
-	return new TextDecoder("utf-8", { fatal: true }).decode(
-		Buffer.concat(chunks),
-	);
+	try {
+		return new TextDecoder("utf-8", { fatal: true }).decode(
+			Buffer.concat(chunks),
+		);
+	} catch (error) {
+		if (error instanceof TypeError) throw new InvalidReadbackRequest();
+		throw error;
+	}
+}
+
+function parseReadbackQuery(body: string) {
+	try {
+		return requestSchema.parse(JSON.parse(body));
+	} catch (error) {
+		if (error instanceof SyntaxError || error instanceof z.ZodError)
+			throw new InvalidReadbackRequest();
+		throw error;
+	}
 }
 
 export function createOrdinaryProductionReadbackApp(
@@ -124,6 +164,23 @@ export function createOrdinaryProductionReadbackApp(
 			schemaVersion: 1,
 			code: "DEPLOY_ORDINARY_READBACK_UNAVAILABLE",
 		} as const;
+		const reject = (diagnostic: ReadbackRejection) => {
+			const { reason } = diagnostic;
+			const upstreamStatus =
+				"httpStatus" in diagnostic &&
+				Number.isInteger(diagnostic.httpStatus) &&
+				diagnostic.httpStatus >= 100 &&
+				diagnostic.httpStatus <= 599
+					? diagnostic.httpStatus
+					: undefined;
+			console.warn(
+				"ordinary-production-readback rejected",
+				upstreamStatus === undefined
+					? { reason }
+					: { reason, httpStatus: upstreamStatus },
+			);
+			return context.json(unavailable, 403);
+		};
 		let requestSha256: string;
 		let target: z.infer<typeof respondingTarget>;
 		let query: z.infer<typeof requestSchema>;
@@ -138,10 +195,12 @@ export function createOrdinaryProductionReadbackApp(
 				request.headers.get("content-type") !==
 					ordinaryProductionReadbackContentType
 			)
-				return context.json(unavailable, 403);
+				return reject({ reason: "request_invalid" });
 			const body = await readBody(request);
-			query = requestSchema.parse(JSON.parse(body));
-			target = respondingTarget.parse(readInstallation());
+			query = parseReadbackQuery(body);
+			const installed = respondingTarget.safeParse(readInstallation());
+			if (!installed.success) return reject({ reason: "installation_invalid" });
+			target = installed.data;
 			const { revision, manifestRevision, ...requested } = query.target;
 			const {
 				apiPodUid,
@@ -152,7 +211,7 @@ export function createOrdinaryProductionReadbackApp(
 				manifestRevision > revision ||
 				!isDeepStrictEqual(requested, installation)
 			)
-				return context.json(unavailable, 403);
+				return reject({ reason: "installation_mismatch" });
 			requestSha256 = createHash("sha256").update(body).digest("hex");
 			const audience = `agent-infra:ordinary-production-readback:v1:${requestSha256}`;
 			const { payload } = await jwtVerify(
@@ -198,12 +257,12 @@ export function createOrdinaryProductionReadbackApp(
 				!payload.iat ||
 				payload.exp - payload.iat > 5 * 60
 			)
-				return context.json(unavailable, 403);
+				return reject({ reason: "jwt_claims" });
 			for (const [id, expires] of consumed) {
 				if (expires <= now) consumed.delete(id);
 			}
-			if (consumed.has(payload.jti) || consumed.size >= 4_096)
-				return context.json(unavailable, 403);
+			if (consumed.has(payload.jti)) return reject({ reason: "jwt_replay" });
+			if (consumed.size >= 4_096) return reject({ reason: "replay_capacity" });
 			if (query.challenge && query.challenge.apiPodUid !== apiPodUid)
 				return context.json(unavailable, 421);
 			consumed.set(payload.jti, payload.exp * 1_000);
@@ -224,24 +283,34 @@ export function createOrdinaryProductionReadbackApp(
 			}
 			const issued = challenges.get(challenge.nonce);
 			if (!issued || issued.binding !== binding || issued.expires <= now)
-				return context.json(unavailable, 403);
+				return reject({ reason: "challenge_invalid" });
 			challenges.delete(challenge.nonce);
-		} catch {
-			return context.json(unavailable, 403);
+		} catch (error) {
+			if (error instanceof InvalidReadbackRequest)
+				return reject({ reason: "request_invalid" });
+			if (
+				error instanceof errors.JWTClaimValidationFailed ||
+				error instanceof errors.JWTExpired
+			)
+				return reject({ reason: "jwt_claims" });
+			if (
+				error instanceof errors.JWTInvalid ||
+				error instanceof errors.JWSInvalid ||
+				error instanceof errors.JWSSignatureVerificationFailed ||
+				error instanceof errors.JOSEAlgNotAllowed
+			)
+				return reject({ reason: "jwt_verification" });
+			return reject({ reason: "unknown" });
 		}
 		try {
 			const signal = AbortSignal.any([
 				request.signal,
 				AbortSignal.timeout(8_000),
 			]);
-			if (
-				!(await (input.verifyNativeBinding ?? verifyOrdinaryNativeBinding)(
-					query,
-					nativeJob,
-					signal,
-				))
-			)
-				return context.json(unavailable, 403);
+			const nativeBinding = await (
+				input.verifyNativeBinding ?? verifyOrdinaryNativeBinding
+			)(query, nativeJob, signal);
+			if (nativeBinding !== true) return reject(nativeBinding);
 			let proof:
 				| { workers: Array<{ uid: string; capacitySha256: string }> }
 				| {
@@ -264,7 +333,7 @@ export function createOrdinaryProductionReadbackApp(
 						[...query.workerUids].sort(),
 					)
 				)
-					return context.json(unavailable, 403);
+					return reject({ reason: "workers_mismatch" });
 				proof = {
 					workers,
 				};

@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { generateKeyPair, SignJWT } from "jose";
-import { expect, it, vi } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import {
 	createOrdinaryProductionReadbackApp,
 	ordinaryProductionReadbackContentType,
@@ -8,6 +8,16 @@ import {
 } from "./ordinary-production-readback.js";
 
 it("uses signed protected deploy requests once for their actual installation and only returns the fixed gate facts", async () => {
+	const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+	onTestFinished(() => {
+		warn.mockRestore();
+	});
+	vi.useFakeTimers({ toFake: ["Date"] });
+	vi.setSystemTime(new Date("2026-01-15T12:00:00Z"));
+	onTestFinished(() => {
+		vi.useRealTimers();
+	});
+	const sentinel = "PRIVATE_5709_TEST_DETAIL";
 	const { publicKey, privateKey } = await generateKeyPair("RS256");
 	const installation = {
 		namespace: "agent-infra",
@@ -20,10 +30,10 @@ it("uses signed protected deploy requests once for their actual installation and
 	const worker = { uid: randomUUID(), capacitySha256: "a".repeat(64) };
 	const readWorkers = vi.fn(async (_namespaceUid: string, revision: number) => {
 		if (revision !== 123)
-			throw new Error("ORDINARY_WORKER_CAPACITY_UNAVAILABLE");
+			throw new Error(`ORDINARY_WORKER_CAPACITY_UNAVAILABLE: ${sentinel}`);
 		return [worker];
 	});
-	const verifyNativeBinding = vi.fn(async () => true);
+	const verifyNativeBinding = vi.fn(async () => true as const);
 	const readPlatform = vi.fn(async () => ({
 		migrationTime: 100,
 		activeExecutions: 3,
@@ -96,14 +106,26 @@ it("uses signed protected deploy requests once for their actual installation and
 			...request,
 			target: { ...request.target, namespaceUid: randomUUID() },
 		}),
-		await encode({ ...request, directoryQuery: "invalid" }),
+		await encode({ ...request, directoryQuery: sentinel }),
 		await encode(request, { ref: "refs/pull/5536/merge" }),
 		await encode(request, { run_attempt: "2" }),
 	]) {
-		expect(
-			(await app.request(ordinaryProductionReadbackPath, invalid)).status,
-		).toBe(403);
+		const response = await app.request(ordinaryProductionReadbackPath, invalid);
+		expect(response.status).toBe(403);
+		expect(await response.json()).toEqual({
+			schemaVersion: 1,
+			code: "DEPLOY_ORDINARY_READBACK_UNAVAILABLE",
+		});
 	}
+	expect(warn.mock.calls).toEqual(
+		[
+			"request_invalid",
+			"installation_mismatch",
+			"request_invalid",
+			"jwt_claims",
+			"jwt_claims",
+		].map((reason) => ["ordinary-production-readback rejected", { reason }]),
+	);
 	expect(readPlatform).not.toHaveBeenCalled();
 	expect(readDirectory).not.toHaveBeenCalled();
 	const issueChallenge = async (scope: unknown = request) => {
@@ -137,9 +159,55 @@ it("uses signed protected deploy requests once for their actual installation and
 			activeExecutions: 3,
 		},
 	});
+	warn.mockClear();
 	expect(
 		(await app.request(ordinaryProductionReadbackPath, admitted)).status,
 	).toBe(403);
+	expect(
+		(
+			await app.request(
+				ordinaryProductionReadbackPath,
+				await encode({ ...request, challenge }),
+			)
+		).status,
+	).toBe(403);
+	const priorScope = await issueChallenge();
+	const wrongScope = await app.request(
+		ordinaryProductionReadbackPath,
+		await encode({
+			...request,
+			registration: randomUUID(),
+			challenge: priorScope,
+		}),
+	);
+	expect(wrongScope.status).toBe(403);
+	const wrongReplica = await app.request(
+		ordinaryProductionReadbackPath,
+		await encode({
+			...request,
+			challenge: { ...priorScope, apiPodUid: randomUUID() },
+		}),
+	);
+	expect(wrongReplica.status).toBe(421);
+	expect(await wrongReplica.json()).toEqual({
+		schemaVersion: 1,
+		code: "DEPLOY_ORDINARY_READBACK_UNAVAILABLE",
+	});
+	const expired = await issueChallenge();
+	vi.setSystemTime(Date.now() + 45_000);
+	const late = await app.request(
+		ordinaryProductionReadbackPath,
+		await encode({ ...request, challenge: expired }),
+	);
+	expect(late.status).toBe(403);
+	expect(warn.mock.calls).toEqual(
+		[
+			"jwt_replay",
+			"challenge_invalid",
+			"challenge_invalid",
+			"challenge_invalid",
+		].map((reason) => ["ordinary-production-readback rejected", { reason }]),
+	);
 	readDirectory.mockResolvedValueOnce(null);
 	const incomplete = await app.request(
 		ordinaryProductionReadbackPath,
@@ -161,6 +229,10 @@ it("uses signed protected deploy requests once for their actual installation and
 		await encode({ ...old, challenge: await issueChallenge(old) }),
 	);
 	expect(oldProof.status).toBe(503);
+	expect(await oldProof.json()).toEqual({
+		schemaVersion: 1,
+		code: "DEPLOY_ORDINARY_READBACK_UNAVAILABLE",
+	});
 	const { candidate: _candidate, ...verification } = request;
 	const wrongWorker = {
 		...verification,
