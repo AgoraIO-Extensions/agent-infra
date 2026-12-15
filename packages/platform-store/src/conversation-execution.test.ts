@@ -268,6 +268,44 @@ it("accepts a second confirmed Worker publication after the first readback sampl
 	}
 }, 10_000);
 
+it("rejects an aged P1 even when each Worker's latest publication is still valid", async () => {
+	const readback = ordinaryReadbackFixture();
+	const early = readback.worker();
+	const late = readback.worker();
+	try {
+		await late.publish();
+		const read = readback.read(2);
+		await readback.cutoff();
+		await early.publish();
+		await client`select pg_sleep(1)`;
+		await early.publish();
+		await late.publish();
+		await readback.sampleClosed();
+		// Let only the early Worker's first post-cutoff publication age out.
+		await client`
+			select pg_sleep(greatest(0, extract(epoch from
+				ordinary_previous_at + interval '6 seconds' - clock_timestamp())))
+			from platform.session_recovery_writer_observations
+			where pod_uid = ${early.uid}::uuid
+		`;
+		await late.publish();
+		const evidence = await client`
+			select pod_uid as uid,
+				ordinary_previous_at <= clock_timestamp() - interval '6 seconds' as aged
+			from platform.session_recovery_writer_observations
+			where pod_uid in (${early.uid}::uuid, ${late.uid}::uuid)
+			and expires_at > clock_timestamp()
+			and ordinary_previous_at < last_at
+		`;
+		expect(evidence).toHaveLength(2);
+		expect(evidence).toContainEqual({ uid: early.uid, aged: true });
+		expect(evidence).toContainEqual({ uid: late.uid, aged: false });
+		await expect(read).rejects.toThrow("ORDINARY_WORKER_CAPACITY_UNAVAILABLE");
+	} finally {
+		await readback.close();
+	}
+}, 10_000);
+
 it("bounds the readback even when only one new Worker publication is received", async () => {
 	const readback = ordinaryReadbackFixture();
 	const worker = readback.worker();
@@ -275,13 +313,9 @@ it("bounds the readback even when only one new Worker publication is received", 
 		await worker.publish();
 		const read = readback.read();
 		await readback.cutoff();
+		// Keep P2 absent while P1 remains valid through the 7-second reader deadline.
+		await client`select pg_sleep(1.25)`;
 		await worker.publish();
-		// Keep the one-shot evidence valid so the reader must stop on its own deadline.
-		await client`
-			update platform.session_recovery_writer_observations
-			set expires_at = clock_timestamp() + interval '15 seconds'
-			where pod_uid = ${worker.uid}::uuid
-		`;
 		await expect(
 			read.catch((error) => error.cause ?? error),
 		).resolves.toHaveProperty("name", "TimeoutError");

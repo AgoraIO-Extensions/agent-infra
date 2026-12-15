@@ -564,6 +564,8 @@ export class PostgresConversationExecutionTransactionV1
 					AND (SELECT count(*) FROM observed) = ${replicas}::bigint
 					AND ordinary_revision = ${revision}::bigint
 					AND last_at > ${start.cutoff}::timestamptz AND ordinary_previous_at < last_at
+					AND (ordinary_previous_at <= ${start.cutoff}::timestamptz
+						OR ordinary_previous_at > transaction_timestamp() - interval '6 seconds')
 					ORDER BY pod_uid
 				`;
 					},
