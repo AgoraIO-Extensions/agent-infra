@@ -21,6 +21,7 @@ import {
 	projectConversationExecutionV1,
 	type SessionSandboxReconciliationClaimV1,
 	sessionRecoveryClaimSha256V1,
+	type WorkloadExecutionCapacityV1,
 } from "@agent-infra/platform-core";
 import { FakeNativeCapabilityMetadataRevalidationV1 } from "@agent-infra/platform-core/testing";
 import postgres from "postgres";
@@ -38,8 +39,10 @@ import {
 	workloadTestPolicy,
 } from "../../../apps/platform-worker/src/kubernetes.fixture.ts";
 import { createPersonalRuntimeDispatch } from "../../../apps/platform-worker/src/personal-runtime-dispatch.ts";
+import { sessionSandboxModelProjectionFixture } from "../../../apps/platform-worker/src/test-support/session-sandbox-v4.ts";
 import {
 	createSessionSandboxWorkerPolicyV1,
+	sessionRecoveryConversationAdmissionsV1,
 	workloadResourceConfigurationHashV1,
 } from "../../../apps/platform-worker/src/workload-runtime.ts";
 import { workloadSkillFixtureV1 } from "../../../tests/fixtures/workload-skill.js";
@@ -12494,21 +12497,22 @@ describe("idle Session Sandbox upgrade (#1523)", () => {
 		];
 		return compatible.includes(retained) && compatible.includes(verified);
 	}
+	const sandboxUserDirectory = {
+		async resolveUser(userId: string) {
+			return {
+				schemaVersion: 1 as const,
+				userId,
+				accountStatus: "active" as const,
+				organizationIds: [],
+				authorizationRevision: "directory-current",
+			};
+		},
+	};
 	const sandboxStore = (policy: SessionSandboxWorkerPolicyV1 = sandboxPolicy) =>
 		new PostgresConversationDispatchStoreV1({
 			databaseUrl,
 			sandboxPolicy: policy,
-			userDirectory: {
-				async resolveUser(userId) {
-					return {
-						schemaVersion: 1,
-						userId,
-						accountStatus: "active",
-						organizationIds: [],
-						authorizationRevision: "directory-current",
-					};
-				},
-			},
+			userDirectory: sandboxUserDirectory,
 		});
 
 	/** The state a production prepare leaves: verified policy, six owned
@@ -12749,10 +12753,12 @@ describe("idle Session Sandbox upgrade (#1523)", () => {
 		let approved = false;
 		const store = sandboxStore({
 			...acsSandboxPolicy,
-			selectedCapacityCurrent: ({ verified }) =>
+			selectCapacityResourceHash: ({ verified }) =>
 				approved &&
 				verified?.executionCapacity?.resourceConfigurationHash ===
-					sandboxPolicy.resourceConfigurationHash,
+					sandboxPolicy.resourceConfigurationHash
+					? sandboxPolicy.resourceConfigurationHash
+					: undefined,
 			retainedCapacityCurrent: (hash) =>
 				approved && hash === sandboxPolicy.resourceConfigurationHash,
 		});
@@ -12790,6 +12796,271 @@ describe("idle Session Sandbox upgrade (#1523)", () => {
 			await store.close();
 		}
 	});
+
+	it.each([
+		["ECI", "ACS"],
+		["ACS", "ECI"],
+		["ECI", "ECI"],
+	] as const)(
+		"prepares a new Codex SDK Sandbox for %s → %s (#5688)",
+		async (originalCompute, targetCompute) => {
+			const work = await seed("conversation.turn.submit.v1", {
+				executionStatus: "completed",
+			});
+			await client`insert into platform.agent_owners (agent_id, owner_id, created_at)
+			values ('agent-dispatch', 'actor-dispatch', now())`;
+			const next = await prepared(work);
+			const [row] =
+				await client`select state from platform.workload_reconciliations
+			where agent_id = 'agent-dispatch'`;
+			if (!row) throw new Error("Expected a verified Agent");
+			const state = row.state;
+			const { configuration } = state.verified;
+			const eci: WorkloadExecutionCapacityV1 = state.verified.executionCapacity;
+			const acs: WorkloadExecutionCapacityV1 = {
+				...eci,
+				resourceConfigurationHash: acsSandboxPolicy.resourceConfigurationHash,
+				conformanceEvidenceHash: "a".repeat(64),
+			};
+			const originalCapacity = originalCompute === "ACS" ? acs : eci;
+			const targetCapacity = targetCompute === "ACS" ? acs : eci;
+			const modelProjection = sessionSandboxModelProjectionFixture({
+				agentId: state.agentId,
+				configurationRevision: configuration.revision,
+				imageDigest: eci.imageDigest,
+				templateId: "codex",
+				transport: "paseo-sdk-pod",
+			});
+			const binding = modelProjection.standardTemplateBinding;
+			const version = {
+				...state.verified,
+				executionCapacity: originalCapacity,
+				modelProjection,
+				configuration: {
+					...configuration,
+					source: { ...configuration.source, templateId: binding.templateId },
+					modelConfiguration: {
+						catalogRevision: modelProjection.catalogRevision,
+						defaultOptionId: modelProjection.defaultOptionId,
+						defaultReasoningLevel: modelProjection.defaultReasoningLevel,
+						options: modelProjection.options.map(({ endpoint, ...option }) => ({
+							...option,
+							endpointId: endpoint.endpointId,
+							credential:
+								configuration.modelConfiguration.options[0].credential,
+						})),
+					},
+				},
+			};
+			await client`update platform.workload_reconciliations set state =
+			${client.json({ ...state, verified: version, candidate: version })}
+			where agent_id = 'agent-dispatch'`;
+			await client`update platform.session_sandbox_allocations
+			set resource_policy = null, resource_observation = null, status = 'allocated', resource_fence = 0
+			where conversation_id = ${work.conversationId}`;
+			await client`update platform.outbox_items set status = 'pending',
+				payload = jsonb_build_object('schemaVersion', 1, 'conversationId', ${work.conversationId}::text, 'sessionGeneration', 1)
+				where id = ${next.itemId}`;
+			const acsPolicy = {
+				...workloadTestPolicy,
+				sessionRuntimePlacement: {
+					compute: "acs",
+					architecture: "amd64",
+				} as const,
+			};
+			const targetPolicy =
+				targetCompute === "ACS" ? acsPolicy : workloadTestPolicy;
+			const options = {
+				policy: targetPolicy,
+				executionCapacityProfiles: [eci, acs],
+				templateModelBindings: [binding],
+			};
+			const reasons: SessionSandboxClaimWaitReasonV1[] = [];
+			const request = {
+				schemaVersion: 1 as const,
+				itemId: next.itemId,
+				workerId: randomUUID(),
+				leaseDurationMs: 30_000,
+			};
+			if (originalCompute === "ECI" && targetCompute === "ACS") {
+				const target = {
+					resourceConfigurationHash: acs.resourceConfigurationHash,
+					imageDigest: acs.imageDigest,
+					sourceSha: "1".repeat(40),
+					compute: "acs" as const,
+				};
+				const release = {
+					revision: 4,
+					sourceSha: target.sourceSha,
+					receiptSha256: "2".repeat(64),
+				};
+				const installation: SessionRecoveryInstallationV1 = {
+					clusterUid: randomUUID(),
+					namespaceUid: randomUUID(),
+					deployed: release,
+					deploymentIdentity:
+						"system:serviceaccount:agent-infra-deployer:production-deployer",
+					scopes: [],
+					configurationSha256: "3".repeat(64),
+					observedAt: new Date().toISOString(),
+					historyComplete: true,
+					history: [
+						{
+							...target,
+							releaseReceiptSha256: release.receiptSha256,
+							capacityEvidenceSha256: "4".repeat(64),
+							templateAdoptionSha256: "5".repeat(64),
+						},
+					],
+				};
+				const worker = {
+					component: "platform-worker" as const,
+					sha256: "6".repeat(64),
+					podUid: randomUUID(),
+					configurationSha256: "7".repeat(64),
+					admissions: [target],
+				};
+				const closeObservation = startSessionRecoveryWriterObservationV1(
+					client,
+					{
+						...worker,
+						leaseOwner: request.workerId,
+					},
+					() => ({
+						accepting: true,
+						continuing: true,
+						conversationAdmissions:
+							sessionRecoveryConversationAdmissionsV1(options),
+					}),
+				);
+				try {
+					const reader = createPostgresSessionComputeRecoveryReaderV1(
+						client,
+						sandboxUserDirectory,
+					);
+					const recovery = await reader.read([target], installation, {
+						pods: [worker],
+						future: [],
+						fenced: [],
+					});
+					expect(recovery.bindings).toEqual([
+						{ ...target, allocation: "absent", writer: "present" },
+					]);
+				} finally {
+					await closeObservation();
+				}
+				const before = await sandboxState(work.conversationId);
+				for (const rejected of [
+					{ executionCapacityProfiles: [eci] },
+					{ executionCapacityProfiles: [eci, acs, acs] },
+					{
+						executionCapacityProfiles: [
+							eci,
+							{ ...acs, maximumConcurrentExecutions: 0 },
+						],
+					},
+					{
+						executionCapacityProfiles: [
+							eci,
+							{ ...acs, maximumConcurrentExecutions: 1 },
+						],
+					},
+					{
+						executionCapacityProfiles: [
+							eci,
+							{ ...acs, imageDigest: `sha256:${"9".repeat(64)}` },
+						],
+					},
+					{
+						executionCapacityProfiles: [
+							eci,
+							{ ...acs, resourceConfigurationHash: "9".repeat(64) },
+						],
+					},
+					{
+						executionCapacityProfiles: [
+							{ ...eci, conformanceEvidenceHash: "9".repeat(64) },
+							acs,
+						],
+					},
+					{
+						templateModelBindings: [{ ...binding, templateId: "codex-other" }],
+					},
+					{
+						templateModelBindings: [
+							{ ...binding, transport: "paseo-sdk" as const },
+						],
+					},
+				]) {
+					const rejecting = sandboxStore(
+						createSessionSandboxWorkerPolicyV1({ ...options, ...rejected }),
+					);
+					try {
+						expect(
+							await rejecting.claimSandboxReconciliation(request, (reason) =>
+								reasons.push(reason),
+							),
+						).toBeNull();
+						expect(reasons.splice(0)).toEqual(["capacity_mismatch"]);
+						expect(await sandboxState(work.conversationId)).toEqual(before);
+					} finally {
+						await rejecting.close();
+					}
+				}
+			}
+			const store = sandboxStore(createSessionSandboxWorkerPolicyV1(options));
+			const otherWorker = sandboxStore(
+				createSessionSandboxWorkerPolicyV1({
+					...options,
+					policy: targetCompute === "ACS" ? workloadTestPolicy : acsPolicy,
+				}),
+			);
+			try {
+				const claimed = await store.claimSandboxReconciliation(
+					request,
+					(reason) => reasons.push(reason),
+				);
+				expect(reasons).toEqual([]);
+				expect(claimed).toMatchObject({
+					sandbox: { sandboxId: next.sandboxId, generation: 1 },
+					policy: {
+						resourceConfigurationHash: targetCapacity.resourceConfigurationHash,
+					},
+					resourceFence: 1,
+					modelProjection,
+				});
+				if (!claimed) throw Error("Expected claim with approved ACS resources");
+				expect(
+					await store.prepareSandboxReconciliation({
+						claim: claimed,
+						leaseDurationMs: 30_000,
+					}),
+				).toBe(true);
+				const replacement = { ...request, workerId: "other-worker" };
+				expect(
+					await otherWorker.claimSandboxReconciliation(replacement),
+				).toBeNull();
+				await client`update platform.outbox_items set lease_expires_at = now() - interval '1 second'
+				where id = ${next.itemId}`;
+				const repeated =
+					await otherWorker.claimSandboxReconciliation(replacement);
+				expect(repeated).toMatchObject({
+					sandbox: claimed.sandbox,
+					policy: claimed.policy,
+					resourceFence: claimed.resourceFence,
+					authorization: claimed.authorization,
+					modelProjection,
+				});
+				const [retained] =
+					await client`select state->'verified'->'executionCapacity' as capacity
+				from platform.workload_reconciliations where agent_id = 'agent-dispatch'`;
+				expect(retained?.capacity).toEqual(originalCapacity);
+			} finally {
+				await Promise.all([store.close(), otherWorker.close()]);
+			}
+		},
+		30_000,
+	);
 
 	it("requires the original ACS capacity when an ECI Worker reclaims a stored ACS allocation (#5192)", async () => {
 		const work = await seed("conversation.turn.submit.v1", {
