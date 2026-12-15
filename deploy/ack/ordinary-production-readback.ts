@@ -6,7 +6,8 @@ import { isIP, type LookupFunction } from "node:net";
 import { isAbsolute } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { parseAllDocuments } from "yaml";
-import type { OrdinaryReadbackScopeV1 } from "../../packages/contracts/src/pilot/ordinary-production-readback.ts";
+import { ordinaryReadbackAudienceV1, type OrdinaryReadbackScopeV1 } from "../../packages/contracts/src/pilot/ordinary-production-readback.ts";
+import { workerNetworkMountSetSha256V1, type WorkerNetworkMountV1 } from "../../packages/platform-core/src/worker-network-mount.ts";
 import { ordinaryWorkerCapacitySha256V1 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
 import { dispatchSha } from "./app-executor.ts";
 import { configurationMount } from "./configuration-mount.ts";
@@ -212,7 +213,7 @@ export async function readOrdinaryProductionReplicas(
 		const digest = sha256(body);
 		let token: string;
 		try {
-			token = await tokenFor(`agent-infra:ordinary-production-readback:v1:${digest}`, signal);
+			token = await tokenFor(ordinaryReadbackAudienceV1("purpose" in value ? String(value.purpose) : "", digest), signal);
 		} catch {
 			throw new ReadbackFailure(`${round}_OIDC`);
 		}
@@ -356,18 +357,140 @@ async function projection(kind: "gate" | "verify", rendered: string, currentRevi
 	});
 }
 
+type NetworkProofInput = {
+	namespaceUid: string;
+	inventorySha256: string;
+	direction: "upgrade" | "atomic-recovery" | "rollback";
+	primarySha256: string;
+	peerSha256: string;
+	workers: Array<{ uid: string; mount: WorkerNetworkMountV1 }>;
+};
+
+async function networkMountProof(input: NetworkProofInput, env = process.env) {
+	const kubeconfig = env.KUBECONFIG ?? "";
+	const historyNamespace = env.AGENT_INFRA_HELM_HISTORY_NAMESPACE ?? "";
+	const deploymentCommit = env.AGENT_INFRA_NETWORK_MOUNTS_HELM_COMMIT ?? "";
+	const expectedHistory = Number(env.AGENT_INFRA_NETWORK_MOUNTS_HISTORY);
+	const command = env.AGENT_INFRA_NETWORK_MOUNTS_COMMAND;
+	const executorTree = env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE ?? "";
+	const phase = env.AGENT_INFRA_PRODUCTION_PHASE;
+	const source = dispatchSha(env) ?? "";
+	const run = env.GITHUB_RUN_ID ?? "";
+	const attempt = env.GITHUB_RUN_ATTEMPT ?? "";
+	if (!isAbsolute(kubeconfig) || !sha40.test(source) || !sha40.test(deploymentCommit) || !sha40.test(executorTree) ||
+		!Number.isSafeInteger(expectedHistory) || expectedHistory < 1 ||
+		(command !== "deploy" && command !== "diff" && command !== "rollback") ||
+		(phase !== "plan" && phase !== "apply") || (phase === "apply" && command === "diff") ||
+		!/^[1-9][0-9]{0,19}$/u.test(run) || !/^[1-9][0-9]{0,19}$/u.test(attempt) ||
+		!/^[a-f0-9]{64}$/u.test(input.primarySha256) || !/^[a-f0-9]{64}$/u.test(input.peerSha256) ||
+		!uidPattern.test(input.namespaceUid) || !/^[a-f0-9]{64}$/u.test(input.inventorySha256) ||
+		!Array.isArray(input.workers) || input.workers.length === 0 || input.workers.length > 64)
+		throw unavailable();
+
+	const cluster = publicationCluster(kubeconfig, historyNamespace);
+	const baseline = () => {
+		const revisions = read("helm", ["--kubeconfig", kubeconfig, "-n", historyNamespace,
+			"history", namespace, "--max", "100", "-o", "json"]) as Array<{ revision: number; status: string }>;
+		const latest = revisions.at(-1);
+		const [active, ...other] = revisions.filter(({ status }) => status === "deployed");
+		if (!active || other.length || latest?.revision !== expectedHistory ||
+			revisions.some((entry, index) => !Number.isSafeInteger(entry.revision) ||
+				(index > 0 && entry.revision !== revisions[index - 1]!.revision + 1) ||
+				(entry.revision > active.revision && entry.status !== "failed"))) throw unavailable();
+		const installed = cluster.readArchive(active.revision);
+		const manifestRevision = ordinaryManifestRevision(installed, cluster.readArchive);
+		if (installed.policy.clusterTLS?.deployerPort !== true) throw unavailable();
+		const latestManifest = latest.revision === active.revision ? installed.manifest : checkedHelmManifest(kubeconfig, historyNamespace, latest.revision);
+		const api = liveDeployment(cluster, installed.manifest, kubeconfig, "api");
+		const apiContainer = api.stored.spec.template.spec.containers.find((item: Container) => item.name === "platform-api");
+		const apiSettings = apiContainer?.env?.filter((entry: { name: string }) => entry.name === "AGENT_INFRA_ORDINARY_READBACK_INSTALLATION");
+		const values = installed.values as { deploymentRelease?: { source?: { sha?: string } } };
+		const sourceSha = values.deploymentRelease?.source?.sha ?? "";
+		if (!sha40.test(sourceSha) || apiSettings?.length !== 1) throw unavailable();
+		const installation = JSON.parse(apiSettings[0].value);
+		if (installation.namespace !== namespace || installation.release !== namespace ||
+			installation.sourceSha !== sourceSha || installation.namespaceUid !== api.namespaceUid ||
+			installation.manifestRevision !== manifestRevision) throw unavailable();
+		const recoveryRevision = command === "rollback"
+			? Number(env.AGENT_INFRA_NETWORK_MOUNTS_ROLLBACK_TARGET)
+			: revisions.findLast(({ status }) => status === "deployed" || status === "superseded")?.revision;
+		if (!recoveryRevision || (command === "rollback" && recoveryRevision >= latest.revision)) throw unavailable();
+		const recoveryArchive = cluster.readArchive(recoveryRevision);
+		return {
+			target: { namespace, release: namespace, namespaceUid: api.namespaceUid, revision: installed.version, manifestRevision, sourceSha },
+			history: { revision: latest.revision, sha256: sha256(latestManifest) },
+			liveManifestSha256: sha256(installed.manifest),
+			recovery: { revision: recoveryRevision, sha256: sha256(recoveryArchive.manifest) },
+			api: { deploymentUid: api.deploymentUid, pods: api.ready },
+			ca: publicationMaterial(cluster, installed).ca,
+		};
+	};
+	const { api, ca, ...installed } = baseline();
+	if (installed.target.namespaceUid !== input.namespaceUid) throw unavailable();
+	const base = {
+		schemaVersion: 1, phase, dispatchSha: source, run, attempt, registration: randomUUID(),
+		...installed, purpose: "network-mounts", deploymentCommit, executorTree,
+		workerSetSha256: workerNetworkMountSetSha256V1(input.workers), inventorySha256: input.inventorySha256,
+	} as const;
+	let scope: OrdinaryReadbackScopeV1 & { schemaVersion: number };
+	if (command === "rollback") {
+		if (input.direction !== "rollback" || input.primarySha256 !== installed.recovery.sha256 || input.peerSha256 !== installed.history.sha256) throw unavailable();
+		scope = { ...base, command, direction: "rollback" };
+	} else {
+		const candidatePath = env.AGENT_INFRA_RELEASE_FILE ?? "";
+		if (!isAbsolute(candidatePath)) throw unavailable();
+		const candidate = JSON.parse(readFileSync(candidatePath, "utf8"));
+		if (!sha40.test(candidate.source?.sha ?? "")) throw unavailable();
+		const upgrade = input.direction === "upgrade";
+		if ((!upgrade && input.direction !== "atomic-recovery") ||
+			(upgrade ? input.peerSha256 : input.primarySha256) !== installed.recovery.sha256) throw unavailable();
+		scope = { ...base, command, direction: upgrade ? "upgrade" : "atomic-recovery", candidate: {
+			sourceSha: candidate.source.sha, version: candidate.version,
+			renderSha256: upgrade ? input.primarySha256 : input.peerSha256,
+		} };
+	}
+	registerOrdinaryReadback(scope);
+	const signal = AbortSignal.timeout(45_000);
+	const replicas = await readOrdinaryProductionReplicas(scope, api.pods.map(({ uid }) => uid), ca, signal);
+	if (!isDeepStrictEqual(baseline(), { api, ca, ...installed })) throw unavailable();
+	const from = Math.min(...replicas.map((reply) => {
+		const proof = reply.networkMounts;
+		if (!proof || Object.keys(proof).sort().join(",") !== "observedAt,processesSha256,workerSetSha256" ||
+			proof.workerSetSha256 !== scope.workerSetSha256 ||
+			!/^[a-f0-9]{64}$/u.test(proof.processesSha256 ?? "") ||
+			proof.processesSha256 !== replicas[0]?.networkMounts?.processesSha256 ||
+			!Number.isSafeInteger(proof.observedAt)) throw unavailable();
+		return proof.observedAt;
+	}));
+	if (from < Date.now() - 6_000 || from > Date.now() + 1_000) throw unavailable();
+	return { observedAt: from };
+}
+
+function checkedHelmManifest(kubeconfig: string, history: string, revision: number) {
+	const result = spawnSync("helm", ["--kubeconfig", kubeconfig, "-n", history,
+		"get", "manifest", namespace, "--revision", String(revision)], {
+		encoding: "utf8", timeout: 30_000, maxBuffer: 16 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"],
+	});
+	if (result.status !== 0 || !result.stdout) throw unavailable();
+	return result.stdout;
+}
+
 if (import.meta.main) {
 	try {
 		const [kind, rendered, revision, evidenceFile] = process.argv.slice(2);
-		if ((kind !== "gate" && kind !== "verify") || (kind === "gate" ? process.argv.length !== 5 : process.argv.length !== 6 || !isAbsolute(evidenceFile))) throw unavailable();
-		const expected = kind === "verify" ? readAtStage("SCOPE_INPUT", () => JSON.parse(readFileSync(evidenceFile, "utf8"))) : undefined;
-		const result = await projection(kind, rendered, Number(revision), expected);
-		if (kind === "verify") {
-			const output = process.env.AGENT_INFRA_ORDINARY_READBACK_VERIFY_OUTPUT ?? "";
-			if (!isAbsolute(output)) throw unavailable();
-			writeFileSync(output, JSON.stringify(result), { mode: 0o600, flag: "wx" });
+		if (kind === "network-mounts" && process.argv.length === 3) {
+			process.stdout.write(JSON.stringify(await networkMountProof(JSON.parse(readFileSync(0, "utf8")))) + "\n");
+		} else {
+			if ((kind !== "gate" && kind !== "verify") || (kind === "gate" ? process.argv.length !== 5 : process.argv.length !== 6 || !isAbsolute(evidenceFile))) throw unavailable();
+			const expected = kind === "verify" ? readAtStage("SCOPE_INPUT", () => JSON.parse(readFileSync(evidenceFile, "utf8"))) : undefined;
+			const result = await projection(kind, rendered, Number(revision), expected);
+			if (kind === "verify") {
+				const output = process.env.AGENT_INFRA_ORDINARY_READBACK_VERIFY_OUTPUT ?? "";
+				if (!isAbsolute(output)) throw unavailable();
+				writeFileSync(output, JSON.stringify(result), { mode: 0o600, flag: "wx" });
+			}
+			process.stdout.write(JSON.stringify(result) + "\n");
 		}
-		process.stdout.write(JSON.stringify(result) + "\n");
 	} catch (error) {
 		process.exitCode = 1;
 		const stage = error instanceof ReadbackFailure ? error.stage : "UNKNOWN";

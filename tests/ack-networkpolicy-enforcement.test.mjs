@@ -25,6 +25,7 @@ import {
 	assertCodexTrialNetworkConfiguration,
 	assertSessionEciAdmissionRenderedV1,
 	atomicRolloutPeerV1,
+	collectNetworkPolicyObservedV1,
 	deriveNetworkPolicyDeploymentConfigV1,
 	eciPlacementFieldsV1,
 	labelsSatisfySelectorV1,
@@ -106,6 +107,110 @@ const controller = (kind, name, n, spec, extra = {}) => ({
 const render = (
 	placementValue = { architecture: "amd64", legacyUnplaced: "reject" },
 ) => renderedEnforcementManifest("agent-infra", placementValue);
+
+test("protected source inventory proves all current Worker mounts without invoking kubectl exec", () => {
+	const namespace = "agent-infra";
+	const rendered = renderedWorkloadPlacementV1(
+		renderedEnforcementManifest(namespace, {
+			architecture: "amd64",
+			legacyUnplaced: "reject",
+			compute: "acs",
+		}),
+		namespace,
+	);
+	const controller = (kind, name, id) => ({
+		kind,
+		name,
+		uid: uid(id),
+		controller: true,
+	});
+	const metadata = (name, id, ownerReferences) => ({
+		namespace,
+		name,
+		uid: uid(id),
+		ownerReferences,
+	});
+	const deployment = {
+		...rendered.worker,
+		metadata: metadata("agent-infra-worker", 21),
+	};
+	const replica = {
+		kind: "ReplicaSet",
+		metadata: metadata("worker-rs", 22, [
+			controller("Deployment", "agent-infra-worker", 21),
+		]),
+		spec: deployment.spec,
+	};
+	const worker = (number) => ({
+		kind: "Pod",
+		metadata: {
+			...metadata("worker-" + number, number, [
+				controller("ReplicaSet", "worker-rs", 22),
+			]),
+			creationTimestamp: at(0),
+		},
+		spec: replica.spec.template.spec,
+		status: {
+			phase: "Running",
+			containerStatuses: [
+				{
+					name: "platform-worker",
+					imageID: replica.spec.template.spec.containers[0].image,
+					containerID: "containerd://" + String(number).padStart(64, "0"),
+					restartCount: 0,
+					state: { running: { startedAt: at(0) } },
+				},
+			],
+		},
+	});
+	const pods = [worker(23), worker(24)];
+	const content = "synthetic-config-sentinel";
+	const secret = {
+		metadata: {
+			...metadata("np-gate-worker-config", 25),
+			creationTimestamp: at(1),
+			resourceVersion: "1",
+		},
+		immutable: true,
+		data: { "configuration.mjs": Buffer.from(content).toString("base64") },
+	};
+	const calls = [];
+	const kube = ([verb, resource, name]) => {
+		calls.push(verb);
+		assert.equal(verb, "get");
+		if (resource === "namespace")
+			return JSON.stringify({ metadata: { name, uid: uid(100) } });
+		if (resource.startsWith("validatingadmissionpolic")) return "";
+		if (resource === "secret") return JSON.stringify(secret);
+		return JSON.stringify({
+			items:
+				resource === "pods,deployments,replicasets"
+					? [deployment, replica, ...pods]
+					: [],
+		});
+	};
+	const collect = () =>
+		collectNetworkPolicyObservedV1(
+			namespace,
+			kube,
+			rendered,
+			true,
+			undefined,
+			true,
+		);
+	const observations = collect().mountFacts;
+	assert.deepEqual(
+		observations.map(({ uid }) => uid),
+		[uid(23), uid(24)],
+	);
+	assert.deepEqual(observations[0].files, {
+		"configuration.mjs": createHash("sha256").update(content).digest("hex"),
+	});
+	assert(!JSON.stringify(observations).includes(content));
+	pods[1].metadata.ownerReferences[0].uid = uid(999);
+	assert.throws(collect, { code: "ACS_WORKER_MOUNT_UNPROVEN" });
+	assert(!calls.includes("exec"));
+});
 
 /** Recompute everything the evidence producer derives from the deployment configuration. */
 function resign(f) {

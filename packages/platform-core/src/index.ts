@@ -276,6 +276,7 @@ export {
 } from "./wecom-reply-text.js";
 export * from "./wecom-setup.js";
 export * from "./wecom-setup-activation.js";
+export * from "./worker-network-mount.js";
 export {
 	compileWorkloadEgressRulesV1,
 	fileExchangeOriginPortV1,

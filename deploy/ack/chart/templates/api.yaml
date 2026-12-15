@@ -215,7 +215,7 @@ spec:
             {{- fail "ordinaryProductionReadback requires the production release and publication deployer TLS port" }}
             {{- end }}
             - name: AGENT_INFRA_ORDINARY_READBACK_INSTALLATION
-              value: {{ dict "namespace" $namespace "namespaceUid" (required "ordinaryProductionReadback.namespaceUid is required" .Values.ordinaryProductionReadback.namespaceUid) "release" .Release.Name "workerReplicas" 1 "sourceSha" (required "ordinaryProductionReadback requires the App source" (dig "source" "sha" "" .Values.deploymentRelease)) | toJson | quote }}
+              value: {{ dict "namespace" $namespace "namespaceUid" (required "ordinaryProductionReadback.namespaceUid is required" .Values.ordinaryProductionReadback.namespaceUid) "release" .Release.Name "workerReplicas" 1 "manifestRevision" .Release.Revision "sourceSha" (required "ordinaryProductionReadback requires the App source" (dig "source" "sha" "" .Values.deploymentRelease)) | toJson | quote }}
             {{- end }}
             - {name: PLATFORM_API_PROXY_TOKEN_FILE, value: /var/run/agent-infra/proxy-token/token}
             {{- if .Values.platformApi.originalTurnArchiveRecoveryWrite }}

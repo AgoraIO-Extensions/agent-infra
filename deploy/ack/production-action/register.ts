@@ -42,8 +42,8 @@ async function register(scope: OrdinaryReadbackScopeV1) {
 		if (!id) throw new Error(unavailable);
 	};
 	try {
-		if (scope.phase === "plan" && scope.purpose === "gate") {
-			const prefix = ordinaryReadbackPlanPrefixV1(scope.attempt);
+		if (scope.phase === "plan" && scope.purpose !== "verify") {
+			const prefix = ordinaryReadbackPlanPrefixV1(scope.attempt, scope.purpose);
 			const name = await ordinaryReadbackPlanNameV1(scope);
 			const { artifacts } = await client.listArtifacts();
 			const candidates = artifacts.filter((artifact) => artifact.name.startsWith(prefix));

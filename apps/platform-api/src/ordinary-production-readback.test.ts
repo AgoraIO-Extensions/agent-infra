@@ -1,11 +1,93 @@
+import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createServer } from "node:https";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { ordinaryReadbackAudienceV1 } from "@agent-infra/contracts/pilot";
+import {
+	type WorkerNetworkMountV1,
+	workerNetworkMountSetSha256V1,
+} from "@agent-infra/platform-core";
+import { getRequestListener } from "@hono/node-server";
 import { generateKeyPair, SignJWT } from "jose";
 import { expect, it, vi } from "vitest";
+import { readOrdinaryProductionTls } from "../../../deploy/ack/ordinary-production-readback.ts";
 import {
 	createOrdinaryProductionReadbackApp,
 	ordinaryProductionReadbackContentType,
 	ordinaryProductionReadbackPath,
 } from "./ordinary-production-readback.js";
+
+async function overProtectedTls(
+	fetchApp: (request: Request) => Response | Promise<Response>,
+	encoded: { body: string; headers: { Authorization: string } },
+) {
+	const directory = mkdtempSync(join(tmpdir(), "worker-mount-tls-"));
+	const hostname = "agent-infra-template-publication.agent-infra.svc";
+	const keyPath = join(directory, "server.key");
+	const certPath = join(directory, "server.crt");
+	try {
+		execFileSync(
+			"openssl",
+			[
+				"req",
+				"-x509",
+				"-newkey",
+				"rsa:2048",
+				"-nodes",
+				"-days",
+				"1",
+				"-subj",
+				`/CN=${hostname}`,
+				"-addext",
+				`subjectAltName=DNS:${hostname}`,
+				"-keyout",
+				keyPath,
+				"-out",
+				certPath,
+			],
+			{ stdio: "ignore" },
+		);
+		const cert = readFileSync(certPath, "utf8");
+		const server = createServer(
+			{ key: readFileSync(keyPath), cert },
+			getRequestListener(async (request) => {
+				const url = new URL(ordinaryProductionReadbackPath, request.url);
+				return fetchApp(
+					new Request(url, {
+						method: request.method,
+						headers: request.headers,
+						body: await request.arrayBuffer(),
+					}),
+				);
+			}),
+		);
+		try {
+			await new Promise<void>((resolve) =>
+				server.listen(0, "127.0.0.1", resolve),
+			);
+			const address = server.address();
+			if (!address || typeof address === "string")
+				throw new Error("TLS fixture unavailable");
+			return await readOrdinaryProductionTls(
+				cert,
+				encoded.body,
+				encoded.headers.Authorization.slice("Bearer ".length),
+				AbortSignal.timeout(5_000),
+				{
+					port: address.port,
+					lookup: (_hostname, _options, done) =>
+						done(null, [{ address: "127.0.0.1", family: 4 }], 4),
+				},
+			);
+		} finally {
+			await new Promise<void>((resolve) => server.close(() => resolve()));
+		}
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
+	}
+}
 
 it("uses signed protected deploy requests once for their actual installation and only returns the fixed gate facts", async () => {
 	const { publicKey, privateKey } = await generateKeyPair("RS256");
@@ -16,7 +98,12 @@ it("uses signed protected deploy requests once for their actual installation and
 		sourceSha: "a".repeat(40),
 	};
 	const apiPodUid = randomUUID();
-	const target = { ...installation, apiPodUid, workerReplicas: 1 };
+	const target = {
+		...installation,
+		apiPodUid,
+		workerReplicas: 1,
+		manifestRevision: 123,
+	};
 	const worker = { uid: randomUUID(), capacitySha256: "a".repeat(64) };
 	const readWorkers = vi.fn(async (_namespaceUid: string, revision: number) => {
 		if (revision !== 123)
@@ -29,11 +116,31 @@ it("uses signed protected deploy requests once for their actual installation and
 		activeExecutions: 3,
 	}));
 	const readDirectory = vi.fn(async () => 200 as number | null);
+	const mount: WorkerNetworkMountV1 = {
+		sourceSha: installation.sourceSha,
+		containerId: "d".repeat(64),
+		assemblySha256: "c".repeat(64),
+		files: {
+			"configuration.mjs": createHash("sha256")
+				.update("synthetic-private-content")
+				.digest("hex"),
+		},
+	};
+	const process = {
+		uid: worker.uid,
+		processId: randomUUID(),
+		storeId: randomUUID(),
+		mount,
+		observedAt: Date.now(),
+	};
+	const readNetworkMounts = vi.fn(async () => [process]);
+
 	const makeApp = () =>
 		createOrdinaryProductionReadbackApp(() => target, {
 			readPlatform,
 			readDirectory,
 			readWorkers,
+			readNetworkMounts,
 			verifyNativeBinding,
 			keys: async () => publicKey,
 		});
@@ -49,7 +156,7 @@ it("uses signed protected deploy requests once for their actual installation and
 		target: { ...installation, revision: 125, manifestRevision: 123 },
 		candidate: { sourceSha: "c".repeat(40), renderSha256: "d".repeat(64) },
 	};
-	const encode = async (input: unknown, overrides = {}) => {
+	const encode = async (input: unknown, overrides = {}, purpose?: string) => {
 		const body = JSON.stringify(input);
 		const digest = createHash("sha256").update(body).digest("hex");
 		const token = await new SignJWT({
@@ -75,7 +182,12 @@ it("uses signed protected deploy requests once for their actual installation and
 			.setSubject(
 				"repo:AgoraIO-Extensions@110235789/agent-infra@1316991471:environment:production",
 			)
-			.setAudience(`agent-infra:ordinary-production-readback:v1:${digest}`)
+			.setAudience(
+				ordinaryReadbackAudienceV1(
+					purpose ?? (input as { purpose: string }).purpose,
+					digest,
+				),
+			)
 			.setJti(randomUUID())
 			.setIssuedAt()
 			.setNotBefore("0s")
@@ -186,4 +298,73 @@ it("uses signed protected deploy requests once for their actual installation and
 	);
 	expect(proof.status).toBe(200);
 	expect(await proof.json()).toMatchObject({ workers: [worker] });
+
+	const network = {
+		...verification,
+		purpose: "network-mounts",
+		command: "rollback",
+		direction: "rollback",
+		deploymentCommit: "a".repeat(40),
+		executorTree: "b".repeat(40),
+		history: { revision: 126, sha256: "a".repeat(64) },
+		recovery: { revision: 122, sha256: "f".repeat(64) },
+		liveManifestSha256: "b".repeat(64),
+		workerSetSha256: workerNetworkMountSetSha256V1([process]),
+		inventorySha256: "e".repeat(64),
+	};
+	for (const invalid of [
+		await encode(network, {}, "gate"),
+		await encode({ ...network, paths: ["/etc/passwd"] }),
+		await encode({
+			...network,
+			target: { ...network.target, manifestRevision: 124 },
+		}),
+	]) {
+		expect(
+			(await app.request(ordinaryProductionReadbackPath, invalid)).status,
+		).toBe(403);
+	}
+	expect(readNetworkMounts).not.toHaveBeenCalled();
+	const bound = await encode({
+		...network,
+		challenge: await issueChallenge(network),
+	});
+	const mountProof = await overProtectedTls(app.fetch, bound);
+	expect(JSON.parse(mountProof).networkMounts).toEqual({
+		observedAt: process.observedAt,
+		processesSha256: expect.stringMatching(/^[a-f0-9]{64}$/u),
+		workerSetSha256: network.workerSetSha256,
+	});
+	for (const privateValue of [
+		process.uid,
+		process.storeId,
+		process.mount.containerId,
+		"synthetic-private-content",
+	]) {
+		expect(mountProof).not.toContain(privateValue);
+	}
+
+	expect(
+		(await app.request(ordinaryProductionReadbackPath, bound)).status,
+	).toBe(403);
+	const replacedInstance = {
+		...process,
+		mount: { ...mount, containerId: "1".repeat(64) },
+	};
+	readNetworkMounts.mockResolvedValueOnce([replacedInstance]);
+	const replaced = await encode({
+		...network,
+		challenge: await issueChallenge(network),
+	});
+	expect(
+		(await app.request(ordinaryProductionReadbackPath, replaced)).status,
+	).toBe(403);
+	readNetworkMounts.mockResolvedValueOnce([]);
+	const missing = await encode({
+		...network,
+		challenge: await issueChallenge(network),
+	});
+	expect(
+		(await app.request(ordinaryProductionReadbackPath, missing)).status,
+	).toBe(403);
 });

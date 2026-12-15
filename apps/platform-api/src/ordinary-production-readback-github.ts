@@ -122,11 +122,13 @@ export async function verifyOrdinaryNativeBinding(
 		);
 		const [job] = current;
 		const commands =
-			phase === "apply"
-				? ["deploy"]
-				: purpose === "gate"
-					? ["deploy", "diff"]
-					: ["verify"];
+			purpose === "network-mounts"
+				? [scope.command]
+				: phase === "apply"
+					? ["deploy"]
+					: purpose === "gate"
+						? ["deploy", "diff"]
+						: ["verify"];
 		if (
 			String(execution.id) !== run ||
 			String(execution.run_attempt) !== attempt ||
@@ -137,6 +139,9 @@ export async function verifyOrdinaryNativeBinding(
 			execution.head_repository?.id !== recoveryRepositoryId ||
 			execution.status !== "in_progress" ||
 			execution.event !== "workflow_dispatch" ||
+			(purpose === "network-mounts" &&
+				phase === "apply" &&
+				scope.command === "diff") ||
 			!commands.some(
 				(command) =>
 					execution.display_title ===
@@ -196,9 +201,9 @@ export async function verifyOrdinaryNativeBinding(
 		)
 			return false;
 		if (purpose === "verify") return true;
-		const candidate = scope.candidate;
+
 		const planName = await ordinaryReadbackPlanNameV1(scope);
-		const planPrefix = ordinaryReadbackPlanPrefixV1(attempt);
+		const planPrefix = ordinaryReadbackPlanPrefixV1(attempt, purpose);
 		const selections = registered.artifacts.filter(({ name }) =>
 			name.startsWith(planPrefix),
 		);
@@ -226,6 +231,25 @@ export async function verifyOrdinaryNativeBinding(
 		} else if (!exactRegistration(selections, planName, started, now + 1_000)) {
 			return false;
 		}
+		if (purpose === "network-mounts" && scope.command === "rollback") {
+			if (phase === "plan") return true;
+			const approvals = jobs.jobs.filter(({ name }) => name === "Approve");
+			const [approval] = approvals;
+			return (
+				approvals.length === 1 &&
+				approval !== undefined &&
+				String(approval.run_id) === run &&
+				String(approval.run_attempt) === attempt &&
+				approval.head_sha === dispatchSha &&
+				approval.status === "completed" &&
+				approval.conclusion === "success" &&
+				!!approval.started_at &&
+				!!approval.completed_at &&
+				Date.parse(approval.started_at) >= Date.parse(plan!.completed_at!) &&
+				Date.parse(approval.completed_at) <= started
+			);
+		}
+		const candidate = scope.candidate;
 		if (!candidate.version) return candidate.sourceSha === target.sourceSha;
 		const [tag, published] = await Promise.all([
 			stableRead(attemptPath, `git/ref/tags/${candidate.version}`).then(

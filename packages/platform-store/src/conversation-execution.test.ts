@@ -159,6 +159,62 @@ it("requires fresh process evidence from all selected Workers in this installati
 	}
 }, 15_000);
 
+it("reads mount evidence from the current process through the same business store", async () => {
+	const store = new PostgresConversationExecutionTransactionV1({ databaseUrl });
+	const namespaceUid = randomUUID();
+	const podUid = randomUUID();
+	const mount = {
+		sourceSha: "a".repeat(40),
+		containerId: "b".repeat(64),
+		assemblySha256: "c".repeat(64),
+		files: {
+			"configuration.mjs": "d".repeat(64),
+			"worker-network.mjs": "e".repeat(64),
+		},
+	};
+	const open = () =>
+		startSessionRecoveryWriterObservationV1(
+			client,
+			{
+				component: "platform-worker",
+				podUid,
+				leaseOwner: randomUUID(),
+				configurationSha256: "f".repeat(64),
+				ordinaryCapacitySha256: "1".repeat(64),
+				ordinaryNamespaceUid: namespaceUid,
+				readNetworkMount: () => ({ ...mount }),
+			},
+			() => ({ accepting: true, continuing: false }),
+		);
+	const first = open();
+	let second: ReturnType<typeof open> | undefined;
+	try {
+		const proof = await store.readWorkerNetworkMounts(
+			namespaceUid,
+			AbortSignal.timeout(7_000),
+		);
+		expect(proof).toEqual([
+			{
+				uid: podUid,
+				mount,
+				storeId: expect.any(String),
+				processId: expect.any(String),
+				observedAt: expect.any(Number),
+			},
+		]);
+		await first();
+		second = open();
+		// The old store is still within its lifetime, and cannot be inherited by the replacement.
+		await expect(
+			store.readWorkerNetworkMounts(namespaceUid, AbortSignal.timeout(7_000)),
+		).rejects.toThrow("ORDINARY_NETWORK_MOUNTS_UNAVAILABLE");
+	} finally {
+		await first();
+		await second?.();
+		await store.close();
+	}
+}, 10_000);
+
 const failureTable = {
 	sandbox: "platform.session_sandbox_allocations",
 	conversation: "platform.conversations",

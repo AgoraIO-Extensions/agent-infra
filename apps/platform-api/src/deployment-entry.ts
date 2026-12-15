@@ -610,6 +610,7 @@ export function createDeploymentOperationsApp(
 	recoveryStore: import("./assembly.js").PlatformApiAssembly["sessionComputeRecovery"],
 	readOrdinaryDeploymentState?: import("./assembly.js").PlatformApiAssembly["readOrdinaryDeploymentState"],
 	readOrdinaryWorkerCapacity?: import("./assembly.js").PlatformApiAssembly["readOrdinaryWorkerCapacity"],
+	readWorkerNetworkMounts?: import("./assembly.js").PlatformApiAssembly["readWorkerNetworkMounts"],
 ) {
 	const publication = assembleStandardTemplateReleaseApp();
 	const ordinary =
@@ -635,6 +636,7 @@ export function createDeploymentOperationsApp(
 								)
 								.catch(() => null),
 						readWorkers: readOrdinaryWorkerCapacity,
+						readNetworkMounts: readWorkerNetworkMounts,
 					},
 				)
 			: undefined;

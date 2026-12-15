@@ -1813,6 +1813,60 @@ function verifyMountedWorkerConfig(pod, namespace, source, kubectl) {
 	fail("ACS_WORKER_MOUNT_UNPROVEN");
 }
 
+function mountedWorkerFacts(pod, namespace, source, workers) {
+	const unavailable = () => fail("ACS_WORKER_MOUNT_UNPROVEN");
+	const instance = pod.status?.containerStatuses?.filter(({ name }) => name === "platform-worker") ?? [];
+	const [container] = instance;
+	const containerId = /^(?:containerd|cri-o|docker):\/\/([a-f0-9]{64})$/u.exec(container?.containerID ?? "")?.[1];
+	const owner = (item, kind) => {
+		const entries = item.metadata?.ownerReferences?.filter((entry) => entry.controller === true) ?? [];
+		if (entries.length !== 1 || entries[0].kind !== kind || !uidPattern.test(entries[0].uid)) unavailable();
+		return entries[0];
+	};
+	const owned = (ref, kind) => {
+		const matches = workers.filter((item) => item.kind === kind && item.metadata?.name === ref.name);
+		if (matches.length !== 1 || matches[0].metadata.uid !== ref.uid ||
+			matches[0].metadata.namespace !== namespace) unavailable();
+		return matches[0];
+	};
+	if (!uidPattern.test(pod.metadata?.uid) || pod.metadata.namespace !== namespace ||
+		instance.length !== 1 || !containerId || !container.state?.running?.startedAt ||
+		!Number.isSafeInteger(container.restartCount) || container.restartCount < 0 ||
+		!source.immutable || !uidPattern.test(source.uid) || !source.version ||
+		!(Date.parse(pod.metadata.creationTimestamp) > Date.parse(source.createdAt))) unavailable();
+	const controller = owner(pod, "ReplicaSet");
+	const replicaSet = owned(controller, "ReplicaSet");
+	const deployment = owner(replicaSet, "Deployment");
+	owned(deployment, "Deployment");
+	const podWorker = pod.spec.containers.filter((item) => item.name === "platform-worker");
+	const replicaWorker = replicaSet.spec?.template?.spec?.containers?.filter((item) => item.name === "platform-worker");
+	const [worker] = podWorker;
+	const workerInput = ({ image, command, args, env, envFrom, volumeMounts }) => ({
+		image, command, args, env, envFrom, volumeMounts: volumeMounts?.filter(({ name }) => !name.startsWith("kube-api-access-")),
+	});
+	const image = /@(sha256:[a-f0-9]{64})$/u.exec(worker?.image ?? "")?.[1];
+	if (podWorker.length !== 1 || replicaWorker?.length !== 1 || !image ||
+		!container.imageID?.endsWith("@" + image) ||
+		!same(workerInput(worker), workerInput(replicaWorker[0])) ||
+		configurationMount(pod.spec, "worker").name !== configurationMount(replicaSet.spec.template.spec, "worker").name)
+		unavailable();
+	const files = { "configuration.mjs": sha256(source.bytes) };
+	for (const file of [...workerNetworkFiles, publicationFile]) {
+		const data = file === publicationFile ? source.publication : source.modules[file];
+		const selected = worker.volumeMounts?.some((mount) => mount.mountPath === "/app/dist/" + file);
+		if (!selected) continue;
+		if (!data || configurationMount(pod.spec, "worker", file).name !== source.name) unavailable();
+		files[file] = sha256(data);
+	}
+	return {
+		uid: pod.metadata.uid, name: pod.metadata.name, containerId,
+		startedAt: container.state.running.startedAt, restartCount: container.restartCount,
+		controller: controller.uid, deployment: deployment.uid, image: worker.image, imageID: container.imageID,
+		secret: [source.name, source.uid, source.version],
+		files,
+	};
+}
+
 function collectRolloutInventory(namespace, kubectl, requireNamedAdmission = false) {
 	const read = (args) => JSON.parse(kubectl(args));
 	const controllers = read([
@@ -1843,7 +1897,7 @@ function collectRolloutInventory(namespace, kubectl, requireNamedAdmission = fal
 	return { controllers: controllers.items, workers, sessions, liveAdmission };
 }
 
-export function collectNetworkPolicyObservedV1(namespace, kubectl, rendered, readSources = false, atomicPeer) {
+export function collectNetworkPolicyObservedV1(namespace, kubectl, rendered, readSources = false, atomicPeer, protectedMounts = false) {
 	const read = (args) => JSON.parse(kubectl(args));
 	const namespaceObject = read(["get", "namespace", namespace, "-o", "json"]);
 	const kubeSystem = read(["get", "namespace", "kube-system", "-o", "json"]);
@@ -1851,8 +1905,10 @@ export function collectNetworkPolicyObservedV1(namespace, kubectl, rendered, rea
 	if (!Array.isArray(nodes?.items)) fail("READ_FAILED");
 	const { controllers, workers, sessions, liveAdmission } = collectRolloutInventory(namespace, kubectl, !!atomicPeer);
 	const workerSources = new Map();
+	let mountFacts;
 	if (readSources && acsRolloutBackends(rendered, workers, sessions, liveAdmission, controllers, atomicPeer).includes("acs")) {
 		const candidate = rendered.worker.spec.template.spec.containers.find((c) => c.name === "platform-worker");
+		if (protectedMounts) mountFacts = [];
 		for (const item of workers) {
 			const [spec] = liveRolloutWorkerSpecs([item]);
 			if (!spec) continue;
@@ -1867,14 +1923,19 @@ export function collectNetworkPolicyObservedV1(namespace, kubectl, rendered, rea
 					.map((key) => [key, Buffer.from(secret.data[key], "base64")]));
 				const source = { bytes, publication, modules };
 				workerSources.set(name, { ...source, digest: workerConfigurationDigest(source), createdAt: secret.metadata.creationTimestamp,
-					version: secret.metadata.resourceVersion });
+					version: secret.metadata.resourceVersion, name, uid: secret.metadata.uid, immutable: secret.immutable });
 			}
 			// A running Pod may still mount a previous subPath revision, even if
 			// the Secret has since been made immutable. Only a digest leaves the Pod.
-			if (item.kind === "Pod") verifyMountedWorkerConfig(item, namespace, workerSources.get(name), kubectl);
+			if (item.kind === "Pod") {
+				if (protectedMounts) mountFacts.push(mountedWorkerFacts(item, namespace, workerSources.get(name), workers));
+				else verifyMountedWorkerConfig(item, namespace, workerSources.get(name), kubectl);
+			}
 		}
 		for (const [name, source] of workerSources) {
-			if (!source.version || read(["get", "secret", name, "-o", "json"]).metadata?.resourceVersion !== source.version)
+			const current = read(["get", "secret", name, "-o", "json"]);
+			if (!source.version || current.metadata?.resourceVersion !== source.version ||
+				(protectedMounts && (current.metadata?.uid !== source.uid || current.immutable !== true)))
 				workerProofFailure("ACS_WORKER_SOURCE_UNPROVEN", "worker-source");
 		}
 	}
@@ -1886,7 +1947,7 @@ export function collectNetworkPolicyObservedV1(namespace, kubectl, rendered, rea
 		kubeSystemNamespaceUid: kubeSystem?.metadata?.uid,
 		nodes: nodes.items,
 		controllers,
-		workers, sessions, workerSources, liveAdmission,
+		workers, sessions, workerSources, liveAdmission, mountFacts,
 	};
 }
 
@@ -2103,7 +2164,7 @@ function publishedWorkerRelease(image) {
 			"packages/contracts/src/workload/public-network-ranges.ts"];
 		const blobs = (cwd, ref, paths) => git(cwd, ["rev-parse", ...paths.map(path => ref + ":" + path)]);
 		const sameBlobs = paths => blobs(checkout, source.sha, paths) === blobs(verifier, tree, paths);
-		const proved = { workerMappingMatches: false, rendererMatches: false, publication: undefined };
+		const proved = { workerMappingMatches: false, rendererMatches: false, publication: undefined, sourceSha: source.sha };
 		try {
 			proved.publication = execFileSync("git", ["--no-replace-objects", "-C", checkout, "show",
 				source.sha + ":deploy/ack/chart/files/" + publicationFile],
@@ -2210,6 +2271,47 @@ export async function verifyRolloutWorkerRenderersV1({
 	}
 }
 
+function verifyProtectedWorkerMounts(observed, templates, rendered, atomicPeer, namespace, kubectl) {
+	try {
+		const facts = observed.mountFacts;
+		if (facts.length === 0 || new Set(facts.map(({ uid }) => uid)).size !== facts.length) throw new Error();
+		for (const item of observed.workers) {
+			const replicas = item.status?.replicas;
+			if ((item.kind !== "Deployment" && item.kind !== "ReplicaSet") || replicas === undefined) continue;
+			const count = facts.filter((fact) => fact[item.kind === "Deployment" ? "deployment" : "controller"] === item.metadata?.uid).length;
+			if (!Number.isSafeInteger(replicas) || count < replicas) throw new Error();
+		}
+		const assemblySha256 = sha256(JSON.stringify(templates));
+		const workers = facts.map(({ uid, image, containerId, files }) => {
+			const sourceSha = publishedWorkerRelease(image)?.sourceSha;
+			if (!sourceSha) throw new Error();
+			return { uid, mount: { sourceSha, containerId, files, assemblySha256 } };
+		});
+		const response = JSON.parse(execFileSync(process.execPath, [
+			fileURLToPath(new URL("./ordinary-production-readback.ts", import.meta.url)), "network-mounts",
+		], {
+			input: JSON.stringify({
+				workers, direction: process.env.ACK_NETWORK_MOUNTS_DIRECTION, namespaceUid: observed.namespace.uid,
+				inventorySha256: sha256(JSON.stringify(facts.toSorted((left, right) => left.uid.localeCompare(right.uid)))),
+				primarySha256: sha256(readFileSync(process.env.ACK_RENDERED_MANIFEST_FILE)),
+				peerSha256: sha256(readFileSync(process.env.ACK_ATOMIC_PEER_MANIFEST_FILE)),
+			}),
+			encoding: "utf8", maxBuffer: 1024, timeout: 100_000, stdio: ["pipe", "pipe", "ignore", 3],
+		}));
+		const confirmed = collectNetworkPolicyObservedV1(namespace, kubectl, rendered, true, atomicPeer, true);
+		const canonFacts = (items) => items.toSorted((left, right) => left.uid.localeCompare(right.uid));
+		if (!Number.isSafeInteger(response.observedAt) ||
+			response.observedAt > Date.now() + 1_000 || response.observedAt < Date.now() - 6_000 ||
+			!same(canonFacts(facts), canonFacts(confirmed.mountFacts)) ||
+			!same(observed.namespace, confirmed.namespace) || observed.kubeSystemNamespaceUid !== confirmed.kubeSystemNamespaceUid ||
+			!same(observed.liveAdmission, confirmed.liveAdmission) ||
+			!same(observed.workers, confirmed.workers) || !same(observed.sessions, confirmed.sessions) ||
+			!same(observed.controllers, confirmed.controllers)) throw new Error();
+	} catch {
+		fail("ACS_WORKER_MOUNT_UNPROVEN");
+	}
+}
+
 async function runGate() {
 	const namespace = process.env.ACK_NAMESPACE ?? "agent-infra";
 	const evidenceFile = process.env.ACK_NETWORKPOLICY_EVIDENCE_FILE;
@@ -2222,6 +2324,8 @@ async function runGate() {
 	if (args.length && !trial && !rollout && !protectedOrdinary) fail("CODEX_TRIAL_SCOPE_UNPROVEN");
 	const ordinaryRelease = protectedOrdinary && protectedOrdinaryRelease();
 	const proveWorkerSources = rollout || protectedOrdinary;
+	const protectedMounts = namespace === "agent-infra" && proveWorkerSources &&
+		process.env.AGENT_INFRA_PRODUCTION_IDENTITY === "service-account";
 	const kubectl = (args) =>
 		execFileSync(
 			process.env.KUBECTL_BIN ?? "kubectl",
@@ -2326,7 +2430,7 @@ async function runGate() {
 	if (protectedOrdinary && !releaseWorkerSource(ordinaryRelease, candidate.image))
 		workerProofFailure("ACS_WORKER_SOURCE_UNPROVEN", "selected-app");
 	const targetMatchesSource = !proveWorkerSources || targetWorkerReleaseMatches(candidate.image);
-	const observed = scope && !evidenceFile ? undefined : collectNetworkPolicyObservedV1(namespace, kubectl, target, true, atomicPeer);
+	const observed = scope && !evidenceFile ? undefined : collectNetworkPolicyObservedV1(namespace, kubectl, target, true, atomicPeer, protectedMounts);
 	if (observed && projected.maintenanceAcsNetworkEvidence !== undefined) {
 		const account = JSON.parse(kubectl(["get", "serviceaccount", "agent-infra-worker", "-n", namespace, "-o", "json"]));
 		if (account.metadata?.namespace !== namespace || account.metadata?.name !== "agent-infra-worker" || account.metadata.deletionTimestamp)
@@ -2353,6 +2457,9 @@ async function runGate() {
 			networkPolicyTemplates: summary.networkPolicyTemplates,
 		});
 	}
+	if (observed?.mountFacts)
+		verifyProtectedWorkerMounts(observed, summary.networkPolicyTemplates, target, atomicPeer, namespace, kubectl);
+
 	process.stdout.write(
 		`${JSON.stringify({ ...summary, workerConfigurationSha256, ...peerReceipt })}\n`,
 	);

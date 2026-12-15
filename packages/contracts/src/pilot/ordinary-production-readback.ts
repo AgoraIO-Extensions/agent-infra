@@ -1,15 +1,38 @@
-type OrdinaryReadbackCandidate = {
+export type OrdinaryReadbackCandidate = {
 	sourceSha: string;
 	version?: string;
 	renderSha256: string;
 };
+
+type NetworkManifest = {
+	revision: number;
+	sha256: string;
+};
+
+export type NetworkMountReadbackScope = {
+	purpose: "network-mounts";
+	deploymentCommit: string;
+	executorTree: string;
+	history: NetworkManifest;
+	liveManifestSha256: string;
+	workerSetSha256: string;
+	inventorySha256: string;
+} & (
+	| {
+			command: "deploy" | "diff";
+			direction: "upgrade" | "atomic-recovery";
+			candidate: OrdinaryReadbackCandidate;
+			recovery: NetworkManifest;
+	  }
+	| { command: "rollback"; direction: "rollback"; recovery: NetworkManifest }
+);
 
 export type OrdinaryReadbackScopeV1 = {
 	run: string;
 	attempt: string;
 	dispatchSha: string;
 	phase: "plan" | "apply";
-	purpose: "gate" | "verify";
+	purpose: "gate" | "verify" | "network-mounts";
 	registration: string;
 	target: {
 		namespace: string;
@@ -22,6 +45,7 @@ export type OrdinaryReadbackScopeV1 = {
 } & (
 	| { purpose: "gate"; candidate: OrdinaryReadbackCandidate }
 	| { purpose: "verify"; workerUids: string[] }
+	| NetworkMountReadbackScope
 );
 
 const digest = async (fields: unknown[]) => {
@@ -32,12 +56,44 @@ const digest = async (fields: unknown[]) => {
 	).join("");
 };
 
-export const ordinaryReadbackPlanPrefixV1 = (attempt: string) =>
-	`ordinary-readback-selected-${attempt}-`;
+export const ordinaryReadbackPlanPrefixV1 = (
+	attempt: string,
+	purpose = "gate",
+) =>
+	purpose === "network-mounts"
+		? `network-mounts-selected-${attempt}-`
+		: `ordinary-readback-selected-${attempt}-`;
+
+export const ordinaryReadbackAudienceV1 = (
+	purpose: string,
+	requestSha256: string,
+) =>
+	purpose === "network-mounts"
+		? `agent-infra:production-network-mounts:v1:${requestSha256}`
+		: `agent-infra:ordinary-production-readback:v1:${requestSha256}`;
 
 export async function ordinaryReadbackPlanNameV1(
 	scope: OrdinaryReadbackScopeV1,
 ) {
+	if (scope.purpose === "network-mounts") {
+		return (
+			ordinaryReadbackPlanPrefixV1(scope.attempt, scope.purpose) +
+			(await digest([
+				scope.run,
+				scope.dispatchSha,
+				scope.executorTree,
+				scope.deploymentCommit,
+				scope.command,
+				scope.target,
+				scope.history,
+				scope.liveManifestSha256,
+				scope.recovery,
+				scope.command === "rollback"
+					? null
+					: [scope.candidate.sourceSha, scope.candidate.version ?? null],
+			]))
+		);
+	}
 	if (scope.purpose !== "gate")
 		throw new Error("ORDINARY_READBACK_GATE_REQUIRED");
 	return (
@@ -65,7 +121,15 @@ export async function ordinaryReadbackScopeNameV1(
 					scope.candidate.version ?? null,
 					scope.candidate.renderSha256,
 				]
-			: [...scope.workerUids].sort();
+			: scope.purpose === "verify"
+				? [...scope.workerUids].sort()
+				: [
+						await ordinaryReadbackPlanNameV1(scope),
+						scope.direction,
+						scope.workerSetSha256,
+						scope.inventorySha256,
+						scope.command === "rollback" ? null : scope.candidate.renderSha256,
+					];
 	return (
 		`ordinary-readback-scope-${scope.attempt}-${scope.phase}-` +
 		(await digest([

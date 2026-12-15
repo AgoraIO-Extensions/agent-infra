@@ -317,6 +317,20 @@ revision 的来源和安装，固定 Worker Deployment 的顶层普通核对注�
 及已启用的对象存储，Worker 来自随后的完整 revision。归档对象省略 namespace 时沿已核对的 Helm release namespace 解析。
 安装前再次确认选定输入、namespace 和保留 Helm 历史。发现漂移时使用当前正式输入重新准备。
 
+### 生产网络挂载核对的部署仓库配对
+
+受保护执行器沿[工程合同](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#1043-普通生产部署只读核对)
+在网络门禁需要实装证明时使用独立的固定只读用途。部署仓库的生产专用身份路径须将原网络门禁的主清单和配对清单交给
+派单提交的公共网络门禁。普通升级以候选清单为主，设置 `ACK_NETWORK_MOUNTS_DIRECTION=upgrade`。原子恢复方向调换主清单
+和配对清单，设置 `atomic-recovery`。显式回滚以派单目标库存清单为主、历史当前清单为配对，设置 `rollback`。
+继续使用 `ACK_RENDERED_MANIFEST_FILE` 和 `ACK_ATOMIC_PEER_MANIFEST_FILE`。执行器自行回读 Helm 并核对两者，以实际运行的
+安装绑定 TLS。
+
+专用身份的包装器沿既有制品通道只向受保护验证进程继承文件描述符 3。具名公开验证器负责消费注册和 TLS 证明。
+具名子流程不能把描述符转交候选配置、渲染器或应用提供的代码。是否需要证明由公共门禁核对目标、现场仍可写路径及原子恢复目标
+后决定。包装器不能提前依据清单中的 ECI 声明跳过，也不能走旧 App 或旧执行器的核对入口。缺少配对、安装能力或当前实装证明时，
+专用身份返回 `ACS_WORKER_MOUNT_UNPROVEN`。现场采用走原受保护发布流程。
+
 ## 读取结果
 
 Summary 和 Artifact `deploy-plan-receipt-*`、`deploy-apply-receipt-*` 记录发布 tag、提交、revision、计数和结论。

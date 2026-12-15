@@ -628,7 +628,9 @@ function openStep(context: Context, name: string, args: string[], deferRecord = 
 	if (Object.hasOwn(deployStages, name)) startStage(context, name as StageName);
 	const useArtifacts = (["gate", "deploy", "preflight", "preflight-retained"].includes(args[0]!) &&
 		context.env.AGENT_INFRA_ORDINARY_READBACK_ENTRY) ||
-		(name === "verify" && context.env.AGENT_INFRA_ORDINARY_READBACK_VERIFY_ENTRY);
+		(name === "verify" && context.env.AGENT_INFRA_ORDINARY_READBACK_VERIFY_ENTRY) ||
+		(["gate", "diff", "deploy", "preflight", "preflight-retained", "rollback"].includes(args[0]!) &&
+			context.env.AGENT_INFRA_NETWORK_MOUNTS_COMMAND);
 	const artifact = useArtifacts && context.artifactEnvironment
 		? openArtifactEnvironment(context.work, context.artifactEnvironment)
 		: undefined;
@@ -1549,6 +1551,15 @@ async function connect(context: Context): Promise<void> {
 	context.env.AGENT_INFRA_HELM_HISTORY_NAMESPACE = helmHistoryNamespace;
 	startStage(context, context.inputs.command === "accept" ? "acceptance release" : "release selection");
 	prepareRelease(context, context.lane);
+	if (identity === "service-account" &&
+		(ordinaryDeploy || context.inputs.command === "diff" || context.inputs.command === "rollback")) {
+		context.env.AGENT_INFRA_NETWORK_MOUNTS_COMMAND = context.inputs.command;
+		context.env.AGENT_INFRA_NETWORK_MOUNTS_HELM_COMMIT = pinned;
+		if (context.selectedRevision)
+			context.env.AGENT_INFRA_NETWORK_MOUNTS_HISTORY = String(context.selectedRevision);
+		if (context.inputs.command === "rollback")
+			context.env.AGENT_INFRA_NETWORK_MOUNTS_ROLLBACK_TARGET = String(context.inputs.revision);
+	}
 	startStage(context, "deployment repository");
 	if ((context.inputs.command === "verify" || context.inputs.resume) &&
 		context.liveEnvironmentCommit && context.liveEnvironmentCommit !== context.receipt.helmCommit) {
@@ -1560,7 +1571,8 @@ async function connect(context: Context): Promise<void> {
 		throw new DeployError("DEPLOY_LANE_INVALID", "lane.json must target the agent-infra production release and namespace");
 	const paired = lane.ordinaryProductionReadback === 1;
 	if (ordinaryDeploy || context.inputs.command === "verify") requireOrdinaryReadback(context, paired);
-	if (paired && (ordinaryDeploy || context.inputs.command === "diff" || context.inputs.command === "verify")) {
+	if (paired && (ordinaryDeploy || context.inputs.command === "diff" || context.inputs.command === "verify" ||
+		context.inputs.command === "rollback" && identity === "service-account")) {
 		const entry = fileURLToPath(new URL("./ordinary-production-readback.ts", import.meta.url));
 		startStage(context, "executor binding");
 		prepareNetworkPolicyVerifier(context);
@@ -2935,6 +2947,11 @@ export async function main(phase: string, env: NodeJS.ProcessEnv = process.env, 
 	delete context.env.AGENT_INFRA_ORDINARY_READBACK_ENTRY;
 	delete context.env.AGENT_INFRA_ORDINARY_READBACK_VERIFY_ENTRY;
 	delete context.env.AGENT_INFRA_ORDINARY_READBACK_VERIFY_OUTPUT;
+	delete context.env.AGENT_INFRA_NETWORK_MOUNTS_COMMAND;
+	delete context.env.AGENT_INFRA_NETWORK_MOUNTS_HELM_COMMIT;
+	delete context.env.AGENT_INFRA_NETWORK_MOUNTS_HISTORY;
+	delete context.env.AGENT_INFRA_NETWORK_MOUNTS_ROLLBACK_TARGET;
+
 	// The chart and release receipt come only from this run.
 	delete context.env.AGENT_INFRA_CHART_DIR;
 	delete context.env.AGENT_INFRA_RELEASE_FILE;
