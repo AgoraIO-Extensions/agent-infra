@@ -597,8 +597,9 @@ test("--takeover-check prints the request it confirmed, so the heartbeat opens t
 		);
 		const lines = output.trim().split("\n");
 		assert.equal(lines.length, 1);
-		const { creationId, ...confirmed } = JSON.parse(lines[0]);
+		const { creationId, recovery, ...confirmed } = JSON.parse(lines[0]);
 		assert.match(creationId, /^[0-9a-f-]{36}$/);
+		assert.match(recovery, new RegExp(creationId));
 		assert.deepEqual(confirmed, {
 			prompt: current.prompt,
 			issues: [210],

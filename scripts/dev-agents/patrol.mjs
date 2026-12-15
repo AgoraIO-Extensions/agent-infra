@@ -1766,7 +1766,18 @@ export function splitTakeovers(requests, now, recheck = null) {
 }
 
 const creationPending = (request) =>
-	!!request.creation && !request.dispatchedAt;
+	!!request?.creation && !request.dispatchedAt;
+
+// A move can leave both copies if interrupted. A returned ID takes precedence
+// over the reservation, which in turn takes precedence over an unstarted copy.
+const takeoverRequest = (ready, waiting) =>
+	ready?.dispatchedAt || !creationPending(waiting)
+		? (ready ?? waiting)
+		: waiting;
+
+function takeoverRecovery(session, { id, startedAt }) {
+	return `会话 ${session} 的创建结果待核对（${id}，${startedAt}）。在原巡检回合核对 create_thread 的调用和结果。确认创建用 --takeover-done ${session} <对话 ID> ${id}。确认未创建用 --takeover-not-created ${session} ${id}。仍未知则保留原操作，不再调用 create_thread。`;
+}
 
 // The Issues of the requests that can still be listed for creation.
 const unopenedIssues = (requests) =>
@@ -1800,7 +1811,10 @@ export function markTakeover(
 		const requests = readJson(path, {});
 		const waiting = readJson(waitingPath, {});
 		const held = waiting[session];
-		const request = requests[session] ?? (held?.creation ? held : null);
+		const request = takeoverRequest(
+			requests[session],
+			creationPending(held) ? held : undefined,
+		);
 		if (!request || (creationId && request.creation?.id !== creationId))
 			throw new Error(`没有会话 ${session} 的待接替请求`);
 		if (request.dispatchedAt && request.thread === thread) return request;
@@ -1834,15 +1848,19 @@ export function markTakeoverNotCreated(
 		const path = join(dir, "patrol", "takeover-waiting.json");
 		const waiting = readJson(path, {});
 		const request = waiting[session];
-		const ready = readJson(join(dir, "patrol", "takeover.json"), {});
+		const readyPath = join(dir, "patrol", "takeover.json");
+		const ready = readJson(readyPath, {});
 		if (
 			!creationId ||
-			ready[session] ||
-			!request ||
+			ready[session]?.dispatchedAt ||
 			!creationPending(request) ||
 			request.creation.id !== creationId
 		)
 			throw new Error(`没有会话 ${session} 匹配的待核对创建结果`);
+		if (ready[session]) {
+			delete ready[session];
+			writeJson(readyPath, ready);
+		}
 		delete request.creation;
 		writeJson(path, waiting);
 	} finally {
@@ -1868,14 +1886,11 @@ export async function checkTakeover(
 		const path = join(dir, "patrol", "takeover.json");
 		const waitingPath = join(dir, "patrol", "takeover-waiting.json");
 		const requests = readJson(path, {});
-		const request = requests[session];
 		const waiting = readJson(waitingPath, {});
-		if (!request && waiting[session]?.creation)
-			return {
-				ok: false,
-				reason: `会话 ${session} 有待核对的创建结果（${waiting[session].creation.id}）`,
-			};
-		if (!request || request.completedAt || request.dispatchedAt)
+		const request = takeoverRequest(requests[session], waiting[session]);
+		if (creationPending(request))
+			return { ok: false, reason: takeoverRecovery(session, request.creation) };
+		if (!requests[session] || request.completedAt || request.dispatchedAt)
 			return { ok: false, reason: `没有会话 ${session} 待开出的接替请求` };
 		let recheck = null;
 		let reason = "";
@@ -1893,24 +1908,23 @@ export async function checkTakeover(
 			now,
 			recheck,
 		);
+		const creation = ready[session]
+			? { id: randomUUID(), startedAt: utcNow(now) }
+			: null;
+		// Preserve the original deadline if the move is interrupted. Grant
+		// creation only after both the waiting record and the public list agree.
+		waiting[session] = creation ? { ...request, creation } : request;
+		writeJson(waitingPath, waiting);
 		delete requests[session];
-		// Remove the request from the public list before authorizing creation.
-		// If either write fails, no caller has been authorized to create.
 		writeJson(path, requests);
-		if (ready[session]) {
-			const creation = { id: randomUUID(), startedAt: utcNow(now) };
-			writeJson(waitingPath, {
-				...waiting,
-				[session]: { ...request, creation },
-			});
+		if (creation)
 			return {
 				ok: true,
 				issues: request.issues,
 				prompt: request.prompt,
 				creationId: creation.id,
+				recovery: takeoverRecovery(session, creation),
 			};
-		}
-		writeJson(waitingPath, { ...waiting, [session]: request });
 		return {
 			ok: false,
 			reason:
@@ -2683,11 +2697,21 @@ export async function patrol({
 		snapshot.issueRead = (issue) => claims?.get(Number(issue));
 		const takeoverPath = join(dir, "patrol", "takeover.json");
 		const waitingPath = join(dir, "patrol", "takeover-waiting.json");
-		const readTakeovers = () => ({
-			...readJson(waitingPath, {}),
-			...readJson(takeoverPath, {}),
-		});
+		const readTakeovers = () => {
+			const ready = readJson(takeoverPath, {});
+			const waiting = readJson(waitingPath, {});
+			return {
+				...ready,
+				...Object.fromEntries(
+					Object.entries(waiting).map(([session, request]) => [
+						session,
+						takeoverRequest(ready[session], request),
+					]),
+				),
+			};
+		};
 		let takeover = null;
+		let retainedCreations = [];
 		let blocked = null;
 		if (reconciled) {
 			try {
@@ -2739,9 +2763,9 @@ export async function patrol({
 			} catch {
 				// A corrupt file leaves nothing in progress.
 			}
-			snapshot.takingOver = new Set(
-				pendingTakeovers(previous).map((item) => item.session),
-			);
+			const pending = pendingTakeovers(previous);
+			retainedCreations = pending.filter(creationPending);
+			snapshot.takingOver = new Set(pending.map((item) => item.session));
 			if (!dryRun && Object.keys(previous).length > 0) {
 				const { ready, waiting } = splitTakeovers(previous, now, null);
 				writeJson(takeoverPath, ready);
@@ -3037,15 +3061,16 @@ export async function patrol({
 			cleanup,
 			delivery: { ...delivery, notices },
 			wakes: [...queuedWakes.values()],
-			takeover: pendingTakeovers(takeover?.requests).map(
-				({ session, reason, issues, dispatchedAt, thread, creation }) => ({
-					session,
-					reason,
-					issues,
-					...(dispatchedAt ? { dispatchedAt, thread } : {}),
-					...(creation && !dispatchedAt ? { creation } : {}),
-				}),
-			),
+			takeover: (takeover
+				? pendingTakeovers(takeover.requests)
+				: retainedCreations
+			).map(({ session, reason, issues, dispatchedAt, thread, creation }) => ({
+				session,
+				reason,
+				issues,
+				...(dispatchedAt ? { dispatchedAt, thread } : {}),
+				...(creation && !dispatchedAt ? { creation } : {}),
+			})),
 			owners: reconciled
 				? {
 						corrected,
@@ -3070,8 +3095,12 @@ export async function patrol({
 
 export function formatReport(report) {
 	if (report.skipped) return report.skipped;
+	const pendingCreations = (report.takeover ?? []).filter(creationPending);
+	const recoveries = pendingCreations.length
+		? `；${pendingCreations.length} 项接替创建结果待核对，本轮按下方指引核对原调用`
+		: "";
 	const lines = [
-		`巡检 ${report.at}${report.dryRun ? "（dry-run，未写入）" : ""}：${report.findings.length} 项发现`,
+		`巡检 ${report.at}${report.dryRun ? "（dry-run，未写入）" : ""}：${report.findings.length} 项发现${recoveries}`,
 	];
 	for (const item of report.findings) {
 		const to = [
@@ -3122,7 +3151,7 @@ export function formatReport(report) {
 				item.dispatchedAt
 					? `接替对话 ${item.thread} 已开出，等它接手`
 					: item.creation
-						? `创建结果待核对（${item.creation.id}，${item.creation.startedAt}）。沿原调用核对对话 ID，确认已创建用 --takeover-done 回写，确认未创建用 --takeover-not-created 释放`
+						? takeoverRecovery(item.session, item.creation)
 						: "按 patrol/takeover.json 新开接替对话"
 			}`,
 		);
@@ -3147,7 +3176,7 @@ const usage = `用法：node scripts/dev-agents/patrol.mjs [--refresh] [--wake] 
   --wake     负责会话停着且有新通知需要处理时排一条不带内容的唤醒，由 hook 注入。已核实的本机 Orca chat 用 \`orca agent send\`；其余用 \`codex queue --resume\`。未能 resume 的 Codex Desktop 线程用 \`open "codex://threads/<线程 ID>"\` 打开一次。\`CODEX_BIN\` 可指定 codex 路径，\`CODEX_OPEN_BIN\` 可替换 \`open\`。
   --notify   需要人处理的事项通过该命令发送，消息从 stdin 传入；同一事项同一状态只发送一次。
   --dry-run  只输出发现、将写入与撤回的通知和将唤醒的会话，不写通知、不发送、不唤醒、不更新卡点和接替请求，也不执行磁盘清理。
-  --takeover-check 开接替对话前重新核对认领与本地负责关系；退出码 0 时登记一次创建操作并输出 JSON（prompt、issues、creationId），只用其中的 prompt 开对话。
+  --takeover-check 开接替对话前重新核对认领与本地负责关系；退出码 0 时登记一次创建操作并输出 JSON（prompt、issues、creationId、recovery），只用其中的 prompt 开对话，未取得对话 ID 时按 recovery 核对原调用。
   --takeover-done  使用原调用确认的 threadId 回写；待核对结果可带创建操作 ID 校验。
   --takeover-not-created  仅在确认原调用没有开出对话时释放，其它情况沿原调用核对。`;
 
@@ -3171,6 +3200,7 @@ export async function main(argv = process.argv.slice(2), out = console.log) {
 						prompt: result.prompt,
 						issues: result.issues,
 						creationId: result.creationId,
+						recovery: result.recovery,
 					})
 				: `不开出：${result.reason}`,
 		);

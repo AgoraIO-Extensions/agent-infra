@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdirSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
 	checkTakeover,
+	formatReport,
 	markTakeover,
 	markTakeoverNotCreated,
 } from "../scripts/dev-agents/patrol.mjs";
@@ -144,12 +147,15 @@ for (const interrupted of [
 
 test("a reported no-effect result allows one fresh attempt and keeps the original wait", async (t) => {
 	const { run, check, done, round } = await listedTakeover(t);
-	const release = (id) =>
+	const release = (recovery, id) => {
+		const command = recovery.match(/--takeover-not-created ([\w-]+) ([\w-]+)/);
+		assert.deepEqual(command?.slice(1), [GONE, id]);
 		execFileSync(
 			process.execPath,
-			[PATROL, "--takeover-not-created", GONE, id],
+			[PATROL, "--takeover-not-created", ...command.slice(1)],
 			{ env: run.env },
 		);
+	};
 	const unavailable = await check(32);
 	assert.equal(unavailable.ok, true);
 	// There is no create_thread callable, so no Desktop call can have run.
@@ -157,7 +163,7 @@ test("a reported no-effect result allows one fresh attempt and keeps the origina
 	assert.equal(tools.createThread, undefined);
 	assert.throws(() => done("", 33), /threadId/);
 	assert.equal(run.takeover()[GONE], undefined);
-	release(unavailable.creationId);
+	release(formatReport(await round(34)), unavailable.creationId);
 
 	await round(35);
 	const [retry, duplicate] = await Promise.all([check(36), check(36)]);
@@ -171,11 +177,87 @@ test("a reported no-effect result allows one fresh attempt and keeps the origina
 	);
 	const createThread = () => ({ rejectedBeforeCreate: true });
 	assert.deepEqual(createThread(retry.prompt), { rejectedBeforeCreate: true });
-	release(retry.creationId);
+	release(retry.recovery, retry.creationId);
 	await round(80);
 	assert.deepEqual(run.messages, []);
 	await round(91);
 	await round(92);
 	assert.equal(run.messages.length, 1);
 	assert.equal(run.takeover()[GONE].thread, undefined);
+});
+
+test("a failed wait-file replacement leaves the listed request and its original deadline", async (t) => {
+	const { run, check, round } = await listedTakeover(t);
+	const original = run.takeover()[GONE];
+	// Force the atomic replacement's temporary write to fail in this process.
+	const unwritable = join(
+		run.dir,
+		"patrol",
+		`takeover-waiting.json.${process.pid}.tmp`,
+	);
+	mkdirSync(unwritable);
+	await assert.rejects(check(32), /EISDIR/);
+	assert.deepEqual(run.takeover()[GONE], original);
+	rmSync(unwritable, { recursive: true });
+	await round(91);
+	assert.equal(run.messages.length, 1);
+	assert.equal(run.takeover()[GONE].listedAt, original.listedAt);
+});
+
+test("the first summary line points to recovery commands even when GitHub is unavailable", async (t) => {
+	const { run, check, round } = await listedTakeover(t);
+	const { creationId } = await check(32);
+	run.github.issues = () => {
+		throw new Error("synthetic unavailable claims");
+	};
+	const report = formatReport(await round(91));
+	assert.match(report.split("\n")[0], /1 项接替创建结果待核对/);
+	assert.match(
+		report,
+		new RegExp(`--takeover-done ${GONE} <对话 ID> ${creationId}`),
+	);
+	assert.match(
+		report,
+		new RegExp(`--takeover-not-created ${GONE} ${creationId}`),
+	);
+	assert.match(report, /仍未知则保留原操作，不再调用 create_thread/);
+	assert.deepEqual(run.takeover(), {});
+	assert.deepEqual(run.messages, []);
+
+	const output = spawnSync(
+		process.execPath,
+		[PATROL, "--takeover-check", GONE],
+		{
+			encoding: "utf8",
+			env: run.env,
+		},
+	);
+	assert.equal(output.status, 1);
+	assert.match(output.stdout, new RegExp(creationId));
+	assert.match(output.stdout, /仍未知则保留原操作，不再调用 create_thread/);
+});
+
+test("an interrupted public-list removal leaves one recoverable reservation", async (t) => {
+	const { run, check, round } = await listedTakeover(t);
+	const original = run.takeover()[GONE];
+	const unwritable = join(
+		run.dir,
+		"patrol",
+		`takeover.json.${process.pid}.tmp`,
+	);
+	mkdirSync(unwritable);
+	await assert.rejects(check(32), /EISDIR/);
+	rmSync(unwritable, { recursive: true });
+
+	// The on-disk public copy overlaps a committed waiting record. No success
+	// was returned, and another consumer still cannot get a grant.
+	assert.equal(run.takeover()[GONE].listedAt, original.listedAt);
+	assert.equal((await check(33)).ok, false);
+	const report = await round(34);
+	assert.deepEqual(run.takeover(), {});
+	const { id } = report.takeover[0].creation;
+	markTakeoverNotCreated(GONE, id, { dir: run.dir });
+	await round(91);
+	assert.equal(run.takeover()[GONE].listedAt, original.listedAt);
+	assert.equal(run.messages.length, 1);
 });
