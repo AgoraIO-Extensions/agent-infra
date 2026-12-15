@@ -67,14 +67,20 @@ jobs:
       - name: Download trusted executor code
         if: inputs.task != 'network-probe'
         env:
+          TASK: ${{ inputs.task }}
           EXECUTOR_SOURCE_SHA: ${{ github.sha }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           [[ "$EXECUTOR_SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]
-          # Only the two ops modules at the exact commit; the full archive is slow from the cluster.
-          mkdir -p "$GITHUB_WORKSPACE/deploy/ack"
-          for file in deploy/ack/production-ops.ts deploy/ack/github-oidc-credential.ts; do
+          # Fetch the job-local upload client only for read-log, at the same protected commit.
+          files=(deploy/ack/production-ops.ts deploy/ack/github-oidc-credential.ts)
+          if [[ "$TASK" == read-log ]]; then
+            files+=(pnpm-lock.yaml pnpm-workspace.yaml deploy/ack/production-action/package.json
+              deploy/ack/production-action/read-log/{action.yml,run.mjs,upload.ts})
+          fi
+          for file in "${files[@]}"; do
+            mkdir -p "$(dirname "$GITHUB_WORKSPACE/$file")"
             curl --fail --location --proto '=https' --tlsv1.2 --silent --show-error \
               --connect-timeout 10 --max-time 60 --retry 5 --retry-all-errors \
               -H 'Accept: application/vnd.github.raw' -H "Authorization: Bearer $GH_TOKEN" \
@@ -82,6 +88,19 @@ jobs:
               --output "$GITHUB_WORKSPACE/$file"
           done
           echo /home/runner/externals/node24/bin >> "$GITHUB_PATH"
+      - name: Prepare locked artifact client
+        if: inputs.task == 'read-log'
+        env:
+          pnpm_config_registry: https://registry.npmmirror.com
+        run: |
+          set -euo pipefail
+          tools=$(mktemp -d "$RUNNER_TEMP/ops-tools.XXXXXXXX")
+          curl --fail --location --proto '=https' --tlsv1.2 --silent --show-error \
+            --connect-timeout 10 --max-time 60 --retry 3 --retry-all-errors \
+            https://registry.npmmirror.com/pnpm/-/pnpm-11.20.0.tgz -o "$tools/pnpm.tgz"
+          echo "34e198cb1e43237517ecedfd31f9ae26a6c0a3e5366ce58a2d05f4b21fb5f19a  $tools/pnpm.tgz" | sha256sum -c -
+          tar -xzf "$tools/pnpm.tgz" -C "$tools" --strip-components=1
+          node "$tools/bin/pnpm.mjs" --filter @agent-infra/production-action install --prod --frozen-lockfile --ignore-scripts
       - name: Run
         if: inputs.task != 'network-probe'
         env:
@@ -98,3 +117,8 @@ jobs:
             exec node deploy/ack/production-ops.ts diagnose "$RECIPIENT"
           fi
           exec node deploy/ack/production-ops.ts "$TASK"
+      - name: Deliver sealed log
+        if: inputs.task == 'read-log'
+        uses: ./deploy/ack/production-action/read-log
+        env:
+          LOG_NAME: ${{ inputs.log }}
