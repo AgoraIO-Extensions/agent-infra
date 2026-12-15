@@ -764,7 +764,8 @@ test("preview Registry authorization is produced by protected Prepare rather tha
 test("image mirror keeps registry credentials in the fixed copy step of trusted runs", async () => {
   const copy = w => w.jobs.mirror.steps.find(step => step.name === "Copy manifests to the internal registry");
   for (const mutate of [
-    w => { w.on.workflow_dispatch.inputs.source_mode.options.push("proxy"); },
+    w => { w.on.workflow_dispatch.inputs.source_mode.options.push("configured-5"); },
+    w => { w.on.workflow_dispatch.inputs.source_mode.options.pop(); },
     w => { w.on.workflow_dispatch.inputs.source_mode.default = "ghcr"; },
     w => { w.jobs.mirror.steps[2].env.MIRROR_SOURCE_MODE = "ghcr"; },
     w => { w.jobs.mirror.if += " || true"; },
@@ -1364,7 +1365,8 @@ test("p1 access checking uses the existing preview status identity and only a bo
 test("only the fixed protected source probe receives the source configuration", async () => {
   for (const mutate of [
     workflow => { workflow.on.workflow_dispatch.inputs.source_mode.type = "string"; },
-    workflow => { workflow.on.workflow_dispatch.inputs.source_mode.options.push("proxy"); },
+    workflow => { workflow.on.workflow_dispatch.inputs.source_mode.options.push("configured-5"); },
+    workflow => { workflow.on.workflow_dispatch.inputs.source_mode.options.pop(); },
     workflow => { workflow.jobs.check.steps[2].env.MIRROR_SOURCE_MODE = "ghcr"; },
     workflow => { workflow.jobs.check.if += " || true"; },
     workflow => { workflow.jobs.check.steps[0].env.EXECUTOR_SOURCE_SHA = "${{ inputs.image }}"; },

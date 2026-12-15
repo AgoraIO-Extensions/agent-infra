@@ -21,11 +21,11 @@ on:
         required: false
         type: string
       source_mode:
-        description: Read from the configured sources or directly from the GHCR authority
+        description: Read from the configured sources, one configured position, or directly from GHCR
         required: false
         type: choice
         default: configured
-        options: [configured, ghcr]
+        options: [configured, ghcr, configured-1, configured-2, configured-3, configured-4]
 permissions:
   contents: read
 concurrency:

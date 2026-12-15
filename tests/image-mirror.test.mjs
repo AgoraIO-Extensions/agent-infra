@@ -512,20 +512,20 @@ syncBuiltinESMExports();
 				encoding: "utf8",
 			},
 		);
-	const success = runPlan("no", false, "no", "ghcr");
+	const success = runPlan("no", false, "no", "configured-2");
 	assert.equal(success.status, 0, success.stderr);
 	const acceptedPlan = JSON.parse(readFileSync(output, "utf8"));
 	assert.equal(acceptedPlan.images.length, 10);
-	assert.equal(acceptedPlan.sourceMode, "ghcr");
+	assert.equal(acceptedPlan.sourceMode, "configured-2");
 	rmSync(output);
 	const failure = runPlan("yes");
 	assert.equal(failure.status, 1);
 	assert.equal(failure.stderr.trim(), "MIRROR_PLAN_TIMEOUT");
 	assert.throws(() => statSync(output), { code: "ENOENT" });
-	const readOnly = runPlan("no", true, "no", "ghcr");
+	const readOnly = runPlan("no", true, "no", "configured-2");
 	assert.equal(readOnly.status, 0, readOnly.stderr);
 	assert.deepEqual(JSON.parse(readFileSync(output, "utf8")), {
-		sourceMode: "ghcr",
+		sourceMode: "configured-2",
 		producer: { run: String(run.id), attempt: "2", sourceSha: sha, slot: "p1" },
 		image: { name: "web", digest: digestOf("web-2"), objects: [] },
 	});
@@ -535,6 +535,9 @@ syncBuiltinESMExports();
 			"",
 			"https://fixture.example/x",
 			"ghcr,configured",
+			"configured-0",
+			"configured-5",
+			"configured-2; echo injected",
 		]) {
 			const rejected = runPlan("yes", readonly, "no", invalid);
 			assert.equal(rejected.status, 1);
@@ -2279,6 +2282,7 @@ function runCopyCli(
 		sourceReadError = false,
 		badReadback = false,
 		sourceMode,
+		expectReceipt = true,
 	},
 ) {
 	const directory = mkdtempSync(join(tmpdir(), "image-mirror-copy-"));
@@ -2287,6 +2291,7 @@ function runCopyCli(
 	const receipt = join(directory, "receipt.json");
 	const crane = join(directory, "crane");
 	const calls = join(directory, "calls.log");
+	const invoked = join(directory, "crane-invoked");
 	const summary = join(directory, "summary.md");
 	const manifest = '{"mediaType":"application/vnd.oci.image.manifest.v1+json"}';
 	const digest = digestOf(manifest);
@@ -2313,6 +2318,7 @@ function runCopyCli(
 	writeFileSync(
 		crane,
 		`#!/bin/sh
+: > "$CRANE_INVOKED"
 case "$1" in
 	auth) /bin/cat >/dev/null ;;
 	manifest)
@@ -2363,6 +2369,7 @@ esac
 			env: {
 				CRANE_BIN: crane,
 				COPY_CALLS: calls,
+				CRANE_INVOKED: invoked,
 				COPY_STDERR: stderr,
 				COPY_TIMES_OUT: timeout ? "yes" : "no",
 				SOURCE_READ_ERROR: sourceReadError ? "yes" : "no",
@@ -2376,6 +2383,12 @@ esac
 			encoding: "utf8",
 		},
 	);
+	if (!expectReceipt) {
+		assert.equal(result.status, 1);
+		assert.throws(() => statSync(receipt), { code: "ENOENT" });
+		assert.throws(() => statSync(invoked), { code: "ENOENT" });
+		return { result };
+	}
 	assert.ok(statSync(receipt, { throwIfNoEntry: false }), result.stderr);
 	const saved = JSON.parse(readFileSync(receipt, "utf8"));
 	return {
@@ -2387,6 +2400,29 @@ esac
 		summary: readFileSync(summary, "utf8"),
 	};
 }
+
+test("the copy CLI rejects invalid or missing source positions before invoking crane", (t) => {
+	const prefix = "first.example/agent-infra";
+	for (const [sourceMode, sources, error] of [
+		["configured-2", [], "MIRROR_SOURCE_INVALID"],
+		["configured-2", [prefix, prefix], "MIRROR_SOURCE_INVALID"],
+		[
+			"configured-1",
+			[prefix, "https://invalid.example/path"],
+			"MIRROR_SOURCE_INVALID",
+		],
+		["configured-5", [prefix], "MIRROR_SOURCE_MODE_INVALID"],
+		["configured-2; echo injected", [prefix], "MIRROR_SOURCE_MODE_INVALID"],
+		["https://invalid.example/path", [prefix], "MIRROR_SOURCE_MODE_INVALID"],
+	]) {
+		const { result } = runCopyCli(t, {
+			sourceMode,
+			sources,
+			expectReceipt: false,
+		});
+		assert.equal(result.stderr.trim(), error);
+	}
+});
 
 test("the copy CLI honors the admitted GHCR mode and records only the enum", (t) => {
 	const { result, saved, summary, calls, digest } = runCopyCli(t, {
