@@ -24,8 +24,33 @@ const installationAnnotation = "agent-infra.agora.io/ordinary-readback-installat
 const maximumResponseBytes = 16_384;
 const sha40 = /^[0-9a-f]{40}$/u;
 const uidPattern = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/u;
-const unavailable = () => new Error("DEPLOY_ORDINARY_READBACK_UNAVAILABLE");
+const unavailableCode = "DEPLOY_ORDINARY_READBACK_UNAVAILABLE";
+const unavailable = () => new Error(unavailableCode);
 const sha256 = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
+
+type Round = "DISCOVER" | "REDEEM";
+type FailureStage =
+	| "RELEASE_READ" | "TARGET" | "SCOPE_INPUT" | "REGISTRATION"
+	| `${Round}_${"OIDC" | "TRANSPORT" | "HTTP" | "RESPONSE" | "REPLICAS"}`
+	| "FINAL_READ" | "FINAL_TARGET" | "PROOF" | "UNKNOWN";
+
+class ReadbackFailure extends Error {
+	readonly stage: FailureStage;
+	readonly httpStatus?: number;
+	constructor(stage: FailureStage, httpStatus?: number) {
+		super(unavailableCode);
+		this.stage = stage;
+		this.httpStatus = httpStatus;
+	}
+}
+
+function readAtStage<T>(stage: FailureStage, read: () => T): T {
+	try {
+		return read();
+	} catch (error) {
+		throw error instanceof ReadbackFailure ? error : new ReadbackFailure(stage);
+	}
+}
 
 function read(command: string, args: string[]) {
 	const result = spawnSync(command, args, {
@@ -131,7 +156,16 @@ function apiTarget(cluster: ReturnType<typeof publicationCluster>, manifest: str
 	return { config, apiPods: api.ready, deploymentUid: api.deploymentUid };
 }
 
-class WrongReplica extends Error {}
+class HttpFailure extends Error {
+	readonly status?: number;
+	constructor(status: number | undefined) {
+		super(unavailableCode);
+		this.status = status;
+	}
+}
+
+class WrongReplica extends HttpFailure {}
+class InvalidResponse extends Error {}
 
 export function readOrdinaryProductionTls(ca: string, body: string, token: string, signal: AbortSignal, testTransport?: { port: number; lookup: LookupFunction }) {
 	return new Promise<string>((resolve, reject) => {
@@ -146,7 +180,7 @@ export function readOrdinaryProductionTls(ca: string, body: string, token: strin
 		}, incoming => {
 			if (incoming.statusCode !== 200) {
 				incoming.destroy();
-				reject(incoming.statusCode === 421 ? new WrongReplica() : unavailable());
+				reject(incoming.statusCode === 421 ? new WrongReplica(incoming.statusCode) : new HttpFailure(incoming.statusCode));
 				return;
 			}
 			let response = "";
@@ -155,7 +189,7 @@ export function readOrdinaryProductionTls(ca: string, body: string, token: strin
 			incoming.on("data", (chunk: string) => {
 				response += chunk;
 				bytes += Buffer.byteLength(chunk);
-				if (bytes > maximumResponseBytes) incoming.destroy(unavailable());
+				if (bytes > maximumResponseBytes) incoming.destroy(new InvalidResponse(unavailableCode));
 			});
 			incoming.once("error", reject);
 			incoming.once("end", () => resolve(response));
@@ -173,43 +207,60 @@ export async function readOrdinaryProductionReplicas(
 	tokenFor = protectedJobOidcToken,
 	send = readOrdinaryProductionTls,
 ) {
-	const request = async (value: object) => {
+	const request = async (round: Round, value: object) => {
 		const body = JSON.stringify(value);
 		const digest = sha256(body);
-		const token = await tokenFor(`agent-infra:ordinary-production-readback:v1:${digest}`, signal);
+		let token: string;
+		try {
+			token = await tokenFor(`agent-infra:ordinary-production-readback:v1:${digest}`, signal);
+		} catch {
+			throw new ReadbackFailure(`${round}_OIDC`);
+		}
 		return async () => {
-			const response = JSON.parse(await send(ca, body, token, signal));
-			if (response.schemaVersion !== 1 || response.requestSha256 !== digest) throw unavailable();
-			return response;
+			let bodyText: string;
+			try {
+				bodyText = await send(ca, body, token, signal);
+			} catch (error) {
+				if (round === "REDEEM" && error instanceof WrongReplica) throw error;
+				if (error instanceof HttpFailure) throw new ReadbackFailure(`${round}_HTTP`, error.status);
+				const boundary = error instanceof InvalidResponse ? "RESPONSE" : "TRANSPORT";
+				throw new ReadbackFailure(`${round}_${boundary}`);
+			}
+			return readAtStage(`${round}_RESPONSE`, () => {
+				const response = JSON.parse(bodyText);
+				if (response.schemaVersion !== 1 || response.requestSha256 !== digest) throw unavailable();
+				return response;
+			});
 		};
 	};
 	const pending = new Set(expectedApiUids);
 	const responses: Promise<any>[] = [];
 	const submitted = async (challenge: { apiPodUid: string; nonce: string }) => {
-		const redeem = await request({ ...binding, challenge });
+		const redeem = await request("REDEEM", { ...binding, challenge });
 		for (let attempt = 0; attempt < 8 * expectedApiUids.length; attempt++) {
 			try {
 				const response = await redeem();
-				if (response.apiPodUid !== challenge.apiPodUid) throw unavailable();
+				if (response.apiPodUid !== challenge.apiPodUid) throw new ReadbackFailure("REDEEM_RESPONSE");
 				return response;
 			} catch (error) {
 				if (!(error instanceof WrongReplica)) throw error;
 			}
 		}
-		throw unavailable();
+		// Exhaustion requires a 421 from every existing redemption attempt.
+		throw new ReadbackFailure("REDEEM_REPLICAS", 421);
 	};
 	for (let attempt = 0; pending.size > 0 && attempt < 8 * expectedApiUids.length; attempt++) {
-		const discover = await request(binding);
+		const discover = await request("DISCOVER", binding);
 		const { challenge } = await discover();
 		if (!challenge || !uidPattern.test(challenge.nonce ?? "") || !expectedApiUids.includes(challenge.apiPodUid))
-			throw unavailable();
+			throw new ReadbackFailure("DISCOVER_RESPONSE");
 		if (pending.delete(challenge.apiPodUid)) {
 			const proof = submitted(challenge);
 			void proof.catch(() => {});
 			responses.push(proof);
 		}
 	}
-	if (pending.size > 0) throw unavailable();
+	if (pending.size > 0) throw new ReadbackFailure("DISCOVER_REPLICAS");
 	return Promise.all(responses);
 }
 
@@ -225,76 +276,91 @@ async function projection(kind: "gate" | "verify", rendered: string, currentRevi
 		!Number.isSafeInteger(currentRevision) || currentRevision <= 0 || !sha40.test(source) ||
 		(phase !== "plan" && phase !== "apply") || !/^[1-9][0-9]{0,19}$/u.test(run) || !/^[1-9][0-9]{0,19}$/u.test(attempt))
 		throw unavailable();
-	const cluster = publicationCluster(kubeconfig, history);
-	const installed = cluster.readRelease();
-	if (installed.version !== currentRevision || installed.policy.clusterTLS?.deployerPort !== true) throw unavailable();
-	const { ca } = publicationMaterial(cluster, installed);
-	const manifestRevision = ordinaryManifestRevision(installed, cluster.readArchive);
-	const target = apiTarget(cluster, installed.manifest, kubeconfig, currentRevision, manifestRevision);
-	const values = installed.values as { deploymentRelease?: { source?: { sha?: string } } };
-	if (values.deploymentRelease?.source?.sha !== target.config.sourceSha) throw unavailable();
-	const workers = kind === "verify" ? liveDeployment(cluster, installed.manifest, kubeconfig, "worker") : undefined;
+	const { cluster, installed, ca, manifestRevision } = readAtStage("RELEASE_READ", () => {
+		const cluster = publicationCluster(kubeconfig, history);
+		const installed = cluster.readRelease();
+		if (installed.version !== currentRevision || installed.policy.clusterTLS?.deployerPort !== true) throw unavailable();
+		const { ca } = publicationMaterial(cluster, installed);
+		const manifestRevision = ordinaryManifestRevision(installed, cluster.readArchive);
+		return { cluster, installed, ca, manifestRevision };
+	});
+	const { target, workers } = readAtStage("TARGET", () => {
+		const target = apiTarget(cluster, installed.manifest, kubeconfig, currentRevision, manifestRevision);
+		const values = installed.values as { deploymentRelease?: { source?: { sha?: string } } };
+		if (values.deploymentRelease?.source?.sha !== target.config.sourceSha) throw unavailable();
+		const workers = kind === "verify" ? liveDeployment(cluster, installed.manifest, kubeconfig, "worker") : undefined;
+		return { target, workers };
+	});
 	const base = {
 		schemaVersion: 1,
 		phase, dispatchSha: source, run, attempt,
 		registration: randomUUID(),
 		target: target.config,
 	};
-	let scope: OrdinaryReadbackScopeV1 & { schemaVersion: number };
-	let capacitySha256: string | undefined;
-	if (workers) {
-		if (readFileSync(rendered, "utf8") !== installed.manifest || workers.namespaceUid !== target.config.namespaceUid) throw unavailable();
-		const mount = configurationMount(workers.stored.spec.template.spec, "worker");
-		const secrets = workers.documents.filter(doc => doc?.kind === "Secret" && doc.metadata?.name === mount.name);
-		const [secret] = secrets;
-		const actual = cluster.get("Secret", mount.name);
-		if (secrets.length !== 1 || secret.immutable !== true || actual.immutable !== true ||
-			!isDeepStrictEqual(actual.data, secret.data) || typeof secret.data?.["configuration.mjs"] !== "string")
-			throw unavailable();
-		const verified = expected as { policy: Parameters<typeof ordinaryWorkerCapacitySha256V1>[0]; profiles: Parameters<typeof ordinaryWorkerCapacitySha256V1>[1] };
-		if (verified.policy.namespace !== namespace) throw unavailable();
-		capacitySha256 = ordinaryWorkerCapacitySha256V1(verified.policy, verified.profiles, sha256(Buffer.from(secret.data["configuration.mjs"], "base64")));
-		scope = { ...base, purpose: "verify", workerUids: workers.ready.map(pod => pod.uid) };
-	} else {
+	const { scope, capacitySha256 } = readAtStage("SCOPE_INPUT", (): {
+		scope: OrdinaryReadbackScopeV1 & { schemaVersion: number };
+		capacitySha256?: string;
+	} => {
+		if (workers) {
+			if (readFileSync(rendered, "utf8") !== installed.manifest || workers.namespaceUid !== target.config.namespaceUid) throw unavailable();
+			const mount = configurationMount(workers.stored.spec.template.spec, "worker");
+			const secrets = workers.documents.filter(doc => doc?.kind === "Secret" && doc.metadata?.name === mount.name);
+			const [secret] = secrets;
+			const actual = cluster.get("Secret", mount.name);
+			if (secrets.length !== 1 || secret.immutable !== true || actual.immutable !== true ||
+				!isDeepStrictEqual(actual.data, secret.data) || typeof secret.data?.["configuration.mjs"] !== "string")
+				throw unavailable();
+			const verified = expected as { policy: Parameters<typeof ordinaryWorkerCapacitySha256V1>[0]; profiles: Parameters<typeof ordinaryWorkerCapacitySha256V1>[1] };
+			if (verified.policy.namespace !== namespace) throw unavailable();
+			const capacitySha256 = ordinaryWorkerCapacitySha256V1(verified.policy, verified.profiles, sha256(Buffer.from(secret.data["configuration.mjs"], "base64")));
+			return { scope: { ...base, purpose: "verify", workerUids: workers.ready.map(pod => pod.uid) }, capacitySha256 };
+		}
 		const candidate = JSON.parse(readFileSync(candidatePath, "utf8"));
 		if (!sha40.test(candidate.source?.sha ?? "")) throw unavailable();
-		scope = { ...base, purpose: "gate", candidate: { sourceSha: candidate.source.sha, version: candidate.version, renderSha256: sha256(readFileSync(rendered)) } };
-	}
-	registerOrdinaryReadback(scope);
+		return { scope: { ...base, purpose: "gate", candidate: { sourceSha: candidate.source.sha, version: candidate.version, renderSha256: sha256(readFileSync(rendered)) } } };
+	});
+	readAtStage("REGISTRATION", () => registerOrdinaryReadback(scope));
 	const signal = AbortSignal.timeout(45_000);
 	const responses = await readOrdinaryProductionReplicas(scope, target.apiPods.map(({ uid }) => uid), ca, signal);
-	const confirmed = cluster.readRelease();
-	if (confirmed.version !== currentRevision || confirmed.manifest !== installed.manifest ||
-		ordinaryManifestRevision(confirmed, cluster.readArchive) !== manifestRevision ||
-		!isDeepStrictEqual(target, apiTarget(cluster, installed.manifest, kubeconfig, currentRevision, manifestRevision)))
-		throw unavailable();
-	if (workers) {
-		const confirmed = liveDeployment(cluster, installed.manifest, kubeconfig, "worker");
-		if (!isDeepStrictEqual(confirmed.ready, workers.ready) || confirmed.deploymentUid !== workers.deploymentUid ||
-			responses.some(response => !isDeepStrictEqual(response.workers, workers.ready.map(({uid}) => ({uid, capacitySha256})))))
+	readAtStage("FINAL_READ", () => {
+		const confirmed = cluster.readRelease();
+		if (confirmed.version !== currentRevision || confirmed.manifest !== installed.manifest ||
+			ordinaryManifestRevision(confirmed, cluster.readArchive) !== manifestRevision ||
+			!isDeepStrictEqual(target, apiTarget(cluster, installed.manifest, kubeconfig, currentRevision, manifestRevision)))
+			throw new ReadbackFailure("FINAL_TARGET");
+		if (workers) {
+			const confirmed = liveDeployment(cluster, installed.manifest, kubeconfig, "worker");
+			if (!isDeepStrictEqual(confirmed.ready, workers.ready) || confirmed.deploymentUid !== workers.deploymentUid)
+				throw new ReadbackFailure("FINAL_TARGET");
+		}
+	});
+	return readAtStage("PROOF", () => {
+		if (workers) {
+			if (responses.some(response => !isDeepStrictEqual(response.workers, workers.ready.map(({uid}) => ({uid, capacitySha256})))))
+				throw unavailable();
+			return { revision: currentRevision, readyWorkers: workers.ready.length };
+		}
+		const fields = ["activeExecutions", "directoryMigrationTime", "platformMigrationTime"];
+		const gates = responses.map(response => response.gate);
+		if (gates.some(gate => !gate || Object.keys(gate).sort().join(",") !== fields.join(",") ||
+			fields.some(key => gate[key] !== null && (!Number.isSafeInteger(gate[key]) || gate[key] < 0))))
 			throw unavailable();
-		return { revision: currentRevision, readyWorkers: workers.ready.length };
-	}
-	const fields = ["activeExecutions", "directoryMigrationTime", "platformMigrationTime"];
-	const gates = responses.map(response => response.gate);
-	if (gates.some(gate => !gate || Object.keys(gate).sort().join(",") !== fields.join(",") ||
-		fields.some(key => gate[key] !== null && (!Number.isSafeInteger(gate[key]) || gate[key] < 0))))
-		throw unavailable();
-	const first = gates[0];
-	if (gates.some(gate => gate.platformMigrationTime !== first.platformMigrationTime || gate.directoryMigrationTime !== first.directoryMigrationTime))
-		throw unavailable();
-	return {
-		platformMigrationTime: first.platformMigrationTime,
-		directoryMigrationTime: first.directoryMigrationTime,
-		activeExecutions: gates.some(gate => gate.activeExecutions === null) ? null : Math.max(...gates.map(gate => gate.activeExecutions)),
-	};
+		const first = gates[0];
+		if (gates.some(gate => gate.platformMigrationTime !== first.platformMigrationTime || gate.directoryMigrationTime !== first.directoryMigrationTime))
+			throw unavailable();
+		return {
+			platformMigrationTime: first.platformMigrationTime,
+			directoryMigrationTime: first.directoryMigrationTime,
+			activeExecutions: gates.some(gate => gate.activeExecutions === null) ? null : Math.max(...gates.map(gate => gate.activeExecutions)),
+		};
+	});
 }
 
 if (import.meta.main) {
 	try {
 		const [kind, rendered, revision, evidenceFile] = process.argv.slice(2);
 		if ((kind !== "gate" && kind !== "verify") || (kind === "gate" ? process.argv.length !== 5 : process.argv.length !== 6 || !isAbsolute(evidenceFile))) throw unavailable();
-		const expected = kind === "verify" ? JSON.parse(readFileSync(evidenceFile, "utf8")) : undefined;
+		const expected = kind === "verify" ? readAtStage("SCOPE_INPUT", () => JSON.parse(readFileSync(evidenceFile, "utf8"))) : undefined;
 		const result = await projection(kind, rendered, Number(revision), expected);
 		if (kind === "verify") {
 			const output = process.env.AGENT_INFRA_ORDINARY_READBACK_VERIFY_OUTPUT ?? "";
@@ -302,8 +368,12 @@ if (import.meta.main) {
 			writeFileSync(output, JSON.stringify(result), { mode: 0o600, flag: "wx" });
 		}
 		process.stdout.write(JSON.stringify(result) + "\n");
-	} catch {
-		process.stderr.write("DEPLOY_ORDINARY_READBACK_UNAVAILABLE\n");
+	} catch (error) {
 		process.exitCode = 1;
+		const stage = error instanceof ReadbackFailure ? error.stage : "UNKNOWN";
+		const status = error instanceof ReadbackFailure ? error.httpStatus : undefined;
+		const http = typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599
+			? `: HTTP ${status}` : "";
+		process.stderr.write(`${unavailableCode}\nORDINARY_READBACK_${stage}${http}\n`);
 	}
 }
