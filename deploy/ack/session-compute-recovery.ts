@@ -44,20 +44,21 @@ export function sessionRecoveryDeployment(manifest: string, namespace: string, k
 	const session = (placement?.session ?? "eci") as "eci" | "acs";
 	const agent = (placement?.agent ?? "eci") as "eci" | "acs";
 	let admission = admittedSessionComputes(documents, namespace);
+	let platformAdmission: ReturnType<typeof readPlatformSessionAdmissionV1>;
 	let platformAdmissionSha256: string | undefined;
 	if (!admission && kubectl && namespace === "agent-infra" && agent === "eci" && session === "acs") {
-		const installed = readPlatformSessionAdmissionV1(manifest, namespace, kubectl);
-		const policy = installed?.find((item: any) => item.kind === "ValidatingAdmissionPolicy");
+		platformAdmission = readPlatformSessionAdmissionV1(manifest, namespace, kubectl);
+		const policy = platformAdmission?.find((item: any) => item.kind === "ValidatingAdmissionPolicy");
 		assert(policy?.metadata.generation && policy.status?.observedGeneration === policy.metadata.generation &&
 			!policy.status?.typeChecking?.expressionWarnings?.length, "SESSION_PLACEMENT_UNPROVEN");
-		admission = observedSessionComputes(installed, namespace);
+		admission = observedSessionComputes(platformAdmission, namespace);
 		assert.deepEqual(admission, ["eci", "acs"], "SESSION_PLACEMENT_UNPROVEN");
-		platformAdmissionSha256 = sha256(JSON.stringify(installed.map((item: any) => item.metadata.uid)));
+		platformAdmissionSha256 = sha256(JSON.stringify(platformAdmission.map((item: any) => item.metadata.uid)));
 	}
 	const writes = documents.filter(doc => [
 		"ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding",
 	].includes(doc.kind) && doc.metadata?.name === namespace + computePolicy);
-	return { documents, worker, agent, session, admission, writes, platformAdmissionSha256 };
+	return { documents, worker, agent, session, admission, writes, platformAdmission, platformAdmissionSha256 };
 }
 
 type SessionDeployment = NonNullable<ReturnType<typeof sessionRecoveryDeployment>>;
@@ -212,7 +213,18 @@ export function confirmLiveSdkSessionRecovery(
 	const get = (kind: string, name: string) => JSON.parse(kubectl(["get", kind, name, "-o", "json"]));
 	const policy = get("validatingadmissionpolicy", namespace + computePolicy);
 	const binding = get("validatingadmissionpolicybinding", namespace + computePolicy);
-	assert.deepEqual(admittedSessionComputes([policy, binding], namespace), expected.admission);
+	const computeAdmission = [policy, binding];
+	if (expected.platformAdmission) {
+		// The final read must still refer to the same validated objects and specs.
+		for (const [object, kind] of [[policy, "ValidatingAdmissionPolicy"], [binding, "ValidatingAdmissionPolicyBinding"]]) {
+			const approved = expected.platformAdmission.find((item: any) => item.kind === kind);
+			assert(approved && object.kind === approved.kind && object.apiVersion === approved.apiVersion &&
+				object.metadata?.name === approved.metadata.name && object.metadata.uid === approved.metadata.uid &&
+				object.metadata.resourceVersion === approved.metadata.resourceVersion &&
+				isDeepStrictEqual(object.spec, approved.spec), "SESSION_PLACEMENT_UNPROVEN");
+		}
+	}
+	assert.deepEqual(admittedSessionComputes(computeAdmission, namespace), expected.admission);
 	const namedWorker = get("deployment", expected.worker.metadata.name);
 	const expectedSpec = expected.worker.spec.template.spec;
 	const actualSpec = namedWorker.spec.template.spec;
