@@ -2198,26 +2198,44 @@ const measurementRounds = 3;
 /** Copies the tail of each failed measurement's runner logs into the protected command output (it stays in the cluster). */
 function appendMeasurementLogs(context: Context, output: string): void {
 	const work = realpathSync(context.work);
-	const files = new Set<string>();
-	for (const [, file] of output.matchAll(/see (\/[^\s;]+\.log)\b/gu)) files.add(file!);
-	for (const [, directory] of output.matchAll(/^run directory: (\/\S+)$/gmu)) {
-		try {
-			for (const entry of readdirSync(directory!, { recursive: true, encoding: "utf8" }))
-				if (entry.endsWith(".log")) files.add(join(directory!, entry));
-		} catch {
-			appendFileSync(context.log, `\nmeasurement run directory ${directory} unreadable\n`);
-		}
-	}
-	for (const file of [...files].slice(0, 16)) {
+	const named = new Set<string>();
+	const discovered = new Set<string>();
+	function collect(file: string, files: Set<string>): void {
 		try {
 			const path = realpathSync(file);
-			if (!path.startsWith(work + "/")) continue;
-			const text = readFileSync(path, "utf8");
-			appendFileSync(context.log, `\n--- measurement log ${path} (last 64 KiB) ---\n${redactEvaluationOutput(context, text.slice(-64 * 1024))}\n--- end ---\n`);
+			if (path.startsWith(work + "/") && !named.has(path) && lstatSync(path).isFile()) files.add(path);
 		} catch {
 			appendFileSync(context.log, `\nmeasurement log ${file} unreadable\n`);
 		}
 	}
+	function append(path: string, kib: number): void {
+		try {
+			// Redact before truncation so the cut cannot expose part of a sensitive value.
+			const bytes = Buffer.from(redactEvaluationOutput(context, readFileSync(path, "utf8")));
+			let start = Math.max(0, bytes.length - kib * 1024);
+			while (start < bytes.length && (bytes[start]! & 0xc0) === 0x80) start++;
+			appendFileSync(context.log, `\n--- measurement log ${path} (last ${kib} KiB) ---\n${bytes.toString("utf8", start)}\n--- end ---\n`);
+		} catch {
+			appendFileSync(context.log, `\nmeasurement log ${path} unreadable\n`);
+		}
+	}
+	for (const [, file] of output.matchAll(/see (\/[^\s;]+\.log)\b/gu)) collect(file!, named);
+	for (const [, directory] of output.matchAll(/^run directory: (\/\S+)$/gmu)) {
+		if (discovered.size === 16) break;
+		try {
+			const root = realpathSync(directory!);
+			if (root !== work && !root.startsWith(work + "/")) continue;
+			for (const entry of readdirSync(root, { recursive: true, encoding: "utf8" })) {
+				if (entry.endsWith(".log")) collect(join(root, entry), discovered);
+				if (discovered.size === 16) break;
+			}
+		} catch {
+			appendFileSync(context.log, `\nmeasurement run directory ${directory} unreadable\n`);
+		}
+	}
+	// The compressed Secret keeps the end of the output when it exceeds its budget.
+	for (const path of discovered) append(path, 64);
+	for (const path of named) append(path, 128);
 }
 
 function requireOrdinaryReadback(context: Context, available: boolean): void {
