@@ -1,0 +1,387 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
+import { posix } from "node:path";
+import ts from "typescript";
+import { parse } from "yaml";
+
+type Read = (path: string) => string;
+
+// Follow workspace links and pinned transitive packages from the actual Docker
+// build filter. Tooling used only by the repository or a different app is absent.
+function workerDependencies(source: string) {
+	const { importers, packages, snapshots, ...settings } = parse(source);
+	const closure = new Map<string, unknown>();
+	function visit(name: string) {
+		if (closure.has(name)) return;
+		const local = Object.hasOwn(importers, name);
+		const dependencies = local ? importers[name] : snapshots[name];
+		assert(dependencies);
+		if (!local) {
+			const metadata = packages[name.split("(")[0]];
+			assert(metadata);
+			delete metadata.deprecated;
+			closure.set(name, { metadata, dependencies });
+		} else {
+			// A leaf workspace importing a package already pinned by the Worker
+			// does not change resolution for the compiler or its callers.
+			if (name === "packages/agent-runtime") {
+				const leaf = structuredClone(dependencies);
+				for (const [key, entry] of Object.entries(leaf.dependencies ?? {})) {
+					const direct = importers["apps/platform-worker"].dependencies?.[key];
+					if (direct && !direct.version.startsWith("link:") && isDeepStrictEqual(entry, direct))
+						delete leaf.dependencies[key];
+				}
+				closure.set(name, leaf);
+			} else closure.set(name, dependencies);
+		}
+		for (const group of ["dependencies", "optionalDependencies", "devDependencies"]) {
+			for (const [key, entry] of Object.entries(dependencies[group] ?? {})) {
+				const version = local ? (entry as { version: string }).version : entry;
+				assert(typeof version === "string");
+				if (version.startsWith("link:")) visit(posix.join(name, version.slice(5)));
+				else visit(key + "@" + version);
+			}
+		}
+	}
+	visit("apps/platform-worker");
+	return { settings, closure };
+}
+
+function dockerBuild(source: string, file: Read) {
+	// The two COPYs recombine exactly the directories moved by the executor's
+	// own split helper. Never accept an arbitrary build step in its place.
+	const split = " && node scripts/split-pnpm-deployment.mjs /prod/platform-worker /prod/platform-worker-dependencies";
+	const copy = "COPY --from=builder --chown=node:node /prod/platform-worker-dependencies/ ./\n";
+	if (!source.includes(split) || !source.includes(copy)) return source;
+	const helper = "scripts/split-pnpm-deployment.mjs";
+	assert.equal(file(helper), readFileSync(new URL("../../" + helper, import.meta.url), "utf8").trim());
+	return source.replace("# Split the copied directories while they are still in the writable overlay layer.\n", "")
+		.replace(" \\\n   " + split, "").replace(copy, "");
+}
+
+// Compare AST nodes, never lines selected by a name regexp or evaluated code.
+// Keep complete expressions (including spread order, arguments and predicates).
+const printer = ts.createPrinter({ removeComments: true });
+function checkedSource(path: string, source: string) {
+	const tree = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true);
+	assert.equal((tree as ts.SourceFile & { parseDiagnostics: readonly ts.Diagnostic[] }).parseDiagnostics.length, 0);
+	return tree;
+}
+
+// Inspect real value bindings. Comments, aliases and type-only imports cannot
+// witness a runtime call, even if they contain the expected source text.
+export function directWorkerBindings(source: string, statement: "import" | "export", module: string, names: string[]) {
+	const tree = checkedSource("bindings.ts", source);
+	const exposed: string[] = [];
+	for (const node of tree.statements) {
+		const bindings = statement === "import" && ts.isImportDeclaration(node) && !node.importClause?.isTypeOnly
+			? node.importClause?.namedBindings
+			: statement === "export" && ts.isExportDeclaration(node) && !node.isTypeOnly ? node.exportClause : undefined;
+		if (!bindings || !(ts.isNamedImports(bindings) || ts.isNamedExports(bindings))) continue;
+		const from = (node as ts.ImportDeclaration | ts.ExportDeclaration).moduleSpecifier;
+		for (const binding of bindings.elements) {
+			if (binding.isTypeOnly || !names.includes(binding.name.text)) continue;
+			if (!from || !ts.isStringLiteral(from) || from.text !== module || binding.propertyName) return false;
+			exposed.push(binding.name.text);
+		}
+	}
+	return names.every(name => exposed.filter(value => value === name).length === 1);
+}
+
+// Compare the entire apply method. The optional last argument carries the
+// catalog revision; all parameters affecting policy selection stay explicit.
+function application(method: ts.MethodDeclaration, tree: ts.SourceFile) {
+	assert(method.body);
+	const print = (node: ts.Node) => printer.printNode(ts.EmitHint.Unspecified, node, tree);
+	const statements = method.body.statements.map(print);
+	const index = statements.indexOf("const currentConfigurationRevision = await currentClaudeRevision(state.agentId);");
+	if (index >= 0 && statements[index + 1] ===
+		'const adapter = createAdapter(undefined, state, "authorize", false, undefined, undefined, currentConfigurationRevision);' &&
+		statements[index + 2] === "await revalidateCandidateCatalog(state, currentConfigurationRevision);") {
+		statements.splice(index, 3, "const adapter = createAdapter(undefined, state);", "await revalidateCandidateCatalog(state);");
+	}
+	return [...method.parameters.map(print), ...statements];
+}
+
+// A verified archive only reads a copy of the state. Its optional snapshot
+// suppression is unreachable from apply (whose complete arguments are checked).
+// Normalize just that ternary, retaining both the ordinary fallback and the
+// lookup order. Do not remove any arbitrary conditional based on readiness.
+function writePath(tree: ts.SourceFile) {
+	const edits: [number, number, string][] = [];
+	function visit(node: ts.Node) {
+		if (ts.isPropertyAssignment(node) && node.name.getText(tree) === "archiveReadOnly" &&
+			node.initializer.getText(tree) === "readiness?.archiveReadOnly" &&
+			ts.findAncestor(node, ts.isFunctionDeclaration)?.name?.text === "createAdapter") {
+			assert(tree.text[node.end] === ",");
+			edits.push([node.getStart(tree), node.end + 1, ""]);
+		}
+		if (ts.isConditionalExpression(node) && node.condition.getText(tree) === "readiness?.archiveReadOnly" &&
+			node.whenTrue.getText(tree) === "undefined" &&
+			["options.workspaceSnapshotProjection", "options.onWorkspaceSnapshot"].includes(node.whenFalse.getText(tree)) &&
+			ts.findAncestor(node, ts.isFunctionDeclaration)?.name?.text === "createAdapter") {
+			const outer = ts.isParenthesizedExpression(node.parent) ? node.parent : node;
+			edits.push([outer.getStart(tree), outer.end, node.whenFalse.getText(tree)]);
+		}
+		ts.forEachChild(node, visit);
+	}
+	visit(tree);
+	let source = tree.text;
+	for (const [start, end, replacement] of edits.reverse()) source = source.slice(0, start) + replacement + source.slice(end);
+	return checkedSource(tree.fileName, source);
+}
+
+function projection(path: string, source: string) {
+	const parsed = checkedSource(path, source);
+	const tree = path.endsWith("/workload-runtime.ts") ? writePath(parsed) : parsed;
+	const result = new Map<ts.Node, string>();
+	const emit = (node: ts.Node) => result.set(node, printer.printNode(ts.EmitHint.Unspecified, node, tree));
+	function visit(node: ts.Node) {
+		if (ts.isTypeNode(node) || ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node)) return;
+		if (ts.isExpressionStatement(node) &&
+			node.expression.getText(tree) === "snapshotProjections.set(verifiedState, shape)" &&
+			ts.findAncestor(node, ts.isFunctionDeclaration)?.name?.text === "observeVerifiedControl") {
+			const owner = ts.findAncestor(node, ts.isFunctionDeclaration);
+			assert(owner?.body?.statements.some(stmt => printer.printNode(ts.EmitHint.Unspecified, stmt, tree) ===
+				"const verifiedState = { ...state, candidate: state.verified };"));
+			return;
+		}
+		if (ts.isFunctionDeclaration(node) && node.name && ["createWorkloadRuntimeV1", "createProductionWorkloadWorkerOptionsV1", "createPreparedOwning", "createWorkloadReconciliationV1"].includes(node.name.text)) {
+			for (const parameter of node.parameters) {
+				emit(parameter.name);
+				if (parameter.initializer) emit(parameter.initializer);
+			}
+		}
+		if (ts.isMethodDeclaration(node) && node.name.getText(tree) === "apply" && node.body) {
+			result.set(node, JSON.stringify(application(node, tree)));
+			return;
+		}
+		if (ts.isImportDeclaration(node)) {
+			if (node.importClause?.isTypeOnly) return;
+			const bindings = node.importClause?.namedBindings;
+			if (!bindings || !ts.isNamedImports(bindings) || node.importClause?.name) emit(node);
+			else for (const binding of bindings.elements) {
+				if (/egress|network|snapshot|createKubernetesRuntimeAdapter|createMultiServiceRuntimeOperations|createProductionWorkloadWorkerOptions|bindHostnameRouteConfiguration|^WorkloadKubernetesError/i.test(binding.getText(tree)) && !binding.isTypeOnly)
+					result.set(binding, JSON.stringify([node.moduleSpecifier.getText(tree), binding.getText(tree)]));
+			}
+			return;
+		}
+		if (ts.isFunctionDeclaration(node) && node.name && [
+			"createKubernetesRuntimeAdapterV1", "createMultiServiceRuntimeOperations", "resolveWorkerEffectiveEgressV1",
+			"captureWorkloadInput", "createPrepared", "prepare", "createPlatformWorkloadWorkerOptionsV1",
+			"restoreSnapshotProjection", "assertSnapshotDeploymentPolicy", "desired",
+		].includes(node.name.text)) emit(node);
+		if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) {
+			if (node.initializer && /^(input|options|configuredWorkloadInput|productionWorkload|workloadInput)(\.policy)?$/u.test(node.initializer.getText(tree))) emit(node);
+			const name = node.name.text;
+			if (["configuredWorkloadInput", "workloadInput", "effectiveWorkerEgress", "fileExchangeEgress",
+				"createKubernetesRuntimeAdapterV1", "createMultiServiceRuntimeOperations", "resolveWorkerEffectiveEgressV1",
+				"runtime", "runtimeAuth", "productionWorkload", "multiServiceFor", "snapshotProjections", "modelProjection"].includes(name) ||
+				(name === "configuration" && ts.isSourceFile(node.parent.parent.parent))) emit(node);
+			if (name === "workload" && node.initializer && ts.isObjectLiteralExpression(node.initializer)) {
+				for (const prop of node.initializer.properties)
+					if (ts.isSpreadAssignment(prop) || ts.isComputedPropertyName(prop.name) ||
+						["policy", "client", "workspaceSnapshotProjection", "workspaceSnapshotResolver"].includes(
+							ts.isStringLiteral(prop.name) ? prop.name.text : prop.name.getText(tree))) emit(prop);
+			}
+		}
+		if (ts.isBindingElement(node) && node.name.getText(tree) === "configuredWorkloadInputFromModule") {
+			emit(node);
+			const declaration = node.parent.parent;
+			assert(ts.isVariableDeclaration(declaration) && declaration.initializer);
+			emit(declaration.initializer);
+		}
+		if (ts.isReturnStatement(node)) {
+			const owner = ts.findAncestor(node, ts.isFunctionLike);
+			if (owner && ts.isFunctionDeclaration(owner) && owner.name) {
+				const name = owner.name.text;
+				if (name === "createWorkloadRuntimeV1") {
+					assert(node.expression && ts.isObjectLiteralExpression(node.expression));
+					// An extra spread or computed member could replace the audited writer.
+					for (const prop of node.expression.properties) {
+						if (ts.isSpreadAssignment(prop) || ts.isComputedPropertyName(prop.name)) emit(prop);
+						else if (prop.name.getText(tree).replace(/["']/gu, "") === "apply") assert(ts.isMethodDeclaration(prop));
+					}
+				}
+				if (["createPreparedOwning", "createProductionWorkloadWorkerOptionsV1"].includes(name)) {
+					assert(node.expression && ts.isObjectLiteralExpression(node.expression));
+					for (const prop of node.expression.properties)
+						if (ts.isSpreadAssignment(prop) || ts.isComputedPropertyName(prop.name) ||
+							["workload", "policy", "client", "workspaceSnapshotProjection", "workspaceSnapshotResolver"].includes(
+								ts.isStringLiteral(prop.name) ? prop.name.text : prop.name.getText(tree))) emit(prop);
+				}
+				if (name === "createAdapter") emit(node);
+			}
+		}
+		if (ts.isCallExpression(node)) {
+			const callee = node.expression.getText(tree);
+			if (callee === "runtime.apply") {
+				const branch = ts.findAncestor(node, ts.isCaseClause);
+				assert(branch);
+				emit(branch);
+			}
+			if (["resolveWorkerEffectiveEgressV1", "createProductionWorkloadWorkerOptionsV1", "createMultiServiceRuntimeOperations",
+				"createKubernetesRuntimeAdapterV1", "requireWorkspaceSnapshotEgressV1", "adapter.reconcile",
+				"multiServiceFor(state).apply", "runtime.apply"].includes(callee) || callee.startsWith("snapshotProjections.")) emit(node);
+		}
+		if (ts.isCallExpression(node) && node.expression.getText(tree) !== "workloadResourceConfigurationHashV1" && node.arguments.some(arg =>
+			/^(options|input|productionWorkload|workloadInput|configuredWorkloadInput)(\.policy)?$/u.test(arg.getText(tree)))) {
+			const owner = ts.findAncestor(node, ts.isFunctionDeclaration);
+			if (owner && ["createPreparedOwning", "createProductionWorkloadWorkerOptionsV1", "createAdapter"].includes(owner.name?.text ?? "")) emit(node);
+		}
+		if (ts.isPropertyAssignment(node) && node.name.getText(tree) === "policy" && node.initializer.getText(tree).includes("options.policy")) emit(node);
+		if (ts.isIdentifier(node) && /egress|networkpolicy|snapshotprojection|resolveWorkerEffective|^createKubernetesRuntimeAdapter|^createMultiServiceRuntimeOperations/i.test(node.text)) {
+			const expression = ts.findAncestor(node, parent => ts.isStatement(parent) || ts.isPropertyAssignment(parent));
+			if (expression && !ts.isFunctionDeclaration(expression)) emit(expression);
+		}
+		if (ts.isIfStatement(node) && /egress|networkPolicy|workspaceSnapshotProjection/i.test(node.expression.getText(tree))) emit(node);
+		if (ts.isBinaryExpression(node) && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment ||
+			ts.isDeleteExpression(node) || ts.isElementAccessExpression(node) ||
+			ts.isCallExpression(node) && ["Object.assign", "Object.defineProperty", "Reflect.set"].includes(node.expression.getText(tree))) {
+			const target = ts.isBinaryExpression(node) ? node.left : node;
+			if (/policy|workload|options|input|snapshot|egress|network|adapter|prepared/i.test(target.getText(tree))) emit(node);
+		}
+		ts.forEachChild(node, visit);
+	}
+	visit(tree);
+	assert(result.size);
+	return [...result.values()];
+}
+
+// Keep every existing export and implementation in these shared modules.
+// New capacity helpers must be declarations, never top-level execution.
+function additiveSource(path: string, previous: string, executor: string) {
+	const declarations = (text: string) => {
+		const tree = checkedSource(path, text);
+		const keys: string[] = [];
+		for (const node of tree.statements) {
+			if (ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node)) continue;
+			if (ts.isExportDeclaration(node) && node.exportClause && ts.isNamedExports(node.exportClause)) {
+				assert(node.moduleSpecifier);
+				for (const binding of node.exportClause.elements)
+					keys.push(JSON.stringify([node.moduleSpecifier.getText(tree), binding.getText(tree), node.isTypeOnly]));
+			} else keys.push(printer.printNode(ts.EmitHint.Unspecified, node, tree));
+		}
+		return keys;
+	};
+	const before = declarations(previous), after = declarations(executor);
+	let cursor = 0;
+	for (const key of after) {
+		if (key === before[cursor]) cursor++;
+		else if (path.endsWith("workload-resource-configuration.ts")) {
+			if (!key.startsWith("export function ") || /egress|networkPolicy|snapshotProjection/i.test(key.split("(")[0])) return false;
+		} else if ((!key.startsWith('export * from "./') && !key.startsWith("[")) ||
+			/egress|network|snapshot|kubernetes/i.test(key)) return false;
+	}
+	return cursor === before.length;
+}
+
+// Observation of archive Secrets, additional policies and container environment
+// have no write authority. Preserve all of the surrounding renderer and client,
+// including every call site. Reject effects added inside those read-only blocks.
+function rendererSource(path: string, source: string) {
+	const tree = checkedSource(path, source);
+	const edits: [number, number, string][] = [];
+	function visit(node: ts.Node) {
+		if (path.endsWith("/kubernetes-client.ts") && ts.isArrayLiteralExpression(node) &&
+			ts.findAncestor(node, ts.isMethodDeclaration)?.name.getText(tree) === "readMetadata" &&
+			node.elements.every(ts.isStringLiteral) && node.elements.length > 0 &&
+			ts.findAncestor(node, ts.isCallExpression)?.expression.getText(tree).endsWith(".map")) {
+			edits.push([node.getStart(tree), node.end, "[]"]);
+			return;
+		}
+		if (path.endsWith("/kubernetes-runtime-adapter.ts")) {
+			if (ts.isPropertySignature(node) && node.getText(tree) === "readonly archiveReadOnly?: true;")
+				edits.push([node.getStart(tree), node.end, ""]);
+			if (ts.isConditionalExpression(node) && node.condition.getText(tree) === "options.archiveReadOnly" &&
+				ts.findAncestor(node, ts.isFunctionDeclaration)?.name?.text === "observe" &&
+				ts.findAncestor(node, ts.isForOfStatement)?.expression.getText(tree) === "value.secretRefs") {
+				const fallback = node.whenFalse.getText(tree);
+				const archive = printer.printNode(ts.EmitHint.Unspecified, node.whenTrue, tree);
+				assert(archive === '((await client.readMetadata?.("Secret", ref.name)) ?? null)' ||
+					archive.replace(/\s+/gu, " ") === "!secret.metadata?.resourceVersion || secret.metadata.namespace !== client.namespace || secret.metadata.deletionTimestamp || !isOwnedSecret(secret, value, ref)");
+				assert(['await client.read<V1Secret>("Secret", ref.name)', '!isLiveOwnedImmutableSecret(secret, value, ref)'].includes(fallback));
+				const outer = ts.isParenthesizedExpression(node.parent) ? node.parent : node;
+				edits.push([outer.getStart(tree), outer.end, fallback]);
+			}
+		}
+		if (path.endsWith("/kubernetes-runtime-policy.ts") &&
+			(ts.isVariableStatement(node) || ts.isIfStatement(node) || ts.isPropertyAssignment(node)) &&
+			ts.findAncestor(node, ts.isFunctionDeclaration)?.name?.text === "workloadEnvironment") {
+			const text = printer.printNode(ts.EmitHint.Unspecified, node, tree).replace(/\s+/gu, " ");
+			if (text === 'const nativeCodex = standardTemplateBinding !== undefined && injection !== undefined && !policy.sigCoreSdkTrialImage && runtimeDriver === "codex" && templateBinding?.transport === undefined;' ||
+				text === 'if ((nativeCodex && policy.codexContainerBoundaryEnabled !== true) || templateBinding?.transport === "paseo-sdk") throw new WorkloadKubernetesError("policy");')
+				edits.push([node.getStart(tree), node.end, ""]);
+			if (text === 'enabled: standardTemplateBinding !== undefined && injection !== undefined && !policy.sigCoreSdkTrialImage && runtimeDriver === "codex" && !templateBinding?.transport && policy.codexContainerBoundaryEnabled === true')
+				edits.push([node.getStart(tree), node.end, "enabled: nativeCodex"]);
+		}
+		if (path.endsWith("/workload-network.ts") && (ts.isIfStatement(node) || ts.isParameter(node)) &&
+			ts.findAncestor(node, ts.isFunctionDeclaration)?.name?.text === "hasAdditionalEgressPolicyV1") {
+			const text = printer.printNode(ts.EmitHint.Unspecified, node, tree).replace(/\s+/gu, " ");
+			if (text === "podLabels?: Readonly<Record<string, string>>") {
+				assert(tree.text[node.end] === ",");
+				edits.push([node.getStart(tree), node.end + 1, ""]);
+			}
+			if (text === "if (podLabels) return (labelsSatisfySelectorV1(podLabels, policy.spec.podSelector) && policy.spec.egress.some((rule) => !expected.spec?.egress?.some((allowed) => matchesNetworkPolicySpec({ podSelector: {}, egress: [rule] }, { podSelector: {}, egress: [allowed] }))));")
+				edits.push([node.getStart(tree), node.end, ""]);
+		}
+		ts.forEachChild(node, visit);
+	}
+	visit(tree);
+	for (const [start, end, replacement] of edits.reverse()) source = source.slice(0, start) + replacement + source.slice(end);
+	if (path.endsWith("/workload-network.ts")) source = source
+		.replace(/^\tlabelsSatisfySelectorV1,\n/mu, "")
+		.replace(/^import \{ matchesNetworkPolicySpec \} from "\.\/kubernetes-runtime-comparison\.js";\n/mu, "");
+	if (path.endsWith("/kubernetes-runtime-adapter.ts")) source = source
+		.replace(/!secret \|\|\s+!isLiveOwnedImmutableSecret\(secret, value, ref\)/gu, "!secret || !isLiveOwnedImmutableSecret(secret, value, ref)")
+		.replace('const secret: V1Secret | null = await client.read<V1Secret>("Secret", ref.name);',
+			'const secret = await client.read<V1Secret>("Secret", ref.name);');
+	return printer.printFile(checkedSource(path, source));
+}
+
+export function equivalentWorkerFile(path: string, previous: Read, executor: Read): boolean {
+	const left = previous(path);
+	const right = executor(path);
+	if (left === right && path !== "apps/platform-worker/Dockerfile") return true;
+	if (["packages/platform-core/src/index.ts", "packages/contracts/src/pilot/index.ts",
+		"packages/platform-core/src/workload-resource-configuration.ts"].includes(path))
+		return additiveSource(path, left, right);
+	function normalized(source: string, file: Read) {
+		switch (path) {
+			case "apps/platform-worker/Dockerfile": return dockerBuild(source, file);
+			case "pnpm-lock.yaml": return workerDependencies(source);
+			case "package.json": {
+				const root = JSON.parse(source);
+				delete root.scripts["test:meta"];
+				// Root-only additions do not enter the Docker filter. Existing build
+				// tools must keep their version even when an unrelated tool is added.
+				const base = JSON.parse(left);
+				for (const name of Object.keys(root.devDependencies))
+					if (!Object.hasOwn(base.devDependencies, name)) delete root.devDependencies[name];
+				return root;
+			}
+			case "pnpm-workspace.yaml":
+				return source.replace("\n  - deploy/ack/production-action\n", "\n");
+			case "packages/contracts/package.json": {
+				const manifest = JSON.parse(source);
+				for (const [key, entry] of Object.entries(manifest.exports))
+					if (/^\.\/(openapi|json-schema)\//u.test(key) && typeof entry === "string" && entry.endsWith(".json")) delete manifest.exports[key];
+				return manifest;
+			}
+			case "apps/platform-worker/src/kubernetes-runtime-policy.ts":
+			case "apps/platform-worker/src/kubernetes-client.ts":
+			case "apps/platform-worker/src/kubernetes-runtime-adapter.ts":
+			case "apps/platform-worker/src/multi-service-runtime.ts":
+			case "apps/platform-worker/src/workload-network.ts":
+				return rendererSource(path, source);
+			case "apps/platform-worker/src/deployment-entry.ts":
+			case "apps/platform-worker/src/workload-runtime.ts":
+			case "apps/platform-worker/src/workload-deployment.ts":
+			case "packages/platform-core/src/workload-reconciliation.ts":
+				return projection(path, source);
+			default: return source;
+		}
+	}
+	return isDeepStrictEqual(normalized(left, previous), normalized(right, executor));
+}

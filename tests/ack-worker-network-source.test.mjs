@@ -1,0 +1,219 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import {
+	directWorkerBindings,
+	equivalentWorkerFile,
+} from "../deploy/ack/worker-network-source.ts";
+
+const source = (path) =>
+	readFileSync(new URL("../" + path, import.meta.url), "utf8").trim();
+const worker = "apps/platform-worker/src/";
+
+function compare(path, before, after) {
+	const actual = source(path);
+	assert.ok(actual.includes(before), "missing fixture in " + path);
+	return equivalentWorkerFile(
+		path,
+		(file) => (file === path ? actual.replace(before, after) : source(file)),
+		source,
+	);
+}
+
+test("only runtime imports from the renderer count as direct bindings", () => {
+	const direct = (text) =>
+		directWorkerBindings(text, "import", "compiler", ["render"]);
+	assert.equal(direct('import { render } from "compiler";'), true);
+	for (const statement of [
+		'/*\nimport { render } from "compiler";\n*/',
+		'import type { render } from "compiler";',
+		'import { type render } from "compiler";',
+		'import { another as render } from "compiler";',
+		'import { render } from "./other";',
+		'import { render } from "compiler"; import { other as render } from "fake";',
+	])
+		assert.equal(direct(statement), false);
+});
+
+test("ignore unrelated declarations but retain the complete single- and multi-service write path", () => {
+	const path = worker + "workload-runtime.ts";
+	const call =
+		"await restoreSnapshotProjection(state);\n\t\t\tconst currentConfigurationRevision";
+	const apply = "async apply(state, stopped, input) {";
+	assert.equal(compare(path, apply, apply + "\n// unrelated formatting"), true);
+	assert.equal(
+		compare(
+			path,
+			"export function createWorkloadRuntimeV1(",
+			"export function unrelated() { return 5; }\nexport function createWorkloadRuntimeV1(",
+		),
+		true,
+	);
+	for (const extra of [
+		"if (stopped) return null;",
+		"options.policy.modelEgress.splice(0);",
+		"options.policy['modelEgress'] = [];",
+		"const alias = options.policy; alias.modelEgress = [];",
+		"const createAdapter = anotherFactory;",
+	])
+		assert.equal(compare(path, apply, apply + "\n" + extra), false, extra);
+	assert.equal(compare(path, call, "if (false) " + call), false);
+	assert.equal(
+		compare(
+			path,
+			"policy: options.policy,",
+			"policy: { ...options.policy, dnsEgress: [] },",
+		),
+		false,
+	);
+	assert.equal(
+		compare(
+			path,
+			"policy: {\n\t\t\t\t...options.policy,",
+			"policy: {\n\t\t\t\t...options.policy, modelEgress: [],",
+		),
+		false,
+	);
+});
+
+test("changes before the renderer cannot replace a policy, a source or the runtime", () => {
+	const deployment = worker + "workload-deployment.ts";
+	for (const extra of [
+		"input.policy.modelEgress.splice(0);",
+		"replace(input.policy);",
+		"input.policy['dnsEgress'] = [];",
+		"const shadow = input.policy; shadow.modelEgress = [];",
+	])
+		assert.equal(
+			compare(
+				deployment,
+				"signal.throwIfAborted();",
+				extra + "\nsignal.throwIfAborted();",
+			),
+			false,
+			extra,
+		);
+	assert.equal(
+		compare(
+			deployment,
+			"policy: structuredClone(input.policy),",
+			"policy: structuredClone(input.policy), ...overrides,",
+		),
+		false,
+	);
+	assert.equal(
+		compare(
+			worker + "deployment-entry.ts",
+			"const effectiveWorkerEgress =",
+			"const effectiveWorkerEgress = other ||",
+		),
+		false,
+	);
+	assert.equal(
+		compare(
+			"packages/platform-core/src/workload-reconciliation.ts",
+			"const runtime = dependencies.runtime;",
+			"const runtime = alternative;",
+		),
+		false,
+	);
+});
+
+test("non-writing archive and capacity changes do not mask policy overrides", () => {
+	const client = worker + "kubernetes-client.ts";
+	assert.equal(compare(client, '"workspace-archive",', ""), true);
+	const adapter = worker + "kubernetes-runtime-adapter.ts";
+	assert.throws(() =>
+		compare(
+			adapter,
+			'client.read<V1Secret>("Secret", ref.name)',
+			'client.read<V1Secret>("Secret", "another")',
+		),
+	);
+	const workload = worker + "workload-runtime.ts";
+	assert.equal(
+		compare(
+			workload,
+			"readiness?.archiveReadOnly\n\t\t\t\t\t? undefined",
+			"true\n\t\t\t\t\t? undefined",
+		),
+		false,
+	);
+	const resource =
+		"packages/platform-core/src/workload-resource-configuration.ts";
+	const before = source(resource);
+	const compareAddition = (addition) =>
+		equivalentWorkerFile(
+			resource,
+			() => before,
+			() => before + "\n" + addition,
+		);
+	assert.equal(
+		compareAddition("export function unrelatedCapacity() { return 10; }"),
+		true,
+	);
+	assert.equal(compareAddition("overridePolicy();"), false);
+	assert.equal(
+		compareAddition("export function replaceNetworkPolicy() { return {}; }"),
+		false,
+	);
+	const network = worker + "workload-network.ts";
+	assert.equal(compare(network, "if (podLabels)", "if (false)"), false);
+});
+
+test("invalid syntax or a shadowed renderer cannot establish equivalent wiring", () => {
+	const runtime = worker + "workload-runtime.ts";
+	const signature = "function createAdapter(";
+	assert.equal(
+		compare(
+			runtime,
+			signature,
+			"const createKubernetesRuntimeAdapterV1 = fake;\n" + signature,
+		),
+		false,
+	);
+	assert.throws(() => compare(runtime, signature, "function ("));
+	assert.throws(() =>
+		compare(
+			runtime,
+			"async apply(state, stopped, input) {",
+			"apply: differentWriter, async unused(state, stopped, input) {",
+		),
+	);
+});
+
+test("the Worker build filter pins reachable dependencies and the split build helper", () => {
+	const lock = JSON.stringify({
+		importers: {
+			"apps/platform-worker": { dependencies: { compiler: { version: "1" } } },
+			"apps/other": { dependencies: { lint: { version: "1" } } },
+		},
+		packages: { "compiler@1": { resolution: { integrity: "digest" } } },
+		snapshots: { "compiler@1": {} },
+	});
+	const same = (text) =>
+		equivalentWorkerFile(
+			"pnpm-lock.yaml",
+			() => lock,
+			() => text,
+		);
+	assert.equal(same(lock.replace("lint", "format")), true);
+	assert.equal(same(lock.replace("digest", "changed")), false);
+	assert.throws(() => same(lock.replace('"compiler@1"', '"missing"')));
+	const docker = "apps/platform-worker/Dockerfile";
+	assert.throws(() =>
+		equivalentWorkerFile(
+			docker,
+			(path) => (path === docker ? source(path) : "unverified"),
+			source,
+		),
+	);
+	assert.equal(
+		compare(
+			docker,
+			'CMD ["node", "dist/index.mjs"]',
+			'CMD ["node", "dist/other.mjs"]',
+		),
+		false,
+	);
+});
