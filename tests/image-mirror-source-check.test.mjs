@@ -263,7 +263,13 @@ test("per-request timeout, batch timeout, and cancellation preserve partial outc
 });
 const workflowToken = "private-fixture-workflow";
 
-async function runCheckCli(t, upstream, objects, cdn) {
+async function runCheckCli(
+	t,
+	upstream,
+	objects,
+	cdn,
+	{ sourceMode, configured, exitCode = 1 } = {},
+) {
 	const directory = await mkdtemp(join(tmpdir(), "mirror-source-check-cli-"));
 	t.after(() => rm(directory, { recursive: true, force: true }));
 	const preload = join(directory, "transport.mjs");
@@ -295,6 +301,7 @@ async function runCheckCli(t, upstream, objects, cdn) {
 				slot: "p1",
 			},
 			image: { name: image, digest: manifestDigest, objects },
+			sourceMode,
 		}),
 	);
 	const run = await execute(
@@ -316,10 +323,11 @@ async function runCheckCli(t, upstream, objects, cdn) {
 				GHCR_TOKEN: workflowToken,
 				FIXTURE_UPSTREAM: upstream.host,
 				FIXTURE_CDN: cdn?.host,
+				MIRROR_SOURCE_PREFIXES: configured,
 			},
 		},
 	).catch((error) => error);
-	assert.equal(run.code, 1);
+	assert.equal(run.code ?? 0, exitCode, run.stderr);
 	const [artifact, stepSummary] = await Promise.all([
 		readFile(result, "utf8"),
 		readFile(summary, "utf8"),
@@ -335,6 +343,43 @@ async function runCheckCli(t, upstream, objects, cdn) {
 		summary: stepSummary,
 	};
 }
+
+test("the approved source mode selects just GHCR despite a configured source", async (t) => {
+	const configured = await source(t);
+	const upstream = await registry(t, (request, response) => {
+		if (request.url.endsWith("/manifests/" + manifestDigest))
+			return response.end(manifest);
+		if (request.url.endsWith("/blobs/" + blobDigest)) return response.end(blob);
+		response.writeHead(404).end();
+	});
+	const { artifact } = await runCheckCli(t, upstream, [blobDigest], undefined, {
+		sourceMode: "ghcr",
+		configured: configured.host + "/private-fixture",
+		exitCode: 0,
+	});
+	const result = JSON.parse(artifact);
+	assert.equal(result.sourceMode, "ghcr");
+	assert.equal(result.status, "verified");
+	assert.deepEqual(
+		result.rows.map(({ source, reason }) => [source, reason]),
+		[
+			[1, "ok"],
+			[1, "ok"],
+		],
+	);
+	assert.deepEqual(configured.requests, []);
+	assert.deepEqual(upstream.requests, [
+		[
+			"GET",
+			"/v2/agoraio-extensions/agent-infra/platform-api/manifests/" +
+				manifestDigest,
+		],
+		[
+			"GET",
+			"/v2/agoraio-extensions/agent-infra/platform-api/blobs/" + blobDigest,
+		],
+	]);
+});
 
 test("the CLI scopes GHCR authentication and keeps transport data out of all three reports", async (t) => {
 	const challengeBody = "private-fixture-challenge";

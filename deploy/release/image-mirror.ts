@@ -25,6 +25,8 @@ export const previewImageNames = [...templateNames, ...platformNames];
 const previewBuildJobs = new Map(previewImageNames.map((image) => [`build (${image})`, image]));
 const maximumReferences = 200;
 
+export type MirrorSourceMode = "configured" | "ghcr";
+
 type PublicationAttempt = { run: string; attempt: string };
 type MirrorOperation =
 	| { stage: "target_manifest" | "target_platform" }
@@ -39,11 +41,11 @@ type MirrorProgress =
 	| ({ event: "mirror_copy_diagnostic"; source: number; attempt: number } & CopyDiagnostic);
 type ReportProgress = (name: string, progress: MirrorProgress) => void;
 export type MirrorImage = { name: string; digest: string; source: string };
-export type MirrorPlan =
+export type MirrorPlan = { sourceMode?: MirrorSourceMode } & (
 	| { schemaVersion: 1; status: "planned"; previewSlot?: PreviewSlot; previewRegistryPrefixSha256?: string; historicalScopedPreview?: true; publication?: PublicationAttempt; sourceSha?: string; images: MirrorImage[] }
-	| { schemaVersion: 1; status: "skipped"; reason: string; sourceSha?: string; images: [] };
+	| { schemaVersion: 1; status: "skipped"; reason: string; sourceSha?: string; images: [] });
 export type MirrorResult = { name: string; digest: string; status: "copied" | "present" | "failed"; reason?: string; durationSeconds: number };
-export type MirrorReceipt = { schemaVersion: 1 | 2; previewSlot?: PreviewSlot; status: "passed" | "failed" | "skipped"; reason?: string; sourceSha?: string; receiverRuntime?: { publication: PublicationAttempt; prefixSha256: string; platform: "linux/amd64" }; durationSeconds?: number; images: MirrorResult[] | [] };
+export type MirrorReceipt = { sourceMode?: MirrorSourceMode; schemaVersion: 1 | 2; previewSlot?: PreviewSlot; status: "passed" | "failed" | "skipped"; reason?: string; sourceSha?: string; receiverRuntime?: { publication: PublicationAttempt; prefixSha256: string; platform: "linux/amd64" }; durationSeconds?: number; images: MirrorResult[] | [] };
 export type MirrorRegistry = {
 	/** Raw manifest bytes for a digest-pinned reference, or undefined when the registry does not have it. */
 	manifest(reference: string, deadline: number): Buffer | string | undefined;
@@ -308,12 +310,18 @@ export function targetReference(prefix: string, image: Pick<MirrorImage, "name" 
 
 export const prefixPattern = /^[a-z0-9.-]+(?::\d+)?(?:\/[a-z0-9]+(?:[._-][a-z0-9]+)*)+$/u;
 
+export function parseMirrorSourceMode(value: unknown = "configured"): MirrorSourceMode {
+	assert(value === "configured" || value === "ghcr", "MIRROR_SOURCE_MODE_INVALID");
+	return value;
+}
+
 /**
  * Where manifests and blobs are read from, in order. GHCR itself is the default; in-China pull-through mirrors of
  * `ghcr.io/agoraio-extensions/agent-infra` can be listed instead (workflow Spec §10.4). A mirror only carries bytes:
  * the expected digest always comes from the publication receipt, and the copy is checked against it.
  */
-export function parseSourcePrefixes(text: string | undefined) {
+export function parseSourcePrefixes(text: string | undefined, mode?: unknown) {
+	if (parseMirrorSourceMode(mode) === "ghcr") return [sourcePrefix];
 	const prefixes = [...new Set((text ?? "").split(/[\s,]+/u).filter(Boolean))];
 	assert(prefixes.length <= 4 && prefixes.every((prefix) => prefixPattern.test(prefix)), "MIRROR_SOURCE_INVALID");
 	return prefixes.length ? prefixes : [sourcePrefix];
@@ -506,6 +514,7 @@ export function copyFailureReason(output: string, targetHost: string, sourceHost
 
 export function summaryMarkdown(receipt: MirrorReceipt) {
 	const lines = ["## Mirror images", "", `- Status: ${receipt.status}${receipt.reason ? ` (${receipt.reason})` : ""}`];
+	if (receipt.sourceMode) lines.push(`- Source mode: \`${receipt.sourceMode}\``);
 	if (receipt.sourceSha) lines.push(`- Source: \`${receipt.sourceSha}\``);
 	if (receipt.durationSeconds !== undefined) lines.push(`- Duration: ${receipt.durationSeconds}s`);
 	if (receipt.images.length) {
@@ -798,6 +807,7 @@ export async function loadMirrorPublicationPlan(id: string, attempt: string, ver
 }
 
 async function planCommand(output: string) {
+	const sourceMode = parseMirrorSourceMode(process.env.MIRROR_SOURCE_MODE);
 	const id = process.env.PUBLISH_RUN_ID ?? "";
 	const attempt = process.env.PUBLISH_ATTEMPT ?? "";
 	const references = process.env.MIRROR_REFERENCES ?? "";
@@ -808,8 +818,8 @@ async function planCommand(output: string) {
 	} else {
 		plan = (await loadMirrorPublicationPlan(id, attempt)).plan;
 	}
-	await writeFile(output, `${JSON.stringify(plan, null, 2)}\n`, { mode: 0o600 });
-	console.info(JSON.stringify({ status: plan.status, sourceSha: plan.sourceSha, images: plan.images.length }));
+	await writeFile(output, `${JSON.stringify({ ...plan, sourceMode }, null, 2)}\n`, { mode: 0o600 });
+	console.info(JSON.stringify({ status: plan.status, sourceMode, sourceSha: plan.sourceSha, images: plan.images.length }));
 }
 
 /** Re-establish a release admitted before waiting for the slot writer. A destroy may have completed meanwhile. */
@@ -866,7 +876,7 @@ async function copyCommand(plan: MirrorPlan, output: string) {
 	}
 	const prefix = process.env.MIRROR_REPOSITORY_PREFIX ?? "";
 	requireRegistryBinding(plan, prefix, process.env);
-	const sources = parseSourcePrefixes(process.env.MIRROR_SOURCE_PREFIXES);
+	const sources = parseSourcePrefixes(process.env.MIRROR_SOURCE_PREFIXES, plan.sourceMode);
 	const sourceHosts = sources.map((source) => source.split("/")[0] as string);
 	const crane = process.env.CRANE_BIN ?? "crane";
 	const config = await mkdtemp(join(tmpdir(), "image-mirror-auth-"));
@@ -913,16 +923,20 @@ async function copyCommand(plan: MirrorPlan, output: string) {
 	} finally {
 		await rm(config, { recursive: true, force: true });
 	}
+	receipt.sourceMode = plan.sourceMode;
 	await writeFile(output, `${JSON.stringify(receipt, null, 2)}\n`, { mode: 0o600 });
 	if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, summaryMarkdown(receipt));
-	console.info(JSON.stringify({ status: receipt.status, images: receipt.images.length, durationSeconds: receipt.durationSeconds }));
+	console.info(JSON.stringify({ status: receipt.status, sourceMode: receipt.sourceMode, images: receipt.images.length, durationSeconds: receipt.durationSeconds }));
 	assert(receipt.status !== "failed", "MIRROR_FAILED");
 }
 
 async function main() {
 	const [action, first, second] = process.argv.slice(2);
 	if (action === "plan" && first && !second) return planCommand(first);
-	if (action === "copy" && first && second) return copyCommand(JSON.parse(await readFile(first, "utf8")) as MirrorPlan, second);
+	if (action === "copy" && first && second) {
+		const plan: MirrorPlan = JSON.parse(await readFile(first, "utf8"));
+		return copyCommand({ ...plan, sourceMode: parseMirrorSourceMode(plan.sourceMode) }, second);
+	}
 	if (action === "ensure-preview" && first && !second)
 		return copyCommand(planFromAdmittedPreview(process.env.PREVIEW_RELEASE ?? "", process.env.PREVIEW_SHA ?? "", previewSlot(process.env.PREVIEW_SLOT)), first);
 	throw new Error("MIRROR_ARGUMENTS_INVALID");

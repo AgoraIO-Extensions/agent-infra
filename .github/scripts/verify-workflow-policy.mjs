@@ -192,6 +192,12 @@ function sameObject(actual, expected) {
     JSON.stringify(Object.entries(expected).sort());
 }
 
+function validMirrorSourceModeInput(value) {
+  const { description, ...input } = value ?? {};
+  return typeof description === "string" &&
+    sameObject(input, {type: "choice", required: false, default: "configured", options: ["configured", "ghcr"]});
+}
+
 function sameObjectKeys(value, keys) {
   return isDeepStrictEqual(Object.keys(value ?? {}).sort(), [...keys].sort());
 }
@@ -985,12 +991,13 @@ export function validateWorkflowDocuments(workflows, deployRunnerDockerfile = re
     {...TRUSTED_EXECUTOR_BOOTSTRAP, name: "Download trusted mirror code", "timeout-minutes": mirrorMinutes.source, run: TRUSTED_EXECUTOR_BOOTSTRAP.run.replace("set -euo pipefail\n", "set -euo pipefail\ntrap 'echo MIRROR_SOURCE_DOWNLOAD_FAILED >&2' ERR\n")},
     {name: "Install mirror tools", "timeout-minutes": mirrorMinutes.tools, run: "bash .github/scripts/install-mirror-tools.sh"},
   ];
-  if (!isDeepStrictEqual(mirrorSteps, [...mirrorSetup, {"name":"Plan manifests from the exact publication","timeout-minutes":mirrorMinutes.plan,"env":{"GH_TOKEN":"${{ github.token }}","PUBLISH_RUN_ID":"${{ github.event.workflow_run.id || inputs.publish_run_id }}","PUBLISH_ATTEMPT":"${{ github.event.workflow_run.run_attempt || inputs.publish_attempt }}","MIRROR_REFERENCES":"${{ inputs.references }}"},"run":"node deploy/release/image-mirror.ts plan \"$RUNNER_TEMP/mirror-plan.json\""}, MIRROR_COPY_STEP, {"name":"Upload mirror receipt","timeout-minutes":mirrorMinutes.upload,"if":"${{ always() }}","uses":"actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a","with":{"name":"mirror-receipt-${{ github.run_attempt }}","path":"${{ runner.temp }}/mirror-receipt.json","if-no-files-found":"error"}}]))
+  if (!isDeepStrictEqual(mirrorSteps, [...mirrorSetup, {"name":"Plan manifests from the exact publication","timeout-minutes":mirrorMinutes.plan,"env":{"GH_TOKEN":"${{ github.token }}","PUBLISH_RUN_ID":"${{ github.event.workflow_run.id || inputs.publish_run_id }}","PUBLISH_ATTEMPT":"${{ github.event.workflow_run.run_attempt || inputs.publish_attempt }}","MIRROR_REFERENCES":"${{ inputs.references }}","MIRROR_SOURCE_MODE":"${{ github.event_name == 'workflow_run' && 'configured' || inputs.source_mode }}"},"run":"node deploy/release/image-mirror.ts plan \"$RUNNER_TEMP/mirror-plan.json\""}, MIRROR_COPY_STEP, {"name":"Upload mirror receipt","timeout-minutes":mirrorMinutes.upload,"if":"${{ always() }}","uses":"actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a","with":{"name":"mirror-receipt-${{ github.run_attempt }}","path":"${{ runner.temp }}/mirror-receipt.json","if-no-files-found":"error"}}]))
     errors.push("Mirror images must use the verified main archive and pinned tool installer and upload the attempt receipt");
   if (mirror?.name !== "Mirror images" ||
       Object.keys(mirror.on ?? {}).sort().join() !== "workflow_dispatch,workflow_run" ||
       JSON.stringify(mirror.on?.workflow_run) !== JSON.stringify({workflows: ["Publish images", "Prepare preview images"], types: ["completed"]}) ||
-      Object.keys(mirror.on?.workflow_dispatch?.inputs ?? {}).sort().join() !== "publish_attempt,publish_run_id,references" ||
+      Object.keys(mirror.on?.workflow_dispatch?.inputs ?? {}).sort().join() !== "publish_attempt,publish_run_id,references,source_mode" ||
+      !validMirrorSourceModeInput(mirror.on?.workflow_dispatch?.inputs?.source_mode) ||
       !sameObject(mirror.permissions, {contents: "read"}) ||
       !sameObject(mirror.concurrency, {group: "${{ github.event_name == 'workflow_dispatch' && format('mirror-manual-{0}', github.run_id) || github.event.workflow.path == '.github/workflows/publish-images.yml' && 'mirror-images' || format('mirror-preview-{0}', github.event.workflow_run.id) }}", "cancel-in-progress": false}) ||
       Object.keys(mirrorJobs).join() !== "mirror" || mirrorJobs.mirror?.needs ||
@@ -1023,6 +1030,7 @@ export function validateWorkflowDocuments(workflows, deployRunnerDockerfile = re
         PUBLISH_ATTEMPT: "${{ inputs.publish_attempt }}",
         SOURCE_CHECK_IMAGE: "${{ inputs.image }}",
         SOURCE_CHECK_OBJECTS: "${{ inputs.objects }}",
+        MIRROR_SOURCE_MODE: "${{ inputs.source_mode }}",
       },
       run: 'node deploy/release/image-mirror-source-check.ts admit "$RUNNER_TEMP/mirror-source-selection.json"',
     },
@@ -1042,8 +1050,10 @@ export function validateWorkflowDocuments(workflows, deployRunnerDockerfile = re
       sourceCheck?.name !== "Check approved mirror sources" || sourceCheck?.["run-name"] !== "main | check-mirror-sources" ||
       !sameObjectKeys(sourceCheck?.on, ["workflow_dispatch"]) ||
       !sameObjectKeys(sourceCheck?.on?.workflow_dispatch, ["inputs"]) ||
-      !sameObjectKeys(sourceInputs, ["publish_run_id", "publish_attempt", "image", "objects"]) ||
-      !Object.entries(sourceInputs).every(([name, value]) => value.type === "string" && value.required === (name !== "objects")) ||
+      !sameObjectKeys(sourceInputs, ["publish_run_id", "publish_attempt", "image", "objects", "source_mode"]) ||
+      !Object.entries(sourceInputs).every(([name, value]) => name === "source_mode"
+        ? validMirrorSourceModeInput(value)
+        : value.type === "string" && value.required === (name !== "objects")) ||
       !sameObject(sourceCheck?.permissions, {contents: "read"}) ||
       !isDeepStrictEqual(sourceCheck?.jobs, { check: {
         if: "github.repository == 'AgoraIO-Extensions/agent-infra' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.ref_protected && github.workflow_ref == 'AgoraIO-Extensions/agent-infra/.github/workflows/check-mirror-sources.yml@refs/heads/main'",

@@ -5,7 +5,7 @@ import { get as httpGet, type IncomingMessage } from "node:http";
 import { get as httpsGet } from "node:https";
 import { pathToFileURL } from "node:url";
 import { isPreviewSlot, type PreviewSlot } from "../ack/preview-slot.ts";
-import { loadMirrorPublicationPlan, parseSourcePrefixes } from "./image-mirror.ts";
+import { loadMirrorPublicationPlan, parseMirrorSourceMode, parseSourcePrefixes, type MirrorSourceMode } from "./image-mirror.ts";
 
 const digestPattern = /^sha256:[a-f0-9]{64}$/u;
 const imagePattern = /^[a-z0-9]+(?:[._-][a-z0-9]+)*$/u;
@@ -24,6 +24,7 @@ export const sourceCheckLimits = {
 
 type Selection = { name: string; digest: string; objects: string[] };
 type Options = {
+	sourceMode?: MirrorSourceMode;
 	ghcrToken?: string;
 	signal?: AbortSignal;
 	sourceProtocol?: "http:";
@@ -232,7 +233,7 @@ function validateSelection({ name, digest, objects }: Selection) {
 
 export async function probeMirrorSources(selection: Selection, sourcePrefixes: string | undefined, options: Options) {
 	validateSelection(selection);
-	const prefixes = parseSourcePrefixes(sourcePrefixes);
+	const prefixes = parseSourcePrefixes(sourcePrefixes, options.sourceMode);
 	const limits = { ...sourceCheckLimits, ...options.limits };
 	const batch = AbortSignal.timeout(limits.batchMs);
 	const cancel = options.signal;
@@ -271,6 +272,7 @@ export async function probeMirrorSources(selection: Selection, sourcePrefixes: s
 }
 
 type Admission = {
+	sourceMode?: MirrorSourceMode;
 	producer: { run: string; attempt: string; sourceSha: string; slot?: PreviewSlot };
 	image: Selection;
 };
@@ -299,6 +301,7 @@ function publicEvidence(admission: Admission) {
 }
 
 async function admit(output: string) {
+	const sourceMode = parseMirrorSourceMode(process.env.MIRROR_SOURCE_MODE);
 	const run = process.env.PUBLISH_RUN_ID ?? "";
 	const attempt = process.env.PUBLISH_ATTEMPT ?? "";
 	assert(runIdPattern.test(run) && attemptPattern.test(attempt), "MIRROR_RUN_INVALID");
@@ -306,12 +309,13 @@ async function admit(output: string) {
 	assert(plan.status === "planned" && typeof plan.sourceSha === "string" && shaPattern.test(plan.sourceSha),
 		"MIRROR_SOURCE_CHECK_PLAN_INVALID");
 	const image = selectSourceCheckImage(process.env.SOURCE_CHECK_IMAGE ?? "", process.env.SOURCE_CHECK_OBJECTS ?? "", plan.images);
-	const admission: Admission = { producer: { run, attempt, sourceSha: plan.sourceSha, slot }, image };
+	const admission: Admission = { sourceMode, producer: { run, attempt, sourceSha: plan.sourceSha, slot }, image };
 	await writeFile(output, JSON.stringify(admission), { mode: 0o600, flag: "wx" });
 }
 
 async function read(selectionFile: string, output: string) {
 	const admission: Admission = JSON.parse(await readFile(selectionFile, "utf8"));
+	const sourceMode = parseMirrorSourceMode(admission.sourceMode);
 	const evidence = publicEvidence(admission);
 	const cancel = new AbortController();
 	const onCancel = () => cancel.abort();
@@ -319,6 +323,7 @@ async function read(selectionFile: string, output: string) {
 	process.on("SIGTERM", onCancel);
 	try {
 		const probe = await probeMirrorSources(admission.image, process.env.MIRROR_SOURCE_PREFIXES, {
+			sourceMode,
 			ghcrToken: process.env.GHCR_TOKEN,
 			signal: cancel.signal,
 		}).catch((error) => ({
@@ -327,7 +332,7 @@ async function read(selectionFile: string, output: string) {
 			bytes: 0,
 			rows: [],
 		}));
-		const result = { schemaVersion: 1, kind: "mirror-source-check", ...evidence, ...probe };
+		const result = { schemaVersion: 1, kind: "mirror-source-check", sourceMode, ...evidence, ...probe };
 		const report = JSON.stringify(result, null, 2) + "\n";
 		await writeFile(output, report, { mode: 0o600, flag: "wx" });
 		if (process.env.GITHUB_STEP_SUMMARY) {

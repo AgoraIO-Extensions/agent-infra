@@ -33,13 +33,15 @@ runner 不挂载集群凭据。该组上线前，触发的运行会排队等待 
   `ghcr.io/agoraio-extensions/agent-infra/<name>@sha256:<digest>`，最多 200 个。用于当前生产与保留模板
   绑定的 digest。
 
+手动运行还可填写 `source_mode`。默认的 `configured` 按配置顺序读取，空配置直接读取 GHCR。
+`ghcr` 仅对当次运行选择发布权威 GHCR 原地址。每种模式均沿用原写队列、目标绑定和复制预算。
+
 正式发布与手动补同步写到 `<前缀>/<name>:sha256-<digest>`。预览来源回执标明槽位时，
 十个发布镜像写到同一项目的 `<前缀>/preview/<slot>/<name>:sha256-<digest>`。
 父部署、构建与镜像同步回执绑定同一槽位。受保护 Prepare 作业从部署仓库读取所选槽位的发布镜像前缀，
 同步作业检查同一次来源运行的授权回执及前缀指纹。按运行号补同步时，历史无槽位回执使用原仓库，已有 p1 专仓回执使用 p1 专仓。
 复制前已存在且字节一致的记为 present，复制后回读字节并核对
-digest，不一致记为失败。重复运行是幂等的。Summary 和 `mirror-receipt-<attempt>` artifact 记录每个镜像的结果和
-耗时，不含前缀或凭据。
+digest，不一致记为失败。重复运行是幂等的。Summary 和 `mirror-receipt-<attempt>` artifact 记录来源模式枚举以及每个镜像的结果和耗时。来源地址和凭据只由受保护步骤使用。
 
 ## 时间预算
 
@@ -94,17 +96,18 @@ MIRROR_TEST_CRANE=/absolute/path/to/crane node --test tests/image-mirror-crane.t
 调查复制停止时的来源情况，由发布 Agent 在 Actions 中选择 **Check approved mirror sources**，从受保护的
 main 手动填写成功 Publish images 或 Prepare preview images 的运行号、精确 attempt 和一个计划内的镜像名。
 可加最多三个 SHA-256 摘要，用空格或逗号分隔。摘要必须属于已按原始字节核验的镜像 manifest 的 config 或层。
-作业核对同一次 producer 的制品，按当前来源配置顺序检查。配置为空时读取 GHCR。
+作业核对同一次 producer 的制品。`source_mode` 默认使用 `configured`，按配置顺序检查，空配置时读取 GHCR。
+选择 `ghcr` 时只检查发布权威 GHCR 原地址，来源序号为 1。
 
 读取阶段总限五分钟，单次读取限一分钟。累计最多读取 256 MiB，含认证、跳转和错误响应正文。单个 manifest 或对象最多读取 64 MiB。
 受控 HTTPS GET 使用既有 GHCR 只读身份。GHCR 对象允许一次既有 CDN 跳转，跳转时省略认证头。
 其他来源的认证需要与来源同源的受支持 token 端点。超出认证或跳转范围时，结果记录 `auth_restricted`
 或 `redirect_blocked`，完整性为 `unknown`。
 
-Summary 和 `mirror-source-check-<attempt>` 仅记录执行与来源运行标识、已批准的镜像及摘要、来源序号、阶段、
+Summary 和 `mirror-source-check-<attempt>` 仅记录执行与来源运行标识、已批准的镜像及摘要、来源模式、来源序号、阶段、
 字节数、耗时和固定分类。`verified` 要求完整读取且 SHA-256 一致。截断、超限、期限和取消产生
 `incomplete`，未读完整的响应完整性为 `unknown`。复制完成、部署和恢复继续以正常镜像同步回执为准。
-核查记录的是当次来源情况，原复制停止规则仍适用。
+核查记录的是当次来源情况。发布 Agent 依据当次回执判断原发布链可继续的步骤，同一错误码连续失败两次后保持停止。
 
 固定版 crane 的合成 Registry 测试独立复核 OCI manifest 和 blob 的 GET 路径。
 
