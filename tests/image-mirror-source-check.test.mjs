@@ -281,7 +281,8 @@ async function runCheckCli(
 			'import { syncBuiltinESMExports } from "node:module";',
 			"https.get = (url, options, callback) => {",
 			'  const host = url.host === "ghcr.io" ? process.env.FIXTURE_UPSTREAM :',
-			'    url.host === "pkg-containers.githubusercontent.com" ? process.env.FIXTURE_CDN : undefined;',
+			'    url.host === "pkg-containers.githubusercontent.com" ? process.env.FIXTURE_CDN :',
+			'    url.hostname === "127.0.0.1" ? url.host : undefined;',
 			'  if (!host) throw Error("fixture expected a known origin");',
 			'  return http.get("http://" + host + url.pathname + url.search, options, callback);',
 			"};",
@@ -379,6 +380,89 @@ test("the approved source mode selects just GHCR despite a configured source", a
 			"/v2/agoraio-extensions/agent-infra/platform-api/blobs/" + blobDigest,
 		],
 	]);
+});
+
+test("the read CLI selects just the second distinct configured source", async (t) => {
+	const first = await registry(t, (_request, response) => {
+		response.writeHead(403).end("private-fixture-error");
+	});
+	const second = await source(t);
+	const upstream = await source(t);
+	const configured = [first, first, second]
+		.map(({ host }) => host + "/private-fixture")
+		.join(", ");
+	const { artifact } = await runCheckCli(t, upstream, [blobDigest], undefined, {
+		sourceMode: "configured-2",
+		configured,
+		exitCode: 0,
+	});
+	const result = JSON.parse(artifact);
+	assert.equal(result.sourceMode, "configured-2");
+	assert.equal(result.status, "verified");
+	assert.deepEqual(
+		result.rows.map(({ source }) => source),
+		[1, 1],
+	);
+	assert.deepEqual(first.requests, []);
+	assert.deepEqual(upstream.requests, []);
+	assert.deepEqual(second.requests, [
+		["GET", repository + "/manifests/" + manifestDigest],
+		["GET", repository + "/blobs/" + blobDigest],
+	]);
+});
+
+test("the read CLI does not fall back when the selected source fails integrity", async (t) => {
+	const first = await source(t);
+	const second = await source(t, (_request, response) => {
+		response.end(Buffer.alloc(blob.length, 0));
+	});
+	const third = await source(t);
+	const upstream = await source(t);
+	const { artifact } = await runCheckCli(t, upstream, [blobDigest], undefined, {
+		sourceMode: "configured-2",
+		configured: [first, second, third]
+			.map(({ host }) => host + "/private-fixture")
+			.join(" "),
+	});
+	const result = JSON.parse(artifact);
+	assert.equal(result.sourceMode, "configured-2");
+	assert.equal(result.status, "incomplete");
+	assert.deepEqual(
+		result.rows.map(({ source, integrity }) => [source, integrity]),
+		[
+			[1, "verified"],
+			[1, "mismatch"],
+		],
+	);
+	assert.deepEqual(second.requests, [
+		["GET", repository + "/manifests/" + manifestDigest],
+		["GET", repository + "/blobs/" + blobDigest],
+	]);
+	for (const unused of [first, third, upstream])
+		assert.deepEqual(unused.requests, []);
+});
+
+test("the read CLI rejects invalid or absent configured positions before making requests", async (t) => {
+	const first = await source(t);
+	const upstream = await source(t);
+	const prefix = first.host + "/private-fixture";
+	for (const [sourceMode, configured] of [
+		["configured-2", ""],
+		["configured-2", prefix + " " + prefix],
+		["configured-1", prefix + " https://invalid.example/private-fixture"],
+	]) {
+		const { artifact } = await runCheckCli(t, upstream, [], undefined, {
+			sourceMode,
+			configured,
+		});
+		const result = JSON.parse(artifact);
+		assert.equal(result.sourceMode, sourceMode);
+		assert.equal(result.status, "incomplete");
+		assert.equal(result.reason, "invalid_source_configuration");
+		assert.deepEqual(result.rows, []);
+	}
+	assert.deepEqual(first.requests, []);
+	assert.deepEqual(upstream.requests, []);
 });
 
 test("the CLI scopes GHCR authentication and keeps transport data out of all three reports", async (t) => {

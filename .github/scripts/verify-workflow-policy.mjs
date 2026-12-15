@@ -195,7 +195,7 @@ function sameObject(actual, expected) {
 function validMirrorSourceModeInput(value) {
   const { description, ...input } = value ?? {};
   return typeof description === "string" &&
-    sameObject(input, {type: "choice", required: false, default: "configured", options: ["configured", "ghcr"]});
+    sameObject(input, {type: "choice", required: false, default: "configured", options: ["configured", "ghcr", "configured-1", "configured-2", "configured-3", "configured-4"]});
 }
 
 function sameObjectKeys(value, keys) {
