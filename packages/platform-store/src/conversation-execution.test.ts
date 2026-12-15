@@ -46,6 +46,7 @@ import {
 } from "./postgres-test.ts";
 import { PostgresScopedPlatformAuditQueryV1 } from "./scoped-audit-query.ts";
 import {
+	createSessionRecoveryWriterObserverV1,
 	readSessionRecoveryWriterObservationsV1,
 	startSessionRecoveryWriterObservationV1,
 } from "./session-recovery-writer-observations.js";
@@ -158,6 +159,252 @@ it("requires fresh process evidence from all selected Workers in this installati
 		await store.close();
 	}
 }, 15_000);
+
+function ordinaryReadbackFixture(role?: string) {
+	const appName = randomUUID();
+	const url = new URL(databaseUrl);
+	url.searchParams.set("application_name", appName);
+	if (role) url.searchParams.set("options", `-c role=${role}`);
+	const store = new PostgresConversationExecutionTransactionV1({
+		databaseUrl: url.toString(),
+	});
+	const namespaceUid = randomUUID();
+	const capacitySha256 = "c".repeat(64);
+	const observers: ReturnType<typeof createSessionRecoveryWriterObserverV1>[] =
+		[];
+	const worker = (uid = randomUUID()) => {
+		const observer = createSessionRecoveryWriterObserverV1(client, {
+			component: "platform-worker",
+			podUid: uid,
+			leaseOwner: randomUUID(),
+			configurationSha256: "d".repeat(64),
+			ordinaryNamespaceUid: namespaceUid,
+			ordinaryCapacitySha256: capacitySha256,
+		});
+		observers.push(observer);
+		return {
+			uid,
+			publish: (revision = 123) =>
+				observer.publish(() => ({
+					accepting: true,
+					continuing: false,
+					ordinaryRevision: revision,
+				})),
+		};
+	};
+	const waitForQuery = (query: string) =>
+		vi.waitFor(
+			async () => {
+				const activity = await client`
+					select 1 from pg_stat_activity
+					where application_name = ${appName} and state = 'idle' and query = ${query}
+				`;
+				expect(activity).toHaveLength(1);
+			},
+			{ interval: 25, timeout: 4_000 },
+		);
+	const parent = new AbortController();
+	return {
+		worker,
+		parent,
+		capacitySha256,
+		read: (replicas = 1, uid: string = namespaceUid) => {
+			const result = store.readOrdinaryWorkerCapacity(
+				uid,
+				123,
+				replicas,
+				parent.signal,
+			);
+			void result.catch(() => {});
+			return result;
+		},
+		cutoff: () => waitForQuery("SELECT clock_timestamp()::text AS cutoff"),
+		sampleClosed: () => waitForQuery("commit"),
+		close: async () => {
+			parent.abort();
+			for (const observer of observers) observer.close();
+			await store.close();
+		},
+	};
+}
+
+it("accepts a second confirmed Worker publication after the first readback sample", async () => {
+	await client`create role ordinary_capacity_test_reader`;
+	await client`grant usage on schema platform to ordinary_capacity_test_reader`;
+	await client`grant select on platform.session_recovery_writer_observations to ordinary_capacity_test_reader`;
+	await client`alter table platform.session_recovery_writer_observations enable row level security`;
+	await client`
+		create policy ordinary_capacity_snapshot on platform.session_recovery_writer_observations
+		to ordinary_capacity_test_reader using (
+			current_setting('transaction_read_only') = 'on'
+			and current_setting('transaction_isolation') = 'repeatable read'
+		)
+	`;
+	const readback = ordinaryReadbackFixture("ordinary_capacity_test_reader");
+	const early = readback.worker();
+	const late = readback.worker();
+	try {
+		await late.publish();
+		const read = readback.read(2);
+		await readback.cutoff();
+		await late.publish();
+		await early.publish();
+		await early.publish();
+		// Hold the late Worker's successor until the first read-only snapshot closes.
+		await readback.sampleClosed();
+		await late.publish();
+		await expect(read).resolves.toEqual(
+			[early.uid, late.uid].sort().map((uid) => ({
+				uid,
+				capacitySha256: readback.capacitySha256,
+			})),
+		);
+	} finally {
+		await readback.close();
+		await client`drop policy ordinary_capacity_snapshot on platform.session_recovery_writer_observations`;
+		await client`alter table platform.session_recovery_writer_observations disable row level security`;
+		await client`drop owned by ordinary_capacity_test_reader`;
+		await client`drop role ordinary_capacity_test_reader`;
+	}
+}, 10_000);
+
+it("rejects an aged P1 even when each Worker's latest publication is still valid", async () => {
+	const readback = ordinaryReadbackFixture();
+	const early = readback.worker();
+	const late = readback.worker();
+	try {
+		await late.publish();
+		const read = readback.read(2);
+		await readback.cutoff();
+		await early.publish();
+		await client`select pg_sleep(1)`;
+		await early.publish();
+		await late.publish();
+		await readback.sampleClosed();
+		// Let only the early Worker's first post-cutoff publication age out.
+		await client`
+			select pg_sleep(greatest(0, extract(epoch from
+				ordinary_previous_at + interval '6 seconds' - clock_timestamp())))
+			from platform.session_recovery_writer_observations
+			where pod_uid = ${early.uid}::uuid
+		`;
+		await late.publish();
+		const evidence = await client`
+			select pod_uid as uid,
+				ordinary_previous_at <= clock_timestamp() - interval '6 seconds' as aged
+			from platform.session_recovery_writer_observations
+			where pod_uid in (${early.uid}::uuid, ${late.uid}::uuid)
+			and expires_at > clock_timestamp()
+			and ordinary_previous_at < last_at
+		`;
+		expect(evidence).toHaveLength(2);
+		expect(evidence).toContainEqual({ uid: early.uid, aged: true });
+		expect(evidence).toContainEqual({ uid: late.uid, aged: false });
+		await expect(read).rejects.toThrow("ORDINARY_WORKER_CAPACITY_UNAVAILABLE");
+	} finally {
+		await readback.close();
+	}
+}, 10_000);
+
+it("bounds the readback even when only one new Worker publication is received", async () => {
+	const readback = ordinaryReadbackFixture();
+	const worker = readback.worker();
+	try {
+		await worker.publish();
+		const read = readback.read();
+		await readback.cutoff();
+		// Keep P2 absent while P1 remains valid through the 7-second reader deadline.
+		await client`select pg_sleep(1.25)`;
+		await worker.publish();
+		await expect(
+			read.catch((error) => error.cause ?? error),
+		).resolves.toHaveProperty("name", "TimeoutError");
+	} finally {
+		await readback.close();
+	}
+}, 10_000);
+
+it("stops waiting for a second Worker publication when its caller cancels", async () => {
+	const readback = ordinaryReadbackFixture();
+	const worker = readback.worker();
+	try {
+		await worker.publish();
+		const read = readback.read();
+		await readback.cutoff();
+		await worker.publish();
+		await readback.sampleClosed();
+		const cancelled = new Error("Caller cancelled readback");
+		readback.parent.abort(cancelled);
+		await expect(read.catch((error) => error.cause ?? error)).resolves.toBe(
+			cancelled,
+		);
+	} finally {
+		await readback.close();
+	}
+}, 8_000);
+
+it("rejects a replacement generation seen while waiting for evidence", async () => {
+	const readback = ordinaryReadbackFixture();
+	const worker = readback.worker();
+	try {
+		await worker.publish();
+		const read = readback.read();
+		await readback.cutoff();
+		await worker.publish();
+		await readback.sampleClosed();
+		await client`
+			update platform.session_recovery_writer_observations
+			set expires_at = clock_timestamp() where pod_uid = ${worker.uid}::uuid
+		`;
+		const replacement = readback.worker(worker.uid);
+		await replacement.publish();
+		await replacement.publish();
+		await expect(read).rejects.toThrow("ORDINARY_WORKER_CAPACITY_UNAVAILABLE");
+	} finally {
+		await readback.close();
+	}
+}, 8_000);
+
+it("propagates a database read error through Worker readback", async () => {
+	const readback = ordinaryReadbackFixture();
+	try {
+		await expect(readback.read(1, "invalid-uuid")).rejects.toHaveProperty(
+			"code",
+			"22P02",
+		);
+	} finally {
+		await readback.close();
+	}
+}, 8_000);
+
+it.each(["duplicate", "expired", "wrong revision", "prior revision"] as const)(
+	"rejects %s Worker evidence at the first sample",
+	async (conflict) => {
+		const readback = ordinaryReadbackFixture();
+		const worker = readback.worker();
+		try {
+			const read = readback.read();
+			await readback.cutoff();
+			await worker.publish(conflict === "prior revision" ? 122 : 123);
+			await worker.publish(conflict === "wrong revision" ? 122 : 123);
+			if (conflict === "duplicate") {
+				await readback.worker(worker.uid).publish();
+			}
+			if (conflict === "expired") {
+				await client`
+					update platform.session_recovery_writer_observations
+					set expires_at = clock_timestamp() where pod_uid = ${worker.uid}::uuid
+				`;
+			}
+			await expect(read).rejects.toThrow(
+				"ORDINARY_WORKER_CAPACITY_UNAVAILABLE",
+			);
+		} finally {
+			await readback.close();
+		}
+	},
+	8_000,
+);
 
 it("reads mount evidence from the current process through the same business store", async () => {
 	const store = new PostgresConversationExecutionTransactionV1({ databaseUrl });

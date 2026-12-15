@@ -524,7 +524,7 @@ export class PostgresConversationExecutionTransactionV1
 		parent: AbortSignal,
 	) {
 		const client = this.#client;
-		if (!client || client.options.host.length !== 1)
+		if (client?.options.host.length !== 1)
 			throw new Error("ORDINARY_WORKER_CAPACITY_UNAVAILABLE");
 		const signal = AbortSignal.any([parent, AbortSignal.timeout(7_000)]);
 		const [start] = await waitForRecoveryOperationV1(
@@ -533,34 +533,59 @@ export class PostgresConversationExecutionTransactionV1
 		);
 		if (!start) throw new Error("ORDINARY_WORKER_CAPACITY_UNAVAILABLE");
 		await delay(2_600, undefined, { signal });
-		const rows = await waitForRecoveryOperationV1(
-			client.begin(
-				"isolation level repeatable read read only",
-				async (read) => {
-					signal.throwIfAborted();
-					await read`SET LOCAL statement_timeout = '2s'`;
-					return read<{ uid: string; capacitySha256: string }[]>`
+		let bindings: string[] | undefined;
+		while (true) {
+			signal.throwIfAborted();
+			const rows = await waitForRecoveryOperationV1(
+				client.begin(
+					"isolation level repeatable read read only",
+					async (read) => {
+						signal.throwIfAborted();
+						await read`SET LOCAL statement_timeout = '2s'`;
+						return read<
+							{
+								uid: string;
+								capacitySha256: string;
+								binding: string;
+								fresh: boolean;
+							}[]
+						>`
 					WITH observed AS (
 						SELECT *, count(*) OVER (PARTITION BY pod_uid) AS occupants
 						FROM platform.session_recovery_writer_observations
 						WHERE ordinary_namespace_uid = ${namespaceUid}::uuid AND component = 'platform-worker'
 						AND last_at <= transaction_timestamp() AND expires_at > transaction_timestamp()
 					)
-					SELECT pod_uid AS uid, ordinary_capacity_sha256 AS "capacitySha256"
+					SELECT pod_uid AS uid, ordinary_capacity_sha256 AS "capacitySha256",
+						jsonb_build_array(pod_uid, process_id, store_id, publication_id, ordinary_capacity_sha256)::text AS binding,
+						ordinary_previous_at > ${start.cutoff}::timestamptz AS fresh
 					FROM observed
 					WHERE occupants = 1 AND sequence >= 2 AND ordinary_capacity_sha256 IS NOT NULL
 					AND (SELECT count(*) FROM observed) = ${replicas}::bigint
 					AND ordinary_revision = ${revision}::bigint
-					AND ordinary_previous_at > ${start.cutoff}::timestamptz AND ordinary_previous_at < last_at
+					AND last_at > ${start.cutoff}::timestamptz AND ordinary_previous_at < last_at
+					AND (ordinary_previous_at <= ${start.cutoff}::timestamptz
+						OR ordinary_previous_at > transaction_timestamp() - interval '6 seconds')
 					ORDER BY pod_uid
 				`;
-				},
-			),
-			signal,
-		);
-		if (rows.length !== replicas)
-			throw new Error("ORDINARY_WORKER_CAPACITY_UNAVAILABLE");
-		return rows;
+					},
+				),
+				signal,
+			);
+			const currentBindings = rows.map(({ binding }) => binding);
+			if (
+				rows.length !== replicas ||
+				(bindings && !isDeepStrictEqual(bindings, currentBindings))
+			)
+				throw new Error("ORDINARY_WORKER_CAPACITY_UNAVAILABLE");
+			if (rows.every(({ fresh }) => fresh))
+				return rows.map(({ uid, capacitySha256 }) => ({ uid, capacitySha256 }));
+
+			// All replicas have a valid latest publication after the cutoff. Wait for
+			// its successor outside the transaction, then recheck the complete proof.
+			bindings = currentBindings;
+			await delay(125, undefined, { signal });
+		}
 	}
 
 	async readWorkerNetworkMounts(namespaceUid: string, parent: AbortSignal) {
