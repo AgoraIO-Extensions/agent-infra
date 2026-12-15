@@ -426,6 +426,8 @@ it("uses signed protected deploy requests once for their actual installation and
 	expect(proof.status).toBe(200);
 	expect(await proof.json()).toMatchObject({ workers: [worker] });
 
+	// Observe the worker after advancing the clock for the challenge expiry case.
+	process.observedAt = Date.now();
 	const network = {
 		...verification,
 		purpose: "network-mounts",
