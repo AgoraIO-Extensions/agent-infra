@@ -913,6 +913,10 @@ export const readPreviewClaudePaseoCandidate = () => (${JSON.stringify(candidate
 				}
 			}
 
+			for (const file of ["preview-chart.ts", "preview-single-agent.ts"]) {
+				const module = new URL("../../deploy/ack/" + file, import.meta.url);
+				writeFileSync(join(ack, file), `export * from "${module.href}";`);
+			}
 			writeFileSync(
 				join(ack, "preview-helm-write.ts"),
 				`export { applyPreviewHelm } from "${import.meta.url}";`,

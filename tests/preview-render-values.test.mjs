@@ -30,6 +30,7 @@ import { renderPreviewChart } from "../deploy/ack/preview-chart.ts";
 import { restoreClaudePaseoWithdrawalArchive } from "../deploy/ack/preview-claude-paseo-withdrawal.ts";
 import { renderPreviewValues } from "../deploy/ack/preview-render-values.ts";
 import { previewSingleAgentRelease } from "../deploy/ack/preview-single-agent.ts";
+import { updateSlot } from "../deploy/ack/preview-slot-writer.ts";
 import {
 	verifyLivePreviewClaudePaseo,
 	verifyPreviewClaudePaseoTarget,
@@ -274,6 +275,28 @@ test("the rendered single Agent publication uses the selected installation's Pos
 			encoding: "utf8",
 			stdio: ["ignore", "pipe", "pipe"],
 		});
+	const branch = "historical-preview";
+	const eventFile = f.config("event.json", {
+		inputs: { slot: "p1", branch, source_sha: sha },
+	});
+	const releaseFile = f.config("release.json", {
+		...f.release,
+		source: { ...f.release.source, branch },
+	});
+	const provenance = updateSlot("values", f.namespace, "agent-infra", {
+		GITHUB_WORKFLOW_REF:
+			"AgoraIO-Extensions/agent-infra/.github/workflows/deploy-preview.yml@refs/heads/main",
+		GITHUB_REPOSITORY: "AgoraIO-Extensions/agent-infra",
+		GITHUB_REF: "refs/heads/main",
+		GITHUB_REF_PROTECTED: "true",
+		GITHUB_EVENT_NAME: "workflow_dispatch",
+		GITHUB_RUN_ID: "42",
+		GITHUB_RUN_ATTEMPT: "1",
+		GITHUB_EVENT_PATH: eventFile,
+		AGENT_INFRA_RELEASE_FILE: releaseFile,
+		AGENT_INFRA_KUBECONFIG: "fixture",
+	});
+	assert.equal(Object.hasOwn(provenance.previewSlot, "slot"), false);
 	const render = () =>
 		renderPreviewChart({
 			slot: f.slot,
@@ -282,6 +305,7 @@ test("the rendered single Agent publication uses the selected installation's Pos
 			work: f.root,
 			ingressClassName: "nginx",
 			skillHubEnabled: false,
+			provenance,
 			kube: () => JSON.stringify({ serverVersion: { gitVersion: "v1.36.0" } }),
 			helm,
 		});
@@ -418,7 +442,7 @@ test("the rendered single Agent publication uses the selected installation's Pos
 	let revision = 2;
 	let manifest = rendered.manifest;
 	let values = {
-		previewSlot: { sourceSha: sha, slot: "p1" },
+		...provenance,
 		...rendered.values.values,
 		configuration: { ...rendered.values.values.configuration, enabled: true },
 		postgres: {
@@ -610,6 +634,19 @@ test("the rendered single Agent publication uses the selected installation's Pos
 	stageRetry.publish();
 	assert.equal(commands.length, 4);
 	unlinkSync(operatorPath);
+	const originalProvenance = values.previewSlot;
+	values = { ...values, previewSlot: { ...originalProvenance, slot: "p2" } };
+	await assert.rejects(
+		previewSingleAgentRelease(
+			f.slot,
+			removed,
+			readRelease,
+			() => assert.fail("A different slot cannot be revoked"),
+			true,
+		),
+		/PREVIEW_SINGLE_AGENT_RELEASE_INVALID/u,
+	);
+	values = { ...values, previewSlot: originalProvenance };
 	const cleanup = await previewSingleAgentRelease(
 		f.slot,
 		removed,

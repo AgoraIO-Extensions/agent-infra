@@ -18,14 +18,12 @@ import { projectPreviewDeployMaterials } from "./preview-deploy-materials.ts";
 import { previewPiCheckpointSelection } from "./pi-checkpoint-pod-loss.ts";
 import { readInputs, slotKubeconfig } from "./preview-deployment-inputs.ts";
 import { destroyPreviewInstallation } from "./preview-destroy.ts";
-import { installedPreviewImages, loadPreviewLane, observeDestroyTarget, persistPreviewMaterial, preparePreviewDeployment, preparePreviewDestroy, restorePreviewMaterial } from "./preview-installation.ts";
+import { installedPreviewImages, loadPreviewLane, observeDestroyTarget, persistPreviewMaterial, preparePreviewDeployment, preparePreviewDestroy, previewReadyReplacement, restorePreviewMaterial } from "./preview-installation.ts";
 import { previewReplacementRecord, type PreviewReplacement } from "./preview-replacement.ts";
 import { previewRecoveryTarget, type PreviewRecoveryTarget } from "./preview-recovery-input.ts";
 import { admitPreviewRecovery } from "./preview-recovery.ts";
 import { bootstrapBranchHash, readDestroyTarget } from "./preview-release.ts";
 import { acceptPreviewPiCheckpointIfSelected } from "./preview-pi-checkpoint-accept.ts";
-import { renderPreviewChart } from "./preview-chart.ts";
-import { hasPreviewSingleAgentInput, readInstalledPreviewSingleAgentRelease, previewSingleAgentRelease } from "./preview-single-agent.ts";
 import { previewNamespace, previewSlot, type PreviewSlot } from "./preview-slot.ts";
 import type { samplePreviewBrowserSources } from "./preview-source-run.ts";
 import { completedAttempt, updateSlot } from "./preview-slot-writer.ts";
@@ -621,6 +619,9 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 				assertEvidenceCurrent();
 				checkCandidate();
 				if (browserSite) assert(precheckBrowserSite(browserSite, inputs.branch, inputs.replace, kube) === fixtureUid, "PREVIEW_BROWSER_SITE_INVALID");
+				const { hasPreviewSingleAgentInput, readInstalledPreviewSingleAgentRelease, previewSingleAgentRelease }:
+					typeof import("./preview-single-agent.ts") = await import(pathToFileURL(join(checkout, "deploy/ack/preview-single-agent.ts")).href);
+				const lookupCreatorBranch = (runId: string, attempt: string) => bootstrapBranchHash(runId, attempt, original, undefined, inputs.slot);
 				const liveBeforeWrite = readNamespace();
 				const auditFailureLogs = logsReady;
 				logsReady = false;
@@ -631,7 +632,10 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 				if (currentRelease?.hasTemporaryTarget || nextSingleAgent) {
 					// This render is local. Keep the original material projection for the subsequent persistence step.
 					const uid = liveBeforeWrite?.uid;
-					const replacing = before.state === "deployed" && before.branchSha256 !== branchHash(inputs.branch) && inputs.replace;
+					const replacing = ready && inputs.replace &&
+						previewReadyReplacement(slot, liveBeforeWrite, inputs.branch, before, writer, lookupCreatorBranch);
+					const { renderPreviewChart }: typeof import("./preview-chart.ts") =
+						await import(pathToFileURL(join(checkout, "deploy/ack/preview-chart.ts")).href);
 					const useInstalled = ready && !replacing && !resumePreparation;
 					if (useInstalled) checkedMaterials = restorePreviewMaterial(slot, uid);
 					const preview = await renderPreviewChart({
@@ -658,7 +662,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 					replacement = record.reserve({ slot: inputs.slot, namespace, oldUid: uid, installationId: installed.installationId,
 						branchSha256: branchHash(inputs.branch), sourceSha: inputs.sourceSha, ...writer });
 					destroy(uid);
-				}, (runId, attempt) => bootstrapBranchHash(runId, attempt, original, undefined, inputs.slot), fixtureUid ?? claudePaseo?.claudePaseo.namespaceUid, admitted, Boolean(claudePaseo));
+				}, lookupCreatorBranch, fixtureUid ?? claudePaseo?.claudePaseo.namespaceUid, admitted, Boolean(claudePaseo));
 				if (replacement) {
 					prepareReplacement(replacement);
 					return;

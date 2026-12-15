@@ -6,7 +6,7 @@ import { assertNativePostgresUrl } from "./database-initialization.ts";
 import { previewChartDocuments, type renderPreviewChart } from "./preview-chart.ts";
 import { loadPreviewLane, type PreviewInstallationSlot } from "./preview-installation.ts";
 import { readPreviewInput } from "./preview-render-values.ts";
-import { previewSlot } from "./preview-slot.ts";
+import { matchesInstalledPreviewSlot, previewSlot } from "./preview-slot.ts";
 
 const targetFile = "standard-template-target.json";
 const oldBindingFile = "standard-template-release.json";
@@ -102,13 +102,17 @@ function activeRevision(rows: ReturnType<typeof releaseHistory>) {
 	return rows.findLast(item => item.status === "deployed") ?? rows.findLast(item => item.status === "superseded");
 }
 
+function releaseValues(helm: Client, release: string, namespace: string, revision: number) {
+	return JSON.parse(helm(["get", "values", release, "--all", "-n", namespace, "--revision", String(revision), "-o", "json"]));
+}
+
 export function readInstalledPreviewSingleAgentRelease(slot: PreviewInstallationSlot, helm: Client) {
 	const { namespace, release } = loadPreviewLane(slot);
 	const installed = helm(["list", "--all", "-n", namespace, "--filter", "^" + release + "$", "--short"]).trim();
 	assert(installed === "" || installed === release, invalid);
 	if (!installed) return { installed: false, hasTemporaryTarget: false };
 	const prior = activeRevision(releaseHistory(helm, release, namespace));
-	const current = prior && JSON.parse(helm(["get", "values", release, "--all", "-n", namespace, "--revision", String(prior.revision), "-o", "json"]));
+	const current = prior && releaseValues(helm, release, namespace, prior.revision);
 	const api = current?.configuration?.api ?? {};
 	return { installed: true, hasTemporaryTarget: Object.hasOwn(api, targetFile) || Object.hasOwn(api, oldBindingFile) };
 }
@@ -144,9 +148,6 @@ export async function previewSingleAgentRelease(slot: PreviewInstallationSlot, r
 		JSON.parse((await readPreviewInput(environment, file)).toString("utf8")) : null;
 	const record = input?.sourceSha === sourceSha ? input : null;
 	const templateTarget = record ? Buffer.from(JSON.stringify(record.binding.target)).toString("base64") : undefined;
-	function values(revision: number) {
-		return JSON.parse(helm(["get", "values", release, "--all", "-n", namespace, "--revision", String(revision), "-o", "json"]));
-	}
 	function targetOf(current: any) {
 		const files = current?.configuration?.api ?? {};
 		assert(!Object.hasOwn(files, oldBindingFile), invalid);
@@ -170,7 +171,7 @@ export async function previewSingleAgentRelease(slot: PreviewInstallationSlot, r
 		const rows = releaseHistory(helm, release, namespace);
 		const last = rows.at(-1)!;
 		const prior = activeRevision(rows);
-		const current = prior && values(prior.revision);
+		const current = prior && releaseValues(helm, release, namespace, prior.revision);
 		const encoded = targetOf(current);
 		assert((encoded === undefined && !record) || (prior && ["deployed", "failed"].includes(last.status)), invalid);
 		const databaseOnly = current?.bootstrap?.databaseOnly === true;
@@ -184,7 +185,7 @@ export async function previewSingleAgentRelease(slot: PreviewInstallationSlot, r
 		if (encoded !== undefined) {
 			const oldSource = current.deploymentRelease?.source;
 			assert(typeof encoded === "string" && /^[a-f0-9]{40}$/u.test(oldSource?.sha ?? "") && oldSource?.previewSlot === selected &&
-				current.previewSlot?.sourceSha === oldSource.sha && current.previewSlot.slot === selected, invalid);
+				current.previewSlot?.sourceSha === oldSource.sha && matchesInstalledPreviewSlot(current.previewSlot.slot, selected), invalid);
 			try {
 				const bytes = Buffer.from(encoded, "base64");
 				assert(bytes.toString("base64") === encoded);
@@ -244,7 +245,7 @@ export async function previewSingleAgentRelease(slot: PreviewInstallationSlot, r
 			assert(nextRevision !== undefined, invalid);
 			const now = releaseHistory(helm, release, namespace).at(-1)!;
 			assert(now.status === "deployed" && now.revision === nextRevision, invalid);
-			const actual = values(now.revision);
+			const actual = releaseValues(helm, release, namespace, now.revision);
 			assertExpectedValues(actual);
 			if (!binding) return;
 			const documents = installedDocuments(now.revision);
