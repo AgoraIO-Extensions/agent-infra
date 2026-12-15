@@ -2402,6 +2402,7 @@ describe("published Relay authority migration", () => {
 			124,
 			125,
 			126,
+			127,
 		]);
 		expect(journal.entries.find((entry) => entry.idx === 45)).toMatchObject({
 			idx: 45,
@@ -2643,17 +2644,21 @@ describe("published Relay authority migration", () => {
 			idx: 123,
 			tag: "0123_session_recovery_writer_observations",
 		});
-		expect(journal.entries.at(-3)).toMatchObject({
+		expect(journal.entries.at(-4)).toMatchObject({
 			idx: 124,
 			tag: "0124_ordinary_worker_readback",
 		});
-		expect(journal.entries.at(-2)).toMatchObject({
+		expect(journal.entries.at(-3)).toMatchObject({
 			idx: 125,
 			tag: "0125_template_publication_deployment",
 		});
-		expect(journal.entries.at(-1)).toMatchObject({
+		expect(journal.entries.at(-2)).toMatchObject({
 			idx: 126,
 			tag: "0126_workload_attempted_deployment_binding",
+		});
+		expect(journal.entries.at(-1)).toMatchObject({
+			idx: 127,
+			tag: "0127_worker_network_mount",
 		});
 		const sourceJournal = await readFile(
 			resolve(sourceFolder, "meta/_journal.json"),
@@ -2679,6 +2684,7 @@ describe("published Relay authority migration", () => {
 			"0124_snapshot.json",
 			"0125_snapshot.json",
 			"0126_snapshot.json",
+			"0127_snapshot.json",
 		]) {
 			expect(await readFile(resolve(compiledFolder, "meta", name))).toEqual(
 				await readFile(resolve(sourceFolder, "meta", name)),
@@ -3771,18 +3777,20 @@ describe("published Relay authority migration", () => {
 				"wecom_receipts:provider_reply_expires_at",
 			);
 			const recoveryTable = "session_recovery_writer_observations";
-			const ordinaryColumns = [
+			const appendedRecoveryColumns = [
 				"ordinary_capacity_sha256",
 				"ordinary_namespace_uid",
 				"ordinary_revision",
 				"ordinary_previous_at",
+				"worker_network_mount",
+				"worker_network_mount_previous_at",
 			];
 			expect(
 				afterCatalog.catalog.columns
 					.filter((column) => column.table_name === recoveryTable)
 					.map((column) => column.column_name)
-					.slice(-4),
-			).toEqual(ordinaryColumns);
+					.slice(-appendedRecoveryColumns.length),
+			).toEqual(appendedRecoveryColumns);
 			expectedDelta.columns.push(
 				...[
 					"store_id",
@@ -3802,7 +3810,7 @@ describe("published Relay authority migration", () => {
 					"last_at",
 					"previous_at",
 					"expires_at",
-					...ordinaryColumns,
+					...appendedRecoveryColumns,
 				].map((column) => `${recoveryTable}:${column}`),
 			);
 			expectedDelta.checks.push(
