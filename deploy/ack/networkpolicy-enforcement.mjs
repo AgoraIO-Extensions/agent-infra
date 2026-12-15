@@ -581,6 +581,25 @@ export function readPlatformAgentAdmissionV1(renderedManifest, namespace, kubect
 	}
 }
 
+function platformSessionCompute(target) {
+	const { namespace, worker, placement, sessionPlacement, requiredComputes, computes } = target;
+	if (computes.session === "eci" && !requiredComputes.includes("acs") &&
+		(namespace === "agent-infra" || platformPreviewSlot(namespace))) return "eci";
+
+	if (namespace === "agent-infra" && computes.agent === "eci" &&
+		sessionPlacement?.compute === "acs" && placement?.architecture === "amd64" &&
+		worker.metadata.name === "agent-infra-worker" &&
+		(!worker.metadata.namespace || worker.metadata.namespace === namespace)) {
+		const container = worker.spec.template.spec.containers.find(item => item.name === "platform-worker");
+		const fallbackKey = "AGENT_INFRA_PI_SESSION_ECI_PLACEMENT";
+		const fallback = workerAgentPlacement(container, fallbackKey);
+		if (fallback?.architecture === sessionPlacement.architecture &&
+			(fallback.compute ?? "eci") === "eci" && fallback.legacyUnplaced === "reject" &&
+			!importsEnvironment(container, [fallbackKey])) return "acs";
+	}
+	fail("SESSION_PLACEMENT_UNPROVEN");
+}
+
 export function readPlatformSessionAdmissionV1(renderedManifest, namespace, kubectl) {
 	const production = namespace === "agent-infra";
 	const preview = platformPreviewSlot(namespace);
@@ -593,13 +612,17 @@ export function readPlatformSessionAdmissionV1(renderedManifest, namespace, kube
 			(doc.metadata?.name === name || doc.spec?.policyName === name))
 	)) return undefined;
 
+	let compute = "eci";
 	if (production) {
 		const computeName = namespace + "-session-network-compute";
 		if (documents.some((doc) => doc.metadata?.name === computeName))
 			fail("SESSION_PLACEMENT_UNPROVEN");
 		const worker = documents.find((doc) => doc.kind === "Deployment" &&
 			doc.spec?.template?.metadata?.labels?.["app.kubernetes.io/component"] === "platform-worker");
-		if (!worker || !workerComputePlacementV1(worker.spec.template.spec).placement) return undefined;
+		if (!worker) return undefined;
+		const target = renderedRolloutTarget(renderedManifest, namespace);
+		if (!target.placement) return undefined;
+		compute = platformSessionCompute(target);
 	}
 
 	const read = (resource, kind, expectedName = name) => {
@@ -612,7 +635,8 @@ export function readPlatformSessionAdmissionV1(renderedManifest, namespace, kube
 				metadata?.annotations?.["meta.helm.sh/release-namespace"] === "agent-infra"
 			: previewPlatformOwnsAdmission(metadata, preview);
 		if (object?.kind !== kind || object.apiVersion !== "admissionregistration.k8s.io/v1" ||
-			metadata?.name !== expectedName || metadata.namespace || metadata.deletionTimestamp || !owned)
+			metadata?.name !== expectedName || metadata.namespace || metadata.deletionTimestamp || !owned ||
+			(compute === "acs" && !uidPattern.test(metadata.uid ?? "")))
 			fail("SESSION_PLACEMENT_UNPROVEN");
 		return object;
 	};
@@ -628,14 +652,14 @@ export function readPlatformSessionAdmissionV1(renderedManifest, namespace, kube
 				read("validatingadmissionpolicybindings", "ValidatingAdmissionPolicyBinding", computeName),
 			);
 		}
-		// Compare platform-owned specs with the current amd64 ECI chart.
+		// The protected Worker render chooses the chart's admission variant.
 		const expected = renderedDocuments(execFileSync("helm", [
 			"template", "agent-infra", fileURLToPath(new URL("./chart", import.meta.url)),
 			"--namespace", namespace, "--kube-version", "1.36.0",
 			"--show-only", "templates/session-eci-placement.yaml",
 			...(production ? ["--show-only", "templates/session-networkpolicy-compute.yaml",
 				"--set", "agentWorkloadScheduling.enabled=true"] : []),
-			"--set", "sessionRuntimeScheduling.enabled=true,sessionRuntimeScheduling.manageAdmissionPolicy=true,sessionRuntimeScheduling.architecture=amd64",
+			"--set", `sessionRuntimeScheduling.enabled=true,sessionRuntimeScheduling.manageAdmissionPolicy=true,sessionRuntimeScheduling.architecture=amd64,sessionRuntimeScheduling.compute=${compute}`,
 		], { encoding: "utf8", timeout: 30_000, stdio: ["ignore", "pipe", "ignore"] }));
 		if (expected.length !== installed.length || !installed.every((live) => {
 			const desired = expected.find((object) =>
@@ -653,9 +677,10 @@ export function renderedWorkloadPlacementV1(renderedManifest, namespace, platfor
 	if (!target.placement) fail("WORKER_PLACEMENT_MISSING");
 	let admissionDocuments = target.documents;
 	if (platformSessionAdmission) {
-		if ((!platformPreviewSlot(namespace) && namespace !== "agent-infra") || target.requiredComputes.includes("acs") ||
-			target.computes.session !== "eci") fail("SESSION_PLACEMENT_UNPROVEN");
+		const compute = platformSessionCompute(target);
 		admissionDocuments = [...admissionDocuments, ...platformSessionAdmission];
+		if (namespace === "agent-infra" && !same(admittedSessionComputes(admissionDocuments, namespace),
+			compute === "acs" ? ["eci", "acs"] : ["eci"])) fail("SESSION_PLACEMENT_UNPROVEN");
 	}
 	const sessionArchitecture = assertSessionEciAdmissionRenderedV1(admissionDocuments, namespace, target.computes.session);
 	if (target.sessionPlacement && target.sessionPlacement.architecture !== sessionArchitecture)
@@ -664,9 +689,15 @@ export function renderedWorkloadPlacementV1(renderedManifest, namespace, platfor
 }
 
 /** The exact Helm recovery revision shared by deployment and its probe plan. */
-export function atomicRolloutPeerV1(manifest, namespace) {
+export function atomicRolloutPeerV1(manifest, namespace, kubectl) {
 	if (manifest === undefined) return undefined;
-	return { ...renderedRolloutTarget(manifest, namespace, true), renderedManifestSha256: sha256(manifest) };
+	let peer = renderedRolloutTarget(manifest, namespace, true);
+	const platformSessionAdmission = kubectl && namespace === "agent-infra" && peer.placement
+		? readPlatformSessionAdmissionV1(manifest, namespace, kubectl)
+		: undefined;
+	if (platformSessionAdmission)
+		peer = renderedWorkloadPlacementV1(manifest, namespace, platformSessionAdmission);
+	return { ...peer, platformSessionAdmission, renderedManifestSha256: sha256(manifest) };
 }
 
 function workerBackends(spec, computes, maintenancePlacement) {
@@ -2168,6 +2199,7 @@ export async function verifyRolloutWorkerRenderersV1({
 		// release's external bootstrap inputs cannot attest a historical one.
 		const peerConfig = await deriveNetworkPolicyDeploymentConfigV1({
 			renderedManifest: peerManifest, namespace, publicationCompanionForImage: publishedWorkerCompanion,
+			platformSessionAdmission: atomicPeer.platformSessionAdmission,
 		});
 		const sameRenderer = worker.image === candidate.image && targetMatchesSource;
 		const templates = sameRenderer || targetWorkerReleaseMatches(worker.image)
@@ -2211,7 +2243,7 @@ async function runGate() {
 	} catch {
 		fail("RENDERED_MANIFEST_REQUIRED");
 	}
-	let atomicPeer = atomicRolloutPeerV1(peerManifest, namespace);
+	let atomicPeer = atomicRolloutPeerV1(peerManifest, namespace, kubectl);
 	const peerReceipt = atomicPeer ? { atomicPeerManifestSha256: atomicPeer.renderedManifestSha256 } : {};
 	let workloadManifest = renderedManifest;
 	let platformSessionAdmission;

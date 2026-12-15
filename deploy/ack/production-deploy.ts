@@ -569,6 +569,7 @@ type Context = {
 	livePreflight?: Record<string, string>;
 	liveValues?: any;
 	rollbackValues?: { current: any; target: any; failedHistory?: NonNullable<Receipt["history"]> };
+	recoveryPlatformAdmissionSha256?: string;
 	networkEvidence?: Record<string, string | undefined>;
 	initialLogNamespace?: string;
 	lane?: ProductionLane;
@@ -845,7 +846,8 @@ async function prepareRollback(context: Context): Promise<void> {
 	const namespace = context.lane!.namespace;
 	const recovery = await import("./session-compute-recovery.ts");
 	const restored = releaseManifest(context, context.inputs.revision!);
-	const restoredDeployment = recovery.sessionRecoveryDeployment(restored, namespace);
+	const kubectl = (args: string[]) => capture(context, "kubectl", ["--request-timeout=30s", "-n", namespace, ...args], { secret: true });
+	const restoredDeployment = recovery.sessionRecoveryDeployment(restored, namespace, kubectl);
 	const acceptsAcs = restoredDeployment?.admission?.includes("acs");
 	const latest = { revision: context.selectedRevision!, values: current };
 	const sources: (typeof latest & { manifest?: string; sdkRecovery: boolean })[] = [];
@@ -866,13 +868,12 @@ async function prepareRollback(context: Context): Promise<void> {
 			const values = revision === latest.revision ? current : JSON.parse(capture(context, "helm",
 				["get", "values", lane.release, "-n", lane.helmHistoryNamespace, "--revision", String(revision), "-o", "json"], { secret: true }));
 			const manifest = releaseManifest(context, revision);
-			const source = recovery.sessionRecoveryDeployment(manifest, namespace);
+			const source = recovery.sessionRecoveryDeployment(manifest, namespace, kubectl);
 			if (!source)
 				throw new DeployError("DEPLOY_SESSION_RECOVERY_INVENTORY_UNKNOWN", "cannot verify the Session admission of a Helm rollback source");
 			const carriesAcs = source.session === "acs" || source.admission?.includes("acs") ||
 				needsSdkRecovery(values) || (usesAcsAgentWithSessionScheduling(values) && values.sessionRuntimeScheduling.compute === "acs");
-			if (!source.admission && (carriesAcs || !recovery.hasVerifiedPlatformEciAdmission(manifest, namespace, args =>
-				capture(context, "kubectl", ["--request-timeout=30s", "-n", namespace, ...args], { secret: true }))))
+			if (!source.admission && (carriesAcs || !recovery.hasVerifiedPlatformEciAdmission(manifest, namespace, kubectl)))
 				throw new DeployError("DEPLOY_SESSION_RECOVERY_INVENTORY_UNKNOWN", "cannot verify the Session admission of a Helm rollback source");
 			if (carriesAcs && (!acceptsAcs || (source.agent === "acs" && restoredDeployment?.agent !== "acs")))
 				throw new DeployError("DEPLOY_SESSION_RECOVERY_INVENTORY_UNKNOWN", "cannot prove that ACS Session recovery is no longer needed");
@@ -891,18 +892,21 @@ async function prepareRollback(context: Context): Promise<void> {
 			throw new DeployError("DEPLOY_SESSION_RECOVERY_ADMISSION_MISSING", "the stored Helm target denies creation of retained ACS Sessions");
 		try {
 			const verify = await sdkSessionRecoveryAdoptionVerifier(context);
-			const planned = recovery.storedSdkSessionRecovery(restored, target, namespace, validateDeploymentRelease(target.deploymentRelease), verify);
+			const planned = recovery.storedSdkSessionRecovery(restored, target, namespace, validateDeploymentRelease(target.deploymentRelease), verify, kubectl);
 			const previous = approvals.map(({ revision, values, manifest }) => {
 				const source = recovery.storedSdkSessionRecovery(manifest ?? releaseManifest(context, revision), values, namespace,
-					validateDeploymentRelease(values.deploymentRelease), verify);
+					validateDeploymentRelease(values.deploymentRelease), verify, kubectl);
 				recovery.assertSameSdkSessionRecovery(source.configuration, planned.configuration);
 				recovery.assertSameSdkSessionRecoveryBudget(source.capacity, planned.capacity);
-				return { revision, manifestSha256: source.manifestSha256, archiveSha256: source.archiveSha256 };
+				return { revision, manifestSha256: source.manifestSha256, archiveSha256: source.archiveSha256,
+					...(source.platformAdmissionSha256 && { platformAdmissionSha256: source.platformAdmissionSha256 }) };
 			});
 			const sourceBinding = failedHistory
 				? createHash("sha256").update(JSON.stringify([sources.map(({ revision, manifest }) =>
 					[revision, createHash("sha256").update(manifest!).digest("hex")]), previous])).digest("hex")
-				: previous[0]!.manifestSha256;
+				: previous[0]!.platformAdmissionSha256
+					? createHash("sha256").update(JSON.stringify(previous[0])).digest("hex")
+					: previous[0]!.manifestSha256;
 			recordSessionRecovery(context, context.inputs.revision!, planned, sourceBinding);
 		} catch (error) {
 			if (error instanceof DeployError && error.code === "DEPLOY_SESSION_RECOVERY_MOVED") throw error;
@@ -983,16 +987,20 @@ function protectAcsAgentSessionAdmission(
 function recordSessionRecovery(
 	context: Context,
 	revision?: number,
-	target?: Pick<NonNullable<Receipt["sessionRecovery"]>, "archiveSha256" | "manifestSha256" | "writes">,
+	target?: Pick<NonNullable<Receipt["sessionRecovery"]>, "archiveSha256" | "manifestSha256" | "writes"> & {
+		platformAdmissionSha256?: string;
+	},
 	candidate?: string,
 ) {
 	const binding = target ? createHash("sha256").update(JSON.stringify([revision, target.manifestSha256,
-		target.archiveSha256, target.writes, candidate])).digest("hex") : "";
+		target.archiveSha256, target.writes, candidate,
+		...(target.platformAdmissionSha256 ? [target.platformAdmissionSha256] : [])])).digest("hex") : "";
 	if (context.phase === "apply" && (context.env.PLANNED_SESSION_RECOVERY ?? "") !== binding)
 		throw new DeployError("DEPLOY_SESSION_RECOVERY_MOVED", "Session recovery requirements changed after Plan");
 	if (target && revision !== undefined) {
 		const { manifestSha256, archiveSha256, writes } = target;
 		context.receipt.sessionRecovery = { revision, manifestSha256, archiveSha256, writes, binding };
+		context.recoveryPlatformAdmissionSha256 = target.platformAdmissionSha256;
 		output(context, "session_recovery", binding);
 	}
 }
@@ -1001,7 +1009,8 @@ async function prepareDeploySessionRecovery(context: Context, manifest: string) 
 	const recovery = await import("./session-compute-recovery.ts");
 	const namespace = context.lane!.namespace;
 	const candidateManifest = readFileSync(manifest, "utf8");
-	const candidate = recovery.sessionRecoveryDeployment(candidateManifest, namespace);
+	const kubectl = (args: string[]) => capture(context, "kubectl", ["--request-timeout=30s", "-n", namespace, ...args], { secret: true });
+	const candidate = recovery.sessionRecoveryDeployment(candidateManifest, namespace, kubectl);
 	const current = context.liveValues;
 	protectAcsAgentSessionAdmission(context, recovery, current, candidate?.admission);
 	const fromAcs = selectsAcsSessions(current) || carriesAcsSessions(current);
@@ -1032,21 +1041,22 @@ async function prepareDeploySessionRecovery(context: Context, manifest: string) 
 		if (!revision)
 			throw new DeployError("DEPLOY_SESSION_RECOVERY_BASELINE_MISSING", "deploy the measured ECI recovery revision before enabling ACS Sessions");
 		const manifest = releaseManifest(context, revision);
-		const deployment = recovery.sessionRecoveryDeployment(manifest, namespace);
+		const deployment = recovery.sessionRecoveryDeployment(manifest, namespace, kubectl);
 		if (!deployment?.admission?.includes("acs") || !deployment.admission.includes("eci"))
 			throw new DeployError("DEPLOY_SESSION_RECOVERY_BASELINE_MISSING", "the atomic Helm target must admit recovery on ECI and ACS");
 		return prove(() => {
 			const lane = context.lane!;
 			const values = JSON.parse(capture(context, "helm", ["get", "values", lane.release, "-n", lane.helmHistoryNamespace ?? lane.namespace,
 				"--revision", String(revision), "-o", "json"], { secret: true }));
-			const measured = recovery.storedSdkSessionRecovery(manifest, values, namespace, validateDeploymentRelease(values.deploymentRelease), verifyAdoption);
+			const measured = recovery.storedSdkSessionRecovery(manifest, values, namespace, validateDeploymentRelease(values.deploymentRelease), verifyAdoption, kubectl);
 			recovery.assertSameSdkSessionRecovery(configuration, measured.configuration);
 			return measured;
 		});
 	};
 	const initial = baseline();
 	const candidateIdentity = createHash("sha256").update(JSON.stringify([candidate.session, configuration.source,
-		configuration.sdkDigest, configuration.workerDigest, configuration.declaration.toString("base64"), candidate.writes])).digest("hex");
+		configuration.sdkDigest, configuration.workerDigest, configuration.declaration.toString("base64"), candidate.writes,
+		...(candidate.platformAdmissionSha256 ? [candidate.platformAdmissionSha256] : [])])).digest("hex");
 	if (initial) recordSessionRecovery(context, revision, initial, candidateIdentity);
 	else {
 		// This establishes the ECI recovery revision. Its atomic target can only
@@ -1064,8 +1074,9 @@ async function prepareDeploySessionRecovery(context: Context, manifest: string) 
 		},
 		verify(rendered: string, snapshot: ResultSnapshot) {
 			prove(() => {
-				const deployment = recovery.sessionRecoveryDeployment(rendered, namespace);
+				const deployment = recovery.sessionRecoveryDeployment(rendered, namespace, kubectl);
 				if (!deployment || deployment.session !== candidate.session || deployment.agent !== candidate.agent ||
+					deployment.platformAdmissionSha256 !== candidate.platformAdmissionSha256 ||
 					!isDeepStrictEqual(deployment.writes, candidate.writes))
 					throw new DeployError("DEPLOY_SESSION_RECOVERY_MOVED", "the final Session deployment differs from the planned placement and admission");
 				const mounted = recovery.readSdkSessionRecoveryConfiguration(deployment, namespace, release);
@@ -2804,7 +2815,8 @@ async function confirmSessionRecoveryReadback(context: Context, requireRestored 
 			const { confirmLiveSdkSessionRecovery } = await import("./session-compute-recovery.ts");
 			if (createHash("sha256").update(deployed).digest("hex") === recovery.manifestSha256) {
 				confirmLiveSdkSessionRecovery(deployed, namespace, args =>
-					capture(context, "kubectl", ["--request-timeout=30s", "-n", namespace, ...args], { secret: true }));
+					capture(context, "kubectl", ["--request-timeout=30s", "-n", namespace, ...args], { secret: true }),
+					context.recoveryPlatformAdmissionSha256);
 				recovery.restored = true;
 			} else recovery.restored = false;
 		}
