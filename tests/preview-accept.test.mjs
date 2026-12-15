@@ -895,6 +895,31 @@ test("a failed preview Task after admission uses the existing failure log and re
 	);
 });
 
+test("a blocked receipt directory reports the preparation failure through the protected command", (t) => {
+	const f = fixture(t);
+	const child = commandFixture(f);
+	writeFileSync(f.ctx.env.AGENT_INFRA_STATE_DIR, privateDetail);
+	assert.throws(
+		() => acceptPreview(f.ctx, f.io),
+		/PREVIEW_ACCEPT_RECEIPT_UNAVAILABLE/,
+	);
+	assert.equal(child.command.status, 1);
+	assert.equal(child.command.stdout, "");
+	assert.deepEqual(child.calls, []);
+	assert.equal(
+		existsSync(f.ctx.env.AGENT_INFRA_PREVIEW_ADMISSIONS_FILE),
+		false,
+	);
+	assert.equal(f.store.get("preview-accept-91-1").immutable, undefined);
+	assert.deepEqual(stepErrorCodes(child.command.stderr), [genericFailure]);
+	assert.equal(
+		child.command.stderr,
+		"preview-task-acceptance stage=RECEIPT_PREPARATION\n" +
+			genericFailure +
+			"\n",
+	);
+});
+
 test("an untrusted invocation emits the generic error without a phase diagnosis", (t) => {
 	const f = fixture(t);
 	const child = commandFixture(f);

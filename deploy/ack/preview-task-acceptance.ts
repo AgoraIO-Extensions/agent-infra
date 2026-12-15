@@ -19,6 +19,7 @@ const repository = "AgoraIO-Extensions/agent-infra";
 type AcceptResult = Awaited<ReturnType<typeof runTaskJourney>> | { passed: false; stage?: string };
 type PreparationStage =
 	| "INSTALLATION_BINDING"
+	| "RECEIPT_PREPARATION"
 	| "OIDC_EVIDENCE"
 	| "ACCEPTANCE_INPUT"
 	| "OWNER_READBACK"
@@ -56,7 +57,7 @@ export async function runPreviewTaskAcceptance(
 	const { namespace, release: name, productionHosts } = loadPreviewLane(slot);
 	const release = await privateJson(releaseFile);
 	const { sourceSha, reference, environment } = await previewImagePullContext(slot, release);
-	markStage?.(undefined);
+	markStage?.("RECEIPT_PREPARATION");
 	const directory = join(state, "acceptance");
 	mkdirSync(directory, { recursive: true, mode: 0o700 });
 	const receiptFile = join(mkdtempSync(join(directory, selected + "-task-")), "receipt.json");
