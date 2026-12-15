@@ -811,7 +811,9 @@ export function validateWorkflowDocuments(workflows, deployRunnerDockerfile = re
       for (const step of job.steps ?? []) {
         const trustedProductionAction = name === "deploy-production.yml" &&
           ["plan", "apply"].includes(jobName) && step.uses === "./deploy/ack/production-action";
-        if (step.uses && !FULL_SHA_ACTION.test(step.uses) && step.uses !== PR_AGENT_ACTION && !trustedProductionAction) {
+        const sealedLogAction = name === "production-ops.yml" && jobName === "ops" &&
+          step.if === "inputs.task == 'read-log'" && step.uses === "./deploy/ack/production-action/read-log";
+        if (step.uses && !FULL_SHA_ACTION.test(step.uses) && step.uses !== PR_AGENT_ACTION && !trustedProductionAction && !sealedLogAction) {
           errors.push(`${name}: third-party Actions must use a full commit SHA`);
         }
         validateStepSecrets(errors, name, jobName, step);
