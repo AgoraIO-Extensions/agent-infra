@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
@@ -19,6 +20,45 @@ function compare(path, before, after) {
 		source,
 	);
 }
+
+test("frozen App source accepts the fixed-mount observation layered onto its writer", (t) => {
+	const app = "9bd93116ca254e8368b7b343166cfc07552f4eb5";
+	const revisions = [
+		"25a74ac1995a97cde18d89ee9a17421a9a37d3ad",
+		"7ec853fc56bdcc80804dd5d7afdce5acac6e71e6",
+		"08597e50322c0187359ad148379ad31a660e6ba8",
+	];
+	const git = (...args) =>
+		execFileSync("git", ["--no-replace-objects", ...args], {
+			cwd: import.meta.dirname,
+			encoding: "utf8",
+		}).trim();
+	if (
+		git("rev-parse", "--is-shallow-repository") === "true" &&
+		[app, ...revisions].some(
+			(ref) =>
+				spawnSync("git", ["cat-file", "-e", ref], {
+					cwd: import.meta.dirname,
+				}).status !== 0,
+		)
+	) {
+		t.skip("historical commits missing in shallow checkout");
+		return;
+	}
+	const read = (ref) => (path) => git("show", ref + ":" + path);
+	for (const ref of revisions) {
+		for (const path of [
+			worker + "deployment-entry.ts",
+			"packages/platform-core/src/index.ts",
+		]) {
+			assert.equal(
+				equivalentWorkerFile(path, read(app), read(ref)),
+				true,
+				ref + ":" + path,
+			);
+		}
+	}
+});
 
 test("only runtime imports from the renderer count as direct bindings", () => {
 	const direct = (text) =>

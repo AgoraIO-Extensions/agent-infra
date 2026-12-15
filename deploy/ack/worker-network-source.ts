@@ -599,9 +599,288 @@ function rendererSource(path: string, source: string) {
 	return printer.printFile(checkedSource(path, source));
 }
 
+// The mount observation is added to the deferred conversation readback only.
+// Its imported modules must have inert initialization and their executable
+// bodies must only render, read and hash. Check the full closure against the
+// supported operations, including aliases, callback defaults and call order.
+// These AST comparisons are independent of the release and file digests.
+export const workerNetworkObservationSources = [
+	"apps/platform-worker/src/network-mount-observation.ts",
+	"packages/platform-core/src/worker-network-mount.ts",
+] as const;
+
+// Retain the parse tree boundaries. Leaf tokens alone cannot distinguish a
+// return expression from a bare return followed by an expression statement.
+function mountSyntax(node: ts.Node, tree: ts.SourceFile) {
+	const shape: (string | number)[] = [];
+	function visit(child: ts.Node) {
+		const children = child.getChildren(tree);
+		shape.push(child.kind, children.length);
+		if (children.length) for (const nested of children) visit(nested);
+		else shape.push(child.getText(tree));
+	}
+	visit(node);
+	return JSON.stringify(shape);
+}
+
+function mountModuleSyntax(source: string) {
+	const tree = checkedSource("mount-observation.ts", source);
+	return mountSyntax(tree, tree);
+}
+
+const mountObservationSource = mountModuleSyntax(`
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import {
+	type NetworkPolicyDeploymentConfigV1,
+	networkPolicyTemplateDigestsV1,
+	type WorkerNetworkMountV1,
+	workerNetworkMountFiles,
+} from "@agent-infra/platform-core";
+
+function currentContainerId(cgroups: Buffer) {
+	const ids = new Set<string>();
+	if (cgroups.length > 16_384) return undefined;
+	for (const line of cgroups.toString("utf8").trimEnd().split("\\n")) {
+		const path = /^[0-9]+:[a-z0-9_,=.-]*:(\\/[^\\r\\n]*)$/u.exec(line)?.[1];
+		if (!path) return undefined;
+		const leaf = path.split("/").at(-1) ?? "";
+		const id =
+			/^(?:(?:cri-containerd|crio|docker)-([a-f0-9]{64})\\.scope|([a-f0-9]{64}))$/u.exec(
+				leaf,
+			);
+		if (id) ids.add(id[1] ?? id[2]!);
+	}
+	return ids.size === 1 ? ids.values().next().value : undefined;
+}
+
+export function readNetworkMountObservation(
+	deployment: URL,
+	sourceSha: string,
+	manifestRevision: number,
+	assemblySha256: string,
+	read: (path: URL | string) => Buffer = readFileSync,
+): WorkerNetworkMountV1 | undefined {
+	try {
+		if (
+			!/^[a-f0-9]{40}$/u.test(sourceSha) ||
+			!Number.isSafeInteger(manifestRevision) ||
+			manifestRevision < 1 ||
+			!/^[a-f0-9]{64}$/u.test(assemblySha256)
+		)
+			return undefined;
+		const containerId = currentContainerId(read("/proc/self/cgroup"));
+		if (!containerId) return undefined;
+		const files: WorkerNetworkMountV1["files"] = {};
+		for (const file of workerNetworkMountFiles) {
+			try {
+				files[file] = createHash("sha256")
+					.update(read(new URL(file, deployment)))
+					.digest("hex");
+			} catch (error) {
+				if (
+					file === "configuration.mjs" ||
+					(error as NodeJS.ErrnoException).code !== "ENOENT"
+				)
+					return undefined;
+			}
+		}
+		return { sourceSha, manifestRevision, containerId, assemblySha256, files };
+	} catch {
+		return undefined;
+	}
+}
+
+export function observeAssembledWorkerNetworkMount(
+	deployment: URL,
+	sourceSha: string,
+	manifestRevision: number,
+	config: NetworkPolicyDeploymentConfigV1,
+	read?: (path: URL | string) => Buffer,
+) {
+	try {
+		const templates = networkPolicyTemplateDigestsV1(config);
+		return readNetworkMountObservation(
+			deployment,
+			sourceSha,
+			manifestRevision,
+			createHash("sha256").update(JSON.stringify(templates)).digest("hex"),
+			read,
+		);
+	} catch {
+		return undefined;
+	}
+}
+`);
+const mountDigestSource = mountModuleSyntax(`
+import { createHash } from "node:crypto";
+
+export const workerNetworkMountFiles = [
+	"configuration.mjs",
+	"worker-network.mjs",
+	"worker-network-fields.mjs",
+	"executor-base-configuration.mjs",
+	"template-publication.mjs",
+] as const;
+
+export type WorkerNetworkMountV1 = {
+	sourceSha: string;
+	manifestRevision: number;
+	containerId: string;
+	assemblySha256: string;
+	files: Partial<Record<(typeof workerNetworkMountFiles)[number], string>>;
+};
+
+function workerNetworkMountSha256V1(value: WorkerNetworkMountV1) {
+	return createHash("sha256")
+		.update(
+			JSON.stringify([
+				value.sourceSha,
+				value.manifestRevision,
+				value.containerId,
+				value.assemblySha256,
+				workerNetworkMountFiles.map((file) => value.files[file] ?? null),
+			]),
+		)
+		.digest("hex");
+}
+
+export function workerNetworkMountSetSha256V1(
+	mounts: ReadonlyArray<{ uid: string; mount: WorkerNetworkMountV1 }>,
+) {
+	const entries = mounts.map(({ uid, mount }) => [
+		uid,
+		workerNetworkMountSha256V1(mount),
+	]);
+	entries.sort(([left], [right]) => left!.localeCompare(right!));
+	return createHash("sha256").update(JSON.stringify(entries)).digest("hex");
+}
+`);
+const mountReadbackImport = exact('import { observeAssembledWorkerNetworkMount } from "./network-mount-observation.js";');
+const mountDigestExport = exact(`
+	export {
+		type WorkerNetworkMountV1,
+		workerNetworkMountFiles,
+		workerNetworkMountSetSha256V1,
+	} from "./worker-network-mount.js";
+`);
+const readbackObject = checkedSource("readback.ts", `({
+...(process.env.AGENT_INFRA_ORDINARY_READBACK_NAMESPACE_UID && {
+	ordinaryNamespaceUid:
+		process.env.AGENT_INFRA_ORDINARY_READBACK_NAMESPACE_UID,
+	async readOrdinaryRevision() {
+		const deployment = await workload.client.read(
+			"Deployment",
+			"agent-infra-worker",
+		);
+		const raw =
+			deployment?.metadata?.annotations?.[
+				"agent-infra.agora.io/ordinary-readback-installation"
+			];
+		if (!raw || deployment?.metadata?.deletionTimestamp) return null;
+		const binding = JSON.parse(raw);
+		return binding.namespaceUid ===
+			process.env.AGENT_INFRA_ORDINARY_READBACK_NAMESPACE_UID &&
+			binding.sourceSha ===
+				process.env.AGENT_INFRA_ORDINARY_READBACK_SOURCE_SHA &&
+			Number.isSafeInteger(binding.revision) &&
+			binding.revision > 0
+			? (binding.revision as number)
+			: null;
+	},
+	readNetworkMount: () => {
+		const { runtimeAuth: _runtimeAuth, ...egress } = workload.policy;
+		return observeAssembledWorkerNetworkMount(
+			new URL(import.meta.url),
+			process.env.AGENT_INFRA_ORDINARY_READBACK_SOURCE_SHA ?? "",
+			Number(process.env.AGENT_INFRA_NETWORK_MOUNTS_MANIFEST_REVISION),
+			{
+				workerSelector: workload.policy.workerSelector,
+				routeNamespace: workload.policy.routeNamespace,
+				routeSelector: workload.policy.routeSelector,
+				platformApiSelector: workload.policy.platformApiSelector,
+				workspaceSnapshotProjection:
+					typeof workload.workspaceSnapshotResolver?.project ===
+					"function",
+				egress,
+			},
+		);
+	},
+	ordinaryCapacitySha256: ordinaryWorkerCapacitySha256V1(
+		workload.policy,
+		workload.executionCapacityProfiles ?? [],
+		createHash("sha256")
+			.update(
+				readFileSync(new URL("./configuration.mjs", import.meta.url)),
+			)
+			.digest("hex"),
+	),
+}),
+});`);
+const readbackStatement = readbackObject.statements[0];
+assert(ts.isExpressionStatement(readbackStatement));
+const readbackLiteral = ts.skipParentheses(readbackStatement.expression);
+assert(ts.isObjectLiteralExpression(readbackLiteral));
+const mountReadback = mountSyntax(readbackLiteral.properties[0], readbackObject);
+const mountReadbackGuard = exact("process.env.AGENT_INFRA_ORDINARY_READBACK_NAMESPACE_UID");
+
+function withoutMountObservation(path: string, source: string, file: Read) {
+	const tree = checkedSource(path, source);
+	if (path === "packages/platform-core/src/index.ts") {
+		const reexports = tree.statements.filter(node => ts.isExportDeclaration(node) &&
+			node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier) && node.moduleSpecifier.text === "./worker-network-mount.js");
+		if (!reexports.length) return source;
+		const [reexport] = reexports;
+		assert(reexports.length === 1 && tokens(reexport, tree) === mountDigestExport);
+		assert(supportedWorkerMountHelper(workerNetworkObservationSources[1], file(workerNetworkObservationSources[1])));
+		return source.slice(0, reexport.getFullStart()) + source.slice(reexport.end);
+	}
+
+	const imports = tree.statements.filter(node => ts.isImportDeclaration(node) &&
+		ts.isStringLiteral(node.moduleSpecifier) && node.moduleSpecifier.text === "./network-mount-observation.js");
+	if (!imports.length) return source;
+	const [binding] = imports;
+	assert(imports.length === 1 && tokens(binding, tree) === mountReadbackImport);
+
+	const prepare = tree.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === "createPreparedOwning");
+	assert(prepare && ts.isFunctionDeclaration(prepare));
+	const result = prepare.body?.statements.at(-1);
+	assert(result && ts.isReturnStatement(result) && result.expression && ts.isObjectLiteralExpression(result.expression));
+	const conversation = result.expression.properties.find(node => ts.isPropertyAssignment(node) && node.name.getText(tree) === "conversation");
+	assert(conversation && ts.isPropertyAssignment(conversation) && ts.isObjectLiteralExpression(conversation.initializer));
+	// Verify the complete conditional spread before removing a single callback.
+	// Sibling properties and spreads are evaluated while assembling the Worker.
+	const observations = conversation.initializer.properties.filter(node => {
+		if (!ts.isSpreadAssignment(node)) return false;
+		const expression = ts.skipParentheses(node.expression);
+		return ts.isBinaryExpression(expression) && tokens(expression.left, tree) === mountReadbackGuard;
+	});
+	const [observation] = observations;
+	assert(observations.length === 1 && ts.isSpreadAssignment(observation));
+	assert(mountSyntax(observation, tree) === mountReadback);
+	const expression = ts.skipParentheses(observation.expression);
+	assert(ts.isBinaryExpression(expression) && ts.isObjectLiteralExpression(expression.right));
+	const readback = expression.right.properties.find(node =>
+		ts.isPropertyAssignment(node) && node.name.getText(tree) === "readNetworkMount");
+	assert(readback);
+	assert(supportedWorkerMountHelper(workerNetworkObservationSources[0], file(workerNetworkObservationSources[0])));
+
+	// Check the import has no other consumers, then compare the remaining
+	// startup and writer code through the existing wiring and projection.
+	const { references } = localWiring(tree);
+	assert(references.get("observeAssembledWorkerNetworkMount") === 2 && references.get("readNetworkMount") === 1);
+	assert(source[readback.end] === ",");
+	return source.slice(0, binding.getFullStart()) + source.slice(binding.end, readback.getFullStart()) + source.slice(readback.end + 1);
+}
+
+export function supportedWorkerMountHelper(path: typeof workerNetworkObservationSources[number], source: string) {
+	return mountModuleSyntax(source) === (path === workerNetworkObservationSources[0] ? mountObservationSource : mountDigestSource);
+}
+
 export function equivalentWorkerFile(path: string, previous: Read, executor: Read): boolean {
-	const left = previous(path);
-	const right = executor(path);
+	const hasReadback = path === "apps/platform-worker/src/deployment-entry.ts" || path === "packages/platform-core/src/index.ts";
+	const left = hasReadback ? withoutMountObservation(path, previous(path), previous) : previous(path);
+	const right = hasReadback ? withoutMountObservation(path, executor(path), executor) : executor(path);
 	if (left === right && path !== "apps/platform-worker/Dockerfile") return true;
 	if (["apps/platform-worker/src/deployment-entry.ts", "apps/platform-worker/src/workload-runtime.ts",
 		"apps/platform-worker/src/workload-deployment.ts"].includes(path) &&

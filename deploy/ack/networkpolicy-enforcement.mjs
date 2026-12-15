@@ -18,7 +18,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseAllDocuments } from "yaml";
-import { directWorkerBindings, equivalentWorkerFile } from "./worker-network-source.ts";
+import { directWorkerBindings, equivalentWorkerFile, supportedWorkerMountHelper, workerNetworkObservationSources } from "./worker-network-source.ts";
 import { fail, instant, namePattern, NetworkPolicyEnforcementError, parseNetworkPolicyEvidence, record, text, uidPattern, verifyNetworkPolicyEvidenceTime } from "./networkpolicy-evidence.ts";
 import { fileStorageSecrets, verifyFileStorageSecret } from "./file-storage-secret.ts";
 import { p2AgentAdmissionTarget, p2AgentNamespace, p2OwnsAgentAdmission } from "./preview-agent-admission.ts";
@@ -2060,7 +2060,7 @@ const workerNetworkSources = [
 ];
 
 function workerNetworkMapping(git, cwd, ref) {
-	const file = path => git(cwd, ["show", ref + ":" + path]);
+	const source = path => git(cwd, ["show", ref + ":" + path]);
 	const imports = [
 		["index.ts", "./workload-worker.js", "startPlatformWorkloadWorkerFromDeploymentV1"],
 		["deployment-entry.ts", "./workload-deployment.js", "createProductionWorkloadWorkerOptionsV1"],
@@ -2073,17 +2073,18 @@ function workerNetworkMapping(git, cwd, ref) {
 		["multi-service-runtime.ts", "@agent-infra/platform-core", "networkPolicySpecV1"],
 	];
 	if (!imports.every(([path, module, name]) =>
-		directWorkerBindings(file("apps/platform-worker/src/" + path), "import", module, [name])) ||
-		!directWorkerBindings(file("packages/platform-core/src/index.ts"), "export", "./workload-network-policy.js",
+		directWorkerBindings(source("apps/platform-worker/src/" + path), "import", module, [name])) ||
+		!directWorkerBindings(source("packages/platform-core/src/index.ts"), "export", "./workload-network-policy.js",
 			["compileWorkloadEgressRulesV1", "resolveWorkerEffectiveEgressV1", "networkPolicySpecV1", "networkPolicyTemplateDigestsV1"]))
 		return undefined;
-	const entries = git(cwd, ["ls-tree", "-r", ref, "--", ...workerNetworkSources]);
+	const entries = git(cwd, ["ls-tree", "-r", ref, "--", ...workerNetworkSources, ...workerNetworkObservationSources]);
 	const records = entries.split("\n");
-	if (records.length !== workerNetworkSources.length || records.some(record => !/^100644 blob [a-f0-9]{40}\t/u.test(record)))
+	if (records.some(record => !/^100644 blob [a-f0-9]{40}\t/u.test(record)))
 		return undefined;
 	const ids = new Map(records.map(record => record.split("\t").reverse()));
-	if (!workerNetworkSources.every(path => ids.has(path))) return undefined;
-	return { ids, file };
+	if (!workerNetworkSources.every(path => ids.has(path)) ||
+		[...ids.keys()].some(path => !workerNetworkSources.includes(path) && !workerNetworkObservationSources.includes(path))) return undefined;
+	return { ids, file: path => ids.has(path) || !workerNetworkObservationSources.includes(path) ? source(path) : "" };
 }
 
 // These independently named CLIs do not replace a Worker or renderer entry.
@@ -2101,6 +2102,16 @@ function workerSourceProof(git, cwd, ref) {
 function sameWorkerSource(historical, current) {
 	if (!historical || !current || historical.build !== current.build) return false;
 	const a = historical.mapping, b = current.mapping;
+	const [observer, mountDigest] = workerNetworkObservationSources;
+	const additionalSources = new Map([
+		["apps/platform-worker/src/deployment-entry.ts", observer],
+		["packages/platform-core/src/index.ts", mountDigest],
+	]);
+	for (const [path, helper] of additionalSources) {
+		if (a.ids.get(helper) === b.ids.get(helper)) continue;
+		if (!equivalentWorkerFile(path, a.file, b.file) ||
+			![a, b].every(mapping => !mapping.ids.has(helper) || supportedWorkerMountHelper(helper, mapping.file(helper)))) return false;
+	}
 	return workerNetworkSources.every(path => (path !== "apps/platform-worker/Dockerfile" && a.ids.get(path) === b.ids.get(path)) ||
 		equivalentWorkerFile(path, a.file, b.file));
 }
