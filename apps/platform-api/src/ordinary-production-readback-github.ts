@@ -1,4 +1,5 @@
 import {
+	networkMountsPlanProcessPrefixV1,
 	type OrdinaryReadbackScopeV1,
 	ordinaryReadbackPlanNameV1,
 	ordinaryReadbackPlanPrefixV1,
@@ -100,7 +101,9 @@ export async function verifyOrdinaryNativeBinding(
 	jobId: string,
 	parent: AbortSignal,
 	fetchMetadata: typeof fetch = fetch,
-): Promise<true | OrdinaryNativeBindingRejection> {
+): Promise<
+	true | { processesSha256: string } | OrdinaryNativeBindingRejection
+> {
 	const origin = `https://api.github.com/repos/${recoveryRepository}`;
 	const signal = AbortSignal.any([parent, AbortSignal.timeout(4_000)]);
 	const read = async (path: string) => {
@@ -154,11 +157,13 @@ export async function verifyOrdinaryNativeBinding(
 		);
 		const [job] = current;
 		const commands =
-			phase === "apply"
-				? ["deploy"]
-				: purpose === "gate"
-					? ["deploy", "diff"]
-					: ["verify"];
+			purpose === "network-mounts"
+				? [scope.command]
+				: phase === "apply"
+					? ["deploy"]
+					: purpose === "gate"
+						? ["deploy", "diff"]
+						: ["verify"];
 		if (
 			String(execution.id) !== run ||
 			String(execution.run_attempt) !== attempt ||
@@ -169,6 +174,9 @@ export async function verifyOrdinaryNativeBinding(
 			execution.head_repository?.id !== recoveryRepositoryId ||
 			execution.status !== "in_progress" ||
 			execution.event !== "workflow_dispatch" ||
+			(purpose === "network-mounts" &&
+				phase === "apply" &&
+				scope.command === "diff") ||
 			!commands.some(
 				(command) =>
 					execution.display_title ===
@@ -226,9 +234,9 @@ export async function verifyOrdinaryNativeBinding(
 		)
 			return { reason: "native_scope_mismatch" };
 		if (purpose === "verify") return true;
-		const candidate = scope.candidate;
+
 		const planName = await ordinaryReadbackPlanNameV1(scope);
-		const planPrefix = ordinaryReadbackPlanPrefixV1(attempt);
+		const planPrefix = ordinaryReadbackPlanPrefixV1(attempt, purpose);
 		const selections = registered.artifacts.filter(({ name }) =>
 			name.startsWith(planPrefix),
 		);
@@ -256,9 +264,49 @@ export async function verifyOrdinaryNativeBinding(
 		} else if (!exactRegistration(selections, planName, started, now + 1_000)) {
 			return { reason: "native_plan_mismatch" };
 		}
+		let authorization: true | { processesSha256: string } = true;
+		if (purpose === "network-mounts" && phase === "apply") {
+			const prefix = await networkMountsPlanProcessPrefixV1(scope);
+			const matches = registered.artifacts.filter(({ name }) =>
+				name.startsWith(prefix),
+			);
+			const name = matches[0]?.name ?? "";
+			const processesSha256 = name.slice(prefix.length);
+			if (
+				!/^[a-f0-9]{64}$/u.test(processesSha256) ||
+				!exactRegistration(
+					matches,
+					name,
+					Date.parse(plan!.started_at!),
+					Date.parse(plan!.completed_at!),
+				)
+			)
+				return { reason: "native_plan_mismatch" };
+			authorization = { processesSha256 };
+		}
+
+		if (purpose === "network-mounts" && scope.command === "rollback") {
+			if (phase === "plan") return true;
+			const approvals = jobs.jobs.filter(({ name }) => name === "Approve");
+			const [approval] = approvals;
+			const approved =
+				approvals.length === 1 &&
+				approval !== undefined &&
+				String(approval.run_id) === run &&
+				String(approval.run_attempt) === attempt &&
+				approval.head_sha === dispatchSha &&
+				approval.status === "completed" &&
+				approval.conclusion === "success" &&
+				!!approval.started_at &&
+				!!approval.completed_at &&
+				Date.parse(approval.started_at) >= Date.parse(plan!.completed_at!) &&
+				Date.parse(approval.completed_at) <= started;
+			return approved ? authorization : { reason: "native_plan_mismatch" };
+		}
+		const candidate = scope.candidate;
 		if (!candidate.version)
 			return candidate.sourceSha === target.sourceSha
-				? true
+				? authorization
 				: { reason: "native_candidate_mismatch" };
 		const [tag, published] = await Promise.all([
 			stableRead(attemptPath, `git/ref/tags/${candidate.version}`).then(
@@ -279,7 +327,7 @@ export async function verifyOrdinaryNativeBinding(
 			object = annotated.object;
 		}
 		const release = published.workflow_runs?.[0];
-		const matches =
+		const publishedCandidate =
 			tag.ref === `refs/tags/${candidate.version}` &&
 			object.type === "commit" &&
 			object.sha === candidate.sourceSha &&
@@ -288,7 +336,9 @@ export async function verifyOrdinaryNativeBinding(
 			release.event === "push" &&
 			release.conclusion === "success" &&
 			release.head_repository?.id === recoveryRepositoryId;
-		return matches ? true : { reason: "native_candidate_mismatch" };
+		return publishedCandidate
+			? authorization
+			: { reason: "native_candidate_mismatch" };
 	} catch (error) {
 		if (error instanceof NativeMetadataHttpError)
 			return { reason: "native_metadata_http", httpStatus: error.status };

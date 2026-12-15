@@ -25,7 +25,8 @@ export const previewImageNames = [...templateNames, ...platformNames];
 const previewBuildJobs = new Map(previewImageNames.map((image) => [`build (${image})`, image]));
 const maximumReferences = 200;
 
-export type MirrorSourceMode = "configured" | "ghcr";
+const configuredSourceModes = ["configured-1", "configured-2", "configured-3", "configured-4"] as const;
+export type MirrorSourceMode = "configured" | "ghcr" | typeof configuredSourceModes[number];
 
 type PublicationAttempt = { run: string; attempt: string };
 type MirrorOperation =
@@ -311,8 +312,10 @@ export function targetReference(prefix: string, image: Pick<MirrorImage, "name" 
 export const prefixPattern = /^[a-z0-9.-]+(?::\d+)?(?:\/[a-z0-9]+(?:[._-][a-z0-9]+)*)+$/u;
 
 export function parseMirrorSourceMode(value: unknown = "configured"): MirrorSourceMode {
-	assert(value === "configured" || value === "ghcr", "MIRROR_SOURCE_MODE_INVALID");
-	return value;
+	if (value === "configured" || value === "ghcr") return value;
+	const selected = configuredSourceModes.find((mode) => mode === value);
+	assert(selected !== undefined, "MIRROR_SOURCE_MODE_INVALID");
+	return selected;
 }
 
 /**
@@ -321,10 +324,14 @@ export function parseMirrorSourceMode(value: unknown = "configured"): MirrorSour
  * the expected digest always comes from the publication receipt, and the copy is checked against it.
  */
 export function parseSourcePrefixes(text: string | undefined, mode?: unknown) {
-	if (parseMirrorSourceMode(mode) === "ghcr") return [sourcePrefix];
+	const sourceMode = parseMirrorSourceMode(mode);
+	if (sourceMode === "ghcr") return [sourcePrefix];
 	const prefixes = [...new Set((text ?? "").split(/[\s,]+/u).filter(Boolean))];
-	assert(prefixes.length <= 4 && prefixes.every((prefix) => prefixPattern.test(prefix)), "MIRROR_SOURCE_INVALID");
-	return prefixes.length ? prefixes : [sourcePrefix];
+	assert(prefixes.length <= configuredSourceModes.length && prefixes.every((prefix) => prefixPattern.test(prefix)), "MIRROR_SOURCE_INVALID");
+	if (sourceMode === "configured") return prefixes.length ? prefixes : [sourcePrefix];
+	const selected = prefixes[configuredSourceModes.indexOf(sourceMode)];
+	assert(selected !== undefined, "MIRROR_SOURCE_INVALID");
+	return [selected];
 }
 
 type ReportImage = (name: string, status: "processing" | MirrorResult["status"], durationSeconds: number) => void;

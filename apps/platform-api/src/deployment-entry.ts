@@ -610,6 +610,7 @@ export function createDeploymentOperationsApp(
 	recoveryStore: import("./assembly.js").PlatformApiAssembly["sessionComputeRecovery"],
 	readOrdinaryDeploymentState?: import("./assembly.js").PlatformApiAssembly["readOrdinaryDeploymentState"],
 	readOrdinaryWorkerCapacity?: import("./assembly.js").PlatformApiAssembly["readOrdinaryWorkerCapacity"],
+	readWorkerNetworkMounts?: import("./assembly.js").PlatformApiAssembly["readWorkerNetworkMounts"],
 ) {
 	const publication = assembleStandardTemplateReleaseApp();
 	const ordinary =
@@ -622,6 +623,10 @@ export function createDeploymentOperationsApp(
 							process.env.AGENT_INFRA_ORDINARY_READBACK_INSTALLATION ?? "",
 						),
 						apiPodUid: process.env.PLATFORM_SESSION_RECOVERY_WRITER_POD_UID,
+						manifestRevision: process.env
+							.AGENT_INFRA_NETWORK_MOUNTS_MANIFEST_REVISION
+							? Number(process.env.AGENT_INFRA_NETWORK_MOUNTS_MANIFEST_REVISION)
+							: undefined,
 					}),
 					{
 						readPlatform: readOrdinaryDeploymentState,
@@ -635,6 +640,7 @@ export function createDeploymentOperationsApp(
 								)
 								.catch(() => null),
 						readWorkers: readOrdinaryWorkerCapacity,
+						readNetworkMounts: readWorkerNetworkMounts,
 					},
 				)
 			: undefined;

@@ -47,8 +47,9 @@ const fixturePassword = "fixture-private-password";
 const fixtureError = "fixture-private-error-body";
 const repo = `/v2/${privatePath}/${imageName}`;
 
-async function registry(t, route) {
+async function registry(t, route, observe = () => {}) {
 	const server = createServer((request, response) => {
+		observe(request);
 		const url = new URL(request.url, "http://localhost");
 		if (url.pathname === "/v2/") return response.end("{}");
 		request.resume();
@@ -113,26 +114,28 @@ function destinationRegistry(t, intercept = () => false) {
 	});
 }
 
-async function copy(t, sources, target, preload) {
+async function copy(t, sources, target, preload, selection) {
 	const directory = await mkdtemp(join(tmpdir(), "image-mirror-crane-"));
 	t.after(() => rm(directory, { recursive: true, force: true }));
 	const plan = join(directory, "plan.json");
 	const receiptPath = join(directory, "receipt.json");
 	const summaryPath = join(directory, "summary.md");
-	await writeFile(
-		plan,
-		JSON.stringify({
-			schemaVersion: 1,
-			status: "planned",
-			images: [
-				{
-					name: imageName,
-					digest: imageDigest,
-					source: `ghcr.io/agoraio-extensions/agent-infra/${imageName}@${imageDigest}`,
-				},
-			],
-		}),
-	);
+	const digest = selection?.digest ?? imageDigest;
+	const reference = `ghcr.io/agoraio-extensions/agent-infra/${imageName}@${digest}`;
+	if (selection) {
+		await execute(process.execPath, [cli, "plan", plan], {
+			env: { MIRROR_REFERENCES: reference, MIRROR_SOURCE_MODE: selection.mode },
+		});
+	} else {
+		await writeFile(
+			plan,
+			JSON.stringify({
+				schemaVersion: 1,
+				status: "planned",
+				images: [{ name: imageName, digest, source: reference }],
+			}),
+		);
+	}
 	const args = [cli, "copy", plan, receiptPath];
 	if (preload) {
 		const preloadPath = join(directory, "clock.mjs");
@@ -215,6 +218,161 @@ test("pinned crane attributes a source layer disconnect independently of a later
 				row.phase === "readback" &&
 				row.status === "succeeded" &&
 				row.object === imageDigest,
+		),
+	);
+});
+
+test("pinned crane backfills one selected source and transfers only the missing layer", {
+	skip: !crane,
+}, async (t) => {
+	assert.equal((await execute(crane, ["version"])).stdout.trim(), "0.22.1");
+	const existing = Buffer.from("synthetic-existing-layer");
+	const existingDigest = sha256(existing);
+	const parsed = JSON.parse(manifest);
+	parsed.layers.unshift({
+		...parsed.layers[0],
+		digest: existingDigest,
+		size: existing.length,
+	});
+	const manifestBytes = JSON.stringify(parsed, null, 2);
+	const digest = sha256(manifestBytes);
+	const tagPath = `${repo}/manifests/sha256-${digest.slice(7)}`;
+	const digestPath = `${repo}/manifests/${digest}`;
+	const uploadPath = `${repo}/blobs/uploads/${uploadID}`;
+	const firstRequests = [];
+	const unused = await registry(
+		t,
+		(_request, response) => response.writeHead(403).end(fixtureError),
+		(request) => firstRequests.push(request.url),
+	);
+	const sourceBlobGets = [];
+	const second = await registry(t, (request, response, { pathname }) => {
+		if (pathname === digestPath) {
+			response.writeHead(200, {
+				"Content-Type": mediaType,
+				"Docker-Content-Digest": digest,
+			});
+			return response.end(manifestBytes);
+		}
+		if (pathname.startsWith(`${repo}/blobs/`) && request.method === "GET") {
+			const object = pathname.split("/").at(-1);
+			sourceBlobGets.push(object);
+			if (object === configDigest) return response.end(config);
+			if (object === layerDigest) return response.end(layer);
+		}
+		response.writeHead(404).end();
+	});
+	const uploads = [];
+	const blobCommits = [];
+	let committedManifest;
+	let readBack = false;
+	const target = await registry(t, (request, response, url) => {
+		const { pathname } = url;
+		if (
+			request.method === "HEAD" &&
+			[existingDigest, configDigest].some(
+				(object) => pathname === `${repo}/blobs/${object}`,
+			)
+		)
+			return response.end();
+		if (request.method === "POST" && pathname === `${repo}/blobs/uploads/`)
+			return response.writeHead(202, { Location: uploadPath }).end();
+		if (request.method === "PATCH" && pathname === uploadPath) {
+			request.on("data", (chunk) => uploads.push(chunk));
+			return request.on("end", () =>
+				response.writeHead(202, { Location: uploadPath }).end(),
+			);
+		}
+		if (request.method === "PUT" && pathname === uploadPath) {
+			blobCommits.push(url.searchParams.get("digest"));
+			return response.writeHead(201).end();
+		}
+		if (request.method === "PUT" && pathname === tagPath) {
+			const chunks = [];
+			request.on("data", (chunk) => chunks.push(chunk));
+			return request.on("end", () => {
+				committedManifest = Buffer.concat(chunks);
+				response.writeHead(201).end();
+			});
+		}
+		if (pathname === digestPath && committedManifest) {
+			if (request.method === "GET") readBack = true;
+			response.writeHead(200, {
+				"Content-Type": mediaType,
+				"Docker-Content-Digest": sha256(committedManifest),
+			});
+			return response.end(committedManifest);
+		}
+		response.writeHead(404).end();
+	});
+	const { code, receipt, diagnostics, rows } = await copy(
+		t,
+		[unused, unused, second],
+		target,
+		undefined,
+		{ mode: "configured-2", digest },
+	);
+	assert.equal(code, 0);
+	assert.equal(receipt.status, "passed");
+	assert.equal(receipt.sourceMode, "configured-2");
+	assert.equal(receipt.images[0].status, "copied");
+	assert.equal(rows.at(-1).sourceMode, "configured-2");
+	assert.deepEqual(firstRequests, []);
+	assert.deepEqual(
+		new Set(sourceBlobGets),
+		new Set([configDigest, layerDigest]),
+	);
+	assert.deepEqual(blobCommits, [layerDigest]);
+	assert.deepEqual(Buffer.concat(uploads), layer);
+	assert.deepEqual(committedManifest, Buffer.from(manifestBytes));
+	assert.equal(readBack, true);
+	assert.ok(
+		diagnostics.some(
+			({ source, phase, status, object }) =>
+				source === 1 &&
+				phase === "readback" &&
+				status === "succeeded" &&
+				object === digest,
+		),
+	);
+	const pinned = `${target}/${privatePath}/${imageName}@${digest}`;
+	assert.equal(
+		(await execute(crane, ["digest", pinned])).stdout.trim(),
+		digest,
+	);
+});
+
+test("pinned crane stops when the selected source fails without reading another source", {
+	skip: !crane,
+}, async (t) => {
+	const requests = [];
+	const unused = await registry(
+		t,
+		(_request, response) => response.writeHead(403).end(fixtureError),
+		(request) => requests.push(request.url),
+	);
+	const second = await sourceRegistry(t, (_request, response) => {
+		response.writeHead(403).end(fixtureError);
+	});
+	const target = await destinationRegistry(t);
+	const { code, receipt, diagnostics } = await copy(
+		t,
+		[unused, second, unused],
+		target,
+		undefined,
+		{ mode: "configured-2" },
+	);
+	assert.equal(code, 1);
+	assert.equal(receipt.status, "failed");
+	assert.equal(receipt.sourceMode, "configured-2");
+	assert.deepEqual(requests, []);
+	assert.ok(
+		diagnostics.some(
+			({ source, side, status, object }) =>
+				source === 1 &&
+				side === "source" &&
+				status === "failed" &&
+				object === layerDigest,
 		),
 	);
 });
@@ -312,6 +470,12 @@ test("pinned crane reports a successful commit separately from a failed digest r
 	skip: !crane,
 }, async (t) => {
 	const source = await sourceRegistry(t);
+	const requests = [];
+	const unused = await registry(
+		t,
+		(_request, response) => response.writeHead(403).end(fixtureError),
+		(request) => requests.push(request.url),
+	);
 	let readbacks = 0;
 	const target = await destinationRegistry(
 		t,
@@ -327,7 +491,16 @@ test("pinned crane reports a successful commit separately from a failed digest r
 			return true;
 		},
 	);
-	const { code, receipt, diagnostics } = await copy(t, [source], target);
+	const { code, receipt, diagnostics } = await copy(
+		t,
+		[unused, source],
+		target,
+		undefined,
+		{ mode: "configured-2" },
+	);
+	assert.deepEqual(requests, []);
+	assert.equal(receipt.status, "failed");
+	assert.equal(receipt.sourceMode, "configured-2");
 	assert.equal(readbacks, 1);
 	assert.equal(code, 1);
 	assert.equal(receipt.images[0].reason, "MIRROR_DIGEST_MISMATCH");

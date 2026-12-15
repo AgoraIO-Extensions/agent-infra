@@ -1,5 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import { ordinaryReadbackAudienceV1 } from "@agent-infra/contracts/pilot";
+import {
+	type WorkerNetworkMountV1,
+	workerNetworkMountSetSha256V1,
+} from "@agent-infra/platform-core";
 import { Hono } from "hono";
 import {
 	createRemoteJWKSet,
@@ -45,6 +50,7 @@ const respondingTarget = installedTarget
 	.extend({
 		apiPodUid: z.uuid(),
 		workerReplicas: z.number().int().min(1).max(64),
+		manifestRevision: z.number().int().positive().optional(),
 	});
 const requestBinding = {
 	schemaVersion: z.literal(1),
@@ -58,18 +64,35 @@ const requestBinding = {
 		.strictObject({ apiPodUid: z.uuid(), nonce: z.uuid() })
 		.optional(),
 };
-const requestSchema = z.discriminatedUnion("purpose", [
+const digestSchema = z.string().regex(/^[a-f0-9]{64}$/u);
+const candidateSchema = z.strictObject({
+	sourceSha: sha,
+	version: z
+		.string()
+		.regex(/^v\d+\.\d+\.\d+$/u)
+		.optional(),
+	renderSha256: digestSchema,
+});
+const historyManifest = z.strictObject({
+	revision: z.number().int().positive(),
+	sha256: digestSchema,
+});
+const networkBinding = {
+	...requestBinding,
+	purpose: z.literal("network-mounts"),
+	deploymentCommit: sha,
+	executorTree: sha,
+	history: historyManifest,
+	liveManifestSha256: digestSchema,
+	workerSetSha256: digestSchema,
+	inventorySha256: digestSchema,
+	recovery: historyManifest,
+};
+const requestSchema = z.union([
 	z.strictObject({
 		...requestBinding,
 		purpose: z.literal("gate"),
-		candidate: z.strictObject({
-			sourceSha: sha,
-			version: z
-				.string()
-				.regex(/^v\d+\.\d+\.\d+$/u)
-				.optional(),
-			renderSha256: z.string().regex(/^[a-f0-9]{64}$/u),
-		}),
+		candidate: candidateSchema,
 	}),
 	z.strictObject({
 		...requestBinding,
@@ -79,6 +102,17 @@ const requestSchema = z.discriminatedUnion("purpose", [
 			.min(1)
 			.max(64)
 			.refine((uids) => new Set(uids).size === uids.length),
+	}),
+	z.strictObject({
+		...networkBinding,
+		command: z.enum(["deploy", "diff"]),
+		direction: z.enum(["upgrade", "atomic-recovery"]),
+		candidate: candidateSchema,
+	}),
+	z.strictObject({
+		...networkBinding,
+		command: z.literal("rollback"),
+		direction: z.literal("rollback"),
 	}),
 ]);
 
@@ -149,6 +183,18 @@ export function createOrdinaryProductionReadbackApp(
 			replicas: number,
 			signal: AbortSignal,
 		) => Promise<Array<{ uid: string; capacitySha256: string }>>;
+		readNetworkMounts?: (
+			namespaceUid: string,
+			signal: AbortSignal,
+		) => Promise<
+			Array<{
+				uid: string;
+				processId: string;
+				storeId: string;
+				mount: WorkerNetworkMountV1;
+				observedAt: number;
+			}>
+		>;
 		keys?: JWTVerifyGetKey;
 		verifyNativeBinding?: typeof verifyOrdinaryNativeBinding;
 	},
@@ -205,15 +251,23 @@ export function createOrdinaryProductionReadbackApp(
 			const {
 				apiPodUid,
 				workerReplicas: _workerReplicas,
+				manifestRevision: installedManifestRevision,
 				...installation
 			} = target;
 			if (
 				manifestRevision > revision ||
-				!isDeepStrictEqual(requested, installation)
+				!isDeepStrictEqual(requested, installation) ||
+				(query.purpose === "network-mounts" &&
+					(!input.readNetworkMounts ||
+						installedManifestRevision !== manifestRevision ||
+						query.history.revision < revision ||
+						query.recovery.revision > query.history.revision ||
+						(query.command === "rollback" &&
+							query.recovery.revision === query.history.revision)))
 			)
 				return reject({ reason: "installation_mismatch" });
 			requestSha256 = createHash("sha256").update(body).digest("hex");
-			const audience = `agent-infra:ordinary-production-readback:v1:${requestSha256}`;
+			const audience = ordinaryReadbackAudienceV1(query.purpose, requestSha256);
 			const { payload } = await jwtVerify(
 				bearer.slice(7),
 				input.keys ?? productionKeys,
@@ -307,10 +361,63 @@ export function createOrdinaryProductionReadbackApp(
 				request.signal,
 				AbortSignal.timeout(8_000),
 			]);
-			const nativeBinding = await (
+			const authorization = await (
 				input.verifyNativeBinding ?? verifyOrdinaryNativeBinding
 			)(query, nativeJob, signal);
-			if (nativeBinding !== true) return reject(nativeBinding);
+			if (authorization !== true && "reason" in authorization)
+				return reject(authorization);
+			if (query.purpose === "network-mounts") {
+				const mounts = await input.readNetworkMounts!(
+					target.namespaceUid,
+					signal,
+				);
+				const workerSetSha256 = workerNetworkMountSetSha256V1(mounts);
+				if (
+					workerSetSha256 !== query.workerSetSha256 ||
+					mounts.length === 0 ||
+					mounts.length > 64 ||
+					new Set(mounts.map(({ uid }) => uid)).size !== mounts.length
+				)
+					return context.json(unavailable, 403);
+				const observedAt = Math.min(...mounts.map((mount) => mount.observedAt));
+				const now = Date.now();
+				if (
+					!Number.isSafeInteger(observedAt) ||
+					observedAt > now + 1_000 ||
+					observedAt < now - 6_000
+				)
+					return context.json(unavailable, 503);
+				signal.throwIfAborted();
+				if (
+					!isDeepStrictEqual(target, respondingTarget.parse(readInstallation()))
+				)
+					return context.json(unavailable, 503);
+				const processes = mounts.map(({ uid, processId, storeId }) => [
+					uid,
+					processId,
+					storeId,
+				]);
+				processes.sort(([left], [right]) => left!.localeCompare(right!));
+				const processesSha256 = createHash("sha256")
+					.update(JSON.stringify(processes))
+					.digest("hex");
+				if (
+					query.phase === "apply" &&
+					(typeof authorization !== "object" ||
+						authorization.processesSha256 !== processesSha256)
+				)
+					return context.json(unavailable, 403);
+				return context.json({
+					schemaVersion: 1,
+					requestSha256,
+					apiPodUid: target.apiPodUid,
+					networkMounts: {
+						workerSetSha256,
+						processesSha256,
+						observedAt,
+					},
+				});
+			}
 			let proof:
 				| { workers: Array<{ uid: string; capacitySha256: string }> }
 				| {

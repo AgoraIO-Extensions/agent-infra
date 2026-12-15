@@ -25,6 +25,7 @@ import {
 	assertCodexTrialNetworkConfiguration,
 	assertSessionEciAdmissionRenderedV1,
 	atomicRolloutPeerV1,
+	collectNetworkPolicyObservedV1,
 	deriveNetworkPolicyDeploymentConfigV1,
 	eciPlacementFieldsV1,
 	labelsSatisfySelectorV1,
@@ -106,6 +107,114 @@ const controller = (kind, name, n, spec, extra = {}) => ({
 const render = (
 	placementValue = { architecture: "amd64", legacyUnplaced: "reject" },
 ) => renderedEnforcementManifest("agent-infra", placementValue);
+
+test("protected source inventory proves all current Worker mounts without invoking kubectl exec", () => {
+	const namespace = "agent-infra";
+	const rendered = renderedWorkloadPlacementV1(
+		renderedEnforcementManifest(namespace, {
+			architecture: "amd64",
+			legacyUnplaced: "reject",
+			compute: "acs",
+		}),
+		namespace,
+	);
+	rendered.worker.spec.template.spec.containers[0].env.push({
+		name: "AGENT_INFRA_NETWORK_MOUNTS_MANIFEST_REVISION",
+		value: "125",
+	});
+	const controller = (kind, name, id) => ({
+		kind,
+		name,
+		uid: uid(id),
+		controller: true,
+	});
+	const metadata = (name, id, ownerReferences) => ({
+		namespace,
+		name,
+		uid: uid(id),
+		ownerReferences,
+	});
+	const deployment = {
+		...rendered.worker,
+		metadata: metadata("agent-infra-worker", 21),
+	};
+	const replica = {
+		kind: "ReplicaSet",
+		metadata: metadata("worker-rs", 22, [
+			controller("Deployment", "agent-infra-worker", 21),
+		]),
+		spec: deployment.spec,
+	};
+	const worker = (number) => ({
+		kind: "Pod",
+		metadata: {
+			...metadata("worker-" + number, number, [
+				controller("ReplicaSet", "worker-rs", 22),
+			]),
+			creationTimestamp: at(0),
+		},
+		spec: replica.spec.template.spec,
+		status: {
+			phase: "Running",
+			containerStatuses: [
+				{
+					name: "platform-worker",
+					imageID: replica.spec.template.spec.containers[0].image,
+					containerID: "containerd://" + String(number).padStart(64, "0"),
+					restartCount: 0,
+					state: { running: { startedAt: at(0) } },
+				},
+			],
+		},
+	});
+	const pods = [worker(23), worker(24)];
+	const content = "synthetic-config-sentinel";
+	const secret = {
+		metadata: {
+			...metadata("np-gate-worker-config", 25),
+			creationTimestamp: at(1),
+			resourceVersion: "1",
+		},
+		immutable: true,
+		data: { "configuration.mjs": Buffer.from(content).toString("base64") },
+	};
+	const calls = [];
+	const kube = ([verb, resource, name]) => {
+		calls.push(verb);
+		assert.equal(verb, "get");
+		if (resource === "namespace")
+			return JSON.stringify({ metadata: { name, uid: uid(100) } });
+		if (resource.startsWith("validatingadmissionpolic")) return "";
+		if (resource === "secret") return JSON.stringify(secret);
+		return JSON.stringify({
+			items:
+				resource === "pods,deployments,replicasets"
+					? [deployment, replica, ...pods]
+					: [],
+		});
+	};
+	const collect = () =>
+		collectNetworkPolicyObservedV1(
+			namespace,
+			kube,
+			rendered,
+			true,
+			undefined,
+			true,
+		);
+	const observations = collect().mountFacts;
+	assert.deepEqual(
+		observations.map(({ uid }) => uid),
+		[uid(23), uid(24)],
+	);
+	assert.deepEqual(observations[0].files, {
+		"configuration.mjs": createHash("sha256").update(content).digest("hex"),
+	});
+	assert(!JSON.stringify(observations).includes(content));
+	pods[1].metadata.ownerReferences[0].uid = uid(999);
+	assert.throws(collect, { code: "ACS_WORKER_MOUNT_UNPROVEN" });
+	assert(!calls.includes("exec"));
+});
 
 /** Recompute everything the evidence producer derives from the deployment configuration. */
 function resign(f) {
@@ -3048,6 +3157,7 @@ test("published historical Workers pass explicit and atomic rollback without a D
 	const probe = "deploy/ack/networkpolicy-probe.mjs";
 	const real = [
 		gate,
+		"deploy/ack/worker-network-source.ts",
 		probe,
 		"deploy/ack/networkpolicy-evidence.ts",
 		"deploy/ack/preview-agent-admission.ts",
@@ -3057,6 +3167,7 @@ test("published historical Workers pass explicit and atomic rollback without a D
 		policy,
 		"packages/platform-core/src/maintenance-network-evidence.ts",
 		"apps/platform-worker/Dockerfile",
+		"scripts/split-pnpm-deployment.mjs",
 		"apps/platform-worker/package.json",
 		"apps/platform-worker/tsdown.config.ts",
 		"apps/platform-worker/src/workload-network.ts",
@@ -3112,15 +3223,6 @@ test("published historical Workers pass explicit and atomic rollback without a D
 		await mkdir(join(verifier, file, ".."), { recursive: true });
 		await copyFile(join(root, file), join(verifier, file));
 	}
-	// Keep this fixture's Worker caller unaudited whatever the real tree registers.
-	const unauditedCaller = join(
-		verifier,
-		"apps/platform-worker/src/workload-public-route.ts",
-	);
-	await writeFile(
-		unauditedCaller,
-		`${await readFile(unauditedCaller, "utf8")}\n// test-only unaudited Worker caller\n`,
-	);
 	for (const file of [
 		"node_modules",
 		"deploy/ack/chart/files/worker-network-fields.mjs",
@@ -3164,7 +3266,13 @@ test("published historical Workers pass explicit and atomic rollback without a D
 	const old = commit();
 	await writeFile(buildConfig, currentBuild);
 	await writeFile(join(verifier, companionPath), published);
-	await writeFile(join(verifier, "README.md"), "next release");
+	// A real change to a mapped startup file outside the policy path.
+	const entry = join(verifier, "apps/platform-worker/src/deployment-entry.ts");
+	const oldEntry = await readFile(entry, "utf8");
+	await writeFile(
+		entry,
+		oldEntry + "\nexport function readUnrelatedCapacity() { return 42; }\n",
+	);
 	const current = commit();
 	const digests = {
 		[old]: "sha256:" + "b".repeat(64),
@@ -3306,6 +3414,7 @@ test("published historical Workers pass explicit and atomic rollback without a D
 	await stub(
 		"docker",
 		"fs.appendFileSync(process.env.TEST_DOCKER_LOG,'called\\n');" +
+			"if(process.env.TEST_DIFFERENT_TEMPLATES){process.stdout.write('{}');process.exit(0);}" +
 			"if(process.env.TEST_RENDERER_AVAILABLE) {" +
 			"const args=a.slice(a.indexOf('--input-type=module'));" +
 			"if(!a.includes('--network=none')||!a.includes('--read-only')||args.length!==3)process.exit(3);" +
@@ -3344,6 +3453,13 @@ if(process.env.TEST_PROBE_REPLIES) {
 	const reply=JSON.parse(fs.readFileSync(process.env.TEST_PROBE_REPLIES))[JSON.stringify(a.slice(i))];
 	if(reply!==undefined) { process.stdout.write(reply); process.exit(0); }
 }
+if(process.env.TEST_MOUNTS_NATIVE) {
+	const facts=JSON.parse(fs.readFileSync(process.env.TEST_MOUNTS_NATIVE));
+	if(a.includes("exec")) { fs.appendFileSync(process.env.TEST_MOUNTS_CALLS, "exec\\n"); process.exit(1); }
+	if(a[i+1]==="pods,deployments,replicasets") { console.log(JSON.stringify({items:facts.workers})); process.exit(0); }
+	if(a[i+1]==="secret" && a[i+2]==="np-gate-worker-config") { console.log(JSON.stringify(facts.secret)); process.exit(0); }
+}
+
 if(process.env.TEST_ACTIVE_WORKER){
 if(a[i+1]==="pods,deployments,replicasets") {
 	const worker=${JSON.stringify(activeWorker)};
@@ -3357,6 +3473,10 @@ if(r) console.log(JSON.stringify(r)); else if(!a.includes("--ignore-not-found"))
 	await stub(
 		"helm",
 		`if(process.env.TEST_PUBLICATION_LOOKUP_LOG)fs.appendFileSync(process.env.TEST_PUBLICATION_LOOKUP_LOG,'helm\\n');
+if(process.env.TEST_MOUNTS_ARCHIVE && a[0]==="get" && a[1]==="manifest") {
+	if(a[a.indexOf("--revision")+1]!=="1") process.exit(1);
+	process.stdout.write(fs.readFileSync(process.env.TEST_MOUNTS_ARCHIVE)); process.exit(0);
+}
 if(process.env.TEST_HISTORY_DENIED)process.exit(1);
 if(a.slice(0,5).join(" ")!=="get values agent-infra -n "+(process.env.TEST_HISTORY_NAMESPACE||"agent-infra"))process.exit(1);
 if(process.env.TEST_HISTORY_UNKNOWN){console.log("{}");process.exit(0)}
@@ -3496,7 +3616,9 @@ else process.exit(1);`,
 			},
 			"--production-ordinary",
 		);
-	const ordinaryPassed = ordinary();
+	const ordinaryPassed = ordinary({
+		AGENT_INFRA_PRODUCTION_IDENTITY: "direct-oidc",
+	});
 	assert.equal(ordinaryPassed.status, 0, ordinaryPassed.stderr);
 	assert.equal(JSON.parse(ordinaryPassed.stdout).status, "passed");
 	assert.equal(
@@ -3505,6 +3627,173 @@ else process.exit(1);`,
 			.update(await readFile(paths[0].chart))
 			.digest("hex"),
 	);
+	const scopedWithoutProof = verify(1, true, {
+		AGENT_INFRA_PRODUCTION_IDENTITY: "service-account",
+		TEST_HISTORY_NAMESPACE: "agent-infra-helm-history",
+	});
+	assert.equal(scopedWithoutProof.status, 2);
+	assert.equal(
+		JSON.parse(scopedWithoutProof.stderr).code,
+		"ACS_WORKER_MOUNT_UNPROVEN",
+	);
+
+	await t.test(
+		"dedicated gate binds its active archive and rejects drift after proof",
+		async () => {
+			const nativeFile = join(directory, "native-worker.json");
+			const archive = join(directory, "active-worker.yaml");
+			const calls = join(directory, "mount-proof-calls.log");
+			const preload = join(directory, "mounts-transport.mjs");
+			const deployed = structuredClone(activeWorker);
+			Object.assign(deployed.metadata, { namespace, uid: uid(80) });
+			deployed.spec.replicas = 1;
+			deployed.spec.template.spec.containers[0].env.push({
+				name: "AGENT_INFRA_NETWORK_MOUNTS_MANIFEST_REVISION",
+				value: "1",
+			});
+			const scopedSecret = structuredClone(activeSecret);
+			scopedSecret.immutable = true;
+			Object.assign(scopedSecret.metadata, {
+				uid: uid(83),
+				creationTimestamp: at(2),
+			});
+			const own = (kind, name, id) => ({
+				kind,
+				name,
+				uid: uid(id),
+				controller: true,
+			});
+			const rs = {
+				kind: "ReplicaSet",
+				spec: deployed.spec,
+				metadata: {
+					namespace,
+					name: "worker-verified",
+					uid: uid(81),
+					ownerReferences: [own("Deployment", deployed.metadata.name, 80)],
+				},
+			};
+			const image = deployed.spec.template.spec.containers[0].image;
+			const pod = {
+				kind: "Pod",
+				spec: deployed.spec.template.spec,
+				metadata: {
+					namespace,
+					name: "worker-verified-mount",
+					uid: uid(82),
+					creationTimestamp: at(1),
+					ownerReferences: [own("ReplicaSet", rs.metadata.name, 81)],
+				},
+				status: {
+					phase: "Running",
+					containerStatuses: [
+						{
+							name: "platform-worker",
+							imageID: image,
+							containerID: "containerd://" + "a".repeat(64),
+							restartCount: 0,
+							state: { running: { startedAt: at(1) } },
+						},
+					],
+				},
+			};
+			await writeFile(
+				nativeFile,
+				JSON.stringify({ workers: [deployed, rs, pod], secret: scopedSecret }),
+			);
+			await writeFile(
+				archive,
+				[deployed, scopedSecret]
+					.map((document) => stringify(document))
+					.join("---\n"),
+			);
+			await writeFile(
+				preload,
+				`
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { appendFileSync, readFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+const child = process.getBuiltinModule("node:child_process");
+const exec = child.execFileSync;
+const hash = bytes => createHash("sha256").update(bytes).digest("hex");
+child.execFileSync = function(command, args, options) {
+	if (command !== process.execPath || args[1] !== "network-mounts") return exec(command, args, options);
+	const input = JSON.parse(options.input);
+	assert.equal(input.primarySha256, hash(readFileSync(process.env.ACK_RENDERED_MANIFEST_FILE)));
+	assert.equal(input.peerSha256, hash(readFileSync(process.env.ACK_ATOMIC_PEER_MANIFEST_FILE)));
+	assert.equal(input.workers.length, 1);
+	assert.equal(input.workers[0].mount.manifestRevision, 1);
+	assert.equal(input.workers[0].mount.sourceSha, ${JSON.stringify(old)});
+	assert.equal(input.workers[0].mount.files["configuration.mjs"],
+		hash(Buffer.from(JSON.parse(readFileSync(process.env.TEST_MOUNTS_NATIVE)).secret.data["configuration.mjs"], "base64")));
+	appendFileSync(process.env.TEST_MOUNTS_CALLS, input.direction + "\\n");
+	if (process.env.TEST_MOUNTS_DRIFT) appendFileSync(process.env.ACK_RENDERED_MANIFEST_FILE, "# synthetic drift\\n");
+	return JSON.stringify({ observedAt: Date.now() });
+};
+syncBuiltinESMExports();
+`,
+			);
+			const run = (direction, extra = {}) =>
+				verify(direction === "upgrade" ? 1 : 0, true, {
+					AGENT_INFRA_PRODUCTION_IDENTITY: "service-account",
+					ACK_NETWORK_MOUNTS_DIRECTION: direction,
+					TEST_HISTORY_NAMESPACE: "agent-infra-helm-history",
+					NODE_OPTIONS: "--import=" + preload,
+					TEST_MOUNTS_NATIVE: nativeFile,
+					TEST_MOUNTS_ARCHIVE: archive,
+					TEST_MOUNTS_CALLS: calls,
+					...extra,
+				});
+			for (const direction of ["upgrade", "atomic-recovery", "rollback"]) {
+				const admitted = run(direction);
+				assert.equal(admitted.status, 0, admitted.stderr);
+			}
+			assert.equal(
+				await readFile(calls, "utf8"),
+				"upgrade\natomic-recovery\nrollback\n",
+			);
+			const originalNative = await readFile(nativeFile);
+			const renamedDeployment = structuredClone(deployed);
+			renamedDeployment.metadata.name = "fixture-other-deployment";
+			const renamedOwner = structuredClone(rs);
+			renamedOwner.metadata.ownerReferences[0].name =
+				renamedDeployment.metadata.name;
+			await writeFile(
+				nativeFile,
+				JSON.stringify({
+					workers: [renamedDeployment, renamedOwner, pod],
+					secret: scopedSecret,
+				}),
+			);
+			try {
+				const before = await readFile(calls, "utf8");
+				for (const direction of ["upgrade", "atomic-recovery", "rollback"]) {
+					const rejected = run(direction);
+					assert.equal(rejected.status, 2, direction);
+					assert.equal(
+						JSON.parse(rejected.stderr).code,
+						"ACS_WORKER_MOUNT_UNPROVEN",
+						direction,
+					);
+				}
+				assert.equal(await readFile(calls, "utf8"), before);
+			} finally {
+				await writeFile(nativeFile, originalNative);
+			}
+			const before = await readFile(paths[1].chart);
+			try {
+				const drifted = run("upgrade", { TEST_MOUNTS_DRIFT: "1" });
+				assert.equal(
+					JSON.parse(drifted.stderr).code,
+					"ACS_WORKER_MOUNT_UNPROVEN",
+				);
+			} finally {
+				await writeFile(paths[1].chart, before);
+			}
+		},
+	);
+
 	for (const tree of ["", "0".repeat(40)]) {
 		assert.equal(
 			JSON.parse(
@@ -3539,7 +3828,10 @@ else process.exit(1);`,
 	const callerSource = await readFile(executorPolicy, "utf8");
 	await writeFile(
 		executorPolicy,
-		callerSource + "\n// executor caller drift\n",
+		callerSource.replace(
+			"workerSelector: policy.workerSelector,",
+			"workerSelector: policy.platformApiSelector,",
+		),
 	);
 	commit();
 	const unreviewedApp = verify(1, true, {
@@ -3554,24 +3846,8 @@ else process.exit(1);`,
 	await t.test(
 		"probe assemble proves the frozen App and historical Worker against a newer executor",
 		async () => {
-			const fixtureTree = join(
-				root,
-				"tests/fixtures/networkpolicy-frozen-app-tree.txt",
-			);
-			const systemGit = execFileSync("which", ["git"], {
-				encoding: "utf8",
-			}).trim();
-			await stub(
-				"git",
-				`
-const refs=${JSON.stringify([old, current])};
-if(process.env.TEST_PROBE_REPLIES && a.includes("ls-tree") && refs.includes(a[a.indexOf("-r")+1])) {
-	process.stdout.write(fs.readFileSync(${JSON.stringify(fixtureTree)}));
-} else {
-	const result=require("node:child_process").spawnSync(${JSON.stringify(systemGit)},a,{stdio:"inherit"});
-	process.exit(result.status ?? 1);
-}`,
-			);
+			await writeFile(executorPolicy, callerSource + "\n// unrelated edit\n");
+			commit();
 			const world = cluster();
 			const historical = parseAllDocuments(manifest(old, rendered, false)).map(
 				(doc) => doc.toJS(),
@@ -3964,6 +4240,13 @@ if(process.env.TEST_PROBE_REPLIES && a.includes("ls-tree") && refs.includes(a[a.
 	const equivalentLibrary = verify(0, true, { TEST_RENDERER_AVAILABLE: "1" });
 	assert.equal(equivalentLibrary.status, 0, equivalentLibrary.stderr);
 	assert.match(await readFile(dockerLog, "utf8"), /called/);
+	const changedTemplates = verify(0, true, { TEST_DIFFERENT_TEMPLATES: "1" });
+	assert.equal(changedTemplates.status, 2);
+	assert.equal(
+		JSON.parse(changedTemplates.stderr).code,
+		"ACS_WORKER_SOURCE_UNPROVEN",
+	);
+	assert.equal(JSON.parse(changedTemplates.stderr).stage, "renderer-output");
 	const denied = verify(0, true);
 	assert.equal(denied.status, 2);
 	assert.doesNotMatch(denied.stderr, /private renderer detail/);
@@ -4007,52 +4290,6 @@ if(process.env.TEST_PROBE_REPLIES && a.includes("ls-tree") && refs.includes(a[a.
 	}
 });
 
-// #5532: the tree audited for 0e07b0f8..0c9b3767 stays registered as written.
-test("the audited Worker network mapping of 0c9b3767 stays registered", async () => {
-	const gate = await readFile(
-		new URL("../deploy/ack/networkpolicy-enforcement.mjs", import.meta.url),
-		"utf8",
-	);
-	const block = (start, end) => {
-		const index = gate.indexOf(start);
-		assert.ok(index >= 0, start);
-		return gate.slice(index, gate.indexOf(end, index));
-	};
-	const sources = block("const workerNetworkSources = [", "];")
-		.match(/"[^"]+"/g)
-		.map((value) => JSON.parse(value));
-	const registered = block(
-		"const historicalWorkerNetworkMappings = new Set([",
-		"]);",
-	)
-		.match(/"[a-f0-9]{64}"/g)
-		.map((value) => JSON.parse(value));
-	// The gate hashes the trimmed `git ls-tree -r <ref> -- <sources>` output.
-	const records = (
-		await readFile(
-			new URL(
-				"./fixtures/networkpolicy-worker-mapping-d6d681ed.txt",
-				import.meta.url,
-			),
-			"utf8",
-		)
-	).trim();
-	const entries = records.split("\n");
-	assert.ok(
-		entries.every((entry) => /^100644 blob [a-f0-9]{40}\t/u.test(entry)),
-	);
-	assert.deepEqual(
-		entries.map((entry) => entry.split("\t")[1]).toSorted(),
-		sources.toSorted(),
-	);
-	const mapping = createHash("sha256").update(records).digest("hex");
-	assert.equal(
-		mapping,
-		"d6d681ed8beff1619b2192df764e08a35a4a83438c815eb30af0504d499551d3",
-	);
-	assert.ok(registered.includes(mapping));
-});
-
 test("a headless executor archive must match the real release checkout and its own files", async (t) => {
 	const directory = await mkdtemp(join(tmpdir(), "ack-worker-release-"));
 	t.after(() => rm(directory, { recursive: true, force: true }));
@@ -4076,6 +4313,7 @@ test("a headless executor archive must match the real release checkout and its o
 	for (const path of [
 		"node_modules",
 		"packages",
+		"deploy/ack/worker-network-source.ts",
 		"deploy/ack/active-codex-trial.ts",
 		"deploy/ack/preview-agent-admission.ts",
 		"deploy/ack/private-input.ts",

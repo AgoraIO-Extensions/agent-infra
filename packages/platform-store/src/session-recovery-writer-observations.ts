@@ -3,6 +3,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import type {
 	SessionRecoveryConversationAdmissionsV1,
 	SessionRecoveryReserveWriterStateV1,
+	WorkerNetworkMountV1,
 } from "@agent-infra/platform-core";
 import type postgres from "./observed-postgres.js";
 
@@ -23,6 +24,7 @@ type Writer = {
 			leaseOwner?: never;
 			scopedConfigurationSha256?: never;
 			ordinaryCapacitySha256?: never;
+			readNetworkMount?: never;
 			ordinaryNamespaceUid?: never;
 			readOrdinaryRevision?: never;
 	  }
@@ -31,6 +33,7 @@ type Writer = {
 			leaseOwner: string;
 			scopedConfigurationSha256?: string;
 			ordinaryCapacitySha256?: string;
+			readNetworkMount?: () => WorkerNetworkMountV1 | undefined;
 			ordinaryNamespaceUid?: string;
 			readOrdinaryRevision?: () => Promise<number | null>;
 	  }
@@ -129,19 +132,20 @@ export function createSessionRecoveryWriterObserverV1(
 					}
 					requireCurrentAttempt();
 					const state = readState();
+					const mount = writer.readNetworkMount?.();
 					requireCurrentAttempt();
 					const rows = await tx`
 					with stamp as (select clock_timestamp() as at)
 					insert into platform.session_recovery_writer_observations as prior
 						(store_id, process_id, publication_id, pod_uid, component, lease_owner,
 						 configuration_sha256, scoped_configuration_sha256, ordinary_capacity_sha256, ordinary_namespace_uid, ordinary_revision, accepting, continuing,
-						 conversation_claims, conversation_admissions, reserve_state, sequence, last_at, expires_at)
+						 conversation_claims, conversation_admissions, reserve_state, worker_network_mount, sequence, last_at, expires_at)
 					select ${storeId}, ${writerProcessId}, ${attempt}, ${writer.podUid}, ${writer.component},
 						${writer.leaseOwner ?? null}, ${writer.configurationSha256}, ${writer.scopedConfigurationSha256 ?? null},
 						${writer.ordinaryCapacitySha256 ?? null}, ${writer.ordinaryNamespaceUid ?? null}, ${state.ordinaryRevision ?? null},
 						${state.accepting}, ${state.continuing}, ${state.conversationClaims ?? null}::text[],
 						${state.conversationAdmissions ? tx.json(state.conversationAdmissions) : null}::jsonb,
-						${state.reserveState ? tx.json(state.reserveState) : null}::jsonb, ${sequence.toString()}::bigint, stamp.at,
+						${state.reserveState ? tx.json(state.reserveState) : null}::jsonb, ${mount ? tx.json(mount) : null}::jsonb, ${sequence.toString()}::bigint, stamp.at,
 						stamp.at + (${observationLifetimeMs}::integer * interval '1 millisecond')
 					from stamp where ${previousSequence}::bigint = 0 or exists (
 						select 1 from platform.session_recovery_writer_observations where store_id = ${storeId})
@@ -151,6 +155,8 @@ export function createSessionRecoveryWriterObserverV1(
 						ordinary_revision = excluded.ordinary_revision,
 						conversation_claims = excluded.conversation_claims, conversation_admissions = excluded.conversation_admissions,
 						reserve_state = excluded.reserve_state,
+						worker_network_mount = excluded.worker_network_mount,
+						worker_network_mount_previous_at = case when ${previousSequence}::bigint = 0 or prior.worker_network_mount is distinct from excluded.worker_network_mount then null else prior.last_at end,
 						previous_at = case when ${previousSequence}::bigint = 0 then null else prior.last_at end,
 						ordinary_previous_at = case when ${previousSequence}::bigint = 0 or prior.ordinary_revision is distinct from excluded.ordinary_revision then null else prior.last_at end,
 						last_at = excluded.last_at, expires_at = excluded.expires_at

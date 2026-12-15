@@ -31,8 +31,8 @@ function fixture({
 	const bin = join(root, "bin");
 	const cache = join(root, "image-cache");
 	mkdirSync(cache);
-	const requests = join(root, "requests");
-	writeFileSync(requests, "");
+	const events = join(root, "events");
+	writeFileSync(events, "");
 	// Relocate the immutable image path inside the isolated fixture, with no
 	// environment override on the production installer.
 	const installer = join(root, ".github/scripts/install-mirror-tools.sh");
@@ -76,74 +76,87 @@ function fixture({
 		}
 	}
 	const stub = (name, body) => {
-		writeFileSync(join(bin, name), `#!/usr/bin/env node\n${body}`);
-		chmodSync(join(bin, name), 0o755);
+		writeFileSync(join(bin, name), `#!/bin/sh\n${body}`, { mode: 0o755 });
 	};
 	stub(
 		"curl",
-		`
-const fs=require('node:fs');const a=process.argv.slice(2);
-const url=a.find(x=>x.startsWith('https://'));
-const name=url==='https://api.github.com/repos/cli/cli/releases/assets/761188566'?'gh':url==='https://api.github.com/repos/google/go-containerregistry/releases/assets/543544389'?'crane':undefined;
-if(!name)process.exit(9);
-fs.appendFileSync(${JSON.stringify(requests)}, name+'\\n');
-const option = (key) => a.includes(key) ? a[a.indexOf(key) + 1] : undefined;
-for (const [key, value] of [['--connect-timeout','10'], ['--max-time','240'], ['--speed-limit','1024'], ['--speed-time','20']]) {
-  if (option(key) !== value) process.exit(10);
-}
-if (!a.includes('--continue-at') || option('--continue-at') !== '-') process.exit(10);
-if (a[0] !== '--disable' || !a.includes('--no-show-error')) process.exit(10);
-const output = a[a.indexOf('--output') + 1];
-const payload = fs.readFileSync(${JSON.stringify(root)}+'/'+name+'.tgz');
-const stateFile = ${JSON.stringify(root)}+'/'+name+'.attempt';
-const attempt = fs.existsSync(stateFile) ? Number(fs.readFileSync(stateFile, 'utf8')) : 0;
-if(${downloadFails}){
-  fs.writeFileSync(output, "synthetic-private-tool-download");
-  process.stderr.write("synthetic-private-tool-download\\n");
-  process.exit(28);
-}
-if(${resume} && name === 'crane' && attempt === 0) {
-  fs.writeFileSync(output, payload.subarray(0, Math.ceil(payload.length / 2)));
-  fs.writeFileSync(stateFile, '1');
-  process.exit(28);
-}
-const existing = fs.existsSync(output) ? fs.statSync(output).size : 0;
-if(${resume} && name === 'crane' && attempt > 0 && existing === 0) process.exit(34);
-if (existing > payload.length) process.exit(33);
-fs.appendFileSync(output, payload.subarray(existing));
-process.stdout.write('200');
+		String.raw`
+[ "$1" = --disable ] || exit 10
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+		https://api.github.com/repos/cli/cli/releases/assets/761188566) name=gh ;;
+		https://api.github.com/repos/google/go-containerregistry/releases/assets/543544389) name=crane ;;
+		--connect-timeout) connect_timeout=$2; shift ;;
+		--max-time) max_time=$2; shift ;;
+		--speed-limit) speed_limit=$2; shift ;;
+		--speed-time) speed_time=$2; shift ;;
+		--continue-at) resume_at=$2; shift ;;
+		--no-show-error) quiet=yes ;;
+		--output) output=$2; shift ;;
+	esac
+	shift
+done
+[ -n "$name" ] || exit 9
+printf '%s\n' "$name" >> "$MIRROR_TOOL_TEST_ROOT/events"
+[ "$connect_timeout" = 10 ] && [ "$max_time" = 240 ] &&
+	[ "$speed_limit" = 1024 ] && [ "$speed_time" = 20 ] &&
+	[ "$resume_at" = - ] && [ "$quiet" = yes ] || exit 10
+
+archive="$MIRROR_TOOL_TEST_ROOT/$name.tgz"
+if ${downloadFails}; then
+	printf '%s' synthetic-private-tool-download > "$output"
+	printf '%s\n' synthetic-private-tool-download >&2
+	exit 28
+fi
+if ${resume} && [ "$name" = crane ]; then
+	state="$MIRROR_TOOL_TEST_ROOT/$name.attempt"
+	if [ ! -e "$state" ]; then
+		dd if="$archive" of="$output" bs=1 count=32 2>/dev/null || exit 9
+		: > "$state"
+		exit 28
+	fi
+	[ -s "$output" ] || exit 34
+	existing=$(wc -c < "$output")
+	dd if="$archive" bs=1 skip="$existing" 2>/dev/null >> "$output" || exit 9
+else
+	cp "$archive" "$output" || exit 9
+fi
+printf 200
 `,
 	);
 	// The process boundary supplies the checksum result; production still uses coreutils.
 	stub(
 		"sha256sum",
-		`
-const fs = require("node:fs");
-const f = process.argv.at(-1);
-const name = f.includes("gh.tgz") ? "gh" : "crane";
-const officialFixture = fs.readFileSync(${JSON.stringify(root)} + "/" + name + ".tgz");
-const actual = fs.readFileSync(f);
-const trusted = actual.equals(officialFixture) && !${badHash};
-process.stdout.write((trusted ? ${JSON.stringify(hashes)}[name] : "0".repeat(64)) + "  " + f + "\\n");
+		String.raw`
+case "$1" in
+	*gh.tgz*) name=gh; expected=${hashes.gh} ;;
+	*) name=crane; expected=${hashes.crane} ;;
+esac
+if ${badHash} || ! cmp -s "$MIRROR_TOOL_TEST_ROOT/$name.tgz" "$1"; then
+	expected=${"0".repeat(64)}
+fi
+printf '%s  %s\n' "$expected" "$1"
 `,
 	);
 	stub(
 		"stat",
-		`
-const fs = require("node:fs");
-const path = process.argv.at(-1);
-const st = fs.lstatSync(path);
-const owner = path.endsWith("image-cache") ? "0:0:555" : "0:0:" + (st.mode & 0o777).toString(8);
-process.stdout.write(owner + "\\n");
+		String.raw`
+case "$3" in
+	*/image-cache) permissions=555 ;;
+	*) permissions=$(/usr/bin/stat ${process.platform === "darwin" ? "-f '%Lp'" : "-c '%a'"} "$3") || exit 9 ;;
+esac
+printf '0:0:%s\n' "$permissions"
 `,
 	);
+	// Keep the installer retry schedule observable without wall-clock sleeps.
+	stub("sleep", `printf 'sleep %s\\n' "$*" >> "$MIRROR_TOOL_TEST_ROOT/events"`);
 	const output = join(root, "github-path");
 	return {
 		root,
 		output,
-		requests: () => readFileSync(requests, "utf8").split("\n").filter(Boolean),
-		run: () =>
-			spawnSync("bash", [installer], {
+		events: () => readFileSync(events, "utf8").split("\n").filter(Boolean),
+		run: () => {
+			const result = spawnSync("bash", [installer], {
 				encoding: "utf8",
 				timeout: 10_000,
 				env: {
@@ -152,8 +165,12 @@ process.stdout.write(owner + "\\n");
 					PATH: `${bin}:${process.env.PATH}`,
 					RUNNER_TEMP: root,
 					GITHUB_PATH: output,
+					MIRROR_TOOL_TEST_ROOT: root,
 				},
-			}),
+			});
+			if (result.error) throw result.error;
+			return result;
+		},
 		close: () => rmSync(root, { recursive: true, force: true }),
 	};
 }
@@ -163,7 +180,7 @@ test("mirror tools install pinned assets before publishing their executable path
 	t.after(f.close);
 	const result = f.run();
 	assert.equal(result.status, 0, result.stderr);
-	assert.deepEqual(f.requests(), ["crane", "gh"]);
+	assert.deepEqual(f.events(), ["crane", "gh"]);
 	assert.equal(
 		readFileSync(f.output, "utf8").trim(),
 		join(f.root, "mirror-tools/bin"),
@@ -179,7 +196,7 @@ test("a wrong tool checksum fails before making any downloaded tool available", 
 	const result = f.run();
 	assert.notEqual(result.status, 0);
 	assert.match(result.stderr, /MIRROR_TOOL_CHECKSUM_MISMATCH/u);
-	assert.deepEqual(f.requests(), ["crane"]);
+	assert.deepEqual(f.events(), ["crane"]);
 	assert.equal(existsSync(f.output), false);
 	assert.deepEqual(readdirSync(join(f.root, "mirror-tools/bin")), []);
 });
@@ -194,7 +211,15 @@ test("an exhausted download returns a named error and publishes no executable pa
 		result.stderr + result.stdout,
 		/synthetic-private-tool-download/u,
 	);
-	assert.deepEqual(f.requests(), ["crane", "crane", "crane", "crane"]);
+	assert.deepEqual(f.events(), [
+		"crane",
+		"sleep 1",
+		"crane",
+		"sleep 2",
+		"crane",
+		"sleep 4",
+		"crane",
+	]);
 	assert.equal(existsSync(f.output), false);
 	assert.deepEqual(readdirSync(join(f.root, "mirror-tools")), ["bin"]);
 });
@@ -209,7 +234,7 @@ test("a slow tool download resumes its partial archive before publishing its pat
 		join(f.root, "mirror-tools/bin"),
 	);
 	assert.equal(spawnSync(join(f.root, "mirror-tools/bin", "crane")).status, 0);
-	assert.deepEqual(f.requests(), ["crane", "crane", "gh"]);
+	assert.deepEqual(f.events(), ["crane", "sleep 1", "crane", "gh"]);
 });
 
 test("mirror tools use the complete Runner archive cache without a network request", (t) => {
@@ -220,13 +245,13 @@ test("mirror tools use the complete Runner archive cache without a network reque
 	t.after(f.close);
 	const result = f.run();
 	assert.equal(result.status, 0, result.stderr);
-	assert.deepEqual(f.requests(), []);
+	assert.deepEqual(f.events(), []);
 	for (const name of ["crane", "gh"]) {
 		assert.equal(spawnSync(join(f.root, "mirror-tools/bin", name)).status, 0);
 	}
 });
 
-for (const [name, cached, requests] of [
+for (const [name, cached, events] of [
 	["only gh is cached", { gh: "valid" }, ["crane"]],
 	["only crane is cached", { crane: "valid" }, ["gh"]],
 	[
@@ -243,7 +268,7 @@ for (const [name, cached, requests] of [
 		t.after(f.close);
 		const result = f.run();
 		assert.equal(result.status, 0, result.stderr);
-		assert.deepEqual(f.requests(), requests);
+		assert.deepEqual(f.events(), events);
 		for (const tool of ["crane", "gh"]) {
 			assert.equal(spawnSync(join(f.root, "mirror-tools/bin", tool)).status, 0);
 		}

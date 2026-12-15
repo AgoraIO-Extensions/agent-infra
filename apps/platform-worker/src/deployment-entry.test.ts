@@ -126,6 +126,7 @@ beforeAll(async () => {
 	});
 	for (const name of [
 		"hostname-route-configuration",
+		"network-mount-observation",
 		"sig-core-sdk-trial",
 		"single-agent-template-binding",
 		"evaluation-data-worker",

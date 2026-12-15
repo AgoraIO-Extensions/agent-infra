@@ -34,7 +34,9 @@ runner 不挂载集群凭据。该组上线前，触发的运行会排队等待 
   绑定的 digest。
 
 手动运行还可填写 `source_mode`。默认的 `configured` 按配置顺序读取，空配置直接读取 GHCR。
-`ghcr` 仅对当次运行选择发布权威 GHCR 原地址。每种模式均沿用原写队列、目标绑定和复制预算。
+`ghcr` 仅对当次运行选择发布权威 GHCR 原地址。`configured-1` 到 `configured-4` 固定读取当次配置中解析并去重后的一个位置。
+提交前先核查同一镜像的同一对象，按核查结果选序号。配置变更后重新核查。空配置、位置缺失或完整配置不合法时直接失败。
+所选来源耗尽原重试后即停止该镜像的复制。每种模式均沿用原写队列、目标绑定和复制预算。
 
 正式发布与手动补同步写到 `<前缀>/<name>:sha256-<digest>`。预览来源回执标明槽位时，
 十个发布镜像写到同一项目的 `<前缀>/preview/<slot>/<name>:sha256-<digest>`。
@@ -97,7 +99,9 @@ MIRROR_TEST_CRANE=/absolute/path/to/crane node --test tests/image-mirror-crane.t
 main 手动填写成功 Publish images 或 Prepare preview images 的运行号、精确 attempt 和一个计划内的镜像名。
 可加最多三个 SHA-256 摘要，用空格或逗号分隔。摘要必须属于已按原始字节核验的镜像 manifest 的 config 或层。
 作业核对同一次 producer 的制品。`source_mode` 默认使用 `configured`，按配置顺序检查，空配置时读取 GHCR。
-选择 `ghcr` 时只检查发布权威 GHCR 原地址，来源序号为 1。
+选择 `ghcr` 时只检查发布权威 GHCR 原地址。选择 `configured-1` 到 `configured-4` 时，按本次配置解析并去重后的顺序固定检查一项。
+对照同一次作业的日志和回执核对 `sourceMode`，例如 `configured-2` 表示配置位置 2。各行的 `source` 记录本次来源列表中的顺序，
+单项检查和单项复制都从 1 计数。
 
 读取阶段总限五分钟，单次读取限一分钟。累计最多读取 256 MiB，含认证、跳转和错误响应正文。单个 manifest 或对象最多读取 64 MiB。
 受控 HTTPS GET 使用既有 GHCR 只读身份。GHCR 对象允许一次既有 CDN 跳转，跳转时省略认证头。

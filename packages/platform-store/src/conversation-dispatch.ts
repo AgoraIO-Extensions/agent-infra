@@ -265,6 +265,9 @@ export class PostgresConversationDispatchStoreV1
 			configurationSha256: string;
 			scopedConfigurationSha256?: string;
 			ordinaryCapacitySha256?: string;
+			readNetworkMount?: () =>
+				| import("@agent-infra/platform-core").WorkerNetworkMountV1
+				| undefined;
 			ordinaryNamespaceUid?: string;
 			readOrdinaryRevision?: () => Promise<number | null>;
 		},

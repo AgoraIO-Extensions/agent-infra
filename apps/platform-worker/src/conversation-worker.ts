@@ -85,6 +85,9 @@ export interface PlatformConversationWorkerOptionsV2
 	readonly sessionRecoveryConversationAdmissions?: SessionRecoveryConversationAdmissionsV1;
 	readonly sessionRecoveryScopedConfigurationSha256?: string;
 	readonly ordinaryCapacitySha256?: string;
+	readonly readNetworkMount?: () =>
+		| import("@agent-infra/platform-core").WorkerNetworkMountV1
+		| undefined;
 	readonly ordinaryNamespaceUid?: string;
 	readonly readOrdinaryRevision?: () => Promise<number | null>;
 	readonly readSessionRecoveryReserveState?: () =>
@@ -1550,6 +1553,7 @@ export function createPlatformConversationWorkerV2(
 						scopedConfigurationSha256:
 							options.sessionRecoveryScopedConfigurationSha256,
 						ordinaryCapacitySha256: options.ordinaryCapacitySha256,
+						readNetworkMount: options.readNetworkMount,
 						ordinaryNamespaceUid: options.ordinaryNamespaceUid,
 						readOrdinaryRevision: options.readOrdinaryRevision,
 					},

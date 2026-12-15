@@ -18,6 +18,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseAllDocuments } from "yaml";
+import { directWorkerBindings, equivalentWorkerFile } from "./worker-network-source.ts";
 import { fail, instant, namePattern, NetworkPolicyEnforcementError, parseNetworkPolicyEvidence, record, text, uidPattern, verifyNetworkPolicyEvidenceTime } from "./networkpolicy-evidence.ts";
 import { fileStorageSecrets, verifyFileStorageSecret } from "./file-storage-secret.ts";
 import { p2AgentAdmissionTarget, p2AgentNamespace, p2OwnsAgentAdmission } from "./preview-agent-admission.ts";
@@ -802,15 +803,13 @@ function workerProofFailure(code, stage, error) {
 
 // Evaluate the previous release's deployable network renderer when its Worker
 // image changes. Only the network projection goes to this local container.
-function imageNetworkTemplates(image, projected, environment, candidateImage) {
+function imageNetworkTemplates(image, projected, environment) {
 	const proof = publishedWorkerRelease(image);
 	if (!proof) workerProofFailure("ACS_WORKER_SOURCE_UNPROVEN", "publication-source");
-	const selected = candidateImage && process.env.AGENT_INFRA_RELEASE_FILE &&
-		publishedWorkerRelease(candidateImage)?.selectedAppWorker;
-	if (!(selected ? sameWorkerSource(proof.worker, selected) : proof.workerMappingMatches))
+	if (!proof.workerMappingMatches)
 		workerProofFailure("ACS_WORKER_SOURCE_UNPROVEN", "worker-mapping");
-	if (proof.rendererMatches)
-		return networkPolicyTemplateDigestsV1(effectiveWorkerNetworkConfig(projected, environment));
+	const expected = networkPolicyTemplateDigestsV1(effectiveWorkerNetworkConfig(projected, environment));
+	if (proof.rendererMatches) return expected;
 	const script = `
 		const { networkPolicyTemplateDigestsV1, resolveWorkerEffectiveEgressV1 } = await import("@agent-infra/platform-core");
 		const { projected, environment } = JSON.parse((await import("node:fs")).readFileSync(0, "utf8"));
@@ -831,8 +830,10 @@ function imageNetworkTemplates(image, projected, environment, candidateImage) {
 	} catch (error) {
 		workerProofFailure("ACS_WORKER_SOURCE_UNPROVEN", "renderer", error);
 	}
-	try { return JSON.parse(output); }
-	catch { workerProofFailure("ACS_WORKER_SOURCE_UNPROVEN", "renderer-output"); }
+	try {
+		if (same(JSON.parse(output), expected)) return expected;
+	} catch { /* Never include the untrusted output in diagnostics. */ }
+	workerProofFailure("ACS_WORKER_SOURCE_UNPROVEN", "renderer-output");
 }
 
 function workerNetworkSource(spec, candidate) {
@@ -872,7 +873,7 @@ function checkRolloutWorkerSources(rendered, observed, workerConfigurationSha256
 		const projected = projectWorkerNetworkInputs(networkBytes, environment, networkBytes !== source.bytes);
 		const templates = worker.image === candidate.image && targetMatchesSource
 			? networkPolicyTemplateDigestsV1(effectiveWorkerNetworkConfig(projected, environment))
-			: imageNetworkTemplates(worker.image, projected, environment, targetMatchesSource ? undefined : candidate.image);
+			: imageNetworkTemplates(worker.image, projected, environment);
 		if (!same(templates, expectedTemplates)) fail("ACS_WORKER_NETWORK_TEMPLATE_MISMATCH");
 	}
 }
@@ -1813,6 +1814,77 @@ function verifyMountedWorkerConfig(pod, namespace, source, kubectl) {
 	fail("ACS_WORKER_MOUNT_UNPROVEN");
 }
 
+function mountWorkerInput({ image, command, args, env, envFrom, volumeMounts }) {
+	return {
+		image, command, args,
+		env: env?.map((entry) => {
+			const ref = entry.valueFrom?.fieldRef;
+			if (!ref) return entry;
+			return { ...entry, valueFrom: { ...entry.valueFrom, fieldRef: { apiVersion: "v1", ...ref } } };
+		}),
+		envFrom,
+		volumeMounts: volumeMounts?.filter(({ name }) => !name.startsWith("kube-api-access-")),
+	};
+}
+
+function mountedWorkerFacts(pod, namespace, source, workers) {
+	const unavailable = () => fail("ACS_WORKER_MOUNT_UNPROVEN");
+	const instance = pod.status?.containerStatuses?.filter(({ name }) => name === "platform-worker") ?? [];
+	const [container] = instance;
+	const containerId = /^(?:containerd|cri-o|docker):\/\/([a-f0-9]{64})$/u.exec(container?.containerID ?? "")?.[1];
+	const owner = (item, kind) => {
+		const entries = item.metadata?.ownerReferences?.filter((entry) => entry.controller === true) ?? [];
+		if (entries.length !== 1 || entries[0].kind !== kind || !uidPattern.test(entries[0].uid)) unavailable();
+		return entries[0];
+	};
+	const owned = (ref, kind) => {
+		const matches = workers.filter((item) => item.kind === kind && item.metadata?.name === ref.name);
+		if (matches.length !== 1 || matches[0].metadata.uid !== ref.uid ||
+			matches[0].metadata.namespace !== namespace) unavailable();
+		return matches[0];
+	};
+	if (!uidPattern.test(pod.metadata?.uid) || pod.metadata.namespace !== namespace ||
+		instance.length !== 1 || !containerId || !container.state?.running?.startedAt ||
+		!Number.isSafeInteger(container.restartCount) || container.restartCount < 0 ||
+		!source.immutable || !uidPattern.test(source.uid) || !source.version ||
+		!(Date.parse(pod.metadata.creationTimestamp) > Date.parse(source.createdAt))) unavailable();
+	const controller = owner(pod, "ReplicaSet");
+	const replicaSet = owned(controller, "ReplicaSet");
+	const deployment = owner(replicaSet, "Deployment");
+	owned(deployment, "Deployment");
+	const podWorker = pod.spec.containers.filter((item) => item.name === "platform-worker");
+	const replicaWorker = replicaSet.spec?.template?.spec?.containers?.filter((item) => item.name === "platform-worker");
+	const [worker] = podWorker;
+	const revision = worker?.env?.filter(({ name }) => name === "AGENT_INFRA_NETWORK_MOUNTS_MANIFEST_REVISION");
+	const manifestRevision = Number(revision?.[0]?.value);
+	if (revision?.length !== 1 || String(manifestRevision) !== revision[0].value ||
+		!Number.isSafeInteger(manifestRevision) || manifestRevision < 1)
+		unavailable();
+
+	const image = /@(sha256:[a-f0-9]{64})$/u.exec(worker?.image ?? "")?.[1];
+	if (podWorker.length !== 1 || replicaWorker?.length !== 1 || !image ||
+		!container.imageID?.endsWith("@" + image) ||
+		!same(mountWorkerInput(worker), mountWorkerInput(replicaWorker[0])) ||
+		configurationMount(pod.spec, "worker").name !== configurationMount(replicaSet.spec.template.spec, "worker").name)
+		unavailable();
+	const files = { "configuration.mjs": sha256(source.bytes) };
+	for (const file of [...workerNetworkFiles, publicationFile]) {
+		const data = file === publicationFile ? source.publication : source.modules[file];
+		const selected = worker.volumeMounts?.some((mount) => mount.mountPath === "/app/dist/" + file);
+		if (!selected) continue;
+		if (!data || configurationMount(pod.spec, "worker", file).name !== source.name) unavailable();
+		files[file] = sha256(data);
+	}
+	return {
+		uid: pod.metadata.uid, name: pod.metadata.name, containerId,
+		startedAt: container.state.running.startedAt, restartCount: container.restartCount,
+		controller: controller.uid, deployment: deployment.uid, deploymentName: deployment.name,
+		image: worker.image, imageID: container.imageID, manifestRevision, worker: mountWorkerInput(worker),
+		secret: [source.name, source.uid, source.version],
+		files,
+	};
+}
+
 function collectRolloutInventory(namespace, kubectl, requireNamedAdmission = false) {
 	const read = (args) => JSON.parse(kubectl(args));
 	const controllers = read([
@@ -1843,7 +1915,7 @@ function collectRolloutInventory(namespace, kubectl, requireNamedAdmission = fal
 	return { controllers: controllers.items, workers, sessions, liveAdmission };
 }
 
-export function collectNetworkPolicyObservedV1(namespace, kubectl, rendered, readSources = false, atomicPeer) {
+export function collectNetworkPolicyObservedV1(namespace, kubectl, rendered, readSources = false, atomicPeer, protectedMounts = false) {
 	const read = (args) => JSON.parse(kubectl(args));
 	const namespaceObject = read(["get", "namespace", namespace, "-o", "json"]);
 	const kubeSystem = read(["get", "namespace", "kube-system", "-o", "json"]);
@@ -1851,8 +1923,10 @@ export function collectNetworkPolicyObservedV1(namespace, kubectl, rendered, rea
 	if (!Array.isArray(nodes?.items)) fail("READ_FAILED");
 	const { controllers, workers, sessions, liveAdmission } = collectRolloutInventory(namespace, kubectl, !!atomicPeer);
 	const workerSources = new Map();
+	let mountFacts;
 	if (readSources && acsRolloutBackends(rendered, workers, sessions, liveAdmission, controllers, atomicPeer).includes("acs")) {
 		const candidate = rendered.worker.spec.template.spec.containers.find((c) => c.name === "platform-worker");
+		if (protectedMounts) mountFacts = [];
 		for (const item of workers) {
 			const [spec] = liveRolloutWorkerSpecs([item]);
 			if (!spec) continue;
@@ -1867,14 +1941,19 @@ export function collectNetworkPolicyObservedV1(namespace, kubectl, rendered, rea
 					.map((key) => [key, Buffer.from(secret.data[key], "base64")]));
 				const source = { bytes, publication, modules };
 				workerSources.set(name, { ...source, digest: workerConfigurationDigest(source), createdAt: secret.metadata.creationTimestamp,
-					version: secret.metadata.resourceVersion });
+					version: secret.metadata.resourceVersion, name, uid: secret.metadata.uid, immutable: secret.immutable });
 			}
 			// A running Pod may still mount a previous subPath revision, even if
 			// the Secret has since been made immutable. Only a digest leaves the Pod.
-			if (item.kind === "Pod") verifyMountedWorkerConfig(item, namespace, workerSources.get(name), kubectl);
+			if (item.kind === "Pod") {
+				if (protectedMounts) mountFacts.push(mountedWorkerFacts(item, namespace, workerSources.get(name), workers));
+				else verifyMountedWorkerConfig(item, namespace, workerSources.get(name), kubectl);
+			}
 		}
 		for (const [name, source] of workerSources) {
-			if (!source.version || read(["get", "secret", name, "-o", "json"]).metadata?.resourceVersion !== source.version)
+			const current = read(["get", "secret", name, "-o", "json"]);
+			if (!source.version || current.metadata?.resourceVersion !== source.version ||
+				(protectedMounts && (current.metadata?.uid !== source.uid || current.immutable !== true)))
 				workerProofFailure("ACS_WORKER_SOURCE_UNPROVEN", "worker-source");
 		}
 	}
@@ -1886,7 +1965,7 @@ export function collectNetworkPolicyObservedV1(namespace, kubectl, rendered, rea
 		kubeSystemNamespaceUid: kubeSystem?.metadata?.uid,
 		nodes: nodes.items,
 		controllers,
-		workers, sessions, workerSources, liveAdmission,
+		workers, sessions, workerSources, liveAdmission, mountFacts,
 	};
 }
 
@@ -1980,30 +2059,8 @@ const workerNetworkSources = [
 	"packages/platform-core/src/workload-resource-configuration.ts",
 ];
 
-// Audited source tuples from v0.1.22, the v0.1.24 App and its executor.
-// Their differences are startup/cleanup, evaluation, storage and readback,
-// plus dependency changes outside the network compiler. Any further caller
-// modification must match exactly before borrowing this equivalence.
-// #5532 audited 0e07b0f8..0c9b3767 (same Worker network mapping as v0.1.26
-// 52f57b43): mapped changes in 80855202a, c2e970786, d83e079b9, d5767e576,
-// 1fef2cad5 and ea15770b1 add archive, recovery, capacity and storage readback
-// paths and leave the compiler, every policy spec and its renderer callers
-// unchanged.
-const historicalWorkerNetworkMappings = new Set([
-	"5e4ccf759135dfd73abf154c424627e4ae36493a1f320764b502b9d0a0a7efdc", // 0e07b0f8
-	"ef1219a2eeb956eeab82a5b89473db9e33b6500ece38d213a95a318ac176f7fb", // a193b63d
-	"883ef6dfe2209b9b390a4d2c8ea1035fb771ad7116a54f07571fb363ebca65fe", // 0a1e7aca / dbd7deb6
-	"d6d681ed8beff1619b2192df764e08a35a4a83438c815eb30af0504d499551d3", // 0c9b3767 / 52f57b43
-	"8232a3b0d7611c9e89facf2abc8a6c06a530d3830f1fac20af03320c0b541af8", // 9bd93116 (v0.1.27) / e6ca3fb2
-]);
-
 function workerNetworkMapping(git, cwd, ref) {
 	const file = path => git(cwd, ["show", ref + ":" + path]);
-	const direct = (source, statement, module, names) => {
-		const declarations = [...source.matchAll(/^(import|export) \{([^{}]*)\} from "([^"]+)";/gm)];
-		return names.every(name => declarations.filter(([_, type, bindings, from]) =>
-			type === statement && from === module && bindings.split(",").some(binding => binding.trim() === name)).length === 1);
-	};
 	const imports = [
 		["index.ts", "./workload-worker.js", "startPlatformWorkloadWorkerFromDeploymentV1"],
 		["deployment-entry.ts", "./workload-deployment.js", "createProductionWorkloadWorkerOptionsV1"],
@@ -2016,15 +2073,17 @@ function workerNetworkMapping(git, cwd, ref) {
 		["multi-service-runtime.ts", "@agent-infra/platform-core", "networkPolicySpecV1"],
 	];
 	if (!imports.every(([path, module, name]) =>
-		direct(file("apps/platform-worker/src/" + path), "import", module, [name])) ||
-		!direct(file("packages/platform-core/src/index.ts"), "export", "./workload-network-policy.js",
+		directWorkerBindings(file("apps/platform-worker/src/" + path), "import", module, [name])) ||
+		!directWorkerBindings(file("packages/platform-core/src/index.ts"), "export", "./workload-network-policy.js",
 			["compileWorkloadEgressRulesV1", "resolveWorkerEffectiveEgressV1", "networkPolicySpecV1", "networkPolicyTemplateDigestsV1"]))
 		return undefined;
 	const entries = git(cwd, ["ls-tree", "-r", ref, "--", ...workerNetworkSources]);
 	const records = entries.split("\n");
 	if (records.length !== workerNetworkSources.length || records.some(record => !/^100644 blob [a-f0-9]{40}\t/u.test(record)))
 		return undefined;
-	return sha256(entries);
+	const ids = new Map(records.map(record => record.split("\t").reverse()));
+	if (!workerNetworkSources.every(path => ids.has(path))) return undefined;
+	return { ids, file };
 }
 
 // These independently named CLIs do not replace a Worker or renderer entry.
@@ -2040,9 +2099,10 @@ function workerSourceProof(git, cwd, ref) {
 }
 
 function sameWorkerSource(historical, current) {
-	return historical && current && historical.build === current.build &&
-		(historical.mapping === current.mapping ||
-			(historicalWorkerNetworkMappings.has(historical.mapping) && historicalWorkerNetworkMappings.has(current.mapping)));
+	if (!historical || !current || historical.build !== current.build) return false;
+	const a = historical.mapping, b = current.mapping;
+	return workerNetworkSources.every(path => (path !== "apps/platform-worker/Dockerfile" && a.ids.get(path) === b.ids.get(path)) ||
+		equivalentWorkerFile(path, a.file, b.file));
 }
 
 // Resolve the exact amd64 image lazily. The selected release or Helm history
@@ -2101,29 +2161,26 @@ function publishedWorkerRelease(image) {
 		// invocation compares policy rendering, not package export wiring.
 		const rendererPaths = ["packages/platform-core/src/workload-network-policy.ts",
 			"packages/contracts/src/workload/public-network-ranges.ts"];
-		const blobs = (cwd, ref, paths) => git(cwd, ["rev-parse", ...paths.map(path => ref + ":" + path)]);
+		const blobs = (cwd, ref, paths) => {
+			const entries = git(cwd, ["ls-tree", "-r", ref, "--", ...paths]).split("\n");
+			if (entries.length !== paths.length ||
+				!paths.every(path => entries.some(line => /^100644 blob [a-f0-9]{40}\t/u.test(line) && line.split("\t")[1] === path)))
+				throw new Error("unverified renderer");
+			return entries.join("\n");
+		};
 		const sameBlobs = paths => blobs(checkout, source.sha, paths) === blobs(verifier, tree, paths);
-		const proved = { workerMappingMatches: false, rendererMatches: false, publication: undefined };
+		const proved = { workerMappingMatches: false, rendererMatches: false, publication: undefined, sourceSha: source.sha };
 		try {
 			proved.publication = execFileSync("git", ["--no-replace-objects", "-C", checkout, "show",
 				source.sha + ":deploy/ack/chart/files/" + publicationFile],
 				{ timeout: 10_000, maxBuffer: 64 * 1024, stdio: ["ignore", "pipe", "ignore"] });
 		} catch { /* A release may predate the mounted companion. */ }
 		try {
-			proved.worker = workerSourceProof(git, checkout, source.sha);
+			// A frozen App cannot attest itself. Verify each writer against the executor.
+			const worker = workerSourceProof(git, checkout, source.sha);
 			const executorWorker = workerSourceProof(git, verifier, tree);
-			proved.workerMappingMatches = sameWorkerSource(proved.worker, executorWorker);
 			proved.rendererMatches = sameBlobs(rendererPaths);
-			// The executor can be newer than the frozen App. Use the selected,
-			// published Worker's audited caller as the comparison when its clean
-			// checkout still binds the release and its build mapping is proven.
-			if (selectedSource && appCheckout?.startsWith("/") && checkout === appCheckout && executorWorker &&
-				historicalWorkerNetworkMappings.has(proved.worker?.mapping) && proved.worker.build === executorWorker.build &&
-				git(appCheckout, ["rev-parse", "HEAD"]) === selectedSource.sha &&
-				realpathSync(git(appCheckout, ["rev-parse", "--show-toplevel"])) === realpathSync(appCheckout) &&
-				!git(appCheckout, ["diff", "--name-only", "HEAD", "--"]) &&
-				!git(appCheckout, ["ls-files", "--others", "--exclude-standard"]))
-				proved.selectedAppWorker = proved.worker;
+			proved.workerMappingMatches = sameWorkerSource(worker, executorWorker);
 		} catch { /* Missing Worker mapping remains unproven. */ }
 		provenPublishedWorkers.set(key, proved);
 		return proved;
@@ -2191,7 +2248,7 @@ export async function verifyRolloutWorkerRenderersV1({
 	const candidate = target.worker.spec.template.spec.containers.find(container => container.name === "platform-worker");
 	workerNetworkSource(target.worker.spec.template.spec, candidate);
 	if (!targetMatchesSource &&
-		!same(imageNetworkTemplates(candidate.image, projected, environment, candidate.image), networkPolicyTemplates))
+		!same(imageNetworkTemplates(candidate.image, projected, environment), networkPolicyTemplates))
 		fail("ACS_WORKER_NETWORK_TEMPLATE_MISMATCH");
 	if (atomicPeer?.worker && peerManifest && liveRolloutWorkerSpecs([atomicPeer.worker]).length) {
 		const { worker } = workerNetworkSource(atomicPeer.worker.spec.template.spec, candidate);
@@ -2204,10 +2261,102 @@ export async function verifyRolloutWorkerRenderersV1({
 		const sameRenderer = worker.image === candidate.image && targetMatchesSource;
 		const templates = sameRenderer || targetWorkerReleaseMatches(worker.image)
 			? networkPolicyTemplateDigestsV1(peerConfig.config)
-			: imageNetworkTemplates(worker.image, peerConfig.projected, peerConfig.environment,
-				targetMatchesSource ? undefined : candidate.image);
+			: imageNetworkTemplates(worker.image, peerConfig.projected, peerConfig.environment);
 		if (!same(templates, networkPolicyTemplates)) fail("ACS_WORKER_NETWORK_TEMPLATE_MISMATCH");
 	}
+}
+
+/** The caller supplies the same protected source and TLS client used by the production entry. */
+export async function verifyProtectedWorkerMounts({
+	observed, templates, rendered, atomicPeer, namespace, kubectl,
+	resolveWorkerSourceSha, readProof,
+}) {
+	try {
+		const facts = observed.mountFacts;
+		if (facts.length === 0 || new Set(facts.map(({ uid }) => uid)).size !== facts.length) throw new Error();
+		for (const item of observed.workers) {
+			if (item.kind !== "Deployment" && item.kind !== "ReplicaSet") continue;
+			const desired = item.spec?.replicas ?? 1;
+			const reported = item.status?.replicas ?? 0;
+			const ownerUid = item.kind === "Deployment" ? "deployment" : "controller";
+			const count = facts.filter((fact) => fact[ownerUid] === item.metadata?.uid).length;
+			if (![desired, reported].every((number) => Number.isSafeInteger(number) && number >= 0) ||
+				count < Math.max(desired, reported)) throw new Error();
+		}
+		const assemblySha256 = sha256(JSON.stringify(templates));
+		const workers = facts.map((fact) => {
+			const { uid, containerId, files, manifestRevision } = fact;
+			const sourceSha = resolveWorkerSourceSha(fact);
+			if (!sourceSha) throw new Error();
+			return { uid, mount: { sourceSha, manifestRevision, containerId, files, assemblySha256 } };
+		});
+		const response = await readProof({
+			workers,
+			namespaceUid: observed.namespace.uid,
+			inventorySha256: sha256(JSON.stringify(facts.toSorted((left, right) => left.uid.localeCompare(right.uid)))),
+		});
+		const confirmed = collectNetworkPolicyObservedV1(namespace, kubectl, rendered, true, atomicPeer, true);
+		const canonFacts = (items) => items.toSorted((left, right) => left.uid.localeCompare(right.uid));
+		if (!Number.isSafeInteger(response.observedAt) ||
+			response.observedAt > Date.now() + 1_000 || response.observedAt < Date.now() - 6_000 ||
+			!same(canonFacts(facts), canonFacts(confirmed.mountFacts)) ||
+			!same(observed.namespace, confirmed.namespace) || observed.kubeSystemNamespaceUid !== confirmed.kubeSystemNamespaceUid ||
+			!same(observed.liveAdmission, confirmed.liveAdmission) ||
+			!same(observed.workers, confirmed.workers) || !same(observed.sessions, confirmed.sessions) ||
+			!same(observed.controllers, confirmed.controllers)) throw new Error();
+	} catch {
+		fail("ACS_WORKER_MOUNT_UNPROVEN");
+	}
+}
+
+function verifyMountedWorkerRevision(fact, namespace, archives) {
+	const scope = JSON.parse(readFileSync(process.env.AGENT_INFRA_NETWORKPOLICY_RELEASE_REVISIONS, "utf8"));
+	const historyNamespace = scope.helmHistoryNamespace ?? namespace;
+	if (scope.release !== namespace || scope.namespace !== namespace ||
+		![namespace, "agent-infra-helm-history"].includes(historyNamespace) ||
+		!scope.revisions?.includes(fact.manifestRevision)) return undefined;
+	const flags = [scope.release, "-n", historyNamespace, "--revision", String(fact.manifestRevision)];
+	const read = (args) => execFileSync("helm", args, {
+		encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 30_000, maxBuffer: 32 * 1024 * 1024,
+	});
+	let installed = archives.get(fact.manifestRevision);
+	if (!installed) {
+		installed = {
+			archive: renderedDocuments(read(["get", "manifest", ...flags])),
+			values: JSON.parse(read(["get", "values", ...flags, "-o", "json"])),
+		};
+		archives.set(fact.manifestRevision, installed);
+	}
+	const { archive, values } = installed;
+	const source = releaseWorkerSource(values.deploymentRelease, fact.image);
+	if (!source || source.sha !== publishedWorkerRelease(fact.image)?.sourceSha) return undefined;
+	const deployments = archive.filter((doc) => doc?.kind === "Deployment" && doc.metadata?.name === "agent-infra-worker");
+	const spec = deployments[0]?.spec?.template?.spec;
+	const containers = spec?.containers?.filter(({ name }) => name === "platform-worker");
+	if (deployments.length !== 1 || deployments[0].metadata.name !== fact.deploymentName ||
+		containers?.length !== 1 ||
+		!same(mountWorkerInput(containers[0]), fact.worker) ||
+		configurationMount(spec, "worker").name !== fact.secret[0]) return undefined;
+	const secrets = archive.filter((doc) => doc?.kind === "Secret" && doc.metadata?.name === fact.secret[0]);
+	if (secrets.length !== 1 || secrets[0].immutable !== true ||
+		Object.entries(fact.files).some(([file, digest]) =>
+			typeof secrets[0].data?.[file] !== "string" || sha256(Buffer.from(secrets[0].data[file], "base64")) !== digest))
+		return undefined;
+	return source.sha;
+}
+
+function readProtectedWorkerMounts(scope, renderedManifest, peerManifest) {
+	return JSON.parse(execFileSync(process.execPath, [
+		fileURLToPath(new URL("./ordinary-production-readback.ts", import.meta.url)), "network-mounts",
+	], {
+		input: JSON.stringify({
+			...scope,
+			direction: process.env.ACK_NETWORK_MOUNTS_DIRECTION,
+			primarySha256: sha256(renderedManifest),
+			peerSha256: sha256(peerManifest),
+		}),
+		encoding: "utf8", maxBuffer: 1024, timeout: 100_000, stdio: ["pipe", "pipe", "ignore", 3],
+	}));
 }
 
 async function runGate() {
@@ -2222,6 +2371,8 @@ async function runGate() {
 	if (args.length && !trial && !rollout && !protectedOrdinary) fail("CODEX_TRIAL_SCOPE_UNPROVEN");
 	const ordinaryRelease = protectedOrdinary && protectedOrdinaryRelease();
 	const proveWorkerSources = rollout || protectedOrdinary;
+	const protectedMounts = namespace === "agent-infra" && proveWorkerSources &&
+		process.env.AGENT_INFRA_PRODUCTION_IDENTITY === "service-account";
 	const kubectl = (args) =>
 		execFileSync(
 			process.env.KUBECTL_BIN ?? "kubectl",
@@ -2326,7 +2477,7 @@ async function runGate() {
 	if (protectedOrdinary && !releaseWorkerSource(ordinaryRelease, candidate.image))
 		workerProofFailure("ACS_WORKER_SOURCE_UNPROVEN", "selected-app");
 	const targetMatchesSource = !proveWorkerSources || targetWorkerReleaseMatches(candidate.image);
-	const observed = scope && !evidenceFile ? undefined : collectNetworkPolicyObservedV1(namespace, kubectl, target, true, atomicPeer);
+	const observed = scope && !evidenceFile ? undefined : collectNetworkPolicyObservedV1(namespace, kubectl, target, true, atomicPeer, protectedMounts);
 	if (observed && projected.maintenanceAcsNetworkEvidence !== undefined) {
 		const account = JSON.parse(kubectl(["get", "serviceaccount", "agent-infra-worker", "-n", namespace, "-o", "json"]));
 		if (account.metadata?.namespace !== namespace || account.metadata?.name !== "agent-infra-worker" || account.metadata.deletionTimestamp)
@@ -2353,6 +2504,18 @@ async function runGate() {
 			networkPolicyTemplates: summary.networkPolicyTemplates,
 		});
 	}
+	if (observed?.mountFacts) {
+		const archives = new Map();
+		await verifyProtectedWorkerMounts({
+			observed, templates: summary.networkPolicyTemplates, rendered: target, atomicPeer, namespace, kubectl,
+			resolveWorkerSourceSha: (fact) => verifyMountedWorkerRevision(fact, namespace, archives),
+			readProof: (scope) => readProtectedWorkerMounts(scope, renderedManifest, peerManifest),
+		});
+		if (readFileSync(process.env.ACK_RENDERED_MANIFEST_FILE, "utf8") !== renderedManifest ||
+			readFileSync(process.env.ACK_ATOMIC_PEER_MANIFEST_FILE, "utf8") !== peerManifest)
+			fail("ACS_WORKER_MOUNT_UNPROVEN");
+	}
+
 	process.stdout.write(
 		`${JSON.stringify({ ...summary, workerConfigurationSha256, ...peerReceipt })}\n`,
 	);

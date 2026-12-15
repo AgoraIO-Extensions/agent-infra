@@ -98,6 +98,7 @@ interface PlatformApiDeploymentModule {
 		store: PlatformApiAssembly["sessionComputeRecovery"],
 		readOrdinaryDeploymentState: PlatformApiAssembly["readOrdinaryDeploymentState"],
 		readOrdinaryWorkerCapacity: PlatformApiAssembly["readOrdinaryWorkerCapacity"],
+		readWorkerNetworkMounts: PlatformApiAssembly["readWorkerNetworkMounts"],
 	) => PlatformApiDeploymentModule["standardTemplateReleaseApp"];
 	createPlatformApiAssemblyInput():
 		| PlatformApiAssemblyInput
@@ -346,6 +347,7 @@ export async function loadPlatformApiAssembly(
 						assembly.sessionComputeRecovery,
 						assembly.readOrdinaryDeploymentState,
 						assembly.readOrdinaryWorkerCapacity,
+						assembly.readWorkerNetworkMounts,
 					),
 				);
 			} catch (error) {
@@ -372,6 +374,7 @@ export async function loadPlatformApiAssembly(
 		sessionComputeRecovery: assembly.sessionComputeRecovery,
 		readOrdinaryDeploymentState: assembly.readOrdinaryDeploymentState,
 		readOrdinaryWorkerCapacity: assembly.readOrdinaryWorkerCapacity,
+		readWorkerNetworkMounts: assembly.readWorkerNetworkMounts,
 		browserAuth: deployment.browserAuth,
 		standardTemplateReleaseApp,
 		previewFileSdkCredentialsVerified:

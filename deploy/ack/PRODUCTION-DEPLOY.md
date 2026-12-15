@@ -82,6 +82,14 @@ pnpm 为 8,784,864 字节。既有生产运行记录了 helm-diff 的归档大�
 它绑定当前已部署的版本与 Helm revision，复用该环境主验收主体仍有效的 OIDC 登录证据。
 回执显示已验证的实际主体数、通过的模板数及四模板业务结论。
 
+## Worker 网络策略预检
+
+双准入下 Worker 镜像变化时，执行器按[工程 Spec §10.1](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#101-workload-形态)
+自动核对新旧 Worker 与回滚候选的来源、调用链及模板，无需登记版本摘要。
+遇到 `ACS_WORKER_SOURCE_UNPROVEN` 时按阶段排查。`publication-source` 核对发布制品、镜像 digest 和历史 revision。
+`worker-mapping` 检查构建入口、导入导出与策略传参。若渲染器有变化，`renderer` 或 `renderer-output` 提示检查隔离运行能力与同一输入的模板结果。
+`ACS_WORKER_NETWORK_TEMPLATE_MISMATCH` 则需比较实际配置与环境。保留失败现场，不跳过节点、放置或探针检查。
+
 ## 模板测量失败
 
 每次需要补测的 `deploy` 为每项测量登记新的尝试；测量失败或结果不明时，重跑 `deploy` 即可重测。同一项测量
@@ -323,6 +331,21 @@ revision 的来源和安装，固定 Worker Deployment 的顶层普通核对注�
 回滚窗口按最近十条历史计算，包含失败记录。窗口内的回滚记录可以引用更早的内容 revision。数据库引导归档提供初始 PostgreSQL
 及已启用的对象存储，Worker 来自随后的完整 revision。归档对象省略 namespace 时沿已核对的 Helm release namespace 解析。
 安装前再次确认选定输入、namespace 和保留 Helm 历史。发现漂移时使用当前正式输入重新准备。
+
+### 生产网络挂载核对的部署仓库配对
+
+受保护执行器沿[工程合同](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#1043-普通生产部署只读核对)
+在网络门禁需要实装证明时使用独立的固定只读用途。部署仓库的生产专用身份路径须将原网络门禁的主清单和配对清单交给
+派单提交的公共网络门禁。普通升级以候选清单为主，设置 `ACK_NETWORK_MOUNTS_DIRECTION=upgrade`。原子恢复方向调换主清单
+和配对清单，设置 `atomic-recovery`。显式回滚以派单目标库存清单为主、历史当前清单为配对，设置 `rollback`。
+继续使用 `ACK_RENDERED_MANIFEST_FILE` 和 `ACK_ATOMIC_PEER_MANIFEST_FILE`。执行器自行回读 Helm 并核对两者，以实际运行的
+安装绑定 TLS。
+
+专用身份的包装器沿既有制品通道只向受保护验证进程继承文件描述符 3。具名公开验证器负责消费注册和 TLS 证明。
+具名子流程不能把描述符转交候选配置、渲染器或应用提供的代码。是否需要证明由公共门禁核对目标、现场仍可写路径及原子恢复目标
+后决定。包装器不能提前依据清单中的 ECI 声明跳过，也不能走旧 App 或旧执行器的核对入口。缺少配对、安装能力或当前实装证明时，
+专用身份返回 `ACS_WORKER_MOUNT_UNPROVEN`。执行器逐个对照 Worker 的 Helm 库存清单和已发布镜像，并在
+Apply 对照 Plan 记录的成员和进程代次。后续采用走原受保护发布流程。
 
 ## 读取结果
 

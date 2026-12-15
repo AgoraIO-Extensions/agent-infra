@@ -563,6 +563,62 @@ export class PostgresConversationExecutionTransactionV1
 		return rows;
 	}
 
+	async readWorkerNetworkMounts(namespaceUid: string, parent: AbortSignal) {
+		const unavailable = () => new Error("ORDINARY_NETWORK_MOUNTS_UNAVAILABLE");
+		const client = this.#client;
+		if (!client || client.options.host.length !== 1) throw unavailable();
+		const signal = AbortSignal.any([parent, AbortSignal.timeout(7_000)]);
+		const [start] = await waitForRecoveryOperationV1(
+			client<{ cutoff: string }[]>`SELECT clock_timestamp()::text AS cutoff`,
+			signal,
+		);
+		if (!start) throw unavailable();
+		await delay(2_600, undefined, { signal });
+		const rows = await waitForRecoveryOperationV1(
+			client.begin(
+				"isolation level repeatable read read only",
+				async (read) => {
+					signal.throwIfAborted();
+					await read`SET LOCAL statement_timeout = '2s'`;
+					return read<
+						{
+							uid: string;
+							processId: string;
+							storeId: string;
+							mount:
+								| import("@agent-infra/platform-core").WorkerNetworkMountV1
+								| null;
+							from: Date | null;
+						}[]
+					>`
+					SELECT pod_uid AS uid, process_id AS "processId", store_id AS "storeId",
+						worker_network_mount AS mount, date_trunc('milliseconds', worker_network_mount_previous_at) AS "from"
+					FROM platform.session_recovery_writer_observations
+					WHERE ordinary_namespace_uid = ${namespaceUid}::uuid AND component = 'platform-worker'
+					AND last_at <= transaction_timestamp() AND expires_at > transaction_timestamp()
+					AND sequence >= 2 AND worker_network_mount_previous_at > ${start.cutoff}::timestamptz
+					AND worker_network_mount_previous_at < last_at
+					AND worker_network_mount_previous_at > transaction_timestamp() - interval '6 seconds'
+					AND NOT EXISTS (
+						SELECT 1 FROM platform.session_recovery_writer_observations AS other
+						WHERE other.pod_uid = session_recovery_writer_observations.pod_uid
+						AND other.store_id <> session_recovery_writer_observations.store_id
+						AND other.last_at <= transaction_timestamp() AND other.expires_at > transaction_timestamp()
+					)
+					ORDER BY pod_uid
+					LIMIT 65
+				`;
+				},
+			),
+			signal,
+		);
+		if (rows.length === 0 || rows.length > 64) throw unavailable();
+		return rows.map(({ uid, processId, storeId, mount, from }) => {
+			if (!mount || !from) throw unavailable();
+			return { uid, processId, storeId, mount, observedAt: from.getTime() };
+		});
+	}
+
 	/** Share the exact pool used by the API's admission transaction. */
 	get sessionComputeRecovery() {
 		const client = this.#client;

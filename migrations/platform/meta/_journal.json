@@ -862,6 +862,13 @@
       "when": 1797215964352,
       "tag": "0126_workload_attempted_deployment_binding",
       "breakpoints": true
+    },
+    {
+      "idx": 127,
+      "version": "7",
+      "when": 1797331735808,
+      "tag": "0127_worker_network_mount",
+      "breakpoints": true
     }
   ]
 }
