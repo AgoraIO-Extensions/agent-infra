@@ -1,3 +1,6 @@
 # #4264: public SHA-256 of the generated OpenAPI material-intent operation.
 # Recomputed from pilot-browser.v2.openapi.json; this is a contract fingerprint.
 94fd36c301f12e37483c153f3df6df34524fbcb7:packages/contracts/src/compatibility.mjs:generic-api-key:7499
+
+# #5693: audited public qualification diagnostics in the original PR commit.
+3d7274d1fe3077b426a79ff756ba8641e844a8d6:deploy/ack/template-preflight-failure-codes.mjs:generic-api-key:170

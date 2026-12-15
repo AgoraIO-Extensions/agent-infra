@@ -166,6 +166,9 @@ const qualificationNativeCodes = new Set([
 	...nativeFailureCategories.values(), "ABORTED", "SYNTAX_ERROR", "TYPE_ERROR", "CHILD_EXIT", "UNKNOWN",
 ]);
 export const qualificationLifecycleFailureCodes = new Set([
+	"ACK_4405_QUALIFICATION_POD_IMAGE_MISMATCH",
+	"ACK_4405_QUALIFICATION_PULL_REFERENCE_MISMATCH",
+	"ACK_4405_QUALIFICATION_SCOPE_INVALID",
 	"ACK_4405_QUALIFICATION_READBACK",
 	"ACK_4405_QUALIFICATION_WINDOW_EXPIRED",
 ]);
