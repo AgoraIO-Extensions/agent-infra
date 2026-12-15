@@ -1803,12 +1803,11 @@ export function markTakeover(
 		const request = requests[session] ?? (held?.creation ? held : null);
 		if (!request || (creationId && request.creation?.id !== creationId))
 			throw new Error(`没有会话 ${session} 的待接替请求`);
-		if (request.dispatchedAt) {
-			if (request.thread === thread) return request;
-			throw new Error(`会话 ${session} 已记录接替对话 ${request.thread}`);
-		}
+		if (request.dispatchedAt && request.thread === thread) return request;
 		if (request.completedAt)
 			throw new Error(`没有会话 ${session} 的待接替请求`);
+		if (request.dispatchedAt)
+			throw new Error(`会话 ${session} 已记录接替对话 ${request.thread}`);
 		requests[session] = { ...request, dispatchedAt: utcNow(now), thread };
 		// Patrol prefers the ready file if interrupted between these writes.
 		writeJson(path, requests);
