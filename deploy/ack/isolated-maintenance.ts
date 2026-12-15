@@ -660,11 +660,11 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists, removeDirectory 
 		const assertInstallationPull = (state: typeof initial) => {
 			if (!mirror) return;
 			const { items } = get("pods,deployments,replicasets", "-l", "app.kubernetes.io/component=platform-worker");
-			requireValue(Array.isArray(items), "QUALIFICATION_PULL_SECRET_MISMATCH");
+			requireValue(Array.isArray(items), "QUALIFICATION_PULL_REFERENCE_MISMATCH");
 			const workerSpecs = activeWorkerSpecs(items);
 			const declaredWorker = deployment(documents(state.manifest), workerName).spec.template.spec;
 			requireValue(workerSpecs.length > 0 && [declaredWorker, state.liveWorker.spec.template.spec, ...workerSpecs]
-				.every(spec => hasOnlyImagePullSecret(spec?.imagePullSecrets, mirror.pullSecretName)), "QUALIFICATION_PULL_SECRET_MISMATCH");
+				.every(spec => hasOnlyImagePullSecret(spec?.imagePullSecrets, mirror.pullSecretName)), "QUALIFICATION_PULL_REFERENCE_MISMATCH");
 		};
 		assertInstallationPull(initial);
 		const { assertCodexTrialNetworkScope, assertCodexTrialNetworkConfiguration, deriveNetworkPolicyDeploymentConfigV1 } =

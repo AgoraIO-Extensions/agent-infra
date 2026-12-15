@@ -1402,11 +1402,15 @@ Worker Deployment 的 `patch`。Worker rollout 要求具名 Deployment 的 `get/
 
    默认从官方 GHCR 拉取。若本次窗口使用原安装的固定内仓，原发布者先按
    [工作流 Spec §10.4](../../docs/architecture/SPEC-ai-native-development-workflow.md#104-标准镜像同步)
-   核对官方 `Publish images` 的 `46897568586/1`、来源提交及 `linux/amd64` Codex 摘要。
-   如需补同步，从受保护 main 运行 `Mirror images`，指定 `publish_run_id=46897568586`
-   和 `publish_attempt=1`。核对成功执行的请求输入和同一执行的 `mirror-receipt-<attempt>`，
-   确认回执的来源提交、官方引用及摘要对应原发布，且该镜像状态为 `copied` 或 `present`。
-   用已获准的内仓只读方式按摘要读取
+   核对官方 `Publish images` 的 `46897568586/1` 及其发布回执，确认来源提交与
+   `linux/amd64` 官方引用
+   `ghcr.io/agoraio-extensions/agent-infra/agent-runtime-codex@sha256:<digest>`。
+   如需补同步，从受保护 main 运行 `Mirror images`，在 `references` 只填这一个完整引用，
+   `publish_run_id` 和 `publish_attempt` 均留空。已有匹配执行时，沿用该执行。
+   核对成功执行的请求输入，并从同一 run/attempt 读取 `mirror-receipt-<attempt>`。
+   确认回执 `status` 为 `passed`，`images` 只有一项，其 `name` 为 `agent-runtime-codex`，
+   `digest` 与官方记录相同，`status` 为 `copied` 或 `present`。单摘要回执按名称和摘要
+   对账，来源提交与官方完整引用以原发布回执和本次请求输入为准。用已获准的内仓只读方式读取
    `hub.agoralab.co/server/eep/agent-infra/agent-runtime-codex@sha256:<digest>`，
    核对目标 manifest 的摘要和平台。任一核验失败时停止开窗。
    核验完成后，在同一个 `recoveryQualification` 添加

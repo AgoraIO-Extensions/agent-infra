@@ -92,7 +92,7 @@ export function activeCodexTrialImage(
 		);
 		if (expectedPullSecret !== undefined)
 			assert(hasOnlyImagePullSecret(spec?.imagePullSecrets, expectedPullSecret),
-				"ACK_4405_QUALIFICATION_PULL_SECRET_MISMATCH");
+				"ACK_4405_QUALIFICATION_PULL_REFERENCE_MISMATCH");
 		const env =
 			workers[0].env?.filter(
 				(e) => e.name === "AGENT_INFRA_SIG_CORE_SDK_TRIAL_IMAGE",

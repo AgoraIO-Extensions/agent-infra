@@ -1209,7 +1209,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		const readLayout = (observed) => {
 			if (!pvc) return { layout: {}, node: readNode(observed) };
 			const facts = readCapacityResources(readCapacityResource, observed, inheritsPlacement(job) || protectedCapacity);
-			if (mirror) assert(!facts.account?.imagePullSecrets?.length, "ACK_4405_QUALIFICATION_PULL_SECRET_MISMATCH");
+			if (mirror) assert(!facts.account?.imagePullSecrets?.length, "ACK_4405_QUALIFICATION_PULL_REFERENCE_MISMATCH");
 			const layout = observeTemplatePreflightLayout(job, rendered, observed, facts.pvc, facts.account, facts.network, facts.node);
 			return { layout, node: facts.node, ...(protectedCapacity && { sha256: capacityLayoutSha256(observed, facts) }) };
 		};

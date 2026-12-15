@@ -1829,7 +1829,7 @@ describe("protected recovery qualification", () => {
 
 	const mirrorFailures = {
 		"mirror-worker-extra-pull": [
-			"QUALIFICATION_PULL_SECRET_MISMATCH",
+			"QUALIFICATION_PULL_REFERENCE_MISMATCH",
 			false,
 			0,
 		],
