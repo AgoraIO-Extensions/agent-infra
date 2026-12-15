@@ -1,16 +1,62 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { closeSync } from "node:fs";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:https";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { type TestContext, test } from "node:test";
 import { parseAllDocuments } from "yaml";
 import {
 	ordinaryManifestRevision,
 	readOrdinaryProductionTls,
 } from "../deploy/ack/ordinary-production-readback.ts";
+import { openArtifactEnvironment } from "../deploy/ack/production-action/artifact-environment.ts";
+import { stepErrorCodes } from "../deploy/ack/step-error-codes.ts";
+
+const entry = new URL(
+	"../deploy/ack/ordinary-production-readback.ts",
+	import.meta.url,
+);
+const unavailable = "DEPLOY_ORDINARY_READBACK_UNAVAILABLE";
+
+test("the gate CLI preserves its fixed rejection and identifies failure reading the active release", () => {
+	const preload = `data:text/javascript,${encodeURIComponent(`
+		import { syncBuiltinESMExports } from "node:module";
+		process.getBuiltinModule("node:child_process").spawnSync = () => ({
+			status: 1, stdout: "", stderr: "PRIVATE_SYNTHETIC_STDERR"
+		});
+		syncBuiltinESMExports();
+	`)}`;
+	const result = spawnSync(
+		process.execPath,
+		["--import", preload, entry.pathname, "gate", "/synthetic/rendered", "12"],
+		{
+			encoding: "utf8",
+			env: {
+				KUBECONFIG: "/synthetic/kubeconfig",
+				AGENT_INFRA_HELM_HISTORY_NAMESPACE: "agent-infra-helm-history",
+				AGENT_INFRA_RELEASE_FILE: "/synthetic/candidate",
+				AGENT_INFRA_PRODUCTION_PHASE: "apply",
+				GITHUB_SHA: "a".repeat(40),
+				GITHUB_RUN_ID: "100",
+				GITHUB_RUN_ATTEMPT: "1",
+			},
+		},
+	);
+	assert.equal(result.status, 1);
+	assert.equal(result.stdout, "");
+	assert.equal(
+		result.stderr,
+		`${unavailable}\nORDINARY_READBACK_RELEASE_READ\n`,
+	);
+	assert.deepEqual(stepErrorCodes(result.stderr), [
+		unavailable,
+		"ORDINARY_READBACK_RELEASE_READ",
+	]);
+});
 
 test("ordinary readback proves active rollback revisions against the archived Worker manifest", () => {
 	const sourceSha = "a".repeat(40);
@@ -28,7 +74,7 @@ test("ordinary readback proves active rollback revisions against the archived Wo
 		[10, release(10, "Upgrade complete")],
 		[12, release(12, "Rollback to 10")],
 	]);
-	const readArchive = (revision: number) => archives.get(revision)!;
+	const readArchive = (revision: number) => archives.get(revision);
 	assert.equal(
 		ordinaryManifestRevision(release(11, "Upgrade complete"), readArchive),
 		11,
@@ -59,7 +105,7 @@ test("ordinary readback proves active rollback revisions against the archived Wo
 	);
 });
 
-test("ordinary production readback sends only its fixed request over the pinned TLS service identity", async (t) => {
+async function fixtureTls(t: TestContext) {
 	const directory = await mkdtemp(join(tmpdir(), "ordinary-production-tls-"));
 	t.after(() => rm(directory, { recursive: true, force: true }));
 	const domain = "agent-infra-template-publication.agent-infra.svc";
@@ -90,6 +136,11 @@ test("ordinary production readback sends only its fixed request over the pinned 
 		readFile(keyFile),
 		readFile(certFile, "utf8"),
 	]);
+	return { directory, domain, key, cert };
+}
+
+test("ordinary production readback sends only its fixed request over the pinned TLS service identity", async (t) => {
+	const { domain, key, cert } = await fixtureTls(t);
 	const received: unknown[] = [];
 	let response = JSON.stringify({ schemaVersion: 1 });
 	const server = createServer({ key, cert }, async (req, res) => {
@@ -155,6 +206,573 @@ test("ordinary production readback sends only its fixed request over the pinned 
 	assert.deepEqual(JSON.parse(await read(cert)).workers, allWorkers);
 	response = "€".repeat(16_384);
 	await assert.rejects(read(cert), /DEPLOY_ORDINARY_READBACK_UNAVAILABLE/u);
+});
+
+const sentinel = "PRIVATE_SYNTHETIC_DETAIL";
+const sha256 = (value: string) =>
+	createHash("sha256").update(value).digest("hex");
+const uid = (index: number) =>
+	`aabbccdd-dddd-4ddd-8ddd-${String(index).padStart(12, "0")}`;
+
+test("ordinary gate CLI distinguishes bounded failures and keeps its request and registration contract", async (t) => {
+	const { directory, domain, key, cert } = await fixtureTls(t);
+	const rendered = join(directory, "rendered.yaml");
+	const candidate = join(directory, "candidate.json");
+	const fixtures = join(directory, "cluster.json");
+	const trace = join(directory, "trace.jsonl");
+	const verifyInput = join(directory, "capacity.json");
+	const verifyOutput = join(directory, "verify.json");
+	const preload = join(directory, "preload.mjs");
+	const ns = "agent-infra";
+	const sourceSha = "a".repeat(40);
+	const candidateSha = "c".repeat(40);
+	const annotation = "agent-infra.agora.io/ordinary-readback-installation";
+	const install = { namespaceUid: uid(1), revision: 12, sourceSha };
+	const publication = {
+		enabled: true,
+		origin: `https://${domain}`,
+		secretRef: { name: "publication-authority", key: "data" },
+		clusterTLS: { deployerPort: true, caConfigMapName: "publication-ca" },
+	};
+	const replicas = 2;
+	const apiName = "agent-infra-api";
+	const rsName = `${apiName}-fixture`;
+	const image = `fixture.invalid/platform-api@sha256:${"b".repeat(64)}`;
+	const podSpec = { containers: [{ name: "platform-api", image }] };
+	const api = {
+		kind: "Deployment",
+		metadata: { name: apiName, namespace: ns, uid: uid(2), generation: 1 },
+		spec: { replicas, template: { spec: podSpec } },
+		status: {
+			observedGeneration: 1,
+			replicas,
+			readyReplicas: replicas,
+			updatedReplicas: replicas,
+		},
+	};
+	const workerSpec = {
+		containers: [
+			{
+				name: "platform-worker",
+				image,
+				env: [
+					{
+						name: "PLATFORM_WORKER_DEPLOYMENT_MODULE",
+						value: "file:///fixture/deployment.mjs",
+					},
+				],
+				volumeMounts: [
+					{ name: "worker-config", mountPath: "/fixture", readOnly: true },
+				],
+			},
+		],
+		volumes: [
+			{ name: "worker-config", secret: { secretName: "worker-config" } },
+		],
+	};
+	const worker = {
+		...api,
+		spec: { replicas: 1, template: { spec: workerSpec } },
+		status: {
+			observedGeneration: 1,
+			replicas: 1,
+			readyReplicas: 1,
+			updatedReplicas: 1,
+		},
+		metadata: {
+			...api.metadata,
+			name: "agent-infra-worker",
+			uid: uid(10),
+			annotations: { [annotation]: JSON.stringify(install) },
+		},
+	};
+	const pods = [uid(4), uid(5)].map((podUid, index) => ({
+		metadata: {
+			name: `${rsName}-${index}`,
+			namespace: ns,
+			uid: podUid,
+			ownerReferences: [
+				{ kind: "ReplicaSet", name: rsName, uid: uid(3), controller: true },
+			],
+		},
+		spec: podSpec,
+		status: {
+			podIP: "127.0.0.1",
+			conditions: [{ type: "Ready", status: "True" }],
+			containerStatuses: [
+				{
+					name: "platform-api",
+					ready: true,
+					imageID: image,
+					containerID: sentinel,
+					restartCount: 0,
+					state: { running: { startedAt: "2026-01-01T00:00:00Z" } },
+				},
+			],
+		},
+	}));
+	const workerReplicaSetName = "agent-infra-worker-fixture";
+	const workerReplicaSet = {
+		metadata: {
+			name: workerReplicaSetName,
+			namespace: ns,
+			uid: uid(11),
+			ownerReferences: [
+				{
+					kind: "Deployment",
+					name: "agent-infra-worker",
+					uid: uid(10),
+					controller: true,
+				},
+			],
+		},
+	};
+	const workerPod = {
+		...pods[0],
+		spec: workerSpec,
+		metadata: {
+			...pods[0].metadata,
+			uid: uid(12),
+			ownerReferences: [
+				{
+					kind: "ReplicaSet",
+					name: workerReplicaSetName,
+					uid: uid(11),
+					controller: true,
+				},
+			],
+		},
+		status: {
+			...pods[0].status,
+			containerStatuses: [
+				{ ...pods[0].status.containerStatuses[0], name: "platform-worker" },
+			],
+		},
+	};
+	const secret = {
+		kind: "Secret",
+		metadata: { name: "worker-config" },
+		immutable: true,
+		data: { "configuration.mjs": Buffer.from(sentinel).toString("base64") },
+	};
+	const manifest = [
+		"kind: ConfigMap\nmetadata:\n  name: publication-policy\n  annotations:",
+		`    agent-infra.agora.io/template-publication-config: "${Buffer.from(JSON.stringify(publication)).toString("base64")}"`,
+		"---",
+		JSON.stringify(api),
+		"---",
+		JSON.stringify(worker),
+		"---",
+		JSON.stringify(secret),
+		"",
+	].join("\n");
+	const cluster = {
+		manifest,
+		values: {
+			deploymentRelease: { source: { sha: sourceSha } },
+			automaticTemplatePublication: publication,
+		},
+		cert,
+		api,
+		worker,
+		workerPod,
+		workerReplicaSet,
+		secret,
+		namespace: { metadata: { name: ns, uid: uid(1) } },
+		pods: { items: pods },
+		replicaSets: {
+			items: [
+				{
+					metadata: {
+						name: rsName,
+						namespace: ns,
+						uid: uid(3),
+						ownerReferences: [
+							{
+								kind: "Deployment",
+								name: apiName,
+								uid: uid(2),
+								controller: true,
+							},
+						],
+					},
+				},
+			],
+		},
+	};
+	await Promise.all([
+		writeFile(rendered, manifest),
+		writeFile(
+			candidate,
+			JSON.stringify({
+				source: { sha: candidateSha },
+				version: "v1.2.3",
+				fixture: sentinel,
+			}),
+		),
+		writeFile(fixtures, JSON.stringify(cluster)),
+		writeFile(
+			verifyInput,
+			JSON.stringify({
+				policy: {
+					namespace: ns,
+					resourceProfileRef: "fixture",
+					resources: {
+						requests: { cpu: "1", memory: "1Gi" },
+						limits: { cpu: "1", memory: "1Gi" },
+					},
+				},
+				profiles: [],
+			}),
+		),
+		writeFile(
+			preload,
+			String.raw`
+import assert from "node:assert/strict";
+import { appendFileSync, readFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+const { MODE: mode, FIXTURE: fixtureFile, TRACE: trace, PORT: port } = process.env;
+const fixture = JSON.parse(readFileSync(fixtureFile, 'utf8'));
+const record = (value) => appendFileSync(trace, JSON.stringify(value) + '\n');
+const ok = (data) => ({ status: 0, stdout: JSON.stringify(data) });
+const failed = { status: 1, stderr: 'PRIVATE_SYNTHETIC_DETAIL' };
+let releaseReads = 0;
+process.getBuiltinModule('node:child_process').spawnSync = (bin, args, options) => {
+ if (bin === process.execPath && args[0].endsWith('/production-action/register.ts')) {
+   assert.equal(options.env.ACTIONS_RUNTIME_TOKEN, 'synthetic-artifact-token');
+   record(['register', options.timeout, JSON.parse(options.input)]);
+   return { status: mode === 'registration' ? 2 : 0 };
+ }
+ if (bin === 'helm') {
+   assert.equal(options.timeout, 130000);
+   if (args.includes('status')) {
+     releaseReads++; record(['release', releaseReads]);
+     if (releaseReads === 2 && mode === 'final-read') return failed;
+     return ok({ version: releaseReads === 2 && mode === 'final-revision' ? 13 : 12, info: { status: 'deployed' } });
+   }
+   if (args.includes('manifest')) return { status: 0, stdout: fixture.manifest };
+   if (args.includes('values')) return ok(fixture.values);
+ }
+ if (bin === 'kubectl') {
+   const kind = args[args.indexOf('get') + 1];
+   assert.equal(options.timeout, ['namespace', 'pods', 'replicasets'].includes(kind) ? 30000 : 130000);
+   if (kind === 'namespace') return ok(fixture.namespace);
+   if (kind === 'ConfigMap') return ok({ data: { 'ca.crt': fixture.cert } });
+   if (kind === 'Deployment') return ok(args.includes('agent-infra-api') ? fixture.api : fixture.worker);
+   const worker = args.some((arg) => arg.endsWith('component=platform-worker'));
+   if (kind === 'Secret') return ok(fixture.secret);
+   if (kind === 'replicasets') return ok(worker ? { items: [fixture.workerReplicaSet] } : fixture.replicaSets);
+   if (kind === 'pods') {
+     if (worker) return ok({ items: [fixture.workerPod] });
+     if (mode === 'target-read') return failed;
+     if (mode === 'final-replica' && releaseReads === 2) fixture.pods.items[0].status.containerStatuses[0].restartCount++;
+     return ok(fixture.pods);
+   }
+ }
+ throw new Error('PRIVATE_SYNTHETIC_DETAIL');
+};
+const timeout = AbortSignal.timeout.bind(AbortSignal);
+AbortSignal.timeout = (ms) => {
+ record(['timeout', ms]);
+ return timeout(mode === 'timeout' ? 1000 : ms);
+};
+let budget;
+const shared = (signal) => { budget ??= signal; assert.equal(signal, budget); };
+globalThis.fetch = async (url, { headers, signal }) => {
+ shared(signal);
+ assert.equal(headers.Authorization, 'Bearer PRIVATE_SYNTHETIC_DETAIL');
+ record(['oidc', url.searchParams.get('audience').split(':').at(-1)]);
+ if (mode === 'oidc') throw new Error('PRIVATE_SYNTHETIC_DETAIL');
+ return Response.json({ value: 'PRIVATE_SYNTHETIC_DETAIL' });
+};
+const tls = process.getBuiltinModule('node:https');
+const request = tls.request;
+tls.request = ({ signal, ...options }, callback) => {
+ shared(signal);
+ return request({ ...options, signal, port: Number(port),
+   ...(mode === 'tls' ? { ca: '' } : {}),
+   lookup: (_host, _opts, done) => done(null, [{ address: '127.0.0.1', family: 4 }]) }, callback);
+};
+syncBuiltinESMExports();
+`,
+		),
+	]);
+
+	let mode: string;
+	let requestBodies: Array<{
+		text: string;
+		challenge?: { apiPodUid: string; nonce: string };
+	}>;
+	let discoveries: number;
+	const gate = {
+		platformMigrationTime: 8,
+		directoryMigrationTime: 9,
+		activeExecutions: 3,
+	};
+	const server = createServer({ key, cert }, async (req, res) => {
+		let text = "";
+		for await (const part of req) text += part;
+		const { challenge } = JSON.parse(text);
+		requestBodies.push({ text, challenge });
+		assert.equal(req.headers.authorization, `Bearer ${sentinel}`);
+		if (mode === "timeout") return;
+		if (mode === "interrupted") {
+			res.setHeader("content-length", 4096);
+			res.write(sentinel, () => res.destroy());
+			return;
+		}
+		if (mode === "forbidden") return res.writeHead(403).end(sentinel);
+		if (mode === "huge") return res.end(sentinel.repeat(2_000));
+		if (mode === "malformed") return res.end(`{"data":${sentinel}`);
+		if (mode === "wrong-hash")
+			return res.end(
+				JSON.stringify({ schemaVersion: 1, requestSha256: sentinel }),
+			);
+		if (mode === "bad-challenge")
+			return res.end(
+				JSON.stringify({
+					schemaVersion: 1,
+					requestSha256: sha256(text),
+					challenge: { apiPodUid: uid(4), nonce: sentinel },
+				}),
+			);
+		const bound = { schemaVersion: 1, requestSha256: sha256(text) };
+		if (!challenge) {
+			const index = mode === "missing-discovery" ? 0 : discoveries++;
+			return res.end(
+				JSON.stringify({
+					...bound,
+					challenge: { apiPodUid: uid(index + 4), nonce: uid(index + 6) },
+				}),
+			);
+		}
+		if (mode === "proof-unavailable") return res.writeHead(503).end(sentinel);
+		if (mode === "wrong-replica") return res.writeHead(421).end(sentinel);
+		if (mode === "verify-proof")
+			return res.end(
+				JSON.stringify({
+					...bound,
+					apiPodUid: challenge.apiPodUid,
+					workers: [{ uid: uid(12), capacitySha256: sentinel }],
+				}),
+			);
+		const facts =
+			mode === "different-proof" && challenge.apiPodUid === uid(5)
+				? { ...gate, platformMigrationTime: 32 }
+				: gate;
+		res.end(
+			JSON.stringify({ ...bound, apiPodUid: challenge.apiPodUid, gate: facts }),
+		);
+	});
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+	t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+
+	const cases = [
+		{ mode: "success", requests: 4, oidc: 4, releaseReads: 2 },
+		{
+			mode: "verify-proof",
+			stage: "PROOF",
+			requests: 4,
+			oidc: 4,
+			releaseReads: 2,
+		},
+		{ mode: "interrupted", stage: "DISCOVER_TRANSPORT", requests: 1, oidc: 1 },
+		{ mode: "target-read", stage: "TARGET", requests: 0, oidc: 0 },
+		{ mode: "registration", stage: "REGISTRATION", requests: 0, oidc: 0 },
+		{ mode: "oidc", stage: "DISCOVER_OIDC", requests: 0, oidc: 1 },
+		{ mode: "tls", stage: "DISCOVER_TRANSPORT", requests: 0, oidc: 1 },
+		{ mode: "timeout", stage: "DISCOVER_TRANSPORT", requests: 1, oidc: 1 },
+		{
+			mode: "forbidden",
+			stage: "DISCOVER_HTTP: HTTP 403",
+			requests: 1,
+			oidc: 1,
+		},
+		{ mode: "huge", stage: "DISCOVER_RESPONSE", requests: 1, oidc: 1 },
+		{ mode: "malformed", stage: "DISCOVER_RESPONSE", requests: 1, oidc: 1 },
+		{ mode: "wrong-hash", stage: "DISCOVER_RESPONSE", requests: 1, oidc: 1 },
+		{ mode: "bad-challenge", stage: "DISCOVER_RESPONSE", requests: 1, oidc: 1 },
+		{
+			mode: "proof-unavailable",
+			stage: "REDEEM_HTTP: HTTP 503",
+			requests: 4,
+			oidc: 4,
+		},
+		{
+			mode: "wrong-replica",
+			stage: "REDEEM_REPLICAS: HTTP 421",
+			requests: 34,
+			oidc: 4,
+		},
+		{
+			mode: "missing-discovery",
+			stage: "DISCOVER_REPLICAS",
+			requests: 17,
+			oidc: 17,
+		},
+		{
+			mode: "final-read",
+			stage: "FINAL_READ",
+			requests: 4,
+			oidc: 4,
+			releaseReads: 2,
+		},
+		{
+			mode: "final-revision",
+			stage: "FINAL_TARGET",
+			requests: 4,
+			oidc: 4,
+			releaseReads: 2,
+		},
+		{
+			mode: "final-replica",
+			stage: "FINAL_TARGET",
+			requests: 4,
+			oidc: 4,
+			releaseReads: 2,
+		},
+		{
+			mode: "different-proof",
+			stage: "PROOF",
+			requests: 4,
+			oidc: 4,
+			releaseReads: 2,
+		},
+	];
+	for (const expected of cases) {
+		await t.test(expected.mode, async () => {
+			mode = expected.mode;
+			requestBodies = [];
+			discoveries = 0;
+			await writeFile(trace, "");
+			const fd = openArtifactEnvironment(directory, {
+				ACTIONS_RESULTS_URL: "http://localhost/",
+				ACTIONS_RUNTIME_TOKEN: "synthetic-artifact-token",
+			});
+			const result = await new Promise<{
+				exit: number | null;
+				stdout: string;
+				stderr: string;
+			}>((resolve, reject) => {
+				const args =
+					mode === "verify-proof"
+						? ["verify", rendered, "12", verifyInput]
+						: ["gate", rendered, "12"];
+				const child = spawn(
+					process.execPath,
+					["--import", preload, entry.pathname, ...args],
+					{
+						env: {
+							KUBECONFIG: join(directory, "kubeconfig"),
+							AGENT_INFRA_HELM_HISTORY_NAMESPACE: "agent-infra-helm-history",
+							AGENT_INFRA_RELEASE_FILE: candidate,
+							AGENT_INFRA_ORDINARY_READBACK_VERIFY_OUTPUT: verifyOutput,
+							AGENT_INFRA_PRODUCTION_PHASE: "apply",
+							GITHUB_SHA: sourceSha,
+							GITHUB_RUN_ID: "100",
+							GITHUB_RUN_ATTEMPT: "1",
+							ACTIONS_ID_TOKEN_REQUEST_URL: `https://fixture.actions.githubusercontent.com/${sentinel}`,
+							ACTIONS_ID_TOKEN_REQUEST_TOKEN: sentinel,
+							MODE: mode,
+							FIXTURE: fixtures,
+							TRACE: trace,
+							PORT: String((server.address() as AddressInfo).port),
+						},
+						timeout: 8_000,
+						stdio: ["ignore", "pipe", "pipe", fd],
+					},
+				);
+				let stdout = "";
+				let stderr = "";
+				child.stdout.setEncoding("utf8").on("data", (chunk) => {
+					stdout += chunk;
+				});
+				child.stderr.setEncoding("utf8").on("data", (chunk) => {
+					stderr += chunk;
+				});
+				child.once("error", reject);
+				child.once("close", (exit) => resolve({ exit, stdout, stderr }));
+			}).finally(() => closeSync(fd));
+			const events: [string, ...unknown[]][] = (await readFile(trace, "utf8"))
+				.trim()
+				.split("\n")
+				.filter(Boolean)
+				.map((line) => JSON.parse(line));
+			if (expected.stage) {
+				const registration =
+					mode === "registration"
+						? "ORDINARY_READBACK_PLAN_CANDIDATE_CHANGED\n"
+						: "";
+				assert.deepEqual(result, {
+					exit: 1,
+					stdout: "",
+					stderr: `${registration + unavailable}\nORDINARY_READBACK_${expected.stage}\n`,
+				});
+				assert.deepEqual(stepErrorCodes(result.stderr), [
+					...(registration ? [registration.trim()] : []),
+					unavailable,
+					`ORDINARY_READBACK_${expected.stage.split(":")[0]}`,
+				]);
+			} else {
+				assert.deepEqual(result, {
+					exit: 0,
+					stdout: `${JSON.stringify(gate)}\n`,
+					stderr: "",
+				});
+			}
+			assert.equal(requestBodies.length, expected.requests);
+			assert.equal(
+				events.filter(([event]) => event === "release").length,
+				expected.releaseReads ?? 1,
+			);
+			const audiences = events
+				.filter(([event]) => event === "oidc")
+				.map(([, digest]) => digest);
+			assert.equal(audiences.length, expected.oidc);
+			const registrations = events.filter(([event]) => event === "register");
+			assert.equal(registrations.length, mode === "target-read" ? 0 : 1);
+			assert.deepEqual(
+				events.filter(([event]) => event === "timeout"),
+				["target-read", "registration"].includes(mode)
+					? []
+					: [["timeout", 45_000]],
+			);
+			if (!registrations.length) return;
+			const [, timeout, binding] = registrations[0];
+			assert.equal(timeout, 45_000);
+			assert(binding && typeof binding === "object");
+			assert.partialDeepStrictEqual(binding, {
+				schemaVersion: 1,
+				phase: "apply",
+				purpose: mode === "verify-proof" ? "verify" : "gate",
+				dispatchSha: sourceSha,
+				run: "100",
+				attempt: "1",
+				target: {
+					...install,
+					manifestRevision: 12,
+					namespace: ns,
+					release: ns,
+				},
+				...(mode === "verify-proof"
+					? { workerUids: [uid(12)] }
+					: {
+							candidate: {
+								sourceSha: candidateSha,
+								version: "v1.2.3",
+								renderSha256: sha256(manifest),
+							},
+						}),
+			});
+			for (const { text, challenge } of requestBodies) {
+				assert.deepEqual(
+					JSON.parse(text),
+					challenge ? { ...binding, challenge } : binding,
+				);
+				assert.ok(audiences.includes(sha256(text)));
+			}
+		});
+	}
 });
 
 test("ordinary readback adoption preserves Helm resource names, permissions and proxy configuration", () => {
