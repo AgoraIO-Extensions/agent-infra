@@ -63,7 +63,7 @@ type Binding = {
 	intent?: RecoveryQualificationIntent;
 };
 type Secret = Record<string, any>;
-type Slot = { read: () => Secret; patch: (patch: unknown) => void; beforePatch?: () => void };
+type Slot = { read: () => Secret; patch: (patch: unknown) => void; beforePatch?: (operations: unknown[]) => void };
 type Job = { outputDirectory: string; configurationRevision: string; modelId: string };
 
 export class RecoveryCandidateError extends Error {}
@@ -191,14 +191,15 @@ function updateSlot({ read, patch, beforePatch }: Slot, target: Target, before: 
 	assert(!Object.hasOwn(before.data ?? {}, recoveryAdoptionAttemptKey), "ACK_4405_CANDIDATE_OPERATION_EXISTS");
 	const data = { ...before.data, [key]: value };
 	const append = key !== receiptKey;
-	beforePatch?.();
+	const operations = [
+		{ op: "test", path: "/metadata/uid", value: uid },
+		{ op: "test", path: "/metadata/resourceVersion", value: resourceVersion },
+		...(before.data === undefined ? [] : [{ op: "test", path: "/data", value: before.data }]),
+		append ? { op: "add", path: `/data/${key}`, value } : { op: "add", path: "/data", value: data },
+	];
+	beforePatch?.(operations);
 	try {
-		patch([
-			{ op: "test", path: "/metadata/uid", value: uid },
-			{ op: "test", path: "/metadata/resourceVersion", value: resourceVersion },
-			...(before.data === undefined ? [] : [{ op: "test", path: "/data", value: before.data }]),
-			append ? { op: "add", path: `/data/${key}`, value } : { op: "add", path: "/data", value: data },
-		]);
+		patch(operations);
 	} catch {
 		// A losing caller can see the winning caller's identical new claim.
 		if (append) throw new RecoveryCandidateError("ACK_4405_CANDIDATE_DELIVERY_UNCONFIRMED");
