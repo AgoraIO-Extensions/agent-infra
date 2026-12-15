@@ -1413,8 +1413,10 @@ Worker Deployment 的 `patch`。Worker rollout 要求具名 Deployment 的 `get/
    对五类对象执行允许名称和拒绝名称的服务端 dry-run，只有确认为同一策略对拒绝才继续。
    合成 Pod dry-run 用无需挂载令牌的 `default` ServiceAccount，因为真实具名账号此时尚未创建。
    执行器用原具名回执 CAS 锁定本次 run/attempt 后才解码、落盘或使用原模型用途材料。
-   子进程复读同一 scope 和原登记，使用五个具名对象测量。原对象 UID/RV 条件删除并逐一
-   确认不存在后，原登记才可 CAS 成功回执。
+   子进程复读同一 scope 和原登记，使用五个具名对象测量。清理用精确 GET 核对 namespace、
+   名称、owner、UID 和当前 resourceVersion，按 UID/RV 前置条件发出一次删除。包括删除响应
+   失败或对象仍在终止时，每件资源都有 60 秒用同名 GET 确认缺失。确认 Pod 缺失后，才按
+   同样规则收回其余四件对象。五件资源均确认缺失且私有测量材料已清除后，原登记才可 CAS 成功回执。
 5. 失败、未确认或超时时，从原私有渠道按回执 UID、`binding.operation` 和
    `binding.qualificationScope.owner` 回读具名回执及原五个对象。保留该登记和原名称，
    交原发布者按 UID/RV 核对残留；未确认的对象归属不能用于删除，也不能重派测量或换名。
@@ -1428,6 +1430,11 @@ Worker Deployment 的 `patch`。Worker rollout 要求具名 Deployment 的 `get/
 `ABORTED`、`SYNTAX_ERROR`、`TYPE_ERROR`、`NOT_FOUND` 或 `UNKNOWN`。
 旧执行器受控的单行错误码仍可直接识别。
 
+资源清理异常时，同一行可附加固定的 `cleanup=<资源种类>:<步骤>`，多项用逗号分隔。
+若启动、执行或取证已经失败，原阶段和固定码仍是首错。只有清理失败时，阶段为
+`cleanup`，资源清理固定码为 `PREFLIGHT_CLEANUP_FAILED`，仅私有目录清理失败时为
+`PREFLIGHT_PRIVATE_CLEANUP_FAILED`。
+
 | 阶段 | 下一步 |
 | --- | --- |
 | `input-preparation` | 核对私有输入、候选供给及资格窗口绑定。按固定码定位文件、格式或权限问题。 |
@@ -1436,6 +1443,13 @@ Worker Deployment 的 `patch`。Worker rollout 要求具名 Deployment 的 `get/
 | `terminal-evidence` | 核对本次终态、证据写入及具名回执交付。子进程退出 0 或缺失结果时仍以完整回执为准。 |
 | `cleanup` | 关窗前核对具名临时对象的所有权及 UID、resourceVersion，再按窗口收口步骤处理。 |
 | `preflight-unknown` | 子进程缺少可验证的阶段记录。核对具名回执和窗口收口状态，将执行阶段留为未知。 |
+
+| 清理步骤 | 处置 |
+| --- | --- |
+| `create-unconfirmed` | 创建结果未确认。保留同名对象和本次归属记录，交原发布者核对。 |
+| `initial-read`、`identity-drift` | 初次读取失败，或对象身份、归属发生变化。核对原 namespace、UID、owner 和 resourceVersion，保护同名替换对象。 |
+| `delete-unconfirmed`、`readback-unconfirmed`、`absence-timeout` | 预算内未确认缺失。先按原身份精确回读，若 Pod 缺失仍未确认则保留四件依赖。 |
+| `ledger-write`、`remove` | 核对本次具名对象和私有执行目录，按原资格窗口流程收口。 |
 
 诊断只保留固定枚举，原始输出、路径、命令参数和输入留在私有执行边界。回执仍为
 `claimed` 且缺少合格证据时，模型结果记为 `unknown`。下一次独立资格仍按下述流程审批

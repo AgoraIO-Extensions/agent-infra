@@ -26,6 +26,7 @@ import {
 	recoveryPublication,
 } from "../deploy/ack/isolated-recovery-candidate.ts";
 import { readQualificationScope } from "../deploy/ack/isolated-recovery-qualification.ts";
+import { readQualificationFailure } from "../deploy/ack/template-preflight-failure-codes.mjs";
 import {
 	fixtureAdmissionDenial,
 	fixtureAdmits,
@@ -257,6 +258,7 @@ function maintenanceFixture(
 		apiPilotDrift,
 		qualificationWaitSeconds,
 		recoveryWindow,
+		removeDirectory,
 		childError = false,
 		changeAtWrite,
 		changeInDryRun = false,
@@ -523,7 +525,11 @@ function maintenanceFixture(
 		const actualWrite = fs.writeFileSync;
 		fs.writeFileSync = (file, ...args) => {
 			const result = actualWrite(file, ...args);
-			if (typeof file === "string" && dirname(dirname(file)) === directory) {
+			if (
+				typeof file === "string" &&
+				dirname(dirname(dirname(file))) === directory &&
+				basename(dirname(file)) === "qualification"
+			) {
 				const name = basename(file);
 				if (credentialFiles.includes(name)) credentialEvents.push(name);
 			}
@@ -642,6 +648,16 @@ function maintenanceFixture(
 				};
 				syncBuiltinESMExports();
 			`)}`;
+			const fastCleanupClock = [
+				"cleanup-still-present",
+				"cleanup-readback-denied",
+			].includes(recoveryWindow.mode)
+				? "data:text/javascript," +
+					encodeURIComponent(
+						'const now = performance.now.bind(performance); Object.defineProperty(performance, "now", { value: () => now() * 8 });',
+					)
+				: undefined;
+			const preload = runnerFault || fastCleanupClock;
 			try {
 				const result = runNative("native template preflight", file, args, {
 					...options,
@@ -651,13 +667,13 @@ function maintenanceFixture(
 						KUBECACHEDIR: join(directory, "kube-cache"),
 						PATH: process.env.PATH,
 						TMPDIR: nativeTemp,
-						...(runnerFault && {
-							NODE_OPTIONS: "--import=" + runnerFault,
+						...(preload && {
+							NODE_OPTIONS: "--import=" + preload,
 						}),
 					},
 					// Give the native 30s port-forward wait room for fixture setup and teardown.
 					// The 60s test deadline and qualification expiry are separate bounds.
-					timeout: 45_000,
+					timeout: cleanupScenarios[recoveryWindow.mode] ? 60_000 : 45_000,
 					detached: true,
 					killSignal: "SIGKILL",
 				});
@@ -1065,7 +1081,7 @@ function maintenanceFixture(
 					stdout: (value) => stdout.push(value),
 					stderr: (value) => stderr.push(value),
 				},
-				{ run, caExists: () => true },
+				{ run, caExists: () => true, removeDirectory },
 			);
 		},
 	};
@@ -1501,7 +1517,94 @@ const intentFailures = {
 	"intent-predecessor-mismatch": "CANDIDATE_INTENT_INVALID",
 	"intent-expired": "QUALIFICATION_WINDOW_EXPIRED",
 };
+const cleanupScenarios = {
+	"cleanup-delayed": { passed: true },
+	"cleanup-initial-read-transient": {
+		primary: "stage=runtime-submit code=PORT_FORWARD_FAILED",
+		removed: true,
+	},
+	"cleanup-readback-transient": { passed: true },
+	"cleanup-delete-unknown": { passed: true },
+	"cleanup-after-confirmed-publication": {
+		resource: "MaintenanceDirectory",
+		step: "remove",
+		code: "PREFLIGHT_PRIVATE_CLEANUP_FAILED",
+		removed: true,
+		published: true,
+	},
+	"cleanup-material-directory": {
+		resource: "MaintenanceDirectory",
+		step: "remove",
+		code: "PREFLIGHT_PRIVATE_CLEANUP_FAILED",
+		removed: true,
+	},
+	"cleanup-still-present": { step: "absence-timeout" },
+	"cleanup-readback-denied": { step: "readback-unconfirmed" },
+	"cleanup-readiness-owner-drift": {
+		step: "identity-drift",
+		primary: "stage=pod-startup code=TEMPLATE_POD_READINESS_FAILED",
+	},
+	"cleanup-create-unknown": {
+		step: "create-unconfirmed",
+		primary: "stage=pod-startup code=CHILD_EXIT",
+	},
+};
+test("qualification decoder rejects noncanonical cleanup records and preserves legacy records", () => {
+	const primary =
+		"ACK_4405_QUALIFICATION_FAILED stage=pod-startup code=TEMPLATE_POD_READINESS_FAILED";
+	for (const suffix of [
+		" cleanup=ConfigMap:absence-timeout",
+		" cleanup=Pod:delete",
+		" cleanup=Secret:remove",
+		" cleanup=Pod:initial-read,Pod:initial-read",
+		" cleanup=Secret:initial-read,Pod:initial-read",
+		" cleanup=MaintenanceDirectory:remove",
+		" cleanup=Pod:initial-read synthetic private detail",
+		"\nACK_4405_QUALIFICATION_FAILED stage=cleanup code=PREFLIGHT_CLEANUP_FAILED",
+		" cleanup=" + "Pod:initial-read,".repeat(30),
+	])
+		assert.equal(
+			readQualificationFailure(1, primary + suffix + "\n"),
+			undefined,
+		);
+	assert.equal(
+		readQualificationFailure(
+			1,
+			"ACK_4405_QUALIFICATION_FAILED stage=cleanup code=UNKNOWN cleanup=Pod:initial-read\n",
+		),
+		undefined,
+	);
+	assert.deepEqual(readQualificationFailure(1, primary + "\n"), {
+		stage: "pod-startup",
+		code: "TEMPLATE_POD_READINESS_FAILED",
+	});
+	assert.deepEqual(
+		readQualificationFailure(
+			1,
+			primary + " cleanup=Pod:ledger-write,PrivateDirectory:remove\n",
+		),
+		{
+			stage: "pod-startup",
+			code: "TEMPLATE_POD_READINESS_FAILED",
+			cleanup: new Map([
+				["Pod", "ledger-write"],
+				["PrivateDirectory", "remove"],
+			]),
+		},
+	);
+});
+
 const preflightFailures = {
+	"preflight-cleanup-invalid-combination": {
+		stderr:
+			"ACK_4405_QUALIFICATION_FAILED stage=cleanup code=PREFLIGHT_CLEANUP_FAILED cleanup=Secret:remove\n",
+	},
+	"preflight-failure-and-maintenance-directory": {
+		stderr:
+			"ACK_4405_QUALIFICATION_FAILED stage=pod-startup code=TEMPLATE_POD_READINESS_FAILED cleanup=Pod:identity-drift\n",
+		expected:
+			"ACK_4405_QUALIFICATION_FAILED stage=pod-startup code=TEMPLATE_POD_READINESS_FAILED cleanup=Pod:identity-drift,MaintenanceDirectory:remove",
+	},
 	"preflight-readiness": {
 		stderr: "TEMPLATE_POD_READINESS_FAILED\n",
 		expected: "TEMPLATE_POD_READINESS_FAILED",
@@ -1585,6 +1688,7 @@ const preflightFailures = {
 describe("protected recovery qualification", () => {
 	for (const mode of [
 		...Object.keys(preflightFailures),
+		...Object.keys(cleanupScenarios),
 		"named-success",
 		"foreign-resource",
 		"foreign-resource-forward-failed",
@@ -1623,7 +1727,7 @@ describe("protected recovery qualification", () => {
 		test(
 			`protected maintenance uses one scoped recovery claim with native clients: ${mode}`,
 			{
-				timeout: 60_000,
+				timeout: cleanupScenarios[mode] ? 75_000 : 60_000,
 			},
 			(t) => exerciseRecoveryQualification(t, mode),
 		);
@@ -1980,6 +2084,17 @@ describe("protected recovery qualification", () => {
 			qualificationWaitSeconds: 60,
 			liveDigest: newDigest,
 			recoveryWindow,
+			removeDirectory: (path, options) => {
+				if (
+					(mode === "cleanup-material-directory" &&
+						basename(path) === "qualification") ||
+					((mode === "preflight-failure-and-maintenance-directory" ||
+						mode === "cleanup-after-confirmed-publication") &&
+						basename(path).startsWith("ack-4405-"))
+				)
+					throw new Error(privateMarker);
+				rmSync(path, options);
+			},
 		});
 		if (mode === "named-success") {
 			await resetFixturePortForward(port, recoveryWindow.name, t.signal);
@@ -2042,6 +2157,91 @@ describe("protected recovery qualification", () => {
 					"ACK_4405_QUALIFICATION_FAILED stage=preflight-unknown code=CHILD_EXIT",
 			]);
 			if (!originalReceipt) return;
+		}
+		const cleanup = cleanupScenarios[mode];
+		if (cleanup) {
+			const first =
+				cleanup.primary ??
+				"stage=cleanup code=" + (cleanup.code ?? "PREFLIGHT_CLEANUP_FAILED");
+			const suffix = cleanup.step
+				? " cleanup=" + (cleanup.resource ?? "Pod") + ":" + cleanup.step
+				: "";
+			assert.deepEqual(
+				fixture.stderr,
+				cleanup.passed
+					? []
+					: ["ACK_4405_QUALIFICATION_FAILED " + first + suffix],
+			);
+			assert.equal(result, cleanup.passed ? 0 : 1);
+			assert.equal(
+				facts.receiptStatus,
+				cleanup.passed || cleanup.published ? "passed" : "claimed",
+			);
+			assert.equal(facts.submitCount, cleanup.primary ? 0 : 1);
+			if (mode === "cleanup-initial-read-transient")
+				assert.equal(facts.deniedInitialRead, true);
+			assert.equal(fixture.stdout.length, cleanup.passed ? 1 : 0);
+			assert.deepEqual(
+				facts.writes
+					.filter(([verb]) => verb === "create")
+					.map(([, resource]) => resource),
+				[
+					"secrets",
+					"serviceaccounts",
+					"networkpolicies",
+					"persistentvolumeclaims",
+					"pods",
+				],
+			);
+			const podDelete = facts.calls.findIndex(
+				({ verb, resource }) => verb === "delete" && resource === "pods",
+			);
+			assert.equal(
+				facts.calls.filter(
+					({ verb, resource }) => verb === "delete" && resource === "pods",
+				).length,
+				cleanup.primary && !cleanup.removed ? 0 : 1,
+			);
+			assert.equal(
+				facts.writes.filter(
+					([verb, resource]) => verb === "delete" && resource !== "pods",
+				).length,
+				cleanup.passed || cleanup.removed ? 4 : 0,
+			);
+			assert.equal(
+				facts.remainingKinds.length,
+				cleanup.passed || cleanup.removed ? 0 : 5,
+			);
+			if (podDelete >= 0) {
+				const calls = facts.calls.slice(podDelete + 1);
+				assert(!calls.some(({ verb }) => verb === "list" || verb === "watch"));
+				assert(
+					calls.filter(
+						({ verb, resource, name }) =>
+							verb === "get" &&
+							resource === "pods" &&
+							name === recoveryWindow.name,
+					).length >=
+						(mode === "cleanup-delayed"
+							? 3
+							: mode === "cleanup-readback-transient"
+								? 2
+								: 1),
+				);
+				assert.equal(calls[0].verb, "get");
+				assert.equal(calls[0].resource, "pods");
+			}
+			if (cleanup.published) {
+				assert.equal(await fixture.start(), 1);
+				assert.match(
+					fixture.stderr.at(-1),
+					/ACK_4405_CANDIDATE_OPERATION_EXISTS/u,
+				);
+				const repeated = await snapshot();
+				assert.deepEqual(repeated.writes, facts.writes);
+				assert.equal(repeated.submitCount, 1);
+			}
+			return;
 		}
 		const expectedResult = mode === "named-success" ? 0 : 1;
 		const logs = [
@@ -2113,7 +2313,7 @@ describe("protected recovery qualification", () => {
 			assert.deepEqual(
 				fixture.stderr,
 				[
-					"ACK_4405_QUALIFICATION_FAILED stage=cleanup code=PREFLIGHT_CLEANUP_FAILED",
+					"ACK_4405_QUALIFICATION_FAILED stage=runtime-submit code=PORT_FORWARD_FAILED cleanup=Pod:identity-drift",
 				],
 				logs,
 			);

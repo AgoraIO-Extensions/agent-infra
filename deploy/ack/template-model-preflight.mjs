@@ -33,6 +33,8 @@ import { assertRecoveryCandidateClaim, candidateReceiptName } from "./isolated-r
 import { loadAppSourceModule } from "./app-executor.ts";
 import { assertQualificationFresh, assertQualificationJob, qualificationAbsence, qualificationActor, qualificationGuardStamps, qualificationResources, readQualificationScope } from "./isolated-recovery-qualification.ts";
 
+import { cleanupQualificationResources } from "./template-qualification-cleanup.mjs";
+
 const runner = join(import.meta.dirname, "template-model-preflight-runner.mts");
 const preflightLoopback = "127.0.0.1";
 export { productionPreflightProtocolVersion } from "./production-template-measurement.ts";
@@ -1102,6 +1104,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 	const { privateKey, publicKey, serviceToken, modelCredential, modelEndpoint, expectedNodePrefix, expectedReply, modelConfig, rendered } = prepared;
 	const { pod, binding, pvc, serviceAccount, networkPolicy, attestation } = rendered;
 	let portForward;
+	let firstFailure;
 	const lifecycle = protectedMeasurement && protectedTemplateLifecycle(protectedMeasurement, { ...job, name, identityFile, publicKey });
 	const persistIdentities = async () => {
 		const pending = `${identityFile}.${owner}.pending`;
@@ -1301,7 +1304,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			const exited = once(child, diagnosticFlag ? "close" : "exit").then(([code, signal]) => {
 				if (scope && code !== 0) {
 					const parsed = readQualificationFailure(code, diagnostic);
-					runnerDiagnostic = parsed && parsed.stage !== "cleanup" ? parsed
+					runnerDiagnostic = parsed && parsed.stage !== "cleanup" && !parsed.cleanup ? parsed
 						: { stage: runnerStage, code: signal ? "ABORTED" : "CHILD_EXIT" };
 				} else if (setPreviewStage && code !== 0) {
 					const parsed = readPreviewPreflightFailure(code, diagnostic);
@@ -1382,59 +1385,83 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		}) + "\n", { mode: 0o600, flag: "wx" });
 		await lifecycle?.storeSuccess();
 	} catch (error) {
+		if (scope) firstFailure = {
+			stage: setQualificationStage("cleanup"),
+			error,
+		};
 		await lifecycle?.storeFailure();
 		throw error;
 	} finally {
-		// A successful cleanup leaves the original failure stage intact.
-		const previousStage = setProductionStage?.("cleanup");
-		const previousQualificationStage = setQualificationStage?.("cleanup");
-		const previousPreviewStage = setPreviewStage?.("cleanup");
-		portForward?.child.kill("SIGTERM");
-		const privateCleanup = rm(privateDirectory, { recursive: true, force: true }).then(() => true, () => false);
-		if (trackOwnedResources) {
-			let cleanupFailed = [...identities.values()].some((entry) => entry.uid === null);
-			// An unknown create response cannot justify removing the network boundary around a possibly running Pod.
-			const uncertainPod = identities.has("Pod") && !owned.has("Pod");
-			for (const [kind, plural] of [["Pod", "pods"], ["Secret", "secrets"], ["PersistentVolumeClaim", "persistentvolumeclaims"], ["NetworkPolicy", "networkpolicies"], ["ServiceAccount", "serviceaccounts"]]) {
-				if (uncertainPod) break;
-				if (!owned.has(kind)) continue;
-				try {
-					const raw = run([...kubeArgs, "get", plural, name, "--ignore-not-found", "-o", "json"]);
-					if (!raw.trim()) { identities.get(kind).state = "absent"; await persistIdentities(); continue; }
-					const object = JSON.parse(raw);
-					assert.equal(object.metadata?.uid, owned.get(kind), "PREFLIGHT_CLEANUP_IDENTITY_DRIFT");
-					assert.equal(object.metadata?.labels?.["agent-infra.validation-owner"], owner, "PREFLIGHT_CLEANUP_OWNER_DRIFT");
-					if (scope) assert(object.metadata.name === name && object.metadata.namespace === job.namespace && object.metadata.resourceVersion, "PREFLIGHT_CLEANUP_IDENTITY_DRIFT");
-					run([...kubeArgs, "delete", "--raw", `${kind === "NetworkPolicy" ? "/apis/networking.k8s.io/v1" : "/api/v1"}/namespaces/${job.namespace}/${plural}/${name}`, "-f", "-"], JSON.stringify({ apiVersion: "v1", kind: "DeleteOptions", preconditions: { uid: object.metadata.uid, resourceVersion: object.metadata.resourceVersion } }));
-					if (kind !== "Secret" || singleAgent) run([...kubeArgs, "wait", "--for=delete", ...forName(plural), "--timeout=60s"], undefined, 65_000);
-					if (scope) assert(!scopedKube(["get", plural, name, "--ignore-not-found", "-o", "json"]).trim(), "PREFLIGHT_CLEANUP_IDENTITY_DRIFT");
-					identities.get(kind).state = "deleted";
-					await persistIdentities();
-				} catch {
-					cleanupFailed = true;
-					identities.get(kind).state = "cleanup-unverified";
-					await persistIdentities();
-					// Keep network restrictions and all dependencies if the process boundary is not retired.
-					if (kind === "Pod") break;
-				}
+		if (scope) {
+			portForward?.child.kill("SIGTERM");
+			const cleanup = cleanupQualificationResources({
+				namespace: job.namespace, owner, identities, persistIdentities,
+				kube: (args, input, timeout) => run([...kubeArgs, ...args], input, timeout),
+			});
+			const privateRemoved = await rm(privateDirectory, { recursive: true, force: true }).then(() => true, () => false);
+			const failures = await cleanup;
+			if (!privateRemoved) failures.set("PrivateDirectory", "remove");
+			if (failures.size) {
+				if (firstFailure?.error instanceof QualificationRunnerError)
+					throw new QualificationRunnerError(firstFailure.error.diagnostic, failures);
+				const primary = firstFailure
+					? qualificationFailure(firstFailure.stage, firstFailure.error, failures)
+					: formatQualificationFailure("cleanup", failures.size === 1 && failures.has("PrivateDirectory")
+						? "PREFLIGHT_PRIVATE_CLEANUP_FAILED" : "PREFLIGHT_CLEANUP_FAILED", failures);
+				throw new QualificationRunError(primary);
 			}
-			if (cleanupFailed) throw new Error("PREFLIGHT_CLEANUP_FAILED");
+			if (firstFailure) setQualificationStage(firstFailure.stage);
 		} else {
-			try { run([...kubeArgs, "delete", "pod", name, "--ignore-not-found", "--wait=false"]); } catch {}
-			try { run([...kubeArgs, "delete", "secret", secretName, "--ignore-not-found"]); } catch {}
+			// A successful cleanup leaves the original failure stage intact.
+			const previousStage = setProductionStage?.("cleanup");
+			const previousPreviewStage = setPreviewStage?.("cleanup");
+			portForward?.child.kill("SIGTERM");
+			const privateCleanup = rm(privateDirectory, { recursive: true, force: true }).then(() => true, () => false);
+			if (trackOwnedResources) {
+				let cleanupFailed = [...identities.values()].some((entry) => entry.uid === null);
+				// An unknown create response cannot justify removing the network boundary around a possibly running Pod.
+				const uncertainPod = identities.has("Pod") && !owned.has("Pod");
+				for (const [kind, plural] of [["Pod", "pods"], ["Secret", "secrets"], ["PersistentVolumeClaim", "persistentvolumeclaims"], ["NetworkPolicy", "networkpolicies"], ["ServiceAccount", "serviceaccounts"]]) {
+					if (uncertainPod) break;
+					if (!owned.has(kind)) continue;
+					try {
+						const raw = run([...kubeArgs, "get", plural, name, "--ignore-not-found", "-o", "json"]);
+						if (!raw.trim()) { identities.get(kind).state = "absent"; await persistIdentities(); continue; }
+						const object = JSON.parse(raw);
+						assert.equal(object.metadata?.uid, owned.get(kind), "PREFLIGHT_CLEANUP_IDENTITY_DRIFT");
+						assert.equal(object.metadata?.labels?.["agent-infra.validation-owner"], owner, "PREFLIGHT_CLEANUP_OWNER_DRIFT");
+						run([...kubeArgs, "delete", "--raw", `${kind === "NetworkPolicy" ? "/apis/networking.k8s.io/v1" : "/api/v1"}/namespaces/${job.namespace}/${plural}/${name}`, "-f", "-"], JSON.stringify({ apiVersion: "v1", kind: "DeleteOptions", preconditions: { uid: object.metadata.uid, resourceVersion: object.metadata.resourceVersion } }));
+						if (kind !== "Secret" || singleAgent) run([...kubeArgs, "wait", "--for=delete", ...forName(plural), "--timeout=60s"], undefined, 65_000);
+						identities.get(kind).state = "deleted";
+						await persistIdentities();
+					} catch {
+						cleanupFailed = true;
+						identities.get(kind).state = "cleanup-unverified";
+						await persistIdentities();
+						// Keep network restrictions and all dependencies if the process boundary is not retired.
+						if (kind === "Pod") break;
+					}
+				}
+				if (cleanupFailed) throw new Error("PREFLIGHT_CLEANUP_FAILED");
+			} else {
+				try { run([...kubeArgs, "delete", "pod", name, "--ignore-not-found", "--wait=false"]); } catch {}
+				try { run([...kubeArgs, "delete", "secret", secretName, "--ignore-not-found"]); } catch {}
+			}
+			if (!await privateCleanup) throw new Error("PREFLIGHT_PRIVATE_CLEANUP_FAILED");
+			await lifecycle?.storeCleanup();
+			if (previousStage !== undefined) setProductionStage(previousStage);
+			if (previousPreviewStage !== undefined) setPreviewStage(previousPreviewStage);
 		}
-		if (!await privateCleanup) throw new Error("PREFLIGHT_PRIVATE_CLEANUP_FAILED");
-		await lifecycle?.storeCleanup();
-		if (previousStage !== undefined) setProductionStage(previousStage);
-		if (previousQualificationStage !== undefined) setQualificationStage(previousQualificationStage);
-		if (previousPreviewStage !== undefined) setPreviewStage(previousPreviewStage);
 	}
 	return sessionCompute;
 }
 
-class QualificationRunnerError extends Error {
-	constructor({ stage, code }) {
-		super(formatQualificationFailure(stage, code));
+class QualificationRunError extends Error {}
+
+class QualificationRunnerError extends QualificationRunError {
+	constructor(diagnostic, cleanup) {
+		super(formatQualificationFailure(diagnostic.stage, diagnostic.code, cleanup));
+		this.diagnostic = diagnostic;
 	}
 }
 
@@ -1562,7 +1589,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 		if (previewStage !== undefined)
 			diagnostic = error instanceof PreviewRunnerError && previewStage !== "cleanup" ? error.message : previewPreflightFailure(previewStage, error);
 		else if (qualificationStage !== undefined)
-			diagnostic = error instanceof QualificationRunnerError ? error.message : qualificationFailure(qualificationStage, error);
+			diagnostic = error instanceof QualificationRunError ? error.message : qualificationFailure(qualificationStage, error);
 		else diagnostic = templatePreflightFailureCode(error, productionStage);
 		process.stderr.write(diagnostic + "\n");
 		process.exitCode = 1;

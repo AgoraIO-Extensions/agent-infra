@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
 	existsSync,
+	mkdirSync,
 	mkdtempSync,
 	readFileSync,
 	rmSync,
@@ -26,7 +27,7 @@ import {
 
 import { assertQualificationFresh, assertQualificationJob, qualificationAbsence, qualificationActor, qualificationGuardStamps, readQualificationScope, verifyQualificationWindow } from "./isolated-recovery-qualification.ts";
 
-import { formatQualificationFailure, qualificationFailure, qualificationLifecycleFailureCodes, readQualificationFailure } from "./template-preflight-failure-codes.mjs";
+import { formatQualificationFailure, qualificationFailure, qualificationLifecycleFailureCodes, readQualificationFailure, withMaintenanceDirectoryFailure } from "./template-preflight-failure-codes.mjs";
 
 const repository = "AgoraIO-Extensions/agent-infra";
 const namespace = "ack-community-m1-4405";
@@ -459,7 +460,7 @@ function safeReceipt(report: Reporter, env: NodeJS.ProcessEnv, selected: string,
 	}));
 }
 
-type MaintenanceServices = { run: typeof command; caExists: typeof existsSync };
+type MaintenanceServices = { run: typeof command; caExists: typeof existsSync; removeDirectory?: typeof rmSync };
 type Reporter = { stdout: (message: string) => void; stderr: (message: string) => void };
 type QualificationStage = "input-preparation" | "preflight-unknown" | "terminal-evidence";
 
@@ -470,16 +471,16 @@ function assertRepairBase(inputs: Inputs, state: ReturnType<typeof readInstallat
 		[repair.previousDigest, repair.runtimeHostDigest].includes(state.liveRuntimeDigest), "STALE_REPAIR");
 }
 
-async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceServices, report: Reporter,
-	setQualificationStage: (stage: QualificationStage) => void) {
+async function execute(env: NodeJS.ProcessEnv, { run, caExists, removeDirectory = rmSync }: MaintenanceServices, report: Reporter,
+	setQualificationStage: (stage: QualificationStage) => void, onDirectoryFailure: () => void) {
 	assertMaintenanceSource(env);
 	const selected = env.ACK_4405_COMMAND ?? "";
 	const drain = coreDrainCommands.has(selected);
 	requireValue(drain || ["status", "repair-runtime-host", "qualify-codex", "qualify-codex-recovery", "plan-codex-recovery", "adopt-codex-recovery", "codex-recovery-status"].includes(selected), "COMMAND_INVALID");
 	requireValue(/^[\w.:-]{1,128}$/u.test(env.KUBERNETES_OIDC_AUDIENCE ?? "") && caExists(ca) && env.RUNNER_TEMP, "EXECUTOR_CONFIGURATION");
 	const directory = mkdtempSync(join(env.RUNNER_TEMP, "ack-4405-"));
-	const privateFile = (name: string, contents: string | Buffer) => {
-		const path = join(directory, name);
+	const privateFile = (name: string, contents: string | Buffer, parent = directory) => {
+		const path = join(parent, name);
 		writeFileSync(path, contents, { mode: 0o600, flag: "wx" });
 		return path;
 	};
@@ -744,17 +745,20 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 			}
 			return;
 		}
-		const targetFile = privateFile("target.json", JSON.stringify(target));
-		const templateManifest = privateFile("templates.json", JSON.stringify({
+		const materialDirectory = recovery ? join(directory, "qualification") : directory;
+		if (recovery) mkdirSync(materialDirectory, { mode: 0o700 });
+		const materialFile = (name: string, contents: string | Buffer) => privateFile(name, contents, materialDirectory);
+		const targetFile = materialFile("target.json", JSON.stringify(target));
+		const templateManifest = materialFile("templates.json", JSON.stringify({
 			schemaVersion: 1, commitSha: target.sourceCommit, platform: "linux/amd64",
 			images: { codex: { repository: ghcr + "/agent-runtime-codex", digest: candidate.digest } },
 		}));
-		const grantPrivateKeyFile = join(directory, "grant-key");
-		const runtimeServiceTokenFile = join(directory, "service-token");
-		const relayKeyFile = join(directory, "relay-key");
+		const grantPrivateKeyFile = join(materialDirectory, "grant-key");
+		const runtimeServiceTokenFile = join(materialDirectory, "service-token");
+		const relayKeyFile = join(materialDirectory, "relay-key");
 		const preflightJob = {
 			...JSON.parse(secretBytes(secret, recovery ? "codex-recovery-job.json" : "codex-job.json").toString("utf8")), kubeconfig,
-			worktree: root, outputDirectory: directory, grantPrivateKeyFile, runtimeServiceTokenFile, relayKeyFile,
+			worktree: root, outputDirectory: materialDirectory, grantPrivateKeyFile, runtimeServiceTokenFile, relayKeyFile,
 		};
 		const readCandidateReceipt = () => get("secret", candidateReceiptName);
 		let candidateWrites = 0;
@@ -772,9 +776,9 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 		let claim: ReturnType<typeof claimRecoveryCandidate> | undefined;
 		let guardStamps: string[][] | undefined;
 		const materializeCredentials = () => {
-			privateFile("grant-key", secretBytes(secret, "grant-key"));
-			privateFile("service-token", secretBytes(secret, "service-token"));
-			privateFile("relay-key", secretBytes(secret, "relay-key"));
+			materialFile("grant-key", secretBytes(secret, "grant-key"));
+			materialFile("service-token", secretBytes(secret, "service-token"));
+			materialFile("relay-key", secretBytes(secret, "relay-key"));
 		};
 		if (!qualificationScope) materializeCredentials();
 		else {
@@ -802,14 +806,14 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 					read: readCandidateReceipt, patch: writeCandidatePatch, beforePatch: () => assertQualificationFresh(qualificationScope),
 				});
 				assertQualificationFresh(qualificationScope);
-				scopeFile = privateFile("qualification-scope.json", JSON.stringify({ approved, claim, guardStamps }));
+				scopeFile = materialFile("qualification-scope.json", JSON.stringify({ approved, claim, guardStamps }));
 				materializeCredentials();
 			},
 		};
-		const jobPath = privateFile("codex-job.json", JSON.stringify(preflightJob));
-		const list = privateFile("template-jobs.json", JSON.stringify({ schemaVersion: 1, jobs: [jobPath] }));
+		const jobPath = materialFile("codex-job.json", JSON.stringify(preflightJob));
+		const list = materialFile("template-jobs.json", JSON.stringify({ schemaVersion: 1, jobs: [jobPath] }));
 		const { prepareTemplatePreflight } = await import("./prepare-template-preflight.ts");
-		const [job] = await prepareTemplatePreflight(list, templateManifest, directory, root, target.sourceCommit,
+		const [job] = await prepareTemplatePreflight(list, templateManifest, materialDirectory, root, target.sourceCommit,
 			kubeconfig, namespace, targetFile, { trustedTrialTarget: targetFile, qualification }, initial.manifest);
 		requireValue(job && (!recovery || scopeFile && claim), "QUALIFICATION_INPUT");
 
@@ -828,7 +832,7 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 			const status = error instanceof Error && "status" in error ? error.status : undefined;
 			const stderr = error instanceof Error && "stderr" in error ? error.stderr : undefined;
 			const diagnostic = readQualificationFailure(status, stderr);
-			if (diagnostic) throw new MaintenanceError(formatQualificationFailure(diagnostic.stage, diagnostic.code));
+			if (diagnostic) throw new MaintenanceError(formatQualificationFailure(diagnostic.stage, diagnostic.code, diagnostic.cleanup));
 			const code = status === 1 && typeof stderr === "string" && stderr.length <= 64 && stderr.endsWith("\n")
 				? stderr.slice(0, -1) : "";
 			if (recoveryPreflightFailureCodes.has(code)) throw new MaintenanceError(code);
@@ -855,7 +859,16 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 			qualificationAbsence(qualificationScope, qualificationKube);
 			await publishRecoveryCandidate({
 				claim, job: measuredJob, read: readCandidateReceipt, patch: writeCandidatePatch,
-				beforePatch: () => assertQualificationFresh(qualificationScope),
+				beforePatch: () => {
+					// Publication has already loaded and validated the measurement bytes.
+					try {
+						removeDirectory(materialDirectory, { recursive: true, force: true });
+					} catch {
+						onDirectoryFailure();
+						throw new MaintenanceError(formatQualificationFailure("cleanup", "PREFLIGHT_PRIVATE_CLEANUP_FAILED"));
+					}
+					assertQualificationFresh(qualificationScope);
+				},
 			});
 		}
 		safeReceipt(report, env, selected, inputs, result, observeSuccessor(result), {
@@ -864,10 +877,10 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 		});
 	} finally {
 		try {
-			rmSync(directory, { recursive: true, force: true });
+			removeDirectory(directory, { recursive: true, force: true });
 		} catch (error) {
-			if (selected === "qualify-codex-recovery") throw new MaintenanceError(qualificationFailure("cleanup", error));
-			throw error;
+			if (selected !== "qualify-codex-recovery") throw error;
+			onDirectoryFailure();
 		}
 	}
 }
@@ -879,21 +892,32 @@ export async function runMaintenance(
 ) {
 	const recovery = env.ACK_4405_COMMAND === "qualify-codex-recovery";
 	let stage: QualificationStage = "input-preparation";
+	let directoryFailure = false;
+	let qualificationReceipt: string | undefined;
+	const qualifyReport = { stdout: (value: string) => { qualificationReceipt = value; }, stderr: report.stderr };
+	const noteDirectoryFailure = () => { directoryFailure = true; };
 	try {
-		await execute(env, services, report, value => { stage = value; });
+		await execute(env, services, recovery ? qualifyReport : report, value => { stage = value; }, noteDirectoryFailure);
+		if (directoryFailure) {
+			report.stderr(withMaintenanceDirectoryFailure(formatQualificationFailure("cleanup", "PREFLIGHT_PRIVATE_CLEANUP_FAILED")));
+			return 1;
+		}
+		if (qualificationReceipt !== undefined) report.stdout(qualificationReceipt);
 		return 0;
 	} catch (error) {
 		// Child errors and malformed private input may contain credentials or resource bodies.
 		const safeDrainError = error instanceof Error && coreDrainCommands.has(env.ACK_4405_COMMAND ?? "") &&
 			/^ACK_4405_(?:DRAIN_|BASELINE_OBJECT_)[A-Z_]+$/u.test(error.message);
 		if (recovery && error instanceof Error && qualificationLifecycleFailureCodes.has(error.message)) {
-			report.stderr(qualificationFailure(stage, error));
+			const diagnostic = qualificationFailure(stage, error);
+			report.stderr(directoryFailure ? withMaintenanceDirectoryFailure(diagnostic) : diagnostic);
 			return 1;
 		}
 		const safeQualificationError = error instanceof Error && recovery &&
 			/^ACK_4405_(?:QUALIFICATION_(?:SCOPE_INVALID|RESOURCE_OCCUPIED|GUARD_UNVERIFIED|PERMISSION_UNVERIFIED)|CANDIDATE_(?:SLOT_(?:INVALID|CHANGED)|INTENT_INVALID))$/u.test(error.message);
 		const knownError = error instanceof MaintenanceError || error instanceof RecoveryCandidateError || safeDrainError || safeQualificationError;
-		report.stderr(knownError ? error.message : recovery ? qualificationFailure(stage, error) : "ACK_4405_MAINTENANCE_FAILED");
+		const diagnostic = knownError ? error.message : recovery ? qualificationFailure(stage, error) : "ACK_4405_MAINTENANCE_FAILED";
+		report.stderr(directoryFailure ? withMaintenanceDirectoryFailure(diagnostic) : diagnostic);
 		return 1;
 	}
 }
