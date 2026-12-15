@@ -12,7 +12,7 @@ import { mirrorMinutes, previewPrepareMinutes } from "../../deploy/release/image
 
 import { assemblyEnvironment, assemblyWorkflow, validAssemblyWorkflow } from "./ack-publication-assembly-policy.mjs";
 
-const REQUIRED_WORKFLOWS = ["ack-image-cache.yml", assemblyWorkflow, "auto-merge.yml", "ci-runner-image.yml", "ci-runner.yml", "ci-waiver.yml", "ci.yml", "connection-github-e2e.yml", "daily-gate.yml", "deploy-preview.yml", "deploy-production.yml", "maintain-ack-4405.yml", agentVolumeWorkflow, "mirror-images.yml", "pr-agent-review.yml", "pr-gate-refresh.yml", "pr-gates.yml", "prepare-preview-images.yml", "preview-writer.yml", "production-ops.yml", "publish-images.yml", "publish-signed-own-entry.yml", "qualify-runtime-file-bridge.yml", "release-admission.yml", directoryTlsWorkflow, receiverWorkflow, "secret-scan.yml"];
+const REQUIRED_WORKFLOWS = ["ack-image-cache.yml", assemblyWorkflow, "auto-merge.yml", "check-mirror-sources.yml", "ci-runner-image.yml", "ci-runner.yml", "ci-waiver.yml", "ci.yml", "connection-github-e2e.yml", "daily-gate.yml", "deploy-preview.yml", "deploy-production.yml", "maintain-ack-4405.yml", agentVolumeWorkflow, "mirror-images.yml", "pr-agent-review.yml", "pr-gate-refresh.yml", "pr-gates.yml", "prepare-preview-images.yml", "preview-writer.yml", "production-ops.yml", "publish-images.yml", "publish-signed-own-entry.yml", "qualify-runtime-file-bridge.yml", "release-admission.yml", directoryTlsWorkflow, receiverWorkflow, "secret-scan.yml"];
 
 // Label events must never start a CI run: a newer run without the required CI
 // check hides the passing one and leaves the PR BLOCKED (#3935). ci:skip
@@ -159,6 +159,15 @@ const MIRROR_COPY_STEP = {
     MIRROR_REPOSITORY_PREFIX: "${{ secrets.MIRROR_REPOSITORY_PREFIX }}",
     MIRROR_REGISTRY_USERNAME: "${{ secrets.MIRROR_REGISTRY_USERNAME }}",
     MIRROR_REGISTRY_PASSWORD: "${{ secrets.MIRROR_REGISTRY_PASSWORD }}",
+    MIRROR_SOURCE_PREFIXES: "${{ secrets.MIRROR_SOURCE_PREFIXES }}",
+  },
+};
+
+const MIRROR_SOURCE_CHECK_STEP = {
+  name: "Check source responses", id: "source_check", "timeout-minutes": 6,
+  run: 'exec node deploy/release/image-mirror-source-check.ts read "$RUNNER_TEMP/mirror-source-selection.json" "$RUNNER_TEMP/mirror-source-check.json"',
+  env: {
+    GHCR_TOKEN: "${{ github.token }}",
     MIRROR_SOURCE_PREFIXES: "${{ secrets.MIRROR_SOURCE_PREFIXES }}",
   },
 };
@@ -314,7 +323,8 @@ function validateStepSecrets(errors, workflowName, jobName, step) {
     if (MIRROR_SECRETS.includes(secret)) {
       const fixedStep = workflowName === "mirror-images.yml" && jobName === "mirror" ? MIRROR_COPY_STEP
         : workflowName === "preview-writer.yml" && jobName === "ensure_images" ? PREVIEW_ENSURE_STEP
-        : workflowName === "preview-writer.yml" && jobName === "cleanup_images" ? PREVIEW_CLEANUP_STEP : undefined;
+        : workflowName === "preview-writer.yml" && jobName === "cleanup_images" ? PREVIEW_CLEANUP_STEP
+        : workflowName === "check-mirror-sources.yml" && jobName === "check" && secret === "MIRROR_SOURCE_PREFIXES" ? MIRROR_SOURCE_CHECK_STEP : undefined;
       if (!fixedStep || !isDeepStrictEqual(step, fixedStep) || occurrences !== 1) {
         errors.push(
           `${workflowName}/${jobName}: ${secret} is allowed only in fixed registry steps`,
@@ -1001,6 +1011,46 @@ export function validateWorkflowDocuments(workflows, deployRunnerDockerfile = re
     if (/kubeconfig|aliyun|kubectl/iu.test(JSON.stringify(step)))
       errors.push("Mirror images must not acquire cluster or cloud identity");
   }
+  const sourceCheck = workflows["check-mirror-sources.yml"];
+  const sourceInputs = sourceCheck?.on?.workflow_dispatch?.inputs;
+  const sourceCheckSteps = [
+    ...mirrorSetup,
+    {
+      name: "Verify producer and select approved image", "timeout-minutes": mirrorMinutes.plan,
+      env: {
+        GH_TOKEN: "${{ github.token }}",
+        PUBLISH_RUN_ID: "${{ inputs.publish_run_id }}",
+        PUBLISH_ATTEMPT: "${{ inputs.publish_attempt }}",
+        SOURCE_CHECK_IMAGE: "${{ inputs.image }}",
+        SOURCE_CHECK_OBJECTS: "${{ inputs.objects }}",
+      },
+      run: 'node deploy/release/image-mirror-source-check.ts admit "$RUNNER_TEMP/mirror-source-selection.json"',
+    },
+    MIRROR_SOURCE_CHECK_STEP,
+    {
+      name: "Upload source check result", "timeout-minutes": mirrorMinutes.upload,
+      if: "${{ always() && (steps.source_check.outcome == 'success' || steps.source_check.outcome == 'failure' || steps.source_check.outcome == 'cancelled') }}",
+      uses: "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a",
+      with: {
+        name: "mirror-source-check-${{ github.run_attempt }}",
+        path: "${{ runner.temp }}/mirror-source-check.json",
+        "if-no-files-found": "error",
+      },
+    },
+  ];
+  if (!sameObjectKeys(sourceCheck, ["name", "run-name", "on", "permissions", "jobs"]) ||
+      sourceCheck?.name !== "Check approved mirror sources" || sourceCheck?.["run-name"] !== "main | check-mirror-sources" ||
+      !sameObjectKeys(sourceCheck?.on, ["workflow_dispatch"]) ||
+      !sameObjectKeys(sourceCheck?.on?.workflow_dispatch, ["inputs"]) ||
+      !sameObjectKeys(sourceInputs, ["publish_run_id", "publish_attempt", "image", "objects"]) ||
+      !Object.entries(sourceInputs).every(([name, value]) => value.type === "string" && value.required === (name !== "objects")) ||
+      !sameObject(sourceCheck?.permissions, {contents: "read"}) ||
+      !isDeepStrictEqual(sourceCheck?.jobs, { check: {
+        if: "github.repository == 'AgoraIO-Extensions/agent-infra' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.ref_protected && github.workflow_ref == 'AgoraIO-Extensions/agent-infra/.github/workflows/check-mirror-sources.yml@refs/heads/main'",
+        "runs-on": "agent-infra-mirror", environment: "internal-registry-mirror", "timeout-minutes": 90,
+        permissions: {contents: "read", actions: "read", packages: "read"}, steps: sourceCheckSteps,
+      }}))
+    errors.push("Mirror source checks require protected main, the fixed read-only entry, and their own result artifact");
   validateDeployProduction(errors, workflows);
   const publish = workflows["publish-images.yml"];
   if (publish?.name !== "Publish images" ||

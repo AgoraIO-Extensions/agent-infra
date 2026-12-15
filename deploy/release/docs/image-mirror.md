@@ -82,3 +82,26 @@ registry_target 10 分钟、build 45 分钟，另有 10 分钟供排队以及 5 
 ```sh
 MIRROR_TEST_CRANE=/absolute/path/to/crane node --test tests/image-mirror-crane.test.mjs
 ```
+
+## 核查来源读取
+
+调查复制停止时的来源情况，由发布 Agent 在 Actions 中选择 **Check approved mirror sources**，从受保护的
+main 手动填写成功 Publish images 或 Prepare preview images 的运行号、精确 attempt 和一个计划内的镜像名。
+可加最多三个 SHA-256 摘要，用空格或逗号分隔。摘要必须属于已按原始字节核验的镜像 manifest 的 config 或层。
+作业核对同一次 producer 的制品，按当前来源配置顺序检查。配置为空时读取 GHCR。
+
+读取阶段总限五分钟，单次读取限一分钟。累计最多读取 256 MiB，单个 manifest 或对象最多读取 64 MiB。
+受控 HTTPS GET 使用既有 GHCR 只读身份。GHCR 对象允许一次既有 CDN 跳转，跳转时省略认证头。
+其他来源的认证需要与来源同源的受支持 token 端点。超出认证或跳转范围时，结果记录 `auth_restricted`
+或 `redirect_blocked`，完整性为 `unknown`。
+
+Summary 和 `mirror-source-check-<attempt>` 仅记录执行与来源运行标识、已批准的镜像及摘要、来源序号、阶段、
+字节数、耗时和固定分类。`verified` 要求完整读取且 SHA-256 一致。截断、超限、期限和取消产生
+`incomplete`，未读完整的响应完整性为 `unknown`。复制完成、部署和恢复继续以正常镜像同步回执为准。
+核查记录的是当次来源情况，原复制停止规则仍适用。
+
+固定版 crane 的合成 Registry 测试独立复核 OCI manifest 和 blob 的 GET 路径。
+
+```sh
+MIRROR_TEST_CRANE=/absolute/path/to/crane node --test tests/image-mirror-source-check.test.mjs
+```

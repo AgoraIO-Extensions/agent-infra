@@ -1,0 +1,388 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { promisify } from "node:util";
+import { probeMirrorSources } from "../deploy/release/image-mirror-source-check.ts";
+
+const digestOf = (value) =>
+	`sha256:${createHash("sha256").update(value).digest("hex")}`;
+const mediaType = "application/vnd.oci.image.manifest.v1+json";
+const image = "platform-api";
+const repository = "/v2/private-fixture/platform-api";
+const configDigest = digestOf("fixture-config");
+const blob = Buffer.from("private-fixture-payload");
+const blobDigest = digestOf(blob);
+const manifest = Buffer.from(
+	JSON.stringify({
+		schemaVersion: 2,
+		mediaType,
+		config: { digest: configDigest },
+		layers: [{ digest: blobDigest }],
+	}),
+);
+const manifestDigest = digestOf(manifest);
+// biome-ignore lint/suspicious/noUndeclaredEnvVars: integration test selects a locally installed pinned crane.
+const crane = process.env.MIRROR_TEST_CRANE;
+const execute = promisify(execFile);
+
+async function registry(t, serve) {
+	const requests = [];
+	const server = createServer((request, response) => {
+		requests.push([request.method, request.url]);
+		serve(request, response);
+	});
+	await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+	t.after(async () => {
+		server.closeAllConnections();
+		await new Promise((resolve) => server.close(resolve));
+	});
+	return { host: `127.0.0.1:${server.address().port}`, requests };
+}
+
+function source(t, serveBlob = (_req, res) => res.end(blob)) {
+	return registry(t, (request, response) => {
+		if (request.url === "/v2/") return response.end("{}");
+		if (request.url === `${repository}/manifests/${manifestDigest}`) {
+			response.writeHead(200, { "Content-Type": mediaType });
+			return response.end(manifest);
+		}
+		if (request.url === `${repository}/blobs/${blobDigest}`) {
+			return serveBlob(request, response);
+		}
+		response.writeHead(404).end();
+	});
+}
+
+function probe(sources, options = {}, objects = [blobDigest]) {
+	return probeMirrorSources(
+		{ name: image, digest: manifestDigest, objects },
+		sources.map(({ host }) => `${host}/private-fixture`).join(","),
+		{ sourceProtocol: "http:", ...options },
+	);
+}
+
+test("the source check reads just the approved manifest and requested object in source order", async (t) => {
+	const first = await source(t);
+	const second = await source(t);
+	const { rows, status } = await probe([first, second]);
+	const expected = [
+		["GET", `${repository}/manifests/${manifestDigest}`],
+		["GET", `${repository}/blobs/${blobDigest}`],
+	];
+	assert.deepEqual(first.requests, expected);
+	assert.deepEqual(second.requests, expected);
+	assert.equal(status, "verified");
+	assert.deepEqual(
+		rows.map(({ source, phase, bytes, integrity, observation }) => [
+			source,
+			phase,
+			bytes,
+			integrity,
+			observation,
+		]),
+		[
+			[1, "manifest", manifest.length, "verified", "complete"],
+			[1, "object", blob.length, "verified", "complete"],
+			[2, "manifest", manifest.length, "verified", "complete"],
+			[2, "object", blob.length, "verified", "complete"],
+		],
+	);
+	assert.doesNotMatch(JSON.stringify(rows), /private-fixture|127\.0\.0\.1/u);
+});
+
+test("pinned crane independently verifies the same OCI manifest and blob on a synthetic Registry", {
+	skip: !crane,
+}, async (t) => {
+	assert.equal((await execute(crane, ["version"])).stdout.trim(), "0.22.1");
+	const approved = await source(t);
+	const reference = `${approved.host}/private-fixture/platform-api@`;
+	assert.equal(
+		(await execute(crane, ["manifest", reference + manifestDigest])).stdout,
+		manifest.toString(),
+	);
+	assert.equal(
+		(await execute(crane, ["blob", reference + blobDigest])).stdout,
+		blob.toString(),
+	);
+	assert.deepEqual(
+		approved.requests.filter(([, path]) => path !== "/v2/"),
+		[
+			["GET", `${repository}/manifests/${manifestDigest}`],
+			["GET", `${repository}/blobs/${blobDigest}`],
+		],
+	);
+	assert.ok(approved.requests.every(([method]) => method === "GET"));
+});
+
+test("unlisted objects stop the batch before any blob read or second source", async (t) => {
+	const first = await source(t);
+	const second = await source(t);
+	const result = await probe([first, second], {}, [digestOf("unlisted")]);
+	assert.equal(result.reason, "object_not_listed");
+	assert.equal(first.requests.length, 1);
+	assert.deepEqual(second.requests, []);
+});
+
+test("a source serving different manifest bytes cannot authorize a blob read", async (t) => {
+	const wrong = await registry(t, (_request, response) => {
+		response.end("private-fixture-unapproved-manifest");
+	});
+	const { rows } = await probe([wrong]);
+	assert.equal(wrong.requests.length, 1);
+	assert.equal(rows[0].reason, "digest_mismatch");
+	assert.equal(rows[0].integrity, "mismatch");
+	assert.equal(rows[0].observation, "complete");
+});
+
+test("denials, blocked redirects, and unknown bytes never reach the target or evidence", async (t) => {
+	const target = await registry(t, () => assert.fail("target was contacted"));
+	const denied = await source(t, (_request, response) => {
+		response.writeHead(403, {
+			"x-poison": "Authorization: private-fixture-token",
+		});
+		response.end("private-fixture-stderr");
+	});
+	const redirect = await source(t, (_request, response) => {
+		response
+			.writeHead(307, {
+				location: `http://${target.host}/private-fixture-redirect`,
+			})
+			.end();
+	});
+	const { rows } = await probe([denied, redirect]);
+	assert.deepEqual(
+		rows
+			.filter(({ phase }) => phase === "object")
+			.map(({ reason, observation, integrity }) => [
+				reason,
+				observation,
+				integrity,
+			]),
+		[
+			["denied", "none", "unknown"],
+			["redirect_blocked", "none", "unknown"],
+		],
+	);
+	assert.deepEqual(target.requests, []);
+	assert.doesNotMatch(
+		JSON.stringify(rows),
+		/private-fixture|127\.0\.0\.1|Authorization/u,
+	);
+});
+
+test("wrong blob bytes and a closed partial response have distinct integrity states", async (t) => {
+	const wrong = await source(t, (_request, response) =>
+		response.end("different-bytes"),
+	);
+	const partial = await source(t, (_request, response) => {
+		response.writeHead(200, { "Content-Length": blob.length });
+		response.write(blob.subarray(0, 5), () =>
+			setTimeout(() => response.destroy(), 30),
+		);
+	});
+	const { rows } = await probe([wrong, partial]);
+	assert.deepEqual(
+		rows
+			.filter(({ phase }) => phase === "object")
+			.map(({ reason, observation, integrity, bytes }) => [
+				reason,
+				observation,
+				integrity,
+				bytes,
+			]),
+		[
+			[
+				"digest_mismatch",
+				"complete",
+				"mismatch",
+				Buffer.byteLength("different-bytes"),
+			],
+			["interrupted", "partial", "unknown", 5],
+		],
+	);
+});
+
+test("real chunked object and cumulative response limits cut off the stream", async (t) => {
+	const oversized = await source(t, (_request, response) => {
+		response.writeHead(200);
+		response.write(Buffer.alloc(2048));
+		response.end();
+	});
+	const limit = await probe([oversized], { limits: { objectBytes: 1024 } });
+	assert.deepEqual(
+		limit.rows
+			.slice(1)
+			.map(({ reason, observation, integrity, bytes }) => [
+				reason,
+				observation,
+				integrity,
+				bytes,
+			]),
+		[["response_limit", "partial", "unknown", 1024]],
+	);
+	const healthy = await source(t);
+	const untouched = await source(t);
+	const batch = await probe([oversized, healthy, untouched], {
+		limits: { batchBytes: manifest.length + 100 },
+	});
+	assert.equal(batch.reason, "batch_bytes");
+	assert.equal(batch.bytes, manifest.length + 100);
+	assert.equal(batch.rows[1].integrity, "unknown");
+	assert.deepEqual(healthy.requests, []);
+	assert.deepEqual(untouched.requests, []);
+});
+
+test("per-request timeout, batch timeout, and cancellation preserve partial outcomes", async (t) => {
+	const cancel = new AbortController();
+	const stalled = await source(t, (_request, response) =>
+		response.write(blob.subarray(0, 4)),
+	);
+	const cancelled = await source(t, (_request, response) => {
+		response.write(blob.subarray(0, 4));
+		setTimeout(() => cancel.abort(), 40);
+	});
+	const request = await probe([stalled], { limits: { requestMs: 150 } });
+	const batch = await probe([stalled], { limits: { batchMs: 150 } });
+	const aborted = await probe([cancelled], { signal: cancel.signal });
+	assert.deepEqual(
+		[request, batch, aborted].map(({ rows }) => {
+			const { reason, observation, integrity, bytes } = rows.at(-1);
+			return [reason, observation, integrity, bytes];
+		}),
+		[
+			["request_deadline", "partial", "unknown", 4],
+			["batch_deadline", "partial", "unknown", 4],
+			["cancelled", "partial", "unknown", 4],
+		],
+	);
+});
+test("the CLI scopes GHCR authentication and keeps transport data out of all three reports", async (t) => {
+	const directory = await mkdtemp(join(tmpdir(), "mirror-source-check-cli-"));
+	t.after(() => rm(directory, { recursive: true, force: true }));
+	const authorization = [];
+	const cdn = await registry(t, (request, response) => {
+		authorization.push(request.headers.authorization);
+		response
+			.writeHead(403, { "x-poison": "private-fixture-header" })
+			.end("private-fixture-error");
+	});
+	const upstream = await registry(t, (request, response) => {
+		authorization.push(request.headers.authorization);
+		const url = new URL(request.url, "http://localhost");
+		if (url.pathname === "/token") {
+			assert.equal(
+				url.searchParams.get("scope"),
+				"repository:agoraio-extensions/agent-infra/platform-api:pull",
+			);
+			return response.end(JSON.stringify({ token: "private-fixture-bearer" }));
+		}
+		if (!request.headers.authorization) {
+			return response
+				.writeHead(401, {
+					"www-authenticate":
+						'Bearer realm="",service="ghcr.io",scope="repository:private-fixture-wrong:push"',
+				})
+				.end();
+		}
+		if (url.pathname.endsWith(`/manifests/${manifestDigest}`))
+			return response.end(manifest);
+		response
+			.writeHead(307, {
+				location: `https://pkg-containers.githubusercontent.com/ghcr1/blobs/${blobDigest}?private-fixture-redirect`,
+			})
+			.end();
+	});
+	const preload = join(directory, "transport.mjs");
+	await writeFile(
+		preload,
+		[
+			'import https from "node:https";',
+			'import http from "node:http";',
+			'import { syncBuiltinESMExports } from "node:module";',
+			"https.get = (url, options, callback) => {",
+			'  const host = url.host === "ghcr.io" ? process.env.FIXTURE_UPSTREAM :',
+			'    url.host === "pkg-containers.githubusercontent.com" ? process.env.FIXTURE_CDN : undefined;',
+			'  if (!host) throw Error("fixture expected a known origin");',
+			'  return http.get("http://" + host + url.pathname + url.search, options, callback);',
+			"};",
+			"syncBuiltinESMExports();",
+		].join("\n"),
+	);
+	const selection = join(directory, "selection.json");
+	const result = join(directory, "result.json");
+	const summary = join(directory, "summary.md");
+	await writeFile(
+		selection,
+		JSON.stringify({
+			producer: {
+				run: "9876",
+				attempt: "2",
+				sourceSha: "a".repeat(40),
+				slot: "p1",
+			},
+			image: { name: image, digest: manifestDigest, objects: [blobDigest] },
+		}),
+	);
+	const workflowToken = "private-fixture-workflow";
+	const run = await execute(
+		process.execPath,
+		[
+			"--import",
+			preload,
+			"deploy/release/image-mirror-source-check.ts",
+			"read",
+			selection,
+			result,
+		],
+		{
+			env: {
+				GITHUB_SHA: "b".repeat(40),
+				GITHUB_RUN_ID: "12345",
+				GITHUB_RUN_ATTEMPT: "1",
+				GITHUB_STEP_SUMMARY: summary,
+				GHCR_TOKEN: workflowToken,
+				FIXTURE_UPSTREAM: upstream.host,
+				FIXTURE_CDN: cdn.host,
+			},
+		},
+	).catch((error) => error);
+	assert.equal(run.code, 1);
+	const [artifact, stepSummary] = await Promise.all([
+		readFile(result, "utf8"),
+		readFile(summary, "utf8"),
+	]);
+	assert.doesNotMatch(
+		run.stdout + run.stderr + artifact + stepSummary,
+		/private-fixture|127\.0\.0\.1|githubusercontent|Authorization/u,
+	);
+	const parsed = JSON.parse(artifact);
+	assert.equal(parsed.kind, "mirror-source-check");
+	assert.equal(parsed.status, "incomplete");
+	assert.deepEqual(
+		parsed.rows.map(({ reason, integrity }) => [reason, integrity]),
+		[
+			["ok", "verified"],
+			["denied", "unknown"],
+		],
+	);
+	const basic = `Basic ${Buffer.from(`github-actions:${workflowToken}`).toString("base64")}`;
+	assert.deepEqual(authorization, [
+		undefined,
+		basic,
+		"Bearer private-fixture-bearer",
+		undefined,
+		basic,
+		"Bearer private-fixture-bearer",
+		undefined,
+	]);
+	assert.ok(
+		[...upstream.requests, ...cdn.requests].every(
+			([method]) => method === "GET",
+		),
+	);
+});

@@ -467,7 +467,7 @@ childProcess.execFileSync = (file, args, options) => {
 		const route = args.find(arg => arg.startsWith("repos/")).split("/").slice(3).join("/").replace(/\\?per_page=1$/, "");
 		const named = contents.find(({name}) => route.includes("?name=" + name + "&"));
 		const zip = contents.find(({id}) => route === "actions/artifacts/" + id + "/zip");
-		result = zip ? zip.payload : JSON.stringify(named ? { artifacts: [named] } : metadata.get(route));
+		result = zip ? process.env.MIRROR_FIXTURE_TAMPER === "yes" ? zip.payload.replace(/./u, " ") : zip.payload : JSON.stringify(named ? { artifacts: [named] } : metadata.get(route));
 		elapsed = named || zip ? 60_000 : 30_000;
 		if (!named && !zip && process.env.MIRROR_FIXTURE_OVERRUN === "yes" &&
 			route.startsWith("contents/")) clock += 60_000;
@@ -484,15 +484,24 @@ childProcess.execFileSync = (file, args, options) => {
 syncBuiltinESMExports();
 `,
 	);
-	const runPlan = (overrun) =>
+	const runPlan = (overrun, readonly = false, tamper = "no") =>
 		spawnSync(
 			process.execPath,
-			["--import", preload, "deploy/release/image-mirror.ts", "plan", output],
+			[
+				"--import",
+				preload,
+				...(readonly
+					? ["deploy/release/image-mirror-source-check.ts", "admit"]
+					: ["deploy/release/image-mirror.ts", "plan"]),
+				output,
+			],
 			{
 				env: {
 					PUBLISH_RUN_ID: String(run.id),
 					PUBLISH_ATTEMPT: "2",
 					MIRROR_FIXTURE_OVERRUN: overrun,
+					MIRROR_FIXTURE_TAMPER: tamper,
+					SOURCE_CHECK_IMAGE: "web",
 				},
 				encoding: "utf8",
 			},
@@ -504,6 +513,17 @@ syncBuiltinESMExports();
 	const failure = runPlan("yes");
 	assert.equal(failure.status, 1);
 	assert.equal(failure.stderr.trim(), "MIRROR_PLAN_TIMEOUT");
+	assert.throws(() => statSync(output), { code: "ENOENT" });
+	const readOnly = runPlan("no", true);
+	assert.equal(readOnly.status, 0, readOnly.stderr);
+	assert.deepEqual(JSON.parse(readFileSync(output, "utf8")), {
+		producer: { run: String(run.id), attempt: "2", sourceSha: sha, slot: "p1" },
+		image: { name: "web", digest: digestOf("web-2"), objects: [] },
+	});
+	rmSync(output);
+	const corrupted = runPlan("no", true, "yes");
+	assert.equal(corrupted.status, 1);
+	assert.equal(corrupted.stderr.trim(), "PREVIEW_ARTIFACT_DIGEST_INVALID");
 	assert.throws(() => statSync(output), { code: "ENOENT" });
 });
 
