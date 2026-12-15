@@ -31,7 +31,7 @@ import { nativeFailureCategory, productionTemplatePreflightFailureCodes, qualifi
 
 import { assertRecoveryCandidateClaim, candidateReceiptName } from "./isolated-recovery-candidate.ts";
 import { loadAppSourceModule } from "./app-executor.ts";
-import { assertQualificationFresh, assertQualificationJob, qualificationAbsence, qualificationActor, qualificationGuardStamps, qualificationResources, readQualificationScope } from "./isolated-recovery-qualification.ts";
+import { assertQualificationFresh, assertQualificationJob, assertQualificationPodImage, mirrorQualificationReadbackMatches, qualificationAbsence, qualificationActor, qualificationGuardStamps, qualificationImageTransportEvidence, qualificationResources, readQualificationScope } from "./isolated-recovery-qualification.ts";
 
 import { cleanupQualificationResources } from "./template-qualification-cleanup.ts";
 
@@ -67,15 +67,16 @@ export function preflightLocalPort(value = process.env.AGENT_INFRA_PREFLIGHT_POR
 	return port;
 }
 
-export function projectPodStartupReceipt({ job: input, expectedPod, pod, events }) {
+export function projectPodStartupReceipt({ job: input, expectedPod, pod, events, qualification }) {
 	const job = validateTemplatePreflightJob(input);
+	const podImageReference = qualification?.podImageReference ?? job.imageReference;
 	const uid = pod?.metadata?.uid;
 	if (!expectedPod || pod?.metadata?.name !== expectedPod.name || pod?.metadata?.namespace !== job.namespace ||
 		pod?.metadata?.labels?.["agent-infra.validation-owner"] !== expectedPod.owner ||
 		pod?.metadata?.labels?.["agent-infra.validation-source"] !== job.sourceCommit ||
 		pod?.metadata?.labels?.["agent-infra.validation-scope"] !== job.scope ||
 		pod?.spec?.containers?.length !== ((usesExecutor(job) || job.transport === "paseo-sdk-pod") ? 2 : 1) || pod.spec.containers[0].name !== "runtime" ||
-		pod.spec.containers.some((container) => container.image !== job.imageReference) || typeof uid !== "string" || !uid)
+		pod.spec.containers.some((container) => container.image !== podImageReference) || typeof uid !== "string" || !uid)
 		throw new Error("STARTUP_RECEIPT_BINDING_INVALID");
 	const maximum = job.podReadyTimeoutSeconds + 60;
 	const created = timestampMs(pod.metadata.creationTimestamp);
@@ -137,7 +138,7 @@ async function writePodStartupReceipt(job, expectedPod, pod, qualification) {
 		if (Array.isArray(value.items)) events = value.items;
 	} catch {}
 	await writeFile(join(job.outputDirectory, "pod-startup.receipt.json"), `${JSON.stringify(
-		projectPodStartupReceipt({ job, expectedPod, pod, events }), null, 2,
+		projectPodStartupReceipt({ job, expectedPod, pod, events, qualification }), null, 2,
 	)}\n`, { mode: 0o600, flag: "wx" });
 }
 
@@ -636,6 +637,7 @@ export function renderTemplatePreflightPod({ job: input, owner, publicKey, model
 		assertQualificationJob(qualificationScope, job);
 		assert.equal(owner, qualificationScope.approved.owner, "PREFLIGHT_OWNER_INVALID");
 	}
+	const pullSecret = qualificationScope?.approved.imageTransport?.pullSecretName ?? job.imagePullSecret;
 	const name = qualificationScope?.name ?? (usesExecutor(job) ? `sandbox-preflight-${owner}` : `ack-preflight-${job.templateId}-${owner.slice(0, 8)}`);
 	const validationAgentId = `template-validation-agent-${job.templateId}-${owner.slice(0, 8)}`;
 	const validationScope = `${validationAgentId}:${name}`;
@@ -652,12 +654,12 @@ export function renderTemplatePreflightPod({ job: input, owner, publicKey, model
 		spec: {
 			automountServiceAccountToken: false,
 			restartPolicy: "Never",
-			imagePullSecrets: job.imagePullSecret ? [{ name: job.imagePullSecret }] : [],
+			imagePullSecrets: pullSecret ? [{ name: pullSecret }] : [],
 			...templatePreflightPlacementFields(job),
 			securityContext: { fsGroup: 1000, runAsGroup: 1000, runAsNonRoot: true, runAsUser: 1000, seccompProfile: { type: "RuntimeDefault" } },
 			containers: [{
 				name: "runtime",
-				image: job.imageReference,
+				image: qualificationScope?.podImageReference ?? job.imageReference,
 				ports: [{ containerPort: 3003, protocol: "TCP" }],
 				resources: structuredClone(controlResources(job)),
 				securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: ["ALL"] }, readOnlyRootFilesystem: true },
@@ -1003,7 +1005,11 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 	setProductionStage?.("runtime-inputs");
 	// Only the protected tool (`--production-job`) passes setProductionStage; a preview App never admits production.
 	assert(job.namespace !== "agent-infra" || (app && setProductionStage), "PREFLIGHT_PROTECTED_EXECUTOR_REQUIRED");
-	const trialImage = activeCodexTrialImage(job.namespace, job.kubeconfig);
+	const scope = qualification?.scope;
+	const mirror = scope?.approved.imageTransport;
+	const podImageReference = scope?.podImageReference ?? job.imageReference;
+	const readTrialImage = () => activeCodexTrialImage(job.namespace, job.kubeconfig, mirror?.pullSecretName);
+	const trialImage = readTrialImage();
 	if (trialRequested) assert(trialImage, "PREFLIGHT_TRIAL_WORKER_INVALID");
 	assertCodexPreflightPurpose(job, trialImage, recoveryActiveImage);
 	if (trialImage) {
@@ -1018,7 +1024,6 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 	await mkdir(job.outputDirectory, { recursive: true, mode: 0o700 });
 	const outputInfo = await lstat(job.outputDirectory);
 	if (!outputInfo.isDirectory() || outputInfo.isSymbolicLink() || outputInfo.uid !== process.getuid?.() || (outputInfo.mode & 0o077) !== 0) throw new Error("PREFLIGHT_OUTPUT_NOT_PRIVATE");
-	const scope = qualification?.scope;
 	const owner = scope?.approved.owner ?? randomUUID();
 	const name = scope?.name ?? (usesExecutor(job) ? `sandbox-preflight-${owner}` : `ack-preflight-${job.templateId}-${owner.slice(0, 8)}`);
 	if (!namePattern.test(name)) throw new Error("POD_NAME_INVALID");
@@ -1037,6 +1042,12 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		assert.deepEqual(qualificationGuardStamps(scope, scopedKube), qualification.guardStamps, "ACK_4405_QUALIFICATION_GUARD_UNVERIFIED");
 		assertRecoveryCandidateClaim(() => JSON.parse(scopedKube(["get", "secret", candidateReceiptName, "-o", "json"])), qualification.claim);
 		assertQualificationFresh(scope);
+	};
+	const assertMirrorReadback = (pod) => {
+		if (!mirror) return;
+		assertQualificationPodImage(scope, pod);
+		assert(mirrorQualificationReadbackMatches(pod, job.imageDigest, mirror.pullSecretName),
+			"ACK_4405_QUALIFICATION_POD_IMAGE_MISMATCH");
 	};
 	if (scope) {
 		assertQualificationClaim();
@@ -1158,6 +1169,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 				}
 			}
 			const createdPod = await createOwned(pod);
+			if (mirror) assertQualificationPodImage(scope, createdPod);
 			pod.metadata.uid = createdPod.metadata.uid;
 		} else {
 			run([...kubeArgs, "apply", "-f", "-"], secret);
@@ -1172,7 +1184,8 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			try {
 				const current = JSON.parse(run([...kubeArgs, "get", "pod", name, "-o", "json"]));
 				if (current.metadata?.name === name && current.metadata.labels?.["agent-infra.validation-owner"] === owner &&
-					current.spec?.containers?.length === ((usesExecutor(job) || job.transport === "paseo-sdk-pod") ? 2 : 1) && current.spec.containers[0].image === job.imageReference) {
+					current.spec?.containers?.length === ((usesExecutor(job) || job.transport === "paseo-sdk-pod") ? 2 : 1) && current.spec.containers[0].image === podImageReference) {
+					if (mirror) assertQualificationPodImage(scope, current);
 					observation = { readback: "matched", phase: phases.has(current.status?.phase) ? current.status.phase : "Unknown",
 						waitingReasons: [...new Set((current.status?.containerStatuses ?? []).slice(0, 4).flatMap((container) =>
 							container.state?.waiting ? [reasons.has(container.state.waiting.reason) ? container.state.waiting.reason : "Unknown"] : []))] };
@@ -1187,6 +1200,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		}
 		setProductionStage?.("pod-readback");
 		const measurementPod = JSON.parse(run([...kubeArgs, "get", "pod", name, "-o", "json"]));
+		assertMirrorReadback(measurementPod);
 		readValidationTarget();
 		const computeInstance = observedPreflightComputeInstance(job, measurementPod);
 		const readNode = (pod) => inheritsPlacement(job) ? JSON.parse(run([...kubeArgs, "get", "node", pod.spec.nodeName, "-o", "json"])) : undefined;
@@ -1195,6 +1209,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		const readLayout = (observed) => {
 			if (!pvc) return { layout: {}, node: readNode(observed) };
 			const facts = readCapacityResources(readCapacityResource, observed, inheritsPlacement(job) || protectedCapacity);
+			if (mirror) assert(!facts.account?.imagePullSecrets?.length, "ACK_4405_QUALIFICATION_PULL_SECRET_MISMATCH");
 			const layout = observeTemplatePreflightLayout(job, rendered, observed, facts.pvc, facts.account, facts.network, facts.node);
 			return { layout, node: facts.node, ...(protectedCapacity && { sha256: capacityLayoutSha256(observed, facts) }) };
 		};
@@ -1227,13 +1242,14 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			}
 		};
 		if (recoveryActiveImage !== undefined)
-			assertCodexPreflightPurpose(job, activeCodexTrialImage(job.namespace, job.kubeconfig), recoveryActiveImage);
+			assertCodexPreflightPurpose(job, readTrialImage(), recoveryActiveImage);
 		assertQualificationClaim();
 		const runnerJob = {
 			schemaVersion: 1, scope: job.scope, kubeconfig: job.kubeconfig, namespace: job.namespace,
 			templateId: job.templateId, driver: job.driver, protocol: job.protocol,
 			operatorApprovalRef: job.operatorApprovalRef, worktree: job.worktree, sourceCommit: job.sourceCommit,
-			containerName: name, imageReference: job.imageReference, imageDigest: job.imageDigest,
+			containerName: name, imageReference: podImageReference, imageDigest: job.imageDigest,
+			...(mirror && { qualificationMirrorPullSecret: mirror.pullSecretName }),
 			runtimeBaseUrl: `http://${preflightLoopback}:${port}/`, agentId: `template-validation-agent-${job.templateId}-${owner.slice(0, 8)}`,
 			approvedRelayOrigin: job.approvedRelayOrigin, modelId: job.modelId, modelOptionId: job.modelOptionId,
 			reasoningLevel: job.reasoningLevel, runtimeConfigVersion: job.runtimeConfigVersion,
@@ -1352,13 +1368,15 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			throw error;
 		}
 		const observed = JSON.parse(run([...kubeArgs, "get", "pod", name, "-o", "json"]));
+		assertMirrorReadback(observed);
+		if (mirror) assertCodexPreflightPurpose(job, readTrialImage(), recoveryActiveImage);
 		readValidationTarget();
 		if (computeInstance) assert.equal(observedPreflightComputeInstance(job, observed), computeInstance, "PREFLIGHT_COMPUTE_DRIFT");
 		// As at the start, the layout readback runs before the measurement checks below (#5507).
 		const terminalLayout = readLayout(observed);
 		if (observed.metadata.uid !== measurementPod.metadata.uid ||
 			observed.metadata.labels["agent-infra.validation-owner"] !== owner ||
-			observed.spec.containers[0].image !== job.imageReference ||
+			observed.spec.containers[0].image !== podImageReference ||
 			observed.status.containerStatuses[0].restartCount !== 0 ||
 			measured.imageDigest !== job.imageDigest || measured.sourceCommit !== job.sourceCommit ||
 			measured.transport !== job.transport ||
@@ -1379,6 +1397,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		if (protectedCapacity) assert.equal(terminalLayout.sha256, startingLayout.sha256, "PREFLIGHT_TERMINAL_CAPACITY_DRIFT");
 		await writeFile(join(job.outputDirectory, "runtime-capacity.receipt.json"), JSON.stringify({
 			...projectTemplateCapacity(job, controlResources(job), observed, terminalLayout.layout, computeInstance),
+			...(mirror && { imageTransport: qualificationImageTransportEvidence(scope) }),
 			maximumConcurrentExecutions: 1, terminalStatus: "completed", replyMatched: true,
 			modelOperationCount: measured.modelOperationCount,
 			submittedAt: measured.submittedAt, completedAt: measured.validatedAt,

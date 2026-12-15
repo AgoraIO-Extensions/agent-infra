@@ -1399,6 +1399,22 @@ Worker Deployment 的 `patch`。Worker rollout 要求具名 Deployment 的 `get/
    官方发布 `46897568586/1` 中核实的 `imageDigest`、`architecture: "linux/amd64"`、
    原具名回执的 `receiptUid` 与本窗口的 Unix 毫秒 `expiresAt`。在同一具名供给保留
    `codex-recovery-job.json` 及原用途材料。scope 由受保护供给提供，派发输入只选择命令。
+
+   默认从官方 GHCR 拉取。若本次窗口使用原安装的固定内仓，原发布者先按
+   [工作流 Spec §10.4](../../docs/architecture/SPEC-ai-native-development-workflow.md#104-标准镜像同步)
+   核对官方 `Publish images` 的 `46897568586/1`、来源提交及 `linux/amd64` Codex 摘要。
+   如需补同步，从受保护 main 运行 `Mirror images`，指定 `publish_run_id=46897568586`
+   和 `publish_attempt=1`。核对成功执行的请求输入和同一执行的 `mirror-receipt-<attempt>`，
+   确认回执的来源提交、官方引用及摘要对应原发布，且该镜像状态为 `copied` 或 `present`。
+   用已获准的内仓只读方式按摘要读取
+   `hub.agoralab.co/server/eep/agent-infra/agent-runtime-codex@sha256:<digest>`，
+   核对目标 manifest 的摘要和平台。任一核验失败时停止开窗。
+   核验完成后，在同一个 `recoveryQualification` 添加
+   `"imageTransport": {"kind": "isolated-mirror", "pullSecretName": "<原安装已有引用>"}`。
+   名称必须与原安装 Helm 声明及实际 Worker 的唯一拉取 Secret 引用完全一致。
+   资格 job 保留官方 `imageReference`，内仓模式的 job 省略 `imagePullSecret`。
+   用新的 scope 生成窗口和本次意图的 scope 摘要。
+
 3. 用含该 scope 的私有 JSON 文件运行
    `node deploy/ack/isolated-recovery-qualification.ts <scope-file>` 生成窗口对象。
    原安装者先安装 ValidatingAdmissionPolicy 及 Deny binding，等 observedGeneration 匹配且
@@ -1418,6 +1434,14 @@ Worker Deployment 的 `patch`。Worker rollout 要求具名 Deployment 的 `get/
    失败或对象仍在终止时，每件资源都有 60 秒用同名 GET 确认缺失。确认 Pod 缺失后，才按
    同样规则收回其余四件对象。五件资源均确认缺失且私有维护目录已移除后，原登记才可 CAS 成功回执。
    最终写入和回读使用原 OIDC 配置。配置和补丁通过只读文件描述符交给 kubectl。
+
+   内仓模式下的 dry-run 还须由原策略拒绝两容器混用、缺失或错配拉取引用、
+   额外拉取引用及 ServiceAccount 注入的拉取引用。执行期间回读两个容器镜像、运行摘要
+   和拉取引用。发现不一致按步骤 5 和 6 收口。内仓成功回执仍用正式 `binding.imageReference`
+   记录官方身份，并在三份证据中的 `runtime-capacity.receipt.json` 记录
+   `imageTransport`、Pod 镜像引用和 scope 摘要。只有同一 operation 的具名回执为
+   `passed`、三份证据通过正式读取且窗口已收口，才可继续采用。
+
 5. 失败、未确认或超时时，从原私有渠道按回执 UID、`binding.operation` 和
    `binding.qualificationScope.owner` 回读具名回执及原五个对象。保留该登记和原名称，
    交原发布者按 UID/RV 核对残留；未确认的对象归属不能用于删除，也不能重派测量或换名。

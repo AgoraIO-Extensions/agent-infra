@@ -27,6 +27,9 @@ export function fixtureAdmits(scope, object, dryRun) {
 	)
 		return false;
 	if (object.kind === "Secret") return object.type === "Opaque";
+	const mirror = scope.approved.imageTransport;
+	if (object.kind === "ServiceAccount" && mirror)
+		return object.imagePullSecrets === undefined;
 	if (object.kind !== "Pod") return true;
 	const { spec } = object;
 	const env = (container, key) =>
@@ -34,6 +37,19 @@ export function fixtureAdmits(scope, object, dryRun) {
 			.find((value) => value.name === container)
 			?.env.find((value) => value.name === key)?.value;
 	return (
+		spec.containers.length === 2 &&
+		spec.containers.every(
+			(container) =>
+				container.image ===
+				(mirror
+					? "hub.agoralab.co/server/eep/agent-infra/agent-runtime-codex@" +
+						scope.approved.imageDigest
+					: scope.imageReference),
+		) &&
+		(!mirror ||
+			isDeepStrictEqual(spec.imagePullSecrets, [
+				{ name: "fixture-installation-pull" },
+			])) &&
 		spec.nodeSelector.type === "virtual-kubelet" &&
 		spec.nodeSelector["kubernetes.io/arch"] === "amd64" &&
 		env("runtime", "AGENT_INFRA_RUNTIME_TRANSPORT") === "paseo-sdk-pod" &&
@@ -661,6 +677,11 @@ export async function apiFixture(
 									spec: {
 										template: {
 											spec: {
+												...(scope.approved.imageTransport && {
+													imagePullSecrets: [
+														{ name: "fixture-installation-pull" },
+													],
+												}),
 												containers: [
 													{
 														name: "platform-worker",
@@ -704,6 +725,8 @@ export async function apiFixture(
 			if (dry) {
 				if (mode === "dry-run-pod-drift" && object.kind === "Pod")
 					object.spec.nodeSelector.type = "ordinary";
+				if (mode === "mirror-dry-run-extra-pull" && object.kind === "Pod")
+					object.spec.imagePullSecrets.push({ name: "fixture-foreign-pull" });
 				return reply(201, object);
 			}
 			const uid = `fixture-${resource}`;
@@ -872,6 +895,26 @@ export async function apiFixture(
 		if (!object)
 			return reply(404, status(404, `${resource} "${name}" not found`));
 		if (verb === "get") {
+			if (
+				resource === "pods" &&
+				!podDeleteAttempted &&
+				mode === "mirror-startup-image-drift"
+			) {
+				const drifted = structuredClone(object);
+				drifted.status.containerStatuses[1].imageID =
+					"docker-pullable://" + scope.imageReference;
+				return reply(200, drifted);
+			}
+			if (
+				resource === "pods" &&
+				!podDeleteAttempted &&
+				mode === "mirror-terminal-pull-drift" &&
+				submitCount > 0
+			) {
+				const drifted = structuredClone(object);
+				drifted.spec.imagePullSecrets.push({ name: "fixture-foreign-pull" });
+				return reply(200, drifted);
+			}
 			if (
 				resource === "pods" &&
 				mode === "cleanup-initial-read-transient" &&
