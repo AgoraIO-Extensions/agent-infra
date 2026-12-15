@@ -79,9 +79,13 @@ const singleServiceVariants = new Set([
 
 const sha256 = (value) => createHash("sha256").update(value).digest("hex");
 const canonical = canonicalJsonValueV1;
-const platformAdmissionDigest = (objects) => objects && sha256(JSON.stringify(canonical(
-	objects.map(({ metadata, spec }) => ({ uid: metadata.uid, spec })),
-)));
+function platformAdmissionDigest(objects, atomicPeer) {
+	const snapshot = (admission) => admission?.map(({ metadata, spec }) => ({ uid: metadata.uid, spec }));
+	const recovery = snapshot(atomicPeer?.platformSessionAdmission);
+	const candidate = snapshot(objects);
+	const admission = recovery ? { candidate: candidate ?? null, recovery } : candidate;
+	return admission && sha256(JSON.stringify(canonical(admission)));
+}
 const same = (a, b) =>
 	JSON.stringify(canonical(a)) === JSON.stringify(canonical(b));
 
@@ -382,6 +386,7 @@ export function probePlanV1({
 			files[`manifests/n${plan.entry.index}/${file}`] = stringify(object, {
 				aliasDuplicateObjects: false,
 			});
+	const platformSessionAdmissionSha256 = platformAdmissionDigest(platformSessionAdmission, atomicPeer);
 	return {
 		run: {
 			schemaVersion: 1,
@@ -395,7 +400,7 @@ export function probePlanV1({
 			...(computes === undefined ? {} : { computes }),
 			workerConfigurationSha256,
 			renderedManifestSha256: sha256(renderedManifest),
-			...(platformSessionAdmission && { platformSessionAdmissionSha256: platformAdmissionDigest(platformSessionAdmission) }),
+			...(platformSessionAdmissionSha256 && { platformSessionAdmissionSha256 }),
 			...(atomicPeer && { atomicPeerManifestSha256: atomicPeer.renderedManifestSha256 }),
 			createdAt: new Date(now).toISOString(),
 			nodes: plans.map((plan) => plan.entry),
@@ -922,7 +927,7 @@ async function inputs(namespace, kubectl, command) {
 	}
 	const platformSessionAdmission = readPlatformSessionAdmissionV1(renderedManifest, namespace, kubectl);
 	const target = renderedWorkloadPlacementV1(renderedManifest, namespace, platformSessionAdmission);
-	const atomicPeer = atomicRolloutPeerV1(peerManifest, namespace);
+	const atomicPeer = atomicRolloutPeerV1(peerManifest, namespace, kubectl);
 	const workerSource = readProductionProbeWorkerSourceV1(namespace, target, atomicPeer, command);
 	const derived = await deriveNetworkPolicyDeploymentConfigV1({
 		bootstrapInputsFile: process.env.ACK_BOOTSTRAP_INPUTS_FILE,
@@ -1060,7 +1065,7 @@ function collectValidatedEvidence({
 	if (
 		workerConfigurationSha256 !== run.workerConfigurationSha256 ||
 		sha256(renderedManifest) !== run.renderedManifestSha256 ||
-		platformAdmissionDigest(platformSessionAdmission) !== run.platformSessionAdmissionSha256 ||
+		platformAdmissionDigest(platformSessionAdmission, atomicPeer) !== run.platformSessionAdmissionSha256 ||
 		atomicPeer?.renderedManifestSha256 !== run.atomicPeerManifestSha256
 	)
 		fail("INPUTS_CHANGED_SINCE_RENDER");

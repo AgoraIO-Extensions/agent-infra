@@ -14,6 +14,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { parse, parseAllDocuments, stringify } from "yaml";
 import {
+	atomicRolloutPeerV1,
 	collectNetworkPolicyObservedV1,
 	deriveNetworkPolicyDeploymentConfigV1,
 	renderedWorkloadPlacementV1,
@@ -919,6 +920,74 @@ test("CLI measures an ACS atomic recovery candidate after its Workers have drain
 		JSON.parse(run("render", join(directory, "invalid")).stderr).code,
 		"RENDERED_MANIFEST_INVALID",
 	);
+});
+
+test("assembling a production probe binds the platform admission of its atomic recovery", async (t) => {
+	const chart = renderAckChart({
+		agentWorkloadScheduling: { enabled: true, legacyUnplaced: "reject" },
+		sessionRuntimeScheduling: { enabled: true, compute: "acs" },
+	});
+	assert.equal(chart.status, 0, chart.stderr);
+	const documents = parseAllDocuments(chart.stdout)
+		.map((doc) => doc.toJS())
+		.filter(Boolean);
+	const admissionNames = new Set([
+		"agent-infra-session-eci",
+		"agent-infra-session-network-compute",
+	]);
+	const admission = documents.filter((doc) =>
+		admissionNames.has(doc.metadata.name),
+	);
+	assert.equal(admission.length, 4);
+	for (const [index, object] of admission.entries()) {
+		Object.assign(object.metadata, {
+			uid: `11111111-1111-4111-8111-11111111111${index}`,
+			labels: { "app.kubernetes.io/managed-by": "Helm" },
+			annotations: {
+				"meta.helm.sh/release-name": "agent-infra",
+				"meta.helm.sh/release-namespace": "agent-infra",
+			},
+		});
+	}
+	const worker = documents.find(
+		(doc) =>
+			doc.kind === "Deployment" && doc.metadata.name === "agent-infra-worker",
+	);
+	const workerPlacement = worker.spec.template.spec.containers
+		.find((container) => container.name === "platform-worker")
+		.env.filter((entry) => entry.name.endsWith("_PLACEMENT"));
+	const synthetic = parseAllDocuments(renderedEnforcementManifest(namespace))
+		.map((doc) => doc.toJS())
+		.filter((doc) => !admissionNames.has(doc.metadata.name));
+	synthetic[0].spec.template.spec.containers[0].env.push(...workerPlacement);
+	const toManifest = (docs) => docs.map((doc) => stringify(doc)).join("---\n");
+	const renderedManifest = toManifest([...synthetic, ...admission]);
+	const peerManifest = toManifest(synthetic);
+	const readPeer = () =>
+		atomicRolloutPeerV1(peerManifest, namespace, ([verb, resource, name]) => {
+			assert.equal(verb, "get");
+			const object = admission.find(
+				(item) =>
+					item.metadata.name === name &&
+					item.kind.toLowerCase().replace(/policy$/u, "policie") + "s" ===
+						resource,
+			);
+			assert.ok(object);
+			return JSON.stringify(object);
+		});
+
+	const h = await harness({
+		plan: { renderedManifest, atomicPeer: readPeer() },
+	});
+	t.after(() => rm(h.directory, { recursive: true, force: true }));
+	for (const entry of h.plan.run.nodes) await h.runNode(entry.index);
+	const assemble = () =>
+		h.assemble({
+			inputs: { ...h.inputs, renderedManifest, atomicPeer: readPeer() },
+		});
+	assert.equal(assemble().gate, "passed");
+	admission[0].metadata.uid = "22222222-2222-4222-8222-222222222222";
+	assert.equal(code(assemble), "INPUTS_CHANGED_SINCE_RENDER");
 });
 
 test("production CLI requires Worker source even without a distinct recovery image", async (t) => {
