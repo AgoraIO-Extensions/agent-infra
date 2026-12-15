@@ -29,6 +29,7 @@ import {
 import { renderPreviewChart } from "../deploy/ack/preview-chart.ts";
 import { restoreClaudePaseoWithdrawalArchive } from "../deploy/ack/preview-claude-paseo-withdrawal.ts";
 import { renderPreviewValues } from "../deploy/ack/preview-render-values.ts";
+import { previewSingleAgentRelease } from "../deploy/ack/preview-single-agent.ts";
 import {
 	verifyLivePreviewClaudePaseo,
 	verifyPreviewClaudePaseoTarget,
@@ -188,6 +189,319 @@ function fixture(t, id) {
 		target,
 	};
 }
+
+test("the rendered single Agent publication uses the selected installation's PostgreSQL identifiers", async (t) => {
+	const f = fixture(t, "p2");
+	const host = "preview.example.test";
+	f.setLane({
+		...f.lane,
+		productionHosts: ["prod.example.test"],
+		standardTemplateRegistry: {
+			...f.lane.standardTemplateRegistry,
+			endpoint: "https://registry.example",
+			imageReferencePrefix: "registry.example",
+			authentication: {
+				realm: "https://registry.example/token",
+				service: "fixture",
+			},
+			credentialsSecretRef: {
+				name: "registry-reader",
+				key: "credentials.json",
+			},
+		},
+	});
+	const role = "p2_application";
+	const database = "p2_platform_data";
+	const admin = "p2_postgres_admin";
+	const dbUrl = `postgresql://${role}:fixture-password@agent-infra-postgres.${f.namespace}.svc:5432/${database}?sslmode=require`;
+	const record = {
+		sourceSha: sha,
+		binding: {
+			schemaVersion: 1,
+			revision: "publication-1",
+			operatorIds: [uid],
+			target: {
+				schemaVersion: 1,
+				releaseId: "release-preview",
+				agentId: "original-agent",
+				templateId: "claude",
+				expectedConfigurationRevision: 1,
+				expectedImageDigest: "sha256:" + "f".repeat(64),
+				targetImageDigest: digest,
+			},
+		},
+	};
+	const operatorPath = f.config(
+		"environments/p2/operator/single-agent-template-release.json",
+		record,
+	);
+	f.config("values-p2.yaml", {});
+	f.config("values-generic-chart-p2.yaml", {
+		chartSecrets: { enabled: true },
+		postgres: { enabled: true, adminUser: admin, adminSecret: "db-admin" },
+		secrets: { database: "db-app" },
+	});
+	f.config("environments/p2/certificate.json", {
+		publicOrigin: "https://" + host,
+		ingress: {
+			host,
+			enabled: true,
+			className: "nginx",
+			tlsSecret: "fixture-tls",
+		},
+		certificates: [
+			{
+				name: "fixture-tls",
+				secretName: "fixture-tls",
+				dnsNames: [host],
+				clusterIssuer: "fixture",
+			},
+		],
+	});
+	f.material("secrets.json", {
+		items: {
+			"db-app": { keys: { url: "app-url" } },
+			"db-admin": { keys: { password: "admin-password" } },
+		},
+	});
+	f.material("app-url", dbUrl);
+	f.material("admin-password", "fixture-admin-password");
+	const helm = (args) =>
+		execFileSync("helm", args, {
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+	const render = () =>
+		renderPreviewChart({
+			slot: f.slot,
+			release: f.release,
+			chart,
+			work: f.root,
+			ingressClassName: "nginx",
+			skillHubEnabled: false,
+			kube: () => JSON.stringify({ serverVersion: { gitVersion: "v1.36.0" } }),
+			helm,
+		});
+	const rendered = await render();
+	const assertInvalid = (broken) =>
+		assert.rejects(
+			previewSingleAgentRelease(
+				f.slot,
+				broken,
+				helm,
+				() => assert.fail("Unapproved database write"),
+				false,
+			),
+			/PREVIEW_SINGLE_AGENT_RELEASE_INVALID/u,
+		);
+	for (const invalidUrl of [
+		dbUrl.replace(f.namespace, "agent-infra-preview-p5"),
+		dbUrl.replace("agent-infra-postgres", "another-service"),
+		dbUrl.replace(":5432/", ":5433/"),
+		dbUrl.replace(database, "%70latform"),
+		dbUrl + "&host=foreign.example",
+		dbUrl + "&sslmode=disable",
+		dbUrl + "&options=-csearch_path%3Dpublic",
+	]) {
+		const broken = structuredClone(rendered);
+		const bytes = Buffer.from(invalidUrl).toString("base64");
+		broken.values.values.chartSecrets.items["db-app"].data.url = bytes;
+		broken.documents.find(
+			(object) => object.kind === "Secret" && object.metadata.name === "db-app",
+		).data.url = bytes;
+		await assertInvalid(broken);
+	}
+	for (const mutate of [
+		(item) => {
+			item.documents.find(
+				(object) =>
+					object.kind === "Service" &&
+					object.metadata.name === "agent-infra-postgres",
+			).spec.ports[0].port = 5433;
+		},
+		(item) => {
+			item.documents.find(
+				(object) =>
+					object.kind === "Secret" && object.metadata.name === "db-app",
+			).data.url = "ZGlmZmVyZW50";
+		},
+		(item) => {
+			item.documents.find(
+				(object) =>
+					object.kind === "Secret" && object.metadata.name === "db-app",
+			).metadata.namespace = "agent-infra-preview-p5";
+		},
+		(item) => {
+			item.documents
+				.find(
+					(object) =>
+						object.kind === "Deployment" &&
+						object.metadata.name === "agent-infra-worker",
+				)
+				.spec.template.spec.containers.find(
+					(container) => container.name === "platform-worker",
+				)
+				.env.find(
+					(variable) => variable.name === "PLATFORM_DATABASE_URL",
+				).valueFrom.secretKeyRef.name = "db-admin";
+		},
+		(item) => {
+			item.documents
+				.find(
+					(object) =>
+						object.kind === "StatefulSet" &&
+						object.metadata.name === "agent-infra-postgres",
+				)
+				.spec.template.spec.containers.find(
+					(container) => container.name === "postgres",
+				)
+				.env.find((variable) => variable.name === "POSTGRES_USER").value =
+				"admin;bad";
+		},
+	]) {
+		const broken = structuredClone(rendered);
+		mutate(broken);
+		await assertInvalid(broken);
+	}
+	let revision = 2;
+	let values = {
+		...rendered.values.values,
+		configuration: { ...rendered.values.values.configuration, enabled: true },
+		postgres: {
+			...rendered.values.values.postgres,
+			enabled: true,
+			adminUser: admin,
+			adminSecret: "db-admin",
+		},
+		chartSecrets: { ...rendered.values.values.chartSecrets, enabled: true },
+		secrets: { database: "db-app" },
+	};
+	const readRelease = (args) => {
+		if (args[0] === "history")
+			return JSON.stringify([{ status: "deployed", revision }]);
+		assert.equal(args[args.indexOf("--revision") + 1], String(revision));
+		if (args[1] === "manifest") return rendered.manifest;
+		assert.equal(args[1], "values");
+		return JSON.stringify(values);
+	};
+	const commands = [];
+	const kubectl = (args, sql) => {
+		commands.push(args);
+		assert.match(sql, /COMMIT;/u);
+		return "";
+	};
+	const publication = await previewSingleAgentRelease(
+		f.slot,
+		rendered,
+		readRelease,
+		kubectl,
+		false,
+	);
+	publication.verifyRender(rendered);
+	publication.prepare(true);
+	publication.publish();
+	assert.equal(commands.length, 1);
+	const [command] = commands;
+	assert.deepEqual(command.slice(0, 7), [
+		"-n",
+		f.namespace,
+		"exec",
+		"-i",
+		"agent-infra-postgres-0",
+		"-c",
+		"postgres",
+	]);
+	assert.equal(command[command.indexOf("-h") + 1], "/var/run/postgresql");
+	assert.equal(command[command.indexOf("-U") + 1], admin);
+	assert.equal(command[command.indexOf("-d") + 1], database);
+	assert.ok(command.includes("application_role=" + role));
+	assert.ok(command.includes("release_record=" + JSON.stringify(record)));
+	assert.ok(!command.some((argument) => argument.includes("fixture-password")));
+	const replacement = await previewSingleAgentRelease(
+		f.slot,
+		rendered,
+		readRelease,
+		kubectl,
+		true,
+	);
+	replacement.prepare(false);
+	assert.ok(
+		commands
+			.at(-1)
+			.includes(
+				"expected_registration=" +
+					JSON.stringify({ sourceSha: sha, target: record.binding.target }),
+			),
+	);
+	revision = 3;
+	replacement.publish();
+	assert.equal(commands.length, 3);
+	const history = (args) =>
+		args[0] === "history"
+			? JSON.stringify([{ status: "deployed", revision: 2 }])
+			: readRelease(args);
+	revision = 2;
+	for (const recoverable of [true, false]) {
+		const observed = [];
+		const recovering = await previewSingleAgentRelease(
+			f.slot,
+			rendered,
+			history,
+			(args) => {
+				observed.push(args);
+				if (args.includes("read_only=off") || !recoverable)
+					throw Error("unknown result");
+				return "";
+			},
+			false,
+		);
+		recovering.prepare(true);
+		if (recoverable) recovering.publish();
+		else
+			assert.throws(
+				() => recovering.publish(),
+				/PREVIEW_SINGLE_AGENT_RELEASE_INVALID/u,
+			);
+		assert.equal(observed.length, 2);
+		assert.ok(observed[0].includes("read_only=off"));
+		assert.ok(observed[1].includes("read_only=on"));
+		assert.ok(
+			observed.every((args) =>
+				args.includes("release_record=" + JSON.stringify(record)),
+			),
+		);
+	}
+	unlinkSync(operatorPath);
+	const removed = await render();
+	assert.equal(
+		removed.values.values.configuration.api["standard-template-target.json"],
+		undefined,
+	);
+	const cleanup = await previewSingleAgentRelease(
+		f.slot,
+		removed,
+		readRelease,
+		kubectl,
+		true,
+	);
+	cleanup.prepare(false);
+	assert.ok(commands.at(-1).includes("release_record=null"));
+	assert.ok(
+		commands
+			.at(-1)
+			.includes(
+				"expected_registration=" +
+					JSON.stringify({ sourceSha: sha, target: record.binding.target }),
+			),
+	);
+	values = {
+		...values,
+		configuration: { ...removed.values.values.configuration, enabled: true },
+	};
+	revision = 3;
+	cleanup.publish();
+	assert.equal(commands.length, 4);
+});
 
 test("render rejects a Claude Paseo candidate for another installation", async (t) => {
 	const f = fixture(t, "p2");
