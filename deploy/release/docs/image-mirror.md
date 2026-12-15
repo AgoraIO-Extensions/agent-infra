@@ -75,4 +75,14 @@ registry_target 10 分钟、build 45 分钟，另有 10 分钟供排队以及 5 
 生产发版流程先从发布队列确认已同步的版本，生产部署作业直接消费该版本的已发布镜像。
 
 日志在每个镜像开始时记录逻辑名称和 `processing`，结束时记录 `present`、`copied` 或 `failed` 及耗时。
+`mirror_copy_diagnostic` 记录镜像名、来源和尝试序号、观测到的方向与阶段，以及已批准的对象摘要。
+每次尝试最多输出一条复制诊断和一条回读诊断。目标拒绝上传时，上传会话无法对应到批准的对象则记为 `unknown`。
+无可归因的终止证据时，方向和阶段也记为 `unknown`。`processRead` 仅表示子进程读取活动。
+镜像是否复制成功以目标 manifest 的原始字节核对及正式回执为准。
 预览发布仍使用对应成功作业、producer attempt 和完整十镜像回执确认同步。回执缺失或镜像结果不完整时无法确认成功。
+
+修改复制诊断时，使用正式固定版本的 `crane` 运行合成 Registry 回归。测试只访问临时回环端口。
+
+```sh
+MIRROR_TEST_CRANE=/absolute/path/to/crane node --test tests/image-mirror-crane.test.mjs
+```
