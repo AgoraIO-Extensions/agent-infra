@@ -218,6 +218,17 @@ test("called helpers cannot mutate the environment or replace imported dependenc
 	);
 });
 
+test("catalog revalidation is part of the apply path before multi-service writes", () => {
+	const path = worker + "workload-runtime.ts";
+	const anchor = "force = false,\n\t) {";
+	for (const change of [
+		'const labels = options.policy.routeSelector; Object.assign(labels, { component: "api" });',
+		"const ref = options; rewrite(ref);",
+		"return;",
+	])
+		assert.equal(compare(path, anchor, anchor + "\n" + change), false, change);
+});
+
 test("non-writing archive and capacity changes do not mask policy overrides", () => {
 	const client = worker + "kubernetes-client.ts";
 	assert.equal(compare(client, '"workspace-archive",', ""), true);

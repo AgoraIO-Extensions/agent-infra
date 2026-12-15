@@ -291,7 +291,7 @@ function localWiring(tree: ts.SourceFile) {
 		"createPlatformNativeMetadataGatewayOptionsV1", "verifyClaudePaseoWithdrawalV1",
 		"resolveWorkloadExecutionCapacityV1", "matchingCapacity", "isRetainedSessionCapacityCurrentV1",
 		"supportsAcsSession", "resolveNewSessionCapacity", "createSessionSandboxWorkerPolicyV1",
-		"isWorkloadExecutionCapacityCurrentV1", "revalidateCandidateCatalog", "observeRecoveryBindings",
+		"isWorkloadExecutionCapacityCurrentV1", "observeRecoveryBindings",
 		"observe", "observeForDrain", "observeVerifiedControl", "sessionRecoveryConversationAdmissionsV1",
 		"capacityForBinding", "alternateCodexSessionCapacity", "verifiedClaudeBindingCurrent",
 		"createWorkloadRuntimeProbeV1", "createWorkloadReadinessAuthorizationV1", "signReadiness",
@@ -310,7 +310,17 @@ function localWiring(tree: ts.SourceFile) {
 		}
 		if (ts.isFunctionDeclaration(node) && node.name && node.body && !separate.has(node.name.text)) {
 			const key = node.name.text;
-			functions.set(key, (functions.get(key) ?? "") + tokens(node, tree));
+			let body = tokens(node, tree);
+			if (key === "revalidateCandidateCatalog") {
+				// The revision argument is supplied by the verified apply method.
+				// Keep the entire helper, including all statements before validation.
+				const signature = "state : WorkloadReconciliationStateV1 , currentConfigurationRevision : number | undefined , force = false ,";
+				const lookup = "bindingsForAgent ( state . agentId , currentConfigurationRevision )";
+				if (body.includes(signature) && body.includes(lookup)) body = body
+					.replace(signature, "state : WorkloadReconciliationStateV1 , force = false ,")
+					.replace(lookup, "bindingsForAgent ( state . agentId )");
+			}
+			functions.set(key, (functions.get(key) ?? "") + body);
 		}
 		ts.forEachChild(node, visit);
 	}
@@ -479,7 +489,7 @@ function projection(path: string, source: string) {
 			if (owner && ["createPreparedOwning", "createProductionWorkloadWorkerOptionsV1", "createAdapter"].includes(owner.name?.text ?? "")) emit(node);
 		}
 		if (ts.isPropertyAssignment(node) && node.name.getText(tree) === "policy" && node.initializer.getText(tree).includes("options.policy")) emit(node);
-		if (ts.isIdentifier(node) && /egress|networkpolicy|snapshotprojection|resolveWorkerEffective|^createKubernetesRuntimeAdapter|^createMultiServiceRuntimeOperations/i.test(node.text)) {
+		if (ts.isIdentifier(node) && /egress|networkpolicy|snapshotprojection|^workerSelector$|^routeSelector$|^platformApiSelector$|^dnsSelector$|PLATFORM_WORKER_NATIVE_METADATA_GATEWAY_PORT|resolveWorkerEffective|^createKubernetesRuntimeAdapter|^createMultiServiceRuntimeOperations/i.test(node.text)) {
 			const expression = ts.findAncestor(node, parent => ts.isStatement(parent) || ts.isPropertyAssignment(parent));
 			if (expression && !ts.isFunctionDeclaration(expression)) emit(expression);
 		}
