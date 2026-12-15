@@ -3396,6 +3396,164 @@ test("the attempt limit in 24 hours stops Plan and Apply with a public code unti
 	);
 });
 
+test("measurement logs keep each named UTF-8 tail apart from the directory budget", (t) => {
+	const h = harness({
+		acceptance: true,
+		preflightReady: false,
+		logStorage: true,
+	});
+	t.after(h.cleanup);
+	declareEvaluation(h, false);
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "deploy" }),
+		0,
+		h.receipt().error,
+	);
+	const artifact = h.uploadAdministratorPlan();
+	const root = join(h.env({}).RUNNER_TEMP, "deploy-executor", "measure");
+	const nested = join(root, "nested");
+	mkdirSync(nested, { recursive: true });
+	const paths = [];
+	function named(file, content) {
+		const path = join(root, `${file}.log`);
+		writeFileSync(path, content);
+		paths.push(`see ${path}`);
+	}
+	named("short", `X${"q".repeat(65536)}`);
+	named("limit", `Z${"b".repeat(131071)}`);
+	named("utf8", "界".repeat(43691));
+	named("masked", `${JSON.parse(evaluationRuntime).accessKeyId}tail-private`);
+	for (let i = 0; i < 13; i++) named(`named-${i}`, `private-marker-${i}`);
+	for (let i = 0; i < 17; i++)
+		writeFileSync(join(nested, `${i}.log`), `D${"c".repeat(65536)}`);
+	assert.equal(
+		h.run("apply", {
+			...deployApply,
+			...artifact,
+			PREFLIGHT_DIAGNOSTIC: [...paths, `run directory: ${root}`].join("\n"),
+		}),
+		1,
+	);
+	assert.match(h.receipt().error, /template preflight failed/u);
+	const body = gunzipSync(
+		Buffer.from(h.logSecret().data["output.log.gz"], "base64"),
+	).toString();
+	const entries = [
+		...body.matchAll(
+			/--- measurement log (.+?) \(last (\d+) KiB\) ---\n([\s\S]*?)\n--- end ---/gu,
+		),
+	];
+	const files = new Map(
+		entries.map(([, path, , tail]) => [path.split("/").pop(), tail]),
+	);
+	assert.equal(files.get("short.log")?.length, 65537);
+	assert.equal(files.get("short.log")[0], "X");
+	assert.equal(files.get("limit.log")?.length, 131072);
+	assert.equal(files.get("limit.log")[0], "Z");
+	assert.equal(Buffer.byteLength(files.get("utf8.log")), 131070);
+	assert.ok(!files.get("utf8.log").includes("�"));
+	assert.equal(files.get("masked.log"), "[redacted]tail-private");
+	assert.equal(files.get("named-12.log"), "private-marker-12");
+	assert.equal(entries.length, 33);
+	assert.equal(
+		entries.filter(
+			([, path, kib, tail]) =>
+				path.includes("/nested/") && kib === "64" && tail.length === 65536,
+		).length,
+		16,
+	);
+	assert.doesNotMatch(
+		JSON.stringify([
+			h.stdout(),
+			h.stderr(),
+			h.receipt(),
+			h.output(),
+			h.summary(),
+		]),
+		/tail-private|private-marker|short\.log|named-12\.log|q{32}|界{8}/u,
+	);
+});
+
+test("measurement logs preserve the named tail when directory logs overflow the Secret budget", (t) => {
+	const h = harness({
+		acceptance: true,
+		preflightReady: false,
+		logStorage: true,
+	});
+	t.after(h.cleanup);
+	const root = join(h.env({}).RUNNER_TEMP, "deploy-executor", "measure");
+	mkdirSync(root, { recursive: true });
+	const named = join(root, "codex.log");
+	writeFileSync(named, "private-named-tail");
+	for (let i = 0; i < 16; i++)
+		writeFileSync(
+			join(root, `discovered-${i}.log`),
+			randomBytes(48 * 1024).toString("base64"),
+		);
+	assert.equal(
+		h.run("apply", {
+			...deployApply,
+			PREFLIGHT_DIAGNOSTIC: `run directory: ${root}\nsee ${named}`,
+		}),
+		1,
+	);
+	const zipped = Buffer.from(h.logSecret().data["output.log.gz"], "base64");
+	assert.ok(zipped.length <= 700 * 1024);
+	const text = gunzipSync(zipped).toString();
+	const retained = text.match(/discovered-\d+\.log \(last 64 KiB\)/gu) ?? [];
+	assert.ok(retained.length > 0 && retained.length < 16);
+	assert.equal(text.split("private-named-tail").length, 2);
+	assert.doesNotMatch(
+		JSON.stringify([
+			h.stdout(),
+			h.stderr(),
+			h.receipt(),
+			h.output(),
+			h.summary(),
+		]),
+		/private-named-tail|codex\.log|discovered-/u,
+	);
+});
+
+test("measurement logs stay protected when the compressed output exceeds the Secret budget", (t) => {
+	const h = harness({
+		acceptance: true,
+		preflightReady: false,
+		logStorage: true,
+	});
+	t.after(h.cleanup);
+	const root = join(h.env({}).RUNNER_TEMP, "deploy-executor", "measure");
+	mkdirSync(root, { recursive: true });
+	const paths = [];
+	for (let i = 0; i < 12; i++) {
+		const path = join(root, `large-${i}.log`);
+		writeFileSync(
+			path,
+			`${randomBytes(96 * 1024).toString("base64")}private-end-${i}`,
+		);
+		paths.push(`see ${path}`);
+	}
+	assert.equal(
+		h.run("apply", { ...deployApply, PREFLIGHT_DIAGNOSTIC: paths.join("\n") }),
+		1,
+	);
+	const zipped = Buffer.from(h.logSecret().data["output.log.gz"], "base64");
+	assert.ok(zipped.length <= 700 * 1024);
+	const text = gunzipSync(zipped).toString();
+	assert.match(text, /private-end-11/u);
+	assert.equal(text.includes("private-end-0"), false);
+	assert.doesNotMatch(
+		JSON.stringify([
+			h.stdout(),
+			h.stderr(),
+			h.receipt(),
+			h.output(),
+			h.summary(),
+		]),
+		/private-end-|large-11\.log/u,
+	);
+});
+
 test("a registration that finds the attempt cap reports the same public code as the read before measuring", (t) => {
 	const h = harness({ acceptance: true, preflightReady: false });
 	t.after(h.cleanup);
