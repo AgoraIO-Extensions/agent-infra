@@ -59,7 +59,11 @@ it("uses signed protected deploy requests once for their actual installation and
 		target: { ...installation, revision: 125, manifestRevision: 123 },
 		candidate: { sourceSha: "c".repeat(40), renderSha256: "d".repeat(64) },
 	};
-	const encode = async (input: unknown, overrides = {}) => {
+	const encode = async (
+		input: unknown,
+		overrides = {},
+		signer = privateKey,
+	) => {
 		const body = JSON.stringify(input);
 		const digest = createHash("sha256").update(body).digest("hex");
 		const token = await new SignJWT({
@@ -90,7 +94,7 @@ it("uses signed protected deploy requests once for their actual installation and
 			.setIssuedAt()
 			.setNotBefore("0s")
 			.setExpirationTime("2m")
-			.sign(privateKey);
+			.sign(signer);
 		return {
 			method: "POST",
 			headers: {
@@ -126,6 +130,21 @@ it("uses signed protected deploy requests once for their actual installation and
 			"jwt_claims",
 		].map((reason) => ["ordinary-production-readback rejected", { reason }]),
 	);
+	warn.mockClear();
+	const { privateKey: otherSigner } = await generateKeyPair("RS256");
+	const wrongSignature = await app.request(
+		ordinaryProductionReadbackPath,
+		await encode(request, { synthetic: sentinel }, otherSigner),
+	);
+	expect(wrongSignature.status).toBe(403);
+	expect(await wrongSignature.json()).toEqual({
+		schemaVersion: 1,
+		code: "DEPLOY_ORDINARY_READBACK_UNAVAILABLE",
+	});
+	expect(warn.mock.calls).toEqual([
+		["ordinary-production-readback rejected", { reason: "jwt_verification" }],
+	]);
+	expect(verifyNativeBinding).not.toHaveBeenCalled();
 	expect(readPlatform).not.toHaveBeenCalled();
 	expect(readDirectory).not.toHaveBeenCalled();
 	const issueChallenge = async (scope: unknown = request) => {

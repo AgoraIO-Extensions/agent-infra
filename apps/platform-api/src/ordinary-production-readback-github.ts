@@ -80,6 +80,7 @@ export type OrdinaryNativeBindingRejection =
 				| "native_scope_mismatch"
 				| "native_plan_mismatch"
 				| "native_candidate_mismatch"
+				| "native_metadata_incomplete"
 				| "native_metadata_invalid"
 				| "native_metadata_timeout"
 				| "unknown";
@@ -143,6 +144,11 @@ export async function verifyOrdinaryNativeBinding(
 			read(`${attemptPath}/jobs?per_page=100`).then(jobsInfo.parse),
 			read(`${runPath}/artifacts?per_page=100`).then(artifactsInfo.parse),
 		]);
+		if (
+			jobs.total_count !== jobs.jobs.length ||
+			registered.total_count !== registered.artifacts.length
+		)
+			return { reason: "native_metadata_incomplete" };
 		const current = jobs.jobs.filter(
 			({ name }) => name === (phase === "plan" ? "Plan" : "Apply"),
 		);
@@ -168,7 +174,6 @@ export async function verifyOrdinaryNativeBinding(
 					execution.display_title ===
 					`workflow_dispatch | deploy-production | ${command}`,
 			) ||
-			jobs.total_count !== jobs.jobs.length ||
 			current.length !== 1 ||
 			!job ||
 			String(job.id) !== jobId ||
@@ -176,8 +181,7 @@ export async function verifyOrdinaryNativeBinding(
 			String(job.run_attempt) !== attempt ||
 			job.head_sha !== dispatchSha ||
 			job.status !== "in_progress" ||
-			!job.started_at ||
-			registered.total_count !== registered.artifacts.length
+			!job.started_at
 		)
 			return { reason: "native_run_job_mismatch" };
 		const exactRegistration = (

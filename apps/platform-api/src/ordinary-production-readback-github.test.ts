@@ -81,6 +81,7 @@ it.each(["lightweight", "annotated"])(
 		);
 		let artifacts = [currentPlan, originalSelection];
 		let artifactOverride: typeof fetch | undefined;
+		let unlistedJobs = 0;
 		const metadata = vi.fn<typeof fetch>(async (input, init) => {
 			const url = new URL(String(input));
 			const resource = url.pathname.split("/agent-infra/")[1];
@@ -127,7 +128,10 @@ it.each(["lightweight", "annotated"])(
 										conclusion: "success",
 									},
 								];
-					return Response.json({ total_count: jobs.length, jobs });
+					return Response.json({
+						total_count: jobs.length + unlistedJobs,
+						jobs,
+					});
 				}
 				case "actions/runs/4001/artifacts":
 					if (artifactOverride) return artifactOverride(input, init);
@@ -454,6 +458,17 @@ it.each(["lightweight", "annotated"])(
 		await rejectAtRedeem("native_metadata_http", 403);
 		artifactOverride = async () => new Response(sentinel, { status: 429 });
 		await rejectAtRedeem("native_metadata_http", 429);
+		artifactOverride = async () =>
+			Response.json({
+				total_count: artifacts.length + 1,
+				artifacts,
+				unused: sentinel,
+			});
+		await rejectAtRedeem("native_metadata_incomplete");
+		artifactOverride = undefined;
+		unlistedJobs = 1;
+		await rejectAtRedeem("native_metadata_incomplete");
+		unlistedJobs = 0;
 		artifactOverride = async () => Response.json({ total_count: sentinel });
 		await rejectAtRedeem("native_metadata_invalid");
 		artifactOverride = async () => {
