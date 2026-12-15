@@ -163,6 +163,46 @@ test("client namespace, binding predicates and the path to runtime.apply are sea
 		assert.equal(compare(path, before, after), false, before);
 });
 
+test("the executable setup cannot rewrite inputs through new aliases or the environment", () => {
+	const deployment = worker + "deployment-entry.ts";
+	const runtime = worker + "workload-runtime.ts";
+	const egress = "const effectiveWorkerEgress =";
+	const bindings =
+		"const templateModelBindings = validateStandardTemplateModelBindingsV1(";
+	for (const [path, anchor, extra] of [
+		[
+			deployment,
+			egress,
+			'const labels = configuredWorkloadInput.policy.workerSelector; Object.assign(labels, { app: "other" });',
+		],
+		[
+			deployment,
+			egress,
+			"if (configuredNativeMetadataGateway) Object.assign(configuredNativeMetadataGateway, { port: 9000 });",
+		],
+		[
+			deployment,
+			egress,
+			'process.env.PLATFORM_WORKER_NATIVE_METADATA_GATEWAY_PORT = "9001";',
+		],
+		[
+			runtime,
+			bindings,
+			'const labels = options.policy.workerSelector; Object.assign(labels, { app: "other" });',
+		],
+		[
+			deployment,
+			"const workload = {",
+			"const labels = productionWorkload.policy.workerSelector; Object.assign(labels, productionWorkload.policy.routeSelector);",
+		],
+		[runtime, bindings, "rewrite(options.policy.workerSelector);"],
+	])
+		assert.equal(compare(path, anchor, extra + "\n" + anchor), false, extra);
+	assert.throws(() =>
+		compare(runtime, bindings, "if (true) return anotherWriter;\n" + bindings),
+	);
+});
+
 test("non-writing archive and capacity changes do not mask policy overrides", () => {
 	const client = worker + "kubernetes-client.ts";
 	assert.equal(compare(client, '"workspace-archive",', ""), true);

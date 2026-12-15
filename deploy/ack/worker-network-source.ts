@@ -201,6 +201,81 @@ function adapterBindings(node: ts.FunctionDeclaration, tree: ts.SourceFile) {
 	return [...lines, statements.at(-1)];
 }
 
+// Compare executable statements in order at module initialization and while
+// constructing the two objects handed to the Worker. A new alias need not
+// contain "policy" in its name. Even an entirely unfamiliar call must be seen.
+function initialization(tree: ts.SourceFile) {
+	const sequence: string[] = [];
+	const emit = (statement: ts.Statement) => tokens(statement, tree);
+	for (const statement of tree.statements) {
+		if (ts.isImportDeclaration(statement) || ts.isInterfaceDeclaration(statement) ||
+			ts.isTypeAliasDeclaration(statement)) continue;
+		if (!ts.isFunctionDeclaration(statement)) {
+			if (ts.isVariableStatement(statement) && statement.declarationList.declarations.every(decl => !decl.initializer))
+				continue;
+			sequence.push(emit(statement).replace("archiveUserDirectory : configuredArchiveUserDirectory , ", ""));
+			continue;
+		}
+		const name = statement.name?.text;
+		if (!statement.body || (name !== "createPreparedOwning" && name !== "createWorkloadRuntimeV1")) continue;
+		for (const step of statement.body.statements) {
+			if (ts.isFunctionDeclaration(step)) continue;
+			if (ts.isReturnStatement(step)) {
+				// The prepared workload property and runtime.apply implementation
+				// are checked separately. Reject early returns or wrapper calls.
+				assert(step.expression && ts.isObjectLiteralExpression(step.expression));
+				sequence.push("return");
+				continue;
+			}
+			if (ts.isVariableStatement(step) && step.declarationList.declarations.length === 1) {
+				const declaration = step.declarationList.declarations[0];
+				const binding = declaration.name.getText(tree);
+				if (name === "createWorkloadRuntimeV1" &&
+					["catalog", "currentClaudeRevision", "bindingsForAgent"].includes(binding)) continue;
+				if (name === "createPreparedOwning" && [
+					"candidate", "candidateInstance", "candidateDirectory", "expectedCandidateTarget",
+					"[candidateBytes, candidateCredential]", "candidateAdoption", "candidateDecisionApp",
+					"holdCandidateDecision", "retention",
+				].includes(binding)) {
+					// Preview adoption and archive retention are outside the writer.
+					// They may read the namespace, never change it or the environment.
+					const body = emit(step).replace("workload . policy . namespace", "");
+					if (!/\b(policy|egress|workerSelector|configuredWorkloadInput|configuredNativeMetadataGateway)\b/iu.test(body) &&
+						!/(?:Object \. (assign|defineProperty)|Reflect \. set) \( (?:workload|productionWorkload|process|options)|process \. env [^;]*? = /u.test(body)) continue;
+				}
+			}
+			if (name === "createPreparedOwning" && ts.isVariableStatement(step) &&
+				emit(step) === exact(`const workspaceRetention = retention && ((signal: AbortSignal) =>
+					startSessionWorkspaceRetention({
+						databaseUrl: workload.databaseUrl,
+						client: workload.client,
+						policy: {
+							namespace: workload.policy.namespace,
+							minimumStoppedMs: retention.finalDeleteAfterDays * 86_400_000,
+							retainedAgentIds: retention.retainedAgentIds,
+							retainedSessionIds: retention.retainedSessionIds,
+							retainedSandboxIds: retention.retainedSandboxIds,
+						},
+						...(workspaceCheckpointProfile && {
+							archive: { profile: workspaceCheckpointProfile, policy: workload.policy,
+								serviceToken, minimumStoppedMs: retention.archiveAfterDays * 86_400_000, },
+						}),
+						signal,
+					}));`)) continue;
+			if (name === "createPreparedOwning" && ts.isIfStatement(step) &&
+				emit(step) === exact(`if (retention && (!Number.isSafeInteger(retention.archiveAfterDays) ||
+					!Number.isSafeInteger(retention.finalDeleteAfterDays) || retention.archiveAfterDays < 1 ||
+					retention.archiveAfterDays >= retention.finalDeleteAfterDays))
+					throw new Error("WORKSPACE_RETENTION_POLICY_INVALID");`)) continue;
+			sequence.push(emit(step)
+				.replace("candidateAdoption , candidateDecisionApp , holdCandidateDecision , ", "")
+				.replace("readStandardTemplateReleaseAuthority : maintenanceReader . readStandardTemplateReleaseAuthority . bind ( maintenanceReader , ) , ", "")
+				.replace("candidateAgentId : expectedCandidateTarget ?? candidate ?. target . agentId , ", ""));
+		}
+	}
+	return sequence;
+}
+
 function projection(path: string, source: string) {
 	const parsed = checkedSource(path, source);
 	const tree = path.endsWith("/workload-runtime.ts") ? writePath(parsed) : parsed;
@@ -357,15 +432,15 @@ function projection(path: string, source: string) {
 		if (ts.isBinaryExpression(node) && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment ||
 			ts.isDeleteExpression(node) || ts.isElementAccessExpression(node) ||
 			ts.isCallExpression(node) && ["Object.assign", "Object.defineProperty", "Reflect.set"].includes(node.expression.getText(tree))) {
-			const target = ts.isBinaryExpression(node) ? node.left : ts.isCallExpression(node) ? node.arguments[0] : node;
+			const target = ts.isBinaryExpression(node) ? node.left : node;
 			assert(target);
-			if (/policy|workload|options|input|snapshot|egress|network|adapter|prepared|readiness|runtime|purpose/i.test(target.getText(tree))) emit(node);
+			if (/policy|workload|options|input|snapshot|egress|network|adapter|prepared|readiness|\bruntime\b|purpose/i.test(target.getText(tree))) emit(node);
 		}
 		ts.forEachChild(node, visit);
 	}
 	visit(tree);
 	assert(result.size);
-	return [...result.values()];
+	return [...initialization(tree), ...result.values()];
 }
 
 // Keep every existing export and implementation in these shared modules.
