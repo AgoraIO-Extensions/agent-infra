@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
 	mkdirSync,
 	mkdtempSync,
@@ -10,6 +11,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import {
 	countDeploymentInputChanges,
 	deploymentInputPaths,
@@ -119,6 +121,67 @@ test("directories cover everything below them and files match exactly", () => {
 		assert.equal(countDeploymentInputChanges([path], "prod"), prod, path);
 		assert.equal(countDeploymentInputChanges([path], "p2"), p2, path);
 	}
+});
+
+test("the production gate checks real origin history without moving the Plan checkout", (t) => {
+	const r = repository(t);
+	const checkout = join(dirname(r.source), "checkout");
+	const remote = `file://${r.source}`;
+	execFileSync("git", ["clone", "--quiet", "--depth=1", remote, checkout]);
+	const entry = fileURLToPath(
+		new URL("../deploy/ack/production-deployment-inputs.ts", import.meta.url),
+	);
+	const gate = (code, extra = {}) => {
+		const result = spawnSync(process.execPath, [entry], {
+			cwd: checkout,
+			encoding: "utf8",
+			env: {
+				PATH: process.env.PATH,
+				GITHUB_REPOSITORY: "AgoraIO-Extensions/agent-infra",
+				GITHUB_REF: "refs/heads/main",
+				GITHUB_REF_PROTECTED: "true",
+				GITHUB_SHA: "a".repeat(40),
+				PLANNED_EXECUTOR_SHA: "a".repeat(40),
+				AGENT_INFRA_PRODUCTION_PHASE: "apply",
+				DEPLOY_COMMAND: "deploy",
+				PLANNED_DEPLOY_IDENTITY: "service-account",
+				PRODUCTION_DEPLOY_IDENTITY: "service-account",
+				AGENT_INFRA_PRODUCTION_IDENTITY: "service-account",
+				AGENT_INFRA_HELM_REMOTE_SHA256: createHash("sha256")
+					.update(remote)
+					.digest("hex"),
+				PLANNED_HELM_COMMIT: r.base,
+				...extra,
+			},
+		});
+		assert.equal(result.status, code ? 2 : 0, result.stderr);
+		assert.equal(result.stdout, "");
+		assert.equal(result.stderr, code ? `${code}\n` : "");
+		assert.equal(
+			execFileSync("git", ["-C", checkout, "rev-parse", "HEAD"], {
+				encoding: "utf8",
+			}).trim(),
+			r.base,
+		);
+	};
+	gate();
+	r.write("agent-infra/values-p2.yaml", "new preview");
+	const preview = r.commit();
+	gate();
+	gate("DEPLOY_GATE_MAIN_CHANGED", { PLANNED_HELM_COMMIT: preview });
+	gate("DEPLOY_IDENTITY_CHANGED", { GITHUB_REF_PROTECTED: "false" });
+	gate("DEPLOY_IDENTITY_CHANGED", { PLANNED_EXECUTOR_SHA: preview });
+	gate("DEPLOY_IDENTITY_CHANGED", { PLANNED_DEPLOY_IDENTITY: "direct-oidc" });
+	gate("DEPLOY_HELM_MAIN_UNREADABLE", { AGENT_INFRA_HELM_REMOTE_SHA256: "" });
+	r.write("agent-infra/environments/prod/lane.json", "new production");
+	r.commit();
+	gate("DEPLOY_HELM_MAIN_MOVED");
+	r.git("checkout", "--quiet", "--orphan", "unrelated");
+	const orphan = r.commit("unrelated root");
+	r.git("update-ref", "refs/heads/main", orphan);
+	gate("DEPLOY_HELM_COMMIT_NOT_MAIN");
+	renameSync(r.source, join(dirname(r.source), "unavailable"));
+	gate("DEPLOY_HELM_MAIN_UNREADABLE");
 });
 
 test("main at the recorded commit has no changes", (t) => {
