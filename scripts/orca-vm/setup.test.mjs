@@ -21,11 +21,13 @@ function fixture(t) {
 	const bin = join(dir, "bin");
 	const node24Bin = join(dir, "node24-bin");
 	const log = join(dir, "install.log");
+	const cacheScript = join(dir, ".config/agent-infra/orca-cache.mjs");
 	for (const path of [
 		join(worktree, "scripts/orca-vm"),
 		bin,
 		node24Bin,
 		join(dir, ".nvm"),
+		join(dir, ".config/agent-infra"),
 	]) {
 		mkdirSync(path, { recursive: true });
 	}
@@ -39,6 +41,17 @@ function fixture(t) {
 	writeFileSync(join(bin, "node"), "#!/bin/sh\necho v25.0.0\n", {
 		mode: 0o755,
 	});
+	writeFileSync(
+		join(bin, "git"),
+		[
+			"#!/bin/sh",
+			'[ "$*" = "config --local --bool --get orca.managedCache" ] || exit 99',
+			'[ -n "$TEST_MANAGED_CACHE" ] || exit 1',
+			'printf "%s\\n" "$TEST_MANAGED_CACHE"',
+			"",
+		].join("\n"),
+		{ mode: 0o755 },
+	);
 	writeFileSync(
 		join(node24Bin, "node"),
 		[
@@ -61,6 +74,7 @@ function fixture(t) {
 			"#!/bin/sh",
 			'if [ "$*" = "--version" ]; then echo "$TEST_PNPM_VERSION"; exit; fi',
 			'[ -f pnpm-lock.yaml ] && [ "$CI" = 1 ] || exit 98',
+			'if [ -n "$pnpm_config_store_dir$pnpm_config_cache_dir" ]; then printf "%s\\n" "$pnpm_config_store_dir" "$pnpm_config_cache_dir" >>"$TEST_INSTALL_LOG"; fi',
 			'printf "%s %s\\n" "$(basename "$PWD")" "$*" >>"$TEST_INSTALL_LOG"',
 			'exit "$TEST_INSTALL_STATUS"',
 			"",
@@ -77,9 +91,14 @@ function fixture(t) {
 		TEST_PNPM_VERSION: "11.20.0",
 		TEST_INSTALL_LOG: log,
 		TEST_INSTALL_STATUS: "0",
+		TEST_MANAGED_CACHE: "",
+		pnpm_config_store_dir: "",
+		pnpm_config_cache_dir: "",
 	};
 	return {
 		log,
+		cacheScript,
+		cacheBase: join(dir, "managed pnpm"),
 		run: (overrides) =>
 			spawnSync("bash", [script], {
 				cwd: dir,
@@ -115,3 +134,40 @@ test("setup reports a failed frozen install", (t) => {
 	assert.equal(result.status, 1);
 	assert.match(result.stderr, /install --frozen-lockfile failed/);
 });
+
+test("setup uses the host-managed cache only when explicitly enabled", (t) => {
+	const host = fixture(t);
+	writeFileSync(
+		host.cacheScript,
+		`console.log(${JSON.stringify(host.cacheBase)});\n`,
+	);
+	const result = host.run({ TEST_MANAGED_CACHE: "true" });
+	assert.equal(result.status, 0, result.stderr);
+	assert.equal(
+		readFileSync(host.log, "utf8"),
+		`${host.cacheBase}/store\n${host.cacheBase}/cache\nlinked worktree install --frozen-lockfile\n`,
+	);
+	writeFileSync(host.cacheScript, "process.exitCode = 1;\n");
+	assert.equal(host.run({ TEST_MANAGED_CACHE: "false" }).status, 0);
+	assert.match(
+		readFileSync(host.log, "utf8"),
+		/frozen-lockfile\nlinked worktree install --frozen-lockfile\n$/,
+	);
+});
+
+for (const [label, source] of [
+	["missing", null],
+	["failed", "console.log('/ignored'); process.exitCode = 1;"],
+	["relative", "console.log('relative/path');"],
+	["multiline", "console.log('/volume/cache\\n/another/path');"],
+	["extra blank line", "console.log('/volume/cache\\n');"],
+]) {
+	test(`setup stops before install when the managed cache script is ${label}`, (t) => {
+		const host = fixture(t);
+		if (source !== null) writeFileSync(host.cacheScript, source);
+		const result = host.run({ TEST_MANAGED_CACHE: "true" });
+		assert.equal(result.status, 1);
+		assert.match(result.stderr, /managed cache/i);
+		assert.equal(existsSync(host.log), false);
+	});
+}

@@ -45,3 +45,16 @@ orca vm env doctor --run-setup --json
 ```
 
 Orca 的 **Run on** 选项从主 checkout 读取配方。分支上的配方可通过上述静态检查验证。
+
+## 可选的主机缓存
+
+主机缓存默认关闭。只在明确受信的开发机上，将维护策略保存在该机用户目录下的
+`~/.config/agent-infra/orca-cache.mjs`。脚本须先核实专用磁盘可用，再在 stdout 输出一行
+绝对缓存基目录，诊断写 stderr。在该机的仓库中启用本地设置。
+
+```bash
+git config --local orca.managedCache true
+```
+
+setup 用该目录的 `store` 和 `cache` 子目录运行锁定安装。脚本缺失、运行失败或
+返回无效路径时，setup 停止安装。磁盘挂载点和缓存维护策略由开发机维护。
