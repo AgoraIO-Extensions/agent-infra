@@ -1,8 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
-import { request } from "node:https";
-import { isIP, type LookupFunction } from "node:net";
+import { isIP } from "node:net";
 import { isAbsolute } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { parseAllDocuments } from "yaml";
@@ -13,16 +12,15 @@ import { dispatchSha } from "./app-executor.ts";
 import { configurationMount } from "./configuration-mount.ts";
 import { codexAcsPlacementV1 } from "./networkpolicy-enforcement.mjs";
 import { ordinaryManifestRevision } from "./ordinary-manifest-revision.ts";
+import {
+	HttpFailure, InvalidResponse, readOrdinaryProductionTls, WrongReplica,
+} from "./ordinary-production-readback-tls.ts";
 import { registerOrdinaryReadback } from "./production-action/register.ts";
 import { matchesDeploymentTemplate, publicationCluster, publicationMaterial } from "./publication-channel.ts";
 import { protectedJobOidcToken } from "./github-oidc-credential.ts";
 
 const namespace = "agent-infra";
-const proxyHost = "agent-infra-template-publication.agent-infra.svc";
-const path = "/internal/ops/session-compute-recovery";
-const contentType = "application/vnd.agent-infra.ordinary-readback.v1+json";
 const installationAnnotation = "agent-infra.agora.io/ordinary-readback-installation";
-const maximumResponseBytes = 16_384;
 const sha40 = /^[0-9a-f]{40}$/u;
 const uidPattern = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/u;
 const unavailableCode = "DEPLOY_ORDINARY_READBACK_UNAVAILABLE";
@@ -140,7 +138,7 @@ function liveDeployment(
 	return { ready, deploymentUid: live.metadata.uid, namespaceUid, documents, stored };
 }
 
-export { ordinaryManifestRevision };
+export { ordinaryManifestRevision, readOrdinaryProductionTls };
 
 function apiTarget(cluster: ReturnType<typeof publicationCluster>, manifest: string, kubeconfig: string, revision: number, manifestRevision: number) {
 	const api = liveDeployment(cluster, manifest, kubeconfig, "api");
@@ -155,49 +153,6 @@ function apiTarget(cluster: ReturnType<typeof publicationCluster>, manifest: str
 	if (!sha40.test(installed.sourceSha ?? "") || !isDeepStrictEqual(installed, { namespaceUid: api.namespaceUid, revision: manifestRevision, sourceSha: installed.sourceSha })) throw unavailable();
 	const config = { namespace, release: namespace, namespaceUid: api.namespaceUid, revision, manifestRevision, sourceSha: installed.sourceSha };
 	return { config, apiPods: api.ready, deploymentUid: api.deploymentUid };
-}
-
-class HttpFailure extends Error {
-	readonly status?: number;
-	constructor(status: number | undefined) {
-		super(unavailableCode);
-		this.status = status;
-	}
-}
-
-class WrongReplica extends HttpFailure {}
-class InvalidResponse extends Error {}
-
-export function readOrdinaryProductionTls(ca: string, body: string, token: string, signal: AbortSignal, testTransport?: { port: number; lookup: LookupFunction }) {
-	return new Promise<string>((resolve, reject) => {
-		const outgoing = request({
-			hostname: proxyHost, port: 4443, servername: proxyHost, ca, method: "POST",
-			...testTransport,
-			path, agent: false, signal, rejectUnauthorized: true,
-			headers: {
-				Host: `${proxyHost}:4443`, Authorization: `Bearer ${token}`,
-				"Content-Type": contentType, "Content-Length": Buffer.byteLength(body),
-			},
-		}, incoming => {
-			if (incoming.statusCode !== 200) {
-				incoming.destroy();
-				reject(incoming.statusCode === 421 ? new WrongReplica(incoming.statusCode) : new HttpFailure(incoming.statusCode));
-				return;
-			}
-			let response = "";
-			let bytes = 0;
-			incoming.setEncoding("utf8");
-			incoming.on("data", (chunk: string) => {
-				response += chunk;
-				bytes += Buffer.byteLength(chunk);
-				if (bytes > maximumResponseBytes) incoming.destroy(new InvalidResponse(unavailableCode));
-			});
-			incoming.once("error", reject);
-			incoming.once("end", () => resolve(response));
-		});
-		outgoing.once("error", reject);
-		outgoing.end(body);
-	});
 }
 
 export async function readOrdinaryProductionReplicas(

@@ -238,7 +238,26 @@ test("ordinary gate CLI distinguishes bounded failures and keeps its request and
 	const apiName = "agent-infra-api";
 	const rsName = `${apiName}-fixture`;
 	const image = `fixture.invalid/platform-api@sha256:${"b".repeat(64)}`;
-	const podSpec = { containers: [{ name: "platform-api", image }] };
+	const podSpec = {
+		containers: [
+			{
+				name: "platform-api",
+				image,
+				env: [
+					{
+						name: "AGENT_INFRA_ORDINARY_READBACK_INSTALLATION",
+						value: JSON.stringify({
+							...install,
+							namespace: ns,
+							release: ns,
+							manifestRevision: 12,
+							workerReplicas: 1,
+						}),
+					},
+				],
+			},
+		],
+	};
 	const api = {
 		kind: "Deployment",
 		metadata: { name: apiName, namespace: ns, uid: uid(2), generation: 1 },
@@ -366,8 +385,10 @@ test("ordinary gate CLI distinguishes bounded failures and keeps its request and
 		JSON.stringify(secret),
 		"",
 	].join("\n");
+	const archiveManifest = manifest + "\n# stored rollback input\n";
 	const cluster = {
 		manifest,
+		archiveManifest,
 		values: {
 			deploymentRelease: { source: { sha: sourceSha } },
 			automaticTemplatePublication: publication,
@@ -444,7 +465,16 @@ process.getBuiltinModule('node:child_process').spawnSync = (bin, args, options) 
    return { status: mode === 'registration' ? 2 : 0 };
  }
  if (bin === 'helm') {
+   if (args.includes('history')) {
+     assert.equal(options.timeout, 30000);
+     return ok([{ revision: 11, status: 'superseded' }, { revision: 12, status: 'deployed' }]);
+   }
    assert.equal(options.timeout, 130000);
+   if (mode.startsWith('network-')) {
+     const revision = Number(args[args.indexOf('--revision') + 1]);
+     if (args.includes('status')) return ok({ version: revision, info: { status: revision === 12 ? 'deployed' : 'superseded' } });
+     if (args.includes('manifest')) return { status: 0, stdout: revision === 12 ? fixture.manifest : fixture.archiveManifest };
+   }
    if (args.includes('status')) {
      releaseReads++; record(['release', releaseReads]);
      if (releaseReads === 2 && mode === 'final-read') return failed;
@@ -512,7 +542,7 @@ syncBuiltinESMExports();
 	const server = createServer({ key, cert }, async (req, res) => {
 		let text = "";
 		for await (const part of req) text += part;
-		const { challenge } = JSON.parse(text);
+		const { challenge, purpose, workerSetSha256 } = JSON.parse(text);
 		requestBodies.push({ text, challenge });
 		assert.equal(req.headers.authorization, `Bearer ${sentinel}`);
 		if (mode === "timeout") return;
@@ -521,7 +551,8 @@ syncBuiltinESMExports();
 			res.write(sentinel, () => res.destroy());
 			return;
 		}
-		if (mode === "forbidden") return res.writeHead(403).end(sentinel);
+		if (mode === "forbidden" || mode === "network-unsupported")
+			return res.writeHead(403).end(sentinel);
 		if (mode === "huge") return res.end(sentinel.repeat(2_000));
 		if (mode === "malformed") return res.end(`{"data":${sentinel}`);
 		if (mode === "wrong-hash")
@@ -556,6 +587,19 @@ syncBuiltinESMExports();
 					workers: [{ uid: uid(12), capacitySha256: sentinel }],
 				}),
 			);
+		if (purpose === "network-mounts")
+			return res.end(
+				JSON.stringify({
+					...bound,
+					apiPodUid: challenge.apiPodUid,
+					networkMounts: {
+						workerSetSha256,
+						processesSha256: "c".repeat(64),
+						observedAt: Date.now(),
+					},
+				}),
+			);
+
 		const facts =
 			mode === "different-proof" && challenge.apiPodUid === uid(5)
 				? { ...gate, platformMigrationTime: 32 }
@@ -568,6 +612,16 @@ syncBuiltinESMExports();
 	t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
 
 	const cases = [
+		{ mode: "network-upgrade", requests: 4, oidc: 4 },
+		{ mode: "network-atomic-recovery", requests: 4, oidc: 4 },
+		{ mode: "network-rollback", requests: 4, oidc: 4 },
+		{
+			mode: "network-unsupported",
+			stage: "DISCOVER_HTTP: HTTP 403",
+			requests: 1,
+			oidc: 1,
+		},
+
 		{ mode: "success", requests: 4, oidc: 4, releaseReads: 2 },
 		{
 			mode: "verify-proof",
@@ -642,6 +696,20 @@ syncBuiltinESMExports();
 	for (const expected of cases) {
 		await t.test(expected.mode, async () => {
 			mode = expected.mode;
+			const network = mode.startsWith("network-");
+			const direction =
+				mode === "network-unsupported"
+					? "upgrade"
+					: mode.slice("network-".length);
+			const requestedCandidate = sha256(manifest + "\n# candidate template\n");
+			const primarySha256 =
+				direction === "rollback"
+					? sha256(archiveManifest)
+					: direction === "atomic-recovery"
+						? sha256(manifest)
+						: requestedCandidate;
+			const peerSha256 =
+				direction === "atomic-recovery" ? requestedCandidate : sha256(manifest);
 			requestBodies = [];
 			discoveries = 0;
 			await writeFile(trace, "");
@@ -654,8 +722,9 @@ syncBuiltinESMExports();
 				stdout: string;
 				stderr: string;
 			}>((resolve, reject) => {
-				const args =
-					mode === "verify-proof"
+				const args = network
+					? ["network-mounts"]
+					: mode === "verify-proof"
 						? ["verify", rendered, "12", verifyInput]
 						: ["gate", rendered, "12"];
 				const child = spawn(
@@ -668,6 +737,12 @@ syncBuiltinESMExports();
 							AGENT_INFRA_RELEASE_FILE: candidate,
 							AGENT_INFRA_ORDINARY_READBACK_VERIFY_OUTPUT: verifyOutput,
 							AGENT_INFRA_PRODUCTION_PHASE: "apply",
+							AGENT_INFRA_NETWORK_MOUNTS_COMMAND:
+								direction === "rollback" ? "rollback" : "deploy",
+							AGENT_INFRA_NETWORK_MOUNTS_HELM_COMMIT: "1".repeat(40),
+							AGENT_INFRA_NETWORK_MOUNTS_HISTORY: "12",
+							AGENT_INFRA_NETWORK_MOUNTS_ROLLBACK_TARGET: "11",
+							AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE: "2".repeat(40),
 							GITHUB_SHA: sourceSha,
 							GITHUB_RUN_ID: "100",
 							GITHUB_RUN_ATTEMPT: "1",
@@ -679,9 +754,30 @@ syncBuiltinESMExports();
 							PORT: String((server.address() as AddressInfo).port),
 						},
 						timeout: 8_000,
-						stdio: ["ignore", "pipe", "pipe", fd],
+						stdio: [network ? "pipe" : "ignore", "pipe", "pipe", fd],
 					},
 				);
+				if (network)
+					child.stdin!.end(
+						JSON.stringify({
+							direction,
+							namespaceUid: uid(1),
+							inventorySha256: "1".repeat(64),
+							primarySha256,
+							peerSha256,
+							workers: [
+								{
+									uid: uid(12),
+									mount: {
+										sourceSha,
+										containerId: "d".repeat(64),
+										assemblySha256: "e".repeat(64),
+										files: { "configuration.mjs": sha256(sentinel) },
+									},
+								},
+							],
+						}),
+					);
 				let stdout = "";
 				let stderr = "";
 				child.stdout.setEncoding("utf8").on("data", (chunk) => {
@@ -713,6 +809,12 @@ syncBuiltinESMExports();
 					unavailable,
 					`ORDINARY_READBACK_${expected.stage.split(":")[0]}`,
 				]);
+			} else if (network) {
+				assert.equal(result.exit, 0, result.stderr);
+				assert.equal(result.stderr, "");
+				const response = JSON.parse(result.stdout);
+				assert.deepEqual(Object.keys(response), ["observedAt"]);
+				assert(Number.isSafeInteger(response.observedAt));
 			} else {
 				assert.deepEqual(result, {
 					exit: 0,
@@ -723,7 +825,7 @@ syncBuiltinESMExports();
 			assert.equal(requestBodies.length, expected.requests);
 			assert.equal(
 				events.filter(([event]) => event === "release").length,
-				expected.releaseReads ?? 1,
+				network ? 0 : (expected.releaseReads ?? 1),
 			);
 			const audiences = events
 				.filter(([event]) => event === "oidc")
@@ -741,6 +843,37 @@ syncBuiltinESMExports();
 			const [, timeout, binding] = registrations[0];
 			assert.equal(timeout, 45_000);
 			assert(binding && typeof binding === "object");
+			if (network) {
+				assert.partialDeepStrictEqual(binding, {
+					purpose: "network-mounts",
+					command: direction === "rollback" ? "rollback" : "deploy",
+					direction,
+					inventorySha256: "1".repeat(64),
+					history: { revision: 12, sha256: sha256(manifest) },
+					recovery:
+						direction === "rollback"
+							? { revision: 11, sha256: sha256(archiveManifest) }
+							: { revision: 12, sha256: sha256(manifest) },
+					...(direction !== "rollback" && {
+						candidate: {
+							sourceSha: candidateSha,
+							version: "v1.2.3",
+							renderSha256: requestedCandidate,
+						},
+					}),
+				});
+				for (const { text, challenge } of requestBodies) {
+					assert.deepEqual(
+						JSON.parse(text),
+						challenge ? { ...binding, challenge } : binding,
+					);
+					assert.ok(audiences.includes(sha256(text)));
+					assert(!text.includes(sentinel));
+					assert(!text.includes(uid(12)));
+				}
+				return;
+			}
+
 			assert.partialDeepStrictEqual(binding, {
 				schemaVersion: 1,
 				phase: "apply",

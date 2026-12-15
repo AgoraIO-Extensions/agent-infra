@@ -12,7 +12,7 @@ import {
 import { getRequestListener } from "@hono/node-server";
 import { generateKeyPair, SignJWT } from "jose";
 import { expect, it, vi } from "vitest";
-import { readOrdinaryProductionTls } from "../../../deploy/ack/ordinary-production-readback.ts";
+import { readOrdinaryProductionTls } from "../../../deploy/ack/ordinary-production-readback-tls.ts";
 import {
 	createOrdinaryProductionReadbackApp,
 	ordinaryProductionReadbackContentType,
