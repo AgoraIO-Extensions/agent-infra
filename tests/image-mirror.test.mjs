@@ -1864,7 +1864,26 @@ test("copy CLI finishes a socket stream that exceeds the old command deadline", 
 		rows.slice(copyStart + 1, copyStart + 1 + progress.length),
 		progress,
 	);
-	assert.equal(rows[copyStart + 1 + progress.length].stage, "target_readback");
+	const copyFinished = copyStart + 1 + progress.length;
+	assert.deepEqual(rows.slice(copyFinished, copyFinished + 2), [
+		{
+			event: "mirror_copy_diagnostic",
+			name: "web",
+			source: 1,
+			attempt: 1,
+			side: "unknown",
+			phase: "unknown",
+			status: "unknown",
+			object: "unknown",
+		},
+		{
+			event: "mirror_operation",
+			name: "web",
+			stage: "target_readback",
+			source: 1,
+			attempt: 1,
+		},
+	]);
 });
 
 test("copy CLI verifies a successful copy when proc I/O disappears before completion is reported", {

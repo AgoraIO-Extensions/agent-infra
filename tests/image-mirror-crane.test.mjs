@@ -264,6 +264,50 @@ for (const { method, match, phase, object } of [
 	});
 }
 
+for (const { method, phase, failure } of [
+	{ method: "POST", phase: "upload", failure: 403 },
+	{ method: "PATCH", phase: "upload", failure: 503 },
+	{ method: "PUT", phase: "commit", failure: "disconnect" },
+]) {
+	test(`pinned crane reports the target ${method} terminal request after retries`, {
+		skip: !crane,
+	}, async (t) => {
+		const source = await sourceRegistry(t);
+		let refused = 0;
+		const target = await destinationRegistry(t, (request, response, url) => {
+			const path = method === "PUT" ? "/manifests/" : "/blobs/uploads/";
+			if (request.method !== method || !url.pathname.includes(path))
+				return false;
+			refused++;
+			if (failure === "disconnect") request.socket.end();
+			else response.writeHead(failure).end(fixtureError);
+			return true;
+		});
+		const { code, diagnostics } = await copy(t, [source], target);
+		assert.ok(refused > 1);
+		assert.equal(code, 1);
+		assert.ok(diagnostics.length > 0);
+		assert.deepEqual(
+			diagnostics.map(({ source, attempt, side, phase, status, object }) => [
+				source,
+				attempt,
+				side,
+				phase,
+				status,
+				object,
+			]),
+			diagnostics.map((_, index) => [
+				1,
+				index + 1,
+				"target",
+				phase,
+				"failed",
+				method === "PUT" ? imageDigest : "unknown",
+			]),
+		);
+	});
+}
+
 test("pinned crane reports a successful commit separately from a failed digest readback", {
 	skip: !crane,
 }, async (t) => {
@@ -373,6 +417,60 @@ test("pinned crane bounds oversized registry errors and preserves the terminal c
 	);
 });
 
+test("copy CLI stops attributing crane stderr above the 64 KiB observation limit", {
+	skip: !crane,
+}, async (t) => {
+	for (const size of [65_536, 65_537]) {
+		const source = await sourceRegistry(t);
+		const target = await destinationRegistry(t, (request, response) => {
+			if (request.method !== "PATCH") return false;
+			response.writeHead(403).end(fixtureError);
+			return true;
+		});
+		// Pad the actual client's private stderr without changing its lines or exit.
+		const preload = `
+import assert from "node:assert/strict";
+import childProcess from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
+const execFile = childProcess.execFile;
+childProcess.execFile = (file, args, options, callback) => {
+	const child = execFile(file, args, options, (error, stdout, stderr) => {
+		if (args[0] !== "copy") return callback(error, stdout, stderr);
+		assert.equal(child.exitCode, 1);
+		assert.throws(() => process.kill(child.pid, 0), { code: "ESRCH" });
+		assert.ok(stderr.includes(${JSON.stringify(fixtureError)}));
+		const observed = Buffer.concat([stderr, Buffer.alloc(${size} - stderr.length, 0x20)]);
+		assert.equal(observed.length, ${size});
+		callback(error, stdout, observed);
+	});
+	return child;
+};
+syncBuiltinESMExports();
+`;
+		const { code, receipt, diagnostics } = await copy(
+			t,
+			[source],
+			target,
+			preload,
+		);
+		assert.equal(code, 1);
+		assert.equal(receipt.images[0].reason, "MIRROR_TARGET_DENIED");
+		assert.deepEqual(
+			diagnostics.map(({ side, phase, status, object }) => [
+				side,
+				phase,
+				status,
+				object,
+			]),
+			[
+				size === 65_536
+					? ["target", "upload", "failed", "unknown"]
+					: ["unknown", "unknown", "unknown", "unknown"],
+			],
+		);
+	}
+});
+
 test("pinned crane attributes a source rejection before inspecting its malformed multiline body", {
 	skip: !crane,
 }, async (t) => {
@@ -394,5 +492,41 @@ test("pinned crane attributes a source rejection before inspecting its malformed
 			object,
 		]),
 		[["source", "read", "failed", layerDigest]],
+	);
+});
+
+test("pinned crane does not attribute a terminal line embedded in a retry response", {
+	skip: !crane,
+}, async (t) => {
+	const source = await sourceRegistry(t);
+	let refused = 0;
+	let multilineMounts = 0;
+	const target = await destinationRegistry(t, (request, response, url) => {
+		if (request.method !== "POST" || url.pathname !== `${repo}/blobs/uploads/`)
+			return false;
+		refused++;
+		const looksLikeSourceFailure = `Error: GET http://${source}${repo}/blobs/${layerDigest}: unexpected status code 403`;
+		const mounting = url.searchParams.has("mount");
+		if (mounting) multilineMounts++;
+		response
+			.writeHead(403)
+			.end(
+				mounting ? `${fixtureError}\n${looksLikeSourceFailure}` : fixtureError,
+			);
+		return true;
+	});
+	const { code, receipt, diagnostics } = await copy(t, [source], target);
+	assert.ok(multilineMounts > 0);
+	assert.ok(refused > multilineMounts);
+	assert.equal(code, 1);
+	assert.equal(receipt.images[0].reason, "MIRROR_TARGET_DENIED");
+	assert.deepEqual(
+		diagnostics.map(({ side, phase, status, object }) => [
+			side,
+			phase,
+			status,
+			object,
+		]),
+		[["unknown", "unknown", "unknown", "unknown"]],
 	);
 });
