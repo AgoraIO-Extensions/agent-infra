@@ -204,9 +204,11 @@ export function confirmLiveSdkSessionRecovery(
 	manifest: string,
 	namespace: string,
 	kubectl: (args: string[]) => string,
+	expectedPlatformAdmissionSha256?: string,
 ) {
 	const expected = sessionRecoveryDeployment(manifest, namespace, kubectl);
 	assert(expected);
+	assert.equal(expected.platformAdmissionSha256, expectedPlatformAdmissionSha256);
 	const get = (kind: string, name: string) => JSON.parse(kubectl(["get", kind, name, "-o", "json"]));
 	const policy = get("validatingadmissionpolicy", namespace + computePolicy);
 	const binding = get("validatingadmissionpolicybinding", namespace + computePolicy);

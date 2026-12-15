@@ -1463,7 +1463,17 @@ process.stdout.write(fields.map(field => {
 		"kubectl",
 		`echo "$*" >> ${JSON.stringify(kubeCalls)}
 if [[ "$1 $2 $3 $4" == "--request-timeout=30s -n agent-infra get" ]]; then
-  object=${JSON.stringify(root)}/platform-"$5-$6.json"
+  resource="$5"
+  case "$resource" in
+    validatingadmissionpolicy) resource=validatingadmissionpolicies ;;
+    validatingadmissionpolicybinding) resource=validatingadmissionpolicybindings ;;
+  esac
+  object=${JSON.stringify(root)}/platform-"$resource-$6.json"
+  if [[ -f "$object" && -f ${JSON.stringify(restored)} && "$ROLLBACK_REPLACE_PLATFORM_VALIDATOR" == 1 &&
+    "$resource" == validatingadmissionpolicies && "$6" == agent-infra-session-network-compute ]]; then
+    node -e 'const object = require(process.argv[1]); object.metadata.uid = "22222222-2222-4222-8222-222222222222"; process.stdout.write(JSON.stringify(object))' "$object"
+    exit $?
+  fi
   if [[ -f "$object" ]]; then cat "$object"; exit 0; fi
 fi
 if [[ -f ${JSON.stringify(restored)} && "$1 $2 $3 $4" == "--request-timeout=30s -n agent-infra get" ]]; then
@@ -6007,7 +6017,7 @@ test("an ACS Session upgrade binds an ECI recovery revision before protected dep
 	}
 });
 
-test("an ACS Session config-only deploy binds capacity with platform-managed admission", (t) => {
+function platformAcsSessionHistory() {
 	const managed = sessionHistorySnapshot("acs");
 	const platform = sessionHistorySnapshot("acs", {
 		manageAdmissionPolicy: false,
@@ -6033,6 +6043,11 @@ test("an ACS Session config-only deploy binds capacity with platform-managed adm
 		});
 		object.status = { observedGeneration: 2 };
 	}
+	return { platform, live };
+}
+
+test("an ACS Session config-only deploy binds capacity with platform-managed admission", (t) => {
+	const { platform, live } = platformAcsSessionHistory();
 	const h = harness({
 		rollbackHistory: { 111: platform, 112: platform },
 		historyManifest: platform.manifest,
@@ -6074,6 +6089,45 @@ test("an ACS Session config-only deploy binds capacity with platform-managed adm
 	assert.equal(h.run("apply", apply), 1);
 	assert.match(h.receipt().error, /DEPLOY_SESSION_RECOVERY_MOVED/u);
 	assert.ok(!h.calls().includes("deploy.sh prod deploy"));
+});
+
+test("protected rollback confirms the approved platform admission UIDs after restoring the release", (t) => {
+	const { platform, live } = platformAcsSessionHistory();
+	const inputs = { DEPLOY_COMMAND: "rollback", DEPLOY_REVISION: "111" };
+	const options = {
+		rollbackHistory: { 111: platform, 112: platform },
+		rollbackReadback: "mounted",
+		platformSessionAdmission: live,
+	};
+	const plan = harness(options);
+	t.after(plan.cleanup);
+	assert.equal(plan.run("plan", inputs), 0, plan.receipt().error);
+	const application = {
+		...inputs,
+		PLANNED_HELM_COMMIT: helmSha,
+		APPROVAL_RESULT: "success",
+		PLANNED_RELEASE: plan.output().match(/^release_identity=(.+)$/mu)[1],
+		PLANNED_SESSION_RECOVERY: plan.receipt().sessionRecovery.binding,
+	};
+	assert.equal(plan.run("apply", application), 0, plan.receipt().error);
+	assert.equal(plan.receipt().sessionRecovery.restored, true);
+	const replaced = harness(options);
+	t.after(replaced.cleanup);
+	assert.equal(
+		replaced.run("apply", {
+			...application,
+			ROLLBACK_REPLACE_PLATFORM_VALIDATOR: "1",
+		}),
+		1,
+		replaced.receipt().error,
+	);
+	assert.deepEqual(replaced.calls(), ["deploy.sh prod rollback 111"]);
+	assert.equal(replaced.receipt().revisionAfter, 113);
+	assert.equal(replaced.receipt().sessionRecovery.restored, undefined);
+	assert.match(
+		replaced.receipt().error,
+		/DEPLOY_SESSION_RECOVERY_READBACK_UNPROVEN/u,
+	);
 });
 
 test("protected rollback reads the restored admission and the actual Worker capacity mount", (t) => {

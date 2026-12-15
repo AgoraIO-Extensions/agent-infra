@@ -569,6 +569,7 @@ type Context = {
 	livePreflight?: Record<string, string>;
 	liveValues?: any;
 	rollbackValues?: { current: any; target: any; failedHistory?: NonNullable<Receipt["history"]> };
+	recoveryPlatformAdmissionSha256?: string;
 	networkEvidence?: Record<string, string | undefined>;
 	initialLogNamespace?: string;
 	lane?: ProductionLane;
@@ -999,6 +1000,7 @@ function recordSessionRecovery(
 	if (target && revision !== undefined) {
 		const { manifestSha256, archiveSha256, writes } = target;
 		context.receipt.sessionRecovery = { revision, manifestSha256, archiveSha256, writes, binding };
+		context.recoveryPlatformAdmissionSha256 = target.platformAdmissionSha256;
 		output(context, "session_recovery", binding);
 	}
 }
@@ -2813,7 +2815,8 @@ async function confirmSessionRecoveryReadback(context: Context, requireRestored 
 			const { confirmLiveSdkSessionRecovery } = await import("./session-compute-recovery.ts");
 			if (createHash("sha256").update(deployed).digest("hex") === recovery.manifestSha256) {
 				confirmLiveSdkSessionRecovery(deployed, namespace, args =>
-					capture(context, "kubectl", ["--request-timeout=30s", "-n", namespace, ...args], { secret: true }));
+					capture(context, "kubectl", ["--request-timeout=30s", "-n", namespace, ...args], { secret: true }),
+					context.recoveryPlatformAdmissionSha256);
 				recovery.restored = true;
 			} else recovery.restored = false;
 		}
