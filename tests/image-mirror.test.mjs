@@ -2314,7 +2314,7 @@ test("copy CLI streams logical image names and statuses without registry errors"
 	const rows = result.stdout.trim().split("\n").map(JSON.parse);
 	assert.deepEqual(
 		rows
-			.filter(({ status, name }) => status && name)
+			.filter(({ event, status, name }) => !event && status && name)
 			.map(({ name, status }) => [name, status]),
 		[
 			["web", "processing"],
@@ -2322,7 +2322,7 @@ test("copy CLI streams logical image names and statuses without registry errors"
 		],
 	);
 	assert.deepEqual(
-		rows.filter(({ event }) => event),
+		rows.filter(({ event }) => event === "mirror_operation"),
 		[
 			{ event: "mirror_operation", name: "web", stage: "target_manifest" },
 			{
@@ -2343,7 +2343,7 @@ test("copy CLI streams logical image names and statuses without registry errors"
 	);
 	assert(
 		rows
-			.filter(({ status, name }) => status && name)
+			.filter(({ event, status, name }) => !event && status && name)
 			.every(
 				({ durationSeconds }) =>
 					Number.isFinite(durationSeconds) && durationSeconds >= 0,
@@ -2365,7 +2365,7 @@ test("copy CLI numbers source platform retries and preserves the successful fall
 	const rows = result.stdout.trim().split("\n").map(JSON.parse);
 	assert.deepEqual(
 		rows
-			.filter(({ source }) => source)
+			.filter(({ event, source }) => event === "mirror_operation" && source)
 			.map(({ stage, source, attempt }) => [stage, source, attempt]),
 		[
 			["source_platform", 1, 1],
@@ -2390,7 +2390,10 @@ test("copy CLI reports readback before failing a mismatched digest", (t) => {
 	assert.equal(image.reason, "MIRROR_DIGEST_MISMATCH");
 	const rows = result.stdout.trim().split("\n").map(JSON.parse);
 	assert.deepEqual(
-		rows.slice(-3).map(({ stage, status }) => stage ?? status),
+		rows
+			.filter(({ event }) => event !== "mirror_copy_diagnostic")
+			.slice(-3)
+			.map(({ stage, status }) => stage ?? status),
 		["target_readback", "failed", "failed"],
 	);
 	assert.doesNotMatch(
@@ -2415,6 +2418,7 @@ test("copy accepts the exact protected p2 target and publishes a slot-scoped rec
 			.trim()
 			.split("\n")
 			.map(JSON.parse)
+			.filter(({ event }) => event !== "mirror_copy_diagnostic")
 			.map(({ stage, status }) => stage ?? status),
 		[
 			"processing",
