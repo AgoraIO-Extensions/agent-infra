@@ -3753,6 +3753,34 @@ syncBuiltinESMExports();
 				await readFile(calls, "utf8"),
 				"upgrade\natomic-recovery\nrollback\n",
 			);
+			const originalNative = await readFile(nativeFile);
+			const renamedDeployment = structuredClone(deployed);
+			renamedDeployment.metadata.name = "fixture-other-deployment";
+			const renamedOwner = structuredClone(rs);
+			renamedOwner.metadata.ownerReferences[0].name =
+				renamedDeployment.metadata.name;
+			await writeFile(
+				nativeFile,
+				JSON.stringify({
+					workers: [renamedDeployment, renamedOwner, pod],
+					secret: scopedSecret,
+				}),
+			);
+			try {
+				const before = await readFile(calls, "utf8");
+				for (const direction of ["upgrade", "atomic-recovery", "rollback"]) {
+					const rejected = run(direction);
+					assert.equal(rejected.status, 2, direction);
+					assert.equal(
+						JSON.parse(rejected.stderr).code,
+						"ACS_WORKER_MOUNT_UNPROVEN",
+						direction,
+					);
+				}
+				assert.equal(await readFile(calls, "utf8"), before);
+			} finally {
+				await writeFile(nativeFile, originalNative);
+			}
 			const before = await readFile(paths[1].chart);
 			try {
 				const drifted = run("upgrade", { TEST_MOUNTS_DRIFT: "1" });

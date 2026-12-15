@@ -1877,7 +1877,8 @@ function mountedWorkerFacts(pod, namespace, source, workers) {
 	return {
 		uid: pod.metadata.uid, name: pod.metadata.name, containerId,
 		startedAt: container.state.running.startedAt, restartCount: container.restartCount,
-		controller: controller.uid, deployment: deployment.uid, image: worker.image, imageID: container.imageID, manifestRevision, worker: mountWorkerInput(worker),
+		controller: controller.uid, deployment: deployment.uid, deploymentName: deployment.name,
+		image: worker.image, imageID: container.imageID, manifestRevision, worker: mountWorkerInput(worker),
 		secret: [source.name, source.uid, source.version],
 		files,
 	};
@@ -2354,7 +2355,8 @@ function verifyMountedWorkerRevision(fact, namespace, archives) {
 	const deployments = archive.filter((doc) => doc?.kind === "Deployment" && doc.metadata?.name === "agent-infra-worker");
 	const spec = deployments[0]?.spec?.template?.spec;
 	const containers = spec?.containers?.filter(({ name }) => name === "platform-worker");
-	if (deployments.length !== 1 || containers?.length !== 1 ||
+	if (deployments.length !== 1 || deployments[0].metadata.name !== fact.deploymentName ||
+		containers?.length !== 1 ||
 		!same(mountWorkerInput(containers[0]), fact.worker) ||
 		configurationMount(spec, "worker").name !== fact.secret[0]) return undefined;
 	const secrets = archive.filter((doc) => doc?.kind === "Secret" && doc.metadata?.name === fact.secret[0]);
