@@ -13,6 +13,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
 	checkTakeover,
+	markTakeoverNotCreated,
 	patrol,
 	readIssues,
 	splitTakeovers,
@@ -377,6 +378,10 @@ test("the heartbeat opens a listed takeover only after a fresh check, and a clai
 		});
 		assert.equal(open.ok, true);
 		assert.deepEqual(reads, [{ fresh: true }]);
+		// The heartbeat confirms that it did not call Desktop. A later
+		// listing must still recheck after the user's session takes over.
+		markTakeoverNotCreated(GONE, open.creationId, { dir: run.dir });
+		await run.round(minutes(33));
 		// The user's session takes #210 over after the request was listed:
 		// the check refuses it and sends it back to waiting.
 		const handoff = issue(GONE, OWNER);
@@ -592,10 +597,20 @@ test("--takeover-check prints the request it confirmed, so the heartbeat opens t
 		);
 		const lines = output.trim().split("\n");
 		assert.equal(lines.length, 1);
-		assert.deepEqual(JSON.parse(lines[0]), {
+		const { creationId, recovery, ...confirmed } = JSON.parse(lines[0]);
+		assert.match(creationId, /^[0-9a-f-]{36}$/);
+		assert.match(recovery, new RegExp(creationId));
+		assert.deepEqual(confirmed, {
 			prompt: current.prompt,
 			issues: [210],
 		});
+		// The existing heartbeat writes the returned thread ID with the
+		// original two-argument command.
+		assert.deepEqual(run.takeover(), {});
+		execFileSync(process.execPath, [PATROL, "--takeover-done", GONE, OWNER], {
+			env: run.env,
+		});
+		assert.equal(run.takeover()[GONE].thread, OWNER);
 	} finally {
 		run.close();
 	}
