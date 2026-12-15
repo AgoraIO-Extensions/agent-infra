@@ -3601,7 +3601,9 @@ else process.exit(1);`,
 			},
 			"--production-ordinary",
 		);
-	const ordinaryPassed = ordinary();
+	const ordinaryPassed = ordinary({
+		AGENT_INFRA_PRODUCTION_IDENTITY: "direct-oidc",
+	});
 	assert.equal(ordinaryPassed.status, 0, ordinaryPassed.stderr);
 	assert.equal(JSON.parse(ordinaryPassed.stdout).status, "passed");
 	assert.equal(

@@ -250,10 +250,10 @@ test("ordinary gate CLI distinguishes bounded failures and keeps its request and
 							...install,
 							namespace: ns,
 							release: ns,
-							manifestRevision: 12,
 							workerReplicas: 1,
 						}),
 					},
+					{ name: "AGENT_INFRA_NETWORK_MOUNTS_MANIFEST_REVISION", value: "12" },
 				],
 			},
 		],
@@ -969,6 +969,30 @@ test("ordinary readback adoption preserves Helm resource names, permissions and 
 			),
 		);
 	assert.deepEqual(unaffected(candidate), unaffected(previous));
+	const api = candidate.find(
+		(o) => o.kind === "Deployment" && o.metadata.name === "agent-infra-api",
+	);
+	const apiEnv = api.spec.template.spec.containers.find(
+		(o: { name: string }) => o.name === "platform-api",
+	).env;
+	const ordinaryInstallation = apiEnv.find(
+		(o: { name: string }) =>
+			o.name === "AGENT_INFRA_ORDINARY_READBACK_INSTALLATION",
+	);
+	assert.deepEqual(JSON.parse(ordinaryInstallation.value), {
+		namespace: "agent-infra",
+		release: "agent-infra",
+		namespaceUid: "aabbccdd-dddd-4ddd-8ddd-000000000001",
+		sourceSha: deploymentRelease.source.sha,
+		workerReplicas: 1,
+	});
+	assert.equal(
+		apiEnv.find(
+			(o: { name: string }) =>
+				o.name === "AGENT_INFRA_NETWORK_MOUNTS_MANIFEST_REVISION",
+		).value,
+		"1",
+	);
 	const owner = candidate.find(
 		(o) => o.kind === "Deployment" && o.metadata.name === "agent-infra-worker",
 	);

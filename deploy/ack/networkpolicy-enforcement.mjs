@@ -2271,7 +2271,11 @@ export async function verifyRolloutWorkerRenderersV1({
 	}
 }
 
-function verifyProtectedWorkerMounts(observed, templates, rendered, atomicPeer, namespace, kubectl) {
+/** The caller supplies the same protected source and TLS client used by the production entry. */
+export async function verifyProtectedWorkerMounts({
+	observed, templates, rendered, atomicPeer, namespace, kubectl,
+	resolveWorkerSourceSha, readProof,
+}) {
 	try {
 		const facts = observed.mountFacts;
 		if (facts.length === 0 || new Set(facts.map(({ uid }) => uid)).size !== facts.length) throw new Error();
@@ -2283,21 +2287,15 @@ function verifyProtectedWorkerMounts(observed, templates, rendered, atomicPeer, 
 		}
 		const assemblySha256 = sha256(JSON.stringify(templates));
 		const workers = facts.map(({ uid, image, containerId, files }) => {
-			const sourceSha = publishedWorkerRelease(image)?.sourceSha;
+			const sourceSha = resolveWorkerSourceSha(image);
 			if (!sourceSha) throw new Error();
 			return { uid, mount: { sourceSha, containerId, files, assemblySha256 } };
 		});
-		const response = JSON.parse(execFileSync(process.execPath, [
-			fileURLToPath(new URL("./ordinary-production-readback.ts", import.meta.url)), "network-mounts",
-		], {
-			input: JSON.stringify({
-				workers, direction: process.env.ACK_NETWORK_MOUNTS_DIRECTION, namespaceUid: observed.namespace.uid,
-				inventorySha256: sha256(JSON.stringify(facts.toSorted((left, right) => left.uid.localeCompare(right.uid)))),
-				primarySha256: sha256(readFileSync(process.env.ACK_RENDERED_MANIFEST_FILE)),
-				peerSha256: sha256(readFileSync(process.env.ACK_ATOMIC_PEER_MANIFEST_FILE)),
-			}),
-			encoding: "utf8", maxBuffer: 1024, timeout: 100_000, stdio: ["pipe", "pipe", "ignore", 3],
-		}));
+		const response = await readProof({
+			workers,
+			namespaceUid: observed.namespace.uid,
+			inventorySha256: sha256(JSON.stringify(facts.toSorted((left, right) => left.uid.localeCompare(right.uid)))),
+		});
 		const confirmed = collectNetworkPolicyObservedV1(namespace, kubectl, rendered, true, atomicPeer, true);
 		const canonFacts = (items) => items.toSorted((left, right) => left.uid.localeCompare(right.uid));
 		if (!Number.isSafeInteger(response.observedAt) ||
@@ -2310,6 +2308,20 @@ function verifyProtectedWorkerMounts(observed, templates, rendered, atomicPeer, 
 	} catch {
 		fail("ACS_WORKER_MOUNT_UNPROVEN");
 	}
+}
+
+function readProtectedWorkerMounts(scope) {
+	return JSON.parse(execFileSync(process.execPath, [
+		fileURLToPath(new URL("./ordinary-production-readback.ts", import.meta.url)), "network-mounts",
+	], {
+		input: JSON.stringify({
+			...scope,
+			direction: process.env.ACK_NETWORK_MOUNTS_DIRECTION,
+			primarySha256: sha256(readFileSync(process.env.ACK_RENDERED_MANIFEST_FILE)),
+			peerSha256: sha256(readFileSync(process.env.ACK_ATOMIC_PEER_MANIFEST_FILE)),
+		}),
+		encoding: "utf8", maxBuffer: 1024, timeout: 100_000, stdio: ["pipe", "pipe", "ignore", 3],
+	}));
 }
 
 async function runGate() {
@@ -2458,7 +2470,11 @@ async function runGate() {
 		});
 	}
 	if (observed?.mountFacts)
-		verifyProtectedWorkerMounts(observed, summary.networkPolicyTemplates, target, atomicPeer, namespace, kubectl);
+		await verifyProtectedWorkerMounts({
+			observed, templates: summary.networkPolicyTemplates, rendered: target, atomicPeer, namespace, kubectl,
+			resolveWorkerSourceSha: (image) => publishedWorkerRelease(image)?.sourceSha,
+			readProof: readProtectedWorkerMounts,
+		});
 
 	process.stdout.write(
 		`${JSON.stringify({ ...summary, workerConfigurationSha256, ...peerReceipt })}\n`,

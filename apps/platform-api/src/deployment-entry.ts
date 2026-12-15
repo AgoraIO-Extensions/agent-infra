@@ -623,6 +623,10 @@ export function createDeploymentOperationsApp(
 							process.env.AGENT_INFRA_ORDINARY_READBACK_INSTALLATION ?? "",
 						),
 						apiPodUid: process.env.PLATFORM_SESSION_RECOVERY_WRITER_POD_UID,
+						manifestRevision: process.env
+							.AGENT_INFRA_NETWORK_MOUNTS_MANIFEST_REVISION
+							? Number(process.env.AGENT_INFRA_NETWORK_MOUNTS_MANIFEST_REVISION)
+							: undefined,
 					}),
 					{
 						readPlatform: readOrdinaryDeploymentState,

@@ -1,18 +1,25 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { ordinaryReadbackAudienceV1 } from "@agent-infra/contracts/pilot";
 import {
+	networkPolicyTemplateDigestsV1,
 	type WorkerNetworkMountV1,
 	workerNetworkMountSetSha256V1,
 } from "@agent-infra/platform-core";
+import {
+	migratePlatformDatabase,
+	PostgresConversationExecutionTransactionV1,
+} from "@agent-infra/platform-store";
 import { getRequestListener } from "@hono/node-server";
 import { generateKeyPair, SignJWT } from "jose";
 import { expect, it, vi } from "vitest";
 import { readOrdinaryProductionTls } from "../../../deploy/ack/ordinary-production-readback-tls.ts";
+import { startPostgresTestDatabase } from "../../../packages/platform-store/src/postgres-test.js";
 import {
 	createOrdinaryProductionReadbackApp,
 	ordinaryProductionReadbackContentType,
@@ -89,6 +96,59 @@ async function overProtectedTls(
 	}
 }
 
+async function signReadback(
+	input: {
+		purpose: string;
+		dispatchSha: string;
+		run: string;
+		attempt: string;
+		challenge?: unknown;
+	},
+	privateKey: Parameters<SignJWT["sign"]>[0],
+	overrides = {},
+	purpose = input.purpose,
+) {
+	const body = JSON.stringify(input);
+	const digest = createHash("sha256").update(body).digest("hex");
+	const token = await new SignJWT({
+		repository: "AgoraIO-Extensions/agent-infra",
+		repository_id: "1316991471",
+		repository_owner_id: "110235789",
+		environment: "production",
+		ref: "refs/heads/main",
+		ref_type: "branch",
+		event_name: "workflow_dispatch",
+		runner_environment: "self-hosted",
+		workflow_ref:
+			"AgoraIO-Extensions/agent-infra/.github/workflows/deploy-production.yml@refs/heads/main",
+		workflow_sha: input.dispatchSha,
+		sha: input.dispatchSha,
+		run_id: input.run,
+		run_attempt: input.attempt,
+		check_run_id: "84001",
+		...overrides,
+	})
+		.setProtectedHeader({ alg: "RS256" })
+		.setIssuer("https://token.actions.githubusercontent.com")
+		.setSubject(
+			"repo:AgoraIO-Extensions@110235789/agent-infra@1316991471:environment:production",
+		)
+		.setAudience(ordinaryReadbackAudienceV1(purpose, digest))
+		.setJti(randomUUID())
+		.setIssuedAt()
+		.setNotBefore("0s")
+		.setExpirationTime("2m")
+		.sign(privateKey);
+	return {
+		method: "POST",
+		headers: {
+			"Content-Type": ordinaryProductionReadbackContentType,
+			Authorization: `Bearer ${token}`,
+		},
+		body,
+	};
+}
+
 it("uses signed protected deploy requests once for their actual installation and only returns the fixed gate facts", async () => {
 	const { publicKey, privateKey } = await generateKeyPair("RS256");
 	const installation = {
@@ -156,52 +216,19 @@ it("uses signed protected deploy requests once for their actual installation and
 		target: { ...installation, revision: 125, manifestRevision: 123 },
 		candidate: { sourceSha: "c".repeat(40), renderSha256: "d".repeat(64) },
 	};
-	const encode = async (input: unknown, overrides = {}, purpose?: string) => {
-		const body = JSON.stringify(input);
-		const digest = createHash("sha256").update(body).digest("hex");
-		const token = await new SignJWT({
-			repository: "AgoraIO-Extensions/agent-infra",
-			repository_id: "1316991471",
-			repository_owner_id: "110235789",
-			environment: "production",
-			ref: "refs/heads/main",
-			ref_type: "branch",
-			event_name: "workflow_dispatch",
-			runner_environment: "self-hosted",
-			workflow_ref:
-				"AgoraIO-Extensions/agent-infra/.github/workflows/deploy-production.yml@refs/heads/main",
-			workflow_sha: request.dispatchSha,
-			sha: request.dispatchSha,
-			run_id: request.run,
-			run_attempt: request.attempt,
-			check_run_id: "84001",
-			...overrides,
-		})
-			.setProtectedHeader({ alg: "RS256" })
-			.setIssuer("https://token.actions.githubusercontent.com")
-			.setSubject(
-				"repo:AgoraIO-Extensions@110235789/agent-infra@1316991471:environment:production",
-			)
-			.setAudience(
-				ordinaryReadbackAudienceV1(
-					purpose ?? (input as { purpose: string }).purpose,
-					digest,
-				),
-			)
-			.setJti(randomUUID())
-			.setIssuedAt()
-			.setNotBefore("0s")
-			.setExpirationTime("2m")
-			.sign(privateKey);
-		return {
-			method: "POST",
-			headers: {
-				"Content-Type": ordinaryProductionReadbackContentType,
-				Authorization: `Bearer ${token}`,
+	const encode = async (input: unknown, overrides = {}, purpose?: string) =>
+		signReadback(
+			input as Parameters<typeof signReadback>[0],
+			privateKey,
+			{
+				workflow_sha: request.dispatchSha,
+				sha: request.dispatchSha,
+				run_id: request.run,
+				run_attempt: request.attempt,
+				...overrides,
 			},
-			body,
-		};
-	};
+			purpose,
+		);
 	for (const invalid of [
 		await encode({ ...request, purpose: "other" }),
 		await encode({
@@ -368,3 +395,334 @@ it("uses signed protected deploy requests once for their actual installation and
 		(await app.request(ordinaryProductionReadbackPath, missing)).status,
 	).toBe(403);
 });
+
+it("checks the running Worker and its mounted bytes through the PostgreSQL writer and signed HTTPS gate", async () => {
+	const database = await startPostgresTestDatabase("network-mount-gate");
+	const directory = mkdtempSync(join(tmpdir(), "worker-network-fixture-"));
+	const store = new PostgresConversationExecutionTransactionV1({
+		databaseUrl: database.databaseUrl,
+	});
+	try {
+		await migratePlatformDatabase({ databaseUrl: database.databaseUrl });
+		const namespace = "agent-infra";
+		const namespaceUid = randomUUID();
+		const podUid = randomUUID();
+		const sourceSha = "a".repeat(40);
+		const containerId = "b".repeat(64);
+		const content = "export const sentinel = 'synthetic-file-content';";
+		writeFileSync(join(directory, "configuration.mjs"), content);
+		const templates = networkPolicyTemplateDigestsV1({
+			routeSelector: { app: "ingress" },
+			routeNamespace: "agent-infra",
+			workerSelector: { app: "platform-worker" },
+			egress: {},
+		});
+		const assemblySha256 = createHash("sha256")
+			.update(JSON.stringify(templates))
+			.digest("hex");
+		const moduleUrl = (path: string) => new URL(path, import.meta.url).href;
+		// This process runs the Worker reader and observation publisher. Only the
+		// cgroup bytes are synthetic. PostgreSQL and the files use real I/O.
+		const worker = spawn(
+			process.execPath,
+			[
+				"--input-type=module",
+				"--eval",
+				`
+			import { readFileSync } from "node:fs";
+			import { readNetworkMountObservation } from ${JSON.stringify(moduleUrl("../../platform-worker/src/network-mount-observation.ts"))};
+			import { startSessionRecoveryWriterObservationV1 } from ${JSON.stringify(moduleUrl("../../../packages/platform-store/src/session-recovery-writer-observations.ts"))};
+			import { openPostgresTestClient } from ${JSON.stringify(moduleUrl("../../../packages/platform-store/src/postgres-test.ts"))};
+			const config = JSON.parse(process.env.TEST_NETWORK_MOUNT_WORKER);
+			const client = openPostgresTestClient({databaseUrl: config.databaseUrl});
+			const stop = startSessionRecoveryWriterObservationV1(client, {
+				component: "platform-worker", podUid: config.podUid,
+				leaseOwner: crypto.randomUUID(), configurationSha256: config.assemblySha256,
+				ordinaryCapacitySha256: config.assemblySha256, ordinaryNamespaceUid: config.namespaceUid,
+				readNetworkMount: () => readNetworkMountObservation(
+					new URL(config.deployment), config.sourceSha, config.assemblySha256, (path) =>
+						path === "/proc/self/cgroup"
+							? Buffer.from("9:memory:/kubepods/cri-containerd-" + config.containerId + ".scope\\n0::/\\n")
+							: readFileSync(path),
+				),
+			}, () => ({ accepting: true, continuing: false }));
+			process.on("message", async () => { await stop(); await client.end(); process.disconnect(); });
+			process.send("ready");
+		`,
+			],
+			{
+				stdio: ["ignore", "ignore", "inherit", "ipc"],
+				env: {
+					PATH: process.env.PATH,
+					TEST_NETWORK_MOUNT_WORKER: JSON.stringify({
+						databaseUrl: database.databaseUrl,
+						podUid,
+						namespaceUid,
+						sourceSha,
+						containerId,
+						assemblySha256,
+						deployment: pathToFileURL(join(directory, "deployment.mjs")).href,
+					}),
+				},
+			},
+		);
+		try {
+			await new Promise<void>((resolve, reject) => {
+				worker.once("message", (message) =>
+					message === "ready"
+						? resolve()
+						: reject(new Error("Worker not ready")),
+				);
+				worker.once("error", reject);
+				worker.once("exit", (code) =>
+					reject(new Error(`Worker exited ${code}`)),
+				);
+			});
+			const gateUrl = moduleUrl(
+				"../../../deploy/ack/networkpolicy-enforcement.mjs",
+			);
+			const {
+				collectNetworkPolicyObservedV1,
+				renderedWorkloadPlacementV1,
+				verifyProtectedWorkerMounts,
+			} = await import(gateUrl);
+			const evidenceUrl = moduleUrl(
+				"../../../tests/support/networkpolicy-evidence.mjs",
+			);
+			const { renderedEnforcementManifest } = await import(evidenceUrl);
+			const rendered = renderedWorkloadPlacementV1(
+				renderedEnforcementManifest(namespace, {
+					architecture: "amd64",
+					legacyUnplaced: "reject",
+					compute: "acs",
+				}),
+				namespace,
+			);
+			const deploymentUid = randomUUID();
+			const replicaUid = randomUUID();
+			const spec = rendered.worker.spec.template.spec;
+			const image = spec.containers[0].image;
+			const owner = (kind: string, name: string, uid: string) => ({
+				kind,
+				name,
+				uid,
+				controller: true,
+			});
+			const pod = {
+				kind: "Pod",
+				metadata: {
+					name: "worker-fixture",
+					uid: podUid,
+					namespace,
+					creationTimestamp: "2026-01-02T00:00:00Z",
+					ownerReferences: [
+						owner("ReplicaSet", "worker-fixture-rs", replicaUid),
+					],
+				},
+				spec,
+				status: {
+					phase: "Running",
+					containerStatuses: [
+						{
+							name: "platform-worker",
+							imageID: image,
+							containerID: "containerd://" + containerId,
+							state: { running: { startedAt: "2026-01-02T00:01:00Z" } },
+							restartCount: 0,
+						},
+					],
+				},
+			};
+			const control = {
+				...rendered.worker,
+				metadata: { name: "agent-infra-worker", namespace, uid: deploymentUid },
+			};
+			const replica = {
+				kind: "ReplicaSet",
+				spec: control.spec,
+				metadata: {
+					name: "worker-fixture-rs",
+					uid: replicaUid,
+					namespace,
+					ownerReferences: [
+						owner("Deployment", control.metadata.name, deploymentUid),
+					],
+				},
+			};
+			const secret = {
+				metadata: {
+					name: "np-gate-worker-config",
+					namespace,
+					uid: randomUUID(),
+					creationTimestamp: "2026-01-01T00:00:00Z",
+					resourceVersion: "101",
+				},
+				immutable: true,
+				data: { "configuration.mjs": Buffer.from(content).toString("base64") },
+			};
+			const calls: string[] = [];
+			const kube = ([verb, resource, name]: string[]) => {
+				calls.push(verb!);
+				if (verb !== "get") throw new Error("synthetic RBAC denies pods/exec");
+				if (resource === "namespace")
+					return JSON.stringify({ metadata: { name, uid: namespaceUid } });
+				if (resource === "secret") return JSON.stringify(secret);
+				if (resource?.startsWith("validatingadmissionpolic")) return "";
+				return JSON.stringify({
+					items:
+						resource === "pods,deployments,replicasets"
+							? [control, replica, pod]
+							: [],
+				});
+			};
+			const target = {
+				namespace,
+				release: namespace,
+				namespaceUid,
+				revision: 125,
+				manifestRevision: 125,
+				sourceSha,
+			};
+			const { privateKey, publicKey } = await generateKeyPair("RS256");
+			const apiPodUid = randomUUID();
+			const { app } = createOrdinaryProductionReadbackApp(
+				() => ({
+					namespace,
+					release: namespace,
+					namespaceUid,
+					sourceSha,
+					manifestRevision: 125,
+					apiPodUid,
+					workerReplicas: 1,
+				}),
+				{
+					keys: async () => publicKey,
+					verifyNativeBinding: async (scope, job) =>
+						scope.purpose === "network-mounts" && job === "84001",
+					readPlatform: async () => {
+						throw new Error("unexpected migration read");
+					},
+					readDirectory: async () => {
+						throw new Error("unexpected directory read");
+					},
+					readWorkers: async () => {
+						throw new Error("unexpected capacity read");
+					},
+					readNetworkMounts: (uid, signal) =>
+						store.readWorkerNetworkMounts(uid, signal),
+				},
+			);
+			const readApp = async (request: Request) => app.fetch(request);
+			const run = async () =>
+				verifyProtectedWorkerMounts({
+					namespace,
+					rendered,
+					templates,
+					kubectl: kube,
+					resolveWorkerSourceSha: () => sourceSha,
+					observed: collectNetworkPolicyObservedV1(
+						namespace,
+						kube,
+						rendered,
+						true,
+						undefined,
+						true,
+					),
+					readProof: async ({
+						inventorySha256,
+						workers,
+					}: {
+						inventorySha256: string;
+						workers: Array<{ uid: string; mount: WorkerNetworkMountV1 }>;
+					}) => {
+						const scope = {
+							schemaVersion: 1,
+							purpose: "network-mounts",
+							phase: "apply",
+							dispatchSha: "c".repeat(40),
+							run: "9201",
+							attempt: "1",
+							registration: randomUUID(),
+							target,
+							command: "rollback",
+							direction: "rollback",
+							deploymentCommit: "d".repeat(40),
+							executorTree: "e".repeat(40),
+							history: { revision: 125, sha256: "a".repeat(64) },
+							recovery: { revision: 124, sha256: "b".repeat(64) },
+							liveManifestSha256: "a".repeat(64),
+							inventorySha256,
+							workerSetSha256: workerNetworkMountSetSha256V1(workers),
+						};
+						const issued = JSON.parse(
+							await overProtectedTls(
+								readApp,
+								await signReadback(scope, privateKey),
+							),
+						);
+						expect(issued.challenge.apiPodUid).toBe(apiPodUid);
+						const response = await overProtectedTls(
+							readApp,
+							await signReadback(
+								{ ...scope, challenge: issued.challenge },
+								privateKey,
+							),
+						);
+						expect(response).not.toContain("synthetic-file-content");
+						expect(response).not.toContain(containerId);
+						return JSON.parse(response).networkMounts;
+					},
+				});
+			await expect(run()).resolves.toBeUndefined();
+			pod.status.containerStatuses[0]!.containerID =
+				"containerd://" + "f".repeat(64);
+			await expect(run()).rejects.toMatchObject({
+				code: "ACS_WORKER_MOUNT_UNPROVEN",
+			});
+			expect(calls).toEqual(calls.map(() => "get"));
+
+			// The already-authorized legacy path reads its fixed mounted digest
+			// even though the synthetic native status cannot pass a TLS proof.
+			let legacyReads = 0;
+			const legacyKube = (args: string[]) => {
+				if (args[0] === "exec") {
+					legacyReads++;
+					expect(args.slice(2)).toEqual([
+						"-c",
+						"platform-worker",
+						"--",
+						"sha256sum",
+						"/app/dist/configuration.mjs",
+					]);
+					const bytes = readFileSync(join(directory, "configuration.mjs"));
+					return (
+						createHash("sha256").update(bytes).digest("hex") +
+						"  /app/dist/configuration.mjs\n"
+					);
+				}
+				if (args[1] === "pod") return JSON.stringify(pod);
+				return kube(args);
+			};
+			const legacy = collectNetworkPolicyObservedV1(
+				namespace,
+				legacyKube,
+				rendered,
+				true,
+			);
+			expect(legacy.mountFacts).toBeUndefined();
+			expect(legacyReads).toBe(1);
+		} finally {
+			if (worker.connected) {
+				const closed = new Promise<void>((resolve) =>
+					worker.once("close", () => resolve()),
+				);
+				worker.send("stop");
+				await closed;
+			}
+		}
+	} finally {
+		await store.close();
+		await database.stop();
+		rmSync(directory, { recursive: true, force: true });
+	}
+}, 120_000);

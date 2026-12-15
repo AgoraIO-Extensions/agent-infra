@@ -362,10 +362,11 @@ async function networkMountProof(input: NetworkProofInput, env = process.env) {
 		const values = installed.values as { deploymentRelease?: { source?: { sha?: string } } };
 		const sourceSha = values.deploymentRelease?.source?.sha ?? "";
 		if (!sha40.test(sourceSha) || apiSettings?.length !== 1) throw unavailable();
+		const networkRevision = apiContainer?.env?.filter((entry: { name: string }) => entry.name === "AGENT_INFRA_NETWORK_MOUNTS_MANIFEST_REVISION");
 		const installation = JSON.parse(apiSettings[0].value);
 		if (installation.namespace !== namespace || installation.release !== namespace ||
 			installation.sourceSha !== sourceSha || installation.namespaceUid !== api.namespaceUid ||
-			installation.manifestRevision !== manifestRevision) throw unavailable();
+			(networkRevision?.length !== 1 || networkRevision[0].value !== String(manifestRevision))) throw unavailable();
 		const recoveryRevision = command === "rollback"
 			? Number(env.AGENT_INFRA_NETWORK_MOUNTS_ROLLBACK_TARGET)
 			: revisions.findLast(({ status }) => status === "deployed" || status === "superseded")?.revision;
