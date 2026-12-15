@@ -8,7 +8,7 @@
 // `publication-identity` adds the deployment-level standing publication identity to the existing authority Secret
 // when it is missing or no longer valid; keys are generated in memory and never printed. `read-log` copies one
 // protected deploy log sealed to the dispatcher's public key; `diagnose` seals the production namespace's Helm revision
-// states, workload readiness, warning events and unready Pod logs. Sealed payloads are printed as `SEALED` lines.
+// states, workload readiness, warning events and unready Pod logs. Only diagnose prints SEALED lines.
 import { constants, createCipheriv, createPublicKey, publicEncrypt, randomBytes } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { request } from "node:https";
@@ -151,16 +151,22 @@ function emitSealed(label: string, plain: Buffer, recipient: string) {
 	writeFileSync(join(dir, `${label}.sealed.b64`), sealed, { mode: 0o600 });
 }
 
-async function readLog(kube: Kube, name: string, recipient: string) {
+export async function readLog(kube: Kube, name: string, recipient: string, temp = process.env.RUNNER_TEMP) {
 	if (!/^deploy-log-\d{1,20}-\d{1,4}-(plan|apply)$/u.test(name)) throw new OpsError("PRODUCTION_OPS_LOG_NAME_INVALID");
+	if (!temp?.startsWith("/")) throw new OpsError("PRODUCTION_OPS_TEMP_REQUIRED");
+	if (!/^[A-Za-z0-9+/=]{100,2000}$/u.test(recipient)) throw new OpsError("PRODUCTION_OPS_RECIPIENT_INVALID");
 	for (const logNamespace of logNamespaces) {
 		const found = await kube("GET", `/api/v1/namespaces/${logNamespace}/secrets/${name}`);
 		if (found.status === 404) continue;
 		if (found.status !== 200) throw new OpsError(`PRODUCTION_OPS_LOG_UNREADABLE (HTTP ${found.status})`);
 		const data = found.json?.data ?? {};
 		const files = Object.fromEntries(Object.entries(data).map(([field, value]) => [field, String(value)]));
-		emitSealed(name, Buffer.from(JSON.stringify(files)), recipient);
-		console.log(`sealed ${logNamespace}/${name}: fields ${Object.keys(files).join(", ")}`);
+		if (!files["output.log.gz"]) throw new OpsError("PRODUCTION_OPS_LOG_EMPTY");
+		const envelope = sealForRecipient(Buffer.from(JSON.stringify(files)), recipient);
+		const dir = join(temp, "production-ops");
+		mkdirSync(dir, { mode: 0o700 });
+		writeFileSync(join(dir, `${name}.sealed.b64`), Buffer.from(JSON.stringify(envelope)).toString("base64"),
+			{ mode: 0o600, flag: "wx" });
 		return;
 	}
 	throw new OpsError("PRODUCTION_OPS_LOG_NOT_FOUND");
