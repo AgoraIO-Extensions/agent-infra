@@ -12,6 +12,7 @@
 // never triggers deploys.
 
 import { execFileSync, spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import {
 	existsSync,
 	mkdirSync,
@@ -1552,8 +1553,14 @@ export function takeovers(
 		now,
 	},
 ) {
+	const creatingIssues = new Set(
+		Object.values(previous)
+			.filter(creationPending)
+			.flatMap((request) => request.issues),
+	);
 	const lost = new Map();
 	for (const [issue, owner] of Object.entries(owners)) {
+		if (creatingIssues.has(Number(issue))) continue;
 		const status = sessionStatus(owner?.session);
 		const stalled = !isLost(status) && backlog(owner?.session).length > 0;
 		if (!isLost(status) && !stalled) continue;
@@ -1583,6 +1590,8 @@ export function takeovers(
 				requests[session] = request;
 			continue;
 		}
+		// Keep unresolved creation available for write-back across claim changes.
+		if (creationPending(request)) requests[session] = request;
 		// Only a takeover that was opened counts toward the repeat rule; a request
 		// whose session stopped being lost before that is dropped.
 		if (!lost.has(session) && request.dispatchedAt)
@@ -1593,13 +1602,16 @@ export function takeovers(
 		issues.sort((a, b) => a - b);
 		const list = issueList(issues);
 		const history = requests[session];
+		if (history && creationPending(history)) continue;
 		const old =
 			history || previous[session]?.completedAt ? undefined : previous[session];
 		const repeated =
 			!!history ||
 			(!old &&
-				Object.values(requests).some((request) =>
-					request.issues?.some((issue) => issues.includes(issue)),
+				Object.values(requests).some(
+					(request) =>
+						request.dispatchedAt &&
+						request.issues?.some((issue) => issues.includes(issue)),
 				));
 		if (repeated) {
 			findings.push({
@@ -1745,17 +1757,26 @@ export function splitTakeovers(requests, now, recheck = null) {
 		const hold =
 			!request.dispatchedAt &&
 			!request.completedAt &&
-			(hoursSince(request.listedAt, now) * 60 < TAKEOVER_GRACE_MINUTES ||
+			(creationPending(request) ||
+				hoursSince(request.listedAt, now) * 60 < TAKEOVER_GRACE_MINUTES ||
 				!confirmed(session, request.issues));
 		(hold ? waiting : ready)[session] = request;
 	}
 	return { ready, waiting };
 }
 
-// The Issues of the requests whose threads are not open yet.
+const creationPending = (request) =>
+	!!request.creation && !request.dispatchedAt;
+
+// The Issues of the requests that can still be listed for creation.
 const unopenedIssues = (requests) =>
 	Object.values(requests ?? {})
-		.filter((request) => !request.dispatchedAt && !request.completedAt)
+		.filter(
+			(request) =>
+				!request.dispatchedAt &&
+				!request.completedAt &&
+				!creationPending(request),
+		)
 		.flatMap((request) => request.issues ?? []);
 
 const pendingTakeovers = (requests) =>
@@ -1767,20 +1788,64 @@ const pendingTakeovers = (requests) =>
 export function markTakeover(
 	session,
 	thread,
-	{ dir = stateDir(), now = new Date() } = {},
+	{ dir = stateDir(), now = new Date(), creationId } = {},
 ) {
-	if (!thread) throw new Error("缺少接替对话的 threadId");
+	if (typeof thread !== "string" || !thread.trim())
+		throw new Error("缺少接替对话的 threadId");
 	const release = acquireLock(dir);
 	if (!release) throw new Error("巡检正在运行，稍后重试");
 	try {
 		const path = join(dir, "patrol", "takeover.json");
+		const waitingPath = join(dir, "patrol", "takeover-waiting.json");
 		const requests = readJson(path, {});
-		const request = requests[session];
-		if (!request || request.completedAt)
+		const waiting = readJson(waitingPath, {});
+		const held = waiting[session];
+		const request = requests[session] ?? (held?.creation ? held : null);
+		if (!request || (creationId && request.creation?.id !== creationId))
+			throw new Error(`没有会话 ${session} 的待接替请求`);
+		if (request.dispatchedAt) {
+			if (request.thread === thread) return request;
+			throw new Error(`会话 ${session} 已记录接替对话 ${request.thread}`);
+		}
+		if (request.completedAt)
 			throw new Error(`没有会话 ${session} 的待接替请求`);
 		requests[session] = { ...request, dispatchedAt: utcNow(now), thread };
+		// Patrol prefers the ready file if interrupted between these writes.
 		writeJson(path, requests);
+		if (held?.creation) {
+			delete waiting[session];
+			writeJson(waitingPath, waiting);
+		}
 		return requests[session];
+	} finally {
+		release();
+	}
+}
+
+// Release only the named operation once the creator confirms it had no effect.
+// The next patrol rechecks ownership before listing the request again.
+export function markTakeoverNotCreated(
+	session,
+	creationId,
+	{ dir = stateDir() } = {},
+) {
+	const release = acquireLock(dir);
+	if (!release) throw new Error("巡检正在运行，稍后重试");
+	try {
+		const path = join(dir, "patrol", "takeover-waiting.json");
+		const waiting = readJson(path, {});
+		const request = waiting[session];
+		const ready = readJson(join(dir, "patrol", "takeover.json"), {});
+		if (
+			!creationId ||
+			ready[session] ||
+			!request ||
+			!creationPending(request) ||
+			request.creation.id !== creationId
+		)
+			throw new Error(`没有会话 ${session} 匹配的待核对创建结果`);
+		delete request.creation;
+		writeJson(path, waiting);
 	} finally {
 		release();
 	}
@@ -1805,6 +1870,12 @@ export async function checkTakeover(
 		const waitingPath = join(dir, "patrol", "takeover-waiting.json");
 		const requests = readJson(path, {});
 		const request = requests[session];
+		const waiting = readJson(waitingPath, {});
+		if (!request && waiting[session]?.creation)
+			return {
+				ok: false,
+				reason: `会话 ${session} 有待核对的创建结果（${waiting[session].creation.id}）`,
+			};
 		if (!request || request.completedAt || request.dispatchedAt)
 			return { ok: false, reason: `没有会话 ${session} 待开出的接替请求` };
 		let recheck = null;
@@ -1823,14 +1894,24 @@ export async function checkTakeover(
 			now,
 			recheck,
 		);
-		if (ready[session])
-			return { ok: true, issues: request.issues, prompt: request.prompt };
 		delete requests[session];
+		// Remove the request from the public list before authorizing creation.
+		// If either write fails, no caller has been authorized to create.
 		writeJson(path, requests);
-		writeJson(waitingPath, {
-			...readJson(waitingPath, {}),
-			[session]: request,
-		});
+		if (ready[session]) {
+			const creation = { id: randomUUID(), startedAt: utcNow(now) };
+			writeJson(waitingPath, {
+				...waiting,
+				[session]: { ...request, creation },
+			});
+			return {
+				ok: true,
+				issues: request.issues,
+				prompt: request.prompt,
+				creationId: creation.id,
+			};
+		}
+		writeJson(waitingPath, { ...waiting, [session]: request });
 		return {
 			ok: false,
 			reason:
@@ -2958,11 +3039,12 @@ export async function patrol({
 			delivery: { ...delivery, notices },
 			wakes: [...queuedWakes.values()],
 			takeover: pendingTakeovers(takeover?.requests).map(
-				({ session, reason, issues, dispatchedAt, thread }) => ({
+				({ session, reason, issues, dispatchedAt, thread, creation }) => ({
 					session,
 					reason,
 					issues,
 					...(dispatchedAt ? { dispatchedAt, thread } : {}),
+					...(creation && !dispatchedAt ? { creation } : {}),
 				}),
 			),
 			owners: reconciled
@@ -3040,7 +3122,9 @@ export function formatReport(report) {
 			`- 待接替：会话 ${item.session}${LOST_REASON[item.reason] ?? LOST_REASON.gone}，负责 ${issueList(item.issues)}；${
 				item.dispatchedAt
 					? `接替对话 ${item.thread} 已开出，等它接手`
-					: "按 patrol/takeover.json 新开接替对话"
+					: item.creation
+						? `创建结果待核对（${item.creation.id}，${item.creation.startedAt}）。沿原调用核对对话 ID，确认已创建用 --takeover-done 回写，确认未创建用 --takeover-not-created 释放`
+						: "按 patrol/takeover.json 新开接替对话"
 			}`,
 		);
 	lines.push(
@@ -3058,13 +3142,15 @@ export function formatReport(report) {
 
 const usage = `用法：node scripts/dev-agents/patrol.mjs [--refresh] [--wake] [--notify '<shell 命令>'] [--targets production,p1] [--dry-run] [--json]
        node scripts/dev-agents/patrol.mjs --takeover-check <原会话 ID>
-       node scripts/dev-agents/patrol.mjs --takeover-done <原会话 ID> <接替对话 ID>
+       node scripts/dev-agents/patrol.mjs --takeover-done <原会话 ID> <接替对话 ID> [创建操作 ID]
+       node scripts/dev-agents/patrol.mjs --takeover-not-created <原会话 ID> <创建操作 ID>
   --refresh  先按开发 Harness 的刷新规则刷新脚本所在的 checkout（干净且停在 detached HEAD 或本地 main 时切到最新 main 的 detached HEAD），供下一轮使用。
   --wake     负责会话停着且有新通知需要处理时排一条不带内容的唤醒，由 hook 注入。已核实的本机 Orca chat 用 \`orca agent send\`；其余用 \`codex queue --resume\`。未能 resume 的 Codex Desktop 线程用 \`open "codex://threads/<线程 ID>"\` 打开一次。\`CODEX_BIN\` 可指定 codex 路径，\`CODEX_OPEN_BIN\` 可替换 \`open\`。
   --notify   需要人处理的事项通过该命令发送，消息从 stdin 传入；同一事项同一状态只发送一次。
   --dry-run  只输出发现、将写入与撤回的通知和将唤醒的会话，不写通知、不发送、不唤醒、不更新卡点和接替请求，也不执行磁盘清理。
-  --takeover-check 开接替对话前重新核对认领与本地负责关系；退出码 0 时输出一行 JSON（prompt、issues），只用其中的 prompt 开对话，否则请求退回等待。
-  --takeover-done  记录已为 patrol/takeover.json 中的失效会话开出接替对话。`;
+  --takeover-check 开接替对话前重新核对认领与本地负责关系；退出码 0 时登记一次创建操作并输出 JSON（prompt、issues、creationId），只用其中的 prompt 开对话。
+  --takeover-done  使用原调用确认的 threadId 回写；待核对结果可带创建操作 ID 校验。
+  --takeover-not-created  仅在确认原调用没有开出对话时释放，其它情况沿原调用核对。`;
 
 export async function main(argv = process.argv.slice(2), out = console.log) {
 	if (argv.includes("--help")) {
@@ -3082,17 +3168,29 @@ export async function main(argv = process.argv.slice(2), out = console.log) {
 		// confirmed, never with one it read from takeover.json earlier.
 		out(
 			result.ok
-				? JSON.stringify({ prompt: result.prompt, issues: result.issues })
+				? JSON.stringify({
+						prompt: result.prompt,
+						issues: result.issues,
+						creationId: result.creationId,
+					})
 				: `不开出：${result.reason}`,
 		);
 		return result.ok ? 0 : 1;
 	}
 	const done = argv.indexOf("--takeover-done");
 	if (done >= 0) {
-		const request = markTakeover(argv[done + 1], argv[done + 2]);
+		const request = markTakeover(argv[done + 1], argv[done + 2], {
+			creationId: argv[done + 3],
+		});
 		out(
 			`已记录：会话 ${argv[done + 1]} 的接替对话 ${request.thread}（${issueList(request.issues)}）`,
 		);
+		return 0;
+	}
+	const notCreated = argv.indexOf("--takeover-not-created");
+	if (notCreated >= 0) {
+		markTakeoverNotCreated(argv[notCreated + 1], argv[notCreated + 2]);
+		out("已记录：原操作未开出接替对话，等待下一轮复查");
 		return 0;
 	}
 	if (argv.includes("--refresh")) {
