@@ -165,6 +165,7 @@ it("reads mount evidence from the current process through the same business stor
 	const podUid = randomUUID();
 	const mount = {
 		sourceSha: "a".repeat(40),
+		manifestRevision: 125,
 		containerId: "b".repeat(64),
 		assemblySha256: "c".repeat(64),
 		files: {

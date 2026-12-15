@@ -771,6 +771,7 @@ syncBuiltinESMExports();
 									mount: {
 										sourceSha,
 										containerId: "d".repeat(64),
+										manifestRevision: 12,
 										assemblySha256: "e".repeat(64),
 										files: { "configuration.mjs": sha256(sentinel) },
 									},

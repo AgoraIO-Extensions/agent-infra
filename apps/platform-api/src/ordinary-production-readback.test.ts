@@ -9,6 +9,7 @@ import { ordinaryReadbackAudienceV1 } from "@agent-infra/contracts/pilot";
 import {
 	networkPolicyTemplateDigestsV1,
 	type WorkerNetworkMountV1,
+	workerNetworkMountFiles,
 	workerNetworkMountSetSha256V1,
 } from "@agent-infra/platform-core";
 import {
@@ -170,7 +171,13 @@ it("uses signed protected deploy requests once for their actual installation and
 			throw new Error("ORDINARY_WORKER_CAPACITY_UNAVAILABLE");
 		return [worker];
 	});
-	const verifyNativeBinding = vi.fn(async () => true);
+	const verifyNativeBinding = vi.fn<
+		NonNullable<
+			Parameters<
+				typeof createOrdinaryProductionReadbackApp
+			>[1]["verifyNativeBinding"]
+		>
+	>(async () => true);
 	const readPlatform = vi.fn(async () => ({
 		migrationTime: 100,
 		activeExecutions: 3,
@@ -178,6 +185,7 @@ it("uses signed protected deploy requests once for their actual installation and
 	const readDirectory = vi.fn(async () => 200 as number | null);
 	const mount: WorkerNetworkMountV1 = {
 		sourceSha: installation.sourceSha,
+		manifestRevision: 123,
 		containerId: "d".repeat(64),
 		assemblySha256: "c".repeat(64),
 		files: {
@@ -374,6 +382,30 @@ it("uses signed protected deploy requests once for their actual installation and
 	expect(
 		(await app.request(ordinaryProductionReadbackPath, bound)).status,
 	).toBe(403);
+	const apply = { ...network, phase: "apply" };
+	const planProcesses = createHash("sha256")
+		.update(JSON.stringify([[process.uid, process.processId, process.storeId]]))
+		.digest("hex");
+	verifyNativeBinding.mockResolvedValueOnce({ processesSha256: planProcesses });
+	const unchanged = await encode({
+		...apply,
+		challenge: await issueChallenge(apply),
+	});
+	expect(
+		(await app.request(ordinaryProductionReadbackPath, unchanged)).status,
+	).toBe(200);
+	verifyNativeBinding.mockResolvedValueOnce({ processesSha256: planProcesses });
+	readNetworkMounts.mockResolvedValueOnce([
+		{ ...process, storeId: randomUUID() },
+	]);
+	const changedProcess = await encode({
+		...apply,
+		challenge: await issueChallenge(apply),
+	});
+	expect(
+		(await app.request(ordinaryProductionReadbackPath, changedProcess)).status,
+	).toBe(403);
+
 	const replacedInstance = {
 		...process,
 		mount: { ...mount, containerId: "1".repeat(64) },
@@ -409,14 +441,24 @@ it("checks the running Worker and its mounted bytes through the PostgreSQL write
 		const podUid = randomUUID();
 		const sourceSha = "a".repeat(40);
 		const containerId = "b".repeat(64);
-		const content = "export const sentinel = 'synthetic-file-content';";
-		writeFileSync(join(directory, "configuration.mjs"), content);
-		const templates = networkPolicyTemplateDigestsV1({
+		const networkConfig = {
 			routeSelector: { app: "ingress" },
 			routeNamespace: "agent-infra",
 			workerSelector: { app: "platform-worker" },
 			egress: {},
-		});
+		};
+		const files = Object.fromEntries(
+			workerNetworkMountFiles.map((file) => [
+				file,
+				`export const sentinel = 'synthetic-file-content-${file}';\n` +
+					(file === "configuration.mjs"
+						? `export const network = ${JSON.stringify(networkConfig)};\n`
+						: ""),
+			]),
+		);
+		for (const [file, bytes] of Object.entries(files))
+			writeFileSync(join(directory, file), bytes);
+		const templates = networkPolicyTemplateDigestsV1(networkConfig);
 		const assemblySha256 = createHash("sha256")
 			.update(JSON.stringify(templates))
 			.digest("hex");
@@ -430,17 +472,18 @@ it("checks the running Worker and its mounted bytes through the PostgreSQL write
 				"--eval",
 				`
 			import { readFileSync } from "node:fs";
-			import { readNetworkMountObservation } from ${JSON.stringify(moduleUrl("../../platform-worker/src/network-mount-observation.ts"))};
+			import { observeAssembledWorkerNetworkMount } from ${JSON.stringify(moduleUrl("../../platform-worker/src/network-mount-observation.ts"))};
 			import { startSessionRecoveryWriterObservationV1 } from ${JSON.stringify(moduleUrl("../../../packages/platform-store/src/session-recovery-writer-observations.ts"))};
 			import { openPostgresTestClient } from ${JSON.stringify(moduleUrl("../../../packages/platform-store/src/postgres-test.ts"))};
 			const config = JSON.parse(process.env.TEST_NETWORK_MOUNT_WORKER);
 			const client = openPostgresTestClient({databaseUrl: config.databaseUrl});
+			const assembly = await import(new URL("configuration.mjs", config.deployment));
 			const stop = startSessionRecoveryWriterObservationV1(client, {
 				component: "platform-worker", podUid: config.podUid,
 				leaseOwner: crypto.randomUUID(), configurationSha256: config.assemblySha256,
 				ordinaryCapacitySha256: config.assemblySha256, ordinaryNamespaceUid: config.namespaceUid,
-				readNetworkMount: () => readNetworkMountObservation(
-					new URL(config.deployment), config.sourceSha, config.assemblySha256, (path) =>
+				readNetworkMount: () => observeAssembledWorkerNetworkMount(
+					new URL(config.deployment), config.sourceSha, 125, assembly.network, (path) =>
 						path === "/proc/self/cgroup"
 							? Buffer.from("9:memory:/kubepods/cri-containerd-" + config.containerId + ".scope\\n0::/\\n")
 							: readFileSync(path),
@@ -501,6 +544,18 @@ it("checks the running Worker and its mounted bytes through the PostgreSQL write
 			const deploymentUid = randomUUID();
 			const replicaUid = randomUUID();
 			const spec = rendered.worker.spec.template.spec;
+			spec.containers[0].env.push({
+				name: "AGENT_INFRA_NETWORK_MOUNTS_MANIFEST_REVISION",
+				value: "125",
+			});
+			for (const file of workerNetworkMountFiles.slice(1)) {
+				spec.containers[0].volumeMounts.push({
+					name: "configuration",
+					mountPath: "/app/dist/" + file,
+					subPath: file,
+					readOnly: true,
+				});
+			}
 			const image = spec.containers[0].image;
 			const owner = (kind: string, name: string, uid: string) => ({
 				kind,
@@ -558,7 +613,12 @@ it("checks the running Worker and its mounted bytes through the PostgreSQL write
 					resourceVersion: "101",
 				},
 				immutable: true,
-				data: { "configuration.mjs": Buffer.from(content).toString("base64") },
+				data: Object.fromEntries(
+					Object.entries(files).map(([file, data]) => [
+						file,
+						Buffer.from(data).toString("base64"),
+					]),
+				),
 			};
 			const calls: string[] = [];
 			const kube = ([verb, resource, name]: string[]) => {
@@ -613,7 +673,7 @@ it("checks the running Worker and its mounted bytes through the PostgreSQL write
 				},
 			);
 			const readApp = async (request: Request) => app.fetch(request);
-			const run = async () =>
+			const run = async (changeStock = false) =>
 				verifyProtectedWorkerMounts({
 					namespace,
 					rendered,
@@ -635,10 +695,13 @@ it("checks the running Worker and its mounted bytes through the PostgreSQL write
 						inventorySha256: string;
 						workers: Array<{ uid: string; mount: WorkerNetworkMountV1 }>;
 					}) => {
+						expect(Object.keys(workers[0]!.mount.files).sort()).toEqual(
+							[...workerNetworkMountFiles].sort(),
+						);
 						const scope = {
 							schemaVersion: 1,
 							purpose: "network-mounts",
-							phase: "apply",
+							phase: "plan",
 							dispatchSha: "c".repeat(40),
 							run: "9201",
 							attempt: "1",
@@ -670,10 +733,25 @@ it("checks the running Worker and its mounted bytes through the PostgreSQL write
 						);
 						expect(response).not.toContain("synthetic-file-content");
 						expect(response).not.toContain(containerId);
+						if (changeStock) secret.metadata.resourceVersion = "102";
 						return JSON.parse(response).networkMounts;
 					},
 				});
 			await expect(run()).resolves.toBeUndefined();
+			control.spec.replicas = 2;
+			await expect(run()).rejects.toMatchObject({
+				code: "ACS_WORKER_MOUNT_UNPROVEN",
+			});
+			control.spec.replicas = 1;
+			await expect(run(true)).rejects.toMatchObject({
+				code: "ACS_WORKER_MOUNT_UNPROVEN",
+			});
+			const missing = "worker-network-fields.mjs";
+			rmSync(join(directory, missing));
+			await expect(run()).rejects.toMatchObject({
+				code: "ACS_WORKER_MOUNT_UNPROVEN",
+			});
+			writeFileSync(join(directory, missing), files[missing]!);
 			pod.status.containerStatuses[0]!.containerID =
 				"containerd://" + "f".repeat(64);
 			await expect(run()).rejects.toMatchObject({
@@ -687,17 +765,28 @@ it("checks the running Worker and its mounted bytes through the PostgreSQL write
 			const legacyKube = (args: string[]) => {
 				if (args[0] === "exec") {
 					legacyReads++;
+					const fixed = [
+						"/app/dist/configuration.mjs",
+						"/app/dist/template-publication.mjs",
+					];
 					expect(args.slice(2)).toEqual([
 						"-c",
 						"platform-worker",
 						"--",
 						"sha256sum",
-						"/app/dist/configuration.mjs",
+						...fixed,
 					]);
-					const bytes = readFileSync(join(directory, "configuration.mjs"));
 					return (
-						createHash("sha256").update(bytes).digest("hex") +
-						"  /app/dist/configuration.mjs\n"
+						fixed
+							.map((path) => {
+								const bytes = readFileSync(
+									join(directory, path.split("/").at(-1)!),
+								);
+								return (
+									createHash("sha256").update(bytes).digest("hex") + "  " + path
+								);
+							})
+							.join("\n") + "\n"
 					);
 				}
 				if (args[1] === "pod") return JSON.stringify(pod);

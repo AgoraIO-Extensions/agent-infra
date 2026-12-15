@@ -1,4 +1,4 @@
-export type OrdinaryReadbackCandidate = {
+type OrdinaryReadbackCandidate = {
 	sourceSha: string;
 	version?: string;
 	renderSha256: string;
@@ -9,7 +9,7 @@ type NetworkManifest = {
 	sha256: string;
 };
 
-export type NetworkMountReadbackScope = {
+type NetworkMountReadbackScope = {
 	purpose: "network-mounts";
 	deploymentCommit: string;
 	executorTree: string;
@@ -87,6 +87,8 @@ export async function ordinaryReadbackPlanNameV1(
 				scope.target,
 				scope.history,
 				scope.liveManifestSha256,
+				scope.workerSetSha256,
+				scope.inventorySha256,
 				scope.recovery,
 				scope.command === "rollback"
 					? null
@@ -146,4 +148,12 @@ export async function ordinaryReadbackScopeNameV1(
 			requested,
 		]))
 	);
+}
+
+export async function networkMountsPlanProcessPrefixV1(
+	scope: OrdinaryReadbackScopeV1,
+) {
+	if (scope.purpose !== "network-mounts")
+		throw new Error("NETWORK_MOUNTS_SCOPE_REQUIRED");
+	return `network-mounts-processes-${await ordinaryReadbackPlanNameV1(scope)}-`;
 }

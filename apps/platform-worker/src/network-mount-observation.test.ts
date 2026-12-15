@@ -15,6 +15,7 @@ it("hashes the bytes the Worker can read from fixed mount paths and identifies i
 	const actual = readNetworkMountObservation(
 		root,
 		source,
+		125,
 		"c".repeat(64),
 		(file) => {
 			reads.push(String(file));
@@ -26,6 +27,7 @@ it("hashes the bytes the Worker can read from fixed mount paths and identifies i
 	);
 	expect(actual).toEqual({
 		sourceSha: source,
+		manifestRevision: 125,
 		containerId: id,
 		assemblySha256: "c".repeat(64),
 		files: { "configuration.mjs": digest("synthetic-secret-config") },
@@ -41,13 +43,13 @@ it("returns no observation for unsupported or conflicting kernel identity and un
 		cgroups(id + "abcd"),
 	]) {
 		expect(
-			readNetworkMountObservation(root, source, "c".repeat(64), () =>
+			readNetworkMountObservation(root, source, 125, "c".repeat(64), () =>
 				Buffer.from(sample),
 			),
 		).toBeUndefined();
 	}
 	expect(
-		readNetworkMountObservation(root, source, "c".repeat(64), (file) => {
+		readNetworkMountObservation(root, source, 125, "c".repeat(64), (file) => {
 			if (file === "/proc/self/cgroup") return Buffer.from(cgroups(id));
 			throw Object.assign(new Error("fixture"), { code: "ENOENT" });
 		}),

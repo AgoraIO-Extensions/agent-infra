@@ -183,6 +183,8 @@ spec:
             {{- if dig "enabled" false (.Values.ordinaryProductionReadback | default dict) }}
             - {name: AGENT_INFRA_ORDINARY_READBACK_NAMESPACE_UID, value: {{ required "ordinaryProductionReadback.namespaceUid is required" .Values.ordinaryProductionReadback.namespaceUid | quote }}}
             - {name: AGENT_INFRA_ORDINARY_READBACK_SOURCE_SHA, value: {{ required "ordinaryProductionReadback requires the App source" (dig "source" "sha" "" .Values.deploymentRelease) | quote }}}
+            - name: AGENT_INFRA_NETWORK_MOUNTS_MANIFEST_REVISION
+              value: {{ .Release.Revision | quote }}
             {{- end }}
             - name: PLATFORM_WORKER_NAMESPACE
               valueFrom: {fieldRef: {fieldPath: metadata.namespace}}

@@ -1813,6 +1813,19 @@ function verifyMountedWorkerConfig(pod, namespace, source, kubectl) {
 	fail("ACS_WORKER_MOUNT_UNPROVEN");
 }
 
+function mountWorkerInput({ image, command, args, env, envFrom, volumeMounts }) {
+	return {
+		image, command, args,
+		env: env?.map((entry) => {
+			const ref = entry.valueFrom?.fieldRef;
+			if (!ref) return entry;
+			return { ...entry, valueFrom: { ...entry.valueFrom, fieldRef: { apiVersion: "v1", ...ref } } };
+		}),
+		envFrom,
+		volumeMounts: volumeMounts?.filter(({ name }) => !name.startsWith("kube-api-access-")),
+	};
+}
+
 function mountedWorkerFacts(pod, namespace, source, workers) {
 	const unavailable = () => fail("ACS_WORKER_MOUNT_UNPROVEN");
 	const instance = pod.status?.containerStatuses?.filter(({ name }) => name === "platform-worker") ?? [];
@@ -1841,13 +1854,16 @@ function mountedWorkerFacts(pod, namespace, source, workers) {
 	const podWorker = pod.spec.containers.filter((item) => item.name === "platform-worker");
 	const replicaWorker = replicaSet.spec?.template?.spec?.containers?.filter((item) => item.name === "platform-worker");
 	const [worker] = podWorker;
-	const workerInput = ({ image, command, args, env, envFrom, volumeMounts }) => ({
-		image, command, args, env, envFrom, volumeMounts: volumeMounts?.filter(({ name }) => !name.startsWith("kube-api-access-")),
-	});
+	const revision = worker?.env?.filter(({ name }) => name === "AGENT_INFRA_NETWORK_MOUNTS_MANIFEST_REVISION");
+	const manifestRevision = Number(revision?.[0]?.value);
+	if (revision?.length !== 1 || String(manifestRevision) !== revision[0].value ||
+		!Number.isSafeInteger(manifestRevision) || manifestRevision < 1)
+		unavailable();
+
 	const image = /@(sha256:[a-f0-9]{64})$/u.exec(worker?.image ?? "")?.[1];
 	if (podWorker.length !== 1 || replicaWorker?.length !== 1 || !image ||
 		!container.imageID?.endsWith("@" + image) ||
-		!same(workerInput(worker), workerInput(replicaWorker[0])) ||
+		!same(mountWorkerInput(worker), mountWorkerInput(replicaWorker[0])) ||
 		configurationMount(pod.spec, "worker").name !== configurationMount(replicaSet.spec.template.spec, "worker").name)
 		unavailable();
 	const files = { "configuration.mjs": sha256(source.bytes) };
@@ -1861,7 +1877,7 @@ function mountedWorkerFacts(pod, namespace, source, workers) {
 	return {
 		uid: pod.metadata.uid, name: pod.metadata.name, containerId,
 		startedAt: container.state.running.startedAt, restartCount: container.restartCount,
-		controller: controller.uid, deployment: deployment.uid, image: worker.image, imageID: container.imageID,
+		controller: controller.uid, deployment: deployment.uid, image: worker.image, imageID: container.imageID, manifestRevision, worker: mountWorkerInput(worker),
 		secret: [source.name, source.uid, source.version],
 		files,
 	};
@@ -2280,16 +2296,20 @@ export async function verifyProtectedWorkerMounts({
 		const facts = observed.mountFacts;
 		if (facts.length === 0 || new Set(facts.map(({ uid }) => uid)).size !== facts.length) throw new Error();
 		for (const item of observed.workers) {
-			const replicas = item.status?.replicas;
-			if ((item.kind !== "Deployment" && item.kind !== "ReplicaSet") || replicas === undefined) continue;
-			const count = facts.filter((fact) => fact[item.kind === "Deployment" ? "deployment" : "controller"] === item.metadata?.uid).length;
-			if (!Number.isSafeInteger(replicas) || count < replicas) throw new Error();
+			if (item.kind !== "Deployment" && item.kind !== "ReplicaSet") continue;
+			const desired = item.spec?.replicas ?? 1;
+			const reported = item.status?.replicas ?? 0;
+			const ownerUid = item.kind === "Deployment" ? "deployment" : "controller";
+			const count = facts.filter((fact) => fact[ownerUid] === item.metadata?.uid).length;
+			if (![desired, reported].every((number) => Number.isSafeInteger(number) && number >= 0) ||
+				count < Math.max(desired, reported)) throw new Error();
 		}
 		const assemblySha256 = sha256(JSON.stringify(templates));
-		const workers = facts.map(({ uid, image, containerId, files }) => {
-			const sourceSha = resolveWorkerSourceSha(image);
+		const workers = facts.map((fact) => {
+			const { uid, containerId, files, manifestRevision } = fact;
+			const sourceSha = resolveWorkerSourceSha(fact);
 			if (!sourceSha) throw new Error();
-			return { uid, mount: { sourceSha, containerId, files, assemblySha256 } };
+			return { uid, mount: { sourceSha, manifestRevision, containerId, files, assemblySha256 } };
 		});
 		const response = await readProof({
 			workers,
@@ -2310,15 +2330,50 @@ export async function verifyProtectedWorkerMounts({
 	}
 }
 
-function readProtectedWorkerMounts(scope) {
+function verifyMountedWorkerRevision(fact, namespace, archives) {
+	const scope = JSON.parse(readFileSync(process.env.AGENT_INFRA_NETWORKPOLICY_RELEASE_REVISIONS, "utf8"));
+	const historyNamespace = scope.helmHistoryNamespace ?? namespace;
+	if (scope.release !== namespace || scope.namespace !== namespace ||
+		![namespace, "agent-infra-helm-history"].includes(historyNamespace) ||
+		!scope.revisions?.includes(fact.manifestRevision)) return undefined;
+	const flags = [scope.release, "-n", historyNamespace, "--revision", String(fact.manifestRevision)];
+	const read = (args) => execFileSync("helm", args, {
+		encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 30_000, maxBuffer: 32 * 1024 * 1024,
+	});
+	let installed = archives.get(fact.manifestRevision);
+	if (!installed) {
+		installed = {
+			archive: renderedDocuments(read(["get", "manifest", ...flags])),
+			values: JSON.parse(read(["get", "values", ...flags, "-o", "json"])),
+		};
+		archives.set(fact.manifestRevision, installed);
+	}
+	const { archive, values } = installed;
+	const source = releaseWorkerSource(values.deploymentRelease, fact.image);
+	if (!source || source.sha !== publishedWorkerRelease(fact.image)?.sourceSha) return undefined;
+	const deployments = archive.filter((doc) => doc?.kind === "Deployment" && doc.metadata?.name === "agent-infra-worker");
+	const spec = deployments[0]?.spec?.template?.spec;
+	const containers = spec?.containers?.filter(({ name }) => name === "platform-worker");
+	if (deployments.length !== 1 || containers?.length !== 1 ||
+		!same(mountWorkerInput(containers[0]), fact.worker) ||
+		configurationMount(spec, "worker").name !== fact.secret[0]) return undefined;
+	const secrets = archive.filter((doc) => doc?.kind === "Secret" && doc.metadata?.name === fact.secret[0]);
+	if (secrets.length !== 1 || secrets[0].immutable !== true ||
+		Object.entries(fact.files).some(([file, digest]) =>
+			typeof secrets[0].data?.[file] !== "string" || sha256(Buffer.from(secrets[0].data[file], "base64")) !== digest))
+		return undefined;
+	return source.sha;
+}
+
+function readProtectedWorkerMounts(scope, renderedManifest, peerManifest) {
 	return JSON.parse(execFileSync(process.execPath, [
 		fileURLToPath(new URL("./ordinary-production-readback.ts", import.meta.url)), "network-mounts",
 	], {
 		input: JSON.stringify({
 			...scope,
 			direction: process.env.ACK_NETWORK_MOUNTS_DIRECTION,
-			primarySha256: sha256(readFileSync(process.env.ACK_RENDERED_MANIFEST_FILE)),
-			peerSha256: sha256(readFileSync(process.env.ACK_ATOMIC_PEER_MANIFEST_FILE)),
+			primarySha256: sha256(renderedManifest),
+			peerSha256: sha256(peerManifest),
 		}),
 		encoding: "utf8", maxBuffer: 1024, timeout: 100_000, stdio: ["pipe", "pipe", "ignore", 3],
 	}));
@@ -2469,12 +2524,17 @@ async function runGate() {
 			networkPolicyTemplates: summary.networkPolicyTemplates,
 		});
 	}
-	if (observed?.mountFacts)
+	if (observed?.mountFacts) {
+		const archives = new Map();
 		await verifyProtectedWorkerMounts({
 			observed, templates: summary.networkPolicyTemplates, rendered: target, atomicPeer, namespace, kubectl,
-			resolveWorkerSourceSha: (image) => publishedWorkerRelease(image)?.sourceSha,
-			readProof: readProtectedWorkerMounts,
+			resolveWorkerSourceSha: (fact) => verifyMountedWorkerRevision(fact, namespace, archives),
+			readProof: (scope) => readProtectedWorkerMounts(scope, renderedManifest, peerManifest),
 		});
+		if (readFileSync(process.env.ACK_RENDERED_MANIFEST_FILE, "utf8") !== renderedManifest ||
+			readFileSync(process.env.ACK_ATOMIC_PEER_MANIFEST_FILE, "utf8") !== peerManifest)
+			fail("ACS_WORKER_MOUNT_UNPROVEN");
+	}
 
 	process.stdout.write(
 		`${JSON.stringify({ ...summary, workerConfigurationSha256, ...peerReceipt })}\n`,

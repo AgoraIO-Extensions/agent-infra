@@ -118,6 +118,10 @@ test("protected source inventory proves all current Worker mounts without invoki
 		}),
 		namespace,
 	);
+	rendered.worker.spec.template.spec.containers[0].env.push({
+		name: "AGENT_INFRA_NETWORK_MOUNTS_MANIFEST_REVISION",
+		value: "125",
+	});
 	const controller = (kind, name, id) => ({
 		kind,
 		name,
@@ -3449,6 +3453,13 @@ if(process.env.TEST_PROBE_REPLIES) {
 	const reply=JSON.parse(fs.readFileSync(process.env.TEST_PROBE_REPLIES))[JSON.stringify(a.slice(i))];
 	if(reply!==undefined) { process.stdout.write(reply); process.exit(0); }
 }
+if(process.env.TEST_MOUNTS_NATIVE) {
+	const facts=JSON.parse(fs.readFileSync(process.env.TEST_MOUNTS_NATIVE));
+	if(a.includes("exec")) { fs.appendFileSync(process.env.TEST_MOUNTS_CALLS, "exec\\n"); process.exit(1); }
+	if(a[i+1]==="pods,deployments,replicasets") { console.log(JSON.stringify({items:facts.workers})); process.exit(0); }
+	if(a[i+1]==="secret" && a[i+2]==="np-gate-worker-config") { console.log(JSON.stringify(facts.secret)); process.exit(0); }
+}
+
 if(process.env.TEST_ACTIVE_WORKER){
 if(a[i+1]==="pods,deployments,replicasets") {
 	const worker=${JSON.stringify(activeWorker)};
@@ -3462,6 +3473,10 @@ if(r) console.log(JSON.stringify(r)); else if(!a.includes("--ignore-not-found"))
 	await stub(
 		"helm",
 		`if(process.env.TEST_PUBLICATION_LOOKUP_LOG)fs.appendFileSync(process.env.TEST_PUBLICATION_LOOKUP_LOG,'helm\\n');
+if(process.env.TEST_MOUNTS_ARCHIVE && a[0]==="get" && a[1]==="manifest") {
+	if(a[a.indexOf("--revision")+1]!=="1") process.exit(1);
+	process.stdout.write(fs.readFileSync(process.env.TEST_MOUNTS_ARCHIVE)); process.exit(0);
+}
 if(process.env.TEST_HISTORY_DENIED)process.exit(1);
 if(a.slice(0,5).join(" ")!=="get values agent-infra -n "+(process.env.TEST_HISTORY_NAMESPACE||"agent-infra"))process.exit(1);
 if(process.env.TEST_HISTORY_UNKNOWN){console.log("{}");process.exit(0)}
@@ -3612,6 +3627,145 @@ else process.exit(1);`,
 			.update(await readFile(paths[0].chart))
 			.digest("hex"),
 	);
+	const scopedWithoutProof = verify(1, true, {
+		AGENT_INFRA_PRODUCTION_IDENTITY: "service-account",
+		TEST_HISTORY_NAMESPACE: "agent-infra-helm-history",
+	});
+	assert.equal(scopedWithoutProof.status, 2);
+	assert.equal(
+		JSON.parse(scopedWithoutProof.stderr).code,
+		"ACS_WORKER_MOUNT_UNPROVEN",
+	);
+
+	await t.test(
+		"dedicated gate binds its active archive and rejects drift after proof",
+		async () => {
+			const nativeFile = join(directory, "native-worker.json");
+			const archive = join(directory, "active-worker.yaml");
+			const calls = join(directory, "mount-proof-calls.log");
+			const preload = join(directory, "mounts-transport.mjs");
+			const deployed = structuredClone(activeWorker);
+			Object.assign(deployed.metadata, { namespace, uid: uid(80) });
+			deployed.spec.replicas = 1;
+			deployed.spec.template.spec.containers[0].env.push({
+				name: "AGENT_INFRA_NETWORK_MOUNTS_MANIFEST_REVISION",
+				value: "1",
+			});
+			const scopedSecret = structuredClone(activeSecret);
+			scopedSecret.immutable = true;
+			Object.assign(scopedSecret.metadata, {
+				uid: uid(83),
+				creationTimestamp: at(2),
+			});
+			const own = (kind, name, id) => ({
+				kind,
+				name,
+				uid: uid(id),
+				controller: true,
+			});
+			const rs = {
+				kind: "ReplicaSet",
+				spec: deployed.spec,
+				metadata: {
+					namespace,
+					name: "worker-verified",
+					uid: uid(81),
+					ownerReferences: [own("Deployment", deployed.metadata.name, 80)],
+				},
+			};
+			const image = deployed.spec.template.spec.containers[0].image;
+			const pod = {
+				kind: "Pod",
+				spec: deployed.spec.template.spec,
+				metadata: {
+					namespace,
+					name: "worker-verified-mount",
+					uid: uid(82),
+					creationTimestamp: at(1),
+					ownerReferences: [own("ReplicaSet", rs.metadata.name, 81)],
+				},
+				status: {
+					phase: "Running",
+					containerStatuses: [
+						{
+							name: "platform-worker",
+							imageID: image,
+							containerID: "containerd://" + "a".repeat(64),
+							restartCount: 0,
+							state: { running: { startedAt: at(1) } },
+						},
+					],
+				},
+			};
+			await writeFile(
+				nativeFile,
+				JSON.stringify({ workers: [deployed, rs, pod], secret: scopedSecret }),
+			);
+			await writeFile(
+				archive,
+				[deployed, scopedSecret]
+					.map((document) => stringify(document))
+					.join("---\n"),
+			);
+			await writeFile(
+				preload,
+				`
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { appendFileSync, readFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+const child = process.getBuiltinModule("node:child_process");
+const exec = child.execFileSync;
+const hash = bytes => createHash("sha256").update(bytes).digest("hex");
+child.execFileSync = function(command, args, options) {
+	if (command !== process.execPath || args[1] !== "network-mounts") return exec(command, args, options);
+	const input = JSON.parse(options.input);
+	assert.equal(input.primarySha256, hash(readFileSync(process.env.ACK_RENDERED_MANIFEST_FILE)));
+	assert.equal(input.peerSha256, hash(readFileSync(process.env.ACK_ATOMIC_PEER_MANIFEST_FILE)));
+	assert.equal(input.workers.length, 1);
+	assert.equal(input.workers[0].mount.manifestRevision, 1);
+	assert.equal(input.workers[0].mount.sourceSha, ${JSON.stringify(old)});
+	assert.equal(input.workers[0].mount.files["configuration.mjs"],
+		hash(Buffer.from(JSON.parse(readFileSync(process.env.TEST_MOUNTS_NATIVE)).secret.data["configuration.mjs"], "base64")));
+	appendFileSync(process.env.TEST_MOUNTS_CALLS, input.direction + "\\n");
+	if (process.env.TEST_MOUNTS_DRIFT) appendFileSync(process.env.ACK_RENDERED_MANIFEST_FILE, "# synthetic drift\\n");
+	return JSON.stringify({ observedAt: Date.now() });
+};
+syncBuiltinESMExports();
+`,
+			);
+			const run = (direction, extra = {}) =>
+				verify(direction === "upgrade" ? 1 : 0, true, {
+					AGENT_INFRA_PRODUCTION_IDENTITY: "service-account",
+					ACK_NETWORK_MOUNTS_DIRECTION: direction,
+					TEST_HISTORY_NAMESPACE: "agent-infra-helm-history",
+					NODE_OPTIONS: "--import=" + preload,
+					TEST_MOUNTS_NATIVE: nativeFile,
+					TEST_MOUNTS_ARCHIVE: archive,
+					TEST_MOUNTS_CALLS: calls,
+					...extra,
+				});
+			for (const direction of ["upgrade", "atomic-recovery", "rollback"]) {
+				const admitted = run(direction);
+				assert.equal(admitted.status, 0, admitted.stderr);
+			}
+			assert.equal(
+				await readFile(calls, "utf8"),
+				"upgrade\natomic-recovery\nrollback\n",
+			);
+			const before = await readFile(paths[1].chart);
+			try {
+				const drifted = run("upgrade", { TEST_MOUNTS_DRIFT: "1" });
+				assert.equal(
+					JSON.parse(drifted.stderr).code,
+					"ACS_WORKER_MOUNT_UNPROVEN",
+				);
+			} finally {
+				await writeFile(paths[1].chart, before);
+			}
+		},
+	);
+
 	for (const tree of ["", "0".repeat(40)]) {
 		assert.equal(
 			JSON.parse(

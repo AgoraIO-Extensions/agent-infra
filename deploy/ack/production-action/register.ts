@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+	networkMountsPlanProcessPrefixV1,
 	ordinaryReadbackPlanNameV1,
 	ordinaryReadbackPlanPrefixV1,
 	ordinaryReadbackScopeNameV1,
@@ -15,10 +16,10 @@ import { readArtifactEnvironment } from "./artifact-environment.ts";
 const unavailable = "ORDINARY_READBACK_REGISTRATION_UNAVAILABLE";
 const candidateChanged = "ORDINARY_READBACK_PLAN_CANDIDATE_CHANGED";
 
-export function registerOrdinaryReadback(scope: OrdinaryReadbackScopeV1) {
+export function registerOrdinaryReadback(scope: OrdinaryReadbackScopeV1, processesSha256?: string) {
 	// The SDK writes Actions commands and progress to stdout. The private gate
 	// parses the caller's entire stdout as one JSON document.
-	const result = spawnSync(process.execPath, [fileURLToPath(import.meta.url)], {
+	const result = spawnSync(process.execPath, [fileURLToPath(import.meta.url), ...(processesSha256 ? [processesSha256] : [])], {
 		env: { ...process.env, ...readArtifactEnvironment() },
 		input: JSON.stringify(scope),
 		stdio: ["pipe", "ignore", "ignore"],
@@ -31,7 +32,7 @@ export function registerOrdinaryReadback(scope: OrdinaryReadbackScopeV1) {
 	}
 }
 
-async function register(scope: OrdinaryReadbackScopeV1) {
+async function register(scope: OrdinaryReadbackScopeV1, processesSha256?: string) {
 	const { DefaultArtifactClient } = await import("@actions/artifact");
 	const client = new DefaultArtifactClient();
 	const directory = await mkdtemp(join(tmpdir(), "ordinary-readback-"));
@@ -42,6 +43,17 @@ async function register(scope: OrdinaryReadbackScopeV1) {
 		if (!id) throw new Error(unavailable);
 	};
 	try {
+		if (processesSha256 !== undefined) {
+			if (scope.purpose !== "network-mounts" || scope.phase !== "plan" ||
+				!/^[a-f0-9]{64}$/u.test(processesSha256)) throw new Error(unavailable);
+			const prefix = await networkMountsPlanProcessPrefixV1(scope);
+			const name = prefix + processesSha256;
+			const { artifacts } = await client.listArtifacts();
+			const matches = artifacts.filter((artifact) => artifact.name.startsWith(prefix));
+			if (matches.length === 0) await upload(name);
+			else if (matches.length !== 1 || matches[0]?.name !== name) throw new Error(candidateChanged);
+			return;
+		}
 		if (scope.phase === "plan" && scope.purpose !== "verify") {
 			const prefix = ordinaryReadbackPlanPrefixV1(scope.attempt, scope.purpose);
 			const name = await ordinaryReadbackPlanNameV1(scope);
@@ -59,7 +71,7 @@ async function register(scope: OrdinaryReadbackScopeV1) {
 
 if (import.meta.main) {
 	try {
-		await register(JSON.parse(readFileSync(0, "utf8")));
+		await register(JSON.parse(readFileSync(0, "utf8")), process.argv[2]);
 	} catch (error) {
 		process.exitCode = error instanceof Error && error.message === candidateChanged ? 2 : 1;
 	}

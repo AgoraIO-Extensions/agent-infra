@@ -1,4 +1,5 @@
 import {
+	networkMountsPlanProcessPrefixV1,
 	ordinaryReadbackPlanNameV1,
 	ordinaryReadbackScopeNameV1,
 } from "@agent-infra/contracts/pilot";
@@ -279,6 +280,11 @@ it("authorizes the fixed rollback scope only for its approved native Apply and e
 		},
 	});
 	const plan = artifact(await ordinaryReadbackPlanNameV1(scope), time(28_000));
+	const processesSha256 = "f".repeat(64);
+	const processPlan = artifact(
+		(await networkMountsPlanProcessPrefixV1(scope)) + processesSha256,
+		time(27_000),
+	);
 	let registration = artifact(
 		await ordinaryReadbackScopeNameV1(scope),
 		time(5_000),
@@ -303,14 +309,17 @@ it("authorizes the fixed rollback scope only for its approved native Apply and e
 		if (resource === "actions/runs/4001/attempts/1/jobs")
 			return Response.json({ total_count: jobs.length, jobs });
 		if (resource === "actions/runs/4001/artifacts")
-			return Response.json({ total_count: 2, artifacts: [plan, registration] });
+			return Response.json({
+				total_count: 3,
+				artifacts: [plan, processPlan, registration],
+			});
 		throw new Error("unexpected URL");
 	});
 	const check = (
 		request: Parameters<typeof verifyOrdinaryNativeBinding>[0] = scope,
 	) =>
 		verifyOrdinaryNativeBinding(request, "3", AbortSignal.timeout(3_000), read);
-	await expect(check()).resolves.toBe(true);
+	await expect(check()).resolves.toEqual({ processesSha256 });
 	jobs[1]!.conclusion = "failure";
 	await expect(check()).resolves.toBe(false);
 	jobs[1]!.conclusion = "success";

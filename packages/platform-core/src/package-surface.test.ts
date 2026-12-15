@@ -597,6 +597,8 @@ describe("platform-core package surface", () => {
 			"wecomSupplementFailedTextV1",
 			"withAgentApiAuditContextV1",
 			"withoutAcsStorageDefaultV1",
+			"workerNetworkMountFiles",
+			"workerNetworkMountSetSha256V1",
 			"workloadManagementObservationV1",
 			"workloadResourceConfigurationHashV1",
 			"workloadSecretRecoveriesV1",

@@ -10,16 +10,18 @@ export const workerNetworkMountFiles = [
 
 export type WorkerNetworkMountV1 = {
 	sourceSha: string;
+	manifestRevision: number;
 	containerId: string;
 	assemblySha256: string;
 	files: Partial<Record<(typeof workerNetworkMountFiles)[number], string>>;
 };
 
-export function workerNetworkMountSha256V1(value: WorkerNetworkMountV1) {
+function workerNetworkMountSha256V1(value: WorkerNetworkMountV1) {
 	return createHash("sha256")
 		.update(
 			JSON.stringify([
 				value.sourceSha,
+				value.manifestRevision,
 				value.containerId,
 				value.assemblySha256,
 				workerNetworkMountFiles.map((file) => value.files[file] ?? null),

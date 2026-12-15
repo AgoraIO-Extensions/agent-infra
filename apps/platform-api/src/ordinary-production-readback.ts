@@ -288,14 +288,10 @@ export function createOrdinaryProductionReadbackApp(
 				request.signal,
 				AbortSignal.timeout(8_000),
 			]);
-			if (
-				!(await (input.verifyNativeBinding ?? verifyOrdinaryNativeBinding)(
-					query,
-					nativeJob,
-					signal,
-				))
-			)
-				return context.json(unavailable, 403);
+			const authorization = await (
+				input.verifyNativeBinding ?? verifyOrdinaryNativeBinding
+			)(query, nativeJob, signal);
+			if (!authorization) return context.json(unavailable, 403);
 			if (query.purpose === "network-mounts") {
 				const mounts = await input.readNetworkMounts!(
 					target.namespaceUid,
@@ -328,15 +324,22 @@ export function createOrdinaryProductionReadbackApp(
 					storeId,
 				]);
 				processes.sort(([left], [right]) => left!.localeCompare(right!));
+				const processesSha256 = createHash("sha256")
+					.update(JSON.stringify(processes))
+					.digest("hex");
+				if (
+					query.phase === "apply" &&
+					(typeof authorization !== "object" ||
+						authorization.processesSha256 !== processesSha256)
+				)
+					return context.json(unavailable, 403);
 				return context.json({
 					schemaVersion: 1,
 					requestSha256,
 					apiPodUid: target.apiPodUid,
 					networkMounts: {
 						workerSetSha256,
-						processesSha256: createHash("sha256")
-							.update(JSON.stringify(processes))
-							.digest("hex"),
+						processesSha256,
 						observedAt,
 					},
 				});

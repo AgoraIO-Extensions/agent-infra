@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import {
+	type NetworkPolicyDeploymentConfigV1,
+	networkPolicyTemplateDigestsV1,
 	type WorkerNetworkMountV1,
 	workerNetworkMountFiles,
 } from "@agent-infra/platform-core";
@@ -24,12 +26,15 @@ function currentContainerId(cgroups: Buffer) {
 export function readNetworkMountObservation(
 	deployment: URL,
 	sourceSha: string,
+	manifestRevision: number,
 	assemblySha256: string,
 	read: (path: URL | string) => Buffer = readFileSync,
 ): WorkerNetworkMountV1 | undefined {
 	try {
 		if (
 			!/^[a-f0-9]{40}$/u.test(sourceSha) ||
+			!Number.isSafeInteger(manifestRevision) ||
+			manifestRevision < 1 ||
 			!/^[a-f0-9]{64}$/u.test(assemblySha256)
 		)
 			return undefined;
@@ -49,7 +54,28 @@ export function readNetworkMountObservation(
 					return undefined;
 			}
 		}
-		return { sourceSha, containerId, assemblySha256, files };
+		return { sourceSha, manifestRevision, containerId, assemblySha256, files };
+	} catch {
+		return undefined;
+	}
+}
+
+export function observeAssembledWorkerNetworkMount(
+	deployment: URL,
+	sourceSha: string,
+	manifestRevision: number,
+	config: NetworkPolicyDeploymentConfigV1,
+	read?: (path: URL | string) => Buffer,
+) {
+	try {
+		const templates = networkPolicyTemplateDigestsV1(config);
+		return readNetworkMountObservation(
+			deployment,
+			sourceSha,
+			manifestRevision,
+			createHash("sha256").update(JSON.stringify(templates)).digest("hex"),
+			read,
+		);
 	} catch {
 		return undefined;
 	}

@@ -21,7 +21,6 @@ import { requireEvaluationObjectStorageV1 } from "@agent-infra/object-storage";
 import {
 	ConversationRuntimeHostError,
 	captureConnectionConsumerRegistrationPolicyV1,
-	networkPolicyTemplateDigestsV1,
 	ordinaryWorkerCapacitySha256V1,
 	parseEvaluationExperimentPolicyV1,
 	parseEvaluationPolicyV1,
@@ -94,7 +93,7 @@ import {
 	createPlatformNativeMetadataGatewayAssemblyV1,
 	type PlatformWorkerNativeMetadataGatewayPortsV1,
 } from "./native-metadata-deployment-assembly.js";
-import { readNetworkMountObservation } from "./network-mount-observation.js";
+import { observeAssembledWorkerNetworkMount } from "./network-mount-observation.js";
 import type { WecomEmployeeConfiguration } from "./oidc-wecom-identity.js";
 import {
 	createPreviewCandidateDecisionApp,
@@ -1647,28 +1646,22 @@ async function createPreparedOwning(
 						: null;
 				},
 				readNetworkMount: () => {
-					try {
-						const { runtimeAuth: _runtimeAuth, ...egress } = workload.policy;
-						const templates = networkPolicyTemplateDigestsV1({
+					const { runtimeAuth: _runtimeAuth, ...egress } = workload.policy;
+					return observeAssembledWorkerNetworkMount(
+						new URL(import.meta.url),
+						process.env.AGENT_INFRA_ORDINARY_READBACK_SOURCE_SHA ?? "",
+						Number(process.env.AGENT_INFRA_NETWORK_MOUNTS_MANIFEST_REVISION),
+						{
 							workerSelector: workload.policy.workerSelector,
 							routeNamespace: workload.policy.routeNamespace,
 							routeSelector: workload.policy.routeSelector,
 							platformApiSelector: workload.policy.platformApiSelector,
-							workspaceSnapshotProjection: Boolean(
-								workload.workspaceSnapshotResolver,
-							),
+							workspaceSnapshotProjection:
+								typeof workload.workspaceSnapshotResolver?.project ===
+								"function",
 							egress,
-						});
-						return readNetworkMountObservation(
-							new URL(import.meta.url),
-							process.env.AGENT_INFRA_ORDINARY_READBACK_SOURCE_SHA ?? "",
-							createHash("sha256")
-								.update(JSON.stringify(templates))
-								.digest("hex"),
-						);
-					} catch {
-						return undefined;
-					}
+						},
+					);
 				},
 				ordinaryCapacitySha256: ordinaryWorkerCapacitySha256V1(
 					workload.policy,

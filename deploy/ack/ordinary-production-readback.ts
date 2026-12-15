@@ -419,6 +419,8 @@ async function networkMountProof(input: NetworkProofInput, env = process.env) {
 		return proof.observedAt;
 	}));
 	if (from < Date.now() - 6_000 || from > Date.now() + 1_000) throw unavailable();
+	if (scope.phase === "plan")
+		registerOrdinaryReadback(scope, replicas[0].networkMounts.processesSha256);
 	return { observedAt: from };
 }
 
