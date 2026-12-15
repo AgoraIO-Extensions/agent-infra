@@ -656,7 +656,7 @@ function maintenanceFixture(
 			].includes(recoveryWindow.mode)
 				? "data:text/javascript," +
 					encodeURIComponent(
-						'const now = performance.now.bind(performance); Object.defineProperty(performance, "now", { value: () => now() * 8 });',
+						'const now = performance.now.bind(performance); Object.defineProperty(performance, "now", { value: () => now() * 80 });',
 					)
 				: undefined;
 			const preload = runnerFault || fastCleanupClock;

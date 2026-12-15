@@ -3,6 +3,8 @@ import { qualificationResources } from "./isolated-recovery-qualification.ts";
 
 const readBudgetMs = 10_000;
 const cleanupBudgetMs = 60_000;
+// ECI can take minutes to retire a Pod that is still pulling its image (#5686).
+const podCleanupBudgetMs = 600_000;
 const commandBudgetMs = 5_000;
 type QualificationResource = typeof qualificationResources[number];
 type Kind = QualificationResource["kind"];
@@ -74,7 +76,7 @@ async function confirmRemoval({ group, apiVersion, resource, kind }: Qualificati
 	}
 	// The API can acknowledge deletion early, or finish it after the client lost the response.
 	// Read the exact name until absence is confirmed. Never send a second DELETE.
-	deadline = performance.now() + cleanupBudgetMs;
+	deadline = performance.now() + (kind === "Pod" ? podCleanupBudgetMs : cleanupBudgetMs);
 	let unconfirmed: ResourceFailure = failure;
 	while (remaining() >= 1) {
 		try {
