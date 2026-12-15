@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { templateValidationContextV1Schema } from "../../packages/model-catalog/dist/index.mjs";
+import { codexTrialImageDigest, codexTrialRepository, hasOnlyImagePullSecret, isolatedCodexMirrorReference } from "./active-codex-trial.ts";
 import { candidateReceiptName, recoveryNamespace, recoveryPublication } from "./isolated-recovery-candidate.ts";
 import { privateJson } from "./private-input.ts";
 
@@ -37,22 +38,33 @@ export function qualificationActor(env: NodeJS.ProcessEnv) {
 
 export function readQualificationScope(value: ObjectValue) {
 	const error = "ACK_4405_QUALIFICATION_SCOPE_INVALID";
-	assert(value && Object.keys(value).sort().join(",") ===
-		"actor,architecture,expiresAt,imageDigest,owner,receiptUid,schemaVersion,target" &&
+	const selectsMirror = value && Object.hasOwn(value, "imageTransport");
+	assert(value && Object.keys(value).sort().join(",") === (selectsMirror
+		? "actor,architecture,expiresAt,imageDigest,imageTransport,owner,receiptUid,schemaVersion,target"
+		: "actor,architecture,expiresAt,imageDigest,owner,receiptUid,schemaVersion,target") &&
 		value.schemaVersion === 1 && typeof value.owner === "string" && ownerPattern.test(value.owner) &&
 		typeof value.actor === "string" && actorPattern.test(value.actor) &&
 		typeof value.receiptUid === "string" && uuid.test(value.receiptUid) &&
-		value.architecture === "linux/amd64" && typeof value.imageDigest === "string" && /^sha256:[a-f0-9]{64}$/u.test(value.imageDigest) &&
+		value.architecture === "linux/amd64" && typeof value.imageDigest === "string" &&
+		codexTrialImageDigest(codexTrialRepository + "@" + value.imageDigest) &&
 		Number.isSafeInteger(value.expiresAt) && value.expiresAt > Date.now(), error);
 	const target = templateValidationContextV1Schema.safeParse(value.target);
 	assert(target.success && target.data.namespace === recoveryNamespace &&
 		uuid.test(target.data.namespaceUid) && target.data.sourceCommit === recoveryPublication.source, error);
+	const transport = value.imageTransport;
+	if (selectsMirror)
+		assert(transport && typeof transport === "object" && Object.keys(transport).sort().join(",") === "kind,pullSecretName" &&
+			transport.kind === "isolated-mirror" && typeof transport.pullSecretName === "string" &&
+			/^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/u.exec(transport.pullSecretName)?.[0] === transport.pullSecretName, error);
 	const approved = {
 		schemaVersion: 1, owner: value.owner as string, actor: value.actor as string, target: target.data,
 		imageDigest: value.imageDigest as string, architecture: "linux/amd64", receiptUid: value.receiptUid as string, expiresAt: value.expiresAt as number,
+		...(selectsMirror && { imageTransport: { kind: "isolated-mirror" as const, pullSecretName: transport.pullSecretName as string } }),
 	};
+	const imageReference = codexTrialRepository + "@" + approved.imageDigest;
 	return {
-		approved, name: "ack-preflight-codex-" + approved.owner.slice(0, 8), imageReference: "ghcr.io/agoraio-extensions/agent-infra/agent-runtime-codex@" + approved.imageDigest,
+		approved, name: "ack-preflight-codex-" + approved.owner.slice(0, 8), imageReference,
+		podImageReference: selectsMirror ? isolatedCodexMirrorReference(approved.imageDigest) : imageReference,
 		binding: { owner: approved.owner, sha256: createHash("sha256").update(JSON.stringify(approved)).digest("hex") },
 	};
 }
@@ -68,7 +80,9 @@ export function assertQualificationJob(scope: QualificationScope, job: ObjectVal
 		job.placement.nodeSelector.type === "virtual-kubelet" &&
 		isDeepStrictEqual(job.validationContext, scope.approved.target) && job.imageReference === scope.imageReference &&
 		job.imageDigest === scope.approved.imageDigest && job.sourceCommit === scope.approved.target.sourceCommit &&
-		job.namespace === recoveryNamespace, "ACK_4405_QUALIFICATION_SCOPE_INVALID");
+		job.namespace === recoveryNamespace &&
+		(!scope.approved.imageTransport || (job.imagePullSecret === undefined && job.imageCacheId === undefined)),
+		"ACK_4405_QUALIFICATION_SCOPE_INVALID");
 	assertQualificationFresh(scope);
 }
 
@@ -77,13 +91,48 @@ const qualificationContainers = {
 	"pi-paseo": { AGENT_INFRA_PASEO_PROVIDER: "codex" },
 };
 
+export function assertQualificationPodImage(scope: QualificationScope, pod: ObjectValue) {
+	const spec = pod.spec;
+	const pull = scope.approved.imageTransport;
+	assert(spec?.containers?.length === 2 &&
+		Object.keys(qualificationContainers).every(name => spec.containers.some(
+			(container: ObjectValue) => container.name === name && container.image === scope.podImageReference)) &&
+		(!pull || (!spec.initContainers?.length && !spec.ephemeralContainers?.length &&
+			hasOnlyImagePullSecret(spec.imagePullSecrets, pull.pullSecretName))),
+		"ACK_4405_QUALIFICATION_POD_IMAGE_MISMATCH");
+}
+
+export function qualificationImageTransportEvidence(scope: QualificationScope) {
+	if (!scope.approved.imageTransport) return undefined;
+	return { kind: scope.approved.imageTransport.kind, imageReference: scope.podImageReference, scopeSha256: scope.binding.sha256 };
+}
+
+export function mirrorQualificationReadbackMatches(pod: ObjectValue, imageDigest: string, pullSecretName: string) {
+	const reference = isolatedCodexMirrorReference(imageDigest);
+	const statuses = pod.status?.containerStatuses;
+	return hasOnlyImagePullSecret(pod.spec?.imagePullSecrets, pullSecretName) &&
+		Array.isArray(statuses) && statuses.length === 2 &&
+		Object.keys(qualificationContainers).every(name => statuses.some(status => {
+			const imageId = typeof status.imageID === "string" && status.imageID.replace(/^docker-pullable:\/\//u, "");
+			return status.name === name && status.image === reference &&
+				(imageId === reference || imageId === imageDigest);
+		}));
+}
+
+export function assertQualificationServiceAccount(scope: QualificationScope | undefined, account: ObjectValue) {
+	if (!scope?.approved.imageTransport) return;
+	const pullReferences = account?.imagePullSecrets;
+	assert(account && (pullReferences === undefined || (Array.isArray(pullReferences) && pullReferences.length === 0)),
+		"ACK_4405_QUALIFICATION_PULL_REFERENCE_MISMATCH");
+}
+
 function assertQualificationPod(scope: QualificationScope, pod: ObjectValue) {
 	const spec = pod.spec;
+	assertQualificationPodImage(scope, pod);
 	assert(spec?.nodeSelector?.type === "virtual-kubelet" && spec.nodeSelector["kubernetes.io/arch"] === "amd64" &&
-		!spec.nodeName && spec.containers?.length === Object.keys(qualificationContainers).length);
+		!spec.nodeName);
 	for (const [name, environment] of Object.entries(qualificationContainers)) {
 		const container = spec.containers.find((entry: ObjectValue) => entry.name === name);
-		assert(container?.image === scope.imageReference);
 		for (const [key, value] of Object.entries(environment))
 			assert(isDeepStrictEqual(container.env?.filter((entry: ObjectValue) => entry.name === key), [{ name: key, value }]));
 	}
@@ -95,6 +144,10 @@ export function qualificationWindow(scope: QualificationScope) {
 	const metadata = { name, annotations: { "agent-infra.agora.io/qualification-scope": binding.sha256 } };
 	const allowedVolumes = '["data","tmp","pi-requests","pi-sockets","pi-tmp"]';
 	const pod = "dyn(object).spec";
+	const pull = approved.imageTransport;
+	const podPullScope = pull
+		? ` && has(${pod}.imagePullSecrets) && ${pod}.imagePullSecrets.size() == 1 && ${pod}.imagePullSecrets[0].name == ${JSON.stringify(pull.pullSecretName)}`
+		: "";
 	const sdk = Object.entries(qualificationContainers).map(([container, environment]) => {
 		const fields = Object.entries(environment).map(([key, value]) =>
 			`c.env.filter(e, e.name == ${JSON.stringify(key)}).size() == 1 && c.env.exists(e, e.name == ${JSON.stringify(key)} && !has(e.valueFrom) && e.value == ${JSON.stringify(value)})`);
@@ -107,7 +160,8 @@ export function qualificationWindow(scope: QualificationScope) {
 		` && (!has(${pod}.hostNetwork) || !${pod}.hostNetwork) && (!has(${pod}.hostPID) || !${pod}.hostPID) && (!has(${pod}.hostIPC) || !${pod}.hostIPC)` +
 		` && ${pod}.volumes.size() == 5 && ${pod}.volumes.all(v, v.name in ${allowedVolumes} && (v.name == "data" ? has(v.persistentVolumeClaim) && v.persistentVolumeClaim.claimName == ${objectName} : has(v.emptyDir)))` +
 		` && !has(${pod}.initContainers) && !has(${pod}.ephemeralContainers) && ${pod}.containers.size() == 2 && ${sdk}` +
-		` && ${pod}.containers.all(c, c.image == ${JSON.stringify(scope.imageReference)} && c.securityContext.allowPrivilegeEscalation == false && (!has(c.securityContext.privileged) || !c.securityContext.privileged) && !has(c.envFrom) && (!has(c.env) || c.env.all(e, !has(e.valueFrom) ||` +
+		podPullScope +
+		` && ${pod}.containers.all(c, c.image == ${JSON.stringify(scope.podImageReference)} && c.securityContext.allowPrivilegeEscalation == false && (!has(c.securityContext.privileged) || !c.securityContext.privileged) && !has(c.envFrom) && (!has(c.env) || c.env.all(e, !has(e.valueFrom) ||` +
 		` (!has(e.valueFrom.configMapKeyRef) && (!has(e.valueFrom.secretKeyRef) || e.valueFrom.secretKeyRef.name == ${objectName})))))`;
 	const pvc = "dyn(object).spec";
 	const policySelector = "dyn(object).spec.podSelector";
@@ -136,7 +190,8 @@ export function qualificationWindow(scope: QualificationScope) {
 				valid(`request.resource.resource != "pods" || (${podScope})`),
 				valid(`request.resource.resource != "persistentvolumeclaims" || (${pvcScope})`),
 				valid(`request.resource.resource != "networkpolicies" || (has(${policySelector}.matchLabels) && ${JSON.stringify(ownerLabel)} in ${policySelector}.matchLabels && ${policySelector}.matchLabels[${JSON.stringify(ownerLabel)}] == ${JSON.stringify(approved.owner)})`),
-				valid('request.resource.resource != "serviceaccounts" || (dyn(object).automountServiceAccountToken == false && !has(dyn(object).secrets))'),
+				valid('request.resource.resource != "serviceaccounts" || (dyn(object).automountServiceAccountToken == false && !has(dyn(object).secrets)' +
+					(pull ? ' && !has(dyn(object).imagePullSecrets)' : '') + ')'),
 				valid('request.resource.resource != "secrets" || dyn(object).type == "Opaque"'),
 			],
 		} },
@@ -272,6 +327,7 @@ export function verifyQualificationWindow(scope: QualificationScope, kube: Kube,
 			assert(accepted.apiVersion === version && accepted.kind === kind && accepted.metadata?.name === scope.name &&
 				accepted.metadata.namespace === recoveryNamespace && accepted.metadata.labels?.[ownerLabel] === scope.approved.owner);
 			if (kind === "Pod") assertQualificationPod(scope, accepted);
+			if (kind === "ServiceAccount") assertQualificationServiceAccount(scope, accepted);
 			const denied = (value: ObjectValue) => {
 				let rejected = false;
 				try {
@@ -285,6 +341,14 @@ export function verifyQualificationWindow(scope: QualificationScope, kube: Kube,
 			const foreign = scope.name + "-denied";
 			denied({ ...object, metadata: { ...object.metadata, name: foreign } });
 			if (kind === "Pod") {
+				if (scope.approved.imageTransport) {
+					const mixed = structuredClone(object);
+					mixed.spec.containers[1].image = scope.imageReference;
+					denied(mixed);
+					for (const secretRefs of [[], [{ name: foreign }], [...object.spec.imagePullSecrets, { name: foreign }]]) {
+						denied({ ...object, spec: { ...object.spec, imagePullSecrets: secretRefs } });
+					}
+				}
 				const placement = structuredClone(object);
 				placement.spec.nodeSelector.type = "ordinary";
 				denied(placement);
@@ -300,6 +364,8 @@ export function verifyQualificationWindow(scope: QualificationScope, kube: Kube,
 				denied(credential);
 				denied({ ...object, spec: { ...object.spec, automountServiceAccountToken: true } });
 			}
+			if (kind === "ServiceAccount" && scope.approved.imageTransport)
+				denied({ ...object, imagePullSecrets: [{ name: foreign }] });
 			if (kind === "Secret") denied({
 				...object, type: "kubernetes.io/service-account-token",
 				metadata: { ...object.metadata, annotations: { ...object.metadata.annotations, "kubernetes.io/service-account.name": "default" } },

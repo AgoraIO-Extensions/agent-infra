@@ -15,7 +15,7 @@ import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { parseAllDocuments } from "yaml";
 import { planFromRun, targetReference, validatePublicationRun } from "../release/image-mirror.ts";
-import { isolatedAckMirrorPrefix } from "./active-codex-trial.ts";
+import { activeWorkerSpecs, hasOnlyImagePullSecret, isolatedAckMirrorPrefix } from "./active-codex-trial.ts";
 import { configurationMount, workerNetworkFiles } from "./configuration-source-preflight.ts";
 import { inClusterKubernetesServer, kubernetesOidcToken, oidcKubeconfig } from "./github-oidc-credential.ts";
 import { githubAssemblyEvidence } from "./isolated-publication-plan.ts";
@@ -27,7 +27,7 @@ import {
 	type RecoveryQualificationIntent,
 } from "./isolated-recovery-candidate.ts";
 
-import { assertQualificationFresh, assertQualificationJob, qualificationAbsence, qualificationActor, qualificationGuardStamps, readQualificationScope, verifyQualificationWindow } from "./isolated-recovery-qualification.ts";
+import { assertQualificationFresh, assertQualificationJob, qualificationAbsence, qualificationActor, qualificationGuardStamps, qualificationImageTransportEvidence, readQualificationScope, verifyQualificationWindow } from "./isolated-recovery-qualification.ts";
 
 import { formatQualificationFailure, qualificationFailure, qualificationLifecycleFailureCodes, readQualificationFailure, withMaintenanceDirectoryFailure } from "./template-preflight-failure-codes.mjs";
 
@@ -441,7 +441,7 @@ function secretBytes(secret: RecordValue, key: string) {
 	return Buffer.from(value, "base64");
 }
 
-function safeReceipt(report: Reporter, env: NodeJS.ProcessEnv, selected: string, input: Inputs, state: ReturnType<typeof readInstallation>, successorState: HelmSuccessorState, qualification?: { modelOperationCount: number; durationMs: number; candidateSource?: string; candidateDigest?: string; receipt?: "delivered" }) {
+function safeReceipt(report: Reporter, env: NodeJS.ProcessEnv, selected: string, input: Inputs, state: ReturnType<typeof readInstallation>, successorState: HelmSuccessorState, qualification?: { modelOperationCount: number; durationMs: number; candidateSource?: string; candidateDigest?: string; receipt?: "delivered"; imageTransport?: ReturnType<typeof qualificationImageTransportEvidence> }) {
 	const replicas = state.liveWorker.spec.replicas ?? 1;
 	const status = state.liveWorker.status;
 	const generation = state.liveWorker.metadata.generation;
@@ -655,6 +655,18 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists, removeDirectory 
 			initial.liveRuntimeDigest === inputs.repair.runtimeHostDigest, "RUNTIME_REPAIR_REQUIRED");
 		if (initial.runtimeDigest !== initial.liveRuntimeDigest) assertRepairBase(inputs, initial);
 		assertSuccessorNotFound(initial);
+		const qualificationScope = recovery ? readQualificationScope(inputs.recoveryQualification!) : undefined;
+		const mirror = qualificationScope?.approved.imageTransport;
+		const assertInstallationPull = (state: typeof initial) => {
+			if (!mirror) return;
+			const { items } = get("pods,deployments,replicasets", "-l", "app.kubernetes.io/component=platform-worker");
+			requireValue(Array.isArray(items), "QUALIFICATION_PULL_REFERENCE_MISMATCH");
+			const workerSpecs = activeWorkerSpecs(items);
+			const declaredWorker = deployment(documents(state.manifest), workerName).spec.template.spec;
+			requireValue(workerSpecs.length > 0 && [declaredWorker, state.liveWorker.spec.template.spec, ...workerSpecs]
+				.every(spec => hasOnlyImagePullSecret(spec?.imagePullSecrets, mirror.pullSecretName)), "QUALIFICATION_PULL_REFERENCE_MISMATCH");
+		};
+		assertInstallationPull(initial);
 		const { assertCodexTrialNetworkScope, assertCodexTrialNetworkConfiguration, deriveNetworkPolicyDeploymentConfigV1 } =
 			await import("./networkpolicy-enforcement.mjs");
 		const networkFiles = Object.fromEntries(
@@ -776,7 +788,6 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists, removeDirectory 
 		const qualificationKube = (args: string[], input?: string) => run("kubectl", [
 			"--kubeconfig", kubeconfig, "--namespace", namespace, "--request-timeout=30s", ...args,
 		], { input });
-		const qualificationScope = recovery ? readQualificationScope(inputs.recoveryQualification!) : undefined;
 		const candidateBinding = {
 			target, operation, imageReference: candidate.source, imageDigest: candidate.digest,
 			activeImage: initial.codexImage.source, qualificationScope: qualificationScope?.binding, intent: inputs.recoveryQualificationIntent,
@@ -806,7 +817,9 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists, removeDirectory 
 						secrets: [inputSecret, inputs.workerConfiguration.name, historyName(initial.boundRevision), historyName(initial.boundRevision + 1)],
 						deployments: Object.values(deployments).map(([name]) => name),
 					});
-				assertSuccessorNotFound(assertCurrent(initial));
+				const current = assertCurrent(initial);
+				assertSuccessorNotFound(current);
+				assertInstallationPull(current);
 				assertQualificationJob(qualificationScope, validatedJob);
 				requireValue(isDeepStrictEqual(qualificationGuardStamps(qualificationScope, qualificationKube), guardStamps), "QUALIFICATION_GUARD_UNVERIFIED");
 				qualificationAbsence(qualificationScope, qualificationKube);
@@ -850,6 +863,7 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists, removeDirectory 
 		if (recovery) setQualificationStage("terminal-evidence");
 		const result = recovery ? assertCurrent(initial) : read();
 		const recoverySuccessor = recovery ? assertSuccessorNotFound(result) : undefined;
+		assertInstallationPull(result);
 		requireValue(result.boundReleaseStatus === "deployed" && result.boundRevision === initial.boundRevision &&
 			result.releaseSha256 === initial.releaseSha256 &&
 			result.liveRuntimeDigest === initial.liveRuntimeDigest && result.liveWorker.metadata.uid === initial.liveWorker.metadata.uid &&
@@ -857,12 +871,14 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists, removeDirectory 
 		const measuredJob = JSON.parse(readFileSync(job, "utf8"));
 		const output = measuredJob.outputDirectory;
 		const measurement = JSON.parse(readFileSync(join(output, "runtime-capacity.receipt.json"), "utf8"));
+		const imageTransport = qualificationScope && qualificationImageTransportEvidence(qualificationScope);
 		requireValue(measurement?.sourceCommit === target.sourceCommit && measurement.imageDigest === candidate.digest &&
 			measurement.transport === "paseo-sdk-pod" && measurement.terminalStatus === "completed" && measurement.replyMatched === true &&
 			Number.isSafeInteger(measurement.modelOperationCount) && measurement.modelOperationCount > 0 &&
 			Number.isSafeInteger(measurement.completedAt) && Number.isSafeInteger(measurement.submittedAt) &&
 			measurement.completedAt >= measurement.submittedAt, "QUALIFICATION_READBACK");
 		if (claim && qualificationScope) {
+			requireValue(isDeepStrictEqual(measurement.imageTransport, imageTransport), "QUALIFICATION_READBACK");
 			assertQualificationJob(qualificationScope, measuredJob);
 			requireValue(isDeepStrictEqual(qualificationGuardStamps(qualificationScope, qualificationKube), guardStamps), "QUALIFICATION_GUARD_UNVERIFIED");
 			qualificationAbsence(qualificationScope, qualificationKube);
@@ -908,6 +924,7 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists, removeDirectory 
 		}
 		safeReceipt(report, env, selected, inputs, result, recoverySuccessor ?? observeSuccessor(result), {
 			...(claim && { candidateSource: target.sourceCommit, candidateDigest: candidate.digest, receipt: "delivered" }),
+			...(imageTransport && { imageTransport }),
 			modelOperationCount: measurement.modelOperationCount, durationMs: measurement.completedAt - measurement.submittedAt,
 		});
 	} finally {

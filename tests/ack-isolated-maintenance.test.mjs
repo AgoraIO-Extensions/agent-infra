@@ -308,6 +308,11 @@ function maintenanceFixture(
 		);
 	const declared = releaseObjects();
 	const workerSpec = declared[2].spec.template.spec;
+	if (recoveryWindow?.scope.imageTransport) {
+		workerSpec.imagePullSecrets = [{ name: "fixture-installation-pull" }];
+		if (recoveryWindow.mode === "mirror-worker-extra-pull")
+			workerSpec.imagePullSecrets.push({ name: "fixture-foreign-pull" });
+	}
 	workerSpec.containers[0].image = workerImage;
 	workerSpec.containers[0].env.push({
 		name: "PLATFORM_WORKER_DEPLOYMENT_MODULE",
@@ -422,7 +427,17 @@ function maintenanceFixture(
 				? { ...target, installationId: "different-installation" }
 				: target,
 		...(recoveryWindow && {
-			recoveryQualification: recoveryWindow.scope,
+			recoveryQualification:
+				recoveryWindow.mode === "mirror-scope-forged-reference"
+					? {
+							...recoveryWindow.scope,
+							imageTransport: {
+								...recoveryWindow.scope.imageTransport,
+								imageReference:
+									"registry.example.test/agent-runtime-codex:test",
+							},
+						}
+					: recoveryWindow.scope,
 			recoveryQualificationIntent: recoveryWindow.intent,
 		}),
 		app: publication,
@@ -982,7 +997,7 @@ function maintenanceFixture(
 								transport: "paseo-sdk-pod",
 								operatorApprovalRef: "fixture-approval",
 								imageReference: recoveryWindow
-									? `${ghcr}/agent-runtime-codex@${recoveryDigest}`
+									? `${recoveryWindow.mode === "mirror-job-foreign-source" ? "registry.example.test" : ghcr}/agent-runtime-codex@${recoveryDigest}`
 									: codex.get("agent-runtime-codex").source,
 								imageDigest: recoveryDigest ?? codeDigest,
 								modelId: recoveryWindow ? "fixture-model" : "fixture",
@@ -1802,6 +1817,46 @@ describe("protected recovery qualification", () => {
 			}),
 	);
 
+	test(
+		"protected maintenance appends a fixed-mirror qualification after GHCR history",
+		{ timeout: 60_000 },
+		(t) =>
+			exerciseRecoveryQualification(t, "follow-up:intent-success", {
+				later: true,
+				mirror: true,
+			}),
+	);
+
+	const mirrorFailures = {
+		"mirror-worker-extra-pull": [
+			"QUALIFICATION_PULL_REFERENCE_MISMATCH",
+			false,
+			0,
+		],
+		"mirror-job-foreign-source": ["PREFLIGHT_JOB_BINDING_INVALID", false, 0],
+		"mirror-scope-forged-reference": ["QUALIFICATION_SCOPE_INVALID", false, 0],
+		"mirror-dry-run-extra-pull": ["QUALIFICATION_GUARD_UNVERIFIED", false, 0],
+		"mirror-startup-image-drift": ["QUALIFICATION_POD_IMAGE_MISMATCH", true, 0],
+		"mirror-startup-status-image-drift": [
+			"QUALIFICATION_POD_IMAGE_MISMATCH",
+			true,
+			0,
+		],
+		"mirror-terminal-pull-drift": ["QUALIFICATION_POD_IMAGE_MISMATCH", true, 1],
+		"mirror-terminal-status-image-drift": [
+			"QUALIFICATION_POD_IMAGE_MISMATCH",
+			true,
+			1,
+		],
+	};
+	for (const mode of Object.keys(mirrorFailures)) {
+		test(
+			`protected maintenance fails closed for fixed-mirror qualification: ${mode}`,
+			{ timeout: 60_000 },
+			(t) => exerciseRecoveryQualification(t, mode, { mirror: true }),
+		);
+	}
+
 	for (const mode of [
 		"intent-cas-conflict",
 		"intent-lost-response",
@@ -1821,7 +1876,7 @@ describe("protected recovery qualification", () => {
 	async function exerciseRecoveryQualification(
 		t,
 		mode,
-		{ later = false, fourth, expiredFourth = false } = {},
+		{ later = false, fourth, expiredFourth = false, mirror = false } = {},
 	) {
 		if (
 			spawnSync("kubectl", ["version", "--client"], { stdio: "ignore" })
@@ -1851,6 +1906,12 @@ describe("protected recovery qualification", () => {
 			imageDigest: "sha256:" + "d".repeat(64),
 			receiptUid: "581d789e-7dd0-4d7b-91ba-b4aa852ea01f",
 			expiresAt: Date.now() + 60_000,
+			...(mirror && {
+				imageTransport: {
+					kind: "isolated-mirror",
+					pullSecretName: "fixture-installation-pull",
+				},
+			}),
 		};
 		const followUp = mode.startsWith("follow-up:");
 		const apiMode = followUp ? mode.slice("follow-up:".length) : mode;
@@ -2167,6 +2228,25 @@ describe("protected recovery qualification", () => {
 			}
 		};
 		const facts = await snapshot();
+		if (mirrorFailures[mode]) {
+			const [code, claimed, submits] = mirrorFailures[mode];
+			const logs = [...fixture.nativeDiagnostics, ...fixture.stderr].join("\n");
+			assert.equal(result, 1, logs);
+			assert.match(logs, new RegExp(code, "u"));
+			assert.deepEqual(fixture.stdout, []);
+			assert.equal(facts.submitCount, submits);
+			assert.equal(facts.receiptStatus, claimed ? "claimed" : null);
+			assert.equal(Boolean(recoveryWindow.childStarted), claimed);
+			assert.deepEqual(
+				facts.writes.map(([verb]) => verb),
+				claimed
+					? ["patch", ...Array(5).fill("create"), ...Array(5).fill("delete")]
+					: [],
+			);
+			assert.deepEqual(facts.remainingKinds, []);
+			assert.ok(!fixture.secretReads.includes("fixture-installation-pull"));
+			return;
+		}
 		if (preflightFailure) {
 			if (preflightFailure.missingJob) {
 				assert.deepEqual(
@@ -2430,6 +2510,29 @@ describe("protected recovery qualification", () => {
 				}
 			}
 			if (measured) {
+				if (mirror) {
+					const value = JSON.parse(Buffer.from(persisted, "base64"));
+					const capacity = JSON.parse(
+						Buffer.from(value.files[2].bytes, "base64"),
+					);
+					const expectedTransport = {
+						kind: "isolated-mirror",
+						imageReference:
+							"hub.agoralab.co/server/eep/agent-infra/agent-runtime-codex@" +
+							scope.imageDigest,
+						scopeSha256: readQualificationScope(scope).binding.sha256,
+					};
+					assert.equal(
+						value.binding.imageReference,
+						"ghcr.io/agoraio-extensions/agent-infra/agent-runtime-codex@" +
+							scope.imageDigest,
+					);
+					assert.deepEqual(capacity.imageTransport, expectedTransport);
+					assert.deepEqual(
+						JSON.parse(fixture.stdout[0]).qualification.imageTransport,
+						expectedTransport,
+					);
+				}
 				assert.equal(
 					JSON.parse(Buffer.from(persisted, "base64")).status,
 					"passed",
