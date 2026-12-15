@@ -17,6 +17,15 @@ import { privateJson } from "./private-input.ts";
 
 const repository = "AgoraIO-Extensions/agent-infra";
 type AcceptResult = Awaited<ReturnType<typeof runTaskJourney>> | { passed: false; stage?: string };
+type PreparationStage =
+	| "INSTALLATION_BINDING"
+	| "RECEIPT_PREPARATION"
+	| "OIDC_EVIDENCE"
+	| "ACCEPTANCE_INPUT"
+	| "OWNER_READBACK"
+	| "TEMPLATE_IMAGES"
+	| "ORIGINAL_TASK_READBACK"
+	| "ADMISSION_PREPARATION";
 
 export function runPreviewTaskJourney(
 	inputs: Omit<Parameters<typeof runTaskJourney>[0], "reportAdmissionError">,
@@ -27,9 +36,14 @@ export function runPreviewTaskJourney(
 	});
 }
 
-export async function runPreviewTaskAcceptance(laneRoot: string, env: NodeJS.ProcessEnv) {
+export async function runPreviewTaskAcceptance(
+	laneRoot: string,
+	env: NodeJS.ProcessEnv,
+	markStage?: (stage: PreparationStage | undefined) => void,
+) {
 	const { runId: run, attempt } = hostedWriter(env);
 	const invalid = "PREVIEW_TASK_ACCEPTANCE_INVALID";
+	markStage?.("ACCEPTANCE_INPUT");
 	const { inputs } = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH ?? "", "utf8"));
 	const selected = previewSlot(inputs?.slot);
 	const { AGENT_INFRA_KUBECONFIG: kubeconfig, AGENT_INFRA_STATE_DIR: state, AGENT_INFRA_RELEASE_FILE: releaseFile,
@@ -38,10 +52,12 @@ export async function runPreviewTaskAcceptance(laneRoot: string, env: NodeJS.Pro
 		kubeconfig && state && releaseFile && safeId(namespaceUid) && inputFile, invalid);
 	const revision = Number(env.AGENT_INFRA_ACCEPTANCE_REVISION);
 	assert(Number.isSafeInteger(revision) && revision > 0, invalid);
+	markStage?.("INSTALLATION_BINDING");
 	const slot = { id: selected, laneRoot: realpathSync(laneRoot), kubeconfig };
 	const { namespace, release: name, productionHosts } = loadPreviewLane(slot);
 	const release = await privateJson(releaseFile);
 	const { sourceSha, reference, environment } = await previewImagePullContext(slot, release);
+	markStage?.("RECEIPT_PREPARATION");
 	const directory = join(state, "acceptance");
 	mkdirSync(directory, { recursive: true, mode: 0o700 });
 	const receiptFile = join(mkdtempSync(join(directory, selected + "-task-")), "receipt.json");
@@ -70,6 +86,7 @@ export async function runPreviewTaskAcceptance(laneRoot: string, env: NodeJS.Pro
 	process.on("SIGINT", stop);
 	process.on("SIGTERM", stop);
 	try {
+		markStage?.("INSTALLATION_BINDING");
 		checkState();
 		const live = JSON.parse(helm(["get", "values", name, "-n", namespace, "--revision", String(revision), "--all", "-o", "json"]));
 		const installed = live.deploymentRelease;
@@ -77,29 +94,36 @@ export async function runPreviewTaskAcceptance(laneRoot: string, env: NodeJS.Pro
 			installed.source.previewSlot === release.source.previewSlot &&
 			installed.source.releaseRun === release.source.releaseRun && installed.source.attempt === release.source.attempt &&
 			isDeepStrictEqual(installed.manifests, release.manifests), invalid);
+		markStage?.("OIDC_EVIDENCE");
 		const attestation = JSON.parse((await readPreviewInput(environment, "oidc-acceptance.json")).toString("utf8"));
 		const certificate = JSON.parse((await readPreviewInput(environment, "certificate.json")).toString("utf8"));
 		assert(Array.isArray(productionHosts) && !productionHosts.includes(certificate.ingress?.host), invalid);
 		const { origin, ownerId, oidcReceiptSha256, issuerSha256 } = previewOidcEvidence(selected, live, attestation, certificate);
 		receipt.oidcReceiptSha256 = oidcReceiptSha256;
 		const record = { ...binding, oidcReceiptSha256, issuerSha256 };
+		markStage?.("ACCEPTANCE_INPUT");
 		const { owner, recheck, previewCreate, checks } = parsePreviewTaskInput(await privateJson(inputFile), invalid);
+		markStage?.("OWNER_READBACK");
 		const options = { origin, credential: owner, ownerId, signal: controller.signal };
 		const readback = taskAcceptanceReadback(options);
 		assert(await readback.verifyOwner() === true, invalid);
 		if (previewCreate) {
+			markStage?.("ACCEPTANCE_INPUT");
 			const { template } = previewCreate;
 			const { agentId } = acceptanceAgentBinding({ templateId: template, principalId: ownerId, previewRunKey: previewCreate.key });
 			assert(safeId(agentId) && !checks.some(check => check.agent.agentId === agentId), invalid);
 			checks.push({ id: previewNewAgent, template, agent: { agentId, submitAs: "owner" } });
 		}
+		markStage?.("TEMPLATE_IMAGES");
 		const refs = Object.fromEntries(previewTaskTemplates.map(template => [template, reference("agent-runtime-" + template)]));
 		assert(Object.values(refs).every(pin => live.imageCaches?.images?.includes(pin)), invalid);
+		markStage?.(recheck ? "ORIGINAL_TASK_READBACK" : "ADMISSION_PREPARATION");
 		const agents = Object.fromEntries(checks.map(check => [check.id, { ...check.agent, template: check.template }]));
 		const prior = recheck ? previewOriginalTaskHandles(recheck, record, namespaceUid, agents, kube) : undefined;
 		if (recheck) receipt.originalAdmission = { run: recheck.run, attempt: recheck.attempt };
 		const checkpoint = recheck ? undefined : previewTaskCheckpoint(record, namespaceUid,
 			env.AGENT_INFRA_PREVIEW_ADMISSION_SECRET_UID ?? "", env.AGENT_INFRA_PREVIEW_ADMISSIONS_FILE ?? "", kube);
+		markStage?.(undefined);
 		const key = acceptanceRunKey(recheck?.run ?? run, recheck?.attempt ?? attempt, revision, sourceSha);
 		const results: Record<string, AcceptResult> = {};
 		let control: (() => Promise<boolean>) | undefined;
@@ -172,10 +196,14 @@ export async function runPreviewTaskAcceptance(laneRoot: string, env: NodeJS.Pro
 }
 
 if (import.meta.main) {
+	// Keep the active check across receipt cleanup. Thrown values can contain private material.
+	let stage: PreparationStage | undefined;
 	try {
 		assert(process.argv.length === 3 && process.argv[2], "PREVIEW_TASK_ACCEPTANCE_INVALID");
-		await runPreviewTaskAcceptance(process.argv[2], process.env);
+		await runPreviewTaskAcceptance(process.argv[2], process.env, current => { stage = current; });
 	} catch {
+		// Public error extraction only recognizes standalone error codes.
+		if (stage) console.error("preview-task-acceptance stage=" + stage);
 		console.error("PREVIEW_TASK_ACCEPTANCE_FAILED");
 		process.exitCode = 1;
 	}
