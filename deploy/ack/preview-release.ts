@@ -685,7 +685,7 @@ async function releaseSelected(output: string, env: NodeJS.ProcessEnv, injectedA
 			pendingMirror = undefined;
 		}
 	};
-	const findReceipt = (runs: Run[], definition: Workflow, mode: MirrorReadMode = "current") => {
+	const findReceipt = (runs: Run[], definition: Workflow, mode: MirrorReadMode = "current"): ReturnType<typeof readMirror> => {
 		const historical = mode === "historical" || mode === "historical-complete";
 		for (const run of runs) {
 			if (mode === "automatic-retry" && run?.display_title === definition.title &&
@@ -702,7 +702,7 @@ async function releaseSelected(output: string, env: NodeJS.ProcessEnv, injectedA
 	};
 	let polls = 0;
 	let dispatchedAt: string | undefined;
-	const result = await poll(() => {
+	const result = await poll<NonNullable<ReturnType<typeof readMirror>>>(() => {
 		polls++;
 		const pending = pendingMirror;
 		if (pending) {

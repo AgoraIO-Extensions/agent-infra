@@ -707,6 +707,10 @@ for (const command of ["deploy", "sample-browser-source"]) {
 			);
 			f.env.PREVIEW_SITE_PRECHECK = `51/2/sample/${main}/71/1`;
 		}
+		addManualMirror(f, 83, 7, f.receipt);
+		f.replies.get(
+			"actions/runs/83/attempts/1/jobs?per_page=100",
+		)[0].jobs[0].steps = [];
 		const manual = addManualMirror(f, 82, 5, f.receipt);
 		manual.run_attempt = 2;
 		manual.run_started_at = at(6);
