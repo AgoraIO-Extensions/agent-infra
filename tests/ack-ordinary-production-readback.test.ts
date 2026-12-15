@@ -602,6 +602,11 @@ let releaseReads = 0;
 const spawn = process.getBuiltinModule('node:child_process').spawnSync;
 const registrationProcess = process.argv[1]?.endsWith('/production-action/register.ts');
 if (registrationProcess) {
+ const setTimer = globalThis.setTimeout;
+ globalThis.setTimeout = (callback, ms, ...args) => {
+   record(['visibility-timeout', ms]);
+   return setTimer(callback, ms, ...args);
+ };
  const sdk = 'data:text/javascript,' + encodeURIComponent('export class DefaultArtifactClient { uploadArtifact(...args) { return globalThis.uploadFixture(...args); } }');
  const clock = 'data:text/javascript,' + encodeURIComponent('export const setTimeout = globalThis.fixtureDelay;');
  registerHooks({ resolve(specifier, context, next) {
@@ -628,7 +633,7 @@ if (registrationProcess) {
        repository_id: 1316991471, head_repository_id: 1316991471 },
    };
    record(['upload', uploaded]);
-   if (mode === 'artifact-timeout') Object.defineProperty(performance, 'now', { value: () => 43_900 });
+   if (mode === 'artifact-timeout' || mode === 'artifact-pending') Object.defineProperty(performance, 'now', { value: () => 43_900 });
    if (mode === 'artifact-budget-used') Object.defineProperty(performance, 'now', { value: () => 44_000 });
    return { id: uploaded.id };
  };
@@ -653,9 +658,10 @@ if (registrationProcess) {
    if (mode === 'artifact-http-error') return new Response('PRIVATE_SYNTHETIC_DETAIL', { status: 503 });
    if (mode === 'artifact-invalid') return new Response('PRIVATE_SYNTHETIC_DETAIL');
    if (mode === 'artifact-incomplete') return Response.json({ total_count: artifacts.length + 1, artifacts });
+   if (mode === 'artifact-pending') return new Promise(() => {});
    if (mode === 'artifact-timeout') {
      await new Promise((_, reject) => {
-       const keepAlive = setTimeout(() => reject(new Error('Visibility deadline did not abort')), 1000);
+       const keepAlive = setTimer(() => reject(new Error('Visibility deadline did not abort')), 1000);
        options.signal.addEventListener('abort', () => {
          clearTimeout(keepAlive);
          record(['visibility-aborted']);
@@ -670,7 +676,7 @@ process.getBuiltinModule('node:child_process').spawnSync = (bin, args, options) 
  if (bin === process.execPath && args[0].endsWith('/production-action/register.ts')) {
    assert.equal(options.env.ACTIONS_RUNTIME_TOKEN, 'synthetic-artifact-token');
    record(['register', options.timeout, JSON.parse(options.input)]);
-   if (mode.startsWith('artifact-') || mode.startsWith('network-') || mode === 'verify-proof')
+   if (options.env.UPLOAD_ID)
      return spawn(bin, ['--import', import.meta.url, ...args], options);
    return { status: mode === 'registration' ? 2 : 0 };
  }
@@ -713,7 +719,7 @@ process.getBuiltinModule('node:child_process').spawnSync = (bin, args, options) 
 };
 const timeout = AbortSignal.timeout.bind(AbortSignal);
 AbortSignal.timeout = (ms) => {
- record([registrationProcess ? 'visibility-timeout' : 'timeout', ms]);
+ record(['timeout', ms]);
  return timeout(mode === 'timeout' ? 1000 : ms);
 };
 let budget;
@@ -859,6 +865,7 @@ syncBuiltinESMExports();
 		{ mode: "artifact-server-forbidden", lists: 1 },
 		{ mode: "artifact-missing", lists: 4, waits: [250, 500, 1_000] },
 		{ mode: "artifact-timeout", lists: 1, visibilityBudget: 100 },
+		{ mode: "artifact-pending", lists: 1, visibilityBudget: 100 },
 		{ mode: "artifact-budget-used", lists: 0, visibilityBudget: 0 },
 		{ mode: "artifact-read-error", lists: 1 },
 		{ mode: "artifact-http-error", lists: 1, status: 503 },
@@ -984,6 +991,8 @@ syncBuiltinESMExports();
 		await t.test(expected.mode, async () => {
 			mode = expected.mode;
 			const network = mode.startsWith("network-");
+			const runRegistration =
+				mode.startsWith("artifact-") || network || mode === "verify-proof";
 			const direction =
 				mode === "network-unsupported"
 					? "upgrade"
@@ -1036,9 +1045,7 @@ syncBuiltinESMExports();
 							GITHUB_RUN_ATTEMPT: "1",
 							ACTIONS_ID_TOKEN_REQUEST_URL: `https://fixture.actions.githubusercontent.com/${sentinel}`,
 							ACTIONS_ID_TOKEN_REQUEST_TOKEN: sentinel,
-							...((mode.startsWith("artifact-") ||
-								network ||
-								mode === "verify-proof") && {
+							...(runRegistration && {
 								GH_TOKEN: "synthetic-github-token",
 								UPLOAD_ID: String(++uploadId),
 								OLD_ARTIFACT: JSON.stringify(previousArtifact),

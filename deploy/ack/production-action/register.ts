@@ -92,18 +92,18 @@ function registrationVisibility(
 	return "unavailable";
 }
 
-async function waitForRegistrationVisibility(scope: OrdinaryReadbackScopeV1, name: string, id: number) {
-	const token = process.env.GH_TOKEN;
-	if (!token || !/^[1-9][0-9]{0,19}$/u.test(scope.run) || !Number.isSafeInteger(id) || id <= 0) return;
-	// The parent still enforces the whole registration deadline. Leave time
-	// for the child to clean up and exit if the upload used most of the budget.
-	const budget = Math.min(visibilityBudgetMs, registrationBudgetMs - Math.ceil(performance.now()) - 1_000);
-	if (budget <= 0) return;
+async function observeRegistration(
+	scope: OrdinaryReadbackScopeV1,
+	name: string,
+	id: number,
+	token: string,
+	signal: AbortSignal,
+) {
 	const endpoint = `https://api.github.com/repos/${repository}/actions/runs/${scope.run}/artifacts?per_page=100`;
-	const signal = AbortSignal.timeout(budget);
 	try {
 		for (const pause of visibilityDelaysMs) {
 			if (pause > 0) await delay(pause, undefined, { signal });
+			signal.throwIfAborted();
 			const response = await fetch(endpoint, {
 				signal, redirect: "error", cache: "no-store",
 				headers: {
@@ -116,6 +116,26 @@ async function waitForRegistrationVisibility(scope: OrdinaryReadbackScopeV1, nam
 		}
 	} catch {
 		// The original TLS check independently verifies the registration.
+	}
+}
+
+async function waitForRegistrationVisibility(scope: OrdinaryReadbackScopeV1, name: string, id: number) {
+	const token = process.env.GH_TOKEN;
+	if (!token || !/^[1-9][0-9]{0,19}$/u.test(scope.run) || !Number.isSafeInteger(id) || id <= 0) return;
+	// The parent still enforces the whole registration deadline. Leave time
+	// for the child to clean up and exit if the upload used most of the budget.
+	const budget = Math.min(visibilityBudgetMs, registrationBudgetMs - Math.ceil(performance.now()) - 1_000);
+	if (budget <= 0) return;
+	const observation = new AbortController();
+	const deadline = Promise.withResolvers<void>();
+	const timer = setTimeout(() => {
+		observation.abort();
+		deadline.resolve();
+	}, budget);
+	try {
+		await Promise.race([observeRegistration(scope, name, id, token, observation.signal), deadline.promise]);
+	} finally {
+		clearTimeout(timer);
 	}
 }
 
@@ -160,9 +180,15 @@ async function register(scope: OrdinaryReadbackScopeV1, processesSha256?: string
 }
 
 if (import.meta.main) {
+	let scope: OrdinaryReadbackScopeV1 | undefined;
 	try {
-		await register(JSON.parse(readFileSync(0, "utf8")), process.argv[2]);
+		const input: OrdinaryReadbackScopeV1 = JSON.parse(readFileSync(0, "utf8"));
+		scope = input;
+		await register(input, process.argv[2]);
 	} catch (error) {
 		process.exitCode = error instanceof Error && error.message === candidateChanged ? 2 : 1;
 	}
+	// A timed-out fetch may hold its TLS socket open after abort. The gate
+	// registration child can exit once register() has cleaned its temp files.
+	if (scope?.purpose === "gate") process.exit();
 }
