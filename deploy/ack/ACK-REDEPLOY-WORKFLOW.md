@@ -1416,7 +1416,8 @@ Worker Deployment 的 `patch`。Worker rollout 要求具名 Deployment 的 `get/
    子进程复读同一 scope 和原登记，使用五个具名对象测量。清理用精确 GET 核对 namespace、
    名称、owner、UID 和当前 resourceVersion，按 UID/RV 前置条件发出一次删除。包括删除响应
    失败或对象仍在终止时，每件资源都有 60 秒用同名 GET 确认缺失。确认 Pod 缺失后，才按
-   同样规则收回其余四件对象。五件资源均确认缺失且私有测量材料已清除后，原登记才可 CAS 成功回执。
+   同样规则收回其余四件对象。五件资源均确认缺失且私有维护目录已移除后，原登记才可 CAS 成功回执。
+   最终写入和回读使用原 OIDC 配置。配置和补丁通过只读文件描述符交给 kubectl。
 5. 失败、未确认或超时时，从原私有渠道按回执 UID、`binding.operation` 和
    `binding.qualificationScope.owner` 回读具名回执及原五个对象。保留该登记和原名称，
    交原发布者按 UID/RV 核对残留；未确认的对象归属不能用于删除，也不能重派测量或换名。

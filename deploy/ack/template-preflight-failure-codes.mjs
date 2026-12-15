@@ -201,6 +201,11 @@ function cleanupSuffix(cleanup) {
 	return fields.length ? " cleanup=" + fields.join(",") : "";
 }
 
+export function qualificationCleanupFailureCode(cleanup) {
+	return cleanup.size === 1 && cleanup.has("PrivateDirectory")
+		? "PREFLIGHT_PRIVATE_CLEANUP_FAILED" : "PREFLIGHT_CLEANUP_FAILED";
+}
+
 export function formatQualificationFailure(stage, code, cleanup = new Map()) {
 	return "ACK_4405_QUALIFICATION_FAILED stage=" + stage + " code=" + code + cleanupSuffix(cleanup);
 }
@@ -259,10 +264,11 @@ export function readQualificationFailure(status, stderr) {
 	if (details === undefined) return { stage, code };
 	const cleanup = new Map(details.split(",").map(entry => entry.split(":")));
 	if (cleanup.has("MaintenanceDirectory") || cleanupSuffix(cleanup) !== " cleanup=" + details) return;
+	const podStep = cleanup.get("Pod");
+	if (podStep && podStep !== "ledger-write" &&
+		[...cleanup.keys()].some(resource => resource !== "Pod" && resource !== "PrivateDirectory")) return;
 	if (stage === "cleanup") {
-		const expectedCode = cleanup.size === 1 && cleanup.has("PrivateDirectory")
-			? "PREFLIGHT_PRIVATE_CLEANUP_FAILED" : "PREFLIGHT_CLEANUP_FAILED";
-		if (code !== expectedCode) return;
+		if (code !== qualificationCleanupFailureCode(cleanup)) return;
 	} else if (code === "PREFLIGHT_CLEANUP_FAILED" || code === "PREFLIGHT_PRIVATE_CLEANUP_FAILED") return;
 	return { stage, code, cleanup };
 }

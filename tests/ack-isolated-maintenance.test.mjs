@@ -4,9 +4,11 @@ import { createHash, generateKeyPairSync } from "node:crypto";
 import { once } from "node:events";
 import fs, {
 	existsSync,
+	fstatSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
+	readSync,
 	rmSync,
 	statSync,
 	writeFileSync,
@@ -551,7 +553,7 @@ function maintenanceFixture(
 			return execFileSync(file, args, {
 				...options,
 				encoding: "utf8",
-				stdio: ["pipe", "pipe", "pipe"],
+				stdio: options.stdio ?? ["pipe", "pipe", "pipe"],
 			});
 		} catch (error) {
 			// These deliberate dry-run denials prove the fixture's admission boundary.
@@ -730,7 +732,13 @@ function maintenanceFixture(
 		if (recoveryWindow) {
 			// Fake only the original published installation and GitHub provenance.
 			// The scoped path and the actual child use the native client against loopback.
-			if (recoveryWindow.kubeconfig !== args[1]) {
+			const inheritedConfig = args[1] === "/dev/fd/3";
+			if (inheritedConfig) {
+				assert.equal(name, candidateReceiptName);
+				assert(!existsSync(dirname(recoveryWindow.kubeconfig)));
+				assert.equal(typeof options.stdio[3], "number");
+			}
+			if (!inheritedConfig && recoveryWindow.kubeconfig !== args[1]) {
 				writeFileSync(
 					args[1],
 					JSON.stringify({
@@ -760,9 +768,20 @@ function maintenanceFixture(
 			) {
 				let claimPatch;
 				if (verb === "patch" && name === candidateReceiptName) {
-					const operations = JSON.parse(
-						readFileSync(args[args.indexOf("--patch-file") + 1], "utf8"),
-					);
+					const patchPath = args[args.indexOf("--patch-file") + 1];
+					let patchBytes;
+					if (inheritedConfig) {
+						assert.equal(patchPath, "/dev/fd/4");
+						const fd = options.stdio[4];
+						patchBytes = Buffer.alloc(fstatSync(fd).size);
+						assert.equal(
+							readSync(fd, patchBytes, 0, patchBytes.length, 0),
+							patchBytes.length,
+						);
+					} else {
+						patchBytes = readFileSync(patchPath);
+					}
+					const operations = JSON.parse(patchBytes);
 					const write = operations.at(-1);
 					const status = JSON.parse(
 						Buffer.from(
@@ -776,7 +795,7 @@ function maintenanceFixture(
 						candidateClaimWritten = true;
 						claimPatch = operations;
 						for (const key of credentialFiles)
-							assert(!existsSync(join(args[1], "..", key)));
+							assert(!existsSync(join(dirname(args[1]), "qualification", key)));
 					} else if (observeFollowUp && status === "passed") {
 						credentialEvents.push("passed-patch");
 					}
@@ -1525,12 +1544,11 @@ const cleanupScenarios = {
 	},
 	"cleanup-readback-transient": { passed: true },
 	"cleanup-delete-unknown": { passed: true },
-	"cleanup-after-confirmed-publication": {
+	"cleanup-outer-maintenance-directory": {
 		resource: "MaintenanceDirectory",
 		step: "remove",
 		code: "PREFLIGHT_PRIVATE_CLEANUP_FAILED",
 		removed: true,
-		published: true,
 	},
 	"cleanup-material-directory": {
 		resource: "MaintenanceDirectory",
@@ -1549,7 +1567,20 @@ const cleanupScenarios = {
 		primary: "stage=pod-startup code=CHILD_EXIT",
 	},
 };
+const impossibleCleanupRecord =
+	"ACK_4405_QUALIFICATION_FAILED stage=cleanup code=PREFLIGHT_CLEANUP_FAILED cleanup=Pod:absence-timeout,Secret:delete-unconfirmed\n";
+
 test("qualification decoder rejects noncanonical cleanup records and preserves legacy records", () => {
+	assert.equal(readQualificationFailure(1, impossibleCleanupRecord), undefined);
+	const reachable =
+		"ACK_4405_QUALIFICATION_FAILED stage=cleanup code=PREFLIGHT_CLEANUP_FAILED cleanup=Pod:ledger-write,Secret:delete-unconfirmed\n";
+	assert.deepEqual(
+		readQualificationFailure(1, reachable)?.cleanup,
+		new Map([
+			["Pod", "ledger-write"],
+			["Secret", "delete-unconfirmed"],
+		]),
+	);
 	const primary =
 		"ACK_4405_QUALIFICATION_FAILED stage=pod-startup code=TEMPLATE_POD_READINESS_FAILED";
 	for (const suffix of [
@@ -1595,6 +1626,9 @@ test("qualification decoder rejects noncanonical cleanup records and preserves l
 });
 
 const preflightFailures = {
+	"preflight-cleanup-impossible-combination": {
+		stderr: impossibleCleanupRecord,
+	},
 	"preflight-cleanup-invalid-combination": {
 		stderr:
 			"ACK_4405_QUALIFICATION_FAILED stage=cleanup code=PREFLIGHT_CLEANUP_FAILED cleanup=Secret:remove\n",
@@ -2089,7 +2123,7 @@ describe("protected recovery qualification", () => {
 					(mode === "cleanup-material-directory" &&
 						basename(path) === "qualification") ||
 					((mode === "preflight-failure-and-maintenance-directory" ||
-						mode === "cleanup-after-confirmed-publication") &&
+						mode === "cleanup-outer-maintenance-directory") &&
 						basename(path).startsWith("ack-4405-"))
 				)
 					throw new Error(privateMarker);
@@ -2173,10 +2207,7 @@ describe("protected recovery qualification", () => {
 					: ["ACK_4405_QUALIFICATION_FAILED " + first + suffix],
 			);
 			assert.equal(result, cleanup.passed ? 0 : 1);
-			assert.equal(
-				facts.receiptStatus,
-				cleanup.passed || cleanup.published ? "passed" : "claimed",
-			);
+			assert.equal(facts.receiptStatus, cleanup.passed ? "passed" : "claimed");
 			assert.equal(facts.submitCount, cleanup.primary ? 0 : 1);
 			if (mode === "cleanup-initial-read-transient")
 				assert.equal(facts.deniedInitialRead, true);
@@ -2231,7 +2262,11 @@ describe("protected recovery qualification", () => {
 				assert.equal(calls[0].verb, "get");
 				assert.equal(calls[0].resource, "pods");
 			}
-			if (cleanup.published) {
+			if (mode === "cleanup-outer-maintenance-directory") {
+				assert.equal(
+					facts.writes.filter(([verb]) => verb === "patch").length,
+					1,
+				);
 				assert.equal(await fixture.start(), 1);
 				assert.match(
 					fixture.stderr.at(-1),

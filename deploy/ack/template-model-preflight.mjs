@@ -26,14 +26,14 @@ import { containerBoundaryAttestationV1, sessionScopeAttestationV1 } from "../..
 import { effectiveTemplatePreflightRuntimeInputs, prepareProtectedMeasurement, projectProductionMeasurement } from "./production-template-measurement.ts";
 import { createProductionPreflightSigningKey, persistProtectedTemplateFailure, protectedTemplateLifecycle, runProtectedDeployedTemplate, runProtectedTemplateRuntime } from "./template-preflight-production.ts";
 import { capacityLayoutSha256, projectTemplateCapacity, readCapacityResources, requireProtectedCapacity } from "./template-preflight-capacity.ts";
-import { nativeFailureCategory, productionTemplatePreflightFailureCodes, qualificationFailure, readQualificationFailure, formatQualificationFailure, preflightDiagnosticMaxLength,
+import { nativeFailureCategory, productionTemplatePreflightFailureCodes, qualificationCleanupFailureCode, qualificationFailure, readQualificationFailure, formatQualificationFailure, preflightDiagnosticMaxLength,
 	PreviewTerminalEvidenceError, formatPreviewPreflightFailure, previewPreflightFailure, readPreviewPreflightFailure } from "./template-preflight-failure-codes.mjs";
 
 import { assertRecoveryCandidateClaim, candidateReceiptName } from "./isolated-recovery-candidate.ts";
 import { loadAppSourceModule } from "./app-executor.ts";
 import { assertQualificationFresh, assertQualificationJob, qualificationAbsence, qualificationActor, qualificationGuardStamps, qualificationResources, readQualificationScope } from "./isolated-recovery-qualification.ts";
 
-import { cleanupQualificationResources } from "./template-qualification-cleanup.mjs";
+import { cleanupQualificationResources } from "./template-qualification-cleanup.ts";
 
 const runner = join(import.meta.dirname, "template-model-preflight-runner.mts");
 const preflightLoopback = "127.0.0.1";
@@ -1406,8 +1406,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 					throw new QualificationRunnerError(firstFailure.error.diagnostic, failures);
 				const primary = firstFailure
 					? qualificationFailure(firstFailure.stage, firstFailure.error, failures)
-					: formatQualificationFailure("cleanup", failures.size === 1 && failures.has("PrivateDirectory")
-						? "PREFLIGHT_PRIVATE_CLEANUP_FAILED" : "PREFLIGHT_CLEANUP_FAILED", failures);
+					: formatQualificationFailure("cleanup", qualificationCleanupFailureCode(failures), failures);
 				throw new QualificationRunError(primary);
 			}
 			if (firstFailure) setQualificationStage(firstFailure.stage);

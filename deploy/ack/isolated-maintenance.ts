@@ -1,9 +1,11 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+	closeSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
+	openSync,
 	readFileSync,
 	rmSync,
 	writeFileSync,
@@ -111,6 +113,7 @@ function sha256(bytes: string | Buffer) {
 
 function command(file: string, args: string[], options: {
 	env?: NodeJS.ProcessEnv; timeout?: number; cwd?: string; input?: string;
+	stdio?: ["pipe", "pipe", "pipe", ...number[]];
 } = {}) {
 	// Child stderr and exceptions can include Helm values, credential paths or response bodies.
 	return execFileSync(file, args, {
@@ -479,6 +482,11 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists, removeDirectory 
 	requireValue(drain || ["status", "repair-runtime-host", "qualify-codex", "qualify-codex-recovery", "plan-codex-recovery", "adopt-codex-recovery", "codex-recovery-status"].includes(selected), "COMMAND_INVALID");
 	requireValue(/^[\w.:-]{1,128}$/u.test(env.KUBERNETES_OIDC_AUDIENCE ?? "") && caExists(ca) && env.RUNNER_TEMP, "EXECUTOR_CONFIGURATION");
 	const directory = mkdtempSync(join(env.RUNNER_TEMP, "ack-4405-"));
+	let directoryRemoved = false;
+	const removeMaintenanceDirectory = () => {
+		removeDirectory(directory, { recursive: true, force: true });
+		directoryRemoved = true;
+	};
 	const privateFile = (name: string, contents: string | Buffer, parent = directory) => {
 		const path = join(parent, name);
 		writeFileSync(path, contents, { mode: 0o600, flag: "wx" });
@@ -608,6 +616,7 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists, removeDirectory 
 			const successor = observeSuccessor(state);
 			requireValue(successor !== "present", "HELM_SUCCESSOR_PRESENT");
 			requireValue(successor === "not-found", "HELM_SUCCESSOR_UNAVAILABLE");
+			return successor;
 		};
 		if (selected === "status") {
 			safeReceipt(report, env, selected, inputs, initial, observeSuccessor(initial));
@@ -840,7 +849,7 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists, removeDirectory 
 		}
 		if (recovery) setQualificationStage("terminal-evidence");
 		const result = recovery ? assertCurrent(initial) : read();
-		if (recovery) assertSuccessorNotFound(result);
+		const recoverySuccessor = recovery ? assertSuccessorNotFound(result) : undefined;
 		requireValue(result.boundReleaseStatus === "deployed" && result.boundRevision === initial.boundRevision &&
 			result.releaseSha256 === initial.releaseSha256 &&
 			result.liveRuntimeDigest === initial.liveRuntimeDigest && result.liveWorker.metadata.uid === initial.liveWorker.metadata.uid &&
@@ -857,27 +866,53 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists, removeDirectory 
 			assertQualificationJob(qualificationScope, measuredJob);
 			requireValue(isDeepStrictEqual(qualificationGuardStamps(qualificationScope, qualificationKube), guardStamps), "QUALIFICATION_GUARD_UNVERIFIED");
 			qualificationAbsence(qualificationScope, qualificationKube);
-			await publishRecoveryCandidate({
-				claim, job: measuredJob, read: readCandidateReceipt, patch: writeCandidatePatch,
-				beforePatch: () => {
-					// Publication has already loaded and validated the measurement bytes.
-					try {
-						removeDirectory(materialDirectory, { recursive: true, force: true });
-					} catch {
-						onDirectoryFailure();
-						throw new MaintenanceError(formatQualificationFailure("cleanup", "PREFLIGHT_PRIVATE_CLEANUP_FAILED"));
-					}
-					assertQualificationFresh(qualificationScope);
-				},
-			});
+			const finalKube = (args: string[], config: number, ...files: number[]) => run("kubectl", [
+				"--kubeconfig", "/dev/fd/3", "--namespace", namespace, "--request-timeout=30s", ...args,
+			], { stdio: ["pipe", "pipe", "pipe", config, ...files] });
+			const openFiles: number[] = [];
+			const holdFile = (path: string) => {
+				const fd = openSync(path, "r");
+				openFiles.push(fd);
+				return fd;
+			};
+			let finalFiles: { patchConfig: number; patch: number; readConfig: number } | undefined;
+			try {
+				await publishRecoveryCandidate({
+					claim, job: measuredJob,
+					read: () => finalFiles
+						? JSON.parse(finalKube(["get", "secret", candidateReceiptName, "-o", "json"], finalFiles.readConfig))
+						: readCandidateReceipt(),
+					patch: () => {
+						requireValue(finalFiles, "QUALIFICATION_READBACK");
+						finalKube(["patch", "secret", candidateReceiptName, "--type=json", "--patch-file", "/dev/fd/4", "-o", "name"],
+							finalFiles.patchConfig, finalFiles.patch);
+					},
+					beforePatch: operations => {
+						// The evidence is validated. Hold only the OIDC config and CAS request for the final native calls.
+						const patch = privateFile("receipt-delivery.json", JSON.stringify(operations));
+						const descriptors = { patchConfig: holdFile(kubeconfig), patch: holdFile(patch), readConfig: holdFile(kubeconfig) };
+						try {
+							removeDirectory(materialDirectory, { recursive: true, force: true });
+							removeMaintenanceDirectory();
+						} catch {
+							onDirectoryFailure();
+							throw new MaintenanceError(formatQualificationFailure("cleanup", "PREFLIGHT_PRIVATE_CLEANUP_FAILED"));
+						}
+						assertQualificationFresh(qualificationScope);
+						finalFiles = descriptors;
+					},
+				});
+			} finally {
+				for (const fd of openFiles) closeSync(fd);
+			}
 		}
-		safeReceipt(report, env, selected, inputs, result, observeSuccessor(result), {
+		safeReceipt(report, env, selected, inputs, result, recoverySuccessor ?? observeSuccessor(result), {
 			...(claim && { candidateSource: target.sourceCommit, candidateDigest: candidate.digest, receipt: "delivered" }),
 			modelOperationCount: measurement.modelOperationCount, durationMs: measurement.completedAt - measurement.submittedAt,
 		});
 	} finally {
 		try {
-			removeDirectory(directory, { recursive: true, force: true });
+			if (!directoryRemoved) removeMaintenanceDirectory();
 		} catch (error) {
 			if (selected !== "qualify-codex-recovery") throw error;
 			onDirectoryFailure();
