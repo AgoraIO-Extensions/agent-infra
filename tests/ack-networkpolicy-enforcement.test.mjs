@@ -4544,6 +4544,21 @@ test("the published frozen App passes the rollout renderer check after mount obs
 		[
 			entry,
 			"readNetworkMount: () => {",
+			'...({ label: String("mount") }),\nreadNetworkMount: () => {',
+		],
+		[
+			entry,
+			"readNetworkMount: () => {",
+			'label: String("mount"),\nreadNetworkMount: () => {',
+		],
+		[
+			entry,
+			"return observeAssembledWorkerNetworkMount(",
+			"return\nobserveAssembledWorkerNetworkMount(",
+		],
+		[
+			entry,
+			"readNetworkMount: () => {",
 			"readNetworkMount: () => {\nrecordReadback();",
 		],
 		[

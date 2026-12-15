@@ -603,13 +603,32 @@ function rendererSource(path: string, source: string) {
 // Its imported modules must have inert initialization and their executable
 // bodies must only render, read and hash. Check the full closure against the
 // supported operations, including aliases, callback defaults and call order.
-// These token comparisons are independent of the release and file digests.
+// These AST comparisons are independent of the release and file digests.
 export const workerNetworkObservationSources = [
 	"apps/platform-worker/src/network-mount-observation.ts",
 	"packages/platform-core/src/worker-network-mount.ts",
 ] as const;
 
-const mountObservationSource = exact(`
+// Retain the parse tree boundaries. Leaf tokens alone cannot distinguish a
+// return expression from a bare return followed by an expression statement.
+function mountSyntax(node: ts.Node, tree: ts.SourceFile) {
+	const shape: (string | number)[] = [];
+	function visit(child: ts.Node) {
+		const children = child.getChildren(tree);
+		shape.push(child.kind, children.length);
+		if (children.length) for (const nested of children) visit(nested);
+		else shape.push(child.getText(tree));
+	}
+	visit(node);
+	return JSON.stringify(shape);
+}
+
+function mountModuleSyntax(source: string) {
+	const tree = checkedSource("mount-observation.ts", source);
+	return mountSyntax(tree, tree);
+}
+
+const mountObservationSource = mountModuleSyntax(`
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import {
@@ -693,7 +712,7 @@ export function observeAssembledWorkerNetworkMount(
 	}
 }
 `);
-const mountDigestSource = exact(`
+const mountDigestSource = mountModuleSyntax(`
 import { createHash } from "node:crypto";
 
 export const workerNetworkMountFiles = [
@@ -745,26 +764,65 @@ const mountDigestExport = exact(`
 		workerNetworkMountSetSha256V1,
 	} from "./worker-network-mount.js";
 `);
-const mountReadback = exact(`const readback = {
-readNetworkMount: () => {
-	const { runtimeAuth: _runtimeAuth, ...egress } = workload.policy;
-	return observeAssembledWorkerNetworkMount(
-		new URL(import.meta.url),
-		process.env.AGENT_INFRA_ORDINARY_READBACK_SOURCE_SHA ?? "",
-		Number(process.env.AGENT_INFRA_NETWORK_MOUNTS_MANIFEST_REVISION),
-		{
-			workerSelector: workload.policy.workerSelector,
-			routeNamespace: workload.policy.routeNamespace,
-			routeSelector: workload.policy.routeSelector,
-			platformApiSelector: workload.policy.platformApiSelector,
-			workspaceSnapshotProjection:
-				typeof workload.workspaceSnapshotResolver?.project ===
-				"function",
-			egress,
-		},
-	);
-},
-};`);
+const readbackObject = checkedSource("readback.ts", `({
+...(process.env.AGENT_INFRA_ORDINARY_READBACK_NAMESPACE_UID && {
+	ordinaryNamespaceUid:
+		process.env.AGENT_INFRA_ORDINARY_READBACK_NAMESPACE_UID,
+	async readOrdinaryRevision() {
+		const deployment = await workload.client.read(
+			"Deployment",
+			"agent-infra-worker",
+		);
+		const raw =
+			deployment?.metadata?.annotations?.[
+				"agent-infra.agora.io/ordinary-readback-installation"
+			];
+		if (!raw || deployment?.metadata?.deletionTimestamp) return null;
+		const binding = JSON.parse(raw);
+		return binding.namespaceUid ===
+			process.env.AGENT_INFRA_ORDINARY_READBACK_NAMESPACE_UID &&
+			binding.sourceSha ===
+				process.env.AGENT_INFRA_ORDINARY_READBACK_SOURCE_SHA &&
+			Number.isSafeInteger(binding.revision) &&
+			binding.revision > 0
+			? (binding.revision as number)
+			: null;
+	},
+	readNetworkMount: () => {
+		const { runtimeAuth: _runtimeAuth, ...egress } = workload.policy;
+		return observeAssembledWorkerNetworkMount(
+			new URL(import.meta.url),
+			process.env.AGENT_INFRA_ORDINARY_READBACK_SOURCE_SHA ?? "",
+			Number(process.env.AGENT_INFRA_NETWORK_MOUNTS_MANIFEST_REVISION),
+			{
+				workerSelector: workload.policy.workerSelector,
+				routeNamespace: workload.policy.routeNamespace,
+				routeSelector: workload.policy.routeSelector,
+				platformApiSelector: workload.policy.platformApiSelector,
+				workspaceSnapshotProjection:
+					typeof workload.workspaceSnapshotResolver?.project ===
+					"function",
+				egress,
+			},
+		);
+	},
+	ordinaryCapacitySha256: ordinaryWorkerCapacitySha256V1(
+		workload.policy,
+		workload.executionCapacityProfiles ?? [],
+		createHash("sha256")
+			.update(
+				readFileSync(new URL("./configuration.mjs", import.meta.url)),
+			)
+			.digest("hex"),
+	),
+}),
+});`);
+const readbackStatement = readbackObject.statements[0];
+assert(ts.isExpressionStatement(readbackStatement));
+const readbackLiteral = ts.skipParentheses(readbackStatement.expression);
+assert(ts.isObjectLiteralExpression(readbackLiteral));
+const mountReadback = mountSyntax(readbackLiteral.properties[0], readbackObject);
+const mountReadbackGuard = exact("process.env.AGENT_INFRA_ORDINARY_READBACK_NAMESPACE_UID");
 
 function withoutMountObservation(path: string, source: string, file: Read) {
 	const tree = checkedSource(path, source);
@@ -790,15 +848,21 @@ function withoutMountObservation(path: string, source: string, file: Read) {
 	assert(result && ts.isReturnStatement(result) && result.expression && ts.isObjectLiteralExpression(result.expression));
 	const conversation = result.expression.properties.find(node => ts.isPropertyAssignment(node) && node.name.getText(tree) === "conversation");
 	assert(conversation && ts.isPropertyAssignment(conversation) && ts.isObjectLiteralExpression(conversation.initializer));
-	const fields = conversation.initializer.properties.flatMap(node => {
-		if (!ts.isSpreadAssignment(node)) return [];
+	// Verify the complete conditional spread before removing a single callback.
+	// Sibling properties and spreads are evaluated while assembling the Worker.
+	const observations = conversation.initializer.properties.filter(node => {
+		if (!ts.isSpreadAssignment(node)) return false;
 		const expression = ts.skipParentheses(node.expression);
-		return ts.isBinaryExpression(expression) && expression.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken &&
-			tokens(expression.left, tree) === exact("process.env.AGENT_INFRA_ORDINARY_READBACK_NAMESPACE_UID") &&
-			ts.isObjectLiteralExpression(expression.right) ? [...expression.right.properties] : [];
-	}).filter(node => node.name?.getText(tree) === "readNetworkMount");
-	const [readback] = fields;
-	assert(fields.length === 1 && exact("const readback = {" + readback.getText(tree) + ",};") === mountReadback);
+		return ts.isBinaryExpression(expression) && tokens(expression.left, tree) === mountReadbackGuard;
+	});
+	const [observation] = observations;
+	assert(observations.length === 1 && ts.isSpreadAssignment(observation));
+	assert(mountSyntax(observation, tree) === mountReadback);
+	const expression = ts.skipParentheses(observation.expression);
+	assert(ts.isBinaryExpression(expression) && ts.isObjectLiteralExpression(expression.right));
+	const readback = expression.right.properties.find(node =>
+		ts.isPropertyAssignment(node) && node.name.getText(tree) === "readNetworkMount");
+	assert(readback);
 	assert(supportedWorkerMountHelper(workerNetworkObservationSources[0], file(workerNetworkObservationSources[0])));
 
 	// Check the import has no other consumers, then compare the remaining
@@ -810,8 +874,7 @@ function withoutMountObservation(path: string, source: string, file: Read) {
 }
 
 export function supportedWorkerMountHelper(path: typeof workerNetworkObservationSources[number], source: string) {
-	const tree = checkedSource(path, source);
-	return tokens(tree, tree) === (path === workerNetworkObservationSources[0] ? mountObservationSource : mountDigestSource);
+	return mountModuleSyntax(source) === (path === workerNetworkObservationSources[0] ? mountObservationSource : mountDigestSource);
 }
 
 export function equivalentWorkerFile(path: string, previous: Read, executor: Read): boolean {
