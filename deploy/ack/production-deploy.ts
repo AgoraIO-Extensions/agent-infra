@@ -2184,24 +2184,35 @@ const measurementRounds = 3;
 /** Copies the tail of each failed measurement's runner logs into the protected command output (it stays in the cluster). */
 function appendMeasurementLogs(context: Context, output: string): void {
 	const work = realpathSync(context.work);
-	const files = new Set<string>();
-	for (const [, file] of output.matchAll(/see (\/[^\s;]+\.log)\b/gu)) files.add(file!);
-	for (const [, directory] of output.matchAll(/^run directory: (\/\S+)$/gmu)) {
-		try {
-			for (const entry of readdirSync(directory!, { recursive: true, encoding: "utf8" }))
-				if (entry.endsWith(".log")) files.add(join(directory!, entry));
-		} catch {
-			appendFileSync(context.log, `\nmeasurement run directory ${directory} unreadable\n`);
-		}
-	}
-	for (const file of [...files].slice(0, 16)) {
+	const copied = new Set<string>();
+	function append(file: string, kib: number): boolean {
 		try {
 			const path = realpathSync(file);
-			if (!path.startsWith(work + "/")) continue;
-			const text = readFileSync(path, "utf8");
-			appendFileSync(context.log, `\n--- measurement log ${path} (last 64 KiB) ---\n${redactEvaluationOutput(context, text.slice(-64 * 1024))}\n--- end ---\n`);
+			if (!path.startsWith(work + "/") || copied.has(path) || !lstatSync(path).isFile()) return false;
+			// Redact before truncation so the cut cannot expose part of a sensitive value.
+			const bytes = Buffer.from(redactEvaluationOutput(context, readFileSync(path, "utf8")));
+			let start = Math.max(0, bytes.length - kib * 1024);
+			while (start < bytes.length && (bytes[start]! & 0xc0) === 0x80) start++;
+			appendFileSync(context.log, `\n--- measurement log ${path} (last ${kib} KiB) ---\n${bytes.toString("utf8", start)}\n--- end ---\n`);
+			copied.add(path);
+			return true;
 		} catch {
 			appendFileSync(context.log, `\nmeasurement log ${file} unreadable\n`);
+			return false;
+		}
+	}
+	// Explicit runner diagnostics always take precedence over directory discovery.
+	for (const [, file] of output.matchAll(/see (\/[^\s;]+\.log)\b/gu)) append(file!, 128);
+	let remaining = 16;
+	for (const [, directory] of output.matchAll(/^run directory: (\/\S+)$/gmu)) {
+		try {
+			const root = realpathSync(directory!);
+			if (root !== work && !root.startsWith(work + "/")) continue;
+			for (const entry of readdirSync(root, { recursive: true, encoding: "utf8" })) {
+				if (entry.endsWith(".log") && append(join(root, entry), 64) && --remaining === 0) return;
+			}
+		} catch {
+			appendFileSync(context.log, `\nmeasurement run directory ${directory} unreadable\n`);
 		}
 	}
 }
