@@ -382,7 +382,7 @@ function mirrorProducer(actions: Actions, run: Run, definition: Workflow, prepar
 			const jobUpload = mirrorUploadStatus(job);
 			if (jobUpload === "failed" || uploadStatus === "success") uploadStatus = jobUpload;
 		}
-		if (manual) return { attempt, jobIdsByAttempt, uploadStatus };
+		// A rerun can list the original job with its old execution times.
 		const start = Date.parse(job.started_at);
 		const end = Date.parse(job.completed_at ?? "");
 		assert(start <= end &&
@@ -648,9 +648,10 @@ async function releaseSelected(output: string, env: NodeJS.ProcessEnv, injectedA
 	const stale = new Set<number>();
 	type MirrorReadMode = "current" | "automatic-retry" | "historical" | "historical-complete";
 	type MirrorRelease = { release: ReturnType<typeof deploymentRelease>; mirrorRun: number; mirrorAttempt: number };
+	const isHistorical = (mode: MirrorReadMode) => mode === "historical" || mode === "historical-complete";
 	let pendingMirror: { run: Run; definition: Workflow; historical: boolean; producer: MirrorProducerIdentity } | undefined;
 	const readMirror = (run: Run, definition: Workflow, mode: MirrorReadMode, selected?: MirrorProducerIdentity): MirrorRelease | typeof failedAutomaticMirror | undefined => {
-		const historical = mode === "historical" || mode === "historical-complete";
+		const historical = isHistorical(mode);
 		let producer: ReturnType<typeof mirrorProducer>;
 		try {
 			assertSourceOnMain(actions.api(`compare/${run.head_sha}...${mainHead(actions)}`));
@@ -686,7 +687,7 @@ async function releaseSelected(output: string, env: NodeJS.ProcessEnv, injectedA
 		}
 	};
 	const findReceipt = (runs: Run[], definition: Workflow, mode: MirrorReadMode = "current"): ReturnType<typeof readMirror> => {
-		const historical = mode === "historical" || mode === "historical-complete";
+		const historical = isHistorical(mode);
 		for (const run of runs) {
 			if (mode === "automatic-retry" && run?.display_title === definition.title &&
 				!(Date.parse(run.created_at) < finished)) {

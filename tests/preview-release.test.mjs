@@ -679,6 +679,7 @@ function failedAutomaticRetry(f) {
 	f.env.GITHUB_RUN_ATTEMPT = "2";
 	f.prior.push(f.prepare);
 	f.mirror.conclusion = "failure";
+	f.mirrorJob.conclusion = "failure";
 	const failed = {
 		...f.mirror,
 		run_attempt: 2,
@@ -694,19 +695,57 @@ function failedAutomaticRetry(f) {
 	return { failed, job };
 }
 
+function setRetryCommand(f, command) {
+	if (command === "sample-browser-source") {
+		writeFileSync(
+			f.env.GITHUB_EVENT_PATH,
+			JSON.stringify({
+				inputs: { ...f.inputs, command },
+			}),
+		);
+		f.env.PREVIEW_SITE_PRECHECK = `51/2/sample/${main}/71/1`;
+	}
+}
+
+function observeMirrorSelection(t, f) {
+	const reads = [];
+	const read = f.actions.read;
+	f.actions.read = (artifact, file) => {
+		if (file === "mirror-receipt.json") reads.push(artifact);
+		return read(artifact, file);
+	};
+	const log = t.mock.method(console, "info");
+	return (expectedReceipts, producer) => {
+		assert.deepEqual(reads, expectedReceipts);
+		assert.deepEqual(f.dispatches, []);
+		assert.deepEqual(f.mirrorDispatches, []);
+		if (!producer) {
+			assert.equal(existsSync(f.output), false);
+			return;
+		}
+		assert.deepEqual(JSON.parse(log.mock.calls.at(-1).arguments[0]), {
+			prepareRun: 71,
+			attempt: 1,
+			...producer,
+			status: "passed",
+		});
+		const { source } = JSON.parse(readFileSync(f.output, "utf8"));
+		assert.deepEqual(source, {
+			previewSlot: "p1",
+			repository,
+			branchSha256: createHash("sha256").update(f.inputs.branch).digest("hex"),
+			sha,
+			releaseRun: 71,
+			attempt: 1,
+		});
+	};
+}
+
 for (const command of ["deploy", "sample-browser-source"]) {
 	test(`a ${command} parent retry uses an existing successful manual mirror after a verified automatic failure`, async (t) => {
 		const f = fixture(t);
 		const { failed, job } = failedAutomaticRetry(f);
-		if (command === "sample-browser-source") {
-			writeFileSync(
-				f.env.GITHUB_EVENT_PATH,
-				JSON.stringify({
-					inputs: { ...f.inputs, command },
-				}),
-			);
-			f.env.PREVIEW_SITE_PRECHECK = `51/2/sample/${main}/71/1`;
-		}
+		setRetryCommand(f, command);
 		addManualMirror(f, 83, 7, f.receipt);
 		f.replies.get(
 			"actions/runs/83/attempts/1/jobs?per_page=100",
@@ -774,7 +813,126 @@ for (const command of ["deploy", "sample-browser-source"]) {
 			})),
 		);
 	});
+
+	test(`a ${command} parent retry prefers the actual successful automatic rerun to a successful manual mirror`, async (t) => {
+		const f = fixture(t);
+		const { failed: automatic, job } = failedAutomaticRetry(f);
+		setRetryCommand(f, command);
+		automatic.conclusion = job.conclusion = "success";
+		job.steps = f.mirrorJob.steps;
+		addManualMirror(f, 82, 5, f.receipt);
+		const [, receipt] = f.artifacts(automatic, [
+			[
+				"mirror-receipt-1",
+				"mirror-receipt.json",
+				{ ...f.receipt, status: "failed" },
+			],
+			["mirror-receipt-2", "mirror-receipt.json", f.receipt],
+		]);
+		const api = f.actions.api;
+		f.actions.api = (path, ...args) => {
+			assert(
+				!path.startsWith("actions/workflows/62/runs?event=workflow_dispatch"),
+				path,
+			);
+			return api(path, ...args);
+		};
+		const expectSelection = observeMirrorSelection(t, f);
+
+		await f.execute();
+
+		assert.equal(f.mirror.conclusion, "failure");
+		assert.equal(f.mirrorJob.conclusion, "failure");
+		assert(Date.parse(job.started_at) >= Date.parse(automatic.run_started_at));
+		expectSelection([receipt], { mirrorRun: 81, mirrorAttempt: 2 });
+	});
 }
+
+function inheritedManualRetry(f) {
+	failedAutomaticRetry(f);
+	const first = addManualMirror(f, 82, 5, f.receipt);
+	const firstJob = f.replies.get(
+		"actions/runs/82/attempts/1/jobs?per_page=100",
+	)[0].jobs[0];
+	const later = { ...first, run_attempt: 2, run_started_at: at(6) };
+	const laterJob = { ...firstJob, id: firstJob.id + 1, run_attempt: 2 };
+	f.manualMirrors[0] = later;
+	f.replies.set("actions/runs/82/attempts/2", later);
+	f.replies.set(
+		"actions/runs/82/attempts/2/jobs?per_page=100",
+		f.jobs([laterJob]),
+	);
+	return { firstJob, later, laterJob };
+}
+
+test("a manual rerun with inherited job times only reads the original producer's receipt", async (t) => {
+	for (const shadowReceipt of [false, true]) {
+		await t.test(
+			shadowReceipt ? "newer receipt exists" : "only original receipt exists",
+			async (t) => {
+				const f = fixture(t);
+				const { later } = inheritedManualRetry(f);
+				const entries = [
+					["mirror-receipt-1", "mirror-receipt.json", f.receipt],
+				];
+				if (shadowReceipt)
+					entries.push(["mirror-receipt-2", "mirror-receipt.json", f.receipt]);
+				const [original] = f.artifacts(later, entries);
+				const expectSelection = observeMirrorSelection(t, f);
+
+				await f.execute();
+
+				expectSelection([original], { mirrorRun: 82, mirrorAttempt: 1 });
+			},
+		);
+	}
+});
+
+test("a manual rerun cannot establish a producer or substitute a newer receipt from invalid job evidence", async (t) => {
+	for (const [label, breakEvidence] of [
+		[
+			"missing completion time",
+			(_f, { laterJob }) => {
+				laterJob.completed_at = null;
+			},
+		],
+		[
+			"completion time before start",
+			(_f, { laterJob }) => {
+				laterJob.completed_at = at(5);
+			},
+		],
+		[
+			"unconfirmed original job",
+			(_f, { firstJob }) => {
+				firstJob.completed_at = at(5, 31);
+			},
+		],
+		[
+			"original upload failed",
+			(_f, { firstJob }) => {
+				firstJob.steps = [{ ...firstJob.steps[0], conclusion: "failure" }];
+			},
+		],
+		["original receipt missing", () => {}],
+	]) {
+		await t.test(label, async (t) => {
+			const f = fixture(t);
+			const mirrors = inheritedManualRetry(f);
+			breakEvidence(f, mirrors);
+			const entries = [["mirror-receipt-2", "mirror-receipt.json", f.receipt]];
+			if (label !== "original receipt missing") {
+				entries.unshift(["mirror-receipt-1", "mirror-receipt.json", f.receipt]);
+			}
+			f.artifacts(mirrors.later, entries);
+			const expectSelection = observeMirrorSelection(t, f);
+
+			await assert.rejects(f.execute(), /PREVIEW_CHILD_FAILED/u);
+
+			expectSelection([]);
+		});
+	}
+});
 
 test("only a trusted terminal failure permits the parent retry to look up historical manual mirrors", async (t) => {
 	for (const [label, change, error] of [
