@@ -431,6 +431,8 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 			return verifyPreviewClaudePaseoTarget(staged.values.claudePaseoCandidate, release, kube, helm);
 		}
 	};
+	const single = staged.values.claudePaseoCandidate || pendingInstall ? undefined :
+		await previewSingleAgentRelease(slot, staged, helm, kube, Boolean(installed));
 	await gate(staged);
 	const pullSecret = { namespace, release, name: lane.images.pullSecret };
 	checkCandidate();
@@ -475,7 +477,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 			namespace, JSON.stringify(plan), ...args], { env, timeout: 5 * 60_000, stdio: ["ignore", "pipe", "pipe"] });
 	};
 	publicationPhase("check", [final.manifestPath]);
-	const single = candidateBinding || pendingInstall ? undefined : await previewSingleAgentRelease(slot, final, helm, kube);
+	single?.verifyRender?.(final);
 	const objects = previewClusterInventory(final.manifest, namespace, release, kube);
 	const inventory = join(work, "preview-planned-objects");
 	writeFileSync(inventory, objects.objects.join("\n") + "\n", { flag: "wx", mode: 0o600 });

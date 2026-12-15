@@ -78,7 +78,7 @@ function singleAgentTarget(record: any, source: string, digests: Map<string, str
 }
 
 type Release = { source?: { repository?: string; sha?: string; previewSlot?: string; releaseRun?: number; attempt?: number }; manifests?: unknown };
-type RenderOptions = { pending?: boolean; allowMissingNonCodex?: boolean; expectedUid?: string; candidateBinding?: string; candidateAdoptionToken?: string; expiredCandidateScopeSha256?: string };
+type RenderOptions = { pending?: boolean; beforeNamespaceBinding?: boolean; allowMissingNonCodex?: boolean; expectedUid?: string; candidateBinding?: string; candidateAdoptionToken?: string; expiredCandidateScopeSha256?: string };
 
 export async function previewImagePullContext(slot: PreviewInstallationSlot, release: Release) {
 	const selected = previewSlot(slot.id);
@@ -226,12 +226,17 @@ export async function renderPreviewValues(slot: PreviewInstallationSlot, release
 	};
 
 	const installed = json(await readPreviewInput(secrets, "material/installation.json"));
+	// This candidate render is discarded before the installer obtains and binds the actual UID.
+	const namespaceUid = options.beforeNamespaceBinding && installed?.namespaceUid === undefined
+		? installed?.installationId : installed?.namespaceUid;
+	assert(!options.beforeNamespaceBinding || (options.pending && !claudePaseoCandidate && options.expectedUid === undefined),
+		"PREVIEW_RENDER_INSTALLATION_INVALID");
 	assert(installed?.schemaVersion === 1 && installed.environment === selected && installed.namespace === lane.namespace &&
-		uuid.test(installed.installationId) && uuid.test(installed.namespaceUid) &&
+		uuid.test(installed.installationId) && uuid.test(namespaceUid) &&
 		(options.expectedUid === undefined || options.expectedUid === installed.namespaceUid), "PREVIEW_RENDER_INSTALLATION_INVALID");
 	const tokens: Record<string, string> = {
 		AGENT_INFRA_SOURCE_SHA: sourceSha, AGENT_INFRA_CLUSTER_UID: lane.cluster.kubeSystemUid,
-		AGENT_INFRA_NAMESPACE: lane.namespace, AGENT_INFRA_NAMESPACE_UID: installed.namespaceUid,
+		AGENT_INFRA_NAMESPACE: lane.namespace, AGENT_INFRA_NAMESPACE_UID: namespaceUid,
 		AGENT_INFRA_INSTALLATION_ID: installed.installationId,
 	};
 	const encode = (bytes: Buffer, role?: typeof roles[number]) => {

@@ -92,7 +92,7 @@ export async function renderPreviewChart({ slot, release, chart, work, ingressCl
 		overlay.certificates?.length === 1 && overlay.certificates[0].secretName === tlsSecret &&
 		overlay.certificates[0].dnsNames?.length === 1 && overlay.certificates[0].dnsNames[0] === host, hostError);
 	// The overlay outranks the generated values in Helm, so it must not replace the checked ImageCache groups (engineering Spec §10.1).
-	assert(!Object.hasOwn(overlay, "imageCaches"), invalid);
+	assert(!Object.hasOwn(overlay, "imageCaches") && !Object.hasOwn(overlay, "deploymentRelease"), invalid);
 	const values = await renderPreviewValues(slot, release, options);
 	const render = mkdtempSync(join(work, "preview-render-"));
 	const generated = join(render, "values.json");

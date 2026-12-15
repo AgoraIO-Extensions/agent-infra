@@ -502,9 +502,16 @@ test("the real preview CLI rechecks recovery before the original first write and
 		releasePullPrefix: prefix + "/preview/p2",
 	});
 	lane.standardTemplateRegistry = {
-		repositories: [
-			prefix.split("/").slice(1).join("/") + "/agent-runtime-claude",
-		],
+		endpoint: "https://registry.example",
+		imageReferencePrefix: "registry.example",
+		authentication: {
+			realm: "https://registry.example/token",
+			service: "fixture",
+		},
+		credentialsSecretRef: { name: "registry-reader", key: "credentials.json" },
+		repositories: ["codex", "claude", "opencode", "pi"].map(
+			(id) => prefix.split("/").slice(1).join("/") + "/agent-runtime-" + id,
+		),
 	};
 	lane.images.retainedTemplateReleases = [];
 
@@ -965,6 +972,7 @@ test("the real preview CLI rechecks recovery before the original first write and
 	const afterExpiry = Date.now() + 11 * 60_000;
 	for (const [mode, error, reads] of [
 		["ordinary", "PREVIEW_SLOT_HISTORY_INVALID", 0],
+		["single-agent-wrong-db", "PREVIEW_SINGLE_AGENT_RELEASE_INVALID", 0],
 		["occupied", "PREVIEW_RECOVERY_OCCUPIED", 1],
 		...["daemonsets", "cronjobs", "replicationcontrollers"].flatMap(
 			(resource) => [
@@ -1013,6 +1021,7 @@ test("the real preview CLI rechecks recovery before the original first write and
 	]) {
 		const params = { ...inputs };
 		const adoption = mode.startsWith("candidate-");
+		const singleAgent = mode === "single-agent-wrong-db";
 		const withdrawing = [
 			"candidate-withdrawn",
 			"candidate-expired",
@@ -1051,9 +1060,75 @@ test("the real preview CLI rechecks recovery before the original first write and
 							: {}),
 					}
 				: undefined;
-		if (mode === "ordinary" || adoption) delete params.recovery_target;
+		if (mode === "ordinary" || singleAgent || adoption)
+			delete params.recovery_target;
 		if (candidateScope)
 			params.browser_declaration = JSON.stringify(declaration);
+		const singleAgentFiles = singleAgent
+			? {
+					"values-generic-chart-p2.yaml": {
+						configuration: { enabled: true },
+						chartSecrets: { enabled: true },
+						postgres: {
+							enabled: true,
+							adminUser: "fixture_admin",
+							adminSecret: "db-admin",
+						},
+						secrets: { database: "db-app" },
+					},
+					"environments/p2/operator/single-agent-template-release.json": {
+						sourceSha: inputs.source_sha,
+						binding: {
+							schemaVersion: 1,
+							revision: "revision-1",
+							operatorIds: [namespaceUid],
+							target: {
+								schemaVersion: 1,
+								releaseId: "publication-1",
+								agentId: target.agentId,
+								templateId: "claude",
+								expectedConfigurationRevision: 8,
+								expectedImageDigest: "sha256:" + digest("previous-native"),
+								targetImageDigest: target.imageDigest,
+							},
+						},
+					},
+					"environments/p2/certificate.json": {
+						publicOrigin: "https://p2.example.test",
+						ingress: {
+							enabled: true,
+							className: "fixture-nginx",
+							host: "p2.example.test",
+							tlsSecret: "fixture-tls",
+						},
+						certificates: [
+							{
+								name: "fixture-tls",
+								secretName: "fixture-tls",
+								dnsNames: ["p2.example.test"],
+								clusterIssuer: "fixture",
+							},
+						],
+					},
+					".secrets/p2/secrets.json": {
+						items: {
+							"db-app": { keys: { url: "app-url" } },
+							"db-admin": { keys: { password: "admin-password" } },
+						},
+					},
+					".secrets/p2/app-url":
+						"postgresql://fixture_app:fixture-password@foreign-postgres/fixture_platform",
+					".secrets/p2/admin-password": "fixture-admin-password",
+					...Object.fromEntries(
+						["api", "worker"].flatMap((role) =>
+							["configuration.mjs", "oidc.json"].map((name) => [
+								".secrets/p2/config/" + role + "/" + name,
+								Buffer.from(files[role][name], "base64").toString(),
+							]),
+						),
+					),
+				}
+			: {};
 		const contents = archive(
 			adoption
 				? {
@@ -1095,7 +1170,7 @@ test("the real preview CLI rechecks recovery before the original first write and
 								}
 							: {}),
 					}
-				: {},
+				: singleAgentFiles,
 		);
 		const candidateMarker = verified
 			? {
@@ -1181,7 +1256,17 @@ test("the real preview CLI rechecks recovery before the original first write and
 		writeFileSync(
 			file,
 			JSON.stringify({
-				live: currentNamespace,
+				live: singleAgent
+					? {
+							metadata: {
+								...currentNamespace.metadata,
+								labels: {
+									...currentNamespace.metadata.labels,
+									"agent-infra.agora.io/preview-status": "initializing",
+								},
+							},
+						}
+					: currentNamespace,
 				marker: adoption ? candidateMarker : marker,
 				candidateScope,
 				withdrawing,
@@ -1286,6 +1371,14 @@ test("the real preview CLI rechecks recovery before the original first write and
 							branchSha256: f.binding.branchSha256,
 							previewSlot: "p2",
 						},
+						...(singleAgent
+							? {
+									manifests: candidateReleaseManifests(
+										inputs.source_sha,
+										candidateArchive.images,
+									),
+								}
+							: {}),
 					}),
 				},
 			});
@@ -1443,6 +1536,12 @@ test("the real preview CLI rechecks recovery before the original first write and
 			continue;
 		}
 
+		if (singleAgent) {
+			assert.deepEqual(writes, []);
+			assert.ok(trace.some((row) => row.singleAgentChart === "template"));
+			assert.equal(JSON.parse(run.stdout).passed, false);
+			continue;
+		}
 		const hold = trace.findIndex((row) => row.fence === "hold");
 		const receipts = run.stdout
 			.trim()

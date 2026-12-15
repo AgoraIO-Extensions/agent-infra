@@ -156,6 +156,15 @@ export function previewDatabaseInitializationScript(sql: string, installationId:
 		"-- Preview PostgreSQL administrator: " + name(adminRole) + "\n" + quietServer + guarded + receipt + "\n";
 }
 
+export function assertNativePostgresUrl(text: string) {
+	assert(/^postgres(?:ql)?:\/\//u.test(text) && !/[\x00-\x20\x7f]/u.test(text));
+	const url = new URL(text);
+	// postgres.js uses the raw authority after the first @ to detect multiple hosts.
+	const authority = text.split("://", 2)[1]!.split(/[?/]/u, 1)[0]!;
+	assert(!decodeURIComponent(authority.slice(authority.indexOf("@") + 1)).includes(","));
+	return url;
+}
+
 export function initializationFromResources(
 	documents: Record<string, any>[],
 	objects: Record<string, any>[],
@@ -189,13 +198,8 @@ export function initializationFromResources(
 	const databaseUrl = (object: Record<string, any>, field: string) => {
 		const text = secretText(environment(object, field).valueFrom.secretKeyRef);
 		if (exactConsumerValues) {
-			assert(/^postgres(?:ql)?:\/\//u.test(text) && !/[\x00-\x20\x7f]/u.test(text));
-			// postgres.js decodes credentials, but passes the pathname database through as parsed.
-			const url = new URL(text);
-			assert(identifier.test(url.pathname.slice(1)));
-			// The driver checks the raw authority after the first @ for a multi-host target.
-			const authority = text.split("://", 2)[1]!.split(/[?/]/u, 1)[0]!;
-			assert(!decodeURIComponent(authority.slice(authority.indexOf("@") + 1)).includes(","));
+			// postgres.js decodes credentials and passes the parsed database pathname through.
+			assert(identifier.test(assertNativePostgresUrl(text).pathname.slice(1)));
 		}
 		return text;
 	};

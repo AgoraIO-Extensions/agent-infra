@@ -2114,7 +2114,7 @@ test("the approved Git Owner identity survives publication and Helm projection w
 	);
 });
 
-for (const oldPhase of ["deployed", "prepared"]) {
+for (const oldPhase of ["deployed", "prepared", "database-only"]) {
 	test(`replacement of a ${oldPhase} preview waits for evidence and resumes on the new UID`, (t) => {
 		const f = publisher(t, "p2", "deploy");
 		const namespace = "agent-infra-preview-p2";
@@ -2189,7 +2189,7 @@ for (const oldPhase of ["deployed", "prepared"]) {
 					[mark + "environment"]: "p2",
 					[mark + "bootstrap-id"]: installed.installationId,
 					[mark + "preview-status"]:
-						oldPhase === "deployed" ? "ready" : "initializing",
+						oldPhase === "prepared" ? "initializing" : "ready",
 				},
 				annotations: {
 					[mark + "p2-created-attempt"]: "39/1",
@@ -2202,7 +2202,7 @@ for (const oldPhase of ["deployed", "prepared"]) {
 			},
 		};
 		const previous =
-			oldPhase === "deployed"
+			oldPhase !== "prepared"
 				? {
 						branch: beforeBranch,
 						sourceSha: oldSource,
@@ -2216,6 +2216,8 @@ for (const oldPhase of ["deployed", "prepared"]) {
 			JSON.stringify({
 				live: oldNamespace,
 				deployed: previous,
+				databaseOnly: oldPhase === "database-only",
+				checkedBindings: [],
 				deletes: [],
 				business: [],
 				backup: {
@@ -2271,12 +2273,13 @@ for (const oldPhase of ["deployed", "prepared"]) {
 				}
 				object.metadata.resourceVersion=String(Number(object.metadata.resourceVersion)+1);save();print(object);
 			}else if(has('get')&&has('kube-system')) print(output.startsWith('jsonpath')?${JSON.stringify(fixtureClusterUid)}:{metadata:{uid:${JSON.stringify(fixtureClusterUid)}}});
-			else if(has('get')&&has('namespace')) { if(s.live)print(s.live); }
+			else if(has('get')&&has('namespace')) { if(s.live)print(output.startsWith('jsonpath')?s.live.metadata.uid:s.live); }
 			else if(has('get')&&has('secrets')&&has('type=helm.sh/release.v1')) { if(s.deployed)print('sh.helm.release.v1.agent-infra.v1|'+s.live.metadata.uid+'|1|1|deployed'); }
 			else if(has('get')&&has('preview-slot-status')){
-				if(s.deployed)print({metadata:{name:'preview-slot-status',namespace:ns,resourceVersion:'2'},data:data({state:'deployed',slot:'p2',namespaceUid:s.live.metadata.uid,revision:'1',branch:s.deployed.branch,sourceSha:s.deployed.sourceSha,runId:s.deployed.recordRun,attempt:s.deployed.recordAttempt})});
+				if(s.deployed&&s.databaseOnly)print({metadata:{name:'preview-slot-status',namespace:ns,uid:'11111111-1111-1111-1111-111111111111',resourceVersion:'2'},data:data({state:'changing',slot:'p2',namespaceUid:s.live.metadata.uid,runId:s.deployed.recordRun,attempt:s.deployed.recordAttempt})});
+				else if(s.deployed)print({metadata:{name:'preview-slot-status',namespace:ns,resourceVersion:'2'},data:data({state:'deployed',slot:'p2',namespaceUid:s.live.metadata.uid,revision:'1',branch:s.deployed.branch,sourceSha:s.deployed.sourceSha,runId:s.deployed.recordRun,attempt:s.deployed.recordAttempt})});
 				else if(s.marker)print(s.marker);
-			}else if(has('get')&&has('preview-installation-material')){if(s.material)print(s.material);}
+			}else if(has('get')&&has('preview-installation-material')){if(s.material)print(s.material);else if(s.databaseOnly)print({type:'Opaque',immutable:true,metadata:{namespace:ns,name:'preview-installation-material',annotations:{[mark+'namespace-uid']:s.live.metadata.uid,[mark+'bootstrap-id']:s.live.metadata.labels[mark+'bootstrap-id']},ownerReferences:[{kind:'Namespace',apiVersion:'v1',name:ns,uid:s.live.metadata.uid}]},data:{}});}
 			else if(has('get')&&has('--raw'))print({metadata:{name:a[a.indexOf('--raw')+1].split('/').at(-2),namespace:ns,generation:1},spec:{replicas:1},status:{readyReplicas:1,observedGeneration:1}});
 			else if(has('get')&&has('--ignore-not-found')){}
 			else if(has('apply')) { s.access=(s.access??0)+1;save();print('rolebinding/fixture'); }
@@ -2292,7 +2295,7 @@ for (const oldPhase of ["deployed", "prepared"]) {
 		script(
 			"helm",
 			toolGlobals +
-				`if(has('list'))print(s.deployed?[{name:'agent-infra',namespace:${JSON.stringify(namespace)},revision:'1',status:'deployed'}]:[]);else if(has('history'))print([{revision:1,status:'deployed'}]);else if(has('get')&&has('values'))print({previewSlot:{slot:'p2',branch:s.deployed.branch,sourceSha:s.deployed.sourceSha,runId:s.deployed.recordRun,attempt:s.deployed.recordAttempt}});else process.exit(1);`,
+				`if(has('list')&&has('--short')){if(s.deployed)print('agent-infra');}else if(has('list'))print(s.deployed?[{name:'agent-infra',namespace:${JSON.stringify(namespace)},revision:'1',status:'deployed'}]:[]);else if(has('history'))print([{revision:1,status:'deployed'}]);else if(has('get')&&has('values'))print({previewSlot:{slot:'p2',branch:s.deployed.branch,sourceSha:s.deployed.sourceSha,runId:s.deployed.recordRun,attempt:s.deployed.recordAttempt},...(s.databaseOnly?{configuration:{api:{'standard-template-target.json':'fixture'}},bootstrap:{databaseOnly:true}}:{})});else process.exit(1);`,
 		);
 		script(
 			"gh",
@@ -2300,17 +2303,37 @@ for (const oldPhase of ["deployed", "prepared"]) {
 				`const request=a.at(-1);if(/\\/compare\\/[0-9a-f]{40}\\.\\.\\.main$/.test(request)){print({status:'ahead'});process.exit(0);}const [,id,attempt]=/runs\\/(\\d+)\\/attempts\\/(\\d+)$/.exec(request)??[];if(!id)process.exit(1);print({id,run_attempt:attempt,status:'completed',repository:{full_name:${JSON.stringify(repository)}},head_repository:{full_name:${JSON.stringify(repository)}},path:'.github/workflows/deploy-preview.yml',event:'workflow_dispatch',head_branch:'main',display_title:'deploy-preview | p2 | '+(id==='39'&&${JSON.stringify(oldPhase)}==='prepared'?'prepare-namespace':'deploy'),conclusion:'success'});`,
 		);
 		script("pnpm", "process.exit(0);");
+		const singleAgentModule = new URL(
+			"../deploy/ack/preview-single-agent.ts",
+			import.meta.url,
+		).href;
+		const ownershipFixture = `import fs from "node:fs";
+			export function renderPreviewChart({slot,options}) {
+				const state = JSON.parse(fs.readFileSync(${JSON.stringify(state)}));
+				const path = slot.laneRoot + "/.secrets/p2/material/installation.json";
+				const material = JSON.parse(fs.readFileSync(path));
+				state.checkedBindings.push({ namespaceUid: material.namespaceUid, expectedUid: options.expectedUid });
+				fs.writeFileSync(${JSON.stringify(state)}, JSON.stringify(state));
+				return {};
+			}`;
+		const bindingFixtures = {
+			"preview-chart.ts": ownershipFixture,
+			"preview-single-agent.ts": `export { hasPreviewSingleAgentInput, readInstalledPreviewSingleAgentRelease } from "${singleAgentModule}";
+				export async function previewSingleAgentRelease() {}`,
+		};
+		const bindingFixturesFile = join(f.dir, "replacement-bindings.json");
+		writeFileSync(bindingFixturesFile, JSON.stringify(bindingFixtures));
 		const hooks = join(f.dir, "replacement-fixture.mjs");
 		writeFileSync(
 			hooks,
 			`import { registerHooks } from 'node:module';
 		const state=${JSON.stringify(state)};
 		const fake={
-			'./source-checkout.ts':\`import fs from 'node:fs';import {join} from 'node:path';export function checkoutSource(sha,dir){const root=join(dir,'deploy/ack');fs.mkdirSync(join(root,'chart'),{recursive:true});fs.writeFileSync(join(root,'chart/Chart.yaml'),'');for(const [m,body] of Object.entries(${JSON.stringify(appScriptBodies)}))fs.writeFileSync(join(dir,m),body);fs.writeFileSync(join(root,'preview-material.ts'),'export const verifyPreviewSlotMaterial=()=>{}, verifyPreviewMaterialProjection=()=>({messagingEnabled:false});');fs.writeFileSync(join(root,'preview-registry-pull.ts'),'export const verifyPreviewPullImages=()=>{};');fs.writeFileSync(join(root,'preview-claude-paseo-withdrawal.ts'),'export const readPendingClaudePaseoWithdrawal=()=>undefined;');fs.writeFileSync(join(root,'preview-helm-write.ts'),\\\`import fs from 'node:fs';export async function applyPreviewHelm({env,namespaceUid}){const path=\${JSON.stringify(state)};const s=JSON.parse(fs.readFileSync(path));const release=JSON.parse(fs.readFileSync(env.AGENT_INFRA_RELEASE_FILE));s.business.push(namespaceUid);s.deployed={branch:release.source.branch,sourceSha:release.source.sha,recordRun:env.GITHUB_RUN_ID,recordAttempt:env.GITHUB_RUN_ATTEMPT};fs.writeFileSync(path,JSON.stringify(s));return {revision:1};}\\\`);}\`,
+			'./source-checkout.ts':\`import fs from 'node:fs';import {join} from 'node:path';export function checkoutSource(sha,dir){const root=join(dir,'deploy/ack');fs.mkdirSync(join(root,'chart'),{recursive:true});fs.writeFileSync(join(root,'chart/Chart.yaml'),'');for(const [m,body] of Object.entries(JSON.parse(fs.readFileSync(${JSON.stringify(bindingFixturesFile)}))))fs.writeFileSync(join(root,m),body);for(const [m,body] of Object.entries(${JSON.stringify(appScriptBodies)}))fs.writeFileSync(join(dir,m),body);fs.writeFileSync(join(root,'preview-material.ts'),'export const verifyPreviewSlotMaterial=()=>{}, verifyPreviewMaterialProjection=()=>({messagingEnabled:false});');fs.writeFileSync(join(root,'preview-registry-pull.ts'),'export const verifyPreviewPullImages=()=>{};');fs.writeFileSync(join(root,'preview-claude-paseo-withdrawal.ts'),'export const readPendingClaudePaseoWithdrawal=()=>undefined;');fs.writeFileSync(join(root,'preview-helm-write.ts'),\\\`import fs from 'node:fs';export async function applyPreviewHelm({env,namespaceUid}){const path=\${JSON.stringify(state)};const s=JSON.parse(fs.readFileSync(path));const release=JSON.parse(fs.readFileSync(env.AGENT_INFRA_RELEASE_FILE));s.business.push(namespaceUid);s.databaseOnly=false;s.deployed={branch:release.source.branch,sourceSha:release.source.sha,recordRun:env.GITHUB_RUN_ID,recordAttempt:env.GITHUB_RUN_ATTEMPT};fs.writeFileSync(path,JSON.stringify(s));return {revision:1};}\\\`);}\`,
 			'./preview-deploy-materials.ts':'export const projectPreviewDeployMaterials=()=>()=>{};',
 			'./preview-platform-access.ts':'export const verifyPreviewPlatformAccess=()=>{};',
 			'./preview-certificate.ts':'export const runPreviewCertificate=()=>{};',
-			'./preview-destroy.ts':\`import fs from 'node:fs';import {createHash} from 'node:crypto';export function destroyPreviewInstallation(slot,uid,work,env){const s=JSON.parse(fs.readFileSync(\${JSON.stringify(state)}));if(uid!==s.live.metadata.uid||env.CONFIRM_DESTROY!==${JSON.stringify(namespace)}+'/'+uid)throw Error('wrong cleanup target');s.deletes.push(uid);delete s.live;delete s.deployed;delete s.marker;const p='agent-infra.agora.io/p2-';Object.assign(s.backup.metadata.annotations,{[p+'destroy-uid']:uid,[p+'destroy-certificate']:'never-issued',[p+'destroy-certificate-sha256']:createHash('sha256').update('').digest('hex')});fs.writeFileSync(\${JSON.stringify(state)},JSON.stringify(s));if(env.FIXTURE_INTERRUPT_REPLACE==='1')throw Error('PREVIEW_DESTROY_INCOMPLETE');}\`,
+			'./preview-destroy.ts':\`import fs from 'node:fs';import {createHash} from 'node:crypto';export function destroyPreviewInstallation(slot,uid,work,env){const s=JSON.parse(fs.readFileSync(\${JSON.stringify(state)}));if(uid!==s.live.metadata.uid||env.CONFIRM_DESTROY!==${JSON.stringify(namespace)}+'/'+uid)throw Error('wrong cleanup target');s.deletes.push(uid);delete s.live;delete s.deployed;delete s.marker;s.databaseOnly=false;const p='agent-infra.agora.io/p2-';Object.assign(s.backup.metadata.annotations,{[p+'destroy-uid']:uid,[p+'destroy-certificate']:'never-issued',[p+'destroy-certificate-sha256']:createHash('sha256').update('').digest('hex')});fs.writeFileSync(\${JSON.stringify(state)},JSON.stringify(s));if(env.FIXTURE_INTERRUPT_REPLACE==='1')throw Error('PREVIEW_DESTROY_INCOMPLETE');}\`,
 		};
 		registerHooks({resolve(s,c,n){return Object.hasOwn(fake,s)?n('data:text/javascript,'+encodeURIComponent(fake[s]),c):n(s,c);}});
 		`,
@@ -2333,6 +2356,7 @@ for (const oldPhase of ["deployed", "prepared"]) {
 			attempt = "1",
 			selectedSource = source,
 			interrupt = false,
+			requestedBranch = branch,
 		) => {
 			writeFileSync(
 				f.event,
@@ -2340,7 +2364,7 @@ for (const oldPhase of ["deployed", "prepared"]) {
 					inputs: {
 						command: "deploy",
 						slot: "p2",
-						branch,
+						branch: requestedBranch,
 						source_sha: selectedSource,
 						replace,
 					},
@@ -2354,7 +2378,19 @@ for (const oldPhase of ["deployed", "prepared"]) {
 				GH_TOKEN: "fixture",
 				PREVIEW_PRIVATE_SHA: commit,
 				PREVIEW_TEST_ALLOW_LOGS: "1",
-				PREVIEW_RELEASE: release,
+				PREVIEW_RELEASE:
+					requestedBranch === branch
+						? release
+						: Buffer.from(
+								JSON.stringify({
+									source: {
+										repository,
+										sha: source,
+										branchSha256: sha(requestedBranch),
+										previewSlot: "p2",
+									},
+								}),
+							).toString("base64"),
 				FIXTURE_INTERRUPT_REPLACE: interrupt ? "1" : "0",
 			};
 			assert.equal(publishInputs(env).commit, commit);
@@ -2365,6 +2401,25 @@ for (const oldPhase of ["deployed", "prepared"]) {
 		};
 		if (oldPhase === "prepared") rmSync(evidencePath);
 		const firstCommit = f.commit();
+		if (oldPhase === "database-only") {
+			const initial = current();
+			const continued = run(
+				"40",
+				firstCommit,
+				false,
+				"1",
+				source,
+				false,
+				beforeBranch,
+			);
+			assert.equal(continued.status, 0, continued.stderr);
+			assert.deepEqual(current().business, [fixtureNamespaceUid]);
+			assert.deepEqual(current().deletes, []);
+			assert.deepEqual(current().checkedBindings, [
+				{ namespaceUid: fixtureNamespaceUid, expectedUid: fixtureNamespaceUid },
+			]);
+			writeFileSync(state, JSON.stringify(initial));
+		}
 		let preparationAttempt = 1;
 		let retryCommit = firstCommit;
 		if (oldPhase === "prepared") {
@@ -2380,6 +2435,8 @@ for (const oldPhase of ["deployed", "prepared"]) {
 		const prepared = run("42", retryCommit, true, String(preparationAttempt));
 		assert.equal(prepared.status, 0, prepared.stderr);
 		assert.equal(JSON.parse(prepared.stdout).state, "replacement-prepared");
+		if (oldPhase === "database-only")
+			assert.deepEqual(current().checkedBindings, [{}]);
 		assert.equal(JSON.parse(prepared.stdout).namespaceUid, newUid);
 		assert.equal(
 			JSON.parse(current().backup.metadata.annotations[mark + "p2-replacement"])

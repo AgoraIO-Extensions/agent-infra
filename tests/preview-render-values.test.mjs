@@ -29,6 +29,8 @@ import {
 import { renderPreviewChart } from "../deploy/ack/preview-chart.ts";
 import { restoreClaudePaseoWithdrawalArchive } from "../deploy/ack/preview-claude-paseo-withdrawal.ts";
 import { renderPreviewValues } from "../deploy/ack/preview-render-values.ts";
+import { previewSingleAgentRelease } from "../deploy/ack/preview-single-agent.ts";
+import { updateSlot } from "../deploy/ack/preview-slot-writer.ts";
 import {
 	verifyLivePreviewClaudePaseo,
 	verifyPreviewClaudePaseoTarget,
@@ -188,6 +190,489 @@ function fixture(t, id) {
 		target,
 	};
 }
+
+test("the rendered single Agent publication uses the selected installation's PostgreSQL identifiers", async (t) => {
+	const f = fixture(t, "p1");
+	const host = "preview.example.test";
+	f.setLane({
+		...f.lane,
+		productionHosts: ["prod.example.test"],
+		standardTemplateRegistry: {
+			...f.lane.standardTemplateRegistry,
+			endpoint: "https://registry.example",
+			imageReferencePrefix: "registry.example",
+			authentication: {
+				realm: "https://registry.example/token",
+				service: "fixture",
+			},
+			credentialsSecretRef: {
+				name: "registry-reader",
+				key: "credentials.json",
+			},
+		},
+	});
+	const role = "historical_application";
+	const database = "historical_platform_data";
+	const admin = "historical_pg_admin";
+	const dbUrl = `postgresql://${role}:fixture-password@agent-infra-postgres.${f.namespace}.svc:5432/${database}?sslmode=require`;
+	const record = {
+		sourceSha: sha,
+		binding: {
+			schemaVersion: 1,
+			revision: "publication-1",
+			operatorIds: [uid],
+			target: {
+				schemaVersion: 1,
+				releaseId: "release-preview",
+				agentId: "original-agent",
+				templateId: "claude",
+				expectedConfigurationRevision: 1,
+				expectedImageDigest: "sha256:" + "f".repeat(64),
+				targetImageDigest: digest,
+			},
+		},
+	};
+	const operatorPath = f.config(
+		"environments/p1/operator/single-agent-template-release.json",
+		record,
+	);
+	f.config("values-p1.yaml", {});
+	f.config("values-generic-chart-p1.yaml", {
+		chartSecrets: { enabled: true },
+		configuration: { enabled: true },
+		postgres: { enabled: true, adminUser: admin, adminSecret: "db-admin" },
+		secrets: { database: "db-app" },
+	});
+	const certificate = {
+		publicOrigin: "https://" + host,
+		ingress: {
+			host,
+			enabled: true,
+			className: "nginx",
+			tlsSecret: "fixture-tls",
+		},
+		certificates: [
+			{
+				name: "fixture-tls",
+				secretName: "fixture-tls",
+				dnsNames: [host],
+				clusterIssuer: "fixture",
+			},
+		],
+	};
+	const certificateFile = "environments/p1/certificate.json";
+	f.config(certificateFile, certificate);
+	f.material("secrets.json", {
+		items: {
+			"db-app": { keys: { url: "app-url" } },
+			"db-admin": { keys: { password: "admin-password" } },
+		},
+	});
+	f.material("app-url", dbUrl);
+	f.material("admin-password", "fixture-admin-password");
+	const helm = (args) =>
+		execFileSync("helm", args, {
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+	const branch = "historical-preview";
+	const eventFile = f.config("event.json", {
+		inputs: { slot: "p1", branch, source_sha: sha },
+	});
+	const releaseFile = f.config("release.json", {
+		...f.release,
+		source: { ...f.release.source, branch },
+	});
+	const provenance = updateSlot("values", f.namespace, "agent-infra", {
+		GITHUB_WORKFLOW_REF:
+			"AgoraIO-Extensions/agent-infra/.github/workflows/deploy-preview.yml@refs/heads/main",
+		GITHUB_REPOSITORY: "AgoraIO-Extensions/agent-infra",
+		GITHUB_REF: "refs/heads/main",
+		GITHUB_REF_PROTECTED: "true",
+		GITHUB_EVENT_NAME: "workflow_dispatch",
+		GITHUB_RUN_ID: "42",
+		GITHUB_RUN_ATTEMPT: "1",
+		GITHUB_EVENT_PATH: eventFile,
+		AGENT_INFRA_RELEASE_FILE: releaseFile,
+		AGENT_INFRA_KUBECONFIG: "fixture",
+	});
+	assert.equal(Object.hasOwn(provenance.previewSlot, "slot"), false);
+	const render = () =>
+		renderPreviewChart({
+			slot: f.slot,
+			release: f.release,
+			chart,
+			work: f.root,
+			ingressClassName: "nginx",
+			skillHubEnabled: false,
+			provenance,
+			kube: () => JSON.stringify({ serverVersion: { gitVersion: "v1.36.0" } }),
+			helm,
+		});
+	const rendered = await render();
+	const assertInvalid = (broken) =>
+		assert.rejects(
+			previewSingleAgentRelease(
+				f.slot,
+				broken,
+				helm,
+				() => assert.fail("Unapproved database write"),
+				false,
+			),
+			/PREVIEW_SINGLE_AGENT_RELEASE_INVALID/u,
+		);
+	// A higher precedence private overlay reaches the actual Helm mount.
+	const replacedTarget = Buffer.from(
+		JSON.stringify({
+			...record.binding.target,
+			agentId: "another-fixture-agent",
+		}),
+	).toString("base64");
+	for (const configuration of [
+		{ api: { "standard-template-target.json": replacedTarget } },
+		{ api: { "standard-template-release.json": replacedTarget } },
+		{ enabled: false },
+	]) {
+		f.config(certificateFile, { ...certificate, configuration });
+		await assertInvalid(await render());
+	}
+	f.config(certificateFile, {
+		...certificate,
+		deploymentRelease: { source: { sha: "f".repeat(40), previewSlot: "p1" } },
+	});
+	await assert.rejects(render(), /PREVIEW_CHART_INPUT_INVALID/u);
+	f.config(certificateFile, certificate);
+
+	for (const invalidUrl of [
+		dbUrl.replace(f.namespace, "agent-infra-preview-p5"),
+		dbUrl.replace("agent-infra-postgres", "another-service"),
+		dbUrl.replace(":5432/", ":5433/"),
+		dbUrl.replace(":5432/", ":5432,another-service:5432/"),
+		dbUrl.replace(database, "%70latform"),
+		dbUrl + "&host=foreign.example",
+		dbUrl + "&sslmode=disable",
+		dbUrl + "&options=-csearch_path%3Dpublic",
+	]) {
+		const broken = structuredClone(rendered);
+		const bytes = Buffer.from(invalidUrl).toString("base64");
+		broken.values.values.chartSecrets.items["db-app"].data.url = bytes;
+		broken.documents.find(
+			(object) => object.kind === "Secret" && object.metadata.name === "db-app",
+		).data.url = bytes;
+		await assertInvalid(broken);
+	}
+	for (const mutate of [
+		(item) => {
+			const api = item.documents.find(
+				(object) =>
+					object.kind === "Deployment" &&
+					object.metadata.name === "agent-infra-api",
+			);
+			const name = api.spec.template.spec.volumes.find(
+				(volume) => volume.name === "api-configuration",
+			).secret.secretName;
+			item.documents.find((object) => object.metadata.name === name).data[
+				"standard-template-target.json"
+			] = "ZGlmZmVyZW50";
+		},
+		(item) => {
+			const api = item.documents.find(
+				(object) =>
+					object.kind === "Deployment" &&
+					object.metadata.name === "agent-infra-api",
+			);
+			const volume = api.spec.template.spec.volumes.find(
+				(volume) => volume.name === "api-configuration",
+			);
+			volume.secret.items = [
+				{ key: "configuration.mjs", path: "configuration.mjs" },
+			];
+		},
+		(item) => {
+			item.documents.find(
+				(object) =>
+					object.kind === "Service" &&
+					object.metadata.name === "agent-infra-postgres",
+			).spec.ports[0].port = 5433;
+		},
+		(item) => {
+			item.documents.find(
+				(object) =>
+					object.kind === "Secret" && object.metadata.name === "db-app",
+			).data.url = "ZGlmZmVyZW50";
+		},
+		(item) => {
+			item.documents.find(
+				(object) =>
+					object.kind === "Secret" && object.metadata.name === "db-app",
+			).metadata.namespace = "agent-infra-preview-p5";
+		},
+		(item) => {
+			item.documents
+				.find(
+					(object) =>
+						object.kind === "Deployment" &&
+						object.metadata.name === "agent-infra-worker",
+				)
+				.spec.template.spec.containers.find(
+					(container) => container.name === "platform-worker",
+				)
+				.env.find(
+					(variable) => variable.name === "PLATFORM_DATABASE_URL",
+				).valueFrom.secretKeyRef.name = "db-admin";
+		},
+		(item) => {
+			item.documents
+				.find(
+					(object) =>
+						object.kind === "StatefulSet" &&
+						object.metadata.name === "agent-infra-postgres",
+				)
+				.spec.template.spec.containers.find(
+					(container) => container.name === "postgres",
+				)
+				.env.find((variable) => variable.name === "POSTGRES_USER").value =
+				"admin;bad";
+		},
+	]) {
+		const broken = structuredClone(rendered);
+		mutate(broken);
+		await assertInvalid(broken);
+	}
+	let revision = 2;
+	let manifest = rendered.manifest;
+	let values = {
+		...provenance,
+		...rendered.values.values,
+		configuration: { ...rendered.values.values.configuration, enabled: true },
+		postgres: {
+			...rendered.values.values.postgres,
+			enabled: true,
+			adminUser: admin,
+			adminSecret: "db-admin",
+		},
+		chartSecrets: { ...rendered.values.values.chartSecrets, enabled: true },
+		secrets: { database: "db-app" },
+	};
+	const readRelease = (args) => {
+		if (args[0] === "history")
+			return JSON.stringify([{ status: "deployed", revision }]);
+		assert.equal(args[args.indexOf("--revision") + 1], String(revision));
+		if (args[1] === "manifest") return manifest;
+		assert.equal(args[1], "values");
+		return JSON.stringify(values);
+	};
+	const commands = [];
+	const kubectl = (args, sql) => {
+		commands.push(args);
+		assert.match(sql, /COMMIT;/u);
+		return "";
+	};
+	const publication = await previewSingleAgentRelease(
+		f.slot,
+		rendered,
+		readRelease,
+		kubectl,
+		false,
+	);
+	publication.verifyRender(rendered);
+	publication.prepare(true);
+	publication.publish();
+	assert.equal(commands.length, 1);
+	const [command] = commands;
+	assert.deepEqual(command.slice(0, 7), [
+		"-n",
+		f.namespace,
+		"exec",
+		"-i",
+		"agent-infra-postgres-0",
+		"-c",
+		"postgres",
+	]);
+	assert.equal(command[command.indexOf("-h") + 1], "/var/run/postgresql");
+	assert.equal(command[command.indexOf("-U") + 1], admin);
+	assert.equal(command[command.indexOf("-d") + 1], database);
+	assert.ok(command.includes("application_role=" + role));
+	assert.ok(command.includes("release_record=" + JSON.stringify(record)));
+	assert.ok(!command.some((argument) => argument.includes("fixture-password")));
+	const replacement = await previewSingleAgentRelease(
+		f.slot,
+		rendered,
+		readRelease,
+		kubectl,
+		true,
+	);
+	replacement.prepare(false);
+	assert.ok(
+		commands
+			.at(-1)
+			.includes(
+				"expected_registration=" +
+					JSON.stringify({ sourceSha: sha, target: record.binding.target }),
+			),
+	);
+	revision = 3;
+	replacement.publish();
+	assert.equal(commands.length, 3);
+	const history = (args) =>
+		args[0] === "history"
+			? JSON.stringify([{ status: "deployed", revision: 2 }])
+			: readRelease(args);
+	revision = 2;
+	for (const recoverable of [true, false]) {
+		const observed = [];
+		const recovering = await previewSingleAgentRelease(
+			f.slot,
+			rendered,
+			history,
+			(args) => {
+				observed.push(args);
+				if (args.includes("read_only=off") || !recoverable)
+					throw Error("unknown result");
+				return "";
+			},
+			false,
+		);
+		recovering.prepare(true);
+		if (recoverable) recovering.publish();
+		else
+			assert.throws(
+				() => recovering.publish(),
+				/PREVIEW_SINGLE_AGENT_RELEASE_INVALID/u,
+			);
+		assert.equal(observed.length, 2);
+		assert.ok(observed[0].includes("read_only=off"));
+		assert.ok(observed[1].includes("read_only=on"));
+		assert.ok(
+			observed.every((args) =>
+				args.includes("release_record=" + JSON.stringify(record)),
+			),
+		);
+	}
+	unlinkSync(operatorPath);
+	const removed = await render();
+	assert.equal(
+		removed.values.values.configuration.api["standard-template-target.json"],
+		undefined,
+	);
+	const originalManifest = manifest;
+	manifest = manifest.replace(
+		rendered.values.values.configuration.api["standard-template-target.json"],
+		replacedTarget,
+	);
+	await assert.rejects(
+		previewSingleAgentRelease(
+			f.slot,
+			removed,
+			readRelease,
+			() => assert.fail("An inconsistent previous mount cannot be revoked"),
+			true,
+		),
+		/PREVIEW_SINGLE_AGENT_RELEASE_INVALID/u,
+	);
+	manifest = originalManifest;
+	f.config(certificateFile, {
+		...certificate,
+		configuration: { api: { "standard-template-target.json": replacedTarget } },
+	});
+	const invalidRemoval = await render();
+	await assert.rejects(
+		previewSingleAgentRelease(
+			f.slot,
+			invalidRemoval,
+			readRelease,
+			() =>
+				assert.fail("An inconsistent removal cannot revoke the registration"),
+			true,
+		),
+		/PREVIEW_SINGLE_AGENT_RELEASE_INVALID/u,
+	);
+	f.config(certificateFile, certificate);
+
+	const databaseOnly = helm([
+		"template",
+		"agent-infra",
+		chart,
+		...rendered.args,
+		"--set",
+		"bootstrap.databaseOnly=true",
+	]);
+	const originalValues = values;
+	manifest = databaseOnly;
+	values = { ...originalValues, bootstrap: { databaseOnly: true } };
+	revision = 1;
+	const stageRemoval = await previewSingleAgentRelease(
+		f.slot,
+		removed,
+		readRelease,
+		kubectl,
+		true,
+	);
+	stageRemoval.prepare(false);
+	assert.equal(commands.length, 3);
+	manifest = removed.manifest;
+	values = { ...originalValues, configuration: { enabled: true, api: {} } };
+	revision = 2;
+	stageRemoval.publish();
+	assert.equal(commands.length, 3);
+	manifest = databaseOnly;
+	values = { ...originalValues, bootstrap: { databaseOnly: true } };
+	revision = 1;
+	writeFileSync(operatorPath, JSON.stringify(record), { mode: 0o600 });
+	const stageRetry = await previewSingleAgentRelease(
+		f.slot,
+		rendered,
+		readRelease,
+		kubectl,
+		true,
+	);
+	stageRetry.prepare(false);
+	assert.equal(commands.length, 3);
+	manifest = rendered.manifest;
+	values = originalValues;
+	revision = 2;
+	stageRetry.publish();
+	assert.equal(commands.length, 4);
+	unlinkSync(operatorPath);
+	const originalProvenance = values.previewSlot;
+	values = { ...values, previewSlot: { ...originalProvenance, slot: "p2" } };
+	await assert.rejects(
+		previewSingleAgentRelease(
+			f.slot,
+			removed,
+			readRelease,
+			() => assert.fail("A different slot cannot be revoked"),
+			true,
+		),
+		/PREVIEW_SINGLE_AGENT_RELEASE_INVALID/u,
+	);
+	values = { ...values, previewSlot: originalProvenance };
+	const cleanup = await previewSingleAgentRelease(
+		f.slot,
+		removed,
+		readRelease,
+		kubectl,
+		true,
+	);
+	cleanup.prepare(false);
+	assert.ok(commands.at(-1).includes("release_record=null"));
+	assert.ok(
+		commands
+			.at(-1)
+			.includes(
+				"expected_registration=" +
+					JSON.stringify({ sourceSha: sha, target: record.binding.target }),
+			),
+	);
+	values = {
+		...values,
+		configuration: { ...removed.values.values.configuration, enabled: true },
+	};
+	manifest = removed.manifest;
+	revision = 3;
+	cleanup.publish();
+	assert.equal(commands.length, 5);
+});
 
 test("render rejects a Claude Paseo candidate for another installation", async (t) => {
 	const f = fixture(t, "p2");

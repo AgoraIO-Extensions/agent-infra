@@ -116,12 +116,14 @@ export async function verifyPreviewSlotMaterial(slot: PreviewInstallationSlot, m
 const materialProjection = `{{- $v := .Values -}}
 {{- $browserFiles := list "browser-conformance-candidate.json" "browser-deployment-release.json" -}}
 {{- $privateBrowserFiles := or (hasKey $v.configuration.api (index $browserFiles 0)) (hasKey $v.configuration.api (index $browserFiles 1)) (hasKey $v.configuration.worker (index $browserFiles 0)) (hasKey $v.configuration.worker (index $browserFiles 1)) -}}
+{{- $singleAgentFiles := list "standard-template-target.json" "standard-template-release.json" -}}
+{{- $privateSingleAgentFiles := or (hasKey $v.configuration.api (index $singleAgentFiles 0)) (hasKey $v.configuration.api (index $singleAgentFiles 1)) -}}
 apiVersion: v1
 kind: ConfigMap
 metadata: {name: preview-material}
 data:
   values: {{ dict "origin" $v.publicOrigin "ingress" $v.ingress "loginMode" $v.platformWeb.loginMode
-    "chartSecrets" $v.chartSecrets.enabled "configuration" $v.configuration.enabled "secrets" $v.secrets "privateBrowserFiles" $privateBrowserFiles
+    "chartSecrets" $v.chartSecrets.enabled "configuration" $v.configuration.enabled "secrets" $v.secrets "privateBrowserFiles" $privateBrowserFiles "privateSingleAgentFiles" $privateSingleAgentFiles
     "postgres" (pick $v.postgres "enabled" "adminSecret" "initializationSecret" "adminUser") "postgresImage" $v.images.postgres
     "skillHub" $v.skillHub.enabled "storage" (pick $v.skillHub.objectStorage "enabled" "secretName" "accessKeyKey" "secretKeyKey") "files" $v.files
     "oidc" $v.platformApi.oidcClientSecretRef "callback" $v.platformApi.connectionSystemAccess.oauthCallbackUrl
@@ -170,6 +172,7 @@ export async function verifyPreviewMaterialProjection(
 		const ingressClassName = values.ingress?.className;
 		assert(typeof ingressClassName === "string" && ingressClassName.length <= 253 &&
 			ingressClassName.split(".").every(part => label.test(part)));
+		assert(!values.privateSingleAgentFiles && !Object.hasOwn(certificate, "deploymentRelease"));
 		assert(values.origin === origin && values.ingress?.enabled === true && values.ingress?.host === host &&
 			values.ingress.tlsSecret === certificate.ingress.tlsSecret &&
 			values.chartSecrets === true && values.configuration === true && (selected === "p1" || !values.privateBrowserFiles) && typeof values.wecom === "boolean" && values.loginMode === "oidc");

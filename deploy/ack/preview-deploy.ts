@@ -18,7 +18,7 @@ import { projectPreviewDeployMaterials } from "./preview-deploy-materials.ts";
 import { previewPiCheckpointSelection } from "./pi-checkpoint-pod-loss.ts";
 import { readInputs, slotKubeconfig } from "./preview-deployment-inputs.ts";
 import { destroyPreviewInstallation } from "./preview-destroy.ts";
-import { installedPreviewImages, loadPreviewLane, observeDestroyTarget, persistPreviewMaterial, preparePreviewDeployment, preparePreviewDestroy, restorePreviewMaterial } from "./preview-installation.ts";
+import { installedPreviewImages, loadPreviewLane, observeDestroyTarget, persistPreviewMaterial, preparePreviewDeployment, preparePreviewDestroy, previewReadyReplacement, restorePreviewMaterial } from "./preview-installation.ts";
 import { previewReplacementRecord, type PreviewReplacement } from "./preview-replacement.ts";
 import { previewRecoveryTarget, type PreviewRecoveryTarget } from "./preview-recovery-input.ts";
 import { admitPreviewRecovery } from "./preview-recovery.ts";
@@ -460,10 +460,6 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 				assert(receipt.outcome.passed, "PREVIEW_ACCEPT_FAILED");
 			} else {
 				writeRelease(releaseFile, original.PREVIEW_RELEASE ?? "", inputs.branch, inputs.sourceSha, lane.images, inputs.slot);
-				if (resumePreparation) {
-					prepareReplacement(resumePreparation);
-					return;
-				}
 				const app = selectPreviewAppSource(inputs.sourceSha, checkout, work, original);
 				env.AGENT_INFRA_CHART_DIR = join(app.root, "deploy/ack/chart");
 				env.AGENT_INFRA_SOURCE_WORKTREE = app.root;
@@ -482,7 +478,10 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 				validatePreviewRoleBindings(slot, kube);
 				const { verifyPreviewSlotMaterial, verifyPreviewMaterialProjection } = await import(pathToFileURL(join(checkout, "deploy/ack/preview-material.ts")).href);
 				const { verifyPreviewPullImages } = await import(pathToFileURL(join(checkout, "deploy/ack/preview-registry-pull.ts")).href);
+				const auditProjection = logsReady;
+				logsReady = false;
 				const approved = await verifyPreviewMaterialProjection(slot, env.AGENT_INFRA_CHART_DIR, work, helm);
+				logsReady = auditProjection;
 				await verifyPreviewSlotMaterial(slot, approved.messagingEnabled);
 				appendFileSync(fd, "check release images\n");
 				await verifyPreviewPullImages(slot, target, { postgresImage: approved.postgresImage });
@@ -605,7 +604,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 					return;
 				}
 				assert(!expiredCandidateScopeSha256, "PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID");
-				if (before.state !== "deployed" && !continuedUid) {
+				if (before.state !== "deployed" && !continuedUid && !resumePreparation) {
 					const live = readNamespace();
 					if (live?.annotations?.[annotation("previous-uid")] && live.annotations[annotation("prepared-source")]) {
 						const ready = live.labels?.["agent-infra.agora.io/preview-status"] === "ready";
@@ -620,6 +619,41 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 				assertEvidenceCurrent();
 				checkCandidate();
 				if (browserSite) assert(precheckBrowserSite(browserSite, inputs.branch, inputs.replace, kube) === fixtureUid, "PREVIEW_BROWSER_SITE_INVALID");
+				const { hasPreviewSingleAgentInput, readInstalledPreviewSingleAgentRelease, previewSingleAgentRelease }:
+					typeof import("./preview-single-agent.ts") = await import(pathToFileURL(join(checkout, "deploy/ack/preview-single-agent.ts")).href);
+				const lookupCreatorBranch = (runId: string, attempt: string) => bootstrapBranchHash(runId, attempt, original, undefined, inputs.slot);
+				const liveBeforeWrite = readNamespace();
+				const auditFailureLogs = logsReady;
+				logsReady = false;
+				const ready = liveBeforeWrite?.labels?.["agent-infra.agora.io/preview-status"] === "ready";
+				const currentRelease = ready ? readInstalledPreviewSingleAgentRelease(slot, helm) : undefined;
+				const nextSingleAgent = hasPreviewSingleAgentInput(slot);
+				let checkedMaterials: ReturnType<typeof restorePreviewMaterial> | undefined;
+				if (currentRelease?.hasTemporaryTarget || nextSingleAgent) {
+					// This render is local. Keep the original material projection for the subsequent persistence step.
+					const uid = liveBeforeWrite?.uid;
+					const replacing = ready && inputs.replace &&
+						previewReadyReplacement(slot, liveBeforeWrite, inputs.branch, before, writer, lookupCreatorBranch);
+					const { renderPreviewChart }: typeof import("./preview-chart.ts") =
+						await import(pathToFileURL(join(checkout, "deploy/ack/preview-chart.ts")).href);
+					const useInstalled = ready && !replacing && !resumePreparation;
+					if (useInstalled) checkedMaterials = restorePreviewMaterial(slot, uid);
+					const preview = await renderPreviewChart({
+						slot, release: target, chart: env.AGENT_INFRA_CHART_DIR!, work,
+						ingressClassName: approved.ingressClassName, skillHubEnabled: approved.skillHubEnabled,
+						postgresInitializationSecret: approved.postgresInitializationSecret,
+						options: useInstalled ? { pending: true, expectedUid: uid } : { pending: true, beforeNamespaceBinding: true },
+						kube, helm,
+					});
+					await previewSingleAgentRelease(slot, preview, helm, kube, currentRelease?.installed, replacing);
+					assert(isDeepStrictEqual(liveBeforeWrite, readNamespace()), "PREVIEW_INSTALLATION_NAMESPACE_CHANGED");
+					assertMaterialsCurrent?.();
+				}
+				logsReady = auditFailureLogs;
+				if (resumePreparation) {
+					prepareReplacement(resumePreparation);
+					return;
+				}
 				let replacement: PreviewReplacement | undefined;
 				const expectedUid = preparePreviewDeployment(slot, inputs.branch, before, inputs.replace, writer, uid => {
 					assertMaterialsCurrent?.();
@@ -628,7 +662,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 					replacement = record.reserve({ slot: inputs.slot, namespace, oldUid: uid, installationId: installed.installationId,
 						branchSha256: branchHash(inputs.branch), sourceSha: inputs.sourceSha, ...writer });
 					destroy(uid);
-				}, (runId, attempt) => bootstrapBranchHash(runId, attempt, original, undefined, inputs.slot), fixtureUid ?? claudePaseo?.claudePaseo.namespaceUid, admitted, Boolean(claudePaseo));
+				}, lookupCreatorBranch, fixtureUid ?? claudePaseo?.claudePaseo.namespaceUid, admitted, Boolean(claudePaseo));
 				if (replacement) {
 					prepareReplacement(replacement);
 					return;
@@ -637,7 +671,8 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 				network ??= networkPolicyEnvironment(laneRoot, inputs.slot);
 				Object.assign(env, network);
 				assertEvidenceCurrent();
-				const prepared = restorePreviewMaterial(slot, expectedUid);
+				assert(!checkedMaterials || expectedUid === liveBeforeWrite?.uid, "PREVIEW_INSTALLATION_NAMESPACE_CHANGED");
+				const prepared = checkedMaterials ?? restorePreviewMaterial(slot, expectedUid);
 				appendFileSync(fd, "bootstrap\n");
 				assertMaterialsCurrent?.();
 				const recheckRecovery = recovery && admitted ? () => {
