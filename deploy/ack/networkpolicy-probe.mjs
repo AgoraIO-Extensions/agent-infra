@@ -922,7 +922,7 @@ async function inputs(namespace, kubectl, command) {
 	}
 	const platformSessionAdmission = readPlatformSessionAdmissionV1(renderedManifest, namespace, kubectl);
 	const target = renderedWorkloadPlacementV1(renderedManifest, namespace, platformSessionAdmission);
-	const atomicPeer = atomicRolloutPeerV1(peerManifest, namespace);
+	const atomicPeer = atomicRolloutPeerV1(peerManifest, namespace, kubectl);
 	const workerSource = readProductionProbeWorkerSourceV1(namespace, target, atomicPeer, command);
 	const derived = await deriveNetworkPolicyDeploymentConfigV1({
 		bootstrapInputsFile: process.env.ACK_BOOTSTRAP_INPUTS_FILE,

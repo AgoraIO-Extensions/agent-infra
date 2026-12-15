@@ -6007,6 +6007,75 @@ test("an ACS Session upgrade binds an ECI recovery revision before protected dep
 	}
 });
 
+test("an ACS Session config-only deploy binds capacity with platform-managed admission", (t) => {
+	const managed = sessionHistorySnapshot("acs");
+	const platform = sessionHistorySnapshot("acs", {
+		manageAdmissionPolicy: false,
+	});
+	const live = parseAllDocuments(managed.manifest)
+		.map((document) => document.toJS())
+		.filter((object) =>
+			[
+				"agent-infra-session-eci",
+				"agent-infra-session-network-compute",
+			].includes(object?.metadata?.name),
+		);
+	assert.equal(live.length, 4);
+	for (const [index, object] of live.entries()) {
+		Object.assign(object.metadata, {
+			labels: { "app.kubernetes.io/managed-by": "Helm" },
+			annotations: {
+				"meta.helm.sh/release-name": "agent-infra",
+				"meta.helm.sh/release-namespace": "agent-infra",
+			},
+			uid: `11111111-1111-4111-8111-11111111111${index}`,
+			generation: 2,
+		});
+		object.status = { observedGeneration: 2 };
+	}
+	const h = harness({
+		rollbackHistory: { 111: platform, 112: platform },
+		historyManifest: platform.manifest,
+		platformSessionAdmission: live,
+		capacity: Buffer.from(
+			platform.values.configuration.worker["session-capacity.json"],
+			"base64",
+		).toString("utf8"),
+		acsSession: true,
+		preflightArchiveCompute: "acs",
+	});
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "deploy" }),
+		0,
+		h.receipt().error,
+	);
+	assert.equal(h.receipt().sessionRecovery.revision, 112);
+	assert.ok(
+		h
+			.receipt()
+			.sessionRecovery.writes.every(
+				(item) => item.kind === "Secret" || item.kind === "Deployment",
+			),
+	);
+	const apply = {
+		...deployApply,
+		DEPLOY_COMMAND: "deploy",
+		PLANNED_SESSION_RECOVERY: h.receipt().sessionRecovery.binding,
+		PLANNED_RELEASE: h.output().match(/^release_identity=(.+)$/mu)[1],
+	};
+	const path = join(
+		h.root,
+		"platform-validatingadmissionpolicies-agent-infra-session-network-compute.json",
+	);
+	const policy = JSON.parse(readFileSync(path, "utf8"));
+	policy.metadata.uid = "22222222-2222-4222-8222-222222222222";
+	writeFileSync(path, JSON.stringify(policy));
+	assert.equal(h.run("apply", apply), 1);
+	assert.match(h.receipt().error, /DEPLOY_SESSION_RECOVERY_MOVED/u);
+	assert.ok(!h.calls().includes("deploy.sh prod deploy"));
+});
+
 test("protected rollback reads the restored admission and the actual Worker capacity mount", (t) => {
 	const inputs = { DEPLOY_COMMAND: "rollback", DEPLOY_REVISION: "111" };
 	const rollbackHistory = {

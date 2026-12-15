@@ -1970,6 +1970,229 @@ else if (a[0] !== "diff" || !a.includes("--quiet")) process.exit(1);
 		receipt.workerPlacementSource.renderedManifestSha256,
 		createHash("sha256").update(mixedManifest).digest("hex"),
 	);
+	const placementValues = {
+		agentWorkloadScheduling: { enabled: true, legacyUnplaced: "reject" },
+		sessionRuntimeScheduling: { enabled: true, compute: "acs" },
+	};
+	const productionPlatform = renderAckChart(placementValues);
+	assert.equal(productionPlatform.status, 0, productionPlatform.stderr);
+	const platformDocuments = parseAllDocuments(productionPlatform.stdout)
+		.map((doc) => doc.toJS())
+		.filter(Boolean);
+	const platformAdmissionNames = new Set([
+		"agent-infra-session-eci",
+		"agent-infra-session-network-compute",
+	]);
+	const livePlatformAdmission = {};
+	for (const object of platformDocuments.filter((doc) =>
+		platformAdmissionNames.has(doc.metadata.name),
+	)) {
+		Object.assign(object.metadata, {
+			labels: { "app.kubernetes.io/managed-by": "Helm" },
+			annotations: {
+				"meta.helm.sh/release-name": "agent-infra",
+				"meta.helm.sh/release-namespace": "agent-infra",
+			},
+			uid: uid(Object.keys(livePlatformAdmission).length + 70),
+			generation: 1,
+		});
+		object.status = { observedGeneration: 1 };
+		const match = object.spec.matchConstraints ?? object.spec.matchResources;
+		match.matchPolicy = "Equivalent";
+		for (const rule of match.resourceRules ?? []) rule.scope = "*";
+		livePlatformAdmission[
+			object.kind.toLowerCase().replace(/policy$/, "policie") +
+				"s/" +
+				object.metadata.name
+		] = object;
+	}
+	assert.equal(Object.keys(livePlatformAdmission).length, 4);
+	const workerContainer = (docs) =>
+		docs
+			.find(
+				(doc) =>
+					doc.kind === "Deployment" &&
+					doc.metadata.name === "agent-infra-worker",
+			)
+			.spec.template.spec.containers.find(
+				(container) => container.name === "platform-worker",
+			);
+	const sample = parseAllDocuments(
+		f.renderedManifest.replace(image, publishedImage),
+	)
+		.map((doc) => doc.toJS())
+		.filter((doc) => !platformAdmissionNames.has(doc.metadata.name));
+	const worker = workerContainer(sample);
+	worker.env = worker.env.filter((entry) => !entry.name.endsWith("_PLACEMENT"));
+	worker.env.push(
+		...workerContainer(platformDocuments).env.filter((entry) =>
+			entry.name.endsWith("_PLACEMENT"),
+		),
+	);
+	const toManifest = (documents) =>
+		documents.map((doc) => stringify(doc)).join("---\n");
+	const configuration = {
+		kind: "Secret",
+		metadata: { name: "np-gate-worker-config" },
+		stringData: {
+			"configuration.mjs": workerConfigurationSource(f.deploymentConfig),
+		},
+	};
+	const unmanagedPlatform = toManifest([...sample, configuration]);
+	const managedPlatform = toManifest([
+		...sample,
+		configuration,
+		...Object.values(livePlatformAdmission),
+	]);
+	const platformEvidence = join(directory, "platform-evidence.json");
+	const platformMixed = structuredClone(mixed);
+	platformMixed.placement.computes = { agent: "eci", session: "acs" };
+	platformMixed.placement.selectorSha256 = placementSelectorSha256V1(
+		"amd64",
+		platformMixed.placement.computes,
+	);
+	await writeFile(platformEvidence, JSON.stringify(platformMixed));
+	await writeFile(renderedFile, unmanagedPlatform);
+	await writeFile(peerFile, managedPlatform);
+	const platformEnv = {
+		...rolloutEnv,
+		...peerEnv,
+		ACK_NETWORKPOLICY_EVIDENCE_FILE: platformEvidence,
+		KUBECTL_BIN: await stub(false, livePlatformAdmission),
+	};
+	const platformResult = rollout(platformEnv);
+	assert.equal(platformResult.status, 0, platformResult.stderr);
+	const platformReceipt = JSON.parse(platformResult.stdout);
+	assert.deepEqual(platformReceipt.sessionRecoveryComputes, ["eci", "acs"]);
+	assert.equal(
+		platformReceipt.workerPlacementSource.renderedManifestSha256,
+		digest(unmanagedPlatform),
+	);
+	assert.equal(
+		platformReceipt.atomicPeerManifestSha256,
+		digest(managedPlatform),
+	);
+	const placementFailure = "SESSION_PLACEMENT_UNPROVEN";
+	const mutation = "mutatingadmissionpolicies/agent-infra-session-eci";
+	const binding = "mutatingadmissionpolicybindings/agent-infra-session-eci";
+	const validation =
+		"validatingadmissionpolicies/agent-infra-session-network-compute";
+	for (const change of [
+		(live) => {
+			delete live[binding];
+		},
+		(live) => {
+			live[mutation].metadata.uid = "unproven";
+		},
+		(live) => {
+			live[binding].metadata.annotations["meta.helm.sh/release-namespace"] =
+				"foreign";
+		},
+		(live) => {
+			live[binding].spec.matchResources.namespaceSelector.matchLabels[
+				"kubernetes.io/metadata.name"
+			] = "foreign";
+		},
+		(live) => {
+			live[mutation].spec.matchConstraints.objectSelector.matchLabels = {};
+		},
+		(live) => {
+			live[mutation].spec.mutations[0].jsonPatch.expression = "[]";
+		},
+		(live) => {
+			live[validation].spec.validations[0].reason = "Invalid";
+		},
+		(live) => {
+			const rule = live[validation].spec.validations[0];
+			rule.expression = rule.expression.replace('["eci","acs"]', '["eci"]');
+		},
+	]) {
+		const live = structuredClone(livePlatformAdmission);
+		change(live);
+		assert.equal(
+			code(rollout({ ...platformEnv, KUBECTL_BIN: await stub(false, live) })),
+			placementFailure,
+			change.toString(),
+		);
+	}
+	await stub(false, livePlatformAdmission);
+	const mismatchedPeer = structuredClone(sample);
+	const peerWorker = workerContainer(mismatchedPeer);
+	peerWorker.env = peerWorker.env.filter(
+		(entry) => entry.name !== "AGENT_INFRA_SESSION_RUNTIME_PLACEMENT",
+	);
+	await writeFile(peerFile, toManifest([...mismatchedPeer, configuration]));
+	assert.equal(code(rollout(platformEnv)), placementFailure);
+	// A stored release with its platform-owned objects removed must resolve
+	// the same independent specs and still check its own configuration.
+	const strippedPeer = unmanagedPlatform + "# retained recovery revision\n";
+	await writeFile(peerFile, strippedPeer);
+	const withStrippedPeer = rollout(platformEnv);
+	assert.equal(withStrippedPeer.status, 0, withStrippedPeer.stderr);
+	assert.equal(
+		JSON.parse(withStrippedPeer.stdout).atomicPeerManifestSha256,
+		digest(strippedPeer),
+	);
+	const missingCoverage = structuredClone(platformMixed);
+	missingCoverage.probes.pop();
+	const changedEvidence = join(directory, "changed-platform-evidence.json");
+	assert.equal(
+		code(rollout({ ...platformEnv, AGENT_INFRA_RELEASE_FILE: "" })),
+		"ACS_WORKER_SOURCE_UNPROVEN",
+	);
+	for (const [evidence, expected] of [
+		[missingCoverage, "CANDIDATE_NODE_UNPROBED"],
+		[
+			{
+				...platformMixed,
+				namespace: { ...platformMixed.namespace, uid: uid(90) },
+			},
+			"EVIDENCE_SCOPE_MISMATCH",
+		],
+		[
+			{
+				...platformMixed,
+				placement: {
+					...platformMixed.placement,
+					selectorSha256: "a".repeat(64),
+				},
+			},
+			"PLACEMENT_SELECTOR_MISMATCH",
+		],
+		[
+			{ ...platformMixed, expiresAt: at(0), observedAt: at(20) },
+			"EVIDENCE_EXPIRED",
+		],
+	]) {
+		await writeFile(changedEvidence, JSON.stringify(evidence));
+		assert.equal(
+			code(
+				rollout({
+					...platformEnv,
+					ACK_NETWORKPOLICY_EVIDENCE_FILE: changedEvidence,
+				}),
+			),
+			expected,
+		);
+	}
+	const changedConfig = structuredClone(f.deploymentConfig);
+	changedConfig.egress.modelEgress[0].port = 8443;
+	await writeFile(
+		peerFile,
+		toManifest([
+			...sample,
+			{
+				...configuration,
+				stringData: {
+					"configuration.mjs": workerConfigurationSource(changedConfig),
+				},
+			},
+		]),
+	);
+	assert.equal(
+		code(rollout(platformEnv)),
+		"ACS_WORKER_NETWORK_TEMPLATE_MISMATCH",
+	);
 	// No live Worker yet: the bounded --atomic operation can still run both candidates.
 	const mountConfig = (manifest, config) =>
 		manifest +

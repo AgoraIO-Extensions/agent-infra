@@ -34,7 +34,7 @@ function resources(manifest: string) {
 const sha256 = (bytes: Uint8Array | string) => createHash("sha256").update(bytes).digest("hex");
 
 /** Use the image and capacity inputs the stored Deployment actually mounts. */
-export function sessionRecoveryDeployment(manifest: string, namespace: string) {
+export function sessionRecoveryDeployment(manifest: string, namespace: string, kubectl?: (args: string[]) => string) {
 	const documents = resources(manifest);
 	const workers = documents.filter(doc => doc.kind === "Deployment" && doc.metadata.name === "agent-infra-worker");
 	if (workers.length === 0) return;
@@ -43,11 +43,21 @@ export function sessionRecoveryDeployment(manifest: string, namespace: string) {
 	const placement = codexAcsPlacementV1(worker, namespace);
 	const session = (placement?.session ?? "eci") as "eci" | "acs";
 	const agent = (placement?.agent ?? "eci") as "eci" | "acs";
-	const admission = admittedSessionComputes(documents, namespace);
+	let admission = admittedSessionComputes(documents, namespace);
+	let platformAdmissionSha256: string | undefined;
+	if (!admission && kubectl && namespace === "agent-infra" && agent === "eci" && session === "acs") {
+		const installed = readPlatformSessionAdmissionV1(manifest, namespace, kubectl);
+		const policy = installed?.find((item: any) => item.kind === "ValidatingAdmissionPolicy");
+		assert(policy?.metadata.generation && policy.status?.observedGeneration === policy.metadata.generation &&
+			!policy.status?.typeChecking?.expressionWarnings?.length, "SESSION_PLACEMENT_UNPROVEN");
+		admission = observedSessionComputes(installed, namespace);
+		assert.deepEqual(admission, ["eci", "acs"], "SESSION_PLACEMENT_UNPROVEN");
+		platformAdmissionSha256 = sha256(JSON.stringify(installed.map((item: any) => item.metadata.uid)));
+	}
 	const writes = documents.filter(doc => [
 		"ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding",
 	].includes(doc.kind) && doc.metadata?.name === namespace + computePolicy);
-	return { documents, worker, agent, session, admission, writes };
+	return { documents, worker, agent, session, admission, writes, platformAdmissionSha256 };
 }
 
 type SessionDeployment = NonNullable<ReturnType<typeof sessionRecoveryDeployment>>;
@@ -176,8 +186,9 @@ export function approvedSdkSessionRecoveryCapacity(
 export function storedSdkSessionRecovery(
 	manifest: string, values: { deploymentPreflightResults?: string }, namespace: string, release: ImmutableRelease,
 	verifyAdoption: VerifySdkSessionRecoveryAdoption,
+	kubectl?: (args: string[]) => string,
 ) {
-	const deployment = sessionRecoveryDeployment(manifest, namespace);
+	const deployment = sessionRecoveryDeployment(manifest, namespace, kubectl);
 	assert(deployment?.admission?.includes("acs") && deployment.admission.includes("eci"));
 	const configuration = readSdkSessionRecoveryConfiguration(deployment, namespace, release);
 	const [snapshot, extra] = unpack(values.deploymentPreflightResults);
@@ -185,7 +196,8 @@ export function storedSdkSessionRecovery(
 	const capacity = approvedSdkSessionRecoveryCapacity(configuration, snapshot, deployment.session, verifyAdoption);
 	const writes = [...deployment.writes, configuration.secret, deployment.worker].map(resource =>
 		({ kind: resource.kind as string, name: resource.metadata.name as string, sha256: sha256(JSON.stringify(resource)) }));
-	return { configuration, capacity, writes, manifestSha256: sha256(manifest), archiveSha256: sha256(values.deploymentPreflightResults!) };
+	return { configuration, capacity, writes, manifestSha256: sha256(manifest), archiveSha256: sha256(values.deploymentPreflightResults!),
+		platformAdmissionSha256: deployment.platformAdmissionSha256 };
 }
 
 export function confirmLiveSdkSessionRecovery(
@@ -193,7 +205,7 @@ export function confirmLiveSdkSessionRecovery(
 	namespace: string,
 	kubectl: (args: string[]) => string,
 ) {
-	const expected = sessionRecoveryDeployment(manifest, namespace);
+	const expected = sessionRecoveryDeployment(manifest, namespace, kubectl);
 	assert(expected);
 	const get = (kind: string, name: string) => JSON.parse(kubectl(["get", kind, name, "-o", "json"]));
 	const policy = get("validatingadmissionpolicy", namespace + computePolicy);
