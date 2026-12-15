@@ -163,30 +163,44 @@ export async function readOrdinaryProductionReplicas(
 	tokenFor = protectedJobOidcToken,
 	send = readOrdinaryProductionTls,
 ) {
+	const failure = Promise.withResolvers<never>();
+	let firstFailure: ReadbackFailure | undefined;
+	const recordFailure = (error: unknown) => {
+		if (!firstFailure) {
+			firstFailure = error instanceof ReadbackFailure ? error : new ReadbackFailure("UNKNOWN");
+			failure.reject(firstFailure);
+		}
+		return firstFailure;
+	};
+	const requireActive = () => {
+		if (firstFailure) throw firstFailure;
+	};
 	const request = async (round: Round, value: object) => {
+		requireActive();
 		const body = JSON.stringify(value);
 		const digest = sha256(body);
 		let token: string;
 		try {
 			token = await tokenFor(ordinaryReadbackAudienceV1("purpose" in value ? String(value.purpose) : "", digest), signal);
 		} catch {
-			throw new ReadbackFailure(`${round}_OIDC`);
+			throw recordFailure(new ReadbackFailure(`${round}_OIDC`));
 		}
 		return async () => {
-			let bodyText: string;
+			requireActive();
 			try {
-				bodyText = await send(ca, body, token, signal);
+				const bodyText = await send(ca, body, token, signal);
+				return readAtStage(`${round}_RESPONSE`, () => {
+					const response = JSON.parse(bodyText);
+					if (response.schemaVersion !== 1 || response.requestSha256 !== digest) throw unavailable();
+					return response;
+				});
 			} catch (error) {
 				if (round === "REDEEM" && error instanceof WrongReplica) throw error;
-				if (error instanceof HttpFailure) throw new ReadbackFailure(`${round}_HTTP`, error.status);
+				if (error instanceof ReadbackFailure) throw recordFailure(error);
+				if (error instanceof HttpFailure) throw recordFailure(new ReadbackFailure(`${round}_HTTP`, error.status));
 				const boundary = error instanceof InvalidResponse ? "RESPONSE" : "TRANSPORT";
-				throw new ReadbackFailure(`${round}_${boundary}`);
+				throw recordFailure(new ReadbackFailure(`${round}_${boundary}`));
 			}
-			return readAtStage(`${round}_RESPONSE`, () => {
-				const response = JSON.parse(bodyText);
-				if (response.schemaVersion !== 1 || response.requestSha256 !== digest) throw unavailable();
-				return response;
-			});
 		};
 	};
 	const pending = new Set(expectedApiUids);
@@ -196,28 +210,36 @@ export async function readOrdinaryProductionReplicas(
 		for (let attempt = 0; attempt < 8 * expectedApiUids.length; attempt++) {
 			try {
 				const response = await redeem();
-				if (response.apiPodUid !== challenge.apiPodUid) throw new ReadbackFailure("REDEEM_RESPONSE");
+				if (response.apiPodUid !== challenge.apiPodUid) throw recordFailure(new ReadbackFailure("REDEEM_RESPONSE"));
 				return response;
 			} catch (error) {
 				if (!(error instanceof WrongReplica)) throw error;
 			}
 		}
 		// Exhaustion requires a 421 from every existing redemption attempt.
-		throw new ReadbackFailure("REDEEM_REPLICAS", 421);
+		throw recordFailure(new ReadbackFailure("REDEEM_REPLICAS", 421));
 	};
-	for (let attempt = 0; pending.size > 0 && attempt < 8 * expectedApiUids.length; attempt++) {
-		const discover = await request("DISCOVER", binding);
-		const { challenge } = await discover();
-		if (!challenge || !uidPattern.test(challenge.nonce ?? "") || !expectedApiUids.includes(challenge.apiPodUid))
-			throw new ReadbackFailure("DISCOVER_RESPONSE");
-		if (pending.delete(challenge.apiPodUid)) {
-			const proof = submitted(challenge);
-			void proof.catch(() => {});
-			responses.push(proof);
+	const collect = async () => {
+		for (let attempt = 0; pending.size > 0 && attempt < 8 * expectedApiUids.length; attempt++) {
+			const discover = await request("DISCOVER", binding);
+			const { challenge } = await discover();
+			requireActive();
+			if (!challenge || !uidPattern.test(challenge.nonce ?? "") || !expectedApiUids.includes(challenge.apiPodUid))
+				throw recordFailure(new ReadbackFailure("DISCOVER_RESPONSE"));
+			if (pending.delete(challenge.apiPodUid)) {
+				const proof = submitted(challenge);
+				void proof.catch(recordFailure);
+				responses.push(proof);
+			}
 		}
-	}
-	if (pending.size > 0) throw new ReadbackFailure("DISCOVER_REPLICAS");
-	return Promise.all(responses);
+		if (pending.size > 0) throw recordFailure(new ReadbackFailure("DISCOVER_REPLICAS"));
+		return Promise.all(responses);
+	};
+	// In-flight work retains the original signal and rejection handlers.
+	return Promise.race([
+		failure.promise,
+		collect().catch(error => { throw recordFailure(error); }),
+	]);
 }
 
 async function projection(kind: "gate" | "verify", rendered: string, currentRevision: number, expected: unknown, env = process.env) {
