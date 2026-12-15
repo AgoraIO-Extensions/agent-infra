@@ -3488,7 +3488,7 @@ console.log(JSON.stringify(JSON.parse(fs.readFileSync(process.env.TEST_VALUES))[
 		"gh",
 		`if(process.env.TEST_PUBLICATION_LOOKUP_LOG)fs.appendFileSync(process.env.TEST_PUBLICATION_LOOKUP_LOG,'gh\\n');
 if(process.env.TEST_PUBLICATION_LOOKUP_DENIED)process.exit(1);
-const sha=[${JSON.stringify(old)},${JSON.stringify(current)}][Number(process.env.PUBLISH_RUN_ID)-1], repo="AgoraIO-Extensions/agent-infra";
+const sha=[process.env.TEST_HISTORICAL_APP_SHA||${JSON.stringify(old)},${JSON.stringify(current)}][Number(process.env.PUBLISH_RUN_ID)-1], repo="AgoraIO-Extensions/agent-infra";
 const names=["agent-runtime-host","agent-runtime-codex","agent-runtime-claude","agent-runtime-opencode","agent-runtime-pi","custom-agent-base"];
 const platform=["web","platform-api","platform-worker","enterprise-directory-sync"], stem=["published-indexes","published-platform-indexes"];
 const output=v=>console.log(JSON.stringify(v));
@@ -3498,7 +3498,7 @@ else if(a[0]==="api"&&a.at(-1).endsWith("/git/ref/heads/main"))output({ref:"refs
 else if(a[0]==="api"&&a[1]?.includes("/compare/")&&a[1].endsWith("?per_page=1")&&a[2]==="--jq"&&a[3]==="{status}")output({status:"ahead"});
 else if(a[0]==="api"&&a.at(-1).includes("/artifacts"))output([{artifacts:stem.map(s=>({name:s+"-"+sha+"-1",expired:false,size_in_bytes:300}))}]);
 else if(a[0]==="run"&&a[1]==="download"){const s=stem.find(s=>a[a.indexOf("--name")+1]===s+"-"+sha+"-1"),dir=a[a.indexOf("--dir")+1];fs.mkdirSync(dir,{recursive:true});
-const digest=process.env.TEST_WRONG_DIGEST?"sha256:"+"0".repeat(64):${JSON.stringify(digests)}[sha];
+const digest=process.env.TEST_WRONG_DIGEST?"sha256:"+"0".repeat(64):${JSON.stringify(digests)}[sha===process.env.TEST_HISTORICAL_APP_SHA?${JSON.stringify(old)}:sha];
 fs.writeFileSync(dir+"/"+s+".jsonl",(s===stem[0]?names:platform).map(n=>JSON.stringify({commitSha:sha,digest,indexDigest:digest,reference:"ghcr.io/agoraio-extensions/agent-infra/"+n+":release-"+sha,platformDigests:{"linux/amd64":digest}})).join("\\n"))}
 else process.exit(1);`,
 	);
@@ -3596,6 +3596,64 @@ else process.exit(1);`,
 		TEST_HISTORY_NAMESPACE: "agent-infra-helm-history",
 	});
 	assert.equal(withActive.status, 0, withActive.stderr);
+	await t.test(
+		"a changed historical writer cannot use the unchanged candidate renderer",
+		async () => {
+			const historical = join(directory, "changed-historical-app");
+			git("worktree", "add", "--quiet", "--detach", historical, old);
+			const path = "apps/platform-worker/src/kubernetes-runtime-policy.ts";
+			const file = join(historical, path);
+			const source = await readFile(file, "utf8");
+			const before = "workerSelector: policy.workerSelector,";
+			assert.ok(source.includes(before));
+			await writeFile(
+				file,
+				source.replace(before, "workerSelector: policy.platformApiSelector,"),
+			);
+			git("-C", historical, "add", "--", path);
+			git(
+				"-C",
+				historical,
+				"-c",
+				"user.name=Test",
+				"-c",
+				"user.email=test@example.invalid",
+				"-c",
+				"commit.gpgsign=false",
+				"commit",
+				"-qm",
+				"changed historical writer",
+			);
+			const historicalSha = git("-C", historical, "rev-parse", "HEAD");
+			assert.equal(
+				git("rev-parse", historicalSha + ":" + policy),
+				git("rev-parse", old + ":" + policy),
+			);
+			const history = structuredClone(values);
+			history[0].deploymentRelease.source.sha = historicalSha;
+			history[0].deploymentRelease.manifests["platform-amd64"].commitSha =
+				historicalSha;
+			await writeFile(valuesFile, JSON.stringify(history));
+			try {
+				const result = verify(1, true, {
+					TEST_ACTIVE_WORKER: "1",
+					TEST_HISTORY_NAMESPACE: "agent-infra-helm-history",
+					TEST_HISTORICAL_APP_SHA: historicalSha,
+					TEST_RENDERER_AVAILABLE: "1",
+				});
+				assert.equal(result.status, 2, result.stderr);
+				assert.equal(
+					JSON.parse(result.stderr).code,
+					"ACS_WORKER_SOURCE_UNPROVEN",
+				);
+				assert.equal(JSON.parse(result.stderr).stage, "worker-mapping");
+				await assert.rejects(readFile(dockerLog), { code: "ENOENT" });
+			} finally {
+				await writeFile(valuesFile, JSON.stringify(values));
+			}
+		},
+	);
+
 	const selectedApp = join(directory, "selected-app");
 	git("worktree", "add", "--quiet", "--detach", selectedApp, current);
 	// Even with two ECI manifests, the ordinary production gate must prove the
@@ -4293,6 +4351,7 @@ syncBuiltinESMExports();
 });
 
 test("the published frozen App passes the rollout renderer check after mount observation", async (t) => {
+	const historicalSha = "52f57b43e0392ea7b3f83c80985d366e7728fec8";
 	const revisions = [
 		"9bd93116ca254e8368b7b343166cfc07552f4eb5",
 		"25a74ac1995a97cde18d89ee9a17421a9a37d3ad",
@@ -4337,39 +4396,46 @@ test("the published frozen App passes the rollout renderer check after mount obs
 			gitObjectDirectory + "\n",
 		);
 	}
-	const [sha, ...executors] = revisions;
-	git(app, "checkout", "--quiet", "--detach", sha);
+	const [appSha, ...executors] = revisions;
+	let sha = appSha;
 
 	const namespace = "agent-infra";
-	const digest = "sha256:" + "b".repeat(64);
-	const image = "registry.example.test/prod/platform-worker@" + digest;
+	let digest = "sha256:" + "b".repeat(64);
+	const workerImage = () =>
+		"registry.example.test/prod/platform-worker@" + digest;
 	const releaseFile = join(directory, "release.json");
 	const revisionsFile = join(directory, "revisions.json");
-	await writeFile(
-		releaseFile,
-		JSON.stringify({
-			source: {
-				repository: "AgoraIO-Extensions/agent-infra",
-				sha,
-				releaseRun: 1,
-				attempt: 1,
-			},
-			manifests: {
-				"platform-amd64": {
-					schemaVersion: 1,
-					platform: "linux/amd64",
-					commitSha: sha,
-					images: {
-						platformWorker: {
-							repository:
-								"ghcr.io/agoraio-extensions/agent-infra/platform-worker",
-							digest,
+	const selectApp = async (selectedSha, selectedDigest) => {
+		sha = selectedSha;
+		digest = selectedDigest;
+		git(app, "checkout", "--quiet", "--detach", sha);
+		await writeFile(
+			releaseFile,
+			JSON.stringify({
+				source: {
+					repository: "AgoraIO-Extensions/agent-infra",
+					sha,
+					releaseRun: 1,
+					attempt: 1,
+				},
+				manifests: {
+					"platform-amd64": {
+						schemaVersion: 1,
+						platform: "linux/amd64",
+						commitSha: sha,
+						images: {
+							platformWorker: {
+								repository:
+									"ghcr.io/agoraio-extensions/agent-infra/platform-worker",
+								digest,
+							},
 						},
 					},
 				},
-			},
-		}),
-	);
+			}),
+		);
+	};
+	await selectApp(appSha, digest);
 	await writeFile(
 		revisionsFile,
 		JSON.stringify({ release: namespace, namespace, revisions: [] }),
@@ -4422,11 +4488,11 @@ test("the published frozen App passes the rollout renderer check after mount obs
 	const worker = parseAllDocuments(renderedEnforcementManifest(namespace))
 		.map((document) => document.toJS())
 		.find((item) => item?.metadata?.name === "agent-infra-worker");
-	worker.spec.template.spec.containers[0].image = image;
+	worker.spec.template.spec.containers[0].image = workerImage();
 	const check = (templates = networkPolicyTemplateDigestsV1(projected)) =>
 		verifyRolloutWorkerRenderersV1({
 			target: { worker },
-			targetMatchesSource: targetWorkerReleaseMatches(image),
+			targetMatchesSource: targetWorkerReleaseMatches(workerImage()),
 			projected,
 			environment: {},
 			namespace,
@@ -4438,7 +4504,7 @@ test("the published frozen App passes the rollout renderer check after mount obs
 			executor,
 			"write-tree",
 		);
-		assert.equal(targetWorkerReleaseMatches(image), false);
+		assert.equal(targetWorkerReleaseMatches(workerImage()), false);
 		assert.equal(git(executor, "diff-files", "--name-only"), "");
 		assert.equal(
 			git(executor, "ls-files", "--others", "--exclude-standard"),
@@ -4446,6 +4512,26 @@ test("the published frozen App passes the rollout renderer check after mount obs
 		);
 		await assert.doesNotReject(check, ref);
 	}
+	await selectApp(historicalSha, "sha256:" + "c".repeat(64));
+	await configure(executors.at(-1));
+	worker.spec.template.spec.containers[0].image = workerImage();
+	process.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE = git(
+		executor,
+		"write-tree",
+	);
+	assert.equal(targetWorkerReleaseMatches(workerImage()), false);
+	await assert.doesNotReject(
+		check,
+		"explicit rollback to the published historical App",
+	);
+
+	await selectApp(appSha, "sha256:" + "b".repeat(64));
+	await configure(executors.at(-1));
+	worker.spec.template.spec.containers[0].image = workerImage();
+	process.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE = git(
+		executor,
+		"write-tree",
+	);
 	await assert.rejects(() => check({}), {
 		code: "ACS_WORKER_NETWORK_TEMPLATE_MISMATCH",
 	});
