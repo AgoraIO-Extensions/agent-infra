@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, rmSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -260,4 +260,83 @@ test("an interrupted public-list removal leaves one recoverable reservation", as
 	await round(91);
 	assert.equal(run.takeover()[GONE].listedAt, original.listedAt);
 	assert.equal(run.messages.length, 1);
+});
+
+test("the SETUP heartbeat reconciles the same operation this round or a day later", async (t) => {
+	const setup = readFileSync(
+		new URL("../.agents/skills/deliver/SETUP.md", import.meta.url),
+		"utf8",
+	);
+	const [heartbeat] =
+		setup.match(/运行 node <checkout>.*?(?=\n {3}```)/s) ?? [];
+	assert.ok(heartbeat);
+	const recovery = heartbeat.indexOf("/patrol/takeover-waiting.json");
+	assert.ok(
+		recovery >= 0 && recovery < heartbeat.indexOf("/patrol/takeover.json"),
+	);
+	assert.match(heartbeat, /当轮也按同一规则核对/);
+	assert.match(
+		heartbeat,
+		/结果未知[^\n]*保留原操作[^\n]*不得再次调用 create_thread/,
+	);
+
+	// Read the write-back and release commands from the actual heartbeat prompt.
+	const command = (flag, session, creationId, thread) => {
+		const line = heartbeat
+			.split("\n")
+			.find((line) =>
+				line.includes(`node <checkout>/scripts/dev-agents/patrol.mjs ${flag} `),
+			);
+		assert.ok(line, `SETUP has no ${flag} command`);
+		const argv = line
+			.trim()
+			.split(" ")
+			.slice(2)
+			.map(
+				(arg) =>
+					({
+						"<原会话ID>": session,
+						"<创建操作ID>": creationId,
+						"<原对话ID>": thread,
+					})[arg] ?? arg,
+			);
+		assert.ok(argv.includes(creationId));
+		return argv;
+	};
+	const runCommand = (run, ...args) =>
+		execFileSync(process.execPath, [PATROL, ...command(...args)], {
+			env: run.env,
+		});
+	const waiting = (run) =>
+		JSON.parse(
+			readFileSync(join(run.dir, "patrol", "takeover-waiting.json"), "utf8"),
+		)[GONE];
+
+	const sameRound = await listedTakeover(t);
+	const { creationId: created } = await sameRound.check(32);
+	const originalCall = () => ({ threadId: "synthetic-created" });
+	const result = originalCall();
+	runCommand(sameRound.run, "--takeover-done", GONE, created, result.threadId);
+	assert.equal(sameRound.run.takeover()[GONE].thread, result.threadId);
+
+	const later = await listedTakeover(t);
+	const original = later.run.takeover()[GONE];
+	const { creationId: unknown } = await later.check(32);
+	// The original turn is temporarily unavailable. Its apparent absence is
+	// not proof the tool was never called, even one day later.
+	await later.round(1440);
+	assert.equal(waiting(later.run).creation.id, unknown);
+	assert.deepEqual(later.run.takeover(), {});
+	assert.equal((await later.check(1440)).ok, false);
+	assert.deepEqual(later.run.messages, []);
+
+	// The original patrol turn is readable again and confirms project lookup
+	// failed before any creation call. The same documented release is now safe.
+	runCommand(later.run, "--takeover-not-created", GONE, unknown);
+	await later.round(1441);
+	assert.equal(later.run.takeover()[GONE].listedAt, original.listedAt);
+	await later.round(1442);
+	assert.equal(later.run.messages.length, 1);
+	assert.equal((await later.check(1443)).ok, true);
+	assert.equal((await later.check(1444)).ok, false);
 });
