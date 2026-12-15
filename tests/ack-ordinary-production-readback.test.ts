@@ -8,11 +8,17 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type TestContext, test } from "node:test";
+import { setImmediate } from "node:timers/promises";
 import { parseAllDocuments } from "yaml";
 import {
 	ordinaryManifestRevision,
+	readOrdinaryProductionReplicas,
 	readOrdinaryProductionTls,
 } from "../deploy/ack/ordinary-production-readback.ts";
+import {
+	HttpFailure,
+	WrongReplica,
+} from "../deploy/ack/ordinary-production-readback-tls.ts";
 import { openArtifactEnvironment } from "../deploy/ack/production-action/artifact-environment.ts";
 import { stepErrorCodes } from "../deploy/ack/step-error-codes.ts";
 
@@ -213,6 +219,140 @@ const sha256 = (value: string) =>
 	createHash("sha256").update(value).digest("hex");
 const uid = (index: number) =>
 	`aabbccdd-dddd-4ddd-8ddd-${String(index).padStart(12, "0")}`;
+
+function challengeResponse(body: string, index: number) {
+	return JSON.stringify({
+		schemaVersion: 1,
+		requestSha256: sha256(body),
+		challenge: { apiPodUid: uid(index), nonce: uid(index + 10) },
+	});
+}
+
+test("a redemption failure stops discovery and preserves the first readback error", async (t) => {
+	for (const order of [
+		"duplicate",
+		"http-error",
+		"new-replica",
+		"discovery-first",
+	]) {
+		await t.test(order, async () => {
+			const firstRedemption = Promise.withResolvers<string>();
+			const secondDiscovery = Promise.withResolvers<string>();
+			const secondDiscoveryStarted = Promise.withResolvers<string>();
+			let tokens = 0;
+			let discoveries = 0;
+			let redemptions = 0;
+			const failure = readOrdinaryProductionReplicas(
+				{ purpose: "gate" },
+				[uid(1), uid(2)],
+				"synthetic-ca",
+				new AbortController().signal,
+				async () => {
+					tokens++;
+					return "synthetic-token";
+				},
+				async (_ca, body) => {
+					if (JSON.parse(body).challenge) {
+						redemptions++;
+						return firstRedemption.promise;
+					}
+					discoveries++;
+					if (discoveries === 2) {
+						secondDiscoveryStarted.resolve(body);
+						return secondDiscovery.promise;
+					}
+					return challengeResponse(body, 1);
+				},
+			).then(
+				() => assert.fail("readback accepted a terminal redemption failure"),
+				({ message, stage, httpStatus }) => ({ message, stage, httpStatus }),
+			);
+
+			const body = await secondDiscoveryStarted.promise;
+			const discoveryFirst = order === "discovery-first";
+			const httpStatus = order === "duplicate" ? 503 : 403;
+			if (discoveryFirst) {
+				secondDiscovery.reject(new HttpFailure(500));
+				await setImmediate();
+				firstRedemption.reject(new WrongReplica(421));
+			} else {
+				firstRedemption.reject(new HttpFailure(httpStatus));
+				await setImmediate();
+				if (order === "http-error")
+					secondDiscovery.reject(new HttpFailure(500));
+				else
+					secondDiscovery.resolve(
+						challengeResponse(body, order === "duplicate" ? 1 : 2),
+					);
+			}
+			const error = await failure;
+			await setImmediate();
+			assert.deepEqual(
+				{ error, tokens, discoveries, redemptions },
+				{
+					error: {
+						message: unavailable,
+						stage: discoveryFirst ? "DISCOVER_HTTP" : "REDEEM_HTTP",
+						httpStatus: discoveryFirst ? 500 : httpStatus,
+					},
+					tokens: 3,
+					discoveries: 2,
+					redemptions: 1,
+				},
+			);
+		});
+	}
+});
+
+test("a discovery token already in flight does not start a request after redemption fails", async () => {
+	const redemption = Promise.withResolvers<string>();
+	const discoveryToken = Promise.withResolvers<string>();
+	const discoveryTokenStarted = Promise.withResolvers<void>();
+	const signal = new AbortController().signal;
+	let tokens = 0;
+	let discoveries = 0;
+	let redemptions = 0;
+	const result = readOrdinaryProductionReplicas(
+		{ purpose: "gate" },
+		[uid(1), uid(2)],
+		"synthetic-ca",
+		signal,
+		async (_audience, suppliedSignal) => {
+			assert.equal(suppliedSignal, signal);
+			if (++tokens === 3) {
+				discoveryTokenStarted.resolve();
+				return discoveryToken.promise;
+			}
+			return "synthetic-token";
+		},
+		async (_ca, body, _token, suppliedSignal) => {
+			assert.equal(suppliedSignal, signal);
+			if (JSON.parse(body).challenge) {
+				redemptions++;
+				return redemption.promise;
+			}
+			return challengeResponse(body, ++discoveries);
+		},
+	);
+	const rejected = assert.rejects(result, {
+		message: unavailable,
+		stage: "REDEEM_HTTP",
+		httpStatus: 503,
+	});
+	await discoveryTokenStarted.promise;
+	redemption.reject(new HttpFailure(503));
+	await rejected;
+	discoveryToken.resolve("synthetic-token");
+	await setImmediate();
+	assert.deepEqual(
+		{ tokens, discoveries, redemptions },
+		{
+			tokens: 3,
+			discoveries: 1,
+			redemptions: 1,
+		},
+	);
+});
 
 test("ordinary gate CLI distinguishes bounded failures and keeps its request and registration contract", async (t) => {
 	const { directory, domain, key, cert } = await fixtureTls(t);
@@ -534,6 +674,7 @@ syncBuiltinESMExports();
 		challenge?: { apiPodUid: string; nonce: string };
 	}>;
 	let discoveries: number;
+	let bothRedemptionsStarted: PromiseWithResolvers<void>;
 	const gate = {
 		platformMigrationTime: 8,
 		directoryMigrationTime: 9,
@@ -577,8 +718,20 @@ syncBuiltinESMExports();
 				}),
 			);
 		}
-		if (mode === "proof-unavailable") return res.writeHead(503).end(sentinel);
-		if (mode === "wrong-replica") return res.writeHead(421).end(sentinel);
+		if (mode === "proof-unavailable" || mode === "wrong-replica") {
+			if (challenge.apiPodUid === uid(5)) bothRedemptionsStarted.resolve();
+			await bothRedemptionsStarted.promise;
+			if (mode === "proof-unavailable") return res.writeHead(503).end(sentinel);
+			if (challenge.apiPodUid === uid(4))
+				return res.writeHead(421).end(sentinel);
+		}
+		if (
+			mode === "wrong-replica-recovered" &&
+			challenge.apiPodUid === uid(4) &&
+			requestBodies.filter(({ challenge }) => challenge?.apiPodUid === uid(4))
+				.length === 1
+		)
+			return res.writeHead(421).end(sentinel);
 		if (mode === "verify-proof")
 			return res.end(
 				JSON.stringify({
@@ -655,8 +808,14 @@ syncBuiltinESMExports();
 		{
 			mode: "wrong-replica",
 			stage: "REDEEM_REPLICAS: HTTP 421",
-			requests: 34,
+			requests: 19,
 			oidc: 4,
+		},
+		{
+			mode: "wrong-replica-recovered",
+			requests: 5,
+			oidc: 4,
+			releaseReads: 2,
 		},
 		{
 			mode: "missing-discovery",
@@ -712,6 +871,7 @@ syncBuiltinESMExports();
 				direction === "atomic-recovery" ? requestedCandidate : sha256(manifest);
 			requestBodies = [];
 			discoveries = 0;
+			bothRedemptionsStarted = Promise.withResolvers();
 			await writeFile(trace, "");
 			const fd = openArtifactEnvironment(directory, {
 				ACTIONS_RESULTS_URL: "http://localhost/",
