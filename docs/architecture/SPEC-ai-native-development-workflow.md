@@ -585,6 +585,18 @@ Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 
   普通 Apply 后 Verify 和独立 Verify 核对目标 revision 所有预期 Ready Worker 的实装配置与容量证据。
   专用身份只走受限操作，未采用该能力、认证失败或实装证据不符时停止。数据库单项不可读沿原审批规则。
   首次采用该能力沿原发布流程，确认具名 revision 支持该能力后再切专用身份。
+- **生产网络挂载核对**按[工程 Spec §10.4.3](SPEC-agent-infra-M1-engineering-architecture.md#1043-普通生产部署只读核对)
+  使用原发布 TLS 通道及受保护生产 OIDC 身份，签发独立的固定只读用途。普通部署和 Session 恢复的凭据用途不能用于此操作。
+  请求核对受保护派单提交及源码树、锁定的部署仓库提交、原生工作流与 Job、run/attempt、安装、namespace UID、release、实装与历史 revision，
+  以及本次清单摘要。服务端按原生 Plan 或 Apply 校验准确任务、一次性挑战、有效期和防重放。
+  - 普通升级和原子恢复两方向在 `deploy` 的 Plan 和 Apply 使用，`diff` 仅使用 Plan。绑定已选 App 源、适用 tag、
+    本次精确候选清单和 Helm 原规则选出的恢复 revision 及库存清单。两个方向明确各自目标和配对清单。
+    Apply 绑定同次成功 Plan 的候选和恢复基线，按原审批规则完成复核，另核当次门禁实际渲染的摘要。
+  - 显式回滚绑定原生 `rollback` 的 Plan 或 Apply，核对当前 Helm 历史 revision、派单目标 revision 与各自库存清单摘要。
+    Apply 回读同次成功 Plan 及原 `production-approval` 批准，写入前重新比对两端绑定和现场实装。
+    当前历史 revision 为 `failed` 时仍须独立核实实际运行的安装及其来源，无法证明时停止。
+  沿用原审批、请求预算、网络与 RBAC。适用时专用身份缺少受限证明即停止。后续采用须核实实际运行的 App 和受保护执行器支持，
+  按原发布流程完成采用和身份切换。既有发布或恢复仍按原已授权入口和条件推进。
 - **部署后发布续做**。已有 `deploy` 支持按原正式运行 ID 和 attempt 恢复已应用 Helm、
   已通过 smoke、在模板发布阶段失败的运行。[§10.3.3](#1033-标准模板自动发布) 中已准备、激活未完成的运行也属此类。
   Plan 从 GitHub 回读同 attempt 成功准入的
