@@ -223,3 +223,214 @@ test("native PostgreSQL accepts generated SCRAM passwords and enforces database/
 		assert(stopped, "isolated postgres cleanup failed");
 	}
 });
+
+// Use the same opt-in native PostgreSQL harness as the initialization regression.
+test("native PostgreSQL fences single Agent registration for legacy and isolated installation bindings", {
+	skip: !pgBin,
+	timeout: 30_000,
+}, async () => {
+	const { readFile } = await import("node:fs/promises");
+	const sqlFile = new URL(
+		"../deploy/ack/operator/single-agent-release.sql",
+		import.meta.url,
+	);
+	const script = await readFile(sqlFile, "utf8");
+	const directory = await mkdtemp(join(tmpdir(), "ack-release-pg-"));
+	const data = join(directory, "data");
+	const run = (tool, args, input) =>
+		spawnSync(join(pgBin, tool), args, {
+			encoding: "utf8",
+			input,
+			timeout: 15_000,
+		});
+	const root = "release_fixture_root";
+	const runSql = (actor, database, sql, variables = {}) =>
+		run(
+			"psql",
+			[
+				"-XwqAt",
+				"-h",
+				directory,
+				"-U",
+				actor,
+				"-d",
+				database,
+				"-v",
+				"ON_ERROR_STOP=1",
+				...Object.entries(variables).flatMap(([key, value]) => [
+					"-v",
+					`${key}=${value}`,
+				]),
+				"-f",
+				"-",
+			],
+			sql,
+		);
+	const checked = (result) => {
+		assert.equal(result.status, 0, result.stderr);
+		return result.stdout.trim();
+	};
+	let started = false;
+	try {
+		checked(
+			run("initdb", [
+				"-D",
+				data,
+				"-U",
+				root,
+				"--auth-local=trust",
+				"--no-locale",
+				"--encoding=UTF8",
+			]),
+		);
+		checked(
+			run("pg_ctl", [
+				"-D",
+				data,
+				"-l",
+				join(directory, "server.log"),
+				"-o",
+				`-h '' -k ${directory}`,
+				"-w",
+				"start",
+			]),
+		);
+		started = true;
+		for (const [database, app, admin] of [
+			["agent_infra_platform", "agent_infra_platform", "agent_infra_admin"],
+			["preview_p2_db", "preview_p2_application", "preview_p2_admin"],
+		]) {
+			checked(
+				runSql(
+					root,
+					"postgres",
+					`CREATE ROLE ${app} LOGIN; CREATE ROLE ${admin} LOGIN SUPERUSER;
+				CREATE DATABASE ${database} OWNER ${app};`,
+				),
+			);
+			const registration = (revision, digit) => ({
+				sourceSha: digit.repeat(40),
+				binding: {
+					schemaVersion: 1,
+					revision,
+					operatorIds: ["fixture-operator"],
+					target: {
+						schemaVersion: 1,
+						releaseId: "old-to-new",
+						agentId: "agent-x",
+						templateId: "claude",
+						expectedConfigurationRevision: 1,
+						expectedImageDigest: "sha256:" + "a".repeat(64),
+						targetImageDigest: "sha256:" + digit.repeat(64),
+					},
+				},
+			});
+			const first = registration("version-1", "b");
+			const next = registration("version-2", "c");
+			const original = {
+				sourceSha: first.sourceSha,
+				target: first.binding.target,
+			};
+			const invoke = (record, options = {}) =>
+				runSql(options.actor ?? admin, options.database ?? database, script, {
+					database_name: database,
+					application_role: app,
+					administrator_role: admin,
+					release_record: JSON.stringify(record),
+					expected_registration: JSON.stringify(options.expected ?? null),
+					read_only: options.verify ? "on" : "off",
+					...(options.next
+						? { next_release_record: JSON.stringify(options.next) }
+						: {}),
+					...options.variables,
+				});
+			const table = "deployment_ops.single_agent_template_release";
+			const snapshot = () =>
+				checked(
+					runSql(
+						app,
+						database,
+						`SELECT source_sha || ':' || xmin::text FROM ${table};`,
+					),
+				);
+			const denied = (result, code) => {
+				assert.notEqual(result.status, 0);
+				assert.ok(result.stderr.includes(code), result.stderr);
+			};
+			denied(
+				invoke(first, { database: "postgres" }),
+				"SINGLE_AGENT_RELEASE_WRITER_INVALID",
+			);
+			denied(
+				invoke(first, { actor: app }),
+				"SINGLE_AGENT_RELEASE_WRITER_INVALID",
+			);
+			denied(
+				invoke(first, { variables: { application_role: "invalid;role" } }),
+				"SINGLE_AGENT_RELEASE_WRITER_INVALID",
+			);
+			checked(
+				runSql(
+					root,
+					database,
+					`CREATE SCHEMA deployment_ops AUTHORIZATION ${app};`,
+				),
+			);
+			denied(invoke(first), "SINGLE_AGENT_RELEASE_SCHEMA_OWNER_INVALID");
+			checked(runSql(root, database, "DROP SCHEMA deployment_ops;"));
+			checked(invoke(first));
+			const before = snapshot();
+			assert.ok(before.startsWith(first.sourceSha + ":"));
+			checked(invoke(first));
+			checked(invoke(first, { verify: true }));
+			assert.equal(snapshot(), before);
+			denied(
+				runSql(app, database, `DELETE FROM ${table};`),
+				"permission denied",
+			);
+			denied(runSql(app, database, `SET ROLE ${admin};`), "permission denied");
+			checked(runSql(root, database, `GRANT INSERT ON ${table} TO ${app};`));
+			denied(
+				invoke(null, { expected: original }),
+				"SINGLE_AGENT_RELEASE_API_ACL_INVALID",
+			);
+			checked(runSql(root, database, `REVOKE INSERT ON ${table} FROM ${app};`));
+			checked(runSql(root, database, `ALTER TABLE ${table} OWNER TO ${app};`));
+			denied(invoke(first), "SINGLE_AGENT_RELEASE_TABLE_OWNER_INVALID");
+			checked(
+				runSql(
+					root,
+					database,
+					`ALTER TABLE ${table} OWNER TO ${admin}; GRANT SELECT ON ${table} TO ${app};`,
+				),
+			);
+			denied(invoke(next), "SINGLE_AGENT_RELEASE_BASELINE_INVALID");
+			denied(
+				invoke(null, { expected: { ...original, sourceSha: next.sourceSha } }),
+				"SINGLE_AGENT_RELEASE_BASELINE_INVALID",
+			);
+			denied(
+				invoke(null, {
+					expected: original,
+					next: registration("version-1", "d"),
+				}),
+				"SINGLE_AGENT_RELEASE_REVISION_REUSED",
+			);
+			assert.equal(snapshot(), before);
+			checked(invoke(null, { expected: original, next }));
+			checked(invoke(null, { expected: original, next, verify: true }));
+			assert.equal(snapshot(), "");
+			checked(invoke(next));
+			assert.ok(snapshot().startsWith(next.sourceSha + ":"));
+			checked(
+				invoke(null, {
+					expected: { sourceSha: next.sourceSha, target: next.binding.target },
+				}),
+			);
+			assert.equal(snapshot(), "");
+		}
+	} finally {
+		if (started) run("pg_ctl", ["-D", data, "-w", "stop"]);
+		await rm(directory, { recursive: true, force: true });
+	}
+});

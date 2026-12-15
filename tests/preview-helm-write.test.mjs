@@ -1489,6 +1489,62 @@ test("#5443 a preview offline check failure stops before the pull Secret, measur
 	}
 });
 
+test("ordinary preview rejects an invalid single Agent database projection before any write", async (t) => {
+	const f = fixture(t, "p2");
+	const target = {
+		schemaVersion: 1,
+		releaseId: "fixture-release",
+		agentId: "agent-a",
+		templateId: "claude",
+		expectedConfigurationRevision: 1,
+		expectedImageDigest: "sha256:" + "e".repeat(64),
+		targetImageDigest: "sha256:" + "d".repeat(64),
+	};
+	const operator = join(f.slot.laneRoot, "environments/p2/operator");
+	mkdirSync(operator);
+	writeFileSync(
+		join(operator, "single-agent-template-release.json"),
+		JSON.stringify({
+			sourceSha: f.sourceSha,
+			binding: {
+				schemaVersion: 1,
+				revision: "release-1",
+				target,
+				operatorIds: ["fixture-admin"],
+			},
+		}),
+		{ mode: 0o600 },
+	);
+	const marker = f.marker();
+	await assert.rejects(
+		f.run({
+			previewSingleAgentRelease,
+			renderPreviewChart: () => ({
+				documents: [],
+				values: {
+					values: {
+						deploymentRelease: f.release,
+						configuration: {
+							api: {
+								"standard-template-target.json": Buffer.from(
+									JSON.stringify(target),
+								).toString("base64"),
+							},
+						},
+						chartSecrets: {},
+						postgres: {},
+					},
+				},
+			}),
+		}),
+		/PREVIEW_SINGLE_AGENT_RELEASE_INVALID/u,
+	);
+	assert.deepEqual(f.marker(), marker);
+	assert.ok(!f.phase.includes("pull secret"));
+	assert.ok(!f.phase.includes("model evidence"));
+	assert.ok(!f.phase.includes("upgrade workload"));
+});
+
 test("a failed p5 atomic upgrade reconciles its state and produces no verify result", async (t) => {
 	const f = fixture(t, "p5", "fixture upgrade failure");
 	await assert.rejects(f.run(), /fixture upgrade failure/);

@@ -836,6 +836,27 @@ function initialBranchHash(
 	return recorded;
 }
 
+function deploymentOwnerHash(slot: Slot, meta: NonNullable<ReturnType<typeof liveNamespace>>, requestedHash: string,
+	status: { branchSha256?: string }, writer: { runId: string; attempt: string },
+	creatorBranchHash: (runId: string, attempt: string) => string, expected?: string, creatorHash?: string) {
+	const owner = assertPreviewBranch(slot, expected, meta);
+	if (owner) check(spawnSync("git", ["check-ref-format", "refs/heads/" + owner], { stdio: "ignore" }).status === 0, "PREVIEW_SLOT_HISTORY_INVALID");
+	const ownerHash = owner ? createHash("sha256").update(owner).digest("hex") :
+		(creatorHash ?? initialBranchHash(selection(slot), meta, writer, requestedHash, creatorBranchHash));
+	check((!creatorHash || ownerHash === creatorHash) && (!status.branchSha256 || ownerHash === status.branchSha256), "PREVIEW_SLOT_HISTORY_CHANGED");
+	return { owner, ownerHash };
+}
+
+/** A ready namespace can already have Helm history while its first deployment is incomplete. */
+export function previewReadyReplacement(slot: Slot, meta: NonNullable<ReturnType<typeof liveNamespace>>, branch: string,
+	status: { branchSha256?: string }, writer: { runId: string; attempt: string }, creatorBranchHash: (runId: string, attempt: string) => string) {
+	const id = namespaceIdentity(slot, meta);
+	check(id && validWriter(writer.runId, writer.attempt), "PREVIEW_REPLACE_TARGET_INVALID");
+	if (meta.annotations?.[replaceRun] === writer.runId + "/" + id.uid) return true;
+	const requestedHash = createHash("sha256").update(branch).digest("hex");
+	return deploymentOwnerHash(slot, meta, requestedHash, status, writer, creatorBranchHash).ownerHash !== requestedHash;
+}
+
 /** Select the occupied installation before entering the private UID-confirmed destroy. */
 export function preparePreviewDeployment(
 	slot: Slot,
@@ -905,11 +926,8 @@ export function preparePreviewDeployment(
 			kube(slot, ["apply", "--server-side", "--field-manager=agent-infra-preview-deploy", "-f",
 				join(slot.laneRoot, "environments", selected, "deploy-access.yaml")]);
 		}
-		const owner = assertPreviewBranch(slot, replace ? undefined : branch, meta);
-		if (owner) check(spawnSync("git", ["check-ref-format", "refs/heads/" + owner], { stdio: "ignore" }).status === 0, "PREVIEW_SLOT_HISTORY_INVALID");
-		const ownerHash = owner ? createHash("sha256").update(owner).digest("hex") :
-			(creatorHash ?? initialBranchHash(selected, meta, writer, requestedHash, creatorBranchHash));
-		check((!creatorHash || ownerHash === creatorHash) && (!status.branchSha256 || ownerHash === status.branchSha256), "PREVIEW_SLOT_HISTORY_CHANGED");
+		const { owner, ownerHash } = deploymentOwnerHash(slot, meta, requestedHash, status, writer, creatorBranchHash,
+			replace ? undefined : branch, creatorHash);
 		if (ownerHash === requestedHash) return id.uid;
 		check(!requiredUid, "PREVIEW_INSTALLATION_ID_MISMATCH");
 		check(replace, "PREVIEW_SLOT_OCCUPIED");
