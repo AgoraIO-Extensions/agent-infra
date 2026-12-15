@@ -20,6 +20,12 @@ on:
         description: Backfill instead of a run; GHCR agent-infra references pinned by digest, separated by spaces or commas
         required: false
         type: string
+      source_mode:
+        description: Read from the configured sources or directly from the GHCR authority
+        required: false
+        type: choice
+        default: configured
+        options: [configured, ghcr]
 permissions:
   contents: read
 concurrency:
@@ -94,6 +100,7 @@ jobs:
           PUBLISH_RUN_ID: ${{ github.event.workflow_run.id || inputs.publish_run_id }}
           PUBLISH_ATTEMPT: ${{ github.event.workflow_run.run_attempt || inputs.publish_attempt }}
           MIRROR_REFERENCES: ${{ inputs.references }}
+          MIRROR_SOURCE_MODE: ${{ github.event_name == 'workflow_run' && 'configured' || inputs.source_mode }}
         run: node deploy/release/image-mirror.ts plan "$RUNNER_TEMP/mirror-plan.json"
       - name: Copy manifests to the internal registry
         timeout-minutes: 90

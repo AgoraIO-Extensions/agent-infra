@@ -484,7 +484,12 @@ childProcess.execFileSync = (file, args, options) => {
 syncBuiltinESMExports();
 `,
 	);
-	const runPlan = (overrun, readonly = false, tamper = "no") =>
+	const runPlan = (
+		overrun,
+		readonly = false,
+		tamper = "no",
+		sourceMode = undefined,
+	) =>
 		spawnSync(
 			process.execPath,
 			[
@@ -502,26 +507,42 @@ syncBuiltinESMExports();
 					MIRROR_FIXTURE_OVERRUN: overrun,
 					MIRROR_FIXTURE_TAMPER: tamper,
 					SOURCE_CHECK_IMAGE: "web",
+					MIRROR_SOURCE_MODE: sourceMode,
 				},
 				encoding: "utf8",
 			},
 		);
-	const success = runPlan("no");
+	const success = runPlan("no", false, "no", "ghcr");
 	assert.equal(success.status, 0, success.stderr);
-	assert.equal(JSON.parse(readFileSync(output, "utf8")).images.length, 10);
+	const acceptedPlan = JSON.parse(readFileSync(output, "utf8"));
+	assert.equal(acceptedPlan.images.length, 10);
+	assert.equal(acceptedPlan.sourceMode, "ghcr");
 	rmSync(output);
 	const failure = runPlan("yes");
 	assert.equal(failure.status, 1);
 	assert.equal(failure.stderr.trim(), "MIRROR_PLAN_TIMEOUT");
 	assert.throws(() => statSync(output), { code: "ENOENT" });
-	const readOnly = runPlan("no", true);
+	const readOnly = runPlan("no", true, "no", "ghcr");
 	assert.equal(readOnly.status, 0, readOnly.stderr);
 	assert.deepEqual(JSON.parse(readFileSync(output, "utf8")), {
+		sourceMode: "ghcr",
 		producer: { run: String(run.id), attempt: "2", sourceSha: sha, slot: "p1" },
 		image: { name: "web", digest: digestOf("web-2"), objects: [] },
 	});
 	rmSync(output);
-	const corrupted = runPlan("no", true, "yes");
+	for (const readonly of [true, false]) {
+		for (const invalid of [
+			"",
+			"https://fixture.example/x",
+			"ghcr,configured",
+		]) {
+			const rejected = runPlan("yes", readonly, "no", invalid);
+			assert.equal(rejected.status, 1);
+			assert.equal(rejected.stderr.trim(), "MIRROR_SOURCE_MODE_INVALID");
+			assert.throws(() => statSync(output), { code: "ENOENT" });
+		}
+	}
+	const corrupted = runPlan("no", true, "yes", "ghcr");
 	assert.equal(corrupted.status, 1);
 	assert.equal(corrupted.stderr.trim(), "PREVIEW_ARTIFACT_DIGEST_INVALID");
 	assert.throws(() => statSync(output), { code: "ENOENT" });
@@ -1685,6 +1706,28 @@ test("reads from GHCR unless in-China source mirrors are configured", () => {
 		assert.throws(() => parseSourcePrefixes(text), /MIRROR_SOURCE_INVALID/u);
 });
 
+test("GHCR source mode uses only the authority and rejects other dispatch values", () => {
+	const configured = "first.example/agent-infra, second.example/agent-infra";
+	assert.deepEqual(parseSourcePrefixes(configured, "configured"), [
+		"first.example/agent-infra",
+		"second.example/agent-infra",
+	]);
+	assert.deepEqual(parseSourcePrefixes(configured, "ghcr"), [ghcr]);
+	for (const value of [
+		"",
+		"GHCR",
+		"ghcr ",
+		"https://example.test/x",
+		"ghcr,configured",
+		null,
+		["ghcr"],
+	])
+		assert.throws(
+			() => parseSourcePrefixes(configured, value),
+			/MIRROR_SOURCE_MODE_INVALID/u,
+		);
+});
+
 test("falls back to the next source mirror and keeps mirrors out of the receipt", async () => {
 	const digest = digestOf("manifest-of-web");
 	const plan = {
@@ -2235,6 +2278,7 @@ function runCopyCli(
 		historical = false,
 		sourceReadError = false,
 		badReadback = false,
+		sourceMode,
 	},
 ) {
 	const directory = mkdtempSync(join(tmpdir(), "image-mirror-copy-"));
@@ -2251,6 +2295,7 @@ function runCopyCli(
 		JSON.stringify({
 			schemaVersion: 1,
 			status: "planned",
+			sourceMode,
 			...(historical
 				? { previewSlot: "p1", historicalScopedPreview: true, sourceSha: sha }
 				: {}),
@@ -2342,6 +2387,27 @@ esac
 		summary: readFileSync(summary, "utf8"),
 	};
 }
+
+test("the copy CLI honors the admitted GHCR mode and records only the enum", (t) => {
+	const { result, saved, summary, calls, digest } = runCopyCli(t, {
+		sources: ["first.example/agent-infra", "second.example/agent-infra"],
+		targetSlot: "p2",
+		sourceMode: "ghcr",
+	});
+	assert.equal(result.status, 0, result.stderr);
+	assert.equal(saved.previewSlot, "p2");
+	assert.equal(saved.sourceMode, "ghcr");
+	assert.deepEqual(calls, [ghcr + "/web@" + digest]);
+	assert.match(summary, /Source mode: .*ghcr/u);
+	assert.equal(
+		JSON.parse(result.stdout.trim().split("\n").at(-1)).sourceMode,
+		"ghcr",
+	);
+	assert.doesNotMatch(
+		JSON.stringify(saved) + summary + result.stdout,
+		/(?:first|second|registry)\.example|fixture-private/u,
+	);
+});
 
 test("copy CLI streams logical image names and statuses without registry errors", (t) => {
 	const { result, saved, summary } = runCopyCli(t, {

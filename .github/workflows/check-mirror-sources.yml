@@ -19,6 +19,12 @@ on:
         description: Up to three approved config or layer digests, separated by spaces or commas
         required: false
         type: string
+      source_mode:
+        description: Read from the configured sources or directly from the GHCR authority
+        required: false
+        type: choice
+        default: configured
+        options: [configured, ghcr]
 permissions:
   contents: read
 jobs:
@@ -77,6 +83,7 @@ jobs:
           PUBLISH_ATTEMPT: ${{ inputs.publish_attempt }}
           SOURCE_CHECK_IMAGE: ${{ inputs.image }}
           SOURCE_CHECK_OBJECTS: ${{ inputs.objects }}
+          MIRROR_SOURCE_MODE: ${{ inputs.source_mode }}
         run: node deploy/release/image-mirror-source-check.ts admit "$RUNNER_TEMP/mirror-source-selection.json"
       - name: Check source responses
         id: source_check

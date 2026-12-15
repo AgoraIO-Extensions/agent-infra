@@ -765,7 +765,11 @@ for (const command of ["deploy", "sample-browser-source"]) {
 				"mirror-receipt.json",
 				{ ...f.receipt, status: "failed" },
 			],
-			["mirror-receipt-2", "mirror-receipt.json", f.receipt],
+			[
+				"mirror-receipt-2",
+				"mirror-receipt.json",
+				{ ...f.receipt, sourceMode: "ghcr" },
+			],
 		]);
 		const calls = [];
 		const api = f.actions.api;
@@ -1638,6 +1642,26 @@ test("a parent retry finds a historical manual mirror that completes after the f
 		JSON.parse(readFileSync(f.output, "utf8")).source.releaseRun,
 		71,
 	);
+});
+
+test("a source check receipt cannot satisfy preview recovery", async (t) => {
+	const f = fixture(t);
+	failedAutomaticRetry(f);
+	const manual = addManualMirror(f, 82, 5, f.receipt);
+	f.artifacts(manual, [
+		[
+			"mirror-source-check-1",
+			"mirror-source-check.json",
+			{
+				schemaVersion: 1,
+				kind: "mirror-source-check",
+				sourceMode: "ghcr",
+				status: "verified",
+			},
+		],
+	]);
+	await assert.rejects(f.execute(), /PREVIEW_CHILD_FAILED/);
+	assert.equal(existsSync(f.output), false);
 });
 
 test("a parent retry with no manual receipt keeps waiting for the queued automatic mirror", async (t) => {
