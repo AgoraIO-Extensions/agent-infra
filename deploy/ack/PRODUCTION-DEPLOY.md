@@ -82,6 +82,14 @@ pnpm 为 8,784,864 字节。既有生产运行记录了 helm-diff 的归档大�
 它绑定当前已部署的版本与 Helm revision，复用该环境主验收主体仍有效的 OIDC 登录证据。
 回执显示已验证的实际主体数、通过的模板数及四模板业务结论。
 
+## Worker 网络策略预检
+
+双准入下 Worker 镜像变化时，执行器按[工程 Spec §10.1](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#101-workload-形态)
+自动核对新旧 Worker 与回滚候选的来源、调用链及模板，无需登记版本摘要。
+遇到 `ACS_WORKER_SOURCE_UNPROVEN` 时按阶段排查。`publication-source` 核对发布制品、镜像 digest 和历史 revision。
+`worker-mapping` 检查构建入口、导入导出与策略传参。若渲染器有变化，`renderer` 或 `renderer-output` 提示检查隔离运行能力与同一输入的模板结果。
+`ACS_WORKER_NETWORK_TEMPLATE_MISMATCH` 则需比较实际配置与环境。保留失败现场，不跳过节点、放置或探针检查。
+
 ## 模板测量失败
 
 每次需要补测的 `deploy` 为每项测量登记新的尝试；测量失败或结果不明时，重跑 `deploy` 即可重测。同一项测量

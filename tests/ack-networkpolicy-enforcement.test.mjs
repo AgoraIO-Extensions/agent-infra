@@ -3048,6 +3048,7 @@ test("published historical Workers pass explicit and atomic rollback without a D
 	const probe = "deploy/ack/networkpolicy-probe.mjs";
 	const real = [
 		gate,
+		"deploy/ack/worker-network-source.ts",
 		probe,
 		"deploy/ack/networkpolicy-evidence.ts",
 		"deploy/ack/preview-agent-admission.ts",
@@ -3057,6 +3058,7 @@ test("published historical Workers pass explicit and atomic rollback without a D
 		policy,
 		"packages/platform-core/src/maintenance-network-evidence.ts",
 		"apps/platform-worker/Dockerfile",
+		"scripts/split-pnpm-deployment.mjs",
 		"apps/platform-worker/package.json",
 		"apps/platform-worker/tsdown.config.ts",
 		"apps/platform-worker/src/workload-network.ts",
@@ -3112,15 +3114,6 @@ test("published historical Workers pass explicit and atomic rollback without a D
 		await mkdir(join(verifier, file, ".."), { recursive: true });
 		await copyFile(join(root, file), join(verifier, file));
 	}
-	// Keep this fixture's Worker caller unaudited whatever the real tree registers.
-	const unauditedCaller = join(
-		verifier,
-		"apps/platform-worker/src/workload-public-route.ts",
-	);
-	await writeFile(
-		unauditedCaller,
-		`${await readFile(unauditedCaller, "utf8")}\n// test-only unaudited Worker caller\n`,
-	);
 	for (const file of [
 		"node_modules",
 		"deploy/ack/chart/files/worker-network-fields.mjs",
@@ -3164,7 +3157,13 @@ test("published historical Workers pass explicit and atomic rollback without a D
 	const old = commit();
 	await writeFile(buildConfig, currentBuild);
 	await writeFile(join(verifier, companionPath), published);
-	await writeFile(join(verifier, "README.md"), "next release");
+	// A real change to a mapped startup file outside the policy path.
+	const entry = join(verifier, "apps/platform-worker/src/deployment-entry.ts");
+	const oldEntry = await readFile(entry, "utf8");
+	await writeFile(
+		entry,
+		oldEntry + "\nexport function readUnrelatedCapacity() { return 42; }\n",
+	);
 	const current = commit();
 	const digests = {
 		[old]: "sha256:" + "b".repeat(64),
@@ -3306,6 +3305,7 @@ test("published historical Workers pass explicit and atomic rollback without a D
 	await stub(
 		"docker",
 		"fs.appendFileSync(process.env.TEST_DOCKER_LOG,'called\\n');" +
+			"if(process.env.TEST_DIFFERENT_TEMPLATES){process.stdout.write('{}');process.exit(0);}" +
 			"if(process.env.TEST_RENDERER_AVAILABLE) {" +
 			"const args=a.slice(a.indexOf('--input-type=module'));" +
 			"if(!a.includes('--network=none')||!a.includes('--read-only')||args.length!==3)process.exit(3);" +
@@ -3539,7 +3539,10 @@ else process.exit(1);`,
 	const callerSource = await readFile(executorPolicy, "utf8");
 	await writeFile(
 		executorPolicy,
-		callerSource + "\n// executor caller drift\n",
+		callerSource.replace(
+			"workerSelector: policy.workerSelector,",
+			"workerSelector: policy.platformApiSelector,",
+		),
 	);
 	commit();
 	const unreviewedApp = verify(1, true, {
@@ -3554,24 +3557,8 @@ else process.exit(1);`,
 	await t.test(
 		"probe assemble proves the frozen App and historical Worker against a newer executor",
 		async () => {
-			const fixtureTree = join(
-				root,
-				"tests/fixtures/networkpolicy-frozen-app-tree.txt",
-			);
-			const systemGit = execFileSync("which", ["git"], {
-				encoding: "utf8",
-			}).trim();
-			await stub(
-				"git",
-				`
-const refs=${JSON.stringify([old, current])};
-if(process.env.TEST_PROBE_REPLIES && a.includes("ls-tree") && refs.includes(a[a.indexOf("-r")+1])) {
-	process.stdout.write(fs.readFileSync(${JSON.stringify(fixtureTree)}));
-} else {
-	const result=require("node:child_process").spawnSync(${JSON.stringify(systemGit)},a,{stdio:"inherit"});
-	process.exit(result.status ?? 1);
-}`,
-			);
+			await writeFile(executorPolicy, callerSource + "\n// unrelated edit\n");
+			commit();
 			const world = cluster();
 			const historical = parseAllDocuments(manifest(old, rendered, false)).map(
 				(doc) => doc.toJS(),
@@ -3964,6 +3951,13 @@ if(process.env.TEST_PROBE_REPLIES && a.includes("ls-tree") && refs.includes(a[a.
 	const equivalentLibrary = verify(0, true, { TEST_RENDERER_AVAILABLE: "1" });
 	assert.equal(equivalentLibrary.status, 0, equivalentLibrary.stderr);
 	assert.match(await readFile(dockerLog, "utf8"), /called/);
+	const changedTemplates = verify(0, true, { TEST_DIFFERENT_TEMPLATES: "1" });
+	assert.equal(changedTemplates.status, 2);
+	assert.equal(
+		JSON.parse(changedTemplates.stderr).code,
+		"ACS_WORKER_SOURCE_UNPROVEN",
+	);
+	assert.equal(JSON.parse(changedTemplates.stderr).stage, "renderer-output");
 	const denied = verify(0, true);
 	assert.equal(denied.status, 2);
 	assert.doesNotMatch(denied.stderr, /private renderer detail/);
@@ -4007,52 +4001,6 @@ if(process.env.TEST_PROBE_REPLIES && a.includes("ls-tree") && refs.includes(a[a.
 	}
 });
 
-// #5532: the tree audited for 0e07b0f8..0c9b3767 stays registered as written.
-test("the audited Worker network mapping of 0c9b3767 stays registered", async () => {
-	const gate = await readFile(
-		new URL("../deploy/ack/networkpolicy-enforcement.mjs", import.meta.url),
-		"utf8",
-	);
-	const block = (start, end) => {
-		const index = gate.indexOf(start);
-		assert.ok(index >= 0, start);
-		return gate.slice(index, gate.indexOf(end, index));
-	};
-	const sources = block("const workerNetworkSources = [", "];")
-		.match(/"[^"]+"/g)
-		.map((value) => JSON.parse(value));
-	const registered = block(
-		"const historicalWorkerNetworkMappings = new Set([",
-		"]);",
-	)
-		.match(/"[a-f0-9]{64}"/g)
-		.map((value) => JSON.parse(value));
-	// The gate hashes the trimmed `git ls-tree -r <ref> -- <sources>` output.
-	const records = (
-		await readFile(
-			new URL(
-				"./fixtures/networkpolicy-worker-mapping-d6d681ed.txt",
-				import.meta.url,
-			),
-			"utf8",
-		)
-	).trim();
-	const entries = records.split("\n");
-	assert.ok(
-		entries.every((entry) => /^100644 blob [a-f0-9]{40}\t/u.test(entry)),
-	);
-	assert.deepEqual(
-		entries.map((entry) => entry.split("\t")[1]).toSorted(),
-		sources.toSorted(),
-	);
-	const mapping = createHash("sha256").update(records).digest("hex");
-	assert.equal(
-		mapping,
-		"d6d681ed8beff1619b2192df764e08a35a4a83438c815eb30af0504d499551d3",
-	);
-	assert.ok(registered.includes(mapping));
-});
-
 test("a headless executor archive must match the real release checkout and its own files", async (t) => {
 	const directory = await mkdtemp(join(tmpdir(), "ack-worker-release-"));
 	t.after(() => rm(directory, { recursive: true, force: true }));
@@ -4076,6 +4024,7 @@ test("a headless executor archive must match the real release checkout and its o
 	for (const path of [
 		"node_modules",
 		"packages",
+		"deploy/ack/worker-network-source.ts",
 		"deploy/ack/active-codex-trial.ts",
 		"deploy/ack/preview-agent-admission.ts",
 		"deploy/ack/private-input.ts",
