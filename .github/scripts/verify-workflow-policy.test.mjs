@@ -1357,3 +1357,17 @@ test("p1 access checking uses the existing preview status identity and only a bo
     assert.ok(validateWorkflowDocuments(changed).some(error => error.startsWith("Preview ")));
   }
 });
+
+test("only the fixed protected source probe receives the source configuration", async () => {
+  for (const mutate of [
+    workflow => { workflow.jobs.check.if += " || true"; },
+    workflow => { workflow.jobs.check.steps[0].env.EXECUTOR_SOURCE_SHA = "${{ inputs.image }}"; },
+    workflow => { workflow.jobs.check.permissions["id-token"] = "write"; },
+    workflow => { workflow.jobs.check.steps[3].env.MIRROR_REGISTRY_PASSWORD = "${{ secrets.MIRROR_REGISTRY_PASSWORD }}"; },
+    workflow => { workflow.jobs.check.steps[4].with.name = "mirror-receipt-${{ github.run_attempt }}"; },
+  ]) {
+    const workflows = await actualWorkflows();
+    mutate(workflows["check-mirror-sources.yml"]);
+    assert.ok(validateWorkflowDocuments(workflows).some(error => error.includes("Mirror source checks require protected main")));
+  }
+});
