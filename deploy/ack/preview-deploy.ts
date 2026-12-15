@@ -606,7 +606,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 					return;
 				}
 				assert(!expiredCandidateScopeSha256, "PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID");
-				if (before.state !== "deployed" && !continuedUid) {
+				if (before.state !== "deployed" && !continuedUid && !resumePreparation) {
 					const live = readNamespace();
 					if (live?.annotations?.[annotation("previous-uid")] && live.annotations[annotation("prepared-source")]) {
 						const ready = live.labels?.["agent-infra.agora.io/preview-status"] === "ready";
