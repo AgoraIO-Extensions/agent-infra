@@ -55,7 +55,8 @@ function github(env: NodeJS.ProcessEnv, remaining = () => Infinity): Actions {
 			input, env: { PATH: env.PATH, HOME: env.HOME, GH_TOKEN: env.GH_TOKEN }, timeout: timeout(60_000), killSignal: "SIGKILL", maxBuffer, stdio: ["pipe", "pipe", "pipe"],
 		});
 		assert(remaining() > 0, "PREVIEW_CHILD_TIMEOUT");
-		if (!result.error && result.status !== 0 && /^actions\/(?:runs|artifacts)\//u.test(path) &&
+		const artifactRead = /^actions\/(?:runs\/[1-9]\d*\/artifacts\?|artifacts\/[1-9]\d*\/zip$)/u.test(path);
+		if (!result.error && result.status !== 0 && artifactRead &&
 			/\(HTTP (?:404|410)\)\s*$/u.test(result.stderr?.toString() ?? "")) throw new Error("PREVIEW_ARTIFACT_MISSING");
 		assert(!result.error && result.status === 0, "PREVIEW_ACTIONS_UNAVAILABLE");
 		return result.stdout;
@@ -658,7 +659,7 @@ async function releaseSelected(output: string, env: NodeJS.ProcessEnv, injectedA
 			producer = mirrorProducer(actions, run, definition, prepare, selected, mode === "automatic-retry");
 		} catch (error) {
 			if (selected || !historical || !(error instanceof Error) || ![
-				"PREVIEW_ARTIFACT_MISSING", "PREVIEW_MIRROR_JOB_INVALID", "PREVIEW_MIRROR_UNTRUSTED",
+				"PREVIEW_MIRROR_JOB_INVALID", "PREVIEW_MIRROR_UNTRUSTED",
 				"MIRROR_PREVIEW_JOB_INVALID", "MIRROR_RUN_SOURCE_NOT_ON_MAIN",
 			].includes(error.message)) throw error;
 			return;

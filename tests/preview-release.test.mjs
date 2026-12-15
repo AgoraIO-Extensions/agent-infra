@@ -934,6 +934,136 @@ test("a manual rerun cannot establish a producer or substitute a newer receipt f
 	}
 });
 
+for (const command of ["deploy", "sample-browser-source"]) {
+	test(`the ${command} release CLI stops when a historical manual producer lookup fails`, async (t) => {
+		const f = fixture(t);
+		inheritedManualRetry(f);
+		setRetryCommand(f, command);
+		await f.select();
+		const dir = f.env.RUNNER_TEMP;
+		const calls = join(dir, "gh-calls");
+		const failureFile = join(dir, "gh-failure.json");
+		const later = addManualMirror(f, 83, 7, f.receipt);
+		const receipts = (id) =>
+			f.replies.get(`actions/runs/${id}/artifacts?per_page=100`)[0].artifacts;
+		for (const artifact of [
+			...f.prepareArtifacts,
+			...receipts(82),
+			...receipts(later.id),
+		]) {
+			const { file, value } = f.files.get(artifact.id);
+			writeFileSync(join(dir, file), JSON.stringify(value));
+			const archive = join(dir, artifact.id + ".zip");
+			execFileSync("zip", ["-q", archive, file], { cwd: dir });
+			const bytes = readFileSync(archive);
+			artifact.digest = digestOf(bytes);
+			artifact.size_in_bytes = bytes.length;
+		}
+		writeFileSync(
+			join(dir, "replies.json"),
+			JSON.stringify({
+				endpoints: Object.fromEntries(f.replies),
+				manualMirrors: f.manualMirrors,
+			}),
+		);
+		writeFileSync(
+			join(dir, "gh"),
+			`#!${process.execPath}
+const fs = require("node:fs");
+const path = require("node:path");
+const key = process.argv.at(-1).slice("repos/${repository}/".length);
+fs.appendFileSync(path.join(__dirname, "gh-calls"), key + "\\n");
+const failure = require("./gh-failure.json");
+const { endpoints, manualMirrors } = require("./replies.json");
+if (key === failure.endpoint) {
+  console.error("gh: lookup failed (HTTP " + failure.status + ")");
+  process.exitCode = 1;
+} else if (key.startsWith("actions/workflows/62/runs?")) {
+  const historical = failure.endpoint.endsWith("/zip") ? manualMirrors : manualMirrors.slice(0, 1);
+  const runs = key.includes("event=workflow_dispatch") ? historical : [];
+  process.stdout.write(JSON.stringify([{ workflow_runs: runs }]));
+} else if (key.endsWith("/zip")) {
+  process.stdout.write(fs.readFileSync(path.join(__dirname, key.split("/")[2] + ".zip")));
+} else if (Object.hasOwn(endpoints, key)) {
+  process.stdout.write(JSON.stringify(endpoints[key]));
+} else {
+  console.error("gh: unexpected request (HTTP 500)");
+  process.exitCode = 1;
+}
+`,
+			{ mode: 0o700 },
+		);
+		const skipPollInterval = join(dir, "skip-poll.cjs");
+		writeFileSync(
+			skipPollInterval,
+			`
+require("node:timers/promises").setTimeout = async () => {};
+require("node:module").syncBuiltinESMExports();
+`,
+		);
+		const run = (failure) => {
+			rmSync(f.output, { force: true });
+			rmSync(join(dir, "preview-mirror-51-2.json"), { force: true });
+			writeFileSync(calls, "");
+			writeFileSync(failureFile, JSON.stringify(failure));
+			return spawnSync(
+				process.execPath,
+				[
+					...process.execArgv,
+					"--require",
+					skipPollInterval,
+					"deploy/ack/preview-release.ts",
+					f.output,
+				],
+				{
+					env: {
+						...f.env,
+						PREVIEW_SITE_PRECHECK: f.env.PREVIEW_SITE_PRECHECK ?? "51/2/none",
+					},
+					encoding: "utf8",
+					timeout: 35_000,
+				},
+			);
+		};
+		const assertLookupWithoutDispatch = (endpoint) => {
+			const queried = readFileSync(calls, "utf8").trim().split("\n");
+			assert(queried.includes(endpoint));
+			assert(
+				!queried.some((key) => key.endsWith("/dispatches")),
+				queried.join("\n"),
+			);
+		};
+		for (const suffix of ["", "/jobs?per_page=100"]) {
+			const endpoint = "actions/runs/82/attempts/1" + suffix;
+			for (const status of [404, 410]) {
+				await t.test(`${suffix ? "jobs" : "attempt"} HTTP ${status}`, () => {
+					const result = run({ endpoint, status });
+					assertLookupWithoutDispatch(endpoint);
+					assert.equal(result.status, 1, result.stderr);
+					assert.equal(result.stderr.trim(), "PREVIEW_ACTIONS_UNAVAILABLE");
+					assert.equal(existsSync(f.output), false);
+				});
+			}
+		}
+		await t.test(
+			"a genuinely missing receipt allows the next completed historical mirror",
+			() => {
+				const endpoint = `actions/artifacts/${receipts(82)[0].id}/zip`;
+				const result = run({ endpoint, status: 410 });
+				assertLookupWithoutDispatch(endpoint);
+				assert.equal(result.status, 0, result.stderr);
+				assert.deepEqual(JSON.parse(result.stdout), {
+					prepareRun: 71,
+					attempt: 1,
+					mirrorRun: 83,
+					mirrorAttempt: 1,
+					status: "passed",
+				});
+			},
+		);
+	});
+}
+
 test("only a trusted terminal failure permits the parent retry to look up historical manual mirrors", async (t) => {
 	for (const [label, change, error] of [
 		[
