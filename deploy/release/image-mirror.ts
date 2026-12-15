@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isPreviewSlot, previewSlot, type PreviewSlot } from "../ack/preview-slot.ts";
 import { mirrorMinutes } from "./image-mirror-budgets.ts";
+import { diagnoseCopy, type CopyDiagnostic } from "./image-mirror-diagnostics.ts";
 import { previewArtifactReader } from "./preview-artifact.ts";
 
 // Copies standard images byte-for-byte from GHCR to the internal registry (workflow Spec §10.4).
@@ -31,9 +32,11 @@ type MirrorOperation =
 	| { stage: "source_platform" | "copy" | "target_readback"; source: number; attempt: number };
 type CopyProgress = { elapsedMs: number; processRead: "advanced" | "unchanged" | "unavailable" };
 type ReportCopyProgress = (progress: CopyProgress) => void;
+type CopyObservation = { approvedBlobs: string[]; report: (diagnostic: CopyDiagnostic) => void };
 type MirrorProgress =
 	| ({ event: "mirror_operation" } & MirrorOperation)
-	| ({ event: "mirror_copy_progress"; stage: "copy"; source: number; attempt: number } & CopyProgress);
+	| ({ event: "mirror_copy_progress"; stage: "copy"; source: number; attempt: number } & CopyProgress)
+	| ({ event: "mirror_copy_diagnostic"; source: number; attempt: number } & CopyDiagnostic);
 type ReportProgress = (name: string, progress: MirrorProgress) => void;
 export type MirrorImage = { name: string; digest: string; source: string };
 export type MirrorPlan =
@@ -50,7 +53,7 @@ export type MirrorRegistry = {
 	 */
 	platform(source: string, deadline: number): { mediaType?: string; os?: string; architecture?: string; blobs?: string[] };
 	/** The deadline uses the same clock as the mirror. */
-	copy(source: string, tag: string, pinned: string, deadline: number, reportProgress?: ReportCopyProgress): Promise<void> | void;
+	copy(source: string, tag: string, pinned: string, deadline: number, reportProgress?: ReportCopyProgress, observation?: CopyObservation): Promise<void> | void;
 	/**
 	 * Mounts a blob another repository of the destination already holds into `repository` (OCI cross-repository
 	 * mount), so the copy does not read it from the source. True only when the registry mounted it; any failure
@@ -425,11 +428,22 @@ export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: M
 			for (let attempt = 0; attempt < 3; attempt++) {
 				if (now() >= copyDeadline()) return result("failed", "MIRROR_TOTAL_TIMEOUT");
 				const sequence = { source: sourceNumber, attempt: attempt + 1 };
+				const observation = reportProgress && {
+					approvedBlobs: platform.blobs ?? [],
+					report(diagnostic: CopyDiagnostic) {
+						try {
+							reportProgress(image.name, { event: "mirror_copy_diagnostic", ...sequence, ...diagnostic });
+						} catch {
+							// Diagnostics cannot change the receipt or retry decisions.
+						}
+					},
+				};
 				try {
 					reportOperation({ stage: "copy", ...sequence });
 					await registry.copy(reference, target.tag, target.pinned, copyDeadline(),
 						reportProgress && ((progress) =>
-							reportProgress(image.name, { event: "mirror_copy_progress", stage: "copy", ...sequence, ...progress })));
+							reportProgress(image.name, { event: "mirror_copy_progress", stage: "copy", ...sequence, ...progress })),
+						observation);
 				} catch (error) {
 					if ((error instanceof Error && error.message === "MIRROR_TOTAL_TIMEOUT") ||
 						now() >= copyDeadline()) return result("failed", "MIRROR_TOTAL_TIMEOUT");
@@ -444,7 +458,9 @@ export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: M
 				reportOperation({ stage: "target_readback", ...sequence });
 				const copied = registry.manifest(target.pinned, copyDeadline());
 				if (now() >= copyDeadline()) return result("failed", "MIRROR_TOTAL_TIMEOUT");
-				if (copied === undefined || sha256(copied) !== image.digest) return result("failed", "MIRROR_DIGEST_MISMATCH");
+				const verified = copied !== undefined && sha256(copied) === image.digest;
+				observation?.report({ side: "target", phase: "readback", status: verified ? "succeeded" : "failed", object: image.digest });
+				if (!verified) return result("failed", "MIRROR_DIGEST_MISMATCH");
 				hold(copied, repository);
 				return result("copied");
 			}
@@ -516,7 +532,7 @@ function copyBytesRead(pid: number | undefined) {
 }
 
 function copyWithDeadline(crane: string, source: string, tag: string, env: NodeJS.ProcessEnv,
-	deadline: number, targetHost: string, sourceHosts: string[], reportProgress?: ReportCopyProgress) {
+	deadline: number, targetHost: string, sourceHosts: string[], reportProgress?: ReportCopyProgress, observation?: CopyObservation) {
 	return new Promise<void>((resolve, reject) => {
 		const started = performance.now();
 		let idleDeadline = started + mirrorCommandTimeoutMs;
@@ -528,6 +544,17 @@ function copyWithDeadline(crane: string, source: string, tag: string, env: NodeJ
 			env, encoding: "buffer", maxBuffer: mirrorMaxBuffer, killSignal: "SIGKILL",
 		}, (error, _stdout, stderr) => {
 			clearTimeout(timer);
+			if (observation) {
+				let diagnostic: CopyDiagnostic = { side: "unknown", phase: "unknown", status: "unknown", object: "unknown" };
+				if (!timeout) {
+					try {
+						diagnostic = diagnoseCopy(stderr, source, tag, observation.approvedBlobs, !error);
+					} catch {
+						// The existing private error classification runs independently.
+					}
+				}
+				observation.report(diagnostic);
+			}
 			if (timeout === "total") reject(new Error("MIRROR_TOTAL_TIMEOUT"));
 			else if (error) {
 				const killedForIdle = timeout === "idle" && killedForTimeout && error.signal === "SIGKILL";
@@ -860,8 +887,8 @@ async function copyCommand(plan: MirrorPlan, output: string) {
 				const config = JSON.parse(boundedRead(["config", source], deadline, mirrorSourceReadTimeoutMs).toString("utf8"));
 				return { mediaType: manifest.mediaType, os: config.os, architecture: config.architecture, blobs: manifestBlobs(JSON.stringify(manifest)) };
 			},
-			copy(source, tag, _pinned, deadline, reportProgress) {
-				return copyWithDeadline(crane, source, tag, env, deadline, prefix.split("/")[0] as string, sourceHosts, reportProgress);
+			copy(source, tag, _pinned, deadline, reportProgress, observation) {
+				return copyWithDeadline(crane, source, tag, env, deadline, prefix.split("/")[0] as string, sourceHosts, reportProgress, observation);
 			},
 			mount(repository, digest, from, deadline) {
 				return mountBlob(repository, digest, from, {
