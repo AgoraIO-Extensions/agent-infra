@@ -1,6 +1,7 @@
 import type {
 	SessionRecoveryConversationAdmissionsV1,
 	SessionRecoveryReserveWriterStateV1,
+	WorkerNetworkMountV1,
 } from "@agent-infra/platform-core";
 import { sql } from "drizzle-orm";
 import {
@@ -44,6 +45,13 @@ export const sessionRecoveryWriterObservations = platformSchema.table(
 		ordinaryPreviousAt: timestamp("ordinary_previous_at", {
 			withTimezone: true,
 		}),
+		workerNetworkMount: jsonb(
+			"worker_network_mount",
+		).$type<WorkerNetworkMountV1>(),
+		workerNetworkMountPreviousAt: timestamp(
+			"worker_network_mount_previous_at",
+			{ withTimezone: true },
+		),
 	},
 	(table) => [
 		index("session_recovery_writer_pod_idx").on(table.podUid),

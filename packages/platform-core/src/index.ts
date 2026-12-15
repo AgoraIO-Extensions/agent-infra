@@ -277,6 +277,11 @@ export {
 export * from "./wecom-setup.js";
 export * from "./wecom-setup-activation.js";
 export {
+	type WorkerNetworkMountV1,
+	workerNetworkMountFiles,
+	workerNetworkMountSetSha256V1,
+} from "./worker-network-mount.js";
+export {
 	compileWorkloadEgressRulesV1,
 	fileExchangeOriginPortV1,
 	isFileExchangeOriginV1,

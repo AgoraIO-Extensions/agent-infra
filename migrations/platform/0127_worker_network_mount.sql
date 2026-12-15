@@ -1,0 +1,2 @@
+ALTER TABLE "platform"."session_recovery_writer_observations" ADD COLUMN "worker_network_mount" jsonb;--> statement-breakpoint
+ALTER TABLE "platform"."session_recovery_writer_observations" ADD COLUMN "worker_network_mount_previous_at" timestamp with time zone;

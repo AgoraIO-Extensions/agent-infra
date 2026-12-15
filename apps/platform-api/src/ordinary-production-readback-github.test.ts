@@ -1,4 +1,5 @@
 import {
+	networkMountsPlanProcessPrefixV1,
 	ordinaryReadbackPlanNameV1,
 	ordinaryReadbackScopeNameV1,
 } from "@agent-infra/contracts/pilot";
@@ -203,3 +204,135 @@ it.each(["lightweight", "annotated"] as const)(
 		await expect(check(apply)).resolves.toBe(false);
 	},
 );
+
+it("authorizes the fixed rollback scope only for its approved native Apply and exact Plan", async () => {
+	const repo = { id: 1316991471 };
+	const scope = {
+		purpose: "network-mounts",
+		command: "rollback",
+		direction: "rollback",
+		dispatchSha: "a".repeat(40),
+		executorTree: "b".repeat(40),
+		deploymentCommit: "c".repeat(40),
+		run: "4001",
+		attempt: "1",
+		phase: "apply",
+		registration: "e1f00aba-2aaa-4111-8111-4b786fb50e39",
+		target: {
+			namespace: "agent-infra",
+			release: "agent-infra",
+			namespaceUid: "e1f00aba-2aaa-4111-8111-4b786fb50e39",
+			revision: 12,
+			manifestRevision: 10,
+			sourceSha: "d".repeat(40),
+		},
+		history: { revision: 13, sha256: "e".repeat(64) },
+		recovery: { revision: 9, sha256: "a".repeat(64) },
+		liveManifestSha256: "b".repeat(64),
+		inventorySha256: "c".repeat(64),
+		workerSetSha256: "d".repeat(64),
+	} as const;
+	const time = (millisecondsAgo: number) =>
+		new Date(Date.now() - millisecondsAgo).toISOString();
+	const jobs = [
+		{
+			id: 1,
+			name: "Plan",
+			status: "completed",
+			conclusion: "success",
+			started_at: time(30_000),
+			completed_at: time(25_000),
+		},
+		{
+			id: 2,
+			name: "Approve",
+			status: "completed",
+			conclusion: "success",
+			started_at: time(24_000),
+			completed_at: time(23_000),
+		},
+		{
+			id: 3,
+			name: "Apply",
+			status: "in_progress",
+			conclusion: null,
+			started_at: time(22_000),
+			completed_at: null,
+		},
+	].map((job) => ({
+		...job,
+		run_id: 4001,
+		run_attempt: 1,
+		head_sha: scope.dispatchSha,
+	}));
+	const artifact = (name: string, createdAt: string) => ({
+		name,
+		created_at: createdAt,
+		expired: false,
+		size_in_bytes: 234,
+		digest: `sha256:${"1".repeat(64)}`,
+		workflow_run: {
+			id: 4001,
+			head_sha: scope.dispatchSha,
+			head_branch: "main",
+			repository_id: repo.id,
+			head_repository_id: repo.id,
+		},
+	});
+	const plan = artifact(await ordinaryReadbackPlanNameV1(scope), time(28_000));
+	const processesSha256 = "f".repeat(64);
+	const processPlan = artifact(
+		(await networkMountsPlanProcessPrefixV1(scope)) + processesSha256,
+		time(27_000),
+	);
+	let registration = artifact(
+		await ordinaryReadbackScopeNameV1(scope),
+		time(5_000),
+	);
+	let command = "rollback";
+	const read = vi.fn<typeof fetch>(async (input) => {
+		const resource = new URL(String(input)).pathname.split("/agent-infra/")[1];
+		if (resource === "actions/runs/4001/attempts/1") {
+			return Response.json({
+				id: 4001,
+				run_attempt: 1,
+				head_sha: scope.dispatchSha,
+				head_branch: "main",
+				path: ".github/workflows/deploy-production.yml",
+				repository: repo,
+				head_repository: repo,
+				status: "in_progress",
+				event: "workflow_dispatch",
+				display_title: `workflow_dispatch | deploy-production | ${command}`,
+			});
+		}
+		if (resource === "actions/runs/4001/attempts/1/jobs")
+			return Response.json({ total_count: jobs.length, jobs });
+		if (resource === "actions/runs/4001/artifacts")
+			return Response.json({
+				total_count: 3,
+				artifacts: [plan, processPlan, registration],
+			});
+		throw new Error("unexpected URL");
+	});
+	const check = (
+		request: Parameters<typeof verifyOrdinaryNativeBinding>[0] = scope,
+	) =>
+		verifyOrdinaryNativeBinding(request, "3", AbortSignal.timeout(3_000), read);
+	await expect(check()).resolves.toEqual({ processesSha256 });
+	jobs[1]!.conclusion = "failure";
+	await expect(check()).resolves.toBe(false);
+	jobs[1]!.conclusion = "success";
+	command = "deploy";
+	await expect(check()).resolves.toBe(false);
+	command = "rollback";
+	const anotherTarget = {
+		...scope,
+		recovery: { ...scope.recovery, revision: 8 },
+	};
+	registration = artifact(
+		await ordinaryReadbackScopeNameV1(anotherTarget),
+		time(5_000),
+	);
+	await expect(check(anotherTarget)).resolves.toBe(false);
+});
