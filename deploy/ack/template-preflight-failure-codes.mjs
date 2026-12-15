@@ -180,12 +180,38 @@ function diagnosticCode(error) {
 			(error?.code === "ABORT_ERR" || error?.signal ? "ABORTED" : "UNKNOWN");
 }
 
-export function qualificationFailure(stage, error) {
-	return formatQualificationFailure(stage, diagnosticCode(error));
+export function qualificationFailure(stage, error, cleanup = new Map()) {
+	return formatQualificationFailure(stage, diagnosticCode(error), cleanup);
 }
 
-export function formatQualificationFailure(stage, code) {
-	return "ACK_4405_QUALIFICATION_FAILED stage=" + stage + " code=" + code;
+const resourceCleanupSteps = ["create-unconfirmed", "initial-read", "identity-drift", "delete-unconfirmed",
+	"readback-unconfirmed", "absence-timeout", "ledger-write"];
+const qualificationCleanupSteps = new Map([
+	["Pod", resourceCleanupSteps], ["Secret", resourceCleanupSteps], ["PersistentVolumeClaim", resourceCleanupSteps],
+	["NetworkPolicy", resourceCleanupSteps], ["ServiceAccount", resourceCleanupSteps],
+	["PrivateDirectory", ["remove"]], ["MaintenanceDirectory", ["remove"]],
+]);
+
+/** @param {Map<string, string>} cleanup */
+function cleanupSuffix(cleanup) {
+	const fields = [...qualificationCleanupSteps].flatMap(([resource, steps]) => {
+		const step = cleanup.get(resource);
+		return step && steps.includes(step) ? [resource + ":" + step] : [];
+	});
+	return fields.length ? " cleanup=" + fields.join(",") : "";
+}
+
+export function qualificationCleanupFailureCode(cleanup) {
+	return cleanup.size === 1 && cleanup.has("PrivateDirectory")
+		? "PREFLIGHT_PRIVATE_CLEANUP_FAILED" : "PREFLIGHT_CLEANUP_FAILED";
+}
+
+export function formatQualificationFailure(stage, code, cleanup = new Map()) {
+	return "ACK_4405_QUALIFICATION_FAILED stage=" + stage + " code=" + code + cleanupSuffix(cleanup);
+}
+
+export function withMaintenanceDirectoryFailure(diagnostic) {
+	return diagnostic + (diagnostic.includes(" cleanup=") ? "," : " cleanup=") + "MaintenanceDirectory:remove";
 }
 
 export const preflightDiagnosticMaxLength = 192;
@@ -227,9 +253,24 @@ function readDiagnostic(status, output, pattern, stages, allowedCode) {
 		return { stage: fields[1], code: fields[2] };
 }
 
+export const qualificationDiagnosticMaxLength = 384;
+
 export function readQualificationFailure(status, stderr) {
-	return readDiagnostic(status, stderr, /^ACK_4405_QUALIFICATION_FAILED stage=([a-z-]+) code=([A-Z0-9_]+)$/u,
-		qualificationStages, qualificationCode);
+	if (status !== 1 || typeof stderr !== "string" || stderr.length > qualificationDiagnosticMaxLength || !stderr.endsWith("\n")) return;
+	const line = stderr.slice(0, -1);
+	const fields = /^ACK_4405_QUALIFICATION_FAILED stage=([a-z-]+) code=([A-Z0-9_]+)(?: cleanup=([A-Za-z:,-]+))?$/u.exec(line);
+	if (fields?.[0] !== line || !qualificationStages.has(fields[1]) || !qualificationCode(fields[2])) return;
+	const [, stage, code, details] = fields;
+	if (details === undefined) return { stage, code };
+	const cleanup = new Map(details.split(",").map(entry => entry.split(":")));
+	if (cleanup.has("MaintenanceDirectory") || cleanupSuffix(cleanup) !== " cleanup=" + details) return;
+	const podStep = cleanup.get("Pod");
+	if (podStep && podStep !== "ledger-write" &&
+		[...cleanup.keys()].some(resource => resource !== "Pod" && resource !== "PrivateDirectory")) return;
+	if (stage === "cleanup") {
+		if (code !== qualificationCleanupFailureCode(cleanup)) return;
+	} else if (code === "PREFLIGHT_CLEANUP_FAILED" || code === "PREFLIGHT_PRIVATE_CLEANUP_FAILED") return;
+	return { stage, code, cleanup };
 }
 
 export function formatPreviewPreflightFailure(stage, code) {

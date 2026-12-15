@@ -319,6 +319,9 @@ export async function apiFixture(
 		: undefined;
 	const objects = new Map();
 	const calls = [];
+	let podDeleteAttempted = false;
+	let podRemovalReads = 0;
+	let deniedInitialRead = false;
 	const writes = [];
 	let runtimeStartup;
 	let portForwardRejection;
@@ -513,6 +516,10 @@ export async function apiFixture(
 					: undefined,
 				receiptUid: objects.get(candidateReceiptName).metadata.uid,
 				receiptPatches,
+				deniedInitialRead,
+				remainingKinds: [...objects.keys()].filter(
+					(key) => key !== candidateReceiptName,
+				),
 				receiptVersion:
 					objects.get(candidateReceiptName).metadata.resourceVersion,
 				receiptStatus: objects.get(candidateReceiptName)?.data?.["receipt.json"]
@@ -721,11 +728,13 @@ export async function apiFixture(
 					"k8s.aliyun.com/eci-instance-id": "eci-fixture",
 				};
 				object.status = {
-					phase: "Running",
+					phase:
+						mode === "cleanup-readiness-owner-drift" ? "Pending" : "Running",
 					conditions: [
 						{
 							type: "Ready",
-							status: "True",
+							status:
+								mode === "cleanup-readiness-owner-drift" ? "False" : "True",
 							lastTransitionTime: new Date().toISOString(),
 						},
 					],
@@ -741,6 +750,8 @@ export async function apiFixture(
 			}
 			objects.set(resource, object);
 			writes.push([verb, resource, object.metadata.name, uid]);
+			if (resource === "pods" && mode === "cleanup-create-unknown")
+				return reply(500, status(500, "synthetic private create response"));
 			return reply(201, object);
 		}
 		if (name === candidateReceiptName) {
@@ -821,7 +832,17 @@ export async function apiFixture(
 		const stored = objects.get(resource);
 		const object =
 			!mentioned || stored?.metadata.name === mentioned ? stored : undefined;
-		if (verb === "list") return reply(200, list(object ? [object] : []));
+		if (verb === "list") {
+			if (
+				object &&
+				resource === "pods" &&
+				mode === "cleanup-readiness-owner-drift"
+			) {
+				object.metadata.labels["agent-infra.validation-owner"] = "changed";
+				return reply(403, status(403, "synthetic private readiness list"));
+			}
+			return reply(200, list(object ? [object] : []));
+		}
 		if (verb === "watch" && object) {
 			response.writeHead(200, { "content-type": "application/json" });
 			response.write(JSON.stringify({ type: "ADDED", object }) + "\n");
@@ -840,10 +861,38 @@ export async function apiFixture(
 			);
 			return;
 		}
+		if (
+			verb === "get" &&
+			resource === "pods" &&
+			podDeleteAttempted &&
+			mode === "cleanup-readback-transient" &&
+			++podRemovalReads === 1
+		)
+			return reply(403, status(403, "synthetic private transient readback"));
 		if (!object)
 			return reply(404, status(404, `${resource} "${name}" not found`));
-		if (verb === "get") return reply(200, object);
+		if (verb === "get") {
+			if (
+				resource === "pods" &&
+				mode === "cleanup-initial-read-transient" &&
+				portForwardRejection === 503 &&
+				!deniedInitialRead
+			) {
+				deniedInitialRead = true;
+				return reply(403, status(403, "synthetic private initial read"));
+			}
+			if (resource === "pods" && podDeleteAttempted) {
+				if (mode === "cleanup-readback-denied")
+					return reply(403, status(403, "synthetic private readback response"));
+				if (mode === "cleanup-delayed" && ++podRemovalReads === 3) {
+					objects.delete(resource);
+					return reply(404, status(404, "synthetic delayed absence"));
+				}
+			}
+			return reply(200, object);
+		}
 		if (verb === "delete") {
+			if (resource === "pods") podDeleteAttempted = true;
 			const { preconditions } = await readJson(request);
 			if (
 				["foreign-resource", "foreign-resource-forward-failed"].includes(
@@ -858,7 +907,21 @@ export async function apiFixture(
 			)
 				return reply(409, status(409, "cleanup conflict"));
 			writes.push([verb, resource, name, preconditions.uid]);
+			if (
+				resource === "pods" &&
+				[
+					"cleanup-delayed",
+					"cleanup-still-present",
+					"cleanup-readback-denied",
+				].includes(mode)
+			) {
+				object.metadata.deletionTimestamp = new Date().toISOString();
+				object.metadata.resourceVersion = String(++version);
+				return reply(202, object);
+			}
 			objects.delete(resource);
+			if (resource === "pods" && mode === "cleanup-delete-unknown")
+				return reply(500, status(500, "synthetic private delete response"));
 			return reply(200, {
 				apiVersion: "v1",
 				kind: "Status",
@@ -953,7 +1016,11 @@ export async function apiFixture(
 		calls.push({ verb, resource: "pods/" + channel, name: resourceName });
 		if (
 			channel === "portforward" &&
-			["forward-failed", "foreign-resource-forward-failed"].includes(mode)
+			[
+				"forward-failed",
+				"foreign-resource-forward-failed",
+				"cleanup-initial-read-transient",
+			].includes(mode)
 		) {
 			portForwardRejection ??= 503;
 			socket.end(
