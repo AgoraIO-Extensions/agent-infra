@@ -132,9 +132,79 @@ function writePath(tree: ts.SourceFile) {
 	return checkedSource(tree.fileName, source);
 }
 
+// Tokenize printed nodes instead of removing whitespace in string literals.
+// Exact substitutions below describe the optional preview-only binding checks.
+// Nothing in an unknown predicate or argument is discarded.
+function tokens(node: ts.Node, tree: ts.SourceFile) {
+	const parts: string[] = [];
+	function collect(current: ts.Node) {
+		const children = current.getChildren(tree);
+		if (children.length) for (const child of children) collect(child);
+		else if (current.kind !== ts.SyntaxKind.SyntaxList && current.kind !== ts.SyntaxKind.EndOfFileToken)
+			parts.push(current.getText(tree));
+	}
+	collect(node);
+	return parts.join(" ");
+}
+function exact(text: string) {
+	const tree = checkedSource("statement.ts", text);
+	return tokens(tree, tree);
+}
+
+// Inspect the entire tick. Deployment binding invalidation only advances an
+// already failed, rejected or ready state, never one that is applying.
+function reconciliation(tree: ts.SourceFile) {
+	const method = tree.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === "createWorkloadReconciliationV1");
+	assert(method);
+	const binding = exact(`
+		const attemptedBinding = state.attemptedDeploymentBinding;
+		const fingerprint = runtime.deploymentBindingFingerprint?.(state);
+		const deploymentBinding = typeof fingerprint === "object" ? await fingerprint : fingerprint;
+		const needsBindingPreflight =
+			state.phase === "failed" || state.phase === "rejected"
+				? deploymentBinding !== undefined && deploymentBinding !== attemptedBinding
+				: state.phase === "ready" && (deploymentBinding === undefined || deploymentBinding !== attemptedBinding) &&
+					(await runtime.deploymentBindingChanged?.(state));
+		if (!stopped && !state.retainedFailure && needsBindingPreflight)
+			return advance("preflight", {
+				candidate: { configuration: state.candidate.configuration, deployment: null, },
+				revision: nextRevision(state.revision), failureCode: null, rollback: false,
+				...(deploymentBinding === undefined ? {} : { attemptedDeploymentBinding: deploymentBinding }),
+			});`);
+	const update = exact(`if (deploymentBinding !== undefined && deploymentBinding !== attemptedBinding)
+		state = { ...state, attemptedDeploymentBinding: deploymentBinding, };`);
+	const code = tokens(method, tree);
+	const split = exact("let state: WorkloadReconciliationStateV1 = startingState;");
+	if (!code.includes(split)) return code;
+	const [start, rest, ...duplicates] = code.split(split);
+	assert(!duplicates.length && rest.includes(binding) && rest.includes(update));
+	return (start.replace(/\bstartingState\b/gu, "state").replace("attemptedDeploymentBinding : ___ , ", "") +
+		rest.replace(binding, "").replace(update, "")).replace(/ {2,}/gu, " ");
+}
+
+function adapterBindings(node: ts.FunctionDeclaration, tree: ts.SourceFile) {
+	assert(node.body);
+	const statements = node.body.statements.map(stmt => printer.printNode(ts.EmitHint.Unspecified, stmt, tree));
+	const lines = statements.slice(0, -1).map(value => value.replace(/\s+/gu, " "));
+	const oldBinding = 'const agentBindings = state ? bindingsForAgent(state.candidate.configuration.agentId) : templateModelBindings;';
+	const verified = 'if (modelProjection && state && purpose === "authorize") { const binding = standardTemplateModelBindingV1(state.candidate.configuration.source, agentBindings); if (!isDeepStrictEqual(modelProjection.standardTemplateBinding, binding)) throw new ModelConfigurationErrorV1(); }';
+	const ordinary = 'const standardTemplateBinding = state?.candidate.configuration.source.kind === "standard" && purpose === "authorize" ? standardTemplateModelBindingV1(state.candidate.configuration.source, agentBindings) : undefined;';
+	// apply always supplies "authorize" and no readiness override. Validate the
+	// preview predicate as written before taking the ordinary binding branch.
+	if (lines.length === 6 &&
+		lines[0] === 'const agentBindings = state && purpose === "authorize" ? bindingsForAgent(state.candidate.configuration.agentId, currentConfigurationRevision) : templateModelBindings;' &&
+		lines[2] === 'const frozenBinding = modelProjection?.standardTemplateBinding;' &&
+		lines[3] === 'const scopedClaudeReadback = readiness?.retainScopedClaude && state && frozenBinding?.driver === "claude" && /^agent-infra-preview-p[2-5]$/u.test(options.policy.namespace) && (frozenBinding.transport === "paseo-sdk-pod" || options.claudePaseoCandidate?.target.agentId === state.candidate.configuration.agentId);' &&
+		lines[4] === ordinary.replace("? standardTemplateModelBindingV1", "? scopedClaudeReadback ? frozenBinding : standardTemplateModelBindingV1") &&
+		lines[5] === 'if (modelProjection && purpose === "authorize" && !isDeepStrictEqual(frozenBinding, standardTemplateBinding)) throw new ModelConfigurationErrorV1();')
+		return [oldBinding, lines[1], verified, ordinary, statements.at(-1)];
+	return [...lines, statements.at(-1)];
+}
+
 function projection(path: string, source: string) {
 	const parsed = checkedSource(path, source);
 	const tree = path.endsWith("/workload-runtime.ts") ? writePath(parsed) : parsed;
+	if (path.endsWith("/workload-reconciliation.ts")) return [reconciliation(tree)];
 	const result = new Map<ts.Node, string>();
 	const emit = (node: ts.Node) => result.set(node, printer.printNode(ts.EmitHint.Unspecified, node, tree));
 	function visit(node: ts.Node) {
@@ -146,6 +216,15 @@ function projection(path: string, source: string) {
 			assert(owner?.body?.statements.some(stmt => printer.printNode(ts.EmitHint.Unspecified, stmt, tree) ===
 				"const verifiedState = { ...state, candidate: state.verified };"));
 			return;
+		}
+		if (ts.isFunctionDeclaration(node) && node.name?.text === "createAdapter") {
+			// Defaults can alter policy even when the invocation is unchanged.
+			for (const parameter of node.parameters) {
+				if (parameter.name.getText(tree) !== "currentConfigurationRevision" || parameter.initializer)
+					emit(parameter.name);
+				if (parameter.initializer) emit(parameter.initializer);
+			}
+			result.set(node, JSON.stringify(adapterBindings(node, tree)));
 		}
 		if (ts.isFunctionDeclaration(node) && node.name && ["createWorkloadRuntimeV1", "createProductionWorkloadWorkerOptionsV1", "createPreparedOwning", "createWorkloadReconciliationV1"].includes(node.name.text)) {
 			for (const parameter of node.parameters) {
@@ -162,7 +241,7 @@ function projection(path: string, source: string) {
 			const bindings = node.importClause?.namedBindings;
 			if (!bindings || !ts.isNamedImports(bindings) || node.importClause?.name) emit(node);
 			else for (const binding of bindings.elements) {
-				if (/egress|network|snapshot|createKubernetesRuntimeAdapter|createMultiServiceRuntimeOperations|createProductionWorkloadWorkerOptions|bindHostnameRouteConfiguration|^WorkloadKubernetesError/i.test(binding.getText(tree)) && !binding.isTypeOnly)
+				if (/egress|network|snapshot|createKubernetesRuntimeAdapter|createWorkerKubernetesClient|standardTemplateModelBinding|workerTemplateBindingsForAgent|createMultiServiceRuntimeOperations|createProductionWorkloadWorkerOptions|bindHostnameRouteConfiguration|^WorkloadKubernetesError/i.test(binding.getText(tree)) && !binding.isTypeOnly)
 					result.set(binding, JSON.stringify([node.moduleSpecifier.getText(tree), binding.getText(tree)]));
 			}
 			return;
@@ -172,10 +251,53 @@ function projection(path: string, source: string) {
 			"captureWorkloadInput", "createPrepared", "prepare", "createPlatformWorkloadWorkerOptionsV1",
 			"restoreSnapshotProjection", "assertSnapshotDeploymentPolicy", "desired",
 		].includes(node.name.text)) emit(node);
+		if (ts.isFunctionDeclaration(node) && node.name?.text === "createProductionWorkloadWorkerOptionsV1") {
+			// Retain the entire startup path, including client construction,
+			// namespace checks, configuration loading, aliases and early exits.
+			const code = tokens(node, tree);
+			const preview = exact(`
+				const roleDirectory = "file:///var/run/agent-infra/deployment/";
+				const claudePaseoCandidate = await readClaudePaseoCandidateBindingV1(roleDirectory);
+				if (claudePaseoCandidate) {
+					const { target, scope, capacity } = claudePaseoCandidate;
+					const raw = BrowserReleaseCandidateV1Schema.parse(
+						JSON.parse(await readFile(new URL("browser-conformance-candidate.json", roleDirectory), "utf8",),),
+					);
+					const approved = parseWorkloadExecutionCapacityV1(capacity);
+					if (scope.namespace !== input.policy.namespace ||
+						!isDeepStrictEqual(raw, { ...scope, claudePaseo: target }) ||
+						approved.imageDigest !== target.imageDigest ||
+						approved.resourceProfileRef !== input.policy.resourceProfileRef ||
+						approved.maximumConcurrentExecutions !== 1 ||
+						approved.resourceConfigurationHash !== workloadResourceConfigurationHashV1(input.policy))
+						throw new Error("CLAUDE_PASEO_CANDIDATE_BINDING_INVALID");
+				}`);
+			result.set(node, code.replace(preview + " ", "")
+				.replace("input . policy . namespace , Date . now , claudePaseoCandidate , )", "input . policy . namespace , )")
+				.replace("templateModelBindings , claudePaseoCandidate , singleAgentReadiness", "templateModelBindings , singleAgentReadiness"));
+			return;
+		}
+		if (ts.isVariableDeclaration(node) && ts.isObjectBindingPattern(node.name) && node.initializer?.getText(tree) === "configuration") {
+			for (const element of node.name.elements)
+				if (element.getText(tree) !== "archiveUserDirectory: configuredArchiveUserDirectory") emit(element);
+		}
+		if (ts.isVariableDeclaration(node) && node.initializer &&
+			/^(input|options|configuredWorkloadInput|productionWorkload|workloadInput|readiness)(\.policy)?$/u.test(node.initializer.getText(tree))) {
+			const owner = ts.findAncestor(node, ts.isFunctionDeclaration);
+			if (ts.isIdentifier(node.name) || !owner || ["createAdapter", "createPreparedOwning", "createProductionWorkloadWorkerOptionsV1", "createWorkloadRuntimeV1"].includes(owner.name?.text ?? "")) emit(node);
+		}
 		if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) {
-			if (node.initializer && /^(input|options|configuredWorkloadInput|productionWorkload|workloadInput)(\.policy)?$/u.test(node.initializer.getText(tree))) emit(node);
 			const name = node.name.text;
-			if (["configuredWorkloadInput", "workloadInput", "effectiveWorkerEgress", "fileExchangeEgress",
+			if (name === "catalog" || name === "bindingsForAgent" || name === "currentClaudeRevision") {
+				const text = printer.printNode(ts.EmitHint.Unspecified, node, tree).replace(/\s+/gu, " ");
+				if (text !== "currentClaudeRevision = (agentId: string) => readClaudePaseoConfigurationRevisionV1(catalog, agentId)") {
+					result.set(node, text
+						.replace("claudePaseoCandidate: options.claudePaseoCandidate, readStandardTemplateReleaseAuthority: options.readStandardTemplateReleaseAuthority, ", "")
+						.replace("bindingsForAgent = (agentId: string, currentConfigurationRevision?: number) => workerTemplateBindingsForAgentV1(catalog, agentId, currentConfigurationRevision)", "bindingsForAgent = (agentId: string) => workerTemplateBindingsForAgentV1(catalog, agentId)"));
+				}
+			}
+			if (["client", "configuredWorkloadInput", "hostnameRouteConfigurationSource", "templateModelBindings",
+				"fileExchangeOrigin", "nativeMetadataGatewayPort", "configuredNativeMetadataWorkerOrigin", "nativeMetadataWorkerOrigin", "nativeMetadataGateway", "workloadInput", "effectiveWorkerEgress", "fileExchangeEgress",
 				"createKubernetesRuntimeAdapterV1", "createMultiServiceRuntimeOperations", "resolveWorkerEffectiveEgressV1",
 				"runtime", "runtimeAuth", "productionWorkload", "multiServiceFor", "snapshotProjections", "modelProjection"].includes(name) ||
 				(name === "configuration" && ts.isSourceFile(node.parent.parent.parent))) emit(node);
@@ -216,13 +338,9 @@ function projection(path: string, source: string) {
 		}
 		if (ts.isCallExpression(node)) {
 			const callee = node.expression.getText(tree);
-			if (callee === "runtime.apply") {
-				const branch = ts.findAncestor(node, ts.isCaseClause);
-				assert(branch);
-				emit(branch);
-			}
+
 			if (["resolveWorkerEffectiveEgressV1", "createProductionWorkloadWorkerOptionsV1", "createMultiServiceRuntimeOperations",
-				"createKubernetesRuntimeAdapterV1", "requireWorkspaceSnapshotEgressV1", "adapter.reconcile",
+				"createKubernetesRuntimeAdapterV1", "createWorkerKubernetesClientV1", "requireWorkspaceSnapshotEgressV1", "adapter.reconcile",
 				"multiServiceFor(state).apply", "runtime.apply"].includes(callee) || callee.startsWith("snapshotProjections.")) emit(node);
 		}
 		if (ts.isCallExpression(node) && node.expression.getText(tree) !== "workloadResourceConfigurationHashV1" && node.arguments.some(arg =>
@@ -239,8 +357,9 @@ function projection(path: string, source: string) {
 		if (ts.isBinaryExpression(node) && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment ||
 			ts.isDeleteExpression(node) || ts.isElementAccessExpression(node) ||
 			ts.isCallExpression(node) && ["Object.assign", "Object.defineProperty", "Reflect.set"].includes(node.expression.getText(tree))) {
-			const target = ts.isBinaryExpression(node) ? node.left : node;
-			if (/policy|workload|options|input|snapshot|egress|network|adapter|prepared/i.test(target.getText(tree))) emit(node);
+			const target = ts.isBinaryExpression(node) ? node.left : ts.isCallExpression(node) ? node.arguments[0] : node;
+			assert(target);
+			if (/policy|workload|options|input|snapshot|egress|network|adapter|prepared|readiness|runtime|purpose/i.test(target.getText(tree))) emit(node);
 		}
 		ts.forEachChild(node, visit);
 	}

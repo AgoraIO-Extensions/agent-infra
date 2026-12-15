@@ -81,6 +81,7 @@ test("changes before the renderer cannot replace a policy, a source or the runti
 	for (const extra of [
 		"input.policy.modelEgress.splice(0);",
 		"replace(input.policy);",
+		"const { policy: p } = input; mutate(p);",
 		"input.policy['dnsEgress'] = [];",
 		"const shadow = input.policy; shadow.modelEgress = [];",
 	])
@@ -117,6 +118,49 @@ test("changes before the renderer cannot replace a policy, a source or the runti
 		),
 		false,
 	);
+});
+
+test("client namespace, binding predicates and the path to runtime.apply are sealed", () => {
+	const changed = [
+		[
+			worker + "deployment-entry.ts",
+			"nativeMetadataGateway: configuredNativeMetadataGateway,",
+			"nativeMetadataGateway: configuredNativeMetadataGateway = { port: 9000 },",
+		],
+		[
+			worker + "workload-deployment.ts",
+			"signal.throwIfAborted();",
+			'const { workerSelector: labels } = input.policy; labels.app = "other"; signal.throwIfAborted();',
+		],
+		[
+			worker + "workload-deployment.ts",
+			"signal.throwIfAborted();",
+			'const labels = input.policy.workerSelector; labels.app = "other"; signal.throwIfAborted();',
+		],
+		[
+			"packages/platform-core/src/workload-reconciliation.ts",
+			'management.desiredState === "stopped" ||',
+			'management.desiredState === "stopped" &&',
+		],
+		[
+			worker + "workload-deployment.ts",
+			"createWorkerKubernetesClientV1(\n\t\t\tinput.policy.namespace,",
+			"createWorkerKubernetesClientV1(\n\t\t\tinput.workerId,",
+		],
+		[
+			"packages/platform-core/src/workload-reconciliation.ts",
+			"switch (state.phase) {",
+			'if (state.phase === "applying") return advance("preflight"); switch (state.phase) {',
+		],
+		[
+			worker + "workload-runtime.ts",
+			'state && purpose === "authorize"\n\t\t\t\t? bindingsForAgent',
+			"false\n\t\t\t\t? bindingsForAgent",
+		],
+		[worker + "workload-runtime.ts", "? scopedClaudeReadback", "? true"],
+	];
+	for (const [path, before, after] of changed)
+		assert.equal(compare(path, before, after), false, before);
 });
 
 test("non-writing archive and capacity changes do not mask policy overrides", () => {
@@ -164,6 +208,14 @@ test("non-writing archive and capacity changes do not mask policy overrides", ()
 test("invalid syntax or a shadowed renderer cannot establish equivalent wiring", () => {
 	const runtime = worker + "workload-runtime.ts";
 	const signature = "function createAdapter(";
+	const call = "return createKubernetesRuntimeAdapterV1({";
+	for (const line of [
+		"readiness = { archiveReadOnly: true };",
+		"const { policy: p } = options; mutate(p);",
+		"const alias = options.policy; mutate(alias);",
+		"const mutate = () => override(options.policy); mutate();",
+	])
+		assert.equal(compare(runtime, call, line + "\n" + call), false, line);
 	assert.equal(
 		compare(
 			runtime,
