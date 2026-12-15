@@ -3124,3 +3124,177 @@ test("only the target repository's own upload session is closed", async () => {
 		assert.equal(calls.includes("DELETE"), closes, location);
 	}
 });
+
+test("one-image backfill mounts the requested layer from a sibling already in the registry", async () => {
+	const world = blobRegistry({ present: ["agent-runtime-claude"], shared: 1 });
+	const target = world.images.find(
+		({ name }) => name === "agent-runtime-codex",
+	);
+	const layer = world.blob("shared-1");
+	const manifest = JSON.stringify({
+		schemaVersion: 2,
+		mediaType: "application/vnd.oci.image.manifest.v1+json",
+		config: { digest: world.blob("agent-runtime-codex config") },
+		layers: [{ digest: layer }, { digest: world.blob("codex") }],
+	});
+	assert.equal(digestOf(manifest), target.digest);
+	const platform = world.registry.platform;
+	world.registry.platform = (...args) => ({ ...platform(...args), manifest });
+	const copy = world.registry.copy;
+	world.registry.copy = (...args) => {
+		copy(...args);
+		if (world.reads.includes(target.name + " " + layer))
+			throw new Error("MIRROR_SOURCE_UNREADABLE");
+	};
+
+	const plan = parseMirrorReferences(target.source, {
+		from: "agent-runtime-claude",
+		layer,
+	});
+	const receipt = await mirrorImages(plan, world.prefix, world.registry);
+	assert.deepEqual(
+		receipt.images.map(({ name, status }) => [name, status]),
+		[[target.name, "copied"]],
+	);
+	assert.deepEqual(world.mounts, [
+		"agent-runtime-claude -> agent-runtime-codex " + layer,
+	]);
+	assert.ok(!world.reads.includes(target.name + " " + layer));
+});
+
+test("plan and copy bind one-image reuse to the exact manual request before crane", async (t) => {
+	const directory = mkdtempSync(join(tmpdir(), "mirror-reuse-source-mode-"));
+	t.after(() => rmSync(directory, { recursive: true, force: true }));
+	const cli = fileURLToPath(
+		new URL("../deploy/release/image-mirror.ts", import.meta.url),
+	);
+	const path = join(directory, "plan.json");
+	const receipt = join(directory, "receipt.json");
+	const marker = join(directory, "crane-called");
+	const crane = join(directory, "crane");
+	writeFileSync(crane, '#!/bin/sh\n: > "$CRANE_MARKER"\nexit 1\n', {
+		mode: 0o700,
+	});
+	const env = {
+		...process.env,
+		GITHUB_EVENT_NAME: "workflow_dispatch",
+		GITHUB_REF: "refs/heads/main",
+		PUBLISH_RUN_ID: "",
+		PUBLISH_ATTEMPT: "",
+		MIRROR_REFERENCES: `${ghcr}/agent-runtime-codex@${digestOf("image")}`,
+		MIRROR_REUSE_FROM: "agent-runtime-opencode",
+		MIRROR_REUSE_LAYER: digestOf("layer"),
+		MIRROR_SOURCE_MODE: "configured-1",
+		MIRROR_SOURCE_PREFIXES: "first.example/source second.example/source",
+		MIRROR_REPOSITORY_PREFIX: "registry.example/project",
+		CRANE_BIN: crane,
+		CRANE_MARKER: marker,
+	};
+	const run = (args, overrides = {}) =>
+		spawnSync(process.execPath, [cli, ...args], {
+			env: { ...env, ...overrides },
+			encoding: "utf8",
+		});
+	const planned = run(["plan", path]);
+	assert.equal(planned.status, 0, planned.stderr);
+	const admitted = JSON.parse(readFileSync(path, "utf8"));
+	for (const [change, error] of [
+		[{ MIRROR_REUSE_FROM: "" }, "MIRROR_REUSE_INVALID"],
+		[{ MIRROR_REUSE_LAYER: "" }, "MIRROR_REUSE_INVALID"],
+		[{ MIRROR_REUSE_FROM: "agent-runtime-codex" }, "MIRROR_REUSE_INVALID"],
+		[
+			{ MIRROR_REUSE_FROM: "registry.example/project/agent-runtime-opencode" },
+			"MIRROR_REUSE_INVALID",
+		],
+		[{ MIRROR_REUSE_FROM: "custom-agent-base" }, "MIRROR_REUSE_INVALID"],
+		[
+			{ MIRROR_REUSE_LAYER: digestOf("layer").toUpperCase() },
+			"MIRROR_REUSE_INVALID",
+		],
+		[
+			{
+				MIRROR_REFERENCES: `${env.MIRROR_REFERENCES} ${env.MIRROR_REFERENCES}`,
+			},
+			"MIRROR_REUSE_INVALID",
+		],
+		[
+			{ MIRROR_REFERENCES: env.MIRROR_REFERENCES + "@extra" },
+			"MIRROR_REUSE_INVALID",
+		],
+		[
+			{
+				MIRROR_REFERENCES: env.MIRROR_REFERENCES.replace(
+					"agent-runtime-codex",
+					"web",
+				),
+			},
+			"MIRROR_REUSE_INVALID",
+		],
+		[
+			{
+				MIRROR_REFERENCES: env.MIRROR_REFERENCES.replace(
+					"ghcr.io/",
+					"other.example/",
+				),
+			},
+			"MIRROR_REFERENCES_INVALID",
+		],
+		[{ PUBLISH_RUN_ID: "1" }, "MIRROR_REUSE_INVALID"],
+		[{ PUBLISH_ATTEMPT: "1" }, "MIRROR_REUSE_INVALID"],
+		[{ PREVIEW_SLOT: "p1" }, "MIRROR_REUSE_INVALID"],
+		[{ GITHUB_REF: "refs/heads/other" }, "MIRROR_REUSE_INVALID"],
+		[{ GITHUB_EVENT_NAME: "workflow_run" }, "MIRROR_REUSE_INVALID"],
+	]) {
+		const result = run(["plan", path], change);
+		assert.equal(result.status, 1, JSON.stringify(change));
+		assert.equal(result.stderr.trim(), error, JSON.stringify(change));
+		assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), admitted);
+	}
+	for (const change of [
+		{ sourceMode: "configured-2" },
+		{ sourceMode: undefined },
+		{ reuse: undefined },
+		{ reuse: { ...admitted.reuse, from: "agent-runtime-pi" } },
+		{ reuse: { ...admitted.reuse, layer: digestOf("different layer") } },
+		{ images: [...admitted.images, ...admitted.images] },
+		{
+			images: [
+				{
+					...admitted.images[0],
+					name: "agent-runtime-host",
+					source: env.MIRROR_REFERENCES.replace(
+						"agent-runtime-codex",
+						"agent-runtime-host",
+					),
+				},
+			],
+		},
+		{ publication: { run: "1", attempt: "1" } },
+		{ previewSlot: "p1" },
+		{ historicalScopedPreview: true },
+		{ previewRegistryPrefixSha256: "0".repeat(64) },
+	]) {
+		const forged = { ...admitted, ...change };
+		writeFileSync(path, JSON.stringify(forged));
+		const result = run(["copy", path, receipt]);
+		assert.equal(result.status, 1, JSON.stringify(change));
+		assert.equal(
+			result.stderr.trim(),
+			"MIRROR_REUSE_INVALID",
+			JSON.stringify(change),
+		);
+		assert.throws(() => statSync(marker), { code: "ENOENT" });
+		assert.throws(() => statSync(receipt), { code: "ENOENT" });
+		if (
+			change.publication ||
+			change.previewSlot ||
+			change.historicalScopedPreview ||
+			change.previewRegistryPrefixSha256 ||
+			change.images?.length > 1
+		)
+			await assert.rejects(
+				() => mirrorImages(forged, env.MIRROR_REPOSITORY_PREFIX, {}),
+				/MIRROR_REUSE_INVALID/u,
+			);
+	}
+});

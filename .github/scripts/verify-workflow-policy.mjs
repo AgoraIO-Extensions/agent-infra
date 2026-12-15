@@ -151,16 +151,36 @@ const MIRROR_SECRETS = [
 ];
 
 // The internal registry push credential is the only production-related Secret on GitHub (workflow Spec §10.4).
+const MIRROR_REQUEST_ENV = {
+  PUBLISH_RUN_ID: "${{ github.event.workflow_run.id || inputs.publish_run_id }}",
+  PUBLISH_ATTEMPT: "${{ github.event.workflow_run.run_attempt || inputs.publish_attempt }}",
+  MIRROR_REFERENCES: "${{ inputs.references }}",
+  MIRROR_SOURCE_MODE: "${{ github.event_name == 'workflow_run' && 'configured' || inputs.source_mode }}",
+  MIRROR_REUSE_FROM: "${{ github.event_name == 'workflow_dispatch' && inputs.reuse_from || '' }}",
+  MIRROR_REUSE_LAYER: "${{ github.event_name == 'workflow_dispatch' && inputs.reuse_layer || '' }}",
+};
+const MIRROR_PLAN_STEP = {
+  name: "Plan manifests from the exact publication", "timeout-minutes": mirrorMinutes.plan,
+  env: { GH_TOKEN: "${{ github.token }}", ...MIRROR_REQUEST_ENV },
+  run: 'node deploy/release/image-mirror.ts plan "$RUNNER_TEMP/mirror-plan.json"',
+};
+const MIRROR_CREDENTIAL_ENV = {
+  GHCR_TOKEN: "${{ github.token }}",
+  MIRROR_REPOSITORY_PREFIX: "${{ secrets.MIRROR_REPOSITORY_PREFIX }}",
+  MIRROR_REGISTRY_USERNAME: "${{ secrets.MIRROR_REGISTRY_USERNAME }}",
+  MIRROR_REGISTRY_PASSWORD: "${{ secrets.MIRROR_REGISTRY_PASSWORD }}",
+  MIRROR_SOURCE_PREFIXES: "${{ secrets.MIRROR_SOURCE_PREFIXES }}",
+};
+
+function validOptionalMirrorString(input) {
+  return sameObjectKeys(input, ["description", "type", "required"]) &&
+    typeof input.description === "string" && input.type === "string" && input.required === false;
+}
+
 const MIRROR_COPY_STEP = {
   name: "Copy manifests to the internal registry", "timeout-minutes": mirrorMinutes.copyStep,
   run: 'node deploy/release/image-mirror.ts copy "$RUNNER_TEMP/mirror-plan.json" "$RUNNER_TEMP/mirror-receipt.json"',
-  env: {
-    GHCR_TOKEN: "${{ github.token }}",
-    MIRROR_REPOSITORY_PREFIX: "${{ secrets.MIRROR_REPOSITORY_PREFIX }}",
-    MIRROR_REGISTRY_USERNAME: "${{ secrets.MIRROR_REGISTRY_USERNAME }}",
-    MIRROR_REGISTRY_PASSWORD: "${{ secrets.MIRROR_REGISTRY_PASSWORD }}",
-    MIRROR_SOURCE_PREFIXES: "${{ secrets.MIRROR_SOURCE_PREFIXES }}",
-  },
+  env: { ...MIRROR_CREDENTIAL_ENV, ...MIRROR_REQUEST_ENV },
 };
 
 const MIRROR_SOURCE_CHECK_STEP = {
@@ -174,7 +194,7 @@ const MIRROR_SOURCE_CHECK_STEP = {
 
 const PREVIEW_ENSURE_STEP = {
   name: "Ensure admitted preview images", id: "ensure", "timeout-minutes": mirrorMinutes.copyStep,
-  env: {...MIRROR_COPY_STEP.env, PREVIEW_RELEASE: "${{ inputs.release }}", PREVIEW_REGISTRY_BINDING: "${{ needs.publish_inputs.outputs.registry_binding }}", PREVIEW_SHA: "${{ github.event.inputs.source_sha }}", PREVIEW_SLOT: "${{ github.event.inputs.slot || 'p1' }}"},
+  env: {...MIRROR_CREDENTIAL_ENV, PREVIEW_RELEASE: "${{ inputs.release }}", PREVIEW_REGISTRY_BINDING: "${{ needs.publish_inputs.outputs.registry_binding }}", PREVIEW_SHA: "${{ github.event.inputs.source_sha }}", PREVIEW_SLOT: "${{ github.event.inputs.slot || 'p1' }}"},
   run: 'set -euo pipefail\nnode deploy/release/image-mirror.ts ensure-preview "$RUNNER_TEMP/mirror-receipt.json"\necho "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"\n',
 };
 const PREVIEW_CLEANUP_STEP = {
@@ -993,12 +1013,14 @@ export function validateWorkflowDocuments(workflows, deployRunnerDockerfile = re
     {...TRUSTED_EXECUTOR_BOOTSTRAP, name: "Download trusted mirror code", "timeout-minutes": mirrorMinutes.source, run: TRUSTED_EXECUTOR_BOOTSTRAP.run.replace("set -euo pipefail\n", "set -euo pipefail\ntrap 'echo MIRROR_SOURCE_DOWNLOAD_FAILED >&2' ERR\n")},
     {name: "Install mirror tools", "timeout-minutes": mirrorMinutes.tools, run: "bash .github/scripts/install-mirror-tools.sh"},
   ];
-  if (!isDeepStrictEqual(mirrorSteps, [...mirrorSetup, {"name":"Plan manifests from the exact publication","timeout-minutes":mirrorMinutes.plan,"env":{"GH_TOKEN":"${{ github.token }}","PUBLISH_RUN_ID":"${{ github.event.workflow_run.id || inputs.publish_run_id }}","PUBLISH_ATTEMPT":"${{ github.event.workflow_run.run_attempt || inputs.publish_attempt }}","MIRROR_REFERENCES":"${{ inputs.references }}","MIRROR_SOURCE_MODE":"${{ github.event_name == 'workflow_run' && 'configured' || inputs.source_mode }}"},"run":"node deploy/release/image-mirror.ts plan \"$RUNNER_TEMP/mirror-plan.json\""}, MIRROR_COPY_STEP, {"name":"Upload mirror receipt","timeout-minutes":mirrorMinutes.upload,"if":"${{ always() }}","uses":"actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a","with":{"name":"mirror-receipt-${{ github.run_attempt }}","path":"${{ runner.temp }}/mirror-receipt.json","if-no-files-found":"error"}}]))
+  if (!isDeepStrictEqual(mirrorSteps, [...mirrorSetup, MIRROR_PLAN_STEP, MIRROR_COPY_STEP,
+    {"name":"Upload mirror receipt","timeout-minutes":mirrorMinutes.upload,"if":"${{ always() }}","uses":"actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a","with":{"name":"mirror-receipt-${{ github.run_attempt }}","path":"${{ runner.temp }}/mirror-receipt.json","if-no-files-found":"error"}}]))
     errors.push("Mirror images must use the verified main archive and pinned tool installer and upload the attempt receipt");
   if (mirror?.name !== "Mirror images" ||
       Object.keys(mirror.on ?? {}).sort().join() !== "workflow_dispatch,workflow_run" ||
       JSON.stringify(mirror.on?.workflow_run) !== JSON.stringify({workflows: ["Publish images", "Prepare preview images"], types: ["completed"]}) ||
-      Object.keys(mirror.on?.workflow_dispatch?.inputs ?? {}).sort().join() !== "publish_attempt,publish_run_id,references,source_mode" ||
+      Object.keys(mirror.on?.workflow_dispatch?.inputs ?? {}).sort().join() !== "publish_attempt,publish_run_id,references,reuse_from,reuse_layer,source_mode" ||
+      !["reuse_from", "reuse_layer"].every(name => validOptionalMirrorString(mirror.on?.workflow_dispatch?.inputs?.[name])) ||
       !validMirrorSourceModeInput(mirror.on?.workflow_dispatch?.inputs?.source_mode) ||
       !sameObject(mirror.permissions, {contents: "read"}) ||
       !sameObject(mirror.concurrency, {group: "${{ github.event_name == 'workflow_dispatch' && format('mirror-manual-{0}', github.run_id) || github.event.workflow.path == '.github/workflows/publish-images.yml' && 'mirror-images' || format('mirror-preview-{0}', github.event.workflow_run.id) }}", "cancel-in-progress": false}) ||

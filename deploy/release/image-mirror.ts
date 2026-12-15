@@ -19,7 +19,8 @@ const namePattern = /^[a-z0-9]+(?:[._-][a-z0-9]+)*$/u;
 const versionTag = /^v\d+\.\d+\.\d+(?:[-.][a-zA-Z0-9.-]+)?$/u;
 const browserImageNames = ["agent-runtime-claude", "agent-runtime-opencode", "agent-runtime-pi"];
 export const receiverRuntimeImageName = "ack-4438-receiver";
-const templateNames = ["agent-runtime-host", "agent-runtime-codex", ...browserImageNames, "custom-agent-base"];
+const standardRuntimeNames = ["agent-runtime-host", "agent-runtime-codex", ...browserImageNames];
+const templateNames = [...standardRuntimeNames, "custom-agent-base"];
 const platformNames = ["web", "platform-api", "platform-worker", "enterprise-directory-sync"];
 export const previewImageNames = [...templateNames, ...platformNames];
 const previewBuildJobs = new Map(previewImageNames.map((image) => [`build (${image})`, image]));
@@ -28,6 +29,7 @@ const maximumReferences = 200;
 const configuredSourceModes = ["configured-1", "configured-2", "configured-3", "configured-4"] as const;
 export type MirrorSourceMode = "configured" | "ghcr" | typeof configuredSourceModes[number];
 
+type LayerReuse = { from: string; layer: string };
 type PublicationAttempt = { run: string; attempt: string };
 type MirrorOperation =
 	| { stage: "target_manifest" | "target_platform" }
@@ -39,10 +41,11 @@ type CopyObservation = { approvedBlobs: string[]; report: (diagnostic: CopyDiagn
 type MirrorProgress =
 	| ({ event: "mirror_operation" } & MirrorOperation)
 	| ({ event: "mirror_copy_progress"; stage: "copy"; source: number; attempt: number } & CopyProgress)
+	| { event: "mirror_mount_result"; source: number; status: "mounted" | "fallback" }
 	| ({ event: "mirror_copy_diagnostic"; source: number; attempt: number } & CopyDiagnostic);
 type ReportProgress = (name: string, progress: MirrorProgress) => void;
 export type MirrorImage = { name: string; digest: string; source: string };
-export type MirrorPlan = { sourceMode?: MirrorSourceMode } & (
+export type MirrorPlan = { sourceMode?: MirrorSourceMode; reuse?: LayerReuse } & (
 	| { schemaVersion: 1; status: "planned"; previewSlot?: PreviewSlot; previewRegistryPrefixSha256?: string; historicalScopedPreview?: true; publication?: PublicationAttempt; sourceSha?: string; images: MirrorImage[] }
 	| { schemaVersion: 1; status: "skipped"; reason: string; sourceSha?: string; images: [] });
 export type MirrorResult = { name: string; digest: string; status: "copied" | "present" | "failed"; reason?: string; durationSeconds: number };
@@ -52,9 +55,9 @@ export type MirrorRegistry = {
 	manifest(reference: string, deadline: number): Buffer | string | undefined;
 	/**
 	 * Manifest media type and config platform of a source; production only runs linux/amd64 image manifests.
-	 * `blobs` lists the config and layer digests the manifest names.
+	 * `blobs` lists the config and layer digests. Reuse requires the original `manifest` bytes.
 	 */
-	platform(source: string, deadline: number): { mediaType?: string; os?: string; architecture?: string; blobs?: string[] };
+	platform(source: string, deadline: number): { mediaType?: string; os?: string; architecture?: string; blobs?: string[]; manifest?: Buffer | string };
 	/** The deadline uses the same clock as the mirror. */
 	copy(source: string, tag: string, pinned: string, deadline: number, reportProgress?: ReportCopyProgress, observation?: CopyObservation): Promise<void> | void;
 	/**
@@ -291,8 +294,10 @@ export function planFromPublication(templateLines: string, platformLines: string
 	return { schemaVersion: 1, status: "planned", sourceSha, images: [...templates, ...platform] };
 }
 
-export function parseMirrorReferences(text: string): MirrorPlan {
-	const references = [...new Set(text.split(/[\s,]+/u).filter(Boolean))];
+export function parseMirrorReferences(text: string, reuse?: LayerReuse): MirrorPlan {
+	const entries = text.split(/[\s,]+/u).filter(Boolean);
+	assert(reuse === undefined || entries.length === 1, "MIRROR_REUSE_INVALID");
+	const references = [...new Set(entries)];
 	assert(references.length > 0 && references.length <= maximumReferences, "MIRROR_REFERENCES_INVALID");
 	const images = references.map((source) => {
 		const [imageRepository, digest = ""] = source.split("@");
@@ -301,7 +306,25 @@ export function parseMirrorReferences(text: string): MirrorPlan {
 			namePattern.test(name) && digestPattern.test(digest), "MIRROR_REFERENCES_INVALID");
 		return { name, digest, source };
 	});
-	return { schemaVersion: 1, status: "planned", images };
+	const plan = { schemaVersion: 1, status: "planned", images, ...(reuse === undefined ? {} : { reuse }) } as const;
+	validateLayerReuse(plan);
+	return plan;
+}
+
+function validateLayerReuse(plan: MirrorPlan) {
+	const reuse = plan.reuse;
+	if (reuse === undefined) return;
+	const error = "MIRROR_REUSE_INVALID";
+	assert(plan.schemaVersion === 1 && plan.status === "planned" &&
+		Object.keys(plan).every((key) => ["schemaVersion", "status", "images", "reuse", "sourceMode"].includes(key)) &&
+		Array.isArray(plan.images) && plan.images.length === 1, error);
+	assert(reuse !== null && typeof reuse === "object" && Object.keys(reuse).length === 2 &&
+		standardRuntimeNames.includes(reuse.from) && typeof reuse.layer === "string" && digestPattern.test(reuse.layer), error);
+	const image = plan.images[0];
+	assert(image && standardRuntimeNames.includes(image.name) && image.name !== reuse.from &&
+		typeof image.digest === "string" && digestPattern.test(image.digest) &&
+		image.source === `${sourcePrefix}/${image.name}@${image.digest}`, error);
+	return reuse;
 }
 
 export function targetReference(prefix: string, image: Pick<MirrorImage, "name" | "digest">) {
@@ -339,6 +362,7 @@ type ReportImage = (name: string, status: "processing" | MirrorResult["status"],
 /** Results never carry the internal prefix, a source mirror or registry output: the receipt and summary are public. */
 export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: MirrorRegistry, now = Date.now, sources = [sourcePrefix],
 	report?: ReportImage, reportProgress?: ReportProgress): Promise<MirrorReceipt> {
+	const reuse = validateLayerReuse(plan);
 	if (plan.status === "skipped") return { schemaVersion: 1, status: "skipped", reason: plan.reason, sourceSha: plan.sourceSha, images: [] };
 	assert(plan.previewSlot === undefined || isPreviewSlot(plan.previewSlot), "MIRROR_PLAN_INVALID");
 	const destination = plan.previewSlot ? prefix + "/preview/" + plan.previewSlot : prefix;
@@ -359,11 +383,12 @@ export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: M
 	const copyDeadline = () => deadline + mountSpent;
 	let declined = 0;
 	let mounting = Boolean(registry.mount);
-	async function mountShared(blobs: string[] | undefined, repository: string, reportStart: () => void) {
+	async function mountShared(blobs: string[] | undefined, repository: string, reportStart: () => void,
+		reportOutcome?: (status: "mounted" | "fallback") => void) {
 		let reported = false;
 		for (const digest of blobs ?? []) {
 			if (!mounting || !registry.mount) return;
-			const from = held.get(digest);
+			const from = reuse ? `${prefix}/${reuse.from}` : held.get(digest);
 			if (!from || from === repository) continue;
 			const begin = now();
 			const limit = begin + mirrorMountBudgetMs - mountSpent;
@@ -372,8 +397,9 @@ export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: M
 				reportStart();
 				reported = true;
 			}
+			let mounted = false;
 			try {
-				const mounted = await registry.mount(repository, digest, from, limit);
+				mounted = await registry.mount(repository, digest, from, limit);
 				declined = mounted ? 0 : declined + 1;
 				if (declined >= mirrorMountDeclines) mounting = false;
 			} catch {
@@ -381,6 +407,7 @@ export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: M
 			} finally {
 				mountSpent += now() - begin;
 			}
+			reportOutcome?.(mounted ? "mounted" : "fallback");
 			if (mountSpent >= mirrorMountBudgetMs || now() >= limit) mounting = false;
 		}
 	}
@@ -413,6 +440,7 @@ export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: M
 			return result("present");
 		}
 		let reason = "MIRROR_SOURCE_UNREADABLE";
+		let reuseAttempted = false;
 		for (const [index, source] of sources.entries()) {
 			if (now() >= copyDeadline()) return result("failed", "MIRROR_TOTAL_TIMEOUT");
 			const sourceNumber = index + 1;
@@ -438,8 +466,24 @@ export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: M
 				reason = classified === "MIRROR_COPY_FAILED" ? "MIRROR_SOURCE_UNREADABLE" : classified;
 				continue;
 			}
+			const bytes = platform.manifest;
+			if (reuse && (bytes === undefined || sha256(bytes) !== image.digest))
+				return result("failed", "MIRROR_DIGEST_MISMATCH");
 			if (!isLinuxAmd64Manifest(platform)) return result("failed", "MIRROR_PLATFORM_INVALID");
-			await mountShared(platform.blobs, repository, () => reportOperation({ stage: "mount", source: sourceNumber }));
+			const reportMount = () => reportOperation({ stage: "mount", source: sourceNumber });
+			if (reuse && bytes !== undefined) {
+				const manifest = JSON.parse(bytes.toString());
+				if (manifest?.config?.digest === reuse.layer || !Array.isArray(manifest?.layers) ||
+					!manifest.layers.some((layer: { digest?: string }) => layer?.digest === reuse.layer))
+					return result("failed", "MIRROR_REUSE_LAYER_INVALID");
+				if (!reuseAttempted) {
+					reuseAttempted = true;
+					await mountShared([reuse.layer], repository, reportMount,
+						(status) => reportProgress?.(image.name, { event: "mirror_mount_result", source: sourceNumber, status }));
+				}
+			} else {
+				await mountShared(platform.blobs, repository, reportMount);
+			}
 			for (let attempt = 0; attempt < 3; attempt++) {
 				if (now() >= copyDeadline()) return result("failed", "MIRROR_TOTAL_TIMEOUT");
 				const sequence = { source: sourceNumber, attempt: attempt + 1 };
@@ -813,15 +857,27 @@ export async function loadMirrorPublicationPlan(id: string, attempt: string, ver
 	}
 }
 
+function reuseFromEnvironment(env: NodeJS.ProcessEnv): LayerReuse | undefined {
+	const from = env.MIRROR_REUSE_FROM ?? "";
+	const layer = env.MIRROR_REUSE_LAYER ?? "";
+	if (!from && !layer) return;
+	assert(from && layer && env.GITHUB_EVENT_NAME === "workflow_dispatch" &&
+		env.GITHUB_REF === "refs/heads/main" && !env.PUBLISH_RUN_ID && !env.PUBLISH_ATTEMPT &&
+		!env.PREVIEW_SLOT && !env.PREVIEW_RELEASE && !env.PREVIEW_SHA && !env.PREVIEW_REGISTRY_BINDING &&
+		env.MIRROR_REFERENCES?.trim(), "MIRROR_REUSE_INVALID");
+	return { from, layer };
+}
+
 async function planCommand(output: string) {
 	const sourceMode = parseMirrorSourceMode(process.env.MIRROR_SOURCE_MODE);
 	const id = process.env.PUBLISH_RUN_ID ?? "";
 	const attempt = process.env.PUBLISH_ATTEMPT ?? "";
 	const references = process.env.MIRROR_REFERENCES ?? "";
+	const reuse = reuseFromEnvironment(process.env);
 	let plan: MirrorPlan;
 	if (references.trim()) {
 		assert(!id && !attempt, "MIRROR_ARGUMENTS_INVALID");
-		plan = parseMirrorReferences(references);
+		plan = parseMirrorReferences(references, reuse);
 	} else {
 		plan = (await loadMirrorPublicationPlan(id, attempt)).plan;
 	}
@@ -877,9 +933,18 @@ function requireRegistryBinding(plan: MirrorPlan, prefix: string, env: NodeJS.Pr
 
 async function copyCommand(plan: MirrorPlan, output: string) {
 	assert(plan.schemaVersion === 1 && (plan.status === "planned" || plan.status === "skipped"), "MIRROR_PLAN_INVALID");
+	const reuse = validateLayerReuse(plan);
 	if (plan.status === "planned") for (const image of plan.images) {
 		assert(typeof image.name === "string" && namePattern.test(image.name) && digestPattern.test(image.digest) &&
 			image.source === `${sourcePrefix}/${image.name}@${image.digest}`, "MIRROR_PLAN_INVALID");
+	}
+	const requestedReuse = reuseFromEnvironment(process.env);
+	if (reuse || requestedReuse) {
+		assert(reuse && requestedReuse && reuse.from === requestedReuse.from && reuse.layer === requestedReuse.layer &&
+			plan.sourceMode === parseMirrorSourceMode(process.env.MIRROR_SOURCE_MODE),
+			"MIRROR_REUSE_INVALID");
+		const admitted = parseMirrorReferences(process.env.MIRROR_REFERENCES ?? "", requestedReuse);
+		assert(admitted.images[0]?.source === plan.images[0]?.source, "MIRROR_REUSE_INVALID");
 	}
 	const prefix = process.env.MIRROR_REPOSITORY_PREFIX ?? "";
 	requireRegistryBinding(plan, prefix, process.env);
@@ -911,10 +976,13 @@ async function copyCommand(plan: MirrorPlan, output: string) {
 				}
 			},
 			platform(source, deadline) {
-				const manifest = JSON.parse(boundedRead(["manifest", source], deadline, mirrorSourceReadTimeoutMs).toString("utf8"));
-				if (!imageManifestTypes.has(manifest.mediaType)) return { mediaType: manifest.mediaType };
+				const bytes = boundedRead(["manifest", source], deadline, mirrorSourceReadTimeoutMs);
+				// Compare the raw bytes before trusting any descriptor or fetching the image config.
+				if (reuse && sha256(bytes) !== plan.images[0]?.digest) return { manifest: bytes };
+				const manifest = JSON.parse(bytes.toString("utf8"));
+				if (!imageManifestTypes.has(manifest.mediaType)) return { mediaType: manifest.mediaType, manifest: bytes };
 				const config = JSON.parse(boundedRead(["config", source], deadline, mirrorSourceReadTimeoutMs).toString("utf8"));
-				return { mediaType: manifest.mediaType, os: config.os, architecture: config.architecture, blobs: manifestBlobs(JSON.stringify(manifest)) };
+				return { mediaType: manifest.mediaType, os: config.os, architecture: config.architecture, blobs: manifestBlobs(bytes), manifest: bytes };
 			},
 			copy(source, tag, _pinned, deadline, reportProgress, observation) {
 				return copyWithDeadline(crane, source, tag, env, deadline, prefix.split("/")[0] as string, sourceHosts, reportProgress, observation);
@@ -942,7 +1010,7 @@ async function main() {
 	if (action === "plan" && first && !second) return planCommand(first);
 	if (action === "copy" && first && second) {
 		const plan: MirrorPlan = JSON.parse(await readFile(first, "utf8"));
-		return copyCommand({ ...plan, sourceMode: parseMirrorSourceMode(plan.sourceMode) }, second);
+		return copyCommand(plan.reuse === undefined ? { ...plan, sourceMode: parseMirrorSourceMode(plan.sourceMode) } : plan, second);
 	}
 	if (action === "ensure-preview" && first && !second)
 		return copyCommand(planFromAdmittedPreview(process.env.PREVIEW_RELEASE ?? "", process.env.PREVIEW_SHA ?? "", previewSlot(process.env.PREVIEW_SLOT)), first);
