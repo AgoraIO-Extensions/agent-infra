@@ -47,8 +47,9 @@ function fixture(t) {
 }
 
 const target = { host: "dev.example.test", username: "developer", port: 2222 };
+const expectedOrigin = "git@github.com:AgoraIO-Extensions/agent-infra.git";
 
-function remoteCommands(host, origin) {
+function mockSsh(host) {
 	host.command(
 		"ssh",
 		[
@@ -59,6 +60,14 @@ function remoteCommands(host, origin) {
 			'HOME="$REMOTE_HOME" exec sh -c "$last"',
 		].join("\n"),
 	);
+}
+
+function remoteCommands(
+	host,
+	origin,
+	pushLookup = `printf "%s\\n" "${origin}"`,
+) {
+	mockSsh(host);
 	host.command(
 		"git",
 		[
@@ -66,17 +75,30 @@ function remoteCommands(host, origin) {
 			'case "$*" in',
 			'  "rev-parse --show-toplevel") pwd -P ;;',
 			`  "remote get-url origin") printf "%s\\n" "${origin}" ;;`,
+			`  "remote get-url --push --all origin") ${pushLookup} ;;`,
 			"  *) exit 99 ;;",
 			"esac",
 		].join("\n"),
 	);
 }
 
+function expectRefused(host, diagnostic) {
+	const result = spawnSync(create, { env: host.env, encoding: "utf8" });
+	assert.equal(result.status, 1);
+	assert.equal(result.stdout, "");
+	assert.match(result.stderr, diagnostic);
+	return result.stderr;
+}
+
 test("create checks SSH and returns one linked-worktree connection on each run", (t) => {
 	const host = fixture(t);
 	const identityFile = join(host.directory, "example key path");
 	host.config({ ...target, identityFile });
-	remoteCommands(host, "git@github.com:AgoraIO-Extensions/agent-infra.git");
+	remoteCommands(
+		host,
+		expectedOrigin,
+		`printf "%s\\n" "${expectedOrigin}" "https://github.com/AgoraIO-Extensions/agent-infra"`,
+	);
 	for (let attempt = 0; attempt < 2; attempt += 1) {
 		const result = spawnSync(create, { env: host.env, encoding: "utf8" });
 		assert.equal(result.status, 0, result.stderr ?? result.error?.message);
@@ -100,10 +122,7 @@ test("create refuses missing connection configuration before invoking SSH", (t) 
 	const host = fixture(t);
 	const called = join(host.directory, "ssh.called");
 	host.command("ssh", `touch "${called}"`);
-	const result = spawnSync(create, { env: host.env, encoding: "utf8" });
-	assert.equal(result.status, 1);
-	assert.equal(result.stdout, "");
-	assert.match(result.stderr, /configuration/);
+	expectRefused(host, /configuration/);
 	assert.equal(existsSync(called), false);
 });
 
@@ -112,19 +131,60 @@ test("create refuses a checkout with a different origin and omits its URL", (t) 
 	const wrongOrigin = "https://fake-secret@example.test/another/repo.git";
 	host.config({ ...target, projectRoot: host.remoteRoot });
 	remoteCommands(host, wrongOrigin);
-	const result = spawnSync(create, { env: host.env, encoding: "utf8" });
-	assert.equal(result.status, 1);
-	assert.equal(result.stdout, "");
-	assert.match(result.stderr, /origin must identify/);
-	assert.doesNotMatch(result.stderr, /fake-secret/);
+	const stderr = expectRefused(host, /origin fetch URL/);
+	assert.ok(!stderr.includes(wrongOrigin));
+	assert.doesNotMatch(stderr, /fake-secret/);
+});
+
+for (const [scenario, pushUrls] of [
+	["a rewritten wrong URL", ["fixture:repo"]],
+	["one wrong URL in a list", [expectedOrigin, "fixture:repo"]],
+]) {
+	test(`create rejects effective push URLs containing ${scenario}`, (t) => {
+		const host = fixture(t);
+		const wrongPush = "https://fake-secret@example.test/another/repo.git";
+		Object.assign(host.env, {
+			GIT_CONFIG_NOSYSTEM: "1",
+			GIT_CONFIG_GLOBAL: "/dev/null",
+		});
+		const git = (...args) => {
+			const result = spawnSync("git", args, {
+				cwd: host.remoteRoot,
+				env: host.env,
+				encoding: "utf8",
+			});
+			assert.equal(result.status, 0, result.stderr);
+		};
+		git("init", "--quiet");
+		git("remote", "add", "origin", expectedOrigin);
+		for (const pushUrl of pushUrls) {
+			git("config", "--local", "--add", "remote.origin.pushurl", pushUrl);
+		}
+		git("config", "--local", `url.${wrongPush}.insteadOf`, "fixture:repo");
+		host.config(target);
+		mockSsh(host);
+		const stderr = expectRefused(host, /origin push URLs/);
+		assert.doesNotMatch(stderr, /fake-secret|example\.test|fixture:repo/);
+	});
+}
+
+test("create fails closed when Git cannot query the push URLs", (t) => {
+	const host = fixture(t);
+	host.config(target);
+	remoteCommands(host, expectedOrigin, "echo fake-secret >&2; exit 1");
+	assert.doesNotMatch(expectRefused(host, /origin push URLs/), /fake-secret/);
+});
+
+test("create refuses a trailing empty push URL reported by Git", (t) => {
+	const host = fixture(t);
+	host.config(target);
+	remoteCommands(host, expectedOrigin, `printf "%s\\n" "${expectedOrigin}" ""`);
+	expectRefused(host, /origin push URLs/);
 });
 
 test("create fails closed when SSH rejects the host key", (t) => {
 	const host = fixture(t);
 	host.config(target);
 	host.command("ssh", 'echo "Host key verification failed." >&2\nexit 255');
-	const result = spawnSync(create, { env: host.env, encoding: "utf8" });
-	assert.equal(result.status, 1);
-	assert.equal(result.stdout, "");
-	assert.match(result.stderr, /verified host key in known_hosts/);
+	expectRefused(host, /verified host key in known_hosts/);
 });

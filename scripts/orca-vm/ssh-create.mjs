@@ -68,11 +68,23 @@ unset CDPATH
 cd -P "\${1:-$HOME/orca/repos/agent-infra}" || exit 21
 root=$(pwd -P)
 [ "$(git rev-parse --show-toplevel)" = "$root" ] || exit 22
-origin=$(git remote get-url origin) || exit 23
-case "\${origin%.git}" in
-  git@github.com:AgoraIO-Extensions/agent-infra|ssh://git@github.com/AgoraIO-Extensions/agent-infra|https://github.com/AgoraIO-Extensions/agent-infra) ;;
-  *) exit 23 ;;
-esac
+matches_origin() {
+  case "\${1%.git}" in
+    git@github.com:AgoraIO-Extensions/agent-infra|ssh://git@github.com/AgoraIO-Extensions/agent-infra|https://github.com/AgoraIO-Extensions/agent-infra) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+# Preserve blank URL records that command substitution would otherwise strip.
+line_end='
+.'
+fetch_url=$(git remote get-url origin 2>/dev/null && printf '.') || exit 23
+matches_origin "\${fetch_url%"$line_end"}" || exit 23
+push_urls=$(git remote get-url --push --all origin 2>/dev/null && printf '.') || exit 24
+while IFS= read -r push_url; do
+  matches_origin "$push_url" || exit 24
+done <<PUSH_URLS
+\${push_urls%"$line_end"}
+PUSH_URLS
 printf '%s\\n' "$root"
 `;
 
@@ -111,7 +123,8 @@ function createConnection() {
 	const errors = {
 		21: "Remote projectRoot does not exist or cannot be opened",
 		22: "Remote projectRoot must be the Git checkout root",
-		23: "Remote projectRoot origin must identify AgoraIO-Extensions/agent-infra on GitHub",
+		23: "Remote origin fetch URL must resolve to AgoraIO-Extensions/agent-infra on GitHub",
+		24: "Remote origin push URLs must all resolve to AgoraIO-Extensions/agent-infra on GitHub",
 	};
 	if (remote.status !== 0) {
 		throw new Error(
