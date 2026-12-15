@@ -18,7 +18,7 @@ import {
 } from "@agent-infra/platform-store";
 import { getRequestListener } from "@hono/node-server";
 import { generateKeyPair, SignJWT } from "jose";
-import { expect, it, vi } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import { readOrdinaryProductionTls } from "../../../deploy/ack/ordinary-production-readback-tls.ts";
 import { startPostgresTestDatabase } from "../../../packages/platform-store/src/postgres-test.js";
 import {
@@ -151,6 +151,16 @@ async function signReadback(
 }
 
 it("uses signed protected deploy requests once for their actual installation and only returns the fixed gate facts", async () => {
+	const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+	onTestFinished(() => {
+		warn.mockRestore();
+	});
+	vi.useFakeTimers({ toFake: ["Date"] });
+	vi.setSystemTime(new Date("2026-01-15T12:00:00Z"));
+	onTestFinished(() => {
+		vi.useRealTimers();
+	});
+	const sentinel = "PRIVATE_5709_TEST_DETAIL";
 	const { publicKey, privateKey } = await generateKeyPair("RS256");
 	const installation = {
 		namespace: "agent-infra",
@@ -168,7 +178,7 @@ it("uses signed protected deploy requests once for their actual installation and
 	const worker = { uid: randomUUID(), capacitySha256: "a".repeat(64) };
 	const readWorkers = vi.fn(async (_namespaceUid: string, revision: number) => {
 		if (revision !== 123)
-			throw new Error("ORDINARY_WORKER_CAPACITY_UNAVAILABLE");
+			throw new Error(`ORDINARY_WORKER_CAPACITY_UNAVAILABLE: ${sentinel}`);
 		return [worker];
 	});
 	const verifyNativeBinding = vi.fn<
@@ -224,10 +234,15 @@ it("uses signed protected deploy requests once for their actual installation and
 		target: { ...installation, revision: 125, manifestRevision: 123 },
 		candidate: { sourceSha: "c".repeat(40), renderSha256: "d".repeat(64) },
 	};
-	const encode = async (input: unknown, overrides = {}, purpose?: string) =>
+	const encode = async (
+		input: unknown,
+		overrides = {},
+		purpose?: string,
+		signer = privateKey,
+	) =>
 		signReadback(
 			input as Parameters<typeof signReadback>[0],
-			privateKey,
+			signer,
 			{
 				workflow_sha: request.dispatchSha,
 				sha: request.dispatchSha,
@@ -243,14 +258,41 @@ it("uses signed protected deploy requests once for their actual installation and
 			...request,
 			target: { ...request.target, namespaceUid: randomUUID() },
 		}),
-		await encode({ ...request, directoryQuery: "invalid" }),
+		await encode({ ...request, directoryQuery: sentinel }),
 		await encode(request, { ref: "refs/pull/5536/merge" }),
 		await encode(request, { run_attempt: "2" }),
 	]) {
-		expect(
-			(await app.request(ordinaryProductionReadbackPath, invalid)).status,
-		).toBe(403);
+		const response = await app.request(ordinaryProductionReadbackPath, invalid);
+		expect(response.status).toBe(403);
+		expect(await response.json()).toEqual({
+			schemaVersion: 1,
+			code: "DEPLOY_ORDINARY_READBACK_UNAVAILABLE",
+		});
 	}
+	expect(warn.mock.calls).toEqual(
+		[
+			"request_invalid",
+			"installation_mismatch",
+			"request_invalid",
+			"jwt_claims",
+			"jwt_claims",
+		].map((reason) => ["ordinary-production-readback rejected", { reason }]),
+	);
+	warn.mockClear();
+	const { privateKey: otherSigner } = await generateKeyPair("RS256");
+	const wrongSignature = await app.request(
+		ordinaryProductionReadbackPath,
+		await encode(request, { synthetic: sentinel }, undefined, otherSigner),
+	);
+	expect(wrongSignature.status).toBe(403);
+	expect(await wrongSignature.json()).toEqual({
+		schemaVersion: 1,
+		code: "DEPLOY_ORDINARY_READBACK_UNAVAILABLE",
+	});
+	expect(warn.mock.calls).toEqual([
+		["ordinary-production-readback rejected", { reason: "jwt_verification" }],
+	]);
+	expect(verifyNativeBinding).not.toHaveBeenCalled();
 	expect(readPlatform).not.toHaveBeenCalled();
 	expect(readDirectory).not.toHaveBeenCalled();
 	const issueChallenge = async (scope: unknown = request) => {
@@ -284,9 +326,55 @@ it("uses signed protected deploy requests once for their actual installation and
 			activeExecutions: 3,
 		},
 	});
+	warn.mockClear();
 	expect(
 		(await app.request(ordinaryProductionReadbackPath, admitted)).status,
 	).toBe(403);
+	expect(
+		(
+			await app.request(
+				ordinaryProductionReadbackPath,
+				await encode({ ...request, challenge }),
+			)
+		).status,
+	).toBe(403);
+	const priorScope = await issueChallenge();
+	const wrongScope = await app.request(
+		ordinaryProductionReadbackPath,
+		await encode({
+			...request,
+			registration: randomUUID(),
+			challenge: priorScope,
+		}),
+	);
+	expect(wrongScope.status).toBe(403);
+	const wrongReplica = await app.request(
+		ordinaryProductionReadbackPath,
+		await encode({
+			...request,
+			challenge: { ...priorScope, apiPodUid: randomUUID() },
+		}),
+	);
+	expect(wrongReplica.status).toBe(421);
+	expect(await wrongReplica.json()).toEqual({
+		schemaVersion: 1,
+		code: "DEPLOY_ORDINARY_READBACK_UNAVAILABLE",
+	});
+	const expired = await issueChallenge();
+	vi.setSystemTime(Date.now() + 45_000);
+	const late = await app.request(
+		ordinaryProductionReadbackPath,
+		await encode({ ...request, challenge: expired }),
+	);
+	expect(late.status).toBe(403);
+	expect(warn.mock.calls).toEqual(
+		[
+			"jwt_replay",
+			"challenge_invalid",
+			"challenge_invalid",
+			"challenge_invalid",
+		].map((reason) => ["ordinary-production-readback rejected", { reason }]),
+	);
 	readDirectory.mockResolvedValueOnce(null);
 	const incomplete = await app.request(
 		ordinaryProductionReadbackPath,
@@ -308,6 +396,10 @@ it("uses signed protected deploy requests once for their actual installation and
 		await encode({ ...old, challenge: await issueChallenge(old) }),
 	);
 	expect(oldProof.status).toBe(503);
+	expect(await oldProof.json()).toEqual({
+		schemaVersion: 1,
+		code: "DEPLOY_ORDINARY_READBACK_UNAVAILABLE",
+	});
 	const { candidate: _candidate, ...verification } = request;
 	const wrongWorker = {
 		...verification,
@@ -334,6 +426,8 @@ it("uses signed protected deploy requests once for their actual installation and
 	expect(proof.status).toBe(200);
 	expect(await proof.json()).toMatchObject({ workers: [worker] });
 
+	// Observe the worker after advancing the clock for the challenge expiry case.
+	process.observedAt = Date.now();
 	const network = {
 		...verification,
 		purpose: "network-mounts",
@@ -658,7 +752,9 @@ it("checks the running Worker and its mounted bytes through the PostgreSQL write
 				{
 					keys: async () => publicKey,
 					verifyNativeBinding: async (scope, job) =>
-						scope.purpose === "network-mounts" && job === "84001",
+						scope.purpose === "network-mounts" && job === "84001"
+							? true
+							: { reason: "native_run_job_mismatch" },
 					readPlatform: async () => {
 						throw new Error("unexpected migration read");
 					},
