@@ -1,0 +1,5 @@
+name: Upload sealed production log
+description: Publish the sealed read-log output using this job's artifact service
+runs:
+  using: node24
+  main: run.mjs
