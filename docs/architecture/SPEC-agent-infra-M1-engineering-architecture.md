@@ -1345,6 +1345,11 @@ Platform Store 的恢复投影模块接收已授权的具名绑定和部署读�
   保留 `unknown`。
   `PodStatus` 可滞后。同一 Pod UID 的新进程须使用自己的进程及 Store 装配代次重新发布，不能取得旧 `containerID`、
   `startedAt`、`restartCount` 或 `imageID` 对应的进程身份。TLS 前后的具名读回比较已核实的部署来源和成员资格。
+  网络挂载证明的 Worker 进程从自身固定、只读的内核 cgroup 输入（`/proc/self/cgroup`）取得完整的容器运行时实例 ID，
+  由执行器与同一 Pod UID、具名业务容器的原生 `containerID` 核对。进程绑定信息来自内核，调用方不能指定路径，
+  环境变量、请求字段和新增运行时注入也不能提供该身份。解析仅接受能明确归属本进程的完整实例标识。格式不支持、标识缺失、有歧义或冲突，
+  或原生实例、进程代次与已核实来源不一致时保留未证明状态。Kubernetes 回读自身可能滞后。即使前后都返回同一旧 ID，
+  同 Pod 重启后的新进程也必须用自身实例标识重新取证。部署环境可有不同的 cgroup 布局，无法验证的实例停止该操作。
 - **实际数据库。** API 与 Worker 在实际写入路径装配后，用该 Store 原有业务池的 `sql.begin()` 发起 PostgreSQL 短事务
   发布观测。业务池负责连接分配和事务生命周期。每个 API 副本用自身实际业务池打开最终只读 `REPEATABLE READ`
   快照，只在该快照读到符合下述条件的本库两次新提交时才确认共址。标准 chart 下 API 与 Worker 使用同一
@@ -2261,9 +2266,9 @@ accept 样本、官方镜像 repository 的控制器计数或 Helm 成功不能�
 
 #### 10.4.3 普通生产部署只读核对
 
-普通生产部署的审批 gate、Apply 后 Verify 和独立 Verify 使用
+普通生产部署的审批 gate、Apply 后 Verify、独立 Verify 和生产网络门禁使用
 [开发工作流 §10.3](SPEC-ai-native-development-workflow.md#103-生产部署执行器) 规定的执行身份和发布 TLS 通道。
-该通道增加独立的只读用途，只允许读取同一生产安装、具名 Helm release/revision 及其受核实对象的以下事实。
+各只读用途只允许读取同一生产安装、具名 Helm release/revision 及其受核实对象的适用事实。
 
 - **授权与绑定。** 沿用发布通道的 TLS 服务身份、具名 CA 和原受保护生产调用身份。请求有版本、用途和有效期限，
   绑定受保护的派单来源、本次运行与 attempt、安装、namespace UID、release、实际 revision 和受查对象。gate 同时绑定
@@ -2277,6 +2282,17 @@ accept 样本、官方镜像 repository 的控制器计数或 Helm 成功不能�
   并核对当前目标镜像与相应 profile 的绑定。投影只返回所需的绑定和摘要。
   采用[实装进程证明](#生效配置与运行进程)的身份和新鲜度原则，避免用已经退出或重启前的进程替代当前实例。
   缺少副本、有旧副本参与、混合 revision、来源或归属漂移、配置或容量不符、读取失败时 Verify 失败。
+- **Worker 网络挂载。** 当生产网络门禁需要核对实装时，使用独立、固定版本的网络挂载只读用途。覆盖原门禁根据目标、
+  现场仍可能写入的 Worker、Session、准入、控制器和原子恢复输入确定的完整范围。每个适用的 Worker 进程从实际挂载读取
+  `configuration.mjs` 及适用的 `worker-network.mjs`、`worker-network-fields.mjs`、`executor-base-configuration.mjs`
+  和 `template-publication.mjs`，逐项计算字节摘要，并绑定实际生效装配。控制器、候选和原子恢复目标的发布镜像、配置选择、
+  适用源及模板仍按各自的受保护渲染或库存清单核验。候选或历史声明不能代签现场进程，空集合或只取预期 Ready 副本也不能代签原范围。
+  逐一核对 Pod UID、控制器归属、发布 revision、容器运行实例、实际镜像和配置 Secret 的 UID、resourceVersion 及不可变性。
+  以实际进程的固定文件摘要与受保护来源比对，按[实装进程证明](#生效配置与运行进程)核对容器标识、活性区间、
+  副本一致性和新鲜度。执行器在 TLS 前后核对现场成员、原生容器实例与来源，Apply 写前按相同约束复核。
+  cgroup 标识、API 或数据库元数据均不能替代实读文件摘要或活性区间。错误或缺失文件、旧进程、实例或来源漂移、
+  缺少任何必要证明以及旧 App 不支持均拒绝，禁止回退到 `exec` 或弱验证。
+  响应只包含该用途核对所需的固定绑定、摘要、观察时间或错误码。原有网络证据及其适用判据继续按原合同核验。
 - **数据库。** gate 从实际服务使用的权威 Platform 和 Directory 数据库获取两套 migration ledger 各自最新的
   `created_at`，另从 Platform 获取状态为 `submitted` 或 `processing` 的会话 Execution 数量。
   读取限具名数据源的固定查询、短时只读事务和最小所需数据库权限，保留独立的账号与数据库边界。
@@ -2290,6 +2306,9 @@ accept 样本、官方镜像 repository 的控制器计数或 Helm 成功不能�
 
 实现须通过正常 gate、Apply 后 Verify 与独立 Verify 入口测试专用身份拒绝 `pods/exec` 的场景。
 用隔离的 TLS 和数据库测试验证真实装配与实查字段，并覆盖副本或进程漂移、跨目标、旧版本与读取失败。
+网络挂载另须通过原生产升级、原子恢复与显式回滚的门禁入口测试。用隔离运行时输入覆盖 cgroup 中没有实例标识、
+  内核记录含冲突标识，以及 PodStatus 仍报告上一容器而新进程已开始提交观测。即使文件摘要相符，这些情况也须拒绝。
+在同一测试接缝以合成敏感内容验证固定文件读取与脱敏输出，并核对缺副本、Secret 版本漂移、错误用途和重放。
 私有部署配置只声明该环境的具名输入并对接已评审的公共能力。
 
 ### 10.5 自定义 Agent Runtime Manifest

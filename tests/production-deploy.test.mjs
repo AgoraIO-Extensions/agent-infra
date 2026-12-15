@@ -1372,6 +1372,12 @@ if [[ "$2" == diff || "$2" == deploy || "$3" == --preflight-pending ]]; then
 fi
 if [[ "$2" == deploy ]]; then
   test -f "$AGENT_INFRA_DEPLOY_APPROVAL_FILE" || exit 7
+  if [[ "$NESTED_MAIN_MOVE" == 1 ]]; then
+    # Advance main only after the executor's last admission check. Keep the checkout pinned.
+    printf '%s\\n' "$PLANNED_HELM_COMMIT" > ${JSON.stringify(join(root, "helm-head"))}
+    touch ${JSON.stringify(join(root, "main-moved"))}
+    node "$GITHUB_WORKSPACE/deploy/ack/production-deployment-inputs.ts"
+  fi
   cp "$(dirname "$0")/environments/prod/lane.json" ${JSON.stringify(join(root, "deployed-lane"))}
   cp "$(dirname "$0")/environments/prod/template-preflight.json" ${JSON.stringify(join(root, "deployed-settings"))}
   cat "$AGENT_INFRA_DEPLOY_APPROVAL_FILE" > ${JSON.stringify(join(root, "private-approval.json"))}
@@ -1919,6 +1925,8 @@ case "$1" in
         exit $?
       fi
       case "$3" in
+        remote) [[ "$4 $5" == "get-url origin" ]] || exit 1; echo "ssh://git@deploy.invalid/ai/helm.git" ;;
+        ls-remote) printf '%s\\trefs/heads/main\\n' "$(current_main)" ;;
         rev-parse) case "$2" in *source) echo ${sourceSha} ;;
             *) if [[ -f ${JSON.stringify(join(root, "helm-head"))} ]]; then cat ${JSON.stringify(join(root, "helm-head"))}; else current_main; fi ;; esac ;;
         checkout) printf '%s\\n' "\${@: -1}" > ${JSON.stringify(join(root, "helm-head"))} ;;
@@ -5434,6 +5442,41 @@ test("apply deploys the planned commit when main moved outside production paths"
 	assert.ok(h.calls().includes("deploy.sh prod deploy"));
 	assert.equal(h.receipt().helmCommit, helmSha);
 });
+
+for (const [changed, allowed] of [
+	["agent-infra/values-p2.yaml other/service.yaml", true],
+	["agent-infra/values-prod.yaml", false],
+]) {
+	test(`nested deploy gate rechecks a late change to ${changed}`, (t) => {
+		const h = harness({ acceptance: true });
+		t.after(h.cleanup);
+		for (const file of [
+			"production-deployment-inputs.ts",
+			"deployment-repository-history.ts",
+		])
+			copyFileSync(
+				join(dirname(deployScript), file),
+				join(h.env().GITHUB_WORKSPACE, "deploy/ack", file),
+			);
+		const status = h.run("apply", {
+			...deployApply,
+			GITHUB_REPOSITORY: "AgoraIO-Extensions/agent-infra",
+			GITHUB_REF_PROTECTED: "true",
+			NESTED_MAIN_MOVE: "1",
+			HELM_CHANGED_PATHS: changed,
+		});
+		assert.ok(h.calls().includes("deploy.sh prod deploy"));
+		assert.equal(h.receipt().helmCommit, helmSha);
+		const step = h.receipt().steps.find((step) => step.name === "deploy");
+		assert.deepEqual(
+			step.errorCodes,
+			allowed ? [] : ["DEPLOY_HELM_MAIN_MOVED"],
+		);
+		assert.equal(status, allowed ? 0 : 1, h.receipt().error);
+		if (allowed)
+			assert.equal(JSON.parse(h.deployedRelease()).environmentCommit, helmSha);
+	});
+}
 
 test("rollback binds its approved starting revision and target through private Apply", (t) => {
 	const h = harness();

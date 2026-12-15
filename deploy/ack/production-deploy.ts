@@ -1525,6 +1525,8 @@ async function connect(context: Context): Promise<void> {
 			throw new DeployError("DEPLOY_HELM_COMMIT_NOT_MAIN", `helm_commit ${context.inputs.helmCommit} is not the planned ${planned}`);
 	}
 	context.helmRepository = helmRepository;
+	if (ordinaryDeploy && context.phase === "apply")
+		context.env.AGENT_INFRA_HELM_REMOTE_SHA256 = createHash("sha256").update(helmRepository).digest("hex");
 	capture(context, "git", ["clone", "--quiet", "--depth", "1", "--branch", "main", helmRepository, context.helm]);
 	const cloned = capture(context, "git", ["-C", context.helm, "rev-parse", "HEAD"]).trim();
 	if (!sha40.test(cloned)) throw new DeployError("DEPLOY_HELM_MAIN_UNREADABLE", "cannot read the deployment repository main");
@@ -2925,6 +2927,7 @@ export async function main(phase: string, env: NodeJS.ProcessEnv = process.env, 
 	// Only the kubeconfig generated and bound by this invocation can authorize cluster logging.
 	delete context.env.KUBECONFIG;
 	delete context.env.AGENT_INFRA_KUBECONFIG;
+	delete context.env.AGENT_INFRA_HELM_REMOTE_SHA256;
 	delete context.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE;
 	delete context.env.AGENT_INFRA_PUBLICATION_DEPLOYMENT;
 	delete context.env.AGENT_INFRA_EVALUATION_RENDERER_MODULE;

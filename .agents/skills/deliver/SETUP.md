@@ -59,12 +59,21 @@
    即使退出码为 0，也要检查输出的“通知”行。若有需要人处理的事项未发送，保留待办并在当前对话补充脱敏后的原因。
    若 <状态目录>/patrol/retire-launchd.txt 存在且本次巡检退出码为 0，对其中每行的 label 执行
    launchctl bootout gui/$(id -u)/<label> 和 launchctl disable gui/$(id -u)/<label>，再删除该文件。
-   读 <状态目录>/patrol/takeover.json，对其中没有 dispatchedAt 和 completedAt 的每一项（键是失效的会话 ID）：
-   先运行 node <checkout>/scripts/dev-agents/patrol.mjs --takeover-check <该项的键>，退出码不为 0 就跳过这一项；
-   为 0 时它输出一行 JSON，用 list_projects 找到 <checkout> 所在的项目，用 create_thread 在该项目新建 worktree 对话，
-   prompt 原样使用这行 JSON 的 prompt，不用先前从 takeover.json 读到的 prompt；
-   开出后运行 node <checkout>/scripts/dev-agents/patrol.mjs --takeover-done <该项的键> <返回的 threadId 或 clientThreadId>。
-   然后结束本轮；输出里的发现已按负责关系通知到各会话，不在本对话处理。
+   先读 <状态目录>/patrol/takeover-waiting.json（文件不存在视为空）。逐项核对带 creation 且未回写对话 ID 的请求。
+   <原会话ID> 取该项的键，<创建操作ID> 取 creation.id。在本巡检对话中按该操作 ID 与 creation.startedAt 找到原巡检回合，
+   核对原 create_thread 调用与结果。
+   - 确认已创建，<原对话ID> 取原调用返回的 threadId 或 clientThreadId。执行以下命令。
+     node <checkout>/scripts/dev-agents/patrol.mjs --takeover-done <原会话ID> <原对话ID> <创建操作ID>
+   - 有证据确认未调用或确认调用未产生对话时，执行以下命令。
+     node <checkout>/scripts/dev-agents/patrol.mjs --takeover-not-created <原会话ID> <创建操作ID>
+   - 结果未知（包括原回合不可读、调用超时或缺少回执），保留原操作供后续核对，不得再次调用 create_thread。
+   再读 <状态目录>/patrol/takeover.json。逐项处理没有 dispatchedAt 和 completedAt 的请求。
+   先运行 node <checkout>/scripts/dev-agents/patrol.mjs --takeover-check <原会话ID>。退出码为 0 才可尝试创建。
+   保存返回 JSON 的 creationId 作为 <创建操作ID>，用 list_projects 找到 <checkout> 所在的项目，
+   用 create_thread 在该项目新建一个 worktree 对话，prompt 原样使用这行 JSON 的 prompt。
+   当轮也按同一规则核对。取得原对话 ID 就回写，确认未调用（例如项目查找失败或工具不可用）或确认没有对话才释放，
+   结果未知时保留原操作，留给后续巡检核对。
+   然后结束本轮。其它发现已按负责关系通知到各会话。
    ```
 
 4. E：确认卸载且探查到旧任务时，把它们的 label 逐行写入 `<状态目录>/patrol/retire-launchd.txt`。

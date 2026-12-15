@@ -19,6 +19,9 @@ import { workloadControlResourcesEqualV1, withoutAcsStorageDefaultV1 } from "../
 
 import { PreviewTerminalEvidenceError, previewPreflightFailure, qualificationFailure } from "./template-preflight-failure-codes.mjs";
 import { sdkContainerResourcesMatch } from "./template-capacity-policy.ts";
+import { isolatedCodexMirrorReference } from "./active-codex-trial.ts";
+import { recoveryNamespace } from "./isolated-recovery-candidate.ts";
+import { mirrorQualificationReadbackMatches } from "./isolated-recovery-qualification.ts";
 let stage = "configuration";
 let lastHttpStatus: number | undefined;
 let lastProtocolCode: string | undefined;
@@ -116,6 +119,12 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 	], { encoding: "utf8", stdio: protection || timeout !== undefined ? "pipe" : undefined, timeout, killSignal: "SIGKILL" }).trim();
 	const kube = (...args: string[]) => runKubectl(args);
  const pod=JSON.parse(kube("get","pod",c.containerName,"-o","json"));
+	const mirrorPull = c.qualificationMirrorPullSecret;
+	if (mirrorPull !== undefined &&
+		(!qualificationDiagnostics || c.namespace !== recoveryNamespace || c.templateId !== "codex" ||
+			c.transport !== "paseo-sdk-pod" || typeof mirrorPull !== "string" ||
+			c.imageReference !== isolatedCodexMirrorReference(c.imageDigest) ||
+			!mirrorQualificationReadbackMatches(pod, c.imageDigest, mirrorPull))) fail();
 	if (c.computeInstanceId !== undefined && observedPreflightComputeInstance(c, pod) !== c.computeInstanceId) fail();
 	if (c.trialEciInstanceId !== undefined && observedTrialEciInstance(pod) !== c.trialEciInstanceId) fail();
  if(pod.metadata.labels["agent-infra.validation-scope"]!==c.scope || pod.spec.containers[0].image!==c.imageReference || pod.status.phase!=="Running") fail();
