@@ -49,11 +49,11 @@ export const conversationSandboxReadBindingSql = `
 `;
 
 export interface SessionSandboxWorkerPolicyV1 extends SessionSandboxPolicyV1 {
-	/** Checks the Worker-selected deployment approval for an unprepared allocation. */
-	readonly selectedCapacityCurrent?: (
+	/** The resource hash selected from current deployment approvals for a new allocation. */
+	readonly selectCapacityResourceHash?: (
 		state: WorkloadReconciliationStateV1,
 		currentConfigurationRevision: number,
-	) => boolean;
+	) => string | undefined;
 	/** Compatibility with the current Worker even after a capacity approval is withdrawn. */
 	readonly sessionComputeCompatible?: (
 		retained: string,

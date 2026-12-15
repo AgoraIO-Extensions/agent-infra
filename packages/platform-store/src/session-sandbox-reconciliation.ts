@@ -485,9 +485,17 @@ async function reconciliationContext(
 		preparationAllowed && allocation.desired_state === "stopped"
 			? (lifecycle?.source.policy ?? allocation.resource_policy)
 			: allocation.resource_policy;
-	const resourceConfigurationHash =
-		retainedPolicy?.resourceConfigurationHash ??
-		capacity.resourceConfigurationHash;
+	const resourceConfigurationHash = retainedPolicy
+		? retainedPolicy.resourceConfigurationHash
+		: policy.selectCapacityResourceHash
+			? policy.selectCapacityResourceHash(
+					state,
+					Number(agent.configuration_revision),
+				)
+			: capacity.resourceConfigurationHash === policy.resourceConfigurationHash
+				? capacity.resourceConfigurationHash
+				: undefined;
+	if (!resourceConfigurationHash) return waiting("capacity_mismatch");
 	if (retainedPolicy) {
 		if (retainedPolicy.namespace !== policy.namespace)
 			return waiting("policy_changed");
@@ -512,16 +520,6 @@ async function reconciliationContext(
 			})
 		)
 			return waiting("policy_changed");
-	} else if (
-		!(
-			policy.selectedCapacityCurrent?.(
-				state,
-				Number(agent.configuration_revision),
-			) ??
-			capacity.resourceConfigurationHash === policy.resourceConfigurationHash
-		)
-	) {
-		return waiting("capacity_mismatch");
 	}
 
 	const common = {

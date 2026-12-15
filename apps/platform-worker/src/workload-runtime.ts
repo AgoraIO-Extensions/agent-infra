@@ -486,14 +486,14 @@ export function createSessionSandboxWorkerPolicyV1(
 			workload.policy,
 		),
 		sessionComputeCompatible,
-		selectedCapacityCurrent(state, currentConfigurationRevision) {
+		selectCapacityResourceHash(state, currentConfigurationRevision) {
 			const verified = state.verified;
 			const capacity = verified?.executionCapacity;
 			if (
 				!capacity ||
 				capacity.imageDigest !== verified.configuration.source.imageDigest
 			)
-				return false;
+				return undefined;
 			const bindings = workerTemplateBindingsForAgentV1(
 				workload,
 				state.agentId,
@@ -504,20 +504,89 @@ export function createSessionSandboxWorkerPolicyV1(
 				(verified.configuration.source.kind === "standard" && !binding) ||
 				!verifiedClaudeBindingCurrent(verified, binding)
 			)
-				return false;
-			return isDeepStrictEqual(
-				capacity,
-				resolveNewSessionCapacityV1(
+				return undefined;
+			try {
+				const selected = resolveNewSessionCapacityV1(
 					capacityForBinding(workload, binding),
 					capacity.imageDigest,
 					binding,
 					bindings,
-				),
-			);
+				);
+				if (!selected) return undefined;
+				if (isDeepStrictEqual(capacity, selected))
+					return selected.resourceConfigurationHash;
+
+				// A compute change can use a separately measured approval for a
+				// new Session. The Agent's Dispatch limit remains its verified limit.
+				if (
+					!isDeepStrictEqual(
+						capacity,
+						alternateCodexSessionCapacity(
+							workload,
+							binding,
+							bindings,
+							selected,
+						),
+					) ||
+					!isDeepStrictEqual(
+						binding,
+						validateRuntimeModelProjectionV4(
+							verified.modelProjection,
+							verified.configuration,
+						).standardTemplateBinding,
+					)
+				)
+					return undefined;
+				return selected.resourceConfigurationHash;
+			} catch {
+				return undefined;
+			}
 		},
 		retainedCapacityCurrent: (hash, verified) =>
 			isRetainedSessionCapacityCurrentV1(workload, hash, verified),
 	};
+}
+
+function alternateCodexSessionCapacity(
+	workload: WorkerCapacityPolicy,
+	binding: StandardTemplateModelBindingV1 | undefined,
+	bindings: readonly StandardTemplateModelBindingV1[],
+	selected: WorkloadExecutionCapacityV1,
+) {
+	if (
+		binding?.templateId !== "codex" ||
+		binding.driver !== "codex" ||
+		binding.transport !== "paseo-sdk-pod" ||
+		workload.policy.codexSessionExecutor !== undefined ||
+		bindings.filter(
+			(entry) =>
+				entry.templateId === binding.templateId &&
+				entry.imageDigest === binding.imageDigest,
+		).length !== 1
+	)
+		return undefined;
+	const { sessionRuntimePlacement, ...eciPolicy } = workload.policy;
+	const alternatePolicy = sessionRuntimePlacement
+		? eciPolicy
+		: {
+				...eciPolicy,
+				sessionRuntimePlacement: {
+					compute: "acs",
+					architecture: "amd64",
+				} as const,
+			};
+	const alternate = resolveNewSessionCapacityV1(
+		{ ...workload, policy: alternatePolicy },
+		binding.imageDigest,
+		binding,
+		bindings,
+	);
+	return alternate &&
+		selected.resourceProfileRef === alternate.resourceProfileRef &&
+		selected.maximumConcurrentExecutions >=
+			alternate.maximumConcurrentExecutions
+		? alternate
+		: undefined;
 }
 
 /** Only record exact capacity and template pairs accepted by the selected-capacity policy. */
@@ -538,8 +607,23 @@ export function sessionRecoveryConversationAdmissionsV1(
 					binding,
 					bindings,
 				);
-				if (capacity)
+				if (capacity) {
 					results.push(sessionSandboxReserveDigestV1([capacity, binding]));
+					const alternate = alternateCodexSessionCapacity(
+						workload,
+						binding,
+						bindings,
+						capacity,
+					);
+					if (alternate)
+						results.push(
+							sessionSandboxReserveDigestV1([
+								alternate,
+								binding,
+								capacity.resourceConfigurationHash,
+							]),
+						);
+				}
 			} catch {
 				// Invalid or ambiguous capacity provides no observation evidence.
 			}

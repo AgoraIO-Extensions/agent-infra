@@ -132,7 +132,11 @@ function project(
 			if (matched) allocation = "present";
 			else if (allocation !== "present") allocation = "unknown";
 		}
-		if (matched && fact.claim_item && confirmedClaims.has(fact.claim_item))
+		if (
+			matched &&
+			fact.claim_item &&
+			confirmedClaims.has(`${fact.resource_hash}:${fact.claim_item}`)
+		)
 			writer = "present";
 		else if (writer !== "present" && (fact.intent || fact.allocation))
 			writer = "unknown";
@@ -377,16 +381,17 @@ export function createPostgresSessionComputeRecoveryReaderV1(
 						select n.id, n.status::text as version,
 							jsonb_build_object(
 								'namespace', 'agent-infra',
-								'resourceConfigurationHash', w.state#>>'{verified,executionCapacity,resourceConfigurationHash}',
-								'imageDigest', w.state#>>'{verified,executionCapacity,imageDigest}') as policy,
+								'resourceConfigurationHash', target.resource_hash,
+								'imageDigest', target.image_digest) as policy,
 							false as bound, false as allocation, false as intent, n.id as claim_item,
 							'new'::text as claim_state, null::text as claim_owner
 						from new_cold n join platform.workload_reconciliations w on w.agent_id = n.agent_id
+						join (select distinct resource_hash, image_digest from unnest(
+							${bindings.map((entry) => entry.resourceConfigurationHash)}::text[],
+							${bindings.map((entry) => entry.imageDigest)}::text[]
+						) as requested(resource_hash, image_digest)) target
+							on target.image_digest = w.state#>>'{verified,executionCapacity,imageDigest}'
 						where n.available_at <= transaction_timestamp()
-							and w.state#>>'{verified,executionCapacity,resourceConfigurationHash}' =
-								any(${bindings.map((entry) => entry.resourceConfigurationHash)}::text[])
-							and w.state#>>'{verified,executionCapacity,imageDigest}' =
-								any(${bindings.map((entry) => entry.imageDigest)}::text[])
 						union all
 						select a.sandbox_id as id, concat_ws(':', a.status, a.desired_state, a.session_generation, a.resource_fence) as version,
 							a.resource_policy as policy,
@@ -517,7 +522,7 @@ export function createPostgresSessionComputeRecoveryReaderV1(
 									{
 										namespace: "agent-infra",
 										resourceConfigurationHash: "",
-										selectedCapacityCurrent: (state) => {
+										selectCapacityResourceHash: (state) => {
 											const proof = worker.conversationAdmissions;
 											const verified = state.verified;
 											const capacity = verified?.executionCapacity;
@@ -528,7 +533,7 @@ export function createPostgresSessionComputeRecoveryReaderV1(
 												!capacity ||
 												verified.configuration.source.kind !== "standard"
 											)
-												return false;
+												return undefined;
 											try {
 												const model = validateRuntimeModelProjectionV4(
 													verified.modelProjection,
@@ -538,14 +543,19 @@ export function createPostgresSessionComputeRecoveryReaderV1(
 													proof.scoped[
 														sessionSandboxReserveDigestV1(state.agentId)
 													] ?? proof.defaults;
+												const target = fact.resource_hash;
+												if (!target) return undefined;
+												const admission =
+													target === capacity.resourceConfigurationHash
+														? [capacity, model.standardTemplateBinding]
+														: [capacity, model.standardTemplateBinding, target];
 												return catalog.includes(
-													sessionSandboxReserveDigestV1([
-														capacity,
-														model.standardTemplateBinding,
-													]),
-												);
+													sessionSandboxReserveDigestV1(admission),
+												)
+													? target
+													: undefined;
 											} catch {
-												return false;
+												return undefined;
 											}
 										},
 										retainedCapacityCurrent: (hash, verified) =>
@@ -582,16 +592,19 @@ export function createPostgresSessionComputeRecoveryReaderV1(
 									current.policy.imageDigest === fact.image_digest
 								) {
 									if (cold) activeAdmissions.push(...selected);
-									confirmedClaims.set(fact.claim_item, [
-										selector.mode,
-										worker.processId,
-										worker.storeId,
-										current.resourceFence,
-										current.deliveryFence,
-										current.policy.configurationRevision,
-										current.policy.workloadRevision,
-										current.policy.managementFence,
-									]);
+									confirmedClaims.set(
+										`${fact.resource_hash}:${fact.claim_item}`,
+										[
+											selector.mode,
+											worker.processId,
+											worker.storeId,
+											current.resourceFence,
+											current.deliveryFence,
+											current.policy.configurationRevision,
+											current.policy.workloadRevision,
+											current.policy.managementFence,
+										],
+									);
 									break;
 								}
 							}
