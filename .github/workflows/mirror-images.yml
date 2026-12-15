@@ -26,6 +26,14 @@ on:
         type: choice
         default: configured
         options: [configured, ghcr, configured-1, configured-2, configured-3, configured-4]
+      reuse_from:
+        description: Same-project runtime repository logical name to supply one layer
+        required: false
+        type: string
+      reuse_layer:
+        description: Exact sha256 digest of the single layer to mount
+        required: false
+        type: string
 permissions:
   contents: read
 concurrency:
@@ -101,6 +109,8 @@ jobs:
           PUBLISH_ATTEMPT: ${{ github.event.workflow_run.run_attempt || inputs.publish_attempt }}
           MIRROR_REFERENCES: ${{ inputs.references }}
           MIRROR_SOURCE_MODE: ${{ github.event_name == 'workflow_run' && 'configured' || inputs.source_mode }}
+          MIRROR_REUSE_FROM: ${{ github.event_name == 'workflow_dispatch' && inputs.reuse_from || '' }}
+          MIRROR_REUSE_LAYER: ${{ github.event_name == 'workflow_dispatch' && inputs.reuse_layer || '' }}
         run: node deploy/release/image-mirror.ts plan "$RUNNER_TEMP/mirror-plan.json"
       - name: Copy manifests to the internal registry
         timeout-minutes: 90
@@ -110,6 +120,12 @@ jobs:
           MIRROR_REGISTRY_USERNAME: ${{ secrets.MIRROR_REGISTRY_USERNAME }}
           MIRROR_REGISTRY_PASSWORD: ${{ secrets.MIRROR_REGISTRY_PASSWORD }}
           MIRROR_SOURCE_PREFIXES: ${{ secrets.MIRROR_SOURCE_PREFIXES }}
+          PUBLISH_RUN_ID: ${{ github.event.workflow_run.id || inputs.publish_run_id }}
+          PUBLISH_ATTEMPT: ${{ github.event.workflow_run.run_attempt || inputs.publish_attempt }}
+          MIRROR_REFERENCES: ${{ inputs.references }}
+          MIRROR_SOURCE_MODE: ${{ github.event_name == 'workflow_run' && 'configured' || inputs.source_mode }}
+          MIRROR_REUSE_FROM: ${{ github.event_name == 'workflow_dispatch' && inputs.reuse_from || '' }}
+          MIRROR_REUSE_LAYER: ${{ github.event_name == 'workflow_dispatch' && inputs.reuse_layer || '' }}
         run: node deploy/release/image-mirror.ts copy "$RUNNER_TEMP/mirror-plan.json" "$RUNNER_TEMP/mirror-receipt.json"
       - name: Upload mirror receipt
         timeout-minutes: 5

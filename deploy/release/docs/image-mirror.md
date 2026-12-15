@@ -29,7 +29,7 @@ runner 不挂载集群凭据。该组上线前，触发的运行会排队等待 
   复制模板、RuntimeHost、Custom 基础镜像和（存在时）Platform 镜像的 `linux/amd64` 子 manifest。
   smoke 发布记为 skipped。
 - **重跑一次发布**：手动运行，填写 `publish_run_id` 与 `publish_attempt`。
-- **补同步**：手动运行，只填写 `references`，值为空格或逗号分隔的
+- **补同步**：手动运行，使用 `references`，值为空格或逗号分隔的
   `ghcr.io/agoraio-extensions/agent-infra/<name>@sha256:<digest>`，最多 200 个。用于当前生产与保留模板
   绑定的 digest。
 
@@ -37,6 +37,19 @@ runner 不挂载集群凭据。该组上线前，触发的运行会排队等待 
 `ghcr` 仅对当次运行选择发布权威 GHCR 原地址。`configured-1` 到 `configured-4` 固定读取当次配置中解析并去重后的一个位置。
 提交前先核查同一镜像的同一对象，按核查结果选序号。配置变更后重新核查。空配置、位置缺失或完整配置不合法时直接失败。
 所选来源耗尽原重试后即停止该镜像的复制。每种模式均沿用原写队列、目标绑定和复制预算。
+
+受保护 main 上单个标准运行时补同步可同时填写 `reuse_from` 和 `reuse_layer`。先对照官方发布回执
+核实 `references` 中唯一的完整 `linux/amd64` 摘要引用，再核对原 manifest 的精确层摘要，
+并从同项目供层仓只读确认该层已存在。两个仓库须为不同的标准运行时仓
+（`agent-runtime-host`、`agent-runtime-codex`、`agent-runtime-claude`、
+`agent-runtime-opencode` 或 `agent-runtime-pi`）。`reuse_from` 只填供层仓逻辑名，
+`reuse_layer` 只填一个小写的完整 `sha256:<digest>`。提交时留空 `publish_run_id` 和
+`publish_attempt`，`references` 只填目标。一般补同步将两个复用字段同时留空。
+
+同步只写目标仓，供层仓在原内仓项目内按逻辑名定位。进度 `mirror_mount_result` 的
+`mounted` 表示目标已挂载该层，`fallback` 表示继续按原来源读取。最终以同一 run/attempt
+的单项正式镜像回执和目标内仓回读为准。回执须为 `passed`，唯一镜像须为所选目标及其官方摘要，
+结果为 `copied` 或 `present`。
 
 正式发布与手动补同步写到 `<前缀>/<name>:sha256-<digest>`。预览来源回执标明槽位时，
 十个发布镜像写到同一项目的 `<前缀>/preview/<slot>/<name>:sha256-<digest>`。

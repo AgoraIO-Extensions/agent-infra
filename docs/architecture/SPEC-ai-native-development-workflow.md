@@ -1052,6 +1052,14 @@ attempt、制品和摘要校验、身份、来源读取预算与目标写入规�
 只读核查使用独立回执，发布恢复以对应同步作业的正式镜像回执和目标回读为准。发布 Agent 依据当次读取证据和原停止规则
 判断能否继续原发布链。操作步骤见[标准镜像同步](../../deploy/release/docs/image-mirror.md#核查来源读取)。
 
+受保护 main 的手动 `references` 补同步只在单个完整官方标准运行时摘要引用下接受成对输入
+`reuse_from` 和 `reuse_layer`。`reuse_from` 选择同内仓项目的另一标准运行时逻辑名，
+`reuse_layer` 选择同一原始 `linux/amd64` manifest 中的唯一指定层。同步先校验所选来源的
+原始 manifest 字节与官方摘要、平台和层成员关系，再用已有 Registry 身份在目标仓尝试 OCI 挂载。
+供层仓是只读来源。仅 HTTP 201 表示挂载成功。其他结果沿用既有会话处理与复制回退，读写共 75 分钟，
+挂载另计最多 2 分钟。目标已存在并与官方摘要一致时记为 `present`。复制须通过目标回读才记为
+`copied`，同次正式镜像回执仍只含一个目标。输入与对账步骤见[标准镜像同步](../../deploy/release/docs/image-mirror.md#运行方式)。
+
 - 复制必须逐字节保留 manifest，复制后回读 digest 与发布回执一致；会改写 manifest 或重新包装
   index 的工具不能使用。
 - 单个 project 的 Registry 机器账号保存在受保护 Environment Secret 中，只传给镜像复制、写锁内所选槽位的镜像补齐和显式销毁后的清理步骤。

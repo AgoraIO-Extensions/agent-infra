@@ -1407,6 +1407,10 @@ Worker Deployment 的 `patch`。Worker rollout 要求具名 Deployment 的 `get/
    `ghcr.io/agoraio-extensions/agent-infra/agent-runtime-codex@sha256:<digest>`。
    如需补同步，从受保护 main 运行 `Mirror images`，在 `references` 只填这一个完整引用，
    `publish_run_id` 和 `publish_attempt` 均留空。已有匹配执行时，沿用该执行。
+   若目标缺少一层且同批 OpenCode 仓已持有该层，先核对该层属于上述官方 Codex manifest，
+   再只读确认原内仓同项目的 OpenCode 仓中该层的摘要和长度。按[补同步输入说明](../release/docs/image-mirror.md#运行方式)
+   设置 `reuse_from=agent-runtime-opencode`，并在 `reuse_layer` 填该层的完整摘要。
+   `references` 仍只填官方 Codex 引用。先核对来源读取结果，再按当次配置和原停止规则选择 `source_mode`。
    核对成功执行的请求输入，并从同一 run/attempt 读取 `mirror-receipt-<attempt>`。
    确认回执 `status` 为 `passed`，`images` 只有一项，其 `name` 为 `agent-runtime-codex`，
    `digest` 与官方记录相同，`status` 为 `copied` 或 `present`。单摘要回执按名称和摘要
