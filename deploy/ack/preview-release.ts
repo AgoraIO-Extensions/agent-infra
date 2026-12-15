@@ -336,8 +336,12 @@ function mirrorUploadStatus(job: ReturnType<typeof previewAttemptJobs>[number]) 
 
 type MirrorProducerIdentity = { attempt: number; jobIdsByAttempt: Map<number, number> };
 
-function mirrorProducer(actions: Actions, run: Run, definition: Workflow, prepare: Run, selected?: MirrorProducerIdentity) {
+const failedAutomaticMirror = Symbol("verified automatic mirror failure");
+type MirrorProducerResult = MirrorProducerIdentity & { uploadStatus: ReturnType<typeof mirrorUploadStatus> };
+
+function mirrorProducer(actions: Actions, run: Run, definition: Workflow, prepare: Run, selected: MirrorProducerIdentity | undefined, allowFailedAutomatic: boolean): MirrorProducerResult | typeof failedAutomaticMirror | undefined {
 	const manual = definition.event === "workflow_dispatch";
+	const failed = allowFailedAutomatic && !manual && !selected && run.conclusion === "failure";
 	let inherited: { started_at: string; completed_at: string | null } | undefined;
 	let uploadStatus: ReturnType<typeof mirrorUploadStatus> = "success";
 	const oldestAttempt = selected?.attempt ?? 1;
@@ -355,7 +359,7 @@ function mirrorProducer(actions: Actions, run: Run, definition: Workflow, prepar
 		assert(Date.parse(run.created_at) <= attemptStart, "PREVIEW_MIRROR_JOB_INVALID");
 		const attemptJobs = previewAttemptJobs(run.id, attempt, actions.api);
 		const jobs = attemptJobs.filter((job) => manual ? job.name === "mirror" : job.name.startsWith("mirror preview "));
-		if (!jobs.length && !selected) continue;
+		if (!jobs.length && !selected && !failed) continue;
 		const job = jobs[0];
 		assert(jobs.length === 1 && job && positive(job.id) && job.head_sha === run.head_sha &&
 			(selectedJobId === undefined || job.id === selectedJobId), "PREVIEW_MIRROR_JOB_INVALID");
@@ -368,17 +372,23 @@ function mirrorProducer(actions: Actions, run: Run, definition: Workflow, prepar
 				return;
 			}
 		}
-		completed(run);
-		assert(job.status === "completed" && job.conclusion === "success", "PREVIEW_MIRROR_JOB_INVALID");
-		if (!selected) jobIdsByAttempt.set(attempt, job.id);
-		const jobUpload = mirrorUploadStatus(job);
-		if (jobUpload === "failed" || uploadStatus === "success") uploadStatus = jobUpload;
+		if (failed) {
+			assert(metadata.conclusion === "failure" && job.status === "completed" &&
+				job.conclusion === "failure", "PREVIEW_CHILD_FAILED");
+		} else {
+			completed(run);
+			assert(job.status === "completed" && job.conclusion === "success", "PREVIEW_MIRROR_JOB_INVALID");
+			if (!selected) jobIdsByAttempt.set(attempt, job.id);
+			const jobUpload = mirrorUploadStatus(job);
+			if (jobUpload === "failed" || uploadStatus === "success") uploadStatus = jobUpload;
+		}
 		if (manual) return { attempt, jobIdsByAttempt, uploadStatus };
 		const start = Date.parse(job.started_at);
 		const end = Date.parse(job.completed_at ?? "");
 		assert(start <= end &&
 			(!inherited || (job.started_at === inherited.started_at && job.completed_at === inherited.completed_at)), "PREVIEW_MIRROR_JOB_INVALID");
 		if (start >= attemptStart) {
+			if (failed) return failedAutomaticMirror;
 			assert(!selected || selected.attempt === attempt, "PREVIEW_MIRROR_JOB_INVALID");
 			return { attempt, jobIdsByAttempt, uploadStatus };
 		}
@@ -636,12 +646,15 @@ async function releaseSelected(output: string, env: NodeJS.ProcessEnv, injectedA
 		return pages.flatMap((page: { workflow_runs: Run[] }) => page.workflow_runs);
 	};
 	const stale = new Set<number>();
+	type MirrorReadMode = "current" | "automatic-retry" | "historical" | "historical-complete";
+	type MirrorRelease = { release: ReturnType<typeof deploymentRelease>; mirrorRun: number; mirrorAttempt: number };
 	let pendingMirror: { run: Run; definition: Workflow; historical: boolean; producer: MirrorProducerIdentity } | undefined;
-	const readMirror = (run: Run, definition: Workflow, historical: boolean, selected?: MirrorProducerIdentity) => {
+	const readMirror = (run: Run, definition: Workflow, mode: MirrorReadMode, selected?: MirrorProducerIdentity): MirrorRelease | typeof failedAutomaticMirror | undefined => {
+		const historical = mode === "historical" || mode === "historical-complete";
 		let producer: ReturnType<typeof mirrorProducer>;
 		try {
 			assertSourceOnMain(actions.api(`compare/${run.head_sha}...${mainHead(actions)}`));
-			producer = mirrorProducer(actions, run, definition, prepare, selected);
+			producer = mirrorProducer(actions, run, definition, prepare, selected, mode === "automatic-retry");
 		} catch (error) {
 			if (selected || !historical || !(error instanceof Error) || ![
 				"PREVIEW_ARTIFACT_MISSING", "PREVIEW_MIRROR_JOB_INVALID", "PREVIEW_MIRROR_UNTRUSTED",
@@ -649,13 +662,14 @@ async function releaseSelected(output: string, env: NodeJS.ProcessEnv, injectedA
 			].includes(error.message)) throw error;
 			return;
 		}
+		if (producer === failedAutomaticMirror) return failedAutomaticMirror;
 		if (!producer) {
 			stale.add(run.id);
 			return;
 		}
 		const { attempt, jobIdsByAttempt, uploadStatus } = producer;
 		if (uploadStatus === "pending") {
-			pendingMirror ??= { run, definition, historical, producer: { attempt, jobIdsByAttempt } };
+			if (mode !== "historical-complete") pendingMirror ??= { run, definition, historical, producer: { attempt, jobIdsByAttempt } };
 			return;
 		}
 		try {
@@ -671,11 +685,18 @@ async function releaseSelected(output: string, env: NodeJS.ProcessEnv, injectedA
 			pendingMirror = undefined;
 		}
 	};
-	const findReceipt = (runs: Run[], definition: Workflow, historical = false) => {
+	const findReceipt = (runs: Run[], definition: Workflow, mode: MirrorReadMode = "current") => {
+		const historical = mode === "historical" || mode === "historical-complete";
 		for (const run of runs) {
+			if (mode === "automatic-retry" && run?.display_title === definition.title &&
+				!(Date.parse(run.created_at) < finished)) {
+				// Reject malformed metadata for the same Prepare before reading historical receipts.
+				assert(trusted(run, definition) && Number.isFinite(Date.parse(run.created_at)), "PREVIEW_MIRROR_UNTRUSTED");
+				if (run.status !== "completed") completed(run);
+			}
 			if (!trusted(run, definition) || !(Date.parse(run.created_at) >= finished) || stale.has(run.id) || run.status !== "completed" ||
 				(historical && run.conclusion !== "success")) continue;
-			const receipt = readMirror(run, definition, historical);
+			const receipt = readMirror(run, definition, mode);
 			if (receipt || pendingMirror) return receipt;
 		}
 	};
@@ -686,18 +707,22 @@ async function releaseSelected(output: string, env: NodeJS.ProcessEnv, injectedA
 		const pending = pendingMirror;
 		if (pending) {
 			const { run, definition, historical, producer } = pending;
-			const receipt = readMirror(run, definition, historical, producer);
+			const receipt = readMirror(run, definition, historical ? "historical" : "current", producer);
 			if (receipt || pendingMirror) return receipt;
 		}
 		const runs = runsSince(mirror, finished);
-		const automatic = findReceipt(runs, mirror);
-		if (automatic || pendingMirror) return automatic;
+		const mayReadHistorical = !dispatchedAt && binding.parentAttempt > 1;
+		const automatic = findReceipt(runs, mirror, mayReadHistorical ? "automatic-retry" : "current");
+		const automaticFailed = automatic === failedAutomaticMirror;
+		if (!automaticFailed && (automatic || pendingMirror)) return automatic;
 		// A prior attempt's manual mirror can finish even while the automatic one is queued.
-		if (!dispatchedAt && binding.parentAttempt > 1) {
+		if (mayReadHistorical) {
 			const historical = runsSince(manualMirror, finished).filter((run) => run.id !== pending?.run.id);
-			const previous = findReceipt(historical, manualMirror, true);
+			// After a terminal failure, only an already usable receipt can rescue this retry.
+			const previous = findReceipt(historical, manualMirror, automaticFailed ? "historical-complete" : "historical");
 			if (previous || pendingMirror) return previous;
 		}
+		assert(!automaticFailed, "PREVIEW_CHILD_FAILED");
 		if (!dispatchedAt && runs.some((run) => trusted(run, mirror) && Date.parse(run.created_at) >= finished &&
 			run.status !== "completed" && run.conclusion == null)) return;
 		if (polls >= 2) {
@@ -705,6 +730,7 @@ async function releaseSelected(output: string, env: NodeJS.ProcessEnv, injectedA
 			return findReceipt(runsSince(manualMirror, Math.floor(Date.parse(dispatchedAt) / 1000) * 1000), manualMirror);
 		}
 	}, wait, remaining);
+	assert(result !== failedAutomaticMirror, "PREVIEW_CHILD_FAILED");
 	writeJson(output, result.release);
 	console.info(JSON.stringify({ prepareRun: id, attempt: prepare.run_attempt, mirrorRun: result.mirrorRun, mirrorAttempt: result.mirrorAttempt, status: "passed" }));
 }

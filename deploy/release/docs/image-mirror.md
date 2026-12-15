@@ -66,6 +66,10 @@ registry_target 10 分钟、build 45 分钟，另有 10 分钟供排队以及 5 
 构建等待用满 80 分钟时，镜像仍有 195 分钟（175 分钟作业、15 分钟调度和 5 分钟回读）。
 等待包含 API 调用和手动补派。超限时父流程报告 `PREVIEW_CHILD_TIMEOUT`。
 晚到的镜像回执仍可由父流程重试按来源和 producer 校验后复用。
+当自动同步已核实为同一 Prepare run 和 attempt 的真实失败时，重试 `deploy` 或
+`sample-browser-source` 可采用该 Prepare 已有的受保护 main 手动补同步成功回执。
+执行器按实际产出回执的 job 和 attempt 核对来源、槽位及十个镜像。没有合格回执时，
+重试保留 `PREVIEW_CHILD_FAILED`。发布 Agent 仍负责核对正式回执、来源资格及实际 Registry 恢复。
 
 预览 writer 从已准入的 digest 补齐镜像，135 分钟覆盖源码 7 分钟、安装 35 分钟、登录与同步 90 分钟及 3 分钟余量。
 生产发版流程先从发布队列确认已同步的版本，生产部署作业直接消费该版本的已发布镜像。
