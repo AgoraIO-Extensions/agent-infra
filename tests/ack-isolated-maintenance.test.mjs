@@ -1837,7 +1837,17 @@ describe("protected recovery qualification", () => {
 		"mirror-scope-forged-reference": ["QUALIFICATION_SCOPE_INVALID", false, 0],
 		"mirror-dry-run-extra-pull": ["QUALIFICATION_GUARD_UNVERIFIED", false, 0],
 		"mirror-startup-image-drift": ["QUALIFICATION_POD_IMAGE_MISMATCH", true, 0],
+		"mirror-startup-status-image-drift": [
+			"QUALIFICATION_POD_IMAGE_MISMATCH",
+			true,
+			0,
+		],
 		"mirror-terminal-pull-drift": ["QUALIFICATION_POD_IMAGE_MISMATCH", true, 1],
+		"mirror-terminal-status-image-drift": [
+			"QUALIFICATION_POD_IMAGE_MISMATCH",
+			true,
+			1,
+		],
 	};
 	for (const mode of Object.keys(mirrorFailures)) {
 		test(

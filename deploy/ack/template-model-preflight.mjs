@@ -31,7 +31,7 @@ import { nativeFailureCategory, productionTemplatePreflightFailureCodes, qualifi
 
 import { assertRecoveryCandidateClaim, candidateReceiptName } from "./isolated-recovery-candidate.ts";
 import { loadAppSourceModule } from "./app-executor.ts";
-import { assertQualificationFresh, assertQualificationJob, assertQualificationPodImage, mirrorQualificationReadbackMatches, qualificationAbsence, qualificationActor, qualificationGuardStamps, qualificationImageTransportEvidence, qualificationResources, readQualificationScope } from "./isolated-recovery-qualification.ts";
+import { assertQualificationFresh, assertQualificationJob, assertQualificationPodImage, assertQualificationServiceAccount, mirrorQualificationReadbackMatches, qualificationAbsence, qualificationActor, qualificationGuardStamps, qualificationImageTransportEvidence, qualificationResources, readQualificationScope } from "./isolated-recovery-qualification.ts";
 
 import { cleanupQualificationResources } from "./template-qualification-cleanup.ts";
 
@@ -1209,7 +1209,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		const readLayout = (observed) => {
 			if (!pvc) return { layout: {}, node: readNode(observed) };
 			const facts = readCapacityResources(readCapacityResource, observed, inheritsPlacement(job) || protectedCapacity);
-			if (mirror) assert(!facts.account?.imagePullSecrets?.length, "ACK_4405_QUALIFICATION_PULL_REFERENCE_MISMATCH");
+			assertQualificationServiceAccount(scope, facts.account);
 			const layout = observeTemplatePreflightLayout(job, rendered, observed, facts.pvc, facts.account, facts.network, facts.node);
 			return { layout, node: facts.node, ...(protectedCapacity && { sha256: capacityLayoutSha256(observed, facts) }) };
 		};

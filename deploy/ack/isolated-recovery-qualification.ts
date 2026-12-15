@@ -114,8 +114,16 @@ export function mirrorQualificationReadbackMatches(pod: ObjectValue, imageDigest
 		Array.isArray(statuses) && statuses.length === 2 &&
 		Object.keys(qualificationContainers).every(name => statuses.some(status => {
 			const imageId = typeof status.imageID === "string" && status.imageID.replace(/^docker-pullable:\/\//u, "");
-			return status.name === name && (imageId === reference || imageId === imageDigest);
+			return status.name === name && status.image === reference &&
+				(imageId === reference || imageId === imageDigest);
 		}));
+}
+
+export function assertQualificationServiceAccount(scope: QualificationScope | undefined, account: ObjectValue) {
+	if (!scope?.approved.imageTransport) return;
+	const pullReferences = account?.imagePullSecrets;
+	assert(account && (pullReferences === undefined || (Array.isArray(pullReferences) && pullReferences.length === 0)),
+		"ACK_4405_QUALIFICATION_PULL_REFERENCE_MISMATCH");
 }
 
 function assertQualificationPod(scope: QualificationScope, pod: ObjectValue) {
@@ -319,8 +327,7 @@ export function verifyQualificationWindow(scope: QualificationScope, kube: Kube,
 			assert(accepted.apiVersion === version && accepted.kind === kind && accepted.metadata?.name === scope.name &&
 				accepted.metadata.namespace === recoveryNamespace && accepted.metadata.labels?.[ownerLabel] === scope.approved.owner);
 			if (kind === "Pod") assertQualificationPod(scope, accepted);
-			if (kind === "ServiceAccount" && scope.approved.imageTransport)
-				assert(!accepted.imagePullSecrets?.length);
+			if (kind === "ServiceAccount") assertQualificationServiceAccount(scope, accepted);
 			const denied = (value: ObjectValue) => {
 				let rejected = false;
 				try {

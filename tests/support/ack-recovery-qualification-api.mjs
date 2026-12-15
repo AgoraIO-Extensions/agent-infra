@@ -763,9 +763,12 @@ export async function apiFixture(
 					],
 					containerStatuses: object.spec.containers.map((entry) => ({
 						name: entry.name,
+						image: entry.image,
 						restartCount: 0,
 						ready: true,
-						imageID: "docker-pullable://" + entry.image,
+						imageID: scope.approved.imageTransport
+							? scope.approved.imageDigest
+							: "docker-pullable://" + entry.image,
 						containerID: "containerd://" + entry.name,
 						state: { running: { startedAt: new Date().toISOString() } },
 					})),
@@ -895,6 +898,16 @@ export async function apiFixture(
 		if (!object)
 			return reply(404, status(404, `${resource} "${name}" not found`));
 		if (verb === "get") {
+			if (
+				resource === "pods" &&
+				!podDeleteAttempted &&
+				(mode === "mirror-startup-status-image-drift" ||
+					(mode === "mirror-terminal-status-image-drift" && submitCount > 0))
+			) {
+				const drifted = structuredClone(object);
+				drifted.status.containerStatuses[1].image = scope.imageReference;
+				return reply(200, drifted);
+			}
 			if (
 				resource === "pods" &&
 				!podDeleteAttempted &&

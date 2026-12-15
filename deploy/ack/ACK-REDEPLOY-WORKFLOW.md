@@ -1440,8 +1440,9 @@ Worker Deployment 的 `patch`。Worker rollout 要求具名 Deployment 的 `get/
    最终写入和回读使用原 OIDC 配置。配置和补丁通过只读文件描述符交给 kubectl。
 
    内仓模式下的 dry-run 还须由原策略拒绝两容器混用、缺失或错配拉取引用、
-   额外拉取引用及 ServiceAccount 注入的拉取引用。执行期间回读两个容器镜像、运行摘要
-   和拉取引用。发现不一致按步骤 5 和 6 收口。内仓成功回执仍用正式 `binding.imageReference`
+   额外拉取引用及 ServiceAccount 注入的拉取引用。启动与终态均核对两个容器的 Pod spec、
+   状态报告的镜像引用及运行摘要，并复核拉取引用。发现不一致按步骤 5 和 6 收口。
+   内仓成功回执仍用正式 `binding.imageReference`
    记录官方身份，并在三份证据中的 `runtime-capacity.receipt.json` 记录
    `imageTransport`、Pod 镜像引用和 scope 摘要。只有同一 operation 的具名回执为
    `passed`、三份证据通过正式读取且窗口已收口，才可继续采用。
