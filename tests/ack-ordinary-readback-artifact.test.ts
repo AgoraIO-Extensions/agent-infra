@@ -7,10 +7,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import {
-	detachArtifactEnvironment,
-	openArtifactEnvironment,
-} from "../deploy/ack/production-action/artifact-environment.ts";
+import { openArtifactEnvironment } from "../deploy/ack/production-action/artifact-environment.ts";
 
 test("the locked Actions SDK lists and uploads while the gate's stdout stays JSON", async (t) => {
 	const calls: Array<{ endpoint: string; name?: string }> = [];
@@ -61,7 +58,7 @@ test("the locked Actions SDK lists and uploads while the gate's stdout stays JSO
 	const script = `
 		import assert from "node:assert/strict";
 		import { registerOrdinaryReadback } from ${JSON.stringify(entry)};
-		for (const key of ["ACTIONS_RESULTS_URL", "ACTIONS_RUNTIME_TOKEN", "ACTIONS_RUNTIME_URL"])
+		for (const key of ["ACTIONS_RESULTS_URL", "ACTIONS_RUNTIME_TOKEN", "ACTIONS_RUNTIME_URL", "GH_TOKEN"])
 			assert.equal(process.env[key], undefined);
 		await registerOrdinaryReadback({
 			run: "4001", attempt: "1", dispatchSha: "a".repeat(40), phase: "plan", purpose: "gate",
@@ -74,8 +71,7 @@ test("the locked Actions SDK lists and uploads while the gate's stdout stays JSO
 	`;
 	const work = await mkdtemp(join(tmpdir(), "ordinary-artifact-test-"));
 	t.after(() => rm(work, { recursive: true, force: true }));
-	const env = { ...process.env };
-	detachArtifactEnvironment(env);
+	const env = { NO_PROXY: "127.0.0.1" };
 	const artifactFd = openArtifactEnvironment(work, {
 		ACTIONS_RESULTS_URL: `http://127.0.0.1:${port}/`,
 		ACTIONS_RUNTIME_TOKEN: `e30.${claims}.invalid-signature`,

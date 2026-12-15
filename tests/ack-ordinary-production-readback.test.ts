@@ -21,6 +21,7 @@ import {
 } from "../deploy/ack/ordinary-production-readback-tls.ts";
 import { openArtifactEnvironment } from "../deploy/ack/production-action/artifact-environment.ts";
 import { stepErrorCodes } from "../deploy/ack/step-error-codes.ts";
+import { ordinaryReadbackScopeNameV1 } from "../packages/contracts/src/pilot/ordinary-production-readback.ts";
 
 const entry = new URL(
 	"../deploy/ack/ordinary-production-readback.ts",
@@ -591,17 +592,86 @@ test("ordinary gate CLI distinguishes bounded failures and keeps its request and
 			String.raw`
 import assert from "node:assert/strict";
 import { appendFileSync, readFileSync } from "node:fs";
-import { syncBuiltinESMExports } from "node:module";
+import { registerHooks, syncBuiltinESMExports } from "node:module";
 const { MODE: mode, FIXTURE: fixtureFile, TRACE: trace, PORT: port } = process.env;
 const fixture = JSON.parse(readFileSync(fixtureFile, 'utf8'));
 const record = (value) => appendFileSync(trace, JSON.stringify(value) + '\n');
 const ok = (data) => ({ status: 0, stdout: JSON.stringify(data) });
 const failed = { status: 1, stderr: 'PRIVATE_SYNTHETIC_DETAIL' };
 let releaseReads = 0;
+const spawn = process.getBuiltinModule('node:child_process').spawnSync;
+const registrationProcess = process.argv[1]?.endsWith('/production-action/register.ts');
+if (registrationProcess) {
+ const sdk = 'data:text/javascript,' + encodeURIComponent('export class DefaultArtifactClient { uploadArtifact(...args) { return globalThis.uploadFixture(...args); } }');
+ const clock = 'data:text/javascript,' + encodeURIComponent('export const setTimeout = globalThis.fixtureDelay;');
+ registerHooks({ resolve(specifier, context, next) {
+   if (specifier === '@actions/artifact') return { url: sdk, shortCircuit: true };
+   if (specifier === 'node:timers/promises' && context.parentURL.endsWith('/production-action/register.ts'))
+     return { url: clock, shortCircuit: true };
+   return next(specifier, context);
+ }});
+ let readSignal;
+ globalThis.fixtureDelay = async (ms, _value, { signal }) => {
+   assert.equal(signal, readSignal);
+   signal.throwIfAborted();
+   record(['wait', ms]);
+ };
+ let uploaded;
+ let lists = 0;
+ globalThis.uploadFixture = async (name, [file]) => {
+   assert.equal(process.env.ACTIONS_RUNTIME_TOKEN, 'synthetic-artifact-token');
+   assert.equal(readFileSync(file, 'utf8'), name + '\n');
+   uploaded = {
+     id: Number(process.env.UPLOAD_ID), name, expired: false, size_in_bytes: 128,
+     digest: 'sha256:' + 'a'.repeat(64), created_at: new Date().toISOString(),
+     workflow_run: { id: 100, head_sha: 'a'.repeat(40), head_branch: 'main',
+       repository_id: 1316991471, head_repository_id: 1316991471 },
+   };
+   record(['upload', uploaded]);
+   if (mode === 'artifact-timeout') Object.defineProperty(performance, 'now', { value: () => 43_900 });
+   if (mode === 'artifact-budget-used') Object.defineProperty(performance, 'now', { value: () => 44_000 });
+   return { id: uploaded.id };
+ };
+ globalThis.fetch = async (url, options) => {
+   assert.equal(String(url), 'https://api.github.com/repos/AgoraIO-Extensions/agent-infra/actions/runs/100/artifacts?per_page=100');
+   assert.deepEqual(new Headers(options.headers).get('authorization'), 'Bearer synthetic-github-token');
+   assert.equal(options.redirect, 'error');
+   assert.equal(options.cache, 'no-store');
+   readSignal ??= options.signal;
+   assert.equal(options.signal, readSignal);
+   const old = JSON.parse(process.env.OLD_ARTIFACT);
+   lists++;
+   const missing = mode === 'artifact-missing' || (mode === 'artifact-lag' && lists === 1);
+   const current = structuredClone(uploaded);
+   if (mode === 'artifact-wrong-source') current.workflow_run.head_repository_id++;
+   if (mode === 'artifact-wrong-id') current.id += 100;
+   if (mode === 'artifact-wrong-name') current.name = old.name;
+   const artifacts = [...(old ? [old] : []), ...(missing ? [] : [current])];
+   if (mode === 'artifact-ambiguous') artifacts.push({ ...current, id: current.id + 100 });
+   record(['list', artifacts.map(({ id }) => id)]);
+   if (mode === 'artifact-read-error') throw new Error('PRIVATE_SYNTHETIC_DETAIL');
+   if (mode === 'artifact-http-error') return new Response('PRIVATE_SYNTHETIC_DETAIL', { status: 503 });
+   if (mode === 'artifact-invalid') return new Response('PRIVATE_SYNTHETIC_DETAIL');
+   if (mode === 'artifact-incomplete') return Response.json({ total_count: artifacts.length + 1, artifacts });
+   if (mode === 'artifact-timeout') {
+     await new Promise((_, reject) => {
+       const keepAlive = setTimeout(() => reject(new Error('Visibility deadline did not abort')), 1000);
+       options.signal.addEventListener('abort', () => {
+         clearTimeout(keepAlive);
+         record(['visibility-aborted']);
+         reject(options.signal.reason);
+       }, { once: true });
+     });
+   }
+   return Response.json({ total_count: artifacts.length, artifacts });
+ };
+}
 process.getBuiltinModule('node:child_process').spawnSync = (bin, args, options) => {
  if (bin === process.execPath && args[0].endsWith('/production-action/register.ts')) {
    assert.equal(options.env.ACTIONS_RUNTIME_TOKEN, 'synthetic-artifact-token');
    record(['register', options.timeout, JSON.parse(options.input)]);
+   if (mode.startsWith('artifact-') || mode.startsWith('network-') || mode === 'verify-proof')
+     return spawn(bin, ['--import', import.meta.url, ...args], options);
    return { status: mode === 'registration' ? 2 : 0 };
  }
  if (bin === 'helm') {
@@ -643,12 +713,12 @@ process.getBuiltinModule('node:child_process').spawnSync = (bin, args, options) 
 };
 const timeout = AbortSignal.timeout.bind(AbortSignal);
 AbortSignal.timeout = (ms) => {
- record(['timeout', ms]);
+ record([registrationProcess ? 'visibility-timeout' : 'timeout', ms]);
  return timeout(mode === 'timeout' ? 1000 : ms);
 };
 let budget;
 const shared = (signal) => { budget ??= signal; assert.equal(signal, budget); };
-globalThis.fetch = async (url, { headers, signal }) => {
+if (!registrationProcess) globalThis.fetch = async (url, { headers, signal }) => {
  shared(signal);
  assert.equal(headers.Authorization, 'Bearer PRIVATE_SYNTHETIC_DETAIL');
  record(['oidc', url.searchParams.get('audience').split(':').at(-1)]);
@@ -669,6 +739,8 @@ syncBuiltinESMExports();
 	]);
 
 	let mode: string;
+	let previousArtifact: { id: number; name: string } | null = null;
+	let uploadId = 9;
 	let requestBodies: Array<{
 		text: string;
 		challenge?: { apiPodUid: string; nonce: string };
@@ -718,6 +790,25 @@ syncBuiltinESMExports();
 				}),
 			);
 		}
+		if (mode.startsWith("artifact-")) {
+			const events = (await readFile(trace, "utf8"))
+				.trim()
+				.split("\n")
+				.map((line) => JSON.parse(line));
+			const { challenge: _challenge, ...scope } = JSON.parse(text);
+			const name = await ordinaryReadbackScopeNameV1(scope);
+			const [, artifact] = events.find(([event]) => event === "upload") ?? [];
+			const reads = events.filter(([event]) => event === "list").length;
+			const visible =
+				mode === "artifact-visible" || (mode === "artifact-lag" && reads === 2);
+			if (!visible || artifact?.name !== name) {
+				if (challenge.apiPodUid === uid(5)) bothRedemptionsStarted.resolve();
+				await bothRedemptionsStarted.promise;
+				return res
+					.writeHead(mode === "artifact-http-error" ? 503 : 403)
+					.end(sentinel);
+			}
+		}
 		if (mode === "proof-unavailable" || mode === "wrong-replica") {
 			if (challenge.apiPodUid === uid(5)) bothRedemptionsStarted.resolve();
 			await bothRedemptionsStarted.promise;
@@ -764,7 +855,44 @@ syncBuiltinESMExports();
 	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
 	t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
 
+	const artifactFailures = [
+		{ mode: "artifact-server-forbidden", lists: 1 },
+		{ mode: "artifact-missing", lists: 4, waits: [250, 500, 1_000] },
+		{ mode: "artifact-timeout", lists: 1, visibilityBudget: 100 },
+		{ mode: "artifact-budget-used", lists: 0, visibilityBudget: 0 },
+		{ mode: "artifact-read-error", lists: 1 },
+		{ mode: "artifact-http-error", lists: 1, status: 503 },
+		{ mode: "artifact-invalid", lists: 1 },
+		{ mode: "artifact-incomplete", lists: 1 },
+		{ mode: "artifact-wrong-source", lists: 1 },
+		{ mode: "artifact-wrong-id", lists: 1 },
+		{ mode: "artifact-wrong-name", lists: 1 },
+		{ mode: "artifact-ambiguous", lists: 1 },
+	];
 	const cases = [
+		{
+			mode: "artifact-visible",
+			requests: 4,
+			oidc: 4,
+			releaseReads: 2,
+			lists: 1,
+			waits: [],
+		},
+		{
+			mode: "artifact-lag",
+			requests: 4,
+			oidc: 4,
+			releaseReads: 2,
+			lists: 2,
+			waits: [250],
+		},
+		...artifactFailures.map((failure) => ({
+			...failure,
+			stage: `REDEEM_HTTP: HTTP ${failure.status ?? 403}`,
+			requests: 4,
+			oidc: 4,
+			releaseReads: 1,
+		})),
 		{ mode: "network-upgrade", requests: 4, oidc: 4 },
 		{ mode: "network-atomic-recovery", requests: 4, oidc: 4 },
 		{ mode: "network-rollback", requests: 4, oidc: 4 },
@@ -908,6 +1036,13 @@ syncBuiltinESMExports();
 							GITHUB_RUN_ATTEMPT: "1",
 							ACTIONS_ID_TOKEN_REQUEST_URL: `https://fixture.actions.githubusercontent.com/${sentinel}`,
 							ACTIONS_ID_TOKEN_REQUEST_TOKEN: sentinel,
+							...((mode.startsWith("artifact-") ||
+								network ||
+								mode === "verify-proof") && {
+								GH_TOKEN: "synthetic-github-token",
+								UPLOAD_ID: String(++uploadId),
+								OLD_ARTIFACT: JSON.stringify(previousArtifact),
+							}),
 							MODE: mode,
 							FIXTURE: fixtures,
 							TRACE: trace,
@@ -982,6 +1117,54 @@ syncBuiltinESMExports();
 					stdout: `${JSON.stringify(gate)}\n`,
 					stderr: "",
 				});
+			}
+			if ("lists" in expected) {
+				const uploads = events.filter(([event]) => event === "upload");
+				assert.equal(uploads.length, 1);
+				const current = uploads[0][1] as { id: number; name: string };
+				assert.notEqual(current.name, previousArtifact?.name);
+				assert.equal(current.id, uploadId);
+				const lists = events.filter(([event]) => event === "list");
+				const requestOrder = events
+					.filter(([event]) => event === "list" || event === "oidc")
+					.map(([event]) => event);
+				assert.deepEqual(requestOrder, [
+					...Array(expected.lists).fill("list"),
+					...Array(4).fill("oidc"),
+				]);
+				if (mode === "artifact-visible")
+					assert.deepEqual(lists, [["list", [current.id]]]);
+				if (mode === "artifact-lag")
+					assert.deepEqual(lists, [
+						["list", [previousArtifact?.id]],
+						["list", [previousArtifact?.id, current.id]],
+					]);
+				const budget =
+					("visibilityBudget" in expected
+						? expected.visibilityBudget
+						: undefined) ?? 5_000;
+				assert.deepEqual(
+					events.filter(([event]) => event === "visibility-timeout"),
+					budget ? [["visibility-timeout", budget]] : [],
+				);
+				assert.equal(
+					events.filter(([event]) => event === "visibility-aborted").length,
+					mode === "artifact-timeout" ? 1 : 0,
+				);
+				assert.deepEqual(
+					events.filter(([event]) => event === "wait").map(([, ms]) => ms),
+					expected.waits ?? [],
+				);
+				if (!expected.stage) previousArtifact = current;
+			}
+			if (network || mode === "verify-proof") {
+				assert.equal(events.filter(([event]) => event === "upload").length, 1);
+				assert.deepEqual(
+					events.filter(
+						([event]) => event === "list" || event === "visibility-timeout",
+					),
+					[],
+				);
 			}
 			assert.equal(requestBodies.length, expected.requests);
 			assert.equal(
