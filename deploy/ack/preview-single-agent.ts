@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { assertNativePostgresUrl } from "./database-initialization.ts";
 import { previewChartDocuments, type renderPreviewChart } from "./preview-chart.ts";
 import { loadPreviewLane, type PreviewInstallationSlot } from "./preview-installation.ts";
 import { readPreviewInput } from "./preview-render-values.ts";
@@ -18,7 +19,7 @@ type Chart = Awaited<ReturnType<typeof renderPreviewChart>>;
 type RecordIn = { sourceSha: string; binding: { target: unknown } };
 type RegisteredTarget = { sourceSha: string; target: unknown };
 
-function databaseBinding(documents: Chart["documents"], namespace: string, items: Record<string, any>, installationId: string) {
+function databaseBinding(documents: Chart["documents"], namespace: string, items: Record<string, any>, installationId: string, databaseOnlySecret?: string) {
 	try {
 		const one = (kind: string, name: string) => {
 			const matches = documents.filter(object => object.kind === kind && object.metadata.name === name);
@@ -57,17 +58,21 @@ function databaseBinding(documents: Chart["documents"], namespace: string, items
 		const listener = unique(pg.ports, "postgres");
 		assert(port.port === 5432 && port.targetPort === "postgres" && listener.containerPort === 5432 &&
 			[port.protocol, listener.protocol].every(value => value === undefined || value === "TCP"));
-		const api = container(one("Deployment", "agent-infra-api"), "platform-api");
-		const worker = container(one("Deployment", "agent-infra-worker"), "platform-worker");
-		const applicationSecret = ref(unique(api.env, "PLATFORM_DATABASE_URL"), "url");
-		assert(applicationSecret === ref(unique(worker.env, "PLATFORM_DATABASE_URL"), "url"));
+		let applicationSecret = databaseOnlySecret;
+		if (applicationSecret === undefined) {
+			const api = container(one("Deployment", "agent-infra-api"), "platform-api");
+			const worker = container(one("Deployment", "agent-infra-worker"), "platform-worker");
+			applicationSecret = ref(unique(api.env, "PLATFORM_DATABASE_URL"), "url");
+			assert(applicationSecret === ref(unique(worker.env, "PLATFORM_DATABASE_URL"), "url"));
+		}
+		assert(typeof applicationSecret === "string" && applicationSecret);
 		const admin = unique(pg.env, "POSTGRES_USER");
 		assert(typeof admin.value === "string" && identifier.test(admin.value) && admin.valueFrom === undefined && !admin.value.startsWith("pg_"));
 		const adminSecret = ref(unique(pg.env, "POSTGRES_PASSWORD"), "password");
 		secret(adminSecret, "password");
 		const text = secret(applicationSecret, "url");
-		assert(/^postgres(?:ql)?:\/\//u.test(text) && !/[\x00-\x20\x7f#\\]/u.test(text));
-		const url = new URL(text);
+		assert(!/[#\\]/u.test(text));
+		const url = assertNativePostgresUrl(text);
 		const hosts = [postgres, ...["", ".svc", ".svc.cluster.local"].map(suffix => `${postgres}.${namespace}${suffix}`)];
 		assert(hosts.includes(url.hostname) && (url.port === "" || url.port === "5432") &&
 			[...url.searchParams.entries()].every(([key, value]) => key === "sslmode" && sslModes.includes(value)) &&
@@ -82,7 +87,52 @@ function databaseBinding(documents: Chart["documents"], namespace: string, items
 	}
 }
 
-export async function previewSingleAgentRelease(slot: PreviewInstallationSlot, render: Chart, helm: Client, kube: Client, installed = false) {
+export function hasPreviewSingleAgentInput(slot: PreviewInstallationSlot) {
+	const path = join(slot.laneRoot, "environments", previewSlot(slot.id), "operator/single-agent-template-release.json");
+	return existsSync(path);
+}
+
+function releaseHistory(helm: Client, release: string, namespace: string) {
+	const rows = JSON.parse(helm(["history", release, "-n", namespace, "--max", "10", "-o", "json"]));
+	assert(Array.isArray(rows) && rows.length > 0 && rows.every(row => Number.isSafeInteger(row.revision) && row.revision >= 1), invalid);
+	return rows;
+}
+
+function activeRevision(rows: ReturnType<typeof releaseHistory>) {
+	return rows.findLast(item => item.status === "deployed") ?? rows.findLast(item => item.status === "superseded");
+}
+
+export function readInstalledPreviewSingleAgentRelease(slot: PreviewInstallationSlot, helm: Client) {
+	const { namespace, release } = loadPreviewLane(slot);
+	const installed = helm(["list", "--all", "-n", namespace, "--filter", "^" + release + "$", "--short"]).trim();
+	assert(installed === "" || installed === release, invalid);
+	if (!installed) return { installed: false, hasTemporaryTarget: false };
+	const prior = activeRevision(releaseHistory(helm, release, namespace));
+	const current = prior && JSON.parse(helm(["get", "values", release, "--all", "-n", namespace, "--revision", String(prior.revision), "-o", "json"]));
+	const api = current?.configuration?.api ?? {};
+	return { installed: true, hasTemporaryTarget: Object.hasOwn(api, targetFile) || Object.hasOwn(api, oldBindingFile) };
+}
+
+export function verifySingleAgentApiTarget(documents: Chart["documents"], expected: string | undefined) {
+	const pod = documents.find(object => object.kind === "Deployment" && object.metadata.name === "agent-infra-api")?.spec?.template?.spec;
+	const container = pod?.containers?.find((item: any) => item.name === "platform-api");
+	const volumes = pod?.volumes?.filter((item: any) => item.name === "api-configuration") ?? [];
+	const mounts = container?.volumeMounts?.filter((item: any) => item.name === "api-configuration" || item.mountPath === "/app/deployment") ?? [];
+	if (!volumes.length && !mounts.length) {
+		assert(expected === undefined, invalid);
+		return;
+	}
+	const mount = mounts[0];
+	const reference = volumes[0]?.secret;
+	assert(mounts.length === 1 && volumes.length === 1 && mount.name === "api-configuration" &&
+		mount.mountPath === "/app/deployment" && mount.readOnly === true && !mount.subPath && !mount.subPathExpr &&
+		reference?.secretName && !reference.items && reference.optional !== true, invalid);
+	const secrets = documents.filter(object => object.kind === "Secret" && object.metadata.name === reference.secretName);
+	assert(secrets.length === 1 && secrets[0]?.data?.[targetFile] === expected &&
+		!Object.hasOwn(secrets[0]?.data ?? {}, oldBindingFile), invalid);
+}
+
+export async function previewSingleAgentRelease(slot: PreviewInstallationSlot, render: Chart, helm: Client, kube: Client, installed = false, replacing = false) {
 	const { namespace, release } = loadPreviewLane(slot);
 	const selected = previewSlot(slot.id);
 	const source = render.values.values.deploymentRelease.source;
@@ -97,53 +147,65 @@ export async function previewSingleAgentRelease(slot: PreviewInstallationSlot, r
 	function values(revision: number) {
 		return JSON.parse(helm(["get", "values", release, "--all", "-n", namespace, "--revision", String(revision), "-o", "json"]));
 	}
-	function history() {
-		const rows = JSON.parse(helm(["history", release, "-n", namespace, "--max", "10", "-o", "json"]));
-		assert(Array.isArray(rows) && rows.length > 0 && rows.every(row => Number.isSafeInteger(row.revision) && row.revision >= 1), invalid);
-		return rows;
-	}
 	function targetOf(current: any) {
 		const files = current?.configuration?.api ?? {};
 		assert(!Object.hasOwn(files, oldBindingFile), invalid);
 		return files[targetFile];
 	}
-	function installedBinding(revision: number, current: any) {
+	function installedDocuments(revision: number) {
+		return previewChartDocuments(helm(["get", "manifest", release, "-n", namespace, "--revision", String(revision)]), namespace);
+	}
+	function installedBinding(documents: Chart["documents"], current: any, databaseOnly: boolean) {
 		assert(current.postgres?.enabled === true && current.chartSecrets?.enabled === true, invalid);
-		const documents = previewChartDocuments(helm(["get", "manifest", release, "-n", namespace, "--revision", String(revision)]), namespace);
-		const binding = databaseBinding(documents, namespace, current.chartSecrets.items, current.postgres.bootstrapInstallationId);
+		const binding = databaseBinding(documents, namespace, current.chartSecrets.items, current.postgres.bootstrapInstallationId,
+			databaseOnly ? current.secrets?.database ?? "" : undefined);
 		assert(current.secrets?.database === binding.applicationSecret && current.postgres.adminUser === binding.adminRole &&
 			(current.postgres.adminSecret || current.secrets.database) === binding.adminSecret, invalid);
 		return binding;
 	}
+	function assertExpectedValues(current: any) {
+		assert(targetOf(current) === templateTarget && isDeepStrictEqual(current.deploymentRelease, render.values.values.deploymentRelease), invalid);
+	}
 	function installedPlan() {
-		const rows = history();
+		const rows = releaseHistory(helm, release, namespace);
 		const last = rows.at(-1)!;
-		const prior = rows.findLast(item => item.status === "deployed") ?? rows.findLast(item => item.status === "superseded");
+		const prior = activeRevision(rows);
 		const current = prior && values(prior.revision);
 		const encoded = targetOf(current);
 		assert((encoded === undefined && !record) || (prior && ["deployed", "failed"].includes(last.status)), invalid);
-		const binding = (encoded !== undefined || record) ? installedBinding(prior.revision, current) : undefined;
+		const databaseOnly = current?.bootstrap?.databaseOnly === true;
+		const documents = (encoded !== undefined || record) && installedDocuments(prior.revision);
+		if (documents) {
+			if (databaseOnly) assert(!documents.some(object => object.kind === "Deployment"), invalid);
+			verifySingleAgentApiTarget(documents, databaseOnly ? undefined : encoded);
+		}
+		const binding = (encoded !== undefined || record) ? installedBinding(documents, current, databaseOnly) : undefined;
 		let registration: RegisteredTarget | undefined;
 		if (encoded !== undefined) {
 			const oldSource = current.deploymentRelease?.source;
-			assert(typeof encoded === "string" && /^[a-f0-9]{40}$/u.test(oldSource?.sha ?? "") && oldSource?.previewSlot === selected, invalid);
+			assert(typeof encoded === "string" && /^[a-f0-9]{40}$/u.test(oldSource?.sha ?? "") && oldSource?.previewSlot === selected &&
+				current.previewSlot?.sourceSha === oldSource.sha && current.previewSlot.slot === selected, invalid);
 			try {
-				const target = JSON.parse(Buffer.from(encoded, "base64").toString("utf8"));
+				const bytes = Buffer.from(encoded, "base64");
+				assert(bytes.toString("base64") === encoded);
+				const target = JSON.parse(bytes.toString("utf8"));
 				assert(target && typeof target === "object" && !Array.isArray(target));
-				registration = { sourceSha: oldSource.sha, target };
+				if (!databaseOnly) registration = { sourceSha: oldSource.sha, target };
 			} catch { throw new Error(invalid); }
 		}
 		return { last, registration, binding };
 	}
+
 	const initial = installed ? installedPlan() : undefined;
 	const previous = initial?.registration;
 	const readRender = (chart: Chart) => {
 		const values = chart.values.values;
-		assert(targetOf(values) === templateTarget && isDeepStrictEqual(values.deploymentRelease, render.values.values.deploymentRelease), invalid);
-		return record || previous ? databaseBinding(chart.documents, namespace, values.chartSecrets.items, values.postgres.bootstrapInstallationId) : undefined;
+		assertExpectedValues(values);
+		verifySingleAgentApiTarget(chart.documents, templateTarget);
+		return record || (initial?.binding && !replacing) ? databaseBinding(chart.documents, namespace, values.chartSecrets.items, values.postgres.bootstrapInstallationId) : undefined;
 	};
 	const binding = readRender(render);
-	assert(!initial?.binding || isDeepStrictEqual(initial.binding, binding), invalid);
+	assert(replacing || !initial?.binding || isDeepStrictEqual(initial.binding, binding), invalid);
 	function write(current: RecordIn | null, expected: RegisteredTarget | null, next?: RecordIn, verify = false) {
 		assert(binding, invalid);
 		const arguments_ = ["-n", namespace, "exec", "-i", postgres + "-0", "-c", "postgres",
@@ -180,13 +242,16 @@ export async function previewSingleAgentRelease(slot: PreviewInstallationSlot, r
 		},
 		publish() {
 			assert(nextRevision !== undefined, invalid);
-			const now = history().at(-1)!;
+			const now = releaseHistory(helm, release, namespace).at(-1)!;
 			assert(now.status === "deployed" && now.revision === nextRevision, invalid);
 			const actual = values(now.revision);
-			assert(targetOf(actual) === templateTarget && isDeepStrictEqual(actual.deploymentRelease, render.values.values.deploymentRelease), invalid);
-			if (!record) return;
-			assert(actual.configuration?.enabled === true && isDeepStrictEqual(installedBinding(now.revision, actual), binding), invalid);
-			reconcile(record, null);
+			assertExpectedValues(actual);
+			if (!binding) return;
+			const documents = installedDocuments(now.revision);
+			assert(actual.bootstrap?.databaseOnly !== true, invalid);
+			verifySingleAgentApiTarget(documents, templateTarget);
+			assert(actual.configuration?.enabled === true && isDeepStrictEqual(installedBinding(documents, actual, false), binding), invalid);
+			if (record) reconcile(record, null);
 		},
 	};
 }

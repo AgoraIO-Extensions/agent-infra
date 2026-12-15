@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import {
 	appendFileSync,
+	cpSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
@@ -46,6 +47,7 @@ export function servePreviewRecovery(path) {
 	const trace = (value) =>
 		appendFileSync(path + ".trace", JSON.stringify(value) + "\n");
 	const ns = live.metadata.name;
+	const singleAgent = mode === "single-agent-wrong-db";
 	const key = "agent-infra.agora.io/";
 	const namespacePath = "/api/v1/namespaces/" + ns;
 	const retained = (name, uid) => ({
@@ -92,6 +94,8 @@ export function servePreviewRecovery(path) {
 		);
 		const [operation, kind, name] = args.slice(position);
 		trace({ operation, kind, name });
+		if (operation === "version" && singleAgent)
+			return { serverVersion: { gitVersion: "v1.36.0" } };
 		if (operation === "auth") {
 			return kind === "whoami"
 				? { status: { userInfo: { username: principal } } }
@@ -260,9 +264,17 @@ export function servePreviewRecovery(path) {
 		if (tool === "kubectl") value = kubectl(args, options.input);
 		else if (tool === "helm") {
 			if (actualHelm) value = actualHelm(args.slice(2));
-			else {
+			else if (singleAgent && ["lint", "template"].includes(args[2])) {
+				trace({ singleAgentChart: args[2] });
+				try {
+					return execFileSync("helm", args.slice(2), options);
+				} catch (error) {
+					trace({ fixtureHelmFailure: String(error.stdout ?? error.message) });
+					throw error;
+				}
+			} else {
 				assert(args.includes("list"));
-				value = [];
+				value = args.includes("--short") ? "" : [];
 			}
 		} else if (tool === "gh") {
 			const route = args.at(-1).split("/agent-infra/").at(-1);
@@ -818,7 +830,13 @@ export function servePreviewRecovery(path) {
 			const ack = join(dir, "deploy", "ack");
 			mkdirSync(join(ack, "chart"), { recursive: true });
 			// #5506: the App source modules a preview deploy loads from its selected source.
-			writeFileSync(join(ack, "chart", "Chart.yaml"), "");
+			if (singleAgent)
+				cpSync(
+					new URL("../../deploy/ack/chart", import.meta.url),
+					join(ack, "chart"),
+					{ recursive: true },
+				);
+			else writeFileSync(join(ack, "chart", "Chart.yaml"), "");
 			// The second script is refused after the first one loads.
 			for (const [script, names] of Object.entries(appSourceExports))
 				writeFileSync(
@@ -830,7 +848,7 @@ export function servePreviewRecovery(path) {
 				);
 			writeFileSync(
 				join(ack, "preview-material.ts"),
-				"export const verifyPreviewSlotMaterial = () => {}, verifyPreviewMaterialProjection = () => ({});",
+				'export const verifyPreviewSlotMaterial = () => {}, verifyPreviewMaterialProjection = () => ({ ingressClassName: "fixture-nginx", skillHubEnabled: false });',
 			);
 			writeFileSync(
 				join(ack, "preview-registry-pull.ts"),

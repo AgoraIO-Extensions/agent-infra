@@ -2292,7 +2292,7 @@ for (const oldPhase of ["deployed", "prepared"]) {
 		script(
 			"helm",
 			toolGlobals +
-				`if(has('list'))print(s.deployed?[{name:'agent-infra',namespace:${JSON.stringify(namespace)},revision:'1',status:'deployed'}]:[]);else if(has('history'))print([{revision:1,status:'deployed'}]);else if(has('get')&&has('values'))print({previewSlot:{slot:'p2',branch:s.deployed.branch,sourceSha:s.deployed.sourceSha,runId:s.deployed.recordRun,attempt:s.deployed.recordAttempt}});else process.exit(1);`,
+				`if(has('list')&&has('--short')){if(s.deployed)print('agent-infra');}else if(has('list'))print(s.deployed?[{name:'agent-infra',namespace:${JSON.stringify(namespace)},revision:'1',status:'deployed'}]:[]);else if(has('history'))print([{revision:1,status:'deployed'}]);else if(has('get')&&has('values'))print({previewSlot:{slot:'p2',branch:s.deployed.branch,sourceSha:s.deployed.sourceSha,runId:s.deployed.recordRun,attempt:s.deployed.recordAttempt}});else process.exit(1);`,
 		);
 		script(
 			"gh",

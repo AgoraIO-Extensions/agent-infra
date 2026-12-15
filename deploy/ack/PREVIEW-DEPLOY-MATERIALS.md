@@ -125,21 +125,30 @@ File Exchange 配置声明的 checkpoint 凭据和私钥路径由同一具名材
 1. 选用已通过正式预检及采用的同槽 Claude Native 目录和对应的 Prepare。回读目标 Agent 当前配置，
    取实际 Agent ID、模板、配置修订和当前镜像摘要。目标准备镜像从同一 Prepare 的 Claude 条目取得。
 2. 通过受保护的私有配置提交 `environments/<slot>/operator/single-agent-template-release.json`。
-   顶层 `sourceSha` 使用本轮普通预览 App 的完整提交。`binding` 包含 `schemaVersion: 1`、新的 `revision`、
-   `target`、唯一 `operatorIds` 及可选 `expiresAt`。`target` 包含 `schemaVersion: 1`、本次 `releaseId`、
+   顶层 `sourceSha` 使用本轮普通预览 App 的完整提交。`binding` 包含 `schemaVersion: 1`、新的非空字符串 `revision`、
+   `target`、`operatorIds` 及可选 `expiresAt`。`target` 包含 `schemaVersion: 1`、本次 `releaseId`、
    `agentId`、`templateId`、`expectedConfigurationRevision`、`expectedImageDigest` 与 `targetImageDigest`。
-   `operatorIds` 填已获准且当前有效的系统管理员用户 UUID。
-3. 沿受保护 `Deploy preview` 的 `deploy` 入口发布普通目标，使用相同槽位、分支和 `source_sha`。安装器从
+   `operatorIds` 是恰好包含一个已获准且当前有效的系统管理员用户 UUID 的数组。
+3. 在受保护的 API `configuration.mjs` 中接入 `standardTemplateReleaseInput`。从
+   `/app/deployment/standard-template-target.json` 读取 `target`，有目标文件时导出
+   `{ target, loadReleaseBinding }`。由 `loadReleaseBinding` 使用同一 API 的 `PLATFORM_DATABASE_URL`
+   只读查询 `deployment_ops.single_agent_template_release`，核对登记的完整 `source_sha` 与本轮 App 提交相同，
+   并核对完整 `binding.target` 与挂载文件一致后返回 `binding`。文件缺失时省略该输入。登记缺失或不符时拒绝操作。
+4. 沿受保护 `Deploy preview` 的 `deploy` 入口发布普通目标，使用相同槽位、分支和 `source_sha`。安装器从
    同一渲染的 API/Worker `PLATFORM_DATABASE_URL` Secret 引用、PostgreSQL StatefulSet `POSTGRES_USER` 与
    管理员 Secret 引用中取得绑定，并校验本槽 PostgreSQL Service。安装器在 Helm revision 验证后登记发布资格。
    记录实际普通部署回执与原 `releaseId`。数据库连接及角色由安装输入决定。
-4. 由原获准系统管理员使用现有部署授权的 API 入口向
+5. 由原获准且当前有效的系统管理员通过现有获批的认证 API 回环入口向
    `POST /internal/ops/standard-template-releases/<releaseId>/apply` 提交 `{"schemaVersion":1}`，带本次操作的
-   `Idempotency-Key`。目标由已部署绑定决定。若响应未知，使用同一个键和同一请求体调用
-   `POST /internal/ops/standard-template-releases/<releaseId>/result` 查询结果。从原安装的 API authority
-   回读目标 Agent 的 `configurationRevision` 和标准 Claude 镜像摘要。两者须与正式发布结果和选定 Prepare 匹配。
-5. 从受保护配置移除 `operator/single-agent-template-release.json`，使用原普通 `deploy` 入口完成收口。
-   安装器按同一 PostgreSQL 安装和原已部署目标撤销登记。回读普通部署已移除临时 API 目标挂载，再按具名
+   `Idempotency-Key`。目标由已部署绑定决定。若响应未知，使用同一个键和相同的 JSON 请求字节调用
+   `POST /internal/ops/standard-template-releases/<releaseId>/result` 查询。结果无法核实时保持未知。
+   从原安装 Ready API 使用同一 `PLATFORM_DATABASE_URL` 和
+   [现有 Agent 配置回读](preview-verify.ts)，用精确的 `agentId`、`templateId` 和读取截止时间调用
+   `readStandardTemplateReleaseAuthority`。核对 `configurationRevision` 和标准 Claude 来源的
+   `imageDigest` 与正式发布结果和选定 Prepare 匹配。
+6. 从受保护配置移除 `operator/single-agent-template-release.json`，使用原普通 `deploy` 入口完成收口。
+   安装器按同一 PostgreSQL 安装和原已部署目标撤销登记。回读确认原登记已撤销、现行 revision 已移除临时
+   API 目标挂载，再按具名
    候选流程用实际当前 Agent 修订、Claude 摘要、namespace UID 和准备回执签署 Worker Scope。
 
 此操作沿 [工程 Spec §10.4](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#104-模板与自定义镜像升级)
