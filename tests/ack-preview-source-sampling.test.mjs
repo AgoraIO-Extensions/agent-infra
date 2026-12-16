@@ -270,6 +270,7 @@ function fakePlacementKube(fallback) {
 		}
 		if (args[0] === "get") {
 			const object = objects.get(kindFor[args[1]]);
+			if (object?.metadata.name !== args[2]) return "";
 			if (object?.kind !== "Pod") return JSON.stringify(object) ?? "";
 			const reordered = structuredClone(object);
 			reordered.spec.tolerations = reordered.spec.tolerations.map((entry) =>
@@ -643,6 +644,106 @@ test("a completed attempt can only clean a gated Pod or a reverified terminal la
 	}
 });
 
+function contradictoryPlacementRecords() {
+	const releaseIntent = (rows) =>
+		rows.find((row) => row.phase === "placement-release-intent");
+	const alternatePlacement = (rows) => {
+		const start = rows.find((row) => row.phase === "placement-starting");
+		const { namespaceUid, installationId, run, attempt } = start.operation;
+		const template = start.template === "claude" ? "opencode" : "claude";
+		const digest = createHash("sha256")
+			.update(
+				JSON.stringify({
+					namespaceUid,
+					installationId,
+					run,
+					attempt,
+					template,
+					family: start.family,
+				}),
+			)
+			.digest("hex");
+		return {
+			...start,
+			template,
+			name: `preview-source-${digest.slice(0, 32)}`,
+		};
+	};
+	return [
+		[
+			"release intent for the same Pod UID and RV under a different valid name",
+			(rows) => [
+				...rows,
+				{ ...releaseIntent(rows), name: alternatePlacement(rows).name },
+			],
+		],
+		[
+			"release intent for the same Pod UID and another RV under a different valid name",
+			(rows) => [
+				...rows,
+				{
+					...releaseIntent(rows),
+					name: alternatePlacement(rows).name,
+					resourceVersion: "999",
+				},
+			],
+		],
+		[
+			"orphaned placement record with an unrelated UID",
+			(rows) => [
+				...rows,
+				{
+					phase: "placement-object",
+					name: alternatePlacement(rows).name,
+					kind: "ConfigMap",
+					uid: "orphan-fixture",
+					resourceVersion: "1",
+				},
+			],
+		],
+		[
+			"two valid starts claim one resource UID",
+			(rows) => {
+				const start = alternatePlacement(rows);
+				const prior = rows.find(
+					(row) => row.binding?.token === start.token,
+				).binding;
+				const binding = {
+					...prior,
+					template: start.template,
+					token: "c".repeat(64),
+					requestPath: `/healthz?preview_source_probe=${"c".repeat(64)}`,
+				};
+				return [
+					...rows,
+					{ phase: "sample-challenge", binding },
+					{ ...start, token: binding.token },
+					{
+						phase: "placement-object",
+						name: start.name,
+						kind: "ConfigMap",
+						uid: releaseIntent(rows).uid,
+						resourceVersion: releaseIntent(rows).resourceVersion,
+					},
+				];
+			},
+		],
+		[
+			"repeated release intent under the original name",
+			(rows) => [...rows, releaseIntent(rows)],
+		],
+		[
+			"two kinds claim one resource UID under the original name",
+			(rows) =>
+				rows.map((row) =>
+					row.phase === "placement-object" && row.kind === "ConfigMap"
+						? { ...row, uid: releaseIntent(rows).uid }
+						: row,
+				),
+		],
+	];
+}
+
 test("the protected cleanup CLI uses the ended frozen attempt and resumes an interrupted delete", (t) => {
 	const command = "cleanup-browser-source";
 	const material = publisher(t, "p2", command);
@@ -878,10 +979,10 @@ test("the protected cleanup CLI uses the ended frozen attempt and resumes an int
 	const changedExecutor = state();
 	changedExecutor.history.head_sha = executor;
 	assertRejected("other frozen executor", changedExecutor);
-	assertRejected(
-		"duplicate protected release intent",
-		state((rows) => [...rows, rows.at(-1)]),
-	);
+	for (const [label, mutate] of contradictoryPlacementRecords()) {
+		assertRejected(label, state(mutate));
+	}
+
 	assertRejected(
 		"missing placement log",
 		state((rows) => rows.filter((row) => row.phase !== "placement-starting")),
@@ -2092,6 +2193,7 @@ process.stdout.write(responses[key]);
 		1,
 	);
 	for (const [label, mutate] of [
+		...contradictoryPlacementRecords(),
 		[
 			"missing run binding",
 			(rows) => rows.filter((row) => row.phase !== "sampling-binding"),

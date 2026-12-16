@@ -343,10 +343,12 @@ export function recoverPreviewSourcePlacement({
 	kube: Kube; checkCurrent: () => void; journal: (entry: object) => void; records: readonly any[];
 	probes: ReadonlyMap<string, Probe>;
 }) {
-	const starts = records.filter(entry => entry.phase === "placement-starting");
-	assert(starts.length > 0 && starts.length <= 4 &&
-		new Set(starts.map(start => start.name)).size === starts.length, pending);
+	const placementRecords = records.filter(entry => entry.phase.startsWith("placement-"));
+	const starts = placementRecords.filter(entry => entry.phase === "placement-starting");
 	const names = new Set(starts.map(start => start.name));
+	assert(starts.length > 0 && starts.length <= 4 && names.size === starts.length &&
+		placementRecords.every(entry => names.has(entry.name)), pending);
+	const claimedUids = new Set<string>();
 	const relevant = (item: any) => {
 		const ann = item?.metadata?.annotations;
 		return names.has(item?.metadata?.name) || (ann?.[servicePrefix + "source-sample-run"] === operation.run &&
@@ -363,7 +365,11 @@ export function recoverPreviewSourcePlacement({
 			typeof expiresAt === "string" && Number.isFinite(Date.parse(expiresAt)) &&
 			typeof token === "string" && isDeepStrictEqual(start.operation, { ...operation, expiresAt }) &&
 			name === placementName(operation, template, family), pending);
-		const entries = records.filter(entry => entry.name === name);
+		const entries = placementRecords.filter(entry => entry.name === name);
+		assert(entries.every(entry => [
+			"placement-starting", "placement-object", "placement-release-intent", "placement-terminal",
+			"placement-delete-intent", "placement-cleaned",
+		].includes(entry.phase)), pending);
 		const one = (phase: string) => {
 			const matches = entries.filter(entry => entry.phase === phase);
 			assert(matches.length <= 1, pending);
@@ -374,9 +380,13 @@ export function recoverPreviewSourcePlacement({
 		const terminal = one("placement-terminal");
 		const deletion = one("placement-delete-intent");
 		const cleaned = one("placement-cleaned");
-		assert(!one("placement-create-unknown") &&
-			created.every((item, index) => item.kind === ["ConfigMap", "NetworkPolicy", "Pod"][index] &&
-				hasIdentity(item) && entries.indexOf(item) > entries.indexOf(start)), pending);
+		assert(created.every((item, index) => item.kind === ["ConfigMap", "NetworkPolicy", "Pod"][index] &&
+			hasIdentity(item) && entries.indexOf(item) > entries.indexOf(start)), pending);
+		// Later stages must cite these original objects. Kubernetes UIDs identify a single object across names and kinds.
+		for (const { uid } of created) {
+			assert(!claimedUids.has(uid), pending);
+			claimedUids.add(uid);
+		}
 		const saved = new Map<PlacementKind, Identity>(created.map(item => [item.kind, {
 			uid: item.uid, resourceVersion: item.resourceVersion,
 		}]));
@@ -390,6 +400,8 @@ export function recoverPreviewSourcePlacement({
 				entries.indexOf(terminal) < entries.indexOf(deletion) && ["Succeeded", "Failed"].includes(terminal.status) &&
 				terminal.token === token && terminal.family === family && terminal.template === template &&
 				terminal.podUid === saved.get("Pod")?.uid &&
+				terminal.podResourceVersion !== release.resourceVersion &&
+				terminal.podResourceVersion !== created[2].resourceVersion &&
 				terminal.policyUid === saved.get("NetworkPolicy")?.uid &&
 				terminal.policyResourceVersion === saved.get("NetworkPolicy")?.resourceVersion &&
 				Array.isArray(deletion.objects) && deletion.objects.length === 3 &&
