@@ -203,7 +203,7 @@ if (group === "info") {
 		state.uploads.push(
 			Object.fromEntries(
 				list.stdout
-					.trim()
+					.replace(/\n$/, "")
 					.split("\n")
 					.map((name) => [
 						name,

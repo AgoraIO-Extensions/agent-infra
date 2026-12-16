@@ -13,7 +13,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-async function fixture(t) {
+async function fixture(t, aPath = "a/work", bPath = "b/work") {
 	const host = mkdtempSync(join(tmpdir(), "orca-docker-"));
 	const socket = join(host, "engine.sock");
 	const server = createServer();
@@ -52,8 +52,8 @@ async function fixture(t) {
 	};
 	const cli = fileURLToPath(new URL("./workspace.mjs", import.meta.url));
 	const root = join(host, "source");
-	const a = join(host, "a", "work");
-	const b = join(host, "b", "work");
+	const a = join(host, aPath);
+	const b = join(host, bPath);
 	mkdirSync(root);
 	const git = (cwd, ...args) => {
 		const result = spawnSync("git", args, { cwd, env, encoding: "utf8" });
@@ -164,9 +164,7 @@ test("mismatched labels, unexpected topology and changed daemon prevent mutation
 	const box = Object.keys(read().container).find((name) =>
 		name.endsWith("-dev"),
 	);
-	const before = read().commands.filter(([cmd]) =>
-		["start", "stop", "rm"].includes(cmd),
-	).length;
+	const before = read().commands.length;
 	state((value) => {
 		value.container[box].Mounts = [{ Type: "bind", Source: "/foreign" }];
 	});
@@ -180,9 +178,65 @@ test("mismatched labels, unexpected topology and changed daemon prevent mutation
 		value.daemon = "replacement";
 	});
 	assert.match(run(a, "down").stderr, /identity does not match/);
-	assert.equal(
-		read().commands.filter(([cmd]) => ["start", "stop", "rm"].includes(cmd))
-			.length,
-		before,
+	assert.deepEqual(
+		read()
+			.commands.slice(before)
+			.filter(
+				([cmd, operation]) =>
+					["start", "stop"].includes(cmd) || operation === "rm",
+			),
+		[],
 	);
+});
+
+test("a worktree with a trailing space syncs untrimmed names and cleans only its own resources", async (t) => {
+	const { a, b, git, read, ok } = await fixture(t, "work", "work ");
+	const keep = JSON.parse(ok(a, "up"));
+	const original = read();
+	writeFileSync(
+		join(b, " source with spaces "),
+		"only in the second checkout\n",
+	);
+	git(b, "add", "-N", " source with spaces ");
+	ok(b, "up");
+	assert.equal(Object.keys(read().volume).length, 2);
+	assert.equal(
+		read().uploads.at(-1)[" source with spaces "],
+		"only in the second checkout\n",
+	);
+
+	ok(b, "clean", "--volumes");
+	assert.deepEqual(JSON.parse(ok(a, "status")), keep);
+	const remaining = read();
+	for (const kind of ["container", "network", "volume"]) {
+		assert.deepEqual(remaining[kind], original[kind]);
+	}
+});
+
+test("gateway mode mismatches reject workspace reuse and cleanup before touching resources", async (t) => {
+	const { a, ok, read, run, state } = await fixture(t);
+	ok(a, "up");
+	ok(a, "down");
+	const option = "com.docker.network.bridge.gateway_mode_ipv4";
+	const before = read();
+	const db = Object.keys(before.network).find((name) => name.endsWith("-db"));
+	const services = Object.keys(before.network).find((name) =>
+		name.endsWith("-services"),
+	);
+	state((value) => {
+		value.network[db].Options[option] = "nat";
+	});
+	const boot = run(a, "up");
+	assert.equal(boot.status, 1);
+	assert.match(boot.stderr, /Unexpected network configuration/);
+	state((value) => {
+		value.network[db].Options[option] = "isolated";
+		delete value.network[services].Options[option];
+	});
+	const clean = run(a, "clean", "--volumes");
+	assert.equal(clean.status, 1);
+	assert.match(clean.stderr, /Unexpected network configuration/);
+	assert.deepEqual(read().container, before.container);
+	assert.deepEqual(read().volume, before.volume);
+	assert.deepEqual(Object.keys(read().network), Object.keys(before.network));
 });

@@ -22,7 +22,8 @@ export function workspaceCommand(program, args, options = {}) {
 			`${program} ${args[0]} failed (${result.status ?? result.signal})${detail ? `: ${detail}` : ""}`,
 		);
 	}
-	return result.stdout?.trim() ?? "";
+	// Preserve path whitespace and NUL-delimited payloads.
+	return result.stdout?.replace(/\n$/, "") ?? "";
 }
 
 export function managedCache(configDir) {

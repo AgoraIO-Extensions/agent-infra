@@ -29,6 +29,8 @@ const database = "agent_infra";
 const databaseUrl = `postgresql://${database}@postgres:5432/${database}`;
 const ports = { api: 3000, web: 3001 };
 const terminal = { stdio: "inherit" };
+const gatewayOption = "com.docker.network.bridge.gateway_mode_ipv4";
+const workspaceGatewayModes = { db: "isolated", services: "nat" };
 
 function configuredDocker(temp) {
 	const config = JSON.parse(
@@ -171,14 +173,15 @@ function ownedResources(docker, owner) {
 				"Unexpected container network, mount or port configuration",
 			);
 		}
-		for (const [network, permitted, internal] of [
-			[db, [dev?.Id, postgres?.Id], true],
-			[services, [dev?.Id], false],
+		for (const [role, network, permitted] of [
+			["db", db, [dev?.Id, postgres?.Id]],
+			["services", services, [dev?.Id]],
 		]) {
 			if (
 				network &&
 				(network.Driver !== "bridge" ||
-					network.Internal !== internal ||
+					network.Internal !== (role === "db") ||
+					network.Options?.[gatewayOption] !== workspaceGatewayModes[role] ||
 					Object.keys(network.Containers ?? {}).some(
 						(id) => !permitted.includes(id),
 					))
@@ -238,7 +241,7 @@ function describe(docker, dev, postgres) {
 	);
 }
 
-async function start(docker, resources, owner, root, temp, env, install) {
+async function start(docker, resources, owner, root, temp, env) {
 	let { dev, postgres, db, services, data } = resources.read();
 	const { names, labels } = resources;
 	const { node, pnpm } = workspaceToolchain(root);
@@ -277,7 +280,7 @@ async function start(docker, resources, owner, root, temp, env, install) {
 				"bridge",
 				"--internal",
 				"--opt",
-				"com.docker.network.bridge.gateway_mode_ipv4=isolated",
+				`${gatewayOption}=${workspaceGatewayModes.db}`,
 				...labels("db"),
 				names.db,
 			]);
@@ -288,7 +291,7 @@ async function start(docker, resources, owner, root, temp, env, install) {
 				"--driver",
 				"bridge",
 				"--opt",
-				"com.docker.network.bridge.gateway_mode_ipv4=nat",
+				`${gatewayOption}=${workspaceGatewayModes.services}`,
 				...labels("services"),
 				names.services,
 			]);
@@ -365,8 +368,7 @@ async function start(docker, resources, owner, root, temp, env, install) {
 		}
 	}
 	syncSource(root, temp, dev.Id, docker, env);
-	if (install)
-		docker(["exec", dev.Id, "pnpm", "install", "--frozen-lockfile"], terminal);
+	docker(["exec", dev.Id, "pnpm", "install", "--frozen-lockfile"], terminal);
 	({ dev, postgres } = resources.read());
 	describe(docker, dev, postgres);
 }
@@ -435,8 +437,7 @@ async function main() {
 		}
 
 		const resources = ownedResources(docker, owner);
-		if (starting)
-			return await start(docker, resources, owner, root, temp, env, true);
+		if (starting) return await start(docker, resources, owner, root, temp, env);
 		const { dev, postgres, db, services, data } = resources.read();
 		if (action === "status") return describe(docker, dev, postgres);
 		if (action === "down") {
