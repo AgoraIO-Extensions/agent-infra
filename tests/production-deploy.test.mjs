@@ -1091,6 +1091,8 @@ if (process.argv[2] && process.argv[2] !== "-") writeFileSync(process.argv[2], "
 			) {
 				const { name } = resource.metadata;
 				const component = name.replace("agent-infra-", "platform-");
+				const uid = (suffix) =>
+					`00000000-0000-4000-8000-${name.endsWith("-api") ? "1" : "2"}${String(suffix).padStart(11, "0")}`;
 				const spec = resource.spec.template.spec;
 				for (const { secret } of spec.volumes ?? []) {
 					if (secret && secret.defaultMode === undefined)
@@ -1100,7 +1102,7 @@ if (process.argv[2] && process.argv[2] !== "-") writeFileSync(process.argv[2], "
 				const container = spec.containers.find((row) => row.name === component);
 				Object.assign(resource.metadata, {
 					namespace: "agent-infra",
-					uid: name + "-deployment",
+					uid: uid(1),
 					generation: 1,
 				});
 				resource.status = {
@@ -1112,14 +1114,14 @@ if (process.argv[2] && process.argv[2] !== "-") writeFileSync(process.argv[2], "
 				};
 				const controller = {
 					name: name + "-replicaset",
-					uid: name + "-replicaset",
+					uid: uid(2),
 					kind: "ReplicaSet",
 					controller: true,
 				};
 				const pods = Array.from({ length: desired }, (_, index) => ({
 					metadata: {
 						namespace: "agent-infra",
-						uid: name + "-pod-" + index,
+						uid: uid(index + 3),
 						ownerReferences: [controller],
 					},
 					spec,
@@ -7418,6 +7420,153 @@ test("compatibility and enablement bind adoption and atomic recovery to the actu
 					assert.equal(outcome.command, undefined);
 				}
 			}
+		});
+	}
+});
+
+test("SDK rollout readback rejects drift before writing and after atomic restoration", async (t) => {
+	const original = sessionHistorySnapshot("acs", previousRecoveryRelease);
+	const worker = original.values.configuration.worker;
+	const [binding] = readCodexWorkerTemplateBindings(
+		Buffer.from(worker["configuration.mjs"], "base64").toString("utf8"),
+	);
+	const { profiles } = JSON.parse(
+		Buffer.from(worker["execution-capacity-profiles.json"], "base64"),
+	);
+	const compatibility = sessionHistorySnapshot("acs", {
+		...compatibleRecoveryRelease,
+		sdkWritePhase: "compatibility",
+		sdkWriteApprovals: [
+			{ binding, profile: parseWorkloadExecutionCapacityV1(profiles[1]) },
+		],
+		carried: [original],
+		withRetainedMeasurements: true,
+	});
+	const enabled = sessionHistorySnapshot("acs", {
+		...compatibleRecoveryRelease,
+		sdkWritePhase: "enabled",
+		carried: [original],
+		withRetainedMeasurements: true,
+	});
+	const check = () => {
+		const h = harness({
+			selectedRelease: enabled.values.deploymentRelease,
+			rollbackHistory: { 111: original, 112: compatibility },
+			historyManifest: enabled.manifest,
+			bridgeMeasurement: enabled,
+			acceptance: true,
+			sdkRolloutReadback: true,
+			appSource: { sdkWriteApproval: true },
+		});
+		writeFileSync(
+			join(h.root, "cache.json"),
+			JSON.stringify({
+				metadata: {
+					name: "production-preflight-results",
+					uid: "fixture-results",
+					resourceVersion: "1",
+				},
+				data: { "results.gz": compatibility.values.deploymentPreflightResults },
+			}),
+		);
+		return h;
+	};
+	const changeObject = (h, prefix, file, change) => {
+		const path = join(h.root, prefix + file + ".json");
+		const object = JSON.parse(readFileSync(path, "utf8"));
+		change(object);
+		writeFileSync(path, JSON.stringify(object));
+	};
+	const drifts = {
+		"missing Pod UID": (h, prefix) =>
+			changeObject(h, prefix, "pods-platform-api", ({ items }) => {
+				delete items[1].metadata.uid;
+			}),
+		"mixed ReplicaSets": (h, prefix) =>
+			changeObject(h, prefix, "pods-platform-api", ({ items }) => {
+				const [owner] = items[1].metadata.ownerReferences;
+				const template = JSON.parse(
+					readFileSync(
+						join(h.root, `${prefix}replicaset-${owner.name}.json`),
+						"utf8",
+					),
+				);
+				owner.name = "agent-infra-api-second";
+				owner.uid = "00000000-0000-4000-8000-100000000099";
+				Object.assign(template.metadata, { name: owner.name, uid: owner.uid });
+				writeFileSync(
+					join(h.root, `${prefix}replicaset-${owner.name}.json`),
+					JSON.stringify(template),
+				);
+			}),
+		"live Deployment args": (h, prefix) =>
+			changeObject(h, prefix, "deployment-agent-infra-worker", ({ spec }) => {
+				spec.template.spec.containers.find(
+					({ name }) => name === "platform-worker",
+				).args = ["different"];
+			}),
+	};
+	const deployInput = {
+		DEPLOY_COMMAND: "deploy",
+		DEPLOY_VERSION: compatibleRecoveryRelease.version,
+		DEPLOY_SDK_SESSION_WRITE_PHASE: "enabled",
+	};
+	const withPlan = (h) => {
+		assert.equal(h.run("plan", deployInput), 0, h.receipt().error);
+		const receipt = h.receipt();
+		assert.ok(receipt.approval.required);
+		assert.ok(receipt.approval.reasons.includes("sdk-session-write-enabled"));
+		return {
+			...deployApply,
+			...deployInput,
+			...h.uploadAdministratorPlan(),
+			PLANNED_RELEASE: releaseIdentity(h),
+			PLANNED_SESSION_RECOVERY: receipt.sessionRecovery.binding,
+			PLANNED_REASONS: receipt.approval.reasons.join(","),
+			APPROVAL_RESULT: "success",
+		};
+	};
+	for (const [name, drift] of Object.entries(drifts)) {
+		await t.test(name, (scenario) => {
+			const h = check();
+			scenario.after(h.cleanup);
+			const apply = withPlan(h);
+			drift(h, "active-");
+			executorCheckout(h);
+			assert.equal(h.run("plan", { DEPLOY_COMMAND: "verify" }), 1);
+			assert.match(
+				h.receipt().error,
+				/DEPLOY_SESSION_RECOVERY_READBACK_UNPROVEN/u,
+			);
+			executorCheckout(h);
+			assert.equal(h.run("plan", deployInput), 1);
+			assert.match(
+				h.receipt().error,
+				/DEPLOY_SESSION_RECOVERY_CAPACITY_UNPROVEN/u,
+			);
+			executorCheckout(h);
+			assert.equal(h.run("apply", apply), 1);
+			assert.match(
+				h.receipt().error,
+				/DEPLOY_SESSION_RECOVERY_CAPACITY_UNPROVEN/u,
+			);
+			assert.ok(!h.calls().includes("deploy.sh prod deploy"));
+
+			const failed = check();
+			scenario.after(failed.cleanup);
+			const failedApply = withPlan(failed);
+			drift(failed, "");
+			executorCheckout(failed);
+			assert.equal(
+				failed.run("apply", {
+					...failedApply,
+					FAIL_ATOMIC_SESSION_UPGRADE: "1",
+				}),
+				1,
+			);
+			assert.ok(failed.calls().includes("deploy.sh prod deploy"));
+			assert.equal(failed.receipt().revisionAfter, 113);
+			assert.notEqual(failed.receipt().sessionRecovery.restored, true);
 		});
 	}
 });

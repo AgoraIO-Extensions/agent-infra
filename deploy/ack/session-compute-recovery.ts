@@ -17,6 +17,7 @@ import {
 } from "./networkpolicy-enforcement.mjs";
 import { matchesTemplateDriverProtocol } from "./paseo-template.mjs";
 import { preflightCapacityInputSha256, profileKey, unpack, type ResultSnapshot } from "./preflight-results.ts";
+import { matchesDeploymentTemplate } from "./publication-channel.ts";
 import { validateCapacityBindings } from "./workload-capacity.ts";
 
 const profileFile = "execution-capacity-profiles.json";
@@ -68,6 +69,8 @@ const sdkWritePhaseVariable = "AGENT_INFRA_SDK_SESSION_WRITE_PHASE";
 const sdkWriteDigestVariable = "AGENT_INFRA_SDK_SESSION_WRITE_APPROVALS_SHA256";
 const sdkWriteApprovalsFile = "sdk-session-write-approvals.json";
 const sdkWriteDrift = "SESSION_RECOVERY_WRITE_ADMISSION_DRIFT";
+const validKubernetesUid = (uid: unknown): uid is string =>
+	typeof uid === "string" && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/u.test(uid);
 
 export function sdkSessionWritePhase(manifest: string, namespace: string) {
 	const documents = resources(manifest);
@@ -133,6 +136,7 @@ export function confirmSdkSessionWriteRollout(
 	assert(expected, sdkWriteDrift);
 	const documents = resources(manifest);
 	const adopted: unknown[] = [];
+	const seenPodUids = new Set<string>();
 	const binding = (spec: any, role: "api" | "worker") => {
 		const containers = spec.containers.filter((row: any) => row.name === `platform-${role}`);
 		assert(containers.length === 1, sdkWriteDrift);
@@ -164,11 +168,12 @@ export function confirmSdkSessionWriteRollout(
 	const result = (resource: string, ...args: string[]) => JSON.parse(kubectl(["get", resource, ...args, "-o", "json"]));
 	for (const role of ["api", "worker"] as const) {
 		const name = `agent-infra-${role}`;
-		const stored = documents.find(row => row.kind === "Deployment" && row.metadata?.name === name);
+		const [stored, ...duplicates] = documents.filter(row => row.kind === "Deployment" && row.metadata?.name === name);
 		const live = result("deployment", name);
 		const replicas = stored?.spec?.replicas;
-		assert(live.metadata?.uid && live.metadata.namespace === namespace && !live.metadata.deletionTimestamp &&
-			Number.isSafeInteger(replicas) && replicas > 0 && live.spec?.replicas === replicas &&
+		assert(stored && !duplicates.length && validKubernetesUid(live.metadata?.uid) &&
+			live.metadata.name === name && live.metadata.namespace === namespace && !live.metadata.deletionTimestamp &&
+			Number.isSafeInteger(replicas) && replicas > 0 && matchesDeploymentTemplate(live, stored) &&
 			Number.isSafeInteger(live.metadata.generation) && live.status?.observedGeneration === live.metadata.generation &&
 			live.status.replicas === replicas && live.status.readyReplicas === replicas &&
 			live.status.availableReplicas === replicas && live.status.updatedReplicas === replicas, sdkWriteDrift);
@@ -177,24 +182,34 @@ export function confirmSdkSessionWriteRollout(
 		assert.deepEqual(binding(live.spec.template.spec, role), bound, sdkWriteDrift);
 		assert.deepEqual(mountedVolumes(live.spec.template.spec, bound.mounts), mountedVolumes(spec, bound.mounts), sdkWriteDrift);
 		const pods = result("pods", "-l", `app.kubernetes.io/name=agent-infra,app.kubernetes.io/component=platform-${role}`).items;
-		assert(Array.isArray(pods) && pods.length === replicas && new Set(pods.map((pod: any) => pod.metadata?.uid)).size === replicas, sdkWriteDrift);
+		assert(Array.isArray(pods) && pods.length === replicas, sdkWriteDrift);
+		let replicaSet: { name: string; uid: string } | undefined;
 		for (const pod of pods) {
 			const owners = pod.metadata?.ownerReferences?.filter((owner: any) => owner.controller) ?? [];
+			const [owner] = owners;
+			const podUid = pod.metadata?.uid;
 			const statuses = pod.status?.containerStatuses?.filter((row: any) => row.name === `platform-${role}`) ?? [];
 			const imageDigest = /@(sha256:[a-f0-9]{64})$/u.exec(bound.image)?.[1];
-			assert(owners.length === 1 && owners[0].kind === "ReplicaSet" && owners[0].uid &&
+			assert(validKubernetesUid(podUid) && !seenPodUids.has(podUid) &&
+				owners.length === 1 && owner.kind === "ReplicaSet" && validKubernetesUid(owner.uid) &&
+				typeof owner.name === "string" && owner.name.startsWith(`${name}-`) && /^[a-z0-9-]+$/u.test(owner.name) &&
 				pod.metadata.namespace === namespace && !pod.metadata.deletionTimestamp &&
 				pod.status?.conditions?.some((condition: any) => condition.type === "Ready" && condition.status === "True") &&
 				statuses.length === 1 && statuses[0].ready && statuses[0].state?.running && imageDigest &&
 				statuses[0].imageID?.endsWith("@" + imageDigest), sdkWriteDrift);
+			seenPodUids.add(podUid);
+			replicaSet ??= { name: owner.name, uid: owner.uid };
+			assert(replicaSet.name === owner.name && replicaSet.uid === owner.uid, sdkWriteDrift);
 			assert.deepEqual(binding(pod.spec, role), bound, sdkWriteDrift);
 			assert.deepEqual(mountedVolumes(pod.spec, bound.mounts), mountedVolumes(spec, bound.mounts), sdkWriteDrift);
-			const controller = result("replicaset", owners[0].name);
-			const parents = controller.metadata?.ownerReferences?.filter((owner: any) => owner.controller) ?? [];
-			assert(controller.metadata?.uid === owners[0].uid && controller.metadata.namespace === namespace &&
-				!controller.metadata.deletionTimestamp && parents.length === 1 && parents[0].kind === "Deployment" &&
-				parents[0].uid === live.metadata.uid, sdkWriteDrift);
 		}
+		assert(replicaSet, sdkWriteDrift);
+		const controller = result("replicaset", replicaSet.name);
+		const parents = controller.metadata?.ownerReferences?.filter((owner: any) => owner.controller) ?? [];
+		assert(controller.metadata?.name === replicaSet.name && controller.metadata.uid === replicaSet.uid &&
+			controller.metadata.namespace === namespace && !controller.metadata.deletionTimestamp &&
+			parents.length === 1 && parents[0].kind === "Deployment" &&
+			parents[0].name === name && parents[0].uid === live.metadata.uid, sdkWriteDrift);
 		for (const volume of spec.volumes ?? []) {
 			if (!bound.mounts?.some((mount: any) => mount.name === volume.name)) continue;
 			const name = volume.secret?.secretName;
