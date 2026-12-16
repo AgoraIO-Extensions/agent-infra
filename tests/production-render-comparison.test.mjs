@@ -183,6 +183,21 @@ test("unusable selected bindings stop configuration rendering with fixed errors"
 	);
 });
 
+test("invalid selected binding rows cannot be inserted into a configuration module", () => {
+	for (const row of [null, { templateId: "codex", imageDigest: "latest" }]) {
+		const selected = JSON.parse(adoptedBindings.toString());
+		selected.bindings.worker[0] = row;
+		assert.throws(
+			() =>
+				renderProductionConfiguration(
+					templates,
+					Buffer.from(JSON.stringify(selected)),
+				),
+			{ message: "IMAGE_TEMPLATE_BINDINGS_INVALID" },
+		);
+	}
+});
+
 test("independently derived production modules and full Helm stdout match the hand-written bytes", (t) => {
 	const { helm, captureHistorical } = fixture(t);
 	const historical = captureHistorical();

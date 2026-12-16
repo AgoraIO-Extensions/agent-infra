@@ -15,6 +15,13 @@ function renderModule(role: keyof ProductionConfigurationTemplates, bytes: Uint8
 		throw new Error("PRODUCTION_RENDER_TEMPLATE_INVALID");
 	}
 	if (!text.includes("@@IMAGE_")) throw new Error("PRODUCTION_RENDER_TEMPLATE_INVALID");
+	const rows = pins.bindings?.[role];
+	if (!Array.isArray(rows) || rows.some((row) =>
+		typeof row !== "object" || row === null || Array.isArray(row) ||
+		typeof row.templateId !== "string" ||
+		typeof row.imageDigest !== "string" || !/^sha256:[a-f0-9]{64}$/u.test(row.imageDigest))) {
+		throw new Error("IMAGE_TEMPLATE_BINDINGS_INVALID");
+	}
 	return Buffer.from(renderProductionImageMarkers(text, role, pins)).toString("base64");
 }
 
