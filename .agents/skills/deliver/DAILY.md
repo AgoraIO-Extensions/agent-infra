@@ -28,10 +28,19 @@
      `gh run list --workflow daily-gate.yml --branch main --event schedule --status success --limit 1 --json displayTitle` 标题末尾的提交，
      并在回复里写明。当天之后的唤醒沿用它，即使又有 Daily Gate 通过，第二天再重新选。
 2. **发版**：生产忙时结束本次。否则按顺序取第一个符合的情况：
-   - `chain-failed`：派 releaser，派单写「Daily 排查生产部署链」，同一个失败运行只派一次。本次发版记为失败，进入第 3 步。
+   - `chain-failed` 已记录 [release 第 3 步](../release/SKILL.md#3-排查部署链失败)的同一失败 attempt 输入修正，且
+     完整队列的 `failure.beforeApply` 证明该次失败未写时，继续下面的回滚、版本和阶段核对。其余 `chain-failed` 派
+     「Daily 排查生产部署链」，同一失败 attempt 只派一次。本次发版记为失败，进入第 3 步。
    - 最后一次确认的版本变更为 `rollback` 时暂停发版，直至核实后续成功的 `deploy`（例如紧急修复）。在汇总里写明，进入第 3 步。
    - 版本或写入顺序待核实则先按 release 第 1 步回读生产，记录未就绪。发版与生产验收等待证据，继续核对 p1。
-   - 生产版本包含当日候选（`git merge-base --is-ancestor <当日候选> <生产源提交>` 成立）：发版已完成，进入第 3 步。
+   - 按 [release 核对生产写入阶段](../release/SKILL.md#核对生产写入阶段)用当日冻结提交和当前生产 Verify 回执取结果。
+     缺证据时由 releaser 补读，已有 Verify 运行时等待。未就绪时记录原因，继续核对 p1。
+   - `investigate` 仍按上面的失败 attempt 去重。本次先记录结果，进入第 3 步。
+   - `recheck-input` 时派「Daily 生产发版 <当日候选>」，请 releaser 按原失败结论复核该候选输入。同一候选已有复核在途时等待，
+     原失败 attempt 的排查沿用既有结论。
+   - `continue` 或 `publication` 已给出兼容版本时，继续该版本和 App，跨日也沿用。派单写「Daily 生产发版 <已采用的兼容 App 提交>」。
+     另起启用部署后，以实际 Verify 确认启用。18:00 前等待部署，18:00 后在已核实的当前版本上继续验收轮。
+   - `complete` 表示发版已完成，进入第 3 步。
    - 当日候选 tag 的发布运行已失败，或对应的同步运行只有失败、没有成功也没有仍在运行的（按
      [release「核对生产镜像同步」](../release/SKILL.md#核对生产镜像同步)读取；发布刚成功、还没有同步运行时算作仍在进行）：派 releaser，派单写「Daily 生产发版 <当日候选>」，由它找到失败运行并排查，同一个
      失败运行只派一次。本次发版记为失败，进入第 3 步。

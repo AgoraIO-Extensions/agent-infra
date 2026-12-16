@@ -68,6 +68,7 @@ import {
 	noticeSessions,
 	peekNotices,
 	positiveNumber,
+	productionBlockerCanResolve,
 	readLeases,
 	readOwners,
 	reconcileOwners,
@@ -768,11 +769,21 @@ function blockerFinding(record, context, now) {
 	if (record.kind === "deploy" && /^(?:production|p[1-5])$/.test(target)) {
 		const result = context.deployStatus(target);
 		const problems = deployProblems(result);
-		if (problems.length === 0)
+		if (problems.length === 0) {
+			const write = result.settledWrite;
+			const successStartedAt =
+				write?.command === "deploy" && write.run === result.lastWrite?.run
+					? write.startedAt
+					: undefined;
 			return (result.active ?? []).length === 0 &&
-				result.lastWrite?.conclusion === "success"
-				? { resolve: `巡检：${target} 最近一次写入成功，没有进行中的写入` }
+				result.lastWrite?.conclusion === "success" &&
+				productionBlockerCanResolve(record, successStartedAt)
+				? {
+						resolve: `巡检：${target} 最近一次写入成功，没有进行中的写入`,
+						successStartedAt,
+					}
 				: null;
+		}
 		return {
 			key: `blocker-${key}`,
 			state: withExpiry(problems.map((item) => item.state)),
@@ -1039,12 +1050,14 @@ export function evaluate(snapshot, now = new Date()) {
 	const resolutions = [];
 	// Each resolution names the registration it was about, so one declared
 	// again before it is written keeps its new condition (updateBlocker).
-	const resolve = (record, conclusion) =>
+	const resolve = (record, conclusion, successStartedAt) =>
 		resolutions.push({
 			key: record.key,
 			conclusion,
 			updatedAt: record.updatedAt,
 			wait: record.wait,
+			registration: record.registration,
+			successStartedAt,
 		});
 	// A `pr-<n>` blocker on an open Agent PR joins that PR's one finding.
 	const pullBlockers = new Map(
@@ -1139,7 +1152,8 @@ export function evaluate(snapshot, now = new Date()) {
 					continue;
 				}
 				const result = blockerFinding(record, context, now);
-				if (result?.resolve) resolve(record, result.resolve);
+				if (result?.resolve)
+					resolve(record, result.resolve, result.successStartedAt);
 				else if (result) findings.push(result);
 			} catch (error) {
 				complete = false;
@@ -2903,7 +2917,12 @@ export async function patrol({
 						updateBlocker(item.key, {
 							status: "resolved",
 							conclusion: item.conclusion,
-							expect: { updatedAt: item.updatedAt, wait: item.wait },
+							expect: {
+								updatedAt: item.updatedAt,
+								wait: item.wait,
+								registration: item.registration,
+							},
+							successStartedAt: item.successStartedAt,
 							dir,
 							now,
 						}) !== null,

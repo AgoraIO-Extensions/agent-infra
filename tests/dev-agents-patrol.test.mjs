@@ -693,6 +693,39 @@ test("a resolved blocker wakes the sessions that waited on it once", () =>
 		);
 	}));
 
+test("patrol closes a scoped production blocker only after a later successful deploy", () =>
+	withDir((dir) => {
+		const time = (second) => `2026-12-02T00:00:${second}Z`;
+		const { record } = openBlocker("deploy-production", {
+			agent: "releaser",
+			dir,
+			now,
+			failureAttempt: "103/1",
+			failureWindow: `${time(20)}/${time(21)}`,
+		});
+		const resolutions = (command, startedAt) =>
+			evaluate(
+				{
+					...snapshot(),
+					blockers: listBlockers({ dir }),
+					deployStatus: () => ({
+						status: "idle",
+						active: [],
+						findings: [],
+						lastWrite: { run: 101, conclusion: "success" },
+						settledWrite: { run: 101, command, startedAt },
+					}),
+				},
+				now,
+			).resolutions.filter(({ key }) => key === "deploy-production");
+		assert.deepEqual(resolutions("deploy", time(15)), []);
+		assert.deepEqual(resolutions("deploy", time(21)), []);
+		assert.deepEqual(resolutions("rollback", time(25)), []);
+		const [success] = resolutions("deploy", time(25));
+		assert.equal(success.registration, record.registration);
+		assert.equal(success.successStartedAt, time(25));
+	}));
+
 test("wake-ups skip sessions active since the resolution", () =>
 	withDir((dir) => {
 		const resolvedAt = new Date(now.getTime() - 2 * 3_600_000);

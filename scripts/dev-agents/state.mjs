@@ -850,11 +850,25 @@ export function openBlocker(
 		wait,
 		checkAt,
 		conclusion,
+		failureAttempt,
+		failureWindow,
+		expectRegistration,
 		session = process.env.CODEX_THREAD_ID,
 		dir = stateDir(),
 		now = new Date(),
 	} = {},
 ) {
+	checkFailureAttempt(key, failureAttempt);
+	const window =
+		failureAttempt === undefined ? undefined : readFailureWindow(failureWindow);
+	if (
+		(failureAttempt !== undefined && !window) ||
+		(failureAttempt === undefined &&
+			(failureWindow !== undefined || expectRegistration !== undefined))
+	)
+		throw new Error(
+			"STATE_FAILURE_WINDOW_INVALID: 生产失败登记需要实际 attempt 的开始和结束时间",
+		);
 	// Low disk space is cleaned by the patrol, never waited on (#5485).
 	if (key === "disk")
 		throw new Error(
@@ -925,22 +939,52 @@ export function openBlocker(
 	return withLock(dir, `blocker-${key}`, () => {
 		const record = readJson(path, null);
 		const waiter = issue ? blockerIssue(issue) : null;
+		const recordedFailure = blockerFailureAttempt(record);
+		const sameFailure =
+			failureAttempt !== undefined && failureAttempt === recordedFailure;
+		if (window && !(sameFailure && record.failureWindow === failureWindow)) {
+			requireRegistration(record, expectRegistration);
+			const recordedWindow = readFailureWindow(record?.failureWindow);
+			if (
+				recordedFailure &&
+				(sameFailure
+					? recordedWindow
+					: !(window.started > recordedWindow?.ended))
+			)
+				throw new Error(
+					"STATE_FAILURE_ORDER_UNPROVEN: 生产失败 attempt 的执行时序无法确认",
+				);
+			if (sameFailure) {
+				Object.assign(record, {
+					failureAttempt,
+					failureWindow,
+					registration: randomUUID(),
+				});
+			}
+		}
 		if (
 			record &&
-			record.status !== "resolved" &&
-			(condition || !blockerExpired(record, now))
+			((recordedFailure && (failureAttempt === undefined || sameFailure)) ||
+				(record.status !== "resolved" &&
+					failureAttempt === undefined &&
+					(condition || !blockerExpired(record, now))))
 		) {
 			if (waiter && !record.waiting.includes(waiter))
 				record.waiting.push(waiter);
 			Object.assign(record, declared);
 			writeAtomic(path, `${JSON.stringify(record, null, 2)}\n`);
-			return { investigate: false, record };
+			return { investigate: false, record: withProductionRegistration(record) };
 		}
 		const next = {
 			key,
 			kind: blockerKind(key),
 			status: "investigating",
 			investigator: agent || "unknown",
+			...(failureAttempt && {
+				failureAttempt,
+				failureWindow,
+				registration: randomUUID(),
+			}),
 			// Who registered a deploy chain blocker, and for which Issue: they hear
 			// about the failing chain.
 			...(/^deploy-/.test(key) && builtinBlocker(key)
@@ -951,15 +995,79 @@ export function openBlocker(
 				: {}),
 			claimedAt: utcNow(now),
 			conclusion:
-				record?.status === "resolved" ? "" : (record?.conclusion ?? ""),
+				record?.status === "resolved" || (failureAttempt && !sameFailure)
+					? ""
+					: (record?.conclusion ?? ""),
 			waiting: [
 				...new Set([...(record?.waiting ?? []), ...(waiter ? [waiter] : [])]),
 			],
 			...declared,
 		};
 		writeAtomic(path, `${JSON.stringify(next, null, 2)}\n`);
-		return { investigate: !condition, record: next };
+		return {
+			investigate: !condition,
+			record: withProductionRegistration(next),
+		};
 	});
+}
+
+function checkFailureAttempt(key, failureAttempt) {
+	if (
+		failureAttempt !== undefined &&
+		(key !== "deploy-production" ||
+			!/^[1-9]\d*\/[1-9]\d*$/u.test(failureAttempt))
+	)
+		throw new Error(
+			"STATE_FAILURE_ATTEMPT_INVALID: 生产卡点的失败标识写为 --failure-attempt <run>/<attempt>",
+		);
+}
+
+function blockerFailureAttempt(record) {
+	if (record?.key !== "deploy-production") return undefined;
+	return (
+		record?.failureAttempt ??
+		/^已修正生产 Plan ([1-9]\d*\/[1-9]\d*) /u.exec(
+			record?.conclusion ?? "",
+		)?.[1]
+	);
+}
+
+function readFailureWindow(value) {
+	const [start, end, extra] = String(value ?? "").split("/");
+	const started = githubTime(start);
+	const ended = githubTime(end);
+	if (extra === undefined && started <= ended) return { started, ended };
+}
+
+function githubTime(value) {
+	return /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{3})?Z$/u.test(value ?? "")
+		? Date.parse(value)
+		: Number.NaN;
+}
+
+function withProductionRegistration(record) {
+	if (record?.key !== "deploy-production" || record.registration) return record;
+	return {
+		...record,
+		registration: createHash("sha256")
+			.update(JSON.stringify(record))
+			.digest("hex"),
+	};
+}
+
+function requireRegistration(record, expected) {
+	if (withProductionRegistration(record)?.registration !== expected)
+		throw new Error(
+			"STATE_BLOCKER_REGISTRATION_CHANGED: 生产卡点登记已变更，请重新读回",
+		);
+}
+
+export function productionBlockerCanResolve(record, successStartedAt) {
+	return (
+		!blockerFailureAttempt(record) ||
+		githubTime(successStartedAt) >
+			readFailureWindow(record.failureWindow)?.ended
+	);
 }
 
 // updateBlocker() sets a blocker's status. With `expect`, the registration
@@ -969,8 +1077,18 @@ export function openBlocker(
 // condition declared again within the same second differs only in `wait`.
 export function updateBlocker(
 	key,
-	{ status, conclusion, expect, dir = stateDir(), now = new Date() } = {},
+	{
+		status,
+		conclusion,
+		expect,
+		failureAttempt,
+		expectRegistration,
+		successStartedAt,
+		dir = stateDir(),
+		now = new Date(),
+	} = {},
 ) {
+	checkFailureAttempt(key, failureAttempt);
 	if (!["located", "waiting", "resolved"].includes(status))
 		throw new Error(`STATE_BLOCKER_STATUS_INVALID: ${status}`);
 	if (conclusion) assertRedacted(conclusion);
@@ -978,9 +1096,41 @@ export function updateBlocker(
 	return withLock(dir, `blocker-${key}`, () => {
 		const record = readJson(path, null);
 		if (!record) throw new Error(`STATE_BLOCKER_MISSING: ${key}`);
+		const recordedFailure = blockerFailureAttempt(record);
+		const registration = withProductionRegistration(record).registration;
 		if (
 			expect &&
-			((record.updatedAt ?? null) !== (expect.updatedAt ?? null) ||
+			Object.hasOwn(expect, "registration") &&
+			expect.registration !== registration
+		)
+			return null;
+		if (recordedFailure && !expect)
+			requireRegistration(record, expectRegistration);
+		if (failureAttempt !== undefined && failureAttempt !== recordedFailure)
+			throw new Error(
+				"STATE_FAILURE_ATTEMPT_CHANGED: 生产卡点已登记其他失败 attempt，请重新核对完整队列",
+			);
+		if (
+			recordedFailure &&
+			(expect
+				? !Object.hasOwn(expect, "registration")
+				: failureAttempt === undefined)
+		)
+			throw new Error(
+				"STATE_BLOCKER_REGISTRATION_CHANGED: 更新生产卡点需要登记和失败 attempt",
+			);
+		if (
+			status === "resolved" &&
+			!productionBlockerCanResolve(record, successStartedAt)
+		)
+			throw new Error(
+				"STATE_FAILURE_ORDER_UNPROVEN: 需要确认失败之后另起的成功生产写入",
+			);
+		if (
+			expect &&
+			((Object.hasOwn(expect, "failureAttempt") &&
+				record.failureAttempt !== expect.failureAttempt) ||
+				(record.updatedAt ?? null) !== (expect.updatedAt ?? null) ||
 				JSON.stringify(record.wait ?? null) !==
 					JSON.stringify(expect.wait ?? null))
 		)
@@ -989,6 +1139,8 @@ export function updateBlocker(
 			record,
 			{ status, updatedAt: utcNow(now) },
 			conclusion ? { conclusion } : {},
+			failureAttempt ? { failureAttempt } : {},
+			key === "deploy-production" ? { registration: randomUUID() } : {},
 		);
 		writeAtomic(path, `${JSON.stringify(record, null, 2)}\n`);
 		return record;
@@ -1000,7 +1152,11 @@ export function listBlockers({ dir = stateDir() } = {}) {
 	if (!existsSync(folder)) return [];
 	return readdirSync(folder)
 		.filter((name) => name.endsWith(".json"))
-		.map((name) => JSON.parse(readFileSync(join(folder, name), "utf8")));
+		.map((name) =>
+			withProductionRegistration(
+				JSON.parse(readFileSync(join(folder, name), "utf8")),
+			),
+		);
 }
 
 export function codexHome(env = process.env) {
@@ -2037,6 +2193,7 @@ const usage = `用法（状态目录默认 ~/.local/state/dev-agents/agent-infra
   state.mjs renew --session <id>                            为非 Codex 主会话（例如 Kiro）续约；Codex 会话由 hook 续约
   state.mjs card [--session <id>] [--cwd <dir>]             输出任务卡
   state.mjs blocker open <pr-<n>|deploy-<目标>|github> --agent <name> [--issue <n>]
+  state.mjs blocker open deploy-production --agent releaser --failure-attempt <run>/<attempt> --failure-window <开始>/<结束> [--expect-registration <登记标识>]
                                                             开始排查或登记在等内置卡点，等待条件由 key 决定；磁盘不作为卡点，由巡检清理
   state.mjs blocker open <key> --agent <name> --issue <n> --wait <pr:<n>|deployed:<目标>:<PR>|issue:<n>|blocker:<key>|event> [--conclusion <在等什么>] [--check-at <带时区的 ISO 时间>]
                                                             其余卡点必须声明一个等待条件；pr 只指本仓库的 PR，其他仓库的 PR 用 event；
@@ -2047,6 +2204,7 @@ const usage = `用法（状态目录默认 ~/.local/state/dev-agents/agent-infra
                                                             登记人工事项（ADR-0064）；只有这四种原因可以等人，巡检会推送给用户，并在复查时间叫回负责会话。
                                                             可回退时答复期限缺省 24 小时；不可回退、身份动作和不可逆操作没有期限
   state.mjs blocker update <key> <located|waiting|resolved> [--conclusion <text>]
+  state.mjs blocker update deploy-production <located|waiting|resolved> --failure-attempt <run>/<attempt> --expect-registration <登记标识> [--success-started-at <成功写入的开始时间>] [--conclusion <text>]
   state.mjs blocker list
   state.mjs answer <human-key> <答复> [--from <本会话 ID>|user]
                                                             在任意会话记下人工事项的答复（答复原文与来源，缺省取 CODEX_THREAD_ID，
@@ -2104,13 +2262,17 @@ const VALUE_OPTIONS = [
 	"--from",
 	"--wait",
 	"--check-at",
+	"--failure-attempt",
+	"--failure-window",
+	"--expect-registration",
+	"--success-started-at",
 ];
 
-// checkBlockerOpenOptions() reads a `blocker open` command line in its own
+// checkBlockerOptions() reads a blocker command line in its own
 // order (#5344): an option given twice, or followed by nothing or by another
 // option, is refused, since the first one would otherwise win silently or a
 // later word would be taken as the value. Other commands keep their parsing.
-function checkBlockerOpenOptions(argv) {
+function checkBlockerOptions(argv) {
 	const seen = new Set();
 	for (let index = 0; index < argv.length; index += 1) {
 		const name = argv[index];
@@ -2144,13 +2306,17 @@ export function main(argv = process.argv.slice(2), out = console.log) {
 			!VALUE_OPTIONS.includes(value) &&
 			!VALUE_OPTIONS.includes(argv[index - 1]),
 	);
-	if (positional[0] === "blocker" && positional[1] === "open")
-		checkBlockerOpenOptions(argv);
+	if (positional[0] === "blocker" && ["open", "update"].includes(positional[1]))
+		checkBlockerOptions(argv);
 	const agent = option(args, "--agent");
 	const session = option(args, "--session");
 	const cwd = option(args, "--cwd");
 	const issue = option(args, "--issue");
 	const conclusion = option(args, "--conclusion");
+	const failureAttempt = option(args, "--failure-attempt");
+	const failureWindow = option(args, "--failure-window");
+	const expectRegistration = option(args, "--expect-registration");
+	const successStartedAt = option(args, "--success-started-at");
 	const ask = {
 		who: option(args, "--who"),
 		action: option(args, "--action"),
@@ -2203,13 +2369,22 @@ export function main(argv = process.argv.slice(2), out = console.log) {
 					wait,
 					checkAt,
 					conclusion,
+					failureAttempt,
+					failureWindow,
+					expectRegistration,
 				}),
 			),
 		);
 	else if (command === "blocker" && params[0] === "update") {
 		out(
 			JSON.stringify(
-				updateBlocker(params[1], { status: params[2], conclusion }),
+				updateBlocker(params[1], {
+					status: params[2],
+					conclusion,
+					failureAttempt,
+					expectRegistration,
+					successStartedAt,
+				}),
 			),
 		);
 	} else if (command === "blocker" && params[0] === "list")

@@ -20,6 +20,67 @@ const files = (run) => {
 
 const event = ["--wait", "event", "--conclusion", "生产出现符合条件的样本"];
 
+test("the production blocker command preserves the diagnosis after a stale write", () => {
+	const run = harness();
+	try {
+		const key = "deploy-production";
+		const open = (attempt, timing, registration) => [
+			"blocker",
+			"open",
+			key,
+			"--agent",
+			"releaser",
+			"--failure-attempt",
+			attempt,
+			"--failure-window",
+			timing,
+			...(registration ? ["--expect-registration", registration] : []),
+		];
+		const oldWindow = "2026-12-02T00:00:10Z/2026-12-02T00:00:11Z";
+		const newWindow = "2026-12-02T00:00:20Z/2026-12-02T00:00:21Z";
+		const old = JSON.parse(run.state(...open("100/1", oldWindow))).record;
+		const current = JSON.parse(
+			run.state(...open("103/1", newWindow, old.registration)),
+		).record;
+		run.state(
+			"blocker",
+			"update",
+			key,
+			"located",
+			"--failure-attempt",
+			"103/1",
+			"--expect-registration",
+			current.registration,
+			"--conclusion",
+			"当前输入已复核",
+		);
+		assert.equal(
+			JSON.parse(run.state(...open("103/1", newWindow))).investigate,
+			false,
+		);
+		assert.match(
+			run.rejects(...open("100/1", oldWindow, old.registration)),
+			/STATE_BLOCKER_REGISTRATION_CHANGED/,
+		);
+		assert.match(
+			run.rejects(
+				"blocker",
+				"update",
+				key,
+				"resolved",
+				"--conclusion",
+				"旧运行成功",
+			),
+			/STATE_BLOCKER_REGISTRATION_CHANGED/,
+		);
+		const actual = JSON.parse(run.state("blocker", "list"))[0];
+		assert.equal(actual.failureAttempt, "103/1");
+		assert.equal(actual.conclusion, "当前输入已复核");
+	} finally {
+		run.close();
+	}
+});
+
 test("blocker open refuses what it cannot use and writes no blocker", () => {
 	const run = harness();
 	try {
