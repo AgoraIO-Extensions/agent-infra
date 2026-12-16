@@ -14,7 +14,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseAllDocuments } from "yaml";
@@ -137,6 +137,15 @@ process.stdout.write(JSON.stringify(values));
 `,
 	);
 	cpSync(modulePath, renderer);
+	for (const file of [
+		"production-configuration.ts",
+		"production-image-markers.ts",
+	]) {
+		cpSync(
+			new URL(`../deploy/ack/${file}`, import.meta.url),
+			join(dirname(renderer), file),
+		);
+	}
 	writeFileSync(
 		join(chart, "Chart.yaml"),
 		"apiVersion: v2\nname: fixture\nversion: 0.1.0\n",
@@ -259,6 +268,19 @@ process.stdout.write(JSON.stringify(values));
 	};
 	const prepared = await prepare();
 	const { renderValues } = prepared;
+	await t.test(
+		"installer rejects changes to an approved configuration dependency",
+		async () => {
+			const other = await prepare();
+			const staged = join(other.chart, "..", "production-image-markers.ts");
+			rmSync(staged);
+			writeFileSync(staged, "export {};\n", { mode: 0o400 });
+			assert.throws(
+				other.requireUnchanged,
+				/^Error: DEPLOY_EVALUATION_INSTALLER_SOURCE_INVALID$/u,
+			);
+		},
+	);
 	assert.equal(
 		requireProductionEvaluationInstallerSource(env).renderer,
 		renderer,

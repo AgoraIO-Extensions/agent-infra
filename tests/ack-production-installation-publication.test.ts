@@ -21,6 +21,10 @@ const companion = "template-publication.mjs";
 const chartPath = "deploy/ack/chart";
 const companionPath = `${chartPath}/files/${companion}`;
 const rendererPath = "deploy/ack/production-evaluation-input.ts";
+const configurationPaths = [
+	"deploy/ack/production-configuration.ts",
+	"deploy/ack/production-image-markers.ts",
+];
 const repository = "AgoraIO-Extensions/agent-infra";
 
 function git(root: string, ...args: string[]) {
@@ -79,6 +83,9 @@ test("production installer renders the selected App Worker companion through Hel
 		new URL(`../${rendererPath}`, import.meta.url),
 		join(tools, rendererPath),
 	);
+	for (const path of configurationPaths) {
+		cpSync(new URL(`../${path}`, import.meta.url), join(tools, path));
+	}
 	writeFileSync(join(tools, ".gitignore"), "node_modules/\n");
 	git(tools, "init", "--quiet");
 	const toolsSha = commit(tools, "protected tools");
@@ -163,12 +170,14 @@ test("production installer renders the selected App Worker companion through Hel
 	const rendererSource = (
 		fixture: object = values,
 		readRelease = true,
+		configure = "",
 	) => `import {readFileSync} from 'node:fs';
 import {pathToFileURL} from 'node:url';
-const {renderProductionEvaluationStorage} = await import(pathToFileURL(process.env.AGENT_INFRA_EVALUATION_RENDERER_MODULE));
+const {renderProductionEvaluationStorage, renderProductionRoleConfiguration} = await import(pathToFileURL(process.env.AGENT_INFRA_EVALUATION_RENDERER_MODULE));
 const values = ${JSON.stringify(fixture)};
 const release = process.env.AGENT_INFRA_RELEASE_FILE;
 if (${readRelease} && release) values.deploymentRelease = JSON.parse(readFileSync(release));
+${configure}
 const manifest = JSON.parse(readFileSync(new URL('../.secrets/prod/secrets.json', import.meta.url)));
 renderProductionEvaluationStorage(values, manifest, 'agent-infra', {executorStdin: true});
 process.stdout.write(JSON.stringify(values));\n`;
@@ -277,6 +286,66 @@ process.stdout.write(JSON.stringify(values));\n`;
 	);
 	assert.equal(executor.status, 0, executor.stderr);
 	assert.equal(rendered.stdout, executor.stdout);
+	await t.test(
+		"production renders the selected role templates through both frozen tools entry points",
+		(t) => {
+			t.after(() => writeFileSync(renderer, rendererSource()));
+			const codexDigest = `sha256:${"a".repeat(64)}`;
+			const workerDigest = `sha256:${"b".repeat(64)}`;
+			const tokens = { AGENT_INFRA_INSTALLATION_ID: "synthetic-installation" };
+			const templates = {
+				api: "export const image = '@@IMAGE_CODEX_DIGEST@@';\r\nexport const installation = '@@AGENT_INFRA_INSTALLATION_ID@@';\r\n",
+				worker: "export const image = '@@IMAGE_WORKER_DIGEST@@';\n",
+			};
+			const expected = structuredClone(values);
+			expected.configuration.api["configuration.mjs"] = Buffer.from(
+				`export const image = '${codexDigest}';\r\nexport const installation = 'synthetic-installation';\r\n`,
+			).toString("base64");
+			expected.configuration.worker["configuration.mjs"] = Buffer.from(
+				`export const image = '${workerDigest}';\n`,
+			).toString("base64");
+			writeFileSync(renderer, rendererSource(expected));
+			const oldInstaller = installer.renderValues(environment, []);
+			const oldExecutor = executorValues();
+			const pins = JSON.stringify({
+				digests: { CODEX: codexDigest, WORKER: workerDigest },
+				bindings: { api: [], worker: [] },
+			});
+			writeFileSync(
+				renderer,
+				rendererSource(
+					values,
+					true,
+					`
+const templates = ${JSON.stringify(templates)};
+const tokens = ${JSON.stringify(tokens)};
+const readBindings = () => ({ bytes: Buffer.from(${JSON.stringify(pins)}), releaseScoped: true });
+for (const role of ['api', 'worker']) {
+	values.configuration[role]['configuration.mjs'] = await renderProductionRoleConfiguration(role, Buffer.from(templates[role]), readBindings, tokens);
+}
+`,
+				),
+			);
+			const generated = installer.renderValues(environment, []);
+			const execution = executorValues();
+			assert.deepEqual(JSON.parse(generated), JSON.parse(oldInstaller));
+			assert.deepEqual(JSON.parse(execution), JSON.parse(oldExecutor));
+			const oldManifest = render(installer.chart, oldInstaller, "--is-upgrade");
+			const newManifest = render(installer.chart, generated, "--is-upgrade");
+			const newExecutor = render(
+				env.AGENT_INFRA_CHART_DIR,
+				execution,
+				"-f",
+				protectedLayer,
+				"--is-upgrade",
+			);
+			assert.equal(oldManifest.status, 0, oldManifest.stderr);
+			assert.equal(newManifest.status, 0, newManifest.stderr);
+			assert.equal(newExecutor.status, 0, newExecutor.stderr);
+			assert.equal(newManifest.stdout, oldManifest.stdout);
+			assert.equal(newExecutor.stdout, oldManifest.stdout);
+		},
+	);
 	assert.match(
 		Buffer.from(files["configuration.mjs"], "base64").toString(),
 		/export const automaticTemplatePublications=/u,
