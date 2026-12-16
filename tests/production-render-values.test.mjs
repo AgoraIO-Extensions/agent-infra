@@ -134,6 +134,7 @@ function writeRoleModules(write, secrets, releaseScoped) {
 		imageRepository: `${pullPrefix}/agent-runtime-codex`,
 		imageDigest: digest("e"),
 	};
+	const current = { ...retained, imageDigest: "@@IMAGE_CODEX_DIGEST@@" };
 	write("environments/prod/lane.json", {
 		namespace,
 		cluster: { kubeSystemUid: "fixture-cluster" },
@@ -159,16 +160,13 @@ function writeRoleModules(write, secrets, releaseScoped) {
 		"export const templates = ['@@IMAGE_CODEX_DIGEST@@','@@IMAGE_CLAUDE_DIGEST@@','@@IMAGE_OPENCODE_DIGEST@@','@@IMAGE_PI_DIGEST@@'];\r\n";
 	write(
 		`${secrets}/config/api/configuration.mjs`,
-		templates + "export const source = '@@AGENT_INFRA_SOURCE_SHA@@';\r\n",
+		`${templates}export const source = '@@AGENT_INFRA_SOURCE_SHA@@';\r\n`,
 	);
 	write(
 		`${secrets}/config/worker/configuration.mjs`,
 		templates +
 			"const runtime = '@@IMAGE_RUNTIME_HOST_DIGEST@@';\n" +
-			"const templateModelBindings=[/*@@IMAGE_BINDINGS@@*/];\n".replace(
-				"/*@@IMAGE_BINDINGS@@*/",
-				`${JSON.stringify(retained)}`,
-			) +
+			`const templateModelBindings=[/*@@IMAGE_BINDINGS@@*/${JSON.stringify(current)}];\n` +
 			`const worker = {skillDeliveryImage:"${pullPrefix}/platform-worker@@@IMAGE_WORKER_DIGEST@@"};\n`,
 	);
 	write(
@@ -351,4 +349,78 @@ test("production file aliases stay inside their own material and directory sourc
 		() => renderSelectedProductionValues(input),
 		/^Error: PRODUCTION_RENDER_INPUT_PATH_INVALID$/u,
 	);
+});
+
+test("production rejects a publication scoped to any preview slot", (t) => {
+	const { input } = fixture(t);
+	for (const previewSlot of ["p1", "p2"]) {
+		const preview = structuredClone(release);
+		preview.source.previewSlot = previewSlot;
+		preview.manifests["runtime-host"].images.customBase = image(
+			"custom-agent-base",
+			"5",
+		);
+		assert.throws(
+			() => renderSelectedProductionValues({ ...input, release: preview }),
+			/^Error: DEPLOY_RELEASE_INVALID$/u,
+		);
+	}
+});
+
+test("production requires string digests and a string source SHA in the selected receipt", (t) => {
+	const { input } = fixture(t);
+	const malformedDigest = structuredClone(release);
+	malformedDigest.manifests["runtime-host"].images.runtimeHost.digest = [
+		digest("5"),
+	];
+	assert.throws(
+		() =>
+			renderSelectedProductionValues({ ...input, release: malformedDigest }),
+		/^Error: CACHE_RELEASE_DIGEST_INVALID$/u,
+	);
+	const malformedSha = structuredClone(release);
+	malformedSha.source.sha = [sha];
+	assert.throws(
+		() => renderSelectedProductionValues({ ...input, release: malformedSha }),
+		/^Error: DEPLOY_RELEASE_INVALID$/u,
+	);
+});
+
+test("production ignores retired single-Agent declarations and refuses target files in API inputs", (t) => {
+	const { input, write, secrets, root } = fixture(t);
+	const expected = renderSelectedProductionValues(input).json;
+	const retired =
+		"environments/prod/operator/single-agent-template-release.json";
+	write(retired, {
+		sourceSha: sha,
+		binding: {
+			schemaVersion: 1,
+			revision: "fixture-revision",
+			operatorIds: ["01234567-89ab-cdef-0123-456789abcdef"],
+			target: {
+				schemaVersion: 1,
+				releaseId: "fixture-release",
+				agentId: "fixture-agent",
+				templateId: "codex",
+				expectedConfigurationRevision: 1,
+				expectedImageDigest: digest("e"),
+				targetImageDigest: digest("6"),
+			},
+		},
+	});
+	assert.equal(renderSelectedProductionValues(input).json, expected);
+	write(retired, "{");
+	assert.equal(renderSelectedProductionValues(input).json, expected);
+	for (const name of [
+		"standard-template-target.json",
+		"standard-template-release.json",
+	]) {
+		const file = `${secrets}/config/api/${name}`;
+		write(file, "{}");
+		assert.throws(
+			() => renderSelectedProductionValues(input),
+			/^Error: SINGLE_AGENT_RELEASE_UNSCOPED$/u,
+		);
+		rmSync(join(root, file));
+	}
 });

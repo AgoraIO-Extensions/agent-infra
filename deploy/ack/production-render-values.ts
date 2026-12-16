@@ -89,7 +89,8 @@ function json<T>(bytes: Buffer | string): T {
 
 function selectedImages(lane: Lane, release: Release, publishedPrefix: string) {
 	const source = release?.source;
-	if (source?.repository !== "AgoraIO-Extensions/agent-infra" || !commitPattern.test(source.sha) ||
+	if (source?.repository !== "AgoraIO-Extensions/agent-infra" || Object.hasOwn(source, "previewSlot") ||
+		typeof source.sha !== "string" || !commitPattern.test(source.sha) ||
 		!Number.isSafeInteger(source.releaseRun) || source.releaseRun < 1 ||
 		!Number.isSafeInteger(source.attempt) || source.attempt < 1)
 		throw new Error("DEPLOY_RELEASE_INVALID");
@@ -105,12 +106,14 @@ function selectedImages(lane: Lane, release: Release, publishedPrefix: string) {
 			throw new Error("CACHE_RELEASE_INCOMPLETE");
 		return Object.fromEntries(Object.entries(manifest.images).map(([key, image]) => {
 			const repository = image?.repository;
-			if (typeof repository !== "string" || !/^[a-z0-9./_-]+$/u.test(repository) || !digestPattern.test(image.digest))
+			const digest = image?.digest;
+			if (typeof repository !== "string" || !/^[a-z0-9./_-]+$/u.test(repository) ||
+				typeof digest !== "string" || !digestPattern.test(digest))
 				throw new Error("CACHE_RELEASE_DIGEST_INVALID");
 			if ((Object.hasOwn(required, key) && repository !== `${publishedPrefix}/${required[key]}`) ||
 				((pullPrefix || name === "templates-amd64") && !repository.startsWith(`${publishedPrefix}/`)))
 				throw new Error("IMAGE_REPOSITORY_NOT_PUBLISHED");
-			return [key, { repository: pullPrefix ? pullPrefix + repository.slice(publishedPrefix.length) : repository, digest: image.digest }];
+			return [key, { repository: pullPrefix ? pullPrefix + repository.slice(publishedPrefix.length) : repository, digest }];
 		}));
 	};
 	const platform = read("platform-amd64", {
@@ -149,36 +152,6 @@ function cacheGroups(configuration: Record<Role, Record<string, string>>, templa
 	}
 	if (groups.size > templateIds.length * (1 + retained)) throw new Error("CACHE_GROUP_LIMIT_EXCEEDED");
 	return [...groups].map(image => [image, workerImage]);
-}
-
-function selectedAgentTarget(value: unknown, source: string, templates: Record<string, Image>) {
-	const invalid = "SINGLE_AGENT_RELEASE_BINDING_INVALID";
-	if (!object(value) || Object.keys(value).sort().join(",") !== "binding,sourceSha" ||
-		typeof value.sourceSha !== "string" || !commitPattern.test(value.sourceSha)) throw new Error(invalid);
-	if (value.sourceSha !== source) return;
-	const binding = value.binding;
-	if (!object(binding)) throw new Error(invalid);
-	const target = binding.target;
-	const text = (value: unknown, limit: number): value is string => typeof value === "string" && value.length > 0 &&
-		value.isWellFormed() && !value.includes("\0") && Buffer.byteLength(value) <= limit;
-	if (!object(target) || Object.keys(target).sort().join(",") !==
-		"agentId,expectedConfigurationRevision,expectedImageDigest,releaseId,schemaVersion,targetImageDigest,templateId" ||
-		target.schemaVersion !== 1 || !text(target.releaseId, 128) || !/^[A-Za-z0-9._~-]+$/u.test(target.releaseId) ||
-		!text(target.agentId, 1024) || !text(target.templateId, 1024) ||
-		typeof target.expectedConfigurationRevision !== "number" || !Number.isSafeInteger(target.expectedConfigurationRevision) ||
-		target.expectedConfigurationRevision < 1 || typeof target.expectedImageDigest !== "string" || !digestPattern.test(target.expectedImageDigest) ||
-		typeof target.targetImageDigest !== "string" || !digestPattern.test(target.targetImageDigest) ||
-		target.expectedImageDigest === target.targetImageDigest) throw new Error("SINGLE_AGENT_RELEASE_TARGET_INVALID");
-	if (binding.schemaVersion !== 1 || !text(binding.revision, 1024) ||
-		!Array.isArray(binding.operatorIds) || binding.operatorIds.length !== 1 || typeof binding.operatorIds[0] !== "string" ||
-		!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/u.test(binding.operatorIds[0]) ||
-		Object.keys(binding).some(key => !["schemaVersion", "revision", "target", "operatorIds", "expiresAt"].includes(key)) ||
-		(binding.expiresAt !== undefined && (typeof binding.expiresAt !== "string" ||
-			!/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/u.test(binding.expiresAt) ||
-			!Number.isFinite(Date.parse(binding.expiresAt))))) throw new Error(invalid);
-	if (!Object.hasOwn(templates, target.templateId) || templates[target.templateId]!.digest !== target.targetImageDigest)
-		throw new Error("SINGLE_AGENT_RELEASE_TARGET_DIGEST_MISMATCH");
-	return target;
 }
 
 /** Generate the Helm values layer for an already selected release and approved environment checkout. */
@@ -248,14 +221,8 @@ export function renderSelectedProductionValues(input: ProductionValuesInputs, op
 	const groups = cacheGroups(configuration, templates, runtime, images.worker,
 		Array.isArray(lane.images?.retainedTemplateReleases) ? lane.images.retainedTemplateReleases.length : 0);
 
-	const targetFile = "standard-template-target.json";
-	if (Object.hasOwn(configuration.api, targetFile) || Object.hasOwn(configuration.api, "standard-template-release.json"))
+	if (Object.hasOwn(configuration.api, "standard-template-target.json") || Object.hasOwn(configuration.api, "standard-template-release.json"))
 		throw new Error("SINGLE_AGENT_RELEASE_UNSCOPED");
-	const operator = join(environment, "operator/single-agent-template-release.json");
-	if (readEnvironment.entry(operator)) {
-		const target = selectedAgentTarget(json(readEnvironment.bytes(operator)), source, templates);
-		if (target) configuration.api[targetFile] = Buffer.from(JSON.stringify(target)).toString("base64");
-	}
 
 	const values = {
 		...(lane.standardTemplateRegistry ? { standardTemplateRegistry: lane.standardTemplateRegistry } : {}),
