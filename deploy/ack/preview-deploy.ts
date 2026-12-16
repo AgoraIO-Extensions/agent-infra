@@ -26,8 +26,8 @@ import { bootstrapBranchHash, readDestroyTarget } from "./preview-release.ts";
 import { acceptPreviewPiCheckpointIfSelected } from "./preview-pi-checkpoint-accept.ts";
 import { previewNamespace, previewSlot, type PreviewSlot } from "./preview-slot.ts";
 import type { samplePreviewBrowserSources } from "./preview-source-run.ts";
-import { previewSourceCleanupTarget, readPreviewSourceRunRecords, requirePreviewSourceRunBinding } from "./preview-source-sampling.ts";
-import { completedAttempt, isCompletedPreviewAttempt, readPreviewAttempt, updateSlot } from "./preview-slot-writer.ts";
+import { previewSourceCleanupTarget, readPreviewSourceRecovery } from "./preview-source-sampling.ts";
+import { completedAttempt, updateSlot } from "./preview-slot-writer.ts";
 import { main as previewStatus, previewRun, previewSource } from "./preview-status.ts";
 import { checkoutSource } from "./source-checkout.ts";
 import { stepErrorCodes, stepErrorCodesText } from "./step-error-codes.ts";
@@ -320,15 +320,11 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 		if (inputs.command === "cleanup-browser-source") {
 			assert(original.GH_TOKEN && original.RUNNER_ENVIRONMENT === "self-hosted", "PREVIEW_EXECUTOR_UNTRUSTED");
 			const { runId, attempt } = inputs.original;
-			const history = readPreviewAttempt(runId, attempt, (tool, args) =>
-				execFileSync(tool, args, { env: original, encoding: "utf8", stdio: "pipe", timeout: 60_000 }));
-			assert(isCompletedPreviewAttempt(history, runId, attempt, inputs.slot, false, false, "sample-browser-source") &&
-				gitSha.test(history.head_sha ?? ""), "PREVIEW_SOURCE_OPERATION_UNCONFIRMED");
-			const records = readPreviewSourceRunRecords(inputs.slot, runId, attempt, kube, undefined, true);
 			const identity = JSON.parse(readFileSync(join(laneRoot, ".secrets", inputs.slot, "material/installation.json"), "utf8"));
-			const binding = requirePreviewSourceRunBinding(records, { slot: inputs.slot, namespace, run: runId, attempt,
-				executor: history.head_sha, clusterUid: lane.cluster.kubeSystemUid, namespaceUid: identity.namespaceUid,
-				installationId: identity.installationId });
+			const evidence = readPreviewSourceRecovery({ slot: inputs.slot, namespace, run: runId, attempt,
+				clusterUid: lane.cluster.kubeSystemUid, namespaceUid: identity.namespaceUid, installationId: identity.installationId },
+			kube, (tool, args) => execFileSync(tool, args, { env: original, encoding: "utf8", stdio: "pipe", timeout: 60_000 }));
+			const { binding, records, probes } = evidence;
 			const operation = { run: runId, attempt, namespaceUid: binding.namespaceUid, installationId: binding.installationId };
 			const checkCurrent = () => {
 				const { metadata } = JSON.parse(kube(["get", "namespace", namespace, "-o", "json"]));
@@ -349,12 +345,12 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 			checkCurrent();
 			journal({ phase: "sampling-cleanup-binding", slot: inputs.slot, namespace, namespaceUid: binding.namespaceUid,
 				executor: dispatch, ...previewRun(original.GITHUB_RUN_ID, original.GITHUB_RUN_ATTEMPT),
-				originalRun: runId, originalAttempt: attempt, originalExecutor: history.head_sha, sourceSha: binding.sourceSha });
+				originalRun: runId, originalAttempt: attempt, originalExecutor: evidence.executor, sourceSha: binding.sourceSha });
 			const executorRoot = fileURLToPath(new URL("../../", import.meta.url));
 			buildPreflight(executorRoot, original);
 			const { recoverPreviewSourcePlacement } = await import("./preview-source-placement.ts");
 			const relevant = recoverPreviewSourcePlacement({ resources: inventory(), namespace, operation,
-				sourceCommit: binding.sourceSha, records, kube, checkCurrent, journal });
+				sourceCommit: binding.sourceSha, records, probes, kube, checkCurrent, journal });
 			checkCurrent();
 			assert(!inventory().some(relevant), "PREVIEW_SOURCE_OPERATION_UNCONFIRMED");
 			journal({ phase: "sampling-cleanup-complete", originalRun: runId, originalAttempt: attempt });

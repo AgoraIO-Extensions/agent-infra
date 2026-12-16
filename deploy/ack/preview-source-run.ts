@@ -11,7 +11,7 @@ import { codexAcsPlacementV1, projectNamedWorkerNetworkConfigV1 } from "./networ
 import { deployedPreviewRevision, type PreviewInstallationSlot } from "./preview-installation.ts";
 import { recoverPreviewSourcePlacement, renderPreviewSourcePlacement, requirePreviewSourceAdmission, samplePreviewPlacement } from "./preview-source-placement.ts";
 import { previewSamplingOrigin, probePreviewPlatformHealth } from "./preview-source-probe.ts";
-import { bindPreviewSourceSample, readPreviewSamplingRoute, readPreviewSourceRunRecords } from "./preview-source-sampling.ts";
+import { bindPreviewSourceSample, readPreviewSamplingRoute, readPreviewSourceRecovery } from "./preview-source-sampling.ts";
 import { inlinePreviewWorkerNetwork, previewClaudePaseoCandidate, previewClaudePaseoDeclarationVerifier, previewImagePullContext, projectPreviewPlacementTokens, projectPreviewRoleConfiguration, readPreviewInput } from "./preview-render-values.ts";
 import { matchesInstalledPreviewSlot, previewSlot } from "./preview-slot.ts";
 import { completedAttempt } from "./preview-slot-writer.ts";
@@ -159,7 +159,6 @@ export async function samplePreviewBrowserSources({ slot, app, release, executor
 	assert(templates.length === sampling.templates.length &&
 		templates.every(item => item.transport === "paseo-sdk-pod"), invalid);
 	assert(execute("git", ["-C", app, "rev-parse", "--verify", "HEAD"]).trim() === sourceSha, invalid);
-	const addresses = await (external?.resolve ?? resolveSampleAddresses)(target.origin);
 	const tokenTarget = { run: run.runId, attempt: run.attempt, origin: target.origin, controllerPodUid: "" };
 	const placementFor = (template: typeof templates[number]) => ({
 		namespace, sourceCommit: sourceSha, templateId: template.id, imageReference: template.image.repository + "@" + template.image.digest,
@@ -175,19 +174,18 @@ export async function samplePreviewBrowserSources({ slot, app, release, executor
 		"-l", "agent-infra.agora.io/preview-source-sample", "-o", "json"]));
 	assert(Array.isArray(local.items), "PREVIEW_SOURCE_OPERATION_UNCONFIRMED");
 	checkInstallation();
-	requirePreviewSourceAdmission(kube, selected, namespace);
 	if (run.attempt !== "1") {
 		if (local.items.length > 0) {
 			const previous = new Set(local.items.map((item: any) => item.metadata?.annotations?.["agent-infra.agora.io/source-sample-attempt"]));
 			const [attempt] = previous;
 			assert(previous.size === 1 && typeof attempt === "string" && /^[1-9]\d{0,8}$/u.test(attempt) &&
-				Number(attempt) < Number(run.attempt) &&
-				completedAttempt(run.runId, attempt, external?.execute, selected, false, false, "sample-browser-source"),
-				"PREVIEW_SOURCE_OPERATION_UNCONFIRMED");
+				Number(attempt) < Number(run.attempt), "PREVIEW_SOURCE_OPERATION_UNCONFIRMED");
+			const { records, probes } = readPreviewSourceRecovery({ slot: selected, namespace, run: run.runId,
+				attempt, executor, sourceSha, origin: target.origin, clusterUid: target.clusterUid,
+				namespaceUid: target.namespaceUid, installationId: target.installationId }, kube, external?.execute);
 			recoverPreviewSourcePlacement({ resources: local.items, placements: templates.map(placementFor),
 				operation: { run: run.runId, attempt, namespaceUid: identity.namespaceUid, installationId: identity.installationId }, sourceCommit: sourceSha, namespace,
-				kube, checkCurrent: checkInstallation, journal,
-				records: readPreviewSourceRunRecords(selected, run.runId, attempt, kube, undefined, true),
+				kube, checkCurrent: checkInstallation, journal, records, probes,
 			});
 		}
 		journal({ phase: "sampling-rerun-observed", run: run.runId, attempt: run.attempt });
@@ -195,6 +193,8 @@ export async function samplePreviewBrowserSources({ slot, app, release, executor
 	}
 	checkCurrent();
 	assert(local.items.length === 0, "PREVIEW_SOURCE_OPERATION_UNCONFIRMED");
+	requirePreviewSourceAdmission(kube, selected, namespace);
+	const addresses = await (external?.resolve ?? resolveSampleAddresses)(target.origin);
 	journal({ phase: "sampling-binding", ...target, controllerNamespace: sampling.controllerNamespace,
 		scopeExpiresAt: sampling.scopeExpiresAt, scopeReleaseRun: sampling.scopeReleaseRun, scopeReleaseAttempt: sampling.scopeReleaseAttempt,
 		operatorIdentity: { subject: sampling.operator, publicKey: sampling.operatorPublicKey, user: sampling.operatorUser },

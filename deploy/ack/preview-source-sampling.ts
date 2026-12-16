@@ -11,6 +11,7 @@ import { privateBytes, privateJson } from "./private-input.ts";
 import { previewSamplingOrigin, previewSamplingRequestPath, probePreviewPlatformHealth, SourceProbeFailure, type SourceRequestWindow } from "./preview-source-probe.ts";
 import { previewRun } from "./preview-status.ts";
 import { previewNamespace, previewSlot } from "./preview-slot.ts";
+import { isCompletedPreviewAttempt, readPreviewAttempt } from "./preview-slot-writer.ts";
 
 type AddressFamily = 4 | 6;
 type SamplePath =
@@ -402,23 +403,65 @@ function oneRecord(records: readonly any[], phase: string) {
 	return values[0];
 }
 
-export function requirePreviewSourceRunBinding(records: readonly any[], expected: {
-	slot: string; namespace: string; run: string; attempt: string; executor: string;
-	clusterUid: string; namespaceUid: string; installationId: string;
-}) {
+type RecoveryTarget = {
+	slot: ReturnType<typeof previewSlot>;
+	namespace: string; run: string; attempt: string; clusterUid: string;
+	namespaceUid: string; installationId: string;
+	executor?: string; sourceSha?: string; origin?: string;
+};
+
+export function readPreviewSourceRecovery(target: RecoveryTarget, kube: Kube, execute?: Parameters<typeof readPreviewAttempt>[2]) {
+	const { slot, run, attempt } = target;
+	const history = readPreviewAttempt(run, attempt, execute);
+	assert(isCompletedPreviewAttempt(history, run, attempt, slot, false, false, "sample-browser-source") &&
+		/^[a-f0-9]{40}$/u.test(history.head_sha ?? "") &&
+		(target.executor === undefined || history.head_sha === target.executor), "PREVIEW_SOURCE_OPERATION_UNCONFIRMED");
+	const records = readPreviewSourceRunRecords(slot, run, attempt, kube, undefined, true);
 	const binding = oneRecord(records, "sampling-binding");
-	assert(expected.namespaceUid && expected.installationId &&
-		Object.entries(expected).every(([key, value]) => binding[key] === value) &&
-		/^[a-f0-9]{40}$/u.test(binding.sourceSha), "PREVIEW_SOURCE_BINDING_INVALID");
-	for (const start of records.filter(entry => entry.phase === "placement-starting")) {
-		const challenges = records.filter(entry => entry.phase === "sample-challenge" && entry.binding?.token === start.token);
-		assert(challenges.length === 1, "PREVIEW_SOURCE_BINDING_INVALID");
-		const sample = challenges[0].binding;
-		assert(sample.kind === "sandbox" && sample.template === start.template && sample.family === start.family &&
-			sample.run === expected.run && sample.attempt === expected.attempt && sample.origin === binding.origin &&
-			sample.expiresAt === start.operation?.expiresAt, "PREVIEW_SOURCE_BINDING_INVALID");
+	const invalid = "PREVIEW_SOURCE_BINDING_INVALID";
+	assert(target.namespaceUid && target.installationId &&
+		Object.entries({ ...target, executor: history.head_sha }).every(([key, value]) => binding[key] === value) &&
+		/^[a-f0-9]{40}$/u.test(binding.sourceSha), invalid);
+	previewSamplingOrigin(binding.origin);
+
+	const addresses: { family: AddressFamily; address: string }[] = binding.addresses;
+	assert(Array.isArray(addresses) && addresses.length > 0 && addresses.length <= 2 &&
+		addresses.every(endpoint => [4, 6].includes(endpoint?.family) && isIP(endpoint.address) === endpoint.family) &&
+		new Set(addresses.map(endpoint => endpoint.family)).size === addresses.length, invalid);
+	const challenges = records.filter(entry => entry.phase === "sample-challenge");
+	const tokens = new Set(challenges.map(entry => entry.binding?.token));
+	assert(tokens.size === challenges.length, invalid);
+	const sandbox = challenges.filter(entry => entry.binding?.kind === "sandbox");
+	assert(new Set(sandbox.map(({ binding }) => binding.template + "/" + binding.family)).size === sandbox.length, invalid);
+
+	const starts = records.filter(entry => entry.phase === "placement-starting");
+	const probes = new Map<string, { origin: string; token: string; family: AddressFamily; address: string }>();
+	for (const start of starts) {
+		const challenge = sandbox.find(entry => entry.binding.token === start.token);
+		assert(challenge && records.indexOf(binding) < records.indexOf(challenge) &&
+			records.indexOf(challenge) < records.indexOf(start), invalid);
+		const sample = challenge.binding;
+		const lifetime = Date.parse(sample.expiresAt) - Date.parse(sample.issuedAt);
+		assert(sample.template === start.template && sample.family === start.family &&
+			sample.run === run && sample.attempt === attempt && sample.origin === binding.origin &&
+			sample.expiresAt === start.operation?.expiresAt && lifetime > 0 && lifetime <= maxSampleAge &&
+			sample.requestPath === previewSamplingRequestPath(sample.token) &&
+			addresses.some(endpoint => endpoint.family === sample.family && endpoint.address === sample.address), invalid);
+		probes.set(start.name, { origin: sample.origin, token: sample.token, family: sample.family, address: sample.address });
 	}
-	return binding;
+
+	const ready = records.filter(entry => entry.phase === "sampling-awaiting-controller-reconciliation");
+	assert(ready.length <= 1, invalid);
+	if (ready.length === 1) {
+		const end = ready[0];
+		assert(end.run === run && end.attempt === attempt && starts.length > 0 && starts.length === sandbox.length &&
+			records.at(-1) === end && starts.every(start => {
+				const named = records.filter(entry => entry.name === start.name);
+				return named.some(entry => entry.phase === "placement-terminal" && entry.status === "Succeeded") &&
+					named.some(entry => entry.phase === "placement-cleaned");
+			}), invalid);
+	}
+	return { records, binding, probes, executor: history.head_sha };
 }
 
 export function previewSourceChallenges(slot: string, run: string, attempt: string, records: readonly any[], kind: "operator" | "outside", now = Date.now()) {

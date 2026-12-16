@@ -63,6 +63,13 @@ function placementName(operation: Omit<Operation, "expiresAt">, template: string
 	}).slice(0, 32);
 }
 
+function probeHttpsRule(probe: Probe) {
+	return {
+		to: [{ ipBlock: { cidr: probe.address + (probe.family === 4 ? "/32" : "/128") } }],
+		ports: [{ port: 443, protocol: "TCP" }],
+	};
+}
+
 export function renderPreviewSourcePlacement(placement: Placement, probe: Probe, operation: Operation) {
 	assert(["claude", "opencode"].includes(placement.templateId) && placement.transport === "paseo-sdk-pod" &&
 		/^sha256:[a-f0-9]{64}$/u.test(placement.imageDigest) &&
@@ -100,8 +107,7 @@ export function renderPreviewSourcePlacement(placement: Placement, probe: Probe,
 			podSelector: { matchLabels: probeLabels }, policyTypes: ["Ingress", "Egress"], ingress: [],
 			egress: [
 				...rules.filter(entry => entry.ports.every(port => port.port === 53)),
-				{ to: [{ ipBlock: { cidr: probe.address + (probe.family === 4 ? "/32" : "/128") } }],
-					ports: [{ port: 443, protocol: "TCP" }] },
+				probeHttpsRule(probe),
 			],
 		},
 	};
@@ -330,11 +336,12 @@ function isGated(pod: any) {
 }
 
 export function recoverPreviewSourcePlacement({
-	resources, placements, operation, sourceCommit, namespace, kube, checkCurrent, journal, records,
+	resources, placements, operation, sourceCommit, namespace, kube, checkCurrent, journal, records, probes,
 }: {
 	resources: readonly any[]; placements?: readonly Placement[]; operation: Omit<Operation, "expiresAt">;
 	sourceCommit: string; namespace: string;
 	kube: Kube; checkCurrent: () => void; journal: (entry: object) => void; records: readonly any[];
+	probes: ReadonlyMap<string, Probe>;
 }) {
 	const starts = records.filter(entry => entry.phase === "placement-starting");
 	assert(starts.length > 0 && starts.length <= 4 &&
@@ -428,10 +435,11 @@ export function recoverPreviewSourcePlacement({
 		if (pod) assert(terminal ? pod.status?.phase === terminal.status && !pod.spec?.schedulingGates?.length &&
 			pod.spec?.nodeName === terminal.nodeName && pod.status?.containerStatuses?.some((item: any) =>
 				item.name === "source-sample" && item.imageID === terminal.imageID) : isGated(pod), pending);
+		const probe = probes.get(name);
+		assert(probe && probe.token === token && probe.family === family, pending);
 		if (config) {
-			const { validUntil, ...probe } = JSON.parse(config.data["probe.json"]);
-			assert(config.immutable === true && validUntil === Date.parse(expiresAt) && probe.token === token &&
-				probe.family === family && isIP(probe.address) === family, pending);
+			const expectedProbe = { ...probe, validUntil: Date.parse(expiresAt) };
+			assert(config.immutable === true && isDeepStrictEqual(JSON.parse(config.data["probe.json"]), expectedProbe), pending);
 			if (placements) {
 				const placement = placements.find(item => item.templateId === template);
 				assert(placement, pending);
@@ -446,14 +454,15 @@ export function recoverPreviewSourcePlacement({
 		}
 		if (policy) {
 			assert(isDeepStrictEqual(policy.spec?.podSelector, { matchLabels: metadata.labels }) &&
+				isDeepStrictEqual(policy.spec?.egress?.at(-1), probeHttpsRule(probe)) &&
 				(!terminal || terminal.policySha256 === networkPolicySpecSha256V1(normalizeTemplatePreflightNetworkSpec(policy.spec))), pending);
 			assertNoAdditionalPolicies(kube, pod ?? { metadata }, policy);
 		}
 		if (live.length > 0) {
-			assert(release || placements, pending);
+			assert(release || (config && placements), pending);
 			if (release && !terminal) assert(pod, pending);
 		}
-		return { name, read, saved, gated: Boolean(pod && !terminal) };
+		return { name, read, saved, gated: Boolean(release && pod && !terminal) };
 	});
 
 	for (const { name, read, saved, gated } of plans) {

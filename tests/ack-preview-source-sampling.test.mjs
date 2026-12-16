@@ -603,6 +603,12 @@ test("a completed attempt can only clean a gated Pod or a reverified terminal la
 				checkCurrent() {},
 				journal() {},
 				records,
+				probes: new Map([
+					[
+						records.find((entry) => entry.phase === "placement-starting")?.name,
+						probe,
+					],
+				]),
 			});
 		assert.throws(() => recover([]), /PREVIEW_SOURCE_OPERATION_UNCONFIRMED/u);
 		if (state === "terminal-drift") {
@@ -691,6 +697,7 @@ test("the protected cleanup CLI uses the ended frozen attempt and resumes an int
 			executor: historicalExecutor,
 			sourceSha: placement.sourceCommit,
 			origin: target.origin,
+			addresses: [{ family: 4, address: probe.address }],
 		},
 		{ phase: "sample-challenge", binding },
 	];
@@ -879,6 +886,42 @@ test("the protected cleanup CLI uses the ended frozen attempt and resumes an int
 		"missing placement log",
 		state((rows) => rows.filter((row) => row.phase !== "placement-starting")),
 	);
+	const wrongAddress = (rows) => {
+		rows.find((row) => row.phase === "sample-challenge").binding.address =
+			"8.8.8.8";
+		rows[0].addresses = [{ family: 4, address: "8.8.8.8" }];
+		return rows;
+	};
+	const withoutConfig = state(wrongAddress);
+	delete withoutConfig.objects.ConfigMap;
+	assertRejected(
+		"different challenge address with the original policy still present",
+		withoutConfig,
+	);
+	for (const [label, mutate] of [
+		["different challenge address", wrongAddress],
+		[
+			"challenge recorded after release intent",
+			(rows) => [
+				...rows.filter((row) => row.phase !== "sample-challenge"),
+				rows.find((row) => row.phase === "sample-challenge"),
+			],
+		],
+		[
+			"ready with a release intent but no terminal outcome",
+			(rows) => [
+				...rows,
+				{
+					phase: "sampling-awaiting-controller-reconciliation",
+					run: operation.run,
+					attempt: operation.attempt,
+				},
+			],
+		],
+	]) {
+		assertRejected(label, state(mutate));
+	}
+
 	for (const [label, mutate] of [
 		[
 			"UID",
@@ -1264,6 +1307,8 @@ test("the protected sampling command uses the original release, real TLS client 
 	await publication.execute();
 	assert.deepEqual(publication.dispatches, []);
 	const retained = [];
+	let placementFailure;
+	let originalReplayRecords;
 	const fakeBin = protectedEnv.PATH.split(":")[0];
 	writeFileSync(join(fakeBin, "pnpm"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
 	writeFileSync(
@@ -1305,6 +1350,42 @@ else process.exit(1);
 		requests: kubeActions,
 	} = fakePlacementKube((args, raw) => {
 		const [action, kind, name] = args;
+		if (
+			action === "get" &&
+			kind === "secret" &&
+			/^preview-log-4[34]-1-[1-5]$/u.test(name)
+		) {
+			if (!name.endsWith("-1")) return "";
+			const original = retained.find((item) => item.metadata.name === name);
+			assert.ok(original);
+			const output = originalReplayRecords
+				? {
+						"output.log.gz": gzipSync(
+							"sample-browser-source p2\n" +
+								originalReplayRecords
+									.map((row) => JSON.stringify(row))
+									.join("\n") +
+								"\n",
+						).toString("base64"),
+					}
+				: original.data;
+			return JSON.stringify({
+				...original,
+				data: output,
+				metadata: { ...original.metadata, uid: "prior-journal" },
+			});
+		}
+		if (action === "patch" && kind === "pod" && placementFailure === "release")
+			throw new Error("fixture interruption at release");
+		if (
+			action === "get" &&
+			kind === "pod" &&
+			args.includes("--ignore-not-found") &&
+			objects.has("Pod") &&
+			placementFailure === "layout"
+		)
+			objects.get("Pod").spec.containers[0].image = "fixture.invalid/foreign";
+
 		if (
 			action === "auth" &&
 			kind === "can-i" &&
@@ -1374,7 +1455,7 @@ else process.exit(1);
 				data: expectedMarker,
 			});
 		if (action === "get" && kind === "pods,configmaps,networkpolicies")
-			return JSON.stringify({ items: [] });
+			return JSON.stringify({ items: [...objects.values()] });
 		if (action === "get" && kind === "ingress")
 			return JSON.stringify({
 				items: [
@@ -1529,9 +1610,15 @@ else process.exit(1);
 						},
 					]);
 				if (tool !== "gh") rejectUnexpectedAccess(tool, args);
+				const history = /\/actions\/runs\/(41|43|44)\/attempts\/1$/u.exec(
+					args.at(-1),
+				);
+				if (!history) rejectUnexpectedAccess(tool, args);
+				const id = Number(history[1]);
 				return JSON.stringify({
 					status: "completed",
-					id: 41,
+					id,
+					head_sha: executor,
 					run_attempt: 1,
 					repository: { full_name: repository },
 					head_repository: { full_name: repository },
@@ -1539,7 +1626,10 @@ else process.exit(1);
 					event: "workflow_dispatch",
 					head_branch: "main",
 					conclusion: "success",
-					display_title: "deploy-preview | p2 | deploy",
+					display_title:
+						id === 41
+							? "deploy-preview | p2 | deploy"
+							: "deploy-preview | p2 | sample-browser-source",
 				});
 			},
 			resolve: async () => [{ family: 4, address: "8.8.4.4" }],
@@ -1960,6 +2050,105 @@ process.stdout.write(responses[key]);
 	missingStart = false;
 	restart = true;
 	assert.throws(reconcile, /PREVIEW_SOURCE_LOG_INVALID/u);
+
+	const retryEnvironment = (runId, attempt) => ({
+		...writerEnv,
+		GITHUB_RUN_ID: runId,
+		GITHUB_RUN_ATTEMPT: attempt,
+		PREVIEW_SITE_PRECHECK: `${runId}/${attempt}/sample/${commit}/71/1`,
+	});
+	const assertRetryPreserves = async (env, cause) => {
+		const before = kubeActions.filter((action) => action === "delete").length;
+		const installed = [...objects.keys()];
+		assert.ok(installed.length);
+		await assert.rejects(
+			deployPreview(env, writerIo),
+			/PREVIEW_SOURCE_[A-Z_]+/u,
+		);
+		assert.equal(
+			kubeActions.filter((action) => action === "delete").length,
+			before,
+			cause,
+		);
+		assert.deepEqual([...objects.keys()], installed, cause);
+	};
+	loseResponse = false;
+	oversizedResponse = false;
+	placementFailure = "release";
+	const failedReleaseAttempt = retryEnvironment("43", "1");
+	publishInputs(failedReleaseAttempt);
+	await assert.rejects(
+		deployPreview(failedReleaseAttempt, writerIo),
+		/PREVIEW_SOURCE_OPERATION_UNCONFIRMED/u,
+	);
+	placementFailure = undefined;
+	const retry = retryEnvironment("43", "2");
+	publishInputs(retry);
+	const originalRows = readPreviewSourceRunRecords(
+		"p2",
+		"43",
+		"1",
+		readJournal,
+		1,
+	);
+	for (const [label, mutate] of [
+		[
+			"missing run binding",
+			(rows) => rows.filter((row) => row.phase !== "sampling-binding"),
+		],
+		[
+			"missing sandbox challenge",
+			(rows) => rows.filter((row) => row.binding?.kind !== "sandbox"),
+		],
+		["duplicate run binding", (rows) => [rows[0], ...rows]],
+		[
+			"duplicate sandbox challenge",
+			(rows) => [...rows, rows.find((row) => row.binding?.kind === "sandbox")],
+		],
+		[
+			"mismatched frozen source",
+			(rows) => {
+				rows[0].sourceSha = executor;
+				return rows;
+			},
+		],
+		[
+			"mismatched executor",
+			(rows) => {
+				rows[0].executor = source;
+				return rows;
+			},
+		],
+	]) {
+		originalReplayRecords = mutate(structuredClone(originalRows));
+		await assertRetryPreserves(retry, label);
+	}
+	originalReplayRecords = undefined;
+	const beforeCleanRetry = requestPaths.length;
+	await assert.rejects(
+		deployPreview(retry, writerIo),
+		/PREVIEW_SOURCE_OPERATION_UNCONFIRMED/u,
+	);
+	assert.equal(objects.size, 0);
+	assert.equal(requestPaths.length, beforeCleanRetry);
+
+	placementFailure = "layout";
+	const failedLayoutAttempt = retryEnvironment("44", "1");
+	publishInputs(failedLayoutAttempt);
+	await assert.rejects(
+		deployPreview(failedLayoutAttempt, writerIo),
+		/PREVIEW_SOURCE_PLACEMENT_INVALID/u,
+	);
+	placementFailure = undefined;
+	assert.ok(objects.delete("ConfigMap"));
+	const layoutRetry = retryEnvironment("44", "2");
+	publishInputs(layoutRetry);
+	await assertRetryPreserves(
+		layoutRetry,
+		"missing manifest after a failed layout check before release",
+	);
+	objects.clear();
+
 	const pendingEvent = readFileSync(material.event);
 	const fixedRequests = requestPaths.length;
 	const fixedCreates = kubeActions.filter(
