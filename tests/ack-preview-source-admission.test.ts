@@ -205,22 +205,17 @@ test("the generated source sample policy admits exactly the scheduler hint updat
 		operations: Patch[],
 		dryRun = true,
 	) =>
-		kubectl(
-			[
-				`--as=${identity}`,
-				"--as-group=system:masters",
-				"patch",
-				"pod",
-				name,
-				"-n",
-				namespace,
-				"--type=json",
-				"--patch-file=/dev/stdin",
-				...(dryRun ? ["--dry-run=server"] : []),
-				"-o",
-				"json",
-			],
-			[
+		kubectl([
+			`--as=${identity}`,
+			"--as-group=system:masters",
+			"patch",
+			"pod",
+			name,
+			"-n",
+			namespace,
+			"--type=json",
+			"--patch",
+			JSON.stringify([
 				{ op: "test", path: "/metadata/uid", value: before.metadata.uid },
 				{
 					op: "test",
@@ -228,8 +223,11 @@ test("the generated source sample policy admits exactly the scheduler hint updat
 					value: before.metadata.resourceVersion,
 				},
 				...operations,
-			],
-		);
+			]),
+			...(dryRun ? ["--dry-run=server"] : []),
+			"-o",
+			"json",
+		]);
 	const addHint = (value = "virtual-kubelet-eci-a/1"): Patch => ({
 		op: "add",
 		path: pointer(hint),

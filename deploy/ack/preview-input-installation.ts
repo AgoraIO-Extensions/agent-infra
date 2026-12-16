@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { lstatSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
@@ -1111,8 +1111,22 @@ async function main(args: string[]) {
 		codes.source,
 	);
 	const readPrivate = privateCheckout(laneRoot, privateSource, repository, privateHost);
-	const kube: Kube = (commands, input) =>
-		run("kubectl", ["--kubeconfig", config, "--request-timeout=20s", ...commands], input);
+	const kube: Kube = (commands, input) => {
+		const args = ["--kubeconfig", config, "--request-timeout=20s", ...commands];
+		const patchFile = args.indexOf("--patch-file=/dev/stdin");
+		if (patchFile === -1) return run("kubectl", args, input);
+		requireValue(typeof input === "string", codes.source);
+		// Linux cannot reopen Node's spawnSync input socket through /dev/stdin.
+		const directory = mkdtempSync(join(tmpdir(), "preview-input-patch-"));
+		try {
+			const path = join(directory, "patch.json");
+			writeFileSync(path, input, { flag: "wx", mode: 0o600 });
+			args[patchFile] = "--patch-file=" + path;
+			return run("kubectl", args);
+		} finally {
+			rmSync(directory, { recursive: true, force: true });
+		}
+	};
 	const legacyDocuments = readPrivate("runners/preview-deploy-admission.yaml")
 		.split(/^---[ \t]*$/mu)
 		.filter(Boolean)

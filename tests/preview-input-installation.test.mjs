@@ -2008,8 +2008,8 @@ test("the cold CLI binds the protected key and exact public/private source witho
 			storageClass: "preview-storage",
 		};
 		const fixtureScript = `#!${process.execPath}
-const { basename } = require("node:path");
-const { appendFileSync, readFileSync, writeFileSync } = require("node:fs");
+const { basename, dirname } = require("node:path");
+const { appendFileSync, readFileSync, statSync, writeFileSync } = require("node:fs");
 const { spawnSync } = require("node:child_process");
 const { root, target, legacy, key, slots, credentials, failure, repository, store, browser, useProxy, alternateInstaller } = JSON.parse(readFileSync(${JSON.stringify(join(root, "fixture.json"))}));
 const proxy = ${JSON.stringify(proxy)};
@@ -2198,7 +2198,13 @@ switch (basename(process.argv[1])) {
 				save(previous, previous.metadata.uid);
 			} else {
 				assert.ok(limitedInstall({ resource: kind.split(".")[0], group: kind.split(".").slice(1).join("."), verb: "patch", name }));
-				const patch = request();
+				const option = args.find(arg => arg.startsWith("--patch-file="));
+				const file = option?.slice("--patch-file=".length);
+				assert.ok(file && file !== "/dev/stdin");
+				assert.equal(statSync(dirname(file)).mode & 0o777, 0o700);
+				assert.equal(statSync(file).mode & 0o777, 0o600);
+				appendFileSync(store + ".patch-paths", file + "\\n");
+				const patch = JSON.parse(readFileSync(file, "utf8"));
 				if (kind.startsWith("clusterroles.")) {
 					assert.deepEqual(patch.map(({ op, path }) => [op, path]), [
 						["test", "/metadata/uid"], ["test", "/metadata/resourceVersion"],
@@ -2562,6 +2568,13 @@ switch (basename(process.argv[1])) {
 		writeFileSync(store, baseline);
 		const appliedMigration = launch("p2", "", "apply");
 		assert.equal(appliedMigration.status, 0, appliedMigration.stderr);
+		const patchPaths = readFileSync(`${store}.patch-paths`, "utf8")
+			.trim()
+			.split("\n");
+		assert.ok(patchPaths.length >= 2);
+		for (const path of patchPaths) {
+			assert(!existsSync(path));
+		}
 		assert.deepEqual(readFileSync(store), upgraded);
 		const migrationReadback = launch("p2", "", "readback");
 		assert.equal(migrationReadback.status, 0, migrationReadback.stderr);
