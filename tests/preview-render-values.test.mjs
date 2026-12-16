@@ -54,11 +54,10 @@ const digest = "sha256:" + "a".repeat(64);
 const uid = "12345678-abcd-1234-abcd-123456abcdef";
 const installationId = "abcd1234-abcd-1234-abcd-123456abcdef";
 const templateIds = ["codex", "claude", "opencode", "pi"];
-function fixture(t, id) {
+function fixture(t, id, base = "registry.example/preview-project/agent-infra") {
 	const root = realpathSync(mkdtempSync(join(tmpdir(), "preview-render-")));
 	t.after(() => rmSync(root, { recursive: true, force: true }));
 	const namespace = "agent-infra-preview-" + id;
-	const base = "registry.example/preview-project/agent-infra";
 	const target = base + "/preview/" + id;
 	const config = (path, value) => {
 		const file = join(root, path);
@@ -85,7 +84,8 @@ function fixture(t, id) {
 		},
 		standardTemplateRegistry: {
 			repositories: templateIds.map(
-				(template) => "preview-project/agent-infra/agent-runtime-" + template,
+				(template) =>
+					`${base.slice(base.indexOf("/") + 1)}/agent-runtime-${template}`,
 			),
 		},
 	};
@@ -1025,6 +1025,232 @@ test("render keeps the selected preview's images, validation and installation ma
 			).toString(),
 			new RegExp(uid, "u"),
 		);
+	}
+});
+
+test("the full preview Helm chart uses the selected slot's domain, image registry, and values layers", async (t) => {
+	const slots = ["p1", "p2", "p3", "p4", "p5"];
+	const hostFor = (id) => `preview-${id}.fixture.invalid`;
+	const registryFor = (id) => `registry-${id}.fixture.invalid`;
+	const productionHost = "production.fixture.invalid";
+	const ingressClassName = "new-magic-nginx";
+	for (const id of slots) {
+		await t.test(id, async (t) => {
+			const host = hostFor(id);
+			const registry = registryFor(id);
+			const base = `${registry}/project-${id}/agent-infra`;
+			const f = fixture(t, id, base);
+			const tls = `preview-${id}-tls`;
+			f.setLane({
+				...f.lane,
+				productionHosts: [productionHost],
+				standardTemplateRegistry: {
+					...f.lane.standardTemplateRegistry,
+					endpoint: `https://${registry}`,
+					imageReferencePrefix: registry,
+					authentication: {
+						realm: `https://${registry}/token`,
+						service: `fixture-${id}`,
+					},
+					credentialsSecretRef: {
+						name: `registry-reader-${id}`,
+						key: "credentials.json",
+					},
+				},
+			});
+			const environment = f.config(`values-${id}.yaml`, {
+				publicOrigin: "https://environment.fixture.invalid",
+				chartSecrets: { enabled: true },
+				configuration: { enabled: true },
+				web: { preStopSleepSeconds: 3 },
+			});
+			const genericValues = {
+				ingress: { enabled: true, className: ingressClassName },
+				publicOrigin: "https://generic.fixture.invalid",
+				workloadNamespace: f.namespace,
+				web: { preStopSleepSeconds: 8 },
+				images: { web: `ignored-generic.fixture.invalid/web@${digest}` },
+				imageCaches: { enabled: true },
+			};
+			const generic = f.config(
+				`values-generic-chart-${id}.yaml`,
+				genericValues,
+			);
+			const certificateValues = {
+				publicOrigin: `https://${host}`,
+				ingress: { host, tlsSecret: tls },
+				certificates: [
+					{
+						name: tls,
+						secretName: tls,
+						dnsNames: [host],
+						clusterIssuer: "fixture-issuer",
+					},
+				],
+			};
+			const certificate = f.config(
+				`environments/${id}/certificate.json`,
+				certificateValues,
+			);
+			const helmCalls = [];
+			const render = (release = f.release) =>
+				renderPreviewChart({
+					slot: f.slot,
+					release,
+					chart,
+					work: f.root,
+					ingressClassName,
+					skillHubEnabled: false,
+					options: { expectedUid: uid },
+					helm: (args) => {
+						helmCalls.push(args);
+						return execFileSync("helm", args, {
+							encoding: "utf8",
+							stdio: ["ignore", "pipe", "pipe"],
+						});
+					},
+					kube: () =>
+						JSON.stringify({ serverVersion: { gitVersion: "v1.36.0" } }),
+				});
+			const result = await render();
+			assert.deepEqual(
+				helmCalls.map(([action]) => action),
+				["lint", "template"],
+			);
+			const filesFor = (args) =>
+				args.flatMap((arg, index) => (arg === "-f" ? [args[index + 1]] : []));
+			const generated = filesFor(helmCalls[1])[2];
+			assert.equal(
+				generated,
+				join(dirname(result.manifestPath), "values.json"),
+			);
+			for (const args of helmCalls) {
+				assert.equal(args[args.indexOf("-n") + 1], f.namespace);
+				assert.deepEqual(filesFor(args), [
+					environment,
+					generic,
+					generated,
+					certificate,
+				]);
+			}
+
+			const resource = (kind, name) => {
+				const found = result.documents.find(
+					(item) => item.kind === kind && item.metadata.name === name,
+				);
+				assert.ok(found, `${kind} ${name}`);
+				assert.equal(found.metadata.namespace, f.namespace);
+				return found;
+			};
+			const ingress = resource("Ingress", "agent-infra-web").spec;
+			assert.equal(ingress.ingressClassName, ingressClassName);
+			assert.deepEqual(
+				ingress.rules.map((rule) => rule.host),
+				[host],
+			);
+			assert.deepEqual(ingress.tls, [{ hosts: [host], secretName: tls }]);
+			assert.deepEqual(resource("Certificate", tls).spec.dnsNames, [host]);
+			const reference = (name) => `${base}/preview/${id}/${name}@${digest}`;
+			const web = resource(
+				"Deployment",
+				"agent-infra-web",
+			).spec.template.spec.containers.find(({ name }) => name === "web");
+			assert.equal(web.image, reference("web"));
+			assert.equal(web.lifecycle.preStop.sleep.seconds, 8);
+			for (const role of ["api", "worker"]) {
+				const pod = resource("Deployment", `agent-infra-${role}`).spec.template
+					.spec;
+				const container = pod.containers.find(
+					({ name }) => name === `platform-${role}`,
+				);
+				assert.equal(container.image, reference(`platform-${role}`));
+				const env = Object.fromEntries(
+					container.env.map(({ name, value }) => [name, value]),
+				);
+				const renderedRegistry = JSON.parse(
+					env.AGENT_INFRA_STANDARD_TEMPLATE_REGISTRY,
+				);
+				assert.equal(renderedRegistry.imageReferencePrefix, registry);
+				assert.deepEqual(
+					renderedRegistry.repositories,
+					templateIds.map(
+						(name) =>
+							`project-${id}/agent-infra/preview/${id}/agent-runtime-${name}`,
+					),
+				);
+				if (role === "api")
+					assert.equal(env.PLATFORM_PUBLIC_ORIGIN, `https://${host}`);
+			}
+			const workerPod = resource("Deployment", "agent-infra-worker").spec
+				.template.spec;
+			const workerConfig = workerPod.volumes.find(
+				({ name }) => name === "worker-configuration",
+			);
+			const workerModule = Buffer.from(
+				resource("Secret", workerConfig.secret.secretName).data[
+					"configuration.mjs"
+				],
+				"base64",
+			).toString();
+			assert.ok(workerModule.includes(reference("platform-worker")));
+			const marker = resource("Secret", "slot-marker");
+			assert.equal(Buffer.from(marker.data.value, "base64").toString(), id);
+			const caches = result.documents.filter(
+				({ kind }) => kind === "ImageCache",
+			);
+			assert.deepEqual(
+				caches.flatMap(({ spec }) => spec.images).sort(),
+				[
+					...templateIds.map((name) => reference(`agent-runtime-${name}`)),
+					reference("agent-runtime-host"),
+					reference("platform-api"),
+					reference("platform-worker"),
+				].sort(),
+			);
+			for (const cache of caches) {
+				assert.equal(
+					cache.metadata.labels["agent-infra.agora.io/cache-owner"],
+					f.namespace,
+				);
+				assert.deepEqual(cache.spec.imagePullSecrets, [
+					`${f.namespace}:registry-creds`,
+				]);
+			}
+			for (const other of slots.filter((slot) => slot !== id)) {
+				for (const value of [
+					hostFor(other),
+					registryFor(other),
+					`agent-infra-preview-${other}`,
+					`/preview/${other}/`,
+				]) {
+					assert.ok(
+						!result.manifest.includes(value) && !workerModule.includes(value),
+						`foreign slot ${other}: ${value}`,
+					);
+				}
+			}
+
+			if (id === "p5") {
+				const calls = helmCalls.length;
+				await assert.rejects(
+					render({
+						...f.release,
+						source: { ...f.release.source, previewSlot: "p4" },
+					}),
+					/PREVIEW_RENDER_SOURCE_INVALID/u,
+				);
+				assert.equal(helmCalls.length, calls);
+				f.config(`values-generic-chart-${id}.yaml`, {
+					...genericValues,
+					workloadNamespace: "agent-infra-preview-p4",
+				});
+				await assert.rejects(render(), /PREVIEW_CHART_MANIFEST_INVALID/u);
+				assert.deepEqual(
+					helmCalls.slice(calls).map(([action]) => action),
+					["lint", "template"],
+				);
+			}
+		});
 	}
 });
 
