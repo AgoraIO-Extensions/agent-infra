@@ -1,3 +1,4 @@
+import { previewSourceCleanupTarget } from "./preview-source-sampling.ts";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash, createPublicKey } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -672,9 +673,10 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 	const recovery = inputs && previewRecoveryBinding(inputs, dispatchSha(env));
 	const slot = previewSlot(inputs?.slot);
 	const checkpoint = previewPiCheckpointSelection(inputs, id.attempt);
+	const sourceCleanup = previewSourceCleanupTarget(inputs, id.run);
 	const name = slot + "-deploy-input";
 	if (inputs?.command === "destroy" && inputs.confirm_slot !== slot) throw new Error("PREVIEW_DESTROY_CONFIRMATION_REQUIRED");
-	check(inputs?.command === "deploy" || inputs?.command === "sample-browser-source" || inputs?.command === "destroy" || inputs?.command === "accept" || inputs?.command === "prepare-namespace");
+	check(inputs?.command === "deploy" || inputs?.command === "sample-browser-source" || inputs?.command === "destroy" || inputs?.command === "accept" || inputs?.command === "prepare-namespace" || inputs?.command === "cleanup-browser-source");
 	if (inputs.command === "prepare-namespace" || inputs.command === "sample-browser-source") {
 		check([undefined, false, "false"].includes(inputs.replace) && !inputs.confirm_slot);
 	}
@@ -704,8 +706,8 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 		}
 		const registryBinding = ["deploy", "sample-browser-source"].includes(inputs.command) ? configuredRegistryBinding(data, slot, id) : undefined;
 		const acceptance = inputs.command === "accept" ? source : undefined;
-		const legacy = slot === "p1" && !["prepare-namespace", "sample-browser-source"].includes(inputs.command) ? data.legacy() : undefined;
-		const bytes = inputs.command === "prepare-namespace" ? packNamespaceInputs(data, slot)
+		const legacy = slot === "p1" && !["prepare-namespace", "sample-browser-source", "cleanup-browser-source"].includes(inputs.command) ? data.legacy() : undefined;
+		const bytes = inputs.command === "prepare-namespace" || sourceCleanup ? packNamespaceInputs(data, slot)
 			: sampling ? sampling.bytes
 			: legacy ? packInputs(legacy.repo, legacy.head, slot, acceptance, checkpoint)
 			: publishableInputs(data, slot, inputs.command, inputs.source_sha, env, acceptance, inputs.replace === true || inputs.replace === "true", Boolean(recovery));
@@ -714,6 +716,7 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 		const bind = {
 			...id, slot, commit, sha256: sha(bytes),
 			...(recovery ? { recovery } : {}),
+			...(sourceCleanup ? { sourceCleanup } : {}),
 			...(checkpoint === undefined ? {} : { piCheckpointSampleSha256: checkpoint }),
 		};
 		if (target.data?.["binding.json"] !== undefined) {
@@ -723,7 +726,7 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 			check(BigInt(last.run) < BigInt(id.run) || (last.run === id.run &&
 				(BigInt(last.attempt) < BigInt(id.attempt) || (last.attempt === id.attempt &&
 					last.commit === commit && last.sha256 === bind.sha256 &&
-					last.piCheckpointSampleSha256 === checkpoint && isDeepStrictEqual(last.recovery, recovery)))));
+					last.piCheckpointSampleSha256 === checkpoint && isDeepStrictEqual(last.recovery, recovery) && isDeepStrictEqual(last.sourceCleanup, sourceCleanup)))));
 		}
 		const patch = join(work, "patch.json");
 		writeFileSync(patch, JSON.stringify({metadata:{resourceVersion:target.metadata.resourceVersion},data:{
@@ -744,18 +747,19 @@ export function readInputs(work: string, config: string, expectedCommit: string,
 	check(inputs && typeof inputs === "object");
 	const slot = previewSlot(inputs.slot);
 	const checkpoint = previewPiCheckpointSelection(inputs, id.attempt);
+	const sourceCleanup = previewSourceCleanupTarget(inputs, id.run);
 	const recovery = previewRecoveryBinding(inputs, dispatchSha(env));
 	check(slot === expectedSlot);
 	const paths = slotPaths(slot);
 	const data = getSecret(config, slot + "-deploy-input", env).data;
 	const bind = JSON.parse(decode(data?.["binding.json"]).toString("utf8"));
 	check(previewSlot(bind.slot) === slot && bind.piCheckpointSampleSha256 === checkpoint &&
-		isDeepStrictEqual(bind.recovery, recovery));
+		isDeepStrictEqual(bind.recovery, recovery) && isDeepStrictEqual(bind.sourceCleanup, sourceCleanup));
 	check(/^[a-f0-9]{40}$/u.test(expectedCommit) && bind.commit === expectedCommit && bind.run === id.run && bind.attempt === id.attempt);
 	const packed = decode(data?.["inputs.gz"]);
 	check(sha(packed) === bind.sha256);
 	const files = JSON.parse(gunzipSync(packed,{maxOutputLength:maxBytes}).toString("utf8"));
-	const preparing = inputs.command === "prepare-namespace";
+	const preparing = inputs.command === "prepare-namespace" || Boolean(sourceCleanup);
 	const sampling = inputs.command === "sample-browser-source";
 	const required = preparing ? namespaceInputs(slot) : sampling ? sourceSamplingInputs(slot) : paths.required;
 	check(files && typeof files === "object" && !Array.isArray(files) && required.every(path => Object.hasOwn(files, path)));

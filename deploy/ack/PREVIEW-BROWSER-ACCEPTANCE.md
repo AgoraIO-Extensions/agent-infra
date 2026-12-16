@@ -59,13 +59,37 @@ node deploy/ack/preview-source-sampling.ts "$slot" "$run" "$attempt" "$log_parts
 对账核对现有 NGINX 默认访问日志和控制器实际覆盖的 Ingress，使用目标上游及 Service endpoint
 验证无 Host 字段的访问行。输出为 0600 文件，逐条保留实例、路径、时间和来源地址。遇到跨副本重复、
 窗口内重启、路由歧义或读取权限不足时保留未确认。部署 runner 的实测实例和本地地址随样本记录，
-采用前须与实际站点验证端重新比对网络放置。未确认的临时对象沿原 run、名称、UID 和版本回读，
-确认原运行已结束后按原围栏收口。现有 `status` 和 `configure` 用于状态回读及已批准登记的供应。
+采用前须与实际站点验证端重新比对网络放置。现有 `status` 和 `configure` 用于状态回读及已批准登记的供应。
 
 来源核验后走原私有配置评审，再由原安装者签发短期 operator 并供应登记。原 writer
 部署站点后，仍需收集实际部署验证端、普通 Web 候选会话 Browser 正例和规则外拒绝。
 先后顺序和临时资源收口见
 [工作流 Spec §10.2](../../docs/architecture/SPEC-ai-native-development-workflow.md#预览浏览器站点供应顺序)。
+
+### 清理已结束采样的临时放置
+
+先确认所用受保护 `main` 的 SHA 已包含清理实现。Deploy preview 每次 dispatch 冻结本次执行器 SHA。
+从旧运行的 Actions 回执确认原 `sample-browser-source` 的槽位、冻结 SHA、run ID、attempt 和终态。
+按旧运行保护日志回读原具名 Pod、NetworkPolicy 和 ConfigMap 的实际 UID/RV、安装归属和布局。
+若原日志停在释放意图，核对同 UID/RV 的 Pod 仍有完整 scheduling gate、处于 Pending 且未分配节点、
+没有容器状态。若已有终态，核对对应的删除意图和对象快照。证据缺失、矛盾或对象漂移时保留对象。
+
+在 **Deploy preview** 的受保护 `main` 上新发起 `cleanup-browser-source`，填原槽位和
+`original_sampling_attempt=<原 run ID>/<原 attempt>`：
+
+```bash
+gh workflow run deploy-preview.yml --ref main -f slot="$slot" -f command=cleanup-browser-source \
+  -f original_sampling_attempt="$original_run/$original_attempt"
+```
+
+清理 run/attempt 由本次 dispatch 生成，原 run/attempt 仅用于读取旧回执和定位原对象。
+重跑旧 run 会继续使用旧冻结执行器。清理只发布槽位与安装身份材料，复用原 writer 的保护日志和
+UID/RV 删除前置条件。若释放意图后的清理中断，保留的门控 Pod 继续作为其余对象的收口依据。
+用同一原目标重试后，核对本次保护日志中的 `sampling-cleanup-complete`，并按原日志所列具名对象
+逐一回读 Pod、NetworkPolicy 和 ConfigMap 均已不存在。保留原失败日志。
+
+清理成功只表示原操作收口。失败或过期的样本不能登记来源。新的首次采样仍需通过当前来源、
+镜像、Scope、短期挑战和独立规则外网络对照门禁。
 
 ## 受保护输入
 
