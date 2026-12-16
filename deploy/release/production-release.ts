@@ -24,7 +24,7 @@ type Candidate = {
 	attempt: number;
 };
 type Queue = ReturnType<typeof targetStatus>;
-type Deployed = { run?: number; attempt?: number; revision?: number; version?: string | null; sourceSha?: string; rollback?: boolean; publication?: Receipt["publication"] };
+type Deployed = { run?: number; attempt?: number; revision?: number; version?: string | null; sourceSha?: string; rollback?: boolean; conflictingReceipt?: boolean; publication?: Partial<NonNullable<Receipt["publication"]>> };
 type DecisionInput = {
 	sourceSha: string;
 	queue: { status: string; active: unknown[]; deployed?: Deployed; failure?: { run: number } | null };
@@ -40,10 +40,10 @@ function verifyAdoption(receipt: Receipt | undefined, deployed: Deployed | undef
 	const observation = receipt?.sdkSessionWrite;
 	return receipt?.kind === "agent-infra-production-deploy" && receipt.schemaVersion === 1 &&
 		receipt.command === "verify" && receipt.phase === "plan" && receipt.passed === true &&
-		sha.test(receipt.sourceSha ?? "") && deployed && receipt.sourceSha === deployed.sourceSha &&
+		sha.test(receipt.sourceSha ?? "") && deployed && !deployed.conflictingReceipt && receipt.sourceSha === deployed.sourceSha &&
 		(receipt.version ?? null) === deployed.version &&
-		(deployed.publication === undefined || (receipt.publication &&
-			deployed.publication?.runId === receipt.publication.runId && deployed.publication?.attempt === receipt.publication.attempt)) &&
+		(deployed.publication?.runId === undefined || deployed.publication.runId === receipt.publication?.runId) &&
+		(deployed.publication?.attempt === undefined || deployed.publication.attempt === receipt.publication?.attempt) &&
 		observation && observation.revision === deployed.revision &&
 		Number.isSafeInteger(observation.revision) && observation.revision > 0 &&
 		Number.isSafeInteger(receipt.publication?.runId) && receipt.publication!.runId > 0 &&
@@ -143,16 +143,21 @@ function observation(runId: string, queue: Queue, api: typeof github, artifacts:
 		run => run.event === "workflow_dispatch" && run.display_title === `workflow_dispatch | deploy-production | ${write.command}`, api);
 	assert(prior.run_attempt === write.attempt, "production write attempt changed");
 	const completedWrite = Date.parse(prior.updated_at);
-	if (!Number.isFinite(completedWrite) || queue.verifyRuns.some(run => !Number.isFinite(Date.parse(run.run_started_at)))) return;
-	const runs = queue.verifyRuns.filter(run => Date.parse(run.run_started_at) > completedWrite)
-		.sort((left, right) => Date.parse(right.run_started_at) - Date.parse(left.run_started_at));
-	const [latest, previous] = runs;
-	if (!latest || String(latest.id) !== runId || latest.conclusion !== "success" ||
-		(previous && Date.parse(previous.run_started_at) === Date.parse(latest.run_started_at))) return;
+	if (!Number.isFinite(completedWrite)) return;
+	const relevant = queue.verifyRuns.map(run => ({
+		run, started: Date.parse(run.run_started_at), ended: Date.parse(run.updated_at),
+	})).filter(({ ended }) => !(ended < completedWrite));
+	if (relevant.some(({ started, ended }) => !(started <= ended))) return;
+	relevant.sort((left, right) => right.started - left.started);
+	const [latest, ...earlier] = relevant;
+	// Overlapping checks may see different rollout states. A successful Verify
+	// has to start after earlier checks finish before it can settle adoption.
+	if (!latest || latest.started <= completedWrite || String(latest.run.id) !== runId ||
+		latest.run.conclusion !== "success" || earlier.some(({ ended }) => ended >= latest.started)) return;
 	const verify = successfulRun(runId, workflow,
 		run => run.event === "workflow_dispatch" && run.display_title === "workflow_dispatch | deploy-production | verify", api);
-	if (verify.run_attempt !== latest.run_attempt || verify.run_started_at !== latest.run_started_at ||
-		verify.updated_at !== latest.updated_at) return;
+	if (verify.run_attempt !== latest.run.run_attempt || verify.run_started_at !== latest.run.run_started_at ||
+		verify.updated_at !== latest.run.updated_at) return;
 	const text = artifacts.read(verify.id, `deploy-plan-receipt-${verify.run_attempt}`, "deploy-receipt.json");
 	assert(text, "Verify receipt unavailable");
 	const receipt: Receipt = JSON.parse(text);
@@ -204,12 +209,13 @@ async function publication(sourceSha: string, mirrorId: string, api: typeof gith
 
 function adoptedQueue(queue: Queue, receipt: Receipt | undefined): DecisionInput["queue"] {
 	const deployed: Deployed | undefined = queue.deployed ?? undefined;
-	if (!queue.settledWrite || !receipt?.sourceSha || !receipt.sdkSessionWrite || deployed?.revision ||
-		(deployed?.sourceSha && (deployed.sourceSha !== receipt.sourceSha || deployed.version !== (receipt.version ?? null)))) return queue;
-	// A new protected Verify can recover adoption evidence after an old Apply
-	// artifact expires. Queue order must still identify the successful deploy.
-	return { ...queue, deployed: { ...deployed, sourceSha: receipt.sourceSha,
-		version: receipt.version ?? null, revision: receipt.sdkSessionWrite.revision } };
+	if (!queue.settledWrite || deployed?.conflictingReceipt || !receipt?.sourceSha || !receipt.sdkSessionWrite) return queue;
+	// Fill gaps from a fresh Verify while keeping every value reported by Apply.
+	// The decision must still compare each retained field with the Verify.
+	return { ...queue, deployed: { ...deployed,
+		sourceSha: deployed?.sourceSha ?? receipt.sourceSha,
+		version: deployed?.version === undefined ? (receipt.version ?? null) : deployed.version,
+		revision: deployed?.revision ?? receipt.sdkSessionWrite.revision } };
 }
 
 export async function readProductionRelease(sourceSha: string, verifyRun: string, mirrorRun?: string, {

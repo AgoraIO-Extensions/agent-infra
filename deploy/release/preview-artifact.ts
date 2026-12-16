@@ -17,14 +17,17 @@ export function previewArtifactReader(env: NodeJS.ProcessEnv, token: string | un
 	const jobLog = (id: number) => api(`actions/jobs/${id}/logs`, ["--allow-escape-sequences"]).toString();
 
 	// Only an empty run-scoped listing means the producer may still be uploading.
-	function readVerified(runId: number, name: string, member: string) {
+	function readVerified(runId: number, name: string, member: string, { allowExpired = false } = {}) {
 		const { artifacts, total_count } = json(`actions/runs/${runId}/artifacts?name=${name}&per_page=2`);
 		assert(Array.isArray(artifacts) && (total_count === undefined || total_count === artifacts.length), "PREVIEW_ARTIFACT_INVALID");
 		if (artifacts.length === 0) return;
 		const [artifact] = artifacts;
-		assert(artifacts.length === 1 && artifact?.name === name && artifact.expired === false &&
-			Number.isSafeInteger(artifact.id) && artifact.id > 0 && (!artifact.workflow_run || artifact.workflow_run.id === runId) &&
-			Number.isSafeInteger(artifact.size_in_bytes) && artifact.size_in_bytes > 0 && artifact.size_in_bytes <= receiptLimit, "PREVIEW_ARTIFACT_INVALID");
+		assert(artifacts.length === 1 && artifact?.name === name &&
+			Number.isSafeInteger(artifact.id) && artifact.id > 0 && (!artifact.workflow_run || artifact.workflow_run.id === runId),
+		"PREVIEW_ARTIFACT_INVALID");
+		if (allowExpired && artifact.expired === true) return;
+		assert(artifact.expired === false && Number.isSafeInteger(artifact.size_in_bytes) &&
+			artifact.size_in_bytes > 0 && artifact.size_in_bytes <= receiptLimit, "PREVIEW_ARTIFACT_INVALID");
 		const zip = api(`actions/artifacts/${artifact.id}/zip`, [], receiptLimit);
 		assert(zip.length === artifact.size_in_bytes, "PREVIEW_ARTIFACT_INVALID");
 		assert(`sha256:${createHash("sha256").update(zip).digest("hex")}` === artifact.digest, "PREVIEW_ARTIFACT_DIGEST_INVALID");
@@ -41,5 +44,5 @@ export function previewArtifactReader(env: NodeJS.ProcessEnv, token: string | un
 			rmSync(dir, { recursive: true, force: true });
 		}
 	}
-	return { json, readVerified, jobLog, read: (runId: number, name: string, member: string) => readVerified(runId, name, member)?.text };
+	return { json, readVerified, jobLog, read: (runId: number, name: string, member: string, options?: { allowExpired?: boolean }) => readVerified(runId, name, member, options)?.text };
 }

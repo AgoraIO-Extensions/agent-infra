@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { previewArtifactReader } from "../deploy/release/preview-artifact.ts";
 import {
 	productionReleaseDecision,
 	readProductionRelease,
@@ -215,7 +219,7 @@ test("the same candidate is complete only after Verify sees the enabled deployme
 	);
 });
 
-test("the release reader binds the actual Verify attempt after the adopted production write", async () => {
+test("the release reader binds the actual Verify attempt after the adopted production write", async (t) => {
 	const sourceSha = execFileSync("git", ["rev-parse", "HEAD"], {
 		encoding: "utf8",
 	}).trim();
@@ -234,6 +238,7 @@ test("the release reader binds the actual Verify attempt after the adopted produ
 	const deploy = {
 		...run,
 		id: 21,
+		run_started_at: "2026-12-16T11:59:00Z",
 		updated_at: "2026-12-16T12:00:00Z",
 		display_title: "workflow_dispatch | deploy-production | deploy",
 	};
@@ -241,6 +246,7 @@ test("the release reader binds the actual Verify attempt after the adopted produ
 		...run,
 		id: 22,
 		run_started_at: "2026-12-16T12:00:01Z",
+		updated_at: "2026-12-16T12:00:02Z",
 		display_title: "workflow_dispatch | deploy-production | verify",
 	};
 	const setup = scenario("enabled");
@@ -287,6 +293,8 @@ test("the release reader binds the actual Verify attempt after the adopted produ
 			if (path.startsWith("pulls?")) return [];
 			if (path === "actions/runs/21") return deploy;
 			if (path === "actions/runs/22") return verify;
+			if (path === "actions/runs/25" || path === "actions/runs/26")
+				return runs.find((run) => String(run.id) === path.split("/").at(-1));
 			if (path === "actions/runs/24/attempts/1") return cancelled;
 			if (path === "check-suites/123/check-runs?per_page=100")
 				return { check_runs: [{ id: 124, output: { annotations_count: 1 } }] };
@@ -313,6 +321,11 @@ test("the release reader binds the actual Verify attempt after the adopted produ
 				assert.equal(file, "deploy-receipt.json");
 				if (id === 21 && name === "deploy-apply-receipt-1")
 					return apply && JSON.stringify(apply);
+				if ([25, 26].includes(id) && name === "deploy-plan-receipt-1")
+					return JSON.stringify({
+						...receipt,
+						run: { ...receipt.run, id: String(id) },
+					});
 				assert.deepEqual([id, name], [22, "deploy-plan-receipt-1"]);
 				return JSON.stringify(receipt);
 			},
@@ -330,6 +343,7 @@ test("the release reader binds the actual Verify attempt after the adopted produ
 			...changes,
 			id: 23,
 			run_started_at: "2026-12-16T12:05:00Z",
+			updated_at: "2026-12-16T12:05:01Z",
 		});
 		assert.equal((await read()).action, "wait", "newer Verify takes priority");
 		runs.shift();
@@ -372,6 +386,121 @@ test("the release reader binds the actual Verify attempt after the adopted produ
 		"a cancelled Apply may already have written",
 	);
 	runs.shift();
+
+	await t.test(
+		"a partial Apply receipt retains every known adoption field",
+		async () => {
+			try {
+				const { run: _run, ...oldApply } = applyReceipt;
+				apply = {
+					...oldApply,
+					sourceSha: undefined,
+					version: undefined,
+					revisionAfter: undefined,
+					publication: { attempt: receipt.publication.attempt },
+				};
+				assert.equal((await read()).action, "complete");
+				for (const changes of [
+					{ revisionAfter: 114 },
+					{ revisionAfter: null },
+					{ run: { id: "21", attempt: "2" } },
+					{ version: "v9.9.9" },
+					{ sourceSha: "0".repeat(40) },
+					{ publication: { attempt: 2 } },
+					{ publication: { runId: 992 } },
+					{ passed: false },
+				]) {
+					apply = { ...oldApply, ...changes };
+					assert.equal((await read()).action, "wait", JSON.stringify(changes));
+				}
+			} finally {
+				apply = applyReceipt;
+			}
+		},
+	);
+
+	await t.test(
+		"a fresh Verify after overlapping checks can recover adoption",
+		async () => {
+			const successful = {
+				...verify,
+				id: 25,
+				run_started_at: "2026-12-16T12:00:05Z",
+				updated_at: "2026-12-16T12:00:06Z",
+			};
+			const failed = {
+				...verify,
+				id: 23,
+				conclusion: "failure",
+				run_started_at: "2026-12-16T12:00:04Z",
+				updated_at: "2026-12-16T12:00:08Z",
+			};
+			const readLater = () =>
+				readProductionRelease(sourceSha, "25", undefined, options);
+			runs.unshift(successful, failed);
+			try {
+				for (const phase of ["compatibility", "enabled"]) {
+					receipt.sdkSessionWrite.phase = phase;
+					assert.equal((await readLater()).action, "wait");
+				}
+				runs.unshift({
+					...successful,
+					id: 26,
+					run_started_at: "2026-12-16T12:00:09Z",
+					updated_at: "2026-12-16T12:00:10Z",
+				});
+				try {
+					const recovered = () =>
+						readProductionRelease(sourceSha, "26", undefined, options);
+					assert.equal((await recovered()).action, "complete");
+					receipt.sdkSessionWrite.phase = "compatibility";
+					assert.equal((await recovered()).action, "publication");
+				} finally {
+					runs.shift();
+				}
+			} finally {
+				runs.splice(0, 2);
+				receipt.sdkSessionWrite.phase = "enabled";
+			}
+		},
+	);
+
+	await t.test(
+		"an unexecuted replacement rollback counts as no write",
+		async () => {
+			cancelled.display_title =
+				"workflow_dispatch | deploy-production | rollback";
+			verify.run_started_at = "2026-12-16T12:04:00Z";
+			verify.updated_at = "2026-12-16T12:04:01Z";
+			receipt.sdkSessionWrite.phase = "compatibility";
+			applySteps = [{ name: "Apply", conclusion: "skipped" }];
+			runs.unshift(
+				{
+					...verify,
+					id: 27,
+					display_title: "workflow_dispatch | deploy-production | accept",
+					run_started_at: "2026-12-16T12:03:01Z",
+					updated_at: "2026-12-16T12:03:30Z",
+				},
+				cancelled,
+			);
+			try {
+				assert.equal((await read()).action, "publication");
+				applySteps = [
+					{
+						name: "Apply",
+						conclusion: "cancelled",
+						started_at: "2026-12-16T12:02:01Z",
+					},
+				];
+				assert.equal((await read()).action, "wait");
+				cancelled.conclusion = "success";
+				assert.equal((await read()).reason, "rollback-paused");
+			} finally {
+				runs.splice(0, 2);
+			}
+		},
+	);
 
 	receipt.run.attempt = "2";
 	await assert.rejects(read(), /Verify receipt does not match/);
@@ -427,4 +556,94 @@ test("the read-only release entry reads the candidate Git tree and validates pub
 		(entry) => entry.name === "agent-runtime-codex",
 	).digest = sdkDigest("f");
 	await assert.rejects(read(), /mirror receipt mismatch/);
+
+	const adopted = {
+		...scenario("compatibility").receipt,
+		sourceSha: source,
+		publication: {
+			runId: release.source.releaseRun,
+			attempt: release.source.attempt,
+		},
+		run: initial.run,
+		executor: initial.executor,
+	};
+	for (const [revision, phase] of [
+		[adopted.sdkSessionWrite.revision, "enabled"],
+		[114, undefined],
+	]) {
+		const linked = productionReleaseFixture({
+			history,
+			candidate: release,
+			initial: adopted,
+			initialWrite: {
+				...adopted,
+				phase: "apply",
+				command: "deploy",
+				revisionAfter: revision,
+				run: { id: "101", attempt: "1" },
+			},
+		});
+		const applyRead = linked.options.artifacts.read;
+		linked.options.artifacts.read = (id, ...args) => {
+			const text = applyRead(id, ...args);
+			if (id !== 101) return text;
+			const { run: _run, ...oldReceipt } = JSON.parse(text);
+			return JSON.stringify(oldReceipt);
+		};
+		const decision = await readProductionRelease(
+			source,
+			adopted.run.id,
+			linked.mirrorRun,
+			linked.options,
+		);
+		assert.equal(decision.phase, phase);
+		if (phase)
+			assert.ok(decision.command.includes("sdk_session_write_phase=enabled"));
+		else assert.equal(decision.action, "wait");
+	}
+});
+
+test("the artifact reader distinguishes expiration from invalid evidence", (t) => {
+	const directory = mkdtempSync(join(tmpdir(), "production-apply-artifact-"));
+	t.after(() => rmSync(directory, { recursive: true, force: true }));
+	const name = "deploy-apply-receipt-1";
+	const metadata = join(directory, "metadata.json");
+	const artifact = {
+		id: 201,
+		name,
+		expired: true,
+		size_in_bytes: 301,
+		workflow_run: { id: 21 },
+	};
+	writeFileSync(
+		join(directory, "gh"),
+		`#!/bin/sh
+exec /bin/cat "${metadata}"
+`,
+		{ mode: 0o700 },
+	);
+	const write = (data) =>
+		writeFileSync(
+			metadata,
+			JSON.stringify({ total_count: 1, artifacts: [data] }),
+		);
+	const reader = previewArtifactReader(
+		{ PATH: directory, HOME: directory },
+		undefined,
+		directory,
+	);
+	write(artifact);
+	assert.equal(
+		reader.read(21, name, "deploy-receipt.json", { allowExpired: true }),
+		undefined,
+	);
+	assert.throws(
+		() => reader.read(21, name, "deploy-receipt.json"),
+		/PREVIEW_ARTIFACT_INVALID/u,
+	);
+	write({ ...artifact, workflow_run: { id: 22 } });
+	assert.throws(
+		() => reader.read(21, name, "deploy-receipt.json", { allowExpired: true }),
+		/PREVIEW_ARTIFACT_INVALID/u,
+	);
 });

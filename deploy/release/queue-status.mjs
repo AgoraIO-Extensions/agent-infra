@@ -239,20 +239,34 @@ function deployedSource(target, run, { reader, api, logs }) {
 	}
 	const name = `deploy-apply-receipt-${run.run_attempt}`;
 	try {
-		const text = reader().read(run.id, name, "deploy-receipt.json");
-		if (!text) return { run: run.id, unknown: `运行 ${run.id} 没有 ${name}` };
+		const text = reader().read(run.id, name, "deploy-receipt.json", { allowExpired: true });
+		if (text === undefined) return { run: run.id, unknown: `运行 ${run.id} 没有 ${name}` };
 		const receipt = JSON.parse(text);
-		if (receipt.passed === false || !/^[0-9a-f]{40}$/.test(receipt.sourceSha ?? ""))
-			return { run: run.id, unknown: `${name} 没有已通过的源提交` };
-		const bound = receipt.command === "deploy" && receipt.phase === "apply" && receipt.passed === true &&
-			receipt.run?.id === String(run.id) && receipt.run.attempt === String(run.run_attempt);
-		const publication = receipt.publication;
-		return { run: run.id, version: receipt.version ?? null, sourceSha: receipt.sourceSha, receipt: name,
-			...(bound && Number.isSafeInteger(receipt.revisionAfter) && receipt.revisionAfter > 0 &&
-				{ revision: receipt.revisionAfter, attempt: run.run_attempt }),
-			...(bound && publication !== undefined && { publication }) };
+		const invalid = { run: run.id, conflictingReceipt: true, unknown: `${name} 没有已通过的源提交或与实际 attempt 冲突` };
+		if (!receipt || typeof receipt !== "object" || Array.isArray(receipt)) return invalid;
+		// An older receipt may omit fields. The run-scoped artifact still carries
+		// evidence for each field it supplies, even without the embedded attempt.
+		const { passed, command, phase, kind, schemaVersion, run: recorded, revisionAfter, publication, sourceSha, version } = receipt;
+		const positive = value => Number.isSafeInteger(value) && value > 0;
+		if ((passed !== undefined && passed !== true) ||
+			(command !== undefined && command !== "deploy") || (phase !== undefined && phase !== "apply") ||
+			(kind !== undefined && kind !== "agent-infra-production-deploy") || (schemaVersion !== undefined && schemaVersion !== 1) ||
+			(recorded !== undefined && (!recorded || typeof recorded !== "object" || Array.isArray(recorded) ||
+				(recorded.id !== undefined && recorded.id !== String(run.id)) ||
+				(recorded.attempt !== undefined && recorded.attempt !== String(run.run_attempt)))) ||
+			(revisionAfter !== undefined && !positive(revisionAfter)) ||
+			(sourceSha !== undefined && (typeof sourceSha !== "string" || !/^[0-9a-f]{40}$/u.test(sourceSha))) ||
+			(version !== undefined && version !== null && typeof version !== "string") ||
+			(publication !== undefined && (!publication || typeof publication !== "object" || Array.isArray(publication) ||
+				(publication.runId !== undefined && !positive(publication.runId)) ||
+				(publication.attempt !== undefined && !positive(publication.attempt))))) return invalid;
+		return { run: run.id, receipt: name,
+			...(version !== undefined && { version }),
+			...(sourceSha === undefined ? { unknown: `${name} 缺少源提交` } : { sourceSha }),
+			...(revisionAfter !== undefined && { revision: revisionAfter, attempt: run.run_attempt }),
+			...(publication !== undefined && { publication: { runId: publication.runId, attempt: publication.attempt } }) };
 	} catch (error) {
-		return { run: run.id, unknown: failedRead(name, error) };
+		return { run: run.id, conflictingReceipt: true, unknown: failedRead(name, error) };
 	}
 }
 
@@ -270,7 +284,7 @@ function latestProductionVersionWrite(runs) {
 	return others.every(({ updated }) => updated < latest.started) ? latest.run : undefined;
 }
 
-function productionVersionReadback(runs, latest, hasSuccessfulWrite) {
+function productionVersionReadback(runs, latest, hasSuccessfulWrite, noApply) {
 	if (latest?.display_title.endsWith(" | rollback")) {
 		return { run: latest.id, unknown: `运行 ${latest.id} 已成功回滚，需通过 status 回读当前版本`, rollback: true };
 	}
@@ -283,7 +297,7 @@ function productionVersionReadback(runs, latest, hasSuccessfulWrite) {
 		// A rollback may fail after writing, and the run list omits older attempts.
 		const rollbackStarted = Date.parse(run.run_started_at);
 		const rollbackUpdated = Date.parse(run.updated_at);
-		return !(rollbackStarted <= rollbackUpdated && rollbackUpdated < started && started <= updated);
+		return !(rollbackStarted <= rollbackUpdated && rollbackUpdated < started && started <= updated) && !noApply(run);
 	});
 	if (rollback) {
 		return { run: rollback.id, unknown: `运行 ${rollback.id} 的回滚历史无法确认，需通过 status 回读当前版本` };
@@ -326,7 +340,12 @@ export function targetStatus(target, { api = github, logs = (id) => ghText(`acti
 	const versionCommand = target === "production" ? / \| (deploy|rollback)$/ : / \| deploy$/;
 	const versionWrites = runs.filter((run) => run.status === "completed" && run.conclusion === "success" && versionCommand.test(run.display_title));
 	const lastVersionWrite = target === "production" ? latestProductionVersionWrite(versionWrites) : versionWrites[0];
-	const versionReadback = target === "production" ? productionVersionReadback(runs, lastVersionWrite, versionWrites.length > 0) : null;
+	const nonWriters = new Map();
+	const noApply = run => {
+		if (!nonWriters.has(run.id)) nonWriters.set(run.id, cancelledBeforeApply(run, api));
+		return nonWriters.get(run.id);
+	};
+	const versionReadback = target === "production" ? productionVersionReadback(runs, lastVersionWrite, versionWrites.length > 0, noApply) : null;
 	const destroy = target === "production" ? null : previewDestroy(runs);
 	const findings = [];
 	const add = (kind, detail, owner, next) => findings.push({ kind, detail, owner, next });
@@ -372,7 +391,7 @@ export function targetStatus(target, { api = github, logs = (id) => ghText(`acti
 		runs.every(run => {
 			if (!versionCommand.test(run.display_title) || run.conclusion === "success") return true;
 			if (Date.parse(run.updated_at) < Date.parse(lastVersionWrite.run_started_at)) return true;
-			return cancelledBeforeApply(run, api);
+			return noApply(run);
 		})
 		? { run: lastVersionWrite.id, attempt: lastVersionWrite.run_attempt,
 			command: lastVersionWrite.display_title.endsWith(" | rollback") ? "rollback" : "deploy" }
