@@ -133,10 +133,13 @@ export function hasRetainedSdkCapacity(target: Target, profiles: readonly Worklo
 		parseWorkloadExecutionCapacityV1(profile);
 		const bytes = readEvidence(profile.conformanceEvidenceHash);
 		if (!bytes) return false;
+		// Production ACK preflight writes a flat receipt. Check that same object's clock after validating its measured fields.
+		const receipt = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+		if (!receipt || typeof receipt !== "object" || Array.isArray(receipt) || Object.hasOwn(receipt, "receipt"))
+			return false;
 		validateCapacityBindings([{ source: { kind: "standard", templateId: binding.templateId } }],
 			[binding], { ...policy, sourceSha }, selected, new Map([[binding.imageDigest, bytes]]), sessionCompute);
-		const evidence = JSON.parse(Buffer.from(bytes).toString("utf8"));
-		return evidence.completedAt <= Date.now();
+		return receipt.submittedAt >= 0 && receipt.completedAt <= Date.now();
 	} catch {
 		return false;
 	}

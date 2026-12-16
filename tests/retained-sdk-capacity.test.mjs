@@ -457,6 +457,71 @@ test("wrong App, compute, resource, transport, budget and changed evidence never
 	);
 });
 
+test("formal mounts require flat receipts with valid measurement timestamps", async (t) => {
+	const plan = retainedSdkCapacityPlan({
+		...targetInput,
+		manifest: render("eci"),
+	});
+	const target = plan.retained.find(
+		({ binding, sessionCompute }) =>
+			binding.imageDigest === retainedBinding.imageDigest &&
+			sessionCompute === "acs",
+	);
+	const original = measurement(target);
+	const receipt = JSON.parse(original.bytes);
+	const future = { ...receipt, completedAt: Date.now() + 600_000 };
+	const measurements = targets(plan)
+		.filter((item) => item !== target)
+		.map((item) => measurement(item));
+
+	for (const [name, evidence] of Object.entries({
+		"future completion": future,
+		"future nested completion with an earlier outer timestamp": {
+			receipt: future,
+			completedAt: 10,
+		},
+		"future nested completion with a null outer timestamp": {
+			receipt: future,
+			completedAt: null,
+		},
+		"valid nested completion": { receipt, completedAt: 10 },
+		"null receipt property": { ...receipt, receipt: null },
+		"string completion": { ...receipt, completedAt: "10" },
+		"null completion": { ...receipt, completedAt: null },
+		"missing completion": { ...receipt, completedAt: undefined },
+		"string submission": { ...receipt, submittedAt: "5" },
+		"negative submission": { ...receipt, submittedAt: -1 },
+		"submission after completion": { ...receipt, submittedAt: 20 },
+		"non-object receipt": [receipt],
+	})) {
+		await t.test(name, () => {
+			const bytes = Buffer.from(JSON.stringify(evidence));
+			const profile = {
+				...original.profile,
+				conformanceEvidenceHash: hash(bytes),
+			};
+			const archive = archiveResults(plan, [
+				...measurements,
+				{ bytes, profile },
+			]);
+			assert.throws(
+				() =>
+					assertRetainedSdkCapacityMount(
+						plan,
+						render("eci", { profiles: archive.profiles }),
+						archive.readEvidence,
+						archive.bytes,
+					),
+				/RETAINED_SDK_CAPACITY_MISSING/u,
+			);
+			assert.equal(
+				hasRetainedSdkCapacity(target, archive.profiles, archive.readEvidence),
+				false,
+			);
+		});
+	}
+});
+
 test("retained measurement reports keep outcomes for a shared digest on separate computes", () => {
 	const plan = retainedSdkCapacityPlan({
 		...targetInput,
