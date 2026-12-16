@@ -352,6 +352,64 @@ test("the generated source sample policy admits exactly the scheduler hint updat
 	assert.equal(simulated.metadata.annotations[hint], addHint().value);
 	assert.deepEqual(get(), before);
 
+	// The successful hint dry-run above confirms the scheduler-aware policy is active.
+	const gatedName = `preview-source-${"b".repeat(32)}`;
+	const gatedPod = {
+		...pod,
+		metadata: {
+			...pod.metadata,
+			name: gatedName,
+			labels: { [prefix + "preview-source-sample"]: gatedName },
+		},
+		spec: {
+			...pod.spec,
+			volumes: [{ name: "probe", configMap: { name: gatedName } }],
+		},
+	};
+	refuse(
+		create(
+			{
+				...gatedPod,
+				metadata: {
+					...gatedPod.metadata,
+					annotations: {
+						...gatedPod.metadata.annotations,
+						[hint]: addHint().value,
+					},
+				},
+			},
+			scheduler,
+			true,
+		),
+	);
+	const writerPreview = json(create(gatedPod, writer, true));
+	assert.deepEqual(
+		writerPreview.spec.schedulingGates,
+		gatedPod.spec.schedulingGates,
+	);
+	const absent = kubectl([
+		"get",
+		"pod",
+		gatedName,
+		"-n",
+		namespace,
+		"--ignore-not-found",
+		"-o",
+		"name",
+	]);
+	assert.equal(absent.status, 0, absent.stderr);
+	assert.equal(absent.stdout, "");
+
+	json(create(gatedPod, writer));
+	const stillGated = get("pod", gatedName);
+	assert.deepEqual(
+		stillGated.spec.schedulingGates,
+		gatedPod.spec.schedulingGates,
+	);
+	assert.equal(stillGated.metadata.annotations[hint], undefined);
+	refuse(patch(scheduler, stillGated, [addHint()]));
+	assert.deepEqual(get("pod", gatedName), stillGated);
+
 	const metadataChange = (path: string, value: unknown): Patch => ({
 		op: "add",
 		path,
