@@ -822,6 +822,63 @@ test("production release reconciles a confirmed failed Plan and chronological ad
 	);
 
 	await t.test(
+		"the corrected Plan cannot clear an earlier Apply failure",
+		async (t) => {
+			const fixture = historyWithFailure(originalReceipt);
+			const originalJobApi = fixture.options.api;
+			const failedApply = fixture.record(
+				{
+					...originalReceipt,
+					run: { id: "102", attempt: "1" },
+					command: "deploy",
+					phase: "apply",
+					passed: false,
+					revisionBefore: originalReceipt.sdkSessionWrite.revision,
+					revisionAfter: originalReceipt.sdkSessionWrite.revision,
+					sessionRecovery: {
+						revision: originalReceipt.sdkSessionWrite.revision,
+						restored: true,
+					},
+				},
+				{
+					created_at: timestamp(4),
+					run_started_at: timestamp(5),
+					updated_at: timestamp(7),
+					conclusion: "failure",
+				},
+			);
+			const jobs = ["Plan", "candidate / candidate", "Approve", "Apply"].map(
+				(name, index) => ({
+					id: index + 1,
+					name,
+					status: "completed",
+					conclusion:
+						name === "Approve"
+							? "skipped"
+							: name === "Apply"
+								? "failure"
+								: "success",
+				}),
+			);
+			fixture.options.api = (path, args) => {
+				if (path === "actions/runs/102/attempts/1") return failedApply;
+				if (path === "actions/runs/102/attempts/1/jobs?per_page=100")
+					return [{ total_count: jobs.length, jobs }];
+				return originalJobApi(path, args);
+			};
+			const blocker = blockerFixture(t);
+			blocker.locate(`已修正生产 Plan 103/1 ${source}。合成候选已修正`);
+			assert.deepEqual(
+				await readProductionRelease(source, "104", fixture.mirrorRun, {
+					...fixture.options,
+					blockers: blocker.read,
+				}),
+				{ action: "investigate", run: 103 },
+			);
+		},
+	);
+
+	await t.test(
 		"a replacement with no Apply leaves the same failure to reconcile",
 		async (t) => {
 			const fixture = historyWithFailure(originalReceipt);
