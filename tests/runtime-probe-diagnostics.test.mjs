@@ -171,6 +171,46 @@ test("Paseo diagnostics preserve the failing stage and the known refusal", () =>
 	assert.ok(!redacted.includes("synthetic-private"));
 });
 
+test("FileBridge diagnostic outcomes must be allowed for their reported stage", () => {
+	const stage = "file-bridge-agent-round-trip";
+	const safe = { status: "failed", stage };
+	for (const qualificationOutcome of [
+		"unexpected-exit",
+		"synthetic-token /private/synthetic",
+		{ cause: "synthetic-request-body" },
+		["file-event-count"],
+	]) {
+		assert.deepEqual(
+			JSON.parse(
+				safeRuntimeProbeFailure(
+					JSON.stringify({ ...safe, qualificationOutcome }),
+				),
+			),
+			safe,
+		);
+	}
+	assert.equal(
+		safeRuntimeProbeFailure(
+			JSON.stringify({
+				...safe,
+				stage: "/private/synthetic",
+				qualificationOutcome: "file-event-count",
+			}),
+		),
+		'{"status":"failed"}',
+	);
+	assert.equal(
+		safeRuntimeProbeFailure(
+			JSON.stringify({
+				...safe,
+				qualificationOutcome: "file-event-count",
+				cause: { request: "synthetic-request", output: "synthetic-output" },
+			}),
+		),
+		undefined,
+	);
+});
+
 test("probe diagnostic rejects malformed, multiple, oversized or extended records", () => {
 	for (const text of [
 		"synthetic-credential",

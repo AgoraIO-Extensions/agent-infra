@@ -51,6 +51,7 @@ const probeStages = new Set([
 	"file-bridge-content-digest",
 	"file-bridge-session-stop",
 	"file-bridge-agent-startup",
+	"file-bridge-agent-readiness-only",
 	"file-bridge-agent-round-trip",
 	"file-bridge-agent-stop",
 	"file-bridge-redaction",
@@ -98,6 +99,94 @@ const probeStages = new Set([
 	),
 ]);
 const progressPrefix = "RUNTIME_PROBE_STAGE ";
+const fileBridgeStartupOutcomes = [
+	"configuration-accepted",
+	"configuration-version",
+	"output-limit",
+	"runtime-exited-before-ready",
+	"startup-code",
+	"startup-timeout",
+	"unexpected-request",
+];
+const fileBridgeStopOutcomes = [
+	"cleanup-unconfirmed",
+	"forced-cleanup-confirmed",
+	"port-still-open",
+	"unexpected-exit",
+];
+const fileBridgeRoundTripOutcomes = [
+	"submit-http-status",
+	"submit-outcome",
+	"terminal-status",
+	"file-event-count",
+	"file-event-payload",
+	"model-requests",
+	"redirect-followed",
+	"fixture-violation",
+	"unexpected-request",
+	"round-trip-file-requests",
+	"attachment-manifest",
+	"event-read-http-status",
+	"event-replay-response",
+	"event-execution-binding",
+];
+const fileBridgeRejectionOutcomes = [
+	"model-requests",
+	"redirect-followed",
+	"fixture-violation",
+	"unexpected-request",
+	"result-publication",
+	"terminal-status",
+	"turn-left-open",
+	"exchange-read",
+	"content-read",
+	"event-read-http-status",
+	"event-replay-response",
+	"event-execution-binding",
+];
+const fileBridgeOutcomes = new Map([
+	["file-bridge-origin", ["invalid-evidence"]],
+	[
+		"file-bridge-startup-rejection",
+		[
+			...fileBridgeStartupOutcomes,
+			...fileBridgeStopOutcomes,
+			"credentials-in-output",
+		],
+	],
+	["file-bridge-session-startup", fileBridgeStartupOutcomes],
+	["file-bridge-agent-startup", fileBridgeStartupOutcomes],
+	[
+		"file-bridge-session-executor",
+		[
+			...fileBridgeStopOutcomes,
+			"startup-code",
+			"startup-timeout",
+			"unexpected-request",
+		],
+	],
+	[
+		"file-bridge-agent-readiness-only",
+		[
+			"readiness-response",
+			"business-request-rejection",
+			"unexpected-request",
+			"model-requests",
+		],
+	],
+	["file-bridge-session-round-trip", fileBridgeRoundTripOutcomes],
+	["file-bridge-agent-round-trip", fileBridgeRoundTripOutcomes],
+	["file-bridge-session-stop", fileBridgeStopOutcomes],
+	["file-bridge-agent-stop", fileBridgeStopOutcomes],
+	["file-bridge-redaction", ["credentials-in-output", "unexpected-request"]],
+	...[
+		"exchange-rejected",
+		"exchange-redirect",
+		"content-redirect",
+		"content-oversize",
+		"content-digest",
+	].map((mode) => [`file-bridge-${mode}`, fileBridgeRejectionOutcomes]),
+]);
 const probeCodes = new Set([
 	"RUNTIME_CONFIGURATION_INVALID",
 	"RUNTIME_CODEX_CONFIGURATION_INVALID",
@@ -165,6 +254,8 @@ export function safeRuntimeProbeFailure(stderr) {
 		return;
 	const safe = { status: "failed" };
 	if (probeStages.has(value.stage)) safe.stage = value.stage;
+	if (fileBridgeOutcomes.get(value.stage)?.includes(value.qualificationOutcome))
+		safe.qualificationOutcome = value.qualificationOutcome;
 	if (
 		value.stage === "native-workspace-write-qualification" &&
 		[
