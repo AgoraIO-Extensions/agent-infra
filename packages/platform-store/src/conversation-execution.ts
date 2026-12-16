@@ -380,6 +380,7 @@ export interface PostgresConversationExecutionOptionsV1 {
 	readonly relayDirectory?: RelayDirectoryReader;
 	readonly confirmSavedPersonalRelayKey?: ConfirmSavedPersonalRelayKeyV1;
 	readonly sessionSandboxReserves?: SessionSandboxReserveConfigurationV1;
+	readonly sdkSessionWriteApprovals?: readonly import("@agent-infra/model-catalog").SdkSessionWriteApprovalV1[];
 	readonly workspaceCheckpointProfile?: WorkspaceCheckpointPodProfileV1;
 	readonly evaluationPolicy?: EvaluationCurrentPolicyReaderV1;
 	readonly databaseUrl: string;
@@ -398,6 +399,9 @@ export class PostgresConversationExecutionTransactionV1
 	readonly #relayDirectory: RelayDirectoryReader | undefined;
 	readonly #workspaceCheckpointProfile:
 		| WorkspaceCheckpointPodProfileV1
+		| undefined;
+	readonly #sdkSessionWriteApprovals:
+		| readonly import("@agent-infra/model-catalog").SdkSessionWriteApprovalV1[]
 		| undefined;
 	readonly #sessionSandboxReserves:
 		| SessionSandboxReserveConfigurationV1
@@ -427,6 +431,7 @@ export class PostgresConversationExecutionTransactionV1
 					readonly relayDirectory?: RelayDirectoryReader;
 					readonly confirmSavedPersonalRelayKey?: ConfirmSavedPersonalRelayKeyV1;
 					readonly sessionSandboxReserves?: SessionSandboxReserveConfigurationV1;
+					readonly sdkSessionWriteApprovals?: readonly import("@agent-infra/model-catalog").SdkSessionWriteApprovalV1[];
 					readonly workspaceCheckpointProfile?: WorkspaceCheckpointPodProfileV1;
 					readonly evaluationPolicy?: EvaluationCurrentPolicyReaderV1;
 					readonly userDirectory?: TaskUserDirectoryV1;
@@ -442,6 +447,7 @@ export class PostgresConversationExecutionTransactionV1
 		this.#relayDirectory = options.relayDirectory;
 		this.#confirmSavedPersonalRelayKey = options.confirmSavedPersonalRelayKey;
 		this.#workspaceCheckpointProfile = options.workspaceCheckpointProfile;
+		this.#sdkSessionWriteApprovals = options.sdkSessionWriteApprovals;
 		this.#sessionSandboxReserves = options.sessionSandboxReserves
 			? parseSessionSandboxReserveConfigurationV1(
 					options.sessionSandboxReserves,
@@ -1691,6 +1697,7 @@ export class PostgresConversationExecutionTransactionV1
 						plan.sandbox,
 						this.#sessionSandboxReserves,
 						this.#workspaceCheckpointProfile,
+						this.#sdkSessionWriteApprovals,
 					);
 			if (admission && admission.binding.sandboxId !== plan.sandbox.sandboxId)
 				plan = validateCreatePlan(
@@ -3072,6 +3079,7 @@ export class PostgresConversationExecutionTransactionV1
 				this.#relayDirectory,
 				this.#confirmSavedPersonalRelayKey,
 				this.#workspaceCheckpointProfile,
+				this.#sdkSessionWriteApprovals,
 			),
 		);
 	}

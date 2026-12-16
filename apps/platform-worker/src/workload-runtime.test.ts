@@ -117,6 +117,7 @@ import { WorkloadDeploymentErrorV1 } from "./workload-deployment.js";
 import type { WorkloadHostnameCertificateV1 } from "./workload-hostname-certificates.js";
 import { WorkloadProbeIncompleteErrorV1 } from "./workload-probe-failure.js";
 import {
+	createSessionSandboxWorkerPolicyV1,
 	createWorkloadReadinessLedgerV1,
 	createWorkloadRuntimeV1,
 	drainCacheableCommands,
@@ -11599,5 +11600,60 @@ describe("Session Service install listener port (#4199)", () => {
 		await expect(
 			routed(withInstall, { installEnabled: false }),
 		).rejects.toMatchObject({ code: "RUNTIME_WORKLOAD_UNAVAILABLE" });
+	});
+});
+
+describe("SDK compatibility write admission", () => {
+	it("reads retained capacity and admits only the original profile for new preparation", () => {
+		const binding = {
+			...sessionSandboxTemplateBindingFixture(`sha256:${"e".repeat(64)}`),
+			templateId: "codex",
+			transport: "paseo-sdk-pod" as const,
+		};
+		const approved = {
+			schemaVersion: 1 as const,
+			imageDigest: binding.imageDigest,
+			resourceProfileRef: workloadTestPolicy.resourceProfileRef,
+			resourceConfigurationHash:
+				workloadResourceConfigurationHashV1(workloadTestPolicy),
+			maximumConcurrentExecutions: 1,
+			conformanceEvidenceHash: "a".repeat(64),
+		};
+		const future = { ...approved, conformanceEvidenceHash: "b".repeat(64) };
+		const state = {
+			agentId: "agent-fixture",
+			verified: {
+				configuration: {
+					source: {
+						kind: "standard",
+						templateId: "codex",
+						imageDigest: binding.imageDigest,
+					},
+				},
+			},
+		} as WorkloadReconciliationStateV1;
+		const newSession = (capacity: typeof approved) => {
+			const worker = createSessionSandboxWorkerPolicyV1({
+				policy: workloadTestPolicy,
+				templateModelBindings: [binding],
+				executionCapacityProfiles: [capacity],
+				sdkSessionWriteApprovals: [{ binding, profile: approved }],
+			});
+			expect(
+				worker.retainedCapacityCurrent?.(
+					capacity.resourceConfigurationHash,
+					capacity,
+				),
+			).toBe(true);
+			return worker.selectCapacityResourceHash?.(
+				{
+					...state,
+					verified: { ...state.verified!, executionCapacity: capacity },
+				},
+				1,
+			);
+		};
+		expect(newSession(approved)).toBe(approved.resourceConfigurationHash);
+		expect(newSession(future)).toBeUndefined();
 	});
 });

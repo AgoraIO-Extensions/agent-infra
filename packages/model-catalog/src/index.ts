@@ -1,3 +1,10 @@
+export {
+	allowsSdkSessionWriteV1,
+	isCodexSdkSessionBindingV1,
+	readSdkSessionWriteApprovalsV1,
+	type SdkSessionWriteApprovalV1,
+} from "./sdk-session-write-approvals.js";
+
 import {
 	createResponsesModelAccessValidatorV1,
 	type ModelAccessValidatorV1,

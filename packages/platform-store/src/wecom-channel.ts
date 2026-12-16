@@ -426,6 +426,9 @@ export class PostgresWecomChannelV1
 	readonly #workspaceCheckpointProfile:
 		| WorkspaceCheckpointPodProfileV1
 		| undefined;
+	readonly #sdkSessionWriteApprovals:
+		| readonly import("@agent-infra/model-catalog").SdkSessionWriteApprovalV1[]
+		| undefined;
 	readonly #sessionSandboxReserves:
 		| SessionSandboxReserveConfigurationV1
 		| undefined;
@@ -444,6 +447,7 @@ export class PostgresWecomChannelV1
 	constructor(options: {
 		readonly workspaceCheckpointProfile?: WorkspaceCheckpointPodProfileV1;
 		readonly sessionSandboxReserves?: SessionSandboxReserveConfigurationV1;
+		readonly sdkSessionWriteApprovals?: readonly import("@agent-infra/model-catalog").SdkSessionWriteApprovalV1[];
 		readonly databaseUrl: string;
 		readonly userDirectory?: TaskUserDirectoryV1;
 		readonly identity: WecomIdentityPortV1;
@@ -455,6 +459,7 @@ export class PostgresWecomChannelV1
 		readonly observe?: (status: WecomDeliveryStatusV1) => void;
 	}) {
 		if (!options.identity) throw new Error("WeCom identity is required");
+		this.#sdkSessionWriteApprovals = options.sdkSessionWriteApprovals;
 		this.#sessionSandboxReserves = options.sessionSandboxReserves;
 		this.#workspaceCheckpointProfile = options.workspaceCheckpointProfile;
 		this.#connectionHolderId = options.connectionHolderId ?? null;
@@ -869,6 +874,7 @@ export class PostgresWecomChannelV1
 							relayDirectory: this.#relayDirectory,
 							confirmSavedPersonalRelayKey: this.#confirmSavedPersonalRelayKey,
 							sessionSandboxReserves: this.#sessionSandboxReserves,
+							sdkSessionWriteApprovals: this.#sdkSessionWriteApprovals,
 							workspaceCheckpointProfile: this.#workspaceCheckpointProfile,
 							userDirectory: this.#userDirectory,
 							signal,

@@ -8,7 +8,9 @@ import {
 } from "@agent-infra/contracts/runtime";
 import type { AgentWorkloadDesiredV1 } from "@agent-infra/contracts/workload";
 import {
+	allowsSdkSessionWriteV1,
 	type RuntimeModelProjectionV4,
+	type SdkSessionWriteApprovalV1,
 	validateRuntimeModelProjectionV4,
 } from "@agent-infra/model-catalog";
 import {
@@ -597,7 +599,43 @@ export async function admitNewSessionSandboxV1(
 	fallback: SessionSandboxBindingV1,
 	configured?: SessionSandboxReserveConfigurationV1,
 	workspaceCheckpointProfile?: WorkspaceCheckpointPodProfileV1,
+	sdkSessionWriteApprovals?: readonly SdkSessionWriteApprovalV1[],
 ): Promise<SessionSandboxAdmissionV1> {
+	if (sdkSessionWriteApprovals) {
+		const agent = await lockAgentConfiguration(tx, authority.agentId, "lock");
+		const configuration = agent?.runtimeConfiguration;
+		if (!configuration) unavailable();
+		if (
+			configuration.source.kind === "standard" &&
+			configuration.source.templateId === "codex"
+		) {
+			const [workload] = await tx<{ state: unknown }[]>`
+				select state from platform.workload_reconciliations
+				where agent_id = ${authority.agentId} for share`;
+			const decoded = decodePersistedWorkloadStateV1(
+				workload?.state,
+				authority.agentId,
+			);
+			const verified = !decoded?.legacy ? decoded?.state.verified : undefined;
+			if (
+				!verified ||
+				!isDeepStrictEqual(configuration, verified.configuration)
+			)
+				unavailable();
+			const binding = validateRuntimeModelProjectionV4(
+				verified.modelProjection,
+				configuration,
+			).standardTemplateBinding;
+			if (
+				!allowsSdkSessionWriteV1(
+					sdkSessionWriteApprovals,
+					binding,
+					verified.executionCapacity,
+				)
+			)
+				unavailable();
+		}
+	}
 	noteSessionRecoveryWriteV1(tx);
 	const current = configured
 		? await readCurrentSessionSandboxReserveProfileV1(
