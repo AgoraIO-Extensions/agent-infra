@@ -1,0 +1,9 @@
+environmentRecipes:
+  - id: ssh-dev-host
+    name: Existing SSH development host
+    create: ./scripts/orca-vm/ssh-create.sh
+    destroy: none
+    timeoutSeconds: 45
+    passEnv: [SSH_AUTH_SOCK]
+scripts:
+  setup: ./scripts/orca-vm/setup.sh
