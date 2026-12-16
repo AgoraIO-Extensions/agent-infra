@@ -11,6 +11,7 @@ import {
 import { configurationMount } from "./configuration-mount.ts";
 import { readCodexWorkerTemplateBindings } from "./configuration-source-preflight.ts";
 import { matchesTemplateDriverProtocol, paseoTemplateEvidence } from "./paseo-template.mjs";
+import { privateBytesSync } from "./private-input.ts";
 import {
 	readSdkSessionRecoveryConfiguration,
 	sessionRecoveryDeployment,
@@ -28,14 +29,22 @@ type WorkerBinding = ImageBinding & ReleaseBinding;
 type SessionCompute = "eci" | "acs";
 type Policy = WorkloadResourceConfigurationV1 & { storageSize: string; storageClassName: string };
 type ReadEvidence = (conformanceEvidenceHash: string) => Uint8Array | undefined;
-type Installation = { clusterUid: string; namespace: string; namespaceUid: string; installationId: string };
+export type SdkMeasurementInstallation = { clusterUid: string; namespace: string; namespaceUid: string; installationId: string };
+export type RetainedSdkOriginals = {
+	schemaVersion: 1;
+	selectedSource: string;
+	revision: number;
+	archiveSha256: string;
+	installation: SdkMeasurementInstallation;
+	originals: { sourceSha: string; profile: WorkloadExecutionCapacityV1; receipt: string }[];
+};
 export type RetainedSdkMeasurement = {
 	originalEvidenceHash: string;
 	measurementEvidenceHash: string;
 	validationEvidenceHash: string;
 };
 export type RetainedSdkCapacityAuthority = {
-	installation: Installation;
+	installation: SdkMeasurementInstallation;
 	/** Profiles from a protected, independently verified original release and archive. */
 	originals: readonly { sourceSha: string; profile: WorkloadExecutionCapacityV1 }[];
 	readValidation: ReadEvidence;
@@ -178,6 +187,28 @@ export function parseRetainedSdkMeasurements(input: unknown, profiles: readonly 
 export function retainedSdkValidationEvidencePath(hash: string) {
 	assert(/^[a-f0-9]{64}$/u.test(hash), drift);
 	return `evidence/retained-sdk-validation/${hash}.json`;
+}
+
+/** The private preflight accepts originals only from the production executor's bound inputs. */
+export function readRetainedSdkOriginals(
+	file: string, selectedSource: string, installation: SdkMeasurementInstallation,
+): RetainedSdkOriginals {
+	const input = JSON.parse(privateBytesSync(file).toString("utf8")) as RetainedSdkOriginals;
+	assert(input.schemaVersion === 1 && input.selectedSource === selectedSource &&
+		Number.isSafeInteger(input.revision) && input.revision > 0 &&
+		/^[a-f0-9]{64}$/u.test(input.archiveSha256) && isDeepStrictEqual(input.installation, installation) &&
+		Array.isArray(input.originals) && input.originals.length > 0, drift);
+	const keys = new Set<string>();
+	for (const { sourceSha, profile, receipt } of input.originals) {
+		const original = parseWorkloadExecutionCapacityV1(profile);
+		const key = JSON.stringify([original.imageDigest, original.resourceProfileRef, original.resourceConfigurationHash]);
+		assert(/^[a-f0-9]{40}$/u.test(sourceSha) && sourceSha !== selectedSource &&
+			typeof receipt === "string" && !keys.has(key), drift);
+		const bytes = Buffer.from(receipt, "base64");
+		assert(bytes.toString("base64") === receipt && createHash("sha256").update(bytes).digest("hex") === original.conformanceEvidenceHash, drift);
+		keys.add(key);
+	}
+	return input;
 }
 
 export type RetainedSdkCapacityEvidence = RetainedSdkCapacityAuthority & { measurements: readonly RetainedSdkMeasurement[] };

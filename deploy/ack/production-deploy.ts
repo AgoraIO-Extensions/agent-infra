@@ -18,6 +18,7 @@ import { deriveImageBindings, releaseImageDigests } from "./release-image-bindin
 import { acceptanceResultStage } from "./task-acceptance-readback.ts";
 import { selectPublicationIds } from "./release-publication-ids.ts";
 import { deriveRetainedTemplateReleases, retainedRecordName, writeRetainedTemplateReleases } from "./retained-template-releases.ts";
+import type { RetainedSdkOriginals, SdkMeasurementInstallation } from "./retained-sdk-capacity.ts";
 import { stepErrorCodes, stepFailureText } from "./step-error-codes.ts";
 import { planFromPublication, validatePublicationRun } from "../release/image-mirror.ts";
 import { previewArtifactReader } from "../release/preview-artifact.ts";
@@ -920,21 +921,27 @@ async function prepareRollback(context: Context): Promise<void> {
 	}
 }
 
-async function sdkSessionRecoveryAdoptionVerifier(context: Context): Promise<import("./session-compute-recovery.ts").VerifySdkSessionRecoveryAdoption> {
-	// The selected protected source already builds the model catalog for preflight.
-	const { parseAdoptedTemplateValidationV2 } = await import(pathToFileURL(join(context.source, "packages/model-catalog/dist/index.mjs")).href);
+function sessionRecoveryInstallation(context: Context): SdkMeasurementInstallation {
 	const namespace = context.lane!.namespace;
 	const get = (name: string, format: string) => capture(context, "kubectl", [
 		"--request-timeout=30s", "get", "namespace", name, "-o", format,
 	], { secret: true });
 	const clusterUid = get("kube-system", "jsonpath={.metadata.uid}").trim();
 	const live = JSON.parse(get(namespace, "json"));
+	return { namespace, clusterUid, namespaceUid: live.metadata.uid,
+		installationId: live.metadata.labels?.["agent-infra.agora.io/bootstrap-id"] };
+}
+
+async function sdkSessionRecoveryAdoptionVerifier(
+	context: Context, installation = sessionRecoveryInstallation(context),
+): Promise<import("./session-compute-recovery.ts").VerifySdkSessionRecoveryAdoption> {
+	// The selected protected source already builds the model catalog for preflight.
+	const { parseAdoptedTemplateValidationV2 } = await import(pathToFileURL(join(context.source, "packages/model-catalog/dist/index.mjs")).href);
 	return (sourceCommit, files, sdkDigest) => {
 		const decode = (key: string) => Buffer.from(files[key]!, "base64");
 		const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 		const adopted = parseAdoptedTemplateValidationV2(JSON.parse(decode("api/template-validation-codex.json").toString("utf8")), {
-			sourceCommit, clusterUid, namespace, namespaceUid: live.metadata.uid,
-			installationId: live.metadata.labels?.["agent-infra.agora.io/bootstrap-id"],
+			sourceCommit, ...installation,
 		}, Date.now());
 		const candidate = decode("evidence/template-validation/codex/candidate.json");
 		const preflight = decode("evidence/template-validation/codex/preflight.json");
@@ -949,6 +956,44 @@ async function sdkSessionRecoveryAdoptionVerifier(context: Context): Promise<imp
 			!isDeepStrictEqual(receipt.validationTarget, adopted.adoption.target))
 			throw new Error("SESSION_RECOVERY_MODEL_EVIDENCE_DRIFT");
 	};
+}
+
+async function bindHistoricalSdkCapacityOriginals(context: Context, archivedManifest: string) {
+	const selectedSource = context.receipt.sourceSha;
+	const revision = context.selectedRevision;
+	if (!selectedSource || !revision || !context.liveSource || selectedSource === context.liveSource ||
+		!context.livePreflightArchive || !carriesAcsSessions(context.liveValues)) return;
+	const recovery = await import("./session-compute-recovery.ts");
+	const namespace = context.lane!.namespace;
+	if (!recovery.sessionRecoveryDeployment(archivedManifest, namespace)?.admission?.includes("acs")) return;
+	try {
+		const kubectl = (args: string[]) => capture(context, "kubectl", ["--request-timeout=30s", "-n", namespace, ...args], { secret: true });
+		const baselineRevision = readHistory(context, 100)?.findLast(entry => entry.status === "deployed" || entry.status === "superseded")?.revision;
+		if (!baselineRevision || (!context.adoptedFailedRevision && baselineRevision !== revision)) return;
+		const lane = context.lane!;
+		const values = JSON.parse(capture(context, "helm", ["get", "values", lane.release, "-n", lane.helmHistoryNamespace ?? namespace,
+			"--revision", String(baselineRevision), "-o", "json"], { secret: true }));
+		const previousRelease = validateDeploymentRelease(values.deploymentRelease);
+		const nextRelease = validateDeploymentRelease(JSON.parse(readFileSync(context.env.AGENT_INFRA_RELEASE_FILE!, "utf8")));
+		const nextSdk = nextRelease.manifests["templates-amd64"]!.images.codex!.digest;
+		const installation = sessionRecoveryInstallation(context);
+		const stored = recovery.storedSdkSessionRecovery(
+			releaseManifest(context, baselineRevision), values, namespace, previousRelease,
+			await sdkSessionRecoveryAdoptionVerifier(context, installation), kubectl,
+		);
+		if (nextSdk === stored.configuration.sdkDigest) return;
+		const input: RetainedSdkOriginals = { schemaVersion: 1, selectedSource, revision: baselineRevision,
+			archiveSha256: stored.archiveSha256, installation, originals: Object.values(stored.capacity).map(profile => ({
+				sourceSha: stored.configuration.source, profile,
+				receipt: stored.snapshot.files[`evidence/capacity/${profile.conformanceEvidenceHash}.json`]!,
+			})) };
+		const path = join(context.work, "retained-sdk-originals.json");
+		writeFileSync(path, JSON.stringify(input), { flag: "wx", mode: 0o400 });
+		context.env.AGENT_INFRA_RETAINED_SDK_ORIGINALS_FILE = path;
+	} catch (error) {
+		logSessionRecoveryEvidenceFailure(context, error);
+		// The existing recovery gate remains responsible for the full rejection path.
+	}
 }
 
 function eciAgentSessionScheduling(values: any) {
@@ -1552,6 +1597,7 @@ async function connect(context: Context): Promise<void> {
 	delete context.env.AGENT_INFRA_RELAY_KEY_FILE;
 	delete context.env.AGENT_INFRA_PREFLIGHT_PROTECTION_FILE;
 	delete context.env.AGENT_INFRA_PREFLIGHT_ARCHIVE_FILE;
+	delete context.env.AGENT_INFRA_RETAINED_SDK_ORIGINALS_FILE;
 	delete context.env.AGENT_INFRA_PREFLIGHT_FORCE_CURRENT;
 	delete context.env.AGENT_INFRA_PREFLIGHT_FORCE_RETAINED;
 	if (readsAcceptance) {
@@ -2051,7 +2097,7 @@ async function prepareProductionImageCaches(context: Context, planned?: Receipt)
 	};
 }
 
-function preparation(context: Context, renderedCandidate?: string) {
+async function preparation(context: Context, renderedCandidate?: string) {
 	startStage(context, "preflight results");
 	const laneRoot = join(context.helm, "agent-infra");
 	const root = join(laneRoot, ".secrets", "prod");
@@ -2070,6 +2116,7 @@ function preparation(context: Context, renderedCandidate?: string) {
 	// including when diff is proposing a dual-compute candidate over a single-compute
 	// release. The recovery helper independently verifies the policy and binding.
 	const rendered = readFileSync(manifest, "utf8");
+	await bindHistoricalSdkCapacityOriginals(context, rendered);
 	const dualSessionAdmission = rendered.includes(`${context.lane!.namespace}-session-network-compute`) &&
 		rendered.includes(') in ["eci","acs"]');
 	if (!context.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE && dualSessionAdmission) {
@@ -2596,7 +2643,7 @@ async function recoverPublication(context: Context) {
 		protectedLog: createHash("sha256").update(protectedLog).digest("hex"),
 	})).digest("hex");
 	context.receipt.approval = { required: original.plan.approval.required, reasons: original.plan.approval.reasons };
-	if (!preparation(context).ready)
+	if (!(await preparation(context)).ready)
 		throw new DeployError("DEPLOY_PREFLIGHT_INCOMPLETE", "original deployment lacks the archived verified measurements");
 	startStage(context, "publication resume");
 	const { productionPublicationResume } = await import("./template-publication-run.ts");
@@ -2666,7 +2713,7 @@ async function plan(context: Context): Promise<void> {
 		prepareTemplatePublicationIds(context);
 	}
 	const cache = command === "deploy" || command === "diff" ? await prepareProductionImageCaches(context) : undefined;
-	const preflight = ["deploy","diff","verify"].includes(command) ? preparation(context, cache?.manifest) : undefined;
+	const preflight = ["deploy","diff","verify"].includes(command) ? await preparation(context, cache?.manifest) : undefined;
 	if (command === "diff") {
 		offlineCheck(context, "preflight-results");
 		if (preflight?.ready) {
@@ -2809,7 +2856,7 @@ async function apply(context: Context): Promise<void> {
 				appendFileSync(context.log, `\n${notice}\n`);
 			}
 			cache = await prepareProductionImageCaches(context, verifiedPlan);
-			const preflight = preparation(context, cache.manifest);
+			const preflight = await preparation(context, cache.manifest);
 			startStage(context, "recovery evidence");
 			const history = await historyReceiptVerifier(context, preflight.manifest);
 			sessionRecovery = await prepareDeploySessionRecovery(context, preflight.manifest, preflight.ready ? preflight.snapshot : undefined);
