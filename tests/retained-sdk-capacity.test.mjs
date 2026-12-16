@@ -3,6 +3,10 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import {
+	readCodexWorkerTemplateBindings,
+	workerConfigurationRecoveryBindings,
+} from "../deploy/ack/configuration-source-preflight.ts";
 import { measurementTupleKey } from "../deploy/ack/preflight-attempts.ts";
 import {
 	pack,
@@ -83,16 +87,79 @@ const encode = (input) => Buffer.from(input).toString("base64");
 const profilesFile = (profiles) =>
 	Buffer.from(JSON.stringify({ schemaVersion: 1, sourceSha, profiles }));
 
-function render(
-	session,
-	{ bindings = workerBindings, profiles = [], retainBothComputes = true } = {},
-) {
-	const module = [
+function workerConfiguration(bindings) {
+	return [
 		"const registry={endpoint:'https://registry.example.test',imageReferencePrefix:'platform'};",
 		"const policy={imagePullSecretName:'test-pull'};",
 		`const templateModelBindings=${JSON.stringify(bindings)};`,
 		"export const workloadInput={registry,policy,templateModelBindings};",
 	].join("\n");
+}
+
+test("production and recovery read the same immutable Worker template identities", () => {
+	const configuration = workerConfiguration(workerBindings);
+	const production = readCodexWorkerTemplateBindings(configuration);
+	const recovery = workerConfigurationRecoveryBindings(configuration);
+	assert.deepEqual(
+		production,
+		JSON.parse(
+			JSON.stringify(
+				workerBindings.filter(({ templateId }) => templateId === "codex"),
+			),
+		),
+	);
+	assert.deepEqual(
+		recovery.codexTransports,
+		new Map(
+			production.map(({ imageDigest, transport }) => [imageDigest, transport]),
+		),
+	);
+	assert.deepEqual(
+		recovery.templateImages.get("pi"),
+		new Set([otherBinding.imageDigest]),
+	);
+});
+
+test("historical transport-only bindings stay readable while production requires full bindings", () => {
+	const historical = workerBindings.map(
+		({ templateId, imageDigest, transport }) => ({
+			templateId,
+			imageDigest,
+			transport,
+		}),
+	);
+	const configuration = workerConfiguration(historical);
+	assert.deepEqual(
+		workerConfigurationRecoveryBindings(configuration).codexTransports,
+		new Map(
+			historical
+				.filter(({ templateId }) => templateId === "codex")
+				.map(({ imageDigest, transport }) => [imageDigest, transport]),
+		),
+	);
+	assert.throws(
+		() => readCodexWorkerTemplateBindings(configuration),
+		/CONFIG_TEMPLATE_DIGEST_MISMATCH/u,
+	);
+	const duplicateTransport = workerConfiguration(workerBindings).replace(
+		'"transport":"paseo-sdk-pod"',
+		'"transport":"paseo-sdk-pod","transport":"paseo-sdk-pod"',
+	);
+	for (const read of [
+		workerConfigurationRecoveryBindings,
+		readCodexWorkerTemplateBindings,
+	]) {
+		assert.throws(
+			() => read(duplicateTransport),
+			/CONFIG_TEMPLATE_DIGEST_MISMATCH/u,
+		);
+	}
+});
+
+function render(
+	session,
+	{ bindings = workerBindings, profiles = [], retainBothComputes = true } = {},
+) {
 	const values = {
 		images: {
 			worker: `registry.example.test/platform/platform-worker@${workerDigest}`,
@@ -108,7 +175,7 @@ function render(
 			enabled: true,
 			api: { "configuration.mjs": encode("export {};") },
 			worker: {
-				"configuration.mjs": encode(module),
+				"configuration.mjs": encode(workerConfiguration(bindings)),
 				"session-capacity.json": encode(declaration),
 				[profileKey]: encode(profilesFile(profiles)),
 			},

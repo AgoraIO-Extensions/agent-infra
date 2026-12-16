@@ -912,7 +912,7 @@ async function prepareRollback(context: Context): Promise<void> {
 			recordSessionRecovery(context, context.inputs.revision!, planned, sourceBinding);
 		} catch (error) {
 			if (error instanceof DeployError && error.code === "DEPLOY_SESSION_RECOVERY_MOVED") throw error;
-			appendFileSync(context.log, `\nSession recovery verification: ${error instanceof Error ? error.stack : "unknown" }\n`);
+			logSessionRecoveryEvidenceFailure(context, error);
 			throw new DeployError("DEPLOY_SESSION_RECOVERY_CAPACITY_UNPROVEN", "the stored Helm target must contain both original SDK capacity approvals");
 		}
 	} else {
@@ -1007,7 +1007,23 @@ function recordSessionRecovery(
 	}
 }
 
-async function prepareDeploySessionRecovery(context: Context, manifest: string) {
+const sessionRecoveryEvidenceFailure = new Map([
+	["SESSION_RECOVERY_CAPACITY_MISSING", "MISSING_CAPACITY"],
+	["SESSION_RECOVERY_RETAINED_CAPACITY_DRIFT", "MISSING_OR_CHANGED_RETAINED_APPROVAL"],
+	["SESSION_RECOVERY_RETAINED_EVIDENCE_DRIFT", "MISSING_OR_CHANGED_RETAINED_EVIDENCE"],
+	["SESSION_RECOVERY_RELEASE_DRIFT", "RELEASE_DRIFT"],
+	["SESSION_RECOVERY_POLICY_DRIFT", "POLICY_DRIFT"],
+	["SESSION_RECOVERY_MOUNT_DRIFT", "MOUNT_DRIFT"],
+	["SESSION_RECOVERY_CAPACITY_DRIFT", "CAPACITY_DRIFT"],
+	["SESSION_RECOVERY_MODEL_EVIDENCE_DRIFT", "MODEL_EVIDENCE_DRIFT"],
+]);
+
+function logSessionRecoveryEvidenceFailure(context: Context, error: unknown) {
+	const category = error instanceof Error ? sessionRecoveryEvidenceFailure.get(error.message) : undefined;
+	appendFileSync(context.log, `\nSession recovery evidence: ${category ?? "EVIDENCE_INVALID"}\n`);
+}
+
+async function prepareDeploySessionRecovery(context: Context, manifest: string, selectedSnapshot?: () => ResultSnapshot) {
 	const recovery = await import("./session-compute-recovery.ts");
 	const namespace = context.lane!.namespace;
 	const candidateManifest = readFileSync(manifest, "utf8");
@@ -1033,6 +1049,7 @@ async function prepareDeploySessionRecovery(context: Context, manifest: string) 
 			return operation();
 		} catch (error) {
 			if (error instanceof DeployError) throw error;
+			logSessionRecoveryEvidenceFailure(context, error);
 			throw new DeployError("DEPLOY_SESSION_RECOVERY_CAPACITY_UNPROVEN", "the selected release needs matching measured SDK capacity on ECI and ACS");
 		}
 	};
@@ -1040,27 +1057,44 @@ async function prepareDeploySessionRecovery(context: Context, manifest: string) 
 	const verifyAdoption = await sdkSessionRecoveryAdoptionVerifier(context);
 	const baseline = () => {
 		if (candidate.session === "eci" && !fromAcs) return;
-		if (!revision)
+		// Helm --atomic targets the newest deployed or superseded revision, even
+		// when release selection adopted a later failed copy of its manifest.
+		const atomicRevision = readHistory(context, 100)?.findLast(entry => entry.status === "deployed" || entry.status === "superseded")?.revision;
+		if (!revision || !atomicRevision || (!context.adoptedFailedRevision && atomicRevision !== revision))
 			throw new DeployError("DEPLOY_SESSION_RECOVERY_BASELINE_MISSING", "deploy the measured ECI recovery revision before enabling ACS Sessions");
-		const manifest = releaseManifest(context, revision);
+		const manifest = releaseManifest(context, atomicRevision);
 		const deployment = recovery.sessionRecoveryDeployment(manifest, namespace, kubectl);
 		if (!deployment?.admission?.includes("acs") || !deployment.admission.includes("eci"))
 			throw new DeployError("DEPLOY_SESSION_RECOVERY_BASELINE_MISSING", "the atomic Helm target must admit recovery on ECI and ACS");
 		return prove(() => {
 			const lane = context.lane!;
 			const values = JSON.parse(capture(context, "helm", ["get", "values", lane.release, "-n", lane.helmHistoryNamespace ?? lane.namespace,
-				"--revision", String(revision), "-o", "json"], { secret: true }));
-			const measured = recovery.storedSdkSessionRecovery(manifest, values, namespace, validateDeploymentRelease(values.deploymentRelease), verifyAdoption, kubectl);
-			recovery.assertSameSdkSessionRecovery(configuration, measured.configuration);
-			return measured;
+				"--revision", String(atomicRevision), "-o", "json"], { secret: true }));
+			const previousRelease = validateDeploymentRelease(values.deploymentRelease);
+			const measured = recovery.storedSdkSessionRecovery(manifest, values, namespace, previousRelease, verifyAdoption, kubectl);
+			const crossRelease = configuration.source !== measured.configuration.source;
+			if (!crossRelease) recovery.assertSameSdkSessionRecovery(configuration, measured.configuration);
+			else recovery.assertCompatibleSdkSessionRecoveryPolicy(configuration, measured.configuration);
+			// A candidate can have left allocations before Helm restores its target.
+			// For an SDK change, validate what the original immutable archive can
+			// actually recover, checking the candidate source against its original
+			// measurement in the historical archive.
+			const atomicCapacity = configuration.sdkDigest === measured.configuration.sdkDigest ? measured.capacity
+				: recovery.sdkSessionRecoveryApprovals(configuration, measured.snapshot);
+			return { ...measured, atomicRevision, atomicCapacity, previousRelease };
 		});
 	};
 	const initial = baseline();
+	const cachedSnapshot = initial && initial.configuration.source !== configuration.source && selectedSnapshot
+		? prove(selectedSnapshot) : undefined;
 	const candidateIdentity = createHash("sha256").update(JSON.stringify([candidate.session, configuration.source,
 		configuration.sdkDigest, configuration.workerDigest, configuration.declaration.toString("base64"), candidate.writes,
-		...(candidate.platformAdmissionSha256 ? [candidate.platformAdmissionSha256] : [])])).digest("hex");
-	if (initial) recordSessionRecovery(context, revision, initial, candidateIdentity);
-	else {
+		...(candidate.platformAdmissionSha256 ? [candidate.platformAdmissionSha256] : []),
+		...(cachedSnapshot ? [createHash("sha256").update(JSON.stringify(cachedSnapshot)).digest("hex")] : [])])).digest("hex");
+	if (initial) {
+		const binding = createHash("sha256").update(JSON.stringify([candidateIdentity, initial.previousRelease])).digest("hex");
+		recordSessionRecovery(context, initial.atomicRevision, initial, binding);
+	} else {
 		// This establishes the ECI recovery revision. Its atomic target can only
 		// have admitted ECI allocations, and remains the ordinary Helm baseline.
 		const plan = context.env.PLANNED_SESSION_RECOVERY ?? "";
@@ -1076,6 +1110,8 @@ async function prepareDeploySessionRecovery(context: Context, manifest: string) 
 		},
 		verify(rendered: string, snapshot: ResultSnapshot) {
 			prove(() => {
+				if (cachedSnapshot && !isDeepStrictEqual(snapshot, cachedSnapshot))
+					throw new DeployError("DEPLOY_SESSION_RECOVERY_MOVED", "the selected candidate Session capacity changed after Plan");
 				const deployment = recovery.sessionRecoveryDeployment(rendered, namespace, kubectl);
 				if (!deployment || deployment.session !== candidate.session || deployment.agent !== candidate.agent ||
 					deployment.platformAdmissionSha256 !== candidate.platformAdmissionSha256 ||
@@ -1083,9 +1119,37 @@ async function prepareDeploySessionRecovery(context: Context, manifest: string) 
 					throw new DeployError("DEPLOY_SESSION_RECOVERY_MOVED", "the final Session deployment differs from the planned placement and admission");
 				const mounted = recovery.readSdkSessionRecoveryConfiguration(deployment, namespace, release);
 				recovery.assertSameSdkSessionRecovery(configuration, mounted);
+				if (!mounted.declaration.equals(configuration.declaration))
+					throw new DeployError("DEPLOY_SESSION_RECOVERY_MOVED", "the final Session resource declaration differs from Plan");
 				const approved = recovery.approvedSdkSessionRecoveryCapacity(mounted, snapshot, candidate.session, verifyAdoption);
-				if (initial) recovery.assertSameSdkSessionRecoveryBudget(approved, initial.capacity);
+				if (initial) {
+					recovery.assertSameSdkSessionRecoveryBudget(approved, initial.atomicCapacity);
+					if (mounted.source === initial.configuration.source) {
+						recovery.assertRetainsSdkSessionRecoveryCapacity(snapshot, initial, mounted.sdkDigest);
+					} else {
+						recovery.assertRetainsSdkSessionRecoveryCapacity(snapshot, initial);
+						recovery.assertRetainsSdkSessionRecoveryCapacity(initial.snapshot, { configuration: mounted, snapshot, capacity: approved });
+					}
+				}
 			});
+		},
+		confirmAdoption(deployedRevision: number) {
+			if (!initial || configuration.source === initial.configuration.source) return;
+			// Check the release archive and the resources Helm actually adopted.
+			const lane = context.lane!;
+			try {
+				const values = JSON.parse(capture(context, "helm", ["get", "values", lane.release, "-n", lane.helmHistoryNamespace ?? namespace,
+					"--revision", String(deployedRevision), "-o", "json"], { secret: true }));
+				const manifest = releaseManifest(context, deployedRevision);
+				const adopted = recovery.storedSdkSessionRecovery(manifest, values, namespace, release, verifyAdoption, kubectl);
+				this.verify(manifest, adopted.snapshot);
+				const planned = readFileSync(context.env.AGENT_INFRA_PREFLIGHT_ARCHIVE_FILE!, "utf8");
+				if (adopted.archiveSha256 !== createHash("sha256").update(planned).digest("hex"))
+					throw new Error("SESSION_RECOVERY_ARCHIVE_DRIFT");
+				recovery.confirmLiveSdkSessionRecovery(manifest, namespace, kubectl, candidate.platformAdmissionSha256);
+			} catch {
+				throw new DeployError("DEPLOY_SESSION_RECOVERY_READBACK_UNPROVEN", "the deployed revision did not confirm the selected Session capacity and admission");
+			}
 		},
 	};
 }
@@ -2625,7 +2689,7 @@ async function plan(context: Context): Promise<void> {
 		offlineCheck(context, "preflight-results");
 		startStage(context, "recovery evidence");
 		const history = await historyReceiptVerifier(context, preflight!.manifest);
-		const sessionRecovery = await prepareDeploySessionRecovery(context, preflight!.manifest);
+		const sessionRecovery = await prepareDeploySessionRecovery(context, preflight!.manifest, preflight?.ready ? preflight.snapshot : undefined);
 		reasons = gate(context,!preflight?.ready);
 		if (preflight?.ready) {
 			if (history || sessionRecovery) {
@@ -2748,7 +2812,7 @@ async function apply(context: Context): Promise<void> {
 			const preflight = preparation(context, cache.manifest);
 			startStage(context, "recovery evidence");
 			const history = await historyReceiptVerifier(context, preflight.manifest);
-			sessionRecovery = await prepareDeploySessionRecovery(context, preflight.manifest);
+			sessionRecovery = await prepareDeploySessionRecovery(context, preflight.manifest, preflight.ready ? preflight.snapshot : undefined);
 			if (!preflight.ready) {
 				admitWrite(true);
 				startStage(context, "preflight measurement");
@@ -2820,7 +2884,9 @@ async function apply(context: Context): Promise<void> {
 				try { appendFileSync(context.log, `\n--- deploy watch ---\n${readFileSync(watchFile, "utf8").slice(-256 * 1024)}\n--- end ---\n`); } catch { /* best effort */ }
 			}
 			readImageCaches(context);
-			verifyOrdinaryDeployment(context, deployedReleaseRevision(context));
+			const deployedRevision = deployedReleaseRevision(context);
+			verifyOrdinaryDeployment(context, deployedRevision);
+			sessionRecovery?.confirmAdoption(deployedRevision);
 			context.receipt.revisionAfter = deployedReleaseRevision(context);
 		}
 	} catch (error) {
@@ -2846,6 +2912,12 @@ async function confirmSessionRecoveryReadback(context: Context, requireRestored 
 			const namespace = context.lane!.namespace;
 			const { confirmLiveSdkSessionRecovery } = await import("./session-compute-recovery.ts");
 			if (createHash("sha256").update(deployed).digest("hex") === recovery.manifestSha256) {
+				const lane = context.lane!;
+				const values = JSON.parse(capture(context, "helm", ["get", "values", lane.release, "-n", lane.helmHistoryNamespace ?? namespace,
+					"--revision", String(latest.revision), "-o", "json"], { secret: true }));
+				if (typeof values.deploymentPreflightResults !== "string" ||
+					createHash("sha256").update(values.deploymentPreflightResults).digest("hex") !== recovery.archiveSha256)
+					throw new Error("SESSION_RECOVERY_ARCHIVE_DRIFT");
 				confirmLiveSdkSessionRecovery(deployed, namespace, args =>
 					capture(context, "kubectl", ["--request-timeout=30s", "-n", namespace, ...args], { secret: true }),
 					context.recoveryPlatformAdmissionSha256);

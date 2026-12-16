@@ -72,10 +72,13 @@ const immutableDigest = /^sha256:[a-f0-9]{64}$/u;
 type WorkerTemplateBinding = {
 	templateId: string; imageDigest: string; imageRepository: string; driver: string; protocol: string; transport?: string;
 };
+type CodexBindingInspection =
+	| { fields: "transport"; inspect: (imageDigest: string, transport: string | undefined) => void }
+	| { fields: "complete"; inspect: (binding: WorkerTemplateBinding) => void };
 
 /** Read the actual consumer's literal bindings without executing deployment configuration. */
 function templateDigests(configuration: string, component: "api" | "worker",
-	inspectCodexBinding?: (binding: WorkerTemplateBinding) => void) {
+	codexBindingInspection?: CodexBindingInspection) {
 	const invalid = "CONFIG_TEMPLATE_DIGEST_MISMATCH";
 	const { diagnostics } = ts.transpileModule(configuration, {
 		fileName: "configuration.mjs",
@@ -302,20 +305,25 @@ function templateDigests(configuration: string, component: "api" | "worker",
 		assert(!values.has(digest.text), invalid);
 		values.add(digest.text);
 		digests.set(template.text, values);
-		if (inspectCodexBinding && template.text === "codex") {
+		if (codexBindingInspection && template.text === "codex") {
 			const readText = (entry: ts.ObjectLiteralElementLike) => {
 				const value = resolve(initializer(entry), locals);
 				assert(ts.isStringLiteralLike(value), invalid);
 				return value.text;
 			};
-			const transport = property(binding, "transport", true, false);
-			assert(ts.isObjectLiteralExpression(binding) && binding.properties.length === (transport ? 6 : 5), invalid);
-			inspectCodexBinding({
+			const transportField = property(binding, "transport", true, false);
+			const transport = transportField && readText(transportField);
+			if (codexBindingInspection.fields === "transport") {
+				codexBindingInspection.inspect(digest.text, transport);
+				continue;
+			}
+			assert(ts.isObjectLiteralExpression(binding) && binding.properties.length === (transportField ? 6 : 5), invalid);
+			codexBindingInspection.inspect({
 				templateId: template.text, imageDigest: digest.text,
 				imageRepository: readText(property(binding, "imageRepository", true)),
 				driver: readText(property(binding, "driver", true)),
 				protocol: readText(property(binding, "protocol", true)),
-				...(transport && { transport: readText(transport) }),
+				...(transportField && { transport }),
 			});
 		}
 	}
@@ -334,9 +342,18 @@ function templateDigests(configuration: string, component: "api" | "worker",
 	return digests;
 }
 
+/** Read the Worker template identities from the mounted module, without executing it. */
+export function workerConfigurationRecoveryBindings(configuration: string) {
+	const codexTransports = new Map<string, string | undefined>();
+	const templateImages = templateDigests(configuration, "worker", {
+		fields: "transport", inspect: (imageDigest, transport) => codexTransports.set(imageDigest, transport),
+	});
+	return { codexTransports, templateImages };
+}
+
 export function readCodexWorkerTemplateBindings(configuration: string) {
 	const bindings: WorkerTemplateBinding[] = [];
-	templateDigests(configuration, "worker", binding => bindings.push(binding));
+	templateDigests(configuration, "worker", { fields: "complete", inspect: binding => bindings.push(binding) });
 	return bindings;
 }
 
