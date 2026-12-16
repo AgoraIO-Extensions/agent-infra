@@ -15,9 +15,12 @@ on:
       command:
         description: Preview action
         type: choice
-        options: [status, prepare-namespace, deploy, sample-browser-source, accept, destroy]
+        options: [status, prepare-namespace, deploy, sample-browser-source, cleanup-browser-source, accept, destroy]
         default: status
         required: true
+      original_sampling_attempt:
+        description: Completed source sampling run/attempt for cleanup only
+        type: string
       pi_checkpoint_sample_sha256:
         description: Approved p1 Pi checkpoint sample SHA-256 for a first accept attempt
         type: string
@@ -206,7 +209,7 @@ jobs:
       !cancelled() && github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected && contains(fromJSON('["p1","p2","p3","p4","p5"]'), inputs.slot || 'p1') &&
       (((inputs.command == 'deploy' || inputs.command == 'sample-browser-source') && needs.prepare.result == 'success' && needs.candidate.result == 'success' && needs.namespace_source.result == 'skipped') ||
       (inputs.command == 'prepare-namespace' && needs.namespace_source.result == 'success' && needs.prepare.result == 'skipped' && needs.candidate.result == 'skipped') ||
-      ((inputs.command == 'destroy' || inputs.command == 'accept') && needs.prepare.result == 'skipped' && needs.candidate.result == 'skipped' && needs.namespace_source.result == 'skipped'))
+      ((inputs.command == 'destroy' || inputs.command == 'accept' || inputs.command == 'cleanup-browser-source') && needs.prepare.result == 'skipped' && needs.candidate.result == 'skipped' && needs.namespace_source.result == 'skipped'))
     uses: ./.github/workflows/preview-writer.yml
     with:
       release: ${{ needs.prepare.outputs.release }}

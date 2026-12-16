@@ -177,15 +177,19 @@ export async function samplePreviewBrowserSources({ slot, app, release, executor
 	checkInstallation();
 	requirePreviewSourceAdmission(kube, selected, namespace);
 	if (run.attempt !== "1") {
-		if (local.items.length > 0) recoverPreviewSourcePlacement({
-			resources: local.items, placements: templates.map(placementFor), operation: operationFor(""),
-			kube, checkCurrent: checkInstallation, journal,
-			readOriginal(attempt) {
-				assert(completedAttempt(run.runId, attempt, external?.execute, selected, false, false, "sample-browser-source"),
-					"PREVIEW_SOURCE_OPERATION_UNCONFIRMED");
-				return readPreviewSourceRunRecords(selected, run.runId, attempt, kube);
-			},
-		});
+		if (local.items.length > 0) {
+			const previous = new Set(local.items.map((item: any) => item.metadata?.annotations?.["agent-infra.agora.io/source-sample-attempt"]));
+			const [attempt] = previous;
+			assert(previous.size === 1 && typeof attempt === "string" && /^[1-9]\d{0,8}$/u.test(attempt) &&
+				Number(attempt) < Number(run.attempt) &&
+				completedAttempt(run.runId, attempt, external?.execute, selected, false, false, "sample-browser-source"),
+				"PREVIEW_SOURCE_OPERATION_UNCONFIRMED");
+			recoverPreviewSourcePlacement({ resources: local.items, placements: templates.map(placementFor),
+				operation: { run: run.runId, attempt, namespaceUid: identity.namespaceUid, installationId: identity.installationId }, sourceCommit: sourceSha, namespace,
+				kube, checkCurrent: checkInstallation, journal,
+				records: readPreviewSourceRunRecords(selected, run.runId, attempt, kube, undefined, true),
+			});
+		}
 		journal({ phase: "sampling-rerun-observed", run: run.runId, attempt: run.attempt });
 		throw new Error("PREVIEW_SOURCE_OPERATION_UNCONFIRMED");
 	}

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import {
 	mkdirSync,
@@ -16,7 +16,7 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { createSecureContext } from "node:tls";
 import { promisify } from "node:util";
-import { gzipSync } from "node:zlib";
+import { gunzipSync, gzipSync } from "node:zlib";
 import { eciPlacementFieldsV1 } from "../deploy/ack/networkpolicy-enforcement.mjs";
 import { browserOperatorKeyIdentity } from "../deploy/ack/preview-browser-operator.ts";
 import { deployPreview } from "../deploy/ack/preview-deploy.ts";
@@ -284,9 +284,48 @@ function fakePlacementKube(fallback) {
 		const pod = objects.get("Pod");
 		if (args[0] === "patch") {
 			assert.equal(pod.spec.schedulingGates.length, 1);
-			assert.equal(JSON.parse(raw)[0].value, "uid-Pod");
-			assert.equal(JSON.parse(raw)[1].value, "1");
+			const patchFile = args
+				.find((arg) => arg.startsWith("--patch-file="))
+				.split("=")[1];
+			assert.deepEqual(
+				JSON.parse(
+					execFileSync(
+						process.execPath,
+						[
+							"-e",
+							'process.stdout.write(require("node:fs").readFileSync(process.argv[1]))',
+							patchFile,
+						],
+						{ input: raw, stdio: ["pipe", "pipe", "pipe"] },
+					),
+				),
+				[
+					{ op: "test", path: "/metadata/uid", value: "uid-Pod" },
+					{ op: "test", path: "/metadata/resourceVersion", value: "1" },
+					{ op: "remove", path: "/spec/schedulingGates/0" },
+				],
+			);
+			if (process.env.PREVIEW_TEST_KUBECTL) {
+				const path = join(dirname(patchFile), "fixture-pod.json");
+				writeFileSync(path, JSON.stringify(pod));
+				const output = execFileSync(
+					process.env.PREVIEW_TEST_KUBECTL,
+					[
+						"patch",
+						"--local",
+						"-f",
+						path,
+						"--type=json",
+						"--patch-file=" + patchFile,
+						"-o",
+						"json",
+					],
+					{ input: raw, stdio: ["pipe", "pipe", "pipe"] },
+				);
+				assert.deepEqual(JSON.parse(output).spec.schedulingGates, []);
+			}
 			pod.spec.schedulingGates = [];
+			pod.metadata.resourceVersion = "2";
 			return "";
 		}
 		if (args[0] === "wait") {
@@ -434,6 +473,49 @@ test("creates the guarded candidate, reads its exact running layout and cleans i
 	]);
 });
 
+test("a failed patch and a drifted release readback both stop candidate sampling", () => {
+	for (const drift of ["error-after-write", "unreleased", "replacement"]) {
+		const { objects, requests, kube } = fakePlacementKube((args) => {
+			if (args[0] !== "patch") return;
+			const pod = objects.get("Pod");
+			if (drift === "unreleased") return "";
+			pod.spec.schedulingGates = [];
+			pod.metadata.resourceVersion = "2";
+			if (drift === "error-after-write") throw new Error("patch response lost");
+			pod.metadata.uid = "replacement";
+			return "";
+		});
+		assert.throws(
+			() =>
+				samplePreviewPlacement(
+					placement,
+					{
+						origin: target.origin,
+						token: "fixture",
+						family: 4,
+						address: "8.8.4.4",
+					},
+					{
+						run: target.run,
+						attempt: "1",
+						namespaceUid: "target-uid",
+						installationId: "install-uid",
+						expiresAt: new Date(Date.now() + 100_000).toISOString(),
+					},
+					kube,
+					() => {},
+					() => {},
+				),
+			/PREVIEW_SOURCE_OPERATION_UNCONFIRMED/u,
+		);
+		assert.equal(objects.size, 3);
+		assert.ok(requests.includes("patch"));
+		assert.ok(
+			!requests.some((action) => ["wait", "logs", "delete"].includes(action)),
+		);
+	}
+});
+
 test("a completed attempt can only clean a gated Pod or a reverified terminal layout with original UIDs", () => {
 	const operation = {
 		run: target.run,
@@ -453,7 +535,13 @@ test("a completed attempt can only clean a gated Pod or a reverified terminal la
 		family: 4,
 		address: "8.8.4.4",
 	};
-	for (const state of ["gated", "first-read", "terminal"]) {
+	for (const state of [
+		"gated",
+		"first-read",
+		"release-intent",
+		"terminal",
+		"terminal-drift",
+	]) {
 		let lookupFailed = false;
 		const { objects, requests, kube } = fakePlacementKube((args) => {
 			if (
@@ -481,9 +569,15 @@ test("a completed attempt can only clean a gated Pod or a reverified terminal la
 						if (state === "gated" && entry.kind === "Pod")
 							throw new Error("interrupted");
 						if (
-							state === "terminal" &&
+							state === "release-intent" &&
+							entry.phase === "placement-release-intent"
+						)
+							throw new Error("interrupted");
+						if (
+							state.startsWith("terminal") &&
 							entry.phase === "placement-delete-intent"
 						) {
+							if (state === "terminal") throw new Error("interrupted");
 							const policy = objects.get("NetworkPolicy");
 							policy.metadata.resourceVersion = "99";
 							policy.spec.egress = [];
@@ -497,14 +591,21 @@ test("a completed attempt can only clean a gated Pod or a reverified terminal la
 			recoverPreviewSourcePlacement({
 				resources: [...objects.values()],
 				placements: [placement],
-				operation: { ...operation, attempt: "2" },
+				operation: {
+					run: operation.run,
+					attempt: operation.attempt,
+					namespaceUid: operation.namespaceUid,
+					installationId: operation.installationId,
+				},
+				sourceCommit: placement.sourceCommit,
+				namespace: placement.namespace,
 				kube,
 				checkCurrent() {},
 				journal() {},
-				readOriginal: () => records,
+				records,
 			});
 		assert.throws(() => recover([]), /PREVIEW_SOURCE_OPERATION_UNCONFIRMED/u);
-		if (state === "terminal") {
+		if (state === "terminal-drift") {
 			assert.throws(
 				() => recover(recorded),
 				/PREVIEW_SOURCE_OPERATION_UNCONFIRMED/u,
@@ -512,7 +613,7 @@ test("a completed attempt can only clean a gated Pod or a reverified terminal la
 			assert.equal(objects.has("NetworkPolicy"), true);
 			continue;
 		}
-		assert.ok(!requests.includes("patch"));
+		assert.equal(requests.includes("patch"), state === "terminal");
 		const pod = objects.get("Pod");
 		assert.deepEqual(
 			recorded.find((entry) => entry.kind === "Pod"),
@@ -534,6 +635,392 @@ test("a completed attempt can only clean a gated Pod or a reverified terminal la
 		assert.equal(objects.size, 0);
 		assert.equal(requests.filter((action) => action === "create").length, 3);
 	}
+});
+
+test("the protected cleanup CLI uses the ended frozen attempt and resumes an interrupted delete", (t) => {
+	const command = "cleanup-browser-source";
+	const material = publisher(t, "p2", command);
+	const namespace = placement.namespace;
+	const clusterUid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+	const namespaceUid = "12345678-1234-1234-1234-123456789abc";
+	const installationId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+	const operation = {
+		run: "41",
+		attempt: "1",
+		namespaceUid,
+		installationId,
+		expiresAt: new Date(Date.now() + 90_000).toISOString(),
+	};
+	const historicalExecutor = "d".repeat(40);
+	const binding = bindPreviewSourceSample(
+		{ ...target, run: operation.run, attempt: operation.attempt },
+		{ kind: "sandbox", template: "claude", family: 4 },
+		new Date(),
+		Date.parse(operation.expiresAt),
+		"8.8.4.4",
+	);
+	const probe = {
+		origin: target.origin,
+		token: binding.token,
+		family: 4,
+		address: "8.8.4.4",
+	};
+	const history = {
+		status: "completed",
+		conclusion: "failure",
+		id: 41,
+		run_attempt: 1,
+		head_sha: historicalExecutor,
+		repository: { full_name: "AgoraIO-Extensions/agent-infra" },
+		head_repository: { full_name: "AgoraIO-Extensions/agent-infra" },
+		path: ".github/workflows/deploy-preview.yml",
+		event: "workflow_dispatch",
+		head_branch: "main",
+		display_title: "deploy-preview | p2 | sample-browser-source",
+	};
+	const records = [
+		{
+			phase: "sampling-binding",
+			slot: "p2",
+			namespace,
+			clusterUid,
+			namespaceUid,
+			installationId,
+			run: operation.run,
+			attempt: operation.attempt,
+			executor: historicalExecutor,
+			sourceSha: placement.sourceCommit,
+			origin: target.origin,
+		},
+		{ phase: "sample-challenge", binding },
+	];
+	const original = fakePlacementKube();
+	assert.throws(
+		() =>
+			samplePreviewPlacement(
+				placement,
+				probe,
+				operation,
+				original.kube,
+				() => {},
+				(entry) => {
+					records.push(entry);
+					if (entry.phase === "placement-release-intent")
+						throw Error("fixture interruption");
+				},
+			),
+		/fixture interruption/u,
+	);
+
+	writeFileSync(
+		material.file(".secrets/p2/material/installation.json"),
+		JSON.stringify({
+			schemaVersion: 1,
+			environment: "p2",
+			namespace,
+			namespaceUid,
+			installationId,
+		}),
+	);
+	const lane = material.file("environments/p2/lane.json");
+	writeFileSync(
+		lane,
+		JSON.stringify({
+			...JSON.parse(readFileSync(lane)),
+			release: "agent-infra",
+		}),
+	);
+	material.commit();
+	writeFileSync(
+		material.event,
+		JSON.stringify({
+			inputs: { command, slot: "p2", original_sampling_attempt: "41/1" },
+		}),
+	);
+	const env = {
+		...material.env,
+		GITHUB_SHA: executor,
+		RUNNER_ENVIRONMENT: "self-hosted",
+		GH_TOKEN: "fixture",
+	};
+	const bin = env.PATH.split(":")[0];
+	const fixture = join(material.dir, "cleanup-fixture.json");
+	const observed = join(material.dir, "cleanup-requests");
+	const receipts = join(material.dir, "cleanup-receipts");
+	const install = (name, body) =>
+		writeFileSync(join(bin, name), "#!" + process.execPath + "\n" + body, {
+			mode: 0o700,
+		});
+	install(
+		"gh",
+		String.raw`
+		const fs = require("node:fs");
+		const args = process.argv.slice(2);
+		require("node:assert/strict").deepEqual(args, ["api", "--hostname", "github.com",
+			"repos/AgoraIO-Extensions/agent-infra/actions/runs/41/attempts/1"]);
+		fs.appendFileSync(${JSON.stringify(observed)}, "original-attempt\n");
+		process.stdout.write(JSON.stringify(JSON.parse(fs.readFileSync(${JSON.stringify(fixture)})).history));
+	`,
+	);
+	install("pnpm", "process.exit(0)");
+	const materialKubectl = readFileSync(join(bin, "kubectl"), "utf8");
+	install(
+		"material-kubectl",
+		materialKubectl.slice(materialKubectl.indexOf("\n") + 1),
+	);
+	install(
+		"kubectl",
+		String.raw`
+		const fs = require("node:fs"), assert = require("node:assert/strict");
+		const filename = ${JSON.stringify(fixture)};
+		const args = process.argv.slice(2);
+		if (args.includes("p2-input-source") || args.includes("p2-deploy-input")) {
+			const run = require("node:child_process").spawnSync(${JSON.stringify(join(bin, "material-kubectl"))}, args, {stdio:"inherit"});
+			process.exit(run.status ?? 1);
+		}
+		const state = JSON.parse(fs.readFileSync(filename));
+		const [action, kind, name] = args.slice(3);
+		const output = value => process.stdout.write(JSON.stringify(value));
+		const note = value => fs.appendFileSync(${JSON.stringify(observed)}, value + "\n");
+		note([action, kind, name].join(" "));
+		if (action === "auth") return process.stdout.write("yes");
+		if (action === "create") {
+			const saved = JSON.parse(fs.readFileSync(0));
+			assert.equal(saved.kind, "Secret");
+			assert.equal(saved.metadata.namespace, ${JSON.stringify(namespace + "-logs")});
+			return fs.appendFileSync(${JSON.stringify(receipts)}, JSON.stringify(saved) + "\n");
+		}
+		if (action === "get") {
+			if (kind === "namespace" && name === "kube-system") return process.stdout.write(${JSON.stringify(clusterUid)});
+			if (kind === "namespace" && name === ${JSON.stringify(namespace)}) return output({metadata: {
+				name, uid: ${JSON.stringify(namespaceUid)}, labels: {
+					"agent-infra.agora.io/environment": "p2", "agent-infra.agora.io/preview-status": "ready",
+					"agent-infra.agora.io/bootstrap-id": ${JSON.stringify(installationId)}
+				}}});
+			if (kind === "secret") {
+				assert.match(name, /^preview-log-41-1-[1-5]$/);
+				assert.ok(args.includes(${JSON.stringify(namespace + "-logs")}));
+				if (state.log.metadata.name === name) output(state.log);
+				return;
+			}
+			if (kind === "pods,configmaps,networkpolicies") return output({items:Object.values(state.objects)});
+			if (kind === "networkpolicy" && name === "-n") return output({items:[state.objects.NetworkPolicy].filter(Boolean)});
+			const object = Object.values(state.objects).find(item => item.kind.toLowerCase() === kind && item.metadata.name === name);
+			if (object) output(object);
+			return;
+		}
+		assert.equal(action, "delete");
+		assert.equal(kind, "--raw");
+		const item = {pods:"Pod", configmaps:"ConfigMap", networkpolicies:"NetworkPolicy"}[name.split("/").at(-2)];
+		const current = state.objects[item];
+		assert.equal(name.split("/").at(-1), current.metadata.name);
+		assert.deepEqual(JSON.parse(fs.readFileSync(0)).preconditions, {
+			uid: current.metadata.uid, resourceVersion: current.metadata.resourceVersion
+		});
+		if (item === state.interruptAt) process.exit(1);
+		delete state.objects[item];
+		fs.writeFileSync(filename, JSON.stringify(state));
+	`,
+	);
+	const { commit } = publishInputs(env);
+	const archive = JSON.parse(readFileSync(material.secretFile)).data[
+		"inputs.gz"
+	];
+	assert.deepEqual(
+		Object.keys(JSON.parse(gunzipSync(Buffer.from(archive, "base64")))).sort(),
+		[".secrets/p2/material/installation.json", "environments/p2/lane.json"],
+	);
+	const run = (attempt) =>
+		spawnSync(process.execPath, ["deploy/ack/preview-deploy.ts"], {
+			env: { ...env, PREVIEW_PRIVATE_SHA: commit, GITHUB_RUN_ATTEMPT: attempt },
+			encoding: "utf8",
+		});
+	const state = (alterRecords = (rows) => rows) => ({
+		objects: Object.fromEntries(structuredClone([...original.objects])),
+		history: { ...history },
+		log: {
+			kind: "Secret",
+			immutable: true,
+			metadata: {
+				name: "preview-log-41-1-1",
+				namespace: namespace + "-logs",
+				uid: "protected-log",
+				labels: { "agent-infra.agora.io/preview-log": "p2" },
+			},
+			data: {
+				"output.log.gz": gzipSync(
+					"sample-browser-source p2\n" +
+						alterRecords(structuredClone(records))
+							.map((row) => JSON.stringify(row))
+							.join("\n") +
+						"\n",
+				).toString("base64"),
+			},
+		},
+	});
+	const assertRejected = (name, rejected) => {
+		writeFileSync(fixture, JSON.stringify(rejected));
+		writeFileSync(observed, "");
+		const result = run("2");
+		assert.equal(result.status, 1, name + " " + result.stdout);
+		assert.doesNotMatch(readFileSync(observed, "utf8"), /^delete /mu, name);
+	};
+	const active = state();
+	active.history.status = "in_progress";
+	assertRejected("active original attempt", active);
+	const changedExecutor = state();
+	changedExecutor.history.head_sha = executor;
+	assertRejected("other frozen executor", changedExecutor);
+	assertRejected(
+		"duplicate protected release intent",
+		state((rows) => [...rows, rows.at(-1)]),
+	);
+	assertRejected(
+		"missing placement log",
+		state((rows) => rows.filter((row) => row.phase !== "placement-starting")),
+	);
+	for (const [label, mutate] of [
+		[
+			"UID",
+			(objects) => {
+				objects.Pod.metadata.uid = "replacement";
+			},
+		],
+		[
+			"RV",
+			(objects) => {
+				objects.Pod.metadata.resourceVersion = "2";
+			},
+		],
+		[
+			"name",
+			(objects) => {
+				objects.ConfigMap.metadata.name = "preview-source-" + "f".repeat(32);
+			},
+		],
+		[
+			"source",
+			(objects) => {
+				objects.Pod.metadata.annotations[
+					"agent-infra.agora.io/source-sample-source"
+				] = executor;
+			},
+		],
+		[
+			"run",
+			(objects) => {
+				objects.Pod.metadata.annotations[
+					"agent-infra.agora.io/source-sample-run"
+				] = "40";
+			},
+		],
+		[
+			"attempt",
+			(objects) => {
+				objects.Pod.metadata.annotations[
+					"agent-infra.agora.io/source-sample-attempt"
+				] = "2";
+			},
+		],
+		[
+			"installation",
+			(objects) => {
+				objects.Pod.metadata.annotations[
+					"agent-infra.agora.io/source-sample-installation-id"
+				] = "foreign";
+			},
+		],
+		[
+			"namespace",
+			(objects) => {
+				objects.Pod.metadata.namespace = "foreign";
+			},
+		],
+		[
+			"gates",
+			(objects) => {
+				objects.Pod.spec.schedulingGates = [];
+			},
+		],
+		[
+			"node",
+			(objects) => {
+				objects.Pod.spec.nodeName = "fixture-node";
+			},
+		],
+		[
+			"containers",
+			(objects) => {
+				objects.Pod.status = { initContainerStatuses: [{ name: "injected" }] };
+			},
+		],
+		[
+			"policy",
+			(objects) => {
+				objects.NetworkPolicy.metadata.resourceVersion = "2";
+				objects.NetworkPolicy.spec.egress = [];
+			},
+		],
+		[
+			"manifest",
+			(objects) => {
+				objects.ConfigMap.metadata.resourceVersion = "2";
+				objects.ConfigMap.data["probe.json"] = "{}";
+			},
+		],
+	]) {
+		const rejected = state();
+		mutate(rejected.objects);
+		assertRejected(label, rejected);
+	}
+	const pending = state();
+	pending.interruptAt = "NetworkPolicy";
+	writeFileSync(fixture, JSON.stringify(pending));
+	writeFileSync(observed, "");
+	const first = run("2");
+	assert.equal(first.status, 1, first.stdout + first.stderr);
+	const remainder = JSON.parse(readFileSync(fixture));
+	assert.deepEqual(Object.keys(remainder.objects).sort(), [
+		"NetworkPolicy",
+		"Pod",
+	]);
+	delete remainder.interruptAt;
+	writeFileSync(fixture, JSON.stringify(remainder));
+	const retryEnv = { ...env, GITHUB_RUN_ATTEMPT: "3" };
+	publishInputs(retryEnv);
+	const retry = run("3");
+	assert.equal(retry.status, 0, retry.stdout + retry.stderr);
+	assert.deepEqual(JSON.parse(readFileSync(fixture)).objects, {});
+	const requests = readFileSync(observed, "utf8");
+	assert.match(requests, /original-attempt\nget secret preview-log-41-1-1/u);
+	assert.doesNotMatch(requests, /^(patch|wait|logs) |^create (?!-n)/mu);
+	const logs = readFileSync(receipts, "utf8")
+		.trim()
+		.split("\n")
+		.map((line) => JSON.parse(line));
+	const last = gunzipSync(
+		Buffer.from(logs.at(-1).data["output.log.gz"], "base64"),
+	).toString();
+	assert.deepEqual(
+		JSON.parse(
+			last
+				.split("\n")
+				.find((line) => line.includes("sampling-cleanup-binding")),
+		),
+		{
+			phase: "sampling-cleanup-binding",
+			slot: "p2",
+			namespace,
+			namespaceUid,
+			executor,
+			runId: "42",
+			attempt: "3",
+			originalRun: "41",
+			originalAttempt: "1",
+			originalExecutor: historicalExecutor,
+			sourceSha: placement.sourceCommit,
+		},
+	);
 });
 
 test("the protected sampling command uses the original release, real TLS client and candidate writer paths", async (t) => {
