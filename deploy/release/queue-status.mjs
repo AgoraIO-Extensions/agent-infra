@@ -62,20 +62,27 @@ function cancellationReasons(run, api) {
 		api(`check-runs/${check.id}/annotations?per_page=100`).map(annotation => annotation.message));
 }
 
+function attemptJobs(run, api) {
+	return api(`actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=100`, ["--paginate", "--slurp"]);
+}
+
+function firstProductionAttempt(listed, api) {
+	// A rerun can obscure an earlier attempt that actually wrote.
+	if (listed.run_attempt !== 1) return;
+	const run = api(`actions/runs/${listed.id}/attempts/1`);
+	if (run.id === listed.id && run.run_attempt === 1 && run.status === "completed" &&
+		run.repository?.full_name === "AgoraIO-Extensions/agent-infra" && run.head_repository?.full_name === run.repository.full_name &&
+		run.head_branch === "main" && run.path?.split("@")[0] === productionWorkflows[0] &&
+		run.conclusion === listed.conclusion && run.display_title === listed.display_title &&
+		run.run_started_at === listed.run_started_at && run.updated_at === listed.updated_at) return run;
+}
+
 function cancelledBeforeApply(listed, api) {
-	// A rerun can obscure an earlier attempt that actually wrote. Without a
-	// complete first-attempt job list and a native replacement reason, wait.
-	if (listed.conclusion !== "cancelled" || listed.run_attempt !== 1) return false;
+	if (listed.conclusion !== "cancelled") return false;
 	try {
-		const run = api(`actions/runs/${listed.id}/attempts/1`);
-		if (run.id !== listed.id || run.run_attempt !== 1 || run.status !== "completed" ||
-			run.repository?.full_name !== "AgoraIO-Extensions/agent-infra" || run.head_repository?.full_name !== run.repository.full_name ||
-			run.head_branch !== "main" || run.path?.split("@")[0] !== productionWorkflows[0] ||
-			run.conclusion !== "cancelled" || run.display_title !== listed.display_title ||
-			run.updated_at !== listed.updated_at || !run.check_suite_id ||
-			queueState(run, cancellationReasons(run, api)) !== "superseded") return false;
-		const jobs = completeListing(api(`actions/runs/${listed.id}/attempts/1/jobs?per_page=100`,
-			["--paginate", "--slurp"]), "jobs", "Cancelled attempt jobs unavailable");
+		const run = firstProductionAttempt(listed, api);
+		if (!run?.check_suite_id || queueState(run, cancellationReasons(run, api)) !== "superseded") return false;
+		const jobs = completeListing(attemptJobs(run, api), "jobs", "Cancelled attempt jobs unavailable");
 		return jobs.filter(job => job.name === "Apply").every(job => {
 			if (job.conclusion === "skipped") return true;
 			if (job.conclusion !== "cancelled" || !Array.isArray(job.steps)) return false;
@@ -84,6 +91,21 @@ function cancelledBeforeApply(listed, api) {
 			return action.length === 1 && (action[0].conclusion === "skipped" ||
 				(action[0].conclusion === "cancelled" && !action[0].started_at));
 		});
+	} catch {
+		return false;
+	}
+}
+
+function failedBeforeApply(listed, api, pages) {
+	if (listed.conclusion !== "failure" || listed.display_title !== "workflow_dispatch | deploy-production | deploy") return false;
+	if (!(Date.parse(listed.run_started_at) <= Date.parse(listed.updated_at))) return false;
+	try {
+		const run = firstProductionAttempt(listed, api);
+		if (run?.event !== "workflow_dispatch") return false;
+		const jobs = completeListing(pages ?? attemptJobs(run, api), "jobs", "Failed attempt jobs unavailable");
+		return jobs.length === 4 && jobs.every(job => job.status === "completed") &&
+			["Plan", "candidate", "Approve", "Apply"].every(name =>
+				jobs.filter(job => job.name === name && job.conclusion === (name === "Plan" ? "failure" : "skipped")).length === 1);
 	} catch {
 		return false;
 	}
@@ -136,9 +158,8 @@ function targetRuns(target, workflowRuns, api) {
 	return [...mainRuns("maintain-agent-volumes.yml", api).filter(activeVolumeApply), ...runs];
 }
 
-function failureDetail(run, api, logs) {
-	const pages = api(`actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=100`, ["--paginate", "--slurp"]);
-	const jobs = pages.flatMap((page) => page.jobs);
+function failureDetail(pages, logs) {
+	const jobs = Array.isArray(pages) ? pages.flatMap((page) => page?.jobs ?? []) : [];
 	const job = jobs.find((item) => item.conclusion === "failure");
 	if (!job) return { job: null, step: null, codes: [], stepCodes: null };
 	const step = job.steps?.find((item) => item.conclusion === "failure")?.name ?? null;
@@ -336,15 +357,25 @@ export function targetStatus(target, { api = github, logs = (id) => ghText(`acti
 	const active = runs
 		.filter((run) => run.status !== "completed")
 		.map((run) => ({ run: run.id, command: run.display_title.split(" | ").at(-1), state: queueState(run), minutes: Math.round((now - Date.parse(run.created_at)) / 60_000) }));
-	const last = runs.find((run) => run.status === "completed" && !/ \| accept$/.test(run.display_title));
-	const versionCommand = target === "production" ? / \| (deploy|rollback)$/ : / \| deploy$/;
-	const versionWrites = runs.filter((run) => run.status === "completed" && run.conclusion === "success" && versionCommand.test(run.display_title));
-	const lastVersionWrite = target === "production" ? latestProductionVersionWrite(versionWrites) : versionWrites[0];
 	const nonWriters = new Map();
 	const noApply = run => {
 		if (!nonWriters.has(run.id)) nonWriters.set(run.id, cancelledBeforeApply(run, api));
 		return nonWriters.get(run.id);
 	};
+	const terminal = runs.filter(run => run.status === "completed" && !/ \| accept$/.test(run.display_title));
+	// Run creation order is useful for previews. A production rerun can be
+	// older by creation, yet supersede a failure in actual execution order.
+	const last = target === "production"
+		? latestProductionVersionWrite(terminal) ?? terminal.find(run => run.conclusion === "failure") ?? terminal[0]
+		: terminal[0];
+	// A native replacement that never reached Apply cannot settle an earlier failure.
+	const lastEffective = target === "production" && last?.conclusion === "cancelled" &&
+		terminal.some(run => run.conclusion === "failure") && noApply(last)
+		? latestProductionVersionWrite(terminal.filter(run => !noApply(run))) ?? terminal.find(run => run.conclusion === "failure")
+		: last;
+	const versionCommand = target === "production" ? / \| (deploy|rollback)$/ : / \| deploy$/;
+	const versionWrites = runs.filter((run) => run.status === "completed" && run.conclusion === "success" && versionCommand.test(run.display_title));
+	const lastVersionWrite = target === "production" ? latestProductionVersionWrite(versionWrites) : versionWrites[0];
 	const versionReadback = target === "production" ? productionVersionReadback(runs, lastVersionWrite, versionWrites.length > 0, noApply) : null;
 	const destroy = target === "production" ? null : previewDestroy(runs);
 	const findings = [];
@@ -358,8 +389,10 @@ export function targetStatus(target, { api = github, logs = (id) => ghText(`acti
 		} else add("running", `运行 ${item.run}（${item.command}）进行中，已 ${item.minutes} 分钟。`, "github", "等待结束。运行中不要触发、取消或重跑。");
 	}
 	let failure = null;
-	if (last && last.conclusion === "failure") {
-		failure = { run: last.id, attempt: last.run_attempt, ...failureDetail(last, api, logs) };
+	let failurePages;
+	if (lastEffective?.conclusion === "failure") {
+		failurePages = attemptJobs(lastEffective, api);
+		failure = { run: lastEffective.id, attempt: lastEffective.run_attempt, ...failureDetail(failurePages, logs) };
 		const register = `state.mjs blocker open deploy-${target} --agent releaser`;
 		const issueRegistration = `带 Issue 的派单用 \`${register} --issue <派单 Issue>\` 登记。`;
 		const registration = target === "production"
@@ -367,7 +400,7 @@ export function targetStatus(target, { api = github, logs = (id) => ghText(`acti
 			: issueRegistration;
 		add(
 			"chain-failed",
-			`最近一次写入 ${last.id}${last.run_attempt > 1 ? `（第 ${last.run_attempt} 次运行）` : ""} 失败在「${failure.job ?? "未知 job"} / ${failure.step ?? "未知步骤"}」${failure.codes.length ? `，错误码 ${failure.codes.join("、")}` : ""}${failure.stepCodes ? `，步骤错误码 ${failure.stepCodes.join("、") || "none"}` : ""}。`,
+			`${lastEffective === last ? "最近一次写入" : "待排查的写入"} ${lastEffective.id}${lastEffective.run_attempt > 1 ? `（第 ${lastEffective.run_attempt} 次运行）` : ""} 失败在「${failure.job ?? "未知 job"} / ${failure.step ?? "未知步骤"}」${failure.codes.length ? `，错误码 ${failure.codes.join("、")}` : ""}${failure.stepCodes ? `，步骤错误码 ${failure.stepCodes.join("、") || "none"}` : ""}。`,
 			"releaser",
 			`${registration} 按 release 第 3 步和错误码排查。不要反复重跑。`,
 		);
@@ -387,15 +420,26 @@ export function targetStatus(target, { api = github, logs = (id) => ghText(`acti
 	}
 	const status = active.some((item) => item.state !== "queued") ? "running" : active.length ? "queued" : failure ? "chain-failed" : "idle";
 	const deployed = versionReadback ?? destroy ?? deployedSource(target, lastVersionWrite, { reader: () => receipts ?? defaultReader(), api, logs });
-	const settledWrite = target === "production" && status === "idle" && lastVersionWrite && (!versionReadback || versionReadback.rollback) &&
-		runs.every(run => {
-			if (!versionCommand.test(run.display_title) || run.conclusion === "success") return true;
-			if (Date.parse(run.updated_at) < Date.parse(lastVersionWrite.run_started_at)) return true;
-			return noApply(run);
-		})
-		? { run: lastVersionWrite.id, attempt: lastVersionWrite.run_attempt,
-			command: lastVersionWrite.display_title.endsWith(" | rollback") ? "rollback" : "deploy" }
-		: null;
+	let settledWrite = null;
+	if (target === "production" && active.length === 0 && lastVersionWrite && (!versionReadback || versionReadback.rollback)) {
+		const baselineStart = Date.parse(lastVersionWrite.run_started_at);
+		const baselineEnd = Date.parse(lastVersionWrite.updated_at);
+		const later = runs.filter(run => versionCommand.test(run.display_title) &&
+			run.conclusion !== "success" && !(Date.parse(run.updated_at) < baselineStart));
+		const laterFailures = later.filter(run => run.conclusion === "failure");
+		const failedPlan = failure && baselineStart <= baselineEnd && latestProductionVersionWrite(laterFailures)?.id === failure.run &&
+			laterFailures.every(run => Date.parse(run.run_started_at) > baselineEnd &&
+				failedBeforeApply(run, api, run.id === failure.run ? failurePages : undefined));
+		if (baselineStart <= baselineEnd && ((status === "idle" && laterFailures.length === 0) || failedPlan) &&
+			later.every(run => run.conclusion === "failure" || noApply(run))) {
+			settledWrite = { run: lastVersionWrite.id, attempt: lastVersionWrite.run_attempt,
+				command: lastVersionWrite.display_title.endsWith(" | rollback") ? "rollback" : "deploy",
+				startedAt: lastVersionWrite.run_started_at, endedAt: lastVersionWrite.updated_at,
+				verifyAfter: failedPlan ? lastEffective.updated_at : lastVersionWrite.updated_at };
+			if (failedPlan) failure.beforeApply = { endedAt: lastEffective.updated_at };
+		}
+	}
+
 	const verifyRuns = target === "production"
 		? workflowRuns.filter(run => run.display_title === "workflow_dispatch | deploy-production | verify")
 		: [];

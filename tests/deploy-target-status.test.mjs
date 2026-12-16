@@ -558,7 +558,14 @@ test("an unsuccessful rollback rerun can hide an earlier successful rollback", (
 	const sourceSha = "a".repeat(40);
 	const read = (production) =>
 		targetStatus("production", {
-			api: fakeApi({ production }),
+			api(path, options) {
+				if (path === "actions/runs/41/attempts/2/jobs?per_page=100")
+					return [
+						{ jobs: [{ id: 412, name: "Apply", conclusion: "failure" }] },
+					];
+				return fakeApi({ production })(path, options);
+			},
+			logs: () => "DEPLOY_SESSION_RECOVERY_READBACK_UNPROVEN",
 			receipts: {
 				read: () =>
 					JSON.stringify({ version: "v0.4.2", sourceSha, passed: true }),
@@ -577,6 +584,10 @@ test("an unsuccessful rollback rerun can hide an earlier successful rollback", (
 		assert.deepEqual(result.undeployed, []);
 		assert.ok(kinds(result).includes("status-readback:releaser"));
 	}
+	const retried = read([deploy, rollback]);
+	assert.equal(retried.status, "chain-failed");
+	assert.equal(retried.failure.attempt, 2);
+	assert.equal(retried.settledWrite, null);
 
 	const laterDeploy = completedAttempt(
 		43,

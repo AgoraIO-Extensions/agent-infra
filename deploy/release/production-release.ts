@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
+import { listBlockers } from "../../scripts/dev-agents/state.mjs";
 import type { Receipt } from "../ack/production-deploy.ts";
 import { planForMirrorPublication, validatePublicationRun } from "./image-mirror.ts";
 import { completeListing, github } from "./pr-gate-receipt.mjs";
@@ -142,8 +144,8 @@ function observation(runId: string, queue: Queue, api: typeof github, artifacts:
 	const prior = successfulRun(write.run, workflow,
 		run => run.event === "workflow_dispatch" && run.display_title === `workflow_dispatch | deploy-production | ${write.command}`, api);
 	assert(prior.run_attempt === write.attempt, "production write attempt changed");
-	const completedWrite = Date.parse(prior.updated_at);
-	if (!Number.isFinite(completedWrite)) return;
+	if (prior.run_started_at !== write.startedAt || prior.updated_at !== write.endedAt) return;
+	const completedWrite = Date.parse(write.verifyAfter);
 	const relevant = queue.verifyRuns.map(run => ({
 		run, started: Date.parse(run.run_started_at), ended: Date.parse(run.updated_at),
 	})).filter(({ ended }) => !(ended < completedWrite));
@@ -218,27 +220,48 @@ function adoptedQueue(queue: Queue, receipt: Receipt | undefined): DecisionInput
 		revision: deployed?.revision ?? receipt.sdkSessionWrite.revision } };
 }
 
+function correctedSource(queue: Queue, blockers: typeof listBlockers): string | undefined {
+	const failure = queue.failure;
+	if (!failure?.beforeApply || !queue.settledWrite) return;
+	const blocker = blockers().find(record => record.key === "deploy-production");
+	if (blocker?.status !== "located" || blocker.investigator !== "releaser" ||
+		!(Date.parse(blocker.updatedAt) > Date.parse(failure.beforeApply.endedAt))) return;
+	const corrected = /^已修正生产 Plan ([1-9]\d*)\/([1-9]\d*) ([0-9a-f]{40})。\s*\S/u.exec(blocker.conclusion ?? "");
+	if (corrected?.[1] === String(failure.run) && corrected[2] === String(failure.attempt)) return corrected[3];
+}
+
 export async function readProductionRelease(sourceSha: string, verifyRun: string, mirrorRun?: string, {
 	api = github, artifacts = previewArtifactReader(process.env, process.env.GH_TOKEN, tmpdir()),
-	cwd = process.cwd(), emergency = false,
-} = {}) {
+	cwd = process.cwd(), emergency = false, blockers = listBlockers, logs,
+}: { api?: typeof github; artifacts?: ReturnType<typeof previewArtifactReader>; cwd?: string; emergency?: boolean;
+	blockers?: typeof listBlockers; logs?: (id: number) => string } = {}) {
 	assert(sha.test(sourceSha), "expected the frozen candidate's full source SHA");
-	const queue = (): Queue => targetStatus("production", { api, receipts: artifacts });
+	const queue = (): Queue => targetStatus("production", { api, receipts: artifacts, logs });
+	const input = { sourceSha, contains: (ancestor: string, descendant: string) => contains(cwd, ancestor, descendant), emergency };
+	const inspect = (snapshot: Queue, candidate?: Candidate) => {
+		const stopped = () => productionReleaseDecision({ ...input, queue: snapshot });
+		if (snapshot.active.length || (snapshot.deployed?.rollback && !emergency)) return stopped();
+		const correction = snapshot.status === "chain-failed" ? correctedSource(snapshot, blockers) : undefined;
+		if (snapshot.status !== "idle" && !correction) return stopped();
+		const receipt = observation(verifyRun, snapshot, api, artifacts);
+		const correctedTarget = receipt?.sdkSessionWrite?.phase === "compatibility" ? receipt.sourceSha : sourceSha;
+		if (receipt && correction && correction !== correctedTarget) return stopped();
+		// The failure remains visible to the queue and patrol. Only this
+		// reviewed, proven non-writing attempt can continue through release gates.
+		const eligible = correction ? { ...snapshot, status: "idle" } : snapshot;
+		return productionReleaseDecision({ ...input, queue: adoptedQueue(eligible, receipt), receipt, candidate });
+	};
+
 	const current = queue();
-	const input = { sourceSha, queue: current, contains: (ancestor: string, descendant: string) => contains(cwd, ancestor, descendant), emergency };
-	if (current.status !== "idle" || current.active.length || (current.deployed?.rollback && !emergency))
-		return productionReleaseDecision(input);
-	const receipt = observation(verifyRun, current, api, artifacts);
-	const decision = productionReleaseDecision({ ...input, queue: adoptedQueue(current, receipt), receipt });
+	const decision = inspect(current);
 	if (!mirrorRun || decision.action !== "publication") return decision;
 	const candidate = await publication(sourceSha, mirrorRun, api, artifacts, cwd);
 	const latest = queue();
-	if (latest.status !== "idle" || latest.active.length)
-		return productionReleaseDecision({ ...input, queue: latest });
-	if (latest.settledWrite?.run !== current.settledWrite?.run || latest.settledWrite?.attempt !== current.settledWrite?.attempt ||
-		latest.deployed?.revision !== current.deployed?.revision) return hold("production-baseline-moved");
-	const confirmed = observation(verifyRun, latest, api, artifacts);
-	return productionReleaseDecision({ ...input, queue: adoptedQueue(latest, confirmed), receipt: confirmed, candidate });
+	const confirmed = inspect(latest, candidate);
+	if (confirmed.action === "investigate" || confirmed.action === "wait") return confirmed;
+	if (!isDeepStrictEqual(latest.settledWrite, current.settledWrite) ||
+		!isDeepStrictEqual(latest.deployed, current.deployed)) return hold("production-baseline-moved");
+	return confirmed;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

@@ -33,8 +33,10 @@ node scripts/dev-agents/state.mjs blocker list
 
 - `queued` 或 `running`：不触发、不取消、不重跑。给在等的 Issue 记一条
   `state.mjs log <issue> "等待 <目标> 下一次部署" --agent releaser`，交回主会话。
-- `chain-failed`：执行 `state.mjs blocker open deploy-<目标> --agent releaser --issue <派你来的 Issue>`；部署链失败由巡检通知派你的主会话。返回 `investigate: false` 说明已有人在查，登记后交回；否则进入第 3 步。
-- 派单是「Daily 生产发版 <提交>」：生产为 `idle` 时进入第 4 步，为该提交发版或续做。派单是「Daily 排查生产部署链」：进入第 3 步。
+- `chain-failed`：先检查第 3 步是否已为同一失败 attempt 记录输入修正。已有有效结论、且本次派单允许写生产时，按第 4 步重新判断。
+  其余情况执行 `state.mjs blocker open deploy-<目标> --agent releaser --issue <派你来的 Issue>`，由巡检通知派你的主会话。
+  返回 `investigate: false` 时沿用现有排查，登记后交回。首次接手时进入第 3 步。
+- 派单是「Daily 生产发版 <提交>」：生产为 `idle` 时进入第 4 步，为该提交发版或续做。派单是「Daily 排查生产部署链」：进入第 3 步记录结论并交回。
   Daily 派单没有 Issue，登记 `deploy-production` 卡点时不带 `--issue`。
 - 生产只在收到「Daily 生产发版」或写明原因的紧急修复（生产故障、安全问题、修复阻塞 Daily 发版的部署链）时部署；其他生产部署请求
   给在等的 Issue 记一条 `state.mjs log <issue> "等 Daily 发版" --agent releaser`，交回主会话。
@@ -48,7 +50,10 @@ node scripts/dev-agents/state.mjs blocker list
 1. 用 `queue-status` 给出的失败 job、步骤和错误码，在代码里找含义：`git grep -n <错误码> -- deploy .github`。Daily 发版中
    失败的是候选 tag 的发布或同步运行时，用第 4 步找到的运行编号，`gh run view <运行编号> --log-failed` 读失败的 job、步骤和错误码。
 2. 按原因处理：
-   - 输入问题（版本、Helm 提交、镜像未同步）：修正输入后回到第 4 步；
+   - 输入问题（版本、Helm 提交、镜像未同步）：修正输入后按原派单范围处理。生产 `deploy` 的首个 attempt 仅 Plan 失败、
+     且同一 attempt 的完整 jobs 证明后续 job 全部跳过时，沿用现有 `deploy-production` 卡点记录结论。
+     执行 `node scripts/dev-agents/state.mjs blocker update deploy-production located --conclusion "已修正生产 Plan <run>/<attempt> <完整目标 SHA>。<原因和实际修正>"`。
+     SHA 使用原派单冻结的合法候选，兼容已采用时使用同一 App。写权限按第 2 步核对。允许发版的派单回到第 4 步取得新的独立 Verify。
    - 需要改代码：交回主会话，写明错误码、失败位置和建议，由主会话派实现 Agent；
    - 需要人（凭据、权限、外部系统）：`state.mjs blocker update deploy-<目标> waiting --conclusion "<原因>"`，交回主会话。
    - 卡在部署目标以外的资源或入口：另登记一个带等待条件的卡点（`--wait`，见 deliver 第 5 步），交回主会话。
@@ -115,6 +120,8 @@ node scripts/dev-agents/state.mjs blocker list
 最新 Verify 在运行、失败或与 Apply 回执冲突时，等待证据。Verify 重叠时，使用这些核验都结束后另起的成功 Verify。
 旧 Apply 回执缺字段或已过期时，可用新的受保护 Verify 补读，并核对已有字段。被队列替换的部署或回滚只有在取消原因和
 首个 attempt 的完整 jobs 都能证明未执行 Apply 时才可续做。重复唤醒先查已有运行和队列。
+已查明的 Plan 输入失败需有第 3 步的修正结论，并用在该失败结束后启动的独立 Verify 确认实际采用结果。缺页、重跑遮盖前次结果或
+时序相交时继续补读。读取镜像之后再次核对队列、失败 attempt、修正结论和 Verify。
 
 ```bash
 node deploy/release/production-release.ts <冻结完整提交> <生产 Verify 运行编号> [<镜像同步运行编号>]

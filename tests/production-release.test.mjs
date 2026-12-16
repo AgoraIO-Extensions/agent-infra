@@ -9,6 +9,11 @@ import {
 	productionReleaseDecision,
 	readProductionRelease,
 } from "../deploy/release/production-release.ts";
+import {
+	listBlockers,
+	openBlocker,
+	updateBlocker,
+} from "../scripts/dev-agents/state.mjs";
 
 import {
 	createReleaseHistory,
@@ -645,5 +650,296 @@ exec /bin/cat "${metadata}"
 	assert.throws(
 		() => reader.read(21, name, "deploy-receipt.json", { allowExpired: true }),
 		/PREVIEW_ARTIFACT_INVALID/u,
+	);
+});
+
+test("production release reconciles a confirmed failed Plan and chronological adoption", async (t) => {
+	const history = createReleaseHistory(t, [
+		{ version: "v1.0.0" },
+		{ version: "v1.1.0", compatible: true },
+		{ version: "v1.2.0" },
+	]);
+	const [original, source, tomorrow] = history.commits;
+	const timestamp = (seconds) =>
+		new Date(Date.UTC(2026, 11, 16, 12, 0, seconds)).toISOString();
+	const originalReceipt = {
+		...scenario("legacy").receipt,
+		sourceSha: original,
+		run: { id: "104", attempt: "1" },
+		executor: { sha: source, dispatchSha: source, relation: "dispatch" },
+	};
+	const compatibleReceipt = {
+		...scenario("compatibility").receipt,
+		sourceSha: source,
+		run: { id: "104", attempt: "1" },
+		executor: originalReceipt.executor,
+	};
+	const release = {
+		version: compatibleReceipt.version,
+		source: {
+			sha: source,
+			releaseRun: compatibleReceipt.publication.runId,
+			attempt: compatibleReceipt.publication.attempt,
+		},
+		manifests: {
+			fixture: {
+				images: {
+					worker: {
+						repository:
+							"ghcr.io/agoraio-extensions/agent-infra/platform-worker",
+						digest: candidate.workerDigest,
+					},
+					codex: {
+						repository:
+							"ghcr.io/agoraio-extensions/agent-infra/agent-runtime-codex",
+						digest: candidate.sdkDigest,
+					},
+				},
+			},
+		},
+	};
+
+	function historyWithFailure(initial, failureOverrides = {}) {
+		const fixture = productionReleaseFixture({
+			history,
+			candidate: release,
+			initial,
+		});
+		const verify = fixture.runs.find((run) => run.id === 104);
+		verify.run_started_at = timestamp(13);
+		verify.updated_at = timestamp(14);
+		const failure = fixture.record(
+			{
+				...originalReceipt,
+				run: { id: "103", attempt: "1" },
+				command: "deploy",
+				passed: false,
+				phase: "plan",
+			},
+			{
+				created_at: timestamp(8),
+				run_started_at: timestamp(9),
+				updated_at: timestamp(10),
+				conclusion: "failure",
+				...failureOverrides,
+			},
+		);
+		const jobs = ["Plan", "candidate", "Approve", "Apply"].map(
+			(name, index) => ({
+				id: index + 1,
+				name,
+				status: "completed",
+				conclusion: name === "Plan" ? "failure" : "skipped",
+			}),
+		);
+		const originalApi = fixture.options.api;
+		let total = jobs.length;
+		fixture.options.api = (path, args) => {
+			if (path === `actions/runs/103/attempts/${failure.run_attempt}`)
+				return failure;
+			if (
+				path ===
+				`actions/runs/103/attempts/${failure.run_attempt}/jobs?per_page=100`
+			)
+				return [{ total_count: total, jobs }];
+			return originalApi(path, args);
+		};
+		fixture.options.logs = () => "";
+		return { ...fixture, verify, failure, jobs, missingPage: () => total++ };
+	}
+
+	function blockerFixture(t) {
+		const dir = mkdtempSync(join(tmpdir(), "production-plan-recovery-"));
+		t.after(() => rmSync(dir, { recursive: true, force: true }));
+		openBlocker("deploy-production", {
+			dir,
+			agent: "releaser",
+			now: new Date(timestamp(11)),
+		});
+		return {
+			read: () => listBlockers({ dir }),
+			locate(conclusion) {
+				updateBlocker("deploy-production", {
+					dir,
+					status: "located",
+					now: new Date(timestamp(12)),
+					conclusion,
+				});
+			},
+		};
+	}
+
+	await t.test(
+		"a corrected first Plan resumes only with current adoption and exact complete jobs",
+		async (t) => {
+			const fixture = historyWithFailure(originalReceipt);
+			const blocker = blockerFixture(t);
+			const read = (extra = {}) =>
+				readProductionRelease(source, "104", fixture.mirrorRun, {
+					...fixture.options,
+					blockers: blocker.read,
+					...extra,
+				});
+			assert.equal((await read()).action, "investigate");
+			assert.equal((await read({ emergency: true })).action, "investigate");
+			blocker.locate(`已修正生产 Plan 103/2 ${source}。合成候选已修正`);
+			assert.equal((await read()).action, "investigate");
+			blocker.locate(`已修正生产 Plan 103/1 ${source}。合成候选已修正`);
+			assert.equal((await read()).phase, "compatibility");
+			fixture.verify.run_started_at = timestamp(10);
+			assert.equal((await read()).action, "wait");
+			fixture.verify.run_started_at = timestamp(13);
+			fixture.jobs.at(-1).conclusion = "failure";
+			assert.equal((await read()).action, "investigate");
+			fixture.jobs.at(-1).conclusion = "skipped";
+			fixture.failure.run_attempt = 2;
+			assert.equal((await read()).action, "investigate");
+			fixture.failure.run_attempt = 1;
+			fixture.missingPage();
+			assert.equal((await read()).action, "investigate");
+		},
+	);
+
+	await t.test(
+		"a corrected activation Plan keeps the adopted App across Daily wakes",
+		async (t) => {
+			const fixture = historyWithFailure(compatibleReceipt);
+			const blocker = blockerFixture(t);
+			blocker.locate(`已修正生产 Plan 103/1 ${source}。同一 App 输入已修正`);
+			const read = (candidateSha) =>
+				readProductionRelease(candidateSha, "104", fixture.mirrorRun, {
+					...fixture.options,
+					blockers: blocker.read,
+				});
+			assert.equal((await read(source)).phase, "enabled");
+			assert.deepEqual(await read(tomorrow), {
+				action: "continue",
+				sourceSha: source,
+				version: release.version,
+				revision: 113,
+			});
+		},
+	);
+
+	await t.test(
+		"a replacement with no Apply leaves the same failure to reconcile",
+		async (t) => {
+			const fixture = historyWithFailure(originalReceipt);
+			const cancelled = fixture.record(
+				{
+					...originalReceipt,
+					run: { id: "105", attempt: "1" },
+					command: "deploy",
+					passed: false,
+					phase: "plan",
+				},
+				{
+					created_at: timestamp(10),
+					run_started_at: timestamp(11),
+					updated_at: timestamp(12),
+					conclusion: "cancelled",
+					check_suite_id: 105,
+				},
+			);
+			const readFixture = fixture.options.api;
+			let conclusion = "skipped";
+			fixture.options.api = (path, args) => {
+				if (path === "actions/runs/105/attempts/1") return cancelled;
+				if (path === "check-suites/105/check-runs?per_page=100")
+					return {
+						check_runs: [{ id: 205, output: { annotations_count: 1 } }],
+					};
+				if (path === "check-runs/205/annotations?per_page=100")
+					return [{ message: "Replaced by a newer queued request" }];
+				if (path === "actions/runs/105/attempts/1/jobs?per_page=100")
+					return [
+						{ total_count: 1, jobs: [{ id: 1, name: "Apply", conclusion }] },
+					];
+				return readFixture(path, args);
+			};
+			const blocker = blockerFixture(t);
+			const read = () =>
+				readProductionRelease(source, "104", fixture.mirrorRun, {
+					...fixture.options,
+					blockers: blocker.read,
+				});
+			assert.deepEqual(await read(), { action: "investigate", run: 103 });
+			blocker.locate(`已修正生产 Plan 103/1 ${source}。合成候选已修正`);
+			assert.equal((await read()).phase, "compatibility");
+			conclusion = "success";
+			assert.equal((await read()).command, undefined);
+		},
+	);
+
+	await t.test(
+		"the correction and latest attempt are checked again after mirror readback",
+		async (t) => {
+			const fixture = historyWithFailure(originalReceipt);
+			const blocker = blockerFixture(t);
+			blocker.locate(`已修正生产 Plan 103/1 ${source}。合成候选已修正`);
+			const read = () =>
+				readProductionRelease(source, "104", fixture.mirrorRun, {
+					...fixture.options,
+					blockers: blocker.read,
+				});
+			const readArtifact = fixture.options.artifacts.read;
+			fixture.options.artifacts.read = (id, name, file) => {
+				const artifact = readArtifact(id, name, file);
+				if (name === "mirror-receipt-1") fixture.failure.run_attempt = 2;
+				return artifact;
+			};
+			assert.deepEqual(await read(), { action: "investigate", run: 103 });
+			fixture.failure.run_attempt = 1;
+			fixture.options.artifacts.read = (id, name, file) => {
+				const artifact = readArtifact(id, name, file);
+				if (name === "mirror-receipt-1")
+					blocker.locate(`已修正生产 Plan 103/1 ${original}。另一个候选`);
+				return artifact;
+			};
+			assert.deepEqual(await read(), { action: "investigate", run: 103 });
+		},
+	);
+
+	await t.test(
+		"an earlier-created rerun that writes later takes precedence",
+		async () => {
+			const fixture = historyWithFailure(originalReceipt);
+			const adopted = {
+				...compatibleReceipt,
+				run: { id: "102", attempt: "2" },
+				phase: "apply",
+				command: "deploy",
+				revisionAfter: 113,
+			};
+			const rerun = fixture.record(adopted, {
+				created_at: timestamp(7),
+				run_started_at: timestamp(17),
+				updated_at: timestamp(18),
+			});
+			fixture.record(
+				{ ...compatibleReceipt, run: { id: "106", attempt: "1" } },
+				{
+					created_at: timestamp(20),
+					run_started_at: timestamp(21),
+					updated_at: timestamp(22),
+				},
+			);
+			fixture.runs.sort(
+				(left, right) =>
+					Date.parse(right.created_at) - Date.parse(left.created_at),
+			);
+			const read = (candidateSha) =>
+				readProductionRelease(candidateSha, "106", fixture.mirrorRun, {
+					...fixture.options,
+					blockers: () => [],
+				});
+			assert.equal((await read(source)).phase, "enabled");
+			assert.equal((await read(tomorrow)).action, "continue");
+			rerun.run_started_at = timestamp(10);
+			assert.equal((await read(source)).command, undefined);
+			fixture.failure.run_started_at = timestamp(23);
+			fixture.failure.updated_at = timestamp(24);
+			assert.equal((await read(source)).action, "investigate");
+		},
 	);
 });
