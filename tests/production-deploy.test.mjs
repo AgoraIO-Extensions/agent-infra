@@ -613,6 +613,8 @@ function harness({
 	liveVersion,
 	staleApi = false,
 	legacy = false,
+	invalidRelease = false,
+	migrationReceipt = false,
 	historyReadable = true,
 	helmHistoryNamespace,
 	ordinaryReadback = false,
@@ -986,10 +988,11 @@ console.log(JSON.stringify(status));
 			join(fixture, "agent-infra", "releases", `${name}.json`),
 			JSON.stringify(manifest),
 		);
-	writeFileSync(
-		join(fixture, "agent-infra/environments/prod/release-migration.json"),
-		JSON.stringify(current),
-	);
+	if (migrationReceipt)
+		writeFileSync(
+			join(fixture, "agent-infra/environments/prod/release-migration.json"),
+			JSON.stringify(current),
+		);
 	for (const path of outsideLayout) {
 		mkdirSync(join(fixture, path), { recursive: true });
 		writeFileSync(join(fixture, path, "README.md"), "fixture\n");
@@ -1411,6 +1414,9 @@ if [[ "$2" == gate ]]; then
     echo 'PRODUCTION_PUBLICATION_AUTHORITY_UNAVAILABLE' >&2; exit 1
   fi
   printf '%s' '${JSON.stringify({ kind: "agent-infra-deploy-gate", currentRevision: installed ? (settled ? (storedHistory?.findLast((row) => row.status === "deployed")?.revision ?? 112) : 113) : null, approvalReasons: gateReasons, rolls: ["api"], activeExecutions: 0, migrations: { platform: { pending: 0, databaseAhead: false }, directory: { pending: 0, databaseAhead: false } } })}' > "\${@: -1}"
+  if [[ "${installed}" == false && -f ${JSON.stringify(join(root, "applied-release.json"))} ]]; then
+    node -e 'const fs=require("node:fs"),p=process.argv[1],r=JSON.parse(fs.readFileSync(p));r.currentRevision=1;fs.writeFileSync(p,JSON.stringify(r));' "\${@: -1}"
+  fi
   if [[ "\${MOVE_AFTER_GATE_HISTORY:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "revision-moved"))}; fi
   if [[ "\${REMOVE_BASELINE_DURING_GATE:-}" == 1 ]]; then rm -f ${JSON.stringify(clusterBaseline)}; fi
   if [[ "\${REVISION_DURING_GATE:-}" == 1 ]]; then
@@ -1828,7 +1834,9 @@ esac`,
 											},
 										},
 									}
-								: current,
+								: invalidRelease
+									? { ...current, manifests: {} }
+									: current,
 						),
 					}),
 			...(templatePublication && {
@@ -1941,7 +1949,11 @@ if [[ "$1" == "history" && ( "$LOSE_FINAL_HISTORY" == "1" || "$LOSE_HISTORY_AFTE
 if [[ "$1" == "list" ]]; then printf '%s' '${JSON.stringify(installed ? [{ name: "agent-infra" }] : [])}'; exit 0; fi
 if [[ "$1" == "history" && "$2" != "agent-infra" ]]; then exit 1; fi
 if [[ "$1" == "history" && -f ${JSON.stringify(join(root, "revision-moved"))} ]]; then printf '%s' '[{"revision":113,"status":"deployed"}]'; exit 0; fi
-if [[ "$1" == "history" && ( "${historyReadable}" == "false" || "${installed}" == "false" ) ]]; then exit 1; fi
+if [[ "$1" == "history" && "${historyReadable}" == "false" ]]; then exit 1; fi
+if [[ "$1" == "history" && "${installed}" == "false" ]]; then
+  if [[ -f ${JSON.stringify(join(root, "applied-release.json"))} ]]; then printf '%s' '[{"revision":1,"status":"deployed"}]'; exit 0; fi
+  exit 1
+fi
 if [[ "$1" == history && "${Boolean(rollbackHistory)}" == true ]]; then
   if [[ -f ${JSON.stringify(restored)} || -f ${JSON.stringify(candidateAdopted)} ]]; then printf '%s' '[{"revision":${restoredRevision},"status":"deployed"}]'; exit 0; fi
   printf '%s' '${JSON.stringify(storedHistory)}'; exit 0
@@ -1963,6 +1975,10 @@ if [[ "$1" == get && "${Boolean(rollbackHistory)}" == true ]]; then
   exit $?
 fi
 if [[ "$1" == history && -f ${JSON.stringify(join(root, "accept-receipt.json"))} && "${postAcceptRevision ?? ""}" != "" ]]; then printf '%s' '${JSON.stringify([{ revision: postAcceptRevision, status: "deployed" }])}'; exit 0; fi
+if [[ "$1 $2" == "get values" && "$DROP_METADATA_AFTER_SELECTION" == 1 ]]; then
+  if [[ -f ${JSON.stringify(join(root, "accepted-values-read"))} ]]; then printf '{}'; exit 0; fi
+  touch ${JSON.stringify(join(root, "accepted-values-read"))}
+fi
 if [[ "$1 $2" == "get manifest" && "${Boolean(cachePreparation)}" == true ]]; then cat ${JSON.stringify(cacheBaseline)}; exit 0; fi
 if [[ "$1 $2" == "get manifest" && -n "$MANIFEST_DIAGNOSTIC" ]]; then echo "$MANIFEST_DIAGNOSTIC" >&2; exit 8; fi
 if [[ "$1 $2" == "get manifest" && "${Boolean(sessionRecoveryManifest)}" == true ]]; then cat ${JSON.stringify(join(root, "session-recovery-manifest"))}; exit 0; fi
@@ -9677,11 +9693,56 @@ test("apply refuses a changed production revision or publication after plan", (t
 	assert.deepEqual(h.calls(), []);
 });
 
-test("legacy empty version rejects a candidate API digest present only in a cache", (t) => {
-	const h = harness({ staleApi: true, legacy: true });
+test("an empty version rejects a candidate API digest present only in a cache", (t) => {
+	const h = harness({ staleApi: true });
 	t.after(h.cleanup);
 	assert.equal(h.run("plan", { DEPLOY_COMMAND: "deploy" }), 1);
 	assert.match(h.receipt().error, /DEPLOY_CURRENT_RELEASE_UNKNOWN/u);
+	assert.deepEqual(h.calls(), []);
+});
+
+test("production requires deployed release metadata even with a migration receipt or an explicit tag", (t) => {
+	for (const options of [
+		{ legacy: true, migrationReceipt: true },
+		{ invalidRelease: true },
+	]) {
+		for (const [command, version] of [
+			["diff", ""],
+			["diff", "v1.2.3"],
+			["deploy", "v1.2.3"],
+			["verify", "v1.2.3"],
+			["accept", ""],
+		]) {
+			const h = harness({ ...options, acceptance: true });
+			t.after(h.cleanup);
+			assert.equal(
+				h.run("plan", { DEPLOY_COMMAND: command, DEPLOY_VERSION: version }),
+				1,
+				command,
+			);
+			const code =
+				options.invalidRelease &&
+				version &&
+				(command === "diff" || command === "deploy")
+					? "DEPLOY_RETAINED_TEMPLATES_INVALID"
+					: "DEPLOY_RELEASE_INVALID";
+			assert.match(h.receipt().error, new RegExp(`^${code}:`, "u"));
+			assert.deepEqual(h.calls(), []);
+		}
+	}
+});
+
+test("standalone accept requires deployed metadata to remain present when verifying the selected revision", (t) => {
+	const h = harness({ acceptance: true, standardTemplateRegistry: true });
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("plan", {
+			DEPLOY_COMMAND: "accept",
+			DROP_METADATA_AFTER_SELECTION: "1",
+		}),
+		1,
+	);
+	assert.match(h.receipt().error, /DEPLOY_ACCEPT_RELEASE_CHANGED/u);
 	assert.deepEqual(h.calls(), []);
 });
 
@@ -10033,8 +10094,7 @@ test("#4562 a link outside the environment or an oversized baseline fails before
 });
 
 test("#4562 the restricted deploy identity initializes the precreated Secret with a named patch", (t) => {
-	// Only a release migrated without deploymentRelease deploys before any baseline exists.
-	const h = harness({ acceptance: true, legacy: true });
+	const h = harness({ acceptance: true, installed: false });
 	t.after(h.cleanup);
 	writeFileSync(
 		h.clusterBaseline,
@@ -10042,10 +10102,21 @@ test("#4562 the restricted deploy identity initializes the precreated Secret wit
 	);
 	const apply = {
 		DEPLOY_COMMAND: "deploy",
+		DEPLOY_VERSION: "v1.2.3",
 		PLANNED_HELM_COMMIT: helmSha,
 		PATCH_ONLY: "1",
 	};
-	assert.equal(h.run("apply", apply), 0);
+	const plan = () => {
+		assert.equal(h.run("plan", apply), 0, h.receipt().error);
+		return [...h.output().matchAll(/^release_identity=([a-f0-9]{64})$/gmu)].at(
+			-1,
+		)[1];
+	};
+	assert.equal(
+		h.run("apply", { ...apply, PLANNED_RELEASE: plan() }),
+		0,
+		h.receipt().error,
+	);
 	assert.equal(h.receipt().secretBaseline.updated.length, 4);
 	assert.equal(
 		JSON.parse(readFileSync(h.clusterBaseline)).metadata.resourceVersion,
@@ -10053,7 +10124,11 @@ test("#4562 the restricted deploy identity initializes the precreated Secret wit
 	);
 	writeFileSync(join(h.baseline, "material/key"), "rotated");
 	rmSync(join(h.env().RUNNER_TEMP, "deploy-executor"), { recursive: true });
-	assert.equal(h.run("apply", apply), 0);
+	assert.equal(
+		h.run("apply", { ...apply, PLANNED_RELEASE: plan() }),
+		0,
+		h.receipt().error,
+	);
 	assert.equal(
 		JSON.parse(readFileSync(h.clusterBaseline)).metadata.resourceVersion,
 		"3",

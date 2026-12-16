@@ -765,16 +765,21 @@ const manifestKeys: Record<string, Record<string, string>> = {
 
 function validateDeploymentRelease(value: DeploymentRelease): DeploymentRelease {
 	const hasBaseline = value?.secretBaselineSha256 !== undefined || value?.secretBaselineReleaseScoped !== undefined || value?.environmentCommit !== undefined;
-	if (!value?.source || value.source.repository !== "AgoraIO-Extensions/agent-infra" || !sha40.test(value.source.sha) ||
+	if (!value?.source || value.source.repository !== "AgoraIO-Extensions/agent-infra" ||
+		typeof value.source.sha !== "string" || !sha40.test(value.source.sha) ||
 		!Number.isSafeInteger(value.source.releaseRun) || value.source.releaseRun <= 0 || !Number.isSafeInteger(value.source.attempt) || value.source.attempt <= 0 ||
 		(hasBaseline && (typeof value.secretBaselineReleaseScoped !== "boolean" || typeof value.environmentCommit !== "string" ||
 			!sha40.test(value.environmentCommit) || typeof value.secretBaselineSha256 !== "string" || !/^[a-f0-9]{64}$/u.test(value.secretBaselineSha256))) ||
-		(value.version !== undefined && !/^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u.test(value.version)))
+		(value.version !== undefined && (typeof value.version !== "string" || !/^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u.test(value.version))))
 		throw new DeployError("DEPLOY_RELEASE_INVALID", "release provenance is missing or invalid");
 	for (const [name, keys] of Object.entries(manifestKeys)) {
 		const manifest = value.manifests?.[name];
 		if (manifest?.schemaVersion !== 1 || manifest.commitSha !== value.source.sha || manifest.platform !== "linux/amd64" ||
-			Object.entries(keys).some(([key, imageName]) => manifest.images?.[key]?.repository !== `ghcr.io/agoraio-extensions/agent-infra/${imageName}` || !/^sha256:[a-f0-9]{64}$/u.test(manifest.images[key]?.digest ?? "")))
+			Object.entries(keys).some(([key, imageName]) => {
+				const image = manifest.images?.[key];
+				return image?.repository !== `ghcr.io/agoraio-extensions/agent-infra/${imageName}` ||
+					typeof image.digest !== "string" || !/^sha256:[a-f0-9]{64}$/u.test(image.digest);
+			}))
 			throw new DeployError("DEPLOY_RELEASE_INVALID", "release image receipts are incomplete or inconsistent");
 	}
 	return value;
@@ -1494,7 +1499,11 @@ function prepareImageBindings(context: Context, revision: number, live: any, rel
  * `images.retainedTemplateReleases` (workflow Spec §10.3 「部署输入」). Every input is bound by the
  * plan, so Apply writes the same record. Returns the record's SHA-256 when anything is appended.
  */
-function prepareRetainedTemplates(context: Context, revision: number, live: any, release: DeploymentRelease): string | undefined {
+function invalidRetainedTemplates() {
+	return new DeployError("DEPLOY_RETAINED_TEMPLATES_INVALID", "cannot retain the deployed revision's template releases");
+}
+
+function prepareRetainedTemplates(context: Context, revision: number, deployed: DeploymentRelease | undefined, release: DeploymentRelease): string | undefined {
 	if (context.retainedTemplates !== undefined) return context.retainedTemplates?.sha256;
 	context.retainedTemplates = null;
 	const root = join(context.helm, "agent-infra");
@@ -1504,9 +1513,8 @@ function prepareRetainedTemplates(context: Context, revision: number, live: any,
 		// Only the executor writes this release's record; a committed one is refused.
 		if (lstatSync(join(root, ".secrets", "prod", "release-config", release.source.sha, retainedRecordName), { throwIfNoEntry: false }))
 			throw new Error("retained template release record is committed");
-		// A legacy release without deploymentRelease keeps the deployment repository's list.
-		if (revision <= 0 || !live.deploymentRelease) return undefined;
-		const deployed = validateDeploymentRelease(live.deploymentRelease);
+		// A first installation has no preceding release to retain.
+		if (!deployed) return undefined;
 		// Without an adopted baseline the carried releases are unknown, so the revision is no base.
 		if (!deployed.secretBaselineSha256) throw new Error("the deployed revision has no adopted secret baseline");
 		// Only a verified baseline without the record carries no releases; an unreadable baseline fails.
@@ -1518,7 +1526,7 @@ function prepareRetainedTemplates(context: Context, revision: number, live: any,
 		sha256 = writeRetainedTemplateReleases(root, release.source.sha, derived);
 		releases = derived.releases.map(entry => entry.commitSha);
 	} catch {
-		throw new DeployError("DEPLOY_RETAINED_TEMPLATES_INVALID", "cannot retain the deployed revision's template releases");
+		throw invalidRetainedTemplates();
 	}
 	appendFileSync(context.log, `\nretained template releases derived from revision ${revision}: ${sha256}\n`);
 	context.retainedTemplates = context.receipt.retainedTemplates = { baseRevision: revision, releases, sha256 };
@@ -1594,6 +1602,20 @@ function prepareRelease(context: Context, lane: ProductionLane): void {
 	if (!active || (active.revision !== 0 && active.revision !== history.at(-1)?.revision))
 		throw new DeployError("DEPLOY_RELEASE_NOT_SETTLED", "production release needs its deployment owner's disposition");
 	const live = active.revision > 0 ? JSON.parse(capture(context, "helm", ["get", "values", lane.release, "-n", lane.helmHistoryNamespace, "--revision", String(active.revision), "-o", "json"])) : {};
+	const ordinaryDeploy = command === "deploy" && !context.inputs.resume;
+	const preparesTemplates = command === "diff" || ordinaryDeploy;
+	const liveRelease = live?.deploymentRelease;
+	let deployed: DeploymentRelease | undefined;
+	if (active.revision > 0) {
+		try {
+			deployed = validateDeploymentRelease(liveRelease);
+		} catch (error) {
+			// A tagged render uses an existing receipt as its retained-template base.
+			if (context.inputs.version && preparesTemplates && liveRelease !== undefined)
+				throw invalidRetainedTemplates();
+			throw error;
+		}
+	}
 	context.liveValues = live;
 	const capacity = live.configuration?.worker?.["session-capacity.json"];
 	if (typeof capacity === "string") {
@@ -1619,17 +1641,9 @@ function prepareRelease(context: Context, lane: ProductionLane): void {
 			}
 		}
 	}
-	let release: DeploymentRelease;
-	if (context.inputs.version) release = tagRelease(context, context.inputs.version);
-	else if (live.deploymentRelease) release = validateDeploymentRelease(live.deploymentRelease);
-	else {
-		// One-time migration: old releases have no deploymentRelease metadata. Only accept the
-		// private receipts when every running standard image matches, never lane.json's version pin.
-		release = validateDeploymentRelease(JSON.parse(readFileSync(join(context.helm, "agent-infra", "environments", "prod", "release-migration.json"), "utf8")));
-	}
+	let release = context.inputs.version ? tagRelease(context, context.inputs.version) : deployed!;
 	// verify reads back the deployed revision; a version only names that deployed publication.
 	if (command === "verify" && context.inputs.version) {
-		const deployed = live.deploymentRelease && validateDeploymentRelease(live.deploymentRelease);
 		if (!deployed || !isDeepStrictEqual([deployed.source, deployed.manifests], [release.source, release.manifests]))
 			throw new DeployError("DEPLOY_VERSION_INVALID", "verify accepts only the deployed version");
 		release = { ...deployed, version: release.version };
@@ -1647,9 +1661,8 @@ function prepareRelease(context: Context, lane: ProductionLane): void {
 		}
 	}
 	const { secretBaselineSha256: _baseline, secretBaselineReleaseScoped: _scope, environmentCommit: _env, ...publication } = release;
-	const ordinaryDeploy = command === "deploy" && !context.inputs.resume;
-	const imageBindingsSha256 = command === "diff" || ordinaryDeploy ? prepareImageBindings(context, active.revision, live, release) : undefined;
-	const retainedTemplatesSha256 = command === "diff" || ordinaryDeploy ? prepareRetainedTemplates(context, active.revision, live, release) : undefined;
+	const imageBindingsSha256 = preparesTemplates ? prepareImageBindings(context, active.revision, live, release) : undefined;
+	const retainedTemplatesSha256 = preparesTemplates ? prepareRetainedTemplates(context, active.revision, deployed, release) : undefined;
 	// Apply derives again in its own checkout; a different base or receipt changes this identity.
 	bindReleasePlan(context, active.revision, imageBindingsSha256 || retainedTemplatesSha256 ? {
 		...publication, ...(imageBindingsSha256 && { imageBindingsSha256 }), ...(retainedTemplatesSha256 && { retainedTemplatesSha256 }),
@@ -2648,9 +2661,7 @@ function deployedReleaseRevision(context: Context): number {
 		throw new DeployError("DEPLOY_ACCEPT_RELEASE_CHANGED", "accept requires the selected deployed Helm revision");
 	const live = JSON.parse(capture(context, "helm", ["get", "values", lane.release, "-n", lane.helmHistoryNamespace, "--revision", String(latest.revision), "-o", "json"]));
 	const selected = JSON.parse(readFileSync(context.env.AGENT_INFRA_RELEASE_FILE!, "utf8"));
-	// Legacy standalone acceptance already checked all live images against the migration receipt at this revision.
-	const legacy = !live.deploymentRelease && !selected.version && context.inputs.command === "accept";
-	if (!legacy && !isDeepStrictEqual(live.deploymentRelease, selected))
+	if (!isDeepStrictEqual(live?.deploymentRelease, selected))
 		throw new DeployError("DEPLOY_ACCEPT_RELEASE_CHANGED", "the deployed release does not match the selected publication");
 	return latest.revision;
 }
