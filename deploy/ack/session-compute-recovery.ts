@@ -133,21 +133,36 @@ export function confirmSdkSessionWriteRollout(
 	assert(expected, sdkWriteDrift);
 	const documents = resources(manifest);
 	const adopted: unknown[] = [];
-	const binding = (spec: any, role: string) => {
+	const binding = (spec: any, role: "api" | "worker") => {
 		const containers = spec.containers.filter((row: any) => row.name === `platform-${role}`);
 		assert(containers.length === 1, sdkWriteDrift);
 		const [container] = containers;
 		const directory = role === "api" ? "/app/deployment" : "/var/run/agent-infra/deployment";
-		return { image: container.image, env: container.env?.filter((row: any) =>
-			[sdkWritePhaseVariable, sdkWriteDigestVariable].includes(row.name)),
-			mounts: container.volumeMounts?.filter((row: any) => row.mountPath === directory || row.mountPath?.startsWith(directory + "/")),
-		};
+		const moduleNames = role === "api"
+			? ["PLATFORM_API_DEPLOYMENT_MODULE", "PLATFORM_API_CONFIGURATION_MODULE"]
+			: ["PLATFORM_WORKER_DEPLOYMENT_MODULE"];
+		const modules = moduleNames.map(name => {
+			const variables = container.env?.filter((row: any) => row.name === name);
+			assert(variables?.length === 1 && typeof variables[0].value === "string" && !variables[0].valueFrom, sdkWriteDrift);
+			return variables[0].value;
+		});
+		const bootstrap = role === "api" && modules[0] === "file:///app/deployment/bootstrap-deployment.mjs";
+		assert((bootstrap || modules[0] === "file:///app/dist/deployment.mjs") &&
+			(role !== "api" || modules[1] === "file:///app/deployment/configuration.mjs"), sdkWriteDrift);
+		const configuration = configurationMount(spec, role);
+		const paths = [directory, "/app/dist/deployment.mjs", role === "api" ? "/app/deployment/configuration.mjs" : "/app/dist/configuration.mjs"];
+		const mounts = container.volumeMounts?.filter((mount: any) => paths.some(path => {
+			const mounted = mount.mountPath?.replace(/\/$/u, "");
+			return mounted === path || path.startsWith(`${mounted}/`) || mounted?.startsWith(`${directory}/`);
+		}));
+		const env = container.env?.filter((row: any) => [sdkWritePhaseVariable, sdkWriteDigestVariable].includes(row.name));
+		return { image: container.image, env, modules, mounts, configuration, bootstrap };
 	};
 	const mountedVolumes = (spec: any, mounts: any[]) => spec.volumes?.filter((row: any) =>
 		mounts?.some(mount => mount.name === row.name)).map((volume: any) => volume.secret ?
 			{ ...volume, secret: { defaultMode: 420, optional: false, ...volume.secret } } : volume);
 	const result = (resource: string, ...args: string[]) => JSON.parse(kubectl(["get", resource, ...args, "-o", "json"]));
-	for (const role of ["api", "worker"]) {
+	for (const role of ["api", "worker"] as const) {
 		const name = `agent-infra-${role}`;
 		const stored = documents.find(row => row.kind === "Deployment" && row.metadata?.name === name);
 		const live = result("deployment", name);
@@ -184,7 +199,15 @@ export function confirmSdkSessionWriteRollout(
 			if (!bound.mounts?.some((mount: any) => mount.name === volume.name)) continue;
 			const name = volume.secret?.secretName;
 			assert(typeof name === "string", sdkWriteDrift);
-			adopted.push(result("secret", name));
+			const secret = result("secret", name);
+			if (name === bound.configuration.name) {
+				const approved = documents.find(row => row.kind === "Secret" && row.metadata?.name === name &&
+					(!row.metadata.namespace || row.metadata.namespace === namespace));
+				const files = bound.bootstrap ? ["configuration.mjs", "bootstrap-deployment.mjs"] : ["configuration.mjs"];
+				assert(approved?.immutable === true && secret.immutable === true && files.every(file =>
+					typeof approved.data?.[file] === "string" && secret.data?.[file] === approved.data[file]), sdkWriteDrift);
+			}
+			adopted.push(secret);
 		}
 		adopted.push(live);
 	}

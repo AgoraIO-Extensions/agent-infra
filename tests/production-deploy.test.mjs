@@ -6977,6 +6977,19 @@ test("compatibility and enablement bind adoption and atomic recovery to the actu
 			false,
 			"capacity",
 		],
+		[
+			"Worker Pod module drift blocks enablement",
+			enabled,
+			false,
+			"worker-module",
+		],
+		[
+			"Worker Pod configuration subpath drift blocks enablement",
+			enabled,
+			false,
+			"worker-subpath",
+		],
+		["API Pod module drift blocks enablement", enabled, false, "api-module"],
 		["enabled adopted", enabled, false, false],
 		["enabled failed", enabled, true, false],
 	]) {
@@ -7013,6 +7026,17 @@ test("compatibility and enablement bind adoption and atomic recovery to the actu
 					next.values.sessionRuntimeScheduling.sdkWritePhase,
 			};
 			if (unhealthy) {
+				const moduleDrift =
+					unhealthy.endsWith("-module") || unhealthy.endsWith("-subpath");
+				let approvedPlan;
+				if (moduleDrift) {
+					assert.equal(check.run("plan", input), 0, check.receipt().error);
+					approvedPlan = {
+						...check.uploadAdministratorPlan(),
+						PLANNED_RELEASE: releaseIdentity(check),
+						PLANNED_SESSION_RECOVERY: check.receipt().sessionRecovery.binding,
+					};
+				}
 				if (unhealthy === "capacity") {
 					const workerSecret = parseAllDocuments(baseline.manifest)
 						.map((document) => document.toJSON())
@@ -7037,6 +7061,27 @@ test("compatibility and enablement bind adoption and atomic recovery to the actu
 					volumes.find(({ name }) => name === mount.name).secret.defaultMode =
 						511;
 					writeFileSync(path, JSON.stringify(pods));
+				} else if (moduleDrift) {
+					const role = unhealthy.startsWith("api-") ? "api" : "worker";
+					const path = join(check.root, `active-pods-platform-${role}.json`);
+					const pods = JSON.parse(readFileSync(path, "utf8"));
+					const container = pods.items[0].spec.containers.find(
+						({ name }) => name === `platform-${role}`,
+					);
+					if (unhealthy.endsWith("-subpath")) {
+						const mount = container.volumeMounts.find(
+							({ mountPath }) => mountPath === "/app/dist/configuration.mjs",
+						);
+						mount.subPath = "other-configuration.mjs";
+					} else {
+						const name =
+							role === "api"
+								? "PLATFORM_API_DEPLOYMENT_MODULE"
+								: "PLATFORM_WORKER_DEPLOYMENT_MODULE";
+						const entry = container.env.find((row) => row.name === name);
+						entry.value = "file:///app/dist/other-deployment.mjs";
+					}
+					writeFileSync(path, JSON.stringify(pods));
 				} else {
 					const podFile = join(check.root, "active-pods-platform-worker.json");
 					const workers = JSON.parse(readFileSync(podFile, "utf8"));
@@ -7053,6 +7098,18 @@ test("compatibility and enablement bind adoption and atomic recovery to the actu
 					check.receipt().error,
 					/DEPLOY_SESSION_RECOVERY_CAPACITY_UNPROVEN/u,
 				);
+				if (approvedPlan) {
+					executorCheckout(check);
+					assert.equal(
+						check.run("apply", { ...deployApply, ...input, ...approvedPlan }),
+						1,
+						check.receipt().error,
+					);
+					assert.match(
+						check.receipt().error,
+						/DEPLOY_SESSION_RECOVERY_CAPACITY_UNPROVEN/u,
+					);
+				}
 				assert.ok(
 					check.calls().every((call) => / prod (?:gate|diff)\b/u.test(call)),
 				);
