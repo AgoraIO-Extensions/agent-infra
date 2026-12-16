@@ -1561,24 +1561,54 @@ test("scheduler migration updates only the exact current sampling policy", async
 		() => installPreviewInputs("readback", target, io, retry),
 		/INCOMPLETE/u,
 	);
-	objects.set(id, {
-		...live,
-		status: {
-			...live.status,
-			typeChecking: {
-				expressionWarnings: [
-					{
-						fieldRef: "spec.validations[0].expression",
-						warning: "fixture CEL warning",
-					},
-				],
-			},
-		},
+	const warning = (index, kind, field) => ({
+		fieldRef: `spec.validations[${index}].expression`,
+		warning: `/v1, Kind=${kind}: ERROR: <input>:1:198: undefined field '${field}'\n | object.spec\n | .......^\n`,
 	});
-	assert.throws(
-		() => installPreviewInputs("readback", target, io, retry),
-		/OWNERSHIP_CHANGED/u,
+	const configMapWarning = warning(1, "ConfigMap", "spec");
+	const serviceWarning = warning(1, "Service", "schedulingGates");
+	const combined = (first, second) => ({
+		...first,
+		warning: first.warning + "\n" + second.warning,
+	});
+	const setWarnings = (expressionWarnings) =>
+		objects.set(id, {
+			...live,
+			status: { ...live.status, typeChecking: { expressionWarnings } },
+		});
+	setWarnings([
+		combined(configMapWarning, serviceWarning),
+		warning(4, "Pod", "externalIPs"),
+	]);
+	assert.equal(
+		installPreviewInputs("readback", target, io, retry).state,
+		"installed",
 	);
+	const unexpected = warning(1, "Pod", "spec");
+	for (const warnings of [
+		[warning(0, "ConfigMap", "spec")],
+		[unexpected],
+		[warning(2, "ConfigMap", "spec")],
+		[warning(3, "Pod", "volumes")],
+		[warning(4, "Pod", "unexpectedField")],
+		[warning(5, "Service", "selector")],
+		[configMapWarning, unexpected],
+		[combined(configMapWarning, unexpected)],
+		[
+			{
+				...configMapWarning,
+				warning:
+					configMapWarning.warning +
+					"ERROR: <input>:1:200: undeclared reference",
+			},
+		],
+	]) {
+		setWarnings(warnings);
+		assert.throws(
+			() => installPreviewInputs("readback", target, io, retry),
+			/OWNERSHIP_CHANGED/u,
+		);
+	}
 	objects.set(id, live);
 	assert.equal(
 		installPreviewInputs("readback", target, io, retry).state,

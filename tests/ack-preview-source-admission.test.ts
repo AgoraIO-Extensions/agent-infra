@@ -3,8 +3,10 @@ import { spawnSync } from "node:child_process";
 import test from "node:test";
 import { setTimeout } from "node:timers/promises";
 import {
+	type GuardProfile,
 	installationObjects,
 	namespaceFor,
+	previewResourceScope,
 	writer,
 } from "../deploy/ack/preview-input-guards.ts";
 
@@ -93,49 +95,65 @@ test("the generated source sample policy admits exactly the scheduler hint updat
 		}),
 	);
 	const namespaceUid: string = liveNamespace.metadata.uid;
+	const profile: GuardProfile = {
+		slot,
+		installationId,
+		namespaceUid,
+		clusterUid: namespaceUid,
+		host: "preview.example.test",
+		ingressClass: "preview",
+		issuer: "preview-issuer",
+		storageClass: "preview-storage",
+		pullSecret: "registry-reader",
+		imagePrefix: "registry.example.test",
+		releasePrefix,
+	};
 	const [policy, binding] = installationObjects(
-		{
-			slot,
-			installationId,
-			namespaceUid,
-			clusterUid: namespaceUid,
-			host: "preview.example.test",
-			ingressClass: "preview",
-			issuer: "preview-issuer",
-			storageClass: "preview-storage",
-			pullSecret: "registry-reader",
-			imagePrefix: "registry.example.test",
-			releasePrefix,
-		},
+		profile,
 		{},
 		namespaceUid,
 	).filter((object) => object.metadata.name === namespace + "-resource-scope");
 	assert(policy && binding);
-	const installed = json(create(policy));
-	const waited = kubectl([
-		"wait",
-		`--for=jsonpath={.status.observedGeneration}=${installed.metadata.generation}`,
-		`validatingadmissionpolicy/${policy.metadata.name}`,
-		"--timeout=18s",
-	]);
-	assert.equal(waited.status, 0, waited.stderr);
-	const typed = json(
-		kubectl([
-			"get",
-			"validatingadmissionpolicy",
-			policy.metadata.name,
-			"-o",
-			"json",
-		]),
-	);
-	// The existing shared policy type-checks each guarded expression for each matched kind.
-	const unrelatedWarnings = new Set(
-		[1, 3, 4, 5, 6, 7].map((index) => `spec.validations[${index}].expression`),
-	);
-	for (const warning of typed.status.typeChecking.expressionWarnings ?? []) {
-		assert(unrelatedWarnings.has(warning.fieldRef), warning.fieldRef);
-		assert.match(warning.warning, /^\/v1, Kind=ConfigMap: ERROR:/u);
-	}
+	const getPolicy = () =>
+		json(
+			kubectl([
+				"get",
+				"validatingadmissionpolicy",
+				policy.metadata.name,
+				"-o",
+				"json",
+			]),
+		);
+	const typedPolicy = (generation: number) => {
+		const waited = kubectl([
+			"wait",
+			`--for=jsonpath={.status.observedGeneration}=${generation}`,
+			`validatingadmissionpolicy/${policy.metadata.name}`,
+			"--timeout=18s",
+		]);
+		assert.equal(waited.status, 0, waited.stderr);
+		return getPolicy();
+	};
+	const writerOnly = {
+		...policy,
+		spec: { ...policy.spec, ...previewResourceScope(profile, true, false) },
+	};
+	const legacy = typedPolicy(json(create(writerOnly)).metadata.generation);
+	const replacePolicy = (selected: GuardProfile) => {
+		const current = getPolicy();
+		const updated = json(
+			kubectl(["replace", "-f", "-", "-o", "json"], {
+				...policy,
+				metadata: {
+					...policy.metadata,
+					resourceVersion: current.metadata.resourceVersion,
+				},
+				spec: { ...policy.spec, ...previewResourceScope(selected) },
+			}),
+		);
+		const typed = typedPolicy(updated.metadata.generation);
+		assert.deepEqual(typed.status.typeChecking, legacy.status.typeChecking);
+	};
 	json(create(binding));
 	const pod = {
 		apiVersion: "v1",
@@ -195,22 +213,31 @@ test("the generated source sample policy admits exactly the scheduler hint updat
 		assert.notEqual(attempt, 29, "admission binding did not become active");
 		await setTimeout(200);
 	}
+	const changedProgram = structuredClone(pod);
+	const changedContainer = changedProgram.spec.containers[0];
+	assert(changedContainer);
+	changedContainer.command = ["/bin/false"];
+	const writerResult = create(changedProgram, writer, true);
+	assert.equal(writerResult.status, 1, writerResult.stdout);
+	assert.match(writerResult.stderr, /P2_SOURCE_SAMPLE_POD/u);
 	json(create(pod, writer));
-	const get = () =>
-		json(kubectl(["get", "pod", name, "-n", namespace, "-o", "json"]));
+	const get = (kind = "pod", objectName = name) =>
+		json(kubectl(["get", kind, objectName, "-n", namespace, "-o", "json"]));
 	type Patch = { op: string; path: string; value?: unknown };
 	const patch = (
 		identity: string,
 		before: ReturnType<typeof get>,
 		operations: Patch[],
 		dryRun = true,
+		subresource?: string,
 	) =>
 		kubectl([
 			`--as=${identity}`,
 			"--as-group=system:masters",
 			"patch",
-			"pod",
-			name,
+			before.kind.toLowerCase(),
+			before.metadata.name,
+			...(subresource ? [`--subresource=${subresource}`] : []),
 			"-n",
 			namespace,
 			"--type=json",
@@ -248,7 +275,80 @@ test("the generated source sample policy admits exactly the scheduler hint updat
 	);
 	const before = get();
 	assert.equal(before.status.phase, "Pending");
-	const simulated = json(patch(scheduler, before, [addHint()]));
+	const otherPodName = "ordinary-preview-pod";
+	json(
+		create(
+			{
+				apiVersion: "v1",
+				kind: "Pod",
+				metadata: { namespace, name: otherPodName, annotations: {} },
+				spec: {
+					containers: [{ name: "fixture", image: "example.test/fixture:0" }],
+					schedulingGates: [{ name: "fixture.example.test/hold" }],
+				},
+			},
+			writer,
+		),
+	);
+	const ordinary = get("pod", otherPodName);
+	const statusChange: Patch = {
+		op: "add",
+		path: "/status/message",
+		value: "scheduler status fixture",
+	};
+	const nodeBinding = {
+		apiVersion: "v1",
+		kind: "Binding",
+		metadata: { name, namespace },
+		target: { apiVersion: "v1", kind: "Node", name: "virtual-kubelet-eci-a" },
+	};
+	const bindPod = (dryRun: boolean) =>
+		kubectl(
+			[
+				`--as=${scheduler}`,
+				"--as-group=system:masters",
+				"create",
+				"--raw",
+				`/api/v1/namespaces/${namespace}/pods/${name}/binding${dryRun ? "?dryRun=All" : ""}`,
+				"-f",
+				"-",
+			],
+			nodeBinding,
+		);
+	const checkIndependentOperations = () => {
+		assert.equal(
+			json(
+				patch(scheduler, ordinary, [
+					{
+						op: "add",
+						path: "/metadata/annotations",
+						value: { [hint]: addHint().value },
+					},
+				]),
+			).metadata.annotations[hint],
+			addHint().value,
+		);
+		assert.equal(
+			json(patch(scheduler, before, [statusChange], true, "status")).status
+				.message,
+			statusChange.value,
+		);
+		json(bindPod(true));
+		assert.deepEqual(get("pod", otherPodName), ordinary);
+		assert.deepEqual(get(), before);
+	};
+	checkIndependentOperations();
+	refuse(patch(scheduler, before, [addHint()]));
+	replacePolicy(profile);
+	const waitForHint = async (expected: number) => {
+		for (let attempt = 0; ; attempt++) {
+			const result = patch(scheduler, before, [addHint()]);
+			if (result.status === expected || attempt === 29) return result;
+			await setTimeout(200);
+		}
+	};
+	const simulated = json(await waitForHint(0));
+	checkIndependentOperations();
 	assert.equal(simulated.metadata.annotations[hint], addHint().value);
 	assert.deepEqual(get(), before);
 
@@ -298,6 +398,58 @@ test("the generated source sample policy admits exactly the scheduler hint updat
 	]) {
 		refuse(patch(scheduler, before, [addHint(), change]));
 	}
+	const materialMetadata = {
+		...pod.metadata,
+		annotations: { ...pod.metadata.annotations },
+	};
+	for (const [manifest, change] of [
+		[
+			{
+				apiVersion: "v1",
+				kind: "ConfigMap",
+				metadata: materialMetadata,
+				data: { probe: "original" },
+			},
+			metadataChange("/data/probe", "changed"),
+		],
+		[
+			{
+				apiVersion: "networking.k8s.io/v1",
+				kind: "NetworkPolicy",
+				metadata: materialMetadata,
+				spec: {
+					podSelector: { matchLabels: pod.metadata.labels },
+					policyTypes: ["Egress"],
+					egress: [],
+				},
+			},
+			metadataChange("/spec/egress", [{}]),
+		],
+	] as const) {
+		const original = json(create(manifest, writer));
+		json(patch(writer, original, [change]));
+		refuse(patch(scheduler, original, [addHint(), change]));
+		assert.deepEqual(get(manifest.kind), original);
+	}
+	const programUpdate = patch(scheduler, before, [
+		addHint(),
+		metadataChange("/spec/containers/0/command", ["/bin/false"]),
+	]);
+	assert.equal(programUpdate.status, 1, programUpdate.stdout);
+	assert.match(
+		programUpdate.stderr,
+		/spec: Forbidden: pod updates may not change fields/u,
+	);
+
+	replacePolicy({ ...profile, namespaceUid: installationId });
+	refuse(await waitForHint(1));
+	assert.deepEqual(get(), before);
+	replacePolicy({ ...profile, namespaceUid: undefined });
+	json(await waitForHint(0));
+	assert.deepEqual(get(), before);
+	replacePolicy(profile);
+	json(await waitForHint(0));
+
 	const deleted = kubectl([
 		`--as=${scheduler}`,
 		"--as-group=system:masters",
@@ -394,27 +546,7 @@ test("the generated source sample policy admits exactly the scheduler hint updat
 			"json",
 		]),
 	);
-	json(
-		kubectl(
-			[
-				"create",
-				"--raw",
-				`/api/v1/namespaces/${namespace}/pods/${name}/binding`,
-				"-f",
-				"-",
-			],
-			{
-				apiVersion: "v1",
-				kind: "Binding",
-				metadata: { name, namespace },
-				target: {
-					apiVersion: "v1",
-					kind: "Node",
-					name: "virtual-kubelet-eci-a",
-				},
-			},
-		),
-	);
+	json(bindPod(false));
 	refuse(patch(scheduler, get(), [addHint()]));
 	assert.equal(
 		kubectl([

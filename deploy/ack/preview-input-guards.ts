@@ -320,6 +320,7 @@ function sourceSampleSchedulerUpdate(profile: GuardProfile) {
 		request.userInfo.username == 'system:kube-scheduler' &&
 		namespaceObject.metadata.name == '${namespaceFor(profile.slot)}' &&
 		!has(namespaceObject.metadata.deletionTimestamp) &&
+		${profile.namespaceUid ? `dyn(namespaceObject).metadata.uid == '${profile.namespaceUid}' &&` : ""}
 		namespaceObject.metadata.labels['${annotation}environment'] == '${profile.slot}' &&
 		namespaceObject.metadata.labels['${annotation}bootstrap-id'] == '${profile.installationId}' &&
 		oldObject.metadata.name == object.metadata.name &&
