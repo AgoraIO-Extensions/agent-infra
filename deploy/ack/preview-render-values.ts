@@ -6,6 +6,7 @@ import { privateBytes } from "./private-input.ts";
 import { loadPreviewLane, type PreviewInstallationSlot } from "./preview-installation.ts";
 import { installedManifestImages } from "./preview-release.ts";
 import { matchesInstalledPreviewSlot, matchesPreviewCandidateInstallation, previewSlot } from "./preview-slot.ts";
+import { inlineWorkerNetworkCapacity } from "./production-evaluation-input.ts";
 
 const templateIds = ["codex", "claude", "opencode", "pi"];
 const roles = ["api", "worker"] as const;
@@ -145,12 +146,7 @@ export function projectPreviewPlacementTokens(text: string, tokens: Readonly<Rec
 }
 
 export function inlinePreviewWorkerNetwork(network: string, readCapacity: () => unknown) {
-	const capacityImport = "import sessionCapacity from './session-capacity.json' with { type: 'json' };";
-	if (!network.startsWith(capacityImport + "\n")) return network;
-	const config = readCapacity() as Record<string, unknown>;
-	assert(config?.schemaVersion === 1, "PREVIEW_RENDER_NETWORK_INVALID");
-	const { modelEgress, dnsEgress, workspaceSnapshotEgress } = config;
-	return "const sessionCapacity = " + JSON.stringify({ modelEgress, dnsEgress, workspaceSnapshotEgress }) + ";" + network.slice(capacityImport.length);
+	return inlineWorkerNetworkCapacity(network, readCapacity, "PREVIEW_RENDER_NETWORK_INVALID");
 }
 
 export async function previewClaudePaseoCandidate(

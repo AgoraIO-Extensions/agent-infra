@@ -160,14 +160,33 @@ test("production installer renders the selected App Worker companion through Hel
 		).toString("base64"),
 	});
 	const renderer = join(environment, "scripts/render-values.mjs");
-	writeFileSync(
-		renderer,
-		`import {readFileSync} from 'node:fs';
-const values = ${JSON.stringify(values)};
+	const rendererSource = (
+		fixture: object = values,
+		readRelease = true,
+	) => `import {readFileSync} from 'node:fs';
+import {pathToFileURL} from 'node:url';
+const {renderProductionEvaluationStorage} = await import(pathToFileURL(process.env.AGENT_INFRA_EVALUATION_RENDERER_MODULE));
+const values = ${JSON.stringify(fixture)};
 const release = process.env.AGENT_INFRA_RELEASE_FILE;
-if (release) values.deploymentRelease = JSON.parse(readFileSync(release));
-process.stdout.write(JSON.stringify(values));\n`,
-	);
+if (${readRelease} && release) values.deploymentRelease = JSON.parse(readFileSync(release));
+const manifest = JSON.parse(readFileSync(new URL('../.secrets/prod/secrets.json', import.meta.url)));
+renderProductionEvaluationStorage(values, manifest, 'agent-infra', {executorStdin: true});
+process.stdout.write(JSON.stringify(values));\n`;
+	writeFileSync(renderer, rendererSource());
+	const runExecutorRenderer = () =>
+		spawnSync(process.execPath, [renderer], {
+			env: {
+				...env,
+				AGENT_INFRA_EVALUATION_RENDERER_MODULE: join(tools, rendererPath),
+			},
+			input: "fixture stdin without an Eval declaration",
+			encoding: "utf8",
+		});
+	const executorValues = () => {
+		const result = runExecutorRenderer();
+		assert.equal(result.status, 0, result.stderr);
+		return result.stdout;
+	};
 
 	const render = (chart: string, generated: string, ...args: string[]) =>
 		spawnSync(
@@ -250,8 +269,8 @@ process.stdout.write(JSON.stringify(values));\n`,
 		}),
 	);
 	const executor = render(
-		installer.chart,
-		JSON.stringify({ ...values, deploymentRelease }),
+		env.AGENT_INFRA_CHART_DIR,
+		executorValues(),
 		"-f",
 		protectedLayer,
 		"--is-upgrade",
@@ -261,6 +280,178 @@ process.stdout.write(JSON.stringify(values));\n`,
 	assert.match(
 		Buffer.from(files["configuration.mjs"], "base64").toString(),
 		/export const automaticTemplatePublications=/u,
+	);
+	await t.test(
+		"production Worker network configuration loads the same from the rendered file and the deployment directory",
+		async (t) => {
+			t.after(() => writeFileSync(renderer, rendererSource()));
+			const networkFile = "worker-network.mjs";
+			const capacityFile = "session-capacity.json";
+			const capacity = {
+				schemaVersion: 1,
+				modelEgress: [{ host: "model.fixture.invalid" }],
+				dnsEgress: { port: 53 },
+				workspaceSnapshotEgress: { port: 443 },
+			};
+			const network = [
+				"import sessionCapacity from './session-capacity.json' with { type: 'json' };",
+				"export const workloadInput = { policy: { routeNamespace: process.env.PLATFORM_WORKER_NAMESPACE, modelEgress: sessionCapacity.modelEgress, dnsEgress: sessionCapacity.dnsEgress, workspaceSnapshotEgress: sessionCapacity.workspaceSnapshotEgress } };",
+				"export const nativeMetadataGateway = { port: Number(process.env.PLATFORM_WORKER_NATIVE_METADATA_GATEWAY_PORT) };",
+				"",
+			].join("\n");
+			const deployment = join(root, "deployed-configuration");
+			const single = join(root, "single-network-file");
+			mkdirSync(deployment);
+			mkdirSync(single);
+			writeFileSync(join(deployment, networkFile), network);
+			writeFileSync(join(deployment, capacityFile), JSON.stringify(capacity));
+			const setWorkerNetwork = (source: string, capacityInput = "") =>
+				writeFileSync(
+					renderer,
+					rendererSource({
+						...values,
+						deploymentRelease,
+						worker: { nativeMetadataGateway: { enabled: true, port: 3014 } },
+						configuration: {
+							...values.configuration,
+							worker: {
+								...values.configuration.worker,
+								[networkFile]: Buffer.from(source).toString("base64"),
+								...(capacityInput && {
+									[capacityFile]: Buffer.from(capacityInput).toString("base64"),
+								}),
+							},
+						},
+					}),
+				);
+			setWorkerNetwork(network, JSON.stringify(capacity));
+			const projected = render(
+				installer.chart,
+				installer.renderValues(environment, []),
+			);
+			assert.equal(projected.status, 0, projected.stderr);
+			const protectedRender = render(
+				env.AGENT_INFRA_CHART_DIR,
+				executorValues(),
+				"-f",
+				protectedLayer,
+			);
+			assert.equal(protectedRender.status, 0, protectedRender.stderr);
+			assert.ok(
+				Buffer.from(projected.stdout).equals(
+					Buffer.from(protectedRender.stdout),
+				),
+				"installer and protected executor must render the same full Helm stdout with the network import",
+			);
+			const projectedDocuments = parseAllDocuments(projected.stdout).map(
+				(doc) => doc.toJS(),
+			);
+			const projectedWorker = projectedDocuments.find(
+				(doc) =>
+					doc?.kind === "Deployment" &&
+					doc.metadata.name === "agent-infra-worker",
+			);
+			const projectedFiles = installer.cachePlanWorkerConfiguration(
+				projectedDocuments,
+				projectedWorker,
+				"agent-infra",
+			);
+			writeFileSync(
+				join(single, networkFile),
+				Buffer.from(projectedFiles[networkFile], "base64"),
+			);
+			const container = projectedWorker.spec.template.spec.containers.find(
+				(item: { name: string }) => item.name === "platform-worker",
+			);
+			const settings = Object.fromEntries(
+				container.env.map((item: { name: string }) => [item.name, item]),
+			);
+			assert.equal(
+				settings.PLATFORM_WORKER_NAMESPACE.valueFrom.fieldRef.fieldPath,
+				"metadata.namespace",
+			);
+			assert.equal(
+				settings.PLATFORM_WORKER_NATIVE_METADATA_GATEWAY_ENABLED.value,
+				"true",
+			);
+			const load = (directory: string) =>
+				JSON.parse(
+					execFileSync(
+						process.execPath,
+						[
+							"--input-type=module",
+							"--eval",
+							"const { workloadInput, nativeMetadataGateway } = await import(process.argv[1]); process.stdout.write(JSON.stringify({ workloadInput, nativeMetadataGateway }));",
+							pathToFileURL(join(directory, networkFile)).href,
+						],
+						{
+							encoding: "utf8",
+							env: {
+								PLATFORM_WORKER_NAMESPACE: projectedWorker.metadata.namespace,
+								PLATFORM_WORKER_NATIVE_METADATA_GATEWAY_PORT:
+									settings.PLATFORM_WORKER_NATIVE_METADATA_GATEWAY_PORT.value,
+							},
+						},
+					),
+				);
+			const fromDirectory = load(deployment);
+			assert.deepEqual(fromDirectory, {
+				workloadInput: {
+					policy: {
+						routeNamespace: "agent-infra",
+						modelEgress: capacity.modelEgress,
+						dnsEgress: capacity.dnsEgress,
+						workspaceSnapshotEgress: capacity.workspaceSnapshotEgress,
+					},
+				},
+				nativeMetadataGateway: { port: 3014 },
+			});
+			assert.deepEqual(load(single), fromDirectory);
+
+			const inlined = Buffer.from(
+				projectedFiles[networkFile],
+				"base64",
+			).toString("utf8");
+			setWorkerNetwork(inlined);
+			const oldValues = executorValues();
+			assert.equal(
+				JSON.parse(oldValues).configuration.worker[networkFile],
+				projectedFiles[networkFile],
+			);
+			const oldProtected = render(
+				env.AGENT_INFRA_CHART_DIR,
+				oldValues,
+				"-f",
+				protectedLayer,
+			);
+			const oldInstaller = render(
+				installer.chart,
+				installer.renderValues(environment, []),
+			);
+			assert.equal(oldProtected.status, 0, oldProtected.stderr);
+			assert.equal(oldInstaller.status, 0, oldInstaller.stderr);
+			assert.ok(
+				Buffer.from(oldInstaller.stdout).equals(
+					Buffer.from(oldProtected.stdout),
+				),
+				"installer and protected executor must render the same full Helm stdout with an inlined network module",
+			);
+
+			const invalidCapacity = "redacted-network-capacity-fixture";
+			setWorkerNetwork(network, invalidCapacity);
+			const invalid = runExecutorRenderer();
+			assert.equal(invalid.status, 1);
+			assert.equal(invalid.stdout, "");
+			assert.match(
+				invalid.stderr,
+				/Error: DEPLOY_PRODUCTION_WORKER_NETWORK_INVALID/u,
+			);
+			assert.doesNotMatch(invalid.stderr, /redacted-network-capacity-fixture/u);
+			assert.throws(
+				() => installer.renderValues(environment, []),
+				/^Error: DEPLOY_EVALUATION_INSTALLER_RENDER_FAILED$/u,
+			);
+		},
 	);
 	assert.throws(
 		() => withoutSource.renderValues(environment, []),
@@ -362,7 +553,16 @@ process.stdout.write(JSON.stringify(values));\n`,
 	writeFileSync(appFile, appBytes);
 	writeFileSync(
 		renderer,
-		`process.stdout.write(${JSON.stringify(JSON.stringify({ ...values, deploymentRelease: { ...deploymentRelease, source: { repository, sha: legacySha } } }))});\n`,
+		rendererSource(
+			{
+				...values,
+				deploymentRelease: {
+					...deploymentRelease,
+					source: { repository, sha: legacySha },
+				},
+			},
+			false,
+		),
 	);
 	assert.throws(
 		() => installer.renderValues(environment, []),

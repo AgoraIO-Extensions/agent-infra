@@ -208,6 +208,36 @@ export function productionPublicationWorkerValues(bytes: Buffer | string) {
 	return { configuration: { worker: { [workerCompanion]: encoded } } };
 }
 
+export function inlineWorkerNetworkCapacity(network: string, readCapacity: () => unknown, invalid: string): string {
+	const capacityImport = "import sessionCapacity from './session-capacity.json' with { type: 'json' };";
+	if (!network.startsWith(capacityImport + "\n")) return network;
+	const capacity = readCapacity();
+	if (!object(capacity) || capacity.schemaVersion !== 1) throw new Error(invalid);
+	const { modelEgress, dnsEgress, workspaceSnapshotEgress } = capacity;
+	return "const sessionCapacity = " + JSON.stringify({ modelEgress, dnsEgress, workspaceSnapshotEgress }) +
+		";" + network.slice(capacityImport.length);
+}
+
+function inlineProductionWorkerNetwork(worker: Record<string, unknown>) {
+	const file = "worker-network.mjs";
+	const encoded = worker[file];
+	if (typeof encoded !== "string") return;
+	const network = Buffer.from(encoded, "base64").toString("utf8");
+	const invalid = "DEPLOY_PRODUCTION_WORKER_NETWORK_INVALID";
+	try {
+		const projected = inlineWorkerNetworkCapacity(network, () => {
+			const capacity = worker["session-capacity.json"];
+			if (typeof capacity !== "string") throw new Error();
+			const bytes = Buffer.from(capacity, "base64");
+			const json = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+			return JSON.parse(json);
+		}, invalid);
+		if (projected !== network) worker[file] = Buffer.from(projected).toString("base64");
+	} catch {
+		throw new Error(invalid);
+	}
+}
+
 function installerGit(root: string, ...args: string[]) {
 	const result = spawnSync("git", ["--no-optional-locks", "--no-replace-objects", "-C", root, ...args], {
 		timeout: 30_000, stdio: ["ignore", "pipe", "pipe"],
@@ -442,8 +472,10 @@ export function renderProductionEvaluationStorage(values: RenderValues, manifest
 	source: { executorStdin: true } | { kubeconfig: string }) {
 	if (hasUnapprovedEvaluationValues(values)) throw new Error(legacyProductionEvaluationMaterial);
 	const reference = productionEvaluationReference(manifest);
+	if (reference && laneNamespace !== namespace) throw new Error("DEPLOY_EVALUATION_REFERENCE_INVALID");
+	const worker = values.configuration?.worker;
+	if (object(worker)) inlineProductionWorkerNetwork(worker);
 	if (!reference) return;
-	if (laneNamespace !== namespace) throw new Error("DEPLOY_EVALUATION_REFERENCE_INVALID");
 
 	const { runtime } = "executorStdin" in source ? verifyInput(reference, readExecutorInput()) :
 		readInstallerInput(reference, source.kubeconfig);
