@@ -229,9 +229,11 @@ test("installation rendering reads the ordinary switch through production YAML m
 });
 
 test("workload admission uses the current installation, exact candidate, and retained rollback content", async (t) => {
-	const { prepareProductionWorkloadAdoption } = await import(
-		"../deploy/ack/production-workload-adoption.ts"
-	);
+	const {
+		prepareProductionWorkloadAdoption,
+		prepareSelectedProductionWorkloadAdoption,
+		renderSelectedProductionWorkloadCandidate,
+	} = await import("../deploy/ack/production-workload-adoption.ts");
 	const { execPath, env } = process;
 	const directory = mkdtempSync(join(tmpdir(), "workload-adoption-"));
 	const bin = join(directory, "bin");
@@ -360,8 +362,13 @@ const { readFileSync } = await import("node:fs");
 const { spawnSync } = await import("node:child_process");
 const state = JSON.parse(readFileSync(process.env.ISSUE_5549_FIXTURE, "utf8"));
 const args = process.argv.slice(2);
+	const input = () => {
+		const bytes = readFileSync(0);
+		if (state.expectedStdin && !bytes.equals(Buffer.from(state.expectedStdin))) process.exit(4);
+		return bytes;
+	};
 if (args[0] === "template") {
-	const r = spawnSync(process.env.ISSUE_5549_HELM, args, { stdio: "inherit" });
+	const r = spawnSync(process.env.ISSUE_5549_HELM, args, { input: input(), stdio: ["pipe", "inherit", "inherit"] });
 	process.exit(r.status ?? 1);
 }
 const read = (field) => args[args.indexOf(field) + 1];
@@ -369,7 +376,7 @@ const print = (value) => process.stdout.write(typeof value === "string" ? value 
 const archive = state.archives[read("--revision")];
 if (args.includes("upgrade")) {
 	if (!(args.includes("--dry-run=server") && args.includes("--hide-secret") && read("--kubeconfig") === process.env.ISSUE_5549_KUBECONFIG)) process.exit(2);
-	JSON.parse(readFileSync(0, "utf8"));
+	JSON.parse(input().toString());
 	print(state.candidate);
 } else if (args.includes("history")) print(state.rows);
 else if (args.includes("status")) print({...archive.record, manifest:archive.manifest, config:archive.config});
@@ -401,13 +408,16 @@ else process.exit(3);
 	});
 	const write = (state: typeof installation) =>
 		writeFileSync(material, JSON.stringify(state));
+	const workload = {
+		app: directory,
+		work: directory,
+		namespaceUid,
+		serverVersion: "v1.36.1",
+		kubeconfig: testEnvironment.ISSUE_5549_KUBECONFIG,
+	};
 	const prepare = () =>
 		prepareProductionWorkloadAdoption({
-			app: directory,
-			work: directory,
-			namespaceUid,
-			serverVersion: "v1.36.1",
-			kubeconfig: testEnvironment.ISSUE_5549_KUBECONFIG,
+			...workload,
 			installer: {
 				chart,
 				renderValues: () => JSON.stringify(values),
@@ -426,6 +436,151 @@ else process.exit(3);
 		[installationValue(14, sourceSha)]: sourceSha,
 		[installationValue(10, oldSha)]: oldSha,
 	});
+	await t.test(
+		"selected values reach template and admission Helm through the pending renderer with exact bytes",
+		async (t) => {
+			const expectedStdin = `\n${JSON.stringify(values, null, 2)}\r\n`;
+			writeFileSync(
+				material,
+				JSON.stringify({ ...installation, expectedStdin }),
+			);
+			t.after(() => write(installation));
+			const selection = { publishedPrefix: "publish.fixture.invalid/project" };
+			let guardCalls = 0;
+			const installer = {
+				chart,
+				async renderSelectedValues(
+					app: string,
+					coordinates: unknown,
+					options: unknown,
+				) {
+					assert.equal(app, directory);
+					assert.deepEqual(coordinates, { ...selection, environment: "prod" });
+					assert.deepEqual(options, { pending: true });
+					return { json: expectedStdin, missing: [] };
+				},
+				renderValues: () =>
+					assert.fail("selected rendering must not fall back"),
+				requireUnchanged: () => {
+					guardCalls += 1;
+				},
+			};
+			const input = { ...workload, installer, selection };
+			const local = await renderSelectedProductionWorkloadCandidate(input);
+			assert.ok(
+				local.objects.some(
+					({ kind, metadata }) =>
+						kind === "Deployment" && metadata.name === "agent-infra-worker",
+				),
+			);
+			const adopted = await prepareSelectedProductionWorkloadAdoption(input);
+			assert.deepEqual(
+				adopted.workerAnnotationVariable,
+				prepared.workerAnnotationVariable,
+			);
+			const before = guardCalls;
+			local.requireUnchanged();
+			adopted.requireUnchanged();
+			assert.equal(guardCalls, before + 2);
+			const layer = join(directory, "values-prod.yaml");
+			t.after(() => writeFileSync(layer, "{}"));
+			const moved = {
+				...input,
+				installer: {
+					...installer,
+					async renderSelectedValues() {
+						writeFileSync(layer, "{}\n");
+						return { json: expectedStdin, missing: [] };
+					},
+				},
+			};
+			await assert.rejects(
+				renderSelectedProductionWorkloadCandidate(moved),
+				/DEPLOY_PRODUCTION_WORKLOAD_ADOPTION_UNPROVEN/u,
+			);
+		},
+	);
+	await t.test(
+		"selected rendering errors propagate from both entry points without fallback",
+		async () => {
+			const denied = new Error("DEPLOY_RELEASE_INVALID");
+			const input = {
+				...workload,
+				selection: { publishedPrefix: "publish.fixture.invalid/project" },
+				installer: {
+					chart,
+					async renderSelectedValues() {
+						throw denied;
+					},
+					renderValues: () =>
+						assert.fail("selected rendering must not fall back"),
+					requireUnchanged: () => {},
+				},
+			};
+			await assert.rejects(
+				renderSelectedProductionWorkloadCandidate(input),
+				(error) => error === denied,
+			);
+			await assert.rejects(
+				prepareSelectedProductionWorkloadAdoption(input),
+				(error) => error === denied,
+			);
+		},
+	);
+	await t.test(
+		"selected rendering keeps the chosen environment and installer across the wait",
+		async () => {
+			for (const render of [
+				renderSelectedProductionWorkloadCandidate,
+				prepareSelectedProductionWorkloadAdoption,
+			]) {
+				let originalGuards = 0;
+				const registry = {
+					endpoint: "https://publish.fixture.invalid",
+					imageReferencePrefix: "publish.fixture.invalid",
+				};
+				const original = {
+					chart,
+					async renderSelectedValues(
+						app: string,
+						selection: { legacyRegistry?: typeof registry },
+					) {
+						await Promise.resolve();
+						assert.equal(app, directory);
+						assert.equal(
+							selection.legacyRegistry?.endpoint,
+							"https://publish.fixture.invalid",
+						);
+						return { json: JSON.stringify(values), missing: [] };
+					},
+					requireUnchanged: () => {
+						originalGuards += 1;
+					},
+				};
+				const input = {
+					...workload,
+					selection: {
+						publishedPrefix: "publish.fixture.invalid/project",
+						legacyRegistry: registry,
+					},
+					installer: original,
+				};
+				const result = render(input);
+				const changed = join(directory, "other");
+				input.app = changed;
+				input.kubeconfig = changed;
+				registry.endpoint = "https://changed.fixture.invalid";
+				input.installer = {
+					...original,
+					chart: changed,
+					requireUnchanged: () => assert.fail("substituted guard"),
+				};
+				original.requireUnchanged = () => assert.fail("substituted method");
+				await result;
+				assert.ok(originalGuards > 0);
+			}
+		},
+	);
 	await t.test(
 		"a real database-only bootstrap archive grants no Worker annotation or legacy removal",
 		() => {

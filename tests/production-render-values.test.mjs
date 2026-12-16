@@ -424,3 +424,25 @@ test("production ignores retired single-Agent declarations and refuses target fi
 		rmSync(join(root, file));
 	}
 });
+
+test("production refuses the historical unscoped p1 receipt and accepts a historical production receipt", (t) => {
+	const { input } = fixture(t);
+	const historical = structuredClone(release);
+	historical.manifests["runtime-host"].images.customBase = image(
+		"custom-agent-base",
+		"a",
+	);
+	const historicalProduction = { ...input, release: historical };
+	assert.deepEqual(
+		JSON.parse(renderSelectedProductionValues(historicalProduction).json)
+			.deploymentRelease,
+		historical,
+	);
+
+	const oldP1 = structuredClone(historical);
+	oldP1.source.branchSha256 = "b".repeat(64);
+	assert.throws(
+		() => renderSelectedProductionValues({ ...input, release: oldP1 }),
+		/^Error: DEPLOY_RELEASE_INVALID$/u,
+	);
+});

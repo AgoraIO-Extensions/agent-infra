@@ -15,6 +15,7 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 import { parseAllDocuments } from "yaml";
+import { renderSelectedProductionWorkloadCandidate } from "../deploy/ack/production-workload-adoption.ts";
 import { productionChartValues } from "./fixtures/ack-chart-values.ts";
 
 const companion = "template-publication.mjs";
@@ -341,7 +342,9 @@ process.stdout.write(JSON.stringify(values));\n`;
 			);
 			writeFileSync(
 				join(material, "installation.json"),
-				JSON.stringify({ installationId: "fixture" }),
+				JSON.stringify({
+					installationId: "00000000-0000-4000-8000-000000000001",
+				}),
 			);
 			writeFileSync(
 				join(environment, ".secrets/prod/secrets.json"),
@@ -367,6 +370,59 @@ process.stdout.write(JSON.stringify(values));\n`;
 				generated.images.worker,
 				`${pullPrefix}/platform-worker@sha256:${"a".repeat(64)}`,
 			);
+
+			const pending = join(root, "pending-environment");
+			cpSync(environment, pending, { recursive: true });
+			writeFileSync(
+				join(pending, "values-prod.yaml"),
+				JSON.stringify({ configuration: { enabled: true } }),
+			);
+			const secrets = join(pending, ".secrets/prod");
+			mkdirSync(join(secrets, "release-config", sha), { recursive: true });
+			for (const role of ["api", "worker"]) {
+				const config = join(secrets, "config", role);
+				mkdirSync(config, { recursive: true });
+				const source = `const pin = ${JSON.stringify(image("platform-worker").digest)};\n`;
+				const workerValues = `const templateModelBindings=[];\nconst worker = {skillDeliveryImage:${JSON.stringify(generated.images.worker)}};\n`;
+				writeFileSync(
+					join(config, "configuration.mjs"),
+					source + (role === "worker" ? workerValues : ""),
+				);
+			}
+			writeFileSync(
+				join(secrets, "config/api/template-validation-codex.json"),
+				"{}",
+			);
+			const candidate = await renderSelectedProductionWorkloadCandidate({
+				app: pending,
+				work: root,
+				serverVersion: "v1.36.1",
+				kubeconfig: join(root, "unused"),
+				namespaceUid: "00000000-0000-4000-8000-000000000001",
+				installer: prepared,
+				selection: { publishedPrefix },
+			});
+			const worker = candidate.objects.find(
+				({ kind, metadata }) =>
+					kind === "Deployment" && metadata.name === "agent-infra-worker",
+			);
+			assert.ok(worker);
+			const roleFiles = (role: string) => {
+				const secret = candidate.objects.find(
+					({ kind, metadata }) =>
+						kind === "Secret" &&
+						metadata.labels?.["app.kubernetes.io/component"] ===
+							`platform-${role}`,
+				);
+				assert.ok(secret && "data" in secret);
+				return secret.data as Record<string, string>;
+			};
+			assert.ok(roleFiles("worker")["configuration.mjs"]);
+			assert.equal(
+				roleFiles("api")["template-validation-codex.json"],
+				undefined,
+			);
+			candidate.requireUnchanged();
 		},
 	);
 	await t.test(
