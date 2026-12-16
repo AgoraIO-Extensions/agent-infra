@@ -49,3 +49,8 @@ if [[ "$managed_cache" == true ]]; then
 fi
 
 CI=1 pnpm install --frozen-lockfile || fail "pnpm $pnpm_pin install --frozen-lockfile failed"
+
+isolation_config="$HOME/.config/agent-infra/orca-docker.json"
+if [[ -e "$isolation_config" || -L "$isolation_config" ]]; then
+  node scripts/orca-vm/workspace.mjs setup || fail "Isolated workspace setup failed"
+fi
