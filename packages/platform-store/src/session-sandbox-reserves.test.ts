@@ -12,6 +12,7 @@ import { validateAgentWorkloadDesiredV1 } from "@agent-infra/contracts/workload"
 import {
 	createFakeModelCatalogAdapterV1,
 	projectRuntimeModelConfigurationV4,
+	type SdkSessionWriteApprovalV1,
 } from "@agent-infra/model-catalog";
 import {
 	type ConversationExecutionAuthorityV1,
@@ -56,6 +57,7 @@ import {
 	sessionSandboxRuntimeAuthFixture,
 } from "../../../apps/platform-worker/src/test-support/session-sandbox-v4.js";
 import {
+	createSessionSandboxWorkerPolicyV1,
 	sessionRecoveryConversationAdmissionsV1,
 	workloadResourceConfigurationHashV1,
 } from "../../../apps/platform-worker/src/workload-runtime.js";
@@ -63,6 +65,7 @@ import { workloadSkillFixtureV1 } from "../../../tests/fixtures/workload-skill.j
 import { catalogFixture } from "../../model-catalog/src/catalog.fixture.js";
 import { PostgresAgentConfigurationQueryV1 } from "./agent-configuration.query.js";
 import { PostgresAgentManagementTransactionV1 } from "./agent-management.js";
+import { PostgresConversationDispatchStoreV1 } from "./conversation-dispatch.js";
 import { PostgresConversationExecutionTransactionV1 } from "./conversation-execution.js";
 import { migratePlatformDatabase } from "./migrate.js";
 import {
@@ -181,12 +184,14 @@ function reserves(configuration = config) {
 function execution(
 	configuration: SessionSandboxReserveConfigurationV1 | null = config,
 	workspaceCheckpointProfile?: WorkspaceCheckpointPodProfileV1,
+	sdkSessionWriteApprovals?: readonly SdkSessionWriteApprovalV1[],
 ) {
 	const store = new PostgresConversationExecutionTransactionV1({
 		databaseUrl: database.databaseUrl,
 		userDirectory: directory,
 		sessionSandboxReserves: configuration ?? undefined,
 		workspaceCheckpointProfile,
+		sdkSessionWriteApprovals,
 	});
 	stores.push(store);
 	return store;
@@ -483,6 +488,186 @@ async function seedReserveAgent(
 beforeEach(() => seedReserveAgent());
 
 describe("real PostgreSQL reserve/Conversation transactions", () => {
+	it.each(["compatibility", "enabled"] as const)(
+		"recovers the admitted SDK allocation after %s is rolled back",
+		async (phase) => {
+			const compat = phase === "compatibility";
+			const eci = { ...workloadTestPolicy, namespace: config.namespace };
+			const acs = {
+				...eci,
+				sessionRuntimePlacement: {
+					compute: "acs",
+					architecture: "amd64",
+				} as const,
+			};
+			const sourcePolicy = compat ? acs : eci;
+			const rollbackPolicy = acs;
+			const sourceHash = workloadResourceConfigurationHashV1(sourcePolicy);
+			const repository = "registry.example.test/runtime/codex";
+			const projection = await seedReserveAgent(
+				"codex",
+				true,
+				false,
+				repository,
+				sourceHash,
+			);
+			const binding = projection.standardTemplateBinding;
+			const original = {
+				schemaVersion: 1 as const,
+				imageDigest,
+				resourceProfileRef: sourcePolicy.resourceProfileRef,
+				resourceConfigurationHash: sourceHash,
+				maximumConcurrentExecutions: 8,
+				conformanceEvidenceHash: "c".repeat(64),
+			};
+			const compatibleApproval = {
+				binding,
+				profile: {
+					...original,
+					resourceConfigurationHash: workloadResourceConfigurationHashV1(acs),
+					...(compat ? {} : { conformanceEvidenceHash: "d".repeat(64) }),
+				},
+			};
+			const phaseApprovals = compat ? [compatibleApproval] : undefined;
+			if (!compat) {
+				const denied = execution(null, undefined, [compatibleApproval]);
+				await expect(
+					create(denied, "user-a", "web", "wrong-stage"),
+				).rejects.toThrow();
+				expect(await sql`select 1 from platform.conversations`).toHaveLength(0);
+				expect(
+					await sql`select 1 from platform.session_sandbox_allocations`,
+				).toHaveLength(0);
+				expect(await sql`select 1 from platform.outbox_items`).toHaveLength(0);
+			}
+			const result = await create(execution(null, undefined, phaseApprovals));
+			if (result.outcome !== "accepted")
+				throw new Error("Expected committed Session");
+			const conversationId = result.result.conversationId;
+			const [outbox] =
+				await sql`select id from platform.outbox_items where scope_id = ${conversationId} and operation = 'conversation.sandbox.reconcile.v1'`;
+			expect(outbox).toBeDefined();
+			const worker = (
+				policy: typeof eci,
+				approvals?: readonly SdkSessionWriteApprovalV1[],
+				includeOriginal = true,
+			) =>
+				createSessionSandboxWorkerPolicyV1({
+					policy,
+					templateModelBindings: [binding],
+					executionCapacityProfiles: !includeOriginal
+						? [compatibleApproval.profile]
+						: compat
+							? [original]
+							: [original, compatibleApproval.profile],
+					sdkSessionWriteApprovals: approvals,
+				});
+			const dispatch = (sandboxPolicy: ReturnType<typeof worker>) => {
+				const store = new PostgresConversationDispatchStoreV1({
+					databaseUrl: database.databaseUrl,
+					userDirectory: directory,
+					sandboxPolicy,
+				});
+				stores.push(store);
+				return store;
+			};
+			const request = {
+				schemaVersion: 1 as const,
+				itemId: outbox!.id,
+				leaseDurationMs: 30_000,
+			};
+			const sourceWorker = dispatch(worker(sourcePolicy, phaseApprovals));
+			const adopted = await sourceWorker.claimSandboxReconciliation({
+				...request,
+				workerId: "initial-worker",
+			});
+			if (!adopted) throw new Error("Expected first allocation claim");
+			expect(adopted.modelProjection).toEqual(projection);
+			const [before] =
+				await sql`select sandbox_id, resource_policy, resource_fence from platform.session_sandbox_allocations where conversation_id = ${conversationId}`;
+			expect(before?.resource_policy).toMatchObject({
+				resourceConfigurationHash: sourceHash,
+			});
+			await sql`update platform.outbox_items set lease_expires_at = clock_timestamp() - interval '1 second' where id = ${outbox!.id}`;
+			const rollbackWorker = dispatch(
+				worker(rollbackPolicy, compat ? undefined : [compatibleApproval]),
+			);
+			if (!compat) {
+				const ignored = new Error("discard failed recovery check");
+				const reasons: string[] = [];
+				await expect(
+					sql.begin(async (tx) => {
+						const denied = await claimSandboxReconciliation(
+							tx,
+							{
+								itemId: outbox!.id,
+								workerId: "worker-without-original-eci",
+								leaseDurationMs: 30_000,
+								onWait: (reason) => reasons.push(reason),
+							},
+							worker(rollbackPolicy, [compatibleApproval], false),
+							directory,
+						);
+						expect(denied).toBeNull();
+						throw ignored;
+					}),
+				).rejects.toBe(ignored);
+				expect(reasons).toEqual(["capacity_mismatch"]);
+			}
+			const restored = await rollbackWorker.claimSandboxReconciliation({
+				...request,
+				workerId: "rollback-worker",
+			});
+			if (!restored)
+				throw new Error("Expected recovery of the committed allocation");
+			expect(restored.sandbox).toEqual(adopted.sandbox);
+			expect(restored.policy).toEqual(adopted.policy);
+			expect(restored.modelProjection).toEqual(projection);
+			expect(restored.deliveryFence).toBe(adopted.deliveryFence + 1);
+			expect(restored.resourceFence).toBe(adopted.resourceFence);
+			await expect(
+				rollbackWorker.prepareSandboxReconciliation({
+					claim: restored,
+					leaseDurationMs: 30_000,
+				}),
+			).resolves.toBe(true);
+			expect(
+				await sql`select sandbox_id, resource_policy, resource_fence from platform.session_sandbox_allocations where conversation_id = ${conversationId}`,
+			).toEqual([before]);
+			const observation = {
+				status: "ready" as const,
+				resources: (
+					[
+						"Pod",
+						"Service",
+						"ServiceAccount",
+						"PersistentVolumeClaim",
+						"NetworkPolicy",
+						"Secret",
+					] as const
+				).map((kind) => ({
+					kind,
+					namespace: config.namespace,
+					name: restored.sandbox.resourceName,
+					uid: `uid-${kind}`,
+					resourceVersion: "1",
+				})),
+			};
+			await expect(
+				sourceWorker.recordSandboxObservation({ claim: adopted, observation }),
+			).resolves.toBe("stale");
+			await expect(
+				rollbackWorker.recordSandboxObservation({
+					claim: restored,
+					observation,
+				}),
+			).resolves.toBe("committed");
+			expect(
+				await sql`select status from platform.outbox_items where id = ${outbox!.id}`,
+			).toEqual([{ status: "succeeded" }]);
+		},
+	);
+
 	it("prepares and claims a five-resource Pi reserve from the shared deployment profile", async () => {
 		const repository = "registry.example.test/runtime/pi";
 		const cluster = fakeKubernetesApi();
