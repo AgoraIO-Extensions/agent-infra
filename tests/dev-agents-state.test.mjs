@@ -148,6 +148,37 @@ test("a blocker has one investigator until it expires or resolves", () =>
 		);
 	}));
 
+test("a production blocker hands a different failed attempt to its own investigator", () =>
+	withDir((dir) => {
+		const open = (failureAttempt, issue, now) =>
+			openBlocker("deploy-production", {
+				agent: "releaser",
+				issue,
+				dir,
+				now: at(now),
+				failureAttempt,
+			});
+		assert.equal(open("103/1", 1, "2026-12-02T00:00:00Z").investigate, true);
+		const update = (failureAttempt) =>
+			updateBlocker("deploy-production", {
+				status: "located",
+				dir,
+				failureAttempt,
+				conclusion: `已修正生产 Plan ${failureAttempt} ${"a".repeat(40)}。输入已复核`,
+			});
+		update("103/1");
+		assert.equal(open("103/1", 1, "2026-12-02T00:05:00Z").investigate, false);
+		const next = open("100/2", 2, "2026-12-02T00:06:00Z");
+		assert.equal(next.investigate, true);
+		assert.equal(next.record.conclusion, "");
+		assert.deepEqual(next.record.waiting, [1, 2]);
+		assert.throws(() => update("103/1"), /STATE_FAILURE_ATTEMPT_CHANGED/);
+		update("100/2");
+		const wake = open("100/2", 2, "2026-12-03T00:00:00Z");
+		assert.equal(wake.investigate, false);
+		assert.equal(wake.record.status, "located");
+	}));
+
 test("the task card lists owned Issues and the blockers they wait on", () =>
 	withDir((dir) => {
 		assert.equal(taskCard({ session: "s1", dir }), "");

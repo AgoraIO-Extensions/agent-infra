@@ -699,10 +699,14 @@ test("production release reconciles a confirmed failed Plan and chronological ad
 		},
 	};
 
-	function historyWithFailure(initial, failureOverrides = {}) {
+	function historyWithFailure(
+		initial,
+		failureOverrides = {},
+		publication = release,
+	) {
 		const fixture = productionReleaseFixture({
 			history,
-			candidate: release,
+			candidate: publication,
 			initial,
 		});
 		const verify = fixture.runs.find((run) => run.id === 104);
@@ -818,6 +822,55 @@ test("production release reconciles a confirmed failed Plan and chronological ad
 				version: release.version,
 				revision: 113,
 			});
+		},
+	);
+
+	await t.test(
+		"a new Daily candidate needs its own input recheck before the first write",
+		async (t) => {
+			const fixture = historyWithFailure(
+				originalReceipt,
+				{},
+				{
+					...release,
+					version: "v1.2.0",
+					source: { sha: tomorrow, releaseRun: 3003, attempt: 1 },
+				},
+			);
+			const blocker = blockerFixture(t);
+			const read = (sourceSha, mirrorRun) =>
+				readProductionRelease(sourceSha, "104", mirrorRun, {
+					...fixture.options,
+					blockers: blocker.read,
+				});
+			blocker.locate(`已修正生产 Plan 103/1 ${source}。首日输入已修正`);
+			assert.equal((await read(source)).action, "publication");
+			const recheck = {
+				action: "recheck-input",
+				run: 103,
+				attempt: 1,
+				sourceSha: tomorrow,
+			};
+			assert.deepEqual(await read(tomorrow), recheck);
+			assert.deepEqual(await read(tomorrow, fixture.mirrorRun), recheck);
+			const api = fixture.options.api;
+			fixture.options.api = (path, args) =>
+				path === "git/ref/heads/main"
+					? { ref: "refs/heads/main", object: { type: "commit", sha: source } }
+					: api(path, args);
+			assert.deepEqual(await read(tomorrow), {
+				action: "wait",
+				reason: "source-unproven",
+			});
+			fixture.options.api = api;
+			fixture.verify.run_started_at = timestamp(10);
+			assert.equal((await read(tomorrow)).action, "wait");
+			fixture.verify.run_started_at = timestamp(13);
+			blocker.locate(`已修正生产 Plan 103/1 ${tomorrow}。新派单输入已复核`);
+			assert.equal((await read(tomorrow)).action, "publication");
+			const deploy = await read(tomorrow, fixture.mirrorRun);
+			assert.equal(deploy.sourceSha, tomorrow);
+			assert.equal(deploy.phase, "compatibility");
 		},
 	);
 

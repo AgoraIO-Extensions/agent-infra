@@ -225,6 +225,7 @@ function correctedSource(queue: Queue, blockers: typeof listBlockers): string | 
 	if (!failure?.beforeApply || !queue.settledWrite) return;
 	const blocker = blockers().find(record => record.key === "deploy-production");
 	if (blocker?.status !== "located" || blocker.investigator !== "releaser" ||
+		(blocker.failureAttempt !== undefined && blocker.failureAttempt !== `${failure.run}/${failure.attempt}`) ||
 		!(Date.parse(blocker.updatedAt) > Date.parse(failure.beforeApply.endedAt))) return;
 	const corrected = /^已修正生产 Plan ([1-9]\d*)\/([1-9]\d*) ([0-9a-f]{40})。\s*\S/u.exec(blocker.conclusion ?? "");
 	if (corrected?.[1] === String(failure.run) && corrected[2] === String(failure.attempt)) return corrected[3];
@@ -244,12 +245,19 @@ export async function readProductionRelease(sourceSha: string, verifyRun: string
 		const correction = snapshot.status === "chain-failed" ? correctedSource(snapshot, blockers) : undefined;
 		if (snapshot.status !== "idle" && !correction) return stopped();
 		const receipt = observation(verifyRun, snapshot, api, artifacts);
-		const correctedTarget = receipt?.sdkSessionWrite?.phase === "compatibility" ? receipt.sourceSha : sourceSha;
-		if (receipt && correction && correction !== correctedTarget) return stopped();
 		// The failure remains visible to the queue and patrol. Only this
 		// reviewed, proven non-writing attempt can continue through release gates.
 		const eligible = correction ? { ...snapshot, status: "idle" } : snapshot;
-		return productionReleaseDecision({ ...input, queue: adoptedQueue(eligible, receipt), receipt, candidate });
+		const decision = productionReleaseDecision({ ...input, queue: adoptedQueue(eligible, receipt), receipt, candidate });
+		const compatible = receipt?.sdkSessionWrite?.phase === "compatibility";
+		const correctedTarget = compatible ? receipt.sourceSha : sourceSha;
+		if (!correction || correction === correctedTarget || decision.action === "wait") return decision;
+		if (compatible || candidate) return stopped();
+		if (decision.action === "complete") return decision;
+		const main = api("git/ref/heads/main");
+		if (main.ref !== "refs/heads/main" || main.object?.type !== "commit" ||
+			!sha.test(main.object.sha ?? "") || !input.contains(sourceSha, main.object.sha)) return hold("source-unproven");
+		return { action: "recheck-input", run: snapshot.failure!.run, attempt: snapshot.failure!.attempt, sourceSha };
 	};
 
 	const current = queue();

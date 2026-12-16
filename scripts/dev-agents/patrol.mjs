@@ -1045,6 +1045,7 @@ export function evaluate(snapshot, now = new Date()) {
 			conclusion,
 			updatedAt: record.updatedAt,
 			wait: record.wait,
+			failureAttempt: record.failureAttempt,
 		});
 	// A `pr-<n>` blocker on an open Agent PR joins that PR's one finding.
 	const pullBlockers = new Map(
@@ -2903,7 +2904,11 @@ export async function patrol({
 						updateBlocker(item.key, {
 							status: "resolved",
 							conclusion: item.conclusion,
-							expect: { updatedAt: item.updatedAt, wait: item.wait },
+							expect: {
+								updatedAt: item.updatedAt,
+								wait: item.wait,
+								failureAttempt: item.failureAttempt,
+							},
 							dir,
 							now,
 						}) !== null,

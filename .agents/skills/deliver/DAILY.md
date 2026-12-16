@@ -36,6 +36,8 @@
    - 按 [release 核对生产写入阶段](../release/SKILL.md#核对生产写入阶段)用当日冻结提交和当前生产 Verify 回执取结果。
      缺证据时由 releaser 补读，已有 Verify 运行时等待。未就绪时记录原因，继续核对 p1。
    - `investigate` 仍按上面的失败 attempt 去重。本次先记录结果，进入第 3 步。
+   - `recheck-input` 时派「Daily 生产发版 <当日候选>」，请 releaser 按原失败结论复核该候选输入。同一候选已有复核在途时等待，
+     原失败 attempt 的排查沿用既有结论。
    - `continue` 或 `publication` 已给出兼容版本时，继续该版本和 App，跨日也沿用。派单写「Daily 生产发版 <已采用的兼容 App 提交>」。
      另起启用部署后，以实际 Verify 确认启用。18:00 前等待部署，18:00 后在已核实的当前版本上继续验收轮。
    - `complete` 表示发版已完成，进入第 3 步。

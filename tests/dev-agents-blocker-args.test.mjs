@@ -20,6 +20,56 @@ const files = (run) => {
 
 const event = ["--wait", "event", "--conclusion", "生产出现符合条件的样本"];
 
+test("the production blocker command binds updates to the named failure", () => {
+	const run = harness();
+	try {
+		const open = (...args) =>
+			JSON.parse(
+				run.state(
+					"blocker",
+					"open",
+					"deploy-production",
+					"--agent",
+					"releaser",
+					"--failure-attempt",
+					...args,
+				),
+			);
+		assert.equal(open("103/1").investigate, true);
+		run.state(
+			"blocker",
+			"update",
+			"deploy-production",
+			"located",
+			"--failure-attempt",
+			"103/1",
+			"--conclusion",
+			"输入已复核",
+		);
+		assert.equal(open("103/1").investigate, false);
+		assert.equal(open("100/2").investigate, true);
+		assert.match(
+			run.rejects(
+				"blocker",
+				"update",
+				"deploy-production",
+				"located",
+				"--failure-attempt",
+				"103/1",
+				"--conclusion",
+				"旧 attempt",
+			),
+			/STATE_FAILURE_ATTEMPT_CHANGED/,
+		);
+		assert.equal(
+			JSON.parse(run.state("blocker", "list"))[0].failureAttempt,
+			"100/2",
+		);
+	} finally {
+		run.close();
+	}
+});
+
 test("blocker open refuses what it cannot use and writes no blocker", () => {
 	const run = harness();
 	try {

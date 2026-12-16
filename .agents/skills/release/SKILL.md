@@ -35,6 +35,7 @@ node scripts/dev-agents/state.mjs blocker list
   `state.mjs log <issue> "等待 <目标> 下一次部署" --agent releaser`，交回主会话。
 - `chain-failed`：先检查第 3 步是否已为同一失败 attempt 记录输入修正。已有有效结论、且本次派单允许写生产时，按第 4 步重新判断。
   其余情况执行 `state.mjs blocker open deploy-<目标> --agent releaser --issue <派你来的 Issue>`，由巡检通知派你的主会话。
+  生产登记时加 `--failure-attempt <当前 run>/<当前 attempt>`，以完整队列里的 `failure` 为准。同一失败沿用结论，新失败由本次接手。
   返回 `investigate: false` 时沿用现有排查，登记后交回。首次接手时进入第 3 步。
 - 派单是「Daily 生产发版 <提交>」：生产为 `idle` 时进入第 4 步，为该提交发版或续做。派单是「Daily 排查生产部署链」：进入第 3 步记录结论并交回。
   Daily 派单没有 Issue，登记 `deploy-production` 卡点时不带 `--issue`。
@@ -52,10 +53,11 @@ node scripts/dev-agents/state.mjs blocker list
 2. 按原因处理：
    - 输入问题（版本、Helm 提交、镜像未同步）：修正输入后按原派单范围处理。生产 `deploy` 的首个 attempt 仅 Plan 失败、
      且同一 attempt 的完整 jobs 证明后续 job 全部跳过时，沿用现有 `deploy-production` 卡点记录结论。
-     执行 `node scripts/dev-agents/state.mjs blocker update deploy-production located --conclusion "已修正生产 Plan <run>/<attempt> <完整目标 SHA>。<原因和实际修正>"`。
+     执行 `node scripts/dev-agents/state.mjs blocker update deploy-production located --failure-attempt <run>/<attempt> --conclusion "已修正生产 Plan <run>/<attempt> <完整目标 SHA>。<原因和实际修正>"`。
      SHA 使用原派单冻结的合法候选，兼容已采用时使用同一 App。写权限按第 2 步核对。允许发版的派单回到第 4 步取得新的独立 Verify。
    - 需要改代码：交回主会话，写明错误码、失败位置和建议，由主会话派实现 Agent；
-   - 需要人（凭据、权限、外部系统）：`state.mjs blocker update deploy-<目标> waiting --conclusion "<原因>"`，交回主会话。
+   - 需要人（凭据、权限、外部系统）：`state.mjs blocker update deploy-<目标> waiting --conclusion "<原因>"`，生产加同一
+     `--failure-attempt <run>/<attempt>`，交回主会话。
    - 卡在部署目标以外的资源或入口：另登记一个带等待条件的卡点（`--wait`，见 deliver 第 5 步），交回主会话。
 3. 预检或审批类错误：只有能指出被挡住的 AC、现行规定或权限边界时才算卡点；不是这样的条件，沿原路径继续部署。
 4. 同一个错误码连续失败两次就停止重试，写结论后交回。
@@ -132,6 +134,9 @@ node deploy/release/production-release.ts <冻结完整提交> <生产 Verify �
 
 - `wait` 表示忙、回滚暂停或证据不足。采用基准、镜像、安装、健康或阶段不一致时重新取证。
 - `investigate` 转第 3 步。保留失败运行和已采用目标。原发布的 `resume` 只完成原发布恢复。
+- `recheck-input` 给出原失败 attempt 和新冻结候选。先核对本次有效派单和候选来源。依据原失败结论复核新候选的输入和可取得的
+  原门禁证据，确认原失败条件已修正后，按第 3 步为同一失败 attempt 更新结论，使用新候选的完整 SHA 和实际修正。再运行本入口。
+  当日继续使用当日冻结来源。兼容已采用时沿用该 App 的同源续发规则。
 - `continue` 给出已采用兼容版本及其 App，Daily 继续派它，跨日保留同一目标。紧急修复仍遵循本次派单的来源边界。
 - `publication` 表示要核对精确版本的发布和镜像同步。已有兼容版本时要求同一版本、App、发布 attempt 和镜像。
 - `deploy` 的命令仍须经过第 4 步的预览与网络证据检查。双准入基线首次更换 SDK 时，候选需在冻结 App 本身具备
