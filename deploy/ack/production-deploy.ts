@@ -1466,6 +1466,10 @@ function prepareImageBindings(context: Context, revision: number, live: any, rel
  * `images.retainedTemplateReleases` (workflow Spec §10.3 「部署输入」). Every input is bound by the
  * plan, so Apply writes the same record. Returns the record's SHA-256 when anything is appended.
  */
+function invalidRetainedTemplates() {
+	return new DeployError("DEPLOY_RETAINED_TEMPLATES_INVALID", "cannot retain the deployed revision's template releases");
+}
+
 function prepareRetainedTemplates(context: Context, revision: number, deployed: DeploymentRelease | undefined, release: DeploymentRelease): string | undefined {
 	if (context.retainedTemplates !== undefined) return context.retainedTemplates?.sha256;
 	context.retainedTemplates = null;
@@ -1489,7 +1493,7 @@ function prepareRetainedTemplates(context: Context, revision: number, deployed: 
 		sha256 = writeRetainedTemplateReleases(root, release.source.sha, derived);
 		releases = derived.releases.map(entry => entry.commitSha);
 	} catch {
-		throw new DeployError("DEPLOY_RETAINED_TEMPLATES_INVALID", "cannot retain the deployed revision's template releases");
+		throw invalidRetainedTemplates();
 	}
 	appendFileSync(context.log, `\nretained template releases derived from revision ${revision}: ${sha256}\n`);
 	context.retainedTemplates = context.receipt.retainedTemplates = { baseRevision: revision, releases, sha256 };
@@ -1565,7 +1569,20 @@ function prepareRelease(context: Context, lane: ProductionLane): void {
 	if (!active || (active.revision !== 0 && active.revision !== history.at(-1)?.revision))
 		throw new DeployError("DEPLOY_RELEASE_NOT_SETTLED", "production release needs its deployment owner's disposition");
 	const live = active.revision > 0 ? JSON.parse(capture(context, "helm", ["get", "values", lane.release, "-n", lane.helmHistoryNamespace, "--revision", String(active.revision), "-o", "json"])) : {};
-	const deployed = active.revision > 0 ? validateDeploymentRelease(live?.deploymentRelease) : undefined;
+	const ordinaryDeploy = command === "deploy" && !context.inputs.resume;
+	const preparesTemplates = command === "diff" || ordinaryDeploy;
+	const liveRelease = live?.deploymentRelease;
+	let deployed: DeploymentRelease | undefined;
+	if (active.revision > 0) {
+		try {
+			deployed = validateDeploymentRelease(liveRelease);
+		} catch (error) {
+			// A tagged render uses an existing receipt as its retained-template base.
+			if (context.inputs.version && preparesTemplates && liveRelease !== undefined)
+				throw invalidRetainedTemplates();
+			throw error;
+		}
+	}
 	context.liveValues = live;
 	const capacity = live.configuration?.worker?.["session-capacity.json"];
 	if (typeof capacity === "string") {
@@ -1611,9 +1628,8 @@ function prepareRelease(context: Context, lane: ProductionLane): void {
 		}
 	}
 	const { secretBaselineSha256: _baseline, secretBaselineReleaseScoped: _scope, environmentCommit: _env, ...publication } = release;
-	const ordinaryDeploy = command === "deploy" && !context.inputs.resume;
-	const imageBindingsSha256 = command === "diff" || ordinaryDeploy ? prepareImageBindings(context, active.revision, live, release) : undefined;
-	const retainedTemplatesSha256 = command === "diff" || ordinaryDeploy ? prepareRetainedTemplates(context, active.revision, deployed, release) : undefined;
+	const imageBindingsSha256 = preparesTemplates ? prepareImageBindings(context, active.revision, live, release) : undefined;
+	const retainedTemplatesSha256 = preparesTemplates ? prepareRetainedTemplates(context, active.revision, deployed, release) : undefined;
 	// Apply derives again in its own checkout; a different base or receipt changes this identity.
 	bindReleasePlan(context, active.revision, imageBindingsSha256 || retainedTemplatesSha256 ? {
 		...publication, ...(imageBindingsSha256 && { imageBindingsSha256 }), ...(retainedTemplatesSha256 && { retainedTemplatesSha256 }),

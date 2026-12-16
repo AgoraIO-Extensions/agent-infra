@@ -9277,6 +9277,7 @@ test("production requires deployed release metadata even with a migration receip
 	]) {
 		for (const [command, version] of [
 			["diff", ""],
+			["diff", "v1.2.3"],
 			["deploy", "v1.2.3"],
 			["verify", "v1.2.3"],
 			["accept", ""],
@@ -9288,7 +9289,13 @@ test("production requires deployed release metadata even with a migration receip
 				1,
 				command,
 			);
-			assert.match(h.receipt().error, /DEPLOY_RELEASE_INVALID/u);
+			const code =
+				options.invalidRelease &&
+				version &&
+				(command === "diff" || command === "deploy")
+					? "DEPLOY_RETAINED_TEMPLATES_INVALID"
+					: "DEPLOY_RELEASE_INVALID";
+			assert.match(h.receipt().error, new RegExp(`^${code}:`, "u"));
 			assert.deepEqual(h.calls(), []);
 		}
 	}

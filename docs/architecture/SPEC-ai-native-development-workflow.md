@@ -901,8 +901,8 @@ OCI 同步、ECI 拉取与启动、真实网络结果及 A/B 恢复与 TLS/API �
 
 - **发布 ID**：`diff` 与 `deploy` 为部署仓库 `automaticTemplatePublication.publicationIds` 列出的模板选择 ID。镜像 digest 相对已部署
   revision 有变化的模板取 `<版本>-<模板>`，版本中的 `.` 换成 `-`，例如 `v0-1-26-codex`；没有变化的沿用已部署 revision 的 ID。部署仓库
-  未启用自动发布、设置了 `bootstrapPrepareIds` 或 `successorOf`、首次安装或已部署 revision 不带 `deploymentRelease` 时不选择，沿用部署仓库
-  的值；所选 App 源提交的发布模块早于本规则、不能按常设发布身份推导绑定时，同样不选择，也不按本节授权。同一版本重跑得到同一 ID
+  未启用自动发布、设置了 `bootstrapPrepareIds` 或 `successorOf`、首次安装时沿用部署仓库的值。
+  所选 App 源提交的发布模块早于本规则且无法按常设发布身份推导绑定时，也沿用部署仓库的值，本节授权不适用。同一版本重跑得到同一 ID
   并沿用已有记录，不产生第二个发布；不同版本得到不同 ID。
 - **常设发布身份**：集群安装方在现有发布授权 Secret 中一次性供给部署级常设发布身份，包括服务主体、签名密钥、授权修订、有效期、安装身份与
   完成状态读取者，之后不再为新 ID 追加绑定。API、Worker 与执行器按已部署 Helm revision 的模板目录推导每个发布 ID 的绑定；Secret 中已有的
