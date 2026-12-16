@@ -962,33 +962,76 @@ async function sdkSessionRecoveryAdoptionVerifier(
 async function bindHistoricalSdkCapacityOriginals(context: Context, candidateManifest: string) {
 	const selectedSource = context.receipt.sourceSha;
 	const revision = context.selectedRevision;
-	if (!selectedSource || !revision || !context.liveSource || selectedSource === context.liveSource ||
+	if (!selectedSource || !revision || !context.liveSource ||
 		!(selectsAcsSessions(context.liveValues) || carriesAcsSessions(context.liveValues))) return;
 	const recovery = await import("./session-compute-recovery.ts");
+	const sdk = await import("./retained-sdk-capacity.ts");
 	const namespace = context.lane!.namespace;
 	try {
 		const kubectl = (args: string[]) => capture(context, "kubectl", ["--request-timeout=30s", "-n", namespace, ...args], { secret: true });
 		if (!recovery.sessionRecoveryDeployment(candidateManifest, namespace, kubectl)?.admission?.includes("acs")) return;
-		const baselineRevision = readHistory(context, 100)?.findLast(entry => entry.status === "deployed" || entry.status === "superseded")?.revision;
-		if (!baselineRevision || (!context.adoptedFailedRevision && baselineRevision !== revision))
-			throw new Error("SESSION_RECOVERY_RELEASE_DRIFT");
-		const lane = context.lane!;
-		const values = JSON.parse(capture(context, "helm", ["get", "values", lane.release, "-n", lane.helmHistoryNamespace ?? namespace,
-			"--revision", String(baselineRevision), "-o", "json"], { secret: true }));
-		const previousRelease = validateDeploymentRelease(values.deploymentRelease);
 		const nextRelease = validateDeploymentRelease(JSON.parse(readFileSync(context.env.AGENT_INFRA_RELEASE_FILE!, "utf8")));
 		const nextSdk = nextRelease.manifests["templates-amd64"]!.images.codex!.digest;
-		if (nextSdk === previousRelease.manifests["templates-amd64"]!.images.codex!.digest) return;
+		const historicalRelease = validateDeploymentRelease(context.liveValues.deploymentRelease);
+		const crossSdk = selectedSource !== historicalRelease.source.sha &&
+			nextSdk !== historicalRelease.manifests["templates-amd64"]!.images.codex!.digest;
+		const mountedProfiles = context.livePreflight?.[profileKey];
+		const profileEnvelope = mountedProfiles && JSON.parse(Buffer.from(mountedProfiles, "base64").toString("utf8"));
+		const records = sdk.parseRetainedSdkMeasurements(profileEnvelope?.retainedSdkMeasurements, profileEnvelope?.profiles ?? []);
+		if (!crossSdk && records.length === 0) return;
+
+		const history = readHistory(context, 100)?.filter(entry => entry.status === "deployed" || entry.status === "superseded");
+		const baselineRevision = history?.at(-1)?.revision;
+		if (!baselineRevision || (!context.adoptedFailedRevision && baselineRevision !== revision))
+			throw new Error("SESSION_RECOVERY_RELEASE_DRIFT");
 		const installation = sessionRecoveryInstallation(context);
-		const stored = recovery.storedSdkSessionRecovery(
-			releaseManifest(context, baselineRevision), values, namespace, previousRelease,
-			await sdkSessionRecoveryAdoptionVerifier(context, installation), kubectl,
-		);
+		const verifyAdoption = await sdkSessionRecoveryAdoptionVerifier(context, installation);
+		const lane = context.lane!;
+		const readStored = (number: number) => {
+			const values = JSON.parse(capture(context, "helm", ["get", "values", lane.release, "-n", lane.helmHistoryNamespace ?? namespace,
+				"--revision", String(number), "-o", "json"], { secret: true }));
+			return recovery.storedSdkSessionRecovery(releaseManifest(context, number), values, namespace,
+				validateDeploymentRelease(values.deploymentRelease), verifyAdoption, kubectl);
+		};
+		const stored = readStored(baselineRevision);
+		if (stored.snapshot.files[profileKey] !== mountedProfiles || stored.configuration.source !== context.liveSource)
+			throw new Error("SESSION_RECOVERY_MOUNT_DRIFT");
+		const approvedOriginals = (original: typeof stored): RetainedSdkOriginals["originals"] =>
+			Object.values(original.capacity).map(profile => ({
+				sourceSha: original.configuration.source, profile,
+				receipt: original.snapshot.files[`evidence/capacity/${profile.conformanceEvidenceHash}.json`]!,
+			}));
+		const originals = crossSdk ? approvedOriginals(stored) : [];
+		const requested = new Set(records.map(({ originalEvidenceHash }) => originalEvidenceHash));
+		const profiles = profileEnvelope.profiles as RetainedSdkOriginals["originals"][number]["profile"][];
+		for (const entry of [...(history ?? [])].reverse()) {
+			if (requested.size === 0) break;
+			if (entry.revision >= baselineRevision) continue;
+			let origin;
+			try {
+				origin = readStored(entry.revision);
+			} catch {
+				// Ordinary historical releases need not carry dual-compute approvals.
+				continue;
+			}
+			for (const approved of approvedOriginals(origin)) {
+				const hash = approved.profile.conformanceEvidenceHash;
+				if (!requested.has(hash)) continue;
+				const mounted = profiles.filter(profile => profile.imageDigest === approved.profile.imageDigest &&
+					profile.resourceProfileRef === approved.profile.resourceProfileRef &&
+					profile.resourceConfigurationHash === approved.profile.resourceConfigurationHash);
+				if (mounted.length !== 1 || !isDeepStrictEqual(mounted[0], approved.profile) ||
+					stored.snapshot.files[`evidence/capacity/${hash}.json`] !== approved.receipt)
+					throw new Error("SESSION_RECOVERY_RETAINED_EVIDENCE_DRIFT");
+				if (approved.profile.imageDigest === nextSdk || approved.sourceSha === selectedSource)
+					throw new Error("SESSION_RECOVERY_RELEASE_DRIFT");
+				originals.push(approved);
+				requested.delete(hash);
+			}
+		}
+		if (requested.size > 0) throw new Error("SESSION_RECOVERY_CAPACITY_MISSING");
 		const input: RetainedSdkOriginals = { schemaVersion: 1, selectedSource, revision: baselineRevision,
-			archiveSha256: stored.archiveSha256, installation, originals: Object.values(stored.capacity).map(profile => ({
-				sourceSha: stored.configuration.source, profile,
-				receipt: stored.snapshot.files[`evidence/capacity/${profile.conformanceEvidenceHash}.json`]!,
-			})) };
+			archiveSha256: stored.archiveSha256, installation, originals };
 		const path = join(context.work, "retained-sdk-originals.json");
 		const bytes = JSON.stringify(input);
 		writeFileSync(path, bytes, { flag: "wx", mode: 0o400 });

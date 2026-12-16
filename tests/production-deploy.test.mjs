@@ -855,6 +855,8 @@ function harness({
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
 const files = ${JSON.stringify(files)};
 if (process.env.FAIL_CACHE_STATUS === "yes") process.exit(8);
+if (process.env.REQUIRE_RETAINED_SDK_ORIGINALS === "1" &&
+    !existsSync(process.env.AGENT_INFRA_RETAINED_SDK_ORIGINALS_FILE ?? "")) process.exit(9);
 if (process.env.CHECK_SESSION_RECOVERY_VERIFY === "1" &&
     (process.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE !== "${executorTree}" ||
      !existsSync(process.env.GITHUB_WORKSPACE + "/node_modules/yaml/package.json"))) process.exit(7);
@@ -5732,6 +5734,7 @@ function sessionHistorySnapshot(
 		retainedNative = [],
 		retainedPi = [],
 		carried = [],
+		withRetainedMeasurements = false,
 		additionalWorkerDigests = [],
 		wrapCapacityReceipt = (receipt) => receipt,
 	} = {},
@@ -5764,6 +5767,7 @@ function sessionHistorySnapshot(
 	const base64Json = (value) =>
 		Buffer.from(JSON.stringify(value)).toString("base64");
 	const files = {};
+	const retainedSdkMeasurements = [];
 	function measureProfile(provider, imageDigest, sdk = true, wrapped = false) {
 		const placement =
 			provider === "acs"
@@ -5847,6 +5851,18 @@ function sessionHistorySnapshot(
 			profiles.push(approval);
 			const evidence = `evidence/capacity/${approval.conformanceEvidenceHash}.json`;
 			files[evidence] = archive.files[evidence];
+			if (withRetainedMeasurements) {
+				const receipt = JSON.parse(Buffer.from(files[evidence], "base64"));
+				const provider = receipt.sessionRuntimePlacement ? "acs" : "eci";
+				const measured = measureProfile(provider, approval.imageDigest);
+				retainedSdkMeasurements.push({
+					originalEvidenceHash: approval.conformanceEvidenceHash,
+					measurementEvidenceHash: measured.conformanceEvidenceHash,
+					validationEvidenceHash: createHash("sha256")
+						.update(provider)
+						.digest("hex"),
+				});
+			}
 		}
 	}
 	const candidate = {
@@ -5897,6 +5913,7 @@ function sessionHistorySnapshot(
 		schemaVersion: 1,
 		sourceSha: appSource,
 		profiles,
+		...(withRetainedMeasurements && { retainedSdkMeasurements }),
 	});
 	const workerConfiguration = {
 		"configuration.mjs": Buffer.from(
@@ -6694,6 +6711,73 @@ test("the frozen releases require an archive that satisfies both production Plan
 				);
 			}
 			assert.ok(h.calls().every((call) => / prod (?:gate|diff)\b/u.test(call)));
+		});
+	}
+});
+
+test("standalone Verify reconstructs original SDK approvals from the deployed revision and accepted Helm history", async (t) => {
+	const original = sessionHistorySnapshot("acs", previousRecoveryRelease);
+	const active = sessionHistorySnapshot("eci", {
+		...candidateRecoveryRelease,
+		carried: [original],
+		withRetainedMeasurements: true,
+	});
+	for (const [name, historical, passes] of [
+		["original release still in Helm history", original, true],
+		[
+			"source App remeasured the original SDK",
+			sessionHistorySnapshot("acs", {
+				...previousRecoveryRelease,
+				observedAt: 15,
+			}),
+			false,
+		],
+		[
+			"original release absent from accepted history",
+			{ ...original, status: "failed" },
+			false,
+		],
+	]) {
+		await t.test(name, (scenario) => {
+			const h = harness({
+				selectedRelease: active.values.deploymentRelease,
+				rollbackHistory: { 111: historical, 112: active },
+				historyManifest: active.manifest,
+				bridgeMeasurement: active,
+			});
+			scenario.after(h.cleanup);
+			assert.equal(
+				h.run("plan", {
+					DEPLOY_COMMAND: "verify",
+					REQUIRE_RETAINED_SDK_ORIGINALS: "1",
+				}),
+				passes ? 0 : 1,
+				h.receipt().error,
+			);
+			if (!passes) {
+				assert.match(
+					h.receipt().error,
+					/DEPLOY_SESSION_RECOVERY_CAPACITY_UNPROVEN/u,
+				);
+				assert.ok(!h.calls().includes("deploy.sh prod verify"));
+				return;
+			}
+			const authority = readRetainedSdkOriginals(
+				join(h.root, "temp", "deploy-executor", "retained-sdk-originals.json"),
+				candidateRecoveryRelease.appSource,
+				{
+					namespace: "agent-infra",
+					clusterUid: "test-cluster",
+					namespaceUid: "11111111-1111-4111-8111-111111111111",
+					installationId: "fixture",
+				},
+			);
+			assert.equal(authority.revision, 112);
+			assert.equal(authority.originals.length, 2);
+			for (const { sourceSha, profile } of authority.originals) {
+				assert.equal(sourceSha, previousRecoveryRelease.appSource);
+				assert.equal(profile.imageDigest, previousRecoveryRelease.codexDigest);
+			}
 		});
 	}
 });
