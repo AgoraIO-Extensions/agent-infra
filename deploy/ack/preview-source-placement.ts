@@ -23,7 +23,7 @@ import { eciPlacementFieldsV1 } from "./networkpolicy-enforcement.mjs";
 type Kube = (args: string[], input?: string) => string;
 type Resource = { apiVersion: string; kind: string; metadata: {
 	name: string; namespace: string; labels: Record<string, string>; annotations: Record<string, string>;
-}; spec?: Record<string, unknown>; data?: Record<string, string>; immutable?: boolean };
+}; spec?: Record<string, unknown>; data?: Record<string, string>; binaryData?: Record<string, string>; immutable?: boolean };
 type Probe = {
 	origin: string; token: string; family: 4 | 6; address: string;
 };
@@ -327,21 +327,68 @@ const hasIdentity = (value: any): value is Identity =>
 	typeof value?.uid === "string" && !!value.uid &&
 	typeof value.resourceVersion === "string" && !!value.resourceVersion;
 
-function isGated(pod: any) {
-	return (pod.status?.phase ?? "Pending") === "Pending" &&
-		!pod.spec?.nodeName && !pod.status?.podIP && !pod.status?.podIPs?.length &&
+function isUnsited(pod: any) {
+	return !pod.spec?.nodeName && !pod.status?.podIP && !pod.status?.podIPs?.length &&
 		!["containerStatuses", "initContainerStatuses", "ephemeralContainerStatuses", "hostIPs"].some(key => pod.status?.[key]?.length) &&
-		!pod.status?.hostIP && !pod.status?.startTime &&
+		!pod.status?.hostIP && !pod.status?.startTime;
+}
+
+function isGated(pod: any) {
+	return (pod.status?.phase ?? "Pending") === "Pending" && isUnsited(pod) &&
 		isDeepStrictEqual(pod.spec?.schedulingGates, [{ name: gate }]);
 }
 
+function isReleasedPending(pod: any) {
+	const status = pod.status;
+	return status?.phase === "Pending" && isUnsited(pod) &&
+		specHasNoGates(pod.spec) &&
+		Object.keys(status).every(key => ["phase", "conditions", "reason", "message", "qosClass"].includes(key) ||
+			(Array.isArray(status[key]) && status[key].length === 0 && ["containerStatuses", "initContainerStatuses",
+				"ephemeralContainerStatuses", "podIPs", "hostIPs"].includes(key))) &&
+		(status.conditions === undefined || (Array.isArray(status.conditions) && status.conditions.every((condition: any) =>
+			condition.type === "PodScheduled" && condition.status === "False")));
+}
+
+function specHasNoGates(spec: any) {
+	return spec?.schedulingGates === undefined || isDeepStrictEqual(spec.schedulingGates, []);
+}
+
+function assertReleasedLayout(expected: Resource, pod: any, topology: Record<string, string[]>) {
+	assertPod(expected, pod, topology);
+	const spec = structuredClone(pod.spec);
+	delete spec.schedulingGates;
+	const applyDefaults = (actual: Record<string, unknown>, defaults: Record<string, unknown>) => {
+		for (const [key, value] of Object.entries(defaults))
+			if (isDeepStrictEqual(actual[key], value)) delete actual[key];
+	};
+	applyDefaults(spec, { dnsPolicy: "ClusterFirst", schedulerName: "default-scheduler", serviceAccount: "default",
+		serviceAccountName: "default", terminationGracePeriodSeconds: 30, priority: 0, preemptionPolicy: "PreemptLowerPriority" });
+	applyDefaults(spec.containers[0], { terminationMessagePath: "/dev/termination-log", terminationMessagePolicy: "File" });
+	applyDefaults(spec.volumes[0].configMap, { defaultMode: 420 });
+	spec.tolerations = (spec.tolerations ?? []).filter((entry: any) => !isDefaultNodeToleration(entry));
+	const { schedulingGates: _gate, tolerations, ...wanted } = expected.spec!;
+	const { tolerations: actualTolerations, ...actual } = spec;
+	assert(isDeepStrictEqual(wanted, actual) && isDeepStrictEqual(new Set(tolerations as unknown[]), new Set(actualTolerations)) &&
+		isDeepStrictEqual(pod.metadata.annotations, expected.metadata.annotations) &&
+		!pod.metadata.ownerReferences?.length && !pod.metadata.finalizers?.length, pending);
+}
+
+export type PendingCleanup = {
+	read: () => unknown;
+	save: (snapshot: unknown) => void;
+	render?: (template: string, image: string, probe: Probe, operation: Operation) => {
+		expected: ReturnType<typeof renderPreviewSourcePlacement>;
+		topology: Record<string, string[]>;
+	};
+};
+
 export function recoverPreviewSourcePlacement({
-	resources, placements, operation, sourceCommit, namespace, kube, checkCurrent, journal, records, probes,
+	resources, placements, operation, sourceCommit, namespace, kube, checkCurrent, journal, records, probes, pendingCleanup,
 }: {
 	resources: readonly any[]; placements?: readonly Placement[]; operation: Omit<Operation, "expiresAt">;
 	sourceCommit: string; namespace: string;
 	kube: Kube; checkCurrent: () => void; journal: (entry: object) => void; records: readonly any[];
-	probes: ReadonlyMap<string, Probe>;
+	probes: ReadonlyMap<string, Probe>; pendingCleanup?: PendingCleanup;
 }) {
 	const placementRecords = records.filter(entry => entry.phase.startsWith("placement-"));
 	const starts = placementRecords.filter(entry => entry.phase === "placement-starting");
@@ -357,6 +404,12 @@ export function recoverPreviewSourcePlacement({
 	const inventory = resources.filter(relevant);
 	assert(inventory.length <= 12 && inventory.every(item => names.has(item.metadata.name) &&
 		Object.hasOwn(placementKinds, item.kind)), pending);
+
+	const checkpoint = pendingCleanup?.read() as { originalJournal: string; placements: Record<string, Identity> } | undefined;
+	const originalJournal = sha(records);
+	assert(checkpoint === undefined || (checkpoint?.originalJournal === originalJournal && checkpoint.placements &&
+		Object.keys(checkpoint.placements).length === 1), pending);
+	const verifiedPending: Record<string, Identity> = {};
 
 	const plans = starts.map(start => {
 		const { name, family, template, token } = start;
@@ -423,18 +476,20 @@ export function recoverPreviewSourcePlacement({
 				[servicePrefix + "source-sample-source"]: sourceCommit,
 			},
 		};
-		const read = (kind: PlacementKind) => {
+		const checkpointPod = checkpoint?.placements[name];
+		const read = (kind: PlacementKind, inspectReleased = false) => {
 			const wanted = { kind, apiVersion: placementKinds[kind], metadata };
 			const object = readObject(kube, wanted);
 			if (object) {
 				const snapshot = saved.get(kind);
 				assert(!cleaned && snapshot && object.metadata.uid === snapshot.uid &&
-					object.metadata.resourceVersion === snapshot.resourceVersion &&
+					(object.metadata.resourceVersion === snapshot.resourceVersion ||
+						(inspectReleased && kind === "Pod" && pendingCleanup && release && !terminal && isReleasedPending(object))) &&
 					/^[a-f0-9]{64}$/u.test(object.metadata.annotations[servicePrefix + "source-sample-binding"]), pending);
 			}
 			return { wanted, object };
 		};
-		const pod = read("Pod").object;
+		const pod = read("Pod", true).object;
 		const policy = read("NetworkPolicy").object;
 		const config = read("ConfigMap").object;
 		const live = [pod, policy, config].filter(Boolean);
@@ -444,7 +499,8 @@ export function recoverPreviewSourcePlacement({
 		}) && new Set(live.map(item => item.metadata.annotations[servicePrefix + "source-sample-binding"])).size <= 1, pending);
 		// A release-intent followed successful manifest and policy checks. Matching the protected
 		// per-object resourceVersion proves the API has not changed that snapshot.
-		if (pod) assert(terminal ? pod.status?.phase === terminal.status && !pod.spec?.schedulingGates?.length &&
+		const releasedPending = !terminal && release && (pod ? !isGated(pod) : Boolean(checkpointPod));
+		if (pod) assert(releasedPending ? isReleasedPending(pod) : terminal ? pod.status?.phase === terminal.status && !pod.spec?.schedulingGates?.length &&
 			pod.spec?.nodeName === terminal.nodeName && pod.status?.containerStatuses?.some((item: any) =>
 				item.name === "source-sample" && item.imageID === terminal.imageID) : isGated(pod), pending);
 		const probe = probes.get(name);
@@ -470,14 +526,46 @@ export function recoverPreviewSourcePlacement({
 				(!terminal || terminal.policySha256 === networkPolicySpecSha256V1(normalizeTemplatePreflightNetworkSpec(policy.spec))), pending);
 			assertNoAdditionalPolicies(kube, pod ?? { metadata }, policy);
 		}
-		if (live.length > 0) {
+		if (releasedPending) {
+			assert(pendingCleanup && Date.parse(expiresAt) <= Date.now(), pending);
+			const identity = pod?.metadata ?? checkpointPod;
+			assert(hasIdentity(identity) && identity.uid === release.uid &&
+				identity.resourceVersion !== created[2]?.resourceVersion &&
+				identity.resourceVersion !== release.resourceVersion, pending);
+			const { uid, resourceVersion } = identity;
+			if (pod) {
+				assert(config && policy && pendingCleanup.render, pending);
+				const { expected, topology } = pendingCleanup.render(template, pod.spec.containers?.[0]?.image, probe, start.operation);
+				assertReleasedLayout(expected.pod, pod, topology);
+				assert(isDeepStrictEqual(config.data, expected.config.data) &&
+					isDeepStrictEqual(config.binaryData ?? {}, expected.config.binaryData ?? {}) &&
+					isDeepStrictEqual(config.metadata.annotations, expected.config.metadata.annotations) &&
+					isDeepStrictEqual(policy.metadata.annotations, expected.policy.metadata.annotations) &&
+					isDeepStrictEqual(config.metadata.labels, expected.config.metadata.labels) &&
+					isDeepStrictEqual(policy.metadata.labels, expected.policy.metadata.labels) &&
+					networkPolicySpecSha256V1(normalizeTemplatePreflightNetworkSpec(policy.spec)) ===
+						networkPolicySpecSha256V1(expected.policy.spec), pending);
+				saved.set("Pod", { uid, resourceVersion });
+			}
+			verifiedPending[name] = { uid, resourceVersion };
+		} else if (live.length > 0) {
 			assert(release || (config && placements), pending);
 			if (release && !terminal) assert(pod, pending);
 		}
-		return { name, read, saved, gated: Boolean(release && pod && !terminal) };
+		return { name, read, saved, gated: Boolean(release && pod && !terminal && !releasedPending), releasedPending };
+
 	});
 
-	for (const { name, read, saved, gated } of plans) {
+	const pendingNames = Object.keys(verifiedPending);
+	assert(pendingNames.length <= 1 && (!checkpoint || isDeepStrictEqual(checkpoint.placements, verifiedPending)), pending);
+	if (pendingNames.length && !checkpoint) {
+		const plan = plans.find(entry => entry.releasedPending)!;
+		checkCurrent();
+		for (const kind of ["Pod", "NetworkPolicy", "ConfigMap"] as const) assert(plan.read(kind).object, pending);
+		pendingCleanup!.save({ originalJournal, placements: verifiedPending });
+	}
+
+	for (const { name, read, saved, gated, releasedPending } of plans) {
 		// Keep an unreleased Pod as the proof of non-execution until both auxiliaries
 		// are gone. Retrying after either auxiliary DELETE can read the same gated Pod.
 		const order: PlacementKind[] = gated ? ["ConfigMap", "NetworkPolicy", "Pod"] : ["Pod", "NetworkPolicy", "ConfigMap"];
@@ -487,6 +575,7 @@ export function recoverPreviewSourcePlacement({
 				const pod = read("Pod").object;
 				assert(pod && isGated(pod), pending);
 			}
+			if (releasedPending && kind !== "Pod") assert(!read("Pod").object, pending);
 			const { wanted, object } = read(kind);
 			if (object) removeOwned(kube, wanted, saved.get(kind)!);
 		}

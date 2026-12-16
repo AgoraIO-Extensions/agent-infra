@@ -5,7 +5,7 @@ import { closeSync, fsyncSync, lstatSync, openSync, realpathSync, writeFileSync 
 import { isIP } from "node:net";
 import { isAbsolute, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { gunzipSync } from "node:zlib";
+import { gunzipSync, gzipSync } from "node:zlib";
 import { browserOperatorKeyIdentity, readReservedBrowserOperatorKey } from "./preview-browser-operator.ts";
 import { privateBytes, privateJson } from "./private-input.ts";
 import { previewSamplingOrigin, previewSamplingRequestPath, probePreviewPlatformHealth, SourceProbeFailure, type SourceRequestWindow } from "./preview-source-probe.ts";
@@ -395,6 +395,39 @@ export function readPreviewSourceRunRecords(slot: string, run: string, attempt: 
 		if (row.startsWith("{\"phase\":")) records.push(JSON.parse(row));
 	}
 	return records;
+}
+
+export function previewPendingCleanupLog(slot: string, run: string, attempt: string, kube: Kube) {
+	previewRun(run, attempt);
+	const selected = previewSlot(slot);
+	const namespace = previewNamespace(selected) + "-logs";
+	// Parts 1–4 contain the original journal and part 5 detects an oversized original log.
+	const name = "preview-log-" + run + "-" + attempt + "-6";
+	const read = (): unknown => {
+		const raw = kube(["get", "secret", name, "-n", namespace, "--ignore-not-found", "-o", "json"]);
+		if (!raw) return;
+		const item = JSON.parse(raw);
+		assert(item.kind === "Secret" && item.type === "Opaque" && item.immutable === true &&
+			item.metadata?.name === name && item.metadata.namespace === namespace && item.metadata.uid &&
+			item.metadata.labels?.["agent-infra.agora.io/preview-log"] === selected, "PREVIEW_SOURCE_LOG_INVALID");
+		return JSON.parse(gunzipSync(Buffer.from(item.data["output.log.gz"], "base64"), { maxOutputLength: 16 * 1024 }).toString("utf8"));
+	};
+	return {
+		read,
+		save(snapshot: unknown) {
+			const body = {
+				apiVersion: "v1", kind: "Secret", type: "Opaque", immutable: true,
+				metadata: { name, namespace, labels: { "agent-infra.agora.io/preview-log": selected } },
+				data: { "output.log.gz": gzipSync(JSON.stringify(snapshot)).toString("base64") },
+			};
+			try {
+				kube(["create", "-n", namespace, "-f", "-", "-o", "name"], JSON.stringify(body));
+			} catch {
+				// A lost CREATE reply is safe only if the same immutable snapshot is readable.
+			}
+			assert(isDeepStrictEqual(read(), snapshot), "PREVIEW_SOURCE_OPERATION_UNCONFIRMED");
+		},
+	};
 }
 
 function oneRecord(records: readonly any[], phase: string) {

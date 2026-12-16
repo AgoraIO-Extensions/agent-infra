@@ -5,11 +5,12 @@ import { request } from "node:https";
 import { isIP } from "node:net";
 import { hostname } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { networkPolicySpecSha256V1, parseNetworkPolicyDeploymentConfigV1 } from "../../packages/platform-core/src/workload-network-policy.ts";
 import { codexAcsPlacementV1, projectNamedWorkerNetworkConfigV1 } from "./networkpolicy-enforcement.mjs";
 import { deployedPreviewRevision, type PreviewInstallationSlot } from "./preview-installation.ts";
-import { recoverPreviewSourcePlacement, renderPreviewSourcePlacement, requirePreviewSourceAdmission, samplePreviewPlacement } from "./preview-source-placement.ts";
+import { recoverPreviewSourcePlacement, renderPreviewSourcePlacement, requirePreviewSourceAdmission, samplePreviewPlacement, type PendingCleanup } from "./preview-source-placement.ts";
 import { previewSamplingOrigin, probePreviewPlatformHealth } from "./preview-source-probe.ts";
 import { bindPreviewSourceSample, readPreviewSamplingRoute, readPreviewSourceRecovery } from "./preview-source-sampling.ts";
 import { inlinePreviewWorkerNetwork, previewClaudePaseoCandidate, previewClaudePaseoDeclarationVerifier, previewImagePullContext, projectPreviewPlacementTokens, projectPreviewRoleConfiguration, readPreviewInput } from "./preview-render-values.ts";
@@ -62,6 +63,56 @@ async function resolveSampleAddresses(origin: string) {
 	const addresses = (await Promise.all([lookup(4), lookup(6)])).filter(value => value !== undefined);
 	assert(addresses.length > 0, "PREVIEW_SOURCE_DNS_UNCONFIRMED");
 	return addresses;
+}
+
+export async function frozenPreviewPendingLayout({ slot, lane, binding, frozen, kube }: {
+	slot: PreviewInstallationSlot;
+	lane: { namespace: string; images: { pullPrefix: string; releasePullPrefix?: string; pullSecret: string } };
+	binding: any;
+	frozen: string;
+	kube: Kube;
+}): Promise<NonNullable<PendingCleanup["render"]>> {
+	const selected = previewSlot(slot.id);
+	const { namespace } = lane;
+	const environment = join(slot.laneRoot, "environments", selected);
+	const workerRoot = join(slot.laneRoot, ".secrets", selected, "config/worker");
+	const read = async (directory: string, file: string) => (await readPreviewInput(directory, file)).toString("utf8");
+	const [settings, capacity, rawNetwork] = await Promise.all([
+		read(environment, "template-preflight.json").then(JSON.parse),
+		read(workerRoot, "session-capacity.json").then(JSON.parse),
+		read(workerRoot, "worker-network.mjs"),
+	]);
+	const original = (file: string) => pathToFileURL(join(frozen, "deploy/ack", file)).href;
+	const [{ renderPreviewSourcePlacement: render }, { projectNamedWorkerNetworkConfigV1: project },
+		{ projectPreviewPlacementTokens: projectTokens, inlinePreviewWorkerNetwork: inline }] = await Promise.all([
+		import(original("preview-source-placement.ts")), import(original("networkpolicy-enforcement.mjs")),
+		import(original("preview-render-values.ts")),
+	]);
+	const worker = JSON.parse(kube(["get", "deployment", "agent-infra-worker", "-n", namespace, "-o", "json"]));
+	const containers = worker.spec?.template?.spec?.containers?.filter((item: any) => item.name === "platform-worker");
+	assert(worker.metadata?.uid === binding.workerUid && worker.metadata.namespace === namespace &&
+		!worker.metadata.deletionTimestamp && containers?.length === 1, invalid);
+	const tokens = {
+		AGENT_INFRA_SOURCE_SHA: binding.sourceSha, AGENT_INFRA_CLUSTER_UID: binding.clusterUid,
+		AGENT_INFRA_NAMESPACE: namespace, AGENT_INFRA_NAMESPACE_UID: binding.namespaceUid,
+		AGENT_INFRA_INSTALLATION_ID: binding.installationId,
+	};
+	const projected = project(inline(projectTokens(rawNetwork, tokens), () => capacity), containers[0], namespace);
+	assert(/^[a-f0-9]{64}$/u.test(binding.workerNetworkConfigSha256) &&
+		networkPolicySpecSha256V1(projected) === binding.workerNetworkConfigSha256, invalid);
+	return (template, image, probe, operation) => {
+		const allowedPrefixes = [lane.images.releasePullPrefix, ...(selected === "p1" ? [lane.images.pullPrefix] : [])];
+		assert(typeof image === "string" && allowedPrefixes.some(prefix =>
+			typeof prefix === "string" && image.startsWith(prefix + "/agent-runtime-" + template + "@")) &&
+			(template !== "claude" || binding.candidateImageDigest === undefined || image.endsWith("@" + binding.candidateImageDigest)), invalid);
+		const placement = {
+			namespace, sourceCommit: binding.sourceSha, templateId: template, imageReference: image,
+			imageDigest: image.split("@")[1], imagePullSecret: lane.images.pullSecret, resources: capacity.resources,
+			transport: "paseo-sdk-pod", expectedNodePrefix: settings.expectedNodePrefix,
+			placement: settings.placement, allowedPodTopologyLabelValues: capacity.allowedPodTopologyLabelValues, egress: projected.egress,
+		};
+		return { expected: render(placement, probe, operation), topology: capacity.allowedPodTopologyLabelValues ?? {} };
+	};
 }
 
 export async function samplePreviewBrowserSources({ slot, app, release, executor, kube, run, runner, runnerEnvironment, browserDeclaration, journal, external }: {
