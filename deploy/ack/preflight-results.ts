@@ -40,8 +40,8 @@ const claudePaseoWorkerKey = `worker/${claudePaseoBindingFile}`;
 const claudePaseoCandidateKey = "evidence/claude-paseo/candidate.json";
 const claudePaseoPreflightKey = "evidence/claude-paseo/preflight.json";
 const resultFile =
-	/^(?:api\/template-validation-(?:claude|codex|opencode|pi)\.json|worker\/execution-capacity-profiles\.json|(?:api|worker)\/claude-paseo-candidate-binding\.json|evidence\/(?:template-validation\/(?:claude|codex|opencode|pi)|claude-paseo)\/(?:candidate|preflight)\.json|evidence\/(?:capacity|retained-sdk-validation)\/[0-9a-f]{64}\.json)$/u;
-const contentAddressedEvidence = /^evidence\/(?:capacity|retained-sdk-validation)\/[0-9a-f]{64}\.json$/u;
+	/^(?:api\/template-validation-(?:claude|codex|opencode|pi)\.json|worker\/execution-capacity-profiles\.json|(?:api|worker)\/claude-paseo-candidate-binding\.json|evidence\/(?:template-validation\/(?:claude|codex|opencode|pi)|claude-paseo)\/(?:candidate|preflight)\.json|evidence\/(?:capacity|retained-sdk-validation|retained-sdk-candidate)\/[0-9a-f]{64}\.json)$/u;
+const contentAddressedEvidence = /^evidence\/(?:capacity|retained-sdk-validation|retained-sdk-candidate)\/[0-9a-f]{64}\.json$/u;
 // Round up from the 103-tuple compatible ECI plan. The Secret byte limits still apply.
 export const maxPreflightMeasurementBatch = 128;
 const maxSecretBytes = 1024 * 1024;

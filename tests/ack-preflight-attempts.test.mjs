@@ -571,6 +571,18 @@ test("an attempt keeps its first terminal and the ledger stores only digests", a
 		},
 		undefined,
 	]);
+	const attempts = await store.readForTuples([
+		passed.measurement.tuple,
+		drifted.measurement.tuple,
+	]);
+	assert.deepEqual(
+		attempts.get(measurementTupleKey(passed.measurement.tuple))[0].terminal,
+		terminals[3],
+	);
+	assert.equal(
+		attempts.get(measurementTupleKey(drifted.measurement.tuple))[0].terminal,
+		undefined,
+	);
 	assert.doesNotMatch(JSON.stringify(fixture.ledger()), /synthetic private/u);
 
 	const { tuple: measured, attemptId } = passed.measurement;

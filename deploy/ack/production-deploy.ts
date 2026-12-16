@@ -963,26 +963,27 @@ async function bindHistoricalSdkCapacityOriginals(context: Context, candidateMan
 	const selectedSource = context.receipt.sourceSha;
 	const revision = context.selectedRevision;
 	if (!selectedSource || !revision || !context.liveSource || selectedSource === context.liveSource ||
-		!context.livePreflightArchive || !carriesAcsSessions(context.liveValues)) return;
+		!(selectsAcsSessions(context.liveValues) || carriesAcsSessions(context.liveValues))) return;
 	const recovery = await import("./session-compute-recovery.ts");
 	const namespace = context.lane!.namespace;
 	try {
 		const kubectl = (args: string[]) => capture(context, "kubectl", ["--request-timeout=30s", "-n", namespace, ...args], { secret: true });
 		if (!recovery.sessionRecoveryDeployment(candidateManifest, namespace, kubectl)?.admission?.includes("acs")) return;
 		const baselineRevision = readHistory(context, 100)?.findLast(entry => entry.status === "deployed" || entry.status === "superseded")?.revision;
-		if (!baselineRevision || (!context.adoptedFailedRevision && baselineRevision !== revision)) return;
+		if (!baselineRevision || (!context.adoptedFailedRevision && baselineRevision !== revision))
+			throw new Error("SESSION_RECOVERY_RELEASE_DRIFT");
 		const lane = context.lane!;
 		const values = JSON.parse(capture(context, "helm", ["get", "values", lane.release, "-n", lane.helmHistoryNamespace ?? namespace,
 			"--revision", String(baselineRevision), "-o", "json"], { secret: true }));
 		const previousRelease = validateDeploymentRelease(values.deploymentRelease);
 		const nextRelease = validateDeploymentRelease(JSON.parse(readFileSync(context.env.AGENT_INFRA_RELEASE_FILE!, "utf8")));
 		const nextSdk = nextRelease.manifests["templates-amd64"]!.images.codex!.digest;
+		if (nextSdk === previousRelease.manifests["templates-amd64"]!.images.codex!.digest) return;
 		const installation = sessionRecoveryInstallation(context);
 		const stored = recovery.storedSdkSessionRecovery(
 			releaseManifest(context, baselineRevision), values, namespace, previousRelease,
 			await sdkSessionRecoveryAdoptionVerifier(context, installation), kubectl,
 		);
-		if (nextSdk === stored.configuration.sdkDigest) return;
 		const input: RetainedSdkOriginals = { schemaVersion: 1, selectedSource, revision: baselineRevision,
 			archiveSha256: stored.archiveSha256, installation, originals: Object.values(stored.capacity).map(profile => ({
 				sourceSha: stored.configuration.source, profile,
@@ -997,7 +998,8 @@ async function bindHistoricalSdkCapacityOriginals(context: Context, candidateMan
 	} catch (error) {
 		const category = error instanceof Error ? sessionRecoveryEvidenceFailure.get(error.message) : undefined;
 		appendFileSync(context.log, `\nRetained SDK originals: ${category ?? "EVIDENCE_INVALID"}\n`);
-		// The existing recovery gate remains responsible for the full rejection path.
+		startStage(context, "recovery evidence");
+		throw new DeployError("DEPLOY_SESSION_RECOVERY_CAPACITY_UNPROVEN", "the historical SDK originals could not be bound");
 	}
 }
 
@@ -1136,6 +1138,9 @@ async function prepareDeploySessionRecovery(context: Context, manifest: string, 
 	};
 	const initial = baseline();
 	const originals = context.retainedSdkOriginals;
+	if (initial && initial.configuration.source !== configuration.source &&
+		initial.configuration.sdkDigest !== configuration.sdkDigest && !originals)
+		throw new DeployError("DEPLOY_SESSION_RECOVERY_CAPACITY_UNPROVEN", "the historical SDK originals are missing");
 	const confirmOriginals = () => {
 		if (!originals) return;
 		const file = context.env.AGENT_INFRA_RETAINED_SDK_ORIGINALS_FILE;

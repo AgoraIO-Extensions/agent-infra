@@ -365,6 +365,13 @@ export function createPreflightAttemptStore(kubectl: KubeCommand, { now = Date.n
 		async read(tuple: MeasurementTuple): Promise<MeasurementAttempt[]> {
 			return structuredClone((await load()).records[measurementTupleKey(tuple)]?.attempts ?? []);
 		},
+		async readForTuples(tuples: readonly MeasurementTuple[]): Promise<Map<string, MeasurementAttempt[]>> {
+			const { records } = await load();
+			return new Map(tuples.map(tuple => {
+				const key = measurementTupleKey(tuple);
+				return [key, structuredClone(records[key]?.attempts ?? [])];
+			}));
+		},
 		/** Plan and Apply check the recorded cutover and the attempt cap before any measurement starts. */
 		async admission(tuples: MeasurementTuple[]) {
 			const { records } = await load();

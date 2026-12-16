@@ -11,6 +11,7 @@ import {
 import { configurationMount } from "./configuration-mount.ts";
 import { readCodexWorkerTemplateBindings } from "./configuration-source-preflight.ts";
 import { matchesTemplateDriverProtocol, paseoTemplateEvidence } from "./paseo-template.mjs";
+import type { MeasurementAttempt } from "./preflight-attempts.ts";
 import { privateBytesSync } from "./private-input.ts";
 import {
 	readSdkSessionRecoveryConfiguration,
@@ -45,6 +46,12 @@ export type RetainedSdkMeasurement = {
 };
 export type RetainedSdkCapacityAuthority = {
 	installation: SdkMeasurementInstallation;
+	measurement: {
+		modelId: string;
+		configurationRevision: string;
+		attempts: (target: Target) => readonly MeasurementAttempt[];
+		readCandidate: ReadEvidence;
+	};
 	/** Profiles from a protected, independently verified original release and archive. */
 	originals: readonly { sourceSha: string; profile: WorkloadExecutionCapacityV1 }[];
 	readValidation: ReadEvidence;
@@ -189,6 +196,11 @@ export function retainedSdkValidationEvidencePath(hash: string) {
 	return `evidence/retained-sdk-validation/${hash}.json`;
 }
 
+export function retainedSdkCandidateEvidencePath(hash: string) {
+	assert(/^[a-f0-9]{64}$/u.test(hash), drift);
+	return `evidence/retained-sdk-candidate/${hash}.json`;
+}
+
 /** The private preflight accepts originals only from the production executor's bound inputs. */
 export function readRetainedSdkOriginals(
 	file: string, selectedSource: string, installation: SdkMeasurementInstallation,
@@ -229,7 +241,8 @@ export function hasRetainedSdkCapacity(
 		const original = evidence?.originals.find(entry => entry.profile === trusted[0]);
 		const record = evidence?.measurements.find(row => row.originalEvidenceHash === profile.conformanceEvidenceHash);
 		if (!original || !evidence) {
-			assert(!record, absent);
+			assert(!record && !evidence?.originals.some(({ profile }) =>
+				profile.imageDigest === target.binding.imageDigest), absent);
 			checkCapacityReceipt(target, profile, readEvidence);
 			return true;
 		}
@@ -241,6 +254,23 @@ export function hasRetainedSdkCapacity(
 		const validation = evidence.readValidation(record.validationEvidenceHash);
 		assert(validation && createHash("sha256").update(validation).digest("hex") === record.validationEvidenceHash, absent);
 		const receipt = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(validation));
+		const { modelId, configurationRevision, attempts, readCandidate } = evidence.measurement;
+		assert(modelId && configurationRevision && receipt.modelId === modelId &&
+			receipt.configurationRevision === configurationRevision &&
+			receipt.modelFactSource === "protected-driver-journal", absent);
+		const approvedAttempt = attempts(target).filter(({ terminal, origin }) => terminal?.outcome === "passed" &&
+			terminal.capacitySha256 === record.measurementEvidenceHash && origin.validationId === receipt.executionId);
+		assert(approvedAttempt.length === 1 && approvedAttempt[0]?.terminal?.outcome === "passed", absent);
+		const candidateHash = approvedAttempt[0].terminal.candidateSha256;
+		const candidateBytes = readCandidate(candidateHash);
+		assert(candidateBytes && createHash("sha256").update(candidateBytes).digest("hex") === candidateHash, absent);
+		const candidate = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(candidateBytes));
+		assert(candidate.schemaVersion === 1 && candidate.templateId === target.binding.templateId &&
+			candidate.driver === target.binding.driver && candidate.imageDigest === target.binding.imageDigest &&
+			candidate.sourceCommit === target.sourceSha && candidate.executionId === receipt.executionId &&
+			candidate.configurationRevision === configurationRevision && candidate.modelId === modelId &&
+			candidate.evidenceKind === "real-runtime-model" && candidate.status === "passed" &&
+			candidate.validatedAt === measured.completedAt, absent);
 		assert(receipt.schemaVersion === 3 && receipt.scope === "isolated-template-real-model" &&
 			receipt.templateId === target.binding.templateId && receipt.imageDigest === target.binding.imageDigest &&
 			receipt.sourceCommit === target.sourceSha && receipt.terminalStatus === "completed" &&
