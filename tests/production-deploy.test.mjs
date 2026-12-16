@@ -75,6 +75,7 @@ import { sdkSessionRecoveryMeasurement } from "../deploy/ack/session-compute-rec
 import { capacityLayoutSha256 } from "../deploy/ack/template-preflight-capacity.ts";
 import { adoptTemplateValidationV2 } from "../packages/model-catalog/dist/index.mjs";
 import {
+	parseWorkloadExecutionCapacityV1,
 	piContainerResources,
 	workloadResourceConfigurationHashV1,
 } from "../packages/platform-core/src/workload-resource-configuration.ts";
@@ -610,6 +611,7 @@ function harness({
 	rollbackReadback,
 	platformSessionAdmission = [],
 	bridgeMeasurement,
+	sdkRolloutReadback = false,
 	sessionRecoveryManifest,
 	networkConfig,
 	capacity = "{}",
@@ -1059,6 +1061,77 @@ if (process.argv[2] && process.argv[2] !== "-") writeFileSync(process.argv[2], "
 					});
 				}
 			}
+			if (
+				sdkRolloutReadback &&
+				resource.kind === "Deployment" &&
+				["agent-infra-api", "agent-infra-worker"].includes(
+					resource.metadata.name,
+				)
+			) {
+				const { name } = resource.metadata;
+				const component = name.replace("agent-infra-", "platform-");
+				const spec = resource.spec.template.spec;
+				const desired = resource.spec.replicas;
+				const container = spec.containers.find((row) => row.name === component);
+				Object.assign(resource.metadata, {
+					namespace: "agent-infra",
+					uid: name + "-deployment",
+					generation: 1,
+				});
+				resource.status = {
+					observedGeneration: 1,
+					replicas: desired,
+					readyReplicas: desired,
+					availableReplicas: desired,
+					updatedReplicas: desired,
+				};
+				const controller = {
+					name: name + "-replicaset",
+					uid: name + "-replicaset",
+					kind: "ReplicaSet",
+					controller: true,
+				};
+				const pods = Array.from({ length: desired }, (_, index) => ({
+					metadata: {
+						namespace: "agent-infra",
+						uid: name + "-pod-" + index,
+						ownerReferences: [controller],
+					},
+					spec,
+					status: {
+						conditions: [{ type: "Ready", status: "True" }],
+						containerStatuses: [
+							{
+								name: component,
+								imageID: container.image,
+								ready: true,
+								state: { running: {} },
+							},
+						],
+					},
+				}));
+				writeFileSync(
+					join(root, `${prefix}pods-${component}.json`),
+					JSON.stringify({ items: pods }),
+				);
+				writeFileSync(
+					join(root, `${prefix}replicaset-${controller.name}.json`),
+					JSON.stringify({
+						metadata: {
+							...controller,
+							namespace: "agent-infra",
+							ownerReferences: [
+								{
+									kind: "Deployment",
+									name,
+									uid: resource.metadata.uid,
+									controller: true,
+								},
+							],
+						},
+					}),
+				);
+			}
 			writeFileSync(
 				join(
 					root,
@@ -1069,6 +1142,10 @@ if (process.argv[2] && process.argv[2] !== "-") writeFileSync(process.argv[2], "
 		}
 	}
 	if (rollbackReadback) writeRecoveryReadback(rollbackHistory[111].manifest);
+	if (sdkRolloutReadback) {
+		writeRecoveryReadback(rollbackHistory[112].manifest);
+		writeRecoveryReadback(rollbackHistory[112].manifest, "active-");
+	}
 	const candidateAdopted = join(root, "candidate-adopted");
 	if (selectedRelease && bridgeMeasurement) {
 		writeRecoveryReadback(bridgeMeasurement.manifest, "candidate-");
@@ -1515,6 +1592,18 @@ if [[ "$1 $2 $3 $4" == "--request-timeout=30s -n agent-infra get" ]]; then
   fi
   if [[ -f "$object" ]]; then cat "$object"; exit 0; fi
 fi
+if [[ "${sdkRolloutReadback}" == true && "$1 $2 $3 $4" == "--request-timeout=30s -n agent-infra get" ]]; then
+  source=active-
+  if [[ -f ${JSON.stringify(candidateAdopted)} ]]; then source=candidate-; fi
+  if [[ -f ${JSON.stringify(restored)} ]]; then source=; fi
+  if [[ "$5" == pods ]]; then
+    component="${"$"}{7##*=}"
+    object=${JSON.stringify(root)}/"$source$5-$component.json"
+  else
+    object=${JSON.stringify(root)}/"$source$5-$6.json"
+  fi
+  if [[ -f "$object" ]]; then cat "$object"; exit 0; fi
+fi
 if [[ -f ${JSON.stringify(candidateAdopted)} && "$1 $2 $3 $4" == "--request-timeout=30s -n agent-infra get" ]]; then
   object=${JSON.stringify(root)}/"candidate-$5-$6.json"
   if [[ -f "$object" ]]; then cat "$object"; exit 0; fi
@@ -1854,7 +1943,7 @@ fi
 if [[ -n "$PNPM_SOURCE_INSTALL_EXIT" && "$PWD" == */deploy-executor/source && "$1" == install ]]; then exit "$PNPM_SOURCE_INSTALL_EXIT"; fi
 if [[ "${Boolean(rollbackHistory)}" == true && "$PWD" == */deploy-executor/source ]]; then
   mkdir -p packages/model-catalog/dist
-  printf '%s\n' ${JSON.stringify(`export { parseAdoptedTemplateValidationV2 } from ${JSON.stringify(new URL("../packages/model-catalog/dist/index.mjs", import.meta.url).href)};`)} > packages/model-catalog/dist/index.mjs
+  printf '%s\n' ${JSON.stringify(`export { parseAdoptedTemplateValidationV2${appSource.sdkWriteApproval ? ", readSdkSessionWriteApprovalsV1" : ""} } from ${JSON.stringify(new URL("../packages/model-catalog/dist/index.mjs", import.meta.url).href)};`)} > packages/model-catalog/dist/index.mjs
 fi
 if [[ "$CHECK_ACS_PREFLIGHT_RUNTIME" == 1 && "$PWD" == */deploy-executor/source && "$*" == *"--filter @agent-infra/agent-runtime... run build" ]]; then
   mkdir -p packages/agent-runtime/dist
@@ -5735,6 +5824,8 @@ function sessionHistorySnapshot(
 		retainedPi = [],
 		carried = [],
 		withRetainedMeasurements = false,
+		sdkWritePhase,
+		sdkWriteApprovals,
 		additionalWorkerDigests = [],
 		wrapCapacityReceipt = (receipt) => receipt,
 	} = {},
@@ -5948,6 +6039,14 @@ function sessionHistorySnapshot(
 		),
 		files,
 	};
+	const sdkApprovals =
+		sdkWriteApprovals &&
+		Buffer.from(
+			JSON.stringify({ schemaVersion: 1, approvals: sdkWriteApprovals }),
+		);
+	if (sdkApprovals)
+		workerConfiguration["sdk-session-write-approvals.json"] =
+			sdkApprovals.toString("base64");
 	const values = {
 		deploymentRelease,
 		deploymentPreflightResults: gzipSync(JSON.stringify([snapshot])).toString(
@@ -5971,6 +6070,12 @@ function sessionHistorySnapshot(
 			compute,
 			retainBothComputes: retainBoth,
 			manageAdmissionPolicy,
+			...(sdkWritePhase && { sdkWritePhase }),
+			...(sdkApprovals && {
+				sdkWriteApprovalsSha256: createHash("sha256")
+					.update(sdkApprovals)
+					.digest("hex"),
+			}),
 		},
 		configuration: {
 			enabled: true,
@@ -5978,6 +6083,9 @@ function sessionHistorySnapshot(
 				"configuration.mjs": workerConfiguration["configuration.mjs"],
 				"template-validation-codex.json":
 					files["api/template-validation-codex.json"],
+				...(sdkApprovals && {
+					"sdk-session-write-approvals.json": sdkApprovals.toString("base64"),
+				}),
 			},
 			worker: workerConfiguration,
 		},
@@ -6522,6 +6630,12 @@ const previousRecoveryRelease = {
 	codexDigest:
 		"sha256:b3a84b408b9c61fc194c3e9748901ddb19032401c12ef622da5eca8b9607c8ae",
 };
+const compatibleRecoveryRelease = {
+	...candidateRecoveryRelease,
+	version: "v0.1.999",
+	appSource: "c".repeat(40),
+	releaseRun: 99900000001,
+};
 
 function checkSessionRecoveryCapacityMount({ manifest, values }) {
 	const release = values.deploymentRelease;
@@ -6711,6 +6825,230 @@ test("the frozen releases require an archive that satisfies both production Plan
 				);
 			}
 			assert.ok(h.calls().every((call) => / prod (?:gate|diff)\b/u.test(call)));
+		});
+	}
+});
+
+test("the first compatibility Plan starts without a candidate approval and cannot enable writes", async (t) => {
+	const previous = sessionHistorySnapshot("acs", previousRecoveryRelease);
+	const worker = previous.values.configuration.worker;
+	const bindings = readCodexWorkerTemplateBindings(
+		Buffer.from(worker["configuration.mjs"], "base64").toString("utf8"),
+	);
+	const { profiles } = JSON.parse(
+		Buffer.from(worker["execution-capacity-profiles.json"], "base64"),
+	);
+	const sdkWriteApprovals = [
+		{
+			binding: bindings[0],
+			profile: parseWorkloadExecutionCapacityV1(profiles[1]),
+		},
+	];
+	for (const [name, sdkWritePhase, approvals, failure] of [
+		["compatibility", "compatibility", sdkWriteApprovals, undefined],
+		[
+			"compatibility with an extra writable profile",
+			"compatibility",
+			[...sdkWriteApprovals, { binding: bindings[0], profile: profiles[0] }],
+			/DEPLOY_SESSION_RECOVERY_WRITE_ADMISSION_UNPROVEN/u,
+		],
+		[
+			"enabled",
+			"enabled",
+			undefined,
+			/DEPLOY_SESSION_RECOVERY_CAPACITY_UNPROVEN/u,
+		],
+		[
+			"missing phase",
+			undefined,
+			undefined,
+			/DEPLOY_SESSION_RECOVERY_WRITE_ADMISSION_UNPROVEN/u,
+		],
+		[
+			"frozen App lacks runtime support",
+			"compatibility",
+			sdkWriteApprovals,
+			/DEPLOY_APP_SOURCE_UNSUPPORTED/u,
+		],
+	]) {
+		await t.test(name, (scenario) => {
+			const sdkWriteApproval = name !== "frozen App lacks runtime support";
+			const release = sdkWriteApproval
+				? compatibleRecoveryRelease
+				: candidateRecoveryRelease;
+			const next = sessionHistorySnapshot("acs", {
+				...release,
+				sdkWritePhase,
+				sdkWriteApprovals: approvals,
+				carried: [previous],
+				withRetainedMeasurements: true,
+			});
+			const check = harness({
+				selectedRelease: next.values.deploymentRelease,
+				rollbackHistory: { 111: previous, 112: previous },
+				historyManifest: next.manifest,
+				bridgeMeasurement: next,
+				acceptance: true,
+				appSource: { sdkWriteApproval },
+			});
+			scenario.after(check.cleanup);
+			const input = {
+				DEPLOY_COMMAND: "deploy",
+				DEPLOY_VERSION: release.version,
+			};
+			const status = check.run("plan", input);
+			assert.equal(status, failure ? 1 : 0, check.receipt().error);
+			if (failure) assert.match(check.receipt().error, failure);
+			else assert.equal(check.receipt().sessionRecovery?.revision, 112);
+			assert.ok(
+				check.calls().every((call) => / prod (?:gate|diff)\b/u.test(call)),
+			);
+		});
+	}
+});
+
+test("compatibility and enablement bind adoption and atomic recovery to the actual Helm revision", async (t) => {
+	const previous = sessionHistorySnapshot("acs", previousRecoveryRelease);
+	const worker = previous.values.configuration.worker;
+	const bindings = readCodexWorkerTemplateBindings(
+		Buffer.from(worker["configuration.mjs"], "base64").toString("utf8"),
+	);
+	const { profiles } = JSON.parse(
+		Buffer.from(worker["execution-capacity-profiles.json"], "base64"),
+	);
+	const sdkWriteApprovals = [
+		{
+			binding: bindings[0],
+			profile: parseWorkloadExecutionCapacityV1(profiles[1]),
+		},
+	];
+	const compatibility = sessionHistorySnapshot("acs", {
+		...compatibleRecoveryRelease,
+		sdkWritePhase: "compatibility",
+		sdkWriteApprovals,
+		carried: [previous],
+		withRetainedMeasurements: true,
+	});
+	const enabled = sessionHistorySnapshot("acs", {
+		...compatibleRecoveryRelease,
+		sdkWritePhase: "enabled",
+		carried: [previous],
+		withRetainedMeasurements: true,
+	});
+	let adopted;
+	for (const [name, next, atomicFailure, unhealthy] of [
+		["compatibility adopted", compatibility, false, false],
+		["compatibility failed", compatibility, true, false],
+		["mixed Worker rollout blocks enablement", enabled, false, true],
+		["enabled adopted", enabled, false, false],
+		["enabled failed", enabled, true, false],
+	]) {
+		await t.test(name, (scenario) => {
+			const baseline = next === compatibility ? previous : adopted;
+			assert.ok(baseline);
+			const check = harness({
+				selectedRelease: next.values.deploymentRelease,
+				rollbackHistory: { 111: previous, 112: baseline },
+				historyManifest: next.manifest,
+				bridgeMeasurement: next,
+				acceptance: true,
+				sdkRolloutReadback: true,
+				appSource: { sdkWriteApproval: true },
+			});
+			scenario.after(check.cleanup);
+			if (next === enabled) {
+				writeFileSync(
+					join(check.root, "cache.json"),
+					JSON.stringify({
+						metadata: {
+							name: "production-preflight-results",
+							uid: "fixture-results",
+							resourceVersion: "1",
+						},
+						data: { "results.gz": baseline.values.deploymentPreflightResults },
+					}),
+				);
+			}
+			const input = {
+				DEPLOY_COMMAND: "deploy",
+				DEPLOY_VERSION: compatibleRecoveryRelease.version,
+			};
+			if (unhealthy) {
+				const podFile = join(check.root, "active-pods-platform-worker.json");
+				const workers = JSON.parse(readFileSync(podFile, "utf8"));
+				const worker = workers.items[0].spec.containers.find(
+					(row) => row.name === "platform-worker",
+				);
+				worker.env = worker.env.filter(
+					(row) => row.name !== "AGENT_INFRA_SDK_SESSION_WRITE_PHASE",
+				);
+				writeFileSync(podFile, JSON.stringify(workers));
+				assert.equal(check.run("plan", input), 1, check.receipt().error);
+				assert.match(
+					check.receipt().error,
+					/DEPLOY_SESSION_RECOVERY_CAPACITY_UNPROVEN/u,
+				);
+				assert.ok(
+					check.calls().every((call) => / prod (?:gate|diff)\b/u.test(call)),
+				);
+				return;
+			}
+			assert.equal(check.run("plan", input), 0, check.receipt().error);
+			const plan = check.uploadAdministratorPlan();
+			const identity = releaseIdentity(check);
+			const recovery = check.receipt().sessionRecovery.binding;
+			executorCheckout(check);
+			const result = check.run("apply", {
+				...deployApply,
+				...input,
+				...plan,
+				PLANNED_RELEASE: identity,
+				PLANNED_SESSION_RECOVERY: recovery,
+				...(atomicFailure && { FAIL_ATOMIC_SESSION_UPGRADE: "1" }),
+			});
+			assert.equal(result, atomicFailure ? 1 : 0, check.receipt().error);
+			assert.equal(check.receipt().revisionAfter, 113);
+			if (atomicFailure) {
+				assert.equal(check.receipt().sessionRecovery.restored, true);
+				const restored = JSON.parse(
+					readFileSync(join(check.root, "values-113.json"), "utf8"),
+				);
+				assert.equal(
+					restored.deploymentPreflightResults,
+					baseline.values.deploymentPreflightResults,
+				);
+				assert.equal(
+					readFileSync(join(check.root, "manifest-113.yaml"), "utf8"),
+					baseline.manifest,
+				);
+				return;
+			}
+			assert.ok(check.calls().includes("deploy.sh prod verify"));
+			const archive = readFileSync(join(check.root, "current-archive"), "utf8");
+			const executorArchive = readFileSync(
+				join(
+					check.root,
+					"temp",
+					"deploy-executor",
+					"revision-preflight-results",
+				),
+				"utf8",
+			);
+			const sha = (value) => createHash("sha256").update(value).digest("hex");
+			assert.equal(sha(archive), sha(executorArchive));
+			assert.deepEqual(
+				JSON.parse(gunzipSync(Buffer.from(archive, "base64"))),
+				JSON.parse(
+					gunzipSync(
+						Buffer.from(next.values.deploymentPreflightResults, "base64"),
+					),
+				),
+			);
+			if (next === compatibility)
+				adopted = {
+					...next,
+					values: { ...next.values, deploymentPreflightResults: archive },
+				};
 		});
 	}
 });
