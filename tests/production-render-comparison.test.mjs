@@ -6,11 +6,73 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { renderProductionConfiguration } from "../deploy/ack/production-configuration.ts";
+import { renderProductionRoleConfiguration } from "../deploy/ack/production-evaluation-input.ts";
 import { compareProductionRendering } from "../deploy/ack/production-render-comparison.ts";
 
 const previous = `sha256:${"a".repeat(64)}`;
 const target = `sha256:${"b".repeat(64)}`;
 const workerDigest = `sha256:${"c".repeat(64)}`;
+
+test("production role rendering preserves historical input and refuses to fall back from selected bindings", async () => {
+	const tokens = { AGENT_INFRA_INSTALLATION_ID: "fixture" };
+	const legacyModule = Buffer.from(
+		"\uFEFFexport const installation = '@@AGENT_INFRA_INSTALLATION_ID@@';\r\n",
+	);
+	const unavailable = () => {
+		throw new Error("SELECTED_BINDINGS_UNAVAILABLE");
+	};
+	const rendered = await renderProductionRoleConfiguration(
+		"api",
+		legacyModule,
+		unavailable,
+		tokens,
+	);
+	assert.equal(
+		Buffer.from(rendered, "base64").toString(),
+		"\uFEFFexport const installation = 'fixture';\r\n",
+	);
+
+	const inline = Buffer.from(
+		"const image = '@@IMAGE_REGISTRY_PREFIX@@/codex@@IMAGE_CODEX_DIGEST@@';\nconst binding = { templateId: 'codex'/*@@IMAGE_CODEX_TRANSPORT@@*/ };\n",
+	);
+	const base = Buffer.from(
+		JSON.stringify({ digests: { CODEX: previous }, bindings: { api: [] } }),
+	);
+	const renderedBase = await renderProductionRoleConfiguration(
+		"api",
+		inline,
+		() => ({
+			bytes: base,
+			releaseScoped: false,
+			legacyRegistry: {
+				endpoint: "https://fixture.invalid",
+				imageReferencePrefix: "fixture.invalid",
+			},
+		}),
+		tokens,
+	);
+	assert.equal(
+		Buffer.from(renderedBase, "base64").toString(),
+		`const image = 'fixture.invalid/codex${previous}';\nconst binding = { templateId: 'codex' };\n`,
+	);
+	await assert.rejects(
+		renderProductionRoleConfiguration("api", inline, unavailable, tokens),
+		/^Error: SELECTED_BINDINGS_UNAVAILABLE$/u,
+	);
+	await assert.rejects(
+		renderProductionRoleConfiguration(
+			"api",
+			inline,
+			() => ({ bytes: base, releaseScoped: true }),
+			tokens,
+		),
+		/^Error: IMAGE_CODEX_TRANSPORT_INVALID$/u,
+	);
+	await assert.rejects(
+		renderProductionRoleConfiguration("api", legacyModule, unavailable, {}),
+		/^Error: PRODUCTION_RENDER_INSTALLATION_TOKEN_UNAVAILABLE$/u,
+	);
+});
 const image = (digest) => ({ digest });
 const adoptedBindings = Buffer.from(
 	JSON.stringify({

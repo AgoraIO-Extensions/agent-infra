@@ -5,6 +5,7 @@ import { createRequire } from "node:module";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
+import type { ProductionInstallationTokens, ReadProductionBindings } from "./production-configuration.ts";
 
 const namespace = "agent-infra";
 const historyNamespace = "agent-infra-helm-history";
@@ -199,9 +200,19 @@ export function readProductionEvaluationInput(reference: ProductionEvaluationRef
 	return { ...verifyInput(reference, encoded), receipt: { ...reference, sourceUid } };
 }
 
-const chartSource = "deploy/ack/chart";
-const rendererSource = "deploy/ack/production-evaluation-input.ts";
+const deploySource = "deploy/ack";
+const chartSource = `${deploySource}/chart`;
+const rendererSource = `${deploySource}/production-evaluation-input.ts`;
+const configurationSources = [`${deploySource}/production-configuration.ts`, `${deploySource}/production-image-markers.ts`];
+const rendererSources = [rendererSource, ...configurationSources];
 const workerCompanionSource = `${chartSource}/files/${workerCompanion}`;
+
+// The installer imports this entry point before it stages the approved sibling modules.
+export async function renderProductionRoleConfiguration(role: "api" | "worker", template: Uint8Array,
+	readBindings: ReadProductionBindings, tokens: ProductionInstallationTokens): Promise<string> {
+	const configuration = await import("./production-configuration.ts");
+	return configuration.renderProductionRoleConfiguration(role, template, readBindings, tokens);
+}
 
 export function productionPublicationWorkerValues(bytes: Buffer | string) {
 	const encoded = (typeof bytes === "string" ? Buffer.from(bytes) : bytes).toString("base64");
@@ -291,7 +302,7 @@ function readProductionEvaluationInstallerSource(env: NodeJS.ProcessEnv) {
 		git("merge-base", "--is-ancestor", sha, "refs/remotes/origin/main");
 		// Helm reads ignored files and follows symlinks. Bind its entire chart and the renderer to the approved tree.
 		if (git("ls-files", "--others", "--", chartSource)) throw new Error();
-		const files = git("ls-tree", "-rz", sha, "--", chartSource, rendererSource).split("\0").filter(Boolean);
+		const files = git("ls-tree", "-rz", sha, "--", chartSource, ...rendererSources).split("\0").filter(Boolean);
 		const contents = new Map<string, Buffer>();
 		for (const entry of files) {
 			const match = /^100(?:644|755) blob ([a-f0-9]{40})\t(.+)$/su.exec(entry);
@@ -304,7 +315,7 @@ function readProductionEvaluationInstallerSource(env: NodeJS.ProcessEnv) {
 			if (actual !== expected) throw new Error();
 			contents.set(path!, bytes);
 		}
-		if (!contents.has(rendererSource) || !contents.has(join(chartSource, "Chart.yaml"))) throw new Error();
+		if (!rendererSources.every(path => contents.has(path)) || !contents.has(join(chartSource, "Chart.yaml"))) throw new Error();
 		return { root, chart, renderer, sha, contents };
 	} catch {
 		throw new Error("DEPLOY_EVALUATION_INSTALLER_SOURCE_INVALID");
@@ -365,7 +376,7 @@ export function prepareProductionEvaluationInstallation(directory: string, env: 
 		mkdirSync(chart, { mode: 0o700 });
 		for (const [path, bytes] of source.contents) {
 			if (path === rendererSource) continue;
-			const file = join(chart, path.slice(chartSource.length + 1));
+			const file = join(directory, path.slice(deploySource.length + 1));
 			mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
 			writeFileSync(file, bytes, { flag: "wx", mode: 0o400 });
 		}
@@ -375,6 +386,16 @@ export function prepareProductionEvaluationInstallation(directory: string, env: 
 	}
 	const requireUnchanged = () => {
 		const tools = requireProductionEvaluationInstallerSource(sourceEnv);
+		try {
+			for (const path of rendererSources) {
+				const file = join(directory, path.slice(deploySource.length + 1));
+				const staged = lstatSync(file);
+				if (!staged.isFile() || (staged.mode & 0o077) !== 0 ||
+					!readFileSync(file).equals(source.contents.get(path)!)) throw new Error();
+			}
+		} catch {
+			throw new Error("DEPLOY_EVALUATION_INSTALLER_SOURCE_INVALID");
+		}
 		if (!isDeepStrictEqual(readInstallerPublicationApp(sourceEnv), app))
 			throw new Error("DEPLOY_EVALUATION_INSTALLER_APP_SOURCE_INVALID");
 		return tools;
