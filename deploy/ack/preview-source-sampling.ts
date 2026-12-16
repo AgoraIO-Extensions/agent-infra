@@ -9,7 +9,9 @@ import { gunzipSync } from "node:zlib";
 import { browserOperatorKeyIdentity, readReservedBrowserOperatorKey } from "./preview-browser-operator.ts";
 import { privateBytes, privateJson } from "./private-input.ts";
 import { previewSamplingOrigin, previewSamplingRequestPath, probePreviewPlatformHealth, SourceProbeFailure, type SourceRequestWindow } from "./preview-source-probe.ts";
+import { previewRun } from "./preview-status.ts";
 import { previewNamespace, previewSlot } from "./preview-slot.ts";
+import { isCompletedPreviewAttempt, readPreviewAttempt } from "./preview-slot-writer.ts";
 
 type AddressFamily = 4 | 6;
 type SamplePath =
@@ -344,7 +346,23 @@ export function reconcilePreviewSourceSamples({ target, samples, controller, con
 	};
 }
 
-export function readPreviewSourceRunRecords(slot: string, run: string, attempt: string, kube: Kube, logParts?: number) {
+export function previewSourceCleanupTarget(inputs: Record<string, unknown>, currentRun: string) {
+	const raw = inputs.original_sampling_attempt;
+	if (inputs.command !== "cleanup-browser-source") {
+		assert(raw === undefined || raw === "", "PREVIEW_SOURCE_CLEANUP_INPUT_INVALID");
+		return;
+	}
+	assert(typeof raw === "string" && [undefined, false, "false"].includes(inputs.replace as boolean | string | undefined) &&
+		![true, "true"].includes(inputs.check_access as boolean | string) &&
+		["branch", "source_sha", "browser_declaration", "confirm_slot", "recovery_target", "pi_checkpoint_sample_sha256"]
+			.every(key => inputs[key] === undefined || inputs[key] === ""), "PREVIEW_SOURCE_CLEANUP_INPUT_INVALID");
+	const [run, attempt, extra] = raw.split("/");
+	const original = previewRun(run, attempt);
+	assert(extra === undefined && BigInt(original.runId) < BigInt(currentRun), "PREVIEW_SOURCE_CLEANUP_INPUT_INVALID");
+	return original;
+}
+
+export function readPreviewSourceRunRecords(slot: string, run: string, attempt: string, kube: Kube, logParts?: number, requireComplete = false) {
 	assert(/^[1-9]\d{0,15}$/u.test(run) && /^[1-9]\d{0,8}$/u.test(attempt) &&
 		(logParts === undefined || Number.isSafeInteger(logParts) && logParts > 0 && logParts <= 4),
 		"PREVIEW_SOURCE_BINDING_INVALID");
@@ -355,15 +373,25 @@ export function readPreviewSourceRunRecords(slot: string, run: string, attempt: 
 	for (let index = 0; index < (logParts ?? 5); index++) {
 		const name = "preview-log-" + run + "-" + attempt + "-" + (index + 1);
 		const raw = kube(["get", "secret", name, "-n", logNamespace, "--ignore-not-found", "-o", "json"]);
-		if (!raw && logParts === undefined && chunks.length > 0) break;
-		assert(raw && index < 4, "PREVIEW_SOURCE_LOG_INVALID");
+		if (!raw && logParts === undefined && chunks.length > 0) {
+			if (requireComplete) continue;
+			break;
+		}
+		assert(raw && index < 4 && index === chunks.length, "PREVIEW_SOURCE_LOG_INVALID");
 		const item = JSON.parse(raw);
 		assert(item.kind === "Secret" && item.immutable === true && item.metadata?.name === name &&
 			item.metadata.namespace === logNamespace && item.metadata.uid &&
 			item.metadata.labels?.["agent-infra.agora.io/preview-log"] === selected, "PREVIEW_SOURCE_LOG_INVALID");
 		chunks.push(gunzipSync(Buffer.from(item.data?.["output.log.gz"] ?? "", "base64"), { maxOutputLength: maxLogBytes }));
 	}
-	for (const row of Buffer.concat(chunks).toString("utf8").split("\n")) {
+	const output = Buffer.concat(chunks).toString("utf8");
+	if (requireComplete) {
+		// Legacy writers split a single local file into full 512 KiB parts and a final tail.
+		assert(chunks.slice(0, -1).every(chunk => chunk.length === maxLogBytes) &&
+			chunks.at(-1)!.length < maxLogBytes && output.startsWith("sample-browser-source " + selected + "\n") &&
+			output.endsWith("\n"), "PREVIEW_SOURCE_LOG_INVALID");
+	}
+	for (const row of output.split("\n")) {
 		if (row.startsWith("{\"phase\":")) records.push(JSON.parse(row));
 	}
 	return records;
@@ -373,6 +401,67 @@ function oneRecord(records: readonly any[], phase: string) {
 	const values = records.filter(entry => entry.phase === phase);
 	assert(values.length === 1, "PREVIEW_SOURCE_BINDING_INVALID");
 	return values[0];
+}
+
+type RecoveryTarget = {
+	slot: ReturnType<typeof previewSlot>;
+	namespace: string; run: string; attempt: string; clusterUid: string;
+	namespaceUid: string; installationId: string;
+	executor?: string; sourceSha?: string; origin?: string;
+};
+
+export function readPreviewSourceRecovery(target: RecoveryTarget, kube: Kube, execute?: Parameters<typeof readPreviewAttempt>[2]) {
+	const { slot, run, attempt } = target;
+	const history = readPreviewAttempt(run, attempt, execute);
+	assert(isCompletedPreviewAttempt(history, run, attempt, slot, false, false, "sample-browser-source") &&
+		/^[a-f0-9]{40}$/u.test(history.head_sha ?? "") &&
+		(target.executor === undefined || history.head_sha === target.executor), "PREVIEW_SOURCE_OPERATION_UNCONFIRMED");
+	const records = readPreviewSourceRunRecords(slot, run, attempt, kube, undefined, true);
+	const binding = oneRecord(records, "sampling-binding");
+	const invalid = "PREVIEW_SOURCE_BINDING_INVALID";
+	assert(target.namespaceUid && target.installationId &&
+		Object.entries({ ...target, executor: history.head_sha }).every(([key, value]) => binding[key] === value) &&
+		/^[a-f0-9]{40}$/u.test(binding.sourceSha), invalid);
+	previewSamplingOrigin(binding.origin);
+
+	const addresses: { family: AddressFamily; address: string }[] = binding.addresses;
+	assert(Array.isArray(addresses) && addresses.length > 0 && addresses.length <= 2 &&
+		addresses.every(endpoint => [4, 6].includes(endpoint?.family) && isIP(endpoint.address) === endpoint.family) &&
+		new Set(addresses.map(endpoint => endpoint.family)).size === addresses.length, invalid);
+	const challenges = records.filter(entry => entry.phase === "sample-challenge");
+	const tokens = new Set(challenges.map(entry => entry.binding?.token));
+	assert(tokens.size === challenges.length, invalid);
+	const sandbox = challenges.filter(entry => entry.binding?.kind === "sandbox");
+	assert(new Set(sandbox.map(({ binding }) => binding.template + "/" + binding.family)).size === sandbox.length, invalid);
+
+	const starts = records.filter(entry => entry.phase === "placement-starting");
+	const probes = new Map<string, { origin: string; token: string; family: AddressFamily; address: string }>();
+	for (const start of starts) {
+		const challenge = sandbox.find(entry => entry.binding.token === start.token);
+		assert(challenge && records.indexOf(binding) < records.indexOf(challenge) &&
+			records.indexOf(challenge) < records.indexOf(start), invalid);
+		const sample = challenge.binding;
+		const lifetime = Date.parse(sample.expiresAt) - Date.parse(sample.issuedAt);
+		assert(sample.template === start.template && sample.family === start.family &&
+			sample.run === run && sample.attempt === attempt && sample.origin === binding.origin &&
+			sample.expiresAt === start.operation?.expiresAt && lifetime > 0 && lifetime <= maxSampleAge &&
+			sample.requestPath === previewSamplingRequestPath(sample.token) &&
+			addresses.some(endpoint => endpoint.family === sample.family && endpoint.address === sample.address), invalid);
+		probes.set(start.name, { origin: sample.origin, token: sample.token, family: sample.family, address: sample.address });
+	}
+
+	const ready = records.filter(entry => entry.phase === "sampling-awaiting-controller-reconciliation");
+	assert(ready.length <= 1, invalid);
+	if (ready.length === 1) {
+		const end = ready[0];
+		assert(end.run === run && end.attempt === attempt && starts.length > 0 && starts.length === sandbox.length &&
+			records.at(-1) === end && starts.every(start => {
+				const named = records.filter(entry => entry.name === start.name);
+				return named.some(entry => entry.phase === "placement-terminal" && entry.status === "Succeeded") &&
+					named.some(entry => entry.phase === "placement-cleaned");
+			}), invalid);
+	}
+	return { records, binding, probes, executor: history.head_sha };
 }
 
 export function previewSourceChallenges(slot: string, run: string, attempt: string, records: readonly any[], kind: "operator" | "outside", now = Date.now()) {

@@ -3,7 +3,7 @@ import { execFileSync, type ExecFileSyncOptions } from "node:child_process";
 import { createHash } from "node:crypto";
 import { appendFileSync, closeSync, fstatSync, lstatSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { gzipSync } from "node:zlib";
 import { assertSourceOnMain } from "../release/image-mirror.ts";
@@ -26,6 +26,7 @@ import { bootstrapBranchHash, readDestroyTarget } from "./preview-release.ts";
 import { acceptPreviewPiCheckpointIfSelected } from "./preview-pi-checkpoint-accept.ts";
 import { previewNamespace, previewSlot, type PreviewSlot } from "./preview-slot.ts";
 import type { samplePreviewBrowserSources } from "./preview-source-run.ts";
+import { previewSourceCleanupTarget, readPreviewSourceRecovery } from "./preview-source-sampling.ts";
 import { completedAttempt, updateSlot } from "./preview-slot-writer.ts";
 import { main as previewStatus, previewRun, previewSource } from "./preview-status.ts";
 import { checkoutSource } from "./source-checkout.ts";
@@ -34,7 +35,7 @@ import { stepErrorCodes, stepErrorCodesText } from "./step-error-codes.ts";
 const repository = "AgoraIO-Extensions/agent-infra";
 const gitSha = /^[a-f0-9]{40}$/u;
 const branchHash = (branch: string) => createHash("sha256").update(branch).digest("hex");
-export type Inputs = { slot: PreviewSlot } & ({ command: "deploy"; branch: string; sourceSha: string; replace: boolean; recovery?: PreviewRecoveryTarget } | { command: "prepare-namespace"; branch: string; sourceSha: string } | { command: "sample-browser-source"; branch: string; sourceSha: string } | { command: "destroy" } | { command: "accept"; checkpoint?: string });
+export type Inputs = { slot: PreviewSlot } & ({ command: "deploy"; branch: string; sourceSha: string; replace: boolean; recovery?: PreviewRecoveryTarget } | { command: "prepare-namespace"; branch: string; sourceSha: string } | { command: "sample-browser-source"; branch: string; sourceSha: string } | { command: "cleanup-browser-source"; original: ReturnType<typeof previewRun> } | { command: "destroy" } | { command: "accept"; checkpoint?: string });
 
 type NetworkPolicyEnvironment = {
 	AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE: string;
@@ -78,10 +79,12 @@ export function previewCommand(env: NodeJS.ProcessEnv): Inputs {
 		env.GITHUB_WORKFLOW_REF === repository + "/.github/workflows/deploy-preview.yml@refs/heads/main" &&
 		gitSha.test(env.GITHUB_SHA ?? "") && gitSha.test(env.PREVIEW_PRIVATE_SHA ?? "") && env.RUNNER_TEMP,
 		"PREVIEW_EXECUTOR_UNTRUSTED");
-	previewRun(env.GITHUB_RUN_ID, env.GITHUB_RUN_ATTEMPT);
+	const run = previewRun(env.GITHUB_RUN_ID, env.GITHUB_RUN_ATTEMPT);
 	const inputs = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH!, "utf8")).inputs;
 	const recovery = inputs && previewRecoveryTarget(inputs);
 	const slot = previewSlot(inputs?.slot);
+	const original = previewSourceCleanupTarget(inputs, run.runId);
+	if (original) return { slot, command: "cleanup-browser-source", original };
 	const checkpoint = previewPiCheckpointSelection(inputs, env.GITHUB_RUN_ATTEMPT);
 	if (inputs?.command === "accept") return { slot, command: "accept", ...(checkpoint === undefined ? {} : { checkpoint }) };
 	if (inputs?.command === "destroy") {
@@ -314,6 +317,46 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 			loggedChild(log, fd, "pnpm", ["install", "--frozen-lockfile", "--ignore-scripts", "--filter", ".", "--filter", "@agent-infra/platform-worker", ...filters], options);
 			loggedChild(log, fd, "pnpm", [...filters, "run", "build"], options);
 		};
+		if (inputs.command === "cleanup-browser-source") {
+			assert(original.GH_TOKEN && original.RUNNER_ENVIRONMENT === "self-hosted", "PREVIEW_EXECUTOR_UNTRUSTED");
+			const { runId, attempt } = inputs.original;
+			const identity = JSON.parse(readFileSync(join(laneRoot, ".secrets", inputs.slot, "material/installation.json"), "utf8"));
+			const evidence = readPreviewSourceRecovery({ slot: inputs.slot, namespace, run: runId, attempt,
+				clusterUid: lane.cluster.kubeSystemUid, namespaceUid: identity.namespaceUid, installationId: identity.installationId },
+			kube, (tool, args) => execFileSync(tool, args, { env: original, encoding: "utf8", stdio: "pipe", timeout: 60_000 }));
+			const { binding, records, probes } = evidence;
+			const operation = { run: runId, attempt, namespaceUid: binding.namespaceUid, installationId: binding.installationId };
+			const checkCurrent = () => {
+				const { metadata } = JSON.parse(kube(["get", "namespace", namespace, "-o", "json"]));
+				assert(metadata?.name === namespace && metadata.uid === operation.namespaceUid && !metadata.deletionTimestamp &&
+					metadata.labels?.["agent-infra.agora.io/environment"] === inputs.slot &&
+					metadata.labels?.["agent-infra.agora.io/preview-status"] === "ready" &&
+					metadata.labels?.["agent-infra.agora.io/bootstrap-id"] === operation.installationId &&
+					kube(["get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}"]) === binding.clusterUid,
+				"PREVIEW_SOURCE_OPERATION_UNCONFIRMED");
+			};
+			const inventory = () => {
+				const { items } = JSON.parse(kube(["get", "pods,configmaps,networkpolicies", "-n", namespace,
+					"-l", "agent-infra.agora.io/preview-source-sample", "-o", "json"]));
+				assert(Array.isArray(items), "PREVIEW_SOURCE_OPERATION_UNCONFIRMED");
+				return items;
+			};
+			const journal = (entry: object) => appendFileSync(fd, JSON.stringify(entry) + "\n");
+			checkCurrent();
+			journal({ phase: "sampling-cleanup-binding", slot: inputs.slot, namespace, namespaceUid: binding.namespaceUid,
+				executor: dispatch, ...previewRun(original.GITHUB_RUN_ID, original.GITHUB_RUN_ATTEMPT),
+				originalRun: runId, originalAttempt: attempt, originalExecutor: evidence.executor, sourceSha: binding.sourceSha });
+			const executorRoot = fileURLToPath(new URL("../../", import.meta.url));
+			buildPreflight(executorRoot, original);
+			const { recoverPreviewSourcePlacement } = await import("./preview-source-placement.ts");
+			const relevant = recoverPreviewSourcePlacement({ resources: inventory(), namespace, operation,
+				sourceCommit: binding.sourceSha, records, probes, kube, checkCurrent, journal });
+			checkCurrent();
+			assert(!inventory().some(relevant), "PREVIEW_SOURCE_OPERATION_UNCONFIRMED");
+			journal({ phase: "sampling-cleanup-complete", originalRun: runId, originalAttempt: attempt });
+			Object.assign(result, { namespace, namespaceUid: binding.namespaceUid, passed: true });
+			return;
+		}
 		if (inputs.command === "sample-browser-source") {
 			verifyPreparationSource(inputs.branch, inputs.sourceSha, original);
 			const checkoutCommit = io.checkout ?? checkoutSource;

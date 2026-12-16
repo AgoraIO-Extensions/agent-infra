@@ -491,7 +491,7 @@ function validatePreviewDeployment(errors, preview, writer) {
   const guarded = DEPLOY_ADMISSION + " && github.ref_protected";
   const preparedCommand = "(((inputs.command == 'deploy' || inputs.command == 'sample-browser-source') && needs.prepare.result == 'success' && needs.candidate.result == 'success' && needs.namespace_source.result == 'skipped') || " +
     "(inputs.command == 'prepare-namespace' && needs.namespace_source.result == 'success' && needs.prepare.result == 'skipped' && needs.candidate.result == 'skipped') || " +
-    "((inputs.command == 'destroy' || inputs.command == 'accept') && needs.prepare.result == 'skipped' && needs.candidate.result == 'skipped' && needs.namespace_source.result == 'skipped'))";
+    "((inputs.command == 'destroy' || inputs.command == 'accept' || inputs.command == 'cleanup-browser-source') && needs.prepare.result == 'skipped' && needs.candidate.result == 'skipped' && needs.namespace_source.result == 'skipped'))";
   const enabled = "contains(fromJSON('[\"p1\",\"p2\",\"p3\",\"p4\",\"p5\"]'), inputs.slot || 'p1')";
   const canWrite = "!cancelled() && " + guarded + " && " + enabled + " && ";
   const oidcEnv = {KUBERNETES_OIDC_AUDIENCE: DEPLOY_INPUT_ENV.KUBERNETES_OIDC_AUDIENCE};
@@ -502,7 +502,8 @@ function validatePreviewDeployment(errors, preview, writer) {
   const statusStep = {name: "Read preview slot status or check access", env: {...oidcEnv, PREVIEW_SLOT: "${{ inputs.slot || 'p1' }}", PREVIEW_QUERY: "${{ inputs.check_access && 'access' || 'status' }}"}, run: 'exec node deploy/ack/preview-status.ts "$PREVIEW_QUERY"'};
   const inputs = {
     slot: {description: "Preview slot", type: "choice", options: ["p1","p2","p3","p4","p5"], default: "p1"},
-    command: {description: "Preview action", type: "choice", options: ["status", "prepare-namespace", "deploy", "sample-browser-source", "accept", "destroy"], default: "status", required: true},
+    command: {description: "Preview action", type: "choice", options: ["status", "prepare-namespace", "deploy", "sample-browser-source", "cleanup-browser-source", "accept", "destroy"], default: "status", required: true},
+    original_sampling_attempt: {description: "Completed source sampling run/attempt for cleanup only", type: "string"},
     pi_checkpoint_sample_sha256: {description: "Approved p1 Pi checkpoint sample SHA-256 for a first accept attempt", type: "string"},
     browser_declaration: {description: "Optional browser capability JSON for the selected slot's Pi, Claude and OpenCode runtime images", type: "string"},
     branch: {description: "Repository branch for deploy or namespace preparation", type: "string"},
@@ -578,7 +579,7 @@ function validatePreviewDeployment(errors, preview, writer) {
     "timeout-minutes": 30, permissions: {}, steps: [TRUSTED_EXECUTOR_BOOTSTRAP, PREVIEW_CLEANUP_STEP],
   })) errors.push("Preview registry jobs must use the shared preview Registry queue, admitted images and the confirmed destroy result");
   if (!isDeepStrictEqual(writer?.jobs?.apply, {
-    needs: ["publish_inputs", "ensure_images"], if: "!cancelled() && needs.publish_inputs.result == 'success' && (((github.event.inputs.command == 'deploy' || github.event.inputs.command == 'sample-browser-source') && needs.ensure_images.result == 'success') || github.event.inputs.command == 'prepare-namespace' || github.event.inputs.command == 'accept' || (github.event.inputs.command == 'destroy' && github.event.inputs.confirm_slot == (github.event.inputs.slot || 'p1')))",
+    needs: ["publish_inputs", "ensure_images"], if: "!cancelled() && needs.publish_inputs.result == 'success' && (((github.event.inputs.command == 'deploy' || github.event.inputs.command == 'sample-browser-source') && needs.ensure_images.result == 'success') || github.event.inputs.command == 'prepare-namespace' || github.event.inputs.command == 'accept' || github.event.inputs.command == 'cleanup-browser-source' || (github.event.inputs.command == 'destroy' && github.event.inputs.confirm_slot == (github.event.inputs.slot || 'p1')))",
     "runs-on": DEPLOY_RUNNER, environment: "preview", "timeout-minutes": 120, permissions: DEPLOY_JOB_PERMISSIONS,
     outputs: {attempt: "${{ steps.apply.outputs.attempt }}", cleanup_images: "${{ steps.apply.outputs.cleanup_images }}"},
     steps: [...deploySetupSteps, {

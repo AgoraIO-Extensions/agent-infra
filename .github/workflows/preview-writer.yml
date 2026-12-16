@@ -102,7 +102,7 @@ jobs:
   apply:
     needs: [publish_inputs, ensure_images]
     if: >-
-      !cancelled() && needs.publish_inputs.result == 'success' && (((github.event.inputs.command == 'deploy' || github.event.inputs.command == 'sample-browser-source') && needs.ensure_images.result == 'success') || github.event.inputs.command == 'prepare-namespace' || github.event.inputs.command == 'accept' ||
+      !cancelled() && needs.publish_inputs.result == 'success' && (((github.event.inputs.command == 'deploy' || github.event.inputs.command == 'sample-browser-source') && needs.ensure_images.result == 'success') || github.event.inputs.command == 'prepare-namespace' || github.event.inputs.command == 'accept' || github.event.inputs.command == 'cleanup-browser-source' ||
       (github.event.inputs.command == 'destroy' && github.event.inputs.confirm_slot == (github.event.inputs.slot || 'p1')))
     runs-on: agent-infra-deploy
     environment: preview

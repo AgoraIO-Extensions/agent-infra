@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { BlockList, isIP } from "node:net";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -54,6 +56,20 @@ function cidrContains(cidr: string, address: string) {
 	return list.check(address, type);
 }
 
+function placementName(operation: Omit<Operation, "expiresAt">, template: string, family: 4 | 6) {
+	return "preview-source-" + sha({
+		namespaceUid: operation.namespaceUid, installationId: operation.installationId,
+		run: operation.run, attempt: operation.attempt, template, family,
+	}).slice(0, 32);
+}
+
+function probeHttpsRule(probe: Probe) {
+	return {
+		to: [{ ipBlock: { cidr: probe.address + (probe.family === 4 ? "/32" : "/128") } }],
+		ports: [{ port: 443, protocol: "TCP" }],
+	};
+}
+
 export function renderPreviewSourcePlacement(placement: Placement, probe: Probe, operation: Operation) {
 	assert(["claude", "opencode"].includes(placement.templateId) && placement.transport === "paseo-sdk-pod" &&
 		/^sha256:[a-f0-9]{64}$/u.test(placement.imageDigest) &&
@@ -67,10 +83,7 @@ export function renderPreviewSourcePlacement(placement: Placement, probe: Probe,
 		rule.to.some(peer => peer.ipBlock && ["0.0.0.0/0", "2000::/3"].includes(peer.ipBlock.cidr) && cidrContains(peer.ipBlock.cidr, probe.address) &&
 			!peer.ipBlock.except?.some(cidr => cidrContains(cidr, probe.address))));
 	assert(permitsTarget && isIP(probe.address) === probe.family, failure);
-	const name = "preview-source-" + sha({
-		namespaceUid: operation.namespaceUid, installationId: operation.installationId,
-		run: operation.run, attempt: operation.attempt, template: placement.templateId, family: probe.family,
-	}).slice(0, 32);
+	const name = placementName(operation, placement.templateId, probe.family);
 	const probeLabels = { [servicePrefix + "preview-source-sample"]: name };
 	const metadata = {
 		name, namespace: placement.namespace, labels: probeLabels,
@@ -94,8 +107,7 @@ export function renderPreviewSourcePlacement(placement: Placement, probe: Probe,
 			podSelector: { matchLabels: probeLabels }, policyTypes: ["Ingress", "Egress"], ingress: [],
 			egress: [
 				...rules.filter(entry => entry.ports.every(port => port.port === 53)),
-				{ to: [{ ipBlock: { cidr: probe.address + (probe.family === 4 ? "/32" : "/128") } }],
-					ports: [{ port: 443, protocol: "TCP" }] },
+				probeHttpsRule(probe),
 			],
 		},
 	};
@@ -129,6 +141,7 @@ function readObject(kube: Kube, wanted: Resource) {
 	const value = JSON.parse(raw);
 	assert(value.kind === wanted.kind && value.metadata?.name === wanted.metadata.name &&
 		value.metadata.namespace === wanted.metadata.namespace && value.metadata.uid && value.metadata.resourceVersion &&
+		!value.metadata.deletionTimestamp &&
 		Object.entries(wanted.metadata.labels).every(([key, item]) => value.metadata.labels?.[key] === item) &&
 		Object.entries(wanted.metadata.annotations).every(([key, item]) => value.metadata.annotations?.[key] === item), pending);
 	return value;
@@ -161,7 +174,8 @@ function assertPod(wanted: Resource, live: any, allowedTopology: Record<string, 
 function assertNoAdditionalPolicies(kube: Kube, pod: any, current: any) {
 	const { items } = JSON.parse(kube(["get", "networkpolicy", "-n", pod.metadata.namespace, "-o", "json"]));
 	assert(Array.isArray(items) && items.some(item => item.metadata?.uid === current.metadata.uid) &&
-		items.every(item => item.metadata?.uid === current.metadata.uid ||
+		items.every(item => item.metadata?.uid === current.metadata.uid
+			? item.metadata.resourceVersion === current.metadata.resourceVersion :
 			(!item.spec?.egress && item.spec?.policyTypes?.includes("Ingress") && !item.spec?.policyTypes?.includes("Egress")) ||
 			!labelsSatisfySelectorV1(pod.metadata.labels, item.spec?.podSelector)), failure);
 }
@@ -227,12 +241,20 @@ export function samplePreviewPlacement(placement: Placement, probe: Probe, opera
 		{ op: "remove", path: "/spec/schedulingGates/0" },
 	];
 	journal({ phase: "placement-release-intent", name, uid: live.metadata.uid, resourceVersion: live.metadata.resourceVersion });
+	const patchDirectory = mkdtempSync(join(tmpdir(), "preview-source-patch-"));
 	try {
-		kube(["patch", "pod", name, "-n", namespace, "--type=json", "--patch-file=/dev/stdin", "-o", "name"], JSON.stringify(update));
+		const path = join(patchDirectory, "patch.json");
+		writeFileSync(path, JSON.stringify(update), { mode: 0o600, flag: "wx" });
+		kube(["patch", "pod", name, "-n", namespace, "--type=json", "--patch-file=" + path, "-o", "name"]);
 	} catch {
-		const readback = readObject(kube, pod);
-		assert(readback?.metadata.uid === created.get(pod) && !readback.spec?.schedulingGates?.length, pending);
+		throw new Error(pending);
+	} finally {
+		rmSync(patchDirectory, { recursive: true, force: true });
 	}
+	const released = readObject(kube, pod);
+	assert(released?.metadata.uid === live.metadata.uid && released.metadata.resourceVersion !== live.metadata.resourceVersion &&
+		!released.spec?.schedulingGates?.length, pending);
+	assertPod(pod, released, placement.allowedPodTopologyLabelValues ?? {});
 	try {
 		kube(["wait", "pod", name, "-n", namespace, "--for=jsonpath={.status.phase}=Succeeded", "--timeout=120s"]);
 	} catch {
@@ -298,70 +320,178 @@ export function requirePreviewSourceAdmission(kube: Kube, slot: string, namespac
 	throw new Error("PREVIEW_SOURCE_ADMISSION_UNCONFIRMED");
 }
 
+const placementKinds = { Pod: "v1", NetworkPolicy: "networking.k8s.io/v1", ConfigMap: "v1" } as const;
+type PlacementKind = keyof typeof placementKinds;
+type Identity = { uid: string; resourceVersion: string };
+const hasIdentity = (value: any): value is Identity =>
+	typeof value?.uid === "string" && !!value.uid &&
+	typeof value.resourceVersion === "string" && !!value.resourceVersion;
+
+function isGated(pod: any) {
+	return (pod.status?.phase ?? "Pending") === "Pending" &&
+		!pod.spec?.nodeName && !pod.status?.podIP && !pod.status?.podIPs?.length &&
+		!["containerStatuses", "initContainerStatuses", "ephemeralContainerStatuses", "hostIPs"].some(key => pod.status?.[key]?.length) &&
+		!pod.status?.hostIP && !pod.status?.startTime &&
+		isDeepStrictEqual(pod.spec?.schedulingGates, [{ name: gate }]);
+}
+
 export function recoverPreviewSourcePlacement({
-	resources, placements, operation, kube, checkCurrent, journal, readOriginal,
+	resources, placements, operation, sourceCommit, namespace, kube, checkCurrent, journal, records, probes,
 }: {
-	resources: readonly any[]; placements: readonly Placement[]; operation: Omit<Operation, "expiresAt">;
-	kube: Kube; checkCurrent: () => void; journal: (entry: object) => void;
-	readOriginal: (attempt: string) => readonly any[];
+	resources: readonly any[]; placements?: readonly Placement[]; operation: Omit<Operation, "expiresAt">;
+	sourceCommit: string; namespace: string;
+	kube: Kube; checkCurrent: () => void; journal: (entry: object) => void; records: readonly any[];
+	probes: ReadonlyMap<string, Probe>;
 }) {
-	assert(resources.length > 0 && resources.length <= 12, pending);
-	const groups = new Map<string, any[]>();
-	for (const item of resources) {
-		const name = item?.metadata?.name;
-		assert(typeof name === "string" && /^preview-source-[0-9a-f]{32}$/u.test(name), pending);
-		const group = groups.get(name) ?? [];
-		assert(!group.some(other => other.kind === item.kind), pending);
-		group.push(item);
-		groups.set(name, group);
-	}
-	for (const [name, group] of groups) {
-		const config = group.find(item => item.kind === "ConfigMap");
-		const livePod = group.find(item => item.kind === "Pod");
-		const annotations = config?.metadata?.annotations;
-		const prior = annotations?.[servicePrefix + "source-sample-attempt"];
-		const expiresAt = annotations?.[servicePrefix + "source-sample-expires-at"];
-		assert(config?.immutable === true && /^[1-9]\d{0,8}$/u.test(prior ?? "") &&
-			Number(prior) < Number(operation.attempt) && Number.isFinite(Date.parse(expiresAt)), pending);
-		const entries = readOriginal(prior).filter(entry => entry.name === name);
-		const starts = entries.filter(entry => entry.phase === "placement-starting");
-		const terminal = entries.find(entry => entry.phase === "placement-terminal" && ["Succeeded", "Failed"].includes(entry.status));
-		const deletion = entries.find(entry => entry.phase === "placement-delete-intent");
-		const released = entries.some(entry => entry.phase === "placement-release-intent");
-		const gated = livePod && (livePod.status?.phase ?? "Pending") === "Pending" && !livePod.spec?.nodeName &&
-			!livePod.status?.containerStatuses?.length && isDeepStrictEqual(livePod.spec?.schedulingGates, [{ name: gate }]);
-		const terminalPod = terminal && (!livePod || livePod.metadata.uid === terminal.podUid && livePod.status?.phase === terminal.status);
-		assert(starts.length === 1 && starts[0].operation?.run === operation.run && starts[0].operation?.attempt === prior &&
-			starts[0].operation?.expiresAt === expiresAt &&
-			starts[0].operation?.namespaceUid === operation.namespaceUid && starts[0].operation?.installationId === operation.installationId &&
-			(terminalPod && deletion || !released && (!livePod || gated)), pending);
-		const { validUntil, ...probe } = JSON.parse(config.data["probe.json"]);
-		assert(validUntil === Date.parse(expiresAt), pending);
-		const candidates = placements.map(placement =>
-			renderPreviewSourcePlacement(placement, probe, { ...operation, expiresAt, attempt: prior }));
-		const rendered = candidates.find(item => item.config.metadata.name === name);
-		assert(rendered && starts[0].token === probe.token && starts[0].family === probe.family &&
-			isDeepStrictEqual(rendered.config.data, config.data), pending);
-		const allowed = [rendered.pod, rendered.policy, rendered.config];
-		for (const item of group) {
-			const expected = allowed.find(wanted => wanted.kind === item.kind);
-			const saved = (deletion?.objects ?? entries.filter(entry => entry.phase === "placement-object"))
-				.filter((entry: any) => entry.kind === item.kind);
-			const current = expected && readObject(kube, expected);
-			assert(expected && saved.length === 1 && current?.metadata.uid === saved[0].uid &&
-				current.metadata.uid === item.metadata.uid && current.metadata.resourceVersion === item.metadata.resourceVersion, pending);
-			if (item.kind === "Pod") assertPod(expected, current, placements.find(value => value.templateId === starts[0].template)?.allowedPodTopologyLabelValues ?? {});
-			if (item.kind === "NetworkPolicy") assert(networkPolicySpecSha256V1(normalizeTemplatePreflightNetworkSpec(current.spec)) ===
-				networkPolicySpecSha256V1(normalizeTemplatePreflightNetworkSpec(expected.spec)), pending);
+	const placementRecords = records.filter(entry => entry.phase.startsWith("placement-"));
+	const starts = placementRecords.filter(entry => entry.phase === "placement-starting");
+	const names = new Set(starts.map(start => start.name));
+	assert(starts.length > 0 && starts.length <= 4 && names.size === starts.length &&
+		placementRecords.every(entry => names.has(entry.name)), pending);
+	const claimedUids = new Set<string>();
+	const relevant = (item: any) => {
+		const ann = item?.metadata?.annotations;
+		return names.has(item?.metadata?.name) || (ann?.[servicePrefix + "source-sample-run"] === operation.run &&
+			ann?.[servicePrefix + "source-sample-attempt"] === operation.attempt);
+	};
+	const inventory = resources.filter(relevant);
+	assert(inventory.length <= 12 && inventory.every(item => names.has(item.metadata.name) &&
+		Object.hasOwn(placementKinds, item.kind)), pending);
+
+	const plans = starts.map(start => {
+		const { name, family, template, token } = start;
+		const expiresAt = start.operation?.expiresAt;
+		assert(["claude", "opencode"].includes(template) && [4, 6].includes(family) &&
+			typeof expiresAt === "string" && Number.isFinite(Date.parse(expiresAt)) &&
+			typeof token === "string" && isDeepStrictEqual(start.operation, { ...operation, expiresAt }) &&
+			name === placementName(operation, template, family), pending);
+		const entries = placementRecords.filter(entry => entry.name === name);
+		assert(entries.every(entry => [
+			"placement-starting", "placement-object", "placement-release-intent", "placement-terminal",
+			"placement-delete-intent", "placement-cleaned",
+		].includes(entry.phase)), pending);
+		const one = (phase: string) => {
+			const matches = entries.filter(entry => entry.phase === phase);
+			assert(matches.length <= 1, pending);
+			return matches[0];
+		};
+		const created = entries.filter(entry => entry.phase === "placement-object");
+		const release = one("placement-release-intent");
+		const terminal = one("placement-terminal");
+		const deletion = one("placement-delete-intent");
+		const cleaned = one("placement-cleaned");
+		assert(created.every((item, index) => item.kind === ["ConfigMap", "NetworkPolicy", "Pod"][index] &&
+			hasIdentity(item) && entries.indexOf(item) > entries.indexOf(start)), pending);
+		// Later stages must cite these original objects. Kubernetes UIDs identify a single object across names and kinds.
+		for (const { uid } of created) {
+			assert(!claimedUids.has(uid), pending);
+			claimedUids.add(uid);
 		}
-		checkCurrent();
-		for (const expected of allowed) {
-			const item = group.find(object => object.kind === expected.kind);
-			if (!item) continue;
+		const saved = new Map<PlacementKind, Identity>(created.map(item => [item.kind, {
+			uid: item.uid, resourceVersion: item.resourceVersion,
+		}]));
+		if (release) {
+			assert(created.length === 3 && hasIdentity(release) && release.uid === saved.get("Pod")?.uid &&
+				entries.indexOf(release) > entries.indexOf(created[2]), pending);
+			saved.set("Pod", { uid: release.uid, resourceVersion: release.resourceVersion });
+		}
+		if (terminal || deletion) {
+			assert(release && terminal && deletion && entries.indexOf(release) < entries.indexOf(terminal) &&
+				entries.indexOf(terminal) < entries.indexOf(deletion) && ["Succeeded", "Failed"].includes(terminal.status) &&
+				terminal.token === token && terminal.family === family && terminal.template === template &&
+				terminal.podUid === saved.get("Pod")?.uid &&
+				terminal.podResourceVersion !== release.resourceVersion &&
+				terminal.podResourceVersion !== created[2].resourceVersion &&
+				terminal.policyUid === saved.get("NetworkPolicy")?.uid &&
+				terminal.policyResourceVersion === saved.get("NetworkPolicy")?.resourceVersion &&
+				Array.isArray(deletion.objects) && deletion.objects.length === 3 &&
+				isDeepStrictEqual(deletion.objects, created.map(item => ({
+					kind: item.kind, uid: item.uid, resourceVersion: item.kind === "Pod" ? terminal.podResourceVersion : item.resourceVersion,
+				}))) && hasIdentity(deletion.objects[2]), pending);
+			saved.set("Pod", { uid: terminal.podUid, resourceVersion: terminal.podResourceVersion });
+		}
+		assert(!cleaned || (deletion && entries.indexOf(cleaned) > entries.indexOf(deletion)), pending);
+
+		const metadata = {
+			name, namespace, labels: { [servicePrefix + "preview-source-sample"]: name },
+			annotations: {
+				[servicePrefix + "source-sample-expires-at"]: expiresAt,
+				[servicePrefix + "source-sample-run"]: operation.run,
+				[servicePrefix + "source-sample-attempt"]: operation.attempt,
+				[servicePrefix + "source-sample-namespace-uid"]: operation.namespaceUid,
+				[servicePrefix + "source-sample-installation-id"]: operation.installationId,
+				[servicePrefix + "source-sample-source"]: sourceCommit,
+			},
+		};
+		const read = (kind: PlacementKind) => {
+			const wanted = { kind, apiVersion: placementKinds[kind], metadata };
+			const object = readObject(kube, wanted);
+			if (object) {
+				const snapshot = saved.get(kind);
+				assert(!cleaned && snapshot && object.metadata.uid === snapshot.uid &&
+					object.metadata.resourceVersion === snapshot.resourceVersion &&
+					/^[a-f0-9]{64}$/u.test(object.metadata.annotations[servicePrefix + "source-sample-binding"]), pending);
+			}
+			return { wanted, object };
+		};
+		const pod = read("Pod").object;
+		const policy = read("NetworkPolicy").object;
+		const config = read("ConfigMap").object;
+		const live = [pod, policy, config].filter(Boolean);
+		assert(inventory.filter(item => item.metadata.name === name).every(item => {
+			const object = live.find(value => value.kind === item.kind);
+			return object?.metadata.uid === item.metadata.uid && object.metadata.resourceVersion === item.metadata.resourceVersion;
+		}) && new Set(live.map(item => item.metadata.annotations[servicePrefix + "source-sample-binding"])).size <= 1, pending);
+		// A release-intent followed successful manifest and policy checks. Matching the protected
+		// per-object resourceVersion proves the API has not changed that snapshot.
+		if (pod) assert(terminal ? pod.status?.phase === terminal.status && !pod.spec?.schedulingGates?.length &&
+			pod.spec?.nodeName === terminal.nodeName && pod.status?.containerStatuses?.some((item: any) =>
+				item.name === "source-sample" && item.imageID === terminal.imageID) : isGated(pod), pending);
+		const probe = probes.get(name);
+		assert(probe && probe.token === token && probe.family === family, pending);
+		if (config) {
+			const expectedProbe = { ...probe, validUntil: Date.parse(expiresAt) };
+			assert(config.immutable === true && isDeepStrictEqual(JSON.parse(config.data["probe.json"]), expectedProbe), pending);
+			if (placements) {
+				const placement = placements.find(item => item.templateId === template);
+				assert(placement, pending);
+				const expected = renderPreviewSourcePlacement(placement, probe, start.operation);
+				assert(isDeepStrictEqual(config.data, expected.config.data) &&
+					config.metadata.annotations[servicePrefix + "source-sample-binding"] ===
+						expected.config.metadata.annotations[servicePrefix + "source-sample-binding"], pending);
+				if (pod) assertPod(expected.pod, pod, placement.allowedPodTopologyLabelValues ?? {});
+				if (policy) assert(networkPolicySpecSha256V1(normalizeTemplatePreflightNetworkSpec(policy.spec)) ===
+					networkPolicySpecSha256V1(expected.policy.spec), pending);
+			}
+		}
+		if (policy) {
+			assert(isDeepStrictEqual(policy.spec?.podSelector, { matchLabels: metadata.labels }) &&
+				isDeepStrictEqual(policy.spec?.egress?.at(-1), probeHttpsRule(probe)) &&
+				(!terminal || terminal.policySha256 === networkPolicySpecSha256V1(normalizeTemplatePreflightNetworkSpec(policy.spec))), pending);
+			assertNoAdditionalPolicies(kube, pod ?? { metadata }, policy);
+		}
+		if (live.length > 0) {
+			assert(release || (config && placements), pending);
+			if (release && !terminal) assert(pod, pending);
+		}
+		return { name, read, saved, gated: Boolean(release && pod && !terminal) };
+	});
+
+	for (const { name, read, saved, gated } of plans) {
+		// Keep an unreleased Pod as the proof of non-execution until both auxiliaries
+		// are gone. Retrying after either auxiliary DELETE can read the same gated Pod.
+		const order: PlacementKind[] = gated ? ["ConfigMap", "NetworkPolicy", "Pod"] : ["Pod", "NetworkPolicy", "ConfigMap"];
+		for (const kind of order) {
 			checkCurrent();
-			const { uid, resourceVersion } = item.metadata;
-			removeOwned(kube, expected, { uid, resourceVersion });
+			if (gated) {
+				const pod = read("Pod").object;
+				assert(pod && isGated(pod), pending);
+			}
+			const { wanted, object } = read(kind);
+			if (object) removeOwned(kube, wanted, saved.get(kind)!);
 		}
-		journal({ phase: "placement-cleaned-without-replay", name, originalAttempt: prior });
+		assert(order.every(kind => !read(kind).object), pending);
+		journal({ phase: "placement-cleaned-without-replay", name, originalRun: operation.run, originalAttempt: operation.attempt });
 	}
+	return relevant;
 }
