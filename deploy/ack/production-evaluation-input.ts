@@ -218,19 +218,24 @@ export function inlineWorkerNetworkCapacity(network: string, readCapacity: () =>
 		";" + network.slice(capacityImport.length);
 }
 
-function productionWorkerNetwork(worker: Record<string, unknown>): boolean {
+function inlineProductionWorkerNetwork(worker: Record<string, unknown>) {
 	const file = "worker-network.mjs";
 	const encoded = worker[file];
-	if (typeof encoded !== "string") return false;
+	if (typeof encoded !== "string") return;
 	const network = Buffer.from(encoded, "base64").toString("utf8");
-	const projected = inlineWorkerNetworkCapacity(network, () => {
-		const capacity = worker["session-capacity.json"];
-		if (typeof capacity !== "string") throw new Error();
-		return JSON.parse(Buffer.from(capacity, "base64").toString("utf8"));
-	}, "DEPLOY_EVALUATION_INSTALLER_RENDER_FAILED");
-	if (projected === network) return false;
-	worker[file] = Buffer.from(projected).toString("base64");
-	return true;
+	const invalid = "DEPLOY_PRODUCTION_WORKER_NETWORK_INVALID";
+	try {
+		const projected = inlineWorkerNetworkCapacity(network, () => {
+			const capacity = worker["session-capacity.json"];
+			if (typeof capacity !== "string") throw new Error();
+			const bytes = Buffer.from(capacity, "base64");
+			const json = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+			return JSON.parse(json);
+		}, invalid);
+		if (projected !== network) worker[file] = Buffer.from(projected).toString("base64");
+	} catch {
+		throw new Error(invalid);
+	}
 }
 
 function installerGit(root: string, ...args: string[]) {
@@ -432,9 +437,9 @@ function renderProductionInstallationValues(root: string, args: readonly string[
 		if (app?.bytes?.length) {
 			if (!object(worker)) throw new Error();
 			Object.assign(worker, productionPublicationWorkerValues(app.bytes).configuration.worker);
-		} else if (object(worker) && Object.hasOwn(worker, workerCompanion)) throw new Error();
-		const networkProjected = object(worker) && productionWorkerNetwork(worker);
-		if (app?.bytes?.length || networkProjected) return `${JSON.stringify(values)}\n`;
+			return `${JSON.stringify(values)}\n`;
+		}
+		if (object(worker) && Object.hasOwn(worker, workerCompanion)) throw new Error();
 	} catch {
 		throw new Error("DEPLOY_EVALUATION_INSTALLER_RENDER_FAILED");
 	}
@@ -467,8 +472,10 @@ export function renderProductionEvaluationStorage(values: RenderValues, manifest
 	source: { executorStdin: true } | { kubeconfig: string }) {
 	if (hasUnapprovedEvaluationValues(values)) throw new Error(legacyProductionEvaluationMaterial);
 	const reference = productionEvaluationReference(manifest);
+	if (reference && laneNamespace !== namespace) throw new Error("DEPLOY_EVALUATION_REFERENCE_INVALID");
+	const worker = values.configuration?.worker;
+	if (object(worker)) inlineProductionWorkerNetwork(worker);
 	if (!reference) return;
-	if (laneNamespace !== namespace) throw new Error("DEPLOY_EVALUATION_REFERENCE_INVALID");
 
 	const { runtime } = "executorStdin" in source ? verifyInput(reference, readExecutorInput()) :
 		readInstallerInput(reference, source.kubeconfig);
