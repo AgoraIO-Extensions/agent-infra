@@ -6,6 +6,7 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import type { ProductionInstallationTokens, ReadProductionBindings } from "./production-configuration.ts";
+import type { ProductionValuesInputs, ProductionValuesOptions } from "./production-render-values.ts";
 
 const namespace = "agent-infra";
 const historyNamespace = "agent-infra-helm-history";
@@ -204,7 +205,7 @@ const deploySource = "deploy/ack";
 const chartSource = `${deploySource}/chart`;
 const rendererSource = `${deploySource}/production-evaluation-input.ts`;
 const configurationSources = [`${deploySource}/production-configuration.ts`, `${deploySource}/production-image-markers.ts`];
-const rendererSources = [rendererSource, ...configurationSources];
+const rendererSources = [rendererSource, ...configurationSources, `${deploySource}/production-render-values.ts`];
 const workerCompanionSource = `${chartSource}/files/${workerCompanion}`;
 
 // The installer imports this entry point before it stages the approved sibling modules.
@@ -407,6 +408,17 @@ export function prepareProductionEvaluationInstallation(directory: string, env: 
 			requireUnchanged();
 			return renderProductionInstallationValues(appRoot, args, { chart, renderer }, sourceEnv, requireUnchanged, app);
 		},
+		async renderSelectedValues(appRoot: string, input: Omit<ProductionValuesInputs, "root" | "release" | "workerCompanion">,
+			options?: ProductionValuesOptions) {
+			requireUnchanged();
+			if (!app) throw new Error("DEPLOY_EVALUATION_INSTALLER_APP_SOURCE_INVALID");
+			const { renderSelectedProductionValues } = await import("./production-render-values.ts");
+			const result = renderSelectedProductionValues({
+				...input, root: appRoot, release: app.release as ProductionValuesInputs["release"], workerCompanion: app.bytes,
+			}, options, { kubeconfig: sourceEnv.AGENT_INFRA_KUBECONFIG, env: sourceEnv });
+			requireUnchanged();
+			return result;
+		},
 		requireUnchanged,
 	};
 }
@@ -490,7 +502,7 @@ type RenderValues = {
 
 /** Called by the protected deployment and workload admission values renderer. */
 export function renderProductionEvaluationStorage(values: RenderValues, manifest: unknown, laneNamespace: string,
-	source: { executorStdin: true } | { kubeconfig: string }) {
+	source: { executorStdin: true } | { kubeconfig: string | undefined; env?: NodeJS.ProcessEnv }) {
 	if (hasUnapprovedEvaluationValues(values)) throw new Error(legacyProductionEvaluationMaterial);
 	const reference = productionEvaluationReference(manifest);
 	if (reference && laneNamespace !== namespace) throw new Error("DEPLOY_EVALUATION_REFERENCE_INVALID");
@@ -499,7 +511,7 @@ export function renderProductionEvaluationStorage(values: RenderValues, manifest
 	if (!reference) return;
 
 	const { runtime } = "executorStdin" in source ? verifyInput(reference, readExecutorInput()) :
-		readInstallerInput(reference, source.kubeconfig);
+		readInstallerInput(reference, source.kubeconfig, source.env);
 	values.evaluationStorage = { enabled: reference.enabled, bindingId: reference.bindingId, runtimeSecretName };
 	values.chartSecrets.items[runtimeSecretName] = { type: "Opaque", keep: true, data: { [runtimeKey]: runtime } };
 	if (reference.enabled) {

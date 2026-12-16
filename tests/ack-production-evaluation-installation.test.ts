@@ -140,6 +140,7 @@ process.stdout.write(JSON.stringify(values));
 	for (const file of [
 		"production-configuration.ts",
 		"production-image-markers.ts",
+		"production-render-values.ts",
 	]) {
 		cpSync(
 			new URL(`../deploy/ack/${file}`, import.meta.url),
