@@ -179,7 +179,7 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 	});
 	const paseo = previewClaudePaseoBinding(binding, claudePaseo?.claudePaseo);
 	const jobImages: Record<string, { repository: string; digest: string }> = Object.fromEntries(binding.map(row => {
-		const publishedCodex = row.id === "codex" && capacity.codexSessionExecutor !== undefined;
+		const publishedCodex = row.id === "codex" && row.transport === undefined && capacity.codexSessionExecutor !== undefined;
 		return [row.id, publishedCodex ? { ...row.image, repository: "ghcr.io/agoraio-extensions/agent-infra/agent-runtime-codex" } : row.image];
 	}));
 	verifyPreflightCaches(namespace, Object.values(jobImages).map(image => image.repository + "@" + image.digest),
