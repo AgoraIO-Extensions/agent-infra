@@ -912,7 +912,7 @@ async function prepareRollback(context: Context): Promise<void> {
 			recordSessionRecovery(context, context.inputs.revision!, planned, sourceBinding);
 		} catch (error) {
 			if (error instanceof DeployError && error.code === "DEPLOY_SESSION_RECOVERY_MOVED") throw error;
-			appendFileSync(context.log, `\nSession recovery verification: ${error instanceof Error ? error.stack : "unknown" }\n`);
+			logSessionRecoveryEvidenceFailure(context, error);
 			throw new DeployError("DEPLOY_SESSION_RECOVERY_CAPACITY_UNPROVEN", "the stored Helm target must contain both original SDK capacity approvals");
 		}
 	} else {
@@ -1007,6 +1007,22 @@ function recordSessionRecovery(
 	}
 }
 
+const sessionRecoveryEvidenceFailure = new Map([
+	["SESSION_RECOVERY_CAPACITY_MISSING", "MISSING_CAPACITY"],
+	["SESSION_RECOVERY_RETAINED_CAPACITY_DRIFT", "MISSING_OR_CHANGED_RETAINED_APPROVAL"],
+	["SESSION_RECOVERY_RETAINED_EVIDENCE_DRIFT", "MISSING_OR_CHANGED_RETAINED_EVIDENCE"],
+	["SESSION_RECOVERY_RELEASE_DRIFT", "RELEASE_DRIFT"],
+	["SESSION_RECOVERY_POLICY_DRIFT", "POLICY_DRIFT"],
+	["SESSION_RECOVERY_MOUNT_DRIFT", "MOUNT_DRIFT"],
+	["SESSION_RECOVERY_CAPACITY_DRIFT", "CAPACITY_DRIFT"],
+	["SESSION_RECOVERY_MODEL_EVIDENCE_DRIFT", "MODEL_EVIDENCE_DRIFT"],
+]);
+
+function logSessionRecoveryEvidenceFailure(context: Context, error: unknown) {
+	const category = error instanceof Error ? sessionRecoveryEvidenceFailure.get(error.message) : undefined;
+	appendFileSync(context.log, `\nSession recovery evidence: ${category ?? "EVIDENCE_INVALID"}\n`);
+}
+
 async function prepareDeploySessionRecovery(context: Context, manifest: string, selectedSnapshot?: () => ResultSnapshot) {
 	const recovery = await import("./session-compute-recovery.ts");
 	const namespace = context.lane!.namespace;
@@ -1033,8 +1049,7 @@ async function prepareDeploySessionRecovery(context: Context, manifest: string, 
 			return operation();
 		} catch (error) {
 			if (error instanceof DeployError) throw error;
-			const cause = error instanceof Error && /^(?:SESSION_RECOVERY|CAPACITY)_[A-Z_]+$/u.test(error.message) ? error.message : "SESSION_RECOVERY_EVIDENCE_INVALID";
-			appendFileSync(context.log, `\nSession recovery evidence: ${cause}\n`);
+			logSessionRecoveryEvidenceFailure(context, error);
 			throw new DeployError("DEPLOY_SESSION_RECOVERY_CAPACITY_UNPROVEN", "the selected release needs matching measured SDK capacity on ECI and ACS");
 		}
 	};
@@ -1113,7 +1128,7 @@ async function prepareDeploySessionRecovery(context: Context, manifest: string, 
 						recovery.assertRetainsSdkSessionRecoveryCapacity(snapshot, initial, mounted.sdkDigest);
 					} else {
 						recovery.assertRetainsSdkSessionRecoveryCapacity(snapshot, initial);
-						recovery.assertRetainsSdkSessionRecoveryCapacity(initial.snapshot, { snapshot, capacity: approved });
+						recovery.assertRetainsSdkSessionRecoveryCapacity(initial.snapshot, { configuration: mounted, snapshot, capacity: approved });
 					}
 				}
 			});

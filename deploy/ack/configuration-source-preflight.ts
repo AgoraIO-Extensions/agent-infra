@@ -311,6 +311,11 @@ function templateDigests(configuration: string, component: "api" | "worker") {
 	return digests;
 }
 
+/** Read the Worker template identities from the mounted module, without executing it. */
+export function workerConfigurationTemplateDigests(configuration: string) {
+	return templateDigests(configuration, "worker");
+}
+
 /** Change only the checked module's Codex digest and the two readiness bindings. */
 export function rebindRecoveryConfiguration(configuration: string, component: "api" | "worker", binding: {
 	previousDigest: string;

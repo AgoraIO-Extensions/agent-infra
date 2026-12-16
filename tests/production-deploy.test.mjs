@@ -5721,6 +5721,9 @@ function sessionHistorySnapshot(
 		workerDigest,
 		codexDigest,
 		retained = [],
+		eciOnlyRetained = [],
+		retainedNative = [],
+		retainedPi = [],
 		carried = [],
 	} = {},
 ) {
@@ -5752,7 +5755,7 @@ function sessionHistorySnapshot(
 	const base64Json = (value) =>
 		Buffer.from(JSON.stringify(value)).toString("base64");
 	const files = {};
-	function measureProfile(provider, imageDigest) {
+	function measureProfile(provider, imageDigest, sdk = true) {
 		const placement =
 			provider === "acs"
 				? { sessionRuntimePlacement: { compute: "acs", architecture: "amd64" } }
@@ -5767,7 +5770,7 @@ function sessionHistorySnapshot(
 				schemaVersion: 1,
 				scope: "ack-runtime-capacity",
 				sourceCommit: appSource,
-				transport: "paseo-sdk-pod",
+				...(sdk && { transport: "paseo-sdk-pod" }),
 				imageDigest,
 				resourceConfigurationHash,
 				computeInstanceId: `${provider}-test`,
@@ -5809,6 +5812,13 @@ function sessionHistorySnapshot(
 	const profiles = [imageDigest, ...retained].flatMap((digest) =>
 		providers.map((provider) => measureProfile(provider, digest)),
 	);
+	profiles.push(
+		...eciOnlyRetained.map((digest) => measureProfile("eci", digest)),
+	);
+	profiles.push(
+		...retainedNative.map((digest) => measureProfile("eci", digest, false)),
+	);
+	profiles.push(...retainedPi.map((digest) => measureProfile("eci", digest)));
 	for (const original of carried) {
 		const [archive] = JSON.parse(
 			gunzipSync(
@@ -5877,7 +5887,21 @@ function sessionHistorySnapshot(
 		profiles,
 	});
 	const workerConfiguration = {
-		"configuration.mjs": Buffer.from("export {};").toString("base64"),
+		"configuration.mjs": Buffer.from(
+			`const templateModelBindings = ${JSON.stringify(
+				profiles
+					.filter(
+						(profile, index) =>
+							profiles.findIndex(
+								(entry) => entry.imageDigest === profile.imageDigest,
+							) === index,
+					)
+					.map(({ imageDigest }) => ({
+						templateId: retainedPi.includes(imageDigest) ? "pi" : "codex",
+						imageDigest,
+					})),
+			)}; export const workloadInput = { templateModelBindings };`,
+		).toString("base64"),
 		"session-capacity.json": base64Json(policy),
 		"execution-capacity-profiles.json":
 			files["worker/execution-capacity-profiles.json"],
@@ -6475,13 +6499,23 @@ test("production Plan and Apply require cross-release Session recovery evidence"
 	const earlierSdk = `sha256:${"f".repeat(64)}`;
 	const historicalWithEarlierSdk = sessionHistorySnapshot("acs", {
 		...previousRelease,
-		retained: [earlierSdk],
+		eciOnlyRetained: [earlierSdk],
 	});
 	// This historical revision represents an installed compatibility bridge
 	// that already adopted the candidate SDK's protected approvals.
 	const compatiblePrevious = sessionHistorySnapshot("acs", {
 		...previousRelease,
-		retained: [earlierSdk],
+		eciOnlyRetained: [earlierSdk],
+		carried: [candidate],
+	});
+	const withUnrelatedApprovals = sessionHistorySnapshot("acs", {
+		...previousRelease,
+		retainedNative: [`sha256:${"e".repeat(64)}`],
+		retainedPi: [`sha256:${"d".repeat(64)}`],
+		carried: [candidate],
+	});
+	const dropsEarlierSdkFromAtomic = sessionHistorySnapshot("acs", {
+		...previousRelease,
 		carried: [candidate],
 	});
 	const compatibleCandidate = sessionHistorySnapshot("eci", {
@@ -6517,6 +6551,12 @@ test("production Plan and Apply require cross-release Session recovery evidence"
 			cached: true,
 		},
 		{
+			baseline: dropsEarlierSdkFromAtomic,
+			next: compatibleCandidate,
+			planPasses: false,
+			cached: true,
+		},
+		{
 			baseline: compatiblePrevious,
 			next: replacesOriginalApprovals,
 			planPasses: false,
@@ -6530,6 +6570,12 @@ test("production Plan and Apply require cross-release Session recovery evidence"
 		{
 			baseline: compatiblePrevious,
 			next: compatibleCandidate,
+			planPasses: true,
+			cached: true,
+		},
+		{
+			baseline: withUnrelatedApprovals,
+			next: dropsEarlierSdk,
 			planPasses: true,
 			cached: true,
 		},
@@ -6639,6 +6685,11 @@ test("production Plan and Apply require cross-release Session recovery evidence"
 		}
 		assert.equal(h.receipt().preflight, cached ? "reuse" : "required");
 		assertFailureStage(h, "DEPLOY_STAGE_RECOVERY_EVIDENCE");
+		if (cached) {
+			assert.deepEqual(recoveryDiagnostic, [
+				"Session recovery evidence: MISSING_OR_CHANGED_RETAINED_APPROVAL",
+			]);
+		}
 		assert.match(
 			h.receipt().error,
 			/DEPLOY_SESSION_RECOVERY_CAPACITY_UNPROVEN/u,

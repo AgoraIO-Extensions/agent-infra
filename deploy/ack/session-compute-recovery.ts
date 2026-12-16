@@ -7,6 +7,7 @@ import {
 	workloadResourceConfigurationHashV1,
 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
 import { configurationMount } from "./configuration-mount.ts";
+import { workerConfigurationTemplateDigests } from "./configuration-source-preflight.ts";
 import {
 	admittedSessionComputes,
 	codexAcsPlacementV1,
@@ -219,7 +220,7 @@ export function assertCompatibleSdkSessionRecoveryPolicy(left: RecoveryConfigura
 /** Retain the exact approvals already embedded in verified Agents and their archived receipts. */
 export function assertRetainsSdkSessionRecoveryCapacity(
 	target: ResultSnapshot,
-	original: Pick<ReturnType<typeof storedSdkSessionRecovery>, "capacity" | "snapshot">,
+	original: Pick<ReturnType<typeof storedSdkSessionRecovery>, "configuration" | "capacity" | "snapshot">,
 	exceptDigest?: string,
 ) {
 	const { resourceProfileRef, resourceConfigurationHash } = original.capacity.acs;
@@ -227,14 +228,30 @@ export function assertRetainsSdkSessionRecoveryCapacity(
 	const targetProfiles = sdkSessionRecoveryProfiles(target);
 	const digests = new Set(originalProfiles.filter(profile =>
 		profile.resourceProfileRef === resourceProfileRef && profile.resourceConfigurationHash === resourceConfigurationHash).map(profile => profile.imageDigest));
+	const eciHash = original.capacity.eci.resourceConfigurationHash;
+	let workerBindings: ReturnType<typeof workerConfigurationTemplateDigests> | undefined;
 	for (const profile of originalProfiles) {
-		if (profile.imageDigest === exceptDigest || !digests.has(profile.imageDigest) || profile.resourceProfileRef !== resourceProfileRef ||
-			![original.capacity.eci.resourceConfigurationHash, resourceConfigurationHash].includes(profile.resourceConfigurationHash)) continue;
+		if (profile.imageDigest === exceptDigest || profile.resourceProfileRef !== resourceProfileRef ||
+			![eciHash, resourceConfigurationHash].includes(profile.resourceConfigurationHash)) continue;
+		const key = `evidence/capacity/${profile.conformanceEvidenceHash}.json`;
+		const encoded = original.snapshot.files[key];
+		if (!digests.has(profile.imageDigest)) {
+			workerBindings ??= workerConfigurationTemplateDigests(Buffer.from(original.configuration.secret.data["configuration.mjs"], "base64").toString("utf8"));
+			if (!workerBindings.get("codex")?.has(profile.imageDigest) && [...workerBindings.values()].some(images => images.has(profile.imageDigest))) continue;
+			assert(encoded, "SESSION_RECOVERY_RETAINED_EVIDENCE_DRIFT");
+			const bytes = Buffer.from(encoded, "base64");
+			assert.equal(sha256(bytes), profile.conformanceEvidenceHash, "SESSION_RECOVERY_RETAINED_EVIDENCE_DRIFT");
+			const receipt = JSON.parse(bytes.toString("utf8"));
+			if (receipt.transport !== "paseo-sdk-pod" || receipt.scope !== "ack-runtime-capacity") continue;
+			validateCapacityBindings([{ source: { kind: "standard", templateId: "codex" } }],
+				[{ templateId: "codex", imageDigest: profile.imageDigest, transport: "paseo-sdk-pod" }],
+				{ ...original.configuration.policy, sourceSha: receipt.sourceCommit }, originalProfiles,
+				new Map([[profile.imageDigest, bytes]]), "eci");
+		}
 		const matches = targetProfiles.filter(next => next.imageDigest === profile.imageDigest &&
 			next.resourceProfileRef === profile.resourceProfileRef && next.resourceConfigurationHash === profile.resourceConfigurationHash);
 		assert(matches.length === 1 && isDeepStrictEqual(matches[0], profile), "SESSION_RECOVERY_RETAINED_CAPACITY_DRIFT");
-		const key = `evidence/capacity/${profile.conformanceEvidenceHash}.json`;
-		assert(original.snapshot.files[key] && target.files[key] === original.snapshot.files[key] &&
+		assert(encoded && target.files[key] === encoded &&
 			sha256(Buffer.from(target.files[key]!, "base64")) === profile.conformanceEvidenceHash, "SESSION_RECOVERY_RETAINED_EVIDENCE_DRIFT");
 	}
 }
