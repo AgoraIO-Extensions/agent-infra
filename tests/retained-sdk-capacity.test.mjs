@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
@@ -9,17 +12,21 @@ import {
 } from "../deploy/ack/configuration-source-preflight.ts";
 import { measurementTupleKey } from "../deploy/ack/preflight-attempts.ts";
 import {
+	exportSnapshot,
 	pack,
 	parseStatus,
 	preflightCapacityInputSha256,
+	restore,
 	unpack,
 } from "../deploy/ack/preflight-results.ts";
 import { projectProductionMeasurement } from "../deploy/ack/production-template-measurement.ts";
 import {
 	assertRetainedSdkCapacityMount,
 	hasRetainedSdkCapacity,
+	retainedSdkCandidateEvidencePath,
 	retainedSdkCapacityPlan,
 	retainedSdkCapacityTargetKey,
+	retainedSdkValidationEvidencePath,
 } from "../deploy/ack/retained-sdk-capacity.ts";
 import { groupRetainedCapacityOutcomes } from "../deploy/ack/workload-capacity.ts";
 import {
@@ -158,7 +165,12 @@ test("historical transport-only bindings stay readable while production requires
 
 function render(
 	session,
-	{ bindings = workerBindings, profiles = [], retainBothComputes = true } = {},
+	{
+		bindings = workerBindings,
+		profiles = [],
+		retainBothComputes = true,
+		profileArchive = profilesFile(profiles),
+	} = {},
 ) {
 	const values = {
 		images: {
@@ -177,7 +189,7 @@ function render(
 			worker: {
 				"configuration.mjs": encode(workerConfiguration(bindings)),
 				"session-capacity.json": encode(declaration),
-				[profileKey]: encode(profilesFile(profiles)),
+				[profileKey]: encode(profileArchive),
 			},
 		},
 	};
@@ -522,6 +534,327 @@ test("wrong App, compute, resource, transport, budget and changed evidence never
 		() => hasRetainedSdkCapacity(target, [profile, profile], () => bytes),
 		/RETAINED_SDK_CAPACITY_AMBIGUOUS/u,
 	);
+});
+
+test("retained SDK mount keeps the original profile and verifies separate selected App evidence", (t) => {
+	const plan = retainedSdkCapacityPlan({
+		...targetInput,
+		manifest: render("eci"),
+	});
+	const originalSource = "b".repeat(40);
+	const installation = {
+		clusterUid: "sample-cluster",
+		namespace,
+		namespaceUid: "sample-namespace",
+		installationId: "sample-installation",
+	};
+	const retained = plan.retained.filter(
+		({ binding }) => binding.imageDigest === retainedBinding.imageDigest,
+	);
+	const current = targets(plan)
+		.filter((target) => !retained.includes(target))
+		.map((target) => measurement(target));
+	const originals = retained.map((target) =>
+		measurement(target, { sourceCommit: originalSource }),
+	);
+	const selectedAppMeasurements = retained.map((target) =>
+		measurement(target, { completedAt: 11 }),
+	);
+	const bytes = new Map(
+		[...current, ...originals, ...selectedAppMeasurements].map(
+			({ profile, bytes }) => [profile.conformanceEvidenceHash, bytes],
+		),
+	);
+	const validationReceipts = retained.map((target) =>
+		Buffer.from(
+			JSON.stringify({
+				schemaVersion: 3,
+				scope: "isolated-template-real-model",
+				templateId: "codex",
+				imageDigest: retainedBinding.imageDigest,
+				sourceCommit: sourceSha,
+				executionId: `sample-${target.sessionCompute}`,
+				validationTarget: { ...installation, sourceCommit: sourceSha },
+				terminalStatus: "completed",
+				validatedAt: 11,
+				modelId: "fixture-model",
+				configurationRevision: "fixture-config",
+				modelFactSource: "protected-driver-journal",
+				modelOperationCount: 1,
+				transport: "paseo-sdk-pod",
+				transportEvidence: "original-codex-driver-session",
+			}),
+		),
+	);
+	const candidates = validationReceipts.map((bytes) => {
+		const receipt = JSON.parse(bytes);
+		return Buffer.from(
+			JSON.stringify({
+				schemaVersion: 1,
+				templateId: receipt.templateId,
+				driver: "codex",
+				imageDigest: receipt.imageDigest,
+				sourceCommit: receipt.sourceCommit,
+				executionId: receipt.executionId,
+				modelId: receipt.modelId,
+				configurationRevision: receipt.configurationRevision,
+				validatedAt: receipt.validatedAt,
+				evidenceKind: "real-runtime-model",
+				status: "passed",
+			}),
+		);
+	});
+	const records = originals.map(({ profile }, i) => ({
+		originalEvidenceHash: profile.conformanceEvidenceHash,
+		measurementEvidenceHash:
+			selectedAppMeasurements[i].profile.conformanceEvidenceHash,
+		validationEvidenceHash: hash(validationReceipts[i]),
+	}));
+	const profiles = [...current, ...originals].map(({ profile }) => profile);
+	const profileArchive = Buffer.from(
+		JSON.stringify({
+			schemaVersion: 1,
+			sourceSha,
+			profiles,
+			retainedSdkMeasurements: records,
+		}),
+	);
+	const manifest = render("eci", { profileArchive });
+	const files = {
+		"worker/execution-capacity-profiles.json": encode(profileArchive),
+		"api/template-validation-codex.json": encode("{}"),
+		"evidence/template-validation/codex/candidate.json": encode("{}"),
+		"evidence/template-validation/codex/preflight.json": encode("{}"),
+		...Object.fromEntries(
+			[...bytes].map(([hash, bytes]) => [
+				`evidence/capacity/${hash}.json`,
+				encode(bytes),
+			]),
+		),
+		...Object.fromEntries(
+			candidates.map((bytes) => [
+				retainedSdkCandidateEvidencePath(hash(bytes)),
+				encode(bytes),
+			]),
+		),
+		...Object.fromEntries(
+			validationReceipts.map((bytes) => [
+				retainedSdkValidationEvidencePath(hash(bytes)),
+				encode(bytes),
+			]),
+		),
+	};
+	const snapshot = {
+		source: sourceSha,
+		capacity: hash(declaration),
+		codexOnly: true,
+		files,
+	};
+	const temp = mkdtempSync(join(tmpdir(), "retained-sdk-archive-"));
+	t.after(() => rmSync(temp, { recursive: true, force: true }));
+	restore(temp, sourceSha, true, unpack(pack(snapshot, []))[0]);
+	const status = {
+		sameInstallation: true,
+		current: true,
+		retained: true,
+		releaseScoped: true,
+		codexOnly: true,
+		capacityInputSha256: snapshot.capacity,
+		files: Object.fromEntries(
+			Object.keys(files).map((key) => [
+				key,
+				/^evidence\/(?:capacity|retained-sdk-validation|retained-sdk-candidate)\//u.test(
+					key,
+				)
+					? key
+					: `release-config/${sourceSha}/${key}`,
+			]),
+		),
+	};
+	assert.deepEqual(exportSnapshot(temp, sourceSha, status), snapshot);
+	const authority = {
+		installation,
+		measurement: {
+			modelId: "fixture-model",
+			configurationRevision: "fixture-config",
+			readCandidate: (hash) =>
+				readFileSync(join(temp, retainedSdkCandidateEvidencePath(hash))),
+			attempts: (target) => {
+				const index = retained.findIndex(
+					(row) => row.sessionCompute === target.sessionCompute,
+				);
+				const record = records[index];
+				return [
+					{
+						origin: { validationId: `sample-${target.sessionCompute}` },
+						terminal: {
+							outcome: "passed",
+							capacitySha256: record.measurementEvidenceHash,
+							candidateSha256: hash(candidates[index]),
+						},
+					},
+				];
+			},
+		},
+		originals: originals.map(({ profile }) => ({
+			sourceSha: originalSource,
+			profile,
+		})),
+		readValidation: (hash) =>
+			readFileSync(join(temp, retainedSdkValidationEvidencePath(hash))),
+	};
+	const readEvidence = (hash) =>
+		readFileSync(join(temp, "evidence", "capacity", hash + ".json"));
+	assertRetainedSdkCapacityMount(
+		plan,
+		manifest,
+		readEvidence,
+		profileArchive,
+		authority,
+	);
+	assert.throws(
+		() =>
+			assertRetainedSdkCapacityMount(
+				plan,
+				manifest,
+				readEvidence,
+				profileArchive,
+			),
+		/RETAINED_SDK_CAPACITY_MISSING/u,
+	);
+	assert.throws(
+		() =>
+			assertRetainedSdkCapacityMount(
+				plan,
+				manifest,
+				readEvidence,
+				profileArchive,
+				{
+					...authority,
+					installation: {
+						...installation,
+						installationId: "another-installation",
+					},
+				},
+			),
+		/RETAINED_SDK_CAPACITY_MISSING/u,
+	);
+	assert.throws(
+		() =>
+			assertRetainedSdkCapacityMount(
+				plan,
+				manifest,
+				readEvidence,
+				profileArchive,
+				{
+					...authority,
+					originals: [],
+				},
+			),
+		/RETAINED_SDK_CAPACITY_MISSING/u,
+	);
+	const withEvidence = (profiles, records) =>
+		Buffer.from(
+			JSON.stringify({
+				schemaVersion: 1,
+				sourceSha,
+				profiles,
+				retainedSdkMeasurements: records,
+			}),
+		);
+	const oneOriginal = withEvidence(
+		[...current, originals[0], selectedAppMeasurements[1]].map(
+			({ profile }) => profile,
+		),
+		records.slice(0, 1),
+	);
+	assert.throws(
+		() =>
+			assertRetainedSdkCapacityMount(
+				plan,
+				render("eci", { profileArchive: oneOriginal }),
+				readEvidence,
+				oneOriginal,
+				{ ...authority, originals: authority.originals.slice(0, 1) },
+			),
+		/RETAINED_SDK_CAPACITY_MISSING/u,
+	);
+	for (const patch of [
+		{ modelId: "another-model" },
+		{ configurationRevision: "old-config" },
+		{ modelFactSource: "unverified-sample" },
+	]) {
+		const changed = Buffer.from(
+			JSON.stringify({ ...JSON.parse(validationReceipts[0]), ...patch }),
+		);
+		const changedHash = hash(changed);
+		const changedArchive = withEvidence(profiles, [
+			{ ...records[0], validationEvidenceHash: changedHash },
+			records[1],
+		]);
+		assert.throws(
+			() =>
+				assertRetainedSdkCapacityMount(
+					plan,
+					render("eci", { profileArchive: changedArchive }),
+					readEvidence,
+					changedArchive,
+					{
+						...authority,
+						readValidation: (hash) =>
+							hash === changedHash ? changed : authority.readValidation(hash),
+					},
+				),
+			/RETAINED_SDK_CAPACITY_MISSING/u,
+		);
+	}
+	const swapped = records.map((record, index) => ({
+		...record,
+		validationEvidenceHash: records[1 - index].validationEvidenceHash,
+	}));
+	const swappedArchive = withEvidence(profiles, swapped);
+	assert.throws(
+		() =>
+			assertRetainedSdkCapacityMount(
+				plan,
+				render("eci", { profileArchive: swappedArchive }),
+				readEvidence,
+				swappedArchive,
+				authority,
+			),
+		/RETAINED_SDK_CAPACITY_MISSING/u,
+	);
+	for (const target of retained) {
+		assert.equal(
+			hasRetainedSdkCapacity(target, profiles, readEvidence, {
+				...authority,
+				measurements: records,
+			}),
+			true,
+		);
+		assert.equal(
+			hasRetainedSdkCapacity(target, profiles, readEvidence, {
+				...authority,
+				measurements: swapped,
+			}),
+			false,
+		);
+	}
+	for (const original of originals) {
+		const target = retained.find(
+			(row) =>
+				row.resourceConfigurationHash ===
+				original.profile.resourceConfigurationHash,
+		);
+		assert.deepEqual(
+			matchingWorkloadExecutionCapacityV1(
+				{ policy: target.policy, executionCapacityProfiles: profiles },
+				retainedBinding.imageDigest,
+				[policy.resourceProfileRef],
+			),
+			original.profile,
+		);
+	}
 });
 
 test("formal mounts require flat receipts with valid measurement timestamps", async (t) => {

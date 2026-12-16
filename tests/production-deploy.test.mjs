@@ -62,6 +62,7 @@ import {
 import { templatePreflightExpectedReply } from "../deploy/ack/production-template-measurement.ts";
 import {
 	assertRetainedSdkCapacityMount,
+	readRetainedSdkOriginals,
 	retainedSdkCapacityPlan,
 } from "../deploy/ack/retained-sdk-capacity.ts";
 import { templateReleaseBytes } from "../deploy/ack/retained-template-releases.ts";
@@ -1245,6 +1246,7 @@ if [[ "$2" == preflight-manifest && "${Boolean(cachePreparation)}" == true ]]; t
 fi
 if [[ "$2" == preflight-manifest && -n "$MANIFEST_DIAGNOSTIC" ]]; then echo "$MANIFEST_DIAGNOSTIC" >&2; exit 8; fi
 if [[ "$2" == preflight-manifest ]]; then
+  if [[ "$BLOCK_RETAINED_SDK_ORIGINALS" == 1 ]]; then mkdir "$RUNNER_TEMP/deploy-executor/retained-sdk-originals.json"; fi
   ${
 		formalHelm
 			? `helm template agent-infra "$AGENT_INFRA_CHART_DIR" -n "$AGENT_INFRA_HELM_HISTORY_NAMESPACE" --set-json 'publicationAdminIngress=null' > "$3"`
@@ -6646,9 +6648,114 @@ test("the frozen releases require an archive that satisfies both production Plan
 					h.receipt().error,
 					/DEPLOY_SESSION_RECOVERY_CAPACITY_UNPROVEN/u,
 				);
+			if (name === "reciprocal original approvals") {
+				const input = readRetainedSdkOriginals(
+					join(
+						h.root,
+						"temp",
+						"deploy-executor",
+						"retained-sdk-originals.json",
+					),
+					candidateRecoveryRelease.appSource,
+					{
+						namespace: "agent-infra",
+						clusterUid: "test-cluster",
+						namespaceUid: "11111111-1111-4111-8111-111111111111",
+						installationId: "fixture",
+					},
+				);
+				assert.equal(input.revision, 112);
+				assert.equal(input.selectedSource, candidateRecoveryRelease.appSource);
+				assert.equal(
+					input.archiveSha256,
+					createHash("sha256")
+						.update(baseline.values.deploymentPreflightResults)
+						.digest("hex"),
+				);
+				assert.equal(input.installation.installationId, "fixture");
+				assert.deepEqual(
+					input.originals.map(({ sourceSha, profile }) => [
+						sourceSha,
+						profile.imageDigest,
+						profile.maximumConcurrentExecutions,
+					]),
+					[
+						[
+							previousRecoveryRelease.appSource,
+							previousRecoveryRelease.codexDigest,
+							1,
+						],
+						[
+							previousRecoveryRelease.appSource,
+							previousRecoveryRelease.codexDigest,
+							1,
+						],
+					],
+				);
+			}
 			assert.ok(h.calls().every((call) => / prod (?:gate|diff)\b/u.test(call)));
 		});
 	}
+});
+
+test("cross-release Plan and Apply stop before writes if the original approval file cannot be created", (t) => {
+	const old = sessionHistorySnapshot("acs", previousRecoveryRelease);
+	const candidate = sessionHistorySnapshot("eci", candidateRecoveryRelease);
+	const baseline = sessionHistorySnapshot("acs", {
+		...previousRecoveryRelease,
+		carried: [candidate],
+	});
+	const next = sessionHistorySnapshot("eci", {
+		...candidateRecoveryRelease,
+		carried: [old],
+	});
+	const options = {
+		selectedRelease: next.values.deploymentRelease,
+		rollbackHistory: { 111: baseline, 112: baseline },
+		historyManifest: next.manifest,
+		bridgeMeasurement: next,
+		acceptance: true,
+	};
+	const h = harness(options);
+	t.after(h.cleanup);
+	const input = {
+		DEPLOY_COMMAND: "deploy",
+		DEPLOY_VERSION: candidateRecoveryRelease.version,
+	};
+	const blocksFile = { BLOCK_RETAINED_SDK_ORIGINALS: "1" };
+	const refused = harness(options);
+	t.after(refused.cleanup);
+	assert.equal(
+		refused.run("plan", { ...input, ...blocksFile }),
+		1,
+		refused.receipt().error,
+	);
+	assert.match(
+		refused.receipt().error,
+		/DEPLOY_SESSION_RECOVERY_CAPACITY_UNPROVEN/u,
+	);
+	assert.ok(
+		refused.calls().every((call) => / prod (?:gate|diff)\b/u.test(call)),
+	);
+	assert.equal(h.run("plan", input), 0, h.receipt().error);
+	const plan = h.uploadAdministratorPlan();
+	const recovery = h.receipt().sessionRecovery.binding;
+	const release = releaseIdentity(h);
+	executorCheckout(h);
+	assert.equal(
+		h.run("apply", {
+			...deployApply,
+			...input,
+			...plan,
+			...blocksFile,
+			PLANNED_RELEASE: release,
+			PLANNED_SESSION_RECOVERY: recovery,
+		}),
+		1,
+		h.receipt().error,
+	);
+	assert.match(h.receipt().error, /DEPLOY_SESSION_RECOVERY_CAPACITY_UNPROVEN/u);
+	assert.ok(h.calls().every((call) => / prod (?:gate|diff)\b/u.test(call)));
 });
 
 test("production Plan and Apply require cross-release Session recovery evidence", (t) => {
