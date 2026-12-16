@@ -7093,6 +7093,7 @@ test("compatibility and enablement bind adoption and atomic recovery to the actu
 					);
 					writeFileSync(podFile, JSON.stringify(workers));
 				}
+				if (approvedPlan) executorCheckout(check);
 				assert.equal(check.run("plan", input), 1, check.receipt().error);
 				assert.match(
 					check.receipt().error,
