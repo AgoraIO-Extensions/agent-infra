@@ -11628,13 +11628,19 @@ describe("SDK compatibility write admission", () => {
 		const state = {
 			agentId: "agent-fixture",
 			verified: {
-				configuration: {
+				configuration: decodeAgentConfigurationRecordV3({
+					schemaVersion: 3,
 					agentId: projection.agentId,
 					revision: projection.configurationRevision,
 					source: {
 						kind: "standard",
 						templateId: "codex",
 						imageDigest: binding.imageDigest,
+						admissionRevision: "admitted",
+						allowedEnvironmentKeys: [],
+						allowedSecretKeys: [],
+						platformManagedKeys: [],
+						connectionEnabled: false,
 					},
 					modelConfiguration: {
 						catalogRevision: projection.catalogRevision,
@@ -11649,7 +11655,11 @@ describe("SDK compatibility write admission", () => {
 							}),
 						),
 					},
-				},
+					environment: [],
+					secrets: [],
+					channels: [],
+					channelRevision: "channels-a",
+				}),
 			},
 		} as WorkloadReconciliationStateV1;
 		const newSession = (
