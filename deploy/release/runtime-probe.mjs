@@ -515,15 +515,15 @@ export function runFileBridgeOriginQualification({
 				cwd: root,
 				name: `FileBridge origin ${driver} image probe`,
 				timeoutMs: 600_000,
-				onFailure: (stderr) => {
-					if (/exec format error/i.test(stderr))
+				onFailure: (detail, failure) => {
+					const diagnostic = safeRuntimeProbeFailure(failure.stderr);
+					if (diagnostic)
+						throw new RuntimeProbeFailure(
+							`FileBridge origin ${driver} image probe failed: ${diagnostic}`,
+						);
+					if (/exec format error/i.test(detail))
 						throw new RuntimeProbeFailure(
 							`FileBridge origin ${driver} image probe cannot execute ${architecture} on this Docker daemon`,
-						);
-					const detail = safeRuntimeProbeFailure(stderr);
-					if (detail)
-						throw new RuntimeProbeFailure(
-							`FileBridge origin ${driver} image probe failed: ${detail}`,
 						);
 				},
 			},
@@ -537,7 +537,14 @@ export function runFileBridgeOriginQualification({
 				architecture,
 			);
 		} catch {
-			throw new Error(`FileBridge origin ${driver} image probe failed`);
+			const diagnostic = safeRuntimeProbeFailure(JSON.stringify({
+				status: "failed",
+				stage: "file-bridge-origin",
+				qualificationOutcome: "invalid-evidence",
+			}));
+			throw new RuntimeProbeFailure(
+				`FileBridge origin ${driver} image probe failed: ${diagnostic}`,
+			);
 		}
 		if (result.installation.codexReleaseSha256 !== expectedCodexReleaseSha256)
 			throw new Error(

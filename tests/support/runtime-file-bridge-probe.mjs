@@ -1088,6 +1088,17 @@ function processTable() {
 	return table;
 }
 
+class FileBridgeCheckFailure extends Error {
+	constructor(outcome, message = outcome) {
+		super(message);
+		this.outcome = outcome;
+	}
+}
+
+function requireFileBridgeCheck(condition, outcome) {
+	if (!condition) throw new FileBridgeCheckFailure(outcome);
+}
+
 function portRefused(port) {
 	return new Promise((resolve) => {
 		const socket = connect({ host: "127.0.0.1", port });
@@ -1208,22 +1219,30 @@ export function createProbeProcesses({
 				await delay(50);
 			}
 		};
-		let failure;
+		let error;
 		if (!(await terminal(graceMs))) {
 			force(phase);
-			failure = (await terminal(forceMs))
-				? `did not terminate within ${graceMs} ms; forced cleanup confirmed`
-				: "termination could not be confirmed after forced cleanup";
+			error = (await terminal(forceMs))
+				? new FileBridgeCheckFailure(
+						"forced-cleanup-confirmed",
+						`${name} did not terminate within ${graceMs} ms; forced cleanup confirmed`,
+					)
+				: new FileBridgeCheckFailure(
+						"cleanup-unconfirmed",
+						`${name} termination could not be confirmed after forced cleanup`,
+					);
 		} else
 			for (const port of ports)
 				if (!(await portRefused(port)))
-					failure ??= `port ${port} still accepts connections`;
-		if (!failure) {
+					error ??= new FileBridgeCheckFailure(
+						"port-still-open",
+						`${name} port ${port} still accepts connections`,
+					);
+		if (!error) {
 			clearInterval(phase.sampler);
 			running.delete(phase);
 			return phase.code;
 		}
-		const error = new Error(`${name} ${failure}`);
 		unproven ??= error;
 		throw error;
 	}
@@ -1290,6 +1309,9 @@ export async function runFileBridgeOriginProbe({
 	baseEnvironment = process.env,
 	diagnostics = {},
 	step = runProbeStep,
+	processes = createProbeProcesses(),
+	lookupAddress = lookup,
+	listenServer = listen,
 	/** 仅供本地诊断：失败时收到合成凭据下的原始 Host 输出；正式入口不传。 */
 	onFailureOutput,
 }) {
@@ -1304,7 +1326,6 @@ export async function runFileBridgeOriginProbe({
 	const hostHeader = new URL(origin).host;
 	const isolation = fileBridgeProbeIsolation(driver);
 	const checks = [];
-	const processes = createProbeProcesses();
 	const { outputs } = processes;
 	const { privateKey, publicKey } = generateKeyPairSync("ed25519");
 	const grantPublicKey = publicKey.export({ type: "spki", format: "pem" });
@@ -1328,12 +1349,30 @@ export async function runFileBridgeOriginProbe({
 				}
 			: undefined,
 	);
-	const probeStep = (name, operation) =>
-		step(name, operation, () => ({
-			...diagnostics.current,
-			modelRequests: model.state.requests,
-			fileBridgeRequests: fixture.counts.total,
-		}));
+	const probeStep = (name, operation) => {
+		if (!paseo) diagnostics.current = {};
+		let qualificationOutcome;
+		return step(
+			name,
+			async () => {
+				try {
+					return await operation();
+				} catch (error) {
+					if (error instanceof FileBridgeCheckFailure)
+						qualificationOutcome = error.outcome;
+					throw error;
+				}
+			},
+			() => ({
+				...diagnostics.current,
+				qualificationOutcome:
+					qualificationOutcome ??
+					(paseo ? diagnostics.current?.qualificationOutcome : undefined),
+				modelRequests: model.state.requests,
+				fileBridgeRequests: fixture.counts.total,
+			}),
+		);
+	};
 	const check = (name, condition) => {
 		assert.ok(condition, name);
 		checks.push(name);
@@ -1342,10 +1381,12 @@ export async function runFileBridgeOriginProbe({
 		await probeStep("file-bridge-origin-resolution", async () => {
 			// The isolated container resolves the formal Service DNS name only through
 			// the probe's own host entry; nothing outside the container is reachable.
-			const resolved = await lookup(new URL(origin).hostname, { family: 4 });
+			const resolved = await lookupAddress(new URL(origin).hostname, {
+				family: 4,
+			});
 			assert.equal(resolved.address, "127.0.0.1");
-			await listen(fixture.server, fileBridgeProbeServicePort);
-			await listen(trap, trapPort);
+			await listenServer(fixture.server, fileBridgeProbeServicePort);
+			await listenServer(trap, trapPort);
 		});
 		const relay = paseo && new URL(paseo.endpoint);
 		if (relay) {
@@ -1362,7 +1403,7 @@ export async function runFileBridgeOriginProbe({
 				);
 			}
 		}
-		const modelPort = await listen(
+		const modelPort = await listenServer(
 			model.server,
 			relay ? Number(relay.port || 443) : 0,
 		);
@@ -1461,28 +1502,34 @@ export async function runFileBridgeOriginProbe({
 						}
 					});
 			while (Date.now() < deadline) {
-				assert.ok(record.output.length < 1_048_576);
+				requireFileBridgeCheck(
+					record.output.length < 1_048_576,
+					"output-limit",
+				);
 				const lines = jsonLines();
 				if (child.exitCode !== null || child.signalCode !== null) {
-					assert.ok(rejection, "runtime exited before ready");
+					requireFileBridgeCheck(rejection, "runtime-exited-before-ready");
 					// The rejected Host and every descendant are gone before the next
 					// launch, and nothing serves its port.
 					const code = await processes.settle(phase, {
 						name: "rejected runtime",
 						ports: [runtimePort],
 					});
-					assert.notEqual(code, 0);
+					requireFileBridgeCheck(code !== 0, "unexpected-exit");
 					const failure = jsonLines().find(
 						(line) => line?.service === "agent-runtime-host" && line.code,
 					);
 					diagnostics.current = { startupCode: failure?.code };
-					assert.equal(failure?.code, rejection);
+					requireFileBridgeCheck(failure?.code === rejection, "startup-code");
 					return record;
 				}
 				const ready = lines.find((line) => line?.status === "ready");
 				if (ready) {
-					assert.ok(!rejection, "runtime accepted an invalid configuration");
-					assert.equal(ready.configVersion, modelConfiguration.configVersion);
+					requireFileBridgeCheck(!rejection, "configuration-accepted");
+					requireFileBridgeCheck(
+						ready.configVersion === modelConfiguration.configVersion,
+						"configuration-version",
+					);
 					return {
 						record,
 						async stop() {
@@ -1494,14 +1541,17 @@ export async function runFileBridgeOriginProbe({
 							// 0 is a graceful Host close; 143 is the SIGTERM status some
 							// native runtimes return after the Host already confirmed every
 							// result. Both are recorded in the evidence, never hidden.
-							assert.ok(code === 0 || code === 143);
+							requireFileBridgeCheck(
+								code === 0 || code === 143,
+								"unexpected-exit",
+							);
 							return code;
 						},
 					};
 				}
 				await delay(50);
 			}
-			throw new Error("runtime launch timed out");
+			throw new FileBridgeCheckFailure("startup-timeout");
 		}
 
 		async function host(path, body, token) {
@@ -1549,12 +1599,15 @@ export async function runFileBridgeOriginProbe({
 					}),
 					token,
 				);
-				assert.equal(page.status, 200);
+				requireFileBridgeCheck(page.status === 200, "event-read-http-status");
 				const replay = contracts.RuntimeEventReplayResponseV4Schema.parse(
 					page.json,
 				);
 				for (const event of replay.events) {
-					assert.equal(event.executionId, submitted.request.executionId);
+					requireFileBridgeCheck(
+						event.executionId === submitted.request.executionId,
+						"event-execution-binding",
+					);
 					events.push(event);
 					afterCursor = event.cursor;
 				}
@@ -1661,52 +1714,74 @@ export async function runFileBridgeOriginProbe({
 		}
 
 		function assertRoundTrip(turn) {
-			assert.equal(turn.accepted.status, 200);
-			assert.equal(turn.result?.outcome, "accepted");
-			assert.equal(turn.outcome.terminal?.payload?.status, "completed");
+			requireFileBridgeCheck(
+				turn.accepted.status === 200,
+				"submit-http-status",
+			);
+			requireFileBridgeCheck(
+				turn.result?.outcome === "accepted",
+				"submit-outcome",
+			);
+			requireFileBridgeCheck(
+				turn.outcome.terminal?.payload?.status === "completed",
+				"terminal-status",
+			);
 			const files = turn.outcome.events.filter(
 				(event) => event.type === "file",
 			);
-			assert.equal(files.length, 1);
-			assert.deepEqual(files[0].payload, {
-				fileId: turn.resultFileId,
-				name: turn.descriptor.name,
-				mimeType: files[0].payload.mimeType,
-				sizeBytes: turn.descriptor.sizeBytes,
-				workspaceReference: turn.workspaceReference,
-			});
-			assert.ok(turn.modelRequests >= 1);
-			assert.equal(turn.trapHits, 0);
-			assert.equal(turn.delta.violations, 0);
-			assert.equal(turn.delta.unexpected, 0);
-			assert.deepEqual(
+			requireFileBridgeCheck(files.length === 1, "file-event-count");
+			requireFileBridgeCheck(
+				isDeepStrictEqual(files[0].payload, {
+					fileId: turn.resultFileId,
+					name: turn.descriptor.name,
+					mimeType: files[0].payload.mimeType,
+					sizeBytes: turn.descriptor.sizeBytes,
+					workspaceReference: turn.workspaceReference,
+				}),
+				"file-event-payload",
+			);
+			requireFileBridgeCheck(turn.modelRequests >= 1, "model-requests");
+			requireFileBridgeCheck(turn.trapHits === 0, "redirect-followed");
+			requireFileBridgeCheck(turn.delta.violations === 0, "fixture-violation");
+			requireFileBridgeCheck(turn.delta.unexpected === 0, "unexpected-request");
+			requireFileBridgeCheck(
 				[
 					turn.delta.exchangeRead,
 					turn.delta.contentRead,
 					turn.delta.exchangeResult,
 					turn.delta.contentWrite,
 					turn.delta.complete,
-				],
-				[1, 1, 1, 1, 1],
+				].every((count) => count === 1),
+				"round-trip-file-requests",
 			);
 		}
 
 		function assertFailedClosed(turn, expected) {
 			// The input never reached the native Turn: no model request, no result
 			// publication and no completed Turn.
-			assert.equal(turn.modelRequests, 0);
-			assert.equal(turn.trapHits, 0);
-			assert.equal(turn.delta.violations, 0);
-			assert.equal(turn.delta.unexpected, 0);
-			assert.equal(turn.delta.exchangeResult, 0);
-			assert.equal(turn.delta.contentWrite, 0);
-			assert.equal(turn.delta.complete, 0);
-			assert.notEqual(turn.outcome.terminal?.payload?.status, "completed");
+			requireFileBridgeCheck(turn.modelRequests === 0, "model-requests");
+			requireFileBridgeCheck(turn.trapHits === 0, "redirect-followed");
+			requireFileBridgeCheck(turn.delta.violations === 0, "fixture-violation");
+			requireFileBridgeCheck(turn.delta.unexpected === 0, "unexpected-request");
+			requireFileBridgeCheck(
+				turn.delta.exchangeResult === 0 &&
+					turn.delta.contentWrite === 0 &&
+					turn.delta.complete === 0,
+				"result-publication",
+			);
+			requireFileBridgeCheck(
+				turn.outcome.terminal?.payload?.status !== "completed",
+				"terminal-status",
+			);
 			if (turn.accepted.status === 200 && turn.result?.outcome === "accepted")
-				assert.ok(turn.outcome.terminal, "rejected input left the Turn open");
-			assert.ok(turn.delta.exchangeRead >= 1);
-			if (expected.contentRead === 0) assert.equal(turn.delta.contentRead, 0);
-			else assert.ok(turn.delta.contentRead >= expected.contentRead);
+				requireFileBridgeCheck(turn.outcome.terminal, "turn-left-open");
+			requireFileBridgeCheck(turn.delta.exchangeRead >= 1, "exchange-read");
+			requireFileBridgeCheck(
+				expected.contentRead === 0
+					? turn.delta.contentRead === 0
+					: turn.delta.contentRead >= expected.contentRead,
+				"content-read",
+			);
 		}
 
 		if (paseo) {
@@ -2012,7 +2087,7 @@ export async function runFileBridgeOriginProbe({
 			deploymentServiceToken,
 			namespace,
 		}).fileExchange;
-		for (const [name, patch] of fileExchangeStartupRejections(
+		for (const [, patch] of fileExchangeStartupRejections(
 			namespace,
 			rejectionToken,
 		)) {
@@ -2025,9 +2100,15 @@ export async function runFileBridgeOriginProbe({
 					{ ...environment, ...patch },
 					"RUNTIME_CONFIGURATION_INVALID",
 				);
-				assert.equal(fixture.counts.total, before, name);
+				requireFileBridgeCheck(
+					fixture.counts.total === before,
+					"unexpected-request",
+				);
 				for (const value of Object.values(patch))
-					assert.ok(!record.output.includes(value), name);
+					requireFileBridgeCheck(
+						!record.output.includes(value),
+						"credentials-in-output",
+					);
 			});
 		}
 		checks.push("file-exchange-startup-rejections");
@@ -2049,13 +2130,11 @@ export async function runFileBridgeOriginProbe({
 					executorEnvironment({}),
 				);
 				// The init container exits by itself; its whole tree must be gone.
-				assert.equal(
-					await processes.settle(init, {
-						name: "session workspace init",
-						graceMs: 30_000,
-					}),
-					0,
-				);
+				const initCode = await processes.settle(init, {
+					name: "session workspace init",
+					graceMs: 30_000,
+				});
+				requireFileBridgeCheck(initCode === 0, "unexpected-exit");
 				const before = fixture.counts.total;
 				const rejected = spawnEntry(
 					["--session-executor", "run"],
@@ -2071,11 +2150,18 @@ export async function runFileBridgeOriginProbe({
 					graceMs: 30_000,
 					ports: sessionExecutorPorts,
 				});
-				assert.ok(Number.isInteger(code) && code !== 0);
-				assert.ok(
-					rejected.record.output.includes("CODEX_EXECUTOR_STARTUP_FAILED"),
+				requireFileBridgeCheck(
+					Number.isInteger(code) && code !== 0,
+					"unexpected-exit",
 				);
-				assert.equal(fixture.counts.total, before);
+				requireFileBridgeCheck(
+					rejected.record.output.includes("CODEX_EXECUTOR_STARTUP_FAILED"),
+					"startup-code",
+				);
+				requireFileBridgeCheck(
+					fixture.counts.total === before,
+					"unexpected-request",
+				);
 				executor = spawnEntry(
 					["--session-executor", "run"],
 					executorEnvironment({
@@ -2084,7 +2170,10 @@ export async function runFileBridgeOriginProbe({
 				);
 				const deadline = Date.now() + 60_000;
 				for (;;) {
-					assert.equal(executor.child.exitCode, null);
+					requireFileBridgeCheck(
+						executor.child.exitCode === null,
+						"unexpected-exit",
+					);
 					try {
 						const status = await fetch("http://127.0.0.1:8068/status", {
 							redirect: "error",
@@ -2100,38 +2189,46 @@ export async function runFileBridgeOriginProbe({
 					} catch {
 						// The executor binds its gateway after the native exec server.
 					}
-					assert.ok(Date.now() < deadline, "session executor did not start");
+					requireFileBridgeCheck(Date.now() < deadline, "startup-timeout");
 					await delay(200);
 				}
 			});
 			checks.push("session-executor-rejects-file-bridge-input");
 		}
-		let hostProcess = await probeStep("file-bridge-session-startup", () =>
-			launch(session.environment),
+		let hostProcess = await probeStep(
+			"file-bridge-session-startup",
+			async () => {
+				const host = await launch(session.environment);
+				requireFileBridgeCheck(
+					fixture.counts.total === 0,
+					"unexpected-request",
+				);
+				checks.push("session-sandbox-origin-startup");
+				return host;
+			},
 		);
-		check("session-sandbox-origin-startup", fixture.counts.total === 0);
-		const positive = await probeStep("file-bridge-session-round-trip", () =>
-			fileTurn("session-positive", session, "ok", sessionConversationId),
-		);
-		await probeStep("file-bridge-session-round-trip", () =>
-			assertRoundTrip(positive),
-		);
-		check(
-			"session-sandbox-attachment-read",
-			positive.delta.exchangeRead === 1 &&
-				positive.delta.contentRead === 1 &&
+		await probeStep("file-bridge-session-round-trip", async () => {
+			const turn = await fileTurn(
+				"session-positive",
+				session,
+				"ok",
+				sessionConversationId,
+			);
+			assertRoundTrip(turn);
+			requireFileBridgeCheck(
 				model.state.manifestSeen >= 1,
-		);
-		check(
-			"session-sandbox-result-write",
-			positive.delta.contentWrite === 1 && positive.delta.complete === 1,
-		);
-		// The fixture compares the exact derived value; the transport token, the
-		// deployment token or another Sandbox's value would have been a violation.
-		check(
-			"session-sandbox-derived-token-only",
-			fixture.violations.length === 0,
-		);
+				"attachment-manifest",
+			);
+			requireFileBridgeCheck(
+				fixture.violations.length === 0,
+				"fixture-violation",
+			);
+			checks.push(
+				"session-sandbox-attachment-read",
+				"session-sandbox-result-write",
+				"session-sandbox-derived-token-only",
+			);
+		});
 		const sessionStop = await probeStep("file-bridge-session-stop", () =>
 			hostProcess.stop(),
 		);
@@ -2201,17 +2298,21 @@ export async function runFileBridgeOriginProbe({
 					},
 					workload.transportToken,
 				);
-				assert.equal(readiness.status, 200);
-				assert.equal(
-					contracts.WorkloadReadinessResponseV1Schema.parse(readiness.json)
-						.core,
-					"passed",
+				requireFileBridgeCheck(
+					readiness.status === 200 &&
+						contracts.WorkloadReadinessResponseV1Schema.safeParse(
+							readiness.json,
+						).data?.core === "passed",
+					"readiness-response",
 				);
 				const denied = await fileTurn("agent-business-denied", workload, "ok");
-				assert.equal(denied.accepted.status, 403);
-				assert.equal(denied.accepted.json?.code, "RUNTIME_GRANT_INVALID");
-				assert.equal(denied.delta.total, 0);
-				assert.equal(denied.modelRequests, 0);
+				requireFileBridgeCheck(
+					denied.accepted.status === 403 &&
+						denied.accepted.json?.code === "RUNTIME_GRANT_INVALID",
+					"business-request-rejection",
+				);
+				requireFileBridgeCheck(denied.delta.total === 0, "unexpected-request");
+				requireFileBridgeCheck(denied.modelRequests === 0, "model-requests");
 			});
 			check("agent-workload-business-denied", true);
 			agentStop = await probeStep("file-bridge-agent-stop", () =>
@@ -2229,15 +2330,15 @@ export async function runFileBridgeOriginProbe({
 			});
 			const session = await launch(bounded.environment);
 			const turn = await fileTurn(name, bounded, mode, conversationId);
-			await session.stop();
+			const turnDiagnostics = diagnostics.current;
+			await probeStep("file-bridge-agent-stop", () => session.stop());
+			diagnostics.current = turnDiagnostics;
 			return turn;
 		}
-		const agentTurn = await probeStep("file-bridge-agent-round-trip", () =>
-			qualificationTurn("agent-positive", "ok"),
-		);
-		await probeStep("file-bridge-agent-round-trip", () =>
-			assertRoundTrip(agentTurn),
-		);
+		await probeStep("file-bridge-agent-round-trip", async () => {
+			const turn = await qualificationTurn("agent-positive", "ok");
+			assertRoundTrip(turn);
+		});
 		check(
 			codex
 				? "container-boundary-session-attachment-round-trip"
@@ -2251,12 +2352,10 @@ export async function runFileBridgeOriginProbe({
 			["content-oversize", "content-size-mismatch-rejected", 1],
 			["content-digest", "content-digest-mismatch-rejected", 1],
 		]) {
-			const turn = await probeStep(`file-bridge-${mode}`, () =>
-				qualificationTurn(`agent-${mode}`, mode),
-			);
-			await probeStep(`file-bridge-${mode}`, () =>
-				assertFailedClosed(turn, { contentRead: expected }),
-			);
+			await probeStep(`file-bridge-${mode}`, async () => {
+				const turn = await qualificationTurn(`agent-${mode}`, mode);
+				assertFailedClosed(turn, { contentRead: expected });
+			});
 			check(name, true);
 		}
 		agentStop ??= await probeStep("file-bridge-agent-stop", () =>
@@ -2266,11 +2365,19 @@ export async function runFileBridgeOriginProbe({
 		await probeStep("file-bridge-redaction", () => {
 			for (const record of outputs)
 				for (const secret of fixture.secrets)
-					assert.ok(!record.output.includes(secret));
+					requireFileBridgeCheck(
+						!record.output.includes(secret),
+						"credentials-in-output",
+					);
 			for (const record of outputs)
-				assert.ok(!record.output.includes(hostHeader));
-			assert.equal(model.state.unexpected, 0);
-			assert.equal(fixture.counts.unexpected, 0);
+				requireFileBridgeCheck(
+					!record.output.includes(hostHeader),
+					"credentials-in-output",
+				);
+			requireFileBridgeCheck(
+				model.state.unexpected === 0 && fixture.counts.unexpected === 0,
+				"unexpected-request",
+			);
 		});
 		check("file-exchange-credentials-redacted", true);
 		assert.deepEqual(checks, fileBridgeProbeRequiredChecks(driver));
