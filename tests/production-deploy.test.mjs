@@ -62,6 +62,7 @@ import {
 import { templatePreflightExpectedReply } from "../deploy/ack/production-template-measurement.ts";
 import {
 	assertRetainedSdkCapacityMount,
+	readRetainedSdkOriginals,
 	retainedSdkCapacityPlan,
 } from "../deploy/ack/retained-sdk-capacity.ts";
 import { templateReleaseBytes } from "../deploy/ack/retained-template-releases.ts";
@@ -6646,6 +6647,51 @@ test("the frozen releases require an archive that satisfies both production Plan
 					h.receipt().error,
 					/DEPLOY_SESSION_RECOVERY_CAPACITY_UNPROVEN/u,
 				);
+			if (name === "reciprocal original approvals") {
+				const input = readRetainedSdkOriginals(
+					join(
+						h.root,
+						"temp",
+						"deploy-executor",
+						"retained-sdk-originals.json",
+					),
+					candidateRecoveryRelease.appSource,
+					{
+						namespace: "agent-infra",
+						clusterUid: "test-cluster",
+						namespaceUid: "11111111-1111-4111-8111-111111111111",
+						installationId: "fixture",
+					},
+				);
+				assert.equal(input.revision, 112);
+				assert.equal(input.selectedSource, candidateRecoveryRelease.appSource);
+				assert.equal(
+					input.archiveSha256,
+					createHash("sha256")
+						.update(baseline.values.deploymentPreflightResults)
+						.digest("hex"),
+				);
+				assert.equal(input.installation.installationId, "fixture");
+				assert.deepEqual(
+					input.originals.map(({ sourceSha, profile }) => [
+						sourceSha,
+						profile.imageDigest,
+						profile.maximumConcurrentExecutions,
+					]),
+					[
+						[
+							previousRecoveryRelease.appSource,
+							previousRecoveryRelease.codexDigest,
+							1,
+						],
+						[
+							previousRecoveryRelease.appSource,
+							previousRecoveryRelease.codexDigest,
+							1,
+						],
+					],
+				);
+			}
 			assert.ok(h.calls().every((call) => / prod (?:gate|diff)\b/u.test(call)));
 		});
 	}
