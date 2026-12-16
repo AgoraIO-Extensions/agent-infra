@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
 	openCodeCompanionResourceProfileRefV1,
@@ -9,7 +10,7 @@ import {
 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
 import { configurationMount } from "./configuration-mount.ts";
 import { readCodexWorkerTemplateBindings } from "./configuration-source-preflight.ts";
-import { matchesTemplateDriverProtocol } from "./paseo-template.mjs";
+import { matchesTemplateDriverProtocol, paseoTemplateEvidence } from "./paseo-template.mjs";
 import {
 	readSdkSessionRecoveryConfiguration,
 	sessionRecoveryDeployment,
@@ -27,6 +28,18 @@ type WorkerBinding = ImageBinding & ReleaseBinding;
 type SessionCompute = "eci" | "acs";
 type Policy = WorkloadResourceConfigurationV1 & { storageSize: string; storageClassName: string };
 type ReadEvidence = (conformanceEvidenceHash: string) => Uint8Array | undefined;
+type Installation = { clusterUid: string; namespace: string; namespaceUid: string; installationId: string };
+export type RetainedSdkMeasurement = {
+	originalEvidenceHash: string;
+	measurementEvidenceHash: string;
+	validationEvidenceHash: string;
+};
+export type RetainedSdkCapacityAuthority = {
+	installation: Installation;
+	/** Profiles from a protected, independently verified original release and archive. */
+	originals: readonly { sourceSha: string; profile: WorkloadExecutionCapacityV1 }[];
+	readValidation: ReadEvidence;
+};
 type PlanningInput = {
 	manifest: string;
 	namespace: string;
@@ -119,34 +132,102 @@ export function retainedSdkCapacityPlan({ manifest, ...inputs }: PlanningInput) 
 
 type Plan = NonNullable<ReturnType<typeof retainedSdkCapacityPlan>>;
 
-/** Check the same digest, resource hash and profile tier that the Worker selects at allocation. */
-export function hasRetainedSdkCapacity(target: Target, profiles: readonly WorkloadExecutionCapacityV1[], readEvidence: ReadEvidence) {
-	const { binding, policy, resourceConfigurationHash, sourceSha, sessionCompute } = target;
-	const ref = policy.resourceProfileRef;
-	const selected = profiles.filter(row => row.imageDigest === binding.imageDigest &&
+function profilesForTarget(target: Target, profiles: readonly WorkloadExecutionCapacityV1[]) {
+	const ref = target.policy.resourceProfileRef;
+	return profiles.filter(row => row.imageDigest === target.binding.imageDigest &&
 		(row.resourceProfileRef === ref || row.resourceProfileRef === openCodeCompanionResourceProfileRefV1(ref)) &&
-		row.resourceConfigurationHash === resourceConfigurationHash);
-	assert(selected.length <= 1, "RETAINED_SDK_CAPACITY_AMBIGUOUS");
+		row.resourceConfigurationHash === target.resourceConfigurationHash);
+}
+
+function checkCapacityReceipt(target: Target, profile: WorkloadExecutionCapacityV1, readEvidence: ReadEvidence, sourceSha = target.sourceSha) {
+	const { binding, policy, sessionCompute } = target;
+	parseWorkloadExecutionCapacityV1(profile);
+	const bytes = readEvidence(profile.conformanceEvidenceHash);
+	assert(bytes, absent);
+	// Production ACK preflight writes a flat receipt.
+	const receipt = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+	assert(receipt && typeof receipt === "object" && !Array.isArray(receipt) && !Object.hasOwn(receipt, "receipt"), absent);
+	validateCapacityBindings([{ source: { kind: "standard", templateId: binding.templateId } }],
+		[binding], { ...policy, sourceSha }, [profile], new Map([[binding.imageDigest, bytes]]), sessionCompute);
+	assert(receipt.submittedAt >= 0 && receipt.completedAt <= Date.now(), absent);
+	return receipt;
+}
+
+export function parseRetainedSdkMeasurements(input: unknown, profiles: readonly WorkloadExecutionCapacityV1[]): RetainedSdkMeasurement[] {
+	if (input === undefined) return [];
+	assert(Array.isArray(input) && input.length <= profiles.length, drift);
+	const originalHashes = new Set(profiles.map(profile => profile.conformanceEvidenceHash));
+	const measured = new Set<string>();
+	const originals = new Set<string>();
+	const validations = new Set<string>();
+	return input.map(entry => {
+		assert(entry && typeof entry === "object" && Object.keys(entry).length === 3, drift);
+		const { originalEvidenceHash, measurementEvidenceHash, validationEvidenceHash } = entry;
+		for (const hash of [originalEvidenceHash, measurementEvidenceHash, validationEvidenceHash])
+			assert(typeof hash === "string" && /^[a-f0-9]{64}$/u.test(hash), drift);
+		assert(originalHashes.has(originalEvidenceHash) && !originalHashes.has(measurementEvidenceHash) &&
+			!originals.has(originalEvidenceHash) && !measured.has(measurementEvidenceHash) &&
+			!validations.has(validationEvidenceHash), "RETAINED_SDK_CAPACITY_AMBIGUOUS");
+		originals.add(originalEvidenceHash);
+		measured.add(measurementEvidenceHash);
+		validations.add(validationEvidenceHash);
+		return { originalEvidenceHash, measurementEvidenceHash, validationEvidenceHash };
+	});
+}
+
+export function retainedSdkValidationEvidencePath(hash: string) {
+	assert(/^[a-f0-9]{64}$/u.test(hash), drift);
+	return `evidence/retained-sdk-validation/${hash}.json`;
+}
+
+export type RetainedSdkCapacityEvidence = RetainedSdkCapacityAuthority & { measurements: readonly RetainedSdkMeasurement[] };
+
+/** Check the same digest, resource hash and profile tier that the Worker selects at allocation. */
+export function hasRetainedSdkCapacity(
+	target: Target,
+	profiles: readonly WorkloadExecutionCapacityV1[],
+	readEvidence: ReadEvidence,
+	evidence?: RetainedSdkCapacityEvidence,
+) {
+	const selected = profilesForTarget(target, profiles);
+	const trusted = profilesForTarget(target, (evidence?.originals ?? []).map(({ profile }) => profile));
+	assert(selected.length <= 1 && trusted.length <= 1, "RETAINED_SDK_CAPACITY_AMBIGUOUS");
 	const profile = selected[0];
 	if (!profile) return false;
 	try {
-		parseWorkloadExecutionCapacityV1(profile);
-		const bytes = readEvidence(profile.conformanceEvidenceHash);
-		if (!bytes) return false;
-		// Production ACK preflight writes a flat receipt. Check that same object's clock after validating its measured fields.
-		const receipt = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
-		if (!receipt || typeof receipt !== "object" || Array.isArray(receipt) || Object.hasOwn(receipt, "receipt"))
-			return false;
-		validateCapacityBindings([{ source: { kind: "standard", templateId: binding.templateId } }],
-			[binding], { ...policy, sourceSha }, selected, new Map([[binding.imageDigest, bytes]]), sessionCompute);
-		return receipt.submittedAt >= 0 && receipt.completedAt <= Date.now();
+		const original = evidence?.originals.find(entry => entry.profile === trusted[0]);
+		const record = evidence?.measurements.find(row => row.originalEvidenceHash === profile.conformanceEvidenceHash);
+		if (!original || !evidence) {
+			assert(!record, absent);
+			checkCapacityReceipt(target, profile, readEvidence);
+			return true;
+		}
+		assert(target.binding.imageDigest !== target.releaseBinding.imageDigest && isDeepStrictEqual(profile, original.profile), drift);
+		assert(original.sourceSha !== target.sourceSha, drift);
+		checkCapacityReceipt(target, profile, readEvidence, original.sourceSha);
+		assert(record, absent);
+		const measured = checkCapacityReceipt(target, { ...profile, conformanceEvidenceHash: record.measurementEvidenceHash }, readEvidence);
+		const validation = evidence.readValidation(record.validationEvidenceHash);
+		assert(validation && createHash("sha256").update(validation).digest("hex") === record.validationEvidenceHash, absent);
+		const receipt = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(validation));
+		assert(receipt.schemaVersion === 3 && receipt.scope === "isolated-template-real-model" &&
+			receipt.templateId === target.binding.templateId && receipt.imageDigest === target.binding.imageDigest &&
+			receipt.sourceCommit === target.sourceSha && receipt.terminalStatus === "completed" &&
+			typeof receipt.executionId === "string" && receipt.executionId.length > 0 &&
+			receipt.transport === sdk && receipt.transportEvidence === paseoTemplateEvidence(target.binding.templateId, sdk) &&
+			receipt.validatedAt === measured.completedAt &&
+			receipt.modelOperationCount === measured.modelOperationCount &&
+			isDeepStrictEqual(receipt.validationTarget, { ...evidence.installation, sourceCommit: target.sourceSha }), absent);
+		return true;
 	} catch {
 		return false;
 	}
 }
 
 /** Rebind a formal render and verify the exact profile bytes mounted by the Worker. */
-export function assertRetainedSdkCapacityMount(plan: Plan, manifest: string, readEvidence: ReadEvidence, archivedProfiles: Uint8Array) {
+export function assertRetainedSdkCapacityMount(
+	plan: Plan, manifest: string, readEvidence: ReadEvidence, archivedProfiles: Uint8Array, authority?: RetainedSdkCapacityAuthority,
+) {
 	const formal = retainedSdkCapacityPlan({ ...plan.inputs, manifest });
 	assert(formal && isDeepStrictEqual(formal.current, plan.current) && isDeepStrictEqual(formal.retained, plan.retained), drift);
 	const { namespace, release } = plan.inputs;
@@ -157,6 +238,12 @@ export function assertRetainedSdkCapacityMount(plan: Plan, manifest: string, rea
 	const archive = JSON.parse(bytes.toString("utf8"));
 	assert(archive.schemaVersion === 1 && archive.sourceSha === config.source && Array.isArray(archive.profiles), drift);
 	const profiles = archive.profiles.map(parseWorkloadExecutionCapacityV1);
-	for (const target of [formal.current, ...formal.retained])
-		assert(hasRetainedSdkCapacity(target, profiles, readEvidence), absent);
+	const measurements = parseRetainedSdkMeasurements(archive.retainedSdkMeasurements, profiles);
+	assert(!measurements.length || authority, absent);
+	const targets = [formal.current, ...formal.retained];
+	assert(measurements.every(({ originalEvidenceHash }) =>
+		formal.retained.some(target => profilesForTarget(target, profiles)
+			.some(profile => profile.conformanceEvidenceHash === originalEvidenceHash))), drift);
+	for (const target of targets)
+		assert(hasRetainedSdkCapacity(target, profiles, readEvidence, authority && { ...authority, measurements }), absent);
 }
