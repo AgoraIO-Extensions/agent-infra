@@ -17,7 +17,10 @@ import { test } from "node:test";
 import { createSecureContext } from "node:tls";
 import { promisify } from "node:util";
 import { gunzipSync, gzipSync } from "node:zlib";
-import { eciPlacementFieldsV1 } from "../deploy/ack/networkpolicy-enforcement.mjs";
+import {
+	eciPlacementFieldsV1,
+	projectNamedWorkerNetworkConfigV1,
+} from "../deploy/ack/networkpolicy-enforcement.mjs";
 import { browserOperatorKeyIdentity } from "../deploy/ack/preview-browser-operator.ts";
 import { deployPreview } from "../deploy/ack/preview-deploy.ts";
 import { publishInputs } from "../deploy/ack/preview-deployment-inputs.ts";
@@ -38,6 +41,7 @@ import {
 	verifyDeliveredPreviewSourceChallenge,
 } from "../deploy/ack/preview-source-sampling.ts";
 import { BrowserCapabilityDeclarationV1Schema } from "../packages/contracts/src/runtime/browser-capability.ts";
+import { networkPolicySpecSha256V1 } from "../packages/platform-core/src/workload-network-policy.ts";
 import { runtimeTlsFixture } from "./runtime-tls-fixture.ts";
 import { publisher } from "./support/preview-input-publisher.mjs";
 import {
@@ -744,10 +748,48 @@ function contradictoryPlacementRecords() {
 	];
 }
 
-test("the protected cleanup CLI uses the ended frozen attempt and resumes an interrupted delete", (t) => {
+test("the protected cleanup CLI uses the ended frozen attempt and resumes an interrupted delete", async (t) => {
 	const command = "cleanup-browser-source";
 	const material = publisher(t, "p2", command);
 	const namespace = placement.namespace;
+	const registryPrefix = "registry.example.test/preview/p2";
+	const worker = {
+		metadata: { namespace, uid: "original-worker" },
+		spec: {
+			template: {
+				spec: {
+					containers: [{ name: "platform-worker" }],
+				},
+			},
+		},
+	};
+	const workerNetwork = `export const workloadInput = { policy: ${JSON.stringify(
+		{
+			workerSelector: { app: "worker" },
+			routeNamespace: "ingress-namespace",
+			routeSelector: { app: "ingress" },
+			nativeEgress: placement.egress.nativeEgress,
+		},
+	)} };`;
+	const projected = projectNamedWorkerNetworkConfigV1(
+		workerNetwork,
+		{ name: "platform-worker" },
+		namespace,
+	);
+	const candidate = {
+		namespace,
+		sourceCommit: placement.sourceCommit,
+		templateId: "claude",
+		imageReference: registryPrefix + "/agent-runtime-claude@" + imageDigest,
+		imageDigest,
+		imagePullSecret: placement.imagePullSecret,
+		resources: placement.resources,
+		transport: "paseo-sdk-pod",
+		expectedNodePrefix: placement.expectedNodePrefix,
+		placement: placement.placement,
+		allowedPodTopologyLabelValues: undefined,
+		egress: projected.egress,
+	};
 	const clusterUid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
 	const namespaceUid = "12345678-1234-1234-1234-123456789abc";
 	const installationId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
@@ -799,6 +841,8 @@ test("the protected cleanup CLI uses the ended frozen attempt and resumes an int
 			sourceSha: placement.sourceCommit,
 			origin: target.origin,
 			addresses: [{ family: 4, address: probe.address }],
+			workerUid: worker.metadata.uid,
+			workerNetworkConfigSha256: networkPolicySpecSha256V1(projected),
 		},
 		{ phase: "sample-challenge", binding },
 	];
@@ -806,7 +850,7 @@ test("the protected cleanup CLI uses the ended frozen attempt and resumes an int
 	assert.throws(
 		() =>
 			samplePreviewPlacement(
-				placement,
+				candidate,
 				probe,
 				operation,
 				original.kube,
@@ -836,8 +880,30 @@ test("the protected cleanup CLI uses the ended frozen attempt and resumes an int
 		JSON.stringify({
 			...JSON.parse(readFileSync(lane)),
 			release: "agent-infra",
+			images: {
+				releasePullPrefix: registryPrefix,
+				pullSecret: candidate.imagePullSecret,
+			},
 		}),
 	);
+	for (const [name, content] of [
+		[
+			"environments/p2/template-preflight.json",
+			JSON.stringify({
+				placement: candidate.placement,
+				expectedNodePrefix: candidate.expectedNodePrefix,
+			}),
+		],
+		[
+			".secrets/p2/config/worker/session-capacity.json",
+			JSON.stringify({ resources: candidate.resources }),
+		],
+		[".secrets/p2/config/worker/worker-network.mjs", workerNetwork],
+	]) {
+		const path = material.file(name);
+		mkdirSync(dirname(path), { recursive: true });
+		writeFileSync(path, content);
+	}
 	material.commit();
 	writeFileSync(
 		material.event,
@@ -864,6 +930,9 @@ test("the protected cleanup CLI uses the ended frozen attempt and resumes an int
 		String.raw`
 		const fs = require("node:fs");
 		const args = process.argv.slice(2);
+		if (args[1] === "repos/AgoraIO-Extensions/agent-infra/git/commits/" + ${JSON.stringify(historicalExecutor)}) {
+			return process.stdout.write(JSON.stringify({sha: ${JSON.stringify(historicalExecutor)}, tree: {sha: "e".repeat(40)}}));
+		}
 		require("node:assert/strict").deepEqual(args, ["api", "--hostname", "github.com",
 			"repos/AgoraIO-Extensions/agent-infra/actions/runs/41/attempts/1"]);
 		fs.appendFileSync(${JSON.stringify(observed)}, "original-attempt\n");
@@ -871,6 +940,20 @@ test("the protected cleanup CLI uses the ended frozen attempt and resumes an int
 	`,
 	);
 	install("pnpm", "process.exit(0)");
+	const publisherGit = readFileSync(join(bin, "git"), "utf8");
+	install("publisher-git", publisherGit.slice(publisherGit.indexOf("\n") + 1));
+	install(
+		"git",
+		String.raw`
+		const args = process.argv.slice(2);
+		if (!process.cwd().endsWith("/original-executor")) {
+			const run = require("node:child_process").spawnSync(${JSON.stringify(join(bin, "publisher-git"))}, args, {stdio:"inherit"});
+			process.exit(run.status ?? 1);
+		}
+		if (args[0] === "rev-parse") return process.stdout.write(${JSON.stringify(historicalExecutor)});
+		if (args[0] === "checkout") require("node:fs").symlinkSync(${JSON.stringify(join(process.cwd(), "deploy"))}, "deploy");
+	`,
+	);
 	const materialKubectl = readFileSync(join(bin, "kubectl"), "utf8");
 	install(
 		"material-kubectl",
@@ -896,9 +979,16 @@ test("the protected cleanup CLI uses the ended frozen attempt and resumes an int
 			const saved = JSON.parse(fs.readFileSync(0));
 			assert.equal(saved.kind, "Secret");
 			assert.equal(saved.metadata.namespace, ${JSON.stringify(namespace + "-logs")});
+			if (saved.metadata.name === "preview-log-41-1-6") {
+				note("checkpoint");
+				assert.ok(!state.checkpoint);
+				state.checkpoint = {...saved, metadata: {...saved.metadata, uid: "checkpoint-log"}};
+				fs.writeFileSync(filename, JSON.stringify(state));
+			}
 			return fs.appendFileSync(${JSON.stringify(receipts)}, JSON.stringify(saved) + "\n");
 		}
 		if (action === "get") {
+			if (state.failPodRead && kind === "pod") process.exit(1);
 			if (kind === "namespace" && name === "kube-system") return process.stdout.write(${JSON.stringify(clusterUid)});
 			if (kind === "namespace" && name === ${JSON.stringify(namespace)}) return output({metadata: {
 				name, uid: ${JSON.stringify(namespaceUid)}, labels: {
@@ -906,11 +996,13 @@ test("the protected cleanup CLI uses the ended frozen attempt and resumes an int
 					"agent-infra.agora.io/bootstrap-id": ${JSON.stringify(installationId)}
 				}}});
 			if (kind === "secret") {
-				assert.match(name, /^preview-log-41-1-[1-5]$/);
+				assert.match(name, /^preview-log-41-1-[1-6]$/);
 				assert.ok(args.includes(${JSON.stringify(namespace + "-logs")}));
 				if (state.log.metadata.name === name) output(state.log);
+				if (state.checkpoint?.metadata.name === name) output(state.checkpoint);
 				return;
 			}
+			if (kind === "deployment" && name === "agent-infra-worker") return output(${JSON.stringify(worker)});
 			if (kind === "pods,configmaps,networkpolicies") return output({items:Object.values(state.objects)});
 			if (kind === "networkpolicy" && name === "-n") return output({items:[state.objects.NetworkPolicy].filter(Boolean)});
 			const object = Object.values(state.objects).find(item => item.kind.toLowerCase() === kind && item.metadata.name === name);
@@ -926,8 +1018,15 @@ test("the protected cleanup CLI uses the ended frozen attempt and resumes an int
 			uid: current.metadata.uid, resourceVersion: current.metadata.resourceVersion
 		});
 		if (item === state.interruptAt) process.exit(1);
+		if (item === state.conflictAt) {
+			current.metadata.resourceVersion = "999";
+			fs.writeFileSync(filename, JSON.stringify(state));
+			process.exit(1);
+		}
 		delete state.objects[item];
+		if (item === state.unconfirmedAt) state.failPodRead = true;
 		fs.writeFileSync(filename, JSON.stringify(state));
+		if (item === state.unconfirmedAt || item === state.loseReplyAt) process.exit(1);
 	`,
 	);
 	const { commit } = publishInputs(env);
@@ -936,7 +1035,13 @@ test("the protected cleanup CLI uses the ended frozen attempt and resumes an int
 	];
 	assert.deepEqual(
 		Object.keys(JSON.parse(gunzipSync(Buffer.from(archive, "base64")))).sort(),
-		[".secrets/p2/material/installation.json", "environments/p2/lane.json"],
+		[
+			".secrets/p2/config/worker/session-capacity.json",
+			".secrets/p2/config/worker/worker-network.mjs",
+			".secrets/p2/material/installation.json",
+			"environments/p2/lane.json",
+			"environments/p2/template-preflight.json",
+		],
 	);
 	const run = (attempt) =>
 		spawnSync(process.execPath, ["deploy/ack/preview-deploy.ts"], {
@@ -1117,6 +1222,229 @@ test("the protected cleanup CLI uses the ended frozen attempt and resumes an int
 		mutate(rejected.objects);
 		assertRejected(label, rejected);
 	}
+	const releasedState = (expired = true) => {
+		const earlier = expired ? new Date(Date.now() - 120_000) : new Date();
+		const sample = bindPreviewSourceSample(
+			{ ...target, run: operation.run, attempt: operation.attempt },
+			{ kind: "sandbox", template: "claude", family: 4 },
+			earlier,
+			earlier.getTime() + 90_000,
+			probe.address,
+		);
+		const originalOperation = { ...operation, expiresAt: sample.expiresAt };
+		const manifest = renderPreviewSourcePlacement(
+			candidate,
+			{ ...probe, token: sample.token },
+			originalOperation,
+		);
+		const released = state((rows) =>
+			rows.map((row) =>
+				row.phase === "sample-challenge"
+					? { ...row, binding: sample }
+					: row.phase === "placement-starting"
+						? { ...row, operation: originalOperation, token: sample.token }
+						: row,
+			),
+		);
+		for (const object of [manifest.config, manifest.policy, manifest.pod]) {
+			Object.assign(released.objects[object.kind], object, {
+				metadata: {
+					...released.objects[object.kind].metadata,
+					...object.metadata,
+				},
+			});
+		}
+		released.objects.Pod.spec.schedulingGates = [];
+		released.objects.Pod.spec.priority = 0;
+		released.objects.Pod.spec.serviceAccountName = "default";
+		released.objects.Pod.spec.volumes[0].configMap.defaultMode = 420;
+		released.objects.Pod.metadata.resourceVersion = "2";
+		released.objects.Pod.status = {
+			phase: "Pending",
+			conditions: [{ type: "PodScheduled", status: "False" }],
+		};
+		return released;
+	};
+
+	await t.test(
+		"an expired released Pending Pod is deleted before its policy and probe input",
+		() => {
+			const released = releasedState();
+			writeFileSync(fixture, JSON.stringify(released));
+			writeFileSync(observed, "");
+			const result = run("2");
+			assert.equal(result.status, 0, result.stdout + result.stderr);
+			assert.deepEqual(
+				readFileSync(observed, "utf8")
+					.split("\n")
+					.filter((line) => line.startsWith("delete "))
+					.map((line) => line.split("/").at(-2)),
+				["pods", "networkpolicies", "configmaps"],
+			);
+		},
+	);
+
+	const execute = (snapshot, attempt = "2") => {
+		writeFileSync(fixture, JSON.stringify(snapshot));
+		writeFileSync(observed, "");
+		const result = run(attempt);
+		const requests = readFileSync(observed, "utf8").split("\n");
+		return {
+			result,
+			remaining: JSON.parse(readFileSync(fixture)),
+			checkpoint: requests.includes("checkpoint"),
+			deletes: requests
+				.filter((line) => line.startsWith("delete "))
+				.map((line) => line.split("/").at(-2)),
+		};
+	};
+	await t.test(
+		"released cleanup refuses unproven layouts before writes",
+		() => {
+			for (const [label, mutate] of [
+				["challenge unexpired", () => releasedState(false)],
+				[
+					"Pod assigned a node",
+					(snapshot) => {
+						snapshot.objects.Pod.spec.nodeName = "foreign-node";
+					},
+				],
+				[
+					"Pod container evidence",
+					(snapshot) => {
+						snapshot.objects.Pod.status.containerStatuses = [
+							{ name: "source-sample" },
+						];
+					},
+				],
+				[
+					"API admitted spec drift",
+					(snapshot) => {
+						snapshot.objects.Pod.spec.priority = 10;
+					},
+				],
+				[
+					"image digest drift",
+					(snapshot) => {
+						snapshot.objects.Pod.spec.containers[0].image =
+							candidate.imageReference.replace(/a{64}$/u, "c".repeat(64));
+					},
+				],
+				[
+					"command drift",
+					(snapshot) => {
+						snapshot.objects.Pod.spec.containers[0].command = ["/bin/false"];
+					},
+				],
+				[
+					"label drift",
+					(snapshot) => {
+						snapshot.objects.Pod.metadata.labels.extra = "unexpected";
+					},
+				],
+				[
+					"probe program drift",
+					(snapshot) => {
+						snapshot.objects.ConfigMap.data["probe.ts"] = "fail";
+					},
+				],
+				[
+					"policy drift",
+					(snapshot) => {
+						snapshot.objects.NetworkPolicy.spec.egress = [];
+					},
+				],
+				[
+					"Pod disappeared with no checkpoint",
+					(snapshot) => {
+						delete snapshot.objects.Pod;
+					},
+				],
+			]) {
+				let snapshot = releasedState();
+				snapshot = mutate(snapshot) ?? snapshot;
+				const response = execute(snapshot);
+				assert.equal(
+					response.result.status,
+					1,
+					label + " " + response.result.stdout,
+				);
+				assert.equal(response.checkpoint, false, label);
+				assert.deepEqual(response.deletes, [], label);
+			}
+		},
+	);
+
+	await t.test(
+		"released cleanup keeps auxiliaries until Pod absence is confirmed and resumes from the same snapshot",
+		() => {
+			const initial = releasedState();
+			initial.interruptAt = "Pod";
+			const beforeDelete = execute(initial);
+			assert.equal(beforeDelete.result.status, 1);
+			assert.equal(beforeDelete.checkpoint, true);
+			assert.deepEqual(beforeDelete.deletes, ["pods"]);
+			assert.deepEqual(Object.keys(beforeDelete.remaining.objects).sort(), [
+				"ConfigMap",
+				"NetworkPolicy",
+				"Pod",
+			]);
+			delete beforeDelete.remaining.interruptAt;
+			beforeDelete.remaining.unconfirmedAt = "Pod";
+			const afterDelete = execute(beforeDelete.remaining);
+			assert.equal(afterDelete.result.status, 1);
+			assert.equal(afterDelete.checkpoint, false);
+			assert.deepEqual(afterDelete.deletes, ["pods"]);
+			assert.deepEqual(Object.keys(afterDelete.remaining.objects).sort(), [
+				"ConfigMap",
+				"NetworkPolicy",
+			]);
+			delete afterDelete.remaining.failPodRead;
+			delete afterDelete.remaining.unconfirmedAt;
+			afterDelete.remaining.loseReplyAt = "NetworkPolicy";
+			const retry = execute(afterDelete.remaining);
+			assert.equal(retry.result.status, 0, retry.result.stderr);
+			assert.deepEqual(retry.deletes, ["networkpolicies", "configmaps"]);
+			assert.deepEqual(retry.remaining.objects, {});
+		},
+	);
+
+	await t.test(
+		"released cleanup stops on CAS conflicts at each delete boundary",
+		() => {
+			const order = [
+				["Pod", "pods"],
+				["NetworkPolicy", "networkpolicies"],
+				["ConfigMap", "configmaps"],
+			];
+			for (const [index, [kind, plural]] of order.entries()) {
+				const snapshot = releasedState();
+				snapshot.conflictAt = kind;
+				const rejected = execute(snapshot);
+				assert.equal(rejected.result.status, 1, kind);
+				assert.deepEqual(
+					rejected.deletes,
+					order.slice(0, index + 1).map((entry) => entry[1]),
+					plural,
+				);
+				assert.deepEqual(
+					Object.keys(rejected.remaining.objects).sort(),
+					order
+						.slice(index)
+						.map((entry) => entry[0])
+						.sort(),
+				);
+				assert.equal(
+					rejected.remaining.objects[kind].metadata.resourceVersion,
+					"999",
+				);
+				const retry = execute(rejected.remaining);
+				assert.equal(retry.result.status, 1);
+				assert.deepEqual(retry.deletes, []);
+			}
+		},
+	);
+
 	const pending = state();
 	pending.interruptAt = "NetworkPolicy";
 	writeFileSync(fixture, JSON.stringify(pending));

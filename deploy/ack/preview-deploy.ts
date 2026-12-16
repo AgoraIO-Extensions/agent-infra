@@ -26,7 +26,7 @@ import { bootstrapBranchHash, readDestroyTarget } from "./preview-release.ts";
 import { acceptPreviewPiCheckpointIfSelected } from "./preview-pi-checkpoint-accept.ts";
 import { previewNamespace, previewSlot, type PreviewSlot } from "./preview-slot.ts";
 import type { samplePreviewBrowserSources } from "./preview-source-run.ts";
-import { previewSourceCleanupTarget, readPreviewSourceRecovery } from "./preview-source-sampling.ts";
+import { previewPendingCleanupLog, previewSourceCleanupTarget, readPreviewSourceRecovery } from "./preview-source-sampling.ts";
 import { completedAttempt, updateSlot } from "./preview-slot-writer.ts";
 import { main as previewStatus, previewRun, previewSource } from "./preview-status.ts";
 import { checkoutSource } from "./source-checkout.ts";
@@ -349,8 +349,22 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 			const executorRoot = fileURLToPath(new URL("../../", import.meta.url));
 			buildPreflight(executorRoot, original);
 			const { recoverPreviewSourcePlacement } = await import("./preview-source-placement.ts");
-			const relevant = recoverPreviewSourcePlacement({ resources: inventory(), namespace, operation,
-				sourceCommit: binding.sourceSha, records, probes, kube, checkCurrent, journal });
+			const resources = inventory();
+			const pendingCleanup = previewPendingCleanupLog(inputs.slot, runId, attempt, kube);
+			const liveReleased = resources.some((item: any) => item.kind === "Pod" && item.status?.phase === "Pending" &&
+				!item.spec?.schedulingGates?.length && records.some(row => row.name === item.metadata?.name &&
+					row.phase === "placement-release-intent" && row.uid === item.metadata.uid) &&
+				!records.some(row => row.name === item.metadata?.name && row.phase === "placement-terminal"));
+			let render: import("./preview-source-placement.ts").PendingCleanup["render"];
+			if (liveReleased) {
+				const frozen = join(work, "original-executor");
+				(io.checkout ?? checkoutSource)(evidence.executor, frozen);
+				buildPreflight(frozen, original);
+				const { frozenPreviewPendingLayout } = await import("./preview-source-run.ts");
+				render = await frozenPreviewPendingLayout({ slot, lane, binding, frozen, kube });
+			}
+			const relevant = recoverPreviewSourcePlacement({ resources, namespace, operation,
+				sourceCommit: binding.sourceSha, records, probes, kube, checkCurrent, journal, pendingCleanup: { ...pendingCleanup, render } });
 			checkCurrent();
 			assert(!inventory().some(relevant), "PREVIEW_SOURCE_OPERATION_UNCONFIRMED");
 			journal({ phase: "sampling-cleanup-complete", originalRun: runId, originalAttempt: attempt });

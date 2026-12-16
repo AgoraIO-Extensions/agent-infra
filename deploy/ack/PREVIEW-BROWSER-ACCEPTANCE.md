@@ -72,7 +72,8 @@ node deploy/ack/preview-source-sampling.ts "$slot" "$run" "$attempt" "$log_parts
 从旧运行的 Actions 回执确认原 `sample-browser-source` 的槽位、冻结 SHA、run ID、attempt 和终态。
 按旧运行保护日志回读原具名 Pod、NetworkPolicy 和 ConfigMap 的实际 UID/RV、安装归属和布局。
 若原日志停在释放意图，核对同 UID/RV 的 Pod 仍有完整 scheduling gate、处于 Pending 且未分配节点、
-没有容器状态。若已有终态，核对对应的删除意图和对象快照。证据缺失、矛盾或对象漂移时保留对象。
+没有容器状态。若门控已解除，提前核对原挑战已过期，以及 Pod 仍为 Pending、没有分配节点或出现
+容器状态。若已有终态，核对对应的删除意图和对象快照。证据缺失、矛盾或对象漂移时保留对象。
 
 在 **Deploy preview** 的受保护 `main` 上新发起 `cleanup-browser-source`，填原槽位和
 `original_sampling_attempt=<原 run ID>/<原 attempt>`：
@@ -83,12 +84,16 @@ gh workflow run deploy-preview.yml --ref main -f slot="$slot" -f command=cleanup
 ```
 
 清理 run/attempt 由本次 dispatch 生成，原 run/attempt 仅用于读取旧回执和定位原对象。
-重跑旧 run 会继续使用旧冻结执行器。清理只发布槽位与安装身份材料，复用原 writer 的保护日志和
-UID/RV 删除前置条件。若释放意图后的清理中断，保留的门控 Pod 继续作为其余对象的收口依据。
+重跑旧 run 会继续使用旧冻结执行器。清理发布槽位、安装身份及重建原放置所需的容量和网络配置，
+并用原执行器按记录的 App SHA 重建清单。原 ConfigMap 中的摘要和原 Worker 网络配置摘要必须同时匹配。
+对于已解除门控、仍未调度的 Pod，writer 在原保护日志命名空间持久化核实过的清理快照，再按当前
+UID/RV 删除 Pod。回读确认原 Pod 已不存在后，才按原 UID/RV 删除 NetworkPolicy 和 ConfigMap。
+仍有完整调度门控时，保留 Pod 至两个辅助对象收口后再删除。
 用同一原目标重试后，核对本次保护日志中的 `sampling-cleanup-complete`，并按原日志所列具名对象
 逐一回读 Pod、NetworkPolicy 和 ConfigMap 均已不存在。保留原失败日志。
 
-清理成功只表示原操作收口。失败或过期的样本不能登记来源。新的首次采样仍需通过当前来源、
+清理回执仅证明原具名 Kubernetes 对象的清理。云实例的历史及当前状态仍需独立核验。
+原采样结论以原运行记录为准。失败或过期的样本不能登记来源。新的首次采样仍需通过当前来源、
 镜像、Scope、短期挑战和独立规则外网络对照门禁。
 
 ## 受保护输入

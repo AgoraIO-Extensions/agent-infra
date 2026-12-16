@@ -420,6 +420,12 @@ const namespaceInputs = (slot: PreviewSlot) => [
 	`environments/${slot}/lane.json`, `.secrets/${slot}/material/installation.json`,
 ];
 
+const sourceCleanupRenderInputs = (slot: PreviewSlot) => [
+	`environments/${slot}/template-preflight.json`,
+	`.secrets/${slot}/config/worker/session-capacity.json`,
+	`.secrets/${slot}/config/worker/worker-network.mjs`,
+];
+
 const sourceSamplingInputs = (slot: PreviewSlot) => [
 	...namespaceInputs(slot),
 	`environments/${slot}/certificate.json`,
@@ -479,7 +485,7 @@ function packSourceSamplingInputs(data: ReturnType<typeof previewData>, slot: Pr
 	return { bytes: packedInputs(files, slot), releaseRun: scope.releaseRun, releaseAttempt: scope.attempt };
 }
 
-function packNamespaceInputs(data: ReturnType<typeof previewData>, slot: PreviewSlot) {
+function packNamespaceInputs(data: ReturnType<typeof previewData>, slot: PreviewSlot, sourceCleanup = false) {
 	const [lanePath, installationPath] = namespaceInputs(slot) as [string, string];
 	const required = (path: string) => {
 		const bytes = data.read(path);
@@ -495,7 +501,14 @@ function packNamespaceInputs(data: ReturnType<typeof previewData>, slot: Preview
 		identityPattern.test(lane.cluster?.kubeSystemUid) && identity.schemaVersion === 1 &&
 		identity.environment === slot && identity.namespace === lane.namespace && identityPattern.test(identity.installationId) &&
 		(identity.namespaceUid === undefined || identityPattern.test(identity.namespaceUid)));
-	return packedInputs({ [lanePath]: laneBytes.toString("base64"), [installationPath]: installationBytes.toString("base64") }, slot);
+	const files = { [lanePath]: laneBytes.toString("base64"), [installationPath]: installationBytes.toString("base64") };
+	if (sourceCleanup) {
+		for (const path of sourceCleanupRenderInputs(slot)) {
+			const content = data.read(path);
+			if (content) files[path] = content.toString("base64");
+		}
+	}
+	return packedInputs(files, slot);
 }
 
 function publishableInputs(data: ReturnType<typeof previewData>, slot: PreviewSlot, command: "deploy" | "accept" | "destroy", sourceSha: unknown, env: NodeJS.ProcessEnv, acceptance?: Record<string, unknown>, replacing = false, recovery = false) {
@@ -707,7 +720,7 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 		const registryBinding = ["deploy", "sample-browser-source"].includes(inputs.command) ? configuredRegistryBinding(data, slot, id) : undefined;
 		const acceptance = inputs.command === "accept" ? source : undefined;
 		const legacy = slot === "p1" && !["prepare-namespace", "sample-browser-source", "cleanup-browser-source"].includes(inputs.command) ? data.legacy() : undefined;
-		const bytes = inputs.command === "prepare-namespace" || sourceCleanup ? packNamespaceInputs(data, slot)
+		const bytes = inputs.command === "prepare-namespace" || sourceCleanup ? packNamespaceInputs(data, slot, Boolean(sourceCleanup))
 			: sampling ? sampling.bytes
 			: legacy ? packInputs(legacy.repo, legacy.head, slot, acceptance, checkpoint)
 			: publishableInputs(data, slot, inputs.command, inputs.source_sha, env, acceptance, inputs.replace === true || inputs.replace === "true", Boolean(recovery));
@@ -763,7 +776,8 @@ export function readInputs(work: string, config: string, expectedCommit: string,
 	const sampling = inputs.command === "sample-browser-source";
 	const required = preparing ? namespaceInputs(slot) : sampling ? sourceSamplingInputs(slot) : paths.required;
 	check(files && typeof files === "object" && !Array.isArray(files) && required.every(path => Object.hasOwn(files, path)));
-	check(Object.keys(files).every(preparing || sampling ? path => required.includes(path) : paths.allowed));
+	const optional = sourceCleanup ? sourceCleanupRenderInputs(slot) : [];
+	check(Object.keys(files).every(preparing || sampling ? path => required.includes(path) || optional.includes(path) : paths.allowed));
 	if (checkpoint !== undefined) {
 		previewPiCheckpointSample(JSON.parse(decode(files[".secrets/p1/material/task-acceptance.json"]).toString("utf8")), checkpoint);
 	}
