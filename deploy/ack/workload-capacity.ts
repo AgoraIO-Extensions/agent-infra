@@ -214,6 +214,7 @@ export function retainedTemplateCapacityPolicies(retained: readonly RetainedTemp
 export function groupRetainedCapacityOutcomes<Binding extends { imageDigest: string }, Outcome>(
 	targets: readonly { binding: Binding; resourceConfigurationHash: string }[],
 	outcomes: ReadonlyMap<string, Outcome>,
+	key: (target: { binding: Binding; resourceConfigurationHash: string }) => string = ({ binding }) => binding.imageDigest,
 ) {
 	const groups = Map.groupBy(targets, target => target.resourceConfigurationHash);
 	return Array.from(groups, ([resourceConfigurationHash, group]) => {
@@ -221,7 +222,7 @@ export function groupRetainedCapacityOutcomes<Binding extends { imageDigest: str
 		return {
 			resourceConfigurationHash,
 			targets: bindings,
-			outcomes: new Map(bindings.map(binding => [binding.imageDigest, outcomes.get(binding.imageDigest)])),
+			outcomes: new Map(group.map(target => [target.binding.imageDigest, outcomes.get(key(target))])),
 			suffix: groups.size === 1 ? "" : `-${resourceConfigurationHash}`,
 		};
 	});
