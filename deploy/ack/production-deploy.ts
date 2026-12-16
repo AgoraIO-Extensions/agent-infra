@@ -571,6 +571,7 @@ type Context = {
 	liveValues?: any;
 	rollbackValues?: { current: any; target: any; failedHistory?: NonNullable<Receipt["history"]> };
 	recoveryPlatformAdmissionSha256?: string;
+	retainedSdkOriginals?: { revision: number; archiveSha256: string; sha256: string };
 	networkEvidence?: Record<string, string | undefined>;
 	initialLogNamespace?: string;
 	lane?: ProductionLane;
@@ -958,16 +959,16 @@ async function sdkSessionRecoveryAdoptionVerifier(
 	};
 }
 
-async function bindHistoricalSdkCapacityOriginals(context: Context, archivedManifest: string) {
+async function bindHistoricalSdkCapacityOriginals(context: Context, candidateManifest: string) {
 	const selectedSource = context.receipt.sourceSha;
 	const revision = context.selectedRevision;
 	if (!selectedSource || !revision || !context.liveSource || selectedSource === context.liveSource ||
 		!context.livePreflightArchive || !carriesAcsSessions(context.liveValues)) return;
 	const recovery = await import("./session-compute-recovery.ts");
 	const namespace = context.lane!.namespace;
-	if (!recovery.sessionRecoveryDeployment(archivedManifest, namespace)?.admission?.includes("acs")) return;
 	try {
 		const kubectl = (args: string[]) => capture(context, "kubectl", ["--request-timeout=30s", "-n", namespace, ...args], { secret: true });
+		if (!recovery.sessionRecoveryDeployment(candidateManifest, namespace, kubectl)?.admission?.includes("acs")) return;
 		const baselineRevision = readHistory(context, 100)?.findLast(entry => entry.status === "deployed" || entry.status === "superseded")?.revision;
 		if (!baselineRevision || (!context.adoptedFailedRevision && baselineRevision !== revision)) return;
 		const lane = context.lane!;
@@ -988,10 +989,14 @@ async function bindHistoricalSdkCapacityOriginals(context: Context, archivedMani
 				receipt: stored.snapshot.files[`evidence/capacity/${profile.conformanceEvidenceHash}.json`]!,
 			})) };
 		const path = join(context.work, "retained-sdk-originals.json");
-		writeFileSync(path, JSON.stringify(input), { flag: "wx", mode: 0o400 });
+		const bytes = JSON.stringify(input);
+		writeFileSync(path, bytes, { flag: "wx", mode: 0o400 });
+		context.retainedSdkOriginals = { revision: baselineRevision, archiveSha256: stored.archiveSha256,
+			sha256: createHash("sha256").update(bytes).digest("hex") };
 		context.env.AGENT_INFRA_RETAINED_SDK_ORIGINALS_FILE = path;
 	} catch (error) {
-		logSessionRecoveryEvidenceFailure(context, error);
+		const category = error instanceof Error ? sessionRecoveryEvidenceFailure.get(error.message) : undefined;
+		appendFileSync(context.log, `\nRetained SDK originals: ${category ?? "EVIDENCE_INVALID"}\n`);
 		// The existing recovery gate remains responsible for the full rejection path.
 	}
 }
@@ -1130,10 +1135,20 @@ async function prepareDeploySessionRecovery(context: Context, manifest: string, 
 		});
 	};
 	const initial = baseline();
+	const originals = context.retainedSdkOriginals;
+	const confirmOriginals = () => {
+		if (!originals) return;
+		const file = context.env.AGENT_INFRA_RETAINED_SDK_ORIGINALS_FILE;
+		if (!initial || initial.atomicRevision !== originals.revision || initial.archiveSha256 !== originals.archiveSha256 ||
+			!file || createHash("sha256").update(readFileSync(file)).digest("hex") !== originals.sha256)
+			throw new DeployError("DEPLOY_SESSION_RECOVERY_MOVED", "the original retained SDK inputs changed");
+	};
+	confirmOriginals();
 	const cachedSnapshot = initial && initial.configuration.source !== configuration.source && selectedSnapshot
 		? prove(selectedSnapshot) : undefined;
 	const candidateIdentity = createHash("sha256").update(JSON.stringify([candidate.session, configuration.source,
 		configuration.sdkDigest, configuration.workerDigest, configuration.declaration.toString("base64"), candidate.writes,
+		...(originals ? [originals.sha256] : []),
 		...(candidate.platformAdmissionSha256 ? [candidate.platformAdmissionSha256] : []),
 		...(cachedSnapshot ? [createHash("sha256").update(JSON.stringify(cachedSnapshot)).digest("hex")] : [])])).digest("hex");
 	if (initial) {
@@ -1149,6 +1164,7 @@ async function prepareDeploySessionRecovery(context: Context, manifest: string, 
 	}
 	return {
 		confirm() {
+			confirmOriginals();
 			const current = baseline();
 			if (!isDeepStrictEqual(initial, current))
 				throw new DeployError("DEPLOY_SESSION_RECOVERY_MOVED", "the stored atomic recovery revision changed");
