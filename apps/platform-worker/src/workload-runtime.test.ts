@@ -11605,11 +11605,16 @@ describe("Session Service install listener port (#4199)", () => {
 
 describe("SDK compatibility write admission", () => {
 	it("reads retained capacity and admits only the original profile for new preparation", () => {
-		const binding = {
-			...sessionSandboxTemplateBindingFixture(`sha256:${"e".repeat(64)}`),
+		const projectionInput = {
+			agentId: "agent-fixture",
+			configurationRevision: 1,
+			imageDigest: `sha256:${"e".repeat(64)}`,
+			imageRepository: "registry.example.test/codex",
 			templateId: "codex",
 			transport: "paseo-sdk-pod" as const,
 		};
+		const projection = sessionSandboxModelProjectionFixture(projectionInput);
+		const binding = projection.standardTemplateBinding;
 		const approved = {
 			schemaVersion: 1 as const,
 			imageDigest: binding.imageDigest,
@@ -11624,15 +11629,33 @@ describe("SDK compatibility write admission", () => {
 			agentId: "agent-fixture",
 			verified: {
 				configuration: {
+					agentId: projection.agentId,
+					revision: projection.configurationRevision,
 					source: {
 						kind: "standard",
 						templateId: "codex",
 						imageDigest: binding.imageDigest,
 					},
+					modelConfiguration: {
+						catalogRevision: projection.catalogRevision,
+						defaultOptionId: projection.defaultOptionId,
+						defaultReasoningLevel: projection.defaultReasoningLevel,
+						options: projection.options.map(
+							({ optionId, endpoint, modelId, reasoningLevels }) => ({
+								optionId,
+								endpointId: endpoint.endpointId,
+								modelId,
+								reasoningLevels,
+							}),
+						),
+					},
 				},
 			},
 		} as WorkloadReconciliationStateV1;
-		const newSession = (capacity: typeof approved) => {
+		const newSession = (
+			capacity: typeof approved,
+			modelProjection?: typeof projection,
+		) => {
 			const worker = createSessionSandboxWorkerPolicyV1({
 				policy: workloadTestPolicy,
 				templateModelBindings: [binding],
@@ -11648,12 +11671,33 @@ describe("SDK compatibility write admission", () => {
 			return worker.selectCapacityResourceHash?.(
 				{
 					...state,
-					verified: { ...state.verified!, executionCapacity: capacity },
+					verified: {
+						...state.verified!,
+						executionCapacity: capacity,
+						modelProjection,
+					},
 				},
 				1,
 			);
 		};
-		expect(newSession(approved)).toBe(approved.resourceConfigurationHash);
-		expect(newSession(future)).toBeUndefined();
+		expect(newSession(approved, projection)).toBe(
+			approved.resourceConfigurationHash,
+		);
+		expect(newSession(future, projection)).toBeUndefined();
+		expect(newSession(approved)).toBeUndefined();
+		for (const change of [
+			{ imageRepository: "registry.example.test/other-codex" },
+			{ transport: undefined },
+		]) {
+			expect(
+				newSession(
+					approved,
+					sessionSandboxModelProjectionFixture({
+						...projectionInput,
+						...change,
+					}),
+				),
+			).toBeUndefined();
+		}
 	});
 });

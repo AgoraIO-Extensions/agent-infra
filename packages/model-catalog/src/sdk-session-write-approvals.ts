@@ -66,29 +66,33 @@ export async function readSdkSessionWriteApprovalsV1(
 		expectedSha256 !== createHash("sha256").update(bytes).digest("hex")
 	)
 		throw new Error(invalid);
-	const { schemaVersion, approvals } = JSON.parse(bytes.toString("utf8"));
-	if (
-		schemaVersion !== 1 ||
-		!Array.isArray(approvals) ||
-		approvals.length > 128
-	)
-		throw new Error(invalid);
-	const keys = new Set();
-	return approvals.map(({ binding: rawBinding, profile: rawProfile }) => {
-		const [binding] = validateStandardTemplateModelBindingsV1([rawBinding]);
-		const profile = parseWorkloadExecutionCapacityV1(rawProfile);
-		const key = JSON.stringify([
-			profile.imageDigest,
-			profile.resourceProfileRef,
-			profile.resourceConfigurationHash,
-		]);
+	try {
+		const { schemaVersion, approvals } = JSON.parse(bytes.toString("utf8"));
 		if (
-			!isCodexSdkSessionBindingV1(binding) ||
-			binding!.imageDigest !== profile.imageDigest ||
-			keys.has(key)
+			schemaVersion !== 1 ||
+			!Array.isArray(approvals) ||
+			approvals.length > 128
 		)
 			throw new Error(invalid);
-		keys.add(key);
-		return { binding: binding!, profile };
-	});
+		const keys = new Set();
+		return approvals.map(({ binding: rawBinding, profile: rawProfile }) => {
+			const [binding] = validateStandardTemplateModelBindingsV1([rawBinding]);
+			const profile = parseWorkloadExecutionCapacityV1(rawProfile);
+			const key = JSON.stringify([
+				profile.imageDigest,
+				profile.resourceProfileRef,
+				profile.resourceConfigurationHash,
+			]);
+			if (
+				!isCodexSdkSessionBindingV1(binding) ||
+				binding!.imageDigest !== profile.imageDigest ||
+				keys.has(key)
+			)
+				throw new Error(invalid);
+			keys.add(key);
+			return { binding: binding!, profile };
+		});
+	} catch {
+		throw new Error(invalid);
+	}
 }

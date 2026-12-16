@@ -51,7 +51,8 @@ import {
 export const commands = ["status", "diff", "deploy", "verify", "accept", "rollback", receiverPermissionCommand] as const;
 export type Command = (typeof commands)[number];
 export type Phase = "plan" | "apply";
-export type Inputs = { command: Command; helmCommit?: string; revision?: number; version?: string; resume?: { run: number; attempt: number } };
+type SdkWritePhase = "compatibility" | "enabled";
+export type Inputs = { command: Command; helmCommit?: string; revision?: number; version?: string; sdkWritePhase?: SdkWritePhase; resume?: { run: number; attempt: number } };
 export type Step = { name: string; exitCode: number; seconds: number; errorCodes?: string[]; stageCode?: StageCode };
 export type MigrationState = { pending: number; databaseAhead: boolean } | { unreadable: true };
 export type OfflineCheck = "executor" | "deployment-repository" | "render" | "image-bindings" | "cache-groups" | "preflight-results" | "registry" | "diff" | "approval";
@@ -204,6 +205,7 @@ export function parseInputs(env: Record<string, string | undefined>): Inputs {
 	if (helmCommit !== "" && !sha40.test(helmCommit)) throw new DeployError("DEPLOY_INPUT_INVALID", "helm_commit must be a full lowercase 40-hex commit");
 	const revision = env.DEPLOY_REVISION ?? "";
 	const version = env.DEPLOY_VERSION ?? "";
+	const sdkWritePhase = env.DEPLOY_SDK_SESSION_WRITE_PHASE || "unchanged";
 	const recovery = env.DEPLOY_RESUME ?? "";
 	if (command === receiverPermissionCommand && helmCommit)
 		throw new DeployError("DEPLOY_INPUT_INVALID", "receiver permission check accepts no deployment overrides");
@@ -212,6 +214,9 @@ export function parseInputs(env: Record<string, string | undefined>): Inputs {
 		throw new DeployError("DEPLOY_INPUT_INVALID", "resume requires deploy and the original run/attempt, with no target overrides");
 	if (version && (!/^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u.test(version) || !["diff", "deploy", "verify"].includes(command)))
 		throw new DeployError("DEPLOY_INPUT_INVALID", "version must be vX.Y.Z and is only for diff, deploy or verify");
+	if (sdkWritePhase !== "unchanged" &&
+		((sdkWritePhase !== "compatibility" && sdkWritePhase !== "enabled") || !["deploy", "diff"].includes(command) || recovery))
+		throw new DeployError("DEPLOY_INPUT_INVALID", "sdk_session_write_phase is only for deploy or diff with an explicit transition");
 	if (command === "rollback" && !/^[1-9]\d{0,8}$/u.test(revision))
 		throw new DeployError("DEPLOY_INPUT_INVALID", "rollback needs revision, a positive Helm revision number");
 	if (command !== "rollback" && revision !== "") throw new DeployError("DEPLOY_INPUT_INVALID", "revision is only for rollback");
@@ -219,6 +224,7 @@ export function parseInputs(env: Record<string, string | undefined>): Inputs {
 		command: command as Command,
 		...(helmCommit ? { helmCommit } : {}),
 		...(version ? { version } : {}),
+		...(sdkWritePhase === "unchanged" ? {} : { sdkWritePhase }),
 		...(resume ? { resume: { run: Number(resume[1]), attempt: Number(resume[2]) } } : {}),
 		...(command === "rollback" ? { revision: Number(revision) } : {}),
 	};
@@ -572,6 +578,7 @@ type Context = {
 	rollbackValues?: { current: any; target: any; failedHistory?: NonNullable<Receipt["history"]> };
 	recoveryPlatformAdmissionSha256?: string;
 	retainedSdkOriginals?: { revision: number; archiveSha256: string; sha256: string };
+	sdkWriteTransition?: { phase: SdkWritePhase; bytes?: Buffer };
 	networkEvidence?: Record<string, string | undefined>;
 	initialLogNamespace?: string;
 	lane?: ProductionLane;
@@ -959,18 +966,59 @@ async function sdkSessionRecoveryAdoptionVerifier(
 	};
 }
 
-const sdkWriteApprovalsFile = "AGENT_INFRA_SDK_SESSION_WRITE_APPROVALS_FILE";
+const sdkWriteApprovalsName = "sdk-session-write-approvals.json";
+
+function bindSdkSessionWriteValues(context: Context, phase: SdkWritePhase, bytes?: Buffer) {
+	const current = context.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE;
+	const path = join(context.work, "sdk-session-write-values.json");
+	const companion = current ? JSON.parse(readFileSync(current, "utf8")) : {};
+	const fileValue = bytes?.toString("base64") ?? "";
+	const values = {
+		...companion,
+		sessionRuntimeScheduling: {
+			...companion.sessionRuntimeScheduling,
+			sdkWritePhase: phase,
+			sdkWriteApprovalsSha256: bytes ? createHash("sha256").update(bytes).digest("hex") : "",
+		},
+		configuration: {
+			...companion.configuration,
+			api: { ...companion.configuration?.api, [sdkWriteApprovalsName]: fileValue },
+			worker: { ...companion.configuration?.worker, [sdkWriteApprovalsName]: fileValue },
+		},
+	};
+	writeFileSync(path, JSON.stringify(values), { mode: 0o400, flag: "wx" });
+	context.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE = path;
+	context.sdkWriteTransition = { phase, bytes };
+}
 
 async function prepareSdkSessionWriteApprovalInput(context: Context) {
 	const current = context.liveValues;
-	if ((!selectsAcsSessions(current) && !carriesAcsSessions(current)) ||
-		current?.sessionRuntimeScheduling?.sdkWritePhase === "enabled") return;
+	const priorPhase = current?.sessionRuntimeScheduling?.sdkWritePhase;
+	const phase = context.inputs.sdkWritePhase ?? priorPhase;
+	const scoped = selectsAcsSessions(current) || carriesAcsSessions(current);
+	if (!scoped && !phase) return;
 	try {
-		await loadAppSourceModule(context.source, "packages/model-catalog/dist/index.mjs", ["readSdkSessionWriteApprovalsV1"],
+		await loadAppSourceModule(context.source, "deploy/ack/template-validation.mjs", ["readSdkSessionWriteApprovalsV1"],
 			"DEPLOY_APP_SOURCE_UNSUPPORTED");
 	} catch {
-		// An ordinary older App may still use its existing deployment path.
-		// A manifest declaring the staged protocol must pass the same capability check.
+		if (phase) throw new DeployError("DEPLOY_APP_SOURCE_UNSUPPORTED", "the selected App lacks Session write approval support");
+		return;
+	}
+	if (!phase) {
+		if (context.inputs.command !== "verify" && current?.deploymentRelease) {
+			const deployed = validateDeploymentRelease(current.deploymentRelease);
+			const selected = validateDeploymentRelease(JSON.parse(readFileSync(context.env.AGENT_INFRA_RELEASE_FILE!, "utf8")));
+			if (deployed.manifests["templates-amd64"].images.codex?.digest !== selected.manifests["templates-amd64"].images.codex?.digest)
+				throw new DeployError("DEPLOY_SESSION_RECOVERY_WRITE_ADMISSION_UNPROVEN", "select the compatibility Session write phase for the SDK change");
+		}
+		return;
+	}
+	if (!scoped || (phase !== "compatibility" && phase !== "enabled") || (priorPhase && phase === "compatibility" && priorPhase !== phase))
+		throw new DeployError("DEPLOY_SESSION_RECOVERY_WRITE_ADMISSION_UNPROVEN", "the Session write phase is incompatible with the deployed release");
+	if (phase === "enabled") {
+		if (priorPhase !== "compatibility" && priorPhase !== "enabled")
+			throw new DeployError("DEPLOY_SESSION_RECOVERY_CAPACITY_UNPROVEN", "adopt the compatible release before enabling SDK Session writes");
+		bindSdkSessionWriteValues(context, phase);
 		return;
 	}
 	try {
@@ -987,21 +1035,19 @@ async function prepareSdkSessionWriteApprovalInput(context: Context) {
 		const manifest = releaseManifest(context, revision);
 		const kubectl = (args: string[]) => capture(context, "kubectl", ["--request-timeout=30s", "-n", namespace, ...args], { secret: true });
 		const deployment = recovery.sessionRecoveryDeployment(manifest, namespace, kubectl);
-		const phase = recovery.sdkSessionWritePhase(manifest, namespace);
-		if (!deployment || phase?.phase !== current?.sessionRuntimeScheduling?.sdkWritePhase ||
-			phase?.sha256 !== current?.sessionRuntimeScheduling?.sdkWriteApprovalsSha256)
+		const storedPhase = recovery.sdkSessionWritePhase(manifest, namespace);
+		if (!deployment || storedPhase?.phase !== priorPhase ||
+			storedPhase?.sha256 !== current?.sessionRuntimeScheduling?.sdkWriteApprovalsSha256)
 			throw new Error("SESSION_RECOVERY_WRITE_ADMISSION_DRIFT");
 		const verify = await sdkSessionRecoveryAdoptionVerifier(context);
 		const measured = recovery.storedSdkSessionRecovery(manifest, values, namespace, validateDeploymentRelease(values.deploymentRelease), verify, kubectl);
 		const binding = readCodexWorkerTemplateBindings(Buffer.from(measured.configuration.secret.data["configuration.mjs"], "base64").toString("utf8"))
 			.find(row => row.imageDigest === measured.configuration.sdkDigest);
-		if (!phase && !binding) throw new Error("SESSION_RECOVERY_WRITE_ADMISSION_DRIFT");
-		const bytes = phase?.phase === "compatibility" ? phase.bytes : JSON.stringify({
+		if (!storedPhase && !binding) throw new Error("SESSION_RECOVERY_WRITE_ADMISSION_DRIFT");
+		const bytes = storedPhase?.phase === "compatibility" ? storedPhase.bytes : Buffer.from(JSON.stringify({
 			schemaVersion: 1, approvals: [{ binding, profile: measured.capacity[deployment.session] }],
-		});
-		const path = join(context.work, "sdk-session-write-approvals.json");
-		writeFileSync(path, bytes, { mode: 0o400, flag: "wx" });
-		context.env[sdkWriteApprovalsFile] = path;
+		}));
+		bindSdkSessionWriteValues(context, phase, bytes);
 	} catch (error) {
 		logSessionRecoveryEvidenceFailure(context, error);
 		throw new DeployError("DEPLOY_SESSION_RECOVERY_CAPACITY_UNPROVEN", "could not load the approved baseline Session write bindings");
@@ -1182,7 +1228,7 @@ async function prepareDeploySessionRecovery(context: Context, manifest: string, 
 	}
 	if (phase) {
 		try {
-			await loadAppSourceModule(context.source, "packages/model-catalog/dist/index.mjs", ["readSdkSessionWriteApprovalsV1"],
+			await loadAppSourceModule(context.source, "deploy/ack/template-validation.mjs", ["readSdkSessionWriteApprovalsV1"],
 				"DEPLOY_APP_SOURCE_UNSUPPORTED");
 		} catch {
 			throw new DeployError("DEPLOY_APP_SOURCE_UNSUPPORTED", "the selected App lacks Session write approval support");
@@ -1190,9 +1236,9 @@ async function prepareDeploySessionRecovery(context: Context, manifest: string, 
 	}
 	const current = context.liveValues;
 	const priorPhase = current?.sessionRuntimeScheduling?.sdkWritePhase;
-	const writeApprovals = context.env[sdkWriteApprovalsFile];
-	if (((priorPhase === "compatibility" || (writeApprovals && context.liveSource !== context.receipt.sourceSha)) && !phase) ||
-		(phase?.phase === "compatibility" && (!writeApprovals || !phase.bytes.equals(readFileSync(writeApprovals)))) ||
+	const transition = context.sdkWriteTransition;
+	if (transition?.phase !== phase?.phase ||
+		(phase?.phase === "compatibility" && (!transition?.bytes || !phase.bytes.equals(transition.bytes))) ||
 		(phase && (!candidate?.admission?.includes("eci") || !candidate.admission.includes("acs") || candidate.agent !== "eci")))
 		throw new DeployError("DEPLOY_SESSION_RECOVERY_WRITE_ADMISSION_UNPROVEN", "the compatibility transition must retain both Session computes and its write policy");
 	protectAcsAgentSessionAdmission(context, recovery, current, candidate?.admission);
@@ -1264,8 +1310,10 @@ async function prepareDeploySessionRecovery(context: Context, manifest: string, 
 			if (phase?.phase === "enabled") {
 				if (!storedPhase || crossRelease || (storedPhase.phase === "compatibility" && context.adoptedFailedRevision))
 					throw new Error("SESSION_RECOVERY_WRITE_ADMISSION_DRIFT");
-				if (storedPhase.phase === "compatibility")
+				if (storedPhase.phase === "compatibility") {
+					recovery.confirmLiveSdkSessionRecovery(manifest, namespace, kubectl, measured.platformAdmissionSha256);
 					recovery.confirmSdkSessionWriteRollout(manifest, namespace, kubectl);
+				}
 			}
 			const atomicCapacity = phase?.phase === "compatibility" && crossRelease
 				? undefined
@@ -1759,7 +1807,6 @@ async function connect(context: Context): Promise<void> {
 	delete context.env.AGENT_INFRA_PREFLIGHT_PROTECTION_FILE;
 	delete context.env.AGENT_INFRA_PREFLIGHT_ARCHIVE_FILE;
 	delete context.env.AGENT_INFRA_RETAINED_SDK_ORIGINALS_FILE;
-	delete context.env[sdkWriteApprovalsFile];
 	delete context.env.AGENT_INFRA_PREFLIGHT_FORCE_CURRENT;
 	delete context.env.AGENT_INFRA_PREFLIGHT_FORCE_RETAINED;
 	if (readsAcceptance) {
@@ -2878,6 +2925,8 @@ async function plan(context: Context): Promise<void> {
 	const cache = command === "deploy" || command === "diff" ? await prepareProductionImageCaches(context) : undefined;
 	const preflight = ["deploy","diff","verify"].includes(command) ? await preparation(context, cache?.manifest) : undefined;
 	if (command === "diff") {
+		if (context.sdkWriteTransition)
+			await prepareDeploySessionRecovery(context, preflight!.manifest, preflight?.ready ? preflight.snapshot : undefined);
 		offlineCheck(context, "preflight-results");
 		if (preflight?.ready) {
 			context.receipt.changes = diffChanges(required(context, "diff", ["diff"]));
@@ -2898,7 +2947,7 @@ async function plan(context: Context): Promise<void> {
 		let verifyStaged = false;
 		try {
 			const phase = recovery.sdkSessionWritePhase(manifest, namespace);
-			if (phase?.phase !== declared?.sdkWritePhase || phase?.sha256 !== declared?.sdkWriteApprovalsSha256)
+			if (phase?.phase !== declared?.sdkWritePhase || phase?.sha256 !== (declared?.sdkWriteApprovalsSha256 || undefined))
 				throw new Error("SESSION_RECOVERY_WRITE_ADMISSION_DRIFT");
 			if (phase) {
 				verifyStaged = true;

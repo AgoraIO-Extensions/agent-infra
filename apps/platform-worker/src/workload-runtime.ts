@@ -513,6 +513,19 @@ export function createSessionSandboxWorkerPolicyV1(
 			)
 				return undefined;
 			try {
+				if (
+					workload.sdkSessionWriteApprovals &&
+					verified.configuration.source.kind === "standard" &&
+					verified.configuration.source.templateId === "codex" &&
+					!isDeepStrictEqual(
+						binding,
+						validateRuntimeModelProjectionV4(
+							verified.modelProjection,
+							verified.configuration,
+						).standardTemplateBinding,
+					)
+				)
+					return undefined;
 				const selected = resolveNewSessionCapacityV1(
 					capacityForBinding(workload, binding),
 					capacity.imageDigest,

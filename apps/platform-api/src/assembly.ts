@@ -513,6 +513,7 @@ export function assemblePlatformApi(
 				storage: input.evaluation.storage,
 				taskPolicy: input.taskAdmissionPolicy,
 				workspaceCheckpointProfile,
+				sdkSessionWriteApprovals: input.sdkSessionWriteApprovals,
 			}
 		: undefined;
 	const evaluationExperiments = evaluationOptions

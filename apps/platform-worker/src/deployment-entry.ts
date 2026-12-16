@@ -1408,6 +1408,7 @@ async function createPreparedOwning(
 		confirmSavedPersonalRelayKey: savedPersonalKeyConfirmation?.confirm,
 		employeeAuthority,
 		sessionSandboxReserves,
+		sdkSessionWriteApprovals: workload.sdkSessionWriteApprovals,
 		workspaceCheckpointProfile,
 	});
 	const executorStartupTimeout =

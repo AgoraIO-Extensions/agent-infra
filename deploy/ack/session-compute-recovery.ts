@@ -143,6 +143,9 @@ export function confirmSdkSessionWriteRollout(
 			mounts: container.volumeMounts?.filter((row: any) => row.mountPath === directory || row.mountPath?.startsWith(directory + "/")),
 		};
 	};
+	const mountedVolumes = (spec: any, mounts: any[]) => spec.volumes?.filter((row: any) =>
+		mounts?.some(mount => mount.name === row.name)).map((volume: any) => volume.secret ?
+			{ ...volume, secret: { defaultMode: 420, optional: false, ...volume.secret } } : volume);
 	const result = (resource: string, ...args: string[]) => JSON.parse(kubectl(["get", resource, ...args, "-o", "json"]));
 	for (const role of ["api", "worker"]) {
 		const name = `agent-infra-${role}`;
@@ -157,9 +160,7 @@ export function confirmSdkSessionWriteRollout(
 		const spec = stored.spec.template.spec;
 		const bound = binding(spec, role);
 		assert.deepEqual(binding(live.spec.template.spec, role), bound, sdkWriteDrift);
-		assert.deepEqual(live.spec.template.spec.volumes?.filter((row: any) =>
-			bound.mounts?.some((mount: any) => mount.name === row.name)), spec.volumes?.filter((row: any) =>
-			bound.mounts?.some((mount: any) => mount.name === row.name)), sdkWriteDrift);
+		assert.deepEqual(mountedVolumes(live.spec.template.spec, bound.mounts), mountedVolumes(spec, bound.mounts), sdkWriteDrift);
 		const pods = result("pods", "-l", `app.kubernetes.io/name=agent-infra,app.kubernetes.io/component=platform-${role}`).items;
 		assert(Array.isArray(pods) && pods.length === replicas && new Set(pods.map((pod: any) => pod.metadata?.uid)).size === replicas, sdkWriteDrift);
 		for (const pod of pods) {
@@ -172,8 +173,7 @@ export function confirmSdkSessionWriteRollout(
 				statuses.length === 1 && statuses[0].ready && statuses[0].state?.running && imageDigest &&
 				statuses[0].imageID?.endsWith("@" + imageDigest), sdkWriteDrift);
 			assert.deepEqual(binding(pod.spec, role), bound, sdkWriteDrift);
-			assert.deepEqual(pod.spec.volumes?.filter((row: any) => bound.mounts?.some((mount: any) => mount.name === row.name)),
-				spec.volumes?.filter((row: any) => bound.mounts?.some((mount: any) => mount.name === row.name)), sdkWriteDrift);
+			assert.deepEqual(mountedVolumes(pod.spec, bound.mounts), mountedVolumes(spec, bound.mounts), sdkWriteDrift);
 			const controller = result("replicaset", owners[0].name);
 			const parents = controller.metadata?.ownerReferences?.filter((owner: any) => owner.controller) ?? [];
 			assert(controller.metadata?.uid === owners[0].uid && controller.metadata.namespace === namespace &&

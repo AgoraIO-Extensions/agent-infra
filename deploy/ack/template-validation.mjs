@@ -12,6 +12,7 @@ import {
 	templateValidationContextV1Schema,
 	templateValidationWindowCoversV1,
 } from "../../packages/model-catalog/dist/index.mjs";
+export { readSdkSessionWriteApprovalsV1 } from "../../packages/model-catalog/dist/index.mjs";
 
 import { workloadResourceConfigurationHashV1 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
 

@@ -610,7 +610,7 @@
         "enabled": {"type": "boolean"},
         "compute": {"type": "string", "enum": ["eci", "acs"]},
         "sdkWritePhase": {"type": "string", "enum": ["compatibility", "enabled"]},
-        "sdkWriteApprovalsSha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        "sdkWriteApprovalsSha256": {"type": "string", "pattern": "^([a-f0-9]{64})?$"},
         "retainBothComputes": {"type": "boolean"},
         "manageAdmissionPolicy": {"type": "boolean"},
         "architecture": {"type": "string", "enum": ["amd64", "arm64"]},

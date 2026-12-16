@@ -27,6 +27,19 @@ it("requires the immutable approval mount when the deployment declares its diges
 		await expect(readSdkSessionWriteApprovalsV1(file, digest)).resolves.toEqual(
 			[],
 		);
+		for (const malformed of [
+			"{ synthetic-invalid-secret",
+			"null",
+			'{"schemaVersion":1,"approvals":[null]}',
+		]) {
+			await writeFile(file, malformed);
+			const sha = createHash("sha256").update(malformed).digest("hex");
+			await expect(
+				readSdkSessionWriteApprovalsV1(file, sha, "compatibility"),
+			).rejects.toMatchObject({
+				message: "SDK_SESSION_WRITE_APPROVALS_INVALID",
+			});
+		}
 	} finally {
 		await rm(dir, { recursive: true, force: true });
 	}

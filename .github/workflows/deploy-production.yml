@@ -19,6 +19,12 @@ on:
         required: false
         type: string
         default: ""
+      sdk_session_write_phase:
+        description: Deploy or diff only; staged SDK Session write admission
+        required: false
+        type: choice
+        options: [unchanged, compatibility, enabled]
+        default: unchanged
       revision:
         description: Rollback only; the target Helm revision
         required: false
@@ -133,6 +139,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           DEPLOY_VERSION: ${{ inputs.version }}
+          DEPLOY_SDK_SESSION_WRITE_PHASE: ${{ inputs.sdk_session_write_phase }}
           DEPLOY_COMMAND: ${{ inputs.command }}
           DEPLOY_HELM_COMMIT: ${{ inputs.helm_commit }}
           DEPLOY_REVISION: ${{ inputs.revision }}
@@ -249,6 +256,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           DEPLOY_VERSION: ${{ inputs.version }}
+          DEPLOY_SDK_SESSION_WRITE_PHASE: ${{ inputs.sdk_session_write_phase }}
           DEPLOY_COMMAND: ${{ inputs.command }}
           DEPLOY_HELM_COMMIT: ${{ inputs.helm_commit }}
           DEPLOY_REVISION: ${{ inputs.revision }}

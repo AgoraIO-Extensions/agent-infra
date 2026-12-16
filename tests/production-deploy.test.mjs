@@ -71,7 +71,10 @@ import {
 	restoreSecretBaseline,
 	syncSecretBaseline,
 } from "../deploy/ack/secret-baseline.ts";
-import { sdkSessionRecoveryMeasurement } from "../deploy/ack/session-compute-recovery.ts";
+import {
+	sdkSessionRecoveryMeasurement,
+	sdkSessionWritePhase,
+} from "../deploy/ack/session-compute-recovery.ts";
 import { capacityLayoutSha256 } from "../deploy/ack/template-preflight-capacity.ts";
 import { adoptTemplateValidationV2 } from "../packages/model-catalog/dist/index.mjs";
 import {
@@ -206,6 +209,13 @@ test("inputs accept only known commands, a full main commit and a rollback revis
 		parseInputs({ DEPLOY_COMMAND: "verify", DEPLOY_VERSION: "v1.2.3" }),
 		{ command: "verify", version: "v1.2.3" },
 	);
+	assert.deepEqual(
+		parseInputs({
+			DEPLOY_COMMAND: "deploy",
+			DEPLOY_SDK_SESSION_WRITE_PHASE: "compatibility",
+		}),
+		{ command: "deploy", sdkWritePhase: "compatibility" },
+	);
 	// #5509: the two publication purposes are gone; the workflow no longer passes them.
 	assert.deepEqual(
 		parseInputs({
@@ -237,6 +247,13 @@ test("inputs accept only known commands, a full main commit and a rollback revis
 		{ DEPLOY_COMMAND: "rollback", DEPLOY_REVISION: "0" },
 		{ DEPLOY_COMMAND: "rollback", DEPLOY_REVISION: "1; true" },
 		{ DEPLOY_COMMAND: "deploy", DEPLOY_REVISION: "3" },
+		{ DEPLOY_COMMAND: "verify", DEPLOY_SDK_SESSION_WRITE_PHASE: "enabled" },
+		{ DEPLOY_COMMAND: "deploy", DEPLOY_SDK_SESSION_WRITE_PHASE: "infer" },
+		{
+			DEPLOY_COMMAND: "deploy",
+			DEPLOY_SDK_SESSION_WRITE_PHASE: "enabled",
+			DEPLOY_RESUME: "47475325383/1",
+		},
 		...["latest", "v1.2", "v1.2.3-rc1", "1.2.3", "v1.2.3;true"].map(
 			(version) => ({ DEPLOY_COMMAND: "deploy", DEPLOY_VERSION: version }),
 		),
@@ -1071,6 +1088,10 @@ if (process.argv[2] && process.argv[2] !== "-") writeFileSync(process.argv[2], "
 				const { name } = resource.metadata;
 				const component = name.replace("agent-infra-", "platform-");
 				const spec = resource.spec.template.spec;
+				for (const { secret } of spec.volumes ?? []) {
+					if (secret && secret.defaultMode === undefined)
+						secret.defaultMode = 420;
+				}
 				const desired = resource.spec.replicas;
 				const container = spec.containers.find((row) => row.name === component);
 				Object.assign(resource.metadata, {
@@ -1256,7 +1277,15 @@ if (process.argv[2] && process.argv[2] !== "-") writeFileSync(process.argv[2], "
 				"zero-exports": "// app-source-fixture\n",
 				"import-failure": 'import "./app-source-absent-dependency.mjs";\n',
 			}[appSource.scripts] ??
-				names.map((name) => `export function ${name}() {}\n`).join(""),
+				[
+					...names,
+					...(appSource.sdkWriteApproval &&
+					module === "deploy/ack/template-validation.mjs"
+						? ["readSdkSessionWriteApprovalsV1"]
+						: []),
+				]
+					.map((name) => `export function ${name}() {}\n`)
+					.join(""),
 		);
 	for (const module of appSource.omit ?? [])
 		rmSync(join(appFixture, module), { recursive: true });
@@ -1943,7 +1972,7 @@ fi
 if [[ -n "$PNPM_SOURCE_INSTALL_EXIT" && "$PWD" == */deploy-executor/source && "$1" == install ]]; then exit "$PNPM_SOURCE_INSTALL_EXIT"; fi
 if [[ "${Boolean(rollbackHistory)}" == true && "$PWD" == */deploy-executor/source ]]; then
   mkdir -p packages/model-catalog/dist
-  printf '%s\n' ${JSON.stringify(`export { parseAdoptedTemplateValidationV2${appSource.sdkWriteApproval ? ", readSdkSessionWriteApprovalsV1" : ""} } from ${JSON.stringify(new URL("../packages/model-catalog/dist/index.mjs", import.meta.url).href)};`)} > packages/model-catalog/dist/index.mjs
+  printf '%s\n' ${JSON.stringify(`export { parseAdoptedTemplateValidationV2 } from ${JSON.stringify(new URL("../packages/model-catalog/dist/index.mjs", import.meta.url).href)};`)} > packages/model-catalog/dist/index.mjs
 fi
 if [[ "$CHECK_ACS_PREFLIGHT_RUNTIME" == 1 && "$PWD" == */deploy-executor/source && "$*" == *"--filter @agent-infra/agent-runtime... run build" ]]; then
   mkdir -p packages/agent-runtime/dist
@@ -6895,6 +6924,7 @@ test("the first compatibility Plan starts without a candidate approval and canno
 			const input = {
 				DEPLOY_COMMAND: "deploy",
 				DEPLOY_VERSION: release.version,
+				...(sdkWritePhase && { DEPLOY_SDK_SESSION_WRITE_PHASE: sdkWritePhase }),
 			};
 			const status = check.run("plan", input);
 			assert.equal(status, failure ? 1 : 0, check.receipt().error);
@@ -6939,7 +6969,14 @@ test("compatibility and enablement bind adoption and atomic recovery to the actu
 	for (const [name, next, atomicFailure, unhealthy] of [
 		["compatibility adopted", compatibility, false, false],
 		["compatibility failed", compatibility, true, false],
-		["mixed Worker rollout blocks enablement", enabled, false, true],
+		["mixed Worker rollout blocks enablement", enabled, false, "mixed-worker"],
+		["API mount mode drift blocks enablement", enabled, false, "api-mode"],
+		[
+			"mounted Worker capacity drift blocks enablement",
+			enabled,
+			false,
+			"capacity",
+		],
 		["enabled adopted", enabled, false, false],
 		["enabled failed", enabled, true, false],
 	]) {
@@ -6972,17 +7009,45 @@ test("compatibility and enablement bind adoption and atomic recovery to the actu
 			const input = {
 				DEPLOY_COMMAND: "deploy",
 				DEPLOY_VERSION: compatibleRecoveryRelease.version,
+				DEPLOY_SDK_SESSION_WRITE_PHASE:
+					next.values.sessionRuntimeScheduling.sdkWritePhase,
 			};
 			if (unhealthy) {
-				const podFile = join(check.root, "active-pods-platform-worker.json");
-				const workers = JSON.parse(readFileSync(podFile, "utf8"));
-				const worker = workers.items[0].spec.containers.find(
-					(row) => row.name === "platform-worker",
-				);
-				worker.env = worker.env.filter(
-					(row) => row.name !== "AGENT_INFRA_SDK_SESSION_WRITE_PHASE",
-				);
-				writeFileSync(podFile, JSON.stringify(workers));
+				if (unhealthy === "capacity") {
+					const workerSecret = parseAllDocuments(baseline.manifest)
+						.map((document) => document.toJSON())
+						.find((row) => row.data?.["execution-capacity-profiles.json"]);
+					const path = join(
+						check.root,
+						`active-secret-${workerSecret.metadata.name}.json`,
+					);
+					const live = JSON.parse(readFileSync(path, "utf8"));
+					live.data["execution-capacity-profiles.json"] =
+						Buffer.from("{}").toString("base64");
+					writeFileSync(path, JSON.stringify(live));
+				} else if (unhealthy === "api-mode") {
+					const path = join(check.root, "active-pods-platform-api.json");
+					const pods = JSON.parse(readFileSync(path, "utf8"));
+					const { volumes, containers } = pods.items[0].spec;
+					const mount = containers
+						.find(({ name }) => name === "platform-api")
+						.volumeMounts.find(
+							({ mountPath }) => mountPath === "/app/deployment",
+						);
+					volumes.find(({ name }) => name === mount.name).secret.defaultMode =
+						511;
+					writeFileSync(path, JSON.stringify(pods));
+				} else {
+					const podFile = join(check.root, "active-pods-platform-worker.json");
+					const workers = JSON.parse(readFileSync(podFile, "utf8"));
+					const worker = workers.items[0].spec.containers.find(
+						(row) => row.name === "platform-worker",
+					);
+					worker.env = worker.env.filter(
+						(row) => row.name !== "AGENT_INFRA_SDK_SESSION_WRITE_PHASE",
+					);
+					writeFileSync(podFile, JSON.stringify(workers));
+				}
 				assert.equal(check.run("plan", input), 1, check.receipt().error);
 				assert.match(
 					check.receipt().error,
@@ -6994,6 +7059,45 @@ test("compatibility and enablement bind adoption and atomic recovery to the actu
 				return;
 			}
 			assert.equal(check.run("plan", input), 0, check.receipt().error);
+			const finalOverlay = JSON.parse(
+				readFileSync(
+					join(
+						check.root,
+						"temp",
+						"deploy-executor",
+						"sdk-session-write-values.json",
+					),
+					"utf8",
+				),
+			);
+			const expectedPhase = next.values.sessionRuntimeScheduling.sdkWritePhase;
+			assert.equal(
+				finalOverlay.sessionRuntimeScheduling.sdkWritePhase,
+				expectedPhase,
+			);
+			const approvalKey = "sdk-session-write-approvals.json";
+			const compatibilityValues = {
+				agentVersion: "1.0.0",
+				sessionRuntimeScheduling: {
+					sdkWritePhase: "compatibility",
+					sdkWriteApprovalsSha256:
+						compatibility.values.sessionRuntimeScheduling
+							.sdkWriteApprovalsSha256,
+				},
+				configuration: compatibility.values.configuration,
+			};
+			const rendered = renderAckChart(compatibilityValues, "agent-infra", [
+				finalOverlay,
+			]);
+			assert.equal(rendered.status, 0, rendered.stderr);
+			const mounted = sdkSessionWritePhase(rendered.stdout, "agent-infra");
+			assert.equal(mounted?.phase, expectedPhase);
+			const approvalsFile = finalOverlay.configuration.api[approvalKey];
+			if (expectedPhase === "enabled") {
+				assert.equal(approvalsFile, "");
+				assert.equal(finalOverlay.configuration.worker[approvalKey], "");
+			} else
+				assert.deepEqual(mounted?.bytes, Buffer.from(approvalsFile, "base64"));
 			const plan = check.uploadAdministratorPlan();
 			const identity = releaseIdentity(check);
 			const recovery = check.receipt().sessionRecovery.binding;
