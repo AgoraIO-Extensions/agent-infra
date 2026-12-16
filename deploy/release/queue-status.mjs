@@ -393,10 +393,14 @@ export function targetStatus(target, { api = github, logs = (id) => ghText(`acti
 	if (lastEffective?.conclusion === "failure") {
 		failurePages = attemptJobs(lastEffective, api);
 		failure = { run: lastEffective.id, attempt: lastEffective.run_attempt, ...failureDetail(failurePages, logs) };
+		if (target === "production" && Date.parse(lastEffective.run_started_at) <= Date.parse(lastEffective.updated_at)) {
+			failure.startedAt = lastEffective.run_started_at;
+			failure.endedAt = lastEffective.updated_at;
+		}
 		const register = `state.mjs blocker open deploy-${target} --agent releaser`;
 		const issueRegistration = `带 Issue 的派单用 \`${register} --issue <派单 Issue>\` 登记。`;
 		const registration = target === "production"
-			? `${issueRegistration} 无 Issue 的 Daily 派单按 release 第 2 步用 \`${register}\` 登记。生产登记加 \`--failure-attempt ${failure.run}/${failure.attempt}\`。生产发版仍须有 Daily 生产发版派单或写明原因的紧急修复派单。`
+			? `${issueRegistration} 无 Issue 的 Daily 派单按 release 第 2 步用 \`${register}\` 登记。生产登记核对 attempt ${failure.run}/${failure.attempt} 的实际时段及现有登记。生产发版仍须有 Daily 生产发版派单或写明原因的紧急修复派单。`
 			: issueRegistration;
 		add(
 			"chain-failed",

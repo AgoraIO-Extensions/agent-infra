@@ -35,7 +35,10 @@ node scripts/dev-agents/state.mjs blocker list
   `state.mjs log <issue> "等待 <目标> 下一次部署" --agent releaser`，交回主会话。
 - `chain-failed`：先检查第 3 步是否已为同一失败 attempt 记录输入修正。已有有效结论、且本次派单允许写生产时，按第 4 步重新判断。
   其余情况执行 `state.mjs blocker open deploy-<目标> --agent releaser --issue <派你来的 Issue>`，由巡检通知派你的主会话。
-  生产登记时加 `--failure-attempt <当前 run>/<当前 attempt>`，以完整队列里的 `failure` 为准。同一失败沿用结论，新失败由本次接手。
+  生产按完整队列的 `failure` 登记，加 `--failure-attempt <run>/<attempt> --failure-window <startedAt>/<endedAt>`。
+  已有记录时从 `blocker list` 取本次核对的 `registration`，加 `--expect-registration <登记标识>`。
+  同一失败沿用结论。只有确认另一次失败的实际执行开始晚于原失败结束时才接手。旧记录缺时段时先查该次原生 attempt，
+  用原编号、时段和登记标识补齐。时段不明或登记已变化时重新读回。
   返回 `investigate: false` 时沿用现有排查，登记后交回。首次接手时进入第 3 步。
 - 派单是「Daily 生产发版 <提交>」：生产为 `idle` 时进入第 4 步，为该提交发版或续做。派单是「Daily 排查生产部署链」：进入第 3 步记录结论并交回。
   Daily 派单没有 Issue，登记 `deploy-production` 卡点时不带 `--issue`。
@@ -53,11 +56,11 @@ node scripts/dev-agents/state.mjs blocker list
 2. 按原因处理：
    - 输入问题（版本、Helm 提交、镜像未同步）：修正输入后按原派单范围处理。生产 `deploy` 的首个 attempt 仅 Plan 失败、
      且同一 attempt 的完整 jobs 证明后续 job 全部跳过时，沿用现有 `deploy-production` 卡点记录结论。
-     执行 `node scripts/dev-agents/state.mjs blocker update deploy-production located --failure-attempt <run>/<attempt> --conclusion "已修正生产 Plan <run>/<attempt> <完整目标 SHA>。<原因和实际修正>"`。
+     执行 `node scripts/dev-agents/state.mjs blocker update deploy-production located --failure-attempt <run>/<attempt> --expect-registration <登记标识> --conclusion "已修正生产 Plan <run>/<attempt> <完整目标 SHA>。<原因和实际修正>"`。
      SHA 使用原派单冻结的合法候选，兼容已采用时使用同一 App。写权限按第 2 步核对。允许发版的派单回到第 4 步取得新的独立 Verify。
    - 需要改代码：交回主会话，写明错误码、失败位置和建议，由主会话派实现 Agent；
    - 需要人（凭据、权限、外部系统）：`state.mjs blocker update deploy-<目标> waiting --conclusion "<原因>"`，生产加同一
-     `--failure-attempt <run>/<attempt>`，交回主会话。
+     `--failure-attempt <run>/<attempt> --expect-registration <登记标识>`，交回主会话。
    - 卡在部署目标以外的资源或入口：另登记一个带等待条件的卡点（`--wait`，见 deliver 第 5 步），交回主会话。
 3. 预检或审批类错误：只有能指出被挡住的 AC、现行规定或权限边界时才算卡点；不是这样的条件，沿原路径继续部署。
 4. 同一个错误码连续失败两次就停止重试，写结论后交回。
@@ -165,6 +168,9 @@ node deploy/release/production-release.ts <冻结完整提交> <生产 Verify �
    生产按第 1 步回读。仍缺提交的 Issue 继续等待，已覆盖且未关闭的现场 Issue 记为
    `state.mjs set <issue> waiting="验收 <目标>" --agent releaser`，已关闭的现场 AC 由 Daily 验收会话处理。
 2. 已解除的卡点执行 `state.mjs blocker update deploy-<目标> resolved --conclusion "<运行编号> 成功"`。
+   生产先复读完整队列，确认实际采用成功的 deploy 在当前失败结束后另起，且写入队列无在途项。用当次核对的失败 run、attempt
+   和登记标识，加 `--failure-attempt <run>/<attempt> --expect-registration <登记标识> --success-started-at <成功 deploy 的 startedAt>`。
+   成功来源以该次受保护回执和队列里的实际 attempt 为准。时段不明或登记已变化时复读，保留较新的失败排查。
 3. 生产部署或回滚后，按[通知用户本人](../../../docs/agents/development-harness.md#通知用户本人)发送版本号、运行编号与覆盖的 Issue。
    交回主会话时附发送结果。
 

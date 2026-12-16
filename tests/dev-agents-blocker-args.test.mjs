@@ -20,51 +20,62 @@ const files = (run) => {
 
 const event = ["--wait", "event", "--conclusion", "生产出现符合条件的样本"];
 
-test("the production blocker command binds updates to the named failure", () => {
+test("the production blocker command preserves the diagnosis after a stale write", () => {
 	const run = harness();
 	try {
-		const open = (...args) =>
-			JSON.parse(
-				run.state(
-					"blocker",
-					"open",
-					"deploy-production",
-					"--agent",
-					"releaser",
-					"--failure-attempt",
-					...args,
-				),
-			);
-		assert.equal(open("103/1").investigate, true);
+		const key = "deploy-production";
+		const open = (attempt, timing, registration) => [
+			"blocker",
+			"open",
+			key,
+			"--agent",
+			"releaser",
+			"--failure-attempt",
+			attempt,
+			"--failure-window",
+			timing,
+			...(registration ? ["--expect-registration", registration] : []),
+		];
+		const oldWindow = "2026-12-02T00:00:10Z/2026-12-02T00:00:11Z";
+		const newWindow = "2026-12-02T00:00:20Z/2026-12-02T00:00:21Z";
+		const old = JSON.parse(run.state(...open("100/1", oldWindow))).record;
+		const current = JSON.parse(
+			run.state(...open("103/1", newWindow, old.registration)),
+		).record;
 		run.state(
 			"blocker",
 			"update",
-			"deploy-production",
+			key,
 			"located",
 			"--failure-attempt",
 			"103/1",
+			"--expect-registration",
+			current.registration,
 			"--conclusion",
-			"输入已复核",
+			"当前输入已复核",
 		);
-		assert.equal(open("103/1").investigate, false);
-		assert.equal(open("100/2").investigate, true);
+		assert.equal(
+			JSON.parse(run.state(...open("103/1", newWindow))).investigate,
+			false,
+		);
+		assert.match(
+			run.rejects(...open("100/1", oldWindow, old.registration)),
+			/STATE_BLOCKER_REGISTRATION_CHANGED/,
+		);
 		assert.match(
 			run.rejects(
 				"blocker",
 				"update",
-				"deploy-production",
-				"located",
-				"--failure-attempt",
-				"103/1",
+				key,
+				"resolved",
 				"--conclusion",
-				"旧 attempt",
+				"旧运行成功",
 			),
-			/STATE_FAILURE_ATTEMPT_CHANGED/,
+			/STATE_BLOCKER_REGISTRATION_CHANGED/,
 		);
-		assert.equal(
-			JSON.parse(run.state("blocker", "list"))[0].failureAttempt,
-			"100/2",
-		);
+		const actual = JSON.parse(run.state("blocker", "list"))[0];
+		assert.equal(actual.failureAttempt, "103/1");
+		assert.equal(actual.conclusion, "当前输入已复核");
 	} finally {
 		run.close();
 	}

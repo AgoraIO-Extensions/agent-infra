@@ -26,6 +26,7 @@ import {
 	addNotice,
 	codexQueued,
 	consumeWake,
+	listBlockers,
 	logIssue,
 	NOTICE_WAKE_PREFIX,
 	notifyOwner,
@@ -148,35 +149,130 @@ test("a blocker has one investigator until it expires or resolves", () =>
 		);
 	}));
 
-test("a production blocker hands a different failed attempt to its own investigator", () =>
+test("production blocker mutations use execution order and the observed registration", () =>
 	withDir((dir) => {
-		const open = (failureAttempt, issue, now) =>
-			openBlocker("deploy-production", {
+		const key = "deploy-production";
+		const stamp = (second) => `2026-12-02T00:00:${second}Z`;
+		const now = at(stamp(40));
+		const open = (failureAttempt, start, end, expectRegistration, issue) =>
+			openBlocker(key, {
+				dir,
 				agent: "releaser",
+				failureAttempt,
+				now,
 				issue,
-				dir,
-				now: at(now),
-				failureAttempt,
+				failureWindow: `${stamp(start)}/${stamp(end)}`,
+				expectRegistration,
 			});
-		assert.equal(open("103/1", 1, "2026-12-02T00:00:00Z").investigate, true);
-		const update = (failureAttempt) =>
-			updateBlocker("deploy-production", {
+		const locate = (failureAttempt, expectRegistration, conclusion) =>
+			updateBlocker(key, {
+				dir,
+				now,
 				status: "located",
-				dir,
 				failureAttempt,
-				conclusion: `已修正生产 Plan ${failureAttempt} ${"a".repeat(40)}。输入已复核`,
+				expectRegistration,
+				conclusion,
 			});
-		update("103/1");
-		assert.equal(open("103/1", 1, "2026-12-02T00:05:00Z").investigate, false);
-		const next = open("100/2", 2, "2026-12-02T00:06:00Z");
-		assert.equal(next.investigate, true);
-		assert.equal(next.record.conclusion, "");
-		assert.deepEqual(next.record.waiting, [1, 2]);
-		assert.throws(() => update("103/1"), /STATE_FAILURE_ATTEMPT_CHANGED/);
-		update("100/2");
-		const wake = open("100/2", 2, "2026-12-03T00:00:00Z");
-		assert.equal(wake.investigate, false);
-		assert.equal(wake.record.status, "located");
+		const old = open("100/1", 10, 11, undefined, 1).record;
+		const current = open("103/1", 20, 21, old.registration, 2).record;
+		assert.deepEqual(current.waiting, [1, 2]);
+		const located = locate("103/1", current.registration, "已复核 103/1");
+		assert.equal(open("103/1", 20, 21).investigate, false);
+		assert.throws(
+			() => open("100/1", 10, 11, old.registration),
+			/STATE_BLOCKER_REGISTRATION_CHANGED/,
+		);
+		assert.throws(
+			() => open("100/1", 10, 11, located.registration),
+			/STATE_FAILURE_ORDER_UNPROVEN/,
+		);
+		assert.throws(
+			() => open("104/1", 21, 25, located.registration),
+			/STATE_FAILURE_ORDER_UNPROVEN/,
+		);
+		assert.throws(
+			() =>
+				updateBlocker(key, {
+					dir,
+					now,
+					status: "resolved",
+					conclusion: "101 成功",
+				}),
+			/STATE_BLOCKER_REGISTRATION_CHANGED/,
+		);
+		assert.throws(
+			() =>
+				updateBlocker(key, {
+					dir,
+					now,
+					status: "resolved",
+					failureAttempt: "103/1",
+					expectRegistration: located.registration,
+					successStartedAt: stamp(15),
+				}),
+			/STATE_FAILURE_ORDER_UNPROVEN/,
+		);
+		assert.equal(
+			locate("103/1", located.registration, "已复核当天候选").status,
+			"located",
+		);
+		assert.throws(
+			() => locate("103/1", located.registration, "旧结论"),
+			/STATE_BLOCKER_REGISTRATION_CHANGED/,
+		);
+		const latest = listBlockers({ dir })[0];
+		assert.equal(latest.conclusion, "已复核当天候选");
+		assert.equal(
+			updateBlocker(key, {
+				dir,
+				now,
+				status: "resolved",
+				expect: { registration: located.registration },
+				successStartedAt: stamp(28),
+			}),
+			null,
+		);
+		const rerun = open("100/2", 30, 35, latest.registration);
+		assert.equal(rerun.investigate, true);
+		assert.equal(rerun.record.failureAttempt, "100/2");
+		assert.equal(
+			updateBlocker(key, {
+				dir,
+				now,
+				status: "resolved",
+				failureAttempt: "100/2",
+				expectRegistration: rerun.record.registration,
+				successStartedAt: stamp(36),
+			}).status,
+			"resolved",
+		);
+	}));
+
+test("reading the original attempt can add timing to an existing diagnosis", () =>
+	withDir((dir) => {
+		const key = "deploy-production";
+		const now = at("2026-12-02T00:00:30Z");
+		openBlocker(key, { dir, now, agent: "releaser", issue: 1 });
+		updateBlocker(key, {
+			dir,
+			now,
+			status: "located",
+			conclusion: `已修正生产 Plan 103/1 ${"a".repeat(40)}。输入已复核`,
+		});
+		const [legacy] = listBlockers({ dir });
+		const loaded = openBlocker(key, {
+			dir,
+			now,
+			agent: "releaser",
+			failureAttempt: "103/1",
+			expectRegistration: legacy.registration,
+			failureWindow: "2026-12-02T00:00:10Z/2026-12-02T00:00:12Z",
+		});
+		assert.equal(loaded.investigate, false);
+		assert.equal(loaded.record.status, "located");
+		assert.equal(loaded.record.conclusion, legacy.conclusion);
+		assert.deepEqual(loaded.record.waiting, [1]);
+		assert.notEqual(loaded.record.registration, legacy.registration);
 	}));
 
 test("the task card lists owned Issues and the blockers they wait on", () =>

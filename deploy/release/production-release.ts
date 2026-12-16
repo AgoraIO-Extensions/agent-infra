@@ -226,6 +226,7 @@ function correctedSource(queue: Queue, blockers: typeof listBlockers): string | 
 	const blocker = blockers().find(record => record.key === "deploy-production");
 	if (blocker?.status !== "located" || blocker.investigator !== "releaser" ||
 		(blocker.failureAttempt !== undefined && blocker.failureAttempt !== `${failure.run}/${failure.attempt}`) ||
+		(blocker.failureWindow !== undefined && blocker.failureWindow !== `${failure.startedAt}/${failure.endedAt}`) ||
 		!(Date.parse(blocker.updatedAt) > Date.parse(failure.beforeApply.endedAt))) return;
 	const corrected = /^已修正生产 Plan ([1-9]\d*)\/([1-9]\d*) ([0-9a-f]{40})。\s*\S/u.exec(blocker.conclusion ?? "");
 	if (corrected?.[1] === String(failure.run) && corrected[2] === String(failure.attempt)) return corrected[3];

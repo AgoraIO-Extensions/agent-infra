@@ -759,14 +759,19 @@ test("production release reconciles a confirmed failed Plan and chronological ad
 			dir,
 			agent: "releaser",
 			now: new Date(timestamp(11)),
+			failureAttempt: "103/1",
+			failureWindow: `${timestamp(9)}/${timestamp(10)}`,
 		});
 		return {
+			dir,
 			read: () => listBlockers({ dir }),
 			locate(conclusion) {
 				updateBlocker("deploy-production", {
 					dir,
 					status: "located",
 					now: new Date(timestamp(12)),
+					failureAttempt: "103/1",
+					expectRegistration: listBlockers({ dir })[0].registration,
 					conclusion,
 				});
 			},
@@ -789,6 +794,26 @@ test("production release reconciles a confirmed failed Plan and chronological ad
 			blocker.locate(`已修正生产 Plan 103/2 ${source}。合成候选已修正`);
 			assert.equal((await read()).action, "investigate");
 			blocker.locate(`已修正生产 Plan 103/1 ${source}。合成候选已修正`);
+			assert.throws(
+				() =>
+					openBlocker("deploy-production", {
+						dir: blocker.dir,
+						agent: "releaser",
+						failureAttempt: "100/1",
+						failureWindow: `${timestamp(1)}/${timestamp(2)}`,
+						expectRegistration: blocker.read()[0].registration,
+					}),
+				/STATE_FAILURE_ORDER_UNPROVEN/,
+			);
+			assert.throws(
+				() =>
+					updateBlocker("deploy-production", {
+						dir: blocker.dir,
+						status: "resolved",
+						conclusion: "101 成功",
+					}),
+				/STATE_BLOCKER_REGISTRATION_CHANGED/,
+			);
 			assert.equal((await read()).phase, "compatibility");
 			fixture.verify.run_started_at = timestamp(10);
 			assert.equal((await read()).action, "wait");
