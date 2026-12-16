@@ -1,9 +1,8 @@
 import { spawnSync } from "node:child_process";
 import { resolve } from "node:path";
-import { renderProductionImageMarkers } from "./production-image-markers.ts";
+import { renderProductionConfiguration, type ProductionConfigurationTemplates } from "./production-configuration.ts";
 import { deriveImageBindings, releaseImageDigests } from "./release-image-bindings.ts";
 
-type Modules = { api: Uint8Array; worker: Uint8Array };
 type HelmInputs = {
 	executable: string;
 	chart: string;
@@ -14,35 +13,14 @@ type HelmInputs = {
 	valuesFiles: readonly string[];
 };
 type ComparisonInputs = {
-	historical: Modules & { manifest: Uint8Array };
+	historical: ProductionConfigurationTemplates & { manifest: Uint8Array };
 	adoptedBindings: Uint8Array;
 	releaseManifests: Parameters<typeof releaseImageDigests>[0];
-	templates: Modules;
+	templates: ProductionConfigurationTemplates;
 	helm: HelmInputs;
 };
 
-function renderModule(
-	role: keyof Modules,
-	bytes: Uint8Array,
-	pins: Parameters<typeof renderProductionImageMarkers>[2],
-): Buffer {
-	let text: string;
-	try {
-		text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
-	} catch {
-		throw new Error("PRODUCTION_RENDER_TEMPLATE_INVALID");
-	}
-	if (!text.includes("@@IMAGE_")) throw new Error("PRODUCTION_RENDER_TEMPLATE_INVALID");
-	return Buffer.from(renderProductionImageMarkers(text, role, pins));
-}
-
-function renderManifest(helm: HelmInputs, modules: { api: Buffer; worker: Buffer }): Buffer {
-	const moduleValues = {
-		configuration: {
-			api: { "configuration.mjs": modules.api.toString("base64") },
-			worker: { "configuration.mjs": modules.worker.toString("base64") },
-		},
-	};
+function renderManifest(helm: HelmInputs, moduleValues: ReturnType<typeof renderProductionConfiguration>): Buffer {
 	const args = [
 		"template",
 		"--dry-run=client",
@@ -86,13 +64,12 @@ export function compareProductionRendering({
 	helm,
 }: ComparisonInputs) {
 	const { bytes } = deriveImageBindings(adoptedBindings, releaseImageDigests(releaseManifests));
-	const pins = JSON.parse(bytes.toString());
-	const api = renderModule("api", templates.api, pins);
-	const worker = renderModule("worker", templates.worker, pins);
-	const manifest = renderManifest(helm, { api, worker });
+	const moduleValues = renderProductionConfiguration(templates, bytes);
+	const { api, worker } = moduleValues.configuration;
+	const manifest = renderManifest(helm, moduleValues);
 	return {
-		api: compareBytes(api, historical.api),
-		worker: compareBytes(worker, historical.worker),
+		api: compareBytes(Buffer.from(api["configuration.mjs"], "base64"), historical.api),
+		worker: compareBytes(Buffer.from(worker["configuration.mjs"], "base64"), historical.worker),
 		manifest: compareBytes(manifest, historical.manifest),
 	};
 }

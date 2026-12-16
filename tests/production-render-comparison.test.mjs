@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { renderProductionConfiguration } from "../deploy/ack/production-configuration.ts";
 import { compareProductionRendering } from "../deploy/ack/production-render-comparison.ts";
 
 const previous = `sha256:${"a".repeat(64)}`;
@@ -74,7 +75,7 @@ function fixture(t) {
 	);
 	writeFileSync(
 		commonValues,
-		"configuration:\n  enabled: true\n  api:\n    example.txt: c2hhcmVkCg==\n",
+		"replicas:\n  api: 3\nconfiguration:\n  enabled: true\n  api:\n    example.txt: c2hhcmVkCg==\n  worker:\n    worker-note.txt: c2hhcmVkCg==\n",
 	);
 	const helm = {
 		executable: "helm",
@@ -118,6 +119,84 @@ function fixture(t) {
 
 	return { helm, captureHistorical };
 }
+
+test("a registered release renders its selected API and Worker bytes into the existing Helm values", (t) => {
+	const { helm, captureHistorical } = fixture(t);
+	const historical = captureHistorical({
+		api: Buffer.from(
+			`/* API 配置 */\r\nexport const rows = [{"templateId":"codex","imageDigest":"${previous}"},];\r\n`,
+		),
+		worker: Buffer.from(
+			`export const image = '${previous}';\nexport const rows = [{"imageDigest":"${previous}","templateId":"codex"},];\n`,
+		),
+	});
+	const configuration = renderProductionConfiguration(
+		templates,
+		adoptedBindings,
+	);
+	assert.deepEqual(configuration, {
+		configuration: {
+			api: { "configuration.mjs": historical.api.toString("base64") },
+			worker: { "configuration.mjs": historical.worker.toString("base64") },
+		},
+	});
+	const rendered = execFileSync(
+		helm.executable,
+		[
+			"template",
+			helm.release,
+			helm.chart,
+			"--namespace",
+			helm.namespace,
+			"--kube-version",
+			helm.kubeVersion,
+			...helm.valuesFiles.flatMap((file) => ["-f", file]),
+			"-f",
+			"-",
+		],
+		{ input: JSON.stringify(configuration) },
+	);
+	assert.ok(rendered.includes("example.txt"));
+	assert.ok(rendered.includes("worker-note.txt"));
+	assert.match(rendered.toString(), /^ {2}replicas: 3$/mu);
+	assert.deepEqual(rendered, historical.manifest);
+});
+
+test("unusable selected bindings stop configuration rendering with fixed errors", () => {
+	assert.throws(
+		() =>
+			renderProductionConfiguration(
+				templates,
+				Buffer.from("invalid selected binding"),
+			),
+		{ message: "PRODUCTION_RENDER_SELECTED_BINDINGS_INVALID" },
+	);
+	const invalid = JSON.parse(adoptedBindings.toString());
+	delete invalid.digests.WORKER;
+	assert.throws(
+		() =>
+			renderProductionConfiguration(
+				templates,
+				Buffer.from(JSON.stringify(invalid)),
+			),
+		{ message: "IMAGE_BINDING_DIGEST_INVALID" },
+	);
+});
+
+test("invalid selected binding rows cannot be inserted into a configuration module", () => {
+	for (const row of [null, { templateId: "codex", imageDigest: "latest" }]) {
+		const selected = JSON.parse(adoptedBindings.toString());
+		selected.bindings.worker[0] = row;
+		assert.throws(
+			() =>
+				renderProductionConfiguration(
+					templates,
+					Buffer.from(JSON.stringify(selected)),
+				),
+			{ message: "IMAGE_TEMPLATE_BINDINGS_INVALID" },
+		);
+	}
+});
 
 test("independently derived production modules and full Helm stdout match the hand-written bytes", (t) => {
 	const { helm, captureHistorical } = fixture(t);
