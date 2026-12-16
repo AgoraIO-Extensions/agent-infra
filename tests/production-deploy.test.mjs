@@ -31,6 +31,7 @@ import { fileURLToPath } from "node:url";
 import { brotliCompressSync, gunzipSync, gzipSync } from "node:zlib";
 import { parseAllDocuments } from "yaml";
 import { appSourceExports } from "../deploy/ack/app-executor.ts";
+import { readCodexWorkerTemplateBindings } from "../deploy/ack/configuration-source-preflight.ts";
 import { execCredential } from "../deploy/ack/github-oidc-credential.ts";
 import {
 	measurementAttemptLimit,
@@ -59,6 +60,10 @@ import {
 	usesProductionWriteQueue,
 } from "../deploy/ack/production-deploy.ts";
 import { templatePreflightExpectedReply } from "../deploy/ack/production-template-measurement.ts";
+import {
+	assertRetainedSdkCapacityMount,
+	retainedSdkCapacityPlan,
+} from "../deploy/ack/retained-sdk-capacity.ts";
 import { templateReleaseBytes } from "../deploy/ack/retained-template-releases.ts";
 import {
 	baselineFiles,
@@ -5725,6 +5730,7 @@ function sessionHistorySnapshot(
 		retainedNative = [],
 		retainedPi = [],
 		carried = [],
+		additionalWorkerDigests = [],
 		wrapCapacityReceipt = (receipt) => receipt,
 	} = {},
 ) {
@@ -5893,20 +5899,21 @@ function sessionHistorySnapshot(
 	const workerConfiguration = {
 		"configuration.mjs": Buffer.from(
 			`const templateModelBindings = ${JSON.stringify(
-				profiles
-					.filter(
-						(profile, index) =>
-							profiles.findIndex(
-								(entry) => entry.imageDigest === profile.imageDigest,
-							) === index,
-					)
-					.map(({ imageDigest }) => ({
-						templateId: retainedPi.includes(imageDigest) ? "pi" : "codex",
-						imageDigest,
-						...(!retainedNative.includes(imageDigest) && {
-							transport: "paseo-sdk-pod",
-						}),
-					})),
+				[
+					...new Set([
+						...profiles.map((profile) => profile.imageDigest),
+						...additionalWorkerDigests,
+					]),
+				].map((imageDigest) => ({
+					templateId: retainedPi.includes(imageDigest) ? "pi" : "codex",
+					imageDigest,
+					imageRepository: manifests["templates-amd64"].images.codex.repository,
+					driver: "codex",
+					protocol: "openai-responses-v1",
+					...(!retainedNative.includes(imageDigest) && {
+						transport: "paseo-sdk-pod",
+					}),
+				})),
 			)}; export const workloadInput = { templateModelBindings };`,
 		).toString("base64"),
 		"session-capacity.json": base64Json(policy),
@@ -6496,6 +6503,154 @@ const previousRecoveryRelease = {
 	codexDigest:
 		"sha256:b3a84b408b9c61fc194c3e9748901ddb19032401c12ef622da5eca8b9607c8ae",
 };
+
+function checkSessionRecoveryCapacityMount({ manifest, values }) {
+	const release = values.deploymentRelease;
+	const worker = values.configuration.worker;
+	const workerBindings = readCodexWorkerTemplateBindings(
+		Buffer.from(worker["configuration.mjs"], "base64").toString("utf8"),
+	);
+	const codex = release.manifests["templates-amd64"].images.codex;
+	const releaseBinding = workerBindings.find(
+		(binding) => binding.imageDigest === codex.digest,
+	);
+	const retainedTemplates = workerBindings.filter(
+		(binding) => binding !== releaseBinding,
+	);
+	const plan = retainedSdkCapacityPlan({
+		manifest,
+		namespace: "agent-infra",
+		release,
+		releaseBinding,
+		workerBindings,
+		registry: {
+			currentTemplates: { codex },
+			retainedTemplates,
+			requiredRetainedTemplates: retainedTemplates,
+		},
+		declaration: Buffer.from(worker["session-capacity.json"], "base64"),
+	});
+	assert.ok(plan);
+	const [archive] = JSON.parse(
+		gunzipSync(Buffer.from(values.deploymentPreflightResults, "base64")),
+	);
+	assertRetainedSdkCapacityMount(
+		plan,
+		manifest,
+		(hash) => {
+			const evidence = archive.files[`evidence/capacity/${hash}.json`];
+			return evidence && Buffer.from(evidence, "base64");
+		},
+		Buffer.from(
+			archive.files["worker/execution-capacity-profiles.json"],
+			"base64",
+		),
+	);
+}
+
+test("the frozen releases require an archive that satisfies both production Plan and the Worker mount", async (t) => {
+	const previous = sessionHistorySnapshot("acs", previousRecoveryRelease);
+	const candidate = sessionHistorySnapshot("eci", candidateRecoveryRelease);
+	const localCandidate = sessionHistorySnapshot("eci", {
+		...candidateRecoveryRelease,
+		retained: [previousRecoveryRelease.codexDigest],
+	});
+	const historicalWithCandidateOriginal = sessionHistorySnapshot("acs", {
+		...previousRecoveryRelease,
+		carried: [candidate],
+	});
+	for (const [name, baseline, next, planStatus, oldMount, nextMount] of [
+		[
+			"no historical candidate approval",
+			sessionHistorySnapshot("acs", {
+				...previousRecoveryRelease,
+				additionalWorkerDigests: [candidateRecoveryRelease.codexDigest],
+			}),
+			localCandidate,
+			1,
+			false,
+			true,
+		],
+		[
+			"reciprocal original approvals",
+			historicalWithCandidateOriginal,
+			sessionHistorySnapshot("eci", {
+				...candidateRecoveryRelease,
+				carried: [previous],
+			}),
+			0,
+			false,
+			false,
+		],
+		[
+			"local measurements on both releases",
+			sessionHistorySnapshot("acs", {
+				...previousRecoveryRelease,
+				retained: [candidateRecoveryRelease.codexDigest],
+			}),
+			localCandidate,
+			1,
+			true,
+			true,
+		],
+		[
+			"original approval on only one release",
+			historicalWithCandidateOriginal,
+			localCandidate,
+			1,
+			false,
+			true,
+		],
+	]) {
+		await t.test(name, (scenario) => {
+			for (const [historical, valid] of [
+				[baseline, oldMount],
+				[next, nextMount],
+			]) {
+				if (valid) checkSessionRecoveryCapacityMount(historical);
+				else
+					assert.throws(
+						() => checkSessionRecoveryCapacityMount(historical),
+						/RETAINED_SDK_CAPACITY_MISSING/u,
+					);
+			}
+			const h = harness({
+				selectedRelease: next.values.deploymentRelease,
+				rollbackHistory: { 111: baseline, 112: baseline },
+				historyManifest: next.manifest,
+				bridgeMeasurement: next,
+				acceptance: true,
+			});
+			scenario.after(h.cleanup);
+			writeFileSync(
+				join(h.root, "cache.json"),
+				JSON.stringify({
+					metadata: {
+						name: "production-preflight-results",
+						uid: "fixture-results",
+						resourceVersion: "1",
+					},
+					data: { "results.gz": next.values.deploymentPreflightResults },
+				}),
+			);
+			assert.equal(
+				h.run("plan", {
+					DEPLOY_COMMAND: "deploy",
+					DEPLOY_VERSION: candidateRecoveryRelease.version,
+				}),
+				planStatus,
+				h.receipt().error,
+			);
+			if (planStatus)
+				assert.match(
+					h.receipt().error,
+					/DEPLOY_SESSION_RECOVERY_CAPACITY_UNPROVEN/u,
+				);
+			assert.ok(h.calls().every((call) => / prod (?:gate|diff)\b/u.test(call)));
+		});
+	}
+});
+
 test("production Plan and Apply require cross-release Session recovery evidence", (t) => {
 	const candidateRelease = candidateRecoveryRelease;
 	const previousRelease = previousRecoveryRelease;
