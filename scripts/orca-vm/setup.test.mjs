@@ -32,6 +32,10 @@ function fixture(t) {
 		mkdirSync(path, { recursive: true });
 	}
 	copyFileSync(new URL("./setup.sh", import.meta.url), script);
+	writeFileSync(
+		join(worktree, "scripts/orca-vm/workspace.mjs"),
+		'if (process.argv[2] !== "setup") throw new Error("wrong command"); console.log("workspace setup");',
+	);
 	writeFileSync(join(worktree, ".node-version"), "24\n");
 	writeFileSync(
 		join(worktree, "package.json"),
@@ -97,6 +101,7 @@ function fixture(t) {
 	};
 	return {
 		log,
+		config: join(dir, ".config/agent-infra/orca-docker.json"),
 		cacheScript,
 		cacheBase: join(dir, "managed pnpm"),
 		run: (overrides) =>
@@ -171,3 +176,18 @@ for (const [label, source] of [
 		assert.equal(existsSync(host.log), false);
 	});
 }
+
+test("setup invokes workspace initialization only on an opted-in host", (t) => {
+	const host = fixture(t);
+	const disabled = host.run();
+	assert.equal(disabled.status, 0, disabled.stderr);
+	assert.doesNotMatch(disabled.stdout, /workspace setup/);
+	writeFileSync(host.config, '{"context":"colima-agent-infra"}');
+	const enabled = host.run();
+	assert.equal(enabled.status, 0, enabled.stderr);
+	assert.match(enabled.stdout, /workspace setup/);
+	assert.equal(
+		readFileSync(host.log, "utf8"),
+		"linked worktree install --frozen-lockfile\n".repeat(2),
+	);
+});
