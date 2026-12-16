@@ -1077,7 +1077,17 @@ test("p1 renders the production Worker placement and gateway capabilities", asyn
 		sessionRuntimeScheduling: { enabled: true, compute: "acs" },
 		worker: { nativeMetadataGateway: { enabled: true } },
 	};
-	f.config("values-p1.yaml", { configuration: { enabled: true } });
+	f.config("values-p1.yaml", {
+		configuration: { enabled: true },
+		postgres: {
+			enabled: true,
+			storageClass: "fixture-p1-storage",
+			storageSize: "8Gi",
+		},
+		platformApi: {
+			oidcClientSecretRef: { name: "fixture-p1-oidc", key: "client-secret" },
+		},
+	});
 	f.config("values-generic-chart-p1.yaml", workerSettings);
 	f.config("environments/p1/certificate.json", {
 		publicOrigin: `https://${host}`,
@@ -1138,6 +1148,15 @@ test("p1 renders the production Worker placement and gateway capabilities", asyn
 	const config = Buffer.from("export const fixture = 1;\n").toString("base64");
 	const productionValues = {
 		...workerSettings,
+		workloadNamespace: "production-fixture",
+		postgres: {
+			enabled: true,
+			storageClass: "fixture-prod-storage",
+			storageSize: "20Gi",
+		},
+		platformApi: {
+			oidcClientSecretRef: { name: "fixture-prod-oidc", key: "client-secret" },
+		},
 		automaticTemplatePublication: {
 			enabled: true,
 			origin: "https://production.fixture.invalid",
@@ -1209,6 +1228,52 @@ test("p1 renders the production Worker placement and gateway capabilities", asyn
 		nativeMetadataGateway: "true",
 	});
 	assert.deepEqual(workerEnv(preview.documents), workerEnv(production));
+	const find = (documents, kind, name) =>
+		documents.find((doc) => doc.kind === kind && doc.metadata.name === name);
+	const storage = (documents) =>
+		find(documents, "StatefulSet", "agent-infra-postgres").spec
+			.volumeClaimTemplates[0].spec;
+	assert.equal(
+		storage(preview.documents).storageClassName,
+		"fixture-p1-storage",
+	);
+	assert.equal(storage(preview.documents).resources.requests.storage, "8Gi");
+	assert.equal(storage(production).storageClassName, "fixture-prod-storage");
+	const identity = (documents) => {
+		const api = find(documents, "Deployment", "agent-infra-api");
+		return api.spec.template.spec.volumes.find((volume) =>
+			volume.secret?.secretName?.endsWith("-oidc"),
+		).secret;
+	};
+	assert.equal(identity(preview.documents).secretName, "fixture-p1-oidc");
+	assert.equal(identity(production).secretName, "fixture-prod-oidc");
+	const gateway = "agent-infra-platform-worker-native-metadata";
+	const policy = find(preview.documents, "NetworkPolicy", gateway);
+	const service = find(preview.documents, "Service", gateway);
+	const releaseNamespace = preview.args[preview.args.indexOf("-n") + 1];
+	assert.equal(releaseNamespace, f.namespace);
+	assert.equal(policy.metadata.namespace ?? releaseNamespace, f.namespace);
+	assert.equal(service.metadata.namespace ?? releaseNamespace, f.namespace);
+	assert.deepEqual(policy.spec.podSelector.matchLabels, service.spec.selector);
+	assert.deepEqual(
+		policy.spec.ingress,
+		find(production, "NetworkPolicy", gateway).spec.ingress,
+	);
+	assert.equal(
+		find(production, "NetworkPolicy", gateway).metadata.namespace,
+		"production-fixture",
+	);
+	assert.ok(
+		preview.documents.every(
+			(doc) =>
+				!doc.metadata.namespace || doc.metadata.namespace === f.namespace,
+		),
+	);
+	assert.match(preview.manifest, /preview\.fixture\.invalid/u);
+	assert.doesNotMatch(
+		preview.manifest,
+		/production\.fixture\.invalid|fixture-prod-oidc|fixture-prod-storage/u,
+	);
 	delete productionValues.configuration.worker[companion];
 	assert.throws(renderProduction, (error) =>
 		/automaticTemplatePublication requires the selected App Worker companion/u.test(

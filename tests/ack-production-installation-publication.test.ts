@@ -274,7 +274,8 @@ process.stdout.write(JSON.stringify(values));\n`;
 			};
 			const network = [
 				"import sessionCapacity from './session-capacity.json' with { type: 'json' };",
-				"export const workloadInput = { policy: { modelEgress: sessionCapacity.modelEgress, dnsEgress: sessionCapacity.dnsEgress, workspaceSnapshotEgress: sessionCapacity.workspaceSnapshotEgress } };",
+				"export const workloadInput = { policy: { routeNamespace: process.env.PLATFORM_WORKER_NAMESPACE, modelEgress: sessionCapacity.modelEgress, dnsEgress: sessionCapacity.dnsEgress, workspaceSnapshotEgress: sessionCapacity.workspaceSnapshotEgress } };",
+				"export const nativeMetadataGateway = { port: Number(process.env.PLATFORM_WORKER_NATIVE_METADATA_GATEWAY_PORT) };",
 				"",
 			].join("\n");
 			const deployment = join(root, "deployed-configuration");
@@ -289,6 +290,7 @@ process.stdout.write(JSON.stringify(values));\n`;
 					JSON.stringify({
 						...values,
 						deploymentRelease,
+						worker: { nativeMetadataGateway: { enabled: true, port: 3014 } },
 						configuration: {
 							...values.configuration,
 							worker: {
@@ -324,12 +326,53 @@ process.stdout.write(JSON.stringify(values));\n`;
 				join(single, networkFile),
 				Buffer.from(projectedFiles[networkFile], "base64"),
 			);
-			const load = (directory: string) =>
-				import(pathToFileURL(join(directory, networkFile)).href);
-			assert.deepEqual(
-				(await load(single)).workloadInput,
-				(await load(deployment)).workloadInput,
+			const container = projectedWorker.spec.template.spec.containers.find(
+				(item: { name: string }) => item.name === "platform-worker",
 			);
+			const settings = Object.fromEntries(
+				container.env.map((item: { name: string }) => [item.name, item]),
+			);
+			assert.equal(
+				settings.PLATFORM_WORKER_NAMESPACE.valueFrom.fieldRef.fieldPath,
+				"metadata.namespace",
+			);
+			assert.equal(
+				settings.PLATFORM_WORKER_NATIVE_METADATA_GATEWAY_ENABLED.value,
+				"true",
+			);
+			const load = (directory: string) =>
+				JSON.parse(
+					execFileSync(
+						process.execPath,
+						[
+							"--input-type=module",
+							"--eval",
+							"const { workloadInput, nativeMetadataGateway } = await import(process.argv[1]); process.stdout.write(JSON.stringify({ workloadInput, nativeMetadataGateway }));",
+							pathToFileURL(join(directory, networkFile)).href,
+						],
+						{
+							encoding: "utf8",
+							env: {
+								PLATFORM_WORKER_NAMESPACE: projectedWorker.metadata.namespace,
+								PLATFORM_WORKER_NATIVE_METADATA_GATEWAY_PORT:
+									settings.PLATFORM_WORKER_NATIVE_METADATA_GATEWAY_PORT.value,
+							},
+						},
+					),
+				);
+			const fromDirectory = load(deployment);
+			assert.deepEqual(fromDirectory, {
+				workloadInput: {
+					policy: {
+						routeNamespace: "agent-infra",
+						modelEgress: capacity.modelEgress,
+						dnsEgress: capacity.dnsEgress,
+						workspaceSnapshotEgress: capacity.workspaceSnapshotEgress,
+					},
+				},
+				nativeMetadataGateway: { port: 3014 },
+			});
+			assert.deepEqual(load(single), fromDirectory);
 		},
 	);
 	assert.throws(
