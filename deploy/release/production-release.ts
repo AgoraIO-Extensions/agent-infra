@@ -8,7 +8,7 @@ import type { Receipt } from "../ack/production-deploy.ts";
 import { planForMirrorPublication, validatePublicationRun } from "./image-mirror.ts";
 import { completeListing, github } from "./pr-gate-receipt.mjs";
 import { previewArtifactReader } from "./preview-artifact.ts";
-import { targetStatus } from "./queue-status.mjs";
+import { productionAttemptJobs, targetStatus } from "./queue-status.mjs";
 
 const repository = "AgoraIO-Extensions/agent-infra";
 const sha = /^[a-f0-9]{40}$/u;
@@ -138,6 +138,23 @@ function successfulRun(runId: string | number, file: string, title: (run: any) =
 	return run;
 }
 
+function verifiedProductionJobs(run: ReturnType<typeof successfulRun>, api: typeof github) {
+	try {
+		const jobs = productionAttemptJobs(run, api);
+		const plan = jobs.filter(job => job.name === "Plan" && job.status === "completed" && job.conclusion === "success");
+		const steps = plan[0]?.steps?.filter((step: any) => step.name === "Plan") ?? [];
+		const [step] = steps;
+		return plan.length === 1 && steps.length === 1 && step.status === "completed" && step.conclusion === "success" &&
+			Date.parse(run.run_started_at) <= Date.parse(step.started_at) &&
+			Date.parse(step.started_at) <= Date.parse(step.completed_at) &&
+			Date.parse(step.completed_at) <= Date.parse(run.updated_at) &&
+			jobs.length === 4 && ["candidate", "Approve", "Apply"].every(name =>
+				jobs.filter(job => job.name === name && job.status === "completed" && job.conclusion === "skipped").length === 1);
+	} catch {
+		return false;
+	}
+}
+
 function observation(runId: string, queue: Queue, api: typeof github, artifacts: ReturnType<typeof previewArtifactReader>): Receipt | undefined {
 	const write = queue.settledWrite;
 	if (!write || !runId || queue.verifyRuns.some(run => run.status !== "completed")) return;
@@ -169,7 +186,10 @@ function observation(runId: string, queue: Queue, api: typeof github, artifacts:
 	const sdk = receipt.sdkSessionWrite;
 	if (write.adoption && (!sdk || !isDeepStrictEqual(write.adoption, receipt.productionAdoption) ||
 		write.adoption.phase !== sdk.phase || write.adoption.sdkDigest !== sdk.sdkDigest ||
-		write.adoption.workerDigest !== sdk.workerDigest)) return;
+		write.adoption.workerDigest !== sdk.workerDigest || receipt.revisionBefore !== write.adoption.revision ||
+		(receipt.revisionAfter !== undefined && receipt.revisionAfter !== write.adoption.revision) ||
+		receipt.sourceSha !== write.adoption.sourceSha || receipt.version !== write.adoption.version ||
+		!isDeepStrictEqual(receipt.publication, write.adoption.publication) || !verifiedProductionJobs(verify, api))) return;
 	return receipt;
 }
 

@@ -3281,12 +3281,15 @@ async function apply(context: Context): Promise<void> {
 			}
 			readImageCaches(context);
 			const deployedRevision = deployedReleaseRevision(context);
+			const adopted = productionAdoption(context, deployedRevision);
 			verifyOrdinaryDeployment(context, deployedRevision);
 			sessionRecovery?.confirmAdoption(deployedRevision);
 			const confirmedRevision = deployedReleaseRevision(context);
 			if (confirmedRevision !== deployedRevision)
 				throw new DeployError("DEPLOY_RELEASE_MOVED", "the deployed revision changed during Verify");
 			context.receipt.revisionAfter = deployedRevision;
+			if (adopted && isDeepStrictEqual(adopted, productionAdoption(context, deployedRevision)))
+				context.receipt.productionAdoption = adopted;
 		}
 	} catch (error) {
 		try {

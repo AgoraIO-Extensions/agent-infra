@@ -91,6 +91,7 @@ import {
 import {
 	createReleaseHistory,
 	productionReleaseFixture,
+	productionVerifyAttemptJobs,
 } from "./support/production-release-fixture.mjs";
 
 const deployScript = fileURLToPath(
@@ -2571,6 +2572,26 @@ test("failed Apply and Verify produce evidence consumed by the production releas
 		}).manifest,
 	});
 	t.after(h.cleanup);
+	const first = { DEPLOY_COMMAND: "deploy", GITHUB_RUN_ID: "101" };
+	assert.equal(h.run("plan", first), 0, h.receipt().error);
+	const firstPlan = h.receipt();
+	const firstArtifact = h.uploadAdministratorPlan(
+		101,
+		join(h.env().RUNNER_TEMP, "deploy-receipt.json"),
+	);
+	const firstRelease = h.output().match(/^release_identity=(.+)$/mu)?.[1];
+	assert.equal(
+		h.run("apply", {
+			...deployApply,
+			...first,
+			...firstArtifact,
+			...(firstRelease && { PLANNED_RELEASE: firstRelease }),
+		}),
+		0,
+		h.receipt().error,
+	);
+	const deployed = h.receipt();
+	assert.equal(deployed.productionAdoption?.sourceSha, from);
 	const deploy = { DEPLOY_COMMAND: "deploy", GITHUB_RUN_ID: "102" };
 	assert.equal(h.run("plan", deploy), 0, h.receipt().error);
 	const plan = h.receipt();
@@ -2610,6 +2631,7 @@ test("failed Apply and Verify produce evidence consumed by the production releas
 		history,
 		candidate: release(to, "v1.2.3", 456),
 		initial: verify,
+		initialWrite: deployed,
 	});
 	const timestamp = (second) =>
 		new Date(Date.UTC(2026, 11, 16, 12, 0, second)).toISOString();
@@ -2623,6 +2645,10 @@ test("failed Apply and Verify produce evidence consumed by the production releas
 	const success = fixture.runs.find((run) => run.id === 101);
 	const mockedApi = fixture.options.api;
 	fixture.options.api = (path, args) => {
+		if (path === "actions/runs/104/attempts/1/jobs?per_page=100")
+			return productionVerifyAttemptJobs(
+				fixture.runs.find((run) => run.id === 104),
+			);
 		for (const run of [success, recent]) {
 			if (path === `actions/runs/${run.id}/attempts/1`) return run;
 			if (path === `actions/runs/${run.id}/attempts/1/jobs?per_page=100`) {
@@ -2656,10 +2682,13 @@ test("failed Apply and Verify produce evidence consumed by the production releas
 		return mockedApi(path, args);
 	};
 	const read = fixture.options.artifacts.read;
-	fixture.options.artifacts.read = (id, name, file) =>
-		id === 102 && name === "deploy-plan-receipt-1"
-			? JSON.stringify(plan)
-			: read(id, name, file);
+	fixture.options.artifacts.read = (id, name, file) => {
+		if (id === 101 && name === "deploy-plan-receipt-1")
+			return JSON.stringify(firstPlan);
+		if (id === 102 && name === "deploy-plan-receipt-1")
+			return JSON.stringify(plan);
+		return read(id, name, file);
+	};
 	const options = { ...fixture.options, logs: () => "", blockers: () => [] };
 	assert.equal(
 		(await readProductionRelease(to, "104", fixture.mirrorRun, options)).action,

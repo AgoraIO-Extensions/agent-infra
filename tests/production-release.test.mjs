@@ -18,6 +18,7 @@ import {
 import {
 	createReleaseHistory,
 	productionReleaseFixture,
+	productionVerifyAttemptJobs,
 } from "./support/production-release-fixture.mjs";
 
 const originalSha = "a".repeat(40);
@@ -919,6 +920,8 @@ test("production release reconciles a confirmed failed Plan and chronological ad
 			};
 			const fixture = historyWithFailure({
 				...originalReceipt,
+				helmCommit: "6".repeat(40),
+				revisionBefore: observed.revision,
 				productionAdoption: observed,
 			});
 			const originalJobApi = fixture.options.api;
@@ -928,6 +931,7 @@ test("production release reconciles a confirmed failed Plan and chronological ad
 				command: "deploy",
 				phase: "apply",
 				passed: false,
+				helmCommit: "6".repeat(40),
 				revisionBefore: observed.revision,
 				revisionAfter: observed.revision,
 				steps: [{ name: "gate", exitCode: 2, seconds: 1 }],
@@ -964,8 +968,15 @@ test("production release reconciles a confirmed failed Plan and chronological ad
 				}),
 			);
 			const successful = fixture.runs.find((run) => run.id === 101);
+			let successfulApplyStartedAt = successful.run_started_at;
 			let applyJobCount = jobs.length;
+			let verifyJobAttempt = 1;
 			fixture.options.api = (path, args) => {
+				if (path === "actions/runs/104/attempts/1/jobs?per_page=100") {
+					const pages = productionVerifyAttemptJobs(fixture.verify);
+					pages[0].jobs[0].run_attempt = verifyJobAttempt;
+					return pages;
+				}
 				if (path === "actions/runs/101/attempts/1") return successful;
 				if (path === "actions/runs/101/attempts/1/jobs?per_page=100")
 					return [
@@ -982,7 +993,7 @@ test("production release reconciles a confirmed failed Plan and chronological ad
 													name: "Apply",
 													status: "completed",
 													conclusion: "success",
-													started_at: successful.run_started_at,
+													started_at: successfulApplyStartedAt,
 													completed_at: successful.updated_at,
 												},
 											],
@@ -996,14 +1007,30 @@ test("production release reconciles a confirmed failed Plan and chronological ad
 				return originalJobApi(path, args);
 			};
 			const originalArtifact = fixture.options.artifacts.read;
+			const originalAdoption = structuredClone(observed);
+			let oldBaseline = false;
+			let planOverrides = {};
 			fixture.options.artifacts.read = (id, name, file) => {
 				if (id === 102 && name === "deploy-plan-receipt-1")
-					return JSON.stringify({ ...receipt, phase: "plan", passed: true });
+					return JSON.stringify({
+						...receipt,
+						phase: "plan",
+						passed: true,
+						...planOverrides,
+					});
+				if (id === 101 && name === "deploy-plan-receipt-1") {
+					const apply = JSON.parse(
+						originalArtifact(id, "deploy-apply-receipt-1", file),
+					);
+					return JSON.stringify({ ...apply, phase: "plan" });
+				}
 				const result = originalArtifact(id, name, file);
 				if (id === 101 && name === "deploy-apply-receipt-1") {
-					const legacy = JSON.parse(result);
-					delete legacy.productionAdoption;
-					return JSON.stringify(legacy);
+					const successfulReceipt = JSON.parse(result);
+					successfulReceipt.productionAdoption = oldBaseline
+						? undefined
+						: originalAdoption;
+					return JSON.stringify(successfulReceipt);
 				}
 				return result;
 			};
@@ -1028,6 +1055,59 @@ test("production release reconciles a confirmed failed Plan and chronological ad
 				},
 			};
 			assert.equal((await read()).phase, "compatibility");
+			successfulApplyStartedAt = successful.updated_at;
+			assert.equal((await read()).action, "investigate");
+			successfulApplyStartedAt = successful.run_started_at;
+			observed.installationSha256 =
+				receipt.failedApply.after.installationSha256 = "9".repeat(64);
+			observed.revisionRecordSha256 =
+				receipt.failedApply.after.revisionRecordSha256 = "8".repeat(64);
+			assert.equal((await read()).action, "investigate");
+			Object.assign(observed, originalAdoption);
+			Object.assign(receipt.failedApply.after, originalAdoption);
+			verifyJobAttempt = 2;
+			assert.equal((await read()).action, "wait");
+			verifyJobAttempt = 1;
+			const reviewCases = [];
+			oldBaseline = true;
+			reviewCases.push((await read()).action);
+			oldBaseline = false;
+			receipt.secretBaseline = {
+				updated: [{ path: "fixture", sha256: "7".repeat(64) }],
+				removed: [],
+				readbackVerified: false,
+				writeOutcome: "unknown",
+			};
+			reviewCases.push((await read()).action);
+			delete receipt.secretBaseline;
+			for (const overrides of [
+				{ revisionBefore: 201 },
+				{ helmCommit: "7".repeat(40) },
+			]) {
+				planOverrides = overrides;
+				reviewCases.push((await read()).action);
+			}
+			planOverrides = {};
+			for (const job of fixture.jobs) job.run_attempt = 2;
+			reviewCases.push((await read()).action);
+			for (const job of fixture.jobs) delete job.run_attempt;
+			const readBound = fixture.options.artifacts.read;
+			fixture.options.artifacts.read = (id, name, file) => {
+				const result = readBound(id, name, file);
+				return id === 104
+					? JSON.stringify({ ...JSON.parse(result), revisionBefore: 201 })
+					: result;
+			};
+			reviewCases.push((await read()).action);
+			fixture.options.artifacts.read = readBound;
+			assert.deepEqual(reviewCases, [
+				"investigate",
+				"investigate",
+				"investigate",
+				"investigate",
+				"investigate",
+				"wait",
+			]);
 			applyJobCount += 1;
 			assert.equal((await read()).action, "investigate");
 			applyJobCount -= 1;

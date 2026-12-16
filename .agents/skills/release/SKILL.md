@@ -128,8 +128,10 @@ node scripts/dev-agents/state.mjs blocker list
 首个 attempt 的完整 jobs 都能证明未执行 Apply 时才可续做。重复唤醒先查已有运行和队列。
 已查明的 Plan 输入失败需有第 3 步的修正结论，并用在该失败结束后启动的独立 Verify 确认实际采用结果。缺页、重跑遮盖前次结果或
 时序相交时继续补读。读取镜像之后再次核对队列、失败 attempt、修正结论和 Verify。
-混合失败历史中，检查 `failedDeploys` 的逐次结论。已启动 Apply 的 attempt 需要同次原始 Plan、Apply、完整 jobs 和
-前后采用快照。结合原成功运行及稍后的独立 Verify 核对同一安装、Helm 历史与实际版本。Helm、密钥基准、预检采用、历史回执或
+混合失败历史中，`failedDeploys` 列出从当前成功写入基线起的失败。较早的失败仍按原工作流运行和回执追溯。
+已启动 Apply 的 attempt 需要同次原始 Plan、Apply、完整 jobs 和前后采用快照。成功 Apply 应有原采用快照，
+且 revision 存储对象在其实际 Apply 步骤中建立。随后用独立 Verify 核对同一安装、Helm 历史与实际版本。
+Helm、密钥基准、预检采用、历史回执或
 模板激活一旦可能提交且结果未核实，继续排查。按工程 Spec §10.4.1 保留先前测量的未知结果和原采用约束。
 
 ```bash

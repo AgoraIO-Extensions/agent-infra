@@ -68,6 +68,13 @@ function attemptJobs(run, api) {
 	return api(`actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=100`, ["--paginate", "--slurp"]);
 }
 
+export function productionAttemptJobs(run, api, pages) {
+	const jobs = completeListing(pages ?? attemptJobs(run, api), "jobs", "Production attempt jobs unavailable");
+	assert(jobs.every(job => (job.run_id === undefined || job.run_id === run.id) &&
+		(job.run_attempt === undefined || job.run_attempt === run.run_attempt)), "Production job belongs to a different attempt");
+	return jobs;
+}
+
 function firstProductionAttempt(listed, api) {
 	// A rerun can obscure an earlier attempt that actually wrote.
 	if (listed.run_attempt !== 1) return;
@@ -84,7 +91,7 @@ function cancelledBeforeApply(listed, api) {
 	try {
 		const run = firstProductionAttempt(listed, api);
 		if (!run?.check_suite_id || queueState(run, cancellationReasons(run, api)) !== "superseded") return false;
-		const jobs = completeListing(attemptJobs(run, api), "jobs", "Cancelled attempt jobs unavailable");
+		const jobs = productionAttemptJobs(run, api);
 		return jobs.filter(job => job.name === "Apply").every(job => {
 			if (job.conclusion === "skipped") return true;
 			if (job.conclusion !== "cancelled" || !Array.isArray(job.steps)) return false;
@@ -98,28 +105,21 @@ function cancelledBeforeApply(listed, api) {
 	}
 }
 
-function failedBeforeApply(listed, api, pages) {
-	if (listed.conclusion !== "failure" || listed.display_title !== "workflow_dispatch | deploy-production | deploy") return false;
-	if (!(Date.parse(listed.run_started_at) <= Date.parse(listed.updated_at))) return false;
-	try {
-		const run = firstProductionAttempt(listed, api);
-		if (run?.event !== "workflow_dispatch") return false;
-		const jobs = completeListing(pages ?? attemptJobs(run, api), "jobs", "Failed attempt jobs unavailable");
-		return jobs.length === 4 && jobs.every(job => job.status === "completed") &&
-			["Plan", "candidate", "Approve", "Apply"].every(name =>
-				jobs.filter(job => job.name === name && job.conclusion === (name === "Plan" ? "failure" : "skipped")).length === 1);
-	} catch {
-		return false;
-	}
-}
-
-function nativeApply(listed, api, pages) {
+function productionDeployAttempt(listed, api, pages) {
 	const run = firstProductionAttempt(listed, api);
 	if (run?.event !== "workflow_dispatch" || run.display_title !== "workflow_dispatch | deploy-production | deploy" ||
-		!/^[0-9a-f]{40}$/u.test(run.head_sha ?? "")) return;
-	const jobs = completeListing(pages ?? attemptJobs(run, api), "jobs", "Production attempt jobs unavailable");
-	if (jobs.some(job => (job.run_id !== undefined && job.run_id !== run.id) ||
-		(job.run_attempt !== undefined && job.run_attempt !== run.run_attempt))) return;
+		!/^[0-9a-f]{40}$/u.test(run.head_sha ?? "") ||
+		!(Date.parse(run.run_started_at) <= Date.parse(run.updated_at))) return;
+	return { run, jobs: productionAttemptJobs(run, api, pages) };
+}
+
+function isFailedPlan(jobs) {
+	return jobs.length === 4 && jobs.every(job => job.status === "completed") &&
+		["Plan", "candidate", "Approve", "Apply"].every(name =>
+			jobs.filter(job => job.name === name && job.conclusion === (name === "Plan" ? "failure" : "skipped")).length === 1);
+}
+
+function applyStep(run, jobs) {
 	const named = (name, ...conclusions) => jobs.filter(job => job.name === name && job.status === "completed" &&
 		conclusions.includes(job.conclusion));
 	const [apply] = named("Apply", run.conclusion);
@@ -132,7 +132,7 @@ function nativeApply(listed, api, pages) {
 		!(Date.parse(run.run_started_at) <= Date.parse(step.started_at) &&
 			Date.parse(step.started_at) <= Date.parse(step.completed_at) &&
 			Date.parse(step.completed_at) <= Date.parse(run.updated_at))) return;
-	return run;
+	return step;
 }
 
 function nativeDeployReceipt(run, phase, passed, reader) {
@@ -155,16 +155,25 @@ function sameRelease(left, right) {
 		isDeepStrictEqual(left?.publication, right?.publication);
 }
 
+function matchesDeployPlan(plan, apply) {
+	return !!plan && !!apply && sameRelease(plan, apply) &&
+		/^[0-9a-f]{40}$/u.test(plan.helmCommit ?? "") && plan.helmCommit === apply.helmCommit &&
+		Number.isSafeInteger(plan.revisionBefore) && plan.revisionBefore >= 0 &&
+		plan.revisionBefore === apply.revisionBefore;
+}
+
 function assessFailedDeploy(listed, api, pages, reader) {
 	const base = { run: listed.id, attempt: listed.run_attempt, startedAt: listed.run_started_at, endedAt: listed.updated_at };
-	if (failedBeforeApply(listed, api, pages)) return { ...base, effect: "before-apply" };
 	try {
-		const run = nativeApply(listed, api, pages);
-		if (!run) return { ...base, effect: "unproven" };
+		const attempt = productionDeployAttempt(listed, api, pages);
+		if (!attempt) return { ...base, effect: "unproven" };
+		const { run, jobs } = attempt;
+		if (isFailedPlan(jobs)) return { ...base, effect: "before-apply" };
+		if (!applyStep(run, jobs)) return { ...base, effect: "unproven" };
 		const apply = nativeDeployReceipt(run, "apply", false, reader);
 		const plan = nativeDeployReceipt(run, "plan", true, reader);
 		const { before, after, effects } = apply?.failedApply ?? {};
-		if (!plan || !apply || !sameRelease(plan, apply) || !isProductionAdoption(before) ||
+		if (!matchesDeployPlan(plan, apply) || !isProductionAdoption(before) ||
 			!isProductionAdoption(after) || before.revision !== apply.revisionBefore || after.revision !== apply.revisionAfter)
 			return { ...base, effect: "apply-unproven" };
 		if (!isDeepStrictEqual(before, after)) return { ...base, effect: "apply-adoption-moved" };
@@ -173,6 +182,11 @@ function assessFailedDeploy(listed, api, pages, reader) {
 		// stopped before submission, even when the revision reads the same.
 		const pendingEffects = ["helm", "templatePublication", "secretBaseline", "preflightAdoption", "historyReceipt"]
 			.filter(name => effects?.[name] !== "not-started");
+		const baseline = apply.secretBaseline;
+		if (!pendingEffects.includes("secretBaseline") && baseline !== undefined &&
+			(baseline?.writeOutcome !== undefined || baseline?.readbackVerified !== true ||
+				!Array.isArray(baseline?.updated) || baseline.updated.length !== 0 ||
+				!Array.isArray(baseline?.removed) || baseline.removed.length !== 0)) pendingEffects.push("secretBaseline");
 		if (pendingEffects.length || !["not-started", "unknown"].includes(effects?.measurement) ||
 			!Array.isArray(apply.steps) || apply.steps.some(step => step.name === "deploy" || step.name === "rollback"))
 			return { ...base, effect: "apply-unproven", observedUnchanged: true, pendingEffects };
@@ -184,12 +198,17 @@ function assessFailedDeploy(listed, api, pages, reader) {
 
 function sameAdoptedBaseline(adoption, baseline, api, reader) {
 	try {
-		const run = nativeApply(baseline, api);
-		const receipt = run && nativeDeployReceipt(run, "apply", true, reader);
+		const attempt = productionDeployAttempt(baseline, api);
+		if (!attempt) return false;
+		const { run, jobs } = attempt;
+		const step = applyStep(run, jobs);
+		if (!step) return false;
+		const receipt = nativeDeployReceipt(run, "apply", true, reader);
+		const plan = nativeDeployReceipt(run, "plan", true, reader);
 		const created = Date.parse(adoption.revisionCreatedAt);
-		return !!receipt && receipt.revisionAfter === adoption.revision && sameRelease(receipt, adoption) &&
-			(receipt.productionAdoption === undefined || isDeepStrictEqual(receipt.productionAdoption, adoption)) &&
-			Date.parse(run.run_started_at) <= created && created <= Date.parse(run.updated_at);
+		return matchesDeployPlan(plan, receipt) && receipt.revisionAfter === adoption.revision &&
+			sameRelease(receipt, adoption) && isDeepStrictEqual(receipt.productionAdoption, adoption) &&
+			Date.parse(step.started_at) <= created && created <= Date.parse(step.completed_at);
 	} catch {
 		return false;
 	}

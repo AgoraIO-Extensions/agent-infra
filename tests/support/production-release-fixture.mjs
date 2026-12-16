@@ -53,6 +53,31 @@ export function createReleaseHistory(t, versions) {
 }
 
 const pages = (key, rows) => [{ total_count: rows.length, [key]: rows }];
+
+export function productionVerifyAttemptJobs(run) {
+	return pages(
+		"jobs",
+		["Plan", "candidate", "Approve", "Apply"].map((name, index) => ({
+			id: index + 1,
+			name,
+			run_id: run.id,
+			run_attempt: run.run_attempt,
+			status: "completed",
+			conclusion: name === "Plan" ? "success" : "skipped",
+			...(name === "Plan" && {
+				steps: [
+					{
+						name,
+						status: "completed",
+						conclusion: "success",
+						started_at: run.run_started_at,
+						completed_at: run.updated_at,
+					},
+				],
+			}),
+		})),
+	);
+}
 const outcome = (workflow, details) => ({
 	repository,
 	head_repository: repository,
