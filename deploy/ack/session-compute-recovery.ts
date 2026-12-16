@@ -157,16 +157,20 @@ export function approvedSdkSessionRecoveryCapacity(
 	verifyAdoption(source, snapshot.files, sdkDigest);
 	const profilesBytes = snapshot.files[profileKey]!;
 	assert.equal(profilesBytes, secret.data[profileFile], "SESSION_RECOVERY_MOUNT_DRIFT");
-	const contents = JSON.parse(Buffer.from(profilesBytes, "base64").toString("utf8"));
-	assert(contents.schemaVersion === 1 && contents.sourceSha === source && Array.isArray(contents.profiles));
-	const profiles = contents.profiles.map(parseWorkloadExecutionCapacityV1) as ReturnType<typeof parseWorkloadExecutionCapacityV1>[];
+	return sdkSessionRecoveryApprovals(configuration, snapshot, session);
+}
+
+export function sdkSessionRecoveryApprovals(configuration: RecoveryConfiguration, snapshot: ResultSnapshot, session?: "eci" | "acs") {
+	const { source, sdkDigest, policy } = configuration;
+	const profiles = sdkSessionRecoveryProfiles(snapshot);
 	return Object.fromEntries((["eci", "acs"] as const).map(compute => {
 		const selected = { ...policy, sourceSha: source, ...(compute === "acs" && { sessionRuntimePlacement: acsPlacement }) };
 		const resourceConfigurationHash = workloadResourceConfigurationHashV1(selected);
-		const profile = profiles.find(row => row.imageDigest === sdkDigest &&
+		const matches = profiles.filter(row => row.imageDigest === sdkDigest &&
 			row.resourceProfileRef === selected.resourceProfileRef &&
 			row.resourceConfigurationHash === resourceConfigurationHash);
-		assert(profile, "SESSION_RECOVERY_CAPACITY_MISSING");
+		assert(matches.length === 1, "SESSION_RECOVERY_CAPACITY_MISSING");
+		const profile = matches[0]!;
 		const encoded = snapshot.files[`evidence/capacity/${profile.conformanceEvidenceHash}.json`];
 		assert(encoded, "SESSION_RECOVERY_CAPACITY_MISSING");
 		const bytes = Buffer.from(encoded, "base64");
@@ -184,6 +188,13 @@ export function approvedSdkSessionRecoveryCapacity(
 	})) as Record<"eci" | "acs", ReturnType<typeof parseWorkloadExecutionCapacityV1>>;
 }
 
+function sdkSessionRecoveryProfiles(snapshot: ResultSnapshot) {
+	const profilesBytes = snapshot.files[profileKey]!;
+	const contents = JSON.parse(Buffer.from(profilesBytes, "base64").toString("utf8"));
+	assert(contents.schemaVersion === 1 && contents.sourceSha === snapshot.source && Array.isArray(contents.profiles));
+	return contents.profiles.map(parseWorkloadExecutionCapacityV1) as ReturnType<typeof parseWorkloadExecutionCapacityV1>[];
+}
+
 export function storedSdkSessionRecovery(
 	manifest: string, values: { deploymentPreflightResults?: string }, namespace: string, release: ImmutableRelease,
 	verifyAdoption: VerifySdkSessionRecoveryAdoption,
@@ -197,8 +208,35 @@ export function storedSdkSessionRecovery(
 	const capacity = approvedSdkSessionRecoveryCapacity(configuration, snapshot, deployment.session, verifyAdoption);
 	const writes = [...deployment.writes, configuration.secret, deployment.worker].map(resource =>
 		({ kind: resource.kind as string, name: resource.metadata.name as string, sha256: sha256(JSON.stringify(resource)) }));
-	return { configuration, capacity, writes, manifestSha256: sha256(manifest), archiveSha256: sha256(values.deploymentPreflightResults!),
+	return { configuration, capacity, snapshot, writes, manifestSha256: sha256(manifest), archiveSha256: sha256(values.deploymentPreflightResults!),
 		platformAdmissionSha256: deployment.platformAdmissionSha256 };
+}
+
+export function assertCompatibleSdkSessionRecoveryPolicy(left: RecoveryConfiguration, right: RecoveryConfiguration) {
+	assert(isDeepStrictEqual(left.policy, right.policy), "SESSION_RECOVERY_POLICY_DRIFT");
+}
+
+/** Retain the exact approvals already embedded in verified Agents and their archived receipts. */
+export function assertRetainsSdkSessionRecoveryCapacity(
+	target: ResultSnapshot,
+	original: Pick<ReturnType<typeof storedSdkSessionRecovery>, "capacity" | "snapshot">,
+	exceptDigest?: string,
+) {
+	const { resourceProfileRef, resourceConfigurationHash } = original.capacity.acs;
+	const originalProfiles = sdkSessionRecoveryProfiles(original.snapshot);
+	const targetProfiles = sdkSessionRecoveryProfiles(target);
+	const digests = new Set(originalProfiles.filter(profile =>
+		profile.resourceProfileRef === resourceProfileRef && profile.resourceConfigurationHash === resourceConfigurationHash).map(profile => profile.imageDigest));
+	for (const profile of originalProfiles) {
+		if (profile.imageDigest === exceptDigest || !digests.has(profile.imageDigest) || profile.resourceProfileRef !== resourceProfileRef ||
+			![original.capacity.eci.resourceConfigurationHash, resourceConfigurationHash].includes(profile.resourceConfigurationHash)) continue;
+		const matches = targetProfiles.filter(next => next.imageDigest === profile.imageDigest &&
+			next.resourceProfileRef === profile.resourceProfileRef && next.resourceConfigurationHash === profile.resourceConfigurationHash);
+		assert(matches.length === 1 && isDeepStrictEqual(matches[0], profile), "SESSION_RECOVERY_RETAINED_CAPACITY_DRIFT");
+		const key = `evidence/capacity/${profile.conformanceEvidenceHash}.json`;
+		assert(original.snapshot.files[key] && target.files[key] === original.snapshot.files[key] &&
+			sha256(Buffer.from(target.files[key]!, "base64")) === profile.conformanceEvidenceHash, "SESSION_RECOVERY_RETAINED_EVIDENCE_DRIFT");
+	}
 }
 
 export function confirmLiveSdkSessionRecovery(
@@ -228,6 +266,8 @@ export function confirmLiveSdkSessionRecovery(
 	const namedWorker = get("deployment", expected.worker.metadata.name);
 	const expectedSpec = expected.worker.spec.template.spec;
 	const actualSpec = namedWorker.spec.template.spec;
+	const workerImage = (spec: any) => spec.containers.find((container: any) => container.name === "platform-worker")?.image;
+	assert.equal(workerImage(actualSpec), workerImage(expectedSpec), "SESSION_RECOVERY_IMAGE_DRIFT");
 	assert.deepEqual(codexAcsPlacementV1(namedWorker, namespace), codexAcsPlacementV1(expected.worker, namespace));
 	const mount = workerCapacityMount(expectedSpec);
 	assert.deepEqual(workerCapacityMount(actualSpec), mount);
@@ -236,6 +276,7 @@ export function confirmLiveSdkSessionRecovery(
 	assert(target?.immutable === true && secret.immutable === true);
 	assert.equal(secret.data[profileFile], target.data[profileFile]);
 	assert.equal(secret.data[configurationFile], target.data[configurationFile]);
+	assert.equal(secret.data["configuration.mjs"], target.data["configuration.mjs"]);
 }
 
 export function assertSameSdkSessionRecovery(

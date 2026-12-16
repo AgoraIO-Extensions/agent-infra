@@ -95,6 +95,7 @@ const baselineDigest = (files) =>
 		.digest("hex");
 const otherSha = "b".repeat(40);
 const sourceSha = "c".repeat(40);
+const defaultSourceSha = sourceSha;
 const fixtureMeasurementTuple = {
 	schemaVersion: 1,
 	clusterUid: "fixture-cluster",
@@ -629,8 +630,12 @@ function harness({
 	imageBindings = true,
 	omitPublishedImage,
 	appSource = {},
+	selectedRelease,
 	sourceAncestry = "ahead",
 } = {}) {
+	const sourceSha = selectedRelease?.source.sha ?? defaultSourceSha;
+	const selectedVersion = selectedRelease?.version ?? "v1.2.3";
+	const publish = () => publicationRun(selectedRelease);
 	const root = mkdtempSync(join(tmpdir(), "production-deploy-"));
 	const bin = join(root, "bin");
 	const temp = join(root, "temp");
@@ -816,6 +821,7 @@ function harness({
 	const freshMeasurement = bridgeCapacity
 		? {
 				...fixtureMeasurementTuple,
+				appSource: sourceSha,
 				imageDigest: bridgeCapacity.receipt.imageDigest,
 				sessionCompute: "acs",
 				resourceHash: bridgeCapacity.receipt.resourceConfigurationHash,
@@ -859,7 +865,9 @@ if (${Boolean(bridgeMeasured)}) {
   console.log(JSON.stringify({sameInstallation:true,current,
     retained, capacityInputSha256:${JSON.stringify(bridgeMeasured?.capacity ?? "")},
     codexOnly:true, releaseScoped:false, files:bridgeFiles, protectedToolProtocolVersion:1,
-    measurementTuples: (${bridgeSelectsAcs} ? current : retained) ? [] : [${JSON.stringify(freshMeasurement)}]}));
+    measurementTuples: (${bridgeSelectsAcs} ? current : retained) &&
+      !(${Boolean(selectedRelease)} && process.env.AGENT_INFRA_PREFLIGHT_FORCE_RETAINED === "1")
+      ? [] : [${JSON.stringify(freshMeasurement)}]}));
   process.exit(0);
 }
 if (process.env.CHECK_HISTORIC_SETTINGS === "1") {
@@ -919,7 +927,7 @@ console.log(JSON.stringify(status));
 			]),
 		),
 	};
-	const manifests = releaseManifests();
+	const manifests = selectedRelease?.manifests ?? releaseManifests();
 	const current = {
 		source: {
 			sha: sourceSha,
@@ -1010,8 +1018,8 @@ if (process.argv[2] && process.argv[2] !== "-") writeFileSync(process.argv[2], "
 			JSON.stringify(object),
 		);
 	}
-	if (rollbackReadback) {
-		for (const doc of parseAllDocuments(rollbackHistory[111].manifest)) {
+	function writeRecoveryReadback(manifest, prefix = "") {
+		for (const doc of parseAllDocuments(manifest)) {
 			const resource = doc.toJSON();
 			if (
 				!resource ||
@@ -1046,11 +1054,20 @@ if (process.argv[2] && process.argv[2] !== "-") writeFileSync(process.argv[2], "
 			writeFileSync(
 				join(
 					root,
-					`${resource.kind.toLowerCase()}-${resource.metadata.name}.json`,
+					`${prefix}${resource.kind.toLowerCase()}-${resource.metadata.name}.json`,
 				),
 				JSON.stringify(resource),
 			);
 		}
+	}
+	if (rollbackReadback) writeRecoveryReadback(rollbackHistory[111].manifest);
+	const candidateAdopted = join(root, "candidate-adopted");
+	if (selectedRelease && bridgeMeasurement) {
+		writeRecoveryReadback(bridgeMeasurement.manifest, "candidate-");
+		writeFileSync(
+			join(root, "candidate-values.json"),
+			JSON.stringify(bridgeMeasurement.values),
+		);
 	}
 	let executable = deployScript;
 	if (formalHelm) {
@@ -1372,6 +1389,12 @@ if [[ "$2" == diff || "$2" == deploy || "$3" == --preflight-pending ]]; then
 fi
 if [[ "$2" == deploy ]]; then
   test -f "$AGENT_INFRA_DEPLOY_APPROVAL_FILE" || exit 7
+  if [[ "$FAIL_ATOMIC_SESSION_UPGRADE" == 1 ]]; then
+    cp ${JSON.stringify(root)}/manifest-${rollbackFrom}.yaml ${JSON.stringify(root)}/manifest-${restoredRevision}.yaml
+    cp ${JSON.stringify(root)}/values-${rollbackFrom}.json ${JSON.stringify(root)}/values-${restoredRevision}.json
+    touch ${JSON.stringify(restored)}
+    exit 7
+  fi
   if [[ "$NESTED_MAIN_MOVE" == 1 ]]; then
     # Advance main only after the executor's last admission check. Keep the checkout pinned.
     printf '%s\\n' "$PLANNED_HELM_COMMIT" > ${JSON.stringify(join(root, "helm-head"))}
@@ -1382,6 +1405,7 @@ if [[ "$2" == deploy ]]; then
   cp "$(dirname "$0")/environments/prod/template-preflight.json" ${JSON.stringify(join(root, "deployed-settings"))}
   cat "$AGENT_INFRA_DEPLOY_APPROVAL_FILE" > ${JSON.stringify(join(root, "private-approval.json"))}
   test ! -L "$(dirname "$0")/.secrets/prod/config/api/key" || exit 7; cp "$AGENT_INFRA_PREFLIGHT_ARCHIVE_FILE" ${JSON.stringify(join(root, "current-archive"))}; cp "$AGENT_INFRA_RELEASE_FILE" ${JSON.stringify(join(root, "applied-release.json"))}; fi
+if [[ "$2" == deploy && "${Boolean(selectedRelease && bridgeMeasurement)}" == true ]]; then touch ${JSON.stringify(candidateAdopted)}; fi
 if [[ "$2" == diff ]]; then
   if [[ -f ${JSON.stringify(renderedHistory)} ]]; then
     helm template agent-infra "$AGENT_INFRA_CHART_DIR" -n "$AGENT_INFRA_HELM_HISTORY_NAMESPACE" >/dev/null
@@ -1480,6 +1504,10 @@ if [[ "$1 $2 $3 $4" == "--request-timeout=30s -n agent-infra get" ]]; then
     node -e 'const object = require(process.argv[1]); object.metadata.uid = "22222222-2222-4222-8222-222222222222"; process.stdout.write(JSON.stringify(object))' "$object"
     exit $?
   fi
+  if [[ -f "$object" ]]; then cat "$object"; exit 0; fi
+fi
+if [[ -f ${JSON.stringify(candidateAdopted)} && "$1 $2 $3 $4" == "--request-timeout=30s -n agent-infra get" ]]; then
+  object=${JSON.stringify(root)}/"candidate-$5-$6.json"
   if [[ -f "$object" ]]; then cat "$object"; exit 0; fi
 fi
 if [[ -f ${JSON.stringify(restored)} && "$1 $2 $3 $4" == "--request-timeout=30s -n agent-infra get" ]]; then
@@ -1778,13 +1806,17 @@ if [[ "$1" == "history" && "$2" != "agent-infra" ]]; then exit 1; fi
 if [[ "$1" == "history" && -f ${JSON.stringify(join(root, "revision-moved"))} ]]; then printf '%s' '[{"revision":113,"status":"deployed"}]'; exit 0; fi
 if [[ "$1" == "history" && ( "${historyReadable}" == "false" || "${installed}" == "false" ) ]]; then exit 1; fi
 if [[ "$1" == history && "${Boolean(rollbackHistory)}" == true ]]; then
-  if [[ -f ${JSON.stringify(restored)} ]]; then printf '%s' '[{"revision":${restoredRevision},"status":"deployed"}]'; exit 0; fi
+  if [[ -f ${JSON.stringify(restored)} || -f ${JSON.stringify(candidateAdopted)} ]]; then printf '%s' '[{"revision":${restoredRevision},"status":"deployed"}]'; exit 0; fi
   printf '%s' '${JSON.stringify(storedHistory)}'; exit 0
 fi
 if [[ "$1" == get && "${Boolean(rollbackHistory)}" == true ]]; then
   operation="$2"
   while [[ "$1" != "--revision" ]]; do shift; done
-  if [[ "$operation" == manifest ]]; then
+  if [[ -f ${JSON.stringify(candidateAdopted)} && "$2" == ${restoredRevision} ]]; then
+    if [[ "$operation" == manifest ]]; then cat ${JSON.stringify(renderedHistory)}; else
+      node -e 'const fs=require("node:fs");const [v,r,a]=process.argv.slice(1).map(file=>fs.readFileSync(file,"utf8"));console.log(JSON.stringify({...JSON.parse(v),deploymentRelease:JSON.parse(r),deploymentPreflightResults:a}));' ${JSON.stringify(join(root, "candidate-values.json"))} ${JSON.stringify(join(root, "applied-release.json"))} ${JSON.stringify(join(root, "current-archive"))}
+    fi
+  elif [[ "$operation" == manifest ]]; then
     cat ${JSON.stringify(root)}/manifest-"$2".yaml
   elif [[ "${Boolean(bridgeMeasured)}" == true && -f ${JSON.stringify(join(root, "applied-release.json"))} ]]; then
     node -e 'const fs=require("node:fs");const v=JSON.parse(fs.readFileSync(process.argv[1]));v.deploymentRelease=JSON.parse(fs.readFileSync(process.argv[2]));console.log(JSON.stringify(v));' ${JSON.stringify(root)}/values-"$2".json ${JSON.stringify(join(root, "applied-release.json"))}
@@ -1839,7 +1871,7 @@ fi
 	});
 	const indexes = rows.map((image) => ({
 		commitSha: sourceSha,
-		reference: `${image.repository}:v1.2.3`,
+		reference: `${image.repository}:${selectedVersion}`,
 		digest: `sha256:${"a".repeat(64)}`,
 		indexDigest: `sha256:${"a".repeat(64)}`,
 		platformDigests: { "linux/amd64": image.digest },
@@ -1871,20 +1903,20 @@ fi
 *"run download"*) dest="\${@: -1}"; if [[ "\${EXECUTION_DURING_DOWNLOAD:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "new-execution"))}; fi; while [[ "$1" != --name ]]; do shift; done; stem="\${2%-${sourceSha}-1}"; mkdir -p "$dest"; test ! -e "$dest/$stem.jsonl" || exit 1; cp ${JSON.stringify(fixture)}/"$stem.jsonl" "$dest/" ;;
 *"git/ref/heads/main") printf '%s' '{"object":{"type":"commit","sha":"${executorSha}"}}' ;;
 *"actions/workflows/deploy-production.yml") printf '%s' '{"id":2,"path":".github/workflows/deploy-production.yml"}' ;;
-*"actions/runs/124/attempts/1") printf '%s' '${JSON.stringify({ ...publicationRun(), id: 124, created_at: "2025-12-01T00:00:00Z" })}' ;;
+*"actions/runs/124/attempts/1") printf '%s' '${JSON.stringify({ ...publish(), id: 124, created_at: "2025-12-01T00:00:00Z" })}' ;;
 *"actions/runs/41/attempts/1") printf '%s' '{"id":41,"run_attempt":1,"workflow_id":2,"head_sha":"${executorSha}","head_branch":"main","event":"workflow_dispatch","status":"completed","conclusion":"success"}' ;;
 *"/artifacts"*) if [[ "\${EXECUTION_DURING_METADATA:-}" == 1 ]]; then
     if test -f ${JSON.stringify(join(root, "metadata-read"))}; then touch ${JSON.stringify(join(root, "new-execution"))}; fi
     touch ${JSON.stringify(join(root, "metadata-read"))}
   fi; printf '%s' '${JSON.stringify([{ artifacts: ["published-indexes", "published-platform-indexes"].map((stem, index) => ({ id: index + 1, name: `${stem}-${sourceSha}-1`, expired: false, size_in_bytes: 1000 })) }])}' ;;
-*"per_page=1") printf '%s' '${JSON.stringify({ workflow_runs: [publicationRun()] })}' ;;
+*"per_page=1") printf '%s' '${JSON.stringify({ workflow_runs: [publish()] })}' ;;
 *"git/commits/${executorSha}") printf '%s' '{"sha":"${executorSha}","tree":{"sha":"${executorTree}"},"verification":{"verified":false}}' ;;
 *"git/commits/${sourceSha}") printf '%s' '{"sha":"${sourceSha}","tree":{"sha":"${sourceSha}"},"verification":{"verified":false}}' ;;
 *"git/ref/tags/"*) printf '%s' '{"object":{"type":"commit","sha":"${sourceSha}"}}' ;;
 *"compare/${executorSha}...main") printf '%s' '{"status":"ahead"}' ;;
 *"compare/${sourceSha}...main") printf '%s' '{"status":"${sourceAncestry}"}' ;;
 *"compare/"*) printf '%s' '{"status":"ahead"}' ;;
-*"workflows/publish-images.yml/runs"*) printf '%s' '${JSON.stringify([{ workflow_runs: publication ? [publicationRun()] : [] }])}' ;;
+*"workflows/publish-images.yml/runs"*) printf '%s' '${JSON.stringify([{ workflow_runs: publication ? [publish()] : [] }])}' ;;
 *) exit 1 ;;
 esac`,
 	);
@@ -5683,16 +5715,29 @@ function sessionHistorySnapshot(
 		providers = ["eci", "acs"],
 		observedAt = 10,
 		expired = false,
+		appSource = sourceSha,
+		version,
+		releaseRun = 123,
+		workerDigest,
+		codexDigest,
+		retained = [],
+		carried = [],
 	} = {},
 ) {
 	const manifests = releaseManifests();
+	for (const manifest of Object.values(manifests))
+		manifest.commitSha = appSource;
+	if (workerDigest)
+		manifests["platform-amd64"].images.platformWorker.digest = workerDigest;
+	if (codexDigest)
+		manifests["templates-amd64"].images.codex.digest = codexDigest;
 	const source = {
-		sha: sourceSha,
+		sha: appSource,
 		repository: "AgoraIO-Extensions/agent-infra",
-		releaseRun: 123,
+		releaseRun,
 		attempt: 1,
 	};
-	const deploymentRelease = { source, manifests };
+	const deploymentRelease = { source, manifests, ...(version && { version }) };
 	const imageDigest = manifests["templates-amd64"].images.codex.digest;
 	const policy = {
 		schemaVersion: 1,
@@ -5707,7 +5752,7 @@ function sessionHistorySnapshot(
 	const base64Json = (value) =>
 		Buffer.from(JSON.stringify(value)).toString("base64");
 	const files = {};
-	const profiles = providers.map((provider) => {
+	function measureProfile(provider, imageDigest) {
 		const placement =
 			provider === "acs"
 				? { sessionRuntimePlacement: { compute: "acs", architecture: "amd64" } }
@@ -5721,7 +5766,7 @@ function sessionHistorySnapshot(
 				...placement,
 				schemaVersion: 1,
 				scope: "ack-runtime-capacity",
-				sourceCommit: sourceSha,
+				sourceCommit: appSource,
 				transport: "paseo-sdk-pod",
 				imageDigest,
 				resourceConfigurationHash,
@@ -5760,11 +5805,32 @@ function sessionHistorySnapshot(
 			conformanceEvidenceHash,
 			maximumConcurrentExecutions: 1,
 		};
-	});
+	}
+	const profiles = [imageDigest, ...retained].flatMap((digest) =>
+		providers.map((provider) => measureProfile(provider, digest)),
+	);
+	for (const original of carried) {
+		const [archive] = JSON.parse(
+			gunzipSync(
+				Buffer.from(original.values.deploymentPreflightResults, "base64"),
+			),
+		);
+		const approvals = JSON.parse(
+			Buffer.from(
+				archive.files["worker/execution-capacity-profiles.json"],
+				"base64",
+			),
+		);
+		for (const approval of approvals.profiles) {
+			profiles.push(approval);
+			const evidence = `evidence/capacity/${approval.conformanceEvidenceHash}.json`;
+			files[evidence] = archive.files[evidence];
+		}
+	}
 	const candidate = {
 		schemaVersion: 1,
 		templateId: "codex",
-		sourceCommit: sourceSha,
+		sourceCommit: appSource,
 		imageDigest,
 		driver: "codex",
 		configurationRevision: "test-config",
@@ -5776,7 +5842,7 @@ function sessionHistorySnapshot(
 		validUntil: observedAt + 60_000,
 	};
 	const context = {
-		sourceCommit: sourceSha,
+		sourceCommit: appSource,
 		clusterUid: "test-cluster",
 		namespace: "agent-infra",
 		namespaceUid: "11111111-1111-4111-8111-111111111111",
@@ -5807,7 +5873,7 @@ function sessionHistorySnapshot(
 		base64Json(preflight);
 	files["worker/execution-capacity-profiles.json"] = base64Json({
 		schemaVersion: 1,
-		sourceSha,
+		sourceSha: appSource,
 		profiles,
 	});
 	const workerConfiguration = {
@@ -5817,7 +5883,7 @@ function sessionHistorySnapshot(
 			files["worker/execution-capacity-profiles.json"],
 	};
 	const snapshot = {
-		source: sourceSha,
+		source: appSource,
 		codexOnly: true,
 		capacity: preflightCapacityInputSha256(
 			Buffer.from(workerConfiguration["session-capacity.json"], "base64"),
@@ -6378,6 +6444,223 @@ test("protected rollback reads the restored admission and the actual Worker capa
 				h.receipt().error,
 				/DEPLOY_SESSION_RECOVERY_READBACK_UNPROVEN/u,
 			);
+	}
+});
+
+test("production Plan and Apply require cross-release Session recovery evidence", (t) => {
+	const candidateRelease = {
+		version: "v0.1.28",
+		appSource: "22f8c409a404e14bcf9b3402175ad35b6e3d6cbf",
+		releaseRun: 49694420064,
+		workerDigest:
+			"sha256:567bd56fb79ecebf596f90e1d1dbbb82acc06fcd5bb2bca1c96379bcb46628d9",
+		codexDigest:
+			"sha256:46e01c6dcd6c55d7a3569fbe820615165776bedddca651bb75155fce151f4bb6",
+	};
+	const previousRelease = {
+		version: "v0.1.27",
+		appSource: "9bd93116ca254e8368b7b343166cfc07552f4eb5",
+		releaseRun: 49096863855,
+		workerDigest:
+			"sha256:2ebb7fd262aece04233fc156cc828b095be49a3d4470d33184d0335ef4099ba6",
+		codexDigest:
+			"sha256:b3a84b408b9c61fc194c3e9748901ddb19032401c12ef622da5eca8b9607c8ae",
+	};
+	const candidate = sessionHistorySnapshot("eci", candidateRelease);
+	const input = {
+		DEPLOY_COMMAND: "deploy",
+		DEPLOY_VERSION: candidateRelease.version,
+	};
+	const original = sessionHistorySnapshot("acs", previousRelease);
+	const earlierSdk = `sha256:${"f".repeat(64)}`;
+	const historicalWithEarlierSdk = sessionHistorySnapshot("acs", {
+		...previousRelease,
+		retained: [earlierSdk],
+	});
+	// This historical revision represents an installed compatibility bridge
+	// that already adopted the candidate SDK's protected approvals.
+	const compatiblePrevious = sessionHistorySnapshot("acs", {
+		...previousRelease,
+		retained: [earlierSdk],
+		carried: [candidate],
+	});
+	const compatibleCandidate = sessionHistorySnapshot("eci", {
+		...candidateRelease,
+		carried: [historicalWithEarlierSdk],
+	});
+	const dropsEarlierSdk = sessionHistorySnapshot("eci", {
+		...candidateRelease,
+		carried: [original],
+	});
+	const replacesOriginalApprovals = sessionHistorySnapshot("eci", {
+		...candidateRelease,
+		retained: [previousRelease.codexDigest, earlierSdk],
+	});
+	for (const {
+		baseline,
+		next,
+		planPasses,
+		cached,
+		atomicFailure,
+		movedArchive,
+	} of [
+		{
+			baseline: sessionHistorySnapshot("acs", candidateRelease),
+			next: candidate,
+			planPasses: true,
+		},
+		{ baseline: original, next: candidate, planPasses: false },
+		{
+			baseline: compatiblePrevious,
+			next: dropsEarlierSdk,
+			planPasses: false,
+			cached: true,
+		},
+		{
+			baseline: compatiblePrevious,
+			next: replacesOriginalApprovals,
+			planPasses: false,
+			cached: true,
+		},
+		{
+			baseline: compatiblePrevious,
+			next: compatibleCandidate,
+			planPasses: true,
+		},
+		{
+			baseline: compatiblePrevious,
+			next: compatibleCandidate,
+			planPasses: true,
+			cached: true,
+		},
+		{
+			baseline: compatiblePrevious,
+			next: compatibleCandidate,
+			planPasses: true,
+			cached: true,
+			atomicFailure: true,
+		},
+		{
+			baseline: compatiblePrevious,
+			next: compatibleCandidate,
+			planPasses: true,
+			cached: true,
+			movedArchive: true,
+		},
+	]) {
+		const h = harness({
+			selectedRelease: next.values.deploymentRelease,
+			rollbackHistory: { 111: baseline, 112: baseline },
+			historyManifest: next.manifest,
+			bridgeMeasurement: next,
+			rollbackReadback: "mounted",
+		});
+		t.after(h.cleanup);
+		if (cached)
+			writeFileSync(
+				join(h.root, "cache.json"),
+				JSON.stringify({
+					metadata: {
+						name: "production-preflight-results",
+						uid: "fixture-results",
+						resourceVersion: "1",
+					},
+					data: { "results.gz": next.values.deploymentPreflightResults },
+				}),
+			);
+		const planStatus = h.run("plan", input);
+		const recoveryDiagnostic = readFileSync(
+			join(h.root, "temp", "deploy-executor", "output.log"),
+			"utf8",
+		).match(/Session recovery evidence: [A-Z_]+/gu);
+		assert.equal(
+			planStatus,
+			planPasses ? 0 : 1,
+			[h.receipt().error, recoveryDiagnostic].filter(Boolean).join("\n"),
+		);
+		if (planPasses) {
+			assert.equal(h.receipt().preflight, cached ? "reuse" : "required");
+			assert.equal(h.receipt().sessionRecovery.revision, 112);
+			if (cached) {
+				const plan = h.uploadAdministratorPlan();
+				const identity = releaseIdentity(h);
+				const recovery = h.receipt().sessionRecovery.binding;
+				executorCheckout(h);
+				if (movedArchive) {
+					const path = join(h.root, "values-112.json");
+					const values = JSON.parse(readFileSync(path, "utf8"));
+					const [snapshot] = JSON.parse(
+						gunzipSync(
+							Buffer.from(values.deploymentPreflightResults, "base64"),
+						),
+					);
+					const modifiedArchive = Buffer.from(
+						JSON.stringify([snapshot], null, 2),
+					);
+					values.deploymentPreflightResults =
+						gzipSync(modifiedArchive).toString("base64");
+					writeFileSync(path, JSON.stringify(values));
+				}
+				const callsBeforeApply = h.calls().length;
+				assert.equal(
+					h.run("apply", {
+						...deployApply,
+						...input,
+						...plan,
+						PLANNED_RELEASE: identity,
+						PLANNED_SESSION_RECOVERY: recovery,
+						...(atomicFailure && { FAIL_ATOMIC_SESSION_UPGRADE: "1" }),
+					}),
+					atomicFailure || movedArchive ? 1 : 0,
+					h.receipt().error,
+				);
+				const writes = h
+					.calls()
+					.slice(callsBeforeApply)
+					.filter((call) => / prod (?:deploy|verify)$/u.test(call));
+				if (movedArchive) {
+					assert.match(h.receipt().error, /DEPLOY_SESSION_RECOVERY_MOVED/u);
+					assert.deepEqual(writes, []);
+					continue;
+				}
+				assert.deepEqual(
+					writes,
+					atomicFailure
+						? ["deploy.sh prod deploy"]
+						: ["deploy.sh prod deploy", "deploy.sh prod verify"],
+				);
+				assert.equal(
+					h.receipt().sessionRecovery.restored,
+					atomicFailure ? true : undefined,
+				);
+				assert.equal(h.receipt().revisionAfter, 113);
+			}
+			continue;
+		}
+		assert.equal(h.receipt().preflight, cached ? "reuse" : "required");
+		assertFailureStage(h, "DEPLOY_STAGE_RECOVERY_EVIDENCE");
+		assert.match(
+			h.receipt().error,
+			/DEPLOY_SESSION_RECOVERY_CAPACITY_UNPROVEN/u,
+		);
+		const identity = releaseIdentity(h);
+		const recovery = h.receipt().sessionRecovery?.binding;
+		executorCheckout(h);
+		assert.equal(
+			h.run("apply", {
+				...deployApply,
+				...input,
+				PLANNED_RELEASE: identity,
+				...(recovery && { PLANNED_SESSION_RECOVERY: recovery }),
+			}),
+			1,
+		);
+		assert.match(
+			h.receipt().error,
+			/DEPLOY_SESSION_RECOVERY_CAPACITY_UNPROVEN/u,
+		);
+		assertFailureStage(h, "DEPLOY_STAGE_RECOVERY_EVIDENCE");
+		assert.ok(h.calls().every((call) => / prod (?:gate|diff)\b/u.test(call)));
 	}
 });
 
@@ -7765,19 +8048,21 @@ function releaseManifests() {
 		}),
 	};
 }
-function publicationRun() {
+function publicationRun(selectedRelease) {
+	const version = selectedRelease?.version ?? "v1.2.3";
+	const sha = selectedRelease?.source.sha ?? sourceSha;
 	return {
-		id: 123,
+		id: selectedRelease?.source.releaseRun ?? 123,
 		run_attempt: 1,
 		status: "completed",
 		conclusion: "success",
 		repository: { full_name: "AgoraIO-Extensions/agent-infra" },
 		head_repository: { full_name: "AgoraIO-Extensions/agent-infra" },
 		path: ".github/workflows/publish-images.yml",
-		head_branch: "v1.2.3",
-		head_sha: sourceSha,
+		head_branch: version,
+		head_sha: sha,
 		event: "push",
-		display_title: `push | publish-images | v1.2.3 | ${sourceSha}`,
+		display_title: `push | publish-images | ${version} | ${sha}`,
 	};
 }
 
