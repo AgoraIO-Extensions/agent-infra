@@ -670,8 +670,9 @@ Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 
   合入即批准日常配置部署。本仓库的 `version` 只接受 `vX.Y.Z`：tag source 必须在 main，
   且成功的同 attempt `Publish images` 回执完整、可读，所有渲染镜像均已同步到内部 Registry。
   创建正式 tag 即批准日常版本发布，符合下方审批条件的变更另经审批 Environment。空版本从生产已部署 revision 的
-  `deploymentRelease` 读回版本与镜像；旧 release 首次迁移须逐镜像核对现场与迁移回执一致，
-  不从 `lane.json` 推断版本。较新的 failed/pending revision 须先由部署 owner 处置。
+  `deploymentRelease` 读回版本与镜像。已有部署时，缺少或无效的 `deploymentRelease` 会阻止 `diff`、`deploy`、
+  `verify` 与 `accept`，即使指定了 tag。历史生产回执具备完整来源和镜像清单时仍可沿用，tag 字段可以缺省。
+  较新的 failed/pending revision 须先由部署 owner 处置。
   `deploy` 和 `diff` 有一项例外。已有 deployed revision 且其上的每一条 revision 均为 `failed` 时，
   仅当最新一条的 Helm manifest 可读且与 deployed revision 逐字节一致，才可把该 failed revision 作基线（#5590）。
   `pending`、历史或 manifest 不可读、内容不一致时均拒绝采用，历史不可读也不能当作首次安装。
@@ -736,9 +737,8 @@ Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 
     生产发版必需的缺陷修复与迁移后的删除除外。
   - 迁移后的代码能读取 Helm 历史中所有保留 revision 的部署仓库数据格式；某种旧格式不再被保留的 revision 使用后，
     删除对它的兼容。
-  - 只服务于已不存在状态的代码直接删除，不迁移：旧 release 首次迁移及 `release-migration.json`；v0.1.7 的 revision
-    移出 Helm 历史后，删除 v0.1.7 兼容分支与单 Agent 发布绑定。删除时一并移除本节对应的规则，包括「部署输入」中的
-    旧 release 首次迁移和「回执」中旧 release 迁移的无 tag 记录。
+  - 生产执行器已移除旧 release 首次迁移。部署仓库的 `release-migration.json` 随旧渲染脚本清退。
+    v0.1.7 的 revision 移出 Helm 历史后，删除 v0.1.7 兼容分支与单 Agent 发布绑定及本节对应规则。
   - 迁移完成后，目录检查同时列出两类环境适配代码以外的可执行文件，仍只写入回执。
 - **密钥基准**：部署计划与审批复检以「部署输入」固定的部署仓库提交中的 `.secrets/prod/` 预渲染。
   Apply 通过审批并核对输入仍是 Plan 绑定的那一份后，将变更同步到执行器 namespace 的专用 Secret。
@@ -760,7 +760,7 @@ Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 
      检查只报告数量，不输出 Session 或 Execution 标识；检查失败按需要批准处理。
 - **并发**：同一时间只允许一次生产写入运行。部署、回滚、验收与 [§10.3.5](#1035-具名-agent-卷回收维护) 的 Agent 卷回收 Apply
   使用同一队列 `deploy-production`。
-- **回执**：常规部署运行把派单提交（即运行的执行器提交）、实际从 App 源提交加载的模块、Helm 部署仓库提交、发布 tag（旧 release 迁移时明确无 tag）、App source SHA、Helm revision、`verify` 与 `accept` 结论，
+- **回执**：常规部署运行把派单提交（即运行的执行器提交）、实际从 App 源提交加载的模块、Helm 部署仓库提交、发布 tag（有记录时）、App source SHA、Helm revision、`verify` 与 `accept` 结论，
   以及标准镜像改从内部 Registry 拉取后的逐镜像 Registry 核对与 ImageCache 状态写入 Summary 和 Artifact，不含 Secret、Session 标识
   或会话内容。本仓库的 Actions 日志、Summary 与 Artifact 公开可见，所以部署入口的原始输出（渲染、
   diff、Pod 与节点地址、内部主机）只保存在集群内的日志 Secret。步骤失败时，回执的该步骤记录、Summary 与 run
@@ -901,8 +901,8 @@ OCI 同步、ECI 拉取与启动、真实网络结果及 A/B 恢复与 TLS/API �
 
 - **发布 ID**：`diff` 与 `deploy` 为部署仓库 `automaticTemplatePublication.publicationIds` 列出的模板选择 ID。镜像 digest 相对已部署
   revision 有变化的模板取 `<版本>-<模板>`，版本中的 `.` 换成 `-`，例如 `v0-1-26-codex`；没有变化的沿用已部署 revision 的 ID。部署仓库
-  未启用自动发布、设置了 `bootstrapPrepareIds` 或 `successorOf`、首次安装或已部署 revision 不带 `deploymentRelease` 时不选择，沿用部署仓库
-  的值；所选 App 源提交的发布模块早于本规则、不能按常设发布身份推导绑定时，同样不选择，也不按本节授权。同一版本重跑得到同一 ID
+  未启用自动发布、设置了 `bootstrapPrepareIds` 或 `successorOf`、首次安装时沿用部署仓库的值。
+  所选 App 源提交的发布模块早于本规则且无法按常设发布身份推导绑定时，也沿用部署仓库的值，本节授权不适用。同一版本重跑得到同一 ID
   并沿用已有记录，不产生第二个发布；不同版本得到不同 ID。
 - **常设发布身份**：集群安装方在现有发布授权 Secret 中一次性供给部署级常设发布身份，包括服务主体、签名密钥、授权修订、有效期、安装身份与
   完成状态读取者，之后不再为新 ID 追加绑定。API、Worker 与执行器按已部署 Helm revision 的模板目录推导每个发布 ID 的绑定；Secret 中已有的
