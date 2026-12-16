@@ -70,7 +70,7 @@ const templateIds = ["codex", "claude", "opencode", "pi"] as const;
 const immutableDigest = /^sha256:[a-f0-9]{64}$/u;
 
 /** Read the actual consumer's literal bindings without executing deployment configuration. */
-function templateDigests(configuration: string, component: "api" | "worker") {
+function templateDigests(configuration: string, component: "api" | "worker", codexTransports?: Map<string, string | undefined>) {
 	const invalid = "CONFIG_TEMPLATE_DIGEST_MISMATCH";
 	const { diagnostics } = ts.transpileModule(configuration, {
 		fileName: "configuration.mjs",
@@ -295,6 +295,15 @@ function templateDigests(configuration: string, component: "api" | "worker") {
 		assert(!values.has(digest.text), invalid);
 		values.add(digest.text);
 		digests.set(template.text, values);
+		if (codexTransports && template.text === "codex") {
+			assert(ts.isObjectLiteralExpression(binding), invalid);
+			const entries = binding.properties.filter(({ name }) =>
+				name && (ts.isIdentifier(name) || ts.isStringLiteral(name)) && name.text === "transport");
+			assert(entries.length <= 1, invalid);
+			const transport = entries[0] && resolve(initializer(entries[0]), locals);
+			assert(!transport || ts.isStringLiteralLike(transport), invalid);
+			codexTransports.set(digest.text, transport?.text);
+		}
 	}
 	assertConfigurationBindingsReadOnly({
 		file, declarations, protectedNames, verifiedCalls, verifiedReturns, identityCalls, failureCode: invalid,
@@ -312,8 +321,10 @@ function templateDigests(configuration: string, component: "api" | "worker") {
 }
 
 /** Read the Worker template identities from the mounted module, without executing it. */
-export function workerConfigurationTemplateDigests(configuration: string) {
-	return templateDigests(configuration, "worker");
+export function workerConfigurationRecoveryBindings(configuration: string) {
+	const codexTransports = new Map<string, string | undefined>();
+	const templateImages = templateDigests(configuration, "worker", codexTransports);
+	return { codexTransports, templateImages };
 }
 
 /** Change only the checked module's Codex digest and the two readiness bindings. */

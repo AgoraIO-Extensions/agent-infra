@@ -7,7 +7,7 @@ import {
 	workloadResourceConfigurationHashV1,
 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
 import { configurationMount } from "./configuration-mount.ts";
-import { workerConfigurationTemplateDigests } from "./configuration-source-preflight.ts";
+import { workerConfigurationRecoveryBindings } from "./configuration-source-preflight.ts";
 import {
 	admittedSessionComputes,
 	codexAcsPlacementV1,
@@ -229,24 +229,20 @@ export function assertRetainsSdkSessionRecoveryCapacity(
 	const digests = new Set(originalProfiles.filter(profile =>
 		profile.resourceProfileRef === resourceProfileRef && profile.resourceConfigurationHash === resourceConfigurationHash).map(profile => profile.imageDigest));
 	const eciHash = original.capacity.eci.resourceConfigurationHash;
-	let workerBindings: ReturnType<typeof workerConfigurationTemplateDigests> | undefined;
+	let workerBindings: ReturnType<typeof workerConfigurationRecoveryBindings> | undefined;
 	for (const profile of originalProfiles) {
 		if (profile.imageDigest === exceptDigest || profile.resourceProfileRef !== resourceProfileRef ||
 			![eciHash, resourceConfigurationHash].includes(profile.resourceConfigurationHash)) continue;
 		const key = `evidence/capacity/${profile.conformanceEvidenceHash}.json`;
 		const encoded = original.snapshot.files[key];
 		if (!digests.has(profile.imageDigest)) {
-			workerBindings ??= workerConfigurationTemplateDigests(Buffer.from(original.configuration.secret.data["configuration.mjs"], "base64").toString("utf8"));
-			if (!workerBindings.get("codex")?.has(profile.imageDigest) && [...workerBindings.values()].some(images => images.has(profile.imageDigest))) continue;
-			assert(encoded, "SESSION_RECOVERY_RETAINED_EVIDENCE_DRIFT");
-			const bytes = Buffer.from(encoded, "base64");
-			assert.equal(sha256(bytes), profile.conformanceEvidenceHash, "SESSION_RECOVERY_RETAINED_EVIDENCE_DRIFT");
-			const receipt = JSON.parse(bytes.toString("utf8"));
-			if (receipt.transport !== "paseo-sdk-pod" || receipt.scope !== "ack-runtime-capacity") continue;
-			validateCapacityBindings([{ source: { kind: "standard", templateId: "codex" } }],
-				[{ templateId: "codex", imageDigest: profile.imageDigest, transport: "paseo-sdk-pod" }],
-				{ ...original.configuration.policy, sourceSha: receipt.sourceCommit }, originalProfiles,
-				new Map([[profile.imageDigest, bytes]]), "eci");
+			workerBindings ??= workerConfigurationRecoveryBindings(Buffer.from(original.configuration.secret.data["configuration.mjs"], "base64").toString("utf8"));
+			const { codexTransports, templateImages } = workerBindings;
+			const knownNonSdk = codexTransports.has(profile.imageDigest)
+				? codexTransports.get(profile.imageDigest) === undefined
+				: [...templateImages.values()].some(images => images.has(profile.imageDigest));
+			// A historical digest with no remaining catalog entry can still back an allocation.
+			if (knownNonSdk) continue;
 		}
 		const matches = targetProfiles.filter(next => next.imageDigest === profile.imageDigest &&
 			next.resourceProfileRef === profile.resourceProfileRef && next.resourceConfigurationHash === profile.resourceConfigurationHash);

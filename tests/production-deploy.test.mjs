@@ -5755,7 +5755,7 @@ function sessionHistorySnapshot(
 	const base64Json = (value) =>
 		Buffer.from(JSON.stringify(value)).toString("base64");
 	const files = {};
-	function measureProfile(provider, imageDigest, sdk = true) {
+	function measureProfile(provider, imageDigest, sdk = true, wrapped = false) {
 		const placement =
 			provider === "acs"
 				? { sessionRuntimePlacement: { compute: "acs", architecture: "amd64" } }
@@ -5764,37 +5764,36 @@ function sessionHistorySnapshot(
 			...policy,
 			...placement,
 		});
-		const bytes = Buffer.from(
-			JSON.stringify({
-				...placement,
-				schemaVersion: 1,
-				scope: "ack-runtime-capacity",
-				sourceCommit: appSource,
-				...(sdk && { transport: "paseo-sdk-pod" }),
-				imageDigest,
-				resourceConfigurationHash,
-				computeInstanceId: `${provider}-test`,
-				storageSize: policy.storageSize,
-				storageClassName: policy.storageClassName,
-				submittedAt: 5,
-				completedAt: observedAt,
-				maximumConcurrentExecutions: 1,
-				terminalStatus: "completed",
-				replyMatched: true,
-				modelOperationCount: 1,
-				observedResources: policy.resources,
-				observedContainerResources: [
-					{
-						name: "runtime",
-						resources: piContainerResources(policy.resources, "host"),
-					},
-					{
-						name: "pi-paseo",
-						resources: piContainerResources(policy.resources, "pi"),
-					},
-				],
-			}),
-		);
+		const receipt = {
+			...placement,
+			schemaVersion: 1,
+			scope: "ack-runtime-capacity",
+			sourceCommit: appSource,
+			...(sdk && { transport: "paseo-sdk-pod" }),
+			imageDigest,
+			resourceConfigurationHash,
+			computeInstanceId: `${provider}-test`,
+			storageSize: policy.storageSize,
+			storageClassName: policy.storageClassName,
+			submittedAt: 5,
+			completedAt: observedAt,
+			maximumConcurrentExecutions: 1,
+			terminalStatus: "completed",
+			replyMatched: true,
+			modelOperationCount: 1,
+			observedResources: policy.resources,
+			observedContainerResources: [
+				{
+					name: "runtime",
+					resources: piContainerResources(policy.resources, "host"),
+				},
+				{
+					name: "pi-paseo",
+					resources: piContainerResources(policy.resources, "pi"),
+				},
+			],
+		};
+		const bytes = Buffer.from(JSON.stringify(wrapped ? { receipt } : receipt));
 		const conformanceEvidenceHash = createHash("sha256")
 			.update(bytes)
 			.digest("hex");
@@ -5813,7 +5812,9 @@ function sessionHistorySnapshot(
 		providers.map((provider) => measureProfile(provider, digest)),
 	);
 	profiles.push(
-		...eciOnlyRetained.map((digest) => measureProfile("eci", digest)),
+		...eciOnlyRetained.map((digest) =>
+			measureProfile("eci", digest, true, true),
+		),
 	);
 	profiles.push(
 		...retainedNative.map((digest) => measureProfile("eci", digest, false)),
@@ -5899,6 +5900,9 @@ function sessionHistorySnapshot(
 					.map(({ imageDigest }) => ({
 						templateId: retainedPi.includes(imageDigest) ? "pi" : "codex",
 						imageDigest,
+						...(!retainedNative.includes(imageDigest) && {
+							transport: "paseo-sdk-pod",
+						}),
 					})),
 			)}; export const workloadInput = { templateModelBindings };`,
 		).toString("base64"),
