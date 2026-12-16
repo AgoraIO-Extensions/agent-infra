@@ -7053,6 +7053,76 @@ test("compatibility and enablement bind adoption and atomic recovery to the actu
 	}
 });
 
+test("standalone Verify checks the adopted write policy and refuses an enabled mount with a residual file", async (t) => {
+	const original = sessionHistorySnapshot("acs", previousRecoveryRelease);
+	const worker = original.values.configuration.worker;
+	const [binding] = readCodexWorkerTemplateBindings(
+		Buffer.from(worker["configuration.mjs"], "base64").toString("utf8"),
+	);
+	const { profiles } = JSON.parse(
+		Buffer.from(worker["execution-capacity-profiles.json"], "base64"),
+	);
+	const approvals = [
+		{ binding, profile: parseWorkloadExecutionCapacityV1(profiles[1]) },
+	];
+	for (const [sdkWritePhase, residual] of [
+		["compatibility", false],
+		["enabled", false],
+		["enabled", true],
+	]) {
+		await t.test(
+			residual ? "enabled with residual file" : sdkWritePhase,
+			(scenario) => {
+				const active = sessionHistorySnapshot("acs", {
+					...compatibleRecoveryRelease,
+					sdkWritePhase,
+					sdkWriteApprovals:
+						sdkWritePhase === "compatibility" || residual
+							? approvals
+							: undefined,
+					carried: [original],
+					withRetainedMeasurements: true,
+				});
+				if (residual) {
+					delete active.values.sessionRuntimeScheduling.sdkWriteApprovalsSha256;
+					active.manifest = parseAllDocuments(active.manifest)
+						.map((document) => {
+							const row = document.toJSON();
+							for (const container of row.spec?.template?.spec?.containers ??
+								[])
+								if (container.env)
+									container.env = container.env.filter(
+										({ name }) =>
+											name !== "AGENT_INFRA_SDK_SESSION_WRITE_APPROVALS_SHA256",
+									);
+							return JSON.stringify(row);
+						})
+						.join("\n---\n");
+				}
+				const h = harness({
+					selectedRelease: active.values.deploymentRelease,
+					rollbackHistory: { 111: original, 112: active },
+					historyManifest: active.manifest,
+					bridgeMeasurement: active,
+					sdkRolloutReadback: true,
+					appSource: { sdkWriteApproval: true },
+				});
+				scenario.after(h.cleanup);
+				assert.equal(
+					h.run("plan", { DEPLOY_COMMAND: "verify" }),
+					residual ? 1 : 0,
+					h.receipt().error,
+				);
+				if (residual)
+					assert.match(
+						h.receipt().error,
+						/DEPLOY_SESSION_RECOVERY_READBACK_UNPROVEN/u,
+					);
+			},
+		);
+	}
+});
+
 test("standalone Verify reconstructs original SDK approvals from the deployed revision and accepted Helm history", async (t) => {
 	const original = sessionHistorySnapshot("acs", previousRecoveryRelease);
 	const active = sessionHistorySnapshot("eci", {

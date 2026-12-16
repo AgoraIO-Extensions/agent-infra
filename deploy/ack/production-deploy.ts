@@ -988,7 +988,8 @@ async function prepareSdkSessionWriteApprovalInput(context: Context) {
 		const kubectl = (args: string[]) => capture(context, "kubectl", ["--request-timeout=30s", "-n", namespace, ...args], { secret: true });
 		const deployment = recovery.sessionRecoveryDeployment(manifest, namespace, kubectl);
 		const phase = recovery.sdkSessionWritePhase(manifest, namespace);
-		if (!deployment || phase?.phase !== current?.sessionRuntimeScheduling?.sdkWritePhase)
+		if (!deployment || phase?.phase !== current?.sessionRuntimeScheduling?.sdkWritePhase ||
+			phase?.sha256 !== current?.sessionRuntimeScheduling?.sdkWriteApprovalsSha256)
 			throw new Error("SESSION_RECOVERY_WRITE_ADMISSION_DRIFT");
 		const verify = await sdkSessionRecoveryAdoptionVerifier(context);
 		const measured = recovery.storedSdkSessionRecovery(manifest, values, namespace, validateDeploymentRelease(values.deploymentRelease), verify, kubectl);
@@ -2888,7 +2889,30 @@ async function plan(context: Context): Promise<void> {
 	}
 	if (command === "verify") {
 		if (!preflight?.ready) throw new DeployError("DEPLOY_PREFLIGHT_INCOMPLETE", "deployed release lacks verified preflight results");
-		verifyOrdinaryDeployment(context, context.selectedRevision!);
+		const revision = context.selectedRevision!;
+		const declared = context.liveValues?.sessionRuntimeScheduling;
+		const recovery = await import("./session-compute-recovery.ts");
+		const manifest = releaseManifest(context, revision);
+		const namespace = context.lane!.namespace;
+		const kubectl = (args: string[]) => capture(context, "kubectl", ["--request-timeout=30s", "-n", namespace, ...args], { secret: true });
+		let verifyStaged = false;
+		try {
+			const phase = recovery.sdkSessionWritePhase(manifest, namespace);
+			if (phase?.phase !== declared?.sdkWritePhase || phase?.sha256 !== declared?.sdkWriteApprovalsSha256)
+				throw new Error("SESSION_RECOVERY_WRITE_ADMISSION_DRIFT");
+			if (phase) {
+				verifyStaged = true;
+				const deployment = recovery.sessionRecoveryDeployment(manifest, namespace, kubectl);
+				recovery.confirmLiveSdkSessionRecovery(manifest, namespace, kubectl, deployment?.platformAdmissionSha256);
+				recovery.confirmSdkSessionWriteRollout(manifest, namespace, kubectl);
+			}
+		} catch (error) {
+			logSessionRecoveryEvidenceFailure(context, error);
+			throw new DeployError("DEPLOY_SESSION_RECOVERY_READBACK_UNPROVEN", "could not confirm Session write admission from the deployed revision");
+		}
+		verifyOrdinaryDeployment(context, revision);
+		if (verifyStaged && deployedReleaseRevision(context) !== revision)
+			throw new DeployError("DEPLOY_RELEASE_MOVED", "production revision moved during Session write verification");
 	}
 	if (command === "accept") await accept(context);
 	if (command === "deploy") {

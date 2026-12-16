@@ -88,11 +88,8 @@ export function sdkSessionWritePhase(manifest: string, namespace: string) {
 	assert(first && second && first.phase === second.phase && first.digest === second.digest, sdkWriteDrift);
 	const phase = first.phase;
 	assert(phase === "compatibility" || phase === "enabled", sdkWriteDrift);
-	if (phase === "enabled") {
-		assert(first.digest === undefined, sdkWriteDrift);
-		return { phase, sha256: undefined, approvals: undefined, bytes: undefined } as const;
-	}
-	assert(/^[a-f0-9]{64}$/u.test(first.digest ?? ""), sdkWriteDrift);
+	if (phase === "enabled") assert(first.digest === undefined, sdkWriteDrift);
+	else assert(/^[a-f0-9]{64}$/u.test(first.digest ?? ""), sdkWriteDrift);
 	const bytesBySide = sides.map(({ component, spec }) => {
 		const directory = component === "api" ? "/app/deployment" : "/var/run/agent-infra/deployment";
 		const container = spec?.containers?.find((row: any) => row.name === `platform-${component}`);
@@ -106,16 +103,23 @@ export function sdkSessionWritePhase(manifest: string, namespace: string) {
 		const secrets = documents.filter(row => row.kind === "Secret" && row.metadata?.name === volumes[0].secret.secretName &&
 			(!row.metadata.namespace || row.metadata.namespace === namespace));
 		assert(secrets.length === 1 && secrets[0].immutable === true, sdkWriteDrift);
+		assert(!Object.hasOwn(secrets[0].stringData ?? {}, sdkWriteApprovalsFile), sdkWriteDrift);
 		const encoded = secrets[0].data?.[sdkWriteApprovalsFile];
+		if (phase === "enabled") {
+			assert(!Object.hasOwn(secrets[0].data ?? {}, sdkWriteApprovalsFile), sdkWriteDrift);
+			return;
+		}
 		assert(typeof encoded === "string" && encoded, sdkWriteDrift);
 		const bytes = Buffer.from(encoded, "base64");
 		assert(bytes.toString("base64") === encoded && sha256(bytes) === first.digest, sdkWriteDrift);
 		return bytes;
 	});
-	assert(bytesBySide[0]!.equals(bytesBySide[1]!), sdkWriteDrift);
-	const value = JSON.parse(bytesBySide[0]!.toString("utf8"));
+	if (phase === "enabled") return { phase, sha256: undefined, approvals: undefined, bytes: undefined } as const;
+	const [apiBytes, workerBytes] = bytesBySide;
+	assert(apiBytes && workerBytes && apiBytes.equals(workerBytes), sdkWriteDrift);
+	const value = JSON.parse(apiBytes.toString("utf8"));
 	assert(value.schemaVersion === 1 && Array.isArray(value.approvals), sdkWriteDrift);
-	return { phase, sha256: first.digest, approvals: value.approvals, bytes: bytesBySide[0]! } as const;
+	return { phase, sha256: first.digest, approvals: value.approvals, bytes: apiBytes } as const;
 }
 
 
