@@ -57,6 +57,7 @@ node scripts/dev-agents/state.mjs blocker list
    - 输入问题（版本、Helm 提交、镜像未同步）：修正输入后按原派单范围处理。生产 `deploy` 的首个 attempt 仅 Plan 失败、
      且同一 attempt 的完整 jobs 证明后续 job 全部跳过时，沿用现有 `deploy-production` 卡点记录结论。
      执行 `node scripts/dev-agents/state.mjs blocker update deploy-production located --failure-attempt <run>/<attempt> --expect-registration <登记标识> --conclusion "已修正生产 Plan <run>/<attempt> <完整目标 SHA>。<原因和实际修正>"`。
+     队列对已启动 Apply 的失败给出 `failure.applyReconciled` 时，在同一命令的结论使用 `已修正生产 Apply`，完成同次失败的排查和修正。
      SHA 使用原派单冻结的合法候选，兼容已采用时使用同一 App。写权限按第 2 步核对。允许发版的派单回到第 4 步取得新的独立 Verify。
    - 需要改代码：交回主会话，写明错误码、失败位置和建议，由主会话派实现 Agent；
    - 需要人（凭据、权限、外部系统）：`state.mjs blocker update deploy-<目标> waiting --conclusion "<原因>"`，生产加同一
@@ -127,6 +128,11 @@ node scripts/dev-agents/state.mjs blocker list
 首个 attempt 的完整 jobs 都能证明未执行 Apply 时才可续做。重复唤醒先查已有运行和队列。
 已查明的 Plan 输入失败需有第 3 步的修正结论，并用在该失败结束后启动的独立 Verify 确认实际采用结果。缺页、重跑遮盖前次结果或
 时序相交时继续补读。读取镜像之后再次核对队列、失败 attempt、修正结论和 Verify。
+混合失败历史中，`failedDeploys` 列出从当前成功写入基线起的失败。较早的失败仍按原工作流运行和回执追溯。
+已启动 Apply 的 attempt 需要同次原始 Plan、Apply、完整 jobs 和前后采用快照。成功 Apply 应有原采用快照，
+且 revision 存储对象在其实际 Apply 步骤中建立。随后用独立 Verify 核对同一安装、Helm 历史与实际版本。
+Helm、密钥基准、预检采用、历史回执或
+模板激活一旦可能提交且结果未核实，继续排查。按工程 Spec §10.4.1 保留先前测量的未知结果和原采用约束。
 
 ```bash
 node deploy/release/production-release.ts <冻结完整提交> <生产 Verify 运行编号> [<镜像同步运行编号>]

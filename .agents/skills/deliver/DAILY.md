@@ -29,7 +29,7 @@
      并在回复里写明。当天之后的唤醒沿用它，即使又有 Daily Gate 通过，第二天再重新选。
 2. **发版**：生产忙时结束本次。否则按顺序取第一个符合的情况：
    - `chain-failed` 已记录 [release 第 3 步](../release/SKILL.md#3-排查部署链失败)的同一失败 attempt 输入修正，且
-     完整队列的 `failure.beforeApply` 证明该次失败未写时，继续下面的回滚、版本和阶段核对。其余 `chain-failed` 派
+     完整队列给出 `failure.beforeApply` 或 `failure.applyReconciled` 时，继续下面的回滚、版本和阶段核对。其余 `chain-failed` 派
      「Daily 排查生产部署链」，同一失败 attempt 只派一次。本次发版记为失败，进入第 3 步。
    - 最后一次确认的版本变更为 `rollback` 时暂停发版，直至核实后续成功的 `deploy`（例如紧急修复）。在汇总里写明，进入第 3 步。
    - 版本或写入顺序待核实则先按 release 第 1 步回读生产，记录未就绪。发版与生产验收等待证据，继续核对 p1。
