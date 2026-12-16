@@ -1444,6 +1444,149 @@ test("a bootstrap role from before namespace GET can acquire both published gran
 	);
 });
 
+test("scheduler migration updates only the exact current sampling policy", async () => {
+	const { installPreviewInputs } = await import(entry);
+	const { previewResourceScope } = await import(
+		"../deploy/ack/preview-input-guards.ts"
+	);
+	const { target, io, objects, writes, save } = await fixture("p2");
+	const namespace = "agent-infra-preview-p2";
+	save(selectedNamespace(namespace, target.profile.installationId), uid(12));
+	installPreviewInputs(
+		"apply",
+		target,
+		io,
+		installPreviewInputs("plan", target, io),
+	);
+	const id = `validatingadmissionpolicy//${namespace}-resource-scope`;
+	const desired = objects.get(id);
+	const baseline = {
+		...desired,
+		spec: {
+			...desired.spec,
+			...previewResourceScope(target.profile, true, false),
+		},
+	};
+	const old = save(baseline, desired.metadata.uid);
+	const plan = installPreviewInputs("plan", target, io);
+	assert.deepEqual(plan.samplingMigrations, [
+		{
+			name: old.metadata.name,
+			uid: old.metadata.uid,
+			resourceVersion: old.metadata.resourceVersion,
+			baselineSha256: createHash("sha256")
+				.update(JSON.stringify(old.spec))
+				.digest("hex"),
+		},
+	]);
+	const start = writes.length;
+	const scopeBinding = objects.get(
+		`validatingadmissionpolicybinding//${old.metadata.name}`,
+	);
+	for (const changed of [
+		{ ...old, metadata: { ...old.metadata, uid: uid(181) } },
+		{ ...old, metadata: { ...old.metadata, resourceVersion: "9181" } },
+		{
+			...old,
+			spec: {
+				...old.spec,
+				validations: [
+					...old.spec.validations,
+					{ expression: "true", message: "unexpected" },
+				],
+			},
+		},
+	]) {
+		objects.set(id, changed);
+		assert.throws(
+			() => installPreviewInputs("apply", target, io, plan),
+			/OWNERSHIP_CHANGED/u,
+		);
+	}
+	objects.set(id, old);
+	objects.delete(`validatingadmissionpolicybinding//${old.metadata.name}`);
+	assert.throws(
+		() => installPreviewInputs("apply", target, io, plan),
+		/OWNERSHIP_CHANGED/u,
+	);
+	objects.set(
+		`validatingadmissionpolicybinding//${old.metadata.name}`,
+		scopeBinding,
+	);
+	assert.throws(
+		() => installPreviewInputs("readback", target, io, plan),
+		/INCOMPLETE/u,
+	);
+	assert.equal(writes.length, start);
+
+	const kube = io.kube;
+	io.kube = (args, body) => {
+		if (args[0] === "patch" && args[2] === old.metadata.name)
+			save(old, old.metadata.uid);
+		return kube(args, body);
+	};
+	assert.throws(() => installPreviewInputs("apply", target, io, plan));
+	assert.deepEqual(objects.get(id).spec, old.spec);
+	assert.equal(writes.length, start + 1);
+	io.kube = kube;
+
+	const retry = installPreviewInputs("plan", target, io);
+	const before = new Map(objects);
+	assert.equal(
+		installPreviewInputs("apply", target, io, retry).state,
+		"installed",
+	);
+	assert.equal(writes.length, start + 2);
+	assert.deepEqual(writes.at(-1).body, [
+		{ op: "test", path: "/metadata/uid", value: old.metadata.uid },
+		{
+			op: "test",
+			path: "/metadata/resourceVersion",
+			value: retry.samplingMigrations[0].resourceVersion,
+		},
+		{ op: "replace", path: "/spec", value: desired.spec },
+	]);
+	const live = objects.get(id);
+	for (const [key, object] of before)
+		if (key !== id) assert.deepEqual(objects.get(key), object);
+
+	objects.set(id, {
+		...live,
+		status: {
+			...live.status,
+			observedGeneration: live.metadata.generation - 1,
+		},
+	});
+	assert.throws(
+		() => installPreviewInputs("readback", target, io, retry),
+		/INCOMPLETE/u,
+	);
+	objects.set(id, {
+		...live,
+		status: {
+			...live.status,
+			typeChecking: {
+				expressionWarnings: [
+					{
+						fieldRef: "spec.validations[0].expression",
+						warning: "fixture CEL warning",
+					},
+				],
+			},
+		},
+	});
+	assert.throws(
+		() => installPreviewInputs("readback", target, io, retry),
+		/OWNERSHIP_CHANGED/u,
+	);
+	objects.set(id, live);
+	assert.equal(
+		installPreviewInputs("readback", target, io, retry).state,
+		"installed",
+	);
+	assert.equal(writes.length, start + 2);
+});
+
 test("the original installer migrates exact old sampling guards and bootstrap rules under one plan", async () => {
 	const { installPreviewInputs } = await import(entry);
 	const { previewResourceScope } = await import(

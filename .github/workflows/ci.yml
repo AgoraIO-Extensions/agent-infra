@@ -1390,6 +1390,8 @@ jobs:
           ACK_4438_TEST_KUBECONFIG="$state_dir/kubeconfig" \
             ACK_4438_TEST_ORIGINAL_BOOTSTRAP="$state_dir/deploy/ack/external-service-acceptance/bootstrap.ts" \
             node --test tests/ack-4438-admission.test.ts
+          ACK_5735_TEST_KUBECONFIG="$state_dir/kubeconfig" ACK_5735_TEST_CONTEXT=kind-ack-4438-admission \
+            node --test tests/ack-preview-source-admission.test.ts
       - name: Build Workload dependencies
         run: pnpm exec turbo run build --filter=@agent-infra/platform-worker
       - name: Verify Kubernetes lifecycle and isolation
