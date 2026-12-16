@@ -24,6 +24,7 @@ const rendererPath = "deploy/ack/production-evaluation-input.ts";
 const configurationPaths = [
 	"deploy/ack/production-configuration.ts",
 	"deploy/ack/production-image-markers.ts",
+	"deploy/ack/production-render-values.ts",
 ];
 const repository = "AgoraIO-Extensions/agent-infra";
 
@@ -286,6 +287,88 @@ process.stdout.write(JSON.stringify(values));\n`;
 	);
 	assert.equal(executor.status, 0, executor.stderr);
 	assert.equal(rendered.stdout, executor.stdout);
+	await t.test(
+		"installer generates selected release values from the pinned tools and App",
+		async () => {
+			const publishedPrefix = "publish.fixture.invalid/platform";
+			const pullPrefix = "pull.fixture.invalid/platform";
+			const sha = deploymentRelease.source.sha;
+			const image = (name: string) => ({
+				repository: `${publishedPrefix}/${name}`,
+				digest: `sha256:${"a".repeat(64)}`,
+			});
+			const manifest = (images: Record<string, ReturnType<typeof image>>) => ({
+				schemaVersion: 1,
+				commitSha: sha,
+				platform: "linux/amd64",
+				images,
+			});
+			const receipt = {
+				source: { ...deploymentRelease.source, releaseRun: 1, attempt: 1 },
+				manifests: {
+					"platform-amd64": manifest({
+						web: image("web"),
+						platformApi: image("platform-api"),
+						platformWorker: image("platform-worker"),
+						enterpriseDirectorySync: image("enterprise-directory-sync"),
+					}),
+					"runtime-host": manifest({
+						runtimeHost: image("agent-runtime-host"),
+					}),
+					"templates-amd64": manifest(
+						Object.fromEntries(
+							["codex", "claude", "opencode", "pi"].map((id) => [
+								id,
+								image(`agent-runtime-${id}`),
+							]),
+						),
+					),
+				},
+			};
+			const selectedRelease = join(root, "selected-release.json");
+			writeFileSync(selectedRelease, JSON.stringify(receipt));
+			const lane = join(environment, "environments/prod");
+			const material = join(environment, ".secrets/prod/material");
+			mkdirSync(lane, { recursive: true });
+			mkdirSync(material, { recursive: true });
+			writeFileSync(
+				join(lane, "lane.json"),
+				JSON.stringify({
+					namespace: "agent-infra",
+					cluster: { kubeSystemUid: "fixture" },
+					images: { pullPrefix, pullSecret: "fixture" },
+				}),
+			);
+			writeFileSync(
+				join(material, "installation.json"),
+				JSON.stringify({ installationId: "fixture" }),
+			);
+			writeFileSync(
+				join(environment, ".secrets/prod/secrets.json"),
+				'{"items":{}}',
+			);
+			const prepared = await prepare({
+				AGENT_INFRA_RELEASE_FILE: selectedRelease,
+			});
+			const generated = JSON.parse(
+				(
+					await prepared.renderSelectedValues(environment, {
+						environment: "prod",
+						publishedPrefix,
+					})
+				).json,
+			);
+			assert.deepEqual(generated.deploymentRelease, receipt);
+			assert.equal(
+				generated.configuration.worker[companion],
+				appBytes.toString("base64"),
+			);
+			assert.equal(
+				generated.images.worker,
+				`${pullPrefix}/platform-worker@sha256:${"a".repeat(64)}`,
+			);
+		},
+	);
 	await t.test(
 		"production renders the selected role templates through both frozen tools entry points",
 		(t) => {
