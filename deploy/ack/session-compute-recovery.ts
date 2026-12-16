@@ -177,14 +177,14 @@ export function sdkSessionRecoveryApprovals(configuration: RecoveryConfiguration
 		const bytes = Buffer.from(encoded, "base64");
 		validateCapacityBindings([{ source: { kind: "standard", templateId: "codex" } }],
 			[{ templateId: "codex", imageDigest: sdkDigest, transport: "paseo-sdk-pod" }],
-			selected, profiles, new Map([[sdkDigest, bytes]]), compute);
-		const measured = JSON.parse(bytes.toString("utf8"));
-		assert(measured.completedAt <= Date.now(), "SESSION_RECOVERY_CAPACITY_CLOCK_INVALID");
-		if (compute === session) {
-			const preflight = JSON.parse(Buffer.from(snapshot.files["evidence/template-validation/codex/preflight.json"]!, "base64").toString("utf8"));
-			assert(measured.completedAt === preflight.validatedAt && measured.modelOperationCount === preflight.modelOperationCount,
-				"SESSION_RECOVERY_MODEL_EVIDENCE_DRIFT");
-		}
+			selected, profiles, new Map([[sdkDigest, bytes]]), compute, measured => {
+				assert(measured.completedAt <= Date.now(), "SESSION_RECOVERY_CAPACITY_CLOCK_INVALID");
+				if (compute === session) {
+					const preflight = JSON.parse(Buffer.from(snapshot.files["evidence/template-validation/codex/preflight.json"]!, "base64").toString("utf8"));
+					assert(measured.completedAt === preflight.validatedAt && measured.modelOperationCount === preflight.modelOperationCount,
+						"SESSION_RECOVERY_MODEL_EVIDENCE_DRIFT");
+				}
+			});
 		return [compute, profile];
 	})) as Record<"eci" | "acs", ReturnType<typeof parseWorkloadExecutionCapacityV1>>;
 }

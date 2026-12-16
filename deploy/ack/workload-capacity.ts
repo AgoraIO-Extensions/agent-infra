@@ -75,7 +75,7 @@ function verifyMeasurement(
 		value.maximumConcurrentExecutions === 1 && capacity === 1 &&
 		value.terminalStatus === "completed" && value.replyMatched === true &&
 		Number.isSafeInteger(value.submittedAt) && Number.isSafeInteger(value.completedAt) &&
-		value.completedAt >= value.submittedAt, "CAPACITY_EVIDENCE_NOT_MEASURED");
+		value.submittedAt >= 0 && value.completedAt >= value.submittedAt, "CAPACITY_EVIDENCE_NOT_MEASURED");
 	const facts = value.modelFacts;
 	assert(value.scope === "ack-runtime-capacity"
 		? Number.isSafeInteger(value.modelOperationCount) && value.modelOperationCount >= 1
@@ -121,10 +121,12 @@ function verifyMeasurement(
 			assert(value.observedExecutorResources === undefined && value.observedInitResources === undefined, "CAPACITY_EXECUTOR_LAYOUT_UNEXPECTED");
 		}
 	}
+	return value as { completedAt: number; modelOperationCount?: number };
 }
 
 /** Read-only gate: Agent readiness does not prove that a Session can be allocated. */
-export function validateCapacityBindings(requests: any[], templates: any[], policy: any, profiles: any[], evidence: Map<string, Uint8Array>, sessionCompute?: "eci" | "acs") {
+export function validateCapacityBindings(requests: any[], templates: any[], policy: any, profiles: any[], evidence: Map<string, Uint8Array>,
+	sessionCompute?: "eci" | "acs", verifyEvidence?: (measurement: ReturnType<typeof verifyMeasurement>) => void) {
 	assert(Array.isArray(requests) && requests.length > 0 && requests.length <= 20);
 	assert(Array.isArray(templates) && Array.isArray(profiles));
 	for (const profile of profiles) parseWorkloadExecutionCapacityV1(profile);
@@ -156,7 +158,9 @@ export function validateCapacityBindings(requests: any[], templates: any[], poli
 		assert(profile.schemaVersion === 1 && profile.maximumConcurrentExecutions === 1 && /^[a-f0-9]{64}$/u.test(profile.conformanceEvidenceHash) && !/^0+$/u.test(profile.conformanceEvidenceHash), "CAPACITY_PROFILE_UNMEASURED");
 		const bytes = evidence.get(imageDigest);
 		assert(bytes && hash(bytes) === profile.conformanceEvidenceHash, "CAPACITY_EVIDENCE_MISMATCH");
-		verifyMeasurement(bytes, imageDigest, policy, profile.maximumConcurrentExecutions, source.kind === "standard" ? source.templateId : "custom", matches[0]?.transport, matches[0]?.companionCpuLimitPercent, sessionCompute);
+		const measurement = verifyMeasurement(bytes, imageDigest, policy, profile.maximumConcurrentExecutions,
+			source.kind === "standard" ? source.templateId : "custom", matches[0]?.transport, matches[0]?.companionCpuLimitPercent, sessionCompute);
+		verifyEvidence?.(measurement);
 		checked.add(imageDigest);
 	}
 	return { schemaVersion: 1, kind: "ack-workload-capacity", imageCount: checked.size, resourceConfigurationHash: resourcesHash, businessVerified: false };

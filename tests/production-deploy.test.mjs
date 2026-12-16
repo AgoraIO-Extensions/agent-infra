@@ -5725,6 +5725,7 @@ function sessionHistorySnapshot(
 		retainedNative = [],
 		retainedPi = [],
 		carried = [],
+		wrapCapacityReceipt = (receipt) => receipt,
 	} = {},
 ) {
 	const manifests = releaseManifests();
@@ -5793,7 +5794,9 @@ function sessionHistorySnapshot(
 				},
 			],
 		};
-		const bytes = Buffer.from(JSON.stringify(wrapped ? { receipt } : receipt));
+		const bytes = Buffer.from(
+			JSON.stringify(wrapped ? { receipt } : wrapCapacityReceipt(receipt)),
+		);
 		const conformanceEvidenceHash = createHash("sha256")
 			.update(bytes)
 			.digest("hex");
@@ -6475,25 +6478,27 @@ test("protected rollback reads the restored admission and the actual Worker capa
 	}
 });
 
+const candidateRecoveryRelease = {
+	version: "v0.1.28",
+	appSource: "22f8c409a404e14bcf9b3402175ad35b6e3d6cbf",
+	releaseRun: 49694420064,
+	workerDigest:
+		"sha256:567bd56fb79ecebf596f90e1d1dbbb82acc06fcd5bb2bca1c96379bcb46628d9",
+	codexDigest:
+		"sha256:46e01c6dcd6c55d7a3569fbe820615165776bedddca651bb75155fce151f4bb6",
+};
+const previousRecoveryRelease = {
+	version: "v0.1.27",
+	appSource: "9bd93116ca254e8368b7b343166cfc07552f4eb5",
+	releaseRun: 49096863855,
+	workerDigest:
+		"sha256:2ebb7fd262aece04233fc156cc828b095be49a3d4470d33184d0335ef4099ba6",
+	codexDigest:
+		"sha256:b3a84b408b9c61fc194c3e9748901ddb19032401c12ef622da5eca8b9607c8ae",
+};
 test("production Plan and Apply require cross-release Session recovery evidence", (t) => {
-	const candidateRelease = {
-		version: "v0.1.28",
-		appSource: "22f8c409a404e14bcf9b3402175ad35b6e3d6cbf",
-		releaseRun: 49694420064,
-		workerDigest:
-			"sha256:567bd56fb79ecebf596f90e1d1dbbb82acc06fcd5bb2bca1c96379bcb46628d9",
-		codexDigest:
-			"sha256:46e01c6dcd6c55d7a3569fbe820615165776bedddca651bb75155fce151f4bb6",
-	};
-	const previousRelease = {
-		version: "v0.1.27",
-		appSource: "9bd93116ca254e8368b7b343166cfc07552f4eb5",
-		releaseRun: 49096863855,
-		workerDigest:
-			"sha256:2ebb7fd262aece04233fc156cc828b095be49a3d4470d33184d0335ef4099ba6",
-		codexDigest:
-			"sha256:b3a84b408b9c61fc194c3e9748901ddb19032401c12ef622da5eca8b9607c8ae",
-	};
+	const candidateRelease = candidateRecoveryRelease;
+	const previousRelease = previousRecoveryRelease;
 	const candidate = sessionHistorySnapshot("eci", candidateRelease);
 	const input = {
 		DEPLOY_COMMAND: "deploy",
@@ -6539,6 +6544,7 @@ test("production Plan and Apply require cross-release Session recovery evidence"
 		next,
 		planPasses,
 		cached,
+		measureBeforeDeploy,
 		atomicFailure,
 		movedArchive,
 	} of [
@@ -6570,6 +6576,7 @@ test("production Plan and Apply require cross-release Session recovery evidence"
 			baseline: compatiblePrevious,
 			next: compatibleCandidate,
 			planPasses: true,
+			measureBeforeDeploy: true,
 		},
 		{
 			baseline: compatiblePrevious,
@@ -6603,6 +6610,7 @@ test("production Plan and Apply require cross-release Session recovery evidence"
 			rollbackHistory: { 111: baseline, 112: baseline },
 			historyManifest: next.manifest,
 			bridgeMeasurement: next,
+			acceptance: measureBeforeDeploy,
 			rollbackReadback: "mounted",
 		});
 		t.after(h.cleanup);
@@ -6631,7 +6639,9 @@ test("production Plan and Apply require cross-release Session recovery evidence"
 		if (planPasses) {
 			assert.equal(h.receipt().preflight, cached ? "reuse" : "required");
 			assert.equal(h.receipt().sessionRecovery.revision, 112);
-			if (cached) {
+			if (cached || measureBeforeDeploy) {
+				if (measureBeforeDeploy)
+					assert.ok(h.receipt().preflightMeasurementKeys.length > 0);
 				const plan = h.uploadAdministratorPlan();
 				const identity = releaseIdentity(h);
 				const recovery = h.receipt().sessionRecovery.binding;
@@ -6668,6 +6678,17 @@ test("production Plan and Apply require cross-release Session recovery evidence"
 					.calls()
 					.slice(callsBeforeApply)
 					.filter((call) => / prod (?:deploy|verify)$/u.test(call));
+				if (measureBeforeDeploy) {
+					assert.equal(h.receipt().preflight, "measured");
+					const effects = h.calls().slice(callsBeforeApply);
+					const measurement = effects.findIndex((call) =>
+						/ prod preflight(?:-retained)?$/u.test(call),
+					);
+					assert.ok(
+						measurement >= 0 &&
+							measurement < effects.indexOf("deploy.sh prod diff"),
+					);
+				}
 				if (movedArchive) {
 					assert.match(h.receipt().error, /DEPLOY_SESSION_RECOVERY_MOVED/u);
 					assert.deepEqual(writes, []);
@@ -6716,6 +6737,82 @@ test("production Plan and Apply require cross-release Session recovery evidence"
 		);
 		assertFailureStage(h, "DEPLOY_STAGE_RECOVERY_EVIDENCE");
 		assert.ok(h.calls().every((call) => / prod (?:gate|diff)\b/u.test(call)));
+	}
+});
+
+test("protected cross-release CLI rejects invalid SDK measurement clocks before writes", async (t) => {
+	for (const [description, corrupt] of [
+		[
+			"future completion inside a receipt envelope",
+			(receipt) => ({
+				receipt: { ...receipt, completedAt: 4102444800000 },
+				completedAt: 10,
+			}),
+		],
+		[
+			"negative submission time",
+			(receipt) => ({ ...receipt, submittedAt: -1 }),
+		],
+	]) {
+		await t.test(description, (subtest) => {
+			const old = sessionHistorySnapshot("acs", previousRecoveryRelease);
+			const candidate = sessionHistorySnapshot("eci", {
+				...candidateRecoveryRelease,
+				wrapCapacityReceipt: (receipt) =>
+					receipt.sessionRuntimePlacement?.compute === "acs"
+						? corrupt(receipt)
+						: receipt,
+			});
+			const baseline = sessionHistorySnapshot("acs", {
+				...previousRecoveryRelease,
+				carried: [candidate],
+			});
+			const next = sessionHistorySnapshot("eci", {
+				...candidateRecoveryRelease,
+				wrapCapacityReceipt: (receipt) =>
+					receipt.sessionRuntimePlacement?.compute === "acs"
+						? corrupt(receipt)
+						: receipt,
+				carried: [old],
+			});
+			const h = harness({
+				selectedRelease: next.values.deploymentRelease,
+				rollbackHistory: { 111: baseline, 112: baseline },
+				historyManifest: next.manifest,
+				bridgeMeasurement: next,
+				acceptance: true,
+			});
+			subtest.after(h.cleanup);
+			const input = {
+				DEPLOY_COMMAND: "deploy",
+				DEPLOY_VERSION: candidateRecoveryRelease.version,
+			};
+			const planStatus = h.run("plan", input);
+			const planError = h.receipt().error;
+			const plan = planStatus === 0 ? h.uploadAdministratorPlan() : {};
+			const recovery = h.receipt().sessionRecovery?.binding;
+			const identity = releaseIdentity(h);
+			executorCheckout(h);
+			const applyStatus = h.run("apply", {
+				...deployApply,
+				...input,
+				...plan,
+				PLANNED_RELEASE: identity,
+				...(recovery && { PLANNED_SESSION_RECOVERY: recovery }),
+			});
+			assert.deepEqual(
+				[planStatus, applyStatus],
+				[1, 1],
+				`production steps: ${h.calls().join(", ")}`,
+			);
+			assert.match(planError, /DEPLOY_SESSION_RECOVERY_CAPACITY_UNPROVEN/u);
+			assert.match(
+				h.receipt().error,
+				/DEPLOY_SESSION_RECOVERY_CAPACITY_UNPROVEN/u,
+			);
+			assertFailureStage(h, "DEPLOY_STAGE_RECOVERY_EVIDENCE");
+			assert.ok(h.calls().every((call) => / prod (?:gate|diff)\b/u.test(call)));
+		});
 	}
 });
 
