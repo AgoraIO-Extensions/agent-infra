@@ -12,10 +12,11 @@ import {
 } from "@agent-infra/contracts/runtime";
 import { resolveCurrentTaskUserV1 } from "@agent-infra/identity";
 import { bindStandardTemplateRegistryDeploymentV1 } from "@agent-infra/image-registry/deployment";
-import type { AgentDefaultRelayKeyEndpointPolicyV1 } from "@agent-infra/model-catalog";
 import {
+	type AgentDefaultRelayKeyEndpointPolicyV1,
 	previewCandidateDecisionTokenFile,
 	previewCandidateSha256,
+	readSdkSessionWriteApprovalsV1,
 } from "@agent-infra/model-catalog";
 import { requireEvaluationObjectStorageV1 } from "@agent-infra/object-storage";
 import {
@@ -663,6 +664,11 @@ const {
 } = configuredWorkloadInput;
 const workloadInput = {
 	...configuredWorkload,
+	sdkSessionWriteApprovals: await readSdkSessionWriteApprovalsV1(
+		"/var/run/agent-infra/deployment/sdk-session-write-approvals.json",
+		process.env.AGENT_INFRA_SDK_SESSION_WRITE_APPROVALS_SHA256,
+		process.env.AGENT_INFRA_SDK_SESSION_WRITE_PHASE,
+	),
 	certificateReconciliationWrites: certificateReconciliationWrites === "true",
 	retainedPvcIdentityWrites: retainedPvcIdentityWrites === "true",
 	policy: {
@@ -1402,6 +1408,7 @@ async function createPreparedOwning(
 		confirmSavedPersonalRelayKey: savedPersonalKeyConfirmation?.confirm,
 		employeeAuthority,
 		sessionSandboxReserves,
+		sdkSessionWriteApprovals: workload.sdkSessionWriteApprovals,
 		workspaceCheckpointProfile,
 	});
 	const executorStartupTimeout =

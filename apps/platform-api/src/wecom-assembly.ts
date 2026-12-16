@@ -30,6 +30,7 @@ export interface WecomApiDeploymentV1 {
 	readonly maximumWaitingTasksPerAgent?: number;
 	readonly workspaceCheckpointProfile?: WorkspaceCheckpointPodProfileV1;
 	readonly sessionSandboxReserves?: SessionSandboxReserveConfigurationV1;
+	readonly sdkSessionWriteApprovals?: readonly import("@agent-infra/model-catalog").SdkSessionWriteApprovalV1[];
 	readonly identity: WecomIdentityPortV1;
 	readonly connectionAuthorization?: WecomConnectionAuthorizationPortV1;
 	readonly userDirectory?: TaskUserDirectoryV1;
@@ -94,13 +95,7 @@ export function assembleWecomApiV1(
 	const receipts = assembleWecomReceiptApiV1(
 		databaseUrl,
 		deployment.identity,
-		deployment.userDirectory,
-		deployment.connectionAuthorization,
-		deployment.sessionSandboxReserves,
-		deployment.maximumWaitingTasksPerAgent,
-		deployment.confirmSavedPersonalRelayKey,
-		deployment.workspaceCheckpointProfile,
-		deployment.candidateAgentId,
+		deployment,
 	);
 	const { store, authorization } = receipts;
 	// #3375：与 Web 读取同一 Runtime 展示投影中的补充指令能力。
@@ -144,17 +139,34 @@ export function assembleWecomApiV1(
 export function assembleWecomReceiptApiV1(
 	databaseUrl: string,
 	identity: WecomIdentityPortV1,
-	userDirectory?: TaskUserDirectoryV1,
-	connectionAuthorization?: WecomConnectionAuthorizationPortV1,
-	sessionSandboxReserves?: SessionSandboxReserveConfigurationV1,
-	maximumWaitingTasksPerAgent?: number,
-	confirmSavedPersonalRelayKey?: ConfirmSavedPersonalRelayKeyV1,
-	workspaceCheckpointProfile?: WorkspaceCheckpointPodProfileV1,
-	candidateAgentId?: string,
+	options: Partial<
+		Pick<
+			WecomApiDeploymentV1,
+			| "candidateAgentId"
+			| "sessionSandboxReserves"
+			| "sdkSessionWriteApprovals"
+			| "workspaceCheckpointProfile"
+			| "userDirectory"
+			| "connectionAuthorization"
+			| "maximumWaitingTasksPerAgent"
+			| "confirmSavedPersonalRelayKey"
+		>
+	> = {},
 ) {
+	const {
+		candidateAgentId,
+		sessionSandboxReserves,
+		sdkSessionWriteApprovals,
+		workspaceCheckpointProfile,
+		userDirectory,
+		connectionAuthorization,
+		maximumWaitingTasksPerAgent,
+		confirmSavedPersonalRelayKey,
+	} = options;
 	const store = new PostgresWecomChannelV1({
 		candidateAgentId,
 		sessionSandboxReserves,
+		sdkSessionWriteApprovals,
 		workspaceCheckpointProfile,
 		databaseUrl,
 		userDirectory,

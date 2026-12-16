@@ -112,6 +112,7 @@ export interface ProductionWorkloadWorkerInputV1 {
 	readonly singleAgentTemplateRelease?: WorkerSingleAgentTemplateReleaseInputV1;
 	readonly singleAgentReadiness?: WorkerSingleAgentReadinessTransportV1;
 	readonly executionCapacityProfiles?: PlatformWorkloadWorkerOptionsV1["executionCapacityProfiles"];
+	readonly sdkSessionWriteApprovals?: PlatformWorkloadWorkerOptionsV1["sdkSessionWriteApprovals"];
 	/** Deployment-owned ObjectStorage adapter used by the bounded reconciliation worker. */
 	readonly files?: PlatformWorkloadWorkerOptionsV1["files"];
 	readonly evaluationScoring?: PlatformWorkloadWorkerOptionsV1["evaluationScoring"];
@@ -350,6 +351,7 @@ export async function createProductionWorkloadWorkerOptionsV1(
 				input.policy.namespace,
 			),
 			runtimeModelVersion: input.runtimeModelVersion,
+			sdkSessionWriteApprovals: structuredClone(input.sdkSessionWriteApprovals),
 			executionCapacityProfiles: structuredClone(
 				input.executionCapacityProfiles,
 			),

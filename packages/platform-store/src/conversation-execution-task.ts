@@ -267,6 +267,7 @@ export async function submitConversationTask(
 	relayDirectory?: import("./personal-relay-selection.js").RelayDirectoryReader,
 	confirmSavedPersonalRelayKey?: ConfirmSavedPersonalRelayKeyV1,
 	workspaceCheckpointProfile?: WorkspaceCheckpointPodProfileV1,
+	sdkSessionWriteApprovals?: readonly import("@agent-infra/model-catalog").SdkSessionWriteApprovalV1[],
 ): ReturnType<ConversationTaskAdmissionTransactionPortV1["submitTask"]> {
 	const authority = parseAuthority(request.authority);
 	const principal = authority.taskBoundary?.principal;
@@ -420,6 +421,7 @@ export async function submitConversationTask(
 					parseSessionSandboxBindingV1(plan.sandbox),
 					sessionSandboxReserves,
 					workspaceCheckpointProfile,
+					sdkSessionWriteApprovals,
 				)
 			: null;
 	if (admission && admission.binding.sandboxId !== plan.sandbox?.sandboxId) {

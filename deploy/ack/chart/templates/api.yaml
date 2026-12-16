@@ -183,6 +183,12 @@ spec:
             capabilities: {drop: [ALL]}
             readOnlyRootFilesystem: true
           env:
+            {{- with .Values.sessionRuntimeScheduling.sdkWritePhase }}
+            - {name: AGENT_INFRA_SDK_SESSION_WRITE_PHASE, value: {{ . | quote }}}
+            {{- end }}
+            {{- with .Values.sessionRuntimeScheduling.sdkWriteApprovalsSha256 }}
+            - {name: AGENT_INFRA_SDK_SESSION_WRITE_APPROVALS_SHA256, value: {{ . | quote }}}
+            {{- end }}
             {{- if and .Values.automaticTemplatePublication.enabled .Values.automaticTemplatePublication.clusterTLS }}
             - {name: PLATFORM_PUBLICATION_CA_FILE, value: /var/run/agent-infra/publication-ca/ca.crt}
             {{- end }}

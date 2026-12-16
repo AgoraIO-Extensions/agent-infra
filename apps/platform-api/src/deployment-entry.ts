@@ -16,6 +16,7 @@ import {
 	previewCandidateDecisionTokenFile,
 	previewCandidateSha256,
 	readClaudePaseoCandidateBindingV1,
+	readSdkSessionWriteApprovalsV1,
 } from "@agent-infra/model-catalog";
 import { readOperationsConfigurationV2 } from "@agent-infra/observability/operations";
 import {
@@ -167,6 +168,11 @@ const registrationPolicy =
 				ownerReadOnly ? wrappedPolicy?.value : registrationInput,
 			);
 
+const sdkSessionWriteApprovals = await readSdkSessionWriteApprovalsV1(
+	"/app/deployment/sdk-session-write-approvals.json",
+	process.env.AGENT_INFRA_SDK_SESSION_WRITE_APPROVALS_SHA256,
+	process.env.AGENT_INFRA_SDK_SESSION_WRITE_PHASE,
+);
 const sessionReserveDeployment =
 	await loadPlatformApiSessionReserveDeploymentV1(
 		apiInput?.sessionSandboxReserves,
@@ -757,6 +763,7 @@ export function createPlatformApiAssemblyInput() {
 		...(deploymentAgentVersion !== undefined
 			? { agentVersion: deploymentAgentVersion }
 			: {}),
+		sdkSessionWriteApprovals,
 		...(sessionReserveDeployment.configuration
 			? {
 					sessionSandboxReserves: structuredClone(

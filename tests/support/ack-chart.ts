@@ -6,6 +6,7 @@ import { join } from "node:path";
 export function renderAckChart(
 	values?: unknown,
 	releaseNamespace = "agent-infra",
+	overrides: readonly unknown[] = [],
 ) {
 	const directory = mkdtempSync(join(tmpdir(), "ack-chart-test-"));
 	try {
@@ -18,9 +19,10 @@ export function renderAckChart(
 			"--kube-version",
 			"v1.36.1",
 		];
-		if (values) {
-			const file = join(directory, "values.json");
-			writeFileSync(file, JSON.stringify(values), { mode: 0o600 });
+		for (const [index, layer] of [values, ...overrides].entries()) {
+			if (!layer) continue;
+			const file = join(directory, `values-${index}.json`);
+			writeFileSync(file, JSON.stringify(layer), { mode: 0o600 });
 			args.push("-f", file);
 		}
 		return spawnSync("helm", args, { encoding: "utf8", timeout: 20_000 });

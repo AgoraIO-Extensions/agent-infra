@@ -42,6 +42,7 @@ export interface EvaluationExperimentStoreOptionsV1 {
 	loadExperimentPolicy: () => Promise<unknown>;
 	storage: EvaluationStorageV1;
 	workspaceCheckpointProfile?: WorkspaceCheckpointPodProfileV1;
+	sdkSessionWriteApprovals?: readonly import("@agent-infra/model-catalog").SdkSessionWriteApprovalV1[];
 	candidateAgentId?: string;
 	taskPolicy: ConversationTaskAdmissionPolicyV1;
 }
@@ -529,6 +530,7 @@ export class PostgresEvaluationExperimentsV1
 						userDirectory: this.options.directory,
 						relayDirectory: this.options.relayDirectory,
 						workspaceCheckpointProfile: this.options.workspaceCheckpointProfile,
+						sdkSessionWriteApprovals: this.options.sdkSessionWriteApprovals,
 						evaluationPolicy: {
 							data: this.options.loadDataPolicy,
 							experiment: this.options.loadExperimentPolicy,

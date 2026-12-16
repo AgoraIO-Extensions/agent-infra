@@ -41,6 +41,7 @@ export interface WecomWorkerDeploymentV1 {
 	readonly identity: WecomIdentityPortV1;
 	readonly workspaceCheckpointProfile?: WorkspaceCheckpointPodProfileV1;
 	readonly sessionSandboxReserves?: import("@agent-infra/platform-core").SessionSandboxReserveConfigurationV1;
+	readonly sdkSessionWriteApprovals?: readonly import("@agent-infra/model-catalog").SdkSessionWriteApprovalV1[];
 	readonly connectionAuthorization?: WecomConnectionAuthorizationPortV1;
 	readonly userDirectory?: TaskUserDirectoryV1;
 	readonly confirmSavedPersonalRelayKey?: ConfirmSavedPersonalRelayKeyV1;
@@ -75,6 +76,7 @@ export function createPlatformWecomWorkerV1(
 		connectionHolderId,
 		databaseUrl: options.databaseUrl,
 		sessionSandboxReserves: options.sessionSandboxReserves,
+		sdkSessionWriteApprovals: options.sdkSessionWriteApprovals,
 		workspaceCheckpointProfile: options.workspaceCheckpointProfile,
 		userDirectory: options.userDirectory,
 		confirmSavedPersonalRelayKey: options.confirmSavedPersonalRelayKey,

@@ -21,7 +21,9 @@ import {
 } from "@agent-infra/contracts/workload";
 import type { ImageRegistryAdapterV1 } from "@agent-infra/image-registry";
 import {
+	allowsSdkSessionWriteV1,
 	type ClaudePaseoCandidateBindingV1,
+	isCodexSdkSessionBindingV1,
 	type ModelAccessValidatorV1,
 	type ModelCatalogAdapterV1,
 	ModelConfigurationErrorV1,
@@ -30,6 +32,7 @@ import {
 	resolveClaudePaseoCandidateModelBindingV1,
 	revalidateRuntimeModelCatalogV1,
 	revalidateRuntimeModelCatalogV4,
+	type SdkSessionWriteApprovalV1,
 	type StandardTemplateModelBindingV1,
 	standardTemplateModelBindingV1,
 	validateRuntimeModelProjectionV1,
@@ -212,6 +215,7 @@ export interface WorkloadRuntimeOptionsV1 {
 	>;
 	readonly templateModelBindings: readonly StandardTemplateModelBindingV1[];
 	readonly executionCapacityProfiles?: readonly WorkloadExecutionCapacityV1[];
+	readonly sdkSessionWriteApprovals?: readonly SdkSessionWriteApprovalV1[];
 	/** Trusted deployment-owned fixed Skill materialization; failures reject preflight. */
 	readonly skillMaterializer?: WorkloadSkillMaterializerV1;
 	readonly fetch?: typeof fetch;
@@ -419,7 +423,10 @@ export function resolveWorkloadExecutionCapacityV1(
 
 type WorkerCapacityPolicy = Pick<
 	WorkloadRuntimeOptionsV1,
-	"policy" | "executionCapacityProfiles" | "claudePaseoCandidate"
+	| "policy"
+	| "executionCapacityProfiles"
+	| "claudePaseoCandidate"
+	| "sdkSessionWriteApprovals"
 >;
 
 function capacityForBinding(
@@ -506,19 +513,47 @@ export function createSessionSandboxWorkerPolicyV1(
 			)
 				return undefined;
 			try {
+				if (
+					workload.sdkSessionWriteApprovals &&
+					verified.configuration.source.kind === "standard" &&
+					verified.configuration.source.templateId === "codex" &&
+					!isDeepStrictEqual(
+						binding,
+						validateRuntimeModelProjectionV4(
+							verified.modelProjection,
+							verified.configuration,
+						).standardTemplateBinding,
+					)
+				)
+					return undefined;
 				const selected = resolveNewSessionCapacityV1(
 					capacityForBinding(workload, binding),
 					capacity.imageDigest,
 					binding,
 					bindings,
 				);
-				if (!selected) return undefined;
+				if (
+					!selected ||
+					!allowsSdkSessionWriteV1(
+						workload.sdkSessionWriteApprovals,
+						binding,
+						selected,
+					) ||
+					!allowsSdkSessionWriteV1(
+						workload.sdkSessionWriteApprovals,
+						binding,
+						capacity,
+					)
+				)
+					return undefined;
 				if (isDeepStrictEqual(capacity, selected))
 					return selected.resourceConfigurationHash;
 
 				// A compute change can use a separately measured approval for a
 				// new Session. The Agent's Dispatch limit remains its verified limit.
 				if (
+					(workload.sdkSessionWriteApprovals &&
+						isCodexSdkSessionBindingV1(binding)) ||
 					!isDeepStrictEqual(
 						capacity,
 						alternateCodexSessionCapacity(
@@ -607,8 +642,20 @@ export function sessionRecoveryConversationAdmissionsV1(
 					binding,
 					bindings,
 				);
-				if (capacity) {
+				if (
+					capacity &&
+					allowsSdkSessionWriteV1(
+						workload.sdkSessionWriteApprovals,
+						binding,
+						capacity,
+					)
+				) {
 					results.push(sessionSandboxReserveDigestV1([capacity, binding]));
+					if (
+						workload.sdkSessionWriteApprovals &&
+						isCodexSdkSessionBindingV1(binding)
+					)
+						continue;
 					const alternate = alternateCodexSessionCapacity(
 						workload,
 						binding,
@@ -2904,6 +2951,14 @@ export function createWorkloadRuntimeV1(
 					templateBinding,
 					agentBindings,
 				);
+				if (
+					!allowsSdkSessionWriteV1(
+						options.sdkSessionWriteApprovals,
+						templateBinding,
+						executionCapacity,
+					)
+				)
+					throw new WorkloadPreflightRejectedErrorV1("desired-workload");
 				const deployment = composeSingleImageAgentWorkloadDesiredV1({
 					requestId: input.requestId,
 					traceId: input.traceId,

@@ -373,6 +373,7 @@ const DEPLOY_APPLY_ADMISSION = `!cancelled() && needs.plan.result == 'success' &
 const DEPLOY_INPUT_ENV = {
   GH_TOKEN: "${{ github.token }}",
   DEPLOY_VERSION: "${{ inputs.version }}",
+  DEPLOY_SDK_SESSION_WRITE_PHASE: "${{ inputs.sdk_session_write_phase }}",
   DEPLOY_COMMAND: "${{ inputs.command }}",
   DEPLOY_HELM_COMMIT: "${{ inputs.helm_commit }}",
   DEPLOY_REVISION: "${{ inputs.revision }}",
@@ -691,8 +692,11 @@ function validateDeployProduction(errors, workflows) {
     isDeepStrictEqual(job?.steps, DEPLOY_STEPS[phase]);
   if (deploy?.name !== "Deploy production" ||
       Object.keys(deploy?.on ?? {}).join() !== "workflow_dispatch" ||
-      Object.keys(inputs).sort().join() !== "command,helm_commit,receiver_isolation_checkpoint,resume,revision,version" ||
+      Object.keys(inputs).sort().join() !== "command,helm_commit,receiver_isolation_checkpoint,resume,revision,sdk_session_write_phase,version" ||
       !(inputs.receiver_isolation_checkpoint?.type === "string" && inputs.receiver_isolation_checkpoint.required === false && inputs.receiver_isolation_checkpoint.default === "") ||
+      !(inputs.sdk_session_write_phase?.type === "choice" && inputs.sdk_session_write_phase.required === false &&
+        inputs.sdk_session_write_phase.default === "unchanged" &&
+        isDeepStrictEqual(inputs.sdk_session_write_phase.options, ["unchanged", "compatibility", "enabled"])) ||
       JSON.stringify(inputs.command?.options) !== JSON.stringify(["status", "diff", "deploy", "verify", "accept", "rollback", "receiver-permission-check"]) ||
       !sameObject(deploy?.permissions, {}) ||
       !sameObject(deploy?.concurrency, {

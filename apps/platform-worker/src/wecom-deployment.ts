@@ -71,6 +71,7 @@ export function createWecomDeploymentCoordinatorV1(options: {
 	readonly confirmSavedPersonalRelayKey?: WecomWorkerDeploymentV1["confirmSavedPersonalRelayKey"];
 	readonly workspaceCheckpointProfile?: WorkspaceCheckpointPodProfileV1;
 	readonly sessionSandboxReserves?: import("@agent-infra/platform-core").SessionSandboxReserveConfigurationV1;
+	readonly sdkSessionWriteApprovals?: WecomWorkerDeploymentV1["sdkSessionWriteApprovals"];
 }) {
 	let worker: WecomWorker | undefined;
 	return {
@@ -105,6 +106,7 @@ export function createWecomDeploymentCoordinatorV1(options: {
 					candidateAgentId: options.candidateAgentId,
 					databaseUrl: options.databaseUrl,
 					sessionSandboxReserves: options.sessionSandboxReserves,
+					sdkSessionWriteApprovals: options.sdkSessionWriteApprovals,
 					workspaceCheckpointProfile: options.workspaceCheckpointProfile,
 					confirmSavedPersonalRelayKey: options.confirmSavedPersonalRelayKey,
 				});

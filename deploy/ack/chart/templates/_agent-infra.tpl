@@ -132,8 +132,17 @@ export const standardTemplateReleaseApp = createBootstrapPublicationRoutes({
 {{- end -}}
 {{- end }}
 
+{{/* The final Helm values layer uses an empty string to clear a file kept by an earlier layer. */}}
+{{- define "agentInfra.removeDisabledSdkSessionWriteApprovals" -}}
+{{- $name := "sdk-session-write-approvals.json" -}}
+{{- if and (eq (.root.Values.sessionRuntimeScheduling.sdkWritePhase | default "") "enabled") (hasKey .files $name) (eq (get .files $name) "") -}}
+{{- $_ := unset .files $name -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "agentInfra.apiConfigurationFiles" -}}
 {{- $files := deepCopy (.Values.configuration.api | default dict) -}}
+{{- include "agentInfra.removeDisabledSdkSessionWriteApprovals" (dict "root" . "files" $files) -}}
 {{- include "agentInfra.addWorkspaceCheckpointProfile" (dict "root" . "files" $files) -}}
 {{- include "agentInfra.addBrowserReleaseConfiguration" (dict "root" . "files" $files "role" "api") -}}
 {{- $policy := .Values.applicationCredentialMaterialDelivery | default dict -}}
@@ -407,6 +416,7 @@ paths, and its keyring is read from the 0440 Secret mount at import, never from 
 */}}
 {{- define "agentInfra.workerConfigurationFiles" -}}
 {{- $files := deepCopy (.Values.configuration.worker | default dict) -}}
+{{- include "agentInfra.removeDisabledSdkSessionWriteApprovals" (dict "root" . "files" $files) -}}
 {{- include "agentInfra.addWorkspaceCheckpointProfile" (dict "root" . "files" $files) -}}
 {{- include "agentInfra.addBrowserReleaseConfiguration" (dict "root" . "files" $files "role" "worker") -}}
 {{- if kindIs "map" .Values.sessionWorkspaceRetention -}}

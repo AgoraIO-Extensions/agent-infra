@@ -216,6 +216,7 @@ export interface PlatformApiAssemblyInput {
 		};
 	readonly workspaceCheckpointProfile?: WorkspaceCheckpointPodProfileV1;
 	readonly sessionSandboxReserves?: import("@agent-infra/platform-core").SessionSandboxReserveConfigurationV1;
+	readonly sdkSessionWriteApprovals?: readonly import("@agent-infra/model-catalog").SdkSessionWriteApprovalV1[];
 	readonly connectionHistoricalRevocation?: import("@agent-infra/platform-core").ConnectionHistoricalRevocationDeploymentV1;
 	readonly connectionInstallation?: {
 		readonly publicOrigin: string;
@@ -469,6 +470,7 @@ export function assemblePlatformApi(
 		wecomDeployment && resolveWecomBinding
 			? assembleWecomApiV1(input.databaseUrl, {
 					...wecomDeployment,
+					sdkSessionWriteApprovals: input.sdkSessionWriteApprovals,
 					candidateAgentId: input.candidateAgentId,
 					workspaceCheckpointProfile,
 					confirmSavedPersonalRelayKey:
@@ -486,7 +488,9 @@ export function assemblePlatformApi(
 			: undefined;
 	const wecomReceipts =
 		!wecom && input.wecomIdentity
-			? assembleWecomReceiptApiV1(input.databaseUrl, input.wecomIdentity)
+			? assembleWecomReceiptApiV1(input.databaseUrl, input.wecomIdentity, {
+					sdkSessionWriteApprovals: input.sdkSessionWriteApprovals,
+				})
 			: undefined;
 	const evaluationStore = input.evaluation
 		? new PostgresEvaluationDataStoreV1({
@@ -509,6 +513,7 @@ export function assemblePlatformApi(
 				storage: input.evaluation.storage,
 				taskPolicy: input.taskAdmissionPolicy,
 				workspaceCheckpointProfile,
+				sdkSessionWriteApprovals: input.sdkSessionWriteApprovals,
 			}
 		: undefined;
 	const evaluationExperiments = evaluationOptions
@@ -818,6 +823,7 @@ export function assemblePlatformApi(
 			confirmSavedPersonalRelayKey:
 				savedKeyCandidatesTransport?.confirmSavedPersonalRelayKey,
 			sessionSandboxReserves: input.sessionSandboxReserves,
+			sdkSessionWriteApprovals: input.sdkSessionWriteApprovals,
 			workspaceCheckpointProfile,
 			databaseUrl: input.databaseUrl,
 			userDirectory,

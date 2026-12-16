@@ -64,6 +64,159 @@ export function sessionRecoveryDeployment(manifest: string, namespace: string, k
 
 type SessionDeployment = NonNullable<ReturnType<typeof sessionRecoveryDeployment>>;
 
+const sdkWritePhaseVariable = "AGENT_INFRA_SDK_SESSION_WRITE_PHASE";
+const sdkWriteDigestVariable = "AGENT_INFRA_SDK_SESSION_WRITE_APPROVALS_SHA256";
+const sdkWriteApprovalsFile = "sdk-session-write-approvals.json";
+const sdkWriteDrift = "SESSION_RECOVERY_WRITE_ADMISSION_DRIFT";
+
+export function sdkSessionWritePhase(manifest: string, namespace: string) {
+	const documents = resources(manifest);
+	const sides = (["api", "worker"] as const).map(component => {
+		const deployment = documents.find(row => row.kind === "Deployment" && row.metadata?.name === `agent-infra-${component}`);
+		const spec = deployment?.spec?.template?.spec;
+		const container = spec?.containers?.find((row: any) => row.name === `platform-${component}`);
+		const env = (name: string) => {
+			const variables = container?.env?.filter((row: any) => row.name === name) ?? [];
+			assert(variables.length <= 1, sdkWriteDrift);
+			if (variables.length) assert(typeof variables[0].value === "string" && !variables[0].valueFrom, sdkWriteDrift);
+			return variables[0]?.value;
+		};
+		return { component, spec, phase: env(sdkWritePhaseVariable), digest: env(sdkWriteDigestVariable) };
+	});
+	if (sides.every(side => !side.phase && !side.digest)) return;
+	const [first, second] = sides;
+	assert(first && second && first.phase === second.phase && first.digest === second.digest, sdkWriteDrift);
+	const phase = first.phase;
+	assert(phase === "compatibility" || phase === "enabled", sdkWriteDrift);
+	if (phase === "enabled") assert(first.digest === undefined, sdkWriteDrift);
+	else assert(/^[a-f0-9]{64}$/u.test(first.digest ?? ""), sdkWriteDrift);
+	const bytesBySide = sides.map(({ component, spec }) => {
+		const directory = component === "api" ? "/app/deployment" : "/var/run/agent-infra/deployment";
+		const container = spec?.containers?.find((row: any) => row.name === `platform-${component}`);
+		const mounts = container?.volumeMounts?.filter((row: any) =>
+			row.mountPath === directory || row.mountPath === `${directory}/${sdkWriteApprovalsFile}`) ?? [];
+		assert(mounts.length === 1 && mounts[0].mountPath === directory &&
+			mounts[0].readOnly === true && !mounts[0].subPath && !mounts[0].subPathExpr, sdkWriteDrift);
+		const volumes = spec.volumes?.filter((row: any) => row.name === mounts[0].name) ?? [];
+		assert(volumes.length === 1 && typeof volumes[0].secret?.secretName === "string" &&
+			!volumes[0].secret.items && volumes[0].secret.optional !== true, sdkWriteDrift);
+		const secrets = documents.filter(row => row.kind === "Secret" && row.metadata?.name === volumes[0].secret.secretName &&
+			(!row.metadata.namespace || row.metadata.namespace === namespace));
+		assert(secrets.length === 1 && secrets[0].immutable === true, sdkWriteDrift);
+		assert(!Object.hasOwn(secrets[0].stringData ?? {}, sdkWriteApprovalsFile), sdkWriteDrift);
+		const encoded = secrets[0].data?.[sdkWriteApprovalsFile];
+		if (phase === "enabled") {
+			assert(!Object.hasOwn(secrets[0].data ?? {}, sdkWriteApprovalsFile), sdkWriteDrift);
+			return;
+		}
+		assert(typeof encoded === "string" && encoded, sdkWriteDrift);
+		const bytes = Buffer.from(encoded, "base64");
+		assert(bytes.toString("base64") === encoded && sha256(bytes) === first.digest, sdkWriteDrift);
+		return bytes;
+	});
+	if (phase === "enabled") return { phase, sha256: undefined, approvals: undefined, bytes: undefined } as const;
+	const [apiBytes, workerBytes] = bytesBySide;
+	assert(apiBytes && workerBytes && apiBytes.equals(workerBytes), sdkWriteDrift);
+	const value = JSON.parse(apiBytes.toString("utf8"));
+	assert(value.schemaVersion === 1 && Array.isArray(value.approvals), sdkWriteDrift);
+	return { phase, sha256: first.digest, approvals: value.approvals, bytes: apiBytes } as const;
+}
+
+
+/** Read each mounted gate from the running rollout and tie every Ready Pod to its Deployment. */
+export function confirmSdkSessionWriteRollout(
+	manifest: string,
+	namespace: string,
+	kubectl: (args: string[]) => string,
+) {
+	const expected = sdkSessionWritePhase(manifest, namespace);
+	assert(expected, sdkWriteDrift);
+	const documents = resources(manifest);
+	const adopted: unknown[] = [];
+	const binding = (spec: any, role: "api" | "worker") => {
+		const containers = spec.containers.filter((row: any) => row.name === `platform-${role}`);
+		assert(containers.length === 1, sdkWriteDrift);
+		const [container] = containers;
+		const directory = role === "api" ? "/app/deployment" : "/var/run/agent-infra/deployment";
+		const moduleNames = role === "api"
+			? ["PLATFORM_API_DEPLOYMENT_MODULE", "PLATFORM_API_CONFIGURATION_MODULE"]
+			: ["PLATFORM_WORKER_DEPLOYMENT_MODULE"];
+		const modules = moduleNames.map(name => {
+			const variables = container.env?.filter((row: any) => row.name === name);
+			assert(variables?.length === 1 && typeof variables[0].value === "string" && !variables[0].valueFrom, sdkWriteDrift);
+			return variables[0].value;
+		});
+		const bootstrap = role === "api" && modules[0] === "file:///app/deployment/bootstrap-deployment.mjs";
+		assert((bootstrap || modules[0] === "file:///app/dist/deployment.mjs") &&
+			(role !== "api" || modules[1] === "file:///app/deployment/configuration.mjs"), sdkWriteDrift);
+		const configuration = configurationMount(spec, role);
+		const paths = [directory, "/app/dist/deployment.mjs", role === "api" ? "/app/deployment/configuration.mjs" : "/app/dist/configuration.mjs"];
+		const mounts = container.volumeMounts?.filter((mount: any) => paths.some(path => {
+			const mounted = mount.mountPath?.replace(/\/$/u, "");
+			return mounted === path || path.startsWith(`${mounted}/`) || mounted?.startsWith(`${directory}/`);
+		}));
+		const env = container.env?.filter((row: any) => [sdkWritePhaseVariable, sdkWriteDigestVariable].includes(row.name));
+		return { image: container.image, env, modules, mounts, configuration, bootstrap };
+	};
+	const mountedVolumes = (spec: any, mounts: any[]) => spec.volumes?.filter((row: any) =>
+		mounts?.some(mount => mount.name === row.name)).map((volume: any) => volume.secret ?
+			{ ...volume, secret: { defaultMode: 420, optional: false, ...volume.secret } } : volume);
+	const result = (resource: string, ...args: string[]) => JSON.parse(kubectl(["get", resource, ...args, "-o", "json"]));
+	for (const role of ["api", "worker"] as const) {
+		const name = `agent-infra-${role}`;
+		const stored = documents.find(row => row.kind === "Deployment" && row.metadata?.name === name);
+		const live = result("deployment", name);
+		const replicas = stored?.spec?.replicas;
+		assert(live.metadata?.uid && live.metadata.namespace === namespace && !live.metadata.deletionTimestamp &&
+			Number.isSafeInteger(replicas) && replicas > 0 && live.spec?.replicas === replicas &&
+			Number.isSafeInteger(live.metadata.generation) && live.status?.observedGeneration === live.metadata.generation &&
+			live.status.replicas === replicas && live.status.readyReplicas === replicas &&
+			live.status.availableReplicas === replicas && live.status.updatedReplicas === replicas, sdkWriteDrift);
+		const spec = stored.spec.template.spec;
+		const bound = binding(spec, role);
+		assert.deepEqual(binding(live.spec.template.spec, role), bound, sdkWriteDrift);
+		assert.deepEqual(mountedVolumes(live.spec.template.spec, bound.mounts), mountedVolumes(spec, bound.mounts), sdkWriteDrift);
+		const pods = result("pods", "-l", `app.kubernetes.io/name=agent-infra,app.kubernetes.io/component=platform-${role}`).items;
+		assert(Array.isArray(pods) && pods.length === replicas && new Set(pods.map((pod: any) => pod.metadata?.uid)).size === replicas, sdkWriteDrift);
+		for (const pod of pods) {
+			const owners = pod.metadata?.ownerReferences?.filter((owner: any) => owner.controller) ?? [];
+			const statuses = pod.status?.containerStatuses?.filter((row: any) => row.name === `platform-${role}`) ?? [];
+			const imageDigest = /@(sha256:[a-f0-9]{64})$/u.exec(bound.image)?.[1];
+			assert(owners.length === 1 && owners[0].kind === "ReplicaSet" && owners[0].uid &&
+				pod.metadata.namespace === namespace && !pod.metadata.deletionTimestamp &&
+				pod.status?.conditions?.some((condition: any) => condition.type === "Ready" && condition.status === "True") &&
+				statuses.length === 1 && statuses[0].ready && statuses[0].state?.running && imageDigest &&
+				statuses[0].imageID?.endsWith("@" + imageDigest), sdkWriteDrift);
+			assert.deepEqual(binding(pod.spec, role), bound, sdkWriteDrift);
+			assert.deepEqual(mountedVolumes(pod.spec, bound.mounts), mountedVolumes(spec, bound.mounts), sdkWriteDrift);
+			const controller = result("replicaset", owners[0].name);
+			const parents = controller.metadata?.ownerReferences?.filter((owner: any) => owner.controller) ?? [];
+			assert(controller.metadata?.uid === owners[0].uid && controller.metadata.namespace === namespace &&
+				!controller.metadata.deletionTimestamp && parents.length === 1 && parents[0].kind === "Deployment" &&
+				parents[0].uid === live.metadata.uid, sdkWriteDrift);
+		}
+		for (const volume of spec.volumes ?? []) {
+			if (!bound.mounts?.some((mount: any) => mount.name === volume.name)) continue;
+			const name = volume.secret?.secretName;
+			assert(typeof name === "string", sdkWriteDrift);
+			const secret = result("secret", name);
+			if (name === bound.configuration.name) {
+				const approved = documents.find(row => row.kind === "Secret" && row.metadata?.name === name &&
+					(!row.metadata.namespace || row.metadata.namespace === namespace));
+				const files = bound.bootstrap ? ["configuration.mjs", "bootstrap-deployment.mjs"] : ["configuration.mjs"];
+				assert(approved?.immutable === true && secret.immutable === true && files.every(file =>
+					typeof approved.data?.[file] === "string" && secret.data?.[file] === approved.data[file]), sdkWriteDrift);
+			}
+			adopted.push(secret);
+		}
+		adopted.push(live);
+	}
+	const proofManifest = adopted.map(row => JSON.stringify(row)).join("\n---\n");
+	const actual = sdkSessionWritePhase(proofManifest, namespace);
+	assert.deepEqual(actual, expected, sdkWriteDrift);
+	return expected;
+}
+
 export function hasVerifiedPlatformEciAdmission(manifest: string, namespace: string, kubectl: (args: string[]) => string) {
 	try {
 		const admission = readPlatformSessionAdmissionV1(manifest, namespace, kubectl);

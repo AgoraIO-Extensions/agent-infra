@@ -4,6 +4,7 @@ import {
 	runtimeModelInjectionV4,
 	type StandardTemplateModelBindingV1,
 	validateRuntimeModelProjectionV4,
+	validateStandardTemplateModelBindingsV1,
 } from "@agent-infra/model-catalog";
 import { containerBoundaryAttestationV1 } from "../container-boundary-attestation.js";
 import {
@@ -48,6 +49,7 @@ export function sessionSandboxModelProjectionFixture(input: {
 	readonly imageDigest: string;
 	readonly driver?: StandardTemplateModelBindingV1["driver"];
 	readonly templateId?: string;
+	readonly imageRepository?: string;
 	readonly transport?: "paseo-sdk" | "paseo-sdk-pod";
 	readonly codexToolProbeOrigin?: string;
 	readonly claudePaseoScope?: StandardTemplateModelBindingV1["claudePaseoScope"];
@@ -55,6 +57,9 @@ export function sessionSandboxModelProjectionFixture(input: {
 	const binding = {
 		...sessionSandboxTemplateBindingFixture(input.imageDigest, input.driver),
 		...(input.templateId ? { templateId: input.templateId } : {}),
+		...(input.imageRepository
+			? { imageRepository: input.imageRepository }
+			: {}),
 		...(input.transport ? { transport: input.transport } : {}),
 	};
 	const defaultOption = {
@@ -106,13 +111,15 @@ export function sessionSandboxModelProjectionFixture(input: {
 		catalogRevision: "catalog-1",
 		defaultOptionId: "default",
 		defaultReasoningLevel: "medium",
-		standardTemplateBinding: {
-			...binding,
-			...(input.transport && { transport: input.transport }),
-			...(input.claudePaseoScope && {
-				claudePaseoScope: input.claudePaseoScope,
-			}),
-		},
+		standardTemplateBinding: validateStandardTemplateModelBindingsV1([
+			{
+				...binding,
+				...(input.transport && { transport: input.transport }),
+				...(input.claudePaseoScope && {
+					claudePaseoScope: input.claudePaseoScope,
+				}),
+			},
+		])[0]!,
 		options,
 	};
 	return validateRuntimeModelProjectionV4({

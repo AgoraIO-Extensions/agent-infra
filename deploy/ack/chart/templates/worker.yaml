@@ -213,6 +213,12 @@ spec:
             {{- with .Values.agentVersion }}
             - {name: AGENT_INFRA_AGENT_VERSION, value: {{ . | quote }}}
             {{- end }}
+            {{- with .Values.sessionRuntimeScheduling.sdkWritePhase }}
+            - {name: AGENT_INFRA_SDK_SESSION_WRITE_PHASE, value: {{ . | quote }}}
+            {{- end }}
+            {{- with .Values.sessionRuntimeScheduling.sdkWriteApprovalsSha256 }}
+            - {name: AGENT_INFRA_SDK_SESSION_WRITE_APPROVALS_SHA256, value: {{ . | quote }}}
+            {{- end }}
             {{- /* Reconcile SDK Pods against the same ECI placement sent to Session admission. */}}
             {{- if and .Values.sessionRuntimeScheduling.enabled (not .Values.sessionRuntimeScheduling.runtimeClassName) }}
             - name: AGENT_INFRA_PI_SESSION_ECI_PLACEMENT

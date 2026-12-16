@@ -71,10 +71,14 @@ import {
 	restoreSecretBaseline,
 	syncSecretBaseline,
 } from "../deploy/ack/secret-baseline.ts";
-import { sdkSessionRecoveryMeasurement } from "../deploy/ack/session-compute-recovery.ts";
+import {
+	sdkSessionRecoveryMeasurement,
+	sdkSessionWritePhase,
+} from "../deploy/ack/session-compute-recovery.ts";
 import { capacityLayoutSha256 } from "../deploy/ack/template-preflight-capacity.ts";
 import { adoptTemplateValidationV2 } from "../packages/model-catalog/dist/index.mjs";
 import {
+	parseWorkloadExecutionCapacityV1,
 	piContainerResources,
 	workloadResourceConfigurationHashV1,
 } from "../packages/platform-core/src/workload-resource-configuration.ts";
@@ -205,6 +209,13 @@ test("inputs accept only known commands, a full main commit and a rollback revis
 		parseInputs({ DEPLOY_COMMAND: "verify", DEPLOY_VERSION: "v1.2.3" }),
 		{ command: "verify", version: "v1.2.3" },
 	);
+	assert.deepEqual(
+		parseInputs({
+			DEPLOY_COMMAND: "deploy",
+			DEPLOY_SDK_SESSION_WRITE_PHASE: "compatibility",
+		}),
+		{ command: "deploy", sdkWritePhase: "compatibility" },
+	);
 	// #5509: the two publication purposes are gone; the workflow no longer passes them.
 	assert.deepEqual(
 		parseInputs({
@@ -236,6 +247,13 @@ test("inputs accept only known commands, a full main commit and a rollback revis
 		{ DEPLOY_COMMAND: "rollback", DEPLOY_REVISION: "0" },
 		{ DEPLOY_COMMAND: "rollback", DEPLOY_REVISION: "1; true" },
 		{ DEPLOY_COMMAND: "deploy", DEPLOY_REVISION: "3" },
+		{ DEPLOY_COMMAND: "verify", DEPLOY_SDK_SESSION_WRITE_PHASE: "enabled" },
+		{ DEPLOY_COMMAND: "deploy", DEPLOY_SDK_SESSION_WRITE_PHASE: "infer" },
+		{
+			DEPLOY_COMMAND: "deploy",
+			DEPLOY_SDK_SESSION_WRITE_PHASE: "enabled",
+			DEPLOY_RESUME: "47475325383/1",
+		},
 		...["latest", "v1.2", "v1.2.3-rc1", "1.2.3", "v1.2.3;true"].map(
 			(version) => ({ DEPLOY_COMMAND: "deploy", DEPLOY_VERSION: version }),
 		),
@@ -610,6 +628,7 @@ function harness({
 	rollbackReadback,
 	platformSessionAdmission = [],
 	bridgeMeasurement,
+	sdkRolloutReadback = false,
 	sessionRecoveryManifest,
 	networkConfig,
 	capacity = "{}",
@@ -855,6 +874,8 @@ function harness({
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
 const files = ${JSON.stringify(files)};
 if (process.env.FAIL_CACHE_STATUS === "yes") process.exit(8);
+if (process.env.REQUIRE_RETAINED_SDK_ORIGINALS === "1" &&
+    !existsSync(process.env.AGENT_INFRA_RETAINED_SDK_ORIGINALS_FILE ?? "")) process.exit(9);
 if (process.env.CHECK_SESSION_RECOVERY_VERIFY === "1" &&
     (process.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE !== "${executorTree}" ||
      !existsSync(process.env.GITHUB_WORKSPACE + "/node_modules/yaml/package.json"))) process.exit(7);
@@ -1057,6 +1078,81 @@ if (process.argv[2] && process.argv[2] !== "-") writeFileSync(process.argv[2], "
 					});
 				}
 			}
+			if (
+				sdkRolloutReadback &&
+				resource.kind === "Deployment" &&
+				["agent-infra-api", "agent-infra-worker"].includes(
+					resource.metadata.name,
+				)
+			) {
+				const { name } = resource.metadata;
+				const component = name.replace("agent-infra-", "platform-");
+				const spec = resource.spec.template.spec;
+				for (const { secret } of spec.volumes ?? []) {
+					if (secret && secret.defaultMode === undefined)
+						secret.defaultMode = 420;
+				}
+				const desired = resource.spec.replicas;
+				const container = spec.containers.find((row) => row.name === component);
+				Object.assign(resource.metadata, {
+					namespace: "agent-infra",
+					uid: name + "-deployment",
+					generation: 1,
+				});
+				resource.status = {
+					observedGeneration: 1,
+					replicas: desired,
+					readyReplicas: desired,
+					availableReplicas: desired,
+					updatedReplicas: desired,
+				};
+				const controller = {
+					name: name + "-replicaset",
+					uid: name + "-replicaset",
+					kind: "ReplicaSet",
+					controller: true,
+				};
+				const pods = Array.from({ length: desired }, (_, index) => ({
+					metadata: {
+						namespace: "agent-infra",
+						uid: name + "-pod-" + index,
+						ownerReferences: [controller],
+					},
+					spec,
+					status: {
+						conditions: [{ type: "Ready", status: "True" }],
+						containerStatuses: [
+							{
+								name: component,
+								imageID: container.image,
+								ready: true,
+								state: { running: {} },
+							},
+						],
+					},
+				}));
+				writeFileSync(
+					join(root, `${prefix}pods-${component}.json`),
+					JSON.stringify({ items: pods }),
+				);
+				writeFileSync(
+					join(root, `${prefix}replicaset-${controller.name}.json`),
+					JSON.stringify({
+						metadata: {
+							...controller,
+							namespace: "agent-infra",
+							ownerReferences: [
+								{
+									kind: "Deployment",
+									name,
+									uid: resource.metadata.uid,
+									controller: true,
+								},
+							],
+						},
+					}),
+				);
+			}
 			writeFileSync(
 				join(
 					root,
@@ -1067,6 +1163,10 @@ if (process.argv[2] && process.argv[2] !== "-") writeFileSync(process.argv[2], "
 		}
 	}
 	if (rollbackReadback) writeRecoveryReadback(rollbackHistory[111].manifest);
+	if (sdkRolloutReadback) {
+		writeRecoveryReadback(rollbackHistory[112].manifest);
+		writeRecoveryReadback(rollbackHistory[112].manifest, "active-");
+	}
 	const candidateAdopted = join(root, "candidate-adopted");
 	if (selectedRelease && bridgeMeasurement) {
 		writeRecoveryReadback(bridgeMeasurement.manifest, "candidate-");
@@ -1177,7 +1277,15 @@ if (process.argv[2] && process.argv[2] !== "-") writeFileSync(process.argv[2], "
 				"zero-exports": "// app-source-fixture\n",
 				"import-failure": 'import "./app-source-absent-dependency.mjs";\n',
 			}[appSource.scripts] ??
-				names.map((name) => `export function ${name}() {}\n`).join(""),
+				[
+					...names,
+					...(appSource.sdkWriteApproval &&
+					module === "deploy/ack/template-validation.mjs"
+						? ["readSdkSessionWriteApprovalsV1"]
+						: []),
+				]
+					.map((name) => `export function ${name}() {}\n`)
+					.join(""),
 		);
 	for (const module of appSource.omit ?? [])
 		rmSync(join(appFixture, module), { recursive: true });
@@ -1510,6 +1618,18 @@ if [[ "$1 $2 $3 $4" == "--request-timeout=30s -n agent-infra get" ]]; then
     "$5" == "$ROLLBACK_REPLACE_PLATFORM_ADMISSION" && "$6" == agent-infra-session-network-compute ]]; then
     node -e 'const object = require(process.argv[1]); object.metadata.uid = "22222222-2222-4222-8222-222222222222"; process.stdout.write(JSON.stringify(object))' "$object"
     exit $?
+  fi
+  if [[ -f "$object" ]]; then cat "$object"; exit 0; fi
+fi
+if [[ "${sdkRolloutReadback}" == true && "$1 $2 $3 $4" == "--request-timeout=30s -n agent-infra get" ]]; then
+  source=active-
+  if [[ -f ${JSON.stringify(candidateAdopted)} ]]; then source=candidate-; fi
+  if [[ -f ${JSON.stringify(restored)} ]]; then source=; fi
+  if [[ "$5" == pods ]]; then
+    component="${"$"}{7##*=}"
+    object=${JSON.stringify(root)}/"$source$5-$component.json"
+  else
+    object=${JSON.stringify(root)}/"$source$5-$6.json"
   fi
   if [[ -f "$object" ]]; then cat "$object"; exit 0; fi
 fi
@@ -5732,6 +5852,9 @@ function sessionHistorySnapshot(
 		retainedNative = [],
 		retainedPi = [],
 		carried = [],
+		withRetainedMeasurements = false,
+		sdkWritePhase,
+		sdkWriteApprovals,
 		additionalWorkerDigests = [],
 		wrapCapacityReceipt = (receipt) => receipt,
 	} = {},
@@ -5764,6 +5887,7 @@ function sessionHistorySnapshot(
 	const base64Json = (value) =>
 		Buffer.from(JSON.stringify(value)).toString("base64");
 	const files = {};
+	const retainedSdkMeasurements = [];
 	function measureProfile(provider, imageDigest, sdk = true, wrapped = false) {
 		const placement =
 			provider === "acs"
@@ -5847,6 +5971,18 @@ function sessionHistorySnapshot(
 			profiles.push(approval);
 			const evidence = `evidence/capacity/${approval.conformanceEvidenceHash}.json`;
 			files[evidence] = archive.files[evidence];
+			if (withRetainedMeasurements) {
+				const receipt = JSON.parse(Buffer.from(files[evidence], "base64"));
+				const provider = receipt.sessionRuntimePlacement ? "acs" : "eci";
+				const measured = measureProfile(provider, approval.imageDigest);
+				retainedSdkMeasurements.push({
+					originalEvidenceHash: approval.conformanceEvidenceHash,
+					measurementEvidenceHash: measured.conformanceEvidenceHash,
+					validationEvidenceHash: createHash("sha256")
+						.update(provider)
+						.digest("hex"),
+				});
+			}
 		}
 	}
 	const candidate = {
@@ -5897,6 +6033,7 @@ function sessionHistorySnapshot(
 		schemaVersion: 1,
 		sourceSha: appSource,
 		profiles,
+		...(withRetainedMeasurements && { retainedSdkMeasurements }),
 	});
 	const workerConfiguration = {
 		"configuration.mjs": Buffer.from(
@@ -5931,6 +6068,14 @@ function sessionHistorySnapshot(
 		),
 		files,
 	};
+	const sdkApprovals =
+		sdkWriteApprovals &&
+		Buffer.from(
+			JSON.stringify({ schemaVersion: 1, approvals: sdkWriteApprovals }),
+		);
+	if (sdkApprovals)
+		workerConfiguration["sdk-session-write-approvals.json"] =
+			sdkApprovals.toString("base64");
 	const values = {
 		deploymentRelease,
 		deploymentPreflightResults: gzipSync(JSON.stringify([snapshot])).toString(
@@ -5954,6 +6099,12 @@ function sessionHistorySnapshot(
 			compute,
 			retainBothComputes: retainBoth,
 			manageAdmissionPolicy,
+			...(sdkWritePhase && { sdkWritePhase }),
+			...(sdkApprovals && {
+				sdkWriteApprovalsSha256: createHash("sha256")
+					.update(sdkApprovals)
+					.digest("hex"),
+			}),
 		},
 		configuration: {
 			enabled: true,
@@ -5961,6 +6112,9 @@ function sessionHistorySnapshot(
 				"configuration.mjs": workerConfiguration["configuration.mjs"],
 				"template-validation-codex.json":
 					files["api/template-validation-codex.json"],
+				...(sdkApprovals && {
+					"sdk-session-write-approvals.json": sdkApprovals.toString("base64"),
+				}),
 			},
 			worker: workerConfiguration,
 		},
@@ -6505,6 +6659,12 @@ const previousRecoveryRelease = {
 	codexDigest:
 		"sha256:b3a84b408b9c61fc194c3e9748901ddb19032401c12ef622da5eca8b9607c8ae",
 };
+const compatibleRecoveryRelease = {
+	...candidateRecoveryRelease,
+	version: "v0.1.999",
+	appSource: "c".repeat(40),
+	releaseRun: 99900000001,
+};
 
 function checkSessionRecoveryCapacityMount({ manifest, values }) {
 	const release = values.deploymentRelease;
@@ -6694,6 +6854,500 @@ test("the frozen releases require an archive that satisfies both production Plan
 				);
 			}
 			assert.ok(h.calls().every((call) => / prod (?:gate|diff)\b/u.test(call)));
+		});
+	}
+});
+
+test("the first compatibility Plan starts without a candidate approval and cannot enable writes", async (t) => {
+	const previous = sessionHistorySnapshot("acs", previousRecoveryRelease);
+	const worker = previous.values.configuration.worker;
+	const bindings = readCodexWorkerTemplateBindings(
+		Buffer.from(worker["configuration.mjs"], "base64").toString("utf8"),
+	);
+	const { profiles } = JSON.parse(
+		Buffer.from(worker["execution-capacity-profiles.json"], "base64"),
+	);
+	const sdkWriteApprovals = [
+		{
+			binding: bindings[0],
+			profile: parseWorkloadExecutionCapacityV1(profiles[1]),
+		},
+	];
+	for (const [name, sdkWritePhase, approvals, failure] of [
+		["compatibility", "compatibility", sdkWriteApprovals, undefined],
+		[
+			"compatibility with an extra writable profile",
+			"compatibility",
+			[...sdkWriteApprovals, { binding: bindings[0], profile: profiles[0] }],
+			/DEPLOY_SESSION_RECOVERY_WRITE_ADMISSION_UNPROVEN/u,
+		],
+		[
+			"enabled",
+			"enabled",
+			undefined,
+			/DEPLOY_SESSION_RECOVERY_CAPACITY_UNPROVEN/u,
+		],
+		[
+			"missing phase",
+			undefined,
+			undefined,
+			/DEPLOY_SESSION_RECOVERY_WRITE_ADMISSION_UNPROVEN/u,
+		],
+		[
+			"frozen App lacks runtime support",
+			"compatibility",
+			sdkWriteApprovals,
+			/DEPLOY_APP_SOURCE_UNSUPPORTED/u,
+		],
+	]) {
+		await t.test(name, (scenario) => {
+			const sdkWriteApproval = name !== "frozen App lacks runtime support";
+			const release = sdkWriteApproval
+				? compatibleRecoveryRelease
+				: candidateRecoveryRelease;
+			const next = sessionHistorySnapshot("acs", {
+				...release,
+				sdkWritePhase,
+				sdkWriteApprovals: approvals,
+				carried: [previous],
+				withRetainedMeasurements: true,
+			});
+			const check = harness({
+				selectedRelease: next.values.deploymentRelease,
+				rollbackHistory: { 111: previous, 112: previous },
+				historyManifest: next.manifest,
+				bridgeMeasurement: next,
+				acceptance: true,
+				appSource: { sdkWriteApproval },
+			});
+			scenario.after(check.cleanup);
+			const input = {
+				DEPLOY_COMMAND: "deploy",
+				DEPLOY_VERSION: release.version,
+				...(sdkWritePhase && { DEPLOY_SDK_SESSION_WRITE_PHASE: sdkWritePhase }),
+			};
+			const status = check.run("plan", input);
+			assert.equal(status, failure ? 1 : 0, check.receipt().error);
+			if (failure) assert.match(check.receipt().error, failure);
+			else assert.equal(check.receipt().sessionRecovery?.revision, 112);
+			assert.ok(
+				check.calls().every((call) => / prod (?:gate|diff)\b/u.test(call)),
+			);
+		});
+	}
+});
+
+test("compatibility and enablement bind adoption and atomic recovery to the actual Helm revision", async (t) => {
+	const previous = sessionHistorySnapshot("acs", previousRecoveryRelease);
+	const worker = previous.values.configuration.worker;
+	const bindings = readCodexWorkerTemplateBindings(
+		Buffer.from(worker["configuration.mjs"], "base64").toString("utf8"),
+	);
+	const { profiles } = JSON.parse(
+		Buffer.from(worker["execution-capacity-profiles.json"], "base64"),
+	);
+	const sdkWriteApprovals = [
+		{
+			binding: bindings[0],
+			profile: parseWorkloadExecutionCapacityV1(profiles[1]),
+		},
+	];
+	const compatibility = sessionHistorySnapshot("acs", {
+		...compatibleRecoveryRelease,
+		sdkWritePhase: "compatibility",
+		sdkWriteApprovals,
+		carried: [previous],
+		withRetainedMeasurements: true,
+	});
+	const enabled = sessionHistorySnapshot("acs", {
+		...compatibleRecoveryRelease,
+		sdkWritePhase: "enabled",
+		carried: [previous],
+		withRetainedMeasurements: true,
+	});
+	let adopted;
+	for (const [name, next, atomicFailure, unhealthy] of [
+		["compatibility adopted", compatibility, false, false],
+		["compatibility failed", compatibility, true, false],
+		["mixed Worker rollout blocks enablement", enabled, false, "mixed-worker"],
+		["API mount mode drift blocks enablement", enabled, false, "api-mode"],
+		[
+			"mounted Worker capacity drift blocks enablement",
+			enabled,
+			false,
+			"capacity",
+		],
+		[
+			"Worker Pod module drift blocks enablement",
+			enabled,
+			false,
+			"worker-module",
+		],
+		[
+			"Worker Pod configuration subpath drift blocks enablement",
+			enabled,
+			false,
+			"worker-subpath",
+		],
+		["API Pod module drift blocks enablement", enabled, false, "api-module"],
+		["enabled adopted", enabled, false, false],
+		["enabled failed", enabled, true, false],
+	]) {
+		await t.test(name, (scenario) => {
+			const baseline = next === compatibility ? previous : adopted;
+			assert.ok(baseline);
+			const check = harness({
+				selectedRelease: next.values.deploymentRelease,
+				rollbackHistory: { 111: previous, 112: baseline },
+				historyManifest: next.manifest,
+				bridgeMeasurement: next,
+				acceptance: true,
+				sdkRolloutReadback: true,
+				appSource: { sdkWriteApproval: true },
+			});
+			scenario.after(check.cleanup);
+			if (next === enabled) {
+				writeFileSync(
+					join(check.root, "cache.json"),
+					JSON.stringify({
+						metadata: {
+							name: "production-preflight-results",
+							uid: "fixture-results",
+							resourceVersion: "1",
+						},
+						data: { "results.gz": baseline.values.deploymentPreflightResults },
+					}),
+				);
+			}
+			const input = {
+				DEPLOY_COMMAND: "deploy",
+				DEPLOY_VERSION: compatibleRecoveryRelease.version,
+				DEPLOY_SDK_SESSION_WRITE_PHASE:
+					next.values.sessionRuntimeScheduling.sdkWritePhase,
+			};
+			if (unhealthy) {
+				const moduleDrift =
+					unhealthy.endsWith("-module") || unhealthy.endsWith("-subpath");
+				let approvedPlan;
+				if (moduleDrift) {
+					assert.equal(check.run("plan", input), 0, check.receipt().error);
+					approvedPlan = {
+						...check.uploadAdministratorPlan(),
+						PLANNED_RELEASE: releaseIdentity(check),
+						PLANNED_SESSION_RECOVERY: check.receipt().sessionRecovery.binding,
+					};
+				}
+				if (unhealthy === "capacity") {
+					const workerSecret = parseAllDocuments(baseline.manifest)
+						.map((document) => document.toJSON())
+						.find((row) => row.data?.["execution-capacity-profiles.json"]);
+					const path = join(
+						check.root,
+						`active-secret-${workerSecret.metadata.name}.json`,
+					);
+					const live = JSON.parse(readFileSync(path, "utf8"));
+					live.data["execution-capacity-profiles.json"] =
+						Buffer.from("{}").toString("base64");
+					writeFileSync(path, JSON.stringify(live));
+				} else if (unhealthy === "api-mode") {
+					const path = join(check.root, "active-pods-platform-api.json");
+					const pods = JSON.parse(readFileSync(path, "utf8"));
+					const { volumes, containers } = pods.items[0].spec;
+					const mount = containers
+						.find(({ name }) => name === "platform-api")
+						.volumeMounts.find(
+							({ mountPath }) => mountPath === "/app/deployment",
+						);
+					volumes.find(({ name }) => name === mount.name).secret.defaultMode =
+						511;
+					writeFileSync(path, JSON.stringify(pods));
+				} else if (moduleDrift) {
+					const role = unhealthy.startsWith("api-") ? "api" : "worker";
+					const path = join(check.root, `active-pods-platform-${role}.json`);
+					const pods = JSON.parse(readFileSync(path, "utf8"));
+					const container = pods.items[0].spec.containers.find(
+						({ name }) => name === `platform-${role}`,
+					);
+					if (unhealthy.endsWith("-subpath")) {
+						const mount = container.volumeMounts.find(
+							({ mountPath }) => mountPath === "/app/dist/configuration.mjs",
+						);
+						mount.subPath = "other-configuration.mjs";
+					} else {
+						const name =
+							role === "api"
+								? "PLATFORM_API_DEPLOYMENT_MODULE"
+								: "PLATFORM_WORKER_DEPLOYMENT_MODULE";
+						const entry = container.env.find((row) => row.name === name);
+						entry.value = "file:///app/dist/other-deployment.mjs";
+					}
+					writeFileSync(path, JSON.stringify(pods));
+				} else {
+					const podFile = join(check.root, "active-pods-platform-worker.json");
+					const workers = JSON.parse(readFileSync(podFile, "utf8"));
+					const worker = workers.items[0].spec.containers.find(
+						(row) => row.name === "platform-worker",
+					);
+					worker.env = worker.env.filter(
+						(row) => row.name !== "AGENT_INFRA_SDK_SESSION_WRITE_PHASE",
+					);
+					writeFileSync(podFile, JSON.stringify(workers));
+				}
+				if (approvedPlan) executorCheckout(check);
+				assert.equal(check.run("plan", input), 1, check.receipt().error);
+				assert.match(
+					check.receipt().error,
+					/DEPLOY_SESSION_RECOVERY_CAPACITY_UNPROVEN/u,
+				);
+				if (approvedPlan) {
+					executorCheckout(check);
+					assert.equal(
+						check.run("apply", { ...deployApply, ...input, ...approvedPlan }),
+						1,
+						check.receipt().error,
+					);
+					assert.match(
+						check.receipt().error,
+						/DEPLOY_SESSION_RECOVERY_CAPACITY_UNPROVEN/u,
+					);
+				}
+				assert.ok(
+					check.calls().every((call) => / prod (?:gate|diff)\b/u.test(call)),
+				);
+				return;
+			}
+			assert.equal(check.run("plan", input), 0, check.receipt().error);
+			const finalOverlay = JSON.parse(
+				readFileSync(
+					join(
+						check.root,
+						"temp",
+						"deploy-executor",
+						"sdk-session-write-values.json",
+					),
+					"utf8",
+				),
+			);
+			const expectedPhase = next.values.sessionRuntimeScheduling.sdkWritePhase;
+			assert.equal(
+				finalOverlay.sessionRuntimeScheduling.sdkWritePhase,
+				expectedPhase,
+			);
+			const approvalKey = "sdk-session-write-approvals.json";
+			const compatibilityValues = {
+				agentVersion: "1.0.0",
+				sessionRuntimeScheduling: {
+					sdkWritePhase: "compatibility",
+					sdkWriteApprovalsSha256:
+						compatibility.values.sessionRuntimeScheduling
+							.sdkWriteApprovalsSha256,
+				},
+				configuration: compatibility.values.configuration,
+			};
+			const rendered = renderAckChart(compatibilityValues, "agent-infra", [
+				finalOverlay,
+			]);
+			assert.equal(rendered.status, 0, rendered.stderr);
+			const mounted = sdkSessionWritePhase(rendered.stdout, "agent-infra");
+			assert.equal(mounted?.phase, expectedPhase);
+			const approvalsFile = finalOverlay.configuration.api[approvalKey];
+			if (expectedPhase === "enabled") {
+				assert.equal(approvalsFile, "");
+				assert.equal(finalOverlay.configuration.worker[approvalKey], "");
+			} else
+				assert.deepEqual(mounted?.bytes, Buffer.from(approvalsFile, "base64"));
+			const plan = check.uploadAdministratorPlan();
+			const identity = releaseIdentity(check);
+			const recovery = check.receipt().sessionRecovery.binding;
+			executorCheckout(check);
+			const result = check.run("apply", {
+				...deployApply,
+				...input,
+				...plan,
+				PLANNED_RELEASE: identity,
+				PLANNED_SESSION_RECOVERY: recovery,
+				...(atomicFailure && { FAIL_ATOMIC_SESSION_UPGRADE: "1" }),
+			});
+			assert.equal(result, atomicFailure ? 1 : 0, check.receipt().error);
+			assert.equal(check.receipt().revisionAfter, 113);
+			if (atomicFailure) {
+				assert.equal(check.receipt().sessionRecovery.restored, true);
+				const restored = JSON.parse(
+					readFileSync(join(check.root, "values-113.json"), "utf8"),
+				);
+				assert.equal(
+					restored.deploymentPreflightResults,
+					baseline.values.deploymentPreflightResults,
+				);
+				assert.equal(
+					readFileSync(join(check.root, "manifest-113.yaml"), "utf8"),
+					baseline.manifest,
+				);
+				return;
+			}
+			assert.ok(check.calls().includes("deploy.sh prod verify"));
+			const archive = readFileSync(join(check.root, "current-archive"), "utf8");
+			const executorArchive = readFileSync(
+				join(
+					check.root,
+					"temp",
+					"deploy-executor",
+					"revision-preflight-results",
+				),
+				"utf8",
+			);
+			const sha = (value) => createHash("sha256").update(value).digest("hex");
+			assert.equal(sha(archive), sha(executorArchive));
+			assert.deepEqual(
+				JSON.parse(gunzipSync(Buffer.from(archive, "base64"))),
+				JSON.parse(
+					gunzipSync(
+						Buffer.from(next.values.deploymentPreflightResults, "base64"),
+					),
+				),
+			);
+			if (next === compatibility)
+				adopted = {
+					...next,
+					values: { ...next.values, deploymentPreflightResults: archive },
+				};
+		});
+	}
+});
+
+test("standalone Verify checks the adopted write policy and refuses an enabled mount with a residual file", async (t) => {
+	const original = sessionHistorySnapshot("acs", previousRecoveryRelease);
+	const worker = original.values.configuration.worker;
+	const [binding] = readCodexWorkerTemplateBindings(
+		Buffer.from(worker["configuration.mjs"], "base64").toString("utf8"),
+	);
+	const { profiles } = JSON.parse(
+		Buffer.from(worker["execution-capacity-profiles.json"], "base64"),
+	);
+	const approvals = [
+		{ binding, profile: parseWorkloadExecutionCapacityV1(profiles[1]) },
+	];
+	for (const [sdkWritePhase, residual] of [
+		["compatibility", false],
+		["enabled", false],
+		["enabled", true],
+	]) {
+		await t.test(
+			residual ? "enabled with residual file" : sdkWritePhase,
+			(scenario) => {
+				const active = sessionHistorySnapshot("acs", {
+					...compatibleRecoveryRelease,
+					sdkWritePhase,
+					sdkWriteApprovals:
+						sdkWritePhase === "compatibility" || residual
+							? approvals
+							: undefined,
+					carried: [original],
+					withRetainedMeasurements: true,
+				});
+				if (residual) {
+					delete active.values.sessionRuntimeScheduling.sdkWriteApprovalsSha256;
+					active.manifest = parseAllDocuments(active.manifest)
+						.map((document) => {
+							const row = document.toJSON();
+							for (const container of row.spec?.template?.spec?.containers ??
+								[])
+								if (container.env)
+									container.env = container.env.filter(
+										({ name }) =>
+											name !== "AGENT_INFRA_SDK_SESSION_WRITE_APPROVALS_SHA256",
+									);
+							return JSON.stringify(row);
+						})
+						.join("\n---\n");
+				}
+				const h = harness({
+					selectedRelease: active.values.deploymentRelease,
+					rollbackHistory: { 111: original, 112: active },
+					historyManifest: active.manifest,
+					bridgeMeasurement: active,
+					sdkRolloutReadback: true,
+					appSource: { sdkWriteApproval: true },
+				});
+				scenario.after(h.cleanup);
+				assert.equal(
+					h.run("plan", { DEPLOY_COMMAND: "verify" }),
+					residual ? 1 : 0,
+					h.receipt().error,
+				);
+				if (residual)
+					assert.match(
+						h.receipt().error,
+						/DEPLOY_SESSION_RECOVERY_READBACK_UNPROVEN/u,
+					);
+			},
+		);
+	}
+});
+
+test("standalone Verify reconstructs original SDK approvals from the deployed revision and accepted Helm history", async (t) => {
+	const original = sessionHistorySnapshot("acs", previousRecoveryRelease);
+	const active = sessionHistorySnapshot("eci", {
+		...candidateRecoveryRelease,
+		carried: [original],
+		withRetainedMeasurements: true,
+	});
+	for (const [name, historical, passes] of [
+		["original release still in Helm history", original, true],
+		[
+			"source App remeasured the original SDK",
+			sessionHistorySnapshot("acs", {
+				...previousRecoveryRelease,
+				observedAt: 15,
+			}),
+			false,
+		],
+		[
+			"original release absent from accepted history",
+			{ ...original, status: "failed" },
+			false,
+		],
+	]) {
+		await t.test(name, (scenario) => {
+			const h = harness({
+				selectedRelease: active.values.deploymentRelease,
+				rollbackHistory: { 111: historical, 112: active },
+				historyManifest: active.manifest,
+				bridgeMeasurement: active,
+			});
+			scenario.after(h.cleanup);
+			assert.equal(
+				h.run("plan", {
+					DEPLOY_COMMAND: "verify",
+					REQUIRE_RETAINED_SDK_ORIGINALS: "1",
+				}),
+				passes ? 0 : 1,
+				h.receipt().error,
+			);
+			if (!passes) {
+				assert.match(
+					h.receipt().error,
+					/DEPLOY_SESSION_RECOVERY_CAPACITY_UNPROVEN/u,
+				);
+				assert.ok(!h.calls().includes("deploy.sh prod verify"));
+				return;
+			}
+			const authority = readRetainedSdkOriginals(
+				join(h.root, "temp", "deploy-executor", "retained-sdk-originals.json"),
+				candidateRecoveryRelease.appSource,
+				{
+					namespace: "agent-infra",
+					clusterUid: "test-cluster",
+					namespaceUid: "11111111-1111-4111-8111-111111111111",
+					installationId: "fixture",
+				},
+			);
+			assert.equal(authority.revision, 112);
+			assert.equal(authority.originals.length, 2);
+			for (const { sourceSha, profile } of authority.originals) {
+				assert.equal(sourceSha, previousRecoveryRelease.appSource);
+				assert.equal(profile.imageDigest, previousRecoveryRelease.codexDigest);
+			}
 		});
 	}
 });
