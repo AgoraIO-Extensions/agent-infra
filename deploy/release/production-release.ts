@@ -166,6 +166,10 @@ function observation(runId: string, queue: Queue, api: typeof github, artifacts:
 	assert(receipt.run?.id === String(verify.id) && receipt.run.attempt === String(verify.run_attempt) &&
 		sha.test(verify.head_sha ?? "") && receipt.executor?.sha === verify.head_sha && receipt.executor?.dispatchSha === verify.head_sha,
 	"Verify receipt does not match its workflow attempt");
+	const sdk = receipt.sdkSessionWrite;
+	if (write.adoption && (!sdk || !isDeepStrictEqual(write.adoption, receipt.productionAdoption) ||
+		write.adoption.phase !== sdk.phase || write.adoption.sdkDigest !== sdk.sdkDigest ||
+		write.adoption.workerDigest !== sdk.workerDigest)) return;
 	return receipt;
 }
 
@@ -222,14 +226,16 @@ function adoptedQueue(queue: Queue, receipt: Receipt | undefined): DecisionInput
 
 function correctedSource(queue: Queue, blockers: typeof listBlockers): string | undefined {
 	const failure = queue.failure;
-	if (!failure?.beforeApply || !queue.settledWrite) return;
+	const reconciliation = failure?.beforeApply ?? failure?.applyReconciled;
+	if (!reconciliation || !queue.settledWrite) return;
 	const blocker = blockers().find(record => record.key === "deploy-production");
 	if (blocker?.status !== "located" || blocker.investigator !== "releaser" ||
 		(blocker.failureAttempt !== undefined && blocker.failureAttempt !== `${failure.run}/${failure.attempt}`) ||
 		(blocker.failureWindow !== undefined && blocker.failureWindow !== `${failure.startedAt}/${failure.endedAt}`) ||
-		!(Date.parse(blocker.updatedAt) > Date.parse(failure.beforeApply.endedAt))) return;
-	const corrected = /^已修正生产 Plan ([1-9]\d*)\/([1-9]\d*) ([0-9a-f]{40})。\s*\S/u.exec(blocker.conclusion ?? "");
-	if (corrected?.[1] === String(failure.run) && corrected[2] === String(failure.attempt)) return corrected[3];
+		!(Date.parse(blocker.updatedAt) > Date.parse(reconciliation.endedAt))) return;
+	const corrected = /^已修正生产 (Plan|Apply) ([1-9]\d*)\/([1-9]\d*) ([0-9a-f]{40})。\s*\S/u.exec(blocker.conclusion ?? "");
+	const stage = failure.beforeApply ? "Plan" : "Apply";
+	if (corrected?.[1] === stage && corrected[2] === String(failure.run) && corrected[3] === String(failure.attempt)) return corrected[4];
 }
 
 export async function readProductionRelease(sourceSha: string, verifyRun: string, mirrorRun?: string, {
@@ -247,7 +253,7 @@ export async function readProductionRelease(sourceSha: string, verifyRun: string
 		if (snapshot.status !== "idle" && !correction) return stopped();
 		const receipt = observation(verifyRun, snapshot, api, artifacts);
 		// The failure remains visible to the queue and patrol. Only this
-		// reviewed, proven non-writing attempt can continue through release gates.
+		// reconciled attempt can continue through the remaining release gates.
 		const eligible = correction ? { ...snapshot, status: "idle" } : snapshot;
 		const decision = productionReleaseDecision({ ...input, queue: adoptedQueue(eligible, receipt), receipt, candidate });
 		const compatible = receipt?.sdkSessionWrite?.phase === "compatibility";

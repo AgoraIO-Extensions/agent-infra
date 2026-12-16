@@ -618,6 +618,7 @@ function harness({
 	historyReadable = true,
 	helmHistoryNamespace,
 	ordinaryReadback = false,
+	adoptionReadback = false,
 	installed = true,
 	contract = true,
 	promotionTag,
@@ -1662,7 +1663,10 @@ case "$*" in
     if [[ "$CACHE_INVENTORY_UNREADABLE" == 1 ]]; then echo rejected-private-registry-host >&2; exit 8; fi
     cat ${JSON.stringify(cacheInventory)} ;;
   *"get validatingadmissionpolicy agent-infra-session-image-cache --ignore-not-found"*) ;;
-  *"get namespace kube-system"*) printf '%s' test-cluster ;;
+  *"get namespace kube-system"*) printf '%s' '${adoptionReadback ? "22222222-2222-4222-8222-222222222222" : "test-cluster"}' ;;
+  *"get secret sh.helm.release.v1.agent-infra.v112"*)
+    if [[ "${adoptionReadback}" != true ]]; then exit 1; fi
+    printf '%s\\t%s\\t%s\\t%s\\t%s' helm.sh/release.v1 33333333-3333-4333-8333-333333333333 12345 2026-12-16T12:00:01.000Z deployed ;;
   *"get namespace agent-infra -o json") printf '%s' '{"metadata":{"uid":"11111111-1111-4111-8111-111111111111","labels":{"agent-infra.agora.io/environment":"prod","agent-infra.agora.io/bootstrap-id":"fixture"}}}' ;;
   *"version -o json"*) printf '%s' '{"serverVersion":{"gitVersion":"v1.36.0"}}' ;;
   *"get Secret publication-tls"*) printf '%s\n' Secret agent-infra publication-tls
@@ -2533,6 +2537,149 @@ test("#5536 real production CLI requires the scoped bridge for gate and independ
 		);
 		assert.match(h.receipt().error, /^DEPLOY_ORDINARY_READBACK_UNAVAILABLE:/u);
 	}
+});
+
+test("failed Apply and Verify produce evidence consumed by the production release entry", async (t) => {
+	const history = createReleaseHistory(t, [
+		{ version: "v1.2.2" },
+		{ version: "v1.2.3" },
+	]);
+	const [from, to] = history.commits;
+	const release = (sha, version, releaseRun) => ({
+		version,
+		source: {
+			sha,
+			releaseRun,
+			attempt: 1,
+			repository: "AgoraIO-Extensions/agent-infra",
+		},
+		manifests: Object.fromEntries(
+			Object.entries(releaseManifests()).map(([name, manifest]) => [
+				name,
+				{ ...manifest, commitSha: sha },
+			]),
+		),
+	});
+	const old = release(from, "v1.2.2", 123);
+	const h = harness({
+		acceptance: true,
+		liveVersion: old.version,
+		selectedRelease: old,
+		adoptionReadback: true,
+		sessionRecoveryManifest: sessionHistorySnapshot("eci", {
+			retainBoth: false,
+		}).manifest,
+	});
+	t.after(h.cleanup);
+	const deploy = { DEPLOY_COMMAND: "deploy", GITHUB_RUN_ID: "102" };
+	assert.equal(h.run("plan", deploy), 0, h.receipt().error);
+	const plan = h.receipt();
+	const artifact = h.uploadAdministratorPlan(
+		102,
+		join(h.env().RUNNER_TEMP, "deploy-receipt.json"),
+	);
+	const planOutput = h.output();
+	const calls = h.calls().length;
+	assert.equal(
+		h.run("apply", {
+			...deployApply,
+			...deploy,
+			...artifact,
+			GATE_FAILURE_OUTPUT: "DEPLOY_GATE_FIXTURE_FAILURE",
+			...(planOutput.match(/^release_identity=(.+)$/mu)?.[1] && {
+				PLANNED_RELEASE: planOutput.match(/^release_identity=(.+)$/mu)[1],
+			}),
+		}),
+		1,
+	);
+	const failed = h.receipt();
+	assert.match(failed.error, /DEPLOY_STEP_FAILED: gate failed/u);
+	assert.deepEqual(failed.failedApply?.before, failed.failedApply?.after);
+	assert.equal(failed.failedApply?.before.sourceSha, from);
+	assert.equal(failed.failedApply.effects.helm, "not-started");
+	assert.equal(failed.failedApply.effects.templatePublication, "not-started");
+	assert.ok(!h.calls().slice(calls).includes("deploy.sh prod deploy"));
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "verify", GITHUB_RUN_ID: "104" }),
+		0,
+		h.receipt().error,
+	);
+	const verify = h.receipt();
+	assert.deepEqual(verify.productionAdoption, failed.failedApply.before);
+	const fixture = productionReleaseFixture({
+		history,
+		candidate: release(to, "v1.2.3", 456),
+		initial: verify,
+	});
+	const timestamp = (second) =>
+		new Date(Date.UTC(2026, 11, 16, 12, 0, second)).toISOString();
+	const recent = fixture.record(failed, {
+		run_started_at: timestamp(5),
+		updated_at: timestamp(8),
+		conclusion: "failure",
+	});
+	fixture.runs.find((run) => run.id === 104).run_started_at = timestamp(12);
+	fixture.runs.find((run) => run.id === 104).updated_at = timestamp(13);
+	const success = fixture.runs.find((run) => run.id === 101);
+	const mockedApi = fixture.options.api;
+	fixture.options.api = (path, args) => {
+		for (const run of [success, recent]) {
+			if (path === `actions/runs/${run.id}/attempts/1`) return run;
+			if (path === `actions/runs/${run.id}/attempts/1/jobs?per_page=100`) {
+				const jobs = ["Plan", "candidate / candidate", "Approve", "Apply"].map(
+					(name, index) => ({
+						id: index + 1,
+						name,
+						status: "completed",
+						conclusion:
+							name === "Approve"
+								? "skipped"
+								: name === "Apply"
+									? run.conclusion
+									: "success",
+						...(name === "Apply" && {
+							steps: [
+								{
+									name,
+									status: "completed",
+									conclusion: run.conclusion,
+									started_at: run.run_started_at,
+									completed_at: run.updated_at,
+								},
+							],
+						}),
+					}),
+				);
+				return [{ total_count: jobs.length, jobs }];
+			}
+		}
+		return mockedApi(path, args);
+	};
+	const read = fixture.options.artifacts.read;
+	fixture.options.artifacts.read = (id, name, file) =>
+		id === 102 && name === "deploy-plan-receipt-1"
+			? JSON.stringify(plan)
+			: read(id, name, file);
+	const options = { ...fixture.options, logs: () => "", blockers: () => [] };
+	assert.equal(
+		(await readProductionRelease(to, "104", fixture.mirrorRun, options)).action,
+		"investigate",
+	);
+	options.blockers = () => [
+		{
+			key: "deploy-production",
+			status: "located",
+			investigator: "releaser",
+			failureAttempt: "102/1",
+			failureWindow: `${timestamp(5)}/${timestamp(8)}`,
+			conclusion: `已修正生产 Apply 102/1 ${to}。已复核候选输入`,
+			updatedAt: timestamp(9),
+		},
+	];
+	assert.equal(
+		(await readProductionRelease(to, "104", fixture.mirrorRun, options)).phase,
+		"unchanged",
+	);
 });
 
 test("#5536 ordinary Apply rechecks the scoped gate before requiring Verify of the installed revision", (t) => {

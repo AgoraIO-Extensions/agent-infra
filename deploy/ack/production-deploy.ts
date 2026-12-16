@@ -11,6 +11,7 @@ import { exportSnapshot, pack, parseStatus, preflightCapacityInputSha256, profil
 import { createPreflightAttemptStore, measurementAttemptLimit, measurementTupleKey, preflightResultByteLimit, type MeasurementTuple } from "./preflight-attempts.ts";
 import { deploymentRepositoryHistory } from "./deployment-repository-history.ts";
 import type { CachePreparationReceipt } from "./production-image-cache.ts";
+import { adoptedProductionRelease, productionAdoptionHistoryLimit, type FailedApply, type ProductionAdoption } from "./production-adoption.ts";
 import { productionPreflightProtocolVersion, reclaimStalePreflightPods, type PreflightToolSource } from "./production-template-measurement.ts";
 import { openArtifactEnvironment } from "./production-action/artifact-environment.ts";
 import { type BaselineReceipt, baselineFiles, readBaselineFile, restoreSecretBaseline, syncSecretBaseline } from "./secret-baseline.ts";
@@ -89,6 +90,8 @@ export type Receipt = {
 	publication?: { runId: number; attempt: number };
 	revisionBefore?: number;
 	revisionAfter?: number;
+	productionAdoption?: ProductionAdoption;
+	failedApply?: FailedApply;
 	history?: Array<{ revision: number; status: string; updated: string }>;
 	changes?: string[];
 	secretBaseline?: BaselineReceipt;
@@ -957,6 +960,28 @@ function sessionRecoveryInstallation(context: Context): SdkMeasurementInstallati
 	const live = JSON.parse(get(namespace, "json"));
 	return { namespace, clusterUid, namespaceUid: live.metadata.uid,
 		installationId: live.metadata.labels?.["agent-infra.agora.io/bootstrap-id"] };
+}
+
+function productionAdoption(context: Context, revision: number | undefined): ProductionAdoption | undefined {
+	const lane = context.lane;
+	if (!lane || !revision || (context.env.HELM_DRIVER && context.env.HELM_DRIVER !== "secret")) return;
+	try {
+		const installation = sessionRecoveryInstallation(context);
+		if (![installation.clusterUid, installation.namespaceUid].every(uid =>
+			typeof uid === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(uid))) return;
+		const history = JSON.parse(capture(context, "helm", ["history", lane.release, "-n", lane.helmHistoryNamespace,
+			"--max", String(productionAdoptionHistoryLimit), "-o", "json"], { secret: true }));
+		const recordName = `sh.helm.release.v1.${lane.release}.v${revision}`;
+		const revisionRecord = capture(context, "kubectl", ["--request-timeout=30s", "-n", lane.helmHistoryNamespace,
+			"get", "secret", recordName, "-o",
+			'jsonpath={.type}{"\\t"}{.metadata.uid}{"\\t"}{.metadata.resourceVersion}{"\\t"}{.metadata.creationTimestamp}{"\\t"}{.metadata.labels.status}'], { secret: true });
+		const values = JSON.parse(capture(context, "helm", ["get", "values", lane.release, "-n", lane.helmHistoryNamespace,
+			"--revision", String(revision), "-o", "json"], { secret: true }));
+		return adoptedProductionRelease(revision, validateDeploymentRelease(values?.deploymentRelease),
+			[installation.clusterUid, installation.namespace, installation.namespaceUid, installation.installationId,
+				lane.helmHistoryNamespace, lane.release], history, releaseManifest(context, revision), revisionRecord,
+			values?.sessionRuntimeScheduling?.sdkWritePhase);
+	} catch { /* Older installations and incomplete readback omit the optional evidence. */ }
 }
 
 async function sdkSessionRecoveryAdoptionVerifier(
@@ -2989,6 +3014,7 @@ async function plan(context: Context): Promise<void> {
 	if (command === "verify") {
 		if (!preflight?.ready) throw new DeployError("DEPLOY_PREFLIGHT_INCOMPLETE", "deployed release lacks verified preflight results");
 		const revision = context.selectedRevision!;
+		const adoptedBefore = productionAdoption(context, revision);
 		const declared = context.liveValues?.sessionRuntimeScheduling;
 		const recovery = await import("./session-compute-recovery.ts");
 		const manifest = releaseManifest(context, revision);
@@ -3031,6 +3057,8 @@ async function plan(context: Context): Promise<void> {
 			(installation && !isDeepStrictEqual(installation, sessionRecoveryInstallation(context))))
 			throw new DeployError("DEPLOY_RELEASE_MOVED", "production adoption moved during Session write verification");
 		context.receipt.sdkSessionWrite = sdkSessionWrite;
+		if (adoptedBefore && isDeepStrictEqual(adoptedBefore, productionAdoption(context, revision)))
+			context.receipt.productionAdoption = adoptedBefore;
 	}
 	if (command === "accept") await accept(context);
 	if (command === "deploy") {
@@ -3099,6 +3127,11 @@ async function apply(context: Context): Promise<void> {
 	startStage(context, "release selection");
 	const plannedReasons = (context.env.PLANNED_REASONS ?? "").split(",").filter(Boolean);
 	context.receipt.revisionBefore = currentRevision(context);
+	const adoptedBefore = command === "deploy" ? productionAdoption(context, context.receipt.revisionBefore) : undefined;
+	const effects: FailedApply["effects"] = {
+		helm: "not-started", templatePublication: "not-started", secretBaseline: "not-started",
+		preflightAdoption: "not-started", historyReceipt: "not-started", measurement: "not-started",
+	};
 	let sessionRecovery: Awaited<ReturnType<typeof prepareDeploySessionRecovery>>;
 	let cache: Awaited<ReturnType<typeof prepareProductionImageCaches>> | undefined;
 	const admitWrite = (pending = false) => {
@@ -3190,6 +3223,7 @@ async function apply(context: Context): Promise<void> {
 					if (preflight.ready) diff();
 					admitWrite(!preflight.ready);
 					startStage(context, "Secret baseline");
+					effects.secretBaseline = "unknown";
 				},
 				(receipt) => { context.receipt.secretBaseline = receipt; });
 			const beforeWrite = (pending = false) => {
@@ -3197,10 +3231,16 @@ async function apply(context: Context): Promise<void> {
 				startStage(context, "Secret baseline");
 				baseline.confirm();
 			};
-			preflight.finish(() => beforeWrite(true));
+			preflight.finish(() => {
+				beforeWrite(true);
+				effects.measurement = "unknown";
+			});
 			const measured = context.receipt.preflight === "measured";
 			// Fresh measurements supply evidence for preparing the publication checked by the full gate.
-			const resultPublished = await preflight.publish(diff, () => beforeWrite(measured));
+			const resultPublished = await preflight.publish(diff, () => {
+				beforeWrite(measured);
+				effects.preflightAdoption = "unknown";
+			});
 			if (history) {
 				startStage(context, "recovery evidence");
 				if (!fullManifest) throw invalidHistoryReceipt();
@@ -3208,7 +3248,10 @@ async function apply(context: Context): Promise<void> {
 				beforeWrite();
 				startStage(context, "result publication");
 				try {
-					current.create?.();
+					if (current.create) {
+						effects.historyReceipt = "unknown";
+						current.create();
+					}
 				} catch {
 					throw new DeployError("DEPLOY_HISTORY_RECEIPT_WRITE_FAILED", "immutable historical receipt ConfigMap was not confirmed");
 				}
@@ -3229,6 +3272,7 @@ async function apply(context: Context): Promise<void> {
 			{ env: context.env, stdio: ["ignore", watchFd, watchFd] });
 			try {
 				cache.confirm?.();
+				effects.helm = effects.templatePublication = "unknown";
 				required(context, "deploy", ["deploy"]);
 			} finally {
 				watcher.kill("SIGTERM");
@@ -3252,6 +3296,11 @@ async function apply(context: Context): Promise<void> {
 		}
 		if (context.receipt.sessionRecovery && context.receipt.steps.some(step => step.name === (command === "rollback" ? "rollback" : "deploy")))
 			await confirmSessionRecoveryReadback(context, false);
+		if (adoptedBefore) context.receipt.failedApply = {
+			before: adoptedBefore,
+			after: productionAdoption(context, context.receipt.revisionAfter),
+			effects,
+		};
 		throw error;
 	}
 	context.receipt.revisionAfter ??= currentRevision(context);

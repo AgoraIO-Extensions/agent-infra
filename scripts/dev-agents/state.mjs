@@ -1026,7 +1026,7 @@ function blockerFailureAttempt(record) {
 	if (record?.key !== "deploy-production") return undefined;
 	return (
 		record?.failureAttempt ??
-		/^已修正生产 Plan ([1-9]\d*\/[1-9]\d*) /u.exec(
+		/^已修正生产 (?:Plan|Apply) ([1-9]\d*\/[1-9]\d*) /u.exec(
 			record?.conclusion ?? "",
 		)?.[1]
 	);

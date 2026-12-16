@@ -900,36 +900,61 @@ test("production release reconciles a confirmed failed Plan and chronological ad
 	);
 
 	await t.test(
-		"the corrected Plan cannot clear an earlier Apply failure",
+		"mixed failures need exact attempts, continuous adoption and settled write effects",
 		async (t) => {
-			const fixture = historyWithFailure(originalReceipt);
+			const observed = {
+				revision: originalReceipt.sdkSessionWrite.revision,
+				sourceSha: original,
+				version: originalReceipt.version,
+				publication: originalReceipt.publication,
+				phase: originalReceipt.sdkSessionWrite.phase,
+				sdkDigest: originalReceipt.sdkSessionWrite.sdkDigest,
+				workerDigest: originalReceipt.sdkSessionWrite.workerDigest,
+				installationSha256: "1".repeat(64),
+				historySha256: "2".repeat(64),
+				revisionRecordSha256: "3".repeat(64),
+				manifestSha256: "4".repeat(64),
+				releaseSha256: "5".repeat(64),
+				revisionCreatedAt: timestamp(1),
+			};
+			const fixture = historyWithFailure({
+				...originalReceipt,
+				productionAdoption: observed,
+			});
 			const originalJobApi = fixture.options.api;
-			const failedApply = fixture.record(
-				{
-					...originalReceipt,
-					run: { id: "102", attempt: "1" },
-					command: "deploy",
-					phase: "apply",
-					passed: false,
-					revisionBefore: originalReceipt.sdkSessionWrite.revision,
-					revisionAfter: originalReceipt.sdkSessionWrite.revision,
-					sessionRecovery: {
-						revision: originalReceipt.sdkSessionWrite.revision,
-						restored: true,
-					},
-				},
-				{
-					created_at: timestamp(4),
-					run_started_at: timestamp(5),
-					updated_at: timestamp(7),
-					conclusion: "failure",
-				},
-			);
+			const receipt = {
+				...originalReceipt,
+				run: { id: "102", attempt: "1" },
+				command: "deploy",
+				phase: "apply",
+				passed: false,
+				revisionBefore: observed.revision,
+				revisionAfter: observed.revision,
+				steps: [{ name: "gate", exitCode: 2, seconds: 1 }],
+				sessionRecovery: { revision: observed.revision, restored: true },
+			};
+			const failedApply = fixture.record(receipt, {
+				created_at: timestamp(4),
+				run_started_at: timestamp(5),
+				updated_at: timestamp(7),
+				conclusion: "failure",
+			});
 			const jobs = ["Plan", "candidate / candidate", "Approve", "Apply"].map(
 				(name, index) => ({
 					id: index + 1,
 					name,
 					status: "completed",
+					...(name === "Apply" && {
+						steps: [
+							{
+								name,
+								status: "completed",
+								conclusion: "failure",
+								started_at: timestamp(6),
+								completed_at: timestamp(7),
+							},
+						],
+					}),
 					conclusion:
 						name === "Approve"
 							? "skipped"
@@ -938,21 +963,114 @@ test("production release reconciles a confirmed failed Plan and chronological ad
 								: "success",
 				}),
 			);
+			const successful = fixture.runs.find((run) => run.id === 101);
+			let applyJobCount = jobs.length;
 			fixture.options.api = (path, args) => {
+				if (path === "actions/runs/101/attempts/1") return successful;
+				if (path === "actions/runs/101/attempts/1/jobs?per_page=100")
+					return [
+						{
+							total_count: jobs.length,
+							jobs: jobs.map((job) =>
+								job.name !== "Apply"
+									? job
+									: {
+											...job,
+											conclusion: "success",
+											steps: [
+												{
+													name: "Apply",
+													status: "completed",
+													conclusion: "success",
+													started_at: successful.run_started_at,
+													completed_at: successful.updated_at,
+												},
+											],
+										},
+							),
+						},
+					];
 				if (path === "actions/runs/102/attempts/1") return failedApply;
 				if (path === "actions/runs/102/attempts/1/jobs?per_page=100")
-					return [{ total_count: jobs.length, jobs }];
+					return [{ total_count: applyJobCount, jobs }];
 				return originalJobApi(path, args);
+			};
+			const originalArtifact = fixture.options.artifacts.read;
+			fixture.options.artifacts.read = (id, name, file) => {
+				if (id === 102 && name === "deploy-plan-receipt-1")
+					return JSON.stringify({ ...receipt, phase: "plan", passed: true });
+				const result = originalArtifact(id, name, file);
+				if (id === 101 && name === "deploy-apply-receipt-1") {
+					const legacy = JSON.parse(result);
+					delete legacy.productionAdoption;
+					return JSON.stringify(legacy);
+				}
+				return result;
 			};
 			const blocker = blockerFixture(t);
 			blocker.locate(`已修正生产 Plan 103/1 ${source}。合成候选已修正`);
-			assert.deepEqual(
-				await readProductionRelease(source, "104", fixture.mirrorRun, {
+			const read = () =>
+				readProductionRelease(source, "104", fixture.mirrorRun, {
 					...fixture.options,
 					blockers: blocker.read,
-				}),
-				{ action: "investigate", run: 103 },
-			);
+				});
+			assert.deepEqual(await read(), { action: "investigate", run: 103 });
+			receipt.failedApply = {
+				before: observed,
+				after: { ...observed },
+				effects: {
+					helm: "not-started",
+					templatePublication: "not-started",
+					secretBaseline: "not-started",
+					preflightAdoption: "not-started",
+					historyReceipt: "not-started",
+					measurement: "unknown",
+				},
+			};
+			assert.equal((await read()).phase, "compatibility");
+			applyJobCount += 1;
+			assert.equal((await read()).action, "investigate");
+			applyJobCount -= 1;
+			failedApply.run_started_at = successful.updated_at;
+			assert.equal((await read()).action, "investigate");
+			failedApply.run_started_at = timestamp(5);
+			for (const effect of [
+				"helm",
+				"templatePublication",
+				"secretBaseline",
+				"preflightAdoption",
+				"historyReceipt",
+			]) {
+				receipt.failedApply.effects[effect] = "unknown";
+				assert.equal((await read()).action, "investigate", effect);
+				receipt.failedApply.effects[effect] = "not-started";
+			}
+			receipt.failedApply.after.historySha256 = "9".repeat(64);
+			assert.equal((await read()).action, "investigate");
+			receipt.failedApply.after.historySha256 = observed.historySha256;
+			const readWithContinuity = fixture.options.artifacts.read;
+			fixture.options.artifacts.read = (id, name, file) => {
+				const result = readWithContinuity(id, name, file);
+				if (id !== 104) return result;
+				const changed = JSON.parse(result);
+				changed.productionAdoption.installationSha256 = "9".repeat(64);
+				return JSON.stringify(changed);
+			};
+			assert.equal((await read()).action, "wait");
+			fixture.options.artifacts.read = (id, name, file) => {
+				const result = readWithContinuity(id, name, file);
+				if (id !== 104) return result;
+				const changed = JSON.parse(result);
+				changed.sdkSessionWrite.phase = "enabled";
+				return JSON.stringify(changed);
+			};
+			assert.equal((await read()).action, "wait");
+			fixture.options.artifacts.read = (id, name, file) => {
+				const result = readWithContinuity(id, name, file);
+				if (name === "mirror-receipt-1") fixture.failure.run_attempt = 2;
+				return result;
+			};
+			assert.equal((await read()).action, "investigate");
 		},
 	);
 
