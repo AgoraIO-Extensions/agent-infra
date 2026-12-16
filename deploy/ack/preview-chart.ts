@@ -94,13 +94,25 @@ export async function renderPreviewChart({ slot, release, chart, work, ingressCl
 	// The overlay outranks the generated values in Helm, so it must not replace the checked ImageCache groups (engineering Spec §10.1).
 	assert(!Object.hasOwn(overlay, "imageCaches") && !Object.hasOwn(overlay, "deploymentRelease"), invalid);
 	const values = await renderPreviewValues(slot, release, options);
+	const provenanceJson = provenance && JSON.stringify(provenance);
+	const invalidInitialization = "PREVIEW_POSTGRES_INITIALIZATION_INVALID";
+	if (postgresInitializationSecret && values.values.postgres.requireRoleInitialization) {
+		// These Helm layers follow the generated values and must preserve the approved startup probe.
+		for (const layer of [overlay, provenanceJson && JSON.parse(provenanceJson)]) {
+			if (!layer || !Object.hasOwn(layer, "postgres")) continue;
+			const postgres = layer.postgres;
+			assert(postgres && typeof postgres === "object" && !Array.isArray(postgres), invalidInitialization);
+			for (const field of ["requireRoleInitialization", "bootstrapInstallationId"] as const)
+				assert(!Object.hasOwn(postgres, field) || postgres[field] === values.values.postgres[field], invalidInitialization);
+		}
+	}
 	const render = mkdtempSync(join(work, "preview-render-"));
 	const generated = join(render, "values.json");
 	writeFileSync(generated, JSON.stringify({ ...values.values, browserAcceptanceSite: browserSite ?? null }), { flag: "wx", mode: 0o600 });
 	const filesInOrder = [files[0]!, files[1]!, generated, files[2]!];
-	if (provenance) {
+	if (provenanceJson !== undefined) {
 		const path = join(render, "provenance.json");
-		writeFileSync(path, JSON.stringify(provenance), { flag: "wx", mode: 0o600 });
+		writeFileSync(path, provenanceJson, { flag: "wx", mode: 0o600 });
 		filesInOrder.push(path);
 	}
 	const kubeVersion = JSON.parse(kube(["version", "-o", "json"])).serverVersion?.gitVersion;
@@ -132,7 +144,6 @@ export async function renderPreviewChart({ slot, release, chart, work, ingressCl
 		!!ingressClassName && spec.ingressClassName === ingressClassName && spec.rules?.length === 1 && spec.rules[0].host === host && spec.tls?.length === 1 &&
 		spec.tls[0].secretName === tlsSecret && spec.tls[0].hosts?.length === 1 && spec.tls[0].hosts[0] === host), hostError);
 	if (postgresInitializationSecret) {
-		const invalidInitialization = "PREVIEW_POSTGRES_INITIALIZATION_INVALID";
 		const key = "01-roles.sql";
 		const expected = values.values.chartSecrets.items[postgresInitializationSecret]?.data?.[key];
 		const postgres = documents.find(object => object.kind === "StatefulSet" && object.metadata.name === "agent-infra-postgres");

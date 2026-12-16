@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import childProcess, { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import {
@@ -13,6 +13,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { createServer } from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -31,6 +32,7 @@ import { restoreClaudePaseoWithdrawalArchive } from "../deploy/ack/preview-claud
 import { renderPreviewValues } from "../deploy/ack/preview-render-values.ts";
 import { previewSingleAgentRelease } from "../deploy/ack/preview-single-agent.ts";
 import { updateSlot } from "../deploy/ack/preview-slot-writer.ts";
+import { measurePreviewTemplatePreflight } from "../deploy/ack/preview-template-preflight.ts";
 import {
 	verifyLivePreviewClaudePaseo,
 	verifyPreviewClaudePaseoTarget,
@@ -189,6 +191,96 @@ function fixture(t, id, base = "registry.example/preview-project/agent-infra") {
 		setLane,
 		slot,
 		target,
+	};
+}
+
+function roleInitializationFixture(f) {
+	const postgresInitializationSecret = "approved-postgres-init";
+	const sqlPath = "material/postgres-initialization.sql";
+	const initFile = "01-roles.sql";
+	const adminRole = "agent_infra";
+	const pg = "agent-infra-postgres";
+	const runtimeRole = "directory_runtime";
+	const platformUrl =
+		"postgresql://platform:fixture-platform-password@" + pg + "/platform";
+	const directoryMigrationUrl =
+		"postgresql://directory_migration:fixture-migration%40password%25@" +
+		pg +
+		"/directory";
+	const directoryUrl =
+		"postgresql://" +
+		runtimeRole +
+		":fixture-runtime-password@" +
+		pg +
+		"." +
+		f.namespace +
+		".svc/directory";
+	const { sql } = databaseInitialization({
+		namespace: f.namespace,
+		installationId,
+		adminRole,
+		platformUrl,
+		directoryMigrationUrl,
+		directoryUrl,
+	});
+	const generated = previewDatabaseInitializationScript(
+		sql,
+		installationId,
+		adminRole,
+	);
+	const adminSecret = "fixture-db-admin";
+	const database = "fixture-db-platform";
+	const directoryDatabase = "fixture-db-directory";
+	const directoryMigrationDatabase = "fixture-db-directory-migration";
+	const values = {
+		chartSecrets: { enabled: true },
+		postgres: {
+			enabled: true,
+			adminUser: adminRole,
+			adminSecret,
+			initializationSecret: postgresInitializationSecret,
+		},
+		migrations: { enabled: true },
+		secrets: { database, directoryDatabase, directoryMigrationDatabase },
+		directory: { runtimeDatabaseRole: runtimeRole },
+	};
+	f.config(`environments/${f.slot.id}/deploy-materials.json`, {
+		files: { [sqlPath]: "role-passwords" },
+	});
+	const materials = [
+		[postgresInitializationSecret, initFile, sqlPath, generated],
+		[adminSecret, "password", "material/db-admin", "fixture-admin-password"],
+		[database, "url", "material/db-platform", platformUrl],
+		[directoryDatabase, "url", "material/db-directory", directoryUrl],
+		[
+			directoryMigrationDatabase,
+			"url",
+			"material/db-directory-migration",
+			directoryMigrationUrl,
+		],
+	];
+	f.material("secrets.json", {
+		items: Object.fromEntries(
+			materials.map(([secret, key, path]) => [
+				secret,
+				{ keys: { [key]: path } },
+			]),
+		),
+	});
+	for (const [, , path, value] of materials) f.material(path, value);
+
+	return {
+		postgresInitializationSecret,
+		initFile,
+		values,
+		pg,
+		adminSecret,
+		database,
+		directoryDatabase,
+		directoryMigrationDatabase,
+		platformUrl,
+		directoryUrl,
+		directoryMigrationUrl,
 	};
 }
 
@@ -1254,6 +1346,353 @@ test("the full preview Helm chart uses the selected slot's domain, image registr
 	}
 });
 
+test("p1 Helm protects the approved PostgreSQL role initialization probe", async (t) => {
+	const f = fixture(t, "p1");
+	const ingressClassName = "new-magic-nginx";
+	const host = "preview-p1.fixture.invalid";
+	const tls = "preview-p1-tls";
+	f.setLane({
+		...f.lane,
+		productionHosts: ["production.fixture.invalid"],
+		standardTemplateRegistry: {
+			...f.lane.standardTemplateRegistry,
+			endpoint: "https://registry.example",
+			imageReferencePrefix: "registry.example",
+			authentication: {
+				realm: "https://registry.example/token",
+				service: "fixture",
+			},
+			credentialsSecretRef: {
+				name: "registry-reader",
+				key: "credentials.json",
+			},
+		},
+	});
+	f.config("values-p1.yaml", { chartSecrets: { enabled: true } });
+	const generic = { ingress: { enabled: true, className: ingressClassName } };
+	f.config("values-generic-chart-p1.yaml", {
+		...generic,
+		postgres: { enabled: true },
+	});
+	const certificate = {
+		publicOrigin: `https://${host}`,
+		ingress: { host, tlsSecret: tls },
+		certificates: [
+			{
+				name: tls,
+				secretName: tls,
+				dnsNames: [host],
+				clusterIssuer: "fixture-issuer",
+			},
+		],
+	};
+	const certificatePath = "environments/p1/certificate.json";
+	f.config(certificatePath, certificate);
+	let helmCalls = 0;
+	const render = (postgresInitializationSecret, provenance) =>
+		renderPreviewChart({
+			slot: f.slot,
+			release: f.release,
+			chart,
+			work: f.root,
+			ingressClassName,
+			skillHubEnabled: false,
+			postgresInitializationSecret,
+			provenance,
+			options: { expectedUid: uid },
+			helm: (args) => {
+				helmCalls += 1;
+				return execFileSync("helm", args, {
+					encoding: "utf8",
+					stdio: ["ignore", "pipe", "pipe"],
+				});
+			},
+			kube: () => JSON.stringify({ serverVersion: { gitVersion: "v1.36.0" } }),
+		});
+	const postgresSpec = ({ documents }) =>
+		documents.find(
+			({ kind, metadata }) =>
+				kind === "StatefulSet" && metadata.name === "agent-infra-postgres",
+		).spec;
+	const probe = (result) =>
+		postgresSpec(result).template.spec.containers[0].startupProbe.exec.command;
+	assert.equal(probe(await render())[0], "pg_isready");
+	const { postgresInitializationSecret, values } = roleInitializationFixture(f);
+	f.config("values-generic-chart-p1.yaml", { ...generic, ...values });
+	const provenance = { previewSlot: {} };
+	const approved = await render(postgresInitializationSecret, provenance);
+	assert.match(
+		probe(approved).at(-1),
+		/SELECT installation_id FROM agent_infra_preview_bootstrap.roles/u,
+	);
+	assert.ok(
+		probe(approved).at(-1).includes(`test "$installed" = "${installationId}"`),
+	);
+
+	const same = {
+		requireRoleInitialization: true,
+		bootstrapInstallationId: installationId,
+	};
+	f.config(certificatePath, { ...certificate, postgres: same });
+	const sameValues = await render(postgresInitializationSecret, {
+		...provenance,
+		postgres: same,
+	});
+	assert.equal(sameValues.manifest, approved.manifest);
+	f.config(certificatePath, {
+		...certificate,
+		postgres: { storageSize: "30Gi" },
+	});
+	const differentStorage = await render(
+		postgresInitializationSecret,
+		provenance,
+	);
+	assert.deepEqual(probe(differentStorage), probe(approved));
+	assert.equal(
+		postgresSpec(differentStorage).volumeClaimTemplates[0].spec.resources
+			.requests.storage,
+		"30Gi",
+	);
+
+	for (const [label, postgres] of [
+		["role requirement", { requireRoleInitialization: false }],
+		["installation ID", { bootstrapInstallationId: uid }],
+		["whole values map", null],
+	]) {
+		await t.test("certificate cannot override " + label, async () => {
+			f.config(certificatePath, { ...certificate, postgres });
+			const calls = helmCalls;
+			await assert.rejects(render(postgresInitializationSecret, provenance), {
+				message: "PREVIEW_POSTGRES_INITIALIZATION_INVALID",
+			});
+			assert.equal(helmCalls, calls);
+		});
+	}
+	f.config(certificatePath, certificate);
+	await t.test("provenance cannot override the bootstrap ID", async () => {
+		const calls = helmCalls;
+		await assert.rejects(
+			render(postgresInitializationSecret, {
+				...provenance,
+				postgres: { bootstrapInstallationId: uid },
+			}),
+			{
+				message: "PREVIEW_POSTGRES_INITIALIZATION_INVALID",
+			},
+		);
+		assert.equal(helmCalls, calls);
+	});
+});
+
+test("preview ECI uses the selected Codex SDK repository and fixes the Native executor to its published source", async (t) => {
+	const spawnSync = childProcess.spawnSync;
+	let runnerJob;
+	const commands = t.mock.method(
+		childProcess,
+		"spawnSync",
+		(file, args, options) => {
+			if (file === "helm" && args.includes("list"))
+				return { status: 0, stdout: Buffer.from("[]") };
+			if (
+				file === process.execPath &&
+				args[0].endsWith("/template-model-preflight.mjs")
+			) {
+				runnerJob = JSON.parse(readFileSync(args[1], "utf8"));
+				return { status: 1, stderr: Buffer.alloc(0) };
+			}
+			assert.equal(file, "git");
+			return spawnSync(file, args, options);
+		},
+	);
+	syncBuiltinESMExports();
+	t.after(() => {
+		commands.mock.restore();
+		syncBuiltinESMExports();
+	});
+	const executorRepository =
+		"ghcr.io/agoraio-extensions/agent-infra/agent-runtime-codex";
+	const checkout = fileURLToPath(new URL("../", import.meta.url));
+	for (const sdk of [true, false]) {
+		await t.test(sdk ? "Codex SDK" : "Codex Native executor", async (t) => {
+			const f = fixture(t, "p3");
+			f.config("kubeconfig", "synthetic kubeconfig");
+			f.material("material/relay-key", "synthetic-relay-key");
+			f.material("config/worker/session-capacity.json", {
+				resourceProfileRef: "fixture",
+				resources: {
+					requests: { cpu: "100m", memory: "128Mi" },
+					limits: { cpu: "1", memory: "2Gi" },
+				},
+				storageSize: "20Gi",
+				storageClassName: "fixture-disk",
+				modelEgress: [{ destination: { ip: "192.0.2.1" }, port: 443 }],
+				dnsEgress: [
+					{ namespace: "kube-system", podLabels: { "k8s-app": "kube-dns" } },
+				],
+				codexSessionExecutor: {
+					resources: {
+						requests: { cpu: "250m", memory: "256Mi" },
+						limits: { cpu: "1", memory: "512Mi" },
+					},
+					placement: { architecture: "amd64" },
+				},
+			});
+			const templateSettings = {
+				configurationRevision: "fixture-rev",
+				modelId: "fixture-model",
+				modelOptionId: "fixture:option",
+				reasoningLevel: "high",
+				runtimeConfigVersion: "v1",
+			};
+			f.config("environments/p3/template-preflight.json", {
+				schemaVersion: 1,
+				templates: Object.fromEntries(
+					templateIds.map((id) => [id, templateSettings]),
+				),
+				approvedRelayOrigin: "https://relay.fixture.invalid",
+				placement: {
+					nodeSelector: {
+						type: "virtual-kubelet",
+						"kubernetes.io/arch": "amd64",
+					},
+					tolerations: [
+						{
+							key: "virtual-kubelet.io/provider",
+							operator: "Equal",
+							value: "alibabacloud",
+							effect: "NoSchedule",
+						},
+					],
+				},
+			});
+			const bindings = templateIds.map((id) => ({
+				templateId: id,
+				imageDigest: digest,
+				imageRepository: `${f.target}/agent-runtime-${id}`,
+				...(sdk && id === "codex" ? { transport: "paseo-sdk-pod" } : {}),
+			}));
+			const config = {
+				api: {
+					"configuration.mjs":
+						Buffer.from(`export const apiInput = ${JSON.stringify({
+							templates: bindings.map((binding) => ({
+								...binding,
+								configurationRevision: templateSettings.configurationRevision,
+								modelBinding: binding,
+							})),
+						})};
+`).toString("base64"),
+				},
+				worker: {
+					"configuration.mjs":
+						Buffer.from(`const templateModelBindings=${JSON.stringify(bindings)};
+`).toString("base64"),
+				},
+			};
+			const manifest = JSON.stringify({
+				apiVersion: "apps/v1",
+				kind: "Deployment",
+				metadata: { name: "agent-infra-worker", namespace: f.namespace },
+				spec: {
+					template: { spec: { containers: [{ name: "platform-worker" }] } },
+				},
+			});
+			const selectedRepository = bindings[0].imageRepository;
+			const expectedRepository = sdk ? selectedRepository : executorRepository;
+			const purpose = (name) => name + "@" + digest;
+			const run = (codexRepository) => {
+				const groups = Object.fromEntries(
+					bindings.map((row) => [
+						`imc-${row.templateId}`,
+						[
+							purpose(
+								row.templateId === "codex"
+									? codexRepository
+									: row.imageRepository,
+							),
+						],
+					]),
+				);
+				const policy = {
+					kind: "ValidatingAdmissionPolicy",
+					metadata: {
+						name: f.namespace + "-session-image-cache",
+						labels: { "app.kubernetes.io/name": "agent-infra" },
+					},
+					spec: {
+						matchConstraints: {
+							namespaceSelector: {
+								matchLabels: { "kubernetes.io/metadata.name": f.namespace },
+							},
+						},
+						variables: [{ name: "caches", expression: JSON.stringify(groups) }],
+					},
+				};
+				const kube = (args) => {
+					if (args.includes("kube-system")) return uid;
+					if (args.includes("namespace"))
+						return JSON.stringify({
+							metadata: {
+								name: f.namespace,
+								uid,
+								labels: {
+									"agent-infra.agora.io/environment": "p3",
+									"agent-infra.agora.io/bootstrap-id": installationId,
+								},
+							},
+						});
+					if (args.includes("validatingadmissionpolicy")) return "";
+					assert.ok(args.includes("imagecaches.eci.alibabacloud.com"));
+					return JSON.stringify({
+						items: Object.entries(groups).map(([id, images]) => ({
+							metadata: {
+								labels: {
+									"agent-infra.agora.io/cache-owner":
+										"agent-infra-release-cache-v1",
+								},
+							},
+							spec: { images },
+							status: { imageCacheId: id, phase: "Ready" },
+						})),
+					});
+				};
+				return measurePreviewTemplatePreflight({
+					slot: f.slot,
+					release: f.release,
+					work: f.root,
+					chart: {
+						manifest,
+						documents: [policy],
+						values: { values: { configuration: config } },
+					},
+					env: {
+						GITHUB_WORKSPACE: checkout,
+						AGENT_INFRA_SOURCE_WORKTREE: checkout,
+						ACK_IMAGE_CACHE_REQUIRED: "true",
+					},
+					kube,
+				});
+			};
+			runnerJob = undefined;
+			await assert.rejects(run(expectedRepository), {
+				message: "PREVIEW_PREFLIGHT_MEASUREMENT_FAILED",
+			});
+			assert.equal(runnerJob?.imageReference, purpose(expectedRepository));
+			assert.equal(
+				runnerJob?.imagePullSecret,
+				sdk ? f.lane.images.pullSecret : undefined,
+			);
+			assert.equal(runnerJob?.transport, sdk ? "paseo-sdk-pod" : undefined);
+
+			runnerJob = undefined;
+			await assert.rejects(run(sdk ? executorRepository : selectedRepository), {
+				message: "PREVIEW_PREFLIGHT_CACHE_NOT_READY",
+			});
+			assert.equal(runnerJob, undefined);
+		});
+	}
+});
+
 test("render refuses other slots' release, UID material, Registry path and manifest file", async (t) => {
 	const f = fixture(t, "p2");
 	await assert.rejects(
@@ -1725,80 +2164,24 @@ test("the p2 Helm render uses its protected overlays and blocks production and c
 	await assert.rejects(render(), /PREVIEW_CHART_HOST_INVALID/);
 	ingress.spec.rules[0].host = host;
 
-	postgresInitializationSecret = "approved-postgres-init";
-	const sqlPath = "material/postgres-initialization.sql";
-	const initFile = "01-roles.sql";
-	const adminRole = "agent_infra";
-	const pg = "agent-infra-postgres";
-	const runtimeRole = "directory_runtime";
-	const platformUrl =
-		"postgresql://platform:fixture-platform-password@" + pg + "/platform";
-	const directoryMigrationUrl =
-		"postgresql://directory_migration:fixture-migration%40password%25@" +
-		pg +
-		"/directory";
-	const directoryUrl =
-		"postgresql://" +
-		runtimeRole +
-		":fixture-runtime-password@" +
-		pg +
-		"." +
-		f.namespace +
-		".svc/directory";
-	const { sql } = databaseInitialization({
-		namespace: f.namespace,
-		installationId,
-		adminRole,
+	const {
+		postgresInitializationSecret: approvedSecret,
+		initFile,
+		values: postgresValues,
+		pg,
+		adminSecret,
+		database,
+		directoryDatabase,
+		directoryMigrationDatabase,
 		platformUrl,
-		directoryMigrationUrl,
 		directoryUrl,
-	});
-	const generated = previewDatabaseInitializationScript(
-		sql,
-		installationId,
-		adminRole,
-	);
-	const adminSecret = "fixture-db-admin";
-	const database = "fixture-db-platform";
-	const directoryDatabase = "fixture-db-directory";
-	const directoryMigrationDatabase = "fixture-db-directory-migration";
+		directoryMigrationUrl,
+	} = roleInitializationFixture(f);
+	postgresInitializationSecret = approvedSecret;
 	f.config("values-generic-chart-p2.yaml", {
 		ingress: { enabled: true, className: ingressClassName },
-		chartSecrets: { enabled: true },
-		postgres: {
-			enabled: true,
-			adminUser: adminRole,
-			adminSecret,
-			initializationSecret: postgresInitializationSecret,
-		},
-		migrations: { enabled: true },
-		secrets: { database, directoryDatabase, directoryMigrationDatabase },
-		directory: { runtimeDatabaseRole: runtimeRole },
+		...postgresValues,
 	});
-	f.config("environments/p2/deploy-materials.json", {
-		files: { [sqlPath]: "role-passwords" },
-	});
-	const materials = [
-		[postgresInitializationSecret, initFile, sqlPath, generated],
-		[adminSecret, "password", "material/db-admin", "fixture-admin-password"],
-		[database, "url", "material/db-platform", platformUrl],
-		[directoryDatabase, "url", "material/db-directory", directoryUrl],
-		[
-			directoryMigrationDatabase,
-			"url",
-			"material/db-directory-migration",
-			directoryMigrationUrl,
-		],
-	];
-	f.material("secrets.json", {
-		items: Object.fromEntries(
-			materials.map(([secret, key, path]) => [
-				secret,
-				{ keys: { [key]: path } },
-			]),
-		),
-	});
-	for (const [, , path, value] of materials) f.material(path, value);
 
 	await assert.doesNotReject(render);
 	for (const [index, [kind, name, key, value]] of [
