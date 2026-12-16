@@ -529,8 +529,20 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 				},
 			};
 			const phaseApprovals = compat ? [compatibleApproval] : undefined;
+			let reserveConfig: SessionSandboxReserveConfigurationV1 | null = null;
 			if (!compat) {
-				const denied = execution(null, undefined, [compatibleApproval]);
+				reserveConfig = {
+					...config,
+					resourceCosts: [{ resources, resourceConfigurationHash: sourceHash }],
+					profiles: config.profiles.map((profile) => ({
+						...profile,
+						resourceConfigurationHash: sourceHash,
+					})),
+				};
+				const reserve = await ready(reserves(reserveConfig));
+				const denied = execution(reserveConfig, undefined, [
+					compatibleApproval,
+				]);
 				await expect(
 					create(denied, "user-a", "web", "wrong-stage"),
 				).rejects.toThrow();
@@ -539,8 +551,14 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 					await sql`select 1 from platform.session_sandbox_allocations`,
 				).toHaveLength(0);
 				expect(await sql`select 1 from platform.outbox_items`).toHaveLength(0);
+				expect(
+					await sql`select status from platform.session_sandbox_reserves where sandbox_id = ${reserve.sandboxId}`,
+				).toEqual([{ status: "ready" }]);
+				expect(await reserve.store.retire(reserve.sandboxId)).toBe(true);
 			}
-			const result = await create(execution(null, undefined, phaseApprovals));
+			const result = await create(
+				execution(reserveConfig, undefined, phaseApprovals),
+			);
 			if (result.outcome !== "accepted")
 				throw new Error("Expected committed Session");
 			const conversationId = result.result.conversationId;
