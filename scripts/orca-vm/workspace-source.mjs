@@ -28,7 +28,9 @@ export function workspaceCommand(program, args, options = {}) {
 export function managedCache(configDir) {
 	const check = join(configDir, "orca-cache.mjs");
 	// Strip one line ending, preserving unexpected extra lines for validation.
-	const result = spawnSync(process.execPath, [check], { encoding: "utf8" });
+	const result = spawnSync(process.execPath, [check, "--check"], {
+		encoding: "utf8",
+	});
 	const cache = result.stdout?.replace(/\n$/, "") ?? "";
 	if (result.status !== 0 || !isAbsolute(cache) || /[\r\n]/.test(cache)) {
 		throw new Error(

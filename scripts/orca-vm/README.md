@@ -63,7 +63,8 @@ setup 用该目录的 `store` 和 `cache` 子目录运行锁定安装。脚本�
 
 在受信的 SSH 开发机上，先用专用磁盘准备独立的 Docker context，例如专用 Colima profile。
 使用 Linux Docker Engine 28 或更新版本、Docker buildx 和宿主 tar。沿用上节的
-`orca-cache.mjs` 磁盘检查，确保它输出一个已存在的目录。工作区命令也会在每次操作前检查该磁盘。
+`orca-cache.mjs` 磁盘检查，确保它输出一个已存在的目录。工作区命令统一以 `--check` 调用该脚本，只检查挂载、checkout 和路径。
+主机配置的过期缓存清理仍由上节的 setup 调用执行。
 在 SSH 开发机上创建 `~/.config/agent-infra/orca-docker.json`，填入指向该专用引擎本地
 Unix socket 的 context 名。这个文件的存在会启用隔离，适用于该用户在此主机上的本仓库工作区。
 
@@ -100,14 +101,14 @@ Node.js 或 pnpm 版本变更会重建开发容器。镜像构建仅使用工具
 ### 开发服务和双工作区验证
 
 在同一 SSH 主机的两个临时 worktree 中分别运行 `./scripts/orca-vm/setup.sh`。
-用 `status` 核对两组地址互异。以下命令复用仓库的本地拓扑测试和 API fixture。
+用 `status` 核对两组地址互异。以下命令使用仓库现有的本地拓扑 API fixture。
 容器内的 `PLATFORM_DATABASE_URL` 指向当前工作区的私有数据库。
+构建使用单任务并发，适合两个工作区共用内存有限的开发机。
 
 ```bash
 ws() { node scripts/orca-vm/workspace.mjs "$@"; }
-ws exec -- pnpm build
+ws exec -- pnpm build --concurrency=1
 ws exec -- pnpm --filter @agent-infra/platform-store migrate
-ws exec -- node tests/local-topology.mjs
 ```
 
 在各 worktree 的独立终端启动 API 和 Web。停止前台进程可用 Ctrl-C。
@@ -116,6 +117,13 @@ ws exec -- node tests/local-topology.mjs
 ws exec -- env PLATFORM_API_DEPLOYMENT_MODULE=/workspace/tests/fixtures/platform-api-local-deployment.mjs \
   node apps/platform-api/dist/index.mjs
 ws exec -- pnpm --filter @agent-infra/web dev --host 0.0.0.0
+```
+
+API 启动后，在各 worktree 中运行集成检查。它请求容器内 API 的健康、会话和审计端点，
+并查询私有 PostgreSQL 中的迁移表。它适用于使用上述 fixture 和工作区数据库的开发环境。
+
+```bash
+ws exec -- node scripts/orca-vm/verify.mjs
 ```
 
 在 SSH 开发机上用 `status` 给出的 API 地址请求 `/healthz`，用 Web 地址打开页面。

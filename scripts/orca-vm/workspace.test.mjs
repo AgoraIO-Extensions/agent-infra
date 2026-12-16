@@ -29,7 +29,8 @@ async function fixture(t) {
 	writeFileSync(join(config, "orca-docker.json"), '{"context":"dedicated"}');
 	writeFileSync(
 		join(config, "orca-cache.mjs"),
-		`console.log(${JSON.stringify(cache)});`,
+		`if (process.argv.slice(2).join(" ") !== "--check") process.exit(2);
+		console.log(${JSON.stringify(cache)});`,
 	);
 	const docker = fileURLToPath(
 		new URL("./fixtures/docker.mjs", import.meta.url),

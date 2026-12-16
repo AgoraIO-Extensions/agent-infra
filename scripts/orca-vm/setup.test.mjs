@@ -144,7 +144,7 @@ test("setup uses the host-managed cache only when explicitly enabled", (t) => {
 	const host = fixture(t);
 	writeFileSync(
 		host.cacheScript,
-		`console.log(${JSON.stringify(host.cacheBase)});\n`,
+		`if (process.argv.length !== 2) process.exit(2); console.log(${JSON.stringify(host.cacheBase)});\n`,
 	);
 	const result = host.run({ TEST_MANAGED_CACHE: "true" });
 	assert.equal(result.status, 0, result.stderr);
