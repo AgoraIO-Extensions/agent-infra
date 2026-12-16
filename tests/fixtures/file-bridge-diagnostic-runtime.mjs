@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { request as httpRequest } from "node:http";
 
+import * as runtime from "../../packages/agent-runtime/dist/index.mjs";
 import * as contracts from "../../packages/contracts/dist/runtime/index.mjs";
 import {
 	fileBridgeProbeServicePort,
+	fileExchangeStartupRejections,
 	runFileBridgeOriginProbe,
 } from "../support/runtime-file-bridge-probe.mjs";
 import { ProbeStepFailure } from "../support/runtime-probe-diagnostics.mjs";
@@ -29,32 +31,60 @@ function fileRequest(url, { body, ...options }) {
 }
 let environment;
 let lastTurn;
-let launches = 0;
+let executorPodUid;
+let startupRejections = fileExchangeStartupRejections(namespace).length;
 let filePort;
+const phase = (exitCode, output, dataDirectory) => ({
+	child: { exitCode, signalCode: null },
+	record: { output },
+	dataDirectory,
+});
 const processes = {
 	outputs: [],
-	spawn(_args, env) {
-		environment = env;
-		// The first 14 launches are the probe's invalid configurations.
-		if (++launches <= 14) {
-			return {
-				child: { exitCode: 1 },
-				record: {
-					output:
-						'{"service":"agent-runtime-host","code":"RUNTIME_CONFIGURATION_INVALID"}',
-				},
-			};
+	spawn(args, env) {
+		if (startupRejections > 0) {
+			startupRejections--;
+			return phase(
+				1,
+				'{"service":"agent-runtime-host","code":"RUNTIME_CONFIGURATION_INVALID"}',
+			);
 		}
-		return {
-			child: { exitCode: null, signalCode: null },
-			record: {
-				output: '{"status":"ready","configVersion":"file-bridge-probe-v4"}',
-			},
-		};
+		if (args[0] === "--session-executor") {
+			if (args[1] === "init") return phase(0, "");
+			if (env.AGENT_INFRA_RUNTIME_FILE_EXCHANGE_ORIGIN)
+				return phase(1, "CODEX_EXECUTOR_STARTUP_FAILED");
+			executorPodUid = env.AGENT_INFRA_RUNTIME_POD_UID;
+			return phase(null, "");
+		}
+		environment = env;
+		const dataDirectory = env.AGENT_INFRA_RUNTIME_DATA_DIR;
+		const firstRejection = dataDirectory.endsWith(
+			"/conversation-agent-exchange-rejected",
+		);
+		if (firstRejection && fault === "startup-exit") return phase(1, "");
+		const configVersion =
+			firstRejection && fault === "startup-config"
+				? "wrong-version"
+				: "file-bridge-probe-v4";
+		return phase(
+			null,
+			JSON.stringify({ status: "ready", configVersion }),
+			dataDirectory,
+		);
 	},
 	async settle(phase) {
 		if (phase.child.exitCode !== null) return phase.child.exitCode;
-		return fault === "exit" && launches === 16 ? 7 : 0;
+		if (
+			fault === "exit" &&
+			phase.dataDirectory === "/var/lib/agent-runtime/runtime"
+		)
+			return 7;
+		if (
+			fault === "turn-exit" &&
+			phase.dataDirectory?.endsWith("/conversation-agent-positive")
+		)
+			return 7;
+		return 0;
 	},
 	killAll() {},
 };
@@ -120,7 +150,8 @@ async function submit({ businessRequest, privateKeyField }) {
 		descriptor.name;
 	const model = JSON.parse(environment.AGENT_INFRA_RUNTIME_MODEL_CONFIG)
 		.modelOptions[0];
-	const answer = await fetchLocal(`${model.endpoint}/v1/messages`, {
+	const modelPath = driver === "codex" ? "/responses" : "/v1/messages";
+	const answer = await fetchLocal(`${model.endpoint}${modelPath}`, {
 		method: "POST",
 		headers: {
 			authorization: `Bearer ${privateKeyField.keyDelivery.relayKey}`,
@@ -196,8 +227,27 @@ async function submit({ businessRequest, privateKeyField }) {
 
 globalThis.fetch = async (url, options) => {
 	const path = new URL(url).pathname;
+	if (path === "/status")
+		return Response.json({ ready: true, podUid: executorPodUid });
+	if (path === "/internal/runtime/v1/readiness") {
+		const { grant, ...binding } = JSON.parse(options.body);
+		assert.ok(grant);
+		return Response.json({
+			...binding,
+			core: "passed",
+			capabilities: {
+				modelSelection: true,
+				attachments: true,
+				resultFiles: true,
+				connection: false,
+				supplementaryInstruction: false,
+			},
+		});
+	}
 	if (path === "/internal/runtime/v4/turns") {
 		const input = JSON.parse(options.body);
+		if (input.businessRequest.executionId === "execution-agent-business-denied")
+			return Response.json({ code: "RUNTIME_GRANT_INVALID" }, { status: 403 });
 		if (
 			fault === "nested" &&
 			input.businessRequest.executionId === "execution-agent-positive"
@@ -217,8 +267,17 @@ globalThis.fetch = async (url, options) => {
 			return Response.json({ result: { outcome: "rejected" } });
 		return submit(input);
 	}
-	if (path === "/internal/runtime/v4/events/read")
+	if (path === "/internal/runtime/v4/events/read") {
+		if (
+			fault === "invalid-replay" &&
+			lastTurn.executionId === "execution-agent-positive"
+		)
+			return Response.json({
+				...lastTurn,
+				extra: "synthetic-token /private/synthetic",
+			});
 		return Response.json(lastTurn);
+	}
 	throw new Error("unexpected synthetic Host request");
 };
 
@@ -228,6 +287,7 @@ try {
 		namespace,
 		imageReference,
 		contracts,
+		runtime,
 		processes,
 		lookupAddress: async () => ({ address: "127.0.0.1" }),
 		listenServer: async (server, port) => {

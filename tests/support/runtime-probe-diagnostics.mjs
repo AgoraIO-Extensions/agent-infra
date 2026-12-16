@@ -127,6 +127,7 @@ const fileBridgeRoundTripOutcomes = [
 	"round-trip-file-requests",
 	"attachment-manifest",
 	"event-read-http-status",
+	"event-replay-response",
 	"event-execution-binding",
 ];
 const fileBridgeRejectionOutcomes = [
@@ -140,6 +141,7 @@ const fileBridgeRejectionOutcomes = [
 	"exchange-read",
 	"content-read",
 	"event-read-http-status",
+	"event-replay-response",
 	"event-execution-binding",
 ];
 const fileBridgeOutcomes = new Map([

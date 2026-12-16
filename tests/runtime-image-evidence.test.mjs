@@ -512,9 +512,8 @@ const fieldRepository =
 	"ghcr.io/agoraio-extensions/agent-infra/agent-runtime-codex";
 const fieldDigest = `sha256:${"e".repeat(64)}`;
 
-async function retainedFixture(t, mutation = "none") {
+async function retainedFixture(t, mutation = "none", role = "codex") {
 	const directory = await mkdtemp(join(tmpdir(), "runtime-file-bridge-3230-"));
-	const role = mutation === "diagnostic-runtime" ? "claude" : "codex";
 	t.after(() => rm(directory, { recursive: true, force: true }));
 	const commitSha = execFileSync("git", ["rev-parse", "HEAD"], {
 		cwd: root,
@@ -603,7 +602,7 @@ if (args[0] === "image" && args[1] === "inspect") {
 }
 
 test("FileBridge qualification distinguishes failed checks with identical HTTP and request counts", async (t) => {
-	const fixture = await retainedFixture(t, "diagnostic-runtime");
+	const fixture = await retainedFixture(t, "diagnostic-runtime", "claude");
 	for (const [
 		fault,
 		stage,
@@ -670,6 +669,50 @@ test("FileBridge qualification distinguishes failed checks with identical HTTP a
 	await assert.rejects(qualifyRuntimeImageFileBridge(fixture.options), {
 		message: "FileBridge origin claude image probe failed with exit status 1",
 	});
+});
+
+test("Codex FileBridge qualification distinguishes Turn Host launch, exit and replay failures", async (t) => {
+	const fixture = await retainedFixture(t, "diagnostic-runtime");
+	for (const [fault, stage, qualificationOutcome] of [
+		[
+			"startup-exit",
+			"file-bridge-agent-startup",
+			"runtime-exited-before-ready",
+		],
+		["startup-config", "file-bridge-agent-startup", "configuration-version"],
+		["turn-exit", "file-bridge-agent-stop", "unexpected-exit"],
+		["invalid-replay", "file-bridge-agent-round-trip", "event-replay-response"],
+	]) {
+		await writeFile(join(fixture.directory, "diagnostic-fault"), fault);
+		await assert.rejects(
+			qualifyRuntimeImageFileBridge(fixture.options),
+			(error) => {
+				const prefix = "FileBridge origin codex image probe failed: ";
+				assert.ok(error.message.startsWith(prefix), error.message);
+				assert.doesNotMatch(
+					error.message,
+					/synthetic-token|\/private\/synthetic/,
+				);
+				assert.deepEqual(JSON.parse(error.message.slice(prefix.length)), {
+					status: "failed",
+					stage,
+					qualificationOutcome,
+					modelRequests: 2,
+					fileBridgeRequests: 10,
+					...(fault === "invalid-replay" && { httpStatus: 200 }),
+				});
+				return true;
+			},
+		);
+	}
+	await writeFile(join(fixture.directory, "diagnostic-fault"), "");
+	const evidence = await qualifyRuntimeImageFileBridge(fixture.options);
+	assert.equal(evidence.status, "passed");
+	assert.deepEqual(evidence.fileBridgeOrigin.drivers, [
+		syntheticFileBridgeResult("codex", {
+			namespace: fixture.options.namespace,
+		}),
+	]);
 });
 
 test("an immutable image qualifies its own role, source and digest without pulling", async (t) => {

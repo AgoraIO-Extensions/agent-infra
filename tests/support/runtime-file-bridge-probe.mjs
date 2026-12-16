@@ -1600,10 +1600,11 @@ export async function runFileBridgeOriginProbe({
 					token,
 				);
 				requireFileBridgeCheck(page.status === 200, "event-read-http-status");
-				const replay = contracts.RuntimeEventReplayResponseV4Schema.parse(
+				const replay = contracts.RuntimeEventReplayResponseV4Schema.safeParse(
 					page.json,
 				);
-				for (const event of replay.events) {
+				requireFileBridgeCheck(replay.success, "event-replay-response");
+				for (const event of replay.data.events) {
 					requireFileBridgeCheck(
 						event.executionId === submitted.request.executionId,
 						"event-execution-binding",
@@ -1613,7 +1614,7 @@ export async function runFileBridgeOriginProbe({
 				}
 				const terminal = events.find((event) => event.type === "completed");
 				if (terminal) return { events, terminal };
-				await delay(replay.events.length ? 0 : 200);
+				await delay(replay.data.events.length ? 0 : 200);
 			}
 			return { events, terminal: undefined };
 		}
@@ -2328,7 +2329,9 @@ export async function runFileBridgeOriginProbe({
 				containerBoundaryConversationId: conversationId,
 				dataDirectory: `/var/lib/agent-runtime/${conversationId}`,
 			});
-			const session = await launch(bounded.environment);
+			const session = await probeStep("file-bridge-agent-startup", () =>
+				launch(bounded.environment),
+			);
 			const turn = await fileTurn(name, bounded, mode, conversationId);
 			const turnDiagnostics = diagnostics.current;
 			await probeStep("file-bridge-agent-stop", () => session.stop());
