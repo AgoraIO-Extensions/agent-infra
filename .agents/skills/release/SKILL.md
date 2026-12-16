@@ -111,8 +111,9 @@ node scripts/dev-agents/state.mjs blocker list
 
 先更新本地 `origin/main` 和 tag。按第 1 步回读完整生产队列和最近的实际版本变更。使用该变更后成功的独立生产 `verify` 运行，版本和阶段均留空。
 需要刷新时由发布 Agent 使用现有入口执行 `gh workflow run deploy-production.yml -f command=verify`，交回运行编号等待回执。
-运行源必须支持回报已采用阶段。使用当前生产的最新证据，确认 Helm 实际 revision、运行中的 API 和 Worker 与 Verify 仍一致。
-从部署前或历史环境留下的回执无法接续。重复唤醒先查已有运行和队列，避免重复提交。
+运行源必须支持回报已采用阶段。核对写入之后最新的 Verify attempt、Helm 实际 revision、运行中的 API 和 Worker。
+最新 Verify 在运行、失败或与 Apply 回执中的发布 attempt 冲突时，等待证据。旧 Apply 回执缺字段或已过期时，可用新的受保护 Verify 补读。
+被队列替换的请求只有在取消原因和首个 attempt 的完整 jobs 都能证明未执行 Apply 时才可续做。重复唤醒先查已有运行和队列。
 
 ```bash
 node deploy/release/production-release.ts <冻结完整提交> <生产 Verify 运行编号> [<镜像同步运行编号>]

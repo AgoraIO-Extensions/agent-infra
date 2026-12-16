@@ -1341,7 +1341,7 @@ async function prepareDeploySessionRecovery(context: Context, manifest: string, 
 				}
 			}
 			if (phase?.phase === "enabled") {
-				if (!storedPhase || crossRelease || (storedPhase.phase === "compatibility" && context.adoptedFailedRevision))
+				if (!storedPhase || (storedPhase.phase === "compatibility" && (crossRelease || context.adoptedFailedRevision)))
 					throw new Error("SESSION_RECOVERY_WRITE_ADMISSION_DRIFT");
 				if (storedPhase.phase === "compatibility") {
 					recovery.confirmLiveSdkSessionRecovery(manifest, namespace, kubectl, measured.platformAdmissionSha256);

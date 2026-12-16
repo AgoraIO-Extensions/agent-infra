@@ -34,13 +34,7 @@ export function readQueue(id, api = github, reader = defaultReader()) {
 		run.repository?.full_name === "AgoraIO-Extensions/agent-infra" && run.head_branch === "main", "Expected a main deployment workflow");
 	const target = productionWorkflows.includes(path) ? "production" : /^deploy-preview \| (p[1-5]) \|/.exec(run.display_title)?.[1];
 	assert(target, "Unknown queue target");
-	const reasons = [];
-	if (run.conclusion === "cancelled") {
-		const checks = api(`check-suites/${run.check_suite_id}/check-runs?per_page=100`).check_runs;
-		for (const check of checks.filter(check => check.output?.annotations_count > 0)) {
-			for (const annotation of api(`check-runs/${check.id}/annotations?per_page=100`)) reasons.push(annotation.message);
-		}
-	}
+	const reasons = run.conclusion === "cancelled" ? cancellationReasons(run, api) : [];
 	const result = { run: run.id, attempt: run.run_attempt, target, command: run.display_title.split(" | ").at(-1), status: queueState(run, reasons) };
 	if (result.status === "running" && usesQueue(target, result.command)) {
 		const pages = api(`actions/runs/${id}/attempts/${run.run_attempt}/jobs?per_page=100`, ["--paginate", "--slurp"]);
@@ -60,6 +54,39 @@ export function readQueue(id, api = github, reader = defaultReader()) {
 		result.candidate = candidate;
 	}
 	return result;
+}
+
+function cancellationReasons(run, api) {
+	const checks = api(`check-suites/${run.check_suite_id}/check-runs?per_page=100`).check_runs;
+	return checks.filter(check => check.output?.annotations_count > 0).flatMap(check =>
+		api(`check-runs/${check.id}/annotations?per_page=100`).map(annotation => annotation.message));
+}
+
+function cancelledBeforeApply(listed, api) {
+	// A rerun can obscure an earlier attempt that actually wrote. Without a
+	// complete first-attempt job list and a native replacement reason, wait.
+	if (listed.conclusion !== "cancelled" || listed.run_attempt !== 1) return false;
+	try {
+		const run = api(`actions/runs/${listed.id}/attempts/1`);
+		if (run.id !== listed.id || run.run_attempt !== 1 || run.status !== "completed" ||
+			run.repository?.full_name !== "AgoraIO-Extensions/agent-infra" || run.head_repository?.full_name !== run.repository.full_name ||
+			run.head_branch !== "main" || run.path?.split("@")[0] !== productionWorkflows[0] ||
+			run.conclusion !== "cancelled" || run.display_title !== listed.display_title ||
+			run.updated_at !== listed.updated_at || !run.check_suite_id ||
+			queueState(run, cancellationReasons(run, api)) !== "superseded") return false;
+		const jobs = completeListing(api(`actions/runs/${listed.id}/attempts/1/jobs?per_page=100`,
+			["--paginate", "--slurp"]), "jobs", "Cancelled attempt jobs unavailable");
+		return jobs.filter(job => job.name === "Apply").every(job => {
+			if (job.conclusion === "skipped") return true;
+			if (job.conclusion !== "cancelled" || !Array.isArray(job.steps)) return false;
+			if (job.steps.length === 0) return !job.started_at;
+			const action = job.steps.filter(step => step.name === "Apply");
+			return action.length === 1 && (action[0].conclusion === "skipped" ||
+				(action[0].conclusion === "cancelled" && !action[0].started_at));
+		});
+	} catch {
+		return false;
+	}
 }
 
 const ERROR_CODE = /\b(?:DEPLOY|PREVIEW|ACK|MIRROR|RELEASE|EXECUTOR|CACHE)_[A-Z0-9_]{3,}\b/g;
@@ -98,8 +125,8 @@ function mainRuns(file, api) {
 // A finished Agent volume Apply deployed nothing, so only an active one counts; it waits for or holds the production queue.
 const activeVolumeApply = (run) => run.display_title?.split(" | ").at(-1) === "agent-volume-apply" && run.status !== "completed";
 
-function targetRuns(target, api) {
-	const runs = mainRuns(target === "production" ? "deploy-production.yml" : "deploy-preview.yml", api)
+function targetRuns(target, workflowRuns, api) {
+	const runs = workflowRuns
 		.filter((run) => target === "production" || run.display_title?.startsWith(`deploy-preview | ${target} |`))
 		.filter((run) => {
 			const command = run.display_title?.split(" | ").at(-1);
@@ -217,11 +244,13 @@ function deployedSource(target, run, { reader, api, logs }) {
 		const receipt = JSON.parse(text);
 		if (receipt.passed === false || !/^[0-9a-f]{40}$/.test(receipt.sourceSha ?? ""))
 			return { run: run.id, unknown: `${name} 没有已通过的源提交` };
+		const bound = receipt.command === "deploy" && receipt.phase === "apply" && receipt.passed === true &&
+			receipt.run?.id === String(run.id) && receipt.run.attempt === String(run.run_attempt);
+		const publication = receipt.publication;
 		return { run: run.id, version: receipt.version ?? null, sourceSha: receipt.sourceSha, receipt: name,
-			...(Number.isSafeInteger(receipt.revisionAfter) && receipt.revisionAfter > 0 &&
-				receipt.command === "deploy" && receipt.phase === "apply" && receipt.passed === true &&
-				receipt.run?.id === String(run.id) && receipt.run.attempt === String(run.run_attempt) &&
-				{ revision: receipt.revisionAfter, attempt: run.run_attempt }) };
+			...(bound && Number.isSafeInteger(receipt.revisionAfter) && receipt.revisionAfter > 0 &&
+				{ revision: receipt.revisionAfter, attempt: run.run_attempt }),
+			...(bound && publication !== undefined && { publication }) };
 	} catch (error) {
 		return { run: run.id, unknown: failedRead(name, error) };
 	}
@@ -288,7 +317,8 @@ function previewDestroy(runs) {
 // who acts next.
 export function targetStatus(target, { api = github, logs = (id) => ghText(`actions/jobs/${id}/logs`), receipts, now = new Date() } = {}) {
 	assert(target === "production" || /^p[1-5]$/.test(target), "Expected production or p1-p5");
-	const runs = targetRuns(target, api);
+	const workflowRuns = mainRuns(target === "production" ? "deploy-production.yml" : "deploy-preview.yml", api);
+	const runs = targetRuns(target, workflowRuns, api);
 	const active = runs
 		.filter((run) => run.status !== "completed")
 		.map((run) => ({ run: run.id, command: run.display_title.split(" | ").at(-1), state: queueState(run), minutes: Math.round((now - Date.parse(run.created_at)) / 60_000) }));
@@ -338,12 +368,20 @@ export function targetStatus(target, { api = github, logs = (id) => ghText(`acti
 	}
 	const status = active.some((item) => item.state !== "queued") ? "running" : active.length ? "queued" : failure ? "chain-failed" : "idle";
 	const deployed = versionReadback ?? destroy ?? deployedSource(target, lastVersionWrite, { reader: () => receipts ?? defaultReader(), api, logs });
-	const settledWrite = target === "production" && lastVersionWrite && (!versionReadback || versionReadback.rollback)
-		&& !findings.some(item => item.kind === "cancelled")
+	const settledWrite = target === "production" && status === "idle" && lastVersionWrite && (!versionReadback || versionReadback.rollback) &&
+		runs.every(run => {
+			if (!versionCommand.test(run.display_title) || run.conclusion === "success") return true;
+			if (Date.parse(run.updated_at) < Date.parse(lastVersionWrite.run_started_at)) return true;
+			return cancelledBeforeApply(run, api);
+		})
 		? { run: lastVersionWrite.id, attempt: lastVersionWrite.run_attempt,
 			command: lastVersionWrite.display_title.endsWith(" | rollback") ? "rollback" : "deploy" }
 		: null;
-	return { target, status, active, lastWrite: last ? { run: last.id, conclusion: last.conclusion } : null, deployed, settledWrite, failure, images, undeployed, findings };
+	const verifyRuns = target === "production"
+		? workflowRuns.filter(run => run.display_title === "workflow_dispatch | deploy-production | verify")
+		: [];
+	return { target, status, active, lastWrite: last ? { run: last.id, conclusion: last.conclusion } : null,
+		deployed, settledWrite, verifyRuns, failure, images, undeployed, findings };
 }
 
 function formatTarget(result) {

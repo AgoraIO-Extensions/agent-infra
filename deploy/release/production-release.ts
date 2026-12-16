@@ -3,7 +3,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
 import type { Receipt } from "../ack/production-deploy.ts";
-import { loadMirrorPublicationPlan, validatePublicationRun } from "./image-mirror.ts";
+import { planForMirrorPublication, validatePublicationRun } from "./image-mirror.ts";
 import { completeListing, github } from "./pr-gate-receipt.mjs";
 import { previewArtifactReader } from "./preview-artifact.ts";
 import { targetStatus } from "./queue-status.mjs";
@@ -24,7 +24,7 @@ type Candidate = {
 	attempt: number;
 };
 type Queue = ReturnType<typeof targetStatus>;
-type Deployed = { run?: number; attempt?: number; revision?: number; version?: string | null; sourceSha?: string; rollback?: boolean };
+type Deployed = { run?: number; attempt?: number; revision?: number; version?: string | null; sourceSha?: string; rollback?: boolean; publication?: Receipt["publication"] };
 type DecisionInput = {
 	sourceSha: string;
 	queue: { status: string; active: unknown[]; deployed?: Deployed; failure?: { run: number } | null };
@@ -41,8 +41,13 @@ function verifyAdoption(receipt: Receipt | undefined, deployed: Deployed | undef
 	return receipt?.kind === "agent-infra-production-deploy" && receipt.schemaVersion === 1 &&
 		receipt.command === "verify" && receipt.phase === "plan" && receipt.passed === true &&
 		sha.test(receipt.sourceSha ?? "") && deployed && receipt.sourceSha === deployed.sourceSha &&
-		(receipt.version ?? null) === deployed.version && observation && observation.revision === deployed.revision &&
+		(receipt.version ?? null) === deployed.version &&
+		(deployed.publication === undefined || (receipt.publication &&
+			deployed.publication?.runId === receipt.publication.runId && deployed.publication?.attempt === receipt.publication.attempt)) &&
+		observation && observation.revision === deployed.revision &&
 		Number.isSafeInteger(observation.revision) && observation.revision > 0 &&
+		Number.isSafeInteger(receipt.publication?.runId) && receipt.publication!.runId > 0 &&
+		Number.isSafeInteger(receipt.publication?.attempt) && receipt.publication!.attempt > 0 &&
 		typeof observation.dualAdmission === "boolean" && digest.test(observation.sdkDigest) &&
 		digest.test(observation.workerDigest) &&
 		(observation.phase === "legacy" || (["compatibility", "enabled"].includes(observation.phase) &&
@@ -93,17 +98,17 @@ export function productionReleaseDecision({ sourceSha, queue, receipt, candidate
 	return deployment(candidate);
 }
 
-function git(args: string[]) {
-	return execFileSync("git", ["--no-replace-objects", ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+function git(cwd: string, args: string[]) {
+	return execFileSync("git", ["--no-replace-objects", ...args], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
 }
 
-function contains(ancestor: string, descendant: string) {
-	const result = spawnSync("git", ["--no-replace-objects", "merge-base", "--is-ancestor", ancestor, descendant], { stdio: "ignore" });
+function contains(cwd: string, ancestor: string, descendant: string) {
+	const result = spawnSync("git", ["--no-replace-objects", "merge-base", "--is-ancestor", ancestor, descendant], { cwd, stdio: "ignore" });
 	assert(result.status === 0 || result.status === 1, "source ancestry unavailable");
 	return result.status === 0;
 }
 
-function supportsCompatibility(source: string) {
+function supportsCompatibility(cwd: string, source: string) {
 	const checks = [
 		["deploy/ack/template-validation.mjs", "export { readSdkSessionWriteApprovalsV1 }"],
 		["deploy/ack/chart/templates/api.yaml", "AGENT_INFRA_SDK_SESSION_WRITE_PHASE"],
@@ -113,7 +118,7 @@ function supportsCompatibility(source: string) {
 	];
 	return checks.every(([file, code]) => {
 		try {
-			return git(["show", `${source}:${file}`]).includes(code);
+			return git(cwd, ["show", `${source}:${file}`]).includes(code);
 		} catch {
 			return false;
 		}
@@ -131,14 +136,23 @@ function successfulRun(runId: string | number, file: string, title: (run: any) =
 	return run;
 }
 
-function observation(runId: string, write: Queue["settledWrite"], api: typeof github, artifacts: ReturnType<typeof previewArtifactReader>): Receipt | undefined {
-	if (!write || !runId) return;
+function observation(runId: string, queue: Queue, api: typeof github, artifacts: ReturnType<typeof previewArtifactReader>): Receipt | undefined {
+	const write = queue.settledWrite;
+	if (!write || !runId || queue.verifyRuns.some(run => run.status !== "completed")) return;
 	const prior = successfulRun(write.run, workflow,
 		run => run.event === "workflow_dispatch" && run.display_title === `workflow_dispatch | deploy-production | ${write.command}`, api);
 	assert(prior.run_attempt === write.attempt, "production write attempt changed");
+	const completedWrite = Date.parse(prior.updated_at);
+	if (!Number.isFinite(completedWrite) || queue.verifyRuns.some(run => !Number.isFinite(Date.parse(run.run_started_at)))) return;
+	const runs = queue.verifyRuns.filter(run => Date.parse(run.run_started_at) > completedWrite)
+		.sort((left, right) => Date.parse(right.run_started_at) - Date.parse(left.run_started_at));
+	const [latest, previous] = runs;
+	if (!latest || String(latest.id) !== runId || latest.conclusion !== "success" ||
+		(previous && Date.parse(previous.run_started_at) === Date.parse(latest.run_started_at))) return;
 	const verify = successfulRun(runId, workflow,
 		run => run.event === "workflow_dispatch" && run.display_title === "workflow_dispatch | deploy-production | verify", api);
-	assert(Date.parse(verify.run_started_at) > Date.parse(prior.updated_at), "Verify must read after the adopted production write");
+	if (verify.run_attempt !== latest.run_attempt || verify.run_started_at !== latest.run_started_at ||
+		verify.updated_at !== latest.updated_at) return;
 	const text = artifacts.read(verify.id, `deploy-plan-receipt-${verify.run_attempt}`, "deploy-receipt.json");
 	assert(text, "Verify receipt unavailable");
 	const receipt: Receipt = JSON.parse(text);
@@ -148,7 +162,7 @@ function observation(runId: string, write: Queue["settledWrite"], api: typeof gi
 	return receipt;
 }
 
-async function publication(sourceSha: string, mirrorId: string, api: typeof github, artifacts: ReturnType<typeof previewArtifactReader>, publicationPlan: typeof loadMirrorPublicationPlan): Promise<Candidate> {
+async function publication(sourceSha: string, mirrorId: string, api: typeof github, artifacts: ReturnType<typeof previewArtifactReader>, cwd: string): Promise<Candidate> {
 	const mirror = successfulRun(mirrorId, "mirror-images.yml", run =>
 		["workflow_run", "workflow_dispatch"].includes(run.event) &&
 		run.display_title?.startsWith(`${run.event} | mirror-images | main | `), api);
@@ -167,8 +181,15 @@ async function publication(sourceSha: string, mirrorId: string, api: typeof gith
 	const source = validatePublicationRun(producer, runId, attempt);
 	const tag = producer.head_branch;
 	assert(source === sourceSha && producer.head_sha === source && producer.event === "push" && version.test(tag) &&
-		git(["rev-parse", `refs/tags/${tag}^{commit}`]) === source, "candidate does not match the published tag");
-	const { plan } = await publicationPlan(runId, attempt, true);
+		git(cwd, ["rev-parse", `refs/tags/${tag}^{commit}`]) === source, "candidate does not match the published tag");
+	const plan = await planForMirrorPublication(runId, attempt,
+		(path, paginate) => api(path.startsWith("compare/") ? path + "?per_page=1" : path, paginate ? ["--paginate", "--slurp"] : []),
+		async (name, file) => {
+			const bytes = artifacts.read(Number(runId), name, file);
+			assert(bytes, "publication receipt unavailable");
+			return bytes;
+		},
+	);
 	const text = artifacts.read(mirror.id, `mirror-receipt-${mirror.run_attempt}`, "mirror-receipt.json");
 	assert(text, "mirror receipt unavailable");
 	const receipt = JSON.parse(text);
@@ -178,7 +199,7 @@ async function publication(sourceSha: string, mirrorId: string, api: typeof gith
 			result.digest === image.digest && ["copied", "present"].includes(result.status))), "candidate mirror receipt mismatch");
 	return { sourceSha: source, version: tag, sdkDigest: plan.images.find(image => image.name === "agent-runtime-codex")?.digest,
 		workerDigest: plan.images.find(image => image.name === "platform-worker")?.digest, run: Number(runId), attempt: Number(attempt),
-		supportsCompatibility: supportsCompatibility(source) };
+		supportsCompatibility: supportsCompatibility(cwd, source) };
 }
 
 function adoptedQueue(queue: Queue, receipt: Receipt | undefined): DecisionInput["queue"] {
@@ -193,23 +214,25 @@ function adoptedQueue(queue: Queue, receipt: Receipt | undefined): DecisionInput
 
 export async function readProductionRelease(sourceSha: string, verifyRun: string, mirrorRun?: string, {
 	api = github, artifacts = previewArtifactReader(process.env, process.env.GH_TOKEN, tmpdir()),
-	queue = (): Queue => targetStatus("production", { api, receipts: artifacts }), publicationPlan = loadMirrorPublicationPlan, emergency = false,
+	cwd = process.cwd(), emergency = false,
 } = {}) {
 	assert(sha.test(sourceSha), "expected the frozen candidate's full source SHA");
+	const queue = (): Queue => targetStatus("production", { api, receipts: artifacts });
 	const current = queue();
-	const input = { sourceSha, queue: current, contains, emergency };
+	const input = { sourceSha, queue: current, contains: (ancestor: string, descendant: string) => contains(cwd, ancestor, descendant), emergency };
 	if (current.status !== "idle" || current.active.length || (current.deployed?.rollback && !emergency))
 		return productionReleaseDecision(input);
-	const receipt = observation(verifyRun, current.settledWrite, api, artifacts);
+	const receipt = observation(verifyRun, current, api, artifacts);
 	const decision = productionReleaseDecision({ ...input, queue: adoptedQueue(current, receipt), receipt });
 	if (!mirrorRun || decision.action !== "publication") return decision;
-	const candidate = await publication(sourceSha, mirrorRun, api, artifacts, publicationPlan);
+	const candidate = await publication(sourceSha, mirrorRun, api, artifacts, cwd);
 	const latest = queue();
 	if (latest.status !== "idle" || latest.active.length)
 		return productionReleaseDecision({ ...input, queue: latest });
 	if (latest.settledWrite?.run !== current.settledWrite?.run || latest.settledWrite?.attempt !== current.settledWrite?.attempt ||
 		latest.deployed?.revision !== current.deployed?.revision) return hold("production-baseline-moved");
-	return productionReleaseDecision({ ...input, queue: adoptedQueue(latest, receipt), receipt, candidate });
+	const confirmed = observation(verifyRun, latest, api, artifacts);
+	return productionReleaseDecision({ ...input, queue: adoptedQueue(latest, confirmed), receipt: confirmed, candidate });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
