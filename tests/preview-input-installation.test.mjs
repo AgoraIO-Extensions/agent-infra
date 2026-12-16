@@ -1444,6 +1444,179 @@ test("a bootstrap role from before namespace GET can acquire both published gran
 	);
 });
 
+test("scheduler migration updates only the exact current sampling policy", async () => {
+	const { installPreviewInputs } = await import(entry);
+	const { previewResourceScope } = await import(
+		"../deploy/ack/preview-input-guards.ts"
+	);
+	const { target, io, objects, writes, save } = await fixture("p2");
+	const namespace = "agent-infra-preview-p2";
+	save(selectedNamespace(namespace, target.profile.installationId), uid(12));
+	installPreviewInputs(
+		"apply",
+		target,
+		io,
+		installPreviewInputs("plan", target, io),
+	);
+	const id = `validatingadmissionpolicy//${namespace}-resource-scope`;
+	const desired = objects.get(id);
+	const baseline = {
+		...desired,
+		spec: {
+			...desired.spec,
+			...previewResourceScope(target.profile, true, false),
+		},
+	};
+	const old = save(baseline, desired.metadata.uid);
+	const plan = installPreviewInputs("plan", target, io);
+	assert.deepEqual(plan.samplingMigrations, [
+		{
+			name: old.metadata.name,
+			uid: old.metadata.uid,
+			resourceVersion: old.metadata.resourceVersion,
+			baselineSha256: createHash("sha256")
+				.update(JSON.stringify(old.spec))
+				.digest("hex"),
+		},
+	]);
+	const start = writes.length;
+	const scopeBinding = objects.get(
+		`validatingadmissionpolicybinding//${old.metadata.name}`,
+	);
+	for (const changed of [
+		{ ...old, metadata: { ...old.metadata, uid: uid(181) } },
+		{ ...old, metadata: { ...old.metadata, resourceVersion: "9181" } },
+		{
+			...old,
+			spec: {
+				...old.spec,
+				validations: [
+					...old.spec.validations,
+					{ expression: "true", message: "unexpected" },
+				],
+			},
+		},
+	]) {
+		objects.set(id, changed);
+		assert.throws(
+			() => installPreviewInputs("apply", target, io, plan),
+			/OWNERSHIP_CHANGED/u,
+		);
+	}
+	objects.set(id, old);
+	objects.delete(`validatingadmissionpolicybinding//${old.metadata.name}`);
+	assert.throws(
+		() => installPreviewInputs("apply", target, io, plan),
+		/OWNERSHIP_CHANGED/u,
+	);
+	objects.set(
+		`validatingadmissionpolicybinding//${old.metadata.name}`,
+		scopeBinding,
+	);
+	assert.throws(
+		() => installPreviewInputs("readback", target, io, plan),
+		/INCOMPLETE/u,
+	);
+	assert.equal(writes.length, start);
+
+	const kube = io.kube;
+	io.kube = (args, body) => {
+		if (args[0] === "patch" && args[2] === old.metadata.name)
+			save(old, old.metadata.uid);
+		return kube(args, body);
+	};
+	assert.throws(() => installPreviewInputs("apply", target, io, plan));
+	assert.deepEqual(objects.get(id).spec, old.spec);
+	assert.equal(writes.length, start + 1);
+	io.kube = kube;
+
+	const retry = installPreviewInputs("plan", target, io);
+	const before = new Map(objects);
+	assert.equal(
+		installPreviewInputs("apply", target, io, retry).state,
+		"installed",
+	);
+	assert.equal(writes.length, start + 2);
+	assert.deepEqual(writes.at(-1).body, [
+		{ op: "test", path: "/metadata/uid", value: old.metadata.uid },
+		{
+			op: "test",
+			path: "/metadata/resourceVersion",
+			value: retry.samplingMigrations[0].resourceVersion,
+		},
+		{ op: "replace", path: "/spec", value: desired.spec },
+	]);
+	const live = objects.get(id);
+	for (const [key, object] of before)
+		if (key !== id) assert.deepEqual(objects.get(key), object);
+
+	objects.set(id, {
+		...live,
+		status: {
+			...live.status,
+			observedGeneration: live.metadata.generation - 1,
+		},
+	});
+	assert.throws(
+		() => installPreviewInputs("readback", target, io, retry),
+		/INCOMPLETE/u,
+	);
+	const warning = (index, kind, field) => ({
+		fieldRef: `spec.validations[${index}].expression`,
+		warning: `/v1, Kind=${kind}: ERROR: <input>:1:198: undefined field '${field}'\n | object.spec\n | .......^\n`,
+	});
+	const configMapWarning = warning(1, "ConfigMap", "spec");
+	const serviceWarning = warning(1, "Service", "schedulingGates");
+	const combined = (first, second) => ({
+		...first,
+		warning: first.warning + "\n" + second.warning,
+	});
+	const setWarnings = (expressionWarnings) =>
+		objects.set(id, {
+			...live,
+			status: { ...live.status, typeChecking: { expressionWarnings } },
+		});
+	setWarnings([
+		combined(configMapWarning, serviceWarning),
+		warning(4, "Pod", "externalIPs"),
+	]);
+	assert.equal(
+		installPreviewInputs("readback", target, io, retry).state,
+		"installed",
+	);
+	const unexpected = warning(1, "Pod", "spec");
+	for (const warnings of [
+		[warning(0, "ConfigMap", "spec")],
+		[unexpected],
+		[warning(2, "ConfigMap", "spec")],
+		[warning(3, "Pod", "volumes")],
+		[warning(4, "Pod", "unexpectedField")],
+		[warning(5, "Service", "selector")],
+		[configMapWarning, unexpected],
+		[combined(configMapWarning, unexpected)],
+		[
+			{
+				...configMapWarning,
+				warning:
+					configMapWarning.warning +
+					"ERROR: <input>:1:200: undeclared reference",
+			},
+		],
+	]) {
+		setWarnings(warnings);
+		assert.throws(
+			() => installPreviewInputs("readback", target, io, retry),
+			/OWNERSHIP_CHANGED/u,
+		);
+	}
+	objects.set(id, live);
+	assert.equal(
+		installPreviewInputs("readback", target, io, retry).state,
+		"installed",
+	);
+	assert.equal(writes.length, start + 2);
+});
+
 test("the original installer migrates exact old sampling guards and bootstrap rules under one plan", async () => {
 	const { installPreviewInputs } = await import(entry);
 	const { previewResourceScope } = await import(
@@ -1865,8 +2038,8 @@ test("the cold CLI binds the protected key and exact public/private source witho
 			storageClass: "preview-storage",
 		};
 		const fixtureScript = `#!${process.execPath}
-const { basename } = require("node:path");
-const { appendFileSync, readFileSync, writeFileSync } = require("node:fs");
+const { basename, dirname } = require("node:path");
+const { appendFileSync, readFileSync, statSync, writeFileSync } = require("node:fs");
 const { spawnSync } = require("node:child_process");
 const { root, target, legacy, key, slots, credentials, failure, repository, store, browser, useProxy, alternateInstaller } = JSON.parse(readFileSync(${JSON.stringify(join(root, "fixture.json"))}));
 const proxy = ${JSON.stringify(proxy)};
@@ -2055,7 +2228,13 @@ switch (basename(process.argv[1])) {
 				save(previous, previous.metadata.uid);
 			} else {
 				assert.ok(limitedInstall({ resource: kind.split(".")[0], group: kind.split(".").slice(1).join("."), verb: "patch", name }));
-				const patch = request();
+				const option = args.find(arg => arg.startsWith("--patch-file="));
+				const file = option?.slice("--patch-file=".length);
+				assert.ok(file && file !== "/dev/stdin");
+				assert.equal(statSync(dirname(file)).mode & 0o777, 0o700);
+				assert.equal(statSync(file).mode & 0o777, 0o600);
+				appendFileSync(store + ".patch-paths", file + "\\n");
+				const patch = JSON.parse(readFileSync(file, "utf8"));
 				if (kind.startsWith("clusterroles.")) {
 					assert.deepEqual(patch.map(({ op, path }) => [op, path]), [
 						["test", "/metadata/uid"], ["test", "/metadata/resourceVersion"],
@@ -2419,6 +2598,13 @@ switch (basename(process.argv[1])) {
 		writeFileSync(store, baseline);
 		const appliedMigration = launch("p2", "", "apply");
 		assert.equal(appliedMigration.status, 0, appliedMigration.stderr);
+		const patchPaths = readFileSync(`${store}.patch-paths`, "utf8")
+			.trim()
+			.split("\n");
+		assert.ok(patchPaths.length >= 2);
+		for (const path of patchPaths) {
+			assert(!existsSync(path));
+		}
 		assert.deepEqual(readFileSync(store), upgraded);
 		const migrationReadback = launch("p2", "", "readback");
 		assert.equal(migrationReadback.status, 0, migrationReadback.stderr);

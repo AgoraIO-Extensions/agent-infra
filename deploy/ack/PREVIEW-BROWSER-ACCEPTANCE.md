@@ -20,6 +20,10 @@ Prepare run 和 attempt 交给原镜像准备入口。该入口读取同一候�
 具名 Claude Paseo 候选还须在 Deploy preview 的 `browser_declaration` 输入提供该 Prepare run
 使用的同一份声明 JSON，按原 `BrowserCapabilityDeclarationV1Schema` 序列化。采样核对该声明与原候选授权及发布镜像。
 原安装者先按[槽位输入安装与升级](PREVIEW-INPUT-INSTALLATION.md#执行与回读)更新具名资源准入。
+原 writer 创建、解除门控、取证和清理采样 Pod。具名 `system:kube-scheduler` 可为同安装中已解除门控、
+Pending、未绑定节点且无容器状态的采样 Pod 新增 `kubernetes.io/preferred-scheduling-node`，
+或重放原值。该值须是符合 ECI 布局的 `virtual-kubelet-…/1`，更新保留其余字段。
+真实放置和来源仍由原流程回读。此转换来自具名调度器请求的 dry-run 复现，原 EciBinder 失败的调用方和内因仍待证。
 
 原获准读取者使用该次 writer 的 run、attempt 和日志分片数分别导出两个 0600 挑战文件。
 通过原保护材料入口，将每份挑战仅交给该路径的执行者。通过该次受保护回执核对

@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { lstatSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
@@ -228,8 +228,75 @@ function policyContents(object: KubeObject, verifySite: VerifyBrowserSite) {
 	return actual;
 }
 
-function legacySamplingScope(object: KubeObject, profile: GuardProfile): KubeObject {
-	return { ...object, spec: { ...object.spec, ...previewResourceScope(profile, false) } };
+function previousSamplingScopes(object: KubeObject, profile: GuardProfile): KubeObject[] {
+	return [false, true].map(sampling => ({
+		...object, spec: { ...object.spec, ...previewResourceScope(profile, sampling, false) },
+	}));
+}
+
+// Kubernetes checks each expression against every matched built-in kind.
+// These diagnostics were observed in the writer-only policy on Kubernetes 1.36.1.
+const crossKindWarnings = new Map([
+	[1, {
+		kinds: ["PersistentVolumeClaim", "Service", "Ingress", "NetworkPolicy"],
+		fields: ["activeDeadlineSeconds", "automountServiceAccountToken", "containers", "initContainers",
+			"restartPolicy", "schedulingGates", "volumes"],
+	}],
+	[3, {
+		kinds: ["PersistentVolumeClaim", "Service", "Ingress", "NetworkPolicy"],
+		fields: ["volumes"],
+	}],
+	[4, {
+		kinds: ["PersistentVolumeClaim", "Pod", "Ingress", "NetworkPolicy"],
+		fields: ["externalIPs", "type"],
+	}],
+	[5, {
+		kinds: ["Pod", "Service", "Ingress", "NetworkPolicy"],
+		fields: ["dataSource", "dataSourceRef", "selector", "storageClassName", "volumeName"],
+	}],
+	[6, {
+		kinds: ["PersistentVolumeClaim", "Pod", "Service", "NetworkPolicy"],
+		fields: ["defaultBackend", "ingressClassName", "rules", "tls"],
+	}],
+	[7, {
+		kinds: ["PersistentVolumeClaim", "Pod", "Service", "Ingress", "NetworkPolicy"],
+		fields: ["commonName", "dnsNames", "emailAddresses", "ipAddresses", "isCA", "issuerRef", "otherNames", "uris"],
+	}],
+]);
+
+function knownSamplingTypeWarning(value: unknown) {
+	if (typeof value !== "object" || value === null || !("fieldRef" in value) ||
+		typeof value.fieldRef !== "string" || !("warning" in value) || typeof value.warning !== "string") return false;
+	const field = /^spec\.validations\[(\d)\]\.expression$/u.exec(value.fieldRef);
+	const legacy = field && crossKindWarnings.get(Number(field[1]));
+	if (!legacy) return false;
+
+	return value.warning.trimEnd().split("\n\n").every(block => {
+		const header = /^(\/v1, Kind=(ConfigMap|Secret|PersistentVolumeClaim|Pod|Service)|networking\.k8s\.io\/v1, Kind=(Ingress|NetworkPolicy)): /u.exec(block);
+		if (!header) return false;
+		const kind = header[2] ?? header[3]!;
+		const lacksSpec = kind === "ConfigMap" || kind === "Secret";
+		if (!lacksSpec && !legacy.kinds.includes(kind)) return false;
+		const lines = block.slice(header[0].length).split("\n");
+		return lines.length % 3 === 0 && lines.every((line, index) => {
+			if (index % 3 === 1) return line.startsWith(" | ");
+			if (index % 3 === 2) return /^ \| \.*\^$/u.test(line);
+			const diagnostic = /^ERROR: <input>:\d+:\d+: undefined field '([a-zA-Z]+)'$/u.exec(line);
+			const missingField = diagnostic?.[1];
+			if (!missingField) return false;
+			if (lacksSpec) return missingField === "spec";
+			// The Service schema already has spec.selector.
+			return legacy.fields.includes(missingField) && !(kind === "Service" && missingField === "selector");
+		});
+	});
+}
+
+function verifySamplingPolicyReady(policy: KubeObject) {
+	requireValue(policy.metadata.generation && policy.status?.observedGeneration === policy.metadata.generation &&
+		policy.status.typeChecking, codes.incomplete);
+	const warnings = policy.status.typeChecking.expressionWarnings;
+	requireValue(warnings === undefined ||
+		(Array.isArray(warnings) && warnings.every(knownSamplingTypeWarning)), codes.drift);
 }
 
 function verifyOwned(object: KubeObject, expected: KubeObject, slot: InputSlot, verifySite: VerifyBrowserSite) {
@@ -547,8 +614,10 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 					const live = read(kube, expected);
 					requireValue(live, codes.drift);
 					const verifyBoundSite = (boundSlot: PreviewSlot) => requireValue(boundSlot === siteSlot, codes.drift);
-					const previous = expected.metadata.name === siteNamespace + "-resource-scope" && legacySamplingScope(expected, siteProfile);
-					verifyOwned(live, previous && isDeepStrictEqual(policyContents(live, verifyBoundSite), previewInputPolicyContents(previous)) ? previous : expected,
+					const previous = expected.metadata.name === siteNamespace + "-resource-scope"
+						? previousSamplingScopes(expected, siteProfile).find(candidate =>
+							isDeepStrictEqual(policyContents(live, verifyBoundSite), previewInputPolicyContents(candidate))) : undefined;
+					verifyOwned(live, previous ?? expected,
 						siteSlot, verifyBoundSite);
 				}
 				verified = siteProfile;
@@ -570,21 +639,23 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 	};
 	const resourceScope = desired.find(object => object.kind === "ValidatingAdmissionPolicy" && object.metadata.name === namespace + "-resource-scope");
 	requireValue(resourceScope?.spec, codes.drift);
-	const previousResourceScope = legacySamplingScope(resourceScope, profile);
+	const [beforeSampling, beforeScheduler] = previousSamplingScopes(resourceScope, profile);
+	requireValue(beforeSampling && beforeScheduler, codes.drift);
 	const logRole = desired.find(object => object.kind === "Role" && object.metadata.name === slot + "-log-writer");
 	requireValue(logRole?.rules?.length === 1, codes.drift);
 	const previousLogRole = { ...logRole, rules: [{ ...logRole.rules[0]!, verbs: ["create"] }] };
 	const sampling = [
-		{ desired: resourceScope, previous: previousResourceScope, field: "spec" as const },
-		{ desired: logRole, previous: previousLogRole, field: "rules" as const },
+		{ desired: resourceScope, previousShapes: [beforeSampling, beforeScheduler], field: "spec" as const },
+		{ desired: logRole, previousShapes: [previousLogRole], field: "rules" as const },
 	].map(entry => {
 		const found = read(kube, entry.desired);
 		const observed = found && (entry.field === "spec" ? policyContents(found, verifySite) : previewInputPolicyContents(found));
-		const migration = found && isDeepStrictEqual(observed, previewInputPolicyContents(entry.previous))
+		const previous = entry.previousShapes.find(candidate => isDeepStrictEqual(observed, previewInputPolicyContents(candidate)));
+		const migration = found && previous
 			? { name: found.metadata.name, uid: found.metadata.uid!, resourceVersion: found.metadata.resourceVersion!,
 				baselineSha256: createHash("sha256").update(JSON.stringify(found[entry.field])).digest("hex") }
 			: undefined;
-		return { ...entry, found, migration };
+		return { ...entry, found, previous, migration };
 	});
 	const readOwned = (object: KubeObject) => {
 		const found = read(kube, object);
@@ -629,6 +700,10 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 	const receipts = desired.map((object) =>
 		reference(object, object === bootstrap ? foundBootstrap : readOwned(object)));
 	const share = legacyState(target, io, verifySite);
+	const schedulerUpgrade = sampling[0]?.previous === beforeScheduler;
+	if (schedulerUpgrade)
+		requireValue(share.active && receipts.every(entry => entry.uid) &&
+			!bootstrapMigration && !sampling[1]?.migration, codes.drift);
 	const header = {
 		slot,
 		namespace,
@@ -745,12 +820,21 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 		verifyBootstrap(after, bootstrap);
 	}
 	for (const { desired: object, previous, field, migration } of sampling) {
-		if (operation !== "apply" || !migration) continue;
+		if (operation !== "apply" || !migration || !previous) continue;
 		requireValue(fence() === namespaceUid, codes.drift);
 		const before = read(kube, object);
 		requireValue(before?.metadata.uid === migration.uid && before.metadata.resourceVersion === migration.resourceVersion &&
 			createHash("sha256").update(JSON.stringify(before[field])).digest("hex") === migration.baselineSha256, codes.drift);
 		verifyOwned(before, previous, slot, verifySite);
+		if (schedulerUpgrade) {
+			browserSites.clear();
+			const route = legacyState(target, io, verifySite);
+			requireValue(route.bindingUid === share.bindingUid && route.active &&
+				isDeepStrictEqual(route.baseline, share.baseline), codes.drift);
+			verifyOwnedReferences();
+		} else {
+			verifyOwnedReferences(inventoryObject);
+		}
 		const exceptions = before.spec?.matchConditions?.filter(condition => condition.name.startsWith("browser-acceptance-")) ?? [];
 		const value = field === "spec" ? { ...object.spec, matchConditions: [...(object.spec?.matchConditions ?? []), ...exceptions] } : object.rules;
 		let failure: unknown;
@@ -835,6 +919,11 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 	verifyGrant(kube, slot, namespaceUid);
 	requireValue(fence() === namespaceUid, codes.drift);
 	verifyOwnedReferences();
+	if (approvedSampling.some(entry => entry.name === resourceScope.metadata.name)) {
+		const current = readOwned(resourceScope);
+		requireValue(current?.metadata.generation && current.metadata.uid === sampling[0]!.found?.metadata.uid, codes.drift);
+		verifySamplingPolicyReady(current);
+	}
 	return {
 		...header,
 		state: "installed",
@@ -1078,8 +1167,22 @@ async function main(args: string[]) {
 		codes.source,
 	);
 	const readPrivate = privateCheckout(laneRoot, privateSource, repository, privateHost);
-	const kube: Kube = (commands, input) =>
-		run("kubectl", ["--kubeconfig", config, "--request-timeout=20s", ...commands], input);
+	const kube: Kube = (commands, input) => {
+		const args = ["--kubeconfig", config, "--request-timeout=20s", ...commands];
+		const patchFile = args.indexOf("--patch-file=/dev/stdin");
+		if (patchFile === -1) return run("kubectl", args, input);
+		requireValue(typeof input === "string", codes.source);
+		// Linux cannot reopen Node's spawnSync input socket through /dev/stdin.
+		const directory = mkdtempSync(join(tmpdir(), "preview-input-patch-"));
+		try {
+			const path = join(directory, "patch.json");
+			writeFileSync(path, input, { flag: "wx", mode: 0o600 });
+			args[patchFile] = "--patch-file=" + path;
+			return run("kubectl", args);
+		} finally {
+			rmSync(directory, { recursive: true, force: true });
+		}
+	};
 	const legacyDocuments = readPrivate("runners/preview-deploy-admission.yaml")
 		.split(/^---[ \t]*$/mu)
 		.filter(Boolean)

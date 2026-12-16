@@ -74,6 +74,7 @@ export type KubeObject = {
 		labels?: Fields;
 		uid?: string;
 		resourceVersion?: string;
+		generation?: number;
 		deletionTimestamp?: string;
 		ownerReferences?: unknown[];
 	};
@@ -307,7 +308,61 @@ export function candidateOperations(profile: Pick<GuardProfile, "slot">): Admiss
 	};
 }
 
-export function previewResourceScope(profile: GuardProfile, sampling = true): AdmissionSpec {
+function sourceSampleSchedulerUpdate(profile: GuardProfile) {
+	const hint = "'kubernetes.io/preferred-scheduling-node'";
+	const before = "oldObject.metadata.annotations";
+	const after = "object.metadata.annotations";
+	// A shared resource policy type-checks each expression for every matched kind.
+	const oldPod = "dyn(oldObject)";
+	const newPod = "dyn(object)";
+	return `
+		request.operation == 'UPDATE' && request.resource.resource == 'pods' && request.?subResource.orValue('') == '' &&
+		request.userInfo.username == 'system:kube-scheduler' &&
+		namespaceObject.metadata.name == '${namespaceFor(profile.slot)}' &&
+		!has(namespaceObject.metadata.deletionTimestamp) &&
+		${profile.namespaceUid ? `dyn(namespaceObject).metadata.uid == '${profile.namespaceUid}' &&` : ""}
+		namespaceObject.metadata.labels['${annotation}environment'] == '${profile.slot}' &&
+		namespaceObject.metadata.labels['${annotation}bootstrap-id'] == '${profile.installationId}' &&
+		oldObject.metadata.name == object.metadata.name &&
+		oldObject.metadata.namespace == object.metadata.namespace && object.metadata.namespace == namespaceObject.metadata.name &&
+		oldObject.metadata.uid == object.metadata.uid &&
+		oldObject.metadata.resourceVersion == object.metadata.resourceVersion &&
+		oldObject.metadata.?generateName == object.metadata.?generateName &&
+		oldObject.metadata.?generation == object.metadata.?generation &&
+		oldObject.metadata.?creationTimestamp == object.metadata.?creationTimestamp &&
+		!has(oldObject.metadata.deletionTimestamp) && !has(object.metadata.deletionTimestamp) &&
+		oldObject.metadata.?deletionGracePeriodSeconds == object.metadata.?deletionGracePeriodSeconds &&
+		oldObject.metadata.?ownerReferences == object.metadata.?ownerReferences &&
+		oldObject.metadata.?finalizers == object.metadata.?finalizers &&
+		oldObject.metadata.?labels == object.metadata.?labels &&
+		oldObject.metadata.labels['${annotation}preview-source-sample'] == oldObject.metadata.name &&
+		has(oldObject.metadata.annotations) && has(object.metadata.annotations) &&
+		${before}[?'${annotation}source-sample-namespace-uid'].orValue('') == dyn(namespaceObject).metadata.uid &&
+		${before}[?'${annotation}source-sample-installation-id'].orValue('') == '${profile.installationId}' &&
+		${before}[?'${annotation}source-sample-run'].orValue('').matches('^[1-9][0-9]{0,15}$') &&
+		${before}[?'${annotation}source-sample-attempt'].orValue('').matches('^[1-9][0-9]{0,8}$') &&
+		${before}[?'${annotation}source-sample-source'].orValue('').matches('^[a-f0-9]{40}$') &&
+		${before}[?'${annotation}source-sample-binding'].orValue('').matches('^[a-f0-9]{64}$') &&
+		${before}[?'${annotation}source-sample-expires-at'].orValue('').matches('^[0-9TZ:.-]{20,24}$') &&
+		${hint} in ${after} && size(${after}[${hint}]) <= 255 &&
+		${after}[${hint}].matches('^virtual-kubelet-[a-z0-9]([a-z0-9-]{0,45}[a-z0-9])?([.][a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*/1$') &&
+		${before}.all(k, k in ${after} && ${before}[k] == ${after}[k]) &&
+		${after}.all(k, k == ${hint} || k in ${before}) &&
+		${oldPod}.spec == ${newPod}.spec && ${oldPod}.?status == ${newPod}.?status &&
+		${oldPod}.spec.?nodeName.orValue('') == '' &&
+		size(${oldPod}.spec.?schedulingGates.orValue([])) == 0 &&
+		${oldPod}.spec.?schedulerName.orValue('default-scheduler') == 'default-scheduler' &&
+		${oldPod}.spec.?nodeSelector.orValue({}) == {'type':'virtual-kubelet','kubernetes.io/arch':'amd64'} &&
+		${oldPod}.spec.?tolerations.orValue([]).exists(t, t.key == 'virtual-kubelet.io/provider' &&
+			t.operator == 'Equal' && t.value == 'alibabacloud' && t.effect == 'NoSchedule') &&
+		${oldPod}.status.phase == 'Pending' &&
+		size(${oldPod}.status.?containerStatuses.orValue([])) == 0 &&
+		size(${oldPod}.status.?initContainerStatuses.orValue([])) == 0 &&
+		size(${oldPod}.status.?ephemeralContainerStatuses.orValue([])) == 0
+	`;
+}
+
+export function previewResourceScope(profile: GuardProfile, sampling = true, schedulerHint = true): AdmissionSpec {
 	const { slot, host, ingressClass, issuer, storageClass, releasePrefix } = profile;
 	const namespace = namespaceFor(slot);
 	const resource = "request.resource.resource";
@@ -349,6 +404,7 @@ export function previewResourceScope(profile: GuardProfile, sampling = true): Ad
 				(request.operation == 'DELETE' && has(namespaceObject.metadata.deletionTimestamp) &&
 				 request.userInfo.username in ['system:serviceaccount:kube-system:namespace-controller',
 				  'system:serviceaccount:kube-system:generic-garbage-collector','system:kube-controller-manager'])
+				${schedulerHint ? `|| (${sourceSampleSchedulerUpdate(profile)})` : ""}
 			`),
 			validation(slot, "SOURCE_SAMPLE_POD", `
 				request.operation == 'DELETE' || ${resource} != 'pods' || !(${sample}) ||
