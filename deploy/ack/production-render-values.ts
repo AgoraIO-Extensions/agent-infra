@@ -89,7 +89,8 @@ function json<T>(bytes: Buffer | string): T {
 
 function selectedImages(lane: Lane, release: Release, publishedPrefix: string) {
 	const source = release?.source;
-	if (source?.repository !== "AgoraIO-Extensions/agent-infra" || Object.hasOwn(source, "previewSlot") ||
+	if (source?.repository !== "AgoraIO-Extensions/agent-infra" ||
+		Object.hasOwn(source, "previewSlot") || Object.hasOwn(source, "branchSha256") ||
 		typeof source.sha !== "string" || !commitPattern.test(source.sha) ||
 		!Number.isSafeInteger(source.releaseRun) || source.releaseRun < 1 ||
 		!Number.isSafeInteger(source.attempt) || source.attempt < 1)

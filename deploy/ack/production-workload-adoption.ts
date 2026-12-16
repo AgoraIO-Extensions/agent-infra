@@ -7,7 +7,7 @@ import {
 	ordinaryManifestRevision,
 	type OrdinaryManifestArchive,
 } from "./ordinary-manifest-revision.ts";
-import { parseProductionEnvironmentValues } from "./production-evaluation-input.ts";
+import { parseProductionEnvironmentValues, type prepareProductionEvaluationInstallation } from "./production-evaluation-input.ts";
 
 const release = "agent-infra";
 const dedicatedHistory = "agent-infra-helm-history";
@@ -24,18 +24,19 @@ const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u;
 const sha = /^[a-f0-9]{40}$/u;
 const workloadKinds = new Set(["Deployment", "StatefulSet", "Pod", "Job"]);
 
-type Installer = {
-	chart: string;
-	renderValues: (app: string, args: readonly string[]) => string;
-	requireUnchanged: () => unknown;
-};
-type Input = {
+type PreparedInstaller = ReturnType<typeof prepareProductionEvaluationInstallation>;
+type WorkloadInput = {
 	app: string;
 	work: string;
 	serverVersion: string;
 	kubeconfig: string;
 	namespaceUid: string;
-	installer: Installer;
+	installer: { chart: string; requireUnchanged: () => unknown };
+};
+type Input = WorkloadInput & { installer: Pick<PreparedInstaller, "renderValues"> };
+type SelectedInput = WorkloadInput & {
+	installer: Pick<PreparedInstaller, "renderSelectedValues">;
+	selection: Omit<Parameters<PreparedInstaller["renderSelectedValues"]>[1], "environment">;
 };
 type Document = {
 	kind: string;
@@ -142,18 +143,26 @@ export function productionWorkloadRenderFlags(ordinary: boolean) {
 	];
 }
 
-function renderCandidate(input: Input) {
-	const { app, installer, serverVersion, namespaceUid } = input;
+function candidateLayers(input: WorkloadInput) {
 	if (!isAbsolute(input.work)) throw unavailable();
 	const files = ["values-prod.yaml", "values-generic-chart-prod.yaml"].map(
-		(name) => join(app, name),
+		(name) => join(input.app, name),
 	);
-	const sourceLayers = files.map((path) => readFileSync(path, "utf8"));
-	const values = installer.renderValues(app, ["--preflight-pending"]);
+	const sourceLayers = files.map((path) => readFileSync(path));
+	const requireLayersUnchanged = () => {
+		if (files.some((path, index) => !readFileSync(path).equals(sourceLayers[index]!)))
+			throw unavailable();
+	};
+	return { files, sourceLayers, requireLayersUnchanged };
+}
+
+function renderCandidate(input: WorkloadInput, values: string, layers: ReturnType<typeof candidateLayers>) {
+	const { installer, serverVersion, namespaceUid } = input;
+	const { files, sourceLayers, requireLayersUnchanged } = layers;
 	const generated = json<ReleaseValues>(values);
 	let environment: ReleaseValues[];
 	try {
-		environment = sourceLayers.map((source) => parseProductionEnvironmentValues(source) ?? {});
+		environment = sourceLayers.map((source) => parseProductionEnvironmentValues(source.toString("utf8")) ?? {});
 	} catch {
 		throw unavailable();
 	}
@@ -193,16 +202,41 @@ function renderCandidate(input: Input) {
 	}
 	const requireUnchanged = () => {
 		installer.requireUnchanged();
-		if (files.some((path, index) => readFileSync(path, "utf8") !== sourceLayers[index]))
-			throw unavailable();
+		requireLayersUnchanged();
 	};
 	requireUnchanged();
 	return { objects, ordinary, directoryTokenSecretName, values, args, generated, requireUnchanged };
 }
 
+function legacyCandidate(input: Input) {
+	const layers = candidateLayers(input);
+	return renderCandidate(input, input.installer.renderValues(input.app, ["--preflight-pending"]), layers);
+}
+
+async function selectedCandidate({ installer, selection, ...request }: SelectedInput) {
+	// Pin the chart, commands and environment before waiting for the selected values.
+	const input: WorkloadInput = {
+		...request,
+		installer: { chart: installer.chart, requireUnchanged: installer.requireUnchanged.bind(installer) },
+	};
+	const layers = candidateLayers(input);
+	const { publishedPrefix, legacyRegistry } = selection;
+	const { json: values } = await installer.renderSelectedValues(input.app,
+		{ publishedPrefix, ...(legacyRegistry && { legacyRegistry: { ...legacyRegistry } }), environment: "prod" },
+		{ pending: true });
+	layers.requireLayersUnchanged();
+	return { input, candidate: renderCandidate(input, values, layers) };
+}
+
 /** Shared by workload and cache installers after the existing installer source check. */
 export function renderProductionWorkloadCandidate(input: Input) {
-	const { objects, requireUnchanged } = renderCandidate(input);
+	const { objects, requireUnchanged } = legacyCandidate(input);
+	return { objects, requireUnchanged };
+}
+
+/** Render the pending candidate using the installer bound to the selected App. */
+export async function renderSelectedProductionWorkloadCandidate(input: SelectedInput) {
+	const { candidate: { objects, requireUnchanged } } = await selectedCandidate(input);
 	return { objects, requireUnchanged };
 }
 
@@ -283,7 +317,16 @@ export function productionWorkerAnnotationPolicy(values: readonly string[], allo
 }
 
 export function prepareProductionWorkloadAdoption(input: Input) {
-	const candidate = renderCandidate(input);
+	return prepareWorkloadAdoption(input, legacyCandidate(input));
+}
+
+/** Use the same selected pending render for admission and its Helm dry run. */
+export async function prepareSelectedProductionWorkloadAdoption(input: SelectedInput) {
+	const selected = await selectedCandidate(input);
+	return prepareWorkloadAdoption(selected.input, selected.candidate);
+}
+
+function prepareWorkloadAdoption(input: WorkloadInput, candidate: ReturnType<typeof renderCandidate>) {
 	if (!candidate.ordinary)
 		return {
 			objects: candidate.objects.filter((entry) => workloadKinds.has(entry.kind)),
