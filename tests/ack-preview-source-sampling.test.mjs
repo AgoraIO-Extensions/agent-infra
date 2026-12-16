@@ -1243,7 +1243,11 @@ test("the protected cleanup CLI uses the ended frozen attempt and resumes an int
 					? { ...row, binding: sample }
 					: row.phase === "placement-starting"
 						? { ...row, operation: originalOperation, token: sample.token }
-						: row,
+						: row.phase === "placement-object" && row.kind === "Pod"
+							? { ...row, resourceVersion: "109" }
+							: row.phase === "placement-release-intent"
+								? { ...row, resourceVersion: "113" }
+								: row,
 			),
 		);
 		for (const object of [manifest.config, manifest.policy, manifest.pod]) {
@@ -1258,31 +1262,13 @@ test("the protected cleanup CLI uses the ended frozen attempt and resumes an int
 		released.objects.Pod.spec.priority = 0;
 		released.objects.Pod.spec.serviceAccountName = "default";
 		released.objects.Pod.spec.volumes[0].configMap.defaultMode = 420;
-		released.objects.Pod.metadata.resourceVersion = "2";
+		released.objects.Pod.metadata.resourceVersion = "115";
 		released.objects.Pod.status = {
 			phase: "Pending",
 			conditions: [{ type: "PodScheduled", status: "False" }],
 		};
 		return released;
 	};
-
-	await t.test(
-		"an expired released Pending Pod is deleted before its policy and probe input",
-		() => {
-			const released = releasedState();
-			writeFileSync(fixture, JSON.stringify(released));
-			writeFileSync(observed, "");
-			const result = run("2");
-			assert.equal(result.status, 0, result.stdout + result.stderr);
-			assert.deepEqual(
-				readFileSync(observed, "utf8")
-					.split("\n")
-					.filter((line) => line.startsWith("delete "))
-					.map((line) => line.split("/").at(-2)),
-				["pods", "networkpolicies", "configmaps"],
-			);
-		},
-	);
 
 	const execute = (snapshot, attempt = "2") => {
 		writeFileSync(fixture, JSON.stringify(snapshot));
@@ -1298,6 +1284,69 @@ test("the protected cleanup CLI uses the ended frozen attempt and resumes an int
 				.map((line) => line.split("/").at(-2)),
 		};
 	};
+	await t.test(
+		"an expired released Pending Pod is deleted before its policy and probe input",
+		() => {
+			const { result, deletes } = execute(releasedState());
+			assert.equal(result.status, 0, result.stdout + result.stderr);
+			assert.deepEqual(deletes, ["pods", "networkpolicies", "configmaps"]);
+		},
+	);
+
+	await t.test(
+		"released cleanup rejects versions that contradict the original Pod stages",
+		() => {
+			const original = releasedState();
+			original.interruptAt = "Pod";
+			const interrupted = execute(original);
+			assert.equal(interrupted.result.status, 1);
+			assert.equal(interrupted.checkpoint, true);
+			const checkpointKey = "output.log.gz";
+			const oldCheckpoint = JSON.parse(
+				gunzipSync(
+					Buffer.from(
+						interrupted.remaining.checkpoint.data[checkpointKey],
+						"base64",
+					),
+				),
+			);
+			for (const resourceVersion of ["109", "113"]) {
+				const live = releasedState();
+				live.objects.Pod.metadata.resourceVersion = resourceVersion;
+				const rejectedLive = execute(live);
+				assert.equal(rejectedLive.result.status, 1, resourceVersion);
+				assert.equal(rejectedLive.checkpoint, false, resourceVersion);
+				assert.deepEqual(rejectedLive.deletes, [], resourceVersion);
+
+				const absent = structuredClone(interrupted.remaining);
+				const checkpoint = structuredClone(oldCheckpoint);
+				checkpoint.placements[
+					absent.objects.Pod.metadata.name
+				].resourceVersion = resourceVersion;
+				absent.checkpoint.data[checkpointKey] = gzipSync(
+					JSON.stringify(checkpoint),
+				).toString("base64");
+				delete absent.objects.Pod;
+				const rejectedResume = execute(absent);
+				assert.equal(rejectedResume.result.status, 1, resourceVersion);
+				assert.equal(rejectedResume.checkpoint, false, resourceVersion);
+				assert.deepEqual(rejectedResume.deletes, [], resourceVersion);
+			}
+		},
+	);
+
+	await t.test(
+		"released cleanup rejects additional mounted binary content before writes",
+		() => {
+			const snapshot = releasedState();
+			snapshot.objects.ConfigMap.binaryData = { "unexpected.bin": "AA==" };
+			const { result, deletes, checkpoint } = execute(snapshot);
+			assert.equal(result.status, 1, result.stdout + result.stderr);
+			assert.equal(checkpoint, false);
+			assert.deepEqual(deletes, []);
+		},
+	);
+
 	await t.test(
 		"released cleanup refuses unproven layouts before writes",
 		() => {

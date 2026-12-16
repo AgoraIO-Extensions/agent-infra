@@ -23,7 +23,7 @@ import { eciPlacementFieldsV1 } from "./networkpolicy-enforcement.mjs";
 type Kube = (args: string[], input?: string) => string;
 type Resource = { apiVersion: string; kind: string; metadata: {
 	name: string; namespace: string; labels: Record<string, string>; annotations: Record<string, string>;
-}; spec?: Record<string, unknown>; data?: Record<string, string>; immutable?: boolean };
+}; spec?: Record<string, unknown>; data?: Record<string, string>; binaryData?: Record<string, string>; immutable?: boolean };
 type Probe = {
 	origin: string; token: string; family: 4 | 6; address: string;
 };
@@ -528,13 +528,17 @@ export function recoverPreviewSourcePlacement({
 		}
 		if (releasedPending) {
 			assert(pendingCleanup && Date.parse(expiresAt) <= Date.now(), pending);
+			const identity = pod?.metadata ?? checkpointPod;
+			assert(hasIdentity(identity) && identity.uid === release.uid &&
+				identity.resourceVersion !== created[2]?.resourceVersion &&
+				identity.resourceVersion !== release.resourceVersion, pending);
+			const { uid, resourceVersion } = identity;
 			if (pod) {
 				assert(config && policy && pendingCleanup.render, pending);
-				const { uid, resourceVersion } = pod.metadata;
-				assert(resourceVersion !== release.resourceVersion, pending);
 				const { expected, topology } = pendingCleanup.render(template, pod.spec.containers?.[0]?.image, probe, start.operation);
 				assertReleasedLayout(expected.pod, pod, topology);
 				assert(isDeepStrictEqual(config.data, expected.config.data) &&
+					isDeepStrictEqual(config.binaryData ?? {}, expected.config.binaryData ?? {}) &&
 					isDeepStrictEqual(config.metadata.annotations, expected.config.metadata.annotations) &&
 					isDeepStrictEqual(policy.metadata.annotations, expected.policy.metadata.annotations) &&
 					isDeepStrictEqual(config.metadata.labels, expected.config.metadata.labels) &&
@@ -542,12 +546,8 @@ export function recoverPreviewSourcePlacement({
 					networkPolicySpecSha256V1(normalizeTemplatePreflightNetworkSpec(policy.spec)) ===
 						networkPolicySpecSha256V1(expected.policy.spec), pending);
 				saved.set("Pod", { uid, resourceVersion });
-				verifiedPending[name] = { uid, resourceVersion };
-			} else {
-				assert(hasIdentity(checkpointPod) && checkpointPod.uid === release.uid &&
-					checkpointPod.resourceVersion !== release.resourceVersion, pending);
-				verifiedPending[name] = checkpointPod;
 			}
+			verifiedPending[name] = { uid, resourceVersion };
 		} else if (live.length > 0) {
 			assert(release || (config && placements), pending);
 			if (release && !terminal) assert(pod, pending);
