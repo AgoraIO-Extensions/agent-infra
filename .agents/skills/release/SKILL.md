@@ -72,12 +72,12 @@ node scripts/dev-agents/state.mjs blocker list
   全程使用派单所选槽位。部署完成后按第 5 步逐一核对各交付 PR 的合入提交。
 
 - **生产**：开发阶段由你确定版本号。
-  1. Daily 使用派单冻结的提交。`git fetch --tags` 后用 `git tag --points-at <提交> 'v*'` 找候选 tag。
-     每次推送 tag 或派生产部署之前，按第 1 步确认队列有完整读回且空闲、上一次确认的版本变更为部署、
-     生产仍未包含该提交。回滚后暂停 Daily 发版，直至确认后续成功 `deploy`。写入顺序或生产状态待核实则先等查证。
-     没有 tag 时，满足条件后确定版本号、在该提交打 tag 并推送，交回主会话等镜像。有 tag 时按本节「核对生产镜像同步」续做。
-  2. 紧急修复使用包含该修复的已发布版本，或在包含修复的最新 main 提交上创建正式 tag。
-     按第 1 步确认生产队列空闲，并用本节「核对生产镜像同步」验证本次冻结的候选。
+  1. Daily 使用派单冻结的提交。紧急修复使用包含修复的已发布版本，或在包含修复的最新 main 提交上创建正式 tag。
+     按[核对生产写入阶段](#核对生产写入阶段)读取实际采用结果，再决定是否发布或续做。Daily 回滚后暂停发版，直至确认后续成功
+     `deploy`。版本或写入顺序待核实时先补读，部署链失败先按第 3 步排查。
+  2. 结果为 `publication` 时，`git fetch --tags` 后用 `git tag --points-at <提交> 'v*'` 找候选 tag。
+     普通升级和兼容首段若还没有 tag，复核队列和派单来源后在冻结提交打 tag 并推送，交回主会话等镜像。
+     兼容已采用时沿用回执上的版本。已有 tag 时按[核对生产镜像同步](#核对生产镜像同步)续做。
 
   3. 部署链改动先上预览槽位。提交生产部署命令前，按第 1 步核实生产实际的源提交，与候选执行
      `git diff --name-only <生产源提交>..<版本提交> -- deploy/ack deploy/release '.github/workflows/deploy-*.yml' '.github/workflows/*images*.yml'`。
@@ -98,14 +98,36 @@ node scripts/dev-agents/state.mjs blocker list
      修正后再派发，原有效期与门禁照常适用。首装无恢复版本时仅核对本次目标。材料不足或检查不适用时沿原规则派单。
      核对沿用现有权限及 Secret 读取和脱敏输出范围，复用已有材料。正式 Plan 与 Apply 照原规则检查。
 
-  ```bash
-  gh workflow run deploy-production.yml -f command=deploy -f version=<vX.Y.Z>
-  ```
-
-  `helm_commit` 留空，表示使用 Helm 部署仓库当前的 main。
+  5. 用[核对生产写入阶段](#核对生产写入阶段)的同一提交、当前 Verify 运行编号和已通过的镜像同步运行编号再次判断。
+     执行 `deploy` 结果中的 `command`。普通升级沿用 `unchanged`。兼容首段和启用分别显式传
+     `sdk_session_write_phase=compatibility` 或 `sdk_session_write_phase=enabled`，`revision` 固定刚核对的采用基准。
+     两段各走独立 Plan、生产审批、Apply、读回和 Verify。`helm_commit` 留空，表示使用 Helm 部署仓库当前的 main。
+     独立 `verify`、`rollback` 和故障恢复 `resume` 沿各自的入口，省略阶段。
 
 完成条件：部署运行已提交，运行编号记入每个在等 Issue 的本地状态，然后交回主会话。生产部署先上了预览槽位时，
 回执同时写明槽位、预览运行编号和生产运行编号；直接部署生产时写明原因。
+
+### 核对生产写入阶段
+
+先更新本地 `origin/main` 和 tag。按第 1 步回读完整生产队列和最近的实际版本变更。使用该变更后成功的独立生产 `verify` 运行，版本和阶段均留空。
+需要刷新时由发布 Agent 使用现有入口执行 `gh workflow run deploy-production.yml -f command=verify`，交回运行编号等待回执。
+运行源必须支持回报已采用阶段。使用当前生产的最新证据，确认 Helm 实际 revision、运行中的 API 和 Worker 与 Verify 仍一致。
+从部署前或历史环境留下的回执无法接续。重复唤醒先查已有运行和队列，避免重复提交。
+
+```bash
+node deploy/release/production-release.ts <冻结完整提交> <生产 Verify 运行编号> [<镜像同步运行编号>]
+```
+
+收到符合第 2 步的紧急修复派单时，在参数最前加 `--emergency`。回滚后先确认实际写入顺序，
+并使用回滚完成后的 Verify。在兼容阶段，紧急修复的派单来源与兼容 App 必须一致。
+
+- `wait` 表示忙、回滚暂停或证据不足。采用基准、镜像、安装、健康或阶段不一致时重新取证。
+- `investigate` 转第 3 步。保留失败运行和已采用目标。原发布的 `resume` 只完成原发布恢复。
+- `continue` 给出已采用兼容版本及其 App，Daily 继续派它，跨日保留同一目标。紧急修复仍遵循本次派单的来源边界。
+- `publication` 表示要核对精确版本的发布和镜像同步。已有兼容版本时要求同一版本、App、发布 attempt 和镜像。
+- `deploy` 的命令仍须经过第 4 步的预览与网络证据检查。双准入基线首次更换 SDK 时，候选需在冻结 App 本身具备
+  兼容处理能力，镜像可追溯到该次发布。首段保留原 Session 默认算力及双准入。启用从健康采用的兼容 revision 发起。
+- `complete` 表示当前实际采用的版本已包含所查提交，且当前阶段没有待启用的兼容部署。
 
 ### 核对生产镜像同步
 

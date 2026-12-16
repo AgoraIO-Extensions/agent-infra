@@ -1224,6 +1224,7 @@ if (production || path.includes("/actions/workflows/deploy-preview.yml/runs?")) 
 	assert.deepEqual(deployed, {
 		run: 1,
 		unknown: "运行 1 已成功回滚，需通过 status 回读当前版本",
+		rollback: true,
 	});
 
 	const failed = read("1");

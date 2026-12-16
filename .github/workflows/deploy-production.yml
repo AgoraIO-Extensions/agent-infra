@@ -26,7 +26,7 @@ on:
         options: [unchanged, compatibility, enabled]
         default: unchanged
       revision:
-        description: Rollback only; the target Helm revision
+        description: Rollback target or expected baseline revision for a staged deploy
         required: false
         type: string
         default: ""

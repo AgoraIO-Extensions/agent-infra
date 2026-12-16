@@ -29,7 +29,7 @@ import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { brotliCompressSync, gunzipSync, gzipSync } from "node:zlib";
-import { parseAllDocuments } from "yaml";
+import { parseAllDocuments, parse as parseYaml } from "yaml";
 import { appSourceExports } from "../deploy/ack/app-executor.ts";
 import { readCodexWorkerTemplateBindings } from "../deploy/ack/configuration-source-preflight.ts";
 import { execCredential } from "../deploy/ack/github-oidc-credential.ts";
@@ -76,6 +76,7 @@ import {
 	sdkSessionWritePhase,
 } from "../deploy/ack/session-compute-recovery.ts";
 import { capacityLayoutSha256 } from "../deploy/ack/template-preflight-capacity.ts";
+import { productionReleaseDecision } from "../deploy/release/production-release.ts";
 import { adoptTemplateValidationV2 } from "../packages/model-catalog/dist/index.mjs";
 import {
 	parseWorkloadExecutionCapacityV1,
@@ -1164,8 +1165,12 @@ if (process.argv[2] && process.argv[2] !== "-") writeFileSync(process.argv[2], "
 	}
 	if (rollbackReadback) writeRecoveryReadback(rollbackHistory[111].manifest);
 	if (sdkRolloutReadback) {
-		writeRecoveryReadback(rollbackHistory[112].manifest);
-		writeRecoveryReadback(rollbackHistory[112].manifest, "active-");
+		const revision =
+			storedHistory.findLast((row) => row.status === "deployed")?.revision ??
+			112;
+		const manifest = rollbackHistory[revision].manifest;
+		writeRecoveryReadback(manifest);
+		writeRecoveryReadback(manifest, "active-");
 	}
 	const candidateAdopted = join(root, "candidate-adopted");
 	if (selectedRelease && bridgeMeasurement) {
@@ -1400,7 +1405,7 @@ if [[ "$2" == gate ]]; then
   if [[ "$3" != --preflight-pending && "\${FULL_GATE_FAILURE:-}" == 1 ]]; then
     echo 'PRODUCTION_PUBLICATION_AUTHORITY_UNAVAILABLE' >&2; exit 1
   fi
-  printf '%s' '${JSON.stringify({ kind: "agent-infra-deploy-gate", currentRevision: installed ? (settled ? 112 : 113) : null, approvalReasons: gateReasons, rolls: ["api"], activeExecutions: 0, migrations: { platform: { pending: 0, databaseAhead: false }, directory: { pending: 0, databaseAhead: false } } })}' > "\${@: -1}"
+  printf '%s' '${JSON.stringify({ kind: "agent-infra-deploy-gate", currentRevision: installed ? (settled ? (storedHistory?.findLast((row) => row.status === "deployed")?.revision ?? 112) : 113) : null, approvalReasons: gateReasons, rolls: ["api"], activeExecutions: 0, migrations: { platform: { pending: 0, databaseAhead: false }, directory: { pending: 0, databaseAhead: false } } })}' > "\${@: -1}"
   if [[ "\${MOVE_AFTER_GATE_HISTORY:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "revision-moved"))}; fi
   if [[ "\${REMOVE_BASELINE_DURING_GATE:-}" == 1 ]]; then rm -f ${JSON.stringify(clusterBaseline)}; fi
   if [[ "\${REVISION_DURING_GATE:-}" == 1 ]]; then
@@ -6998,7 +7003,13 @@ test("compatibility and enablement bind adoption and atomic recovery to the actu
 			assert.ok(baseline);
 			const check = harness({
 				selectedRelease: next.values.deploymentRelease,
-				rollbackHistory: { 111: previous, 112: baseline },
+				rollbackHistory:
+					next === compatibility
+						? { 111: previous, 112: baseline }
+						: {
+								112: { ...previous, status: "superseded" },
+								113: { ...baseline, status: "deployed" },
+							},
 				historyManifest: next.manifest,
 				bridgeMeasurement: next,
 				acceptance: true,
@@ -7019,12 +7030,119 @@ test("compatibility and enablement bind adoption and atomic recovery to the actu
 					}),
 				);
 			}
-			const input = {
+			let input = {
 				DEPLOY_COMMAND: "deploy",
 				DEPLOY_VERSION: compatibleRecoveryRelease.version,
 				DEPLOY_SDK_SESSION_WRITE_PHASE:
 					next.values.sessionRuntimeScheduling.sdkWritePhase,
 			};
+			if (!atomicFailure && !unhealthy) {
+				const verify = harness({
+					selectedRelease: baseline.values.deploymentRelease,
+					rollbackHistory:
+						next === compatibility
+							? { 111: previous, 112: baseline }
+							: {
+									112: { ...previous, status: "superseded" },
+									113: { ...baseline, status: "deployed" },
+								},
+					historyManifest: baseline.manifest,
+					bridgeMeasurement: baseline,
+					sdkRolloutReadback: true,
+					appSource: { sdkWriteApproval: next === enabled },
+				});
+				scenario.after(verify.cleanup);
+				assert.equal(
+					verify.run("plan", { DEPLOY_COMMAND: "verify" }),
+					0,
+					verify.receipt().error,
+				);
+				const verified = verify.receipt();
+				const adopted = verified.sdkSessionWrite;
+				assert.equal(
+					adopted.phase,
+					next === compatibility ? "legacy" : "compatibility",
+				);
+				const queue = {
+					status: "idle",
+					active: [],
+					deployed: {
+						sourceSha: verified.sourceSha,
+						version: verified.version ?? null,
+						revision: adopted.revision,
+					},
+				};
+				const { version, source, manifests } = next.values.deploymentRelease;
+				const decisionInput = {
+					sourceSha: source.sha,
+					queue,
+					receipt: verified,
+					candidate: {
+						sourceSha: source.sha,
+						version,
+						run: source.releaseRun,
+						attempt: source.attempt,
+						workerDigest:
+							manifests["platform-amd64"].images.platformWorker.digest,
+						sdkDigest: manifests["templates-amd64"].images.codex.digest,
+						supportsCompatibility: true,
+					},
+					contains: (ancestor, descendant) => ancestor === descendant,
+				};
+				const decision = productionReleaseDecision(decisionInput);
+				assert.equal(decision.action, "deploy");
+				assert.equal(
+					decision.phase,
+					next.values.sessionRuntimeScheduling.sdkWritePhase,
+				);
+				const workflow = parseYaml(
+					readFileSync(".github/workflows/deploy-production.yml", "utf8"),
+				);
+				const fields = Object.fromEntries(
+					decision.command.flatMap((arg, index, argv) =>
+						arg === "-f" ? [argv[index + 1].split("=")] : [],
+					),
+				);
+				for (const job of ["plan", "apply"]) {
+					const step = workflow.jobs[job].steps.find(
+						(row) => row.with?.phase === job,
+					);
+					const mappings = Object.entries(step.env).flatMap(([name, value]) => {
+						const match = /^\$\{\{ inputs\.(\w+) \}\}$/u.exec(value);
+						if (!match) return [];
+						const field = match[1];
+						return [
+							[
+								name,
+								fields[field] ??
+									workflow.on.workflow_dispatch.inputs[field].default,
+							],
+						];
+					});
+					assert.deepEqual(parseInputs(Object.fromEntries(mappings)), {
+						command: "deploy",
+						version,
+						sdkWritePhase: decision.phase,
+						sdkWriteBaselineRevision: adopted.revision,
+					});
+					input = Object.fromEntries(mappings);
+				}
+				if (next === enabled) {
+					// A wake with a newer frozen candidate must keep the adopted version.
+					assert.deepEqual(
+						productionReleaseDecision({
+							...decisionInput,
+							sourceSha: "f".repeat(40),
+						}),
+						{
+							action: "continue",
+							sourceSha: verified.sourceSha,
+							version,
+							revision: adopted.revision,
+						},
+					);
+				}
+			}
 			if (unhealthy) {
 				const moduleDrift =
 					unhealthy.endsWith("-module") || unhealthy.endsWith("-subpath");
@@ -7035,6 +7153,8 @@ test("compatibility and enablement bind adoption and atomic recovery to the actu
 						...check.uploadAdministratorPlan(),
 						PLANNED_RELEASE: releaseIdentity(check),
 						PLANNED_SESSION_RECOVERY: check.receipt().sessionRecovery.binding,
+						PLANNED_REASONS: check.receipt().approval.reasons.join(","),
+						APPROVAL_RESULT: "success",
 					};
 				}
 				if (unhealthy === "capacity") {
@@ -7156,6 +7276,8 @@ test("compatibility and enablement bind adoption and atomic recovery to the actu
 				assert.equal(finalOverlay.configuration.worker[approvalKey], "");
 			} else
 				assert.deepEqual(mounted?.bytes, Buffer.from(approvalsFile, "base64"));
+			const plannedReasons = check.receipt().approval.reasons;
+			assert.ok(plannedReasons.includes(`sdk-session-write-${expectedPhase}`));
 			const plan = check.uploadAdministratorPlan();
 			const identity = releaseIdentity(check);
 			const recovery = check.receipt().sessionRecovery.binding;
@@ -7166,21 +7288,30 @@ test("compatibility and enablement bind adoption and atomic recovery to the actu
 				...plan,
 				PLANNED_RELEASE: identity,
 				PLANNED_SESSION_RECOVERY: recovery,
+				PLANNED_REASONS: plannedReasons.join(","),
+				APPROVAL_RESULT: "success",
 				...(atomicFailure && { FAIL_ATOMIC_SESSION_UPGRADE: "1" }),
 			});
 			assert.equal(result, atomicFailure ? 1 : 0, check.receipt().error);
-			assert.equal(check.receipt().revisionAfter, 113);
+			const appliedRevision = next === compatibility ? 113 : 114;
+			assert.equal(check.receipt().revisionAfter, appliedRevision);
 			if (atomicFailure) {
 				assert.equal(check.receipt().sessionRecovery.restored, true);
 				const restored = JSON.parse(
-					readFileSync(join(check.root, "values-113.json"), "utf8"),
+					readFileSync(
+						join(check.root, `values-${appliedRevision}.json`),
+						"utf8",
+					),
 				);
 				assert.equal(
 					restored.deploymentPreflightResults,
 					baseline.values.deploymentPreflightResults,
 				);
 				assert.equal(
-					readFileSync(join(check.root, "manifest-113.yaml"), "utf8"),
+					readFileSync(
+						join(check.root, `manifest-${appliedRevision}.yaml`),
+						"utf8",
+					),
 					baseline.manifest,
 				);
 				return;
@@ -7275,7 +7406,39 @@ test("standalone Verify checks the adopted write policy and refuses an enabled m
 					residual ? 1 : 0,
 					h.receipt().error,
 				);
-				if (residual)
+				if (!residual) {
+					assert.equal(h.receipt().sdkSessionWrite?.phase, sdkWritePhase);
+					assert.equal(h.receipt().sdkSessionWrite?.revision, 112);
+					if (sdkWritePhase === "compatibility") {
+						executorCheckout(h);
+						assert.equal(
+							h.run("plan", {
+								DEPLOY_COMMAND: "deploy",
+								DEPLOY_VERSION: compatibleRecoveryRelease.version,
+							}),
+							0,
+							h.receipt().error,
+						);
+						const overlay = JSON.parse(
+							readFileSync(
+								join(
+									h.root,
+									"temp/deploy-executor/sdk-session-write-values.json",
+								),
+								"utf8",
+							),
+						);
+						assert.equal(
+							overlay.sessionRuntimeScheduling.sdkWritePhase,
+							"compatibility",
+						);
+						assert.equal(
+							overlay.sessionRuntimeScheduling.sdkWriteApprovalsSha256,
+							active.values.sessionRuntimeScheduling.sdkWriteApprovalsSha256,
+						);
+						assert.ok(h.calls().every((call) => !/ prod deploy\b/u.test(call)));
+					}
+				} else
 					assert.match(
 						h.receipt().error,
 						/DEPLOY_SESSION_RECOVERY_READBACK_UNPROVEN/u,

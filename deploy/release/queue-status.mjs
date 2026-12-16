@@ -217,7 +217,11 @@ function deployedSource(target, run, { reader, api, logs }) {
 		const receipt = JSON.parse(text);
 		if (receipt.passed === false || !/^[0-9a-f]{40}$/.test(receipt.sourceSha ?? ""))
 			return { run: run.id, unknown: `${name} 没有已通过的源提交` };
-		return { run: run.id, version: receipt.version ?? null, sourceSha: receipt.sourceSha, receipt: name };
+		return { run: run.id, version: receipt.version ?? null, sourceSha: receipt.sourceSha, receipt: name,
+			...(Number.isSafeInteger(receipt.revisionAfter) && receipt.revisionAfter > 0 &&
+				receipt.command === "deploy" && receipt.phase === "apply" && receipt.passed === true &&
+				receipt.run?.id === String(run.id) && receipt.run.attempt === String(run.run_attempt) &&
+				{ revision: receipt.revisionAfter, attempt: run.run_attempt }) };
 	} catch (error) {
 		return { run: run.id, unknown: failedRead(name, error) };
 	}
@@ -239,7 +243,7 @@ function latestProductionVersionWrite(runs) {
 
 function productionVersionReadback(runs, latest, hasSuccessfulWrite) {
 	if (latest?.display_title.endsWith(" | rollback")) {
-		return { run: latest.id, unknown: `运行 ${latest.id} 已成功回滚，需通过 status 回读当前版本` };
+		return { run: latest.id, unknown: `运行 ${latest.id} 已成功回滚，需通过 status 回读当前版本`, rollback: true };
 	}
 	const started = Date.parse(latest?.run_started_at);
 	const updated = Date.parse(latest?.updated_at);
@@ -334,7 +338,12 @@ export function targetStatus(target, { api = github, logs = (id) => ghText(`acti
 	}
 	const status = active.some((item) => item.state !== "queued") ? "running" : active.length ? "queued" : failure ? "chain-failed" : "idle";
 	const deployed = versionReadback ?? destroy ?? deployedSource(target, lastVersionWrite, { reader: () => receipts ?? defaultReader(), api, logs });
-	return { target, status, active, lastWrite: last ? { run: last.id, conclusion: last.conclusion } : null, deployed, failure, images, undeployed, findings };
+	const settledWrite = target === "production" && lastVersionWrite && (!versionReadback || versionReadback.rollback)
+		&& !findings.some(item => item.kind === "cancelled")
+		? { run: lastVersionWrite.id, attempt: lastVersionWrite.run_attempt,
+			command: lastVersionWrite.display_title.endsWith(" | rollback") ? "rollback" : "deploy" }
+		: null;
+	return { target, status, active, lastWrite: last ? { run: last.id, conclusion: last.conclusion } : null, deployed, settledWrite, failure, images, undeployed, findings };
 }
 
 function formatTarget(result) {

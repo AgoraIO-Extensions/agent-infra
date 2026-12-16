@@ -1,0 +1,225 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { pathToFileURL } from "node:url";
+import type { Receipt } from "../ack/production-deploy.ts";
+import { loadMirrorPublicationPlan, validatePublicationRun } from "./image-mirror.ts";
+import { completeListing, github } from "./pr-gate-receipt.mjs";
+import { previewArtifactReader } from "./preview-artifact.ts";
+import { targetStatus } from "./queue-status.mjs";
+
+const repository = "AgoraIO-Extensions/agent-infra";
+const sha = /^[a-f0-9]{40}$/u;
+const digest = /^sha256:[a-f0-9]{64}$/u;
+const version = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u;
+const workflow = "deploy-production.yml";
+const id = /^[1-9]\d{0,14}$/u;
+type Candidate = {
+	sourceSha: string;
+	version: string;
+	sdkDigest?: string;
+	workerDigest?: string;
+	supportsCompatibility: boolean;
+	run: number;
+	attempt: number;
+};
+type Queue = ReturnType<typeof targetStatus>;
+type Deployed = { run?: number; attempt?: number; revision?: number; version?: string | null; sourceSha?: string; rollback?: boolean };
+type DecisionInput = {
+	sourceSha: string;
+	queue: { status: string; active: unknown[]; deployed?: Deployed; failure?: { run: number } | null };
+	receipt?: Receipt;
+	candidate?: Candidate;
+	contains: (ancestor: string, descendant: string) => boolean;
+	emergency?: boolean;
+};
+
+const hold = (reason: string) => ({ action: "wait", reason });
+
+function verifyAdoption(receipt: Receipt | undefined, deployed: Deployed | undefined) {
+	const observation = receipt?.sdkSessionWrite;
+	return receipt?.kind === "agent-infra-production-deploy" && receipt.schemaVersion === 1 &&
+		receipt.command === "verify" && receipt.phase === "plan" && receipt.passed === true &&
+		sha.test(receipt.sourceSha ?? "") && deployed && receipt.sourceSha === deployed.sourceSha &&
+		(receipt.version ?? null) === deployed.version && observation && observation.revision === deployed.revision &&
+		Number.isSafeInteger(observation.revision) && observation.revision > 0 &&
+		typeof observation.dualAdmission === "boolean" && digest.test(observation.sdkDigest) &&
+		digest.test(observation.workerDigest) &&
+		(observation.phase === "legacy" || (["compatibility", "enabled"].includes(observation.phase) &&
+			observation.dualAdmission && ["eci", "acs"].includes(observation.sessionCompute) &&
+			/^[a-f0-9]{64}$/u.test(observation.installationSha256 ?? "") && version.test(receipt.version ?? "")));
+}
+
+function deployment(receipt: Candidate, phase: "unchanged" | "compatibility" | "enabled" = "unchanged", baseline?: number) {
+	return {
+		action: "deploy",
+		sourceSha: receipt.sourceSha,
+		version: receipt.version,
+		phase,
+		command: ["gh", "workflow", "run", workflow, "--repo", repository, "--ref", "main",
+			"-f", "command=deploy", "-f", `version=${receipt.version}`,
+			...(phase === "unchanged" ? [] : ["-f", `sdk_session_write_phase=${phase}`, "-f", `revision=${baseline}`])],
+	};
+}
+
+// The queue and Verify must describe the same adoption. Consult the phase before
+// ancestry so a newer Daily Gate cannot move an unfinished transition.
+export function productionReleaseDecision({ sourceSha, queue, receipt, candidate, contains, emergency }: DecisionInput) {
+	assert(sha.test(sourceSha), "expected the frozen candidate's full source SHA");
+	if (queue.active.length || queue.status === "running" || queue.status === "queued") return hold("production-busy");
+	if (queue.status === "chain-failed") return { action: "investigate", run: queue.failure?.run };
+	if (queue.deployed?.rollback && !emergency) return hold("rollback-paused");
+	if (queue.status !== "idle" || !receipt?.sdkSessionWrite || !receipt.sourceSha || !verifyAdoption(receipt, queue.deployed)) return hold("adoption-unproven");
+	const adopted = receipt.sdkSessionWrite;
+	if (adopted.phase === "compatibility" && receipt.sourceSha !== sourceSha)
+		return emergency ? hold("compatibility-target-changed")
+			: { action: "continue", sourceSha: receipt.sourceSha, version: receipt.version, revision: adopted.revision };
+	if (adopted.phase !== "compatibility" && contains(sourceSha, receipt.sourceSha))
+		return { action: "complete", sourceSha: receipt.sourceSha, version: receipt.version, revision: adopted.revision };
+	if (!candidate) return { action: "publication", sourceSha, ...(adopted.phase === "compatibility" && { version: receipt.version }) };
+	if (candidate.sourceSha !== sourceSha || !version.test(candidate.version) || !digest.test(candidate.sdkDigest ?? "") ||
+		!digest.test(candidate.workerDigest ?? "")) return hold("publication-unproven");
+	if (adopted.phase === "compatibility") {
+		if (candidate.version !== receipt.version || candidate.sdkDigest !== adopted.sdkDigest ||
+			candidate.workerDigest !== adopted.workerDigest || candidate.run !== receipt.publication?.runId ||
+			candidate.attempt !== receipt.publication?.attempt) return hold("compatibility-target-changed");
+		return deployment(candidate, "enabled", adopted.revision);
+	}
+	if (adopted.phase === "legacy" && adopted.dualAdmission && adopted.sdkDigest !== candidate.sdkDigest) {
+		if (!candidate.supportsCompatibility || candidate.workerDigest === adopted.workerDigest)
+			return hold("app-compatibility-unproven");
+		return deployment(candidate, "compatibility", adopted.revision);
+	}
+	return deployment(candidate);
+}
+
+function git(args: string[]) {
+	return execFileSync("git", ["--no-replace-objects", ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+}
+
+function contains(ancestor: string, descendant: string) {
+	const result = spawnSync("git", ["--no-replace-objects", "merge-base", "--is-ancestor", ancestor, descendant], { stdio: "ignore" });
+	assert(result.status === 0 || result.status === 1, "source ancestry unavailable");
+	return result.status === 0;
+}
+
+function supportsCompatibility(source: string) {
+	const checks = [
+		["deploy/ack/template-validation.mjs", "export { readSdkSessionWriteApprovalsV1 }"],
+		["deploy/ack/chart/templates/api.yaml", "AGENT_INFRA_SDK_SESSION_WRITE_PHASE"],
+		["deploy/ack/chart/templates/worker.yaml", "AGENT_INFRA_SDK_SESSION_WRITE_PHASE"],
+		["apps/platform-api/src/deployment-entry.ts", "await readSdkSessionWriteApprovalsV1("],
+		["apps/platform-worker/src/deployment-entry.ts", "await readSdkSessionWriteApprovalsV1("],
+	];
+	return checks.every(([file, code]) => {
+		try {
+			return git(["show", `${source}:${file}`]).includes(code);
+		} catch {
+			return false;
+		}
+	});
+}
+
+function successfulRun(runId: string | number, file: string, title: (run: any) => boolean, api: typeof github) {
+	assert(id.test(String(runId)), "invalid Actions run ID");
+	const run = api(`actions/runs/${runId}`);
+	assert(String(run.id) === String(runId) && run.repository?.full_name === repository &&
+		run.head_repository?.full_name === repository && run.head_branch === "main" &&
+		run.path?.split("@")[0] === `.github/workflows/${file}` &&
+		run.status === "completed" && run.conclusion === "success" && id.test(run.run_attempt) &&
+		title(run), "expected the latest successful production workflow attempt");
+	return run;
+}
+
+function observation(runId: string, write: Queue["settledWrite"], api: typeof github, artifacts: ReturnType<typeof previewArtifactReader>): Receipt | undefined {
+	if (!write || !runId) return;
+	const prior = successfulRun(write.run, workflow,
+		run => run.event === "workflow_dispatch" && run.display_title === `workflow_dispatch | deploy-production | ${write.command}`, api);
+	assert(prior.run_attempt === write.attempt, "production write attempt changed");
+	const verify = successfulRun(runId, workflow,
+		run => run.event === "workflow_dispatch" && run.display_title === "workflow_dispatch | deploy-production | verify", api);
+	assert(Date.parse(verify.run_started_at) > Date.parse(prior.updated_at), "Verify must read after the adopted production write");
+	const text = artifacts.read(verify.id, `deploy-plan-receipt-${verify.run_attempt}`, "deploy-receipt.json");
+	assert(text, "Verify receipt unavailable");
+	const receipt: Receipt = JSON.parse(text);
+	assert(receipt.run?.id === String(verify.id) && receipt.run.attempt === String(verify.run_attempt) &&
+		sha.test(verify.head_sha ?? "") && receipt.executor?.sha === verify.head_sha && receipt.executor?.dispatchSha === verify.head_sha,
+	"Verify receipt does not match its workflow attempt");
+	return receipt;
+}
+
+async function publication(sourceSha: string, mirrorId: string, api: typeof github, artifacts: ReturnType<typeof previewArtifactReader>, publicationPlan: typeof loadMirrorPublicationPlan): Promise<Candidate> {
+	const mirror = successfulRun(mirrorId, "mirror-images.yml", run =>
+		["workflow_run", "workflow_dispatch"].includes(run.event) &&
+		run.display_title?.startsWith(`${run.event} | mirror-images | main | `), api);
+	const jobs = completeListing(api(`actions/runs/${mirror.id}/attempts/${mirror.run_attempt}/jobs?per_page=100`,
+		["--paginate", "--slurp"]), "jobs", "mirror attempt jobs unavailable");
+	const manual = mirror.event === "workflow_dispatch";
+	const pattern = manual ? /^workflow_dispatch \| mirror-images \| main \| ([1-9]\d*) \| ([1-9]\d*)$/u
+		: /^mirror publication ([1-9]\d*) attempt ([1-9]\d*)$/u;
+	const matches = manual
+		? jobs.filter(job => job.conclusion === "success" && job.name === "mirror").map(() => pattern.exec(mirror.display_title))
+		: jobs.filter(job => job.conclusion === "success").map(job => pattern.exec(job.name)).filter(Boolean);
+	assert(matches.length === 1 && matches[0], "mirror publication job not proven");
+	const [, runId, attempt] = matches[0];
+	if (!manual) assert(mirror.display_title === `workflow_run | mirror-images | main | ${runId}`, "mirror source run mismatch");
+	const producer = api(`actions/runs/${runId}`);
+	const source = validatePublicationRun(producer, runId, attempt);
+	const tag = producer.head_branch;
+	assert(source === sourceSha && producer.head_sha === source && producer.event === "push" && version.test(tag) &&
+		git(["rev-parse", `refs/tags/${tag}^{commit}`]) === source, "candidate does not match the published tag");
+	const { plan } = await publicationPlan(runId, attempt, true);
+	const text = artifacts.read(mirror.id, `mirror-receipt-${mirror.run_attempt}`, "mirror-receipt.json");
+	assert(text, "mirror receipt unavailable");
+	const receipt = JSON.parse(text);
+	assert(plan.status === "planned" && plan.sourceSha === source && receipt.status === "passed" &&
+		receipt.sourceSha === source && !receipt.previewSlot && Array.isArray(receipt.images) &&
+		plan.images.every(image => receipt.images.some(result => result.name === image.name &&
+			result.digest === image.digest && ["copied", "present"].includes(result.status))), "candidate mirror receipt mismatch");
+	return { sourceSha: source, version: tag, sdkDigest: plan.images.find(image => image.name === "agent-runtime-codex")?.digest,
+		workerDigest: plan.images.find(image => image.name === "platform-worker")?.digest, run: Number(runId), attempt: Number(attempt),
+		supportsCompatibility: supportsCompatibility(source) };
+}
+
+function adoptedQueue(queue: Queue, receipt: Receipt | undefined): DecisionInput["queue"] {
+	const deployed: Deployed | undefined = queue.deployed ?? undefined;
+	if (!queue.settledWrite || !receipt?.sourceSha || !receipt.sdkSessionWrite || deployed?.revision ||
+		(deployed?.sourceSha && (deployed.sourceSha !== receipt.sourceSha || deployed.version !== (receipt.version ?? null)))) return queue;
+	// A new protected Verify can recover adoption evidence after an old Apply
+	// artifact expires. Queue order must still identify the successful deploy.
+	return { ...queue, deployed: { ...deployed, sourceSha: receipt.sourceSha,
+		version: receipt.version ?? null, revision: receipt.sdkSessionWrite.revision } };
+}
+
+export async function readProductionRelease(sourceSha: string, verifyRun: string, mirrorRun?: string, {
+	api = github, artifacts = previewArtifactReader(process.env, process.env.GH_TOKEN, tmpdir()),
+	queue = (): Queue => targetStatus("production", { api, receipts: artifacts }), publicationPlan = loadMirrorPublicationPlan, emergency = false,
+} = {}) {
+	assert(sha.test(sourceSha), "expected the frozen candidate's full source SHA");
+	const current = queue();
+	const input = { sourceSha, queue: current, contains, emergency };
+	if (current.status !== "idle" || current.active.length || (current.deployed?.rollback && !emergency))
+		return productionReleaseDecision(input);
+	const receipt = observation(verifyRun, current.settledWrite, api, artifacts);
+	const decision = productionReleaseDecision({ ...input, queue: adoptedQueue(current, receipt), receipt });
+	if (!mirrorRun || decision.action !== "publication") return decision;
+	const candidate = await publication(sourceSha, mirrorRun, api, artifacts, publicationPlan);
+	const latest = queue();
+	if (latest.status !== "idle" || latest.active.length)
+		return productionReleaseDecision({ ...input, queue: latest });
+	if (latest.settledWrite?.run !== current.settledWrite?.run || latest.settledWrite?.attempt !== current.settledWrite?.attempt ||
+		latest.deployed?.revision !== current.deployed?.revision) return hold("production-baseline-moved");
+	return productionReleaseDecision({ ...input, queue: adoptedQueue(latest, receipt), receipt, candidate });
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+	try {
+		const args = process.argv.slice(2);
+		const emergency = args[0] === "--emergency";
+		const [sourceSha, verifyRun, mirrorRun] = emergency ? args.slice(1) : args;
+		console.log(JSON.stringify(await readProductionRelease(sourceSha, verifyRun, mirrorRun, { emergency }), null, 2));
+	} catch (error) {
+		console.error(error instanceof assert.AssertionError ? error.message : "production release evidence unavailable");
+		process.exitCode = 1;
+	}
+}
