@@ -160,14 +160,12 @@ test("production installer renders the selected App Worker companion through Hel
 		).toString("base64"),
 	});
 	const renderer = join(environment, "scripts/render-values.mjs");
-	writeFileSync(
-		renderer,
-		`import {readFileSync} from 'node:fs';
+	const rendererSource = `import {readFileSync} from 'node:fs';
 const values = ${JSON.stringify(values)};
 const release = process.env.AGENT_INFRA_RELEASE_FILE;
 if (release) values.deploymentRelease = JSON.parse(readFileSync(release));
-process.stdout.write(JSON.stringify(values));\n`,
-	);
+process.stdout.write(JSON.stringify(values));\n`;
+	writeFileSync(renderer, rendererSource);
 
 	const render = (chart: string, generated: string, ...args: string[]) =>
 		spawnSync(
@@ -261,6 +259,78 @@ process.stdout.write(JSON.stringify(values));\n`,
 	assert.match(
 		Buffer.from(files["configuration.mjs"], "base64").toString(),
 		/export const automaticTemplatePublications=/u,
+	);
+	await t.test(
+		"production Worker network configuration loads the same from the rendered file and the deployment directory",
+		async (t) => {
+			t.after(() => writeFileSync(renderer, rendererSource));
+			const networkFile = "worker-network.mjs";
+			const capacityFile = "session-capacity.json";
+			const capacity = {
+				schemaVersion: 1,
+				modelEgress: [{ host: "model.fixture.invalid" }],
+				dnsEgress: { port: 53 },
+				workspaceSnapshotEgress: { port: 443 },
+			};
+			const network = [
+				"import sessionCapacity from './session-capacity.json' with { type: 'json' };",
+				"export const workloadInput = { policy: { modelEgress: sessionCapacity.modelEgress, dnsEgress: sessionCapacity.dnsEgress, workspaceSnapshotEgress: sessionCapacity.workspaceSnapshotEgress } };",
+				"",
+			].join("\n");
+			const deployment = join(root, "deployed-configuration");
+			const single = join(root, "single-network-file");
+			mkdirSync(deployment);
+			mkdirSync(single);
+			writeFileSync(join(deployment, networkFile), network);
+			writeFileSync(join(deployment, capacityFile), JSON.stringify(capacity));
+			writeFileSync(
+				renderer,
+				`process.stdout.write(${JSON.stringify(
+					JSON.stringify({
+						...values,
+						deploymentRelease,
+						configuration: {
+							...values.configuration,
+							worker: {
+								...values.configuration.worker,
+								[networkFile]: Buffer.from(network).toString("base64"),
+								[capacityFile]: Buffer.from(JSON.stringify(capacity)).toString(
+									"base64",
+								),
+							},
+						},
+					}),
+				)});\n`,
+			);
+			const projected = render(
+				installer.chart,
+				installer.renderValues(environment, []),
+			);
+			assert.equal(projected.status, 0, projected.stderr);
+			const projectedDocuments = parseAllDocuments(projected.stdout).map(
+				(doc) => doc.toJS(),
+			);
+			const projectedWorker = projectedDocuments.find(
+				(doc) =>
+					doc?.kind === "Deployment" &&
+					doc.metadata.name === "agent-infra-worker",
+			);
+			const projectedFiles = installer.cachePlanWorkerConfiguration(
+				projectedDocuments,
+				projectedWorker,
+				"agent-infra",
+			);
+			writeFileSync(
+				join(single, networkFile),
+				Buffer.from(projectedFiles[networkFile], "base64"),
+			);
+			const load = (directory: string) =>
+				import(pathToFileURL(join(directory, networkFile)).href);
+			assert.deepEqual(
+				(await load(single)).workloadInput,
+				(await load(deployment)).workloadInput,
+			);
+		},
 	);
 	assert.throws(
 		() => withoutSource.renderValues(environment, []),

@@ -36,6 +36,7 @@ import {
 	verifyPreviewClaudePaseoTarget,
 	verifyPreviewWorkers,
 } from "../deploy/ack/preview-verify.ts";
+import { productionPublicationWorkerValues } from "../deploy/ack/production-evaluation-input.ts";
 import {
 	readSingleAgentTemplateValidationInput,
 	templatePreflightValidationReceipt,
@@ -1065,6 +1066,166 @@ test("render refuses other slots' release, UID material, Registry path and manif
 	await assert.rejects(
 		renderPreviewValues(f.slot, f.release),
 		/PREVIEW_RENDER_PATH_INVALID/,
+	);
+});
+
+test("p1 renders the production Worker placement and gateway capabilities", async (t) => {
+	const f = fixture(t, "p1");
+	const host = "preview.fixture.invalid";
+	const workerSettings = {
+		agentWorkloadScheduling: { enabled: true, compute: "acs" },
+		sessionRuntimeScheduling: { enabled: true, compute: "acs" },
+		worker: { nativeMetadataGateway: { enabled: true } },
+	};
+	f.config("values-p1.yaml", { configuration: { enabled: true } });
+	f.config("values-generic-chart-p1.yaml", workerSettings);
+	f.config("environments/p1/certificate.json", {
+		publicOrigin: `https://${host}`,
+		ingress: {
+			enabled: true,
+			className: "nginx",
+			host,
+			tlsSecret: "preview-tls",
+		},
+		certificates: [
+			{
+				name: "preview-tls",
+				secretName: "preview-tls",
+				dnsNames: [host],
+				clusterIssuer: "fixture",
+			},
+		],
+	});
+	// The preview image context consumes the repository list, so keep its complete
+	// registry shape distinct from the production chart values.
+	f.setLane({
+		...f.lane,
+		productionHosts: ["production.fixture.invalid"],
+		standardTemplateRegistry: {
+			...f.lane.standardTemplateRegistry,
+			endpoint: "https://registry.example",
+			imageReferencePrefix: "registry.example",
+			authentication: {
+				realm: "https://registry.example/token",
+				service: "fixture",
+			},
+			credentialsSecretRef: {
+				name: "registry-reader",
+				key: "credentials.json",
+			},
+		},
+	});
+	const helm = (args, values) =>
+		execFileSync("helm", args, {
+			input: values && JSON.stringify(values),
+			encoding: "utf8",
+			stdio: ["pipe", "pipe", "pipe"],
+		});
+	const preview = await renderPreviewChart({
+		slot: f.slot,
+		release: f.release,
+		chart,
+		work: f.root,
+		ingressClassName: "nginx",
+		skillHubEnabled: false,
+		helm,
+		kube: () => JSON.stringify({ serverVersion: { gitVersion: "v1.36.0" } }),
+	});
+	const companion = "template-publication.mjs";
+	const selected = productionPublicationWorkerValues(
+		readFileSync(join(chart, "files", companion)),
+	);
+	const config = Buffer.from("export const fixture = 1;\n").toString("base64");
+	const productionValues = {
+		...workerSettings,
+		automaticTemplatePublication: {
+			enabled: true,
+			origin: "https://production.fixture.invalid",
+			publicationIds: { pi: "fixture-pi" },
+			secretRef: { name: "fixture-authority", key: "publications.json" },
+		},
+		configuration: {
+			enabled: true,
+			api: {
+				"configuration.mjs": config,
+				"template-validation-pi.json": Buffer.from(
+					JSON.stringify({
+						schemaVersion: 2,
+						candidate: {
+							templateId: "pi",
+							imageDigest: digest,
+							configurationRevision: "fixture",
+						},
+						adoption: { target: { installationId } },
+					}),
+				).toString("base64"),
+			},
+			worker: { "configuration.mjs": config, ...selected.configuration.worker },
+		},
+	};
+	const renderProduction = () =>
+		helm(
+			[
+				"template",
+				"agent-infra",
+				chart,
+				"-n",
+				"production-fixture",
+				"--kube-version",
+				"v1.36.0",
+				"-f",
+				"-",
+			],
+			productionValues,
+		);
+	const production = parseAllDocuments(renderProduction())
+		.map((doc) => doc.toJSON())
+		.filter(Boolean);
+	const workerEnv = (documents) => {
+		const worker = documents.find(
+			(doc) =>
+				doc.kind === "Deployment" && doc.metadata.name === "agent-infra-worker",
+		);
+		const container = worker.spec.template.spec.containers.find(
+			(item) => item.name === "platform-worker",
+		);
+		const env = Object.fromEntries(
+			container.env.map(({ name, value }) => [name, value]),
+		);
+		return {
+			agent: JSON.parse(env.AGENT_INFRA_AGENT_WORKLOAD_PLACEMENT),
+			session: JSON.parse(env.AGENT_INFRA_SESSION_RUNTIME_PLACEMENT),
+			nativeMetadataGateway:
+				env.PLATFORM_WORKER_NATIVE_METADATA_GATEWAY_ENABLED,
+		};
+	};
+	assert.deepEqual(workerEnv(preview.documents), {
+		agent: {
+			architecture: "amd64",
+			compute: "acs",
+			legacyUnplaced: "retain-until-lifecycle",
+		},
+		session: { architecture: "amd64", compute: "acs" },
+		nativeMetadataGateway: "true",
+	});
+	assert.deepEqual(workerEnv(preview.documents), workerEnv(production));
+	delete productionValues.configuration.worker[companion];
+	assert.throws(renderProduction, (error) =>
+		/automaticTemplatePublication requires the selected App Worker companion/u.test(
+			error.stderr,
+		),
+	);
+});
+
+test("preview keeps the Worker network bytes when the capacity import ends in CRLF", async (t) => {
+	const f = fixture(t, "p1");
+	const source =
+		"import sessionCapacity from './session-capacity.json' with { type: 'json' };\r\nexport { sessionCapacity };\r\n";
+	f.material("config/worker/worker-network.mjs", source);
+	const rendered = await renderPreviewValues(f.slot, f.release);
+	assert.equal(
+		rendered.values.configuration.worker["worker-network.mjs"],
+		Buffer.from(source).toString("base64"),
 	);
 });
 

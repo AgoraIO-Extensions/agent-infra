@@ -208,6 +208,31 @@ export function productionPublicationWorkerValues(bytes: Buffer | string) {
 	return { configuration: { worker: { [workerCompanion]: encoded } } };
 }
 
+export function inlineWorkerNetworkCapacity(network: string, readCapacity: () => unknown, invalid: string): string {
+	const capacityImport = "import sessionCapacity from './session-capacity.json' with { type: 'json' };";
+	if (!network.startsWith(capacityImport + "\n")) return network;
+	const capacity = readCapacity();
+	if (!object(capacity) || capacity.schemaVersion !== 1) throw new Error(invalid);
+	const { modelEgress, dnsEgress, workspaceSnapshotEgress } = capacity;
+	return "const sessionCapacity = " + JSON.stringify({ modelEgress, dnsEgress, workspaceSnapshotEgress }) +
+		";" + network.slice(capacityImport.length);
+}
+
+function productionWorkerNetwork(worker: Record<string, unknown>): boolean {
+	const file = "worker-network.mjs";
+	const encoded = worker[file];
+	if (typeof encoded !== "string") return false;
+	const network = Buffer.from(encoded, "base64").toString("utf8");
+	const projected = inlineWorkerNetworkCapacity(network, () => {
+		const capacity = worker["session-capacity.json"];
+		if (typeof capacity !== "string") throw new Error();
+		return JSON.parse(Buffer.from(capacity, "base64").toString("utf8"));
+	}, "DEPLOY_EVALUATION_INSTALLER_RENDER_FAILED");
+	if (projected === network) return false;
+	worker[file] = Buffer.from(projected).toString("base64");
+	return true;
+}
+
 function installerGit(root: string, ...args: string[]) {
 	const result = spawnSync("git", ["--no-optional-locks", "--no-replace-objects", "-C", root, ...args], {
 		timeout: 30_000, stdio: ["ignore", "pipe", "pipe"],
@@ -407,9 +432,9 @@ function renderProductionInstallationValues(root: string, args: readonly string[
 		if (app?.bytes?.length) {
 			if (!object(worker)) throw new Error();
 			Object.assign(worker, productionPublicationWorkerValues(app.bytes).configuration.worker);
-			return `${JSON.stringify(values)}\n`;
-		}
-		if (object(worker) && Object.hasOwn(worker, workerCompanion)) throw new Error();
+		} else if (object(worker) && Object.hasOwn(worker, workerCompanion)) throw new Error();
+		const networkProjected = object(worker) && productionWorkerNetwork(worker);
+		if (app?.bytes?.length || networkProjected) return `${JSON.stringify(values)}\n`;
 	} catch {
 		throw new Error("DEPLOY_EVALUATION_INSTALLER_RENDER_FAILED");
 	}
