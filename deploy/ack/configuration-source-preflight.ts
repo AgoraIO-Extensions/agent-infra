@@ -69,8 +69,13 @@ type RecoveryConfiguration = {
 const templateIds = ["codex", "claude", "opencode", "pi"] as const;
 const immutableDigest = /^sha256:[a-f0-9]{64}$/u;
 
+type WorkerTemplateBinding = {
+	templateId: string; imageDigest: string; imageRepository: string; driver: string; protocol: string; transport?: string;
+};
+
 /** Read the actual consumer's literal bindings without executing deployment configuration. */
-function templateDigests(configuration: string, component: "api" | "worker") {
+function templateDigests(configuration: string, component: "api" | "worker",
+	inspectCodexBinding?: (binding: WorkerTemplateBinding) => void) {
 	const invalid = "CONFIG_TEMPLATE_DIGEST_MISMATCH";
 	const { diagnostics } = ts.transpileModule(configuration, {
 		fileName: "configuration.mjs",
@@ -139,7 +144,9 @@ function templateDigests(configuration: string, component: "api" | "worker") {
 		protectedNames.set("Object", "root");
 	}
 
-	const property = (expression: ts.Expression, name: string, binding: boolean) => {
+	function property(expression: ts.Expression, name: string, binding: boolean): ts.ObjectLiteralElementLike;
+	function property(expression: ts.Expression, name: string, binding: boolean, required: false): ts.ObjectLiteralElementLike | undefined;
+	function property(expression: ts.Expression, name: string, binding: boolean, required = true) {
 		assert(ts.isObjectLiteralExpression(expression), invalid);
 		let match: ts.ObjectLiteralElementLike | undefined;
 		for (const entry of expression.properties) {
@@ -152,9 +159,9 @@ function templateDigests(configuration: string, component: "api" | "worker") {
 				match = entry;
 			}
 		}
-		assert(match, invalid);
+		if (required) assert(match, invalid);
 		return match;
-	};
+	}
 	const initializer = (entry: ts.ObjectLiteralElementLike) => {
 		assert(ts.isPropertyAssignment(entry) || ts.isShorthandPropertyAssignment(entry), invalid);
 		return ts.isPropertyAssignment(entry) ? entry.initializer : entry.name;
@@ -295,6 +302,22 @@ function templateDigests(configuration: string, component: "api" | "worker") {
 		assert(!values.has(digest.text), invalid);
 		values.add(digest.text);
 		digests.set(template.text, values);
+		if (inspectCodexBinding && template.text === "codex") {
+			const readText = (entry: ts.ObjectLiteralElementLike) => {
+				const value = resolve(initializer(entry), locals);
+				assert(ts.isStringLiteralLike(value), invalid);
+				return value.text;
+			};
+			const transport = property(binding, "transport", true, false);
+			assert(ts.isObjectLiteralExpression(binding) && binding.properties.length === (transport ? 6 : 5), invalid);
+			inspectCodexBinding({
+				templateId: template.text, imageDigest: digest.text,
+				imageRepository: readText(property(binding, "imageRepository", true)),
+				driver: readText(property(binding, "driver", true)),
+				protocol: readText(property(binding, "protocol", true)),
+				...(transport && { transport: readText(transport) }),
+			});
+		}
 	}
 	assertConfigurationBindingsReadOnly({
 		file, declarations, protectedNames, verifiedCalls, verifiedReturns, identityCalls, failureCode: invalid,
@@ -309,6 +332,12 @@ function templateDigests(configuration: string, component: "api" | "worker") {
 			].includes(node.operatorToken.kind)),
 	});
 	return digests;
+}
+
+export function readCodexWorkerTemplateBindings(configuration: string) {
+	const bindings: WorkerTemplateBinding[] = [];
+	templateDigests(configuration, "worker", binding => bindings.push(binding));
+	return bindings;
 }
 
 /** Change only the checked module's Codex digest and the two readiness bindings. */
