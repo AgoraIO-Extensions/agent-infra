@@ -22,6 +22,27 @@ type Gate = Record<(typeof gateFields)[number], number | null>;
 type GateObservation = { sentAt: number; finishedAt: number; status: number; gate?: Gate; completed?: boolean };
 export class HistoricalReadbackUnavailable extends Error {}
 
+function receiverTime(value: unknown) {
+	if (typeof value !== "string") return;
+	const parts = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?Z$/u.exec(value);
+	if (!parts) return;
+	const seconds = Date.parse(parts[1]! + "Z");
+	if (!Number.isFinite(seconds) || new Date(seconds).toISOString().slice(0, 19) !== parts[1]) return;
+	const fraction = parts[2] ?? "";
+	const start = BigInt(seconds) * 1_000_000n + BigInt(fraction.padEnd(9, "0"));
+	// A timestamp identifies a bucket of its stated precision, not an exact instant.
+	return { start, end: start + 10n ** BigInt(9 - fraction.length) };
+}
+
+function insideDecision(decision: { receivedAt: unknown; finishedAt: unknown }, operation: { startedAt: unknown; finishedAt: unknown }) {
+	const received = receiverTime(decision.receivedAt);
+	const started = receiverTime(operation.startedAt);
+	const finished = receiverTime(operation.finishedAt);
+	const responded = receiverTime(decision.finishedAt);
+	return received && started && finished && responded &&
+		received.end <= started.start && started.end <= finished.start && finished.end <= responded.start;
+}
+
 /** Validate independently retained original sender, receiver and downstream records. */
 export async function confirmHistoricalOrdinaryReadbacks(
 	value: unknown, windows: ReadbackWindow[],
@@ -88,8 +109,21 @@ export async function confirmHistoricalOrdinaryReadbacks(
 			assert(domains && children.length === domains.length && domains.every(domain => children.filter(operation =>
 				operation.domain === domain && validId(operation.id) && operation.installation === installation &&
 				["completed", "rejected", "cancelled"].includes(operation.state) &&
-				ordered(decision.receivedAt, operation.startedAt) && ordered(operation.startedAt, operation.finishedAt) &&
-				ordered(operation.finishedAt, decision.finishedAt)).length === 1), "original downstream read has no terminal record");
+				insideDecision(decision, operation)).length === 1), "original downstream read has no terminal record");
+			if (decision.stage === "gate") {
+				const workers = children.find(operation => operation.domain === "workers");
+				// The protected reader must preserve the original receiver's observations of its
+				// own phase transitions on a common time basis. The independently correlated
+				// child records must report their endpoints on that basis, with terminal proof.
+				const { workerReturnedAt, platformStartedAt, directoryStartedAt } = decision.receiverTimeline ?? {};
+				const workerReturn = receiverTime(workerReturnedAt);
+				assert(workers.state === "completed" && workers.finishedAt === workerReturnedAt && workerReturn &&
+					[["platform", platformStartedAt], ["directory", directoryStartedAt]].every(([domain, startedAt]) => {
+						const operation = children.find(child => child.domain === domain);
+						const start = receiverTime(startedAt);
+						return operation.startedAt === startedAt && start && workerReturn.end <= start.start;
+					}), "original ordinary gate phase order is unproven");
+			}
 			const observations = gates.get(submission.scopeId) ?? [];
 			let gate: Gate | undefined;
 			if (decision.status === 200) {

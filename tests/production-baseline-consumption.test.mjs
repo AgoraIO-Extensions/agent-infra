@@ -770,7 +770,12 @@ test("receiver decisions and downstream completion must independently match ever
 		status: 200,
 		stage: "gate",
 		gate: { ...outerSuccess.gate, directoryMigrationTime: null },
-		finishedAt: "2026-12-15T12:20:24Z",
+		finishedAt: "2026-12-15T12:20:27Z",
+		receiverTimeline: {
+			workerReturnedAt: "2026-12-15T12:20:25.000Z",
+			platformStartedAt: "2026-12-15T12:20:25.100Z",
+			directoryStartedAt: "2026-12-15T12:20:25.200Z",
+		},
 	};
 	const companionChallenge = "challenge-companion";
 	receiver200WithUnknownDirectory.submissions.push(
@@ -802,18 +807,159 @@ test("receiver decisions and downstream completion must independently match ever
 			challenge: companionChallenge,
 		},
 	);
-	for (const domain of ["workers", "platform", "directory"]) {
+	for (const [domain, startedAt, finishedAt] of [
+		[
+			"workers",
+			"2026-12-15T12:20:23.100Z",
+			companion.receiverTimeline.workerReturnedAt,
+		],
+		[
+			"platform",
+			companion.receiverTimeline.platformStartedAt,
+			"2026-12-15T12:20:26.200Z",
+		],
+		[
+			"directory",
+			companion.receiverTimeline.directoryStartedAt,
+			"2026-12-15T12:20:26Z",
+		],
+	]) {
 		receiver200WithUnknownDirectory.operations.push({
-			id: `${domain}-companion`,
+			id: domain + "-companion",
 			domain,
 			request: companion.request,
 			installation: snapshot.installationId,
-			startedAt: "2026-12-15T12:20:22Z",
-			finishedAt: "2026-12-15T12:20:23Z",
+			startedAt,
+			finishedAt,
 			state: domain === "directory" ? "rejected" : "completed",
 		});
 	}
+
 	assert.equal((await read(receiver200WithUnknownDirectory)).length, 3);
+	const altered = (change) => {
+		const clone = structuredClone(receiver200WithUnknownDirectory);
+		const decision = clone.decisions.find(
+			(row) => row.request === companion.request,
+		);
+		const operation = (domain) =>
+			clone.operations.find(
+				(row) => row.request === decision.request && row.domain === domain,
+			);
+		const boundary = (domain, timestamp) => {
+			const field =
+				domain === "workers" ? "workerReturnedAt" : domain + "StartedAt";
+			decision.receiverTimeline[field] = timestamp;
+			operation(domain)[domain === "workers" ? "finishedAt" : "startedAt"] =
+				timestamp;
+		};
+		change({ clone, decision, operation, boundary });
+		return clone;
+	};
+	for (const status of [200, 503]) {
+		for (const domain of ["directory", "platform"])
+			await assert.rejects(
+				() =>
+					read(
+						altered(({ decision, boundary }) => {
+							decision.status = status;
+							boundary(domain, "2026-12-15T12:20:24.900Z");
+						}),
+					),
+				/ordinary gate phase order/u,
+			);
+		for (const state of ["rejected", "cancelled"])
+			await assert.rejects(
+				() =>
+					read(
+						altered(({ decision, operation }) => {
+							decision.status = status;
+							operation("workers").state = state;
+						}),
+					),
+				/ordinary gate phase order/u,
+			);
+	}
+	for (const change of [
+		({ clone, decision }) => {
+			clone.submissions.find(
+				(row) => row.request === decision.request,
+			).receiverTimeline = decision.receiverTimeline;
+			delete decision.receiverTimeline;
+		},
+		({ decision }) => {
+			delete decision.receiverTimeline.directoryStartedAt;
+		},
+		({ operation }) => {
+			operation("directory").startedAt = "2026-12-15T12:20:25.300Z";
+		},
+		({ boundary }) => {
+			boundary("directory", "2026-12-15T12:20:25.000Z");
+		},
+		({ boundary }) => {
+			boundary("workers", "2026-12-15T12:20:25Z");
+		},
+		({ boundary }) => {
+			boundary("workers", "2026-12-15T12:20:25.000100002Z");
+			boundary("directory", "2026-12-15T12:20:25.000100001Z");
+		},
+	])
+		await assert.rejects(
+			() => read(altered(change)),
+			/ordinary gate phase order/u,
+		);
+	for (const change of [
+		({ boundary }) => {
+			boundary("directory", "2026-12-15T13:20:25.200+01:00");
+		},
+		({ boundary, operation }) => {
+			boundary("directory", "2026-12-15T12:20:25.400901Z");
+			operation("directory").finishedAt = "2026-12-15T12:20:25.400899Z";
+		},
+		({ decision, operation }) => {
+			decision.receivedAt = "2026-12-15T12:20:22.000100002Z";
+			operation("workers").startedAt = "2026-12-15T12:20:22.000100001Z";
+		},
+		({ decision, operation }) => {
+			decision.finishedAt = "2026-12-15T12:20:26.200100001Z";
+			operation("platform").finishedAt = "2026-12-15T12:20:26.200100002Z";
+		},
+	])
+		await assert.rejects(() => read(altered(change)), /no terminal record/u);
+	const precise = altered(({ clone, decision, operation, boundary }) => {
+		decision.status = 503;
+		boundary("workers", "2026-12-15T12:20:25.000100001Z");
+		boundary("directory", "2026-12-15T12:20:25.000100002Z");
+		operation("platform").finishedAt = "2026-12-15T12:20:25.900Z";
+		clone.operations.reverse();
+	});
+	assert.equal((await read(precise)).length, 3);
+	const retry = altered(({ clone, decision }) => {
+		const request = "redeem-wrong-pod";
+		const pod = "other-receiver-pod";
+		const sender = clone.submissions.find(
+			(row) => row.request === decision.request,
+		);
+		clone.submissions.splice(clone.submissions.indexOf(sender), 0, {
+			...sender,
+			request,
+			pod,
+			sentAt: "2026-12-15T12:20:18.000Z",
+		});
+		clone.decisions.push({
+			...decision,
+			request,
+			pod,
+			status: 421,
+			stage: "before-binding",
+			receivedAt: "2026-12-15T12:20:18.100Z",
+			finishedAt: "2026-12-15T12:20:18.200Z",
+		});
+	});
+	await assert.rejects(
+		() => read(retry),
+		/not bound to its receiver challenge/u,
+	);
+
 	for (const changed of [
 		(records) => {
 			records.submissions[1].sentAt = "2026-12-15T07:47:59Z";

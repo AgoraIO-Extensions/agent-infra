@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
 	baselineObject,
@@ -174,11 +174,58 @@ fixture.jobs.set(runId, [
 		head_sha: dispatch,
 	},
 ]);
-await runProtectedBaselineConfirmation({
+const withChangedFirstGate = (change) => ({
 	...common,
-	phase: "plan",
-	receipt: plan,
+	readRedemptions: () => {
+		const records = common.readRedemptions();
+		const first = records.decisions.find(
+			(decision) => decision.run === 49489674128 && decision.stage === "gate",
+		);
+		const at = (ms) =>
+			new Date(Date.parse(first.receivedAt) + ms).toISOString();
+		const child = (domain) =>
+			records.operations.find(
+				(operation) =>
+					operation.request === first.request && operation.domain === domain,
+			);
+		change(child, at);
+		first.receiverTimeline = {
+			workerReturnedAt: child("workers").finishedAt,
+			platformStartedAt: child("platform").startedAt,
+			directoryStartedAt: child("directory").startedAt,
+		};
+		return records;
+	},
 });
+const badOrder = withChangedFirstGate((child, at) => {
+	Object.assign(child("workers"), {
+		startedAt: at(500),
+		finishedAt: at(1500),
+	});
+	Object.assign(child("directory"), {
+		startedAt: at(1),
+		finishedAt: at(250),
+	});
+});
+const reversedChild = withChangedFirstGate((child, at) => {
+	const stamp = (part) => at(3_400).replace(".400Z", "." + part + "Z");
+	Object.assign(child("directory"), {
+		startedAt: stamp("400901"),
+		finishedAt: stamp("400899"),
+	});
+});
+const confirmPlan = (input, draft) =>
+	runProtectedBaselineConfirmation({
+		...input,
+		phase: "plan",
+		receipt: draft,
+	});
+await assert.rejects(
+	confirmPlan(badOrder, receipt("plan")),
+	/ordinary gate phase order/u,
+);
+assert.equal(existsSync(join(root, "patch-submissions")), false);
+await confirmPlan(common, plan);
 assert.ok(
 	plan.baselinePlan,
 	"the real Plan path must freeze the verified baseline",
@@ -279,6 +326,8 @@ const nativeJobChange = (selectedRun, jobName, transform) => ({
 	},
 });
 for (const [invalid, message] of [
+	[badOrder, /ordinary gate phase order/u],
+	[reversedChild, /no terminal record/u],
 	[
 		nativeJobChange(runId, "Approve", (job) => ({ ...job, id: undefined })),
 		/Apply approval unbound/u,
@@ -403,6 +452,7 @@ for (const [invalid, message] of [
 		message,
 	);
 	assert.equal(object().marker, undefined);
+	assert.equal(existsSync(join(root, "patch-submissions")), false);
 	assert.equal(
 		readAudit().filter((event) =>
 			event.requestURI.includes("fieldManager=production-baseline"),
@@ -537,6 +587,7 @@ const consumed = await runProtectedBaselineConfirmation({
 });
 assert.equal(apply.baselineConsumption.state, "consumed");
 assert.deepEqual(consumed, object());
+assert.equal(readFileSync(join(root, "patch-submissions"), "utf8"), "PATCH\n");
 await assert.rejects(
 	runProtectedBaselineConfirmation({
 		...common,

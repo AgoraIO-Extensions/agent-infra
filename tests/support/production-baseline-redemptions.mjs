@@ -59,6 +59,9 @@ export function historicalRedemptionFixture(archives, installation) {
 		const before = Date.parse(times.get(run)) + (verified ? 0 : 20_000);
 		const timestamp = (second) =>
 			new Date(before + second * 1000).toISOString();
+		const workerReturnedAt = timestamp(8);
+		const platformStartedAt = timestamp(8.1);
+		const directoryStartedAt = timestamp(8.2);
 		const scope = {
 			run,
 			attempt: 1,
@@ -99,6 +102,11 @@ export function historicalRedemptionFixture(archives, installation) {
 				status: verified ? 200 : 403,
 				stage: verified ? "gate" : "before-binding",
 				...(verified && {
+					receiverTimeline: {
+						workerReturnedAt,
+						platformStartedAt,
+						directoryStartedAt,
+					},
 					gate: {
 						platformMigrationTime: 5,
 						directoryMigrationTime: 7,
@@ -110,14 +118,20 @@ export function historicalRedemptionFixture(archives, installation) {
 				challenge,
 			},
 		);
-		for (const domain of verified ? ["workers", "platform", "directory"] : []) {
+		for (const [domain, startedAt, finishedAt] of verified
+			? [
+					["workers", timestamp(5.1), workerReturnedAt],
+					["platform", platformStartedAt, timestamp(9.2)],
+					["directory", directoryStartedAt, timestamp(9)],
+				]
+			: []) {
 			operations.push({
 				id: `${domain}-${archive.id}`,
 				domain,
 				request: redemption,
 				installation,
-				startedAt: timestamp(6),
-				finishedAt: timestamp(9),
+				startedAt,
+				finishedAt,
 				state: "completed",
 			});
 		}
