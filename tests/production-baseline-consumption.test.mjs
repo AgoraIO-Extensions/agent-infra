@@ -5,7 +5,6 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { ordinaryReadbackScopeNameV1 } from "../packages/contracts/src/pilot/ordinary-production-readback.ts";
 import { confirmHistoricalOrdinaryReadbacks } from "../deploy/ack/historical-ordinary-readback-records.ts";
 import {
 	baselineDigest,
@@ -14,6 +13,7 @@ import {
 	readBaselineConsumption,
 } from "../deploy/ack/production-baseline-confirmation.ts";
 import { historicalApplySteps } from "../deploy/release/production-baseline-history.ts";
+import { ordinaryReadbackScopeNameV1 } from "../packages/contracts/src/pilot/ordinary-production-readback.ts";
 import { actionsFixture } from "./support/production-baseline-actions.mjs";
 import {
 	audit,
