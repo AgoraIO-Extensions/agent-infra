@@ -1475,6 +1475,67 @@ export function addNotice(
 	});
 }
 
+export const DELIVERY_NOTICE_PREFIX = "resolved-delivery:";
+
+function deliveryNoticeText(key, issues) {
+	const event = key.slice(DELIVERY_NOTICE_PREFIX.length);
+	const at = event.indexOf(":");
+	const kind = event.slice(0, at);
+	const target = event.slice(at + 1);
+	const conclusion = {
+		issue: `Issue #${target} 已关闭`,
+		pr: `PR #${target} 已合入`,
+		blocker: `卡点 ${target} 已解除`,
+	}[kind];
+	if (!conclusion) throw new Error("STATE_DELIVERY_NOTICE_INVALID");
+	const waiting = issues.map((issue) => `#${issue}`).join("、");
+	return `交付接续：${conclusion}。本会话负责的 ${waiting} 在等它。按当前 goal 回读原生依赖及在途状态，再计算可推进批次。`;
+}
+
+// Both producers supply freshly matched live Issues and newly due Issues.
+// The hook can consume a notice between rounds, so only its still-unread
+// Issues may carry forward. Reconciliation alone never creates a notice.
+export function reconcileDeliveryNotice(
+	session,
+	key,
+	{ live, due = [], expiresAt, dir = stateDir(), now = new Date() },
+) {
+	const path = noticePath(dir, session);
+	if (!due.length && !existsSync(path)) return;
+	ensureDir(join(dir, "notices"));
+	withLock(dir, `notices-${session}`, () => {
+		const notices = readJson(path, []).filter(current(now));
+		const previous = notices.find((item) => item.key === key);
+		const issues = [
+			...new Set([
+				...(previous?.issues ?? []).filter(
+					(issue) => !live || live.includes(issue),
+				),
+				...due,
+			]),
+		].sort((a, b) => a - b);
+		if (
+			!due.length &&
+			(!previous || JSON.stringify(previous.issues) === JSON.stringify(issues))
+		)
+			return;
+		const next = notices.filter((item) => item.key !== key);
+		if (issues.length) {
+			const text = deliveryNoticeText(key, issues);
+			assertRedacted(text);
+			next.push({
+				key,
+				state: "resolved",
+				text,
+				issues,
+				at: due.length ? utcNow(now) : previous.at,
+				expiresAt: due.length ? expiresAt : previous.expiresAt,
+			});
+		}
+		writeAtomic(path, `${JSON.stringify(next, null, 2)}\n`);
+	});
+}
+
 const current = (now) => (item) =>
 	!item.expiresAt || Date.parse(item.expiresAt) > now.getTime();
 
@@ -1548,6 +1609,19 @@ export function moveNotices(
 			for (const item of moving) {
 				if (sentBy(item, session)) continue;
 				const { key, state, text, expiresAt } = item;
+				if (key.startsWith(DELIVERY_NOTICE_PREFIX)) {
+					const currentOwners = readOwners({ dir });
+					const due = item.issues.filter(
+						(issue) =>
+							currentOwners[issue]?.session === session &&
+							(!issues || issues.includes(issue)),
+					);
+					if (due.length) {
+						reconcileDeliveryNotice(session, key, { dir, now, expiresAt, due });
+						handed.add(item);
+					}
+					continue;
+				}
 				addNotice(
 					session,
 					{ key, state, text, expiresAt, issues: item.issues },
@@ -1564,7 +1638,17 @@ export function moveNotices(
 						to.some((session) => sentBy(item, session)),
 				)
 			: [];
-		writeAtomic(path, `${JSON.stringify(kept, null, 2)}\n`);
+		const remaining = kept.map((item) => {
+			if (!handed.has(item) || !item.key.startsWith(DELIVERY_NOTICE_PREFIX))
+				return item;
+			const waiting = item.issues.filter((issue) => !issues.includes(issue));
+			return {
+				...item,
+				issues: waiting,
+				text: deliveryNoticeText(item.key, waiting),
+			};
+		});
+		writeAtomic(path, `${JSON.stringify(remaining, null, 2)}\n`);
 		return handed.size;
 	});
 }

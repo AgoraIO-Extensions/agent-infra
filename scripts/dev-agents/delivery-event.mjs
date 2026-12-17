@@ -160,9 +160,16 @@ export function deliveryEvent(
 		if (!release) return { ...report, status: "busy" };
 		const blockers = listBlockers({ dir });
 		const contenders = blockers.filter(matches);
+		if (!contenders.length) return report;
+		const prior = blockers.filter(
+			(record) =>
+				record.status === "resolved" && record.resolutionEvent === event.id,
+		);
 		const local = readOwners({ dir });
 		const waiters = [
-			...new Set(contenders.flatMap((record) => record.waiting ?? [])),
+			...new Set(
+				[...contenders, ...prior].flatMap((record) => record.waiting ?? []),
+			),
 		];
 		if (!waiters.some((issue) => local[issue]?.session)) return report;
 
@@ -231,16 +238,42 @@ export function deliveryEvent(
 				records.push(resolved);
 				for (const issue of open) verifiedOwners[issue] = current[issue];
 			}
+			const options = { owners: verifiedOwners, sessionStatus: status, now };
 			const { due } = wakeNotices(records, [], {
-				owners: verifiedOwners,
-				sessionStatus: status,
+				...options,
 				woken: readWakeReceipts(dir),
-				now,
+			});
+
+			const liveOwners = { ...verifiedOwners };
+			for (const record of prior) {
+				for (const issue of record.waiting ?? []) {
+					const read = claims.get(issue);
+					const session = local[issue]?.session;
+					if (
+						!session ||
+						current[issue]?.session !== session ||
+						current[issue]?.since !== local[issue]?.since ||
+						read?.open === false ||
+						(read?.complete && read.claim !== session)
+					)
+						continue;
+					liveOwners[issue] = current[issue];
+				}
+			}
+			const priorRecords = new Map(
+				prior.map((record) => [record.key, JSON.stringify(record)]),
+			);
+			const currentPrior = listBlockers({ dir }).filter(
+				(record) => priorRecords.get(record.key) === JSON.stringify(record),
+			);
+			const { liveDelivery } = wakeNotices([...records, ...currentPrior], [], {
+				...options,
+				owners: liveOwners,
 			});
 			return {
 				count: records.length,
 				...(due.length
-					? writeWakeNotices(due, { dir, now, dryRun })
+					? writeWakeNotices(due, { dir, now, dryRun, liveDelivery })
 					: { woken: [], errors: [] }),
 			};
 		};

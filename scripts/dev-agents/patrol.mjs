@@ -57,6 +57,7 @@ import {
 	codexQueue,
 	codexQueued,
 	codexSessions,
+	DELIVERY_NOTICE_PREFIX,
 	dropNotices,
 	LEASE_HOURS,
 	lastTurnAt,
@@ -71,6 +72,7 @@ import {
 	productionBlockerCanResolve,
 	readLeases,
 	readOwners,
+	reconcileDeliveryNotice,
 	reconcileOwners,
 	sessionBlocked,
 	sessionInTurn,
@@ -636,12 +638,14 @@ export function wakeNotices(blockers, unclassified, options) {
 			notice: `check-${item.key}`,
 		})),
 	];
+	// A resolution remains live while the owner is active too. Its hook
+	// may not have consumed the notice yet.
+	const live = notices({}, () => undefined);
 	return {
 		due: notices(options.woken ?? {}, options.lastActive),
-		// A resolution stays told to a session active since: it was written
-		// while the session was stopped, and the session may not have read it.
-		live: notices({}, () => undefined).map(
-			(item) => `${item.session}|${item.notice}`,
+		live: live.map((item) => `${item.session}|${item.notice}`),
+		liveDelivery: live.filter((item) =>
+			item.notice.startsWith(DELIVERY_NOTICE_PREFIX),
 		),
 	};
 }
@@ -1046,7 +1050,18 @@ export function evaluate(snapshot, now = new Date()) {
 	const resolutions = [];
 	// Each resolution names the registration it was about, so one declared
 	// again before it is written keeps its new condition (updateBlocker).
-	const resolve = (record, conclusion, successStartedAt) =>
+	const resolve = (record, conclusion, successStartedAt) => {
+		const wait = record.wait;
+		let resolutionEvent;
+		if (wait?.kind === "issue") resolutionEvent = `issue:${wait.issue}`;
+		else if (wait?.kind === "blocker") {
+			const upstream = snapshot.blockers?.find((item) => item.key === wait.key);
+			if (["issue", "pr", "blocker"].includes(upstream?.wait?.kind))
+				resolutionEvent = `blocker:${wait.key}`;
+		} else if (/^巡检：PR(?: #\d+)? 已 MERGED$/.test(conclusion)) {
+			const pr = wait?.pr ?? pullNumber(record.key);
+			if (pr) resolutionEvent = `pr:${pr}`;
+		}
 		resolutions.push({
 			key: record.key,
 			conclusion,
@@ -1054,7 +1069,9 @@ export function evaluate(snapshot, now = new Date()) {
 			wait: record.wait,
 			registration: record.registration,
 			successStartedAt,
+			...(resolutionEvent && { resolutionEvent }),
 		});
+	};
 	// A `pr-<n>` blocker on an open Agent PR joins that PR's one finding.
 	const pullBlockers = new Map(
 		(snapshot.blockers ?? [])
@@ -1451,25 +1468,26 @@ function resolutionNotices(blockers, options) {
 	for (const item of wakeups(blockers, options)) {
 		const record = records.get(item.key);
 		const event = record.resolutionEvent;
+		if (event && options.deliveryOwner) {
+			item.issues = item.issues.filter((issue) =>
+				options.deliveryOwner(issue, item.session),
+			);
+			if (!item.issues.length) continue;
+		}
 		const notice = event
-			? `resolved-delivery:${event}`
+			? `${DELIVERY_NOTICE_PREFIX}${event}`
 			: `resolved-${item.key}`;
 		const identity = `${item.session}|${notice}`;
 		const existing = notices.get(identity);
 		if (existing) {
 			existing.issues = [...new Set([...existing.issues, ...item.issues])];
 			existing.receiptIds.push(item.id);
-			existing.text = deliveryResolutionText(
-				record.conclusion,
-				existing.issues,
-			);
 		} else {
 			notices.set(identity, {
 				...item,
 				kind: "resolved",
 				notice,
 				...(event && {
-					text: deliveryResolutionText(record.conclusion, item.issues),
 					receiptIds: [item.id],
 				}),
 			});
@@ -1478,22 +1496,19 @@ function resolutionNotices(blockers, options) {
 	return [...notices.values()];
 }
 
-function deliveryResolutionText(conclusion, issues) {
-	return `交付接续：${conclusion}。本会话负责的 ${issueList(issues)} 在等它。按当前 goal 回读原生依赖及在途状态，再计算可推进批次。`;
-}
-
 // withResolutions() shows blockers as a round's resolutions would leave them,
 // for a dry run that does not write them.
 export function withResolutions(blockers, resolutions, now) {
-	const resolved = new Map(
-		resolutions.map((item) => [item.key, item.conclusion]),
-	);
+	const resolved = new Map(resolutions.map((item) => [item.key, item]));
 	return blockers.map((record) =>
 		resolved.has(record.key)
 			? {
 					...record,
 					status: "resolved",
-					conclusion: resolved.get(record.key),
+					conclusion: resolved.get(record.key).conclusion,
+					...(resolved.get(record.key).resolutionEvent && {
+						resolutionEvent: resolved.get(record.key).resolutionEvent,
+					}),
 					updatedAt: utcNow(now),
 				}
 			: record,
@@ -1541,16 +1556,44 @@ export function wake(
 	return { woken: list(sent), errors };
 }
 
-export function writeWakeNotices(due, { dir, now, dryRun }) {
+export function writeWakeNotices(due, { dir, now, dryRun, liveDelivery = [] }) {
+	const id = (item) => `${item.session}|${item.notice}`;
+	const live = new Map(liveDelivery.map((item) => [id(item), item]));
+	const refreshed = new Set(due.map(id));
+	const refreshErrors = [];
+	if (!dryRun) {
+		for (const item of liveDelivery) {
+			if (refreshed.has(id(item))) continue;
+			try {
+				reconcileDeliveryNotice(item.session, item.notice, {
+					live: item.issues,
+					dir,
+					now,
+				});
+			} catch (error) {
+				refreshErrors.push(`refresh ${item.notice}: ${error.message}`);
+			}
+		}
+	}
 	const expiresAt = utcNow(
 		new Date(now.getTime() + NOTIFY_TTL_HOURS * 3_600_000),
 	);
-	return wake(due, {
+	const result = wake(due, {
 		dir,
 		now,
 		dryRun,
 		run: (session, text, item) => {
 			try {
+				if (item.notice.startsWith(DELIVERY_NOTICE_PREFIX)) {
+					reconcileDeliveryNotice(session, item.notice, {
+						dir,
+						now,
+						expiresAt,
+						due: item.issues,
+						live: live.get(id(item))?.issues ?? item.issues,
+					});
+					return true;
+				}
 				addNotice(
 					session,
 					{
@@ -1568,6 +1611,7 @@ export function writeWakeNotices(due, { dir, now, dryRun }) {
 			}
 		},
 	});
+	return { ...result, errors: [...refreshErrors, ...result.errors] };
 }
 
 // takeoverPrompt() is the first message of the replacement thread: who it
@@ -2998,6 +3042,7 @@ export async function patrol({
 						updateBlocker(item.key, {
 							status: "resolved",
 							conclusion: item.conclusion,
+							resolutionEvent: item.resolutionEvent,
 							expect: {
 								updatedAt: item.updatedAt,
 								wait: item.wait,
@@ -3022,6 +3067,10 @@ export async function patrol({
 				owners: snapshot.owners,
 				sessionStatus: status,
 				lastActive: snapshot.lastActive,
+				deliveryOwner: (issue, session) => {
+					const read = claims.get(issue);
+					return !read?.complete || read.claim === session;
+				},
 				woken: readWakeReceipts(dir),
 				now,
 			});
@@ -3090,7 +3139,12 @@ export async function patrol({
 				wakeErrors.push(`wake → ${session}: ${result.reason}`);
 		};
 		// A persisted notice counts as sent even when waking its owner fails.
-		const timedWrites = writeWakeNotices(timed.due, { dir, now, dryRun });
+		const timedWrites = writeWakeNotices(timed.due, {
+			dir,
+			now,
+			dryRun,
+			liveDelivery: timed.liveDelivery,
+		});
 		const toWake = new Set(timedWrites.woken.map((item) => item.session));
 
 		for (const item of delivery.written ?? [])

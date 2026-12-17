@@ -84,7 +84,15 @@ description: 推进一个 Issue 或一张地图到合入、部署与验收，或
    按下方「接续已确认的交付事件」处理已核实的合入或关闭。
    reviewer 第 2 轮后仍不通过时，主会话自己决定：剩余问题在本 Issue 的 AC 内就再派 implementer 修；PR 过大时按第 6 步
    拆出子 Issue，本 PR 缩到已通过的部分。只有需要改 AC 或产品范围时才问用户。
-   在等本会话负责的 PR 的必需检查时不必登记卡点，结束本轮即可：检查在本会话最后一次 hook 之后结束时，巡检把结果通知本会话。
+   在等本会话负责的 PR 必需检查时，还有并行工作且本机 `gh` 支持订阅，可以在当前回合订阅一次检查或提交变化。
+   先启动订阅再回读，收到事件后按 PR 当前完整 head 核对必需检查。检查结果以回读为准。
+
+   ```bash
+   gh event listen --resource '<本仓库 PR 完整 URL>' --timeout 10m \
+     --event com.github.pull_request.check_suite.status.changed.v1,com.github.pull_request.head.changed.v1
+   ```
+
+   不支持订阅、订阅超时或只剩等待时，结束本轮即可。检查在本会话最后一次 hook 之后结束时，巡检把结果通知本会话。
    在等部署或其他运行结果时，按第 5 步登记卡点后结束本轮，不在 goal 回合里轮询；条件满足时巡检叫回本会话。
 3. 第 2 步算不出 frontier 时：有待关闭地图或入口地图的子 Issue 全部关闭，进入第 7 步；入口是单个 Issue 且已关闭，
    回读关闭后执行接续命令，更新本机 Orca 卡片，再汇报结束。其余进入第 5 步。

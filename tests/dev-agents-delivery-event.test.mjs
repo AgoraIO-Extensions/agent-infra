@@ -103,7 +103,7 @@ test("only a verified same-repository merge resumes a PR wait", (t) => {
 	assert.equal(report.notices, 1);
 	assert.deepEqual(
 		h.read(OWNER).map((notice) => notice.issues),
-		[[43, 42]],
+		[[42, 43]],
 	);
 	assert.equal(h.blocker("pr-51").status, "resolved");
 	assert.equal(h.wakes(OWNER).length, 1);
@@ -352,4 +352,114 @@ test("a merge preserves contradictory built-in PR registrations", (t) => {
 	}
 	assert.deepEqual(h.notices(OWNER), []);
 	assert.deepEqual(h.wakes(OWNER), []);
+});
+
+test("patrol and the entry share one notification for separate waits on the same event", async (t) => {
+	const h = setup(t);
+	h.wait("issue-dependency-42", 42);
+	h.wait("issue-dependency-43", 43);
+	const read = h.github.issues;
+	h.github.issues = (numbers) => {
+		assert.equal(h.event().status, "busy");
+		return read(numbers);
+	};
+	await h.round(h.now);
+	assert.deepEqual(
+		h.read(OWNER).map((notice) => notice.issues),
+		[[42, 43]],
+	);
+	assert.equal(h.wakes(OWNER).length, 1);
+});
+
+test("retries add newly verified waiters to unread notices and patrol removes stale ones", async (t) => {
+	const h = setup(t);
+	h.wait("issue-dependency-42", 42);
+	h.wait("issue-dependency-43", 43);
+	h.world.issues[43] = {
+		...issue(OWNER),
+		comments: undefined,
+		error: "read failed",
+	};
+	assert.equal(h.event().resolved, 1);
+	assert.deepEqual(
+		h.notices(OWNER).map((notice) => notice.issues),
+		[[42]],
+	);
+	h.world.issues[43] = issue(OWNER);
+	assert.equal(h.event().resolved, 1);
+	assert.deepEqual(
+		h.notices(OWNER).map((notice) => notice.issues),
+		[[42, 43]],
+	);
+	assert.equal(h.wakes(OWNER).length, 1);
+
+	h.wait("issue-dependency-42", 42, "issue:44");
+	await h.round(new Date(h.now.getTime() + 1_000));
+	const notices = h.read(OWNER).filter((notice) => notice.state === "resolved");
+	assert.deepEqual(
+		notices.map((notice) => notice.issues),
+		[[43]],
+	);
+	assert.doesNotMatch(notices[0].text, /#42/);
+	assert.equal(h.wakes(OWNER).length, 1);
+});
+
+test("a handoff moves only its Issue from a shared unread notification", (t) => {
+	const h = setup(t);
+	h.wait("issue-dependency-42", 42);
+	h.wait("issue-dependency-43", 43);
+	assert.equal(h.event().notices, 1);
+	h.world.issues[42] = issue(OWNER, OTHER);
+	h.state("own", "42", "--session", OTHER, "--force");
+	const old = h.read(OWNER);
+	const moved = h.read(OTHER);
+	assert.deepEqual(
+		old.map((notice) => notice.issues),
+		[[43]],
+	);
+	assert.deepEqual(
+		moved.map((notice) => notice.issues),
+		[[42]],
+	);
+	assert.doesNotMatch(old[0].text, /#42/);
+	assert.doesNotMatch(moved[0].text, /#43/);
+});
+
+test("a retry keeps the per-Issue receipt after the owner reads the first notification", (t) => {
+	const h = setup(t);
+	h.wait("issue-dependency-42", 42);
+	h.wait("issue-dependency-43", 43);
+	h.world.issues[43] = {
+		...issue(OWNER),
+		comments: undefined,
+		error: "read failed",
+	};
+	assert.equal(h.event().notices, 1);
+	assert.deepEqual(
+		h.read(OWNER).map((notice) => notice.issues),
+		[[42]],
+	);
+	h.world.issues[43] = issue(OWNER);
+	assert.equal(h.event().notices, 1);
+	assert.deepEqual(
+		h.read(OWNER).map((notice) => notice.issues),
+		[[43]],
+	);
+	assert.equal(h.event().notices, 0);
+});
+
+test("patrol removes a handed-off Issue even if the local cached owner remains", async (t) => {
+	const h = setup(t);
+	h.wait("issue-dependency-42", 42);
+	h.wait("issue-dependency-43", 43);
+	assert.equal(h.event().notices, 1);
+	h.world.issues[42] = issue(OWNER, OTHER);
+	await h.round(new Date(h.now.getTime() + 1_000));
+	assert.equal(h.owners()[42].session, OWNER);
+	const notices = h.read(OWNER).filter((notice) => notice.state === "resolved");
+	assert.deepEqual(
+		notices.map((notice) => notice.issues),
+		[[43]],
+	);
+	assert.doesNotMatch(notices[0].text, /#42/);
 });
