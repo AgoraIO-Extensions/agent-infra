@@ -15,6 +15,7 @@ import {
 	sources,
 	uid,
 } from "./production-baseline-evidence.mjs";
+import { historicalRedemptionFixture } from "./production-baseline-redemptions.mjs";
 
 const fixture = actionsFixture();
 const root = process.env.BASELINE_TEST_APIS;
@@ -80,6 +81,36 @@ const readAudit = () => {
 		return evidence();
 	}
 };
+const candidateArchive = {
+	id: runId + 3100,
+	digest: `sha256:${"9".repeat(64)}`,
+	run: factoryRun(),
+	text: JSON.stringify({
+		target: "production",
+		sourceSha: "b".repeat(40),
+		writerRun: runId,
+		writerAttempt: 1,
+		status: "queued",
+		prGate: { state: "success" },
+		dailyGate: { run: 88, attempt: 1, artifact: 99, validatorSha: dispatch },
+	}),
+};
+function factoryRun() {
+	return {
+		id: runId,
+		repository_id: 1316991471,
+		head_repository_id: 1316991471,
+		head_branch: "main",
+		head_sha: dispatch,
+	};
+}
+const reader = {
+	readVerified(run, name, member) {
+		if (run === runId && name === "release-candidate-production-1")
+			return candidateArchive;
+		return fixture.artifacts.readVerified(run, name, member);
+	},
+};
 const common = {
 	env,
 	target: {
@@ -89,7 +120,7 @@ const common = {
 		sourceSha: "b".repeat(40),
 	},
 	api: fixture.api,
-	reader: fixture.artifacts,
+	reader,
 	readSnapshot: async () => ({ ...snapshot, baseline: object() }),
 	readAudit: () => ({
 		events: readAudit(),
@@ -97,6 +128,11 @@ const common = {
 		project: "test-ack-audit",
 	}),
 	readLogs: () => sources,
+	readRedemptions: () =>
+		historicalRedemptionFixture(
+			fixture.archives.values(),
+			snapshot.installationId,
+		),
 	readObject: object,
 	confirmMain: () => undefined,
 	log: () => undefined,
@@ -125,12 +161,13 @@ plan.approval = {
 	required: true,
 	reasons: ["production-baseline-confirmation"],
 };
-fixture.runs.get(runId).updated_at = planFinished;
+fixture.runs.get(runId).updated_at = "2026-12-16T06:18:01Z";
 fixture.approvals.set(runId, [
 	{
 		state: "approved",
 		user: { id: 1 },
-		environments: [{ name: "production-approval" }],
+		environments: [{ id: 19, name: "production-approval" }],
+		comment: "",
 	},
 ]);
 
@@ -160,15 +197,26 @@ fixture.jobs.set(
 						started_at: ended,
 						completed_at: ended,
 					}))
-				: name === "Apply"
+				: name === "candidate / candidate"
 					? [
-							{
-								name,
-								status: "in_progress",
-								started_at: "2026-12-16T06:18:00Z",
-							},
-						]
-					: [],
+							"Admit release from its verified manifests",
+							"Upload Release Candidate",
+						].map((step) => ({
+							name: step,
+							status: "completed",
+							conclusion: "success",
+							started_at: ended,
+							completed_at: ended,
+						}))
+					: name === "Apply"
+						? [
+								{
+									name,
+									status: "in_progress",
+									started_at: "2026-12-16T06:18:00Z",
+								},
+							]
+						: [],
 	})),
 );
 const second = addIndependentVerification(fixture, {
@@ -279,6 +327,88 @@ for (const [invalid, message] of [
 	);
 }
 const apply = receipt("apply");
+const postClaimDrift = process.env.BASELINE_TEST_POST_CLAIM_DRIFT;
+const claimed = () => !!object().marker;
+if (postClaimDrift) {
+	const applyAction = runProtectedBaselineConfirmation({
+		...common,
+		phase: "apply",
+		plan,
+		receipt: apply,
+		api: (path, flags) => {
+			const result = fixture.api(path, flags);
+			if (!claimed()) return result;
+			if (
+				postClaimDrift === "apply-job" &&
+				path === `actions/runs/${runId}/attempts/1/jobs?per_page=100`
+			)
+				return result.map((page) => ({
+					...page,
+					jobs: page.jobs.map((job) =>
+						job.name === "Apply" ? { ...job, id: job.id + 500 } : job,
+					),
+				}));
+			if (
+				postClaimDrift === "approver" &&
+				path === `actions/runs/${runId}/approvals`
+			)
+				return result.map((review) => ({ ...review, user: { id: 2 } }));
+			return result;
+		},
+		reader: {
+			readVerified(run, name, member) {
+				const result = reader.readVerified(run, name, member);
+				if (!claimed()) return result;
+				if (postClaimDrift === "first-verify-id" && run === firstVerify)
+					return { ...result, id: result.id + 20 };
+				if (postClaimDrift === "first-verify-zip" && run === firstVerify)
+					return { ...result, digest: `sha256:${"b".repeat(64)}` };
+				if (postClaimDrift === "second-verify-id" && run === second)
+					return { ...result, id: result.id + 20 };
+				return result;
+			},
+		},
+		readAudit() {
+			const observation = common.readAudit();
+			if (postClaimDrift === "late-migration" && claimed()) {
+				observation.events.push({
+					auditID: "late-directory-migration",
+					stage: "ResponseComplete",
+					verb: "create",
+					requestURI: "/apis/batch/v1/namespaces/agent-infra/jobs",
+					user: {
+						username: "system:serviceaccount:agent-infra:another-executor",
+					},
+					requestReceivedTimestamp: "2026-12-16T05:30:00Z",
+					stageTimestamp: "2026-12-16T05:30:01Z",
+					responseStatus: { code: 201 },
+					objectRef: {
+						resource: "jobs",
+						namespace: "agent-infra",
+						name: "agent-infra-directory-migration",
+					},
+				});
+			}
+			return observation;
+		},
+	});
+	await assert.rejects(
+		applyAction,
+		postClaimDrift === "late-migration"
+			? /Job creation/u
+			: /changed after consumption/u,
+	);
+	assert.equal(apply.baselineConsumption.state, "consumed");
+	assert.equal(
+		readAudit().filter(
+			(event) =>
+				event.verb === "patch" &&
+				event.requestURI.includes("fieldManager=production-baseline"),
+		).length,
+		1,
+	);
+	process.exit(0);
+}
 const consumed = await runProtectedBaselineConfirmation({
 	...common,
 	phase: "apply",

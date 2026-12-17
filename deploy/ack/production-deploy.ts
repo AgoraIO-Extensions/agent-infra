@@ -26,6 +26,8 @@ import { previewArtifactReader } from "../release/preview-artifact.ts";
 import { historicalActionsLists, historicalBaselineWindow, historicalProductionBaseline,
 	readBaselineClaimRequest } from "../release/production-baseline-history.ts";
 import { readProductionBaselineAudit, type AuditTarget } from "./production-baseline-audit.ts";
+import { readProductionReplicaIdentity } from "./ordinary-production-readback.ts";
+import { HistoricalReadbackUnavailable, readHistoricalOrdinaryReadbackRecords } from "./historical-ordinary-readback-records.ts";
 import { baselineApproval, baselineContent, baselineDigest, baselineObject, confirmBaselineAuditRead, historicalBaselineApplies, historicalResultWriteBoundary,
 	readBaselineConsumption, runProtectedBaselineConfirmation, type HistoricalLog,
 	type BaselineObject, type BaselinePlan, type BaselineSnapshot } from "./production-baseline-confirmation.ts";
@@ -617,6 +619,7 @@ type Context = {
 	sdkWriteTransition?: { phase: SdkWritePhase; bytes?: Buffer };
 	networkEvidence?: Record<string, string | undefined>;
 	initialLogNamespace?: string;
+	preserveBaselineHistoryLogs?: boolean;
 	lane?: ProductionLane;
 	helmRepository?: string;
 	deploymentHistory?: ReturnType<typeof deploymentRepositoryHistory>;
@@ -2132,7 +2135,7 @@ async function checkProductionMeasurementLedger(context: Context, tuples: Measur
 			`${limited.length} planned measurement(s) reached ${measurementAttemptLimit} attempts in 24 hours`);
 }
 
-async function bindProductionMeasurement(context: Context, tuples: MeasurementTuple[], verifiedPlan?: Receipt): Promise<void> {
+async function validateProductionMeasurement(context: Context, tuples: MeasurementTuple[], verifiedPlan?: Receipt) {
 	const plan = verifiedPlan ?? readProductionMeasurementPlan(context)!;
 	const run = context.receipt.run!;
 	const sourceCommit = context.receipt.sourceSha;
@@ -2148,6 +2151,11 @@ async function bindProductionMeasurement(context: Context, tuples: MeasurementTu
 	if (typeof identity?.username !== "string" || !identity.username)
 		throw new DeployError("DEPLOY_PREFLIGHT_PROTECTION_UNAVAILABLE", "the executing production identity is unavailable");
 	await checkProductionMeasurementLedger(context, tuples);
+	return { plan, run, sourceCommit, planDigest, identity };
+}
+
+function bindProductionMeasurement(context: Context, verified: Awaited<ReturnType<typeof validateProductionMeasurement>>): void {
+	const { plan, run, sourceCommit, planDigest, identity } = verified;
 	try {
 		context.receipt.preflightPodReclaim = reclaimStalePreflightPods((args, input) =>
 			capture(context, "kubectl", ["--request-timeout=30s", "-n", productionNamespace, ...args], { secret: true, input }));
@@ -2992,7 +3000,7 @@ async function recoverPublication(context: Context) {
 	}
 }
 
-async function baselineSnapshot(context: Context): Promise<BaselineSnapshot> {
+function baselineSnapshot(context: Context): BaselineSnapshot {
 	const lane = context.lane!;
 	const adoption = productionAdoption(context, historicalProductionBaseline.revision);
 	if (!adoption || adoption.sourceSha !== historicalProductionBaseline.sourceSha ||
@@ -3016,14 +3024,18 @@ async function baselineSnapshot(context: Context): Promise<BaselineSnapshot> {
 	const exactHelmBinding = createHash("sha256").update([helmObject.type, revision.uid, revision.version,
 		helmObject.metadata.creationTimestamp, helmObject.metadata.labels?.status].join("\t")).digest("hex");
 	if (exactHelmBinding !== adoption.revisionRecordSha256) throw new Error("Helm object identity changed within the current observation");
-	const { readProductionReplicaIdentity } = await import("./ordinary-production-readback.ts");
-	const replicas = baselineDigest(readProductionReplicaIdentity(context.env.KUBECONFIG!, lane.helmHistoryNamespace, releaseManifest(context, adoption.revision)));
+	const replicas = baselineReplicas(context, adoption.revision);
 	const baseline = object(secretNamespace, "production-secret-baseline");
 	const version = confirmAdoptedCurrentSecretBaseline(context.liveBaselineHash!, retainedBaselineHashes(context), baselineKubectl(context));
 	if (baseline.version !== version) throw new Error("current secret baseline changed during observation");
 	return { adoption, clusterUid, namespaceUid, installationId, historyNamespace: lane.helmHistoryNamespace,
 		historyNamespaceUid: historyNamespace.metadata.uid, helm: { name, uid: revision.uid, version: revision.version },
 		baseline, results: object(secretNamespace, resultSecret), replicas };
+}
+
+function baselineReplicas(context: Context, revision: number) {
+	return baselineDigest(readProductionReplicaIdentity(context.env.KUBECONFIG!, context.lane!.helmHistoryNamespace,
+		releaseManifest(context, revision)));
 }
 
 function baselineAudit(context: Context, target: AuditTarget) {
@@ -3048,7 +3060,7 @@ function baselineConsumptionStatus(context: Context, target: AuditTarget & { run
 		let live: BaselineObject | undefined;
 		try { live = liveBaselineObject(context); } catch { /* Without a live read, a rejection stays unknown. */ }
 		context.receipt.baselineConsumption = readBaselineConsumption(
-			evidence.events, claim.original, claim.marker, claim.managerHash, live,
+			evidence.events, claim.original, claim.marker, claim.managerHash, live, claim.window,
 		);
 	} catch {
 		context.receipt.baselineConsumption = { state: "unknown" };
@@ -3074,6 +3086,7 @@ function requireHistoricalBaselinePath(context: Context) {
 	if (context.inputs.command !== "deploy" || context.inputs.resume || context.inputs.baselineConfirmation ||
 		context.selectedRevision !== historicalProductionBaseline.revision ||
 		context.liveSource !== historicalProductionBaseline.sourceSha) return;
+	context.preserveBaselineHistoryLogs = true;
 	const reader = previewArtifactReader(context.env, context.env.GH_TOKEN, context.work);
 	const api = (path: string, flags?: string[]) => reader.json(path, !!flags?.includes("--paginate"));
 	const { runs } = historicalActionsLists(api);
@@ -3087,9 +3100,10 @@ async function baselineConfirmation(context: Context, plan?: Receipt) {
 	return runProtectedBaselineConfirmation({
 		phase: context.phase, receipt: context.receipt, plan, env: context.env, target, reader,
 		api: (path, flags) => reader.json(path, !!flags?.includes("--paginate")),
-		readSnapshot: () => baselineSnapshot(context),
+		readSnapshot: async () => baselineSnapshot(context),
 		readAudit: () => confirmBaselineAuditRead(context.env, () => baselineAudit(context, target)),
 		readLogs: () => historicalApplyLogs(context),
+		readRedemptions: readHistoricalOrdinaryReadbackRecords,
 		readObject: () => liveBaselineObject(context),
 		confirmMain: () => confirmDeploymentMain(context), log: console.log,
 	});
@@ -3099,8 +3113,10 @@ async function requireBaselineConfirmation(context: Context, plan?: Receipt) {
 	startStage(context, "recovery evidence");
 	try {
 		return await baselineConfirmation(context, plan);
-	} catch {
-		throw new DeployError("DEPLOY_BASELINE_CONFIRMATION_UNAVAILABLE", "the original history, current Verify, approval or consumption could not be confirmed");
+	} catch (error) {
+		const message = error instanceof HistoricalReadbackUnavailable ? error.message
+			: "the original history, current Verify, approval or consumption could not be confirmed";
+		throw new DeployError("DEPLOY_BASELINE_CONFIRMATION_UNAVAILABLE", message);
 	}
 }
 
@@ -3278,6 +3294,8 @@ async function apply(context: Context): Promise<void> {
 	let sessionRecovery: Awaited<ReturnType<typeof prepareDeploySessionRecovery>>;
 	let cache: Awaited<ReturnType<typeof prepareProductionImageCaches>> | undefined;
 	let consumedBaseline: BaselineObject | undefined;
+	let confirmedSnapshot: BaselineSnapshot | undefined;
+	let compareBeforeWrite: BaselineSnapshot | undefined;
 	const admitWrite = (pending = false) => {
 		startStage(context, "approval");
 		if (command === "deploy") prepareRelease(context, context.lane!);
@@ -3306,8 +3324,13 @@ async function apply(context: Context): Promise<void> {
 		confirmDeploymentMain(context);
 		confirmEvaluationInput(context);
 		cache?.confirm?.();
-		if (consumedBaseline && !isDeepStrictEqual(liveBaselineObject(context), consumedBaseline))
-			throw new DeployError("DEPLOY_BASELINE_CONFIRMATION_UNAVAILABLE", "the consumed object changed before writing");
+		if (consumedBaseline) {
+			if ((compareBeforeWrite && !isDeepStrictEqual(baselineSnapshot(context), { ...compareBeforeWrite, baseline: consumedBaseline })) ||
+				(confirmedSnapshot && baselineReplicas(context, confirmedSnapshot.adoption.revision) !== confirmedSnapshot.replicas) ||
+				!isDeepStrictEqual(liveBaselineObject(context), consumedBaseline))
+				throw new DeployError("DEPLOY_BASELINE_CONFIRMATION_UNAVAILABLE", "the consumed baseline changed before writing");
+			compareBeforeWrite = undefined;
+		}
 	};
 	try {
 		if (command === "rollback") {
@@ -3347,16 +3370,19 @@ async function apply(context: Context): Promise<void> {
 			const history = await historyReceiptVerifier(context, preflight.manifest);
 			sessionRecovery = await prepareDeploySessionRecovery(context, preflight.manifest, preflight.ready ? preflight.snapshot : undefined);
 			if (context.inputs.baselineConfirmation) {
+				if (!preflight.ready) await validateProductionMeasurement(context, preflight.measurementTuples, verifiedPlan);
 				admitWrite(!preflight.ready);
 				consumedBaseline = await requireBaselineConfirmation(context, verifiedPlan);
 				if (!consumedBaseline) throw new DeployError("DEPLOY_BASELINE_CONFIRMATION_UNAVAILABLE", "original Apply did not consume the baseline");
+				confirmedSnapshot = compareBeforeWrite = verifiedPlan?.baselinePlan?.snapshot;
 			} else if (verifiedPlan?.baselinePlan) {
 				throw new DeployError("DEPLOY_BASELINE_CONFIRMATION_UNAVAILABLE", "the original Plan requires one-time baseline confirmation");
 			}
 			if (!preflight.ready) {
+				const measurement = consumedBaseline && await validateProductionMeasurement(context, preflight.measurementTuples, verifiedPlan);
 				admitWrite(true);
 				startStage(context, "preflight measurement");
-				await bindProductionMeasurement(context, preflight.measurementTuples, verifiedPlan);
+				bindProductionMeasurement(context, measurement || await validateProductionMeasurement(context, preflight.measurementTuples, verifiedPlan));
 			}
 			let fullManifest: string | undefined;
 			const diff = (snapshot?: ResultSnapshot) => {
@@ -3664,7 +3690,7 @@ export async function main(phase: string, env: NodeJS.ProcessEnv = process.env, 
 		console.error(receipt.error);
 	} finally {
 		for (const file of Object.values(networkEvidenceFiles)) rmSync(join(work, file), { force: true });
-		if (!receiverRun) await storeLog(context, !context.inputs.baselineConfirmation || !!context.receipt.baselineConsumption);
+		if (!receiverRun) await storeLog(context, !context.inputs.baselineConfirmation && !context.preserveBaselineHistoryLogs);
 		writeFileSync(join(temp, "deploy-receipt.json"), `${JSON.stringify(receipt, null, 2)}\n`, { mode: 0o600 });
 		if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, summaryMarkdown(receipt));
 	}

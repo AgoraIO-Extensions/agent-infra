@@ -12,7 +12,7 @@ import {
 } from "./support/production-baseline-actions.mjs";
 import { snapshot } from "./support/production-baseline-evidence.mjs";
 
-test("the real protected Plan and Apply confirmation consume once after two native Verify jobs and approval", (t) => {
+function runProtectedConfirmation(t, drift) {
 	const directory = mkdtempSync(
 		join(tmpdir(), "production-baseline-workflow-"),
 	);
@@ -30,6 +30,8 @@ test("the real protected Plan and Apply confirmation consume once after two nati
 			env: {
 				...process.env,
 				BASELINE_TEST_APIS: directory,
+				RUNNER_TEMP: directory,
+				...(drift && { BASELINE_TEST_POST_CLAIM_DRIFT: drift }),
 				KUBERNETES_CA_FILE: ca,
 				ACTIONS_ID_TOKEN_REQUEST_URL:
 					"https://oidc.actions.githubusercontent.com/test",
@@ -38,6 +40,23 @@ test("the real protected Plan and Apply confirmation consume once after two nati
 			},
 		},
 	);
+}
+
+test("the real protected Plan and Apply confirmation consume once after two native Verify jobs and approval", (t) => {
+	runProtectedConfirmation(t);
+});
+
+test("a successful consumption stops before deployment when the native evidence changes", async (t) => {
+	for (const change of [
+		"late-migration",
+		"first-verify-id",
+		"first-verify-zip",
+		"second-verify-id",
+		"apply-job",
+		"approver",
+	]) {
+		await t.test(change, (check) => runProtectedConfirmation(check, change));
+	}
 });
 
 test("production queue verifies the exact old window but keeps the genuine failures open", () => {
@@ -67,6 +86,12 @@ test("historical identity requires every original readback scope and every attem
 		(fixture) => (fixture.runs.get(49489674128).run_attempt = 2),
 		(fixture) => fixture.jobs.get(49686859449).pop(),
 		(fixture) => fixture.runs.delete(49462625882),
+		(fixture) => {
+			fixture.jobs
+				.get(49489674128)
+				.find((job) => job.name === "Apply").started_at =
+				"2026-12-15T07:50:00Z";
+		},
 		(fixture) => {
 			const jobs = fixture.jobs.get(49489674128);
 			jobs.find((job) => job.name === "Plan").steps[0].completed_at = jobs.find(

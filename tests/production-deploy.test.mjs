@@ -86,6 +86,7 @@ import {
 import { renderAckChart } from "./support/ack-chart.ts";
 import { actionsFixture } from "./support/production-baseline-actions.mjs";
 import { evidence as baselineEvidence } from "./support/production-baseline-evidence.mjs";
+import { historicalRedemptionFixture } from "./support/production-baseline-redemptions.mjs";
 import {
 	createRecoveryFixture,
 	recoveryReference,
@@ -893,6 +894,14 @@ if (process.env.CHECK_SESSION_RECOVERY_VERIFY === "1" &&
 if (process.env.CHECK_ACS_PREFLIGHT_RUNTIME === "1" &&
     !existsSync(process.env.AGENT_INFRA_SOURCE_WORKTREE + "/packages/agent-runtime/dist/index.mjs")) process.exit(8);
 if (${Boolean(bridgeMeasured)}) {
+  if (process.env.BASELINE_TEST_MEASUREMENT_BUDGET) {
+    console.log(JSON.stringify({sameInstallation:true, current:false, retained:false,
+      capacityInputSha256:${JSON.stringify(bridgeMeasured?.capacity ?? "")}, codexOnly:true, releaseScoped:false,
+      files:${JSON.stringify(bridgeFiles)}, protectedToolProtocolVersion:1,
+      measurementTuples:[{...${JSON.stringify(fixtureMeasurementTuple)}, appSource:${JSON.stringify(sourceSha)},
+        budgetHash:process.env.BASELINE_TEST_MEASUREMENT_BUDGET}]}));
+    process.exit(0);
+  }
   const bridgeFiles = ${JSON.stringify(bridgeFiles || {})};
   const root = new URL("../.secrets/prod/", import.meta.url);
   const measured = ${JSON.stringify(bridgeMeasured?.files ?? {})};
@@ -2083,6 +2092,18 @@ fi
 *"per_page=1") printf '%s' '${JSON.stringify({ workflow_runs: [publish()] })}' ;;
 *"git/commits/${executorSha}") printf '%s' '{"sha":"${executorSha}","tree":{"sha":"${executorTree}"},"verification":{"verified":false}}' ;;
 *"git/commits/${sourceSha}") printf '%s' '{"sha":"${sourceSha}","tree":{"sha":"${sourceSha}"},"verification":{"verified":false}}' ;;
+${
+	baselineFixture
+		? Object.values(rollbackHistory ?? {})
+				.map(({ values }) => values.deploymentRelease.source.sha)
+				.filter((source, index, all) => all.indexOf(source) === index)
+				.map(
+					(source) =>
+						`*"git/commits/${source}") printf '%s' '{"sha":"${source}","tree":{"sha":"${source}"},"verification":{"verified":false}}' ;;`,
+				)
+				.join("\n")
+		: ""
+}
 *"git/ref/tags/"*) printf '%s' '{"object":{"type":"commit","sha":"${sourceSha}"}}' ;;
 *"compare/${executorSha}...main") printf '%s' '{"status":"ahead"}' ;;
 *"compare/${sourceSha}...main") printf '%s' '{"status":"${sourceAncestry}"}' ;;
@@ -2350,21 +2371,23 @@ test("the real deploy CLI refuses recovery with missing original evidence before
 	}
 });
 
-test("the protected #5758 Apply does not reclaim Pods or change any baseline without the designated history", (t) => {
+test("the protected #5758 Plan does not reclaim Pods or change any baseline without the designated history", (t) => {
 	const h = harness({ preflightReady: false });
 	t.after(h.cleanup);
 	assert.equal(
-		h.run("apply", {
+		h.run("plan", {
 			...deployApply,
 			DEPLOY_COMMAND: "deploy",
 			DEPLOY_VERSION: "v1.2.3",
-			DEPLOY_BASELINE_CONFIRMATION: `501:c${"a".repeat(32)}:cn-hangzhou`,
+			DEPLOY_BASELINE_CONFIRMATION: `501:c${"a".repeat(32)}:cn-hangzhou:${defaultSourceSha}`,
 			PLANNED_REASONS: "production-baseline-confirmation",
 			APPROVAL_RESULT: "success",
 		}),
 		1,
 		h.receipt().error,
 	);
+	assert.match(h.receipt().error, /DEPLOY_BASELINE_CONFIRMATION_UNAVAILABLE/u);
+	assertFailureStage(h, "DEPLOY_STAGE_RECOVERY_EVIDENCE");
 	assert.equal(h.receipt().baselineConsumption, undefined);
 	assert.equal(h.receipt().preflightPodReclaim, undefined);
 	assert.ok(!h.calls().includes("deploy.sh prod deploy"));
@@ -2374,19 +2397,31 @@ test("the protected #5758 Apply does not reclaim Pods or change any baseline wit
 	);
 });
 
-test("the protected CLI verifies the historical baseline through the actual readback", (t) => {
+async function protectHistoricalBaselineThroughCli(t, options = {}) {
 	const originalSource = "9bd93116ca254e8368b7b343166cfc07552f4eb5";
+	const source = execFileSync("git", ["rev-parse", "HEAD"], {
+		encoding: "utf8",
+	}).trim();
+	const candidateVersion = "v0.9.58";
+	const candidateRun = 49729900001;
 	const adopted = sessionHistorySnapshot("eci", {
 		appSource: originalSource,
 		version: "v0.1.27",
 		releaseRun: 49096863855,
 		retainBoth: false,
 	});
+	const candidate = sessionHistorySnapshot("eci", {
+		appSource: source,
+		version: candidateVersion,
+		releaseRun: candidateRun,
+		retainBoth: false,
+	});
 	const h = harness({
 		baselineFixture: true,
+		logStorage: true,
 		adoptionReadback: true,
 		sdkRolloutReadback: true,
-		selectedRelease: adopted.values.deploymentRelease,
+		selectedRelease: candidate.values.deploymentRelease,
 		liveVersion: "v0.1.27",
 		bridgeMeasurement: adopted,
 		historyManifest: adopted.manifest,
@@ -2398,7 +2433,44 @@ test("the protected CLI verifies the historical baseline through the actual read
 	t.after(h.cleanup);
 	const fixture = join(h.root, "baseline-cli");
 	mkdirSync(fixture);
+	const lanePath = join(h.baseline, "../../environments/prod/lane.json");
+	const lane = JSON.parse(readFileSync(lanePath, "utf8"));
+	lane.images = {
+		...lane.images,
+		retainedTemplateReleases: [`releases/templates/${originalSource}.json`],
+	};
+	writeFileSync(lanePath, JSON.stringify(lane));
+	const candidateRepo = join(fixture, "candidate-git");
+	execFileSync("git", [
+		"clone",
+		"--shared",
+		"--no-checkout",
+		"--quiet",
+		process.cwd(),
+		candidateRepo,
+	]);
+	execFileSync("git", ["-C", candidateRepo, "tag", candidateVersion, source]);
 	const bin = join(h.root, "bin");
+	if (options.writeBoundaryDrift) {
+		renameSync(join(bin, "git"), join(bin, "git-normal"));
+		writeFileSync(
+			join(bin, "git"),
+			`#!/bin/bash
+if [[ "$1" == ls-remote && -f ${JSON.stringify(join(fixture, "winner"))} && -n "$BASELINE_TEST_DRIFT_BEFORE_DEPLOY" ]]; then
+  marker=${JSON.stringify(join(fixture, "confirmed-after-claim"))}
+  if [[ -f "$marker" ]]; then
+    if [[ "$BASELINE_TEST_DRIFT_BEFORE_DEPLOY" == replicas ]]; then
+      touch ${JSON.stringify(join(fixture, "replicas-drifted"))}
+    else
+      node -e 'const f=require("node:fs"),p=process.argv[1],o=JSON.parse(f.readFileSync(p));o.metadata.resourceVersion="502";f.writeFileSync(p,JSON.stringify(o));' ${JSON.stringify(join(fixture, "object.json"))}
+    fi
+  else touch "$marker"; fi
+fi
+exec ${JSON.stringify(join(bin, "git-normal"))} "$@"
+`,
+			{ mode: 0o755 },
+		);
+	}
 	renameSync(join(bin, "kubectl"), join(bin, "kubectl-normal"));
 	writeFileSync(
 		join(bin, "kubectl"),
@@ -2412,8 +2484,16 @@ case "$*" in
     echo '{"type":"helm.sh/release.v1","metadata":{"uid":"33333333-3333-4333-8333-333333333333","resourceVersion":"12345","creationTimestamp":"2026-12-14T17:20:01Z","labels":{"status":"deployed"}},"data":{"release":"offline"}}'
   fi ;;
 *"get secret production-secret-baseline"*) cat ${JSON.stringify(join(fixture, "object.json"))} ;;
-*"get secret production-preflight-results"*) "${bin}/kubectl-normal" "$@" | node -e 'const o=JSON.parse(require("node:fs").readFileSync(0));o.metadata.uid="44444444-4444-4444-8444-444444444444";process.stdout.write(JSON.stringify(o));' ;;
-*" get Deployment agent-infra-"*) component="${"$"}{*: -3:1}"; cat ${JSON.stringify(h.root)}/active-deployment-"$component".json ;;
+*"auth whoami"*)
+  if [[ "$BASELINE_TEST_DRIFT_DURING_LEDGER" == 1 ]]; then touch ${JSON.stringify(join(fixture, "ledger-check-started"))}; fi
+  exec "${bin}/kubectl-normal" "$@" ;;
+*"get secret production-preflight-results"*)
+  "${bin}/kubectl-normal" "$@" | node -e 'const fs=require("node:fs"),o=JSON.parse(fs.readFileSync(0));o.metadata.uid="44444444-4444-4444-8444-444444444444";if(fs.existsSync(process.argv[1]))o.metadata.resourceVersion="999";process.stdout.write(JSON.stringify(o));' ${JSON.stringify(join(fixture, "ledger-check-started"))} ;;
+*" get Deployment agent-infra-"*) component="${"$"}{*: -3:1}"
+  file=${JSON.stringify(h.root)}/active-deployment-"$component".json
+  if [[ -f ${JSON.stringify(join(fixture, "replicas-drifted"))} ]]; then
+    node -e 'const o=require(process.argv[1]); o.status.readyReplicas=0; console.log(JSON.stringify(o));' "$file"
+  else cat "$file"; fi ;;
 *" get pods -l "*"platform-"*) selector="${"$"}{*: -3:1}"; cat ${JSON.stringify(h.root)}/active-pods-"${"$"}{selector##*=}".json ;;
 *" get replicasets -l "*"platform-"*) selector="${"$"}{*: -3:1}"; node -e 'const phase=process.argv[2].replace("platform-","agent-infra-");console.log(JSON.stringify({items:[require(process.argv[1]+"/active-replicaset-"+phase+"-replicaset.json")]}))' ${JSON.stringify(h.root)} "${"$"}{selector##*=}" ;;
 *) exec "${bin}/kubectl-normal" "$@" ;;
@@ -2466,6 +2546,7 @@ esac
 	const archives = join(fixture, "archives");
 	mkdirSync(archives);
 	const github = actionsFixture();
+	const releaseHistory = actionsFixture();
 	const pins = {};
 	for (const archive of github.archives.values()) {
 		const scope = archive.name.startsWith("ordinary-readback-scope-");
@@ -2485,6 +2566,16 @@ esac
 	}
 	const pinPath = join(fixture, "pins.json");
 	writeFileSync(pinPath, JSON.stringify(pins));
+	const redemptionPath = join(fixture, "redemptions.json");
+	writeFileSync(
+		redemptionPath,
+		JSON.stringify(
+			historicalRedemptionFixture(
+				github.archives.values(),
+				oldSnapshot.installationId,
+			),
+		),
+	);
 	const external = join(
 		process.cwd(),
 		"tests/support/production-baseline-cli-external.mjs",
@@ -2588,28 +2679,43 @@ esac
 		started_at: times[0],
 		completed_at: times[1],
 		steps:
-			name === "Plan" || name === "Apply"
+			name === "candidate / candidate"
 				? [
-						{
-							name,
-							status: conclusion ? "completed" : "in_progress",
-							conclusion,
+						"Admit release from its verified manifests",
+						"Upload Release Candidate",
+					]
+						.map((step) => ({
+							name: step,
+							status: "completed",
+							conclusion: "success",
 							started_at: times[0],
 							completed_at: times[1],
-						},
-						...(name === "Plan"
-							? [
-									{
-										name: "Upload plan receipt",
-										status: "completed",
-										conclusion: "success",
-										started_at: times[1],
-										completed_at: times[1],
-									},
-								]
-							: []),
-					]
-				: [],
+						}))
+						.map((step, index) =>
+							index ? { ...step, started_at: times[1] } : step,
+						)
+				: name === "Plan" || name === "Apply"
+					? [
+							{
+								name,
+								status: conclusion ? "completed" : "in_progress",
+								conclusion,
+								started_at: times[0],
+								completed_at: times[1],
+							},
+							...(name === "Plan"
+								? [
+										{
+											name: "Upload plan receipt",
+											status: "completed",
+											conclusion: "success",
+											started_at: times[1],
+											completed_at: times[1],
+										},
+									]
+								: []),
+						]
+					: [],
 	});
 	const writeActions = () => {
 		for (const [id, run] of github.runs) {
@@ -2675,6 +2781,7 @@ esac
 			id: native.id,
 			name: native.name,
 			digest: native.digest,
+			text: JSON.stringify(h.receipt()),
 			run: {
 				...native.workflow_run,
 				repository_id: 1316991471,
@@ -2697,6 +2804,65 @@ esac
 		h.receipt().error,
 	);
 	publishCurrent(firstVerify, "verify", timestamps.first);
+	releaseHistory.runs.set(firstVerify, github.runs.get(firstVerify));
+	releaseHistory.jobs.set(firstVerify, github.jobs.get(firstVerify));
+	for (const [id, archive] of github.archives)
+		if (archive.run.id === firstVerify)
+			releaseHistory.archives.set(id, archive);
+	const mirror = productionReleaseFixture({
+		history: { cwd: candidateRepo, commits: [originalSource, source] },
+		candidate: candidate.values.deploymentRelease,
+		initial: h.receipt(),
+	});
+	const failure = releaseHistory.queue().failure;
+	const release = await readProductionRelease(
+		source,
+		String(firstVerify),
+		mirror.mirrorRun,
+		{
+			cwd: candidateRepo,
+			api: (path, flags) => {
+				if (
+					path.includes("mirror-images") ||
+					path.includes("/4001") ||
+					path.includes(String(candidateRun)) ||
+					path.includes("publish-images") ||
+					path.startsWith("compare/") ||
+					path === "git/ref/heads/main"
+				)
+					return mirror.options.api(path, flags);
+				return releaseHistory.api(path, flags);
+			},
+			artifacts: {
+				...releaseHistory.artifacts,
+				read: (run, name, member, options) =>
+					run === candidateRun || run === 4001
+						? mirror.options.artifacts.read(run, name, member)
+						: releaseHistory.artifacts.read(run, name, member, options),
+			},
+			logs: releaseHistory.logs,
+			baselineAuthorizedSource: source,
+			baselineAuditTarget: `${cluster}:${region}`,
+			blockers: () => [
+				{
+					key: "deploy-production",
+					status: "located",
+					investigator: "releaser",
+					failureAttempt: `${failure.run}/${failure.attempt}`,
+					failureWindow: `${failure.startedAt}/${failure.endedAt}`,
+					updatedAt: "2026-12-16T05:00:00Z",
+					conclusion: `已修正生产 Plan ${failure.run}/${failure.attempt} ${source}。复查冻结输入。`,
+				},
+			],
+		},
+	);
+	assert.equal(release.action, "deploy", JSON.stringify(release));
+	const inputsFromRelease = Object.fromEntries(
+		release.command.flatMap((argument, index) =>
+			release.command[index - 1] === "-f" ? [argument.split("=")] : [],
+		),
+	);
+	assert.equal(release.sourceSha, source);
 	github.runs.set(deploymentId, {
 		...workflow,
 		id: deploymentId,
@@ -2712,19 +2878,55 @@ esac
 	]);
 	writeActions();
 	const deploy = {
-		DEPLOY_COMMAND: "deploy",
-		DEPLOY_VERSION: "v0.1.27",
+		DEPLOY_COMMAND: inputsFromRelease.command,
+		DEPLOY_VERSION: inputsFromRelease.version,
 		GITHUB_RUN_ID: String(deploymentId),
-		DEPLOY_BASELINE_CONFIRMATION: `${firstVerify}:${cluster}:${region}:${originalSource}`,
+		DEPLOY_BASELINE_CONFIRMATION: inputsFromRelease.baseline_confirmation,
 	};
 	const providerEnv = {
 		NODE_OPTIONS: `--import=${join(process.cwd(), "tests/support/production-baseline-pins.mjs")} --import=${join(process.cwd(), "tests/support/production-baseline-kubernetes.mjs")}`,
 		BASELINE_TEST_HISTORICAL_PINS: pinPath,
+		BASELINE_TEST_REDEMPTION_RECORDS: redemptionPath,
+		BASELINE_TEST_CLAIM_TIMESTAMP: "2026-12-16T06:18:15Z",
 		BASELINE_TEST_APIS: fixture,
 		ACTIONS_ID_TOKEN_REQUEST_URL:
 			"https://oidc.actions.githubusercontent.com/test",
 		ACTIONS_ID_TOKEN_REQUEST_TOKEN: "synthetic",
+		...((options.measurementDrift || options.ledgerDrift) && {
+			BASELINE_TEST_MEASUREMENT_BUDGET: "a".repeat(64),
+		}),
 	};
+	const pruneCount = () =>
+		h
+			.logCalls()
+			.split("\n")
+			.filter((line) => line.includes("delete --raw")).length;
+	const beforePlan = pruneCount();
+	assert.equal(
+		h.run("plan", {
+			...deploy,
+			...providerEnv,
+			DEPLOY_BASELINE_CONFIRMATION: "",
+		}),
+		1,
+	);
+	assert.match(h.receipt().error, /DEPLOY_BASELINE_CONFIRMATION_UNAVAILABLE/u);
+	assert.ok(h.receipt().log);
+	assert.equal(pruneCount(), beforePlan);
+	assert.equal(
+		h.run("plan", {
+			...deploy,
+			...providerEnv,
+			BASELINE_TEST_REDEMPTION_RECORDS: "",
+		}),
+		1,
+	);
+	assert.match(h.receipt().error, /DEPLOY_BASELINE_CONFIRMATION_UNAVAILABLE/u);
+	assert.match(
+		archivedLog(h),
+		/original receiver and downstream records unavailable/u,
+	);
+	assert.equal(pruneCount(), beforePlan);
 	assert.equal(
 		h.run("plan", { ...deploy, ...providerEnv }),
 		0,
@@ -2750,11 +2952,44 @@ esac
 		]),
 		format("Apply", deploymentId, null, ["2026-12-16T06:18:00Z", null]),
 	]);
+	const admissionArtifactId = deploymentId + 420;
+	const admissionMember = join(fixture, "release-candidate.json");
+	const admissionZip = join(archives, `${admissionArtifactId}.zip`);
+	const admission = {
+		target: "production",
+		sourceSha: source,
+		writerRun: deploymentId,
+		writerAttempt: 1,
+		status: "queued",
+		prGate: { state: "success" },
+		dailyGate: {
+			run: 49722000001,
+			attempt: 1,
+			artifact: 41800001,
+			validatorSha: executorSha,
+		},
+	};
+	writeFileSync(admissionMember, JSON.stringify(admission));
+	execFileSync("zip", ["-q", "-j", admissionZip, admissionMember]);
+	github.archives.set(admissionArtifactId, {
+		id: admissionArtifactId,
+		name: "release-candidate-production-1",
+		digest: `sha256:${createHash("sha256").update(readFileSync(admissionZip)).digest("hex")}`,
+		run: {
+			id: deploymentId,
+			repository_id: 1316991471,
+			head_repository_id: 1316991471,
+			head_branch: "main",
+			head_sha: executorSha,
+		},
+	});
+	github.runs.get(deploymentId).updated_at = "2026-12-16T06:18:01Z";
 	entries[`actions/runs/${deploymentId}/approvals`] = [
 		{
 			state: "approved",
 			user: { id: 1 },
-			environments: [{ name: "production-approval" }],
+			environments: [{ id: 19, name: "production-approval" }],
+			comment: "",
 		},
 	];
 	writeActions();
@@ -2771,6 +3006,75 @@ esac
 		).at(-1)?.[1],
 		...providerEnv,
 	};
+	const beforeApply = pruneCount();
+	assert.equal(
+		h.run("apply", { ...args, DEPLOY_BASELINE_CONFIRMATION: "" }),
+		1,
+	);
+	assert.match(h.receipt().error, /DEPLOY_BASELINE_CONFIRMATION_UNAVAILABLE/u);
+	assert.ok(h.receipt().log);
+	assert.equal(pruneCount(), beforeApply);
+	assert.equal(
+		h.calls().filter((call) => call === "deploy.sh prod deploy").length,
+		0,
+	);
+	if (options.measurementDrift) {
+		assert.equal(
+			h.run("apply", {
+				...args,
+				BASELINE_TEST_MEASUREMENT_BUDGET: "b".repeat(64),
+			}),
+			1,
+		);
+		assert.match(h.receipt().error, /DEPLOY_PREFLIGHT_PROTECTION_UNAVAILABLE/u);
+		assert.equal(h.receipt().baselineConsumption, undefined);
+		assert.equal(existsSync(join(fixture, "patch-submissions")), false);
+		assert.equal(
+			h.calls().filter((call) => call === "deploy.sh prod deploy").length,
+			0,
+		);
+		return;
+	}
+	if (options.ledgerDrift) {
+		assert.equal(
+			h.run("apply", { ...args, BASELINE_TEST_DRIFT_DURING_LEDGER: "1" }),
+			1,
+		);
+		assert.match(
+			h.receipt().error,
+			/DEPLOY_BASELINE_CONFIRMATION_UNAVAILABLE/u,
+		);
+		assert.equal(h.receipt().baselineConsumption, undefined);
+		assert.equal(existsSync(join(fixture, "patch-submissions")), false);
+		assert.equal(
+			h.calls().filter((call) => call === "deploy.sh prod deploy").length,
+			0,
+		);
+		return;
+	}
+	if (options.writeBoundaryDrift) {
+		assert.equal(
+			h.run("apply", {
+				...args,
+				BASELINE_TEST_DRIFT_BEFORE_DEPLOY: options.writeBoundaryDrift,
+			}),
+			1,
+		);
+		assert.equal(
+			h.receipt().baselineConsumption?.state,
+			"consumed",
+			h.receipt().error,
+		);
+		assert.equal(
+			readFileSync(join(fixture, "patch-submissions"), "utf8"),
+			"PATCH\n",
+		);
+		assert.equal(
+			h.calls().filter((call) => call === "deploy.sh prod deploy").length,
+			0,
+		);
+		return;
+	}
 	assert.equal(
 		h.run("apply", args),
 		0,
@@ -2810,6 +3114,14 @@ esac
 	writeActions();
 	const beforeReadback = readFileSync(join(fixture, "audit.jsonl"), "utf8");
 	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "verify", GITHUB_RUN_ID: "49734000003" }),
+		0,
+		h.receipt().error,
+	);
+	assert.equal(h.receipt().sourceSha, source);
+	assert.equal(h.receipt().revisionBefore, 177);
+	assert.equal(h.receipt().sdkSessionWrite.revision, 177);
+	assert.equal(
 		h.run("plan", {
 			DEPLOY_COMMAND: "status",
 			DEPLOY_BASELINE_CONFIRMATION: `status:${deploymentId}:${cluster}:${region}`,
@@ -2826,6 +3138,22 @@ esac
 		h.calls().filter((call) => call === "deploy.sh prod deploy").length,
 		1,
 	);
+}
+
+test("the protected CLI verifies the historical baseline through the actual readback", (t) =>
+	protectHistoricalBaselineThroughCli(t));
+
+test("the protected CLI checks a changed measurement tuple before any baseline consumption", (t) =>
+	protectHistoricalBaselineThroughCli(t, { measurementDrift: true }));
+
+test("the protected CLI checks result version drift during measurement admission before consumption", (t) =>
+	protectHistoricalBaselineThroughCli(t, { ledgerDrift: true }));
+
+test("late replica and baseline drift stop deployment after one consumption", async (t) => {
+	for (const writeBoundaryDrift of ["replicas", "baseline"])
+		await t.test(writeBoundaryDrift, (check) =>
+			protectHistoricalBaselineThroughCli(check, { writeBoundaryDrift }),
+		);
 });
 
 test("protected deploy recovery uses the real CLI and only activates original prepared IDs", (t) => {

@@ -73,6 +73,14 @@ https.request = (url, options, callback) => {
 			return;
 		}
 		assert.equal(options.method, "PATCH");
+		appendFileSync(join(directory, "patch-submissions"), "PATCH\n");
+		if (process.env.BASELINE_TEST_UNAUDITED_TIMEOUT) {
+			request.emit(
+				"error",
+				new Error("external API timed out before audit publication"),
+			);
+			return;
+		}
 		const patch = JSON.parse(data);
 		const pending = join(directory, `pending-${process.pid}`);
 		writeFileSync(pending, "");
@@ -118,7 +126,8 @@ https.request = (url, options, callback) => {
 		const id = winning
 			? "9eeff7b7-0860-465f-ad78-4ffbb9791e03"
 			: "9eeff7b7-0860-465f-ad78-4ffbb9791e04";
-		const now = new Date().toISOString();
+		const now =
+			process.env.BASELINE_TEST_CLAIM_TIMESTAMP ?? new Date().toISOString();
 		appendFileSync(
 			join(directory, "audit.jsonl"),
 			JSON.stringify({

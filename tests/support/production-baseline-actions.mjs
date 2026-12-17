@@ -682,8 +682,10 @@ export function addIndependentVerification(
 		id,
 		fixture.jobs.get(original.id).map((job) => ({
 			...job,
-			id: job.id + 100,
+			id: id * 10 + (job.id % 10),
 			run_id: id,
+			started_at: job.name === "Plan" ? started : ended,
+			completed_at: ended,
 			steps: job.steps.map((step) => ({
 				...step,
 				started_at: started,

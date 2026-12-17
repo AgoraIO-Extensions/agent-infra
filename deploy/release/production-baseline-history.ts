@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { isProductionAdoption } from "../ack/production-adoption.ts";
 import { completeListing } from "./pr-gate-receipt.mjs";
@@ -73,9 +74,11 @@ function inspectJobs(run: any, api: Api) {
 function inspectStep(job: any, run: any, name: string) {
 	const steps = job.steps?.filter((step: any) => step.name === name);
 	assert(steps?.length === 1 && steps[0].status === "completed" && steps[0].conclusion === job.conclusion &&
-		Date.parse(run.run_started_at) <= Date.parse(steps[0].started_at) &&
+		Date.parse(run.run_started_at) <= jobStarted(job) &&
+		jobStarted(job) <= Date.parse(steps[0].started_at) &&
 		Date.parse(steps[0].started_at) <= Date.parse(steps[0].completed_at) &&
-		Date.parse(steps[0].completed_at) <= Date.parse(run.updated_at), "production execution step unbound");
+		Date.parse(steps[0].completed_at) <= jobCompleted(job) &&
+		jobCompleted(job) <= Date.parse(run.updated_at), "production execution step unbound");
 	return steps[0];
 }
 
@@ -227,10 +230,17 @@ export function readBaselineHistory(
 		assert(listed.length === 1, "historical production attempt missing");
 		return originalAttempt(entry, listed[0], api, reader);
 	});
+	const last = attempts.at(-1)!;
 	return {
 		state: "requires-physical-evidence" as const,
 		anchor: `${historicalProductionBaseline.run}/1`,
 		latestPlanFailure: `${historicalProductionBaseline.failure}/1`,
+		...(designatedRun && { latestPlan: {
+			artifact: last.plan.artifact, startedAt: last.planStep.started_at, completedAt: last.planStep.completed_at,
+		}, readbackWindows: [...originalApplyScopes].map(([run, scopes]) => {
+			const [from, to] = historicalApplySteps.get(run)!;
+			return { run, from, to, scopes: scopes.map(([name, id]) => ({ name, id })) };
+		}) }),
 		failedApplies: attempts.filter(({ run, apply }) => apply && run.conclusion === "failure").map(({ run }) => `${run.id}/1`),
 	};
 }
@@ -290,6 +300,9 @@ export function historicalBaselineApplyJobs(api: Api, runId: string, status = "i
 		completedBefore(approve, apply), "baseline Apply approval unbound");
 	const planStep = inspectStep(plan, run, "Plan");
 	const upload = inspectStep(plan, run, "Upload plan receipt");
+	const candidateStep = inspectStep(candidate, run, "Admit release from its verified manifests");
+	const candidateUpload = inspectStep(candidate, run, "Upload Release Candidate");
+	assert(Date.parse(candidateStep.completed_at) <= Date.parse(candidateUpload.started_at), "candidate admission overlaps its artifact");
 	const applySteps = apply.steps?.filter((step: any) => step.name === "Apply");
 	assert(Date.parse(planStep.completed_at) <= Date.parse(upload.started_at) &&
 		Date.parse(upload.completed_at) <= jobCompleted(plan) &&
@@ -301,7 +314,26 @@ export function historicalBaselineApplyJobs(api: Api, runId: string, status = "i
 		review.environments.some((environment: any) => environment.name === "production-approval"));
 	assert(relevant.length === 1 && relevant[0].state === "approved" && Number.isSafeInteger(relevant[0].user?.id),
 		"the designated Plan has no unique native production approval");
-	return { run, plan, apply, approval: relevant[0].user.id };
+	const review = relevant[0];
+	const environment = review.environments.filter((item: any) => item.name === "production-approval");
+	assert(environment.length === 1 && Number.isSafeInteger(environment[0].id) && typeof review.comment === "string",
+		"the native deployment approval identity is incomplete");
+	const approval = createHash("sha256").update(JSON.stringify([review.state, review.user.id, environment[0].id, review.comment])).digest("hex");
+	return { run, plan, apply, applyStep: applySteps[0], candidate, approve, approval };
+}
+
+export function readHistoricalBaselineCandidate(run: any, sourceSha: string, reader: Reader) {
+	const native = reader.readVerified(run.id, `release-candidate-production-${run.run_attempt}`, "release-candidate.json");
+	assert(native?.run?.id === run.id && native.run.repository_id === repositoryId &&
+		native.run.head_repository_id === repositoryId && native.run.head_branch === "main" &&
+		native.run.head_sha === run.head_sha, "native production candidate artifact unavailable");
+	const candidate = JSON.parse(native.text);
+	const daily = candidate.dailyGate;
+	assert(candidate.target === "production" && candidate.status === "queued" && candidate.sourceSha === sourceSha &&
+		candidate.writerRun === run.id && candidate.writerAttempt === run.run_attempt && candidate.prGate?.state === "success" &&
+		Number.isSafeInteger(daily?.run) && daily.run > 0 && Number.isSafeInteger(daily.attempt) && daily.attempt > 0 &&
+		Number.isSafeInteger(daily.artifact) && daily.artifact > 0 && sha.test(daily.validatorSha), "candidate does not admit the frozen correction");
+	return { id: native.id, digest: native.digest };
 }
 
 export function historicalBaselinePlanJob(api: Api, run: any, phase: "plan" | "apply") {
@@ -312,22 +344,43 @@ export function historicalBaselinePlanJob(api: Api, run: any, phase: "plan" | "a
 	return plans[0].id as number;
 }
 
+export function historicalBaselineClaimMarker(binding: unknown, artifact: { id: number; digest: string },
+	apply: number, approval: string, candidate: unknown, firstVerify: unknown, secondVerify: unknown) {
+	return createHash("sha256").update(JSON.stringify([
+		binding, artifact, apply, approval, candidate, firstVerify, secondVerify,
+	])).digest("hex");
+}
+
 export function readBaselineClaimRequest(api: Api, reader: Reader & { jobLog: (id: number) => string }, reference: string) {
 	assert(runId.test(reference), "invalid production Apply reference");
 	const run = inspectRun(api(`actions/runs/${reference}/attempts/1`), Number(reference), "deploy");
 	assert(run.status === "completed", "original baseline claim Apply has not settled");
-	const { plan, apply } = historicalBaselineApplyJobs(api, reference, "completed");
-	inspectStep(apply, run, "Apply");
+	const { plan, apply, approval } = historicalBaselineApplyJobs(api, reference, "completed");
+	const applyStep = inspectStep(apply, run, "Apply");
 	const { receipt, artifact } = readReceipt(run, "deploy", "plan", true, reader);
 	assert(receipt.baselinePlan?.snapshot?.baseline &&
 		receipt.baselinePlan.sourceSha === receipt.sourceSha && receipt.baselinePlan.correctedFailure === `${historicalProductionBaseline.failure}/1` &&
 		receipt.baselinePlan.planJob === plan.id &&
 		receipt.approval?.reasons?.includes("production-baseline-confirmation"),
 		"original baseline claim Plan unavailable");
+	const candidate = readHistoricalBaselineCandidate(run, receipt.sourceSha, reader);
+	const verifyRuns = historicalActionsLists(api).runs.filter(entry => entry.display_title === "workflow_dispatch | deploy-production | verify");
+	const first = readHistoricalBaselineVerify(verifyRuns, receipt.baselinePlan.verifyRun, api, reader,
+		historicalBaselineWindow.endedAt, run.run_started_at);
+	const candidates = verifyRuns.filter(entry => Date.parse(entry.run_started_at) > Date.parse(plan.completed_at) &&
+		Date.parse(entry.run_started_at) < Date.parse(applyStep.started_at));
+	assert(candidates.length === 1, "original post-Plan Verify is unavailable");
+	const second = readHistoricalBaselineVerify(verifyRuns, String(candidates[0].id), api, reader, plan.completed_at, applyStep.started_at);
+	assert(isDeepStrictEqual(receipt.baselinePlan.firstVerify, { job: first.job, artifact: first.artifact }) &&
+		isDeepStrictEqual(receipt.baselinePlan.snapshot, first.snapshot) &&
+		isDeepStrictEqual(receipt.baselinePlan.snapshot, second.snapshot), "original native Verify was replaced");
+	const marker = historicalBaselineClaimMarker(receipt.baselinePlan, artifact, apply.id, approval, candidate,
+		{ job: first.job, artifact: first.artifact }, { job: second.job, artifact: second.artifact });
 	const matches = [...reader.jobLog(apply.id).matchAll(/^(?:\S+Z )?Baseline confirmation request ([a-f0-9]{64}), frozen version ([0-9]+), marker ([a-f0-9]{64}), Plan ([0-9]+) (sha256:[a-f0-9]{64})\r?$/gmu)];
-	assert(matches.length === 1 && matches[0][2] === receipt.baselinePlan.snapshot.baseline.version &&
+	assert(matches.length === 1 && matches[0][2] === receipt.baselinePlan.snapshot.baseline.version && matches[0][3] === marker &&
 		Number(matches[0][4]) === artifact.id && matches[0][5] === artifact.digest && Date.parse(plan.completed_at) <= Date.parse(apply.started_at),
 		"original native claim request unavailable");
 	return { original: receipt.baselinePlan.snapshot.baseline, managerHash: matches[0][1]!, marker: matches[0][3]!,
-		auditSource: receipt.baselinePlan.auditSource, region: receipt.baselinePlan.region };
+		auditSource: receipt.baselinePlan.auditSource, region: receipt.baselinePlan.region,
+		window: { start: applyStep.started_at, end: applyStep.completed_at } };
 }

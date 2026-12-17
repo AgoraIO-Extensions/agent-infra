@@ -5,12 +5,15 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { confirmHistoricalOrdinaryReadbacks } from "../deploy/ack/historical-ordinary-readback-records.ts";
 import {
 	baselineDigest,
+	historicalResultWriteBoundary,
 	proveHistoricalBaseline,
 	readBaselineConsumption,
 } from "../deploy/ack/production-baseline-confirmation.ts";
-
+import { historicalApplySteps } from "../deploy/release/production-baseline-history.ts";
+import { actionsFixture } from "./support/production-baseline-actions.mjs";
 import {
 	audit,
 	baseline,
@@ -20,6 +23,7 @@ import {
 	sources,
 	uid,
 } from "./support/production-baseline-evidence.mjs";
+import { historicalRedemptionFixture } from "./support/production-baseline-redemptions.mjs";
 
 test("historical proof rejects missing anchor, wrong namespace, inconsistent target and unresolved descendant requests", () => {
 	for (const alter of [
@@ -174,6 +178,85 @@ test("the named historical evidence binds the actual Helm object and all three r
 	}
 });
 
+test("an unrelated writer's accepted migration Job after the last old Apply has no closed database outcome", () => {
+	for (const domain of ["directory", "platform"]) {
+		const job = audit(
+			99,
+			47,
+			`agent-infra-${domain}-migration`,
+			"agent-infra",
+			"2026-12-16T05:30:00Z",
+			{ verb: "create", code: 201 },
+		);
+		job.user = {
+			username: "system:serviceaccount:agent-infra:another-executor",
+		};
+		job.objectRef.resource = "jobs";
+		job.requestURI = "/apis/batch/v1/namespaces/agent-infra/jobs";
+		assert.throws(
+			() => proveHistoricalBaseline([...evidence(), job], snapshot, sources),
+			/Job creation/u,
+		);
+		job.requestReceivedTimestamp = "2026-12-15T12:20:19Z";
+		job.stageTimestamp = "2026-12-15T12:20:22Z";
+		const pending = {
+			...job,
+			stage: "RequestReceived",
+			stageTimestamp: job.requestReceivedTimestamp,
+			responseStatus: undefined,
+		};
+		assert.throws(
+			() =>
+				proveHistoricalBaseline(
+					[...evidence(), pending, job],
+					snapshot,
+					sources,
+				),
+			/Job creation/u,
+		);
+	}
+});
+
+test("the current installation label cannot conceal an intermediate change", () => {
+	const replace = (id, stamp, value) => {
+		const event = audit(99, id, "agent-infra", undefined, stamp);
+		event.user = { username: "another-admin" };
+		event.objectRef = {
+			resource: "namespaces",
+			name: "agent-infra",
+			uid: snapshot.namespaceUid,
+		};
+		event.requestURI = "/api/v1/namespaces/agent-infra";
+		event.installationId = value;
+		return event;
+	};
+	assert.throws(
+		() =>
+			proveHistoricalBaseline(
+				[
+					...evidence(),
+					replace(50, "2026-12-15T06:00:00Z", "replacement"),
+					replace(51, "2026-12-15T09:00:00Z", snapshot.installationId),
+				],
+				snapshot,
+				sources,
+			),
+		/namespace identity changed/u,
+	);
+});
+
+test("replacing the reception time of the same original request changes the proof", () => {
+	const events = evidence();
+	const earlier = proveHistoricalBaseline(events, snapshot, sources);
+	events.find(
+		(event) =>
+			event.objectRef.name === "production-preflight-results" &&
+			event.user.extra?.["agent-infra.agora.io/github-run-id"]?.[0] ===
+				"49535013176",
+	).requestReceivedTimestamp = "2026-12-15T12:11:59Z";
+	assert.notEqual(proveHistoricalBaseline(events, snapshot, sources), earlier);
+});
+
 test("a result PATCH contradicts the first failed outer gate and cannot be used as proof", () => {
 	const events = evidence();
 	events.push(
@@ -188,6 +271,23 @@ test("a result PATCH contradicts the first failed outer gate and cannot be used 
 	assert.throws(
 		() => proveHistoricalBaseline(events, snapshot, sources),
 		/contradicts the failed outer gate/u,
+	);
+});
+
+test("an accepted redemption after a reported 403 leaves the old execution unresolved", () => {
+	const rejected =
+		"$ deploy.sh prod diff\n$ deploy.sh prod gate\n$ deploy.sh prod deploy\nORDINARY_READBACK_REDEEM_HTTP 403\n";
+	assert.equal(
+		historicalResultWriteBoundary(49535013176, rejected),
+		"may-have-submitted",
+	);
+	assert.throws(
+		() =>
+			historicalResultWriteBoundary(
+				49535013176,
+				`${rejected}ORDINARY_READBACK_REDEEM_HTTP 202\n`,
+			),
+		/terminal gate are unbound/u,
 	);
 });
 
@@ -211,6 +311,27 @@ test("interrupted consumption requires a uniquely correlated terminal server res
 			"production-baseline-5758-801803dd71c743143330f1a1",
 		),
 	};
+	assert.equal(
+		readBaselineConsumption([event], baseline, digest, hash, {
+			...baseline,
+			version: event.objectRef.resourceVersion,
+			marker: "different",
+		}).state,
+		"unknown",
+	);
+	assert.equal(
+		readBaselineConsumption(
+			[
+				rejected,
+				{ ...competing, stage: "RequestReceived", user: { username: "other" } },
+			],
+			baseline,
+			digest,
+			hash,
+			baseline,
+		).state,
+		"unknown",
+	);
 	assert.equal(
 		readBaselineConsumption(
 			[
@@ -282,6 +403,54 @@ test("interrupted consumption requires a uniquely correlated terminal server res
 });
 const requestAt = "2026-12-16T07:34:00Z";
 
+test("receiver decisions and downstream completion must independently match every frozen request", () => {
+	const archives = [...actionsFixture().archives.values()];
+	const windows = [...historicalApplySteps]
+		.slice(1)
+		.map(([run, [from, to]]) => ({
+			run,
+			from,
+			to,
+			scopes: archives.filter(
+				(archive) =>
+					archive.run.id === run &&
+					archive.name.startsWith("ordinary-readback-scope-"),
+			),
+		}));
+	const read = (records) =>
+		confirmHistoricalOrdinaryReadbacks(
+			records,
+			windows,
+			snapshot.installationId,
+		);
+	assert.throws(
+		() => read(undefined),
+		/original receiver and downstream records unavailable/u,
+	);
+	const original = historicalRedemptionFixture(
+		archives,
+		snapshot.installationId,
+	);
+	assert.equal(read(original).length, 3);
+	for (const changed of [
+		(records) => records.decisions.pop(),
+		(records) => records.operations.pop(),
+		(records) => {
+			records.decisions.at(-1).status = 202;
+		},
+		(records) => {
+			records.submissions[0].scopeId = 100;
+		},
+		(records) => {
+			records.operations.at(-1).state = "running";
+		},
+	]) {
+		const records = structuredClone(original);
+		changed(records);
+		assert.throws(() => read(records));
+	}
+});
+
 function simulatedClaims(t) {
 	const root = mkdtempSync(join(tmpdir(), "production-baseline-claim-"));
 	t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -304,7 +473,7 @@ function simulatedClaims(t) {
 			const root = process.env.BASELINE_TEST_APIS;
 			const readObject = () => baselineObject(JSON.parse(readFileSync(join(root, "object.json"), "utf8")));
 			try {
-				const result = await reserveBaselineConfirmation({ env: process.env, snapshot: { baseline: readObject() },
+				const result = await reserveBaselineConfirmation({ env: process.env, job: Number(process.env.BASELINE_TEST_JOB || 42), snapshot: { baseline: readObject() },
 					marker: "${digest}", recordRequest: (hash) => console.log(hash), readObject,
 					readAudit: () => readFileSync(join(root, "audit.jsonl"), "utf8").trim().split("\\n").map(JSON.parse) });
 				console.log(result.result.state);
@@ -317,6 +486,7 @@ function simulatedClaims(t) {
 			env: {
 				...process.env,
 				BASELINE_TEST_APIS: root,
+				RUNNER_TEMP: root,
 				KUBERNETES_CA_FILE: join(root, "ca.pem"),
 				ACTIONS_ID_TOKEN_REQUEST_URL:
 					"https://oidc.actions.githubusercontent.com/test",
@@ -332,19 +502,43 @@ function simulatedClaims(t) {
 		assert.deepEqual(await once(child, "close"), [0, null]);
 		return stdout.trim().split("\n");
 	};
-	const events = () =>
-		readFileSync(join(root, "audit.jsonl"), "utf8")
-			.trim()
-			.split("\n")
-			.map(JSON.parse);
-	return { run, events };
+	const lines = (name) => {
+		try {
+			return readFileSync(join(root, name), "utf8").trim().split("\n");
+		} catch (error) {
+			if (error.code !== "ENOENT") throw error;
+			return [];
+		}
+	};
+	const events = () => lines("audit.jsonl").map(JSON.parse);
+	return { run, events, submissions: () => lines("patch-submissions") };
 }
 
+test("a same-job restart after an unaudited request timeout sends no second PATCH", async (t) => {
+	const cluster = simulatedClaims(t);
+	const first = await cluster.run({ BASELINE_TEST_UNAUDITED_TIMEOUT: "1" });
+	assert.equal(first.at(-1), "refused");
+	assert.equal(cluster.submissions().length, 1);
+	assert.deepEqual(cluster.events(), []);
+	const second = await cluster.run();
+	assert.equal(second.at(-1), "refused");
+	assert.equal(cluster.submissions().length, 1);
+	assert.equal(
+		cluster.events().filter((event) => event.responseStatus.code === 200)
+			.length,
+		0,
+	);
+	assert.equal(
+		[first, second].filter((result) => result.includes("consumed")).length,
+		0,
+	);
+});
+
 test("two independent Apply contexts cannot both consume the frozen Kubernetes object", async (t) => {
-	const { run, events } = simulatedClaims(t);
+	const { run, events, submissions } = simulatedClaims(t);
 	const [first, second] = await Promise.all([
-		run({ BASELINE_TEST_APPLY_RACE: "2" }),
-		run({ BASELINE_TEST_APPLY_RACE: "2" }),
+		run({ BASELINE_TEST_APPLY_RACE: "2", BASELINE_TEST_JOB: "43" }),
+		run({ BASELINE_TEST_APPLY_RACE: "2", BASELINE_TEST_JOB: "44" }),
 	]);
 	assert.deepEqual([first.at(-1), second.at(-1)].sort(), [
 		"consumed",
@@ -354,6 +548,7 @@ test("two independent Apply contexts cannot both consume the frozen Kubernetes o
 		events().filter((event) => event.responseStatus.code === 200).length,
 		1,
 	);
+	assert.equal(submissions().length, 2);
 });
 
 test("a lost successful response grants no write authority and is read back without another PATCH", async (t) => {
