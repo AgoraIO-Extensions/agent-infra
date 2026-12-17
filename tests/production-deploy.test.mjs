@@ -2927,6 +2927,11 @@ esac
 		/original receiver and downstream records unavailable/u,
 	);
 	assert.equal(pruneCount(), beforePlan);
+	assert.equal(existsSync(join(fixture, "patch-submissions")), false);
+	assert.equal(
+		h.calls().filter((call) => call === "deploy.sh prod deploy").length,
+		0,
+	);
 	assert.equal(
 		h.run("plan", { ...deploy, ...providerEnv }),
 		0,

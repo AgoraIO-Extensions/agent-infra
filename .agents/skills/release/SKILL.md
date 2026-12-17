@@ -160,6 +160,10 @@ node deploy/release/production-release.ts <冻结完整提交> <生产 Verify �
 队列回执提供 `baselineConfirmation`。只有收到本次用户明确委托且派单涵盖冻结提交时走此路径。队列标识、已登记修正、
 普通 Daily 派单与离线软件交付均不授予例外委托。
 
+当前正式读面无法取得这三次旧回读的原发送记录、兑换决定和逐笔下游终态。旧 GitHub 工件保留范围和原件身份，ACK API 审计
+记录集群对象请求，旧兑换服务的 challenge 与 JTI 仅保存在当时的进程。指定 Plan 在缺证时拒绝，原失败继续显示。只有取得
+可关联到原 attempt、范围和同一安装的独立原件，才能重新判断。新的审批、Verify 或重跑均无法补齐这段旧证据。
+
 现有 releaser 复核该派单，并按原生作业及 Plan 回执确认末次失败只运行到 Plan。按第 3 步的登记格式绑定该 attempt、
 实际时段和本次冻结提交的修正。随后使用现有生产 `verify`，
 把 `baseline_confirmation` 设为 `observe`。向原发布判断入口传入派单冻结的完整提交，和经核实的 ACK 集群与区域。

@@ -27,7 +27,8 @@ import { historicalActionsLists, historicalBaselineWindow, historicalProductionB
 	readBaselineClaimRequest } from "../release/production-baseline-history.ts";
 import { readProductionBaselineAudit, type AuditTarget } from "./production-baseline-audit.ts";
 import { readProductionReplicaIdentity } from "./ordinary-production-readback.ts";
-import { HistoricalReadbackUnavailable, readHistoricalOrdinaryReadbackRecords } from "./historical-ordinary-readback-records.ts";
+import { HistoricalReadbackUnavailable } from "./historical-ordinary-readback-records.ts";
+import { readHistoricalOrdinaryReadbackRecords } from "./historical-ordinary-readback-source.ts";
 import { baselineApproval, baselineContent, baselineDigest, baselineObject, confirmBaselineAuditRead, historicalBaselineApplies, historicalResultWriteBoundary,
 	readBaselineConsumption, runProtectedBaselineConfirmation, type HistoricalLog,
 	type BaselineObject, type BaselinePlan, type BaselineSnapshot } from "./production-baseline-confirmation.ts";

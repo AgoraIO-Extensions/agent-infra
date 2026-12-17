@@ -7,14 +7,6 @@ export type ReadbackWindow = {
 	scopes: { id: number; name: string }[];
 };
 
-/** The installed receivers for the original attempts kept challenges and replays
- * in memory. The existing GitHub and ACK records do not carry their request ledger
- * or downstream transaction records. No provider with those records is configured.
- */
-export function readHistoricalOrdinaryReadbackRecords(): unknown {
-	return undefined;
-}
-
 const identifier = /^[a-z0-9-]{8,128}$/u;
 const validId = (value: unknown): value is string => typeof value === "string" && identifier.test(value);
 const ordered = (before: string, after: string) => Date.parse(before) <= Date.parse(after);

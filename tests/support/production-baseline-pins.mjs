@@ -1,44 +1,32 @@
-import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 
-const pinPath = process.env.BASELINE_TEST_HISTORICAL_PINS;
-if (!pinPath) throw new Error("Missing synthetic historical artifacts");
-const pins = JSON.parse(readFileSync(pinPath, "utf8"));
-// Only the published artifact references are substituted. The real CLI still
-// fetches, verifies and unpacks ZIPs with its production reader.
+const artifactFixture = new URL(
+	"./production-baseline-published-artifacts.mjs",
+	import.meta.url,
+).href;
+const recordsFixture = new URL(
+	"./production-baseline-records-io.mjs",
+	import.meta.url,
+).href;
+
+// Only the historical inputs and unavailable external I/O have test implementations.
 registerHooks({
-	load(url, context, nextLoad) {
-		const result = nextLoad(url, context);
-		const records = process.env.BASELINE_TEST_REDEMPTION_RECORDS;
+	resolve(specifier, context, nextResolve) {
+		const result = nextResolve(specifier, context);
 		if (
-			records &&
-			url.endsWith("/deploy/ack/historical-ordinary-readback-records.ts")
+			result.url.endsWith(
+				"/deploy/release/production-baseline-published-artifacts.ts",
+			) &&
+			context.parentURL !== artifactFixture
 		) {
-			const source = Buffer.from(result.source).toString("utf8");
-			return {
-				...result,
-				source:
-					`import{readFileSync}from"node:fs";\n` +
-					source.replace(
-						"return undefined;",
-						`return JSON.parse(readFileSync(${JSON.stringify(records)}, "utf8"));`,
-					),
-			};
+			return { url: artifactFixture, format: "module", shortCircuit: true };
 		}
-		if (!url.endsWith("/deploy/release/production-baseline-history.ts"))
-			return result;
-		let source =
-			typeof result.source === "string"
-				? result.source
-				: Buffer.from(result.source).toString("utf8");
-		for (const [original, synthetic] of Object.entries(pins)) {
-			if (!source.includes(JSON.stringify(original)))
-				throw new Error("Unknown artifact pin");
-			source = source.replaceAll(
-				JSON.stringify(original),
-				JSON.stringify(synthetic),
-			);
+		if (
+			process.env.BASELINE_TEST_REDEMPTION_RECORDS &&
+			result.url.endsWith("/deploy/ack/historical-ordinary-readback-source.ts")
+		) {
+			return { url: recordsFixture, format: "module", shortCircuit: true };
 		}
-		return { ...result, source };
+		return result;
 	},
 });

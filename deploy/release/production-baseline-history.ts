@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import { isProductionAdoption } from "../ack/production-adoption.ts";
 import { completeListing } from "./pr-gate-receipt.mjs";
 import type { previewArtifactReader } from "./preview-artifact.ts";
+import { originalApplyScopes, originalHistory, type Artifact, type Expected } from "./production-baseline-published-artifacts.ts";
 
 const repository = "AgoraIO-Extensions/agent-infra";
 const repositoryId = 1316991471;
@@ -15,29 +16,6 @@ const runId = /^[1-9][0-9]{0,14}$/u;
 type Api = (path: string, flags?: string[]) => any;
 type Reader = Pick<ReturnType<typeof previewArtifactReader>, "readVerified">;
 type Phase = "plan" | "apply";
-type Artifact = [number, string];
-type Expected = [run: number, command: string, conclusion: string, startedAt: string, completedAt: string,
-	planJob: number, applyJob: number | null, planArchive: Artifact, applyArchive?: Artifact];
-
-// #5758 names one exact history. These are the native attempt and ZIP references,
-// including other commands that occupied the same write queue.
-const originalHistory: Expected[] = [
-	[49325066018,"deploy","success","2026-12-14T15:42:03Z","2026-12-14T17:25:55Z",151778555910,151810553950,[16781485303,"sha256:f03fa5ad5fcc623705191722b53dc05e7be56b7fc1d2ac36923d6f7e66ea220f"],[16788533439,"sha256:1b8086ab917efa0e7901dc39f58cc1287e9e6b4e9311901e4750f83e9c7a2842"]],
-	[49443420597,"accept","failure","2026-12-15T02:02:45Z","2026-12-15T02:04:25Z",152198334364,null,[16834713022,"sha256:82f2f2b2c6911d25387eaa5fa42c160206cbc2762d63c009d7902c5a0657c3f7"]],
-	[49462625882,"accept","failure","2026-12-15T04:23:17Z","2026-12-15T04:24:55Z",152263199017,null,[16844185132,"sha256:a19c595d7773b4e4d4da392a5c5f76af0d6ee281ed0560b84051e90e07c7da8c"]],
-	[49478174823,"accept","failure","2026-12-15T06:18:49Z","2026-12-15T06:33:03Z",152314812489,null,[16850642032,"sha256:14cbe1c59e6d4898ba4bd9950d2d01b1bd7f996bf99e0b4918d6d3aaa33f2d1e"]],
-	[49487135308,"deploy","failure","2026-12-15T07:20:43Z","2026-12-15T07:26:31Z",152344518217,null,[16854591575,"sha256:83625b62386c85a29b96b77f8ede689c4b93a5d834bd76a4fda0903005c5e8ae"]],
-	[49488449033,"deploy","failure","2026-12-15T07:29:37Z","2026-12-15T07:36:16Z",152348910672,null,[16854641767,"sha256:d22baffa03e15ccbfe1ac27ee570eaaf359ba781a2ec545e882c49f73894c718"]],
-	[49489674128,"deploy","failure","2026-12-15T07:37:42Z","2026-12-15T07:56:03Z",152352978855,152357025216,[16855377153,"sha256:fd0dab9c7bc31739913cf0467979c0b637d7c8f7ef147bc525b5a372bbd826e1"],[16855219706,"sha256:befe8730c7b1c393c0c9dacff9ccb714349b9c687f5c7633326378e49e2bf6f6"]],
-	[49494946195,"deploy","failure","2026-12-15T08:11:37Z","2026-12-15T08:41:39Z",152370503482,null,[16859328265,"sha256:3a06e2fe2b29e30751d22d79459ab041e5a47dbbb1650b0a0d921c2abd82a533"]],
-	[49535013176,"deploy","failure","2026-12-15T12:00:17Z","2026-12-15T12:20:31Z",152508936409,152514273040,[16877804368,"sha256:1780ab0fcc6ed6c1e972809373591c2f30c2f08a84aa56e5e663852646698231"],[16878296710,"sha256:b0895e8161d9bb24dfdb2bf62eede0bfbb50907f095499fb179e3d06fcf0515b"]],
-	[49592147065,"deploy","failure","2026-12-15T16:39:52Z","2026-12-15T16:46:42Z",152712249560,null,[16906215926,"sha256:414980a78689af0db03a01f82cce241e3e47ee8b3e5e67c00043d8ffbe91fc08"]],
-	[49665316902,"verify","success","2026-12-15T22:38:37Z","2026-12-15T22:42:03Z",152974693889,null,[16936824874,"sha256:2c6a2edf48deb48ba2b93676e4278cb60685e714dfcf6a3a40c8e1ef4156cb42"]],
-	[49666752955,"deploy","failure","2026-12-15T22:46:31Z","2026-12-15T23:00:57Z",152979769404,152983728068,[16938478323,"sha256:205593cbbf7366a39b5e6d669d5ef00c1eb944f538328618d643c7ade8c02860"],[16939443117,"sha256:b411bf240c677f3d49e55732bca21861c81bc438deffbba1f03368ef4fa22106"]],
-	[49686859449,"deploy","failure","2026-12-16T00:48:23Z","2026-12-16T00:53:42Z",153050294703,null,[16950000956,"sha256:b8d7675d1fdd17bc71aa9ab1d2f17b5aca7c0c2694708ae658a35a70761cc297"]],
-	[49699318331,"accept","failure","2026-12-16T02:11:41Z","2026-12-16T02:30:00Z",153092449407,null,[16954734013,"sha256:459f30ffd50e6812de64789367f079e2eef6a3b77f0d7274971250807e321251"]],
-	[49718697384,"deploy","failure","2026-12-16T04:29:57Z","2026-12-16T04:34:51Z",153156730923,null,[16963670241,"sha256:16936f97233e767e3d2a5fe574d2f8b55bd8767271704e342bf71f1a4337e89e"]],
-];
 export const historicalProductionBaseline = {
 	run: originalHistory[0][0],
 	failure: originalHistory.at(-1)![0],
@@ -46,12 +24,6 @@ export const historicalProductionBaseline = {
 	version: "v0.1.27",
 	publication: { runId: 49096863855, attempt: 1 },
 };
-
-const originalApplyScopes = new Map<number, [string, number, string][]>([
-	[49489674128, [["ordinary-readback-scope-1-apply-94b705581d5eaa5a073c90a04ebd489abc233136f656ef49477d06048fe2d328",16856620257,"sha256:1f9b4ad4e1590b93c55edd2e3dcaac36845c943ad343bda72fdee6d75963cb5b"],["ordinary-readback-scope-1-apply-6f5ce26bc0155d352c526c4476b9facbdac09dee43e53ec2331bfa8be72e521c",16854734700,"sha256:d5636e695ef745fda54f57c4c843e1fb31da84944cde439df2a9306492a21d72"]]],
-	[49535013176, [["ordinary-readback-scope-1-apply-95717e4eed0ddb074fc889b87cdfec248a2011ac005973e9a5129500ece031d9",16879295670,"sha256:fc9cd8d747c460a5f9340871fe91e746bb7e656db609c15f9a388046b90609f8"],["ordinary-readback-scope-1-apply-45ca063f16873cf1101648c4ddb21da8b0434be74145527cdd9286a2b734c782",16878526617,"sha256:cad96b9e81581f77ffe6b24cca7c0d2451a65eb914db19f78986ece6d8a1e01c"]]],
-	[49666752955, [["ordinary-readback-scope-1-apply-6f3825e6204f6d4ebd0d3f3a93b0f78d244f2bde98a95b40c99216043b816fce",16939443080,"sha256:db0cb2c4b59d05a840b2b949f54c7e9347bc569e7602fd3b96a1cb14cc974723"],["ordinary-readback-scope-1-apply-8b9f780ecda0e85ccc3f39a359122eb842dc77ab7edc0a5886bfaa5b99fc4026",16939203828,"sha256:7ffafb372e0feda8391478bd6d17025c3e8a2a1505180eae5315f9cd67329d95"]]],
-]);
 
 function inspectRun(run: any, id: number, command: string) {
 	assert(run?.id === id && run.run_attempt === 1 && run.event === "workflow_dispatch" &&
