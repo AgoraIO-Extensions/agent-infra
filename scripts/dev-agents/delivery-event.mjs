@@ -12,6 +12,7 @@ import {
 	writeWakeNotices,
 } from "./patrol.mjs";
 import {
+	builtinBlocker,
 	listBlockers,
 	markBlocked,
 	peekNotices,
@@ -32,9 +33,24 @@ import {
 const REPO_URL = `https://github.com/${REPOSITORY}`;
 const ordinary = (record) =>
 	record &&
+	!builtinBlocker(record.key) &&
 	!/^(?:human|deploy)-/.test(record.key) &&
 	!record.ask &&
 	["pr", "issue", "blocker"].includes(record.wait?.kind);
+
+function waitsForPull(record, number) {
+	const matches = record.wait?.kind === "pr" && record.wait.pr === number;
+	if (!builtinBlocker(record.key)) return ordinary(record) && matches;
+	// A built-in PR wait normally has no explicit condition. A contradictory
+	// legacy record cannot be routed by the key alone.
+	return (
+		record.key === `pr-${number}` &&
+		record.kind === "pr" &&
+		record.ask == null &&
+		record.checkAt == null &&
+		(record.wait == null || matches)
+	);
+}
 
 function readPull(number) {
 	const result = execFileSync(
@@ -99,11 +115,7 @@ function parseEvent(kind, target) {
 	if (kind === "pr-merged")
 		return {
 			id: `pr:${number}`,
-			matches: (record) =>
-				record.key === `pr-${number}` ||
-				(ordinary(record) &&
-					record.wait.kind === "pr" &&
-					record.wait.pr === number),
+			matches: (record) => waitsForPull(record, number),
 			verified: ({ github }) => {
 				const pull = github.pull(number);
 				return (

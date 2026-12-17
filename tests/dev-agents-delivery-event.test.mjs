@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { readdirSync, readFileSync } from "node:fs";
+import { readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -313,4 +313,43 @@ test("resolved human, deployment and natural events are left to their existing f
 		assert.equal(h.blocker(`waiting-on-${key}`).status, "waiting");
 	}
 	assert.deepEqual(h.notices(OWNER), []);
+});
+
+test("a merge preserves contradictory built-in PR registrations", (t) => {
+	const h = setup(t);
+	const target = `${repo}/pull/51`;
+	const github = {
+		...h.github,
+		pull: () => ({ number: 51, merged: true, url: target }),
+	};
+	h.state("blocker", "open", "pr-51", "--agent", "main", "--issue", "42");
+	const registered = h.blocker("pr-51");
+	rmSync(join(h.dir, "blockers", "pr-51.json"));
+	const invalid = [
+		{ ask: { who: "user" } },
+		{ kind: "deploy" },
+		{ kind: "global" },
+		{ checkAt: "2030-01-01T00:00:00Z" },
+		{ wait: { kind: "person" } },
+		{ wait: { kind: "event" } },
+		{ wait: { kind: "deployed", target: "p1", pr: 51 } },
+		{ wait: { kind: "issue", issue: 51 } },
+		{ wait: { kind: "blocker", key: "other" } },
+		{ wait: { kind: "pr", pr: 52 } },
+		{ key: "pr-52", wait: { kind: "pr", pr: 51 } },
+	];
+	for (const fields of invalid) {
+		const record = { ...registered, ...fields };
+		const file = join(h.dir, "blockers", `${record.key}.json`);
+		writeFileSync(file, JSON.stringify(record));
+		assert.equal(
+			h.event("pr-merged", target, { github }).resolved,
+			0,
+			JSON.stringify(fields),
+		);
+		assert.deepEqual(h.blocker(record.key), record);
+		rmSync(file);
+	}
+	assert.deepEqual(h.notices(OWNER), []);
+	assert.deepEqual(h.wakes(OWNER), []);
 });
