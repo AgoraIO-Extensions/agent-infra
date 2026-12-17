@@ -80,17 +80,47 @@ description: 推进一个 Issue 或一张地图到合入、部署与验收，或
 1. 按 AGENTS.md「Codex Agents」的表，为本批每个子 Issue 派出它所处阶段的下一个 Agent。
    sub-issue 全部关闭的下层地图：非现场 AC 已由子项证据覆盖时关闭它，仍有未勾选的现场 AC 时先加 `acceptance:pending`；
    还需要自身改动时从 implementer 开始。
-2. Agent 交回后，用 `state.mjs set <n> waiting="<在等什么>" --agent main` 记下状态，回到第 2 步重新计算并派出下一批。
+2. Agent 交回后，回读 GitHub 和该阶段的证据，用 `state.mjs set <n> waiting="<在等什么>" --agent main` 记下状态。
+   按下方「接续已确认的交付事件」处理已核实的合入或关闭。
    reviewer 第 2 轮后仍不通过时，主会话自己决定：剩余问题在本 Issue 的 AC 内就再派 implementer 修；PR 过大时按第 6 步
    拆出子 Issue，本 PR 缩到已通过的部分。只有需要改 AC 或产品范围时才问用户。
-   在等本会话负责的 PR 的必需检查时不必登记卡点，结束本轮即可：检查在本会话最后一次 hook 之后结束时，巡检把结果通知本会话。
+   在等本会话负责的 PR 必需检查时，还有并行工作且本机 `gh` 支持订阅，可以在当前回合订阅一次检查或提交变化。
+   先启动订阅再回读，收到事件后按 PR 当前完整 head 核对必需检查。检查结果以回读为准。
+
+   ```bash
+   gh event listen --resource '<本仓库 PR 完整 URL>' --timeout 10m \
+     --event com.github.pull_request.check_suite.status.changed.v1,com.github.pull_request.head.changed.v1
+   ```
+
+   不支持订阅、订阅超时或只剩等待时，结束本轮即可。检查在本会话最后一次 hook 之后结束时，巡检把结果通知本会话。
    在等部署或其他运行结果时，按第 5 步登记卡点后结束本轮，不在 goal 回合里轮询；条件满足时巡检叫回本会话。
 3. 第 2 步算不出 frontier 时：有待关闭地图或入口地图的子 Issue 全部关闭，进入第 7 步；入口是单个 Issue 且已关闭，
-   回读关闭状态后更新本机 Orca 卡片，再汇报结束。其余进入第 5 步。
+   回读关闭后执行接续命令，更新本机 Orca 卡片，再汇报结束。其余进入第 5 步。
 
 本机 Orca 按已确认的实施、评审或等待状态更新卡片。Agent 结果先按本流程核对，合入、发布和现场验收由对应角色执行。
 
 完成条件：本批每个子 Issue 都已派出 Agent，或已记下在等什么。
+
+### 接续已确认的交付事件
+
+主会话在最新 main 的仓库根目录执行接续命令。回读本仓库 PR 已合入后运行第一条，再回读主 Issue。
+如果主 Issue 已实际关闭，运行第二条。单票、子 Issue 或地图关闭的回读也用第二条。
+根据证据另行解除普通卡点后，运行第三条接续直接等它的卡点。
+
+```bash
+node scripts/dev-agents/delivery-event.mjs pr-merged 'https://github.com/AgoraIO-Extensions/agent-infra/pull/<PR>'
+node scripts/dev-agents/delivery-event.mjs issue-closed 'https://github.com/AgoraIO-Extensions/agent-infra/issues/<Issue>'
+node scripts/dev-agents/delivery-event.mjs blocker-resolved '<卡点 key>'
+```
+
+命令只处理匹配的显式等待，回读事实与负责关系后通知相应会话。加 `--dry-run` 可预览解除和通知数量。
+结果为 `busy`、`deferred` 或 `unverified` 时保留巡检复查。部署、人工事项和自然事件沿第 5 步的方式处理。
+
+主会话收到通知或确认自己负责的事项有变化，当轮回到第 2 步重读原生依赖、开放状态和在途工作，重算可推进批次。
+同一负责人按当前 goal 自行接续。范围明确且互不重叠的事项可以并行，仍有前置或显式暂停、延期的事项继续等待。
+Agent 交回只更新工作状态。必需检查、合入、部署与现场验收的进展分别用本流程要求的证据核对。
+
+汇报本轮实际推进、仍等的前置、下次复查和确需用户本人处理的事项。无变化时简述等待条件和下次复查。
 
 ## 5. 卡住
 
@@ -107,7 +137,8 @@ description: 推进一个 Issue 或一张地图到合入、部署与验收，或
 4. 需要其他会话做的事，用 `state.mjs notify <issue> <内容> --from <本会话 ID>` 交给该 Issue 的负责会话；内容写当前完整状态，
    规则见 AGENTS.md「Codex Agents」。
 5. 仍有未关闭子项却没有 frontier 时，用 `state.mjs log <N> "卡点：<清单>" --agent main` 记下每个卡点和处理后从哪一步继续，
-   然后更新本机 Orca 的等待状态并结束本轮。卡点标为 resolved 后，巡检的 `--wake` 会把本会话叫回来。
+   然后更新本机 Orca 的等待状态并结束本轮。普通卡点标为 resolved 后，按第 4 步接续直接相关的等待。
+   巡检的 `--wake` 会复查剩余等待。
 
 完成条件：每个卡住的子 Issue 都有带等待条件的卡点记录，需要人的都已登记为人工事项。
 
@@ -128,6 +159,7 @@ description: 推进一个 Issue 或一张地图到合入、部署与验收，或
 1. 逐个关闭待关闭地图：在正文写明以 not planned 关闭的子 Issue 及原因，然后关闭。
 2. 入口地图的子 Issue 全部关闭后：正文有 `AC-N` 时，非现场 AC 已由子项证据覆盖就关闭它，仍有未勾选的现场 AC 时先加
    `acceptance:pending`；还需要自身改动时当作交付票按第 3、4 步推进。没有 AC 时按上一条关闭。
-3. 回读入口地图关闭后更新本机 Orca 的关闭状态。仍有未关闭的子 Issue 时回到第 2 步。
+3. 回读每张地图实际关闭后执行第 4 步的 Issue 接续命令。入口地图关闭后更新本机 Orca 的关闭状态。
+   仍有未关闭的子 Issue 时回到第 2 步。
 
 完成条件：本轮关闭的地图正文都写明了 not planned 子项及原因；入口地图已关闭或已作为交付票派出，或已回到第 2 步。

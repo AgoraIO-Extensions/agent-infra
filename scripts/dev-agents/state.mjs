@@ -921,6 +921,7 @@ export function openBlocker(
 	const declared = condition
 		? {
 				wait: condition,
+				...(!TIMED_WAITS.has(condition.kind) && { registration: randomUUID() }),
 				status: "waiting",
 				updatedAt: utcNow(now),
 				...(task ? { ask: task } : {}),
@@ -1074,13 +1075,14 @@ export function productionBlockerCanResolve(record, successStartedAt) {
 // updateBlocker() sets a blocker's status. With `expect`, the registration
 // the patrol read (its updatedAt and wait condition), it leaves a blocker
 // declared again since then alone and returns null: the patrol's result was
-// about the registration it read. updatedAt has whole seconds, so a
-// condition declared again within the same second differs only in `wait`.
+// about the registration it read. Declared ordinary waits carry a unique
+// registration so re-registering within the same second can still be detected.
 export function updateBlocker(
 	key,
 	{
 		status,
 		conclusion,
+		resolutionEvent,
 		expect,
 		failureAttempt,
 		expectRegistration,
@@ -1129,16 +1131,21 @@ export function updateBlocker(
 			);
 		if (
 			expect &&
-			((Object.hasOwn(expect, "failureAttempt") &&
-				record.failureAttempt !== expect.failureAttempt) ||
+			((Object.hasOwn(expect, "status") && record.status !== expect.status) ||
+				(Object.hasOwn(expect, "waiting") &&
+					JSON.stringify(record.waiting) !== JSON.stringify(expect.waiting)) ||
+				(Object.hasOwn(expect, "failureAttempt") &&
+					record.failureAttempt !== expect.failureAttempt) ||
 				(record.updatedAt ?? null) !== (expect.updatedAt ?? null) ||
 				JSON.stringify(record.wait ?? null) !==
 					JSON.stringify(expect.wait ?? null))
 		)
 			return null;
+		delete record.resolutionEvent;
 		Object.assign(
 			record,
 			{ status, updatedAt: utcNow(now) },
+			resolutionEvent ? { resolutionEvent } : {},
 			conclusion ? { conclusion } : {},
 			failureAttempt ? { failureAttempt } : {},
 			key === "deploy-production" ? { registration: randomUUID() } : {},
@@ -1516,6 +1523,10 @@ function eventNoticeWithIssues(notice, issues) {
 // Only checks written directly to this session can record its receipt.
 function activeInboxNotices(inbox, session, dir, now) {
 	return inbox.notices.filter(current(now)).flatMap((notice) => {
+		if (notice.key.startsWith(DELIVERY_NOTICE_PREFIX)) {
+			const issues = liveDeliveryIssues(notice, now);
+			return issues.length ? [deliveryNoticeWithIssues(notice, issues)] : [];
+		}
 		if (!notice.eventCheckId && !notice.eventTransfer) return [notice];
 		const check =
 			notice.eventTransfer ??
@@ -1666,6 +1677,122 @@ export function writeEventCheckNotice(
 	);
 }
 
+export function ordinaryDeliveryBlocker(record) {
+	return Boolean(
+		record &&
+			!builtinBlocker(record.key) &&
+			!/^(?:human|deploy)-/.test(record.key) &&
+			!record.ask &&
+			["pr", "issue", "blocker"].includes(record.wait?.kind),
+	);
+}
+
+export function blockerResolutionEvent(record) {
+	if (!ordinaryDeliveryBlocker(record) || record.status !== "resolved")
+		return null;
+	// Old state lacks a registration token. Its recorded declaration and
+	// resolution timestamps give both delivery paths the same fallback.
+	const registration = record.registration
+		? [record.registration]
+		: [record.claimedAt, record.updatedAt, record.wait];
+	const identity = createHash("sha256")
+		.update(JSON.stringify(registration))
+		.digest("hex");
+	return `blocker:${record.key}:${identity}`;
+}
+
+export const DELIVERY_NOTICE_PREFIX = "resolved-delivery:";
+
+function deliveryNoticeText(key, issues) {
+	const [kind, target] = key.slice(DELIVERY_NOTICE_PREFIX.length).split(":");
+	const conclusion = {
+		issue: `Issue #${target} 已关闭`,
+		pr: `PR #${target} 已合入`,
+		blocker: `卡点 ${target} 已解除`,
+	}[kind];
+	if (!conclusion) throw new Error("STATE_DELIVERY_NOTICE_INVALID");
+	const waiting = issues.map((issue) => `#${issue}`).join("、");
+	return `交付接续：${conclusion}。本会话负责的 ${waiting} 在等它。按当前 goal 回读原生依赖及在途状态，再计算可推进批次。`;
+}
+
+function deliveryIssueExpiry(notice, issue) {
+	return notice.issueExpiresAt?.[issue] ?? notice.expiresAt;
+}
+
+function liveDeliveryIssues(notice, now) {
+	return (notice.issues ?? []).filter((issue) =>
+		current(now)({ expiresAt: deliveryIssueExpiry(notice, issue) }),
+	);
+}
+
+function deliveryNoticeWithIssues(notice, issues) {
+	const issueExpiresAt = Object.fromEntries(
+		issues.map((issue) => [issue, deliveryIssueExpiry(notice, issue)]),
+	);
+	const text = deliveryNoticeText(notice.key, issues);
+	assertRedacted(text);
+	return {
+		...notice,
+		issues,
+		text,
+		issueExpiresAt,
+		expiresAt: Object.values(issueExpiresAt).sort().at(-1),
+	};
+}
+
+// A hook can consume a notice between rounds. Carry forward only its unread
+// matching Issues and preserve the expiry recorded for each.
+export function reconcileDeliveryNotice(
+	session,
+	key,
+	{
+		live,
+		due = [],
+		expiresAt,
+		issueExpiresAt = {},
+		dir = stateDir(),
+		now = new Date(),
+	},
+) {
+	const path = noticePath(dir, session);
+	if (!due.length && !existsSync(path)) return;
+	ensureDir(join(dir, "notices"));
+	withLock(dir, `notices-${session}`, () => {
+		const notices = readJson(path, []).filter(current(now));
+		const previous = notices.find((item) => item.key === key);
+		const expiries = {};
+		if (previous) {
+			for (const issue of liveDeliveryIssues(previous, now))
+				if (!live || live.includes(issue))
+					expiries[issue] = deliveryIssueExpiry(previous, issue);
+		}
+		for (const issue of due)
+			expiries[issue] ??= issueExpiresAt[issue] ?? expiresAt;
+		const issues = Object.keys(expiries)
+			.map(Number)
+			.sort((a, b) => a - b);
+		if (
+			!due.length &&
+			(!previous || JSON.stringify(previous.issues) === JSON.stringify(issues))
+		)
+			return;
+		const next = notices.filter((item) => item.key !== key);
+		if (issues.length)
+			next.push(
+				deliveryNoticeWithIssues(
+					{
+						key,
+						state: "resolved",
+						at: previous?.at ?? utcNow(now),
+						issueExpiresAt: expiries,
+					},
+					issues,
+				),
+			);
+		writeAtomic(path, `${JSON.stringify(next, null, 2)}\n`);
+	});
+}
+
 // peekNotices() lists a session's unread notices without consuming them.
 export function peekNotices(
 	session,
@@ -1788,15 +1915,36 @@ export function moveNotices(
 						transferEventNotice(item, check, session, issues, dir, now)
 					)
 						handed.add(item);
-				} else {
-					const { key, state, text, expiresAt } = item;
-					addNotice(
-						session,
-						{ key, state, text, expiresAt, issues: item.issues },
-						{ dir, now },
-					);
-					handed.add(item);
+					continue;
 				}
+				const { key, state, text, expiresAt } = item;
+				if (key.startsWith(DELIVERY_NOTICE_PREFIX)) {
+					const currentOwners = readOwners({ dir });
+					const due = liveDeliveryIssues(item, now).filter(
+						(issue) =>
+							currentOwners[issue]?.session === session &&
+							(!issues || issues.includes(issue)),
+					);
+					if (due.length) {
+						const issueExpiresAt = Object.fromEntries(
+							due.map((issue) => [issue, deliveryIssueExpiry(item, issue)]),
+						);
+						reconcileDeliveryNotice(session, key, {
+							dir,
+							now,
+							due,
+							issueExpiresAt,
+						});
+						handed.add(item);
+					}
+					continue;
+				}
+				addNotice(
+					session,
+					{ key, state, text, expiresAt, issues: item.issues },
+					{ dir, now },
+				);
+				handed.add(item);
 			}
 		}
 		const kept = issues
@@ -1807,14 +1955,19 @@ export function moveNotices(
 						to.some((session) => sentBy(item, session)),
 				)
 			: [];
-		inbox.notices = kept;
+		const remaining = kept.map((item) => {
+			if (!handed.has(item) || !item.key.startsWith(DELIVERY_NOTICE_PREFIX))
+				return item;
+			const waiting = item.issues.filter((issue) => !issues.includes(issue));
+			return deliveryNoticeWithIssues(item, waiting);
+		});
 		for (const check of inbox.eventChecks) {
 			for (const issue of check.issues)
 				if (!issues || issues.includes(issue)) delete check.owners[issue];
 		}
 		if (inbox.eventChecks.length > 0)
 			writeEventChecks(dir, from, inbox.eventChecks, now);
-		writeAtomic(path, `${JSON.stringify(kept, null, 2)}\n`);
+		writeAtomic(path, `${JSON.stringify(remaining, null, 2)}\n`);
 		return handed.size;
 	});
 }
