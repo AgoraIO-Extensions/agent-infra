@@ -368,7 +368,7 @@ test("the heartbeat opens a listed takeover only after a fresh check, and a clai
 		const reads = [];
 		const read = run.github.issues;
 		run.github.issues = (numbers, options) => {
-			reads.push(options);
+			reads.push(options.fresh);
 			return read(numbers);
 		};
 		const open = await checkTakeover(GONE, {
@@ -377,7 +377,7 @@ test("the heartbeat opens a listed takeover only after a fresh check, and a clai
 			now: minutes(32),
 		});
 		assert.equal(open.ok, true);
-		assert.deepEqual(reads, [{ fresh: true }]);
+		assert.deepEqual(reads, [true]);
 		// The heartbeat confirms that it did not call Desktop. A later
 		// listing must still recheck after the user's session takes over.
 		markTakeoverNotCreated(GONE, open.creationId, { dir: run.dir });

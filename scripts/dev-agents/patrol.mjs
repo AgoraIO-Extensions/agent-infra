@@ -2264,7 +2264,12 @@ export async function checkTakeover(
 			github ??= await githubAdapter({ dir });
 			recheck = {
 				owners: readOwners({ dir }),
-				claims: issueClaims(github.issues(request.issues, { fresh: true })),
+				claims: issueClaims(
+					github.issues(request.issues, {
+						fresh: true,
+						request: roundReads().request,
+					}),
+				),
 			};
 		} catch (error) {
 			reason = `读取失败：${error instanceof Error ? error.message.split("\n")[0] : String(error)}`;
@@ -2355,9 +2360,10 @@ export function roundReads() {
 			const text = `${error?.stderr ?? ""}${error instanceof Error ? error.message : String(error)}`;
 			if (
 				!stopped &&
-				/HTTP 401|Bad credentials|HTTP 429|rate limit|HTTP 403.*(?:quota|limit)|API rate/i.test(
-					text,
-				)
+				(error?.code === "RATE_LIMITED" ||
+					/HTTP 401|Bad credentials|HTTP 429|rate limit|HTTP 403.*(?:quota|limit)|API rate/i.test(
+						text,
+					))
 			)
 				stopped = `GitHub 读取本轮已停止：${text.split("\n").find(Boolean)?.slice(0, 160) ?? ""}`;
 			throw error;
@@ -2380,13 +2386,44 @@ export function roundReads() {
 	};
 }
 
+function graphqlRateLimited(output) {
+	if (!output?.includes('"RATE_LIMITED"')) return false;
+	try {
+		const { errors } = JSON.parse(output);
+		return (
+			Array.isArray(errors) &&
+			errors.some(
+				(error) =>
+					error?.type === "RATE_LIMITED" ||
+					error?.extensions?.code === "RATE_LIMITED",
+			)
+		);
+	} catch {
+		return false;
+	}
+}
+
 function gh(args, timeout = 60_000) {
-	return execFileSync("gh", args, {
-		encoding: "utf8",
-		timeout,
-		maxBuffer: 16 * 1024 * 1024,
-		stdio: ["ignore", "pipe", "pipe"],
-	});
+	const graphql = args[0] === "api" && args[1] === "graphql";
+	const rateLimited = () =>
+		Object.assign(new Error("GitHub GraphQL: RATE_LIMITED"), {
+			code: "RATE_LIMITED",
+		});
+	let output;
+	try {
+		output = execFileSync("gh", args, {
+			encoding: "utf8",
+			timeout,
+			maxBuffer: 16 * 1024 * 1024,
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+	} catch (error) {
+		if (graphql && graphqlRateLimited(error?.stdout?.toString()))
+			throw rateLimited();
+		throw error;
+	}
+	if (graphql && graphqlRateLimited(output)) throw rateLimited();
+	return output;
 }
 
 export function githubStatus(run = gh, attempts = 3) {
@@ -2796,7 +2833,11 @@ export async function githubAdapter({ dir = stateDir() } = {}) {
 				run: (args) => request(() => gh(args)),
 				...options,
 			}),
-		pullRequest: (number) => readPullRequest(REPOSITORY, number, { dir }),
+		pullRequest: (number) =>
+			readPullRequest(REPOSITORY, number, {
+				dir,
+				api: (args) => JSON.parse(gh(args)),
+			}),
 		deployStatus: (target, { reads = roundReads(), now } = {}) =>
 			queue.patrolTargetStatus(target, {
 				api: (path, options = []) =>
@@ -3295,7 +3336,10 @@ export async function patrol({
 							owners: readOwners({ dir }),
 							claims: issueClaims(
 								reads.read(`issues-fresh/${issues.join(",")}`, () =>
-									github.issues(issues, { fresh: true }),
+									github.issues(issues, {
+										fresh: true,
+										request: reads.request,
+									}),
 								),
 							),
 						};

@@ -29,29 +29,43 @@ function fakeGh() {
 		return reply({ resources: {} });
 	}
 	if (args.includes("graphql")) {
-		const issue = args
-			.find((arg) => arg.startsWith("query="))
-			?.match(/i(\d+):issueOrPullRequest/);
-		if (!issue) {
+		const query = args.find((arg) => arg.startsWith("query=")) ?? "";
+		const issues = [...query.matchAll(/i(\d+):issueOrPullRequest/g)];
+		const ids = [...query.matchAll(/"(IC_\d+_\d+)"/g)].map((match) => match[1]);
+		if (!issues.length && ids.length) {
+			record("overflow");
+			if (settings.graphqlExit !== undefined) {
+				reply({ data: null, errors: [{ type: "RATE_LIMITED" }] });
+				process.exitCode = settings.graphqlExit;
+				return;
+			}
+			return reply({ data: { claims: ids.map(() => null) } });
+		}
+		if (!issues.length) {
 			record("pulls");
 			return reply({ data: { repository: { pullRequests: { nodes: [] } } } });
 		}
 		record("owners");
-		return reply({
-			data: {
-				repository: {
-					[`i${issue[1]}`]: {
-						__typename: "Issue",
-						state: "OPEN",
-						number: Number(issue[1]),
-						body: settings.provenance,
-						createdAt: "2026-12-01T00:00:00Z",
-						author: { __typename: "User", databaseId: 1 },
-						comments: { totalCount: 0, nodes: [] },
+		const count = settings.commentsPerIssue ?? 0;
+		const repository = Object.fromEntries(
+			issues.map(([, number]) => [
+				`i${number}`,
+				{
+					__typename: "Issue",
+					state: "OPEN",
+					number: Number(number),
+					body: settings.provenance,
+					createdAt: "2026-12-01T00:00:00Z",
+					author: { __typename: "User", databaseId: 1 },
+					comments: {
+						totalCount: count,
+						nodes: count > 0 ? [{ id: `IC_${number}_${count - 1}` }] : [],
 					},
 				},
-			},
-		});
+			]),
+		);
+		const claims = ids.map((id) => ({ id, updatedAt: "2026-12-01T00:00:00Z" }));
+		return reply({ data: { repository, claims } });
 	}
 	const run = (slot, status = "completed") => ({
 		id: 10 + slot,
@@ -119,8 +133,15 @@ function fakeGh() {
 			revision: 1,
 		});
 	}
-	if (path === "issues/801/comments?per_page=100") {
-		record("comments");
+	const commentIssue = /^issues\/(\d+)\/comments/.exec(path ?? "")?.[1];
+	if (commentIssue) {
+		record(
+			settings.commentsPerIssue !== undefined
+				? `comments ${commentIssue}`
+				: "comments",
+		);
+		if (commentIssue === "801" && settings.fresh401)
+			return fail("gh: Bad credentials (HTTP 401)");
 		return reply([[]]);
 	}
 	if (path === "pulls/57") {
@@ -172,13 +193,36 @@ function simulate(
 				"--input-type=module",
 				"-e",
 				`
-			import { githubAdapter, patrol } from "./scripts/dev-agents/patrol.mjs";
+			import { checkTakeover, githubAdapter, patrol } from "./scripts/dev-agents/patrol.mjs";
 			import { fakeDesktop, OWNER } from "./tests/dev-agents-patrol-harness.mjs";
-			import { readFileSync, writeFileSync } from "node:fs";
+			import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 			import { openBlocker } from "./scripts/dev-agents/state.mjs";
 			const dir = process.env.PATROL_TEST_DIR;
 			const now = new Date("2026-12-01T02:00:00Z");
-			const codex = fakeDesktop({ sessions: { [OWNER]: { mtimeMs: now.getTime() - 60_000 } } });
+			const fixture = JSON.parse(readFileSync(dir + "/settings.json", "utf8"));
+			const codex = fakeDesktop({ sessions: { [OWNER]: {
+				mtimeMs: now.getTime() - 60_000, archived: fixture.fresh401 === "patrol",
+			} } });
+			if (fixture.issueCount) {
+				const owners = {};
+				mkdirSync(dir + "/cache");
+				for (let n = 801; n < 801 + fixture.issueCount; n++) {
+					owners[n] = { session: OWNER, since: now.toISOString() };
+					const count = fixture.commentsPerIssue;
+					const comments = Array.from({ length: count }, (_, i) => ({
+						id: "IC_" + n + "_" + i, claim: null, updated_at: "2026-12-01T00:00:00Z",
+					}));
+					writeFileSync(dir + "/cache/claims-" + n + ".json", JSON.stringify({
+						version: 2, count, latest: comments.at(-1)?.id ?? null, comments,
+					}));
+				}
+				writeFileSync(dir + "/owners.json", JSON.stringify(owners));
+				if (fixture.fresh401 === "heartbeat") {
+					mkdirSync(dir + "/patrol");
+					const request = { issues: Object.keys(owners).map(Number), prompt: "fixture", at: now.toISOString() };
+					writeFileSync(dir + "/patrol/takeover.json", JSON.stringify({ [OWNER]: request }));
+				}
+			}
 			const waits = ${JSON.stringify(settings.waits ?? [])};
 			if (waits.length) {
 				writeFileSync(dir + "/owners.json", JSON.stringify({ 801: { session: OWNER, since: now.toISOString() } }));
@@ -186,7 +230,8 @@ function simulate(
 			}
 			const reports = [];
 			const github = await githubAdapter({ dir });
-			for (let i = 0; i < ${rounds}; i += 1) {
+			if (fixture.fresh401 === "heartbeat") reports.push(await checkTakeover(OWNER, { dir, github, now }));
+			for (let i = 0; i < (fixture.fresh401 === "heartbeat" ? 0 : ${rounds}); i += 1) {
 				if (i > 0 && ${Boolean(settings.p3NextStatus)}) {
 					const path = dir + "/settings.json";
 					const values = JSON.parse(readFileSync(path, "utf8"));
@@ -383,4 +428,54 @@ test("production blockers still require a newer successful write and report roll
 		rollback.findings.map((item) => [item.key, item.state]),
 		[["blocker-deploy-production", "status-readback:21"]],
 	);
+});
+
+test("a structured GraphQL rate limit on overflow stops the round for either gh exit code", () => {
+	for (const graphqlExit of [0, 1]) {
+		const { reports, calls } = simulate(
+			{ issueCount: 12, commentsPerIssue: 10, graphqlExit },
+			{ targets: ["p1"] },
+		);
+		assert.deepEqual(calls, ["rate", "pulls", "owners", "overflow"]);
+		assert.match(reports[0].errors.join("\n"), /RATE_LIMITED/);
+	}
+	const missing = simulate(
+		{ issueCount: 12, commentsPerIssue: 10 },
+		{ targets: ["p1"] },
+	);
+	assert.deepEqual(missing.calls, [
+		"rate",
+		"pulls",
+		"owners",
+		"overflow",
+		"comments 811",
+		"comments 812",
+		"preview listing",
+	]);
+	assert.deepEqual(missing.reports[0].errors, []);
+});
+
+test("the heartbeat's fresh takeover check stops after the first comment request returns 401", () => {
+	const { reports, calls } = simulate({
+		issueCount: 2,
+		commentsPerIssue: 0,
+		fresh401: "heartbeat",
+	});
+	assert.deepEqual(calls, ["owners", "comments 801"]);
+	assert.equal(reports[0].ok, false);
+});
+
+test("patrol's fresh reread before listing a takeover stops after the first 401", () => {
+	const { reports, calls } = simulate(
+		{ issueCount: 2, commentsPerIssue: 0, fresh401: "patrol" },
+		{ targets: [] },
+	);
+	assert.deepEqual(calls, [
+		"rate",
+		"pulls",
+		"owners",
+		"owners",
+		"comments 801",
+	]);
+	assert.deepEqual(reports[0].wakes, []);
 });
