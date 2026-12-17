@@ -373,9 +373,48 @@ process.stdout.write(JSON.stringify(values));\n`;
 
 			const pending = join(root, "pending-environment");
 			cpSync(environment, pending, { recursive: true });
+			const pendingBaseLayer = join(pending, "values-prod.yaml");
 			writeFileSync(
-				join(pending, "values-prod.yaml"),
+				pendingBaseLayer,
 				JSON.stringify({ configuration: { enabled: true } }),
+			);
+			const publicationId = "fixture-publication";
+			const ca = "fixture-publication-ca";
+			const serverSecret = "fixture-publication-server";
+			const authority = { name: "fixture-authority", key: "publications.json" };
+			const directoryIdentity = "fixture-ordinary-directory-token";
+			const namespaceUid = "00000000-0000-4000-8000-000000000001";
+			const host = "platform.fixture.invalid";
+			const pendingOverlay = join(pending, "values-generic-chart-prod.yaml");
+			const formalOverlay = {
+				publicOrigin: "https://" + host,
+				ingress: { enabled: true, host, tlsSecret: "fixture-ingress-tls" },
+				ordinaryProductionReadback: {
+					enabled: true,
+					namespaceUid,
+					directoryTokenSecretName: directoryIdentity,
+				},
+				automaticTemplatePublication: {
+					enabled: true,
+					origin: "https://agent-infra-template-publication.agent-infra.svc",
+					publicationIds: { pi: publicationId },
+					secretRef: authority,
+					clusterTLS: {
+						deployerPort: true,
+						caConfigMapName: ca,
+						serverSecretName: serverSecret,
+					},
+				},
+			};
+			writeFileSync(
+				pendingOverlay,
+				JSON.stringify({
+					...formalOverlay,
+					publicationAdminIngress: {
+						publicationIds: [publicationId],
+						sourceNetwork: { address: "192.0.2.0", prefixLength: 24 },
+					},
+				}),
 			);
 			const secrets = join(pending, ".secrets/prod");
 			mkdirSync(join(secrets, "release-config", sha), { recursive: true });
@@ -393,12 +432,30 @@ process.stdout.write(JSON.stringify(values));\n`;
 				join(secrets, "config/api/template-validation-codex.json"),
 				"{}",
 			);
+			const selection = { environment: "prod", publishedPrefix };
+			const pendingValues = JSON.parse(
+				(
+					await prepared.renderSelectedValues(pending, selection, {
+						pending: true,
+					})
+				).json,
+			);
+			assert.deepEqual(pendingValues.deploymentRelease, receipt);
+			assert.equal(
+				pendingValues.configuration.worker[companion],
+				appBytes.toString("base64"),
+			);
+			assert.equal(
+				pendingValues.configuration.api["template-validation-pi.json"],
+				undefined,
+			);
+
 			const candidate = await renderSelectedProductionWorkloadCandidate({
 				app: pending,
 				work: root,
 				serverVersion: "v1.36.1",
 				kubeconfig: join(root, "unused"),
-				namespaceUid: "00000000-0000-4000-8000-000000000001",
+				namespaceUid,
 				installer: prepared,
 				selection: { publishedPrefix },
 			});
@@ -422,7 +479,222 @@ process.stdout.write(JSON.stringify(values));\n`;
 				roleFiles("api")["template-validation-codex.json"],
 				undefined,
 			);
+			assert.equal(roleFiles("api")["template-validation-pi.json"], undefined);
+			const readback =
+				worker.metadata.annotations?.[
+					"agent-infra.agora.io/ordinary-readback-installation"
+				];
+			assert.ok(readback);
+			assert.deepEqual(JSON.parse(readback), {
+				namespaceUid,
+				sourceSha: appSha,
+				revision: 1,
+			});
+			const publication = candidate.objects.find(
+				({ kind, metadata }) =>
+					kind === "Service" &&
+					metadata.name === "agent-infra-template-publication",
+			);
+			const ports = publication?.spec?.ports as { port: number }[] | undefined;
+			assert.deepEqual(
+				ports?.map(({ port }) => port),
+				[443, 4443],
+			);
+			assert.equal(
+				candidate.objects.some(
+					({ kind, metadata }) =>
+						kind === "Ingress" &&
+						metadata.name === "agent-infra-publication-admin",
+				),
+				false,
+			);
+			const api = candidate.objects.find(
+				({ kind, metadata }) =>
+					kind === "Deployment" && metadata.name === "agent-infra-api",
+			);
+			type ReferencedVolume = {
+				name: string;
+				configMap?: { name: string };
+				secret?: { secretName: string };
+			};
+			const apiTemplate = api?.spec?.template as
+				| { spec?: { volumes?: ReferencedVolume[] } }
+				| undefined;
+			const apiVolumes = apiTemplate?.spec?.volumes;
+			assert.ok(apiVolumes);
+			assert.equal(
+				apiVolumes.find(({ name }) => name === "publication-ca")?.configMap
+					?.name,
+				ca,
+			);
+			assert.equal(
+				apiVolumes.find(({ name }) => name === "publication-server")?.secret
+					?.secretName,
+				serverSecret,
+			);
+			assert.deepEqual(
+				apiVolumes.find(({ name }) => name === "template-publication")?.secret,
+				{
+					secretName: authority.name,
+					defaultMode: 288,
+					items: [{ key: authority.key, path: "publications.json" }],
+				},
+			);
+			assert.equal(
+				apiVolumes.find(
+					({ name }) => name === "ordinary-readback-directory-token",
+				)?.secret?.secretName,
+				directoryIdentity,
+			);
+			const workerTemplate = worker.spec?.template as
+				| {
+						spec?: {
+							containers?: {
+								name: string;
+								volumeMounts?: { name: string; subPath?: string }[];
+							}[];
+							volumes?: ReferencedVolume[];
+						};
+				  }
+				| undefined;
+			const workerPod = workerTemplate?.spec;
+			const workerMount = workerPod?.containers
+				?.find(({ name }) => name === "platform-worker")
+				?.volumeMounts?.find(({ subPath }) => subPath === companion);
+			assert.ok(workerMount);
+			assert.deepEqual(workerMount, {
+				name: "worker-configuration",
+				mountPath: "/app/dist/template-publication.mjs",
+				subPath: companion,
+				readOnly: true,
+			});
+			const workerSecretName = workerPod?.volumes?.find(
+				({ name }) => name === workerMount.name,
+			)?.secret?.secretName;
+			assert.ok(workerSecretName);
+			const workerSecret = candidate.objects.find(
+				({ kind, metadata }) =>
+					kind === "Secret" && metadata.name === workerSecretName,
+			);
+			assert.ok(workerSecret && "data" in workerSecret);
+			assert.equal(
+				(workerSecret.data as Record<string, string>)[companion],
+				appBytes.toString("base64"),
+			);
+			const workerSource = Buffer.from(
+				roleFiles("worker")["configuration.mjs"]!,
+				"base64",
+			).toString("utf8");
+			assert.match(
+				workerSource,
+				/createWorkerPublicationConfiguration\("https:\/\/agent-infra-template-publication\.agent-infra\.svc",\[\]\)/u,
+			);
 			candidate.requireUnchanged();
+
+			writeFileSync(pendingOverlay, JSON.stringify(formalOverlay));
+			const releaseFiles = join(secrets, "release-config", sha);
+			const apiReleaseFiles = join(releaseFiles, "api");
+			const workerReleaseFiles = join(releaseFiles, "worker");
+			mkdirSync(apiReleaseFiles);
+			mkdirSync(workerReleaseFiles);
+			const validationFile = (id: string) => `template-validation-${id}.json`;
+			const writeReceipt = (id: string) =>
+				writeFileSync(
+					join(apiReleaseFiles, validationFile(id)),
+					JSON.stringify({
+						schemaVersion: 2,
+						candidate: {
+							templateId: id,
+							imageDigest: image(`agent-runtime-${id}`).digest,
+							configurationRevision: "fixture",
+						},
+						adoption: { target: { installationId: namespaceUid } },
+					}),
+				);
+			for (const id of ["codex", "claude", "opencode"]) writeReceipt(id);
+			writeFileSync(
+				join(workerReleaseFiles, "execution-capacity-profiles.json"),
+				"{}",
+			);
+			await assert.rejects(prepared.renderSelectedValues(pending, selection), {
+				message: "PRODUCTION_RENDER_INPUT_PATH_INVALID",
+			});
+			const incomplete = await prepared.renderSelectedValues(
+				pending,
+				selection,
+				{
+					allowMissingNonCodex: true,
+				},
+			);
+			assert.deepEqual(incomplete.missing, [validationFile("pi")]);
+
+			const configureFormal = (generated: string) =>
+				spawnSync(
+					"helm",
+					[
+						"template",
+						"agent-infra",
+						prepared.chart,
+						"-n",
+						"agent-infra-helm-history",
+						"--kube-version",
+						"1.36.1",
+						"-f",
+						pendingBaseLayer,
+						"-f",
+						pendingOverlay,
+						"-f",
+						"-",
+						"--set-string",
+						"workloadNamespace=agent-infra",
+					],
+					{ input: generated, encoding: "utf8" },
+				);
+			const withoutPi = configureFormal(incomplete.json);
+			assert.equal(withoutPi.status, 1);
+			assert.match(
+				withoutPi.stderr,
+				/needs the current API validation receipt for pi/u,
+			);
+			writeReceipt("pi");
+			const complete = await prepared.renderSelectedValues(pending, selection);
+			assert.deepEqual(complete.missing, []);
+			const formal = configureFormal(complete.json);
+			assert.equal(formal.status, 0, formal.stderr);
+			const formalObjects = parseAllDocuments(formal.stdout).map((doc) =>
+				doc.toJS(),
+			);
+			assert.equal(
+				formalObjects.some(
+					(doc) =>
+						doc?.kind === "Ingress" &&
+						doc.metadata.name === "agent-infra-publication-admin",
+				),
+				false,
+			);
+			const formalWorker = formalObjects.find(
+				(doc) =>
+					doc?.kind === "Secret" &&
+					doc.metadata.labels?.["app.kubernetes.io/component"] ===
+						"platform-worker",
+			);
+			assert.ok(formalWorker);
+			const formalWorkerSource = Buffer.from(
+				formalWorker.data["configuration.mjs"],
+				"base64",
+			).toString("utf8");
+			const catalogJson = formalWorkerSource.match(
+				/^export const automaticTemplatePublications=.*await createWorkerPublicationConfiguration\("[^"\r\n]*",(\[.*\])\);$/mu,
+			)?.[1];
+			assert.ok(catalogJson);
+			const catalog: {
+				templateId: string;
+				publicationId: string;
+				targetImageDigest: string;
+			}[] = JSON.parse(catalogJson);
+			const pi = catalog.find(({ templateId }) => templateId === "pi");
+			assert.equal(pi?.publicationId, publicationId);
+			assert.equal(pi?.targetImageDigest, image("agent-runtime-pi").digest);
 		},
 	);
 	await t.test(
