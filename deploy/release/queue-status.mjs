@@ -454,7 +454,19 @@ function previewDestroy(runs) {
 // so it is not counted), which version is deployed, whether images
 // are mirrored, and which merged PRs are still undeployed. Each finding names
 // who acts next.
-export function targetStatus(target, { api = github, logs = (id) => ghText(`actions/jobs/${id}/logs`), receipts, now = new Date() } = {}) {
+export function targetStatus(target, options) {
+	return inspectTarget(target, options);
+}
+
+// Patrol uses the same queue and write-order decisions. It asks for source
+// and settlement evidence only when a wait consumes them.
+export function patrolTargetStatus(target, { api, request, now }) {
+	const logs = id => request(() => ghText(`actions/jobs/${id}/logs`));
+	const receipts = { read: (...args) => request(() => defaultReader().read(...args)) };
+	return inspectTarget(target, { api, logs, receipts, now }, true);
+}
+
+function inspectTarget(target, { api = github, logs = (id) => ghText(`actions/jobs/${id}/logs`), receipts, now = new Date() } = {}, patrol = false) {
 	assert(target === "production" || /^p[1-5]$/.test(target), "Expected production or p1-p5");
 	const workflowRuns = mainRuns(target === "production" ? "deploy-production.yml" : "deploy-preview.yml", api);
 	const maintenance = target === "production" ? mainRuns("maintain-agent-volumes.yml", api) : [];
@@ -523,45 +535,61 @@ export function targetStatus(target, { api = github, logs = (id) => ghText(`acti
 	if (versionReadback) {
 		add("status-readback", versionReadback.unknown, "releaser", "使用 Deploy production 的 status 回读 Helm 当前版本和源提交。");
 	}
-	const undeployed = versionReadback || destroy ? [] : mergedSince(lastVersionWrite?.created_at, api);
+	const undeployed = patrol || versionReadback || destroy ? [] : mergedSince(lastVersionWrite?.created_at, api);
 	if (undeployed.length > 0 && active.length === 0) {
 		add("undeployed", `上次成功部署后合入了 ${undeployed.length} 个 PR：${undeployed.slice(0, 10).map((n) => `#${n}`).join("、")}${undeployed.length > 10 ? " 等" : ""}。`, "releaser", target === "production" ? "等 Daily 验收会话发版；紧急修复由主会话写明原因后派发布 Agent。" : "按 release 第 4 步选择预览源提交。普通预览取 main 上最近一个 CI 成功的提交。部署后用实际 Release Receipt 核对源提交是否包含各 PR 的合入提交。");
 	}
 	const status = active.some((item) => item.state !== "queued") ? "running" : active.length ? "queued" : failure ? "chain-failed" : "idle";
-	const deployed = versionReadback ?? destroy ?? deployedSource(target, lastVersionWrite, { reader: () => receipts ?? defaultReader(), api, logs });
-	let settledWrite = null;
-	let failedDeploys = [];
-	if (target === "production" && active.length === 0 && lastVersionWrite && (!versionReadback || versionReadback.rollback)) {
-		const baselineStart = Date.parse(lastVersionWrite.run_started_at);
-		const baselineEnd = Date.parse(lastVersionWrite.updated_at);
-		const later = runs.filter(run => versionCommand.test(run.display_title) &&
-			run.conclusion !== "success" && !(Date.parse(run.updated_at) < baselineStart));
-		const laterFailures = later.filter(run => run.conclusion === "failure");
-		const reader = () => receipts ?? defaultReader();
-		const ordered = laterFailures.sort((left, right) => Date.parse(left.run_started_at) - Date.parse(right.run_started_at));
-		const latestFailure = ordered.at(-1);
-		const orderedFailures = ordered.every((run, index) =>
-			Date.parse(index === 0 ? lastVersionWrite.updated_at : ordered[index - 1].updated_at) < Date.parse(run.run_started_at) &&
-			Date.parse(run.run_started_at) <= Date.parse(run.updated_at));
-		failedDeploys = ordered.map(run => assessFailedDeploy(run, api, run.id === failure?.run ? failurePages : undefined, reader));
-		const adopted = failedDeploys.find(run => run.effect === "apply-unchanged")?.adoption;
-		const proven = failure && latestFailure?.id === failure.run && orderedFailures &&
-			failedDeploys.every(run => run.effect === "before-apply" ||
-				(run.effect === "apply-unchanged" && isDeepStrictEqual(run.adoption, adopted))) &&
-			(!adopted || (!versionReadback && sameAdoptedBaseline(adopted, lastVersionWrite, api, reader)));
-		if (baselineStart <= baselineEnd && ((status === "idle" && laterFailures.length === 0) || proven) &&
-			later.every(run => run.conclusion === "failure" || noApply(run))) {
-			settledWrite = { run: lastVersionWrite.id, attempt: lastVersionWrite.run_attempt,
-				command: lastVersionWrite.display_title.endsWith(" | rollback") ? "rollback" : "deploy",
-				startedAt: lastVersionWrite.run_started_at, endedAt: lastVersionWrite.updated_at,
-				verifyAfter: proven ? latestFailure.updated_at : lastVersionWrite.updated_at,
-				...(adopted && { adoption: adopted, failedDeploys }) };
-			if (proven) {
-				const field = failedDeploys.at(-1).effect === "before-apply" ? "beforeApply" : "applyReconciled";
-				failure[field] = { endedAt: latestFailure.updated_at };
+	const readDeployed = () => versionReadback ?? destroy ?? deployedSource(target, lastVersionWrite, { reader: () => receipts ?? defaultReader(), api, logs });
+	const readSettlement = () => {
+		let settledWrite = null;
+		let failedDeploys = [];
+		if (target === "production" && active.length === 0 && lastVersionWrite && (!versionReadback || versionReadback.rollback)) {
+			const baselineStart = Date.parse(lastVersionWrite.run_started_at);
+			const baselineEnd = Date.parse(lastVersionWrite.updated_at);
+			const later = runs.filter(run => versionCommand.test(run.display_title) &&
+				run.conclusion !== "success" && !(Date.parse(run.updated_at) < baselineStart));
+			const laterFailures = later.filter(run => run.conclusion === "failure");
+			const reader = () => receipts ?? defaultReader();
+			const ordered = laterFailures.sort((left, right) => Date.parse(left.run_started_at) - Date.parse(right.run_started_at));
+			const latestFailure = ordered.at(-1);
+			const orderedFailures = ordered.every((run, index) =>
+				Date.parse(index === 0 ? lastVersionWrite.updated_at : ordered[index - 1].updated_at) < Date.parse(run.run_started_at) &&
+				Date.parse(run.run_started_at) <= Date.parse(run.updated_at));
+			failedDeploys = ordered.map(run => assessFailedDeploy(run, api, run.id === failure?.run ? failurePages : undefined, reader));
+			const adopted = failedDeploys.find(run => run.effect === "apply-unchanged")?.adoption;
+			const proven = failure && latestFailure?.id === failure.run && orderedFailures &&
+				failedDeploys.every(run => run.effect === "before-apply" ||
+					(run.effect === "apply-unchanged" && isDeepStrictEqual(run.adoption, adopted))) &&
+				(!adopted || (!versionReadback && sameAdoptedBaseline(adopted, lastVersionWrite, api, reader)));
+			if (baselineStart <= baselineEnd && ((status === "idle" && laterFailures.length === 0) || proven) &&
+				later.every(run => run.conclusion === "failure" || noApply(run))) {
+				settledWrite = { run: lastVersionWrite.id, attempt: lastVersionWrite.run_attempt,
+					command: lastVersionWrite.display_title.endsWith(" | rollback") ? "rollback" : "deploy",
+					startedAt: lastVersionWrite.run_started_at, endedAt: lastVersionWrite.updated_at,
+					verifyAfter: proven ? latestFailure.updated_at : lastVersionWrite.updated_at,
+					...(adopted && { adoption: adopted, failedDeploys }) };
+				if (proven) {
+					const field = failedDeploys.at(-1).effect === "before-apply" ? "beforeApply" : "applyReconciled";
+					failure[field] = { endedAt: latestFailure.updated_at };
+				}
 			}
 		}
+		return { settledWrite, failedDeploys };
+	};
+
+	const lastWrite = last ? { run: last.id, conclusion: last.conclusion } : null;
+	if (patrol) {
+		let deployed;
+		return {
+			active, lastWrite, failure, images, findings,
+			get deployed() { return deployed ??= readDeployed(); },
+			get settledWrite() { return readSettlement().settledWrite; },
+		};
 	}
+
+	const deployed = readDeployed();
+	const { settledWrite, failedDeploys } = readSettlement();
 
 	const verifyRuns = target === "production"
 		? workflowRuns.filter(run => run.display_title === "workflow_dispatch | deploy-production | verify")
@@ -575,7 +603,7 @@ export function targetStatus(target, { api = github, logs = (id) => ghText(`acti
 			// This exception never changes the existing chain failure or its triage.
 		}
 	}
-	return { target, status, active, lastWrite: last ? { run: last.id, conclusion: last.conclusion } : null,
+	return { target, status, active, lastWrite,
 		deployed, settledWrite, verifyRuns, failure, ...(target === "production" && { failedDeploys }),
 		...(baselineConfirmation && { baselineConfirmation }), images, undeployed, findings };
 }

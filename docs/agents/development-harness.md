@@ -160,7 +160,7 @@ HEAD。这一步运行的是本地 `main` 里的 hook，所以本地 `main` 至�
     排一条唤醒。需要派评审时只发上一条；有 `pr-<n>` 卡点（包括本轮解除的）或等待条件为 `pr:<n>` 的卡点在等这个 PR 时不发，由卡点解除唤醒。
     检查的结束时间随 PR 列表的同一次读取取回。部署运行只有经卡点（`deployed:` 或 `deploy-<目标>`）才和 Issue 关联，仍按卡点解除唤醒。
 - 本地状态中未解决的卡点（见 [ADR-0062](../adr/0062-blockers-declare-a-wait-condition.md)）：
-  - 内置卡点：`pr-<n>` 按 `pr-blockers.mjs` 重新诊断，`deploy-<目标>` 按 `queue-status.mjs --target` 重新读取，`github`
+  - 内置卡点：`pr-<n>` 按 `pr-blockers.mjs` 重新诊断，`deploy-<目标>` 用与 `queue-status.mjs --target` 共用的队列和写入顺序判定重新读取，`github`
     按全局条件。PR 已关闭或没有阻塞项、部署目标最近一次写入（accept 不算）成功且没有进行中的写入时标为 resolved。磁盘不作为卡点：
     `state.mjs blocker open disk` 被拒并说明由巡检清理，之前登记的 `disk` 卡点由下一轮巡检标为 resolved。排查超时的提醒
     随所在卡点的发现一起发：open Agent PR 的 `pr-<n>` 卡点并入该 PR 的发现，`deploy-<目标>` 随部署链发现，其他卡点发给等待它的会话。
@@ -181,6 +181,16 @@ HEAD。这一步运行的是本地 `main` 里的 hook，所以本地 `main` 至�
     一次，直到解除。
   - 没有等待条件的卡点不推送给用户，每天给它的负责会话写一条补登记通知。巡检写入本轮的解除结果后重新读取卡点，本轮或之前已解除、
     已补登记的卡点不再提醒。
+- GitHub 读取按轮复用完整的预览 workflow 分页结果，各槽位单独判断。认领缓存用每批最多 50 个 Issue 和每次最多
+  100 个评论节点的 GraphQL 查询复核，超出节点用额外的有界查询。计数、最新评论或缓存节点变了，或节点未能确认时，
+  逐票用 REST 读取完整评论。接替前的强制 fresh 回读仍走权威评论读取，缓存只保留认领字段。
+- 巡检按需取部署证据。排队、失败和版本回读判断仍需要完整工作流分页，失败通知仍需对应 job、步骤和日志中的错误码。
+  生产卡点沿用写入顺序和成功时段判断，显式 `deployed:` 等待仍要读实际写入回执、PR 合入提交和 compare。
+  `queue-status`、Daily、发布与验收可照常读取完整排查结果。
+- 用 `node --test tests/dev-agents-patrol-run-github.test.mjs tests/dev-agents-patrol-run-owners.test.mjs` 复查隔离计数。
+  五个预览目标、两轮、无显式部署等待的同一组模拟输入，`gh` 进程由 32 次降至 6 次，排队发现一致。12 个 Issue、
+  120 个未变缓存评论节点的一轮由 3 次读取降至 2 次，逐票评论读取由 2 次降为 0 次。测试只使用模拟 GitHub、临时状态和会话替身。
+
 - 人工事项（`human-*` 卡点，见 [ADR-0062](../adr/0062-blockers-declare-a-wait-condition.md) 与
   [ADR-0064](../adr/0064-human-asks-are-written-for-the-user.md)）：推送内容依次为请求（带 Issue 与原因）、推荐答案、不做会怎样、
   是否可回退与答复期限、key 和答复方式（在任意会话执行 `state.mjs answer <key> "<答复>"`：记下答复原文与来源，标为 resolved，
