@@ -91,6 +91,7 @@ import {
 	waitingWakes,
 	wakeForNotices,
 	withLeases,
+	withLock,
 	writeEventCheckNotice,
 } from "./state.mjs";
 
@@ -630,8 +631,8 @@ export function wakeNotices(blockers, unclassified, options) {
 			(record) =>
 				record && record.status !== "resolved" && unclassifiedBlocker(record),
 		);
-	const notices = (woken, lastActive) => [
-		...resolutionNotices(blockers, { ...options, woken, lastActive }),
+	const notices = (woken, lastActive, fresh) => [
+		...resolutionNotices(blockers, { ...options, woken, lastActive, fresh }),
 		...unclassifiedWakeups(pending, { ...options, woken }).map((item) => ({
 			...item,
 			kind: "unclassified",
@@ -647,7 +648,7 @@ export function wakeNotices(blockers, unclassified, options) {
 	// may not have consumed the notice yet.
 	const live = notices({}, () => undefined);
 	return {
-		due: notices(options.woken ?? {}, options.lastActive),
+		due: notices(options.woken ?? {}, options.lastActive, true),
 		live: live.map((item) => `${item.session}|${item.notice}`),
 		liveDelivery: live.filter((item) =>
 			item.notice.startsWith(DELIVERY_NOTICE_PREFIX),
@@ -1609,17 +1610,34 @@ export function wakeups(
 	return due;
 }
 
+const deliveryReceiptId = (session, event, issue) =>
+	`delivery|${session}|${event}|${issue}`;
+
+function deliveredIssue(woken, session, event, issue, now) {
+	const at = woken?.[deliveryReceiptId(session, event, issue)];
+	return Boolean(at) && hoursSince(at, now) <= WAKE_WINDOW_HOURS;
+}
+
 // Several declared waits can be satisfied by one confirmed delivery event.
 // Keep each wait's receipt, but publish one notice per event and session.
 function resolutionNotices(blockers, options) {
 	const records = new Map(blockers.map((record) => [record.key, record]));
 	const notices = new Map();
 	for (const item of wakeups(blockers, options)) {
-		const record = records.get(item.key);
-		const event = record.resolutionEvent;
-		if (event && options.deliveryOwner) {
-			item.issues = item.issues.filter((issue) =>
-				options.deliveryOwner(issue, item.session),
+		const event = records.get(item.key).resolutionEvent;
+		if (event) {
+			item.issues = item.issues.filter(
+				(issue) =>
+					(!options.deliveryOwner ||
+						options.deliveryOwner(issue, item.session, options.fresh)) &&
+					(!options.fresh ||
+						!deliveredIssue(
+							options.woken,
+							item.session,
+							event,
+							issue,
+							options.now,
+						)),
 			);
 			if (!item.issues.length) continue;
 		}
@@ -1628,19 +1646,15 @@ function resolutionNotices(blockers, options) {
 			: `resolved-${item.key}`;
 		const identity = `${item.session}|${notice}`;
 		const existing = notices.get(identity);
-		if (existing) {
+		if (existing)
 			existing.issues = [...new Set([...existing.issues, ...item.issues])];
-			existing.receiptIds.push(item.id);
-		} else {
+		else
 			notices.set(identity, {
 				...item,
 				kind: "resolved",
 				notice,
-				...(event && {
-					receiptIds: [item.id],
-				}),
+				...(event && { event }),
 			});
-		}
 	}
 	return [...notices.values()];
 }
@@ -1691,13 +1705,22 @@ export function wake(
 	for (const item of due) {
 		const outcome = run(item.session, item.text, item);
 		if (outcome === true) {
-			for (const id of item.receiptIds ?? [item.id]) woken[id] = utcNow(now);
+			const ids = item.event
+				? item.issues.map((issue) =>
+						deliveryReceiptId(item.session, item.event, issue),
+					)
+				: [item.id];
+			for (const id of ids) woken[id] = utcNow(now);
 			sent.push(item);
 		} else if (outcome !== null)
 			errors.push(`wake ${item.key} → ${item.session}: ${outcome}`);
 	}
 	for (const id of Object.keys(woken)) {
-		const at = Date.parse(id.slice(id.lastIndexOf("|") + 1));
+		const at = Date.parse(
+			id.startsWith("delivery|")
+				? woken[id]
+				: id.slice(id.lastIndexOf("|") + 1),
+		);
 		if (!(now.getTime() - at <= WAKE_WINDOW_HOURS * 3_600_000))
 			delete woken[id];
 	}
@@ -1706,20 +1729,43 @@ export function wake(
 	return { woken: list(sent), errors };
 }
 
-export function writeWakeNotices(due, { dir, now, dryRun, liveDelivery = [] }) {
+function currentResolutionIssues(item, expected, current) {
+	return item.issues.filter(
+		(issue) =>
+			expected[issue]?.session === item.session &&
+			current[issue]?.session === item.session &&
+			expected[issue]?.since === current[issue]?.since,
+	);
+}
+
+export function writeWakeNotices(
+	due,
+	{ dir, now, dryRun, liveDelivery = [], resolutionOwners },
+) {
 	const id = (item) => `${item.session}|${item.notice}`;
 	const live = new Map(liveDelivery.map((item) => [id(item), item]));
 	const refreshed = new Set(due.map(id));
 	const refreshErrors = [];
+	const withCurrentOwner = (item, write) => {
+		if (!resolutionOwners || item.kind !== "resolved")
+			return write(item.issues);
+		return withLock(dir, "owners", () =>
+			write(
+				currentResolutionIssues(item, resolutionOwners, readOwners({ dir })),
+			),
+		);
+	};
 	if (!dryRun) {
 		for (const item of liveDelivery) {
 			if (refreshed.has(id(item))) continue;
 			try {
-				reconcileDeliveryNotice(item.session, item.notice, {
-					live: item.issues,
-					dir,
-					now,
-				});
+				withCurrentOwner(item, (issues) =>
+					reconcileDeliveryNotice(item.session, item.notice, {
+						live: issues,
+						dir,
+						now,
+					}),
+				);
 			} catch (error) {
 				refreshErrors.push(`refresh ${item.notice}: ${error.message}`);
 			}
@@ -1748,28 +1794,42 @@ export function writeWakeNotices(due, { dir, now, dryRun, liveDelivery = [] }) {
 					);
 					return written || null;
 				}
-				if (item.notice.startsWith(DELIVERY_NOTICE_PREFIX)) {
-					reconcileDeliveryNotice(session, item.notice, {
-						dir,
-						now,
-						expiresAt,
-						due: item.issues,
-						live: live.get(id(item))?.issues ?? item.issues,
-					});
+				return withCurrentOwner(item, (issues) => {
+					if (!issues.length) return null;
+					if (item.event) {
+						let stillLive = live.get(id(item))?.issues ?? item.issues;
+						if (resolutionOwners)
+							stillLive = currentResolutionIssues(
+								{ ...item, issues: stillLive },
+								resolutionOwners,
+								readOwners({ dir }),
+							);
+						reconcileDeliveryNotice(session, item.notice, {
+							dir,
+							now,
+							expiresAt,
+							due: issues,
+							live: stillLive,
+						});
+					} else {
+						addNotice(
+							session,
+							{
+								key: item.notice,
+								state: item.kind,
+								text: text.replace(
+									`本会话负责的 ${issueList(item.issues)} 在等它`,
+									`本会话负责的 ${issueList(issues)} 在等它`,
+								),
+								issues,
+								expiresAt,
+							},
+							{ dir, now },
+						);
+					}
+					item.issues = issues;
 					return true;
-				}
-				addNotice(
-					session,
-					{
-						key: item.notice,
-						state: item.kind,
-						text,
-						issues: item.issues,
-						expiresAt,
-					},
-					{ dir, now },
-				);
-				return true;
+				});
 			} catch (error) {
 				return error instanceof Error ? error.message : String(error);
 			}
@@ -3115,6 +3175,7 @@ export async function patrol({
 				dropOldClaimCaches(dir);
 			}
 		}
+		const resolutionOwners = readOwners({ dir });
 		if (blocked) {
 			outcome.findings.push(...blocked);
 			outcome.evaluated.push("blocked");
@@ -3231,9 +3292,12 @@ export async function patrol({
 				owners: snapshot.owners,
 				sessionStatus: status,
 				lastActive: snapshot.lastActive,
-				deliveryOwner: (issue, session) => {
+				deliveryOwner: (issue, session, fresh) => {
 					const read = claims.get(issue);
-					return !read?.complete || read.claim === session;
+					return (
+						!(fresh && read?.error) &&
+						(!read?.complete || read.claim === session)
+					);
 				},
 				woken: readWakeReceipts(dir),
 				now,
@@ -3327,9 +3391,17 @@ export async function patrol({
 			now,
 			dryRun,
 			liveDelivery: timed.liveDelivery,
+			resolutionOwners,
 		});
-		const toWake = new Set(timedWrites.woken.map((item) => item.session));
-
+		const toWake = new Set();
+		for (const item of timedWrites.woken) {
+			if (
+				!item.notice.startsWith("resolved-") ||
+				currentResolutionIssues(item, resolutionOwners, readOwners({ dir }))
+					.length
+			)
+				toWake.add(item.session);
+		}
 		for (const item of delivery.written ?? [])
 			if (item.wake) toWake.add(item.session);
 		const reminders = [];

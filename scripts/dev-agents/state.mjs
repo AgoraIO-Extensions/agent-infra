@@ -1523,6 +1523,10 @@ function eventNoticeWithIssues(notice, issues) {
 // Only checks written directly to this session can record its receipt.
 function activeInboxNotices(inbox, session, dir, now) {
 	return inbox.notices.filter(current(now)).flatMap((notice) => {
+		if (notice.key.startsWith(DELIVERY_NOTICE_PREFIX)) {
+			const issues = liveDeliveryIssues(notice, now);
+			return issues.length ? [deliveryNoticeWithIssues(notice, issues)] : [];
+		}
 		if (!notice.eventCheckId && !notice.eventTransfer) return [notice];
 		const check =
 			notice.eventTransfer ??
@@ -1690,13 +1694,44 @@ function deliveryNoticeText(key, issues) {
 	return `交付接续：${conclusion}。本会话负责的 ${waiting} 在等它。按当前 goal 回读原生依赖及在途状态，再计算可推进批次。`;
 }
 
-// Both producers supply freshly matched live Issues and newly due Issues.
-// The hook can consume a notice between rounds, so only its still-unread
-// Issues may carry forward. Reconciliation alone never creates a notice.
+function deliveryIssueExpiry(notice, issue) {
+	return notice.issueExpiresAt?.[issue] ?? notice.expiresAt;
+}
+
+function liveDeliveryIssues(notice, now) {
+	return (notice.issues ?? []).filter((issue) =>
+		current(now)({ expiresAt: deliveryIssueExpiry(notice, issue) }),
+	);
+}
+
+function deliveryNoticeWithIssues(notice, issues) {
+	const issueExpiresAt = Object.fromEntries(
+		issues.map((issue) => [issue, deliveryIssueExpiry(notice, issue)]),
+	);
+	const text = deliveryNoticeText(notice.key, issues);
+	assertRedacted(text);
+	return {
+		...notice,
+		issues,
+		text,
+		issueExpiresAt,
+		expiresAt: Object.values(issueExpiresAt).sort().at(-1),
+	};
+}
+
+// A hook can consume a notice between rounds. Carry forward only its unread
+// matching Issues and preserve the expiry recorded for each.
 export function reconcileDeliveryNotice(
 	session,
 	key,
-	{ live, due = [], expiresAt, dir = stateDir(), now = new Date() },
+	{
+		live,
+		due = [],
+		expiresAt,
+		issueExpiresAt = {},
+		dir = stateDir(),
+		now = new Date(),
+	},
 ) {
 	const path = noticePath(dir, session);
 	if (!due.length && !existsSync(path)) return;
@@ -1704,32 +1739,35 @@ export function reconcileDeliveryNotice(
 	withLock(dir, `notices-${session}`, () => {
 		const notices = readJson(path, []).filter(current(now));
 		const previous = notices.find((item) => item.key === key);
-		const issues = [
-			...new Set([
-				...(previous?.issues ?? []).filter(
-					(issue) => !live || live.includes(issue),
-				),
-				...due,
-			]),
-		].sort((a, b) => a - b);
+		const expiries = {};
+		if (previous) {
+			for (const issue of liveDeliveryIssues(previous, now))
+				if (!live || live.includes(issue))
+					expiries[issue] = deliveryIssueExpiry(previous, issue);
+		}
+		for (const issue of due)
+			expiries[issue] ??= issueExpiresAt[issue] ?? expiresAt;
+		const issues = Object.keys(expiries)
+			.map(Number)
+			.sort((a, b) => a - b);
 		if (
 			!due.length &&
 			(!previous || JSON.stringify(previous.issues) === JSON.stringify(issues))
 		)
 			return;
 		const next = notices.filter((item) => item.key !== key);
-		if (issues.length) {
-			const text = deliveryNoticeText(key, issues);
-			assertRedacted(text);
-			next.push({
-				key,
-				state: "resolved",
-				text,
-				issues,
-				at: due.length ? utcNow(now) : previous.at,
-				expiresAt: due.length ? expiresAt : previous.expiresAt,
-			});
-		}
+		if (issues.length)
+			next.push(
+				deliveryNoticeWithIssues(
+					{
+						key,
+						state: "resolved",
+						at: previous?.at ?? utcNow(now),
+						issueExpiresAt: expiries,
+					},
+					issues,
+				),
+			);
 		writeAtomic(path, `${JSON.stringify(next, null, 2)}\n`);
 	});
 }
@@ -1861,13 +1899,21 @@ export function moveNotices(
 				const { key, state, text, expiresAt } = item;
 				if (key.startsWith(DELIVERY_NOTICE_PREFIX)) {
 					const currentOwners = readOwners({ dir });
-					const due = item.issues.filter(
+					const due = liveDeliveryIssues(item, now).filter(
 						(issue) =>
 							currentOwners[issue]?.session === session &&
 							(!issues || issues.includes(issue)),
 					);
 					if (due.length) {
-						reconcileDeliveryNotice(session, key, { dir, now, expiresAt, due });
+						const issueExpiresAt = Object.fromEntries(
+							due.map((issue) => [issue, deliveryIssueExpiry(item, issue)]),
+						);
+						reconcileDeliveryNotice(session, key, {
+							dir,
+							now,
+							due,
+							issueExpiresAt,
+						});
 						handed.add(item);
 					}
 					continue;
@@ -1892,11 +1938,7 @@ export function moveNotices(
 			if (!handed.has(item) || !item.key.startsWith(DELIVERY_NOTICE_PREFIX))
 				return item;
 			const waiting = item.issues.filter((issue) => !issues.includes(issue));
-			return {
-				...item,
-				issues: waiting,
-				text: deliveryNoticeText(item.key, waiting),
-			};
+			return deliveryNoticeWithIssues(item, waiting);
 		});
 		for (const check of inbox.eventChecks) {
 			for (const issue of check.issues)

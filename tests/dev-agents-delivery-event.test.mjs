@@ -5,7 +5,13 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { deliveryEvent } from "../scripts/dev-agents/delivery-event.mjs";
-import { openBlocker, takeNotices } from "../scripts/dev-agents/state.mjs";
+import {
+	consumeWake,
+	openBlocker,
+	own,
+	peekNotices,
+	takeNotices,
+} from "../scripts/dev-agents/state.mjs";
 import {
 	ASK_ARGS,
 	HOUR,
@@ -599,4 +605,213 @@ test("duplicate waits on one Issue coalesce in either delivery order", async (t)
 			});
 		}
 	}
+});
+
+test("overlapping waits retry only a newly verified Issue after the first is read", async (t) => {
+	for (const kind of ["issue-closed", "pr-merged"]) {
+		for (const second of ["delivery", "patrol"]) {
+			for (const successor of [OWNER, OTHER]) {
+				await t.test(
+					`${kind} via ${second}, ${successor === OWNER ? "same" : "different"} owner`,
+					async (t) => {
+						const h = setup(t, {
+							sessions: {
+								[OWNER]: { mtimeMs: Date.now() - HOUR },
+								[OTHER]: { mtimeMs: Date.now() - HOUR },
+							},
+							prs: {
+								51: {
+									repository: {},
+									pullRequest: { number: 51, state: "MERGED" },
+								},
+							},
+						});
+						h.state("own", "43", "--session", successor, "--force");
+						h.world.issues[43] = {
+							...issue(successor),
+							comments: undefined,
+							error: "claim read failed",
+						};
+						const target = kind === "issue-closed" ? source : `${repo}/pull/51`;
+						const github = {
+							...h.github,
+							pull: () => ({ number: 51, url: target, merged: true }),
+						};
+						const wait = kind === "issue-closed" ? "issue:41" : "pr:51";
+						const at = (seconds) => new Date(h.now.getTime() + seconds * 1_000);
+						const event = (seconds) =>
+							h.event(kind, target, { github, now: at(seconds) });
+						if (kind === "issue-closed") h.wait("single", 42);
+						else
+							h.state(
+								"blocker",
+								"open",
+								"pr-51",
+								"--agent",
+								"main",
+								"--issue",
+								"42",
+							);
+						h.wait("shared", 42, wait);
+						h.wait("shared", 43, wait);
+						assert.equal(event(0).notices, 1);
+						const first = h.codex.queued.shift();
+						assert.ok(
+							consumeWake(OWNER, first.message, { dir: h.dir, now: at(1) }),
+						);
+						assert.deepEqual(
+							takeNotices(OWNER, { dir: h.dir, now: at(1) }).map(
+								(item) => item.issues,
+							),
+							[[42]],
+						);
+						takeNotices(OWNER, { dir: h.dir, now: at(2), ending: true });
+
+						h.world.issues[43] = issue(successor);
+						if (second === "delivery") assert.equal(event(3).notices, 1);
+						else await h.round(at(3));
+						assert.deepEqual(
+							h
+								.notices(successor)
+								.filter((item) => item.state === "resolved")
+								.map((item) => item.issues),
+							[[43]],
+						);
+						if (successor !== OWNER)
+							assert.deepEqual(
+								h.notices(OWNER).filter((item) => item.state === "resolved"),
+								[],
+							);
+						assert.deepEqual(
+							h.codex.queued.map((item) => item.session),
+							[successor],
+						);
+					},
+				);
+			}
+		}
+	}
+});
+
+test("patrol skips Issues handed off after reading their claims", async (t) => {
+	for (const handedOff of [[42], [42, 43]]) {
+		await t.test(handedOff.join(","), async (t) => {
+			const h = setup(t, {
+				sessions: {
+					[OWNER]: { mtimeMs: Date.now() - 10_000 },
+					[OTHER]: { mtimeMs: Date.now() - HOUR },
+				},
+			});
+			h.wait("wait-a", 42);
+			h.wait("wait-b", 43);
+			h.codex.turnCwd = () => {
+				for (const number of handedOff) {
+					h.world.issues[number] = issue(OWNER, OTHER);
+					h.state("own", String(number), "--session", OTHER, "--force");
+				}
+				return null;
+			};
+			await h.round(h.now);
+			h.codex.turnCwd = () => null;
+			const remains = [42, 43].filter((number) => !handedOff.includes(number));
+			assert.deepEqual(
+				h
+					.notices(OWNER)
+					.filter((item) => item.state === "resolved")
+					.flatMap((item) => item.issues),
+				remains,
+			);
+			assert.equal(h.wakes(OWNER).length, remains.length ? 1 : 0);
+			await h.round(new Date(h.now.getTime() + 1_000));
+			assert.deepEqual(
+				h
+					.notices(OTHER)
+					.filter((item) => item.state === "resolved")
+					.flatMap((item) => item.issues),
+				handedOff,
+			);
+		});
+	}
+});
+
+test("a delivery handoff preserves the expiry of each unread Issue", (t) => {
+	const h = setup(t, {
+		sessions: {
+			[OWNER]: { mtimeMs: Date.now() - HOUR },
+			[OTHER]: { mtimeMs: Date.now() - HOUR },
+		},
+	});
+	const at = (hours) => new Date(h.now.getTime() + hours * HOUR);
+	h.state("own", "43", "--session", OTHER, "--force");
+	h.world.issues[43] = issue(OTHER);
+	h.wait("old", 42);
+	assert.equal(h.event().notices, 1);
+	h.wait("new", 43);
+	assert.equal(h.event("issue-closed", source, { now: at(23) }).notices, 1);
+	h.world.issues[42] = issue(OWNER, OTHER);
+	assert.equal(
+		own(42, OTHER, { dir: h.dir, now: at(23), force: true }).moved,
+		1,
+	);
+	assert.deepEqual(
+		peekNotices(OTHER, { dir: h.dir, now: at(23) }).map((item) => item.issues),
+		[[42, 43]],
+	);
+	const remaining = takeNotices(OTHER, { dir: h.dir, now: at(25) });
+	assert.deepEqual(
+		remaining.map((item) => item.issues),
+		[[43]],
+	);
+	assert.doesNotMatch(remaining[0].text, /#42/);
+});
+
+test("an overlapping retry retains the first Issue only while it is unread", async (t) => {
+	const h = setup(t);
+	h.wait("single", 42);
+	h.wait("shared", 42);
+	h.wait("shared", 43);
+	h.world.issues[43] = {
+		...issue(OWNER),
+		comments: undefined,
+		error: "claim read failed",
+	};
+	assert.equal(h.event().notices, 1);
+	h.world.issues[43] = issue(OWNER);
+	await h.round(new Date(h.now.getTime() + 1_000));
+	assert.deepEqual(
+		h.read(OWNER).map((item) => item.issues),
+		[[42, 43]],
+	);
+	assert.equal(h.wakes(OWNER).length, 1);
+});
+
+test("a same-second registration made before patrol writes keeps its new registration", async (t) => {
+	const h = setup(t);
+	const register = (key, issueNumber) =>
+		openBlocker(key, {
+			agent: "main",
+			issue: issueNumber,
+			wait: "issue:41",
+			dir: h.dir,
+			now: h.now,
+		});
+	register("wait-a", 42);
+	register("wait-b", 43);
+	h.codex.turnCwd = () => {
+		register("wait-a", 42);
+		return null;
+	};
+	await h.round(h.now);
+	h.codex.turnCwd = () => null;
+	assert.equal(h.blocker("wait-a").status, "waiting");
+	assert.deepEqual(
+		h.notices(OWNER).map((item) => item.issues),
+		[[43]],
+	);
+	await h.round(new Date(h.now.getTime() + 1_000));
+	assert.deepEqual(
+		h.read(OWNER).map((item) => item.issues),
+		[[42, 43]],
+	);
+	assert.equal(h.wakes(OWNER).length, 1);
 });
