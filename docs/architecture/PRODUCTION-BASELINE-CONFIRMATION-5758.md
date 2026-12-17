@@ -125,67 +125,111 @@ console.log("fixed history requires evidence; additional acceptance rejected")
 JS
 ```
 
-第二段用合成路径和时段简记两份独立证据，分别来自接收端及下游、调用者及最终提交域。覆盖清单由原生作业、历史部署与路由记录独立给定。原失败回执和逐笔未知在所有合成对照中保持原值。移除记录只改变相应来源，最后一组使用真实历史已知的证据边界，分别判断普通回读子条件和整体状态。
+第二段把原生作业、历史部署与路由提供的独立清单冻结为只读对照。三份待核材料分别是覆盖记录、接收端与下游的写入边界、调用者与最终提交域的采用边界。每份材料各自逐行比对固定清单、来源和结论，包含运行、路径与时段，也核对实际版本、配置、副本、调用者、路由、事务域和最终提交点。源码与原件的核验方法见上节。用例只修改待核材料，结论保留逐笔未知。最后一组复用真实历史的已知缺证边界。
 
 ```bash
 node --input-type=module <<'JS'
 import assert from "node:assert/strict"
+import { isDeepStrictEqual } from "node:util"
 
-const window = ["49489674128/1", "49535013176/1", "49666752955/1"]
+const window = Object.freeze(["49489674128/1", "49535013176/1", "49666752955/1"])
 const paths = [
-  "api-a/worker-observations", "api-a/platform", "api-a/directory",
-  "api-b/retry/worker-observations", "api-b/retry/platform",
-  "api-b/retry/directory", "api-b/wrong-route", "api-b/directory/async",
+  ["api-a", "direct", "worker-observations", "platform", "worker read"],
+  ["api-a", "direct", "platform", "platform", "platform transaction"],
+  ["api-a", "direct", "directory", "directory", "directory transaction"],
+  ["api-b", "retry", "worker-observations", "platform", "worker read"],
+  ["api-b", "retry", "platform", "platform", "platform transaction"],
+  ["api-b", "retry", "directory", "directory", "directory transaction"],
+  ["api-b", "wrong-route", "directory", "directory", "receiver rejection"],
+  ["api-b", "retry", "async", "directory", "child completion"],
 ]
-const keys = window.flatMap(run => paths.flatMap(path =>
-  ["first", "late"].map(period => [run, path, period].join(" "))))
-const complete = () => ({
-  coverage: new Set(keys), writesExcluded: new Set(keys), reuseExcluded: new Set(keys),
-  attempts: [...window], coverageVerified: true, conflict: false, protectedWrite: false, acceptanceClosed: true,
+
+// Synthetic inventory from independent job, rollout, route and commit-domain records.
+const frozen = Object.freeze(window.flatMap(run => paths.flatMap(
+  ([replica, route, step, database, commit], index) => ["first", "late"].map(period =>
+    Object.freeze({
+      run, path: index, period, replica, route, step, database, commit,
+      version: "frozen-app", config: "frozen-config", caller: "frozen-apply-job",
+    })))))
+const sources = Object.freeze({
+  coverage: ["deployment-and-route-record", "observed"],
+  writesExcluded: ["receiver-and-database-record", "write-excluded"],
+  reuseExcluded: ["caller-and-commit-domain-record", "reuse-excluded"],
 })
+const independentRecord = (row, [authority, finding]) => ({ ...row, authority, finding })
+const complete = () => ({
+  coverage: frozen.map(row => independentRecord(row, sources.coverage)),
+  writesExcluded: frozen.map(row => independentRecord(row, sources.writesExcluded)),
+  reuseExcluded: frozen.map(row => independentRecord(row, sources.reuseExcluded)),
+  attempts: [...window], acceptanceClosed: true,
+})
+const coordinate = ({ run, path, period }) => JSON.stringify([run, path, period])
 const check = (facts) => {
-  const matches = (records) => records.size === facts.coverage.size &&
-    [...facts.coverage].every(key => records.has(key))
-  const inWindow = facts.attempts.join(",") === window.join(",")
-  const ordinary = inWindow && facts.coverageVerified && !facts.conflict &&
-    !facts.protectedWrite && facts.coverage.size > 0 &&
-    matches(facts.writesExcluded) && matches(facts.reuseExcluded)
+  const verified = (name) => {
+    const records = facts[name]
+    const byCoordinate = new Map(records.map(row => [coordinate(row), row]))
+    return records.length === frozen.length && byCoordinate.size === frozen.length &&
+      frozen.every(row => isDeepStrictEqual(
+        byCoordinate.get(coordinate(row)), independentRecord(row, sources[name])))
+  }
+  const ordinary = isDeepStrictEqual(facts.attempts, window) &&
+    Object.keys(sources).every(verified)
   return { ordinary, stop: !ordinary || !facts.acceptanceClosed, terminal: "unknown" }
 }
-const remove = (records, part) => {
-  for (const key of records) if (key.includes(part)) records.delete(key)
+const all = (facts, change) => {
+  for (const name of Object.keys(sources)) facts[name] = change(facts[name])
 }
 const cases = [
   ["complete", () => {}, true, false],
-  ...["api-b", "/retry/", "/wrong-route", "/platform", "/directory", "/async"].map(part =>
-    ["missing " + part, facts => remove(facts.writesExcluded, part), false, true]),
-  ["protected write reachable", facts => { facts.protectedWrite = true }, false, true],
-  ["late adoption possible", facts => facts.reuseExcluded.delete(keys[1]), false, true],
+  ...[
+    ["replica", row => row.replica === "api-b"],
+    ["retry", row => row.route === "retry"],
+    ["wrong route", row => row.route === "wrong-route"],
+    ["Platform", row => row.database === "platform"],
+    ["Directory", row => row.database === "directory"],
+    ["asynchronous branch", row => row.commit === "child completion"],
+  ].map(([name, remove]) => ["missing " + name, facts => {
+    facts.writesExcluded = facts.writesExcluded.filter(row => !remove(row))
+  }, false, true]),
+  ["protected write reachable", facts => {
+    facts.writesExcluded[0].finding = "protected-write-reachable"
+  }, false, true],
+  ["late adoption possible", facts => {
+    facts.reuseExcluded[1].finding = "result-still-adoptable"
+  }, false, true],
   ["same registration, different paths", facts => {
-    remove(facts.writesExcluded, "api-b")
-    remove(facts.reuseExcluded, "api-a")
+    facts.writesExcluded = facts.writesExcluded.filter(row => row.replica === "api-a")
+    facts.reuseExcluded = facts.reuseExcluded.filter(row => row.replica === "api-b")
   }, false, true],
   ["same path, different periods", facts => {
-    remove(facts.writesExcluded, " late")
-    remove(facts.reuseExcluded, " first")
+    facts.writesExcluded = facts.writesExcluded.filter(row => row.period === "first")
+    facts.reuseExcluded = facts.reuseExcluded.filter(row => row.period === "late")
   }, false, true],
   ["both proofs miss an independently observed route", facts => {
-    remove(facts.writesExcluded, "/wrong-route")
-    remove(facts.reuseExcluded, "/wrong-route")
+    for (const name of ["writesExcluded", "reuseExcluded"])
+      facts[name] = facts[name].filter(row => row.route !== "wrong-route")
   }, false, true],
-  ["both proofs and inventory omit a route with missing independent coverage", facts => {
-    remove(facts.coverage, "/wrong-route")
-    remove(facts.writesExcluded, "/wrong-route")
-    remove(facts.reuseExcluded, "/wrong-route")
-    facts.coverageVerified = false
-  }, false, true],
-  ["conflict", facts => { facts.conflict = true }, false, true],
+  ["all materials omit one row", facts => all(facts, rows => rows.slice(1)), false, true],
+  ["all materials move one row outside its window", facts => all(facts, ([first, ...rest]) =>
+    [{ ...first, period: "foreign" }, ...rest]), false, true],
+  ["all materials omit the first run", facts => all(facts, rows =>
+    rows.filter(row => row.run !== window[0])), false, true],
+  ["all materials retain one unrelated row", facts => all(facts, ([first]) =>
+    [{ ...first, run: "49956852088/1" }]), false, true],
+  ...Object.entries({
+    authority: "another-authority", version: "different-app", config: "different-config",
+    caller: "different-job", replica: "different-pod", route: "another-route",
+    commit: "before-final-check",
+  }).map(([field, value]) => ["wrong " + field, facts => {
+    facts.reuseExcluded[0][field] = value
+  }, false, true]),
+  ["contradictory duplicate", facts => facts.reuseExcluded.push({
+    ...facts.reuseExcluded[0], finding: "result-still-adoptable",
+  }), false, true],
   ["out of window", facts => facts.attempts.push("49956852088/1"), false, true],
   ["additional acceptance outcome unknown", facts => { facts.acceptanceClosed = false }, true, true],
   ["observed historical evidence gap", facts => {
-    facts.coverage.clear()
-    facts.writesExcluded.clear()
-    facts.reuseExcluded.clear()
+    all(facts, () => [])
     facts.acceptanceClosed = false
   }, false, true],
 ]
@@ -195,6 +239,7 @@ for (const [name, vary, ordinary, stop] of cases) {
   assert.deepEqual(check(facts), { ordinary, stop, terminal: "unknown" }, name)
   console.log(name, ordinary ? "ordinary satisfied" : "ordinary rejected", stop ? "stop" : "other gates remain")
 }
+JS
 ```
 
-逐笔原入口测试通过 1 项。现行历史判断对固定列表返回 `requires-physical-evidence`，加入额外验收即拒绝。17 组设计对照中，2 组满足普通回读子条件，其中 1 组因新增验收效果未知停止，其余 15 组拒绝。合成全量行只满足普通回读的子条件，其他写入域及授权等门禁仍待原流程独立验证。对照中任一范围、写入隔离、结果采用或时段冲突都不能成立。额外验收效果未知即使普通回读子条件成立也停止。真实历史仍缺独立副本及路由覆盖、旧调用者与在途工作无法采用结果的证据，也缺现行逐笔入口所需的原件。两段离线验证均无法替代这些事实。
+逐笔原入口测试通过 1 项。现行历史判断对固定列表返回 `requires-physical-evidence`，加入额外验收即拒绝。27 组设计对照中，2 组满足普通回读子条件，其中 1 组因新增验收效果未知停止，其余 25 组拒绝。合成全量行只满足普通回读的子条件，其他写入域及授权等门禁仍待原流程独立验证。对照中任一范围、写入隔离、结果采用或时段冲突都不能成立。额外验收效果未知即使普通回读子条件成立也停止。真实历史仍缺独立副本及路由覆盖、旧调用者与在途工作无法采用结果的证据，也缺现行逐笔入口所需的原件。两段离线验证均无法替代这些事实。
