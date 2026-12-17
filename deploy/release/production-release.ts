@@ -251,9 +251,10 @@ function correctedSource(queue: Queue, blockers: typeof listBlockers): string | 
 		(queue.baselineConfirmation && failure?.endedAt ? { endedAt: failure.endedAt } : undefined);
 	if (!reconciliation || !(queue.settledWrite || queue.baselineConfirmation)) return;
 	const blocker = blockers().find(record => record.key === "deploy-production");
+	const requiresBinding = !!queue.baselineConfirmation;
 	if (blocker?.status !== "located" || blocker.investigator !== "releaser" ||
-		(blocker.failureAttempt !== undefined && blocker.failureAttempt !== `${failure.run}/${failure.attempt}`) ||
-		(blocker.failureWindow !== undefined && blocker.failureWindow !== `${failure.startedAt}/${failure.endedAt}`) ||
+		((requiresBinding || blocker.failureAttempt !== undefined) && blocker.failureAttempt !== `${failure.run}/${failure.attempt}`) ||
+		((requiresBinding || blocker.failureWindow !== undefined) && blocker.failureWindow !== `${failure.startedAt}/${failure.endedAt}`) ||
 		!(Date.parse(blocker.updatedAt) > Date.parse(reconciliation.endedAt))) return;
 	const corrected = /^已修正生产 (Plan|Apply) ([1-9]\d*)\/([1-9]\d*) ([0-9a-f]{40})。\s*\S/u.exec(blocker.conclusion ?? "");
 	const stage = failure.beforeApply || queue.baselineConfirmation ? "Plan" : "Apply";

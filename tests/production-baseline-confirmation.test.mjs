@@ -187,6 +187,38 @@ test("the same Daily history requires an explicit baseline confirmation assignme
 		[undefined, {}],
 		["a".repeat(40), {}],
 		[source, { blockers: () => [] }],
+		[source, { blockers: () => [{ ...correction, failureWindow: undefined }] }],
+		[
+			source,
+			{ blockers: () => [{ ...correction, failureAttempt: undefined }] },
+		],
+		[
+			source,
+			{
+				blockers: () => [
+					{
+						...correction,
+						failureAttempt: undefined,
+						failureWindow: undefined,
+					},
+				],
+			},
+		],
+		[
+			source,
+			{ blockers: () => [{ ...correction, failureAttempt: "49718697384/2" }] },
+		],
+		[
+			source,
+			{
+				blockers: () => [
+					{
+						...correction,
+						failureWindow: `${failure.endedAt}/${failure.endedAt}`,
+					},
+				],
+			},
+		],
 		[source, { emergency: true }],
 	]) {
 		const denied = await release(authorization, overrides);
