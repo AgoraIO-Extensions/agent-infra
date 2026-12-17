@@ -1495,33 +1495,42 @@ function eventNoticeCurrent(check, issue, session, blocker, owners) {
 	);
 }
 
-// Validate tracked notices against local registrations and ownership at read
-// time as well as at patrol time. A notice already queued may go stale before
-// a hook runs. A shared notice can still be received for its remaining Issues.
+function eventNoticeWithIssues(notice, issues) {
+	const clause = (numbers) =>
+		`本会话负责的 ${numbers.map((issue) => `#${issue}`).join("、")} 在等它`;
+	const previous = clause(notice.issues);
+	const offset = notice.text.lastIndexOf(previous);
+	return {
+		...notice,
+		issues,
+		text:
+			offset < 0
+				? notice.text
+				: notice.text.slice(0, offset) +
+					clause(issues) +
+					notice.text.slice(offset + previous.length),
+	};
+}
+
+// The inbox keeps transferred checks tied to their original schedule.
+// Only checks written directly to this session can record its receipt.
 function activeInboxNotices(inbox, session, dir, now) {
 	return inbox.notices.filter(current(now)).flatMap((notice) => {
-		if (!notice.eventCheckId) return [notice];
-		const check = inbox.eventChecks.find(
-			(row) => row.id === notice.eventCheckId,
-		);
+		if (!notice.eventCheckId && !notice.eventTransfer) return [notice];
+		const check =
+			notice.eventTransfer ??
+			inbox.eventChecks.find((row) => row.id === notice.eventCheckId);
 		if (!check) return [];
 		const blocker = readJson(blockerPath(dir, check.key), null);
 		const owners = readOwners({ dir });
 		const issues = notice.issues.filter((issue) =>
-			eventNoticeCurrent(check, issue, session, blocker, owners),
+			notice.eventTransfer
+				? eventCheckSchedule(blocker)?.registration === check.registration &&
+					blocker.waiting?.includes(issue) &&
+					owners[issue]?.session === session
+				: eventNoticeCurrent(check, issue, session, blocker, owners),
 		);
-		return issues.length > 0
-			? [
-					{
-						...notice,
-						issues,
-						text: notice.text.replace(
-							`本会话负责的 ${notice.issues.map((issue) => `#${issue}`).join("、")} 在等它`,
-							`本会话负责的 ${issues.map((issue) => `#${issue}`).join("、")} 在等它`,
-						),
-					},
-				]
-			: [];
+		return issues.length > 0 ? [eventNoticeWithIssues(notice, issues)] : [];
 	});
 }
 
@@ -1567,20 +1576,13 @@ function appendNotice(inbox, notice, now) {
 export function addNotice(
 	session,
 	{ key, state, text, expiresAt, issues },
-	{ dir = stateDir(), now = new Date(), preserveEventCheck = false } = {},
+	{ dir = stateDir(), now = new Date() } = {},
 ) {
 	assertRedacted(text);
 	const path = noticePath(dir, session);
 	ensureDir(join(dir, "notices"));
 	return withLock(dir, `notices-${session}`, () => {
 		const inbox = { notices: readJson(path, []) };
-		if (
-			preserveEventCheck &&
-			inbox.notices.some(
-				(item) => item.key === key && item.eventCheckId && current(now)(item),
-			)
-		)
-			return inbox.notices.length;
 		appendNotice(
 			inbox,
 			{
@@ -1707,6 +1709,47 @@ export function dropNotices(
 	});
 }
 
+function transferEventNotice(item, check, session, scope, dir, now) {
+	const blocker = readJson(blockerPath(dir, check.key), null);
+	if (eventCheckSchedule(blocker)?.registration !== check.registration)
+		return false;
+	const path = noticePath(dir, session);
+	return withLock(dir, `notices-${session}`, () => {
+		const owners = readOwners({ dir });
+		const owned = (issue) =>
+			blocker.waiting?.includes(issue) && owners[issue]?.session === session;
+		const issues = item.issues.filter(
+			(issue) =>
+				owned(issue) &&
+				(!scope || scope.includes(issue)) &&
+				(!item.eventCheckId || Object.hasOwn(check.owners, issue)),
+		);
+		if (issues.length === 0) return false;
+		const key = item.eventTransfer ? item.key : `event-transfer-${check.id}`;
+		const inbox = { notices: readJson(path, []) };
+		const previous = inbox.notices.find(
+			(notice) => notice.key === key && current(now)(notice),
+		);
+		const waiting = [
+			...new Set([...(previous?.issues ?? []).filter(owned), ...issues]),
+		];
+		const notice = eventNoticeWithIssues(item, waiting);
+		delete notice.eventCheckId;
+		appendNotice(
+			inbox,
+			{
+				...notice,
+				key,
+				at: utcNow(now),
+				eventTransfer: { key: check.key, registration: check.registration },
+			},
+			now,
+		);
+		writeAtomic(path, `${JSON.stringify(inbox.notices, null, 2)}\n`);
+		return true;
+	});
+}
+
 // moveNotices() hands a session's unread notices to the sessions that took
 // its Issues over: each gets them as new notices (same key, state, text and
 // Issues, replacing an unread one with the same key). Without `issues` all of
@@ -1736,13 +1779,24 @@ export function moveNotices(
 			if (session === from) continue;
 			for (const item of moving) {
 				if (sentBy(item, session)) continue;
-				const { key, state, text, expiresAt } = item;
-				addNotice(
-					session,
-					{ key, state, text, expiresAt, issues: item.issues },
-					{ dir, now, preserveEventCheck: Boolean(item.eventCheckId) },
-				);
-				handed.add(item);
+				if (item.eventCheckId || item.eventTransfer) {
+					const check =
+						item.eventTransfer ??
+						inbox.eventChecks.find((row) => row.id === item.eventCheckId);
+					if (
+						check &&
+						transferEventNotice(item, check, session, issues, dir, now)
+					)
+						handed.add(item);
+				} else {
+					const { key, state, text, expiresAt } = item;
+					addNotice(
+						session,
+						{ key, state, text, expiresAt, issues: item.issues },
+						{ dir, now },
+					);
+					handed.add(item);
+				}
 			}
 		}
 		const kept = issues

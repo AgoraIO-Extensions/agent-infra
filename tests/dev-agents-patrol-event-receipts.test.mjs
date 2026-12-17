@@ -216,6 +216,67 @@ test("a shared event only follows up on receipts for Issues the session still ow
 	assert.doesNotMatch(reminder.text, /#5765|#5766/);
 });
 
+test("a transferred event notice still follows its original registration", async (t) => {
+	for (const action of ["rescheduled", "resolved before transfer"]) {
+		await t.test(action, async (t) => {
+			const run = setup(t);
+			await run.round(at(0));
+			if (action === "resolved before transfer")
+				updateBlocker(KEY, { dir: run.dir, now: at(1), status: "resolved" });
+			run.state("own", String(ISSUE), "--session", OTHER, "--force");
+			if (action === "rescheduled") run.register(90, 2);
+			assert.deepEqual(takeNotices(OTHER, { dir: run.dir, now: at(3) }), []);
+		});
+	}
+});
+
+test("partial transfer preserves both sessions' own outstanding Issues and the new owner's receipt", async (t) => {
+	const run = setup(t);
+	run.world.sessions[OTHER] = { mtimeMs: NOW };
+	run.world.issues[5765] = issue(OWNER);
+	run.world.issues[5766] = issue(OTHER);
+	for (const [number, session] of [
+		[5765, OWNER],
+		[5766, OTHER],
+	]) {
+		run.state("own", String(number), "--session", session);
+		openBlocker(KEY, {
+			agent: "main",
+			issue: number,
+			wait: "event",
+			conclusion: "等待样本",
+			checkAt: at(0).toISOString(),
+			dir: run.dir,
+			now: at(0),
+		});
+	}
+	await run.round(at(0));
+	run.world.issues[ISSUE] = issue(OWNER, OTHER);
+	run.state("own", String(ISSUE), "--session", OTHER, "--force");
+	const original = run.read(1);
+	assert.deepEqual(
+		original.map((notice) => notice.issues),
+		[[5765]],
+	);
+	assert.doesNotMatch(original[0].text, /#5764/);
+	const successor = takeNotices(OTHER, { dir: run.dir, now: at(1) });
+	assert.deepEqual(successor.flatMap((notice) => notice.issues).sort(), [
+		ISSUE,
+		5766,
+	]);
+	assert.ok(successor.every((notice) => !notice.text.includes("#5765")));
+	const report = await run.round(at(2));
+	assert.deepEqual(
+		report.eventChecks
+			.filter((row) => row.receivedAt)
+			.map(({ session, issue }) => [session, issue]),
+		[
+			[OWNER, 5765],
+			[OTHER, 5766],
+		],
+	);
+});
+
 test("a same-second registration made during patrol survives its old follow-up decision", async (t) => {
 	const run = setup(t);
 	await run.round(at(0));
