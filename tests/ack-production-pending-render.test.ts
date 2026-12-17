@@ -6,6 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { parseAllDocuments } from "yaml";
+import { productionWorkloadRenderFlags } from "../deploy/ack/production-workload-adoption.ts";
 import { productionChartValues } from "./fixtures/ack-chart-values.ts";
 
 const ack = fileURLToPath(new URL("../deploy/ack/", import.meta.url));
@@ -16,7 +17,12 @@ const tokenSecret = "fixture-ordinary-directory-token";
 const companion = Buffer.from(
 	"export const fixtureWorkerCompanion = true;",
 ).toString("base64");
-const disablePublication = 'automaticTemplatePublication={"enabled":false}';
+const targetFlags = [
+	"--set-string",
+	"workloadNamespace=agent-infra",
+	"--set-json",
+	"publicationAdminIngress=null",
+];
 
 test("production pending rendering keeps ordinary readback TLS with an unmeasured App companion", (t) => {
 	const dir = mkdtempSync(join(tmpdir(), "production-pending-render-"));
@@ -34,6 +40,10 @@ test("production pending rendering keeps ordinary readback TLS with an unmeasure
 		JSON.stringify({
 			...values,
 			ordinaryProductionReadback: { enabled: false },
+			publicationAdminIngress: {
+				publicationIds: ["fixture-codex-id"],
+				sourceNetwork: { address: "192.0.2.0", prefixLength: 24 },
+			},
 			automaticTemplatePublication: {
 				enabled: true,
 				origin: "https://agent-infra-template-publication.agent-infra.svc",
@@ -84,11 +94,7 @@ test("production pending rendering keeps ordinary readback TLS with an unmeasure
 				"--kube-version",
 				"1.36.1",
 				...paths.flatMap((file) => ["-f", file]),
-				"--set-string",
-				"workloadNamespace=agent-infra",
-				"--set-json",
-				"publicationAdminIngress=null",
-				...flags.flatMap((flag) => ["--set-json", flag]),
+				...flags,
 			],
 			{ encoding: "utf8" },
 		);
@@ -106,13 +112,13 @@ test("production pending rendering keeps ordinary readback TLS with an unmeasure
 		assert.equal(result.stdout.trim(), expected);
 	}
 
-	const previous = helm([disablePublication]);
+	const previous = helm(productionWorkloadRenderFlags(false));
 	assert.equal(previous.status, 1);
 	assert.match(
 		previous.stderr,
 		/ordinaryProductionReadback requires the production release and publication deployer TLS port/u,
 	);
-	const measuredCatalog = helm([]);
+	const measuredCatalog = helm(targetFlags);
 	assert.equal(measuredCatalog.status, 1);
 	assert.match(
 		measuredCatalog.stderr,
@@ -120,7 +126,7 @@ test("production pending rendering keeps ordinary readback TLS with an unmeasure
 	);
 
 	decision("enabled");
-	const pendingFlags = ["automaticTemplatePublication.publicationIds={}"];
+	const pendingFlags = productionWorkloadRenderFlags(true);
 	const pending = helm(pendingFlags);
 	assert.equal(pending.status, 0, pending.stderr);
 	const objects = parseAllDocuments(pending.stdout).map((entry) =>
@@ -170,6 +176,14 @@ test("production pending rendering keeps ordinary readback TLS with an unmeasure
 				entry.data?.["template-publication.mjs"] === companion,
 		),
 	);
+	assert.equal(
+		objects.some(
+			(entry) =>
+				entry?.kind === "Ingress" &&
+				entry.metadata.name === "agent-infra-publication-admin",
+		),
+		false,
+	);
 	assert.match(pending.stdout, /AGENT_INFRA_ORDINARY_READBACK_SOURCE_SHA/u);
 	assert.doesNotMatch(pending.stdout, /fixture-codex-id/u);
 
@@ -212,7 +226,7 @@ test("production pending rendering keeps ordinary readback TLS with an unmeasure
 		}),
 	);
 	decision("disabled");
-	const disabled = helm([disablePublication]);
+	const disabled = helm(productionWorkloadRenderFlags(false));
 	assert.equal(disabled.status, 0, disabled.stderr);
 	assert.doesNotMatch(
 		disabled.stdout,

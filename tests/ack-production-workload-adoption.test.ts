@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import {
 	mkdirSync,
 	mkdtempSync,
+	readFileSync,
 	rmSync,
 	symlinkSync,
 	writeFileSync,
@@ -376,6 +377,8 @@ const print = (value) => process.stdout.write(typeof value === "string" ? value 
 const archive = state.archives[read("--revision")];
 if (args.includes("upgrade")) {
 	if (!(args.includes("--dry-run=server") && args.includes("--hide-secret") && read("--kubeconfig") === process.env.ISSUE_5549_KUBECONFIG)) process.exit(2);
+	if (state.expectedStdin &&
+		(!args.includes("automaticTemplatePublication.publicationIds={}") || !args.includes("publicationAdminIngress=null"))) process.exit(5);
 	JSON.parse(input().toString());
 	print(state.candidate);
 } else if (args.includes("history")) print(state.rows);
@@ -439,7 +442,31 @@ else process.exit(3);
 	await t.test(
 		"selected values reach template and admission Helm through the pending renderer with exact bytes",
 		async (t) => {
-			const expectedStdin = `\n${JSON.stringify(values, null, 2)}\r\n`;
+			const companion = Buffer.from(
+				"export const fixtureWorkerCompanion = true;",
+			).toString("base64");
+			const pendingValues = {
+				...values,
+				configuration: {
+					...values.configuration,
+					worker: {
+						...values.configuration.worker,
+						"template-publication.mjs": companion,
+					},
+				},
+			};
+			const generic = join(directory, "values-generic-chart-prod.yaml");
+			const originalEnvironment = readFileSync(generic);
+			const pendingEnvironment = {
+				ordinaryProductionReadback: { enabled: true },
+				automaticTemplatePublication: {
+					...tls,
+					publicationIds: { codex: "fixture-codex-id" },
+				},
+			};
+			writeFileSync(generic, JSON.stringify(pendingEnvironment));
+			t.after(() => writeFileSync(generic, originalEnvironment));
+			const expectedStdin = `\n${JSON.stringify(pendingValues, null, 2)}\r\n`;
 			writeFileSync(
 				material,
 				JSON.stringify({ ...installation, expectedStdin }),

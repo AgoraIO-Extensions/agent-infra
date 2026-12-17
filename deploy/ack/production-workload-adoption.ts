@@ -138,7 +138,10 @@ function helmOwnership(document: Document, history: string) {
 export function productionWorkloadRenderFlags(ordinary: boolean) {
 	return [
 		"--set-string", `workloadNamespace=${release}`,
-		...(ordinary ? [] : ["--set-json", 'automaticTemplatePublication={"enabled":false}']),
+		// Pending renders omit model receipts. Ordinary readback still needs the publication TLS service.
+		"--set-json", ordinary
+			? "automaticTemplatePublication.publicationIds={}"
+			: 'automaticTemplatePublication={"enabled":false}',
 		"--set-json", "publicationAdminIngress=null",
 	];
 }
