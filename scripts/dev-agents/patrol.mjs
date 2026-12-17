@@ -1102,8 +1102,8 @@ function wakeFinding({ waiting }, owners) {
 }
 
 // Isolated patrol resolutions retain their existing blocker notice. A delivery
-// notice is shared only when distinct registrations cover different Issues
-// for the same owner, or when a recent shared resolution already exists.
+// notice groups distinct registrations for the same event and owner. Keep
+// recent grouped resolutions eligible when another matching wait resolves.
 function groupPatrolResolutions(
 	resolutions,
 	{ blockers = [], owners = {} },
@@ -1117,9 +1117,8 @@ function groupPatrolResolutions(
 			const session = owners[issue]?.session;
 			if (!session) continue;
 			const key = `${session}|${event}`;
-			const group = events.get(key) ?? { keys: new Set(), issues: new Set() };
-			group.keys.add(record.key);
-			group.issues.add(issue);
+			const group = events.get(key) ?? new Set();
+			group.add(record.key);
 			events.set(key, group);
 		}
 	};
@@ -1134,8 +1133,8 @@ function groupPatrolResolutions(
 		add(records.get(key), resolutionEvent);
 	const grouped = new Set(
 		[...events.values()]
-			.filter((group) => group.keys.size > 1 && group.issues.size > 1)
-			.flatMap((group) => [...group.keys]),
+			.filter((group) => group.size > 1)
+			.flatMap((group) => [...group]),
 	);
 	return resolutions.map(({ resolutionEvent, ...resolution }) => ({
 		...resolution,

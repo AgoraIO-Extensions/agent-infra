@@ -532,3 +532,71 @@ test("delivery and patrol preserve the scheduled review receipt in either lock o
 		});
 	}
 });
+
+test("duplicate waits on one Issue coalesce in either delivery order", async (t) => {
+	const scenarios = [
+		{
+			kind: "issue-closed",
+			path: "issues/41",
+			wait: "issue:41",
+			independent: "issue:44",
+		},
+		{ kind: "pr-merged", path: "pull/51", wait: "pr:51", independent: "pr:52" },
+	];
+	for (const scenario of scenarios) {
+		for (const first of ["delivery", "patrol"]) {
+			await t.test(`${scenario.kind}, ${first} first`, async (t) => {
+				const h = setup(t, {
+					closed: [41, 44],
+					prs: Object.fromEntries(
+						[51, 52].map((number) => [
+							number,
+							{ repository: {}, pullRequest: { number, state: "MERGED" } },
+						]),
+					),
+				});
+				const target = `${repo}/${scenario.path}`;
+				const github = {
+					...h.github,
+					pull: () => ({ number: 51, merged: true, url: target }),
+				};
+				const event = () => h.event(scenario.kind, target, { github });
+				h.wait("wait-a", 42, scenario.wait);
+				if (scenario.kind === "pr-merged")
+					h.state(
+						"blocker",
+						"open",
+						"pr-51",
+						"--agent",
+						"main",
+						"--issue",
+						"42",
+					);
+				else h.wait("wait-b", 42, scenario.wait);
+				h.wait("independent", 42, scenario.independent);
+
+				if (first === "delivery") assert.equal(event().notices, 1);
+				await h.round(h.now);
+				assert.equal(event().notices, 0);
+				const notices = h.read(OWNER);
+				assert.deepEqual(
+					notices.map((notice) => notice.issues),
+					[[42], [42]],
+				);
+				const labels =
+					scenario.kind === "pr-merged" ? [/#51/, /#52/] : [/#41/, /#44/];
+				for (const label of labels)
+					assert.equal(
+						notices.filter((notice) => label.test(notice.text)).length,
+						1,
+					);
+				assert.equal(h.wakes(OWNER).length, 1);
+
+				await h.round(new Date(h.now.getTime() + 1_000));
+				assert.equal(event().notices, 0);
+				assert.deepEqual(h.notices(OWNER), []);
+				assert.deepEqual(h.messages, []);
+			});
+		}
+	}
+});
