@@ -9,7 +9,7 @@ if (mode === "gh") {
 	const suffix = args.at(-1)?.split("repos/AgoraIO-Extensions/agent-infra/")[1];
 	const endings = JSON.parse(readFileSync(join(root, "actions.json"), "utf8"));
 	const supplemental = join(root, "changed-actions.json");
-	if (perturbation && claimed && existsSync(supplemental))
+	if (claimed && existsSync(supplemental))
 		Object.assign(endings, JSON.parse(readFileSync(supplemental, "utf8")));
 	const binary = /^actions\/artifacts\/(\d+)\/zip$/u.exec(suffix ?? "");
 	if (binary) {
