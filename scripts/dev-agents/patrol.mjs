@@ -880,14 +880,17 @@ function blockerFinding(record, context, now) {
 		const result = context.deployStatus(target);
 		const problems = deployProblems(result);
 		if (problems.length === 0) {
-			const write = result.settledWrite;
+			if (
+				(result.active ?? []).length !== 0 ||
+				result.lastWrite?.conclusion !== "success"
+			)
+				return null;
+			const write = target === "production" ? result.settledWrite : null;
 			const successStartedAt =
 				write?.command === "deploy" && write.run === result.lastWrite?.run
 					? write.startedAt
 					: undefined;
-			return (result.active ?? []).length === 0 &&
-				result.lastWrite?.conclusion === "success" &&
-				productionBlockerCanResolve(record, successStartedAt)
+			return productionBlockerCanResolve(record, successStartedAt)
 				? {
 						resolve: `巡检：${target} 最近一次写入成功，没有进行中的写入`,
 						successStartedAt,
@@ -2261,7 +2264,12 @@ export async function checkTakeover(
 			github ??= await githubAdapter({ dir });
 			recheck = {
 				owners: readOwners({ dir }),
-				claims: issueClaims(github.issues(request.issues, { fresh: true })),
+				claims: issueClaims(
+					github.issues(request.issues, {
+						fresh: true,
+						request: roundReads().request,
+					}),
+				),
 			};
 		} catch (error) {
 			reason = `读取失败：${error instanceof Error ? error.message.split("\n")[0] : String(error)}`;
@@ -2344,37 +2352,78 @@ export function roundReads() {
 	const results = new Map();
 	const failures = new Map();
 	let stopped = null;
+	const request = (fetch) => {
+		if (stopped) throw new Error(stopped);
+		try {
+			return fetch();
+		} catch (error) {
+			const text = `${error?.stderr ?? ""}${error instanceof Error ? error.message : String(error)}`;
+			if (
+				!stopped &&
+				(error?.code === "RATE_LIMITED" ||
+					/HTTP 401|Bad credentials|HTTP 429|rate limit|HTTP 403.*(?:quota|limit)|API rate/i.test(
+						text,
+					))
+			)
+				stopped = `GitHub 读取本轮已停止：${text.split("\n").find(Boolean)?.slice(0, 160) ?? ""}`;
+			throw error;
+		}
+	};
 	return {
+		request,
 		read(key, fetch) {
 			if (results.has(key)) return results.get(key);
 			if (failures.has(key)) throw failures.get(key);
-			if (stopped) throw new Error(stopped);
 			try {
-				const value = fetch();
+				const value = request(fetch);
 				results.set(key, value);
 				return value;
 			} catch (error) {
 				failures.set(key, error);
-				const text = `${error?.stderr ?? ""}${error instanceof Error ? error.message : String(error)}`;
-				if (
-					/HTTP 401|Bad credentials|rate limit|HTTP 403.*(?:quota|limit)|API rate/i.test(
-						text,
-					)
-				)
-					stopped = `GitHub 读取本轮已停止：${text.split("\n").find(Boolean)?.slice(0, 160) ?? ""}`;
 				throw error;
 			}
 		},
 	};
 }
 
+function graphqlRateLimited(output) {
+	if (!output?.includes('"RATE_LIMITED"')) return false;
+	try {
+		const { errors } = JSON.parse(output);
+		return (
+			Array.isArray(errors) &&
+			errors.some(
+				(error) =>
+					error?.type === "RATE_LIMITED" ||
+					error?.extensions?.code === "RATE_LIMITED",
+			)
+		);
+	} catch {
+		return false;
+	}
+}
+
 function gh(args, timeout = 60_000) {
-	return execFileSync("gh", args, {
-		encoding: "utf8",
-		timeout,
-		maxBuffer: 16 * 1024 * 1024,
-		stdio: ["ignore", "pipe", "pipe"],
-	});
+	const graphql = args[0] === "api" && args[1] === "graphql";
+	const rateLimited = () =>
+		Object.assign(new Error("GitHub GraphQL: RATE_LIMITED"), {
+			code: "RATE_LIMITED",
+		});
+	let output;
+	try {
+		output = execFileSync("gh", args, {
+			encoding: "utf8",
+			timeout,
+			maxBuffer: 16 * 1024 * 1024,
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+	} catch (error) {
+		if (graphql && graphqlRateLimited(error?.stdout?.toString()))
+			throw rateLimited();
+		throw error;
+	}
+	if (graphql && graphqlRateLimited(output)) throw rateLimited();
+	return output;
 }
 
 export function githubStatus(run = gh, attempts = 3) {
@@ -2494,11 +2543,38 @@ export function readIssues(
 		const cached = new Map(
 			batch.map((number) => [number, fresh ? null : cachedClaims(dir, number)]),
 		);
-		const ids = [...cached.values()]
-			.flatMap((entry) => entry?.comments.map((comment) => comment.id) ?? [])
-			.filter((id) => NODE_ID.test(String(id)))
-			.slice(0, NODES_PER_READ);
-		const { items, missing, updated } = issueBatch(batch, ids, run);
+		const ids = [
+			...new Set(
+				[...cached.values()]
+					.flatMap(
+						(entry) => entry?.comments.map((comment) => comment.id) ?? [],
+					)
+					.filter((id) => typeof id === "string" && NODE_ID.test(id)),
+			),
+		];
+		const { items, missing, updated } = issueBatch(
+			batch,
+			ids.slice(0, NODES_PER_READ),
+			run,
+		);
+		// Keep both the node count and the query text bounded. Missing or
+		// unread nodes leave only the affected Issues to the REST fallback.
+		for (
+			let offset = NODES_PER_READ;
+			offset < ids.length;
+			offset += NODES_PER_READ
+		) {
+			try {
+				const fields = claimNodeFields(
+					ids.slice(offset, offset + NODES_PER_READ),
+				);
+				const answer = readIssueGraphql(fields, run);
+				for (const [id, updatedAt] of claimNodeUpdates(answer))
+					updated.set(id, updatedAt);
+			} catch {
+				// An unavailable chunk provides no evidence for its IDs.
+			}
+		}
 		// A number GitHub said it cannot resolve (deleted, transferred, or never
 		// an Issue here) has nothing to route to: it counts as not open.
 		for (const number of missing)
@@ -2564,18 +2640,55 @@ function issueBatch(numbers, ids, run) {
 				`i${number}:issueOrPullRequest(number:${number}){__typename ... on Issue{number state body createdAt author{__typename ... on User{databaseId} ... on Bot{databaseId}} comments(last:1){totalCount nodes{id}}} ... on PullRequest{number state}}`,
 		)
 		.join(" ");
-	const nodes =
-		ids.length > 0
-			? ` claims:nodes(ids:[${ids.map((id) => `"${id}"`).join(",")}]){... on IssueComment{id updatedAt}}`
-			: "";
+	const answer = readIssueGraphql(
+		`repository(owner:"${owner}",name:"${name}"){${fields}}${claimNodeFields(ids)}`,
+		run,
+	);
+	// An error body (5xx, secondary rate limit) has no repository; treating it
+	// as "nothing is open" would drop every owner, takeover and wake-up.
+	const repository = answer.data?.repository;
+	if (!repository || typeof repository !== "object")
+		throw new Error(
+			`Issue 状态读取失败：${JSON.stringify(answer.errors ?? {}).slice(0, 200)}`,
+		);
+	const missing = new Set(
+		(Array.isArray(answer.errors) ? answer.errors : [])
+			.filter(
+				(error) =>
+					error?.type === "NOT_FOUND" &&
+					error.path?.length === 2 &&
+					error.path[0] === "repository",
+			)
+			.map((error) => Number(String(error.path[1]).slice(1)))
+			.filter((number) => numbers.includes(number)),
+	);
+	return {
+		items: Object.values(repository).filter((item) =>
+			Number.isInteger(item?.number),
+		),
+		missing,
+		updated: claimNodeUpdates(answer),
+	};
+}
+
+function claimNodeFields(ids) {
+	return ids.length > 0
+		? ` claims:nodes(ids:[${ids.map((id) => `"${id}"`).join(",")}]){... on IssueComment{id updatedAt}}`
+		: "";
+}
+
+function claimNodeUpdates(answer) {
+	return new Map(
+		(Array.isArray(answer.data?.claims) ? answer.data.claims : [])
+			.filter((node) => typeof node?.id === "string")
+			.map((node) => [node.id, node.updatedAt]),
+	);
+}
+
+function readIssueGraphql(fields, run) {
 	let output;
 	try {
-		output = run([
-			"api",
-			"graphql",
-			"-f",
-			`query=query{repository(owner:"${owner}",name:"${name}"){${fields}}${nodes}}`,
-		]);
+		output = run(["api", "graphql", "-f", `query=query{${fields}}`]);
 	} catch (error) {
 		output = error?.stdout?.toString?.() ?? "";
 		// The command line holds the whole query; report what gh said instead.
@@ -2589,37 +2702,7 @@ function issueBatch(numbers, ids, run) {
 				}`,
 			);
 	}
-	// An error body (5xx, secondary rate limit) has no repository; treating it
-	// as "nothing is open" would drop every owner, takeover and wake-up.
-	const answer = JSON.parse(output);
-	const repository = answer.data?.repository;
-	if (!repository || typeof repository !== "object")
-		throw new Error(
-			`Issue 状态读取失败：${String(output).split("\n")[0].slice(0, 200)}`,
-		);
-	const missing = new Set(
-		(Array.isArray(answer.errors) ? answer.errors : [])
-			.filter(
-				(error) =>
-					error?.type === "NOT_FOUND" &&
-					error.path?.length === 2 &&
-					error.path[0] === "repository",
-			)
-			.map((error) => Number(String(error.path[1]).slice(1)))
-			.filter((number) => numbers.includes(number)),
-	);
-	const updated = new Map(
-		(Array.isArray(answer.data?.claims) ? answer.data.claims : [])
-			.filter((node) => typeof node?.id === "string")
-			.map((node) => [node.id, node.updatedAt]),
-	);
-	return {
-		items: Object.values(repository).filter((item) =>
-			Number.isInteger(item?.number),
-		),
-		missing,
-		updated,
-	};
+	return JSON.parse(output);
 }
 
 // The claim cache holds only what §5.3 decides with, and what tells it is
@@ -2737,13 +2820,33 @@ export function acquireLock(dir) {
 // githubAdapter() is everything one patrol round reads from GitHub. Tests pass
 // a fake with the same methods.
 export async function githubAdapter({ dir = stateDir() } = {}) {
-	const queue = await import("../../deploy/release/queue-status.mjs");
+	const [queue, { github: deployApi }] = await Promise.all([
+		import("../../deploy/release/queue-status.mjs"),
+		import("../../deploy/release/pr-gate-receipt.mjs"),
+	]);
 	return {
 		status: () => githubStatus(),
 		pulls: () => openPulls(),
-		issues: (numbers, options = {}) => readIssues(numbers, { dir, ...options }),
-		pullRequest: (number) => readPullRequest(REPOSITORY, number, { dir }),
-		deployStatus: (target) => queue.targetStatus(target),
+		issues: (numbers, { request = (fetch) => fetch(), ...options } = {}) =>
+			readIssues(numbers, {
+				dir,
+				run: (args) => request(() => gh(args)),
+				...options,
+			}),
+		pullRequest: (number) =>
+			readPullRequest(REPOSITORY, number, {
+				dir,
+				api: (args) => JSON.parse(gh(args)),
+			}),
+		deployStatus: (target, { reads = roundReads(), now } = {}) =>
+			queue.patrolTargetStatus(target, {
+				api: (path, options = []) =>
+					reads.read(`deploy-api:${JSON.stringify([path, options])}`, () =>
+						deployApi(path, options),
+					),
+				request: reads.request,
+				now,
+			}),
 		// The merge commit of a merged PR, or null.
 		mergeCommit: (number) => {
 			const pull = JSON.parse(
@@ -2915,6 +3018,8 @@ export async function patrol({
 	const release = dryRun ? () => {} : acquireLock(dir);
 	if (!release) return { skipped: "上一轮巡检仍在运行" };
 	try {
+		// Requests and their failures are shared only within this round.
+		const reads = roundReads();
 		github ??= await githubAdapter({ dir });
 		codex ??= codexDesktopAdapter();
 		const errors = [];
@@ -2993,9 +3098,6 @@ export async function patrol({
 		if (snapshot.github.error === "network")
 			errors.push(`github: ${snapshot.github.detail}`);
 		let claims = null;
-		// Each distinct GitHub read runs once this round, and none runs after
-		// one returns 401 or an exhausted quota (roundReads).
-		const reads = roundReads();
 		if (!snapshot.github.error) {
 			try {
 				Object.assign(
@@ -3008,7 +3110,9 @@ export async function patrol({
 				);
 			}
 			snapshot.deployStatus = (target) =>
-				reads.read(`deploy/${target}`, () => github.deployStatus(target));
+				reads.read(`deploy/${target}`, () =>
+					github.deployStatus(target, { reads, now }),
+				);
 			snapshot.pullDiagnosis = (number) =>
 				diagnose(reads.read(`pr/${number}`, () => github.pullRequest(number)));
 			snapshot.mergeCommit = (number) =>
@@ -3022,7 +3126,9 @@ export async function patrol({
 			try {
 				const numbers = ownershipIssues(cache, snapshot, now);
 				claims = issueClaims(
-					reads.read("issues", () => github.issues(numbers, { dryRun })),
+					reads.read("issues", () =>
+						github.issues(numbers, { dryRun, request: reads.request }),
+					),
 				);
 				// An Issue not read, or read without its claim comments, keeps its
 				// cached owner this round.
@@ -3230,7 +3336,10 @@ export async function patrol({
 							owners: readOwners({ dir }),
 							claims: issueClaims(
 								reads.read(`issues-fresh/${issues.join(",")}`, () =>
-									github.issues(issues, { fresh: true }),
+									github.issues(issues, {
+										fresh: true,
+										request: reads.request,
+									}),
 								),
 							),
 						};

@@ -368,7 +368,7 @@ test("the heartbeat opens a listed takeover only after a fresh check, and a clai
 		const reads = [];
 		const read = run.github.issues;
 		run.github.issues = (numbers, options) => {
-			reads.push(options);
+			reads.push(options.fresh);
 			return read(numbers);
 		};
 		const open = await checkTakeover(GONE, {
@@ -377,7 +377,7 @@ test("the heartbeat opens a listed takeover only after a fresh check, and a clai
 			now: minutes(32),
 		});
 		assert.equal(open.ok, true);
-		assert.deepEqual(reads, [{ fresh: true }]);
+		assert.deepEqual(reads, [true]);
 		// The heartbeat confirms that it did not call Desktop. A later
 		// listing must still recheck after the user's session takes over.
 		markTakeoverNotCreated(GONE, open.creationId, { dir: run.dir });
@@ -625,6 +625,7 @@ const CREATED = "2026-12-01T00:00:00Z";
 
 function ghModel(model) {
 	return (args) => {
+		model.calls?.push(args);
 		if (args[1] !== "graphql") {
 			const number = Number(/issues\/(\d+)\/comments/.exec(args.at(-1))[1]);
 			if (model.failComments?.includes(number)) {
@@ -719,6 +720,82 @@ const takeoverRequests = (dir) =>
 			? Object.keys(JSON.parse(readFileSync(path, "utf8")))
 			: [];
 	});
+
+test("patrol verifies more than 100 cached claim nodes in bounded queries and rereads only changed Issues", async () => {
+	const numbers = Array.from({ length: 12 }, (_, index) => 600 + index);
+	const model = {
+		calls: [],
+		issues: Object.fromEntries(
+			numbers.map((number) => [
+				number,
+				{
+					body: provenance(OWNER),
+					comments: Array.from({ length: 10 }, (_, index) =>
+						handoff(`IC_${number}_${index}`, OTHER, OWNER),
+					),
+				},
+			]),
+		),
+	};
+	const recent = Date.now() - HOUR;
+	const run = modelHarness(
+		{
+			sessions: {
+				[OWNER]: { mtimeMs: recent },
+				[OTHER]: { mtimeMs: recent },
+			},
+		},
+		model,
+	);
+	const reads = () =>
+		model.calls
+			.filter((args) => args[1] !== "graphql")
+			.map((args) => Number(/issues\/(\d+)\/comments/.exec(args.at(-1))[1]));
+	try {
+		// Discover all tested Issues without invoking the state CLI per owner.
+		for (const number of numbers)
+			run.state("own", String(number), "--session", OWNER);
+		assert.deepEqual((await run.round()).errors, []);
+		assert.deepEqual(reads(), numbers);
+		model.calls.length = 0;
+		assert.deepEqual((await run.round()).errors, []);
+		assert.deepEqual(reads(), []);
+		assert.equal(model.calls.length, 2);
+		assert.deepEqual(
+			model.calls.map((args) => [...args[3].matchAll(/"IC_[^"]+"/g)].length),
+			[100, 20],
+		);
+		assert.ok(
+			Object.values(run.owners()).every((owner) => owner.session === OTHER),
+		);
+
+		model.calls.length = 0;
+		// Edit one Issue and remove a non-latest claim from the same-size
+		// comment list of another. Both live in the overflow read.
+		const edited = model.issues[610].comments;
+		for (const comment of edited) comment.updated_at = "2026-12-02T00:00:00Z";
+		model.issues[611].comments[0] = {
+			node_id: "IC_replacement",
+			body: "普通评论",
+		};
+		assert.deepEqual((await run.round()).errors, []);
+		assert.deepEqual(reads(), [610, 611]);
+		assert.equal(run.owners()[610].session, OWNER);
+		assert.equal(run.owners()[611].session, OTHER);
+
+		model.calls.length = 0;
+		readIssues(numbers, {
+			run: ghModel(model),
+			dir: run.dir,
+			fresh: true,
+			dryRun: true,
+		});
+		assert.deepEqual(reads(), numbers);
+		assert.equal(model.calls.length, 13);
+	} finally {
+		run.close();
+	}
+});
 
 test("the claim cache holds no comment text, a dry run writes none, and an edited handoff or one posted after a deletion is seen the next round", async () => {
 	const recent = Date.now() - HOUR;
