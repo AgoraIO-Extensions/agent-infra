@@ -35,6 +35,11 @@ on:
         required: false
         type: string
         default: ""
+      baseline_confirmation:
+        description: "#5758 only. Verify uses observe. Deploy uses the first Verify run, ACK cluster and region."
+        required: false
+        type: string
+        default: ""
       receiver_isolation_checkpoint:
         description: Receiver permission check only; SHA256 of installer isolation snapshot
         type: string
@@ -144,6 +149,7 @@ jobs:
           DEPLOY_HELM_COMMIT: ${{ inputs.helm_commit }}
           DEPLOY_REVISION: ${{ inputs.revision }}
           DEPLOY_RESUME: ${{ inputs.resume }}
+          DEPLOY_BASELINE_CONFIRMATION: ${{ inputs.baseline_confirmation }}
           KUBERNETES_OIDC_AUDIENCE: ${{ vars.KUBERNETES_OIDC_AUDIENCE }}
           PRODUCTION_DEPLOY_IDENTITY: ${{ vars.PRODUCTION_DEPLOY_IDENTITY }}
           ACK_4438_ISOLATION_CHECKPOINT: ${{ inputs.receiver_isolation_checkpoint }}
@@ -261,6 +267,7 @@ jobs:
           DEPLOY_HELM_COMMIT: ${{ inputs.helm_commit }}
           DEPLOY_REVISION: ${{ inputs.revision }}
           DEPLOY_RESUME: ${{ inputs.resume }}
+          DEPLOY_BASELINE_CONFIRMATION: ${{ inputs.baseline_confirmation }}
           KUBERNETES_OIDC_AUDIENCE: ${{ vars.KUBERNETES_OIDC_AUDIENCE }}
           PRODUCTION_DEPLOY_IDENTITY: ${{ vars.PRODUCTION_DEPLOY_IDENTITY }}
           PLANNED_DEPLOY_IDENTITY: ${{ needs.plan.outputs.deploy_identity }}

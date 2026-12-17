@@ -7,6 +7,7 @@ import { isProductionAdoption } from "../ack/production-adoption.ts";
 import { completeListing, github } from "./pr-gate-receipt.mjs";
 import { previewArtifactReader } from "./preview-artifact.ts";
 import { loggedStepErrorCodes } from "../ack/step-error-codes.ts";
+import { historicalProductionBaseline, readBaselineHistory } from "./production-baseline-history.ts";
 
 export function queueState(run, reasons = []) {
 	if (["queued", "pending", "requested"].includes(run.status)) return "queued";
@@ -250,7 +251,7 @@ function mainRuns(file, api) {
 // A finished Agent volume Apply deployed nothing, so only an active one counts; it waits for or holds the production queue.
 const activeVolumeApply = (run) => run.display_title?.split(" | ").at(-1) === "agent-volume-apply" && run.status !== "completed";
 
-function targetRuns(target, workflowRuns, api) {
+function targetRuns(target, workflowRuns, maintenance) {
 	const runs = workflowRuns
 		.filter((run) => target === "production" || run.display_title?.startsWith(`deploy-preview | ${target} |`))
 		.filter((run) => {
@@ -258,7 +259,7 @@ function targetRuns(target, workflowRuns, api) {
 			return usesQueue(target, command) && (command !== "agent-volume-apply" || run.status !== "completed");
 		});
 	if (target !== "production") return runs;
-	return [...mainRuns("maintain-agent-volumes.yml", api).filter(activeVolumeApply), ...runs];
+	return [...maintenance.filter(activeVolumeApply), ...runs];
 }
 
 function failureDetail(pages, logs) {
@@ -456,7 +457,8 @@ function previewDestroy(runs) {
 export function targetStatus(target, { api = github, logs = (id) => ghText(`actions/jobs/${id}/logs`), receipts, now = new Date() } = {}) {
 	assert(target === "production" || /^p[1-5]$/.test(target), "Expected production or p1-p5");
 	const workflowRuns = mainRuns(target === "production" ? "deploy-production.yml" : "deploy-preview.yml", api);
-	const runs = targetRuns(target, workflowRuns, api);
+	const maintenance = target === "production" ? mainRuns("maintain-agent-volumes.yml", api) : [];
+	const runs = targetRuns(target, workflowRuns, maintenance);
 	const active = runs
 		.filter((run) => run.status !== "completed")
 		.map((run) => ({ run: run.id, command: run.display_title.split(" | ").at(-1), state: queueState(run), minutes: Math.round((now - Date.parse(run.created_at)) / 60_000) }));
@@ -564,8 +566,18 @@ export function targetStatus(target, { api = github, logs = (id) => ghText(`acti
 	const verifyRuns = target === "production"
 		? workflowRuns.filter(run => run.display_title === "workflow_dispatch | deploy-production | verify")
 		: [];
+	let baselineConfirmation;
+	if (target === "production" && failure?.run === historicalProductionBaseline.failure &&
+		lastVersionWrite?.id === historicalProductionBaseline.run && status === "chain-failed") {
+		try {
+			baselineConfirmation = readBaselineHistory(workflowRuns, maintenance, api, receipts ?? defaultReader());
+		} catch {
+			// This exception never changes the existing chain failure or its triage.
+		}
+	}
 	return { target, status, active, lastWrite: last ? { run: last.id, conclusion: last.conclusion } : null,
-		deployed, settledWrite, verifyRuns, failure, ...(target === "production" && { failedDeploys }), images, undeployed, findings };
+		deployed, settledWrite, verifyRuns, failure, ...(target === "production" && { failedDeploys }),
+		...(baselineConfirmation && { baselineConfirmation }), images, undeployed, findings };
 }
 
 function formatTarget(result) {

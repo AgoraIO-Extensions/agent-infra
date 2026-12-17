@@ -28,6 +28,11 @@
      `gh run list --workflow daily-gate.yml --branch main --event schedule --status success --limit 1 --json displayTitle` 标题末尾的提交，
      并在回复里写明。当天之后的唤醒沿用它，即使又有 Daily Gate 通过，第二天再重新选。
 2. **发版**：生产忙时结束本次。否则按顺序取第一个符合的情况：
+   - 固定历史仍为 `chain-failed` 且队列给出 `baselineConfirmation` 时，核对本次用户是否明确委托执行 #5758 的生产基线确认，
+     委托须涵盖当日冻结提交。缺少这份明确委托时报告原失败和待核证据，进入第 3 步。普通 Daily、旧修正和 #5758 的设计或软件
+     交付均不带现场委托。已获明确委托且生产未暂停、冻结提交与当前采用已核实后，派现有 releaser，
+     派单写「Daily 生产发版 <冻结提交>，仅本次 #5758 生产基线确认」，按
+     [release 固定历史确认](../release/SKILL.md#5758-生产基线确认) 核对同次修正、两次 Verify、来源和原审批。
    - `chain-failed` 已记录 [release 第 3 步](../release/SKILL.md#3-排查部署链失败)的同一失败 attempt 输入修正，且
      完整队列给出 `failure.beforeApply` 或 `failure.applyReconciled` 时，继续下面的回滚、版本和阶段核对。其余 `chain-failed` 派
      「Daily 排查生产部署链」，同一失败 attempt 只派一次。本次发版记为失败，进入第 3 步。

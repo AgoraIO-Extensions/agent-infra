@@ -30,6 +30,19 @@ test("accepts the complete trusted workflow set", async () => {
   assert.deepEqual(validateWorkflowDocuments(await actualWorkflows()), []);
 });
 
+test("production baseline confirmation is opt-in and bound to the same protected Plan and Apply inputs", async () => {
+  const source = await actualWorkflows();
+  for (const mutate of [
+    (workflow) => { workflow.on.workflow_dispatch.inputs.baseline_confirmation.default = "observe"; },
+    (workflow) => { workflow.jobs.plan.steps.find((step) => step.name === "Plan").env.DEPLOY_BASELINE_CONFIRMATION = "${{ inputs.version }}"; },
+    (workflow) => { delete workflow.jobs.apply.steps.find((step) => step.name === "Apply").env.DEPLOY_BASELINE_CONFIRMATION; },
+  ]) {
+    const workflows = structuredClone(source);
+    mutate(workflows["deploy-production.yml"]);
+    assert.ok(validateWorkflowDocuments(workflows).some((error) => error.startsWith("Deploy production")));
+  }
+});
+
 test("preview builds require main admission, verified SHA, and isolated permissions", async () => {
   const original = await actualWorkflows();
   for (const mutate of [
