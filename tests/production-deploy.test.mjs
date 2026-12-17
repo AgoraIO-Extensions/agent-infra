@@ -2717,7 +2717,17 @@ esac
 									]
 								: []),
 						]
-					: [],
+					: name === "Approve" && conclusion === "success"
+						? [
+								{
+									name: "Record approval",
+									status: "completed",
+									conclusion,
+									started_at: times[0],
+									completed_at: times[1],
+								},
+							]
+						: [],
 	});
 	const writeActions = () => {
 		for (const [id, run] of github.runs) {
@@ -3087,6 +3097,43 @@ esac
 		h.calls().filter((call) => call === "deploy.sh prod deploy").length,
 		0,
 	);
+	if (!Object.keys(options).length) {
+		const beforeEarlyFailure = h.logCalls();
+		assert.equal(
+			h.run("apply", {
+				...args,
+				DEPLOY_BASELINE_CONFIRMATION: "",
+				PLANNED_EXECUTOR_SHA: "0".repeat(40),
+			}),
+			1,
+		);
+		assert.match(h.receipt().error, /DEPLOY_EXECUTOR_CHANGED/u);
+		assert.ok(h.receipt().log);
+		assert.equal(h.logCalls(), beforeEarlyFailure);
+		assert.equal(existsSync(join(fixture, "patch-submissions")), false);
+	}
+	if (!Object.keys(options).length) {
+		const publication = `actions/runs/${candidateRun}/artifacts?per_page=100`;
+		entries[publication] = [
+			{
+				artifacts: ["published-indexes", "published-platform-indexes"].map(
+					(stem, index) => ({
+						id: index + 121,
+						name: `${stem}-${source}-1`,
+						expired: false,
+						size_in_bytes: 1000,
+					}),
+				),
+			},
+		];
+		writeActions();
+		assert.equal(h.run("apply", args), 1);
+		assert.match(h.receipt().error, /DEPLOY_RELEASE_MOVED/u);
+		assert.equal(pruneCount(), beforeApply);
+		assert.equal(existsSync(join(fixture, "patch-submissions")), false);
+		delete entries[publication];
+		writeActions();
+	}
 	if (existsSync(rejectedScopesPath)) {
 		assert.equal(
 			h.run("apply", {
@@ -3186,6 +3233,100 @@ esac
 		assert.equal(
 			h.calls().filter((call) => call === "deploy.sh prod deploy").length,
 			0,
+		);
+		return;
+	}
+	if (options.confirmationDrift) {
+		const changedActions = {};
+		const planKey = `actions/runs/${deploymentId}/artifacts?name=deploy-plan-receipt-1&per_page=2`;
+		if (options.confirmationDrift === "plan-zip") {
+			const [originalPlan] = entries[planKey].artifacts;
+			const id = originalPlan.id + 5000;
+			const zip = join(archives, `${id}.zip`);
+			copyFileSync(join(archives, `${originalPlan.id}.zip`), zip);
+			execFileSync("zip", ["-q", "-z", zip], { input: "same JSON, new ZIP\n" });
+			const bytes = readFileSync(zip);
+			changedActions[planKey] = {
+				total_count: 1,
+				artifacts: [
+					{
+						...originalPlan,
+						id,
+						size_in_bytes: bytes.length,
+						digest: `sha256:${createHash("sha256").update(bytes).digest("hex")}`,
+					},
+				],
+			};
+		} else if (options.confirmationDrift === "plan-missing") {
+			changedActions[planKey] = { total_count: 0, artifacts: [] };
+		} else if (options.confirmationDrift === "extra-verify") {
+			const listing =
+				"actions/workflows/deploy-production.yml/runs?per_page=100";
+			const id = secondVerify + 1;
+			const run = {
+				...entries[`actions/runs/${secondVerify}/attempts/1`],
+				id,
+				run_started_at: "2026-12-16T06:13:20Z",
+				updated_at: "2026-12-16T06:13:45Z",
+			};
+			changedActions[listing] = entries[listing].map((page) => ({
+				...page,
+				workflow_runs: [...page.workflow_runs, run],
+				total_count: page.total_count + 1,
+			}));
+			changedActions[`actions/runs/${id}/attempts/1`] = run;
+			changedActions[`actions/runs/${id}/attempts/1/jobs?per_page=100`] =
+				entries[
+					`actions/runs/${secondVerify}/attempts/1/jobs?per_page=100`
+				].map((page) => ({
+					...page,
+					jobs: page.jobs.map((job) => ({
+						...job,
+						id: job.id + 5000,
+						run_id: id,
+						started_at: run.run_started_at,
+						completed_at: run.updated_at,
+						steps: job.steps.map((step) => ({
+							...step,
+							started_at: run.run_started_at,
+							completed_at: run.updated_at,
+						})),
+					})),
+				}));
+		}
+		writeFileSync(
+			join(fixture, "changed-actions.json"),
+			JSON.stringify(changedActions),
+		);
+		assert.equal(
+			h.run("apply", {
+				...args,
+				BASELINE_TEST_CONFIRMATION_DRIFT: options.confirmationDrift,
+			}),
+			1,
+		);
+		assert.match(
+			h.receipt().error,
+			/DEPLOY_BASELINE_CONFIRMATION_UNAVAILABLE/u,
+		);
+		assert.equal(
+			readFileSync(join(fixture, "patch-submissions"), "utf8"),
+			"PATCH\n",
+		);
+		assert.equal(
+			h.calls().filter((call) => call === "deploy.sh prod deploy").length,
+			0,
+		);
+		assert.equal(pruneCount(), beforeApply);
+		const audit = readFileSync(join(fixture, "audit.jsonl"), "utf8")
+			.trim()
+			.split("\n")
+			.map(JSON.parse);
+		assert.equal(
+			audit.filter(
+				(event) => event.verb === "patch" && event.responseStatus.code === 200,
+			).length,
+			1,
 		);
 		return;
 	}
@@ -3368,6 +3509,24 @@ esac
 
 test("the protected CLI verifies the historical baseline through the actual readback", (t) =>
 	protectHistoricalBaselineThroughCli(t));
+
+test("protected CLI stops after one claim when the authoritative evidence changes", {
+	concurrency: 2,
+}, async (t) => {
+	await Promise.all(
+		[
+			"plan-zip",
+			"plan-missing",
+			"extra-verify",
+			"audit-split",
+			"audit-vanished",
+		].map((confirmationDrift) =>
+			t.test(confirmationDrift, (check) =>
+				protectHistoricalBaselineThroughCli(check, { confirmationDrift }),
+			),
+		),
+	);
+});
 
 test("protected CLI status requires one consistent settled Kubernetes claim", (t) =>
 	protectHistoricalBaselineThroughCli(t, { interruptedClaim: true }));

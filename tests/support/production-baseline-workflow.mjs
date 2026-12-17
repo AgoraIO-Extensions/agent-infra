@@ -23,6 +23,7 @@ import {
 
 const fixture = actionsFixture();
 const root = process.env.BASELINE_TEST_APIS;
+process.env.BASELINE_TEST_CLAIM_TIMESTAMP = "2026-12-16T06:18:15Z";
 const object = () =>
 	baselineObject(JSON.parse(readFileSync(join(root, "object.json"), "utf8")));
 writeFileSync(
@@ -123,12 +124,21 @@ const reader = {
 	readVerified(run, name, member) {
 		if (run === runId && name === "release-candidate-production-1")
 			return candidateArchive;
+		if (run === runId && name === "deploy-plan-receipt-1")
+			return {
+				...factoryRun(),
+				run: factoryRun(),
+				id: 1234567,
+				digest: env.PLANNED_ARTIFACT_DIGEST,
+				text: JSON.stringify(plan),
+			};
 		return fixture.artifacts.readVerified(run, name, member);
 	},
 };
 const common = {
 	env,
 	candidateImages,
+	candidatePublication: "a".repeat(64),
 	target: {
 		verifyRun: String(firstVerify),
 		cluster: `c${"a".repeat(32)}`,
@@ -173,6 +183,7 @@ assert.ok(
 	plan.baselinePlan,
 	"the real Plan path must freeze the verified baseline",
 );
+plan.passed = true;
 plan.approval = {
 	required: true,
 	reasons: ["production-baseline-confirmation"],
@@ -224,15 +235,25 @@ fixture.jobs.set(
 							started_at: ended,
 							completed_at: ended,
 						}))
-					: name === "Apply"
+					: name === "Approve"
 						? [
 								{
-									name,
-									status: "in_progress",
-									started_at: "2026-12-16T06:18:00Z",
+									name: "Record approval",
+									status: "completed",
+									conclusion: "success",
+									started_at: ended,
+									completed_at: ended,
 								},
 							]
-						: [],
+						: name === "Apply"
+							? [
+									{
+										name,
+										status: "in_progress",
+										started_at: "2026-12-16T06:18:00Z",
+									},
+								]
+							: [],
 	})),
 );
 const second = addIndependentVerification(fixture, {
@@ -242,7 +263,54 @@ const second = addIndependentVerification(fixture, {
 	baselineSnapshot: snapshot,
 });
 assert.notEqual(second, firstVerify);
+let afterMain = false;
+const nativeJobChange = (selectedRun, jobName, transform) => ({
+	...common,
+	api(path, flags) {
+		const original = fixture.api(path, flags);
+		return path === `actions/runs/${selectedRun}/attempts/1/jobs?per_page=100`
+			? original.map((page) => ({
+					...page,
+					jobs: page.jobs.map((job) =>
+						job.name === jobName ? transform(job) : job,
+					),
+				}))
+			: original;
+	},
+});
 for (const [invalid, message] of [
+	[
+		nativeJobChange(runId, "Approve", (job) => ({ ...job, id: undefined })),
+		/Apply approval unbound/u,
+	],
+	[
+		nativeJobChange(second, "Plan", (job) => ({ ...job, id: undefined })),
+		/Verify Jobs unbound/u,
+	],
+	[
+		nativeJobChange(runId, "Approve", (job) => ({
+			...job,
+			steps: job.steps.map((step) => ({ ...step, conclusion: "skipped" })),
+		})),
+		/execution step unbound/u,
+	],
+	[
+		{
+			...common,
+			confirmMain() {
+				afterMain = true;
+			},
+			reader: {
+				readVerified(id, name, member) {
+					const source = reader.readVerified(id, name, member);
+					return afterMain && id === runId && name === "deploy-plan-receipt-1"
+						? { ...source, id: source.id + 20 }
+						: source;
+				},
+			},
+		},
+		/production original artifact unbound/u,
+	],
 	[{ ...common, env: { ...env, APPROVAL_RESULT: "skipped" } }, /approval/u],
 	[
 		{
@@ -346,6 +414,7 @@ const apply = receipt("apply");
 const postClaimDrift = process.env.BASELINE_TEST_POST_CLAIM_DRIFT;
 const claimed = () => !!object().marker;
 if (postClaimDrift) {
+	let postClaimAuditReads = 0;
 	const applyAction = runProtectedBaselineConfirmation({
 		...common,
 		phase: "apply",
@@ -354,6 +423,19 @@ if (postClaimDrift) {
 		api: (path, flags) => {
 			const result = fixture.api(path, flags);
 			if (!claimed()) return result;
+			if (
+				postClaimDrift === "extra-verify" &&
+				path === "actions/workflows/deploy-production.yml/runs?per_page=100"
+			) {
+				if (!fixture.runs.has(second + 1))
+					addIndependentVerification(fixture, {
+						id: second + 1,
+						started: "2026-12-16T06:13:20Z",
+						ended: "2026-12-16T06:13:45Z",
+						baselineSnapshot: snapshot,
+					});
+				return fixture.api(path, flags);
+			}
 			if (
 				postClaimDrift === "apply-job" &&
 				path === `actions/runs/${runId}/attempts/1/jobs?per_page=100`
@@ -375,6 +457,15 @@ if (postClaimDrift) {
 			readVerified(run, name, member) {
 				const result = reader.readVerified(run, name, member);
 				if (!claimed()) return result;
+				if (run === runId && name === "deploy-plan-receipt-1") {
+					if (postClaimDrift === "plan-zip")
+						return {
+							...result,
+							id: result.id + 20,
+							digest: `sha256:${"a".repeat(64)}`,
+						};
+					if (postClaimDrift === "plan-missing") return undefined;
+				}
 				if (postClaimDrift === "first-verify-id" && run === firstVerify)
 					return { ...result, id: result.id + 20 };
 				if (postClaimDrift === "first-verify-zip" && run === firstVerify)
@@ -386,6 +477,16 @@ if (postClaimDrift) {
 		},
 		readAudit() {
 			const observation = common.readAudit();
+			if (claimed()) postClaimAuditReads += 1;
+			if (postClaimDrift === "audit-split" && postClaimAuditReads === 1)
+				observation.project = "another-audit-project";
+			if (
+				["audit-split", "audit-vanished"].includes(postClaimDrift) &&
+				postClaimAuditReads >= 2
+			)
+				observation.events = observation.events.filter(
+					(event) => event.auditID !== "9eeff7b7-0860-465f-ad78-4ffbb9791e03",
+				);
 			if (postClaimDrift === "late-migration" && claimed()) {
 				observation.events.push({
 					auditID: "late-directory-migration",
@@ -412,9 +513,12 @@ if (postClaimDrift) {
 		applyAction,
 		postClaimDrift === "late-migration"
 			? /Job creation/u
-			: /changed after consumption/u,
+			: /changed after (?:consumption|initial confirmation)|native production Plan|production original artifact|independent post-Plan production Verify|audit source changed|consumption audit unavailable/u,
 	);
-	assert.equal(apply.baselineConsumption.state, "consumed");
+	assert.equal(
+		apply.baselineConsumption?.state,
+		postClaimDrift === "audit-split" ? undefined : "consumed",
+	);
 	assert.equal(
 		readAudit().filter(
 			(event) =>

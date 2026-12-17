@@ -237,7 +237,8 @@ export function readHistoricalBaselineVerify(
 		run.run_started_at === latest.run_started_at && run.updated_at === latest.updated_at, "production Verify was replaced");
 	const jobs = inspectJobs(run, api);
 	const plan = jobs.find(job => job.name === "Plan");
-	assert(jobs.length === 4 && plan?.status === "completed" && plan.conclusion === "success" &&
+	assert(jobs.length === 4 && Number.isSafeInteger(plan?.id) && plan.id > 0 &&
+		plan.status === "completed" && plan.conclusion === "success" &&
 		["candidate", "Approve", "Apply"].every(name => jobs.filter(job =>
 			job.name === name && job.status === "completed" && job.conclusion === "skipped").length === 1),
 		"production Verify Jobs unbound");
@@ -263,6 +264,18 @@ export function readHistoricalBaselineVerify(
 		...(receipt.baselineSnapshot && { snapshot: receipt.baselineSnapshot }) };
 }
 
+export function readHistoricalPostPlanVerify(verifyRuns: any[], api: Api, reader: Reader,
+	planCompletedAt: string, applyStartedAt: string) {
+	const candidates = verifyRuns.filter(entry => Date.parse(entry.run_started_at) > Date.parse(planCompletedAt) &&
+		Date.parse(entry.run_started_at) <= Date.parse(applyStartedAt));
+	assert(candidates.length === 1, "one independent post-Plan production Verify is required");
+	return readHistoricalBaselineVerify(verifyRuns, String(candidates[0].id), api, reader, planCompletedAt, applyStartedAt);
+}
+
+export function readHistoricalBaselinePlan(run: any, reader: Reader, artifact: { id: number; digest: string }) {
+	return readReceipt(run, "deploy", "plan", true, reader, [artifact.id, artifact.digest]).receipt;
+}
+
 export function historicalBaselineApplyJobs(api: Api, runId: string, status = "in_progress") {
 	assert(/^[1-9][0-9]{0,14}$/u.test(runId), "invalid production Apply run");
 	const run = inspectRun(api(`actions/runs/${runId}/attempts/1`), Number(runId), "deploy");
@@ -273,9 +286,12 @@ export function historicalBaselineApplyJobs(api: Api, runId: string, status = "i
 		assert(matches.length === 1, "baseline Plan or approval job unavailable");
 		return matches[0];
 	});
-	assert(jobs.length === 4 && [plan, candidate, approve].every(job => job.status === "completed" && job.conclusion === "success") &&
+	assert(jobs.length === 4 && new Set(jobs.map(job => job.id)).size === jobs.length &&
+		jobs.every(job => Number.isSafeInteger(job.id) && job.id > 0) &&
+		[plan, candidate, approve].every(job => job.status === "completed" && job.conclusion === "success") &&
 		apply.status === status && completedBefore(plan, candidate) && completedBefore(candidate, approve) &&
 		completedBefore(approve, apply), "baseline Apply approval unbound");
+	const approvalStep = inspectStep(approve, run, "Record approval");
 	const planStep = inspectStep(plan, run, "Plan");
 	const upload = inspectStep(plan, run, "Upload plan receipt");
 	const candidateStep = inspectStep(candidate, run, "Admit release from its verified manifests");
@@ -296,7 +312,8 @@ export function historicalBaselineApplyJobs(api: Api, runId: string, status = "i
 	const environment = review.environments.filter((item: any) => item.name === "production-approval");
 	assert(environment.length === 1 && Number.isSafeInteger(environment[0].id) && typeof review.comment === "string",
 		"the native deployment approval identity is incomplete");
-	const approval = createHash("sha256").update(JSON.stringify([review.state, review.user.id, environment[0].id, review.comment])).digest("hex");
+	const approval = createHash("sha256").update(JSON.stringify([review.state, review.user.id, environment[0].id, review.comment,
+		approve.id, approvalStep.started_at, approvalStep.completed_at])).digest("hex");
 	return { run, plan, apply, applyStep: applySteps[0], candidate, approve, approval };
 }
 
@@ -340,16 +357,14 @@ export function readBaselineClaimRequest(api: Api, reader: Reader & { jobLog: (i
 	assert(receipt.baselinePlan?.snapshot?.baseline &&
 		receipt.baselinePlan.sourceSha === receipt.sourceSha && receipt.baselinePlan.correctedFailure === `${historicalProductionBaseline.failure}/1` &&
 		receipt.baselinePlan.planJob === plan.id &&
+		["direct-oidc", "service-account"].includes(receipt.baselinePlan.identity) &&
 		receipt.approval?.reasons?.includes("production-baseline-confirmation"),
 		"original baseline claim Plan unavailable");
 	const candidate = readHistoricalBaselineCandidate(run, receipt.sourceSha, receipt.baselinePlan.candidateImages, reader);
 	const verifyRuns = historicalActionsLists(api).runs.filter(entry => entry.display_title === "workflow_dispatch | deploy-production | verify");
 	const first = readHistoricalBaselineVerify(verifyRuns, receipt.baselinePlan.verifyRun, api, reader,
 		historicalBaselineWindow.endedAt, run.run_started_at);
-	const candidates = verifyRuns.filter(entry => Date.parse(entry.run_started_at) > Date.parse(plan.completed_at) &&
-		Date.parse(entry.run_started_at) < Date.parse(applyStep.started_at));
-	assert(candidates.length === 1, "original post-Plan Verify is unavailable");
-	const second = readHistoricalBaselineVerify(verifyRuns, String(candidates[0].id), api, reader, plan.completed_at, applyStep.started_at);
+	const second = readHistoricalPostPlanVerify(verifyRuns, api, reader, plan.completed_at, applyStep.started_at);
 	assert(isDeepStrictEqual(receipt.baselinePlan.firstVerify, { job: first.job, artifact: first.artifact }) &&
 		isDeepStrictEqual(receipt.baselinePlan.snapshot, first.snapshot) &&
 		isDeepStrictEqual(receipt.baselinePlan.snapshot, second.snapshot), "original native Verify was replaced");
@@ -361,5 +376,6 @@ export function readBaselineClaimRequest(api: Api, reader: Reader & { jobLog: (i
 		"original native claim request unavailable");
 	return { original: receipt.baselinePlan.snapshot.baseline, managerHash: matches[0][1]!, marker: matches[0][3]!,
 		auditSource: receipt.baselinePlan.auditSource, region: receipt.baselinePlan.region,
-		window: { start: applyStep.started_at, end: applyStep.completed_at, frozenAt: first.startedAt } };
+		window: { start: applyStep.started_at, end: applyStep.completed_at, frozenAt: first.startedAt,
+			run: reference, attempt: String(run.run_attempt), identity: receipt.baselinePlan.identity } };
 }

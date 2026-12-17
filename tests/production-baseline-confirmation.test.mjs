@@ -54,6 +54,11 @@ test("a successful consumption stops before deployment when the native evidence 
 		"second-verify-id",
 		"apply-job",
 		"approver",
+		"plan-zip",
+		"plan-missing",
+		"extra-verify",
+		"audit-split",
+		"audit-vanished",
 	]) {
 		await t.test(change, (check) => runProtectedConfirmation(check, change));
 	}

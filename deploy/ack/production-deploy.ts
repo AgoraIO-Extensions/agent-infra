@@ -3085,15 +3085,18 @@ function historicalApplyLogs(context: Context) {
 }
 
 function requireHistoricalBaselinePath(context: Context) {
-	if (context.inputs.command !== "deploy" || context.inputs.resume || context.inputs.baselineConfirmation ||
-		context.selectedRevision !== historicalProductionBaseline.revision ||
-		context.liveSource !== historicalProductionBaseline.sourceSha) return;
-	context.preserveBaselineHistoryLogs = true;
+	if (context.inputs.command !== "deploy" || context.inputs.resume || context.inputs.baselineConfirmation) return;
+	if (context.selectedRevision !== historicalProductionBaseline.revision ||
+		context.liveSource !== historicalProductionBaseline.sourceSha) {
+		context.preserveBaselineHistoryLogs = false;
+		return;
+	}
 	const reader = previewArtifactReader(context.env, context.env.GH_TOKEN, context.work);
 	const api = (path: string, flags?: string[]) => reader.json(path, !!flags?.includes("--paginate"));
 	const { runs } = historicalActionsLists(api);
 	if (runs.some(run => run.id === historicalProductionBaseline.failure))
 		throw new DeployError("DEPLOY_BASELINE_CONFIRMATION_UNAVAILABLE", "this production history requires the designated protected Plan");
+	context.preserveBaselineHistoryLogs = false;
 }
 
 async function baselineConfirmation(context: Context, plan?: Receipt) {
@@ -3101,8 +3104,12 @@ async function baselineConfirmation(context: Context, plan?: Receipt) {
 	const reader = previewArtifactReader(context.env, context.env.GH_TOKEN, context.work);
 	const release = validateDeploymentRelease(JSON.parse(readFileSync(context.env.AGENT_INFRA_RELEASE_FILE!, "utf8")));
 	const candidate = releaseInputs(release, "production", "AgoraIO-Extensions/agent-infra");
+	const published = context.tagPublication?.proof;
+	if (!published || (plan && plan.baselinePlan?.candidatePublication !== baselineDigest(published)))
+		throw new DeployError("DEPLOY_RELEASE_MOVED", "the protected Plan's publication indexes changed");
 	return runProtectedBaselineConfirmation({
-		phase: context.phase, receipt: context.receipt, plan, candidateImages: candidate.images, env: context.env, target, reader,
+		phase: context.phase, receipt: context.receipt, plan, candidateImages: candidate.images,
+		candidatePublication: baselineDigest(published), env: context.env, target, reader,
 		api: (path, flags) => reader.json(path, !!flags?.includes("--paginate")),
 		readSnapshot: async () => baselineSnapshot(context),
 		readAudit: () => confirmBaselineAuditRead(context.env, () => baselineAudit(context, target)),
@@ -3118,6 +3125,7 @@ async function requireBaselineConfirmation(context: Context, plan?: Receipt) {
 	try {
 		return await baselineConfirmation(context, plan);
 	} catch (error) {
+		if (error instanceof DeployError && error.code === "DEPLOY_RELEASE_MOVED") throw error;
 		const message = error instanceof HistoricalReadbackUnavailable ? error.message
 			: "the original history, current Verify, approval or consumption could not be confirmed";
 		throw new DeployError("DEPLOY_BASELINE_CONFIRMATION_UNAVAILABLE", message);
@@ -3666,6 +3674,7 @@ export async function main(phase: string, env: NodeJS.ProcessEnv = process.env, 
 	try {
 		startStage(context, command === "accept" ? "acceptance inputs" : "dispatch inputs");
 		context.inputs = parseInputs(env);
+		context.preserveBaselineHistoryLogs = context.inputs.command === "deploy" && !context.inputs.resume;
 		receipt.command = context.inputs.command;
 		if (receiverRun) {
 			receipt.receiverPermissions = { namespace: receiverNamespace, identities: [] };

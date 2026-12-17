@@ -580,6 +580,69 @@ test("both terminal outcomes require a consistent request across all observed Ku
 	}
 });
 
+test("audit claims cannot contradict the frozen run, attempt, identity or Apply window", () => {
+	const manager = `production-baseline-5758-${"2".repeat(48)}`;
+	const terminal = audit(
+		55,
+		95,
+		"production-secret-baseline",
+		"agent-infra-deployer",
+		requestAt,
+		{ version: "501" },
+	);
+	terminal.requestURI += `?fieldManager=${manager}`;
+	const live = { ...baseline, version: "501", marker: digest };
+	const window = {
+		start: requestAt,
+		end: "2026-12-16T07:35:00Z",
+		run: "55",
+		attempt: "1",
+		identity: "direct-oidc",
+	};
+	const outcome = (value, observed = window) =>
+		readBaselineConsumption(
+			[value],
+			baseline,
+			digest,
+			baselineDigest(manager),
+			live,
+			observed,
+		).state;
+	assert.equal(outcome(terminal), "consumed");
+	const userWithoutOptionalClaims = { username: terminal.user.username };
+	assert.equal(
+		outcome({ ...terminal, user: userWithoutOptionalClaims }),
+		"consumed",
+	);
+	for (const extra of [
+		{ "agent-infra.agora.io/github-run-id": ["56"] },
+		{ "agent-infra.agora.io/github-run-attempt": ["2"] },
+	])
+		assert.equal(
+			outcome({ ...terminal, user: { ...terminal.user, extra } }),
+			"unknown",
+		);
+	const impersonatedUser = {
+		username: "system:serviceaccount:agent-infra-deployer:production-deployer",
+	};
+	assert.equal(outcome({ ...terminal, impersonatedUser }), "unknown");
+	assert.equal(
+		outcome(terminal, { ...window, identity: "service-account" }),
+		"unknown",
+	);
+	assert.equal(
+		outcome(
+			{ ...terminal, impersonatedUser },
+			{ ...window, identity: "service-account" },
+		),
+		"consumed",
+	);
+	assert.equal(
+		outcome(terminal, { ...window, start: "2026-12-16T07:34:01Z" }),
+		"unknown",
+	);
+});
+
 test("receiver decisions and downstream completion must independently match every frozen request", async () => {
 	const fixture = actionsFixture();
 	const archives = [...fixture.archives.values()];

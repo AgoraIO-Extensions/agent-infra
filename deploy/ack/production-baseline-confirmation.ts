@@ -11,7 +11,8 @@ import type { ProductionAdoption } from "./production-adoption.ts";
 import type { Receipt } from "./production-deploy.ts";
 import type { previewArtifactReader } from "../release/preview-artifact.ts";
 import { historicalActionsLists, historicalApplySteps, historicalBaselineApplyJobs, historicalBaselineClaimMarker, historicalBaselinePlanJob, historicalBaselineWindow, historicalProductionBaseline,
-	readBaselineHistory, readHistoricalBaselineCandidate, readHistoricalBaselineVerify } from "../release/production-baseline-history.ts";
+	readBaselineHistory, readHistoricalBaselineCandidate, readHistoricalBaselinePlan,
+	readHistoricalBaselineVerify, readHistoricalPostPlanVerify } from "../release/production-baseline-history.ts";
 
 const annotation = "agent-infra.agora.io/baseline-confirmation-5758";
 const baselinePath = "/api/v1/namespaces/agent-infra-deployer/secrets/production-secret-baseline";
@@ -65,14 +66,22 @@ export type BaselinePlan = {
 	sourceSha: string;
 	correctedFailure: string;
 	candidateImages: Record<string, string>;
+	candidatePublication: string;
 	failedPlan: NonNullable<ReturnType<typeof readBaselineHistory>["latestPlan"]>;
 	ordinaryReadbacks: string;
 	firstVerify: { job: number; artifact: { id: number; digest: string } };
 	planJob: number;
 	auditSource: { cluster: string; project: string };
+	identity: "service-account" | "direct-oidc";
 	snapshot: BaselineSnapshot;
 };
 type BaselineAudit = { events: AuditEvent[]; cluster: string; project: string };
+type ClaimWindow = {
+	start: string; end: string; frozenAt?: string;
+	run?: string; attempt?: string; identity?: BaselinePlan["identity"];
+};
+const requestIdentity = (env: NodeJS.ProcessEnv) =>
+	env.PRODUCTION_DEPLOY_IDENTITY === "service-account" ? "service-account" as const : "direct-oidc" as const;
 
 export function baselineObject(value: any): BaselineObject {
 	const { uid, resourceVersion, annotations, deletionTimestamp } = value?.metadata ?? {};
@@ -98,6 +107,16 @@ function completed(event: AuditEvent, code?: number) {
 
 function productionActor(event: AuditEvent) {
 	return event.user.username === actor && (!event.impersonatedUser || event.impersonatedUser.username === dedicated);
+}
+
+function matchesProductionIdentity(event: AuditEvent, identity?: BaselinePlan["identity"]) {
+	return productionActor(event) && (identity === undefined ||
+		(identity === "service-account" ? event.impersonatedUser?.username === dedicated : !event.impersonatedUser));
+}
+
+function matchesOptionalClaim(event: AuditEvent, name: string, expected?: string) {
+	const supplied = event.user.extra?.[`agent-infra.agora.io/github-${name}`];
+	return supplied === undefined || expected === undefined || isDeepStrictEqual(supplied, [expected]);
 }
 
 function credentials(event: AuditEvent) {
@@ -374,7 +393,7 @@ export async function confirmBaselineAuditRead(env: NodeJS.ProcessEnv,
 	const observed = await requestBaselineObject(env);
 	const audit = read();
 	const matching = audit.events.filter(event => event.auditID === observed.auditId && event.verb === "get" &&
-		sameObject(event, "agent-infra-deployer", "production-secret-baseline") && productionActor(event) &&
+		sameObject(event, "agent-infra-deployer", "production-secret-baseline") && matchesProductionIdentity(event, requestIdentity(env)) &&
 		completed(event, 200) && event.objectRef?.uid === observed.object.uid &&
 		event.objectRef?.resourceVersion === observed.object.version);
 	assert(matching.length === 1, "ACK audit has not reached the authoritative baseline read");
@@ -382,7 +401,7 @@ export async function confirmBaselineAuditRead(env: NodeJS.ProcessEnv,
 }
 
 export function readBaselineConsumption(events: AuditEvent[], original: BaselineObject, marker: string, managerHash: string,
-	live?: BaselineObject, window?: { start: string; end: string; frozenAt?: string }) {
+	live?: BaselineObject, window?: ClaimWindow) {
 	const manager = (event: AuditEvent) => {
 		const values = new URL(event.requestURI, inClusterKubernetesServer).searchParams.getAll("fieldManager");
 		return values.length === 1 ? values[0] : undefined;
@@ -398,6 +417,8 @@ export function readBaselineConsumption(events: AuditEvent[], original: Baseline
 		.map(event => event.auditID));
 	const claim = claimIds.size === 1 ? terminals.get([...claimIds][0]!) : undefined;
 	if (!claim || !sameObject(claim, "agent-infra-deployer", "production-secret-baseline") ||
+		!matchesProductionIdentity(claim, window?.identity) ||
+		!matchesOptionalClaim(claim, "run-id", window?.run) || !matchesOptionalClaim(claim, "run-attempt", window?.attempt) ||
 		claim.objectRef?.uid !== original.uid) return { state: "unknown" as const, marker };
 	if (window && !(Date.parse(window.start) <= Date.parse(claim.requestReceivedTimestamp) &&
 		Date.parse(claim.requestReceivedTimestamp) <= Date.parse(window.end))) return { state: "unknown" as const, marker };
@@ -431,6 +452,7 @@ export async function reserveBaselineConfirmation(input: {
 	recordConsumption?: (result: { state: "consumed"; marker: string; auditId: string }) => void;
 	readObject: () => BaselineObject;
 	readAudit: () => AuditEvent[] | Promise<AuditEvent[]>;
+	window?: () => ClaimWindow;
 }) {
 	assert(!input.snapshot.baseline.marker && isDeepStrictEqual(input.readObject(), input.snapshot.baseline), "baseline consumption drift");
 	const manager = `production-baseline-5758-${randomBytes(24).toString("hex")}`;
@@ -451,13 +473,14 @@ export async function reserveBaselineConfirmation(input: {
 		claimed.object.version !== input.snapshot.baseline.version && claimed.object.content === input.snapshot.baseline.content,
 		"the native baseline consumption response was unbound");
 	const audits = await input.readAudit();
-	const result = readBaselineConsumption(audits, input.snapshot.baseline, input.marker, managerHash, claimed.object);
+	const result = readBaselineConsumption(audits, input.snapshot.baseline, input.marker, managerHash, claimed.object, input.window?.());
 	assert(result.state === "consumed" && result.auditId === claimed.auditId &&
-		audits.some(event => event.auditID === claimed.auditId && event.objectRef?.resourceVersion === claimed.object.version),
+		audits.some(event => event.auditID === claimed.auditId && completed(event, 200) &&
+			event.objectRef?.resourceVersion === claimed.object.version),
 		"baseline consumption audit unavailable");
 	input.recordConsumption?.(result);
 	assert(isDeepStrictEqual(claimed.object, input.readObject()), "the consumed baseline changed during its readback");
-	return { result, object: claimed.object };
+	return { result, object: claimed.object, managerHash };
 }
 
 export async function runProtectedBaselineConfirmation(input: {
@@ -465,6 +488,7 @@ export async function runProtectedBaselineConfirmation(input: {
 	receipt: Receipt;
 	plan?: Receipt;
 	candidateImages: Record<string, string>;
+	candidatePublication: string;
 	env: NodeJS.ProcessEnv;
 	target: AuditTarget & { verifyRun: string; sourceSha: string };
 	api: (path: string, flags?: string[]) => any;
@@ -503,7 +527,8 @@ export async function runProtectedBaselineConfirmation(input: {
 	const confirmation = proveHistoricalBaseline(audit.events, snapshot, originalLogs);
 	const expected: BaselinePlan = { confirmation, verifyRun: target.verifyRun, cluster: target.cluster, region: target.region,
 		sourceSha: target.sourceSha, correctedFailure: history.latestPlanFailure, failedPlan: history.latestPlan, snapshot, auditSource,
-		candidateImages: input.candidateImages,
+		identity: requestIdentity(env),
+		candidateImages: input.candidateImages, candidatePublication: input.candidatePublication,
 		firstVerify: { artifact: first.artifact, job: first.job }, planJob, ordinaryReadbacks: await ordinaryReadbacks(originalLogs) };
 	if (input.phase === "plan") {
 		receipt.baselinePlan = expected;
@@ -517,11 +542,7 @@ export async function runProtectedBaselineConfirmation(input: {
 	const jobs = historicalBaselineApplyJobs(api, runId);
 	assert(jobs.plan.id === planJob, "native Plan job changed before Apply");
 	const candidate = readHistoricalBaselineCandidate(jobs.run, target.sourceSha, expected.candidateImages, reader);
-	const later = verifyRuns.filter(run => Date.parse(run.run_started_at) > Date.parse(jobs.plan.completed_at))
-		.sort((left, right) => Date.parse(right.run_started_at) - Date.parse(left.run_started_at));
-	if (later.length !== 1) throw new Error("one independent post-Plan production Verify is required");
-	const second = readHistoricalBaselineVerify(verifyRuns, String(later[0].id), api, reader,
-		jobs.plan.completed_at, jobs.applyStep.started_at);
+	const second = readHistoricalPostPlanVerify(verifyRuns, api, reader, jobs.plan.completed_at, jobs.applyStep.started_at);
 	if (!isDeepStrictEqual(second.snapshot, snapshot) || second.run === first.run) throw new Error("production baseline changed between checks");
 	const current = await input.readSnapshot();
 	if (!isDeepStrictEqual(current, snapshot)) throw new Error("production baseline changed after verifying the new Plan");
@@ -529,7 +550,43 @@ export async function runProtectedBaselineConfirmation(input: {
 	const planArtifactDigest = `sha256:${env.PLANNED_ARTIFACT_DIGEST?.replace(/^sha256:/u, "") ?? ""}`;
 	assert(/^sha256:[a-f0-9]{64}$/u.test(planArtifactDigest) && /^[1-9][0-9]*$/u.test(env.PLANNED_ARTIFACT_ID ?? ""),
 		"native production Plan artifact binding unavailable");
-	const marker = historicalBaselineClaimMarker(expected, { id: Number(env.PLANNED_ARTIFACT_ID), digest: planArtifactDigest },
+	const planArtifact = { id: Number(env.PLANNED_ARTIFACT_ID), digest: planArtifactDigest };
+	const confirmPlan = (run: typeof jobs.run) => assert(isDeepStrictEqual(plan, readHistoricalBaselinePlan(run, reader, planArtifact)),
+		"native production Plan changed after it was loaded");
+	const readOriginalAudit = async () => {
+		const observation = await input.readAudit();
+		assert(observation.cluster === auditSource.cluster && observation.project === auditSource.project,
+			"ACK audit source changed at consumption");
+		return observation.events;
+	};
+	const confirmFrozenActions = (recheckHistory: boolean) => {
+		const latest = historicalActionsLists(api);
+		if (recheckHistory) readBaselineHistory(latest.runs, latest.maintenance, api, reader, runId);
+		const currentJobs = historicalBaselineApplyJobs(api, runId);
+		confirmPlan(currentJobs.run);
+		assert(isDeepStrictEqual(candidate, readHistoricalBaselineCandidate(currentJobs.run, target.sourceSha, expected.candidateImages, reader)),
+			"native candidate artifact changed after initial confirmation");
+		const jobBinding = ({ run, plan, candidate, approve, apply, applyStep, approval }: typeof jobs) =>
+			[run.id, run.head_sha, run.run_started_at, approval, applyStep.started_at,
+				...[plan, candidate, approve, apply].map(job => [job.id, job.started_at, job.completed_at])];
+		assert(isDeepStrictEqual(jobBinding(jobs), jobBinding(currentJobs)),
+			"native Plan, Apply or production approval changed after initial confirmation");
+		const latestVerify = latest.runs.filter(run => run.display_title === "workflow_dispatch | deploy-production | verify");
+		const reconfirmedFirst = readHistoricalBaselineVerify(latestVerify, target.verifyRun, api, reader,
+			historicalBaselineWindow.endedAt, self.run_started_at);
+		const reconfirmed = readHistoricalPostPlanVerify(latestVerify, api, reader,
+			currentJobs.plan.completed_at, currentJobs.applyStep.started_at);
+		if (!isDeepStrictEqual(first, reconfirmedFirst) || !isDeepStrictEqual(second, reconfirmed))
+			throw new Error("the independent Verify changed after initial confirmation");
+	};
+	confirmFrozenActions(false);
+	const preclaimAudit = await readOriginalAudit();
+	const preclaimLogs = input.readLogs();
+	assert(proveHistoricalBaseline(preclaimAudit, snapshot, preclaimLogs) === expected.confirmation &&
+		await ordinaryReadbacks(preclaimLogs) === expected.ordinaryReadbacks, "the original audit evidence changed before consumption");
+	const claimWindow = () => ({ start: jobs.applyStep.started_at, end: new Date().toISOString(),
+		run: runId, attempt: receipt.run!.attempt, identity: expected.identity });
+	const marker = historicalBaselineClaimMarker(expected, planArtifact,
 		jobs.apply.id, jobs.approval, candidate, { job: first.job, artifact: first.artifact }, { job: second.job, artifact: second.artifact });
 	const consumed = await reserveBaselineConfirmation({
 		env, job: jobs.apply.id, snapshot, marker,
@@ -539,37 +596,26 @@ export async function runProtectedBaselineConfirmation(input: {
 		},
 		recordConsumption: result => { receipt.baselineConsumption = result; },
 		readObject: input.readObject,
-		readAudit: async () => (await input.readAudit()).events,
+		readAudit: readOriginalAudit,
+		window: claimWindow,
 	});
 	const final = await input.readSnapshot();
 	const { baseline: _before, ...before } = snapshot;
 	const { baseline: _after, ...after } = final;
 	if (!isDeepStrictEqual(before, after) || !isDeepStrictEqual(final.baseline, consumed.object))
 		throw new Error("production baseline drifted after consumption");
-	const afterAudit = await input.readAudit();
-	assert(afterAudit.cluster === auditSource.cluster && afterAudit.project === auditSource.project, "ACK audit source changed at consumption");
+	input.confirmMain();
+	const afterAudit = await readOriginalAudit();
+	const confirmedClaim = readBaselineConsumption(afterAudit, snapshot.baseline, marker, consumed.managerHash,
+		final.baseline, claimWindow());
+	assert(isDeepStrictEqual(confirmedClaim, consumed.result) && afterAudit.some(event =>
+		event.auditID === consumed.result.auditId && completed(event, 200) && event.objectRef?.resourceVersion === consumed.object.version),
+		"baseline consumption audit unavailable at final observation");
 	const laterLogs = input.readLogs();
-	const afterConsume = proveHistoricalBaseline(afterAudit.events, snapshot, laterLogs, consumed.result.auditId);
+	const afterConsume = proveHistoricalBaseline(afterAudit, snapshot, laterLogs, consumed.result.auditId);
 	if (afterConsume !== expected.confirmation || await ordinaryReadbacks(laterLogs) !== expected.ordinaryReadbacks)
 		throw new Error("the original audit evidence changed after consumption");
-	const latest = historicalActionsLists(api);
-	readBaselineHistory(latest.runs, latest.maintenance, api, reader, runId);
-	const currentJobs = historicalBaselineApplyJobs(api, runId);
-	assert(isDeepStrictEqual(candidate, readHistoricalBaselineCandidate(currentJobs.run, target.sourceSha, expected.candidateImages, reader)),
-		"native candidate artifact changed after consumption");
-	const jobBinding = ({ run, plan, candidate, approve, apply, applyStep, approval }: typeof jobs) =>
-		[run.id, run.head_sha, run.run_started_at, approval, applyStep.started_at,
-			...[plan, candidate, approve, apply].map(job => [job.id, job.started_at, job.completed_at])];
-	assert(isDeepStrictEqual(jobBinding(jobs), jobBinding(currentJobs)),
-		"native Plan, Apply or production approval changed after consumption");
-	const latestVerify = latest.runs.filter(run => run.display_title === "workflow_dispatch | deploy-production | verify");
-	const reconfirmedFirst = readHistoricalBaselineVerify(latestVerify, target.verifyRun, api, reader,
-		historicalBaselineWindow.endedAt, self.run_started_at);
-	const reconfirmed = readHistoricalBaselineVerify(latestVerify, String(second.run), api, reader,
-		jobs.plan.completed_at, currentJobs.applyStep.started_at);
-	if (!isDeepStrictEqual(first, reconfirmedFirst) || !isDeepStrictEqual(second, reconfirmed))
-		throw new Error("the independent Verify changed after consumption");
-	input.confirmMain();
+	confirmFrozenActions(true);
 	if (!isDeepStrictEqual(input.readObject(), consumed.object)) throw new Error("the consumed object changed before Apply");
 	return consumed.object;
 }

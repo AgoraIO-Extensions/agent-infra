@@ -1,11 +1,16 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const [mode, root, ...args] = process.argv.slice(2);
+const perturbation = process.env.BASELINE_TEST_CONFIRMATION_DRIFT;
+const claimed = existsSync(join(root, "winner"));
 if (mode === "gh") {
 	const suffix = args.at(-1)?.split("repos/AgoraIO-Extensions/agent-infra/")[1];
 	const endings = JSON.parse(readFileSync(join(root, "actions.json"), "utf8"));
+	const supplemental = join(root, "changed-actions.json");
+	if (perturbation && claimed && existsSync(supplemental))
+		Object.assign(endings, JSON.parse(readFileSync(supplemental, "utf8")));
 	const binary = /^actions\/artifacts\/(\d+)\/zip$/u.exec(suffix ?? "");
 	if (binary) {
 		const path = join(root, "archives", binary[1] + ".zip");
@@ -29,6 +34,14 @@ if (mode === "gh") {
 if (mode !== "aliyun") process.exit(1);
 const audit = JSON.parse(readFileSync(join(root, "cloud-audit.json"), "utf8"));
 const name = args[1];
+const projectCounter = join(root, "post-claim-project-reads");
+let postClaimReads = existsSync(projectCounter)
+	? Number(readFileSync(projectCounter, "utf8"))
+	: 0;
+if (claimed && name === "GetClusterAuditProject") {
+	postClaimReads += 1;
+	writeFileSync(projectCounter, String(postClaimReads));
+}
 const responses = {
 	DescribeClusterDetail: {
 		cluster_id: audit.cluster,
@@ -37,7 +50,10 @@ const responses = {
 	},
 	GetClusterAuditProject: {
 		audit_enabled: true,
-		sls_project_name: "protected-ack-audit",
+		sls_project_name:
+			perturbation === "audit-split" && postClaimReads === 1
+				? "different-ack-audit"
+				: "protected-ack-audit",
 	},
 	LookupEvents: { RequestId: "management-query", Events: [] },
 	"get-log-store": {
@@ -52,7 +68,11 @@ if (name === "get-logs-v2") {
 	const added = existsSync(fixtureLog)
 		? readFileSync(fixtureLog, "utf8").trim().split("\n").map(JSON.parse)
 		: [];
-	const data = [...audit.events, ...added];
+	const visible =
+		perturbation === "audit-vanished" && postClaimReads > 1
+			? added.filter((event) => event.verb !== "patch")
+			: added;
+	const data = [...audit.events, ...visible];
 	process.stdout.write(
 		JSON.stringify({
 			data,
