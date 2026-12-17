@@ -5,6 +5,7 @@ import { ordinaryReadbackScopeNameV1 } from "../../packages/contracts/src/pilot/
 export type ReadbackWindow = {
 	run: number;
 	dispatchSha: string;
+	candidate: { sourceSha: string; version: string };
 	from: string;
 	to: string;
 	scopes: { id: number; name: string }[];
@@ -51,8 +52,8 @@ export async function confirmHistoricalOrdinaryReadbacks(
 			scope.target.namespaceUid === namespaceUid && scope.target.revision === adoption.revision &&
 			Number.isSafeInteger(scope.target.manifestRevision) && scope.target.manifestRevision > 0 &&
 			scope.target.manifestRevision <= adoption.revision && scope.target.sourceSha === adoption.sourceSha &&
-			sha.test(scope.candidate?.sourceSha) && /^[a-f0-9]{64}$/u.test(scope.candidate?.renderSha256) &&
-			(scope.candidate.version === undefined || /^v[0-9]+\.[0-9]+\.[0-9]+$/u.test(scope.candidate.version)) &&
+			sha.test(scope.candidate?.sourceSha) && scope.candidate.sourceSha === evidence.window.candidate.sourceSha &&
+			scope.candidate.version === evidence.window.candidate.version && /^[a-f0-9]{64}$/u.test(scope.candidate.renderSha256) &&
 			await ordinaryReadbackScopeNameV1(scope) === evidence.scope.name &&
 			ordered(evidence.window.from, submission.sentAt) && ordered(submission.sentAt, evidence.window.to),
 			"original readback submission cannot be attributed to the frozen scope");

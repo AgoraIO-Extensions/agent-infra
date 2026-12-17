@@ -202,6 +202,15 @@ function requestMayAffectObject(event: AuditEvent, terminal: AuditEvent | undefi
 	return mayAffectObject(target, namespace, name, resource);
 }
 
+function touchesWriter(event: AuditEvent, resources: ReadonlySet<string>) {
+	const reference = event.objectRef;
+	if (reference?.namespace === "agent-infra" && resources.has(reference.resource)) return true;
+	const path = decodeURIComponent(new URL(event.requestURI, inClusterKubernetesServer).pathname);
+	const route = /^\/(?:api\/v1|apis\/[^/]+\/[^/]+)\/(?:namespaces\/agent-infra\/([^/]+)(?:\/.*)?|([^/]+)\/?)$/u.exec(path);
+	return !!route && (resources.has(route[1] ?? "") ||
+		event.verb === "deletecollection" && resources.has(route[2] ?? ""));
+}
+
 function namedRunAudit(events: AuditEvent[], run: number, from: string, to: string, source?: { uid: string; namespace: string }) {
 	const logName = `deploy-log-${run}-1-apply`;
 	const log = events.filter(event => ["agent-infra-deploy-logs", "agent-infra-deployer"].some(ns => sameObject(event, ns, logName)) &&
@@ -264,16 +273,15 @@ export function proveHistoricalBaseline(events: AuditEvent[], snapshot: Baseline
 			(name !== "agent-infra" || event.installationId === snapshot.installationId)),
 			"production namespace identity changed");
 	}
-	const ingressWriters = new Set(["jobs", "cronjobs", "deployments", "statefulsets", "configmaps", "pods"]);
-	const firstOldApply = Date.parse(historicalBaselineApplies[0][1]);
+	const migrationWriters = new Set(["jobs", "cronjobs"]);
+	const ingressWriters = new Set([...migrationWriters, "deployments", "statefulsets", "configmaps", "pods"]);
 	assert(!relevant.some(event => (anchor(event) || authenticatedRun(event, historicalProductionBaseline.run)) && !hasTerminal(event)),
 		"successful anchor contains an unresolved request");
-	assert(!relevant.some(event => event.objectRef?.namespace === "agent-infra" &&
-		ingressWriters.has(event.objectRef.resource) && Date.parse(event.requestReceivedTimestamp) >= firstOldApply &&
+	assert(!relevant.some(event => touchesWriter(event, ingressWriters) &&
+		Date.parse(event.requestReceivedTimestamp) >= Date.parse(successfulRunStart) &&
 		!hasTerminal(event)), "historical writer or derived request has no terminal result");
 	// Kubernetes accepting a Job is independent of the Job and database terminal outcomes.
-	assert(!relevant.some(event => event.objectRef?.namespace === "agent-infra" &&
-		["jobs", "cronjobs"].includes(event.objectRef.resource) && event.verb === "create" &&
+	assert(!relevant.some(event => touchesWriter(event, migrationWriters) && event.verb === "create" &&
 		Date.parse(event.stageTimestamp) > Date.parse(successfulRunEnd) && completed(event) &&
 		event.responseStatus!.code >= 200 && event.responseStatus!.code < 300),
 		"historical Job creation lacks independent attribution and database outcome");
@@ -292,7 +300,7 @@ export function proveHistoricalBaseline(events: AuditEvent[], snapshot: Baseline
 			event.objectRef?.uid === logged.uid && completed(event) && event.responseStatus!.code >= 200 &&
 			event.responseStatus!.code < 300).length === 1, "protected original Apply log object unbound");
 		assert(applies.every(event => completed(event) && productionActor(event) &&
-			!ingressWriters.has(event.objectRef?.resource ?? "") &&
+			!touchesWriter(event, ingressWriters) &&
 			(event.objectRef?.name?.startsWith(`deploy-log-${run}-1-`) ||
 			sameObject(event, "agent-infra-deployer", "production-preflight-results"))),
 			"historical Apply reached an unclosed operation");
@@ -559,9 +567,9 @@ export async function runProtectedBaselineConfirmation(input: {
 			"ACK audit source changed at consumption");
 		return observation.events;
 	};
-	const confirmFrozenActions = (recheckHistory: boolean) => {
+	const confirmFrozenActions = () => {
 		const latest = historicalActionsLists(api);
-		if (recheckHistory) readBaselineHistory(latest.runs, latest.maintenance, api, reader, runId);
+		readBaselineHistory(latest.runs, latest.maintenance, api, reader, runId);
 		const currentJobs = historicalBaselineApplyJobs(api, runId);
 		confirmPlan(currentJobs.run);
 		assert(isDeepStrictEqual(candidate, readHistoricalBaselineCandidate(currentJobs.run, target.sourceSha, expected.candidateImages, reader)),
@@ -579,7 +587,7 @@ export async function runProtectedBaselineConfirmation(input: {
 		if (!isDeepStrictEqual(first, reconfirmedFirst) || !isDeepStrictEqual(second, reconfirmed))
 			throw new Error("the independent Verify changed after initial confirmation");
 	};
-	confirmFrozenActions(false);
+	confirmFrozenActions();
 	const preclaimAudit = await readOriginalAudit();
 	const preclaimLogs = input.readLogs();
 	assert(proveHistoricalBaseline(preclaimAudit, snapshot, preclaimLogs) === expected.confirmation &&
@@ -615,7 +623,7 @@ export async function runProtectedBaselineConfirmation(input: {
 	const afterConsume = proveHistoricalBaseline(afterAudit, snapshot, laterLogs, consumed.result.auditId);
 	if (afterConsume !== expected.confirmation || await ordinaryReadbacks(laterLogs) !== expected.ordinaryReadbacks)
 		throw new Error("the original audit evidence changed after consumption");
-	confirmFrozenActions(true);
+	confirmFrozenActions();
 	if (!isDeepStrictEqual(input.readObject(), consumed.object)) throw new Error("the consumed object changed before Apply");
 	return consumed.object;
 }

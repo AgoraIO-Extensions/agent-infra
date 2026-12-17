@@ -5,6 +5,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { ordinaryReadbackScopeNameV1 } from "../packages/contracts/src/pilot/ordinary-production-readback.ts";
 import { confirmHistoricalOrdinaryReadbacks } from "../deploy/ack/historical-ordinary-readback-records.ts";
 import {
 	baselineDigest,
@@ -201,6 +202,15 @@ test("an unrelated writer's accepted migration Job after the last old Apply has 
 			() => proveHistoricalBaseline([...evidence(), job], snapshot, sources),
 			/Job creation/u,
 		);
+		assert.throws(
+			() =>
+				proveHistoricalBaseline(
+					[...evidence(), { ...job, objectRef: undefined }],
+					snapshot,
+					sources,
+				),
+			/Job creation/u,
+		);
 		job.requestReceivedTimestamp = "2026-12-15T12:20:19Z";
 		job.stageTimestamp = "2026-12-15T12:20:22Z";
 		const pending = {
@@ -209,6 +219,29 @@ test("an unrelated writer's accepted migration Job after the last old Apply has 
 			stageTimestamp: job.requestReceivedTimestamp,
 			responseStatus: undefined,
 		};
+		assert.throws(
+			() =>
+				proveHistoricalBaseline(
+					[...evidence(), { ...pending, objectRef: undefined }],
+					snapshot,
+					sources,
+				),
+			/writer or derived request/u,
+		);
+		assert.doesNotThrow(() =>
+			proveHistoricalBaseline(
+				[
+					...evidence(),
+					{
+						...pending,
+						objectRef: undefined,
+						requestURI: "/apis/batch/v1/namespaces/unrelated/jobs",
+					},
+				],
+				snapshot,
+				sources,
+			),
+		);
 		assert.throws(
 			() =>
 				proveHistoricalBaseline(
@@ -652,6 +685,7 @@ test("receiver decisions and downstream completion must independently match ever
 		.map(([run, [from, to]]) => ({
 			run,
 			dispatchSha: fixture.runs.get(run).head_sha,
+			candidate: { sourceSha: snapshot.adoption.sourceSha, version: "v0.1.27" },
 			from,
 			to,
 			requiresRedeemRejection: run === 49535013176 || run === 49666752955,
@@ -661,10 +695,10 @@ test("receiver decisions and downstream completion must independently match ever
 					archive.name.startsWith("ordinary-readback-scope-"),
 			),
 		}));
-	const read = (records) =>
+	const read = (records, readbackWindows = windows) =>
 		confirmHistoricalOrdinaryReadbacks(
 			records,
-			windows,
+			readbackWindows,
 			snapshot,
 			"2026-12-16T06:00:00Z",
 		);
@@ -677,6 +711,29 @@ test("receiver decisions and downstream completion must independently match ever
 		snapshot.installationId,
 	);
 	assert.equal((await read(original)).length, 3);
+	for (const changedCandidate of [
+		{ sourceSha: "8".repeat(40) },
+		{ version: "v0.1.99" },
+	]) {
+		const mismatched = structuredClone(original);
+		const pinned = structuredClone(windows);
+		const scopeId = mismatched.submissions[0].scopeId;
+		const sameScope = [
+			...mismatched.submissions,
+			...mismatched.decisions,
+		].filter((entry) => entry.scopeId === scopeId);
+		for (const entry of sameScope) {
+			entry.scope.candidate = { ...entry.scope.candidate, ...changedCandidate };
+			entry.scopeName = await ordinaryReadbackScopeNameV1(entry.scope);
+		}
+		pinned
+			.flatMap((window) => window.scopes)
+			.find((scope) => scope.id === scopeId).name = sameScope[0].scopeName;
+		await assert.rejects(
+			() => read(mismatched, pinned),
+			/cannot be attributed to the frozen scope/u,
+		);
+	}
 	const mixed = structuredClone(original);
 	addVerifyToExistingGate(mixed);
 	await assert.rejects(

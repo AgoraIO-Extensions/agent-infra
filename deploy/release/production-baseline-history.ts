@@ -211,8 +211,11 @@ export function readBaselineHistory(
 			artifact: last.plan.artifact, startedAt: last.planStep.started_at, completedAt: last.planStep.completed_at,
 		}, readbackWindows: [...originalApplyScopes].map(([run, scopes]) => {
 			const [from, to] = historicalApplySteps.get(run)!;
-			const dispatchSha = attempts.find(entry => entry.run.id === run)!.run.head_sha as string;
-			return { run, dispatchSha, from, to, scopes: scopes.map(([name, id]) => ({ name, id })) };
+			const attempt = attempts.find(entry => entry.run.id === run)!;
+			const dispatchSha = attempt.run.head_sha as string;
+			const { sourceSha, version } = attempt.apply!.receipt;
+			return { run, dispatchSha, candidate: { sourceSha, version }, from, to,
+				scopes: scopes.map(([name, id]) => ({ name, id })) };
 		}) }),
 		failedApplies: attempts.filter(({ run, apply }) => apply && run.conclusion === "failure").map(({ run }) => `${run.id}/1`),
 	};

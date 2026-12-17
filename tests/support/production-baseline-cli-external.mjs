@@ -8,6 +8,25 @@ const claimed = existsSync(join(root, "winner"));
 if (mode === "gh") {
 	const suffix = args.at(-1)?.split("repos/AgoraIO-Extensions/agent-infra/")[1];
 	const endings = JSON.parse(readFileSync(join(root, "actions.json"), "utf8"));
+	const queueChange = join(root, "queued-deploy.json");
+	const queue = existsSync(queueChange)
+		? JSON.parse(readFileSync(queueChange, "utf8"))
+		: undefined;
+	const listing = `actions/workflows/${queue?.workflow ?? "deploy-production"}.yml/runs?per_page=100`;
+	if (suffix === listing && queue) {
+		const { read, run } = queue;
+		const counter = join(root, "production-queue-reads");
+		const observed = existsSync(counter)
+			? Number(readFileSync(counter, "utf8")) + 1
+			: 1;
+		writeFileSync(counter, String(observed));
+		if (observed === read)
+			endings[listing] = endings[listing].map((page) => ({
+				...page,
+				total_count: page.total_count + 1,
+				workflow_runs: [...page.workflow_runs, run],
+			}));
+	}
 	const supplemental = join(root, "changed-actions.json");
 	if (claimed && existsSync(supplemental))
 		Object.assign(endings, JSON.parse(readFileSync(supplemental, "utf8")));
@@ -72,7 +91,14 @@ if (name === "get-logs-v2") {
 		perturbation === "audit-vanished" && postClaimReads > 1
 			? added.filter((event) => event.verb !== "patch")
 			: added;
-	const data = [...audit.events, ...visible];
+	const additional = join(root, "additional-audit.json");
+	const injected =
+		(perturbation === "job-uri-before" ||
+			(perturbation === "job-uri-after" && claimed)) &&
+		existsSync(additional)
+			? JSON.parse(readFileSync(additional, "utf8"))
+			: [];
+	const data = [...audit.events, ...visible, ...injected];
 	process.stdout.write(
 		JSON.stringify({
 			data,

@@ -8,8 +8,15 @@ const times = new Map([
 
 export async function syntheticHistoricalScopes(archives, snapshot) {
 	const names = {};
-	for (const archive of archives) {
+	const published = [...archives];
+	for (const archive of published) {
 		if (!archive.name?.startsWith("ordinary-readback-scope-")) continue;
+		const apply = published.find(
+			(record) =>
+				record.run.id === archive.run.id &&
+				record.name === "deploy-apply-receipt-1",
+		);
+		const { sourceSha, version } = JSON.parse(apply.text);
 		archive.scope = {
 			schemaVersion: 1,
 			run: String(archive.run.id),
@@ -27,8 +34,8 @@ export async function syntheticHistoricalScopes(archives, snapshot) {
 				sourceSha: snapshot.adoption.sourceSha,
 			},
 			candidate: {
-				sourceSha: "1".repeat(40),
-				version: "v0.1.27",
+				sourceSha,
+				version,
 				renderSha256: "2".repeat(64),
 			},
 		};

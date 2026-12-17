@@ -3236,6 +3236,90 @@ esac
 		);
 		return;
 	}
+	if (options.queuedDeployRead) {
+		const read = options.queuedDeployRead;
+		const conflict = {
+			...github.runs.get(deploymentId),
+			id: deploymentId + 99,
+			...(options.maintenance && {
+				display_title:
+					"workflow_dispatch | maintain-agent-volumes | agent-volume-apply",
+			}),
+			status: "queued",
+			conclusion: null,
+			updated_at: "2026-12-16T06:18:03Z",
+		};
+		writeFileSync(
+			join(fixture, "queued-deploy.json"),
+			JSON.stringify({
+				read,
+				run: conflict,
+				...(options.maintenance && { workflow: "maintain-agent-volumes" }),
+			}),
+		);
+		assert.equal(h.run("apply", args), 1);
+		assert.match(
+			h.receipt().error,
+			/DEPLOY_BASELINE_CONFIRMATION_UNAVAILABLE/u,
+		);
+		assert.equal(
+			Number(readFileSync(join(fixture, "production-queue-reads"), "utf8")),
+			read,
+		);
+		const submissions = join(fixture, "patch-submissions");
+		if (read < 3) assert.equal(existsSync(submissions), false);
+		else {
+			assert.equal(readFileSync(submissions, "utf8"), "PATCH\n");
+			assert.equal(h.receipt().baselineConsumption?.state, "consumed");
+		}
+		assert.equal(
+			h.calls().filter((call) => call === "deploy.sh prod deploy").length,
+			0,
+		);
+		assert.equal(pruneCount(), beforeApply);
+		return;
+	}
+	if (["job-uri-before", "job-uri-after"].includes(options.confirmationDrift)) {
+		const when = "2026-12-16T05:30:00Z";
+		const job = {
+			auditID: "679b0eca-075b-4ddf-8bdd-8d2209a259f9",
+			stage: "ResponseComplete",
+			verb: "create",
+			requestURI: "/apis/batch/v1/namespaces/agent-infra/jobs",
+			user: { username: "system:serviceaccount:agent-infra:another-executor" },
+			requestReceivedTimestamp: when,
+			stageTimestamp: when,
+			responseStatus: { code: 201 },
+		};
+		writeFileSync(
+			join(fixture, "additional-audit.json"),
+			JSON.stringify([job]),
+		);
+		assert.equal(
+			h.run("apply", {
+				...args,
+				BASELINE_TEST_CONFIRMATION_DRIFT: options.confirmationDrift,
+			}),
+			1,
+		);
+		assert.match(
+			h.receipt().error,
+			/DEPLOY_BASELINE_CONFIRMATION_UNAVAILABLE/u,
+		);
+		const attempts = join(fixture, "patch-submissions");
+		if (options.confirmationDrift === "job-uri-before")
+			assert.equal(existsSync(attempts), false);
+		else {
+			assert.equal(readFileSync(attempts, "utf8"), "PATCH\n");
+			assert.equal(h.receipt().baselineConsumption?.state, "consumed");
+		}
+		assert.equal(
+			h.calls().filter((call) => call === "deploy.sh prod deploy").length,
+			0,
+		);
+		assert.equal(pruneCount(), beforeApply);
+		return;
+	}
 	if (options.confirmationDrift) {
 		const changedActions = {};
 		const planKey = `actions/runs/${deploymentId}/artifacts?name=deploy-plan-receipt-1&per_page=2`;
@@ -3521,6 +3605,36 @@ test("protected CLI stops after one claim when the authoritative evidence change
 			"audit-split",
 			"audit-vanished",
 		].map((confirmationDrift) =>
+			t.test(confirmationDrift, (check) =>
+				protectHistoricalBaselineThroughCli(check, { confirmationDrift }),
+			),
+		),
+	);
+});
+
+test("protected CLI stops on every observation of a competing queued deployment", {
+	concurrency: 3,
+}, async (t) => {
+	await Promise.all([
+		...[1, 2, 3].map((queuedDeployRead) =>
+			t.test(`queue read ${queuedDeployRead}`, (check) =>
+				protectHistoricalBaselineThroughCli(check, { queuedDeployRead }),
+			),
+		),
+		t.test("maintenance during queue read 2", (check) =>
+			protectHistoricalBaselineThroughCli(check, {
+				queuedDeployRead: 2,
+				maintenance: true,
+			}),
+		),
+	]);
+});
+
+test("protected CLI stops for URI-only migration Job writes before and after consumption", {
+	concurrency: 2,
+}, async (t) => {
+	await Promise.all(
+		["job-uri-before", "job-uri-after"].map((confirmationDrift) =>
 			t.test(confirmationDrift, (check) =>
 				protectHistoricalBaselineThroughCli(check, { confirmationDrift }),
 			),
