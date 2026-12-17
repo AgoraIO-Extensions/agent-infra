@@ -1,0 +1,321 @@
+import assert from "node:assert/strict";
+import { readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import test from "node:test";
+import { patrol } from "../scripts/dev-agents/patrol.mjs";
+import {
+	consumeWake,
+	dropNotices,
+	openBlocker,
+	takeNotices,
+	updateBlocker,
+} from "../scripts/dev-agents/state.mjs";
+import { harness, issue, OTHER, OWNER } from "./dev-agents-patrol-harness.mjs";
+
+const NOW = Date.parse("2026-12-17T09:00:00Z");
+const at = (minutes) => new Date(NOW + minutes * 60_000);
+const KEY = "event-receipt";
+const ISSUE = 5764;
+
+function setup(t) {
+	const world = {
+		sessions: { [OWNER]: { mtimeMs: NOW } },
+		issues: { [ISSUE]: issue(OWNER) },
+	};
+	const run = harness(world);
+	t.after(run.close);
+	run.state("own", String(ISSUE), "--session", OWNER);
+	const register = (check, now = 0) =>
+		openBlocker(KEY, {
+			agent: "main",
+			issue: ISSUE,
+			wait: "event",
+			conclusion: "等待样本",
+			checkAt: at(check).toISOString(),
+			dir: run.dir,
+			now: at(now),
+		});
+	register(0);
+	const read = (minutes, ending = false) =>
+		takeNotices(OWNER, { dir: run.dir, now: at(minutes), ending });
+	const readWake = (minutes) => {
+		const { message } = run.codex.queued.shift();
+		assert.ok(consumeWake(OWNER, message, { dir: run.dir, now: at(minutes) }));
+		return read(minutes);
+	};
+	return { ...run, world, register, read, readWake };
+}
+
+test("patrol distinguishes its due event notice from actual receipt", async (t) => {
+	const run = setup(t);
+	await run.round(at(0));
+	const unread = await run.round(at(240));
+	assert.equal(unread.eventChecks?.[0]?.state, "unread");
+	assert.deepEqual(unread.wakes, []);
+	assert.equal(run.readWake(241).length, 1);
+	const received = await run.round(at(242));
+	assert.equal(received.eventChecks?.[0]?.state, "received");
+	assert.equal(received.eventChecks[0].receivedAt, at(241).toISOString());
+});
+
+test("a stopped current owner gets one merged follow-up thirty minutes after receipt", async (t) => {
+	const run = setup(t);
+	await run.round(at(0));
+	run.readWake(5);
+	assert.deepEqual(run.read(6, true), []);
+	assert.deepEqual((await run.round(at(34))).wakes, []);
+	const due = await run.round(at(35));
+	assert.deepEqual(due.wakes, [{ session: OWNER }]);
+	assert.equal(due.eventChecks[0].remindedAt, at(35).toISOString());
+	assert.match(run.readWake(36)[0].text, /复查通知已收件/);
+	assert.deepEqual((await run.round(at(240))).wakes, []);
+	assert.deepEqual(run.messages, []);
+});
+
+test("active turn, incomplete claim and unknown queue defer the follow-up", async (t) => {
+	const run = setup(t);
+	await run.round(at(0));
+	run.readWake(1);
+	run.codex.inTurn = () => true;
+	assert.deepEqual((await run.round(at(31))).wakes, []);
+	run.codex.inTurn = () => false;
+	run.world.issues[ISSUE] = { type: "Issue", open: true };
+	assert.deepEqual((await run.round(at(32))).wakes, []);
+	run.world.issues[ISSUE] = issue(OWNER);
+	const inQueue = run.codex.inQueue;
+	run.codex.inQueue = () => null;
+	assert.deepEqual((await run.round(at(33))).wakes, []);
+	run.codex.inQueue = inQueue;
+	assert.deepEqual((await run.round(at(34))).wakes, [{ session: OWNER }]);
+});
+
+test("an uncertain follow-up send is reserved once even across later rounds", async (t) => {
+	const run = setup(t);
+	await run.round(at(0));
+	run.readWake(1);
+	let attempts = 0;
+	run.codex.queue = () => {
+		attempts++;
+		return "发送超时";
+	};
+	const first = await run.round(at(31));
+	assert.match(first.errors.join(" "), /发送超时/);
+	assert.deepEqual((await run.round(at(90))).wakes, []);
+	assert.equal(attempts, 1);
+	assert.deepEqual(run.messages, []);
+});
+
+test("a later registration or resolution invalidates the queued old reminder before hook receipt", async (t) => {
+	for (const action of ["rescheduled", "resolved"]) {
+		await t.test(action, async (t) => {
+			const run = setup(t);
+			await run.round(at(0));
+			run.readWake(1);
+			assert.equal((await run.round(at(31))).wakes.length, 1);
+			if (action === "rescheduled") run.register(90, 32);
+			else
+				updateBlocker(KEY, { dir: run.dir, now: at(32), status: "resolved" });
+			assert.deepEqual(run.readWake(33), []);
+			const result = await run.round(at(34));
+			assert.equal(result.eventChecks[0].state, action);
+		});
+	}
+});
+
+test("withdrawal, missing notice, expiry and transfer never prove receipt", async (t) => {
+	for (const action of ["withdrawal", "missing", "expired", "transfer"]) {
+		await t.test(action, async (t) => {
+			const run = setup(t);
+			await run.round(at(0));
+			if (action === "withdrawal")
+				dropNotices(OWNER, (notice) => notice.key === `check-${KEY}`, {
+					dir: run.dir,
+					now: at(1),
+				});
+			if (action === "missing")
+				rmSync(join(run.dir, "notices", `${OWNER}.json`));
+			if (action === "transfer") {
+				run.world.issues[ISSUE] = issue(OWNER, OTHER);
+				run.world.sessions[OTHER] = { mtimeMs: NOW };
+				run.state("own", String(ISSUE), "--session", OTHER, "--force");
+				takeNotices(OTHER, { dir: run.dir, now: at(1) });
+			}
+			const time = action === "expired" ? 1440 : 1;
+			assert.deepEqual(run.readWake(time), []);
+			const report = await run.round(at(time + 30));
+			assert.equal(
+				report.eventChecks[0]?.state,
+				action === "expired" ? "expired" : "unavailable",
+			);
+			assert.equal(report.eventChecks[0]?.receivedAt, undefined);
+			assert.ok(
+				report.delivery.notices.every(
+					(notice) => !notice.key.startsWith("event-reminder-"),
+				),
+			);
+		});
+	}
+});
+
+test("old daily dedup and inbox records are readable without inventing a receipt", async (t) => {
+	const run = setup(t);
+	await run.round(at(0));
+	const path = join(run.dir, "notices", `${OWNER}.json`);
+	const notices = run.notices(OWNER);
+	delete notices[0].eventCheckId;
+	writeFileSync(path, JSON.stringify(notices));
+	rmSync(join(run.dir, "event-checks", `${OWNER}.json`));
+	assert.match(run.readWake(1)[0].text, /到了复查时间/);
+	const withinDay = await run.round(at(240));
+	assert.deepEqual(withinDay.wakes, []);
+	assert.deepEqual(withinDay.eventChecks, []);
+	assert.equal((await run.round(at(1440))).wakes.length, 1);
+});
+
+test("a shared event only follows up on receipts for Issues the session still owns", async (t) => {
+	const run = setup(t);
+	run.world.sessions[OTHER] = { mtimeMs: NOW };
+	run.world.issues[5765] = issue(OWNER);
+	run.world.issues[5766] = issue(OTHER);
+	for (const [number, session] of [
+		[5765, OWNER],
+		[5766, OTHER],
+	]) {
+		run.state("own", String(number), "--session", session);
+		openBlocker(KEY, {
+			agent: "main",
+			issue: number,
+			wait: "event",
+			conclusion: "等待样本",
+			checkAt: at(0).toISOString(),
+			dir: run.dir,
+			now: at(0),
+		});
+	}
+	assert.equal((await run.round(at(0))).wakes.length, 2);
+	assert.deepEqual(run.readWake(1)[0].issues, [ISSUE, 5765]);
+	run.world.issues[5765] = issue(OWNER, OTHER);
+	run.state("own", "5765", "--session", OTHER, "--force");
+	const report = await run.round(at(31));
+	assert.deepEqual(
+		report.eventChecks.map(({ session, issue, state }) => [
+			session,
+			issue,
+			state,
+		]),
+		[
+			[OWNER, ISSUE, "received"],
+			[OWNER, 5765, "unavailable"],
+			[OTHER, 5766, "unread"],
+		],
+	);
+	const reminder = run
+		.read(32)
+		.find((notice) => notice.state === "event-reminder");
+	assert.deepEqual(reminder.issues, [ISSUE]);
+	assert.doesNotMatch(reminder.text, /#5765|#5766/);
+});
+
+test("a transferred event notice still follows its original registration", async (t) => {
+	for (const action of ["rescheduled", "resolved before transfer"]) {
+		await t.test(action, async (t) => {
+			const run = setup(t);
+			await run.round(at(0));
+			if (action === "resolved before transfer")
+				updateBlocker(KEY, { dir: run.dir, now: at(1), status: "resolved" });
+			run.state("own", String(ISSUE), "--session", OTHER, "--force");
+			if (action === "rescheduled") run.register(90, 2);
+			assert.deepEqual(takeNotices(OTHER, { dir: run.dir, now: at(3) }), []);
+		});
+	}
+});
+
+test("partial transfer preserves both sessions' own outstanding Issues and the new owner's receipt", async (t) => {
+	const run = setup(t);
+	run.world.sessions[OTHER] = { mtimeMs: NOW };
+	run.world.issues[5765] = issue(OWNER);
+	run.world.issues[5766] = issue(OTHER);
+	for (const [number, session] of [
+		[5765, OWNER],
+		[5766, OTHER],
+	]) {
+		run.state("own", String(number), "--session", session);
+		openBlocker(KEY, {
+			agent: "main",
+			issue: number,
+			wait: "event",
+			conclusion: "等待样本",
+			checkAt: at(0).toISOString(),
+			dir: run.dir,
+			now: at(0),
+		});
+	}
+	await run.round(at(0));
+	run.world.issues[ISSUE] = issue(OWNER, OTHER);
+	run.state("own", String(ISSUE), "--session", OTHER, "--force");
+	const original = run.read(1);
+	assert.deepEqual(
+		original.map((notice) => notice.issues),
+		[[5765]],
+	);
+	assert.doesNotMatch(original[0].text, /#5764/);
+	const successor = takeNotices(OTHER, { dir: run.dir, now: at(1) });
+	assert.deepEqual(successor.flatMap((notice) => notice.issues).sort(), [
+		ISSUE,
+		5766,
+	]);
+	assert.ok(successor.every((notice) => !notice.text.includes("#5765")));
+	const report = await run.round(at(2));
+	assert.deepEqual(
+		report.eventChecks
+			.filter((row) => row.receivedAt)
+			.map(({ session, issue }) => [session, issue]),
+		[
+			[OWNER, 5765],
+			[OTHER, 5766],
+		],
+	);
+});
+
+test("a same-second registration made during patrol survives its old follow-up decision", async (t) => {
+	const run = setup(t);
+	await run.round(at(0));
+	run.readWake(1);
+	run.codex.inQueue = () => {
+		run.register(0);
+		return false;
+	};
+	const report = await run.round(at(31));
+	assert.deepEqual(report.wakes, []);
+	assert.equal(report.eventChecks[0].state, "changed");
+	assert.equal(report.eventChecks[0].remindedAt, undefined);
+});
+
+test("dry-run reports a due reminder without writing or sending it", async (t) => {
+	const run = setup(t);
+	await run.round(at(0));
+	run.readWake(1);
+	const snapshot = () =>
+		readdirSync(run.dir, { recursive: true, withFileTypes: true })
+			.filter((entry) => entry.isFile())
+			.map((entry) => {
+				const path = join(entry.parentPath, entry.name);
+				return [path, readFileSync(path, "utf8")];
+			});
+	const before = snapshot();
+	const report = await patrol({
+		dir: run.dir,
+		github: run.github,
+		codex: run.codex,
+		checkout: "/checkout",
+		diskPath: run.dir,
+		targets: [],
+		now: at(31),
+		wake: true,
+		dryRun: true,
+	});
+	assert.deepEqual(report.wakes, [{ session: OWNER }]);
+	assert.deepEqual(snapshot(), before);
+	assert.deepEqual(run.codex.queued, []);
+	assert.deepEqual(run.messages, []);
+});

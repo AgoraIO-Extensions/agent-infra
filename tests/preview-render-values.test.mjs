@@ -1879,6 +1879,9 @@ test("p1 renders the production Worker placement and gateway capabilities", asyn
 		return {
 			agent: JSON.parse(env.AGENT_INFRA_AGENT_WORKLOAD_PLACEMENT),
 			session: JSON.parse(env.AGENT_INFRA_SESSION_RUNTIME_PLACEMENT),
+			piSession: JSON.parse(env.AGENT_INFRA_PI_SESSION_ECI_PLACEMENT),
+			certificateReconciliationWrites:
+				env.PLATFORM_WORKER_CERTIFICATE_RECONCILIATION_WRITES,
 			nativeMetadataGateway:
 				env.PLATFORM_WORKER_NATIVE_METADATA_GATEWAY_ENABLED,
 		};
@@ -1890,6 +1893,8 @@ test("p1 renders the production Worker placement and gateway capabilities", asyn
 			legacyUnplaced: "retain-until-lifecycle",
 		},
 		session: { architecture: "amd64", compute: "acs" },
+		piSession: { architecture: "amd64", legacyUnplaced: "reject" },
+		certificateReconciliationWrites: "false",
 		nativeMetadataGateway: "true",
 	});
 	assert.deepEqual(workerEnv(preview.documents), workerEnv(production));

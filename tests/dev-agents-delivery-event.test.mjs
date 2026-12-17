@@ -5,6 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { deliveryEvent } from "../scripts/dev-agents/delivery-event.mjs";
+import { openBlocker, takeNotices } from "../scripts/dev-agents/state.mjs";
 import {
 	ASK_ARGS,
 	HOUR,
@@ -462,4 +463,72 @@ test("patrol removes a handed-off Issue even if the local cached owner remains",
 		[[43]],
 	);
 	assert.doesNotMatch(notices[0].text, /#42/);
+});
+
+test("delivery and patrol preserve the scheduled review receipt in either lock order", async (t) => {
+	for (const first of ["delivery", "patrol"]) {
+		await t.test(first, async (t) => {
+			const h = setup(t);
+			const at = (seconds) => new Date(h.now.getTime() + seconds * 1_000);
+			for (const number of [42, 43])
+				h.wait(`issue-dependency-${number}`, number);
+			openBlocker("scheduled-event", {
+				agent: "main",
+				issue: 42,
+				wait: "event",
+				conclusion: "等待样本",
+				checkAt: at(-1).toISOString(),
+				now: at(-1),
+				dir: h.dir,
+			});
+			const read = h.github.issues;
+			if (first === "delivery") {
+				let blockedPatrol;
+				h.github.issues = (numbers) => {
+					blockedPatrol = h.round(at(0));
+					return read(numbers);
+				};
+				assert.equal(h.event().notices, 1);
+				assert.ok((await blockedPatrol).skipped);
+				h.github.issues = read;
+				await h.round(at(1));
+			} else {
+				h.github.issues = (numbers) => {
+					assert.equal(h.event().status, "busy");
+					return read(numbers);
+				};
+				await h.round(at(0));
+				h.github.issues = read;
+				assert.equal(h.event().notices, 0);
+			}
+
+			const unread = h.notices(OWNER);
+			assert.equal(unread.length, 2);
+			const resolved = unread.find((notice) => notice.state === "resolved");
+			const review = unread.find((notice) => notice.state === "check");
+			assert.deepEqual(resolved.issues, [42, 43]);
+			assert.equal(resolved.eventCheckId, undefined);
+			assert.deepEqual(review.issues, [42]);
+			assert.ok(review.eventCheckId);
+			assert.equal(h.wakes(OWNER).length, 1);
+
+			const taken = takeNotices(OWNER, { dir: h.dir, now: at(2) });
+			assert.equal(
+				taken.find((notice) => notice.state === "check").eventCheckId,
+				review.eventCheckId,
+			);
+			const report = await h.round(at(3));
+			assert.deepEqual(
+				report.eventChecks.map(({ issue, state, receivedAt }) => ({
+					issue,
+					state,
+					receivedAt,
+				})),
+				[{ issue: 42, state: "received", receivedAt: at(2).toISOString() }],
+			);
+			assert.deepEqual(h.notices(OWNER), []);
+			assert.deepEqual(report.wakes, []);
+			assert.deepEqual(h.messages, []);
+		});
+	}
 });

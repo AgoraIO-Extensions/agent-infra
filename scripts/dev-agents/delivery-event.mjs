@@ -287,13 +287,13 @@ export function deliveryEvent(
 				);
 				if (JSON.stringify(current) !== JSON.stringify(source)) return null;
 			}
-			return withLock(dir, "owners", complete);
+			return complete();
 		};
 		const result = dryRun
 			? complete()
-			: event.lock
-				? withLock(dir, event.lock, write)
-				: write();
+			: withLock(dir, "owners", () =>
+					event.lock ? withLock(dir, event.lock, write) : write(),
+				);
 		if (!result) return { ...report, status: "unverified" };
 		report.resolved = result.count;
 		report.notices = result.woken.length;

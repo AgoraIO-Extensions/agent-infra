@@ -59,6 +59,8 @@ import {
 	codexSessions,
 	DELIVERY_NOTICE_PREFIX,
 	dropNotices,
+	eventCheckSchedule,
+	eventCheckSessions,
 	LEASE_HOURS,
 	lastTurnAt,
 	lastTurnCwd,
@@ -70,6 +72,7 @@ import {
 	peekNotices,
 	positiveNumber,
 	productionBlockerCanResolve,
+	readEventChecks,
 	readLeases,
 	readOwners,
 	reconcileDeliveryNotice,
@@ -88,6 +91,7 @@ import {
 	waitingWakes,
 	wakeForNotices,
 	withLeases,
+	writeEventCheckNotice,
 } from "./state.mjs";
 
 export { codexHome, codexQueue };
@@ -590,6 +594,7 @@ export function checkWakeups(
 				session,
 				key: record.key,
 				issues: waiting,
+				eventCheck: kind === "event" ? eventCheckSchedule(record) : null,
 				text: passed
 					? deadlineText(record, ask, session, waiting)
 					: `巡检：卡点 ${record.key} 到了复查时间（${what}）。本会话负责的 ${issueList(waiting)} 在等它。核对后：已满足就 \`state.mjs blocker update ${record.key} resolved --conclusion "<结果>"\`；仍在等就按原方式重新登记，并用 \`--check-at <ISO 时间>\` 写下次复查时间。`,
@@ -648,6 +653,109 @@ export function wakeNotices(blockers, unclassified, options) {
 			item.notice.startsWith(DELIVERY_NOTICE_PREFIX),
 		),
 	};
+}
+
+const EVENT_REMINDER_MINUTES = 30;
+
+function eventCheckStatus(
+	check,
+	issue,
+	session,
+	blockers,
+	owners,
+	claims,
+	now,
+) {
+	const blocker = blockers.get(check.key);
+	const schedule = eventCheckSchedule(blocker);
+	if (blocker?.status === "resolved") return "resolved";
+	if (schedule && Date.parse(schedule.checkAt) > Date.parse(check.checkAt))
+		return "rescheduled";
+	if (!blocker) return "unavailable";
+	if (schedule?.registration !== check.registration) return "changed";
+	const claim = claims?.get(issue);
+	if (
+		!blocker.waiting?.includes(issue) ||
+		owners[issue]?.session !== session ||
+		!Object.hasOwn(check.owners, issue) ||
+		check.owners[issue] !== (owners[issue].since ?? null) ||
+		(claim?.complete && claim.claim !== session) ||
+		claim?.open === false ||
+		Date.parse(claim?.claimedAt ?? "") > Date.parse(check.at)
+	)
+		return "unavailable";
+	if (check.received?.[issue]) return "received";
+	if (Date.parse(check.expiresAt) <= now.getTime()) return "expired";
+	return check.pending.includes(issue) ? "unread" : "unavailable";
+}
+
+function eventReviews(blockers, claims, { dir, now, stopped, enabled }) {
+	const byKey = new Map(blockers.map((blocker) => [blocker.key, blocker]));
+	const owners = readOwners({ dir });
+	const reviews = { checks: [], due: [], live: [] };
+	for (const session of eventCheckSessions({ dir })) {
+		for (const check of readEventChecks(session, { dir, now })) {
+			const notice = `event-reminder-${check.id}`;
+			const eligible = [];
+			for (const issue of check.issues) {
+				const state = eventCheckStatus(
+					check,
+					issue,
+					session,
+					byKey,
+					owners,
+					claims,
+					now,
+				);
+				reviews.checks.push({
+					session,
+					key: check.key,
+					issue,
+					state,
+					at: check.at,
+					checkAt: check.checkAt,
+					...(check.received?.[issue]
+						? { receivedAt: check.received[issue] }
+						: {}),
+					...(check.remindedIssues?.includes(issue)
+						? { remindedAt: check.remindedAt }
+						: {}),
+				});
+				if (
+					state !== "received" ||
+					now.getTime() >= Date.parse(check.expiresAt)
+				)
+					continue;
+				reviews.live.push(`${session}|${notice}`);
+				const claim = claims?.get(issue);
+				if (
+					claim?.open === true &&
+					claim.type === "Issue" &&
+					claim.complete &&
+					!claim.error &&
+					claim.claim === session &&
+					now.getTime() - Date.parse(check.received[issue]) >=
+						EVENT_REMINDER_MINUTES * 60_000
+				)
+					eligible.push(issue);
+			}
+			if (
+				enabled &&
+				!check.remindedAt &&
+				eligible.length > 0 &&
+				stopped(session)
+			)
+				reviews.due.push({
+					session,
+					key: check.key,
+					notice,
+					check,
+					issues: eligible,
+					text: `巡检：卡点 ${check.key} 的复查通知已收件，登记仍在等待。本会话负责的 ${issueList(eligible)} 在等它。核对后用 \`state.mjs blocker update ${check.key} resolved --conclusion "<结果>"\` 解除，或重新登记并写下次复查时间。`,
+				});
+		}
+	}
+	return reviews;
 }
 
 // The owner's wake-up at a task's answer deadline: go on with the recommended
@@ -1300,7 +1408,7 @@ const scopeOf = (key) =>
 							? "blocked"
 							: key.startsWith("workdir-")
 								? "workdir"
-								: /^(?:resolved|check|unclassified)-/.test(key)
+								: /^(?:resolved|check|unclassified|event-reminder)-/.test(key)
 									? "wakes"
 									: key;
 
@@ -1586,7 +1694,8 @@ export function wake(
 		if (outcome === true) {
 			for (const id of item.receiptIds ?? [item.id]) woken[id] = utcNow(now);
 			sent.push(item);
-		} else errors.push(`wake ${item.key} → ${item.session}: ${outcome}`);
+		} else if (outcome !== null)
+			errors.push(`wake ${item.key} → ${item.session}: ${outcome}`);
 	}
 	for (const id of Object.keys(woken)) {
 		const at = Date.parse(id.slice(id.lastIndexOf("|") + 1));
@@ -1626,6 +1735,20 @@ export function writeWakeNotices(due, { dir, now, dryRun, liveDelivery = [] }) {
 		dryRun,
 		run: (session, text, item) => {
 			try {
+				if (item.eventCheck) {
+					const written = writeEventCheckNotice(
+						session,
+						{
+							notice: item.notice,
+							check: { key: item.key, at: utcNow(now), ...item.eventCheck },
+							issues: item.issues,
+							text,
+							expiresAt,
+						},
+						{ dir, now },
+					);
+					return written || null;
+				}
 				if (item.notice.startsWith(DELIVERY_NOTICE_PREFIX)) {
 					reconcileDeliveryNotice(session, item.notice, {
 						dir,
@@ -2717,7 +2840,7 @@ export async function patrol({
 	dryRun = false,
 	now = new Date(),
 } = {}) {
-	const release = acquireLock(dir);
+	const release = dryRun ? () => {} : acquireLock(dir);
 	if (!release) return { skipped: "上一轮巡检仍在运行" };
 	try {
 		github ??= await githubAdapter({ dir });
@@ -3118,17 +3241,6 @@ export async function patrol({
 			});
 			outcome.evaluated.push("wakes");
 		}
-		const delivery = deliver(
-			{ ...outcome, kept: timed.live },
-			{
-				dir,
-				now,
-				notify,
-				dryRun,
-				// A lost or blocked session's notices wait for its takeover.
-				reads: (id) => ["active", "idle"].includes(status(id)),
-			},
-		);
 		// With --wake, a stopped owner of a new notice that asks it to act gets
 		// one content-free wake-up, as notify does: its hooks inject the notices
 		// current at its turn, so a wake-up that waited in the queue brings no
@@ -3143,6 +3255,36 @@ export async function patrol({
 				return null;
 			}
 		};
+		const stopped = (id) => {
+			if (
+				!wakeable(id, status) ||
+				snapshot.takingOver?.has(id) ||
+				inTurn(id) !== false
+			)
+				return false;
+			try {
+				return codex.inQueue(id) === false;
+			} catch {
+				return false;
+			}
+		};
+		const reviews = eventReviews(blockers, claims, {
+			dir,
+			now,
+			stopped,
+			enabled: wakeSessions,
+		});
+		const delivery = deliver(
+			{ ...outcome, kept: [...timed.live, ...reviews.live] },
+			{
+				dir,
+				now,
+				notify,
+				dryRun,
+				// A lost or blocked session's notices wait for its takeover.
+				reads: (id) => ["active", "idle"].includes(status(id)),
+			},
+		);
 		const queuedWakes = new Map();
 		const wakeErrors = [];
 		const wakeUp = (session) => {
@@ -3191,8 +3333,38 @@ export async function patrol({
 
 		for (const item of delivery.written ?? [])
 			if (item.wake) toWake.add(item.session);
+		const reminders = [];
+		const reminderSessions = new Set();
+		for (const item of reviews.due) {
+			try {
+				const written =
+					dryRun ||
+					writeEventCheckNotice(
+						item.session,
+						{
+							...item,
+							expiresAt: item.check.expiresAt,
+							followUp: true,
+						},
+						{ dir, now },
+					);
+				if (!written) continue;
+				reminders.push({
+					session: item.session,
+					key: item.notice,
+					issues: item.issues,
+					wake: true,
+				});
+				reminderSessions.add(item.session);
+			} catch (error) {
+				wakeErrors.push(
+					`event reminder ${item.key} → ${item.session}: ${error.message}`,
+				);
+			}
+		}
 		const notices = [
 			...delivery.notices,
+			...reminders,
 			...timedWrites.woken.map(({ session, notice, issues }) => ({
 				session,
 				key: notice,
@@ -3203,7 +3375,18 @@ export async function patrol({
 		// Each session is woken once, after all its notices are written. A dry
 		// run lists the Codex owners it would wake: live, not in a turn and with
 		// no wake-up already in the queue.
-		if (wakeSessions && !dryRun) for (const session of toWake) wakeUp(session);
+		if (wakeSessions && !dryRun) {
+			for (const session of toWake) wakeUp(session);
+			for (const session of reminderSessions)
+				if (
+					!toWake.has(session) &&
+					stopped(session) &&
+					peekNotices(session, { dir, now }).some(
+						(notice) => notice.state === "event-reminder",
+					)
+				)
+					wakeUp(session);
+		}
 		if (wakeSessions && dryRun)
 			for (const { session, wake: wakes } of notices)
 				if (
@@ -3227,6 +3410,13 @@ export async function patrol({
 				}),
 			),
 			resolutions,
+			eventChecks: dryRun
+				? reviews.checks
+				: eventReviews(listBlockers({ dir }), claims, {
+						dir,
+						now,
+						enabled: false,
+					}).checks,
 			cleanup,
 			delivery: { ...delivery, notices },
 			wakes: [...queuedWakes.values()],
@@ -3280,6 +3470,19 @@ export function formatReport(report) {
 	}
 	for (const item of report.resolutions)
 		lines.push(`- 已解决卡点 ${item.key}：${item.conclusion}`);
+	const eventStates = {
+		unread: "待收件",
+		received: "已收件，登记仍待处理",
+		resolved: "已解除",
+		rescheduled: "已更新复查时间",
+		changed: "登记已变更",
+		expired: "已过期",
+		unavailable: "原通知或负责关系已不可用",
+	};
+	for (const item of report.eventChecks ?? [])
+		lines.push(
+			`- #${item.issue} 卡点 ${item.key}（${item.checkAt}） ${eventStates[item.state]}`,
+		);
 	const cleanup = report.cleanup;
 	const targets = (entries) =>
 		entries.length > 0
