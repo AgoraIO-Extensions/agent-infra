@@ -156,14 +156,9 @@ test("pr, issue and blocker wait conditions are resolved by the patrol once met,
 		);
 		for (const key of ["draft-511", "open-511"])
 			assert.equal(run.blocker(key).status, "waiting");
-		const notices = run.notices(OWNER);
-		assert.equal(notices.length, 3);
-		assert.match(notices[0].text, /Issue #520 已关闭/);
-		assert.match(notices[1].text, /PR #57 已合入/);
-		assert.match(notices[2].text, /卡点 relay-511 已解除/);
 		assert.deepEqual(
-			notices.map((item) => item.issues),
-			[[511], [511], [511]],
+			run.notices(OWNER).map((item) => item.text.match(/卡点 (\S+) 已解除/)[1]),
+			["issue-511", "relay-511", "chain-511"],
 		);
 		// One content-free wake-up for the stopped owner.
 		assert.equal(run.codex.queued.length, 1);

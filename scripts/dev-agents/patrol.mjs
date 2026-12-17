@@ -993,6 +993,48 @@ function wakeFinding({ waiting }, owners) {
 	};
 }
 
+// Isolated patrol resolutions retain their existing blocker notice. A delivery
+// notice is shared only when distinct registrations cover different Issues
+// for the same owner, or when a recent shared resolution already exists.
+function groupPatrolResolutions(
+	resolutions,
+	{ blockers = [], owners = {} },
+	now,
+) {
+	const events = new Map();
+	const records = new Map(blockers.map((record) => [record.key, record]));
+	const add = (record, event) => {
+		if (!event) return;
+		for (const issue of record.waiting ?? []) {
+			const session = owners[issue]?.session;
+			if (!session) continue;
+			const key = `${session}|${event}`;
+			const group = events.get(key) ?? { keys: new Set(), issues: new Set() };
+			group.keys.add(record.key);
+			group.issues.add(issue);
+			events.set(key, group);
+		}
+	};
+	for (const record of blockers) {
+		if (
+			record.status === "resolved" &&
+			hoursSince(record.updatedAt, now) <= WAKE_WINDOW_HOURS
+		)
+			add(record, record.resolutionEvent);
+	}
+	for (const { key, resolutionEvent } of resolutions)
+		add(records.get(key), resolutionEvent);
+	const grouped = new Set(
+		[...events.values()]
+			.filter((group) => group.keys.size > 1 && group.issues.size > 1)
+			.flatMap((group) => [...group.keys]),
+	);
+	return resolutions.map(({ resolutionEvent, ...resolution }) => ({
+		...resolution,
+		...(resolutionEvent && grouped.has(resolution.key) && { resolutionEvent }),
+	}));
+}
+
 // evaluate() is pure: it turns one snapshot into findings and blocker
 // resolutions. Each finding names the sessions to notify and whether a human
 // must be told.
@@ -1225,7 +1267,7 @@ export function evaluate(snapshot, now = new Date()) {
 	}
 	return {
 		findings,
-		resolutions,
+		resolutions: groupPatrolResolutions(resolutions, snapshot, now),
 		evaluated: [...evaluated],
 		unsettled,
 		unclassified,
