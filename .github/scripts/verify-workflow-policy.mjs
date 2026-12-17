@@ -378,6 +378,7 @@ const DEPLOY_INPUT_ENV = {
   DEPLOY_HELM_COMMIT: "${{ inputs.helm_commit }}",
   DEPLOY_REVISION: "${{ inputs.revision }}",
   DEPLOY_RESUME: "${{ inputs.resume }}",
+  DEPLOY_BASELINE_CONFIRMATION: "${{ inputs.baseline_confirmation }}",
   KUBERNETES_OIDC_AUDIENCE: "${{ vars.KUBERNETES_OIDC_AUDIENCE }}",
   PRODUCTION_DEPLOY_IDENTITY: "${{ vars.PRODUCTION_DEPLOY_IDENTITY }}",
 };
@@ -692,7 +693,8 @@ function validateDeployProduction(errors, workflows) {
     isDeepStrictEqual(job?.steps, DEPLOY_STEPS[phase]);
   if (deploy?.name !== "Deploy production" ||
       Object.keys(deploy?.on ?? {}).join() !== "workflow_dispatch" ||
-      Object.keys(inputs).sort().join() !== "command,helm_commit,receiver_isolation_checkpoint,resume,revision,sdk_session_write_phase,version" ||
+      Object.keys(inputs).sort().join() !== "baseline_confirmation,command,helm_commit,receiver_isolation_checkpoint,resume,revision,sdk_session_write_phase,version" ||
+      !(inputs.baseline_confirmation?.type === "string" && inputs.baseline_confirmation.required === false && inputs.baseline_confirmation.default === "") ||
       !(inputs.receiver_isolation_checkpoint?.type === "string" && inputs.receiver_isolation_checkpoint.required === false && inputs.receiver_isolation_checkpoint.default === "") ||
       !(inputs.sdk_session_write_phase?.type === "choice" && inputs.sdk_session_write_phase.required === false &&
         inputs.sdk_session_write_phase.default === "unchanged" &&
