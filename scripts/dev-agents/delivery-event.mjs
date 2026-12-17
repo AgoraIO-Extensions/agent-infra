@@ -12,9 +12,11 @@ import {
 	writeWakeNotices,
 } from "./patrol.mjs";
 import {
+	blockerResolutionEvent,
 	builtinBlocker,
 	listBlockers,
 	markBlocked,
+	ordinaryDeliveryBlocker,
 	peekNotices,
 	positiveNumber,
 	readLeases,
@@ -31,16 +33,10 @@ import {
 } from "./state.mjs";
 
 const REPO_URL = `https://github.com/${REPOSITORY}`;
-const ordinary = (record) =>
-	record &&
-	!builtinBlocker(record.key) &&
-	!/^(?:human|deploy)-/.test(record.key) &&
-	!record.ask &&
-	["pr", "issue", "blocker"].includes(record.wait?.kind);
-
 function waitsForPull(record, number) {
 	const matches = record.wait?.kind === "pr" && record.wait.pr === number;
-	if (!builtinBlocker(record.key)) return ordinary(record) && matches;
+	if (!builtinBlocker(record.key))
+		return ordinaryDeliveryBlocker(record) && matches;
 	// A built-in PR wait normally has no explicit condition. A contradictory
 	// legacy record cannot be routed by the key alone.
 	return (
@@ -75,20 +71,13 @@ function parseEvent(kind, target) {
 		)
 			return null;
 		return {
-			id: `blocker:${target}`,
 			lock: `blocker-${target}`,
 			sourceBlocker: target,
 			matches: (record) =>
-				ordinary(record) &&
+				ordinaryDeliveryBlocker(record) &&
 				record.wait.kind === "blocker" &&
 				record.wait.key === target,
-			verified: ({ blockers }) =>
-				blockers.some(
-					(record) =>
-						record.key === target &&
-						ordinary(record) &&
-						record.status === "resolved",
-				),
+
 			conclusion: `卡点 ${target} 已解除`,
 		};
 	}
@@ -103,7 +92,7 @@ function parseEvent(kind, target) {
 			id: `issue:${number}`,
 			sourceIssue: number,
 			matches: (record) =>
-				ordinary(record) &&
+				ordinaryDeliveryBlocker(record) &&
 				record.wait.kind === "issue" &&
 				record.wait.issue === number,
 			verified: ({ claims }) => {
@@ -161,9 +150,16 @@ export function deliveryEvent(
 		const blockers = listBlockers({ dir });
 		const contenders = blockers.filter(matches);
 		if (!contenders.length) return report;
+		const source = blockers.find(
+			(record) => record.key === event.sourceBlocker,
+		);
+		const eventId = event.sourceBlocker
+			? blockerResolutionEvent(source)
+			: event.id;
+		if (!eventId) return { ...report, status: "unverified" };
 		const prior = blockers.filter(
 			(record) =>
-				record.status === "resolved" && record.resolutionEvent === event.id,
+				record.status === "resolved" && record.resolutionEvent === eventId,
 		);
 		const local = readOwners({ dir });
 		const waiters = [
@@ -173,10 +169,7 @@ export function deliveryEvent(
 		];
 		if (!waiters.some((issue) => local[issue]?.session)) return report;
 
-		const source = blockers.find(
-			(record) => record.key === event.sourceBlocker,
-		);
-		if (!event.sourceIssue && !event.verified({ github, blockers }))
+		if (!event.sourceIssue && event.verified && !event.verified({ github }))
 			return { ...report, status: "unverified" };
 		const numbers = [
 			...(event.sourceIssue ? [event.sourceIssue] : []),
@@ -229,7 +222,7 @@ export function deliveryEvent(
 				const update = {
 					status: "resolved",
 					conclusion: event.conclusion,
-					resolutionEvent: event.id,
+					resolutionEvent: eventId,
 				};
 				const resolved = dryRun
 					? { ...record, ...update, updatedAt: utcNow(now) }

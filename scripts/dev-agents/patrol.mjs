@@ -51,6 +51,7 @@ import {
 	applyOwners,
 	askProblems,
 	blockerExpired,
+	blockerResolutionEvent,
 	builtinBlocker,
 	CHECK_HOURS,
 	codexHome,
@@ -1107,7 +1108,7 @@ function wakeFinding({ waiting }, owners) {
 // recent grouped resolutions eligible when another matching wait resolves.
 function groupPatrolResolutions(
 	resolutions,
-	{ blockers = [], owners = {} },
+	{ blockers = [], owners = {}, issueRead },
 	now,
 ) {
 	const events = new Map();
@@ -1137,10 +1138,23 @@ function groupPatrolResolutions(
 			.filter((group) => group.size > 1)
 			.flatMap((group) => [...group]),
 	);
-	return resolutions.map(({ resolutionEvent, ...resolution }) => ({
-		...resolution,
-		...(resolutionEvent && grouped.has(resolution.key) && { resolutionEvent }),
-	}));
+	return resolutions.map(({ resolutionEvent, ...resolution }) => {
+		const verifiedBlockerWait =
+			resolutionEvent?.startsWith("blocker:") &&
+			records.get(resolution.key)?.waiting?.some((issue) => {
+				const read = issueRead?.(issue);
+				return (
+					read?.open && read.complete && read.claim === owners[issue]?.session
+				);
+			});
+		return {
+			...resolution,
+			...(resolutionEvent &&
+			(grouped.has(resolution.key) || verifiedBlockerWait)
+				? { resolutionEvent }
+				: {}),
+		};
+	});
 }
 
 // evaluate() is pure: it turns one snapshot into findings and blocker
@@ -1206,8 +1220,7 @@ export function evaluate(snapshot, now = new Date()) {
 		if (wait?.kind === "issue") resolutionEvent = `issue:${wait.issue}`;
 		else if (wait?.kind === "blocker") {
 			const upstream = snapshot.blockers?.find((item) => item.key === wait.key);
-			if (["issue", "pr", "blocker"].includes(upstream?.wait?.kind))
-				resolutionEvent = `blocker:${wait.key}`;
+			resolutionEvent = blockerResolutionEvent(upstream);
 		} else if (/^巡检：PR(?: #\d+)? 已 MERGED$/.test(conclusion)) {
 			const pr = wait?.pr ?? pullNumber(record.key);
 			if (pr) resolutionEvent = `pr:${pr}`;
@@ -3260,24 +3273,37 @@ export async function patrol({
 		// A blocker declared again since it was read keeps its new condition:
 		// this round's result was about the old one. The report lists only the
 		// resolutions written.
+		const writeResolution = (item) => {
+			const write = () =>
+				updateBlocker(item.key, {
+					status: "resolved",
+					conclusion: item.conclusion,
+					resolutionEvent: item.resolutionEvent,
+					expect: {
+						updatedAt: item.updatedAt,
+						wait: item.wait,
+						registration: item.registration,
+					},
+					successStartedAt: item.successStartedAt,
+					dir,
+					now,
+				}) !== null;
+			const upstreamKey = item.wait?.kind === "blocker" && item.wait.key;
+			const upstream = snapshot.blockers?.find(
+				(record) => record.key === upstreamKey,
+			);
+			const event = blockerResolutionEvent(upstream);
+			if (!event) return write();
+			return withLock(dir, `blocker-${upstreamKey}`, () => {
+				const current = listBlockers({ dir }).find(
+					(record) => record.key === upstreamKey,
+				);
+				return blockerResolutionEvent(current) === event && write();
+			});
+		};
 		const resolutions = dryRun
 			? outcome.resolutions
-			: outcome.resolutions.filter(
-					(item) =>
-						updateBlocker(item.key, {
-							status: "resolved",
-							conclusion: item.conclusion,
-							resolutionEvent: item.resolutionEvent,
-							expect: {
-								updatedAt: item.updatedAt,
-								wait: item.wait,
-								registration: item.registration,
-							},
-							successStartedAt: item.successStartedAt,
-							dir,
-							now,
-						}) !== null,
-				);
+			: outcome.resolutions.filter(writeResolution);
 		// Blockers are re-read so resolutions made in this round, and those a
 		// session recorded since the last round, both reach their waiters. A dry
 		// run did not write this round's resolutions, so they are overlaid.

@@ -11,6 +11,7 @@ import {
 	own,
 	peekNotices,
 	takeNotices,
+	updateBlocker,
 } from "../scripts/dev-agents/state.mjs";
 import {
 	ASK_ARGS,
@@ -814,4 +815,161 @@ test("a same-second registration made before patrol writes keeps its new registr
 		[[42, 43]],
 	);
 	assert.equal(h.wakes(OWNER).length, 1);
+});
+
+test("re-registering an upstream blocker permits one notification for its next resolution", async (t) => {
+	for (const [first, second] of [
+		["delivery", "patrol"],
+		["patrol", "delivery"],
+		["delivery", "delivery"],
+	]) {
+		await t.test(`${first} then ${second}`, async (t) => {
+			const h = setup(t);
+			const time = (seconds) => new Date(h.now.getTime() + seconds * 1_000);
+			const from = (key, issueNumber, wait, seconds) =>
+				openBlocker(key, {
+					agent: "main",
+					issue: issueNumber,
+					wait,
+					dir: h.dir,
+					now: time(seconds),
+				});
+			const seed = (sourceIssue, seconds) => {
+				from("upstream", 43, `issue:${sourceIssue}`, seconds);
+				from("dependent", 42, "blocker:upstream", seconds);
+				updateBlocker("upstream", {
+					status: "resolved",
+					dir: h.dir,
+					now: time(seconds + 1),
+				});
+			};
+			const event = (seconds) =>
+				h.event("blocker-resolved", "upstream", { now: time(seconds) });
+			const resolve = async (channel, seconds) => {
+				if (channel === "delivery") assert.equal(event(seconds).notices, 1);
+				else await h.round(time(seconds));
+				assert.equal(event(seconds).notices, 0);
+			};
+			seed(41, 0);
+			await resolve(first, 2);
+			const firstItem = h.codex.queued.shift();
+			assert.ok(
+				consumeWake(OWNER, firstItem.message, { dir: h.dir, now: time(3) }),
+			);
+			const read = takeNotices(OWNER, { dir: h.dir, now: time(3) }).filter(
+				(item) => item.issues.includes(42),
+			);
+			assert.deepEqual(
+				read.map((item) => item.issues),
+				[[42]],
+			);
+			takeNotices(OWNER, { dir: h.dir, now: time(4), ending: true });
+
+			seed(44, 60);
+			await resolve(second, 62);
+			await h.round(time(63));
+			const unread = h
+				.notices(OWNER)
+				.filter(
+					(item) => item.state === "resolved" && item.issues.includes(42),
+				);
+			assert.deepEqual(
+				unread.map((item) => item.issues),
+				[[42]],
+			);
+			assert.notEqual(unread[0].key, read[0].key);
+			assert.equal(h.wakes(OWNER).length, 1);
+		});
+	}
+});
+
+test("a legacy upstream uses one resolution identity across both delivery paths", async (t) => {
+	const h = setup(t);
+	const at = (seconds) => new Date(h.now.getTime() + seconds * 1_000);
+	h.world.issues[43] = {
+		...issue(OWNER),
+		comments: undefined,
+		error: "claim read failed",
+	};
+	h.wait("upstream", 43);
+	h.wait("first", 42, "blocker:upstream");
+	h.wait("shared", 42, "blocker:upstream");
+	h.wait("shared", 43, "blocker:upstream");
+	updateBlocker("upstream", { status: "resolved", dir: h.dir, now: at(0) });
+	const upstream = h.blocker("upstream");
+	delete upstream.registration;
+	writeFileSync(
+		join(h.dir, "blockers", "upstream.json"),
+		JSON.stringify(upstream),
+	);
+	const event = (seconds) =>
+		h.event("blocker-resolved", "upstream", { now: at(seconds) });
+	assert.equal(event(1).notices, 1);
+	const first = h.notices(OWNER).find((item) => item.issues.includes(42));
+	assert.deepEqual(first.issues, [42]);
+	h.world.issues[43] = issue(OWNER);
+	await h.round(at(2));
+	const combined = h.notices(OWNER).find((item) => item.issues.includes(42));
+	assert.equal(combined.key, first.key);
+	assert.deepEqual(combined.issues, [42, 43]);
+	assert.equal(event(3).notices, 0);
+	assert.equal(h.wakes(OWNER).length, 1);
+});
+
+test("unread notifications from two upstream registrations stay separate", (t) => {
+	const h = setup(t);
+	const at = (seconds) => new Date(h.now.getTime() + seconds * 1_000);
+	for (const [seconds, sourceIssue] of [
+		[0, 41],
+		[60, 44],
+	]) {
+		openBlocker("upstream", {
+			agent: "main",
+			issue: 43,
+			wait: `issue:${sourceIssue}`,
+			dir: h.dir,
+			now: at(seconds),
+		});
+		openBlocker("dependent", {
+			agent: "main",
+			issue: 42,
+			wait: "blocker:upstream",
+			dir: h.dir,
+			now: at(seconds),
+		});
+		updateBlocker("upstream", {
+			status: "resolved",
+			dir: h.dir,
+			now: at(seconds + 1),
+		});
+		assert.equal(
+			h.event("blocker-resolved", "upstream", { now: at(seconds + 2) }).notices,
+			1,
+		);
+	}
+	const unread = takeNotices(OWNER, { dir: h.dir, now: at(63) });
+	assert.deepEqual(
+		unread.map((item) => item.issues),
+		[[42], [42]],
+	);
+	assert.notEqual(unread[0].key, unread[1].key);
+	assert.ok(unread.every((item) => item.text.includes("卡点 upstream 已解除")));
+	assert.equal(h.wakes(OWNER).length, 1);
+});
+
+test("patrol defers if the source registration changes before it writes", async (t) => {
+	const h = setup(t);
+	h.wait("upstream", 43);
+	h.wait("dependent", 42, "blocker:upstream");
+	updateBlocker("upstream", { status: "resolved", dir: h.dir, now: h.now });
+	h.codex.turnCwd = () => {
+		h.wait("upstream", 43, "issue:44");
+		return null;
+	};
+	await h.round(h.now);
+	assert.equal(h.blocker("dependent").status, "waiting");
+	assert.deepEqual(
+		h.notices(OWNER).filter((item) => item.issues.includes(42)),
+		[],
+	);
 });

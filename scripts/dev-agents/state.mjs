@@ -1677,13 +1677,34 @@ export function writeEventCheckNotice(
 	);
 }
 
+export function ordinaryDeliveryBlocker(record) {
+	return Boolean(
+		record &&
+			!builtinBlocker(record.key) &&
+			!/^(?:human|deploy)-/.test(record.key) &&
+			!record.ask &&
+			["pr", "issue", "blocker"].includes(record.wait?.kind),
+	);
+}
+
+export function blockerResolutionEvent(record) {
+	if (!ordinaryDeliveryBlocker(record) || record.status !== "resolved")
+		return null;
+	// Old state lacks a registration token. Its recorded declaration and
+	// resolution timestamps give both delivery paths the same fallback.
+	const registration = record.registration
+		? [record.registration]
+		: [record.claimedAt, record.updatedAt, record.wait];
+	const identity = createHash("sha256")
+		.update(JSON.stringify(registration))
+		.digest("hex");
+	return `blocker:${record.key}:${identity}`;
+}
+
 export const DELIVERY_NOTICE_PREFIX = "resolved-delivery:";
 
 function deliveryNoticeText(key, issues) {
-	const event = key.slice(DELIVERY_NOTICE_PREFIX.length);
-	const at = event.indexOf(":");
-	const kind = event.slice(0, at);
-	const target = event.slice(at + 1);
+	const [kind, target] = key.slice(DELIVERY_NOTICE_PREFIX.length).split(":");
 	const conclusion = {
 		issue: `Issue #${target} 已关闭`,
 		pr: `PR #${target} 已合入`,
