@@ -6,7 +6,10 @@ const baseline = { uid, version: "500", content: digest, hasAnnotations: true };
 const results = { ...baseline, version: "400" };
 const snapshot = {
 	installationId: "fixture",
-	adoption: { revision: 176 },
+	adoption: {
+		revision: 176,
+		sourceSha: "9bd93116ca254e8368b7b343166cfc07552f4eb5",
+	},
 	clusterUid: uid,
 	namespaceUid: uid,
 	historyNamespaceUid: uid,

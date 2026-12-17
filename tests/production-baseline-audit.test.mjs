@@ -50,11 +50,20 @@ test("native ACK audit evidence uses GetClusterAuditProject, retained SLS pages 
 			};
 		if (args[1] === "LookupEvents")
 			return { Events: [], RequestId: "management-query" };
-		if (args[1] === "get-logs-v2")
+		if (args[1] === "get-logs-v2") {
+			assert.match(
+				args[args.indexOf("--query") + 1],
+				/requestURI: "agent-infra-deployer"/u,
+			);
+			assert.match(
+				args[args.indexOf("--query") + 1],
+				/verb: deletecollection/u,
+			);
 			return {
 				meta: { count: 1, progress: "Complete" },
 				data: [event],
 			};
+		}
 		throw new Error(args.join(" "));
 	};
 	const result = readProductionBaselineAudit(query, target, from, through);

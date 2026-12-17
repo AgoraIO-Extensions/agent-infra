@@ -86,12 +86,19 @@ export function readProductionBaselineAudit(query: CloudQuery, target: AuditTarg
 		"ACK audit retention or Logstore continuity unavailable");
 	for (const resource of [target.cluster, audit.sls_project_name, logstore])
 		managementEvents(query, target, resource, from, through);
-	const scope = [`objectRef.resource: namespaces`, ...trackedNamespaces.map(namespace => `objectRef.namespace: "${namespace}"`)].join(" or ");
+	// Retain mutations whose initial event carries the route but no objectRef.
+	const scope = [
+		"objectRef.resource: namespaces", "requestURI:/api/v1/secrets*", 'requestURI: "/api/v1/namespaces"',
+		...trackedNamespaces.flatMap(namespace => [
+			`objectRef.namespace: "${namespace}"`,
+			`requestURI: "${namespace}"`,
+		]),
+	].join(" or ");
 	const events: AuditEvent[] = [];
 	const seen = new Set<string>();
 	for (let page = 0; page < maxPages; page++) {
 		const response = query(["sls", "get-logs-v2", ...location, "--from", String(lower), "--to", String(upper),
-			"--query", `((${scope}) and (verb: create or verb: update or verb: patch or verb: delete or verb: deletecollection)) or ((objectRef.resource: namespaces or objectRef.name: production-secret-baseline) and verb: get)`,
+			"--query", `((${scope}) and (verb: create or verb: update or verb: patch or verb: delete or verb: deletecollection)) or ((objectRef.resource: namespaces or objectRef.name: production-secret-baseline or requestURI: "production-secret-baseline") and verb: get)`,
 			"--line", "100", "--offset", String(page * 100), "--reverse", "false"]);
 		assert(response?.meta?.progress === "Complete" && Array.isArray(response.data) &&
 			response.meta.count === response.data.length && response.data.length <= 100, "ACK audit query incomplete");

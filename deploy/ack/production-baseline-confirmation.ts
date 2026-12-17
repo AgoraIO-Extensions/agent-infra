@@ -86,8 +86,9 @@ export function baselineObject(value: any): BaselineObject {
 }
 
 function isMutation(event: AuditEvent) {
+	const dryRun = new URL(event.requestURI, inClusterKubernetesServer).searchParams.getAll("dryRun");
 	return ["create", "delete", "deletecollection", "update", "patch"].includes(event.verb) &&
-		!new URL(event.requestURI, inClusterKubernetesServer).searchParams.has("dryRun");
+		!(dryRun.length === 1 && dryRun[0] === "All");
 }
 
 function completed(event: AuditEvent, code?: number) {
@@ -121,6 +122,67 @@ function sameObject(event: AuditEvent, namespace: string | undefined, name: stri
 	return path === `${object}/${name}` || (event.verb === "create" && path === object);
 }
 
+function mayAffectObject(event: AuditEvent, namespace: string | undefined, name: string, resource = "secrets") {
+	const reference = event.objectRef;
+	if (reference?.resource === resource && (reference.namespace || undefined) === namespace && reference.name === name)
+		return true;
+	const uri = new URL(event.requestURI, inClusterKubernetesServer);
+	const path = decodeURIComponent(uri.pathname).replace(/\/+$/u, "");
+	const collection = namespace ? `/api/v1/namespaces/${namespace}/${resource}` : `/api/v1/${resource}`;
+	const object = `${collection}/${name}`;
+	if (path === object || (resource === "namespaces"
+		? [`${object}/status`, `${object}/finalize`].includes(path)
+		: path.startsWith(`${object}/`))) return true;
+	if (path === collection && event.verb === "create")
+		return !reference?.name || reference.resource !== resource || (reference.namespace || undefined) !== namespace;
+	if (event.verb !== "deletecollection" || (path !== collection && path !== `/api/v1/${resource}`)) return false;
+	const selectors = uri.searchParams.getAll("fieldSelector");
+	const selector = selectors.length === 1 && /^metadata\.name(==|!=|=)([a-z0-9.-]+)$/u.exec(selectors[0]!);
+	return !selector || (selector[1] === "!=" ? selector[2] !== name : selector[2] === name);
+}
+
+// Kubernetes emits only the stages selected by the audit policy. Treat the
+// fields omitted from an early stage as unknown and check every retained stage.
+function mutationTerminal(group: AuditEvent[]) {
+	const terminal = group.find(event => completed(event));
+	if (!terminal || group.filter(event => completed(event)).length !== 1) return;
+	const fields = ["resource", "namespace", "name", "uid"] as const;
+	const stages = ["RequestReceived", "ResponseStarted", "ResponseComplete"];
+	const seen = new Set<string>();
+	for (const event of [...group].sort((left, right) => stages.indexOf(left.stage) - stages.indexOf(right.stage))) {
+		const received = Date.parse(event.requestReceivedTimestamp);
+		const time = Date.parse(event.stageTimestamp);
+		const earlier = stages.slice(0, stages.indexOf(event.stage));
+		if (!stages.includes(event.stage) || seen.has(event.stage) ||
+			!(received <= time && time <= Date.parse(terminal.stageTimestamp)) ||
+			!group.every(stage => !earlier.includes(stage.stage) || Date.parse(stage.stageTimestamp) <= time) ||
+			event.requestReceivedTimestamp !== terminal.requestReceivedTimestamp ||
+			event.requestURI !== terminal.requestURI || event.verb !== terminal.verb ||
+			!isDeepStrictEqual(event.user, terminal.user) ||
+			!isDeepStrictEqual(event.impersonatedUser, terminal.impersonatedUser) ||
+			(event.responseStatus?.code !== undefined && event.responseStatus.code !== terminal.responseStatus!.code) ||
+			fields.some(field => event.objectRef?.[field] && group.some(other =>
+				other.objectRef?.[field] && event.objectRef?.[field] !== other.objectRef?.[field])))
+			return;
+		seen.add(event.stage);
+	}
+	return terminal;
+}
+
+function auditTerminals(events: AuditEvent[], relevant: AuditEvent[]) {
+	const groups = new Map(relevant.map(event => [event.auditID, [] as AuditEvent[]]));
+	for (const event of events) groups.get(event.auditID)?.push(event);
+	return new Map([...groups].map(([id, group]) => [id, mutationTerminal(group)]));
+}
+
+function requestMayAffectObject(event: AuditEvent, terminal: AuditEvent | undefined,
+	namespace: string | undefined, name: string, resource = "secrets") {
+	// A create URI names the collection. A consistent terminal event can
+	// establish the exact name that the initial stage did not carry.
+	const target = event.verb === "create" && !event.objectRef?.name && terminal?.objectRef?.name ? terminal : event;
+	return mayAffectObject(target, namespace, name, resource);
+}
+
 function namedRunAudit(events: AuditEvent[], run: number, from: string, to: string, source?: { uid: string; namespace: string }) {
 	const logName = `deploy-log-${run}-1-apply`;
 	const log = events.filter(event => ["agent-infra-deploy-logs", "agent-infra-deployer"].some(ns => sameObject(event, ns, logName)) &&
@@ -150,9 +212,14 @@ export function proveHistoricalBaseline(events: AuditEvent[], snapshot: Baseline
 	const successfulRunEnd = historicalApplySteps.get(49325066018)![1];
 	const anchor = namedRunAudit(events, historicalProductionBaseline.run, successfulRunStart, successfulRunEnd, sources.get(historicalProductionBaseline.run));
 	const relevant = events.filter(isMutation);
-	const liveWrites = relevant.filter(event => event.objectRef?.resource === "secrets" &&
-		event.objectRef.name?.startsWith("sh.helm.release.v1.agent-infra.v") &&
-		event.requestURI.startsWith("/api/v1/namespaces/"));
+	const terminals = auditTerminals(events, relevant);
+	const hasTerminal = (event: AuditEvent) => !!terminals.get(event.auditID);
+	const unsettledOrAfterAnchor = (event: AuditEvent) => !hasTerminal(event) ||
+		Date.parse(terminals.get(event.auditID)!.stageTimestamp) > Date.parse(successfulRunEnd);
+	const liveWrites = relevant.filter(event => requestMayAffectObject(event, terminals.get(event.auditID), snapshot.historyNamespace, snapshot.helm.name) ||
+		(event.objectRef?.resource === "secrets" && event.objectRef.name?.startsWith("sh.helm.release.v1.agent-infra.v")) ||
+		/^\/api\/v1\/namespaces\/[^/]+\/secrets\/sh\.helm\.release\.v1\.agent-infra\.v[0-9]+$/u.test(
+			new URL(event.requestURI, inClusterKubernetesServer).pathname));
 	const helm = liveWrites.filter(event => sameObject(event, snapshot.historyNamespace, snapshot.helm.name));
 	const successful = helm.filter(event => completed(event) && productionActor(event) &&
 		anchor(event) && between(event, successfulRunStart, successfulRunEnd));
@@ -161,7 +228,7 @@ export function proveHistoricalBaseline(events: AuditEvent[], snapshot: Baseline
 		successful.some(event => event.objectRef?.uid === snapshot.helm.uid &&
 			event.objectRef?.resourceVersion === snapshot.helm.version && event.responseStatus!.code >= 200 && event.responseStatus!.code < 300),
 		"original successful Apply is not bound to the installed Helm object");
-	assert(liveWrites.every(event => Date.parse(event.stageTimestamp) <= Date.parse(successfulRunEnd)),
+	assert(!liveWrites.some(unsettledOrAfterAnchor),
 		"Helm history changed after the original Apply");
 	assert(!relevant.some(event => event.verb === "deletecollection" &&
 		new URL(event.requestURI, inClusterKubernetesServer).pathname === `/api/v1/namespaces/${snapshot.historyNamespace}/secrets` &&
@@ -172,17 +239,13 @@ export function proveHistoricalBaseline(events: AuditEvent[], snapshot: Baseline
 			completed(event, 200) && event.objectRef?.uid === uid && anchor(event) &&
 			(name !== "agent-infra" || event.installationId === snapshot.installationId) &&
 			between(event, successfulRunStart, successfulRunEnd)), "original production namespace UID unbound");
-		const changes = relevant.filter(event => sameObject(event, undefined, name, "namespaces"));
+		const changes = relevant.filter(event => requestMayAffectObject(event, terminals.get(event.auditID), undefined, name, "namespaces"));
 		assert(changes.every(event => event.objectRef?.uid === uid && !["create", "delete", "deletecollection"].includes(event.verb) &&
+			sameObject(event, undefined, name, "namespaces") &&
 			(name !== "agent-infra" || event.installationId === snapshot.installationId)),
 			"production namespace identity changed");
 	}
 	const ingressWriters = new Set(["jobs", "cronjobs", "deployments", "statefulsets", "configmaps", "pods"]);
-	const hasTerminal = (event: AuditEvent) => events.some(terminal => completed(terminal) &&
-		terminal.auditID === event.auditID && terminal.requestURI === event.requestURI &&
-		terminal.verb === event.verb && terminal.user.username === event.user.username &&
-		terminal.requestReceivedTimestamp === event.requestReceivedTimestamp &&
-		Date.parse(terminal.stageTimestamp) >= Date.parse(event.stageTimestamp));
 	const firstOldApply = Date.parse(historicalBaselineApplies[0][1]);
 	assert(!relevant.some(event => (anchor(event) || authenticatedRun(event, historicalProductionBaseline.run)) && !hasTerminal(event)),
 		"successful anchor contains an unresolved request");
@@ -235,11 +298,11 @@ export function proveHistoricalBaseline(events: AuditEvent[], snapshot: Baseline
 	});
 	assert(relevant.every(event => !afterAnchor(event) || !productionActor(event) ||
 		seen.has(event.auditID) || event.auditID === consumed || ownDiagnostics(event)), "unexplained production-side mutation after the anchor");
-	const resultWrites = relevant.filter(event => sameObject(event, "agent-infra-deployer", "production-preflight-results") &&
-		afterAnchor(event));
+	const resultWrites = relevant.filter(event => requestMayAffectObject(event, terminals.get(event.auditID), "agent-infra-deployer", "production-preflight-results") &&
+		unsettledOrAfterAnchor(event));
 	assert(resultWrites.every(event => seen.has(event.auditID) && hasTerminal(event)) &&
-		!relevant.some(event => sameObject(event, "agent-infra-deployer", "production-secret-baseline") &&
-			afterAnchor(event) && event.auditID !== consumed),
+		!relevant.some(event => requestMayAffectObject(event, terminals.get(event.auditID), "agent-infra-deployer", "production-secret-baseline") &&
+			unsettledOrAfterAnchor(event) && (event.auditID !== consumed || !hasTerminal(event))),
 		"protected result or secret baseline has an additional write");
 	const latestSuccessfulResult = lastResult.findLast(event => completed(event, 200)) ??
 		relevant.filter(event => sameObject(event, "agent-infra-deployer", "production-preflight-results") &&
@@ -319,31 +382,41 @@ export async function confirmBaselineAuditRead(env: NodeJS.ProcessEnv,
 }
 
 export function readBaselineConsumption(events: AuditEvent[], original: BaselineObject, marker: string, managerHash: string,
-	live?: BaselineObject, window?: { start: string; end: string }) {
-	const manager = (event: AuditEvent) => new URL(event.requestURI, inClusterKubernetesServer).searchParams.get("fieldManager");
-	const mutations = events.filter(event => sameObject(event, "agent-infra-deployer", "production-secret-baseline") &&
+	live?: BaselineObject, window?: { start: string; end: string; frozenAt?: string }) {
+	const manager = (event: AuditEvent) => {
+		const values = new URL(event.requestURI, inClusterKubernetesServer).searchParams.getAll("fieldManager");
+		return values.length === 1 ? values[0] : undefined;
+	};
+	const possible = events.filter(event => mayAffectObject(event, "agent-infra-deployer", "production-secret-baseline") &&
 		isMutation(event));
-	const claims = mutations.filter(event => event.verb === "patch" && productionActor(event) &&
-		completed(event) && event.objectRef?.uid === original.uid &&
-		manager(event)?.startsWith("production-baseline-5758-") && baselineDigest(manager(event)) === managerHash);
-	if (claims.length !== 1) return { state: "unknown" as const, marker };
-	const claim = claims[0];
+	const terminals = auditTerminals(events, possible);
+	const mutations = possible.filter(event => requestMayAffectObject(event, terminals.get(event.auditID),
+		"agent-infra-deployer", "production-secret-baseline"));
+	const affected = new Set(mutations.map(event => event.auditID));
+	const claimIds = new Set(mutations.filter(event => event.verb === "patch" && productionActor(event) &&
+		manager(event)?.startsWith("production-baseline-5758-") && baselineDigest(manager(event)) === managerHash)
+		.map(event => event.auditID));
+	const claim = claimIds.size === 1 ? terminals.get([...claimIds][0]!) : undefined;
+	if (!claim || !sameObject(claim, "agent-infra-deployer", "production-secret-baseline") ||
+		claim.objectRef?.uid !== original.uid) return { state: "unknown" as const, marker };
 	if (window && !(Date.parse(window.start) <= Date.parse(claim.requestReceivedTimestamp) &&
 		Date.parse(claim.requestReceivedTimestamp) <= Date.parse(window.end))) return { state: "unknown" as const, marker };
 	const version = claim.objectRef?.resourceVersion ?? "";
 	if (completed(claim, 200) && /^[1-9][0-9]*$/u.test(version) && version !== original.version &&
-		!(live?.uid === original.uid && live.version === version && (live.marker !== marker || live.content !== original.content)))
+		!(live?.uid === original.uid && (live.version === original.version ||
+			live.version === version && (live.marker !== marker || live.content !== original.content))))
 		return { state: "consumed" as const, marker, auditId: claim.auditID };
 	if ([409, 422].includes(claim.responseStatus!.code) && isDeepStrictEqual(live, original) &&
-		mutations.every(event => {
-			const matching = mutations.filter(terminal => completed(terminal) && terminal.auditID === event.auditID &&
-				terminal.requestURI === event.requestURI && terminal.verb === event.verb &&
-				isDeepStrictEqual(terminal.user, event.user) && isDeepStrictEqual(terminal.impersonatedUser, event.impersonatedUser) &&
-				terminal.requestReceivedTimestamp === event.requestReceivedTimestamp &&
-				Date.parse(terminal.stageTimestamp) >= Date.parse(event.stageTimestamp));
-			const terminal = matching[0];
-			return matching.length === 1 && (Date.parse(terminal.stageTimestamp) < Date.parse(claim.requestReceivedTimestamp) ||
-				(terminal.objectRef?.uid === original.uid && [403, 404, 409, 422].includes(terminal.responseStatus!.code)));
+		[...affected].every(id => {
+			const terminal = terminals.get(id);
+			if (!terminal) return false;
+			const code = terminal.responseStatus!.code;
+			if ([403, 404, 409, 422].includes(code)) return true;
+			if (code < 200 || code >= 300 || code === 202) return false;
+			const finishedBefore = Date.parse(terminal.stageTimestamp) < Date.parse(claim.requestReceivedTimestamp);
+			return finishedBefore && (
+				(terminal.objectRef?.uid === original.uid && terminal.objectRef?.resourceVersion === original.version) ||
+				(window?.frozenAt !== undefined && Date.parse(terminal.stageTimestamp) < Date.parse(window.frozenAt)));
 		}))
 		return { state: "rejected" as const, marker, auditId: claim.auditID };
 	return { state: "unknown" as const, marker };
@@ -419,10 +492,10 @@ export async function runProtectedBaselineConfirmation(input: {
 	const planJob = historicalBaselinePlanJob(api, self, input.phase);
 	const snapshot = await input.readSnapshot();
 	if (!isDeepStrictEqual(first.snapshot, snapshot)) throw new Error("the first independent Verify did not observe the current baseline");
-	const ordinaryReadbacks = (logs: Map<number, HistoricalLog>) => baselineDigest(
-		confirmHistoricalOrdinaryReadbacks(input.readRedemptions(), history.readbackWindows!.map(window => ({
+	const ordinaryReadbacks = async (logs: Map<number, HistoricalLog>) => baselineDigest(
+		await confirmHistoricalOrdinaryReadbacks(input.readRedemptions(), history.readbackWindows!.map(window => ({
 			...window, requiresRedeemRejection: logs.get(window.run)?.results === "may-have-submitted",
-		})), snapshot.installationId, first.startedAt));
+		})), snapshot, first.startedAt));
 	const audit = await input.readAudit();
 	assert(audit.cluster === target.cluster, "ACK audit did not come from the assigned cluster");
 	const auditSource = { cluster: audit.cluster, project: audit.project };
@@ -431,7 +504,7 @@ export async function runProtectedBaselineConfirmation(input: {
 	const expected: BaselinePlan = { confirmation, verifyRun: target.verifyRun, cluster: target.cluster, region: target.region,
 		sourceSha: target.sourceSha, correctedFailure: history.latestPlanFailure, failedPlan: history.latestPlan, snapshot, auditSource,
 		candidateImages: input.candidateImages,
-		firstVerify: { artifact: first.artifact, job: first.job }, planJob, ordinaryReadbacks: ordinaryReadbacks(originalLogs) };
+		firstVerify: { artifact: first.artifact, job: first.job }, planJob, ordinaryReadbacks: await ordinaryReadbacks(originalLogs) };
 	if (input.phase === "plan") {
 		receipt.baselinePlan = expected;
 		return;
@@ -477,7 +550,7 @@ export async function runProtectedBaselineConfirmation(input: {
 	assert(afterAudit.cluster === auditSource.cluster && afterAudit.project === auditSource.project, "ACK audit source changed at consumption");
 	const laterLogs = input.readLogs();
 	const afterConsume = proveHistoricalBaseline(afterAudit.events, snapshot, laterLogs, consumed.result.auditId);
-	if (afterConsume !== expected.confirmation || ordinaryReadbacks(laterLogs) !== expected.ordinaryReadbacks)
+	if (afterConsume !== expected.confirmation || await ordinaryReadbacks(laterLogs) !== expected.ordinaryReadbacks)
 		throw new Error("the original audit evidence changed after consumption");
 	const latest = historicalActionsLists(api);
 	readBaselineHistory(latest.runs, latest.maintenance, api, reader, runId);

@@ -23,7 +23,11 @@ import {
 	sources,
 	uid,
 } from "./support/production-baseline-evidence.mjs";
-import { historicalRedemptionFixture } from "./support/production-baseline-redemptions.mjs";
+import {
+	addVerifyToExistingGate,
+	historicalRedemptionFixture,
+	syntheticHistoricalScopes,
+} from "./support/production-baseline-redemptions.mjs";
 
 test("historical proof rejects missing anchor, wrong namespace, inconsistent target and unresolved descendant requests", () => {
 	for (const alter of [
@@ -253,7 +257,7 @@ test("replacing the reception time of the same original request changes the proo
 			event.objectRef.name === "production-preflight-results" &&
 			event.user.extra?.["agent-infra.agora.io/github-run-id"]?.[0] ===
 				"49535013176",
-	).requestReceivedTimestamp = "2026-12-15T12:11:59Z";
+	).requestReceivedTimestamp = "2026-12-15T12:11:49Z";
 	assert.notEqual(proveHistoricalBaseline(events, snapshot, sources), earlier);
 });
 
@@ -354,10 +358,94 @@ test("interrupted consumption requires a uniquely correlated terminal server res
 		...earlier,
 		stage: "ResponseComplete",
 		responseStatus: { code: 200 },
+		objectRef: { ...earlier.objectRef, resourceVersion: baseline.version },
 	};
 	assert.equal(
 		readBaselineConsumption(
 			[earlier, settledEarlier, rejected],
+			baseline,
+			digest,
+			hash,
+			baseline,
+		).state,
+		"rejected",
+	);
+	const unnamed = {
+		...earlier,
+		objectRef: { ...earlier.objectRef, name: undefined },
+	};
+	const collection = {
+		...unnamed,
+		verb: "deletecollection",
+		requestURI: "/api/v1/namespaces/agent-infra-deployer/secrets",
+	};
+	const unrelated = {
+		...unnamed,
+		requestURI:
+			"/api/v1/namespaces/agent-infra-deployer/secrets/another-secret",
+	};
+	const inconsistent = { ...earlier, requestURI: unrelated.requestURI };
+	const filtered = {
+		...collection,
+		requestURI: `${collection.requestURI}?fieldSelector=metadata.name%3Danother-secret`,
+	};
+	for (const mutation of [
+		unnamed,
+		collection,
+		inconsistent,
+		{
+			...settledEarlier,
+			objectRef: { ...earlier.objectRef, resourceVersion: "501" },
+		},
+	]) {
+		assert.equal(
+			readBaselineConsumption(
+				[mutation, rejected],
+				baseline,
+				digest,
+				hash,
+				baseline,
+			).state,
+			"unknown",
+		);
+	}
+	for (const noise of [unrelated, filtered]) {
+		assert.equal(
+			readBaselineConsumption(
+				[noise, rejected],
+				baseline,
+				digest,
+				hash,
+				baseline,
+			).state,
+			"rejected",
+		);
+	}
+	const create = {
+		...unnamed,
+		verb: "create",
+		requestURI: collection.requestURI,
+		stageTimestamp: "2026-12-16T07:34:01Z",
+	};
+	const unrelatedCreated = {
+		...create,
+		stage: "ResponseComplete",
+		responseStatus: { code: 201 },
+		objectRef: { ...create.objectRef, name: "another-secret" },
+	};
+	assert.equal(
+		readBaselineConsumption(
+			[rejected, create],
+			baseline,
+			digest,
+			hash,
+			baseline,
+		).state,
+		"unknown",
+	);
+	assert.equal(
+		readBaselineConsumption(
+			[rejected, create, unrelatedCreated],
 			baseline,
 			digest,
 			hash,
@@ -436,12 +524,71 @@ test("interrupted consumption requires a uniquely correlated terminal server res
 });
 const requestAt = "2026-12-16T07:34:00Z";
 
-test("receiver decisions and downstream completion must independently match every frozen request", () => {
-	const archives = [...actionsFixture().archives.values()];
+test("both terminal outcomes require a consistent request across all observed Kubernetes stages", () => {
+	const manager = "production-baseline-5758-" + "1".repeat(48);
+	const terminal = audit(
+		55,
+		90,
+		"production-secret-baseline",
+		"agent-infra-deployer",
+		requestAt,
+		{ version: "501" },
+	);
+	terminal.requestURI += `?fieldManager=${manager}`;
+	terminal.stageTimestamp = "2026-12-16T07:34:03Z";
+	const received = {
+		...terminal,
+		stage: "RequestReceived",
+		stageTimestamp: requestAt,
+		responseStatus: undefined,
+		objectRef: { resource: "secrets", namespace: "agent-infra-deployer" },
+	};
+	const started = {
+		...received,
+		stage: "ResponseStarted",
+		stageTimestamp: "2026-12-16T07:34:02Z",
+	};
+	const hash = baselineDigest(manager);
+	for (const code of [200, 409]) {
+		const response = { ...terminal, responseStatus: { code } };
+		const live =
+			code === 409 ? baseline : { ...baseline, version: "501", marker: digest };
+		const state = (events) =>
+			readBaselineConsumption(events, baseline, digest, hash, live).state;
+		assert.equal(state([response]), code === 200 ? "consumed" : "rejected");
+		assert.equal(
+			state([response, started, received]),
+			code === 200 ? "consumed" : "rejected",
+		);
+		for (const changes of [
+			{ requestReceivedTimestamp: "2026-12-16T07:33:59Z" },
+			{ stageTimestamp: "2026-12-16T07:34:04Z" },
+			{ user: { username: "other" } },
+			{ impersonatedUser: { username: "other" } },
+			{ verb: "delete" },
+			{ requestURI: terminal.requestURI + "changed" },
+			{ objectRef: { ...terminal.objectRef, name: "unrelated" } },
+			{ objectRef: { ...terminal.objectRef, uid: "another-uid" } },
+			{ responseStatus: { code: 403 } },
+		]) {
+			assert.equal(
+				state([received, { ...started, ...changes }, response]),
+				"unknown",
+				JSON.stringify(changes),
+			);
+		}
+	}
+});
+
+test("receiver decisions and downstream completion must independently match every frozen request", async () => {
+	const fixture = actionsFixture();
+	const archives = [...fixture.archives.values()];
+	await syntheticHistoricalScopes(archives, snapshot);
 	const windows = [...historicalApplySteps]
 		.slice(1)
 		.map(([run, [from, to]]) => ({
 			run,
+			dispatchSha: fixture.runs.get(run).head_sha,
 			from,
 			to,
 			requiresRedeemRejection: run === 49535013176 || run === 49666752955,
@@ -455,10 +602,10 @@ test("receiver decisions and downstream completion must independently match ever
 		confirmHistoricalOrdinaryReadbacks(
 			records,
 			windows,
-			snapshot.installationId,
+			snapshot,
 			"2026-12-16T06:00:00Z",
 		);
-	assert.throws(
+	await assert.rejects(
 		() => read(undefined),
 		/original receiver and downstream records unavailable/u,
 	);
@@ -466,7 +613,27 @@ test("receiver decisions and downstream completion must independently match ever
 		archives,
 		snapshot.installationId,
 	);
-	assert.equal(read(original).length, 3);
+	assert.equal((await read(original)).length, 3);
+	const mixed = structuredClone(original);
+	addVerifyToExistingGate(mixed);
+	await assert.rejects(
+		() => read(mixed),
+		/cannot be attributed to the frozen scope/u,
+	);
+	const otherTarget = structuredClone(original);
+	for (const entry of [...otherTarget.submissions, ...otherTarget.decisions])
+		entry.scope.target.namespaceUid = "b".repeat(36);
+	await assert.rejects(
+		() => read(otherTarget),
+		/cannot be attributed to the frozen scope/u,
+	);
+	const otherRender = structuredClone(original);
+	for (const entry of [...otherRender.submissions, ...otherRender.decisions])
+		entry.scope.candidate.renderSha256 = "f".repeat(64);
+	await assert.rejects(
+		() => read(otherRender),
+		/cannot be attributed to the frozen scope/u,
+	);
 	const receiver200WithUnknownDirectory = structuredClone(original);
 	const laterRejection = receiver200WithUnknownDirectory.decisions.find(
 		(decision) => decision.run === 49535013176 && decision.status === 403,
@@ -526,7 +693,7 @@ test("receiver decisions and downstream completion must independently match ever
 			state: domain === "directory" ? "rejected" : "completed",
 		});
 	}
-	assert.equal(read(receiver200WithUnknownDirectory).length, 3);
+	assert.equal((await read(receiver200WithUnknownDirectory)).length, 3);
 	for (const changed of [
 		(records) => {
 			records.submissions[1].sentAt = "2026-12-15T07:47:59Z";
@@ -575,7 +742,7 @@ test("receiver decisions and downstream completion must independently match ever
 	]) {
 		const records = structuredClone(original);
 		changed(records);
-		assert.throws(() => read(records));
+		await assert.rejects(() => read(records));
 	}
 });
 

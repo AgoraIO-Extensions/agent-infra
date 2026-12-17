@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
+import { isDeepStrictEqual } from "node:util";
+import { ordinaryReadbackScopeNameV1 } from "../../packages/contracts/src/pilot/ordinary-production-readback.ts";
 
 export type ReadbackWindow = {
 	run: number;
+	dispatchSha: string;
 	from: string;
 	to: string;
 	scopes: { id: number; name: string }[];
@@ -11,13 +14,20 @@ export type ReadbackWindow = {
 const identifier = /^[a-z0-9-]{8,128}$/u;
 const validId = (value: unknown): value is string => typeof value === "string" && identifier.test(value);
 const ordered = (before: string, after: string) => Date.parse(before) <= Date.parse(after);
+const sha = /^[a-f0-9]{40}$/u;
+const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
 const gateFields = ["platformMigrationTime", "directoryMigrationTime", "activeExecutions"] as const;
 type Gate = Record<(typeof gateFields)[number], number | null>;
 type GateObservation = { sentAt: number; finishedAt: number; status: number; gate?: Gate; completed?: boolean };
 export class HistoricalReadbackUnavailable extends Error {}
 
 /** Validate independently retained original sender, receiver and downstream records. */
-export function confirmHistoricalOrdinaryReadbacks(value: unknown, windows: ReadbackWindow[], installation: string, verifyStartedAt: string) {
+export async function confirmHistoricalOrdinaryReadbacks(
+	value: unknown, windows: ReadbackWindow[],
+	binding: { installationId: string; namespaceUid: string; adoption: { revision: number; sourceSha: string } },
+	verifyStartedAt: string,
+) {
+	const { installationId: installation, namespaceUid, adoption } = binding;
 	if (!value || typeof value !== "object")
 		throw new HistoricalReadbackUnavailable("original receiver and downstream records unavailable");
 	const { submissions, decisions, operations } = value as Record<string, any>;
@@ -30,10 +40,20 @@ export function confirmHistoricalOrdinaryReadbacks(value: unknown, windows: Read
 	const gates = new Map<number, GateObservation[]>();
 	for (const submission of submissions) {
 		const evidence = expected.get(submission?.scopeId);
+		const scope = submission?.scope;
 		assert(evidence && submission.run === evidence.window.run && submission.attempt === 1 &&
 			submission.scopeName === evidence.scope.name && submission.installation === installation &&
 			validId(submission.request) && !requests.has(submission.request) && validId(submission.pod) &&
-			["gate", "verify"].includes(submission.purpose) &&
+			submission.purpose === "gate" && scope?.schemaVersion === 1 && scope.purpose === submission.purpose &&
+			scope.run === String(evidence.window.run) && scope.attempt === "1" && scope.phase === "apply" &&
+			scope.dispatchSha === evidence.window.dispatchSha && uuid.test(scope.registration) &&
+			scope.target?.namespace === "agent-infra" && scope.target.release === "agent-infra" &&
+			scope.target.namespaceUid === namespaceUid && scope.target.revision === adoption.revision &&
+			Number.isSafeInteger(scope.target.manifestRevision) && scope.target.manifestRevision > 0 &&
+			scope.target.manifestRevision <= adoption.revision && scope.target.sourceSha === adoption.sourceSha &&
+			sha.test(scope.candidate?.sourceSha) && /^[a-f0-9]{64}$/u.test(scope.candidate?.renderSha256) &&
+			(scope.candidate.version === undefined || /^v[0-9]+\.[0-9]+\.[0-9]+$/u.test(scope.candidate.version)) &&
+			await ordinaryReadbackScopeNameV1(scope) === evidence.scope.name &&
 			ordered(evidence.window.from, submission.sentAt) && ordered(submission.sentAt, evidence.window.to),
 			"original readback submission cannot be attributed to the frozen scope");
 		// A 403 can occur after downstream work. Always correlate the native decision.
@@ -42,6 +62,7 @@ export function confirmHistoricalOrdinaryReadbacks(value: unknown, windows: Read
 		const [decision] = matching;
 		assert(decision.run === submission.run && decision.attempt === 1 && decision.scopeId === submission.scopeId &&
 			decision.installation === installation && decision.pod === submission.pod && decision.purpose === submission.purpose &&
+			isDeepStrictEqual(decision.scope, scope) &&
 			ordered(submission.sentAt, decision.receivedAt) && ordered(decision.receivedAt, decision.finishedAt) &&
 			Date.parse(decision.finishedAt) < Date.parse(verifyStartedAt),
 			"receiver decision conflicts with the original submission");
@@ -60,33 +81,30 @@ export function confirmHistoricalOrdinaryReadbacks(value: unknown, windows: Read
 				"original redemption is not bound to its receiver challenge");
 			challenges.delete(submission.challenge);
 			const domains = decision.stage === "before-binding" && decision.status === 403 ? [] :
-				decision.stage === "workers" && (decision.status === 503 || submission.purpose === "verify" && [200, 403].includes(decision.status))
-					? ["workers"] :
-				decision.stage === "gate" && submission.purpose === "gate" && [200, 503].includes(decision.status)
+				decision.stage === "workers" && decision.status === 503 ? ["workers"] :
+				decision.stage === "gate" && [200, 503].includes(decision.status)
 					? ["workers", "platform", "directory"] : undefined;
 			assert(domains && children.length === domains.length && domains.every(domain => children.filter(operation =>
 				operation.domain === domain && validId(operation.id) && operation.installation === installation &&
 				["completed", "rejected", "cancelled"].includes(operation.state) &&
 				ordered(decision.receivedAt, operation.startedAt) && ordered(operation.startedAt, operation.finishedAt) &&
 				ordered(operation.finishedAt, decision.finishedAt)).length === 1), "original downstream read has no terminal record");
-			if (submission.purpose === "gate") {
-				const scope = gates.get(submission.scopeId) ?? [];
-				let gate: Gate | undefined;
-				if (decision.status === 200) {
-					gate = decision.gate;
-					assert(gate && Object.keys(gate).length === gateFields.length && gateFields.every(field =>
-						gate![field] === null || Number.isSafeInteger(gate![field]) && gate![field]! >= 0),
-						"successful gate response has no readback outcome");
-					const matchesOutcome = (domain: string, nullResult: boolean) =>
-						children.some(operation => operation.domain === domain && (operation.state === "completed" || nullResult));
-					assert(matchesOutcome("workers", false) && matchesOutcome("directory", gate.directoryMigrationTime === null) &&
-						matchesOutcome("platform", gate.platformMigrationTime === null && gate.activeExecutions === null),
-						"successful gate result conflicts with a downstream read");
-				}
-				scope.push({ sentAt: Date.parse(challenge.discoverySentAt), finishedAt: Date.parse(decision.finishedAt),
-					status: decision.status, gate, completed: children.every(operation => operation.state === "completed") });
-				gates.set(submission.scopeId, scope);
+			const observations = gates.get(submission.scopeId) ?? [];
+			let gate: Gate | undefined;
+			if (decision.status === 200) {
+				gate = decision.gate;
+				assert(gate && Object.keys(gate).length === gateFields.length && gateFields.every(field =>
+					gate![field] === null || Number.isSafeInteger(gate![field]) && gate![field]! >= 0),
+					"successful gate response has no readback outcome");
+				const matchesOutcome = (domain: string, nullResult: boolean) =>
+					children.some(operation => operation.domain === domain && (operation.state === "completed" || nullResult));
+				assert(matchesOutcome("workers", false) && matchesOutcome("directory", gate.directoryMigrationTime === null) &&
+					matchesOutcome("platform", gate.platformMigrationTime === null && gate.activeExecutions === null),
+					"successful gate result conflicts with a downstream read");
 			}
+			observations.push({ sentAt: Date.parse(challenge.discoverySentAt), finishedAt: Date.parse(decision.finishedAt),
+				status: decision.status, gate, completed: children.every(operation => operation.state === "completed") });
+			gates.set(submission.scopeId, observations);
 			found.add(submission.scopeId);
 		}
 		requests.add(submission.request);

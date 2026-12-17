@@ -5,6 +5,7 @@ import {
 	baselineObject,
 	runProtectedBaselineConfirmation,
 } from "../../deploy/ack/production-baseline-confirmation.ts";
+import { originalApplyScopes } from "../../deploy/release/production-baseline-published-artifacts.ts";
 import {
 	actionsFixture,
 	addIndependentVerification,
@@ -15,7 +16,10 @@ import {
 	sources,
 	uid,
 } from "./production-baseline-evidence.mjs";
-import { historicalRedemptionFixture } from "./production-baseline-redemptions.mjs";
+import {
+	historicalRedemptionFixture,
+	syntheticHistoricalScopes,
+} from "./production-baseline-redemptions.mjs";
 
 const fixture = actionsFixture();
 const root = process.env.BASELINE_TEST_APIS;
@@ -35,6 +39,13 @@ const firstVerify = addIndependentVerification(fixture, {
 const snapshot = JSON.parse(
 	fixture.archives.get(firstVerify + 1234).text,
 ).baselineSnapshot;
+const testNames = await syntheticHistoricalScopes(
+	fixture.archives.values(),
+	snapshot,
+);
+for (const entries of originalApplyScopes.values()) {
+	for (const entry of entries) entry[0] = testNames[entry[0]];
+}
 const runId = 49732000000;
 const dispatch = "e".repeat(40);
 const started = "2026-12-16T06:10:00Z";

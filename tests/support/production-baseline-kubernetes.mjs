@@ -100,6 +100,7 @@ https.request = (url, options, callback) => {
 			readFileSync(join(directory, "object.json"), "utf8"),
 		);
 		const winning =
+			!process.env.BASELINE_TEST_REJECT_CLAIM &&
 			!existsSync(join(directory, "winner")) &&
 			patch[0].op === "test" &&
 			patch[0].path === "/metadata/uid" &&

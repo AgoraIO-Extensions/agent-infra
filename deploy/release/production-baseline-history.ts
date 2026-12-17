@@ -211,7 +211,8 @@ export function readBaselineHistory(
 			artifact: last.plan.artifact, startedAt: last.planStep.started_at, completedAt: last.planStep.completed_at,
 		}, readbackWindows: [...originalApplyScopes].map(([run, scopes]) => {
 			const [from, to] = historicalApplySteps.get(run)!;
-			return { run, from, to, scopes: scopes.map(([name, id]) => ({ name, id })) };
+			const dispatchSha = attempts.find(entry => entry.run.id === run)!.run.head_sha as string;
+			return { run, dispatchSha, from, to, scopes: scopes.map(([name, id]) => ({ name, id })) };
 		}) }),
 		failedApplies: attempts.filter(({ run, apply }) => apply && run.conclusion === "failure").map(({ run }) => `${run.id}/1`),
 	};
@@ -360,5 +361,5 @@ export function readBaselineClaimRequest(api: Api, reader: Reader & { jobLog: (i
 		"original native claim request unavailable");
 	return { original: receipt.baselinePlan.snapshot.baseline, managerHash: matches[0][1]!, marker: matches[0][3]!,
 		auditSource: receipt.baselinePlan.auditSource, region: receipt.baselinePlan.region,
-		window: { start: applyStep.started_at, end: applyStep.completed_at } };
+		window: { start: applyStep.started_at, end: applyStep.completed_at, frozenAt: first.startedAt } };
 }

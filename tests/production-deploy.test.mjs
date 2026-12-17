@@ -87,7 +87,11 @@ import {
 import { renderAckChart } from "./support/ack-chart.ts";
 import { actionsFixture } from "./support/production-baseline-actions.mjs";
 import { evidence as baselineEvidence } from "./support/production-baseline-evidence.mjs";
-import { historicalRedemptionFixture } from "./support/production-baseline-redemptions.mjs";
+import {
+	addVerifyToExistingGate,
+	historicalRedemptionFixture,
+	syntheticHistoricalScopes,
+} from "./support/production-baseline-redemptions.mjs";
 import {
 	createRecoveryFixture,
 	recoveryReference,
@@ -2548,15 +2552,12 @@ esac
 	mkdirSync(archives);
 	const github = actionsFixture();
 	const releaseHistory = actionsFixture();
-	const pins = {};
+	const pins = await syntheticHistoricalScopes(
+		github.archives.values(),
+		oldSnapshot,
+	);
 	for (const archive of github.archives.values()) {
 		const scope = archive.name.startsWith("ordinary-readback-scope-");
-		if (scope) {
-			const syntheticScope = `ordinary-readback-scope-1-apply-${createHash("sha256").update(String(archive.id)).digest("hex")}`;
-			pins[archive.name] = syntheticScope;
-			archive.name = syntheticScope;
-			archive.text = `${syntheticScope}\n`;
-		}
 		const member = join(fixture, scope ? "scope.txt" : "deploy-receipt.json");
 		const path = join(archives, `${archive.id}.zip`);
 		writeFileSync(member, archive.text);
@@ -2934,7 +2935,24 @@ esac
 		0,
 	);
 	const rejectedScopesPath = join(fixture, "all-rejected-redemptions.json");
+	const mixedUsePath = join(fixture, "mixed-scope-redemptions.json");
 	if (!Object.keys(options).length) {
+		const mixed = JSON.parse(readFileSync(redemptionPath, "utf8"));
+		addVerifyToExistingGate(mixed);
+		writeFileSync(mixedUsePath, JSON.stringify(mixed));
+		assert.equal(
+			h.run("plan", {
+				...deploy,
+				...providerEnv,
+				BASELINE_TEST_REDEMPTION_RECORDS: mixedUsePath,
+			}),
+			1,
+		);
+		assert.match(
+			h.receipt().error,
+			/DEPLOY_BASELINE_CONFIRMATION_UNAVAILABLE/u,
+		);
+		assert.equal(existsSync(join(fixture, "patch-submissions")), false);
 		const records = JSON.parse(readFileSync(redemptionPath, "utf8"));
 		records.operations = [];
 		for (const decision of records.decisions.filter((record) =>
@@ -3083,6 +3101,24 @@ esac
 		);
 		assert.equal(existsSync(join(fixture, "patch-submissions")), false);
 	}
+	if (existsSync(mixedUsePath)) {
+		assert.equal(
+			h.run("apply", {
+				...args,
+				BASELINE_TEST_REDEMPTION_RECORDS: mixedUsePath,
+			}),
+			1,
+		);
+		assert.match(
+			h.receipt().error,
+			/DEPLOY_BASELINE_CONFIRMATION_UNAVAILABLE/u,
+		);
+		assert.equal(existsSync(join(fixture, "patch-submissions")), false);
+		assert.equal(
+			h.calls().filter((call) => call === "deploy.sh prod deploy").length,
+			0,
+		);
+	}
 	if (options.mismatch) {
 		assert.equal(h.run("apply", args), 1);
 		assert.match(
@@ -3143,6 +3179,118 @@ esac
 			"consumed",
 			h.receipt().error,
 		);
+		assert.equal(
+			readFileSync(join(fixture, "patch-submissions"), "utf8"),
+			"PATCH\n",
+		);
+		assert.equal(
+			h.calls().filter((call) => call === "deploy.sh prod deploy").length,
+			0,
+		);
+		return;
+	}
+	if (options.interruptedClaim) {
+		assert.equal(
+			h.run("apply", { ...args, BASELINE_TEST_REJECT_CLAIM: "1" }),
+			1,
+		);
+		const apply = github.jobs.get(deploymentId).at(-1);
+		Object.assign(
+			apply,
+			format("Apply", deploymentId, "failure", [
+				"2026-12-16T06:18:00Z",
+				"2026-12-16T06:19:00Z",
+			]),
+		);
+		Object.assign(github.runs.get(deploymentId), {
+			status: "completed",
+			conclusion: "failure",
+			updated_at: "2026-12-16T06:19:01Z",
+		});
+		entries[`actions/jobs/${apply.id}/logs`] = h.stdout();
+		writeActions();
+		const auditFile = join(fixture, "audit.jsonl");
+		const claim = readFileSync(auditFile, "utf8")
+			.trim()
+			.split("\n")
+			.map(JSON.parse)
+			.find((event) => event.verb === "patch");
+		assert.equal(claim.responseStatus.code, 409);
+		const target = claim.requestURI.split("?")[0];
+		const namespace = target.slice(0, target.lastIndexOf("/"));
+		const pending = {
+			...claim,
+			auditID: "8b562f42-e9e8-4f21-8996-299127a236ec",
+			stage: "RequestReceived",
+			requestURI: target,
+			responseStatus: undefined,
+			user: { username: "another-writer" },
+			stageTimestamp: "2026-12-16T06:18:14Z",
+			requestReceivedTimestamp: "2026-12-16T06:18:14Z",
+		};
+		const other = "unrelated-secret";
+		const collector = `${namespace}?fieldSelector=metadata.name%3Dproduction-secret-baseline`;
+		const terminal = { ...pending, stage: "ResponseComplete" };
+		for (const [events, state] of [
+			[[], "rejected"],
+			[[{ ...pending, objectRef: undefined }], "unknown"],
+			[[{ ...pending, requestURI: `${namespace}/${other}` }], "unknown"],
+			[
+				[
+					{
+						...pending,
+						requestURI: collector,
+						verb: "deletecollection",
+						objectRef: undefined,
+					},
+				],
+				"unknown",
+			],
+			[[{ ...terminal, responseStatus: { code: 202 } }], "unknown"],
+			[
+				[
+					{
+						...terminal,
+						responseStatus: { code: 200 },
+						objectRef: { ...pending.objectRef, resourceVersion: "501" },
+					},
+				],
+				"unknown",
+			],
+			[
+				[
+					{
+						...pending,
+						requestURI: `${namespace}/${other}`,
+						objectRef: { ...pending.objectRef, name: other },
+					},
+				],
+				"rejected",
+			],
+			[[{ ...pending, requestURI: `${target}?dryRun=All` }], "rejected"],
+			[
+				[{ ...claim, stage: "ResponseStarted", responseStatus: { code: 403 } }],
+				"unknown",
+			],
+		]) {
+			writeFileSync(
+				auditFile,
+				[claim, ...events].map(JSON.stringify).join("\n") + "\n",
+			);
+			assert.equal(
+				h.run("plan", {
+					DEPLOY_COMMAND: "status",
+					DEPLOY_BASELINE_CONFIRMATION: `status:${deploymentId}:${cluster}:${region}`,
+				}),
+				0,
+				h.receipt().error,
+			);
+			assert.equal(
+				h.receipt().baselineConsumption.state,
+				state,
+				JSON.stringify(events),
+			);
+		}
 		assert.equal(
 			readFileSync(join(fixture, "patch-submissions"), "utf8"),
 			"PATCH\n",
@@ -3220,6 +3368,9 @@ esac
 
 test("the protected CLI verifies the historical baseline through the actual readback", (t) =>
 	protectHistoricalBaselineThroughCli(t));
+
+test("protected CLI status requires one consistent settled Kubernetes claim", (t) =>
+	protectHistoricalBaselineThroughCli(t, { interruptedClaim: true }));
 
 test("verified ZIPs with contradictory Candidate images or second Verify revisions cannot admit Apply", async (t) => {
 	for (const mismatch of ["candidate-image", "verify-revisions"])
