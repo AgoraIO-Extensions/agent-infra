@@ -2337,6 +2337,30 @@ test("the real deploy CLI refuses recovery with missing original evidence before
 	}
 });
 
+test("the protected #5758 Apply does not reclaim Pods or change any baseline without the designated history", (t) => {
+	const h = harness({ preflightReady: false });
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("apply", {
+			...deployApply,
+			DEPLOY_COMMAND: "deploy",
+			DEPLOY_VERSION: "v1.2.3",
+			DEPLOY_BASELINE_CONFIRMATION: `501:c${"a".repeat(32)}:cn-hangzhou`,
+			PLANNED_REASONS: "production-baseline-confirmation",
+			APPROVAL_RESULT: "success",
+		}),
+		1,
+		h.receipt().error,
+	);
+	assert.equal(h.receipt().baselineConsumption, undefined);
+	assert.equal(h.receipt().preflightPodReclaim, undefined);
+	assert.ok(!h.calls().includes("deploy.sh prod deploy"));
+	assert.doesNotMatch(
+		h.kubeCalls(),
+		/delete .*pod|patch secret production-preflight-results|patch secret production-secret-baseline/u,
+	);
+});
+
 test("protected deploy recovery uses the real CLI and only activates original prepared IDs", (t) => {
 	const h = harness({ publicationRecovery: true, liveVersion: "v1.2.3" });
 	t.after(h.cleanup);

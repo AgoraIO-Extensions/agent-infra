@@ -152,6 +152,16 @@ node deploy/release/production-release.ts <冻结完整提交> <生产 Verify �
   兼容处理能力，镜像可追溯到该次发布。首段保留原 Session 默认算力及双准入。启用从健康采用的兼容 revision 发起。
 - `complete` 表示当前实际采用的版本已包含所查提交，且当前阶段没有待启用的兼容部署。
 
+[#5758 的固定历史](../../../docs/architecture/PRODUCTION-BASELINE-CONFIRMATION-5758.md)仍显示原链失败。仅当整段历史经核验，
+队列回执才提供 `baselineConfirmation`。沿本次 Daily 发版派单复核并登记末次失败的修正，随后使用现有生产 `verify`，
+把 `baseline_confirmation` 设为 `observe`。发布判断的第四个位置参数可指定经核实的 `<ACK-cluster-id>:<region>`，
+如还没有镜像运行编号，第三个参数传空字符串。此参数仅用于获派单的固定例外，不授予 SLS 或部署权限。
+
+Plan 完成后用同一 `verify` 和 `observe` 取得独立读回；原候选与审批照常执行。等不到完整权威证据时 Apply 停止。
+中断后使用现有 `status`，将 `baseline_confirmation` 设为
+`status:<原 Apply run>:<ACK-cluster-id>:<region>`，只核实同一原生作业的消费结果及既有效果。
+结果为 `consumed`、`rejected` 或 `unknown`，均不允许重跑当次 Apply。后续按原链失败或回滚暂停处理。
+
 ### 核对生产镜像同步
 
 1. 按冻结候选查 `publish-images.yml` 的 tag push 运行，核对 tag、源 SHA、发布 run 和最新执行 attempt。

@@ -9,6 +9,7 @@ import { planForMirrorPublication, validatePublicationRun } from "./image-mirror
 import { completeListing, github } from "./pr-gate-receipt.mjs";
 import { previewArtifactReader } from "./preview-artifact.ts";
 import { productionAttemptJobs, targetStatus } from "./queue-status.mjs";
+import { readHistoricalBaselineVerify } from "./production-baseline-history.ts";
 
 const repository = "AgoraIO-Extensions/agent-infra";
 const sha = /^[a-f0-9]{40}$/u;
@@ -246,30 +247,57 @@ function adoptedQueue(queue: Queue, receipt: Receipt | undefined): DecisionInput
 
 function correctedSource(queue: Queue, blockers: typeof listBlockers): string | undefined {
 	const failure = queue.failure;
-	const reconciliation = failure?.beforeApply ?? failure?.applyReconciled;
-	if (!reconciliation || !queue.settledWrite) return;
+	const reconciliation = failure?.beforeApply ?? failure?.applyReconciled ??
+		(queue.baselineConfirmation && failure?.endedAt ? { endedAt: failure.endedAt } : undefined);
+	if (!reconciliation || !(queue.settledWrite || queue.baselineConfirmation)) return;
 	const blocker = blockers().find(record => record.key === "deploy-production");
 	if (blocker?.status !== "located" || blocker.investigator !== "releaser" ||
 		(blocker.failureAttempt !== undefined && blocker.failureAttempt !== `${failure.run}/${failure.attempt}`) ||
 		(blocker.failureWindow !== undefined && blocker.failureWindow !== `${failure.startedAt}/${failure.endedAt}`) ||
 		!(Date.parse(blocker.updatedAt) > Date.parse(reconciliation.endedAt))) return;
 	const corrected = /^已修正生产 (Plan|Apply) ([1-9]\d*)\/([1-9]\d*) ([0-9a-f]{40})。\s*\S/u.exec(blocker.conclusion ?? "");
-	const stage = failure.beforeApply ? "Plan" : "Apply";
+	const stage = failure.beforeApply || queue.baselineConfirmation ? "Plan" : "Apply";
 	if (corrected?.[1] === stage && corrected[2] === String(failure.run) && corrected[3] === String(failure.attempt)) return corrected[4];
 }
 
 export async function readProductionRelease(sourceSha: string, verifyRun: string, mirrorRun?: string, {
 	api = github, artifacts = previewArtifactReader(process.env, process.env.GH_TOKEN, tmpdir()),
-	cwd = process.cwd(), emergency = false, blockers = listBlockers, logs,
+	cwd = process.cwd(), emergency = false, blockers = listBlockers, logs, baselineAuditTarget,
 }: { api?: typeof github; artifacts?: ReturnType<typeof previewArtifactReader>; cwd?: string; emergency?: boolean;
-	blockers?: typeof listBlockers; logs?: (id: number) => string } = {}) {
+	blockers?: typeof listBlockers; logs?: (id: number) => string; baselineAuditTarget?: string } = {}) {
 	assert(sha.test(sourceSha), "expected the frozen candidate's full source SHA");
+	assert(baselineAuditTarget === undefined || /^c[0-9a-f]{32}:[a-z0-9-]{2,32}$/u.test(baselineAuditTarget), "invalid baseline audit target");
 	const queue = (): Queue => targetStatus("production", { api, receipts: artifacts, logs });
 	const input = { sourceSha, contains: (ancestor: string, descendant: string) => contains(cwd, ancestor, descendant), emergency };
 	const inspect = (snapshot: Queue, candidate?: Candidate) => {
-		const stopped = () => productionReleaseDecision({ ...input, queue: snapshot });
+		const stopped = () => {
+			const decision = productionReleaseDecision({ ...input, queue: snapshot });
+			if (decision.action !== "investigate" || !snapshot.baselineConfirmation) return decision;
+			try {
+				const currentVerify = readHistoricalBaselineVerify(snapshot.verifyRuns, verifyRun, api, artifacts);
+				return { ...decision, baselineConfirmation: { ...snapshot.baselineConfirmation, currentVerify } };
+			} catch {
+				return { ...decision, baselineConfirmation: snapshot.baselineConfirmation };
+			}
+		};
 		if (snapshot.active.length || (snapshot.deployed?.rollback && !emergency)) return stopped();
 		const correction = snapshot.status === "chain-failed" ? correctedSource(snapshot, blockers) : undefined;
+		if (snapshot.baselineConfirmation) {
+			if (!baselineAuditTarget || correction !== sourceSha || emergency) return stopped();
+			try {
+				const verify = readHistoricalBaselineVerify(snapshot.verifyRuns, verifyRun, api, artifacts);
+				assert(verify.snapshot && !verify.snapshot.baseline.marker, "baseline already consumed or unobserved");
+				const native = artifacts.read(verify.run, `deploy-plan-receipt-${verify.attempt}`, "deploy-receipt.json");
+				const receipt = JSON.parse(native!) as Receipt;
+				const decision = productionReleaseDecision({ ...input, receipt, candidate,
+					queue: { ...snapshot, status: "idle", deployed: { ...verify.adoption } } });
+				if (decision.action === "deploy")
+					decision.command.push("-f", `baseline_confirmation=${verifyRun}:${baselineAuditTarget}`);
+				return { ...decision, baselineConfirmation: { ...snapshot.baselineConfirmation, currentVerify: verify } };
+			} catch {
+				return stopped();
+			}
+		}
 		if (snapshot.status !== "idle" && !correction) return stopped();
 		const receipt = observation(verifyRun, snapshot, api, artifacts);
 		// The failure remains visible to the queue and patrol. Only this
@@ -295,7 +323,8 @@ export async function readProductionRelease(sourceSha: string, verifyRun: string
 	const confirmed = inspect(latest, candidate);
 	if (confirmed.action === "investigate" || confirmed.action === "wait") return confirmed;
 	if (!isDeepStrictEqual(latest.settledWrite, current.settledWrite) ||
-		!isDeepStrictEqual(latest.deployed, current.deployed)) return hold("production-baseline-moved");
+		!isDeepStrictEqual(latest.deployed, current.deployed) ||
+		!isDeepStrictEqual(confirmed.baselineConfirmation, decision.baselineConfirmation)) return hold("production-baseline-moved");
 	return confirmed;
 }
 
@@ -303,8 +332,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 	try {
 		const args = process.argv.slice(2);
 		const emergency = args[0] === "--emergency";
-		const [sourceSha, verifyRun, mirrorRun] = emergency ? args.slice(1) : args;
-		console.log(JSON.stringify(await readProductionRelease(sourceSha, verifyRun, mirrorRun, { emergency }), null, 2));
+		const [sourceSha, verifyRun, mirrorRun, baselineAuditTarget] = emergency ? args.slice(1) : args;
+		console.log(JSON.stringify(await readProductionRelease(sourceSha, verifyRun, mirrorRun || undefined, { emergency, baselineAuditTarget }), null, 2));
 	} catch (error) {
 		console.error(error instanceof assert.AssertionError ? error.message : "production release evidence unavailable");
 		process.exitCode = 1;

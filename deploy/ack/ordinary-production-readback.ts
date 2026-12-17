@@ -140,6 +140,15 @@ function liveDeployment(
 
 export { ordinaryManifestRevision, readOrdinaryProductionTls };
 
+export function readProductionReplicaIdentity(kubeconfig: string, historyNamespace: string, manifest: string) {
+	const cluster = publicationCluster(kubeconfig, historyNamespace);
+	return (["api", "worker"] as const).map(role => {
+		const deployment = liveDeployment(cluster, manifest, kubeconfig, role);
+		return { role, deployment: deployment.deploymentUid, namespace: deployment.namespaceUid,
+			pods: deployment.ready.map(({ uid, controller, process }) => [uid, controller, process.containerID, process.imageID]) };
+	});
+}
+
 function apiTarget(cluster: ReturnType<typeof publicationCluster>, manifest: string, kubeconfig: string, revision: number, manifestRevision: number) {
 	const api = liveDeployment(cluster, manifest, kubeconfig, "api");
 	const workers = api.documents.filter(doc => doc?.kind === "Deployment" && doc.metadata?.name === "agent-infra-worker");
