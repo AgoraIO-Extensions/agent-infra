@@ -624,11 +624,7 @@ export function wakeNotices(blockers, unclassified, options) {
 				record && record.status !== "resolved" && unclassifiedBlocker(record),
 		);
 	const notices = (woken, lastActive) => [
-		...wakeups(blockers, { ...options, woken, lastActive }).map((item) => ({
-			...item,
-			kind: "resolved",
-			notice: `resolved-${item.key}`,
-		})),
+		...resolutionNotices(blockers, { ...options, woken, lastActive }),
 		...unclassifiedWakeups(pending, { ...options, woken }).map((item) => ({
 			...item,
 			kind: "unclassified",
@@ -1447,6 +1443,45 @@ export function wakeups(
 	return due;
 }
 
+// Several declared waits can be satisfied by one confirmed delivery event.
+// Keep each wait's receipt, but publish one notice per event and session.
+function resolutionNotices(blockers, options) {
+	const records = new Map(blockers.map((record) => [record.key, record]));
+	const notices = new Map();
+	for (const item of wakeups(blockers, options)) {
+		const record = records.get(item.key);
+		const event = record.resolutionEvent;
+		const notice = event
+			? `resolved-delivery:${event}`
+			: `resolved-${item.key}`;
+		const identity = `${item.session}|${notice}`;
+		const existing = notices.get(identity);
+		if (existing) {
+			existing.issues = [...new Set([...existing.issues, ...item.issues])];
+			existing.receiptIds.push(item.id);
+			existing.text = deliveryResolutionText(
+				record.conclusion,
+				existing.issues,
+			);
+		} else {
+			notices.set(identity, {
+				...item,
+				kind: "resolved",
+				notice,
+				...(event && {
+					text: deliveryResolutionText(record.conclusion, item.issues),
+					receiptIds: [item.id],
+				}),
+			});
+		}
+	}
+	return [...notices.values()];
+}
+
+function deliveryResolutionText(conclusion, issues) {
+	return `交付接续：${conclusion}。本会话负责的 ${issueList(issues)} 在等它。按当前 goal 回读原生依赖及在途状态，再计算可推进批次。`;
+}
+
 // withResolutions() shows blockers as a round's resolutions would leave them,
 // for a dry run that does not write them.
 export function withResolutions(blockers, resolutions, now) {
@@ -1468,6 +1503,10 @@ export function withResolutions(blockers, resolutions, now) {
 // wake() sends each due item through `run` (the patrol writes it as a notice
 // of `item.notice`) and records it in local state, so a failed send is retried
 // next round and a sent one is not repeated.
+export function readWakeReceipts(dir) {
+	return readJson(join(dir, "patrol", "woken.json"), {});
+}
+
 export function wake(
 	due,
 	{ dir = stateDir(), now = new Date(), dryRun = false, run } = {},
@@ -1482,13 +1521,13 @@ export function wake(
 	if (dryRun) return { woken: list(due), errors: [] };
 	const folder = join(dir, "patrol");
 	const path = join(folder, "woken.json");
-	const woken = readJson(path, {});
+	const woken = readWakeReceipts(dir);
 	const sent = [];
 	const errors = [];
 	for (const item of due) {
 		const outcome = run(item.session, item.text, item);
 		if (outcome === true) {
-			woken[item.id] = utcNow(now);
+			for (const id of item.receiptIds ?? [item.id]) woken[id] = utcNow(now);
 			sent.push(item);
 		} else errors.push(`wake ${item.key} → ${item.session}: ${outcome}`);
 	}
@@ -1500,6 +1539,35 @@ export function wake(
 	mkdirSync(folder, { recursive: true, mode: 0o700 });
 	writeJson(path, woken);
 	return { woken: list(sent), errors };
+}
+
+export function writeWakeNotices(due, { dir, now, dryRun }) {
+	const expiresAt = utcNow(
+		new Date(now.getTime() + NOTIFY_TTL_HOURS * 3_600_000),
+	);
+	return wake(due, {
+		dir,
+		now,
+		dryRun,
+		run: (session, text, item) => {
+			try {
+				addNotice(
+					session,
+					{
+						key: item.notice,
+						state: item.kind,
+						text,
+						issues: item.issues,
+						expiresAt,
+					},
+					{ dir, now },
+				);
+				return true;
+			} catch (error) {
+				return error instanceof Error ? error.message : String(error);
+			}
+		},
+	});
 }
 
 // takeoverPrompt() is the first message of the replacement thread: who it
@@ -2128,7 +2196,13 @@ export function openPulls(run = gh) {
 // A dry run writes no cache.
 export function readIssues(
 	numbers,
-	{ run = gh, dir = stateDir(), fresh = false, dryRun = false } = {},
+	{
+		run = gh,
+		dir = stateDir(),
+		fresh = false,
+		dryRun = false,
+		strict = false,
+	} = {},
 ) {
 	const valid = [...new Set(numbers.map(Number))].filter(
 		(number) => Number.isInteger(number) && number > 0,
@@ -2149,8 +2223,11 @@ export function readIssues(
 		for (const number of missing)
 			issues.set(number, { open: false, type: "missing" });
 		for (const item of items) {
-			const open = item.state === "OPEN";
-			const type = item.__typename ?? "Issue";
+			const type = item.__typename ?? (strict ? undefined : "Issue");
+			const open =
+				strict && type === "Issue" && !["OPEN", "CLOSED"].includes(item.state)
+					? undefined
+					: item.state === "OPEN";
 			if (!open || item.comments === undefined) {
 				issues.set(item.number, { open, type });
 				continue;
@@ -2356,7 +2433,7 @@ function claimComments(
 	return comments.map(asClaimComment);
 }
 
-function acquireLock(dir) {
+export function acquireLock(dir) {
 	const folder = join(dir, "patrol");
 	mkdirSync(folder, { recursive: true, mode: 0o700 });
 	const lock = join(folder, ".lock");
@@ -2364,7 +2441,11 @@ function acquireLock(dir) {
 		mkdirSync(lock);
 	} catch (error) {
 		if (error?.code !== "EEXIST") throw error;
-		if (Date.now() - statSync(lock).mtimeMs < LOCK_STALE_MINUTES * 60_000)
+		const observed = statSync(lock, { throwIfNoEntry: false });
+		if (
+			!observed ||
+			Date.now() - observed.mtimeMs < LOCK_STALE_MINUTES * 60_000
+		)
 			return null;
 		rmSync(lock, { recursive: true, force: true });
 		mkdirSync(lock);
@@ -2941,7 +3022,7 @@ export async function patrol({
 				owners: snapshot.owners,
 				sessionStatus: status,
 				lastActive: snapshot.lastActive,
-				woken: readJson(join(dir, "patrol", "woken.json"), {}),
+				woken: readWakeReceipts(dir),
 				now,
 			});
 			outcome.evaluated.push("wakes");
@@ -3008,37 +3089,10 @@ export async function patrol({
 			else if (result.failed)
 				wakeErrors.push(`wake → ${session}: ${result.reason}`);
 		};
-		const expiresAt = utcNow(
-			new Date(now.getTime() + NOTIFY_TTL_HOURS * 3_600_000),
-		);
-		// An item counts as sent once its notice is written. A wake-up that
-		// failed is reported, and the session's next notice queues one, as for
-		// notify (#5313).
-		const toWake = new Set();
-		const timedWrites = wake(timed.due, {
-			dir,
-			now,
-			dryRun,
-			run: (session, text, item) => {
-				try {
-					addNotice(
-						session,
-						{
-							key: item.notice,
-							state: item.kind,
-							text,
-							issues: item.issues,
-							expiresAt,
-						},
-						{ dir, now },
-					);
-				} catch (error) {
-					return error instanceof Error ? error.message : String(error);
-				}
-				toWake.add(session);
-				return true;
-			},
-		});
+		// A persisted notice counts as sent even when waking its owner fails.
+		const timedWrites = writeWakeNotices(timed.due, { dir, now, dryRun });
+		const toWake = new Set(timedWrites.woken.map((item) => item.session));
+
 		for (const item of delivery.written ?? [])
 			if (item.wake) toWake.add(item.session);
 		const notices = [

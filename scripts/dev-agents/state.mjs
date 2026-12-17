@@ -921,6 +921,7 @@ export function openBlocker(
 	const declared = condition
 		? {
 				wait: condition,
+				...(!TIMED_WAITS.has(condition.kind) && { registration: randomUUID() }),
 				status: "waiting",
 				updatedAt: utcNow(now),
 				...(task ? { ask: task } : {}),
@@ -1073,13 +1074,14 @@ export function productionBlockerCanResolve(record, successStartedAt) {
 // updateBlocker() sets a blocker's status. With `expect`, the registration
 // the patrol read (its updatedAt and wait condition), it leaves a blocker
 // declared again since then alone and returns null: the patrol's result was
-// about the registration it read. updatedAt has whole seconds, so a
-// condition declared again within the same second differs only in `wait`.
+// about the registration it read. Declared ordinary waits carry a unique
+// registration so re-registering within the same second can still be detected.
 export function updateBlocker(
 	key,
 	{
 		status,
 		conclusion,
+		resolutionEvent,
 		expect,
 		failureAttempt,
 		expectRegistration,
@@ -1128,16 +1130,21 @@ export function updateBlocker(
 			);
 		if (
 			expect &&
-			((Object.hasOwn(expect, "failureAttempt") &&
-				record.failureAttempt !== expect.failureAttempt) ||
+			((Object.hasOwn(expect, "status") && record.status !== expect.status) ||
+				(Object.hasOwn(expect, "waiting") &&
+					JSON.stringify(record.waiting) !== JSON.stringify(expect.waiting)) ||
+				(Object.hasOwn(expect, "failureAttempt") &&
+					record.failureAttempt !== expect.failureAttempt) ||
 				(record.updatedAt ?? null) !== (expect.updatedAt ?? null) ||
 				JSON.stringify(record.wait ?? null) !==
 					JSON.stringify(expect.wait ?? null))
 		)
 			return null;
+		delete record.resolutionEvent;
 		Object.assign(
 			record,
 			{ status, updatedAt: utcNow(now) },
+			resolutionEvent ? { resolutionEvent } : {},
 			conclusion ? { conclusion } : {},
 			failureAttempt ? { failureAttempt } : {},
 			key === "deploy-production" ? { registration: randomUUID() } : {},
