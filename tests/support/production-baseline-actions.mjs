@@ -493,6 +493,7 @@ export function actionsFixture() {
 	const runs = new Map();
 	const jobs = new Map();
 	const archives = new Map();
+	const approvals = new Map();
 	for (const [
 		id,
 		title,
@@ -521,15 +522,24 @@ export function actionsFixture() {
 			conclusion,
 		};
 		runs.set(id, run);
+		const planFinished = namedJobs.find((row) => row[1] === "Plan")[3][0][3];
+		const applyStarted = namedJobs.find((row) => row[1] === "Apply")[3][0]?.[2];
 		jobs.set(
 			id,
 			namedJobs.map(([jobId, name, outcome, steps]) => ({
 				id: jobId,
 				name,
 				run_id: id,
+				head_sha: head,
 				run_attempt: 1,
 				status: "completed",
 				conclusion: outcome,
+				started_at:
+					steps[0]?.[2] ??
+					(name === "candidate / candidate" ? planFinished : end),
+				completed_at:
+					steps.at(-1)?.[3] ??
+					(name === "candidate / candidate" ? applyStarted : end),
 				steps: steps.map(([stepName, result, started_at, completed_at]) => ({
 					name: stepName,
 					status: "completed",
@@ -614,6 +624,8 @@ export function actionsFixture() {
 		if (path.includes("actions/workflows/") && path.includes("/runs"))
 			return pages("workflow_runs", []);
 		if (path.startsWith("pulls?")) return [];
+		const reviewing = /^actions\/runs\/(\d+)\/approvals$/u.exec(path);
+		if (reviewing) return approvals.get(Number(reviewing[1])) ?? [];
 		const directRun = /^actions\/runs\/(\d+)$/u.exec(path);
 		if (directRun) return runs.get(Number(directRun[1]));
 		const artifactList =
@@ -647,7 +659,7 @@ export function actionsFixture() {
 	const logs = () => "";
 	const queue = () =>
 		targetStatus("production", { api, receipts: artifacts, logs });
-	return { runs, jobs, archives, queue, api, artifacts, logs };
+	return { runs, jobs, archives, approvals, queue, api, artifacts, logs };
 }
 
 export function addIndependentVerification(
@@ -709,6 +721,7 @@ export function addIndependentVerification(
 			sdkSessionWrite: {
 				revision: 176,
 				phase: "legacy",
+				dualAdmission: false,
 				sdkDigest: adoption.sdkDigest,
 				workerDigest: adoption.workerDigest,
 			},

@@ -5,6 +5,7 @@ const digest = "a".repeat(64);
 const baseline = { uid, version: "500", content: digest, hasAnnotations: true };
 const results = { ...baseline, version: "400" };
 const snapshot = {
+	installationId: "fixture",
 	adoption: { revision: 176 },
 	clusterUid: uid,
 	namespaceUid: uid,
@@ -78,16 +79,18 @@ const evidence = () =>
 							version: "300",
 						}),
 					]
-				: [
-						audit(
-							run,
-							index * 3 + 1,
-							"production-preflight-results",
-							"agent-infra-deployer",
-							when,
-							{ version: index === 3 ? "400" : "250" },
-						),
-					]),
+				: index === 1
+					? []
+					: [
+							audit(
+								run,
+								index * 3 + 1,
+								"production-preflight-results",
+								"agent-infra-deployer",
+								when,
+								{ version: index === 3 ? "400" : "250" },
+							),
+						]),
 		])
 		.concat(
 			["kube-system", "agent-infra"].map((name, index) => {
@@ -101,13 +104,23 @@ const evidence = () =>
 				);
 				event.objectRef.resource = "namespaces";
 				event.requestURI = `/api/v1/namespaces/${name}`;
+				if (name === "agent-infra") event.installationId = "fixture";
 				return event;
 			}),
 		);
 const sources = new Map(
 	historical.map(([run]) => [
 		run,
-		{ uid, namespace: "agent-infra-deploy-logs" },
+		{
+			uid,
+			namespace: "agent-infra-deploy-logs",
+			...(run === historical[0][0]
+				? {}
+				: {
+						results:
+							run === 49489674128 ? "not-submitted" : "may-have-submitted",
+					}),
+		},
 	]),
 );
 

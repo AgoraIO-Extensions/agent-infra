@@ -84,6 +84,8 @@ import {
 	workloadResourceConfigurationHashV1,
 } from "../packages/platform-core/src/workload-resource-configuration.ts";
 import { renderAckChart } from "./support/ack-chart.ts";
+import { actionsFixture } from "./support/production-baseline-actions.mjs";
+import { evidence as baselineEvidence } from "./support/production-baseline-evidence.mjs";
 import {
 	createRecoveryFixture,
 	recoveryReference,
@@ -620,6 +622,7 @@ function harness({
 	helmHistoryNamespace,
 	ordinaryReadback = false,
 	adoptionReadback = false,
+	baselineFixture = false,
 	installed = true,
 	contract = true,
 	promotionTag,
@@ -967,7 +970,7 @@ console.log(JSON.stringify(status));
 		source: {
 			sha: sourceSha,
 			repository: "AgoraIO-Extensions/agent-infra",
-			releaseRun: 123,
+			releaseRun: baselineFixture ? 49096863855 : 123,
 			attempt: 1,
 		},
 		manifests,
@@ -1032,6 +1035,7 @@ if (process.argv[2] && process.argv[2] !== "-") writeFileSync(process.argv[2], "
 		Object.entries(rollbackHistory).map(([revision, entry]) => ({
 			revision: Number(revision),
 			status: entry.status ?? (revision === "112" ? "deployed" : "superseded"),
+			...(baselineFixture && { updated: "2026-12-14T17:20:01Z" }),
 		}));
 	const rollbackFrom = storedHistory?.at(-1)?.revision ?? 112;
 	const restoredRevision = rollbackFrom + 1;
@@ -1131,13 +1135,22 @@ if (process.argv[2] && process.argv[2] !== "-") writeFileSync(process.argv[2], "
 					},
 					spec,
 					status: {
+						...(baselineFixture && { podIP: `10.0.0.${index + 1}` }),
 						conditions: [{ type: "Ready", status: "True" }],
 						containerStatuses: [
 							{
 								name: component,
 								imageID: container.image,
 								ready: true,
-								state: { running: {} },
+								state: {
+									running: baselineFixture
+										? { startedAt: "2026-12-14T17:20:01Z" }
+										: {},
+								},
+								...(baselineFixture && {
+									containerID: `containerd://${component}${index}`,
+									restartCount: 0,
+								}),
 							},
 						],
 					},
@@ -2358,6 +2371,460 @@ test("the protected #5758 Apply does not reclaim Pods or change any baseline wit
 	assert.doesNotMatch(
 		h.kubeCalls(),
 		/delete .*pod|patch secret production-preflight-results|patch secret production-secret-baseline/u,
+	);
+});
+
+test("the protected CLI verifies the historical baseline through the actual readback", (t) => {
+	const originalSource = "9bd93116ca254e8368b7b343166cfc07552f4eb5";
+	const adopted = sessionHistorySnapshot("eci", {
+		appSource: originalSource,
+		version: "v0.1.27",
+		releaseRun: 49096863855,
+		retainBoth: false,
+	});
+	const h = harness({
+		baselineFixture: true,
+		adoptionReadback: true,
+		sdkRolloutReadback: true,
+		selectedRelease: adopted.values.deploymentRelease,
+		liveVersion: "v0.1.27",
+		bridgeMeasurement: adopted,
+		historyManifest: adopted.manifest,
+		rollbackHistory: {
+			175: { ...adopted, status: "superseded" },
+			176: { ...adopted, status: "deployed" },
+		},
+	});
+	t.after(h.cleanup);
+	const fixture = join(h.root, "baseline-cli");
+	mkdirSync(fixture);
+	const bin = join(h.root, "bin");
+	renameSync(join(bin, "kubectl"), join(bin, "kubectl-normal"));
+	writeFileSync(
+		join(bin, "kubectl"),
+		`#!/bin/bash
+case "$*" in
+*"get namespace agent-infra -o json") echo '{"metadata":{"name":"agent-infra","uid":"11111111-1111-4111-8111-111111111111","labels":{"agent-infra.agora.io/bootstrap-id":"fixture"}}}' ;;
+*"get secret sh.helm.release.v1.agent-infra.v176"*)
+  if [[ "$*" == *jsonpath* ]]; then
+    printf '%s\\t%s\\t%s\\t%s\\t%s' helm.sh/release.v1 33333333-3333-4333-8333-333333333333 12345 2026-12-14T17:20:01Z deployed
+  else
+    echo '{"type":"helm.sh/release.v1","metadata":{"uid":"33333333-3333-4333-8333-333333333333","resourceVersion":"12345","creationTimestamp":"2026-12-14T17:20:01Z","labels":{"status":"deployed"}},"data":{"release":"offline"}}'
+  fi ;;
+*"get secret production-secret-baseline"*) cat ${JSON.stringify(join(fixture, "object.json"))} ;;
+*"get secret production-preflight-results"*) "${bin}/kubectl-normal" "$@" | node -e 'const o=JSON.parse(require("node:fs").readFileSync(0));o.metadata.uid="44444444-4444-4444-8444-444444444444";process.stdout.write(JSON.stringify(o));' ;;
+*" get Deployment agent-infra-"*) component="${"$"}{*: -3:1}"; cat ${JSON.stringify(h.root)}/active-deployment-"$component".json ;;
+*" get pods -l "*"platform-"*) selector="${"$"}{*: -3:1}"; cat ${JSON.stringify(h.root)}/active-pods-"${"$"}{selector##*=}".json ;;
+*" get replicasets -l "*"platform-"*) selector="${"$"}{*: -3:1}"; node -e 'const phase=process.argv[2].replace("platform-","agent-infra-");console.log(JSON.stringify({items:[require(process.argv[1]+"/active-replicaset-"+phase+"-replicaset.json")]}))' ${JSON.stringify(h.root)} "${"$"}{selector##*=}" ;;
+*) exec "${bin}/kubectl-normal" "$@" ;;
+esac
+`,
+		{ mode: 0o755 },
+	);
+	const original = JSON.parse(
+		readFileSync(join(h.root, "adopted-cluster-baseline.json"), "utf8"),
+	);
+	const archive = JSON.parse(
+		gunzipSync(Buffer.from(original.data["history.gz"], "base64")).toString(),
+	);
+	const [bytes] = Object.values(archive);
+	original.metadata = {
+		uid: "83ea6d01-a9b0-4b16-bbbb-ac33927f5cb1",
+		resourceVersion: "500",
+		annotations: {},
+	};
+	original.data = {
+		"files.gz": gzipSync(JSON.stringify(bytes)).toString("base64"),
+	};
+	const inputs = {
+		DEPLOY_COMMAND: "verify",
+		DEPLOY_BASELINE_CONFIRMATION: "observe",
+	};
+	const newer = {
+		...original,
+		data: {
+			"files.gz": gzipSync(JSON.stringify({})).toString("base64"),
+			"history.gz": gzipSync(JSON.stringify(archive)).toString("base64"),
+		},
+	};
+	const liveBaseline = join(fixture, "object.json");
+	writeFileSync(liveBaseline, JSON.stringify(newer));
+	assert.equal(h.run("plan", inputs), 1);
+	assert.equal(h.receipt().baselineSnapshot, undefined);
+	writeFileSync(liveBaseline, JSON.stringify(original));
+	assert.equal(
+		h.run("plan", inputs),
+		0,
+		`${h.receipt().error}\n${archivedLog(h).slice(-2200)}`,
+	);
+	assert.equal(h.receipt().baselineSnapshot.adoption.revision, 176);
+	assert.equal(
+		h.receipt().baselineSnapshot.baseline.uid,
+		original.metadata.uid,
+	);
+	const oldSnapshot = h.receipt().baselineSnapshot;
+	const archives = join(fixture, "archives");
+	mkdirSync(archives);
+	const github = actionsFixture();
+	const pins = {};
+	for (const archive of github.archives.values()) {
+		const scope = archive.name.startsWith("ordinary-readback-scope-");
+		if (scope) {
+			const syntheticScope = `ordinary-readback-scope-1-apply-${createHash("sha256").update(String(archive.id)).digest("hex")}`;
+			pins[archive.name] = syntheticScope;
+			archive.name = syntheticScope;
+			archive.text = `${syntheticScope}\n`;
+		}
+		const member = join(fixture, scope ? "scope.txt" : "deploy-receipt.json");
+		const path = join(archives, `${archive.id}.zip`);
+		writeFileSync(member, archive.text);
+		execFileSync("zip", ["-q", "-j", path, member]);
+		const digest = `sha256:${createHash("sha256").update(readFileSync(path)).digest("hex")}`;
+		pins[archive.digest] = digest;
+		archive.digest = digest;
+	}
+	const pinPath = join(fixture, "pins.json");
+	writeFileSync(pinPath, JSON.stringify(pins));
+	const external = join(
+		process.cwd(),
+		"tests/support/production-baseline-cli-external.mjs",
+	);
+	renameSync(join(bin, "gh"), join(bin, "gh-normal"));
+	for (const name of ["gh", "aliyun"]) {
+		writeFileSync(
+			join(bin, name),
+			`#!/bin/bash\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(external)} ${name} ${JSON.stringify(fixture)} "$@"\n`,
+			{ mode: 0o755 },
+		);
+	}
+	const cluster = `c${"a".repeat(32)}`;
+	const region = "cn-hangzhou";
+	const originalAudit = baselineEvidence().map((event) => {
+		if (event.objectRef.name === oldSnapshot.helm.name) {
+			event.objectRef.uid = oldSnapshot.helm.uid;
+			if (event.verb === "patch")
+				event.objectRef.resourceVersion = oldSnapshot.helm.version;
+		}
+		if (event.objectRef.resource === "namespaces") {
+			event.objectRef.uid =
+				event.objectRef.name === "kube-system"
+					? oldSnapshot.clusterUid
+					: oldSnapshot.namespaceUid;
+			if (event.objectRef.name === "agent-infra")
+				event.responseObject = {
+					metadata: {
+						labels: {
+							"agent-infra.agora.io/bootstrap-id": oldSnapshot.installationId,
+						},
+					},
+				};
+		}
+		if (event.objectRef.name === "production-preflight-results") {
+			event.objectRef.uid = oldSnapshot.results.uid;
+			event.objectRef.resourceVersion = oldSnapshot.results.version;
+		}
+		return event;
+	});
+	writeFileSync(
+		join(fixture, "cloud-audit.json"),
+		JSON.stringify({ cluster, region, events: originalAudit }),
+	);
+	let kubectl = readFileSync(join(bin, "kubectl"), "utf8");
+	const originalLogs = {
+		49325066018: "$ deploy.sh prod deploy\n$ deploy.sh prod verify\n",
+		49489674128:
+			"$ deploy.sh prod diff\n$ deploy.sh prod gate\n$ deploy.sh prod gate\nDEPLOY_ORDINARY_READBACK_UNAVAILABLE\n",
+		49535013176:
+			"$ deploy.sh prod diff\n$ deploy.sh prod gate\n$ deploy.sh prod deploy\nORDINARY_READBACK_REDEEM_HTTP 403\n",
+		49666752955:
+			"$ deploy.sh prod diff\n$ deploy.sh prod gate\n$ deploy.sh prod deploy\nORDINARY_READBACK_REDEEM_HTTP 403\n",
+	};
+	const logCases = Object.entries(originalLogs)
+		.map(([run, content]) => {
+			const name = `deploy-log-${run}-1-apply`;
+			const record = {
+				metadata: {
+					name,
+					namespace: "agent-infra-deploy-logs",
+					uid: original.metadata.uid,
+				},
+				data: { "output.log.gz": gzipSync(content).toString("base64") },
+			};
+			return `*"get secret ${name}"*) printf '%s' '${JSON.stringify(record)}' ;;`;
+		})
+		.join("\n");
+	kubectl = kubectl.replace(
+		'case "$*" in\n',
+		'case "$*" in\n' + logCases + "\n",
+	);
+	writeFileSync(join(bin, "kubectl"), kubectl);
+	const deploymentId = 49732000000;
+	const firstVerify = 49730000001;
+	const secondVerify = 49733000002;
+	const workflow = github.runs.get(49325066018);
+	const timestamps = {
+		first: ["2026-12-16T06:00:00Z", "2026-12-16T06:04:00Z"],
+		plan: ["2026-12-16T06:10:00Z", "2026-12-16T06:13:00Z"],
+		second: ["2026-12-16T06:14:00Z", "2026-12-16T06:15:00Z"],
+	};
+	const entries = {};
+	const format = (name, run, conclusion, times) => ({
+		id:
+			run +
+			[
+				"Plan",
+				"candidate",
+				"candidate / candidate",
+				"Approve",
+				"Apply",
+			].indexOf(name) +
+			100,
+		name,
+		run_id: run,
+		run_attempt: 1,
+		head_sha: executorSha,
+		status: conclusion ? "completed" : "in_progress",
+		conclusion,
+		started_at: times[0],
+		completed_at: times[1],
+		steps:
+			name === "Plan" || name === "Apply"
+				? [
+						{
+							name,
+							status: conclusion ? "completed" : "in_progress",
+							conclusion,
+							started_at: times[0],
+							completed_at: times[1],
+						},
+						...(name === "Plan"
+							? [
+									{
+										name: "Upload plan receipt",
+										status: "completed",
+										conclusion: "success",
+										started_at: times[1],
+										completed_at: times[1],
+									},
+								]
+							: []),
+					]
+				: [],
+	});
+	const writeActions = () => {
+		for (const [id, run] of github.runs) {
+			entries[`actions/runs/${id}/attempts/1`] = run;
+			entries[`actions/runs/${id}/attempts/1/jobs?per_page=100`] = github.api(
+				`actions/runs/${id}/attempts/1/jobs?per_page=100`,
+			);
+			const scope = github.api(`actions/runs/${id}/artifacts?per_page=100`)[0]
+				.artifacts;
+			const available = scope
+				.filter((archive) => existsSync(join(archives, `${archive.id}.zip`)))
+				.map((archive) => ({
+					id: archive.id,
+					name: archive.name,
+					digest: archive.digest,
+					expired: false,
+					workflow_run: archive.run,
+					size_in_bytes: readFileSync(join(archives, `${archive.id}.zip`))
+						.length,
+				}));
+			entries[`actions/runs/${id}/artifacts?per_page=100`] = [
+				{ artifacts: available, total_count: available.length },
+			];
+			for (const item of available)
+				entries[`actions/runs/${id}/artifacts?name=${item.name}&per_page=2`] = {
+					artifacts: [item],
+					total_count: 1,
+				};
+		}
+		entries["actions/workflows/deploy-production.yml/runs?per_page=100"] =
+			github.api("actions/workflows/deploy-production.yml/runs?per_page=100");
+		entries["actions/workflows/maintain-agent-volumes.yml/runs?per_page=100"] =
+			github.api(
+				"actions/workflows/maintain-agent-volumes.yml/runs?per_page=100",
+			);
+		writeFileSync(join(fixture, "actions.json"), JSON.stringify(entries));
+	};
+	const publishCurrent = (id, command, dates) => {
+		const artifact = h.uploadAdministratorPlan(
+			id,
+			join(h.env().RUNNER_TEMP, "deploy-receipt.json"),
+		);
+		const native = JSON.parse(
+			readFileSync(join(h.root, `plan-artifact-${id}.json`), "utf8"),
+		);
+		copyFileSync(
+			join(h.root, `${native.id}.zip`),
+			join(archives, `${native.id}.zip`),
+		);
+		const run = {
+			...workflow,
+			id,
+			head_sha: executorSha,
+			display_title: `workflow_dispatch | deploy-production | ${command}`,
+			run_started_at: dates[0],
+			created_at: dates[0],
+			updated_at: dates[1],
+			status: command === "verify" ? "completed" : "in_progress",
+			conclusion: command === "verify" ? "success" : null,
+		};
+		github.runs.set(id, run);
+		github.archives.set(native.id, {
+			id: native.id,
+			name: native.name,
+			digest: native.digest,
+			run: {
+				...native.workflow_run,
+				repository_id: 1316991471,
+				head_repository_id: 1316991471,
+			},
+		});
+		if (command === "verify")
+			github.jobs.set(
+				id,
+				["Plan", "candidate", "Approve", "Apply"].map((name) =>
+					format(name, id, name === "Plan" ? "success" : "skipped", dates),
+				),
+			);
+		return { ...artifact, GITHUB_REPOSITORY_ID: "1316991471" };
+	};
+	writeActions();
+	assert.equal(
+		h.run("plan", { ...inputs, GITHUB_RUN_ID: String(firstVerify) }),
+		0,
+		h.receipt().error,
+	);
+	publishCurrent(firstVerify, "verify", timestamps.first);
+	github.runs.set(deploymentId, {
+		...workflow,
+		id: deploymentId,
+		head_sha: executorSha,
+		status: "in_progress",
+		conclusion: null,
+		run_started_at: timestamps.plan[0],
+		created_at: timestamps.plan[0],
+		updated_at: timestamps.plan[1],
+	});
+	github.jobs.set(deploymentId, [
+		format("Plan", deploymentId, null, [timestamps.plan[0], null]),
+	]);
+	writeActions();
+	const deploy = {
+		DEPLOY_COMMAND: "deploy",
+		DEPLOY_VERSION: "v0.1.27",
+		GITHUB_RUN_ID: String(deploymentId),
+		DEPLOY_BASELINE_CONFIRMATION: `${firstVerify}:${cluster}:${region}:${originalSource}`,
+	};
+	const providerEnv = {
+		NODE_OPTIONS: `--import=${join(process.cwd(), "tests/support/production-baseline-pins.mjs")} --import=${join(process.cwd(), "tests/support/production-baseline-kubernetes.mjs")}`,
+		BASELINE_TEST_HISTORICAL_PINS: pinPath,
+		BASELINE_TEST_APIS: fixture,
+		ACTIONS_ID_TOKEN_REQUEST_URL:
+			"https://oidc.actions.githubusercontent.com/test",
+		ACTIONS_ID_TOKEN_REQUEST_TOKEN: "synthetic",
+	};
+	assert.equal(
+		h.run("plan", { ...deploy, ...providerEnv }),
+		0,
+		`${h.receipt().error}\n${archivedLog(h).slice(-2400)}`,
+	);
+	const planOutput = h.output();
+	const artifact = publishCurrent(deploymentId, "deploy", timestamps.plan);
+	assert.equal(
+		h.run("plan", { ...inputs, GITHUB_RUN_ID: String(secondVerify) }),
+		0,
+		h.receipt().error,
+	);
+	publishCurrent(secondVerify, "verify", timestamps.second);
+	github.jobs.set(deploymentId, [
+		format("Plan", deploymentId, "success", timestamps.plan),
+		format("candidate / candidate", deploymentId, "success", [
+			"2026-12-16T06:13:01Z",
+			"2026-12-16T06:16:00Z",
+		]),
+		format("Approve", deploymentId, "success", [
+			"2026-12-16T06:16:01Z",
+			"2026-12-16T06:17:00Z",
+		]),
+		format("Apply", deploymentId, null, ["2026-12-16T06:18:00Z", null]),
+	]);
+	entries[`actions/runs/${deploymentId}/approvals`] = [
+		{
+			state: "approved",
+			user: { id: 1 },
+			environments: [{ name: "production-approval" }],
+		},
+	];
+	writeActions();
+	const args = {
+		...deployApply,
+		...artifact,
+		...deploy,
+		APPROVAL_RESULT: "success",
+		PLANNED_RELEASE: Array.from(
+			planOutput.matchAll(/^release_identity=(.*)$/gmu),
+		).at(-1)?.[1],
+		PLANNED_REASONS: Array.from(
+			planOutput.matchAll(/^approval_reasons=(.*)$/gmu),
+		).at(-1)?.[1],
+		...providerEnv,
+	};
+	assert.equal(
+		h.run("apply", args),
+		0,
+		`${h.receipt().error}\n${archivedLog(h).slice(-2600)}`,
+	);
+	assert.equal(h.receipt().baselineConsumption.state, "consumed");
+	assert.deepEqual(h.receipt().secretBaseline.updated, []);
+	assert.deepEqual(h.receipt().secretBaseline.removed, []);
+	assert.equal(h.receipt().secretBaseline.readbackVerified, true);
+	assert.doesNotMatch(
+		h.kubeCalls(),
+		/delete .*pod|patch secret production-secret-baseline/u,
+	);
+	assert.equal(
+		h.calls().filter((call) => call === "deploy.sh prod deploy").length,
+		1,
+	);
+	assert.ok(
+		h
+			.receipt()
+			.steps.some((step) => step.name === "verify" && step.exitCode === 0),
+	);
+	const apply = github.jobs.get(deploymentId).at(-1);
+	Object.assign(
+		apply,
+		format("Apply", deploymentId, "success", [
+			"2026-12-16T06:18:00Z",
+			"2026-12-16T06:19:00Z",
+		]),
+	);
+	Object.assign(github.runs.get(deploymentId), {
+		status: "completed",
+		conclusion: "success",
+		updated_at: "2026-12-16T06:19:01Z",
+	});
+	entries[`actions/jobs/${apply.id}/logs`] = h.stdout();
+	writeActions();
+	const beforeReadback = readFileSync(join(fixture, "audit.jsonl"), "utf8");
+	assert.equal(
+		h.run("plan", {
+			DEPLOY_COMMAND: "status",
+			DEPLOY_BASELINE_CONFIRMATION: `status:${deploymentId}:${cluster}:${region}`,
+		}),
+		0,
+		h.receipt().error,
+	);
+	assert.equal(h.receipt().baselineConsumption.state, "consumed");
+	assert.equal(
+		readFileSync(join(fixture, "audit.jsonl"), "utf8"),
+		beforeReadback,
+	);
+	assert.equal(
+		h.calls().filter((call) => call === "deploy.sh prod deploy").length,
+		1,
 	);
 });
 

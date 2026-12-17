@@ -14,7 +14,7 @@ import type { CachePreparationReceipt } from "./production-image-cache.ts";
 import { adoptedProductionRelease, productionAdoptionHistoryLimit, type FailedApply, type ProductionAdoption } from "./production-adoption.ts";
 import { productionPreflightProtocolVersion, reclaimStalePreflightPods, type PreflightToolSource } from "./production-template-measurement.ts";
 import { openArtifactEnvironment } from "./production-action/artifact-environment.ts";
-import { type BaselineReceipt, baselineFiles, readBaselineFile, restoreSecretBaseline, syncSecretBaseline } from "./secret-baseline.ts";
+import { type BaselineReceipt, baselineFiles, confirmAdoptedCurrentSecretBaseline, readBaselineFile, restoreSecretBaseline, syncSecretBaseline } from "./secret-baseline.ts";
 import { deriveImageBindings, releaseImageDigests } from "./release-image-bindings.ts";
 import { acceptanceResultStage } from "./task-acceptance-readback.ts";
 import { selectPublicationIds } from "./release-publication-ids.ts";
@@ -26,7 +26,8 @@ import { previewArtifactReader } from "../release/preview-artifact.ts";
 import { historicalActionsLists, historicalBaselineWindow, historicalProductionBaseline,
 	readBaselineClaimRequest } from "../release/production-baseline-history.ts";
 import { readProductionBaselineAudit, type AuditTarget } from "./production-baseline-audit.ts";
-import { baselineApproval, baselineContent, baselineDigest, baselineObject, historicalBaselineApplies, readBaselineConsumption, runProtectedBaselineConfirmation,
+import { baselineApproval, baselineContent, baselineDigest, baselineObject, confirmBaselineAuditRead, historicalBaselineApplies, historicalResultWriteBoundary,
+	readBaselineConsumption, runProtectedBaselineConfirmation, type HistoricalLog,
 	type BaselineObject, type BaselinePlan, type BaselineSnapshot } from "./production-baseline-confirmation.ts";
 import { originalPublicationRun, requireOriginalImages, restorePublicationPlan, type PublicationObservation } from "./production-publication-resume.ts";
 import { legacyProductionEvaluationMaterial, productionEvaluationReference, productionPublicationWorkerValues, readProductionEvaluationInput, readProductionPublicationSettings, requireProductionEvaluationEnvironmentValues, requireProductionEvaluationRender,
@@ -58,7 +59,7 @@ export const commands = ["status", "diff", "deploy", "verify", "accept", "rollba
 export type Command = (typeof commands)[number];
 export type Phase = "plan" | "apply";
 type SdkWritePhase = "compatibility" | "enabled";
-export type Inputs = { command: Command; helmCommit?: string; revision?: number; version?: string; sdkWritePhase?: SdkWritePhase; sdkWriteBaselineRevision?: number; resume?: { run: number; attempt: number }; baselineObservation?: boolean; baselineConfirmation?: AuditTarget & { verifyRun: string }; baselineStatus?: AuditTarget & { run: string } };
+export type Inputs = { command: Command; helmCommit?: string; revision?: number; version?: string; sdkWritePhase?: SdkWritePhase; sdkWriteBaselineRevision?: number; resume?: { run: number; attempt: number }; baselineObservation?: boolean; baselineConfirmation?: AuditTarget & { verifyRun: string; sourceSha: string }; baselineStatus?: AuditTarget & { run: string } };
 export type Step = { name: string; exitCode: number; seconds: number; errorCodes?: string[]; stageCode?: StageCode };
 export type MigrationState = { pending: number; databaseAhead: boolean } | { unreadable: true };
 export type OfflineCheck = "executor" | "deployment-repository" | "render" | "image-bindings" | "cache-groups" | "preflight-results" | "registry" | "diff" | "approval";
@@ -232,7 +233,7 @@ export function parseInputs(env: Record<string, string | undefined>): Inputs {
 	const recovery = env.DEPLOY_RESUME ?? "";
 	const baseline = env.DEPLOY_BASELINE_CONFIRMATION ?? "";
 	const baselineObservation = baseline === "observe" && command === "verify";
-	const confirmation = /^([1-9][0-9]{0,14}):(c[0-9a-f]{32}):([a-z0-9-]{2,32})$/u.exec(baseline);
+	const confirmation = /^([1-9][0-9]{0,14}):(c[0-9a-f]{32}):([a-z0-9-]{2,32}):([0-9a-f]{40})$/u.exec(baseline);
 	const baselineStatus = command === "status" && /^status:([1-9][0-9]{0,14}):(c[0-9a-f]{32}):([a-z0-9-]{2,32})$/u.exec(baseline);
 	if (baseline && !baselineObservation && !baselineStatus && (!confirmation || command !== "deploy" || recovery || !version))
 		throw new DeployError("DEPLOY_INPUT_INVALID", "baseline confirmation requires the designated independent Verify, audit target and a pinned deploy version");
@@ -257,7 +258,7 @@ export function parseInputs(env: Record<string, string | undefined>): Inputs {
 		...(version ? { version } : {}),
 		...(baselineObservation && { baselineObservation: true }),
 		...(baselineStatus && { baselineStatus: { run: baselineStatus[1]!, cluster: baselineStatus[2]!, region: baselineStatus[3]! } }),
-		...(confirmation && { baselineConfirmation: { verifyRun: confirmation[1]!, cluster: confirmation[2]!, region: confirmation[3]! } }),
+		...(confirmation && { baselineConfirmation: { verifyRun: confirmation[1]!, cluster: confirmation[2]!, region: confirmation[3]!, sourceSha: confirmation[4]! } }),
 		...(sdkWritePhase === "unchanged" ? {} : { sdkWritePhase }),
 		...(resume ? { resume: { run: Number(resume[1]), attempt: Number(resume[2]) } } : {}),
 		...(command === "rollback" ? { revision: Number(revision) } : {}),
@@ -2998,27 +2999,38 @@ async function baselineSnapshot(context: Context): Promise<BaselineSnapshot> {
 		adoption.version !== historicalProductionBaseline.version ||
 		!isDeepStrictEqual(adoption.publication, historicalProductionBaseline.publication))
 		throw new DeployError("DEPLOY_BASELINE_CONFIRMATION_UNAVAILABLE", "the originally adopted release cannot be confirmed");
-	const { clusterUid, namespaceUid } = sessionRecoveryInstallation(context);
+	const { clusterUid, namespaceUid, installationId } = sessionRecoveryInstallation(context);
 	const object = (namespace: string, name: string) =>
 		baselineObject(JSON.parse(capture(context, "kubectl", ["-n", namespace, "get", "secret", name, "-o", "json"], { secret: true })));
 	const historyNamespace = JSON.parse(capture(context, "kubectl", ["get", "namespace", lane.helmHistoryNamespace, "-o", "json"], { secret: true }));
-	if (!clusterUid || !namespaceUid || historyNamespace.metadata?.name !== lane.helmHistoryNamespace ||
+	if (!clusterUid || !namespaceUid || !installationId || historyNamespace.metadata?.name !== lane.helmHistoryNamespace ||
 		!/^[0-9a-f-]{36}$/u.test(historyNamespace.metadata.uid) || historyNamespace.metadata.deletionTimestamp)
 		throw new DeployError("DEPLOY_BASELINE_CONFIRMATION_UNAVAILABLE", "the production history namespace cannot be confirmed");
 	const name = `sh.helm.release.v1.${lane.release}.v${adoption.revision}`;
-	const revision = object(lane.helmHistoryNamespace, name);
+	const history = readHistory(context, productionAdoptionHistoryLimit);
+	if (!history?.some(entry => entry.revision === 175 && entry.status === "superseded"))
+		throw new Error("the original superseded predecessor revision is unavailable");
+	const helmObject = JSON.parse(capture(context, "kubectl",
+		["-n", lane.helmHistoryNamespace, "get", "secret", name, "-o", "json"], { secret: true }));
+	const revision = baselineObject(helmObject);
+	const exactHelmBinding = createHash("sha256").update([helmObject.type, revision.uid, revision.version,
+		helmObject.metadata.creationTimestamp, helmObject.metadata.labels?.status].join("\t")).digest("hex");
+	if (exactHelmBinding !== adoption.revisionRecordSha256) throw new Error("Helm object identity changed within the current observation");
 	const { readProductionReplicaIdentity } = await import("./ordinary-production-readback.ts");
 	const replicas = baselineDigest(readProductionReplicaIdentity(context.env.KUBECONFIG!, lane.helmHistoryNamespace, releaseManifest(context, adoption.revision)));
-	return { adoption, clusterUid, namespaceUid, historyNamespace: lane.helmHistoryNamespace,
+	const baseline = object(secretNamespace, "production-secret-baseline");
+	const version = confirmAdoptedCurrentSecretBaseline(context.liveBaselineHash!, retainedBaselineHashes(context), baselineKubectl(context));
+	if (baseline.version !== version) throw new Error("current secret baseline changed during observation");
+	return { adoption, clusterUid, namespaceUid, installationId, historyNamespace: lane.helmHistoryNamespace,
 		historyNamespaceUid: historyNamespace.metadata.uid, helm: { name, uid: revision.uid, version: revision.version },
-		baseline: object(secretNamespace, "production-secret-baseline"), results: object(secretNamespace, resultSecret), replicas };
+		baseline, results: object(secretNamespace, resultSecret), replicas };
 }
 
 function baselineAudit(context: Context, target: AuditTarget) {
 	return readProductionBaselineAudit(
 		args => JSON.parse(capture(context, "aliyun", args, { secret: true, timeout: 45_000 })),
 		target, Date.parse(historicalBaselineWindow.startedAt) - 1_000, Date.now(),
-	).events;
+	);
 }
 
 function liveBaselineObject(context: Context) {
@@ -3030,8 +3042,13 @@ function baselineConsumptionStatus(context: Context, target: AuditTarget & { run
 	try {
 		const reader = previewArtifactReader(context.env, context.env.GH_TOKEN, context.work);
 		const claim = readBaselineClaimRequest((path, flags) => reader.json(path, !!flags?.includes("--paginate")), reader, target.run);
+		const evidence = baselineAudit(context, target);
+		if (claim.region !== target.region || claim.auditSource?.cluster !== evidence.cluster || claim.auditSource?.project !== evidence.project)
+			throw new Error("status reads the original protected audit source");
+		let live: BaselineObject | undefined;
+		try { live = liveBaselineObject(context); } catch { /* Without a live read, a rejection stays unknown. */ }
 		context.receipt.baselineConsumption = readBaselineConsumption(
-			baselineAudit(context, target), claim.original, claim.marker, claim.managerHash,
+			evidence.events, claim.original, claim.marker, claim.managerHash, live,
 		);
 	} catch {
 		context.receipt.baselineConsumption = { state: "unknown" };
@@ -3039,18 +3056,16 @@ function baselineConsumptionStatus(context: Context, target: AuditTarget & { run
 }
 
 function historicalApplyLogs(context: Context) {
-	const originals = new Map<number, { uid: string; namespace: string }>();
+	const originals = new Map<number, HistoricalLog>();
 	for (const run of [historicalProductionBaseline.run, ...historicalBaselineApplies.map(([attempt]) => attempt)]) {
 		const name = `deploy-log-${run}-1-apply`;
 		const namespace = logNamespace;
 		const object = JSON.parse(capture(context, "kubectl", ["-n", namespace, "get", "secret", name, "-o", "json"], { secret: true }));
 		const output = gunzipSync(Buffer.from(object.data?.["output.log.gz"] ?? "", "base64"), { maxOutputLength: 8 * 1024 * 1024 }).toString("utf8");
-		const marker = run === historicalProductionBaseline.run ? /deploy\.sh prod deploy/u
-			: run === 49489674128 ? /DEPLOY_ORDINARY_READBACK_UNAVAILABLE/u : /ORDINARY_READBACK_REDEEM_HTTP/u;
 		if (object.metadata?.name !== name || object.metadata.namespace !== namespace ||
-			typeof object.metadata.uid !== "string" || !marker.test(output))
+			typeof object.metadata.uid !== "string")
 			throw new Error("the original protected Apply log does not prove the pre-deploy gate boundary");
-		originals.set(run, { uid: object.metadata.uid, namespace });
+		originals.set(run, { uid: object.metadata.uid, namespace, results: historicalResultWriteBoundary(run, output) });
 	}
 	return originals;
 }
@@ -3073,7 +3088,7 @@ async function baselineConfirmation(context: Context, plan?: Receipt) {
 		phase: context.phase, receipt: context.receipt, plan, env: context.env, target, reader,
 		api: (path, flags) => reader.json(path, !!flags?.includes("--paginate")),
 		readSnapshot: () => baselineSnapshot(context),
-		readAudit: () => baselineAudit(context, target),
+		readAudit: () => confirmBaselineAuditRead(context.env, () => baselineAudit(context, target)),
 		readLogs: () => historicalApplyLogs(context),
 		readObject: () => liveBaselineObject(context),
 		confirmMain: () => confirmDeploymentMain(context), log: console.log,
@@ -3417,7 +3432,7 @@ async function apply(context: Context): Promise<void> {
 				} catch {
 					throw new DeployError("DEPLOY_HISTORY_RECEIPT_WRITE_FAILED", "immutable historical receipt ConfigMap was not confirmed");
 				}
-			} else if (measured || resultPublished) {
+			} else if (measured || resultPublished || consumedBaseline) {
 				beforeWrite();
 			}
 			startStage(context, "deploy");

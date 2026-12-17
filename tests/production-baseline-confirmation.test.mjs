@@ -10,6 +10,7 @@ import {
 	actionsFixture,
 	addIndependentVerification,
 } from "./support/production-baseline-actions.mjs";
+import { snapshot } from "./support/production-baseline-evidence.mjs";
 
 test("the real protected Plan and Apply confirmation consume once after two native Verify jobs and approval", (t) => {
 	const directory = mkdtempSync(
@@ -66,6 +67,12 @@ test("historical identity requires every original readback scope and every attem
 		(fixture) => (fixture.runs.get(49489674128).run_attempt = 2),
 		(fixture) => fixture.jobs.get(49686859449).pop(),
 		(fixture) => fixture.runs.delete(49462625882),
+		(fixture) => {
+			const jobs = fixture.jobs.get(49489674128);
+			jobs.find((job) => job.name === "Plan").steps[0].completed_at = jobs.find(
+				(job) => job.name === "Apply",
+			).steps[0].completed_at;
+		},
 	]) {
 		const fixture = actionsFixture();
 		alter(fixture);
@@ -117,5 +124,54 @@ test("a fresh protected Verify confirms only the current adoption of the recogni
 	);
 	assert.equal(result.command, undefined);
 	fixture.jobs.get(id)[0].steps[0].started_at = "2026-12-16T05:59:00Z";
-	assert.equal((await release()).baselineConfirmation.currentVerify, undefined);
+	assert.equal(
+		(await release()).baselineConfirmation?.currentVerify,
+		undefined,
+	);
+});
+
+test("the same Daily history requires an explicit baseline confirmation assignment for its frozen source", async () => {
+	const fixture = actionsFixture();
+	const verify = addIndependentVerification(fixture, {
+		baselineSnapshot: snapshot,
+	});
+	const source = execFileSync("git", ["rev-parse", "HEAD"], {
+		encoding: "utf8",
+	}).trim();
+	const failure = fixture.queue().failure;
+	const correction = {
+		key: "deploy-production",
+		status: "located",
+		investigator: "releaser",
+		failureAttempt: `${failure.run}/${failure.attempt}`,
+		failureWindow: `${failure.startedAt}/${failure.endedAt}`,
+		updatedAt: "2026-12-16T05:00:00Z",
+		conclusion: `已修正生产 Plan ${failure.run}/${failure.attempt} ${source}。复核冻结输入。`,
+	};
+	const release = (baselineAuthorizedSource, overrides = {}) =>
+		readProductionRelease(source, String(verify), undefined, {
+			api: fixture.api,
+			artifacts: fixture.artifacts,
+			logs: fixture.logs,
+			blockers: () => [correction],
+			baselineAuditTarget: `c${"a".repeat(32)}:cn-hangzhou`,
+			baselineAuthorizedSource,
+			...overrides,
+		});
+	for (const [authorization, overrides] of [
+		[undefined, {}],
+		["a".repeat(40), {}],
+		[source, { blockers: () => [] }],
+		[source, { emergency: true }],
+	]) {
+		const denied = await release(authorization, overrides);
+		assert.equal(denied.action, "investigate");
+		assert.equal(denied.run, 49718697384);
+		assert.equal(denied.command, undefined);
+	}
+	const approved = await release(source);
+	assert.equal(approved.action, "publication");
+	assert.equal(approved.sourceSha, source);
+	assert.equal(approved.baselineConfirmation.currentVerify.run, verify);
+	assert.equal(fixture.queue().status, "chain-failed");
 });

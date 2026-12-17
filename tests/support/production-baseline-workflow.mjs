@@ -86,17 +86,32 @@ const common = {
 		verifyRun: String(firstVerify),
 		cluster: `c${"a".repeat(32)}`,
 		region: "cn-hangzhou",
+		sourceSha: "b".repeat(40),
 	},
 	api: fixture.api,
 	reader: fixture.artifacts,
 	readSnapshot: async () => ({ ...snapshot, baseline: object() }),
-	readAudit,
+	readAudit: () => ({
+		events: readAudit(),
+		cluster: `c${"a".repeat(32)}`,
+		project: "test-ack-audit",
+	}),
 	readLogs: () => sources,
 	readObject: object,
 	confirmMain: () => undefined,
 	log: () => undefined,
 };
 const plan = receipt("plan");
+fixture.jobs.set(runId, [
+	{
+		id: 9999,
+		name: "Plan",
+		status: "in_progress",
+		run_id: runId,
+		run_attempt: 1,
+		head_sha: dispatch,
+	},
+]);
 await runProtectedBaselineConfirmation({
 	...common,
 	phase: "plan",
@@ -110,6 +125,14 @@ plan.approval = {
 	required: true,
 	reasons: ["production-baseline-confirmation"],
 };
+fixture.runs.get(runId).updated_at = planFinished;
+fixture.approvals.set(runId, [
+	{
+		state: "approved",
+		user: { id: 1 },
+		environments: [{ name: "production-approval" }],
+	},
+]);
 
 fixture.jobs.set(
 	runId,
@@ -122,11 +145,30 @@ fixture.jobs.set(
 		id: 9999 + index,
 		name,
 		run_id: runId,
+		head_sha: dispatch,
 		run_attempt: 1,
 		status: ended ? "completed" : "in_progress",
 		conclusion: ended ? "success" : null,
 		completed_at: ended,
 		started_at: ended || "2026-12-16T06:18:00Z",
+		steps:
+			name === "Plan"
+				? ["Plan", "Upload plan receipt"].map((step) => ({
+						name: step,
+						status: "completed",
+						conclusion: "success",
+						started_at: ended,
+						completed_at: ended,
+					}))
+				: name === "Apply"
+					? [
+							{
+								name,
+								status: "in_progress",
+								started_at: "2026-12-16T06:18:00Z",
+							},
+						]
+					: [],
 	})),
 );
 const second = addIndependentVerification(fixture, {
@@ -147,6 +189,75 @@ for (const [invalid, message] of [
 	],
 	[
 		{ ...common, target: { ...common.target, cluster: `c${"b".repeat(32)}` } },
+		/assigned cluster/u,
+	],
+	[
+		{
+			...common,
+			readAudit: () => ({
+				...common.readAudit(),
+				project: "replaced-audit-project",
+			}),
+		},
+		/frozen Plan/u,
+	],
+	[
+		{
+			...common,
+			readAudit: () => {
+				const observation = common.readAudit();
+				const earlierPatch = observation.events.find(
+					(event) => event.objectRef.name === "production-preflight-results",
+				);
+				earlierPatch.responseStatus.code = 409;
+				return observation;
+			},
+		},
+		/frozen Plan/u,
+	],
+	[
+		{
+			...common,
+			reader: {
+				readVerified: (run, name, member) => {
+					const artifact = fixture.artifacts.readVerified(run, name, member);
+					return run === firstVerify
+						? { ...artifact, id: artifact.id + 1 }
+						: artifact;
+				},
+			},
+		},
+		/frozen Plan/u,
+	],
+	[
+		{
+			...common,
+			reader: {
+				readVerified: (run, name, member) => {
+					const artifact = fixture.artifacts.readVerified(run, name, member);
+					return run === firstVerify
+						? { ...artifact, digest: `sha256:${"8".repeat(64)}` }
+						: artifact;
+				},
+			},
+		},
+		/frozen Plan/u,
+	],
+	[
+		{
+			...common,
+			api: (path, flags) => {
+				const response = fixture.api(path, flags);
+				return path === `actions/runs/${runId}/attempts/1/jobs?per_page=100`
+					? response.map((page) => ({
+							...page,
+							jobs: page.jobs.map((job) =>
+								job.name === "Plan" ? { ...job, id: job.id + 77 } : job,
+							),
+						}))
+					: response;
+			},
+		},
 		/frozen Plan/u,
 	],
 ]) {
@@ -160,6 +271,12 @@ for (const [invalid, message] of [
 		message,
 	);
 	assert.equal(object().marker, undefined);
+	assert.equal(
+		readAudit().filter((event) =>
+			event.requestURI.includes("fieldManager=production-baseline"),
+		).length,
+		0,
+	);
 }
 const apply = receipt("apply");
 const consumed = await runProtectedBaselineConfirmation({

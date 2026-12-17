@@ -262,11 +262,12 @@ function correctedSource(queue: Queue, blockers: typeof listBlockers): string | 
 
 export async function readProductionRelease(sourceSha: string, verifyRun: string, mirrorRun?: string, {
 	api = github, artifacts = previewArtifactReader(process.env, process.env.GH_TOKEN, tmpdir()),
-	cwd = process.cwd(), emergency = false, blockers = listBlockers, logs, baselineAuditTarget,
+	cwd = process.cwd(), emergency = false, blockers = listBlockers, logs, baselineAuditTarget, baselineAuthorizedSource,
 }: { api?: typeof github; artifacts?: ReturnType<typeof previewArtifactReader>; cwd?: string; emergency?: boolean;
-	blockers?: typeof listBlockers; logs?: (id: number) => string; baselineAuditTarget?: string } = {}) {
+	blockers?: typeof listBlockers; logs?: (id: number) => string; baselineAuditTarget?: string; baselineAuthorizedSource?: string } = {}) {
 	assert(sha.test(sourceSha), "expected the frozen candidate's full source SHA");
 	assert(baselineAuditTarget === undefined || /^c[0-9a-f]{32}:[a-z0-9-]{2,32}$/u.test(baselineAuditTarget), "invalid baseline audit target");
+	assert(baselineAuthorizedSource === undefined || sha.test(baselineAuthorizedSource), "invalid frozen candidate in the baseline assignment");
 	const queue = (): Queue => targetStatus("production", { api, receipts: artifacts, logs });
 	const input = { sourceSha, contains: (ancestor: string, descendant: string) => contains(cwd, ancestor, descendant), emergency };
 	const inspect = (snapshot: Queue, candidate?: Candidate) => {
@@ -283,7 +284,7 @@ export async function readProductionRelease(sourceSha: string, verifyRun: string
 		if (snapshot.active.length || (snapshot.deployed?.rollback && !emergency)) return stopped();
 		const correction = snapshot.status === "chain-failed" ? correctedSource(snapshot, blockers) : undefined;
 		if (snapshot.baselineConfirmation) {
-			if (!baselineAuditTarget || correction !== sourceSha || emergency) return stopped();
+			if (!baselineAuditTarget || baselineAuthorizedSource !== sourceSha || correction !== sourceSha || emergency) return stopped();
 			try {
 				const verify = readHistoricalBaselineVerify(snapshot.verifyRuns, verifyRun, api, artifacts);
 				assert(verify.snapshot && !verify.snapshot.baseline.marker, "baseline already consumed or unobserved");
@@ -292,7 +293,7 @@ export async function readProductionRelease(sourceSha: string, verifyRun: string
 				const decision = productionReleaseDecision({ ...input, receipt, candidate,
 					queue: { ...snapshot, status: "idle", deployed: { ...verify.adoption } } });
 				if (decision.action === "deploy")
-					decision.command.push("-f", `baseline_confirmation=${verifyRun}:${baselineAuditTarget}`);
+					decision.command.push("-f", `baseline_confirmation=${verifyRun}:${baselineAuditTarget}:${sourceSha}`);
 				return { ...decision, baselineConfirmation: { ...snapshot.baselineConfirmation, currentVerify: verify } };
 			} catch {
 				return stopped();
@@ -332,8 +333,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 	try {
 		const args = process.argv.slice(2);
 		const emergency = args[0] === "--emergency";
-		const [sourceSha, verifyRun, mirrorRun, baselineAuditTarget] = emergency ? args.slice(1) : args;
-		console.log(JSON.stringify(await readProductionRelease(sourceSha, verifyRun, mirrorRun || undefined, { emergency, baselineAuditTarget }), null, 2));
+		const baselineAssignment = args[0] === "--daily-baseline-5758";
+		const baselineAuthorizedSource = baselineAssignment ? args[1] : undefined;
+		const [sourceSha, verifyRun, mirrorRun, baselineAuditTarget] = args.slice(emergency ? 1 : baselineAssignment ? 2 : 0);
+		console.log(JSON.stringify(await readProductionRelease(sourceSha, verifyRun, mirrorRun || undefined,
+			{ emergency, baselineAuditTarget, baselineAuthorizedSource }), null, 2));
 	} catch (error) {
 		console.error(error instanceof assert.AssertionError ? error.message : "production release evidence unavailable");
 		process.exitCode = 1;

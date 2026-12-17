@@ -12,6 +12,7 @@ export type AuditEvent = {
 	stageTimestamp: string;
 	responseStatus?: { code: number };
 	objectRef?: { resource: string; namespace?: string; name?: string; uid?: string; resourceVersion?: string };
+	installationId?: string;
 };
 
 const maxPages = 100;
@@ -19,13 +20,13 @@ const trackedNamespaces = ["agent-infra", "agent-infra-deployer", "agent-infra-d
 type CloudQuery = (args: string[]) => any;
 const timestamp = (value: number) => new Date(Math.floor(value / 1000) * 1000).toISOString().replace(".000Z", "Z");
 
-function managementEvents(query: CloudQuery, target: AuditTarget, from: number, through: number) {
+function managementEvents(query: CloudQuery, target: AuditTarget, resource: string, from: number, through: number) {
 	const recorded = new Set<string>();
 	let token = "";
 	for (let page = 0; page < maxPages; page++) {
 		const response = query(["actiontrail", "LookupEvents", "--region", target.region, "--MaxResults", "50",
 			"--StartTime", timestamp(from), "--EndTime", timestamp(through), "--LookupAttribute.1.Key", "ResourceName",
-			"--LookupAttribute.1.Value", target.cluster, ...(token ? ["--NextToken", token] : [])]);
+			"--LookupAttribute.1.Value", resource, ...(token ? ["--NextToken", token] : [])]);
 		assert(typeof response?.RequestId === "string" && response.RequestId && Array.isArray(response.Events),
 			"ACK management history unavailable");
 		for (const entry of response.Events) {
@@ -48,11 +49,15 @@ function managementEvents(query: CloudQuery, target: AuditTarget, from: number, 
 function parseAuditEvent(row: any): AuditEvent {
 	const decode = (value: any) => typeof value === "string" && value.startsWith("{") ? JSON.parse(value) : value;
 	const record = decode(row?.content) ?? row;
+	const objectRef = decode(record.objectRef);
+	const installationId = objectRef?.resource === "namespaces" && objectRef.name === "agent-infra"
+		? decode(record.responseObject)?.metadata?.labels?.["agent-infra.agora.io/bootstrap-id"]
+		: undefined;
 	const value: AuditEvent = {
 		auditID: record.auditID, stage: record.stage, verb: record.verb, requestURI: record.requestURI,
 		user: decode(record.user), impersonatedUser: decode(record.impersonatedUser),
 		requestReceivedTimestamp: record.requestReceivedTimestamp, stageTimestamp: record.stageTimestamp,
-		responseStatus: decode(record.responseStatus), objectRef: decode(record.objectRef),
+		responseStatus: decode(record.responseStatus), objectRef, installationId,
 	};
 	assert(typeof value.auditID === "string" && value.auditID && typeof value.stage === "string" &&
 		typeof value.requestURI === "string" && typeof value.verb === "string" && typeof value.user?.username === "string" &&
@@ -79,13 +84,14 @@ export function readProductionBaselineAudit(query: CloudQuery, target: AuditTarg
 		Number.isSafeInteger(log.lastModifyTime) && log.lastModifyTime < lower &&
 		Number.isSafeInteger(log.ttl) && upper - log.ttl * 86_400 < lower,
 		"ACK audit retention or Logstore continuity unavailable");
-	managementEvents(query, target, from, through);
+	for (const resource of [target.cluster, audit.sls_project_name, logstore])
+		managementEvents(query, target, resource, from, through);
 	const scope = [`objectRef.resource: namespaces`, ...trackedNamespaces.map(namespace => `objectRef.namespace: "${namespace}"`)].join(" or ");
 	const events: AuditEvent[] = [];
 	const seen = new Set<string>();
 	for (let page = 0; page < maxPages; page++) {
 		const response = query(["sls", "get-logs-v2", ...location, "--from", String(lower), "--to", String(upper),
-			"--query", `((${scope}) and (verb: create or verb: update or verb: patch or verb: delete or verb: deletecollection)) or (objectRef.resource: namespaces and verb: get)`,
+			"--query", `((${scope}) and (verb: create or verb: update or verb: patch or verb: delete or verb: deletecollection)) or ((objectRef.resource: namespaces or objectRef.name: production-secret-baseline) and verb: get)`,
 			"--line", "100", "--offset", String(page * 100), "--reverse", "false"]);
 		assert(response?.meta?.progress === "Complete" && Array.isArray(response.data) &&
 			response.meta.count === response.data.length && response.data.length <= 100, "ACK audit query incomplete");

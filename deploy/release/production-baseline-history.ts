@@ -15,7 +15,8 @@ type Api = (path: string, flags?: string[]) => any;
 type Reader = Pick<ReturnType<typeof previewArtifactReader>, "readVerified">;
 type Phase = "plan" | "apply";
 type Artifact = [number, string];
-type Expected = [number, string, string, string, string, number, number | null, Artifact, Artifact?];
+type Expected = [run: number, command: string, conclusion: string, startedAt: string, completedAt: string,
+	planJob: number, applyJob: number | null, planArchive: Artifact, applyArchive?: Artifact];
 
 // #5758 names one exact history. These are the native attempt and ZIP references,
 // including other commands that occupied the same write queue.
@@ -64,7 +65,8 @@ function inspectRun(run: any, id: number, command: string) {
 function inspectJobs(run: any, api: Api) {
 	const jobs = completeListing(api(`actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=100`, ["--paginate", "--slurp"]),
 		"jobs", "production jobs listing incomplete");
-	assert(jobs.every(job => job.run_id === run.id && job.run_attempt === run.run_attempt), "foreign production job");
+	assert(jobs.every(job => job.run_id === run.id && job.run_attempt === run.run_attempt &&
+		job.head_sha === run.head_sha), "foreign production job or executor");
 	return jobs;
 }
 
@@ -117,6 +119,13 @@ function originalAttempt(expected: Expected, listed: any, api: Api, reader: Read
 	if (!applyId || !applyArchive) return { run, planStep, plan };
 	const applyJob = jobs.find(job => job.id === applyId)!;
 	const applyStep = inspectStep(applyJob, run, "Apply");
+	const stepWindow = historicalApplySteps.get(id);
+	assert(stepWindow && applyStep.started_at === stepWindow[0] && applyStep.completed_at === stepWindow[1],
+		"historical Apply step window changed");
+	const candidate = jobs.find(job => job.name === "candidate / candidate");
+	assert(Date.parse(planStep.completed_at) < Date.parse(applyStep.started_at) &&
+		completedBefore(planJob, candidate) && completedBefore(candidate, applyJob),
+		"historical Plan, Candidate and Apply overlap");
 	const apply = readReceipt(run, command, "apply", outcome === "success", reader, applyArchive);
 	const { revision, version, sourceSha, publication } = historicalProductionBaseline;
 	const revisionBefore = outcome === "success" ? revision - 1 : revision;
@@ -158,10 +167,21 @@ function verifyApplyScopes(run: any, api: Api, reader: Reader) {
 }
 
 const readOnlyCommands = new Set(["status", "diff", "receiver-permission-check", "verify"]);
+export const historicalApplySteps = new Map<number, readonly [string, string]>([
+	[49325066018, ["2026-12-14T16:35:39Z", "2026-12-14T17:25:46Z"]],
+	[49489674128, ["2026-12-15T07:46:37Z", "2026-12-15T07:55:49Z"]],
+	[49535013176, ["2026-12-15T12:11:06Z", "2026-12-15T12:20:21Z"]],
+	[49666752955, ["2026-12-15T22:53:35Z", "2026-12-15T23:00:48Z"]],
+] as const);
+
 export const historicalBaselineWindow = {
-	startedAt: "2026-12-14T16:35:39Z",
+	startedAt: historicalApplySteps.get(49325066018)![0],
 	endedAt: originalHistory.at(-1)![4],
 };
+const jobStarted = (job: any) => Date.parse(job.started_at);
+const jobCompleted = (job: any) => Date.parse(job.completed_at);
+const completedBefore = (left: any, right: any) => jobStarted(left) <= jobCompleted(left) &&
+	jobCompleted(left) <= jobStarted(right);
 
 export function historicalActionsLists(api: Api) {
 	const read = (workflowFile: string) => completeListing(
@@ -183,9 +203,24 @@ export function readBaselineHistory(
 	for (const run of relevant) {
 		if (fixed.has(run.id)) continue;
 		const command = run.display_title?.split(" | ").at(-1);
-		assert(readOnlyCommands.has(command) || String(run.id) === designatedRun &&
-			command === "deploy" && run.status !== "completed" && run.run_attempt === 1,
-		"additional production attempt can affect the historical baseline");
+		if (String(run.id) === designatedRun && command === "deploy" && run.status === "in_progress" && run.run_attempt === 1) {
+			const actual = inspectRun(api(`actions/runs/${run.id}/attempts/1`), run.id, "deploy");
+			assert(actual.status === run.status && actual.head_sha === run.head_sha &&
+				actual.run_started_at === run.run_started_at, "the designated attempt changed");
+			continue;
+		}
+		assert(readOnlyCommands.has(command), "additional production attempt can affect the historical baseline");
+		const actual = inspectRun(api(`actions/runs/${run.id}/attempts/1`), run.id, command);
+		assert(run.run_attempt === 1 && actual.status === "completed" && run.status === actual.status &&
+			actual.conclusion === run.conclusion && actual.run_started_at === run.run_started_at &&
+			actual.updated_at === run.updated_at, "additional production read attempt changed");
+		const jobs = inspectJobs(actual, api);
+		const read = jobs.find(job => job.name === "Plan");
+		assert(jobs.length === 4 && read?.status === "completed" &&
+			["candidate", "Approve", "Apply"].every(name => jobs.filter(job =>
+				job.name === name && job.status === "completed" && job.conclusion === "skipped").length === 1),
+			"additional production run could have written");
+		inspectStep(read, actual, "Plan");
 	}
 	const attempts = originalHistory.map(entry => {
 		const listed = relevant.filter(run => run.id === entry[0]);
@@ -240,10 +275,10 @@ export function readHistoricalBaselineVerify(
 		...(receipt.baselineSnapshot && { snapshot: receipt.baselineSnapshot }) };
 }
 
-export function historicalBaselineApplyJobs(api: Api, runId: string) {
+export function historicalBaselineApplyJobs(api: Api, runId: string, status = "in_progress") {
 	assert(/^[1-9][0-9]{0,14}$/u.test(runId), "invalid production Apply run");
 	const run = inspectRun(api(`actions/runs/${runId}/attempts/1`), Number(runId), "deploy");
-	assert(run.status === "in_progress", "baseline confirmation not running");
+	assert(run.status === status, "baseline confirmation status changed");
 	const jobs = inspectJobs(run, api);
 	const [plan, candidate, approve, apply] = ["Plan", "candidate / candidate", "Approve", "Apply"].map(name => {
 		const matches = jobs.filter(job => job.name === name);
@@ -251,28 +286,48 @@ export function historicalBaselineApplyJobs(api: Api, runId: string) {
 		return matches[0];
 	});
 	assert(jobs.length === 4 && [plan, candidate, approve].every(job => job.status === "completed" && job.conclusion === "success") &&
-		apply.status === "in_progress" &&
-		Date.parse(plan.completed_at) <= Date.parse(candidate.completed_at) &&
-		Date.parse(candidate.completed_at) <= Date.parse(approve.completed_at) &&
-		Date.parse(approve.completed_at) <= Date.parse(apply.started_at), "baseline Apply approval unbound");
-	return { run, plan, apply };
+		apply.status === status && completedBefore(plan, candidate) && completedBefore(candidate, approve) &&
+		completedBefore(approve, apply), "baseline Apply approval unbound");
+	const planStep = inspectStep(plan, run, "Plan");
+	const upload = inspectStep(plan, run, "Upload plan receipt");
+	const applySteps = apply.steps?.filter((step: any) => step.name === "Apply");
+	assert(Date.parse(planStep.completed_at) <= Date.parse(upload.started_at) &&
+		Date.parse(upload.completed_at) <= jobCompleted(plan) &&
+		applySteps?.length === 1 && applySteps[0].status === status &&
+		jobStarted(apply) <= Date.parse(applySteps[0].started_at), "baseline Plan artifact or actual Apply step is unbound");
+	const reviews = api(`actions/runs/${runId}/approvals`);
+	assert(Array.isArray(reviews), "native production approval history unavailable");
+	const relevant = reviews.filter(review => Array.isArray(review.environments) &&
+		review.environments.some((environment: any) => environment.name === "production-approval"));
+	assert(relevant.length === 1 && relevant[0].state === "approved" && Number.isSafeInteger(relevant[0].user?.id),
+		"the designated Plan has no unique native production approval");
+	return { run, plan, apply, approval: relevant[0].user.id };
+}
+
+export function historicalBaselinePlanJob(api: Api, run: any, phase: "plan" | "apply") {
+	const actual = inspectRun(api(`actions/runs/${run.id}/attempts/1`), run.id, "deploy");
+	const plans = inspectJobs(actual, api).filter(job => job.name === "Plan");
+	assert(plans.length === 1 && Number.isSafeInteger(plans[0].id) &&
+		plans[0].status === (phase === "apply" ? "completed" : "in_progress"), "designated Plan job unavailable");
+	return plans[0].id as number;
 }
 
 export function readBaselineClaimRequest(api: Api, reader: Reader & { jobLog: (id: number) => string }, reference: string) {
 	assert(runId.test(reference), "invalid production Apply reference");
 	const run = inspectRun(api(`actions/runs/${reference}/attempts/1`), Number(reference), "deploy");
-	const jobs = inspectJobs(run, api);
-	const apply = jobs.find(job => job.name === "Apply");
-	assert(jobs.length === 4 && apply && ["in_progress", "completed"].includes(apply.status) &&
-		jobs.filter(job => job.name === "Apply").length === 1 &&
-		["Plan", "candidate / candidate", "Approve"].every(name => jobs.filter(job =>
-			job.name === name && job.conclusion === "success" && job.status === "completed").length === 1),
-		"original baseline claim Apply unavailable");
-	const { receipt } = readReceipt(run, "deploy", "plan", true, reader);
-	assert(receipt.baselinePlan?.snapshot?.baseline && receipt.approval?.reasons?.includes("production-baseline-confirmation"),
+	assert(run.status === "completed", "original baseline claim Apply has not settled");
+	const { plan, apply } = historicalBaselineApplyJobs(api, reference, "completed");
+	inspectStep(apply, run, "Apply");
+	const { receipt, artifact } = readReceipt(run, "deploy", "plan", true, reader);
+	assert(receipt.baselinePlan?.snapshot?.baseline &&
+		receipt.baselinePlan.sourceSha === receipt.sourceSha && receipt.baselinePlan.correctedFailure === `${historicalProductionBaseline.failure}/1` &&
+		receipt.baselinePlan.planJob === plan.id &&
+		receipt.approval?.reasons?.includes("production-baseline-confirmation"),
 		"original baseline claim Plan unavailable");
-	const matches = [...reader.jobLog(apply.id).matchAll(/^(?:\S+Z )?Baseline confirmation request ([a-f0-9]{64}), frozen version ([0-9]+), marker ([a-f0-9]{64})\r?$/gmu)];
-	assert(matches.length === 1 && matches[0][2] === receipt.baselinePlan.snapshot.baseline.version,
+	const matches = [...reader.jobLog(apply.id).matchAll(/^(?:\S+Z )?Baseline confirmation request ([a-f0-9]{64}), frozen version ([0-9]+), marker ([a-f0-9]{64}), Plan ([0-9]+) (sha256:[a-f0-9]{64})\r?$/gmu)];
+	assert(matches.length === 1 && matches[0][2] === receipt.baselinePlan.snapshot.baseline.version &&
+		Number(matches[0][4]) === artifact.id && matches[0][5] === artifact.digest && Date.parse(plan.completed_at) <= Date.parse(apply.started_at),
 		"original native claim request unavailable");
-	return { original: receipt.baselinePlan.snapshot.baseline, managerHash: matches[0][1]!, marker: matches[0][3]! };
+	return { original: receipt.baselinePlan.snapshot.baseline, managerHash: matches[0][1]!, marker: matches[0][3]!,
+		auditSource: receipt.baselinePlan.auditSource, region: receipt.baselinePlan.region };
 }

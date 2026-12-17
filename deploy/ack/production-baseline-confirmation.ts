@@ -8,7 +8,7 @@ import type { AuditEvent, AuditTarget } from "./production-baseline-audit.ts";
 import type { ProductionAdoption } from "./production-adoption.ts";
 import type { Receipt } from "./production-deploy.ts";
 import type { previewArtifactReader } from "../release/preview-artifact.ts";
-import { historicalActionsLists, historicalBaselineApplyJobs, historicalBaselineWindow, historicalProductionBaseline,
+import { historicalActionsLists, historicalApplySteps, historicalBaselineApplyJobs, historicalBaselinePlanJob, historicalBaselineWindow, historicalProductionBaseline,
 	readBaselineHistory, readHistoricalBaselineVerify } from "../release/production-baseline-history.ts";
 
 const annotation = "agent-infra.agora.io/baseline-confirmation-5758";
@@ -20,17 +20,33 @@ export const baselineApproval = "production-baseline-confirmation";
 export const baselineDigest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 export const baselineContent = (data: Record<string, unknown>) =>
 	baselineDigest(Object.entries(data).sort(([a], [b]) => a.localeCompare(b)));
-export const historicalBaselineApplies = [
-	[49489674128, "2026-12-15T07:46:37Z", "2026-12-15T07:56:03Z"],
-	[49535013176, "2026-12-15T12:11:06Z", "2026-12-15T12:20:31Z"],
-	[49666752955, "2026-12-15T22:53:35Z", "2026-12-15T23:00:57Z"],
-] as const;
+export const historicalBaselineApplies = [...historicalApplySteps].slice(1)
+	.map(([run, [start, end]]) => [run, start, end] as const);
+export type HistoricalLog = { uid: string; namespace: string; results?: "not-submitted" | "may-have-submitted" };
+
+export function historicalResultWriteBoundary(run: number, output: string): HistoricalLog["results"] {
+	const operations = [...output.matchAll(/^\$ deploy\.sh prod (diff|gate|deploy|verify)(?: [^\r\n]*)?\r?$/gmu)];
+	const last = operations.at(-1);
+	const tail = last ? output.slice(last.index! + last[0].length) : "";
+	const sequence = operations.map(operation => operation[1]).join(",");
+	if (run === historicalProductionBaseline.run) {
+		assert(last?.[1] === "verify" && operations.some(operation => operation[1] === "deploy"), "original successful Deploy/Verify log unavailable");
+		return;
+	}
+	if (run === 49489674128 && sequence === "diff,gate,gate" && /\bDEPLOY_ORDINARY_READBACK_UNAVAILABLE\b/u.test(tail))
+		return "not-submitted";
+	if ([49535013176, 49666752955].includes(run) && sequence === "diff,gate,deploy" &&
+		/\bORDINARY_READBACK_REDEEM_HTTP\b[^\r\n]*\b403\b/u.test(tail))
+		return "may-have-submitted";
+	throw new Error("original pre-deploy command order and terminal gate are unbound");
+}
 
 export type BaselineObject = { uid: string; version: string; content: string; hasAnnotations: boolean; marker?: string };
 export type BaselineSnapshot = {
 	adoption: ProductionAdoption;
 	clusterUid: string;
 	namespaceUid: string;
+	installationId: string;
 	historyNamespace: string;
 	historyNamespaceUid: string;
 	helm: { uid: string; version: string; name: string };
@@ -43,8 +59,14 @@ export type BaselinePlan = {
 	verifyRun: string;
 	cluster: string;
 	region: string;
+	sourceSha: string;
+	correctedFailure: string;
+	firstVerify: { job: number; artifact: { id: number; digest: string } };
+	planJob: number;
+	auditSource: { cluster: string; project: string };
 	snapshot: BaselineSnapshot;
 };
+type BaselineAudit = { events: AuditEvent[]; cluster: string; project: string };
 
 export function baselineObject(value: any): BaselineObject {
 	const { uid, resourceVersion, annotations, deletionTimestamp } = value?.metadata ?? {};
@@ -102,8 +124,12 @@ function namedRunAudit(events: AuditEvent[], run: number, from: string, to: stri
 		log[0].objectRef?.uid === source.uid &&
 		(authenticatedRun(log[0], run) || credentials(log[0])), "original protected audit identity unavailable");
 	const credential = credentials(log[0]);
-	return (event: AuditEvent) => productionActor(event) &&
-		(authenticatedRun(event, run) || (!!credential && credentials(event) === credential));
+	return (event: AuditEvent) => {
+		const hasRunBinding = event.user.extra?.["agent-infra.agora.io/github-run-id"] !== undefined ||
+			event.user.extra?.["agent-infra.agora.io/github-run-attempt"] !== undefined;
+		return productionActor(event) &&
+			(hasRunBinding ? authenticatedRun(event, run) : !!credential && credentials(event) === credential);
+	};
 }
 
 /**
@@ -113,9 +139,9 @@ function namedRunAudit(events: AuditEvent[], run: number, from: string, to: stri
  * result for every such PATCH, and prove its effects against the current store.
  * Absence from SLS alone never proves an original operation did not submit.
  */
-export function proveHistoricalBaseline(events: AuditEvent[], snapshot: BaselineSnapshot, sources: Map<number, { uid: string; namespace: string }>) {
+export function proveHistoricalBaseline(events: AuditEvent[], snapshot: BaselineSnapshot, sources: Map<number, HistoricalLog>, consumed?: string) {
 	const successfulRunStart = historicalBaselineWindow.startedAt;
-	const successfulRunEnd = "2026-12-14T17:25:55Z";
+	const successfulRunEnd = historicalApplySteps.get(49325066018)![1];
 	const anchor = namedRunAudit(events, historicalProductionBaseline.run, successfulRunStart, successfulRunEnd, sources.get(historicalProductionBaseline.run));
 	const relevant = events.filter(isMutation);
 	const liveWrites = relevant.filter(event => event.objectRef?.resource === "secrets" &&
@@ -131,22 +157,45 @@ export function proveHistoricalBaseline(events: AuditEvent[], snapshot: Baseline
 		"original successful Apply is not bound to the installed Helm object");
 	assert(liveWrites.every(event => Date.parse(event.stageTimestamp) <= Date.parse(successfulRunEnd)),
 		"Helm history changed after the original Apply");
+	assert(!relevant.some(event => event.verb === "deletecollection" &&
+		new URL(event.requestURI, inClusterKubernetesServer).pathname === `/api/v1/namespaces/${snapshot.historyNamespace}/secrets` &&
+		Date.parse(event.requestReceivedTimestamp) >= Date.parse(successfulRunStart)), "Helm history collections may have been removed");
 	for (const [name, uid] of [["kube-system", snapshot.clusterUid], ["agent-infra", snapshot.namespaceUid],
 		[snapshot.historyNamespace, snapshot.historyNamespaceUid]]) {
 		assert(events.some(event => sameObject(event, undefined, name, "namespaces") && event.verb === "get" &&
 			completed(event, 200) && event.objectRef?.uid === uid && anchor(event) &&
+			(name !== "agent-infra" || event.installationId === snapshot.installationId) &&
 			between(event, successfulRunStart, successfulRunEnd)), "original production namespace UID unbound");
 		const changes = relevant.filter(event => sameObject(event, undefined, name, "namespaces"));
 		assert(changes.every(event => event.objectRef?.uid === uid && !["create", "delete", "deletecollection"].includes(event.verb)),
 			"production namespace identity changed");
 	}
 	const ingressWriters = new Set(["jobs", "cronjobs", "deployments", "statefulsets", "configmaps", "pods"]);
+	const hasTerminal = (event: AuditEvent) => events.some(terminal => completed(terminal) &&
+		terminal.auditID === event.auditID && terminal.requestURI === event.requestURI &&
+		terminal.verb === event.verb && terminal.user.username === event.user.username &&
+		terminal.requestReceivedTimestamp === event.requestReceivedTimestamp &&
+		Date.parse(terminal.stageTimestamp) >= Date.parse(event.stageTimestamp));
+	const firstOldApply = Date.parse(historicalBaselineApplies[0][1]);
+	assert(!relevant.some(event => (anchor(event) || authenticatedRun(event, historicalProductionBaseline.run)) && !hasTerminal(event)),
+		"successful anchor contains an unresolved request");
+	assert(!relevant.some(event => event.objectRef?.namespace === "agent-infra" &&
+		ingressWriters.has(event.objectRef.resource) && Date.parse(event.requestReceivedTimestamp) >= firstOldApply &&
+		!hasTerminal(event)), "historical writer or derived request has no terminal result");
 	const lastResult = historicalBaselineApplies.map(([run, from, to]) => {
 		const origin = namedRunAudit(events, run, from, to, sources.get(run));
+		assert(!relevant.some(event => authenticatedRun(event, run) && !origin(event)),
+			"an original run has an unexplained downstream writer");
+		assert(!relevant.some(event => event.objectRef?.namespace === "agent-infra" &&
+			["jobs", "cronjobs"].includes(event.objectRef.resource) && event.verb === "create" &&
+			between(event, from, to) && completed(event) && event.responseStatus!.code >= 200 &&
+			event.responseStatus!.code < 300), "historical Job creation lacks independent attribution");
 		assert(!relevant.some(event => origin(event) && !between(event, from, to)), "historical Apply has a late or unclosed request");
 		assert(!relevant.some(event => productionActor(event) && between(event, from, to) && !origin(event)),
 			"historical production request lacks origin");
-		const applies = relevant.filter(event => between(event, from, to) && origin(event));
+		const originalRequests = relevant.filter(event => between(event, from, to) && origin(event));
+		assert(originalRequests.every(hasTerminal), "historical production request has no terminal result");
+		const applies = originalRequests.filter(event => completed(event));
 		const logged = sources.get(run);
 		assert(logged && applies.filter(event => sameObject(event, logged.namespace, `deploy-log-${run}-1-apply`) &&
 			event.objectRef?.uid === logged.uid && completed(event) && event.responseStatus!.code >= 200 &&
@@ -157,12 +206,18 @@ export function proveHistoricalBaseline(events: AuditEvent[], snapshot: Baseline
 			sameObject(event, "agent-infra-deployer", "production-preflight-results"))),
 			"historical Apply reached an unclosed operation");
 		const patches = applies.filter(event => sameObject(event, "agent-infra-deployer", "production-preflight-results"));
+		if (logged.results === "not-submitted") {
+			assert(patches.length === 0, "historical preflight write contradicts the failed outer gate");
+			return undefined;
+		}
+		assert(logged.results === "may-have-submitted", "unknown original result-write boundary");
 		assert(patches.length === 1 && patches[0].verb === "patch" && patches[0].objectRef?.uid === snapshot.results.uid &&
+			(!completed(patches[0], 200) || /^[1-9][0-9]*$/u.test(patches[0].objectRef?.resourceVersion ?? "")) &&
 			[200, 409, 422].includes(patches[0].responseStatus!.code), "historical preflight result write outcome unavailable");
 		return patches[0];
-	});
+	}).filter((event): event is AuditEvent => !!event);
 	const seen = new Set(lastResult.map(event => event.auditID));
-	assert(seen.size === historicalBaselineApplies.length, "historical result attempts overlap");
+	assert(seen.size === lastResult.length, "historical result attempts overlap");
 	const afterAnchor = (event: AuditEvent) => Date.parse(event.requestReceivedTimestamp) > Date.parse(successfulRunEnd);
 	const ownDiagnostics = (event: AuditEvent) => ["agent-infra-deploy-logs", "agent-infra-deployer"].some(namespace => {
 		const name = event.objectRef?.name;
@@ -170,12 +225,12 @@ export function proveHistoricalBaseline(events: AuditEvent[], snapshot: Baseline
 			sameObject(event, namespace, name);
 	});
 	assert(relevant.every(event => !afterAnchor(event) || !productionActor(event) ||
-		seen.has(event.auditID) || ownDiagnostics(event)), "unexplained production-side mutation after the anchor");
+		seen.has(event.auditID) || event.auditID === consumed || ownDiagnostics(event)), "unexplained production-side mutation after the anchor");
 	const resultWrites = relevant.filter(event => sameObject(event, "agent-infra-deployer", "production-preflight-results") &&
 		afterAnchor(event));
-	assert(resultWrites.every(event => seen.has(event.auditID) && lastResult.some(terminal => terminal.auditID === event.auditID)) &&
+	assert(resultWrites.every(event => seen.has(event.auditID) && hasTerminal(event)) &&
 		!relevant.some(event => sameObject(event, "agent-infra-deployer", "production-secret-baseline") &&
-			afterAnchor(event)),
+			afterAnchor(event) && event.auditID !== consumed),
 		"protected result or secret baseline has an additional write");
 	const latestSuccessfulResult = lastResult.findLast(event => completed(event, 200)) ??
 		relevant.filter(event => sameObject(event, "agent-infra-deployer", "production-preflight-results") &&
@@ -185,29 +240,34 @@ export function proveHistoricalBaseline(events: AuditEvent[], snapshot: Baseline
 	assert(latestSuccessfulResult?.objectRef?.resourceVersion === snapshot.results.version,
 		"current result store does not match the last confirmed terminal write");
 	assert(!snapshot.baseline.marker, "a production baseline confirmation already exists");
-	return baselineDigest({ snapshot, audits: [successful.filter(event => completed(event)).map(event => event.auditID).sort(),
-		lastResult.map(event => event.auditID)], logs: [...sources.entries()] });
+	const terminalFacts = (events: AuditEvent[]) => events.map(event => [event.auditID, event.responseStatus!.code,
+		event.requestURI, event.objectRef?.uid, event.objectRef?.resourceVersion, event.stageTimestamp]).sort(([left], [right]) => String(left).localeCompare(String(right)));
+	return baselineDigest({ snapshot, audits: [terminalFacts(successful), terminalFacts(lastResult)], logs: [...sources.entries()] });
 }
 
 function nativeClaim(env: NodeJS.ProcessEnv, original: BaselineObject, marker: string, manager: string) {
-	const patch = [
+	const data = JSON.stringify([
 		{ op: "test", path: "/metadata/uid", value: original.uid },
 		{ op: "test", path: "/metadata/resourceVersion", value: original.version },
 		original.hasAnnotations
 			? { op: "add", path: "/metadata/annotations/agent-infra.agora.io~1baseline-confirmation-5758", value: marker }
 			: { op: "add", path: "/metadata/annotations", value: { [annotation]: marker } },
-	];
+	]);
+	return requestBaselineObject(env, { data, manager });
+}
+
+function requestBaselineObject(env: NodeJS.ProcessEnv, write?: { data: string; manager: string }) {
 	return (async () => {
 		const token = await kubernetesOidcToken(env.KUBERNETES_OIDC_AUDIENCE ?? "", env);
 		const url = new URL(baselinePath, inClusterKubernetesServer);
-		url.searchParams.set("fieldManager", manager);
-		const data = JSON.stringify(patch);
+		if (write) url.searchParams.set("fieldManager", write.manager);
 		return await new Promise<{ object: BaselineObject; auditId: string }>((resolve, reject) => {
 			const connection = request(url, {
-				ca: readFileSync(env.KUBERNETES_CA_FILE || kubernetesRunnerCaFile), method: "PATCH",
+				ca: readFileSync(env.KUBERNETES_CA_FILE || kubernetesRunnerCaFile), method: write ? "PATCH" : "GET",
 				signal: AbortSignal.timeout(30_000),
-				headers: { authorization: `Bearer ${token}`, "content-type": "application/json-patch+json",
-					"content-length": Buffer.byteLength(data), ...(env.PRODUCTION_DEPLOY_IDENTITY === "service-account" && {
+				headers: { authorization: `Bearer ${token}`,
+					...(write && { "content-type": "application/json-patch+json", "content-length": Buffer.byteLength(write.data) }),
+					...(env.PRODUCTION_DEPLOY_IDENTITY === "service-account" && {
 						"Impersonate-User": dedicated,
 					}) },
 			}, response => {
@@ -230,18 +290,40 @@ function nativeClaim(env: NodeJS.ProcessEnv, original: BaselineObject, marker: s
 				});
 			});
 			connection.on("error", reject);
-			connection.end(data);
+			connection.end(write?.data);
 		});
 	})();
 }
 
-export function readBaselineConsumption(events: AuditEvent[], original: BaselineObject, marker: string, managerHash?: string) {
-	const claims = events.filter(event => sameObject(event, "agent-infra-deployer", "production-secret-baseline") &&
-		event.verb === "patch" && isMutation(event) && productionActor(event) && event.objectRef?.uid === original.uid &&
-		completed(event) && baselineDigest(new URL(event.requestURI, inClusterKubernetesServer).searchParams.get("fieldManager")) === managerHash);
+export async function confirmBaselineAuditRead(env: NodeJS.ProcessEnv,
+	read: () => BaselineAudit): Promise<BaselineAudit> {
+	const observed = await requestBaselineObject(env);
+	const audit = read();
+	const matching = audit.events.filter(event => event.auditID === observed.auditId && event.verb === "get" &&
+		sameObject(event, "agent-infra-deployer", "production-secret-baseline") && productionActor(event) &&
+		completed(event, 200) && event.objectRef?.uid === observed.object.uid &&
+		event.objectRef?.resourceVersion === observed.object.version);
+	assert(matching.length === 1, "ACK audit has not reached the authoritative baseline read");
+	return audit;
+}
+
+export function readBaselineConsumption(events: AuditEvent[], original: BaselineObject, marker: string, managerHash: string, live?: BaselineObject) {
+	const manager = (event: AuditEvent) => new URL(event.requestURI, inClusterKubernetesServer).searchParams.get("fieldManager");
+	const attempts = events.filter(event => sameObject(event, "agent-infra-deployer", "production-secret-baseline") &&
+		event.verb === "patch" && isMutation(event) && productionActor(event) &&
+		manager(event)?.startsWith("production-baseline-5758-"));
+	const claims = attempts.filter(event => completed(event) && event.objectRef?.uid === original.uid &&
+		baselineDigest(manager(event)) === managerHash);
 	if (claims.length !== 1) return { state: "unknown" as const, marker };
-	if (completed(claims[0], 200)) return { state: "consumed" as const, marker, auditId: claims[0].auditID };
-	if ([409, 422].includes(claims[0].responseStatus!.code)) return { state: "rejected" as const, marker, auditId: claims[0].auditID };
+	const claim = claims[0];
+	const version = claim.objectRef?.resourceVersion ?? "";
+	if (completed(claim, 200) && /^[1-9][0-9]*$/u.test(version) && version !== original.version)
+		return { state: "consumed" as const, marker, auditId: claim.auditID };
+	if ([409, 422].includes(claim.responseStatus!.code) && isDeepStrictEqual(live, original) &&
+		attempts.every(event => attempts.some(terminal => terminal.auditID === event.auditID &&
+			terminal.requestURI === event.requestURI && terminal.objectRef?.uid === original.uid &&
+			(completed(terminal, 409) || completed(terminal, 422)))))
+		return { state: "rejected" as const, marker, auditId: claim.auditID };
 	return { state: "unknown" as const, marker };
 }
 
@@ -251,7 +333,7 @@ export async function reserveBaselineConfirmation(input: {
 	marker: string;
 	recordRequest: (request: string) => void;
 	readObject: () => BaselineObject;
-	readAudit: () => AuditEvent[];
+	readAudit: () => AuditEvent[] | Promise<AuditEvent[]>;
 }) {
 	assert(!input.snapshot.baseline.marker && isDeepStrictEqual(input.readObject(), input.snapshot.baseline), "baseline consumption drift");
 	const manager = `production-baseline-5758-${randomBytes(24).toString("hex")}`;
@@ -263,7 +345,7 @@ export async function reserveBaselineConfirmation(input: {
 	assert(claimed.object.marker === input.marker && claimed.object.uid === input.snapshot.baseline.uid &&
 		claimed.object.version !== input.snapshot.baseline.version && claimed.object.content === input.snapshot.baseline.content &&
 		isDeepStrictEqual(claimed.object, input.readObject()), "baseline consumption was not confirmed");
-	const audits = input.readAudit();
+	const audits = await input.readAudit();
 	const result = readBaselineConsumption(audits, input.snapshot.baseline, input.marker, managerHash);
 	assert(result.state === "consumed" && result.auditId === claimed.auditId &&
 		audits.some(event => event.auditID === claimed.auditId && event.objectRef?.resourceVersion === claimed.object.version),
@@ -276,12 +358,12 @@ export async function runProtectedBaselineConfirmation(input: {
 	receipt: Receipt;
 	plan?: Receipt;
 	env: NodeJS.ProcessEnv;
-	target: AuditTarget & { verifyRun: string };
+	target: AuditTarget & { verifyRun: string; sourceSha: string };
 	api: (path: string, flags?: string[]) => any;
 	reader: Pick<ReturnType<typeof previewArtifactReader>, "readVerified">;
 	readSnapshot: () => Promise<BaselineSnapshot>;
-	readAudit: () => AuditEvent[];
-	readLogs: () => Map<number, { uid: string; namespace: string }>;
+	readAudit: () => BaselineAudit | Promise<BaselineAudit>;
+	readLogs: () => Map<number, HistoricalLog>;
 	readObject: () => BaselineObject;
 	confirmMain: () => void;
 	log: (message: string) => void;
@@ -289,6 +371,7 @@ export async function runProtectedBaselineConfirmation(input: {
 	const { api, reader, target, receipt, plan, env } = input;
 	const runId = receipt.run?.id;
 	if (!runId || receipt.run?.attempt !== "1") throw new Error("baseline confirmation requires the designated first attempt");
+	assert(target.sourceSha === receipt.sourceSha, "baseline confirmation differs from the assigned Daily source");
 	const { runs, maintenance } = historicalActionsLists(api);
 	readBaselineHistory(runs, maintenance, api, reader, runId);
 	const self = runs.find(run => String(run.id) === runId);
@@ -296,10 +379,16 @@ export async function runProtectedBaselineConfirmation(input: {
 		throw new Error("the original designated Plan is unavailable");
 	const verifyRuns = runs.filter(run => run.display_title === "workflow_dispatch | deploy-production | verify");
 	const first = readHistoricalBaselineVerify(verifyRuns, target.verifyRun, api, reader, historicalBaselineWindow.endedAt, self.run_started_at);
+	const planJob = historicalBaselinePlanJob(api, self, input.phase);
 	const snapshot = await input.readSnapshot();
 	if (!isDeepStrictEqual(first.snapshot, snapshot)) throw new Error("the first independent Verify did not observe the current baseline");
-	const confirmation = proveHistoricalBaseline(input.readAudit(), snapshot, input.readLogs());
-	const expected: BaselinePlan = { confirmation, verifyRun: target.verifyRun, cluster: target.cluster, region: target.region, snapshot };
+	const audit = await input.readAudit();
+	assert(audit.cluster === target.cluster, "ACK audit did not come from the assigned cluster");
+	const auditSource = { cluster: audit.cluster, project: audit.project };
+	const confirmation = proveHistoricalBaseline(audit.events, snapshot, input.readLogs());
+	const expected: BaselinePlan = { confirmation, verifyRun: target.verifyRun, cluster: target.cluster, region: target.region,
+		sourceSha: target.sourceSha, correctedFailure: `${historicalProductionBaseline.failure}/1`, snapshot, auditSource,
+		firstVerify: { artifact: first.artifact, job: first.job }, planJob };
 	if (input.phase === "plan") {
 		receipt.baselinePlan = expected;
 		return;
@@ -310,6 +399,7 @@ export async function runProtectedBaselineConfirmation(input: {
 		!plan.approval.reasons.includes(baselineApproval) || env.APPROVAL_RESULT !== "success")
 		throw new Error("the baseline confirmation is not covered by the frozen Plan and approval");
 	const jobs = historicalBaselineApplyJobs(api, runId);
+	assert(jobs.plan.id === planJob, "native Plan job changed before Apply");
 	const later = verifyRuns.filter(run => Date.parse(run.run_started_at) > Date.parse(jobs.plan.completed_at))
 		.sort((left, right) => Date.parse(right.run_started_at) - Date.parse(left.run_started_at));
 	if (later.length !== 1) throw new Error("one independent post-Plan production Verify is required");
@@ -318,16 +408,19 @@ export async function runProtectedBaselineConfirmation(input: {
 	const current = await input.readSnapshot();
 	if (!isDeepStrictEqual(current, snapshot)) throw new Error("production baseline changed after verifying the new Plan");
 	input.confirmMain();
-	const marker = baselineDigest([expected.confirmation, env.PLANNED_ARTIFACT_ID,
-		env.PLANNED_ARTIFACT_DIGEST, jobs.apply.id, first.artifact, second.artifact]);
+	const planArtifactDigest = `sha256:${env.PLANNED_ARTIFACT_DIGEST?.replace(/^sha256:/u, "") ?? ""}`;
+	assert(/^sha256:[a-f0-9]{64}$/u.test(planArtifactDigest) && /^[1-9][0-9]*$/u.test(env.PLANNED_ARTIFACT_ID ?? ""),
+		"native production Plan artifact binding unavailable");
+	const marker = baselineDigest([expected, env.PLANNED_ARTIFACT_ID,
+		planArtifactDigest, jobs.apply.id, jobs.approval, first.artifact, second.artifact]);
 	const consumed = await reserveBaselineConfirmation({
 		env: env, snapshot, marker,
 		recordRequest: request => {
 			receipt.baselineClaimRequest = request;
-			input.log(`Baseline confirmation request ${request}, frozen version ${snapshot.baseline.version}, marker ${marker}`);
+			input.log(`Baseline confirmation request ${request}, frozen version ${snapshot.baseline.version}, marker ${marker}, Plan ${env.PLANNED_ARTIFACT_ID} ${planArtifactDigest}`);
 		},
 		readObject: input.readObject,
-		readAudit: input.readAudit,
+		readAudit: async () => (await input.readAudit()).events,
 	});
 	receipt.baselineConsumption = consumed.result;
 	const final = await input.readSnapshot();
@@ -335,9 +428,13 @@ export async function runProtectedBaselineConfirmation(input: {
 	const { baseline: _after, ...after } = final;
 	if (!isDeepStrictEqual(before, after) || !isDeepStrictEqual(final.baseline, consumed.object))
 		throw new Error("production baseline drifted after consumption");
+	const afterAudit = await input.readAudit();
+	assert(afterAudit.cluster === auditSource.cluster && afterAudit.project === auditSource.project, "ACK audit source changed at consumption");
+	const afterConsume = proveHistoricalBaseline(afterAudit.events, snapshot, input.readLogs(), consumed.result.auditId);
+	if (afterConsume !== expected.confirmation) throw new Error("the original audit evidence changed after consumption");
 	const latest = historicalActionsLists(api);
 	readBaselineHistory(latest.runs, latest.maintenance, api, reader, runId);
-	historicalBaselineApplyJobs(api, runId);
+	assert(historicalBaselineApplyJobs(api, runId).plan.id === planJob, "native Plan job changed after consumption");
 	const latestVerify = latest.runs.filter(run => run.display_title === "workflow_dispatch | deploy-production | verify");
 	const reconfirmed = readHistoricalBaselineVerify(latestVerify, String(second.run), api, reader, jobs.plan.completed_at);
 	if (!isDeepStrictEqual(second, reconfirmed)) throw new Error("the independent Verify changed after consumption");

@@ -154,6 +154,15 @@ function readCluster(kubectl: Kubectl): { files: Files; history: History; resour
 	}
 }
 
+/** Confirm the live baseline and every retained Helm reference without restoring material. */
+export function confirmAdoptedCurrentSecretBaseline(expectedHash: string, retained: Set<string>, kubectl: Kubectl) {
+	const store = readCluster(kubectl);
+	if (!store || baselineHash(store.files) !== expectedHash ||
+		[...retained].some(hash => hash !== expectedHash && !Object.hasOwn(store.history, hash)))
+		throw new Error("current and retained secret baselines differ from adopted history");
+	return store.resourceVersion;
+}
+
 /** Restore the baseline adopted by this Helm revision in the ephemeral deployment checkout. */
 export function restoreSecretBaseline(root: string, source: string, scoped: boolean, expectedHash: string, kubectl: Kubectl, hasMeasurementArchive = false): void {
 	const store = readCluster(kubectl);

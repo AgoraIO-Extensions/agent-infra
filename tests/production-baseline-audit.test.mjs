@@ -64,6 +64,8 @@ test("native ACK audit evidence uses GetClusterAuditProject, retained SLS pages 
 		"GetClusterAuditProject",
 		"get-log-store",
 		"LookupEvents",
+		"LookupEvents",
+		"LookupEvents",
 		"get-logs-v2",
 	]);
 	const incomplete = (args) =>

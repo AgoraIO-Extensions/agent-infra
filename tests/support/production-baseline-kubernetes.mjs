@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import {
 	appendFileSync,
@@ -28,13 +29,50 @@ https.request = (url, options, callback) => {
 		url.pathname,
 		"/api/v1/namespaces/agent-infra-deployer/secrets/production-secret-baseline",
 	);
-	assert.equal(options.method, "PATCH");
 	assert.equal(
 		options.headers.authorization,
 		"Bearer synthetic-federated-credential",
 	);
 	const request = new EventEmitter();
 	request.end = async (data) => {
+		if (options.method === "GET") {
+			const current = JSON.parse(
+				readFileSync(join(directory, "object.json"), "utf8"),
+			);
+			const id = randomUUID();
+			const now = new Date().toISOString();
+			appendFileSync(
+				join(directory, "audit.jsonl"),
+				JSON.stringify({
+					auditID: id,
+					stage: "ResponseComplete",
+					verb: "get",
+					requestURI: url.pathname,
+					user: {
+						username:
+							"repo:AgoraIO-Extensions@110235789/agent-infra@1316991471:environment:production",
+					},
+					requestReceivedTimestamp: now,
+					stageTimestamp: now,
+					responseStatus: { code: 200 },
+					objectRef: {
+						resource: "secrets",
+						namespace: "agent-infra-deployer",
+						name: "production-secret-baseline",
+						uid: current.metadata.uid,
+						resourceVersion: current.metadata.resourceVersion,
+					},
+				}) + "\n",
+			);
+			const response = new EventEmitter();
+			response.statusCode = 200;
+			response.headers = { "audit-id": id };
+			callback(response);
+			response.emit("data", Buffer.from(JSON.stringify(current)));
+			response.emit("end");
+			return;
+		}
+		assert.equal(options.method, "PATCH");
 		const patch = JSON.parse(data);
 		const pending = join(directory, `pending-${process.pid}`);
 		writeFileSync(pending, "");

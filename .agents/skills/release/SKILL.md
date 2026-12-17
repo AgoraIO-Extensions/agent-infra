@@ -33,6 +33,8 @@ node scripts/dev-agents/state.mjs blocker list
 
 - `queued` 或 `running`：不触发、不取消、不重跑。给在等的 Issue 记一条
   `state.mjs log <issue> "等待 <目标> 下一次部署" --agent releaser`，交回主会话。
+- `chain-failed` 且完整队列给出 #5758 的 `baselineConfirmation`：先核对本次 Daily 主会话传入的明确现场委托与冻结提交，
+  按 [#5758 生产基线确认](#5758-生产基线确认) 处理。缺委托时报告当前失败和缺项，交回主会话。
 - `chain-failed`：先检查第 3 步是否已为同一失败 attempt 记录输入修正。已有有效结论、且本次派单允许写生产时，按第 4 步重新判断。
   其余情况执行 `state.mjs blocker open deploy-<目标> --agent releaser --issue <派你来的 Issue>`，由巡检通知派你的主会话。
   生产按完整队列的 `failure` 登记，加 `--failure-attempt <run>/<attempt> --failure-window <startedAt>/<endedAt>`。
@@ -152,10 +154,20 @@ node deploy/release/production-release.ts <冻结完整提交> <生产 Verify �
   兼容处理能力，镜像可追溯到该次发布。首段保留原 Session 默认算力及双准入。启用从健康采用的兼容 revision 发起。
 - `complete` 表示当前实际采用的版本已包含所查提交，且当前阶段没有待启用的兼容部署。
 
-[#5758 的固定历史](../../../docs/architecture/PRODUCTION-BASELINE-CONFIRMATION-5758.md)仍显示原链失败。仅当整段历史经核验，
-队列回执才提供 `baselineConfirmation`。沿本次 Daily 发版派单复核并登记末次失败的修正，随后使用现有生产 `verify`，
-把 `baseline_confirmation` 设为 `observe`。发布判断的第四个位置参数可指定经核实的 `<ACK-cluster-id>:<region>`，
-如还没有镜像运行编号，第三个参数传空字符串。此参数仅用于获派单的固定例外，不授予 SLS 或部署权限。
+### #5758 生产基线确认
+
+[#5758 的固定历史](../../../docs/architecture/PRODUCTION-BASELINE-CONFIRMATION-5758.md)仍显示原链失败。整段历史核验后，
+队列回执提供 `baselineConfirmation`。只有收到本次用户明确委托且派单涵盖冻结提交时走此路径。队列标识、已登记修正、
+普通 Daily 派单与离线软件交付均不授予例外委托。
+
+现有 releaser 复核该派单，并按原生作业及 Plan 回执确认末次失败只运行到 Plan。按第 3 步的登记格式绑定该 attempt、
+实际时段和本次冻结提交的修正。随后使用现有生产 `verify`，
+把 `baseline_confirmation` 设为 `observe`。向原发布判断入口传入派单冻结的完整提交，和经核实的 ACK 集群与区域。
+还没有镜像运行编号时保留对应的空位置参数。普通续发仍用原命令。
+
+```bash
+node deploy/release/production-release.ts --daily-baseline-5758 <派单冻结提交> <候选完整提交> <Verify运行编号> <镜像同步运行编号或空字符串> <ACK-cluster-id>:<region>
+```
 
 Plan 完成后用同一 `verify` 和 `observe` 取得独立读回；原候选与审批照常执行。等不到完整权威证据时 Apply 停止。
 中断后使用现有 `status`，将 `baseline_confirmation` 设为

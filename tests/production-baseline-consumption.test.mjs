@@ -30,6 +30,7 @@ test("historical proof rejects missing anchor, wrong namespace, inconsistent tar
 				namespace: "agent-infra-deploy-logs",
 			}),
 		(events, live) => (live.namespaceUid = "different"),
+		(events, live) => (live.installationId = "different"),
 		(events) =>
 			(events[4].requestURI =
 				"/api/v1/namespaces/agent-infra-deployer/secrets/unrelated"),
@@ -60,6 +61,62 @@ test("historical proof rejects missing anchor, wrong namespace, inconsistent tar
 				"/apis/batch/v1/namespaces/agent-infra/jobs/unknown-job";
 			delete unknown.user.extra;
 			events.push(unknown);
+		},
+		(events) => {
+			const delegated = audit(
+				49489674128,
+				42,
+				"delegated-job",
+				"agent-infra",
+				"2026-12-15T07:50:00Z",
+				{ stage: "RequestReceived" },
+			);
+			delegated.objectRef.resource = "jobs";
+			delegated.requestURI =
+				"/apis/batch/v1/namespaces/agent-infra/jobs/delegated-job";
+			delegated.user = {
+				username: "system:serviceaccount:agent-infra:job-controller",
+			};
+			events.push(delegated);
+		},
+		(events) => {
+			const collection = audit(
+				99,
+				43,
+				"unused",
+				"agent-infra",
+				"2026-12-16T05:00:00Z",
+				{ verb: "deletecollection" },
+			);
+			delete collection.objectRef.name;
+			collection.requestURI =
+				"/api/v1/namespaces/agent-infra/secrets?labelSelector=owner%3Dhelm";
+			events.push(collection);
+		},
+		(events) => {
+			const pending = audit(
+				49325066018,
+				44,
+				"production-preflight-results",
+				"agent-infra-deployer",
+				"2026-12-14T17:25:01Z",
+				{ stage: "RequestReceived" },
+			);
+			events.push(pending);
+		},
+		(events) => {
+			const delegated = audit(
+				49535013176,
+				45,
+				"directory-migrations",
+				"agent-infra",
+				"2026-12-15T12:15:00Z",
+				{ verb: "create", code: 201 },
+			);
+			delegated.objectRef.resource = "jobs";
+			delegated.requestURI = "/apis/batch/v1/namespaces/agent-infra/jobs";
+			delegated.user.username = "system:serviceaccount:agent-infra:directory";
+			events.push(delegated);
 		},
 	]) {
 		const events = evidence();
@@ -117,6 +174,23 @@ test("the named historical evidence binds the actual Helm object and all three r
 	}
 });
 
+test("a result PATCH contradicts the first failed outer gate and cannot be used as proof", () => {
+	const events = evidence();
+	events.push(
+		audit(
+			49489674128,
+			78,
+			"production-preflight-results",
+			"agent-infra-deployer",
+			"2026-12-15T07:48:00Z",
+		),
+	);
+	assert.throws(
+		() => proveHistoricalBaseline(events, snapshot, sources),
+		/contradicts the failed outer gate/u,
+	);
+});
+
 test("interrupted consumption requires a uniquely correlated terminal server result", () => {
 	const manager = "production-baseline-5758-a485977bbfc7de2cf8a25eb2";
 	const event = audit(
@@ -128,6 +202,46 @@ test("interrupted consumption requires a uniquely correlated terminal server res
 	);
 	event.requestURI += `?fieldManager=${manager}`;
 	const hash = baselineDigest(manager);
+	const rejected = { ...event, responseStatus: { code: 409 } };
+	const competing = {
+		...event,
+		auditID: "competing",
+		requestURI: event.requestURI.replace(
+			manager,
+			"production-baseline-5758-801803dd71c743143330f1a1",
+		),
+	};
+	assert.equal(
+		readBaselineConsumption(
+			[
+				{
+					...event,
+					objectRef: { ...event.objectRef, resourceVersion: baseline.version },
+				},
+			],
+			baseline,
+			digest,
+			hash,
+		).state,
+		"unknown",
+	);
+	assert.equal(
+		readBaselineConsumption(
+			[rejected, competing],
+			baseline,
+			digest,
+			hash,
+			baseline,
+		).state,
+		"unknown",
+	);
+	assert.equal(
+		readBaselineConsumption([rejected], baseline, digest, hash, {
+			...baseline,
+			marker: digest,
+		}).state,
+		"unknown",
+	);
 	assert.deepEqual(readBaselineConsumption([event], baseline, digest, hash), {
 		state: "consumed",
 		marker: digest,
@@ -152,6 +266,7 @@ test("interrupted consumption requires a uniquely correlated terminal server res
 			baseline,
 			digest,
 			hash,
+			baseline,
 		).state,
 		"rejected",
 	);
