@@ -77,6 +77,7 @@ import {
 } from "../deploy/ack/session-compute-recovery.ts";
 import { capacityLayoutSha256 } from "../deploy/ack/template-preflight-capacity.ts";
 import { readProductionRelease } from "../deploy/release/production-release.ts";
+import { releaseInputs } from "../deploy/release/release-candidate.mjs";
 import { adoptTemplateValidationV2 } from "../packages/model-catalog/dist/index.mjs";
 import {
 	parseWorkloadExecutionCapacityV1,
@@ -2932,6 +2933,32 @@ esac
 		h.calls().filter((call) => call === "deploy.sh prod deploy").length,
 		0,
 	);
+	const rejectedScopesPath = join(fixture, "all-rejected-redemptions.json");
+	if (!Object.keys(options).length) {
+		const records = JSON.parse(readFileSync(redemptionPath, "utf8"));
+		records.operations = [];
+		for (const decision of records.decisions.filter((record) =>
+			record.request.startsWith("redeem-"),
+		)) {
+			decision.status = 403;
+			decision.stage = "before-binding";
+			delete decision.gate;
+		}
+		writeFileSync(rejectedScopesPath, JSON.stringify(records));
+		assert.equal(
+			h.run("plan", {
+				...deploy,
+				...providerEnv,
+				BASELINE_TEST_REDEMPTION_RECORDS: rejectedScopesPath,
+			}),
+			1,
+		);
+		assert.match(
+			h.receipt().error,
+			/DEPLOY_BASELINE_CONFIRMATION_UNAVAILABLE/u,
+		);
+		assert.equal(existsSync(join(fixture, "patch-submissions")), false);
+	}
 	assert.equal(
 		h.run("plan", { ...deploy, ...providerEnv }),
 		0,
@@ -2944,6 +2971,16 @@ esac
 		0,
 		h.receipt().error,
 	);
+	if (options.mismatch === "verify-revisions") {
+		writeFileSync(
+			join(h.env().RUNNER_TEMP, "deploy-receipt.json"),
+			JSON.stringify({
+				...h.receipt(),
+				revisionBefore: 999,
+				revisionAfter: 1001,
+			}),
+		);
+	}
 	publishCurrent(secondVerify, "verify", timestamps.second);
 	github.jobs.set(deploymentId, [
 		format("Plan", deploymentId, "success", timestamps.plan),
@@ -2963,6 +3000,11 @@ esac
 	const admission = {
 		target: "production",
 		sourceSha: source,
+		images: releaseInputs(
+			candidate.values.deploymentRelease,
+			"production",
+			"AgoraIO-Extensions/agent-infra",
+		).images,
 		writerRun: deploymentId,
 		writerAttempt: 1,
 		status: "queued",
@@ -2974,6 +3016,10 @@ esac
 			validatorSha: executorSha,
 		},
 	};
+	if (options.mismatch === "candidate-image") {
+		admission.images["ghcr.io/agoraio-extensions/agent-infra/platform-worker"] =
+			`sha256:${"f".repeat(64)}`;
+	}
 	writeFileSync(admissionMember, JSON.stringify(admission));
 	execFileSync("zip", ["-q", "-j", admissionZip, admissionMember]);
 	github.archives.set(admissionArtifactId, {
@@ -3023,6 +3069,33 @@ esac
 		h.calls().filter((call) => call === "deploy.sh prod deploy").length,
 		0,
 	);
+	if (existsSync(rejectedScopesPath)) {
+		assert.equal(
+			h.run("apply", {
+				...args,
+				BASELINE_TEST_REDEMPTION_RECORDS: rejectedScopesPath,
+			}),
+			1,
+		);
+		assert.match(
+			h.receipt().error,
+			/DEPLOY_BASELINE_CONFIRMATION_UNAVAILABLE/u,
+		);
+		assert.equal(existsSync(join(fixture, "patch-submissions")), false);
+	}
+	if (options.mismatch) {
+		assert.equal(h.run("apply", args), 1);
+		assert.match(
+			h.receipt().error,
+			/DEPLOY_BASELINE_CONFIRMATION_UNAVAILABLE/u,
+		);
+		assert.equal(existsSync(join(fixture, "patch-submissions")), false);
+		assert.equal(
+			h.calls().filter((call) => call === "deploy.sh prod deploy").length,
+			0,
+		);
+		return;
+	}
 	if (options.measurementDrift) {
 		assert.equal(
 			h.run("apply", {
@@ -3147,6 +3220,13 @@ esac
 
 test("the protected CLI verifies the historical baseline through the actual readback", (t) =>
 	protectHistoricalBaselineThroughCli(t));
+
+test("verified ZIPs with contradictory Candidate images or second Verify revisions cannot admit Apply", async (t) => {
+	for (const mismatch of ["candidate-image", "verify-revisions"])
+		await t.test(mismatch, (check) =>
+			protectHistoricalBaselineThroughCli(check, { mismatch }),
+		);
+});
 
 test("the protected CLI checks a changed measurement tuple before any baseline consumption", (t) =>
 	protectHistoricalBaselineThroughCli(t, { measurementDrift: true }));

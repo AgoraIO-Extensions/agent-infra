@@ -253,7 +253,12 @@ export function readHistoricalBaselineVerify(
 		"production Verify adoption differs from the historical baseline");
 	assert(!receipt.baselineSnapshot || isDeepStrictEqual(receipt.baselineSnapshot.adoption, adoption),
 		"production Verify has conflicting baseline identity");
-	return { run: run.id, attempt: run.run_attempt, job: plan.id, artifact, adoption, endedAt: run.updated_at as string,
+	assert((receipt.revisionBefore === undefined || receipt.revisionBefore === revision) &&
+		(receipt.revisionAfter === undefined || receipt.revisionAfter === revision) &&
+		(!receipt.baselineSnapshot || receipt.revisionBefore === revision && receipt.revisionAfter === revision),
+		"production Verify has conflicting before or after revision");
+	return { run: run.id, attempt: run.run_attempt, job: plan.id, artifact, adoption,
+		startedAt: run.run_started_at as string, endedAt: run.updated_at as string,
 		...(receipt.baselineSnapshot && { snapshot: receipt.baselineSnapshot }) };
 }
 
@@ -294,7 +299,7 @@ export function historicalBaselineApplyJobs(api: Api, runId: string, status = "i
 	return { run, plan, apply, applyStep: applySteps[0], candidate, approve, approval };
 }
 
-export function readHistoricalBaselineCandidate(run: any, sourceSha: string, reader: Reader) {
+export function readHistoricalBaselineCandidate(run: any, sourceSha: string, images: Record<string, string>, reader: Reader) {
 	const native = reader.readVerified(run.id, `release-candidate-production-${run.run_attempt}`, "release-candidate.json");
 	assert(native?.run?.id === run.id && native.run.repository_id === repositoryId &&
 		native.run.head_repository_id === repositoryId && native.run.head_branch === "main" &&
@@ -302,6 +307,7 @@ export function readHistoricalBaselineCandidate(run: any, sourceSha: string, rea
 	const candidate = JSON.parse(native.text);
 	const daily = candidate.dailyGate;
 	assert(candidate.target === "production" && candidate.status === "queued" && candidate.sourceSha === sourceSha &&
+		images && Object.keys(images).length && isDeepStrictEqual(candidate.images, images) &&
 		candidate.writerRun === run.id && candidate.writerAttempt === run.run_attempt && candidate.prGate?.state === "success" &&
 		Number.isSafeInteger(daily?.run) && daily.run > 0 && Number.isSafeInteger(daily.attempt) && daily.attempt > 0 &&
 		Number.isSafeInteger(daily.artifact) && daily.artifact > 0 && sha.test(daily.validatorSha), "candidate does not admit the frozen correction");
@@ -335,7 +341,7 @@ export function readBaselineClaimRequest(api: Api, reader: Reader & { jobLog: (i
 		receipt.baselinePlan.planJob === plan.id &&
 		receipt.approval?.reasons?.includes("production-baseline-confirmation"),
 		"original baseline claim Plan unavailable");
-	const candidate = readHistoricalBaselineCandidate(run, receipt.sourceSha, reader);
+	const candidate = readHistoricalBaselineCandidate(run, receipt.sourceSha, receipt.baselinePlan.candidateImages, reader);
 	const verifyRuns = historicalActionsLists(api).runs.filter(entry => entry.display_title === "workflow_dispatch | deploy-production | verify");
 	const first = readHistoricalBaselineVerify(verifyRuns, receipt.baselinePlan.verifyRun, api, reader,
 		historicalBaselineWindow.endedAt, run.run_started_at);

@@ -12,7 +12,8 @@ export function historicalRedemptionFixture(archives, installation) {
 	for (const archive of archives) {
 		if (!archive.name?.startsWith("ordinary-readback-scope-")) continue;
 		const run = archive.run.id;
-		const before = Date.parse(times.get(run));
+		const verified = !seen.has(run);
+		const before = Date.parse(times.get(run)) + (verified ? 0 : 20_000);
 		const timestamp = (second) =>
 			new Date(before + second * 1000).toISOString();
 		const scope = {
@@ -37,7 +38,6 @@ export function historicalRedemptionFixture(archives, installation) {
 				challenge,
 			},
 		);
-		const verified = !seen.has(run);
 		seen.add(run);
 		decisions.push(
 			{
@@ -54,6 +54,13 @@ export function historicalRedemptionFixture(archives, installation) {
 				request: redemption,
 				status: verified ? 200 : 403,
 				stage: verified ? "gate" : "before-binding",
+				...(verified && {
+					gate: {
+						platformMigrationTime: 5,
+						directoryMigrationTime: 7,
+						activeExecutions: 0,
+					},
+				}),
 				receivedAt: timestamp(5),
 				finishedAt: timestamp(10),
 				challenge,

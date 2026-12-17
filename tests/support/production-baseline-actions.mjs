@@ -718,6 +718,8 @@ export function addIndependentVerification(
 			run: { id: String(id), attempt: "1" },
 			productionAdoption: adoption,
 			...(baselineSnapshot && {
+				revisionBefore: 176,
+				revisionAfter: 176,
 				baselineSnapshot: { ...baselineSnapshot, adoption },
 			}),
 			sdkSessionWrite: {

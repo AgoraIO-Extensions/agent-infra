@@ -81,6 +81,9 @@ const readAudit = () => {
 		return evidence();
 	}
 };
+const candidateImages = {
+	"ghcr.io/agoraio-extensions/agent-infra/platform-worker": `sha256:${"6".repeat(64)}`,
+};
 const candidateArchive = {
 	id: runId + 3100,
 	digest: `sha256:${"9".repeat(64)}`,
@@ -88,6 +91,7 @@ const candidateArchive = {
 	text: JSON.stringify({
 		target: "production",
 		sourceSha: "b".repeat(40),
+		images: candidateImages,
 		writerRun: runId,
 		writerAttempt: 1,
 		status: "queued",
@@ -113,6 +117,7 @@ const reader = {
 };
 const common = {
 	env,
+	candidateImages,
 	target: {
 		verifyRun: String(firstVerify),
 		cluster: `c${"a".repeat(32)}`,

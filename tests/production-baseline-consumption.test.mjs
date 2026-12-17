@@ -332,6 +332,39 @@ test("interrupted consumption requires a uniquely correlated terminal server res
 		).state,
 		"unknown",
 	);
+	const earlier = {
+		...competing,
+		stage: "RequestReceived",
+		requestReceivedTimestamp: "2026-12-16T07:33:59Z",
+		stageTimestamp: "2026-12-16T07:33:59Z",
+		responseStatus: undefined,
+		user: { username: "other" },
+	};
+	assert.equal(
+		readBaselineConsumption(
+			[earlier, rejected],
+			baseline,
+			digest,
+			hash,
+			baseline,
+		).state,
+		"unknown",
+	);
+	const settledEarlier = {
+		...earlier,
+		stage: "ResponseComplete",
+		responseStatus: { code: 200 },
+	};
+	assert.equal(
+		readBaselineConsumption(
+			[earlier, settledEarlier, rejected],
+			baseline,
+			digest,
+			hash,
+			baseline,
+		).state,
+		"rejected",
+	);
 	assert.equal(
 		readBaselineConsumption(
 			[
@@ -411,6 +444,7 @@ test("receiver decisions and downstream completion must independently match ever
 			run,
 			from,
 			to,
+			requiresRedeemRejection: run === 49535013176 || run === 49666752955,
 			scopes: archives.filter(
 				(archive) =>
 					archive.run.id === run &&
@@ -422,6 +456,7 @@ test("receiver decisions and downstream completion must independently match ever
 			records,
 			windows,
 			snapshot.installationId,
+			"2026-12-16T06:00:00Z",
 		);
 	assert.throws(
 		() => read(undefined),
@@ -432,7 +467,100 @@ test("receiver decisions and downstream completion must independently match ever
 		snapshot.installationId,
 	);
 	assert.equal(read(original).length, 3);
+	const receiver200WithUnknownDirectory = structuredClone(original);
+	const laterRejection = receiver200WithUnknownDirectory.decisions.find(
+		(decision) => decision.run === 49535013176 && decision.status === 403,
+	);
+	const outerSuccess = receiver200WithUnknownDirectory.decisions.find(
+		(decision) => decision.run === 49535013176 && decision.stage === "gate",
+	);
+	const laterRequest = receiver200WithUnknownDirectory.submissions.find(
+		(submission) => submission.request === laterRejection.request,
+	);
+	const companion = {
+		...laterRejection,
+		request: "redeem-companion",
+		status: 200,
+		stage: "gate",
+		gate: { ...outerSuccess.gate, directoryMigrationTime: null },
+		finishedAt: "2026-12-15T12:20:24Z",
+	};
+	const companionChallenge = "challenge-companion";
+	receiver200WithUnknownDirectory.submissions.push(
+		{
+			...laterRequest,
+			request: "discover-companion",
+			kind: "discover",
+			sentAt: "2026-12-15T12:20:15Z",
+		},
+		{
+			...laterRequest,
+			request: companion.request,
+			sentAt: "2026-12-15T12:20:19Z",
+			challenge: companionChallenge,
+		},
+	);
+	receiver200WithUnknownDirectory.decisions.push(
+		{
+			...companion,
+			request: "discover-companion",
+			receivedAt: "2026-12-15T12:20:16Z",
+			finishedAt: "2026-12-15T12:20:17Z",
+			challenge: companionChallenge,
+			expiresAt: "2026-12-15T12:21:00Z",
+		},
+		{
+			...companion,
+			receivedAt: "2026-12-15T12:20:22Z",
+			challenge: companionChallenge,
+		},
+	);
+	for (const domain of ["workers", "platform", "directory"]) {
+		receiver200WithUnknownDirectory.operations.push({
+			id: `${domain}-companion`,
+			domain,
+			request: companion.request,
+			installation: snapshot.installationId,
+			startedAt: "2026-12-15T12:20:22Z",
+			finishedAt: "2026-12-15T12:20:23Z",
+			state: domain === "directory" ? "rejected" : "completed",
+		});
+	}
+	assert.equal(read(receiver200WithUnknownDirectory).length, 3);
 	for (const changed of [
+		(records) => {
+			records.submissions[1].sentAt = "2026-12-15T07:47:59Z";
+		},
+		(records) => {
+			records.submissions[0].purpose = records.decisions[0].purpose = "verify";
+		},
+		(records) => {
+			records.decisions[0].expiresAt = records.decisions[1].receivedAt;
+		},
+		(records) => {
+			records.decisions[1].finishedAt = "2026-12-16T06:15:00Z";
+		},
+		(records) => {
+			const rejection = records.decisions.find(
+				(decision) => decision.run === 49535013176 && decision.status === 403,
+			);
+			rejection.status = 503;
+			rejection.stage = "workers";
+			records.operations.push({
+				id: "workers-last",
+				request: rejection.request,
+				domain: "workers",
+				installation: snapshot.installationId,
+				state: "rejected",
+				startedAt: rejection.receivedAt,
+				finishedAt: rejection.finishedAt,
+			});
+		},
+		(records) => {
+			records.operations.find(
+				(operation) => operation.domain === "directory",
+			).state = "rejected";
+		},
 		(records) => records.decisions.pop(),
 		(records) => records.operations.pop(),
 		(records) => {

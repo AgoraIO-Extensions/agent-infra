@@ -23,6 +23,7 @@ import type { RetainedSdkOriginals, SdkMeasurementInstallation } from "./retaine
 import { stepErrorCodes, stepFailureText } from "./step-error-codes.ts";
 import { planFromPublication, validatePublicationRun } from "../release/image-mirror.ts";
 import { previewArtifactReader } from "../release/preview-artifact.ts";
+import { releaseInputs } from "../release/release-candidate.mjs";
 import { historicalActionsLists, historicalBaselineWindow, historicalProductionBaseline,
 	readBaselineClaimRequest } from "../release/production-baseline-history.ts";
 import { readProductionBaselineAudit, type AuditTarget } from "./production-baseline-audit.ts";
@@ -3098,8 +3099,10 @@ function requireHistoricalBaselinePath(context: Context) {
 async function baselineConfirmation(context: Context, plan?: Receipt) {
 	const target = context.inputs.baselineConfirmation!;
 	const reader = previewArtifactReader(context.env, context.env.GH_TOKEN, context.work);
+	const release = validateDeploymentRelease(JSON.parse(readFileSync(context.env.AGENT_INFRA_RELEASE_FILE!, "utf8")));
+	const candidate = releaseInputs(release, "production", "AgoraIO-Extensions/agent-infra");
 	return runProtectedBaselineConfirmation({
-		phase: context.phase, receipt: context.receipt, plan, env: context.env, target, reader,
+		phase: context.phase, receipt: context.receipt, plan, candidateImages: candidate.images, env: context.env, target, reader,
 		api: (path, flags) => reader.json(path, !!flags?.includes("--paginate")),
 		readSnapshot: async () => baselineSnapshot(context),
 		readAudit: () => confirmBaselineAuditRead(context.env, () => baselineAudit(context, target)),
@@ -3207,6 +3210,7 @@ async function plan(context: Context): Promise<void> {
 			if (!isDeepStrictEqual(historicalBefore, await baselineSnapshot(context)))
 				throw new DeployError("DEPLOY_BASELINE_CONFIRMATION_UNAVAILABLE", "production baseline changed during the independent Verify");
 			context.receipt.baselineSnapshot = historicalBefore;
+			context.receipt.revisionAfter = revision;
 		}
 		if (deployedReleaseRevision(context) !== revision || releaseManifest(context, revision) !== manifest ||
 			(installation && !isDeepStrictEqual(installation, sessionRecoveryInstallation(context))))
