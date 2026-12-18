@@ -249,9 +249,11 @@ test("a successful result from a second audit request cannot identify the origin
 	const earlier = resultRequest(49325066018, 141, "2026-12-14T16:39:00Z", {
 		version: "399",
 	});
-	assert.match(
-		proveHistoricalBaseline([...observations, earlier], snapshot, sources),
-		/^[a-f0-9]{64}$/u,
+	earlier.resultPublication.previousVersion = "389";
+	assert.throws(
+		() =>
+			proveHistoricalBaseline([...observations, earlier], snapshot, sources),
+		/one publication and its measurement ledger/u,
 	);
 });
 

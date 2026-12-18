@@ -30,7 +30,7 @@ import { readProductionBaselineAudit, type AuditTarget } from "./production-base
 import { readProductionReplicaIdentity } from "./ordinary-production-readback.ts";
 import { HistoricalReadbackUnavailable } from "./historical-ordinary-readback-records.ts";
 import { readHistoricalOrdinaryReadbackRecords } from "./historical-ordinary-readback-source.ts";
-import { baselineApproval, baselineContent, baselineDigest, baselineObject, confirmBaselineAuditRead, historicalBaselineApplies, historicalResultWriteBoundary,
+import { baselineApproval, baselineContent, baselineDigest, baselineObject, confirmBaselineAuditRead, historicalBaselineApplies, historicalResultWriteBoundary, historicalSuccessfulApplyCommands,
 	readBaselineConsumption, runProtectedBaselineConfirmation, type HistoricalLog,
 	type BaselineObject, type BaselinePlan, type BaselineSnapshot } from "./production-baseline-confirmation.ts";
 import { originalPublicationRun, requireOriginalImages, restorePublicationPlan, type PublicationObservation } from "./production-publication-resume.ts";
@@ -3080,7 +3080,9 @@ function historicalApplyLogs(context: Context) {
 			typeof object.metadata.uid !== "string")
 			throw new Error("the original protected Apply log does not prove the pre-deploy gate boundary");
 		originals.set(run, { uid: object.metadata.uid, namespace, digest: baselineDigest(output),
-			results: historicalResultWriteBoundary(run, output) });
+			...(run === historicalProductionBaseline.run
+				? { successfulCommands: historicalSuccessfulApplyCommands(output) }
+				: { results: historicalResultWriteBoundary(run, output) }) });
 	}
 	return originals;
 }

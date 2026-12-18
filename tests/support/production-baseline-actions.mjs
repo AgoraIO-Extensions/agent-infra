@@ -572,6 +572,15 @@ export function actionsFixture() {
 					publication: { runId: 49096863855, attempt: 1 },
 					helmCommit: "a".repeat(40),
 					revisionBefore: id === 49325066018 ? 175 : 176,
+					...(id === 49325066018 &&
+						phase === "apply" && {
+							preflight: "reuse",
+							log: "deploy-log-49325066018-1-apply",
+							logNamespace: "agent-infra-deploy-logs",
+							steps: ["diff", "gate", "gate", "deploy", "verify"].map(
+								(name) => ({ name, exitCode: 0 }),
+							),
+						}),
 					...(phase === "apply" && { revisionAfter: 176 }),
 					...(phase === "apply" &&
 						!passed && {

@@ -1,7 +1,9 @@
+import { pack, unpack } from "../../deploy/ack/preflight-results.ts";
 import {
 	baselineContent,
 	baselineDigest,
 	historicalResultWriteBoundary,
+	historicalSuccessfulApplyCommands,
 } from "../../deploy/ack/production-baseline-confirmation.ts";
 
 const actor =
@@ -9,11 +11,23 @@ const actor =
 const uid = "83ea6d01-a9b0-4b16-bbbb-ac33927f5cb1";
 const digest = "a".repeat(64);
 const baseline = { uid, version: "500", content: digest, hasAnnotations: true };
-const resultData = {
-	"results.gz": Buffer.from("synthetic original publication").toString(
-		"base64",
+const sourceSha = "9bd93116ca254e8368b7b343166cfc07552f4eb5";
+const publication = {
+	source: sourceSha,
+	capacity: digest,
+	files: Object.fromEntries(
+		[
+			"worker/execution-capacity-profiles.json",
+			`evidence/capacity/${digest}.json`,
+			...["codex", "claude", "opencode", "pi"].flatMap((template) => [
+				`api/template-validation-${template}.json`,
+				`evidence/template-validation/${template}/candidate.json`,
+				`evidence/template-validation/${template}/preflight.json`,
+			]),
+		].map((file) => [file, Buffer.from("{}").toString("base64")]),
 	),
 };
+const resultData = { "results.gz": pack(publication, []) };
 const results = {
 	...baseline,
 	version: "400",
@@ -23,7 +37,7 @@ const snapshot = {
 	installationId: "fixture",
 	adoption: {
 		revision: 176,
-		sourceSha: "9bd93116ca254e8368b7b343166cfc07552f4eb5",
+		sourceSha,
 	},
 	clusterUid: uid,
 	namespaceUid: uid,
@@ -111,6 +125,7 @@ const resultRequest = (run, id, time, options) => {
 	if (record.objectResponse && record.verb === "patch")
 		record.resultPublication = {
 			previousVersion: "390",
+			source: unpack(resultData["results.gz"])[0].source,
 			content: baselineContent(resultData),
 		};
 	return record;
@@ -194,7 +209,8 @@ const evidence = () =>
 			}),
 		);
 const originalLogs = {
-	49325066018: "$ deploy.sh prod deploy\n$ deploy.sh prod verify\n",
+	49325066018:
+		"$ deploy.sh prod diff\n$ deploy.sh prod gate --output /runner/_temp/deploy-executor/gate.json\n$ deploy.sh prod gate --output /runner/_temp/deploy-executor/gate.json\n$ deploy.sh prod deploy\n$ deploy.sh prod verify\n",
 	49489674128:
 		"$ deploy.sh prod diff\n$ deploy.sh prod gate --output /runner/_temp/deploy-executor/gate.json\n$ deploy.sh prod gate --output /runner/_temp/deploy-executor/gate.json\nDEPLOY_ORDINARY_READBACK_UNAVAILABLE\n",
 	49535013176:
@@ -209,7 +225,13 @@ const sources = new Map(
 			uid,
 			namespace: "agent-infra-deploy-logs",
 			digest: baselineDigest(originalLogs[run]),
-			results: historicalResultWriteBoundary(run, originalLogs[run]),
+			...(run === 49325066018
+				? {
+						successfulCommands: historicalSuccessfulApplyCommands(
+							originalLogs[run],
+						),
+					}
+				: { results: historicalResultWriteBoundary(run, originalLogs[run]) }),
 		},
 	]),
 );

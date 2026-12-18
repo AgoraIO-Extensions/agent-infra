@@ -203,11 +203,23 @@ export function readBaselineHistory(
 		return originalAttempt(entry, listed[0], api, reader);
 	});
 	const last = attempts.at(-1)!;
+	const anchorReceipt = attempts[0]!.apply!.receipt;
+	const anchorCommands = designatedRun ? anchorReceipt.steps?.map((step: { name: string }) => step.name) : undefined;
+	if (designatedRun)
+		assert(Array.isArray(anchorCommands) && anchorCommands.length >= 5 &&
+			(["reuse", "import"].includes(anchorReceipt.preflight) && !anchorCommands.some(name => name.includes("preflight")) ||
+				anchorReceipt.preflight === "measured" && anchorCommands.some(name => name.includes("preflight"))) &&
+			anchorReceipt.steps.every((step: { name: string; exitCode: number }) =>
+				["template preflight", "retained capacity preflight"].includes(step.name) ?
+					Number.isInteger(step.exitCode) : step.exitCode === 0) &&
+			anchorReceipt.log ===
+			`deploy-log-${historicalProductionBaseline.run}-1-apply` && anchorReceipt.logNamespace === "agent-infra-deploy-logs",
+			"original successful Apply receipt does not identify the protected commands");
 	return {
 		state: "requires-physical-evidence" as const,
 		anchor: `${historicalProductionBaseline.run}/1`,
 		latestPlanFailure: `${historicalProductionBaseline.failure}/1`,
-		...(designatedRun && { latestPlan: {
+		...(designatedRun && { anchorCommands, latestPlan: {
 			artifact: last.plan.artifact, startedAt: last.planStep.started_at, completedAt: last.planStep.completed_at,
 		}, readbackWindows: [...originalApplyScopes].map(([run, scopes]) => {
 			const [from, to] = historicalApplySteps.get(run)!;

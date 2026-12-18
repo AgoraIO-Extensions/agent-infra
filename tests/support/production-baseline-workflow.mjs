@@ -5,6 +5,7 @@ import {
 	baselineDigest,
 	baselineObject,
 	historicalResultWriteBoundary,
+	historicalSuccessfulApplyCommands,
 	runProtectedBaselineConfirmation,
 } from "../../deploy/ack/production-baseline-confirmation.ts";
 import { originalApplyScopes } from "../../deploy/release/production-baseline-published-artifacts.ts";
@@ -256,6 +257,33 @@ for (const run of gateTimes.keys()) {
 		assert.equal(existsSync(join(root, "patch-submissions")), false);
 	}
 }
+for (const suffix of [
+	"shell\n$ deploy.sh prod verify",
+	"deploy\n$ deploy.sh prod verify",
+	"verify --preflight-pending",
+]) {
+	const run = 49325066018;
+	const output = originalLogs[run].replace("prod verify", "prod " + suffix);
+	await assert.rejects(
+		confirmPlan(
+			{
+				...common,
+				readLogs() {
+					const altered = new Map(sources);
+					altered.set(run, {
+						...altered.get(run),
+						digest: baselineDigest(output),
+						successfulCommands: historicalSuccessfulApplyCommands(output),
+					});
+					return altered;
+				},
+			},
+			receipt("plan"),
+		),
+		/original successful Deploy\/Verify log/u,
+	);
+	assert.equal(existsSync(join(root, "patch-submissions")), false);
+}
 const firstResult = (events) =>
 	events.find((event) => event.auditID === "event-111");
 const move = (event, timestamp) => {
@@ -274,6 +302,52 @@ for (const [label, mutate] of [
 				objectResponse: undefined,
 				objectRef: { ...read.objectRef, uid: "substituted-uid" },
 			});
+		},
+	],
+	[
+		"the anchor PATCH's early UID conflicts with its response",
+		(events) => {
+			const patch = events.find((event) => event.auditID === "event-4");
+			events.push({
+				...patch,
+				stage: "RequestReceived",
+				responseStatus: undefined,
+				objectResponse: undefined,
+				resultPublication: undefined,
+				objectRef: { ...patch.objectRef, uid: "wrong" },
+			});
+		},
+	],
+	[
+		"normal Plan GET after its own final diagnostic",
+		(events) => {
+			const planLog = events.find((event) => event.auditID === "event-311");
+			move(planLog, "2026-12-15T07:38:33.000Z");
+			move(
+				events.find((event) => event.auditID === "event-310"),
+				"2026-12-15T07:38:34Z",
+			);
+		},
+	],
+	[
+		"Apply writes a Plan diagnostic in its own window",
+		(events) => {
+			const planLog = events.find((event) => event.auditID === "event-311");
+			events.push({
+				...planLog,
+				auditID: "extra-plan-save",
+				requestReceivedTimestamp: "2026-12-15T07:49:01Z",
+				stageTimestamp: "2026-12-15T07:49:01Z",
+			});
+		},
+	],
+	[
+		"two successful result mutations reuse one CAS predecessor",
+		(events) => {
+			const earlier = resultRequest(49325066018, 908, "2026-12-14T16:39:00Z", {
+				version: "399",
+			});
+			events.push(earlier);
 		},
 	],
 	[
@@ -296,6 +370,64 @@ for (const [label, mutate] of [
 			read.requestReceivedTimestamp = "2026-12-15T07:48:13.000900Z";
 			read.stageTimestamp = "2026-12-15T07:48:13.000100Z";
 		},
+	],
+	[
+		"credential ID cannot repair a conflicting explicit run binding",
+		(events) => {
+			const save = events.find((event) => event.auditID === "event-0");
+			save.user.extra["authentication.kubernetes.io/credential-id"] = [
+				"JTI=fixture",
+			];
+			save.user.extra["agent-infra.agora.io/github-run-id"] = ["49489674128"];
+		},
+	],
+	[
+		"credential ID cannot repair a conflicting explicit attempt binding",
+		(events) => {
+			const save = events.find((event) => event.auditID === "event-0");
+			save.user.extra["authentication.kubernetes.io/credential-id"] = [
+				"JTI=fixture",
+			];
+			save.user.extra["agent-infra.agora.io/github-run-attempt"] = ["2"];
+		},
+	],
+	[
+		"Apply log save is not within its exact frozen step",
+		(events) =>
+			move(
+				events.find((event) => event.auditID === "event-3"),
+				"2026-12-15T07:55:49.000001Z",
+			),
+	],
+	[
+		"anchor log save is not within its exact frozen step",
+		(events) =>
+			move(
+				events.find((event) => event.auditID === "event-0"),
+				"2026-12-14T17:25:46.000999Z",
+			),
+	],
+	[
+		"the Apply log's early UID conflicts with its response",
+		(events) => {
+			const save = events.find((event) => event.auditID === "event-3");
+			delete save.objectRef.uid;
+			events.push({
+				...save,
+				stage: "RequestReceived",
+				responseStatus: undefined,
+				objectResponse: undefined,
+				objectRef: { ...save.objectRef, uid: "different" },
+			});
+		},
+	],
+	[
+		"the Plan log is relocated to the Apply window",
+		(events) =>
+			move(
+				events.find((event) => event.auditID === "event-311"),
+				"2026-12-15T07:48:12Z",
+			),
 	],
 	[
 		"the successful anchor published after Helm creation",

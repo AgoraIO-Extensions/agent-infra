@@ -30,21 +30,43 @@ export type HistoricalLog = {
 	namespace: string;
 	digest: string;
 	results?: "failed-gate" | "failed-deploy";
+	successfulCommands?: string[];
 };
 
+const fullGate = /^gate --output (\/[^\s]+\/deploy-executor\/gate\.json)$/u;
+const pendingGate = /^gate --preflight-pending --output (\/[^\s]+\/deploy-executor\/gate\.json)$/u;
+const protectedCommands = (output: string) => [...output.matchAll(/^\$ deploy\.sh prod(?:[ \t]([^\r\n]*))?\r?$/gmu)];
+
+export function historicalSuccessfulApplyCommands(output: string) {
+	const gateOutputs = new Set<string>();
+	const commands = protectedCommands(output).map(([, command]) => {
+		const full = fullGate.exec(command ?? "");
+		const pending = pendingGate.exec(command ?? "");
+		const gate = full ?? pending;
+		if (gate) gateOutputs.add(gate[1]!);
+		return full ? "gate" : pending ? "pending-gate" : command ?? "";
+	});
+	const sequence = commands.join(",");
+	const reuse = /^(?:diff,gate,)?diff,gate,gate,deploy,verify$/u;
+	const measured = /^(?:pending-gate,){1,2}(?:pending-gate,preflight,){0,3}(?:pending-gate,preflight-retained,){0,3}diff,pending-gate,gate,deploy,verify$/u;
+	assert(gateOutputs.size === 1 && (reuse.test(sequence) ||
+		(measured.test(sequence) && commands.some(command => command === "preflight" || command === "preflight-retained"))),
+		"original successful Deploy/Verify log unavailable");
+	return commands.map(command => command === "pending-gate" ? "gate" :
+		command === "preflight" ? "template preflight" : command === "preflight-retained" ? "retained capacity preflight" : command);
+}
+
 export function historicalResultWriteBoundary(run: number, output: string): HistoricalLog["results"] {
-	const operations = [...output.matchAll(/^\$ deploy\.sh prod(?:[ \t]([^\r\n]*))?\r?$/gmu)];
+	const operations = protectedCommands(output);
 	const last = operations.at(-1);
 	const tail = last ? output.slice(last.index! + last[0].length) : "";
 	const commands = operations.map(operation => operation[1] ?? "");
 	if (run === historicalProductionBaseline.run) {
-		const names = commands.map(command => command.split(" ", 1)[0]);
-		assert(names.at(-1) === "verify" && names.includes("deploy"), "original successful Deploy/Verify log unavailable");
+		historicalSuccessfulApplyCommands(output);
 		return;
 	}
 	// Reuse executes plain diff and a full gate. The pending forms do not
 	// establish the before-publication approval boundary.
-	const fullGate = /^gate --output \/[^\s]+\/deploy-executor\/gate\.json$/u;
 	const [diff, gate, terminal] = commands;
 	assert(commands.length === 3 && diff === "diff" && fullGate.test(gate ?? ""),
 		"original pre-deploy command order and terminal gate are unbound");
@@ -192,6 +214,7 @@ function mutationTerminal(group: AuditEvent[]) {
 			!isDeepStrictEqual(event.user, terminal.user) ||
 			!isDeepStrictEqual(event.impersonatedUser, terminal.impersonatedUser) ||
 			(event.responseStatus?.code !== undefined && event.responseStatus.code !== terminal.responseStatus!.code) ||
+			(event.objectRef?.uid && terminal.objectResponse?.uid && event.objectRef.uid !== terminal.objectResponse.uid) ||
 			fields.some(field => event.objectRef?.[field] && group.some(other =>
 				other.objectRef?.[field] && event.objectRef?.[field] !== other.objectRef?.[field])))
 			return;
@@ -230,7 +253,7 @@ function namedRunAudit(events: AuditEvent[], run: number, from: string, to: stri
 	const terminals = auditTerminals(events, candidates);
 	const saves = [...terminals.values()].filter(event => {
 		if (!event || !source || event.verb !== "patch" || !sameObject(event, source.namespace, name) ||
-			!between(event, from, to) || !productionActor(event) ||
+			!withinHistoricalStep(event, from, to) || !productionActor(event) ||
 			!(completed(event, 200) || completed(event, 201))) return false;
 		const query = new URL(event.requestURI, inClusterKubernetesServer).searchParams;
 		return isDeepStrictEqual(query.getAll("fieldManager"), ["deploy-executor"]) &&
@@ -239,16 +262,17 @@ function namedRunAudit(events: AuditEvent[], run: number, from: string, to: stri
 			(!event.objectRef?.uid || event.objectRef.uid === source.uid);
 	});
 	const [save] = saves;
+	const hasRunBinding = (event: AuditEvent) =>
+		event.user.extra?.["agent-infra.agora.io/github-run-id"] !== undefined ||
+		event.user.extra?.["agent-infra.agora.io/github-run-attempt"] !== undefined;
 	assert(saves.length === 1 && save &&
-		(authenticatedRun(save, run) || credentials(save)) &&
+		(hasRunBinding(save) ? authenticatedRun(save, run) : credentials(save)) &&
 		[...terminals].every(([id, event]) => id === save.auditID || event && earlierRequest(event, save)),
 		"original protected audit identity or log continuity unavailable");
 	const credential = credentials(save);
 	return { save, origin(event: AuditEvent) {
-		const hasRunBinding = event.user.extra?.["agent-infra.agora.io/github-run-id"] !== undefined ||
-			event.user.extra?.["agent-infra.agora.io/github-run-attempt"] !== undefined;
 		return productionActor(event) &&
-			(hasRunBinding ? authenticatedRun(event, run) : !!credential && credentials(event) === credential);
+			(hasRunBinding(event) ? authenticatedRun(event, run) : !!credential && credentials(event) === credential);
 	} };
 }
 
@@ -288,7 +312,7 @@ function overlapsHistoricalStep(event: AuditEvent, from: string, to: string) {
 }
 
 function historicalResultReads(events: AuditEvent[], origin: (event: AuditEvent) => boolean, run: number,
-	from: string, to: string, snapshot: BaselineSnapshot, gates: HistoricalGateBounds, plan?: readonly [string, string]) {
+	from: string, to: string, snapshot: BaselineSnapshot, gates: HistoricalGateBounds, plan?: readonly [string, string], planSave?: AuditEvent) {
 	const targets = events.filter(event => event.verb === "get" && mayAffectObject(event, resultNamespace, resultName) &&
 		(origin(event) || authenticatedRun(event, run) || productionActor(event) &&
 			(overlapsHistoricalStep(event, from, to) || !!plan && overlapsHistoricalStep(event, ...plan))));
@@ -303,6 +327,7 @@ function historicalResultReads(events: AuditEvent[], origin: (event: AuditEvent)
 				(!stage.objectRef?.resourceVersion || stage.objectRef.resourceVersion === event.objectResponse?.resourceVersion)),
 			"historical preflight result read does not establish the anchored object and version");
 		if (plan && withinHistoricalStep(event, ...plan) && productionActor(event) && authenticatedRun(event, run)) {
+			assert(!planSave || earlierRequest(event, planSave), "historical Plan read continued after its diagnostic was saved");
 			planReads.push(event);
 		} else {
 			assert(origin(event) && withinHistoricalStep(event, from, to),
@@ -403,8 +428,7 @@ export function proveHistoricalBaseline(events: AuditEvent[], snapshot: Baseline
 		// exits before another gate or deploy. A successful PATCH needs another
 		// outer gate, and its adopted result would require independent proof.
 		assert(!applies.some(resultObject), "historical preflight result mutation is unproven or contradicts the terminal command");
-		assert(applies.every(event => completed(event) && productionActor(event) &&
-			!touchesWriter(event, ingressWriters) && event.objectRef?.name?.startsWith(`deploy-log-${run}-1-`)),
+		assert(applies.every(event => event.auditID === save.auditID),
 			"historical Apply reached an unclosed operation");
 		// With the anchored version held from preparation through comparison,
 		// a changed payload could not have committed unnoticed: the merge
@@ -413,7 +437,7 @@ export function proveHistoricalBaseline(events: AuditEvent[], snapshot: Baseline
 		// Apply the remaining path is the history verifier, whose create
 		// call is after the extra gate that failed.
 		return [save, ...[...planLogs].map(id => terminals.get(id)!),
-			...historicalResultReads(events, origin, run, from, to, snapshot, gates, planWindow)];
+			...historicalResultReads(events, origin, run, from, to, snapshot, gates, planWindow, terminals.get([...planLogs][0] ?? ""))];
 	});
 	const afterAnchor = (event: AuditEvent) => Date.parse(event.requestReceivedTimestamp) > Date.parse(successfulRunEnd);
 	const ownDiagnostics = (event: AuditEvent) => ["agent-infra-deploy-logs", "agent-infra-deployer"].some(namespace => {
@@ -428,30 +452,47 @@ export function proveHistoricalBaseline(events: AuditEvent[], snapshot: Baseline
 		"protected result or secret baseline has an additional write");
 	const anchorResults = relevant.filter(event => resultObject(event) &&
 		event.verb === "patch" && completed(event, 200) &&
-		anchor(event) && between(event, successfulRunStart, successfulRunEnd));
+		anchor(event) && withinHistoricalStep(event, successfulRunStart, successfulRunEnd));
 	const matchingResults = anchorResults.filter(event => observedResultVersion(event, snapshot.results) &&
 		event.resultPublication?.content === snapshot.results.content &&
+		event.resultPublication.source === snapshot.adoption.sourceSha &&
 		event.resultPublication.previousVersion !== snapshot.results.version);
 	const [observedResult] = matchingResults;
 	assert(matchingResults.length === 1 && observedResult && hasTerminal(observedResult) &&
-		anchorResults.every(event => event === observedResult || earlierRequest(event, observedResult)) &&
 		earlierRequest(observedResult, anchorLog) && successful.every(event =>
 			earlierRequest(observedResult, event) && earlierRequest(event, anchorLog)),
 		"current result store does not match the last confirmed terminal write");
-	assert(!relevant.some(event => {
-		const terminal = terminals.get(event.auditID);
-		return event.auditID !== observedResult.auditID &&
-			requestMayAffectObject(event, terminal, resultNamespace, resultName) &&
-			(!terminal || !earlierRequest(terminal, observedResult) ||
-				observedResultVersion(terminal, snapshot.results));
-	}), "protected result or secret baseline has an additional write");
-
+	const resultRequests = [...new Set(relevant.filter(event =>
+		requestMayAffectObject(event, terminals.get(event.auditID), resultNamespace, resultName))
+		.map(event => event.auditID))];
+	const earlierResults = resultRequests.filter(id => id !== observedResult.auditID).map(id => {
+		const terminal = terminals.get(id);
+		assert(terminal && earlierRequest(terminal, observedResult) && !observedResultVersion(terminal, snapshot.results) &&
+			(!completed(terminal, 200) || terminal.resultPublication?.previousVersion !== observedResult.resultPublication!.previousVersion),
+			"protected result or secret baseline has an additional write");
+		return terminal;
+	});
+	const ledger = earlierResults.filter(event => anchor(event) ||
+		overlapsHistoricalStep(event, successfulRunStart, successfulRunEnd));
+	assert(!ledger.length || sources.get(historicalProductionBaseline.run)?.successfulCommands?.some(name => name.includes("preflight")),
+		"original result writes do not establish one publication and its measurement ledger");
+	ledger.sort((left, right) => earlierRequest(left, right) ? -1 : 1);
+	for (const [index, entry] of ledger.entries()) {
+		const next = ledger[index + 1] ?? observedResult;
+		const previousVersion = next.resultLedger?.previousVersion ?? next.resultPublication?.previousVersion;
+		assert(anchor(entry) && withinHistoricalStep(entry, successfulRunStart, successfulRunEnd) &&
+			resultObject(entry) && entry.verb === "patch" && completed(entry, 200) &&
+			entry.resultLedger?.uid === snapshot.results.uid && entry.objectResponse?.uid === snapshot.results.uid &&
+			entry.resultLedger.previousVersion !== entry.objectResponse.resourceVersion &&
+			entry.objectResponse.resourceVersion === previousVersion && earlierRequest(entry, next),
+			"original result writes do not establish one publication and its measurement ledger");
+	}
 	assert(!snapshot.baseline.marker, "a production baseline confirmation already exists");
 	const terminalFacts = (events: AuditEvent[]) => events.map(event => [event.auditID, event.responseStatus!.code,
 		event.requestURI, event.verb, event.objectRef?.uid, event.objectRef?.resourceVersion,
-		event.requestReceivedTimestamp, event.stageTimestamp, event.user, event.impersonatedUser, event.objectResponse, event.resultPublication])
+		event.requestReceivedTimestamp, event.stageTimestamp, event.user, event.impersonatedUser, event.objectResponse, event.resultPublication, event.resultLedger])
 		.sort(([left], [right]) => String(left).localeCompare(String(right)));
-	return baselineDigest({ snapshot, audits: [terminalFacts(successful), terminalFacts([anchorLog, observedResult, ...oldResultReads])], logs: [...sources.entries()] });
+	return baselineDigest({ snapshot, audits: [terminalFacts(successful), terminalFacts([anchorLog, ...earlierResults, observedResult, ...oldResultReads])], logs: [...sources.entries()] });
 }
 
 function nativeClaim(env: NodeJS.ProcessEnv, original: BaselineObject, marker: string, manager: string) {
@@ -633,6 +674,8 @@ export async function runProtectedBaselineConfirmation(input: {
 	const snapshot = await input.readSnapshot();
 	if (!isDeepStrictEqual(first.snapshot, snapshot)) throw new Error("the first independent Verify did not observe the current baseline");
 	const ordinaryReadbacks = async (logs: Map<number, HistoricalLog>) => {
+		assert(isDeepStrictEqual(logs.get(historicalProductionBaseline.run)?.successfulCommands, history.anchorCommands),
+			"original successful Apply receipt and protected commands disagree");
 		const windows = history.readbackWindows!.map(window => {
 			assert(logs.get(window.run)?.results === window.results,
 				"the protected Apply log and original receipt disagree on the terminal command");

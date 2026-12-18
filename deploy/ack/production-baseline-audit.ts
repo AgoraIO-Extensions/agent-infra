@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { unpack } from "./preflight-results.ts";
 
 export type AuditTarget = { cluster: string; region: string };
 export type AuditEvent = {
@@ -15,7 +16,8 @@ export type AuditEvent = {
 	objectRef?: { resource: string; namespace?: string; name?: string; uid?: string; resourceVersion?: string };
 	installationId?: string;
 	objectResponse?: { name: string; namespace: string; uid: string; resourceVersion: string };
-	resultPublication?: { previousVersion: string; content: string };
+	resultPublication?: { previousVersion: string; content: string; source: string };
+	resultLedger?: { uid: string; previousVersion: string };
 };
 
 const maxPages = 100;
@@ -50,7 +52,7 @@ function managementEvents(query: CloudQuery, target: AuditTarget, resource: stri
 }
 
 function parseAuditEvent(row: any): AuditEvent {
-	const decode = (value: any) => typeof value === "string" && value.startsWith("{") ? JSON.parse(value) : value;
+	const decode = (value: any) => typeof value === "string" && /^[{[]/u.test(value) ? JSON.parse(value) : value;
 	const record = decode(row?.content) ?? row;
 	const objectRef = decode(record.objectRef);
 	// Kubernetes builds GET objectRef from routing. The committed/read version
@@ -76,13 +78,31 @@ function parseAuditEvent(row: any): AuditEvent {
 	const payload = patch?.data?.["results.gz"];
 	const data = response?.data;
 	const previousVersion = patch?.metadata?.resourceVersion;
-	const resultPublication = patch && !Array.isArray(patch) && Object.keys(patch).length === 2 &&
+	let resultPublication: AuditEvent["resultPublication"];
+	if (patch && !Array.isArray(patch) && Object.keys(patch).length === 2 &&
 		Object.keys(patch.metadata ?? {}).length === 1 && Object.keys(patch.data ?? {}).length === 1 &&
 		typeof previousVersion === "string" && /^[1-9][0-9]*$/u.test(previousVersion) &&
 		typeof payload === "string" && payload && data && typeof data === "object" && !Array.isArray(data) &&
-		data["results.gz"] === payload && Object.values(data).every(value => typeof value === "string")
-		? { previousVersion, content: createHash("sha256").update(JSON.stringify(Object.entries(data)
-			.sort(([left], [right]) => left.localeCompare(right)))).digest("hex") }
+		data["results.gz"] === payload && Object.values(data).every(value => typeof value === "string")) {
+		try {
+			const [published] = unpack(payload);
+			if (published) resultPublication = { previousVersion, source: published.source,
+				content: createHash("sha256").update(JSON.stringify(Object.entries(data)
+					.sort(([left], [right]) => left.localeCompare(right)))).digest("hex") };
+		} catch { /* A malformed result is not evidence of publication. */ }
+	}
+	const uidTest = Array.isArray(patch) ? patch[0] : undefined;
+	const versionTest = Array.isArray(patch) ? patch[1] : undefined;
+	const ledgerWrite = Array.isArray(patch) ? patch[2] : undefined;
+	const resultLedger = Array.isArray(patch) && patch.length === 3 &&
+		uidTest?.op === "test" && uidTest.path === "/metadata/uid" && typeof uidTest.value === "string" &&
+		versionTest?.op === "test" && versionTest.path === "/metadata/resourceVersion" &&
+		typeof versionTest.value === "string" && /^[1-9][0-9]*$/u.test(versionTest.value) &&
+		ledgerWrite?.op === "add" && ledgerWrite.path === "/data" &&
+		typeof ledgerWrite.value?.["measurement-attempts.v1.gz"] === "string" &&
+		data && typeof data === "object" && Object.keys(data).length === Object.keys(ledgerWrite.value).length &&
+		Object.entries(data).every(([key, value]) => typeof value === "string" && ledgerWrite.value[key] === value)
+		? { uid: uidTest.value, previousVersion: versionTest.value }
 		: undefined;
 	const installationId = objectRef?.resource === "namespaces" && objectRef.name === "agent-infra"
 		? decode(record.responseObject)?.metadata?.labels?.["agent-infra.agora.io/bootstrap-id"]
@@ -92,6 +112,7 @@ function parseAuditEvent(row: any): AuditEvent {
 		user: decode(record.user), impersonatedUser: decode(record.impersonatedUser),
 		requestReceivedTimestamp: record.requestReceivedTimestamp, stageTimestamp: record.stageTimestamp,
 		responseStatus: decode(record.responseStatus), objectRef, installationId, ...(objectResponse && { objectResponse }), ...(resultPublication && { resultPublication }),
+		...(resultLedger && { resultLedger }),
 	};
 	assert(typeof value.auditID === "string" && value.auditID && typeof value.stage === "string" &&
 		typeof value.requestURI === "string" && typeof value.verb === "string" && typeof value.user?.username === "string" &&
