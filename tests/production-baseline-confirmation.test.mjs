@@ -63,6 +63,10 @@ test("the protected measured confirmation enforces the original mode and attempt
 		"at-limit-prepended",
 		"below-limit-prepended",
 		"expired",
+		"adoption-missing",
+		"adoption-malformed",
+		"adoption-wrong-candidate",
+		"adoption-wrong-execution",
 		"principal",
 		"approval",
 		"authorization",
@@ -71,6 +75,8 @@ test("the protected measured confirmation enforces the original mode and attempt
 		"read-content",
 		"read-unsettled",
 		"read-missing",
+		"read-adoption-write-after",
+		"read-adoption-write-before",
 	])
 		await t.test(scenario, (check) =>
 			runProtectedConfirmation(check, undefined, true, scenario),

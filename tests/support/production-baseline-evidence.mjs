@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { stripTypeScriptTypes } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { gzipSync } from "node:zlib";
+import { fileURLToPath } from "node:url";
+import { gunzipSync, gzipSync } from "node:zlib";
 import {
 	measurementTupleKey,
 	preflightArchiveSha256,
@@ -283,48 +286,63 @@ const evidence = () =>
 				return event;
 			}),
 		);
-function measuredHistoricalEvidence(
+const historicalToolSource = "552e866d4b96896b8bef899719da1bfa7253c900";
+let originalPreflightModules;
+
+function originalPreflight() {
+	if (originalPreflightModules) return originalPreflightModules;
+	const root = new URL("../../", import.meta.url);
+	const preflight = new URL("deploy/ack/", root);
+	const frozenSource = (file, imports = {}) => {
+		const source = execFileSync(
+			"git",
+			[
+				"--no-replace-objects",
+				"show",
+				historicalToolSource + ":deploy/ack/" + file,
+			],
+			{ cwd: fileURLToPath(root), encoding: "utf8" },
+		);
+		const resolved = source.replace(
+			/(?<=from ")([^"\n]+)(?=")/gu,
+			(name) =>
+				imports[name] ??
+				(name.startsWith(".")
+					? new URL(name, preflight).href
+					: import.meta.resolve(name)),
+		);
+		return (
+			"data:text/javascript;base64," +
+			Buffer.from(stripTypeScriptTypes(resolved), "utf8").toString("base64")
+		);
+	};
+	const results = frozenSource("preflight-results.ts");
+	const attempts = frozenSource("preflight-attempts.ts", {
+		"./preflight-results.ts": results,
+	});
+	originalPreflightModules = Promise.all([
+		import(attempts),
+		import(results),
+		import(frozenSource("template-preflight-production.ts")),
+	]);
+	return originalPreflightModules;
+}
+
+async function measuredHistoricalEvidence(
 	originalArchive,
 	planDigest,
 	alter,
 	scenario,
 ) {
+	const [originalStore, originalResults, originalTerminal] =
+		await originalPreflight();
+	const { adoptTemplateValidationV2 } = await import(
+		"../../packages/model-catalog/dist/index.mjs"
+	);
 	const run = 49325066018;
 	const [adopted] = unpack(originalArchive);
-	const capacity = Object.keys(adopted.files)
-		.find((file) => file.startsWith("evidence/capacity/"))
-		.split("/")
-		.at(-1)
-		.slice(0, -5);
-	const validator = createHash("sha256")
-		.update(
-			Buffer.from(
-				adopted.files["evidence/template-validation/codex/candidate.json"],
-				"base64",
-			),
-		)
-		.digest("hex");
-	adopted.files["api/template-validation-codex.json"] = Buffer.from(
-		JSON.stringify({
-			schemaVersion: 2,
-			kind: "adopted-template-validation",
-			candidate: {
-				validatedAt: Date.parse("2026-12-14T16:30:00Z"),
-				validUntil: Date.parse(
-					scenario === "expired"
-						? "2026-12-14T16:32:00Z"
-						: "2026-12-14T17:40:00Z",
-				),
-			},
-			adoption: {
-				adoptedAt: Date.parse("2026-12-14T16:31:00Z"),
-				provenance: { candidateFileSha256: validator },
-			},
-		}),
-	).toString("base64");
-	const archive = restoredPublication(adopted);
 	const tool = {
-		sourceSha: "552e866d4b96896b8bef899719da1bfa7253c900",
+		sourceSha: historicalToolSource,
 		treeSha: "5".repeat(40),
 		protocolVersion: 1,
 	};
@@ -337,73 +355,56 @@ function measuredHistoricalEvidence(
 			},
 		},
 	};
-	const keys = [];
-	const events = [];
-	let version = 389;
-	let sequence = 0;
-	let recordedData;
-	const timestamp = () =>
-		new Date(
-			Date.parse("2026-12-14T16:37:00Z") + sequence * 2_000,
-		).toISOString();
-	const mutation = (data) => {
-		const previousVersion = String(version++);
-		const event = resultRequest(run, 600 + sequence, timestamp(), {
-			version: String(version),
-		});
-		sequence++;
-		delete event.resultPublication;
-		event.requestObject = [
-			{ op: "test", path: "/metadata/uid", value: uid },
-			{ op: "test", path: "/metadata/resourceVersion", value: previousVersion },
-			{ op: "add", path: "/data", value: data },
-		];
-		event.responseObject = {
-			kind: "Secret",
-			metadata: event.objectResponse,
-			data,
-		};
-		events.push(event);
-	};
-	const secretData = (useArchive = false) => ({
-		"measurement-attempts.v1.gz": gzipSync(
-			JSON.stringify({ schemaVersion: 2, records }),
-		).toString("base64"),
-		...(useArchive && { "results.gz": archive }),
+	const candidateFor = (templateId, imageDigest, executionId, validatedAt) => ({
+		schemaVersion: 1,
+		templateId,
+		executionId,
+		imageDigest,
+		sourceCommit: adopted.source,
+		driver: templateId === "opencode" ? "acp" : templateId,
+		configurationRevision: "fixture-configuration",
+		status: "passed",
+		evidenceKind: "real-runtime-model",
+		modelId: "fixture-model",
+		validatedAt,
+		validUntil: validatedAt + 60 * 60 * 1000,
 	});
-	const initial = resultRequest(run, 599, "2026-12-14T16:36:40Z", {
-		verb: "get",
-		version: String(version),
-	});
-	initial.responseObject = {
-		kind: "Secret",
-		metadata: initial.objectResponse,
-		data: undefined,
+	const publishCandidate = (candidate, adoptedAt) => {
+		const templateId = candidate.templateId;
+		const candidateFile = `evidence/template-validation/${templateId}/candidate.json`;
+		const preflightFile = `evidence/template-validation/${templateId}/preflight.json`;
+		const candidateBytes = Buffer.from(JSON.stringify(candidate));
+		adopted.files[candidateFile] = candidateBytes.toString("base64");
+		adopted.files[`api/template-validation-${templateId}.json`] = Buffer.from(
+			JSON.stringify(
+				adoptTemplateValidationV2({
+					candidate,
+					context: {
+						sourceCommit: adopted.source,
+						clusterUid: uid,
+						namespace: "agent-infra",
+						namespaceUid: uid,
+						installationId: "fixture",
+					},
+					adoptedAt,
+					candidateFileSha256: createHash("sha256")
+						.update(candidateBytes)
+						.digest("hex"),
+					preflightFileSha256: createHash("sha256")
+						.update(Buffer.from(adopted.files[preflightFile], "base64"))
+						.digest("hex"),
+				}),
+			),
+		).toString("base64");
+		return candidateBytes;
 	};
-	events.push(initial);
-	const save = (useArchive = false) => {
-		if (recordedData) {
-			const readTime = new Date(Date.parse(timestamp()) - 1_000).toISOString();
-			const read = resultRequest(run, 610 + sequence, readTime, {
-				verb: "get",
-				version: String(version),
-			});
-			read.responseObject = {
-				kind: "Secret",
-				metadata: read.objectResponse,
-				data: recordedData,
-			};
-			events.push(read);
-		}
-		recordedData = secretData(useArchive);
-		mutation(recordedData);
-	};
-	for (const [index, templateId] of ["codex", "claude"].entries()) {
+	const measurements = ["codex", "claude"].map((templateId, index) => {
+		const imageDigest = "sha256:" + (index === 0 ? digest : "2".repeat(64));
 		const tuple = projectProductionMeasurement(
 			{
 				namespace: "agent-infra",
 				sourceCommit: adopted.source,
-				imageDigest: "sha256:" + digest,
+				imageDigest,
 				templateId,
 				driver: templateId,
 				protocol:
@@ -429,100 +430,282 @@ function measuredHistoricalEvidence(
 				storageClassName: "fixture-class",
 			},
 		);
-		const key = measurementTupleKey(tuple);
-		keys.push(key);
-		const attempt = {
-			attemptId: "00000000-0000-4000-8000-00000000000" + index,
-			startedAt: Date.parse(timestamp()),
-			origin: {
-				run: String(run),
-				attempt: "1",
-				planSha256: planDigest,
-				approvalRef: null,
-				principalRef: productionMeasurementPrincipal,
-				authorizationRevision: productionMeasurementAuthorizationRevision(
-					actor,
-					["system:authenticated"],
-				),
-				validationId:
-					"template-validation-00000000-0000-4000-8000-00000000001" + index,
-				evidenceRef: `run-${run}-attempt-1:ack-preflight-${templateId}-9702a003`,
-				tool,
-			},
+		const validationId =
+			"template-validation-00000000-0000-4000-8000-00000000001" + index;
+		const origin = {
+			run: String(run),
+			attempt: "1",
+			planSha256: planDigest,
+			approvalRef: null,
+			principalRef: productionMeasurementPrincipal,
+			validationId,
+			authorizationRevision: productionMeasurementAuthorizationRevision(actor, [
+				"system:authenticated",
+			]),
+			evidenceRef: `run-${run}-attempt-1:ack-preflight-${templateId}-9702a003`,
+			tool,
 		};
-		const prior =
-			index === 0 &&
-			[
-				"at-limit",
-				"below-limit",
-				"at-limit-prepended",
-				"below-limit-prepended",
-			].includes(scenario)
-				? Array.from(
-						{ length: scenario.startsWith("at-limit") ? 10 : 9 },
-						(_, i) => ({
-							...attempt,
-							attemptId: "prior-" + i,
-							startedAt: Date.parse("2026-12-14T10:00:00Z") + i,
-							terminal: { outcome: "failed" },
-							origin: {
-								...attempt.origin,
-								run: "49325066017",
-								validationId: "prior-" + i,
-							},
-						}),
-					)
-				: [];
-		if (index === 0) {
-			if (prior.length) records[key] = { attempts: prior };
-			initial.responseObject.data = secretData();
-		}
-		if (scenario === "principal")
-			attempt.origin.principalRef = "another-subject";
-		if (scenario === "approval")
-			attempt.origin.approvalRef = "approval-49325066017-1";
-		if (scenario === "evidence")
-			attempt.origin.evidenceRef =
-				"run-49325066017-attempt-1:ack-preflight-codex-9702a003";
-		if (scenario === "authorization")
-			attempt.origin.authorizationRevision = "b".repeat(64);
-		records[key] = {
-			attempts: scenario?.endsWith("-prepended")
-				? [attempt, ...prior]
-				: [...prior, attempt],
+		const validatedAt = Date.parse("2026-12-14T16:37:01Z") + index * 3000;
+		const candidateReceipt = candidateFor(
+			templateId,
+			imageDigest,
+			validationId,
+			validatedAt,
+		);
+		const candidate =
+			templateId === "codex"
+				? publishCandidate(candidateReceipt, Date.parse("2026-12-14T16:37:05Z"))
+				: Buffer.from(JSON.stringify(candidateReceipt));
+		const capacity = Buffer.from(
+			JSON.stringify({
+				schemaVersion: 1,
+				scope: "ack-runtime-capacity",
+				imageDigest,
+				sourceCommit: adopted.source,
+				resourceConfigurationHash: tuple.resourceHash,
+				terminalStatus: "completed",
+			}),
+		);
+		const capacityDigest = createHash("sha256").update(capacity).digest("hex");
+		adopted.files[`evidence/capacity/${capacityDigest}.json`] =
+			capacity.toString("base64");
+
+		return {
+			templateId,
+			tuple,
+			key: measurementTupleKey(tuple),
+			origin,
+			candidate,
+			capacity,
+			capacityDigest,
+			imageDigest,
 		};
-		save();
-		attempt.terminal = {
-			outcome: "passed",
-			candidateSha256: validator,
-			capacitySha256: capacity,
-		};
-		save();
-	}
-	for (const record of Object.values(records))
-		for (const attempt of record.attempts ?? [])
-			if (attempt.origin.run === String(run))
-				attempt.adoptedArchiveSha256 = preflightArchiveSha256(adopted);
-	save(true);
-	const readback = resultRequest(run, 609, "2026-12-14T16:40:00Z", {
-		verb: "get",
-		version: String(version),
 	});
-	readback.resultBytes = baselineDigest(archive);
-	readback.responseObject = {
-		kind: "Secret",
-		metadata: readback.objectResponse,
-		data: recordedData,
-	};
-	events.push(
-		{
-			...readback,
-			auditID: "event-608",
-			requestReceivedTimestamp: "2026-12-14T16:39:50Z",
-			stageTimestamp: "2026-12-14T16:39:50Z",
+	for (const [index, templateId] of ["claude", "pi", "opencode"].entries()) {
+		const candidate = candidateFor(
+			templateId,
+			"sha256:" + String(index + 3).repeat(64),
+			"historical-cached-" + templateId,
+			Date.parse("2026-12-14T16:05:00Z"),
+		);
+		publishCandidate(candidate, Date.parse("2026-12-14T16:07:00Z"));
+	}
+	adopted.files["worker/execution-capacity-profiles.json"] = Buffer.from(
+		JSON.stringify(
+			measurements.map(({ imageDigest, capacityDigest, tuple }) => ({
+				schemaVersion: 1,
+				maximumConcurrentExecutions: 1,
+				imageDigest,
+				conformanceEvidenceHash: capacityDigest,
+				resourceConfigurationHash: tuple.resourceHash,
+			})),
+		),
+	).toString("base64");
+	const [firstMeasurement] = measurements;
+	const priorAttempt = (index) => ({
+		attemptId: "prior-" + index,
+		startedAt: Date.parse("2026-12-14T10:00:00Z") + index,
+		terminal: { outcome: "failed" },
+		origin: {
+			...firstMeasurement.origin,
+			run: "49325066017",
+			validationId: "prior-" + index,
 		},
-		readback,
+	});
+	const usePrior = [
+		"at-limit",
+		"below-limit",
+		"at-limit-prepended",
+		"below-limit-prepended",
+	].includes(scenario);
+	if (usePrior)
+		records[firstMeasurement.key] = {
+			attempts: Array.from({ length: 9 }, (_, index) => priorAttempt(index)),
+		};
+	const encodeLedger = (entries) =>
+		gzipSync(JSON.stringify({ schemaVersion: 2, records: entries })).toString(
+			"base64",
+		);
+	const ledgerField = "measurement-attempts.v1.gz";
+	let recordedData = { [ledgerField]: encodeLedger(records) };
+	let version = 389;
+	let nextTime = Date.parse("2026-12-14T16:36:59.500Z");
+	const nextReadIds = [
+		599, 610, 611, 612, 613, 615, 616, 617, 614, 608, 609,
+	].values();
+	const events = [];
+	const readSecret = async (args) => {
+		const timestamp = new Date(nextTime).toISOString();
+		nextTime += 500;
+		const [verb, resource, name] = args;
+		assert.equal(resource, "secret");
+		assert.equal(name, originalStore.preflightResultSecret);
+		let patch;
+		if (verb === "patch") {
+			patch = JSON.parse(
+				readFileSync(args[args.indexOf("--patch-file") + 1], "utf8"),
+			);
+			assert.deepEqual(patch.slice(0, 2), [
+				{ op: "test", path: "/metadata/uid", value: uid },
+				{
+					op: "test",
+					path: "/metadata/resourceVersion",
+					value: String(version),
+				},
+			]);
+			assert.equal(patch[2].op, "add");
+			assert.equal(patch[2].path, "/data");
+			recordedData = patch[2].value;
+			version++;
+		} else assert.equal(verb, "get");
+		const request = resultRequest(
+			run,
+			patch ? version + 210 : nextReadIds.next().value,
+			timestamp,
+			{ verb, version: String(version) },
+		);
+		delete request.resultPublication;
+		const object = {
+			kind: "Secret",
+			apiVersion: "v1",
+			metadata: request.objectResponse,
+			data: recordedData,
+		};
+		events.push({
+			...request,
+			responseObject: object,
+			...(patch && { requestObject: patch }),
+		});
+		return JSON.stringify(object);
+	};
+	const store = originalStore.createPreflightAttemptStore(readSecret, {
+		now: () => nextTime,
+	});
+	const archive = restoredPublication(adopted, originalResults);
+	const directory = mkdtempSync(
+		join(tmpdir(), "historical-measurement-receipts-"),
 	);
+	try {
+		const bindings = [];
+		for (const {
+			tuple,
+			origin,
+			templateId,
+			candidate,
+			capacity,
+		} of measurements) {
+			const { attemptId } = await store.startAttempt(tuple, origin);
+			writeFileSync(
+				join(
+					directory,
+					"template-validation-" + templateId + ".candidate.json",
+				),
+				candidate,
+				{ mode: 0o600 },
+			);
+			writeFileSync(
+				join(directory, "runtime-capacity.receipt.json"),
+				capacity,
+				{ mode: 0o600 },
+			);
+			await originalTerminal.persistProtectedTemplateSuccess(
+				{ store, tuple, attemptId, validationId: origin.validationId },
+				{ templateId, outputDirectory: directory },
+			);
+			bindings.push({ tuple, attemptId });
+		}
+		await store.completeMeasurements(
+			bindings,
+			originalResults.unpack(archive)[0],
+			{ run: String(run), attempt: "1" },
+		);
+		const comparison = JSON.parse(
+			await readSecret([
+				"get",
+				"secret",
+				originalStore.preflightResultSecret,
+				"-o",
+				"json",
+			]),
+		);
+		assert.equal(
+			originalResults.pack(
+				originalResults.unpack(archive)[0],
+				originalResults.unpack(comparison.data["results.gz"]),
+				undefined,
+				originalStore.preflightResultByteLimit(comparison.data),
+			),
+			comparison.data["results.gz"],
+		);
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
+	}
+	assert.equal(recordedData["results.gz"], archive);
+	let resultArchive = archive;
+	const changeArchive = [
+		"expired",
+		"adoption-missing",
+		"adoption-malformed",
+		"adoption-wrong-candidate",
+		"adoption-wrong-execution",
+	].includes(scenario);
+	if (changeArchive) {
+		const retained = unpack(archive)[0];
+		const key = "api/template-validation-codex.json";
+		const record = JSON.parse(Buffer.from(retained.files[key], "base64"));
+		if (scenario === "expired")
+			record.candidate.validUntil = Date.parse("2026-12-14T16:32:00Z");
+		if (scenario === "adoption-wrong-candidate")
+			record.adoption.provenance.candidateFileSha256 = "b".repeat(64);
+		if (scenario === "adoption-wrong-execution")
+			record.candidate.executionId = measurements[1].origin.validationId;
+		if (scenario === "adoption-missing") delete record.adoption;
+		retained.files[key] = Buffer.from(
+			scenario === "adoption-malformed" ? "{" : JSON.stringify(record),
+		).toString("base64");
+		resultArchive = restoredPublication(retained, originalResults);
+	}
+	for (const event of events) {
+		const source = event.responseObject.data;
+		const { records: entries } = JSON.parse(
+			gunzipSync(Buffer.from(source[ledgerField], "base64")),
+		);
+		if (usePrior && scenario.startsWith("at-limit"))
+			entries[firstMeasurement.key].attempts.splice(9, 0, priorAttempt(9));
+		if (
+			scenario?.endsWith("-prepended") &&
+			entries[firstMeasurement.key].attempts.at(-1).origin.run === String(run)
+		)
+			entries[firstMeasurement.key].attempts.unshift(
+				entries[firstMeasurement.key].attempts.pop(),
+			);
+		for (const record of Object.values(entries))
+			for (const attempt of record.attempts ?? []) {
+				if (attempt.origin.run !== String(run)) continue;
+				if (scenario === "principal")
+					attempt.origin.principalRef = "another-subject";
+				if (scenario === "approval")
+					attempt.origin.approvalRef = "approval-49325066017-1";
+				if (scenario === "evidence")
+					attempt.origin.evidenceRef =
+						"run-49325066017-attempt-1:ack-preflight-codex-9702a003";
+				if (scenario === "authorization")
+					attempt.origin.authorizationRevision = "b".repeat(64);
+				if (changeArchive && attempt.adoptedArchiveSha256)
+					attempt.adoptedArchiveSha256 = preflightArchiveSha256(
+						unpack(resultArchive)[0],
+					);
+			}
+		const data = {
+			...source,
+			[ledgerField]: encodeLedger(entries),
+			...(source["results.gz"] && { "results.gz": resultArchive }),
+		};
+		event.responseObject = { ...event.responseObject, data };
+		if (event.requestObject) event.requestObject[2].value = data;
+	}
+	recordedData = events.at(-1).responseObject.data;
+	const keys = measurements.map(({ key }) => key);
 	const final = {
 		...snapshot.results,
 		version: String(version),
@@ -550,7 +733,13 @@ function measuredHistoricalEvidence(
 			.join("\n") + "\n";
 	const commands = historicalSuccessfulApplyCommands(log);
 	if (scenario?.startsWith("read-")) {
-		const read = events.find((event) => event.auditID === "event-611");
+		const readId =
+			scenario === "read-adoption-write-after"
+				? "event-617"
+				: scenario === "read-adoption-write-before"
+					? "event-614"
+					: "event-611";
+		const read = events.find((event) => event.auditID === readId);
 		if (scenario === "read-reference") read.objectRef.resourceVersion = "999";
 		if (scenario === "read-content")
 			read.responseObject = {
@@ -558,7 +747,8 @@ function measuredHistoricalEvidence(
 				data: { ...read.responseObject.data, other: "YQ==" },
 			};
 		if (scenario === "read-unsettled") read.stage = "RequestReceived";
-		if (scenario === "read-missing") events.splice(events.indexOf(read), 1);
+		if (scenario === "read-missing" || scenario.startsWith("read-adoption-"))
+			events.splice(events.indexOf(read), 1);
 	}
 	alter?.(events);
 	return {
@@ -570,7 +760,7 @@ function measuredHistoricalEvidence(
 		snapshot: {
 			...snapshot,
 			results: final,
-			resultArchive: baselineDigest(archive),
+			resultArchive: baselineDigest(resultArchive),
 		},
 		events: [
 			...observation,

@@ -56,13 +56,17 @@ test("the historical measured publication binds complete CAS inputs, outcomes an
 			alter(ledger.records);
 			data[ledgerKey] = gzipSync(JSON.stringify(ledger)).toString("base64");
 		});
-	const prove = (alter) => {
-		const measured = measuredHistoricalEvidence(archive, digest, (events) => {
-			alter?.(
-				(id) => events.find((event) => event.auditID === "event-" + id),
-				events,
-			);
-		});
+	const prove = async (alter) => {
+		const measured = await measuredHistoricalEvidence(
+			archive,
+			digest,
+			(events) => {
+				alter?.(
+					(id) => events.find((event) => event.auditID === "event-" + id),
+					events,
+				);
+			},
+		);
 		return validateHistoricalBaseline(
 			measured.events,
 			measured.snapshot,
@@ -78,7 +82,7 @@ test("the historical measured publication binds complete CAS inputs, outcomes an
 			},
 		);
 	};
-	assert.match(prove(), /^[a-f0-9]{64}$/u);
+	assert.match(await prove(), /^[a-f0-9]{64}$/u);
 	for (const [name, alter] of [
 		[
 			"original preparation declares a different API",
@@ -151,7 +155,7 @@ test("the historical measured publication binds complete CAS inputs, outcomes an
 				changeLedger(event(609), (records) => delete records["e".repeat(64)]),
 		],
 	])
-		await t.test(name, () => assert.throws(() => prove(alter)));
+		await t.test(name, () => assert.rejects(() => prove(alter)));
 	const early = (read) => ({
 		...read,
 		stage: "RequestReceived",
@@ -185,13 +189,13 @@ test("the historical measured publication binds complete CAS inputs, outcomes an
 		alter(read);
 		events.push(read);
 	};
-	assert.match(prove(middle(() => {})), /^[a-f0-9]{64}$/u);
+	assert.match(await prove(middle(() => {})), /^[a-f0-9]{64}$/u);
 	for (const id of [599, 609]) {
 		await t.test(
 			"matching ref version and optional early metadata " + id,
-			() => {
+			async () => {
 				assert.match(
-					prove((event, events) => {
+					await prove((event, events) => {
 						const read = event(id);
 						read.objectRef.resourceVersion =
 							read.responseObject.metadata.resourceVersion;
@@ -202,14 +206,14 @@ test("the historical measured publication binds complete CAS inputs, outcomes an
 			},
 		);
 		await t.test("contradictory terminal ref version " + id, () => {
-			assert.throws(() =>
+			return assert.rejects(() =>
 				prove((event) => {
 					event(id).objectRef.resourceVersion = "999";
 				}),
 			);
 		});
 		await t.test("contradictory early ref version " + id, () => {
-			assert.throws(() =>
+			return assert.rejects(() =>
 				prove((event, events) => {
 					const first = early(event(id));
 					first.objectRef.resourceVersion = "999";
@@ -240,7 +244,7 @@ test("the historical measured publication binds complete CAS inputs, outcomes an
 		["no terminal observation", (read) => Object.assign(read, early(read))],
 	])
 		await t.test("intermediate read: " + name, () =>
-			assert.throws(() => prove(middle(alter))),
+			assert.rejects(() => prove(middle(alter))),
 		);
 });
 

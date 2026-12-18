@@ -367,7 +367,8 @@ type HistoricalAnchorMeasurement = { keys: string[]; plan: string; approval: str
 	tool: NonNullable<Receipt["preflightTool"]> };
 
 function confirmMeasuredPublication(events: AuditEvent[], mutations: AuditEvent[], publication: AuditEvent,
-	snapshot: BaselineSnapshot, from: string, to: string, plan: HistoricalAnchorMeasurement, helm: AuditEvent[]) {
+	snapshot: BaselineSnapshot, from: string, to: string, plan: HistoricalAnchorMeasurement, helm: AuditEvent[],
+	retainedMeasured: boolean) {
 	const terminal = publication.measurementLedger;
 	assert(terminal?.adopted && terminal.resultBytes, "original measured adoption archive unavailable");
 	const ordered = [...mutations, publication].sort((left, right) =>
@@ -407,6 +408,7 @@ function confirmMeasuredPublication(events: AuditEvent[], mutations: AuditEvent[
 		const ledger = event.measurementLedger;
 		const response = event.objectResponse;
 		const predecessor = ordered[index - 1];
+		const interval = readsByState.get(predecessor) ?? [];
 		const previousData = previous.resultData!;
 		const data = event.resultData;
 		assert(data?.ledger.cutover && data.ledger.other === previousData.ledger.other &&
@@ -420,8 +422,8 @@ function confirmMeasuredPublication(events: AuditEvent[], mutations: AuditEvent[
 			observedResultVersion(event, { ...snapshot.results, version: response.resourceVersion }) &&
 			!versions.has(response.resourceVersion) && completed(event, 200) &&
 			ledger.previousVersion === previous.objectResponse?.resourceVersion &&
-			(readsByState.get(predecessor)?.length ?? 0) > 0 &&
-			(!predecessor || earlierRequest(predecessor, event)),
+			interval.length > 0 && (!predecessor || earlierRequest(predecessor, event) &&
+				interval.some(after => interval.some(before => earlierRequest(after, before)))),
 			"historical measured result versions do not form one chain");
 		versions.add(response.resourceVersion);
 		const next = new Map(ledger.attempts.map(entry => [entry.id, entry]));
@@ -457,12 +459,14 @@ function confirmMeasuredPublication(events: AuditEvent[], mutations: AuditEvent[
 				const outcome = prior?.terminal;
 				const earliest = receiverTime(previous.stageTimestamp);
 				const latest = receiverTime(event.stageTimestamp);
-				const candidates = outcome?.outcome === "passed" ? terminal.adopted.freshness[outcome.candidateSha256] : undefined;
-				assert(event === publication && outcome?.outcome === "passed" &&
-					entry.adoptedArchiveSha256 === terminal.adopted.ledgerArchive &&
-					terminal.adopted.capacity.includes(outcome.capacitySha256) && candidates && earliest && latest &&
-					measurementAdoptionIsFresh(candidates, Number(earliest.start / 1_000_000n),
-						Number((latest.end + 999_999n) / 1_000_000n)),
+				const evidence = terminal.adopted.measurements;
+				const candidate = outcome?.outcome === "passed" ? evidence.candidates[outcome.candidateSha256] : undefined;
+				const capacity = outcome?.outcome === "passed" ? evidence.capacity[outcome.capacitySha256] : undefined;
+				assert(event === publication && entry.adoptedArchiveSha256 === terminal.adopted.ledgerArchive && capacity &&
+					(candidate ? candidate.executionId === binding.validationId && candidate.imageDigest === capacity.imageDigest &&
+						candidate.times.length > 0 && earliest && latest &&
+						measurementAdoptionIsFresh(candidate.times, Number(earliest.start / 1_000_000n),
+							Number((latest.end + 999_999n) / 1_000_000n)) : retainedMeasured && capacity.retained),
 					"historical measured attempt adoption is unproven or stale");
 			}
 			if (event === publication)
@@ -626,7 +630,8 @@ export function proveHistoricalBaseline(events: AuditEvent[], snapshot: Baseline
 		assert(originalWrites.every(event => anchor(event) && withinHistoricalStep(event, successfulRunStart, successfulRunEnd)),
 			"historical measured result write has no original execution");
 		measuredReads = confirmMeasuredPublication(events, originalWrites, observedResult, snapshot,
-			successfulRunStart, successfulRunEnd, measurement, successful);
+			successfulRunStart, successfulRunEnd, measurement, successful,
+			sources.get(historicalProductionBaseline.run)?.successfulCommands?.includes("retained capacity preflight") === true);
 	} else {
 		assert(originalWrites.length === 0, "original result writes do not establish one publication from reused or imported evidence");
 	}

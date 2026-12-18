@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { historicalMeasurementAttempts, measurementAdoptionTimes, preflightArchiveSha256 } from "./preflight-attempts.ts";
-import { pack, unpack } from "./preflight-results.ts";
+import { pack, profileKey, snapshotAdoptionKeys, unpack, type ResultSnapshot } from "./preflight-results.ts";
 
 export type AuditTarget = { cluster: string; region: string };
 export type AuditEvent = {
@@ -21,8 +21,8 @@ export type AuditEvent = {
 	resultPublication?: { previousVersion: string; content: string; source: string; firstArchive: string };
 	measurementLedger?: { uid: string; previousVersion: string; content: string; resultBytes: string | undefined;
 		attempts: ReturnType<typeof historicalMeasurementAttempts>["attempts"]; adopted?: {
-			source: string; firstArchive: string; ledgerArchive: string; capacity: string[];
-			freshness: Record<string, ReturnType<typeof measurementAdoptionTimes>>;
+			source: string; firstArchive: string; ledgerArchive: string;
+			measurements: ReturnType<typeof archivedMeasurementProof>;
 		} };
 	resultBytes?: string;
 	resultData?: { content: string; unrelated: string; archives: string[];
@@ -58,6 +58,50 @@ function managementEvents(query: CloudQuery, target: AuditTarget, resource: stri
 		token = response.NextToken;
 	}
 	throw new Error("ACK management history truncated");
+}
+
+function archivedMeasurementProof(result: ResultSnapshot) {
+	const image = /^sha256:[a-f0-9]{64}$/u;
+	const parse = (value: string | undefined) => {
+		try { return value === undefined ? undefined : JSON.parse(Buffer.from(value, "base64").toString("utf8")); }
+		catch { return undefined; }
+	};
+	const templates = snapshotAdoptionKeys(result).map(key => {
+		const receipt = parse(result.files[key]);
+		const id = key.slice("api/template-validation-".length, -".json".length);
+		if (receipt?.kind !== "adopted-template-validation" || receipt.schemaVersion !== 2 ||
+			receipt.candidate?.templateId !== id || !image.test(receipt.candidate?.imageDigest)) return;
+		return { id, candidate: receipt.candidate, digest: receipt.adoption?.provenance?.candidateFileSha256 };
+	});
+	const profiles = parse(result.files[profileKey]);
+	const activeImages = templates.map(template => template?.candidate.imageDigest);
+	return {
+		candidates: Object.fromEntries(templates.flatMap(template => {
+			if (!template || !/^[a-f0-9]{64}$/u.test(template.digest)) return [];
+			const raw = result.files[`evidence/template-validation/${template.id}/candidate.json`];
+			const candidate = parse(raw);
+			const digest = raw && createHash("sha256").update(Buffer.from(raw, "base64")).digest("hex");
+			return digest === template.digest && candidate?.executionId === template.candidate.executionId &&
+				candidate?.imageDigest === template.candidate.imageDigest && candidate?.templateId === template.id &&
+				candidate?.sourceCommit === result.source && template.candidate.sourceCommit === result.source
+				? [[digest, { executionId: candidate.executionId, imageDigest: candidate.imageDigest,
+					times: measurementAdoptionTimes(result, digest) }]] : [];
+		})),
+		capacity: Object.fromEntries(Object.entries(result.files).flatMap(([key, value]) => {
+			const digest = /^evidence\/capacity\/([a-f0-9]{64})\.json$/u.exec(key)?.[1];
+			if (!digest || createHash("sha256").update(Buffer.from(value, "base64")).digest("hex") !== digest) return [];
+			const receipt = parse(value);
+			if (receipt?.schemaVersion !== 1 || receipt.scope !== "ack-runtime-capacity" ||
+				receipt.sourceCommit !== result.source || receipt.terminalStatus !== "completed" || !image.test(receipt.imageDigest)) return [];
+			const retained = activeImages.every(active => active && active !== receipt.imageDigest) &&
+				Array.isArray(profiles) && profiles.some(profile => profile?.schemaVersion === 1 &&
+					profile.maximumConcurrentExecutions === 1 && profile.imageDigest === receipt.imageDigest &&
+					profile.conformanceEvidenceHash === digest &&
+					profile.resourceConfigurationHash === receipt.resourceConfigurationHash &&
+					/^[a-f0-9]{64}$/u.test(receipt.resourceConfigurationHash));
+			return [[digest, { imageDigest: receipt.imageDigest, retained }]];
+		})),
+	};
 }
 
 export function parseProductionBaselineAuditEvent(row: any): AuditEvent {
@@ -136,12 +180,7 @@ export function parseProductionBaselineAuditEvent(row: any): AuditEvent {
 					content: resultData.content, resultBytes, attempts,
 					...(result && { adopted: { source: result.source, firstArchive: hash(pack(result, [])),
 						ledgerArchive: preflightArchiveSha256(result),
-						freshness: Object.fromEntries(attempts.flatMap(entry => entry.terminal?.outcome === "passed"
-							? [[entry.terminal.candidateSha256, measurementAdoptionTimes(result, entry.terminal.candidateSha256)]] : [])),
-						capacity: Object.entries(result.files).flatMap(([key, value]) => {
-							const digest = /^evidence\/capacity\/([a-f0-9]{64})\.json$/u.exec(key)?.[1];
-							return digest && createHash("sha256").update(Buffer.from(value, "base64")).digest("hex") === digest ? [digest] : [];
-						}) } }),
+						measurements: archivedMeasurementProof(result) } }),
 				};
 			} catch { /* An unreadable ledger cannot establish adoption. */ }
 		}

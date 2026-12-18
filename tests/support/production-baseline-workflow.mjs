@@ -42,12 +42,12 @@ const nativeArchive = (run, name) =>
 const oldPlan = nativeArchive(49325066018, "deploy-plan-receipt-1");
 const measurement =
 	(measured || mismatchedMode) &&
-	measuredHistoricalEvidence(
+	(await measuredHistoricalEvidence(
 		resultData["results.gz"],
 		oldPlan.digest.slice(7),
 		undefined,
 		measurementCase,
-	);
+	));
 if (measurement) {
 	const oldApply = nativeArchive(49325066018, "deploy-apply-receipt-1");
 	const preflightMeasurementKeys = measurement.keys;
@@ -275,7 +275,7 @@ const confirmPlan = (input, draft) =>
 if (rejectMeasurement) {
 	const reason = mismatchedMode
 		? /original successful Apply receipt/u
-		: measurementCase === "expired"
+		: measurementCase === "expired" || measurementCase.startsWith("adoption-")
 			? /attempt adoption is unproven or stale/u
 			: measurementCase.startsWith("read-")
 				? /result read is unbound|result read contradicts|result versions do not form one chain/u
