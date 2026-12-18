@@ -21,6 +21,12 @@ export const originalHistory: Expected[] = [
 	[49699318331,"accept","failure","2026-12-16T02:11:41Z","2026-12-16T02:30:00Z",153092449407,null,[16954734013,"sha256:459f30ffd50e6812de64789367f079e2eef6a3b77f0d7274971250807e321251"]],
 	[49718697384,"deploy","failure","2026-12-16T04:29:57Z","2026-12-16T04:34:51Z",153156730923,null,[16963670241,"sha256:16936f97233e767e3d2a5fe574d2f8b55bd8767271704e342bf71f1a4337e89e"]],
 ];
+// GitHub's workflow list and run detail finish at the Apply job here.
+// The attempt detail records its own terminal update one second later.
+export const originalListUpdatedAt: ReadonlyMap<number, string> = new Map([
+	[49489674128, "2026-12-15T07:56:02Z"],
+]);
+
 export const originalApplyScopes = new Map<number, [string, number, string][]>([
 	[49489674128, [["ordinary-readback-scope-1-apply-94b705581d5eaa5a073c90a04ebd489abc233136f656ef49477d06048fe2d328",16856620257,"sha256:1f9b4ad4e1590b93c55edd2e3dcaac36845c943ad343bda72fdee6d75963cb5b"],["ordinary-readback-scope-1-apply-6f5ce26bc0155d352c526c4476b9facbdac09dee43e53ec2331bfa8be72e521c",16854734700,"sha256:d5636e695ef745fda54f57c4c843e1fb31da84944cde439df2a9306492a21d72"]]],
 	[49535013176, [["ordinary-readback-scope-1-apply-95717e4eed0ddb074fc889b87cdfec248a2011ac005973e9a5129500ece031d9",16879295670,"sha256:fc9cd8d747c460a5f9340871fe91e746bb7e656db609c15f9a388046b90609f8"],["ordinary-readback-scope-1-apply-45ca063f16873cf1101648c4ddb21da8b0434be74145527cdd9286a2b734c782",16878526617,"sha256:cad96b9e81581f77ffe6b24cca7c0d2451a65eb914db19f78986ece6d8a1e01c"]]],

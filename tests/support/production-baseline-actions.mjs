@@ -538,8 +538,10 @@ export function actionsFixture() {
 					steps[0]?.[2] ??
 					(name === "candidate / candidate" ? planFinished : end),
 				completed_at:
-					steps.at(-1)?.[3] ??
-					(name === "candidate / candidate" ? applyStarted : end),
+					jobId === 152357025216
+						? "2026-12-15T07:56:02Z"
+						: (steps.at(-1)?.[3] ??
+							(name === "candidate / candidate" ? applyStarted : end)),
 				steps: steps.map(([stepName, result, started_at, completed_at]) => ({
 					name: stepName,
 					status: "completed",
@@ -614,9 +616,13 @@ export function actionsFixture() {
 			});
 		}
 	}
+	const listRow = (run) =>
+		run?.id === 49489674128
+			? { ...run, updated_at: "2026-12-15T07:56:02Z" }
+			: run;
 	const api = (path) => {
 		if (path.includes("actions/workflows/deploy-production.yml/runs"))
-			return pages("workflow_runs", [...runs.values()].reverse());
+			return pages("workflow_runs", [...runs.values()].map(listRow).reverse());
 		if (path.includes("actions/workflows/maintain-agent-volumes.yml/runs"))
 			return pages("workflow_runs", []);
 		if (path.startsWith("actions/workflows/publish-images.yml/runs"))
@@ -627,7 +633,7 @@ export function actionsFixture() {
 		const reviewing = /^actions\/runs\/(\d+)\/approvals$/u.exec(path);
 		if (reviewing) return approvals.get(Number(reviewing[1])) ?? [];
 		const directRun = /^actions\/runs\/(\d+)$/u.exec(path);
-		if (directRun) return runs.get(Number(directRun[1]));
+		if (directRun) return listRow(runs.get(Number(directRun[1])));
 		const artifactList =
 			/^actions\/runs\/(\d+)\/artifacts\?per_page=100$/u.exec(path);
 		if (artifactList)

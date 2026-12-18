@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import { isProductionAdoption } from "../ack/production-adoption.ts";
 import { completeListing } from "./pr-gate-receipt.mjs";
 import type { previewArtifactReader } from "./preview-artifact.ts";
-import { originalApplyScopes, originalHistory, type Artifact, type Expected } from "./production-baseline-published-artifacts.ts";
+import { originalApplyScopes, originalHistory, originalListUpdatedAt, type Artifact, type Expected } from "./production-baseline-published-artifacts.ts";
 
 const repository = "AgoraIO-Extensions/agent-infra";
 const repositoryId = 1316991471;
@@ -70,11 +70,12 @@ function readReceipt(run: any, command: string, phase: Phase, passed: boolean, r
 }
 
 function originalAttempt(expected: Expected, listed: any, api: Api, reader: Reader) {
-	const [id, command, outcome, start, end, planId, applyId, planArchive, applyArchive] = expected;
+	const [id, command, outcome, start, attemptEnd, planId, applyId, planArchive, applyArchive] = expected;
 	const run = inspectRun(api(`actions/runs/${id}/attempts/1`), id, command);
-	for (const record of [listed, run]) {
+	const listEnd = originalListUpdatedAt.get(id) ?? attemptEnd;
+	for (const [record, terminalUpdate] of [[listed, listEnd], [run, attemptEnd]] as const) {
 		assert(record?.run_attempt === 1 && record.status === "completed" && record.conclusion === outcome &&
-			record.run_started_at === start && record.updated_at === end &&
+			record.run_started_at === start && record.updated_at === terminalUpdate &&
 			record.display_title === run.display_title, "historical attempt drift");
 	}
 	const jobs = inspectJobs(run, api);
@@ -94,6 +95,8 @@ function originalAttempt(expected: Expected, listed: any, api: Api, reader: Read
 	if (!applyId || !applyArchive) return { run, planStep, plan };
 	const applyJob = jobs.find(job => job.id === applyId)!;
 	const applyStep = inspectStep(applyJob, run, "Apply");
+	const knownJobEnd = originalListUpdatedAt.get(id);
+	assert(!knownJobEnd || applyJob.completed_at === knownJobEnd, "original historical Apply job end changed");
 	const stepWindow = historicalApplySteps.get(id);
 	assert(stepWindow && applyStep.started_at === stepWindow[0] && applyStep.completed_at === stepWindow[1],
 		"historical Apply step window changed");

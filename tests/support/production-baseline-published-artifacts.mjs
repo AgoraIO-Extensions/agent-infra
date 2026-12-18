@@ -5,6 +5,8 @@ import {
 	originalApplyScopes as publishedScopes,
 } from "../../deploy/release/production-baseline-published-artifacts.ts";
 
+export { originalListUpdatedAt } from "../../deploy/release/production-baseline-published-artifacts.ts";
+
 const pins = JSON.parse(
 	readFileSync(process.env.BASELINE_TEST_HISTORICAL_PINS, "utf8"),
 );
