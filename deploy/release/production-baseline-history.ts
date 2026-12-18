@@ -203,15 +203,29 @@ export function readBaselineHistory(
 		return originalAttempt(entry, listed[0], api, reader);
 	});
 	const last = attempts.at(-1)!;
-	const anchorReceipt = attempts[0]!.apply!.receipt;
+	const originalAnchor = attempts[0]!;
+	const anchorReceipt = originalAnchor.apply!.receipt;
+	const anchorMeasurement = designatedRun && anchorReceipt.preflight === "measured" ? {
+		keys: anchorReceipt.preflightMeasurementKeys as string[],
+		tool: anchorReceipt.preflightTool,
+		plan: originalAnchor.plan.artifact.digest.replace(/^sha256:/u, ""),
+	} : undefined;
 	const anchorCommands = designatedRun ? anchorReceipt.steps?.map((step: { name: string }) => step.name) : undefined;
 	if (designatedRun)
 		assert(Array.isArray(anchorCommands) && anchorCommands.length >= 5 &&
-			(["reuse", "import"].includes(anchorReceipt.preflight) && !anchorCommands.some(name => name.includes("preflight")) ||
-				anchorReceipt.preflight === "measured" && anchorCommands.some(name => name.includes("preflight"))) &&
-			anchorReceipt.steps.every((step: { name: string; exitCode: number }) =>
-				["template preflight", "retained capacity preflight"].includes(step.name) ?
-					Number.isInteger(step.exitCode) : step.exitCode === 0) &&
+			(anchorMeasurement ? Array.isArray(anchorMeasurement.keys) && anchorMeasurement.keys.length > 0 &&
+				new Set(anchorMeasurement.keys).size === anchorMeasurement.keys.length &&
+				anchorMeasurement.keys.every(key => /^[a-f0-9]{64}$/u.test(key)) &&
+				originalAnchor.plan.receipt.preflight === "required" &&
+				sha.test(anchorMeasurement.tool?.sourceSha) && sha.test(anchorMeasurement.tool?.treeSha) &&
+				anchorMeasurement.tool.protocolVersion === 1 &&
+				isDeepStrictEqual(anchorMeasurement.keys, originalAnchor.plan.receipt.preflightMeasurementKeys) &&
+				isDeepStrictEqual(anchorReceipt.preflightTool, originalAnchor.plan.receipt.preflightTool) &&
+				anchorCommands.some(name => name === "template preflight" || name === "retained capacity preflight") :
+				["reuse", "import"].includes(anchorReceipt.preflight)) &&
+			anchorReceipt.steps.every((step: { name: string; exitCode: number }, index: number) => step.exitCode === 0 ||
+				anchorMeasurement && ["template preflight", "retained capacity preflight"].includes(step.name) &&
+				anchorReceipt.steps[index + 2]?.name === step.name) &&
 			anchorReceipt.log ===
 			`deploy-log-${historicalProductionBaseline.run}-1-apply` && anchorReceipt.logNamespace === "agent-infra-deploy-logs",
 			"original successful Apply receipt does not identify the protected commands");
@@ -219,7 +233,7 @@ export function readBaselineHistory(
 		state: "requires-physical-evidence" as const,
 		anchor: `${historicalProductionBaseline.run}/1`,
 		latestPlanFailure: `${historicalProductionBaseline.failure}/1`,
-		...(designatedRun && { anchorCommands, latestPlan: {
+		...(designatedRun && { anchorCommands, anchorMeasurement, latestPlan: {
 			artifact: last.plan.artifact, startedAt: last.planStep.started_at, completedAt: last.planStep.completed_at,
 		}, readbackWindows: [...originalApplyScopes].map(([run, scopes]) => {
 			const [from, to] = historicalApplySteps.get(run)!;

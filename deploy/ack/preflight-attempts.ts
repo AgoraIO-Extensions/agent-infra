@@ -222,7 +222,7 @@ function validateAttempt(attempt: MeasurementAttempt) {
 const plainObject = (value: unknown) => !!value && typeof value === "object" && !Array.isArray(value);
 const recordKeys = new Set<string>(["legacy", "scope", "retirement", "attempts", ...legacyAttemptFields]);
 
-function archiveHash(snapshot: ResultSnapshot) {
+export function preflightArchiveSha256(snapshot: ResultSnapshot) {
 	const files = Object.entries(snapshot.files).sort(([left], [right]) => left < right ? -1 : left === right ? 0 : 1);
 	return createHash("sha256").update(JSON.stringify([snapshot.source, snapshot.capacity, snapshot.codexOnly === true, files])).digest("hex");
 }
@@ -269,6 +269,14 @@ function decode(value: string | undefined): Ledger {
 		}
 	}
 	return parsed.records as Ledger;
+}
+
+/** Projects historical attempts from the same validated ledger used by the production writer. */
+export function historicalMeasurementAttempts(encoded: string, run: string, attempt: string) {
+	return Object.entries(decode(encoded)).flatMap(([key, record]) =>
+		(record.attempts ?? []).filter(entry => entry.origin.run === run && entry.origin.attempt === attempt)
+			.map(entry => ({ key, id: entry.attemptId, startedAt: entry.startedAt, plan: entry.origin.planSha256,
+				tool: entry.origin.tool, terminal: entry.terminal, adoptedArchiveSha256: entry.adoptedArchiveSha256 })));
 }
 
 /**
@@ -423,7 +431,7 @@ export function createPreflightAttemptStore(kubectl: KubeCommand, { now = Date.n
 				return [measurementTupleKey(tuple), attemptId] as const;
 			});
 			assert(new Set(entries.map(([key]) => key)).size === entries.length, "PREFLIGHT_ATTEMPT_ARCHIVE_UNCONFIRMED");
-			const archiveSha256 = archiveHash(snapshot);
+			const archiveSha256 = preflightArchiveSha256(snapshot);
 			await mutateRecords((records, data) => {
 				const next: Ledger = {};
 				const at = now();

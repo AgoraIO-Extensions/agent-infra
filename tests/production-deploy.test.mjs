@@ -38,7 +38,10 @@ import {
 	measurementTupleKey,
 	productionPreflightCutoverBoundary,
 } from "../deploy/ack/preflight-attempts.ts";
-import { preflightCapacityInputSha256 } from "../deploy/ack/preflight-results.ts";
+import {
+	preflightCapacityInputSha256,
+	unpack,
+} from "../deploy/ack/preflight-results.ts";
 import {
 	acceptOutcome,
 	admissionError,
@@ -89,6 +92,7 @@ import { actionsFixture } from "./support/production-baseline-actions.mjs";
 import {
 	evidence as baselineEvidence,
 	originalLogs,
+	restoredPublication,
 } from "./support/production-baseline-evidence.mjs";
 import {
 	addVerifyToExistingGate,
@@ -2418,6 +2422,9 @@ async function protectHistoricalBaselineThroughCli(t, options = {}) {
 		releaseRun: 49096863855,
 		retainBoth: false,
 	});
+	const [originalResults] = unpack(adopted.values.deploymentPreflightResults);
+	adopted.values.deploymentPreflightResults =
+		restoredPublication(originalResults);
 	const candidate = sessionHistorySnapshot("eci", {
 		appSource: source,
 		version: candidateVersion,
@@ -2440,11 +2447,27 @@ async function protectHistoricalBaselineThroughCli(t, options = {}) {
 	});
 	t.after(h.cleanup);
 	// The previous release published this archive before original Helm Apply.
+	const [cached] = unpack(adopted.values.deploymentPreflightResults);
+	const cachedArchive =
+		options.resultArchiveDrift === "capacity"
+			? restoredPublication({ ...cached, capacity: "f".repeat(64) })
+			: options.resultArchiveDrift === "file-order"
+				? gzipSync(
+						JSON.stringify([
+							{
+								...cached,
+								files: Object.fromEntries(
+									Object.entries(cached.files).reverse(),
+								),
+							},
+						]),
+					).toString("base64")
+				: adopted.values.deploymentPreflightResults;
 	writeFileSync(
 		join(h.root, "cache.json"),
 		JSON.stringify({
 			metadata: { resourceVersion: "400" },
-			data: { "results.gz": adopted.values.deploymentPreflightResults },
+			data: { "results.gz": cachedArchive },
 		}),
 	);
 	const fixture = join(h.root, "baseline-cli");
@@ -2949,6 +2972,23 @@ esac
 			.split("\n")
 			.filter((line) => line.includes("delete --raw")).length;
 	const beforePlan = pruneCount();
+	if (options.resultArchiveDrift) {
+		assert.equal(h.run("plan", { ...deploy, ...providerEnv }), 1);
+		assert.match(
+			h.receipt().error,
+			/DEPLOY_BASELINE_CONFIRMATION_UNAVAILABLE/u,
+		);
+		assert.match(archivedLog(h), /\$ aliyun sls/u);
+		assert.equal(h.receipt().baselinePlan, undefined);
+		assert.equal(pruneCount(), beforePlan);
+		assert.equal(existsSync(join(fixture, "patch-submissions")), false);
+		assert.equal(
+			h.calls().filter((call) => call === "deploy.sh prod deploy").length,
+			0,
+		);
+		return;
+	}
+
 	assert.equal(
 		h.run("plan", {
 			...deploy,
@@ -3628,6 +3668,20 @@ esac
 
 test("the protected CLI verifies the historical baseline through the actual readback", (t) =>
 	protectHistoricalBaselineThroughCli(t));
+
+test("protected CLI rejects an anchored result which differs from the adopted Helm archive", {
+	concurrency: 2,
+}, async (t) => {
+	await Promise.all(
+		["capacity", "file-order"].map((change) =>
+			t.test(change, (scenario) =>
+				protectHistoricalBaselineThroughCli(scenario, {
+					resultArchiveDrift: change,
+				}),
+			),
+		),
+	);
+});
 
 test("protected CLI stops after one claim when the authoritative evidence changes", {
 	concurrency: 2,

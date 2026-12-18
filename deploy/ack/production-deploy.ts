@@ -3026,13 +3026,22 @@ function baselineSnapshot(context: Context): BaselineSnapshot {
 	const exactHelmBinding = createHash("sha256").update([helmObject.type, revision.uid, revision.version,
 		helmObject.metadata.creationTimestamp, helmObject.metadata.labels?.status].join("\t")).digest("hex");
 	if (exactHelmBinding !== adoption.revisionRecordSha256) throw new Error("Helm object identity changed within the current observation");
+	const archive = context.livePreflightArchive;
+	const [archived, ...rest] = unpack(archive);
+	if (!archive || !archived || rest.length || archived.source !== adoption.sourceSha ||
+		(archived.capacity !== context.liveCapacityHash &&
+			(archived.codexOnly || archived.capacity !== context.legacyCapacityHash)) ||
+		[profileKey, ...snapshotAdoptionKeys(archived)].some(key =>
+			typeof context.livePreflight?.[key] !== "string" || context.livePreflight[key] !== archived.files[key]))
+		throw new Error("the original revision's adopted result archive is unavailable");
+	const resultArchive = baselineDigest(archive);
 	const replicas = baselineReplicas(context, adoption.revision);
 	const baseline = object(secretNamespace, "production-secret-baseline");
 	const version = confirmAdoptedCurrentSecretBaseline(context.liveBaselineHash!, retainedBaselineHashes(context), baselineKubectl(context));
 	if (baseline.version !== version) throw new Error("current secret baseline changed during observation");
 	return { adoption, clusterUid, namespaceUid, installationId, historyNamespace: lane.helmHistoryNamespace,
 		historyNamespaceUid: historyNamespace.metadata.uid, helm: { name, uid: revision.uid, version: revision.version },
-		baseline, results: object(secretNamespace, resultSecret), replicas };
+		baseline, results: object(secretNamespace, resultSecret), resultArchive, replicas };
 }
 
 function baselineReplicas(context: Context, revision: number) {

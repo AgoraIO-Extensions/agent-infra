@@ -40,17 +40,19 @@ const protectedCommands = (output: string) => [...output.matchAll(/^\$ deploy\.s
 export function historicalSuccessfulApplyCommands(output: string) {
 	const gateOutputs = new Set<string>();
 	const commands = protectedCommands(output).map(([, command]) => {
-		const full = fullGate.exec(command ?? "");
-		const pending = pendingGate.exec(command ?? "");
-		const gate = full ?? pending;
-		if (gate) gateOutputs.add(gate[1]!);
-		return full ? "gate" : pending ? "pending-gate" : command ?? "";
+		if (command === "diff" || command === "deploy" || command === "verify" ||
+			command === "preflight" || command === "preflight-retained") return command;
+		const regular = fullGate.exec(command ?? "");
+		const gate = regular ?? pendingGate.exec(command ?? "");
+		assert(gate, "original successful Deploy/Verify log unavailable");
+		gateOutputs.add(gate[1]!);
+		return regular ? "gate" : "pending-gate";
 	});
 	const sequence = commands.join(",");
 	const reuse = /^(?:diff,gate,)?diff,gate,gate,deploy,verify$/u;
 	const measured = /^(?:pending-gate,){1,2}(?:pending-gate,preflight,){0,3}(?:pending-gate,preflight-retained,){0,3}diff,pending-gate,gate,deploy,verify$/u;
 	assert(gateOutputs.size === 1 && (reuse.test(sequence) ||
-		(measured.test(sequence) && commands.some(command => command === "preflight" || command === "preflight-retained"))),
+		measured.test(sequence) && commands.some(command => command === "preflight" || command === "preflight-retained")),
 		"original successful Deploy/Verify log unavailable");
 	return commands.map(command => command === "pending-gate" ? "gate" :
 		command === "preflight" ? "template preflight" : command === "preflight-retained" ? "retained capacity preflight" : command);
@@ -89,6 +91,7 @@ export type BaselineSnapshot = {
 	helm: { uid: string; version: string; name: string };
 	baseline: BaselineObject;
 	results: BaselineObject;
+	resultArchive: string;
 	replicas: string;
 };
 export type BaselinePlan = {
@@ -166,9 +169,19 @@ function authenticatedRun(event: AuditEvent, run: number) {
 
 const between = (event: AuditEvent, start: string, end: string) =>
 	Date.parse(start) <= Date.parse(event.requestReceivedTimestamp) && Date.parse(event.stageTimestamp) <= Date.parse(end);
+function coreV1Object(event: AuditEvent) {
+	const ref = event.objectRef;
+	const response = event.objectResponse;
+	return (ref?.apiGroup === undefined || ref.apiGroup === "") &&
+		(ref?.apiVersion === undefined || ref.apiVersion === "v1") &&
+		(ref?.subresource === undefined || ref.subresource === "") &&
+		(response?.apiVersion === undefined || response.apiVersion === "v1") &&
+		(response?.kind === undefined || response.kind === "Secret");
+}
+
 function sameObject(event: AuditEvent, namespace: string | undefined, name: string, resource = "secrets") {
 	const reference = event.objectRef;
-	if (reference?.resource !== resource || (reference.namespace || undefined) !== namespace || reference.name !== name) return false;
+	if (!coreV1Object(event) || reference?.resource !== resource || (reference.namespace || undefined) !== namespace || reference.name !== name) return false;
 	const path = new URL(event.requestURI, inClusterKubernetesServer).pathname;
 	const object = namespace ? `/api/v1/namespaces/${namespace}/${resource}` : `/api/v1/${resource}`;
 	return path === `${object}/${name}` || (event.verb === "create" && path === object);
@@ -198,7 +211,9 @@ function mayAffectObject(event: AuditEvent, namespace: string | undefined, name:
 function mutationTerminal(group: AuditEvent[]) {
 	const terminal = group.find(event => completed(event));
 	if (!terminal || group.filter(event => completed(event)).length !== 1) return;
-	const fields = ["resource", "namespace", "name", "uid"] as const;
+	const fields = ["resource", "namespace", "name", "uid", "apiGroup", "apiVersion", "subresource"] as const;
+	const path = new URL(terminal.requestURI, inClusterKubernetesServer).pathname;
+	const coreNamed = /^\/api\/v1\/namespaces\/[^/]+\/secrets\/[^/]+$/u.test(path);
 	const stages = ["RequestReceived", "ResponseStarted", "ResponseComplete"];
 	const seen = new Set<string>();
 	for (const event of [...group].sort((left, right) => stages.indexOf(left.stage) - stages.indexOf(right.stage))) {
@@ -206,7 +221,7 @@ function mutationTerminal(group: AuditEvent[]) {
 		const time = receiverTime(event.stageTimestamp);
 		const finish = receiverTime(terminal.stageTimestamp);
 		const earlier = stages.slice(0, stages.indexOf(event.stage));
-		if (!stages.includes(event.stage) || seen.has(event.stage) ||
+		if (!stages.includes(event.stage) || seen.has(event.stage) || (coreNamed && !coreV1Object(event)) ||
 			!received || !time || !finish || received.start > time.start || time.start > finish.start ||
 			!group.every(stage => !earlier.includes(stage.stage) || (receiverTime(stage.stageTimestamp)?.start ?? finish.end) <= time.start) ||
 			event.requestReceivedTimestamp !== terminal.requestReceivedTimestamp ||
@@ -345,8 +360,64 @@ function historicalResultReads(events: AuditEvent[], origin: (event: AuditEvent)
 	return [...planReads, preparation, publication];
 }
 
+type HistoricalAnchorMeasurement = { keys: string[]; plan: string;
+	tool: NonNullable<Receipt["preflightTool"]> };
+
+function confirmMeasuredPublication(events: AuditEvent[], mutations: AuditEvent[], publication: AuditEvent,
+	snapshot: BaselineSnapshot, from: string, to: string, plan: HistoricalAnchorMeasurement, helm: AuditEvent[]) {
+	const terminal = publication.measurementLedger;
+	assert(terminal?.adopted && terminal.resultBytes, "original measured adoption archive unavailable");
+	const ordered = [...mutations, publication].sort((left, right) => earlierRequest(left, right) ? -1 : 1);
+	const versions = new Set([ordered[0]!.measurementLedger?.previousVersion]);
+	const attempts = new Map<string, NonNullable<AuditEvent["measurementLedger"]>["attempts"][number]>();
+	for (const [index, event] of ordered.entries()) {
+		const ledger = event.measurementLedger;
+		const response = event.objectResponse;
+		const predecessor = ordered[index - 1];
+		assert(ledger && response?.uid === snapshot.results.uid && ledger.uid === response.uid &&
+			!!response.resourceVersion && !versions.has(response.resourceVersion) && completed(event, 200) &&
+			(!predecessor || earlierRequest(predecessor, event) && ledger.previousVersion === predecessor.objectResponse?.resourceVersion),
+			"historical measured result versions do not form one chain");
+		versions.add(response.resourceVersion);
+		const next = new Map(ledger.attempts.map(entry => [entry.id, entry]));
+		assert(next.size === ledger.attempts.length && [...attempts.keys()].every(id => next.has(id)),
+			"historical measured attempts were replaced");
+		for (const [id, entry] of next) {
+			assert(plan.keys.includes(entry.key) && entry.plan === plan.plan && isDeepStrictEqual(entry.tool, plan.tool) &&
+				Date.parse(from) <= entry.startedAt && entry.startedAt <= Date.parse(event.stageTimestamp),
+				"historical measurement lies outside the original Plan");
+			const prior = attempts.get(id);
+			assert(prior ? prior.key === entry.key && prior.startedAt === entry.startedAt &&
+				(!prior.terminal || isDeepStrictEqual(prior.terminal, entry.terminal)) &&
+				(!prior.adoptedArchiveSha256 || prior.adoptedArchiveSha256 === entry.adoptedArchiveSha256) :
+				!entry.terminal && !entry.adoptedArchiveSha256, "historical measurement attempt transition is unproven");
+			if (entry.adoptedArchiveSha256)
+				assert(event === publication && prior?.terminal?.outcome === "passed" &&
+					entry.adoptedArchiveSha256 === terminal.adopted.ledgerArchive &&
+					terminal.adopted.capacity.includes(prior.terminal.capacitySha256),
+					"historical measured attempt adoption is unproven");
+			attempts.set(id, entry);
+		}
+	}
+	assert([...attempts.values()].every(entry => entry.terminal) && plan.keys.every(key =>
+		[...attempts.values()].filter(entry => entry.key === key && entry.adoptedArchiveSha256).length === 1),
+		"historical measurement terminal or adoption coverage is incomplete");
+	const firstHelm = helm.find(event => helm.every(other => other === event || earlierRequest(event, other)));
+	assert(firstHelm, "historical Helm writes do not establish the first operation");
+	const candidates = events.filter(event => event.verb === "get" && mayAffectObject(event, resultNamespace, resultName) &&
+		withinHistoricalStep(event, from, to) && earlierRequest(publication, event) && earlierRequest(event, firstHelm));
+	const reads = [...auditTerminals(events, candidates).values()];
+	assert(reads.length === 2 && reads.every(event => event && completed(event, 200) &&
+		productionActor(event) && authenticatedRun(event, historicalProductionBaseline.run) &&
+		event.requestURI === resultPath && observedResultVersion(event, snapshot.results) &&
+		event.resultBytes === terminal.resultBytes) &&
+		(earlierRequest(reads[0]!, reads[1]!) || earlierRequest(reads[1]!, reads[0]!)),
+		"historical measured adoption readback and archive comparison are unavailable");
+	return reads as AuditEvent[];
+}
+
 export function proveHistoricalBaseline(events: AuditEvent[], snapshot: BaselineSnapshot, sources: Map<number, HistoricalLog>,
-	gateBounds: ReadonlyMap<number, HistoricalGateBounds>, planWindows?: HistoricalPlanWindows, consumed?: string) {
+	gateBounds: ReadonlyMap<number, HistoricalGateBounds>, planWindows?: HistoricalPlanWindows, consumed?: string, measurement?: HistoricalAnchorMeasurement) {
 	const successfulRunStart = historicalBaselineWindow.startedAt;
 	const successfulRunEnd = historicalApplySteps.get(49325066018)![1];
 	const { origin: anchor, save: anchorLog } = namedRunAudit(events, historicalProductionBaseline.run, successfulRunStart, successfulRunEnd, sources.get(historicalProductionBaseline.run));
@@ -453,10 +524,13 @@ export function proveHistoricalBaseline(events: AuditEvent[], snapshot: Baseline
 	const anchorResults = relevant.filter(event => resultObject(event) &&
 		event.verb === "patch" && completed(event, 200) &&
 		anchor(event) && withinHistoricalStep(event, successfulRunStart, successfulRunEnd));
-	const matchingResults = anchorResults.filter(event => observedResultVersion(event, snapshot.results) &&
-		event.resultPublication?.content === snapshot.results.content &&
-		event.resultPublication.source === snapshot.adoption.sourceSha &&
-		event.resultPublication.previousVersion !== snapshot.results.version);
+	const matchingResults = anchorResults.filter(event => {
+		const result = measurement ? event.measurementLedger : event.resultPublication;
+		const archive = measurement ? event.measurementLedger?.adopted : event.resultPublication;
+		return observedResultVersion(event, snapshot.results) && result?.content === snapshot.results.content &&
+			archive?.source === snapshot.adoption.sourceSha && archive.firstArchive === snapshot.resultArchive &&
+			result.previousVersion !== snapshot.results.version;
+	});
 	const [observedResult] = matchingResults;
 	assert(matchingResults.length === 1 && observedResult && hasTerminal(observedResult) &&
 		earlierRequest(observedResult, anchorLog) && successful.every(event =>
@@ -468,31 +542,28 @@ export function proveHistoricalBaseline(events: AuditEvent[], snapshot: Baseline
 	const earlierResults = resultRequests.filter(id => id !== observedResult.auditID).map(id => {
 		const terminal = terminals.get(id);
 		assert(terminal && earlierRequest(terminal, observedResult) && !observedResultVersion(terminal, snapshot.results) &&
-			(!completed(terminal, 200) || terminal.resultPublication?.previousVersion !== observedResult.resultPublication!.previousVersion),
+			(!completed(terminal, 200) || !terminal.resultPublication || terminal.resultPublication.previousVersion !==
+				(observedResult.resultPublication?.previousVersion ?? observedResult.measurementLedger?.previousVersion)),
 			"protected result or secret baseline has an additional write");
 		return terminal;
 	});
-	const ledger = earlierResults.filter(event => anchor(event) ||
+	const originalWrites = earlierResults.filter(event => anchor(event) ||
 		overlapsHistoricalStep(event, successfulRunStart, successfulRunEnd));
-	assert(!ledger.length || sources.get(historicalProductionBaseline.run)?.successfulCommands?.some(name => name.includes("preflight")),
-		"original result writes do not establish one publication and its measurement ledger");
-	ledger.sort((left, right) => earlierRequest(left, right) ? -1 : 1);
-	for (const [index, entry] of ledger.entries()) {
-		const next = ledger[index + 1] ?? observedResult;
-		const previousVersion = next.resultLedger?.previousVersion ?? next.resultPublication?.previousVersion;
-		assert(anchor(entry) && withinHistoricalStep(entry, successfulRunStart, successfulRunEnd) &&
-			resultObject(entry) && entry.verb === "patch" && completed(entry, 200) &&
-			entry.resultLedger?.uid === snapshot.results.uid && entry.objectResponse?.uid === snapshot.results.uid &&
-			entry.resultLedger.previousVersion !== entry.objectResponse.resourceVersion &&
-			entry.objectResponse.resourceVersion === previousVersion && earlierRequest(entry, next),
-			"original result writes do not establish one publication and its measurement ledger");
+	let measuredReads: AuditEvent[] = [];
+	if (measurement) {
+		assert(originalWrites.every(event => anchor(event) && withinHistoricalStep(event, successfulRunStart, successfulRunEnd)),
+			"historical measured result write has no original execution");
+		measuredReads = confirmMeasuredPublication(events, originalWrites, observedResult, snapshot,
+			successfulRunStart, successfulRunEnd, measurement, successful);
+	} else {
+		assert(originalWrites.length === 0, "original result writes do not establish one publication from reused or imported evidence");
 	}
 	assert(!snapshot.baseline.marker, "a production baseline confirmation already exists");
 	const terminalFacts = (events: AuditEvent[]) => events.map(event => [event.auditID, event.responseStatus!.code,
 		event.requestURI, event.verb, event.objectRef?.uid, event.objectRef?.resourceVersion,
-		event.requestReceivedTimestamp, event.stageTimestamp, event.user, event.impersonatedUser, event.objectResponse, event.resultPublication, event.resultLedger])
+		event.requestReceivedTimestamp, event.stageTimestamp, event.user, event.impersonatedUser, event.objectResponse, event.resultPublication, event.measurementLedger, event.resultBytes])
 		.sort(([left], [right]) => String(left).localeCompare(String(right)));
-	return baselineDigest({ snapshot, audits: [terminalFacts(successful), terminalFacts([anchorLog, ...earlierResults, observedResult, ...oldResultReads])], logs: [...sources.entries()] });
+	return baselineDigest({ snapshot, audits: [terminalFacts(successful), terminalFacts([anchorLog, ...earlierResults, observedResult, ...measuredReads, ...oldResultReads])], logs: [...sources.entries()] });
 }
 
 function nativeClaim(env: NodeJS.ProcessEnv, original: BaselineObject, marker: string, manager: string) {
@@ -689,7 +760,7 @@ export async function runProtectedBaselineConfirmation(input: {
 	const originalLogs = input.readLogs();
 	const planWindows = new Map(history.readbackWindows.map(window => [window.run, window.planWindow]));
 	const originalReadbacks = await ordinaryReadbacks(originalLogs);
-	const confirmation = proveHistoricalBaseline(audit.events, snapshot, originalLogs, originalReadbacks.bounds, planWindows);
+	const confirmation = proveHistoricalBaseline(audit.events, snapshot, originalLogs, originalReadbacks.bounds, planWindows, undefined, history.anchorMeasurement);
 	const expected: BaselinePlan = { confirmation, verifyRun: target.verifyRun, cluster: target.cluster, region: target.region,
 		sourceSha: target.sourceSha, correctedFailure: history.latestPlanFailure, failedPlan: history.latestPlan, snapshot, auditSource,
 		identity: requestIdentity(env),
@@ -748,7 +819,7 @@ export async function runProtectedBaselineConfirmation(input: {
 	const preclaimAudit = await readOriginalAudit();
 	const preclaimLogs = input.readLogs();
 	const preclaimReadbacks = await ordinaryReadbacks(preclaimLogs);
-	assert(proveHistoricalBaseline(preclaimAudit, snapshot, preclaimLogs, preclaimReadbacks.bounds, planWindows) === expected.confirmation &&
+	assert(proveHistoricalBaseline(preclaimAudit, snapshot, preclaimLogs, preclaimReadbacks.bounds, planWindows, undefined, history.anchorMeasurement) === expected.confirmation &&
 		baselineDigest(preclaimReadbacks.originals) === expected.ordinaryReadbacks, "the original audit evidence changed before consumption");
 	const claimWindow = () => ({ start: jobs.applyStep.started_at, end: new Date().toISOString(),
 		run: runId, attempt: receipt.run!.attempt, identity: expected.identity });
@@ -779,7 +850,7 @@ export async function runProtectedBaselineConfirmation(input: {
 		"baseline consumption audit unavailable at final observation");
 	const laterLogs = input.readLogs();
 	const finalReadbacks = await ordinaryReadbacks(laterLogs);
-	const afterConsume = proveHistoricalBaseline(afterAudit, snapshot, laterLogs, finalReadbacks.bounds, planWindows, consumed.result.auditId);
+	const afterConsume = proveHistoricalBaseline(afterAudit, snapshot, laterLogs, finalReadbacks.bounds, planWindows, consumed.result.auditId, history.anchorMeasurement);
 	if (afterConsume !== expected.confirmation || baselineDigest(finalReadbacks.originals) !== expected.ordinaryReadbacks)
 		throw new Error("the original audit evidence changed after consumption");
 	confirmFrozenActions();

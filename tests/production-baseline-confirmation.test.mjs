@@ -12,7 +12,7 @@ import {
 } from "./support/production-baseline-actions.mjs";
 import { snapshot } from "./support/production-baseline-evidence.mjs";
 
-function runProtectedConfirmation(t, drift) {
+function runProtectedConfirmation(t, drift, measured = false) {
 	const directory = mkdtempSync(
 		join(tmpdir(), "production-baseline-workflow-"),
 	);
@@ -32,6 +32,7 @@ function runProtectedConfirmation(t, drift) {
 				BASELINE_TEST_APIS: directory,
 				RUNNER_TEMP: directory,
 				...(drift && { BASELINE_TEST_POST_CLAIM_DRIFT: drift }),
+				...(measured && { BASELINE_TEST_MEASURED_ANCHOR: "1" }),
 				KUBERNETES_CA_FILE: ca,
 				ACTIONS_ID_TOKEN_REQUEST_URL:
 					"https://oidc.actions.githubusercontent.com/test",
@@ -44,6 +45,10 @@ function runProtectedConfirmation(t, drift) {
 
 test("the real protected Plan and Apply confirmation consume once after two native Verify jobs and approval", (t) => {
 	runProtectedConfirmation(t);
+});
+
+test("the measured historical Apply adopts through the ledger CAS and performs no extra merge PATCH", (t) => {
+	runProtectedConfirmation(t, undefined, true);
 });
 
 test("a successful consumption stops before deployment when the native evidence changes", async (t) => {

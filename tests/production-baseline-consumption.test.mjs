@@ -239,6 +239,17 @@ test("the named historical evidence binds the actual Helm object and all three r
 	}
 });
 
+test("an authenticated publication must match the exact adopted first archive", () => {
+	const observations = evidence();
+	observations.find(
+		(event) => event.auditID === "event-4",
+	).resultPublication.firstArchive = "f".repeat(64);
+	assert.throws(
+		() => proveHistoricalBaseline(observations, snapshot, sources),
+		/last confirmed terminal write/u,
+	);
+});
+
 test("a successful result from a second audit request cannot identify the original terminal anchor", () => {
 	const observations = evidence();
 	const finish = resultRequest(49325066018, 140, "2026-12-14T16:41:00Z");
@@ -253,7 +264,7 @@ test("a successful result from a second audit request cannot identify the origin
 	assert.throws(
 		() =>
 			proveHistoricalBaseline([...observations, earlier], snapshot, sources),
-		/one publication and its measurement ledger/u,
+		/one publication from reused or imported evidence/u,
 	);
 });
 
