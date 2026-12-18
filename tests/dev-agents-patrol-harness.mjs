@@ -134,18 +134,28 @@ export function harness(world = {}) {
 		CODEX_HOME: join(dir, "codex-home"),
 		CODEX_THREAD_ID: "",
 	};
+	const runState = (args, nodeArgs = []) =>
+		execFileSync(process.execPath, [...nodeArgs, STATE, ...args], {
+			encoding: "utf8",
+			env,
+			stdio: ["ignore", "pipe", "pipe"],
+		});
 	return {
 		dir,
 		env,
 		github,
 		codex,
 		messages,
-		state: (...args) =>
-			execFileSync(process.execPath, [STATE, ...args], {
-				encoding: "utf8",
-				env,
-				stdio: ["ignore", "pipe", "pipe"],
-			}),
+		state: (...args) => runState(args),
+		// Set the clock only inside this invocation of the real state CLI.
+		stateAt: (now, ...args) => {
+			const clock = `import { mock } from "node:test";
+				mock.timers.enable({ apis: ["Date"], now: ${now.getTime()} });`;
+			return runState(args, [
+				"--import",
+				`data:text/javascript,${encodeURIComponent(clock)}`,
+			]);
+		},
 		// A state.mjs command run from inside a Codex session.
 		stateAs: (session, ...args) =>
 			execFileSync(process.execPath, [STATE, ...args], {
