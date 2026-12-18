@@ -4,6 +4,10 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import {
+	historicalActionsLists,
+	readBaselineHistory,
+} from "../deploy/release/production-baseline-history.ts";
 import { readProductionRelease } from "../deploy/release/production-release.ts";
 
 import {
@@ -75,6 +79,159 @@ test("production queue verifies the exact old window but keeps the genuine failu
 		latestPlanFailure: "49718697384/1",
 		failedApplies: ["49489674128/1", "49535013176/1", "49666752955/1"],
 	});
+});
+
+test("the fixed history preserves the distinct native run list and attempt times", () => {
+	const fixture = actionsFixture();
+	const { runs, maintenance } = historicalActionsLists(fixture.api);
+	const listed = runs.find((run) => run.id === 49489674128);
+	const detail = fixture.api("actions/runs/49489674128");
+	const native = fixture.api("actions/runs/49489674128/attempts/1");
+	const jobs = fixture.jobs.get(49489674128);
+	const apply = jobs.find((job) => job.id === 152357025216);
+	assert.equal(listed.updated_at, "2026-12-15T07:56:02Z");
+	assert.equal(detail.updated_at, listed.updated_at);
+	assert.equal(native.updated_at, "2026-12-15T07:56:03Z");
+	assert.equal(apply.completed_at, listed.updated_at);
+	assert.deepEqual(
+		apply.steps.map((step) => [step.started_at, step.completed_at]),
+		[["2026-12-15T07:46:37Z", "2026-12-15T07:55:49Z"]],
+	);
+	assert.deepEqual(
+		readBaselineHistory(runs, maintenance, fixture.api, fixture.artifacts),
+		{
+			state: "requires-physical-evidence",
+			anchor: "49325066018/1",
+			latestPlanFailure: "49718697384/1",
+			failedApplies: ["49489674128/1", "49535013176/1", "49666752955/1"],
+		},
+	);
+});
+
+test("source time mutations and an additional acceptance cannot complete the fixed history", async (t) => {
+	const original = 49489674128;
+	const listEnd = "2026-12-15T07:56:02Z";
+	const attemptEnd = "2026-12-15T07:56:03Z";
+	const adjust = (stamp) => new Date(Date.parse(stamp) + 1_000).toISOString();
+	for (const [name, alter] of [
+		[
+			"list plus one second",
+			({ listed }) => {
+				listed.updated_at = attemptEnd;
+			},
+		],
+		[
+			"attempt plus one second",
+			({ attempt }) => {
+				attempt.updated_at = "2026-12-15T07:56:04Z";
+			},
+		],
+		[
+			"both set to list time",
+			({ attempt }) => {
+				attempt.updated_at = listEnd;
+			},
+		],
+		[
+			"swapped source times",
+			({ listed, attempt }) => {
+				listed.updated_at = attemptEnd;
+				attempt.updated_at = listEnd;
+			},
+		],
+		[
+			"another run moves by the same amount",
+			({ runs, fixture }) => {
+				const id = 49535013176;
+				const attempt = fixture.runs.get(id);
+				attempt.updated_at = adjust(attempt.updated_at).replace(".000Z", "Z");
+				runs.find((row) => row.id === id).updated_at = attempt.updated_at;
+			},
+		],
+		[
+			"Apply job crosses the original finish",
+			({ apply }) => {
+				apply.completed_at = attemptEnd;
+			},
+		],
+		[
+			"Apply job crosses the attempt finish",
+			({ apply }) => {
+				apply.completed_at = "2026-12-15T07:56:04Z";
+			},
+		],
+		[
+			"Apply step ends after its job",
+			({ apply }) => {
+				apply.steps[0].completed_at = attemptEnd;
+			},
+		],
+		[
+			"Apply step time changes within its job",
+			({ apply }) => {
+				apply.steps[0].completed_at = "2026-12-15T07:55:50Z";
+			},
+		],
+		[
+			"missing list row",
+			({ runs }) => {
+				runs.splice(
+					runs.findIndex((row) => row.id === original),
+					1,
+				);
+			},
+		],
+		[
+			"duplicate list row",
+			({ runs, listed }) => {
+				runs.push({ ...listed });
+			},
+		],
+		[
+			"missing attempt detail",
+			({ fixture }) => {
+				const api = fixture.api;
+				fixture.api = (path) =>
+					path === `actions/runs/${original}/attempts/1`
+						? undefined
+						: api(path);
+			},
+		],
+		[
+			"extra acceptance 49956852088/1",
+			({ runs }) => {
+				runs.push({
+					...runs.find((row) => row.id === 49699318331),
+					id: 49956852088,
+					run_started_at: "2026-12-17T12:00:00Z",
+					updated_at: "2026-12-17T12:03:00Z",
+				});
+			},
+		],
+	]) {
+		await t.test(name, () => {
+			const fixture = actionsFixture();
+			const { runs, maintenance } = historicalActionsLists(fixture.api);
+			const listed = runs.find((row) => row.id === original);
+			const attempt = fixture.runs.get(original);
+			const apply = fixture.jobs
+				.get(original)
+				.find((job) => job.name === "Apply");
+			alter({ runs, fixture, listed, attempt, apply });
+			assert.throws(
+				() =>
+					readBaselineHistory(
+						runs,
+						maintenance,
+						fixture.api,
+						fixture.artifacts,
+					),
+				name.startsWith("extra acceptance")
+					? /additional production attempt can affect the historical baseline/u
+					: /historical attempt drift|original historical Apply job end changed|production execution step unbound|historical step window|historical Apply step window changed|historical production attempt missing|production run provenance unavailable/u,
+			);
+		});
+	}
 });
 
 test("historical identity requires every original readback scope and every attempt", () => {
