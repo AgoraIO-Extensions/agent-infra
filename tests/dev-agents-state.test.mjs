@@ -1498,6 +1498,251 @@ test("the wake-up starting a turn lets the next notice wake the session again", 
 		assert.equal(queue.length, 1);
 	}));
 
+test("a real wake offers one continuation for work its owner has not recorded", () =>
+	isolated(async (dir) => {
+		const { queue, notify, hook } = thread(dir);
+		const turn = { turn_id: "wake-turn" };
+		notify("待处理事件");
+		await hook({
+			...turn,
+			hook_event_name: "UserPromptSubmit",
+			prompt: queue.shift(),
+		});
+
+		const stop = await hook({ ...turn, hook_event_name: "Stop" });
+		assert.equal(stop?.decision, "block");
+		assert.match(stop.reason, /本轮还没有处理记录.*#4666/);
+		assert.doesNotMatch(stop.reason, /待处理事件/);
+		assert.equal(await hook({ ...turn, hook_event_name: "Stop" }), null);
+		assert.equal(
+			await hook({ ...turn, hook_event_name: "Stop", stop_hook_active: true }),
+			null,
+		);
+	}));
+
+test("a notification and task card distinguish current ownership from the issue that triggered the wake", () =>
+	isolated(async (dir) => {
+		const session = thread(dir);
+		const { queue, hook } = session;
+		own(4667, TARGET, { dir });
+		own(4668, TARGET, { dir });
+		own(4669, ORCA_CHAT, { dir });
+		setIssue(4667, { waiting: "CI" }, "main", { dir, now: minutes(0) });
+		session.notify("原事项在等 CI");
+		addNotice(
+			TARGET,
+			{
+				key: "event-for-another-owner",
+				state: "resolved",
+				issues: [4668, 4669],
+				text: "同时收到另一事项的更新",
+			},
+			{ dir, now: minutes(0) },
+		);
+		own(4668, ORCA_CHAT, { dir, force: true, now: minutes(0) });
+		const turn = { turn_id: "partial-wait" };
+		const entry = await hook({
+			...turn,
+			hook_event_name: "UserPromptSubmit",
+			prompt: queue.shift(),
+		});
+		const context = entry.hookSpecificOutput.additionalContext;
+		assert.match(context, /本会话通知触发项 #4666/);
+		assert.match(context, /同一负责人其他待核对项 #4667/);
+		assert.match(context, /按当前授权范围回读 GitHub/);
+		assert.doesNotMatch(context, /#466[89]/);
+
+		const resumed = await hook({
+			hook_event_name: "SessionStart",
+			source: "compact",
+		});
+		assert.match(
+			resumed.hookSpecificOutput.additionalContext,
+			/待核对项 #4666、#4667/,
+		);
+		assert.match(
+			resumed.hookSpecificOutput.additionalContext,
+			/Issue #4667：waiting=CI/,
+		);
+		assert.match(
+			resumed.hookSpecificOutput.additionalContext,
+			/同时继续独立事项/,
+		);
+		assert.doesNotMatch(
+			resumed.hookSpecificOutput.additionalContext,
+			/#466[89]/,
+		);
+		assert.match(
+			(await hook({ ...turn, hook_event_name: "Stop" })).reason,
+			/核对 #4666/,
+		);
+	}));
+
+test("the first Stop checks only live, unhandled notices in its own wake turn", () =>
+	isolated(async (dir) => {
+		const { queue, notify, hook, at } = thread(dir);
+		const issues = [4667, 4668, 4669, 4670, 4671, 4672, 4673];
+		for (const issue of issues) own(issue, TARGET, { dir });
+		const wait = (issue) =>
+			openBlocker(`wait-${issue}`, {
+				issue,
+				agent: "main",
+				wait: "pr:5772",
+				dir,
+				now: minutes(0),
+			});
+		wait(4666);
+		wait(4673);
+		notify("仍需核对");
+		for (const issue of issues) {
+			addNotice(
+				TARGET,
+				{
+					key: `work-${issue}`,
+					state: "resolved",
+					text: "另一条待处理通知",
+					issues: [issue],
+					...(issue === 4671 && { expiresAt: minutes(1).toISOString() }),
+				},
+				{ dir, now: minutes(0) },
+			);
+		}
+		const turn = { turn_id: "work-turn" };
+		const submit = await hook({
+			...turn,
+			hook_event_name: "UserPromptSubmit",
+			prompt: queue.shift(),
+		});
+		assert.match(
+			submit.hookSpecificOutput.additionalContext,
+			/#4666、#4667、#4668、#4669、#4670、#4671、#4672、#4673/,
+		);
+		setIssue(4667, { next: "已核对当前 PR" }, "main", { dir, now: minutes(0) });
+		logIssue(4668, "main", "已核对原生依赖", { dir, now: minutes(0) });
+		wait(4669);
+		execFileSync(
+			process.execPath,
+			[
+				"scripts/dev-agents/state.mjs",
+				"blocker",
+				"update",
+				"wait-4673",
+				"resolved",
+				"--conclusion",
+				"已回读合入结果",
+			],
+			{ env: { ...process.env, DEV_AGENTS_STATE_DIR: dir } },
+		);
+		own(4670, ORCA_CHAT, { dir, force: true, now: minutes(0) });
+		at(1);
+
+		assert.equal(
+			await hook({
+				hook_event_name: "SubagentStop",
+				...turn,
+				agent_type: "reviewer",
+			}),
+			null,
+		);
+		assert.equal(
+			await hook({ hook_event_name: "Stop", turn_id: "other-turn" }),
+			null,
+		);
+		const stop = await hook({ ...turn, hook_event_name: "Stop" });
+		assert.equal(stop.decision, "block");
+		assert.match(stop.reason, /核对 #4666、#4672/);
+		assert.doesNotMatch(stop.reason, /#466[7-9]|#467[013]/);
+		assert.equal(notify("刚送到的通知", { inTurn: () => true }).woke, false);
+		const repeated = {
+			...turn,
+			hook_event_name: "Stop",
+			stop_hook_active: true,
+		};
+		const fresh = await hook(repeated);
+		assert.match(fresh.reason, /刚送到的通知/);
+		assert.doesNotMatch(fresh.reason, /本轮还没有处理记录|仍需核对/);
+		assert.equal(await hook(repeated), null);
+	}));
+
+test("ordinary prompts, stale and malformed wakes, and empty wakes do not arm Stop", async (t) => {
+	for (const mode of [
+		"ordinary question",
+		"plan",
+		"wrong token",
+		"malformed",
+		"expired",
+		"already delivered",
+		"ordinary steer in the wake turn",
+	]) {
+		await t.test(mode, () =>
+			isolated(async (dir) => {
+				const { queue, notify, hook, at } = thread(dir);
+				notify("等待核查", { ttl: 0.01 });
+				const wake = queue.shift();
+				const submit = (prompt, turn_id = "wake-turn") =>
+					hook({ prompt, turn_id, hook_event_name: "UserPromptSubmit" });
+				const stop = (turn_id = "wake-turn") =>
+					hook({ turn_id, hook_event_name: "Stop" });
+				switch (mode) {
+					case "ordinary question":
+						await submit("这个 PR 的状态是什么？");
+						break;
+					case "plan":
+						await submit("/deliver #4666 只列计划");
+						break;
+					case "wrong token":
+						await submit(wake.replace(tokenOf(wake), ORCA_CHAT));
+						break;
+					case "malformed":
+						await submit(`${wake}附加文字`);
+						break;
+					case "expired":
+						at(1);
+						await submit(wake);
+						break;
+					case "already delivered":
+						await submit(wake, "earlier-turn");
+						assert.equal((await stop("earlier-turn")).decision, "block");
+						await submit(wake);
+						break;
+					case "ordinary steer in the wake turn":
+						await submit(wake);
+						await submit("暂停处理");
+						break;
+				}
+				assert.equal(await stop(), null);
+			}),
+		);
+	}
+});
+
+test("unavailable wake review storage preserves notice injection and ordinary Stop", () =>
+	isolated(async (dir) => {
+		const { queue, notify, hook } = thread(dir);
+		const turn = { turn_id: "wake-turn" };
+		const folder = join(dir, "notice-reviews");
+		writeFileSync(folder, "occupied");
+		notify("原通知正文");
+		const submit = await hook({
+			...turn,
+			hook_event_name: "UserPromptSubmit",
+			prompt: queue.shift(),
+		});
+		assert.match(submit.hookSpecificOutput.additionalContext, /原通知正文/);
+		rmSync(folder);
+		mkdirSync(folder);
+		writeFileSync(join(folder, `${TARGET}.json`), "invalid JSON");
+		notify("下一条通知", { inTurn: () => true });
+		assert.match(
+			(await hook({ ...turn, hook_event_name: "Stop" })).reason,
+			/下一条通知/,
+		);
+		assert.equal(
+			await hook({ ...turn, hook_event_name: "Stop", stop_hook_active: true }),
+			null,
+		);
+	}));
+
 test("a notice during the Stop hook's extra round is injected by the next Stop", () =>
 	isolated(async (dir) => {
 		const session = thread(dir);

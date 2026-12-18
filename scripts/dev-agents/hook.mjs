@@ -32,11 +32,14 @@ import {
 	ASK_REASONS,
 	codexQueued,
 	consumeWake,
+	finishWakeReview,
 	isForeignOrcaWake,
+	noticeWakeToken,
 	ownedAsks,
 	ownedBy,
 	renderNotices,
 	renewLease,
+	startWakeReview,
 	stateDir,
 	takeNotices,
 	taskCard,
@@ -565,7 +568,9 @@ export async function handle(
 	if (event === "UserPromptSubmit" || event === "Stop") {
 		// A turn has started: consumeWake() decides whether it releases the
 		// session's queued wake-up.
-		if (event === "UserPromptSubmit")
+		const submitting = event === "UserPromptSubmit";
+		const consumed =
+			submitting &&
 			consumeWake(payload.session_id, payload.prompt, { dir, now, queued });
 		// A Stop hook asks for another round for its own checks once per turn
 		// (`stop_hook_active` is set in that round), but injects notices that
@@ -575,14 +580,37 @@ export async function handle(
 		const rule = repeated ? "" : rules(root);
 		const waiting =
 			event === "Stop" && !repeated ? waitingOnUser(payload, { dir }) : "";
-		const notices = renderNotices(
-			takeNotices(payload.session_id, {
-				dir,
-				now,
-				ending: event === "Stop" && !rule && !waiting,
-			}),
-		);
-		const text = [rule, notices, waiting].filter(Boolean).join("\n\n");
+		let review = "";
+		if (event === "Stop" && !payload.agent_type) {
+			try {
+				review = finishWakeReview(payload.session_id, payload.turn_id, {
+					dir,
+					now,
+					repeated,
+				});
+			} catch {
+				// A failed review must leave the regular Stop and inbox intact.
+			}
+		}
+		const unread = takeNotices(payload.session_id, {
+			dir,
+			now,
+			ending: event === "Stop" && !rule && !waiting && !review,
+		});
+		if (submitting && !payload.agent_type) {
+			try {
+				startWakeReview(
+					payload.session_id,
+					payload.turn_id,
+					consumed && noticeWakeToken(payload.prompt) ? unread : [],
+					{ dir },
+				);
+			} catch {
+				// Do not lose notifications already taken from the inbox.
+			}
+		}
+		const notices = renderNotices(unread, { session: payload.session_id, dir });
+		const text = [rule, notices, waiting, review].filter(Boolean).join("\n\n");
 		if (!text) return null;
 		return event === "Stop"
 			? { decision: "block", reason: text }

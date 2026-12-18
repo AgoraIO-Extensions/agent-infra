@@ -2052,7 +2052,8 @@ export const noticeWake = (token, unread) =>
 	`${NOTICE_WAKE_PREFIX} ${token}：入队时有 ${unread} 条未读通知，由 hook 在本回合注入；本回合没有注入通知，说明已在上一回合送达，忽略本条。`;
 const WAKE_TOKEN = /^\[agent-infra\] 通知唤醒 ([0-9a-f-]{36})：/;
 
-function orcaWakeToken(prompt) {
+export function noticeWakeToken(prompt) {
+	if (typeof prompt !== "string") return null;
 	const token = WAKE_TOKEN.exec(prompt)?.[1];
 	const unread = /：入队时有 ([1-9]\d*) 条未读通知，/.exec(prompt)?.[1];
 	return token && unread && prompt === noticeWake(token, unread) ? token : null;
@@ -2064,7 +2065,7 @@ function orcaWakeToken(prompt) {
 export function isForeignOrcaWake(session, prompt, { dir = stateDir() } = {}) {
 	if (typeof prompt !== "string" || !prompt.startsWith(NOTICE_WAKE_PREFIX))
 		return false;
-	const token = orcaWakeToken(prompt);
+	const token = noticeWakeToken(prompt);
 	if (!token) return false;
 	const folder = join(dir, "notice-wakes");
 	if (!existsSync(folder)) return false;
@@ -2103,7 +2104,7 @@ export function consumeWake(
 		if (wake) {
 			const token =
 				marker.transport === "orca"
-					? orcaWakeToken(text)
+					? noticeWakeToken(text)
 					: WAKE_TOKEN.exec(text)?.[1];
 			if (marker.token !== token) return false;
 		} else if (
@@ -2551,13 +2552,179 @@ export function answerAsk(
 	return { answered: key, from, notified, errors };
 }
 
-export function renderNotices(notices) {
+const DELIVERY_REVIEW_GUIDANCE =
+	"交付接续时按当前授权范围回读 GitHub 的开放状态、原生依赖、有效认领及在途工作。逐项推进已授权且可执行的下一步。实际卡住时记录等待条件、责任方和下一触发，同时继续独立事项。只读、仅列计划、暂停、延期和取消仍按原指令执行。本地清单、空闲、标签和缺少卡点记录都不能作为授权或可执行证据。";
+
+function ownedNoticeIssues(notice, session, owners) {
+	return (notice.issues ?? []).filter(
+		(issue) => positiveNumber(issue) && owners[issue]?.session === session,
+	);
+}
+
+const issueRefs = (issues) => issues.map((issue) => `#${issue}`).join("、");
+
+function noticeReviewScope(notices, session, dir) {
+	const owners = readOwners({ dir });
+	const triggered = [
+		...new Set(
+			notices.flatMap((notice) => ownedNoticeIssues(notice, session, owners)),
+		),
+	];
+	const other = Object.keys(owners)
+		.map(positiveNumber)
+		.filter(
+			(issue) =>
+				issue &&
+				owners[issue]?.session === session &&
+				!triggered.includes(issue),
+		);
+	const listed = other.slice(0, 8);
+	return triggered.length
+		? [
+				`本会话通知触发项 ${issueRefs(triggered)}。`,
+				`同一负责人其他待核对项 ${issueRefs(listed) || "无"}${other.length > listed.length ? "，其余见本会话任务卡" : ""}。`,
+			]
+		: [];
+}
+
+export function renderNotices(notices, { session, dir = stateDir() } = {}) {
 	if (notices.length === 0) return "";
+	let scope = [];
+	try {
+		scope = noticeReviewScope(notices, session, dir);
+	} catch {
+		// The local owner cache adds context. It cannot prevent delivery.
+	}
 	return [
 		"未读通知（来自巡检 `node scripts/dev-agents/patrol.mjs` 或其他主会话的 `state.mjs notify`，每条只送达一次，同一来源只保留最新一条）：",
 		...notices.map((item) => `- ${item.text}`),
-		"按每条的「下一步」处理：需要 Agent 的派给对应 Agent，需要人的告诉用户；不处理时说明原因。",
+		...scope,
+		DELIVERY_REVIEW_GUIDANCE,
 	].join("\n");
+}
+
+// A state set/log atomically replaces the Issue file. Track that write even
+// when the displayed status and second-precision timestamps are unchanged.
+function issueVersion(dir, issue) {
+	const stat = statSync(issuePath(dir, issue), {
+		bigint: true,
+		throwIfNoEntry: false,
+	});
+	return stat ? `${stat.ino}:${stat.mtimeNs}` : null;
+}
+
+function issueWaitVersions(blockers, issue) {
+	// A recorded resolution is also work on this Issue. Comparing versions
+	// keeps a resolution already present at delivery from counting again.
+	return blockers
+		.filter(
+			(record) =>
+				(record.wait || builtinBlocker(record.key)) &&
+				record.waiting?.includes(issue),
+		)
+		.map((record) =>
+			JSON.stringify([
+				record.key,
+				record.wait,
+				record.status,
+				record.updatedAt,
+				record.registration,
+				record.eventRegistration,
+				record.checkAt,
+			]),
+		);
+}
+
+function wakeReviewPath(dir, session) {
+	noticePath(dir, session);
+	return join(dir, "notice-reviews", `${session}.json`);
+}
+
+// Only a prompt that matched its own wake marker can arm the first Stop.
+// Save identifiers and state versions, never the received notice body.
+export function startWakeReview(
+	session,
+	turn,
+	notices,
+	{ dir = stateDir() } = {},
+) {
+	const path = wakeReviewPath(dir, session);
+	if (!SESSION_ID.test(turn ?? "") || !notices.length) {
+		rmSync(path, { force: true });
+		return;
+	}
+	const owners = readOwners({ dir });
+	const blockers = listBlockers({ dir });
+	const checks = readJson(eventChecksPath(dir, session), []);
+	const issues = {};
+	for (const notice of notices) {
+		const check =
+			notice.eventTransfer ??
+			checks.find((record) => record.id === notice.eventCheckId);
+		for (const issue of ownedNoticeIssues(notice, session, owners)) {
+			issues[issue] ??= {
+				since: owners[issue].since ?? null,
+				version: issueVersion(dir, issue),
+				waits: issueWaitVersions(blockers, issue),
+				notices: [],
+			};
+			issues[issue].notices.push({
+				expiresAt: deliveryIssueExpiry(notice, issue),
+				...(check && {
+					check: { key: check.key, registration: check.registration },
+				}),
+			});
+		}
+	}
+	if (Object.keys(issues).length === 0) {
+		rmSync(path, { force: true });
+		return;
+	}
+	ensureDir(join(dir, "notice-reviews"));
+	writeAtomic(path, JSON.stringify({ turn, issues }));
+}
+
+export function finishWakeReview(
+	session,
+	turn,
+	{ dir = stateDir(), now = new Date(), repeated = false } = {},
+) {
+	const path = wakeReviewPath(dir, session);
+	if (!turn || !existsSync(path)) return "";
+	const review = withLock(dir, `notice-review-${session}`, () => {
+		const record = readJson(path, null);
+		if (record?.turn !== turn) return null;
+		rmSync(path, { force: true });
+		return record;
+	});
+	if (!review || repeated) return "";
+	const owners = readOwners({ dir });
+	const blockers = listBlockers({ dir });
+	const pending = Object.entries(review.issues)
+		.filter(([issue, receipt]) => {
+			const claim = owners[issue];
+			if (claim?.session !== session || (claim.since ?? null) !== receipt.since)
+				return false;
+			if (issueVersion(dir, issue) !== receipt.version) return false;
+			const number = Number(issue);
+			if (
+				issueWaitVersions(blockers, number).some(
+					(wait) => !receipt.waits.includes(wait),
+				)
+			)
+				return false;
+			return receipt.notices.filter(current(now)).some(({ check }) => {
+				if (!check) return true;
+				const blocker = blockers.find((record) => record.key === check.key);
+				return (
+					eventCheckSchedule(blocker)?.registration === check.registration &&
+					blocker?.waiting?.includes(number)
+				);
+			});
+		})
+		.map(([issue]) => issue);
+	if (!pending.length) return "";
+	return `本轮还没有处理记录，核对 ${issueRefs(pending)}。${DELIVERY_REVIEW_GUIDANCE}`;
 }
 
 function branchIssue(cwd) {
@@ -2578,7 +2745,8 @@ function branchIssue(cwd) {
 }
 
 export function taskCard({ session, cwd, dir = stateDir() } = {}) {
-	const issues = new Set(ownedBy(session, { dir }));
+	const owned = ownedBy(session, { dir });
+	const issues = new Set(owned);
 	const fromBranch = cwd ? branchIssue(cwd) : null;
 	if (fromBranch) issues.add(fromBranch);
 	const lines = [];
@@ -2601,10 +2769,16 @@ export function taskCard({ session, cwd, dir = stateDir() } = {}) {
 			`- 卡点 ${record.key}：${record.status}，排查者 ${record.investigator}${record.conclusion ? `，结论：${record.conclusion}` : ""}`,
 		);
 	}
-	if (lines.length === 0) return "";
+	if (lines.length === 0 && owned.length === 0) return "";
 	return [
 		"任务卡（来自本地状态 `node scripts/dev-agents/state.mjs`，compact 后据此接续）：",
 		...(session ? [`- 本会话 ID：${session}`] : []),
+		...(owned.length
+			? [
+					`- 本会话负责的待核对项 ${issueRefs(owned)}。`,
+					DELIVERY_REVIEW_GUIDANCE,
+				]
+			: []),
 		...lines,
 	].join("\n");
 }
