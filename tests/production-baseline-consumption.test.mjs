@@ -48,37 +48,102 @@ test("the historical measured publication binds complete CAS inputs, outcomes an
 		event.responseObject = { ...event.responseObject, data };
 		if (event.requestObject) event.requestObject[2].value = data;
 	};
-	const changeLedger = (event, alter) => changeData(event, (data) => {
-		const ledger = JSON.parse(gunzipSync(Buffer.from(data[ledgerKey], "base64")));
-		alter(ledger.records);
-		data[ledgerKey] = gzipSync(JSON.stringify(ledger)).toString("base64");
-	});
+	const changeLedger = (event, alter) =>
+		changeData(event, (data) => {
+			const ledger = JSON.parse(
+				gunzipSync(Buffer.from(data[ledgerKey], "base64")),
+			);
+			alter(ledger.records);
+			data[ledgerKey] = gzipSync(JSON.stringify(ledger)).toString("base64");
+		});
 	const prove = (alter) => {
 		const measured = measuredHistoricalEvidence(archive, digest, (events) => {
 			alter?.((id) => events.find((event) => event.auditID === "event-" + id));
 		});
-		return validateHistoricalBaseline(measured.events, measured.snapshot, measured.sources, gateBounds,
-			planWindows, undefined, { keys: measured.keys, plan: digest, tool: measured.tool });
+		return validateHistoricalBaseline(
+			measured.events,
+			measured.snapshot,
+			measured.sources,
+			gateBounds,
+			planWindows,
+			undefined,
+			{ keys: measured.keys, plan: digest, tool: measured.tool },
+		);
 	};
 	assert.match(prove(), /^[a-f0-9]{64}$/u);
 	for (const [name, alter] of [
-		["original preparation declares a different API", (event) => { event(599).objectRef.apiGroup = "apps"; }],
-		["missing original cutover", (event) => changeLedger(event(599), (records) => delete records["e".repeat(64)])],
-		["temporarily removed original cutover", (event) => changeLedger(event(601), (records) => delete records["e".repeat(64)])],
-		["origin changes and reverts", (event) => changeLedger(event(601), (records) => {
-			Object.values(records).find((record) => record.attempts).attempts[0].origin.validationId = "another";
-		})],
-		["terminal write temporarily adds data", (event) => changeData(event(601), (data) => { data.other = "YQ=="; })],
-		["terminal write temporarily publishes results", (event) => changeData(event(601), (data) => { data["results.gz"] = archive; })],
-		["one write registers two attempts", (event) => changeLedger(event(600), (records) => {
-			const record = Object.values(records).find((record) => record.attempts);
-			const [attempt] = record.attempts;
-			record.attempts.push({ ...attempt, attemptId: "another", origin: { ...attempt.origin, validationId: "another" } });
-		})],
-		["first readback omits the ledger", (event) => changeData(event(608), (data) => delete data[ledgerKey])],
-		["first readback adds a data field", (event) => changeData(event(608), (data) => { data.other = "YQ=="; })],
-		["second readback carries a different ledger", (event) => changeLedger(event(609), (records) => delete records["e".repeat(64)])],
-	]) await t.test(name, () => assert.throws(() => prove(alter)));
+		[
+			"original preparation declares a different API",
+			(event) => {
+				event(599).objectRef.apiGroup = "apps";
+			},
+		],
+		[
+			"missing original cutover",
+			(event) =>
+				changeLedger(event(599), (records) => delete records["e".repeat(64)]),
+		],
+		[
+			"temporarily removed original cutover",
+			(event) =>
+				changeLedger(event(601), (records) => delete records["e".repeat(64)]),
+		],
+		[
+			"origin changes and reverts",
+			(event) =>
+				changeLedger(event(601), (records) => {
+					Object.values(records).find(
+						(record) => record.attempts,
+					).attempts[0].origin.validationId = "another";
+				}),
+		],
+		[
+			"terminal write temporarily adds data",
+			(event) =>
+				changeData(event(601), (data) => {
+					data.other = "YQ==";
+				}),
+		],
+		[
+			"terminal write temporarily publishes results",
+			(event) =>
+				changeData(event(601), (data) => {
+					data["results.gz"] = archive;
+				}),
+		],
+		[
+			"one write registers two attempts",
+			(event) =>
+				changeLedger(event(600), (records) => {
+					const record = Object.values(records).find(
+						(record) => record.attempts,
+					);
+					const [attempt] = record.attempts;
+					record.attempts.push({
+						...attempt,
+						attemptId: "another",
+						origin: { ...attempt.origin, validationId: "another" },
+					});
+				}),
+		],
+		[
+			"first readback omits the ledger",
+			(event) => changeData(event(608), (data) => delete data[ledgerKey]),
+		],
+		[
+			"first readback adds a data field",
+			(event) =>
+				changeData(event(608), (data) => {
+					data.other = "YQ==";
+				}),
+		],
+		[
+			"second readback carries a different ledger",
+			(event) =>
+				changeLedger(event(609), (records) => delete records["e".repeat(64)]),
+		],
+	])
+		await t.test(name, () => assert.throws(() => prove(alter)));
 });
 
 test("historical proof rejects missing anchor, wrong namespace, inconsistent target and unresolved descendant requests", () => {
