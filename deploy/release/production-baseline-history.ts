@@ -209,6 +209,7 @@ export function readBaselineHistory(
 		keys: anchorReceipt.preflightMeasurementKeys as string[],
 		tool: anchorReceipt.preflightTool,
 		plan: originalAnchor.plan.artifact.digest.replace(/^sha256:/u, ""),
+		approval: originalAnchor.plan.receipt.approval?.required === false ? null : undefined,
 	} : undefined;
 	const anchorCommands = designatedRun ? anchorReceipt.steps?.map((step: { name: string }) => step.name) : undefined;
 	if (designatedRun)
@@ -217,12 +218,14 @@ export function readBaselineHistory(
 				new Set(anchorMeasurement.keys).size === anchorMeasurement.keys.length &&
 				anchorMeasurement.keys.every(key => /^[a-f0-9]{64}$/u.test(key)) &&
 				originalAnchor.plan.receipt.preflight === "required" &&
+				anchorMeasurement.approval === null && Array.isArray(originalAnchor.plan.receipt.approval?.reasons) &&
 				sha.test(anchorMeasurement.tool?.sourceSha) && sha.test(anchorMeasurement.tool?.treeSha) &&
 				anchorMeasurement.tool.protocolVersion === 1 &&
 				isDeepStrictEqual(anchorMeasurement.keys, originalAnchor.plan.receipt.preflightMeasurementKeys) &&
 				isDeepStrictEqual(anchorReceipt.preflightTool, originalAnchor.plan.receipt.preflightTool) &&
 				anchorCommands.some(name => name === "template preflight" || name === "retained capacity preflight") :
-				["reuse", "import"].includes(anchorReceipt.preflight)) &&
+				["reuse", "import"].includes(anchorReceipt.preflight) &&
+				!anchorCommands.some(name => name === "template preflight" || name === "retained capacity preflight")) &&
 			anchorReceipt.steps.every((step: { name: string; exitCode: number }, index: number) => step.exitCode === 0 ||
 				anchorMeasurement && ["template preflight", "retained capacity preflight"].includes(step.name) &&
 				anchorReceipt.steps[index + 2]?.name === step.name) &&

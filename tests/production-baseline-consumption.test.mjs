@@ -58,7 +58,10 @@ test("the historical measured publication binds complete CAS inputs, outcomes an
 		});
 	const prove = (alter) => {
 		const measured = measuredHistoricalEvidence(archive, digest, (events) => {
-			alter?.((id) => events.find((event) => event.auditID === "event-" + id));
+			alter?.(
+				(id) => events.find((event) => event.auditID === "event-" + id),
+				events,
+			);
 		});
 		return validateHistoricalBaseline(
 			measured.events,
@@ -67,7 +70,12 @@ test("the historical measured publication binds complete CAS inputs, outcomes an
 			gateBounds,
 			planWindows,
 			undefined,
-			{ keys: measured.keys, plan: digest, tool: measured.tool },
+			{
+				keys: measured.keys,
+				plan: digest,
+				tool: measured.tool,
+				approval: null,
+			},
 		);
 	};
 	assert.match(prove(), /^[a-f0-9]{64}$/u);
@@ -144,6 +152,96 @@ test("the historical measured publication binds complete CAS inputs, outcomes an
 		],
 	])
 		await t.test(name, () => assert.throws(() => prove(alter)));
+	const early = (read) => ({
+		...read,
+		stage: "RequestReceived",
+		responseStatus: undefined,
+		responseObject: undefined,
+		objectRef: {
+			...read.objectRef,
+			uid: undefined,
+			resourceVersion: undefined,
+		},
+	});
+	const intermediate = (event) => {
+		const write = event(600);
+		const timestamp = "2026-12-14T16:37:01.000Z";
+		return {
+			...write,
+			auditID: "fixture-intermediate-read",
+			verb: "get",
+			requestObject: undefined,
+			requestReceivedTimestamp: timestamp,
+			stageTimestamp: timestamp,
+			objectRef: {
+				...write.objectRef,
+				resourceVersion: write.responseObject.metadata.resourceVersion,
+			},
+			responseObject: structuredClone(write.responseObject),
+		};
+	};
+	const middle = (alter) => (event, events) => {
+		const read = intermediate(event);
+		alter(read);
+		events.push(read);
+	};
+	assert.match(prove(middle(() => {})), /^[a-f0-9]{64}$/u);
+	for (const id of [599, 609]) {
+		await t.test(
+			"matching ref version and optional early metadata " + id,
+			() => {
+				assert.match(
+					prove((event, events) => {
+						const read = event(id);
+						read.objectRef.resourceVersion =
+							read.responseObject.metadata.resourceVersion;
+						events.push(early(read));
+					}),
+					/^[a-f0-9]{64}$/u,
+				);
+			},
+		);
+		await t.test("contradictory terminal ref version " + id, () => {
+			assert.throws(() =>
+				prove((event) => {
+					event(id).objectRef.resourceVersion = "999";
+				}),
+			);
+		});
+		await t.test("contradictory early ref version " + id, () => {
+			assert.throws(() =>
+				prove((event, events) => {
+					const first = early(event(id));
+					first.objectRef.resourceVersion = "999";
+					events.push(first);
+				}),
+			);
+		});
+	}
+	for (const [name, alter] of [
+		[
+			"different UID",
+			(read) => {
+				read.responseObject.metadata.uid = "replaced";
+			},
+		],
+		[
+			"different version",
+			(read) => {
+				read.responseObject.metadata.resourceVersion = "999";
+			},
+		],
+		[
+			"different data for the same version",
+			(read) => {
+				read.responseObject.data.other = "YQ==";
+			},
+		],
+		["no terminal observation", (read) => Object.assign(read, early(read))],
+	])
+		await t.test("intermediate read: " + name, () =>
+			assert.throws(() => prove(middle(alter))),
+		);
 });
 
 test("historical proof rejects missing anchor, wrong namespace, inconsistent target and unresolved descendant requests", () => {

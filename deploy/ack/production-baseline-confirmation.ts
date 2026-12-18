@@ -6,6 +6,7 @@ import { isAbsolute, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { inClusterKubernetesServer, kubernetesOidcToken, kubernetesRunnerCaFile } from "./github-oidc-credential.ts";
 import { confirmHistoricalOrdinaryReadbacks, receiverTime, type HistoricalGateBounds } from "./historical-ordinary-readback-records.ts";
+import { measurementAdoptionIsFresh, productionMeasurementAuthorizationRevision, productionMeasurementPrincipal } from "./preflight-attempts.ts";
 import type { AuditEvent, AuditTarget } from "./production-baseline-audit.ts";
 import type { ProductionAdoption } from "./production-adoption.ts";
 import type { Receipt } from "./production-deploy.ts";
@@ -230,6 +231,8 @@ function mutationTerminal(group: AuditEvent[]) {
 			!isDeepStrictEqual(event.impersonatedUser, terminal.impersonatedUser) ||
 			(event.responseStatus?.code !== undefined && event.responseStatus.code !== terminal.responseStatus!.code) ||
 			(event.objectRef?.uid && terminal.objectResponse?.uid && event.objectRef.uid !== terminal.objectResponse.uid) ||
+			(terminal.verb === "get" && event.objectRef?.resourceVersion && terminal.objectResponse?.resourceVersion &&
+				event.objectRef.resourceVersion !== terminal.objectResponse.resourceVersion) ||
 			fields.some(field => event.objectRef?.[field] && group.some(other =>
 				other.objectRef?.[field] && event.objectRef?.[field] !== other.objectRef?.[field])))
 			return;
@@ -360,7 +363,7 @@ function historicalResultReads(events: AuditEvent[], origin: (event: AuditEvent)
 	return [...planReads, preparation, publication];
 }
 
-type HistoricalAnchorMeasurement = { keys: string[]; plan: string;
+type HistoricalAnchorMeasurement = { keys: string[]; plan: string; approval: string | null | undefined;
 	tool: NonNullable<Receipt["preflightTool"]> };
 
 function confirmMeasuredPublication(events: AuditEvent[], mutations: AuditEvent[], publication: AuditEvent,
@@ -371,17 +374,31 @@ function confirmMeasuredPublication(events: AuditEvent[], mutations: AuditEvent[
 		earlierRequest(left, right) ? -1 : earlierRequest(right, left) ? 1 : 0);
 	const firstVersion = ordered[0]?.measurementLedger?.previousVersion;
 	assert(firstVersion, "historical measured preparation version is absent");
-	const initialCandidates = events.filter(event => event.verb === "get" &&
-		mayAffectObject(event, resultNamespace, resultName) && withinHistoricalStep(event, from, to) &&
-		earlierRequest(event, ordered[0]!));
-	const initialReads = [...auditTerminals(events, initialCandidates).values()];
-	assert(initialReads.every(event => event && completed(event, 200) && productionActor(event) &&
-		authenticatedRun(event, historicalProductionBaseline.run) && event.requestURI === resultPath && resultObject(event)),
-		"historical measured preparation reads are ambiguous");
-	const initial = initialReads.find(event => event &&
-		initialReads.every(other => other === event || earlierRequest(other!, event)));
+	const readCandidates = events.filter(event => event.verb === "get" &&
+		mayAffectObject(event, resultNamespace, resultName) &&
+		(overlapsHistoricalStep(event, from, to) ||
+			(authenticatedRun(event, historicalProductionBaseline.run) &&
+				(!receiverTime(event.stageTimestamp) || !receiverTime(event.requestReceivedTimestamp)))));
+	const readsByState = new Map<AuditEvent | undefined, AuditEvent[]>();
+	for (const read of auditTerminals(events, readCandidates).values()) {
+		assert(read && completed(read, 200) && matchesProductionIdentity(read, "direct-oidc") &&
+			authenticatedRun(read, historicalProductionBaseline.run) && read.requestURI === resultPath &&
+			withinHistoricalStep(read, from, to), "historical measured result read is unbound");
+		const nextIndex = ordered.findIndex(write => earlierRequest(read, write));
+		const preceding = nextIndex === -1 ? publication : ordered[nextIndex - 1];
+		const version = preceding ? preceding.objectResponse?.resourceVersion : firstVersion;
+		assert(version && observedResultVersion(read, { ...snapshot.results, version }) &&
+			read.resultData && (!preceding || earlierRequest(preceding, read) &&
+				read.resultData.content === preceding.resultData?.content),
+			"historical measured result read contradicts the version or complete data");
+		const interval = readsByState.get(preceding) ?? [];
+		interval.push(read);
+		readsByState.set(preceding, interval);
+	}
+	const preparation = readsByState.get(undefined) ?? [];
+	const [initial] = preparation;
 	assert(initial?.resultData?.ledger.cutover && initial.resultData.ledger.attempts.length === 0 &&
-		observedResultVersion(initial, { ...snapshot.results, version: firstVersion }),
+		preparation.every(read => read.resultData?.content === initial.resultData?.content),
 		"historical measured preparation and cutover are unproven");
 	let previous = initial;
 	const versions = new Set([firstVersion]);
@@ -399,9 +416,11 @@ function confirmMeasuredPublication(events: AuditEvent[], mutations: AuditEvent[
 				event.resultBytes === previous.resultBytes),
 			"historical measured write changed unrelated data or retained results");
 		assert(ledger && response?.resourceVersion && ledger.uid === snapshot.results.uid &&
+			matchesProductionIdentity(event, "direct-oidc") &&
 			observedResultVersion(event, { ...snapshot.results, version: response.resourceVersion }) &&
 			!versions.has(response.resourceVersion) && completed(event, 200) &&
 			ledger.previousVersion === previous.objectResponse?.resourceVersion &&
+			(readsByState.get(predecessor)?.length ?? 0) > 0 &&
 			(!predecessor || earlierRequest(predecessor, event)),
 			"historical measured result versions do not form one chain");
 		versions.add(response.resourceVersion);
@@ -414,16 +433,36 @@ function confirmMeasuredPublication(events: AuditEvent[], mutations: AuditEvent[
 				Date.parse(from) <= entry.startedAt && entry.startedAt <= Date.parse(event.stageTimestamp),
 				"historical measurement lies outside the original Plan");
 			const prior = attempts.get(id);
-			assert(prior ? prior.key === entry.key && prior.startedAt === entry.startedAt && prior.origin === entry.origin &&
+			const binding = entry.binding;
+			if (!prior) {
+				const groups = event.user.groups;
+				const run = historicalProductionBaseline.run;
+				assert(entry.withinCap && binding.principalRef === productionMeasurementPrincipal && plan.approval === null &&
+					binding.approvalRef === plan.approval && Array.isArray(groups) && groups.every(group => typeof group === "string") &&
+					binding.authorizationRevision === productionMeasurementAuthorizationRevision(event.user.username, groups) &&
+					/^template-validation-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(binding.validationId) &&
+					binding.evidenceRef.startsWith(`run-${run}-attempt-1:`) &&
+					/^(?:ack-preflight-|sandbox-preflight-)[a-z0-9-]+$/u.test(binding.evidenceRef.split(":")[1] ?? "") &&
+					binding.evidenceRef.split(":").length === 2,
+					"historical measurement registration exceeds the cap or has a different authorization");
+			}
+			assert(prior ? prior.key === entry.key && prior.index === entry.index && prior.startedAt === entry.startedAt && prior.origin === entry.origin &&
 				(!prior.terminal || isDeepStrictEqual(prior.terminal, entry.terminal)) &&
 				(!prior.adoptedArchiveSha256 || prior.adoptedArchiveSha256 === entry.adoptedArchiveSha256) :
 				!entry.terminal && !entry.adoptedArchiveSha256, "historical measurement attempt transition is unproven");
 			if (!isDeepStrictEqual(prior, entry)) changed++;
-			if (entry.adoptedArchiveSha256)
-				assert(event === publication && prior?.terminal?.outcome === "passed" &&
+			if (entry.adoptedArchiveSha256) {
+				const outcome = prior?.terminal;
+				const earliest = receiverTime(previous.stageTimestamp);
+				const latest = receiverTime(event.stageTimestamp);
+				const candidates = outcome?.outcome === "passed" ? terminal.adopted.freshness[outcome.candidateSha256] : undefined;
+				assert(event === publication && outcome?.outcome === "passed" &&
 					entry.adoptedArchiveSha256 === terminal.adopted.ledgerArchive &&
-					terminal.adopted.capacity.includes(prior.terminal.capacitySha256),
-					"historical measured attempt adoption is unproven");
+					terminal.adopted.capacity.includes(outcome.capacitySha256) && candidates && earliest && latest &&
+					measurementAdoptionIsFresh(candidates, Number(earliest.start / 1_000_000n),
+						Number((latest.end + 999_999n) / 1_000_000n)),
+					"historical measured attempt adoption is unproven or stale");
+			}
 			if (event === publication)
 				assert(prior && isDeepStrictEqual(prior.terminal, entry.terminal),
 					"historical measured adoption replaced a terminal result");
@@ -438,16 +477,11 @@ function confirmMeasuredPublication(events: AuditEvent[], mutations: AuditEvent[
 		"historical measurement terminal or adoption coverage is incomplete");
 	const firstHelm = helm.find(event => helm.every(other => other === event || earlierRequest(event, other)));
 	assert(firstHelm, "historical Helm writes do not establish the first operation");
-	const candidates = events.filter(event => event.verb === "get" && mayAffectObject(event, resultNamespace, resultName) &&
-		withinHistoricalStep(event, from, to) && earlierRequest(publication, event) && earlierRequest(event, firstHelm));
-	const reads = [...auditTerminals(events, candidates).values()];
-	assert(reads.length === 2 && reads.every(event => event && completed(event, 200) &&
-		productionActor(event) && authenticatedRun(event, historicalProductionBaseline.run) &&
-		event.requestURI === resultPath && observedResultVersion(event, snapshot.results) &&
-		event.resultBytes === terminal.resultBytes && event.resultData?.content === terminal.content) &&
-		(earlierRequest(reads[0]!, reads[1]!) || earlierRequest(reads[1]!, reads[0]!)),
+	const finalReads = (readsByState.get(publication) ?? []).filter(read => earlierRequest(read, firstHelm));
+	assert(finalReads.length === 2 &&
+		(earlierRequest(finalReads[0]!, finalReads[1]!) || earlierRequest(finalReads[1]!, finalReads[0]!)),
 		"historical measured adoption readback and archive comparison are unavailable");
-	return [initial, ...reads as AuditEvent[]];
+	return [...readsByState.values()].flat();
 }
 
 export function proveHistoricalBaseline(events: AuditEvent[], snapshot: BaselineSnapshot, sources: Map<number, HistoricalLog>,

@@ -4,7 +4,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { canonicalJsonValueV1 } from "../../packages/platform-core/src/workload-network-policy.ts";
 import { workloadResourceConfigurationHashV1 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
-import { createPreflightAttemptStore, measurementTupleKey, type MeasurementTuple, type PreflightToolSource } from "./preflight-attempts.ts";
+import { createPreflightAttemptStore, measurementTupleKey, productionMeasurementPrincipal, type MeasurementTuple, type PreflightToolSource } from "./preflight-attempts.ts";
 import { privateBytes, privateJson } from "./private-input.ts";
 
 type Target = Pick<MeasurementTuple, "clusterUid" | "namespaceUid" | "installationId">;
@@ -102,7 +102,7 @@ export async function prepareProtectedMeasurement(job: Job, target: Target | und
 	const store = createPreflightAttemptStore(kubectl);
 	const newOrigin = {
 		run: proof.run, attempt: proof.attempt, planSha256: proof.planSha256, approvalRef: proof.approvalRef,
-		principalRef: "production-direct-oidc", authorizationRevision: proof.authorizationRevision,
+		principalRef: productionMeasurementPrincipal, authorizationRevision: proof.authorizationRevision,
 		validationId, evidenceRef: `run-${proof.run}-attempt-${proof.attempt}:${podName}`, tool: proof.tool,
 	};
 	await beforeReservation?.();

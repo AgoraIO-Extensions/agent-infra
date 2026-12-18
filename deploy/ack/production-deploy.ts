@@ -8,7 +8,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { kubernetesRunnerCaFile, oidcKubeconfig } from "./github-oidc-credential.ts";
 import { composeAppChart, dispatchSha, loadAppSourceModule, loadAppSourceScripts, requireAppSourceChart } from "./app-executor.ts";
 import { exportSnapshot, pack, parseStatus, preflightCapacityInputSha256, profileKey, readMountedInputs, restore, snapshotAdoptionKeys, unpack, type ResultSnapshot } from "./preflight-results.ts";
-import { createPreflightAttemptStore, measurementAttemptLimit, measurementTupleKey, preflightResultByteLimit, type MeasurementTuple } from "./preflight-attempts.ts";
+import { createPreflightAttemptStore, measurementAttemptLimit, measurementTupleKey, preflightResultByteLimit, productionMeasurementAuthorizationRevision, type MeasurementTuple } from "./preflight-attempts.ts";
 import { deploymentRepositoryHistory } from "./deployment-repository-history.ts";
 import type { CachePreparationReceipt } from "./production-image-cache.ts";
 import { adoptedProductionRelease, productionAdoptionHistoryLimit, type FailedApply, type ProductionAdoption } from "./production-adoption.ts";
@@ -2173,7 +2173,7 @@ function bindProductionMeasurement(context: Context, verified: Awaited<ReturnTyp
 		approvalRef: plan.approval.required ? `approval-${run.id}-${run.attempt}` : null,
 		sourceCommit, tool: context.receipt.preflightTool,
 		measurementKeys: plan.preflightMeasurementKeys,
-		authorizationRevision: createHash("sha256").update(JSON.stringify([identity.username, [...(identity.groups ?? [])].sort()])).digest("hex"),
+		authorizationRevision: productionMeasurementAuthorizationRevision(identity.username, identity.groups ?? []),
 	}), { mode: 0o400, flag: "wx" });
 	context.env.AGENT_INFRA_PREFLIGHT_PROTECTION_FILE = file;
 }

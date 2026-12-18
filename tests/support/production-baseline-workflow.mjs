@@ -31,14 +31,23 @@ import {
 
 const fixture = actionsFixture();
 const measured = process.env.BASELINE_TEST_MEASURED_ANCHOR === "1";
+const measurementCase = process.env.BASELINE_TEST_HISTORICAL_MEASUREMENT;
+const mismatchedMode =
+	measurementCase === "reuse" || measurementCase === "import";
+const rejectMeasurement = measurementCase && measurementCase !== "below-limit";
 const nativeArchive = (run, name) =>
 	Array.from(fixture.archives.values()).find(
 		(entry) => entry.run.id === run && entry.name === name,
 	);
 const oldPlan = nativeArchive(49325066018, "deploy-plan-receipt-1");
 const measurement =
-	measured &&
-	measuredHistoricalEvidence(resultData["results.gz"], oldPlan.digest.slice(7));
+	(measured || mismatchedMode) &&
+	measuredHistoricalEvidence(
+		resultData["results.gz"],
+		oldPlan.digest.slice(7),
+		undefined,
+		measurementCase,
+	);
 if (measurement) {
 	const oldApply = nativeArchive(49325066018, "deploy-apply-receipt-1");
 	const preflightMeasurementKeys = measurement.keys;
@@ -46,12 +55,13 @@ if (measurement) {
 	oldPlan.text = JSON.stringify({
 		...JSON.parse(oldPlan.text),
 		preflight: "required",
+		approval: { required: false, reasons: [] },
 		preflightMeasurementKeys,
 		preflightTool,
 	});
 	oldApply.text = JSON.stringify({
 		...JSON.parse(oldApply.text),
-		preflight: "measured",
+		preflight: mismatchedMode ? measurementCase : "measured",
 		preflightMeasurementKeys,
 		preflightTool,
 		steps: measurement.commands.map((name) => ({ name, exitCode: 0 })),
@@ -69,7 +79,7 @@ writeFileSync(
 	}),
 );
 const placeholder = {
-	...(measurement ? measurement.snapshot : initialSnapshot),
+	...(measurement && !mismatchedMode ? measurement.snapshot : initialSnapshot),
 	baseline: object(),
 };
 const firstVerify = addIndependentVerification(fixture, {
@@ -120,7 +130,9 @@ const env = {
 const readAudit = () => {
 	try {
 		return [
-			...(measurement ? structuredClone(measurement.events) : evidence()),
+			...(measurement && !mismatchedMode
+				? structuredClone(measurement.events)
+				: evidence()),
 			...readFileSync(join(root, "audit.jsonl"), "utf8")
 				.trim()
 				.split("\n")
@@ -128,7 +140,9 @@ const readAudit = () => {
 		];
 	} catch (error) {
 		if (error.code !== "ENOENT") throw error;
-		return measurement ? structuredClone(measurement.events) : evidence();
+		return measurement && !mismatchedMode
+			? structuredClone(measurement.events)
+			: evidence();
 	}
 };
 const candidateImages = {
@@ -258,6 +272,19 @@ const confirmPlan = (input, draft) =>
 		phase: "plan",
 		receipt: draft,
 	});
+if (rejectMeasurement) {
+	const reason = mismatchedMode
+		? /original successful Apply receipt/u
+		: measurementCase === "expired"
+			? /attempt adoption is unproven or stale/u
+			: measurementCase.startsWith("read-")
+				? /result read is unbound|result read contradicts|result versions do not form one chain/u
+				: /registration exceeds the cap or has a different authorization/u;
+	await assert.rejects(confirmPlan(common, plan), reason);
+	assert.equal(existsSync(join(root, "patch-submissions")), false);
+	assert.equal(object().marker, undefined);
+	process.exit(0);
+}
 if (!measured) {
 	await assert.rejects(
 		confirmPlan(badOrder, receipt("plan")),

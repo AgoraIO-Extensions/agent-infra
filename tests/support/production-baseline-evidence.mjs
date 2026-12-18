@@ -7,6 +7,8 @@ import { gzipSync } from "node:zlib";
 import {
 	measurementTupleKey,
 	preflightArchiveSha256,
+	productionMeasurementAuthorizationRevision,
+	productionMeasurementPrincipal,
 	productionPreflightCutoverBoundary,
 } from "../../deploy/ack/preflight-attempts.ts";
 import {
@@ -22,6 +24,7 @@ import {
 	historicalResultWriteBoundary,
 	historicalSuccessfulApplyCommands,
 } from "../../deploy/ack/production-baseline-confirmation.ts";
+import { projectProductionMeasurement } from "../../deploy/ack/production-template-measurement.ts";
 
 const actor =
 	"repo:AgoraIO-Extensions@110235789/agent-infra@1316991471:environment:production";
@@ -130,6 +133,7 @@ function audit(
 		requestURI: `/api/v1/namespaces/${namespace}/secrets/${name}`,
 		user: {
 			username: actor,
+			groups: ["system:authenticated"],
 			extra: {
 				"agent-infra.agora.io/github-run-id": [String(run)],
 				"agent-infra.agora.io/github-run-attempt": ["1"],
@@ -279,9 +283,14 @@ const evidence = () =>
 				return event;
 			}),
 		);
-function measuredHistoricalEvidence(archive, planDigest, alter = () => {}) {
+function measuredHistoricalEvidence(
+	originalArchive,
+	planDigest,
+	alter,
+	scenario,
+) {
 	const run = 49325066018;
-	const [adopted] = unpack(archive);
+	const [adopted] = unpack(originalArchive);
 	const capacity = Object.keys(adopted.files)
 		.find((file) => file.startsWith("evidence/capacity/"))
 		.split("/")
@@ -295,6 +304,25 @@ function measuredHistoricalEvidence(archive, planDigest, alter = () => {}) {
 			),
 		)
 		.digest("hex");
+	adopted.files["api/template-validation-codex.json"] = Buffer.from(
+		JSON.stringify({
+			schemaVersion: 2,
+			kind: "adopted-template-validation",
+			candidate: {
+				validatedAt: Date.parse("2026-12-14T16:30:00Z"),
+				validUntil: Date.parse(
+					scenario === "expired"
+						? "2026-12-14T16:32:00Z"
+						: "2026-12-14T17:40:00Z",
+				),
+			},
+			adoption: {
+				adoptedAt: Date.parse("2026-12-14T16:31:00Z"),
+				provenance: { candidateFileSha256: validator },
+			},
+		}),
+	).toString("base64");
+	const archive = restoredPublication(adopted);
 	const tool = {
 		sourceSha: "552e866d4b96896b8bef899719da1bfa7253c900",
 		treeSha: "5".repeat(40),
@@ -350,49 +378,106 @@ function measuredHistoricalEvidence(archive, planDigest, alter = () => {}) {
 	initial.responseObject = {
 		kind: "Secret",
 		metadata: initial.objectResponse,
-		data: secretData(),
+		data: undefined,
 	};
 	events.push(initial);
 	const save = (useArchive = false) => {
+		if (recordedData) {
+			const readTime = new Date(Date.parse(timestamp()) - 1_000).toISOString();
+			const read = resultRequest(run, 610 + sequence, readTime, {
+				verb: "get",
+				version: String(version),
+			});
+			read.responseObject = {
+				kind: "Secret",
+				metadata: read.objectResponse,
+				data: recordedData,
+			};
+			events.push(read);
+		}
 		recordedData = secretData(useArchive);
 		mutation(recordedData);
 	};
-	for (const purpose of ["current", "retained"]) {
-		const key = measurementTupleKey({
-			schemaVersion: 1,
-			clusterUid: uid,
-			namespaceUid: uid,
-			installationId: "fixture",
-			templateId: "codex",
-			purpose,
-			appSource: adopted.source,
-			imageDigest: "sha256:" + digest,
-			driver: "codex",
-			protocol: "openai-responses-v1",
-			transport: "paseo-sdk-pod",
-			agentCompute: "eci",
-			sessionCompute: "eci",
-			resourceHash: digest,
-			budgetHash: digest,
-			configurationHash: digest,
-		});
+	for (const [index, templateId] of ["codex", "claude"].entries()) {
+		const tuple = projectProductionMeasurement(
+			{
+				namespace: "agent-infra",
+				sourceCommit: adopted.source,
+				imageDigest: "sha256:" + digest,
+				templateId,
+				driver: templateId,
+				protocol:
+					templateId === "codex"
+						? "openai-responses-v1"
+						: "anthropic-messages-v1",
+				transport: "paseo-sdk-pod",
+				configurationRevision: "fixture-configuration",
+				runtimeConfigVersion: "fixture-runtime",
+				modelId: "fixture-model",
+				modelOptionId: "fixture:model",
+				reasoningLevel: "high",
+				approvedRelayOrigin: "https://relay.example.test",
+			},
+			{ clusterUid: uid, namespaceUid: uid, installationId: "fixture" },
+			{
+				resourceProfileRef: "tiny",
+				resources: {
+					requests: { cpu: "1", memory: "1Gi" },
+					limits: { cpu: "1", memory: "1Gi" },
+				},
+				storageSize: "20Gi",
+				storageClassName: "fixture-class",
+			},
+		);
+		const key = measurementTupleKey(tuple);
 		keys.push(key);
 		const attempt = {
-			attemptId: "fixture-" + purpose,
+			attemptId: "00000000-0000-4000-8000-00000000000" + index,
 			startedAt: Date.parse(timestamp()),
 			origin: {
 				run: String(run),
 				attempt: "1",
 				planSha256: planDigest,
 				approvalRef: null,
-				principalRef: "fixture",
-				authorizationRevision: "fixture",
-				validationId: "validation-" + purpose,
-				evidenceRef: "evidence-" + purpose,
+				principalRef: productionMeasurementPrincipal,
+				authorizationRevision: productionMeasurementAuthorizationRevision(
+					actor,
+					["system:authenticated"],
+				),
+				validationId:
+					"template-validation-00000000-0000-4000-8000-00000000001" + index,
+				evidenceRef: `run-${run}-attempt-1:ack-preflight-${templateId}-9702a003`,
 				tool,
 			},
 		};
-		records[key] = { attempts: [attempt] };
+		const prior =
+			index === 0 && (scenario === "at-limit" || scenario === "below-limit")
+				? Array.from({ length: scenario === "at-limit" ? 10 : 9 }, (_, i) => ({
+						...attempt,
+						attemptId: "prior-" + i,
+						startedAt: Date.parse("2026-12-14T10:00:00Z") + i,
+						terminal: { outcome: "failed" },
+						origin: {
+							...attempt.origin,
+							run: "49325066017",
+							validationId: "prior-" + i,
+						},
+					}))
+				: [];
+		if (index === 0) {
+			if (prior.length) records[key] = { attempts: prior };
+			initial.responseObject.data = secretData();
+		}
+		if (scenario === "principal")
+			attempt.origin.principalRef = "another-subject";
+		if (scenario === "approval")
+			attempt.origin.approvalRef = "approval-49325066017-1";
+		if (scenario === "evidence")
+			attempt.origin.evidenceRef =
+				"run-49325066017-attempt-1:ack-preflight-codex-9702a003";
+		if (scenario === "authorization")
+			attempt.origin.authorizationRevision = "b".repeat(64);
+		records[key] = { attempts: [...prior, attempt] };
 		save();
 		attempt.terminal = {
 			outcome: "passed",
@@ -402,8 +487,9 @@ function measuredHistoricalEvidence(archive, planDigest, alter = () => {}) {
 		save();
 	}
 	for (const record of Object.values(records))
-		if (record.attempts)
-			record.attempts[0].adoptedArchiveSha256 = preflightArchiveSha256(adopted);
+		for (const attempt of record.attempts ?? [])
+			if (attempt.origin.run === String(run))
+				attempt.adoptedArchiveSha256 = preflightArchiveSha256(adopted);
 	save(true);
 	const readback = resultRequest(run, 609, "2026-12-14T16:40:00Z", {
 		verb: "get",
@@ -450,7 +536,18 @@ function measuredHistoricalEvidence(archive, planDigest, alter = () => {}) {
 			.map((command) => "$ deploy.sh prod " + command)
 			.join("\n") + "\n";
 	const commands = historicalSuccessfulApplyCommands(log);
-	alter(events);
+	if (scenario?.startsWith("read-")) {
+		const read = events.find((event) => event.auditID === "event-611");
+		if (scenario === "read-reference") read.objectRef.resourceVersion = "999";
+		if (scenario === "read-content")
+			read.responseObject = {
+				...read.responseObject,
+				data: { ...read.responseObject.data, other: "YQ==" },
+			};
+		if (scenario === "read-unsettled") read.stage = "RequestReceived";
+		if (scenario === "read-missing") events.splice(events.indexOf(read), 1);
+	}
+	alter?.(events);
 	return {
 		keys,
 		tool,

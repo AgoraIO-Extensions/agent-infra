@@ -12,7 +12,7 @@ import {
 } from "./support/production-baseline-actions.mjs";
 import { snapshot } from "./support/production-baseline-evidence.mjs";
 
-function runProtectedConfirmation(t, drift, measured = false) {
+function runProtectedConfirmation(t, drift, measured, measurementCase) {
 	const directory = mkdtempSync(
 		join(tmpdir(), "production-baseline-workflow-"),
 	);
@@ -33,6 +33,9 @@ function runProtectedConfirmation(t, drift, measured = false) {
 				RUNNER_TEMP: directory,
 				...(drift && { BASELINE_TEST_POST_CLAIM_DRIFT: drift }),
 				...(measured && { BASELINE_TEST_MEASURED_ANCHOR: "1" }),
+				...(measurementCase && {
+					BASELINE_TEST_HISTORICAL_MEASUREMENT: measurementCase,
+				}),
 				KUBERNETES_CA_FILE: ca,
 				ACTIONS_ID_TOKEN_REQUEST_URL:
 					"https://oidc.actions.githubusercontent.com/test",
@@ -49,6 +52,27 @@ test("the real protected Plan and Apply confirmation consume once after two nati
 
 test("the measured historical Apply adopts through the ledger CAS and performs no extra merge PATCH", (t) => {
 	runProtectedConfirmation(t, undefined, true);
+});
+
+test("the protected measured confirmation enforces the original mode and attempt eligibility", async (t) => {
+	for (const scenario of [
+		"reuse",
+		"import",
+		"below-limit",
+		"at-limit",
+		"expired",
+		"principal",
+		"approval",
+		"authorization",
+		"evidence",
+		"read-reference",
+		"read-content",
+		"read-unsettled",
+		"read-missing",
+	])
+		await t.test(scenario, (check) =>
+			runProtectedConfirmation(check, undefined, true, scenario),
+		);
 });
 
 test("a successful consumption stops before deployment when the native evidence changes", async (t) => {

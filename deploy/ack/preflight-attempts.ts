@@ -7,6 +7,10 @@ import { isDeepStrictEqual } from "node:util";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { adoptionKeys, maxPreflightMeasurementBatch, pack, unpack, type ResultSnapshot } from "./preflight-results.ts";
 
+export const productionMeasurementPrincipal = "production-direct-oidc";
+export const productionMeasurementAuthorizationRevision = (username: string, groups: readonly string[]) =>
+	createHash("sha256").update(JSON.stringify([username, [...groups].sort()])).digest("hex");
+
 export const preflightResultSecret = "production-preflight-results";
 /** The recorded production preflight cutover (engineering Spec 「受保护生产预检的测量提交与恢复」 item 6, ADR-0067). */
 export const productionPreflightCutoverBoundary = "production-legacy-retirement-47792421334-1";
@@ -276,11 +280,17 @@ export function historicalMeasurementAttempts(encoded: string, run: string, atte
 	const records = decode(encoded);
 	const owns = (entry: MeasurementAttempt) => entry.origin.run === run && entry.origin.attempt === attempt;
 	const fingerprint = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
-	const attempts = Object.entries(records).flatMap(([key, record]) =>
-		(record.attempts ?? []).filter(owns)
-			.map(entry => ({ key, id: entry.attemptId, startedAt: entry.startedAt, plan: entry.origin.planSha256,
-				origin: fingerprint(entry.origin), tool: entry.origin.tool, terminal: entry.terminal,
-				adoptedArchiveSha256: entry.adoptedArchiveSha256 })));
+	const attempts = Object.entries(records).flatMap(([key, record]) => {
+		const entries = record.attempts ?? [];
+		return entries.flatMap((entry, index) => {
+			if (!owns(entry)) return [];
+			const { planSha256, tool, principalRef, approvalRef, authorizationRevision, validationId, evidenceRef } = entry.origin;
+			return [{ key, id: entry.attemptId, startedAt: entry.startedAt, plan: planSha256, index,
+				withinCap: recentAttempts({ attempts: entries.slice(0, index) }, entry.startedAt) < measurementAttemptLimit,
+				origin: fingerprint(entry.origin), binding: { principalRef, approvalRef, authorizationRevision, validationId, evidenceRef },
+				tool, terminal: entry.terminal, adoptedArchiveSha256: entry.adoptedArchiveSha256 }];
+		});
+	});
 	const other = Object.entries(records).sort(([a], [b]) => a.localeCompare(b)).flatMap(([key, record]) => {
 		const { attempts: allAttempts, ...otherFields } = record;
 		const independent = allAttempts?.filter(entry => !owns(entry)) ?? [];
@@ -294,21 +304,32 @@ export function historicalMeasurementAttempts(encoded: string, run: string, atte
  * The adoption record built from this attempt's candidate, if the archive holds one, must still be valid at `at`
  * (engineering Spec item 4, §10.4.1). Retained-capacity attempts have no adoption record in the archive.
  */
-function requireFreshAdoption(snapshot: ResultSnapshot, candidateSha256: string, at: number) {
-	for (const key of adoptionKeys) {
+export function measurementAdoptionTimes(snapshot: ResultSnapshot, candidateSha256: string) {
+	return adoptionKeys.flatMap(key => {
 		const value = snapshot.files[key];
-		if (value === undefined) continue;
+		if (value === undefined) return [];
 		let record;
 		try {
 			record = JSON.parse(Buffer.from(value, "base64").toString("utf8"));
 		} catch {
-			continue;
+			return [];
 		}
-		if (record?.adoption?.provenance?.candidateFileSha256 !== candidateSha256) continue;
+		if (record?.adoption?.provenance?.candidateFileSha256 !== candidateSha256) return [];
 		const { validatedAt, validUntil } = record.candidate ?? {};
-		assert(Number.isSafeInteger(validatedAt) && Number.isSafeInteger(validUntil) && validatedAt <= at &&
-			at + adoptionWriteMarginMs < validUntil, "PREFLIGHT_ATTEMPT_CANDIDATE_EXPIRED");
-	}
+		return [{ validatedAt, validUntil }];
+	});
+}
+
+export function measurementAdoptionIsFresh(
+	candidates: ReturnType<typeof measurementAdoptionTimes>, earliest: number, latest: number,
+) {
+	return candidates.every(({ validatedAt, validUntil }) => Number.isSafeInteger(validatedAt) &&
+		Number.isSafeInteger(validUntil) && validatedAt <= earliest && latest + adoptionWriteMarginMs < validUntil);
+}
+
+function requireFreshAdoption(snapshot: ResultSnapshot, candidateSha256: string, at: number) {
+	assert(measurementAdoptionIsFresh(measurementAdoptionTimes(snapshot, candidateSha256), at, at),
+		"PREFLIGHT_ATTEMPT_CANDIDATE_EXPIRED");
 }
 
 const hasCutoverBoundary = (records: Ledger) =>

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { historicalMeasurementAttempts, preflightArchiveSha256 } from "./preflight-attempts.ts";
+import { historicalMeasurementAttempts, measurementAdoptionTimes, preflightArchiveSha256 } from "./preflight-attempts.ts";
 import { pack, unpack } from "./preflight-results.ts";
 
 export type AuditTarget = { cluster: string; region: string };
@@ -9,7 +9,7 @@ export type AuditEvent = {
 	stage: string;
 	verb: string;
 	requestURI: string;
-	user: { username: string; extra?: Record<string, string[]> };
+	user: { username: string; groups?: string[]; extra?: Record<string, string[]> };
 	impersonatedUser?: { username: string };
 	requestReceivedTimestamp: string;
 	stageTimestamp: string;
@@ -22,6 +22,7 @@ export type AuditEvent = {
 	measurementLedger?: { uid: string; previousVersion: string; content: string; resultBytes: string | undefined;
 		attempts: ReturnType<typeof historicalMeasurementAttempts>["attempts"]; adopted?: {
 			source: string; firstArchive: string; ledgerArchive: string; capacity: string[];
+			freshness: Record<string, ReturnType<typeof measurementAdoptionTimes>>;
 		} };
 	resultBytes?: string;
 	resultData?: { content: string; unrelated: string; archives: string[];
@@ -135,6 +136,8 @@ export function parseProductionBaselineAuditEvent(row: any): AuditEvent {
 					content: resultData.content, resultBytes, attempts,
 					...(result && { adopted: { source: result.source, firstArchive: hash(pack(result, [])),
 						ledgerArchive: preflightArchiveSha256(result),
+						freshness: Object.fromEntries(attempts.flatMap(entry => entry.terminal?.outcome === "passed"
+							? [[entry.terminal.candidateSha256, measurementAdoptionTimes(result, entry.terminal.candidateSha256)]] : [])),
 						capacity: Object.entries(result.files).flatMap(([key, value]) => {
 							const digest = /^evidence\/capacity\/([a-f0-9]{64})\.json$/u.exec(key)?.[1];
 							return digest && createHash("sha256").update(Buffer.from(value, "base64")).digest("hex") === digest ? [digest] : [];
