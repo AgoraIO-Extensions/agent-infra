@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { historicalMeasurementAttempts, measurementAdoptionTimes, preflightArchiveSha256 } from "./preflight-attempts.ts";
 import { pack, profileKey, snapshotAdoptionKeys, unpack, type ResultSnapshot } from "./preflight-results.ts";
 
@@ -81,9 +82,8 @@ function archivedMeasurementProof(result: ResultSnapshot) {
 			const raw = result.files[`evidence/template-validation/${template.id}/candidate.json`];
 			const candidate = parse(raw);
 			const digest = raw && createHash("sha256").update(Buffer.from(raw, "base64")).digest("hex");
-			return digest === template.digest && candidate?.executionId === template.candidate.executionId &&
-				candidate?.imageDigest === template.candidate.imageDigest && candidate?.templateId === template.id &&
-				candidate?.sourceCommit === result.source && template.candidate.sourceCommit === result.source
+			return digest === template.digest && candidate?.sourceCommit === result.source &&
+				isDeepStrictEqual(candidate, template.candidate)
 				? [[digest, { executionId: candidate.executionId, imageDigest: candidate.imageDigest,
 					times: measurementAdoptionTimes(result, digest) }]] : [];
 		})),

@@ -648,6 +648,8 @@ async function measuredHistoricalEvidence(
 		"adoption-malformed",
 		"adoption-wrong-candidate",
 		"adoption-wrong-execution",
+		"adoption-validity-drift",
+		"adoption-configuration-drift",
 	].includes(scenario);
 	if (changeArchive) {
 		const retained = unpack(archive)[0];
@@ -659,6 +661,10 @@ async function measuredHistoricalEvidence(
 			record.adoption.provenance.candidateFileSha256 = "b".repeat(64);
 		if (scenario === "adoption-wrong-execution")
 			record.candidate.executionId = measurements[1].origin.validationId;
+		if (scenario === "adoption-validity-drift")
+			record.candidate.validUntil -= 1_000;
+		if (scenario === "adoption-configuration-drift")
+			record.candidate.configurationRevision = "changed-configuration";
 		if (scenario === "adoption-missing") delete record.adoption;
 		retained.files[key] = Buffer.from(
 			scenario === "adoption-malformed" ? "{" : JSON.stringify(record),

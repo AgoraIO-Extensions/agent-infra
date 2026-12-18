@@ -67,6 +67,8 @@ test("the protected measured confirmation enforces the original mode and attempt
 		"adoption-malformed",
 		"adoption-wrong-candidate",
 		"adoption-wrong-execution",
+		"adoption-validity-drift",
+		"adoption-configuration-drift",
 		"principal",
 		"approval",
 		"authorization",
