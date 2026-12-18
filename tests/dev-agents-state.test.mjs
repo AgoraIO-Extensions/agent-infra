@@ -1581,8 +1581,8 @@ test("a notification and task card distinguish current ownership from the issue 
 test("the first Stop checks only live, unhandled notices in its own wake turn", () =>
 	isolated(async (dir) => {
 		const { queue, notify, hook, at } = thread(dir);
-		for (const issue of [4667, 4668, 4669, 4670, 4671, 4672])
-			own(issue, TARGET, { dir });
+		const issues = [4667, 4668, 4669, 4670, 4671, 4672, 4673];
+		for (const issue of issues) own(issue, TARGET, { dir });
 		const wait = (issue) =>
 			openBlocker(`wait-${issue}`, {
 				issue,
@@ -1592,8 +1592,9 @@ test("the first Stop checks only live, unhandled notices in its own wake turn", 
 				now: minutes(0),
 			});
 		wait(4666);
+		wait(4673);
 		notify("仍需核对");
-		for (const issue of [4667, 4668, 4669, 4670, 4671, 4672]) {
+		for (const issue of issues) {
 			addNotice(
 				TARGET,
 				{
@@ -1614,11 +1615,24 @@ test("the first Stop checks only live, unhandled notices in its own wake turn", 
 		});
 		assert.match(
 			submit.hookSpecificOutput.additionalContext,
-			/#4666、#4667、#4668、#4669、#4670、#4671、#4672/,
+			/#4666、#4667、#4668、#4669、#4670、#4671、#4672、#4673/,
 		);
 		setIssue(4667, { next: "已核对当前 PR" }, "main", { dir, now: minutes(0) });
 		logIssue(4668, "main", "已核对原生依赖", { dir, now: minutes(0) });
 		wait(4669);
+		execFileSync(
+			process.execPath,
+			[
+				"scripts/dev-agents/state.mjs",
+				"blocker",
+				"update",
+				"wait-4673",
+				"resolved",
+				"--conclusion",
+				"已回读合入结果",
+			],
+			{ env: { ...process.env, DEV_AGENTS_STATE_DIR: dir } },
+		);
 		own(4670, ORCA_CHAT, { dir, force: true, now: minutes(0) });
 		at(1);
 
@@ -1637,7 +1651,7 @@ test("the first Stop checks only live, unhandled notices in its own wake turn", 
 		const stop = await hook({ ...turn, hook_event_name: "Stop" });
 		assert.equal(stop.decision, "block");
 		assert.match(stop.reason, /核对 #4666、#4672/);
-		assert.doesNotMatch(stop.reason, /#466[7-9]|#467[01]/);
+		assert.doesNotMatch(stop.reason, /#466[7-9]|#467[013]/);
 		assert.equal(notify("刚送到的通知", { inTurn: () => true }).woke, false);
 		const repeated = {
 			...turn,

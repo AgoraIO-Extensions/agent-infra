@@ -2614,10 +2614,11 @@ function issueVersion(dir, issue) {
 }
 
 function issueWaitVersions(blockers, issue) {
+	// A recorded resolution is also work on this Issue. Comparing versions
+	// keeps a resolution already present at delivery from counting again.
 	return blockers
 		.filter(
 			(record) =>
-				record.status !== "resolved" &&
 				(record.wait || builtinBlocker(record.key)) &&
 				record.waiting?.includes(issue),
 		)

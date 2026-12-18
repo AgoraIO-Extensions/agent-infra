@@ -60,8 +60,9 @@ description: 推进一个 Issue 或一张地图到合入、部署与验收，或
      或 `state.mjs owner <n>` 的 `session` 是另一会话且 `status` 为 `active`（**租约** 2 小时内续过，与巡检的判断一致）。
      用户在本会话直接点名执行 `/deliver #N` 或明确说明原会话已停止时，按第 3 步接手。goal 续跑和巡检唤醒沿用现有授权。
      跳过时报告。
-   - **卡住**：`state.mjs blocker list` 中有在等它的未解决卡点，或它的 PR 检查、部署运行仍在进行。本轮不派单；用户在本会话
-     直接执行 `/deliver #N` 点名的 #N 仍按第 3 步接手。
+   - **卡住**：回读 `state.mjs blocker list`、在途 PR 检查和部署运行，把仍成立的等待条件对应到实际依赖它的动作。只有该票
+     所有就绪的授权动作都在等时才归为卡住。同票还有独立可执行动作时进入 frontier，带上具体等待。用户在本会话直接执行
+     `/deliver #N` 点名的 #N 仍按第 3 步接手。
    - **frontier**：其余交付票。
 3. 排序：milestone 在前（`M1 - …` 先于 `Post-M1 (deferred)`，无 milestone 的最后），同一 milestone 内按
    `priority:P0`、`P1`、`P2`。
@@ -89,7 +90,7 @@ description: 推进一个 Issue 或一张地图到合入、部署与验收，或
 
 ## 4. 推进
 
-1. 按 AGENTS.md「Codex Agents」的表，为本批每个子 Issue 派出它所处阶段的下一个 Agent。
+1. 按 AGENTS.md「Codex Agents」的表，为本批中已核实可执行且需要派单的动作派出对应 Agent。已有在途工作时接续它。
    sub-issue 全部关闭的下层地图：非现场 AC 已由子项证据覆盖时关闭它，仍有未勾选的现场 AC 时先加 `acceptance:pending`；
    还需要自身改动时从 implementer 开始。
 2. Agent 交回后，回读 GitHub 和该阶段的证据，用 `state.mjs set <n> waiting="<在等什么>" --agent main` 记下状态。
@@ -104,10 +105,10 @@ description: 推进一个 Issue 或一张地图到合入、部署与验收，或
      --event com.github.pull_request.check_suite.status.changed.v1,com.github.pull_request.head.changed.v1
    ```
 
-   不支持订阅、订阅超时或只剩等待时，结束本轮即可。检查在本会话最后一次 hook 之后结束时，巡检把结果通知本会话。
-   在等部署或其他运行结果时，按第 5 步登记卡点后结束本轮，不在 goal 回合里轮询；条件满足时巡检叫回本会话。
+   不支持订阅或订阅超时时，保留该 PR 的等待并按「本轮如何继续」复核其他动作。检查在本会话最后一次 hook 之后结束时，巡检把结果通知本会话。
+   在等部署或其他运行结果时，按第 5 步登记各动作的等待条件，再推进本轮其余独立动作。运行结果由巡检复查并通知负责会话。
 3. 第 2 步算不出 frontier 时：有待关闭地图或入口地图的子 Issue 全部关闭，进入第 7 步；入口是单个 Issue 且已关闭，
-   回读关闭后执行接续命令，更新本机 Orca 卡片，再汇报结束。其余进入第 5 步。
+   回读关闭后执行接续命令并更新本机 Orca 卡片。其余进入第 5 步。汇报前按「本轮如何继续」确认授权范围内均已完成或确有等待。
 
 本机 Orca 按已确认的实施、评审或等待状态更新卡片。Agent 结果先按本流程核对，合入、发布和现场验收由对应角色执行。
 
