@@ -271,12 +271,23 @@ function decode(value: string | undefined): Ledger {
 	return parsed.records as Ledger;
 }
 
-/** Projects historical attempts from the same validated ledger used by the production writer. */
+/** Projects the original execution and fingerprints all ledger records it did not own. */
 export function historicalMeasurementAttempts(encoded: string, run: string, attempt: string) {
-	return Object.entries(decode(encoded)).flatMap(([key, record]) =>
-		(record.attempts ?? []).filter(entry => entry.origin.run === run && entry.origin.attempt === attempt)
+	const records = decode(encoded);
+	const owns = (entry: MeasurementAttempt) => entry.origin.run === run && entry.origin.attempt === attempt;
+	const fingerprint = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+	const attempts = Object.entries(records).flatMap(([key, record]) =>
+		(record.attempts ?? []).filter(owns)
 			.map(entry => ({ key, id: entry.attemptId, startedAt: entry.startedAt, plan: entry.origin.planSha256,
-				tool: entry.origin.tool, terminal: entry.terminal, adoptedArchiveSha256: entry.adoptedArchiveSha256 })));
+				origin: fingerprint(entry.origin), tool: entry.origin.tool, terminal: entry.terminal,
+				adoptedArchiveSha256: entry.adoptedArchiveSha256 })));
+	const other = Object.entries(records).sort(([a], [b]) => a.localeCompare(b)).flatMap(([key, record]) => {
+		const { attempts: allAttempts, ...otherFields } = record;
+		const independent = allAttempts?.filter(entry => !owns(entry)) ?? [];
+		const retained = { ...otherFields, ...(independent.length && { attempts: independent }) };
+		return Object.keys(retained).length ? [[key, retained]] : [];
+	});
+	return { attempts, other: fingerprint(other), cutover: hasCutoverBoundary(records) };
 }
 
 /**

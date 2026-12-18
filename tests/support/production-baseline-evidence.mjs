@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import {
-	historicalMeasurementAttempts,
+	productionPreflightCutoverBoundary,
 	measurementTupleKey,
 	preflightArchiveSha256,
 } from "../../deploy/ack/preflight-attempts.ts";
@@ -279,7 +279,7 @@ const evidence = () =>
 				return event;
 			}),
 		);
-function measuredHistoricalEvidence(archive, planDigest) {
+function measuredHistoricalEvidence(archive, planDigest, alter = () => {}) {
 	const run = 49325066018;
 	const [adopted] = unpack(archive);
 	const capacity = Object.keys(adopted.files)
@@ -300,7 +300,15 @@ function measuredHistoricalEvidence(archive, planDigest) {
 		treeSha: "5".repeat(40),
 		protocolVersion: 1,
 	};
-	const records = {};
+	const records = {
+		["e".repeat(64)]: {
+			legacy: {
+				boundaryRef: productionPreflightCutoverBoundary,
+				evidenceSha256: "f".repeat(64),
+				outcome: "no-prior-attempt",
+			},
+		},
+	};
 	const keys = [];
 	const events = [];
 	let version = 389;
@@ -322,27 +330,6 @@ function measuredHistoricalEvidence(archive, planDigest) {
 			{ op: "test", path: "/metadata/resourceVersion", value: previousVersion },
 			{ op: "add", path: "/data", value: data },
 		];
-		event.measurementLedger = {
-			uid,
-			previousVersion,
-			content: baselineContent(data),
-			resultBytes: data["results.gz"]
-				? baselineDigest(data["results.gz"])
-				: undefined,
-			attempts: historicalMeasurementAttempts(
-				data["measurement-attempts.v1.gz"],
-				String(run),
-				"1",
-			),
-			...(data["results.gz"] && {
-				adopted: {
-					source: adopted.source,
-					firstArchive: baselineDigest(archive),
-					ledgerArchive: preflightArchiveSha256(adopted),
-					capacity: [capacity],
-				},
-			}),
-		};
 		event.responseObject = {
 			kind: "Secret",
 			metadata: event.objectResponse,
@@ -350,13 +337,24 @@ function measuredHistoricalEvidence(archive, planDigest) {
 		};
 		events.push(event);
 	};
+	const secretData = (useArchive = false) => ({
+		"measurement-attempts.v1.gz": gzipSync(
+			JSON.stringify({ schemaVersion: 2, records }),
+		).toString("base64"),
+		...(useArchive && { "results.gz": archive }),
+	});
+	const initial = resultRequest(run, 599, "2026-12-14T16:36:40Z", {
+		verb: "get",
+		version: String(version),
+	});
+	initial.responseObject = {
+		kind: "Secret",
+		metadata: initial.objectResponse,
+		data: secretData(),
+	};
+	events.push(initial);
 	const save = (useArchive = false) => {
-		recordedData = {
-			"measurement-attempts.v1.gz": gzipSync(
-				JSON.stringify({ schemaVersion: 2, records }),
-			).toString("base64"),
-			...(useArchive && { "results.gz": archive }),
-		};
+		recordedData = secretData(useArchive);
 		mutation(recordedData);
 	};
 	for (const purpose of ["current", "retained"]) {
@@ -404,7 +402,8 @@ function measuredHistoricalEvidence(archive, planDigest) {
 		save();
 	}
 	for (const record of Object.values(records))
-		record.attempts[0].adoptedArchiveSha256 = preflightArchiveSha256(adopted);
+		if (record.attempts)
+			record.attempts[0].adoptedArchiveSha256 = preflightArchiveSha256(adopted);
 	save(true);
 	const readback = resultRequest(run, 609, "2026-12-14T16:40:00Z", {
 		verb: "get",
@@ -451,6 +450,7 @@ function measuredHistoricalEvidence(archive, planDigest) {
 			.map((command) => "$ deploy.sh prod " + command)
 			.join("\n") + "\n";
 	const commands = historicalSuccessfulApplyCommands(log);
+	alter(events);
 	return {
 		keys,
 		tool,

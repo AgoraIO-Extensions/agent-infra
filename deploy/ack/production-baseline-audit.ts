@@ -20,10 +20,12 @@ export type AuditEvent = {
 	objectResponse?: { name: string; namespace: string; uid: string; resourceVersion: string; apiVersion?: string; kind?: string };
 	resultPublication?: { previousVersion: string; content: string; source: string; firstArchive: string };
 	measurementLedger?: { uid: string; previousVersion: string; content: string; resultBytes: string | undefined;
-		attempts: ReturnType<typeof historicalMeasurementAttempts>; adopted?: {
+		attempts: ReturnType<typeof historicalMeasurementAttempts>["attempts"]; adopted?: {
 			source: string; firstArchive: string; ledgerArchive: string; capacity: string[];
 		} };
 	resultBytes?: string;
+	resultData?: { content: string; unrelated: string; archives: string[];
+		ledger: ReturnType<typeof historicalMeasurementAttempts> };
 };
 
 const maxPages = 100;
@@ -101,8 +103,21 @@ export function parseProductionBaselineAuditEvent(row: any): AuditEvent {
 	}
 	const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 	const resultBytes = isResult && typeof data?.["results.gz"] === "string" ? hash(data["results.gz"]) : undefined;
+	let resultData: AuditEvent["resultData"];
+	if (isResult && data && !Array.isArray(data) && typeof data === "object" &&
+		Object.values(data).every(value => typeof value === "string") && typeof data["measurement-attempts.v1.gz"] === "string") {
+		try {
+			const fields = Object.entries(data).sort(([left], [right]) => left.localeCompare(right));
+			resultData = {
+				content: hash(fields),
+				unrelated: hash(fields.filter(([key]) => key !== "results.gz" && key !== "measurement-attempts.v1.gz")),
+				archives: unpack(data["results.gz"]).map(preflightArchiveSha256),
+				ledger: historicalMeasurementAttempts(data["measurement-attempts.v1.gz"], "49325066018", "1"),
+			};
+		} catch { /* An unreadable object cannot close a measured operation. */ }
+	}
 	let measurementLedger: AuditEvent["measurementLedger"];
-	if (Array.isArray(patch) && patch.length === 3 && data && typeof data === "object") {
+	if (Array.isArray(patch) && patch.length === 3 && resultData) {
 		const [uidTest, versionTest, ledgerWrite] = patch;
 		if (uidTest?.op === "test" && uidTest.path === "/metadata/uid" && typeof uidTest.value === "string" &&
 			versionTest?.op === "test" && versionTest.path === "/metadata/resourceVersion" &&
@@ -113,12 +128,11 @@ export function parseProductionBaselineAuditEvent(row: any): AuditEvent {
 			Object.entries(data).every(([key, value]) => typeof value === "string" && ledgerWrite.value[key] === value)) {
 			try {
 				// This projection is scoped to the frozen successful execution.
-				const attempts = historicalMeasurementAttempts(data["measurement-attempts.v1.gz"], "49325066018", "1");
+				const { attempts } = resultData.ledger;
 				const [result] = unpack(data["results.gz"]);
 				measurementLedger = {
 					uid: uidTest.value, previousVersion: versionTest.value,
-					content: hash(Object.entries(data).sort(([left], [right]) => left.localeCompare(right))),
-					resultBytes, attempts,
+					content: resultData.content, resultBytes, attempts,
 					...(result && { adopted: { source: result.source, firstArchive: hash(pack(result, [])),
 						ledgerArchive: preflightArchiveSha256(result),
 						capacity: Object.entries(result.files).flatMap(([key, value]) => {
@@ -137,7 +151,7 @@ export function parseProductionBaselineAuditEvent(row: any): AuditEvent {
 		user: decode(record.user), impersonatedUser: decode(record.impersonatedUser),
 		requestReceivedTimestamp: record.requestReceivedTimestamp, stageTimestamp: record.stageTimestamp,
 		responseStatus: decode(record.responseStatus), objectRef, installationId, ...(objectResponse && { objectResponse }), ...(resultPublication && { resultPublication }), ...(measurementLedger && { measurementLedger }),
-		...(resultBytes && { resultBytes }),
+		...(resultBytes && { resultBytes }), ...(resultData && { resultData }),
 	};
 	assert(typeof value.auditID === "string" && value.auditID && typeof value.stage === "string" &&
 		typeof value.requestURI === "string" && typeof value.verb === "string" && typeof value.user?.username === "string" &&
