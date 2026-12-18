@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 
 export type AuditTarget = { cluster: string; region: string };
 export type AuditEvent = {
@@ -14,6 +15,7 @@ export type AuditEvent = {
 	objectRef?: { resource: string; namespace?: string; name?: string; uid?: string; resourceVersion?: string };
 	installationId?: string;
 	objectResponse?: { name: string; namespace: string; uid: string; resourceVersion: string };
+	resultPublication?: { previousVersion: string; content: string };
 };
 
 const maxPages = 100;
@@ -53,13 +55,35 @@ function parseAuditEvent(row: any): AuditEvent {
 	const objectRef = decode(record.objectRef);
 	// Kubernetes builds GET objectRef from routing. The committed/read version
 	// comes from the server response metadata when the original audit retained it.
-	const resultMetadata = record.stage === "ResponseComplete" && objectRef?.resource === "secrets" &&
-		objectRef.namespace === "agent-infra-deployer" && objectRef.name === "production-preflight-results" &&
-		["get", "patch"].includes(record.verb) ? decode(record.responseObject)?.metadata : undefined;
-	const objectResponse = resultMetadata && {
-		name: resultMetadata.name, namespace: resultMetadata.namespace,
-		uid: resultMetadata.uid, resourceVersion: resultMetadata.resourceVersion,
+	const isResult = objectRef?.resource === "secrets" && objectRef.namespace === "agent-infra-deployer" &&
+		objectRef.name === "production-preflight-results";
+	const isApplyLog = objectRef?.resource === "secrets" &&
+		["agent-infra-deploy-logs", "agent-infra-deployer"].includes(objectRef.namespace) &&
+		/^deploy-log-[0-9]+-1-apply$/u.test(objectRef.name ?? "");
+	const response = record.stage === "ResponseComplete" &&
+		(isResult && ["get", "patch"].includes(record.verb) || isApplyLog && record.verb === "patch")
+		? decode(record.responseObject) : undefined;
+	const metadata = response?.metadata;
+	const objectResponse = metadata && {
+		name: metadata.name, namespace: metadata.namespace,
+		uid: metadata.uid, resourceVersion: metadata.resourceVersion,
 	};
+	const patch = isResult && record.stage === "ResponseComplete" && record.verb === "patch"
+		? decode(record.requestObject) : undefined;
+	// The frozen publisher uses a merge PATCH on results.gz with a version
+	// precondition. The attempt ledger sends a JSON patch array for /data.
+	// Project only effect metadata and a digest, without exposing Secret data.
+	const payload = patch?.data?.["results.gz"];
+	const data = response?.data;
+	const previousVersion = patch?.metadata?.resourceVersion;
+	const resultPublication = patch && !Array.isArray(patch) && Object.keys(patch).length === 2 &&
+		Object.keys(patch.metadata ?? {}).length === 1 && Object.keys(patch.data ?? {}).length === 1 &&
+		typeof previousVersion === "string" && /^[1-9][0-9]*$/u.test(previousVersion) &&
+		typeof payload === "string" && payload && data && typeof data === "object" && !Array.isArray(data) &&
+		data["results.gz"] === payload && Object.values(data).every(value => typeof value === "string")
+		? { previousVersion, content: createHash("sha256").update(JSON.stringify(Object.entries(data)
+			.sort(([left], [right]) => left.localeCompare(right)))).digest("hex") }
+		: undefined;
 	const installationId = objectRef?.resource === "namespaces" && objectRef.name === "agent-infra"
 		? decode(record.responseObject)?.metadata?.labels?.["agent-infra.agora.io/bootstrap-id"]
 		: undefined;
@@ -67,7 +91,7 @@ function parseAuditEvent(row: any): AuditEvent {
 		auditID: record.auditID, stage: record.stage, verb: record.verb, requestURI: record.requestURI,
 		user: decode(record.user), impersonatedUser: decode(record.impersonatedUser),
 		requestReceivedTimestamp: record.requestReceivedTimestamp, stageTimestamp: record.stageTimestamp,
-		responseStatus: decode(record.responseStatus), objectRef, installationId, ...(objectResponse && { objectResponse }),
+		responseStatus: decode(record.responseStatus), objectRef, installationId, ...(objectResponse && { objectResponse }), ...(resultPublication && { resultPublication }),
 	};
 	assert(typeof value.auditID === "string" && value.auditID && typeof value.stage === "string" &&
 		typeof value.requestURI === "string" && typeof value.verb === "string" && typeof value.user?.username === "string" &&

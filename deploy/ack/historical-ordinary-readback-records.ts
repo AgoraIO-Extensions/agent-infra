@@ -19,11 +19,11 @@ const sha = /^[a-f0-9]{40}$/u;
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
 const gateFields = ["platformMigrationTime", "directoryMigrationTime", "activeExecutions"] as const;
 type Gate = Record<(typeof gateFields)[number], number | null>;
-type GateObservation = { sentAt: number; finishedAt: number; status: number; gate?: Gate; completed?: boolean };
-export type HistoricalGateBounds = { firstSent: number; firstFinished: number; finalSent: number; finalFinished: number };
+type GateObservation = { sentAt: bigint; finishedAt: bigint; status: number; gate?: Gate; completed?: boolean };
+export type HistoricalGateBounds = { firstSent: bigint; firstFinished: bigint; finalSent: bigint; finalFinished: bigint };
 export class HistoricalReadbackUnavailable extends Error {}
 
-function receiverTime(value: unknown) {
+export function receiverTime(value: unknown) {
 	if (typeof value !== "string") return;
 	const parts = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?Z$/u.exec(value);
 	if (!parts) return;
@@ -138,7 +138,10 @@ export async function confirmHistoricalOrdinaryReadbacks(
 					matchesOutcome("platform", gate.platformMigrationTime === null && gate.activeExecutions === null),
 					"successful gate result conflicts with a downstream read");
 			}
-			observations.push({ sentAt: Date.parse(challenge.discoverySentAt), finishedAt: Date.parse(decision.finishedAt),
+			const sent = receiverTime(challenge.discoverySentAt);
+			const finished = receiverTime(decision.finishedAt);
+			assert(sent && finished && sent.end <= finished.start, "original gate endpoints are unavailable or overlap");
+			observations.push({ sentAt: sent.start, finishedAt: finished.end,
 				status: decision.status, gate, completed: children.every(operation => operation.state === "completed") });
 			gates.set(submission.scopeId, observations);
 			found.add(submission.scopeId);
@@ -150,25 +153,30 @@ export async function confirmHistoricalOrdinaryReadbacks(
 		new Set(operations.map(operation => operation.id)).size === operations.length,
 		"original readback records do not close the frozen requests");
 	const bounds = new Map<number, HistoricalGateBounds>();
+	const firstSent = (observations: GateObservation[]) =>
+		observations.map(entry => entry.sentAt).reduce((left, right) => left < right ? left : right);
+	const lastFinished = (observations: GateObservation[]) =>
+		observations.map(entry => entry.finishedAt).reduce((left, right) => left > right ? left : right);
 	for (const window of windows) {
-		const groups = window.scopes.map(scope => gates.get(scope.id) ?? []).sort((left, right) =>
-			Math.min(...left.map(entry => entry.sentAt)) - Math.min(...right.map(entry => entry.sentAt)));
+		const groups = window.scopes.map(scope => gates.get(scope.id) ?? []);
+		assert(groups.every(group => group.length), "original gate scope has no terminal evidence");
+		groups.sort((left, right) => firstSent(left) < firstSent(right) ? -1 : 1);
 		const [outer, ...later] = groups;
 		const first = outer?.[0]?.gate;
 		assert(first && outer.every(entry => entry.status === 200 && entry.completed &&
 			entry.gate?.platformMigrationTime === first.platformMigrationTime &&
 			entry.gate?.directoryMigrationTime === first.directoryMigrationTime) &&
-			later.every(group => group.length && Math.min(...group.map(entry => entry.sentAt)) > Math.max(...outer.map(entry => entry.finishedAt))),
+			later.every(group => firstSent(group) >= lastFinished(outer)),
 			"receiver history does not corroborate the completed outer gate");
 		if (window.requiresRedeemRejection)
 			assert(later.at(-1)?.some(entry => entry.status === 403), "receiver history does not corroborate the terminal redemption rejection");
 		const [terminal] = later;
 		if (groups.length === 2 && terminal!.every(entry => entry.status !== 200 || !entry.completed)) {
 			bounds.set(window.run, {
-				firstSent: Math.min(...outer!.map(entry => entry.sentAt)),
-				firstFinished: Math.max(...outer!.map(entry => entry.finishedAt)),
-				finalSent: Math.min(...terminal!.map(entry => entry.sentAt)),
-				finalFinished: Math.max(...terminal!.map(entry => entry.finishedAt)),
+				firstSent: firstSent(outer),
+				firstFinished: lastFinished(outer),
+				finalSent: firstSent(terminal!),
+				finalFinished: lastFinished(terminal!),
 			});
 		}
 	}

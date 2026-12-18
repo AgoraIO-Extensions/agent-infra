@@ -1,4 +1,5 @@
 import {
+	baselineContent,
 	baselineDigest,
 	historicalResultWriteBoundary,
 } from "../../deploy/ack/production-baseline-confirmation.ts";
@@ -8,7 +9,16 @@ const actor =
 const uid = "83ea6d01-a9b0-4b16-bbbb-ac33927f5cb1";
 const digest = "a".repeat(64);
 const baseline = { uid, version: "500", content: digest, hasAnnotations: true };
-const results = { ...baseline, version: "400" };
+const resultData = {
+	"results.gz": Buffer.from("synthetic original publication").toString(
+		"base64",
+	),
+};
+const results = {
+	...baseline,
+	version: "400",
+	content: baselineContent(resultData),
+};
 const snapshot = {
 	installationId: "fixture",
 	adoption: {
@@ -25,7 +35,7 @@ const snapshot = {
 	replicas: digest,
 };
 const historical = [
-	[49325066018, "2026-12-14T16:36:00Z"],
+	[49325066018, "2026-12-14T17:24:00Z"],
 	[49489674128, "2026-12-15T07:49:00Z"],
 	[49535013176, "2026-12-15T12:16:00Z"],
 	[49666752955, "2026-12-15T22:58:00Z"],
@@ -70,14 +80,17 @@ function audit(
 const gateTimes = new Map(
 	historical.slice(1).map(([run, log]) => [run, Date.parse(log) - 60_000]),
 );
+const planWindows = new Map([
+	[49489674128, ["2026-12-15T07:38:32Z", "2026-12-15T07:45:06Z"]],
+]);
 const gateBounds = new Map(
 	[...gateTimes].map(([run, start]) => [
 		run,
 		{
-			firstSent: start + 1_000,
-			firstFinished: start + 10_000,
-			finalSent: start + 21_000,
-			finalFinished: start + 30_000,
+			firstSent: BigInt(start + 1_000) * 1_000_000n,
+			firstFinished: BigInt(start + 10_001) * 1_000_000n,
+			finalSent: BigInt(start + 21_000) * 1_000_000n,
+			finalFinished: BigInt(start + 30_001) * 1_000_000n,
 		},
 	]),
 );
@@ -95,8 +108,21 @@ const resultRequest = (run, id, time, options) => {
 			uid,
 			resourceVersion: options?.version ?? snapshot.results.version,
 		};
+	if (record.objectResponse && record.verb === "patch")
+		record.resultPublication = {
+			previousVersion: "390",
+			content: baselineContent(resultData),
+		};
 	return record;
 };
+const historicalPlanLog = audit(
+	49489674128,
+	311,
+	"deploy-log-49489674128-1-plan",
+	"agent-infra-deploy-logs",
+	"2026-12-15T07:45:04Z",
+);
+historicalPlanLog.requestURI += "?fieldManager=deploy-executor";
 const evidence = () =>
 	historical
 		.flatMap(([run, when], index) => {
@@ -107,16 +133,32 @@ const evidence = () =>
 				"agent-infra-deploy-logs",
 				when,
 			);
+			log.requestURI += "?fieldManager=deploy-executor";
+			log.objectResponse = {
+				name: log.objectRef.name,
+				namespace: log.objectRef.namespace,
+				uid: log.objectRef.uid,
+				resourceVersion: log.objectRef.resourceVersion,
+			};
 			if (index === 0)
 				return [
 					log,
-					audit(run, 1, snapshot.helm.name, "agent-infra", when, {
-						code: 201,
-						verb: "create",
-					}),
-					audit(run, 2, snapshot.helm.name, "agent-infra", when, {
-						version: "300",
-					}),
+					audit(
+						run,
+						1,
+						snapshot.helm.name,
+						"agent-infra",
+						"2026-12-14T16:42:00Z",
+						{ code: 201, verb: "create" },
+					),
+					audit(
+						run,
+						2,
+						snapshot.helm.name,
+						"agent-infra",
+						"2026-12-14T17:20:00Z",
+						{ version: "300" },
+					),
 				];
 			const time = (second) =>
 				new Date(gateTimes.get(run) + second * 1000).toISOString();
@@ -126,6 +168,10 @@ const evidence = () =>
 				resultRequest(run, 101 + index * 10, time(13), { verb: "get" }),
 			];
 		})
+		.concat([
+			resultRequest(49489674128, 310, "2026-12-15T07:38:33Z", { verb: "get" }),
+			structuredClone(historicalPlanLog),
+		])
 		.concat(
 			resultRequest(historical[0][0], 4, "2026-12-14T16:40:00Z", {
 				verb: "patch",
@@ -150,11 +196,11 @@ const evidence = () =>
 const originalLogs = {
 	49325066018: "$ deploy.sh prod deploy\n$ deploy.sh prod verify\n",
 	49489674128:
-		"$ deploy.sh prod diff\n$ deploy.sh prod gate\n$ deploy.sh prod gate\nDEPLOY_ORDINARY_READBACK_UNAVAILABLE\n",
+		"$ deploy.sh prod diff\n$ deploy.sh prod gate --output /runner/_temp/deploy-executor/gate.json\n$ deploy.sh prod gate --output /runner/_temp/deploy-executor/gate.json\nDEPLOY_ORDINARY_READBACK_UNAVAILABLE\n",
 	49535013176:
-		"$ deploy.sh prod diff\n$ deploy.sh prod gate\n$ deploy.sh prod deploy\nORDINARY_READBACK_REDEEM_HTTP 403\n",
+		"$ deploy.sh prod diff\n$ deploy.sh prod gate --output /runner/_temp/deploy-executor/gate.json\n$ deploy.sh prod deploy\nORDINARY_READBACK_REDEEM_HTTP 403\n",
 	49666752955:
-		"$ deploy.sh prod diff\n$ deploy.sh prod gate\n$ deploy.sh prod deploy\nORDINARY_READBACK_REDEEM_HTTP 403\n",
+		"$ deploy.sh prod diff\n$ deploy.sh prod gate --output /runner/_temp/deploy-executor/gate.json\n$ deploy.sh prod deploy\nORDINARY_READBACK_REDEEM_HTTP 403\n",
 };
 const sources = new Map(
 	historical.map(([run]) => [
@@ -176,6 +222,8 @@ export {
 	gateBounds,
 	gateTimes,
 	originalLogs,
+	planWindows,
+	resultData,
 	resultRequest,
 	snapshot,
 	sources,

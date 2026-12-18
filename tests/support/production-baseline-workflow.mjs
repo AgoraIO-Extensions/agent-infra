@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+	baselineDigest,
 	baselineObject,
+	historicalResultWriteBoundary,
 	runProtectedBaselineConfirmation,
 } from "../../deploy/ack/production-baseline-confirmation.ts";
 import { originalApplyScopes } from "../../deploy/release/production-baseline-published-artifacts.ts";
@@ -14,6 +16,7 @@ import {
 	evidence,
 	gateTimes,
 	snapshot as initialSnapshot,
+	originalLogs,
 	resultRequest,
 	sources,
 	uid,
@@ -225,6 +228,197 @@ const confirmPlan = (input, draft) =>
 await assert.rejects(
 	confirmPlan(badOrder, receipt("plan")),
 	/ordinary gate phase order/u,
+);
+assert.equal(existsSync(join(root, "patch-submissions")), false);
+for (const run of gateTimes.keys()) {
+	for (const operation of ["diff", "gate"]) {
+		const original = originalLogs[run];
+		const tampered = original.replace(
+			`$ deploy.sh prod ${operation}`,
+			`$ deploy.sh prod ${operation} --preflight-pending`,
+		);
+		const input = {
+			...common,
+			readLogs() {
+				const altered = new Map(sources);
+				altered.set(run, {
+					...altered.get(run),
+					digest: baselineDigest(tampered),
+					results: historicalResultWriteBoundary(run, tampered),
+				});
+				return altered;
+			},
+		};
+		await assert.rejects(
+			confirmPlan(input, receipt("plan")),
+			/pre-deploy command order/u,
+		);
+		assert.equal(existsSync(join(root, "patch-submissions")), false);
+	}
+}
+const firstResult = (events) =>
+	events.find((event) => event.auditID === "event-111");
+const move = (event, timestamp) => {
+	event.requestReceivedTimestamp = timestamp;
+	event.stageTimestamp = timestamp;
+};
+for (const [label, mutate] of [
+	[
+		"early UID conflicts with the response",
+		(events) => {
+			const read = firstResult(events);
+			events.push({
+				...read,
+				stage: "RequestReceived",
+				responseStatus: undefined,
+				objectResponse: undefined,
+				objectRef: { ...read.objectRef, uid: "substituted-uid" },
+			});
+		},
+	],
+	[
+		"early version conflicts with the response",
+		(events) => {
+			const read = firstResult(events);
+			events.push({
+				...read,
+				stage: "RequestReceived",
+				responseStatus: undefined,
+				objectResponse: undefined,
+				objectRef: { ...read.objectRef, resourceVersion: "401" },
+			});
+		},
+	],
+	[
+		"the response precedes receipt within the same millisecond",
+		(events) => {
+			const read = firstResult(events);
+			read.requestReceivedTimestamp = "2026-12-15T07:48:13.000900Z";
+			read.stageTimestamp = "2026-12-15T07:48:13.000100Z";
+		},
+	],
+	[
+		"the successful anchor published after Helm creation",
+		(events) =>
+			move(
+				events.find((event) => event.auditID === "event-4"),
+				"2026-12-14T16:43:00Z",
+			),
+	],
+	[
+		"the successful anchor published after saving the log",
+		(events) =>
+			move(
+				events.find((event) => event.auditID === "event-4"),
+				"2026-12-14T17:24:01Z",
+			),
+	],
+	[
+		"an earlier writer claims the same result version",
+		(events) => {
+			events.push({
+				...resultRequest(49325066018, 903, "2026-12-14T16:39:00Z"),
+				user: { username: "other-result-writer" },
+			});
+		},
+	],
+	[
+		"the anchor record lacks a merge PATCH result binding",
+		(events) => {
+			delete events.find((event) => event.auditID === "event-4")
+				.resultPublication;
+		},
+	],
+	[
+		"the original log operation is a delete",
+		(events) => {
+			events.find((event) => event.auditID === "event-3").verb = "delete";
+		},
+	],
+	[
+		"a different writer modifies the same log",
+		(events) => {
+			const saved = events.find((event) => event.auditID === "event-3");
+			events.push({
+				...saved,
+				auditID: "other-log-writer",
+				user: { username: "other-log-writer" },
+				requestReceivedTimestamp: "2026-12-15T07:49:01Z",
+				stageTimestamp: "2026-12-15T07:49:01Z",
+			});
+		},
+	],
+	[
+		"the normal Plan read and its terminal cross the Apply step",
+		(events) => {
+			events.find((event) => event.auditID === "event-310").stageTimestamp =
+				"2026-12-15T07:46:40Z";
+		},
+	],
+	[
+		"the Plan request lacks native run identity",
+		(events) => {
+			delete events.find((event) => event.auditID === "event-310").user.extra;
+		},
+	],
+]) {
+	await assert.rejects(
+		confirmPlan(
+			{
+				...common,
+				readAudit() {
+					const evidence = common.readAudit();
+					mutate(evidence.events);
+					return evidence;
+				},
+			},
+			receipt("plan"),
+		),
+		undefined,
+		label,
+	);
+	assert.equal(existsSync(join(root, "patch-submissions")), false, label);
+}
+const overlappingRead = {
+	...common,
+	readAudit() {
+		const evidence = common.readAudit();
+		move(firstResult(evidence.events), "2026-12-15T07:48:10.001Z");
+		return evidence;
+	},
+	readRedemptions() {
+		const evidence = common.readRedemptions();
+		const redeemed = evidence.decisions.find(
+			(row) =>
+				row.run === 49489674128 &&
+				row.request.startsWith("redeem-") &&
+				row.status === 200,
+		);
+		redeemed.finishedAt = "2026-12-15T07:48:10Z";
+		return evidence;
+	},
+};
+await assert.rejects(
+	confirmPlan(overlappingRead, receipt("plan")),
+	/preparation and publication reads/u,
+);
+assert.equal(existsSync(join(root, "patch-submissions")), false);
+const unexpectedStep = {
+	...common,
+	reader: {
+		readVerified(run, name, member) {
+			const artifact = common.reader.readVerified(run, name, member);
+			if (run !== 49489674128 || name !== "deploy-apply-receipt-1")
+				return artifact;
+			const payload = JSON.parse(artifact.text);
+			payload.steps.splice(1, 0, { name: "accept", exitCode: 0 });
+			return { ...artifact, text: JSON.stringify(payload) };
+		},
+	},
+};
+await assert.rejects(
+	confirmPlan(unexpectedStep, receipt("plan")),
+	/original Apply commands/u,
 );
 assert.equal(existsSync(join(root, "patch-submissions")), false);
 await confirmPlan(common, plan);

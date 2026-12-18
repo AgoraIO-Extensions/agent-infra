@@ -2439,6 +2439,14 @@ async function protectHistoricalBaselineThroughCli(t, options = {}) {
 		},
 	});
 	t.after(h.cleanup);
+	// The previous release published this archive before original Helm Apply.
+	writeFileSync(
+		join(h.root, "cache.json"),
+		JSON.stringify({
+			metadata: { resourceVersion: "400" },
+			data: { "results.gz": adopted.values.deploymentPreflightResults },
+		}),
+	);
 	const fixture = join(h.root, "baseline-cli");
 	mkdirSync(fixture);
 	const lanePath = join(h.baseline, "../../environments/prod/lane.json");
@@ -2595,6 +2603,21 @@ esac
 	}
 	const cluster = `c${"a".repeat(32)}`;
 	const region = "cn-hangzhou";
+	const resultData = JSON.parse(
+		execFileSync(
+			join(bin, "kubectl"),
+			[
+				"-n",
+				"agent-infra-deployer",
+				"get",
+				"secret",
+				"production-preflight-results",
+				"-o",
+				"json",
+			],
+			{ encoding: "utf8" },
+		),
+	).data;
 	const originalAudit = baselineEvidence().map((event) => {
 		if (event.objectRef.name === oldSnapshot.helm.name) {
 			event.objectRef.uid = oldSnapshot.helm.uid;
@@ -2616,14 +2639,25 @@ esac
 				};
 		}
 		if (event.objectResponse) {
+			const result = event.objectRef.name === "production-preflight-results";
 			event.responseObject = {
 				kind: "Secret",
-				metadata: {
-					...event.objectResponse,
-					uid: oldSnapshot.results.uid,
-					resourceVersion: oldSnapshot.results.version,
-				},
+				metadata: result
+					? {
+							...event.objectResponse,
+							uid: oldSnapshot.results.uid,
+							resourceVersion: oldSnapshot.results.version,
+						}
+					: event.objectResponse,
 			};
+			if (event.resultPublication) {
+				event.responseObject.data = resultData;
+				event.requestObject = {
+					metadata: { resourceVersion: "390" },
+					data: { "results.gz": event.responseObject.data["results.gz"] },
+				};
+				delete event.resultPublication;
+			}
 			delete event.objectResponse;
 		}
 		return event;

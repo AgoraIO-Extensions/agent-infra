@@ -21,6 +21,7 @@ import {
 	digest,
 	evidence,
 	gateBounds,
+	planWindows,
 	resultRequest,
 	snapshot,
 	sources,
@@ -33,7 +34,7 @@ import {
 } from "./support/production-baseline-redemptions.mjs";
 
 const proveHistoricalBaseline = (events, live, logs) =>
-	validateHistoricalBaseline(events, live, logs, gateBounds);
+	validateHistoricalBaseline(events, live, logs, gateBounds, planWindows);
 
 test("historical proof rejects missing anchor, wrong namespace, inconsistent target and unresolved descendant requests", () => {
 	for (const alter of [
@@ -384,7 +385,7 @@ test("a result PATCH contradicts the first failed outer gate and cannot be used 
 
 test("an accepted redemption after a reported 403 leaves the old execution unresolved", () => {
 	const rejected =
-		"$ deploy.sh prod diff\n$ deploy.sh prod gate\n$ deploy.sh prod deploy\nORDINARY_READBACK_REDEEM_HTTP 403\n";
+		"$ deploy.sh prod diff\n$ deploy.sh prod gate --output /runner/_temp/deploy-executor/gate.json\n$ deploy.sh prod deploy\nORDINARY_READBACK_REDEEM_HTTP 403\n";
 	assert.equal(
 		historicalResultWriteBoundary(49535013176, rejected),
 		"failed-deploy",
