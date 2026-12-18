@@ -5,12 +5,13 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { gunzipSync, gzipSync } from "node:zlib";
 import { confirmHistoricalOrdinaryReadbacks } from "../deploy/ack/historical-ordinary-readback-records.ts";
 import {
 	baselineDigest,
 	historicalResultWriteBoundary,
-	proveHistoricalBaseline,
 	readBaselineConsumption,
+	proveHistoricalBaseline as validateHistoricalBaseline,
 } from "../deploy/ack/production-baseline-confirmation.ts";
 import { historicalApplySteps } from "../deploy/release/production-baseline-history.ts";
 import { ordinaryReadbackScopeNameV1 } from "../packages/contracts/src/pilot/ordinary-production-readback.ts";
@@ -20,6 +21,11 @@ import {
 	baseline,
 	digest,
 	evidence,
+	gateBounds,
+	measuredHistoricalEvidence,
+	planWindows,
+	resultData,
+	resultRequest,
 	snapshot,
 	sources,
 	uid,
@@ -29,6 +35,218 @@ import {
 	historicalRedemptionFixture,
 	syntheticHistoricalScopes,
 } from "./support/production-baseline-redemptions.mjs";
+
+const proveHistoricalBaseline = (events, live, logs) =>
+	validateHistoricalBaseline(events, live, logs, gateBounds, planWindows);
+
+test("the historical measured publication binds complete CAS inputs, outcomes and readbacks", async (t) => {
+	const ledgerKey = "measurement-attempts.v1.gz";
+	const archive = resultData["results.gz"];
+	const changeData = (event, alter) => {
+		const data = { ...event.responseObject.data };
+		alter(data);
+		event.responseObject = { ...event.responseObject, data };
+		if (event.requestObject) event.requestObject[2].value = data;
+	};
+	const changeLedger = (event, alter) =>
+		changeData(event, (data) => {
+			const ledger = JSON.parse(
+				gunzipSync(Buffer.from(data[ledgerKey], "base64")),
+			);
+			alter(ledger.records);
+			data[ledgerKey] = gzipSync(JSON.stringify(ledger)).toString("base64");
+		});
+	const prove = async (alter) => {
+		const measured = await measuredHistoricalEvidence(
+			archive,
+			digest,
+			(events) => {
+				alter?.(
+					(id) => events.find((event) => event.auditID === "event-" + id),
+					events,
+				);
+			},
+		);
+		return validateHistoricalBaseline(
+			measured.events,
+			measured.snapshot,
+			measured.sources,
+			gateBounds,
+			planWindows,
+			undefined,
+			{
+				keys: measured.keys,
+				plan: digest,
+				tool: measured.tool,
+				approval: null,
+			},
+		);
+	};
+	assert.match(await prove(), /^[a-f0-9]{64}$/u);
+	for (const [name, alter] of [
+		[
+			"original preparation declares a different API",
+			(event) => {
+				event(599).objectRef.apiGroup = "apps";
+			},
+		],
+		[
+			"missing original cutover",
+			(event) =>
+				changeLedger(event(599), (records) => delete records["e".repeat(64)]),
+		],
+		[
+			"temporarily removed original cutover",
+			(event) =>
+				changeLedger(event(601), (records) => delete records["e".repeat(64)]),
+		],
+		[
+			"origin changes and reverts",
+			(event) =>
+				changeLedger(event(601), (records) => {
+					Object.values(records).find(
+						(record) => record.attempts,
+					).attempts[0].origin.validationId = "another";
+				}),
+		],
+		[
+			"terminal write temporarily adds data",
+			(event) =>
+				changeData(event(601), (data) => {
+					data.other = "YQ==";
+				}),
+		],
+		[
+			"terminal write temporarily publishes results",
+			(event) =>
+				changeData(event(601), (data) => {
+					data["results.gz"] = archive;
+				}),
+		],
+		[
+			"one write registers two attempts",
+			(event) =>
+				changeLedger(event(600), (records) => {
+					const record = Object.values(records).find(
+						(record) => record.attempts,
+					);
+					const [attempt] = record.attempts;
+					record.attempts.push({
+						...attempt,
+						attemptId: "another",
+						origin: { ...attempt.origin, validationId: "another" },
+					});
+				}),
+		],
+		[
+			"first readback omits the ledger",
+			(event) => changeData(event(608), (data) => delete data[ledgerKey]),
+		],
+		[
+			"first readback adds a data field",
+			(event) =>
+				changeData(event(608), (data) => {
+					data.other = "YQ==";
+				}),
+		],
+		[
+			"second readback carries a different ledger",
+			(event) =>
+				changeLedger(event(609), (records) => delete records["e".repeat(64)]),
+		],
+	])
+		await t.test(name, () => assert.rejects(() => prove(alter)));
+	const early = (read) => ({
+		...read,
+		stage: "RequestReceived",
+		responseStatus: undefined,
+		responseObject: undefined,
+		objectRef: {
+			...read.objectRef,
+			uid: undefined,
+			resourceVersion: undefined,
+		},
+	});
+	const intermediate = (event) => {
+		const write = event(600);
+		const timestamp = "2026-12-14T16:37:01.000Z";
+		return {
+			...write,
+			auditID: "fixture-intermediate-read",
+			verb: "get",
+			requestObject: undefined,
+			requestReceivedTimestamp: timestamp,
+			stageTimestamp: timestamp,
+			objectRef: {
+				...write.objectRef,
+				resourceVersion: write.responseObject.metadata.resourceVersion,
+			},
+			responseObject: structuredClone(write.responseObject),
+		};
+	};
+	const middle = (alter) => (event, events) => {
+		const read = intermediate(event);
+		alter(read);
+		events.push(read);
+	};
+	assert.match(await prove(middle(() => {})), /^[a-f0-9]{64}$/u);
+	for (const id of [599, 609]) {
+		await t.test(
+			"matching ref version and optional early metadata " + id,
+			async () => {
+				assert.match(
+					await prove((event, events) => {
+						const read = event(id);
+						read.objectRef.resourceVersion =
+							read.responseObject.metadata.resourceVersion;
+						events.push(early(read));
+					}),
+					/^[a-f0-9]{64}$/u,
+				);
+			},
+		);
+		await t.test("contradictory terminal ref version " + id, () => {
+			return assert.rejects(() =>
+				prove((event) => {
+					event(id).objectRef.resourceVersion = "999";
+				}),
+			);
+		});
+		await t.test("contradictory early ref version " + id, () => {
+			return assert.rejects(() =>
+				prove((event, events) => {
+					const first = early(event(id));
+					first.objectRef.resourceVersion = "999";
+					events.push(first);
+				}),
+			);
+		});
+	}
+	for (const [name, alter] of [
+		[
+			"different UID",
+			(read) => {
+				read.responseObject.metadata.uid = "replaced";
+			},
+		],
+		[
+			"different version",
+			(read) => {
+				read.responseObject.metadata.resourceVersion = "999";
+			},
+		],
+		[
+			"different data for the same version",
+			(read) => {
+				read.responseObject.data.other = "YQ==";
+			},
+		],
+		["no terminal observation", (read) => Object.assign(read, early(read))],
+	])
+		await t.test("intermediate read: " + name, () =>
+			assert.rejects(() => prove(middle(alter))),
+		);
+});
 
 test("historical proof rejects missing anchor, wrong namespace, inconsistent target and unresolved descendant requests", () => {
 	for (const alter of [
@@ -136,7 +354,49 @@ test("historical proof rejects missing anchor, wrong namespace, inconsistent tar
 	}
 });
 
-test("the named historical evidence binds the actual Helm object and all three result-store attempts", () => {
+test("the frozen result history rejects every extra PATCH before consumption", () => {
+	const runs = [
+		[49489674128, "2026-12-15T07:48:14Z"],
+		[49535013176, "2026-12-15T12:15:14Z"],
+		[49666752955, "2026-12-15T22:57:14Z"],
+	];
+	const cases = [
+		...Array.from({ length: 8 }, (_, mask) =>
+			[2, 1, 0].map((bit) => (mask & (1 << bit) ? 200 : 0)),
+		),
+		...[200, 409, 422].flatMap((left) =>
+			[200, 409, 422].map((right) => [0, left, right]),
+		),
+	];
+	for (const statuses of cases) {
+		const observations = evidence();
+		const live = structuredClone(snapshot);
+		for (const [index, [run, time]] of runs.entries()) {
+			const code = statuses[index];
+			if (!code) continue;
+			if (code === 200) live.results.version = String(401 + index);
+			observations.push(
+				resultRequest(run, 200 + index, time, {
+					code,
+					version: live.results.version,
+				}),
+			);
+		}
+		if (statuses.every((code) => !code))
+			assert.match(
+				proveHistoricalBaseline(observations, live, sources),
+				/^[a-f0-9]{64}$/u,
+			);
+		else
+			assert.throws(
+				() => proveHistoricalBaseline(observations, live, sources),
+				undefined,
+				statuses.join("/"),
+			);
+	}
+});
+
+test("the named historical evidence binds the actual Helm object and all three result-store readbacks", () => {
 	assert.match(
 		proveHistoricalBaseline(evidence(), snapshot, sources),
 		/^[a-f0-9]{64}$/u,
@@ -157,7 +417,7 @@ test("the named historical evidence binds the actual Helm object and all three r
 				{ ...snapshot, results: { ...snapshot.results, version: "401" } },
 				sources,
 			),
-		/last confirmed terminal write/u,
+		/anchored object and version|last confirmed terminal write/u,
 	);
 	assert.throws(
 		() =>
@@ -169,18 +429,55 @@ test("the named historical evidence binds the actual Helm object and all three r
 		/already exists/u,
 	);
 	for (const mutate of [
-		(events) => events.splice(4, 1),
-		(events) => (events[4].stage = "RequestReceived"),
 		(events) =>
-			(events[4].user.extra["agent-infra.agora.io/github-run-id"] = [
-				"some-other-run",
-			]),
-		(events) => (events[4].stageTimestamp = "2026-12-16T05:00:00Z"),
+			events.splice(
+				events.findIndex((event) => event.auditID === "event-111"),
+				1,
+			),
+		(events) =>
+			(events.find((event) => event.auditID === "event-121").stage =
+				"RequestReceived"),
+		(events) =>
+			(events.find((event) => event.auditID === "event-121").user.extra[
+				"agent-infra.agora.io/github-run-id"
+			] = ["some-other-run"]),
+		(events) =>
+			(events.find((event) => event.auditID === "event-121").stageTimestamp =
+				"2026-12-16T05:00:00Z"),
 	]) {
 		const events = evidence();
 		mutate(events);
 		assert.throws(() => proveHistoricalBaseline(events, snapshot, sources));
 	}
+});
+
+test("an authenticated publication must match the exact adopted first archive", () => {
+	const observations = evidence();
+	observations.find(
+		(event) => event.auditID === "event-4",
+	).resultPublication.firstArchive = "f".repeat(64);
+	assert.throws(
+		() => proveHistoricalBaseline(observations, snapshot, sources),
+		/last confirmed terminal write/u,
+	);
+});
+
+test("a successful result from a second audit request cannot identify the original terminal anchor", () => {
+	const observations = evidence();
+	const finish = resultRequest(49325066018, 140, "2026-12-14T16:41:00Z");
+	assert.throws(
+		() => proveHistoricalBaseline([...observations, finish], snapshot, sources),
+		/last confirmed terminal write/u,
+	);
+	const earlier = resultRequest(49325066018, 141, "2026-12-14T16:39:00Z", {
+		version: "399",
+	});
+	earlier.resultPublication.previousVersion = "389";
+	assert.throws(
+		() =>
+			proveHistoricalBaseline([...observations, earlier], snapshot, sources),
+		/one publication from reused or imported evidence/u,
+	);
 });
 
 test("an unrelated writer's accepted migration Job after the last old Apply has no closed database outcome", () => {
@@ -290,7 +587,7 @@ test("replacing the reception time of the same original request changes the proo
 			event.objectRef.name === "production-preflight-results" &&
 			event.user.extra?.["agent-infra.agora.io/github-run-id"]?.[0] ===
 				"49535013176",
-	).requestReceivedTimestamp = "2026-12-15T12:11:49Z";
+	).requestReceivedTimestamp = "2026-12-15T12:14:49Z";
 	assert.notEqual(proveHistoricalBaseline(events, snapshot, sources), earlier);
 });
 
@@ -307,16 +604,16 @@ test("a result PATCH contradicts the first failed outer gate and cannot be used 
 	);
 	assert.throws(
 		() => proveHistoricalBaseline(events, snapshot, sources),
-		/contradicts the failed outer gate/u,
+		/historical preflight result mutation/u,
 	);
 });
 
 test("an accepted redemption after a reported 403 leaves the old execution unresolved", () => {
 	const rejected =
-		"$ deploy.sh prod diff\n$ deploy.sh prod gate\n$ deploy.sh prod deploy\nORDINARY_READBACK_REDEEM_HTTP 403\n";
+		"$ deploy.sh prod diff\n$ deploy.sh prod gate --output /runner/_temp/deploy-executor/gate.json\n$ deploy.sh prod deploy\nORDINARY_READBACK_REDEEM_HTTP 403\n";
 	assert.equal(
 		historicalResultWriteBoundary(49535013176, rejected),
-		"may-have-submitted",
+		"failed-deploy",
 	);
 	assert.throws(
 		() =>
@@ -710,7 +1007,7 @@ test("receiver decisions and downstream completion must independently match ever
 		archives,
 		snapshot.installationId,
 	);
-	assert.equal((await read(original)).length, 3);
+	assert.equal((await read(original)).originals.length, 3);
 	for (const changedCandidate of [
 		{ sourceSha: "8".repeat(40) },
 		{ version: "v0.1.99" },
@@ -835,7 +1132,10 @@ test("receiver decisions and downstream completion must independently match ever
 		});
 	}
 
-	assert.equal((await read(receiver200WithUnknownDirectory)).length, 3);
+	assert.equal(
+		(await read(receiver200WithUnknownDirectory)).originals.length,
+		3,
+	);
 	const altered = (change) => {
 		const clone = structuredClone(receiver200WithUnknownDirectory);
 		const decision = clone.decisions.find(
@@ -932,7 +1232,7 @@ test("receiver decisions and downstream completion must independently match ever
 		operation("platform").finishedAt = "2026-12-15T12:20:25.900Z";
 		clone.operations.reverse();
 	});
-	assert.equal((await read(precise)).length, 3);
+	assert.equal((await read(precise)).originals.length, 3);
 	const retry = altered(({ clone, decision }) => {
 		const request = "redeem-wrong-pod";
 		const pod = "other-receiver-pod";

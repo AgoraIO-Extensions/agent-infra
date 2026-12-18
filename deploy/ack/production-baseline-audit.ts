@@ -1,4 +1,8 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import { historicalMeasurementAttempts, measurementAdoptionTimes, preflightArchiveSha256 } from "./preflight-attempts.ts";
+import { pack, profileKey, snapshotAdoptionKeys, unpack, type ResultSnapshot } from "./preflight-results.ts";
 
 export type AuditTarget = { cluster: string; region: string };
 export type AuditEvent = {
@@ -6,13 +10,24 @@ export type AuditEvent = {
 	stage: string;
 	verb: string;
 	requestURI: string;
-	user: { username: string; extra?: Record<string, string[]> };
+	user: { username: string; groups?: string[]; extra?: Record<string, string[]> };
 	impersonatedUser?: { username: string };
 	requestReceivedTimestamp: string;
 	stageTimestamp: string;
 	responseStatus?: { code: number };
-	objectRef?: { resource: string; namespace?: string; name?: string; uid?: string; resourceVersion?: string };
+	objectRef?: { resource: string; namespace?: string; name?: string; uid?: string; resourceVersion?: string;
+		apiGroup?: string; apiVersion?: string; subresource?: string };
 	installationId?: string;
+	objectResponse?: { name: string; namespace: string; uid: string; resourceVersion: string; apiVersion?: string; kind?: string };
+	resultPublication?: { previousVersion: string; content: string; source: string; firstArchive: string };
+	measurementLedger?: { uid: string; previousVersion: string; content: string; resultBytes: string | undefined;
+		attempts: ReturnType<typeof historicalMeasurementAttempts>["attempts"]; adopted?: {
+			source: string; firstArchive: string; ledgerArchive: string;
+			measurements: ReturnType<typeof archivedMeasurementProof>;
+		} };
+	resultBytes?: string;
+	resultData?: { content: string; unrelated: string; archives: string[];
+		ledger: ReturnType<typeof historicalMeasurementAttempts> };
 };
 
 const maxPages = 100;
@@ -46,10 +61,130 @@ function managementEvents(query: CloudQuery, target: AuditTarget, resource: stri
 	throw new Error("ACK management history truncated");
 }
 
-function parseAuditEvent(row: any): AuditEvent {
-	const decode = (value: any) => typeof value === "string" && value.startsWith("{") ? JSON.parse(value) : value;
+function archivedMeasurementProof(result: ResultSnapshot) {
+	const image = /^sha256:[a-f0-9]{64}$/u;
+	const parse = (value: string | undefined) => {
+		try { return value === undefined ? undefined : JSON.parse(Buffer.from(value, "base64").toString("utf8")); }
+		catch { return undefined; }
+	};
+	const templates = snapshotAdoptionKeys(result).map(key => {
+		const receipt = parse(result.files[key]);
+		const id = key.slice("api/template-validation-".length, -".json".length);
+		if (receipt?.kind !== "adopted-template-validation" || receipt.schemaVersion !== 2 ||
+			receipt.candidate?.templateId !== id || !image.test(receipt.candidate?.imageDigest)) return;
+		return { id, candidate: receipt.candidate, digest: receipt.adoption?.provenance?.candidateFileSha256 };
+	});
+	const profiles = parse(result.files[profileKey]);
+	const activeImages = templates.map(template => template?.candidate.imageDigest);
+	return {
+		candidates: Object.fromEntries(templates.flatMap(template => {
+			if (!template || !/^[a-f0-9]{64}$/u.test(template.digest)) return [];
+			const raw = result.files[`evidence/template-validation/${template.id}/candidate.json`];
+			const candidate = parse(raw);
+			const digest = raw && createHash("sha256").update(Buffer.from(raw, "base64")).digest("hex");
+			return digest === template.digest && candidate?.sourceCommit === result.source &&
+				isDeepStrictEqual(candidate, template.candidate)
+				? [[digest, { executionId: candidate.executionId, imageDigest: candidate.imageDigest,
+					times: measurementAdoptionTimes(result, digest) }]] : [];
+		})),
+		capacity: Object.fromEntries(Object.entries(result.files).flatMap(([key, value]) => {
+			const digest = /^evidence\/capacity\/([a-f0-9]{64})\.json$/u.exec(key)?.[1];
+			if (!digest || createHash("sha256").update(Buffer.from(value, "base64")).digest("hex") !== digest) return [];
+			const receipt = parse(value);
+			if (receipt?.schemaVersion !== 1 || receipt.scope !== "ack-runtime-capacity" ||
+				receipt.sourceCommit !== result.source || receipt.terminalStatus !== "completed" || !image.test(receipt.imageDigest)) return [];
+			const retained = activeImages.every(active => active && active !== receipt.imageDigest) &&
+				Array.isArray(profiles) && profiles.some(profile => profile?.schemaVersion === 1 &&
+					profile.maximumConcurrentExecutions === 1 && profile.imageDigest === receipt.imageDigest &&
+					profile.conformanceEvidenceHash === digest &&
+					profile.resourceConfigurationHash === receipt.resourceConfigurationHash &&
+					/^[a-f0-9]{64}$/u.test(receipt.resourceConfigurationHash));
+			return [[digest, { imageDigest: receipt.imageDigest, retained }]];
+		})),
+	};
+}
+
+export function parseProductionBaselineAuditEvent(row: any): AuditEvent {
+	const decode = (value: any) => typeof value === "string" && /^[{[]/u.test(value) ? JSON.parse(value) : value;
 	const record = decode(row?.content) ?? row;
 	const objectRef = decode(record.objectRef);
+	// Kubernetes builds GET objectRef from routing. The committed/read version
+	// comes from the server response metadata when the original audit retained it.
+	const isResult = objectRef?.resource === "secrets" && objectRef.namespace === "agent-infra-deployer" &&
+		objectRef.name === "production-preflight-results";
+	const isApplyLog = objectRef?.resource === "secrets" &&
+		["agent-infra-deploy-logs", "agent-infra-deployer"].includes(objectRef.namespace) &&
+		/^deploy-log-[0-9]+-1-apply$/u.test(objectRef.name ?? "");
+	const response = record.stage === "ResponseComplete" &&
+		(isResult && ["get", "patch"].includes(record.verb) || isApplyLog && record.verb === "patch")
+		? decode(record.responseObject) : undefined;
+	const metadata = response?.metadata;
+	const objectResponse = metadata && {
+		name: metadata.name, namespace: metadata.namespace,
+		uid: metadata.uid, resourceVersion: metadata.resourceVersion,
+		apiVersion: response.apiVersion, kind: response.kind,
+	};
+	const patch = isResult && record.stage === "ResponseComplete" && record.verb === "patch"
+		? decode(record.requestObject) : undefined;
+	// The frozen publisher uses a merge PATCH on results.gz with a version
+	// precondition. The attempt ledger sends a JSON patch array for /data.
+	// Project only effect metadata and a digest, without exposing Secret data.
+	const payload = patch?.data?.["results.gz"];
+	const data = response?.data;
+	const previousVersion = patch?.metadata?.resourceVersion;
+	let resultPublication: AuditEvent["resultPublication"];
+	if (patch && !Array.isArray(patch) && Object.keys(patch).length === 2 &&
+		Object.keys(patch.metadata ?? {}).length === 1 && Object.keys(patch.data ?? {}).length === 1 &&
+		typeof previousVersion === "string" && /^[1-9][0-9]*$/u.test(previousVersion) &&
+		typeof payload === "string" && payload && data && typeof data === "object" && !Array.isArray(data) &&
+		data["results.gz"] === payload && Object.values(data).every(value => typeof value === "string")) {
+		try {
+			const [published] = unpack(payload);
+			if (published) resultPublication = { previousVersion, source: published.source,
+				firstArchive: createHash("sha256").update(JSON.stringify(pack(published, []))).digest("hex"),
+				content: createHash("sha256").update(JSON.stringify(Object.entries(data)
+					.sort(([left], [right]) => left.localeCompare(right)))).digest("hex") };
+		} catch { /* A malformed result is not evidence of publication. */ }
+	}
+	const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+	const resultBytes = isResult && typeof data?.["results.gz"] === "string" ? hash(data["results.gz"]) : undefined;
+	let resultData: AuditEvent["resultData"];
+	if (isResult && data && !Array.isArray(data) && typeof data === "object" &&
+		Object.values(data).every(value => typeof value === "string") && typeof data["measurement-attempts.v1.gz"] === "string") {
+		try {
+			const fields = Object.entries(data).sort(([left], [right]) => left.localeCompare(right));
+			resultData = {
+				content: hash(fields),
+				unrelated: hash(fields.filter(([key]) => key !== "results.gz" && key !== "measurement-attempts.v1.gz")),
+				archives: unpack(data["results.gz"]).map(preflightArchiveSha256),
+				ledger: historicalMeasurementAttempts(data["measurement-attempts.v1.gz"], "49325066018", "1"),
+			};
+		} catch { /* An unreadable object cannot close a measured operation. */ }
+	}
+	let measurementLedger: AuditEvent["measurementLedger"];
+	if (Array.isArray(patch) && patch.length === 3 && resultData) {
+		const [uidTest, versionTest, ledgerWrite] = patch;
+		if (uidTest?.op === "test" && uidTest.path === "/metadata/uid" && typeof uidTest.value === "string" &&
+			versionTest?.op === "test" && versionTest.path === "/metadata/resourceVersion" &&
+			typeof versionTest.value === "string" && /^[1-9][0-9]*$/u.test(versionTest.value) &&
+			ledgerWrite?.op === "add" && ledgerWrite.path === "/data" &&
+			typeof data["measurement-attempts.v1.gz"] === "string" &&
+			Object.keys(data).length === Object.keys(ledgerWrite.value ?? {}).length &&
+			Object.entries(data).every(([key, value]) => typeof value === "string" && ledgerWrite.value[key] === value)) {
+			try {
+				// This projection is scoped to the frozen successful execution.
+				const { attempts } = resultData.ledger;
+				const [result] = unpack(data["results.gz"]);
+				measurementLedger = {
+					uid: uidTest.value, previousVersion: versionTest.value,
+					content: resultData.content, resultBytes, attempts,
+					...(result && { adopted: { source: result.source, firstArchive: hash(pack(result, [])),
+						ledgerArchive: preflightArchiveSha256(result),
+						measurements: archivedMeasurementProof(result) } }),
+				};
+			} catch { /* An unreadable ledger cannot establish adoption. */ }
+		}
+	}
 	const installationId = objectRef?.resource === "namespaces" && objectRef.name === "agent-infra"
 		? decode(record.responseObject)?.metadata?.labels?.["agent-infra.agora.io/bootstrap-id"]
 		: undefined;
@@ -57,7 +192,8 @@ function parseAuditEvent(row: any): AuditEvent {
 		auditID: record.auditID, stage: record.stage, verb: record.verb, requestURI: record.requestURI,
 		user: decode(record.user), impersonatedUser: decode(record.impersonatedUser),
 		requestReceivedTimestamp: record.requestReceivedTimestamp, stageTimestamp: record.stageTimestamp,
-		responseStatus: decode(record.responseStatus), objectRef, installationId,
+		responseStatus: decode(record.responseStatus), objectRef, installationId, ...(objectResponse && { objectResponse }), ...(resultPublication && { resultPublication }), ...(measurementLedger && { measurementLedger }),
+		...(resultBytes && { resultBytes }), ...(resultData && { resultData }),
 	};
 	assert(typeof value.auditID === "string" && value.auditID && typeof value.stage === "string" &&
 		typeof value.requestURI === "string" && typeof value.verb === "string" && typeof value.user?.username === "string" &&
@@ -98,12 +234,12 @@ export function readProductionBaselineAudit(query: CloudQuery, target: AuditTarg
 	const seen = new Set<string>();
 	for (let page = 0; page < maxPages; page++) {
 		const response = query(["sls", "get-logs-v2", ...location, "--from", String(lower), "--to", String(upper),
-			"--query", `((${scope}) and (verb: create or verb: update or verb: patch or verb: delete or verb: deletecollection)) or ((objectRef.resource: namespaces or objectRef.name: production-secret-baseline or requestURI: "production-secret-baseline") and verb: get)`,
+			"--query", `((${scope}) and (verb: create or verb: update or verb: patch or verb: delete or verb: deletecollection)) or ((objectRef.resource: namespaces or objectRef.name: production-secret-baseline or requestURI: "production-secret-baseline" or objectRef.name: production-preflight-results or requestURI: "production-preflight-results") and verb: get)`,
 			"--line", "100", "--offset", String(page * 100), "--reverse", "false"]);
 		assert(response?.meta?.progress === "Complete" && Array.isArray(response.data) &&
 			response.meta.count === response.data.length && response.data.length <= 100, "ACK audit query incomplete");
 		for (const row of response.data) {
-			const event = parseAuditEvent(row);
+			const event = parseProductionBaselineAuditEvent(row);
 			const key = `${event.auditID}/${event.stage}`;
 			assert(!seen.has(key), "ACK audit query order or paging changed");
 			seen.add(key);

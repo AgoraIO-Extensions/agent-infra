@@ -8,7 +8,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { kubernetesRunnerCaFile, oidcKubeconfig } from "./github-oidc-credential.ts";
 import { composeAppChart, dispatchSha, loadAppSourceModule, loadAppSourceScripts, requireAppSourceChart } from "./app-executor.ts";
 import { exportSnapshot, pack, parseStatus, preflightCapacityInputSha256, profileKey, readMountedInputs, restore, snapshotAdoptionKeys, unpack, type ResultSnapshot } from "./preflight-results.ts";
-import { createPreflightAttemptStore, measurementAttemptLimit, measurementTupleKey, preflightResultByteLimit, type MeasurementTuple } from "./preflight-attempts.ts";
+import { createPreflightAttemptStore, measurementAttemptLimit, measurementTupleKey, preflightResultByteLimit, productionMeasurementAuthorizationRevision, type MeasurementTuple } from "./preflight-attempts.ts";
 import { deploymentRepositoryHistory } from "./deployment-repository-history.ts";
 import type { CachePreparationReceipt } from "./production-image-cache.ts";
 import { adoptedProductionRelease, productionAdoptionHistoryLimit, type FailedApply, type ProductionAdoption } from "./production-adoption.ts";
@@ -30,7 +30,7 @@ import { readProductionBaselineAudit, type AuditTarget } from "./production-base
 import { readProductionReplicaIdentity } from "./ordinary-production-readback.ts";
 import { HistoricalReadbackUnavailable } from "./historical-ordinary-readback-records.ts";
 import { readHistoricalOrdinaryReadbackRecords } from "./historical-ordinary-readback-source.ts";
-import { baselineApproval, baselineContent, baselineDigest, baselineObject, confirmBaselineAuditRead, historicalBaselineApplies, historicalResultWriteBoundary,
+import { baselineApproval, baselineContent, baselineDigest, baselineObject, confirmBaselineAuditRead, historicalBaselineApplies, historicalResultWriteBoundary, historicalSuccessfulApplyCommands,
 	readBaselineConsumption, runProtectedBaselineConfirmation, type HistoricalLog,
 	type BaselineObject, type BaselinePlan, type BaselineSnapshot } from "./production-baseline-confirmation.ts";
 import { originalPublicationRun, requireOriginalImages, restorePublicationPlan, type PublicationObservation } from "./production-publication-resume.ts";
@@ -2173,7 +2173,7 @@ function bindProductionMeasurement(context: Context, verified: Awaited<ReturnTyp
 		approvalRef: plan.approval.required ? `approval-${run.id}-${run.attempt}` : null,
 		sourceCommit, tool: context.receipt.preflightTool,
 		measurementKeys: plan.preflightMeasurementKeys,
-		authorizationRevision: createHash("sha256").update(JSON.stringify([identity.username, [...(identity.groups ?? [])].sort()])).digest("hex"),
+		authorizationRevision: productionMeasurementAuthorizationRevision(identity.username, identity.groups ?? []),
 	}), { mode: 0o400, flag: "wx" });
 	context.env.AGENT_INFRA_PREFLIGHT_PROTECTION_FILE = file;
 }
@@ -3026,13 +3026,22 @@ function baselineSnapshot(context: Context): BaselineSnapshot {
 	const exactHelmBinding = createHash("sha256").update([helmObject.type, revision.uid, revision.version,
 		helmObject.metadata.creationTimestamp, helmObject.metadata.labels?.status].join("\t")).digest("hex");
 	if (exactHelmBinding !== adoption.revisionRecordSha256) throw new Error("Helm object identity changed within the current observation");
+	const archive = context.livePreflightArchive;
+	const [archived, ...rest] = unpack(archive);
+	if (!archive || !archived || rest.length || archived.source !== adoption.sourceSha ||
+		(archived.capacity !== context.liveCapacityHash &&
+			(archived.codexOnly || archived.capacity !== context.legacyCapacityHash)) ||
+		[profileKey, ...snapshotAdoptionKeys(archived)].some(key =>
+			typeof context.livePreflight?.[key] !== "string" || context.livePreflight[key] !== archived.files[key]))
+		throw new Error("the original revision's adopted result archive is unavailable");
+	const resultArchive = baselineDigest(archive);
 	const replicas = baselineReplicas(context, adoption.revision);
 	const baseline = object(secretNamespace, "production-secret-baseline");
 	const version = confirmAdoptedCurrentSecretBaseline(context.liveBaselineHash!, retainedBaselineHashes(context), baselineKubectl(context));
 	if (baseline.version !== version) throw new Error("current secret baseline changed during observation");
 	return { adoption, clusterUid, namespaceUid, installationId, historyNamespace: lane.helmHistoryNamespace,
 		historyNamespaceUid: historyNamespace.metadata.uid, helm: { name, uid: revision.uid, version: revision.version },
-		baseline, results: object(secretNamespace, resultSecret), replicas };
+		baseline, results: object(secretNamespace, resultSecret), resultArchive, replicas };
 }
 
 function baselineReplicas(context: Context, revision: number) {
@@ -3079,7 +3088,10 @@ function historicalApplyLogs(context: Context) {
 		if (object.metadata?.name !== name || object.metadata.namespace !== namespace ||
 			typeof object.metadata.uid !== "string")
 			throw new Error("the original protected Apply log does not prove the pre-deploy gate boundary");
-		originals.set(run, { uid: object.metadata.uid, namespace, results: historicalResultWriteBoundary(run, output) });
+		originals.set(run, { uid: object.metadata.uid, namespace, digest: baselineDigest(output),
+			...(run === historicalProductionBaseline.run
+				? { successfulCommands: historicalSuccessfulApplyCommands(output) }
+				: { results: historicalResultWriteBoundary(run, output) }) });
 	}
 	return originals;
 }
