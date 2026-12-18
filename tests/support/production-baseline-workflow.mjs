@@ -279,7 +279,7 @@ if (rejectMeasurement) {
 			? /attempt adoption is unproven or stale/u
 			: measurementCase.startsWith("read-")
 				? /result read is unbound|result read contradicts|result versions do not form one chain/u
-				: /registration exceeds the cap or has a different authorization/u;
+				: /registration exceeds the cap or has a different authorization|registration is not a tail append/u;
 	await assert.rejects(confirmPlan(common, plan), reason);
 	assert.equal(existsSync(join(root, "patch-submissions")), false);
 	assert.equal(object().marker, undefined);

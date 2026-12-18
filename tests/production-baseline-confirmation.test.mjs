@@ -60,6 +60,8 @@ test("the protected measured confirmation enforces the original mode and attempt
 		"import",
 		"below-limit",
 		"at-limit",
+		"at-limit-prepended",
+		"below-limit-prepended",
 		"expired",
 		"principal",
 		"approval",

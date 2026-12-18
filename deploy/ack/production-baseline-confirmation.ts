@@ -428,6 +428,7 @@ function confirmMeasuredPublication(events: AuditEvent[], mutations: AuditEvent[
 		assert(next.size === ledger.attempts.length && [...attempts.keys()].every(id => next.has(id)),
 			"historical measured attempts were replaced");
 		let changed = 0;
+		const expectedOrder = { ...previousData.ledger.order };
 		for (const [id, entry] of next) {
 			assert(plan.keys.includes(entry.key) && entry.plan === plan.plan && isDeepStrictEqual(entry.tool, plan.tool) &&
 				Date.parse(from) <= entry.startedAt && entry.startedAt <= Date.parse(event.stageTimestamp),
@@ -435,6 +436,7 @@ function confirmMeasuredPublication(events: AuditEvent[], mutations: AuditEvent[
 			const prior = attempts.get(id);
 			const binding = entry.binding;
 			if (!prior) {
+				expectedOrder[entry.key] = [...(expectedOrder[entry.key] ?? []), id];
 				const groups = event.user.groups;
 				const run = historicalProductionBaseline.run;
 				assert(entry.withinCap && binding.principalRef === productionMeasurementPrincipal && plan.approval === null &&
@@ -468,6 +470,8 @@ function confirmMeasuredPublication(events: AuditEvent[], mutations: AuditEvent[
 					"historical measured adoption replaced a terminal result");
 			attempts.set(id, entry);
 		}
+		assert(isDeepStrictEqual(data.ledger.order, expectedOrder),
+			"historical measurement registration is not a tail append to the observed ledger");
 		assert(event === publication ? changed > 0 : changed === 1,
 			"historical measured write is not one registration or terminal transition");
 		previous = event;

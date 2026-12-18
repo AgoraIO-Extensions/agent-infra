@@ -297,7 +297,9 @@ export function historicalMeasurementAttempts(encoded: string, run: string, atte
 		const retained = { ...otherFields, ...(independent.length && { attempts: independent }) };
 		return Object.keys(retained).length ? [[key, retained]] : [];
 	});
-	return { attempts, other: fingerprint(other), cutover: hasCutoverBoundary(records) };
+	const order = Object.fromEntries(Object.entries(records).flatMap(([key, record]) =>
+		record.attempts ? [[key, record.attempts.map(({ attemptId }) => attemptId)] as const] : []));
+	return { attempts, order, other: fingerprint(other), cutover: hasCutoverBoundary(records) };
 }
 
 /**

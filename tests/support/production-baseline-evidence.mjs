@@ -451,18 +451,27 @@ function measuredHistoricalEvidence(
 			},
 		};
 		const prior =
-			index === 0 && (scenario === "at-limit" || scenario === "below-limit")
-				? Array.from({ length: scenario === "at-limit" ? 10 : 9 }, (_, i) => ({
-						...attempt,
-						attemptId: "prior-" + i,
-						startedAt: Date.parse("2026-12-14T10:00:00Z") + i,
-						terminal: { outcome: "failed" },
-						origin: {
-							...attempt.origin,
-							run: "49325066017",
-							validationId: "prior-" + i,
-						},
-					}))
+			index === 0 &&
+			[
+				"at-limit",
+				"below-limit",
+				"at-limit-prepended",
+				"below-limit-prepended",
+			].includes(scenario)
+				? Array.from(
+						{ length: scenario.startsWith("at-limit") ? 10 : 9 },
+						(_, i) => ({
+							...attempt,
+							attemptId: "prior-" + i,
+							startedAt: Date.parse("2026-12-14T10:00:00Z") + i,
+							terminal: { outcome: "failed" },
+							origin: {
+								...attempt.origin,
+								run: "49325066017",
+								validationId: "prior-" + i,
+							},
+						}),
+					)
 				: [];
 		if (index === 0) {
 			if (prior.length) records[key] = { attempts: prior };
@@ -477,7 +486,11 @@ function measuredHistoricalEvidence(
 				"run-49325066017-attempt-1:ack-preflight-codex-9702a003";
 		if (scenario === "authorization")
 			attempt.origin.authorizationRevision = "b".repeat(64);
-		records[key] = { attempts: [...prior, attempt] };
+		records[key] = {
+			attempts: scenario?.endsWith("-prepended")
+				? [attempt, ...prior]
+				: [...prior, attempt],
+		};
 		save();
 		attempt.terminal = {
 			outcome: "passed",
