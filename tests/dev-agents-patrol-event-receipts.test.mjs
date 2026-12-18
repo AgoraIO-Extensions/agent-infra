@@ -10,9 +10,16 @@ import {
 	takeNotices,
 	updateBlocker,
 } from "../scripts/dev-agents/state.mjs";
-import { harness, issue, OTHER, OWNER } from "./dev-agents-patrol-harness.mjs";
+import {
+	HOUR,
+	harness,
+	issue,
+	OTHER,
+	OWNER,
+} from "./dev-agents-patrol-harness.mjs";
 
-const NOW = Date.parse("2026-12-17T09:00:00Z");
+// A subprocess using wall time would see these notices as already expired.
+const NOW = Math.floor(Date.now() / 1000) * 1000 - 48 * HOUR;
 const at = (minutes) => new Date(NOW + minutes * 60_000);
 const KEY = "event-receipt";
 const ISSUE = 5764;
@@ -24,7 +31,18 @@ function setup(t) {
 	};
 	const run = harness(world);
 	t.after(run.close);
-	run.state("own", String(ISSUE), "--session", OWNER);
+	const own = (minutes, number, session, ...args) =>
+		JSON.parse(
+			run.stateAt(
+				at(minutes),
+				"own",
+				String(number),
+				"--session",
+				session,
+				...args,
+			),
+		);
+	own(0, ISSUE, OWNER);
 	const register = (check, now = 0) =>
 		openBlocker(KEY, {
 			agent: "main",
@@ -43,7 +61,7 @@ function setup(t) {
 		assert.ok(consumeWake(OWNER, message, { dir: run.dir, now: at(minutes) }));
 		return read(minutes);
 	};
-	return { ...run, world, register, read, readWake };
+	return { ...run, world, own, register, read, readWake };
 }
 
 test("patrol distinguishes its due event notice from actual receipt", async (t) => {
@@ -137,7 +155,7 @@ test("withdrawal, missing notice, expiry and transfer never prove receipt", asyn
 			if (action === "transfer") {
 				run.world.issues[ISSUE] = issue(OWNER, OTHER);
 				run.world.sessions[OTHER] = { mtimeMs: NOW };
-				run.state("own", String(ISSUE), "--session", OTHER, "--force");
+				run.own(1, ISSUE, OTHER, "--force");
 				takeNotices(OTHER, { dir: run.dir, now: at(1) });
 			}
 			const time = action === "expired" ? 1440 : 1;
@@ -181,7 +199,7 @@ test("a shared event only follows up on receipts for Issues the session still ow
 		[5765, OWNER],
 		[5766, OTHER],
 	]) {
-		run.state("own", String(number), "--session", session);
+		run.own(0, number, session);
 		openBlocker(KEY, {
 			agent: "main",
 			issue: number,
@@ -195,7 +213,7 @@ test("a shared event only follows up on receipts for Issues the session still ow
 	assert.equal((await run.round(at(0))).wakes.length, 2);
 	assert.deepEqual(run.readWake(1)[0].issues, [ISSUE, 5765]);
 	run.world.issues[5765] = issue(OWNER, OTHER);
-	run.state("own", "5765", "--session", OTHER, "--force");
+	run.own(2, 5765, OTHER, "--force");
 	const report = await run.round(at(31));
 	assert.deepEqual(
 		report.eventChecks.map(({ session, issue, state }) => [
@@ -223,7 +241,8 @@ test("a transferred event notice still follows its original registration", async
 			await run.round(at(0));
 			if (action === "resolved before transfer")
 				updateBlocker(KEY, { dir: run.dir, now: at(1), status: "resolved" });
-			run.state("own", String(ISSUE), "--session", OTHER, "--force");
+			const transfer = run.own(1, ISSUE, OTHER, "--force");
+			assert.equal(transfer.moved, action === "rescheduled" ? 1 : 0);
 			if (action === "rescheduled") run.register(90, 2);
 			assert.deepEqual(takeNotices(OTHER, { dir: run.dir, now: at(3) }), []);
 		});
@@ -239,7 +258,7 @@ test("partial transfer preserves both sessions' own outstanding Issues and the n
 		[5765, OWNER],
 		[5766, OTHER],
 	]) {
-		run.state("own", String(number), "--session", session);
+		run.own(0, number, session);
 		openBlocker(KEY, {
 			agent: "main",
 			issue: number,
@@ -252,7 +271,7 @@ test("partial transfer preserves both sessions' own outstanding Issues and the n
 	}
 	await run.round(at(0));
 	run.world.issues[ISSUE] = issue(OWNER, OTHER);
-	run.state("own", String(ISSUE), "--session", OTHER, "--force");
+	run.own(1, ISSUE, OTHER, "--force");
 	const original = run.read(1);
 	assert.deepEqual(
 		original.map((notice) => notice.issues),
