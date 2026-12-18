@@ -112,19 +112,19 @@ node --test --test-name-pattern='receiver decisions and downstream completion' \
   tests/production-baseline-consumption.test.mjs
 node --input-type=module <<'JS'
 import assert from "node:assert/strict"
-import { readBaselineHistory } from "./deploy/release/production-baseline-history.ts"
+import { historicalActionsLists, readBaselineHistory } from "./deploy/release/production-baseline-history.ts"
 import { actionsFixture } from "./tests/support/production-baseline-actions.mjs"
 
-const { runs, api, artifacts } = actionsFixture()
-const history = [...runs.values()]
-assert.equal(readBaselineHistory(history, [], api, artifacts).state, "requires-physical-evidence")
-assert.throws(() => readBaselineHistory([...history, {
+const { api, artifacts } = actionsFixture()
+const { runs, maintenance } = historicalActionsLists(api)
+assert.equal(readBaselineHistory(runs, maintenance, api, artifacts).state, "requires-physical-evidence")
+assert.throws(() => readBaselineHistory([...runs, {
   id: 49956852088, run_attempt: 1, head_branch: "main",
   display_title: "workflow_dispatch | deploy-production | accept",
   status: "completed", conclusion: "failure",
   run_started_at: "2026-12-17T02:09:31Z",
   updated_at: "2026-12-17T02:24:00Z",
-}], [], api, artifacts), /additional production attempt can affect/)
+}], maintenance, api, artifacts), /additional production attempt can affect/)
 console.log("fixed history requires evidence; additional acceptance rejected")
 JS
 ```
