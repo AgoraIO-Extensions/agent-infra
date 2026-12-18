@@ -213,8 +213,16 @@ export function readBaselineHistory(
 			const [from, to] = historicalApplySteps.get(run)!;
 			const attempt = attempts.find(entry => entry.run.id === run)!;
 			const dispatchSha = attempt.run.head_sha as string;
-			const { sourceSha, version } = attempt.apply!.receipt;
+			const { sourceSha, version, steps, log, logNamespace } = attempt.apply!.receipt;
+			const terminal = steps.at(-1);
+			const commands = steps.filter((step: { name?: string }) =>
+				["diff", "gate", "deploy", "verify", "rollback", "template preflight", "retained capacity preflight"].includes(step.name ?? ""));
+			assert(commands.length === 3 && commands[0]?.name === "diff" && commands[0].exitCode === 0 &&
+				commands[1]?.name === "gate" && commands[1].exitCode === 0 && commands[2] === terminal &&
+				log === `deploy-log-${run}-1-apply` && logNamespace === "agent-infra-deploy-logs",
+				"original Apply commands and protected log reference are unbound");
 			return { run, dispatchSha, candidate: { sourceSha, version }, from, to,
+				results: terminal.name === "gate" ? "failed-gate" as const : "failed-deploy" as const,
 				scopes: scopes.map(([name, id]) => ({ name, id })) };
 		}) }),
 		failedApplies: attempts.filter(({ run, apply }) => apply && run.conclusion === "failure").map(({ run }) => `${run.id}/1`),

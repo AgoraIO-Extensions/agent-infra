@@ -86,7 +86,10 @@ import {
 } from "../packages/platform-core/src/workload-resource-configuration.ts";
 import { renderAckChart } from "./support/ack-chart.ts";
 import { actionsFixture } from "./support/production-baseline-actions.mjs";
-import { evidence as baselineEvidence } from "./support/production-baseline-evidence.mjs";
+import {
+	evidence as baselineEvidence,
+	originalLogs,
+} from "./support/production-baseline-evidence.mjs";
 import {
 	addVerifyToExistingGate,
 	historicalRedemptionFixture,
@@ -2612,9 +2615,16 @@ esac
 					},
 				};
 		}
-		if (event.objectRef.name === "production-preflight-results") {
-			event.objectRef.uid = oldSnapshot.results.uid;
-			event.objectRef.resourceVersion = oldSnapshot.results.version;
+		if (event.objectResponse) {
+			event.responseObject = {
+				kind: "Secret",
+				metadata: {
+					...event.objectResponse,
+					uid: oldSnapshot.results.uid,
+					resourceVersion: oldSnapshot.results.version,
+				},
+			};
+			delete event.objectResponse;
 		}
 		return event;
 	});
@@ -2623,15 +2633,6 @@ esac
 		JSON.stringify({ cluster, region, events: originalAudit }),
 	);
 	let kubectl = readFileSync(join(bin, "kubectl"), "utf8");
-	const originalLogs = {
-		49325066018: "$ deploy.sh prod deploy\n$ deploy.sh prod verify\n",
-		49489674128:
-			"$ deploy.sh prod diff\n$ deploy.sh prod gate\n$ deploy.sh prod gate\nDEPLOY_ORDINARY_READBACK_UNAVAILABLE\n",
-		49535013176:
-			"$ deploy.sh prod diff\n$ deploy.sh prod gate\n$ deploy.sh prod deploy\nORDINARY_READBACK_REDEEM_HTTP 403\n",
-		49666752955:
-			"$ deploy.sh prod diff\n$ deploy.sh prod gate\n$ deploy.sh prod deploy\nORDINARY_READBACK_REDEEM_HTTP 403\n",
-	};
 	const logCases = Object.entries(originalLogs)
 		.map(([run, content]) => {
 			const name = `deploy-log-${run}-1-apply`;

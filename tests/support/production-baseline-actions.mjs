@@ -576,6 +576,8 @@ export function actionsFixture() {
 					...(phase === "apply" &&
 						!passed && {
 							preflight: "reuse",
+							log: `deploy-log-${id}-1-apply`,
+							logNamespace: "agent-infra-deploy-logs",
 							secretBaseline: {
 								updated: [],
 								removed: [],

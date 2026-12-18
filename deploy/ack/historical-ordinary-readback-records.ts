@@ -20,6 +20,7 @@ const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
 const gateFields = ["platformMigrationTime", "directoryMigrationTime", "activeExecutions"] as const;
 type Gate = Record<(typeof gateFields)[number], number | null>;
 type GateObservation = { sentAt: number; finishedAt: number; status: number; gate?: Gate; completed?: boolean };
+export type HistoricalGateBounds = { firstSent: number; firstFinished: number; finalSent: number; finalFinished: number };
 export class HistoricalReadbackUnavailable extends Error {}
 
 function receiverTime(value: unknown) {
@@ -148,6 +149,7 @@ export async function confirmHistoricalOrdinaryReadbacks(
 		operations.every(operation => requests.has(operation?.request)) &&
 		new Set(operations.map(operation => operation.id)).size === operations.length,
 		"original readback records do not close the frozen requests");
+	const bounds = new Map<number, HistoricalGateBounds>();
 	for (const window of windows) {
 		const groups = window.scopes.map(scope => gates.get(scope.id) ?? []).sort((left, right) =>
 			Math.min(...left.map(entry => entry.sentAt)) - Math.min(...right.map(entry => entry.sentAt)));
@@ -160,7 +162,17 @@ export async function confirmHistoricalOrdinaryReadbacks(
 			"receiver history does not corroborate the completed outer gate");
 		if (window.requiresRedeemRejection)
 			assert(later.at(-1)?.some(entry => entry.status === 403), "receiver history does not corroborate the terminal redemption rejection");
+		const [terminal] = later;
+		if (groups.length === 2 && terminal!.every(entry => entry.status !== 200 || !entry.completed)) {
+			bounds.set(window.run, {
+				firstSent: Math.min(...outer!.map(entry => entry.sentAt)),
+				firstFinished: Math.max(...outer!.map(entry => entry.finishedAt)),
+				finalSent: Math.min(...terminal!.map(entry => entry.sentAt)),
+				finalFinished: Math.max(...terminal!.map(entry => entry.finishedAt)),
+			});
+		}
 	}
-	return [submissions, decisions, operations].map(rows => [...rows].sort((left, right) => left.request.localeCompare(right.request) ||
+	const originals = [submissions, decisions, operations].map(rows => [...rows].sort((left, right) => left.request.localeCompare(right.request) ||
 		String(left.id ?? "").localeCompare(String(right.id ?? ""))));
+	return { originals, bounds };
 }

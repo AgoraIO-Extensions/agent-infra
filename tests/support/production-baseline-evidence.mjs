@@ -1,3 +1,8 @@
+import {
+	baselineDigest,
+	historicalResultWriteBoundary,
+} from "../../deploy/ack/production-baseline-confirmation.ts";
+
 const actor =
 	"repo:AgoraIO-Extensions@110235789/agent-infra@1316991471:environment:production";
 const uid = "83ea6d01-a9b0-4b16-bbbb-ac33927f5cb1";
@@ -21,9 +26,9 @@ const snapshot = {
 };
 const historical = [
 	[49325066018, "2026-12-14T16:36:00Z"],
-	[49489674128, "2026-12-15T07:47:00Z"],
-	[49535013176, "2026-12-15T12:11:50Z"],
-	[49666752955, "2026-12-15T22:54:00Z"],
+	[49489674128, "2026-12-15T07:49:00Z"],
+	[49535013176, "2026-12-15T12:16:00Z"],
+	[49666752955, "2026-12-15T22:58:00Z"],
 ];
 function audit(
 	run,
@@ -62,39 +67,70 @@ function audit(
 		},
 	};
 }
+const gateTimes = new Map(
+	historical.slice(1).map(([run, log]) => [run, Date.parse(log) - 60_000]),
+);
+const gateBounds = new Map(
+	[...gateTimes].map(([run, start]) => [
+		run,
+		{
+			firstSent: start + 1_000,
+			firstFinished: start + 10_000,
+			finalSent: start + 21_000,
+			finalFinished: start + 30_000,
+		},
+	]),
+);
+const resultName = "production-preflight-results";
+const resultNamespace = "agent-infra-deployer";
+const resultRequest = (run, id, time, options) => {
+	const record = audit(run, id, resultName, resultNamespace, time, options);
+	delete record.objectRef.uid;
+	delete record.objectRef.resourceVersion;
+	const status = record.responseStatus.code;
+	if (record.stage === "ResponseComplete" && status === 200)
+		record.objectResponse = {
+			name: resultName,
+			namespace: resultNamespace,
+			uid,
+			resourceVersion: options?.version ?? snapshot.results.version,
+		};
+	return record;
+};
 const evidence = () =>
 	historical
-		.flatMap(([run, when], index) => [
-			audit(
+		.flatMap(([run, when], index) => {
+			const log = audit(
 				run,
 				index * 3,
 				`deploy-log-${run}-1-apply`,
 				"agent-infra-deploy-logs",
 				when,
-			),
-			...(index === 0
-				? [
-						audit(run, 1, snapshot.helm.name, "agent-infra", when, {
-							code: 201,
-							verb: "create",
-						}),
-						audit(run, 2, snapshot.helm.name, "agent-infra", when, {
-							version: "300",
-						}),
-					]
-				: index === 1
-					? []
-					: [
-							audit(
-								run,
-								index * 3 + 1,
-								"production-preflight-results",
-								"agent-infra-deployer",
-								when,
-								{ version: index === 3 ? "400" : "250" },
-							),
-						]),
-		])
+			);
+			if (index === 0)
+				return [
+					log,
+					audit(run, 1, snapshot.helm.name, "agent-infra", when, {
+						code: 201,
+						verb: "create",
+					}),
+					audit(run, 2, snapshot.helm.name, "agent-infra", when, {
+						version: "300",
+					}),
+				];
+			const time = (second) =>
+				new Date(gateTimes.get(run) + second * 1000).toISOString();
+			return [
+				log,
+				resultRequest(run, 100 + index * 10, time(-10), { verb: "get" }),
+				resultRequest(run, 101 + index * 10, time(13), { verb: "get" }),
+			];
+		})
+		.concat(
+			resultRequest(historical[0][0], 4, "2026-12-14T16:40:00Z", {
+				verb: "patch",
+			}),
+		)
 		.concat(
 			["kube-system", "agent-infra"].map((name, index) => {
 				const event = audit(
@@ -111,20 +147,37 @@ const evidence = () =>
 				return event;
 			}),
 		);
+const originalLogs = {
+	49325066018: "$ deploy.sh prod deploy\n$ deploy.sh prod verify\n",
+	49489674128:
+		"$ deploy.sh prod diff\n$ deploy.sh prod gate\n$ deploy.sh prod gate\nDEPLOY_ORDINARY_READBACK_UNAVAILABLE\n",
+	49535013176:
+		"$ deploy.sh prod diff\n$ deploy.sh prod gate\n$ deploy.sh prod deploy\nORDINARY_READBACK_REDEEM_HTTP 403\n",
+	49666752955:
+		"$ deploy.sh prod diff\n$ deploy.sh prod gate\n$ deploy.sh prod deploy\nORDINARY_READBACK_REDEEM_HTTP 403\n",
+};
 const sources = new Map(
 	historical.map(([run]) => [
 		run,
 		{
 			uid,
 			namespace: "agent-infra-deploy-logs",
-			...(run === historical[0][0]
-				? {}
-				: {
-						results:
-							run === 49489674128 ? "not-submitted" : "may-have-submitted",
-					}),
+			digest: baselineDigest(originalLogs[run]),
+			results: historicalResultWriteBoundary(run, originalLogs[run]),
 		},
 	]),
 );
 
-export { audit, baseline, digest, evidence, snapshot, sources, uid };
+export {
+	audit,
+	baseline,
+	digest,
+	evidence,
+	gateBounds,
+	gateTimes,
+	originalLogs,
+	resultRequest,
+	snapshot,
+	sources,
+	uid,
+};

@@ -13,6 +13,7 @@ export type AuditEvent = {
 	responseStatus?: { code: number };
 	objectRef?: { resource: string; namespace?: string; name?: string; uid?: string; resourceVersion?: string };
 	installationId?: string;
+	objectResponse?: { name: string; namespace: string; uid: string; resourceVersion: string };
 };
 
 const maxPages = 100;
@@ -50,6 +51,15 @@ function parseAuditEvent(row: any): AuditEvent {
 	const decode = (value: any) => typeof value === "string" && value.startsWith("{") ? JSON.parse(value) : value;
 	const record = decode(row?.content) ?? row;
 	const objectRef = decode(record.objectRef);
+	// Kubernetes builds GET objectRef from routing. The committed/read version
+	// comes from the server response metadata when the original audit retained it.
+	const resultMetadata = record.stage === "ResponseComplete" && objectRef?.resource === "secrets" &&
+		objectRef.namespace === "agent-infra-deployer" && objectRef.name === "production-preflight-results" &&
+		["get", "patch"].includes(record.verb) ? decode(record.responseObject)?.metadata : undefined;
+	const objectResponse = resultMetadata && {
+		name: resultMetadata.name, namespace: resultMetadata.namespace,
+		uid: resultMetadata.uid, resourceVersion: resultMetadata.resourceVersion,
+	};
 	const installationId = objectRef?.resource === "namespaces" && objectRef.name === "agent-infra"
 		? decode(record.responseObject)?.metadata?.labels?.["agent-infra.agora.io/bootstrap-id"]
 		: undefined;
@@ -57,7 +67,7 @@ function parseAuditEvent(row: any): AuditEvent {
 		auditID: record.auditID, stage: record.stage, verb: record.verb, requestURI: record.requestURI,
 		user: decode(record.user), impersonatedUser: decode(record.impersonatedUser),
 		requestReceivedTimestamp: record.requestReceivedTimestamp, stageTimestamp: record.stageTimestamp,
-		responseStatus: decode(record.responseStatus), objectRef, installationId,
+		responseStatus: decode(record.responseStatus), objectRef, installationId, ...(objectResponse && { objectResponse }),
 	};
 	assert(typeof value.auditID === "string" && value.auditID && typeof value.stage === "string" &&
 		typeof value.requestURI === "string" && typeof value.verb === "string" && typeof value.user?.username === "string" &&
@@ -98,7 +108,7 @@ export function readProductionBaselineAudit(query: CloudQuery, target: AuditTarg
 	const seen = new Set<string>();
 	for (let page = 0; page < maxPages; page++) {
 		const response = query(["sls", "get-logs-v2", ...location, "--from", String(lower), "--to", String(upper),
-			"--query", `((${scope}) and (verb: create or verb: update or verb: patch or verb: delete or verb: deletecollection)) or ((objectRef.resource: namespaces or objectRef.name: production-secret-baseline or requestURI: "production-secret-baseline") and verb: get)`,
+			"--query", `((${scope}) and (verb: create or verb: update or verb: patch or verb: delete or verb: deletecollection)) or ((objectRef.resource: namespaces or objectRef.name: production-secret-baseline or requestURI: "production-secret-baseline" or objectRef.name: production-preflight-results or requestURI: "production-preflight-results") and verb: get)`,
 			"--line", "100", "--offset", String(page * 100), "--reverse", "false"]);
 		assert(response?.meta?.progress === "Complete" && Array.isArray(response.data) &&
 			response.meta.count === response.data.length && response.data.length <= 100, "ACK audit query incomplete");

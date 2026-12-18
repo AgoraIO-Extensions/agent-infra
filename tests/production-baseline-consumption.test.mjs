@@ -9,8 +9,8 @@ import { confirmHistoricalOrdinaryReadbacks } from "../deploy/ack/historical-ord
 import {
 	baselineDigest,
 	historicalResultWriteBoundary,
-	proveHistoricalBaseline,
 	readBaselineConsumption,
+	proveHistoricalBaseline as validateHistoricalBaseline,
 } from "../deploy/ack/production-baseline-confirmation.ts";
 import { historicalApplySteps } from "../deploy/release/production-baseline-history.ts";
 import { ordinaryReadbackScopeNameV1 } from "../packages/contracts/src/pilot/ordinary-production-readback.ts";
@@ -20,6 +20,8 @@ import {
 	baseline,
 	digest,
 	evidence,
+	gateBounds,
+	resultRequest,
 	snapshot,
 	sources,
 	uid,
@@ -29,6 +31,9 @@ import {
 	historicalRedemptionFixture,
 	syntheticHistoricalScopes,
 } from "./support/production-baseline-redemptions.mjs";
+
+const proveHistoricalBaseline = (events, live, logs) =>
+	validateHistoricalBaseline(events, live, logs, gateBounds);
 
 test("historical proof rejects missing anchor, wrong namespace, inconsistent target and unresolved descendant requests", () => {
 	for (const alter of [
@@ -136,7 +141,49 @@ test("historical proof rejects missing anchor, wrong namespace, inconsistent tar
 	}
 });
 
-test("the named historical evidence binds the actual Helm object and all three result-store attempts", () => {
+test("the frozen result history rejects every extra PATCH before consumption", () => {
+	const runs = [
+		[49489674128, "2026-12-15T07:48:14Z"],
+		[49535013176, "2026-12-15T12:15:14Z"],
+		[49666752955, "2026-12-15T22:57:14Z"],
+	];
+	const cases = [
+		...Array.from({ length: 8 }, (_, mask) =>
+			[2, 1, 0].map((bit) => (mask & (1 << bit) ? 200 : 0)),
+		),
+		...[200, 409, 422].flatMap((left) =>
+			[200, 409, 422].map((right) => [0, left, right]),
+		),
+	];
+	for (const statuses of cases) {
+		const observations = evidence();
+		const live = structuredClone(snapshot);
+		for (const [index, [run, time]] of runs.entries()) {
+			const code = statuses[index];
+			if (!code) continue;
+			if (code === 200) live.results.version = String(401 + index);
+			observations.push(
+				resultRequest(run, 200 + index, time, {
+					code,
+					version: live.results.version,
+				}),
+			);
+		}
+		if (statuses.every((code) => !code))
+			assert.match(
+				proveHistoricalBaseline(observations, live, sources),
+				/^[a-f0-9]{64}$/u,
+			);
+		else
+			assert.throws(
+				() => proveHistoricalBaseline(observations, live, sources),
+				undefined,
+				statuses.join("/"),
+			);
+	}
+});
+
+test("the named historical evidence binds the actual Helm object and all three result-store readbacks", () => {
 	assert.match(
 		proveHistoricalBaseline(evidence(), snapshot, sources),
 		/^[a-f0-9]{64}$/u,
@@ -157,7 +204,7 @@ test("the named historical evidence binds the actual Helm object and all three r
 				{ ...snapshot, results: { ...snapshot.results, version: "401" } },
 				sources,
 			),
-		/last confirmed terminal write/u,
+		/anchored object and version|last confirmed terminal write/u,
 	);
 	assert.throws(
 		() =>
@@ -169,18 +216,42 @@ test("the named historical evidence binds the actual Helm object and all three r
 		/already exists/u,
 	);
 	for (const mutate of [
-		(events) => events.splice(4, 1),
-		(events) => (events[4].stage = "RequestReceived"),
 		(events) =>
-			(events[4].user.extra["agent-infra.agora.io/github-run-id"] = [
-				"some-other-run",
-			]),
-		(events) => (events[4].stageTimestamp = "2026-12-16T05:00:00Z"),
+			events.splice(
+				events.findIndex((event) => event.auditID === "event-111"),
+				1,
+			),
+		(events) =>
+			(events.find((event) => event.auditID === "event-121").stage =
+				"RequestReceived"),
+		(events) =>
+			(events.find((event) => event.auditID === "event-121").user.extra[
+				"agent-infra.agora.io/github-run-id"
+			] = ["some-other-run"]),
+		(events) =>
+			(events.find((event) => event.auditID === "event-121").stageTimestamp =
+				"2026-12-16T05:00:00Z"),
 	]) {
 		const events = evidence();
 		mutate(events);
 		assert.throws(() => proveHistoricalBaseline(events, snapshot, sources));
 	}
+});
+
+test("a successful result from a second audit request cannot identify the original terminal anchor", () => {
+	const observations = evidence();
+	const finish = resultRequest(49325066018, 140, "2026-12-14T16:41:00Z");
+	assert.throws(
+		() => proveHistoricalBaseline([...observations, finish], snapshot, sources),
+		/last confirmed terminal write/u,
+	);
+	const earlier = resultRequest(49325066018, 141, "2026-12-14T16:39:00Z", {
+		version: "399",
+	});
+	assert.match(
+		proveHistoricalBaseline([...observations, earlier], snapshot, sources),
+		/^[a-f0-9]{64}$/u,
+	);
 });
 
 test("an unrelated writer's accepted migration Job after the last old Apply has no closed database outcome", () => {
@@ -290,7 +361,7 @@ test("replacing the reception time of the same original request changes the proo
 			event.objectRef.name === "production-preflight-results" &&
 			event.user.extra?.["agent-infra.agora.io/github-run-id"]?.[0] ===
 				"49535013176",
-	).requestReceivedTimestamp = "2026-12-15T12:11:49Z";
+	).requestReceivedTimestamp = "2026-12-15T12:14:49Z";
 	assert.notEqual(proveHistoricalBaseline(events, snapshot, sources), earlier);
 });
 
@@ -307,7 +378,7 @@ test("a result PATCH contradicts the first failed outer gate and cannot be used 
 	);
 	assert.throws(
 		() => proveHistoricalBaseline(events, snapshot, sources),
-		/contradicts the failed outer gate/u,
+		/historical preflight result mutation/u,
 	);
 });
 
@@ -316,7 +387,7 @@ test("an accepted redemption after a reported 403 leaves the old execution unres
 		"$ deploy.sh prod diff\n$ deploy.sh prod gate\n$ deploy.sh prod deploy\nORDINARY_READBACK_REDEEM_HTTP 403\n";
 	assert.equal(
 		historicalResultWriteBoundary(49535013176, rejected),
-		"may-have-submitted",
+		"failed-deploy",
 	);
 	assert.throws(
 		() =>
@@ -710,7 +781,7 @@ test("receiver decisions and downstream completion must independently match ever
 		archives,
 		snapshot.installationId,
 	);
-	assert.equal((await read(original)).length, 3);
+	assert.equal((await read(original)).originals.length, 3);
 	for (const changedCandidate of [
 		{ sourceSha: "8".repeat(40) },
 		{ version: "v0.1.99" },
@@ -835,7 +906,10 @@ test("receiver decisions and downstream completion must independently match ever
 		});
 	}
 
-	assert.equal((await read(receiver200WithUnknownDirectory)).length, 3);
+	assert.equal(
+		(await read(receiver200WithUnknownDirectory)).originals.length,
+		3,
+	);
 	const altered = (change) => {
 		const clone = structuredClone(receiver200WithUnknownDirectory);
 		const decision = clone.decisions.find(
@@ -932,7 +1006,7 @@ test("receiver decisions and downstream completion must independently match ever
 		operation("platform").finishedAt = "2026-12-15T12:20:25.900Z";
 		clone.operations.reverse();
 	});
-	assert.equal((await read(precise)).length, 3);
+	assert.equal((await read(precise)).originals.length, 3);
 	const retry = altered(({ clone, decision }) => {
 		const request = "redeem-wrong-pod";
 		const pod = "other-receiver-pod";

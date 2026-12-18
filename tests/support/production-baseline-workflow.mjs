@@ -12,7 +12,9 @@ import {
 } from "./production-baseline-actions.mjs";
 import {
 	evidence,
+	gateTimes,
 	snapshot as initialSnapshot,
+	resultRequest,
 	sources,
 	uid,
 } from "./production-baseline-evidence.mjs";
@@ -387,10 +389,12 @@ for (const [invalid, message] of [
 			...common,
 			readAudit: () => {
 				const observation = common.readAudit();
-				const earlierPatch = observation.events.find(
-					(event) => event.objectRef.name === "production-preflight-results",
+				const resultRead = observation.events.find(
+					(event) =>
+						event.verb === "get" &&
+						event.objectRef.name === "production-preflight-results",
 				);
-				earlierPatch.responseStatus.code = 409;
+				resultRead.requestReceivedTimestamp = "2026-12-15T07:47:49Z";
 				return observation;
 			},
 		},
@@ -459,6 +463,98 @@ for (const [invalid, message] of [
 		).length,
 		0,
 	);
+}
+const historicalRuns = [...gateTimes.keys()];
+const resultCases = [
+	...Array.from({ length: 7 }, (_, index) =>
+		[2, 1, 0].map((bit) => ((index + 1) & (1 << bit) ? 200 : 0)),
+	),
+	...[200, 409, 422].flatMap((left) =>
+		[200, 409, 422].map((right) => [0, left, right]),
+	),
+];
+for (const cases of resultCases) {
+	await assert.rejects(
+		runProtectedBaselineConfirmation({
+			...common,
+			phase: "apply",
+			plan,
+			receipt: receipt("apply"),
+			readAudit: () => {
+				const observation = common.readAudit();
+				for (const [index, code] of cases.entries()) {
+					if (code)
+						observation.events.push(
+							resultRequest(
+								historicalRuns[index],
+								200 + index,
+								new Date(
+									gateTimes.get(historicalRuns[index]) + 14_000,
+								).toISOString(),
+								{ code },
+							),
+						);
+				}
+				return observation;
+			},
+		}),
+		/historical preflight result mutation|additional write/u,
+	);
+	assert.equal(existsSync(join(root, "patch-submissions")), false);
+	assert.equal(object().marker, undefined);
+}
+for (const mutate of [
+	(events) =>
+		events.splice(
+			events.findIndex((event) => event.auditID === "event-111"),
+			1,
+		),
+	(events) => {
+		events.find((event) => event.auditID === "event-111").requestURI +=
+			"?resourceVersion=0";
+	},
+	(events) => {
+		delete events.find((event) => event.auditID === "event-111").objectResponse;
+	},
+	(events) => {
+		events.find(
+			(event) => event.auditID === "event-111",
+		).objectResponse.resourceVersion = "401";
+	},
+	(events) => {
+		events.find((event) => event.auditID === "event-111").objectResponse.uid =
+			"another-uid";
+	},
+	(events) => {
+		events.find((event) => event.auditID === "event-111").stage =
+			"RequestReceived";
+	},
+	(events) => {
+		const later = events.find((event) => event.auditID === "event-111");
+		later.requestReceivedTimestamp = later.stageTimestamp =
+			"2026-12-15T07:47:52Z";
+	},
+	(events) => {
+		const later = events.find((event) => event.auditID === "event-111");
+		later.user.extra["agent-infra.agora.io/github-run-id"] = ["49666752955"];
+	},
+]) {
+	await assert.rejects(
+		runProtectedBaselineConfirmation({
+			...common,
+			phase: "apply",
+			plan,
+			receipt: receipt("apply"),
+			readAudit: () => {
+				const observation = common.readAudit();
+				mutate(observation.events);
+				return observation;
+			},
+		}),
+		/historical receipt lookup|historical preflight result read|preflight preparation and publication/u,
+	);
+	assert.equal(existsSync(join(root, "patch-submissions")), false);
+	assert.equal(object().marker, undefined);
 }
 const apply = receipt("apply");
 const postClaimDrift = process.env.BASELINE_TEST_POST_CLAIM_DRIFT;

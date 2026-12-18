@@ -3079,7 +3079,8 @@ function historicalApplyLogs(context: Context) {
 		if (object.metadata?.name !== name || object.metadata.namespace !== namespace ||
 			typeof object.metadata.uid !== "string")
 			throw new Error("the original protected Apply log does not prove the pre-deploy gate boundary");
-		originals.set(run, { uid: object.metadata.uid, namespace, results: historicalResultWriteBoundary(run, output) });
+		originals.set(run, { uid: object.metadata.uid, namespace, digest: baselineDigest(output),
+			results: historicalResultWriteBoundary(run, output) });
 	}
 	return originals;
 }
