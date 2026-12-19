@@ -1723,7 +1723,16 @@ export function wakeups(
 			issues.set(session, [...(issues.get(session) ?? []), issue]);
 		}
 		for (const [session, waited] of issues) {
-			const id = `${session}|${record.key}|${record.updatedAt}`;
+			const registration =
+				record.wait?.kind === "event" && !record.resolutionEvent
+					? record.eventResolution?.registration
+					: undefined;
+			const id = [
+				session,
+				record.key,
+				...(registration ? [registration] : []),
+				record.updatedAt,
+			].join("|");
 			if (woken[id]) continue;
 			const conclusion = String(record.conclusion ?? "").slice(0, 200);
 			due.push({
@@ -1752,7 +1761,17 @@ function resolutionNotices(blockers, options) {
 	const records = new Map(blockers.map((record) => [record.key, record]));
 	const notices = new Map();
 	for (const item of wakeups(blockers, options)) {
-		const event = records.get(item.key).resolutionEvent;
+		const record = records.get(item.key);
+		const event = record.resolutionEvent;
+		// Skip new delivery to the session that resolved this event. Keep an
+		// already unread notice live through the normal reconciliation.
+		if (
+			options.fresh &&
+			!event &&
+			record.wait?.kind === "event" &&
+			record.eventResolution?.session === item.session
+		)
+			continue;
 		if (event) {
 			item.issues = item.issues.filter(
 				(issue) =>
