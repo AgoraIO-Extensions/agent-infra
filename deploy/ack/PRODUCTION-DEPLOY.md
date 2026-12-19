@@ -94,8 +94,13 @@ template、适用的 placement 校验和镜像校验。
 公开回执只记录摘要、镜像检查结果和错误码，原始 Helm 输出进受保护日志。
 
 该路径仍调用锁定的部署仓库中的 `template-placement.mjs`、`standard-template-registry-gate.mjs` 和
-`image-registry.mjs`。标准模板 Registry 准入和缓存容量匹配沿用已校验 App 源。历史 chart 的独立 diff 仍走私有入口，
-预检未就绪则仍走私有 pending gate。
+`image-registry.mjs`。标准模板 Registry 准入和缓存容量匹配沿用已校验 App 源。
+
+预检判定未就绪且已经选中正式契约时，派单执行器运行只读 pending gate。该分支同样复查集群 UID、分址历史和安装，
+保护已由 release 服务的生产域名。它使用校验后的四层 values 生成 pending 清单，经既有镜像门禁后检查候选与 Helm 原子恢复
+revision 的网络要求。最后从锁定部署仓库的 `deploy-gate.mjs` 读取当前 revision 和原门禁结果。
+`networkpolicy-gate.mjs` 及专用身份与普通 scoped 读回使用的文件描述符沿用原边界。正式 UID 命令非零时在查历史前停止。
+历史 chart 的独立 diff 沿用私有入口，包括相应的 pending gate。
 
 ## Worker 网络策略预检
 
