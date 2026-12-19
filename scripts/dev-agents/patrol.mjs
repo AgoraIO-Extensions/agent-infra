@@ -12,7 +12,7 @@
 // never triggers deploys.
 
 import { execFileSync, spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
 	existsSync,
 	mkdirSync,
@@ -70,12 +70,14 @@ import {
 	moveNotices,
 	NOTIFY_TTL_HOURS,
 	noticeSessions,
+	patrolHumanOccurrencesPath,
 	peekNotices,
 	positiveNumber,
 	productionBlockerCanResolve,
 	readEventChecks,
 	readLeases,
 	readOwners,
+	readPatrolHumanOccurrences,
 	reconcileDeliveryNotice,
 	reconcileOwners,
 	sessionBlocked,
@@ -1466,6 +1468,7 @@ export function deliver(
 	// When each external party's task first reached the user (#5347).
 	const asksPath = join(folder, "asks.json");
 	const asks = readJson(asksPath, {});
+	const occurrencesPath = patrolHumanOccurrencesPath(dir);
 	// A PR blocker used to have its own finding; what was delivered under it
 	// and under the PR scan counts for the PR's one finding, in its terms: the
 	// diagnosis' conflict and behind are the finding's `base`.
@@ -1478,7 +1481,7 @@ export function deliver(
 	}
 	const seen = new Set();
 	const notices = [];
-	const human = [];
+	const observedHuman = [];
 	for (const finding of findings) {
 		for (const session of finding.sessions ?? []) {
 			const id = `${session}|${finding.key}`;
@@ -1489,8 +1492,34 @@ export function deliver(
 		if (finding.human) {
 			const id = `human|${finding.key}`;
 			seen.add(id);
-			if (sent[id] !== finding.state) human.push({ finding, id });
+			observedHuman.push({ finding, id });
 		}
+	}
+	const occurred = readPatrolHumanOccurrences(dir);
+	let occurrencesChanged = false;
+	const human = [];
+	for (const item of observedHuman) {
+		const { id, finding } = item;
+		const state = createHash("sha256")
+			.update(String(finding.state))
+			.digest("hex");
+		const previous = occurred[id];
+		const sameOccurrence = previous?.state === state;
+		const legacySent = sent[id] === finding.state;
+		// The old sent file can seed a receipt during migration. After an
+		// observed transition, the new occurrence must earn its own receipt.
+		const delivered = sameOccurrence
+			? (previous.delivered ?? legacySent)
+			: !previous && legacySent;
+		if (!delivered) human.push(item);
+		if (dryRun || (sameOccurrence && previous.delivered !== undefined))
+			continue;
+		occurred[id] = {
+			state,
+			id: sameOccurrence ? previous.id : randomUUID(),
+			delivered,
+		};
+		occurrencesChanged = true;
 	}
 	const result = {
 		notices: notices.map((item) => ({
@@ -1555,6 +1584,24 @@ export function deliver(
 			);
 		}
 	}
+	const done = new Set(evaluated);
+	const pending = new Set(unsettled);
+	const disappeared = (id) => {
+		const key = id.slice(id.indexOf("|") + 1);
+		return !seen.has(id) && done.has(scopeOf(key)) && !pending.has(key);
+	};
+	for (const id of Object.keys(occurred)) {
+		if (!disappeared(id)) continue;
+		delete occurred[id];
+		occurrencesChanged = true;
+	}
+	if (occurrencesChanged) {
+		// A failed call can still leave a notice for the local hook. Persist
+		// the occurrence before calling the notifier so that a retry can
+		// recognize it, even if the human has already seen the notice.
+		mkdirSync(folder, { recursive: true, mode: 0o700 });
+		writeJson(occurrencesPath, occurred);
+	}
 	if (human.length > 0) {
 		if (!notify) result.humanError = "没有配置 --notify，未发送";
 		else {
@@ -1566,19 +1613,15 @@ export function deliver(
 			if (outcome === true) {
 				result.humanSent = true;
 				for (const item of human) {
+					occurred[item.id].delivered = true;
 					sent[item.id] = item.finding.state;
 					if (item.finding.firstDelivery) asks[item.finding.key] = utcNow(now);
 				}
+				writeJson(occurrencesPath, occurred);
 			} else result.humanError = String(outcome);
 		}
 	}
-	const done = new Set(evaluated);
-	const pending = new Set(unsettled);
-	for (const id of Object.keys(sent)) {
-		const key = id.slice(id.indexOf("|") + 1);
-		if (!seen.has(id) && done.has(scopeOf(key)) && !pending.has(key))
-			delete sent[id];
-	}
+	for (const id of Object.keys(sent)) if (disappeared(id)) delete sent[id];
 	// Tasks no longer open forget when they reached the user.
 	if (done.has("asks"))
 		for (const key of Object.keys(asks))
