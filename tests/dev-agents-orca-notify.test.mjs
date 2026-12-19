@@ -948,3 +948,82 @@ test("a fixed receipt from the previous notifier suppresses the same stable acti
 	assert.deepEqual(f.inbox(), []);
 	assert.deepEqual(f.sent, []);
 });
+
+function wakePatrol(f) {
+	return (waiting, { dryRun = false } = {}) => {
+		const snapshot =
+			waiting === undefined
+				? {}
+				: {
+						codexWake: {
+							waiting: waiting.map((session) => ({
+								session,
+								at: "2026-12-19T08:00:00Z",
+							})),
+						},
+					};
+		return patrol(patrolEvaluate(snapshot), {
+			dir: f.dir,
+			dryRun,
+			notify(body) {
+				try {
+					deliver(body, f.opt);
+					return true;
+				} catch (error) {
+					return error.message;
+				}
+			},
+		});
+	};
+}
+
+const waitingA = "44444444-4444-4444-8444-444444444444";
+const waitingB = "55555555-5555-4555-8555-555555555555";
+
+test("a partially recovered patrol occurrence can notify when the same second session starts waiting again", async (t) => {
+	const f = fixture(t);
+	const round = wakePatrol(f);
+	const locate = f.opt.orca.locate;
+	assert.equal(round([waitingA]).humanSent, true);
+	assert.equal(f.sent.length, 1);
+	await f.hook("UserPromptSubmit", f.sent[0].prompt);
+
+	f.opt.orca.locate = () => null;
+	assert.equal(round([waitingA, waitingB]).humanSent, false);
+	const first = await f.hook("UserPromptSubmit", "查看本机通知");
+	assert.match(
+		first.hookSpecificOutput.additionalContext,
+		new RegExp(waitingB),
+	);
+	assert.deepEqual(f.inbox(), []);
+
+	f.opt.orca.locate = locate;
+	assert.deepEqual(round([waitingA]).human, []);
+	assert.equal(round([waitingA, waitingB]).humanSent, true);
+	assert.equal(f.sent.length, 2);
+	const again = await f.hook("UserPromptSubmit", f.sent[1].prompt);
+	assert.match(
+		again.hookSpecificOutput.additionalContext,
+		new RegExp(waitingB),
+	);
+	assert.deepEqual(round([waitingA, waitingB]).human, []);
+});
+
+test("unevaluated and dry-run patrol observations preserve an already consumed failure for the next retry", async (t) => {
+	const f = fixture(t);
+	const round = wakePatrol(f);
+	const locate = f.opt.orca.locate;
+	f.opt.orca.locate = () => null;
+	assert.equal(round([waitingA, waitingB]).humanSent, false);
+	await f.hook("UserPromptSubmit", "查看本机通知");
+	assert.deepEqual(f.inbox(), []);
+
+	f.opt.orca.locate = locate;
+	assert.deepEqual(round().human, []);
+	const preview = round([waitingA], { dryRun: true });
+	assert.deepEqual(preview.human, ["codex-wake"]);
+	assert.equal(preview.humanSent, false);
+	assert.equal(round([waitingA, waitingB]).humanSent, true);
+	assert.deepEqual(f.inbox(), []);
+	assert.deepEqual(f.sent, []);
+});

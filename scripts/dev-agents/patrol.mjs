@@ -1479,7 +1479,7 @@ export function deliver(
 	}
 	const seen = new Set();
 	const notices = [];
-	const human = [];
+	const observedHuman = [];
 	for (const finding of findings) {
 		for (const session of finding.sessions ?? []) {
 			const id = `${session}|${finding.key}`;
@@ -1490,9 +1490,12 @@ export function deliver(
 		if (finding.human) {
 			const id = `human|${finding.key}`;
 			seen.add(id);
-			if (sent[id] !== finding.state) human.push({ finding, id });
+			observedHuman.push({ finding, id });
 		}
 	}
+	const human = observedHuman.filter(
+		({ id, finding }) => sent[id] !== finding.state,
+	);
 	const result = {
 		notices: notices.map((item) => ({
 			session: item.session,
@@ -1569,15 +1572,15 @@ export function deliver(
 		delete occurrences[id];
 		occurrencesChanged = true;
 	}
-	if (notify) {
-		for (const { id, finding } of human) {
-			const state = createHash("sha256")
-				.update(String(finding.state))
-				.digest("hex");
-			if (occurrences[id]?.state === state) continue;
-			occurrences[id] = { state, id: randomUUID() };
-			occurrencesChanged = true;
-		}
+	// Even when the last successful delivery matches this observation, a
+	// different intervening state ends the occurrence that was being retried.
+	for (const { id, finding } of observedHuman) {
+		const state = createHash("sha256")
+			.update(String(finding.state))
+			.digest("hex");
+		if (occurrences[id]?.state === state) continue;
+		occurrences[id] = { state, id: randomUUID() };
+		occurrencesChanged = true;
 	}
 	if (occurrencesChanged) {
 		// A failed call can still leave a notice for the local hook. Persist

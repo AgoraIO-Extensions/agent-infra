@@ -111,8 +111,8 @@ implementer/merger subagent、无人值守修复或自动合并的通用 skill �
 `thread` 是原 Codex 线程 ID，`chatId` 是原 Orca 聊天 ID，`workspaceId` 是同一聊天绑定的
 本机 Git worktree 完整 ID。沿用现有状态目录、收件箱、唤醒标记和 `orca-mobile/action-receipts.json`。
 待核历史回执留在原处，只有来源再次提交时才处理当前内容。巡检在 `patrol/human-occurrences.json`
-记录当前事项的状态和出现编号。重试沿用该编号，已由 hook 读取的事项会静默。巡检确认事项消失后，
-再次出现会使用新编号。
+记录每轮实际观察到的事项状态和出现编号。重试沿用该编号，已由 hook 读取的事项会静默。巡检确认状态
+发生变化或事项消失后再出现时，会使用新编号。
 
 切换前，从稳定 checkout 运行 `scripts/dev-agents/orca-notify --check`。该检查只读，
 用退出码和路由说明当前配置是否可用。它只显示设备配对数量和推送注册数量。推送注册只能说明设备的
