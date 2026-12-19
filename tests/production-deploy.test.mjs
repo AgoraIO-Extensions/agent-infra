@@ -14745,6 +14745,317 @@ event("read gate");`,
 	}
 });
 
+function stubSelectedProductionReads(h, privateRoot) {
+	const bin = join(h.root, "bin");
+	const events = join(h.root, "ordinary-read-events");
+	const inject = (name, body) => {
+		const path = join(bin, name);
+		const original = existsSync(path)
+			? readFileSync(path, "utf8")
+			: `#!/usr/bin/env bash
+exec ${JSON.stringify(process.execPath)} "$@"`;
+		writeFileSync(
+			path,
+			original.replace(
+				"#!/usr/bin/env bash\n",
+				() => `#!/usr/bin/env bash\n${body}\n`,
+			),
+			{ mode: 0o755 },
+		);
+	};
+	inject(
+		"kubectl",
+		`
+if [[ "$DEPLOY_COMMAND" == deploy && "$1" == --kubeconfig ]]; then
+  [[ "$2" == "$KUBECONFIG" ]] || exit 98
+  if [[ "$*" == *"get namespace kube-system"* ]]; then
+    marker="$RUNNER_TEMP/formal-uid"
+    if [[ -f "$marker" ]]; then
+      echo uid >> ${JSON.stringify(events)}
+      if [[ "$TEST_ORDINARY_FAILURE" == uid ]]; then printf '%s' test-cluster; exit 7; fi
+    else
+      touch "$marker"
+    fi
+  elif [[ "$*" == *"get ingress -o json" ]]; then
+    echo ingress >> ${JSON.stringify(events)}
+    printf '%s' '{"items":[]}' ; exit 0
+  fi
+fi`,
+	);
+	inject(
+		"helm",
+		`
+if [[ "$DEPLOY_COMMAND" == deploy && "$1" == --kubeconfig ]]; then
+  [[ "$2" == "$KUBECONFIG" ]] || exit 98
+  case "$3" in
+    list) echo helm-list >> ${JSON.stringify(events)}; echo agent-infra; exit 0 ;;
+    history)
+      if [[ "$*" == *"--max 2147483647 "* ]]; then
+        echo atomic-history >> ${JSON.stringify(events)}
+        printf '%s' '[{"revision":112,"status":"deployed"},{"revision":113,"status":"failed"}]'; exit 0
+      fi
+      shift 2 ;;
+    get)
+      if [[ "$4" == manifest ]]; then
+        echo atomic-manifest >> ${JSON.stringify(events)}
+        printf '%s' 'synthetic atomic manifest'; exit 0
+      fi
+      echo current-values >> ${JSON.stringify(events)}
+      if [[ "$TEST_ORDINARY_FAILURE" == publication-values ]]; then exit 14; fi
+      printf '%s' '{}'; exit 0 ;;
+    plugin)
+      echo plugin-list >> ${JSON.stringify(events)}
+      case "$TEST_ORDINARY_FAILURE" in
+        list-empty) exit 7 ;;
+        list-diff) printf '%s' diff; exit 7 ;;
+      esac
+      echo diff; exit 0 ;;
+    diff)
+      echo plugin-diff >> ${JSON.stringify(events)}
+      echo 'agent-infra, agent-infra-api, Deployment (apps) has changed:'
+      exit 2 ;;
+    upgrade) echo dry-run >> ${JSON.stringify(events)}; exit 98 ;;
+  esac
+fi`,
+	);
+	inject(
+		"node",
+		`
+case "$1" in
+*/template-publication-deploy.ts)
+  echo plan-publication >> ${JSON.stringify(events)}
+  [[ "$4" == deploy && -f "$2" && -f "$3" && -f "$5" ]] || exit 96
+  if [[ "$TEST_ORDINARY_FAILURE" == publication-plan ]]; then exit 16; fi
+  if [[ "$TEST_ORDINARY_PUBLICATION" == 1 ]]; then echo '[{"id":"fixture"}]'; else echo '[]'; fi
+  exit 0 ;;
+*/template-publication-run.ts)
+  echo check-publication >> ${JSON.stringify(events)}
+  [[ "$2" == check && "$3" == "$KUBECONFIG" && "$4" == "${"$"}{EXPECT_HISTORY_NAMESPACE:-agent-infra}" && "$5" == '[{"id":"fixture"}]' && -f "$6" ]] || exit 96
+  if [[ "$TEST_ORDINARY_FAILURE" == publication-check ]]; then exit 17; fi
+  exit 0 ;;
+*/production-render-protocol.ts)
+  if [[ "$AGENT_INFRA_PRODUCTION_PHASE" == apply ]] || grep -q '^ready gate$' ${JSON.stringify(events)}; then
+  case "$TEST_5045_CONSUMPTION_DRIFT" in
+    both)
+      printf '{}' > "$AGENT_INFRA_PRODUCTION_VALUES_FILE"
+      : > "$AGENT_INFRA_PRODUCTION_MISSING_VALIDATIONS_FILE" ;;
+    missing) : > "$AGENT_INFRA_PRODUCTION_MISSING_VALIDATIONS_FILE" ;;
+    release) rm "$AGENT_INFRA_RELEASE_FILE" ;;
+  esac
+  fi
+  ${JSON.stringify(process.execPath)} "$@" || exit $?
+  cp "$2" ${JSON.stringify(join(h.root, "paired-diff-values.json"))}
+  cp "$3" ${JSON.stringify(join(h.root, "paired-diff-missing"))}
+  exit 0 ;;
+esac`,
+	);
+	const scripts = join(privateRoot, "scripts");
+	const trace = `import { appendFileSync, fstatSync, readFileSync, readSync, writeFileSync } from "node:fs";
+const event = value => appendFileSync(${JSON.stringify(events)}, value + "\\n");
+function artifact() {
+  if (process.env.ACTIONS_RUNTIME_TOKEN || process.env.ACTIONS_RESULTS_URL || process.env.ACTIONS_RUNTIME_URL) process.exit(8);
+  if (process.env.AGENT_INFRA_PRODUCTION_IDENTITY !== "service-account") return;
+  const info = fstatSync(3);
+  const bytes = Buffer.alloc(info.size);
+  if (!info.isFile() || info.nlink !== 0 || (info.mode & 0o777) !== 0o600 ||
+      readSync(3, bytes, 0, bytes.length, 0) !== bytes.length ||
+      JSON.parse(bytes.toString()).ACTIONS_RUNTIME_TOKEN !== "synthetic-ordinary-artifact") process.exit(7);
+}`;
+	writeFileSync(join(scripts, "template-placement.mjs"), "");
+	writeFileSync(
+		join(scripts, "image-registry.mjs"),
+		`${trace}
+event("image");
+writeFileSync(process.argv[7], ${JSON.stringify(JSON.stringify(imageCheck(false)))});`,
+	);
+	writeFileSync(
+		join(scripts, "networkpolicy-gate.mjs"),
+		`${trace}
+artifact();
+event("network " + process.env.ACK_NETWORK_MOUNTS_DIRECTION);`,
+	);
+	writeFileSync(
+		join(scripts, "deploy-gate.mjs"),
+		`${trace}
+artifact();
+const pending = process.argv.includes("--preflight-pending");
+event(pending ? "pending gate" : "ready gate");
+writeFileSync(process.argv.at(-1), JSON.stringify({
+  kind: "agent-infra-deploy-gate", currentRevision: 112, ordinaryReadback: 1,
+  approvalReasons: process.env.TEST_ORDINARY_APPROVAL ? ["active-executions"] : [],
+  rolls: ["api"], activeExecutions: process.env.TEST_ORDINARY_APPROVAL ? 1 : 0,
+  migrations: { platform: { pending: 0, databaseAhead: false } },
+}));`,
+	);
+	return {
+		inject,
+		gate: join(scripts, "deploy-gate.mjs"),
+		clear: () => {
+			writeFileSync(events, "");
+			rmSync(join(h.root, "temp/formal-uid"), { force: true });
+		},
+		events: () => readFileSync(events, "utf8").trimEnd().split("\n"),
+	};
+}
+
+test("#5067 ordinary ready gate and internal diff keep their Plan and Apply order", (t) => {
+	for (const [identity, history] of [
+		["", "agent-infra"],
+		["service-account", dedicatedHistory],
+	]) {
+		const h = harness({
+			liveVersion: "v1.2.3",
+			appSource: { productionRenderer: true },
+			helmHistoryNamespace: history,
+			ordinaryReadback: Boolean(identity),
+			logStorage: Boolean(identity),
+		});
+		t.after(h.cleanup);
+		const privateRoot = configureSelectedProductionRender(h);
+		const entry = join(privateRoot, "deploy.sh");
+		writeFileSync(
+			entry,
+			readFileSync(entry, "utf8").replace(
+				"#!/usr/bin/env bash\n",
+				() => `#!/usr/bin/env bash
+# agent-infra-production-values-contract: 1 verified-copy
+if [[ "$2" == gate || "$2" == diff || "$2" == deploy ]]; then exit 95; fi
+`,
+			),
+		);
+		writeFileSync(
+			join(privateRoot, "scripts/standard-template-registry-gate.mjs"),
+			"",
+		);
+		const scoped = join(h.baseline, "release-config", defaultSourceSha, "api");
+		mkdirSync(scoped, { recursive: true });
+		writeFileSync(join(scoped, "template-validation-codex.json"), "{}");
+		const observed = stubSelectedProductionReads(h, privateRoot);
+		const env = {
+			DEPLOY_COMMAND: "deploy",
+			PRODUCTION_DEPLOY_IDENTITY: identity,
+			EXPECT_HISTORY_NAMESPACE: history,
+			VERIFY_CHECK_ARTIFACT: "1",
+			ACTIONS_RESULTS_URL: "https://fixture.invalid",
+			ACTIONS_RUNTIME_TOKEN: "synthetic-ordinary-artifact",
+			TEST_ORDINARY_PUBLICATION: "1",
+			TEST_ORDINARY_APPROVAL: "1",
+		};
+		const readyGate = [
+			"uid",
+			"ingress",
+			"helm-list",
+			"atomic-history",
+			"atomic-manifest",
+			"network upgrade",
+			"network atomic-recovery",
+			"helm-list",
+			"current-values",
+			"plan-publication",
+			"check-publication",
+			"ready gate",
+		];
+		const diff = ["uid", "image", "plugin-list", "plugin-diff"];
+		observed.clear();
+		assert.equal(h.run("plan", env), 0, h.stderr());
+		assert.deepEqual(observed.events(), [...readyGate, ...diff]);
+		assert.deepEqual(h.receipt().changes, [
+			"Deployment/agent-infra-api changed",
+		]);
+		assert.deepEqual(h.receipt().approval.reasons, ["active-executions"]);
+		const artifact = h.uploadAdministratorPlan();
+		const identityOutput = h.output().match(/^release_identity=(.*)$/mu)?.[1];
+		assert.ok(identityOutput);
+		const apply = {
+			...env,
+			...deployApply,
+			...artifact,
+			PLANNED_RELEASE: identityOutput,
+			PLANNED_DEPLOY_IDENTITY: identity || "direct-oidc",
+			PLANNED_REASONS: "active-executions",
+		};
+		observed.clear();
+		assert.equal(h.run("apply", apply), 1, h.stderr());
+		assert.match(h.receipt().error, /^DEPLOY_APPROVAL_REQUIRED:/u);
+		assert.deepEqual(observed.events(), [...diff, ...readyGate]);
+		assert.equal(h.receipt().revisionAfter, 112);
+
+		for (const [failure, stage, end, exitCode] of [
+			["uid", "gate", "uid", 2],
+			["publication-values", "gate", "current-values", 14],
+			["publication-plan", "gate", "plan-publication", 16],
+			["publication-check", "gate", "check-publication", 2],
+			["list-empty", "diff", "plugin-list", 2],
+			["list-diff", "diff", "plugin-list", 2],
+		]) {
+			observed.clear();
+			assert.equal(
+				h.run("plan", { ...env, TEST_ORDINARY_FAILURE: failure }),
+				1,
+				h.stderr(),
+			);
+			assert.equal(observed.events().at(-1), end);
+			assert.equal(h.receipt().steps.at(-1).name, stage);
+			assert.equal(h.receipt().steps.at(-1).exitCode, exitCode);
+		}
+		if (!identity) {
+			const preflight = join(privateRoot, "scripts/template-preflight.mjs");
+			const status = readFileSync(preflight, "utf8");
+			writeFileSync(
+				preflight,
+				status.replace(
+					"console.log(JSON.stringify(status));",
+					"status.retained = false; console.log(JSON.stringify(status));",
+				),
+			);
+			const pendingGate = [
+				"uid",
+				"ingress",
+				"image",
+				"helm-list",
+				"atomic-history",
+				"atomic-manifest",
+				"network upgrade",
+				"network atomic-recovery",
+				"pending gate",
+			];
+			observed.clear();
+			assert.equal(h.run("plan", env), 0, h.stderr());
+			assert.equal(h.receipt().preflight, "required");
+			assert.deepEqual(observed.events(), pendingGate);
+			const pendingArtifact = h.uploadAdministratorPlan();
+			observed.clear();
+			assert.equal(
+				h.run("apply", { ...apply, ...pendingArtifact }),
+				1,
+				h.stderr(),
+			);
+			assert.match(h.receipt().error, /^DEPLOY_APPROVAL_REQUIRED:/u);
+			assert.deepEqual(observed.events(), pendingGate);
+			observed.clear();
+			assert.equal(
+				h.run("apply", {
+					...apply,
+					...pendingArtifact,
+					TEST_ORDINARY_FAILURE: "uid",
+				}),
+				1,
+				h.stderr(),
+			);
+			assert.deepEqual(observed.events(), ["uid"]);
+			assert.equal(h.receipt().revisionAfter, 112);
+			assert.deepEqual(h.receipt().steps.at(-1).errorCodes, [
+				"DEPLOY_DIFF_CLUSTER_UNVERIFIED",
+			]);
+		}
+		assert.deepEqual(h.calls(), []);
+		assert.doesNotMatch(
+			h.kubeCalls(),
+			/patch secret production-|create .*pod|--field-manager=secret-baseline/u,
+		);
+	}
+});
+
 test("#5045 production Plan passes the public selected render to cache and preflight", (t) => {
 	const h = harness({
 		liveVersion: "v1.2.3",
@@ -14779,37 +15090,15 @@ test("#5045 production Plan passes the public selected render to cache and prefl
 		);
 		assert.deepEqual(h.executorCalls(), []);
 	}
-	const source = original.replace(
-		"#!/usr/bin/env bash\n",
-		`#!/usr/bin/env bash
-# agent-infra-production-values-contract: 1 verified-copy
-if [[ "$2" == diff ]]; then
-  [[ "$AGENT_INFRA_PRODUCTION_VALUES_CONTRACT" == 1 ]] || exit 96
-  executor_dir=$(cd "$(dirname "$0")/../.." && pwd -P)
-  [[ "$AGENT_INFRA_RELEASE_FILE" == "$executor_dir/release.json" ]] || exit 96
-  [[ "$AGENT_INFRA_PRODUCTION_VALUES_FILE" == "$executor_dir"/production-render-??????/values.json ]] || exit 96
-  [[ -f "$AGENT_INFRA_PRODUCTION_VALUES_FILE" && -f "$AGENT_INFRA_PRODUCTION_MISSING_VALIDATIONS_FILE" ]] || exit 96
-  [[ "$(dirname "$AGENT_INFRA_PRODUCTION_VALUES_FILE")" == "$(dirname "$AGENT_INFRA_PRODUCTION_MISSING_VALIDATIONS_FILE")" ]] || exit 96
-  node -e 'const fs = require("node:fs"); for (const file of process.argv.slice(1)) {
-    const info = fs.lstatSync(file);
-    if (!info.isFile() || (info.mode & 0o777) !== 0o600) process.exit(96);
-  }' "$AGENT_INFRA_PRODUCTION_VALUES_FILE" "$AGENT_INFRA_PRODUCTION_MISSING_VALIDATIONS_FILE"
-  case "\${TEST_5045_CONSUMPTION_DRIFT:-}" in
-    both)
-      printf '{}' > "$AGENT_INFRA_PRODUCTION_VALUES_FILE"
-      : > "$AGENT_INFRA_PRODUCTION_MISSING_VALIDATIONS_FILE" ;;
-    missing) : > "$AGENT_INFRA_PRODUCTION_MISSING_VALIDATIONS_FILE" ;;
-    release) rm "$AGENT_INFRA_RELEASE_FILE" ;;
-  esac
-  work=$(mktemp -d ${JSON.stringify(join(h.root, "agent-infra-deploy.XXXXXX"))}) || exit 96
-  trap 'rm -rf "$work"' EXIT
-  node "$AGENT_INFRA_CHART_DIR/../production-render-protocol.ts" "$work/values.json" "$work/missing-validations" </dev/null 3<&- || exit $?
-  cp "$work/values.json" ${JSON.stringify(join(h.root, "paired-diff-values.json"))}
-  cp "$work/missing-validations" ${JSON.stringify(join(h.root, "paired-diff-missing"))}
-fi
-if [[ "$AGENT_INFRA_PRODUCTION_PHASE" == apply && "$2" == "\${TEST_5045_DRIFT_COMMAND:-}" && "\${TEST_5045_DRIFT_CHART:-}" == 1 ]]; then
-  printf '# fixture drift\n' >> "$AGENT_INFRA_CHART_DIR/Chart.yaml"
-elif [[ "$AGENT_INFRA_PRODUCTION_PHASE" == apply && "$2" == "\${TEST_5045_DRIFT_COMMAND:-}" ]]; then
+	writeFileSync(
+		deploy,
+		original.replace(
+			"#!/usr/bin/env bash\n",
+			"#!/usr/bin/env bash\n# agent-infra-production-values-contract: 1 verified-copy\n",
+		),
+	);
+	const observed = stubSelectedProductionReads(h, privateRoot);
+	const releaseDrift = `
   node -e '
     const fs = require("node:fs");
     const [file, observed] = process.argv.slice(1);
@@ -14826,10 +15115,24 @@ elif [[ "$AGENT_INFRA_PRODUCTION_PHASE" == apply && "$2" == "\${TEST_5045_DRIFT_
       fs.writeFileSync(observed, changed);
     }
   ' "$AGENT_INFRA_RELEASE_FILE" ${JSON.stringify(join(h.root, "apply-drift-release.json"))}
-fi
-`,
+`;
+	observed.inject(
+		"helm",
+		`
+if [[ "$AGENT_INFRA_PRODUCTION_PHASE" == apply && "$3" == diff && "$TEST_5045_DRIFT_COMMAND" == diff ]]; then
+  ${releaseDrift}
+fi`,
 	);
-	writeFileSync(deploy, source);
+	observed.inject(
+		"node",
+		`
+if [[ "$AGENT_INFRA_PRODUCTION_PHASE" == apply && "$1" == */deploy-gate.mjs && "$TEST_5045_DRIFT_COMMAND" == gate ]]; then
+  if [[ "$TEST_5045_DRIFT_CHART" == 1 ]]; then printf '# fixture drift\\n' >> "$AGENT_INFRA_CHART_DIR/Chart.yaml"
+  else ${releaseDrift}
+  fi
+fi`,
+	);
+
 	const scoped = join(h.baseline, "release-config", defaultSourceSha);
 	mkdirSync(join(scoped, "api"), { recursive: true });
 	writeFileSync(
@@ -15011,6 +15314,7 @@ fi
 		for (const drift of ["both", "missing", "release"]) {
 			const output = join(h.root, "paired-diff-values.json");
 			rmSync(output, { force: true });
+			observed.clear();
 			assert.equal(
 				h.run(phase, { ...env, TEST_5045_CONSUMPTION_DRIFT: drift }),
 				1,
@@ -15019,7 +15323,7 @@ fi
 				h.receipt().steps.find(({ name }) => name === "diff")?.errorCodes,
 				["DEPLOY_PRODUCTION_RENDER_INPUTS_CHANGED"],
 			);
-			assert.equal(existsSync(output), false);
+			assert.equal(h.receipt().changes, undefined);
 			assert.equal(writes(), before);
 		}
 	}
@@ -15068,12 +15372,19 @@ test("#5045 production Apply admits only the baseline's verified alias materiali
 				"// isolated Registry fixture\n",
 			);
 			const deployment = join(privateRoot, "deploy.sh");
-			const entry = readFileSync(deployment, "utf8").replace(
-				"#!/usr/bin/env bash\n",
-				() => `#!/usr/bin/env bash
-# agent-infra-production-values-contract: 1 verified-copy
-if [[ "$AGENT_INFRA_PRODUCTION_PHASE" == apply && "$2" == gate ]]; then
-  root=$(dirname "$0")
+			writeFileSync(
+				deployment,
+				readFileSync(deployment, "utf8").replace(
+					"#!/usr/bin/env bash\n",
+					"#!/usr/bin/env bash\n# agent-infra-production-values-contract: 1 verified-copy\n",
+				),
+			);
+			const observed = stubSelectedProductionReads(h, privateRoot);
+			observed.inject(
+				"node",
+				`
+if [[ "$AGENT_INFRA_PRODUCTION_PHASE" == apply && "$1" == */deploy-gate.mjs ]]; then
+  root=$(dirname "$1")/..
   secret="$root/.secrets/prod"
   alias="$secret/config/api/key"
   case "$TEST_5045_ALIAS_DRIFT" in
@@ -15085,7 +15396,6 @@ if [[ "$AGENT_INFRA_PRODUCTION_PHASE" == apply && "$2" == gate ]]; then
 fi
 `,
 			);
-			writeFileSync(deployment, entry);
 			assert(lstatSync(join(h.baseline, "config/api/key")).isSymbolicLink());
 			assert.equal(
 				h.run("plan", { DEPLOY_COMMAND: "deploy" }),

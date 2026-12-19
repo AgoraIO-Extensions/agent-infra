@@ -102,6 +102,12 @@ revision 的网络要求。最后从锁定部署仓库的 `deploy-gate.mjs` 读�
 `networkpolicy-gate.mjs` 及专用身份与普通 scoped 读回使用的文件描述符沿用原边界。正式 UID 命令非零时在查历史前停止。
 历史 chart 的独立 diff 沿用私有入口，包括相应的 pending gate。
 
+生产 `deploy` 选中同一正式契约后，在 Plan 和 Apply 的普通只读调用点也使用上述 guard 与渲染。
+已就绪的 gate 在候选与原子恢复网络检查后，从 Helm 读当前 values，调用派单提交的发布计划组件。
+发布计划非空时执行只读发布 `check`，然后由既有 gate 脚本返回当前 revision 和审批输入。
+pending gate 校验镜像回执，保持原发布抑制。内部 `diff` 沿用镜像回执和 Helm 插件比较。
+历史契约、历史回执或 Session 恢复的渲染、以及部署后复核仍由各自原入口处理。
+
 ## Worker 网络策略预检
 
 双准入下 Worker 镜像变化时，执行器按[工程 Spec §10.1](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#101-workload-形态)
