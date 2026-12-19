@@ -9,6 +9,7 @@ import { historicalMeasurementAttempts, measurementAdoptionTimes, preflightArchi
 import { pack, profileKey, snapshotAdoptionKeys, unpack, type ResultSnapshot } from "./preflight-results.ts";
 
 export type AuditTarget = { cluster: string; region: string };
+export const helmHistoryReadRoute = /^\/api\/v1\/namespaces\/(agent-infra|agent-infra-helm-history)\/secrets(?:\/(sh\.helm\.release\.v1\.agent-infra\.v(?:16[1-9]|17[0-6])))?$/u;
 export type HelmAuditRecord = {
 	name: string; namespace: string; uid?: string; resourceVersion?: string;
 	labelsSha256: string; status?: string; releaseSha256?: string; empty: boolean;
@@ -435,13 +436,15 @@ export function parseProductionBaselineAuditEvent(row: any): AuditEvent {
 
 // Kubernetes emits only the stages selected by the audit policy. Treat the
 // fields omitted from an early stage as unknown and check every retained stage.
-export function auditResponseComplete(group: AuditEvent[]) {
+export function auditResponseComplete(group: AuditEvent[], { helmMetadataReadback = false } = {}) {
 	const terminals = group.filter(event => event.stage === "ResponseComplete");
 	const [terminal] = terminals;
 	if (!terminal || terminals.length !== 1 || !Number.isInteger(terminal.responseStatus?.code)) return;
 	const fields = ["resource", "namespace", "name", "uid", "apiGroup", "apiVersion", "subresource"] as const;
 	const path = new URL(terminal.requestURI, "https://kubernetes.default.svc").pathname;
 	const secretPath = /^\/api\/v1\/namespaces\/([^/]+)\/secrets(?:\/([^/]+))?$/u.exec(path);
+	const helmRead = helmMetadataReadback && terminal.verb === "get" && terminal.responseStatus?.code === 200
+		? helmHistoryReadRoute.exec(path) : undefined;
 	const log = /^\/api\/v1\/namespaces\/(agent-infra-deploy-logs|agent-infra-deployer)\/secrets\/(deploy-log-\d+-\d+-(?:apply|plan))$/u.exec(path);
 	const deleted = terminal.stagingHistory?.preconditions ?? terminal.logDeletion;
 	const stages = ["RequestReceived", "ResponseStarted", "ResponseComplete"];
@@ -452,6 +455,12 @@ export function auditResponseComplete(group: AuditEvent[]) {
 		const finish = receiverTime(terminal.stageTimestamp);
 		const earlier = stages.slice(0, stages.indexOf(event.stage));
 		const ref = event.objectRef;
+		const response = event.objectResponse;
+		const helmFacts = event.stagingHistory?.responseFacts;
+		// An independently matched Helm GET may use metadata content negotiation.
+		const metadataOnly = helmRead?.[2] && response?.apiVersion === "meta.k8s.io/v1" && response.kind === "PartialObjectMetadata" &&
+			response.name === helmRead[2] && response.namespace === helmRead[1] && response.uid && response.resourceVersion &&
+			helmFacts && helmFacts.type === undefined && helmFacts.payloadSha256 === undefined && !event.stagingHistory?.response;
 		const logBodyAgrees = (body: SecretIdentity) => log && matches(body.name, log[2]) && matches(body.namespace, log[1]) &&
 			matches(body.apiVersion, "v1") && matches(body.kind, "Secret") && matches(body.type, "Opaque") &&
 			matches(body.label, "true") && matches(body.uid, terminal.objectResponse?.uid);
@@ -459,8 +468,8 @@ export function auditResponseComplete(group: AuditEvent[]) {
 			(ref?.resource && ref.resource !== "secrets") || (ref?.namespace && ref.namespace !== secretPath[1]) ||
 			(ref?.name && (secretPath[2] ? ref.name !== secretPath[2] : event.verb === "list")) || event.objectRef?.apiGroup ||
 			(event.objectRef?.apiVersion && event.objectRef.apiVersion !== "v1") || event.objectRef?.subresource ||
-			(event.objectResponse?.apiVersion && event.objectResponse.apiVersion !== "v1") ||
-			(event.objectResponse?.kind && event.objectResponse.kind !== "Secret"))) ||
+			(!metadataOnly && ((response?.apiVersion && response.apiVersion !== "v1") ||
+				(response?.kind && response.kind !== "Secret"))))) ||
 			!received || !time || !finish || received.start > time.start || time.start > finish.start ||
 			!group.every(stage => !earlier.includes(stage.stage) || (receiverTime(stage.stageTimestamp)?.start ?? finish.end) <= time.start) ||
 			event.requestReceivedTimestamp !== terminal.requestReceivedTimestamp ||

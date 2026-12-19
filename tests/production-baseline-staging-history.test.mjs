@@ -45,6 +45,80 @@ function appendRead(fixture, id, after, body) {
 	return read;
 }
 
+test("metadata-only Helm GET corroborates the named object without replacing its full readback", async (t) => {
+	const previous = { ...stagingRefreshApproval };
+	try {
+		const original = stagingFixture(snapshot);
+		pinStagingFixture(original.approval);
+		const baseline = stage(original);
+		const timestamp = "2026-12-17T06:18:16Z";
+		const authorityId = "staging-176-source-after";
+		const response = (fixture, id = authorityId) => ({
+			apiVersion: "meta.k8s.io/v1",
+			kind: "PartialObjectMetadata",
+			metadata: structuredClone(event(fixture, id).responseObject.metadata),
+		});
+		await t.test("same UID and resource version", () => {
+			const fixture = structuredClone(original);
+			const targetId = "staging-176-target-after";
+			appendRead(fixture, authorityId, timestamp, response(fixture));
+			appendRead(fixture, targetId, timestamp, response(fixture, targetId));
+			assert.equal(stage(fixture), baseline);
+		});
+		await t.test("different UID or resource version", () => {
+			for (const identity of [
+				{ uid: "71e513ae-6108-4d9a-ab8f-fdeca16f5ad5" },
+				{ resourceVersion: "701" },
+			]) {
+				const fixture = structuredClone(original);
+				const body = response(fixture);
+				Object.assign(body.metadata, identity);
+				appendRead(fixture, authorityId, timestamp, body);
+				assert.throws(
+					() => stage(fixture),
+					/object conflicts with its native readback/u,
+				);
+			}
+		});
+		await t.test(
+			"different mark on the same staged UID and resource version",
+			() => {
+				const fixture = structuredClone(original);
+				const id = "staging-176-target-after";
+				const body = response(fixture, id);
+				body.metadata.annotations["agent-infra.agora.io/helm-history-refresh"] =
+					"e".repeat(64);
+				appendRead(fixture, id, timestamp, body);
+				assert.throws(
+					() => stage(fixture),
+					/contradicts the same object version/u,
+				);
+			},
+		);
+		await t.test(
+			"keeps the approved full GET required and the audit ID unique",
+			() => {
+				const replaced = structuredClone(original);
+				event(replaced, authorityId).responseObject = response(replaced);
+				assert.throws(() => stage(replaced), /native observation unavailable/u);
+				const duplicate = structuredClone(original);
+				appendRead(
+					duplicate,
+					authorityId,
+					timestamp,
+					response(duplicate),
+				).auditID = authorityId;
+				assert.throws(
+					() => stage(duplicate),
+					/native observation unavailable/u,
+				);
+			},
+		);
+	} finally {
+		pinStagingFixture(previous);
+	}
+});
+
 test("native Helm inventory and replies corroborate presence, version, payload and completed deletion", async (t) => {
 	const previous = { ...stagingRefreshApproval };
 	try {

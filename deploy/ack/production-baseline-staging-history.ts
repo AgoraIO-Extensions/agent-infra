@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { receiverTime } from "./historical-ordinary-readback-records.ts";
-import { auditResponseComplete, helmFactsMatch, stagingWorkloadAuditCovered, type AuditEvent, type HelmAuditRecord } from "./production-baseline-audit.ts";
+import { auditResponseComplete, helmFactsMatch, helmHistoryReadRoute, stagingWorkloadAuditCovered, type AuditEvent, type HelmAuditRecord } from "./production-baseline-audit.ts";
 
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 const namespace = "agent-infra-helm-history";
@@ -40,7 +40,6 @@ export type StagingHistoryRecords = {
 
 const collection = `/api/v1/namespaces/${namespace}/secrets`;
 const route = (event: AuditEvent) => new URL(event.requestURI, "https://kubernetes.default.svc");
-const historyReadRoute = /^\/api\/v1\/namespaces\/(agent-infra|agent-infra-helm-history)\/secrets(?:\/(sh\.helm\.release\.v1\.agent-infra\.v(?:16[1-9]|17[0-6])))?$/u;
 
 function earlier(left: AuditEvent, right: AuditEvent) {
 	const ending = receiverTime(left.stageTimestamp);
@@ -67,7 +66,7 @@ function checkHelmObservations(events: AuditEvent[], states: Map<string, History
 		const group = groups.get(event.auditID) ?? [];
 		group.push(event);
 		groups.set(event.auditID, group);
-		if ((event.verb === "get" || event.verb === "list") && historyReadRoute.test(decodeURIComponent(route(event).pathname)))
+		if ((event.verb === "get" || event.verb === "list") && helmHistoryReadRoute.test(decodeURIComponent(route(event).pathname)))
 			relevant.add(event.auditID);
 	}
 	for (const id of relevant) {
@@ -75,10 +74,10 @@ function checkHelmObservations(events: AuditEvent[], states: Map<string, History
 		if (!group.some(event => event.stage === "ResponseComplete")) continue;
 		const started = receiverTime(group[0]?.requestReceivedTimestamp);
 		if (started && started.end <= anchor.start) continue;
-		const event = auditResponseComplete(group);
+		const event = auditResponseComplete(group, { helmMetadataReadback: true });
 		assert(event && started, "staging history native observation unavailable");
 		const path = route(event);
-		const [, ns, name] = historyReadRoute.exec(decodeURIComponent(path.pathname))!;
+		const [, ns, name] = helmHistoryReadRoute.exec(decodeURIComponent(path.pathname))!;
 		const current = ["resourceVersion", "resourceVersionMatch", "continue"].every(key =>
 			path.searchParams.getAll(key).every(value => value === ""));
 		const couldSee = (object: string, matches: (record: HelmAuditRecord | undefined) => boolean) => {
