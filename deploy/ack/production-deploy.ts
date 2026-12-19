@@ -11,6 +11,7 @@ import { exportSnapshot, pack, parseStatus, preflightCapacityInputSha256, profil
 import { createPreflightAttemptStore, measurementAttemptLimit, measurementTupleKey, preflightResultByteLimit, productionMeasurementAuthorizationRevision, type MeasurementTuple, type RecoveryPreflightStore } from "./preflight-attempts.ts";
 import { readRecoveryPreflightStore, recoveryResultPatch, verifyPreparedRecoveryResults, verifyRecoveryMeasurementChanges, verifyRecoveryResultCommit } from "./production-baseline-preflight.ts";
 import { deploymentRepositoryHistory } from "./deployment-repository-history.ts";
+import { deployDiff } from "./deploy-diff.ts";
 import { deployStatus } from "./deploy-status.ts";
 import { readVerifyManifest, verifyWorkerReadback } from "./deploy-verify.ts";
 import type { CachePreparationReceipt } from "./production-image-cache.ts";
@@ -3670,6 +3671,118 @@ async function requireBaselineConfirmation(context: Context, plan?: Receipt) {
 	}
 }
 
+/** Formal standalone diff. The write path uses its existing private entry. */
+function productionDiff(context: Context): string {
+	startStage(context, "diff");
+	requireSelectedProductionConsumer(context);
+	const root = realpathSync(join(context.helm, "agent-infra"));
+	const work = realpathSync(context.work);
+	const lane = context.lane!;
+	const staged = stageSelectedProductionValues(context, root, false);
+	const started = Date.now();
+	let output = "";
+	console.log("Running diff");
+	try {
+		const env: NodeJS.ProcessEnv = {
+			...context.env,
+			AGENT_INFRA_RELEASE_FILE: join(work, "release.json"),
+			AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE: join(work, basename(context.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE!)),
+			AGENT_INFRA_PRODUCTION_VALUES_CONTRACT: "1",
+			AGENT_INFRA_PRODUCTION_VALUES_FILE: staged.generated,
+			AGENT_INFRA_PRODUCTION_MISSING_VALIDATIONS_FILE: staged.missing,
+		};
+		delete env.ACTIONS_RESULTS_URL;
+		delete env.ACTIONS_RUNTIME_TOKEN;
+		delete env.ACTIONS_RUNTIME_URL;
+		try {
+			env.AGENT_INFRA_PRODUCTION_RENDER_INPUT_SHA256 = productionRenderInputSha256(env);
+			staged.confirm();
+			staged.validateSelection();
+		} catch (error) {
+			if (error instanceof DeployError) throw error;
+			throw productionRenderInputsChanged();
+		}
+
+		const temporary = mkdtempSync(join(work, "agent-infra-deploy."));
+		try {
+			const run = (command: string, args: string[], display: "stdout" | "stderr" | "none" = "stderr") => {
+				const result = spawnSync(command, args, {
+					cwd: context.helm, env, encoding: "utf8", maxBuffer: 64 * 1024 * 1024,
+					stdio: ["ignore", "pipe", "pipe"],
+				});
+				const stdout = result.stdout ?? "";
+				if (display !== "none")
+					output += redactEvaluationOutput(context, (display === "stdout" ? stdout : "") + (result.stderr ?? ""));
+				return { status: result.error ? 1 : result.status ?? 1, stdout };
+			};
+			const kubeconfig = env.AGENT_INFRA_KUBECONFIG!;
+			const chart = env.AGENT_INFRA_CHART_DIR!;
+			const environmentFile = join(root, "values-prod.yaml");
+			const deployment = JSON.parse(readFileSync(join(root, "environments/prod/lane.json"), "utf8"));
+			const imageCheck = join(temporary, "image-check.json");
+			env.AGENT_INFRA_IMAGE_CHECK_OUTPUT = imageCheck;
+			const script = (name: string, ...args: string[]) => run("node", [join(root, "scripts", name), ...args], "stdout").status === 0;
+			const result = deployDiff({
+				...lane, chart, kubeSystemUid: deployment.cluster.kubeSystemUid,
+				cutover: env.CUTOVER === "1", productionHosts: deployment.productionHosts,
+				checkImages: Boolean(deployment.images?.pullPrefix),
+			}, {
+				kubectl: (...args) => run("kubectl", ["--kubeconfig", kubeconfig, "--request-timeout=30s", ...args]),
+				helm: (...args) => {
+					const [command] = args;
+					const pinned = !["lint", "template"].includes(command!);
+					const display = command === "diff" ? "stdout" : command === "plugin" ? "none" : "stderr";
+					return run("helm", pinned ? ["--kubeconfig", kubeconfig, ...args] : args, display);
+				},
+				readInstallation: () => JSON.parse(readFileSync(join(root, ".secrets/prod/material/installation.json"), "utf8")),
+				readEnvironmentValues: () => readFileSync(environmentFile, "utf8"),
+				copyValues: () => {
+					const generated = join(temporary, "values.json");
+					const missing = join(temporary, "missing-validations");
+					if (run("node", [fileURLToPath(new URL("./production-render-protocol.ts", import.meta.url)), generated, missing]).status !== 0)
+						return;
+					const layers = ["values-environment.yaml", "values-generic.yaml", "values.json", "values-worker.json"];
+					return { layers: layers.map(name => join(temporary, name)), hasMissingValidations: statSync(missing).size > 0 };
+				},
+				supportsWorkloadNamespace: () => {
+					try { return JSON.parse(readFileSync(join(chart, "values.schema.json"), "utf8")).properties?.workloadNamespace?.type === "string"; }
+					catch { return false; }
+				},
+				stageManifest: rendered => {
+					const manifest = join(temporary, "rendered.yaml");
+					writeFileSync(manifest, rendered, { mode: 0o600, flag: "wx" });
+					return manifest;
+				},
+				checkPlacement: manifest => script("template-placement.mjs", manifest, lane.namespace),
+				checkStandardTemplateRegistry: manifest => script("standard-template-registry-gate.mjs", "prod", manifest, kubeconfig),
+				checkImageRegistry: manifest => script("image-registry.mjs", "--env", "prod", "--rendered", manifest, "--output", imageCheck),
+			});
+
+			if (result.exitCode === 0) {
+				staged.confirm();
+				staged.validateSelection();
+			}
+			const images = existsSync(imageCheck) ? imageSummary(JSON.parse(readFileSync(imageCheck, "utf8"))) : undefined;
+			if (images) context.receipt.images = images;
+			else delete context.receipt.images;
+			if (result.message) output += `\n${result.message}\n`;
+			recordStep(context, "diff", result.exitCode, started, result.errorCode ?? output);
+			if (result.exitCode !== 0 && images && !images.passed && images.counts.missing)
+				throw new DeployError("DEPLOY_IMAGE_REGISTRY_MISSING", `${images.counts.missing} rendered digest(s) are missing from the internal registry; mirror them first`);
+			if (result.exitCode !== 0) throw new DeployError("DEPLOY_STEP_FAILED", "diff failed; see the command output Secret");
+			if (!images?.passed || images.checked === 0)
+				throw new DeployError("DEPLOY_IMAGE_CHECK_REQUIRED", "a successful internal registry check is required");
+			offlineCheck(context, "registry");
+			return output;
+		} finally {
+			rmSync(temporary, { recursive: true, force: true });
+		}
+	} finally {
+		staged.cleanup();
+		appendFileSync(context.log, `\n$ standalone production diff\n${output}`);
+	}
+}
+
 async function plan(context: Context): Promise<void> {
 	const { command } = context.inputs;
 	startStage(context, command === "accept" ? "acceptance release" : "release selection");
@@ -3702,7 +3815,8 @@ async function plan(context: Context): Promise<void> {
 			await prepareDeploySessionRecovery(context, preflight!.manifest, preflight?.ready ? preflight.snapshot : undefined);
 		offlineCheck(context, "preflight-results");
 		if (preflight?.ready) {
-			context.receipt.changes = diffChanges(required(context, "diff", ["diff"]));
+			const diff = context.selectedProductionRenderer ? productionDiff(context) : required(context, "diff", ["diff"]);
+			context.receipt.changes = diffChanges(diff);
 			offlineCheck(context, "diff");
 		} else {
 			prepareNetworkPolicyVerifier(context);

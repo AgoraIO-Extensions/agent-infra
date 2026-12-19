@@ -82,6 +82,21 @@ pnpm 为 8,784,864 字节。既有生产运行记录了 helm-diff 的归档大�
 它绑定当前已部署的版本与 Helm revision，复用该环境主验收主体仍有效的 OIDC 登录证据。
 回执显示已验证的实际主体数、通过的模板数及四模板业务结论。
 
+## 生产独立 diff
+
+预检的当前模板与保留模板均已就绪，且 App chart 与锁定的部署仓库声明 `1 verified-copy` 时，派单执行器运行正式
+`diff`。它使用同一生产身份复查集群 UID，分址时先确认 Helm 历史含已部署 revision，再核对工作负载 namespace 和安装绑定。
+正式 UID 命令非零即停止。正式渲染使用校验复制的环境、通用 chart、生成和 Worker 四层 values，按顺序执行严格 Helm lint、
+template、适用的 placement 校验和镜像校验。
+
+`helm plugin list` 非零即停止。列举成功且缺少 diff 插件时才运行 `helm upgrade --dry-run=server`。同址带
+`--install`，分址指定 Helm 历史位置并传入 `workloadNamespace`。插件退出 0 或 2 时取变更摘要，其他退出码为失败。
+公开回执只记录摘要、镜像检查结果和错误码，原始 Helm 输出进受保护日志。
+
+该路径仍调用锁定的部署仓库中的 `template-placement.mjs`、`standard-template-registry-gate.mjs` 和
+`image-registry.mjs`。标准模板 Registry 准入和缓存容量匹配沿用已校验 App 源。历史 chart 的独立 diff 仍走私有入口，
+预检未就绪则仍走私有 pending gate。
+
 ## Worker 网络策略预检
 
 双准入下 Worker 镜像变化时，执行器按[工程 Spec §10.1](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#101-workload-形态)
