@@ -79,15 +79,82 @@ test("patrol distinguishes its due event notice from actual receipt", async (t) 
 test("a stopped current owner gets one merged follow-up thirty minutes after receipt", async (t) => {
 	const run = setup(t);
 	await run.round(at(0));
-	run.readWake(5);
+	const [initial] = run.readWake(5);
 	assert.deepEqual(run.read(6, true), []);
 	assert.deepEqual((await run.round(at(34))).wakes, []);
 	const due = await run.round(at(35));
 	assert.deepEqual(due.wakes, [{ session: OWNER }]);
 	assert.equal(due.eventChecks[0].remindedAt, at(35).toISOString());
-	assert.match(run.readWake(36)[0].text, /复查通知已收件/);
+	const [followUp] = run.readWake(36);
+	assert.match(followUp.text, /复查通知已收件/);
+	const instructions = (text) => text.split(" 在等它。")[1];
+	assert.ok(instructions(initial.text));
+	assert.equal(instructions(followUp.text), instructions(initial.text));
+	assert.match(instructions(initial.text), /保留原登记.*24 小时兜底/);
+	assert.match(instructions(initial.text), /明确.*--check-at/);
 	assert.deepEqual((await run.round(at(240))).wakes, []);
 	assert.deepEqual(run.messages, []);
+});
+
+test("an unchanged event keeps its check and receipt while a new fact starts a fresh wait", async (t) => {
+	const run = setup(t);
+	const register = (minute, conclusion) =>
+		openBlocker(KEY, {
+			agent: "main",
+			issue: ISSUE,
+			wait: "event",
+			conclusion,
+			dir: run.dir,
+			now: at(minute),
+		});
+	await run.round(at(0));
+	run.readWake(1);
+	const unchanged = register(2, "等待样本").record;
+	assert.equal(Date.parse(unchanged.checkAt), at(0).getTime());
+	const report = await run.round(at(31));
+	assert.equal(report.eventChecks[0].state, "received");
+	assert.equal(report.wakes.length, 1);
+	run.readWake(32);
+	assert.deepEqual((await run.round(at(120))).wakes, []);
+	assert.deepEqual((await run.round(at(1439))).wakes, []);
+	assert.equal((await run.round(at(1440))).wakes.length, 1);
+	run.readWake(1441);
+
+	register(1500, "已收到首批样本，等待第二批");
+	assert.deepEqual((await run.round(at(2939))).wakes, []);
+	assert.equal((await run.round(at(2940))).wakes.length, 1);
+	assert.match(run.readWake(2941)[0].text, /已收到首批样本，等待第二批/);
+});
+
+test("adding another Issue preserves the first Issue's unread review without replaying a received review", async (t) => {
+	for (const received of [false, true]) {
+		await t.test(received ? "received" : "unread", async (t) => {
+			const run = setup(t);
+			await run.round(at(0));
+			const first = run.notices(OWNER)[0];
+			if (received) run.readWake(1);
+			run.world.issues[5765] = issue(OWNER);
+			run.own(2, 5765, OWNER);
+			openBlocker(KEY, {
+				agent: "main",
+				issue: 5765,
+				wait: "event",
+				conclusion: "等待样本",
+				dir: run.dir,
+				now: at(2),
+			});
+			await run.round(at(3));
+			const notices = run.readWake(4);
+			assert.deepEqual(
+				notices.map((notice) => notice.issues),
+				received ? [[5765]] : [[ISSUE], [5765]],
+			);
+			if (!received) {
+				assert.equal(notices[0].expiresAt, first.expiresAt);
+				assert.equal(notices[0].eventCheckId, first.eventCheckId);
+			}
+		});
+	}
 });
 
 test("active turn, incomplete claim and unknown queue defer the follow-up", async (t) => {

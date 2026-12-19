@@ -737,10 +737,9 @@ export const WAIT_CONDITIONS = [
 	"blocker:<key>",
 	"event",
 ];
-// The conditions the patrol cannot read; their owner checks them at checkAt.
+// The conditions that accept an explicit owner review time.
 export const TIMED_WAITS = new Set(["person", "event"]);
-// A person's task or an event is first checked this long after it was
-// registered, unless --check-at says otherwise.
+// Events use this fallback when no review time is given.
 export const CHECK_HOURS = 24;
 // --check-at takes an ISO 8601 date and time with its zone, so the time
 // does not depend on the machine's time zone.
@@ -916,8 +915,7 @@ export function openBlocker(
 		checkAt,
 		dir,
 	});
-	// A declared condition replaces the previous one; a person's task and an
-	// event are checked again at checkAt.
+	// A declared condition replaces the previous one.
 	const declared = condition
 		? {
 				wait: condition,
@@ -926,7 +924,7 @@ export function openBlocker(
 				updatedAt: utcNow(now),
 				...(task ? { ask: task } : {}),
 				...(conclusion ? { conclusion } : {}),
-				...(TIMED_WAITS.has(condition.kind)
+				...(condition.kind === "event"
 					? {
 							checkAt: utcNow(
 								checkAt === undefined
@@ -934,12 +932,24 @@ export function openBlocker(
 									: new Date(checkAt),
 							),
 						}
-					: {}),
+					: condition.kind === "person"
+						? {
+								checkAt:
+									checkAt === undefined ? null : utcNow(new Date(checkAt)),
+								checkAtExplicit: checkAt !== undefined,
+							}
+						: {}),
 			}
 		: {};
 	return withLock(dir, `blocker-${key}`, () => {
-		if (condition?.kind === "event") declared.eventRegistration = randomUUID();
 		const record = readJson(path, null);
+		const unchangedEvent =
+			condition?.kind === "event" &&
+			checkAt === undefined &&
+			record?.conclusion === conclusion &&
+			eventCheckSchedule(record) !== null;
+		if (condition?.kind === "event" && !unchangedEvent)
+			declared.eventRegistration = randomUUID();
 		const waiter = issue ? blockerIssue(issue) : null;
 		const recordedFailure = blockerFailureAttempt(record);
 		const sameFailure =
@@ -973,7 +983,7 @@ export function openBlocker(
 		) {
 			if (waiter && !record.waiting.includes(waiter))
 				record.waiting.push(waiter);
-			Object.assign(record, declared);
+			if (!unchangedEvent) Object.assign(record, declared);
 			writeAtomic(path, `${JSON.stringify(record, null, 2)}\n`);
 			return { investigate: false, record: withProductionRegistration(record) };
 		}
@@ -1440,6 +1450,12 @@ function askDeadline(task, now) {
 
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/;
 
+export function personReviewAt(record) {
+	// Older records used the same field for explicit and default times.
+	// Honor a stored time once because its origin cannot be recovered.
+	return validCheckAt(record.checkAt) ? record.checkAt : null;
+}
+
 export function eventCheckSchedule(record) {
 	if (record?.wait?.kind !== "event" || record.status === "resolved")
 		return null;
@@ -1600,6 +1616,19 @@ function appendNotice(inbox, notice, now) {
 	inbox.notices.push(notice);
 }
 
+// Different Issues can become due in different rounds for the same event.
+// Keep the unread portion of earlier reviews with its own receipt and expiry.
+function appendEventReview(inbox, notice, now) {
+	inbox.notices = inbox.notices.filter(current(now)).flatMap((item) => {
+		if (item.key !== notice.key) return [item];
+		const remaining = (item.issues ?? []).filter(
+			(issue) => !notice.issues.includes(issue),
+		);
+		return remaining.length ? [eventNoticeWithIssues(item, remaining)] : [];
+	});
+	inbox.notices.push(notice);
+}
+
 // Notices are written for one main session and consumed by its hooks.
 // A newer notice for the same key replaces an unread one.
 export function addNotice(
@@ -1685,7 +1714,8 @@ export function writeEventCheckNotice(
 					row.remindedAt = now.toISOString();
 					row.remindedIssues = issues;
 				} else inbox.eventChecks.push(row);
-				appendNotice(
+				const append = followUp ? appendNotice : appendEventReview;
+				append(
 					inbox,
 					{
 						key: notice,

@@ -7,6 +7,8 @@ import {
 	ASK_ARGS,
 	HOUR,
 	harness,
+	issue,
+	OTHER,
 	OWNER,
 } from "./dev-agents-patrol-harness.mjs";
 
@@ -197,16 +199,9 @@ test("a person's task or an event wakes its owner at the check time, at most onc
 					.map((item) => item.text.match(/卡点 (\S+) 到了复查时间/)?.[1]),
 			);
 		}
-		// human-532 is due again from +26 h, but was woken at +3 h, so not
-		// before +27 h.
-		assert.deepEqual(checked, [
-			[],
-			["human-532"],
-			[],
-			["sample-531"],
-			[],
-			["human-532"],
-		]);
+		// The explicit review runs once, and the natural event keeps its
+		// daily fallback.
+		assert.deepEqual(checked, [[], ["human-532"], [], ["sample-531"], [], []]);
 		// The person's task itself reached the user in the first round, and
 		// once more as a reminder a day after it was registered.
 		assert.equal(run.messages.length, 2);
@@ -214,6 +209,148 @@ test("a person's task or an event wakes its owner at the check time, at most onc
 	} finally {
 		run.close();
 	}
+});
+
+test("complete human waits skip generic checks before a deadline or while awaiting a reply", async (t) => {
+	const now = new Date(Math.floor(Date.now() / 1000) * 1000);
+	const at = (hours) => new Date(now.getTime() + hours * HOUR);
+	const run = harness({
+		sessions: { [OWNER]: { mtimeMs: at(-1).getTime() } },
+	});
+	t.after(run.close);
+	run.state("own", "532", "--session", OWNER);
+	const register = (key, who, reason, deadline) =>
+		run.stateAt(
+			now,
+			"blocker",
+			"open",
+			key,
+			"--agent",
+			"main",
+			"--issue",
+			"532",
+			"--who",
+			who,
+			"--reason",
+			reason,
+			"--action",
+			"确认验证所需的账户信息",
+			...ASK_ARGS.slice(0, -1),
+			deadline === "none" ? "no" : "yes",
+			"--deadline",
+			deadline,
+		);
+	register("human-532", "user", "scope", at(48).toISOString());
+	register("human-533", "user", "identity", "none");
+	register("human-534", "账户维护方", "external", at(48).toISOString());
+	const legacy = {
+		...run.blocker("human-533"),
+		key: "human-535",
+		checkAt: at(24).toISOString(),
+	};
+	writeFileSync(
+		join(run.dir, "blockers", "human-535.json"),
+		JSON.stringify(legacy),
+	);
+	await run.round(now);
+	await run.round(at(23));
+	assert.deepEqual(run.read(OWNER), []);
+	await run.round(at(24));
+	const legacyReview = run.read(OWNER);
+	assert.equal(legacyReview.length, 1);
+	assert.match(legacyReview[0].text, /human-535.*到了复查时间/);
+	assert.match(run.messages.at(-1), /仍需要你/);
+	await run.round(at(48));
+	const due = run.read(OWNER);
+	assert.equal(due.length, 1);
+	assert.match(due[0].text, /human-532.*已到答复期限/);
+	run.stateAt(
+		at(49),
+		"answer",
+		"human-532",
+		"同意，继续验证",
+		"--from",
+		"user",
+	);
+	assert.ok(
+		run.read(OWNER).some((notice) => notice.text.includes("同意，继续验证")),
+	);
+	await run.round(at(96));
+	assert.deepEqual(run.read(OWNER), []);
+});
+
+test("an unread legacy human review survives handoff without replay and a new review still runs", async (t) => {
+	const now = new Date(Math.floor(Date.now() / 1000) * 1000);
+	const at = (hours) => new Date(now.getTime() + hours * HOUR);
+	const world = {
+		sessions: {
+			[OWNER]: { mtimeMs: now.getTime() },
+			[OTHER]: { mtimeMs: now.getTime() },
+		},
+		issues: { 532: issue(OWNER) },
+	};
+	const run = harness(world);
+	t.after(run.close);
+	run.stateAt(now, "own", "532", "--session", OWNER);
+	const open = [
+		"blocker",
+		"open",
+		"human-532",
+		"--agent",
+		"main",
+		"--issue",
+		"532",
+		"--who",
+		"user",
+		"--reason",
+		"identity",
+		"--action",
+		"确认验证所需的账户信息",
+		...ASK_ARGS,
+	];
+	run.stateAt(now, ...open);
+	const legacy = { ...run.blocker("human-532"), checkAt: at(24).toISOString() };
+	delete legacy.checkAtExplicit;
+	writeFileSync(
+		join(run.dir, "blockers", "human-532.json"),
+		JSON.stringify(legacy),
+	);
+	mkdirSync(join(run.dir, "patrol"));
+	const delivered = at(24).toISOString();
+	writeFileSync(
+		join(run.dir, "patrol", "woken.json"),
+		JSON.stringify({
+			[`check:human-532|${OWNER}|532|${delivered}`]: delivered,
+		}),
+	);
+	mkdirSync(join(run.dir, "notices"));
+	writeFileSync(
+		join(run.dir, "notices", `${OWNER}.json`),
+		JSON.stringify([
+			{
+				key: "check-human-532",
+				state: "check",
+				text: "旧复查",
+				issues: [532],
+				at: delivered,
+				expiresAt: at(48).toISOString(),
+			},
+		]),
+	);
+	world.issues[532] = issue(OWNER, OTHER);
+	run.stateAt(at(25), "own", "532", "--session", OTHER, "--force");
+	assert.deepEqual((await run.round(at(25))).wakes, []);
+	assert.deepEqual(
+		run.read(OTHER).map((notice) => notice.text),
+		["旧复查"],
+	);
+	assert.deepEqual((await run.round(at(73))).wakes, []);
+
+	run.stateAt(at(74), ...open, "--check-at", at(75).toISOString());
+	assert.deepEqual((await run.round(at(74))).wakes, []);
+	assert.deepEqual((await run.round(at(75))).wakes, [{ session: OTHER }]);
+	assert.match(run.read(OTHER)[0].text, /到了复查时间/);
+	assert.deepEqual((await run.round(at(101))).wakes, []);
 });
 
 // #5445: deliver re-declares a timed blocker with a later check time after
