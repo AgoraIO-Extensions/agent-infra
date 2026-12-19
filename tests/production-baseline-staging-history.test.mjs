@@ -267,7 +267,7 @@ test("#5785 approved staging 161 delete, 170 update and 176 create bind their ow
 				const multiActionPlan = structuredClone(plan);
 				multiActionPlan.actions.push({
 					...multiActionPlan.actions[0],
-				revision: revision === 176 ? 175 : 169,
+					revision: revision === 176 ? 175 : 169,
 				});
 				const multiActionFile = JSON.stringify(multiActionPlan) + "\n";
 				const multiActionDigest = hash(JSON.stringify(multiActionPlan));
