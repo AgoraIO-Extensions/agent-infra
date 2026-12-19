@@ -970,6 +970,13 @@ export function openBlocker(
 					Date.parse(reviewAt) !== Date.parse(record.checkAt));
 			const deadlineChanged =
 				!sameAsk || deadline !== (previous.deadline ?? null);
+			const conclusionChanged = conclusion && record?.conclusion !== conclusion;
+			if (!sameAsk && record?.legacyPersonTiming)
+				declared.legacyPersonTiming = null;
+			if (sameAsk && (reviewChanged || deadlineChanged || conclusionChanged)) {
+				const timing = legacyPersonTiming(record, previous);
+				if (timing) declared.legacyPersonTiming = timing;
+			}
 			declared.ask = { ...task, deadline };
 			if (reviewChanged) {
 				declared.checkAt = reviewAt;
@@ -978,9 +985,7 @@ export function openBlocker(
 			}
 			if (deadlineChanged) declared.deadlineRegistration = randomUUID();
 			unchangedPerson =
-				!reviewChanged &&
-				!deadlineChanged &&
-				(!conclusion || record.conclusion === conclusion);
+				!reviewChanged && !deadlineChanged && !conclusionChanged;
 		}
 		const waiter = issue ? blockerIssue(issue) : null;
 		const recordedFailure = blockerFailureAttempt(record);
@@ -1495,28 +1500,56 @@ export function personReviewAt(record) {
 	return validCheckAt(record?.checkAt) ? record.checkAt : null;
 }
 
+function personCheckTimes(record, ask) {
+	return {
+		reviewAt: personReviewAt(record),
+		deadlineAt:
+			ask.who === "user" && ask.reversible ? (ask.deadline ?? null) : null,
+	};
+}
+
+function duePersonCheck({ reviewAt, deadlineAt }, now) {
+	if (now.getTime() >= Date.parse(deadlineAt))
+		return { kind: "deadline", at: deadlineAt };
+	if (now.getTime() >= Date.parse(reviewAt))
+		return { kind: "review", at: reviewAt };
+	return null;
+}
+
 export function personCheckSchedule(record, now) {
 	if (record?.wait?.kind !== "person" || record.status === "resolved")
 		return null;
 	const ask = validAsk(record.ask);
 	if (!ask) return null;
-	if (
-		ask.who === "user" &&
-		ask.reversible &&
-		now.getTime() >= Date.parse(ask.deadline)
-	)
-		return {
-			kind: "deadline",
-			at: ask.deadline,
-			registration: record.deadlineRegistration ?? null,
-		};
-	const at = personReviewAt(record);
-	if (!at || now.getTime() < Date.parse(at)) return null;
+	const check = duePersonCheck(personCheckTimes(record, ask), now);
+	if (!check) return null;
+	const registration =
+		check.kind === "deadline"
+			? record.deadlineRegistration
+			: record.reviewRegistration;
+	return { ...check, registration: registration ?? null };
+}
+
+function legacyPersonTiming(record, ask) {
+	if (record.legacyPersonTiming) return record.legacyPersonTiming;
+	if (record.reviewRegistration || record.deadlineRegistration) return null;
 	return {
-		kind: "review",
-		at,
-		registration: record.reviewRegistration ?? null,
+		...personCheckTimes(record, ask),
+		since: record.updatedAt ?? record.claimedAt,
 	};
+}
+
+// Recover a legacy notice or receipt's trigger from its original structured
+// timing. Changing one schedule leaves the other schedule's evidence intact.
+export function legacyPersonCheck(record, now) {
+	if (record?.wait?.kind !== "person" || record.status === "resolved")
+		return null;
+	const ask = validAsk(record.ask);
+	if (!ask) return null;
+	const timing = legacyPersonTiming(record, ask);
+	if (!timing || !(now.getTime() >= Date.parse(timing.since))) return null;
+	const check = duePersonCheck(timing, now);
+	return check ? { ...check, registration: null } : null;
 }
 
 export function personCheckText(key, ask, check, session, owned) {
@@ -1644,17 +1677,8 @@ function currentPersonNotice(notice, session, dir, now) {
 	const blocker = readJson(blockerPath(dir, key), null);
 	const check = personCheckSchedule(blocker, now);
 	if (!check) return null;
-	let recorded = notice.personCheck;
-	if (
-		!recorded &&
-		!blocker.reviewRegistration &&
-		!blocker.deadlineRegistration &&
-		Date.parse(blocker.updatedAt ?? blocker.claimedAt) <= Date.parse(notice.at)
-	) {
-		// Legacy notices lack trigger metadata. Reconstruct it from the
-		// unchanged registration and delivery time, never from the message.
-		recorded = personCheckSchedule(blocker, new Date(notice.at));
-	}
+	const recorded =
+		notice.personCheck ?? legacyPersonCheck(blocker, new Date(notice.at));
 	if (
 		check.kind !== recorded?.kind ||
 		check.at !== recorded.at ||

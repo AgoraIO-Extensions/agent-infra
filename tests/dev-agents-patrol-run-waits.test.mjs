@@ -562,6 +562,121 @@ test("a different human ask can use the previous ask's explicit review time", as
 	}
 });
 
+test("changing one human schedule preserves and transfers the other legacy notice", async (t) => {
+	for (const [trigger, action] of [
+		["review", "receipt migrated"],
+		["review", "receipt still legacy"],
+		["review", "already read"],
+		["review", "review itself changed"],
+		["deadline", "receipt still legacy"],
+	]) {
+		await t.test(`${trigger}, ${action}`, async (t) => {
+			const run = personCheckFixture(t);
+			const { at } = run;
+			run.scope(
+				0,
+				"532",
+				"--check-at",
+				at(trigger === "review" ? 3 : 24).toISOString(),
+				"--deadline",
+				at(trigger === "review" ? 72 : 3).toISOString(),
+			);
+			const legacy = run.blocker("human-532");
+			delete legacy.reviewRegistration;
+			delete legacy.deadlineRegistration;
+			delete legacy.checkAtExplicit;
+			writeFileSync(
+				join(run.dir, "blockers", "human-532.json"),
+				JSON.stringify(legacy),
+			);
+			const delivered = at(3).toISOString();
+			mkdirSync(join(run.dir, "patrol"));
+			writeFileSync(
+				join(run.dir, "patrol", "woken.json"),
+				JSON.stringify({
+					[`check:human-532|${OWNER}|532|${delivered}`]: delivered,
+				}),
+			);
+			mkdirSync(join(run.dir, "notices"));
+			const expiresAt = at(27).toISOString();
+			writeFileSync(
+				join(run.dir, "notices", `${OWNER}.json`),
+				JSON.stringify([
+					{
+						key: "check-human-532",
+						state: "check",
+						text: "旧通知",
+						issues: [532],
+						at: delivered,
+						expiresAt,
+					},
+				]),
+			);
+			if (action === "receipt migrated") await run.round(at(4));
+			if (action === "already read")
+				assert.equal(run.read(3.5)[0].personCheck.kind, "review");
+			const changedReview = action === "review itself changed";
+			run.scope(
+				5,
+				"532",
+				trigger === "review" && !changedReview ? "--deadline" : "--check-at",
+				at(trigger === "review" && !changedReview ? 80 : 48).toISOString(),
+			);
+			const expected = action === "already read" || changedReview ? 0 : 1;
+			const retained = peekNotices(OWNER, { dir: run.dir, now: at(5) });
+			assert.equal(retained.length, expected);
+			if (expected) {
+				assert.equal(retained[0].personCheck.kind, trigger);
+				assert.equal(retained[0].expiresAt, expiresAt);
+			}
+			run.world.issues[532] = issue(OWNER, OTHER);
+			run.stateAt(at(5), "own", "532", "--session", OTHER, "--force");
+			await run.round(at(5.5));
+			assert.deepEqual(run.read(5.5), []);
+			const transferred = run.read(5.5, OTHER);
+			assert.equal(transferred.length, expected);
+			if (expected) {
+				assert.equal(transferred[0].personCheck.kind, trigger);
+				assert.equal(transferred[0].expiresAt, expiresAt);
+				assert.ok(!transferred[0].text.includes(OWNER));
+			}
+			await run.round(at(26));
+			assert.deepEqual(run.read(26, OTHER), []);
+		});
+	}
+});
+
+test("a handoff during deadline publication records delivery only for Issues actually written", async (t) => {
+	const run = personCheckFixture(t);
+	const { at } = run;
+	run.scope(0, "532", "--deadline", at(3).toISOString());
+	run.scope(0, "533");
+	await run.round(at(0));
+	let handedOff = false;
+	run.world.notify = () => {
+		if (!handedOff) {
+			handedOff = true;
+			run.world.issues[532] = issue(OWNER, OTHER);
+			run.stateAt(at(3), "own", "532", "--session", OTHER, "--force");
+		}
+		return true;
+	};
+	await run.round(at(3));
+	assert.ok(handedOff);
+	assert.deepEqual(
+		run.read(3).map((notice) => notice.issues),
+		[[533]],
+	);
+	assert.deepEqual(run.read(3, OTHER), []);
+	await run.round(at(4));
+	const [received] = run.read(4, OTHER);
+	assert.deepEqual(received.issues, [532]);
+	assert.match(received.text, /按推荐执行/);
+	assert.deepEqual(run.read(4), []);
+	await run.round(at(5));
+	assert.deepEqual(run.read(5, OTHER), []);
+});
+
 test("an unread legacy human review survives handoff without replay and a new review still runs", async (t) => {
 	const now = new Date(Math.floor(Date.now() / 1000) * 1000);
 	const at = (hours) => new Date(now.getTime() + hours * HOUR);

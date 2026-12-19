@@ -64,6 +64,7 @@ import {
 	LEASE_HOURS,
 	lastTurnAt,
 	lastTurnCwd,
+	legacyPersonCheck,
 	listBlockers,
 	markBlocked,
 	moveNotices,
@@ -552,7 +553,14 @@ function eventReviewText(record, issues, heading) {
 const personReviewReceipt = (key, issue, at, registration) =>
 	`person-review|${key}|${issue}|${at}${registration ? `|${registration}` : ""}`;
 
-function recentCheckReceipt(woken, prefix, issue, checkAt, now) {
+function recentCheckReceipt(
+	woken,
+	prefix,
+	issue,
+	checkAt,
+	now,
+	matches = () => true,
+) {
 	return Object.entries(woken).find(([id, at]) => {
 		if (!id.startsWith(prefix)) return false;
 		const woke = Date.parse(at);
@@ -562,7 +570,8 @@ function recentCheckReceipt(woken, prefix, issue, checkAt, now) {
 			woke >= checkAt &&
 			age >= 0 &&
 			age < CHECK_REPEAT_HOURS * 3_600_000 &&
-			issues.includes(String(issue))
+			issues.includes(String(issue)) &&
+			matches(woke)
 		);
 	})?.[1];
 }
@@ -591,11 +600,10 @@ function personReviewReceipts(blockers, woken, now) {
 							woken,
 							`check:${record.key}|`,
 							issue,
-							Math.max(
-								Date.parse(at),
-								Date.parse(record.updatedAt ?? record.claimedAt ?? at),
-							),
+							Date.parse(at),
 							now,
+							(woke) =>
+								legacyPersonCheck(record, new Date(woke))?.kind === "review",
 						),
 			);
 		}
@@ -644,7 +652,7 @@ export function checkWakeups(
 			const waiting = owned.filter((issue) => !covered(issue));
 			if (waiting.length === 0) continue;
 			due.push({
-				id: `${prefix}${session}|${waiting.join(",")}|${utcNow(now)}`,
+				checkPrefix: prefix,
 				session,
 				key: record.key,
 				issues: waiting,
@@ -1847,7 +1855,11 @@ export function wake(
 						? item.issues.map((issue) =>
 								deliveryReceiptId(item.session, item.event, issue),
 							)
-						: [item.id];
+						: item.checkPrefix
+							? [
+									`${item.checkPrefix}${item.session}|${item.issues.join(",")}|${utcNow(now)}`,
+								]
+							: [item.id];
 			const at =
 				item.eventCheck || item.personCheck ? now.toISOString() : utcNow(now);
 			for (const id of ids) woken[id] = at;
