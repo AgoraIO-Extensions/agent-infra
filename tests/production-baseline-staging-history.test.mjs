@@ -221,7 +221,25 @@ const cases = [
 	[
 		"wrong approval digest",
 		(fixture) => {
-			fixture.records.authorizations[0].planSha256 = "a".repeat(64);
+			fixture.records.planFile += " ";
+		},
+		/approved plan unavailable/u,
+	],
+	[
+		"mutation after original retirement report",
+		(fixture) => {
+			const request = event(fixture, "staging-166-delete");
+			request.requestReceivedTimestamp = "2026-12-15T05:01:09.000Z";
+			request.stageTimestamp = "2026-12-15T05:01:09.050Z";
+		},
+		/authorization unproven/u,
+	],
+	[
+		"native authorization denied",
+		(fixture) => {
+			event(fixture, "staging-176-update").annotations[
+				"authorization.k8s.io/decision"
+			] = "forbid";
 		},
 		/authorization unproven/u,
 	],

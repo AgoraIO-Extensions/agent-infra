@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import { receiverTime } from "./historical-ordinary-readback-records.ts";
 import { historicalMeasurementAttempts, measurementAdoptionTimes, preflightArchiveSha256 } from "./preflight-attempts.ts";
 import { pack, profileKey, snapshotAdoptionKeys, unpack, type ResultSnapshot } from "./preflight-results.ts";
 
@@ -38,7 +39,9 @@ export type AuditEvent = {
 	logListInventory?: { resourceVersion: string; objects: Array<[string, string, string, string]> };
 	helmListInventory?: { resourceVersion: string; objects: Array<[string, string, string, string]> };
 	logDeletion?: { uid: string; resourceVersion: string };
-	authorization?: { decision: string; reason: string };
+	deleteDryRun?: boolean;
+	logSaveRequest?: { name?: string; namespace?: string; apiVersion?: string; kind?: string; type?: string; label?: string };
+	authorization?: { decision: string; reason?: string };
 	resultData?: { content: string; unrelated: string; archives: string[];
 		ledger: ReturnType<typeof historicalMeasurementAttempts> };
 };
@@ -159,7 +162,9 @@ export function parseProductionBaselineAuditEvent(row: any): AuditEvent {
 	// comes from the server response metadata when the original audit retained it.
 	const isResult = objectRef?.resource === "secrets" && objectRef.namespace === "agent-infra-deployer" &&
 		objectRef.name === "production-preflight-results";
-	const isDeploymentLog = objectRef?.resource === "secrets" &&
+	const logRoute = /^\/api\/v1\/namespaces\/(agent-infra-deploy-logs|agent-infra-deployer)\/secrets\/(deploy-log-\d+-\d+-(?:apply|plan))$/u
+		.exec(typeof record.requestURI === "string" ? new URL(record.requestURI, "https://kubernetes.default.svc").pathname : "");
+	const isDeploymentLog = !!logRoute || objectRef?.resource === "secrets" &&
 		["agent-infra-deploy-logs", "agent-infra-deployer"].includes(objectRef.namespace) &&
 		/^deploy-log-\d+-\d+-(?:apply|plan)$/u.test(objectRef.name ?? "");
 	const isStagingHistory = objectRef?.resource === "secrets" && objectRef.namespace === "agent-infra-helm-history" &&
@@ -255,10 +260,17 @@ export function parseProductionBaselineAuditEvent(row: any): AuditEvent {
 	const request = helmAuditRecord(stagingRequest);
 	const helmResponse = isStagingHistory || isHelmRead ? helmAuditRecord(response) : undefined;
 	const stagingHistory = preconditions || request || helmResponse ? { preconditions, request, response: helmResponse } : undefined;
-	const logPreconditions = isDeploymentLog && record.stage === "ResponseComplete" && record.verb === "delete" &&
-		decode(record.requestObject)?.preconditions;
+	const deleteOptions = (isDeploymentLog || isStagingHistory) && record.verb === "delete"
+		? decode(record.requestObject) : undefined;
+	const logPreconditions = isDeploymentLog ? deleteOptions?.preconditions : undefined;
 	const logDeletion = typeof logPreconditions?.uid === "string" && typeof logPreconditions.resourceVersion === "string"
 		? { uid: logPreconditions.uid, resourceVersion: logPreconditions.resourceVersion } : undefined;
+	const savedLog = isDeploymentLog && record.verb === "patch" ? decode(record.requestObject) : undefined;
+	const logSaveRequest = savedLog && { name: savedLog.metadata?.name, namespace: savedLog.metadata?.namespace,
+		apiVersion: savedLog.apiVersion, kind: savedLog.kind, type: savedLog.type,
+		label: savedLog.metadata?.labels?.["agent-infra.agora.io/deploy-log"] };
+	const deleteDryRun = deleteOptions?.dryRun !== undefined &&
+		(!Array.isArray(deleteOptions.dryRun) || deleteOptions.dryRun.length > 0);
 	const completeList = (isLogList || isHelmList) && Array.isArray(response?.items) &&
 		["SecretList", "PartialObjectMetadataList"].includes(response.kind) &&
 		typeof response.metadata?.resourceVersion === "string" && response.metadata.resourceVersion &&
@@ -283,8 +295,8 @@ export function parseProductionBaselineAuditEvent(row: any): AuditEvent {
 	const annotations = isStagingHistory ? decode(record.annotations) : undefined;
 	const decision = annotations?.["authorization.k8s.io/decision"];
 	const reason = annotations?.["authorization.k8s.io/reason"];
-	const authorization = typeof decision === "string" && typeof reason === "string"
-		? { decision, reason } : undefined;
+	const authorization = typeof decision === "string"
+		? { decision, ...(typeof reason === "string" && { reason }) } : undefined;
 	const value: AuditEvent = {
 		auditID: record.auditID, stage: record.stage, verb: record.verb, requestURI: record.requestURI,
 		user: decode(record.user), impersonatedUser: decode(record.impersonatedUser),
@@ -295,12 +307,64 @@ export function parseProductionBaselineAuditEvent(row: any): AuditEvent {
 		...(isLogList && inventory && { logListInventory: inventory }),
 		...(isHelmList && inventory && { helmListInventory: inventory }),
 		...(logDeletion && { logDeletion }),
+		...(logSaveRequest && { logSaveRequest }),
+		...(deleteDryRun && { deleteDryRun }),
 		...(authorization && { authorization }),
 	};
 	assert(typeof value.auditID === "string" && value.auditID && typeof value.stage === "string" &&
 		typeof value.requestURI === "string" && typeof value.verb === "string" && typeof value.user?.username === "string" &&
 		Date.parse(value.requestReceivedTimestamp) <= Date.parse(value.stageTimestamp), "ACK audit record malformed");
 	return value;
+}
+
+// Kubernetes emits only the stages selected by the audit policy. Treat the
+// fields omitted from an early stage as unknown and check every retained stage.
+export function auditResponseComplete(group: AuditEvent[]) {
+	const terminals = group.filter(event => event.stage === "ResponseComplete");
+	const [terminal] = terminals;
+	if (!terminal || terminals.length !== 1 || !Number.isInteger(terminal.responseStatus?.code)) return;
+	const fields = ["resource", "namespace", "name", "uid", "apiGroup", "apiVersion", "subresource"] as const;
+	const path = new URL(terminal.requestURI, "https://kubernetes.default.svc").pathname;
+	const secretPath = /^\/api\/v1\/namespaces\/([^/]+)\/secrets(?:\/([^/]+))?$/u.exec(path);
+	const log = /^\/api\/v1\/namespaces\/(agent-infra-deploy-logs|agent-infra-deployer)\/secrets\/(deploy-log-\d+-\d+-(?:apply|plan))$/u.exec(path);
+	const stages = ["RequestReceived", "ResponseStarted", "ResponseComplete"];
+	const seen = new Set<string>();
+	for (const event of [...group].sort((left, right) => stages.indexOf(left.stage) - stages.indexOf(right.stage))) {
+		const received = receiverTime(event.requestReceivedTimestamp);
+		const time = receiverTime(event.stageTimestamp);
+		const finish = receiverTime(terminal.stageTimestamp);
+		const earlier = stages.slice(0, stages.indexOf(event.stage));
+		const body = event.logSaveRequest;
+		const ref = event.objectRef;
+		if (!stages.includes(event.stage) || seen.has(event.stage) || (secretPath && (
+			(ref?.resource && ref.resource !== "secrets") || (ref?.namespace && ref.namespace !== secretPath[1]) ||
+			(ref?.name && (secretPath[2] ? ref.name !== secretPath[2] : event.verb === "list")) || event.objectRef?.apiGroup ||
+			(event.objectRef?.apiVersion && event.objectRef.apiVersion !== "v1") || event.objectRef?.subresource ||
+			(event.objectResponse?.apiVersion && event.objectResponse.apiVersion !== "v1") ||
+			(event.objectResponse?.kind && event.objectResponse.kind !== "Secret"))) ||
+			!received || !time || !finish || received.start > time.start || time.start > finish.start ||
+			!group.every(stage => !earlier.includes(stage.stage) || (receiverTime(stage.stageTimestamp)?.start ?? finish.end) <= time.start) ||
+			event.requestReceivedTimestamp !== terminal.requestReceivedTimestamp ||
+			event.requestURI !== terminal.requestURI || event.verb !== terminal.verb ||
+			!isDeepStrictEqual(event.user, terminal.user) ||
+			!isDeepStrictEqual(event.impersonatedUser, terminal.impersonatedUser) ||
+			(event.responseStatus?.code !== undefined && event.responseStatus.code !== terminal.responseStatus!.code) ||
+			(event.deleteDryRun && !terminal.deleteDryRun) ||
+			(event.authorization?.decision && terminal.authorization?.decision &&
+				event.authorization.decision !== terminal.authorization.decision) ||
+			(body && (!log || (body.name !== undefined && body.name !== log[2]) ||
+				(body.namespace !== undefined && body.namespace !== log[1]) ||
+				(body.apiVersion !== undefined && body.apiVersion !== "v1") || (body.kind !== undefined && body.kind !== "Secret") ||
+				(body.type !== undefined && body.type !== "Opaque") || (body.label !== undefined && body.label !== "true"))) ||
+			(event.objectRef?.uid && terminal.objectResponse?.uid && event.objectRef.uid !== terminal.objectResponse.uid) ||
+			(terminal.verb === "get" && event.objectRef?.resourceVersion && terminal.objectResponse?.resourceVersion &&
+				event.objectRef.resourceVersion !== terminal.objectResponse.resourceVersion) ||
+			fields.some(field => event.objectRef?.[field] && group.some(other =>
+				other.objectRef?.[field] && event.objectRef?.[field] !== other.objectRef?.[field])))
+			return;
+		seen.add(event.stage);
+	}
+	return terminal;
 }
 
 /** Raw provider queries. A complete page states search coverage only; callers must prove individual effects. */

@@ -15,6 +15,10 @@ import {
 	addIndependentVerification,
 } from "./support/production-baseline-actions.mjs";
 import { snapshot } from "./support/production-baseline-evidence.mjs";
+import {
+	nativeAuditVariants,
+	nativeReadbackVariants,
+} from "./support/production-baseline-native-mutations.mjs";
 
 function runProtectedConfirmation(
 	t,
@@ -63,6 +67,19 @@ test("the real protected Plan and Apply confirmation consume once after two nati
 
 test("the protected confirmation verifies the ordered conditional pruning of an ordinary log", (t) => {
 	runProtectedConfirmation(t, undefined, false, undefined, true);
+});
+
+test("protected confirmation stops before writing for contradictory native evidence", async (t) => {
+	for (const name of [...nativeAuditVariants, ...nativeReadbackVariants])
+		await t.test(name, (check) =>
+			runProtectedConfirmation(
+				check,
+				name,
+				false,
+				undefined,
+				name.startsWith("log-delete-"),
+			),
+		);
 });
 
 test("the measured historical Apply adopts through the ledger CAS and performs no extra merge PATCH", (t) => {

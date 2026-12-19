@@ -14,7 +14,6 @@ export type ReadbackWindow = {
 
 const identifier = /^[a-z0-9-]{8,128}$/u;
 const validId = (value: unknown): value is string => typeof value === "string" && identifier.test(value);
-const ordered = (before: string, after: string) => Date.parse(before) <= Date.parse(after);
 const sha = /^[a-f0-9]{40}$/u;
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
 const gateFields = ["platformMigrationTime", "directoryMigrationTime", "activeExecutions"] as const;
@@ -33,6 +32,18 @@ export function receiverTime(value: unknown) {
 	const start = BigInt(seconds) * 1_000_000n + BigInt(fraction.padEnd(9, "0"));
 	// A timestamp identifies a bucket of its stated precision, not an exact instant.
 	return { start, end: start + 10n ** BigInt(9 - fraction.length) };
+}
+
+function ordered(before: string, after: string) {
+	const left = receiverTime(before);
+	const right = receiverTime(after);
+	return !!left && !!right && left.start < right.end;
+}
+
+function finishesBefore(before: string, after: string) {
+	const left = receiverTime(before);
+	const right = receiverTime(after);
+	return !!left && !!right && left.end <= right.start;
 }
 
 function insideDecision(decision: { receivedAt: unknown; finishedAt: unknown }, operation: { startedAt: unknown; finishedAt: unknown }) {
@@ -59,9 +70,17 @@ export async function confirmHistoricalOrdinaryReadbacks(
 	const expected = new Map(windows.flatMap(window => window.scopes.map(scope => [scope.id, { window, scope }] as const)));
 	const found = new Set<number>();
 	const requests = new Set<string>();
-	const challenges = new Map<string, { scope: number; pod: string; purpose: string; expires: string; issued: string; discoverySentAt: string }>();
+	const challenges = new Map<string, { scope: number; pod: string; purpose: string; expires: string; issued: string;
+		discoverySentAt: string; lastWrongReplica?: string }>();
+	const issued = new Set<string>();
+	const selected = new Set<string>();
 	const gates = new Map<number, GateObservation[]>();
-	for (const submission of submissions) {
+	const bySendTime = [...submissions].sort((left, right) => {
+		const first = receiverTime(left?.sentAt)?.start ?? -1n;
+		const second = receiverTime(right?.sentAt)?.start ?? -1n;
+		return first < second ? -1 : first > second ? 1 : 0;
+	});
+	for (const submission of bySendTime) {
 		const evidence = expected.get(submission?.scopeId);
 		const scope = submission?.scope;
 		assert(evidence && submission.run === evidence.window.run && submission.attempt === 1 &&
@@ -83,25 +102,43 @@ export async function confirmHistoricalOrdinaryReadbacks(
 		const matching = decisions.filter(decision => decision?.request === submission.request);
 		assert(matching.length === 1, "original readback request has no unique receiver decision");
 		const [decision] = matching;
+		const wrongReplica = submission.kind === "redeem" && decision.status === 421;
 		assert(decision.run === submission.run && decision.attempt === 1 && decision.scopeId === submission.scopeId &&
-			decision.installation === installation && decision.pod === submission.pod && decision.purpose === submission.purpose &&
+			decision.installation === installation && decision.purpose === submission.purpose &&
+			(wrongReplica ? validId(decision.pod) && decision.pod !== submission.pod : decision.pod === submission.pod) &&
 			isDeepStrictEqual(decision.scope, scope) &&
 			ordered(submission.sentAt, decision.receivedAt) && ordered(decision.receivedAt, decision.finishedAt) &&
-			Date.parse(decision.finishedAt) < Date.parse(verifyStartedAt),
+			finishesBefore(decision.finishedAt, verifyStartedAt),
 			"receiver decision conflicts with the original submission");
 		const children = operations.filter(operation => operation?.request === submission.request);
 		if (submission.kind === "discover") {
-			assert(decision.status === 200 && validId(decision.challenge) && !challenges.has(decision.challenge) &&
-				ordered(decision.finishedAt, decision.expiresAt) && children.length === 0, "original challenge issuance is incomplete");
-			challenges.set(decision.challenge, { scope: submission.scopeId, pod: submission.pod,
-				purpose: submission.purpose, issued: decision.finishedAt, expires: decision.expiresAt, discoverySentAt: submission.sentAt });
+			assert(decision.status === 200 && validId(decision.challenge) && !issued.has(decision.challenge) &&
+				finishesBefore(decision.finishedAt, decision.expiresAt) && children.length === 0 &&
+				decision.gate === undefined && decision.receiverTimeline === undefined, "original challenge issuance is incomplete");
+			issued.add(decision.challenge);
+			const key = JSON.stringify([scope.registration, submission.pod]);
+			if (!selected.has(key)) {
+				selected.add(key);
+				challenges.set(decision.challenge, { scope: submission.scopeId, pod: submission.pod,
+					purpose: submission.purpose, issued: decision.finishedAt, expires: decision.expiresAt, discoverySentAt: submission.sentAt });
+			}
 		} else {
 			const challenge = challenges.get(submission.challenge);
 			assert(submission.kind === "redeem" && challenge?.scope === submission.scopeId &&
 				challenge.pod === submission.pod && challenge.purpose === submission.purpose &&
-				submission.challenge === decision.challenge && ordered(challenge.issued, submission.sentAt) &&
-				Date.parse(decision.receivedAt) < Date.parse(challenge.expires),
+				(decision.challenge === submission.challenge || wrongReplica && decision.challenge === undefined) &&
+				ordered(challenge.issued, submission.sentAt) &&
+				(!challenge.lastWrongReplica || finishesBefore(challenge.lastWrongReplica, submission.sentAt)) &&
+				finishesBefore(decision.receivedAt, challenge.expires),
 				"original redemption is not bound to its receiver challenge");
+			if (wrongReplica) {
+				assert(children.length === 0 && decision.gate === undefined && decision.receiverTimeline === undefined &&
+					(decision.stage === undefined || decision.stage === "before-binding"),
+					"wrong-replica response conflicts with an original redemption");
+				challenge.lastWrongReplica = decision.finishedAt;
+				requests.add(submission.request);
+				continue;
+			}
 			challenges.delete(submission.challenge);
 			const domains = decision.stage === "before-binding" && decision.status === 403 ? [] :
 				decision.stage === "workers" && decision.status === 503 ? ["workers"] :
@@ -111,6 +148,9 @@ export async function confirmHistoricalOrdinaryReadbacks(
 				operation.domain === domain && validId(operation.id) && operation.installation === installation &&
 				["completed", "rejected", "cancelled"].includes(operation.state) &&
 				insideDecision(decision, operation)).length === 1), "original downstream read has no terminal record");
+			assert((decision.status === 200 || decision.gate === undefined) &&
+				(decision.stage === "gate" || decision.receiverTimeline === undefined),
+				"receiver status conflicts with the original readback outcome");
 			if (decision.stage === "gate") {
 				const workers = children.find(operation => operation.domain === "workers");
 				// The protected reader must preserve the original receiver's observations of its

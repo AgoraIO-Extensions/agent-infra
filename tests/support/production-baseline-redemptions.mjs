@@ -133,6 +133,10 @@ function acceptanceRecords(archives, installationId, namespaceUid) {
 							...(source === "worker" && {
 								result: passed.includes(template) ? "passed" : "failed",
 								...(passed.includes(template) && { resultObservedAt: at(4) }),
+								...(run === 49699318331 &&
+									template === "codex" && {
+										resultObservedAt: "2026-12-17T05:09:55.000Z",
+									}),
 							}),
 							children: [],
 						})),
@@ -183,7 +187,11 @@ export async function syntheticHistoricalScopes(archives, snapshot) {
 	return names;
 }
 
-export function historicalRedemptionFixture(archives, installation) {
+export function historicalRedemptionFixture(
+	archives,
+	installation,
+	wrongReplica = false,
+) {
 	const archiveList = [...archives];
 	const submissions = [];
 	const decisions = [];
@@ -255,6 +263,24 @@ export function historicalRedemptionFixture(archives, installation) {
 				challenge,
 			},
 		);
+		if (wrongReplica && verified && run === 49489674128) {
+			const request = `wrong-replica-${archive.id}`;
+			submissions.push({
+				...scope,
+				request,
+				kind: "redeem",
+				sentAt: timestamp(3.1),
+				challenge,
+			});
+			decisions.push({
+				...scope,
+				request,
+				status: 421,
+				pod: "another-receiver-replica",
+				receivedAt: timestamp(3.2),
+				finishedAt: timestamp(3.3),
+			});
+		}
 		for (const [domain, startedAt, finishedAt] of verified
 			? [
 					["workers", timestamp(5.1), workerReturnedAt],

@@ -145,11 +145,13 @@ export function stagingFixture(
 		plan: digest(JSON.stringify(plan)),
 		file: digest(planFile),
 		targetUid,
+		beforeWrites: "2026-12-15T05:00:00Z",
+		retiredBy: "2026-12-15T05:01:08Z",
+		refreshedBy: "2026-12-15T05:04:59Z",
 	};
 	const records = {
 		planFile,
 		readbacks: [],
-		authorizations: [],
 		authoritativeNamespace: { deploy: source, rollback: source },
 		workloadsBefore: [
 			{
@@ -201,17 +203,6 @@ export function stagingFixture(
 				"authorization.k8s.io/decision": "allow",
 				"authorization.k8s.io/reason": approvalReason,
 			};
-			records.authorizations.push({
-				auditId: id,
-				planSha256: approval.plan,
-				actor: systemActor,
-				namespaceUid: targetUid,
-				resourceName: objectRef.name,
-				verb,
-				reason: approvalReason,
-				approvedAt: time(0),
-				expiresAt: time(300),
-			});
 		}
 		if (verb === "create")
 			event.objectRef = {

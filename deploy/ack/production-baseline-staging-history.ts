@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { receiverTime } from "./historical-ordinary-readback-records.ts";
-import { stagingWorkloadAuditCovered, type AuditEvent, type HelmAuditRecord } from "./production-baseline-audit.ts";
+import { auditResponseComplete, stagingWorkloadAuditCovered, type AuditEvent, type HelmAuditRecord } from "./production-baseline-audit.ts";
 
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 const namespace = "agent-infra-helm-history";
@@ -15,14 +15,16 @@ export const stagingRefreshApproval = {
 	plan: "1cf8ca0418ee4886b4edfdb1dde78d7a778acb6eb5fcf7ee4582aa3c2259d209",
 	file: "196fe36caa2f79a0f52b35d14bf158ca6c898971f99817a99a5a3fe756a9c901",
 	targetUid: "eabc3ffd-8bef-4848-915b-1b078c92eeae",
+	// GitHub timestamps of the no-write plan check and the two completion reports.
+	beforeWrites: "2026-12-15T04:32:43Z",
+	retiredBy: "2026-12-15T04:43:20Z",
+	refreshedBy: "2026-12-15T05:09:58Z",
 };
 
 type Stamp = { uid: string; resourceVersion: string; payloadSha256: string; labelsSha256: string; status: string };
 type Action = { revision: number; status: string; action: "retire" | "keep" | "replace" | "create";
 	previous?: Stamp; desired?: { sourceUid: string; sourceResourceVersion: string; sourcePayloadSha256: string; payloadSha256: string } };
 type Readbacks = { revision: number; sourceBefore?: string; sourceAfter?: string; targetBefore?: string; targetAfter?: string };
-type Authorization = { planSha256: string; auditId: string; actor: string; namespaceUid: string;
-	resourceName: string; verb: string; reason: string; approvedAt: string; expiresAt: string };
 type NativeWorkload = StagingWorkload & { readAt: string; absent?: boolean; metadata?: { uid: string; resourceVersion: string;
 	deletionTimestamp?: string; labels: Record<string, string>; annotations: Record<string, string> } };
 export type StagingHistoryRecords = {
@@ -30,7 +32,6 @@ export type StagingHistoryRecords = {
 	namespaces: { source: [string, string]; target: [string, string] };
 	inventories: { source: [string, string]; target: [string, string] };
 	readbacks: Readbacks[];
-	authorizations: Authorization[];
 	workloadsBefore: NativeWorkload[];
 	workloadsAfter: NativeWorkload[];
 	authoritativeNamespace: { deploy: string; rollback: string };
@@ -68,7 +69,7 @@ export function proveStagingHistory(events: AuditEvent[], writes: AuditEvent[], 
 	workloadMutations: AuditEvent[], from: string, through: string) {
 	const approved = stagingRefreshApproval;
 	assert(records && typeof records.planFile === "string" && records.namespaces && records.inventories &&
-		Array.isArray(records.readbacks) && Array.isArray(records.authorizations) &&
+		Array.isArray(records.readbacks) &&
 		Array.isArray(records.workloadsBefore) && Array.isArray(records.workloadsAfter) &&
 		records.authoritativeNamespace, "staging history native batch and kept records unavailable");
 	const plan = JSON.parse(records.planFile) as { target: { release: string; workloadNamespace: string; historyNamespace: string };
@@ -102,16 +103,17 @@ export function proveStagingHistory(events: AuditEvent[], writes: AuditEvent[], 
 	assert(Array.isArray(plan.actions) && plan.actions.length === 16 &&
 		plan.actions.every((action, index) => action.revision === 161 + index && action.action ===
 			(index < 6 ? "retire" : index < 9 ? "keep" : index === 9 ? "replace" : "create")) &&
-		records.readbacks.length === plan.actions.length && records.authorizations.length === 19 && writes.length === 19,
+		records.readbacks.length === plan.actions.length && writes.length === 19,
 		"staging history operation set does not match the approved plan");
 	const observed = new Set<string>();
 	function native(id: string) {
-		const terminals = events.filter(event => event.auditID === id && event.stage === "ResponseComplete");
-		const [terminal] = terminals;
-		assert(id && !observed.has(id) && terminals.length === 1 && terminal && !terminal.impersonatedUser &&
-			Date.parse(terminal.requestReceivedTimestamp) >= Date.parse(from) &&
-			Date.parse(terminal.requestReceivedTimestamp) <= Date.parse(terminal.stageTimestamp) &&
-			Date.parse(terminal.stageTimestamp) < Date.parse(through), "staging history native observation unavailable");
+		const terminal = auditResponseComplete(events.filter(event => event.auditID === id));
+		const request = receiverTime(terminal?.requestReceivedTimestamp);
+		const finish = receiverTime(terminal?.stageTimestamp);
+		const anchor = receiverTime(from);
+		const verify = receiverTime(through);
+		assert(id && !observed.has(id) && terminal && !terminal.impersonatedUser && request && finish && anchor && verify &&
+			anchor.start <= request.start && finish.end <= verify.start, "staging history native observation unavailable");
 		observed.add(id);
 		return terminal;
 	}
@@ -137,6 +139,11 @@ export function proveStagingHistory(events: AuditEvent[], writes: AuditEvent[], 
 	const afterSource = inventory(records.inventories.source[1], authority, retained);
 	const beforeTarget = inventory(records.inventories.target[0], namespace, prior);
 	const afterTarget = inventory(records.inventories.target[1], namespace, retained);
+	const sourceUids = new Set([beforeSource, afterSource].flatMap(list => list.data.objects.map(([, uid]) => uid)));
+	assert([beforeTarget, afterTarget].every(list => list.data.objects.every(([, uid]) => !sourceUids.has(uid))),
+		"staging history target identity overlaps the authoritative namespace");
+	const versions = new Map<string, HelmAuditRecord>();
+	const versionKey = (record: HelmAuditRecord) => JSON.stringify([record.namespace, record.name, record.uid, record.resourceVersion]);
 	function read(id: string | undefined, name: string, ns: string, listed: ReturnType<typeof inventory>) {
 		const identity = listed.data.objects.find(([key]) => key === name);
 		if (!identity) {
@@ -155,6 +162,11 @@ export function proveStagingHistory(events: AuditEvent[], writes: AuditEvent[], 
 			(!event.objectRef?.uid || event.objectRef.uid === observed.uid) &&
 			(!event.objectRef?.resourceVersion || event.objectRef.resourceVersion === observed.resourceVersion),
 			"staging history native object identity conflicts with readback");
+		const response = event.stagingHistory!.response!;
+		const key = versionKey(response);
+		assert(!versions.has(key) || isDeepStrictEqual(versions.get(key), response),
+			"staging history native readback contradicts the same object version");
+		versions.set(key, response);
 		return { event, stamp: observed };
 	}
 	function namespaceReads(ids: [string, string], name: string, uid: string) {
@@ -180,16 +192,15 @@ export function proveStagingHistory(events: AuditEvent[], writes: AuditEvent[], 
 		assert(candidates.length === 1 && candidate && !requests.has(candidate.auditID),
 			"staging history concrete operation unproven");
 		const event = native(candidate.auditID);
-		const matches = records.authorizations.filter(item => item.auditId === event.auditID);
-		const [authorization] = matches;
 		const path = route(event);
+		const requested = receiverTime(event.requestReceivedTimestamp);
+		const completed = receiverTime(event.stageTimestamp);
+		const beforeWrites = receiverTime(approved.beforeWrites);
+		const reportedBy = receiverTime(verb === "delete" ? approved.retiredBy : approved.refreshedBy);
 		assert(event.responseStatus?.code === code && path.pathname === (verb === "create" ? collection : `${collection}/${name}`) &&
-			!path.searchParams.has("dryRun") && matches.length === 1 && authorization &&
-			authorization.planSha256 === approved.plan && authorization.namespaceUid === approved.targetUid &&
-			authorization.resourceName === name && authorization.verb === verb && authorization.actor === event.user.username &&
-			event.authorization?.decision === "allow" && !!authorization.reason && authorization.reason === event.authorization.reason &&
-			Date.parse(authorization.approvedAt) < Date.parse(event.requestReceivedTimestamp) &&
-			Date.parse(event.stageTimestamp) <= Date.parse(authorization.expiresAt),
+			!path.searchParams.has("dryRun") && event.user.username &&
+			event.authorization?.decision === "allow" && requested && completed && beforeWrites && reportedBy &&
+			beforeWrites.end <= requested.start && completed.end <= reportedBy.start,
 			"staging history mutation authorization unproven");
 		requests.add(event.auditID);
 		return event;
@@ -220,7 +231,8 @@ export function proveStagingHistory(events: AuditEvent[], writes: AuditEvent[], 
 			[after.event, current.event].every(event => earlier(end, event));
 		if (action.action === "retire") {
 			const deletion = write(name, "delete", 200);
-			assert((!deletion.objectRef?.uid || deletion.objectRef.uid === old.stamp?.uid) &&
+			assert(!deletion.deleteDryRun && (!deletion.objectRef?.uid || deletion.objectRef.uid === old.stamp?.uid) &&
+				(!deletion.objectRef?.resourceVersion || deletion.objectRef.resourceVersion === old.stamp?.resourceVersion) &&
 				isDeepStrictEqual(deletion.stagingHistory?.preconditions, { uid: old.stamp?.uid, resourceVersion: old.stamp?.resourceVersion }) &&
 				surrounds(deletion, deletion), "staging history deleted object identity unproven");
 			retired.push(deletion);
@@ -229,13 +241,15 @@ export function proveStagingHistory(events: AuditEvent[], writes: AuditEvent[], 
 		assert(current.stamp?.payloadSha256 === action.desired?.payloadSha256 && current.stamp?.status === action.status &&
 			current.stamp?.labelsSha256 === before.stamp?.labelsSha256, "staging history committed payload unproven");
 		if (action.action === "keep") {
-			assert(isDeepStrictEqual(old.stamp, current.stamp), "staging history kept object changed");
+			assert(isDeepStrictEqual(old.event.stagingHistory?.response, current.event.stagingHistory?.response),
+				"staging history kept object changed");
 			keepBounds.push(surrounds);
 			continue;
 		}
 		const update = write(name, "update", 200);
 		const request = update.stagingHistory?.request;
 		const response = update.stagingHistory?.response;
+		const readback = current.event.stagingHistory?.response;
 		const committed = stamp(response, name, namespace);
 		let begin = update;
 		let previous = old.stamp;
@@ -256,6 +270,7 @@ export function proveStagingHistory(events: AuditEvent[], writes: AuditEvent[], 
 		const requested = stamp(request, name, namespace);
 		assert(previous && requested.uid === previous.uid && requested.resourceVersion === previous.resourceVersion &&
 			request?.refresh === approved.plan && !request.reservation && response?.refresh === approved.plan && !response.reservation &&
+			readback?.refresh === approved.plan && !readback.reservation &&
 			isDeepStrictEqual(committed, { ...requested, resourceVersion: committed.resourceVersion }) &&
 			committed.resourceVersion !== previous.resourceVersion && isDeepStrictEqual(committed, current.stamp) &&
 			(!update.objectRef?.uid || update.objectRef.uid === committed.uid) &&
@@ -265,6 +280,9 @@ export function proveStagingHistory(events: AuditEvent[], writes: AuditEvent[], 
 		refreshed.push(begin, ...(begin === update ? [] : [update]));
 	}
 	assert(requests.size === writes.length && retired.every(event => earlier(event, refreshed[0]!)) &&
+		[retired, refreshed].every(batch => new Set(batch.map(event => event.user.username)).size === 1) &&
+		[beforeSource, beforeTarget].every(list => retired.every(event => earlier(list.event, event))) &&
+		[afterSource, afterTarget].every(list => earlier(refreshed.at(-1)!, list.event)) &&
 		keepBounds.every(surrounds => retired.every(event => surrounds(event, refreshed.at(-1)!))) &&
 		records.workloadsBefore.every(observation => Date.parse(observation.readAt) >= Date.parse(from) &&
 			retired.every(event => Date.parse(observation.readAt) < Date.parse(event.requestReceivedTimestamp))) &&
@@ -272,6 +290,18 @@ export function proveStagingHistory(events: AuditEvent[], writes: AuditEvent[], 
 			Date.parse(observation.readAt) > Date.parse(refreshed.at(-1)!.stageTimestamp)) &&
 		namespaceBounds.every(([before, after]) => [...retired, ...refreshed].every(event => earlier(before!, event) && earlier(event, after!))),
 		"staging history batch order or namespace identity unproven");
+	const relevantReads = new Set(events.filter(event => event.verb === "get" && event.stage === "ResponseComplete" &&
+		event.responseStatus?.code === 200 && ["agent-infra", namespace].includes(event.objectRef?.namespace ?? "") &&
+		/^sh\.helm\.release\.v1\.agent-infra\.v(?:16[1-9]|17[0-6])$/u.test(event.objectRef?.name ?? "") &&
+		!observed.has(event.auditID) && event.stagingHistory?.response).map(event => event.auditID));
+	for (const id of relevantReads) {
+		const terminal = auditResponseComplete(events.filter(event => event.auditID === id));
+		const response = terminal?.stagingHistory?.response;
+		assert(response, "staging history native observation unavailable");
+		const prior = versions.get(versionKey(response));
+		assert(!prior || isDeepStrictEqual(prior, response), "staging history native readback contradicts the same object version");
+		versions.set(versionKey(response), response);
+	}
 	return { records, observations: events.filter(event => observed.has(event.auditID) && event.stage === "ResponseComplete")
 		.sort((a, b) => a.auditID.localeCompare(b.auditID)) };
 }

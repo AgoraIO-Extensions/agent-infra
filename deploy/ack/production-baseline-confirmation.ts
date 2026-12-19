@@ -7,7 +7,7 @@ import { isDeepStrictEqual } from "node:util";
 import { inClusterKubernetesServer, kubernetesOidcToken, kubernetesRunnerCaFile } from "./github-oidc-credential.ts";
 import { confirmHistoricalOrdinaryReadbacks, receiverTime, type HistoricalGateBounds } from "./historical-ordinary-readback-records.ts";
 import { measurementAdoptionIsFresh, productionMeasurementAuthorizationRevision, productionMeasurementPrincipal } from "./preflight-attempts.ts";
-import type { AuditEvent, AuditTarget } from "./production-baseline-audit.ts";
+import { auditResponseComplete, type AuditEvent, type AuditTarget } from "./production-baseline-audit.ts";
 import { affectsProtectedDeploymentLog, confirmAcceptanceEffects, observeAcceptanceAudit } from "./production-baseline-acceptance.ts";
 import { proveStagingHistory, type StagingHistoryRecords } from "./production-baseline-staging-history.ts";
 import type { ProductionAdoption } from "./production-adoption.ts";
@@ -209,44 +209,10 @@ function mayAffectObject(event: AuditEvent, namespace: string | undefined, name:
 	return !selector || (selector[1] === "!=" ? selector[2] !== name : selector[2] === name);
 }
 
-// Kubernetes emits only the stages selected by the audit policy. Treat the
-// fields omitted from an early stage as unknown and check every retained stage.
-function mutationTerminal(group: AuditEvent[]) {
-	const terminal = group.find(event => completed(event));
-	if (!terminal || group.filter(event => completed(event)).length !== 1) return;
-	const fields = ["resource", "namespace", "name", "uid", "apiGroup", "apiVersion", "subresource"] as const;
-	const path = new URL(terminal.requestURI, inClusterKubernetesServer).pathname;
-	const coreNamed = /^\/api\/v1\/namespaces\/[^/]+\/secrets\/[^/]+$/u.test(path);
-	const stages = ["RequestReceived", "ResponseStarted", "ResponseComplete"];
-	const seen = new Set<string>();
-	for (const event of [...group].sort((left, right) => stages.indexOf(left.stage) - stages.indexOf(right.stage))) {
-			const received = receiverTime(event.requestReceivedTimestamp);
-		const time = receiverTime(event.stageTimestamp);
-		const finish = receiverTime(terminal.stageTimestamp);
-		const earlier = stages.slice(0, stages.indexOf(event.stage));
-		if (!stages.includes(event.stage) || seen.has(event.stage) || (coreNamed && !coreV1Object(event)) ||
-			!received || !time || !finish || received.start > time.start || time.start > finish.start ||
-			!group.every(stage => !earlier.includes(stage.stage) || (receiverTime(stage.stageTimestamp)?.start ?? finish.end) <= time.start) ||
-			event.requestReceivedTimestamp !== terminal.requestReceivedTimestamp ||
-			event.requestURI !== terminal.requestURI || event.verb !== terminal.verb ||
-			!isDeepStrictEqual(event.user, terminal.user) ||
-			!isDeepStrictEqual(event.impersonatedUser, terminal.impersonatedUser) ||
-			(event.responseStatus?.code !== undefined && event.responseStatus.code !== terminal.responseStatus!.code) ||
-			(event.objectRef?.uid && terminal.objectResponse?.uid && event.objectRef.uid !== terminal.objectResponse.uid) ||
-			(terminal.verb === "get" && event.objectRef?.resourceVersion && terminal.objectResponse?.resourceVersion &&
-				event.objectRef.resourceVersion !== terminal.objectResponse.resourceVersion) ||
-			fields.some(field => event.objectRef?.[field] && group.some(other =>
-				other.objectRef?.[field] && event.objectRef?.[field] !== other.objectRef?.[field])))
-			return;
-		seen.add(event.stage);
-	}
-	return terminal;
-}
-
 function auditTerminals(events: AuditEvent[], relevant: AuditEvent[]) {
 	const groups = new Map(relevant.map(event => [event.auditID, [] as AuditEvent[]]));
 	for (const event of events) groups.get(event.auditID)?.push(event);
-	return new Map([...groups].map(([id, group]) => [id, mutationTerminal(group)]));
+	return new Map([...groups].map(([id, group]) => [id, auditResponseComplete(group)]));
 }
 
 function requestMayAffectObject(event: AuditEvent, terminal: AuditEvent | undefined,
@@ -615,7 +581,8 @@ export function proveHistoricalBaseline(events: AuditEvent[], snapshot: Baseline
 		(!productionActor(event) || !ownDiagnostics(terminals.get(event.auditID) ?? event))),
 		"protected log changed outside its original write");
 	assert(relevant.every(event => !afterAnchor(event) || !productionActor(event) ||
-		event.auditID === consumed || retention?.has(event.auditID) || ownDiagnostics(event)), "unexplained production-side mutation after the anchor");
+		event.auditID === consumed || retention?.has(event.auditID) ||
+		(terminals.get(event.auditID) && ownDiagnostics(terminals.get(event.auditID)!))), "unexplained production-side mutation after the anchor");
 	assert(!relevant.some(event => requestMayAffectObject(event, terminals.get(event.auditID), "agent-infra-deployer", "production-secret-baseline") &&
 		unsettledOrAfterAnchor(event) && (event.auditID !== consumed || !hasTerminal(event))),
 		"protected result or secret baseline has an additional write");

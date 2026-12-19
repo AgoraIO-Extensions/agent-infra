@@ -26,6 +26,13 @@ import {
 	uid,
 } from "./production-baseline-evidence.mjs";
 import {
+	addEarlyLogStage,
+	applyNativeAuditVariant,
+	applyNativeReadbackVariant,
+	nativeAuditVariants,
+	nativeReadbackVariants,
+} from "./production-baseline-native-mutations.mjs";
+import {
 	historicalRedemptionFixture,
 	syntheticHistoricalScopes,
 } from "./production-baseline-redemptions.mjs";
@@ -261,7 +268,7 @@ const common = {
 	reader,
 	readSnapshot: async () => ({ ...snapshot, baseline: object() }),
 	readAudit: () => ({
-		events: withRetention(readAudit()),
+		events: addEarlyLogStage(withRetention(readAudit())),
 		cluster: `c${"a".repeat(32)}`,
 		project: "test-ack-audit",
 	}),
@@ -270,6 +277,7 @@ const common = {
 		const records = historicalRedemptionFixture(
 			fixture.archives.values(),
 			snapshot.installationId,
+			true,
 		);
 		if (retentionControl)
 			records.acceptance
@@ -1373,10 +1381,16 @@ if (postClaimDrift) {
 				});
 				Object.assign(list, parseProductionBaselineAuditEvent(raw));
 			}
+			applyNativeAuditVariant(
+				postClaimDrift,
+				observation.events,
+				staged.records,
+			);
 			return observation;
 		},
 		readRedemptions() {
 			const records = common.readRedemptions();
+			applyNativeReadbackVariant(postClaimDrift, records);
 			acceptanceReads++;
 			if (postClaimDrift === "staging-entire-batch-missing")
 				records.staging = [];
@@ -1497,7 +1511,7 @@ if (postClaimDrift) {
 		applyAction,
 		postClaimDrift === "late-migration"
 			? /Job creation/u
-			: /changed after (?:consumption|initial confirmation)|native production Plan|production original artifact|independent post-Plan production Verify|audit source changed|consumption audit unavailable|downstream operation|protected log changed|protected log and retention coverage|audit identity conflicts|observed subjects or templates|template request coverage|closed terminal outcome|unexplained protected mutation|principal stop|unattributed protected log|database transaction|staging history/u,
+			: /changed after (?:consumption|initial confirmation)|native production Plan|production original artifact|independent post-Plan production Verify|audit source changed|consumption audit unavailable|downstream operation|protected log changed|protected log and retention coverage|protected log creation time|audit identity conflicts|observed subjects or templates|template request coverage|closed terminal outcome|unexplained protected mutation|principal (stop|readback)|unattributed protected log|database transaction|staging history|receiver (decision|status) conflicts|redemption is not bound|contradictory terminal state/u,
 	);
 	const stoppedBeforeClaim = [
 		"acceptance-before-claim",
@@ -1527,6 +1541,8 @@ if (postClaimDrift) {
 		"staging-kept-read-missing",
 		"staging-replacement-wrong-rv",
 		"staging-out-of-approval",
+		...nativeAuditVariants,
+		...nativeReadbackVariants,
 	].includes(postClaimDrift);
 	assert.equal(
 		apply.baselineConsumption?.state,

@@ -1064,6 +1064,7 @@ test("receiver decisions and downstream completion must independently match ever
 	const companion = {
 		...laterRejection,
 		request: "redeem-companion",
+		pod: "companion-receiver-pod",
 		status: 200,
 		stage: "gate",
 		gate: { ...outerSuccess.gate, directoryMigrationTime: null },
@@ -1079,12 +1080,14 @@ test("receiver decisions and downstream completion must independently match ever
 		{
 			...laterRequest,
 			request: "discover-companion",
+			pod: companion.pod,
 			kind: "discover",
 			sentAt: "2026-12-15T12:20:15Z",
 		},
 		{
 			...laterRequest,
 			request: companion.request,
+			pod: companion.pod,
 			sentAt: "2026-12-15T12:20:19Z",
 			challenge: companionChallenge,
 		},
@@ -1097,6 +1100,9 @@ test("receiver decisions and downstream completion must independently match ever
 			finishedAt: "2026-12-15T12:20:17Z",
 			challenge: companionChallenge,
 			expiresAt: "2026-12-15T12:21:00Z",
+			stage: undefined,
+			gate: undefined,
+			receiverTimeline: undefined,
 		},
 		{
 			...companion,
@@ -1136,6 +1142,26 @@ test("receiver decisions and downstream completion must independently match ever
 		(await read(receiver200WithUnknownDirectory)).originals.length,
 		3,
 	);
+	const discoveryWithGate = structuredClone(receiver200WithUnknownDirectory);
+	discoveryWithGate.decisions.find(
+		(row) => row.request === "discover-companion",
+	).gate = companion.gate;
+	await assert.rejects(
+		() => read(discoveryWithGate),
+		/original challenge issuance is incomplete/u,
+	);
+	const repeatedPod = structuredClone(receiver200WithUnknownDirectory);
+	for (const row of [...repeatedPod.submissions, ...repeatedPod.decisions]) {
+		if (
+			row.request === "discover-companion" ||
+			row.request === companion.request
+		)
+			row.pod = laterRejection.pod;
+	}
+	await assert.rejects(
+		() => read(repeatedPod),
+		/not bound to its receiver challenge/u,
+	);
 	const altered = (change) => {
 		const clone = structuredClone(receiver200WithUnknownDirectory);
 		const decision = clone.decisions.find(
@@ -1162,6 +1188,7 @@ test("receiver decisions and downstream completion must independently match ever
 					read(
 						altered(({ decision, boundary }) => {
 							decision.status = status;
+							if (status === 503) delete decision.gate;
 							boundary(domain, "2026-12-15T12:20:24.900Z");
 						}),
 					),
@@ -1173,6 +1200,7 @@ test("receiver decisions and downstream completion must independently match ever
 					read(
 						altered(({ decision, operation }) => {
 							decision.status = status;
+							if (status === 503) delete decision.gate;
 							operation("workers").state = state;
 						}),
 					),
@@ -1227,6 +1255,7 @@ test("receiver decisions and downstream completion must independently match ever
 		await assert.rejects(() => read(altered(change)), /no terminal record/u);
 	const precise = altered(({ clone, decision, operation, boundary }) => {
 		decision.status = 503;
+		delete decision.gate;
 		boundary("workers", "2026-12-15T12:20:25.000100001Z");
 		boundary("directory", "2026-12-15T12:20:25.000100002Z");
 		operation("platform").finishedAt = "2026-12-15T12:20:25.900Z";
@@ -1248,7 +1277,7 @@ test("receiver decisions and downstream completion must independently match ever
 		clone.decisions.push({
 			...decision,
 			request,
-			pod,
+			pod: "another-receiver-pod",
 			status: 421,
 			stage: "before-binding",
 			receivedAt: "2026-12-15T12:20:18.100Z",

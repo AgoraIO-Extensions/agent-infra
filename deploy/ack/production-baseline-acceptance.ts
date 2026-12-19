@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { isDeepStrictEqual } from "node:util";
 import { receiverTime } from "./historical-ordinary-readback-records.ts";
-import type { AuditEvent } from "./production-baseline-audit.ts";
+import { auditResponseComplete, type AuditEvent } from "./production-baseline-audit.ts";
 import type { BaselineSnapshot } from "./production-baseline-confirmation.ts";
 import type { readBaselineHistory } from "../release/production-baseline-history.ts";
 
@@ -67,6 +67,16 @@ function finishesBefore(completedAt: string | undefined, startsAt: string | unde
 	return !!completed && !!started && completed.end <= started.start;
 }
 
+function couldHaveOccurred(at: string | undefined, completedAt: string, startedAt?: string) {
+	const observation = receiverTime(at);
+	const completion = receiverTime(completedAt);
+	const start = receiverTime(startedAt);
+	// Kubernetes creationTimestamp is usually second-precision. Overlapping
+	// time buckets cannot establish that creation followed the response.
+	return !!observation && !!completion && observation.start < completion.end &&
+		(startedAt === undefined || !!start && start.start < observation.end);
+}
+
 function overlapsPlan(event: AuditEvent, attempt: Acceptance, terminal: AuditEvent | undefined) {
 	const request = receiverTime(event.requestReceivedTimestamp);
 	const response = receiverTime(terminal?.stageTimestamp);
@@ -93,13 +103,16 @@ function principalStoppedBeforeProvision(
 		`historical acceptance ${attempt.run}/1 has no original principal stop`);
 	for (const [index, request] of probes.entries()) {
 		const prior = probes[index - 1];
+		const earliest = receiverTime(prior?.completedAt ?? attempt.startedAt);
+		const started = receiverTime(request.startedAt);
+		const ended = receiverTime(request.completedAt);
+		const command = receiverTime(boundary.command.completedAt);
 		assert(typeof request.id === "string" && request.id && !recordIds.has(request.id) &&
 			request.run === attempt.run && request.attempt === 1 && request.installationId === snapshot.installationId &&
 			request.namespaceUid === snapshot.namespaceUid && request.method === "GET" &&
 			request.route === (index === 0 ? "/api/v2/me/api-identity" : "/api/v1/audit") &&
-			Date.parse(request.startedAt) >= Date.parse(prior?.completedAt ?? attempt.startedAt) &&
-			Date.parse(request.startedAt) <= Date.parse(request.completedAt) &&
-			Date.parse(request.completedAt) <= Date.parse(boundary.command.completedAt) &&
+			earliest && started && ended && command &&
+			earliest.start < started.end && started.start < ended.end && ended.start < command.end &&
 			(index < probes.length - 1 ? request.status === 200 : [401, 403].includes(request.status)),
 			`historical acceptance ${attempt.run}/1 principal readback conflicts with its original stop`);
 		recordIds.add(request.id);
@@ -126,13 +139,10 @@ export function observeAcceptanceAudit(attempts: Acceptance[], events: AuditEven
 		const ids = [...new Set(attributable.map(event => event.auditID))];
 		const terminals = ids.map(id => {
 			const group = events.filter(event => event.auditID === id);
-			const completed = group.filter(event => event.stage === "ResponseComplete");
-			assert(completed.length === 1 && completed[0] && occurred(completed[0], attempt) &&
-				group.every(event => event.verb === completed[0]!.verb && event.requestURI === completed[0]!.requestURI &&
-					event.requestReceivedTimestamp === completed[0]!.requestReceivedTimestamp &&
-					isDeepStrictEqual(event.user, completed[0]!.user)),
+			const completed = auditResponseComplete(group);
+			assert(completed && occurred(completed, attempt),
 				`${extension} has a request with incomplete or contradictory terminal state`);
-			return completed[0];
+			return completed;
 		});
 		const savePath = `${logCollection(attempt.logNamespace!)}/${attempt.log}`;
 		assert(events.every(event => route(event).pathname !== savePath ||
@@ -204,6 +214,11 @@ export function confirmAcceptanceEffects(
 				finishesBefore((index === 0 ? save : ordered[index - 1])?.stageTimestamp, event.requestReceivedTimestamp)) &&
 			isDeepStrictEqual(row.log.lists, ordered.map(event => event?.auditID)),
 			`${extension} protected log and retention coverage or enumeration order unproven`);
+		assert(couldHaveOccurred(save.objectResponse?.creationTimestamp, save.stageTimestamp,
+			save.responseStatus?.code === 201 ? save.requestReceivedTimestamp : undefined) &&
+			ordered.every(event => event!.logListInventory!.objects.every(([, , , created]) =>
+				couldHaveOccurred(created, event!.stageTimestamp))),
+			`${extension} protected log creation time conflicts with its native response`);
 		const inventory = ordered.flatMap(event => event!.logListInventory!.objects
 			.filter(([name]) => logName.test(name))
 			.map(identity => ({ namespace: event!.objectRef!.namespace!, identity })));
@@ -222,7 +237,11 @@ export function confirmAcceptanceEffects(
 		assert(deletions.length === toPrune.length && toPrune.every(({ namespace, identity }, position) => {
 			const [name, uid, resourceVersion] = identity;
 			const event = deletions.find(candidate => route(candidate).pathname === `${logCollection(namespace)}/${name}`);
+			const ref = event?.objectRef;
 			if (!event || protectedNames.has(name) || route(event).search || event.responseStatus?.code !== 200 ||
+				event.deleteDryRun || ref?.resource !== "secrets" || ref.name !== name || ref.namespace !== namespace ||
+				ref.apiGroup || (ref.apiVersion && ref.apiVersion !== "v1") || ref.subresource ||
+				(ref.uid && ref.uid !== uid) || (ref.resourceVersion && ref.resourceVersion !== resourceVersion) ||
 				!isDeepStrictEqual(event.logDeletion, { uid, resourceVersion }) ||
 				!finishesBefore((position === 0 ? ordered.at(-1) : removed.at(-1))?.stageTimestamp, event.requestReceivedTimestamp)) return false;
 			removed.push(event);
@@ -301,7 +320,8 @@ export function confirmAcceptanceEffects(
 			const results = derived.filter(op => op.source === "worker" && op.result !== undefined);
 			const [worker] = results;
 			assert(platform.length && directory.length && results.length === 1 && worker &&
-				(worker.result === "passed" || worker.result === "failed"),
+				(worker.result === "passed" || worker.result === "failed") && worker.terminal !== "rejected" &&
+				(worker.resultObservedAt === undefined || couldHaveOccurred(worker.resultObservedAt, worker.completedAt, worker.startedAt)),
 				`${extension} accepted request has absent or contradictory downstream operation results`);
 			for (const op of [...platform, ...directory]) {
 				const transaction = `${op.source}:${op.transactionRef}`;
