@@ -1,0 +1,25 @@
+#!/bin/sh
+# Resolve the installed symlink before locating the repository entry.
+entry=$0
+while [ -L "$entry" ]; do
+	target=$(/usr/bin/readlink "$entry") || exit 1
+	case "$target" in
+		/*) entry=$target ;;
+		*) entry=$(/usr/bin/dirname "$entry")/$target ;;
+	esac
+done
+
+node_bin=${ORCA_NOTIFY_NODE:-$(command -v node)}
+if [ -z "$node_bin" ]; then
+	for candidate in /opt/homebrew/bin/node /usr/local/bin/node; do
+		if [ -x "$candidate" ]; then
+			node_bin=$candidate
+			break
+		fi
+	done
+fi
+if [ -z "$node_bin" ]; then
+	echo 'Orca Mobile NODE_UNAVAILABLE' >&2
+	exit 1
+fi
+exec "$node_bin" "$(/usr/bin/dirname "$entry")/orca-notify.mjs" "$@"
