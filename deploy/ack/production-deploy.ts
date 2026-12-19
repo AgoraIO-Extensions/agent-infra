@@ -1,13 +1,13 @@
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, lstatSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { isDeepStrictEqual } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { kubernetesRunnerCaFile, oidcKubeconfig } from "./github-oidc-credential.ts";
 import { composeAppChart, dispatchSha, loadAppSourceModule, loadAppSourceScripts, requireAppSourceChart } from "./app-executor.ts";
-import { exportSnapshot, pack, parseStatus, preflightCapacityInputSha256, profileKey, readMountedInputs, restore, snapshotAdoptionKeys, unpack, type ResultSnapshot } from "./preflight-results.ts";
+import { adoptionKeys, exportSnapshot, pack, parseStatus, preflightCapacityInputSha256, profileKey, readMountedInputs, restore, snapshotAdoptionKeys, unpack, type ResultSnapshot } from "./preflight-results.ts";
 import { createPreflightAttemptStore, measurementAttemptLimit, measurementTupleKey, preflightResultByteLimit, productionMeasurementAuthorizationRevision, type MeasurementTuple } from "./preflight-attempts.ts";
 import { deploymentRepositoryHistory } from "./deployment-repository-history.ts";
 import type { CachePreparationReceipt } from "./production-image-cache.ts";
@@ -617,6 +617,7 @@ type Context = {
 	selectedWorkerCompanion?: Buffer;
 	selectedProductionRenderer?: boolean;
 	selectedProductionConsumer?: string;
+	productionRenderInputs?: { fixed: string; measured: string; overlays: Map<string, string> };
 	// null: the deployment repository supplies this release's bindings.
 	imageBindings?: NonNullable<Receipt["imageBindings"]> | null;
 	// null: this run appends no template release to the deployment repository's list.
@@ -703,7 +704,14 @@ function openStep(context: Context, name: string, args: string[], deferRecord = 
 	const finish = (exitCode: number, captured?: string) => {
 		closeSync(fd);
 		if (artifact !== undefined) closeSync(artifact);
-		productionValues?.cleanup();
+		try {
+			if (productionValues && exitCode === 0) {
+				productionValues.confirm();
+				validateSelectedProductionInputs(context, commandMeasuresProduction(args[0]));
+			}
+		} finally {
+			productionValues?.cleanup();
+		}
 		const output = captured ?? readFileSync(file, "utf8");
 		appendFileSync(context.log, `\n$ deploy.sh prod ${args.join(" ")}\n${output}`);
 		const imageCheck = context.env.AGENT_INFRA_IMAGE_CHECK_OUTPUT;
@@ -1062,7 +1070,7 @@ const sdkWriteApprovalsName = "sdk-session-write-approvals.json";
 function bindSdkSessionWriteValues(context: Context, phase: SdkWritePhase, bytes?: Buffer) {
 	const current = context.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE;
 	const path = join(context.work, "sdk-session-write-values.json");
-	const companion = current ? JSON.parse(readFileSync(current, "utf8")) : {};
+	const companion = current ? readProductionWorkerOverlay(context, current) : {};
 	const fileValue = bytes?.toString("base64") ?? "";
 	const values = {
 		...companion,
@@ -1077,8 +1085,7 @@ function bindSdkSessionWriteValues(context: Context, phase: SdkWritePhase, bytes
 			worker: { ...companion.configuration?.worker, [sdkWriteApprovalsName]: fileValue },
 		},
 	};
-	writeFileSync(path, JSON.stringify(values), { mode: 0o400, flag: "wx" });
-	context.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE = path;
+	writeProductionWorkerOverlay(context, path, values, true);
 	context.sdkWriteTransition = { phase, bytes };
 }
 
@@ -2069,6 +2076,7 @@ async function connect(context: Context): Promise<void> {
 				throw changedProductionConsumer();
 			}
 		}
+		if (context.selectedProductionRenderer) sealProductionRenderInputs(context);
 		const path = "deploy/ack/chart/files/template-publication.mjs";
 		const git = (args: string[]) => capture(context, "git", ["--no-replace-objects", "-C", context.source, ...args]);
 		if (git(["ls-tree", checkoutSha, "--", path])) {
@@ -2077,8 +2085,7 @@ async function connect(context: Context): Promise<void> {
 			if (publication) {
 				context.selectedWorkerCompanion = Buffer.from(publication);
 				const values = join(context.work, "publication-worker-values.json");
-				writeFileSync(values, JSON.stringify(productionPublicationWorkerValues(publication)), { mode: 0o600 });
-				context.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE = values;
+				writeProductionWorkerOverlay(context, values, productionPublicationWorkerValues(publication));
 			}
 		}
 	}
@@ -2323,9 +2330,8 @@ function prepareTemplatePublicationIds(context: Context, verifiedPlan?: Receipt)
 	if (!selection || !selected) return;
 	const current = context.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE;
 	const file = current ?? join(context.work, "publication-worker-values.json");
-	const companion = current ? JSON.parse(readFileSync(current, "utf8")) : {};
-	writeFileSync(file, JSON.stringify({ ...companion, ...selection.values }), { mode: 0o600 });
-	context.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE = file;
+	const companion = current ? readProductionWorkerOverlay(context, current) : {};
+	writeProductionWorkerOverlay(context, file, { ...companion, ...selection.values });
 	context.receipt.templatePublication = selected;
 	appendFileSync(context.log, `\nstandard template publication IDs: ${JSON.stringify(selected)}\n`);
 }
@@ -2359,6 +2365,98 @@ function requireSelectedProductionConsumer(context: Context): void {
 	throw changedProductionConsumer();
 }
 
+const productionValuesLayers = ["values-prod.yaml", "values-generic-chart-prod.yaml"];
+const renderMeasurementFiles = [profileKey, ...adoptionKeys, "api/claude-paseo-candidate-binding.json", "worker/claude-paseo-candidate-binding.json"];
+const commandMeasuresProduction = (command?: string) => command === "preflight" || command === "preflight-retained";
+const productionRenderSha = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
+
+function productionRenderInputsChanged() {
+	return new DeployError("DEPLOY_PRODUCTION_RENDER_INPUTS_CHANGED", "the selected production render inputs changed");
+}
+
+// Bind the approved filesystem inputs before calling the registry, Helm, or the private consumer.
+function productionRenderInputDigest(context: Context, measurements = false) {
+	try {
+		const root = realpathSync(join(context.helm, "agent-infra"));
+		const secret = ".secrets/prod";
+		const source = context.selectedRelease!.source.sha;
+		const measured = new Set(["config", `release-config/${source}`].flatMap(directory =>
+			renderMeasurementFiles.map(name => join(secret, directory, name))));
+		const digest = createHash("sha256");
+		const visit = (name: string): void => {
+			// Measurements and their supporting evidence have their own admission and restore paths.
+			if (!measurements && (measured.has(name) ||
+				/^\.secrets\/prod\/(?:release-config\/[a-f0-9]{40}\/)?evidence(?:\/|$)/u.test(name))) return;
+			const path = join(root, name);
+			const entry = lstatSync(path, { throwIfNoEntry: false });
+			if (!entry) {
+				if (measurements) digest.update(JSON.stringify([name, null]));
+				return;
+			}
+			if (entry.isDirectory()) {
+				if (measurements || productionValuesLayers.includes(name)) throw new Error();
+				for (const child of readdirSync(path).sort()) visit(join(name, child));
+				return;
+			}
+			const link = entry.isSymbolicLink() ? readlinkSync(path) : undefined;
+			const target = realpathSync(path);
+			const resolved = relative(root, target);
+			if (!resolved || resolved === ".." || resolved.startsWith("../") || isAbsolute(resolved) ||
+				!lstatSync(target).isFile() || (link && productionValuesLayers.includes(name))) throw new Error();
+			digest.update(JSON.stringify([name, link, resolved, productionRenderSha(readFileSync(target))]));
+		};
+		for (const path of measurements ? measured : [...productionValuesLayers, "environments/prod", secret, "releases"]) visit(path);
+		return digest.digest("hex");
+	} catch {
+		throw productionRenderInputsChanged();
+	}
+}
+
+function sealProductionRenderInputs(context: Context) {
+	const root = join(context.helm, "agent-infra");
+	for (const file of productionValuesLayers) {
+		const committed = capture(context, "git", ["--no-replace-objects", "-C", context.helm,
+			"show", `${context.receipt.helmCommit}:agent-infra/${file}`], { secret: true });
+		if (!lstatSync(join(root, file)).isFile() || readFileSync(join(root, file), "utf8") !== committed)
+			throw productionRenderInputsChanged();
+	}
+	context.productionRenderInputs = { fixed: productionRenderInputDigest(context), measured: productionRenderInputDigest(context, true), overlays: new Map() };
+}
+
+function requireProductionRenderInputs(context: Context, measurementsMayChange = false) {
+	const sealed = context.productionRenderInputs;
+	if (sealed && (sealed.fixed !== productionRenderInputDigest(context) ||
+		(!measurementsMayChange && sealed.measured !== productionRenderInputDigest(context, true))))
+		throw productionRenderInputsChanged();
+}
+
+function adoptProductionMeasurementInputs(context: Context) {
+	const sealed = context.productionRenderInputs;
+	if (sealed) {
+		requireProductionRenderInputs(context, true);
+		sealed.measured = productionRenderInputDigest(context, true);
+	}
+}
+
+function readProductionWorkerOverlay(context: Context, file: string) {
+	const sealed = context.productionRenderInputs;
+	try {
+		const bytes = readFileSync(file);
+		if (sealed && (!lstatSync(file).isFile() || sealed.overlays.get(file) !== productionRenderSha(bytes)))
+			throw productionRenderInputsChanged();
+		return JSON.parse(bytes.toString("utf8"));
+	} catch (error) {
+		throw sealed ? productionRenderInputsChanged() : error;
+	}
+}
+
+function writeProductionWorkerOverlay(context: Context, file: string, values: unknown, immutable = false) {
+	const bytes = JSON.stringify(values);
+	writeFileSync(file, bytes, immutable ? { mode: 0o400, flag: "wx" } : { mode: 0o600 });
+	context.productionRenderInputs?.overlays.set(file, productionRenderSha(bytes));
+	context.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE = file;
+}
+
 function sameProductionChart(source: string, staged: string): boolean {
 	const sourceEntry = lstatSync(source);
 	const stagedEntry = lstatSync(staged);
@@ -2381,9 +2479,10 @@ function requireSelectedProductionApp(context: Context): void {
 			!readFileSync(join(sourceChart, "files/template-publication.mjs")).equals(worker)) throw new Error();
 		const overlay = context.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE!;
 		if (dirname(overlay) !== context.work || !lstatSync(overlay).isFile()) throw new Error();
-		if (JSON.parse(readFileSync(overlay, "utf8")).configuration?.worker?.["template-publication.mjs"] !== worker.toString("base64"))
+		if (readProductionWorkerOverlay(context, overlay).configuration?.worker?.["template-publication.mjs"] !== worker.toString("base64"))
 			throw new Error();
-	} catch {
+	} catch (error) {
+		if (error instanceof DeployError) throw error;
 		throw new DeployError("DEPLOY_PRODUCTION_RENDER_APP_CHANGED", "the App chart or Worker companion differs from the selected source");
 	}
 }
@@ -2402,7 +2501,7 @@ function requireSelectedProductionRelease(context: Context): DeploymentRelease {
 	throw changedProductionRelease();
 }
 
-function validateSelectedProductionInputs(context: Context) {
+function validateSelectedProductionInputs(context: Context, measurementsMayChange = false) {
 	const release = requireSelectedProductionRelease(context);
 	const head = (root: string) => capture(context, "git", ["--no-replace-objects", "-C", root, "rev-parse", "HEAD"], { secret: true }).trim();
 	if (head(context.helm) !== context.receipt.helmCommit)
@@ -2410,6 +2509,7 @@ function validateSelectedProductionInputs(context: Context) {
 	if (head(context.source) !== release.source.sha)
 		throw new DeployError("DEPLOY_PRODUCTION_RENDER_APP_CHANGED", "the App checkout differs from the selected source");
 	requireSelectedProductionApp(context);
+	requireProductionRenderInputs(context, measurementsMayChange);
 	return release;
 }
 
@@ -2435,7 +2535,17 @@ function stageSelectedProductionValues(context: Context, root: string, pending: 
 		{ executorRuntime: context.evaluationInput?.runtime ?? "" });
 		writeFileSync(generated, result.json, { mode: 0o600, flag: "wx" });
 		writeFileSync(missing, result.missing.join("\n"), { mode: 0o600, flag: "wx" });
-		return { generated, missing, directory, validateSelection, cleanup };
+		const confirm = () => {
+			try {
+				const matches = (path: string, expected: string) => {
+					const entry = lstatSync(path);
+					return entry.isFile() && (entry.mode & 0o777) === 0o600 && readFileSync(path).equals(Buffer.from(expected));
+				};
+				if (matches(generated, result.json) && matches(missing, result.missing.join("\n"))) return;
+			} catch { /* Avoid including paths or values in the public result. */ }
+			throw productionRenderInputsChanged();
+		};
+		return { generated, missing, directory, validateSelection, confirm, cleanup };
 	} catch (error) {
 		cleanup();
 		const code = error instanceof Error && /^[A-Z][A-Z0-9_]{3,80}$/u.test(error.message)
@@ -2487,6 +2597,7 @@ function renderSelectedProductionPreflight(context: Context, root: string, manif
 		// Keep the existing Registry/retained-template gate on the same complete manifest.
 		capture(context, process.execPath, [join(root, "scripts/standard-template-registry-gate.mjs"), "prod", registryManifest,
 			context.env.AGENT_INFRA_KUBECONFIG!], { secret: true, step: "preflight-manifest" });
+		staged.confirm();
 		staged.validateSelection();
 		if (context.evaluationInput) {
 			try { requireProductionEvaluationRender(context.evaluationInput, rendered, lane.helmHistoryNamespace); }
@@ -2554,11 +2665,10 @@ async function prepareProductionImageCaches(context: Context, planned?: Receipt)
 	const revision = context.selectedRevision!;
 	const manifest = join(context.work, "preflight-worker.yaml");
 	const existing = context.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE;
-	const companion = supported && existing ? JSON.parse(readFileSync(existing, "utf8")) : {};
+	const companion = supported && existing ? readProductionWorkerOverlay(context, existing) : {};
 	const overlay = join(context.work, "production-prewarm-values.json");
 	const useOverlay = (productionPrewarm: unknown) => {
-		writeFileSync(overlay, JSON.stringify({ ...companion, imageCaches: { ...companion.imageCaches, productionPrewarm } }), { mode: 0o600 });
-		context.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE = overlay;
+		writeProductionWorkerOverlay(context, overlay, { ...companion, imageCaches: { ...companion.imageCaches, productionPrewarm } });
 	};
 	if (supported) useOverlay({ inspect: true });
 	try {
@@ -2681,7 +2791,9 @@ async function preparation(context: Context, renderedCandidate?: string) {
 	for (const candidate of candidates) {
 		// Try all exact historical results before using an older snapshot to seed remeasurement.
 		if (selected && !isSelected(candidate)) break;
+		requireProductionRenderInputs(context);
 		restore(root, source, checked.releaseScoped, candidate, checked.codexOnly);
+		adoptProductionMeasurementInputs(context);
 		checked = status();
 		selected = candidate;
 		matchingCapacity = candidate.capacity === checked.capacityInputSha256;
@@ -2763,6 +2875,7 @@ async function preparation(context: Context, renderedCandidate?: string) {
 						// Current preflight also uses this flag when replacing same-key capacity evidence.
 						const env = { ...context.env, AGENT_INFRA_PREFLIGHT_FORCE_RETAINED: remeasureRetained && round === 1 ? "1" : "0" };
 						const { exitCode, output } = step({ ...context, env }, name, [command]);
+						adoptProductionMeasurementInputs(context);
 						if (exitCode === 0) return;
 						appendMeasurementLogs(context, output);
 						// The registration CAS can reach the cap after the read before measuring (engineering Spec item 2).

@@ -2165,7 +2165,11 @@ case "$1" in
         cat-file) [[ "\${LEGACY_PREFLIGHT_APP:-}" != 1 ]] ;;
         status) if [[ "\${TEST_RENDER_CHART_DRIFT:-}" == 1 ]]; then printf '%s' ' M deploy/ack/chart/Chart.yaml'; fi ;;
         ls-tree) if [[ "\${TEST_APP_COMPANION_MISSING:-}" != 1 ]]; then echo tracked; fi ;;
-        show) if [[ "$3" == */helm && "$5" == *:agent-infra/deploy.sh ]]; then
+        show) if [[ "$3" == */helm && ( "$5" == *:agent-infra/values-prod.yaml || "$5" == *:agent-infra/values-generic-chart-prod.yaml ) ]]; then
+                cat ${JSON.stringify(fixture)}/"\${5#*:}"
+                exit 0
+              fi
+              if [[ "$3" == */helm && "$5" == *:agent-infra/deploy.sh ]]; then
                 if [[ "\${TEST_RENDER_CONSUMER_DRIFT:-}" == 1 ]]; then printf '%s' 'unexpected fixture consumer'; else cat ${JSON.stringify(join(fixture, "agent-infra/deploy.sh"))}; fi
                 exit 0
               fi
@@ -13881,7 +13885,26 @@ fi
 	writeFileSync(
 		join(privateRoot, "scripts/standard-template-registry-gate.mjs"),
 		`
-		import { copyFileSync } from "node:fs";
+		import { appendFileSync, copyFileSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+		const root = new URL("../", import.meta.url);
+		const fixture = process.env.TEST_5045_PREFLIGHT_DRIFT;
+		if (fixture === "generic") {
+			writeFileSync(new URL("values-generic-chart-prod.yaml", root), JSON.stringify({ replicas: { api: 3 } }));
+		}
+		if (fixture === "generic-link") {
+			const original = new URL("values-generic-chart-prod.yaml", root);
+			writeFileSync(new URL("fixture-replacement.yaml", root), JSON.stringify({ replicas: { api: 4 } }));
+			unlinkSync(original);
+			symlinkSync("fixture-replacement.yaml", original);
+		}
+		if (fixture === "overlay") {
+			const overlayFile = process.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE;
+			const overlay = JSON.parse(readFileSync(overlayFile, "utf8"));
+			writeFileSync(overlayFile, JSON.stringify({ ...overlay, replicas: { api: 3 } }));
+		}
+		if (fixture === "binding") {
+			appendFileSync(new URL(".secrets/prod/release-config/${defaultSourceSha}/image-bindings.json", root), String.fromCharCode(10));
+		}
 		copyFileSync(process.argv[3], ${JSON.stringify(rendered)});
 	`,
 	);
@@ -13906,6 +13929,26 @@ fi
 	assert.equal(h.run("plan", { ...injected, TEST_RENDER_CHART_DRIFT: "1" }), 1);
 	assert.match(h.receipt().error, /^DEPLOY_PRODUCTION_RENDER_APP_CHANGED:/u);
 	assert.deepEqual(h.executorCalls(), []);
+	for (const drift of ["generic", "overlay", "binding", "generic-link"]) {
+		assert.equal(
+			h.run("plan", { ...injected, TEST_5045_PREFLIGHT_DRIFT: drift }),
+			1,
+		);
+		assert.match(
+			h.receipt().error,
+			/^DEPLOY_PRODUCTION_RENDER_INPUTS_CHANGED:/u,
+		);
+		assert.deepEqual(h.executorCalls(), []);
+		if (drift === "generic-link") {
+			rmSync(
+				join(
+					h.root,
+					"temp/deploy-executor/helm/agent-infra/values-generic-chart-prod.yaml",
+				),
+				{ force: true },
+			);
+		}
+	}
 	// A selected render must reach the Registry gate, then pass only executor-owned files.
 	assert.equal(
 		h.run("plan", injected),
