@@ -83,6 +83,9 @@ const responses = {
 	},
 };
 if (name === "get-logs-v2") {
+	const { cliStagingFixture } = await import(
+		"./production-baseline-staging-fixture.mjs"
+	);
 	const fixtureLog = join(root, "audit.jsonl");
 	const added = existsSync(fixtureLog)
 		? readFileSync(fixtureLog, "utf8").trim().split("\n").map(JSON.parse)
@@ -98,11 +101,19 @@ if (name === "get-logs-v2") {
 		existsSync(additional)
 			? JSON.parse(readFileSync(additional, "utf8"))
 			: [];
-	const data = [...audit.events, ...visible, ...injected];
+	const data = [
+		...audit.events,
+		...cliStagingFixture(audit.events).events,
+		...visible,
+		...injected,
+	];
+	const offset = Number(args[args.indexOf("--offset") + 1]);
+	const limit = Number(args[args.indexOf("--line") + 1]);
+	const page = data.slice(offset, offset + limit);
 	process.stdout.write(
 		JSON.stringify({
-			data,
-			meta: { count: data.length, progress: "Complete" },
+			data: page,
+			meta: { count: page.length, progress: "Complete" },
 		}),
 	);
 } else {

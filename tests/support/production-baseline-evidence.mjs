@@ -267,7 +267,7 @@ const evidence = () =>
 			structuredClone(historicalPlanLog),
 		])
 		.concat(
-			[...acceptanceWindows].flatMap(([run, start]) => {
+			[...acceptanceWindows].flatMap(([run, start], index, attempts) => {
 				const at = (seconds) =>
 					new Date(Date.parse(start) + seconds * 1_000).toISOString();
 				const namespace = "agent-infra-deploy-logs";
@@ -280,7 +280,21 @@ const evidence = () =>
 					at(5),
 				);
 				save.requestURI += "?fieldManager=deploy-executor";
-				save.objectResponse = { name, namespace, uid, resourceVersion: "200" };
+				const metadata = ([runId, timestamp], position) => ({
+					name: `deploy-log-${runId}-1-plan`,
+					namespace,
+					uid: `eac82637-f1e4-4c6d-aa83-${String(position).padStart(12, "0")}`,
+					resourceVersion: String(200 + position),
+					creationTimestamp: new Date(
+						Date.parse(timestamp) + 5_000,
+					).toISOString(),
+					labels: { "agent-infra.agora.io/deploy-log": "true" },
+				});
+				save.objectResponse = metadata([run, start], index);
+				Object.assign(save.objectRef, {
+					uid: save.objectResponse.uid,
+					resourceVersion: save.objectResponse.resourceVersion,
+				});
 				const list = audit(
 					run,
 					`acceptance-${run}-list`,
@@ -295,7 +309,9 @@ const evidence = () =>
 				list.responseObject = {
 					kind: "SecretList",
 					metadata: { resourceVersion: "200" },
-					items: [{ metadata: save.objectResponse }],
+					items: attempts.slice(0, index + 1).map((attempt, position) => ({
+						metadata: metadata(attempt, position),
+					})),
 				};
 				list.logListInventory =
 					parseProductionBaselineAuditEvent(list).logListInventory;

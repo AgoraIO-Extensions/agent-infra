@@ -9,7 +9,7 @@ import { confirmHistoricalOrdinaryReadbacks, receiverTime, type HistoricalGateBo
 import { measurementAdoptionIsFresh, productionMeasurementAuthorizationRevision, productionMeasurementPrincipal } from "./preflight-attempts.ts";
 import type { AuditEvent, AuditTarget } from "./production-baseline-audit.ts";
 import { affectsProtectedDeploymentLog, confirmAcceptanceEffects, observeAcceptanceAudit } from "./production-baseline-acceptance.ts";
-import { stagingWorkloadMutation, verifyStagingHistoryChange, type StagingHistoryRecords } from "./production-baseline-staging-history.ts";
+import { proveStagingHistory, type StagingHistoryRecords } from "./production-baseline-staging-history.ts";
 import type { ProductionAdoption } from "./production-adoption.ts";
 import type { Receipt } from "./production-deploy.ts";
 import type { previewArtifactReader } from "../release/preview-artifact.ts";
@@ -266,18 +266,6 @@ function touchesWriter(event: AuditEvent, resources: ReadonlySet<string>) {
 		event.verb === "deletecollection" && resources.has(route[2] ?? ""));
 }
 
-function unfencedStagingWrite(event: AuditEvent, snapshot: BaselineSnapshot) {
-	const namespace = "agent-infra-helm-history";
-	if (snapshot.historyNamespace === namespace) return;
-	const name = event.objectRef?.name;
-	if (!name || !sameObject(event, namespace, name)) return;
-	const revision = Number(/^sh\.helm\.release\.v1\.agent-infra\.v([0-9]+)$/u.exec(name)?.[1]);
-	const operation = revision >= 161 && revision <= 166 ? "delete" :
-		revision === 170 ? "update" : revision >= 171 && revision <= 176 ? "create" : undefined;
-	if (operation === event.verb)
-		return `${name} ${operation}`;
-}
-
 function namedRunAudit(events: AuditEvent[], run: number, from: string, to: string, source?: HistoricalLog) {
 	const name = `deploy-log-${run}-1-apply`;
 	const candidates = events.filter(event => isMutation(event) && !!source &&
@@ -508,7 +496,7 @@ function confirmMeasuredPublication(events: AuditEvent[], mutations: AuditEvent[
 
 export function proveHistoricalBaseline(events: AuditEvent[], snapshot: BaselineSnapshot, sources: Map<number, HistoricalLog>,
 	gateBounds: ReadonlyMap<number, HistoricalGateBounds>, planWindows?: HistoricalPlanWindows, consumed?: string, measurement?: HistoricalAnchorMeasurement,
-	stagingRecords?: Array<{ auditId: string; records: StagingHistoryRecords }>) {
+	staging?: { records: StagingHistoryRecords; verifiedBefore: string }, retention?: ReadonlySet<string>) {
 	const successfulRunStart = historicalBaselineWindow.startedAt;
 	const successfulRunEnd = historicalApplySteps.get(49325066018)![1];
 	const { origin: anchor, save: anchorLog } = namedRunAudit(events, historicalProductionBaseline.run, successfulRunStart, successfulRunEnd, sources.get(historicalProductionBaseline.run));
@@ -517,7 +505,9 @@ export function proveHistoricalBaseline(events: AuditEvent[], snapshot: Baseline
 	const hasTerminal = (event: AuditEvent) => !!terminals.get(event.auditID);
 	const unsettledOrAfterAnchor = (event: AuditEvent) => !hasTerminal(event) ||
 		Date.parse(terminals.get(event.auditID)!.stageTimestamp) > Date.parse(successfulRunEnd);
-	const liveWrites = relevant.filter(event => requestMayAffectObject(event, terminals.get(event.auditID), snapshot.historyNamespace, snapshot.helm.name) ||
+	const retainedRevisions = Array.from({ length: 16 }, (_, index) => `sh.helm.release.v1.agent-infra.v${161 + index}`);
+	const liveWrites = relevant.filter(event => [snapshot.historyNamespace, "agent-infra-helm-history"].some(namespace =>
+		retainedRevisions.some(name => requestMayAffectObject(event, terminals.get(event.auditID), namespace, name))) ||
 		(event.objectRef?.resource === "secrets" && event.objectRef.name?.startsWith("sh.helm.release.v1.agent-infra.v")) ||
 		/^\/api\/v1\/namespaces\/[^/]+\/secrets\/sh\.helm\.release\.v1\.agent-infra\.v[0-9]+$/u.test(
 			new URL(event.requestURI, inClusterKubernetesServer).pathname));
@@ -529,55 +519,15 @@ export function proveHistoricalBaseline(events: AuditEvent[], snapshot: Baseline
 		successful.some(event => event.objectRef?.uid === snapshot.helm.uid &&
 			event.objectRef?.resourceVersion === snapshot.helm.version && event.responseStatus!.code >= 200 && event.responseStatus!.code < 300),
 		"original successful Apply is not bound to the installed Helm object");
-	const staged = new Map<string, StagingHistoryRecords>();
-	for (const event of liveWrites.filter(unsettledOrAfterAnchor)) {
-		if (staged.has(event.auditID)) continue;
-		const staging = unfencedStagingWrite(terminals.get(event.auditID) ?? event, snapshot);
-		if (!staging) throw new Error("Helm history changed after the original Apply");
-		const native = terminals.get(event.auditID);
-		const matches = stagingRecords?.filter(record => record.auditId === event.auditID);
-		const records = matches?.[0]?.records;
-		const observed = records?.audit;
-		const authorization = records?.authorization;
-		const nativePayload = observed?.responseObject?.data.release;
-		assert(matches?.length === 1 && native && observed && native.verb === observed.verb &&
-			native.stage === observed.stage && native.responseStatus?.code === observed.responseStatus.code &&
-			native.requestURI === observed.requestURI && native.objectRef?.name === observed.objectRef.name &&
-			native.objectRef?.namespace === observed.objectRef.namespace && native.objectRef?.uid === observed.objectRef.uid &&
-			native.objectRef?.resourceVersion === observed.objectRef.resourceVersion &&
-			!native.impersonatedUser && authorization && native.user.username === authorization.actor &&
-			authorization.auditId === native.auditID && authorization.namespaceUid === records.targetNamespace.metadata.uid &&
-			authorization.resourceName === native.objectRef.name && authorization.verb === native.verb &&
-			native.authorization?.decision === "allow" && native.authorization.reason === authorization.reason &&
-			!!authorization.reason && baselineDigest(JSON.parse(records.planFile)) === authorization.planSha256 &&
-			Date.parse(authorization.approvedAt) < Date.parse(native.requestReceivedTimestamp) &&
-			Date.parse(native.stageTimestamp) <= Date.parse(authorization.expiresAt) &&
-			!new URL(native.requestURI, inClusterKubernetesServer).searchParams.has("dryRun") &&
-			(observed.verb === "delete" ? !!observed.requestObject?.preconditions &&
-				isDeepStrictEqual(native.stagingHistory?.preconditions, observed.requestObject.preconditions) :
-				typeof nativePayload === "string" && native.stagingHistory?.releaseSha256 === createHash("sha256").update(nativePayload).digest("hex") &&
-				native.objectResponse?.uid === observed.responseObject?.metadata.uid &&
-				native.objectResponse?.resourceVersion === observed.responseObject?.metadata.resourceVersion),
-			`staging history ${staging} approval, source continuity and adoption exclusion unproven`);
-		if (native.objectRef.name === snapshot.helm.name)
-			assert(records.sourceBefore?.metadata.uid === snapshot.helm.uid &&
-				records.sourceBefore.metadata.resourceVersion === snapshot.helm.version,
-				"staging history authoritative r176 is not the anchored Helm record");
-		verifyStagingHistoryChange(records, snapshot.historyNamespaceUid);
-		staged.set(event.auditID, records);
-	}
-	assert(!stagingRecords || staged.size === stagingRecords.length, "unattributed staging history evidence");
-	if (staged.size) {
-		const records = [...staged.values()];
-		const plan = JSON.parse(records[0]!.planFile);
-		const expected = plan.actions.filter((action: { action: string }) => action.action !== "keep")
-			.map((action: { revision: number }) => action.revision).sort((a: number, b: number) => a - b);
-		assert(records.every(record => record.planFile === records[0]!.planFile) &&
-			isDeepStrictEqual(records.map(record => record.revision).sort((a, b) => a - b), expected),
-			"staging history operation set does not match the approved plan");
-		assert(!relevant.some(event => unsettledOrAfterAnchor(event) && plan.objects.some((object: Parameters<typeof stagingWorkloadMutation>[1]) =>
-			stagingWorkloadMutation(event, object))), "staging workload ownership continuity is unproven");
-	}
+	const afterAnchorHistory = liveWrites.filter(unsettledOrAfterAnchor);
+	const mutationIds = [...new Set(afterAnchorHistory.map(event => event.auditID))];
+	const staged = staging ? proveStagingHistory(events, mutationIds.map(id => {
+		const event = terminals.get(id);
+		assert(event, "staging history mutation is unsettled");
+		return event;
+	}), staging.records, { namespace: snapshot.historyNamespace, uid: snapshot.historyNamespaceUid, helm: snapshot.helm },
+		relevant.filter(unsettledOrAfterAnchor), successfulRunEnd, staging.verifiedBefore) : undefined;
+	assert(staging || mutationIds.length === 0, "Helm history changed after the original Apply");
 	assert(!relevant.some(event => event.verb === "deletecollection" &&
 		new URL(event.requestURI, inClusterKubernetesServer).pathname === `/api/v1/namespaces/${snapshot.historyNamespace}/secrets` &&
 		Date.parse(event.requestReceivedTimestamp) >= Date.parse(successfulRunStart)), "Helm history collections may have been removed");
@@ -661,11 +611,11 @@ export function proveHistoricalBaseline(events: AuditEvent[], snapshot: Baseline
 				isDeepStrictEqual(event.user.extra?.["agent-infra.agora.io/github-run-id"], [run]) &&
 				isDeepStrictEqual(event.user.extra?.["agent-infra.agora.io/github-run-attempt"], [attempt]));
 	});
-	assert(!relevant.some(event => unsettledOrAfterAnchor(event) && affectsProtectedDeploymentLog(event) &&
+	assert(!relevant.some(event => unsettledOrAfterAnchor(event) && affectsProtectedDeploymentLog(event) && !retention?.has(event.auditID) &&
 		(!productionActor(event) || !ownDiagnostics(terminals.get(event.auditID) ?? event))),
 		"protected log changed outside its original write");
 	assert(relevant.every(event => !afterAnchor(event) || !productionActor(event) ||
-		event.auditID === consumed || ownDiagnostics(event)), "unexplained production-side mutation after the anchor");
+		event.auditID === consumed || retention?.has(event.auditID) || ownDiagnostics(event)), "unexplained production-side mutation after the anchor");
 	assert(!relevant.some(event => requestMayAffectObject(event, terminals.get(event.auditID), "agent-infra-deployer", "production-secret-baseline") &&
 		unsettledOrAfterAnchor(event) && (event.auditID !== consumed || !hasTerminal(event))),
 		"protected result or secret baseline has an additional write");
@@ -713,7 +663,7 @@ export function proveHistoricalBaseline(events: AuditEvent[], snapshot: Baseline
 		event.requestReceivedTimestamp, event.stageTimestamp, event.user, event.impersonatedUser, event.objectResponse, event.resultPublication, event.measurementLedger, event.resultBytes, event.resultData])
 		.sort(([left], [right]) => String(left).localeCompare(String(right)));
 	return baselineDigest({ snapshot, audits: [terminalFacts(successful), terminalFacts([anchorLog, ...earlierResults, observedResult, ...measuredReads, ...oldResultReads])],
-		logs: [...sources.entries()], staging: [...staged.entries()] });
+		logs: [...sources.entries()], staging: staged });
 }
 
 function nativeClaim(env: NodeJS.ProcessEnv, original: BaselineObject, marker: string, manager: string) {
@@ -897,7 +847,7 @@ export async function runProtectedBaselineConfirmation(input: {
 	const verifyHistory = async (events: AuditEvent[], logs: Map<number, HistoricalLog>, consumed?: string) => {
 		const acceptance = observeAcceptanceAudit(history.acceptanceHistory, events);
 		const records = input.readRedemptions();
-		const supplemental = records as { acceptance?: unknown; staging?: Parameters<typeof proveHistoricalBaseline>[7] } | undefined;
+		const supplemental = records as { acceptance?: unknown; staging?: StagingHistoryRecords } | undefined;
 		if (!supplemental?.acceptance) {
 			for (const { attempt, saves, lists } of acceptance)
 				input.log(`Historical acceptance ${attempt.run}/1: ACK save records ${saves.length}, retention list records ${lists.length}; business request and downstream originals unavailable`);
@@ -910,10 +860,13 @@ export async function runProtectedBaselineConfirmation(input: {
 			return { ...window, requiresRedeemRejection: window.results === "failed-deploy" };
 		});
 		const readbacks = await confirmHistoricalOrdinaryReadbacks(records, windows, snapshot, first.startedAt);
-		const acceptanceEffects = confirmAcceptanceEffects(acceptance, supplemental?.acceptance, snapshot, first.startedAt);
+		const protectedLogNames = new Set([...logs.keys()].map(run => `deploy-log-${run}-1-apply`));
+		const acceptanceEffects = confirmAcceptanceEffects(acceptance, supplemental?.acceptance, snapshot, first.startedAt, protectedLogNames);
+		const retention = new Set(acceptanceEffects.flatMap(attempt => attempt.deletions.map(event => event.auditID)));
 		const planWindows = new Map(history.readbackWindows!.map(window => [window.run, window.planWindow]));
+		assert(supplemental?.staging, "staging history native batch and kept records unavailable");
 		const baseline = proveHistoricalBaseline(events, snapshot, logs, readbacks.bounds, planWindows,
-			consumed, history.anchorMeasurement, supplemental?.staging);
+			consumed, history.anchorMeasurement, { records: supplemental.staging, verifiedBefore: first.startedAt }, retention);
 		return {
 			confirmation: baselineDigest({ baseline, acceptanceEffects }),
 			ordinaryReadbacks: baselineDigest(readbacks.originals),

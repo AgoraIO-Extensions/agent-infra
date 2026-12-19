@@ -29,6 +29,10 @@ import {
 	historicalRedemptionFixture,
 	syntheticHistoricalScopes,
 } from "./production-baseline-redemptions.mjs";
+import {
+	pinStagingFixture,
+	stagingFixture,
+} from "./production-baseline-staging-fixture.mjs";
 
 const fixture = actionsFixture();
 const measured = process.env.BASELINE_TEST_MEASURED_ANCHOR === "1";
@@ -89,6 +93,57 @@ const firstVerify = addIndependentVerification(fixture, {
 const snapshot = JSON.parse(
 	fixture.archives.get(firstVerify + 1234).text,
 ).baselineSnapshot;
+const staged = stagingFixture(snapshot);
+pinStagingFixture(staged.approval);
+const stagingEvents = staged.events.map(parseProductionBaselineAuditEvent);
+const retentionControl = process.env.BASELINE_TEST_RETENTION_CONTROL === "1";
+function withRetention(observation) {
+	if (!retentionControl) return observation;
+	const list = observation.find(
+		(event) => event.auditID === "event-acceptance-49956852088-list",
+	);
+	const save = observation.find(
+		(event) => event.auditID === "event-acceptance-49956852088-save",
+	);
+	const raw = structuredClone(list);
+	const old = Array.from({ length: 26 }, (_, index) => ({
+		name: `deploy-log-${49000000000 + index}-1-plan`,
+		namespace: "agent-infra-deploy-logs",
+		uid: `f19ee33c-293d-4d63-91b4-${String(index).padStart(12, "0")}`,
+		resourceVersion: String(100 + index),
+		creationTimestamp: "2026-12-12T00:10:01Z",
+		labels: { "agent-infra.agora.io/deploy-log": "true" },
+	}));
+	raw.responseObject.items.push(...old.map((metadata) => ({ metadata })));
+	Object.assign(list, parseProductionBaselineAuditEvent(raw));
+	const [removed] = old;
+	observation.push(
+		parseProductionBaselineAuditEvent({
+			...save,
+			auditID: "synthetic-retention-delete",
+			verb: "delete",
+			objectResponse: undefined,
+			objectRef: {
+				resource: "secrets",
+				namespace: removed.namespace,
+				name: removed.name,
+			},
+			requestURI: `/api/v1/namespaces/${removed.namespace}/secrets/${removed.name}`,
+			requestReceivedTimestamp: "2026-12-17T02:10:20.000Z",
+			stageTimestamp: "2026-12-17T02:10:20.050Z",
+			requestObject: {
+				apiVersion: "v1",
+				kind: "DeleteOptions",
+				preconditions: {
+					uid: removed.uid,
+					resourceVersion: removed.resourceVersion,
+				},
+			},
+			responseStatus: { code: 200 },
+		}),
+	);
+	return observation;
+}
 const testNames = await syntheticHistoricalScopes(
 	fixture.archives.values(),
 	snapshot,
@@ -134,6 +189,7 @@ const readAudit = () => {
 			...(measurement && !mismatchedMode
 				? structuredClone(measurement.events)
 				: evidence()),
+			...structuredClone(stagingEvents),
 			...readFileSync(join(root, "audit.jsonl"), "utf8")
 				.trim()
 				.split("\n")
@@ -141,9 +197,12 @@ const readAudit = () => {
 		];
 	} catch (error) {
 		if (error.code !== "ENOENT") throw error;
-		return measurement && !mismatchedMode
-			? structuredClone(measurement.events)
-			: evidence();
+		return [
+			...(measurement && !mismatchedMode
+				? structuredClone(measurement.events)
+				: evidence()),
+			...structuredClone(stagingEvents),
+		];
 	}
 };
 const candidateImages = {
@@ -202,16 +261,22 @@ const common = {
 	reader,
 	readSnapshot: async () => ({ ...snapshot, baseline: object() }),
 	readAudit: () => ({
-		events: readAudit(),
+		events: withRetention(readAudit()),
 		cluster: `c${"a".repeat(32)}`,
 		project: "test-ack-audit",
 	}),
 	readLogs: () => (measurement ? measurement.sources : sources),
-	readRedemptions: () =>
-		historicalRedemptionFixture(
+	readRedemptions: () => {
+		const records = historicalRedemptionFixture(
 			fixture.archives.values(),
 			snapshot.installationId,
-		),
+		);
+		if (retentionControl)
+			records.acceptance
+				.at(-1)
+				.log.deletions.push("synthetic-retention-delete");
+		return { ...records, staging: structuredClone(staged.records) };
+	},
 	readObject: object,
 	confirmMain: () => undefined,
 	log: () => undefined,
@@ -1221,6 +1286,35 @@ if (postClaimDrift) {
 			const list = observation.events.find(
 				(event) => event.auditID === "event-acceptance-49956852088-list",
 			);
+			if (postClaimDrift === "staging-entire-batch-missing")
+				observation.events = observation.events.filter(
+					(event) => !event.auditID.startsWith("staging-"),
+				);
+			if (postClaimDrift === "staging-reservation-missing")
+				observation.events = observation.events.filter(
+					(event) => event.auditID !== "staging-176-create",
+				);
+			if (postClaimDrift === "staging-kept-read-missing")
+				observation.events = observation.events.filter(
+					(event) => event.auditID !== "staging-169-target-after",
+				);
+			if (postClaimDrift === "staging-kept-after-claim" && claimed())
+				observation.events.find(
+					(event) => event.auditID === "staging-168-target-after",
+				).stagingHistory.response.resourceVersion = "after-consumption";
+			if (postClaimDrift === "staging-replacement-wrong-rv")
+				observation.events.find(
+					(event) => event.auditID === "staging-176-update",
+				).stagingHistory.request.resourceVersion = "stale-reservation";
+			if (postClaimDrift === "staging-out-of-approval") {
+				const accepted = observation.events.find(
+					(event) => event.auditID === "staging-176-update",
+				);
+				observation.events.push({
+					...accepted,
+					auditID: "unapproved-repeat-staged-update",
+				});
+			}
 			if (postClaimDrift === "acceptance-filtered-log-list")
 				list.requestURI += "&fieldSelector=metadata.name%3Dunrelated";
 			if (postClaimDrift === "acceptance-untagged-protected-delete")
@@ -1235,18 +1329,47 @@ if (postClaimDrift) {
 					objectResponse: undefined,
 					user: { username: save.user.username },
 				});
+			const historicalLogMeta = (number) => ({
+				name: `deploy-log-${49000000000 + number}-1-plan`,
+				namespace: "agent-infra-deploy-logs",
+				uid: `aaac0000-0000-4000-8000-${String(number).padStart(12, "0")}`,
+				resourceVersion: String(200 + number),
+				creationTimestamp: "2026-12-12T00:10:01Z",
+				labels: { "agent-infra.agora.io/deploy-log": "true" },
+			});
+			if (postClaimDrift === "acceptance-previous-log-replaced") {
+				const raw = structuredClone(list);
+				raw.responseObject.items[0].metadata.uid =
+					"aaac0000-0000-4000-8000-000000000009";
+				raw.responseObject.items[0].metadata.resourceVersion = "219";
+				Object.assign(list, parseProductionBaselineAuditEvent(raw));
+			}
+			if (postClaimDrift === "acceptance-fallback-before-primary") {
+				list.requestReceivedTimestamp = "2026-12-17T02:10:20.000Z";
+				list.stageTimestamp = "2026-12-17T02:10:20.050Z";
+			}
+			if (
+				[
+					"acceptance-retention-above-limit",
+					"acceptance-retention-leading-zero",
+				].includes(postClaimDrift)
+			) {
+				const raw = structuredClone(list);
+				const additional = Array.from({ length: 26 }, (_, i) => ({
+					metadata: historicalLogMeta(i),
+				}));
+				if (postClaimDrift === "acceptance-retention-leading-zero")
+					additional[0].metadata.name = "deploy-log-01-0-plan";
+				raw.responseObject.items.push(...additional);
+				Object.assign(list, parseProductionBaselineAuditEvent(raw));
+			}
 			if (
 				postClaimDrift === "acceptance-log-inventory-after-claim" &&
 				claimed()
 			) {
 				const raw = structuredClone(list);
 				raw.responseObject.items.push({
-					metadata: {
-						name: "deploy-log-49956852087-1-plan",
-						namespace: "agent-infra-deploy-logs",
-						uid: "aaac0000-0000-4000-8000-000000000005",
-						resourceVersion: "204",
-					},
+					metadata: historicalLogMeta(35),
 				});
 				Object.assign(list, parseProductionBaselineAuditEvent(raw));
 			}
@@ -1255,6 +1378,8 @@ if (postClaimDrift) {
 		readRedemptions() {
 			const records = common.readRedemptions();
 			acceptanceReads++;
+			if (postClaimDrift === "staging-entire-batch-missing")
+				delete records.staging;
 			if (postClaimDrift === "acceptance-before-claim" && acceptanceReads === 2)
 				records.acceptance.at(-1).operations = records.acceptance
 					.at(-1)
@@ -1271,6 +1396,39 @@ if (postClaimDrift) {
 					).result = "failed";
 			const row = records.acceptance.at(-1);
 			const previous = records.acceptance.at(-2);
+			if (postClaimDrift === "acceptance-fallback-before-primary")
+				row.log.lists.reverse();
+			if (
+				postClaimDrift === "acceptance-contradictory-worker" ||
+				postClaimDrift === "acceptance-late-platform"
+			) {
+				const worker = previous.operations.find(
+					(operation) =>
+						operation.source === "worker" && operation.result === "passed",
+				);
+				if (postClaimDrift === "acceptance-contradictory-worker") {
+					const conflict = {
+						...worker,
+						id: "synthetic-conflicting-worker",
+						result: "failed",
+					};
+					previous.operations.push(conflict);
+					previous.requests
+						.find((request) => request.id === worker.parent)
+						.children.push(conflict.id);
+				} else {
+					const platform = previous.operations.find(
+						(operation) =>
+							operation.source === "platform-db" &&
+							operation.executionRef === worker.executionRef,
+					);
+					Object.assign(platform, {
+						startedAt: "2026-12-17T05:00:00.000Z",
+						committedAt: "2026-12-17T05:00:00.500Z",
+						completedAt: "2026-12-17T05:00:01.000Z",
+					});
+				}
+			}
 			if (postClaimDrift === "acceptance-principal-stop-unknown") {
 				const unopened = records.acceptance[1];
 				delete unopened.principalBoundary;
@@ -1339,7 +1497,7 @@ if (postClaimDrift) {
 		applyAction,
 		postClaimDrift === "late-migration"
 			? /Job creation/u
-			: /changed after (?:consumption|initial confirmation)|native production Plan|production original artifact|independent post-Plan production Verify|audit source changed|consumption audit unavailable|downstream operation|protected log changed|audit identity conflicts|observed subjects or templates|template request coverage|closed terminal outcome|unexplained protected mutation|principal stop|unattributed protected log/u,
+			: /changed after (?:consumption|initial confirmation)|native production Plan|production original artifact|independent post-Plan production Verify|audit source changed|consumption audit unavailable|downstream operation|protected log changed|protected log and retention coverage|audit identity conflicts|observed subjects or templates|template request coverage|closed terminal outcome|unexplained protected mutation|principal stop|unattributed protected log|database transaction|staging history/u,
 	);
 	const stoppedBeforeClaim = [
 		"acceptance-before-claim",
@@ -1358,6 +1516,17 @@ if (postClaimDrift) {
 		"acceptance-principal-stop-after-save",
 		"acceptance-filtered-log-list",
 		"acceptance-untagged-protected-delete",
+		"acceptance-previous-log-replaced",
+		"acceptance-fallback-before-primary",
+		"acceptance-retention-above-limit",
+		"acceptance-retention-leading-zero",
+		"acceptance-contradictory-worker",
+		"acceptance-late-platform",
+		"staging-entire-batch-missing",
+		"staging-reservation-missing",
+		"staging-kept-read-missing",
+		"staging-replacement-wrong-rv",
+		"staging-out-of-approval",
 	].includes(postClaimDrift);
 	assert.equal(
 		apply.baselineConsumption?.state,

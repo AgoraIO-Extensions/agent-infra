@@ -16,7 +16,13 @@ import {
 } from "./support/production-baseline-actions.mjs";
 import { snapshot } from "./support/production-baseline-evidence.mjs";
 
-function runProtectedConfirmation(t, drift, measured, measurementCase) {
+function runProtectedConfirmation(
+	t,
+	drift,
+	measured,
+	measurementCase,
+	retention,
+) {
 	const directory = mkdtempSync(
 		join(tmpdir(), "production-baseline-workflow-"),
 	);
@@ -37,6 +43,7 @@ function runProtectedConfirmation(t, drift, measured, measurementCase) {
 				RUNNER_TEMP: directory,
 				...(drift && { BASELINE_TEST_POST_CLAIM_DRIFT: drift }),
 				...(measured && { BASELINE_TEST_MEASURED_ANCHOR: "1" }),
+				...(retention && { BASELINE_TEST_RETENTION_CONTROL: "1" }),
 				...(measurementCase && {
 					BASELINE_TEST_HISTORICAL_MEASUREMENT: measurementCase,
 				}),
@@ -52,6 +59,10 @@ function runProtectedConfirmation(t, drift, measured, measurementCase) {
 
 test("the real protected Plan and Apply confirmation consume once after two native Verify jobs and approval", (t) => {
 	runProtectedConfirmation(t);
+});
+
+test("the protected confirmation verifies the ordered conditional pruning of an ordinary log", (t) => {
+	runProtectedConfirmation(t, undefined, false, undefined, true);
 });
 
 test("the measured historical Apply adopts through the ledger CAS and performs no extra merge PATCH", (t) => {
@@ -121,6 +132,18 @@ test("a successful consumption stops before deployment when the native evidence 
 		"acceptance-untagged-protected-delete",
 		"acceptance-log-inventory-after-claim",
 		"acceptance-success-without-transaction",
+		"acceptance-previous-log-replaced",
+		"acceptance-fallback-before-primary",
+		"acceptance-retention-above-limit",
+		"acceptance-retention-leading-zero",
+		"acceptance-contradictory-worker",
+		"acceptance-late-platform",
+		"staging-entire-batch-missing",
+		"staging-reservation-missing",
+		"staging-kept-read-missing",
+		"staging-kept-after-claim",
+		"staging-replacement-wrong-rv",
+		"staging-out-of-approval",
 	]) {
 		await t.test(change, (check) => runProtectedConfirmation(check, change));
 	}

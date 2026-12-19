@@ -124,6 +124,12 @@ function acceptanceRecords(archives, installationId, namespaceUid) {
 								(source === "platform-db" && passed.includes(template))
 									? "cleaned"
 									: "rolled-back",
+							...(source !== "worker" && {
+								transactionRef: `${source}-transaction-${run}-${template}`,
+								...(source === "platform-db" &&
+									passed.includes(template) && { committedAt: at(3.2) }),
+								...(source === "directory-db" && { readCompletedAt: at(3.1) }),
+							}),
 							...(source === "worker" && {
 								result: passed.includes(template) ? "passed" : "failed",
 								...(passed.includes(template) && { resultObservedAt: at(4) }),

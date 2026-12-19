@@ -2,345 +2,330 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { parseProductionBaselineAuditEvent } from "../deploy/ack/production-baseline-audit.ts";
 import { proveHistoricalBaseline } from "../deploy/ack/production-baseline-confirmation.ts";
+import { stagingRefreshApproval } from "../deploy/ack/production-baseline-staging-history.ts";
 import {
-	audit,
 	evidence,
 	gateBounds,
 	planWindows,
 	snapshot,
 	sources,
 } from "./support/production-baseline-evidence.mjs";
+import {
+	pinStagingFixture,
+	stagingFixture,
+} from "./support/production-baseline-staging-fixture.mjs";
 
-test("#5785 staging history mutations are independently classified by operation", async (t) => {
-	for (const [revision, verb, code] of [
-		[161, "delete", 200],
-		[170, "update", 200],
-		[176, "create", 201],
-	]) {
-		await t.test(`r${revision} ${verb}`, () => {
-			const stage = audit(
-				79325066018,
-				578500 + revision,
-				`sh.helm.release.v1.agent-infra.v${revision}`,
+const verifyStarted = "2026-12-17T06:00:00Z";
+const stage = (fixture) =>
+	proveHistoricalBaseline(
+		[...evidence(), ...fixture.events.map(parseProductionBaselineAuditEvent)],
+		snapshot,
+		sources,
+		gateBounds,
+		planWindows,
+		undefined,
+		undefined,
+		{ records: fixture.records, verifiedBefore: verifyStarted },
+	);
+
+const event = (fixture, id) => fixture.events.find((row) => row.auditID === id);
+const remove = (fixture, id) => {
+	fixture.events = fixture.events.filter((row) => row.auditID !== id);
+};
+
+const cases = [
+	[
+		"entire native batch missing",
+		(fixture) => {
+			fixture.events = [];
+		},
+		/operation set/u,
+	],
+	[
+		"v161 deletion missing",
+		(fixture) => remove(fixture, "staging-161-delete"),
+		/operation set/u,
+	],
+	[
+		"v170 replacement missing",
+		(fixture) => remove(fixture, "staging-170-update"),
+		/operation set/u,
+	],
+	[
+		"v175 reservation missing",
+		(fixture) => remove(fixture, "staging-175-create"),
+		/operation set/u,
+	],
+	[
+		"v176 replacement missing",
+		(fixture) => remove(fixture, "staging-176-update"),
+		/operation set/u,
+	],
+	[
+		"v167 keep read missing",
+		(fixture) => remove(fixture, "staging-167-target-after"),
+		/native observation/u,
+	],
+	[
+		"v168 keep replaced",
+		(fixture) => {
+			event(
+				fixture,
+				"staging-168-target-after",
+			).responseObject.metadata.resourceVersion = "789";
+			event(
+				fixture,
+				fixture.records.inventories.target[1],
+			).responseObject.items.find((item) =>
+				item.metadata.name.endsWith(".v168"),
+			).metadata.resourceVersion = "789";
+		},
+		/kept object changed/u,
+	],
+	[
+		"v169 keep target moved",
+		(fixture) => {
+			event(
+				fixture,
+				"staging-169-target-after",
+			).responseObject.metadata.namespace = "agent-infra";
+		},
+		/object identity/u,
+	],
+	[
+		"wrong authoritative UID",
+		(fixture) => {
+			event(fixture, "staging-176-source-before").responseObject.metadata.uid =
+				fixture.approval.targetUid;
+			event(
+				fixture,
+				fixture.records.inventories.source[0],
+			).responseObject.items.find((item) =>
+				item.metadata.name.endsWith(".v176"),
+			).metadata.uid = fixture.approval.targetUid;
+		},
+		/source or prior target continuity/u,
+	],
+	[
+		"filtered target inventory",
+		(fixture) => {
+			event(fixture, fixture.records.inventories.target[0]).requestURI +=
+				"?fieldSelector=metadata.name%3Dunrelated";
+		},
+		/complete Secret inventory/u,
+	],
+	[
+		"unfinished source inventory",
+		(fixture) => {
+			event(
+				fixture,
+				fixture.records.inventories.source[0],
+			).responseObject.metadata.continue = "next-page";
+		},
+		/complete Secret inventory/u,
+	],
+	[
+		"wrong target namespace UID",
+		(fixture) => {
+			event(
+				fixture,
+				"staging-namespace-agent-infra-helm-history-251",
+			).responseObject.metadata.uid = snapshot.historyNamespaceUid;
+		},
+		/namespace identity/u,
+	],
+	[
+		"wrong reservation UID",
+		(fixture) => {
+			event(fixture, "staging-176-create").responseObject.metadata.uid =
+				fixture.approval.targetUid;
+		},
+		/replacement is not bound/u,
+	],
+	[
+		"wrong reservation marker",
+		(fixture) => {
+			event(fixture, "staging-176-create").responseObject.metadata.annotations[
+				"agent-infra.agora.io/helm-history-copy"
+			] = "b".repeat(64);
+		},
+		/reservation is not bound/u,
+	],
+	[
+		"premature release bytes",
+		(fixture) => {
+			event(fixture, "staging-176-create").responseObject.data = {
+				release: "YQ==",
+			};
+		},
+		/reservation is not bound/u,
+	],
+	[
+		"wrong request version",
+		(fixture) => {
+			event(
+				fixture,
+				"staging-176-update",
+			).requestObject.metadata.resourceVersion = "1900";
+		},
+		/replacement is not bound/u,
+	],
+	[
+		"wrong replacement marker",
+		(fixture) => {
+			event(fixture, "staging-176-update").requestObject.metadata.annotations[
+				"agent-infra.agora.io/helm-history-refresh"
+			] = "b".repeat(64);
+		},
+		/replacement is not bound/u,
+	],
+	[
+		"wrong target payload",
+		(fixture) => {
+			event(fixture, "staging-176-update").responseObject.data.release = "YQ==";
+		},
+		/replacement is not bound/u,
+	],
+	[
+		"wrong delete precondition",
+		(fixture) => {
+			event(
+				fixture,
+				"staging-161-delete",
+			).requestObject.preconditions.resourceVersion = "412";
+		},
+		/deleted object identity/u,
+	],
+	[
+		"wrong approval digest",
+		(fixture) => {
+			fixture.records.authorizations[0].planSha256 = "a".repeat(64);
+		},
+		/authorization unproven/u,
+	],
+	[
+		"authority changed",
+		(fixture) => {
+			fixture.records.authoritativeNamespace.rollback =
+				"agent-infra-helm-history";
+		},
+		/adoption exclusion unproven/u,
+	],
+	[
+		"impersonated accepted writer",
+		(fixture) => {
+			event(fixture, "staging-176-update").impersonatedUser = {
+				username: "different",
+			};
+		},
+		/native observation/u,
+	],
+	[
+		"v176 replace preceded its reservation",
+		(fixture) => {
+			const reserved = event(fixture, "staging-176-create");
+			const replaced = event(fixture, "staging-176-update");
+			for (const field of ["requestReceivedTimestamp", "stageTimestamp"])
+				[reserved[field], replaced[field]] = [replaced[field], reserved[field]];
+		},
+		/reservation is not bound/u,
+	],
+	[
+		"v171 reserve and replace preceded v170",
+		(fixture) => {
+			const old = event(fixture, "staging-170-update");
+			for (const field of ["requestReceivedTimestamp", "stageTimestamp"]) {
+				const time = (id) => Date.parse(event(fixture, id)[field]);
+				old[field] = new Date(time("staging-171-update") + 1000).toISOString();
+			}
+		},
+		/refresh order/u,
+	],
+	[
+		"same approved writer made an extra change",
+		(fixture) => {
+			fixture.events.push({
+				...structuredClone(event(fixture, "staging-176-update")),
+				auditID: "extra-staged-update",
+			});
+		},
+		/operation set/u,
+	],
+	[
+		"tracked workload changed ownership and was restored",
+		(fixture) => {
+			const base = event(fixture, "staging-176-update");
+			for (const [index, owner] of [
 				"agent-infra-helm-history",
-				"2026-12-17T05:10:00Z",
-				{ verb, code },
-			);
-			stage.user = { username: "synthetic-staging-administrator" };
-			stage.objectRef.uid = "8aaef8f4-4b3e-4cfc-8538-4db954749a40";
-			const run = () =>
-				proveHistoricalBaseline(
-					[...evidence(), stage],
-					snapshot,
-					sources,
-					gateBounds,
-					planWindows,
-				);
-			assert.throws(run, /staging history .* unproven/u);
-		});
+				"agent-infra",
+			].entries())
+				fixture.events.push({
+					...base,
+					auditID: `ownership-${index}`,
+					verb: "patch",
+					objectRef: undefined,
+					requestURI:
+						"/apis/apps/v1/namespaces/agent-infra/deployments/agent-infra-api",
+					requestObject: {
+						metadata: {
+							annotations: { "meta.helm.sh/release-namespace": owner },
+						},
+					},
+				});
+		},
+		/workload ownership continuity/u,
+	],
+];
+
+test("#5785 proves the complete #4630 native batch including reservations and keeps", async (t) => {
+	const previous = { ...stagingRefreshApproval };
+	try {
+		const baseline = stagingFixture(snapshot);
+		pinStagingFixture(baseline.approval);
+		assert.match(stage(baseline), /^[a-f0-9]{64}$/u);
+		for (const [name, vary, error] of cases) {
+			await t.test(name, () => {
+				const fixture = structuredClone(baseline);
+				vary(fixture);
+				assert.throws(() => stage(fixture), error);
+			});
+		}
+	} finally {
+		pinStagingFixture(previous);
 	}
 });
 
-test("#5785 approved staging 161 delete, 170 update and 176 create bind their own raw records", async (t) => {
-	const { createHash } = await import("node:crypto");
-	const { stagingRefreshApproval, verifyStagingHistoryChange } = await import(
-		"../deploy/ack/production-baseline-staging-history.ts"
-	);
-	const hash = (text) => createHash("sha256").update(text).digest("hex");
-	const sourceUid = snapshot.historyNamespaceUid;
-	const targetUid = "aaac0000-0000-4000-8000-000000000002";
-	const source = "agent-infra";
-	const target = "agent-infra-helm-history";
-	for (const [revision, action, verb] of [
-		[161, "retire", "delete"],
-		[170, "replace", "update"],
-		[176, "create", "create"],
-	]) {
-		await t.test(verb, () => {
-			const name = `sh.helm.release.v1.agent-infra.v${revision}`;
-			const make = (namespace, uid, resourceVersion, status, bytes) => ({
-				type: "helm.sh/release.v1",
-				metadata: { namespace, name, uid, resourceVersion, labels: { status } },
-				data: { release: bytes },
-			});
-			const authoritative = make(
-				source,
-				revision === 176
-					? snapshot.helm.uid
-					: "aaac0000-0000-4000-8000-000000000003",
-				revision === 176 ? snapshot.helm.version : "30",
-				revision === 176 ? "deployed" : "superseded",
-				"authority",
-			);
-			const prior = make(
-				target,
-				"aaac0000-0000-4000-8000-000000000004",
-				"10",
-				"deployed",
-				"staged-old",
-			);
-			const next = make(
-				target,
-				prior.metadata.uid,
-				"11",
-				authoritative.metadata.labels.status,
-				"staged-new",
-			);
-			const object = {
-				namespace: source,
-				name: "agent-infra-api",
-				resource: "deployments.apps",
-			};
-			const workload = {
-				resource: object.resource,
-				metadata: {
-					...object,
-					uid: sourceUid,
-					resourceVersion: "3",
-					annotations: { "meta.helm.sh/release-namespace": source },
-				},
-			};
-			const plan = {
-				target: {
-					release: "agent-infra",
-					workloadNamespace: source,
-					historyNamespace: target,
-				},
-				targetUid,
-				actions: [
-					{
-						revision,
-						action,
-						status:
-							action === "retire"
-								? "deployed"
-								: authoritative.metadata.labels.status,
-						...(action !== "create" && {
-							previous: {
-								uid: prior.metadata.uid,
-								resourceVersion: "10",
-								status: "deployed",
-								labelsSha256: hash('[["status","deployed"]]'),
-								payloadSha256: hash("staged-old"),
-							},
-						}),
-						...(action !== "retire" && {
-							desired: {
-								sourceUid: authoritative.metadata.uid,
-								sourceResourceVersion: authoritative.metadata.resourceVersion,
-								sourcePayloadSha256: hash("authority"),
-								payloadSha256: hash("staged-new"),
-							},
-						}),
-					},
-				],
-				objects: [object],
-			};
-			const planFile = JSON.stringify(plan) + "\n";
-			const approved = {
-				plan: hash(JSON.stringify(plan)),
-				file: hash(planFile),
-				targetUid,
-			};
-			const input = {
-				planFile,
-				authorization: {
-					planSha256: approved.plan,
-					auditId: `event-staging-${revision}`,
-					actor: "synthetic-staging-administrator",
-					namespaceUid: targetUid,
-					resourceName: name,
-					verb,
-					reason: "RBAC: synthetic approved staging writer",
-					approvedAt: "2026-12-15T05:07:00Z",
-					expiresAt: "2026-12-15T05:09:00Z",
-				},
-				revision,
-				sourceNamespace: { metadata: { name: source, uid: sourceUid } },
-				targetNamespace: { metadata: { name: target, uid: targetUid } },
-				authoritativeNamespace: { deploy: source, rollback: source },
-				sourceBefore: action !== "retire" ? authoritative : undefined,
-				sourceAfter:
-					action !== "retire" ? structuredClone(authoritative) : undefined,
-				stagedBefore: action !== "create" ? prior : undefined,
-				stagedAfter: action !== "retire" ? next : undefined,
-				workloadsBefore: [workload],
-				workloadsAfter: [structuredClone(workload)],
-				audit: {
-					verb,
-					stage: "ResponseComplete",
-					responseStatus: { code: verb === "create" ? 201 : 200 },
-					requestURI: `/api/v1/namespaces/${target}/secrets${verb === "create" ? "" : "/" + name}`,
-					objectRef: {
-						namespace: target,
-						name,
-						uid: next.metadata.uid,
-						resourceVersion: "11",
-					},
-					requestObject: {
-						preconditions: { uid: prior.metadata.uid, resourceVersion: "10" },
-					},
-					responseObject:
-						action !== "retire" ? structuredClone(next) : undefined,
-				},
-			};
-			assert.doesNotThrow(() =>
-				verifyStagingHistoryChange(input, sourceUid, approved),
-			);
-			const observed = audit(
-				79325066018,
-				`staging-${revision}`,
-				name,
-				target,
-				"2026-12-15T05:08:00Z",
-				{ verb, code: input.audit.responseStatus.code },
-			);
-			observed.user = { username: "synthetic-staging-administrator" };
-			observed.requestURI = input.audit.requestURI;
-			Object.assign(observed.objectRef, input.audit.objectRef);
-			const native = parseProductionBaselineAuditEvent({
-				...observed,
-				annotations: {
-					"authorization.k8s.io/decision": "allow",
-					"authorization.k8s.io/reason": input.authorization.reason,
-				},
-				requestObject: input.audit.requestObject,
-				responseObject: input.audit.responseObject,
-			});
-			const prove = (records, event = native, extra = []) =>
-				proveHistoricalBaseline(
-					[...evidence(), event, ...extra],
-					snapshot,
-					sources,
-					gateBounds,
-					planWindows,
-					undefined,
-					undefined,
-					[{ auditId: native.auditID, records }],
-				);
-			const saved = { ...stagingRefreshApproval };
-			try {
-				// Use the same verifier with an approved digest for the synthetic plan.
-				Object.assign(stagingRefreshApproval, approved);
-				assert.match(prove(input), /^[a-f0-9]{64}$/u);
-				const changed = audit(
-					79325066018,
-					"owner-away",
-					"agent-infra-api",
-					source,
-					"2026-12-15T05:08:01Z",
-					{ verb: "patch" },
-				);
-				changed.requestURI =
-					"/apis/apps/v1/namespaces/agent-infra/deployments/agent-infra-api";
-				changed.user = { username: input.authorization.actor };
-				changed.objectRef = undefined;
-				const restored = {
-					...changed,
-					auditID: "owner-restored",
-					requestReceivedTimestamp: "2026-12-15T05:08:02Z",
-					stageTimestamp: "2026-12-15T05:08:02Z",
-				};
-				assert.throws(
-					() => prove(input, native, [changed, restored]),
-					/staging workload ownership continuity/u,
-				);
-				const replaced = structuredClone(input);
-				replaced.audit.objectRef.resourceVersion = "999";
-				assert.throws(
-					() => prove(replaced),
-					/approval, source continuity and adoption exclusion/u,
-				);
-				assert.throws(
-					() =>
-						prove(input, { ...native, user: { username: "unrelated-actor" } }),
-					/staging history/u,
-				);
-				assert.throws(
-					() =>
-						prove(input, {
-							...native,
-							impersonatedUser: { username: native.user.username },
-						}),
-					/staging history/u,
-				);
-				const multiActionPlan = structuredClone(plan);
-				multiActionPlan.actions.push({
-					...multiActionPlan.actions[0],
-					revision: revision === 176 ? 175 : 169,
-				});
-				const multiActionFile = JSON.stringify(multiActionPlan) + "\n";
-				const multiActionDigest = hash(JSON.stringify(multiActionPlan));
-				Object.assign(stagingRefreshApproval, {
-					plan: multiActionDigest,
-					file: hash(multiActionFile),
-				});
-				assert.throws(
-					() =>
-						prove({
-							...input,
-							planFile: multiActionFile,
-							authorization: {
-								...input.authorization,
-								planSha256: multiActionDigest,
-							},
-						}),
-					/staging history operation set/u,
-				);
-				Object.assign(stagingRefreshApproval, approved);
-				if (revision === 176)
-					assert.throws(
-						() =>
-							prove({
-								...input,
-								sourceBefore: make(
-									source,
-									targetUid,
-									"30",
-									"superseded",
-									"authority",
-								),
-							}),
-						/authoritative r176/u,
-					);
-			} finally {
-				Object.assign(stagingRefreshApproval, saved);
-			}
-			for (const alter of [
-				(value) => {
-					value.planFile += " ";
-				},
-				(value) => {
-					value.targetNamespace.metadata.uid = sourceUid;
-				},
-				(value) => {
-					value.authoritativeNamespace.rollback = target;
-				},
-				(value) => {
-					value.workloadsAfter[0].metadata.annotations[
-						"meta.helm.sh/release-namespace"
-					] = target;
-				},
-				(value) => {
-					value.audit.objectRef.uid = sourceUid;
-				},
-				(value) => {
-					if (value.stagedAfter) value.stagedAfter.data.release = "tampered";
-					else value.stagedBefore.data.release = "tampered";
-				},
-				(value) => {
-					if (value.sourceAfter)
-						value.sourceAfter.metadata.resourceVersion = "31";
-					else value.sourceAfter = authoritative;
-				},
-			]) {
-				const invalid = structuredClone(input);
-				alter(invalid);
-				assert.throws(
-					() => verifyStagingHistoryChange(invalid, sourceUid, approved),
-					/staging history/u,
-				);
-			}
+test("#5785 requires continuity for covered cluster-scoped Helm objects", () => {
+	const previous = { ...stagingRefreshApproval };
+	try {
+		const fixture = stagingFixture(snapshot, {
+			resource: "clusterroles.rbac.authorization.k8s.io",
+			name: "managed-role",
 		});
+		pinStagingFixture(fixture.approval);
+		assert.match(stage(fixture), /^[a-f0-9]{64}$/u);
+		for (const verb of ["create", "deletecollection"]) {
+			const changed = structuredClone(fixture);
+			const captured = event(changed, "staging-176-update");
+			changed.events.push({
+				...captured,
+				auditID: `cluster-collection-${verb}`,
+				requestURI: "/apis/rbac.authorization.k8s.io/v1/clusterroles",
+				verb,
+				objectRef: undefined,
+			});
+			assert.throws(() => stage(changed), /workload ownership continuity/u);
+		}
+		const uncovered = stagingFixture(snapshot, {
+			resource: "clusterthings.fixture.test",
+			name: "managed",
+		});
+		pinStagingFixture(uncovered.approval);
+		assert.throws(
+			() => stage(uncovered),
+			/workload audit coverage unavailable/u,
+		);
+	} finally {
+		pinStagingFixture(previous);
 	}
 });
