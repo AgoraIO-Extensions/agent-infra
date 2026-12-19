@@ -1751,7 +1751,13 @@ case "$*" in
       if(process.env.RESULT_CAS_CONFLICT==="1") {
         current.metadata.annotations={writer:"concurrent"};delete current.data["measurement-attempts.v1.gz"];fs.writeFileSync(file,JSON.stringify(current));process.exit(1);
       }
-      current.data=changes[2].value;fs.writeFileSync(file,JSON.stringify(current));' "$2" ${JSON.stringify(join(root, "cache.json"))} || exit 1
+      current.metadata.name="production-preflight-results";current.metadata.uid??="fixture-results";
+      for(const change of changes.slice(2)){
+        if(change.path==="/data")current.data=change.value;
+        else if(change.path==="/metadata/annotations")current.metadata.annotations=change.value;
+        else process.exit(1);
+      }
+      fs.writeFileSync(file,JSON.stringify(current));if(process.argv[4]==="json")process.stdout.write(JSON.stringify(current));' "$2" ${JSON.stringify(join(root, "cache.json"))} "$4" || exit 1
     if [[ "\${EXECUTION_AFTER_RESULTS:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "new-execution"))}; fi ;;
   *"patch secret production-preflight-results"*)
     [[ "$FAIL_RESULT_PUBLISH" != yes ]] || exit 8;
@@ -2411,9 +2417,7 @@ test("the protected #5758 Plan does not reclaim Pods or change any baseline with
 
 async function protectHistoricalBaselineThroughCli(t, options = {}) {
 	const originalSource = "9bd93116ca254e8368b7b343166cfc07552f4eb5";
-	const source = execFileSync("git", ["rev-parse", "HEAD"], {
-		encoding: "utf8",
-	}).trim();
+	const source = originalSource;
 	const candidateVersion = "v0.9.58";
 	const candidateRun = 49729900001;
 	const adopted = sessionHistorySnapshot("eci", {
@@ -2714,9 +2718,9 @@ esac
 	const secondVerify = 49733000002;
 	const workflow = github.runs.get(49325066018);
 	const timestamps = {
-		first: ["2026-12-16T06:00:00Z", "2026-12-16T06:04:00Z"],
-		plan: ["2026-12-16T06:10:00Z", "2026-12-16T06:13:00Z"],
-		second: ["2026-12-16T06:14:00Z", "2026-12-16T06:15:00Z"],
+		first: ["2026-12-17T06:00:00Z", "2026-12-17T06:04:00Z"],
+		plan: ["2026-12-17T06:10:00Z", "2026-12-17T06:13:00Z"],
+		second: ["2026-12-17T06:14:00Z", "2026-12-17T06:15:00Z"],
 	};
 	const entries = {};
 	const format = (name, run, conclusion, times) => ({
@@ -2957,7 +2961,7 @@ esac
 		NODE_OPTIONS: `--import=${join(process.cwd(), "tests/support/production-baseline-pins.mjs")} --import=${join(process.cwd(), "tests/support/production-baseline-kubernetes.mjs")}`,
 		BASELINE_TEST_HISTORICAL_PINS: pinPath,
 		BASELINE_TEST_REDEMPTION_RECORDS: redemptionPath,
-		BASELINE_TEST_CLAIM_TIMESTAMP: "2026-12-16T06:18:15Z",
+		BASELINE_TEST_CLAIM_TIMESTAMP: "2026-12-17T06:18:15Z",
 		BASELINE_TEST_APIS: fixture,
 		ACTIONS_ID_TOKEN_REQUEST_URL:
 			"https://oidc.actions.githubusercontent.com/test",
@@ -3088,14 +3092,14 @@ esac
 	github.jobs.set(deploymentId, [
 		format("Plan", deploymentId, "success", timestamps.plan),
 		format("candidate / candidate", deploymentId, "success", [
-			"2026-12-16T06:13:01Z",
-			"2026-12-16T06:16:00Z",
+			"2026-12-17T06:13:01Z",
+			"2026-12-17T06:16:00Z",
 		]),
 		format("Approve", deploymentId, "success", [
-			"2026-12-16T06:16:01Z",
-			"2026-12-16T06:17:00Z",
+			"2026-12-17T06:16:01Z",
+			"2026-12-17T06:17:00Z",
 		]),
-		format("Apply", deploymentId, null, ["2026-12-16T06:18:00Z", null]),
+		format("Apply", deploymentId, null, ["2026-12-17T06:18:00Z", null]),
 	]);
 	const admissionArtifactId = deploymentId + 420;
 	const admissionMember = join(fixture, "release-candidate.json");
@@ -3137,7 +3141,7 @@ esac
 			head_sha: executorSha,
 		},
 	});
-	github.runs.get(deploymentId).updated_at = "2026-12-16T06:18:01Z";
+	github.runs.get(deploymentId).updated_at = "2026-12-17T06:18:01Z";
 	entries[`actions/runs/${deploymentId}/approvals`] = [
 		{
 			state: "approved",
@@ -3322,7 +3326,7 @@ esac
 			}),
 			status: "queued",
 			conclusion: null,
-			updated_at: "2026-12-16T06:18:03Z",
+			updated_at: "2026-12-17T06:18:03Z",
 		};
 		writeFileSync(
 			join(fixture, "queued-deploy.json"),
@@ -3425,8 +3429,8 @@ esac
 			const run = {
 				...entries[`actions/runs/${secondVerify}/attempts/1`],
 				id,
-				run_started_at: "2026-12-16T06:13:20Z",
-				updated_at: "2026-12-16T06:13:45Z",
+				run_started_at: "2026-12-17T06:13:20Z",
+				updated_at: "2026-12-17T06:13:45Z",
 			};
 			changedActions[listing] = entries[listing].map((page) => ({
 				...page,
@@ -3498,14 +3502,14 @@ esac
 		Object.assign(
 			apply,
 			format("Apply", deploymentId, "failure", [
-				"2026-12-16T06:18:00Z",
-				"2026-12-16T06:19:00Z",
+				"2026-12-17T06:18:00Z",
+				"2026-12-17T06:19:00Z",
 			]),
 		);
 		Object.assign(github.runs.get(deploymentId), {
 			status: "completed",
 			conclusion: "failure",
-			updated_at: "2026-12-16T06:19:01Z",
+			updated_at: "2026-12-17T06:19:01Z",
 		});
 		entries[`actions/jobs/${apply.id}/logs`] = h.stdout();
 		writeActions();
@@ -3525,8 +3529,8 @@ esac
 			requestURI: target,
 			responseStatus: undefined,
 			user: { username: "another-writer" },
-			stageTimestamp: "2026-12-16T06:18:14Z",
-			requestReceivedTimestamp: "2026-12-16T06:18:14Z",
+			stageTimestamp: "2026-12-17T06:18:14Z",
+			requestReceivedTimestamp: "2026-12-17T06:18:14Z",
 		};
 		const other = "unrelated-secret";
 		const collector = `${namespace}?fieldSelector=metadata.name%3Dproduction-secret-baseline`;
@@ -3627,14 +3631,14 @@ esac
 	Object.assign(
 		apply,
 		format("Apply", deploymentId, "success", [
-			"2026-12-16T06:18:00Z",
-			"2026-12-16T06:19:00Z",
+			"2026-12-17T06:18:00Z",
+			"2026-12-17T06:19:00Z",
 		]),
 	);
 	Object.assign(github.runs.get(deploymentId), {
 		status: "completed",
 		conclusion: "success",
-		updated_at: "2026-12-16T06:19:01Z",
+		updated_at: "2026-12-17T06:19:01Z",
 	});
 	entries[`actions/jobs/${apply.id}/logs`] = h.stdout();
 	writeActions();
@@ -13877,4 +13881,56 @@ test("production Plan reports all previous ImageCaches removed when the candidat
 		manifest: { added: 0, removed: 9, changed: 0, unchanged: 0 },
 	});
 	assert.doesNotMatch(h.kubeCalls(), /get --raw .*imagecaches/u);
+});
+test("#5785 recovery refuses an unadopted results cache entry when r176 still matches", (t) => {
+	const originalSource = "9bd93116ca254e8368b7b343166cfc07552f4eb5";
+	const adopted = sessionHistorySnapshot("eci", {
+		appSource: originalSource,
+		version: "v0.1.27",
+		releaseRun: 49096863855,
+		retainBoth: false,
+	});
+	const source = "c".repeat(40);
+	const candidate = sessionHistorySnapshot("eci", {
+		appSource: source,
+		version: "v0.9.58",
+		releaseRun: 49729900001,
+		retainBoth: false,
+	});
+	const h = harness({
+		baselineFixture: true,
+		adoptionReadback: true,
+		sdkRolloutReadback: true,
+		selectedRelease: candidate.values.deploymentRelease,
+		liveVersion: "v0.1.27",
+		bridgeMeasurement: adopted,
+		historyManifest: adopted.manifest,
+		rollbackHistory: {
+			175: { ...adopted, status: "superseded" },
+			176: { ...adopted, status: "deployed" },
+		},
+	});
+	t.after(h.cleanup);
+	const [archive] = unpack(adopted.values.deploymentPreflightResults);
+	// Same installed revision, archive and mounted bytes. The separate mutable
+	// store carries an exact candidate key that was never adopted by Helm.
+	const unadopted = { ...archive, source };
+	const cache = gzipSync(JSON.stringify([archive, unadopted])).toString(
+		"base64",
+	);
+	writeFileSync(
+		join(h.root, "cache.json"),
+		JSON.stringify({
+			metadata: { resourceVersion: "400" },
+			data: { "results.gz": cache },
+		}),
+	);
+	h.run("plan", {
+		DEPLOY_COMMAND: "deploy",
+		DEPLOY_VERSION: "v0.9.58",
+		DEPLOY_BASELINE_CONFIRMATION:
+			"49729900001:c11111111111111111111111111111111:cn-hangzhou:" + source,
+	});
+	assert.equal(h.receipt().revisionBefore, 176, h.receipt().error);
+	assert.notEqual(h.receipt().preflight, "reuse", h.receipt().error);
 });
