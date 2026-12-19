@@ -22,6 +22,39 @@ node --test tests/ack-*.test.ts
 `worker.nativeMetadataGateway.agentCallbacks` 默认保留公共 chart 的 Agent 回调策略，旧 Worker 环境须显式记录兼容取值。
 迁移 Job 可显式提供 deadline 与通用 resources，未提供 resources 时使用对应组件的资源声明。
 
+## 受保护执行器的渲染契约
+
+生产 Plan 与 Apply 先固定部署仓库环境提交及发布回执，再选用该 App 提交的 chart 和 Worker
+`template-publication.mjs`。在 App chart 标注 `agent-infra.agora.io/production-values-renderer: "1"` 时，
+`production-deploy.ts` 调用 `renderSelectedProductionValues`。输入包括已选环境目录、发布回执的
+run、attempt、来源和镜像清单、发布仓库前缀、所选 App 的 Worker 模块，以及已核准的绑定与保留列表。
+对这个路径，所选版本必须有自己的镜像绑定文件。Apply 只在最终 Helm 写入前加入密钥基准 SHA、
+基准的作用域和所用环境提交三项已核准的元数据。
+
+生成层为 UTF-8 JSON 单行，末尾一个换行。缺项清单按模板顺序以换行分隔，末尾无换行。
+预检模式省略模型验证及容量回执，缺项清单为空。选择性模式可以报告缺少的 Claude、OpenCode、Pi
+验证回执。Codex 验证和 Worker 容量回执仍是必需输入。公开渲染器的严格模式要求全部回执。
+已登记绑定仍从原选定目录读取。旧 digest 仍随 Worker 绑定和 ImageCache 进入原 Registry 门禁，
+`images.requiredRetainedTemplateBindings` 继续由同一门禁校验。
+
+生产预检实际执行 Helm lint 和 template，依次读取环境层、通用层、生成层和执行器的 Worker
+覆盖层。独立历史 namespace 仍使用原工作负载 namespace 参数。完整清单先交现有 Registry 门禁，
+再交 ImageCache 选择及模板预检。切换前的 App chart 继续走其兼容入口。已选公开路径中的提交、
+回执、绑定或渲染错误停止该调用。
+
+其他生产命令通过固定环境提交的 `deploy.sh` 消费生成层。新版 App 要求脚本头部声明
+`# agent-infra-production-values-contract: 1`。环境脚本缺少匹配的声明时，执行器以
+`DEPLOY_PRODUCTION_RENDER_CONTRACT_UNSUPPORTED` 结束。配对时执行器传入两个绝对路径
+`AGENT_INFRA_PRODUCTION_VALUES_FILE` 和 `AGENT_INFRA_PRODUCTION_MISSING_VALIDATIONS_FILE`。
+文件权限为 `0600`，仅在对应子进程运行期间可读。配对脚本应读取两份文件作为本次
+`values.json` 和 `missing-validations`，并按原顺序加载 Worker 覆盖层。文件缺失或读取失败应立即退出。
+缺项仍交原模板安置检查，发布步骤仍读取本次生成层。历史 App 继续使用其兼容入口。
+现场切换和端到端结果由发布回执取证。
+
+预览由 `preview-helm-write.ts` 调用 `renderPreviewChart`，依次使用所选槽位的环境层、通用层、
+生成层、证书层和可选来源层。生成层与清单进入 Helm、Registry 和网络门禁。槽位、发布回执及
+环境输入不一致时终止该调用。Registry 前缀与证书身份随槽位选择。
+
 ## 生产 release 等价核对
 
 在 clean checkout 中，使用固定的私有环境版本、release revision、Kubernetes 版本和具名 kubeconfig。

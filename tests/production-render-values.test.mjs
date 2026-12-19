@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import {
 	mkdirSync,
 	mkdtempSync,
+	readFileSync,
 	rmSync,
 	symlinkSync,
 	writeFileSync,
@@ -9,7 +11,9 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { renderSelectedProductionValues } from "../deploy/ack/production-render-values.ts";
+import { productionChartValues } from "./fixtures/ack-chart-values.ts";
 
 const sha = "a".repeat(40);
 const namespace = "agent-infra";
@@ -309,6 +313,140 @@ test("production validation files use the selected version and pending and selec
 	);
 });
 
+test("the executor preserves the raw generated layer when the App companion is applied last", (t) => {
+	const { input, write, secrets } = fixture(t);
+	writeRoleModules(write, secrets, true);
+	const workerCompanion = Buffer.from(
+		"export const deploymentDerivedBindings = true;\n",
+	);
+	const pending = { pending: true, requireReleaseBindings: true };
+	const original = renderSelectedProductionValues(input, pending);
+	const executor = renderSelectedProductionValues(
+		{ ...input, workerCompanion },
+		{ ...pending, workerCompanionInOverlay: true },
+	);
+	assert.deepEqual(executor, original);
+	const installer = renderSelectedProductionValues(
+		{ ...input, workerCompanion },
+		pending,
+	);
+	const expected = JSON.parse(executor.json);
+	expected.configuration.worker["template-publication.mjs"] =
+		workerCompanion.toString("base64");
+	assert.equal(installer.json, `${JSON.stringify(expected)}\n`);
+});
+
+test("a paired consumer supplies one generated layer to Helm, placement and the publication hook", (t) => {
+	const { input, root, write, secrets } = fixture(t);
+	const { releaseDirectory } = writeRoleModules(write, secrets, true);
+	write(`${secrets}/material/installation.json`, {
+		installationId: "33333333-3333-4333-8333-333333333333",
+	});
+	write(`${releaseDirectory}/api/template-validation-codex.json`, "{}");
+	write(`${releaseDirectory}/worker/execution-capacity-profiles.json`, "{}");
+	const workerCompanion = Buffer.from(
+		"export const deploymentDerivedBindings = true;\n",
+	);
+	const staged = renderSelectedProductionValues(
+		{ ...input, workerCompanion },
+		{
+			allowMissingNonCodex: true,
+			requireReleaseBindings: true,
+			workerCompanionInOverlay: true,
+		},
+	);
+	write("values-prod.yaml", productionChartValues());
+	write("values-generic-chart-prod.yaml", { replicas: { api: 2 } });
+	write("executor.json", staged.json);
+	write("executor-missing", staged.missing.join("\n"));
+	write("worker.json", {
+		configuration: {
+			worker: {
+				"template-publication.mjs": workerCompanion.toString("base64"),
+			},
+		},
+	});
+	write(
+		"paired.sh",
+		`set -eu
+cp "${"$"}{AGENT_INFRA_PRODUCTION_VALUES_FILE:?}" values.json
+cp "${"$"}{AGENT_INFRA_PRODUCTION_MISSING_VALIDATIONS_FILE:?}" missing-validations
+helm template agent-infra "$1" -n agent-infra --kube-version v1.36.1 -f values-prod.yaml -f values-generic-chart-prod.yaml -f values.json -f worker.json > rendered
+cp missing-validations placement-input
+cp values.json publication-input
+`,
+	);
+	const env = {
+		...process.env,
+		AGENT_INFRA_PRODUCTION_VALUES_FILE: join(root, "executor.json"),
+		AGENT_INFRA_PRODUCTION_MISSING_VALIDATIONS_FILE: join(
+			root,
+			"executor-missing",
+		),
+	};
+	const chart = fileURLToPath(new URL("../deploy/ack/chart", import.meta.url));
+	const paired = (env) =>
+		spawnSync("/bin/bash", ["paired.sh", chart], {
+			cwd: root,
+			env,
+			encoding: "utf8",
+		});
+	const result = paired(env);
+	assert.equal(result.status, 0, result.stderr);
+	assert.equal(
+		readFileSync(join(root, "publication-input"), "utf8"),
+		staged.json,
+	);
+	assert.equal(
+		readFileSync(join(root, "placement-input"), "utf8"),
+		staged.missing.join("\n"),
+	);
+	const manifest = readFileSync(join(root, "rendered"), "utf8");
+	assert.match(manifest, /replicas: 2/u);
+	assert(manifest.includes(`${pullPrefix}/platform-worker@${digest("3")}`));
+	const { configuration } = JSON.parse(staged.json);
+	for (const role of ["api", "worker"]) {
+		assert(manifest.includes(configuration[role]["configuration.mjs"]));
+	}
+	assert(!staged.json.includes(workerCompanion.toString("base64")));
+	assert.notEqual(
+		paired({ ...env, AGENT_INFRA_PRODUCTION_VALUES_FILE: "" }).status,
+		0,
+	);
+});
+
+test("selected production bindings cannot fall back to historical root bindings", (t) => {
+	const { input, write, secrets } = fixture(t);
+	writeRoleModules(write, secrets, false);
+	assert.ok(renderSelectedProductionValues(input, { pending: true }).json);
+	assert.throws(
+		() =>
+			renderSelectedProductionValues(input, {
+				pending: true,
+				requireReleaseBindings: true,
+			}),
+		/^Error: PRODUCTION_RENDER_SELECTED_BINDINGS_MISSING$/u,
+	);
+	writeRoleModules(write, secrets, true);
+	assert.ok(
+		renderSelectedProductionValues(input, {
+			pending: true,
+			requireReleaseBindings: true,
+		}).json,
+	);
+	rmSync(
+		join(input.root, secrets, "release-config", sha, "image-bindings.json"),
+	);
+	assert.throws(
+		() =>
+			renderSelectedProductionValues(input, {
+				pending: true,
+				requireReleaseBindings: true,
+			}),
+		/^Error: PRODUCTION_RENDER_SELECTED_BINDINGS_MISSING$/u,
+	);
+});
+
 test("production file aliases stay inside their own material and directory source trees", (t) => {
 	const { input, root, write, secrets } = fixture(t);
 	const secretFile = `${secrets}/material/fixture`;
@@ -383,6 +521,34 @@ test("production requires string digests and a string source SHA in the selected
 	assert.throws(
 		() => renderSelectedProductionValues({ ...input, release: malformedSha }),
 		/^Error: DEPLOY_RELEASE_INVALID$/u,
+	);
+});
+
+test("the selected production receipt rejects a missing family, image or matching App source", (t) => {
+	const { input } = fixture(t);
+	const changed = (mutate) => {
+		const selected = structuredClone(input.release);
+		mutate(selected.manifests);
+		return () =>
+			renderSelectedProductionValues({ ...input, release: selected });
+	};
+	assert.throws(
+		changed((manifests) => {
+			delete manifests["runtime-host"];
+		}),
+		/^Error: CACHE_RELEASE_SOURCE_MISMATCH$/u,
+	);
+	assert.throws(
+		changed((manifests) => {
+			delete manifests["templates-amd64"].images.pi;
+		}),
+		/^Error: CACHE_RELEASE_INCOMPLETE$/u,
+	);
+	assert.throws(
+		changed((manifests) => {
+			manifests["templates-amd64"].commitSha = "b".repeat(40);
+		}),
+		/^Error: CACHE_RELEASE_SOURCE_MISMATCH$/u,
 	);
 });
 
