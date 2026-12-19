@@ -14745,7 +14745,11 @@ event("read gate");`,
 	}
 });
 
-function stubSelectedProductionReads(h, privateRoot) {
+function stubSelectedProductionReads(
+	h,
+	privateRoot,
+	artifactToken = "synthetic-ordinary-artifact",
+) {
 	const bin = join(h.root, "bin");
 	const events = join(h.root, "ordinary-read-events");
 	const inject = (name, body) => {
@@ -14859,7 +14863,7 @@ function artifact() {
   const bytes = Buffer.alloc(info.size);
   if (!info.isFile() || info.nlink !== 0 || (info.mode & 0o777) !== 0o600 ||
       readSync(3, bytes, 0, bytes.length, 0) !== bytes.length ||
-      JSON.parse(bytes.toString()).ACTIONS_RUNTIME_TOKEN !== "synthetic-ordinary-artifact") process.exit(7);
+      JSON.parse(bytes.toString()).ACTIONS_RUNTIME_TOKEN !== ${JSON.stringify(artifactToken)}) process.exit(7);
 }`;
 	writeFileSync(join(scripts, "template-placement.mjs"), "");
 	writeFileSync(
@@ -15053,6 +15057,181 @@ if [[ "$2" == gate || "$2" == diff || "$2" == deploy ]]; then exit 95; fi
 			h.kubeCalls(),
 			/patch secret production-|create .*pod|--field-manager=secret-baseline/u,
 		);
+	}
+});
+
+test("#5067 ordinary post-deploy Verify stops at its own failed UID and keeps the outer revision read", async (t) => {
+	for (const [mode, history] of [
+		["direct-oidc", "agent-infra"],
+		["service-account", dedicatedHistory],
+	]) {
+		const scoped = mode === "service-account";
+		for (const uid of ["matched", "nonzero", "mismatch"]) {
+			await t.test(`${mode} ${uid}`, (subtest) => {
+				const h = harness({
+					liveVersion: "v1.2.3",
+					appSource: { productionRenderer: true },
+					helmHistoryNamespace: history,
+					ordinaryReadback: scoped,
+					logStorage: true,
+				});
+				subtest.after(h.cleanup);
+				const privateRoot = configureSelectedProductionRender(h);
+				const consumer = join(privateRoot, "deploy.sh");
+				writeFileSync(
+					consumer,
+					readFileSync(consumer, "utf8").replace(
+						"#!/usr/bin/env bash\n",
+						"#!/usr/bin/env bash\n# agent-infra-production-values-contract: 1 verified-copy\n",
+					),
+				);
+				writeFileSync(
+					join(privateRoot, "scripts/standard-template-registry-gate.mjs"),
+					"",
+				);
+				const selected = join(
+					h.baseline,
+					"release-config",
+					defaultSourceSha,
+					"api",
+				);
+				mkdirSync(selected, { recursive: true });
+				writeFileSync(join(selected, "template-validation-codex.json"), "{}");
+				const artifactToken = "synthetic-verify-artifact";
+				const observed = stubSelectedProductionReads(
+					h,
+					privateRoot,
+					artifactToken,
+				);
+				const events = JSON.stringify(join(h.root, "installed-verify-reads"));
+				const applied = JSON.stringify(join(h.root, "applied-release.json"));
+				observed.inject(
+					"kubectl",
+					`
+if [[ -f ${applied} && "$1" == --kubeconfig ]]; then
+  [[ "$2" == "$KUBECONFIG" ]] || exit 98
+  case "$*" in
+    *"get namespace kube-system"*'jsonpath={.metadata.uid}')
+      echo verify-uid >> ${events}
+      case "$TEST_POST_DEPLOY_UID" in
+        nonzero) printf '%s' test-cluster; echo post-deploy-fixture.invalid >&2; exit 7 ;;
+        mismatch) printf '%s' other-cluster; exit 0 ;;
+      esac ;;
+    *"get namespace agent-infra -o json") echo verify-namespace >> ${events} ;;
+  esac
+fi`,
+				);
+				observed.inject(
+					"helm",
+					`
+if [[ -f ${applied} ]]; then
+  if [[ "$1" == --kubeconfig ]]; then
+    [[ "$2" == "$KUBECONFIG" ]] || exit 98
+    case "$3 $4" in
+      "history agent-infra")
+        [[ "$*" == *"-n $EXPECT_HISTORY_NAMESPACE"* ]] || exit 98
+        echo "verify-history $8" >> ${events}
+        printf '%s' '[{"revision":113,"status":"deployed"}]'; exit 0 ;;
+      "get manifest")
+        [[ "$*" == *"-n $EXPECT_HISTORY_NAMESPACE"* ]] || exit 98
+        if [[ "$PRODUCTION_DEPLOY_IDENTITY" == service-account ]]; then
+          [[ "$*" == *"--revision 113" ]] || exit 98
+        else
+          [[ "$*" != *"--revision"* ]] || exit 98
+        fi
+        echo verify-manifest >> ${events}
+        echo 'synthetic deployed manifest'; exit 0 ;;
+    esac
+  elif [[ "$1" == history && "$*" == *"--max 1 "* ]]; then
+    echo outer-revision >> ${events}
+    printf '%s' '[{"revision":113,"status":"deployed"}]'; exit 0
+  fi
+fi`,
+				);
+				const env = {
+					DEPLOY_COMMAND: "deploy",
+					PRODUCTION_DEPLOY_IDENTITY: scoped ? mode : "",
+					EXPECT_HISTORY_NAMESPACE: history,
+					VERIFY_CHECK_ARTIFACT: "1",
+					ACTIONS_RESULTS_URL: "https://fixture.invalid",
+					ACTIONS_RUNTIME_TOKEN: artifactToken,
+				};
+				observed.clear();
+				assert.equal(h.run("plan", env), 0, h.stderr());
+				assert.deepEqual(h.receipt().approval, {
+					required: false,
+					reasons: [],
+				});
+				const release = h.output().match(/^release_identity=(.*)$/mu)?.[1];
+				assert.ok(release);
+				observed.clear();
+				const success = uid === "matched";
+				assert.equal(
+					h.run("apply", {
+						...env,
+						...deployApply,
+						...h.uploadAdministratorPlan(),
+						PLANNED_RELEASE: release,
+						PLANNED_DEPLOY_IDENTITY: mode,
+						TEST_POST_DEPLOY_UID: uid,
+					}),
+					success ? 0 : 1,
+					h.stderr(),
+				);
+				const receipt = h.receipt();
+				assert.equal(receipt.revisionBefore, 112);
+				assert.equal(receipt.revisionAfter, 113);
+				assert.deepEqual(
+					receipt.steps.slice(-2).map(({ name, exitCode }) => [name, exitCode]),
+					[
+						["deploy", 0],
+						["verify", success ? 0 : 2],
+					],
+				);
+				if (!success)
+					assert.match(receipt.error, /^DEPLOY_STEP_FAILED: verify failed/u);
+				assert.deepEqual(h.calls(), ["deploy.sh prod deploy"]);
+				assert.deepEqual(
+					readFileSync(join(h.root, "installed-verify-reads"), "utf8")
+						.trim()
+						.split("\n"),
+					[
+						"outer-revision",
+						"verify-uid",
+						...(success
+							? [
+									...(scoped ? ["verify-history 10"] : []),
+									"verify-namespace",
+									...(scoped ? ["verify-history 1"] : []),
+									"verify-manifest",
+								]
+							: []),
+						"outer-revision",
+					],
+				);
+				assert.deepEqual(
+					h.verifyReads(),
+					success
+						? scoped
+							? ["capacity scoped", "worker proof 113"]
+							: ["capacity"]
+						: [],
+				);
+				assert.doesNotMatch(
+					statusPublicOutput(h),
+					/post-deploy-fixture\.invalid|synthetic-verify-artifact/u,
+				);
+				if (uid === "nonzero") {
+					const log = gunzipSync(
+						Buffer.from(h.logSecret().data["output.log.gz"], "base64"),
+					).toString();
+					assert.match(
+						log,
+						/post-deploy-fixture\.invalid[\s\S]+DEPLOY_VERIFY_CLUSTER_UNVERIFIED/u,
+					);
+				}
+			});
+		}
 	}
 });
 

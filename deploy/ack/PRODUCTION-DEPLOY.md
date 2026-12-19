@@ -106,7 +106,12 @@ revision 的网络要求。最后从锁定部署仓库的 `deploy-gate.mjs` 读�
 已就绪的 gate 在候选与原子恢复网络检查后，从 Helm 读当前 values，调用派单提交的发布计划组件。
 发布计划非空时执行只读发布 `check`，然后由既有 gate 脚本返回当前 revision 和审批输入。
 pending gate 校验镜像回执，保持原发布抑制。内部 `diff` 沿用镜像回执和 Helm 插件比较。
-历史契约、历史回执或 Session 恢复的渲染、以及部署后复核仍由各自原入口处理。
+历史契约、历史回执或 Session 恢复的渲染仍由各自原入口处理。
+
+普通 Apply 部署完成且选中正式契约时，由派单执行器运行 `verify`。先核对集群 UID，读取命令非零即停止本次复核。
+通过后按原顺序核对分址历史、安装和部署清单，调用锁定部署仓库的 `template-preflight.mjs --verify-live`。
+适用时由原 scoped 读回验证所选 revision 的 Worker 证明，文件描述符和受保护日志边界沿用原合同。
+失败后仍记录外层 revision 读回，保留前后复核及 adoption 校验。
 
 ## Worker 网络策略预检
 
