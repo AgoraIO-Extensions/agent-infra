@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import {
+	chmodSync,
 	mkdirSync,
 	mkdtempSync,
+	readFileSync,
 	rmSync,
 	symlinkSync,
 	writeFileSync,
@@ -9,7 +12,10 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { preflightManifest } from "../deploy/ack/production-deploy.ts";
 import { renderSelectedProductionValues } from "../deploy/ack/production-render-values.ts";
+import { productionChartValues } from "./fixtures/ack-chart-values.ts";
 
 const sha = "a".repeat(40);
 const namespace = "agent-infra";
@@ -309,6 +315,262 @@ test("production validation files use the selected version and pending and selec
 	);
 });
 
+test("the executor preserves the raw generated layer when the App companion is applied last", (t) => {
+	const { input, write, secrets } = fixture(t);
+	writeRoleModules(write, secrets, true);
+	const workerCompanion = Buffer.from(
+		"export const deploymentDerivedBindings = true;\n",
+	);
+	const pending = { pending: true, requireReleaseBindings: true };
+	const original = renderSelectedProductionValues(input, pending);
+	const executor = renderSelectedProductionValues(
+		{ ...input, workerCompanion },
+		{ ...pending, workerCompanionInOverlay: true },
+	);
+	assert.deepEqual(executor, original);
+	const installer = renderSelectedProductionValues(
+		{ ...input, workerCompanion },
+		pending,
+	);
+	const expected = JSON.parse(executor.json);
+	expected.configuration.worker["template-publication.mjs"] =
+		workerCompanion.toString("base64");
+	assert.equal(installer.json, `${JSON.stringify(expected)}\n`);
+});
+
+test("a paired consumer supplies one generated layer to Helm, placement and the publication hook", (t) => {
+	const { input, root, write, secrets } = fixture(t);
+	const { releaseDirectory } = writeRoleModules(write, secrets, true);
+	write(`${secrets}/material/installation.json`, {
+		installationId: "33333333-3333-4333-8333-333333333333",
+	});
+	write(`${releaseDirectory}/api/template-validation-codex.json`, "{}");
+	write(`${releaseDirectory}/worker/execution-capacity-profiles.json`, "{}");
+	const workerCompanion = Buffer.from(
+		"export const deploymentDerivedBindings = true;\n",
+	);
+	const staged = renderSelectedProductionValues(
+		{ ...input, workerCompanion },
+		{
+			allowMissingNonCodex: true,
+			requireReleaseBindings: true,
+			workerCompanionInOverlay: true,
+		},
+	);
+	write("values-prod.yaml", productionChartValues());
+	write("values-generic-chart-prod.yaml", { replicas: { api: 2 } });
+	write("executor.json", staged.json);
+	write("executor-missing", staged.missing.join("\n"));
+	write("worker.json", {
+		configuration: {
+			worker: {
+				"template-publication.mjs": workerCompanion.toString("base64"),
+			},
+		},
+	});
+	write(
+		"paired.sh",
+		`set -eu
+cp "${"$"}{AGENT_INFRA_PRODUCTION_VALUES_FILE:?}" values.json
+cp "${"$"}{AGENT_INFRA_PRODUCTION_MISSING_VALIDATIONS_FILE:?}" missing-validations
+helm template agent-infra "$1" -n agent-infra --kube-version v1.36.1 -f values-prod.yaml -f values-generic-chart-prod.yaml -f values.json -f worker.json > rendered
+cp missing-validations placement-input
+cp values.json publication-input
+`,
+	);
+	const env = {
+		...process.env,
+		AGENT_INFRA_PRODUCTION_VALUES_FILE: join(root, "executor.json"),
+		AGENT_INFRA_PRODUCTION_MISSING_VALIDATIONS_FILE: join(
+			root,
+			"executor-missing",
+		),
+	};
+	const chart = fileURLToPath(new URL("../deploy/ack/chart", import.meta.url));
+	const paired = (env) =>
+		spawnSync("/bin/bash", ["paired.sh", chart], {
+			cwd: root,
+			env,
+			encoding: "utf8",
+		});
+	const result = paired(env);
+	assert.equal(result.status, 0, result.stderr);
+	assert.equal(
+		readFileSync(join(root, "publication-input"), "utf8"),
+		staged.json,
+	);
+	assert.equal(
+		readFileSync(join(root, "placement-input"), "utf8"),
+		staged.missing.join("\n"),
+	);
+	const manifest = readFileSync(join(root, "rendered"), "utf8");
+	assert.match(manifest, /replicas: 2/u);
+	assert(manifest.includes(`${pullPrefix}/platform-worker@${digest("3")}`));
+	const { configuration } = JSON.parse(staged.json);
+	for (const role of ["api", "worker"]) {
+		assert(manifest.includes(configuration[role]["configuration.mjs"]));
+	}
+	assert(!staged.json.includes(workerCompanion.toString("base64")));
+	assert.notEqual(
+		paired({ ...env, AGENT_INFRA_PRODUCTION_VALUES_FILE: "" }).status,
+		0,
+	);
+});
+
+test("selected production bindings cannot fall back to historical root bindings", (t) => {
+	const { input, write, secrets } = fixture(t);
+	writeRoleModules(write, secrets, false);
+	assert.ok(renderSelectedProductionValues(input, { pending: true }).json);
+	assert.throws(
+		() =>
+			renderSelectedProductionValues(input, {
+				pending: true,
+				requireReleaseBindings: true,
+			}),
+		/^Error: PRODUCTION_RENDER_SELECTED_BINDINGS_MISSING$/u,
+	);
+	writeRoleModules(write, secrets, true);
+	assert.ok(
+		renderSelectedProductionValues(input, {
+			pending: true,
+			requireReleaseBindings: true,
+		}).json,
+	);
+	rmSync(
+		join(input.root, secrets, "release-config", sha, "image-bindings.json"),
+	);
+	assert.throws(
+		() =>
+			renderSelectedProductionValues(input, {
+				pending: true,
+				requireReleaseBindings: true,
+			}),
+		/^Error: PRODUCTION_RENDER_SELECTED_BINDINGS_MISSING$/u,
+	);
+});
+
+test("selected preflight records one safe render failure for diff and deploy", (t) => {
+	const { input, root, write, secrets } = fixture(t);
+	writeRoleModules(write, secrets, true);
+	write("environments/prod/lane.json", {
+		namespace,
+		cluster: { kubeSystemUid: "fixture-cluster" },
+		images: { pullPrefix, pullSecret: "fixture-pull" },
+	});
+	write(`${secrets}/material/installation.json`, {
+		installationId: "fixture-installation",
+		namespaceUid: "fixture-namespace",
+	});
+	const privateRoot = join(root, "agent-infra");
+	symlinkSync(root, privateRoot);
+	const selected = JSON.parse(
+		JSON.stringify(input.release).replaceAll(
+			publishedPrefix,
+			"ghcr.io/agoraio-extensions/agent-infra",
+		),
+	);
+	write("release.json", selected);
+	chmodSync(join(root, "release.json"), 0o600);
+	const head = "b".repeat(40);
+	for (const directory of ["app/deploy/ack/chart", "chart"]) {
+		write(`${directory}/Chart.yaml`, "apiVersion: v2\nname: fixture\n");
+		write(`${directory}/files/template-publication.mjs`, "fixture-companion");
+	}
+	const overlay = join(root, "worker-overlay.json");
+	const approvedOverlay = {
+		configuration: {
+			worker: {
+				"template-publication.mjs":
+					Buffer.from("fixture-companion").toString("base64"),
+			},
+		},
+	};
+	write("worker-overlay.json", approvedOverlay);
+	const bin = join(root, "bin");
+	write(
+		"bin/git",
+		`#!/bin/sh
+[ "$4" = status ] && exit 0
+case "$3" in *app) printf '%s' '${sha}' ;; *) printf '%s' '${head}' ;; esac
+`,
+	);
+	write(
+		"bin/kubectl",
+		`#!/bin/sh
+case "$*" in
+ *"kube-system"*) printf '%s' fixture-cluster ;;
+ *"get namespace agent-infra"*) printf '%s' '{"metadata":{"uid":"fixture-namespace","labels":{"agent-infra.agora.io/environment":"prod","agent-infra.agora.io/bootstrap-id":"fixture-installation"}}}' ;;
+ *"version"*) printf '%s' '{"serverVersion":{"gitVersion":"v1.36.1"}}' ;;
+ *) exit 1 ;;
+esac
+`,
+	);
+	write(
+		"bin/helm",
+		"#!/bin/sh\nprintf '%s\\n' 'CHART_LINT_FAILED: private-marker.example' >&2\nexit 1\n",
+	);
+	for (const name of ["git", "kubectl", "helm"])
+		chmodSync(join(bin, name), 0o700);
+	const useRetained = () =>
+		write("environments/prod/lane.json", {
+			namespace,
+			cluster: { kubeSystemUid: "fixture-cluster" },
+			images: {
+				pullPrefix,
+				pullSecret: "fixture-pull",
+				retainedTemplateReleases: ["fixture-retained"],
+			},
+		});
+	const diagnose = (command, code) => {
+		const receipt = { helmCommit: head, steps: [] };
+		const context = {
+			diagnostics: { enabled: command === "deploy" },
+			inputs: { command },
+			receipt,
+			helm: root,
+			source: join(root, "app"),
+			work: root,
+			log: join(root, "log"),
+			lane: { release: namespace, namespace, helmHistoryNamespace: namespace },
+			env: {
+				PATH: `${bin}:${process.env.PATH}`,
+				AGENT_INFRA_KUBECONFIG: join(root, "kubeconfig"),
+				AGENT_INFRA_CHART_DIR: join(root, "chart"),
+				AGENT_INFRA_RELEASE_FILE: join(root, "release.json"),
+				AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE: overlay,
+			},
+			selectedProductionRenderer: true,
+			selectedWorkerCompanion: Buffer.from("fixture-companion"),
+			selectedRelease: selected,
+		};
+		assert.throws(() =>
+			preflightManifest(context, join(root, "rendered.yaml")),
+		);
+		assert.deepEqual(
+			receipt.steps.map(({ name, exitCode, stageCode, errorCodes }) => ({
+				name,
+				exitCode,
+				stageCode,
+				errorCodes,
+			})),
+			[
+				{
+					name: "preflight-manifest",
+					exitCode: 1,
+					stageCode: "DEPLOY_STAGE_RENDER",
+					errorCodes: [code],
+				},
+			],
+		);
+		assert(!JSON.stringify(receipt).includes("private-marker.example"));
+	};
+	for (const command of ["diff", "deploy"])
+		diagnose(command, "CACHE_GROUP_LIMIT_EXCEEDED");
+	useRetained();
+	for (const command of ["diff", "deploy"])
+		diagnose(command, "CHART_LINT_FAILED");
+});
+
 test("production file aliases stay inside their own material and directory source trees", (t) => {
 	const { input, root, write, secrets } = fixture(t);
 	const secretFile = `${secrets}/material/fixture`;
@@ -383,6 +645,34 @@ test("production requires string digests and a string source SHA in the selected
 	assert.throws(
 		() => renderSelectedProductionValues({ ...input, release: malformedSha }),
 		/^Error: DEPLOY_RELEASE_INVALID$/u,
+	);
+});
+
+test("the selected production receipt rejects a missing family, image or matching App source", (t) => {
+	const { input } = fixture(t);
+	const changed = (mutate) => {
+		const selected = structuredClone(input.release);
+		mutate(selected.manifests);
+		return () =>
+			renderSelectedProductionValues({ ...input, release: selected });
+	};
+	assert.throws(
+		changed((manifests) => {
+			delete manifests["runtime-host"];
+		}),
+		/^Error: CACHE_RELEASE_SOURCE_MISMATCH$/u,
+	);
+	assert.throws(
+		changed((manifests) => {
+			delete manifests["templates-amd64"].images.pi;
+		}),
+		/^Error: CACHE_RELEASE_INCOMPLETE$/u,
+	);
+	assert.throws(
+		changed((manifests) => {
+			manifests["templates-amd64"].commitSha = "b".repeat(40);
+		}),
+		/^Error: CACHE_RELEASE_SOURCE_MISMATCH$/u,
 	);
 });
 

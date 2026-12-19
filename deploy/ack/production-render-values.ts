@@ -29,7 +29,13 @@ export type ProductionValuesInputs = {
 	legacyRegistry?: Extract<ReturnType<ReadProductionBindings>, { releaseScoped: false }>["legacyRegistry"];
 	workerCompanion?: Buffer;
 };
-export type ProductionValuesOptions = { pending?: boolean; allowMissingNonCodex?: boolean };
+export type ProductionValuesOptions = {
+	pending?: boolean;
+	allowMissingNonCodex?: boolean;
+	requireReleaseBindings?: boolean;
+	// The protected executor keeps the selected companion in its final Helm layer.
+	workerCompanionInOverlay?: boolean;
+};
 type EvaluationSource = Parameters<typeof renderProductionEvaluationStorage>[3];
 
 const templateIds = ["codex", "claude", "opencode", "pi"];
@@ -191,8 +197,15 @@ export function renderSelectedProductionValues(input: ProductionValuesInputs, op
 	};
 	const releaseDirectory = join(secrets, "release-config", source);
 	const releaseScoped = read.entry(releaseDirectory);
+	const selectedBindings = join(releaseDirectory, "image-bindings.json");
+	let selectedBytes: Buffer | undefined;
+	if (options.requireReleaseBindings) {
+		if (!releaseScoped || !read.entry(selectedBindings))
+			throw new Error("PRODUCTION_RENDER_SELECTED_BINDINGS_MISSING");
+		selectedBytes = read.bytes(selectedBindings);
+	}
 	const readBindings: ReadProductionBindings = () => releaseScoped
-		? { bytes: read.bytes(join(releaseDirectory, "image-bindings.json")), releaseScoped }
+		? { bytes: selectedBytes ??= read.bytes(selectedBindings), releaseScoped }
 		: { bytes: read.bytes(join(secrets, "image-bindings.json")), releaseScoped, legacyRegistry: input.legacyRegistry };
 	const missing: string[] = [];
 	const configuration = { api: {}, worker: {} } as Record<Role, Record<string, string>> & { operations?: Record<string, string> };
@@ -243,7 +256,7 @@ export function renderSelectedProductionValues(input: ProductionValuesInputs, op
 	};
 	requireProductionEvaluationEnvironmentValues(root, !input.workerCompanion?.length);
 	renderProductionEvaluationStorage(values, manifest, lane.namespace, evaluation);
-	if (input.workerCompanion?.length)
+	if (input.workerCompanion?.length && !options.workerCompanionInOverlay)
 		Object.assign(configuration.worker, productionPublicationWorkerValues(input.workerCompanion).configuration.worker);
 	return { json: `${JSON.stringify(values)}\n`, missing };
 }

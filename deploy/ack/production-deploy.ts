@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, lstatSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { isDeepStrictEqual } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -34,8 +34,13 @@ import { baselineApproval, baselineContent, baselineDigest, baselineObject, conf
 	readBaselineConsumption, runProtectedBaselineConfirmation, type HistoricalLog,
 	type BaselineObject, type BaselinePlan, type BaselineSnapshot } from "./production-baseline-confirmation.ts";
 import { originalPublicationRun, requireOriginalImages, restorePublicationPlan, type PublicationObservation } from "./production-publication-resume.ts";
-import { legacyProductionEvaluationMaterial, productionEvaluationReference, productionPublicationWorkerValues, readProductionEvaluationInput, readProductionPublicationSettings, requireProductionEvaluationEnvironmentValues, requireProductionEvaluationRender,
+import { legacyProductionEvaluationMaterial, productionEvaluationReference, parseProductionEnvironmentValues, productionPublicationWorkerValues, readProductionEvaluationInput, readProductionPublicationSettings, requireProductionEvaluationEnvironmentValues, requireProductionEvaluationRender,
 	requireStagedProductionEvaluation, type ProductionEvaluationReceipt, type ProductionEvaluationReference } from "./production-evaluation-input.ts";
+import { privateBytesSync } from "./private-input.ts";
+import { pendingOrdinaryProductionReadbackEnabled } from "./production-pending-render.ts";
+import { productionRenderInputSha256, productionValuesMode, selectProductionValuesProtocol } from "./production-render-protocol.ts";
+import { adoptionKeys } from "./preflight-results.ts";
+import { renderSelectedProductionValues } from "./production-render-values.ts";
 import { namespace as receiverNamespace } from "./external-service-acceptance/objects.ts";
 import {
 	checkReceiverPermissions,
@@ -609,6 +614,11 @@ type Context = {
 	liveBaselineScoped?: boolean;
 	liveEnvironmentCommit?: string;
 	tagPublication?: { proof: string; release: DeploymentRelease };
+	selectedRelease?: DeploymentRelease;
+	selectedWorkerCompanion?: Buffer;
+	selectedProductionRenderer?: boolean;
+	selectedProductionConsumer?: string;
+	productionRenderInputs?: { fixed: string; measured: string; materializedFixed?: string; overlays: Map<string, string> };
 	// null: the deployment repository supplies this release's bindings.
 	imageBindings?: NonNullable<Receipt["imageBindings"]> | null;
 	// null: this run appends no template release to the deployment repository's list.
@@ -676,6 +686,31 @@ function recordStep(context: Context, name: string, exitCode: number, started: n
 /** Runs one deploy.sh command with all of its output in the private log. */
 function openStep(context: Context, name: string, args: string[], deferRecord = false) {
 	if (Object.hasOwn(deployStages, name)) startStage(context, name as StageName);
+	const root = join(context.helm, "agent-infra");
+	const mode = context.selectedProductionRenderer && productionValuesMode(args);
+	if (mode) requireSelectedProductionConsumer(context);
+	const productionValues = mode ? stageSelectedProductionValues(context, root, mode === "pending") : undefined;
+	let env = context.env;
+	if (productionValues) {
+		try {
+			const work = realpathSync(context.work);
+			env = {
+				...context.env,
+				AGENT_INFRA_RELEASE_FILE: join(work, "release.json"),
+				AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE: join(work, basename(context.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE!)),
+				AGENT_INFRA_PRODUCTION_VALUES_CONTRACT: "1",
+				AGENT_INFRA_PRODUCTION_VALUES_FILE: productionValues.generated,
+				AGENT_INFRA_PRODUCTION_MISSING_VALIDATIONS_FILE: productionValues.missing,
+			};
+			env.AGENT_INFRA_PRODUCTION_RENDER_INPUT_SHA256 = productionRenderInputSha256(env);
+			productionValues.confirm();
+			productionValues.validateSelection();
+		} catch (error) {
+			productionValues.cleanup();
+			if (error instanceof DeployError) throw error;
+			throw productionRenderInputsChanged();
+		}
+	}
 	const useArtifacts = (["gate", "deploy", "preflight", "preflight-retained"].includes(args[0]!) &&
 		context.env.AGENT_INFRA_ORDINARY_READBACK_ENTRY) ||
 		(name === "verify" && context.env.AGENT_INFRA_ORDINARY_READBACK_VERIFY_ENTRY) ||
@@ -691,6 +726,14 @@ function openStep(context: Context, name: string, args: string[], deferRecord = 
 	const finish = (exitCode: number, captured?: string) => {
 		closeSync(fd);
 		if (artifact !== undefined) closeSync(artifact);
+		try {
+			if (productionValues && exitCode === 0) {
+				productionValues.confirm();
+				validateSelectedProductionInputs(context, commandMeasuresProduction(args[0]));
+			}
+		} finally {
+			productionValues?.cleanup();
+		}
 		const output = captured ?? readFileSync(file, "utf8");
 		appendFileSync(context.log, `\n$ deploy.sh prod ${args.join(" ")}\n${output}`);
 		const imageCheck = context.env.AGENT_INFRA_IMAGE_CHECK_OUTPUT;
@@ -706,8 +749,9 @@ function openStep(context: Context, name: string, args: string[], deferRecord = 
 	const input = ["gate", "diff", "deploy", "preflight", "preflight-retained"].includes(args[0]!) ?
 		context.evaluationInput?.runtime : undefined;
 	const extraStdio = artifact === undefined ? [] : [artifact];
-	return {command: join(context.helm, "agent-infra", "deploy.sh"), args: ["prod", ...args],
-		options: {env: context.env, cwd: context.helm, input,
+	const entry = join(productionValues ? realpathSync(root) : root, "deploy.sh");
+	return {command: entry, args: ["prod", ...args],
+		options: {env, cwd: context.helm, input,
 			stdio: [input ? "pipe" : "ignore", fd, fd, ...extraStdio] as ["pipe" | "ignore", number, number, ...number[]]},
 		extraStdio, finish};
 }
@@ -782,6 +826,8 @@ function readHistory(context: Context, max: number): Receipt["history"] {
 
 const currentRevision = (context: Context) => readHistory(context, 1)?.at(-1)?.revision;
 
+const productionPublishedPrefix = "ghcr.io/agoraio-extensions/agent-infra";
+
 type ReleaseManifest = { schemaVersion: 1; commitSha: string; platform: string; images: Record<string, { repository: string; digest: string }> };
 type DeploymentRelease = { version?: string; secretBaselineSha256?: string; secretBaselineReleaseScoped?: boolean; environmentCommit?: string; source: { repository: string; sha: string; releaseRun: number; attempt: number }; manifests: Record<string, ReleaseManifest> };
 const manifestKeys: Record<string, Record<string, string>> = {
@@ -804,7 +850,7 @@ function validateDeploymentRelease(value: DeploymentRelease): DeploymentRelease 
 		if (manifest?.schemaVersion !== 1 || manifest.commitSha !== value.source.sha || manifest.platform !== "linux/amd64" ||
 			Object.entries(keys).some(([key, imageName]) => {
 				const image = manifest.images?.[key];
-				return image?.repository !== `ghcr.io/agoraio-extensions/agent-infra/${imageName}` ||
+				return image?.repository !== `${productionPublishedPrefix}/${imageName}` ||
 					typeof image.digest !== "string" || !/^sha256:[a-f0-9]{64}$/u.test(image.digest);
 			}))
 			throw new DeployError("DEPLOY_RELEASE_INVALID", "release image receipts are incomplete or inconsistent");
@@ -1039,7 +1085,7 @@ const sdkWriteApprovalsName = "sdk-session-write-approvals.json";
 function bindSdkSessionWriteValues(context: Context, phase: SdkWritePhase, bytes?: Buffer) {
 	const current = context.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE;
 	const path = join(context.work, "sdk-session-write-values.json");
-	const companion = current ? JSON.parse(readFileSync(current, "utf8")) : {};
+	const companion = current ? readProductionWorkerOverlay(context, current) : {};
 	const fileValue = bytes?.toString("base64") ?? "";
 	const values = {
 		...companion,
@@ -1054,8 +1100,7 @@ function bindSdkSessionWriteValues(context: Context, phase: SdkWritePhase, bytes
 			worker: { ...companion.configuration?.worker, [sdkWriteApprovalsName]: fileValue },
 		},
 	};
-	writeFileSync(path, JSON.stringify(values), { mode: 0o400, flag: "wx" });
-	context.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE = path;
+	writeProductionWorkerOverlay(context, path, values, true);
 	context.sdkWriteTransition = { phase, bytes };
 }
 
@@ -1732,8 +1777,12 @@ function prepareRelease(context: Context, lane: ProductionLane): void {
 	context.receipt.version = release.version;
 	context.receipt.publication = { runId: release.source.releaseRun, attempt: release.source.attempt };
 	const file = join(context.work, "release.json");
+	const existing = lstatSync(file, { throwIfNoEntry: false });
+	if (existing && !existing.isFile()) throw changedProductionRelease();
+	if (context.selectedProductionRenderer) requireSelectedProductionRelease(context);
 	writeFileSync(file, JSON.stringify(release), { mode: 0o600 });
 	context.env.AGENT_INFRA_RELEASE_FILE = file;
+	context.selectedRelease = release;
 }
 
 function resolveLogNamespace(context: Context): string {
@@ -2020,15 +2069,38 @@ async function connect(context: Context): Promise<void> {
 	// Spec §10.3.4 item 1 is complete; a later dependency failure keeps it in the Plan receipt.
 	offlineCheck(context, "executor");
 	if (context.inputs.command === "diff" || ordinaryDeploy) {
+		try {
+			const chart = readFileSync(join(context.env.AGENT_INFRA_CHART_DIR!, "Chart.yaml"), "utf8");
+			context.selectedProductionRenderer = selectProductionValuesProtocol(chart, text => {
+				prepareExecutorYaml(context);
+				return parseProductionEnvironmentValues(text);
+			}, () => readFileSync(join(context.helm, "agent-infra", "deploy.sh"), "utf8")) === "1";
+		} catch (error) {
+			const unsupported = error instanceof Error && error.message === "DEPLOY_PRODUCTION_RENDER_CONTRACT_UNSUPPORTED";
+			throw new DeployError(unsupported ? "DEPLOY_PRODUCTION_RENDER_CONTRACT_UNSUPPORTED" : "DEPLOY_PRODUCTION_RENDER_CONTRACT_INVALID",
+				unsupported ? "the pinned deployment repository does not consume the selected App values contract" :
+					"cannot select the App chart's production values contract");
+		}
+		if (context.selectedProductionRenderer) {
+			try {
+				const consumer = capture(context, "git", ["--no-replace-objects", "-C", context.helm,
+					"show", `${context.receipt.helmCommit}:agent-infra/deploy.sh`], { secret: true });
+				context.selectedProductionConsumer = consumer;
+				requireSelectedProductionConsumer(context);
+			} catch {
+				throw changedProductionConsumer();
+			}
+		}
+		if (context.selectedProductionRenderer) sealProductionRenderInputs(context);
 		const path = "deploy/ack/chart/files/template-publication.mjs";
 		const git = (args: string[]) => capture(context, "git", ["--no-replace-objects", "-C", context.source, ...args]);
 		if (git(["ls-tree", checkoutSha, "--", path])) {
 			const publication = git(["show", checkoutSha + ":" + path]);
 			context.appDerivesPublication = /^export const deploymentDerivedBindings = true;$/mu.test(publication);
 			if (publication) {
+				context.selectedWorkerCompanion = Buffer.from(publication);
 				const values = join(context.work, "publication-worker-values.json");
-				writeFileSync(values, JSON.stringify(productionPublicationWorkerValues(publication)), { mode: 0o600 });
-				context.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE = values;
+				writeProductionWorkerOverlay(context, values, productionPublicationWorkerValues(publication));
 			}
 		}
 	}
@@ -2273,9 +2345,8 @@ function prepareTemplatePublicationIds(context: Context, verifiedPlan?: Receipt)
 	if (!selection || !selected) return;
 	const current = context.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE;
 	const file = current ?? join(context.work, "publication-worker-values.json");
-	const companion = current ? JSON.parse(readFileSync(current, "utf8")) : {};
-	writeFileSync(file, JSON.stringify({ ...companion, ...selection.values }), { mode: 0o600 });
-	context.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE = file;
+	const companion = current ? readProductionWorkerOverlay(context, current) : {};
+	writeProductionWorkerOverlay(context, file, { ...companion, ...selection.values });
 	context.receipt.templatePublication = selected;
 	appendFileSync(context.log, `\nstandard template publication IDs: ${JSON.stringify(selected)}\n`);
 }
@@ -2296,7 +2367,290 @@ function redactEvaluationOutput(context: Context, content: string) {
 	return content;
 }
 
-function preflightManifest(context: Context, manifest: string): void {
+function changedProductionConsumer() {
+	return new DeployError("DEPLOY_PRODUCTION_RENDER_ENVIRONMENT_CHANGED", "the values consumer differs from the pinned deployment commit");
+}
+
+function requireSelectedProductionConsumer(context: Context): void {
+	const entry = join(context.helm, "agent-infra", "deploy.sh");
+	try {
+		if (context.selectedProductionConsumer && lstatSync(entry).isFile() &&
+			readFileSync(entry, "utf8") === context.selectedProductionConsumer) return;
+	} catch { /* Do not disclose deployment file details. */ }
+	throw changedProductionConsumer();
+}
+
+const productionValuesLayers = ["values-prod.yaml", "values-generic-chart-prod.yaml"];
+const renderMeasurementFiles = [profileKey, ...adoptionKeys, "api/claude-paseo-candidate-binding.json", "worker/claude-paseo-candidate-binding.json"];
+const commandMeasuresProduction = (command?: string) => command === "preflight" || command === "preflight-retained";
+const productionRenderSha = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
+
+function productionRenderInputsChanged() {
+	return new DeployError("DEPLOY_PRODUCTION_RENDER_INPUTS_CHANGED", "the selected production render inputs changed");
+}
+
+// Bind the approved filesystem inputs before calling the registry, Helm, or the private consumer.
+function productionRenderInputDigest(context: Context, measurements = false, materialize?: ReturnType<typeof baselineFiles>) {
+	try {
+		const root = realpathSync(join(context.helm, "agent-infra"));
+		const secret = ".secrets/prod";
+		const source = context.selectedRelease!.source.sha;
+		const measured = new Set(["config", `release-config/${source}`].flatMap(directory =>
+			renderMeasurementFiles.map(name => join(secret, directory, name))));
+		const digest = createHash("sha256");
+		const visit = (name: string): void => {
+			// Measurements and their supporting evidence have their own admission and restore paths.
+			if (!measurements && (measured.has(name) ||
+				/^\.secrets\/prod\/(?:release-config\/[a-f0-9]{40}\/)?evidence(?:\/|$)/u.test(name))) return;
+			const path = join(root, name);
+			const entry = lstatSync(path, { throwIfNoEntry: false });
+			if (!entry) {
+				if (measurements) digest.update(JSON.stringify([name, null]));
+				return;
+			}
+			if (entry.isDirectory()) {
+				if (measurements || productionValuesLayers.includes(name)) throw new Error();
+				for (const child of readdirSync(path).sort()) visit(join(name, child));
+				return;
+			}
+			const link = entry.isSymbolicLink() ? readlinkSync(path) : undefined;
+			const target = realpathSync(path);
+			const resolved = relative(root, target);
+			if (!resolved || resolved === ".." || resolved.startsWith("../") || isAbsolute(resolved) ||
+				!lstatSync(target).isFile() || (link && productionValuesLayers.includes(name))) throw new Error();
+			const bytes = readFileSync(target);
+			const secretPath = relative(secret, name);
+			const baselineBytes = materialize?.[secretPath];
+			if (baselineBytes !== undefined) {
+				if (bytes.toString("base64") !== baselineBytes || materialize?.[relative(secret, resolved)] !== baselineBytes)
+					throw new Error();
+				// Secret baseline writes the verified bytes into their original managed path.
+				digest.update(JSON.stringify([name, undefined, name, productionRenderSha(bytes)]));
+			} else digest.update(JSON.stringify([name, link, resolved, productionRenderSha(bytes)]));
+		};
+		for (const path of measurements ? measured : [...productionValuesLayers, "environments/prod", secret, "releases"]) visit(path);
+		return digest.digest("hex");
+	} catch {
+		throw productionRenderInputsChanged();
+	}
+}
+
+function sealProductionRenderInputs(context: Context) {
+	const root = join(context.helm, "agent-infra");
+	for (const file of productionValuesLayers) {
+		const committed = capture(context, "git", ["--no-replace-objects", "-C", context.helm,
+			"show", `${context.receipt.helmCommit}:agent-infra/${file}`], { secret: true });
+		if (!lstatSync(join(root, file)).isFile() || readFileSync(join(root, file), "utf8") !== committed)
+			throw productionRenderInputsChanged();
+	}
+	context.productionRenderInputs = { fixed: productionRenderInputDigest(context), measured: productionRenderInputDigest(context, true), overlays: new Map() };
+}
+
+function requireProductionRenderInputs(context: Context, measurementsMayChange = false) {
+	const sealed = context.productionRenderInputs;
+	if (sealed && ((sealed.materializedFixed ?? sealed.fixed) !== productionRenderInputDigest(context) ||
+		(!measurementsMayChange && sealed.measured !== productionRenderInputDigest(context, true))))
+		throw productionRenderInputsChanged();
+}
+
+function prepareProductionBaselineMaterialization(context: Context, root: string) {
+	const sealed = context.productionRenderInputs;
+	if (!sealed) return;
+	if (sealed.materializedFixed !== undefined) throw productionRenderInputsChanged();
+	requireSelectedProductionWriteInputs(context);
+	const approved = baselineFiles(root);
+	const fixed = productionRenderInputDigest(context, false, approved);
+	const measured = productionRenderInputDigest(context, true, approved);
+	requireSelectedProductionWriteInputs(context);
+	return () => {
+		if (!context.receipt.secretBaseline?.readbackVerified || fixed !== productionRenderInputDigest(context) ||
+			measured !== productionRenderInputDigest(context, true)) throw productionRenderInputsChanged();
+		sealed.materializedFixed = fixed;
+		sealed.measured = measured;
+		requireSelectedProductionWriteInputs(context);
+	};
+}
+
+function adoptProductionMeasurementInputs(context: Context) {
+	const sealed = context.productionRenderInputs;
+	if (sealed) {
+		requireProductionRenderInputs(context, true);
+		sealed.measured = productionRenderInputDigest(context, true);
+	}
+}
+
+function readProductionWorkerOverlay(context: Context, file: string) {
+	const sealed = context.productionRenderInputs;
+	try {
+		const bytes = readFileSync(file);
+		if (sealed && (!lstatSync(file).isFile() || sealed.overlays.get(file) !== productionRenderSha(bytes)))
+			throw productionRenderInputsChanged();
+		return JSON.parse(bytes.toString("utf8"));
+	} catch (error) {
+		throw sealed ? productionRenderInputsChanged() : error;
+	}
+}
+
+function writeProductionWorkerOverlay(context: Context, file: string, values: unknown, immutable = false) {
+	const bytes = JSON.stringify(values);
+	writeFileSync(file, bytes, immutable ? { mode: 0o400, flag: "wx" } : { mode: 0o600 });
+	context.productionRenderInputs?.overlays.set(file, productionRenderSha(bytes));
+	context.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE = file;
+}
+
+function sameProductionChart(source: string, staged: string): boolean {
+	const sourceEntry = lstatSync(source);
+	const stagedEntry = lstatSync(staged);
+	if (sourceEntry.isFile() && stagedEntry.isFile()) return readFileSync(source).equals(readFileSync(staged));
+	if (!sourceEntry.isDirectory() || !stagedEntry.isDirectory()) return false;
+	const names = readdirSync(source).sort();
+	return isDeepStrictEqual(names, readdirSync(staged).sort()) &&
+		names.every(name => sameProductionChart(join(source, name), join(staged, name)));
+}
+
+function requireSelectedProductionApp(context: Context): void {
+	try {
+		const chart = context.env.AGENT_INFRA_CHART_DIR!;
+		const sourceChart = join(context.source, "deploy/ack/chart");
+		const worker = context.selectedWorkerCompanion;
+		requireAppSourceChart(context.source, "DEPLOY_PRODUCTION_RENDER_APP_CHANGED");
+		const changed = capture(context, "git", ["--no-replace-objects", "-C", context.source, "status",
+			"--porcelain", "--untracked-files=all", "--ignored=matching", "--", "deploy/ack/chart"], { secret: true }).trim();
+		if (changed || !worker?.length || !sameProductionChart(sourceChart, chart) ||
+			!readFileSync(join(sourceChart, "files/template-publication.mjs")).equals(worker)) throw new Error();
+		const overlay = context.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE!;
+		if (dirname(overlay) !== context.work || !lstatSync(overlay).isFile()) throw new Error();
+		if (readProductionWorkerOverlay(context, overlay).configuration?.worker?.["template-publication.mjs"] !== worker.toString("base64"))
+			throw new Error();
+	} catch (error) {
+		if (error instanceof DeployError) throw error;
+		throw new DeployError("DEPLOY_PRODUCTION_RENDER_APP_CHANGED", "the App chart or Worker companion differs from the selected source");
+	}
+}
+
+function changedProductionRelease() {
+	return new DeployError("DEPLOY_PRODUCTION_RENDER_RELEASE_CHANGED", "the release receipt differs from the selected publication");
+}
+
+function requireSelectedProductionRelease(context: Context): DeploymentRelease {
+	try {
+		const file = join(context.work, "release.json");
+		if (context.env.AGENT_INFRA_RELEASE_FILE !== file) throw new Error();
+		const selected = context.selectedRelease;
+		if (selected && privateBytesSync(file).equals(Buffer.from(JSON.stringify(selected)))) return selected;
+	} catch { /* Keep private filesystem and receipt details out of the diagnostic. */ }
+	throw changedProductionRelease();
+}
+
+function validateSelectedProductionInputs(context: Context, measurementsMayChange = false) {
+	const release = requireSelectedProductionRelease(context);
+	const head = (root: string) => capture(context, "git", ["--no-replace-objects", "-C", root, "rev-parse", "HEAD"], { secret: true }).trim();
+	if (head(context.helm) !== context.receipt.helmCommit)
+		throw new DeployError("DEPLOY_PRODUCTION_RENDER_ENVIRONMENT_CHANGED", "the production render environment differs from the selected commit");
+	if (head(context.source) !== release.source.sha)
+		throw new DeployError("DEPLOY_PRODUCTION_RENDER_APP_CHANGED", "the App checkout differs from the selected source");
+	requireSelectedProductionApp(context);
+	requireProductionRenderInputs(context, measurementsMayChange);
+	return release;
+}
+
+function requireSelectedProductionWriteInputs(context: Context): void {
+	if (!context.selectedProductionRenderer) return;
+	validateSelectedProductionInputs(context);
+	requireSelectedProductionConsumer(context);
+}
+
+function stageSelectedProductionValues(context: Context, root: string, pending: boolean) {
+	const release = validateSelectedProductionInputs(context);
+	const validateSelection = () => validateSelectedProductionInputs(context);
+
+	const directory = mkdtempSync(join(realpathSync(context.work), "production-render-"));
+	const generated = join(directory, "values.json");
+	const missing = join(directory, "missing-validations");
+	const cleanup = () => rmSync(directory, { recursive: true, force: true });
+	try {
+		const result = renderSelectedProductionValues({
+			root, environment: "prod", release, publishedPrefix: productionPublishedPrefix,
+			workerCompanion: context.selectedWorkerCompanion,
+		}, { pending, allowMissingNonCodex: !pending, requireReleaseBindings: true, workerCompanionInOverlay: true },
+		{ executorRuntime: context.evaluationInput?.runtime ?? "" });
+		writeFileSync(generated, result.json, { mode: 0o600, flag: "wx" });
+		writeFileSync(missing, result.missing.join("\n"), { mode: 0o600, flag: "wx" });
+		const confirm = () => {
+			try {
+				const matches = (path: string, expected: string) => {
+					const entry = lstatSync(path);
+					return entry.isFile() && (entry.mode & 0o777) === 0o600 && readFileSync(path).equals(Buffer.from(expected));
+				};
+				if (matches(generated, result.json) && matches(missing, result.missing.join("\n"))) return;
+			} catch { /* Avoid including paths or values in the public result. */ }
+			throw productionRenderInputsChanged();
+		};
+		return { generated, missing, directory, validateSelection, confirm, cleanup };
+	} catch (error) {
+		cleanup();
+		const code = error instanceof Error && /^[A-Z][A-Z0-9_]{3,80}$/u.test(error.message)
+			? error.message : "DEPLOY_PRODUCTION_RENDER_VALUES_INVALID";
+		throw new DeployError(code, "cannot generate the selected production values");
+	}
+}
+
+function renderSelectedProductionPreflight(context: Context, root: string, manifest: string): void {
+	const lane = context.lane!;
+	const chart = context.env.AGENT_INFRA_CHART_DIR!;
+	const kube = (...args: string[]) =>
+		capture(context, "kubectl", ["--kubeconfig", context.env.AGENT_INFRA_KUBECONFIG!, "--request-timeout=30s", ...args], { secret: true });
+	const deployment = JSON.parse(readFileSync(join(root, "environments/prod/lane.json"), "utf8"));
+	const installation = JSON.parse(readFileSync(join(root, ".secrets/prod/material/installation.json"), "utf8"));
+	const cluster = kube("get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}").trim();
+	if (!cluster || cluster !== deployment.cluster?.kubeSystemUid)
+		throw new DeployError("DEPLOY_PRODUCTION_RENDER_CLUSTER_INVALID", "the cluster does not match the pinned production lane");
+	const { metadata } = JSON.parse(kube("get", "namespace", lane.namespace, "-o", "json"));
+	if (!metadata?.uid || metadata.uid !== installation.namespaceUid ||
+		metadata.labels?.["agent-infra.agora.io/environment"] !== "prod" || !installation.installationId ||
+		metadata.labels?.["agent-infra.agora.io/bootstrap-id"] !== installation.installationId)
+		throw new DeployError("DEPLOY_PRODUCTION_RENDER_NAMESPACE_INVALID", "the namespace does not match the pinned production installation");
+	if (lane.helmHistoryNamespace !== lane.namespace && !readHistory(context, 10)?.some(entry => entry.status === "deployed"))
+		throw new DeployError("DEPLOY_HISTORY_UNREADABLE", "the migrated production history has no deployed revision");
+
+	const staged = stageSelectedProductionValues(context, root, true);
+	try {
+		const layers = [join(root, "values-prod.yaml"), join(root, "values-generic-chart-prod.yaml"), staged.generated];
+		if (context.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE) layers.push(context.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE);
+		const values = layers.flatMap(path => ["-f", path]);
+		if (lane.namespace !== lane.helmHistoryNamespace) {
+			const schema = JSON.parse(readFileSync(join(chart, "values.schema.json"), "utf8"));
+			if (schema.properties?.workloadNamespace?.type !== "string")
+				throw new DeployError("CACHE_CHART_WORKLOAD_NAMESPACE_UNSUPPORTED", "the App chart does not support the workload namespace");
+			values.push("--set-string", `workloadNamespace=${lane.namespace}`);
+		}
+		const ordinary = pendingOrdinaryProductionReadbackEnabled(layers);
+		values.push("--set-json", ordinary ? "automaticTemplatePublication.publicationIds={}" : 'automaticTemplatePublication={"enabled":false}',
+			"--set-json", "publicationAdminIngress=null");
+		const kubeVersion = JSON.parse(kube("version", "-o", "json")).serverVersion?.gitVersion;
+		if (typeof kubeVersion !== "string" || !/^v?\d+\.\d+\.\d+(?:[-+][a-zA-Z0-9._+-]+)?$/u.test(kubeVersion))
+			throw new DeployError("DEPLOY_PRODUCTION_RENDER_SERVER_VERSION_INVALID", "the cluster version is unavailable");
+		const target = ["-n", lane.helmHistoryNamespace, "--kube-version", kubeVersion];
+		capture(context, "helm", ["lint", chart, "--strict", ...target, ...values], { secret: true, step: "preflight-manifest" });
+		const rendered = capture(context, "helm", ["template", lane.release, chart, ...target, ...values], { secret: true, step: "preflight-manifest" });
+		const registryManifest = join(staged.directory, "manifest.yaml");
+		writeFileSync(registryManifest, rendered, { mode: 0o600, flag: "wx" });
+		// Keep the existing Registry/retained-template gate on the same complete manifest.
+		capture(context, process.execPath, [join(root, "scripts/standard-template-registry-gate.mjs"), "prod", registryManifest,
+			context.env.AGENT_INFRA_KUBECONFIG!], { secret: true, step: "preflight-manifest" });
+		staged.confirm();
+		staged.validateSelection();
+		if (context.evaluationInput) {
+			try { requireProductionEvaluationRender(context.evaluationInput, rendered, lane.helmHistoryNamespace); }
+			catch (error) { evaluationFailure(error); }
+		}
+		writeFileSync(manifest, redactEvaluationOutput(context, rendered), { mode: 0o600 });
+	} finally {
+		staged.cleanup();
+	}
+}
+
+export function preflightManifest(context: Context, manifest: string): void {
 	startStage(context, "preflight-manifest");
 	const laneRoot = join(context.helm, "agent-infra");
 	if (context.inputs.command === "verify" || context.inputs.resume) {
@@ -2306,6 +2660,20 @@ function preflightManifest(context: Context, manifest: string): void {
 		const staged = context.liveValues?.chartSecrets?.items?.["agent-infra-evaluation-storage"]?.data?.["runtime.json"];
 		writeFileSync(manifest, typeof staged === "string" && staged ? deployed.replaceAll(staged, "[redacted]") : deployed,
 			{ mode: 0o600 });
+	} else if (context.selectedProductionRenderer) {
+		const renderContext: Context = context.diagnostics.enabled ? context : { ...context, diagnostics: { enabled: true } };
+		startStage(renderContext, "preflight-manifest");
+		const stage = renderContext.diagnostics.stage!;
+		try {
+			renderSelectedProductionPreflight(renderContext, laneRoot, manifest);
+			offlineCheck(context, "render", "image-bindings", "cache-groups");
+		} catch (error) {
+			if (!context.receipt.steps.slice(stage.firstStep).some(step => step.stageCode === stage.code)) {
+				const code = error instanceof DeployError ? error.code : "DEPLOY_PRODUCTION_RENDER_VALUES_INVALID";
+				recordStep(renderContext, stage.name, 1, stage.started, code);
+			}
+			throw error;
+		}
 	} else if (context.evaluationInput) {
 		// Use a real POSIX pipe so the private entry can redirect to /dev/stdout.
 		const output = capture(context, "/bin/bash", ["-o", "pipefail", "-c", '"$1" prod preflight-manifest /dev/stdout | cat',
@@ -2338,11 +2706,10 @@ async function prepareProductionImageCaches(context: Context, planned?: Receipt)
 	const revision = context.selectedRevision!;
 	const manifest = join(context.work, "preflight-worker.yaml");
 	const existing = context.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE;
-	const companion = supported && existing ? JSON.parse(readFileSync(existing, "utf8")) : {};
+	const companion = supported && existing ? readProductionWorkerOverlay(context, existing) : {};
 	const overlay = join(context.work, "production-prewarm-values.json");
 	const useOverlay = (productionPrewarm: unknown) => {
-		writeFileSync(overlay, JSON.stringify({ ...companion, imageCaches: { ...companion.imageCaches, productionPrewarm } }), { mode: 0o600 });
-		context.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE = overlay;
+		writeProductionWorkerOverlay(context, overlay, { ...companion, imageCaches: { ...companion.imageCaches, productionPrewarm } });
 	};
 	if (supported) useOverlay({ inspect: true });
 	try {
@@ -2465,7 +2832,9 @@ async function preparation(context: Context, renderedCandidate?: string) {
 	for (const candidate of candidates) {
 		// Try all exact historical results before using an older snapshot to seed remeasurement.
 		if (selected && !isSelected(candidate)) break;
+		requireProductionRenderInputs(context);
 		restore(root, source, checked.releaseScoped, candidate, checked.codexOnly);
+		adoptProductionMeasurementInputs(context);
 		checked = status();
 		selected = candidate;
 		matchingCapacity = candidate.capacity === checked.capacityInputSha256;
@@ -2547,6 +2916,7 @@ async function preparation(context: Context, renderedCandidate?: string) {
 						// Current preflight also uses this flag when replacing same-key capacity evidence.
 						const env = { ...context.env, AGENT_INFRA_PREFLIGHT_FORCE_RETAINED: remeasureRetained && round === 1 ? "1" : "0" };
 						const { exitCode, output } = step({ ...context, env }, name, [command]);
+						adoptProductionMeasurementInputs(context);
 						if (exitCode === 0) return;
 						appendMeasurementLogs(context, output);
 						// The registration CAS can reach the cap after the read before measuring (engineering Spec item 2).
@@ -3323,6 +3693,7 @@ async function apply(context: Context): Promise<void> {
 	let compareBeforeWrite: BaselineSnapshot | undefined;
 	const admitWrite = (pending = false) => {
 		startStage(context, "approval");
+		requireSelectedProductionWriteInputs(context);
 		if (command === "deploy") prepareRelease(context, context.lane!);
 		const currentReasons = command === "deploy" ? deployApprovalReasons(context, pending) : publicationRollback(context);
 		if (context.inputs.baselineConfirmation) currentReasons.push(baselineApproval);
@@ -3356,6 +3727,7 @@ async function apply(context: Context): Promise<void> {
 				throw new DeployError("DEPLOY_BASELINE_CONFIRMATION_UNAVAILABLE", "the consumed baseline changed before writing");
 			compareBeforeWrite = undefined;
 		}
+		requireSelectedProductionWriteInputs(context);
 	};
 	try {
 		if (command === "rollback") {
@@ -3389,7 +3761,9 @@ async function apply(context: Context): Promise<void> {
 				appendFileSync(context.log, `\n${notice}\n`);
 			}
 			await prepareSdkSessionWriteApprovalInput(context);
+			requireSelectedProductionWriteInputs(context);
 			cache = await prepareProductionImageCaches(context, verifiedPlan);
+			requireSelectedProductionWriteInputs(context);
 			const preflight = await preparation(context, cache.manifest);
 			startStage(context, "recovery evidence");
 			const history = await historyReceiptVerifier(context, preflight.manifest);
@@ -3423,15 +3797,22 @@ async function apply(context: Context): Promise<void> {
 				}
 			};
 			startStage(context, "Secret baseline");
+			const baselineRoot = join(context.helm, "agent-infra", ".secrets", "prod");
+			const acceptMaterialization = prepareProductionBaselineMaterialization(context, baselineRoot);
 			const writeBaseline = baselineKubectl(context);
 			let baselineSyncResponse: BaselineObject | undefined;
-			const baseline = syncSecretBaseline(join(context.helm, "agent-infra", ".secrets", "prod"), secretNamespace,
+			const baseline = syncSecretBaseline(baselineRoot, secretNamespace,
 				(args, input) => {
-					if (!consumedBaseline || args[0] !== "apply") return writeBaseline(args, input);
+					if (!consumedBaseline || args[0] !== "apply") {
+						const result = writeBaseline(args, input);
+						requireSelectedProductionWriteInputs(context);
+						return result;
+					}
 					const planned = JSON.parse(input!);
 					if (planned.metadata?.resourceVersion !== consumedBaseline.version ||
 						!isDeepStrictEqual(liveBaselineObject(context), consumedBaseline))
 						throw new DeployError("DEPLOY_BASELINE_CONFIRMATION_UNAVAILABLE", "the consumed object drifted before baseline synchronization");
+					requireSelectedProductionWriteInputs(context);
 					const raw = writeBaseline([...args, "-o", "json"], input);
 					const written = baselineObject(JSON.parse(raw));
 					if (written.uid !== consumedBaseline.uid || written.marker !== consumedBaseline.marker ||
@@ -3447,6 +3828,7 @@ async function apply(context: Context): Promise<void> {
 					effects.secretBaseline = "unknown";
 				},
 				(receipt) => { context.receipt.secretBaseline = receipt; });
+			acceptMaterialization?.();
 			if (consumedBaseline) {
 				baseline.confirm();
 				const current = liveBaselineObject(context);
@@ -3488,8 +3870,12 @@ async function apply(context: Context): Promise<void> {
 			}
 			startStage(context, "deploy");
 			const releaseFile = context.env.AGENT_INFRA_RELEASE_FILE!;
-			const release = JSON.parse(readFileSync(releaseFile, "utf8"));
-			writeFileSync(releaseFile, JSON.stringify({ ...release, secretBaselineSha256: baseline.sha256, secretBaselineReleaseScoped: preflight.releaseScoped, environmentCommit: context.receipt.helmCommit }), { mode: 0o600 });
+			requireSelectedProductionWriteInputs(context);
+			const release = context.selectedProductionRenderer ? context.selectedRelease! : JSON.parse(readFileSync(releaseFile, "utf8"));
+			const adoptedRelease = { ...release, secretBaselineSha256: baseline.sha256,
+				secretBaselineReleaseScoped: preflight.releaseScoped, environmentCommit: context.receipt.helmCommit };
+			writeFileSync(releaseFile, JSON.stringify(adoptedRelease), { mode: 0o600 });
+			context.selectedRelease = adoptedRelease;
 			// Helm waits up to 45 minutes without saying which workload is unready; snapshot it into the protected output.
 			const watchFile = join(context.work, "deploy-watch.log");
 			const watchFd = openSync(watchFile, "w", 0o600);
@@ -3672,6 +4058,10 @@ export async function main(phase: string, env: NodeJS.ProcessEnv = process.env, 
 	delete context.env.AGENT_INFRA_PUBLICATION_DEPLOYMENT;
 	delete context.env.AGENT_INFRA_EVALUATION_RENDERER_MODULE;
 	delete context.env.AGENT_INFRA_PRODUCTION_PENDING_RENDER;
+	delete context.env.AGENT_INFRA_PRODUCTION_VALUES_CONTRACT;
+	delete context.env.AGENT_INFRA_PRODUCTION_VALUES_FILE;
+	delete context.env.AGENT_INFRA_PRODUCTION_MISSING_VALIDATIONS_FILE;
+	delete context.env.AGENT_INFRA_PRODUCTION_RENDER_INPUT_SHA256;
 	delete context.env.AGENT_INFRA_ORDINARY_READBACK_ENTRY;
 	delete context.env.AGENT_INFRA_ORDINARY_READBACK_VERIFY_ENTRY;
 	delete context.env.AGENT_INFRA_ORDINARY_READBACK_VERIFY_OUTPUT;

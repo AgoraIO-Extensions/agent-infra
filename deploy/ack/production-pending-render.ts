@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { parseProductionEnvironmentValues } from "./production-evaluation-input.ts";
 
-function pendingOrdinaryProductionReadbackEnabled(files: readonly string[]): boolean {
+export function pendingOrdinaryProductionReadbackEnabled(files: readonly string[]): boolean {
 	if (!files.length || files.some((file) => !isAbsolute(file))) throw new Error();
 	let enabled = false;
 	for (const file of files) {
@@ -22,7 +22,7 @@ function pendingOrdinaryProductionReadbackEnabled(files: readonly string[]): boo
 	return enabled;
 }
 
-try {
+if (import.meta.main) try {
 	console.log(pendingOrdinaryProductionReadbackEnabled(process.argv.slice(2)) ? "enabled" : "disabled");
 } catch {
 	// The input files can contain credentials. Emit a fixed diagnostic only.
