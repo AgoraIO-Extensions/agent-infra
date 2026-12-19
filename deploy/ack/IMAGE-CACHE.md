@@ -54,6 +54,17 @@
 严格准入下，新 Custom 镜像经正常部署入口预热并登记后才可创建 Session；绕过部署入口直接通过 API
 采用未登记镜像，会被准入拒绝，不自动退回冷启动。
 
+### 迁移 Hook 使用的 Registry 拉取 Secret
+
+首次切换 Registry 时，迁移 Hook 可能先于 Helm 创建常规 Secret。首装逻辑从已渲染的 Chart 取出
+环境声明的 `images.pullSecret`，在工作负载命名空间创建该对象并回读 Helm 归属。后续发布由同一
+Helm release 更新 Secret。旧环境缺少 `images.pullPrefix` 时，共享入口跳过拉取 Secret 的核对和创建。
+
+工作负载命名空间与 Helm 历史命名空间相同时，Secret 的归属注解使用该命名空间。两者分离时，Secret 仍在
+工作负载命名空间，归属注解使用调用方已校验的 Helm 历史命名空间。创建回执丢失时，只有从原命名空间读回同名
+对象且类型、管理者与 Helm 归属全部匹配才可继续。现有异主对象会导致失败。读回只取类型和归属元数据，Secret
+内容经标准输入传给 Kubernetes。
+
 ## 一次性运维身份配置
 
 GitHub Environment `ack-image-cache` 只对受保护 `main` 开放，workflow 只生成同源不可变计划。
