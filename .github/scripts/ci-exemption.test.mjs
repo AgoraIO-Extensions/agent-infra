@@ -69,11 +69,13 @@ async function runScopeStep({
 test("PR documentation excludes source changes made only on main", async () => {
   const result = await runScopeStep();
   assert.equal(result.output, "source=false\nweb=false\nruntime=false\nworkload=false\nimages=\n");
+  assertValidationRoute({ scope: scopeOutputs(result.output) }, { meta: false, images: false });
 });
 
 test("PR Web changes retain their lanes and images without main-only Worker changes", async () => {
   const result = await runScopeStep({ changedPath: "apps/web/pr-change.ts" });
   assert.equal(result.output, "source=true\nweb=true\nruntime=false\nworkload=false\nimages=web,agent-runtime-host\n");
+  assertValidationRoute({ scope: scopeOutputs(result.output) }, { meta: true, images: true });
 });
 
 test("shared pnpm deployment script selects Worker and all images required by runtime probes", async () => {
@@ -84,6 +86,7 @@ test("shared pnpm deployment script selects Worker and all images required by ru
 test("main pushes retain full validation regardless of PR path scope", async () => {
   const result = await runScopeStep({ event: "push" });
   assert.equal(result.output, `source=true\nweb=true\nruntime=true\nworkload=true\nimages=${imageNames.join(",")}\n`);
+  assertValidationRoute({ event: "push", scope: scopeOutputs(result.output) }, { meta: true, images: true });
 });
 
 for (const [name, options] of [
@@ -159,6 +162,7 @@ test("CI waiver reads the current exact label and reports tests were not run", a
   assert.equal(result.output, "skip=true\n");
   assert.match(result.summary, /waived.*ci:skip.*tests did not run/);
   assert.equal(result.call, "https://api.fixture.test/repos/fixture/repository/pulls/123\n");
+  assertValidationRoute({ liveSkip: scopeOutputs(result.output).skip }, { meta: false, images: false, waived: true });
 });
 
 test("removing the label restores CI even when rerunning a labeled event", async () => {
@@ -180,6 +184,7 @@ test("a labels API failure falls back to normal checks without failing the workf
   assert.equal(result.failed, false);
   assert.equal(result.output, "skip=false\n");
   assert.match(result.summary, /normal checks apply/);
+  assertValidationRoute({ liveSkip: scopeOutputs(result.output).skip }, { meta: true, images: true });
 });
 
 test("CI validates source events in one validation group per PR (#3935, #4934)", () => {
@@ -198,9 +203,7 @@ test("CI validates source events in one validation group per PR (#3935, #4934)",
   assert.equal(exemption.outputs.skip, "${{ steps.label.outputs.skip }}");
   assert.equal(workflow.jobs.ci.name, "CI");
   assert.deepEqual(workflow.jobs.ci.needs,
-    ["ci-exemption", "changes", "web-tests", "backend-tests", "backend-package-tests", "backend-contracts-tests", "ci_heavy"]);
-  assert.equal(workflow.jobs.ci.steps.find((value) => value.name === "Require CI lanes").if,
-    `\${{ (${notWaived}) && (needs.ci-exemption.result != 'success' || needs.changes.result != 'success' || needs.ci_heavy.result != 'success' || (needs.changes.outputs.source == 'true' && ((needs.changes.outputs.web == 'true' && needs.web-tests.result != 'success') || needs.backend-tests.result != 'success' || needs.backend-package-tests.result != 'success' || needs.backend-contracts-tests.result != 'success'))) }}`);
+    ["ci-exemption", "changes", "web-tests", "backend-tests", "backend-package-tests", "backend-contracts-tests", "repository-meta", "ci_heavy"]);
   assert.equal(workflow.jobs.ci.if, "${{ always() && !cancelled() }}");
   assert.equal(workflow.jobs["ci_heavy"].name, "CI heavy validation");
   assert.deepEqual(workflow.jobs["ci_heavy"].needs, ["ci-exemption", "changes"]);
@@ -222,6 +225,30 @@ test("CI validates source events in one validation group per PR (#3935, #4934)",
   assert.equal(workflow.jobs["backend-tests"].name, "Backend integration tests");
 });
 
+test("repository meta tests build and run once on a hosted runner independently of image validation", () => {
+  const metaRuns = Object.entries(workflow.jobs).flatMap(([id, job]) =>
+    (job.steps ?? []).filter((step) => step.run === "pnpm test:meta").map((step) => ({ id, step })),
+  );
+  assert.equal(metaRuns.length, 1);
+  const [{ id, step: metaTest }] = metaRuns;
+  assert.notEqual(id, "ci_heavy", "meta tests and image validation need independent job timeouts");
+  const meta = workflow.jobs[id];
+  const heavy = workflow.jobs.ci_heavy;
+  for (const job of [meta, heavy]) {
+    assert.deepEqual(job.needs, ["ci-exemption", "changes"]);
+    assert.equal(job["runs-on"], "ubuntu-24.04");
+    assert.ok(job["timeout-minutes"] > 0);
+    const checkout = job.steps.find((step) => step.uses?.startsWith("actions/checkout@"));
+    assert.equal(checkout.with.ref, "${{ github.event.pull_request.head.sha || github.sha }}");
+    assert.equal(checkout.with["persist-credentials"], false);
+  }
+  const commands = meta.steps.slice(0, meta.steps.indexOf(metaTest)).map((step) => step.run);
+  assert.ok(commands.indexOf("pnpm install --frozen-lockfile") >= 0);
+  assert.ok(commands.indexOf("pnpm build") > commands.indexOf("pnpm install --frozen-lockfile"));
+  assert.equal(metaTest.env.PLATFORM_LOCAL_DOCKER_CONTEXT, "default");
+  assert.ok(heavy.steps.some((step) => step.id === "images"));
+});
+
 // Evaluate the boolean/format subset used by these workflows against synthetic
 // event contexts. GitHub's hosted run selection still needs readback.
 function evaluator(github, needs = {}) {
@@ -234,22 +261,41 @@ function evaluator(github, needs = {}) {
   return { evaluate, render, condition };
 }
 
-function routeEvent({ event = "pull_request", action = "opened", exemptionResult = "success", liveSkip = "false" } = {}) {
+function routeEvent({
+  event = "pull_request", action = "opened", exemptionResult = "success", liveSkip = "false",
+  scope = { source: "true", web: "true", workload: "true", images: "web,agent-runtime-host" }, results = {},
+} = {}) {
   const github = { event_name: event, event: { action, pull_request: event === "pull_request" ? { number: 3845 } : {} }, ref: "refs/heads/main" };
   const needs = Object.fromEntries(Object.keys(workflow.jobs).map((name) => [name, {
-    result: name === "ci-exemption" ? exemptionResult : "success",
-    outputs: { skip: liveSkip, source: "true", web: "true", workload: "true" },
+    result: name === "ci-exemption" ? exemptionResult : results[name] ?? "success",
+    outputs: { skip: liveSkip, ...scope },
   }]));
   const { render, condition } = evaluator(github, needs);
   return {
     group: render(workflow.concurrency.group),
     jobs: Object.entries(workflow.jobs).map(([id, job]) => {
       const run = condition(job.if);
+      if (id === "ci_heavy") {
+        const build = job.steps.find((step) => step.id === "images");
+        return { id, run, buildImages: run && condition(build.if) };
+      }
       return { id, name: job.name, run, ...(id === "ci" ? {
         steps: Object.fromEntries(job.steps.map((step) => [step.name, run && condition(step.if)])),
       } : {}) };
     }),
   };
+}
+
+function scopeOutputs(output) {
+  return Object.fromEntries(output.trimEnd().split("\n").map((line) => line.split("=")));
+}
+
+function assertValidationRoute(input, { meta, images, waived = false }) {
+  const { jobs } = routeEvent(input);
+  assert.equal(jobs.find(({ id }) => id === "repository-meta").run, meta);
+  assert.equal(jobs.find(({ id }) => id === "ci_heavy").run, !waived);
+  assert.equal(jobs.find(({ id }) => id === "ci_heavy").buildImages, images);
+  assert.equal(jobs.find(({ id }) => id === "ci").steps["Report CI waiver"], waived);
 }
 
 test("label events never start CI; only ci:skip on a same-repository PR reaches the waiver rerun (#3935)", () => {
@@ -289,6 +335,7 @@ test("source events and the live waiver keep the real CI routing", () => {
     assert.equal(route.group, input.event === "push" ? "ci-refs/heads/main" : "ci-3845");
     assert(route.jobs.find((job) => job.id === "ci-exemption").run);
     assert(route.jobs.find((job) => job.id === "ci_heavy").run);
+    assert(route.jobs.find((job) => job.id === "repository-meta").run);
     const aggregate = route.jobs.find((job) => job.id === "ci");
     assert.equal(aggregate.name, "CI");
     assert.equal(aggregate.run, true);
@@ -302,11 +349,28 @@ test("source events and the live waiver keep the real CI routing", () => {
       "Require CI lanes": false, "Report completed CI lanes": false, "Report CI waiver": true,
     },
   });
-  assert(waived.jobs.filter((job) => ["web-tests", "backend-tests", "ci_heavy", "workload-kind"].includes(job.id)).every((job) => !job.run));
+  assert(waived.jobs.filter((job) => ["web-tests", "backend-tests", "repository-meta", "ci_heavy", "workload-kind"].includes(job.id)).every((job) => !job.run));
   const lookupFailed = routeEvent({ action: "synchronize", liveSkip: "true", exemptionResult: "failure" }).jobs.find((job) => job.id === "ci");
   assert.equal(lookupFailed.name, "CI");
   assert.equal(lookupFailed.steps["Require CI lanes"], true);
   assert.equal(lookupFailed.steps["Report CI waiver"], false);
+});
+
+test("CI requires both results on source changes and accepts the classified path skip", () => {
+  for (const job of ["repository-meta", "ci_heavy"]) {
+    for (const result of ["failure", "cancelled", "skipped", ""]) {
+      const route = routeEvent({ results: { [job]: result } });
+      assert.equal(route.jobs.find(({ id }) => id === "ci").steps["Require CI lanes"], true, `${job}: ${result}`);
+    }
+  }
+
+  const docs = routeEvent({
+    scope: { source: "false", web: "false", workload: "false", images: "" },
+    results: { "repository-meta": "skipped" },
+  }).jobs;
+  assert.equal(docs.find(({ id }) => id === "repository-meta").run, false);
+  assert.equal(docs.find(({ id }) => id === "ci_heavy").run, true);
+  assert.equal(docs.find(({ id }) => id === "ci").steps["Require CI lanes"], false);
 });
 
 // Run the selection step against a fake REST API. `api` maps URL paths (after
