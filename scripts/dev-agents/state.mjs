@@ -905,7 +905,7 @@ export function openBlocker(
 				valid.workaround,
 			].join(" "),
 		);
-		task = { ...valid, deadline: askDeadline(valid, now) };
+		task = valid;
 	}
 	if (conclusion) assertRedacted(conclusion);
 	const condition = blockerCondition(key, {
@@ -922,7 +922,6 @@ export function openBlocker(
 				...(!TIMED_WAITS.has(condition.kind) && { registration: randomUUID() }),
 				status: "waiting",
 				updatedAt: utcNow(now),
-				...(task ? { ask: task } : {}),
 				...(conclusion ? { conclusion } : {}),
 				...(condition.kind === "event"
 					? {
@@ -943,13 +942,44 @@ export function openBlocker(
 		: {};
 	return withLock(dir, `blocker-${key}`, () => {
 		const record = readJson(path, null);
+		const schedule = eventCheckSchedule(record);
 		const unchangedEvent =
 			condition?.kind === "event" &&
-			checkAt === undefined &&
-			record?.conclusion === conclusion &&
-			eventCheckSchedule(record) !== null;
+			schedule &&
+			record.conclusion === conclusion &&
+			(checkAt === undefined ||
+				Date.parse(schedule.checkAt) === Date.parse(checkAt));
+		// The version distinguishes registrations whose older check receipts
+		// were keyed only by blocker, so their existing dedup stays readable.
 		if (condition?.kind === "event" && !unchangedEvent)
-			declared.eventRegistration = randomUUID();
+			declared.eventRegistration = `v2:${randomUUID()}`;
+		let unchangedPerson = false;
+		if (task) {
+			const previous =
+				record?.wait?.kind === "person" && record.status !== "resolved"
+					? validAsk(record.ask)
+					: null;
+			const sameAsk =
+				previous &&
+				Object.entries(task).every(
+					([field, value]) => field === "deadline" || previous[field] === value,
+				);
+			const deadline =
+				sameAsk && task.deadline === undefined
+					? (previous.deadline ?? null)
+					: askDeadline(task, now);
+			declared.ask = { ...task, deadline };
+			if (sameAsk && checkAt === undefined) {
+				delete declared.checkAt;
+				delete declared.checkAtExplicit;
+			}
+			unchangedPerson =
+				sameAsk &&
+				deadline === (previous.deadline ?? null) &&
+				(checkAt === undefined ||
+					Date.parse(record.checkAt) === Date.parse(checkAt)) &&
+				(!conclusion || record.conclusion === conclusion);
+		}
 		const waiter = issue ? blockerIssue(issue) : null;
 		const recordedFailure = blockerFailureAttempt(record);
 		const sameFailure =
@@ -983,7 +1013,7 @@ export function openBlocker(
 		) {
 			if (waiter && !record.waiting.includes(waiter))
 				record.waiting.push(waiter);
-			if (!unchangedEvent) Object.assign(record, declared);
+			if (!unchangedEvent && !unchangedPerson) Object.assign(record, declared);
 			writeAtomic(path, `${JSON.stringify(record, null, 2)}\n`);
 			return { investigate: false, record: withProductionRegistration(record) };
 		}

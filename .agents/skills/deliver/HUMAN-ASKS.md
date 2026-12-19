@@ -23,7 +23,7 @@ node scripts/dev-agents/state.mjs blocker open human-<n> --agent main --issue <n
   --reversible yes|no [--deadline <带时区的 ISO 时间>|none]
 ```
 
-巡检按下方规则推送。已有明确的复查安排时传一次 `--check-at <带时区的 ISO 时间>`。
+巡检按下方规则推送。已有明确的复查安排时传一次 `--check-at <带时区的 ISO 时间>`。重报同一事项时沿用原来的答复期限和复查安排，显式提供新时间时更新相应安排。
 登记因缺项或理由不符被拒时，由主会话补正或继续处理。已关闭 Issue 上的现场 AC 由 Daily 汇总人工步骤。
 
 ## 答复

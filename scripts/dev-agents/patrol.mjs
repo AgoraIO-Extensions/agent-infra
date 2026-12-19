@@ -549,8 +549,7 @@ function eventReviewText(record, issues, heading) {
 const personReviewReceipt = (key, issue, at) =>
 	`person-review|${key}|${issue}|${at}`;
 
-function recentCheckReceipt(woken, key, issue, checkAt, now) {
-	const prefix = `check:${key}|`;
+function recentCheckReceipt(woken, prefix, issue, checkAt, now) {
 	return Object.entries(woken).find(([id, at]) => {
 		if (!id.startsWith(prefix)) return false;
 		const woke = Date.parse(at);
@@ -582,7 +581,7 @@ function personReviewReceipts(blockers, woken, now) {
 					? null
 					: recentCheckReceipt(
 							woken,
-							record.key,
+							`check:${record.key}|`,
 							issue,
 							Math.max(
 								Date.parse(at),
@@ -616,11 +615,13 @@ export function checkWakeups(
 			passed ? ask.deadline : (eventCheck?.checkAt ?? personReview),
 		);
 		if (!(now.getTime() >= checkAt)) continue;
-		const prefix = `check:${record.key}|`;
+		const prefix = eventCheck?.registration.startsWith("v2:")
+			? `check-event:${record.key}|${eventCheck.registration}|`
+			: `check:${record.key}|`;
 		const covered = (issue) =>
 			personReview
 				? Boolean(woken[personReviewReceipt(record.key, issue, personReview)])
-				: Boolean(recentCheckReceipt(woken, record.key, issue, checkAt, now));
+				: Boolean(recentCheckReceipt(woken, prefix, issue, checkAt, now));
 		for (const [session, owned] of ownedWaits(record, {
 			owners,
 			sessionStatus,

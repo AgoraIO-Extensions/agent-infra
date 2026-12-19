@@ -7,6 +7,7 @@ import {
 	consumeWake,
 	dropNotices,
 	openBlocker,
+	peekNotices,
 	takeNotices,
 	updateBlocker,
 } from "../scripts/dev-agents/state.mjs";
@@ -43,12 +44,12 @@ function setup(t) {
 			),
 		);
 	own(0, ISSUE, OWNER);
-	const register = (check, now = 0) =>
+	const register = (check, now = 0, conclusion = "等待样本") =>
 		openBlocker(KEY, {
 			agent: "main",
 			issue: ISSUE,
 			wait: "event",
-			conclusion: "等待样本",
+			conclusion,
 			checkAt: at(check).toISOString(),
 			dir: run.dir,
 			now: at(now),
@@ -124,6 +125,34 @@ test("an unchanged event keeps its check and receipt while a new fact starts a f
 	assert.deepEqual((await run.round(at(2939))).wakes, []);
 	assert.equal((await run.round(at(2940))).wakes.length, 1);
 	assert.match(run.readWake(2941)[0].text, /已收到首批样本，等待第二批/);
+});
+
+test("a new event fact due at the old window is delivered without waiting for the daily retry", async (t) => {
+	const run = setup(t);
+	await run.round(at(0));
+	const [old] = run.notices(OWNER);
+	const register = () =>
+		openBlocker(KEY, {
+			agent: "main",
+			issue: ISSUE,
+			wait: "event",
+			conclusion: "已收到首批样本，等待第二批",
+			checkAt: at(0).toISOString(),
+			dir: run.dir,
+			now: at(1),
+		});
+	register();
+	assert.deepEqual(peekNotices(OWNER, { dir: run.dir, now: at(1) }), []);
+	await run.round(at(1));
+	const [fresh] = run.notices(OWNER);
+	assert.ok(fresh);
+	assert.notEqual(fresh.eventCheckId, old.eventCheckId);
+	assert.match(fresh.text, /已收到首批样本，等待第二批/);
+
+	register();
+	await run.round(at(2));
+	assert.deepEqual(run.notices(OWNER), [fresh]);
+	assert.match(run.readWake(3)[0].text, /已收到首批样本，等待第二批/);
 });
 
 test("adding another Issue preserves the first Issue's unread review without replaying a received review", async (t) => {
@@ -244,6 +273,12 @@ test("withdrawal, missing notice, expiry and transfer never prove receipt", asyn
 
 test("old daily dedup and inbox records are readable without inventing a receipt", async (t) => {
 	const run = setup(t);
+	const blocker = run.blocker(KEY);
+	delete blocker.eventRegistration;
+	writeFileSync(
+		join(run.dir, "blockers", `${KEY}.json`),
+		JSON.stringify(blocker),
+	);
 	await run.round(at(0));
 	const path = join(run.dir, "notices", `${OWNER}.json`);
 	const notices = run.notices(OWNER);
@@ -368,7 +403,7 @@ test("a same-second registration made during patrol survives its old follow-up d
 	await run.round(at(0));
 	run.readWake(1);
 	run.codex.inQueue = () => {
-		run.register(0);
+		run.register(0, 0, "已收到首批样本，等待第二批");
 		return false;
 	};
 	const report = await run.round(at(31));

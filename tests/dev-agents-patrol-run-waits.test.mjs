@@ -279,6 +279,77 @@ test("complete human waits skip generic checks before a deadline or while awaiti
 	assert.deepEqual(run.read(OWNER), []);
 });
 
+test("repeating the same human ask keeps its review and answer deadline", async (t) => {
+	for (const fixedDeadline of [false, true]) {
+		await t.test(
+			fixedDeadline ? "fixed deadline" : "no deadline",
+			async (t) => {
+				const now = new Date(Math.floor(Date.now() / 1000) * 1000);
+				const at = (hours) => new Date(now.getTime() + hours * HOUR);
+				const run = harness({
+					sessions: { [OWNER]: { mtimeMs: now.getTime() } },
+				});
+				t.after(run.close);
+				for (const number of ["532", "533"])
+					run.stateAt(now, "own", number, "--session", OWNER);
+				const register = (hour, number, ...timing) =>
+					run.stateAt(
+						at(hour),
+						"blocker",
+						"open",
+						"human-532",
+						"--agent",
+						"main",
+						"--issue",
+						number,
+						"--who",
+						"user",
+						"--reason",
+						"scope",
+						"--action",
+						"确认是否沿用现有账户",
+						...ASK_ARGS.slice(0, -1),
+						"yes",
+						...timing,
+					);
+				register(
+					0,
+					"532",
+					"--check-at",
+					at(3).toISOString(),
+					"--deadline",
+					fixedDeadline ? at(72).toISOString() : "none",
+				);
+				const original = run.blocker("human-532");
+				await run.round(now);
+				register(1, "532");
+				register(1, "533");
+				const repeated = run.blocker("human-532");
+				assert.deepEqual(repeated, { ...original, waiting: [532, 533] });
+				await run.round(at(3));
+				assert.deepEqual(
+					run.read(OWNER).map((notice) => notice.issues),
+					[[532, 533]],
+				);
+				await run.round(at(25));
+				assert.deepEqual(run.read(OWNER), []);
+				await run.round(at(72));
+				const expiry = run.read(OWNER);
+				assert.equal(expiry.length, Number(fixedDeadline));
+				if (fixedDeadline) assert.match(expiry[0].text, /已到答复期限/);
+
+				register(73, "532", "--deadline", at(76).toISOString());
+				assert.equal(run.blocker("human-532").checkAt, original.checkAt);
+				register(73, "532", "--check-at", at(74).toISOString());
+				await run.round(at(74));
+				assert.match(run.read(OWNER)[0].text, /到了复查时间/);
+				await run.round(at(76));
+				assert.match(run.read(OWNER)[0].text, /已到答复期限/);
+			},
+		);
+	}
+});
+
 test("an unread legacy human review survives handoff without replay and a new review still runs", async (t) => {
 	const now = new Date(Math.floor(Date.now() / 1000) * 1000);
 	const at = (hours) => new Date(now.getTime() + hours * HOUR);
