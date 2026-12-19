@@ -11,7 +11,7 @@ import { exportSnapshot, pack, parseStatus, preflightCapacityInputSha256, profil
 import { createPreflightAttemptStore, measurementAttemptLimit, measurementTupleKey, preflightResultByteLimit, productionMeasurementAuthorizationRevision, type MeasurementTuple, type RecoveryPreflightStore } from "./preflight-attempts.ts";
 import { readRecoveryPreflightStore, recoveryResultPatch, verifyPreparedRecoveryResults, verifyRecoveryMeasurementChanges, verifyRecoveryResultCommit } from "./production-baseline-preflight.ts";
 import { deploymentRepositoryHistory } from "./deployment-repository-history.ts";
-import { deployDiff } from "./deploy-diff.ts";
+import { deployDiff, deployPendingDiff } from "./deploy-diff.ts";
 import { deployStatus } from "./deploy-status.ts";
 import { readVerifyManifest, verifyWorkerReadback } from "./deploy-verify.ts";
 import type { CachePreparationReceipt } from "./production-image-cache.ts";
@@ -3125,12 +3125,13 @@ function requireOrdinaryReadback(context: Context, available: boolean): void {
 		throw new DeployError("DEPLOY_ORDINARY_READBACK_UNAVAILABLE", "this executor has no scoped ordinary deployment readback");
 }
 
-function gate(context: Context, pending = false): string[] {
+function gate(context: Context, pending = false, standalonePending = false): string[] {
 	startStage(context, "gate");
 	const scoped = !!context.env.AGENT_INFRA_ORDINARY_READBACK_ENTRY;
 	requireOrdinaryReadback(context, scoped || (context.selectedRevision === 0 && !!context.env.AGENT_INFRA_ORDINARY_READBACK_VERIFY_ENTRY));
 	const file = join(context.work, "gate.json");
-	required(context, "gate", ["gate", ...(pending ? ["--preflight-pending"] : []), "--output", file]);
+	if (standalonePending) productionDiff(context, file);
+	else required(context, "gate", ["gate", ...(pending ? ["--preflight-pending"] : []), "--output", file]);
 	const result = JSON.parse(readFileSync(file, "utf8"));
 	if (scoped && result.ordinaryReadback !== 1)
 		throw new DeployError("DEPLOY_ORDINARY_READBACK_UNAVAILABLE", "the private deployment gate did not confirm the scoped read");
@@ -3671,17 +3672,18 @@ async function requireBaselineConfirmation(context: Context, plan?: Receipt) {
 	}
 }
 
-/** Formal standalone diff. The write path uses its existing private entry. */
-function productionDiff(context: Context): string {
-	startStage(context, "diff");
+/** Formal standalone diff, including its read-only pending gate. */
+function productionDiff(context: Context, pendingGateOutput?: string): string {
+	const stepName = pendingGateOutput ? "gate" : "diff";
+	startStage(context, stepName);
 	requireSelectedProductionConsumer(context);
 	const root = realpathSync(join(context.helm, "agent-infra"));
 	const work = realpathSync(context.work);
 	const lane = context.lane!;
-	const staged = stageSelectedProductionValues(context, root, false);
+	const staged = stageSelectedProductionValues(context, root, pendingGateOutput !== undefined);
 	const started = Date.now();
 	let output = "";
-	console.log("Running diff");
+	console.log(`Running ${stepName}`);
 	try {
 		const env: NodeJS.ProcessEnv = {
 			...context.env,
@@ -3704,11 +3706,16 @@ function productionDiff(context: Context): string {
 		}
 
 		const temporary = mkdtempSync(join(work, "agent-infra-deploy."));
+		let artifact: number | undefined;
 		try {
-			const run = (command: string, args: string[], display: "stdout" | "stderr" | "none" = "stderr") => {
+			if (pendingGateOutput && context.artifactEnvironment &&
+				(env.AGENT_INFRA_ORDINARY_READBACK_ENTRY || env.AGENT_INFRA_NETWORK_MOUNTS_COMMAND))
+				artifact = openArtifactEnvironment(context.work, context.artifactEnvironment);
+			const run = (command: string, args: string[], display: "stdout" | "stderr" | "none" = "stderr",
+				options: { env?: NodeJS.ProcessEnv; artifact?: number } = {}) => {
 				const result = spawnSync(command, args, {
-					cwd: context.helm, env, encoding: "utf8", maxBuffer: 64 * 1024 * 1024,
-					stdio: ["ignore", "pipe", "pipe"],
+					cwd: context.helm, env: options.env ?? env, encoding: "utf8", maxBuffer: 64 * 1024 * 1024,
+					stdio: ["ignore", "pipe", "pipe", ...(options.artifact === undefined ? [] : [options.artifact])],
 				});
 				const stdout = result.stdout ?? "";
 				if (display !== "none")
@@ -3722,11 +3729,12 @@ function productionDiff(context: Context): string {
 			const imageCheck = join(temporary, "image-check.json");
 			env.AGENT_INFRA_IMAGE_CHECK_OUTPUT = imageCheck;
 			const script = (name: string, ...args: string[]) => run("node", [join(root, "scripts", name), ...args], "stdout").status === 0;
-			const result = deployDiff({
+			const target = {
 				...lane, chart, kubeSystemUid: deployment.cluster.kubeSystemUid,
 				cutover: env.CUTOVER === "1", productionHosts: deployment.productionHosts,
 				checkImages: Boolean(deployment.images?.pullPrefix),
-			}, {
+			};
+			const reads: Parameters<typeof deployDiff>[1] = {
 				kubectl: (...args) => run("kubectl", ["--kubeconfig", kubeconfig, "--request-timeout=30s", ...args]),
 				helm: (...args) => {
 					const [command] = args;
@@ -3756,7 +3764,33 @@ function productionDiff(context: Context): string {
 				checkPlacement: manifest => script("template-placement.mjs", manifest, lane.namespace),
 				checkStandardTemplateRegistry: manifest => script("standard-template-registry-gate.mjs", "prod", manifest, kubeconfig),
 				checkImageRegistry: manifest => script("image-registry.mjs", "--env", "prod", "--rendered", manifest, "--output", imageCheck),
-			});
+			};
+			const result = pendingGateOutput ? deployPendingDiff(target, {
+				...reads,
+				pendingValues: layers => {
+					if (!env.AGENT_INFRA_PRODUCTION_PENDING_RENDER) return "disabled";
+					const selection = run("node", [env.AGENT_INFRA_PRODUCTION_PENDING_RENDER, ...layers]);
+					return selection.status === 0 ? selection.stdout.replace(/\n+$/u, "") : undefined;
+				},
+				stageAtomicManifest: manifest => {
+					const path = join(temporary, "atomic.yaml");
+					writeFileSync(path, manifest, { mode: 0o600, flag: "wx" });
+					return path;
+				},
+				checkNetwork: (manifest, direction, rollout, peer) => {
+					const args = [join(root, "scripts/networkpolicy-gate.mjs"), "--env", "prod", "--rendered", manifest,
+						"--kubeconfig", kubeconfig, "--rollout", rollout];
+					if (peer) args.push("--atomic-peer", peer);
+					return run("node", args, "stdout", {
+						env: { ...env, ACK_NETWORK_MOUNTS_DIRECTION: direction,
+							...(direction === "atomic-recovery" && { AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE:
+								env.AGENT_INFRA_NETWORKPOLICY_ROLLBACK_EVIDENCE_FILE || env.AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE || "" }) },
+						artifact: env.AGENT_INFRA_PRODUCTION_IDENTITY === "service-account" ? artifact : undefined,
+					}).status === 0;
+				},
+				readGate: manifest => run("node", [join(root, "scripts/deploy-gate.mjs"), "--env", "prod",
+					"--rendered", manifest, "--preflight-pending", "--output", pendingGateOutput], "stdout", { artifact }).status,
+			}) : deployDiff(target, reads);
 
 			if (result.exitCode === 0) {
 				staged.confirm();
@@ -3766,20 +3800,21 @@ function productionDiff(context: Context): string {
 			if (images) context.receipt.images = images;
 			else delete context.receipt.images;
 			if (result.message) output += `\n${result.message}\n`;
-			recordStep(context, "diff", result.exitCode, started, result.errorCode ?? output);
+			recordStep(context, stepName, result.exitCode, started, result.errorCode ?? output);
 			if (result.exitCode !== 0 && images && !images.passed && images.counts.missing)
 				throw new DeployError("DEPLOY_IMAGE_REGISTRY_MISSING", `${images.counts.missing} rendered digest(s) are missing from the internal registry; mirror them first`);
-			if (result.exitCode !== 0) throw new DeployError("DEPLOY_STEP_FAILED", "diff failed; see the command output Secret");
+			if (result.exitCode !== 0) throw new DeployError("DEPLOY_STEP_FAILED", `${stepName} failed; see the command output Secret`);
 			if (!images?.passed || images.checked === 0)
 				throw new DeployError("DEPLOY_IMAGE_CHECK_REQUIRED", "a successful internal registry check is required");
 			offlineCheck(context, "registry");
 			return output;
 		} finally {
+			if (artifact !== undefined) closeSync(artifact);
 			rmSync(temporary, { recursive: true, force: true });
 		}
 	} finally {
 		staged.cleanup();
-		appendFileSync(context.log, `\n$ standalone production diff\n${output}`);
+		appendFileSync(context.log, `\n$ standalone production diff${pendingGateOutput ? " pending gate" : ""}\n${output}`);
 	}
 }
 
@@ -3820,7 +3855,7 @@ async function plan(context: Context): Promise<void> {
 			offlineCheck(context, "diff");
 		} else {
 			prepareNetworkPolicyVerifier(context);
-			gate(context, true);
+			gate(context, true, context.selectedProductionRenderer);
 		}
 	}
 	if (command === "verify") {
