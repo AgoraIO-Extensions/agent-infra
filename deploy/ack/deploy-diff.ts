@@ -52,23 +52,85 @@ function matchesInstallation(result: CommandResult, readInstallation: DiffReads[
 	}
 }
 
-function environmentValuesAllowed(target: DiffTarget, readValues: () => string): boolean {
+function hostsAllowed(target: DiffTarget, values: string): boolean {
+	if (target.cutover) return true;
+	const hosts = new Set(target.productionHosts);
+	const used = values.matchAll(/^\s*(?:host|publicOrigin):\s*(?:https:\/\/)?([A-Za-z0-9.-]+)/gmu);
+	return ![...used].some(([, host]) => hosts.has(host!));
+}
+
+function releaseHostsRetained(target: DiffTarget, ingress: CommandResult, values: string): boolean {
+	if (ingress.status !== 0) return false;
 	try {
-		const values = readValues();
-		if (!target.cutover) {
-			const hosts = new Set(target.productionHosts);
-			const used = values.matchAll(/^\s*(?:host|publicOrigin):\s*(?:https:\/\/)?([A-Za-z0-9.-]+)/gmu);
-			if ([...used].some(([, host]) => hosts.has(host!))) return false;
-		}
-		const keys = [...values.matchAll(/^([A-Za-z_][A-Za-z0-9_]*):/gmu)].map(([, key]) => key);
-		return new Set(keys).size === keys.length;
+		const served = JSON.parse(ingress.stdout).items
+			.filter((item: { metadata: { annotations?: Record<string, string> } }) =>
+				item.metadata.annotations?.["meta.helm.sh/release-name"] === target.release)
+			.flatMap((item: { spec: { rules?: { host?: string }[] } }) => (item.spec.rules ?? []).map(rule => rule.host))
+			.filter((host: string) => target.productionHosts.includes(host));
+		const block = values.match(/^ingress:\n((?:[ \t]+.*\n|\n)*)/mu)?.[1] ?? "";
+		const nextHost = block.match(/^[ \t]+host:\s*(\S+)/mu)?.[1];
+		return served.every((host: string) => host === nextHost);
 	} catch {
 		return false;
 	}
 }
 
+type PendingDiffReads = DiffReads & {
+	pendingValues: (layers: string[]) => string | undefined;
+	stageAtomicManifest: (rendered: string) => string;
+	checkNetwork: (
+		manifest: string,
+		direction: "upgrade" | "atomic-recovery",
+		rollout: "check" | "rollback",
+		atomicPeer?: string,
+	) => boolean;
+	readGate: (manifest: string) => number;
+};
+
+function recoveryRevision(history: CommandResult): number | undefined {
+	if (history.status !== 0) return;
+	try {
+		const rows: { revision: number; status: string }[] = JSON.parse(history.stdout);
+		if (!Array.isArray(rows) || rows.length === 0 || rows.some(row =>
+			!Number.isSafeInteger(row?.revision) || row.revision < 1 || typeof row.status !== "string")) return;
+		return rows.reduce((latest, row) => row.status === "deployed" || row.status === "superseded"
+			? Math.max(latest, row.revision) : latest, 0);
+	} catch { return; }
+}
+
+function checkPendingGate(target: DiffTarget, reads: PendingDiffReads, manifest: string): DiffResult {
+	const { helm, checkNetwork } = reads;
+	const { release, helmHistoryNamespace } = target;
+	const location = ["-n", helmHistoryNamespace];
+	const refused = { exitCode: 2 };
+	const installed = helm("list", ...location, "--all", "--filter", `^${release}$`, "--short");
+	if (installed.status !== 0) return refused;
+	let atomic: string | undefined;
+	if (installed.stdout.replace(/\n+$/u, "")) {
+		const revision = recoveryRevision(helm("history", release, ...location, "--max", "2147483647", "-o", "json"));
+		if (revision === undefined) return refused;
+		if (revision > 0) {
+			const recovery = helm("get", "manifest", release, ...location, "--revision", String(revision));
+			if (recovery.status !== 0) return refused;
+			atomic = reads.stageAtomicManifest(recovery.stdout);
+		}
+	}
+	if (!checkNetwork(manifest, "upgrade", "check", atomic)) return refused;
+	if (atomic && !checkNetwork(atomic, "atomic-recovery", "rollback", manifest)) return refused;
+	return { exitCode: reads.readGate(manifest) };
+}
+
 /** Runs the formal standalone diff using the protected caller's already bound tools and inputs. */
 export function deployDiff(target: DiffTarget, reads: DiffReads): DiffResult {
+	return runDiff(target, reads);
+}
+
+/** Continues the existing read-only pending gate after a formal render. */
+export function deployPendingDiff(target: DiffTarget, reads: PendingDiffReads): DiffResult {
+	return runDiff(target, reads, reads);
+}
+
+function runDiff(target: DiffTarget, reads: DiffReads, pending?: PendingDiffReads): DiffResult {
 	const { release, namespace, helmHistoryNamespace, chart } = target;
 	const { kubectl, helm } = reads;
 	const split = helmHistoryNamespace !== namespace;
@@ -81,7 +143,14 @@ export function deployDiff(target: DiffTarget, reads: DiffReads): DiffResult {
 	if (!target.kubeSystemUid || uid.stdout.replace(/\n+$/u, "") !== target.kubeSystemUid) return refused;
 	if (split && !deployedHistory(helm("history", release, ...location, "--max", "10", "-o", "json"))) return refused;
 	if (!matchesInstallation(kubectl("get", "namespace", namespace, "-o", "json"), reads.readInstallation)) return refused;
-	if (!environmentValuesAllowed(target, reads.readEnvironmentValues)) return refused;
+	try {
+		const environmentValues = reads.readEnvironmentValues();
+		if (!hostsAllowed(target, environmentValues)) return refused;
+		if (pending && !releaseHostsRetained(target, kubectl("-n", namespace, "get", "ingress", "-o", "json"), environmentValues))
+			return refused;
+		const keys = [...environmentValues.matchAll(/^([A-Za-z_][A-Za-z0-9_]*):/gmu)].map(([, key]) => key);
+		if (new Set(keys).size !== keys.length) return refused;
+	} catch { return refused; }
 
 	const copied = reads.copyValues();
 	if (!copied) return { exitCode: 1 };
@@ -89,6 +158,12 @@ export function deployDiff(target: DiffTarget, reads: DiffReads): DiffResult {
 	if (split) {
 		if (!reads.supportsWorkloadNamespace()) return refused;
 		values.push("--set-string", `workloadNamespace=${namespace}`);
+	}
+	if (pending) {
+		const publication = pending.pendingValues(copied.layers);
+		if (publication !== "enabled" && publication !== "disabled") return refused;
+		values.push("--set-json", publication === "enabled" ? "automaticTemplatePublication.publicationIds={}" :
+			'automaticTemplatePublication={"enabled":false}', "--set-json", "publicationAdminIngress=null");
 	}
 	const version = kubectl("version", "-o", "json");
 	if (version.status !== 0) return { exitCode: version.status };
@@ -104,6 +179,8 @@ export function deployDiff(target: DiffTarget, reads: DiffReads): DiffResult {
 	if (copied.hasMissingValidations && !reads.checkPlacement(manifest)) return refused;
 	if (!reads.checkStandardTemplateRegistry(manifest)) return refused;
 	if (target.checkImages && !reads.checkImageRegistry(manifest)) return refused;
+
+	if (pending) return checkPendingGate(target, pending, manifest);
 
 	const plugins = helm("plugin", "list");
 	if (plugins.status !== 0) return { ...refused, errorCode: "DEPLOY_DIFF_PLUGIN_LIST_FAILED" };

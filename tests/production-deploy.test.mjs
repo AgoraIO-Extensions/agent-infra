@@ -14432,7 +14432,7 @@ function configureSelectedProductionRender(h) {
 	return privateRoot;
 }
 
-test("#5067 ready standalone diff uses the pinned reads and keeps raw output in the protected log", (t) => {
+test("#5067 standalone diff keeps ready and pending reads scoped and protects output", (t) => {
 	for (const [identity, history] of [
 		["", "agent-infra"],
 		["service-account", dedicatedHistory],
@@ -14441,6 +14441,7 @@ test("#5067 ready standalone diff uses the pinned reads and keeps raw output in 
 			liveVersion: "v1.2.3",
 			appSource: { productionRenderer: true },
 			helmHistoryNamespace: history,
+			ordinaryReadback: identity === "service-account",
 			logStorage: true,
 		});
 		t.after(h.cleanup);
@@ -14461,7 +14462,7 @@ test("#5067 ready standalone diff uses the pinned reads and keeps raw output in 
 		inject(
 			entry,
 			`# agent-infra-production-values-contract: 1 verified-copy
-if [[ "$2" == diff ]]; then echo private-diff-called >> ${JSON.stringify(events)}; exit 97; fi`,
+if [[ "$2" == diff || "$2" == gate ]]; then echo private-entry-called >> ${JSON.stringify(events)}; exit 97; fi`,
 		);
 		inject(
 			join(h.root, "bin", "kubectl"),
@@ -14480,6 +14481,10 @@ if [[ "$DEPLOY_COMMAND" == diff && "$1" == --kubeconfig ]]; then
     fi
   elif [[ "$*" == *"get namespace agent-infra -o json" ]]; then
     echo namespace >> ${JSON.stringify(events)}
+  elif [[ "$*" == *"get ingress -o json" ]]; then
+    echo ingress >> ${JSON.stringify(events)}
+    printf '%s' '{"items":[]}'
+    exit 0
   fi
 fi`,
 		);
@@ -14489,7 +14494,21 @@ fi`,
 if [[ "$DEPLOY_COMMAND" == diff && "$1" == --kubeconfig ]]; then
   [[ "$2" == "$KUBECONFIG" ]] || exit 98
   case "$3" in
-    history) echo history >> ${JSON.stringify(events)}; shift 2 ;;
+    history)
+      if [[ "$*" == *"--max 2147483647 "* ]]; then
+        echo atomic-history >> ${JSON.stringify(events)}
+        printf '%s' '[{"revision":111,"status":"deployed"},{"revision":120,"status":"failed"},{"revision":112,"status":"superseded"}]'
+        exit 0
+      fi
+      echo history >> ${JSON.stringify(events)}; shift 2 ;;
+    list)
+      [[ "$*" == *"--all --filter ^agent-infra$ --short" ]] || exit 98
+      echo installed >> ${JSON.stringify(events)}
+      printf '%s' agent-infra; exit 0 ;;
+    get)
+      [[ "$*" == *"manifest agent-infra -n $EXPECT_HISTORY_NAMESPACE --revision 112" ]] || exit 98
+      echo atomic-manifest >> ${JSON.stringify(events)}
+      printf '%s' 'synthetic atomic manifest'; exit 0 ;;
     plugin)
       echo list >> ${JSON.stringify(events)}
       if [[ "$DIFF_TEST_FAILURE" == list-empty ]]; then exit 7; fi
@@ -14602,27 +14621,126 @@ event("image check");`,
 				/patch secret production-|create .*pod|apply .*production-/u,
 			);
 		}
-		if (!identity) {
-			const preflight = join(scripts, "template-preflight.mjs");
-			const status = readFileSync(preflight, "utf8");
-			assert.match(status, /console\.log\(JSON\.stringify\(status\)\)/u);
-			writeFileSync(
-				preflight,
-				status.replace(
-					"console.log(JSON.stringify(status));",
-					"status.retained = false; console.log(JSON.stringify(status));",
-				),
-			);
+		const preflight = join(scripts, "template-preflight.mjs");
+		const status = readFileSync(preflight, "utf8");
+		assert.match(status, /console\.log\(JSON\.stringify\(status\)\)/u);
+		writeFileSync(
+			preflight,
+			status.replace(
+				"console.log(JSON.stringify(status));",
+				`appendFileSync(${JSON.stringify(events)}, "cache " + [status.current, status.retained, status.sameInstallation].join(",") + "\\n");
+status.capacityInputSha256 = "f".repeat(64);
+console.log(JSON.stringify(status));`,
+			),
+		);
+		const artifactProof = `
+import { fstatSync, readSync } from "node:fs";
+const { ACTIONS_RUNTIME_TOKEN, ACTIONS_RUNTIME_URL, ACTIONS_RESULTS_URL } = process.env;
+if (ACTIONS_RUNTIME_TOKEN || ACTIONS_RUNTIME_URL || ACTIONS_RESULTS_URL) process.exit(6);
+if (process.env.AGENT_INFRA_PRODUCTION_IDENTITY === "service-account") {
+  const info = fstatSync(3);
+  const bytes = Buffer.alloc(info.size);
+  if (!info.isFile() || info.nlink !== 0 || (info.mode & 0o777) !== 0o600 ||
+      readSync(3, bytes, 0, bytes.length, 0) !== bytes.length ||
+      JSON.parse(bytes.toString()).ACTIONS_RUNTIME_TOKEN !== "synthetic-pending-artifact") process.exit(7);
+}`;
+		writeFileSync(
+			join(scripts, "networkpolicy-gate.mjs"),
+			`${trace}
+${artifactProof}
+const expected = process.env.ACK_NETWORK_MOUNTS_DIRECTION === "upgrade"
+  ? ["rendered.yaml", "check", "atomic.yaml"] : ["atomic.yaml", "rollback", "rendered.yaml"];
+const [rendered, rollout, peer] = [process.argv[5], process.argv[9], process.argv[11]];
+if (!rendered.endsWith(expected[0]) || rollout !== expected[1] || !peer.endsWith(expected[2])) process.exit(8);
+event("network " + process.env.ACK_NETWORK_MOUNTS_DIRECTION);`,
+		);
+		writeFileSync(
+			join(scripts, "deploy-gate.mjs"),
+			`${trace}
+${artifactProof}
+const [envArg, lane, renderArg, manifest, pending, outArg, receipt] = process.argv.slice(2);
+if (envArg !== "--env" || lane !== "prod" || renderArg !== "--rendered" ||
+    !manifest.endsWith("/rendered.yaml") || pending !== "--preflight-pending" || outArg !== "--output") process.exit(9);
+writeFileSync(receipt, JSON.stringify({
+  kind: "agent-infra-deploy-gate", currentRevision: 112, approvalReasons: [],
+  ordinaryReadback: 1, rolls: ["api", "worker"], activeExecutions: 0,
+  migrations: { platform: { pending: 0, databaseAhead: false } },
+}));
+console.log(${JSON.stringify(canary)});
+event("read gate");`,
+		);
+		for (const failure of ["uid", ""]) {
 			writeFileSync(events, "");
 			rmSync(uidRead, { force: true });
-			assert.equal(h.run("plan", { DEPLOY_COMMAND: "diff" }), 0, h.stderr());
-			assert.equal(h.receipt().preflight, "required");
-			assert.equal(h.receipt().offlineChecks.includes("diff"), false);
-			assert.match(
-				h.calls().at(-1),
-				/^deploy\.sh prod gate --preflight-pending(?: |$)/u,
+			const exit = h.run("plan", {
+				DEPLOY_COMMAND: "diff",
+				DIFF_TEST_FAILURE: failure,
+				PRODUCTION_DEPLOY_IDENTITY: identity,
+				EXPECT_HISTORY_NAMESPACE: history,
+				VERIFY_CHECK_ARTIFACT: "1",
+				ACTIONS_RESULTS_URL: "https://fixture.invalid",
+				ACTIONS_RUNTIME_URL: "https://fixture.invalid",
+				ACTIONS_RUNTIME_TOKEN: "synthetic-pending-artifact",
+			});
+			assert.equal(exit, failure ? 1 : 0, h.stderr());
+			const receipt = h.receipt();
+			assert.equal(receipt.preflight, "required");
+			assert.equal(receipt.offlineChecks.includes("diff"), false);
+			assert.equal(receipt.offlineChecks.includes("registry"), !failure);
+			assert.equal(receipt.changes, undefined);
+			assert.equal(receipt.revisionBefore, 112);
+			assert.deepEqual(
+				receipt.gate?.rolls,
+				failure ? undefined : ["api", "worker"],
 			);
-			assert.equal(readFileSync(events, "utf8"), "namespace\n");
+			assert.deepEqual(
+				receipt.steps.find(({ name }) => name === "gate")?.errorCodes,
+				failure ? ["DEPLOY_DIFF_CLUSTER_UNVERIFIED"] : [],
+			);
+			assert.deepEqual(h.calls(), []);
+			const reader = identity
+				? "system:serviceaccount:agent-infra-deployer:production-deployer"
+				: "direct-oidc";
+			assert.deepEqual(
+				readFileSync(events, "utf8")
+					.trimEnd()
+					.split("\n")
+					.filter((event) => !event.startsWith("cache ")),
+				[
+					"namespace",
+					`formal UID ${reader}`,
+					...(failure
+						? []
+						: [
+								...(identity ? ["history"] : []),
+								"namespace",
+								"ingress",
+								"registry admission",
+								"image check",
+								"installed",
+								"atomic-history",
+								"atomic-manifest",
+								"network upgrade",
+								"network atomic-recovery",
+								"read gate",
+							]),
+				],
+			);
+			assert.match(readFileSync(events, "utf8"), /cache true,true,true/u);
+			assert.doesNotMatch(
+				statusPublicOutput(h),
+				/synthetic-diff-private|synthetic-pending-artifact/u,
+			);
+			assert.doesNotMatch(
+				h.kubeCalls(),
+				/patch secret production-|create .*pod|apply .*production-/u,
+			);
+			if (!failure) {
+				const protectedOutput = gunzipSync(
+					Buffer.from(h.logSecret().data["output.log.gz"], "base64"),
+				).toString();
+				assert.ok(protectedOutput.includes(canary));
+			}
 		}
 	}
 });
