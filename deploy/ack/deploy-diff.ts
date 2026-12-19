@@ -75,8 +75,7 @@ function releaseHostsRetained(target: DiffTarget, ingress: CommandResult, values
 	}
 }
 
-type PendingDiffReads = DiffReads & {
-	pendingValues: (layers: string[]) => string | undefined;
+type GateReads = DiffReads & {
 	stageAtomicManifest: (rendered: string) => string;
 	checkNetwork: (
 		manifest: string,
@@ -86,6 +85,10 @@ type PendingDiffReads = DiffReads & {
 	) => boolean;
 	readGate: (manifest: string) => number;
 };
+
+type PendingDiffReads = GateReads & { pendingValues: (layers: string[]) => string | undefined };
+type ReadyGateReads = GateReads & { checkPublication: (manifest: string) => number };
+type Gate = { pending: true; reads: PendingDiffReads } | { pending: false; reads: ReadyGateReads };
 
 function recoveryRevision(history: CommandResult): number | undefined {
 	if (history.status !== 0) return;
@@ -98,8 +101,8 @@ function recoveryRevision(history: CommandResult): number | undefined {
 	} catch { return; }
 }
 
-function checkPendingGate(target: DiffTarget, reads: PendingDiffReads, manifest: string): DiffResult {
-	const { helm, checkNetwork } = reads;
+function checkGate(target: DiffTarget, gate: Gate, manifest: string): DiffResult {
+	const { helm, checkNetwork, readGate, stageAtomicManifest } = gate.reads;
 	const { release, helmHistoryNamespace } = target;
 	const location = ["-n", helmHistoryNamespace];
 	const refused = { exitCode: 2 };
@@ -112,25 +115,34 @@ function checkPendingGate(target: DiffTarget, reads: PendingDiffReads, manifest:
 		if (revision > 0) {
 			const recovery = helm("get", "manifest", release, ...location, "--revision", String(revision));
 			if (recovery.status !== 0) return refused;
-			atomic = reads.stageAtomicManifest(recovery.stdout);
+			atomic = stageAtomicManifest(recovery.stdout);
 		}
 	}
 	if (!checkNetwork(manifest, "upgrade", "check", atomic)) return refused;
 	if (atomic && !checkNetwork(atomic, "atomic-recovery", "rollback", manifest)) return refused;
-	return { exitCode: reads.readGate(manifest) };
+	if (!gate.pending) {
+		const status = gate.reads.checkPublication(manifest);
+		if (status !== 0) return { exitCode: status };
+	}
+	return { exitCode: readGate(manifest) };
 }
 
-/** Runs the formal standalone diff using the protected caller's already bound tools and inputs. */
+/** Runs formal diff using the protected caller's already bound tools and inputs. */
 export function deployDiff(target: DiffTarget, reads: DiffReads): DiffResult {
 	return runDiff(target, reads);
 }
 
 /** Continues the existing read-only pending gate after a formal render. */
 export function deployPendingDiff(target: DiffTarget, reads: PendingDiffReads): DiffResult {
-	return runDiff(target, reads, reads);
+	return runDiff(target, reads, { pending: true, reads });
 }
 
-function runDiff(target: DiffTarget, reads: DiffReads, pending?: PendingDiffReads): DiffResult {
+/** Checks a ready candidate's networks and publication before the existing read-only gate. */
+export function deployReadyGate(target: DiffTarget, reads: ReadyGateReads): DiffResult {
+	return runDiff(target, reads, { pending: false, reads });
+}
+
+function runDiff(target: DiffTarget, reads: DiffReads, gate?: Gate): DiffResult {
 	const { release, namespace, helmHistoryNamespace, chart } = target;
 	const { kubectl, helm } = reads;
 	const split = helmHistoryNamespace !== namespace;
@@ -146,7 +158,7 @@ function runDiff(target: DiffTarget, reads: DiffReads, pending?: PendingDiffRead
 	try {
 		const environmentValues = reads.readEnvironmentValues();
 		if (!hostsAllowed(target, environmentValues)) return refused;
-		if (pending && !releaseHostsRetained(target, kubectl("-n", namespace, "get", "ingress", "-o", "json"), environmentValues))
+		if (gate && !releaseHostsRetained(target, kubectl("-n", namespace, "get", "ingress", "-o", "json"), environmentValues))
 			return refused;
 		const keys = [...environmentValues.matchAll(/^([A-Za-z_][A-Za-z0-9_]*):/gmu)].map(([, key]) => key);
 		if (new Set(keys).size !== keys.length) return refused;
@@ -159,8 +171,8 @@ function runDiff(target: DiffTarget, reads: DiffReads, pending?: PendingDiffRead
 		if (!reads.supportsWorkloadNamespace()) return refused;
 		values.push("--set-string", `workloadNamespace=${namespace}`);
 	}
-	if (pending) {
-		const publication = pending.pendingValues(copied.layers);
+	if (gate?.pending) {
+		const publication = gate.reads.pendingValues(copied.layers);
 		if (publication !== "enabled" && publication !== "disabled") return refused;
 		values.push("--set-json", publication === "enabled" ? "automaticTemplatePublication.publicationIds={}" :
 			'automaticTemplatePublication={"enabled":false}', "--set-json", "publicationAdminIngress=null");
@@ -178,9 +190,9 @@ function runDiff(target: DiffTarget, reads: DiffReads, pending?: PendingDiffRead
 	const manifest = reads.stageManifest(rendered.stdout);
 	if (copied.hasMissingValidations && !reads.checkPlacement(manifest)) return refused;
 	if (!reads.checkStandardTemplateRegistry(manifest)) return refused;
-	if (target.checkImages && !reads.checkImageRegistry(manifest)) return refused;
+	if ((!gate || gate.pending) && target.checkImages && !reads.checkImageRegistry(manifest)) return refused;
 
-	if (pending) return checkPendingGate(target, pending, manifest);
+	if (gate) return checkGate(target, gate, manifest);
 
 	const plugins = helm("plugin", "list");
 	if (plugins.status !== 0) return { ...refused, errorCode: "DEPLOY_DIFF_PLUGIN_LIST_FAILED" };
