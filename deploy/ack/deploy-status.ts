@@ -34,6 +34,7 @@ export async function deployStatus(
 	{ kubectl, helm }: StatusReads,
 ): Promise<StatusResult> {
 	let code: StatusFailure = "DEPLOY_STATUS_CLUSTER_UNVERIFIED";
+	if (!cluster.kubeSystemUid.trim()) return { ok: false, code };
 	try {
 		const uid = await kubectl("--request-timeout=30s", "get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}");
 		// Bash command substitution removes trailing newlines only.

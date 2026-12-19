@@ -156,3 +156,12 @@ test("status reports only the failure code when reading wide pods fails", async 
 		{ ok: false, code: "DEPLOY_STATUS_PODS_UNREADABLE" },
 	);
 });
+
+test("status refuses an empty or whitespace-only pinned UID before consulting any read", async () => {
+	for (const kubeSystemUid of ["", "  "]) {
+		await checkStatus({ ...target, cluster: { kubeSystemUid } }, [], [], {
+			ok: false,
+			code: "DEPLOY_STATUS_CLUSTER_UNVERIFIED",
+		});
+	}
+});

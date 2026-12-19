@@ -635,6 +635,7 @@ function harness({
 	migrationReceipt = false,
 	historyReadable = true,
 	helmHistoryNamespace,
+	statusCluster = { kubeSystemUid: "test-cluster" },
 	ordinaryReadback = false,
 	adoptionReadback = false,
 	baselineFixture = false,
@@ -754,6 +755,7 @@ function harness({
 			helmHistoryNamespace,
 			...(ordinaryReadback && { ordinaryProductionReadback: 1 }),
 			source: { sha: sourceSha },
+			cluster: statusCluster,
 			...(formalHelm && {
 				cluster: { kubeSystemUid: "test-cluster" },
 				images: { pullPrefix: "registry.invalid/test" },
@@ -1665,6 +1667,8 @@ process.stdout.write(fields.map(field => {
 	writeFileSync(logState, logStorage ? "ready" : "absent");
 	const logCalls = join(root, "log-calls");
 	writeFileSync(logCalls, "");
+	const statusReads = join(root, "status-reads");
+	writeFileSync(statusReads, "");
 	const kubeCalls = join(root, "kube-calls");
 	writeFileSync(kubeCalls, "");
 	const stub = (name, body) => {
@@ -1677,6 +1681,26 @@ process.stdout.write(fields.map(field => {
 	stub(
 		"kubectl",
 		`echo "$*" >> ${JSON.stringify(kubeCalls)}
+if [[ "$1" == --kubeconfig && ( "$*" == *"get namespace kube-system"* || "$*" == *"get pods -o wide"* ) && "$DEPLOY_COMMAND" == status ]]; then
+  [[ "$2" == "$KUBECONFIG" ]] || exit 7
+  shift 2
+  identity=$(node -e 'const c=JSON.parse(require("node:fs").readFileSync(process.env.KUBECONFIG,"utf8")); console.log(c.users[0].user.as ?? "direct-oidc")')
+  echo "kubectl $identity $*" >> ${JSON.stringify(statusReads)}
+  statusFailure() { echo "SYNTHETIC_PRIVATE_STATUS: status-fixture.invalid" >&2; exit 7; }
+  case "$*" in
+    "--request-timeout=30s get namespace kube-system -o jsonpath={.metadata.uid}")
+      case "$STATUS_FAILURE" in
+        uid-read) printf '%s' 'test-cluster'; statusFailure ;;
+        uid-mismatch) echo status-other-cluster ;;
+        *) printf '%s' 'test-cluster' ;;
+      esac ;;
+    "--request-timeout=30s -n agent-infra get pods -o wide")
+      [[ "$STATUS_FAILURE" != pods ]] || statusFailure
+      echo 'status-fixture-pod 10.0.1.7 status-fixture-node.invalid' ;;
+    *) exit 7 ;;
+  esac
+  exit 0
+fi
 if [[ "$1 $2 $3 $4" == "--request-timeout=30s -n agent-infra get" ]]; then
   resource="$5"
   case "$resource" in
@@ -2002,6 +2026,27 @@ if [[ "$1" == lint && -f "$2/Chart.yaml" ]]; then
 fi
 if [[ "$1" == --kubeconfig && "$3" == plugin && "$4" == list ]]; then echo diff; exit 0; fi
 if [[ "$1" == --kubeconfig && "$3" == diff ]]; then exit 0; fi
+if [[ "$1" == --kubeconfig && "$3" == history && "$DEPLOY_COMMAND" == status ]]; then
+  [[ "$2" == "$KUBECONFIG" ]] || exit 7
+  shift 2
+  echo "helm $*" >> ${JSON.stringify(statusReads)}
+  statusFailure() { echo "SYNTHETIC_PRIVATE_STATUS: status-fixture.invalid" >&2; exit 7; }
+  case "$*" in
+    "history agent-infra -n $EXPECT_HISTORY_NAMESPACE --max 10 -o json")
+      case "$STATUS_FAILURE" in
+        guard-read) statusFailure ;;
+        guard-invalid) echo 'status-fixture-invalid-history' ;;
+        guard-undeployed) echo '[{"revision":1,"status":"superseded"},{"revision":"2","status":"deployed"}]' ;;
+        *) echo '[{"revision":112,"status":"deployed"}]' ;;
+      esac ;;
+    "history agent-infra -n \${EXPECT_HISTORY_NAMESPACE:-agent-infra} --max 10")
+      [[ "$STATUS_FAILURE" != history ]] || statusFailure
+      echo 'status-fixture-history' ;;
+    *) exit 7 ;;
+  esac
+  if [[ "$STATUS_FAILURE" == revision-moved && "$*" != *"-o json"* ]]; then touch ${JSON.stringify(join(root, "revision-moved"))}; fi
+  exit 0
+fi
 [[ " $* " == *" -n \${EXPECT_HISTORY_NAMESPACE:-agent-infra} "* ]] || exit 1
 if [[ "$1" == "history" && ( "$LOSE_FINAL_HISTORY" == "1" || "$LOSE_HISTORY_AFTER_VERIFY" == "1" ) && -f "$RUNNER_TEMP/verify-failed" ]]; then exit 1; fi
 if [[ "$1" == "list" ]]; then printf '%s' '${JSON.stringify(installed ? [{ name: "agent-infra" }] : [])}'; exit 0; fi
@@ -2367,6 +2412,8 @@ esac`,
 					return { command, sha, workspace, chart };
 				}),
 		kubeCalls: () => readFileSync(kubeCalls, "utf8"),
+		statusReads: () =>
+			readFileSync(statusReads, "utf8").trim().split("\n").filter(Boolean),
 		resultSecret: () =>
 			JSON.parse(readFileSync(join(root, "cache.json"), "utf8")),
 		toolCalls: () => readFileSync(toolCalls, "utf8"),
@@ -6998,20 +7045,182 @@ test("regular deployment credentials are read without projecting inactive histor
 	);
 });
 
-test("status reads the cluster and keeps command output out of the public receipt", (t) => {
-	const h = harness();
+function statusReadCommands(helmHistoryNamespace, identity) {
+	const kubeUser =
+		identity === "service-account"
+			? "system:serviceaccount:agent-infra-deployer:production-deployer"
+			: "direct-oidc";
+	const history = `helm history agent-infra -n ${helmHistoryNamespace} --max 10`;
+	return [
+		`kubectl ${kubeUser} --request-timeout=30s get namespace kube-system -o jsonpath={.metadata.uid}`,
+		...(helmHistoryNamespace === "agent-infra" ? [] : [`${history} -o json`]),
+		history,
+		`kubectl ${kubeUser} --request-timeout=30s -n agent-infra get pods -o wide`,
+	];
+}
+
+function statusPublicOutput(h) {
+	return [
+		JSON.stringify(h.receipt()),
+		h.summary(),
+		h.output(),
+		h.stdout(),
+		h.stderr(),
+	].join("\n");
+}
+
+const statusPrivateOutput =
+	/status-fixture|SYNTHETIC_PRIVATE_STATUS|10\.0\.1|test-cluster|deploy\.invalid|KEY/u;
+
+test("#5067 production status preserves the pinned reads and stores raw output only in the protected log", (t) => {
+	for (const [identity, history] of [
+		["", "agent-infra"],
+		["service-account", dedicatedHistory],
+	]) {
+		const h = harness({
+			helmHistoryNamespace: history,
+			logStorage: identity === "service-account",
+		});
+		t.after(h.cleanup);
+		assert.equal(
+			h.run("plan", {
+				DEPLOY_COMMAND: "status",
+				EXPECT_HISTORY_NAMESPACE: history,
+				PRODUCTION_DEPLOY_IDENTITY: identity,
+				KUBECONFIG: "/untrusted",
+			}),
+			0,
+			h.receipt().error,
+		);
+		assert.deepEqual(h.calls(), []);
+		assert.deepEqual(h.statusReads(), statusReadCommands(history, identity));
+		const receipt = h.receipt();
+		assert.equal(receipt.helmCommit, helmSha);
+		assert.equal(receipt.sourceSha, sourceSha);
+		assert.equal(receipt.revisionBefore, 112);
+		assert.equal(receipt.history.at(-1).revision, 112);
+		assert.deepEqual(receipt.imageCaches, {
+			total: 3,
+			phases: { Ready: 1, Creating: 1, Pending: 1 },
+		});
+		assert.deepEqual(
+			receipt.steps.map(({ name, exitCode, errorCodes }) => ({
+				name,
+				exitCode,
+				errorCodes,
+			})),
+			[{ name: "status", exitCode: 0, errorCodes: [] }],
+		);
+		assert.deepEqual(receipt.executor, dispatchExecutor);
+		assert.equal(receipt.appModules, undefined);
+		assert.equal(existsSync(appChart(h)), false);
+		assert.equal(receipt.log, "deploy-log-42-1-plan");
+		assert.match(h.output(), /^apply=false$/mu);
+		assert.match(
+			h.output(),
+			identity
+				? /^deploy_identity=service-account$/mu
+				: /^deploy_identity=direct-oidc$/mu,
+		);
+		assert.doesNotMatch(statusPublicOutput(h), statusPrivateOutput);
+		const log = h.logSecret();
+		assert.equal(
+			log.metadata.namespace,
+			identity ? "agent-infra-deploy-logs" : "agent-infra-deployer",
+		);
+		const protectedOutput = gunzipSync(
+			Buffer.from(log.data["output.log.gz"], "base64"),
+		).toString();
+		assert.match(protectedOutput, /status-fixture-history/u);
+		assert.match(
+			protectedOutput,
+			/status-fixture-pod 10\.0\.1\.7 status-fixture-node\.invalid/u,
+		);
+	}
+});
+
+test("#5067 production status stops at the failed read and reports only fixed failure codes", (t) => {
+	const expected = statusReadCommands(dedicatedHistory, "service-account");
+	for (const [failure, count, code] of [
+		["uid-read", 1, "DEPLOY_STATUS_CLUSTER_UNVERIFIED"],
+		["uid-mismatch", 1, "DEPLOY_STATUS_CLUSTER_UNVERIFIED"],
+		["guard-read", 2, "DEPLOY_STATUS_HISTORY_UNVERIFIED"],
+		["guard-invalid", 2, "DEPLOY_STATUS_HISTORY_UNVERIFIED"],
+		["guard-undeployed", 2, "DEPLOY_STATUS_HISTORY_UNVERIFIED"],
+		["history", 3, "DEPLOY_STATUS_HISTORY_UNREADABLE"],
+		["pods", 4, "DEPLOY_STATUS_PODS_UNREADABLE"],
+	]) {
+		const h = harness({
+			helmHistoryNamespace: dedicatedHistory,
+			logStorage: true,
+		});
+		t.after(h.cleanup);
+		assert.equal(
+			h.run("plan", {
+				DEPLOY_COMMAND: "status",
+				PRODUCTION_DEPLOY_IDENTITY: "service-account",
+				EXPECT_HISTORY_NAMESPACE: dedicatedHistory,
+				STATUS_FAILURE: failure,
+			}),
+			1,
+		);
+		assert.deepEqual(h.calls(), []);
+		assert.deepEqual(h.statusReads(), expected.slice(0, count), failure);
+		assert.match(h.receipt().error, /DEPLOY_STEP_FAILED/u);
+		assert.deepEqual(h.receipt().steps.at(-1).errorCodes, [code]);
+		assert.equal(h.receipt().steps.at(-1).stageCode, undefined);
+		assert.doesNotMatch(
+			h.kubeCalls(),
+			/get imagecaches|patch secret production-/u,
+		);
+		assert.doesNotMatch(statusPublicOutput(h), statusPrivateOutput);
+		if (["uid-read", "guard-read", "history", "pods"].includes(failure)) {
+			const protectedOutput = gunzipSync(
+				Buffer.from(h.logSecret().data["output.log.gz"], "base64"),
+			).toString();
+			assert.match(
+				protectedOutput,
+				/SYNTHETIC_PRIVATE_STATUS: status-fixture\.invalid/u,
+			);
+		}
+	}
+});
+
+test("#5067 production status refuses a missing or blank target UID before status reads", (t) => {
+	for (const statusCluster of [
+		null,
+		{},
+		{ kubeSystemUid: "" },
+		{ kubeSystemUid: "  " },
+		{ kubeSystemUid: 1 },
+	]) {
+		const h = harness({ statusCluster });
+		t.after(h.cleanup);
+		assert.equal(h.run("plan", { DEPLOY_COMMAND: "status" }), 1);
+		assert.match(h.receipt().error, /DEPLOY_STEP_FAILED/u);
+		assert.deepEqual(h.receipt().steps.at(-1).errorCodes, [
+			"DEPLOY_STATUS_CLUSTER_UNVERIFIED",
+		]);
+		assert.deepEqual(h.statusReads(), []);
+		assert.deepEqual(h.calls(), []);
+	}
+});
+
+test("#5067 production status still refuses a selected revision that is no longer deployed", (t) => {
+	const h = harness({ helmHistoryNamespace: dedicatedHistory });
 	t.after(h.cleanup);
-	assert.equal(h.run("plan", { DEPLOY_COMMAND: "status" }), 0);
-	assert.deepEqual(h.calls(), ["deploy.sh prod status"]);
-	const receipt = h.receipt();
-	assert.equal(receipt.helmCommit, helmSha);
-	assert.equal(receipt.sourceSha, sourceSha);
-	assert.equal(receipt.log, "deploy-log-42-1-plan");
-	assert.match(h.output(), /^apply=false$/mu);
-	assert.match(h.output(), /^deploy_identity=direct-oidc$/mu);
-	for (const text of [JSON.stringify(receipt), h.summary()])
-		assert.doesNotMatch(text, /10\.0\.1|deploy\.invalid|KEY/u);
-	assert.equal(h.logSecret().metadata.namespace, "agent-infra-deployer");
+	assert.equal(
+		h.run("plan", {
+			DEPLOY_COMMAND: "status",
+			EXPECT_HISTORY_NAMESPACE: dedicatedHistory,
+			STATUS_FAILURE: "revision-moved",
+		}),
+		1,
+	);
+	assert.match(h.receipt().error, /DEPLOY_RELEASE_MOVED/u);
+	assert.deepEqual(h.statusReads(), statusReadCommands(dedicatedHistory, ""));
+	assert.deepEqual(h.calls(), []);
+	assert.doesNotMatch(h.kubeCalls(), /get imagecaches/u);
 });
 
 test("#4975 the receipt reports deployment repository entries outside the agent-infra/ layout without blocking", (t) => {
@@ -7148,16 +7357,20 @@ test("reinstall quarantine stops both identities before deployment and preserves
 		assert.equal(h.run("plan", env), 0);
 		const logged = h.logSecret();
 		const calls = h.logCalls();
+		const expectedReads = statusReadCommands("agent-infra", identity);
+		assert.deepEqual(h.statusReads(), expectedReads);
 		h.setLogState("quarantine");
 		assert.equal(h.run("plan", env), 1);
 		assert.match(h.receipt().error, /DEPLOY_LOG_STORAGE_UNAVAILABLE/u);
 		assert.equal(h.receipt().log, undefined);
-		assert.deepEqual(h.calls(), ["deploy.sh prod status"]);
+		assert.deepEqual(h.calls(), []);
 		assert.deepEqual(h.logSecret(), logged);
 		assert.equal(h.logCalls(), calls);
+		assert.deepEqual(h.statusReads(), expectedReads);
 		h.setLogState("ready");
 		assert.equal(h.run("plan", env), 0);
 		assert.equal(h.receipt().logNamespace, "agent-infra-deploy-logs");
+		assert.deepEqual(h.statusReads(), [...expectedReads, ...expectedReads]);
 	}
 });
 
@@ -7170,7 +7383,8 @@ test("quarantine after the command starts fails the receipt without writing a le
 	);
 	assert.match(h.receipt().error, /DEPLOY_LOG_STORAGE_UNAVAILABLE/u);
 	assert.equal(h.receipt().log, undefined);
-	assert.deepEqual(h.calls(), ["deploy.sh prod status"]);
+	assert.deepEqual(h.calls(), []);
+	assert.deepEqual(h.statusReads(), statusReadCommands("agent-infra", ""));
 	assert.throws(h.logSecret, { code: "ENOENT" });
 });
 
@@ -7190,6 +7404,7 @@ test("log permissions alone do not establish ownership and readiness", (t) => {
 		assert.match(h.receipt().error, /DEPLOY_LOG_STORAGE_UNAVAILABLE/u);
 	}
 	assert.deepEqual(h.calls(), []);
+	assert.deepEqual(h.statusReads(), []);
 });
 
 test("unconfirmed dedicated log writes fail the receipt after a completed command", (t) => {
@@ -7201,7 +7416,8 @@ test("unconfirmed dedicated log writes fail the receipt after a completed comman
 	);
 	assert.match(h.receipt().error, /DEPLOY_LOG_STORAGE_UNAVAILABLE/u);
 	assert.equal(h.receipt().log, undefined);
-	assert.deepEqual(h.calls(), ["deploy.sh prod status"]);
+	assert.deepEqual(h.calls(), []);
+	assert.deepEqual(h.statusReads(), statusReadCommands("agent-infra", ""));
 });
 
 test("dedicated identity enumerates log Secrets only in its log namespace", (t) => {
