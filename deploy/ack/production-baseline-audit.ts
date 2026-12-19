@@ -27,6 +27,8 @@ export type AuditEvent = {
 		} };
 	resultBytes?: string;
 	stagingHistory?: { preconditions?: { uid: string; resourceVersion: string }; releaseSha256?: string };
+	logListExhausted?: boolean;
+	authorization?: { decision: string; reason: string };
 	resultData?: { content: string; unrelated: string; archives: string[];
 		ledger: ReturnType<typeof historicalMeasurementAttempts> };
 };
@@ -118,9 +120,11 @@ export function parseProductionBaselineAuditEvent(row: any): AuditEvent {
 		/^deploy-log-[0-9]+-1-(?:apply|plan)$/u.test(objectRef.name ?? "");
 	const isStagingHistory = objectRef?.resource === "secrets" && objectRef.namespace === "agent-infra-helm-history" &&
 		/^sh\.helm\.release\.v1\.agent-infra\.v[0-9]+$/u.test(objectRef.name ?? "");
+	const isLogList = record.verb === "list" && objectRef?.resource === "secrets" &&
+		["agent-infra-deploy-logs", "agent-infra-deployer"].includes(objectRef.namespace);
 	const response = record.stage === "ResponseComplete" &&
 		(isResult && ["get", "patch"].includes(record.verb) || isDeploymentLog && record.verb === "patch" ||
-			isStagingHistory && ["create", "update"].includes(record.verb))
+			isStagingHistory && ["create", "update"].includes(record.verb) || isLogList)
 		? decode(record.responseObject) : undefined;
 	const metadata = response?.metadata;
 	const objectResponse = metadata && {
@@ -199,12 +203,23 @@ export function parseProductionBaselineAuditEvent(row: any): AuditEvent {
 	const stagingHistory = typeof conditions?.uid === "string" && typeof conditions.resourceVersion === "string"
 		? { preconditions: { uid: conditions.uid, resourceVersion: conditions.resourceVersion } }
 		: releaseSha256 ? { releaseSha256 } : undefined;
+	const logListExhausted = isLogList && Array.isArray(response?.items) &&
+		["SecretList", "PartialObjectMetadataList"].includes(response.kind) &&
+		typeof response.metadata?.resourceVersion === "string" && response.metadata.resourceVersion &&
+		!response.metadata.continue;
+	const annotations = isStagingHistory ? decode(record.annotations) : undefined;
+	const decision = annotations?.["authorization.k8s.io/decision"];
+	const reason = annotations?.["authorization.k8s.io/reason"];
+	const authorization = typeof decision === "string" && typeof reason === "string"
+		? { decision, reason } : undefined;
 	const value: AuditEvent = {
 		auditID: record.auditID, stage: record.stage, verb: record.verb, requestURI: record.requestURI,
 		user: decode(record.user), impersonatedUser: decode(record.impersonatedUser),
 		requestReceivedTimestamp: record.requestReceivedTimestamp, stageTimestamp: record.stageTimestamp,
 		responseStatus: decode(record.responseStatus), objectRef, installationId, ...(objectResponse && { objectResponse }), ...(resultPublication && { resultPublication }), ...(measurementLedger && { measurementLedger }),
 		...(resultBytes && { resultBytes }), ...(resultData && { resultData }), ...(stagingHistory && { stagingHistory }),
+		...(logListExhausted && { logListExhausted: true }),
+		...(authorization && { authorization }),
 	};
 	assert(typeof value.auditID === "string" && value.auditID && typeof value.stage === "string" &&
 		typeof value.requestURI === "string" && typeof value.verb === "string" && typeof value.user?.username === "string" &&

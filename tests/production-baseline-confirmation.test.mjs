@@ -107,6 +107,13 @@ test("a successful consumption stops before deployment when the native evidence 
 		"acceptance-log-deletion",
 		"acceptance-audit-multivalue",
 		"acceptance-template-missing",
+		"acceptance-principal-stop-unknown",
+		"acceptance-four-202",
+		"acceptance-cross-run-request",
+		"acceptance-cross-run-operation",
+		"acceptance-claim-after-plan",
+		"acceptance-log-dry-run",
+		"acceptance-log-page",
 	]) {
 		await t.test(change, (check) => runProtectedConfirmation(check, change));
 	}
@@ -460,4 +467,75 @@ test("the same Daily history requires an explicit baseline confirmation assignme
 	assert.equal(approved.sourceSha, source);
 	assert.equal(approved.baselineConfirmation.currentVerify.run, verify);
 	assert.equal(fixture.queue().status, "chain-failed");
+});
+
+test("production queue preserves the executor in its actual GitHub --jq projection", async () => {
+	const fixture = actionsFixture();
+	const verify = addIndependentVerification(fixture, {
+		baselineSnapshot: snapshot,
+	});
+	const acceptance = 49956852088;
+	let projected = 0;
+	const api = (path, flags) => {
+		const payload = fixture.api(path);
+		const index = flags?.indexOf("--jq") ?? -1;
+		if (index < 0) return payload;
+		projected++;
+		return payload.map((page) =>
+			JSON.parse(
+				execFileSync("jq", ["-r", flags[index + 1]], {
+					input: JSON.stringify(page),
+					encoding: "utf8",
+				}),
+			),
+		);
+	};
+	const release = () =>
+		readProductionRelease("a".repeat(40), String(verify), undefined, {
+			api,
+			artifacts: fixture.artifacts,
+			logs: fixture.logs,
+			blockers: () => [],
+		});
+	const exact = await release();
+	assert.ok(projected > 0);
+	assert.equal(exact.baselineConfirmation?.currentVerify?.run, verify);
+	assert.equal(
+		exact.baselineConfirmation.acceptanceHistory.at(-1).run,
+		acceptance,
+	);
+	const originalApi = fixture.api;
+	for (const sha of [undefined, "b".repeat(40)]) {
+		const result = await readProductionRelease(
+			"a".repeat(40),
+			String(verify),
+			undefined,
+			{
+				api(path, flags) {
+					if (path.includes("actions/workflows/deploy-production.yml/runs")) {
+						const page = originalApi(path)[0];
+						return [
+							JSON.parse(
+								execFileSync("jq", ["-r", flags[flags.indexOf("--jq") + 1]], {
+									input: JSON.stringify({
+										...page,
+										workflow_runs: page.workflow_runs.map((run) =>
+											run.id === acceptance ? { ...run, head_sha: sha } : run,
+										),
+									}),
+									encoding: "utf8",
+								}),
+							),
+						];
+					}
+					return api(path, flags);
+				},
+				artifacts: fixture.artifacts,
+				logs: fixture.logs,
+				blockers: () => [],
+			},
+		);
+		assert.equal(result.action, "investigate");
+		assert.equal(result.baselineConfirmation, undefined);
+	}
 });

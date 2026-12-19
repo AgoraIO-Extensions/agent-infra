@@ -1578,8 +1578,11 @@ if [[ "$2" == preflight || "$2" == preflight-retained ]]; then
     for (const [index,tuple] of tuples.entries()) {
     const key=keys[index];
     const attempt={attemptId:randomUUID(),startedAt:Date.now(),origin:{run:proof.run,attempt:proof.attempt,planSha256:proof.planSha256,tool:proof.tool,
-      approvalRef:proof.approvalRef,principalRef:"direct-oidc",authorizationRevision:proof.authorizationRevision,validationId:"fixture-validation-"+randomUUID(),evidenceRef:"fixture-evidence"},
+      approvalRef:proof.approvalRef,principalRef:"production-direct-oidc",authorizationRevision:proof.authorizationRevision,validationId:"template-validation-"+randomUUID(),evidenceRef:"run-"+proof.run+"-attempt-"+proof.attempt+":ack-preflight-fixture-"+index},
       terminal:{outcome:"passed",candidateSha256:"4".repeat(64),capacitySha256}};
+    if (process.env.BASELINE_TEST_MEASUREMENT_ORIGIN_DRIFT === "1") {
+      attempt.origin.approvalRef=null;attempt.origin.principalRef="foreign-principal";attempt.origin.authorizationRevision="replaced";
+    }
     records[key]={...records[key],attempts:[...records[key]?.attempts ?? [],attempt]};
     writeFileSync(join(notes,key+".json"),JSON.stringify({tuple,attemptId:attempt.attemptId}));
     }
@@ -3348,6 +3351,27 @@ esac
 		);
 		return;
 	}
+	if (options.measurementOriginDrift) {
+		assert.equal(
+			h.run("apply", { ...args, BASELINE_TEST_MEASUREMENT_ORIGIN_DRIFT: "1" }),
+			1,
+		);
+		assert.equal(h.receipt().baselineConsumption?.state, "consumed");
+		assert.match(
+			archivedLog(h),
+			/recovery measurement was not appended by the protected Plan/u,
+		);
+		assert.doesNotMatch(
+			h.kubeCalls(),
+			/patch secret production-preflight-results/u,
+		);
+		assert.equal(
+			h.calls().filter((call) => call === "deploy.sh prod deploy").length,
+			0,
+		);
+		return;
+	}
+
 	if (options.measurementDrift) {
 		assert.equal(
 			h.run("apply", {
@@ -14027,3 +14051,6 @@ test("#5785 recovery refuses an unadopted results cache entry when r176 still ma
 
 test("#5785 same-source Daily already converged without starting Plan", (t) =>
 	protectHistoricalBaselineThroughCli(t, { sameSource: true }));
+
+test("#5785 protected CLI rejects a measured origin with replaced identity and approval", (t) =>
+	protectHistoricalBaselineThroughCli(t, { measurementOriginDrift: true }));

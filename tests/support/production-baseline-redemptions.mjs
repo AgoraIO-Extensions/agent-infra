@@ -25,7 +25,7 @@ function acceptanceRecords(archives, installationId, namespaceUid) {
 		const passed = Object.entries(JSON.parse(archive.text).accept.templates)
 			.filter(([, result]) => result)
 			.map(([template]) => template);
-		const templates = passed.length ? passed : ["codex"];
+		const templates = ["claude", "codex", "opencode", "pi"];
 		const ids = (template) => ({
 			request: `request-${run}-${template}`,
 			platform: `platform-${run}-${template}`,
@@ -33,6 +33,18 @@ function acceptanceRecords(archives, installationId, namespaceUid) {
 			worker: `worker-${run}-${template}`,
 		});
 		const subjectRef = `synthetic-subject-${run}`;
+		const principalStop = run === 49443420597 || run === 49462625882;
+		const probe = `subject-lookup-${run}`;
+		const binding = (template) => ({
+			run,
+			attempt: 1,
+			installationId,
+			namespaceUid,
+			subjectRef,
+			template,
+			sessionRef: `session-${run}-${template}`,
+			executionRef: `execution-${run}-${template}`,
+		});
 		const records = {
 			run,
 			attempt: 1,
@@ -58,41 +70,62 @@ function acceptanceRecords(archives, installationId, namespaceUid) {
 				from: start,
 				through: "2026-12-17T06:17:00Z",
 			})),
-			requests: templates.map((template) => ({
-				id: ids(template).request,
-				origin: "production-acceptance",
-				status: 201,
-				installationId,
-				namespaceUid,
-				subjectRef,
-				template,
-				startedAt: at(2),
-				completedAt: at(3),
-				terminal: "cleaned",
-				children: [
-					ids(template).platform,
-					ids(template).directory,
-					ids(template).worker,
-				],
-			})),
-			operations: templates.flatMap((template) =>
-				["platform-db", "directory-db", "worker"].map((source) => ({
-					id: ids(template)[source.replace("-db", "")],
-					source,
-					parent: ids(template).request,
-					installationId,
-					namespaceUid,
-					subjectRef,
-					template,
-					startedAt: at(2.1),
-					completedAt: at(4),
-					terminal: source === "worker" ? "cleaned" : "rolled-back",
-					...(source === "worker" && {
-						result: passed.includes(template) ? "passed" : "failed",
-					}),
-					children: [],
-				})),
-			),
+			...(principalStop && {
+				principalBoundary: {
+					command: {
+						errorCode: "TASK_ACCEPTANCE_PROVISION_PRINCIPAL_UNVERIFIED",
+						failedRequest: probe,
+						completedAt: at(4),
+					},
+					requests: [
+						{
+							id: probe,
+							run,
+							attempt: 1,
+							installationId,
+							namespaceUid,
+							method: "GET",
+							route: "/api/v2/me/api-identity",
+							status: 401,
+							startedAt: at(2),
+							completedAt: at(3),
+						},
+					],
+				},
+			}),
+			requests: principalStop
+				? []
+				: templates.map((template) => ({
+						id: ids(template).request,
+						origin: "production-acceptance",
+						status: 202,
+						...binding(template),
+						startedAt: at(2),
+						completedAt: at(3),
+						terminal: "cleaned",
+						children: [
+							ids(template).platform,
+							ids(template).directory,
+							ids(template).worker,
+						],
+					})),
+			operations: principalStop
+				? []
+				: templates.flatMap((template) =>
+						["platform-db", "directory-db", "worker"].map((source) => ({
+							id: ids(template)[source.replace("-db", "")],
+							source,
+							parent: ids(template).request,
+							...binding(template),
+							startedAt: at(2.1),
+							completedAt: at(4),
+							terminal: source === "worker" ? "cleaned" : "rolled-back",
+							...(source === "worker" && {
+								result: passed.includes(template) ? "passed" : "failed",
+							}),
+							children: [],
+						})),
+					),
 		};
 		return [records];
 	});

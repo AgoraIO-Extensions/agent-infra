@@ -12,12 +12,19 @@ type Source = typeof sources[number];
 type Template = Acceptance["passedTemplates"][number];
 type Operation = { id: string; parent: string; source: Source; installationId: string; namespaceUid: string;
 	startedAt: string; completedAt: string; terminal: "rejected" | "rolled-back" | "cleaned"; children: string[];
-	subjectRef?: string; template?: Template; result?: "passed" | "failed" };
+	run: number; attempt: number; subjectRef?: string; template?: Template;
+	sessionRef?: string; executionRef?: string; result?: "passed" | "failed" };
 type Request = Omit<Operation, "parent" | "source"> & { origin: "production-acceptance"; status: number };
+type PrincipalBoundary = {
+	command: { errorCode: string; failedRequest: string; completedAt: string };
+	requests: { id: string; run: number; attempt: number; installationId: string; namespaceUid: string;
+		method: string; route: string; status: number; startedAt: string; completedAt: string }[];
+};
 type RunRecords = {
 	run: number; attempt: number; artifact: Acceptance["plan"]; executor: string;
 	coverage: Array<{ source: Source; installationId: string; from: string; through: string }>;
 	requests: Request[]; operations: Operation[];
+	principalBoundary?: PrincipalBoundary;
 	log: { save: string; lists: string[]; deletions: string[] };
 };
 
@@ -34,6 +41,33 @@ const logCollection = (namespace: string) => `/api/v1/namespaces/${namespace}/se
 const actorIsProduction = (event: AuditEvent) =>
 	event.user.username === "repo:AgoraIO-Extensions@110235789/agent-infra@1316991471:environment:production" ||
 	event.user.username === "system:serviceaccount:agent-infra-deployer:production-deployer";
+const templates: readonly Template[] = ["claude", "codex", "opencode", "pi"];
+const beforeProvision = 49443420597;
+const fourAccepted = new Set([49478174823, 49699318331]);
+
+function principalStoppedBeforeProvision(
+	boundary: PrincipalBoundary | undefined, attempt: Acceptance, snapshot: BaselineSnapshot, recordIds: Set<string>,
+) {
+	const probes = boundary?.requests;
+	assert(boundary?.command?.errorCode === "TASK_ACCEPTANCE_PROVISION_PRINCIPAL_UNVERIFIED" &&
+		Array.isArray(probes) && probes.length >= 1 && probes.length <= 2 &&
+		boundary.command.failedRequest === probes.at(-1)?.id &&
+		Date.parse(boundary.command.completedAt) <= Date.parse(attempt.completedAt),
+		`historical acceptance ${attempt.run}/1 has no original principal stop`);
+	for (const [index, request] of probes.entries()) {
+		const prior = probes[index - 1];
+		assert(typeof request.id === "string" && request.id && !recordIds.has(request.id) &&
+			request.run === attempt.run && request.attempt === 1 && request.installationId === snapshot.installationId &&
+			request.namespaceUid === snapshot.namespaceUid && request.method === "GET" &&
+			request.route === (index === 0 ? "/api/v2/me/api-identity" : "/api/v1/audit") &&
+			Date.parse(request.startedAt) >= Date.parse(prior?.completedAt ?? attempt.startedAt) &&
+			Date.parse(request.startedAt) <= Date.parse(request.completedAt) &&
+			Date.parse(request.completedAt) <= Date.parse(boundary.command.completedAt) &&
+			(index < probes.length - 1 ? request.status === 200 : [401, 403].includes(request.status)),
+			`historical acceptance ${attempt.run}/1 principal readback conflicts with its original stop`);
+		recordIds.add(request.id);
+	}
+}
 
 export function observeAcceptanceAudit(attempts: Acceptance[], events: AuditEvent[]) {
 	return attempts.map(attempt => {
@@ -65,6 +99,7 @@ export function observeAcceptanceAudit(attempts: Acceptance[], events: AuditEven
 		const saves = terminals.filter(event => {
 			const path = route(event);
 			return event.verb === "patch" && path.pathname === savePath &&
+				!path.searchParams.has("dryRun") &&
 				isDeepStrictEqual(path.searchParams.getAll("fieldManager"), ["deploy-executor"]) &&
 				[200, 201].includes(event.responseStatus?.code ?? 0) &&
 				event.objectRef?.resource === "secrets" && event.objectRef.name === attempt.log &&
@@ -77,6 +112,7 @@ export function observeAcceptanceAudit(attempts: Acceptance[], events: AuditEven
 		const lists = terminals.filter(event => {
 			const path = route(event);
 			return event.verb === "list" && protectedLogs.some(namespace => path.pathname === logCollection(namespace)) &&
+				event.logListExhausted === true && !path.searchParams.has("continue") &&
 				isDeepStrictEqual(path.searchParams.getAll("labelSelector"), ["agent-infra.agora.io/deploy-log=true"]) &&
 				event.objectRef?.resource === "secrets" && !event.objectRef.name &&
 				path.pathname === logCollection(event.objectRef.namespace ?? "") &&
@@ -99,6 +135,9 @@ export function confirmAcceptanceEffects(
 	const rows = records as RunRecords[];
 	assert(Array.isArray(rows) && rows.length === observations.length,
 		"historical acceptance request, database and retention records unavailable");
+	const recordIds = new Set<string>();
+	const sessions = new Set<string>();
+	const executions = new Set<string>();
 	return observations.map(({ attempt, saves, lists, reads }) => {
 		const extension = `historical acceptance ${attempt.run}/1`;
 		const candidates = rows.filter(row => row.run === attempt.run);
@@ -119,50 +158,71 @@ export function confirmAcceptanceEffects(
 				stream.installationId === snapshot.installationId && Date.parse(stream.from) <= Date.parse(attempt.startedAt) &&
 				Date.parse(stream.through) >= Date.parse(verifyStartedAt)).length === 1),
 			`${extension} independent database or worker coverage unproven`);
-		assert(Array.isArray(row.requests) && row.requests.length && Array.isArray(row.operations),
+		assert(Array.isArray(row.requests) && Array.isArray(row.operations),
 			`${extension} original accepted and rejected requests unavailable`);
+		if (attempt.run === beforeProvision || row.principalBoundary) {
+			assert(attempt.subjectCount === 0 && attempt.passedTemplates.length === 0 &&
+				row.requests.length === 0 && row.operations.length === 0, `${extension} conflicts with a pre-provision stop`);
+			principalStoppedBeforeProvision(row.principalBoundary, attempt, snapshot, recordIds);
+			return { row, saves, lists, reads };
+		}
 		const ops = new Map(row.operations.map(op => [op.id, op]));
 		assert(ops.size === row.operations.length, `${extension} duplicates a downstream terminal record`);
 		const visited = new Set<string>();
 		const subjects = new Set<string>();
 		const passedTemplates = new Set<Template>();
-		const bound = (op: Pick<Operation, "installationId" | "namespaceUid" | "startedAt" | "completedAt" | "children">) =>
+		const acceptedTemplates = new Set<Template>();
+		const observedTemplates = new Set<Template>();
+		const bound = (op: Operation | Request) =>
+			op.run === attempt.run && op.attempt === 1 &&
 			op.installationId === snapshot.installationId && op.namespaceUid === snapshot.namespaceUid &&
 			Date.parse(op.startedAt) >= Date.parse(attempt.startedAt) &&
 			Date.parse(op.startedAt) <= Date.parse(op.completedAt) && Date.parse(op.completedAt) < Date.parse(verifyStartedAt) &&
 			Array.isArray(op.children) && new Set(op.children).size === op.children.length;
 		const visit = (id: string, parent: Request | Operation, domains: Set<Source>) => {
 			const op = ops.get(id);
-			assert(op && typeof id === "string" && id && !visited.has(id) && op.parent === parent.id &&
+			assert(op && typeof id === "string" && id && !recordIds.has(id) && op.parent === parent.id &&
 				op.source !== "protected-logs" && op.source !== "task-api" && sources.includes(op.source) &&
 				["rejected", "rolled-back", "cleaned"].includes(op.terminal) && bound(op) &&
 				op.subjectRef === parent.subjectRef && op.template === parent.template &&
+				op.sessionRef === parent.sessionRef && op.executionRef === parent.executionRef &&
 				Date.parse(op.startedAt) >= Date.parse(parent.startedAt),
 				`${extension} has a late, replaced or unfinished downstream operation`);
 			visited.add(id);
+			recordIds.add(id);
 			if (op.source === "worker" && op.result === "passed" && op.template && op.terminal === "cleaned")
 				passedTemplates.add(op.template);
 			domains.add(op.source);
 			op.children.forEach(child => visit(child, op, domains));
 		};
-		const requests = new Set<string>();
 		for (const request of row.requests) {
-			assert(typeof request.id === "string" && request.id && !requests.has(request.id) && !ops.has(request.id) &&
+			assert(typeof request.id === "string" && request.id && !recordIds.has(request.id) && !ops.has(request.id) &&
 				request.origin === "production-acceptance" && bound(request) &&
-				Date.parse(request.startedAt) <= Date.parse(attempt.completedAt) &&
-				(request.status >= 200 && request.status < 300 ? request.children.length && request.terminal === "cleaned" &&
+				Date.parse(request.completedAt) <= Date.parse(attempt.completedAt) &&
+				request.template && templates.includes(request.template) &&
+				(request.status === 202 ? request.children.length && request.terminal === "cleaned" &&
 					typeof request.subjectRef === "string" && request.subjectRef &&
-					["claude", "codex", "opencode", "pi"].includes(request.template ?? "") :
+					typeof request.sessionRef === "string" && request.sessionRef && !sessions.has(request.sessionRef) &&
+					typeof request.executionRef === "string" && request.executionRef && !executions.has(request.executionRef) :
 					request.status >= 400 && request.status < 500 && request.terminal === "rejected" && !request.children.length),
 				`${extension} has an accepted request without a closed terminal outcome`);
-			requests.add(request.id);
-			if (request.status >= 200 && request.status < 300) subjects.add(request.subjectRef!);
+			recordIds.add(request.id);
+			observedTemplates.add(request.template);
+			if (request.status === 202) {
+				subjects.add(request.subjectRef!);
+				acceptedTemplates.add(request.template);
+				sessions.add(request.sessionRef!);
+				executions.add(request.executionRef!);
+			}
 			const domains = new Set<Source>();
 			request.children.forEach(child => visit(child, request, domains));
 			assert(!request.children.length || (domains.has("platform-db") && domains.has("directory-db") && domains.has("worker")),
 				`${extension} accepted request lacks independent downstream terminal coverage`);
 		}
 		assert(visited.size === ops.size, `${extension} has unattributed downstream records`);
+		assert(acceptedTemplates.size > 0 && templates.every(template =>
+			(fourAccepted.has(attempt.run) ? acceptedTemplates : observedTemplates).has(template)),
+			`${extension} has incomplete original template request coverage`);
 		assert(subjects.size >= attempt.subjectCount && attempt.passedTemplates.every(template => passedTemplates.has(template)),
 			`${extension} downstream evidence conflicts with the Plan's observed subjects or templates`);
 		return { row, saves, lists, reads };

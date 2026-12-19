@@ -27,6 +27,8 @@ export type StagingHistoryRecords = {
 	sourceAfter?: NativeSecret;
 	stagedBefore?: NativeSecret;
 	stagedAfter?: NativeSecret;
+	authorization: { planSha256: string; auditId: string; actor: string; namespaceUid: string;
+		resourceName: string; verb: string; reason: string; approvedAt: string; expiresAt: string };
 	audit: { verb: string; stage: string; responseStatus: { code: number }; requestURI: string;
 		objectRef: { namespace: string; name: string; uid: string; resourceVersion?: string };
 		requestObject?: { preconditions?: { uid: string; resourceVersion: string } }; responseObject?: NativeSecret };

@@ -538,18 +538,31 @@ export function proveHistoricalBaseline(events: AuditEvent[], snapshot: Baseline
 		const matches = stagingRecords?.filter(record => record.auditId === event.auditID);
 		const records = matches?.[0]?.records;
 		const observed = records?.audit;
+		const authorization = records?.authorization;
 		const nativePayload = observed?.responseObject?.data.release;
 		assert(matches?.length === 1 && native && observed && native.verb === observed.verb &&
 			native.stage === observed.stage && native.responseStatus?.code === observed.responseStatus.code &&
 			native.requestURI === observed.requestURI && native.objectRef?.name === observed.objectRef.name &&
 			native.objectRef?.namespace === observed.objectRef.namespace && native.objectRef?.uid === observed.objectRef.uid &&
 			native.objectRef?.resourceVersion === observed.objectRef.resourceVersion &&
+			!native.impersonatedUser && authorization && native.user.username === authorization.actor &&
+			authorization.auditId === native.auditID && authorization.namespaceUid === records.targetNamespace.metadata.uid &&
+			authorization.resourceName === native.objectRef.name && authorization.verb === native.verb &&
+			native.authorization?.decision === "allow" && native.authorization.reason === authorization.reason &&
+			!!authorization.reason && baselineDigest(JSON.parse(records.planFile)) === authorization.planSha256 &&
+			Date.parse(authorization.approvedAt) < Date.parse(native.requestReceivedTimestamp) &&
+			Date.parse(native.stageTimestamp) <= Date.parse(authorization.expiresAt) &&
+			!new URL(native.requestURI, inClusterKubernetesServer).searchParams.has("dryRun") &&
 			(observed.verb === "delete" ? !!observed.requestObject?.preconditions &&
 				isDeepStrictEqual(native.stagingHistory?.preconditions, observed.requestObject.preconditions) :
 				typeof nativePayload === "string" && native.stagingHistory?.releaseSha256 === createHash("sha256").update(nativePayload).digest("hex") &&
 				native.objectResponse?.uid === observed.responseObject?.metadata.uid &&
 				native.objectResponse?.resourceVersion === observed.responseObject?.metadata.resourceVersion),
 			`staging history ${staging} approval, source continuity and adoption exclusion unproven`);
+		if (native.objectRef.name === snapshot.helm.name)
+			assert(records.sourceBefore?.metadata.uid === snapshot.helm.uid &&
+				records.sourceBefore.metadata.resourceVersion === snapshot.helm.version,
+				"staging history authoritative r176 is not the anchored Helm record");
 		verifyStagingHistoryChange(records, snapshot.historyNamespaceUid);
 		staged.set(event.auditID, records);
 	}

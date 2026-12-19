@@ -65,9 +65,11 @@ test("#5785 approved staging 161 delete, 170 update and 176 create bind their ow
 			});
 			const authoritative = make(
 				source,
-				"aaac0000-0000-4000-8000-000000000003",
-				"30",
-				"superseded",
+				revision === 176
+					? snapshot.helm.uid
+					: "aaac0000-0000-4000-8000-000000000003",
+				revision === 176 ? snapshot.helm.version : "30",
+				revision === 176 ? "deployed" : "superseded",
 				"authority",
 			);
 			const prior = make(
@@ -81,7 +83,7 @@ test("#5785 approved staging 161 delete, 170 update and 176 create bind their ow
 				target,
 				prior.metadata.uid,
 				"11",
-				"superseded",
+				authoritative.metadata.labels.status,
 				"staged-new",
 			);
 			const object = {
@@ -109,7 +111,10 @@ test("#5785 approved staging 161 delete, 170 update and 176 create bind their ow
 					{
 						revision,
 						action,
-						status: action === "retire" ? "deployed" : "superseded",
+						status:
+							action === "retire"
+								? "deployed"
+								: authoritative.metadata.labels.status,
 						...(action !== "create" && {
 							previous: {
 								uid: prior.metadata.uid,
@@ -122,7 +127,7 @@ test("#5785 approved staging 161 delete, 170 update and 176 create bind their ow
 						...(action !== "retire" && {
 							desired: {
 								sourceUid: authoritative.metadata.uid,
-								sourceResourceVersion: "30",
+								sourceResourceVersion: authoritative.metadata.resourceVersion,
 								sourcePayloadSha256: hash("authority"),
 								payloadSha256: hash("staged-new"),
 							},
@@ -139,6 +144,17 @@ test("#5785 approved staging 161 delete, 170 update and 176 create bind their ow
 			};
 			const input = {
 				planFile,
+				authorization: {
+					planSha256: approved.plan,
+					auditId: `event-staging-${revision}`,
+					actor: "synthetic-staging-administrator",
+					namespaceUid: targetUid,
+					resourceName: name,
+					verb,
+					reason: "RBAC: synthetic approved staging writer",
+					approvedAt: "2026-12-15T05:07:00Z",
+					expiresAt: "2026-12-15T05:09:00Z",
+				},
 				revision,
 				sourceNamespace: { metadata: { name: source, uid: sourceUid } },
 				targetNamespace: { metadata: { name: target, uid: targetUid } },
@@ -184,12 +200,16 @@ test("#5785 approved staging 161 delete, 170 update and 176 create bind their ow
 			Object.assign(observed.objectRef, input.audit.objectRef);
 			const native = parseProductionBaselineAuditEvent({
 				...observed,
+				annotations: {
+					"authorization.k8s.io/decision": "allow",
+					"authorization.k8s.io/reason": input.authorization.reason,
+				},
 				requestObject: input.audit.requestObject,
 				responseObject: input.audit.responseObject,
 			});
-			const prove = (records) =>
+			const prove = (records, event = native) =>
 				proveHistoricalBaseline(
-					[...evidence(), native],
+					[...evidence(), event],
 					snapshot,
 					sources,
 					gateBounds,
@@ -209,6 +229,34 @@ test("#5785 approved staging 161 delete, 170 update and 176 create bind their ow
 					() => prove(replaced),
 					/approval, source continuity and adoption exclusion/u,
 				);
+				assert.throws(
+					() =>
+						prove(input, { ...native, user: { username: "unrelated-actor" } }),
+					/staging history/u,
+				);
+				assert.throws(
+					() =>
+						prove(input, {
+							...native,
+							impersonatedUser: { username: native.user.username },
+						}),
+					/staging history/u,
+				);
+				if (revision === 176)
+					assert.throws(
+						() =>
+							prove({
+								...input,
+								sourceBefore: make(
+									source,
+									targetUid,
+									"30",
+									"superseded",
+									"authority",
+								),
+							}),
+						/authoritative r176/u,
+					);
 			} finally {
 				Object.assign(stagingRefreshApproval, saved);
 			}

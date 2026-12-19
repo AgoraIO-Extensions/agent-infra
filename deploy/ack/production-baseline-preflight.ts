@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { isDeepStrictEqual } from "node:util";
-import { historicalMeasurementAttempts, preflightResultByteLimit, type RecoveryPreflightStore } from "./preflight-attempts.ts";
+import { historicalMeasurementAttempts, measurementTupleKey, preflightResultByteLimit, productionMeasurementPrincipal,
+	type MeasurementTuple, type RecoveryPreflightStore } from "./preflight-attempts.ts";
 import { pack, type ResultSnapshot } from "./preflight-results.ts";
 import { baselineContent, type BaselineObject } from "./production-baseline-confirmation.ts";
 
@@ -25,28 +26,44 @@ export function verifyPreparedRecoveryResults(prepared: RecoveryPreflightStore, 
 
 export function verifyRecoveryMeasurementChanges(
 	prepared: RecoveryPreflightStore, current: RecoveryPreflightStore,
-	binding: { run: string; attempt: string; plan: string; keys: string[]; tool: unknown },
+	binding: { run: string; attempt: string; planSha256: string; measurementKeys: string[]; tool: unknown;
+		approvalRef: string | null; authorizationRevision: string },
+	adoptions?: Array<{ tuple: MeasurementTuple; attemptId: string }>,
 ) {
 	const { [ledger]: originalLedger, ...originalResults } = prepared.data;
 	const { [ledger]: currentLedger, ...currentResults } = current.data;
 	assert(current.metadata.uid === prepared.metadata.uid &&
 		isDeepStrictEqual(current.metadata.annotations, prepared.metadata.annotations) &&
 		isDeepStrictEqual(originalResults, currentResults), "recovery result store changed outside its measurement ledger");
-	if (isDeepStrictEqual(current, prepared)) return;
+	if (!adoptions && isDeepStrictEqual(current, prepared)) return;
 	const before = historicalMeasurementAttempts(originalLedger, binding.run, binding.attempt);
 	const after = historicalMeasurementAttempts(currentLedger, binding.run, binding.attempt);
 	assert(before.attempts.length === 0 && before.cutover && after.cutover && before.other === after.other &&
 		after.attempts.length > 0 && current.metadata.resourceVersion !== prepared.metadata.resourceVersion,
 		"recovery measurement ledger changed outside its own attempt");
 	const order = structuredClone(before.order);
+	const evidencePrefix = `run-${binding.run}-attempt-${binding.attempt}:`;
 	for (const entry of after.attempts) {
 		const previous = order[entry.key] ?? [];
-		assert(entry.index === previous.length && binding.keys.includes(entry.key) &&
-			entry.plan === binding.plan && isDeepStrictEqual(entry.tool, binding.tool) &&
+		const provenance = entry.binding;
+		assert(entry.index === previous.length && binding.measurementKeys.includes(entry.key) &&
+			entry.plan === binding.planSha256 && isDeepStrictEqual(entry.tool, binding.tool) &&
+			provenance.approvalRef === binding.approvalRef && provenance.principalRef === productionMeasurementPrincipal &&
+			provenance.authorizationRevision === binding.authorizationRevision &&
+			/^template-validation-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(provenance.validationId) &&
+			provenance.evidenceRef.startsWith(evidencePrefix) &&
+			/^(?:ack-preflight-|sandbox-preflight-)[a-z0-9-]+$/u.test(provenance.evidenceRef.slice(evidencePrefix.length)) &&
 			entry.withinCap && !entry.adoptedArchiveSha256, "recovery measurement was not appended by the protected Plan");
 		order[entry.key] = [...previous, entry.id];
 	}
 	assert(isDeepStrictEqual(order, after.order), "recovery measurement order changed");
+	if (adoptions) {
+		const selected = new Map(adoptions.map(({ tuple, attemptId }) => [measurementTupleKey(tuple), attemptId]));
+		assert(selected.size === adoptions.length && selected.size === binding.measurementKeys.length &&
+			binding.measurementKeys.every(key => after.attempts.some(entry => entry.key === key &&
+				entry.id === selected.get(key) && entry.terminal?.outcome === "passed")),
+			"recovery measurement adoption does not match every protected Plan key and passed attempt");
+	}
 }
 
 export function recoveryResultPatch(prepared: RecoveryPreflightStore, snapshot: ResultSnapshot, active: ResultSnapshot, marker: string) {

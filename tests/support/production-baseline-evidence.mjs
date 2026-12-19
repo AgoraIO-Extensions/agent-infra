@@ -291,6 +291,12 @@ const evidence = () =>
 				);
 				list.requestURI = `/api/v1/namespaces/${namespace}/secrets?labelSelector=agent-infra.agora.io%2Fdeploy-log%3Dtrue`;
 				delete list.objectRef.name;
+				list.logListExhausted = true;
+				list.responseObject = {
+					kind: "SecretList",
+					metadata: { resourceVersion: "200" },
+					items: [],
+				};
 				const fallback = audit(
 					run,
 					`acceptance-${run}-list-fallback`,
@@ -302,6 +308,8 @@ const evidence = () =>
 				fallback.requestURI =
 					"/api/v1/namespaces/agent-infra-deployer/secrets?labelSelector=agent-infra.agora.io%2Fdeploy-log%3Dtrue";
 				delete fallback.objectRef.name;
+				fallback.logListExhausted = true;
+				fallback.responseObject = list.responseObject;
 				return [save, list, fallback];
 			}),
 		)

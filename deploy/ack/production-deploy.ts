@@ -597,6 +597,7 @@ type Context = {
 	receipt: Receipt;
 	env: NodeJS.ProcessEnv;
 	artifactEnvironment?: NodeJS.ProcessEnv;
+	recoveryMeasurementProof?: RecoveryMeasurementProof;
 	helm: string;
 	source: string;
 	selectedRevision?: number;
@@ -2169,17 +2170,28 @@ function bindProductionMeasurement(context: Context, verified: Awaited<ReturnTyp
 	}
 
 	const file = join(context.work, "preflight-protection.json");
-	writeFileSync(file, JSON.stringify({
+	const proof = {
 		schemaVersion: 2, run: run.id, attempt: run.attempt, planSha256: planDigest,
 		approvalRef: plan.approval.required ? `approval-${run.id}-${run.attempt}` : null,
 		sourceCommit, tool: context.receipt.preflightTool,
-		measurementKeys: plan.preflightMeasurementKeys,
+		measurementKeys: plan.preflightMeasurementKeys!,
 		authorizationRevision: productionMeasurementAuthorizationRevision(identity.username, identity.groups ?? []),
-	}), { mode: 0o400, flag: "wx" });
+	};
+	writeFileSync(file, JSON.stringify(proof), { mode: 0o400, flag: "wx" });
+	if (context.inputs.baselineConfirmation) context.recoveryMeasurementProof = proof;
 	context.env.AGENT_INFRA_PREFLIGHT_PROTECTION_FILE = file;
 }
 
-async function completeProductionMeasurements(context: Context, snapshot: ResultSnapshot, active?: ResultSnapshot, recovery?: RecoveryPreflightStore) {
+type RecoveryMeasurementProof = Parameters<typeof verifyRecoveryMeasurementChanges>[2];
+
+function recoveryMeasurementProof(context: Context): RecoveryMeasurementProof {
+	const proof = context.recoveryMeasurementProof;
+	if (!proof || proof.approvalRef !== `approval-${proof.run}-${proof.attempt}`)
+		throw new DeployError("DEPLOY_PREFLIGHT_PROTECTION_UNAVAILABLE", "recovery lacks the verified protected Plan binding");
+	return proof;
+}
+
+async function completeProductionMeasurements(context: Context, snapshot: ResultSnapshot, active?: ResultSnapshot, recovery?: { prepared: RecoveryPreflightStore; current: RecoveryPreflightStore }) {
 	const directory = join(context.work, "preflight-adoptions");
 	const store = createPreflightAttemptStore(baselineKubectl(context));
 	const bindings = readdirSync(directory).map(name => {
@@ -2192,7 +2204,9 @@ async function completeProductionMeasurements(context: Context, snapshot: Result
 	});
 	try {
 		const run = context.receipt.run!;
-		return await store.completeMeasurements(bindings, snapshot, { run: run.id, attempt: run.attempt }, active, recovery);
+		if (recovery)
+			verifyRecoveryMeasurementChanges(recovery.prepared, recovery.current, recoveryMeasurementProof(context), bindings);
+		return await store.completeMeasurements(bindings, snapshot, { run: run.id, attempt: run.attempt }, active, recovery?.current);
 	} catch (error) {
 		appendFileSync(context.log, `\nPreflight result adoption: ${error instanceof Error ? error.message : "unknown"}\n`);
 		throw new DeployError("DEPLOY_PREFLIGHT_ADOPTION_UNCONFIRMED", "this run's measurements could not be confirmed in the result archive");
@@ -2532,11 +2546,7 @@ async function preparation(context: Context, renderedCandidate?: string) {
 			if (!isDeepStrictEqual(observed, committed ?? recovery))
 				throw new DeployError("DEPLOY_PREFLIGHT_STORE_INVALID", "the bound recovery results changed");
 		} else {
-			const run = context.receipt.run!;
-			verifyRecoveryMeasurementChanges(recovery!, observed, {
-				run: run.id, attempt: run.attempt, plan: context.env.PLANNED_ARTIFACT_DIGEST!.replace(/^sha256:/u, ""),
-				keys: context.receipt.preflightMeasurementKeys!, tool: context.receipt.preflightTool,
-			});
+			verifyRecoveryMeasurementChanges(recovery!, observed, recoveryMeasurementProof(context));
 		}
 		return observed;
 	};
@@ -2619,7 +2629,7 @@ async function preparation(context: Context, renderedCandidate?: string) {
 				const measured = context.receipt.preflight === "measured";
 				const observed = readRecoveryResults(measured);
 				if (measured) {
-					const adopted = await completeProductionMeasurements(context, snapshot, active, observed);
+					const adopted = await completeProductionMeasurements(context, snapshot, active, { prepared: recovery, current: observed });
 					committed = adopted && readRecoveryPreflightStore(adopted);
 				} else {
 					if (!isDeepStrictEqual(snapshot, active))

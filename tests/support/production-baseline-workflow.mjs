@@ -1206,14 +1206,23 @@ if (postClaimDrift) {
 						"49956777777",
 					);
 			}
+			if (postClaimDrift === "acceptance-log-dry-run")
+				observation.events.find(
+					(event) => event.auditID === "event-acceptance-49956852088-save",
+				).requestURI += "&dryRun=All";
+			if (postClaimDrift === "acceptance-log-page")
+				observation.events.find(
+					(event) => event.auditID === "event-acceptance-49956852088-list",
+				).requestURI += "&limit=1&continue=previous";
 			return observation;
 		},
 		readRedemptions() {
 			const records = common.readRedemptions();
 			acceptanceReads++;
 			if (postClaimDrift === "acceptance-before-claim" && acceptanceReads === 2)
-				records.acceptance[0].operations =
-					records.acceptance[0].operations.slice(1);
+				records.acceptance.at(-1).operations = records.acceptance
+					.at(-1)
+					.operations.slice(1);
 			if (postClaimDrift === "acceptance-after-claim" && claimed())
 				records.acceptance.at(-1).operations[0].completedAt =
 					"2026-12-17T07:00:00Z";
@@ -1224,6 +1233,39 @@ if (postClaimDrift) {
 						(operation) =>
 							operation.source === "worker" && operation.template === "claude",
 					).result = "failed";
+			const row = records.acceptance.at(-1);
+			const previous = records.acceptance.at(-2);
+			if (postClaimDrift === "acceptance-principal-stop-unknown") {
+				const unopened = records.acceptance[1];
+				delete unopened.principalBoundary;
+				unopened.requests = [
+					{
+						...row.requests[0],
+						run: unopened.run,
+						status: 403,
+						terminal: "rejected",
+						startedAt: "2026-12-15T04:24:17Z",
+						completedAt: "2026-12-15T04:24:18Z",
+						children: [],
+					},
+				];
+			}
+			if (postClaimDrift === "acceptance-four-202") {
+				previous.requests = previous.requests.filter((request) =>
+					["claude", "pi"].includes(request.template),
+				);
+				previous.operations = previous.operations.filter((operation) =>
+					["claude", "pi"].includes(operation.template),
+				);
+			}
+			if (postClaimDrift === "acceptance-cross-run-request")
+				row.requests[0].id = previous.requests[0].id;
+			if (postClaimDrift === "acceptance-cross-run-operation") {
+				row.operations[0].id = previous.operations[0].id;
+				row.requests[0].children[0] = row.operations[0].id;
+			}
+			if (postClaimDrift === "acceptance-claim-after-plan")
+				row.requests[0].completedAt = "2026-12-17T02:23:52Z";
 			return records;
 		},
 	});
@@ -1231,12 +1273,19 @@ if (postClaimDrift) {
 		applyAction,
 		postClaimDrift === "late-migration"
 			? /Job creation/u
-			: /changed after (?:consumption|initial confirmation)|native production Plan|production original artifact|independent post-Plan production Verify|audit source changed|consumption audit unavailable|downstream operation|protected log changed|audit identity conflicts|observed subjects or templates/u,
+			: /changed after (?:consumption|initial confirmation)|native production Plan|production original artifact|independent post-Plan production Verify|audit source changed|consumption audit unavailable|downstream operation|protected log changed|audit identity conflicts|observed subjects or templates|template request coverage|closed terminal outcome|unexplained protected mutation/u,
 	);
 	const stoppedBeforeClaim = [
 		"acceptance-before-claim",
 		"acceptance-audit-multivalue",
 		"acceptance-template-missing",
+		"acceptance-principal-stop-unknown",
+		"acceptance-four-202",
+		"acceptance-cross-run-request",
+		"acceptance-cross-run-operation",
+		"acceptance-claim-after-plan",
+		"acceptance-log-dry-run",
+		"acceptance-log-page",
 	].includes(postClaimDrift);
 	assert.equal(
 		apply.baselineConsumption?.state,

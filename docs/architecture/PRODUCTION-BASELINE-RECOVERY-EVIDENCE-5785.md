@@ -8,11 +8,19 @@
 
 | 验收 run | 回执 ZIP | 公开回执可确认 |
 | --- | --- | --- |
-| 49443420597/1 | 16834713022 | r176，accept 退出 1，0 个 subject，具名日志引用 |
-| 49462625882/1 | 16844185132 | r176，accept 退出 1，0 个 subject，具名日志引用 |
+| 49443420597/1 | 16834713022 | r176，accept 退出 1，0 个 subject，具名日志引用。原核验定位到创建任何 Agent 或 Task 前的主体检查 |
+| 49462625882/1 | 16844185132 | r176，accept 退出 1，0 个 subject，具名日志引用。原队列观察未能确定业务执行停止点 |
 | 49478174823/1 | 16850642032 | r176，accept 退出 1，1 个 subject，3 个模板通过，具名日志引用 |
-| 49699318331/1 | 16954734013 | r176，accept 退出 1，1 个 subject，2 个模板通过，具名日志引用 |
-| 49956852088/1 | 17072837575 | r176，accept 退出 1，Plan 作业 153982093415 执行，具名日志引用 |
+| 49699318331/1 | 16954734013 | r176，accept 退出 1，1 个 subject，Claude 和 Pi 通过。原核验逐项确认四模板均收到 HTTP 202 |
+| 49956852088/1 | 17072837575 | r176，accept 退出 1，Plan 作业 153982093415 执行，Claude 和 Pi 通过，具名日志引用。其余模板的受理与终态仍需各自原件 |
+
+49443420597/1 的受保护日志由原验收人核为
+`TASK_ACCEPTANCE_PROVISION_PRINCIPAL_UNVERIFIED`。其冻结执行器在两项只读主体检查任一失败时抛出该错误。
+原日志仍不能区分这两项，后续复查的 HTTP 401 属于后续请求。49462625882/1 只保留队列和公开回执核对，实际停止点、受理、事务、异步及裁剪影响待补证。49699318331/1 的四项受理分别绑定原 Session 和 Execution。其两笔失败的终态记录不能挪给新增验收。
+[49443420597 主体核对](https://github.com/AgoraIO-Extensions/agent-infra/issues/5637#issuecomment-7721976710) ·
+[冻结主体检查](https://github.com/AgoraIO-Extensions/agent-infra/blob/f3d5be717a693bfe8623683a2f55da77a1126c47/deploy/ack/task-acceptance-provision.ts#L108-L118) ·
+[49462625882 队列观察](https://github.com/AgoraIO-Extensions/agent-infra/issues/4630#issuecomment-7723489395) ·
+[49699318331 原受理核对](https://github.com/AgoraIO-Extensions/agent-infra/issues/4666#issuecomment-7733546240)
 
 49956852088/1 的 Plan 步骤为 2026-12-17 02:10:11–02:23:51 UTC，执行器为
 `a054697715152b0a82ff8ccac145ec3c497e8fec`。ZIP 的 SHA-256 为

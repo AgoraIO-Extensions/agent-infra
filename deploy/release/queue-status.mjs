@@ -242,7 +242,7 @@ function mainRuns(file, api) {
 	// Keep branch filtering local because GitHub caps filtered searches at 1,000 runs.
 	const pages = api(`actions/workflows/${file}/runs?per_page=100`, [
 		"--paginate", "--jq",
-		"{total_count, workflow_runs: [.workflow_runs[] | {id, head_branch, display_title, status, conclusion, created_at, run_started_at, updated_at, run_attempt}]} | tojson",
+		"{total_count, workflow_runs: [.workflow_runs[] | {id, head_branch, head_sha, display_title, status, conclusion, created_at, run_started_at, updated_at, run_attempt}]} | tojson",
 	]);
 	return completeListing(pages, "workflow_runs", "Deployment workflow run listing is incomplete")
 		.filter((run) => run.head_branch === "main");
