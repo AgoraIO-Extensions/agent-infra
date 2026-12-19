@@ -4,6 +4,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { patrol } from "../scripts/dev-agents/patrol.mjs";
 import {
+	addNotice,
 	consumeWake,
 	dropNotices,
 	finishWakeReview,
@@ -12,10 +13,12 @@ import {
 	startWakeReview,
 	takeNotices,
 	updateBlocker,
+	utcNow,
 } from "../scripts/dev-agents/state.mjs";
 import {
 	HOUR,
 	harness,
+	IDLER,
 	issue,
 	OTHER,
 	OWNER,
@@ -64,8 +67,233 @@ function setup(t) {
 		assert.ok(consumeWake(OWNER, message, { dir: run.dir, now: at(minutes) }));
 		return read(minutes);
 	};
-	return { ...run, world, own, register, read, readWake };
+	const resolveAs = (minutes, session, key = KEY) => {
+		run.env.CODEX_THREAD_ID = session;
+		try {
+			run.stateAt(at(minutes), "blocker", "update", key, "resolved");
+		} finally {
+			run.env.CODEX_THREAD_ID = "";
+		}
+	};
+	const addOtherWaiter = () => {
+		const number = ISSUE + 1;
+		world.sessions[OTHER] = { mtimeMs: NOW };
+		world.issues[number] = issue(OTHER);
+		own(0, number, OTHER);
+		openBlocker(KEY, {
+			agent: "main",
+			issue: number,
+			wait: "event",
+			conclusion: "等待样本",
+			dir: run.dir,
+			now: at(0),
+		});
+		return number;
+	};
+	return {
+		...run,
+		world,
+		own,
+		register,
+		read,
+		readWake,
+		resolveAs,
+		addOtherWaiter,
+	};
 }
+
+test("an event resolved during the patrol round only notifies its other waiter", async (t) => {
+	const run = setup(t);
+	run.addOtherWaiter();
+
+	const readIssues = run.github.issues;
+	run.github.issues = (...args) => {
+		run.github.issues = readIssues;
+		// The round has already read the sessions and the blocker.
+		run.resolveAs(1, OWNER);
+		return readIssues(...args);
+	};
+
+	const first = await run.round(at(2));
+	assert.deepEqual(first.errors, []);
+	assert.deepEqual(
+		run.notices(OTHER).map(({ key }) => key),
+		[`resolved-${KEY}`],
+	);
+	assert.equal(run.wakes(OTHER).length, 1);
+	assert.deepEqual(run.notices(OWNER), []);
+	assert.deepEqual(run.wakes(OWNER), []);
+	const repeated = await run.round(at(32));
+	assert.deepEqual(repeated.delivery.notices, []);
+	assert.deepEqual(repeated.wakes, []);
+	assert.equal(run.notices(OTHER).length, 1);
+	assert.deepEqual(run.notices(OWNER), []);
+
+	run.world.sessions[IDLER] = { mtimeMs: NOW };
+	run.world.issues[ISSUE] = issue(OWNER, IDLER);
+	run.own(33, ISSUE, IDLER, "--force");
+	await run.round(at(34));
+	assert.deepEqual(
+		run.notices(IDLER).map(({ key }) => key),
+		[`resolved-${KEY}`],
+	);
+	assert.equal(run.wakes(IDLER).length, 1);
+});
+
+test("an event resolution without the waiting owner's CLI identity still reaches them", async (t) => {
+	for (const [source, resolve] of [
+		["missing CLI identity", (run) => run.resolveAs(1, "")],
+		["invalid CLI identity", (run) => run.resolveAs(1, `${OWNER} `)],
+		["different CLI session", (run) => run.resolveAs(1, OTHER)],
+		[
+			"library under a Codex environment",
+			(run) => {
+				const previous = process.env.CODEX_THREAD_ID;
+				process.env.CODEX_THREAD_ID = OWNER;
+				try {
+					updateBlocker(KEY, { dir: run.dir, now: at(1), status: "resolved" });
+				} finally {
+					if (previous === undefined) delete process.env.CODEX_THREAD_ID;
+					else process.env.CODEX_THREAD_ID = previous;
+				}
+			},
+		],
+	]) {
+		await t.test(source, async (t) => {
+			const run = setup(t);
+			resolve(run);
+			await run.round(at(2));
+			assert.deepEqual(
+				run.notices(OWNER).map(({ key }) => key),
+				[`resolved-${KEY}`],
+			);
+			assert.equal(run.wakes(OWNER).length, 1);
+		});
+	}
+});
+
+test("reopening or resolving again without a CLI identity clears self-resolution", async (t) => {
+	for (const reopen of [false, true]) {
+		await t.test(reopen ? "reopened" : "resolved again", async (t) => {
+			const run = setup(t);
+			run.resolveAs(1, OWNER);
+			assert.deepEqual((await run.round(at(2))).delivery.notices, []);
+			if (reopen) run.register(100, 3);
+			updateBlocker(KEY, { dir: run.dir, now: at(4), status: "resolved" });
+			await run.round(at(5));
+			assert.deepEqual(
+				run.notices(OWNER).map(({ key }) => key),
+				[`resolved-${KEY}`],
+			);
+			assert.equal(run.wakes(OWNER).length, 1);
+		});
+	}
+});
+
+test("a reopened event resolved in the same second gets its own delivery", async (t) => {
+	const run = setup(t);
+	run.addOtherWaiter();
+	const recipients = (report) =>
+		report.delivery.notices.map(({ session }) => session).sort();
+
+	run.resolveAs(1, OWNER);
+	assert.deepEqual(recipients(await run.round(at(2))), [OTHER]);
+	assert.deepEqual(recipients(await run.round(at(3))), []);
+	assert.equal(run.notices(OTHER).length, 1);
+
+	run.register(100, 1, "再次等待样本");
+	updateBlocker(KEY, { dir: run.dir, now: at(1), status: "resolved" });
+	assert.deepEqual(recipients(await run.round(at(4))), [OWNER, OTHER]);
+	assert.deepEqual(recipients(await run.round(at(5))), []);
+	for (const session of [OWNER, OTHER]) {
+		const [notice, ...extra] = run.notices(session);
+		assert.match(notice.text, /再次等待样本/);
+		assert.deepEqual(extra, []);
+	}
+});
+
+test("old event resolution receipts still deduplicate and keep their unread notice", async (t) => {
+	const run = setup(t);
+	run.register(100);
+	await run.round(at(0));
+	// An earlier version had eventRegistration on the wait but used a
+	// session, key and timestamp receipt for its resolution.
+	const updatedAt = utcNow(at(1));
+	writeFileSync(
+		join(run.dir, "blockers", `${KEY}.json`),
+		JSON.stringify({ ...run.blocker(KEY), status: "resolved", updatedAt }),
+	);
+	writeFileSync(
+		join(run.dir, "patrol", "woken.json"),
+		JSON.stringify({ [`${OWNER}|${KEY}|${updatedAt}`]: utcNow(at(2)) }),
+	);
+	addNotice(
+		OWNER,
+		{
+			key: `resolved-${KEY}`,
+			state: "resolved",
+			text: "旧解除通知",
+			issues: [ISSUE],
+		},
+		{ dir: run.dir, now: at(2) },
+	);
+	const unread = run.notices(OWNER);
+	const report = await run.round(at(3));
+	assert.deepEqual(report.delivery.notices, []);
+	assert.deepEqual(report.wakes, []);
+	assert.deepEqual(run.notices(OWNER), unread);
+
+	run.register(100, 1, "新一轮");
+	updateBlocker(KEY, { dir: run.dir, now: at(1), status: "resolved" });
+	assert.deepEqual((await run.round(at(4))).wakes, [{ session: OWNER }]);
+	assert.match(run.notices(OWNER)[0].text, /新一轮/);
+});
+
+test("a long turn keeps an unread resolution transferred to the resolver and receives independent delivery", async (t) => {
+	const run = setup(t);
+	const otherIssue = run.addOtherWaiter();
+	let inTurn = true;
+	run.codex.inTurn = (path) => inTurn && path === `${OWNER}.jsonl`;
+	run.resolveAs(1, OWNER);
+	assert.deepEqual((await run.round(at(2))).wakes, [{ session: OTHER }]);
+	assert.deepEqual(run.notices(OWNER), []);
+
+	run.world.issues[otherIssue] = issue(OTHER, OWNER);
+	run.own(3, otherIssue, OWNER, "--force");
+	const transferred = run.notices(OWNER);
+	assert.deepEqual(
+		transferred.map(({ key, issues }) => [key, issues]),
+		[[`resolved-${KEY}`, [otherIssue]]],
+	);
+	for (const minutes of [33, 63]) {
+		const report = await run.round(at(minutes));
+		assert.deepEqual(report.delivery.notices, []);
+		assert.deepEqual(report.wakes, []);
+		assert.deepEqual(run.notices(OWNER), transferred);
+	}
+
+	openBlocker("independent-merge", {
+		agent: "main",
+		issue: ISSUE,
+		wait: "pr:57",
+		dir: run.dir,
+		now: at(64),
+	});
+	run.world.prs = {
+		57: { repository: {}, pullRequest: { number: 57, state: "MERGED" } },
+	};
+	inTurn = false;
+	const report = await run.round(at(65));
+	assert.deepEqual(report.errors, []);
+	assert.deepEqual(report.wakes, [{ session: OWNER }]);
+	assert.deepEqual(
+		run
+			.notices(OWNER)
+			.map(({ key }) => key)
+			.sort(),
+		[`resolved-${KEY}`, "resolved-independent-merge"],
+	);
+});
 
 test("patrol distinguishes its due event notice from actual receipt", async (t) => {
 	const run = setup(t);

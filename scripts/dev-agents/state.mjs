@@ -1137,6 +1137,7 @@ export function updateBlocker(
 		status,
 		conclusion,
 		resolutionEvent,
+		resolvedBySession,
 		expect,
 		failureAttempt,
 		expectRegistration,
@@ -1196,6 +1197,18 @@ export function updateBlocker(
 		)
 			return null;
 		delete record.resolutionEvent;
+		delete record.eventResolution;
+		if (
+			status === "resolved" &&
+			record.wait?.kind === "event" &&
+			!resolutionEvent
+		)
+			record.eventResolution = {
+				// Stamp new resolutions so older ones keep their original receipt IDs.
+				registration: record.eventRegistration,
+				...(typeof resolvedBySession === "string" &&
+					UUID.test(resolvedBySession) && { session: resolvedBySession }),
+			};
 		Object.assign(
 			record,
 			{ status, updatedAt: utcNow(now) },
@@ -3249,6 +3262,7 @@ export function main(argv = process.argv.slice(2), out = console.log) {
 			JSON.stringify(
 				updateBlocker(params[1], {
 					status: params[2],
+					resolvedBySession: process.env.CODEX_THREAD_ID,
 					conclusion,
 					failureAttempt,
 					expectRegistration,
