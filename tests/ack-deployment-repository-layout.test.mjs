@@ -101,3 +101,25 @@ test("deployment layout reports unreadable paths and links without inspecting th
 		". (unreadable)",
 	]);
 });
+
+test("deployment layout reports executables inside already flagged directories", (t) => {
+	const h = checkout(t);
+	h.create("agent-infra/templates/run.sh");
+	h.create("agent-infra/templates/subdir/run", 0o700);
+	h.create("agent-infra/environments/p6/run.sh");
+	h.create("agent-infra/environments/p6/subdir/run", 0o700);
+	h.create("outside-app/private.sh");
+	symlinkSync(
+		join(h.repo, "outside-app"),
+		join(h.repo, "agent-infra", "templates", "linked"),
+	);
+	assert.deepEqual(deploymentRepositoryLayout(h.repo), [
+		"agent-infra/environments/p6",
+		"agent-infra/environments/p6/run.sh",
+		"agent-infra/environments/p6/subdir/run",
+		"agent-infra/templates/",
+		"agent-infra/templates/linked",
+		"agent-infra/templates/run.sh",
+		"agent-infra/templates/subdir/run",
+	]);
+});

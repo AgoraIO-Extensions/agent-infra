@@ -347,3 +347,22 @@ test("discovery requires an explicit kubeconfig and exactly one namespace mode",
 		assert.equal(result.stdout, "");
 	}
 });
+
+test("managed discovery rejects an endpoint without a node name before opening its tunnel", (t) => {
+	const h = fixture(t);
+	const result = h.run({
+		slices: [
+			{
+				addressType: "IPv4",
+				endpoints: [
+					endpoint("z", "192.0.2.9"),
+					endpoint("a", "192.0.2.4", { nodeName: undefined }),
+				],
+			},
+		],
+	});
+	assert.equal(result.status, 1, result.stderr);
+	assert.match(result.stderr, /node-exporter Pod needs a node name/u);
+	assert.equal(result.stdout, "");
+	assert.deepEqual(h.closed(), ["closed pod/exporter-z"]);
+});

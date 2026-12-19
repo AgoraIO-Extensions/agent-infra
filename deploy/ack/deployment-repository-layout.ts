@@ -27,17 +27,17 @@ export function deploymentRepositoryLayout(root: string): string[] {
 	const visit = (parent: string) => {
 		for (const entry of entries(parent)) {
 			const path = `${parent}/${entry.name}`;
-			if (entry.isSymbolicLink() || (environments.has(path) && !entry.isDirectory())) {
-				outside.push(path);
+			const directory = entry.isDirectory();
+			const misplaced =
+				entry.isSymbolicLink() ||
+				(environments.has(path) && !directory) ||
+				(environments.has(parent) && !(directory && environment.test(entry.name)));
+			if (misplaced) outside.push(path);
+			if (directory) {
+				if (!misplaced && entry.name === "templates") outside.push(`${path}/`);
+				visit(path);
 			} else if (
-				environments.has(parent) &&
-				!(entry.isDirectory() && environment.test(entry.name))
-			) {
-				outside.push(path);
-			} else if (entry.isDirectory()) {
-				if (entry.name === "templates") outside.push(`${path}/`);
-				else visit(path);
-			} else if (
+				!misplaced &&
 				entry.isFile() &&
 				!directorySource.test(path) &&
 				!appConfigurationModule.test(path)

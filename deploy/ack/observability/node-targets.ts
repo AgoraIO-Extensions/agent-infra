@@ -4,7 +4,7 @@ import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
 
 type Endpoint = {
-	nodeName: string;
+	nodeName?: string;
 	addresses: string[];
 	conditions?: { ready?: boolean; terminating?: boolean };
 	targetRef?: { kind: string; namespace?: string; name: string };
@@ -121,8 +121,10 @@ async function managedTargets(kubeArgs: string[], namespace: string): Promise<No
 			}
 			const address = endpoint.addresses[0];
 			if (!address || !isIPv4(address)) throw new Error("node-exporter Pod needs an IPv4 address");
+			const name = endpoint.nodeName;
+			if (typeof name !== "string" || !name) throw new Error("node-exporter Pod needs a node name");
 			const certificate = await managedCertificate(kubeArgs, pod.name);
-			nodes.push({ name: endpoint.nodeName, address, ...certificate });
+			nodes.push({ name, address, ...certificate });
 		}
 	}
 	if (nodes.length === 0) throw new Error("no Ready IPv4 node-exporter targets");
