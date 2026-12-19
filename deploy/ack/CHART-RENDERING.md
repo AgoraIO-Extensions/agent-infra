@@ -44,10 +44,15 @@ run、attempt、来源和镜像清单、发布仓库前缀、所选 App 的 Work
 
 其他生产命令通过固定环境提交的 `deploy.sh` 消费生成层。新版 App 要求脚本头部声明
 `# agent-infra-production-values-contract: 1`。环境脚本缺少匹配的声明时，执行器以
-`DEPLOY_PRODUCTION_RENDER_CONTRACT_UNSUPPORTED` 结束。配对时执行器传入两个绝对路径
+`DEPLOY_PRODUCTION_RENDER_CONTRACT_UNSUPPORTED` 结束。配对时执行器显式传入
+`AGENT_INFRA_PRODUCTION_VALUES_CONTRACT=1` 和两个绝对路径
 `AGENT_INFRA_PRODUCTION_VALUES_FILE` 和 `AGENT_INFRA_PRODUCTION_MISSING_VALIDATIONS_FILE`。
-文件权限为 `0600`，仅在对应子进程运行期间可读。配对脚本应读取两份文件作为本次
-`values.json` 和 `missing-validations`，并按原顺序加载 Worker 覆盖层。文件缺失或读取失败应立即退出。
+执行器清除继承的三个变量。每次调用重新生成两份 `0600` 普通文件，存放在发布回执旁的同一个
+`production-render-*` 目录内，文件名分别为 `values.json` 和 `missing-validations`。缺项文件可为零字节。
+执行器从 Plan 固定的环境提交读取 `deploy.sh` blob，核对实际脚本的字节。环境提交或消费者发生变化时
+须重新生成 Plan。执行器在渲染前同时核对选定 App 的 chart、Worker 模块及当前 Worker 覆盖中的模块字节。
+配对脚本读取两份文件作为本次
+`values.json` 和 `missing-validations`，并按原顺序加载 Worker 覆盖层。文件缺失或读取失败立即退出。
 缺项仍交原模板安置检查，发布步骤仍读取本次生成层。历史 App 继续使用其兼容入口。
 现场切换和端到端结果由发布回执取证。
 

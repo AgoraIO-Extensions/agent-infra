@@ -471,10 +471,25 @@ test("selected preflight records one safe render failure for diff and deploy", (
 	);
 	write("release.json", selected);
 	const head = "b".repeat(40);
+	for (const directory of ["app/deploy/ack/chart", "chart"]) {
+		write(`${directory}/Chart.yaml`, "apiVersion: v2\nname: fixture\n");
+		write(`${directory}/files/template-publication.mjs`, "fixture-companion");
+	}
+	const overlay = join(root, "worker-overlay.json");
+	const approvedOverlay = {
+		configuration: {
+			worker: {
+				"template-publication.mjs":
+					Buffer.from("fixture-companion").toString("base64"),
+			},
+		},
+	};
+	write("worker-overlay.json", approvedOverlay);
 	const bin = join(root, "bin");
 	write(
 		"bin/git",
 		`#!/bin/sh
+[[ "$4" == status ]] && exit 0
 case "$3" in *app) printf '%s' '${sha}' ;; *) printf '%s' '${head}' ;; esac
 `,
 	);
@@ -521,6 +536,7 @@ esac
 				AGENT_INFRA_KUBECONFIG: join(root, "kubeconfig"),
 				AGENT_INFRA_CHART_DIR: join(root, "chart"),
 				AGENT_INFRA_RELEASE_FILE: join(root, "release.json"),
+				AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE: overlay,
 			},
 			selectedProductionRenderer: true,
 			selectedWorkerCompanion: Buffer.from("fixture-companion"),

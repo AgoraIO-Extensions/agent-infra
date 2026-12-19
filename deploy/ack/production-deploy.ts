@@ -615,6 +615,7 @@ type Context = {
 	selectedRelease?: DeploymentRelease;
 	selectedWorkerCompanion?: Buffer;
 	selectedProductionRenderer?: boolean;
+	selectedProductionConsumer?: string;
 	// null: the deployment repository supplies this release's bindings.
 	imageBindings?: NonNullable<Receipt["imageBindings"]> | null;
 	// null: this run appends no template release to the deployment repository's list.
@@ -684,6 +685,7 @@ function openStep(context: Context, name: string, args: string[], deferRecord = 
 	if (Object.hasOwn(deployStages, name)) startStage(context, name as StageName);
 	const root = join(context.helm, "agent-infra");
 	const mode = context.selectedProductionRenderer && productionValuesMode(args);
+	if (mode) requireSelectedProductionConsumer(context);
 	const productionValues = mode ? stageSelectedProductionValues(context, root, mode === "pending") : undefined;
 	const useArtifacts = (["gate", "deploy", "preflight", "preflight-retained"].includes(args[0]!) &&
 		context.env.AGENT_INFRA_ORDINARY_READBACK_ENTRY) ||
@@ -718,10 +720,13 @@ function openStep(context: Context, name: string, args: string[], deferRecord = 
 	const extraStdio = artifact === undefined ? [] : [artifact];
 	const env = productionValues ? {
 		...context.env,
+		AGENT_INFRA_RELEASE_FILE: realpathSync(context.env.AGENT_INFRA_RELEASE_FILE!),
+		AGENT_INFRA_PRODUCTION_VALUES_CONTRACT: "1",
 		AGENT_INFRA_PRODUCTION_VALUES_FILE: productionValues.generated,
 		AGENT_INFRA_PRODUCTION_MISSING_VALIDATIONS_FILE: productionValues.missing,
 	} : context.env;
-	return {command: join(root, "deploy.sh"), args: ["prod", ...args],
+	const entry = join(productionValues ? realpathSync(root) : root, "deploy.sh");
+	return {command: entry, args: ["prod", ...args],
 		options: {env, cwd: context.helm, input,
 			stdio: [input ? "pipe" : "ignore", fd, fd, ...extraStdio] as ["pipe" | "ignore", number, number, ...number[]]},
 		extraStdio, finish};
@@ -2050,6 +2055,16 @@ async function connect(context: Context): Promise<void> {
 				unsupported ? "the pinned deployment repository does not consume the selected App values contract" :
 					"cannot select the App chart's production values contract");
 		}
+		if (context.selectedProductionRenderer) {
+			try {
+				const consumer = capture(context, "git", ["--no-replace-objects", "-C", context.helm,
+					"show", `${context.receipt.helmCommit}:agent-infra/deploy.sh`], { secret: true });
+				context.selectedProductionConsumer = consumer;
+				requireSelectedProductionConsumer(context);
+			} catch {
+				throw changedProductionConsumer();
+			}
+		}
 		const path = "deploy/ack/chart/files/template-publication.mjs";
 		const git = (args: string[]) => capture(context, "git", ["--no-replace-objects", "-C", context.source, ...args]);
 		if (git(["ls-tree", checkoutSha, "--", path])) {
@@ -2327,6 +2342,48 @@ function redactEvaluationOutput(context: Context, content: string) {
 	return content;
 }
 
+function changedProductionConsumer() {
+	return new DeployError("DEPLOY_PRODUCTION_RENDER_ENVIRONMENT_CHANGED", "the values consumer differs from the pinned deployment commit");
+}
+
+function requireSelectedProductionConsumer(context: Context): void {
+	const entry = join(context.helm, "agent-infra", "deploy.sh");
+	try {
+		if (context.selectedProductionConsumer && lstatSync(entry).isFile() &&
+			readFileSync(entry, "utf8") === context.selectedProductionConsumer) return;
+	} catch { /* Do not disclose deployment file details. */ }
+	throw changedProductionConsumer();
+}
+
+function sameProductionChart(source: string, staged: string): boolean {
+	const sourceEntry = lstatSync(source);
+	const stagedEntry = lstatSync(staged);
+	if (sourceEntry.isFile() && stagedEntry.isFile()) return readFileSync(source).equals(readFileSync(staged));
+	if (!sourceEntry.isDirectory() || !stagedEntry.isDirectory()) return false;
+	const names = readdirSync(source).sort();
+	return isDeepStrictEqual(names, readdirSync(staged).sort()) &&
+		names.every(name => sameProductionChart(join(source, name), join(staged, name)));
+}
+
+function requireSelectedProductionApp(context: Context): void {
+	try {
+		const chart = context.env.AGENT_INFRA_CHART_DIR!;
+		const sourceChart = join(context.source, "deploy/ack/chart");
+		const worker = context.selectedWorkerCompanion;
+		requireAppSourceChart(context.source, "DEPLOY_PRODUCTION_RENDER_APP_CHANGED");
+		const changed = capture(context, "git", ["--no-replace-objects", "-C", context.source, "status",
+			"--porcelain", "--untracked-files=all", "--ignored=matching", "--", "deploy/ack/chart"], { secret: true }).trim();
+		if (changed || !worker?.length || !sameProductionChart(sourceChart, chart) ||
+			!readFileSync(join(sourceChart, "files/template-publication.mjs")).equals(worker)) throw new Error();
+		const overlay = context.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE!;
+		if (dirname(overlay) !== context.work || !lstatSync(overlay).isFile()) throw new Error();
+		if (JSON.parse(readFileSync(overlay, "utf8")).configuration?.worker?.["template-publication.mjs"] !== worker.toString("base64"))
+			throw new Error();
+	} catch {
+		throw new DeployError("DEPLOY_PRODUCTION_RENDER_APP_CHANGED", "the App chart or Worker companion differs from the selected source");
+	}
+}
+
 function stageSelectedProductionValues(context: Context, root: string, pending: boolean) {
 	const release = context.selectedRelease!;
 	const head = (root: string) => capture(context, "git", ["--no-replace-objects", "-C", root, "rev-parse", "HEAD"], { secret: true }).trim();
@@ -2335,6 +2392,7 @@ function stageSelectedProductionValues(context: Context, root: string, pending: 
 			throw new DeployError("DEPLOY_PRODUCTION_RENDER_ENVIRONMENT_CHANGED", "the production render environment differs from the selected commit");
 		if (head(context.source) !== release.source.sha || !context.selectedWorkerCompanion?.length)
 			throw new DeployError("DEPLOY_PRODUCTION_RENDER_APP_CHANGED", "the App checkout or Worker companion differs from the selected source");
+		requireSelectedProductionApp(context);
 	};
 	validateSelection();
 	try {
@@ -2344,7 +2402,7 @@ function stageSelectedProductionValues(context: Context, root: string, pending: 
 		throw new DeployError("DEPLOY_PRODUCTION_RENDER_RELEASE_CHANGED", "the release receipt differs from the selected publication");
 	}
 
-	const directory = mkdtempSync(join(context.work, "production-render-"));
+	const directory = mkdtempSync(join(realpathSync(context.work), "production-render-"));
 	const generated = join(directory, "values.json");
 	const missing = join(directory, "missing-validations");
 	const cleanup = () => rmSync(directory, { recursive: true, force: true });
@@ -3814,6 +3872,7 @@ export async function main(phase: string, env: NodeJS.ProcessEnv = process.env, 
 	delete context.env.AGENT_INFRA_PUBLICATION_DEPLOYMENT;
 	delete context.env.AGENT_INFRA_EVALUATION_RENDERER_MODULE;
 	delete context.env.AGENT_INFRA_PRODUCTION_PENDING_RENDER;
+	delete context.env.AGENT_INFRA_PRODUCTION_VALUES_CONTRACT;
 	delete context.env.AGENT_INFRA_PRODUCTION_VALUES_FILE;
 	delete context.env.AGENT_INFRA_PRODUCTION_MISSING_VALIDATIONS_FILE;
 	delete context.env.AGENT_INFRA_ORDINARY_READBACK_ENTRY;

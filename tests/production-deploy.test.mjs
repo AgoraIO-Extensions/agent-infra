@@ -1313,6 +1313,12 @@ if (process.argv[2] && process.argv[2] !== "-") writeFileSync(process.argv[2], "
 		recursive: true,
 	});
 	const appChart = join(appAck, "chart", "Chart.yaml");
+	if (appSource.productionRenderer) {
+		writeFileSync(
+			join(appAck, "chart/files/template-publication.mjs"),
+			"export const appPublication = true;\n",
+		);
+	}
 	if (!appSource.productionRenderer) {
 		writeFileSync(
 			appChart,
@@ -2157,8 +2163,13 @@ case "$1" in
           if [[ "$3" == *source ]]; then echo ${sourceSha}; else current_main; fi
         else echo ${executorTree}; fi ;;
         cat-file) [[ "\${LEGACY_PREFLIGHT_APP:-}" != 1 ]] ;;
+        status) if [[ "\${TEST_RENDER_CHART_DRIFT:-}" == 1 ]]; then printf '%s' ' M deploy/ack/chart/Chart.yaml'; fi ;;
         ls-tree) if [[ "\${TEST_APP_COMPANION_MISSING:-}" != 1 ]]; then echo tracked; fi ;;
-        show) [[ "$5" == "${sourceSha}:deploy/ack/chart/files/template-publication.mjs" ]] || exit 5
+        show) if [[ "$3" == */helm && "$5" == *:agent-infra/deploy.sh ]]; then
+                if [[ "\${TEST_RENDER_CONSUMER_DRIFT:-}" == 1 ]]; then printf '%s' 'unexpected fixture consumer'; else cat ${JSON.stringify(join(fixture, "agent-infra/deploy.sh"))}; fi
+                exit 0
+              fi
+              [[ "$5" == "${sourceSha}:deploy/ack/chart/files/template-publication.mjs" ]] || exit 5
               if [[ "\${TEST_APP_COMPANION_EMPTY:-}" == 1 ]]; then exit 0; fi
               printf '${templatePublication === true ? "export const appPublication = true;\\nexport const deploymentDerivedBindings = true;\\n" : "export const appPublication = true;\\n"}' ;;
         *) exit 5 ;;
@@ -13824,7 +13835,16 @@ test("#5045 production Plan passes the public selected render to cache and prefl
 		`#!/usr/bin/env bash
 # agent-infra-production-values-contract: 1
 if [[ "$2" == diff ]]; then
+  [[ "$AGENT_INFRA_PRODUCTION_VALUES_CONTRACT" == 1 ]] || exit 96
+  executor_dir=$(cd "$(dirname "$0")/../.." && pwd -P)
+  [[ "$AGENT_INFRA_RELEASE_FILE" == "$executor_dir/release.json" ]] || exit 96
+  [[ "$AGENT_INFRA_PRODUCTION_VALUES_FILE" == "$executor_dir"/production-render-??????/values.json ]] || exit 96
   [[ -f "$AGENT_INFRA_PRODUCTION_VALUES_FILE" && -f "$AGENT_INFRA_PRODUCTION_MISSING_VALIDATIONS_FILE" ]] || exit 96
+  [[ "$(dirname "$AGENT_INFRA_PRODUCTION_VALUES_FILE")" == "$(dirname "$AGENT_INFRA_PRODUCTION_MISSING_VALIDATIONS_FILE")" ]] || exit 96
+  node -e 'const fs = require("node:fs"); for (const file of process.argv.slice(1)) {
+    const info = fs.lstatSync(file);
+    if (!info.isFile() || (info.mode & 0o777) !== 0o600) process.exit(96);
+  }' "$AGENT_INFRA_PRODUCTION_VALUES_FILE" "$AGENT_INFRA_PRODUCTION_MISSING_VALIDATIONS_FILE"
   cp "$AGENT_INFRA_PRODUCTION_VALUES_FILE" ${JSON.stringify(join(h.root, "paired-diff-values.json"))}
   cp "$AGENT_INFRA_PRODUCTION_MISSING_VALIDATIONS_FILE" ${JSON.stringify(join(h.root, "paired-diff-missing"))}
 fi
@@ -13845,9 +13865,30 @@ fi
 		copyFileSync(process.argv[3], ${JSON.stringify(rendered)});
 	`,
 	);
-	// A selected render must reach the existing Registry gate and never invoke the private renderer.
+	const injected = {
+		DEPLOY_COMMAND: "deploy",
+		AGENT_INFRA_PRODUCTION_VALUES_CONTRACT: "2",
+		AGENT_INFRA_PRODUCTION_VALUES_FILE: join(h.root, "unapproved-values"),
+		AGENT_INFRA_PRODUCTION_MISSING_VALIDATIONS_FILE: join(
+			h.root,
+			"unapproved-missing",
+		),
+	};
 	assert.equal(
-		h.run("plan", { DEPLOY_COMMAND: "deploy" }),
+		h.run("plan", { ...injected, TEST_RENDER_CONSUMER_DRIFT: "1" }),
+		1,
+	);
+	assert.match(
+		h.receipt().error,
+		/^DEPLOY_PRODUCTION_RENDER_ENVIRONMENT_CHANGED:/u,
+	);
+	assert.deepEqual(h.executorCalls(), []);
+	assert.equal(h.run("plan", { ...injected, TEST_RENDER_CHART_DRIFT: "1" }), 1);
+	assert.match(h.receipt().error, /^DEPLOY_PRODUCTION_RENDER_APP_CHANGED:/u);
+	assert.deepEqual(h.executorCalls(), []);
+	// A selected render must reach the Registry gate, then pass only executor-owned files.
+	assert.equal(
+		h.run("plan", injected),
 		0,
 		h.stderr() +
 			(existsSync(join(h.root, "public-helm-lint"))
