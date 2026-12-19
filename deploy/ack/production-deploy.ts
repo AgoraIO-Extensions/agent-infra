@@ -618,7 +618,7 @@ type Context = {
 	selectedWorkerCompanion?: Buffer;
 	selectedProductionRenderer?: boolean;
 	selectedProductionConsumer?: string;
-	productionRenderInputs?: { fixed: string; measured: string; overlays: Map<string, string> };
+	productionRenderInputs?: { fixed: string; measured: string; materializedFixed?: string; overlays: Map<string, string> };
 	// null: the deployment repository supplies this release's bindings.
 	imageBindings?: NonNullable<Receipt["imageBindings"]> | null;
 	// null: this run appends no template release to the deployment repository's list.
@@ -2390,7 +2390,7 @@ function productionRenderInputsChanged() {
 }
 
 // Bind the approved filesystem inputs before calling the registry, Helm, or the private consumer.
-function productionRenderInputDigest(context: Context, measurements = false) {
+function productionRenderInputDigest(context: Context, measurements = false, materialize?: ReturnType<typeof baselineFiles>) {
 	try {
 		const root = realpathSync(join(context.helm, "agent-infra"));
 		const secret = ".secrets/prod";
@@ -2418,7 +2418,15 @@ function productionRenderInputDigest(context: Context, measurements = false) {
 			const resolved = relative(root, target);
 			if (!resolved || resolved === ".." || resolved.startsWith("../") || isAbsolute(resolved) ||
 				!lstatSync(target).isFile() || (link && productionValuesLayers.includes(name))) throw new Error();
-			digest.update(JSON.stringify([name, link, resolved, productionRenderSha(readFileSync(target))]));
+			const bytes = readFileSync(target);
+			const secretPath = relative(secret, name);
+			const baselineBytes = materialize?.[secretPath];
+			if (baselineBytes !== undefined) {
+				if (bytes.toString("base64") !== baselineBytes || materialize?.[relative(secret, resolved)] !== baselineBytes)
+					throw new Error();
+				// Secret baseline writes the verified bytes into their original managed path.
+				digest.update(JSON.stringify([name, undefined, name, productionRenderSha(bytes)]));
+			} else digest.update(JSON.stringify([name, link, resolved, productionRenderSha(bytes)]));
 		};
 		for (const path of measurements ? measured : [...productionValuesLayers, "environments/prod", secret, "releases"]) visit(path);
 		return digest.digest("hex");
@@ -2440,9 +2448,27 @@ function sealProductionRenderInputs(context: Context) {
 
 function requireProductionRenderInputs(context: Context, measurementsMayChange = false) {
 	const sealed = context.productionRenderInputs;
-	if (sealed && (sealed.fixed !== productionRenderInputDigest(context) ||
+	if (sealed && ((sealed.materializedFixed ?? sealed.fixed) !== productionRenderInputDigest(context) ||
 		(!measurementsMayChange && sealed.measured !== productionRenderInputDigest(context, true))))
 		throw productionRenderInputsChanged();
+}
+
+function prepareProductionBaselineMaterialization(context: Context, root: string) {
+	const sealed = context.productionRenderInputs;
+	if (!sealed) return;
+	if (sealed.materializedFixed !== undefined) throw productionRenderInputsChanged();
+	requireSelectedProductionWriteInputs(context);
+	const approved = baselineFiles(root);
+	const fixed = productionRenderInputDigest(context, false, approved);
+	const measured = productionRenderInputDigest(context, true, approved);
+	requireSelectedProductionWriteInputs(context);
+	return () => {
+		if (!context.receipt.secretBaseline?.readbackVerified || fixed !== productionRenderInputDigest(context) ||
+			measured !== productionRenderInputDigest(context, true)) throw productionRenderInputsChanged();
+		sealed.materializedFixed = fixed;
+		sealed.measured = measured;
+		requireSelectedProductionWriteInputs(context);
+	};
 }
 
 function adoptProductionMeasurementInputs(context: Context) {
@@ -3771,15 +3797,22 @@ async function apply(context: Context): Promise<void> {
 				}
 			};
 			startStage(context, "Secret baseline");
+			const baselineRoot = join(context.helm, "agent-infra", ".secrets", "prod");
+			const acceptMaterialization = prepareProductionBaselineMaterialization(context, baselineRoot);
 			const writeBaseline = baselineKubectl(context);
 			let baselineSyncResponse: BaselineObject | undefined;
-			const baseline = syncSecretBaseline(join(context.helm, "agent-infra", ".secrets", "prod"), secretNamespace,
+			const baseline = syncSecretBaseline(baselineRoot, secretNamespace,
 				(args, input) => {
-					if (!consumedBaseline || args[0] !== "apply") return writeBaseline(args, input);
+					if (!consumedBaseline || args[0] !== "apply") {
+						const result = writeBaseline(args, input);
+						requireSelectedProductionWriteInputs(context);
+						return result;
+					}
 					const planned = JSON.parse(input!);
 					if (planned.metadata?.resourceVersion !== consumedBaseline.version ||
 						!isDeepStrictEqual(liveBaselineObject(context), consumedBaseline))
 						throw new DeployError("DEPLOY_BASELINE_CONFIRMATION_UNAVAILABLE", "the consumed object drifted before baseline synchronization");
+					requireSelectedProductionWriteInputs(context);
 					const raw = writeBaseline([...args, "-o", "json"], input);
 					const written = baselineObject(JSON.parse(raw));
 					if (written.uid !== consumedBaseline.uid || written.marker !== consumedBaseline.marker ||
@@ -3795,6 +3828,7 @@ async function apply(context: Context): Promise<void> {
 					effects.secretBaseline = "unknown";
 				},
 				(receipt) => { context.receipt.secretBaseline = receipt; });
+			acceptMaterialization?.();
 			if (consumedBaseline) {
 				baseline.confirm();
 				const current = liveBaselineObject(context);

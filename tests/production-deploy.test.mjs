@@ -13,6 +13,7 @@ import {
 	copyFileSync,
 	cpSync,
 	existsSync,
+	lstatSync,
 	mkdirSync,
 	mkdtempSync,
 	readdirSync,
@@ -14081,6 +14082,133 @@ fi
 			assert.equal(existsSync(output), false);
 			assert.equal(writes(), before);
 		}
+	}
+});
+
+test("#5045 production Apply admits only the baseline's verified alias materialization", async (t) => {
+	for (const drift of ["none", "outside", "content", "source", "premature"]) {
+		await t.test(drift, (subtest) => {
+			const h = harness({
+				liveVersion: "v1.2.3",
+				appSource: { productionRenderer: true },
+			});
+			subtest.after(h.cleanup);
+			const privateRoot = join(h.root, "fixture/agent-infra");
+			const lane = join(privateRoot, "environments/prod/lane.json");
+			const save = (file, value) => writeFileSync(file, JSON.stringify(value));
+			save(lane, {
+				...JSON.parse(readFileSync(lane, "utf8")),
+				cluster: { kubeSystemUid: "test-cluster" },
+				images: {
+					pullPrefix: "registry.invalid/prod",
+					pullSecret: "fixture-pull",
+				},
+			});
+			save(join(h.baseline, "material/installation.json"), {
+				installationId: "33333333-3333-4333-8333-333333333333",
+				namespaceUid: "11111111-1111-4111-8111-111111111111",
+			});
+			copyFileSync(
+				join(h.baseline, "material/key"),
+				join(h.baseline, "material/alternate"),
+			);
+			save(join(privateRoot, "values-prod.yaml"), productionChartValues());
+			const scopedApi = join(
+				h.baseline,
+				"release-config",
+				defaultSourceSha,
+				"api",
+			);
+			mkdirSync(scopedApi, { recursive: true });
+			save(join(scopedApi, "template-validation-codex.json"), {
+				fixture: "selected",
+			});
+			writeFileSync(
+				join(privateRoot, "scripts/standard-template-registry-gate.mjs"),
+				"// isolated Registry fixture\n",
+			);
+			const deployment = join(privateRoot, "deploy.sh");
+			const entry = readFileSync(deployment, "utf8").replace(
+				"#!/usr/bin/env bash\n",
+				() => `#!/usr/bin/env bash
+# agent-infra-production-values-contract: 1 verified-copy
+if [[ "$AGENT_INFRA_PRODUCTION_PHASE" == apply && "$2" == gate ]]; then
+  root=$(dirname "$0")
+  secret="$root/.secrets/prod"
+  alias="$secret/config/api/key"
+  case "$TEST_5045_ALIAS_DRIFT" in
+    outside) ln -s material/key "$secret/unlisted-alias" ;;
+    content) printf 'changed' > "$secret/material/key" ;;
+    source) rm "$alias"; ln -s ../../material/alternate "$alias" ;;
+    premature) cp "$alias" "$alias.copy"; rm "$alias"; mv "$alias.copy" "$alias" ;;
+  esac
+fi
+`,
+			);
+			writeFileSync(deployment, entry);
+			assert(lstatSync(join(h.baseline, "config/api/key")).isSymbolicLink());
+			assert.equal(
+				h.run("plan", { DEPLOY_COMMAND: "deploy" }),
+				0,
+				h.receipt().error,
+			);
+			const plan = Object.fromEntries(
+				h
+					.output()
+					.trim()
+					.split("\n")
+					.map((line) => line.split("=")),
+			);
+			const k = h.kubeCalls().length;
+			const status = h.run("apply", {
+				...deployApply,
+				...h.uploadAdministratorPlan(),
+				PLANNED_RELEASE: plan.release_identity,
+				APPROVAL_RESULT: "success",
+				PLANNED_REASONS: plan.approval_reasons,
+				TEST_5045_ALIAS_DRIFT: drift,
+			});
+			const receipt = h.receipt();
+			const writes = h.kubeCalls().slice(k);
+			if (drift === "none") {
+				assert.equal(status, 0, receipt.error);
+				assert(receipt.secretBaseline?.readbackVerified);
+				const alias = join(
+					h.root,
+					"temp/deploy-executor/helm/agent-infra/.secrets/prod/config/api/key",
+				);
+				assert(lstatSync(alias).isFile());
+				assert.deepEqual(
+					readFileSync(alias),
+					readFileSync(join(h.baseline, "material/key")),
+				);
+				assert.equal(
+					h.run("plan", { DEPLOY_COMMAND: "verify", CHECK_ADOPTED_KEY: "1" }),
+					0,
+					h.receipt().error,
+				);
+				assert(h.calls().includes("deploy.sh prod verify"));
+			} else {
+				assert.equal(status, 1, receipt.error);
+				assert.match(
+					receipt.error,
+					/^DEPLOY_PRODUCTION_RENDER_INPUTS_CHANGED:/u,
+				);
+				assert.doesNotMatch(
+					writes,
+					/--field-manager=secret-baseline|patch secret production-preflight-results|(?:create|patch|delete) [^\n]*imagecache/iu,
+				);
+				assert(
+					!h
+						.calls()
+						.some((call) =>
+							/^deploy\.sh prod (?:deploy|preflight|preflight-retained)(?: |$)/u.test(
+								call,
+							),
+						),
+				);
+			}
+		});
 	}
 });
 
