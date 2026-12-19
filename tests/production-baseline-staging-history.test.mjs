@@ -35,6 +35,28 @@ const remove = (fixture, id) => {
 
 const cases = [
 	[
+		"empty batch proof",
+		(fixture) => {
+			fixture.records = [];
+		},
+		/native batch and kept records unavailable/u,
+	],
+	[
+		"foreign Secret in target inventory",
+		(fixture) => {
+			const list = event(fixture, fixture.records.inventories.target[0]);
+			const metadata = list.responseObject.items[0].metadata;
+			list.responseObject.items.push({
+				metadata: {
+					...metadata,
+					name: "unexpected",
+					uid: "eeca0847-c0eb-4d96-b36e-c97afd273639",
+				},
+			});
+		},
+		/complete Secret inventory/u,
+	],
+	[
 		"entire native batch missing",
 		(fixture) => {
 			fixture.events = [];

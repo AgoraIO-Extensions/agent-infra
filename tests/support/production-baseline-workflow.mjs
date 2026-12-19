@@ -1379,7 +1379,7 @@ if (postClaimDrift) {
 			const records = common.readRedemptions();
 			acceptanceReads++;
 			if (postClaimDrift === "staging-entire-batch-missing")
-				delete records.staging;
+				records.staging = [];
 			if (postClaimDrift === "acceptance-before-claim" && acceptanceReads === 2)
 				records.acceptance.at(-1).operations = records.acceptance
 					.at(-1)

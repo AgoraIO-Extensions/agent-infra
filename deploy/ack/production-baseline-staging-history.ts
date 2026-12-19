@@ -67,6 +67,10 @@ export function proveStagingHistory(events: AuditEvent[], writes: AuditEvent[], 
 	source: { namespace: string; uid: string; helm: { uid: string; version: string } },
 	workloadMutations: AuditEvent[], from: string, through: string) {
 	const approved = stagingRefreshApproval;
+	assert(records && typeof records.planFile === "string" && records.namespaces && records.inventories &&
+		Array.isArray(records.readbacks) && Array.isArray(records.authorizations) &&
+		Array.isArray(records.workloadsBefore) && Array.isArray(records.workloadsAfter) &&
+		records.authoritativeNamespace, "staging history native batch and kept records unavailable");
 	const plan = JSON.parse(records.planFile) as { target: { release: string; workloadNamespace: string; historyNamespace: string };
 		targetUid: string; actions: Action[]; objects: StagingWorkload[] };
 	assert(hash(records.planFile) === approved.file && hash(JSON.stringify(plan)) === approved.plan &&
@@ -121,7 +125,8 @@ export function proveStagingHistory(events: AuditEvent[], writes: AuditEvent[], 
 			[...path.searchParams.keys()].every(key => key === "limit") &&
 			path.searchParams.getAll("limit").length <= 1 &&
 			(!path.searchParams.has("limit") || /^[1-9][0-9]*$/u.test(path.searchParams.get("limit")!)) && data &&
-			isDeepStrictEqual(data.objects.map(([name]) => name).filter(name => /^sh\.helm\.release\.v1\.agent-infra\.v[0-9]+$/u.test(name)),
+			isDeepStrictEqual(data.objects.map(([name]) => name).filter(name => ns === namespace ||
+				/^sh\.helm\.release\.v1\.agent-infra\.v[0-9]+$/u.test(name)),
 				expected.map(revision => releaseName + revision)),
 			"staging history complete Secret inventory unavailable");
 		return { event, data };
