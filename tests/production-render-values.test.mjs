@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
+	chmodSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
@@ -12,6 +13,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { preflightManifest } from "../deploy/ack/production-deploy.ts";
 import { renderSelectedProductionValues } from "../deploy/ack/production-render-values.ts";
 import { productionChartValues } from "./fixtures/ack-chart-values.ts";
 
@@ -445,6 +447,111 @@ test("selected production bindings cannot fall back to historical root bindings"
 			}),
 		/^Error: PRODUCTION_RENDER_SELECTED_BINDINGS_MISSING$/u,
 	);
+});
+
+test("selected preflight records one safe render failure for diff and deploy", (t) => {
+	const { input, root, write, secrets } = fixture(t);
+	writeRoleModules(write, secrets, true);
+	write("environments/prod/lane.json", {
+		namespace,
+		cluster: { kubeSystemUid: "fixture-cluster" },
+		images: { pullPrefix, pullSecret: "fixture-pull" },
+	});
+	write(`${secrets}/material/installation.json`, {
+		installationId: "fixture-installation",
+		namespaceUid: "fixture-namespace",
+	});
+	const privateRoot = join(root, "agent-infra");
+	symlinkSync(root, privateRoot);
+	const selected = JSON.parse(
+		JSON.stringify(input.release).replaceAll(
+			publishedPrefix,
+			"ghcr.io/agoraio-extensions/agent-infra",
+		),
+	);
+	write("release.json", selected);
+	const head = "b".repeat(40);
+	const bin = join(root, "bin");
+	write(
+		"bin/git",
+		`#!/bin/sh
+case "$3" in *app) printf '%s' '${sha}' ;; *) printf '%s' '${head}' ;; esac
+`,
+	);
+	write(
+		"bin/kubectl",
+		`#!/bin/sh
+case "$*" in
+ *"kube-system"*) printf '%s' fixture-cluster ;;
+ *"get namespace agent-infra"*) printf '%s' '{"metadata":{"uid":"fixture-namespace","labels":{"agent-infra.agora.io/environment":"prod","agent-infra.agora.io/bootstrap-id":"fixture-installation"}}}' ;;
+ *"version"*) printf '%s' '{"serverVersion":{"gitVersion":"v1.36.1"}}' ;;
+ *) exit 1 ;;
+esac
+`,
+	);
+	write(
+		"bin/helm",
+		"#!/bin/sh\nprintf '%s\\n' 'CHART_LINT_FAILED: private-marker.example' >&2\nexit 1\n",
+	);
+	for (const name of ["git", "kubectl", "helm"])
+		chmodSync(join(bin, name), 0o700);
+	const useRetained = () =>
+		write("environments/prod/lane.json", {
+			namespace,
+			cluster: { kubeSystemUid: "fixture-cluster" },
+			images: {
+				pullPrefix,
+				pullSecret: "fixture-pull",
+				retainedTemplateReleases: ["fixture-retained"],
+			},
+		});
+	const diagnose = (command, code) => {
+		const receipt = { helmCommit: head, steps: [] };
+		const context = {
+			diagnostics: { enabled: command === "deploy" },
+			inputs: { command },
+			receipt,
+			helm: root,
+			source: join(root, "app"),
+			work: root,
+			log: join(root, "log"),
+			lane: { release: namespace, namespace, helmHistoryNamespace: namespace },
+			env: {
+				PATH: `${bin}:${process.env.PATH}`,
+				AGENT_INFRA_KUBECONFIG: join(root, "kubeconfig"),
+				AGENT_INFRA_CHART_DIR: join(root, "chart"),
+				AGENT_INFRA_RELEASE_FILE: join(root, "release.json"),
+			},
+			selectedProductionRenderer: true,
+			selectedWorkerCompanion: Buffer.from("fixture-companion"),
+			selectedRelease: selected,
+		};
+		assert.throws(() =>
+			preflightManifest(context, join(root, "rendered.yaml")),
+		);
+		assert.deepEqual(
+			receipt.steps.map(({ name, exitCode, stageCode, errorCodes }) => ({
+				name,
+				exitCode,
+				stageCode,
+				errorCodes,
+			})),
+			[
+				{
+					name: "preflight-manifest",
+					exitCode: 1,
+					stageCode: "DEPLOY_STAGE_RENDER",
+					errorCodes: [code],
+				},
+			],
+		);
+		assert(!JSON.stringify(receipt).includes("private-marker.example"));
+	};
+	for (const command of ["diff", "deploy"])
+		diagnose(command, "CACHE_GROUP_LIMIT_EXCEEDED");
+	useRetained();
+	for (const command of ["diff", "deploy"])
+		diagnose(command, "CHART_LINT_FAILED");
 });
 
 test("production file aliases stay inside their own material and directory source trees", (t) => {

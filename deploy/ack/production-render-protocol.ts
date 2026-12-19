@@ -9,10 +9,13 @@ function field(value: unknown, key: string): unknown {
 export function selectProductionValuesProtocol(chart: string, parseChart: (chart: string) => unknown,
 	readConsumer: () => string): "1" | undefined {
 	// Historical charts can select their original route before the executor has loaded YAML.
-	if (!chart.includes(appDeclaration)) return;
+	const literal = chart.includes(appDeclaration);
+	// A double-quoted key can encode any character through YAML escapes.
+	if (!literal && !chart.includes("\\")) return;
 	const invalid = () => new Error("DEPLOY_PRODUCTION_RENDER_CONTRACT_INVALID");
 	let annotation: unknown;
 	try { annotation = field(field(parseChart(chart), "annotations"), appDeclaration); } catch { throw invalid(); }
+	if (annotation === undefined && !literal) return;
 	if (annotation !== "1") throw invalid();
 
 	const unsupported = () => new Error("DEPLOY_PRODUCTION_RENDER_CONTRACT_UNSUPPORTED");

@@ -2419,7 +2419,7 @@ function renderSelectedProductionPreflight(context: Context, root: string, manif
 	}
 }
 
-function preflightManifest(context: Context, manifest: string): void {
+export function preflightManifest(context: Context, manifest: string): void {
 	startStage(context, "preflight-manifest");
 	const laneRoot = join(context.helm, "agent-infra");
 	if (context.inputs.command === "verify" || context.inputs.resume) {
@@ -2430,8 +2430,19 @@ function preflightManifest(context: Context, manifest: string): void {
 		writeFileSync(manifest, typeof staged === "string" && staged ? deployed.replaceAll(staged, "[redacted]") : deployed,
 			{ mode: 0o600 });
 	} else if (context.selectedProductionRenderer) {
-		renderSelectedProductionPreflight(context, laneRoot, manifest);
-		offlineCheck(context, "render", "image-bindings", "cache-groups");
+		const renderContext: Context = context.diagnostics.enabled ? context : { ...context, diagnostics: { enabled: true } };
+		startStage(renderContext, "preflight-manifest");
+		const stage = renderContext.diagnostics.stage!;
+		try {
+			renderSelectedProductionPreflight(renderContext, laneRoot, manifest);
+			offlineCheck(context, "render", "image-bindings", "cache-groups");
+		} catch (error) {
+			if (!context.receipt.steps.slice(stage.firstStep).some(step => step.stageCode === stage.code)) {
+				const code = error instanceof DeployError ? error.code : "DEPLOY_PRODUCTION_RENDER_VALUES_INVALID";
+				recordStep(renderContext, stage.name, 1, stage.started, code);
+			}
+			throw error;
+		}
 	} else if (context.evaluationInput) {
 		// Use a real POSIX pipe so the private entry can redirect to /dev/stdout.
 		const output = capture(context, "/bin/bash", ["-o", "pipefail", "-c", '"$1" prod preflight-manifest /dev/stdout | cat',

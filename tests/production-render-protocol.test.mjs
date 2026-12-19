@@ -67,6 +67,7 @@ test("a production App that selects v1 requires an unambiguous capability in the
 		() =>
 			selectProductionValuesProtocol(
 				modern.replace('"1"', '"2"'),
+				parse,
 				() => consumer,
 			),
 		/^Error: DEPLOY_PRODUCTION_RENDER_CONTRACT_INVALID$/u,
@@ -76,6 +77,23 @@ test("a production App that selects v1 requires an unambiguous capability in the
 			selectProductionValuesProtocol(modern + modern, parse, () => consumer),
 		/^Error: DEPLOY_PRODUCTION_RENDER_CONTRACT_INVALID$/u,
 	);
+});
+
+test("quoted Helm annotations select the same contract when the key uses YAML escapes", () => {
+	for (const escaped of [String.raw`\u002f`, String.raw`\x2f`]) {
+		const chart = modern.replace(
+			"agent-infra.agora.io/production-values-renderer:",
+			`"agent-infra.agora.io${escaped}production-values-renderer":`,
+		);
+		assert.equal(
+			selectProductionValuesProtocol(chart, parse, () => consumer),
+			"1",
+		);
+		assert.throws(
+			() => selectProductionValuesProtocol(chart, parse, () => "#!/bin/bash\n"),
+			/^Error: DEPLOY_PRODUCTION_RENDER_CONTRACT_UNSUPPORTED$/u,
+		);
+	}
 });
 
 test("descriptions and script bodies cannot claim the production render capability", () => {

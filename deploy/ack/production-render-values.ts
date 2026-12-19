@@ -197,13 +197,15 @@ export function renderSelectedProductionValues(input: ProductionValuesInputs, op
 	};
 	const releaseDirectory = join(secrets, "release-config", source);
 	const releaseScoped = read.entry(releaseDirectory);
+	const selectedBindings = join(releaseDirectory, "image-bindings.json");
+	let selectedBytes: Buffer | undefined;
 	if (options.requireReleaseBindings) {
-		if (!releaseScoped || !read.entry(join(releaseDirectory, "image-bindings.json")))
+		if (!releaseScoped || !read.entry(selectedBindings))
 			throw new Error("PRODUCTION_RENDER_SELECTED_BINDINGS_MISSING");
-		read.bytes(join(releaseDirectory, "image-bindings.json"));
+		selectedBytes = read.bytes(selectedBindings);
 	}
 	const readBindings: ReadProductionBindings = () => releaseScoped
-		? { bytes: read.bytes(join(releaseDirectory, "image-bindings.json")), releaseScoped }
+		? { bytes: selectedBytes ??= read.bytes(selectedBindings), releaseScoped }
 		: { bytes: read.bytes(join(secrets, "image-bindings.json")), releaseScoped, legacyRegistry: input.legacyRegistry };
 	const missing: string[] = [];
 	const configuration = { api: {}, worker: {} } as Record<Role, Record<string, string>> & { operations?: Record<string, string> };
