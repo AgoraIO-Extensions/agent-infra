@@ -638,6 +638,7 @@ function harness({
 	statusCluster = { kubeSystemUid: "test-cluster" },
 	ordinaryReadback = false,
 	adoptionReadback = false,
+	verifyInstallation = false,
 	baselineFixture = false,
 	installed = true,
 	contract = true,
@@ -745,6 +746,9 @@ function harness({
 		join(temp, "executor-commit.json"),
 		JSON.stringify({ sha: executorSha, tree: { sha: executorTree } }),
 	);
+	const liveClusterUid = adoptionReadback
+		? "22222222-2222-4222-8222-222222222222"
+		: "test-cluster";
 	mkdirSync(join(fixture, "agent-infra", "environments", "prod"), {
 		recursive: true,
 	});
@@ -756,7 +760,9 @@ function harness({
 			helmHistoryNamespace,
 			...(ordinaryReadback && { ordinaryProductionReadback: 1 }),
 			source: { sha: sourceSha },
-			cluster: statusCluster,
+			cluster: adoptionReadback
+				? { kubeSystemUid: liveClusterUid }
+				: statusCluster,
 			...(formalHelm && {
 				cluster: { kubeSystemUid: "test-cluster" },
 				images: { pullPrefix: "registry.invalid/test" },
@@ -775,6 +781,16 @@ function harness({
 	const baseline = join(fixture, "agent-infra/.secrets/prod");
 	mkdirSync(join(baseline, "material"), { recursive: true });
 	writeFileSync(join(baseline, "material/key"), syntheticSecret);
+	if (verifyInstallation)
+		writeFileSync(
+			join(baseline, "material/installation.json"),
+			JSON.stringify({
+				installationId: appSource.productionRenderer
+					? "33333333-3333-4333-8333-333333333333"
+					: "fixture",
+				namespaceUid: "11111111-1111-4111-8111-111111111111",
+			}),
+		);
 	writeFileSync(join(baseline, "secrets.json"), materialManifest);
 	mkdirSync(join(baseline, "config/api"), { recursive: true });
 	symlinkSync("../../material/key", join(baseline, "config/api/key"));
@@ -923,7 +939,31 @@ function harness({
 	writeFileSync(
 		join(lane, "scripts", "template-preflight.mjs"),
 		`
-import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { appendFileSync, existsSync, fstatSync, readFileSync, writeFileSync } from "node:fs";
+const args = process.argv.slice(2);
+if (args.includes("--verify-live")) {
+  const [envFlag, environment, operation, renderedFlag, manifest, capacityFlag, capacity] = args;
+  if (envFlag !== "--env" || environment !== "prod" || operation !== "--verify-live" ||
+      renderedFlag !== "--rendered" || !readFileSync(manifest, "utf8") ||
+      (capacityFlag && capacityFlag !== "--ordinary-readback-input")) process.exit(7);
+  const inheritedArtifact = (() => { try { return fstatSync(3).isFile(); } catch { return false; } })();
+  if (inheritedArtifact || process.env.ACTIONS_RUNTIME_TOKEN) process.exit(8);
+  appendFileSync(${JSON.stringify(join(root, "verify-reads"))}, "capacity" + (capacity ? " scoped" : "") + "\\n");
+  if (process.env.CHECK_ADOPTED_KEY === "1") {
+    const key = readFileSync(new URL("../.secrets/prod/material/key", import.meta.url));
+    if (createHash("sha256").update(key).digest("hex") !== ${JSON.stringify(createHash("sha256").update(syntheticSecret).digest("hex"))} ||
+      existsSync(new URL("../.secrets/prod/material/checkout-only", import.meta.url))) process.exit(9);
+  }
+  if (process.env.LOSE_HISTORY_AFTER_VERIFY === "1" || process.env.LOSE_FINAL_HISTORY === "1")
+    writeFileSync(process.env.RUNNER_TEMP + "/verify-failed", "");
+  if (process.env.VERIFY_FAILURE === "capacity" || process.env.LOSE_FINAL_HISTORY === "1") {
+    console.error("PREFLIGHT_CAPACITY_WORKER_FIXTURE: private-verify-fixture.invalid");
+    process.exit(19);
+  }
+  if (capacity) writeFileSync(capacity, JSON.stringify({ policy: {}, profiles: [] }));
+  process.exit(0);
+}
 const files = ${JSON.stringify(files)};
 if (process.env.FAIL_CACHE_STATUS === "yes") process.exit(8);
 if (process.env.REQUIRE_RETAINED_SDK_ORIGINALS === "1" &&
@@ -1716,6 +1756,8 @@ process.stdout.write(fields.map(field => {
 	writeFileSync(logState, logStorage ? "ready" : "absent");
 	const logCalls = join(root, "log-calls");
 	writeFileSync(logCalls, "");
+	const verifyReads = join(root, "verify-reads");
+	writeFileSync(verifyReads, "");
 	const statusReads = join(root, "status-reads");
 	writeFileSync(statusReads, "");
 	const kubeCalls = join(root, "kube-calls");
@@ -1727,6 +1769,28 @@ process.stdout.write(fields.map(field => {
 		);
 		chmodSync(join(bin, name), 0o755);
 	};
+	if (ordinaryReadback)
+		stub(
+			"node",
+			`
+if [[ "$1" == */ordinary-production-readback.ts && "$2" == verify ]]; then
+  [[ "$5" == */ordinary-capacity.json && -s "$3" && -s "$5" ]] || exit 18
+  echo "worker proof $4" >> ${JSON.stringify(verifyReads)}
+  if [[ "$VERIFY_CHECK_ARTIFACT" == 1 ]]; then
+    ${JSON.stringify(process.execPath)} -e 'const fs=require("node:fs"),info=fs.fstatSync(3); if (info.nlink!==0 || !info.isFile() ||
+      JSON.parse(fs.readFileSync(3)).ACTIONS_RUNTIME_TOKEN!=="synthetic-verify-artifact" || process.env.ACTIONS_RUNTIME_TOKEN) process.exit(1);' || exit 20
+  fi
+  if [[ "$CHECK_CLEAN_ORDINARY_VERIFY" == 1 ]]; then
+    ${JSON.stringify(process.execPath)} --input-type=module -e 'import {pathToFileURL} from "node:url"; await import(pathToFileURL(process.argv[1]));' "$GITHUB_WORKSPACE/deploy/ack/ordinary-production-readback.ts" || exit 19
+  fi
+  if [[ "$OMIT_ORDINARY_READBACK_PROOF" != 1 ]]; then
+    printf '{"revision":%s,"readyWorkers":2}' "$4" > "$AGENT_INFRA_ORDINARY_READBACK_VERIFY_OUTPUT"
+  fi
+  exit 0
+fi
+exec ${JSON.stringify(process.execPath)} "$@"
+`,
+		);
 	stub(
 		"kubectl",
 		`echo "$*" >> ${JSON.stringify(kubeCalls)}
@@ -1741,7 +1805,7 @@ if [[ "$1" == --kubeconfig && ( "$*" == *"get namespace kube-system"* || "$*" ==
       case "$STATUS_FAILURE" in
         uid-read) printf '%s' 'test-cluster'; statusFailure ;;
         uid-mismatch) echo status-other-cluster ;;
-        *) printf '%s' 'test-cluster' ;;
+        *) printf '%s' '${liveClusterUid}' ;;
       esac ;;
     "--request-timeout=30s -n agent-infra get pods -o wide")
       [[ "$STATUS_FAILURE" != pods ]] || statusFailure
@@ -1749,6 +1813,20 @@ if [[ "$1" == --kubeconfig && ( "$*" == *"get namespace kube-system"* || "$*" ==
     *) exit 7 ;;
   esac
   exit 0
+fi
+if [[ "$1" == --kubeconfig && "$DEPLOY_COMMAND" == verify ]]; then
+  [[ "$2" == "$KUBECONFIG" ]] || exit 7
+  shift 2
+  identity=$(node -e 'const c=JSON.parse(require("node:fs").readFileSync(process.env.KUBECONFIG,"utf8")); console.log(c.users[0].user.as ?? "direct-oidc")')
+  echo "kubectl $identity $*" >> ${JSON.stringify(verifyReads)}
+  if [[ "$*" == *"get namespace kube-system"* ]]; then
+    if [[ "$VERIFY_FAILURE" == uid-mismatch ]]; then echo wrong-cluster; exit 0; fi
+    if [[ "$VERIFY_FAILURE" == uid-exit ]]; then printf '%s' test-cluster; exit 7; fi
+    if [[ "$VERIFY_FAILURE" == uid-empty ]]; then exit 0; fi
+  fi
+  if [[ "$*" == *"get namespace agent-infra -o json"* && "$VERIFY_FAILURE" == namespace ]]; then
+    echo '{"metadata":{"uid":"private-namespace-uid"}}'; exit 0
+  fi
 fi
 if [[ "$1 $2 $3 $4" == "--request-timeout=30s -n agent-infra get" ]]; then
   resource="$5"
@@ -1789,7 +1867,7 @@ case "$*" in
     if [[ "$CACHE_INVENTORY_UNREADABLE" == 1 ]]; then echo rejected-private-registry-host >&2; exit 8; fi
     cat ${JSON.stringify(cacheInventory)} ;;
   *"get validatingadmissionpolicy agent-infra-session-image-cache --ignore-not-found"*) ;;
-  *"get namespace kube-system"*) printf '%s' '${adoptionReadback ? "22222222-2222-4222-8222-222222222222" : "test-cluster"}' ;;
+  *"get namespace kube-system"*) printf '%s' '${liveClusterUid}' ;;
   *"get secret sh.helm.release.v1.agent-infra.v112"*)
     if [[ "${adoptionReadback}" != true ]]; then exit 1; fi
     printf '%s\\t%s\\t%s\\t%s\\t%s' helm.sh/release.v1 33333333-3333-4333-8333-333333333333 12345 2026-12-16T12:00:01.000Z deployed ;;
@@ -2102,6 +2180,15 @@ if [[ "$1" == --kubeconfig && "$3" == history && "$DEPLOY_COMMAND" == status ]];
   if [[ "$STATUS_FAILURE" == revision-moved && "$*" != *"-o json"* ]]; then touch ${JSON.stringify(join(root, "revision-moved"))}; fi
   exit 0
 fi
+if [[ "$1" == --kubeconfig && "$DEPLOY_COMMAND" == verify ]]; then
+  [[ "$2" == "$KUBECONFIG" ]] || exit 7
+  shift 2
+  echo "helm $*" >> ${JSON.stringify(verifyReads)}
+  if [[ "$1" == history && "$*" == *"--max 10"* && "$VERIFY_FAILURE" == dedicated-history ]]; then
+    printf '%s' '[{"revision":"112","status":"deployed"}]'; exit 0
+  fi
+  if [[ "$1 $2" == "get manifest" && "$VERIFY_FAILURE" == deployed-manifest ]]; then exit 18; fi
+fi
 [[ " $* " == *" -n \${EXPECT_HISTORY_NAMESPACE:-agent-infra} "* ]] || exit 1
 if [[ "$1" == "history" && ( "$LOSE_FINAL_HISTORY" == "1" || "$LOSE_HISTORY_AFTER_VERIFY" == "1" ) && -f "$RUNNER_TEMP/verify-failed" ]]; then exit 1; fi
 if [[ "$1" == "list" ]]; then printf '%s' '${JSON.stringify(installed ? [{ name: "agent-infra" }] : [])}'; exit 0; fi
@@ -2118,7 +2205,14 @@ if [[ "$1" == history && "${Boolean(rollbackHistory)}" == true ]]; then
 fi
 if [[ "$1" == get && "${Boolean(rollbackHistory)}" == true ]]; then
   operation="$2"
-  while [[ "$1" != "--revision" ]]; do shift; done
+  if [[ "$*" != *"--revision"* && "$operation" == manifest ]]; then
+    set -- --revision ${storedHistory?.findLast((row) => row.status === "deployed")?.revision ?? 112}
+    if [[ -f ${JSON.stringify(restored)} || -f ${JSON.stringify(candidateAdopted)} ]]; then
+      set -- --revision ${restoredRevision}
+    fi
+  else
+    while [[ "$1" != "--revision" ]]; do shift; done
+  fi
   if [[ -f ${JSON.stringify(candidateAdopted)} && "$2" == ${restoredRevision} ]]; then
     if [[ "$operation" == manifest ]]; then cat ${JSON.stringify(renderedHistory)}; else
       node -e 'const fs=require("node:fs");const [v,r,a]=process.argv.slice(1).map(file=>fs.readFileSync(file,"utf8"));console.log(JSON.stringify({...JSON.parse(v),deploymentRelease:JSON.parse(r),deploymentPreflightResults:a}));' ${JSON.stringify(join(root, "candidate-values.json"))} ${JSON.stringify(join(root, "applied-release.json"))} ${JSON.stringify(join(root, "current-archive"))}
@@ -2427,8 +2521,12 @@ esac`,
 				!extra.PLANNED_ARTIFACT_ID
 					? preflightPlan(extra)
 					: {};
-			const result = spawnSync(process.execPath, [executable, phase], {
-				env: env({ ...nativePlan, ...extra }),
+			const entry =
+				extra?.VERIFY_CHECK_ARTIFACT === "1"
+					? join(dirname(deployScript), "production-action/run.mjs")
+					: executable;
+			const result = spawnSync(process.execPath, [entry, phase], {
+				env: env({ ...nativePlan, ...extra, INPUT_PHASE: phase }),
 				encoding: "utf8",
 			});
 			stdout = result.stdout;
@@ -2467,6 +2565,8 @@ esac`,
 					return { command, sha, workspace, chart };
 				}),
 		kubeCalls: () => readFileSync(kubeCalls, "utf8"),
+		verifyReads: () =>
+			readFileSync(verifyReads, "utf8").trim().split("\n").filter(Boolean),
 		statusReads: () =>
 			readFileSync(statusReads, "utf8").trim().split("\n").filter(Boolean),
 		resultSecret: () =>
@@ -2581,6 +2681,7 @@ async function protectHistoricalBaselineThroughCli(t, options = {}) {
 		retainBoth: false,
 	});
 	const h = harness({
+		verifyInstallation: true,
 		baselineFixture: true,
 		acceptance: !options.sameSource,
 		logStorage: true,
@@ -2677,7 +2778,7 @@ exec ${JSON.stringify(join(bin, "git-normal"))} "$@"
 		join(bin, "kubectl"),
 		`#!/bin/bash
 case "$*" in
-*"get namespace agent-infra -o json") echo '{"metadata":{"name":"agent-infra","uid":"11111111-1111-4111-8111-111111111111","labels":{"agent-infra.agora.io/bootstrap-id":"fixture"}}}' ;;
+*"get namespace agent-infra -o json") echo '{"metadata":{"name":"agent-infra","uid":"11111111-1111-4111-8111-111111111111","labels":{"agent-infra.agora.io/environment":"prod","agent-infra.agora.io/bootstrap-id":"fixture"}}}' ;;
 *"get secret sh.helm.release.v1.agent-infra.v176"*)
   if [[ "$*" == *jsonpath* ]]; then
     printf '%s\\t%s\\t%s\\t%s\\t%s' helm.sh/release.v1 33333333-3333-4333-8333-333333333333 12345 2026-12-14T17:20:01Z deployed
@@ -4100,7 +4201,11 @@ test("#5536 the dedicated identity stops ordinary gate and Verify before an old 
 
 test("#5536 real production CLI requires the scoped bridge for gate and independent Verify", (t) => {
 	for (const command of ["deploy", "verify"]) {
-		const h = harness({ ordinaryReadback: true, logStorage: true });
+		const h = harness({
+			verifyInstallation: command === "verify",
+			ordinaryReadback: true,
+			logStorage: true,
+		});
 		t.after(h.cleanup);
 		const env = {
 			DEPLOY_COMMAND: command,
@@ -4175,6 +4280,7 @@ test("failed Apply and Verify produce evidence consumed by the production releas
 	});
 	const old = release(from, "v1.2.2", 123);
 	const h = harness({
+		verifyInstallation: true,
 		acceptance: true,
 		liveVersion: old.version,
 		selectedRelease: old,
@@ -4371,8 +4477,159 @@ test("#4630 a migrated release deploys and verifies its configured Helm history"
 	assert.doesNotMatch(h.kubeCalls(), /-n agent-infra-helm-history\b/u);
 });
 
+test("#5067 independent Verify uses the pinned reads under both production identities", (t) => {
+	for (const [identity, history] of [
+		["", "agent-infra"],
+		["service-account", dedicatedHistory],
+	]) {
+		const scoped = identity === "service-account";
+		const h = harness({
+			verifyInstallation: true,
+			helmHistoryNamespace: history,
+			ordinaryReadback: scoped,
+			logStorage: scoped,
+		});
+		t.after(h.cleanup);
+		assert.equal(
+			h.run("plan", {
+				DEPLOY_COMMAND: "verify",
+				PRODUCTION_DEPLOY_IDENTITY: identity,
+				EXPECT_HISTORY_NAMESPACE: history,
+				...(scoped && {
+					VERIFY_CHECK_ARTIFACT: "1",
+					ACTIONS_RESULTS_URL: "https://example.test/results",
+					ACTIONS_RUNTIME_TOKEN: "synthetic-verify-artifact",
+				}),
+			}),
+			0,
+			h.receipt().error,
+		);
+		assert.deepEqual(h.calls(), []);
+		assert.equal(h.receipt().revisionBefore, 112);
+		assert.equal(h.receipt().helmCommit, helmSha);
+		assert.equal(h.receipt().sourceSha, sourceSha);
+		assert.equal(
+			h.receipt().steps.find((step) => step.name === "verify")?.exitCode,
+			0,
+		);
+		const kube = scoped
+			? "system:serviceaccount:agent-infra-deployer:production-deployer"
+			: "direct-oidc";
+		assert.deepEqual(h.verifyReads(), [
+			`kubectl ${kube} --request-timeout=30s get namespace kube-system -o jsonpath={.metadata.uid}`,
+			...(scoped
+				? [`helm history agent-infra -n ${history} --max 10 -o json`]
+				: []),
+			`kubectl ${kube} --request-timeout=30s get namespace agent-infra -o json`,
+			...(scoped
+				? [`helm history agent-infra -n ${history} --max 1 -o json`]
+				: []),
+			`helm get manifest agent-infra -n ${history}${scoped ? " --revision 112" : ""}`,
+			scoped ? "capacity scoped" : "capacity",
+			...(scoped ? ["worker proof 112"] : []),
+		]);
+		assert.doesNotMatch(
+			h.kubeCalls(),
+			/(?:^| )exec |patch secret production-|create .*pod/u,
+		);
+	}
+});
+
+test("#5067 independent Verify leaves empty UIDs to the existing capacity prerequisites", (t) => {
+	const h = harness({
+		verifyInstallation: true,
+		statusCluster: { kubeSystemUid: "" },
+	});
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "verify", VERIFY_FAILURE: "uid-empty" }),
+		0,
+		h.receipt().error,
+	);
+	assert.equal(h.verifyReads().at(-1), "capacity");
+	assert.deepEqual(h.calls(), []);
+});
+
+test("#5067 independent Verify stops on a failed UID read even when stdout matches", (t) => {
+	for (const [identity, history] of [
+		["", "agent-infra"],
+		["service-account", dedicatedHistory],
+	]) {
+		const scoped = identity === "service-account";
+		const h = harness({
+			helmHistoryNamespace: history,
+			ordinaryReadback: scoped,
+			logStorage: scoped,
+		});
+		t.after(h.cleanup);
+		assert.equal(
+			h.run("plan", {
+				DEPLOY_COMMAND: "verify",
+				PRODUCTION_DEPLOY_IDENTITY: identity,
+				EXPECT_HISTORY_NAMESPACE: history,
+				VERIFY_FAILURE: "uid-exit",
+			}),
+			1,
+		);
+		assert.match(h.receipt().error, /^DEPLOY_STEP_FAILED: verify failed/u);
+		assert.equal(
+			h.receipt().steps.find((step) => step.name === "verify")?.exitCode,
+			2,
+		);
+		assert.equal(h.verifyReads().length, 1);
+		assert.match(h.verifyReads()[0], /get namespace kube-system -o jsonpath=/u);
+		assert.deepEqual(h.calls(), []);
+	}
+});
+
+test("#5067 independent Verify stops at the failing read and protects private output", (t) => {
+	for (const [failure, reads] of [
+		["uid-mismatch", 1],
+		["dedicated-history", 2],
+		["namespace", 3],
+		["deployed-manifest", 5],
+		["capacity", 6],
+	]) {
+		const h = harness({
+			verifyInstallation: true,
+			helmHistoryNamespace: dedicatedHistory,
+			ordinaryReadback: true,
+			logStorage: true,
+		});
+		t.after(h.cleanup);
+		assert.equal(
+			h.run("plan", {
+				DEPLOY_COMMAND: "verify",
+				PRODUCTION_DEPLOY_IDENTITY: "service-account",
+				EXPECT_HISTORY_NAMESPACE: dedicatedHistory,
+				VERIFY_FAILURE: failure,
+			}),
+			1,
+			failure,
+		);
+		assert.match(h.receipt().error, /^DEPLOY_STEP_FAILED: verify failed/u);
+		assert.equal(h.verifyReads().length, reads);
+		assert.deepEqual(h.calls(), []);
+		assert.doesNotMatch(
+			statusPublicOutput(h),
+			/private-verify-fixture|private-namespace-uid/u,
+		);
+		assert.doesNotMatch(
+			h.kubeCalls(),
+			/(?:^| )exec |patch secret production-|create .*pod/u,
+		);
+		if (failure === "capacity") {
+			const failed = h.receipt().steps.find((step) => step.name === "verify");
+			assert.deepEqual(failed.errorCodes, [
+				"PREFLIGHT_CAPACITY_WORKER_FIXTURE",
+			]);
+			assert.match(archivedLog(h), /private-verify-fixture\.invalid/u);
+		}
+	}
+});
+
 test("#4630 verification keeps the current history location when restoring old environment inputs", (t) => {
-	const h = harness({ acceptance: true });
+	const h = harness({ verifyInstallation: true, acceptance: true });
 	t.after(h.cleanup);
 	assert.equal(h.run("apply", deployApply), 0, h.receipt().error);
 	const file = join(h.baseline, "../../environments/prod/lane.json");
@@ -4396,6 +4653,7 @@ test("#4630 verification keeps the current history location when restoring old e
 
 test("standalone verify loads the protected Session recovery helper for a dual-compute release", (t) => {
 	const h = harness({
+		verifyInstallation: true,
 		sessionRecoveryManifest: sessionHistorySnapshot("eci").manifest,
 	});
 	t.after(h.cleanup);
@@ -4409,13 +4667,15 @@ test("standalone verify loads the protected Session recovery helper for a dual-c
 		0,
 		h.receipt().error,
 	);
-	assert.deepEqual(h.calls(), ["deploy.sh prod verify"]);
+	assert.deepEqual(h.calls(), []);
+	assert.ok(h.verifyReads().includes("capacity"));
 	assert.doesNotMatch(
 		h.kubeCalls(),
 		/rollback-evidence|patch secret production-/u,
 	);
 
 	const ordinary = harness({
+		verifyInstallation: true,
 		sessionRecoveryManifest: sessionHistorySnapshot("eci", {
 			retainBoth: false,
 		}).manifest,
@@ -4498,7 +4758,7 @@ test("#4630 a migrated release refuses rollback to a revision missing from the s
 });
 
 test("verified legacy results are imported in Apply and later verify uses only the cluster copy", (t) => {
-	const h = harness({ acceptance: true });
+	const h = harness({ verifyInstallation: true, acceptance: true });
 	t.after(h.cleanup);
 	assert.equal(h.run("plan", { DEPLOY_COMMAND: "deploy" }), 0);
 	assert.equal(h.receipt().preflight, "import");
@@ -5724,6 +5984,7 @@ test("an unavailable stale Pod list is recorded and does not stop the measuremen
 test("an ACS capacity archive belongs to the same deployed placement on a later verify", (t) => {
 	const manifest = sessionHistorySnapshot("acs").manifest;
 	const h = harness({
+		verifyInstallation: true,
 		acsSession: true,
 		preflightArchiveCompute: "acs",
 		sessionRecoveryManifest: manifest,
@@ -5776,7 +6037,7 @@ test("a recreated installation measures all current and retained capacity with t
 });
 
 test("verify can recover a rolled-back release when only another revision is stored", (t) => {
-	const h = harness({ acceptance: true });
+	const h = harness({ verifyInstallation: true, acceptance: true });
 	t.after(h.cleanup);
 	assert.equal(h.run("apply", deployApply), 0, h.receipt().error);
 	h.reorderStoreAfterFailedUpgrade(false);
@@ -5789,7 +6050,7 @@ test("verify can recover a rolled-back release when only another revision is sto
 	assert.equal(h.receipt().preflight, "import");
 });
 test("an evicted cluster-only snapshot is recovered from the rolled back Helm revision", (t) => {
-	const h = harness({ acceptance: true });
+	const h = harness({ verifyInstallation: true, acceptance: true });
 	t.after(h.cleanup);
 	assert.equal(h.run("apply", deployApply), 0, h.receipt().error);
 	h.removeGitResults();
@@ -6252,7 +6513,11 @@ for (const { name, options, flags, ordinary, current, retained } of [
 }
 
 test("#5229 reuse and verify read ordinary status without round-tripping a measurement projection", (t) => {
-	const h = harness({ acceptance: true, projectionRetainedMisses: 0 });
+	const h = harness({
+		verifyInstallation: true,
+		acceptance: true,
+		projectionRetainedMisses: 0,
+	});
 	t.after(h.cleanup);
 	for (const command of ["deploy", "verify"]) {
 		const before = command === "verify" ? projectionEvents(h).length : 0;
@@ -9033,6 +9298,7 @@ test("compatibility and enablement bind adoption and atomic recovery to the actu
 			const deployRun = next === compatibility ? 110 : 112;
 			if (verifiedPath) {
 				const verify = harness({
+					verifyInstallation: true,
 					selectedRelease: baseline.values.deploymentRelease,
 					rollbackHistory,
 					historyManifest: baseline.manifest,
@@ -9358,6 +9624,7 @@ test("compatibility and enablement bind adoption and atomic recovery to the actu
 					values: { ...next.values, deploymentPreflightResults: archive },
 				};
 				const verify = harness({
+					verifyInstallation: true,
 					selectedRelease: final.values.deploymentRelease,
 					rollbackHistory: {
 						112: { ...previous, status: "superseded" },
@@ -9634,6 +9901,7 @@ test("standalone Verify checks the adopted write policy and refuses an enabled m
 						.join("\n---\n");
 				}
 				const h = harness({
+					verifyInstallation: !residual,
 					selectedRelease: active.values.deploymentRelease,
 					rollbackHistory: { 111: original, 112: active },
 					historyManifest: active.manifest,
@@ -9714,6 +9982,7 @@ test("standalone Verify reconstructs original SDK approvals from the deployed re
 	]) {
 		await t.test(name, (scenario) => {
 			const h = harness({
+				verifyInstallation: passes,
 				selectedRelease: active.values.deploymentRelease,
 				rollbackHistory: { 111: historical, 112: active },
 				historyManifest: active.manifest,
@@ -10831,7 +11100,7 @@ function assertDispatchCalls(h, calls) {
 }
 
 test("#5506 deploy, diff, verify and accept run the dispatch orchestration and load only the App source modules", (t) => {
-	const h = harness({ acceptance: true });
+	const h = harness({ verifyInstallation: true, acceptance: true });
 	t.after(h.cleanup);
 	for (const extra of [
 		{ DEPLOY_COMMAND: "diff", DEPLOY_VERSION: "v1.2.3" },
@@ -10850,7 +11119,10 @@ test("#5506 deploy, diff, verify and accept run the dispatch orchestration and l
 			extra.DEPLOY_COMMAND,
 		);
 		assert.equal(receipt.sourceSha, sourceSha, extra.DEPLOY_COMMAND);
-		assertDispatchCalls(h, h.executorCalls().slice(before));
+		if (extra.DEPLOY_COMMAND === "verify") {
+			assert.deepEqual(h.executorCalls().slice(before), []);
+			assert.ok(h.verifyReads().includes("capacity"));
+		} else assertDispatchCalls(h, h.executorCalls().slice(before));
 		assert.match(
 			readFileSync(join(appChart(h), "Chart.yaml"), "utf8"),
 			/# app-source-fixture\n$/u,
@@ -10898,7 +11170,7 @@ test("#5506 deploy, diff, verify and accept run the dispatch orchestration and l
 	assert.doesNotMatch(h.summary(), /Executor commit/u);
 
 	// An App source equal to the dispatch commit needs no protected main comparison.
-	const same = harness();
+	const same = harness({ verifyInstallation: true });
 	t.after(same.cleanup);
 	assert.equal(
 		same.run("plan", { DEPLOY_COMMAND: "verify", GITHUB_SHA: sourceSha }),
@@ -10964,7 +11236,11 @@ test("#5506 a Plan and Apply deploy run the dispatch commit with the App source 
 });
 
 test("#5506 an App source that carries its own executor is deployed by the dispatch orchestration", (t) => {
-	const h = harness({ acceptance: true, appSource: { legacyExecutor: true } });
+	const h = harness({
+		verifyInstallation: true,
+		acceptance: true,
+		appSource: { legacyExecutor: true },
+	});
 	t.after(h.cleanup);
 	const legacy = join(h.root, "legacy-executor-ran");
 	for (const extra of [
@@ -11112,7 +11388,7 @@ test("#5506 Apply runs only the executor commit its Plan recorded", (t) => {
 });
 
 test("#5506 an inherited AGENT_INFRA_DISPATCH_SHA is ignored", (t) => {
-	const h = harness();
+	const h = harness({ verifyInstallation: true });
 	t.after(h.cleanup);
 	assert.equal(
 		h.run("plan", {
@@ -12428,7 +12704,7 @@ test("#4562 renderer material filenames are preserved and escaped in the public 
 });
 
 test("#4562 standalone verify restores the deployed baseline when private main changes", (t) => {
-	const h = harness({ acceptance: true });
+	const h = harness({ verifyInstallation: true, acceptance: true });
 	t.after(h.cleanup);
 	assert.equal(h.run("apply", deployApply), 0, h.receipt().error);
 	writeFileSync(join(h.baseline, "material/key"), "next deployment");
@@ -12530,7 +12806,7 @@ test("#4562 tag downloads precede the final gate and only approved reasons reach
 });
 
 test("#4562 active and rolled-back revisions can verify after the next baseline is adopted", (t) => {
-	const h = harness({ acceptance: true });
+	const h = harness({ verifyInstallation: true, acceptance: true });
 	t.after(h.cleanup);
 	const reset = () =>
 		rmSync(join(h.env().RUNNER_TEMP, "deploy-executor"), { recursive: true });
@@ -12966,7 +13242,7 @@ test("#4562 baseline digest, file layout and environment commit must be present 
 });
 
 test("#4562 standalone verify restores adopted settings and measurements before evaluating the new checkout", (t) => {
-	const h = harness({ acceptance: true });
+	const h = harness({ verifyInstallation: true, acceptance: true });
 	t.after(h.cleanup);
 	assert.equal(h.run("apply", deployApply), 0, h.receipt().error);
 	h.replaceSettings();
@@ -13180,7 +13456,11 @@ test("#5045 image bindings: diff derives a missing release file from the deploye
 });
 
 test("#5045 image bindings: Apply derives the planned bytes and adopts them for verify", (t) => {
-	const h = harness({ imageBindings: false, acceptance: true });
+	const h = harness({
+		verifyInstallation: true,
+		imageBindings: false,
+		acceptance: true,
+	});
 	t.after(h.cleanup);
 	seedDeployedBindings(h, syntheticImageBindings(previousBindingDigests));
 	const executor = join(h.env().RUNNER_TEMP, "deploy-executor");
@@ -13456,7 +13736,7 @@ test("#5045 retained templates: diff appends the deployed revision's template re
 });
 
 test("#5045 retained templates: Apply derives the planned record and carries it into the baseline", (t) => {
-	const h = harness({ acceptance: true });
+	const h = harness({ verifyInstallation: true, acceptance: true });
 	t.after(h.cleanup);
 	const carried = carriedTemplates(h);
 	seedDeployedRelease(h, otherDeployedRelease(h), {
@@ -14521,7 +14801,7 @@ fi
 					0,
 					h.receipt().error,
 				);
-				assert(h.calls().includes("deploy.sh prod verify"));
+				assert(h.verifyReads().includes("capacity"));
 			} else {
 				assert.equal(status, 1, receipt.error);
 				assert.match(
