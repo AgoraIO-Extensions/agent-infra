@@ -4523,19 +4523,46 @@ test("#5067 independent Verify uses the pinned reads under both production ident
 	}
 });
 
-test("#5067 independent Verify preserves the legacy UID edge cases", (t) => {
-	for (const [failure, kubeSystemUid] of [
-		["uid-exit", "test-cluster"],
-		["uid-empty", ""],
+test("#5067 independent Verify leaves empty UIDs to the existing capacity prerequisites", (t) => {
+	const h = harness({ statusCluster: { kubeSystemUid: "" } });
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "verify", VERIFY_FAILURE: "uid-empty" }),
+		0,
+		h.receipt().error,
+	);
+	assert.equal(h.verifyReads().at(-1), "capacity");
+	assert.deepEqual(h.calls(), []);
+});
+
+test("#5067 independent Verify stops on a failed UID read even when stdout matches", (t) => {
+	for (const [identity, history] of [
+		["", "agent-infra"],
+		["service-account", dedicatedHistory],
 	]) {
-		const h = harness({ statusCluster: { kubeSystemUid } });
+		const scoped = identity === "service-account";
+		const h = harness({
+			helmHistoryNamespace: history,
+			ordinaryReadback: scoped,
+			logStorage: scoped,
+		});
 		t.after(h.cleanup);
 		assert.equal(
-			h.run("plan", { DEPLOY_COMMAND: "verify", VERIFY_FAILURE: failure }),
-			0,
-			h.receipt().error,
+			h.run("plan", {
+				DEPLOY_COMMAND: "verify",
+				PRODUCTION_DEPLOY_IDENTITY: identity,
+				EXPECT_HISTORY_NAMESPACE: history,
+				VERIFY_FAILURE: "uid-exit",
+			}),
+			1,
 		);
-		assert.equal(h.verifyReads().at(-1), "capacity");
+		assert.match(h.receipt().error, /^DEPLOY_STEP_FAILED: verify failed/u);
+		assert.equal(
+			h.receipt().steps.find((step) => step.name === "verify")?.exitCode,
+			2,
+		);
+		assert.equal(h.verifyReads().length, 1);
+		assert.match(h.verifyReads()[0], /get namespace kube-system -o jsonpath=/u);
 		assert.deepEqual(h.calls(), []);
 	}
 });

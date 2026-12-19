@@ -3195,7 +3195,7 @@ function verifyIndependentDeployment(context: Context, revision: number): void {
 				const diagnostics = (mode === "capacity" || mode === "Worker proof" ? result.stdout ?? "" : "") + (result.stderr ?? "");
 				appendFileSync(context.log, `\n$ verify ${mode ?? command}\n${diagnostics}`);
 				output += diagnostics;
-				if (mode !== "cluster UID" && (result.error || result.status !== 0)) {
+				if (result.error || result.status !== 0) {
 					failure = result.status ?? 1;
 					throw new Error();
 				}

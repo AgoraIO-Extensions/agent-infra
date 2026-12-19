@@ -24,11 +24,14 @@ export function readVerifyManifest(lane: VerifyLane, scoped: boolean, readers: V
 	revision?: number;
 } {
 	const target = [lane.release, "-n", lane.helmHistoryNamespace];
-	// The original shell comparison discards trailing LF and uses the UID even
-	// when kubectl exits nonzero. The two stricter status rules are status-only.
+	// Compare successful UID reads with the original shell's output normalization.
 	const shellOutput = (value: string) => value.replaceAll("\0", "").replace(/\n+$/u, "");
-	if (shellOutput(readers.readClusterUid()) !== shellOutput(String(lane.kubeSystemUid)))
+	try {
+		if (shellOutput(readers.readClusterUid()) !== shellOutput(String(lane.kubeSystemUid)))
+			throw new Error();
+	} catch {
 		throw new Error("DEPLOY_VERIFY_CLUSTER_UNVERIFIED");
+	}
 
 	if (lane.helmHistoryNamespace !== lane.namespace) {
 		try {

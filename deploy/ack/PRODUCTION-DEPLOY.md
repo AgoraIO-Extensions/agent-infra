@@ -303,7 +303,7 @@ Helm 回滚时，执行器用归档 revision 核对同一份 manifest 和 values
 选择，并按实际送审的 render 逐次登记。API 独立读回原生运行、作业和登记工件，核对安装、revision、候选或 Worker 集合。
 工件只保存摘要，原始渲染材料保留在受保护执行器。
 派单执行器通过匿名只读 fd 3 将本 job 的登记凭据交给私有入口。私有 gate 只把该描述符交给受信公共 helper。
-独立 Verify 由派单执行器核对固定环境、namespace 和 Helm 历史位置，再调用既有
+独立 Verify 由派单执行器先读集群 UID，命令失败即停止。通过后核对固定环境、namespace 和 Helm 历史位置，再调用既有
 `template-preflight.mjs --verify-live`。容量规划沿用已校验的 App 源。专用身份的 Worker
 核对仍由公共 helper 完成，只有该 helper 接收 fd 3。部署后的 Verify 继续由私有入口调用。
 公共 helper 将工件 SDK 放在独立进程，向调用方输出单一 JSON，失败时写入固定的错误类别。

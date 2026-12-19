@@ -114,6 +114,19 @@ test("verify keeps the original cluster comparison semantics", () => {
 	);
 });
 
+test("a failed cluster UID read stops verify before any history or namespace read", () => {
+	const source = readers();
+	source.readClusterUid = () => {
+		source.calls.push(["cluster"]);
+		throw new Error("private command failure");
+	};
+	assert.throws(
+		() => readVerifyManifest(lane, true, source),
+		/DEPLOY_VERIFY_CLUSTER_UNVERIFIED/u,
+	);
+	assert.deepEqual(source.calls, [["cluster"]]);
+});
+
 test("verify stops before querying the workload namespace when dedicated history is invalid", () => {
 	for (const retained of [
 		"not JSON",
