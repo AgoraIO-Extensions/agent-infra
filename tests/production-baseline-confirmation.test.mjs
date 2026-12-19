@@ -82,6 +82,11 @@ test("protected confirmation stops before writing for contradictory native evide
 		);
 });
 
+test("original Helm reads can stop Apply on either side of the single claim", async (t) => {
+	for (const name of ["staging-read-before-claim", "staging-read-at-claim"])
+		await t.test(name, (check) => runProtectedConfirmation(check, name));
+});
+
 test("the measured historical Apply adopts through the ledger CAS and performs no extra merge PATCH", (t) => {
 	runProtectedConfirmation(t, undefined, true);
 });

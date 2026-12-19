@@ -1142,6 +1142,41 @@ test("receiver decisions and downstream completion must independently match ever
 		(await read(receiver200WithUnknownDirectory)).originals.length,
 		3,
 	);
+	const repeatedDiscovery = structuredClone(receiver200WithUnknownDirectory);
+	const firstDiscovery = repeatedDiscovery.submissions.find(
+		(row) =>
+			row.scopeId === laterRequest.scopeId &&
+			row.kind === "discover" &&
+			row.pod === laterRequest.pod,
+	);
+	const firstDiscoveryReply = repeatedDiscovery.decisions.find(
+		(row) => row.request === firstDiscovery.request,
+	);
+	const rediscovered = "discover-same-replica-while-pending";
+	repeatedDiscovery.submissions.push({
+		...firstDiscovery,
+		request: rediscovered,
+		sentAt: "2026-12-15T12:15:23.100Z",
+	});
+	repeatedDiscovery.decisions.push({
+		...firstDiscoveryReply,
+		request: rediscovered,
+		challenge: "challenge-unused-same-replica",
+		receivedAt: "2026-12-15T12:15:23.200Z",
+		finishedAt: "2026-12-15T12:15:23.300Z",
+	});
+	const { replicaBudgets } = await read(repeatedDiscovery);
+	assert.deepEqual(
+		replicaBudgets.find((budget) => budget.discoveredPods === 2),
+		{
+			manifestRevision: snapshot.adoption.revision,
+			discoveries: 3,
+			mostRedemptions: 1,
+			discoveredPods: 2,
+			lastNewDiscovery: 3,
+			collected: true,
+		},
+	);
 	const discoveryWithGate = structuredClone(receiver200WithUnknownDirectory);
 	discoveryWithGate.decisions.find(
 		(row) => row.request === "discover-companion",

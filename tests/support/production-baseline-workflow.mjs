@@ -1169,6 +1169,7 @@ const claimed = () => !!object().marker;
 if (postClaimDrift) {
 	let acceptanceReads = 0;
 	let postClaimAuditReads = 0;
+	let applyAuditReads = 0;
 	const applyAction = runProtectedBaselineConfirmation({
 		...common,
 		phase: "apply",
@@ -1231,7 +1232,37 @@ if (postClaimDrift) {
 		},
 		readAudit() {
 			const observation = common.readAudit();
+			applyAuditReads++;
 			if (claimed()) postClaimAuditReads += 1;
+			if (
+				(postClaimDrift === "staging-read-before-claim" &&
+					applyAuditReads === 2) ||
+				(postClaimDrift === "staging-read-at-claim" &&
+					postClaimAuditReads === 1)
+			) {
+				const id = "staging-176-source-after";
+				const original = structuredClone(
+					staged.events.find((event) => event.auditID === id),
+				);
+				if (postClaimDrift === "staging-read-before-claim") {
+					original.auditID += "-additional";
+					original.objectRef = undefined;
+					original.requestReceivedTimestamp = "2026-12-17T06:17:12.000Z";
+					original.stageTimestamp = "2026-12-17T06:17:12.050Z";
+					original.responseObject.metadata.uid =
+						"71e513ae-6108-4d9a-ab8f-fdeca16f5ad5";
+					observation.events.push(parseProductionBaselineAuditEvent(original));
+				} else {
+					original.responseObject.data.release = Buffer.from(
+						"other retained payload",
+					).toString("base64");
+					const index = observation.events.findIndex(
+						(event) => event.auditID === id,
+					);
+					observation.events[index] =
+						parseProductionBaselineAuditEvent(original);
+				}
+			}
 			if (postClaimDrift === "audit-split" && postClaimAuditReads === 1)
 				observation.project = "another-audit-project";
 			if (
@@ -1511,7 +1542,7 @@ if (postClaimDrift) {
 		applyAction,
 		postClaimDrift === "late-migration"
 			? /Job creation/u
-			: /changed after (?:consumption|initial confirmation)|native production Plan|production original artifact|independent post-Plan production Verify|audit source changed|consumption audit unavailable|downstream operation|protected log changed|protected log and retention coverage|protected log creation time|audit identity conflicts|observed subjects or templates|template request coverage|closed terminal outcome|unexplained protected mutation|principal (stop|readback)|unattributed protected log|database transaction|staging history|receiver (decision|status) conflicts|redemption is not bound|contradictory terminal state/u,
+			: /changed (?:at consumption|after (?:consumption|initial confirmation))|native production Plan|production original artifact|independent post-Plan production Verify|audit source changed|consumption audit unavailable|downstream operation|protected log changed|protected log and retention coverage|protected log creation time|audit identity conflicts|observed subjects or templates|template request coverage|closed terminal outcome|unexplained protected mutation|principal (stop|readback)|unattributed protected log|database transaction|staging history|receiver (decision|status) conflicts|redemption is not bound|contradictory terminal state|original replica (discovery|readback)|independent database or worker coverage/u,
 	);
 	const stoppedBeforeClaim = [
 		"acceptance-before-claim",
@@ -1541,6 +1572,7 @@ if (postClaimDrift) {
 		"staging-kept-read-missing",
 		"staging-replacement-wrong-rv",
 		"staging-out-of-approval",
+		"staging-read-before-claim",
 		...nativeAuditVariants,
 		...nativeReadbackVariants,
 	].includes(postClaimDrift);
@@ -1558,6 +1590,10 @@ if (postClaimDrift) {
 		).length,
 		stoppedBeforeClaim ? 0 : 1,
 	);
+	if (postClaimDrift === "staging-read-at-claim") {
+		assert.equal(postClaimAuditReads, 1);
+		assert.equal(acceptanceReads, 2);
+	}
 	process.exit(0);
 }
 const consumed = await runProtectedBaselineConfirmation({

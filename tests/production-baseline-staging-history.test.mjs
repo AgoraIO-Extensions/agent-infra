@@ -16,7 +16,7 @@ import {
 } from "./support/production-baseline-staging-fixture.mjs";
 
 const verifyStarted = "2026-12-17T06:00:00Z";
-const stage = (fixture) =>
+const stage = (fixture, replicaBudgets) =>
 	proveHistoricalBaseline(
 		[...evidence(), ...fixture.events.map(parseProductionBaselineAuditEvent)],
 		snapshot,
@@ -25,13 +25,200 @@ const stage = (fixture) =>
 		planWindows,
 		undefined,
 		undefined,
-		{ records: fixture.records, verifiedBefore: verifyStarted },
+		{ records: fixture.records, verifiedBefore: verifyStarted, replicaBudgets },
 	);
 
 const event = (fixture, id) => fixture.events.find((row) => row.auditID === id);
 const remove = (fixture, id) => {
 	fixture.events = fixture.events.filter((row) => row.auditID !== id);
 };
+
+function appendRead(fixture, id, after, body) {
+	const read = structuredClone(event(fixture, id));
+	read.auditID += "-independent";
+	read.objectRef = undefined;
+	read.requestReceivedTimestamp = after;
+	read.stageTimestamp = after;
+	if (body === undefined) read.responseStatus = { code: 404 };
+	read.responseObject = body;
+	fixture.events.push(read);
+	return read;
+}
+
+test("native Helm inventory and replies corroborate presence, version, payload and completed deletion", async (t) => {
+	const previous = { ...stagingRefreshApproval };
+	try {
+		const valid = stagingFixture(snapshot);
+		pinStagingFixture(valid.approval);
+		const authority = (fixture) =>
+			event(fixture, "staging-176-source-after").responseObject;
+		const target = (fixture) =>
+			event(fixture, "staging-176-target-after").responseObject;
+		const targetList = (fixture) =>
+			event(fixture, fixture.records.inventories.target[1]).responseObject;
+		const retired = (fixture) => event(fixture, "staging-161-delete");
+		const after = "2026-12-17T06:18:16Z";
+		const corruptions = [
+			[
+				"authoritative absence",
+				(fixture) => appendRead(fixture, "staging-176-source-after", after),
+			],
+			[
+				"authoritative identity change",
+				(fixture) => {
+					const body = structuredClone(authority(fixture));
+					body.metadata.resourceVersion = "701";
+					appendRead(fixture, "staging-176-source-after", after, body);
+				},
+			],
+			[
+				"staged reservation after committed update",
+				(fixture) =>
+					appendRead(
+						fixture,
+						"staging-176-target-after",
+						after,
+						event(fixture, "staging-176-create").responseObject,
+					),
+			],
+			[
+				"retired object observed after deletion",
+				(fixture) =>
+					appendRead(
+						fixture,
+						"staging-161-target-before",
+						after,
+						event(fixture, "staging-161-target-before").responseObject,
+					),
+			],
+			[
+				"list payload on the same version",
+				(fixture) => {
+					const entry = structuredClone(target(fixture));
+					entry.data.release = Buffer.from("different retained value").toString(
+						"base64",
+					);
+					targetList(fixture).items.splice(-1, 1, entry);
+				},
+			],
+			[
+				"list annotation on the same version",
+				(fixture) => {
+					const entry = targetList(fixture).items.at(-1);
+					entry.metadata.annotations = {
+						"agent-infra.agora.io/helm-history-refresh": "e".repeat(64),
+					};
+				},
+			],
+			[
+				"delete status for a different object",
+				(fixture) => {
+					retired(fixture).responseObject = {
+						kind: "Status",
+						status: "Success",
+						code: 200,
+						details: { kind: "secrets", name: "different-secret" },
+					};
+				},
+			],
+			[
+				"delete status contradicts HTTP success",
+				(fixture) => {
+					retired(fixture).responseObject = {
+						kind: "Status",
+						status: "Failure",
+						code: 409,
+					};
+				},
+			],
+		];
+		for (const [name, vary] of corruptions)
+			await t.test(name, () => {
+				const fixture = structuredClone(valid);
+				vary(fixture);
+				assert.throws(() => stage(fixture), /staging history/u);
+			});
+		appendRead(
+			valid,
+			"staging-176-source-after",
+			after,
+			authority(valid),
+		).impersonatedUser = {
+			username: "synthetic-read-only-observer",
+		};
+		appendRead(valid, "staging-176-target-after", "2026-12-15T05:01:54Z");
+		appendRead(valid, "staging-161-target-before", after);
+		targetList(valid).items.splice(-1, 1, target(valid));
+		for (const response of [
+			{ kind: "Status", status: "Success", code: 200 },
+			{
+				kind: "Status",
+				status: "Success",
+				details: { kind: "secrets", name: retired(valid).objectRef.name },
+			},
+			event(valid, "staging-161-target-before").responseObject,
+		]) {
+			retired(valid).responseObject = response;
+			assert.match(stage(valid), /^[a-f0-9]{64}$/u);
+		}
+	} finally {
+		pinStagingFixture(previous);
+	}
+});
+
+test("replica budgets use the approved installed manifest and distinct discovery count", () => {
+	const previous = { ...stagingRefreshApproval };
+	try {
+		const fixture = stagingFixture(snapshot, undefined, { replicas: 2 });
+		pinStagingFixture(fixture.approval);
+		const completed = {
+			manifestRevision: 176,
+			discoveries: 16,
+			mostRedemptions: 16,
+			discoveredPods: 2,
+			lastNewDiscovery: 16,
+			collected: true,
+		};
+		assert.match(stage(fixture, [completed]), /^[a-f0-9]{64}$/u);
+		assert.match(
+			stage(fixture, [
+				{
+					...completed,
+					collected: false,
+					discoveredPods: 1,
+					lastNewDiscovery: 1,
+				},
+			]),
+			/^[a-f0-9]{64}$/u,
+		);
+		for (const variation of [
+			{ discoveries: 17, lastNewDiscovery: 17 },
+			{ mostRedemptions: 17 },
+			{ discoveredPods: 1 },
+			{ lastNewDiscovery: 15 },
+			{ manifestRevision: 175 },
+		])
+			assert.throws(
+				() => stage(fixture, [{ ...completed, ...variation }]),
+				/frozen manifest or request budget/u,
+			);
+		const rollback = stagingFixture(snapshot, undefined, {
+			replicas: 2,
+			rollbackTo: 175,
+		});
+		pinStagingFixture(rollback.approval);
+		assert.match(
+			stage(rollback, [{ ...completed, manifestRevision: 175 }]),
+			/^[a-f0-9]{64}$/u,
+		);
+		assert.throws(
+			() => stage(rollback, [completed]),
+			/frozen manifest or request budget/u,
+		);
+	} finally {
+		pinStagingFixture(previous);
+	}
+});
 
 const cases = [
 	[

@@ -20,6 +20,8 @@ const gateFields = ["platformMigrationTime", "directoryMigrationTime", "activeEx
 type Gate = Record<(typeof gateFields)[number], number | null>;
 type GateObservation = { sentAt: bigint; finishedAt: bigint; status: number; gate?: Gate; completed?: boolean };
 export type HistoricalGateBounds = { firstSent: bigint; firstFinished: bigint; finalSent: bigint; finalFinished: bigint };
+export type HistoricalReplicaBudget = { manifestRevision: number; discoveries: number; mostRedemptions: number;
+	discoveredPods: number; lastNewDiscovery: number; collected: boolean };
 export class HistoricalReadbackUnavailable extends Error {}
 
 export function receiverTime(value: unknown) {
@@ -71,9 +73,10 @@ export async function confirmHistoricalOrdinaryReadbacks(
 	const found = new Set<number>();
 	const requests = new Set<string>();
 	const challenges = new Map<string, { scope: number; pod: string; purpose: string; expires: string; issued: string;
-		discoverySentAt: string; lastWrongReplica?: string }>();
+		discoverySentAt: string; lastWrongReplica?: string; redemptions: number }>();
 	const issued = new Set<string>();
-	const selected = new Set<string>();
+	const registrations = new Map<string, Omit<HistoricalReplicaBudget, "discoveredPods" | "collected"> &
+		{ scopeId: number; lastDiscovery: string; pods: Set<string> }>();
 	const gates = new Map<number, GateObservation[]>();
 	const bySendTime = [...submissions].sort((left, right) => {
 		const first = receiverTime(left?.sentAt)?.start ?? -1n;
@@ -111,26 +114,39 @@ export async function confirmHistoricalOrdinaryReadbacks(
 			finishesBefore(decision.finishedAt, verifyStartedAt),
 			"receiver decision conflicts with the original submission");
 		const children = operations.filter(operation => operation?.request === submission.request);
+		const registration = registrations.get(scope.registration);
 		if (submission.kind === "discover") {
 			assert(decision.status === 200 && validId(decision.challenge) && !issued.has(decision.challenge) &&
 				finishesBefore(decision.finishedAt, decision.expiresAt) && children.length === 0 &&
 				decision.gate === undefined && decision.receiverTimeline === undefined, "original challenge issuance is incomplete");
+			assert(!registration || finishesBefore(registration.lastDiscovery, submission.sentAt),
+				"original replica discovery requests must finish in submission order");
 			issued.add(decision.challenge);
-			const key = JSON.stringify([scope.registration, submission.pod]);
-			if (!selected.has(key)) {
-				selected.add(key);
+			const state = registration ?? { manifestRevision: scope.target.manifestRevision, scopeId: submission.scopeId,
+				lastDiscovery: decision.finishedAt, pods: new Set<string>(), discoveries: 0, mostRedemptions: 0, lastNewDiscovery: 0 };
+			assert(state.manifestRevision === scope.target.manifestRevision && state.scopeId === submission.scopeId,
+				"original replica discovery registration changed its scope");
+			state.lastDiscovery = decision.finishedAt;
+			state.discoveries++;
+			registrations.set(scope.registration, state);
+			if (!state.pods.has(submission.pod)) {
+				state.pods.add(submission.pod);
+				state.lastNewDiscovery = state.discoveries;
 				challenges.set(decision.challenge, { scope: submission.scopeId, pod: submission.pod,
-					purpose: submission.purpose, issued: decision.finishedAt, expires: decision.expiresAt, discoverySentAt: submission.sentAt });
+					purpose: submission.purpose, issued: decision.finishedAt, expires: decision.expiresAt,
+					discoverySentAt: submission.sentAt, redemptions: 0 });
 			}
 		} else {
 			const challenge = challenges.get(submission.challenge);
-			assert(submission.kind === "redeem" && challenge && challenge.scope === submission.scopeId &&
+			assert(submission.kind === "redeem" && registration && challenge && challenge.scope === submission.scopeId &&
 				challenge.pod === submission.pod && challenge.purpose === submission.purpose &&
 				(decision.challenge === submission.challenge || wrongReplica && decision.challenge === undefined) &&
 				ordered(challenge.issued, submission.sentAt) &&
 				(!challenge.lastWrongReplica || finishesBefore(challenge.lastWrongReplica, submission.sentAt)) &&
 				finishesBefore(decision.receivedAt, challenge.expires),
 				"original redemption is not bound to its receiver challenge");
+			challenge.redemptions++;
+			registration.mostRedemptions = Math.max(registration.mostRedemptions, challenge.redemptions);
 			if (wrongReplica) {
 				assert(children.length === 0 && decision.gate === undefined && decision.receiverTimeline === undefined &&
 					(decision.stage === undefined || decision.stage === "before-binding"),
@@ -193,23 +209,27 @@ export async function confirmHistoricalOrdinaryReadbacks(
 		new Set(operations.map(operation => operation.id)).size === operations.length,
 		"original readback records do not close the frozen requests");
 	const bounds = new Map<number, HistoricalGateBounds>();
+	const collected = new Set<number>();
 	const firstSent = (observations: GateObservation[]) =>
 		observations.map(entry => entry.sentAt).reduce((left, right) => left < right ? left : right);
 	const lastFinished = (observations: GateObservation[]) =>
 		observations.map(entry => entry.finishedAt).reduce((left, right) => left > right ? left : right);
 	for (const window of windows) {
-		const groups = window.scopes.map(scope => gates.get(scope.id) ?? []);
-		assert(groups.every(group => group.length), "original gate scope has no terminal evidence");
-		groups.sort((left, right) => firstSent(left) < firstSent(right) ? -1 : 1);
-		const [outer, ...later] = groups;
+		const groups = window.scopes.map(scope => ({ scope: scope.id, observations: gates.get(scope.id) ?? [] }));
+		assert(groups.every(group => group.observations.length), "original gate scope has no terminal evidence");
+		groups.sort((left, right) => firstSent(left.observations) < firstSent(right.observations) ? -1 : 1);
+		const [outer, ...later] = groups.map(group => group.observations);
 		const first = outer?.[0]?.gate;
 		assert(first && outer.every(entry => entry.status === 200 && entry.completed &&
 			entry.gate?.platformMigrationTime === first.platformMigrationTime &&
 			entry.gate?.directoryMigrationTime === first.directoryMigrationTime) &&
 			later.every(group => firstSent(group) >= lastFinished(outer)),
 			"receiver history does not corroborate the completed outer gate");
-		if (window.requiresRedeemRejection)
+		collected.add(groups[0]!.scope);
+		if (window.requiresRedeemRejection) {
 			assert(later.at(-1)?.some(entry => entry.status === 403), "receiver history does not corroborate the terminal redemption rejection");
+			collected.add(groups.at(-1)!.scope);
+		}
 		const [terminal] = later;
 		if (groups.length === 2 && terminal!.every(entry => entry.status !== 200 || !entry.completed)) {
 			bounds.set(window.run, {
@@ -222,5 +242,7 @@ export async function confirmHistoricalOrdinaryReadbacks(
 	}
 	const originals = [submissions, decisions, operations].map(rows => [...rows].sort((left, right) => left.request.localeCompare(right.request) ||
 		String(left.id ?? "").localeCompare(String(right.id ?? ""))));
-	return { originals, bounds };
+	return { originals, bounds, replicaBudgets: [...registrations.values()].map(({ manifestRevision, discoveries,
+		mostRedemptions, pods, lastNewDiscovery, scopeId }) => ({ manifestRevision, discoveries, mostRedemptions,
+			discoveredPods: pods.size, lastNewDiscovery, collected: collected.has(scopeId) })) };
 }

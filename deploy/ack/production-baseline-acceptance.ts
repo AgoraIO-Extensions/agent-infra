@@ -77,6 +77,14 @@ function couldHaveOccurred(at: string | undefined, completedAt: string, startedA
 		(startedAt === undefined || !!start && start.start < observation.end);
 }
 
+function covers(from: string, through: string, start: string, finish: string) {
+	const lower = receiverTime(from);
+	const upper = receiverTime(through);
+	const first = receiverTime(start);
+	const final = receiverTime(finish);
+	return lower && upper && first && final && lower.start <= first.start && final.start <= upper.start;
+}
+
 function overlapsPlan(event: AuditEvent, attempt: Acceptance, terminal: AuditEvent | undefined) {
 	const request = receiverTime(event.requestReceivedTimestamp);
 	const response = receiverTime(terminal?.stageTimestamp);
@@ -255,8 +263,8 @@ export function confirmAcceptanceEffects(
 		for (const entry of toPrune) previous.delete(key(entry));
 		assert(Array.isArray(row.coverage) && row.coverage.length === sources.length &&
 			sources.every(source => row.coverage.filter(stream => stream.source === source &&
-				stream.installationId === snapshot.installationId && Date.parse(stream.from) <= Date.parse(attempt.startedAt) &&
-				Date.parse(stream.through) >= Date.parse(verifyStartedAt)).length === 1),
+				stream.installationId === snapshot.installationId &&
+				covers(stream.from, stream.through, attempt.startedAt, verifyStartedAt)).length === 1),
 			`${extension} independent database or worker coverage unproven`);
 		assert(Array.isArray(row.requests) && Array.isArray(row.operations),
 			`${extension} original accepted and rejected requests unavailable`);
@@ -276,8 +284,8 @@ export function confirmAcceptanceEffects(
 		const bound = (op: Operation | Request) =>
 			op.run === attempt.run && op.attempt === 1 &&
 			op.installationId === snapshot.installationId && op.namespaceUid === snapshot.namespaceUid &&
-			Date.parse(op.startedAt) >= Date.parse(attempt.startedAt) &&
-			Date.parse(op.startedAt) <= Date.parse(op.completedAt) && Date.parse(op.completedAt) < Date.parse(verifyStartedAt) &&
+			couldHaveOccurred(op.startedAt, op.completedAt, attempt.startedAt) &&
+			finishesBefore(op.completedAt, verifyStartedAt) &&
 			Array.isArray(op.children) && new Set(op.children).size === op.children.length;
 		const visit = (id: string, parent: Request | Operation, derived: Operation[]) => {
 			const op = ops.get(id);
@@ -286,7 +294,7 @@ export function confirmAcceptanceEffects(
 				["rejected", "rolled-back", "cleaned"].includes(op.terminal) && bound(op) &&
 				op.subjectRef === parent.subjectRef && op.template === parent.template &&
 				op.sessionRef === parent.sessionRef && op.executionRef === parent.executionRef &&
-				Date.parse(op.startedAt) >= Date.parse(parent.startedAt),
+				couldHaveOccurred(op.startedAt, op.completedAt, parent.startedAt),
 				`${extension} has a late, replaced or unfinished downstream operation`);
 			visited.add(id);
 			recordIds.add(id);

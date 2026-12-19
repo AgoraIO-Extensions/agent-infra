@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import { parseAllDocuments } from "yaml";
+import { decodeHelmRelease } from "./copy-helm-history.ts";
 import { receiverTime } from "./historical-ordinary-readback-records.ts";
+import type { OrdinaryManifestArchive } from "./ordinary-manifest-revision.ts";
 import { historicalMeasurementAttempts, measurementAdoptionTimes, preflightArchiveSha256 } from "./preflight-attempts.ts";
 import { pack, profileKey, snapshotAdoptionKeys, unpack, type ResultSnapshot } from "./preflight-results.ts";
 
@@ -10,7 +13,17 @@ export type HelmAuditRecord = {
 	name: string; namespace: string; uid?: string; resourceVersion?: string;
 	labelsSha256: string; status?: string; releaseSha256?: string; empty: boolean;
 	reservation?: string; refresh?: string; installable: boolean;
+	manifestArchive?: OrdinaryManifestArchive & { apiReplicas: number };
 };
+type HelmAuditFacts = {
+	name: string; namespace: string; uid?: string; resourceVersion?: string;
+	type?: string; labelsSha256?: string; payloadSha256?: string | null;
+	reservation?: string | null; refresh?: string | null;
+};
+type StatusFacts = { code?: number; status?: string; details?: {
+	name?: string; namespace?: string; group?: string; kind?: string; uid?: string;
+} };
+type SecretIdentity = { name?: string; namespace?: string; uid?: string; apiVersion?: string; kind?: string; type?: string; label?: string };
 export type AuditEvent = {
 	auditID: string;
 	stage: string;
@@ -20,7 +33,7 @@ export type AuditEvent = {
 	impersonatedUser?: { username: string };
 	requestReceivedTimestamp: string;
 	stageTimestamp: string;
-	responseStatus?: { code: number };
+	responseStatus?: StatusFacts & { code: number };
 	objectRef?: { resource: string; namespace?: string; name?: string; uid?: string; resourceVersion?: string;
 		apiGroup?: string; apiVersion?: string; subresource?: string };
 	installationId?: string;
@@ -34,13 +47,16 @@ export type AuditEvent = {
 		} };
 	resultBytes?: string;
 	stagingHistory?: { preconditions?: { uid: string; resourceVersion: string };
-		request?: HelmAuditRecord; response?: HelmAuditRecord };
+		request?: HelmAuditRecord; response?: HelmAuditRecord; responseFacts?: HelmAuditFacts };
 	logListExhausted?: boolean;
 	logListInventory?: { resourceVersion: string; objects: Array<[string, string, string, string]> };
 	helmListInventory?: { resourceVersion: string; objects: Array<[string, string, string, string]> };
+	helmListFacts?: HelmAuditFacts[];
 	logDeletion?: { uid: string; resourceVersion: string };
 	deleteDryRun?: boolean;
-	logSaveRequest?: { name?: string; namespace?: string; apiVersion?: string; kind?: string; type?: string; label?: string };
+	deleteResponse?: { status: StatusFacts } | { secret: SecretIdentity };
+	logSaveRequest?: SecretIdentity;
+	logSaveResponse?: SecretIdentity;
 	authorization?: { decision: string; reason?: string };
 	resultData?: { content: string; unrelated: string; archives: string[];
 		ledger: ReturnType<typeof historicalMeasurementAttempts> };
@@ -128,22 +144,102 @@ function archivedMeasurementProof(result: ResultSnapshot) {
 	};
 }
 
+function labelsDigest(labels: unknown) {
+	return createHash("sha256").update(JSON.stringify(Object.entries(labels ?? {})
+		.sort(([a], [b]) => a.localeCompare(b)))).digest("hex");
+}
+
+function installedManifest(encoded: string, status: string) {
+	try {
+		const { version, info, manifest, config } = decodeHelmRelease(encoded);
+		if (typeof manifest !== "string" || !Number.isSafeInteger(version) || info?.status !== status) return;
+		const documents = parseAllDocuments(manifest);
+		if (documents.some(document => document.errors.length)) return;
+		const deployments = documents.map(document => document.toJSON()).filter(object => object?.apiVersion === "apps/v1" &&
+			object.kind === "Deployment" && object.metadata?.name === "agent-infra-api" &&
+			(!object.metadata.namespace || object.metadata.namespace === "agent-infra"));
+		const replicas = deployments[0]?.spec?.replicas;
+		if (deployments.length !== 1 || !Number.isSafeInteger(replicas) || replicas < 1) return;
+		const description = typeof info.description === "string" && info.description.startsWith("Rollback to ")
+			? /^Rollback to [1-9][0-9]*$/u.exec(info.description)?.[0] ?? "Rollback to invalid" : undefined;
+		return { version, info: { description }, apiReplicas: replicas as number,
+			manifest: createHash("sha256").update(manifest).digest("hex"),
+			values: createHash("sha256").update(JSON.stringify(config ?? null)).digest("hex") };
+	} catch { /* A missing or unreadable manifest cannot establish the replica budget. */ }
+}
+
 function helmAuditRecord(row: any): HelmAuditRecord | undefined {
 	if (row?.apiVersion !== "v1" || row.kind !== "Secret" || row.type !== "helm.sh/release.v1" ||
 		typeof row.metadata?.name !== "string" || typeof row.metadata.namespace !== "string" ||
 		row.immutable === true || row.metadata.deletionTimestamp || row.stringData !== undefined) return;
 	const data = Object.keys(row.data ?? {});
-	const labels = Object.entries(row.metadata.labels ?? {}).sort(([a], [b]) => a.localeCompare(b));
+	const labels = Object.keys(row.metadata.labels ?? {});
 	const annotations = row.metadata.annotations;
+	const status = row.metadata.labels?.status;
+	const manifestArchive = row.metadata.namespace === "agent-infra" && ["deployed", "superseded"].includes(status) &&
+		data.length === 1 && typeof row.data?.release === "string" ? installedManifest(row.data.release, status) : undefined;
 	return { name: row.metadata.name, namespace: row.metadata.namespace, uid: row.metadata.uid,
-		resourceVersion: row.metadata.resourceVersion, labelsSha256: createHash("sha256").update(JSON.stringify(labels)).digest("hex"),
-		status: row.metadata.labels?.status, empty: data.length === 0 && labels.length === 0,
+		resourceVersion: row.metadata.resourceVersion, labelsSha256: labelsDigest(row.metadata.labels),
+		status, empty: data.length === 0 && labels.length === 0,
 		releaseSha256: data.length === 1 && typeof row.data?.release === "string" && row.data.release
 			? createHash("sha256").update(row.data.release).digest("hex") : undefined,
 		reservation: annotations?.["agent-infra.agora.io/helm-history-copy"],
 		refresh: annotations?.["agent-infra.agora.io/helm-history-refresh"],
+		...(manifestArchive && { manifestArchive }),
 		installable: data.length === 1 && typeof row.data?.release === "string" &&
 			!!row.data.release && typeof row.metadata.labels?.status === "string" };
+}
+
+function helmAuditFacts(row: any, fallback?: { name: string; namespace: string }): HelmAuditFacts | undefined {
+	const metadata = row?.metadata;
+	const name = metadata?.name ?? fallback?.name;
+	const namespace = metadata?.namespace ?? fallback?.namespace;
+	if (!metadata || typeof name !== "string" || typeof namespace !== "string") return;
+	const release = row.data?.release;
+	const annotations = metadata.annotations;
+	return {
+		name, namespace, uid: metadata.uid, resourceVersion: metadata.resourceVersion,
+		type: row.type, labelsSha256: metadata.labels === undefined ? undefined : labelsDigest(metadata.labels),
+		payloadSha256: row.data === undefined ? undefined : Object.keys(row.data ?? {}).length === 1 && typeof release === "string" && release
+			? createHash("sha256").update(release).digest("hex") : null,
+		reservation: annotations === undefined ? undefined : annotations?.["agent-infra.agora.io/helm-history-copy"] ?? null,
+		refresh: annotations === undefined ? undefined : annotations?.["agent-infra.agora.io/helm-history-refresh"] ?? null,
+	};
+}
+
+export function helmFactsMatch(facts: HelmAuditFacts, record: HelmAuditRecord) {
+	return (facts.type === undefined || facts.type === "helm.sh/release.v1") &&
+		(facts.labelsSha256 === undefined || facts.labelsSha256 === record.labelsSha256) &&
+		(facts.payloadSha256 === undefined || facts.payloadSha256 === (record.releaseSha256 ?? null)) &&
+		(facts.reservation === undefined || facts.reservation === (record.reservation ?? null)) &&
+		(facts.refresh === undefined || facts.refresh === (record.refresh ?? null));
+}
+
+function secretIdentity(row: any): SecretIdentity {
+	return { name: row?.metadata?.name, namespace: row?.metadata?.namespace, uid: row?.metadata?.uid,
+		apiVersion: row?.apiVersion, kind: row?.kind, type: row?.type, label: row?.metadata?.labels?.["agent-infra.agora.io/deploy-log"] };
+}
+
+function statusFacts(row: any): StatusFacts {
+	const details = row?.details;
+	return { code: row?.code, status: row?.status, ...(details != null && { details: {
+		name: details.name, namespace: details.namespace, uid: details.uid, group: details.group, kind: details.kind,
+	} }) };
+}
+
+function matches<T>(reported: T | undefined, expected: T) {
+	return reported === undefined || reported === expected;
+}
+
+function confirmsDeletion(event: AuditEvent, name: string, namespace: string, uid: string, code: number) {
+	const body = event.deleteResponse;
+	const accepts = (status: StatusFacts | undefined) => !status || matches(status.code, code) &&
+		matches(status.status, "Success") && (!status.details ||
+			matches(status.details.name, name) && matches(status.details.namespace, namespace) && matches(status.details.uid, uid) &&
+			matches(status.details.group, "") && (status.details.kind === undefined || ["secrets", "Secret"].includes(status.details.kind)));
+	return accepts(event.responseStatus) && (!body || ("status" in body ? accepts(body.status) : body.secret.kind === "Secret" &&
+		matches(body.secret.apiVersion, "v1") && matches(body.secret.name, name) && matches(body.secret.namespace, namespace) &&
+		matches(body.secret.uid, uid)));
 }
 
 export function parseProductionBaselineAuditEvent(row: any): AuditEvent {
@@ -162,28 +258,31 @@ export function parseProductionBaselineAuditEvent(row: any): AuditEvent {
 	// comes from the server response metadata when the original audit retained it.
 	const isResult = objectRef?.resource === "secrets" && objectRef.namespace === "agent-infra-deployer" &&
 		objectRef.name === "production-preflight-results";
-	const logRoute = /^\/api\/v1\/namespaces\/(agent-infra-deploy-logs|agent-infra-deployer)\/secrets\/(deploy-log-\d+-\d+-(?:apply|plan))$/u
-		.exec(typeof record.requestURI === "string" ? new URL(record.requestURI, "https://kubernetes.default.svc").pathname : "");
+	const pathname = typeof record.requestURI === "string"
+		? decodeURIComponent(new URL(record.requestURI, "https://kubernetes.default.svc").pathname) : "";
+	const logRoute = /^\/api\/v1\/namespaces\/(agent-infra-deploy-logs|agent-infra-deployer)\/secrets\/(deploy-log-\d+-\d+-(?:apply|plan))$/u.exec(pathname);
+	const helmRoute = /^\/api\/v1\/namespaces\/(agent-infra|agent-infra-helm-history)\/secrets(?:\/(sh\.helm\.release\.v1\.agent-infra\.v[0-9]+))?$/u.exec(pathname);
 	const isDeploymentLog = !!logRoute || objectRef?.resource === "secrets" &&
 		["agent-infra-deploy-logs", "agent-infra-deployer"].includes(objectRef.namespace) &&
 		/^deploy-log-\d+-\d+-(?:apply|plan)$/u.test(objectRef.name ?? "");
-	const isStagingHistory = objectRef?.resource === "secrets" && objectRef.namespace === "agent-infra-helm-history" &&
+	const isStagingHistory = helmRoute?.[1] === "agent-infra-helm-history" && !!helmRoute[2] ||
+		objectRef?.resource === "secrets" && objectRef.namespace === "agent-infra-helm-history" &&
 		/^sh\.helm\.release\.v1\.agent-infra\.v[0-9]+$/u.test(objectRef.name ?? "");
-	const isHelmRead = record.verb === "get" && objectRef?.resource === "secrets" &&
+	const isHelmRead = record.verb === "get" && (!!helmRoute?.[2] || objectRef?.resource === "secrets" &&
 		["agent-infra", "agent-infra-helm-history"].includes(objectRef.namespace) &&
-		/^sh\.helm\.release\.v1\.agent-infra\.v[0-9]+$/u.test(objectRef.name ?? "");
+		/^sh\.helm\.release\.v1\.agent-infra\.v[0-9]+$/u.test(objectRef.name ?? ""));
 	const isHistoryNamespaceRead = record.verb === "get" && objectRef?.resource === "namespaces" &&
 		["agent-infra", "agent-infra-helm-history"].includes(objectRef.name);
 	const isLogList = record.verb === "list" && objectRef?.resource === "secrets" &&
 		["agent-infra-deploy-logs", "agent-infra-deployer"].includes(objectRef.namespace);
-	const isHelmList = record.verb === "list" && objectRef?.resource === "secrets" &&
-		["agent-infra", "agent-infra-helm-history"].includes(objectRef.namespace);
+	const isHelmList = record.verb === "list" && (!!helmRoute && !helmRoute[2] || objectRef?.resource === "secrets" &&
+		["agent-infra", "agent-infra-helm-history"].includes(objectRef.namespace));
 	const response = record.stage === "ResponseComplete" &&
 		(isResult && ["get", "patch"].includes(record.verb) || isDeploymentLog && record.verb === "patch" ||
 			isStagingHistory && ["create", "update"].includes(record.verb) || isHelmRead || isHistoryNamespaceRead || isLogList || isHelmList)
 		? decode(record.responseObject) : undefined;
 	const metadata = response?.metadata;
-	const objectResponse = !isLogList && !isHelmList && metadata && {
+	const objectResponse = !isLogList && !isHelmList && response?.kind !== "Status" && metadata && {
 		name: metadata.name, namespace: metadata.namespace,
 		uid: metadata.uid, resourceVersion: metadata.resourceVersion,
 		apiVersion: response.apiVersion, kind: response.kind,
@@ -253,22 +352,28 @@ export function parseProductionBaselineAuditEvent(row: any): AuditEvent {
 	const installationId = objectRef?.resource === "namespaces" && objectRef.name === "agent-infra"
 		? decode(record.responseObject)?.metadata?.labels?.["agent-infra.agora.io/bootstrap-id"]
 		: undefined;
-	const stagingRequest = isStagingHistory && record.stage === "ResponseComplete" ? decode(record.requestObject) : undefined;
+	const stagingRequest = isStagingHistory ? decode(record.requestObject) : undefined;
 	const conditions = record.verb === "delete" ? stagingRequest?.preconditions : undefined;
 	const preconditions = typeof conditions?.uid === "string" && typeof conditions.resourceVersion === "string"
 		? { uid: conditions.uid, resourceVersion: conditions.resourceVersion } : undefined;
 	const request = helmAuditRecord(stagingRequest);
 	const helmResponse = isStagingHistory || isHelmRead ? helmAuditRecord(response) : undefined;
-	const stagingHistory = preconditions || request || helmResponse ? { preconditions, request, response: helmResponse } : undefined;
+	const responseFacts = (isStagingHistory || isHelmRead) && response?.kind !== "Status"
+		? helmAuditFacts(response, helmRoute?.[2] ? { name: helmRoute[2], namespace: helmRoute[1]! } : undefined) : undefined;
+	const stagingHistory = preconditions || request || helmResponse || responseFacts
+		? { preconditions, request, response: helmResponse, ...(responseFacts && { responseFacts }) } : undefined;
 	const deleteOptions = (isDeploymentLog || isStagingHistory) && record.verb === "delete"
 		? decode(record.requestObject) : undefined;
 	const logPreconditions = isDeploymentLog ? deleteOptions?.preconditions : undefined;
 	const logDeletion = typeof logPreconditions?.uid === "string" && typeof logPreconditions.resourceVersion === "string"
 		? { uid: logPreconditions.uid, resourceVersion: logPreconditions.resourceVersion } : undefined;
+	const deletionBody = (isDeploymentLog || isStagingHistory) && record.verb === "delete" ? decode(record.responseObject) : undefined;
+	const deleteResponse = deletionBody == null ? undefined : deletionBody?.kind === "Status"
+		? { status: statusFacts(deletionBody) }
+		: { secret: secretIdentity(deletionBody) };
 	const savedLog = isDeploymentLog && record.verb === "patch" ? decode(record.requestObject) : undefined;
-	const logSaveRequest = savedLog && { name: savedLog.metadata?.name, namespace: savedLog.metadata?.namespace,
-		apiVersion: savedLog.apiVersion, kind: savedLog.kind, type: savedLog.type,
-		label: savedLog.metadata?.labels?.["agent-infra.agora.io/deploy-log"] };
+	const logSaveRequest = savedLog && secretIdentity(savedLog);
+	const logSaveResponse = isDeploymentLog && record.verb === "patch" && response ? secretIdentity(response) : undefined;
 	const deleteDryRun = deleteOptions?.dryRun !== undefined &&
 		(!Array.isArray(deleteOptions.dryRun) || deleteOptions.dryRun.length > 0);
 	const completeList = (isLogList || isHelmList) && Array.isArray(response?.items) &&
@@ -277,11 +382,19 @@ export function parseProductionBaselineAuditEvent(row: any): AuditEvent {
 		(response.metadata.continue === undefined || response.metadata.continue === "") &&
 		(response.metadata.remainingItemCount === undefined || response.metadata.remainingItemCount === 0);
 	let inventory: AuditEvent["logListInventory"];
+	const helmListFacts = isHelmList && Array.isArray(response?.items) ? response.items.flatMap((item: any) => {
+		const name = item?.metadata?.name;
+		const namespace = helmRoute?.[1] ?? objectRef?.namespace;
+		if (!namespace || typeof name !== "string" || !/^sh\.helm\.release\.v1\.agent-infra\.v[0-9]+$/u.test(name)) return [];
+		const facts = helmAuditFacts(item, { name, namespace });
+		return facts ? [facts] : [];
+	}) as HelmAuditFacts[] : undefined;
 	if (completeList) {
 		const objects: Array<[string, string, string, string]> = [];
 		for (const item of response.items) {
 			const { name, namespace, uid, resourceVersion, creationTimestamp } = item?.metadata ?? {};
-			if (namespace !== objectRef.namespace || ![name, uid, resourceVersion].every(value => typeof value === "string" && value)) break;
+			if (namespace !== (objectRef?.namespace ?? helmRoute?.[1]) ||
+				![name, uid, resourceVersion].every(value => typeof value === "string" && value)) break;
 			if (isLogList && (!Number.isFinite(Date.parse(creationTimestamp)) ||
 				item.metadata.labels?.["agent-infra.agora.io/deploy-log"] !== "true")) break;
 			objects.push([name, uid, resourceVersion, creationTimestamp ?? ""]);
@@ -306,8 +419,11 @@ export function parseProductionBaselineAuditEvent(row: any): AuditEvent {
 		...(isLogList && completeList && { logListExhausted: true }),
 		...(isLogList && inventory && { logListInventory: inventory }),
 		...(isHelmList && inventory && { helmListInventory: inventory }),
+		...(helmListFacts?.length && { helmListFacts }),
 		...(logDeletion && { logDeletion }),
+		...(deleteResponse && { deleteResponse }),
 		...(logSaveRequest && { logSaveRequest }),
+		...(logSaveResponse && { logSaveResponse }),
 		...(deleteDryRun && { deleteDryRun }),
 		...(authorization && { authorization }),
 	};
@@ -327,6 +443,7 @@ export function auditResponseComplete(group: AuditEvent[]) {
 	const path = new URL(terminal.requestURI, "https://kubernetes.default.svc").pathname;
 	const secretPath = /^\/api\/v1\/namespaces\/([^/]+)\/secrets(?:\/([^/]+))?$/u.exec(path);
 	const log = /^\/api\/v1\/namespaces\/(agent-infra-deploy-logs|agent-infra-deployer)\/secrets\/(deploy-log-\d+-\d+-(?:apply|plan))$/u.exec(path);
+	const deleted = terminal.stagingHistory?.preconditions ?? terminal.logDeletion;
 	const stages = ["RequestReceived", "ResponseStarted", "ResponseComplete"];
 	const seen = new Set<string>();
 	for (const event of [...group].sort((left, right) => stages.indexOf(left.stage) - stages.indexOf(right.stage))) {
@@ -334,8 +451,10 @@ export function auditResponseComplete(group: AuditEvent[]) {
 		const time = receiverTime(event.stageTimestamp);
 		const finish = receiverTime(terminal.stageTimestamp);
 		const earlier = stages.slice(0, stages.indexOf(event.stage));
-		const body = event.logSaveRequest;
 		const ref = event.objectRef;
+		const logBodyAgrees = (body: SecretIdentity) => log && matches(body.name, log[2]) && matches(body.namespace, log[1]) &&
+			matches(body.apiVersion, "v1") && matches(body.kind, "Secret") && matches(body.type, "Opaque") &&
+			matches(body.label, "true") && matches(body.uid, terminal.objectResponse?.uid);
 		if (!stages.includes(event.stage) || seen.has(event.stage) || (secretPath && (
 			(ref?.resource && ref.resource !== "secrets") || (ref?.namespace && ref.namespace !== secretPath[1]) ||
 			(ref?.name && (secretPath[2] ? ref.name !== secretPath[2] : event.verb === "list")) || event.objectRef?.apiGroup ||
@@ -350,12 +469,16 @@ export function auditResponseComplete(group: AuditEvent[]) {
 			!isDeepStrictEqual(event.impersonatedUser, terminal.impersonatedUser) ||
 			(event.responseStatus?.code !== undefined && event.responseStatus.code !== terminal.responseStatus!.code) ||
 			(event.deleteDryRun && !terminal.deleteDryRun) ||
+			(deleted && secretPath?.[2] && terminal.responseStatus!.code === 200 &&
+				!confirmsDeletion(event, secretPath[2], secretPath[1]!, deleted.uid, 200)) ||
+			(event.stagingHistory?.preconditions && deleted && !isDeepStrictEqual(event.stagingHistory.preconditions, deleted)) ||
+			(event.logDeletion && deleted && !isDeepStrictEqual(event.logDeletion, deleted)) ||
+			(event.stagingHistory?.request && terminal.stagingHistory?.request &&
+				!isDeepStrictEqual(event.stagingHistory.request, terminal.stagingHistory.request)) ||
 			(event.authorization?.decision && terminal.authorization?.decision &&
 				event.authorization.decision !== terminal.authorization.decision) ||
-			(body && (!log || (body.name !== undefined && body.name !== log[2]) ||
-				(body.namespace !== undefined && body.namespace !== log[1]) ||
-				(body.apiVersion !== undefined && body.apiVersion !== "v1") || (body.kind !== undefined && body.kind !== "Secret") ||
-				(body.type !== undefined && body.type !== "Opaque") || (body.label !== undefined && body.label !== "true"))) ||
+			(event.logSaveRequest && !logBodyAgrees(event.logSaveRequest)) ||
+			(event.logSaveResponse && !logBodyAgrees(event.logSaveResponse)) ||
 			(event.objectRef?.uid && terminal.objectResponse?.uid && event.objectRef.uid !== terminal.objectResponse.uid) ||
 			(terminal.verb === "get" && event.objectRef?.resourceVersion && terminal.objectResponse?.resourceVersion &&
 				event.objectRef.resourceVersion !== terminal.objectResponse.resourceVersion) ||

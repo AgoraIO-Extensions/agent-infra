@@ -5,7 +5,8 @@ import { request } from "node:https";
 import { isAbsolute, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { inClusterKubernetesServer, kubernetesOidcToken, kubernetesRunnerCaFile } from "./github-oidc-credential.ts";
-import { confirmHistoricalOrdinaryReadbacks, receiverTime, type HistoricalGateBounds } from "./historical-ordinary-readback-records.ts";
+import { confirmHistoricalOrdinaryReadbacks, receiverTime, type HistoricalGateBounds, type HistoricalReplicaBudget } from "./historical-ordinary-readback-records.ts";
+import { ordinaryManifestRevision } from "./ordinary-manifest-revision.ts";
 import { measurementAdoptionIsFresh, productionMeasurementAuthorizationRevision, productionMeasurementPrincipal } from "./preflight-attempts.ts";
 import { auditResponseComplete, type AuditEvent, type AuditTarget } from "./production-baseline-audit.ts";
 import { affectsProtectedDeploymentLog, confirmAcceptanceEffects, observeAcceptanceAudit } from "./production-baseline-acceptance.ts";
@@ -462,7 +463,7 @@ function confirmMeasuredPublication(events: AuditEvent[], mutations: AuditEvent[
 
 export function proveHistoricalBaseline(events: AuditEvent[], snapshot: BaselineSnapshot, sources: Map<number, HistoricalLog>,
 	gateBounds: ReadonlyMap<number, HistoricalGateBounds>, planWindows?: HistoricalPlanWindows, consumed?: string, measurement?: HistoricalAnchorMeasurement,
-	staging?: { records: StagingHistoryRecords; verifiedBefore: string }, retention?: ReadonlySet<string>) {
+	staging?: { records: StagingHistoryRecords; verifiedBefore: string; replicaBudgets?: HistoricalReplicaBudget[] }, retention?: ReadonlySet<string>) {
 	const successfulRunStart = historicalBaselineWindow.startedAt;
 	const successfulRunEnd = historicalApplySteps.get(49325066018)![1];
 	const { origin: anchor, save: anchorLog } = namedRunAudit(events, historicalProductionBaseline.run, successfulRunStart, successfulRunEnd, sources.get(historicalProductionBaseline.run));
@@ -493,6 +494,18 @@ export function proveHistoricalBaseline(events: AuditEvent[], snapshot: Baseline
 		return event;
 	}), staging.records, { namespace: snapshot.historyNamespace, uid: snapshot.historyNamespaceUid, helm: snapshot.helm },
 		relevant.filter(unsettledOrAfterAnchor), successfulRunEnd, staging.verifiedBefore) : undefined;
+	if (staging?.replicaBudgets) {
+		const archives = new Map(staged!.manifestArchives.map(archive => [archive.version, archive]));
+		const active = archives.get(snapshot.adoption.revision);
+		assert(active, "original API replica manifest unavailable");
+		const revision = ordinaryManifestRevision(active, version => archives.get(version));
+		const archive = archives.get(revision)!;
+		assert(staging.replicaBudgets.every(budget => budget.manifestRevision === revision &&
+			budget.discoveries <= 8 * archive.apiReplicas && budget.mostRedemptions <= 8 * archive.apiReplicas &&
+			budget.discoveredPods <= archive.apiReplicas && (!budget.collected || budget.discoveredPods === archive.apiReplicas) &&
+			(budget.discoveredPods !== archive.apiReplicas || budget.discoveries === budget.lastNewDiscovery)),
+			"original replica readback exceeds the frozen manifest or request budget");
+	}
 	assert(staging || mutationIds.length === 0, "Helm history changed after the original Apply");
 	assert(!relevant.some(event => event.verb === "deletecollection" &&
 		new URL(event.requestURI, inClusterKubernetesServer).pathname === `/api/v1/namespaces/${snapshot.historyNamespace}/secrets` &&
@@ -747,6 +760,7 @@ export async function reserveBaselineConfirmation(input: {
 	recordConsumption?: (result: { state: "consumed"; marker: string; auditId: string }) => void;
 	readObject: () => BaselineObject;
 	readAudit: () => AuditEvent[] | Promise<AuditEvent[]>;
+	confirmAudit?: (events: AuditEvent[], consumed: string) => Promise<void>;
 	window?: () => ClaimWindow;
 }) {
 	assert(!input.snapshot.baseline.marker && isDeepStrictEqual(input.readObject(), input.snapshot.baseline), "baseline consumption drift");
@@ -774,6 +788,7 @@ export async function reserveBaselineConfirmation(input: {
 			event.objectRef?.resourceVersion === claimed.object.version),
 		"baseline consumption audit unavailable");
 	input.recordConsumption?.(result);
+	await input.confirmAudit?.(audits, result.auditId);
 	assert(isDeepStrictEqual(claimed.object, input.readObject()), "the consumed baseline changed during its readback");
 	return { result, object: claimed.object, managerHash };
 }
@@ -811,9 +826,8 @@ export async function runProtectedBaselineConfirmation(input: {
 	const planJob = historicalBaselinePlanJob(api, self, input.phase);
 	const snapshot = await input.readSnapshot();
 	if (!isDeepStrictEqual(first.snapshot, snapshot)) throw new Error("the first independent Verify did not observe the current baseline");
-	const verifyHistory = async (events: AuditEvent[], logs: Map<number, HistoricalLog>, consumed?: string) => {
+	const verifyHistory = async (events: AuditEvent[], logs: Map<number, HistoricalLog>, records: unknown, consumed?: string) => {
 		const acceptance = observeAcceptanceAudit(history.acceptanceHistory, events);
-		const records = input.readRedemptions();
 		const supplemental = records as { acceptance?: unknown; staging?: StagingHistoryRecords } | undefined;
 		if (!supplemental?.acceptance) {
 			for (const { attempt, saves, lists } of acceptance)
@@ -833,7 +847,8 @@ export async function runProtectedBaselineConfirmation(input: {
 		const planWindows = new Map(history.readbackWindows!.map(window => [window.run, window.planWindow]));
 		assert(supplemental?.staging, "staging history native batch and kept records unavailable");
 		const baseline = proveHistoricalBaseline(events, snapshot, logs, readbacks.bounds, planWindows,
-			consumed, history.anchorMeasurement, { records: supplemental.staging, verifiedBefore: first.startedAt }, retention);
+			consumed, history.anchorMeasurement, { records: supplemental.staging, verifiedBefore: first.startedAt,
+				replicaBudgets: readbacks.replicaBudgets }, retention);
 		return {
 			confirmation: baselineDigest({ baseline, acceptanceEffects }),
 			ordinaryReadbacks: baselineDigest(readbacks.originals),
@@ -843,7 +858,7 @@ export async function runProtectedBaselineConfirmation(input: {
 	assert(audit.cluster === target.cluster, "ACK audit did not come from the assigned cluster");
 	const auditSource = { cluster: audit.cluster, project: audit.project };
 	const originalLogs = input.readLogs();
-	const original = await verifyHistory(audit.events, originalLogs);
+	const original = await verifyHistory(audit.events, originalLogs, input.readRedemptions());
 	const expected: BaselinePlan = { ...original, verifyRun: target.verifyRun, cluster: target.cluster, region: target.region,
 		sourceSha: target.sourceSha, correctedFailure: history.latestPlanFailure, failedPlan: history.latestPlan, snapshot, auditSource,
 		identity: requestIdentity(env),
@@ -902,7 +917,8 @@ export async function runProtectedBaselineConfirmation(input: {
 	confirmFrozenActions();
 	const preclaimAudit = await readOriginalAudit();
 	const preclaimLogs = input.readLogs();
-	assert(isDeepStrictEqual(await verifyHistory(preclaimAudit, preclaimLogs), original),
+	const preclaimRedemptions = input.readRedemptions();
+	assert(isDeepStrictEqual(await verifyHistory(preclaimAudit, preclaimLogs, preclaimRedemptions), original),
 		"the original audit evidence changed before consumption");
 	const claimWindow = () => ({ start: jobs.applyStep.started_at, end: new Date().toISOString(),
 		run: runId, attempt: receipt.run!.attempt, identity: expected.identity });
@@ -917,6 +933,10 @@ export async function runProtectedBaselineConfirmation(input: {
 		recordConsumption: result => { receipt.baselineConsumption = result; },
 		readObject: input.readObject,
 		readAudit: readOriginalAudit,
+		confirmAudit: async (events, id) => {
+			assert(isDeepStrictEqual(await verifyHistory(events, preclaimLogs, preclaimRedemptions, id), original),
+				"the original audit evidence changed at consumption");
+		},
 		window: claimWindow,
 	});
 	const final = await input.readSnapshot();
@@ -932,7 +952,7 @@ export async function runProtectedBaselineConfirmation(input: {
 		event.auditID === consumed.result.auditId && completed(event, 200) && event.objectRef?.resourceVersion === consumed.object.version),
 		"baseline consumption audit unavailable at final observation");
 	const laterLogs = input.readLogs();
-	const afterConsume = await verifyHistory(afterAudit, laterLogs, consumed.result.auditId);
+	const afterConsume = await verifyHistory(afterAudit, laterLogs, input.readRedemptions(), consumed.result.auditId);
 	if (!isDeepStrictEqual(afterConsume, original))
 		throw new Error("the original audit evidence changed after consumption");
 	confirmFrozenActions();

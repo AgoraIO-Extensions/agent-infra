@@ -31,11 +31,14 @@ export const nativeAuditVariants = [
 	"log-cross-stage-list-ref",
 	"log-cross-stage-fallback-status",
 	"log-save-conflicting-body",
+	"log-save-unbound-uid",
+	"log-save-conflicting-response",
 	"log-future-save",
 	"log-future-primary",
 	"log-future-fallback",
 	"log-delete-dry-run",
 	"log-delete-conflicting-ref",
+	"log-delete-conflicting-response",
 ];
 
 export function addEarlyLogStage(events) {
@@ -149,6 +152,28 @@ export function applyNativeAuditVariant(mode, events, staging) {
 			}),
 		);
 	if (
+		mode === "log-save-unbound-uid" ||
+		mode === "log-save-conflicting-response"
+	) {
+		const raw = {
+			...save,
+			responseObject: {
+				kind: "Secret",
+				apiVersion: "v1",
+				metadata: save.objectResponse,
+			},
+		};
+		if (mode === "log-save-unbound-uid")
+			raw.requestObject = {
+				metadata: { uid: "04529d82-c94a-4725-82af-d569905d08af" },
+			};
+		else
+			raw.responseObject.metadata.labels = {
+				"agent-infra.agora.io/deploy-log": "false",
+			};
+		Object.assign(save, parseProductionBaselineAuditEvent(raw));
+	}
+	if (
 		["log-future-save", "log-future-primary", "log-future-fallback"].includes(
 			mode,
 		)
@@ -177,7 +202,7 @@ export function applyNativeAuditVariant(mode, events, staging) {
 		}
 		Object.assign(list, parseProductionBaselineAuditEvent(raw));
 	}
-	if (mode === "log-delete-dry-run" || mode === "log-delete-conflicting-ref") {
+	if (mode.startsWith("log-delete-")) {
 		const deleted = record(events, "synthetic-retention-delete");
 		if (mode === "log-delete-dry-run")
 			Object.assign(
@@ -192,7 +217,22 @@ export function applyNativeAuditVariant(mode, events, staging) {
 					},
 				}),
 			);
-		else deleted.objectRef.name = save.objectRef.name;
+		else if (mode === "log-delete-conflicting-ref")
+			deleted.objectRef.name = save.objectRef.name;
+		else
+			Object.assign(
+				deleted,
+				parseProductionBaselineAuditEvent({
+					...deleted,
+					requestObject: { preconditions: deleted.logDeletion },
+					responseObject: {
+						kind: "Status",
+						status: "Success",
+						code: 200,
+						details: { uid: save.objectResponse.uid },
+					},
+				}),
+			);
 	}
 }
 
@@ -200,10 +240,15 @@ export const nativeReadbackVariants = [
 	"ordinary-reversed-result",
 	"ordinary-reversed-send",
 	"ordinary-403-with-gate",
+	"ordinary-overlapping-discovery",
 	"ordinary-second-redemption",
 	"principal-reversed-microseconds",
+	"acceptance-reversed-request",
+	"acceptance-child-before-parent",
+	"acceptance-coverage-start-late",
 	"worker-failure-observed-before-start",
 	"worker-failure-observed-after-cleanup",
+	"worker-failure-reversed-cleanup",
 	"worker-failure-rejected-terminal",
 ];
 
@@ -232,7 +277,10 @@ export function applyNativeReadbackVariant(mode, records) {
 			const scope = records.submissions[0].scopeId;
 			const pair = records.submissions.filter(
 				(row) =>
-					row.scopeId === scope && !row.request.startsWith("wrong-replica-"),
+					row.scopeId === scope &&
+					!row.request.startsWith("wrong-replica-") &&
+					(mode !== "ordinary-overlapping-discovery" ||
+						row.kind === "discover"),
 			);
 			const requests = new Set(pair.map((row) => row.request));
 			const decisions = records.decisions.filter((row) =>
@@ -247,7 +295,11 @@ export function applyNativeReadbackVariant(mode, records) {
 						key,
 						["id", "request", "challenge"].includes(key)
 							? value + "-duplicate"
-							: value,
+							: mode === "ordinary-second-redemption" &&
+									typeof value === "string" &&
+									/^(?:sent|received|started|finished|expires)At$/u.test(key)
+								? new Date(Date.parse(value) + 12_000).toISOString()
+								: value,
 					]),
 				);
 			records.submissions.push(...pair.map(copy));
@@ -266,6 +318,26 @@ export function applyNativeReadbackVariant(mode, records) {
 	const worker = records.acceptance[3].operations.find(
 		(op) => op.source === "worker" && op.template === "codex",
 	);
+	const row = records.acceptance[3];
+	const request = row.requests.find((item) => item.id === worker.parent);
+	if (mode === "acceptance-reversed-request") {
+		request.startedAt = request.startedAt.replace(".000Z", ".000900Z");
+		request.completedAt = request.startedAt.replace(".000900Z", ".000100Z");
+	}
+	if (mode === "acceptance-child-before-parent") {
+		request.startedAt = request.startedAt.replace(".000Z", ".000900Z");
+		worker.startedAt = request.startedAt.replace(".000900Z", ".000100Z");
+	}
+	if (mode === "acceptance-coverage-start-late")
+		row.coverage[0].from = row.coverage[0].from.replace(
+			/(?:\.000)?Z$/u,
+			".000900Z",
+		);
+	if (mode === "worker-failure-reversed-cleanup") {
+		delete worker.resultObservedAt;
+		worker.startedAt = worker.completedAt.replace(".000Z", ".000900Z");
+		worker.completedAt = worker.completedAt.replace(".000Z", ".000100Z");
+	}
 	if (mode === "worker-failure-observed-before-start")
 		worker.resultObservedAt = new Date(
 			Date.parse(worker.startedAt) - 1_000,

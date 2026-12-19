@@ -13,7 +13,22 @@ const digest = (value) => createHash("sha256").update(value).digest("hex");
 const systemActor = "synthetic-staging-administrator";
 const approvalReason = "synthetic exact plan authorization";
 
-function nativeSecret(revision, namespace, uid, resourceVersion, status) {
+function nativeSecret(
+	revision,
+	namespace,
+	uid,
+	resourceVersion,
+	status,
+	replicas,
+	description,
+) {
+	const manifest = `apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: agent-infra-api\n  namespace: ${source}\nspec:\n  replicas: ${replicas}\n`;
+	const release = JSON.stringify({
+		version: revision,
+		info: { status, description },
+		manifest,
+		config: {},
+	});
 	return {
 		apiVersion: "v1",
 		kind: "Secret",
@@ -26,7 +41,7 @@ function nativeSecret(revision, namespace, uid, resourceVersion, status) {
 			labels: { status },
 		},
 		data: {
-			release: Buffer.from(`${namespace}:${revision}:${status}`).toString(
+			release: Buffer.from(Buffer.from(release).toString("base64")).toString(
 				"base64",
 			),
 		},
@@ -52,6 +67,7 @@ export function stagingFixture(
 		namespace: source,
 		name: "agent-infra-api",
 	},
+	{ replicas = 1, rollbackTo } = {},
 ) {
 	const targetNamespace = {
 		release: "agent-infra",
@@ -88,6 +104,10 @@ export function stagingFixture(
 						sourceUid,
 						revision === 176 ? snapshot.helm.version : `1${revision}`,
 						status,
+						replicas,
+						revision === 176 && rollbackTo
+							? `Rollback to ${rollbackTo}`
+							: undefined,
 					);
 		const old =
 			action === "create"
@@ -98,6 +118,7 @@ export function stagingFixture(
 						targetObjectUid,
 						`2${revision}`,
 						action === "replace" ? "deployed" : status,
+						replicas,
 					);
 		const current =
 			action === "retire"
@@ -110,6 +131,7 @@ export function stagingFixture(
 							targetObjectUid,
 							`4${revision}`,
 							status,
+							replicas,
 						);
 		return {
 			revision,
