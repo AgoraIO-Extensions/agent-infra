@@ -8,6 +8,8 @@ import { inClusterKubernetesServer, kubernetesOidcToken, kubernetesRunnerCaFile 
 import { confirmHistoricalOrdinaryReadbacks, receiverTime, type HistoricalGateBounds } from "./historical-ordinary-readback-records.ts";
 import { measurementAdoptionIsFresh, productionMeasurementAuthorizationRevision, productionMeasurementPrincipal } from "./preflight-attempts.ts";
 import type { AuditEvent, AuditTarget } from "./production-baseline-audit.ts";
+import { confirmAcceptanceEffects, observeAcceptanceAudit } from "./production-baseline-acceptance.ts";
+import { verifyStagingHistoryChange, type StagingHistoryRecords } from "./production-baseline-staging-history.ts";
 import type { ProductionAdoption } from "./production-adoption.ts";
 import type { Receipt } from "./production-deploy.ts";
 import type { previewArtifactReader } from "../release/preview-artifact.ts";
@@ -505,7 +507,8 @@ function confirmMeasuredPublication(events: AuditEvent[], mutations: AuditEvent[
 }
 
 export function proveHistoricalBaseline(events: AuditEvent[], snapshot: BaselineSnapshot, sources: Map<number, HistoricalLog>,
-	gateBounds: ReadonlyMap<number, HistoricalGateBounds>, planWindows?: HistoricalPlanWindows, consumed?: string, measurement?: HistoricalAnchorMeasurement) {
+	gateBounds: ReadonlyMap<number, HistoricalGateBounds>, planWindows?: HistoricalPlanWindows, consumed?: string, measurement?: HistoricalAnchorMeasurement,
+	stagingRecords?: Array<{ auditId: string; records: StagingHistoryRecords }>) {
 	const successfulRunStart = historicalBaselineWindow.startedAt;
 	const successfulRunEnd = historicalApplySteps.get(49325066018)![1];
 	const { origin: anchor, save: anchorLog } = namedRunAudit(events, historicalProductionBaseline.run, successfulRunStart, successfulRunEnd, sources.get(historicalProductionBaseline.run));
@@ -526,11 +529,31 @@ export function proveHistoricalBaseline(events: AuditEvent[], snapshot: Baseline
 		successful.some(event => event.objectRef?.uid === snapshot.helm.uid &&
 			event.objectRef?.resourceVersion === snapshot.helm.version && event.responseStatus!.code >= 200 && event.responseStatus!.code < 300),
 		"original successful Apply is not bound to the installed Helm object");
+	const staged = new Map<string, StagingHistoryRecords>();
 	for (const event of liveWrites.filter(unsettledOrAfterAnchor)) {
+		if (staged.has(event.auditID)) continue;
 		const staging = unfencedStagingWrite(terminals.get(event.auditID) ?? event, snapshot);
-		assert(!staging, `staging history ${staging} approval, source continuity and adoption exclusion unproven`);
-		throw new Error("Helm history changed after the original Apply");
+		if (!staging) throw new Error("Helm history changed after the original Apply");
+		const native = terminals.get(event.auditID);
+		const matches = stagingRecords?.filter(record => record.auditId === event.auditID);
+		const records = matches?.[0]?.records;
+		const observed = records?.audit;
+		const nativePayload = observed?.responseObject?.data.release;
+		assert(matches?.length === 1 && native && observed && native.verb === observed.verb &&
+			native.stage === observed.stage && native.responseStatus?.code === observed.responseStatus.code &&
+			native.requestURI === observed.requestURI && native.objectRef?.name === observed.objectRef.name &&
+			native.objectRef?.namespace === observed.objectRef.namespace && native.objectRef?.uid === observed.objectRef.uid &&
+			native.objectRef?.resourceVersion === observed.objectRef.resourceVersion &&
+			(observed.verb === "delete" ? !!observed.requestObject?.preconditions &&
+				isDeepStrictEqual(native.stagingHistory?.preconditions, observed.requestObject.preconditions) :
+				typeof nativePayload === "string" && native.stagingHistory?.releaseSha256 === createHash("sha256").update(nativePayload).digest("hex") &&
+				native.objectResponse?.uid === observed.responseObject?.metadata.uid &&
+				native.objectResponse?.resourceVersion === observed.responseObject?.metadata.resourceVersion),
+			`staging history ${staging} approval, source continuity and adoption exclusion unproven`);
+		verifyStagingHistoryChange(records, snapshot.historyNamespaceUid);
+		staged.set(event.auditID, records);
 	}
+	assert(!stagingRecords || staged.size === stagingRecords.length, "unattributed staging history evidence");
 	assert(!relevant.some(event => event.verb === "deletecollection" &&
 		new URL(event.requestURI, inClusterKubernetesServer).pathname === `/api/v1/namespaces/${snapshot.historyNamespace}/secrets` &&
 		Date.parse(event.requestReceivedTimestamp) >= Date.parse(successfulRunStart)), "Helm history collections may have been removed");
@@ -658,7 +681,8 @@ export function proveHistoricalBaseline(events: AuditEvent[], snapshot: Baseline
 		event.requestURI, event.verb, event.objectRef?.uid, event.objectRef?.resourceVersion,
 		event.requestReceivedTimestamp, event.stageTimestamp, event.user, event.impersonatedUser, event.objectResponse, event.resultPublication, event.measurementLedger, event.resultBytes, event.resultData])
 		.sort(([left], [right]) => String(left).localeCompare(String(right)));
-	return baselineDigest({ snapshot, audits: [terminalFacts(successful), terminalFacts([anchorLog, ...earlierResults, observedResult, ...measuredReads, ...oldResultReads])], logs: [...sources.entries()] });
+	return baselineDigest({ snapshot, audits: [terminalFacts(successful), terminalFacts([anchorLog, ...earlierResults, observedResult, ...measuredReads, ...oldResultReads])],
+		logs: [...sources.entries()], staging: [...staged.entries()] });
 }
 
 function nativeClaim(env: NodeJS.ProcessEnv, original: BaselineObject, marker: string, manager: string) {
@@ -839,7 +863,14 @@ export async function runProtectedBaselineConfirmation(input: {
 	const planJob = historicalBaselinePlanJob(api, self, input.phase);
 	const snapshot = await input.readSnapshot();
 	if (!isDeepStrictEqual(first.snapshot, snapshot)) throw new Error("the first independent Verify did not observe the current baseline");
-	const ordinaryReadbacks = async (logs: Map<number, HistoricalLog>) => {
+	const verifyHistory = async (events: AuditEvent[], logs: Map<number, HistoricalLog>, consumed?: string) => {
+		const acceptance = observeAcceptanceAudit(history.acceptanceHistory, events);
+		const records = input.readRedemptions();
+		const supplemental = records as { acceptance?: unknown; staging?: Parameters<typeof proveHistoricalBaseline>[7] } | undefined;
+		if (!supplemental?.acceptance) {
+			for (const { attempt, saves, lists } of acceptance)
+				input.log(`Historical acceptance ${attempt.run}/1: ACK save records ${saves.length}, retention list records ${lists.length}; business request and downstream originals unavailable`);
+		}
 		assert(isDeepStrictEqual(logs.get(historicalProductionBaseline.run)?.successfulCommands, history.anchorCommands),
 			"original successful Apply receipt and protected commands disagree");
 		const windows = history.readbackWindows!.map(window => {
@@ -847,20 +878,26 @@ export async function runProtectedBaselineConfirmation(input: {
 				"the protected Apply log and original receipt disagree on the terminal command");
 			return { ...window, requiresRedeemRejection: window.results === "failed-deploy" };
 		});
-		return await confirmHistoricalOrdinaryReadbacks(input.readRedemptions(), windows, snapshot, first.startedAt);
+		const readbacks = await confirmHistoricalOrdinaryReadbacks(records, windows, snapshot, first.startedAt);
+		const acceptanceEffects = confirmAcceptanceEffects(acceptance, supplemental?.acceptance, snapshot, first.startedAt);
+		const planWindows = new Map(history.readbackWindows!.map(window => [window.run, window.planWindow]));
+		const baseline = proveHistoricalBaseline(events, snapshot, logs, readbacks.bounds, planWindows,
+			consumed, history.anchorMeasurement, supplemental?.staging);
+		return {
+			confirmation: baselineDigest({ baseline, acceptanceEffects }),
+			ordinaryReadbacks: baselineDigest(readbacks.originals),
+		};
 	};
 	const audit = await input.readAudit();
 	assert(audit.cluster === target.cluster, "ACK audit did not come from the assigned cluster");
 	const auditSource = { cluster: audit.cluster, project: audit.project };
 	const originalLogs = input.readLogs();
-	const planWindows = new Map(history.readbackWindows.map(window => [window.run, window.planWindow]));
-	const originalReadbacks = await ordinaryReadbacks(originalLogs);
-	const confirmation = proveHistoricalBaseline(audit.events, snapshot, originalLogs, originalReadbacks.bounds, planWindows, undefined, history.anchorMeasurement);
-	const expected: BaselinePlan = { confirmation, verifyRun: target.verifyRun, cluster: target.cluster, region: target.region,
+	const original = await verifyHistory(audit.events, originalLogs);
+	const expected: BaselinePlan = { ...original, verifyRun: target.verifyRun, cluster: target.cluster, region: target.region,
 		sourceSha: target.sourceSha, correctedFailure: history.latestPlanFailure, failedPlan: history.latestPlan, snapshot, auditSource,
 		identity: requestIdentity(env),
 		candidateImages: input.candidateImages, candidatePublication: input.candidatePublication,
-		firstVerify: { artifact: first.artifact, job: first.job }, planJob, ordinaryReadbacks: baselineDigest(originalReadbacks.originals) };
+		firstVerify: { artifact: first.artifact, job: first.job }, planJob };
 	if (input.phase === "plan") {
 		receipt.baselinePlan = expected;
 		return;
@@ -892,7 +929,8 @@ export async function runProtectedBaselineConfirmation(input: {
 	};
 	const confirmFrozenActions = () => {
 		const latest = historicalActionsLists(api);
-		readBaselineHistory(latest.runs, latest.maintenance, api, reader, runId);
+		assert(isDeepStrictEqual(readBaselineHistory(latest.runs, latest.maintenance, api, reader, runId), history),
+			"the frozen original Actions history changed");
 		const currentJobs = historicalBaselineApplyJobs(api, runId);
 		confirmPlan(currentJobs.run);
 		assert(isDeepStrictEqual(candidate, readHistoricalBaselineCandidate(currentJobs.run, target.sourceSha, expected.candidateImages, reader)),
@@ -913,9 +951,8 @@ export async function runProtectedBaselineConfirmation(input: {
 	confirmFrozenActions();
 	const preclaimAudit = await readOriginalAudit();
 	const preclaimLogs = input.readLogs();
-	const preclaimReadbacks = await ordinaryReadbacks(preclaimLogs);
-	assert(proveHistoricalBaseline(preclaimAudit, snapshot, preclaimLogs, preclaimReadbacks.bounds, planWindows, undefined, history.anchorMeasurement) === expected.confirmation &&
-		baselineDigest(preclaimReadbacks.originals) === expected.ordinaryReadbacks, "the original audit evidence changed before consumption");
+	assert(isDeepStrictEqual(await verifyHistory(preclaimAudit, preclaimLogs), original),
+		"the original audit evidence changed before consumption");
 	const claimWindow = () => ({ start: jobs.applyStep.started_at, end: new Date().toISOString(),
 		run: runId, attempt: receipt.run!.attempt, identity: expected.identity });
 	const marker = historicalBaselineClaimMarker(expected, planArtifact,
@@ -944,9 +981,8 @@ export async function runProtectedBaselineConfirmation(input: {
 		event.auditID === consumed.result.auditId && completed(event, 200) && event.objectRef?.resourceVersion === consumed.object.version),
 		"baseline consumption audit unavailable at final observation");
 	const laterLogs = input.readLogs();
-	const finalReadbacks = await ordinaryReadbacks(laterLogs);
-	const afterConsume = proveHistoricalBaseline(afterAudit, snapshot, laterLogs, finalReadbacks.bounds, planWindows, consumed.result.auditId, history.anchorMeasurement);
-	if (afterConsume !== expected.confirmation || baselineDigest(finalReadbacks.originals) !== expected.ordinaryReadbacks)
+	const afterConsume = await verifyHistory(afterAudit, laterLogs, consumed.result.auditId);
+	if (!isDeepStrictEqual(afterConsume, original))
 		throw new Error("the original audit evidence changed after consumption");
 	confirmFrozenActions();
 	if (!isDeepStrictEqual(input.readObject(), consumed.object)) throw new Error("the consumed object changed before Apply");

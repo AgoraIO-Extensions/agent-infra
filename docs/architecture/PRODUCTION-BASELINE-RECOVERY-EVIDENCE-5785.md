@@ -45,3 +45,5 @@ node --test --test-name-pattern='#5785' tests/production-deploy.test.mjs tests/a
 `gh api --cache 5m repos/AgoraIO-Extensions/agent-infra/actions/artifacts/17072837575/zip > receipt.zip`。
 先用 `shasum -a 256 receipt.zip` 核对，再用 `unzip -p receipt.zip deploy-receipt.json` 读取。
 正反例使用合成 Kubernetes 和 Actions 原生形态，只证明软件路径和拒绝边界。
+
+受保护 Plan、Apply 写前和一次消费后分别重读同一历史。每次均从现有 ACK 审计读取验收具名日志保存和保留枚举。每笔业务请求须有同安装的两库和 Worker 终态。缺少验收原件、采纳暂存对象、重取漂移和任何可能影响保留的日志删除都会拒绝。当前可用的读面止于原生时间线和可归属的 ACK 事实，缺少普通回读及验收事务原件时无法生成可消费的 Plan。

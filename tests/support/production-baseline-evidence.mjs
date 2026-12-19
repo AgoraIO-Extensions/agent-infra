@@ -28,6 +28,7 @@ import {
 	historicalSuccessfulApplyCommands,
 } from "../../deploy/ack/production-baseline-confirmation.ts";
 import { projectProductionMeasurement } from "../../deploy/ack/production-template-measurement.ts";
+import { acceptanceWindows } from "./production-baseline-redemptions.mjs";
 
 const actor =
 	"repo:AgoraIO-Extensions@110235789/agent-infra@1316991471:environment:production";
@@ -265,6 +266,43 @@ const evidence = () =>
 			resultRequest(49489674128, 310, "2026-12-15T07:38:33Z", { verb: "get" }),
 			structuredClone(historicalPlanLog),
 		])
+		.concat(
+			[...acceptanceWindows].flatMap(([run, start]) => {
+				const at = (seconds) =>
+					new Date(Date.parse(start) + seconds * 1_000).toISOString();
+				const namespace = "agent-infra-deploy-logs";
+				const name = `deploy-log-${run}-1-plan`;
+				const save = audit(
+					run,
+					`acceptance-${run}-save`,
+					name,
+					namespace,
+					at(5),
+				);
+				save.requestURI += "?fieldManager=deploy-executor";
+				save.objectResponse = { name, namespace, uid, resourceVersion: "200" };
+				const list = audit(
+					run,
+					`acceptance-${run}-list`,
+					name,
+					namespace,
+					at(6),
+					{ verb: "list" },
+				);
+				list.requestURI = `/api/v1/namespaces/${namespace}/secrets?labelSelector=agent-infra.agora.io%2Fdeploy-log%3Dtrue`;
+				const fallback = audit(
+					run,
+					`acceptance-${run}-list-fallback`,
+					name,
+					"agent-infra-deployer",
+					at(7),
+					{ verb: "list" },
+				);
+				fallback.requestURI =
+					"/api/v1/namespaces/agent-infra-deployer/secrets?labelSelector=agent-infra.agora.io%2Fdeploy-log%3Dtrue";
+				return [save, list, fallback];
+			}),
+		)
 		.concat(
 			resultRequest(historical[0][0], 4, "2026-12-14T16:40:00Z", {
 				verb: "patch",

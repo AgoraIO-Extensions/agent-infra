@@ -1093,6 +1093,7 @@ const apply = receipt("apply");
 const postClaimDrift = process.env.BASELINE_TEST_POST_CLAIM_DRIFT;
 const claimed = () => !!object().marker;
 if (postClaimDrift) {
+	let acceptanceReads = 0;
 	let postClaimAuditReads = 0;
 	const applyAction = runProtectedBaselineConfirmation({
 		...common,
@@ -1185,18 +1186,42 @@ if (postClaimDrift) {
 					},
 				});
 			}
+			if (postClaimDrift === "acceptance-log-deletion" && claimed()) {
+				const save = observation.events.find(
+					(event) => event.auditID === "event-acceptance-49956852088-save",
+				);
+				observation.events.push({
+					...save,
+					auditID: "synthetic-late-log-delete",
+					verb: "delete",
+					user: { username: "another-writer" },
+				});
+			}
 			return observation;
+		},
+		readRedemptions() {
+			const records = common.readRedemptions();
+			acceptanceReads++;
+			if (postClaimDrift === "acceptance-before-claim" && acceptanceReads === 2)
+				records.acceptance[0].operations =
+					records.acceptance[0].operations.slice(1);
+			if (postClaimDrift === "acceptance-after-claim" && claimed())
+				records.acceptance.at(-1).operations[0].completedAt =
+					"2026-12-17T07:00:00Z";
+			return records;
 		},
 	});
 	await assert.rejects(
 		applyAction,
 		postClaimDrift === "late-migration"
 			? /Job creation/u
-			: /changed after (?:consumption|initial confirmation)|native production Plan|production original artifact|independent post-Plan production Verify|audit source changed|consumption audit unavailable/u,
+			: /changed after (?:consumption|initial confirmation)|native production Plan|production original artifact|independent post-Plan production Verify|audit source changed|consumption audit unavailable|downstream operation|protected log changed/u,
 	);
 	assert.equal(
 		apply.baselineConsumption?.state,
-		postClaimDrift === "audit-split" ? undefined : "consumed",
+		["audit-split", "acceptance-before-claim"].includes(postClaimDrift)
+			? undefined
+			: "consumed",
 	);
 	assert.equal(
 		readAudit().filter(
@@ -1204,7 +1229,7 @@ if (postClaimDrift) {
 				event.verb === "patch" &&
 				event.requestURI.includes("fieldManager=production-baseline"),
 		).length,
-		1,
+		postClaimDrift === "acceptance-before-claim" ? 0 : 1,
 	);
 	process.exit(0);
 }

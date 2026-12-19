@@ -18,7 +18,7 @@ type NativeSecret = { metadata: { name: string; namespace: string; uid: string; 
 	labels: Record<string, string> }; data: { release: string }; type: string };
 type NativeWorkload = { resource: string; metadata: { name: string; namespace: string; uid: string;
 	resourceVersion: string; annotations: Record<string, string> } };
-type Case = {
+export type StagingHistoryRecords = {
 	planFile: string;
 	revision: number;
 	sourceNamespace: { metadata: { name: string; uid: string } };
@@ -35,7 +35,7 @@ type Case = {
 	authoritativeNamespace: { deploy: string; rollback: string };
 };
 
-export function verifyStagingHistoryChange(input: Case, sourceUid: string, approved = stagingRefreshApproval) {
+export function verifyStagingHistoryChange(input: StagingHistoryRecords, sourceUid: string, approved = stagingRefreshApproval) {
 	const { revision, audit, planFile, sourceBefore, sourceAfter, stagedBefore, stagedAfter } = input;
 	const name = releaseName + revision;
 	const plan = JSON.parse(planFile);

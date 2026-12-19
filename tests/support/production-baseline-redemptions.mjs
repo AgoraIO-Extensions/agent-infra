@@ -6,6 +6,76 @@ const times = new Map([
 	[49666752955, "2026-12-15T22:57:00Z"],
 ]);
 
+export const acceptanceWindows = new Map([
+	[49443420597, "2026-12-15T02:03:47Z"],
+	[49462625882, "2026-12-15T04:24:14Z"],
+	[49478174823, "2026-12-15T06:19:46Z"],
+	[49699318331, "2026-12-16T02:12:25Z"],
+	[49956852088, "2026-12-17T02:10:11Z"],
+]);
+
+function acceptanceRecords(archives, installationId, namespaceUid) {
+	return [...acceptanceWindows].flatMap(([run, start]) => {
+		const archive = archives.find(
+			(row) => row.run?.id === run && row.name === "deploy-plan-receipt-1",
+		);
+		if (!archive) return [];
+		const at = (seconds) =>
+			new Date(Date.parse(start) + seconds * 1_000).toISOString();
+		const records = {
+			run,
+			attempt: 1,
+			executor: archive.run.head_sha,
+			artifact: { id: archive.id, digest: archive.digest },
+			log: {
+				save: `event-acceptance-${run}-save`,
+				lists: [
+					`event-acceptance-${run}-list`,
+					`event-acceptance-${run}-list-fallback`,
+				],
+				deletions: [],
+			},
+			coverage: [
+				"task-api",
+				"platform-db",
+				"directory-db",
+				"worker",
+				"protected-logs",
+			].map((source) => ({
+				source,
+				installationId,
+				from: start,
+				through: "2026-12-17T06:17:00Z",
+			})),
+			requests: [
+				{
+					id: `request-${run}`,
+					origin: "production-acceptance",
+					status: 201,
+					installationId,
+					namespaceUid,
+					startedAt: at(2),
+					completedAt: at(3),
+					terminal: "cleaned",
+					children: [`platform-${run}`, `directory-${run}`, `worker-${run}`],
+				},
+			],
+			operations: ["platform-db", "directory-db", "worker"].map((source) => ({
+				id: `${source.replace("-db", "")}-${run}`,
+				source,
+				parent: `request-${run}`,
+				installationId,
+				namespaceUid,
+				startedAt: at(2.1),
+				completedAt: at(4),
+				terminal: "rolled-back",
+				children: [],
+			})),
+		};
+		return [records];
+	});
+}
+
 export async function syntheticHistoricalScopes(archives, snapshot) {
 	const names = {};
 	const published = [...archives];
@@ -48,11 +118,12 @@ export async function syntheticHistoricalScopes(archives, snapshot) {
 }
 
 export function historicalRedemptionFixture(archives, installation) {
+	const archiveList = [...archives];
 	const submissions = [];
 	const decisions = [];
 	const operations = [];
 	const seen = new Set();
-	for (const archive of archives) {
+	for (const archive of archiveList) {
 		if (!archive.name?.startsWith("ordinary-readback-scope-")) continue;
 		const run = archive.run.id;
 		const verified = !seen.has(run);
@@ -136,7 +207,13 @@ export function historicalRedemptionFixture(archives, installation) {
 			});
 		}
 	}
-	return { submissions, decisions, operations };
+	const namespaceUid = submissions[0]?.scope.target.namespaceUid;
+	return {
+		submissions,
+		decisions,
+		operations,
+		acceptance: acceptanceRecords(archiveList, installation, namespaceUid),
+	};
 }
 
 export function addVerifyToExistingGate(records) {

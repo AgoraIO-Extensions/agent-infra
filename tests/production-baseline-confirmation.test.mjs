@@ -102,6 +102,9 @@ test("a successful consumption stops before deployment when the native evidence 
 		"extra-verify",
 		"audit-split",
 		"audit-vanished",
+		"acceptance-before-claim",
+		"acceptance-after-claim",
+		"acceptance-log-deletion",
 	]) {
 		await t.test(change, (check) => runProtectedConfirmation(check, change));
 	}

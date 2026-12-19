@@ -26,6 +26,7 @@ export type AuditEvent = {
 			measurements: ReturnType<typeof archivedMeasurementProof>;
 		} };
 	resultBytes?: string;
+	stagingHistory?: { preconditions?: { uid: string; resourceVersion: string }; releaseSha256?: string };
 	resultData?: { content: string; unrelated: string; archives: string[];
 		ledger: ReturnType<typeof historicalMeasurementAttempts> };
 };
@@ -112,11 +113,14 @@ export function parseProductionBaselineAuditEvent(row: any): AuditEvent {
 	// comes from the server response metadata when the original audit retained it.
 	const isResult = objectRef?.resource === "secrets" && objectRef.namespace === "agent-infra-deployer" &&
 		objectRef.name === "production-preflight-results";
-	const isApplyLog = objectRef?.resource === "secrets" &&
+	const isDeploymentLog = objectRef?.resource === "secrets" &&
 		["agent-infra-deploy-logs", "agent-infra-deployer"].includes(objectRef.namespace) &&
-		/^deploy-log-[0-9]+-1-apply$/u.test(objectRef.name ?? "");
+		/^deploy-log-[0-9]+-1-(?:apply|plan)$/u.test(objectRef.name ?? "");
+	const isStagingHistory = objectRef?.resource === "secrets" && objectRef.namespace === "agent-infra-helm-history" &&
+		/^sh\.helm\.release\.v1\.agent-infra\.v[0-9]+$/u.test(objectRef.name ?? "");
 	const response = record.stage === "ResponseComplete" &&
-		(isResult && ["get", "patch"].includes(record.verb) || isApplyLog && record.verb === "patch")
+		(isResult && ["get", "patch"].includes(record.verb) || isDeploymentLog && record.verb === "patch" ||
+			isStagingHistory && ["create", "update"].includes(record.verb))
 		? decode(record.responseObject) : undefined;
 	const metadata = response?.metadata;
 	const objectResponse = metadata && {
@@ -188,12 +192,19 @@ export function parseProductionBaselineAuditEvent(row: any): AuditEvent {
 	const installationId = objectRef?.resource === "namespaces" && objectRef.name === "agent-infra"
 		? decode(record.responseObject)?.metadata?.labels?.["agent-infra.agora.io/bootstrap-id"]
 		: undefined;
+	const conditions = isStagingHistory && record.stage === "ResponseComplete" && record.verb === "delete"
+		? decode(record.requestObject)?.preconditions : undefined;
+	const releaseSha256 = isStagingHistory && typeof response?.data?.release === "string" &&
+		response.type === "helm.sh/release.v1" ? createHash("sha256").update(response.data.release).digest("hex") : undefined;
+	const stagingHistory = typeof conditions?.uid === "string" && typeof conditions.resourceVersion === "string"
+		? { preconditions: { uid: conditions.uid, resourceVersion: conditions.resourceVersion } }
+		: releaseSha256 ? { releaseSha256 } : undefined;
 	const value: AuditEvent = {
 		auditID: record.auditID, stage: record.stage, verb: record.verb, requestURI: record.requestURI,
 		user: decode(record.user), impersonatedUser: decode(record.impersonatedUser),
 		requestReceivedTimestamp: record.requestReceivedTimestamp, stageTimestamp: record.stageTimestamp,
 		responseStatus: decode(record.responseStatus), objectRef, installationId, ...(objectResponse && { objectResponse }), ...(resultPublication && { resultPublication }), ...(measurementLedger && { measurementLedger }),
-		...(resultBytes && { resultBytes }), ...(resultData && { resultData }),
+		...(resultBytes && { resultBytes }), ...(resultData && { resultData }), ...(stagingHistory && { stagingHistory }),
 	};
 	assert(typeof value.auditID === "string" && value.auditID && typeof value.stage === "string" &&
 		typeof value.requestURI === "string" && typeof value.verb === "string" && typeof value.user?.username === "string" &&
@@ -232,9 +243,10 @@ export function readProductionBaselineAudit(query: CloudQuery, target: AuditTarg
 	].join(" or ");
 	const events: AuditEvent[] = [];
 	const seen = new Set<string>();
+	const logLists = '(verb: list and (requestURI: "agent-infra-deploy-logs" or requestURI: "agent-infra-deployer") and requestURI: "deploy-log")';
 	for (let page = 0; page < maxPages; page++) {
 		const response = query(["sls", "get-logs-v2", ...location, "--from", String(lower), "--to", String(upper),
-			"--query", `((${scope}) and (verb: create or verb: update or verb: patch or verb: delete or verb: deletecollection)) or ((objectRef.resource: namespaces or objectRef.name: production-secret-baseline or requestURI: "production-secret-baseline" or objectRef.name: production-preflight-results or requestURI: "production-preflight-results") and verb: get)`,
+			"--query", `((${scope}) and (verb: create or verb: update or verb: patch or verb: delete or verb: deletecollection)) or ((objectRef.resource: namespaces or objectRef.name: production-secret-baseline or requestURI: "production-secret-baseline" or objectRef.name: production-preflight-results or requestURI: "production-preflight-results") and verb: get) or ${logLists}`,
 			"--line", "100", "--offset", String(page * 100), "--reverse", "false"]);
 		assert(response?.meta?.progress === "Complete" && Array.isArray(response.data) &&
 			response.meta.count === response.data.length && response.data.length <= 100, "ACK audit query incomplete");

@@ -1,0 +1,147 @@
+import assert from "node:assert/strict";
+import { isDeepStrictEqual } from "node:util";
+import { receiverTime } from "./historical-ordinary-readback-records.ts";
+import type { AuditEvent } from "./production-baseline-audit.ts";
+import type { BaselineSnapshot } from "./production-baseline-confirmation.ts";
+import type { readBaselineHistory } from "../release/production-baseline-history.ts";
+
+type Acceptance = ReturnType<typeof readBaselineHistory>["acceptanceHistory"][number];
+const protectedLogs = ["agent-infra-deploy-logs", "agent-infra-deployer"];
+const sources = ["task-api", "platform-db", "directory-db", "worker", "protected-logs"] as const;
+type Source = typeof sources[number];
+type Operation = { id: string; parent: string; source: Source; installationId: string; namespaceUid: string;
+	startedAt: string; completedAt: string; terminal: "rejected" | "rolled-back" | "cleaned"; children: string[] };
+type Request = Omit<Operation, "parent" | "source"> & { origin: "production-acceptance"; status: number };
+type RunRecords = {
+	run: number; attempt: number; artifact: Acceptance["plan"]; executor: string;
+	coverage: Array<{ source: Source; installationId: string; from: string; through: string }>;
+	requests: Request[]; operations: Operation[];
+	log: { save: string; lists: string[]; deletions: string[] };
+};
+
+const requestRun = (event: AuditEvent) => event.user.extra?.["agent-infra.agora.io/github-run-id"]?.[0];
+const occurred = (event: AuditEvent, attempt: Acceptance) => {
+	const start = receiverTime(event.requestReceivedTimestamp);
+	const end = receiverTime(event.stageTimestamp);
+	const from = receiverTime(attempt.startedAt);
+	const to = receiverTime(attempt.completedAt);
+	return start && end && from && to && from.end <= start.start && start.start <= end.start && end.end <= to.start;
+};
+const route = (event: AuditEvent) => new URL(event.requestURI, "https://kubernetes.default.svc");
+const logCollection = (namespace: string) => `/api/v1/namespaces/${namespace}/secrets`;
+const actorIsProduction = (event: AuditEvent) =>
+	event.user.username === "repo:AgoraIO-Extensions@110235789/agent-infra@1316991471:environment:production" ||
+	event.user.username === "system:serviceaccount:agent-infra-deployer:production-deployer";
+
+export function observeAcceptanceAudit(attempts: Acceptance[], events: AuditEvent[]) {
+	return attempts.map(attempt => {
+		const attributable = events.filter(event => requestRun(event) === String(attempt.run));
+		const extension = `historical acceptance ${attempt.run}/1`;
+		assert(attributable.every(event => actorIsProduction(event) && !event.impersonatedUser &&
+			isDeepStrictEqual(event.user.extra?.["agent-infra.agora.io/github-run-attempt"], ["1"])),
+			`${extension} audit identity conflicts with the Plan`);
+		const ids = [...new Set(attributable.map(event => event.auditID))];
+		const terminals = ids.map(id => {
+			const group = events.filter(event => event.auditID === id);
+			const completed = group.filter(event => event.stage === "ResponseComplete");
+			assert(completed.length === 1 && completed[0] && occurred(completed[0], attempt) &&
+				group.every(event => event.verb === completed[0]!.verb && event.requestURI === completed[0]!.requestURI &&
+					event.requestReceivedTimestamp === completed[0]!.requestReceivedTimestamp &&
+					isDeepStrictEqual(event.user, completed[0]!.user)),
+				`${extension} has a request with incomplete or contradictory terminal state`);
+			return completed[0];
+		});
+		const savePath = `${logCollection(attempt.logNamespace!)}/${attempt.log}`;
+		assert(events.every(event => route(event).pathname !== savePath ||
+			!["create", "update", "patch", "delete", "deletecollection"].includes(event.verb) ||
+			attributable.includes(event)), `${extension} original protected log changed outside its Plan`);
+		const saves = terminals.filter(event => {
+			const path = route(event);
+			return event.verb === "patch" && path.pathname === savePath &&
+				isDeepStrictEqual(path.searchParams.getAll("fieldManager"), ["deploy-executor"]) &&
+				[200, 201].includes(event.responseStatus?.code ?? 0) &&
+				event.objectResponse?.name === attempt.log && event.objectResponse?.namespace === attempt.logNamespace &&
+				event.objectResponse?.uid && event.objectResponse.resourceVersion;
+		});
+		const lists = terminals.filter(event => {
+			const path = route(event);
+			return event.verb === "list" && protectedLogs.some(namespace => path.pathname === logCollection(namespace)) &&
+				path.searchParams.get("labelSelector") === "agent-infra.agora.io/deploy-log=true" &&
+				event.responseStatus?.code === 200;
+		});
+		const deletions = terminals.filter(event => event.verb === "delete");
+		const reads = terminals.filter(event => event.verb === "get");
+		// A protected log delete would require independent proof of its atomic
+		// condition, retention and coverage of every original needed after it.
+		assert(!deletions.length && terminals.length === saves.length + lists.length + reads.length,
+			`${extension} has an unexplained protected mutation or log deletion`);
+		return { attempt, saves, lists, reads };
+	});
+}
+
+export function confirmAcceptanceEffects(
+	observations: ReturnType<typeof observeAcceptanceAudit>, records: unknown, snapshot: BaselineSnapshot,
+	verifyStartedAt: string,
+) {
+	const rows = records as RunRecords[];
+	assert(Array.isArray(rows) && rows.length === observations.length,
+		"historical acceptance request, database and retention records unavailable");
+	return observations.map(({ attempt, saves, lists, reads }) => {
+		const extension = `historical acceptance ${attempt.run}/1`;
+		const candidates = rows.filter(row => row.run === attempt.run);
+		const row = candidates[0];
+		assert(candidates.length === 1 && row && row.attempt === 1 && row.executor === attempt.executor &&
+			isDeepStrictEqual(row.artifact, attempt.plan), `${extension} records do not match the original Plan`);
+		const save = saves[0];
+		const namespaces = save?.user.username === "system:serviceaccount:agent-infra-deployer:production-deployer"
+			? [attempt.logNamespace] : protectedLogs;
+		assert(saves.length === 1 && save && row.log?.save === save.auditID &&
+			lists.length === namespaces.length && namespaces.every(namespace =>
+				lists.filter(event => route(event).pathname === logCollection(namespace!)).length === 1) &&
+			lists.every(event => receiverTime(save.stageTimestamp)!.end <= receiverTime(event.requestReceivedTimestamp)!.start) &&
+			isDeepStrictEqual(row.log.lists, lists.map(event => event.auditID)) &&
+			isDeepStrictEqual(row.log.deletions, []), `${extension} protected log and retention coverage unproven`);
+		assert(Array.isArray(row.coverage) && row.coverage.length === sources.length &&
+			sources.every(source => row.coverage.filter(stream => stream.source === source &&
+				stream.installationId === snapshot.installationId && Date.parse(stream.from) <= Date.parse(attempt.startedAt) &&
+				Date.parse(stream.through) >= Date.parse(verifyStartedAt)).length === 1),
+			`${extension} independent database or worker coverage unproven`);
+		assert(Array.isArray(row.requests) && row.requests.length && Array.isArray(row.operations),
+			`${extension} original accepted and rejected requests unavailable`);
+		const ops = new Map(row.operations.map(op => [op.id, op]));
+		assert(ops.size === row.operations.length, `${extension} duplicates a downstream terminal record`);
+		const visited = new Set<string>();
+		const bound = (op: Pick<Operation, "installationId" | "namespaceUid" | "startedAt" | "completedAt" | "children">) =>
+			op.installationId === snapshot.installationId && op.namespaceUid === snapshot.namespaceUid &&
+			Date.parse(op.startedAt) >= Date.parse(attempt.startedAt) &&
+			Date.parse(op.startedAt) <= Date.parse(op.completedAt) && Date.parse(op.completedAt) < Date.parse(verifyStartedAt) &&
+			Array.isArray(op.children) && new Set(op.children).size === op.children.length;
+		const visit = (id: string, parent: Request | Operation, domains: Set<Source>) => {
+			const op = ops.get(id);
+			assert(op && typeof id === "string" && id && !visited.has(id) && op.parent === parent.id &&
+				op.source !== "protected-logs" && op.source !== "task-api" && sources.includes(op.source) &&
+				["rejected", "rolled-back", "cleaned"].includes(op.terminal) && bound(op) &&
+				Date.parse(op.startedAt) >= Date.parse(parent.startedAt),
+				`${extension} has a late, replaced or unfinished downstream operation`);
+			visited.add(id);
+			domains.add(op.source);
+			op.children.forEach(child => visit(child, op, domains));
+		};
+		const requests = new Set<string>();
+		for (const request of row.requests) {
+			assert(typeof request.id === "string" && request.id && !requests.has(request.id) && !ops.has(request.id) &&
+				request.origin === "production-acceptance" && bound(request) &&
+				Date.parse(request.startedAt) <= Date.parse(attempt.completedAt) &&
+				(request.status >= 200 && request.status < 300 ? request.children.length && request.terminal === "cleaned" :
+					request.status >= 400 && request.status < 500 && request.terminal === "rejected" && !request.children.length),
+				`${extension} has an accepted request without a closed terminal outcome`);
+			requests.add(request.id);
+			const domains = new Set<Source>();
+			request.children.forEach(child => visit(child, request, domains));
+			assert(!request.children.length || (domains.has("platform-db") && domains.has("directory-db") && domains.has("worker")),
+				`${extension} accepted request lacks independent downstream terminal coverage`);
+		}
+		assert(visited.size === ops.size, `${extension} has unattributed downstream records`);
+		return { row, saves, lists, reads };
+	});
+}

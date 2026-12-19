@@ -71,7 +71,7 @@
 
 每次新增验收均按其冻结执行器及完整作业边界核验。逐个核对实际调用、派生请求、可达受保护对象，以及诊断日志的具名保存和裁剪。日志引用需与相应 namespace、对象 UID、版本及审计记录交叉核对。核实本次是否写入、是否枚举历史对象、哪些对象可被裁剪、条件删除有无提交、原件及读取历史是否仍连续。保留可证实际效果，权威读面无法确认的部分继续阻断。
 
-`49956852088/1` 是原窗口之外的缺证对照。原生 Plan 运行了业务验收并失败，Candidate、Approve 和 Apply 均跳过。冻结的 `accept` 在 Plan 内调用业务验收，且失败退出仍进入日志保存，可能执行旧日志裁剪。当前元数据与已知日志引用无法证明这些效果的实际范围或原件连续性。其业务及保护对象影响仍待核，该运行留在固定历史之外并继续阻断。 [新增运行与取证边界](https://github.com/AgoraIO-Extensions/agent-infra/issues/5758#issuecomment-7794309891) · [冻结验收入口](https://github.com/AgoraIO-Extensions/agent-infra/blob/a054697715152b0a82ff8ccac145ec3c497e8fec/deploy/ack/production-deploy.ts#L2694-L2728) · [冻结日志保存及裁剪](https://github.com/AgoraIO-Extensions/agent-infra/blob/a054697715152b0a82ff8ccac145ec3c497e8fec/deploy/ack/production-deploy.ts#L3348-L3393) · [失败后保存](https://github.com/AgoraIO-Extensions/agent-infra/blob/a054697715152b0a82ff8ccac145ec3c497e8fec/deploy/ack/production-deploy.ts#L3482-L3491)
+`49956852088/1` 在原 15 次之后，已纳入恢复证据时间线。原生 Plan 执行业务验收后失败，Candidate、Approve 和 Apply 跳过。业务事务、受保护对象和日志保存及裁剪仍需权威证据。 [生产恢复证据核对](PRODUCTION-BASELINE-RECOVERY-EVIDENCE-5785.md)
 
 ## 绑定指定 Plan 和一次写入
 
@@ -117,9 +117,11 @@ import { actionsFixture } from "./tests/support/production-baseline-actions.mjs"
 
 const { api, artifacts } = actionsFixture()
 const { runs, maintenance } = historicalActionsLists(api)
-assert.equal(readBaselineHistory(runs, maintenance, api, artifacts).state, "requires-physical-evidence")
+const history = readBaselineHistory(runs, maintenance, api, artifacts)
+assert.equal(history.state, "requires-physical-evidence")
+assert.equal(history.acceptanceHistory.at(-1).run, 49956852088)
 assert.throws(() => readBaselineHistory([...runs, {
-  id: 49956852088, run_attempt: 1, head_branch: "main",
+  id: 49956900000, run_attempt: 1, head_branch: "main",
   display_title: "workflow_dispatch | deploy-production | accept",
   status: "completed", conclusion: "failure",
   run_started_at: "2026-12-17T02:09:31Z",

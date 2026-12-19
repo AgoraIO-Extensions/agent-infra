@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { parseProductionBaselineAuditEvent } from "../deploy/ack/production-baseline-audit.ts";
 import { proveHistoricalBaseline } from "../deploy/ack/production-baseline-confirmation.ts";
 import {
 	audit,
@@ -42,11 +43,11 @@ test("#5785 staging history mutations are independently classified by operation"
 
 test("#5785 approved staging 161 delete, 170 update and 176 create bind their own raw records", async (t) => {
 	const { createHash } = await import("node:crypto");
-	const { verifyStagingHistoryChange } = await import(
+	const { stagingRefreshApproval, verifyStagingHistoryChange } = await import(
 		"../deploy/ack/production-baseline-staging-history.ts"
 	);
 	const hash = (text) => createHash("sha256").update(text).digest("hex");
-	const sourceUid = "aaac0000-0000-4000-8000-000000000001";
+	const sourceUid = snapshot.historyNamespaceUid;
 	const targetUid = "aaac0000-0000-4000-8000-000000000002";
 	const source = "agent-infra";
 	const target = "agent-infra-helm-history";
@@ -170,6 +171,47 @@ test("#5785 approved staging 161 delete, 170 update and 176 create bind their ow
 			assert.doesNotThrow(() =>
 				verifyStagingHistoryChange(input, sourceUid, approved),
 			);
+			const observed = audit(
+				79325066018,
+				`staging-${revision}`,
+				name,
+				target,
+				"2026-12-15T05:08:00Z",
+				{ verb, code: input.audit.responseStatus.code },
+			);
+			observed.user = { username: "synthetic-staging-administrator" };
+			observed.requestURI = input.audit.requestURI;
+			Object.assign(observed.objectRef, input.audit.objectRef);
+			const native = parseProductionBaselineAuditEvent({
+				...observed,
+				requestObject: input.audit.requestObject,
+				responseObject: input.audit.responseObject,
+			});
+			const prove = (records) =>
+				proveHistoricalBaseline(
+					[...evidence(), native],
+					snapshot,
+					sources,
+					gateBounds,
+					planWindows,
+					undefined,
+					undefined,
+					[{ auditId: native.auditID, records }],
+				);
+			const saved = { ...stagingRefreshApproval };
+			try {
+				// Use the same verifier with an approved digest for the synthetic plan.
+				Object.assign(stagingRefreshApproval, approved);
+				assert.match(prove(input), /^[a-f0-9]{64}$/u);
+				const replaced = structuredClone(input);
+				replaced.audit.objectRef.resourceVersion = "999";
+				assert.throws(
+					() => prove(replaced),
+					/approval, source continuity and adoption exclusion/u,
+				);
+			} finally {
+				Object.assign(stagingRefreshApproval, saved);
+			}
 			for (const alter of [
 				(value) => {
 					value.planFile += " ";
