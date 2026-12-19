@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import type { renderPreviewChart } from "./preview-chart.ts";
 import { loadPreviewLane, type PreviewInstallationSlot } from "./preview-installation.ts";
 import { previewImagePullContext } from "./preview-render-values.ts";
+import { isPreviewSlot, previewNamespace } from "./preview-slot.ts";
+import { bootstrapPreviewRegistrySecret } from "./registry-bootstrap.ts";
 
 type Client = (args: string[], input?: string) => string;
 
@@ -43,36 +45,22 @@ export function bootstrapPreviewRegistryPull(
 	kube: Client,
 ) {
 	const { namespace, release, name } = target;
-	const invalid = "PREVIEW_REGISTRY_BOOTSTRAP_INPUT_INVALID";
-	assert(/^agent-infra-preview-p[1-5]$/u.test(namespace) && release === "agent-infra" && /^[a-z0-9][a-z0-9.-]*$/u.test(name), invalid);
-	const type = "kubernetes.io/dockerconfigjson";
-	const managed = "app.kubernetes.io/managed-by";
-	const releaseLabel = "meta.helm.sh/release-name";
-	const releaseNamespace = "meta.helm.sh/release-namespace";
-	const ownership = `{{.type}}|{{index .metadata.labels "${managed}"}}|{{index .metadata.annotations "${releaseLabel}"}}|{{index .metadata.annotations "${releaseNamespace}"}}`;
-	const expected = [type, "Helm", release, namespace].join("|");
-	const exists = () => {
-		const actual = kube(["get", "secret", name, "-n", namespace, "--ignore-not-found", "-o", "go-template=" + ownership]).trim();
-		assert(!actual || actual === expected, "PREVIEW_REGISTRY_BOOTSTRAP_OWNERSHIP_INVALID");
-		return actual === expected;
-	};
-	const matches = documents.filter(document => document.kind === "Secret" && document.metadata?.name === name);
-	const [secret] = matches;
-	assert(matches.length === 1 && secret?.apiVersion === "v1" && secret.type === type &&
-		(secret.metadata.namespace === undefined || secret.metadata.namespace === namespace) &&
-		secret.metadata.labels?.[managed] === "Helm" && typeof secret.data?.[".dockerconfigjson"] === "string" &&
-		secret.data[".dockerconfigjson"].length > 0, invalid);
-	if (exists()) return;
-	const object = structuredClone(secret);
-	const annotations = object.metadata.annotations ?? {};
-	assert((annotations[releaseLabel] === undefined || annotations[releaseLabel] === release) &&
-		(annotations[releaseNamespace] === undefined || annotations[releaseNamespace] === namespace), invalid);
-	object.metadata.namespace = namespace;
-	object.metadata.annotations = { ...annotations, [releaseLabel]: release, [releaseNamespace]: namespace };
+	const slot = typeof namespace === "string" ? namespace.split("-").at(-1) : undefined;
+	assert(isPreviewSlot(slot) && namespace === previewNamespace(slot) && release === "agent-infra" &&
+		typeof name === "string" && /^[a-z0-9][a-z0-9.-]*$/u.test(name), "PREVIEW_REGISTRY_BOOTSTRAP_INPUT_INVALID");
 	try {
-		kube(["create", "-n", namespace, "-f", "-", "-o", "name"], JSON.stringify(object));
-	} catch {
-		// Read the exact Helm-owned object when Kubernetes committed without returning an acknowledgment.
+		bootstrapPreviewRegistrySecret(target, documents, kube);
+	} catch (error) {
+		const code = error instanceof Error ? error.message : undefined;
+		const previewCode = code === undefined ? undefined : previewBootstrapErrors.get(code);
+		if (previewCode) assert.fail(previewCode);
+		throw error;
 	}
-	assert(exists(), "PREVIEW_REGISTRY_BOOTSTRAP_CREATE_FAILED");
 }
+
+const previewBootstrapErrors = new Map([
+	["REGISTRY_BOOTSTRAP_INPUT_INVALID", "PREVIEW_REGISTRY_BOOTSTRAP_INPUT_INVALID"],
+	["REGISTRY_BOOTSTRAP_OWNERSHIP_MISMATCH", "PREVIEW_REGISTRY_BOOTSTRAP_OWNERSHIP_INVALID"],
+	["REGISTRY_BOOTSTRAP_CREATE_FAILED", "PREVIEW_REGISTRY_BOOTSTRAP_CREATE_FAILED"],
+	["REGISTRY_BOOTSTRAP_READBACK_FAILED", "PREVIEW_REGISTRY_BOOTSTRAP_CREATE_FAILED"],
+]);

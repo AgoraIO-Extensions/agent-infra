@@ -70,3 +70,80 @@ test("a misowned pull Secret deployment cannot replace another namespace's input
 		/PREVIEW_REGISTRY_BOOTSTRAP_INPUT_INVALID/,
 	);
 });
+
+test("each configured preview slot reads its own declared pull Secret", () => {
+	for (const slot of ["p1", "p2", "p3", "p4", "p5"]) {
+		const namespace = `agent-infra-preview-${slot}`;
+		const name = `fixture-pull-${slot}`;
+		const calls = [];
+		bootstrapPreviewRegistryPull(
+			{ ...target, namespace, name },
+			[{ ...document, metadata: { ...document.metadata, name } }],
+			(args) => {
+				calls.push(args);
+				return [type, "Helm", target.release, namespace].join("|");
+			},
+		);
+		assert.equal(calls.length, 1);
+		assert.deepEqual(calls[0].slice(0, 5), [
+			"get",
+			"secret",
+			name,
+			"-n",
+			namespace,
+		]);
+	}
+});
+
+test("preview passes a failed Kubernetes read to its existing deployment error handler", () => {
+	const failure = Object.assign(new Error("kubectl get failed"), {
+		stderr: "synthetic command output",
+	});
+	assert.throws(
+		() =>
+			bootstrapPreviewRegistryPull(target, [document], () => {
+				throw failure;
+			}),
+		(error) => error === failure,
+	);
+});
+
+test("preview rejects other namespaces, releases and conflicting rendered ownership", () => {
+	for (const invalid of [
+		{ ...target, namespace: "agent-infra-preview-p6" },
+		{ ...target, namespace: "other-preview-p1" },
+		{ ...target, release: "other-release" },
+	]) {
+		assert.throws(
+			() =>
+				bootstrapPreviewRegistryPull(invalid, [document], () =>
+					assert.fail("unexpected API call"),
+				),
+			{
+				message: "PREVIEW_REGISTRY_BOOTSTRAP_INPUT_INVALID",
+			},
+		);
+	}
+	const calls = [];
+	assert.throws(
+		() =>
+			bootstrapPreviewRegistryPull(
+				target,
+				[
+					{
+						...document,
+						metadata: {
+							...document.metadata,
+							annotations: { "meta.helm.sh/release-name": "other-release" },
+						},
+					},
+				],
+				(args) => {
+					calls.push(args[0]);
+					return "";
+				},
+			),
+		{ message: "PREVIEW_REGISTRY_BOOTSTRAP_INPUT_INVALID" },
+	);
+	assert.deepEqual(calls, ["get"]);
+});
