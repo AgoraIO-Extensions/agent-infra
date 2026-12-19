@@ -23,7 +23,7 @@ node scripts/dev-agents/state.mjs blocker open human-<n> --agent main --issue <n
   --reversible yes|no [--deadline <带时区的 ISO 时间>|none]
 ```
 
-巡检推送给用户，并到复查时间叫回负责会话。要指定复查时间时传 `--check-at <带时区的 ISO 时间>`。
+巡检按下方规则推送。已有明确的复查安排时传一次 `--check-at <带时区的 ISO 时间>`。重报同一事项时沿用原来的答复期限和复查安排，显式提供新时间时更新相应安排。
 登记因缺项或理由不符被拒时，由主会话补正或继续处理。已关闭 Issue 上的现场 AC 由 Daily 汇总人工步骤。
 
 ## 答复
@@ -40,8 +40,8 @@ node scripts/dev-agents/state.mjs blocker open human-<n> --agent main --issue <n
   node scripts/dev-agents/state.mjs answer human-<n> "按推荐默认执行：<推荐答案>" --from <本会话 ID>
   ```
 
-- 用户本人的事项没有答复期限时继续等答复。复查时间到时只叫回负责会话核对，登记 24 小时后再提醒用户一次。
+- 用户本人的事项没有答复期限时继续等答复，登记 24 小时后再提醒用户一次。
 - 外部方事项继续等外部方的回复或交付，按 [ADR-0064](../../../docs/adr/0064-human-asks-are-written-for-the-user.md)
   的间隔提醒。答复期限到后仍按这个间隔处理。
-- 复查确认事项已解决且尚未通过 `answer` 解除时，执行
+- 到显式复查时间时只叫回负责会话核对一次。复查确认事项已解决且尚未通过 `answer` 解除时，执行
   `node scripts/dev-agents/state.mjs blocker update human-<n> resolved --conclusion "<结果>"`。

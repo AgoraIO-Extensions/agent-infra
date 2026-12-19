@@ -63,7 +63,7 @@ test("a person's task registered before wait conditions goes back to its owner o
 		for (const { text } of reminders)
 			assert.match(
 				text,
-				/^巡检：卡点 human-551 是声明等待条件之前登记的人工事项，巡检不会把它推送给用户。.*`node scripts\/dev-agents\/state\.mjs blocker open human-551 --agent main --issue 551 --who 'user' --action '确认旧批次可以删除' --reason irreversible --recommend '同意' --if-not '这一步一直停着' --workaround '.*' --reversible no`/,
+				/^巡检：卡点 human-551 是声明等待条件之前登记的人工事项，巡检不会把它推送给用户。.*`node scripts\/dev-agents\/state\.mjs blocker open human-551 --agent main --issue 551 --who 'user' --action '确认旧批次可以删除' --reason irreversible --recommend '同意' --if-not '这一步一直停着' --workaround '.*' --reversible no --deadline none`/,
 			);
 		assert.equal(run.blocker("human-551").status, "waiting");
 		// Declared again by running the reminder's command as it is: quotes and
@@ -422,7 +422,7 @@ async function roundAt(run, now) {
 	return {
 		user: run.messages.splice(0).flatMap(items).sort(),
 		owner: run
-			.read(OWNER)
+			.read(OWNER, now)
 			.filter((item) => item.key.startsWith("check-"))
 			.map((item) => item.text)
 			.sort(),
@@ -469,13 +469,10 @@ test("a task that can be undone is taken as recommended at its answer deadline: 
 		});
 		// Not due yet: nothing is taken and nobody is told.
 		assert.deepEqual(await roundAt(run, at(23)), { user: [], owner: [] });
-		// human-571 is due; human-572 only reached its check time.
+		// Only human-571 reached its deadline.
 		const due = await roundAt(run, at(25));
 		assert.deepEqual(due.user, [taken(571)]);
-		assert.equal(due.owner.length, 2);
-		assert.equal(due.owner[0], goOn(571));
-		assert.match(due.owner[1], /^巡检：卡点 human-572 到了复查时间/);
-		assert.doesNotMatch(due.owner[1], /按推荐执行/);
+		assert.deepEqual(due.owner, [goOn(571)]);
 		// The owner goes on and records it with the wake-up's command as it is.
 		const command =
 			/`(node scripts\/dev-agents\/state\.mjs answer [^`]*)`/.exec(
@@ -539,9 +536,8 @@ test("an irreversible or identity task is only reminded when due, never taken as
 		assert.equal(rounds[0].user.length, 3);
 		assert.deepEqual(rounds[0].owner, []);
 		assert.deepEqual(rounds[1], { user: [], owner: [] });
-		// A day after registration: the user is reminded of their own tasks,
-		// the owner gets the check-time reminder of each, the external party's
-		// task is not pushed again.
+		// A day after registration the user gets the pending reminder for
+		// their own tasks. The external party's reminder follows its interval.
 		assert.deepEqual(
 			rounds[2].user,
 			[
@@ -559,12 +555,7 @@ test("an irreversible or identity task is only reminded when due, never taken as
 				),
 			].sort(),
 		);
-		assert.deepEqual(
-			rounds[2].owner.map(
-				(message) => /^巡检：卡点 (human-\d+) 到了复查时间/.exec(message)?.[1],
-			),
-			["human-581", "human-582", "human-583"],
-		);
+		assert.deepEqual(rounds[2].owner, []);
 		assert.deepEqual(rounds[3], { user: [], owner: [] });
 		for (const { user, owner } of rounds)
 			for (const text of [...user, ...owner])

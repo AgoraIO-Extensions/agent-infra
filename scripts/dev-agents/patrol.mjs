@@ -53,7 +53,6 @@ import {
 	blockerExpired,
 	blockerResolutionEvent,
 	builtinBlocker,
-	CHECK_HOURS,
 	codexHome,
 	codexQueue,
 	codexQueued,
@@ -65,6 +64,7 @@ import {
 	LEASE_HOURS,
 	lastTurnAt,
 	lastTurnCwd,
+	legacyPersonCheck,
 	listBlockers,
 	markBlocked,
 	moveNotices,
@@ -72,6 +72,9 @@ import {
 	noticeSessions,
 	patrolHumanOccurrencesPath,
 	peekNotices,
+	personCheckSchedule,
+	personCheckText,
+	personReviewAt,
 	positiveNumber,
 	productionBlockerCanResolve,
 	readEventChecks,
@@ -84,7 +87,6 @@ import {
 	sessionInTurn,
 	sessionStatus,
 	stateDir,
-	TIMED_WAITS,
 	turnStartedSince,
 	UUID,
 	updateBlocker,
@@ -96,6 +98,7 @@ import {
 	withLeases,
 	withLock,
 	writeEventCheckNotice,
+	writePersonCheckNotice,
 } from "./state.mjs";
 
 export { codexHome, codexQueue };
@@ -507,6 +510,7 @@ export function unclassifiedWakeups(
 		// (ADR-0064) is declared again as it is, which adds the condition; any
 		// other person's task is told what it lacks.
 		const ask = human ? validAsk(record.ask) : null;
+		const reviewAt = ask ? personReviewAt(record) : null;
 		const missing =
 			human && !ask
 				? record.ask
@@ -529,7 +533,7 @@ export function unclassifiedWakeups(
 				text: legacyPullKey(record.key)
 					? legacyPullText(record, issue, resolve)
 					: ask
-						? `巡检：卡点 ${record.key} 是声明等待条件之前登记的人工事项，巡检不会把它推送给用户。仍需要人做，用 \`node scripts/dev-agents/state.mjs blocker open ${record.key} --agent main --issue ${issue} --who ${shellWord(ask.who)} --action ${shellWord(ask.action)} --reason ${ask.reason} --recommend ${shellWord(ask.recommend)} --if-not ${shellWord(ask.ifNot)} --workaround ${shellWord(ask.workaround)} --reversible ${ask.reversible ? "yes" : "no"}\` 重新登记；已不需要就${resolve}。`
+						? `巡检：卡点 ${record.key} 是声明等待条件之前登记的人工事项，巡检不会把它推送给用户。仍需要人做，用 \`node scripts/dev-agents/state.mjs blocker open ${record.key} --agent main --issue ${issue} --who ${shellWord(ask.who)} --action ${shellWord(ask.action)} --reason ${ask.reason} --recommend ${shellWord(ask.recommend)} --if-not ${shellWord(ask.ifNot)} --workaround ${shellWord(ask.workaround)} --reversible ${ask.reversible ? "yes" : "no"} --deadline ${ask.deadline ?? "none"}${reviewAt ? ` --check-at ${reviewAt}` : ""}\` 重新登记；已不需要就${resolve}。`
 						: human
 							? `巡检：卡点 ${record.key} 没有按 ADR-0064 写给用户本人（${missing.join("；")}），巡检不会把它推送给用户。只有四种原因可以等人：${Object.values(ASK_REASONS).join("、")}。属于其中一种，用 \`node scripts/dev-agents/state.mjs blocker open ${record.key} --agent main --issue ${issue} ${ASK_USAGE}\` 重新登记，编号和细节写进 Issue 评论；不属于就自己处理，${resolve}。`
 							: `巡检：卡点 ${record.key} 没有等待条件，巡检判断不了它何时解除，也不会推送给用户。用 \`node scripts/dev-agents/state.mjs blocker open ${record.key} --agent main --issue ${issue} --wait ${WAIT_CONDITIONS.join("|")}\` 补登记（event 加 \`--conclusion "<在等什么>"\`，可加 \`--check-at <带时区的 ISO 时间>\`）；已不需要就${resolve}。`,
@@ -542,50 +546,104 @@ export function unclassifiedWakeups(
 // A blocker's owner is woken for its check time at most this often.
 export const CHECK_REPEAT_HOURS = 24;
 
-// checkWakeups() is pure: a person's task or an event that reached its check
-// time wakes the owners of the Issues waiting on it, until it is resolved or
-// declared again with a later check time, and never twice within 24 hours for
-// the same check time and Issue, whoever owns the Issue by then (a handover
-// does not wake the new owner again). Its records are kept under `check:`,
-// which no blocker key can start with, so a resolution wake-up of a blocker
-// named `check-<key>` cannot pass for one. The user's own task that can be
-// undone is due at its answer deadline instead, and its owner is told to go
-// on with the recommended answer (ADR-0064).
+function eventReviewText(record, issues, heading) {
+	return `巡检：卡点 ${record.key} ${heading}（自然触发：${String(record.conclusion ?? "").slice(0, 200)}）。本会话负责的 ${issueList(issues)} 在等它。核对已验证的事件和实际在途工作，推进可执行的事项。条件已满足就用 \`state.mjs blocker update ${record.key} resolved --conclusion "<结果>"\` 解除。条件未变且没有具体新触发时，用原卡点、原 Issue 和相同结论重新登记一次，省略复查时间。保留原登记，等事件或 24 小时兜底复查。有新证据时更新等待条件，只有明确复查时间或窗口才用 \`--check-at <ISO 时间>\`。`;
+}
+
+const personReviewReceipt = (key, issue, at, registration) =>
+	`person-review|${key}|${issue}|${at}${registration ? `|${registration}` : ""}`;
+
+function recentCheckReceipt(
+	woken,
+	prefix,
+	issue,
+	checkAt,
+	now,
+	matches = () => true,
+) {
+	return Object.entries(woken).find(([id, at]) => {
+		if (!id.startsWith(prefix)) return false;
+		const woke = Date.parse(at);
+		const age = now.getTime() - woke;
+		const issues = id.slice(prefix.length).split("|")[1]?.split(",") ?? [];
+		return (
+			woke >= checkAt &&
+			age >= 0 &&
+			age < CHECK_REPEAT_HOURS * 3_600_000 &&
+			issues.includes(String(issue)) &&
+			matches(woke)
+		);
+	})?.[1];
+}
+
+function personReviewReceipts(blockers, woken, now) {
+	const live = new Map();
+	for (const record of blockers) {
+		if (record.status === "resolved" || record.wait?.kind !== "person")
+			continue;
+		const at = personReviewAt(record);
+		if (!at) continue;
+		for (const issue of record.waiting ?? []) {
+			const id = personReviewReceipt(
+				record.key,
+				issue,
+				at,
+				record.reviewRegistration,
+			);
+			// Carry forward a recent legacy delivery before it ages out.
+			// A new explicit review must earn its own receipt.
+			live.set(
+				id,
+				record.reviewRegistration || record.checkAtExplicit
+					? null
+					: recentCheckReceipt(
+							woken,
+							`check:${record.key}|`,
+							issue,
+							Date.parse(at),
+							now,
+							(woke) =>
+								legacyPersonCheck(record, new Date(woke))?.kind === "review",
+						),
+			);
+		}
+	}
+	return live;
+}
+
+// Explicit human reviews wake each Issue's owner once. Events and effective
+// answer deadlines keep their daily fallback. Receipts follow the Issue
+// across a handoff. At an effective deadline the recommendation takes
+// precedence over a review (ADR-0064).
 export function checkWakeups(
 	records,
 	{ owners, sessionStatus, woken = {}, now },
 ) {
-	const repeat = CHECK_REPEAT_HOURS * 3_600_000;
 	const due = [];
 	for (const record of records) {
 		if (record.status === "resolved") continue;
-		const kind = record.wait?.kind;
-		const ask = kind === "person" ? validAsk(record.ask) : null;
-		if (!TIMED_WAITS.has(kind) || (kind === "person" && !ask)) continue;
-		const passed = ask !== null && deadlinePassed(ask, now);
-		const checkAt = passed
-			? Date.parse(ask.deadline)
-			: Date.parse(record.checkAt ?? "") ||
-				Date.parse(record.updatedAt ?? record.claimedAt ?? "") +
-					CHECK_HOURS * 3_600_000;
+		const eventCheck = eventCheckSchedule(record);
+		const personCheck = personCheckSchedule(record, now);
+		const checkAt = Date.parse(eventCheck?.checkAt ?? personCheck?.at ?? "");
 		if (!(now.getTime() >= checkAt)) continue;
-		const what =
-			kind === "person"
-				? `人工事项：${ask.action}`
-				: `自然触发：${String(record.conclusion ?? "").slice(0, 200)}`;
-		const prefix = `check:${record.key}|`;
-		// An Issue already woken for this check time, within the day.
+		const prefix = eventCheck?.registration.startsWith("v2:")
+			? `check-event:${record.key}|${eventCheck.registration}|`
+			: personCheck?.registration
+				? `check-person:${record.key}|${personCheck.registration}|`
+				: `check:${record.key}|`;
 		const covered = (issue) =>
-			Object.entries(woken).some(([id, at]) => {
-				if (!id.startsWith(prefix)) return false;
-				const woke = Date.parse(at);
-				const issues = id.slice(prefix.length).split("|")[1]?.split(",") ?? [];
-				return (
-					woke >= checkAt &&
-					now.getTime() - woke < repeat &&
-					issues.includes(String(issue))
-				);
-			});
+			personCheck?.kind === "review"
+				? Boolean(
+						woken[
+							personReviewReceipt(
+								record.key,
+								issue,
+								personCheck.at,
+								personCheck.registration,
+							)
+						],
+					)
+				: Boolean(recentCheckReceipt(woken, prefix, issue, checkAt, now));
 		for (const [session, owned] of ownedWaits(record, {
 			owners,
 			sessionStatus,
@@ -594,14 +652,21 @@ export function checkWakeups(
 			const waiting = owned.filter((issue) => !covered(issue));
 			if (waiting.length === 0) continue;
 			due.push({
-				id: `${prefix}${session}|${waiting.join(",")}|${utcNow(now)}`,
+				checkPrefix: prefix,
 				session,
 				key: record.key,
 				issues: waiting,
-				eventCheck: kind === "event" ? eventCheckSchedule(record) : null,
-				text: passed
-					? deadlineText(record, ask, session, waiting)
-					: `巡检：卡点 ${record.key} 到了复查时间（${what}）。本会话负责的 ${issueList(waiting)} 在等它。核对后：已满足就 \`state.mjs blocker update ${record.key} resolved --conclusion "<结果>"\`；仍在等就按原方式重新登记，并用 \`--check-at <ISO 时间>\` 写下次复查时间。`,
+				eventCheck,
+				personCheck,
+				text: personCheck
+					? personCheckText(
+							record.key,
+							validAsk(record.ask),
+							personCheck,
+							session,
+							waiting,
+						)
+					: eventReviewText(record, waiting, "到了复查时间"),
 			});
 		}
 	}
@@ -650,8 +715,12 @@ export function wakeNotices(blockers, unclassified, options) {
 	// A resolution remains live while the owner is active too. Its hook
 	// may not have consumed the notice yet.
 	const live = notices({}, () => undefined);
+	const woken = { ...options.woken };
+	const personReviews = personReviewReceipts(blockers, woken, options.now);
+	for (const [id, at] of personReviews) if (at && !woken[id]) woken[id] = at;
 	return {
-		due: notices(options.woken ?? {}, options.lastActive, true),
+		due: notices(woken, options.lastActive, true),
+		personReviews,
 		live: live.map((item) => `${item.session}|${item.notice}`),
 		liveDelivery: live.filter((item) =>
 			item.notice.startsWith(DELIVERY_NOTICE_PREFIX),
@@ -688,6 +757,7 @@ function eventCheckStatus(
 		Date.parse(claim?.claimedAt ?? "") > Date.parse(check.at)
 	)
 		return "unavailable";
+	if (check.reviewed?.[issue]) return "reviewed";
 	if (check.received?.[issue]) return "received";
 	if (Date.parse(check.expiresAt) <= now.getTime()) return "expired";
 	return check.pending.includes(issue) ? "unread" : "unavailable";
@@ -720,6 +790,9 @@ function eventReviews(blockers, claims, { dir, now, stopped, enabled }) {
 					checkAt: check.checkAt,
 					...(check.received?.[issue]
 						? { receivedAt: check.received[issue] }
+						: {}),
+					...(check.reviewed?.[issue]
+						? { reviewedAt: check.reviewed[issue] }
 						: {}),
 					...(check.remindedIssues?.includes(issue)
 						? { remindedAt: check.remindedAt }
@@ -755,19 +828,15 @@ function eventReviews(blockers, claims, { dir, now, stopped, enabled }) {
 					notice,
 					check,
 					issues: eligible,
-					text: `巡检：卡点 ${check.key} 的复查通知已收件，登记仍在等待。本会话负责的 ${issueList(eligible)} 在等它。核对后用 \`state.mjs blocker update ${check.key} resolved --conclusion "<结果>"\` 解除，或重新登记并写下次复查时间。`,
+					text: eventReviewText(
+						byKey.get(check.key),
+						eligible,
+						"的复查通知已收件，登记仍在等待",
+					),
 				});
 		}
 	}
 	return reviews;
-}
-
-// The owner's wake-up at a task's answer deadline: go on with the recommended
-// answer, record it with `answer` and write it into the Issues it owns, where
-// the user can veto it (ADR-0064).
-function deadlineText(record, ask, session, owned) {
-	const issues = issueList(owned);
-	return `巡检：人工事项 ${record.key}（${ask.action}）已到答复期限，按推荐执行：${clause(ask.recommend)}（答复期限 ${ask.deadline}）。本会话负责的 ${issues} 在等它；巡检同时告诉用户已按推荐执行、回复可否决。执行后用 \`node scripts/dev-agents/state.mjs answer ${record.key} ${shellWord(`按推荐默认执行：${ask.recommend}`)} --from ${session}\` 记下，并当轮写进 ${issues} 正文的「已定 / 不做」一节，标明用户可以否决。`;
 }
 
 function deployProblems(result) {
@@ -1746,7 +1815,13 @@ export function readWakeReceipts(dir) {
 
 export function wake(
 	due,
-	{ dir = stateDir(), now = new Date(), dryRun = false, run } = {},
+	{
+		dir = stateDir(),
+		now = new Date(),
+		dryRun = false,
+		run,
+		personReviews,
+	} = {},
 ) {
 	const list = (items) =>
 		items.map(({ session, key, issues, notice }) => ({
@@ -1759,22 +1834,44 @@ export function wake(
 	const folder = join(dir, "patrol");
 	const path = join(folder, "woken.json");
 	const woken = readWakeReceipts(dir);
+	for (const [id, at] of personReviews ?? [])
+		if (at && !woken[id]) woken[id] = at;
 	const sent = [];
 	const errors = [];
 	for (const item of due) {
 		const outcome = run(item.session, item.text, item);
 		if (outcome === true) {
-			const ids = item.event
-				? item.issues.map((issue) =>
-						deliveryReceiptId(item.session, item.event, issue),
-					)
-				: [item.id];
-			for (const id of ids) woken[id] = utcNow(now);
+			const ids =
+				item.personCheck?.kind === "review"
+					? item.issues.map((issue) =>
+							personReviewReceipt(
+								item.key,
+								issue,
+								item.personCheck.at,
+								item.personCheck.registration,
+							),
+						)
+					: item.event
+						? item.issues.map((issue) =>
+								deliveryReceiptId(item.session, item.event, issue),
+							)
+						: item.checkPrefix
+							? [
+									`${item.checkPrefix}${item.session}|${item.issues.join(",")}|${utcNow(now)}`,
+								]
+							: [item.id];
+			const at =
+				item.eventCheck || item.personCheck ? now.toISOString() : utcNow(now);
+			for (const id of ids) woken[id] = at;
 			sent.push(item);
 		} else if (outcome !== null)
 			errors.push(`wake ${item.key} → ${item.session}: ${outcome}`);
 	}
 	for (const id of Object.keys(woken)) {
+		if (id.startsWith("person-review|")) {
+			if (personReviews && !personReviews.has(id)) delete woken[id];
+			continue;
+		}
 		const at = Date.parse(
 			id.startsWith("delivery|")
 				? woken[id]
@@ -1799,7 +1896,7 @@ function currentResolutionIssues(item, expected, current) {
 
 export function writeWakeNotices(
 	due,
-	{ dir, now, dryRun, liveDelivery = [], resolutionOwners },
+	{ dir, now, dryRun, liveDelivery = [], resolutionOwners, personReviews },
 ) {
 	const id = (item) => `${item.session}|${item.notice}`;
 	const live = new Map(liveDelivery.map((item) => [id(item), item]));
@@ -1837,6 +1934,7 @@ export function writeWakeNotices(
 		dir,
 		now,
 		dryRun,
+		personReviews,
 		run: (session, text, item) => {
 			try {
 				if (item.eventCheck) {
@@ -1852,6 +1950,23 @@ export function writeWakeNotices(
 						{ dir, now },
 					);
 					return written || null;
+				}
+				if (item.personCheck) {
+					const issues = writePersonCheckNotice(
+						session,
+						{
+							key: item.notice,
+							state: item.kind,
+							text,
+							issues: item.issues,
+							expiresAt,
+							personCheck: item.personCheck,
+						},
+						{ dir, now },
+					);
+					if (!issues.length) return null;
+					item.issues = issues;
+					return true;
 				}
 				return withCurrentOwner(item, (issues) => {
 					if (!issues.length) return null;
@@ -3570,6 +3685,7 @@ export async function patrol({
 			dryRun,
 			liveDelivery: timed.liveDelivery,
 			resolutionOwners,
+			personReviews: timed.personReviews,
 		});
 		const toWake = new Set();
 		for (const item of timedWrites.woken) {
@@ -3722,6 +3838,7 @@ export function formatReport(report) {
 	const eventStates = {
 		unread: "待收件",
 		received: "已收件，登记仍待处理",
+		reviewed: "已复核，仍在等原条件",
 		resolved: "已解除",
 		rescheduled: "已更新复查时间",
 		changed: "登记已变更",

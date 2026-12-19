@@ -6,7 +6,10 @@ import { patrol } from "../scripts/dev-agents/patrol.mjs";
 import {
 	consumeWake,
 	dropNotices,
+	finishWakeReview,
 	openBlocker,
+	peekNotices,
+	startWakeReview,
 	takeNotices,
 	updateBlocker,
 } from "../scripts/dev-agents/state.mjs";
@@ -43,12 +46,12 @@ function setup(t) {
 			),
 		);
 	own(0, ISSUE, OWNER);
-	const register = (check, now = 0) =>
+	const register = (check, now = 0, conclusion = "等待样本") =>
 		openBlocker(KEY, {
 			agent: "main",
 			issue: ISSUE,
 			wait: "event",
-			conclusion: "等待样本",
+			conclusion,
 			checkAt: at(check).toISOString(),
 			dir: run.dir,
 			now: at(now),
@@ -79,15 +82,220 @@ test("patrol distinguishes its due event notice from actual receipt", async (t) 
 test("a stopped current owner gets one merged follow-up thirty minutes after receipt", async (t) => {
 	const run = setup(t);
 	await run.round(at(0));
-	run.readWake(5);
+	const [initial] = run.readWake(5);
 	assert.deepEqual(run.read(6, true), []);
 	assert.deepEqual((await run.round(at(34))).wakes, []);
 	const due = await run.round(at(35));
 	assert.deepEqual(due.wakes, [{ session: OWNER }]);
 	assert.equal(due.eventChecks[0].remindedAt, at(35).toISOString());
-	assert.match(run.readWake(36)[0].text, /复查通知已收件/);
+	const [followUp] = run.readWake(36);
+	assert.match(followUp.text, /复查通知已收件/);
+	const instructions = (text) => text.split(" 在等它。")[1];
+	assert.ok(instructions(initial.text));
+	assert.equal(instructions(followUp.text), instructions(initial.text));
+	assert.match(instructions(initial.text), /保留原登记.*24 小时兜底/);
+	assert.match(instructions(initial.text), /明确.*--check-at/);
 	assert.deepEqual((await run.round(at(240))).wakes, []);
 	assert.deepEqual(run.messages, []);
+});
+
+test("an unchanged event keeps its check and receipt while a new fact starts a fresh wait", async (t) => {
+	const run = setup(t);
+	const register = (minute, conclusion) =>
+		openBlocker(KEY, {
+			agent: "main",
+			issue: ISSUE,
+			wait: "event",
+			conclusion,
+			dir: run.dir,
+			now: at(minute),
+		});
+	await run.round(at(0));
+	run.readWake(1);
+	const unchanged = register(2, "等待样本").record;
+	assert.equal(Date.parse(unchanged.checkAt), at(0).getTime());
+	const report = await run.round(at(31));
+	assert.equal(report.eventChecks[0].state, "received");
+	assert.equal(report.wakes.length, 1);
+	run.readWake(32);
+	assert.deepEqual((await run.round(at(120))).wakes, []);
+	assert.deepEqual((await run.round(at(1439))).wakes, []);
+	assert.equal((await run.round(at(1440))).wakes.length, 1);
+	run.readWake(1441);
+
+	register(1500, "已收到首批样本，等待第二批");
+	assert.deepEqual((await run.round(at(2939))).wakes, []);
+	assert.equal((await run.round(at(2940))).wakes.length, 1);
+	assert.match(run.readWake(2941)[0].text, /已收到首批样本，等待第二批/);
+});
+
+test("an owner that records an unchanged event suppresses its receipt follow-up but keeps the fallback", async (t) => {
+	const run = setup(t);
+	const confirm = (session, issue, now) =>
+		openBlocker(KEY, {
+			agent: "main",
+			issue,
+			session,
+			wait: "event",
+			conclusion: "等待样本",
+			dir: run.dir,
+			now: at(now),
+		});
+	run.world.sessions[OTHER] = { mtimeMs: NOW };
+	run.world.issues[5765] = issue(OWNER);
+	run.world.issues[5766] = issue(OTHER);
+	for (const [number, session] of [
+		[5765, OWNER],
+		[5766, OTHER],
+	]) {
+		run.own(0, number, session);
+		confirm(session, number, 0);
+	}
+	await run.round(at(0));
+	const received = run.readWake(1);
+	assert.deepEqual(received[0].issues, [ISSUE, 5765]);
+	startWakeReview(OWNER, "wake-turn", received, { dir: run.dir });
+	confirm(OTHER, 5765, 2);
+	confirm(OWNER, ISSUE, 2);
+	assert.deepEqual(run.read(3, true), []);
+	const stop = finishWakeReview(OWNER, "wake-turn", {
+		dir: run.dir,
+		now: at(3),
+	});
+	assert.match(stop, /#5765/);
+	assert.doesNotMatch(stop, /#5764/);
+	const review = await run.round(at(45));
+	assert.deepEqual(
+		review.eventChecks.map(({ issue, state }) => [issue, state]),
+		[
+			[ISSUE, "reviewed"],
+			[5765, "received"],
+			[5766, "unread"],
+		],
+	);
+	assert.deepEqual(
+		run.read(46).map((notice) => notice.issues),
+		[[5765]],
+	);
+	assert.deepEqual((await run.round(at(120))).wakes, []);
+	assert.deepEqual((await run.round(at(1439))).wakes, []);
+	await run.round(at(1440));
+	assert.deepEqual(
+		run.read(1441).flatMap((notice) => notice.issues),
+		[ISSUE, 5765],
+	);
+});
+
+test("an unchanged owner review withdraws an already queued follow-up before hook receipt", async (t) => {
+	const run = setup(t);
+	await run.round(at(0));
+	run.readWake(1);
+	assert.deepEqual((await run.round(at(31))).wakes, [{ session: OWNER }]);
+	openBlocker(KEY, {
+		agent: "main",
+		issue: ISSUE,
+		session: OWNER,
+		wait: "event",
+		conclusion: "等待样本",
+		dir: run.dir,
+		now: at(32),
+	});
+	assert.deepEqual(run.readWake(33), []);
+});
+
+test("a new event fact due at the old window is delivered without waiting for the daily retry", async (t) => {
+	const run = setup(t);
+	await run.round(at(0));
+	const [old] = run.notices(OWNER);
+	const register = () =>
+		openBlocker(KEY, {
+			agent: "main",
+			issue: ISSUE,
+			wait: "event",
+			conclusion: "已收到首批样本，等待第二批",
+			checkAt: at(0).toISOString(),
+			dir: run.dir,
+			now: at(1),
+		});
+	register();
+	assert.deepEqual(peekNotices(OWNER, { dir: run.dir, now: at(1) }), []);
+	await run.round(at(1));
+	const [fresh] = run.notices(OWNER);
+	assert.ok(fresh);
+	assert.notEqual(fresh.eventCheckId, old.eventCheckId);
+	assert.match(fresh.text, /已收到首批样本，等待第二批/);
+
+	register();
+	await run.round(at(2));
+	assert.deepEqual(run.notices(OWNER), [fresh]);
+	assert.match(run.readWake(3)[0].text, /已收到首批样本，等待第二批/);
+});
+
+test("repeating the same fractional review time preserves its registration and delivery", async (t) => {
+	const run = setup(t);
+	const timestamp = (minute) => new Date(at(minute).getTime() + 321);
+	const schedule = (now, check, time = timestamp(check).toISOString()) =>
+		openBlocker(KEY, {
+			agent: "main",
+			issue: ISSUE,
+			wait: "event",
+			conclusion: "等待样本",
+			checkAt: time,
+			dir: run.dir,
+			now: at(now),
+		});
+	schedule(0, 1);
+	await run.round(timestamp(1));
+	const [first] = run.notices(OWNER);
+	for (const minute of [2, 3, 4]) {
+		const sameTimeInBeijing = new Date(timestamp(1).getTime() + 8 * HOUR)
+			.toISOString()
+			.replace("Z", "+08:00");
+		schedule(
+			minute,
+			1,
+			minute === 3 ? sameTimeInBeijing : timestamp(1).toISOString(),
+		);
+		await run.round(at(minute));
+		assert.deepEqual(run.notices(OWNER), [first]);
+	}
+	schedule(5, 6);
+	const before = await run.round(at(6));
+	assert.equal(before.delivery.notices.length, 0);
+	await run.round(timestamp(6));
+	const [fresh] = run.readWake(7);
+	assert.notEqual(fresh.eventCheckId, first.eventCheckId);
+});
+
+test("adding another Issue preserves the first Issue's unread review without replaying a received review", async (t) => {
+	for (const received of [false, true]) {
+		await t.test(received ? "received" : "unread", async (t) => {
+			const run = setup(t);
+			await run.round(at(0));
+			const first = run.notices(OWNER)[0];
+			if (received) run.readWake(1);
+			run.world.issues[5765] = issue(OWNER);
+			run.own(2, 5765, OWNER);
+			openBlocker(KEY, {
+				agent: "main",
+				issue: 5765,
+				wait: "event",
+				conclusion: "等待样本",
+				dir: run.dir,
+				now: at(2),
+			});
+			await run.round(at(3));
+			const notices = run.readWake(4);
+			assert.deepEqual(
+				notices.map((notice) => notice.issues),
+				received ? [[5765]] : [[ISSUE], [5765]],
+			);
+			if (!received) {
+				assert.equal(notices[0].expiresAt, first.expiresAt);
+				assert.equal(notices[0].eventCheckId, first.eventCheckId);
+			}
+		});
+	}
 });
 
 test("active turn, incomplete claim and unknown queue defer the follow-up", async (t) => {
@@ -177,6 +385,12 @@ test("withdrawal, missing notice, expiry and transfer never prove receipt", asyn
 
 test("old daily dedup and inbox records are readable without inventing a receipt", async (t) => {
 	const run = setup(t);
+	const blocker = run.blocker(KEY);
+	delete blocker.eventRegistration;
+	writeFileSync(
+		join(run.dir, "blockers", `${KEY}.json`),
+		JSON.stringify(blocker),
+	);
 	await run.round(at(0));
 	const path = join(run.dir, "notices", `${OWNER}.json`);
 	const notices = run.notices(OWNER);
@@ -301,7 +515,7 @@ test("a same-second registration made during patrol survives its old follow-up d
 	await run.round(at(0));
 	run.readWake(1);
 	run.codex.inQueue = () => {
-		run.register(0);
+		run.register(0, 0, "已收到首批样本，等待第二批");
 		return false;
 	};
 	const report = await run.round(at(31));

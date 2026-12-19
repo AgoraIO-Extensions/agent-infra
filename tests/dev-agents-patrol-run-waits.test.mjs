@@ -2,11 +2,17 @@ import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
-import { openBlocker } from "../scripts/dev-agents/state.mjs";
+import {
+	openBlocker,
+	peekNotices,
+	takeNotices,
+} from "../scripts/dev-agents/state.mjs";
 import {
 	ASK_ARGS,
 	HOUR,
 	harness,
+	issue,
+	OTHER,
 	OWNER,
 } from "./dev-agents-patrol-harness.mjs";
 
@@ -193,20 +199,13 @@ test("a person's task or an event wakes its owner at the check time, at most onc
 			await run.round(at(hours));
 			checked.push(
 				run
-					.read(OWNER)
+					.read(OWNER, at(hours))
 					.map((item) => item.text.match(/卡点 (\S+) 到了复查时间/)?.[1]),
 			);
 		}
-		// human-532 is due again from +26 h, but was woken at +3 h, so not
-		// before +27 h.
-		assert.deepEqual(checked, [
-			[],
-			["human-532"],
-			[],
-			["sample-531"],
-			[],
-			["human-532"],
-		]);
+		// The explicit review runs once, and the natural event keeps its
+		// daily fallback.
+		assert.deepEqual(checked, [[], ["human-532"], [], ["sample-531"], [], []]);
 		// The person's task itself reached the user in the first round, and
 		// once more as a reminder a day after it was registered.
 		assert.equal(run.messages.length, 2);
@@ -214,6 +213,543 @@ test("a person's task or an event wakes its owner at the check time, at most onc
 	} finally {
 		run.close();
 	}
+});
+
+test("complete human waits skip generic checks before a deadline or while awaiting a reply", async (t) => {
+	const now = new Date(Math.floor(Date.now() / 1000) * 1000);
+	const at = (hours) => new Date(now.getTime() + hours * HOUR);
+	const run = harness({
+		sessions: { [OWNER]: { mtimeMs: at(-1).getTime() } },
+	});
+	t.after(run.close);
+	run.state("own", "532", "--session", OWNER);
+	const register = (key, who, reason, deadline) =>
+		run.stateAt(
+			now,
+			"blocker",
+			"open",
+			key,
+			"--agent",
+			"main",
+			"--issue",
+			"532",
+			"--who",
+			who,
+			"--reason",
+			reason,
+			"--action",
+			"确认验证所需的账户信息",
+			...ASK_ARGS.slice(0, -1),
+			deadline === "none" ? "no" : "yes",
+			"--deadline",
+			deadline,
+		);
+	register("human-532", "user", "scope", at(48).toISOString());
+	register("human-533", "user", "identity", "none");
+	register("human-534", "账户维护方", "external", at(48).toISOString());
+	const legacy = {
+		...run.blocker("human-533"),
+		key: "human-535",
+		checkAt: at(24).toISOString(),
+	};
+	delete legacy.reviewRegistration;
+	delete legacy.deadlineRegistration;
+	writeFileSync(
+		join(run.dir, "blockers", "human-535.json"),
+		JSON.stringify(legacy),
+	);
+	await run.round(now);
+	await run.round(at(23));
+	assert.deepEqual(run.read(OWNER), []);
+	await run.round(at(24));
+	const legacyReview = run.read(OWNER, at(24));
+	assert.equal(legacyReview.length, 1);
+	assert.match(legacyReview[0].text, /human-535.*到了复查时间/);
+	assert.match(run.messages.at(-1), /仍需要你/);
+	await run.round(at(48));
+	const due = run.read(OWNER, at(48));
+	assert.equal(due.length, 1);
+	assert.match(due[0].text, /human-532.*已到答复期限/);
+	run.stateAt(
+		at(49),
+		"answer",
+		"human-532",
+		"同意，继续验证",
+		"--from",
+		"user",
+	);
+	assert.ok(
+		run.read(OWNER).some((notice) => notice.text.includes("同意，继续验证")),
+	);
+	await run.round(at(96));
+	assert.deepEqual(run.read(OWNER), []);
+});
+
+test("repeating the same human ask keeps its review and answer deadline", async (t) => {
+	for (const fixedDeadline of [false, true]) {
+		await t.test(
+			fixedDeadline ? "fixed deadline" : "no deadline",
+			async (t) => {
+				const now = new Date(Math.floor(Date.now() / 1000) * 1000);
+				const at = (hours) => new Date(now.getTime() + hours * HOUR);
+				const run = harness({
+					sessions: { [OWNER]: { mtimeMs: now.getTime() } },
+				});
+				t.after(run.close);
+				for (const number of ["532", "533"])
+					run.stateAt(now, "own", number, "--session", OWNER);
+				const register = (hour, number, ...timing) =>
+					run.stateAt(
+						at(hour),
+						"blocker",
+						"open",
+						"human-532",
+						"--agent",
+						"main",
+						"--issue",
+						number,
+						"--who",
+						"user",
+						"--reason",
+						"scope",
+						"--action",
+						"确认是否沿用现有账户",
+						...ASK_ARGS.slice(0, -1),
+						"yes",
+						...timing,
+					);
+				register(
+					0,
+					"532",
+					"--check-at",
+					at(3).toISOString(),
+					"--deadline",
+					fixedDeadline ? at(72).toISOString() : "none",
+				);
+				const original = run.blocker("human-532");
+				await run.round(now);
+				register(1, "532");
+				register(1, "533");
+				const repeated = run.blocker("human-532");
+				assert.deepEqual(repeated, { ...original, waiting: [532, 533] });
+				await run.round(at(3));
+				assert.deepEqual(
+					run.read(OWNER, at(3)).map((notice) => notice.issues),
+					[[532, 533]],
+				);
+				await run.round(at(25));
+				assert.deepEqual(run.read(OWNER), []);
+				await run.round(at(72));
+				const expiry = run.read(OWNER, at(72));
+				assert.equal(expiry.length, Number(fixedDeadline));
+				if (fixedDeadline) assert.match(expiry[0].text, /已到答复期限/);
+
+				register(73, "532", "--deadline", at(76).toISOString());
+				assert.equal(run.blocker("human-532").checkAt, original.checkAt);
+				register(73, "532", "--check-at", at(74).toISOString());
+				await run.round(at(74));
+				assert.match(run.read(OWNER, at(74))[0].text, /到了复查时间/);
+				await run.round(at(76));
+				assert.match(run.read(OWNER, at(76))[0].text, /已到答复期限/);
+			},
+		);
+	}
+});
+
+function personCheckFixture(t) {
+	const now = new Date(Math.floor(Date.now() / 1000) * 1000);
+	const at = (hours) => new Date(now.getTime() + hours * HOUR);
+	const world = {
+		sessions: {
+			[OWNER]: { mtimeMs: now.getTime() },
+			[OTHER]: { mtimeMs: now.getTime() },
+		},
+		issues: { 532: issue(OWNER), 533: issue(OWNER) },
+	};
+	const run = harness(world);
+	t.after(run.close);
+	for (const number of ["532", "533"])
+		run.stateAt(now, "own", number, "--session", OWNER);
+	const register = (hour, number, action, reason, ...timing) =>
+		run.stateAt(
+			at(hour),
+			"blocker",
+			"open",
+			"human-532",
+			"--agent",
+			"main",
+			"--issue",
+			number,
+			"--who",
+			"user",
+			"--reason",
+			reason,
+			"--action",
+			action,
+			...ASK_ARGS.slice(0, -1),
+			"yes",
+			...timing,
+		);
+	const scope = (hour, number, ...timing) =>
+		register(hour, number, "确认是否沿用现有验证账户", "scope", ...timing);
+	const read = (hour, session = OWNER) =>
+		takeNotices(session, { dir: run.dir, now: at(hour) });
+	return { ...run, at, world, register, scope, read };
+}
+
+test("an unread default-action notice is withdrawn when its deadline is canceled or rescheduled", async (t) => {
+	for (const update of ["canceled", "rescheduled", "answered"]) {
+		await t.test(update, async (t) => {
+			const run = personCheckFixture(t);
+			const { at } = run;
+			run.scope(
+				0,
+				"532",
+				"--check-at",
+				at(3).toISOString(),
+				"--deadline",
+				at(4).toISOString(),
+			);
+			await run.round(at(3));
+			assert.match(run.read(3)[0].text, /到了复查时间/);
+			await run.round(at(4));
+			assert.match(run.notices(OWNER)[0].text, /按推荐执行/);
+			if (update === "answered")
+				run.stateAt(
+					at(5),
+					"answer",
+					"human-532",
+					"沿用现有账户",
+					"--from",
+					"user",
+				);
+			else
+				run.scope(
+					5,
+					"532",
+					"--deadline",
+					update === "rescheduled" ? at(72).toISOString() : "none",
+				);
+			assert.ok(
+				peekNotices(OWNER, { dir: run.dir, now: at(5) }).every(
+					(n) => !n.text.includes("按推荐执行"),
+				),
+			);
+			await run.round(at(6));
+			assert.ok(
+				run.read(6).every((notice) => !notice.text.includes("按推荐执行")),
+			);
+			await run.round(at(72));
+			const due = run.read(72);
+			assert.equal(due.length, Number(update === "rescheduled"));
+			if (update === "rescheduled") assert.match(due[0].text, /按推荐执行/);
+		});
+	}
+});
+
+test("a shared human review keeps an earlier unread issue through handoff without replaying reads", async (t) => {
+	for (const alreadyRead of [false, true]) {
+		await t.test(alreadyRead ? "read" : "unread", async (t) => {
+			const run = personCheckFixture(t);
+			const { at } = run;
+			run.scope(
+				0,
+				"532",
+				"--check-at",
+				at(3).toISOString(),
+				"--deadline",
+				"none",
+			);
+			await run.round(at(3));
+			const first = run.notices(OWNER)[0];
+			if (alreadyRead) assert.deepEqual(run.read(3)[0].issues, [532]);
+			run.scope(4, "533");
+			await run.round(at(4));
+			run.world.issues[532] = issue(OWNER, OTHER);
+			run.stateAt(at(5), "own", "532", "--session", OTHER, "--force");
+			const [second] = run.read(5);
+			assert.deepEqual(second.issues, [533]);
+			const moved = run.read(5, OTHER);
+			assert.equal(moved.length, Number(!alreadyRead));
+			if (!alreadyRead) {
+				assert.deepEqual(moved[0].issues, [532]);
+				assert.equal(moved[0].expiresAt, first.expiresAt);
+			}
+			await run.round(at(6));
+			assert.deepEqual(run.read(6), []);
+			assert.deepEqual(run.read(6, OTHER), []);
+		});
+	}
+});
+
+test("partial handoff keeps shared review and deadline notices scoped to each owner", async (t) => {
+	for (const trigger of ["review", "deadline"]) {
+		for (const joinLate of [false, true]) {
+			await t.test(
+				`${trigger}, ${joinLate ? "late join" : "same batch"}`,
+				async (t) => {
+					const run = personCheckFixture(t);
+					const { at } = run;
+					run.scope(
+						0,
+						"532",
+						"--deadline",
+						trigger === "deadline" ? at(3).toISOString() : "none",
+						...(trigger === "review"
+							? ["--check-at", at(3).toISOString()]
+							: []),
+					);
+					if (!joinLate) run.scope(2, "533");
+					await run.round(at(3));
+					const [first] = run.notices(OWNER);
+					if (joinLate) {
+						run.scope(4, "533");
+						await run.round(at(4));
+					}
+					run.world.issues[532] = issue(OWNER, OTHER);
+					run.stateAt(at(5), "own", "532", "--session", OTHER, "--force");
+					for (const [session, ownIssue, otherIssue] of [
+						[OTHER, 532, 533],
+						[OWNER, 533, 532],
+					]) {
+						const [notice] = run.read(5, session);
+						assert.deepEqual(notice.issues, [ownIssue]);
+						assert.ok(notice.text.includes(`#${ownIssue}`));
+						assert.ok(!notice.text.includes(`#${otherIssue}`));
+						if (trigger === "deadline")
+							assert.ok(notice.text.includes(`--from ${session}`));
+						if (!joinLate || session === OTHER)
+							assert.equal(notice.expiresAt, first.expiresAt);
+					}
+				},
+			);
+		}
+	}
+});
+
+test("a different human ask can use the previous ask's explicit review time", async (t) => {
+	for (const reopen of [false, true]) {
+		await t.test(reopen ? "reopened" : "replaced", async (t) => {
+			const run = personCheckFixture(t);
+			const { at } = run;
+			run.scope(
+				0,
+				"532",
+				"--check-at",
+				at(3).toISOString(),
+				"--deadline",
+				"none",
+			);
+			await run.round(at(3));
+			assert.match(run.read(3)[0].text, /沿用现有验证账户/);
+			if (reopen)
+				run.stateAt(at(4), "blocker", "update", "human-532", "resolved");
+			run.register(
+				4,
+				"532",
+				"在登录页完成企业身份确认",
+				"identity",
+				"--check-at",
+				at(3).toISOString(),
+				"--deadline",
+				"none",
+			);
+			await run.round(at(4));
+			assert.match(run.read(4)[0].text, /在登录页完成企业身份确认/);
+			await run.round(at(5));
+			assert.deepEqual(run.read(5), []);
+		});
+	}
+});
+
+test("changing one human schedule preserves and transfers the other legacy notice", async (t) => {
+	for (const [trigger, action] of [
+		["review", "receipt migrated"],
+		["review", "receipt still legacy"],
+		["review", "already read"],
+		["review", "review itself changed"],
+		["deadline", "receipt still legacy"],
+	]) {
+		await t.test(`${trigger}, ${action}`, async (t) => {
+			const run = personCheckFixture(t);
+			const { at } = run;
+			run.scope(
+				0,
+				"532",
+				"--check-at",
+				at(trigger === "review" ? 3 : 24).toISOString(),
+				"--deadline",
+				at(trigger === "review" ? 72 : 3).toISOString(),
+			);
+			const legacy = run.blocker("human-532");
+			delete legacy.reviewRegistration;
+			delete legacy.deadlineRegistration;
+			delete legacy.checkAtExplicit;
+			writeFileSync(
+				join(run.dir, "blockers", "human-532.json"),
+				JSON.stringify(legacy),
+			);
+			const delivered = at(3).toISOString();
+			mkdirSync(join(run.dir, "patrol"));
+			writeFileSync(
+				join(run.dir, "patrol", "woken.json"),
+				JSON.stringify({
+					[`check:human-532|${OWNER}|532|${delivered}`]: delivered,
+				}),
+			);
+			mkdirSync(join(run.dir, "notices"));
+			const expiresAt = at(27).toISOString();
+			writeFileSync(
+				join(run.dir, "notices", `${OWNER}.json`),
+				JSON.stringify([
+					{
+						key: "check-human-532",
+						state: "check",
+						text: "旧通知",
+						issues: [532],
+						at: delivered,
+						expiresAt,
+					},
+				]),
+			);
+			if (action === "receipt migrated") await run.round(at(4));
+			if (action === "already read")
+				assert.equal(run.read(3.5)[0].personCheck.kind, "review");
+			const changedReview = action === "review itself changed";
+			run.scope(
+				5,
+				"532",
+				trigger === "review" && !changedReview ? "--deadline" : "--check-at",
+				at(trigger === "review" && !changedReview ? 80 : 48).toISOString(),
+			);
+			const expected = action === "already read" || changedReview ? 0 : 1;
+			const retained = peekNotices(OWNER, { dir: run.dir, now: at(5) });
+			assert.equal(retained.length, expected);
+			if (expected) {
+				assert.equal(retained[0].personCheck.kind, trigger);
+				assert.equal(retained[0].expiresAt, expiresAt);
+			}
+			run.world.issues[532] = issue(OWNER, OTHER);
+			run.stateAt(at(5), "own", "532", "--session", OTHER, "--force");
+			await run.round(at(5.5));
+			assert.deepEqual(run.read(5.5), []);
+			const transferred = run.read(5.5, OTHER);
+			assert.equal(transferred.length, expected);
+			if (expected) {
+				assert.equal(transferred[0].personCheck.kind, trigger);
+				assert.equal(transferred[0].expiresAt, expiresAt);
+				assert.ok(!transferred[0].text.includes(OWNER));
+			}
+			await run.round(at(26));
+			assert.deepEqual(run.read(26, OTHER), []);
+		});
+	}
+});
+
+test("a handoff during deadline publication records delivery only for Issues actually written", async (t) => {
+	const run = personCheckFixture(t);
+	const { at } = run;
+	run.scope(0, "532", "--deadline", at(3).toISOString());
+	run.scope(0, "533");
+	await run.round(at(0));
+	let handedOff = false;
+	run.world.notify = () => {
+		if (!handedOff) {
+			handedOff = true;
+			run.world.issues[532] = issue(OWNER, OTHER);
+			run.stateAt(at(3), "own", "532", "--session", OTHER, "--force");
+		}
+		return true;
+	};
+	await run.round(at(3));
+	assert.ok(handedOff);
+	assert.deepEqual(
+		run.read(3).map((notice) => notice.issues),
+		[[533]],
+	);
+	assert.deepEqual(run.read(3, OTHER), []);
+	await run.round(at(4));
+	const [received] = run.read(4, OTHER);
+	assert.deepEqual(received.issues, [532]);
+	assert.match(received.text, /按推荐执行/);
+	assert.deepEqual(run.read(4), []);
+	await run.round(at(5));
+	assert.deepEqual(run.read(5, OTHER), []);
+});
+
+test("an unread legacy human review survives handoff without replay and a new review still runs", async (t) => {
+	const now = new Date(Math.floor(Date.now() / 1000) * 1000);
+	const at = (hours) => new Date(now.getTime() + hours * HOUR);
+	const world = {
+		sessions: {
+			[OWNER]: { mtimeMs: now.getTime() },
+			[OTHER]: { mtimeMs: now.getTime() },
+		},
+		issues: { 532: issue(OWNER) },
+	};
+	const run = harness(world);
+	t.after(run.close);
+	run.stateAt(now, "own", "532", "--session", OWNER);
+	const open = [
+		"blocker",
+		"open",
+		"human-532",
+		"--agent",
+		"main",
+		"--issue",
+		"532",
+		"--who",
+		"user",
+		"--reason",
+		"identity",
+		"--action",
+		"确认验证所需的账户信息",
+		...ASK_ARGS,
+	];
+	run.stateAt(now, ...open);
+	const legacy = { ...run.blocker("human-532"), checkAt: at(24).toISOString() };
+	delete legacy.checkAtExplicit;
+	delete legacy.reviewRegistration;
+	delete legacy.deadlineRegistration;
+	writeFileSync(
+		join(run.dir, "blockers", "human-532.json"),
+		JSON.stringify(legacy),
+	);
+	mkdirSync(join(run.dir, "patrol"));
+	const delivered = at(24).toISOString();
+	writeFileSync(
+		join(run.dir, "patrol", "woken.json"),
+		JSON.stringify({
+			[`check:human-532|${OWNER}|532|${delivered}`]: delivered,
+		}),
+	);
+	mkdirSync(join(run.dir, "notices"));
+	writeFileSync(
+		join(run.dir, "notices", `${OWNER}.json`),
+		JSON.stringify([
+			{
+				key: "check-human-532",
+				state: "check",
+				text: "旧复查",
+				issues: [532],
+				at: delivered,
+				expiresAt: at(48).toISOString(),
+			},
+		]),
+	);
+	world.issues[532] = issue(OWNER, OTHER);
+	run.stateAt(at(25), "own", "532", "--session", OTHER, "--force");
+	assert.deepEqual((await run.round(at(25))).wakes, []);
+	const [moved] = run.read(OTHER, at(25));
+	assert.match(moved.text, /human-532 到了复查时间/);
+	assert.equal(moved.expiresAt, at(48).toISOString());
+	assert.deepEqual((await run.round(at(73))).wakes, []);
+
+	run.stateAt(at(74), ...open, "--check-at", at(75).toISOString());
+	assert.deepEqual((await run.round(at(74))).wakes, []);
+	assert.deepEqual((await run.round(at(75))).wakes, [{ session: OTHER }]);
+	assert.match(run.read(OTHER, at(75))[0].text, /到了复查时间/);
+	assert.deepEqual((await run.round(at(101))).wakes, []);
 });
 
 // #5445: deliver re-declares a timed blocker with a later check time after
