@@ -6,6 +6,146 @@ const times = new Map([
 	[49666752955, "2026-12-15T22:57:00Z"],
 ]);
 
+export const acceptanceWindows = new Map([
+	[49443420597, "2026-12-15T02:03:47Z"],
+	[49462625882, "2026-12-15T04:24:14Z"],
+	[49478174823, "2026-12-15T06:19:46Z"],
+	[49699318331, "2026-12-16T02:12:25Z"],
+	[49956852088, "2026-12-17T02:10:11Z"],
+]);
+
+function acceptanceRecords(archives, installationId, namespaceUid) {
+	return [...acceptanceWindows].flatMap(([run, start]) => {
+		const archive = archives.find(
+			(row) => row.run?.id === run && row.name === "deploy-plan-receipt-1",
+		);
+		if (!archive) return [];
+		const at = (seconds) =>
+			new Date(Date.parse(start) + seconds * 1_000).toISOString();
+		const passed = Object.entries(JSON.parse(archive.text).accept.templates)
+			.filter(([, result]) => result)
+			.map(([template]) => template);
+		const templates = ["claude", "codex", "opencode", "pi"];
+		const ids = (template) => ({
+			request: `request-${run}-${template}`,
+			platform: `platform-${run}-${template}`,
+			directory: `directory-${run}-${template}`,
+			worker: `worker-${run}-${template}`,
+		});
+		const subjectRef = `synthetic-subject-${run}`;
+		const principalStop = run === 49443420597 || run === 49462625882;
+		const probe = `subject-lookup-${run}`;
+		const binding = (template) => ({
+			run,
+			attempt: 1,
+			installationId,
+			namespaceUid,
+			subjectRef,
+			template,
+			sessionRef: `session-${run}-${template}`,
+			executionRef: `execution-${run}-${template}`,
+		});
+		const records = {
+			run,
+			attempt: 1,
+			executor: archive.run.head_sha,
+			artifact: { id: archive.id, digest: archive.digest },
+			log: {
+				save: `event-acceptance-${run}-save`,
+				lists: [
+					`event-acceptance-${run}-list`,
+					`event-acceptance-${run}-list-fallback`,
+				],
+				deletions: [],
+			},
+			coverage: [
+				"task-api",
+				"platform-db",
+				"directory-db",
+				"worker",
+				"protected-logs",
+			].map((source) => ({
+				source,
+				installationId,
+				from: start,
+				through: "2026-12-17T06:17:00Z",
+			})),
+			...(principalStop && {
+				principalBoundary: {
+					command: {
+						errorCode: "TASK_ACCEPTANCE_PROVISION_PRINCIPAL_UNVERIFIED",
+						failedRequest: probe,
+						completedAt: at(4),
+					},
+					requests: [
+						{
+							id: probe,
+							run,
+							attempt: 1,
+							installationId,
+							namespaceUid,
+							method: "GET",
+							route: "/api/v2/me/api-identity",
+							status: 401,
+							startedAt: at(2),
+							completedAt: at(3),
+						},
+					],
+				},
+			}),
+			requests: principalStop
+				? []
+				: templates.map((template) => ({
+						id: ids(template).request,
+						origin: "production-acceptance",
+						status: 202,
+						...binding(template),
+						startedAt: at(2),
+						completedAt: at(3),
+						terminal: "cleaned",
+						children: [
+							ids(template).platform,
+							ids(template).directory,
+							ids(template).worker,
+						],
+					})),
+			operations: principalStop
+				? []
+				: templates.flatMap((template) =>
+						["platform-db", "directory-db", "worker"].map((source) => ({
+							id: ids(template)[source.replace("-db", "")],
+							source,
+							parent: ids(template).request,
+							...binding(template),
+							startedAt: at(2.1),
+							completedAt: "2026-12-17T05:10:00.000Z",
+							terminal:
+								source === "worker" ||
+								(source === "platform-db" && passed.includes(template))
+									? "cleaned"
+									: "rolled-back",
+							...(source !== "worker" && {
+								transactionRef: `${source}-transaction-${run}-${template}`,
+								...(source === "platform-db" &&
+									passed.includes(template) && { committedAt: at(3.2) }),
+								...(source === "directory-db" && { readCompletedAt: at(3.1) }),
+							}),
+							...(source === "worker" && {
+								result: passed.includes(template) ? "passed" : "failed",
+								...(passed.includes(template) && { resultObservedAt: at(4) }),
+								...(run === 49699318331 &&
+									template === "codex" && {
+										resultObservedAt: "2026-12-17T05:09:55.000Z",
+									}),
+							}),
+							children: [],
+						})),
+					),
+		};
+		return [records];
+	});
+}
+
 export async function syntheticHistoricalScopes(archives, snapshot) {
 	const names = {};
 	const published = [...archives];
@@ -47,12 +187,17 @@ export async function syntheticHistoricalScopes(archives, snapshot) {
 	return names;
 }
 
-export function historicalRedemptionFixture(archives, installation) {
+export function historicalRedemptionFixture(
+	archives,
+	installation,
+	wrongReplica = false,
+) {
+	const archiveList = [...archives];
 	const submissions = [];
 	const decisions = [];
 	const operations = [];
 	const seen = new Set();
-	for (const archive of archives) {
+	for (const archive of archiveList) {
 		if (!archive.name?.startsWith("ordinary-readback-scope-")) continue;
 		const run = archive.run.id;
 		const verified = !seen.has(run);
@@ -118,6 +263,24 @@ export function historicalRedemptionFixture(archives, installation) {
 				challenge,
 			},
 		);
+		if (wrongReplica && verified && run === 49489674128) {
+			const request = `wrong-replica-${archive.id}`;
+			submissions.push({
+				...scope,
+				request,
+				kind: "redeem",
+				sentAt: timestamp(3.1),
+				challenge,
+			});
+			decisions.push({
+				...scope,
+				request,
+				status: 421,
+				pod: "another-receiver-replica",
+				receivedAt: timestamp(3.2),
+				finishedAt: timestamp(3.3),
+			});
+		}
 		for (const [domain, startedAt, finishedAt] of verified
 			? [
 					["workers", timestamp(5.1), workerReturnedAt],
@@ -136,7 +299,13 @@ export function historicalRedemptionFixture(archives, installation) {
 			});
 		}
 	}
-	return { submissions, decisions, operations };
+	const namespaceUid = submissions[0]?.scope.target.namespaceUid;
+	return {
+		submissions,
+		decisions,
+		operations,
+		acceptance: acceptanceRecords(archiveList, installation, namespaceUid),
+	};
 }
 
 export function addVerifyToExistingGate(records) {

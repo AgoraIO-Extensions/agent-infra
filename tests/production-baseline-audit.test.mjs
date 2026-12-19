@@ -7,6 +7,16 @@ const through = Date.parse("2026-12-16T04:34:51Z");
 const target = { cluster: "c" + "a".repeat(32), region: "cn-hangzhou" };
 const requestAt = "2026-12-15T07:40:00Z";
 const finishAt = "2026-12-15T07:40:01Z";
+const clusterChange = {
+	auditID: "synthetic-cluster-collection",
+	stage: "ResponseComplete",
+	verb: "deletecollection",
+	user: { username: "synthetic-operator" },
+	requestURI: "/apis/rbac.authorization.k8s.io/v1/clusterroles",
+	requestReceivedTimestamp: requestAt,
+	stageTimestamp: finishAt,
+	responseStatus: { code: 200 },
+};
 
 test("native ACK audit evidence uses GetClusterAuditProject, retained SLS pages and management events", () => {
 	const calls = [];
@@ -51,6 +61,7 @@ test("native ACK audit evidence uses GetClusterAuditProject, retained SLS pages 
 		if (args[1] === "LookupEvents")
 			return { Events: [], RequestId: "management-query" };
 		if (args[1] === "get-logs-v2") {
+			const scope = args[args.indexOf("--query") + 1];
 			assert.match(
 				args[args.indexOf("--query") + 1],
 				/requestURI: "agent-infra-deployer"/u,
@@ -59,15 +70,28 @@ test("native ACK audit evidence uses GetClusterAuditProject, retained SLS pages 
 				args[args.indexOf("--query") + 1],
 				/verb: deletecollection/u,
 			);
+			for (const resource of [
+				"clusterroles",
+				"clusterrolebindings",
+				"mutatingadmissionpolicies",
+				"mutatingadmissionpolicybindings",
+				"validatingadmissionpolicies",
+				"validatingadmissionpolicybindings",
+			]) {
+				assert(scope.includes(`objectRef.resource: ${resource}`));
+				assert(scope.includes(`requestURI: "${resource}"`));
+			}
 			return {
-				meta: { count: 1, progress: "Complete" },
-				data: [event],
+				meta: { count: 2, progress: "Complete" },
+				data: [event, clusterChange],
 			};
 		}
 		throw new Error(args.join(" "));
 	};
 	const result = readProductionBaselineAudit(query, target, from, through);
 	assert.equal(result.events[0].auditID, event.auditID);
+	assert.equal(result.events[1].requestURI, clusterChange.requestURI);
+	assert.equal(result.events[1].objectRef, undefined);
 	assert.deepEqual(calls, [
 		"DescribeClusterDetail",
 		"GetClusterAuditProject",

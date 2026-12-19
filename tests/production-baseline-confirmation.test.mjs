@@ -15,8 +15,18 @@ import {
 	addIndependentVerification,
 } from "./support/production-baseline-actions.mjs";
 import { snapshot } from "./support/production-baseline-evidence.mjs";
+import {
+	nativeAuditVariants,
+	nativeReadbackVariants,
+} from "./support/production-baseline-native-mutations.mjs";
 
-function runProtectedConfirmation(t, drift, measured, measurementCase) {
+function runProtectedConfirmation(
+	t,
+	drift,
+	measured,
+	measurementCase,
+	retention,
+) {
 	const directory = mkdtempSync(
 		join(tmpdir(), "production-baseline-workflow-"),
 	);
@@ -37,6 +47,7 @@ function runProtectedConfirmation(t, drift, measured, measurementCase) {
 				RUNNER_TEMP: directory,
 				...(drift && { BASELINE_TEST_POST_CLAIM_DRIFT: drift }),
 				...(measured && { BASELINE_TEST_MEASURED_ANCHOR: "1" }),
+				...(retention && { BASELINE_TEST_RETENTION_CONTROL: "1" }),
 				...(measurementCase && {
 					BASELINE_TEST_HISTORICAL_MEASUREMENT: measurementCase,
 				}),
@@ -52,6 +63,28 @@ function runProtectedConfirmation(t, drift, measured, measurementCase) {
 
 test("the real protected Plan and Apply confirmation consume once after two native Verify jobs and approval", (t) => {
 	runProtectedConfirmation(t);
+});
+
+test("the protected confirmation verifies the ordered conditional pruning of an ordinary log", (t) => {
+	runProtectedConfirmation(t, undefined, false, undefined, true);
+});
+
+test("protected confirmation stops before writing for contradictory native evidence", async (t) => {
+	for (const name of [...nativeAuditVariants, ...nativeReadbackVariants])
+		await t.test(name, (check) =>
+			runProtectedConfirmation(
+				check,
+				name,
+				false,
+				undefined,
+				name.startsWith("log-delete-"),
+			),
+		);
+});
+
+test("original Helm reads can stop Apply on either side of the single claim", async (t) => {
+	for (const name of ["staging-read-before-claim", "staging-read-at-claim"])
+		await t.test(name, (check) => runProtectedConfirmation(check, name));
 });
 
 test("the measured historical Apply adopts through the ledger CAS and performs no extra merge PATCH", (t) => {
@@ -102,6 +135,37 @@ test("a successful consumption stops before deployment when the native evidence 
 		"extra-verify",
 		"audit-split",
 		"audit-vanished",
+		"acceptance-before-claim",
+		"acceptance-after-claim",
+		"acceptance-log-deletion",
+		"acceptance-audit-multivalue",
+		"acceptance-template-missing",
+		"acceptance-principal-stop-unknown",
+		"acceptance-four-202",
+		"acceptance-cross-run-request",
+		"acceptance-cross-run-operation",
+		"acceptance-claim-after-plan",
+		"acceptance-log-dry-run",
+		"acceptance-log-page",
+		"acceptance-success-after-plan",
+		"acceptance-missing-worker-observation",
+		"acceptance-principal-stop-after-save",
+		"acceptance-filtered-log-list",
+		"acceptance-untagged-protected-delete",
+		"acceptance-log-inventory-after-claim",
+		"acceptance-success-without-transaction",
+		"acceptance-previous-log-replaced",
+		"acceptance-fallback-before-primary",
+		"acceptance-retention-above-limit",
+		"acceptance-retention-leading-zero",
+		"acceptance-contradictory-worker",
+		"acceptance-late-platform",
+		"staging-entire-batch-missing",
+		"staging-reservation-missing",
+		"staging-kept-read-missing",
+		"staging-kept-after-claim",
+		"staging-replacement-wrong-rv",
+		"staging-out-of-approval",
 	]) {
 		await t.test(change, (check) => runProtectedConfirmation(check, change));
 	}
@@ -112,12 +176,17 @@ test("production queue verifies the exact old window but keeps the genuine failu
 	assert.equal(snapshot.status, "chain-failed");
 	assert.equal(snapshot.failure.run, 49718697384);
 	assert.equal(snapshot.settledWrite, null);
-	assert.deepEqual(snapshot.baselineConfirmation, {
+	const { acceptanceHistory, ...baseline } = snapshot.baselineConfirmation;
+	assert.deepEqual(baseline, {
 		state: "requires-physical-evidence",
 		anchor: "49325066018/1",
 		latestPlanFailure: "49718697384/1",
 		failedApplies: ["49489674128/1", "49535013176/1", "49666752955/1"],
 	});
+	assert.deepEqual(
+		acceptanceHistory.map((attempt) => attempt.run),
+		[49443420597, 49462625882, 49478174823, 49699318331, 49956852088],
+	);
 });
 
 test("the fixed history preserves the distinct native run list and attempt times", () => {
@@ -136,15 +205,33 @@ test("the fixed history preserves the distinct native run list and attempt times
 		apply.steps.map((step) => [step.started_at, step.completed_at]),
 		[["2026-12-15T07:46:37Z", "2026-12-15T07:55:49Z"]],
 	);
-	assert.deepEqual(
-		readBaselineHistory(runs, maintenance, fixture.api, fixture.artifacts),
-		{
-			state: "requires-physical-evidence",
-			anchor: "49325066018/1",
-			latestPlanFailure: "49718697384/1",
-			failedApplies: ["49489674128/1", "49535013176/1", "49666752955/1"],
-		},
+	const { acceptanceHistory, ...baseline } = readBaselineHistory(
+		runs,
+		maintenance,
+		fixture.api,
+		fixture.artifacts,
 	);
+	assert.deepEqual(baseline, {
+		state: "requires-physical-evidence",
+		anchor: "49325066018/1",
+		latestPlanFailure: "49718697384/1",
+		failedApplies: ["49489674128/1", "49535013176/1", "49666752955/1"],
+	});
+	assert.deepEqual(acceptanceHistory.at(-1), {
+		run: 49956852088,
+		executor: "a054697715152b0a82ff8ccac145ec3c497e8fec",
+		plan: {
+			id: 17072837575,
+			digest:
+				"sha256:10d7de4bdf969267d2045907034268d0fe69e15af395aa8f30b57e723604965d",
+		},
+		startedAt: "2026-12-17T02:10:11Z",
+		completedAt: "2026-12-17T02:23:51Z",
+		subjectCount: 1,
+		passedTemplates: ["claude", "pi"],
+		log: "deploy-log-49956852088-1-plan",
+		logNamespace: "agent-infra-deploy-logs",
+	});
 });
 
 test("source time mutations and an additional acceptance cannot complete the fixed history", async (t) => {
@@ -237,11 +324,11 @@ test("source time mutations and an additional acceptance cannot complete the fix
 			},
 		],
 		[
-			"extra acceptance 49956852088/1",
+			"extra unknown acceptance 49956900000/1",
 			({ runs }) => {
 				runs.push({
 					...runs.find((row) => row.id === 49699318331),
-					id: 49956852088,
+					id: 49956900000,
 					run_started_at: "2026-12-17T12:00:00Z",
 					updated_at: "2026-12-17T12:03:00Z",
 				});
@@ -265,7 +352,7 @@ test("source time mutations and an additional acceptance cannot complete the fix
 						fixture.api,
 						fixture.artifacts,
 					),
-				name.startsWith("extra acceptance")
+				name.startsWith("extra unknown acceptance")
 					? /additional production attempt can affect the historical baseline/u
 					: /historical attempt drift|original historical Apply job end changed|production execution step unbound|historical step window|historical Apply step window changed|historical production attempt missing|production run provenance unavailable/u,
 			);
@@ -432,4 +519,81 @@ test("the same Daily history requires an explicit baseline confirmation assignme
 	assert.equal(approved.sourceSha, source);
 	assert.equal(approved.baselineConfirmation.currentVerify.run, verify);
 	assert.equal(fixture.queue().status, "chain-failed");
+});
+
+test("production queue preserves the executor in its actual GitHub --jq projection", async () => {
+	const fixture = actionsFixture();
+	const verify = addIndependentVerification(fixture, {
+		baselineSnapshot: snapshot,
+	});
+	const acceptance = 49956852088;
+	let projected = 0;
+	const api = (path, flags) => {
+		const payload = fixture.api(path);
+		const index = flags?.indexOf("--jq") ?? -1;
+		if (index < 0) return payload;
+		projected++;
+		return payload.map((page) =>
+			JSON.parse(
+				execFileSync("jq", ["-r", flags[index + 1]], {
+					input: JSON.stringify(page),
+					encoding: "utf8",
+				}),
+			),
+		);
+	};
+	const release = () =>
+		readProductionRelease("a".repeat(40), String(verify), undefined, {
+			api,
+			artifacts: fixture.artifacts,
+			logs: fixture.logs,
+			blockers: () => [],
+		});
+	const exact = await release();
+	assert.ok(projected > 0);
+	assert.equal(exact.baselineConfirmation?.currentVerify?.run, verify);
+	assert.equal(
+		exact.baselineConfirmation.acceptanceHistory.at(-1).run,
+		acceptance,
+	);
+	const originalApi = fixture.api;
+	for (const runId of [...fixture.runs.keys()].filter((id) => id !== verify)) {
+		for (const sha of [undefined, "b".repeat(40)]) {
+			const result = await readProductionRelease(
+				"a".repeat(40),
+				String(verify),
+				undefined,
+				{
+					api(path, flags) {
+						if (path.includes("actions/workflows/deploy-production.yml/runs")) {
+							const page = originalApi(path)[0];
+							return [
+								JSON.parse(
+									execFileSync("jq", ["-r", flags[flags.indexOf("--jq") + 1]], {
+										input: JSON.stringify({
+											...page,
+											workflow_runs: page.workflow_runs.map((run) =>
+												run.id === runId ? { ...run, head_sha: sha } : run,
+											),
+										}),
+										encoding: "utf8",
+									}),
+								),
+							];
+						}
+						return api(path, flags);
+					},
+					artifacts: fixture.artifacts,
+					logs: fixture.logs,
+					blockers: () => [],
+				},
+			);
+			assert.equal(result.action, "investigate");
+			assert.equal(
+				result.baselineConfirmation,
+				undefined,
+				`run ${runId} / ${sha ?? "missing SHA"}`,
+			);
+		}
+	}
 });

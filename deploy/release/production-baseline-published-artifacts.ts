@@ -27,6 +27,17 @@ export const originalListUpdatedAt: ReadonlyMap<number, string> = new Map([
 	[49489674128, "2026-12-15T07:56:02Z"],
 ]);
 
+// This acceptance ran its business operation in Plan. It is not the deployment
+// Plan whose failure is named by the release correction.
+export const additionalHistoricalAcceptance = {
+	attempt: [49956852088, "accept", "failure", "2026-12-17T02:09:31Z", "2026-12-17T02:24:00Z",
+		153982093415, null, [17072837575, "sha256:10d7de4bdf969267d2045907034268d0fe69e15af395aa8f30b57e723604965d"]] satisfies Expected,
+	executor: "a054697715152b0a82ff8ccac145ec3c497e8fec",
+	planStep: ["2026-12-17T02:10:11Z", "2026-12-17T02:23:51Z"],
+	planJob: ["2026-12-17T02:09:58Z", "2026-12-17T02:23:59Z"],
+	skipped: { candidate: 153989085674, Approve: 153989086904, Apply: 153989087938 },
+};
+
 export const originalApplyScopes = new Map<number, [string, number, string][]>([
 	[49489674128, [["ordinary-readback-scope-1-apply-94b705581d5eaa5a073c90a04ebd489abc233136f656ef49477d06048fe2d328",16856620257,"sha256:1f9b4ad4e1590b93c55edd2e3dcaac36845c943ad343bda72fdee6d75963cb5b"],["ordinary-readback-scope-1-apply-6f5ce26bc0155d352c526c4476b9facbdac09dee43e53ec2331bfa8be72e521c",16854734700,"sha256:d5636e695ef745fda54f57c4c843e1fb31da84944cde439df2a9306492a21d72"]]],
 	[49535013176, [["ordinary-readback-scope-1-apply-95717e4eed0ddb074fc889b87cdfec248a2011ac005973e9a5129500ece031d9",16879295670,"sha256:fc9cd8d747c460a5f9340871fe91e746bb7e656db609c15f9a388046b90609f8"],["ordinary-readback-scope-1-apply-45ca063f16873cf1101648c4ddb21da8b0434be74145527cdd9286a2b734c782",16878526617,"sha256:cad96b9e81581f77ffe6b24cca7c0d2451a65eb914db19f78986ece6d8a1e01c"]]],

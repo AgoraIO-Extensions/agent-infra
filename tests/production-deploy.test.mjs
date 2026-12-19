@@ -654,6 +654,7 @@ function harness({
 	rollbackReadback,
 	platformSessionAdmission = [],
 	bridgeMeasurement,
+	recoveryMeasurement,
 	sdkRolloutReadback = false,
 	sessionRecoveryManifest,
 	networkConfig,
@@ -893,6 +894,29 @@ function harness({
 			writeFileSync(file, Buffer.from(bridgeMeasured.files[key], "base64"));
 		}
 	}
+	const recoverySnapshot =
+		recoveryMeasurement &&
+		unpack(recoveryMeasurement.values.deploymentPreflightResults)[0];
+	const recoverySource = join(root, "recovery-measurement");
+	const recoveryTuple = { ...fixtureMeasurementTuple, appSource: sourceSha };
+	const recoveryFiles =
+		recoverySnapshot &&
+		Object.fromEntries(
+			Object.keys(recoverySnapshot.files).map((key) => [
+				key,
+				key.startsWith("evidence/") ? key : "config/" + key,
+			]),
+		);
+	for (const [key, name] of Object.entries(recoveryFiles || {})) {
+		const file = join(recoverySource, name);
+		mkdirSync(dirname(file), { recursive: true });
+		writeFileSync(file, Buffer.from(recoverySnapshot.files[key], "base64"));
+	}
+	const recoveryCapacity =
+		recoverySnapshot &&
+		Object.entries(recoverySnapshot.files).find(([key]) =>
+			key.startsWith("evidence/capacity/"),
+		)?.[1];
 	mkdirSync(join(lane, "scripts"), { recursive: true });
 	writeFileSync(
 		join(lane, "scripts", "template-preflight.mjs"),
@@ -914,6 +938,21 @@ if (${Boolean(bridgeMeasured)}) {
       files:${JSON.stringify(bridgeFiles)}, protectedToolProtocolVersion:1,
       measurementTuples:[{...${JSON.stringify(fixtureMeasurementTuple)}, appSource:${JSON.stringify(sourceSha)},
         budgetHash:process.env.BASELINE_TEST_MEASUREMENT_BUDGET}]}));
+    process.exit(0);
+  }
+  if (${Boolean(recoverySnapshot)} && ((process.env.DEPLOY_COMMAND === "deploy" && process.env.DEPLOY_BASELINE_CONFIRMATION) || existsSync(${JSON.stringify(join(root, "candidate-adopted"))}))) {
+    const files = ${JSON.stringify(recoveryFiles || {})};
+    const values = ${JSON.stringify(recoverySnapshot?.files ?? {})};
+    const root = new URL("../.secrets/prod/", import.meta.url);
+    const valid = key => existsSync(new URL(files[key], root)) &&
+      readFileSync(new URL(files[key], root)).toString("base64") === values[key];
+    const current = valid("api/template-validation-codex.json");
+    const retained = valid("worker/execution-capacity-profiles.json");
+    const pending = !current || !retained || process.env.AGENT_INFRA_PREFLIGHT_FORCE_RETAINED === "1"
+      || process.env.AGENT_INFRA_PREFLIGHT_FORCE_CURRENT === "1";
+    console.log(JSON.stringify({sameInstallation:true,current,retained,
+      capacityInputSha256:${JSON.stringify(recoverySnapshot?.capacity ?? "")}, codexOnly:true, releaseScoped:false,
+      files, protectedToolProtocolVersion:1, measurementTuples: pending ? [${JSON.stringify(recoveryTuple)}] : []}));
     process.exit(0);
   }
   const bridgeFiles = ${JSON.stringify(bridgeFiles || {})};
@@ -1220,10 +1259,13 @@ if (process.argv[2] && process.argv[2] !== "-") writeFileSync(process.argv[2], "
 	}
 	const candidateAdopted = join(root, "candidate-adopted");
 	if (selectedRelease && bridgeMeasurement) {
-		writeRecoveryReadback(bridgeMeasurement.manifest, "candidate-");
+		writeRecoveryReadback(
+			(recoveryMeasurement ?? bridgeMeasurement).manifest,
+			"candidate-",
+		);
 		writeFileSync(
 			join(root, "candidate-values.json"),
-			JSON.stringify(bridgeMeasurement.values),
+			JSON.stringify((recoveryMeasurement ?? bridgeMeasurement).values),
 		);
 	}
 	let executable = deployScript;
@@ -1507,6 +1549,9 @@ if [[ "$2" == preflight || "$2" == preflight-retained ]]; then
   ${revisionChangesDuringMeasurement ? `touch ${JSON.stringify(join(root, "revision-moved"))}` : ":"}
   if [[ "$2" == preflight && "\${EXECUTION_DURING_MEASUREMENT:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "new-execution"))}; fi
   if [[ "$2" == preflight ]]; then
+    if [[ "${Boolean(recoverySnapshot)}" == true && -n "$DEPLOY_BASELINE_CONFIRMATION" ]]; then
+      cp -R ${JSON.stringify(recoverySource)}/. "$(dirname "$0")/.secrets/prod/"
+    fi
     if [[ "${bridgeSelectsAcs}" == true ]]; then cp -R ${JSON.stringify(bridgeSource)}/. "$(dirname "$0")/.secrets/prod/"; fi
     ${measuredValidation ? `printf '%s' '${measuredValidation}' > "$(dirname "$0")/.secrets/prod/config/api/template-validation-codex.json"` : ":"}
     touch "$(dirname "$0")/.current"
@@ -1518,7 +1563,7 @@ if [[ "$2" == preflight || "$2" == preflight-retained ]]; then
       fi
       exit 0
     fi
-    if [[ "${Boolean(bridgeMeasured)}" == true ]]; then cp -R ${JSON.stringify(bridgeSource)}/. "$(dirname "$0")/.secrets/prod/"; fi
+    if [[ "${Boolean(bridgeMeasured && !recoverySnapshot)}" == true ]]; then cp -R ${JSON.stringify(bridgeSource)}/. "$(dirname "$0")/.secrets/prod/"; fi
     ${measuredValidation ? `printf '%s' '${measuredValidation}' > "$(dirname "$0")/.secrets/prod/config/worker/execution-capacity-profiles.json"` : ":"}
     touch "$(dirname "$0")/.retained"
   fi
@@ -1531,7 +1576,7 @@ if [[ "$2" == preflight || "$2" == preflight-retained ]]; then
     const retained=${JSON.stringify(projectionGroups.retained)};
     const tuples=${projectionRetainedMisses !== undefined} ? command === "preflight" ? ${JSON.stringify(projectionGroups.current)}
       : process.env.AGENT_INFRA_PREFLIGHT_FORCE_RETAINED === "1" ? retained : retained.slice(retained.length - ${projectionRetainedMisses ?? 0})
-      : [${JSON.stringify(freshMeasurement)}];
+      : [${JSON.stringify(recoverySnapshot ? recoveryTuple : freshMeasurement)}];
     const keys=tuples.map(measurementTupleKey);
     if (keys.some(key=>!proof.measurementKeys.includes(key))) {
       console.error("PREFLIGHT_PROTECTED_PLAN_DRIFT"); process.exit(2);
@@ -1546,17 +1591,21 @@ if [[ "$2" == preflight || "$2" == preflight-retained ]]; then
     const records=previous ? JSON.parse(gunzipSync(Buffer.from(previous,"base64"))).records : {};
     const notes=join(dirname(path),"preflight-adoptions");mkdirSync(notes,{recursive:true});
     const value=Buffer.from("{}").toString("base64");
-    const capacity=${JSON.stringify(bridgeCapacity?.encoded ?? null)} ?? value;
+    const capacity=${JSON.stringify(recoveryCapacity ?? bridgeCapacity?.encoded ?? null)} ?? value;
     const capacitySha256=createHash("sha256").update(Buffer.from(capacity,"base64")).digest("hex");
     for (const [index,tuple] of tuples.entries()) {
     const key=keys[index];
-    const attempt={attemptId:randomUUID(),startedAt:Date.now(),origin:{run:proof.run,attempt:proof.attempt,planSha256:proof.planSha256,
-      approvalRef:proof.approvalRef,principalRef:"direct-oidc",authorizationRevision:proof.authorizationRevision,validationId:"fixture-validation-"+randomUUID(),evidenceRef:"fixture-evidence"},
+    const attempt={attemptId:randomUUID(),startedAt:Date.now(),origin:{run:proof.run,attempt:proof.attempt,planSha256:proof.planSha256,tool:proof.tool,
+      approvalRef:proof.approvalRef,principalRef:"production-direct-oidc",authorizationRevision:proof.authorizationRevision,validationId:"template-validation-"+randomUUID(),evidenceRef:"run-"+proof.run+"-attempt-"+proof.attempt+":ack-preflight-fixture-"+index},
       terminal:{outcome:"passed",candidateSha256:"4".repeat(64),capacitySha256}};
+    if (process.env.BASELINE_TEST_MEASUREMENT_ORIGIN_DRIFT === "1") {
+      attempt.origin.approvalRef=null;attempt.origin.principalRef="foreign-principal";attempt.origin.authorizationRevision="replaced";
+    }
     records[key]={...records[key],attempts:[...records[key]?.attempts ?? [],attempt]};
     writeFileSync(join(notes,key+".json"),JSON.stringify({tuple,attemptId:attempt.attemptId}));
     }
     secret.data["measurement-attempts.v1.gz"]=gzipSync(JSON.stringify({schemaVersion:2,records})).toString("base64");
+    if(${Boolean(recoverySnapshot)})secret.metadata.resourceVersion=String(1+Number(secret.metadata.resourceVersion));
     writeFileSync(cache,JSON.stringify(secret));' "$AGENT_INFRA_PREFLIGHT_PROTECTION_FILE" ${JSON.stringify(join(root, "cache.json"))} "$2" || exit 9
 fi
 if [[ "$2" == diff && "\${EXECUTION_DURING_DIFF:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "new-execution"))}; fi
@@ -1769,7 +1818,13 @@ case "$*" in
       if(process.env.RESULT_CAS_CONFLICT==="1") {
         current.metadata.annotations={writer:"concurrent"};delete current.data["measurement-attempts.v1.gz"];fs.writeFileSync(file,JSON.stringify(current));process.exit(1);
       }
-      current.data=changes[2].value;fs.writeFileSync(file,JSON.stringify(current));' "$2" ${JSON.stringify(join(root, "cache.json"))} || exit 1
+      current.metadata.name="production-preflight-results";current.metadata.uid??="fixture-results";
+      for(const change of changes.slice(2)){
+        if(change.path==="/data")current.data=change.value;
+        else if(change.path==="/metadata/annotations")current.metadata.annotations=change.value;
+        else process.exit(1);
+      }
+      fs.writeFileSync(file,JSON.stringify(current));if(process.argv[3]==="json")process.stdout.write(JSON.stringify(current));' "$2" ${JSON.stringify(join(root, "cache.json"))} "$4" || exit 1
     if [[ "\${EXECUTION_AFTER_RESULTS:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "new-execution"))}; fi ;;
   *"patch secret production-preflight-results"*)
     [[ "$FAIL_RESULT_PUBLISH" != yes ]] || exit 8;
@@ -2414,7 +2469,24 @@ test("the real deploy CLI refuses recovery with missing original evidence before
 });
 
 test("the protected #5758 Plan does not reclaim Pods or change any baseline without the designated history", (t) => {
-	const h = harness({ preflightReady: false });
+	const adopted = sessionHistorySnapshot("eci", {
+		appSource: "9bd93116ca254e8368b7b343166cfc07552f4eb5",
+		version: "v0.1.27",
+		releaseRun: 49096863855,
+		retainBoth: false,
+	});
+	const selectedRelease = sessionHistorySnapshot("eci", {
+		version: "v1.2.3",
+		retainBoth: false,
+	});
+	const h = harness({
+		baselineFixture: true,
+		bridgeMeasurement: adopted,
+		recoveryMeasurement: selectedRelease,
+		selectedRelease: selectedRelease.values.deploymentRelease,
+		liveVersion: "v0.1.27",
+		rollbackHistory: { 176: { ...adopted, status: "deployed" } },
+	});
 	t.after(h.cleanup);
 	assert.equal(
 		h.run("plan", {
@@ -2441,9 +2513,9 @@ test("the protected #5758 Plan does not reclaim Pods or change any baseline with
 
 async function protectHistoricalBaselineThroughCli(t, options = {}) {
 	const originalSource = "9bd93116ca254e8368b7b343166cfc07552f4eb5";
-	const source = execFileSync("git", ["rev-parse", "HEAD"], {
-		encoding: "utf8",
-	}).trim();
+	const source = options.sameSource
+		? originalSource
+		: execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
 	const candidateVersion = "v0.9.58";
 	const candidateRun = 49729900001;
 	const adopted = sessionHistorySnapshot("eci", {
@@ -2463,12 +2535,14 @@ async function protectHistoricalBaselineThroughCli(t, options = {}) {
 	});
 	const h = harness({
 		baselineFixture: true,
+		acceptance: !options.sameSource,
 		logStorage: true,
 		adoptionReadback: true,
 		sdkRolloutReadback: true,
 		selectedRelease: candidate.values.deploymentRelease,
 		liveVersion: "v0.1.27",
 		bridgeMeasurement: adopted,
+		recoveryMeasurement: options.sameSource ? undefined : candidate,
 		historyManifest: adopted.manifest,
 		rollbackHistory: {
 			175: { ...adopted, status: "superseded" },
@@ -2496,8 +2570,19 @@ async function protectHistoricalBaselineThroughCli(t, options = {}) {
 	writeFileSync(
 		join(h.root, "cache.json"),
 		JSON.stringify({
-			metadata: { resourceVersion: "400" },
-			data: { "results.gz": cachedArchive },
+			metadata: {
+				uid: "44444444-4444-4444-8444-444444444444",
+				resourceVersion: "400",
+			},
+			data: {
+				"results.gz": cachedArchive,
+				...(!options.sameSource && {
+					"measurement-attempts.v1.gz": fixtureLegacyEligibility({
+						...fixtureMeasurementTuple,
+						appSource: source,
+					}),
+				}),
+			},
 		}),
 	);
 	const fixture = join(h.root, "baseline-cli");
@@ -2744,9 +2829,9 @@ esac
 	const secondVerify = 49733000002;
 	const workflow = github.runs.get(49325066018);
 	const timestamps = {
-		first: ["2026-12-16T06:00:00Z", "2026-12-16T06:04:00Z"],
-		plan: ["2026-12-16T06:10:00Z", "2026-12-16T06:13:00Z"],
-		second: ["2026-12-16T06:14:00Z", "2026-12-16T06:15:00Z"],
+		first: ["2026-12-17T06:00:00Z", "2026-12-17T06:04:00Z"],
+		plan: ["2026-12-17T06:10:00Z", "2026-12-17T06:13:00Z"],
+		second: ["2026-12-17T06:14:00Z", "2026-12-17T06:15:00Z"],
 	};
 	const entries = {};
 	const format = (name, run, conclusion, times) => ({
@@ -2956,6 +3041,18 @@ esac
 			],
 		},
 	);
+	if (options.sameSource) {
+		assert.equal(release.action, "complete");
+		assert.equal(
+			h.calls().filter((call) => call.includes("prod deploy")).length,
+			0,
+		);
+		assert.doesNotMatch(
+			h.kubeCalls(),
+			/patch secret production-(?:preflight-results|secret-baseline)/u,
+		);
+		return;
+	}
 	assert.equal(release.action, "deploy", JSON.stringify(release));
 	const inputsFromRelease = Object.fromEntries(
 		release.command.flatMap((argument, index) =>
@@ -2987,7 +3084,7 @@ esac
 		NODE_OPTIONS: `--import=${join(process.cwd(), "tests/support/production-baseline-pins.mjs")} --import=${join(process.cwd(), "tests/support/production-baseline-kubernetes.mjs")}`,
 		BASELINE_TEST_HISTORICAL_PINS: pinPath,
 		BASELINE_TEST_REDEMPTION_RECORDS: redemptionPath,
-		BASELINE_TEST_CLAIM_TIMESTAMP: "2026-12-16T06:18:15Z",
+		BASELINE_TEST_CLAIM_TIMESTAMP: "2026-12-17T06:18:15Z",
 		BASELINE_TEST_APIS: fixture,
 		ACTIONS_ID_TOKEN_REQUEST_URL:
 			"https://oidc.actions.githubusercontent.com/test",
@@ -3095,7 +3192,7 @@ esac
 	assert.equal(
 		h.run("plan", { ...deploy, ...providerEnv }),
 		0,
-		`${h.receipt().error}\n${archivedLog(h).slice(-2400)}`,
+		`${h.receipt().error}\n${h.stderr()}\n${archivedLog(h).slice(-2400)}`,
 	);
 	const planOutput = h.output();
 	const artifact = publishCurrent(deploymentId, "deploy", timestamps.plan);
@@ -3118,14 +3215,14 @@ esac
 	github.jobs.set(deploymentId, [
 		format("Plan", deploymentId, "success", timestamps.plan),
 		format("candidate / candidate", deploymentId, "success", [
-			"2026-12-16T06:13:01Z",
-			"2026-12-16T06:16:00Z",
+			"2026-12-17T06:13:01Z",
+			"2026-12-17T06:16:00Z",
 		]),
 		format("Approve", deploymentId, "success", [
-			"2026-12-16T06:16:01Z",
-			"2026-12-16T06:17:00Z",
+			"2026-12-17T06:16:01Z",
+			"2026-12-17T06:17:00Z",
 		]),
-		format("Apply", deploymentId, null, ["2026-12-16T06:18:00Z", null]),
+		format("Apply", deploymentId, null, ["2026-12-17T06:18:00Z", null]),
 	]);
 	const admissionArtifactId = deploymentId + 420;
 	const admissionMember = join(fixture, "release-candidate.json");
@@ -3167,7 +3264,7 @@ esac
 			head_sha: executorSha,
 		},
 	});
-	github.runs.get(deploymentId).updated_at = "2026-12-16T06:18:01Z";
+	github.runs.get(deploymentId).updated_at = "2026-12-17T06:18:01Z";
 	entries[`actions/runs/${deploymentId}/approvals`] = [
 		{
 			state: "approved",
@@ -3284,6 +3381,27 @@ esac
 		);
 		return;
 	}
+	if (options.measurementOriginDrift) {
+		assert.equal(
+			h.run("apply", { ...args, BASELINE_TEST_MEASUREMENT_ORIGIN_DRIFT: "1" }),
+			1,
+		);
+		assert.equal(h.receipt().baselineConsumption?.state, "consumed");
+		assert.match(
+			archivedLog(h),
+			/recovery measurement was not appended by the protected Plan/u,
+		);
+		assert.doesNotMatch(
+			h.kubeCalls(),
+			/patch secret production-preflight-results/u,
+		);
+		assert.equal(
+			h.calls().filter((call) => call === "deploy.sh prod deploy").length,
+			0,
+		);
+		return;
+	}
+
 	if (options.measurementDrift) {
 		assert.equal(
 			h.run("apply", {
@@ -3352,7 +3470,7 @@ esac
 			}),
 			status: "queued",
 			conclusion: null,
-			updated_at: "2026-12-16T06:18:03Z",
+			updated_at: "2026-12-17T06:18:03Z",
 		};
 		writeFileSync(
 			join(fixture, "queued-deploy.json"),
@@ -3455,8 +3573,8 @@ esac
 			const run = {
 				...entries[`actions/runs/${secondVerify}/attempts/1`],
 				id,
-				run_started_at: "2026-12-16T06:13:20Z",
-				updated_at: "2026-12-16T06:13:45Z",
+				run_started_at: "2026-12-17T06:13:20Z",
+				updated_at: "2026-12-17T06:13:45Z",
 			};
 			changedActions[listing] = entries[listing].map((page) => ({
 				...page,
@@ -3528,14 +3646,14 @@ esac
 		Object.assign(
 			apply,
 			format("Apply", deploymentId, "failure", [
-				"2026-12-16T06:18:00Z",
-				"2026-12-16T06:19:00Z",
+				"2026-12-17T06:18:00Z",
+				"2026-12-17T06:19:00Z",
 			]),
 		);
 		Object.assign(github.runs.get(deploymentId), {
 			status: "completed",
 			conclusion: "failure",
-			updated_at: "2026-12-16T06:19:01Z",
+			updated_at: "2026-12-17T06:19:01Z",
 		});
 		entries[`actions/jobs/${apply.id}/logs`] = h.stdout();
 		writeActions();
@@ -3555,8 +3673,8 @@ esac
 			requestURI: target,
 			responseStatus: undefined,
 			user: { username: "another-writer" },
-			stageTimestamp: "2026-12-16T06:18:14Z",
-			requestReceivedTimestamp: "2026-12-16T06:18:14Z",
+			stageTimestamp: "2026-12-17T06:18:14Z",
+			requestReceivedTimestamp: "2026-12-17T06:18:14Z",
 		};
 		const other = "unrelated-secret";
 		const collector = `${namespace}?fieldSelector=metadata.name%3Dproduction-secret-baseline`;
@@ -3657,14 +3775,14 @@ esac
 	Object.assign(
 		apply,
 		format("Apply", deploymentId, "success", [
-			"2026-12-16T06:18:00Z",
-			"2026-12-16T06:19:00Z",
+			"2026-12-17T06:18:00Z",
+			"2026-12-17T06:19:00Z",
 		]),
 	);
 	Object.assign(github.runs.get(deploymentId), {
 		status: "completed",
 		conclusion: "success",
-		updated_at: "2026-12-16T06:19:01Z",
+		updated_at: "2026-12-17T06:19:01Z",
 	});
 	entries[`actions/jobs/${apply.id}/logs`] = h.stdout();
 	writeActions();
@@ -14338,3 +14456,61 @@ test("production Plan reports all previous ImageCaches removed when the candidat
 	});
 	assert.doesNotMatch(h.kubeCalls(), /get --raw .*imagecaches/u);
 });
+test("#5785 recovery refuses an unadopted results cache entry when r176 still matches", (t) => {
+	const originalSource = "9bd93116ca254e8368b7b343166cfc07552f4eb5";
+	const adopted = sessionHistorySnapshot("eci", {
+		appSource: originalSource,
+		version: "v0.1.27",
+		releaseRun: 49096863855,
+		retainBoth: false,
+	});
+	const source = "c".repeat(40);
+	const candidate = sessionHistorySnapshot("eci", {
+		appSource: source,
+		version: "v0.9.58",
+		releaseRun: 49729900001,
+		retainBoth: false,
+	});
+	const h = harness({
+		baselineFixture: true,
+		adoptionReadback: true,
+		sdkRolloutReadback: true,
+		selectedRelease: candidate.values.deploymentRelease,
+		liveVersion: "v0.1.27",
+		bridgeMeasurement: adopted,
+		historyManifest: adopted.manifest,
+		rollbackHistory: {
+			175: { ...adopted, status: "superseded" },
+			176: { ...adopted, status: "deployed" },
+		},
+	});
+	t.after(h.cleanup);
+	const [archive] = unpack(adopted.values.deploymentPreflightResults);
+	// Same installed revision, archive and mounted bytes. The separate mutable
+	// store carries an exact candidate key that was never adopted by Helm.
+	const unadopted = { ...archive, source };
+	const cache = gzipSync(JSON.stringify([archive, unadopted])).toString(
+		"base64",
+	);
+	writeFileSync(
+		join(h.root, "cache.json"),
+		JSON.stringify({
+			metadata: { resourceVersion: "400" },
+			data: { "results.gz": cache },
+		}),
+	);
+	h.run("plan", {
+		DEPLOY_COMMAND: "deploy",
+		DEPLOY_VERSION: "v0.9.58",
+		DEPLOY_BASELINE_CONFIRMATION:
+			"49729900001:c11111111111111111111111111111111:cn-hangzhou:" + source,
+	});
+	assert.equal(h.receipt().revisionBefore, 176, h.receipt().error);
+	assert.notEqual(h.receipt().preflight, "reuse", h.receipt().error);
+});
+
+test("#5785 same-source Daily already converged without starting Plan", (t) =>
+	protectHistoricalBaselineThroughCli(t, { sameSource: true }));
+
+test("#5785 protected CLI rejects a measured origin with replaced identity and approval", (t) =>
+	protectHistoricalBaselineThroughCli(t, { measurementOriginDrift: true }));

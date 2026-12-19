@@ -2112,3 +2112,151 @@ test("the actual Runtime verifier rejects a stale writer even when its service t
 	assert.equal((await submit(request(trustedKey))).status, 200);
 	assert.equal(authorizedSubmissions, 1);
 });
+
+test("#5785 recovery does not adopt measurements after a late results PATCH", async () => {
+	const fixture = secret();
+	let lateWrite;
+	const request = async (args) => {
+		if (args[0] === "patch" && lateWrite) {
+			const patch = lateWrite;
+			lateWrite = undefined;
+			await fixture.request(patch);
+		}
+		return fixture.request(args);
+	};
+	const store = createPreflightAttemptStore(request);
+	const measured = await passedMeasurement(store, tuple);
+	const snapshot = adoptionSnapshot([measured]);
+	const expected = JSON.parse(
+		await request(["get", "secret", preflightResultSecret, "-o", "json"]),
+	);
+	const stale = { ...snapshot, capacity: "7".repeat(64) };
+	const directory = mkdtempSync(join(tmpdir(), "late-results-"));
+	try {
+		const file = join(directory, "patch.json");
+		writeFileSync(
+			file,
+			JSON.stringify([
+				{ op: "test", path: "/metadata/uid", value: expected.metadata.uid },
+				{
+					op: "test",
+					path: "/metadata/resourceVersion",
+					value: expected.metadata.resourceVersion,
+				},
+				{
+					op: "add",
+					path: "/data",
+					value: {
+						...expected.data,
+						"results.gz": gzipSync(JSON.stringify([stale])).toString("base64"),
+					},
+				},
+			]),
+		);
+		lateWrite = [
+			"patch",
+			"secret",
+			preflightResultSecret,
+			"--type=json",
+			"--patch-file",
+			file,
+		];
+		const patches = fixture.patchCount();
+		await assert.rejects(
+			store.completeMeasurements(
+				[{ tuple, attemptId: measured.attemptId }],
+				snapshot,
+				measuringRun,
+				undefined,
+				expected,
+			),
+			/PREFLIGHT_ATTEMPT_STORE_MOVED/u,
+		);
+		assert.equal(fixture.patchCount() - patches, 2);
+		assert.deepEqual(fixture.archive(), [stale]);
+		assert.equal((await store.read(tuple))[0].adoptedArchiveSha256, undefined);
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+test("#5785 recovery validates every protected measurement origin and selected attempt", async () => {
+	const { verifyRecoveryMeasurementChanges } = await import(
+		"../deploy/ack/production-baseline-preflight.ts"
+	);
+	const fixture = secret();
+	const store = createPreflightAttemptStore(fixture.request);
+	const observed = async () =>
+		JSON.parse(await fixture.request(["get", "secret", preflightResultSecret]));
+	const prepared = await observed();
+	const retained = { ...tuple, budgetHash: "f".repeat(64) };
+	const keys = [measurementTupleKey(tuple), measurementTupleKey(retained)];
+	const tool = {
+		sourceSha: "a".repeat(40),
+		treeSha: "b".repeat(40),
+		protocolVersion: 1,
+	};
+	const proof = {
+		run: "123",
+		attempt: "1",
+		planSha256: "a".repeat(64),
+		approvalRef: "approval-123-1",
+		authorizationRevision: "b".repeat(64),
+		measurementKeys: keys,
+		tool,
+	};
+	const adoptions = [];
+	for (const [index, target] of [tuple, retained].entries()) {
+		const { attemptId } = await store.startAttempt(target, {
+			run: proof.run,
+			attempt: proof.attempt,
+			planSha256: proof.planSha256,
+			approvalRef: proof.approvalRef,
+			authorizationRevision: proof.authorizationRevision,
+			principalRef: "production-direct-oidc",
+			tool,
+			validationId: `template-validation-${randomUUID()}`,
+			evidenceRef: `run-123-attempt-1:ack-preflight-fixture-${index}`,
+		});
+		await store.recordTerminal(target, attemptId, {
+			outcome: "passed",
+			candidateSha256: "c".repeat(64),
+			capacitySha256: "d".repeat(64),
+		});
+		adoptions.push({ tuple: target, attemptId });
+	}
+	const current = await observed();
+	assert.doesNotThrow(() =>
+		verifyRecoveryMeasurementChanges(prepared, current, proof, adoptions),
+	);
+	assert.throws(
+		() =>
+			verifyRecoveryMeasurementChanges(
+				prepared,
+				current,
+				proof,
+				adoptions.slice(1),
+			),
+		/every protected Plan key/u,
+	);
+	for (const [property, value] of [
+		["approvalRef", null],
+		["principalRef", "direct-oidc"],
+		["authorizationRevision", "revision-replaced"],
+		["evidenceRef", "run-124-attempt-1:ack-preflight-fixture"],
+	]) {
+		const changed = structuredClone(current);
+		const records = decodeLedger(changed.data[attemptsField]);
+		records.records[keys[0]].attempts[0].origin[property] = value;
+		changed.data[attemptsField] = encodeLedger(
+			records.records,
+			records.schemaVersion,
+		);
+		assert.throws(
+			() =>
+				verifyRecoveryMeasurementChanges(prepared, changed, proof, adoptions),
+			/protected Plan/u,
+			property,
+		);
+	}
+});

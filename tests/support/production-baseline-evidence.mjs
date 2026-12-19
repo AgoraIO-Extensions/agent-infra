@@ -28,6 +28,7 @@ import {
 	historicalSuccessfulApplyCommands,
 } from "../../deploy/ack/production-baseline-confirmation.ts";
 import { projectProductionMeasurement } from "../../deploy/ack/production-template-measurement.ts";
+import { acceptanceWindows } from "./production-baseline-redemptions.mjs";
 
 const actor =
 	"repo:AgoraIO-Extensions@110235789/agent-infra@1316991471:environment:production";
@@ -265,6 +266,73 @@ const evidence = () =>
 			resultRequest(49489674128, 310, "2026-12-15T07:38:33Z", { verb: "get" }),
 			structuredClone(historicalPlanLog),
 		])
+		.concat(
+			[...acceptanceWindows].flatMap(([run, start], index, attempts) => {
+				const at = (seconds) =>
+					new Date(Date.parse(start) + seconds * 1_000).toISOString();
+				const namespace = "agent-infra-deploy-logs";
+				const name = `deploy-log-${run}-1-plan`;
+				const save = audit(
+					run,
+					`acceptance-${run}-save`,
+					name,
+					namespace,
+					at(5),
+				);
+				save.requestURI += "?fieldManager=deploy-executor";
+				const metadata = ([runId, timestamp], position) => ({
+					name: `deploy-log-${runId}-1-plan`,
+					namespace,
+					uid: `eac82637-f1e4-4c6d-aa83-${String(position).padStart(12, "0")}`,
+					resourceVersion: String(200 + position),
+					creationTimestamp: new Date(
+						Date.parse(timestamp) + 5_000,
+					).toISOString(),
+					labels: { "agent-infra.agora.io/deploy-log": "true" },
+				});
+				save.objectResponse = metadata([run, start], index);
+				Object.assign(save.objectRef, {
+					uid: save.objectResponse.uid,
+					resourceVersion: save.objectResponse.resourceVersion,
+				});
+				const list = audit(
+					run,
+					`acceptance-${run}-list`,
+					name,
+					namespace,
+					at(6),
+					{ verb: "list" },
+				);
+				list.requestURI = `/api/v1/namespaces/${namespace}/secrets?labelSelector=agent-infra.agora.io%2Fdeploy-log%3Dtrue`;
+				delete list.objectRef.name;
+				list.logListExhausted = true;
+				list.responseObject = {
+					kind: "SecretList",
+					metadata: { resourceVersion: "200" },
+					items: attempts.slice(0, index + 1).map((attempt, position) => ({
+						metadata: metadata(attempt, position),
+					})),
+				};
+				list.logListInventory =
+					parseProductionBaselineAuditEvent(list).logListInventory;
+				const fallback = audit(
+					run,
+					`acceptance-${run}-list-fallback`,
+					name,
+					"agent-infra-deployer",
+					at(7),
+					{ verb: "list" },
+				);
+				fallback.requestURI =
+					"/api/v1/namespaces/agent-infra-deployer/secrets?labelSelector=agent-infra.agora.io%2Fdeploy-log%3Dtrue";
+				delete fallback.objectRef.name;
+				fallback.logListExhausted = true;
+				fallback.responseObject = { ...list.responseObject, items: [] };
+				fallback.logListInventory =
+					parseProductionBaselineAuditEvent(fallback).logListInventory;
+				return [save, list, fallback];
+			}),
+		)
 		.concat(
 			resultRequest(historical[0][0], 4, "2026-12-14T16:40:00Z", {
 				verb: "patch",
