@@ -13,6 +13,7 @@ import {
 	copyFileSync,
 	cpSync,
 	existsSync,
+	lstatSync,
 	mkdirSync,
 	mkdtempSync,
 	readdirSync,
@@ -87,6 +88,7 @@ import {
 	piContainerResources,
 	workloadResourceConfigurationHashV1,
 } from "../packages/platform-core/src/workload-resource-configuration.ts";
+import { productionChartValues } from "./fixtures/ack-chart-values.ts";
 import { renderAckChart } from "./support/ack-chart.ts";
 import { actionsFixture } from "./support/production-baseline-actions.mjs";
 import {
@@ -1311,7 +1313,23 @@ if (process.argv[2] && process.argv[2] !== "-") writeFileSync(process.argv[2], "
 	cpSync(join(dirname(executable), "chart"), join(appAck, "chart"), {
 		recursive: true,
 	});
-	appendFileSync(join(appAck, "chart", "Chart.yaml"), "# app-source-fixture\n");
+	const appChart = join(appAck, "chart", "Chart.yaml");
+	if (appSource.productionRenderer) {
+		writeFileSync(
+			join(appAck, "chart/files/template-publication.mjs"),
+			"export const appPublication = true;\n",
+		);
+	}
+	if (!appSource.productionRenderer) {
+		writeFileSync(
+			appChart,
+			readFileSync(appChart, "utf8").replace(
+				/annotations:\n  agent-infra\.agora\.io\/production-values-renderer: "1"\n/u,
+				"",
+			),
+		);
+	}
+	appendFileSync(appChart, "# app-source-fixture\n");
 	if (cachePreparation?.legacyChart) {
 		const schemaPath = join(appAck, "chart", "values.schema.json");
 		const schema = JSON.parse(readFileSync(schemaPath, "utf8"));
@@ -1702,7 +1720,7 @@ case "$*" in
   *"get secret sh.helm.release.v1.agent-infra.v112"*)
     if [[ "${adoptionReadback}" != true ]]; then exit 1; fi
     printf '%s\\t%s\\t%s\\t%s\\t%s' helm.sh/release.v1 33333333-3333-4333-8333-333333333333 12345 2026-12-16T12:00:01.000Z deployed ;;
-  *"get namespace agent-infra -o json") printf '%s' '{"metadata":{"uid":"11111111-1111-4111-8111-111111111111","labels":{"agent-infra.agora.io/environment":"prod","agent-infra.agora.io/bootstrap-id":"fixture"}}}' ;;
+  *"get namespace agent-infra -o json") printf '%s' '{"metadata":{"uid":"11111111-1111-4111-8111-111111111111","labels":{"agent-infra.agora.io/environment":"prod","agent-infra.agora.io/bootstrap-id":"${appSource.productionRenderer ? "33333333-3333-4333-8333-333333333333" : "fixture"}"}}}' ;;
   *"version -o json"*) printf '%s' '{"serverVersion":{"gitVersion":"v1.36.0"}}' ;;
   *"get Secret publication-tls"*) printf '%s\n' Secret agent-infra publication-tls
     if [[ "$HISTORY_NO_TLS_CERT" != 1 ]]; then echo tls.crt; fi
@@ -1963,15 +1981,16 @@ esac`,
 			}),
 		}),
 	);
-	const platformHelm = platformSessionAdmission.length
-		? execFileSync("/bin/sh", ["-c", "command -v helm"], {
-				encoding: "utf8",
-			}).trim()
-		: undefined;
+	const platformHelm =
+		platformSessionAdmission.length || appSource.productionRenderer
+			? execFileSync("/bin/sh", ["-c", "command -v helm"], {
+					encoding: "utf8",
+				}).trim()
+			: undefined;
 	stub(
 		"helm",
 		`if [[ "$1" == template ]]; then
-  ${platformHelm ? `if [[ "$*" == *templates/session-eci-placement.yaml* ]]; then exec ${JSON.stringify(platformHelm)} "$@"; fi` : ""}
+  ${platformHelm ? `if [[ "$*" == *templates/session-eci-placement.yaml* || "${Boolean(appSource.productionRenderer)}" == true ]]; then exec ${JSON.stringify(platformHelm)} "$@"; fi` : ""}
   if [[ "$HISTORY_TEST_HELM_FAILURE" == status && "$*" != *publicationAdminIngress=null* ]]; then echo synthetic-helm-failure >&2; exit 41; fi
   if [[ "$HISTORY_TEST_HELM_FAILURE" == TERM || "$HISTORY_TEST_HELM_FAILURE" == PIPE ]] && [[ "$*" != *publicationAdminIngress=null* ]]; then
     kill -s "$HISTORY_TEST_HELM_FAILURE" "$$"
@@ -1979,7 +1998,7 @@ esac`,
   ${formalHelm ? `exec "${formalHelm.binary}" "$@"` : `cat ${JSON.stringify(renderedHistory)} && exit 0`}
 fi
 if [[ "$1" == lint && -f "$2/Chart.yaml" ]]; then
-  ${formalHelm ? `exec "${formalHelm.binary}" "$@"` : "exit 1"}
+  ${appSource.productionRenderer ? `"${platformHelm}" "$@" > ${JSON.stringify(join(root, "public-helm-lint"))} 2>&1; exit $?` : formalHelm ? `exec "${formalHelm.binary}" "$@"` : "exit 1"}
 fi
 if [[ "$1" == --kubeconfig && "$3" == plugin && "$4" == list ]]; then echo diff; exit 0; fi
 if [[ "$1" == --kubeconfig && "$3" == diff ]]; then exit 0; fi
@@ -2141,10 +2160,21 @@ case "$1" in
     if [[ "\${MAIN_MOVES_AFTER_CLONE:-}" == 1 ]]; then
       current_main > ${JSON.stringify(join(root, "helm-head"))}; touch ${JSON.stringify(join(root, "main-moved"))}; fi ;;
   --no-replace-objects) case "$4" in
-        rev-parse) echo ${executorTree} ;;
+        rev-parse) if [[ "$5" == HEAD ]]; then
+          if [[ "$3" == *source ]]; then echo ${sourceSha}; else current_main; fi
+        else echo ${executorTree}; fi ;;
         cat-file) [[ "\${LEGACY_PREFLIGHT_APP:-}" != 1 ]] ;;
+        status) if [[ "\${TEST_RENDER_CHART_DRIFT:-}" == 1 ]]; then printf '%s' ' M deploy/ack/chart/Chart.yaml'; fi ;;
         ls-tree) if [[ "\${TEST_APP_COMPANION_MISSING:-}" != 1 ]]; then echo tracked; fi ;;
-        show) [[ "$5" == "${sourceSha}:deploy/ack/chart/files/template-publication.mjs" ]] || exit 5
+        show) if [[ "$3" == */helm && ( "$5" == *:agent-infra/values-prod.yaml || "$5" == *:agent-infra/values-generic-chart-prod.yaml ) ]]; then
+                cat ${JSON.stringify(fixture)}/"\${5#*:}"
+                exit 0
+              fi
+              if [[ "$3" == */helm && "$5" == *:agent-infra/deploy.sh ]]; then
+                if [[ "\${TEST_RENDER_CONSUMER_DRIFT:-}" == 1 ]]; then printf '%s' 'unexpected fixture consumer'; else cat ${JSON.stringify(join(fixture, "agent-infra/deploy.sh"))}; fi
+                exit 0
+              fi
+              [[ "$5" == "${sourceSha}:deploy/ack/chart/files/template-publication.mjs" ]] || exit 5
               if [[ "\${TEST_APP_COMPANION_EMPTY:-}" == 1 ]]; then exit 0; fi
               printf '${templatePublication === true ? "export const appPublication = true;\\nexport const deploymentDerivedBindings = true;\\n" : "export const appPublication = true;\\n"}' ;;
         *) exit 5 ;;
@@ -13751,6 +13781,436 @@ function productionImageCacheFixture() {
 	};
 	return { values: adopted, baseline: baseline.stdout, inventory, candidate };
 }
+
+test("#5045 production Plan passes the public selected render to cache and preflight", (t) => {
+	const h = harness({
+		liveVersion: "v1.2.3",
+		appSource: { productionRenderer: true },
+	});
+	t.after(h.cleanup);
+	const app = join(h.root, "app-source-fixture/deploy/ack/chart");
+	assert.match(
+		readFileSync(join(app, "Chart.yaml"), "utf8"),
+		/production-values-renderer/u,
+	);
+	const privateRoot = join(h.root, "fixture/agent-infra");
+	const lanePath = join(privateRoot, "environments/prod/lane.json");
+	writeFileSync(
+		lanePath,
+		JSON.stringify({
+			...JSON.parse(readFileSync(lanePath, "utf8")),
+			cluster: { kubeSystemUid: "test-cluster" },
+			images: {
+				pullPrefix: "registry.invalid/prod",
+				pullSecret: "fixture-pull",
+			},
+		}),
+	);
+	writeFileSync(
+		join(h.baseline, "material/installation.json"),
+		JSON.stringify({
+			installationId: "33333333-3333-4333-8333-333333333333",
+			namespaceUid: "11111111-1111-4111-8111-111111111111",
+		}),
+	);
+	writeFileSync(
+		join(privateRoot, "values-prod.yaml"),
+		JSON.stringify(productionChartValues()),
+	);
+	const rendered = join(h.root, "selected-registry-manifest");
+	const deploy = join(privateRoot, "deploy.sh");
+	const original = readFileSync(deploy, "utf8");
+	for (const entry of [
+		original,
+		original.replace(
+			"#!/usr/bin/env bash\n",
+			"#!/usr/bin/env bash\n# agent-infra-production-values-contract: 1\n",
+		),
+		original.replace(
+			"#!/usr/bin/env bash\n",
+			"#!/usr/bin/env bash\n# agent-infra-production-values-contract: 2\n",
+		),
+	]) {
+		writeFileSync(deploy, entry);
+		assert.equal(h.run("plan", { DEPLOY_COMMAND: "deploy" }), 1);
+		assert.match(
+			h.receipt().error,
+			/^DEPLOY_PRODUCTION_RENDER_CONTRACT_UNSUPPORTED:/u,
+		);
+		assert.deepEqual(h.executorCalls(), []);
+	}
+	const source = original.replace(
+		"#!/usr/bin/env bash\n",
+		`#!/usr/bin/env bash
+# agent-infra-production-values-contract: 1 verified-copy
+if [[ "$2" == diff ]]; then
+  [[ "$AGENT_INFRA_PRODUCTION_VALUES_CONTRACT" == 1 ]] || exit 96
+  executor_dir=$(cd "$(dirname "$0")/../.." && pwd -P)
+  [[ "$AGENT_INFRA_RELEASE_FILE" == "$executor_dir/release.json" ]] || exit 96
+  [[ "$AGENT_INFRA_PRODUCTION_VALUES_FILE" == "$executor_dir"/production-render-??????/values.json ]] || exit 96
+  [[ -f "$AGENT_INFRA_PRODUCTION_VALUES_FILE" && -f "$AGENT_INFRA_PRODUCTION_MISSING_VALIDATIONS_FILE" ]] || exit 96
+  [[ "$(dirname "$AGENT_INFRA_PRODUCTION_VALUES_FILE")" == "$(dirname "$AGENT_INFRA_PRODUCTION_MISSING_VALIDATIONS_FILE")" ]] || exit 96
+  node -e 'const fs = require("node:fs"); for (const file of process.argv.slice(1)) {
+    const info = fs.lstatSync(file);
+    if (!info.isFile() || (info.mode & 0o777) !== 0o600) process.exit(96);
+  }' "$AGENT_INFRA_PRODUCTION_VALUES_FILE" "$AGENT_INFRA_PRODUCTION_MISSING_VALIDATIONS_FILE"
+  case "\${TEST_5045_CONSUMPTION_DRIFT:-}" in
+    both)
+      printf '{}' > "$AGENT_INFRA_PRODUCTION_VALUES_FILE"
+      : > "$AGENT_INFRA_PRODUCTION_MISSING_VALIDATIONS_FILE" ;;
+    missing) : > "$AGENT_INFRA_PRODUCTION_MISSING_VALIDATIONS_FILE" ;;
+    release) rm "$AGENT_INFRA_RELEASE_FILE" ;;
+  esac
+  work=$(mktemp -d ${JSON.stringify(join(h.root, "agent-infra-deploy.XXXXXX"))}) || exit 96
+  trap 'rm -rf "$work"' EXIT
+  node "$AGENT_INFRA_CHART_DIR/../production-render-protocol.ts" "$work/values.json" "$work/missing-validations" </dev/null 3<&- || exit $?
+  cp "$work/values.json" ${JSON.stringify(join(h.root, "paired-diff-values.json"))}
+  cp "$work/missing-validations" ${JSON.stringify(join(h.root, "paired-diff-missing"))}
+fi
+if [[ "$AGENT_INFRA_PRODUCTION_PHASE" == apply && "$2" == "\${TEST_5045_DRIFT_COMMAND:-}" && "\${TEST_5045_DRIFT_CHART:-}" == 1 ]]; then
+  printf '# fixture drift\n' >> "$AGENT_INFRA_CHART_DIR/Chart.yaml"
+elif [[ "$AGENT_INFRA_PRODUCTION_PHASE" == apply && "$2" == "\${TEST_5045_DRIFT_COMMAND:-}" ]]; then
+  node -e '
+    const fs = require("node:fs");
+    const [file, observed] = process.argv.slice(1);
+    const bytes = fs.readFileSync(file, "utf8");
+    if (process.env.TEST_5045_LINK_RELEASE === "1") {
+      fs.writeFileSync(observed, bytes, { mode: 0o600 });
+      fs.unlinkSync(file);
+      fs.symlinkSync(observed, file);
+    } else {
+      const release = JSON.parse(bytes);
+      release.source.releaseRun++;
+      const changed = JSON.stringify(release);
+      fs.writeFileSync(file, changed);
+      fs.writeFileSync(observed, changed);
+    }
+  ' "$AGENT_INFRA_RELEASE_FILE" ${JSON.stringify(join(h.root, "apply-drift-release.json"))}
+fi
+`,
+	);
+	writeFileSync(deploy, source);
+	const scoped = join(h.baseline, "release-config", defaultSourceSha);
+	mkdirSync(join(scoped, "api"), { recursive: true });
+	writeFileSync(
+		join(scoped, "api/template-validation-codex.json"),
+		'{"fixture":"selected"}',
+	);
+
+	writeFileSync(
+		join(privateRoot, "scripts/standard-template-registry-gate.mjs"),
+		`
+		import { appendFileSync, copyFileSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+		const root = new URL("../", import.meta.url);
+		const fixture = process.env.TEST_5045_PREFLIGHT_DRIFT;
+		if (fixture === "generic") {
+			writeFileSync(new URL("values-generic-chart-prod.yaml", root), JSON.stringify({ replicas: { api: 3 } }));
+		}
+		if (fixture === "generic-link") {
+			const original = new URL("values-generic-chart-prod.yaml", root);
+			writeFileSync(new URL("fixture-replacement.yaml", root), JSON.stringify({ replicas: { api: 4 } }));
+			unlinkSync(original);
+			symlinkSync("fixture-replacement.yaml", original);
+		}
+		if (fixture === "overlay") {
+			const overlayFile = process.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE;
+			const overlay = JSON.parse(readFileSync(overlayFile, "utf8"));
+			writeFileSync(overlayFile, JSON.stringify({ ...overlay, replicas: { api: 3 } }));
+		}
+		if (fixture === "binding") {
+			appendFileSync(new URL(".secrets/prod/release-config/${defaultSourceSha}/image-bindings.json", root), String.fromCharCode(10));
+		}
+		copyFileSync(process.argv[3], ${JSON.stringify(rendered)});
+	`,
+	);
+	const injected = {
+		DEPLOY_COMMAND: "deploy",
+		AGENT_INFRA_PRODUCTION_VALUES_CONTRACT: "2",
+		AGENT_INFRA_PRODUCTION_VALUES_FILE: join(h.root, "unapproved-values"),
+		AGENT_INFRA_PRODUCTION_MISSING_VALIDATIONS_FILE: join(
+			h.root,
+			"unapproved-missing",
+		),
+		AGENT_INFRA_PRODUCTION_RENDER_INPUT_SHA256: "a".repeat(64),
+	};
+	assert.equal(
+		h.run("plan", { ...injected, TEST_RENDER_CONSUMER_DRIFT: "1" }),
+		1,
+	);
+	assert.match(
+		h.receipt().error,
+		/^DEPLOY_PRODUCTION_RENDER_ENVIRONMENT_CHANGED:/u,
+	);
+	assert.deepEqual(h.executorCalls(), []);
+	assert.equal(h.run("plan", { ...injected, TEST_RENDER_CHART_DRIFT: "1" }), 1);
+	assert.match(h.receipt().error, /^DEPLOY_PRODUCTION_RENDER_APP_CHANGED:/u);
+	assert.deepEqual(h.executorCalls(), []);
+	for (const drift of ["generic", "overlay", "binding", "generic-link"]) {
+		assert.equal(
+			h.run("plan", { ...injected, TEST_5045_PREFLIGHT_DRIFT: drift }),
+			1,
+		);
+		assert.match(
+			h.receipt().error,
+			/^DEPLOY_PRODUCTION_RENDER_INPUTS_CHANGED:/u,
+		);
+		assert.deepEqual(h.executorCalls(), []);
+		if (drift === "generic-link") {
+			rmSync(
+				join(
+					h.root,
+					"temp/deploy-executor/helm/agent-infra/values-generic-chart-prod.yaml",
+				),
+				{ force: true },
+			);
+		}
+	}
+	// A selected render must reach the Registry gate, then pass only executor-owned files.
+	assert.equal(
+		h.run("plan", injected),
+		0,
+		h.stderr() +
+			(existsSync(join(h.root, "public-helm-lint"))
+				? readFileSync(join(h.root, "public-helm-lint"), "utf8")
+				: ""),
+	);
+	assert(existsSync(rendered));
+	assert(
+		readFileSync(rendered, "utf8").includes(
+			"registry.invalid/prod/platform-worker@sha256:",
+		),
+	);
+	assert(
+		!h.executorCalls().some(({ command }) => command === "preflight-manifest"),
+	);
+	assert.equal(
+		JSON.parse(readFileSync(join(h.root, "paired-diff-values.json"), "utf8"))
+			.deploymentRelease.source.sha,
+		defaultSourceSha,
+	);
+	assert.equal(
+		readFileSync(join(h.root, "paired-diff-missing"), "utf8"),
+		"template-validation-claude.json\ntemplate-validation-opencode.json\ntemplate-validation-pi.json",
+	);
+	const identity = h.output().match(/^release_identity=(.*)$/mu)?.[1];
+	assert.ok(identity);
+	const apply = {
+		...deployApply,
+		...h.uploadAdministratorPlan(),
+		PLANNED_RELEASE: identity,
+	};
+	const releaseFile = join(h.root, "temp/deploy-executor/release.json");
+	const driftFile = join(h.root, "apply-drift-release.json");
+	const writes = () =>
+		h
+			.kubeCalls()
+			.match(
+				/--field-manager=secret-baseline|patch secret production-secret-baseline|patch secret production-preflight-results/gu,
+			)?.length ?? 0;
+	const before = writes();
+	for (const [command, link] of [
+		["diff", false],
+		["gate", false],
+		["gate", true],
+	]) {
+		assert.equal(
+			h.run("apply", {
+				...apply,
+				TEST_5045_DRIFT_COMMAND: command,
+				TEST_5045_LINK_RELEASE: link ? "1" : "0",
+			}),
+			1,
+			h.stderr(),
+		);
+		assert.match(
+			h.receipt().error,
+			/^DEPLOY_PRODUCTION_RENDER_RELEASE_CHANGED:/u,
+		);
+		assert.deepEqual(readFileSync(releaseFile), readFileSync(driftFile));
+		assert.equal(writes(), before);
+		assert(!h.calls().includes("deploy.sh prod deploy"));
+		if (link) {
+			assert.equal(realpathSync(releaseFile), realpathSync(driftFile));
+		}
+		rmSync(releaseFile);
+		rmSync(driftFile);
+	}
+	assert.equal(
+		h.run("apply", {
+			...apply,
+			TEST_5045_DRIFT_COMMAND: "gate",
+			TEST_5045_DRIFT_CHART: "1",
+		}),
+		1,
+		h.stderr(),
+	);
+	assert.match(h.receipt().error, /^DEPLOY_PRODUCTION_RENDER_APP_CHANGED:/u);
+	const copiedChart = join(
+		h.root,
+		"temp/deploy-executor/app-chart/deploy/ack/chart/Chart.yaml",
+	);
+	assert.match(readFileSync(copiedChart, "utf8"), /^# fixture drift$/mu);
+	assert.equal(writes(), before);
+	assert(
+		!h
+			.calls()
+			.some((call) =>
+				/^deploy\.sh prod (?:deploy|preflight|preflight-retained)(?: |$)/u.test(
+					call,
+				),
+			),
+	);
+	assert.doesNotMatch(
+		h.kubeCalls(),
+		/(?:create|patch|delete) [^\n]*imagecache/iu,
+	);
+	for (const [phase, env] of [
+		["plan", injected],
+		["apply", apply],
+	]) {
+		for (const drift of ["both", "missing", "release"]) {
+			const output = join(h.root, "paired-diff-values.json");
+			rmSync(output, { force: true });
+			assert.equal(
+				h.run(phase, { ...env, TEST_5045_CONSUMPTION_DRIFT: drift }),
+				1,
+			);
+			assert.deepEqual(
+				h.receipt().steps.find(({ name }) => name === "diff")?.errorCodes,
+				["DEPLOY_PRODUCTION_RENDER_INPUTS_CHANGED"],
+			);
+			assert.equal(existsSync(output), false);
+			assert.equal(writes(), before);
+		}
+	}
+});
+
+test("#5045 production Apply admits only the baseline's verified alias materialization", async (t) => {
+	for (const drift of ["none", "outside", "content", "source", "premature"]) {
+		await t.test(drift, (subtest) => {
+			const h = harness({
+				liveVersion: "v1.2.3",
+				appSource: { productionRenderer: true },
+			});
+			subtest.after(h.cleanup);
+			const privateRoot = join(h.root, "fixture/agent-infra");
+			const lane = join(privateRoot, "environments/prod/lane.json");
+			const save = (file, value) => writeFileSync(file, JSON.stringify(value));
+			save(lane, {
+				...JSON.parse(readFileSync(lane, "utf8")),
+				cluster: { kubeSystemUid: "test-cluster" },
+				images: {
+					pullPrefix: "registry.invalid/prod",
+					pullSecret: "fixture-pull",
+				},
+			});
+			save(join(h.baseline, "material/installation.json"), {
+				installationId: "33333333-3333-4333-8333-333333333333",
+				namespaceUid: "11111111-1111-4111-8111-111111111111",
+			});
+			copyFileSync(
+				join(h.baseline, "material/key"),
+				join(h.baseline, "material/alternate"),
+			);
+			save(join(privateRoot, "values-prod.yaml"), productionChartValues());
+			const scopedApi = join(
+				h.baseline,
+				"release-config",
+				defaultSourceSha,
+				"api",
+			);
+			mkdirSync(scopedApi, { recursive: true });
+			save(join(scopedApi, "template-validation-codex.json"), {
+				fixture: "selected",
+			});
+			writeFileSync(
+				join(privateRoot, "scripts/standard-template-registry-gate.mjs"),
+				"// isolated Registry fixture\n",
+			);
+			const deployment = join(privateRoot, "deploy.sh");
+			const entry = readFileSync(deployment, "utf8").replace(
+				"#!/usr/bin/env bash\n",
+				() => `#!/usr/bin/env bash
+# agent-infra-production-values-contract: 1 verified-copy
+if [[ "$AGENT_INFRA_PRODUCTION_PHASE" == apply && "$2" == gate ]]; then
+  root=$(dirname "$0")
+  secret="$root/.secrets/prod"
+  alias="$secret/config/api/key"
+  case "$TEST_5045_ALIAS_DRIFT" in
+    outside) ln -s material/key "$secret/unlisted-alias" ;;
+    content) printf 'changed' > "$secret/material/key" ;;
+    source) rm "$alias"; ln -s ../../material/alternate "$alias" ;;
+    premature) cp "$alias" "$alias.copy"; rm "$alias"; mv "$alias.copy" "$alias" ;;
+  esac
+fi
+`,
+			);
+			writeFileSync(deployment, entry);
+			assert(lstatSync(join(h.baseline, "config/api/key")).isSymbolicLink());
+			assert.equal(
+				h.run("plan", { DEPLOY_COMMAND: "deploy" }),
+				0,
+				h.receipt().error,
+			);
+			const plan = Object.fromEntries(
+				h
+					.output()
+					.trim()
+					.split("\n")
+					.map((line) => line.split("=")),
+			);
+			const k = h.kubeCalls().length;
+			const status = h.run("apply", {
+				...deployApply,
+				...h.uploadAdministratorPlan(),
+				PLANNED_RELEASE: plan.release_identity,
+				APPROVAL_RESULT: "success",
+				PLANNED_REASONS: plan.approval_reasons,
+				TEST_5045_ALIAS_DRIFT: drift,
+			});
+			const receipt = h.receipt();
+			const writes = h.kubeCalls().slice(k);
+			if (drift === "none") {
+				assert.equal(status, 0, receipt.error);
+				assert(receipt.secretBaseline?.readbackVerified);
+				const alias = join(
+					h.root,
+					"temp/deploy-executor/helm/agent-infra/.secrets/prod/config/api/key",
+				);
+				assert(lstatSync(alias).isFile());
+				assert.deepEqual(
+					readFileSync(alias),
+					readFileSync(join(h.baseline, "material/key")),
+				);
+				assert.equal(
+					h.run("plan", { DEPLOY_COMMAND: "verify", CHECK_ADOPTED_KEY: "1" }),
+					0,
+					h.receipt().error,
+				);
+				assert(h.calls().includes("deploy.sh prod verify"));
+			} else {
+				assert.equal(status, 1, receipt.error);
+				assert.match(
+					receipt.error,
+					/^DEPLOY_PRODUCTION_RENDER_INPUTS_CHANGED:/u,
+				);
+				assert.doesNotMatch(
+					writes,
+					/--field-manager=secret-baseline|patch secret production-preflight-results|(?:create|patch|delete) [^\n]*imagecache/iu,
+				);
+				assert(
+					!h
+						.calls()
+						.some((call) =>
+							/^deploy\.sh prod (?:deploy|preflight|preflight-retained)(?: |$)/u.test(
+								call,
+							),
+						),
+				);
+			}
+		});
+	}
+});
 
 test("production Apply binds the selected historical caches to its native Plan and rejects inventory drift", (t) => {
 	const fixture = productionImageCacheFixture();

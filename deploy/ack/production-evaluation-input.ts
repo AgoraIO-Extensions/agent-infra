@@ -502,7 +502,7 @@ type RenderValues = {
 
 /** Called by the protected deployment and workload admission values renderer. */
 export function renderProductionEvaluationStorage(values: RenderValues, manifest: unknown, laneNamespace: string,
-	source: { executorStdin: true } | { kubeconfig: string | undefined; env?: NodeJS.ProcessEnv }) {
+	source: { executorStdin: true } | { executorRuntime: string } | { kubeconfig: string | undefined; env?: NodeJS.ProcessEnv }) {
 	if (hasUnapprovedEvaluationValues(values)) throw new Error(legacyProductionEvaluationMaterial);
 	const reference = productionEvaluationReference(manifest);
 	if (reference && laneNamespace !== namespace) throw new Error("DEPLOY_EVALUATION_REFERENCE_INVALID");
@@ -511,6 +511,7 @@ export function renderProductionEvaluationStorage(values: RenderValues, manifest
 	if (!reference) return;
 
 	const { runtime } = "executorStdin" in source ? verifyInput(reference, readExecutorInput()) :
+		"executorRuntime" in source ? verifyInput(reference, source.executorRuntime) :
 		readInstallerInput(reference, source.kubeconfig, source.env);
 	values.evaluationStorage = { enabled: reference.enabled, bindingId: reference.bindingId, runtimeSecretName };
 	values.chartSecrets.items[runtimeSecretName] = { type: "Opaque", keep: true, data: { [runtimeKey]: runtime } };
