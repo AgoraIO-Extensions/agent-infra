@@ -11,6 +11,7 @@ import { exportSnapshot, pack, parseStatus, preflightCapacityInputSha256, profil
 import { createPreflightAttemptStore, measurementAttemptLimit, measurementTupleKey, preflightResultByteLimit, productionMeasurementAuthorizationRevision, type MeasurementTuple, type RecoveryPreflightStore } from "./preflight-attempts.ts";
 import { readRecoveryPreflightStore, recoveryResultPatch, verifyPreparedRecoveryResults, verifyRecoveryMeasurementChanges, verifyRecoveryResultCommit } from "./production-baseline-preflight.ts";
 import { deploymentRepositoryHistory } from "./deployment-repository-history.ts";
+import { deployStatus } from "./deploy-status.ts";
 import type { CachePreparationReceipt } from "./production-image-cache.ts";
 import { adoptedProductionRelease, productionAdoptionHistoryLimit, type FailedApply, type ProductionAdoption } from "./production-adoption.ts";
 import { productionPreflightProtocolVersion, reclaimStalePreflightPods, type PreflightToolSource } from "./production-template-measurement.ts";
@@ -50,8 +51,7 @@ import {
 	type ReceiverPermissionReceipt,
 } from "./production-receiver-permissions.ts";
 
-// In-cluster deploy executor of the production lane (workflow Spec §10.3). It runs the Helm
-// deployment repository's own entry (`agent-infra/deploy.sh prod <command>`) on an ephemeral ACK
+// In-cluster deploy executor of the production lane (workflow Spec §10.3). It runs on an ephemeral ACK
 // runner. The job authenticates to the API server with its GitHub OIDC token and reads the
 // deployment repository key and acceptance accounts from a cluster Secret; nothing comes from
 // GitHub Secrets. Deploy planning reads the release. Standalone acceptance exercises its designated test Agents.
@@ -635,6 +635,7 @@ type Context = {
 	initialLogNamespace?: string;
 	preserveBaselineHistoryLogs?: boolean;
 	lane?: ProductionLane;
+	statusClusterUid?: string;
 	helmRepository?: string;
 	deploymentHistory?: ReturnType<typeof deploymentRepositoryHistory>;
 	verifiedHelmMain?: string;
@@ -804,6 +805,29 @@ function required(context: Context, name: string, args: string[]): string {
 		throw new DeployError("DEPLOY_IMAGE_CHECK_REQUIRED", "a successful internal registry check is required");
 	if (checksImages) offlineCheck(context, "registry");
 	return output;
+}
+
+async function productionStatus(context: Context): Promise<void> {
+	const started = Date.now();
+	console.log("Running status");
+	const read = (command: "kubectl" | "helm", args: string[], display: boolean): string => {
+		const result = spawnSync(command, ["--kubeconfig", context.env.AGENT_INFRA_KUBECONFIG!, ...args], {
+			cwd: context.helm, env: context.env, encoding: "utf8",
+			maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"],
+		});
+		const output = display ? result.stdout ?? "" : "";
+		appendFileSync(context.log, `\n$ status ${command}\n${output}${result.stderr ?? ""}`);
+		if (result.error || result.status !== 0) throw new Error("Status command failed");
+		return result.stdout;
+	};
+	const result = await deployStatus({
+		...context.lane!, cluster: { kubeSystemUid: context.statusClusterUid ?? "" },
+	}, {
+		kubectl: (...args) => read("kubectl", args, args.at(-1) === "wide"),
+		helm: (...args) => read("helm", args, args.at(-1) !== "json"),
+	});
+	recordStep(context, "status", result.ok ? 0 : 1, started, result.ok ? "" : result.code);
+	if (!result.ok) throw new DeployError("DEPLOY_STEP_FAILED", "status failed; see the command output Secret");
 }
 
 /** Records offline checks an ordinary deploy or diff Plan completed (workflow Spec §10.3.4); Apply lists none. */
@@ -2034,6 +2058,8 @@ async function connect(context: Context): Promise<void> {
 	}
 	if (lane.release !== context.lane.release || lane.namespace !== context.lane.namespace)
 		throw new DeployError("DEPLOY_LANE_INVALID", "lane.json must target the agent-infra production release and namespace");
+	if (context.inputs.command === "status" && typeof lane.cluster?.kubeSystemUid === "string")
+		context.statusClusterUid = lane.cluster.kubeSystemUid;
 	const paired = lane.ordinaryProductionReadback === 1;
 	if (ordinaryDeploy || context.inputs.command === "verify") requireOrdinaryReadback(context, paired);
 	if (paired && (ordinaryDeploy || context.inputs.command === "diff" || context.inputs.command === "verify" ||
@@ -3588,7 +3614,7 @@ async function plan(context: Context): Promise<void> {
 		return;
 	}
 	if (command === "status") {
-		required(context, "status", ["status"]);
+		await productionStatus(context);
 		const dedicated = context.lane?.helmHistoryNamespace === dedicatedHistoryNamespace;
 		const history = readHistory(context, dedicated ? 100 : 10);
 		if (dedicated && !history?.some(entry => entry.revision === context.selectedRevision && entry.status === "deployed"))
