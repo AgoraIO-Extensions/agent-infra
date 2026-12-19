@@ -929,6 +929,20 @@ SHA-256，`runtime-capacity.receipt.json` 的 ServiceAccount、NetworkPolicy、P
 该步骤只登记容量，不升级或切换 Agent 镜像。已有 Agent 仍须经正式 lifecycle 重新生成
 verified capacity；真实业务、原生文件和恢复验收另行完成。
 
+保留镜像预检按待测项顺序分派，结果沿用输入顺序。有 `preflightLocalPort` 契约的 runner 默认并发 2，
+环境配置可通过 `retainedConcurrency` 指定 1 至 4。旧 runner 自选本地端口，始终串行。
+临时对象清理失败后停止分派，等在途任务结束并取得各自结果。调度模块以端口契约和并发数为输入。
+
+### 预览预检尝试诊断
+
+预览调用方显式传入私有命令日志。标准输出和标准错误都必须指向当前用户拥有的同一份 0600 普通文件，
+且文件只有一个硬链接。诊断通过已打开的文件描述符写入，并在写结束记录前重新核对文件身份和权限。
+
+命令日志中的 `template-preflight-attempt` 每次记录模板、尝试号和 `started`。观察到子进程退出后再写
+`passed`、`failed` 或 `interrupted` 与毫秒耗时。结束记录只从私有输出末尾 64 KiB 提取预定义阶段、
+检查点、运行状态、模型操作耗时、HTTP 状态码和固定错误码。原始子进程输出保留在私有文件。
+生产沿用既有尝试输出。
+
 ### 不可变配置 Secret 的后继计划
 
 `runtime-inputs` 的 `plan`/`apply` 只原地更新可变配置 Secret，遇到 `immutable: true` 的挂载
