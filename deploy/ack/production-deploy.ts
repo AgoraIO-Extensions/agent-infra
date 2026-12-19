@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { isDeepStrictEqual } from "node:util";
@@ -12,10 +12,11 @@ import { createPreflightAttemptStore, measurementAttemptLimit, measurementTupleK
 import { readRecoveryPreflightStore, recoveryResultPatch, verifyPreparedRecoveryResults, verifyRecoveryMeasurementChanges, verifyRecoveryResultCommit } from "./production-baseline-preflight.ts";
 import { deploymentRepositoryHistory } from "./deployment-repository-history.ts";
 import { deployStatus } from "./deploy-status.ts";
+import { readVerifyManifest, verifyWorkerReadback } from "./deploy-verify.ts";
 import type { CachePreparationReceipt } from "./production-image-cache.ts";
 import { adoptedProductionRelease, productionAdoptionHistoryLimit, type FailedApply, type ProductionAdoption } from "./production-adoption.ts";
 import { productionPreflightProtocolVersion, reclaimStalePreflightPods, type PreflightToolSource } from "./production-template-measurement.ts";
-import { openArtifactEnvironment } from "./production-action/artifact-environment.ts";
+import { detachArtifactEnvironment, openArtifactEnvironment } from "./production-action/artifact-environment.ts";
 import { type BaselineReceipt, baselineFiles, confirmAdoptedCurrentSecretBaseline, readBaselineFile, restoreSecretBaseline, syncSecretBaseline } from "./secret-baseline.ts";
 import { deriveImageBindings, releaseImageDigests } from "./release-image-bindings.ts";
 import { acceptanceResultStage } from "./task-acceptance-readback.ts";
@@ -3166,6 +3167,71 @@ function verifyOrdinaryDeployment(context: Context, revision: number): void {
 	}
 }
 
+function verifyIndependentDeployment(context: Context, revision: number): void {
+	startStage(context, "verify");
+	const started = Date.now();
+	const lane = context.lane!;
+	const entry = context.env.AGENT_INFRA_ORDINARY_READBACK_VERIFY_ENTRY;
+	const root = join(context.helm, "agent-infra");
+	const work = mkdtempSync(join(context.work, "verify-"));
+	const proof = join(work, "ordinary-verify.json");
+	const env: NodeJS.ProcessEnv = { ...context.env, AGENT_INFRA_ORDINARY_READBACK_VERIFY_OUTPUT: proof };
+	detachArtifactEnvironment(env);
+	let failure = 2;
+	let output = "";
+	let artifact: number | undefined;
+	console.log("Running verify");
+	try {
+		if (entry && context.artifactEnvironment) artifact = openArtifactEnvironment(context.work, context.artifactEnvironment);
+		try {
+			const deployment = JSON.parse(readFileSync(join(root, "environments/prod/lane.json"), "utf8"));
+			if (!statSync(join(root, "values-prod.yaml")).isFile()) throw new Error();
+			const kubeconfig = env.AGENT_INFRA_KUBECONFIG!;
+			const run = (command: string, args: string[], mode?: "cluster UID" | "capacity" | "Worker proof") => {
+				const result = spawnSync(command, args, {
+					cwd: context.helm, env, encoding: "utf8", maxBuffer: 64 * 1024 * 1024,
+					stdio: ["ignore", "pipe", "pipe", ...(mode === "Worker proof" && artifact !== undefined ? [artifact] : [])],
+				});
+				const diagnostics = (mode === "capacity" || mode === "Worker proof" ? result.stdout ?? "" : "") + (result.stderr ?? "");
+				appendFileSync(context.log, `\n$ verify ${mode ?? command}\n${diagnostics}`);
+				output += diagnostics;
+				if (mode !== "cluster UID" && (result.error || result.status !== 0)) {
+					failure = result.status ?? 1;
+					throw new Error();
+				}
+				return result.stdout ?? "";
+			};
+			const kube = (args: string[], mode?: "cluster UID") =>
+				run("kubectl", ["--kubeconfig", kubeconfig, "--request-timeout=30s", ...args], mode);
+			const selected = readVerifyManifest({ ...lane, kubeSystemUid: deployment.cluster.kubeSystemUid }, !!entry, {
+				readClusterUid: () => kube(["get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}"], "cluster UID"),
+				readNamespace: namespace => kube(["get", "namespace", namespace, "-o", "json"]),
+				readInstallation: () => JSON.parse(readFileSync(join(root, ".secrets/prod/material/installation.json"), "utf8")),
+				helm: (...args) => run("helm", ["--kubeconfig", kubeconfig, ...args]),
+			});
+			const manifest = join(work, "deployed.yaml");
+			writeFileSync(manifest, selected.manifest, { mode: 0o600 });
+			const capacity = join(work, "ordinary-capacity.json");
+			run("node", [join(root, "scripts", "template-preflight.mjs"), "--env", "prod", "--verify-live", "--rendered", manifest,
+				...(entry ? ["--ordinary-readback-input", capacity] : [])], "capacity");
+			if (entry) run("node", [entry, "verify", manifest, String(selected.revision), capacity], "Worker proof");
+		} catch (error) {
+			const diagnostic = error instanceof Error ? error.message : "";
+			appendFileSync(context.log, `\nverify: ${diagnostic}\n`);
+			if (diagnostic === "DEPLOY_ORDINARY_READBACK_UNAVAILABLE") output += `\n${diagnostic}\n`;
+			if (diagnostic) failure = 2;
+			recordStep(context, "verify", failure, started, output);
+			throw new DeployError("DEPLOY_STEP_FAILED", "verify failed; see the command output Secret");
+		}
+		recordStep(context, "verify", 0, started, "");
+		if (entry && !verifyWorkerReadback(existsSync(proof) && JSON.parse(readFileSync(proof, "utf8")), revision))
+			throw new DeployError("DEPLOY_ORDINARY_READBACK_UNAVAILABLE", "ordinary Verify did not confirm the selected revision");
+	} finally {
+		if (artifact !== undefined) closeSync(artifact);
+		rmSync(work, { recursive: true, force: true });
+	}
+}
+
 function deployedReleaseRevision(context: Context): number {
 	startStage(context, context.inputs.command === "accept" ? "acceptance release" : "revision readback");
 	const latest = readHistory(context, 1)?.at(-1);
@@ -3685,7 +3751,7 @@ async function plan(context: Context): Promise<void> {
 			logSessionRecoveryEvidenceFailure(context, error);
 			throw new DeployError("DEPLOY_SESSION_RECOVERY_READBACK_UNPROVEN", "could not confirm Session write admission from the deployed revision");
 		}
-		verifyOrdinaryDeployment(context, revision);
+		verifyIndependentDeployment(context, revision);
 		if (historicalBefore) {
 			if (!isDeepStrictEqual(historicalBefore, await baselineSnapshot(context)))
 				throw new DeployError("DEPLOY_BASELINE_CONFIRMATION_UNAVAILABLE", "production baseline changed during the independent Verify");
