@@ -470,6 +470,7 @@ test("selected preflight records one safe render failure for diff and deploy", (
 		),
 	);
 	write("release.json", selected);
+	chmodSync(join(root, "release.json"), 0o600);
 	const head = "b".repeat(40);
 	for (const directory of ["app/deploy/ack/chart", "chart"]) {
 		write(`${directory}/Chart.yaml`, "apiVersion: v2\nname: fixture\n");
@@ -489,7 +490,7 @@ test("selected preflight records one safe render failure for diff and deploy", (
 	write(
 		"bin/git",
 		`#!/bin/sh
-[[ "$4" == status ]] && exit 0
+[ "$4" = status ] && exit 0
 case "$3" in *app) printf '%s' '${sha}' ;; *) printf '%s' '${head}' ;; esac
 `,
 	);

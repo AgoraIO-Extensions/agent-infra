@@ -13848,6 +13848,26 @@ if [[ "$2" == diff ]]; then
   cp "$AGENT_INFRA_PRODUCTION_VALUES_FILE" ${JSON.stringify(join(h.root, "paired-diff-values.json"))}
   cp "$AGENT_INFRA_PRODUCTION_MISSING_VALIDATIONS_FILE" ${JSON.stringify(join(h.root, "paired-diff-missing"))}
 fi
+if [[ "$AGENT_INFRA_PRODUCTION_PHASE" == apply && "$2" == "\${TEST_5045_DRIFT_COMMAND:-}" && "\${TEST_5045_DRIFT_CHART:-}" == 1 ]]; then
+  printf '# fixture drift\n' >> "$AGENT_INFRA_CHART_DIR/Chart.yaml"
+elif [[ "$AGENT_INFRA_PRODUCTION_PHASE" == apply && "$2" == "\${TEST_5045_DRIFT_COMMAND:-}" ]]; then
+  node -e '
+    const fs = require("node:fs");
+    const [file, observed] = process.argv.slice(1);
+    const bytes = fs.readFileSync(file, "utf8");
+    if (process.env.TEST_5045_LINK_RELEASE === "1") {
+      fs.writeFileSync(observed, bytes, { mode: 0o600 });
+      fs.unlinkSync(file);
+      fs.symlinkSync(observed, file);
+    } else {
+      const release = JSON.parse(bytes);
+      release.source.releaseRun++;
+      const changed = JSON.stringify(release);
+      fs.writeFileSync(file, changed);
+      fs.writeFileSync(observed, changed);
+    }
+  ' "$AGENT_INFRA_RELEASE_FILE" ${JSON.stringify(join(h.root, "apply-drift-release.json"))}
+fi
 `,
 	);
 	writeFileSync(deploy, source);
@@ -13912,6 +13932,78 @@ fi
 	assert.equal(
 		readFileSync(join(h.root, "paired-diff-missing"), "utf8"),
 		"template-validation-claude.json\ntemplate-validation-opencode.json\ntemplate-validation-pi.json",
+	);
+	const identity = h.output().match(/^release_identity=(.*)$/mu)?.[1];
+	assert.ok(identity);
+	const apply = {
+		...deployApply,
+		...h.uploadAdministratorPlan(),
+		PLANNED_RELEASE: identity,
+	};
+	const releaseFile = join(h.root, "temp/deploy-executor/release.json");
+	const driftFile = join(h.root, "apply-drift-release.json");
+	const writes = () =>
+		h
+			.kubeCalls()
+			.match(
+				/--field-manager=secret-baseline|patch secret production-secret-baseline|patch secret production-preflight-results/gu,
+			)?.length ?? 0;
+	const before = writes();
+	for (const [command, link] of [
+		["diff", false],
+		["gate", false],
+		["gate", true],
+	]) {
+		assert.equal(
+			h.run("apply", {
+				...apply,
+				TEST_5045_DRIFT_COMMAND: command,
+				TEST_5045_LINK_RELEASE: link ? "1" : "0",
+			}),
+			1,
+			h.stderr(),
+		);
+		assert.match(
+			h.receipt().error,
+			/^DEPLOY_PRODUCTION_RENDER_RELEASE_CHANGED:/u,
+		);
+		assert.deepEqual(readFileSync(releaseFile), readFileSync(driftFile));
+		assert.equal(writes(), before);
+		assert(!h.calls().includes("deploy.sh prod deploy"));
+		if (link) {
+			assert.equal(realpathSync(releaseFile), realpathSync(driftFile));
+		}
+		rmSync(releaseFile);
+		rmSync(driftFile);
+	}
+	assert.equal(
+		h.run("apply", {
+			...apply,
+			TEST_5045_DRIFT_COMMAND: "gate",
+			TEST_5045_DRIFT_CHART: "1",
+		}),
+		1,
+		h.stderr(),
+	);
+	assert.match(h.receipt().error, /^DEPLOY_PRODUCTION_RENDER_APP_CHANGED:/u);
+	const copiedChart = join(
+		h.root,
+		"temp/deploy-executor/app-chart/deploy/ack/chart/Chart.yaml",
+	);
+	assert.match(readFileSync(copiedChart, "utf8"), /^# fixture drift$/mu);
+	assert.equal(writes(), before);
+	assert(
+		!h
+			.calls()
+			.some((call) =>
+				/^deploy\.sh prod (?:deploy|preflight|preflight-retained)(?: |$)/u.test(
+					call,
+				),
+			),
+	);
+	assert.doesNotMatch(
+		h.kubeCalls(),
+		/(?:create|patch|delete) [^\n]*imagecache/iu,
 	);
 });
 

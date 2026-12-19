@@ -36,6 +36,7 @@ import { baselineApproval, baselineContent, baselineDigest, baselineObject, conf
 import { originalPublicationRun, requireOriginalImages, restorePublicationPlan, type PublicationObservation } from "./production-publication-resume.ts";
 import { legacyProductionEvaluationMaterial, productionEvaluationReference, parseProductionEnvironmentValues, productionPublicationWorkerValues, readProductionEvaluationInput, readProductionPublicationSettings, requireProductionEvaluationEnvironmentValues, requireProductionEvaluationRender,
 	requireStagedProductionEvaluation, type ProductionEvaluationReceipt, type ProductionEvaluationReference } from "./production-evaluation-input.ts";
+import { privateBytesSync } from "./private-input.ts";
 import { pendingOrdinaryProductionReadbackEnabled } from "./production-pending-render.ts";
 import { productionValuesMode, selectProductionValuesProtocol } from "./production-render-protocol.ts";
 import { renderSelectedProductionValues } from "./production-render-values.ts";
@@ -1754,6 +1755,9 @@ function prepareRelease(context: Context, lane: ProductionLane): void {
 	context.receipt.version = release.version;
 	context.receipt.publication = { runId: release.source.releaseRun, attempt: release.source.attempt };
 	const file = join(context.work, "release.json");
+	const existing = lstatSync(file, { throwIfNoEntry: false });
+	if (existing && !existing.isFile()) throw changedProductionRelease();
+	if (context.selectedProductionRenderer) requireSelectedProductionRelease(context);
 	writeFileSync(file, JSON.stringify(release), { mode: 0o600 });
 	context.env.AGENT_INFRA_RELEASE_FILE = file;
 	context.selectedRelease = release;
@@ -2384,23 +2388,40 @@ function requireSelectedProductionApp(context: Context): void {
 	}
 }
 
-function stageSelectedProductionValues(context: Context, root: string, pending: boolean) {
-	const release = context.selectedRelease!;
-	const head = (root: string) => capture(context, "git", ["--no-replace-objects", "-C", root, "rev-parse", "HEAD"], { secret: true }).trim();
-	const validateSelection = () => {
-		if (head(context.helm) !== context.receipt.helmCommit)
-			throw new DeployError("DEPLOY_PRODUCTION_RENDER_ENVIRONMENT_CHANGED", "the production render environment differs from the selected commit");
-		if (head(context.source) !== release.source.sha || !context.selectedWorkerCompanion?.length)
-			throw new DeployError("DEPLOY_PRODUCTION_RENDER_APP_CHANGED", "the App checkout or Worker companion differs from the selected source");
-		requireSelectedProductionApp(context);
-	};
-	validateSelection();
+function changedProductionRelease() {
+	return new DeployError("DEPLOY_PRODUCTION_RENDER_RELEASE_CHANGED", "the release receipt differs from the selected publication");
+}
+
+function requireSelectedProductionRelease(context: Context): DeploymentRelease {
 	try {
-		const releaseFile = readFileSync(context.env.AGENT_INFRA_RELEASE_FILE!, "utf8");
-		if (!isDeepStrictEqual(JSON.parse(releaseFile), release)) throw new Error();
-	} catch {
-		throw new DeployError("DEPLOY_PRODUCTION_RENDER_RELEASE_CHANGED", "the release receipt differs from the selected publication");
-	}
+		const file = join(context.work, "release.json");
+		if (context.env.AGENT_INFRA_RELEASE_FILE !== file) throw new Error();
+		const selected = context.selectedRelease;
+		if (selected && privateBytesSync(file).equals(Buffer.from(JSON.stringify(selected)))) return selected;
+	} catch { /* Keep private filesystem and receipt details out of the diagnostic. */ }
+	throw changedProductionRelease();
+}
+
+function validateSelectedProductionInputs(context: Context) {
+	const release = requireSelectedProductionRelease(context);
+	const head = (root: string) => capture(context, "git", ["--no-replace-objects", "-C", root, "rev-parse", "HEAD"], { secret: true }).trim();
+	if (head(context.helm) !== context.receipt.helmCommit)
+		throw new DeployError("DEPLOY_PRODUCTION_RENDER_ENVIRONMENT_CHANGED", "the production render environment differs from the selected commit");
+	if (head(context.source) !== release.source.sha)
+		throw new DeployError("DEPLOY_PRODUCTION_RENDER_APP_CHANGED", "the App checkout differs from the selected source");
+	requireSelectedProductionApp(context);
+	return release;
+}
+
+function requireSelectedProductionWriteInputs(context: Context): void {
+	if (!context.selectedProductionRenderer) return;
+	validateSelectedProductionInputs(context);
+	requireSelectedProductionConsumer(context);
+}
+
+function stageSelectedProductionValues(context: Context, root: string, pending: boolean) {
+	const release = validateSelectedProductionInputs(context);
+	const validateSelection = () => validateSelectedProductionInputs(context);
 
 	const directory = mkdtempSync(join(realpathSync(context.work), "production-render-"));
 	const generated = join(directory, "values.json");
@@ -3518,6 +3539,7 @@ async function apply(context: Context): Promise<void> {
 	let compareBeforeWrite: BaselineSnapshot | undefined;
 	const admitWrite = (pending = false) => {
 		startStage(context, "approval");
+		requireSelectedProductionWriteInputs(context);
 		if (command === "deploy") prepareRelease(context, context.lane!);
 		const currentReasons = command === "deploy" ? deployApprovalReasons(context, pending) : publicationRollback(context);
 		if (context.inputs.baselineConfirmation) currentReasons.push(baselineApproval);
@@ -3551,6 +3573,7 @@ async function apply(context: Context): Promise<void> {
 				throw new DeployError("DEPLOY_BASELINE_CONFIRMATION_UNAVAILABLE", "the consumed baseline changed before writing");
 			compareBeforeWrite = undefined;
 		}
+		requireSelectedProductionWriteInputs(context);
 	};
 	try {
 		if (command === "rollback") {
@@ -3584,7 +3607,9 @@ async function apply(context: Context): Promise<void> {
 				appendFileSync(context.log, `\n${notice}\n`);
 			}
 			await prepareSdkSessionWriteApprovalInput(context);
+			requireSelectedProductionWriteInputs(context);
 			cache = await prepareProductionImageCaches(context, verifiedPlan);
+			requireSelectedProductionWriteInputs(context);
 			const preflight = await preparation(context, cache.manifest);
 			startStage(context, "recovery evidence");
 			const history = await historyReceiptVerifier(context, preflight.manifest);
@@ -3683,9 +3708,8 @@ async function apply(context: Context): Promise<void> {
 			}
 			startStage(context, "deploy");
 			const releaseFile = context.env.AGENT_INFRA_RELEASE_FILE!;
-			const release = JSON.parse(readFileSync(releaseFile, "utf8"));
-			if (context.selectedProductionRenderer && !isDeepStrictEqual(release, context.selectedRelease))
-				throw new DeployError("DEPLOY_PRODUCTION_RENDER_RELEASE_CHANGED", "the release receipt differs from the selected publication");
+			requireSelectedProductionWriteInputs(context);
+			const release = context.selectedProductionRenderer ? context.selectedRelease! : JSON.parse(readFileSync(releaseFile, "utf8"));
 			const adoptedRelease = { ...release, secretBaselineSha256: baseline.sha256,
 				secretBaselineReleaseScoped: preflight.releaseScoped, environmentCommit: context.receipt.helmCommit };
 			writeFileSync(releaseFile, JSON.stringify(adoptedRelease), { mode: 0o600 });
