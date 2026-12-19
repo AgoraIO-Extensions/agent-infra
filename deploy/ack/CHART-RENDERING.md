@@ -43,17 +43,19 @@ run、attempt、来源和镜像清单、发布仓库前缀、所选 App 的 Work
 回执、绑定或渲染错误停止该调用。
 
 其他生产命令通过固定环境提交的 `deploy.sh` 消费生成层。新版 App 要求脚本头部声明
-`# agent-infra-production-values-contract: 1`。环境脚本缺少匹配的声明时，执行器以
+`# agent-infra-production-values-contract: 1 verified-copy`。环境脚本缺少匹配的声明时，执行器以
 `DEPLOY_PRODUCTION_RENDER_CONTRACT_UNSUPPORTED` 结束。配对时执行器显式传入
 `AGENT_INFRA_PRODUCTION_VALUES_CONTRACT=1` 和两个绝对路径
-`AGENT_INFRA_PRODUCTION_VALUES_FILE` 和 `AGENT_INFRA_PRODUCTION_MISSING_VALIDATIONS_FILE`。
-执行器清除继承的三个变量。每次调用重新生成两份 `0600` 普通文件，存放在发布回执旁的同一个
+`AGENT_INFRA_PRODUCTION_VALUES_FILE` 和 `AGENT_INFRA_PRODUCTION_MISSING_VALIDATIONS_FILE`，
+以及 `AGENT_INFRA_PRODUCTION_RENDER_INPUT_SHA256`。执行器先清除继承的这些变量。
+每次调用重新生成两份 `0600` 普通文件，存放在发布回执旁的同一个
 `production-render-*` 目录内，文件名分别为 `values.json` 和 `missing-validations`。缺项文件可为零字节。
 执行器从 Plan 固定的环境提交读取 `deploy.sh` blob，核对实际脚本的字节。环境提交或消费者发生变化时
-须重新生成 Plan。执行器在渲染前同时核对选定 App 的 chart、Worker 模块及当前 Worker 覆盖中的模块字节。
-配对脚本读取两份文件作为本次
-`values.json` 和 `missing-validations`，并按原顺序加载 Worker 覆盖层。文件缺失或读取失败立即退出。
-缺项仍交原模板安置检查，发布步骤仍读取本次生成层。历史 App 继续使用其兼容入口。
+须重新生成 Plan。执行器在渲染前核对所选 App 的 chart、完整 Worker 覆盖层、绑定以及实际环境输入。
+配对脚本在消费时调用执行器的 `production-render-protocol.ts`。该入口一次读取四层、缺项清单和发布回执，
+以执行器给出的摘要核对路径、层序和字节，再把核过的字节写入本次命令的私有临时目录。
+缺少或改动任一输入会在 Helm 前终止。Helm 按原顺序使用核对后的四层，缺项仍交原模板安置检查，发布步骤仍读取
+本次生成层。历史 App 继续使用其兼容入口。
 现场切换和端到端结果由发布回执取证。
 
 预览由 `preview-helm-write.ts` 调用 `renderPreviewChart`，依次使用所选槽位的环境层、通用层、

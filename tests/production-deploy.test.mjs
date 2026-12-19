@@ -13823,6 +13823,10 @@ test("#5045 production Plan passes the public selected render to cache and prefl
 		original,
 		original.replace(
 			"#!/usr/bin/env bash\n",
+			"#!/usr/bin/env bash\n# agent-infra-production-values-contract: 1\n",
+		),
+		original.replace(
+			"#!/usr/bin/env bash\n",
 			"#!/usr/bin/env bash\n# agent-infra-production-values-contract: 2\n",
 		),
 	]) {
@@ -13837,7 +13841,7 @@ test("#5045 production Plan passes the public selected render to cache and prefl
 	const source = original.replace(
 		"#!/usr/bin/env bash\n",
 		`#!/usr/bin/env bash
-# agent-infra-production-values-contract: 1
+# agent-infra-production-values-contract: 1 verified-copy
 if [[ "$2" == diff ]]; then
   [[ "$AGENT_INFRA_PRODUCTION_VALUES_CONTRACT" == 1 ]] || exit 96
   executor_dir=$(cd "$(dirname "$0")/../.." && pwd -P)
@@ -13849,8 +13853,18 @@ if [[ "$2" == diff ]]; then
     const info = fs.lstatSync(file);
     if (!info.isFile() || (info.mode & 0o777) !== 0o600) process.exit(96);
   }' "$AGENT_INFRA_PRODUCTION_VALUES_FILE" "$AGENT_INFRA_PRODUCTION_MISSING_VALIDATIONS_FILE"
-  cp "$AGENT_INFRA_PRODUCTION_VALUES_FILE" ${JSON.stringify(join(h.root, "paired-diff-values.json"))}
-  cp "$AGENT_INFRA_PRODUCTION_MISSING_VALIDATIONS_FILE" ${JSON.stringify(join(h.root, "paired-diff-missing"))}
+  case "\${TEST_5045_CONSUMPTION_DRIFT:-}" in
+    both)
+      printf '{}' > "$AGENT_INFRA_PRODUCTION_VALUES_FILE"
+      : > "$AGENT_INFRA_PRODUCTION_MISSING_VALIDATIONS_FILE" ;;
+    missing) : > "$AGENT_INFRA_PRODUCTION_MISSING_VALIDATIONS_FILE" ;;
+    release) rm "$AGENT_INFRA_RELEASE_FILE" ;;
+  esac
+  work=$(mktemp -d ${JSON.stringify(join(h.root, "agent-infra-deploy.XXXXXX"))}) || exit 96
+  trap 'rm -rf "$work"' EXIT
+  node "$AGENT_INFRA_CHART_DIR/../production-render-protocol.ts" "$work/values.json" "$work/missing-validations" </dev/null 3<&- || exit $?
+  cp "$work/values.json" ${JSON.stringify(join(h.root, "paired-diff-values.json"))}
+  cp "$work/missing-validations" ${JSON.stringify(join(h.root, "paired-diff-missing"))}
 fi
 if [[ "$AGENT_INFRA_PRODUCTION_PHASE" == apply && "$2" == "\${TEST_5045_DRIFT_COMMAND:-}" && "\${TEST_5045_DRIFT_CHART:-}" == 1 ]]; then
   printf '# fixture drift\n' >> "$AGENT_INFRA_CHART_DIR/Chart.yaml"
@@ -13916,6 +13930,7 @@ fi
 			h.root,
 			"unapproved-missing",
 		),
+		AGENT_INFRA_PRODUCTION_RENDER_INPUT_SHA256: "a".repeat(64),
 	};
 	assert.equal(
 		h.run("plan", { ...injected, TEST_RENDER_CONSUMER_DRIFT: "1" }),
@@ -14048,6 +14063,25 @@ fi
 		h.kubeCalls(),
 		/(?:create|patch|delete) [^\n]*imagecache/iu,
 	);
+	for (const [phase, env] of [
+		["plan", injected],
+		["apply", apply],
+	]) {
+		for (const drift of ["both", "missing", "release"]) {
+			const output = join(h.root, "paired-diff-values.json");
+			rmSync(output, { force: true });
+			assert.equal(
+				h.run(phase, { ...env, TEST_5045_CONSUMPTION_DRIFT: drift }),
+				1,
+			);
+			assert.deepEqual(
+				h.receipt().steps.find(({ name }) => name === "diff")?.errorCodes,
+				["DEPLOY_PRODUCTION_RENDER_INPUTS_CHANGED"],
+			);
+			assert.equal(existsSync(output), false);
+			assert.equal(writes(), before);
+		}
+	}
 });
 
 test("production Apply binds the selected historical caches to its native Plan and rejects inventory drift", (t) => {

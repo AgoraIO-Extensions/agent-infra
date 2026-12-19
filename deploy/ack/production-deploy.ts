@@ -1,13 +1,13 @@
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { isDeepStrictEqual } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { kubernetesRunnerCaFile, oidcKubeconfig } from "./github-oidc-credential.ts";
 import { composeAppChart, dispatchSha, loadAppSourceModule, loadAppSourceScripts, requireAppSourceChart } from "./app-executor.ts";
-import { adoptionKeys, exportSnapshot, pack, parseStatus, preflightCapacityInputSha256, profileKey, readMountedInputs, restore, snapshotAdoptionKeys, unpack, type ResultSnapshot } from "./preflight-results.ts";
+import { exportSnapshot, pack, parseStatus, preflightCapacityInputSha256, profileKey, readMountedInputs, restore, snapshotAdoptionKeys, unpack, type ResultSnapshot } from "./preflight-results.ts";
 import { createPreflightAttemptStore, measurementAttemptLimit, measurementTupleKey, preflightResultByteLimit, productionMeasurementAuthorizationRevision, type MeasurementTuple } from "./preflight-attempts.ts";
 import { deploymentRepositoryHistory } from "./deployment-repository-history.ts";
 import type { CachePreparationReceipt } from "./production-image-cache.ts";
@@ -38,7 +38,8 @@ import { legacyProductionEvaluationMaterial, productionEvaluationReference, pars
 	requireStagedProductionEvaluation, type ProductionEvaluationReceipt, type ProductionEvaluationReference } from "./production-evaluation-input.ts";
 import { privateBytesSync } from "./private-input.ts";
 import { pendingOrdinaryProductionReadbackEnabled } from "./production-pending-render.ts";
-import { productionValuesMode, selectProductionValuesProtocol } from "./production-render-protocol.ts";
+import { productionRenderInputSha256, productionValuesMode, selectProductionValuesProtocol } from "./production-render-protocol.ts";
+import { adoptionKeys } from "./preflight-results.ts";
 import { renderSelectedProductionValues } from "./production-render-values.ts";
 import { namespace as receiverNamespace } from "./external-service-acceptance/objects.ts";
 import {
@@ -689,6 +690,27 @@ function openStep(context: Context, name: string, args: string[], deferRecord = 
 	const mode = context.selectedProductionRenderer && productionValuesMode(args);
 	if (mode) requireSelectedProductionConsumer(context);
 	const productionValues = mode ? stageSelectedProductionValues(context, root, mode === "pending") : undefined;
+	let env = context.env;
+	if (productionValues) {
+		try {
+			const work = realpathSync(context.work);
+			env = {
+				...context.env,
+				AGENT_INFRA_RELEASE_FILE: join(work, "release.json"),
+				AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE: join(work, basename(context.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE!)),
+				AGENT_INFRA_PRODUCTION_VALUES_CONTRACT: "1",
+				AGENT_INFRA_PRODUCTION_VALUES_FILE: productionValues.generated,
+				AGENT_INFRA_PRODUCTION_MISSING_VALIDATIONS_FILE: productionValues.missing,
+			};
+			env.AGENT_INFRA_PRODUCTION_RENDER_INPUT_SHA256 = productionRenderInputSha256(env);
+			productionValues.confirm();
+			productionValues.validateSelection();
+		} catch (error) {
+			productionValues.cleanup();
+			if (error instanceof DeployError) throw error;
+			throw productionRenderInputsChanged();
+		}
+	}
 	const useArtifacts = (["gate", "deploy", "preflight", "preflight-retained"].includes(args[0]!) &&
 		context.env.AGENT_INFRA_ORDINARY_READBACK_ENTRY) ||
 		(name === "verify" && context.env.AGENT_INFRA_ORDINARY_READBACK_VERIFY_ENTRY) ||
@@ -727,13 +749,6 @@ function openStep(context: Context, name: string, args: string[], deferRecord = 
 	const input = ["gate", "diff", "deploy", "preflight", "preflight-retained"].includes(args[0]!) ?
 		context.evaluationInput?.runtime : undefined;
 	const extraStdio = artifact === undefined ? [] : [artifact];
-	const env = productionValues ? {
-		...context.env,
-		AGENT_INFRA_RELEASE_FILE: realpathSync(context.env.AGENT_INFRA_RELEASE_FILE!),
-		AGENT_INFRA_PRODUCTION_VALUES_CONTRACT: "1",
-		AGENT_INFRA_PRODUCTION_VALUES_FILE: productionValues.generated,
-		AGENT_INFRA_PRODUCTION_MISSING_VALIDATIONS_FILE: productionValues.missing,
-	} : context.env;
 	const entry = join(productionValues ? realpathSync(root) : root, "deploy.sh");
 	return {command: entry, args: ["prod", ...args],
 		options: {env, cwd: context.helm, input,
@@ -4012,6 +4027,7 @@ export async function main(phase: string, env: NodeJS.ProcessEnv = process.env, 
 	delete context.env.AGENT_INFRA_PRODUCTION_VALUES_CONTRACT;
 	delete context.env.AGENT_INFRA_PRODUCTION_VALUES_FILE;
 	delete context.env.AGENT_INFRA_PRODUCTION_MISSING_VALIDATIONS_FILE;
+	delete context.env.AGENT_INFRA_PRODUCTION_RENDER_INPUT_SHA256;
 	delete context.env.AGENT_INFRA_ORDINARY_READBACK_ENTRY;
 	delete context.env.AGENT_INFRA_ORDINARY_READBACK_VERIFY_ENTRY;
 	delete context.env.AGENT_INFRA_ORDINARY_READBACK_VERIFY_OUTPUT;
