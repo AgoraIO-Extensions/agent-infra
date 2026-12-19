@@ -1519,10 +1519,28 @@ function eventNoticeWithIssues(notice, issues) {
 	};
 }
 
+export const patrolHumanOccurrencesPath = (dir) =>
+	join(dir, "patrol", "human-occurrences.json");
+
+export function readPatrolHumanOccurrences(dir) {
+	return readJson(patrolHumanOccurrencesPath(dir), {}) ?? {};
+}
+
 // The inbox keeps transferred checks tied to their original schedule.
 // Only checks written directly to this session can record its receipt.
 function activeInboxNotices(inbox, session, dir, now) {
+	let occurrences;
 	return inbox.notices.filter(current(now)).flatMap((notice) => {
+		if (notice.patrolOccurrence) {
+			try {
+				occurrences ??= readPatrolHumanOccurrences(dir);
+			} catch {
+				// Continue to deliver other inbox entries if patrol state cannot be read.
+				occurrences = {};
+			}
+			const { key, id } = notice.patrolOccurrence;
+			if (!id || occurrences[key]?.id !== id) return [];
+		}
 		if (notice.key.startsWith(DELIVERY_NOTICE_PREFIX)) {
 			const issues = liveDeliveryIssues(notice, now);
 			return issues.length ? [deliveryNoticeWithIssues(notice, issues)] : [];
@@ -1586,7 +1604,7 @@ function appendNotice(inbox, notice, now) {
 // A newer notice for the same key replaces an unread one.
 export function addNotice(
 	session,
-	{ key, state, text, expiresAt, issues },
+	{ key, state, text, expiresAt, issues, patrolOccurrence },
 	{ dir = stateDir(), now = new Date(), replaceUnread = false } = {},
 ) {
 	assertRedacted(text);
@@ -1613,6 +1631,7 @@ export function addNotice(
 				at: utcNow(now),
 				...(expiresAt ? { expiresAt } : {}),
 				...(issues?.length ? { issues } : {}),
+				...(patrolOccurrence ? { patrolOccurrence } : {}),
 			},
 			now,
 		);

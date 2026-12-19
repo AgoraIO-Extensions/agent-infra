@@ -998,10 +998,19 @@ test("a partially recovered patrol occurrence can notify when the same second se
 	assert.deepEqual(f.inbox(), []);
 
 	f.opt.orca.locate = locate;
-	assert.deepEqual(round([waitingA]).human, []);
+	assert.equal(round([waitingA]).humanSent, true);
+	const partial = await f.hook("UserPromptSubmit", f.sent[1].prompt);
+	assert.match(
+		partial.hookSpecificOutput.additionalContext,
+		new RegExp(waitingA),
+	);
+	assert.doesNotMatch(
+		partial.hookSpecificOutput.additionalContext,
+		new RegExp(waitingB),
+	);
 	assert.equal(round([waitingA, waitingB]).humanSent, true);
-	assert.equal(f.sent.length, 2);
-	const again = await f.hook("UserPromptSubmit", f.sent[1].prompt);
+	assert.equal(f.sent.length, 3);
+	const again = await f.hook("UserPromptSubmit", f.sent[2].prompt);
 	assert.match(
 		again.hookSpecificOutput.additionalContext,
 		new RegExp(waitingB),
@@ -1026,4 +1035,68 @@ test("unevaluated and dry-run patrol observations preserve an already consumed f
 	assert.equal(round([waitingA, waitingB]).humanSent, true);
 	assert.deepEqual(f.inbox(), []);
 	assert.deepEqual(f.sent, []);
+});
+
+for (const consumed of [true, false]) {
+	test(`a returning wake request is delivered after the intermediate request was ${consumed ? "consumed" : "unread"}`, async (t) => {
+		const f = fixture(t);
+		const round = wakePatrol(f);
+		const locate = f.opt.orca.locate;
+		assert.equal(round([waitingA]).humanSent, true);
+		await f.hook("UserPromptSubmit", f.sent[0].prompt);
+
+		f.opt.orca.locate = () => null;
+		assert.equal(round([waitingB]).humanSent, false);
+		if (consumed) {
+			const previous = await f.hook("UserPromptSubmit", "查看待办");
+			assert.match(
+				previous.hookSpecificOutput.additionalContext,
+				new RegExp(waitingB),
+			);
+			const failed = round([waitingA]);
+			assert.deepEqual(failed.human, ["codex-wake"]);
+			assert.equal(failed.humanSent, false);
+		}
+
+		f.opt.orca.locate = locate;
+		assert.equal(round([waitingA]).humanSent, true);
+		assert.equal(f.sent.length, 2);
+		const message = await f.hook("UserPromptSubmit", f.sent[1].prompt);
+		assert.match(
+			message.hookSpecificOutput.additionalContext,
+			new RegExp(waitingA),
+		);
+		assert.doesNotMatch(
+			message.hookSpecificOutput.additionalContext,
+			new RegExp(waitingB),
+		);
+		assert.deepEqual(round([waitingA]).human, []);
+		assert.equal(f.sent.length, 2);
+	});
+}
+
+test("recovery removes an unread patrol occurrence from the hook even without a replacement", async (t) => {
+	const f = fixture(t);
+	const round = wakePatrol(f);
+	f.opt.orca.locate = () => null;
+	assert.equal(round([waitingB]).humanSent, false);
+	assert.equal(f.inbox().length, 1);
+	assert.deepEqual(round([]).human, []);
+	assert.equal(await f.hook("UserPromptSubmit", "查看待办"), null);
+	assert.deepEqual(f.inbox(), []);
+});
+
+test("a legacy successful patrol state without an occurrence does not send again", (t) => {
+	const f = fixture(t);
+	const patrolDir = join(f.dir, "patrol");
+	mkdirSync(patrolDir);
+	writeFileSync(
+		join(patrolDir, "sent.json"),
+		JSON.stringify({ "human|codex-wake": waitingA }),
+	);
+	const round = wakePatrol(f);
+	assert.deepEqual(round([waitingA]).human, []);
+	assert.deepEqual(round([waitingA]).human, []);
+	assert.deepEqual(f.sent, []);
+	assert.deepEqual(f.inbox(), []);
 });

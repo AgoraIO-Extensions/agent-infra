@@ -6,6 +6,7 @@ import {
 	addNotice,
 	assertRedacted,
 	peekNotices,
+	readPatrolHumanOccurrences,
 	validAsk,
 	withLock,
 } from "./state.mjs";
@@ -114,12 +115,14 @@ function incident(line, occurrences) {
 		finding = `takeover-${id.slice("会话 ".length)}`;
 	}
 	if (!id) return null;
-	const occurrence = occurrences?.[`human|${finding}`]?.id;
+	const key = `human|${finding}`;
+	const occurrence = occurrences[key]?.id;
 	return {
 		key: topic(`patrol/${id}`),
 		state: hash(occurrence ?? line),
 		body: line,
 		track: occurrence !== undefined,
+		patrolOccurrence: occurrence ? { key, id: occurrence } : undefined,
 	};
 }
 
@@ -137,7 +140,7 @@ export function selectActions(text, { dir, now, action }) {
 		return [{ key: topic(action), state: hash(action), body: text }];
 	}
 	if (!patrolHeader.test(text)) return [];
-	const occurrences = read(join(dir, "patrol", "human-occurrences.json"));
+	const occurrences = readPatrolHumanOccurrences(dir);
 	const entries = new Map();
 	for (const raw of text.replace(patrolHeader, "").split(/\r?\n-\s+/u)) {
 		const line = raw.replace(/^-\s+/u, "").trim();
@@ -192,7 +195,7 @@ export function enqueue(items, { thread, dir, now, prefix }) {
 		const batch = [];
 		let unread = current.length;
 		for (const item of items) {
-			const { key, state, body, expiresAt } = item;
+			const { key, state, body, expiresAt, patrolOccurrence } = item;
 			const waiting = current.find((n) => n.key === key && n.state === state);
 			// The one-time recovery set aside unconfirmed historic actions before
 			// restoring this inbox. Only a fresh request from their source can
@@ -208,7 +211,7 @@ export function enqueue(items, { thread, dir, now, prefix }) {
 			if (waiting?.text !== text) {
 				const remaining = addNotice(
 					thread,
-					{ key, state, expiresAt, text },
+					{ key, state, expiresAt, text, patrolOccurrence },
 					{ dir, now, replaceUnread: Boolean(waiting) },
 				);
 				if (remaining === null) {
