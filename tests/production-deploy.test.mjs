@@ -745,6 +745,9 @@ function harness({
 		join(temp, "executor-commit.json"),
 		JSON.stringify({ sha: executorSha, tree: { sha: executorTree } }),
 	);
+	const liveClusterUid = adoptionReadback
+		? "22222222-2222-4222-8222-222222222222"
+		: "test-cluster";
 	mkdirSync(join(fixture, "agent-infra", "environments", "prod"), {
 		recursive: true,
 	});
@@ -757,7 +760,7 @@ function harness({
 			...(ordinaryReadback && { ordinaryProductionReadback: 1 }),
 			source: { sha: sourceSha },
 			cluster: adoptionReadback
-				? { kubeSystemUid: "22222222-2222-4222-8222-222222222222" }
+				? { kubeSystemUid: liveClusterUid }
 				: statusCluster,
 			...(formalHelm && {
 				cluster: { kubeSystemUid: "test-cluster" },
@@ -1800,7 +1803,7 @@ if [[ "$1" == --kubeconfig && ( "$*" == *"get namespace kube-system"* || "$*" ==
       case "$STATUS_FAILURE" in
         uid-read) printf '%s' 'test-cluster'; statusFailure ;;
         uid-mismatch) echo status-other-cluster ;;
-        *) printf '%s' 'test-cluster' ;;
+        *) printf '%s' '${liveClusterUid}' ;;
       esac ;;
     "--request-timeout=30s -n agent-infra get pods -o wide")
       [[ "$STATUS_FAILURE" != pods ]] || statusFailure
@@ -1862,7 +1865,7 @@ case "$*" in
     if [[ "$CACHE_INVENTORY_UNREADABLE" == 1 ]]; then echo rejected-private-registry-host >&2; exit 8; fi
     cat ${JSON.stringify(cacheInventory)} ;;
   *"get validatingadmissionpolicy agent-infra-session-image-cache --ignore-not-found"*) ;;
-  *"get namespace kube-system"*) printf '%s' '${adoptionReadback ? "22222222-2222-4222-8222-222222222222" : "test-cluster"}' ;;
+  *"get namespace kube-system"*) printf '%s' '${liveClusterUid}' ;;
   *"get secret sh.helm.release.v1.agent-infra.v112"*)
     if [[ "${adoptionReadback}" != true ]]; then exit 1; fi
     printf '%s\\t%s\\t%s\\t%s\\t%s' helm.sh/release.v1 33333333-3333-4333-8333-333333333333 12345 2026-12-16T12:00:01.000Z deployed ;;
