@@ -474,14 +474,50 @@ jobs:
       - name: Run backend contract tests
         run: pnpm test:packages:serial:contracts
 
+  repository-meta:
+    name: Repository meta tests
+    needs: [ci-exemption, changes]
+    if: ${{ always() && !cancelled() && (needs.ci-exemption.result != 'success' || needs.ci-exemption.outputs.skip != 'true') && needs.changes.outputs.source == 'true' }}
+    runs-on: ubuntu-24.04
+    # Includes a workspace build and the full meta suite, which can exceed an hour.
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
+        with:
+          version: 11.20.0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build applications and workspace packages
+        run: pnpm build
+
+      - name: Run repository meta tests
+        env:
+          PLATFORM_LOCAL_DOCKER_CONTEXT: default
+        run: pnpm test:meta
+
   ci_heavy:
     name: CI heavy validation
     needs: [ci-exemption, changes]
     # Failure to read the label must run CI, never grant an exemption.
     if: ${{ always() && !cancelled() && (needs.ci-exemption.result != 'success' || needs.ci-exemption.outputs.skip != 'true') }}
     runs-on: ubuntu-24.04
-    # Successful runs reached 54 minutes; a slow meta test round pushed the
-    # job past 60 (#5523).
     timeout-minutes: 90
     env:
       SOURCE_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -580,12 +616,6 @@ jobs:
       - name: Build applications and workspace packages
         if: ${{ needs.changes.outputs.source == 'true' }}
         run: pnpm build
-
-      - name: Run repository meta tests
-        env:
-          PLATFORM_LOCAL_DOCKER_CONTEXT: default
-        if: ${{ needs.changes.outputs.source == 'true' }}
-        run: pnpm test:meta
 
       - name: Validate real observability Collector and PostgreSQL
         id: observability
@@ -1221,13 +1251,13 @@ jobs:
   ci:
     # Always run so a waiver or a failed lane still reports the required CI check.
     name: CI
-    needs: [ci-exemption, changes, web-tests, backend-tests, backend-package-tests, backend-contracts-tests, ci_heavy]
+    needs: [ci-exemption, changes, web-tests, backend-tests, backend-package-tests, backend-contracts-tests, repository-meta, ci_heavy]
     if: ${{ always() && !cancelled() }}
     runs-on: ${{ needs.ci-exemption.outputs.linux || 'ubuntu-24.04' }}
     timeout-minutes: 5
     steps:
       - name: Require CI lanes
-        if: ${{ (needs.ci-exemption.result != 'success' || needs.ci-exemption.outputs.skip != 'true') && (needs.ci-exemption.result != 'success' || needs.changes.result != 'success' || needs.ci_heavy.result != 'success' || (needs.changes.outputs.source == 'true' && ((needs.changes.outputs.web == 'true' && needs.web-tests.result != 'success') || needs.backend-tests.result != 'success' || needs.backend-package-tests.result != 'success' || needs.backend-contracts-tests.result != 'success'))) }}
+        if: ${{ (needs.ci-exemption.result != 'success' || needs.ci-exemption.outputs.skip != 'true') && (needs.ci-exemption.result != 'success' || needs.changes.result != 'success' || needs.ci_heavy.result != 'success' || (needs.changes.outputs.source == 'true' && (needs.repository-meta.result != 'success' || (needs.changes.outputs.web == 'true' && needs.web-tests.result != 'success') || needs.backend-tests.result != 'success' || needs.backend-package-tests.result != 'success' || needs.backend-contracts-tests.result != 'success'))) }}
         run: |
           echo "Required CI lane failed or was unavailable."
           echo "ci-exemption=${{ needs.ci-exemption.result }}"
@@ -1236,12 +1266,15 @@ jobs:
           echo "backend-tests=${{ needs.backend-tests.result }}"
           echo "backend-package-tests=${{ needs.backend-package-tests.result }}"
           echo "backend-contracts-tests=${{ needs.backend-contracts-tests.result }}"
+          echo "repository-meta=${{ needs.repository-meta.result }}"
           echo "ci_heavy=${{ needs.ci_heavy.result }}"
           exit 1
       - name: Report completed CI lanes
         if: ${{ needs.ci-exemption.result != 'success' || needs.ci-exemption.outputs.skip != 'true' }}
         run: |
-          echo "CI lanes passed: web=${{ needs.web-tests.result }}, backend=${{ needs.backend-tests.result }}, backend-packages=${{ needs.backend-package-tests.result }}, backend-contracts=${{ needs.backend-contracts-tests.result }}, heavy=${{ needs.ci_heavy.result }}"
+          echo "CI lanes passed: web=${{ needs.web-tests.result }}, backend=${{ needs.backend-tests.result }}, backend-packages=${{ needs.backend-package-tests.result }}, backend-contracts=${{ needs.backend-contracts-tests.result }}, repository-meta=${{ needs.repository-meta.result }}, heavy=${{ needs.ci_heavy.result }}"
+          echo 'Repository meta tests: ${{ needs.repository-meta.result }}${{ needs.changes.outputs.source == 'false' && ' (unaffected paths)' || '' }}' >> "$GITHUB_STEP_SUMMARY"
+          echo 'CI heavy validation: ${{ needs.ci_heavy.result }}' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Report CI waiver
         if: ${{ needs.ci-exemption.result == 'success' && needs.ci-exemption.outputs.skip == 'true' }}

@@ -31,6 +31,7 @@ const CI_JOB_CONDITIONS = {
   "backend-tests": "${{ !cancelled() && needs.ci-exemption.result == 'success' && needs.ci-exemption.outputs.skip != 'true' && needs.changes.result == 'success' && needs.changes.outputs.source == 'true' }}",
   "backend-package-tests": "${{ !cancelled() && needs.ci-exemption.result == 'success' && needs.ci-exemption.outputs.skip != 'true' && needs.changes.result == 'success' && needs.changes.outputs.source == 'true' }}",
   "backend-contracts-tests": "${{ !cancelled() && needs.ci-exemption.result == 'success' && needs.ci-exemption.outputs.skip != 'true' && needs.changes.result == 'success' && needs.changes.outputs.source == 'true' }}",
+  "repository-meta": `\${{ always() && !cancelled() && (${CI_NOT_WAIVED}) && needs.changes.outputs.source == 'true' }}`,
   "ci_heavy": `\${{ always() && !cancelled() && (${CI_NOT_WAIVED}) }}`,
   "workload-kind": `\${{ !cancelled() && (${CI_NOT_WAIVED}) && (needs.changes.result != 'success' || github.event_name == 'push' || needs.changes.outputs.workload == 'true') }}`,
 };
@@ -762,7 +763,7 @@ export function validateWorkflowDocuments(workflows, deployRunnerDockerfile = re
   if (ci?.jobs?.ci?.if !== "${{ always() && !cancelled() }}")
     errors.push("CI aggregate must always run to report waivers and failed lanes");
   const aggregateConditions = {
-    "Require CI lanes": `\${{ (${CI_NOT_WAIVED}) && (needs.ci-exemption.result != 'success' || needs.changes.result != 'success' || needs.ci_heavy.result != 'success' || (needs.changes.outputs.source == 'true' && ((needs.changes.outputs.web == 'true' && needs.web-tests.result != 'success') || needs.backend-tests.result != 'success' || needs.backend-package-tests.result != 'success' || needs.backend-contracts-tests.result != 'success'))) }}`,
+    "Require CI lanes": `\${{ (${CI_NOT_WAIVED}) && (needs.ci-exemption.result != 'success' || needs.changes.result != 'success' || needs.ci_heavy.result != 'success' || (needs.changes.outputs.source == 'true' && (needs.repository-meta.result != 'success' || (needs.changes.outputs.web == 'true' && needs.web-tests.result != 'success') || needs.backend-tests.result != 'success' || needs.backend-package-tests.result != 'success' || needs.backend-contracts-tests.result != 'success'))) }}`,
     "Report completed CI lanes": `\${{ ${CI_NOT_WAIVED} }}`,
     "Report CI waiver": "${{ needs.ci-exemption.result == 'success' && needs.ci-exemption.outputs.skip == 'true' }}",
   };
@@ -770,6 +771,31 @@ export function validateWorkflowDocuments(workflows, deployRunnerDockerfile = re
   if (aggregateSteps.map((step) => step.name).sort().join() !== Object.keys(aggregateConditions).sort().join() ||
       aggregateSteps.some((step) => !Object.hasOwn(aggregateConditions, step.name) || step.if !== aggregateConditions[step.name]))
     errors.push("CI aggregate must separate validation and live-waiver reporting");
+  const meta = ci?.jobs?.["repository-meta"];
+  const heavy = ci?.jobs?.ci_heavy;
+  const metaSteps = meta?.steps ?? [];
+  const metaCommands = metaSteps.filter((step) => step.if === undefined && step["continue-on-error"] === undefined)
+    .map((step) => step.run);
+  const install = metaCommands.indexOf("pnpm install --frozen-lockfile");
+  const build = metaCommands.indexOf("pnpm build");
+  const tests = metaCommands.indexOf("pnpm test:meta");
+  const metaRuns = Object.values(ci?.jobs ?? {}).flatMap((job) => job.steps ?? [])
+    .filter((step) => step.run === "pnpm test:meta");
+  if (!sameObject(ci?.permissions, {contents: "read", "pull-requests": "read"}) ||
+      [meta, heavy].some((job) =>
+        !isDeepStrictEqual(job?.needs, ["ci-exemption", "changes"]) ||
+        job?.["runs-on"] !== "ubuntu-24.04" ||
+        !Number.isInteger(job?.["timeout-minutes"]) || job["timeout-minutes"] <= 0 || job["timeout-minutes"] > 90 ||
+        job.permissions !== undefined || job["continue-on-error"] !== undefined ||
+        !job.steps?.some((step) => step.uses?.startsWith("actions/checkout@") &&
+          step.if === undefined && step.with?.ref === "${{ github.event.pull_request.head.sha || github.sha }}" &&
+          step.with?.["persist-credentials"] === false)) ||
+      !isDeepStrictEqual(ci?.jobs?.ci?.needs, ["ci-exemption", "changes", "web-tests", "backend-tests",
+        "backend-package-tests", "backend-contracts-tests", "repository-meta", "ci_heavy"]) ||
+      install < 0 || build <= install || tests <= build || metaRuns.length !== 1 ||
+      metaRuns[0]?.env?.PLATFORM_LOCAL_DOCKER_CONTEXT !== "default") {
+    errors.push("CI repository meta tests and image validation must run independently on hosted runners, use the same event source, and report both results; meta tests must build and run once");
+  }
   const waiver = workflows["ci-waiver.yml"];
   const waiverJob = waiver?.jobs?.rerun;
   const waiverStep = waiverJob?.steps?.find((step) => step.name === "Rerun the latest CI run of the current head");
@@ -878,6 +904,8 @@ export function validateWorkflowDocuments(workflows, deployRunnerDockerfile = re
       ci?.jobs?.["secret-scan"]?.uses !== "./.github/workflows/secret-scan.yml" ||
       !sameObject(summary?.permissions, {contents: "read", issues: "read", "pull-requests": "read"}) ||
       summary?.steps[0]?.with?.ref !== "${{ github.event.repository.default_branch }}" ||
+      !summary?.steps?.some((step) => step.env?.CI_RESULT === "${{ needs.ci.result }}" &&
+        step.run?.includes("env.CI_RESULT !== 'success'")) ||
       !daily?.on?.schedule || !daily?.on?.workflow_dispatch ||
       daily?.jobs?.gate?.permissions || !sameObject(daily?.permissions, {contents: "read"}) ||
       !daily?.jobs?.gate?.steps?.some(step => step.run?.includes('git merge-base --is-ancestor "$SOURCE_SHA" "$GITHUB_SHA"')) ||

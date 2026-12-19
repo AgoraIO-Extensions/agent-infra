@@ -582,6 +582,23 @@ test("CI policy rejects label triggers, dynamic names and weakened guards", asyn
   }
 });
 
+test("CI policy rejects coupled, unpinned, and unreported repository meta tests", async () => {
+  for (const mutate of [
+    (jobs) => { jobs["repository-meta"].needs.push("ci_heavy"); },
+    (jobs) => { jobs.ci_heavy.needs.push("repository-meta"); },
+    (jobs) => { jobs["repository-meta"]["runs-on"] = "ack-eci"; },
+    (jobs) => { jobs["repository-meta"].steps[0].with.ref = "${{ github.sha }}"; },
+    (jobs) => { jobs.ci_heavy.steps[1].with["persist-credentials"] = true; },
+    (jobs) => { jobs["repository-meta"].steps.find((step) => step.run === "pnpm build").if = "false"; },
+    (jobs) => { jobs.ci_heavy.steps.push({ run: "pnpm test:meta" }); },
+    (jobs) => { jobs.ci.needs = jobs.ci.needs.filter((id) => id !== "repository-meta"); },
+  ]) {
+    const workflows = await actualWorkflows();
+    mutate(workflows["ci.yml"].jobs);
+    assert(validateWorkflowDocuments(workflows).some((error) => error.startsWith("CI repository meta")));
+  }
+});
+
 test("CI waiver only reruns CI for ci:skip changes with minimal permissions", async () => {
   for (const mutate of [
     (workflow) => { workflow.on.pull_request_target.types.push("opened"); },
