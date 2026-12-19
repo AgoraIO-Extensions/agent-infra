@@ -12,12 +12,23 @@
 
 ## 决策
 
-- RuntimeHost 使用固定版本的 `@getpaseo/client` 调度 Codex、Claude、Pi 和 Generic ACP/OpenCode。RuntimeHost 维护 Platform Conversation 与 Paseo Agent 的绑定，Platform DB 仍保存消息、Execution、事件和回执。
+- RuntimeHost 使用固定版本的 `@getpaseo/client` 调度 Codex、Claude、Pi 和 OpenCode，原 OpenCode 绑定使用 Generic ACP。RuntimeHost 维护 Platform Conversation 与 Paseo Agent 的绑定，Platform DB 仍保存消息、Execution、事件和回执。
 - Sandbox 生命周期采用 Magic 风格的独立 Pod、独立工作区、动态创建、Ready 等待、重建和回收。Paseo daemon 只作为 Sandbox 内的 Harness 调度器，Paseo Agent ID、Timeline 和 daemon API 不进入 Platform 公共合同。
 - SDK 只接收非敏感的 Harness 配置。模型凭据按 Execution 交付给受保护的 Runtime 路径，不写入 Paseo 持久配置、普通事件或日志。
 - M1 主验收覆盖 create、prompt、stream、completion、restart、recovery、原生命令发现与调用、重复提交、跨 Conversation 隔离和凭据隔离。`/compact` 与 `/goal` 按各 Harness 的真实目录和支持状态验收。
 - Shell 和 NetworkPolicy 分别记录探针状态。原生文件和终端工具在所属 Sandbox 的工作区及权限内执行。探针失败时显示不可用，不能伪造为通过，也不阻塞不依赖这些能力的 Harness 主链路。
-- Paseo SDK 路径逐模板通过真实 Web 验收后，退役对应的自研 Driver。原绑定 Driver 只有符合工程 Spec §11.2 的准入条件时才可继续使用。
+- Paseo SDK 路径逐模板通过真实 Web 验收并核实原依赖与在途操作收口后，另行决定是否退役对应的自研 Driver。原绑定 Driver 只有符合工程 Spec §11.2 的准入条件时才可继续使用。
+
+### 受控预览的原生 MCP 入口
+
+[#5811](https://github.com/AgoraIO-Extensions/agent-infra/issues/5811) 沿用
+[ADR-0019](0019-run-standard-mcp-in-protected-runtime-driver.md) 的受保护直连客户端。
+四个模板在同一套 SDK 会话内用固定 stdio 程序转接原生工具请求，使授权、实际发送与持久确认
+继续由 RuntimeHost 内的 Driver 负责。采用内置 OpenCode Provider 的候选与
+[ADR-0025](0025-propose-runtime-host-acp-protected-mcp-bridge.md) 的原 ACP 适配分别验证。
+这项选择要求在实际镜像上证明控制通道隔离，不能从普通对话推断工具可用。
+选择与撤下见[工程 Spec §10.4](../architecture/SPEC-agent-infra-M1-engineering-architecture.md#四模板-paseo-stdio-预览绑定)，
+固定版本和验证范围见 [Runtime HLD §3.1.1](../architecture/HLD-agent-runtime-M1.md#311-paseo-stdio-预览候选)。
 
 ## 备选
 
