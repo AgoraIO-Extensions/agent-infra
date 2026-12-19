@@ -229,7 +229,7 @@ function observe(run, start, delivered) {
 			JSON.stringify(value).replace(ISO, (at) => {
 				const offset = Date.parse(at) - (start - (start % 1000));
 				return Math.abs(offset) <= 600_000
-					? `+${Math.round(offset / 1000)}s`
+					? `+${Math.floor(offset / 1000)}s`
 					: at;
 			}),
 		);
@@ -242,6 +242,13 @@ function observe(run, start, delivered) {
 			delivered.push(relative({ session, key, state, text, at }));
 	}
 	const patrol = join(run.dir, "patrol");
+	const registration = run.blocker("sample-901").eventRegistration;
+	const wakeReceipts = Object.fromEntries(
+		Object.entries(read(join(patrol, "woken.json"), {})).map(([id, at]) => [
+			id.replace(`|${registration}|`, "|<registration>|"),
+			at,
+		]),
+	);
 	return {
 		messages: run.messages.length,
 		// A notice wake-up carries a random token; runs compare without it.
@@ -251,7 +258,7 @@ function observe(run, start, delivered) {
 		),
 		delivered: [...delivered],
 		sent: read(join(patrol, "sent.json"), {}),
-		woken: relative(read(join(patrol, "woken.json"), {})),
+		woken: relative(wakeReceipts),
 		// A takeover request waits out the grace period in
 		// takeover-waiting.json before takeover.json lists it; the three rounds
 		// span two minutes, so it is read from either file.

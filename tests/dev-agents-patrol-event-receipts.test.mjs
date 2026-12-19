@@ -6,8 +6,10 @@ import { patrol } from "../scripts/dev-agents/patrol.mjs";
 import {
 	consumeWake,
 	dropNotices,
+	finishWakeReview,
 	openBlocker,
 	peekNotices,
+	startWakeReview,
 	takeNotices,
 	updateBlocker,
 } from "../scripts/dev-agents/state.mjs";
@@ -125,6 +127,80 @@ test("an unchanged event keeps its check and receipt while a new fact starts a f
 	assert.deepEqual((await run.round(at(2939))).wakes, []);
 	assert.equal((await run.round(at(2940))).wakes.length, 1);
 	assert.match(run.readWake(2941)[0].text, /已收到首批样本，等待第二批/);
+});
+
+test("an owner that records an unchanged event suppresses its receipt follow-up but keeps the fallback", async (t) => {
+	const run = setup(t);
+	const confirm = (session, issue, now) =>
+		openBlocker(KEY, {
+			agent: "main",
+			issue,
+			session,
+			wait: "event",
+			conclusion: "等待样本",
+			dir: run.dir,
+			now: at(now),
+		});
+	run.world.sessions[OTHER] = { mtimeMs: NOW };
+	run.world.issues[5765] = issue(OWNER);
+	run.world.issues[5766] = issue(OTHER);
+	for (const [number, session] of [
+		[5765, OWNER],
+		[5766, OTHER],
+	]) {
+		run.own(0, number, session);
+		confirm(session, number, 0);
+	}
+	await run.round(at(0));
+	const received = run.readWake(1);
+	assert.deepEqual(received[0].issues, [ISSUE, 5765]);
+	startWakeReview(OWNER, "wake-turn", received, { dir: run.dir });
+	confirm(OTHER, 5765, 2);
+	confirm(OWNER, ISSUE, 2);
+	assert.deepEqual(run.read(3, true), []);
+	const stop = finishWakeReview(OWNER, "wake-turn", {
+		dir: run.dir,
+		now: at(3),
+	});
+	assert.match(stop, /#5765/);
+	assert.doesNotMatch(stop, /#5764/);
+	const review = await run.round(at(45));
+	assert.deepEqual(
+		review.eventChecks.map(({ issue, state }) => [issue, state]),
+		[
+			[ISSUE, "reviewed"],
+			[5765, "received"],
+			[5766, "unread"],
+		],
+	);
+	assert.deepEqual(
+		run.read(46).map((notice) => notice.issues),
+		[[5765]],
+	);
+	assert.deepEqual((await run.round(at(120))).wakes, []);
+	assert.deepEqual((await run.round(at(1439))).wakes, []);
+	await run.round(at(1440));
+	assert.deepEqual(
+		run.read(1441).flatMap((notice) => notice.issues),
+		[ISSUE, 5765],
+	);
+});
+
+test("an unchanged owner review withdraws an already queued follow-up before hook receipt", async (t) => {
+	const run = setup(t);
+	await run.round(at(0));
+	run.readWake(1);
+	assert.deepEqual((await run.round(at(31))).wakes, [{ session: OWNER }]);
+	openBlocker(KEY, {
+		agent: "main",
+		issue: ISSUE,
+		session: OWNER,
+		wait: "event",
+		conclusion: "等待样本",
+		dir: run.dir,
+		now: at(32),
+	});
+	assert.deepEqual(run.readWake(33), []);
 });
 
 test("a new event fact due at the old window is delivered without waiting for the daily retry", async (t) => {

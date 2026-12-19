@@ -546,7 +546,7 @@ export function unclassifiedWakeups(
 export const CHECK_REPEAT_HOURS = 24;
 
 function eventReviewText(record, issues, heading) {
-	return `巡检：卡点 ${record.key} ${heading}（自然触发：${String(record.conclusion ?? "").slice(0, 200)}）。本会话负责的 ${issueList(issues)} 在等它。核对已验证的事件和实际在途工作，推进可执行的事项。条件已满足就用 \`state.mjs blocker update ${record.key} resolved --conclusion "<结果>"\` 解除。条件未变且没有具体新触发时，保留原登记，等事件或 24 小时兜底复查。有新证据时更新等待条件，只有明确复查时间或窗口才用 \`--check-at <ISO 时间>\`。`;
+	return `巡检：卡点 ${record.key} ${heading}（自然触发：${String(record.conclusion ?? "").slice(0, 200)}）。本会话负责的 ${issueList(issues)} 在等它。核对已验证的事件和实际在途工作，推进可执行的事项。条件已满足就用 \`state.mjs blocker update ${record.key} resolved --conclusion "<结果>"\` 解除。条件未变且没有具体新触发时，用原卡点、原 Issue 和相同结论重新登记一次，省略复查时间。保留原登记，等事件或 24 小时兜底复查。有新证据时更新等待条件，只有明确复查时间或窗口才用 \`--check-at <ISO 时间>\`。`;
 }
 
 const personReviewReceipt = (key, issue, at, registration) =>
@@ -749,6 +749,7 @@ function eventCheckStatus(
 		Date.parse(claim?.claimedAt ?? "") > Date.parse(check.at)
 	)
 		return "unavailable";
+	if (check.reviewed?.[issue]) return "reviewed";
 	if (check.received?.[issue]) return "received";
 	if (Date.parse(check.expiresAt) <= now.getTime()) return "expired";
 	return check.pending.includes(issue) ? "unread" : "unavailable";
@@ -781,6 +782,9 @@ function eventReviews(blockers, claims, { dir, now, stopped, enabled }) {
 					checkAt: check.checkAt,
 					...(check.received?.[issue]
 						? { receivedAt: check.received[issue] }
+						: {}),
+					...(check.reviewed?.[issue]
+						? { reviewedAt: check.reviewed[issue] }
 						: {}),
 					...(check.remindedIssues?.includes(issue)
 						? { remindedAt: check.remindedAt }
@@ -1844,8 +1848,9 @@ export function wake(
 								deliveryReceiptId(item.session, item.event, issue),
 							)
 						: [item.id];
-			for (const id of ids)
-				woken[id] = now.toISOString().replace(/\.000Z$/, "Z");
+			const at =
+				item.eventCheck || item.personCheck ? now.toISOString() : utcNow(now);
+			for (const id of ids) woken[id] = at;
 			sent.push(item);
 		} else if (outcome !== null)
 			errors.push(`wake ${item.key} → ${item.session}: ${outcome}`);
@@ -3821,6 +3826,7 @@ export function formatReport(report) {
 	const eventStates = {
 		unread: "待收件",
 		received: "已收件，登记仍待处理",
+		reviewed: "已复核，仍在等原条件",
 		resolved: "已解除",
 		rescheduled: "已更新复查时间",
 		changed: "登记已变更",

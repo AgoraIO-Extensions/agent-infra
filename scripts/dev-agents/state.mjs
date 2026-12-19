@@ -1017,6 +1017,13 @@ export function openBlocker(
 				record.waiting.push(waiter);
 			if (!unchangedEvent && !unchangedPerson) Object.assign(record, declared);
 			writeAtomic(path, `${JSON.stringify(record, null, 2)}\n`);
+			if (
+				unchangedEvent &&
+				checkAt === undefined &&
+				waiter &&
+				SESSION_ID.test(session ?? "")
+			)
+				reviewUnchangedEvent(record, waiter, session, { dir, now });
 			return { investigate: false, record: withProductionRegistration(record) };
 		}
 		const next = {
@@ -1583,6 +1590,30 @@ function eventNoticeCurrent(check, issue, session, blocker, owners) {
 	);
 }
 
+// Called under the blocker lock. A repeat registration can confirm only a
+// receipt for this Issue, this owner and the current wait.
+function reviewUnchangedEvent(blocker, issue, session, { dir, now }) {
+	withLock(dir, `notices-${session}`, () => {
+		const owners = readOwners({ dir });
+		const checks = readJson(eventChecksPath(dir, session), []);
+		let changed = false;
+		for (const check of checks) {
+			if (
+				check.key !== blocker.key ||
+				!current(now)(check) ||
+				!check.received?.[issue] ||
+				check.reviewed?.[issue] ||
+				!eventNoticeCurrent(check, issue, session, blocker, owners)
+			)
+				continue;
+			check.reviewed ??= {};
+			check.reviewed[issue] = now.toISOString();
+			changed = true;
+		}
+		if (changed) writeEventChecks(dir, session, checks, now);
+	});
+}
+
 function eventNoticeWithIssues(notice, issues) {
 	const clause = (numbers) =>
 		`本会话负责的 ${numbers.map((issue) => `#${issue}`).join("、")} 在等它`;
@@ -1679,13 +1710,15 @@ function activeInboxNotices(inbox, session, dir, now) {
 		if (!check) return [];
 		const blocker = readJson(blockerPath(dir, check.key), null);
 		const owners = readOwners({ dir });
-		const issues = notice.issues.filter((issue) =>
-			notice.eventTransfer
+		const issues = notice.issues.filter((issue) => {
+			if (notice.state === "event-reminder" && check.reviewed?.[issue])
+				return false;
+			return notice.eventTransfer
 				? eventCheckSchedule(blocker)?.registration === check.registration &&
-					blocker.waiting?.includes(issue) &&
-					owners[issue]?.session === session
-				: eventNoticeCurrent(check, issue, session, blocker, owners),
-		);
+						blocker.waiting?.includes(issue) &&
+						owners[issue]?.session === session
+				: eventNoticeCurrent(check, issue, session, blocker, owners);
+		});
 		return issues.length > 0 ? [eventNoticeWithIssues(notice, issues)] : [];
 	});
 }
@@ -1835,7 +1868,9 @@ export function writeEventCheckNotice(
 					if (
 						row.remindedAt ||
 						!current(now)(row) ||
-						!issues.every((issue) => row.received?.[issue])
+						!issues.every(
+							(issue) => row.received?.[issue] && !row.reviewed?.[issue],
+						)
 					)
 						return false;
 					row.remindedAt = now.toISOString();
@@ -2872,7 +2907,11 @@ export function startWakeReview(
 			issues[issue].notices.push({
 				expiresAt: deliveryIssueExpiry(notice, issue),
 				...(check && {
-					check: { key: check.key, registration: check.registration },
+					check: {
+						id: check.id,
+						key: check.key,
+						registration: check.registration,
+					},
 				}),
 			});
 		}
@@ -2901,6 +2940,7 @@ export function finishWakeReview(
 	if (!review || repeated) return "";
 	const owners = readOwners({ dir });
 	const blockers = listBlockers({ dir });
+	const checks = readJson(eventChecksPath(dir, session), []);
 	const pending = Object.entries(review.issues)
 		.filter(([issue, receipt]) => {
 			const claim = owners[issue];
@@ -2916,6 +2956,11 @@ export function finishWakeReview(
 				return false;
 			return receipt.notices.filter(current(now)).some(({ check }) => {
 				if (!check) return true;
+				if (
+					check.id &&
+					checks.some((row) => row.id === check.id && row.reviewed?.[issue])
+				)
+					return false;
 				const blocker = blockers.find((record) => record.key === check.key);
 				return (
 					eventCheckSchedule(blocker)?.registration === check.registration &&
