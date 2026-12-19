@@ -124,7 +124,7 @@ export async function confirmHistoricalOrdinaryReadbacks(
 			}
 		} else {
 			const challenge = challenges.get(submission.challenge);
-			assert(submission.kind === "redeem" && challenge?.scope === submission.scopeId &&
+			assert(submission.kind === "redeem" && challenge && challenge.scope === submission.scopeId &&
 				challenge.pod === submission.pod && challenge.purpose === submission.purpose &&
 				(decision.challenge === submission.challenge || wrongReplica && decision.challenge === undefined) &&
 				ordered(challenge.issued, submission.sentAt) &&
