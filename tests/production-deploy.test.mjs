@@ -15423,6 +15423,7 @@ fi
 			if (drift === "none") {
 				assert.equal(status, 0, receipt.error);
 				assert(receipt.secretBaseline?.readbackVerified);
+				assert.deepEqual(h.verifyReads(), ["capacity"]);
 				const alias = join(
 					h.root,
 					"temp/deploy-executor/helm/agent-infra/.secrets/prod/config/api/key",
