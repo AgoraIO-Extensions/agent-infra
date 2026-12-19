@@ -90,6 +90,37 @@ implementer/merger subagent、无人值守修复或自动合并的通用 skill �
 命令成功只表示发送请求已被接受。会话接收不代表手机已读。
 没有可用命令或发送失败时，保留待办并在当前对话说明原因，恢复后沿同一方式发送。
 
+### 安装个人通知入口
+
+源码入口是 `scripts/dev-agents/orca-notify`。Node.js 版本见仓库根目录的 `.node-version`。
+巡检使用受限 PATH 时，入口依次查找 PATH 和 Homebrew 的系统安装位置。Node.js 安装在其他位置时，
+在调用环境把 `ORCA_NOTIFY_NODE` 设为该可执行文件的绝对路径。
+
+将原收件绑定记入本机状态目录的 `orca-mobile/receiver.json`。目录和文件权限使用 `0700`
+和 `0600`。默认状态目录为 `~/.local/state/dev-agents/agent-infra/`。以下值均为虚构示例，
+配置只保存在本机。
+
+```json
+{
+  "thread": "11111111-1111-4111-8111-111111111111",
+  "chatId": "22222222-2222-4222-8222-222222222222",
+  "workspaceId": "33333333-3333-4333-8333-333333333333::/example/orca-worktree"
+}
+```
+
+`thread` 是原 Codex 线程 ID，`chatId` 是原 Orca 聊天 ID，`workspaceId` 是同一聊天绑定的
+本机 Git worktree 完整 ID。沿用现有状态目录、收件箱、唤醒标记和 `orca-mobile/action-receipts.json`。
+待核历史回执留在原处，只有来源再次提交时才处理当前内容。
+
+切换前，从稳定 checkout 运行 `scripts/dev-agents/orca-notify --check`。该检查只读，
+用退出码和路由说明当前配置是否可用。它只显示设备配对数量和推送注册数量。推送注册只能说明设备的
+注册状态，会话受理也只能说明本机已经接收。手机阅读状态由用户在手机上查看。
+
+已有入口时，将其原文件或符号链接原样保存在同一目录的 `orca-notify.previous`，保留符号链接的
+原目标。然后将 `~/.local/bin/orca-notify` 指向稳定 checkout 的 `scripts/dev-agents/orca-notify`，
+用同一个 `--check` 回读安装结果。回退时用保存的入口替换该链接，再对恢复的入口运行 `--check`。
+保留收件配置及既有状态目录供之后切换。整个切换和回退只使用只读检查验证收件绑定。
+
 ## Codex hooks
 
 Codex 只从受信任的主仓库根目录加载项目级 `.codex/hooks.json`，不读取 worktree 中的副本（2026-12-02
