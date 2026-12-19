@@ -5,7 +5,7 @@ description: 推进一个 Issue 或一张地图到合入、部署与验收，或
 
 # 交付
 
-每个 Issue 只由一个仓库主会话负责派单。派单前按
+每个未关闭的 Issue 只由一个仓库主会话负责交付派单。派单前按
 [工作流 Spec §5.3](../../../docs/architecture/SPEC-ai-native-development-workflow.md#53-issue-认领与交接)
 回读 GitHub 有效认领并核对 `state.mjs owner`。两处均指向本会话时才可派出仓库角色。角色边界见
 AGENTS.md「Codex Agents」，地图、决策票和交付票的含义见 [术语表](../../../GLOSSARY.md)。
@@ -15,6 +15,8 @@ GitHub 是 Issue 状态、原生依赖与在途 PR 的唯一事实源。`state.m
 - **续跑**：compact 后或新会话从第 1 步重新执行。通知、复查、角色交回、失败、完成和卡点解除都按「本轮如何继续」回读并接续。
 - **设置**：`/deliver setup` 按 [SETUP.md](SETUP.md) 为本机启用巡检定时任务与 hooks，不执行下面的步骤。
 - **Daily 验收**：`/deliver daily` 和 `/deliver daily setup` 按 [DAILY.md](DAILY.md) 执行，不执行下面的步骤。
+  已关闭 Issue 的待验现场 AC 由 Daily 主会话按
+  [工作流 Spec §10.2](../../../docs/architecture/SPEC-ai-native-development-workflow.md#102-现场-ac-签收与版本回归)派单验证。
 - 交付票在代码合入且非现场 AC 有证据后关闭。未验的现场 AC 交 Daily，依赖可随 Issue 关闭推进。
 - **本机 Orca 主会话**在第 3 步认领回读后，按 [Orca 工作区](ORCA.md) 显示入口、子项、PR 和进展。
 
