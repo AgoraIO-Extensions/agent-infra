@@ -89,16 +89,16 @@ export function bootstrapRegistryPull(
 }
 
 export function bootstrapPreviewRegistrySecret(
-	target: { namespace: string; release: string; name: string },
+	{ namespace, release, name }: { namespace: string; release: string; name: string },
 	documents: Document[],
 	kube: Kubectl,
 ) {
-	const secret = renderedSecret(documents, target.name);
-	validateSecret(secret, target.namespace);
-	ensureOwnedSecret(target, kube, () => {
+	const secret = renderedSecret(documents, name);
+	validateSecret(secret, namespace);
+	ensureOwnedSecret({ namespace, release, name }, kube, () => {
 		const annotations = secret.metadata.annotations ?? {};
-		assert((annotations[releaseName] === undefined || annotations[releaseName] === target.release) &&
-			(annotations[releaseNamespace] === undefined || annotations[releaseNamespace] === target.namespace), invalid);
+		assert((annotations[releaseName] === undefined || annotations[releaseName] === release) &&
+			(annotations[releaseNamespace] === undefined || annotations[releaseNamespace] === namespace), invalid);
 		return secret;
 	});
 }

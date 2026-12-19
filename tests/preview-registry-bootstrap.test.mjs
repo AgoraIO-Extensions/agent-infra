@@ -95,6 +95,19 @@ test("each configured preview slot reads its own declared pull Secret", () => {
 	}
 });
 
+test("preview ownership stays in the selected slot even if the target contains a history namespace", () => {
+	const targetWithHistory = {
+		...target,
+		helmHistoryNamespace: "other-history",
+	};
+	const calls = [];
+	bootstrapPreviewRegistryPull(targetWithHistory, [document], (args) => {
+		calls.push(args[0]);
+		return owned;
+	});
+	assert.deepEqual(calls, ["get"]);
+});
+
 test("preview passes a failed Kubernetes read to its existing deployment error handler", () => {
 	const failure = Object.assign(new Error("kubectl get failed"), {
 		stderr: "synthetic command output",
