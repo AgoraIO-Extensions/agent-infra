@@ -202,7 +202,7 @@ export function harness(world = {}) {
 			return existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : [];
 		},
 		// A session's unread notices taken once, as its hooks inject them.
-		read: (session) => takeNotices(session, { dir }),
+		read: (session, now) => takeNotices(session, { dir, now }),
 		// The content-free wake-ups queued for a session.
 		wakes: (session) =>
 			codex.queued.filter(

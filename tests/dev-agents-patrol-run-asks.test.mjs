@@ -422,7 +422,7 @@ async function roundAt(run, now) {
 	return {
 		user: run.messages.splice(0).flatMap(items).sort(),
 		owner: run
-			.read(OWNER)
+			.read(OWNER, now)
 			.filter((item) => item.key.startsWith("check-"))
 			.map((item) => item.text)
 			.sort(),

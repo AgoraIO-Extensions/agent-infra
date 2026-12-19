@@ -155,6 +155,42 @@ test("a new event fact due at the old window is delivered without waiting for th
 	assert.match(run.readWake(3)[0].text, /已收到首批样本，等待第二批/);
 });
 
+test("repeating the same fractional review time preserves its registration and delivery", async (t) => {
+	const run = setup(t);
+	const timestamp = (minute) => new Date(at(minute).getTime() + 321);
+	const schedule = (now, check, time = timestamp(check).toISOString()) =>
+		openBlocker(KEY, {
+			agent: "main",
+			issue: ISSUE,
+			wait: "event",
+			conclusion: "等待样本",
+			checkAt: time,
+			dir: run.dir,
+			now: at(now),
+		});
+	schedule(0, 1);
+	await run.round(timestamp(1));
+	const [first] = run.notices(OWNER);
+	for (const minute of [2, 3, 4]) {
+		const sameTimeInBeijing = new Date(timestamp(1).getTime() + 8 * HOUR)
+			.toISOString()
+			.replace("Z", "+08:00");
+		schedule(
+			minute,
+			1,
+			minute === 3 ? sameTimeInBeijing : timestamp(1).toISOString(),
+		);
+		await run.round(at(minute));
+		assert.deepEqual(run.notices(OWNER), [first]);
+	}
+	schedule(5, 6);
+	const before = await run.round(at(6));
+	assert.equal(before.delivery.notices.length, 0);
+	await run.round(timestamp(6));
+	const [fresh] = run.readWake(7);
+	assert.notEqual(fresh.eventCheckId, first.eventCheckId);
+});
+
 test("adding another Issue preserves the first Issue's unread review without replaying a received review", async (t) => {
 	for (const received of [false, true]) {
 		await t.test(received ? "received" : "unread", async (t) => {

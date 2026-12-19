@@ -769,6 +769,10 @@ export function validCheckAt(text) {
 	);
 }
 
+// Keep fractional schedules and the established whole-second representation.
+const checkTime = (value) =>
+	new Date(value).toISOString().replace(/\.000Z$/, "Z");
+
 const CHECK_AT_HELP =
 	"带时区的 ISO 8601 时间，例如 2026-12-09T02:00:00Z 或 2026-12-09T10:00:00+08:00";
 const WAIT_HELP = `--wait ${WAIT_CONDITIONS.join("|")}（pr 只指本仓库的 PR，其他仓库的 PR 用 event；event 用 --conclusion 写明在等什么，可加 --check-at <带时区的 ISO 时间>）`;
@@ -923,21 +927,12 @@ export function openBlocker(
 				status: "waiting",
 				updatedAt: utcNow(now),
 				...(conclusion ? { conclusion } : {}),
-				...(condition.kind === "event"
-					? {
-							checkAt: utcNow(
-								checkAt === undefined
-									? new Date(now.getTime() + CHECK_HOURS * 3_600_000)
-									: new Date(checkAt),
-							),
-						}
-					: condition.kind === "person"
-						? {
-								checkAt:
-									checkAt === undefined ? null : utcNow(new Date(checkAt)),
-								checkAtExplicit: checkAt !== undefined,
-							}
-						: {}),
+				...(condition.kind === "event" && {
+					checkAt:
+						checkAt === undefined
+							? utcNow(new Date(now.getTime() + CHECK_HOURS * 3_600_000))
+							: checkTime(checkAt),
+				}),
 			}
 		: {};
 	return withLock(dir, `blocker-${key}`, () => {
@@ -968,16 +963,23 @@ export function openBlocker(
 				sameAsk && task.deadline === undefined
 					? (previous.deadline ?? null)
 					: askDeadline(task, now);
+			const reviewAt = checkAt === undefined ? null : checkTime(checkAt);
+			const reviewChanged =
+				!sameAsk ||
+				(reviewAt !== null &&
+					Date.parse(reviewAt) !== Date.parse(record.checkAt));
+			const deadlineChanged =
+				!sameAsk || deadline !== (previous.deadline ?? null);
 			declared.ask = { ...task, deadline };
-			if (sameAsk && checkAt === undefined) {
-				delete declared.checkAt;
-				delete declared.checkAtExplicit;
+			if (reviewChanged) {
+				declared.checkAt = reviewAt;
+				declared.checkAtExplicit = reviewAt !== null;
+				declared.reviewRegistration = randomUUID();
 			}
+			if (deadlineChanged) declared.deadlineRegistration = randomUUID();
 			unchangedPerson =
-				sameAsk &&
-				deadline === (previous.deadline ?? null) &&
-				(checkAt === undefined ||
-					Date.parse(record.checkAt) === Date.parse(checkAt)) &&
+				!reviewChanged &&
+				!deadlineChanged &&
 				(!conclusion || record.conclusion === conclusion);
 		}
 		const waiter = issue ? blockerIssue(issue) : null;
@@ -1464,7 +1466,7 @@ export function validAsk(ask) {
 					deadline:
 						ask.deadline === null || ask.deadline === "none"
 							? null
-							: utcNow(new Date(ask.deadline)),
+							: checkTime(ask.deadline),
 				}),
 	};
 }
@@ -1483,7 +1485,40 @@ const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/;
 export function personReviewAt(record) {
 	// Older records used the same field for explicit and default times.
 	// Honor a stored time once because its origin cannot be recovered.
-	return validCheckAt(record.checkAt) ? record.checkAt : null;
+	return validCheckAt(record?.checkAt) ? record.checkAt : null;
+}
+
+export function personCheckSchedule(record, now) {
+	if (record?.wait?.kind !== "person" || record.status === "resolved")
+		return null;
+	const ask = validAsk(record.ask);
+	if (!ask) return null;
+	if (
+		ask.who === "user" &&
+		ask.reversible &&
+		now.getTime() >= Date.parse(ask.deadline)
+	)
+		return {
+			kind: "deadline",
+			at: ask.deadline,
+			registration: record.deadlineRegistration ?? null,
+		};
+	const at = personReviewAt(record);
+	if (!at || now.getTime() < Date.parse(at)) return null;
+	return {
+		kind: "review",
+		at,
+		registration: record.reviewRegistration ?? null,
+	};
+}
+
+export function personCheckText(key, ask, check, session, owned) {
+	const issues = owned.map((issue) => `#${issue}`).join("、");
+	if (check.kind === "review")
+		return `巡检：卡点 ${key} 到了复查时间（人工事项：${ask.action}）。本会话负责的 ${issues} 在等它。核对实际答复或交付，仍在等就保留登记，依答复或有效的答复期限继续。`;
+	const recommendation = ask.recommend.replace(/。$/, "");
+	const answer = `按推荐默认执行：${ask.recommend}`.replaceAll("'", "'\\''");
+	return `巡检：人工事项 ${key}（${ask.action}）已到答复期限，按推荐执行：${recommendation}（答复期限 ${ask.deadline}）。本会话负责的 ${issues} 在等它；巡检同时告诉用户已按推荐执行、回复可否决。执行后用 \`node scripts/dev-agents/state.mjs answer ${key} '${answer}' --from ${session}\` 记下，并当轮写进 ${issues} 正文的「已定 / 不做」一节，标明用户可以否决。`;
 }
 
 export function eventCheckSchedule(record) {
@@ -1572,6 +1607,48 @@ export function readPatrolHumanOccurrences(dir) {
 	return readJson(patrolHumanOccurrencesPath(dir), {}) ?? {};
 }
 
+// Person notices are valid only for the current trigger and current owners.
+function currentPersonNotice(notice, session, dir, now) {
+	const key = notice.key.slice("check-".length);
+	const blocker = readJson(blockerPath(dir, key), null);
+	const check = personCheckSchedule(blocker, now);
+	if (!check) return null;
+	let recorded = notice.personCheck;
+	if (
+		!recorded &&
+		!blocker.reviewRegistration &&
+		!blocker.deadlineRegistration &&
+		Date.parse(blocker.updatedAt ?? blocker.claimedAt) <= Date.parse(notice.at)
+	) {
+		// Legacy notices lack trigger metadata. Reconstruct it from the
+		// unchanged registration and delivery time, never from the message.
+		recorded = personCheckSchedule(blocker, new Date(notice.at));
+	}
+	if (
+		check.kind !== recorded?.kind ||
+		check.at !== recorded.at ||
+		check.registration !== recorded.registration
+	)
+		return null;
+	const owners = readOwners({ dir });
+	const issues = notice.issues.filter(
+		(issue) =>
+			blocker.waiting?.includes(issue) && owners[issue]?.session === session,
+	);
+	if (!issues.length) return null;
+	return {
+		...notice,
+		personCheck: check,
+		issues,
+		text: personCheckText(key, validAsk(blocker.ask), check, session, issues),
+	};
+}
+
+const isPersonNotice = (notice) =>
+	notice.state === "check" &&
+	notice.key.startsWith("check-human-") &&
+	Array.isArray(notice.issues);
+
 // The inbox keeps transferred checks tied to their original schedule.
 // Only checks written directly to this session can record its receipt.
 function activeInboxNotices(inbox, session, dir, now) {
@@ -1590,6 +1667,10 @@ function activeInboxNotices(inbox, session, dir, now) {
 		if (notice.key.startsWith(DELIVERY_NOTICE_PREFIX)) {
 			const issues = liveDeliveryIssues(notice, now);
 			return issues.length ? [deliveryNoticeWithIssues(notice, issues)] : [];
+		}
+		if (isPersonNotice(notice)) {
+			const live = currentPersonNotice(notice, session, dir, now);
+			return live ? [live] : [];
 		}
 		if (!notice.eventCheckId && !notice.eventTransfer) return [notice];
 		const check =
@@ -1646,9 +1727,9 @@ function appendNotice(inbox, notice, now) {
 	inbox.notices.push(notice);
 }
 
-// Different Issues can become due in different rounds for the same event.
+// Different Issues can become due in different rounds for the same wait.
 // Keep the unread portion of earlier reviews with its own receipt and expiry.
-function appendEventReview(inbox, notice, now) {
+function appendCheckNotice(inbox, notice, now) {
 	inbox.notices = inbox.notices.filter(current(now)).flatMap((item) => {
 		if (item.key !== notice.key) return [item];
 		const remaining = (item.issues ?? []).filter(
@@ -1663,7 +1744,7 @@ function appendEventReview(inbox, notice, now) {
 // A newer notice for the same key replaces an unread one.
 export function addNotice(
 	session,
-	{ key, state, text, expiresAt, issues, patrolOccurrence },
+	{ key, state, text, expiresAt, issues, patrolOccurrence, personCheck },
 	{ dir = stateDir(), now = new Date(), replaceUnread = false } = {},
 ) {
 	assertRedacted(text);
@@ -1681,7 +1762,10 @@ export function addNotice(
 			)
 		)
 			return null;
-		appendNotice(
+		const append = isPersonNotice({ key, state, issues })
+			? appendCheckNotice
+			: appendNotice;
+		append(
 			inbox,
 			{
 				key,
@@ -1691,12 +1775,25 @@ export function addNotice(
 				...(expiresAt ? { expiresAt } : {}),
 				...(issues?.length ? { issues } : {}),
 				...(patrolOccurrence ? { patrolOccurrence } : {}),
+				...(personCheck ? { personCheck } : {}),
 			},
 			now,
 		);
 		writeAtomic(path, `${JSON.stringify(inbox.notices, null, 2)}\n`);
 		return inbox.notices.length;
 	});
+}
+
+export function writePersonCheckNotice(session, notice, { dir, now }) {
+	const key = notice.key.slice("check-".length);
+	return withLock(dir, "owners", () =>
+		withLock(dir, `blocker-${key}`, () => {
+			const live = currentPersonNotice(notice, session, dir, now);
+			if (!live) return [];
+			addNotice(session, live, { dir, now });
+			return live.issues;
+		}),
+	);
 }
 
 // Reserve the tracking record before publishing its notice, under the same
@@ -1744,7 +1841,7 @@ export function writeEventCheckNotice(
 					row.remindedAt = now.toISOString();
 					row.remindedIssues = issues;
 				} else inbox.eventChecks.push(row);
-				const append = followUp ? appendNotice : appendEventReview;
+				const append = followUp ? appendNotice : appendCheckNotice;
 				append(
 					inbox,
 					{
@@ -2006,6 +2103,20 @@ export function moveNotices(
 						handed.add(item);
 					continue;
 				}
+				if (isPersonNotice(item)) {
+					const scoped = issues
+						? eventNoticeWithIssues(
+								item,
+								item.issues.filter((issue) => issues.includes(issue)),
+							)
+						: item;
+					const live = currentPersonNotice(scoped, session, dir, now);
+					if (live) {
+						addNotice(session, live, { dir, now });
+						handed.add(item);
+					}
+					continue;
+				}
 				const { key, state, text, expiresAt } = item;
 				if (key.startsWith(DELIVERY_NOTICE_PREFIX)) {
 					const currentOwners = readOwners({ dir });
@@ -2045,10 +2156,11 @@ export function moveNotices(
 				)
 			: [];
 		const remaining = kept.map((item) => {
-			if (!handed.has(item) || !item.key.startsWith(DELIVERY_NOTICE_PREFIX))
-				return item;
+			if (!handed.has(item)) return item;
 			const waiting = item.issues.filter((issue) => !issues.includes(issue));
-			return deliveryNoticeWithIssues(item, waiting);
+			if (item.key.startsWith(DELIVERY_NOTICE_PREFIX))
+				return deliveryNoticeWithIssues(item, waiting);
+			return isPersonNotice(item) ? eventNoticeWithIssues(item, waiting) : item;
 		});
 		for (const check of inbox.eventChecks) {
 			for (const issue of check.issues)
