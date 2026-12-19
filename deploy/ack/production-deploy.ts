@@ -11,7 +11,7 @@ import { exportSnapshot, pack, parseStatus, preflightCapacityInputSha256, profil
 import { createPreflightAttemptStore, measurementAttemptLimit, measurementTupleKey, preflightResultByteLimit, productionMeasurementAuthorizationRevision, type MeasurementTuple, type RecoveryPreflightStore } from "./preflight-attempts.ts";
 import { readRecoveryPreflightStore, recoveryResultPatch, verifyPreparedRecoveryResults, verifyRecoveryMeasurementChanges, verifyRecoveryResultCommit } from "./production-baseline-preflight.ts";
 import { deploymentRepositoryHistory } from "./deployment-repository-history.ts";
-import { deployDiff, deployPendingDiff } from "./deploy-diff.ts";
+import { deployDiff, deployPendingDiff, deployReadyGate } from "./deploy-diff.ts";
 import { deployStatus } from "./deploy-status.ts";
 import { readVerifyManifest, verifyWorkerReadback } from "./deploy-verify.ts";
 import type { CachePreparationReceipt } from "./production-image-cache.ts";
@@ -3125,12 +3125,12 @@ function requireOrdinaryReadback(context: Context, available: boolean): void {
 		throw new DeployError("DEPLOY_ORDINARY_READBACK_UNAVAILABLE", "this executor has no scoped ordinary deployment readback");
 }
 
-function gate(context: Context, pending = false, standalonePending = false): string[] {
+function gate(context: Context, pending = false, formal = false): string[] {
 	startStage(context, "gate");
 	const scoped = !!context.env.AGENT_INFRA_ORDINARY_READBACK_ENTRY;
 	requireOrdinaryReadback(context, scoped || (context.selectedRevision === 0 && !!context.env.AGENT_INFRA_ORDINARY_READBACK_VERIFY_ENTRY));
 	const file = join(context.work, "gate.json");
-	if (standalonePending) productionDiff(context, file);
+	if (formal) productionRead(context, { output: file, pending });
 	else required(context, "gate", ["gate", ...(pending ? ["--preflight-pending"] : []), "--output", file]);
 	const result = JSON.parse(readFileSync(file, "utf8"));
 	if (scoped && result.ordinaryReadback !== 1)
@@ -3143,8 +3143,8 @@ function gate(context: Context, pending = false, standalonePending = false): str
 	return failClosedReasons(reasons, summary);
 }
 
-function deployApprovalReasons(context: Context, pending: boolean): string[] {
-	const reasons = gate(context, pending);
+function deployApprovalReasons(context: Context, pending: boolean, ordinaryReads: boolean): string[] {
+	const reasons = gate(context, pending, ordinaryReads && context.selectedProductionRenderer);
 	if (context.inputs.sdkWritePhase) reasons.push(`sdk-session-write-${context.inputs.sdkWritePhase}`);
 	return reasons;
 }
@@ -3672,15 +3672,16 @@ async function requireBaselineConfirmation(context: Context, plan?: Receipt) {
 	}
 }
 
-/** Formal standalone diff, including its read-only pending gate. */
-function productionDiff(context: Context, pendingGateOutput?: string): string {
-	const stepName = pendingGateOutput ? "gate" : "diff";
+/** Formal production diff and gate, using the selected and verified render inputs. */
+function productionRead(context: Context, gate?: { output: string; pending: boolean }): string {
+	const stepName = gate ? "gate" : "diff";
+	const checksImages = !gate || gate.pending;
 	startStage(context, stepName);
 	requireSelectedProductionConsumer(context);
 	const root = realpathSync(join(context.helm, "agent-infra"));
 	const work = realpathSync(context.work);
 	const lane = context.lane!;
-	const staged = stageSelectedProductionValues(context, root, pendingGateOutput !== undefined);
+	const staged = stageSelectedProductionValues(context, root, gate?.pending ?? false);
 	const started = Date.now();
 	let output = "";
 	console.log(`Running ${stepName}`);
@@ -3708,8 +3709,9 @@ function productionDiff(context: Context, pendingGateOutput?: string): string {
 		const temporary = mkdtempSync(join(work, "agent-infra-deploy."));
 		let artifact: number | undefined;
 		try {
-			if (pendingGateOutput && context.artifactEnvironment &&
-				(env.AGENT_INFRA_ORDINARY_READBACK_ENTRY || env.AGENT_INFRA_NETWORK_MOUNTS_COMMAND))
+			if (context.artifactEnvironment &&
+				((gate && env.AGENT_INFRA_ORDINARY_READBACK_ENTRY) ||
+					((gate || context.inputs.command === "deploy") && env.AGENT_INFRA_NETWORK_MOUNTS_COMMAND)))
 				artifact = openArtifactEnvironment(context.work, context.artifactEnvironment);
 			const run = (command: string, args: string[], display: "stdout" | "stderr" | "none" = "stderr",
 				options: { env?: NodeJS.ProcessEnv; artifact?: number } = {}) => {
@@ -3765,12 +3767,29 @@ function productionDiff(context: Context, pendingGateOutput?: string): string {
 				checkStandardTemplateRegistry: manifest => script("standard-template-registry-gate.mjs", "prod", manifest, kubeconfig),
 				checkImageRegistry: manifest => script("image-registry.mjs", "--env", "prod", "--rendered", manifest, "--output", imageCheck),
 			};
-			const result = pendingGateOutput ? deployPendingDiff(target, {
+			const gateReads: Parameters<typeof deployReadyGate>[1] = {
 				...reads,
-				pendingValues: layers => {
-					if (!env.AGENT_INFRA_PRODUCTION_PENDING_RENDER) return "disabled";
-					const selection = run("node", [env.AGENT_INFRA_PRODUCTION_PENDING_RENDER, ...layers]);
-					return selection.status === 0 ? selection.stdout.replace(/\n+$/u, "") : undefined;
+				checkPublication: manifest => {
+					const location = ["-n", lane.helmHistoryNamespace];
+					const installed = run("helm", ["--kubeconfig", kubeconfig, "list", ...location,
+						"--all", "--filter", `^${lane.release}$`, "--short"]);
+					if (installed.status !== 0) return installed.status;
+					const current = installed.stdout.replace(/\n+$/u, "")
+						? run("helm", ["--kubeconfig", kubeconfig, "get", "values", lane.release, ...location, "-o", "json"])
+						: { status: 0, stdout: "null\n" };
+					if (current.status !== 0) return current.status;
+					const currentValues = join(temporary, "current-values.json");
+					writeFileSync(currentValues, current.stdout, { mode: 0o600, flag: "wx" });
+					const planner = join(chart, "../template-publication-deploy.ts");
+					if (!existsSync(planner)) return 2;
+					const plan = run("node", [planner, currentValues, join(temporary, "values.json"), "deploy", manifest]);
+					if (plan.status !== 0) return plan.status;
+					const publication = plan.stdout.replace(/\n+$/u, "");
+					if (publication === "[]") return 0;
+					const transport = join(chart, "../template-publication-run.ts");
+					if (!existsSync(transport)) return 2;
+					return run("node", [transport, "check", kubeconfig, lane.helmHistoryNamespace,
+						publication, manifest], "stdout").status === 0 ? 0 : 2;
 				},
 				stageAtomicManifest: manifest => {
 					const path = join(temporary, "atomic.yaml");
@@ -3789,8 +3808,16 @@ function productionDiff(context: Context, pendingGateOutput?: string): string {
 					}).status === 0;
 				},
 				readGate: manifest => run("node", [join(root, "scripts/deploy-gate.mjs"), "--env", "prod",
-					"--rendered", manifest, "--preflight-pending", "--output", pendingGateOutput], "stdout", { artifact }).status,
-			}) : deployDiff(target, reads);
+					"--rendered", manifest, ...(gate?.pending ? ["--preflight-pending"] : []), "--output", gate!.output], "stdout", { artifact }).status,
+			};
+			const result = !gate ? deployDiff(target, reads) : gate.pending ? deployPendingDiff(target, {
+				...gateReads,
+				pendingValues: layers => {
+					if (!env.AGENT_INFRA_PRODUCTION_PENDING_RENDER) return "disabled";
+					const selection = run("node", [env.AGENT_INFRA_PRODUCTION_PENDING_RENDER, ...layers]);
+					return selection.status === 0 ? selection.stdout.replace(/\n+$/u, "") : undefined;
+				},
+			}) : deployReadyGate(target, gateReads);
 
 			if (result.exitCode === 0) {
 				staged.confirm();
@@ -3798,15 +3825,17 @@ function productionDiff(context: Context, pendingGateOutput?: string): string {
 			}
 			const images = existsSync(imageCheck) ? imageSummary(JSON.parse(readFileSync(imageCheck, "utf8"))) : undefined;
 			if (images) context.receipt.images = images;
-			else delete context.receipt.images;
+			else if (checksImages) delete context.receipt.images;
 			if (result.message) output += `\n${result.message}\n`;
 			recordStep(context, stepName, result.exitCode, started, result.errorCode ?? output);
-			if (result.exitCode !== 0 && images && !images.passed && images.counts.missing)
+			if (result.exitCode !== 0 && checksImages && images && !images.passed && images.counts.missing)
 				throw new DeployError("DEPLOY_IMAGE_REGISTRY_MISSING", `${images.counts.missing} rendered digest(s) are missing from the internal registry; mirror them first`);
 			if (result.exitCode !== 0) throw new DeployError("DEPLOY_STEP_FAILED", `${stepName} failed; see the command output Secret`);
-			if (!images?.passed || images.checked === 0)
-				throw new DeployError("DEPLOY_IMAGE_CHECK_REQUIRED", "a successful internal registry check is required");
-			offlineCheck(context, "registry");
+			if (checksImages) {
+				if (!images?.passed || images.checked === 0)
+					throw new DeployError("DEPLOY_IMAGE_CHECK_REQUIRED", "a successful internal registry check is required");
+				offlineCheck(context, "registry");
+			}
 			return output;
 		} finally {
 			if (artifact !== undefined) closeSync(artifact);
@@ -3814,7 +3843,10 @@ function productionDiff(context: Context, pendingGateOutput?: string): string {
 		}
 	} finally {
 		staged.cleanup();
-		appendFileSync(context.log, `\n$ standalone production diff${pendingGateOutput ? " pending gate" : ""}\n${output}`);
+		const standalone = context.inputs.command === "diff";
+		const label = standalone ? `standalone production diff${gate ? " pending gate" : ""}` :
+			`production deploy ${stepName}${gate?.pending ? " pending" : ""}`;
+		appendFileSync(context.log, `\n$ ${label}\n${output}`);
 	}
 }
 
@@ -3850,7 +3882,7 @@ async function plan(context: Context): Promise<void> {
 			await prepareDeploySessionRecovery(context, preflight!.manifest, preflight?.ready ? preflight.snapshot : undefined);
 		offlineCheck(context, "preflight-results");
 		if (preflight?.ready) {
-			const diff = context.selectedProductionRenderer ? productionDiff(context) : required(context, "diff", ["diff"]);
+			const diff = context.selectedProductionRenderer ? productionRead(context) : required(context, "diff", ["diff"]);
 			context.receipt.changes = diffChanges(diff);
 			offlineCheck(context, "diff");
 		} else {
@@ -3924,7 +3956,8 @@ async function plan(context: Context): Promise<void> {
 		startStage(context, "recovery evidence");
 		const history = await historyReceiptVerifier(context, preflight!.manifest);
 		const sessionRecovery = await prepareDeploySessionRecovery(context, preflight!.manifest, preflight?.ready ? preflight.snapshot : undefined);
-		reasons = deployApprovalReasons(context, !preflight?.ready);
+		const ordinaryReads = !history && !sessionRecovery && !context.inputs.baselineConfirmation;
+		reasons = deployApprovalReasons(context, !preflight?.ready, ordinaryReads);
 		if (preflight?.ready) {
 			if (history || sessionRecovery) {
 				const full = captureProductionDiff(context);
@@ -3933,7 +3966,9 @@ async function plan(context: Context): Promise<void> {
 				sessionRecovery?.verify(full.rendered, preflight.snapshot());
 				context.receipt.changes = diffChanges(full.output);
 			} else {
-				context.receipt.changes = diffChanges(required(context, "diff", ["diff"]));
+				const output = ordinaryReads && context.selectedProductionRenderer
+					? productionRead(context) : required(context, "diff", ["diff"]);
+				context.receipt.changes = diffChanges(output);
 			}
 			offlineCheck(context, "diff");
 		}
@@ -3993,6 +4028,7 @@ async function apply(context: Context): Promise<void> {
 		preflightAdoption: "not-started", historyReceipt: "not-started", measurement: "not-started",
 	};
 	let sessionRecovery: Awaited<ReturnType<typeof prepareDeploySessionRecovery>>;
+	let ordinaryReads = false;
 	let cache: Awaited<ReturnType<typeof prepareProductionImageCaches>> | undefined;
 	let consumedBaseline: BaselineObject | undefined;
 	let confirmedSnapshot: BaselineSnapshot | undefined;
@@ -4001,7 +4037,7 @@ async function apply(context: Context): Promise<void> {
 		startStage(context, "approval");
 		requireSelectedProductionWriteInputs(context);
 		if (command === "deploy") prepareRelease(context, context.lane!);
-		const currentReasons = command === "deploy" ? deployApprovalReasons(context, pending) : publicationRollback(context);
+		const currentReasons = command === "deploy" ? deployApprovalReasons(context, pending, ordinaryReads) : publicationRollback(context);
 		if (context.inputs.baselineConfirmation) currentReasons.push(baselineApproval);
 		startStage(context, "approval");
 		sessionRecovery?.confirm();
@@ -4074,6 +4110,7 @@ async function apply(context: Context): Promise<void> {
 			startStage(context, "recovery evidence");
 			const history = await historyReceiptVerifier(context, preflight.manifest);
 			sessionRecovery = await prepareDeploySessionRecovery(context, preflight.manifest, preflight.ready ? preflight.snapshot : undefined);
+			ordinaryReads = !history && !sessionRecovery && !context.inputs.baselineConfirmation;
 			if (context.inputs.baselineConfirmation) {
 				if (!verifiedPlan?.baselinePlan) throw planMoved();
 				preflight.verifyPreparedResults(verifiedPlan.baselinePlan.snapshot.results);
@@ -4101,7 +4138,9 @@ async function apply(context: Context): Promise<void> {
 					fullManifest = full.rendered;
 					context.receipt.changes = diffChanges(full.output);
 				} else {
-					context.receipt.changes = diffChanges(required(context, "diff", ["diff"]));
+					const output = ordinaryReads && context.selectedProductionRenderer
+					? productionRead(context) : required(context, "diff", ["diff"]);
+				context.receipt.changes = diffChanges(output);
 				}
 			};
 			startStage(context, "Secret baseline");
