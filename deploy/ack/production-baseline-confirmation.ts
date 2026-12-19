@@ -8,8 +8,8 @@ import { inClusterKubernetesServer, kubernetesOidcToken, kubernetesRunnerCaFile 
 import { confirmHistoricalOrdinaryReadbacks, receiverTime, type HistoricalGateBounds } from "./historical-ordinary-readback-records.ts";
 import { measurementAdoptionIsFresh, productionMeasurementAuthorizationRevision, productionMeasurementPrincipal } from "./preflight-attempts.ts";
 import type { AuditEvent, AuditTarget } from "./production-baseline-audit.ts";
-import { confirmAcceptanceEffects, observeAcceptanceAudit } from "./production-baseline-acceptance.ts";
-import { verifyStagingHistoryChange, type StagingHistoryRecords } from "./production-baseline-staging-history.ts";
+import { affectsProtectedDeploymentLog, confirmAcceptanceEffects, observeAcceptanceAudit } from "./production-baseline-acceptance.ts";
+import { stagingWorkloadMutation, verifyStagingHistoryChange, type StagingHistoryRecords } from "./production-baseline-staging-history.ts";
 import type { ProductionAdoption } from "./production-adoption.ts";
 import type { Receipt } from "./production-deploy.ts";
 import type { previewArtifactReader } from "../release/preview-artifact.ts";
@@ -567,6 +567,17 @@ export function proveHistoricalBaseline(events: AuditEvent[], snapshot: Baseline
 		staged.set(event.auditID, records);
 	}
 	assert(!stagingRecords || staged.size === stagingRecords.length, "unattributed staging history evidence");
+	if (staged.size) {
+		const records = [...staged.values()];
+		const plan = JSON.parse(records[0]!.planFile);
+		const expected = plan.actions.filter((action: { action: string }) => action.action !== "keep")
+			.map((action: { revision: number }) => action.revision).sort((a: number, b: number) => a - b);
+		assert(records.every(record => record.planFile === records[0]!.planFile) &&
+			isDeepStrictEqual(records.map(record => record.revision).sort((a, b) => a - b), expected),
+			"staging history operation set does not match the approved plan");
+		assert(!relevant.some(event => unsettledOrAfterAnchor(event) && plan.objects.some((object: Parameters<typeof stagingWorkloadMutation>[1]) =>
+			stagingWorkloadMutation(event, object))), "staging workload ownership continuity is unproven");
+	}
 	assert(!relevant.some(event => event.verb === "deletecollection" &&
 		new URL(event.requestURI, inClusterKubernetesServer).pathname === `/api/v1/namespaces/${snapshot.historyNamespace}/secrets` &&
 		Date.parse(event.requestReceivedTimestamp) >= Date.parse(successfulRunStart)), "Helm history collections may have been removed");
@@ -643,9 +654,16 @@ export function proveHistoricalBaseline(events: AuditEvent[], snapshot: Baseline
 	const afterAnchor = (event: AuditEvent) => Date.parse(event.requestReceivedTimestamp) > Date.parse(successfulRunEnd);
 	const ownDiagnostics = (event: AuditEvent) => ["agent-infra-deploy-logs", "agent-infra-deployer"].some(namespace => {
 		const name = event.objectRef?.name;
-		return !!name && /^deploy-log-[1-9][0-9]*-[1-9][0-9]*-(?:apply|plan)$/u.test(name) &&
-			sameObject(event, namespace, name);
+		const [, run, attempt] = /^deploy-log-([1-9][0-9]*)-([1-9][0-9]*)-(?:apply|plan)$/u.exec(name ?? "") ?? [];
+		return !!name && !!run && !!attempt &&
+			event.verb === "patch" && isDeepStrictEqual(new URL(event.requestURI, inClusterKubernetesServer).searchParams.getAll("fieldManager"), ["deploy-executor"]) &&
+			sameObject(event, namespace, name) && (oldResultReads.some(original => original.auditID === event.auditID) ||
+				isDeepStrictEqual(event.user.extra?.["agent-infra.agora.io/github-run-id"], [run]) &&
+				isDeepStrictEqual(event.user.extra?.["agent-infra.agora.io/github-run-attempt"], [attempt]));
 	});
+	assert(!relevant.some(event => unsettledOrAfterAnchor(event) && affectsProtectedDeploymentLog(event) &&
+		(!productionActor(event) || !ownDiagnostics(terminals.get(event.auditID) ?? event))),
+		"protected log changed outside its original write");
 	assert(relevant.every(event => !afterAnchor(event) || !productionActor(event) ||
 		event.auditID === consumed || ownDiagnostics(event)), "unexplained production-side mutation after the anchor");
 	assert(!relevant.some(event => requestMayAffectObject(event, terminals.get(event.auditID), "agent-infra-deployer", "production-secret-baseline") &&

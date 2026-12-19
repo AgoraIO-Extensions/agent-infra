@@ -118,10 +118,15 @@ function acceptanceRecords(archives, installationId, namespaceUid) {
 							parent: ids(template).request,
 							...binding(template),
 							startedAt: at(2.1),
-							completedAt: at(4),
-							terminal: source === "worker" ? "cleaned" : "rolled-back",
+							completedAt: "2026-12-17T05:10:00.000Z",
+							terminal:
+								source === "worker" ||
+								(source === "platform-db" && passed.includes(template))
+									? "cleaned"
+									: "rolled-back",
 							...(source === "worker" && {
 								result: passed.includes(template) ? "passed" : "failed",
+								...(passed.includes(template) && { resultObservedAt: at(4) }),
 							}),
 							children: [],
 						})),

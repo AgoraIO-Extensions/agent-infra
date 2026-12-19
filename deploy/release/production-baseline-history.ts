@@ -77,7 +77,7 @@ function originalAttempt(expected: Expected, listed: any, api: Api, reader: Read
 	for (const [record, terminalUpdate] of [[listed, listEnd], [run, attemptEnd]] as const) {
 		assert(record?.run_attempt === 1 && record.status === "completed" && record.conclusion === outcome &&
 			record.run_started_at === start && record.updated_at === terminalUpdate &&
-			record.display_title === run.display_title, "historical attempt drift");
+			record.display_title === run.display_title && record.head_sha === run.head_sha, "historical attempt drift");
 	}
 	const jobs = inspectJobs(run, api);
 	const expectedPlan = applyId || outcome === "success" ? "success" : "failure";
@@ -222,7 +222,7 @@ export function readBaselineHistory(
 		assert(readOnlyCommands.has(command), "additional production attempt can affect the historical baseline");
 		const actual = inspectRun(api(`actions/runs/${run.id}/attempts/1`), run.id, command);
 		assert(run.run_attempt === 1 && actual.status === "completed" && run.status === actual.status &&
-			actual.conclusion === run.conclusion && actual.run_started_at === run.run_started_at &&
+			actual.conclusion === run.conclusion && actual.head_sha === run.head_sha && actual.run_started_at === run.run_started_at &&
 			actual.updated_at === run.updated_at, "additional production read attempt changed");
 		const jobs = inspectJobs(actual, api);
 		const read = jobs.find(job => job.name === "Plan");

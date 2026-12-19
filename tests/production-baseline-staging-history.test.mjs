@@ -89,7 +89,7 @@ test("#5785 approved staging 161 delete, 170 update and 176 create bind their ow
 			const object = {
 				namespace: source,
 				name: "agent-infra-api",
-				resource: "deployments",
+				resource: "deployments.apps",
 			};
 			const workload = {
 				resource: object.resource,
@@ -207,9 +207,9 @@ test("#5785 approved staging 161 delete, 170 update and 176 create bind their ow
 				requestObject: input.audit.requestObject,
 				responseObject: input.audit.responseObject,
 			});
-			const prove = (records, event = native) =>
+			const prove = (records, event = native, extra = []) =>
 				proveHistoricalBaseline(
-					[...evidence(), event],
+					[...evidence(), event, ...extra],
 					snapshot,
 					sources,
 					gateBounds,
@@ -223,6 +223,28 @@ test("#5785 approved staging 161 delete, 170 update and 176 create bind their ow
 				// Use the same verifier with an approved digest for the synthetic plan.
 				Object.assign(stagingRefreshApproval, approved);
 				assert.match(prove(input), /^[a-f0-9]{64}$/u);
+				const changed = audit(
+					79325066018,
+					"owner-away",
+					"agent-infra-api",
+					source,
+					"2026-12-15T05:08:01Z",
+					{ verb: "patch" },
+				);
+				changed.requestURI =
+					"/apis/apps/v1/namespaces/agent-infra/deployments/agent-infra-api";
+				changed.user = { username: input.authorization.actor };
+				changed.objectRef = undefined;
+				const restored = {
+					...changed,
+					auditID: "owner-restored",
+					requestReceivedTimestamp: "2026-12-15T05:08:02Z",
+					stageTimestamp: "2026-12-15T05:08:02Z",
+				};
+				assert.throws(
+					() => prove(input, native, [changed, restored]),
+					/staging workload ownership continuity/u,
+				);
 				const replaced = structuredClone(input);
 				replaced.audit.objectRef.resourceVersion = "999";
 				assert.throws(
@@ -242,6 +264,30 @@ test("#5785 approved staging 161 delete, 170 update and 176 create bind their ow
 						}),
 					/staging history/u,
 				);
+				const multiActionPlan = structuredClone(plan);
+				multiActionPlan.actions.push({
+					...multiActionPlan.actions[0],
+				revision: revision === 176 ? 175 : 169,
+				});
+				const multiActionFile = JSON.stringify(multiActionPlan) + "\n";
+				const multiActionDigest = hash(JSON.stringify(multiActionPlan));
+				Object.assign(stagingRefreshApproval, {
+					plan: multiActionDigest,
+					file: hash(multiActionFile),
+				});
+				assert.throws(
+					() =>
+						prove({
+							...input,
+							planFile: multiActionFile,
+							authorization: {
+								...input.authorization,
+								planSha256: multiActionDigest,
+							},
+						}),
+					/staging history operation set/u,
+				);
+				Object.assign(stagingRefreshApproval, approved);
 				if (revision === 176)
 					assert.throws(
 						() =>

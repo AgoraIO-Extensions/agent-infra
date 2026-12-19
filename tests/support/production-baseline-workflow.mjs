@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { parseProductionBaselineAuditEvent } from "../../deploy/ack/production-baseline-audit.ts";
 import {
 	baselineDigest,
 	baselineObject,
@@ -1214,6 +1215,41 @@ if (postClaimDrift) {
 				observation.events.find(
 					(event) => event.auditID === "event-acceptance-49956852088-list",
 				).requestURI += "&limit=1&continue=previous";
+			const save = observation.events.find(
+				(event) => event.auditID === "event-acceptance-49956852088-save",
+			);
+			const list = observation.events.find(
+				(event) => event.auditID === "event-acceptance-49956852088-list",
+			);
+			if (postClaimDrift === "acceptance-filtered-log-list")
+				list.requestURI += "&fieldSelector=metadata.name%3Dunrelated";
+			if (postClaimDrift === "acceptance-untagged-protected-delete")
+				observation.events.push({
+					...save,
+					auditID: "unattributed-protected-delete",
+					verb: "delete",
+					requestURI: save.requestURI
+						.split("?")[0]
+						.replace("49956852088", "49956852087"),
+					objectRef: undefined,
+					objectResponse: undefined,
+					user: { username: save.user.username },
+				});
+			if (
+				postClaimDrift === "acceptance-log-inventory-after-claim" &&
+				claimed()
+			) {
+				const raw = structuredClone(list);
+				raw.responseObject.items.push({
+					metadata: {
+						name: "deploy-log-49956852087-1-plan",
+						namespace: "agent-infra-deploy-logs",
+						uid: "aaac0000-0000-4000-8000-000000000005",
+						resourceVersion: "204",
+					},
+				});
+				Object.assign(list, parseProductionBaselineAuditEvent(raw));
+			}
 			return observation;
 		},
 		readRedemptions() {
@@ -1266,6 +1302,36 @@ if (postClaimDrift) {
 			}
 			if (postClaimDrift === "acceptance-claim-after-plan")
 				row.requests[0].completedAt = "2026-12-17T02:23:52Z";
+			if (postClaimDrift === "acceptance-success-after-plan") {
+				const worker = previous.operations.find(
+					(operation) =>
+						operation.source === "worker" && operation.result === "passed",
+				);
+				Object.assign(worker, {
+					startedAt: "2026-12-17T05:00:00.000Z",
+					resultObservedAt: "2026-12-17T05:00:00.500Z",
+					completedAt: "2026-12-17T05:00:01.000Z",
+				});
+			}
+			if (postClaimDrift === "acceptance-missing-worker-observation")
+				delete previous.operations.find(
+					(operation) =>
+						operation.source === "worker" && operation.result === "passed",
+				).resultObservedAt;
+			if (postClaimDrift === "acceptance-success-without-transaction")
+				row.operations.find(
+					(operation) =>
+						operation.source === "platform-db" &&
+						operation.template === "claude",
+				).terminal = "rejected";
+			if (postClaimDrift === "acceptance-principal-stop-after-save") {
+				const boundary = records.acceptance[1].principalBoundary;
+				Object.assign(boundary.requests[0], {
+					startedAt: "2026-12-15T04:24:24Z",
+					completedAt: "2026-12-15T04:24:25Z",
+				});
+				boundary.command.completedAt = "2026-12-15T04:24:26Z";
+			}
 			return records;
 		},
 	});
@@ -1273,7 +1339,7 @@ if (postClaimDrift) {
 		applyAction,
 		postClaimDrift === "late-migration"
 			? /Job creation/u
-			: /changed after (?:consumption|initial confirmation)|native production Plan|production original artifact|independent post-Plan production Verify|audit source changed|consumption audit unavailable|downstream operation|protected log changed|audit identity conflicts|observed subjects or templates|template request coverage|closed terminal outcome|unexplained protected mutation/u,
+			: /changed after (?:consumption|initial confirmation)|native production Plan|production original artifact|independent post-Plan production Verify|audit source changed|consumption audit unavailable|downstream operation|protected log changed|audit identity conflicts|observed subjects or templates|template request coverage|closed terminal outcome|unexplained protected mutation|principal stop|unattributed protected log/u,
 	);
 	const stoppedBeforeClaim = [
 		"acceptance-before-claim",
@@ -1286,6 +1352,12 @@ if (postClaimDrift) {
 		"acceptance-claim-after-plan",
 		"acceptance-log-dry-run",
 		"acceptance-log-page",
+		"acceptance-success-after-plan",
+		"acceptance-missing-worker-observation",
+		"acceptance-success-without-transaction",
+		"acceptance-principal-stop-after-save",
+		"acceptance-filtered-log-list",
+		"acceptance-untagged-protected-delete",
 	].includes(postClaimDrift);
 	assert.equal(
 		apply.baselineConsumption?.state,

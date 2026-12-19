@@ -7,6 +7,7 @@ const namespace = "agent-infra-helm-history";
 const authority = "agent-infra";
 const releaseName = "sh.helm.release.v1.agent-infra.v";
 const uidPattern = /^[0-9a-f-]{36}$/u;
+type StagingWorkload = { resource: string; namespace?: string; name: string };
 
 export const stagingRefreshApproval = {
 	plan: "1cf8ca0418ee4886b4edfdb1dde78d7a778acb6eb5fcf7ee4582aa3c2259d209",
@@ -97,4 +98,27 @@ export function verifyStagingHistoryChange(input: StagingHistoryRecords, sourceU
 		staged.payloadSha256 === action.desired.payloadSha256 && staged.status === action.status &&
 		(operation === "create" ? !stagedBefore : staged.uid === action.previous.uid && staged.resourceVersion !== action.previous.resourceVersion),
 		"staging history committed payload unproven");
+}
+
+export function stagingWorkloadMutation(event: { verb: string; requestURI: string; objectRef?: {
+	resource: string; namespace?: string; name?: string; apiGroup?: string; subresource?: string;
+} }, workload: StagingWorkload) {
+	const pathname = decodeURIComponent(new URL(event.requestURI, "https://kubernetes.default.svc").pathname);
+	const route = /^\/(?:api\/v1|apis\/([^/]+)\/[^/]+)\/(?:namespaces\/([^/]+)\/)?([^/]+)(?:\/([^/]+)(?:\/([^/]+))?)?\/?$/u.exec(pathname);
+	const reference = event.objectRef;
+	const [resource, ...group] = workload.resource.split(".");
+	const namespace = workload.namespace || undefined;
+	const apiGroup = group.join(".");
+	const exactRef = reference?.resource === resource && (reference.namespace || undefined) === namespace &&
+		(!reference.apiGroup || reference.apiGroup === apiGroup);
+	const exactRoute = route?.[3] === resource && (route[1] ?? "") === apiGroup && route[2] === namespace;
+	// A status subresource with a consistent URI cannot change Helm ownership.
+	if (exactRoute && route[4] === workload.name && route[5] === "status" &&
+		(!exactRef || !reference?.subresource || reference.subresource === "status")) return false;
+	if (exactRef && reference?.name === workload.name) return true;
+	if (exactRoute && route[4] === workload.name) return route[5] !== "status";
+	if (event.verb === "create" && exactRoute && !route[4])
+		return !exactRef || !reference?.name || reference.name === workload.name;
+	return event.verb === "deletecollection" && route?.[3] === resource && (route[1] ?? "") === apiGroup &&
+		(!route[2] || route[2] === namespace) && !route[4];
 }

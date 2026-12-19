@@ -114,6 +114,13 @@ test("a successful consumption stops before deployment when the native evidence 
 		"acceptance-claim-after-plan",
 		"acceptance-log-dry-run",
 		"acceptance-log-page",
+		"acceptance-success-after-plan",
+		"acceptance-missing-worker-observation",
+		"acceptance-principal-stop-after-save",
+		"acceptance-filtered-log-list",
+		"acceptance-untagged-protected-delete",
+		"acceptance-log-inventory-after-claim",
+		"acceptance-success-without-transaction",
 	]) {
 		await t.test(change, (check) => runProtectedConfirmation(check, change));
 	}
@@ -505,37 +512,43 @@ test("production queue preserves the executor in its actual GitHub --jq projecti
 		acceptance,
 	);
 	const originalApi = fixture.api;
-	for (const sha of [undefined, "b".repeat(40)]) {
-		const result = await readProductionRelease(
-			"a".repeat(40),
-			String(verify),
-			undefined,
-			{
-				api(path, flags) {
-					if (path.includes("actions/workflows/deploy-production.yml/runs")) {
-						const page = originalApi(path)[0];
-						return [
-							JSON.parse(
-								execFileSync("jq", ["-r", flags[flags.indexOf("--jq") + 1]], {
-									input: JSON.stringify({
-										...page,
-										workflow_runs: page.workflow_runs.map((run) =>
-											run.id === acceptance ? { ...run, head_sha: sha } : run,
-										),
+	for (const runId of [...fixture.runs.keys()].filter((id) => id !== verify)) {
+		for (const sha of [undefined, "b".repeat(40)]) {
+			const result = await readProductionRelease(
+				"a".repeat(40),
+				String(verify),
+				undefined,
+				{
+					api(path, flags) {
+						if (path.includes("actions/workflows/deploy-production.yml/runs")) {
+							const page = originalApi(path)[0];
+							return [
+								JSON.parse(
+									execFileSync("jq", ["-r", flags[flags.indexOf("--jq") + 1]], {
+										input: JSON.stringify({
+											...page,
+											workflow_runs: page.workflow_runs.map((run) =>
+												run.id === runId ? { ...run, head_sha: sha } : run,
+											),
+										}),
+										encoding: "utf8",
 									}),
-									encoding: "utf8",
-								}),
-							),
-						];
-					}
-					return api(path, flags);
+								),
+							];
+						}
+						return api(path, flags);
+					},
+					artifacts: fixture.artifacts,
+					logs: fixture.logs,
+					blockers: () => [],
 				},
-				artifacts: fixture.artifacts,
-				logs: fixture.logs,
-				blockers: () => [],
-			},
-		);
-		assert.equal(result.action, "investigate");
-		assert.equal(result.baselineConfirmation, undefined);
+			);
+			assert.equal(result.action, "investigate");
+			assert.equal(
+				result.baselineConfirmation,
+				undefined,
+				`run ${runId} / ${sha ?? "missing SHA"}`,
+			);
+		}
 	}
 });

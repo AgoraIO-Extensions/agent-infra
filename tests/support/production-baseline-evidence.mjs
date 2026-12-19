@@ -295,8 +295,10 @@ const evidence = () =>
 				list.responseObject = {
 					kind: "SecretList",
 					metadata: { resourceVersion: "200" },
-					items: [],
+					items: [{ metadata: save.objectResponse }],
 				};
+				list.logListInventory =
+					parseProductionBaselineAuditEvent(list).logListInventory;
 				const fallback = audit(
 					run,
 					`acceptance-${run}-list-fallback`,
@@ -309,7 +311,9 @@ const evidence = () =>
 					"/api/v1/namespaces/agent-infra-deployer/secrets?labelSelector=agent-infra.agora.io%2Fdeploy-log%3Dtrue";
 				delete fallback.objectRef.name;
 				fallback.logListExhausted = true;
-				fallback.responseObject = list.responseObject;
+				fallback.responseObject = { ...list.responseObject, items: [] };
+				fallback.logListInventory =
+					parseProductionBaselineAuditEvent(fallback).logListInventory;
 				return [save, list, fallback];
 			}),
 		)

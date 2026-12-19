@@ -28,6 +28,7 @@ export type AuditEvent = {
 	resultBytes?: string;
 	stagingHistory?: { preconditions?: { uid: string; resourceVersion: string }; releaseSha256?: string };
 	logListExhausted?: boolean;
+	logListInventory?: { resourceVersion: string; objects: Array<[string, string, string]> };
 	authorization?: { decision: string; reason: string };
 	resultData?: { content: string; unrelated: string; archives: string[];
 		ledger: ReturnType<typeof historicalMeasurementAttempts> };
@@ -127,7 +128,7 @@ export function parseProductionBaselineAuditEvent(row: any): AuditEvent {
 			isStagingHistory && ["create", "update"].includes(record.verb) || isLogList)
 		? decode(record.responseObject) : undefined;
 	const metadata = response?.metadata;
-	const objectResponse = metadata && {
+	const objectResponse = !isLogList && metadata && {
 		name: metadata.name, namespace: metadata.namespace,
 		uid: metadata.uid, resourceVersion: metadata.resourceVersion,
 		apiVersion: response.apiVersion, kind: response.kind,
@@ -206,7 +207,22 @@ export function parseProductionBaselineAuditEvent(row: any): AuditEvent {
 	const logListExhausted = isLogList && Array.isArray(response?.items) &&
 		["SecretList", "PartialObjectMetadataList"].includes(response.kind) &&
 		typeof response.metadata?.resourceVersion === "string" && response.metadata.resourceVersion &&
-		!response.metadata.continue;
+		(response.metadata.continue === undefined || response.metadata.continue === "") &&
+		(response.metadata.remainingItemCount === undefined || response.metadata.remainingItemCount === 0);
+	let logListInventory: AuditEvent["logListInventory"];
+	if (logListExhausted) {
+		const objects: Array<[string, string, string]> = [];
+		for (const item of response.items) {
+			const { name, namespace, uid, resourceVersion } = item?.metadata ?? {};
+			if (namespace !== objectRef.namespace || ![name, uid, resourceVersion].every(value => typeof value === "string" && value)) break;
+			objects.push([name, uid, resourceVersion]);
+		}
+		if (objects.length === response.items.length &&
+			new Set(objects.map(([name]) => name)).size === objects.length &&
+			new Set(objects.map(([, uid]) => uid)).size === objects.length)
+			logListInventory = { resourceVersion: response.metadata.resourceVersion,
+				objects: objects.sort(([left], [right]) => left.localeCompare(right)) };
+	}
 	const annotations = isStagingHistory ? decode(record.annotations) : undefined;
 	const decision = annotations?.["authorization.k8s.io/decision"];
 	const reason = annotations?.["authorization.k8s.io/reason"];
@@ -219,6 +235,7 @@ export function parseProductionBaselineAuditEvent(row: any): AuditEvent {
 		responseStatus: decode(record.responseStatus), objectRef, installationId, ...(objectResponse && { objectResponse }), ...(resultPublication && { resultPublication }), ...(measurementLedger && { measurementLedger }),
 		...(resultBytes && { resultBytes }), ...(resultData && { resultData }), ...(stagingHistory && { stagingHistory }),
 		...(logListExhausted && { logListExhausted: true }),
+		...(logListInventory && { logListInventory }),
 		...(authorization && { authorization }),
 	};
 	assert(typeof value.auditID === "string" && value.auditID && typeof value.stage === "string" &&
