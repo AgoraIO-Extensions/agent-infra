@@ -13970,6 +13970,12 @@ test("#5443 a deploy or diff Plan lists the offline checks it completed", (t) =>
 		t.after(h.cleanup);
 		assert.equal(h.run("plan", input), 0, h.receipt().error);
 		assert.deepEqual(h.receipt().offlineChecks, expected);
+		if (input.DEPLOY_COMMAND === "diff") {
+			const privateCommand = options.preflightReady === false ? "gate" : "diff";
+			assert.ok(
+				h.calls().some((call) => call.startsWith(`deploy.sh prod ${privateCommand}`)),
+			);
+		}
 		assert.ok(
 			h.summary().includes(`| Offline checks | ${expected.join(", ")} |\n`),
 		);
@@ -14396,17 +14402,7 @@ function productionImageCacheFixture() {
 	return { values: adopted, baseline: baseline.stdout, inventory, candidate };
 }
 
-test("#5045 production Plan passes the public selected render to cache and preflight", (t) => {
-	const h = harness({
-		liveVersion: "v1.2.3",
-		appSource: { productionRenderer: true },
-	});
-	t.after(h.cleanup);
-	const app = join(h.root, "app-source-fixture/deploy/ack/chart");
-	assert.match(
-		readFileSync(join(app, "Chart.yaml"), "utf8"),
-		/production-values-renderer/u,
-	);
+function configureSelectedProductionRender(h) {
 	const privateRoot = join(h.root, "fixture/agent-infra");
 	const lanePath = join(privateRoot, "environments/prod/lane.json");
 	writeFileSync(
@@ -14431,6 +14427,216 @@ test("#5045 production Plan passes the public selected render to cache and prefl
 		join(privateRoot, "values-prod.yaml"),
 		JSON.stringify(productionChartValues()),
 	);
+	return privateRoot;
+}
+
+test("#5067 ready standalone diff uses the pinned reads and keeps raw output in the protected log", (t) => {
+	for (const [identity, history] of [
+		["", "agent-infra"],
+		["service-account", dedicatedHistory],
+	]) {
+		const h = harness({
+			liveVersion: "v1.2.3",
+			appSource: { productionRenderer: true },
+			helmHistoryNamespace: history,
+			logStorage: true,
+		});
+		t.after(h.cleanup);
+		const privateRoot = configureSelectedProductionRender(h);
+		const entry = join(privateRoot, "deploy.sh");
+		const events = join(h.root, "formal-diff-events");
+		const uidRead = join(h.root, "diff-uid-read");
+		const canary = "synthetic-diff-private.fixture.invalid";
+		const inject = (path, source) => {
+			writeFileSync(
+				path,
+				readFileSync(path, "utf8").replace(
+					"#!/usr/bin/env bash\n",
+					`#!/usr/bin/env bash\n${source}\n`,
+				),
+			);
+		};
+		inject(
+			entry,
+			`# agent-infra-production-values-contract: 1 verified-copy
+if [[ "$2" == diff ]]; then echo private-diff-called >> ${JSON.stringify(events)}; exit 97; fi`,
+		);
+		inject(
+			join(h.root, "bin", "kubectl"),
+			`
+if [[ "$DEPLOY_COMMAND" == diff && "$1" == --kubeconfig ]]; then
+  [[ "$2" == "$KUBECONFIG" ]] || exit 98
+  if [[ "$*" == *"get namespace kube-system"* ]]; then
+    if [[ -f ${JSON.stringify(uidRead)} ]]; then
+      actual=$(node -p 'require("node:fs").readFileSync(process.env.KUBECONFIG,"utf8")' | node -pe 'JSON.parse(require("node:fs").readFileSync(0, "utf8")).users[0].user.as ?? "direct-oidc"')
+      echo "formal UID $actual" >> ${JSON.stringify(events)}
+      if [[ "$DIFF_TEST_FAILURE" == uid ]]; then
+        printf 'test-cluster'; echo '${canary}' >&2; exit 7
+      fi
+    else
+      touch ${JSON.stringify(uidRead)}
+    fi
+  elif [[ "$*" == *"get namespace agent-infra -o json" ]]; then
+    echo namespace >> ${JSON.stringify(events)}
+  fi
+fi`,
+		);
+		inject(
+			join(h.root, "bin", "helm"),
+			`
+if [[ "$DEPLOY_COMMAND" == diff && "$1" == --kubeconfig ]]; then
+  [[ "$2" == "$KUBECONFIG" ]] || exit 98
+  case "$3" in
+    history) echo history >> ${JSON.stringify(events)}; shift 2 ;;
+    plugin)
+      echo list >> ${JSON.stringify(events)}
+      if [[ "$DIFF_TEST_FAILURE" == list-empty ]]; then exit 7; fi
+      printf 'NAME\\tVERSION\\ndiff\\t1\\n'
+      if [[ "$DIFF_TEST_FAILURE" == list-diff ]]; then exit 7; fi
+      exit 0 ;;
+    diff)
+      printf '%s\\n' 'agent-infra, agent-infra-api, Deployment (apps) has changed:' '${canary}'
+      echo plugin >> ${JSON.stringify(events)}
+      exit 2 ;;
+    upgrade) echo unexpected-fallback >> ${JSON.stringify(events)}; exit 99 ;;
+  esac
+fi`,
+		);
+		const scripts = join(privateRoot, "scripts");
+		const trace = `import { appendFileSync, writeFileSync } from "node:fs";
+const event = value => appendFileSync(${JSON.stringify(events)}, value + "\\n");`;
+		writeFileSync(
+			join(scripts, "standard-template-registry-gate.mjs"),
+			`${trace}
+if (process.argv[3].endsWith("/rendered.yaml")) {
+  if (process.env.ACTIONS_RUNTIME_TOKEN || process.env.ACTIONS_RUNTIME_URL || process.env.ACTIONS_RESULTS_URL) process.exit(6);
+  event("registry admission");
+}`,
+		);
+		writeFileSync(
+			join(scripts, "template-placement.mjs"),
+			`${trace}
+if (process.argv[3] !== "agent-infra") process.exit(9);
+event("placement");`,
+		);
+		writeFileSync(
+			join(scripts, "image-registry.mjs"),
+			`${trace}
+if (process.argv[4] !== "--rendered" || !process.argv[5].endsWith("/rendered.yaml") || process.argv[6] !== "--output") process.exit(9);
+writeFileSync(process.argv[7], ${JSON.stringify(JSON.stringify(imageCheck(false)))});
+event("image check");`,
+		);
+		const scoped = join(h.baseline, "release-config", defaultSourceSha, "api");
+		mkdirSync(scoped, { recursive: true });
+		writeFileSync(join(scoped, "template-validation-codex.json"), "{}");
+
+		for (const failure of ["uid", "list-empty", "list-diff", ""]) {
+			writeFileSync(events, "");
+			rmSync(uidRead, { force: true });
+			assert.equal(
+				h.run("plan", {
+					DEPLOY_COMMAND: "diff",
+					DIFF_TEST_FAILURE: failure,
+					PRODUCTION_DEPLOY_IDENTITY: identity,
+					EXPECT_HISTORY_NAMESPACE: history,
+					KUBECONFIG: "/untrusted",
+					ACTIONS_RESULTS_URL: "https://fixture.invalid",
+					ACTIONS_RUNTIME_URL: "https://fixture.invalid",
+					ACTIONS_RUNTIME_TOKEN: "synthetic-artifact-token",
+				}),
+				failure ? 1 : 0,
+				h.stderr(),
+			);
+			const full = h.receipt();
+			assert.ok(
+				["import", "reuse"].includes(full.preflight),
+				JSON.stringify(full),
+			);
+			assert.deepEqual(h.calls(), []);
+			const reader = identity
+				? "system:serviceaccount:agent-infra-deployer:production-deployer"
+				: "direct-oidc";
+			assert.deepEqual(readFileSync(events, "utf8").trimEnd().split("\n"), [
+				"namespace",
+				`formal UID ${reader}`,
+				...(failure === "uid"
+					? []
+					: [
+							...(identity ? ["history"] : []),
+							"namespace",
+							"placement",
+							"registry admission",
+							"image check",
+							"list",
+							...(failure ? [] : ["plugin"]),
+						]),
+			]);
+			assert.deepEqual(
+				full.steps.find(({ name }) => name === "diff")?.errorCodes,
+				failure === "uid"
+					? ["DEPLOY_DIFF_CLUSTER_UNVERIFIED"]
+					: failure
+						? ["DEPLOY_DIFF_PLUGIN_LIST_FAILED"]
+						: [],
+			);
+			assert.equal(full.offlineChecks.includes("diff"), !failure);
+			assert.deepEqual(
+				full.changes,
+				failure ? undefined : ["Deployment/agent-infra-api changed"],
+			);
+			assert.equal(full.images?.passed, failure === "uid" ? undefined : true);
+			assert.doesNotMatch(
+				statusPublicOutput(h),
+				/synthetic-diff-private|synthetic-artifact-token|test-cluster|registry\.invalid/u,
+			);
+			if (!failure) {
+				const protectedOutput = gunzipSync(
+					Buffer.from(h.logSecret().data["output.log.gz"], "base64"),
+				).toString();
+				assert.ok(protectedOutput.includes(canary));
+			}
+			assert.doesNotMatch(
+				h.kubeCalls(),
+				/patch secret production-|create .*pod|apply .*production-/u,
+			);
+		}
+		if (!identity) {
+			const preflight = join(scripts, "template-preflight.mjs");
+			const status = readFileSync(preflight, "utf8");
+			assert.match(status, /console\.log\(JSON\.stringify\(status\)\)/u);
+			writeFileSync(
+				preflight,
+				status.replace(
+					"console.log(JSON.stringify(status));",
+					"status.retained = false; console.log(JSON.stringify(status));",
+				),
+			);
+			writeFileSync(events, "");
+			rmSync(uidRead, { force: true });
+			assert.equal(h.run("plan", { DEPLOY_COMMAND: "diff" }), 0, h.stderr());
+			assert.equal(h.receipt().preflight, "required");
+			assert.equal(h.receipt().offlineChecks.includes("diff"), false);
+			assert.match(
+				h.calls().at(-1),
+				/^deploy\.sh prod gate --preflight-pending(?: |$)/u,
+			);
+			assert.equal(readFileSync(events, "utf8"), "namespace\n");
+		}
+	}
+});
+
+test("#5045 production Plan passes the public selected render to cache and preflight", (t) => {
+	const h = harness({
+		liveVersion: "v1.2.3",
+		appSource: { productionRenderer: true },
+	});
+	t.after(h.cleanup);
+	const app = join(h.root, "app-source-fixture/deploy/ack/chart");
+	assert.match(
+		readFileSync(join(app, "Chart.yaml"), "utf8"),
+		/production-values-renderer/u,
+	);
+	const privateRoot = configureSelectedProductionRender(h);
 	const rendered = join(h.root, "selected-registry-manifest");
 	const deploy = join(privateRoot, "deploy.sh");
 	const original = readFileSync(deploy, "utf8");
