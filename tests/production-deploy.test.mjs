@@ -638,6 +638,7 @@ function harness({
 	statusCluster = { kubeSystemUid: "test-cluster" },
 	ordinaryReadback = false,
 	adoptionReadback = false,
+	verifyInstallation = false,
 	baselineFixture = false,
 	installed = true,
 	contract = true,
@@ -780,15 +781,16 @@ function harness({
 	const baseline = join(fixture, "agent-infra/.secrets/prod");
 	mkdirSync(join(baseline, "material"), { recursive: true });
 	writeFileSync(join(baseline, "material/key"), syntheticSecret);
-	writeFileSync(
-		join(baseline, "material/installation.json"),
-		JSON.stringify({
-			installationId: appSource.productionRenderer
-				? "33333333-3333-4333-8333-333333333333"
-				: "fixture",
-			namespaceUid: "11111111-1111-4111-8111-111111111111",
-		}),
-	);
+	if (verifyInstallation)
+		writeFileSync(
+			join(baseline, "material/installation.json"),
+			JSON.stringify({
+				installationId: appSource.productionRenderer
+					? "33333333-3333-4333-8333-333333333333"
+					: "fixture",
+				namespaceUid: "11111111-1111-4111-8111-111111111111",
+			}),
+		);
 	writeFileSync(join(baseline, "secrets.json"), materialManifest);
 	mkdirSync(join(baseline, "config/api"), { recursive: true });
 	symlinkSync("../../material/key", join(baseline, "config/api/key"));
@@ -2679,6 +2681,7 @@ async function protectHistoricalBaselineThroughCli(t, options = {}) {
 		retainBoth: false,
 	});
 	const h = harness({
+		verifyInstallation: true,
 		baselineFixture: true,
 		acceptance: !options.sameSource,
 		logStorage: true,
@@ -4198,7 +4201,11 @@ test("#5536 the dedicated identity stops ordinary gate and Verify before an old 
 
 test("#5536 real production CLI requires the scoped bridge for gate and independent Verify", (t) => {
 	for (const command of ["deploy", "verify"]) {
-		const h = harness({ ordinaryReadback: true, logStorage: true });
+		const h = harness({
+			verifyInstallation: command === "verify",
+			ordinaryReadback: true,
+			logStorage: true,
+		});
 		t.after(h.cleanup);
 		const env = {
 			DEPLOY_COMMAND: command,
@@ -4273,6 +4280,7 @@ test("failed Apply and Verify produce evidence consumed by the production releas
 	});
 	const old = release(from, "v1.2.2", 123);
 	const h = harness({
+		verifyInstallation: true,
 		acceptance: true,
 		liveVersion: old.version,
 		selectedRelease: old,
@@ -4476,6 +4484,7 @@ test("#5067 independent Verify uses the pinned reads under both production ident
 	]) {
 		const scoped = identity === "service-account";
 		const h = harness({
+			verifyInstallation: true,
 			helmHistoryNamespace: history,
 			ordinaryReadback: scoped,
 			logStorage: scoped,
@@ -4527,7 +4536,10 @@ test("#5067 independent Verify uses the pinned reads under both production ident
 });
 
 test("#5067 independent Verify leaves empty UIDs to the existing capacity prerequisites", (t) => {
-	const h = harness({ statusCluster: { kubeSystemUid: "" } });
+	const h = harness({
+		verifyInstallation: true,
+		statusCluster: { kubeSystemUid: "" },
+	});
 	t.after(h.cleanup);
 	assert.equal(
 		h.run("plan", { DEPLOY_COMMAND: "verify", VERIFY_FAILURE: "uid-empty" }),
@@ -4579,6 +4591,7 @@ test("#5067 independent Verify stops at the failing read and protects private ou
 		["capacity", 6],
 	]) {
 		const h = harness({
+			verifyInstallation: true,
 			helmHistoryNamespace: dedicatedHistory,
 			ordinaryReadback: true,
 			logStorage: true,
@@ -4616,7 +4629,7 @@ test("#5067 independent Verify stops at the failing read and protects private ou
 });
 
 test("#4630 verification keeps the current history location when restoring old environment inputs", (t) => {
-	const h = harness({ acceptance: true });
+	const h = harness({ verifyInstallation: true, acceptance: true });
 	t.after(h.cleanup);
 	assert.equal(h.run("apply", deployApply), 0, h.receipt().error);
 	const file = join(h.baseline, "../../environments/prod/lane.json");
@@ -4640,6 +4653,7 @@ test("#4630 verification keeps the current history location when restoring old e
 
 test("standalone verify loads the protected Session recovery helper for a dual-compute release", (t) => {
 	const h = harness({
+		verifyInstallation: true,
 		sessionRecoveryManifest: sessionHistorySnapshot("eci").manifest,
 	});
 	t.after(h.cleanup);
@@ -4661,6 +4675,7 @@ test("standalone verify loads the protected Session recovery helper for a dual-c
 	);
 
 	const ordinary = harness({
+		verifyInstallation: true,
 		sessionRecoveryManifest: sessionHistorySnapshot("eci", {
 			retainBoth: false,
 		}).manifest,
@@ -4743,7 +4758,7 @@ test("#4630 a migrated release refuses rollback to a revision missing from the s
 });
 
 test("verified legacy results are imported in Apply and later verify uses only the cluster copy", (t) => {
-	const h = harness({ acceptance: true });
+	const h = harness({ verifyInstallation: true, acceptance: true });
 	t.after(h.cleanup);
 	assert.equal(h.run("plan", { DEPLOY_COMMAND: "deploy" }), 0);
 	assert.equal(h.receipt().preflight, "import");
@@ -5969,6 +5984,7 @@ test("an unavailable stale Pod list is recorded and does not stop the measuremen
 test("an ACS capacity archive belongs to the same deployed placement on a later verify", (t) => {
 	const manifest = sessionHistorySnapshot("acs").manifest;
 	const h = harness({
+		verifyInstallation: true,
 		acsSession: true,
 		preflightArchiveCompute: "acs",
 		sessionRecoveryManifest: manifest,
@@ -6021,7 +6037,7 @@ test("a recreated installation measures all current and retained capacity with t
 });
 
 test("verify can recover a rolled-back release when only another revision is stored", (t) => {
-	const h = harness({ acceptance: true });
+	const h = harness({ verifyInstallation: true, acceptance: true });
 	t.after(h.cleanup);
 	assert.equal(h.run("apply", deployApply), 0, h.receipt().error);
 	h.reorderStoreAfterFailedUpgrade(false);
@@ -6034,7 +6050,7 @@ test("verify can recover a rolled-back release when only another revision is sto
 	assert.equal(h.receipt().preflight, "import");
 });
 test("an evicted cluster-only snapshot is recovered from the rolled back Helm revision", (t) => {
-	const h = harness({ acceptance: true });
+	const h = harness({ verifyInstallation: true, acceptance: true });
 	t.after(h.cleanup);
 	assert.equal(h.run("apply", deployApply), 0, h.receipt().error);
 	h.removeGitResults();
@@ -6497,7 +6513,11 @@ for (const { name, options, flags, ordinary, current, retained } of [
 }
 
 test("#5229 reuse and verify read ordinary status without round-tripping a measurement projection", (t) => {
-	const h = harness({ acceptance: true, projectionRetainedMisses: 0 });
+	const h = harness({
+		verifyInstallation: true,
+		acceptance: true,
+		projectionRetainedMisses: 0,
+	});
 	t.after(h.cleanup);
 	for (const command of ["deploy", "verify"]) {
 		const before = command === "verify" ? projectionEvents(h).length : 0;
@@ -9278,6 +9298,7 @@ test("compatibility and enablement bind adoption and atomic recovery to the actu
 			const deployRun = next === compatibility ? 110 : 112;
 			if (verifiedPath) {
 				const verify = harness({
+					verifyInstallation: true,
 					selectedRelease: baseline.values.deploymentRelease,
 					rollbackHistory,
 					historyManifest: baseline.manifest,
@@ -9603,6 +9624,7 @@ test("compatibility and enablement bind adoption and atomic recovery to the actu
 					values: { ...next.values, deploymentPreflightResults: archive },
 				};
 				const verify = harness({
+					verifyInstallation: true,
 					selectedRelease: final.values.deploymentRelease,
 					rollbackHistory: {
 						112: { ...previous, status: "superseded" },
@@ -9879,6 +9901,7 @@ test("standalone Verify checks the adopted write policy and refuses an enabled m
 						.join("\n---\n");
 				}
 				const h = harness({
+					verifyInstallation: !residual,
 					selectedRelease: active.values.deploymentRelease,
 					rollbackHistory: { 111: original, 112: active },
 					historyManifest: active.manifest,
@@ -9959,6 +9982,7 @@ test("standalone Verify reconstructs original SDK approvals from the deployed re
 	]) {
 		await t.test(name, (scenario) => {
 			const h = harness({
+				verifyInstallation: passes,
 				selectedRelease: active.values.deploymentRelease,
 				rollbackHistory: { 111: historical, 112: active },
 				historyManifest: active.manifest,
@@ -11076,7 +11100,7 @@ function assertDispatchCalls(h, calls) {
 }
 
 test("#5506 deploy, diff, verify and accept run the dispatch orchestration and load only the App source modules", (t) => {
-	const h = harness({ acceptance: true });
+	const h = harness({ verifyInstallation: true, acceptance: true });
 	t.after(h.cleanup);
 	for (const extra of [
 		{ DEPLOY_COMMAND: "diff", DEPLOY_VERSION: "v1.2.3" },
@@ -11146,7 +11170,7 @@ test("#5506 deploy, diff, verify and accept run the dispatch orchestration and l
 	assert.doesNotMatch(h.summary(), /Executor commit/u);
 
 	// An App source equal to the dispatch commit needs no protected main comparison.
-	const same = harness();
+	const same = harness({ verifyInstallation: true });
 	t.after(same.cleanup);
 	assert.equal(
 		same.run("plan", { DEPLOY_COMMAND: "verify", GITHUB_SHA: sourceSha }),
@@ -11212,7 +11236,11 @@ test("#5506 a Plan and Apply deploy run the dispatch commit with the App source 
 });
 
 test("#5506 an App source that carries its own executor is deployed by the dispatch orchestration", (t) => {
-	const h = harness({ acceptance: true, appSource: { legacyExecutor: true } });
+	const h = harness({
+		verifyInstallation: true,
+		acceptance: true,
+		appSource: { legacyExecutor: true },
+	});
 	t.after(h.cleanup);
 	const legacy = join(h.root, "legacy-executor-ran");
 	for (const extra of [
@@ -11360,7 +11388,7 @@ test("#5506 Apply runs only the executor commit its Plan recorded", (t) => {
 });
 
 test("#5506 an inherited AGENT_INFRA_DISPATCH_SHA is ignored", (t) => {
-	const h = harness();
+	const h = harness({ verifyInstallation: true });
 	t.after(h.cleanup);
 	assert.equal(
 		h.run("plan", {
@@ -12676,7 +12704,7 @@ test("#4562 renderer material filenames are preserved and escaped in the public 
 });
 
 test("#4562 standalone verify restores the deployed baseline when private main changes", (t) => {
-	const h = harness({ acceptance: true });
+	const h = harness({ verifyInstallation: true, acceptance: true });
 	t.after(h.cleanup);
 	assert.equal(h.run("apply", deployApply), 0, h.receipt().error);
 	writeFileSync(join(h.baseline, "material/key"), "next deployment");
@@ -12778,7 +12806,7 @@ test("#4562 tag downloads precede the final gate and only approved reasons reach
 });
 
 test("#4562 active and rolled-back revisions can verify after the next baseline is adopted", (t) => {
-	const h = harness({ acceptance: true });
+	const h = harness({ verifyInstallation: true, acceptance: true });
 	t.after(h.cleanup);
 	const reset = () =>
 		rmSync(join(h.env().RUNNER_TEMP, "deploy-executor"), { recursive: true });
@@ -13214,7 +13242,7 @@ test("#4562 baseline digest, file layout and environment commit must be present 
 });
 
 test("#4562 standalone verify restores adopted settings and measurements before evaluating the new checkout", (t) => {
-	const h = harness({ acceptance: true });
+	const h = harness({ verifyInstallation: true, acceptance: true });
 	t.after(h.cleanup);
 	assert.equal(h.run("apply", deployApply), 0, h.receipt().error);
 	h.replaceSettings();
@@ -13428,7 +13456,11 @@ test("#5045 image bindings: diff derives a missing release file from the deploye
 });
 
 test("#5045 image bindings: Apply derives the planned bytes and adopts them for verify", (t) => {
-	const h = harness({ imageBindings: false, acceptance: true });
+	const h = harness({
+		verifyInstallation: true,
+		imageBindings: false,
+		acceptance: true,
+	});
 	t.after(h.cleanup);
 	seedDeployedBindings(h, syntheticImageBindings(previousBindingDigests));
 	const executor = join(h.env().RUNNER_TEMP, "deploy-executor");
@@ -13704,7 +13736,7 @@ test("#5045 retained templates: diff appends the deployed revision's template re
 });
 
 test("#5045 retained templates: Apply derives the planned record and carries it into the baseline", (t) => {
-	const h = harness({ acceptance: true });
+	const h = harness({ verifyInstallation: true, acceptance: true });
 	t.after(h.cleanup);
 	const carried = carriedTemplates(h);
 	seedDeployedRelease(h, otherDeployedRelease(h), {
