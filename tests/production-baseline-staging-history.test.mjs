@@ -1,0 +1,210 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { proveHistoricalBaseline } from "../deploy/ack/production-baseline-confirmation.ts";
+import {
+	audit,
+	evidence,
+	gateBounds,
+	planWindows,
+	snapshot,
+	sources,
+} from "./support/production-baseline-evidence.mjs";
+
+test("#5785 staging history mutations are independently classified by operation", async (t) => {
+	for (const [revision, verb, code] of [
+		[161, "delete", 200],
+		[170, "update", 200],
+		[176, "create", 201],
+	]) {
+		await t.test(`r${revision} ${verb}`, () => {
+			const stage = audit(
+				79325066018,
+				578500 + revision,
+				`sh.helm.release.v1.agent-infra.v${revision}`,
+				"agent-infra-helm-history",
+				"2026-12-17T05:10:00Z",
+				{ verb, code },
+			);
+			stage.user = { username: "synthetic-staging-administrator" };
+			stage.objectRef.uid = "8aaef8f4-4b3e-4cfc-8538-4db954749a40";
+			const run = () =>
+				proveHistoricalBaseline(
+					[...evidence(), stage],
+					snapshot,
+					sources,
+					gateBounds,
+					planWindows,
+				);
+			assert.throws(run, /staging history .* unproven/u);
+		});
+	}
+});
+
+test("#5785 approved staging 161 delete, 170 update and 176 create bind their own raw records", async (t) => {
+	const { createHash } = await import("node:crypto");
+	const { verifyStagingHistoryChange } = await import(
+		"../deploy/ack/production-baseline-staging-history.ts"
+	);
+	const hash = (text) => createHash("sha256").update(text).digest("hex");
+	const sourceUid = "aaac0000-0000-4000-8000-000000000001";
+	const targetUid = "aaac0000-0000-4000-8000-000000000002";
+	const source = "agent-infra";
+	const target = "agent-infra-helm-history";
+	for (const [revision, action, verb] of [
+		[161, "retire", "delete"],
+		[170, "replace", "update"],
+		[176, "create", "create"],
+	]) {
+		await t.test(verb, () => {
+			const name = `sh.helm.release.v1.agent-infra.v${revision}`;
+			const make = (namespace, uid, resourceVersion, status, bytes) => ({
+				type: "helm.sh/release.v1",
+				metadata: { namespace, name, uid, resourceVersion, labels: { status } },
+				data: { release: bytes },
+			});
+			const authoritative = make(
+				source,
+				"aaac0000-0000-4000-8000-000000000003",
+				"30",
+				"superseded",
+				"authority",
+			);
+			const prior = make(
+				target,
+				"aaac0000-0000-4000-8000-000000000004",
+				"10",
+				"deployed",
+				"staged-old",
+			);
+			const next = make(
+				target,
+				prior.metadata.uid,
+				"11",
+				"superseded",
+				"staged-new",
+			);
+			const object = {
+				namespace: source,
+				name: "agent-infra-api",
+				resource: "deployments",
+			};
+			const workload = {
+				resource: object.resource,
+				metadata: {
+					...object,
+					uid: sourceUid,
+					resourceVersion: "3",
+					annotations: { "meta.helm.sh/release-namespace": source },
+				},
+			};
+			const plan = {
+				target: {
+					release: "agent-infra",
+					workloadNamespace: source,
+					historyNamespace: target,
+				},
+				targetUid,
+				actions: [
+					{
+						revision,
+						action,
+						status: action === "retire" ? "deployed" : "superseded",
+						...(action !== "create" && {
+							previous: {
+								uid: prior.metadata.uid,
+								resourceVersion: "10",
+								status: "deployed",
+								labelsSha256: hash('[["status","deployed"]]'),
+								payloadSha256: hash("staged-old"),
+							},
+						}),
+						...(action !== "retire" && {
+							desired: {
+								sourceUid: authoritative.metadata.uid,
+								sourceResourceVersion: "30",
+								sourcePayloadSha256: hash("authority"),
+								payloadSha256: hash("staged-new"),
+							},
+						}),
+					},
+				],
+				objects: [object],
+			};
+			const planFile = JSON.stringify(plan) + "\n";
+			const approved = {
+				plan: hash(JSON.stringify(plan)),
+				file: hash(planFile),
+				targetUid,
+			};
+			const input = {
+				planFile,
+				revision,
+				sourceNamespace: { metadata: { name: source, uid: sourceUid } },
+				targetNamespace: { metadata: { name: target, uid: targetUid } },
+				authoritativeNamespace: { deploy: source, rollback: source },
+				sourceBefore: action !== "retire" ? authoritative : undefined,
+				sourceAfter:
+					action !== "retire" ? structuredClone(authoritative) : undefined,
+				stagedBefore: action !== "create" ? prior : undefined,
+				stagedAfter: action !== "retire" ? next : undefined,
+				workloadsBefore: [workload],
+				workloadsAfter: [structuredClone(workload)],
+				audit: {
+					verb,
+					stage: "ResponseComplete",
+					responseStatus: { code: verb === "create" ? 201 : 200 },
+					requestURI: `/api/v1/namespaces/${target}/secrets${verb === "create" ? "" : "/" + name}`,
+					objectRef: {
+						namespace: target,
+						name,
+						uid: next.metadata.uid,
+						resourceVersion: "11",
+					},
+					requestObject: {
+						preconditions: { uid: prior.metadata.uid, resourceVersion: "10" },
+					},
+					responseObject:
+						action !== "retire" ? structuredClone(next) : undefined,
+				},
+			};
+			assert.doesNotThrow(() =>
+				verifyStagingHistoryChange(input, sourceUid, approved),
+			);
+			for (const alter of [
+				(value) => {
+					value.planFile += " ";
+				},
+				(value) => {
+					value.targetNamespace.metadata.uid = sourceUid;
+				},
+				(value) => {
+					value.authoritativeNamespace.rollback = target;
+				},
+				(value) => {
+					value.workloadsAfter[0].metadata.annotations[
+						"meta.helm.sh/release-namespace"
+					] = target;
+				},
+				(value) => {
+					value.audit.objectRef.uid = sourceUid;
+				},
+				(value) => {
+					if (value.stagedAfter) value.stagedAfter.data.release = "tampered";
+					else value.stagedBefore.data.release = "tampered";
+				},
+				(value) => {
+					if (value.sourceAfter)
+						value.sourceAfter.metadata.resourceVersion = "31";
+					else value.sourceAfter = authoritative;
+				},
+			]) {
+				const invalid = structuredClone(input);
+				alter(invalid);
+				assert.throws(
+					() => verifyStagingHistoryChange(invalid, sourceUid, approved),
+					/staging history/u,
+				);
+			}
+		});
+	}
+});

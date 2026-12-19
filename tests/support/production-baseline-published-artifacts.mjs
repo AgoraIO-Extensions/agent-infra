@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
+	additionalHistoricalAcceptance as publishedAcceptance,
 	originalHistory as publishedHistory,
 	originalApplyScopes as publishedScopes,
 } from "../../deploy/release/production-baseline-published-artifacts.ts";
@@ -32,6 +33,13 @@ export const originalHistory = publishedHistory.map((entry) => {
 		...(apply ? [[apply[0], synthetic(apply[1])]] : []),
 	];
 });
+
+const acceptance = [...publishedAcceptance.attempt];
+acceptance[7] = [acceptance[7][0], synthetic(acceptance[7][1])];
+export const additionalHistoricalAcceptance = {
+	...publishedAcceptance,
+	attempt: acceptance,
+};
 
 export const originalApplyScopes = new Map(
 	[...publishedScopes].map(([run, scopes]) => [

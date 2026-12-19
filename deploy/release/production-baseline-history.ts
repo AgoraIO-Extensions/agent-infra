@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import { isProductionAdoption } from "../ack/production-adoption.ts";
 import { completeListing } from "./pr-gate-receipt.mjs";
 import type { previewArtifactReader } from "./preview-artifact.ts";
-import { originalApplyScopes, originalHistory, originalListUpdatedAt, type Artifact, type Expected } from "./production-baseline-published-artifacts.ts";
+import { additionalHistoricalAcceptance, originalApplyScopes, originalHistory, originalListUpdatedAt, type Artifact, type Expected } from "./production-baseline-published-artifacts.ts";
 
 const repository = "AgoraIO-Extensions/agent-infra";
 const repositoryId = 1316991471;
@@ -92,6 +92,30 @@ function originalAttempt(expected: Expected, listed: any, api: Api, reader: Read
 	const planJob = jobs.find(job => job.id === planId)!;
 	const planStep = inspectStep(planJob, run, "Plan");
 	const plan = readReceipt(run, command, "plan", expectedPlan === "success", reader, planArchive);
+	if (command === "accept") {
+		const { receipt } = plan;
+		assert(receipt.revisionBefore === historicalProductionBaseline.revision && receipt.revisionAfter === undefined &&
+			receipt.version === historicalProductionBaseline.version && receipt.sourceSha === historicalProductionBaseline.sourceSha &&
+			isDeepStrictEqual(receipt.publication, historicalProductionBaseline.publication) &&
+			Array.isArray(receipt.steps) && receipt.steps.length === 1 && receipt.steps[0]?.name === "accept" && receipt.steps[0].exitCode === 1 &&
+			receipt.log === `deploy-log-${id}-1-plan` && receipt.logNamespace === "agent-infra-deploy-logs",
+			"historical acceptance did not execute the original production command");
+	}
+	if (id === additionalHistoricalAcceptance.attempt[0]) {
+		const known = additionalHistoricalAcceptance;
+		assert(run.head_sha === known.executor && listed.head_sha === known.executor &&
+			planJob.started_at === known.planJob[0] && planJob.completed_at === known.planJob[1] &&
+			planStep.started_at === known.planStep[0] && planStep.completed_at === known.planStep[1] &&
+			Object.entries(known.skipped).every(([name, id]) => jobs.some(job => job.name === name && job.id === id &&
+				job.started_at === attemptEnd && job.completed_at === known.planJob[1] &&
+				Array.isArray(job.steps) && job.steps.every((step: any) => step.conclusion === "skipped"))),
+			"additional historical acceptance Plan provenance unavailable");
+		const artifacts = completeListing(api(`actions/runs/${id}/artifacts?per_page=100`, ["--paginate", "--slurp"]),
+			"artifacts", "historical acceptance artifact listing incomplete");
+		assert(artifacts.length === 1 && artifacts[0].id === plan.artifact.id && artifacts[0].digest === plan.artifact.digest &&
+			artifacts[0].name === "deploy-plan-receipt-1" && artifacts[0].expired === false,
+			"additional historical acceptance artifact changed");
+	}
 	if (!applyId || !applyArchive) return { run, planStep, plan };
 	const applyJob = jobs.find(job => job.id === applyId)!;
 	const applyStep = inspectStep(applyJob, run, "Apply");
@@ -154,7 +178,7 @@ export const historicalApplySteps = new Map<number, readonly [string, string]>([
 
 export const historicalBaselineWindow = {
 	startedAt: historicalApplySteps.get(49325066018)![0],
-	endedAt: originalHistory.at(-1)![4],
+	endedAt: additionalHistoricalAcceptance.attempt[4],
 };
 const jobStarted = (job: any) => Date.parse(job.started_at);
 const jobCompleted = (job: any) => Date.parse(job.completed_at);
@@ -172,7 +196,8 @@ export function readBaselineHistory(
 	runs: any[], maintenance: any[], api: Api, reader: Reader, designatedRun?: string,
 ) {
 	assert(designatedRun === undefined || runId.test(designatedRun), "invalid designated production run");
-	const fixed = new Set(originalHistory.map(([id]) => id));
+	const timeline: Expected[] = [...originalHistory, additionalHistoricalAcceptance.attempt];
+	const fixed = new Set(timeline.map(([id]) => id));
 	const cutoff = Date.parse(originalHistory[0][3]);
 	const afterAnchor = (run: any) => !(Date.parse(run.updated_at) < cutoff);
 	assert(maintenance.every(run => !afterAnchor(run) || !run.display_title?.endsWith(" | agent-volume-apply")),
@@ -200,12 +225,12 @@ export function readBaselineHistory(
 			"additional production run could have written");
 		inspectStep(read, actual, "Plan");
 	}
-	const attempts = originalHistory.map(entry => {
+	const attempts = timeline.map(entry => {
 		const listed = relevant.filter(run => run.id === entry[0]);
 		assert(listed.length === 1, "historical production attempt missing");
 		return originalAttempt(entry, listed[0], api, reader);
 	});
-	const last = attempts.at(-1)!;
+	const last = attempts[originalHistory.length - 1]!;
 	const originalAnchor = attempts[0]!;
 	const anchorReceipt = originalAnchor.apply!.receipt;
 	const anchorMeasurement = designatedRun && anchorReceipt.preflight === "measured" ? {
@@ -239,6 +264,11 @@ export function readBaselineHistory(
 		state: "requires-physical-evidence" as const,
 		anchor: `${historicalProductionBaseline.run}/1`,
 		latestPlanFailure: `${historicalProductionBaseline.failure}/1`,
+		acceptanceHistory: attempts.filter(({ plan }) => plan.receipt.command === "accept").map(({ run, planStep, plan }) => ({
+			run: run.id as number, executor: run.head_sha as string, plan: plan.artifact,
+			startedAt: planStep.started_at as string, completedAt: planStep.completed_at as string,
+			...(plan.receipt.log && { log: plan.receipt.log as string, logNamespace: plan.receipt.logNamespace as string }),
+		})),
 		...(designatedRun && { anchorCommands, anchorMeasurement, latestPlan: {
 			artifact: last.plan.artifact, startedAt: last.planStep.started_at, completedAt: last.planStep.completed_at,
 		}, readbackWindows: [...originalApplyScopes].map(([run, scopes]) => {
@@ -261,7 +291,7 @@ export function readBaselineHistory(
 }
 
 export function readHistoricalBaselineVerify(
-	verifyRuns: any[], reference: string, api: Api, reader: Reader, after = originalHistory.at(-1)![4], before?: string,
+	verifyRuns: any[], reference: string, api: Api, reader: Reader, after = historicalBaselineWindow.endedAt, before?: string,
 ) {
 	const lowerBound = Date.parse(after);
 	const relevant = verifyRuns.filter(run => !(Date.parse(run.updated_at) < lowerBound) &&

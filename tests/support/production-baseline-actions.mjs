@@ -434,6 +434,32 @@ const history = [
 			[153158928296, "Apply", "skipped", []],
 		],
 	],
+	[
+		49956852088,
+		"workflow_dispatch | deploy-production | accept",
+		"a054697715152b0a82ff8ccac145ec3c497e8fec",
+		"2026-12-17T02:09:31Z",
+		"2026-12-17T02:24:00Z",
+		"failure",
+		[
+			[
+				"deploy-plan-receipt-1",
+				17072837575,
+				"sha256:10d7de4bdf969267d2045907034268d0fe69e15af395aa8f30b57e723604965d",
+			],
+		],
+		[
+			[
+				153982093415,
+				"Plan",
+				"failure",
+				[["Plan", "failure", "2026-12-17T02:10:11Z", "2026-12-17T02:23:51Z"]],
+			],
+			[153989085674, "candidate", "skipped", []],
+			[153989086904, "Approve", "skipped", []],
+			[153989087938, "Apply", "skipped", []],
+		],
+	],
 ];
 const repository = {
 	id: 1316991471,
@@ -535,13 +561,16 @@ export function actionsFixture() {
 				status: "completed",
 				conclusion: outcome,
 				started_at:
-					steps[0]?.[2] ??
+					(jobId === 153982093415 && "2026-12-17T02:09:58Z") ||
+					steps[0]?.[2] ||
 					(name === "candidate / candidate" ? planFinished : end),
 				completed_at:
 					jobId === 152357025216
 						? "2026-12-15T07:56:02Z"
-						: (steps.at(-1)?.[3] ??
-							(name === "candidate / candidate" ? applyStarted : end)),
+						: id === 49956852088
+							? "2026-12-17T02:23:59Z"
+							: (steps.at(-1)?.[3] ??
+								(name === "candidate / candidate" ? applyStarted : end)),
 				steps: steps.map(([stepName, result, started_at, completed_at]) => ({
 					name: stepName,
 					status: "completed",
@@ -574,6 +603,11 @@ export function actionsFixture() {
 					publication: { runId: 49096863855, attempt: 1 },
 					helmCommit: "a".repeat(40),
 					revisionBefore: id === 49325066018 ? 175 : 176,
+					...(command === "accept" && {
+						steps: [{ name: "accept", exitCode: 1 }],
+						log: `deploy-log-${id}-1-plan`,
+						logNamespace: "agent-infra-deploy-logs",
+					}),
 					...(id === 49325066018 &&
 						phase === "apply" && {
 							preflight: "reuse",
@@ -683,8 +717,8 @@ export function addIndependentVerification(
 	fixture,
 	{
 		id = 49729410003,
-		started = "2026-12-16T06:00:00Z",
-		ended = "2026-12-16T06:01:00Z",
+		started = "2026-12-17T06:00:00Z",
+		ended = "2026-12-17T06:01:00Z",
 		baselineSnapshot,
 	} = {},
 ) {

@@ -112,12 +112,17 @@ test("production queue verifies the exact old window but keeps the genuine failu
 	assert.equal(snapshot.status, "chain-failed");
 	assert.equal(snapshot.failure.run, 49718697384);
 	assert.equal(snapshot.settledWrite, null);
-	assert.deepEqual(snapshot.baselineConfirmation, {
+	const { acceptanceHistory, ...baseline } = snapshot.baselineConfirmation;
+	assert.deepEqual(baseline, {
 		state: "requires-physical-evidence",
 		anchor: "49325066018/1",
 		latestPlanFailure: "49718697384/1",
 		failedApplies: ["49489674128/1", "49535013176/1", "49666752955/1"],
 	});
+	assert.deepEqual(
+		acceptanceHistory.map((attempt) => attempt.run),
+		[49443420597, 49462625882, 49478174823, 49699318331, 49956852088],
+	);
 });
 
 test("the fixed history preserves the distinct native run list and attempt times", () => {
@@ -136,15 +141,31 @@ test("the fixed history preserves the distinct native run list and attempt times
 		apply.steps.map((step) => [step.started_at, step.completed_at]),
 		[["2026-12-15T07:46:37Z", "2026-12-15T07:55:49Z"]],
 	);
-	assert.deepEqual(
-		readBaselineHistory(runs, maintenance, fixture.api, fixture.artifacts),
-		{
-			state: "requires-physical-evidence",
-			anchor: "49325066018/1",
-			latestPlanFailure: "49718697384/1",
-			failedApplies: ["49489674128/1", "49535013176/1", "49666752955/1"],
-		},
+	const { acceptanceHistory, ...baseline } = readBaselineHistory(
+		runs,
+		maintenance,
+		fixture.api,
+		fixture.artifacts,
 	);
+	assert.deepEqual(baseline, {
+		state: "requires-physical-evidence",
+		anchor: "49325066018/1",
+		latestPlanFailure: "49718697384/1",
+		failedApplies: ["49489674128/1", "49535013176/1", "49666752955/1"],
+	});
+	assert.deepEqual(acceptanceHistory.at(-1), {
+		run: 49956852088,
+		executor: "a054697715152b0a82ff8ccac145ec3c497e8fec",
+		plan: {
+			id: 17072837575,
+			digest:
+				"sha256:10d7de4bdf969267d2045907034268d0fe69e15af395aa8f30b57e723604965d",
+		},
+		startedAt: "2026-12-17T02:10:11Z",
+		completedAt: "2026-12-17T02:23:51Z",
+		log: "deploy-log-49956852088-1-plan",
+		logNamespace: "agent-infra-deploy-logs",
+	});
 });
 
 test("source time mutations and an additional acceptance cannot complete the fixed history", async (t) => {
@@ -237,11 +258,11 @@ test("source time mutations and an additional acceptance cannot complete the fix
 			},
 		],
 		[
-			"extra acceptance 49956852088/1",
+			"extra unknown acceptance 49956900000/1",
 			({ runs }) => {
 				runs.push({
 					...runs.find((row) => row.id === 49699318331),
-					id: 49956852088,
+					id: 49956900000,
 					run_started_at: "2026-12-17T12:00:00Z",
 					updated_at: "2026-12-17T12:03:00Z",
 				});
@@ -265,7 +286,7 @@ test("source time mutations and an additional acceptance cannot complete the fix
 						fixture.api,
 						fixture.artifacts,
 					),
-				name.startsWith("extra acceptance")
+				name.startsWith("extra unknown acceptance")
 					? /additional production attempt can affect the historical baseline/u
 					: /historical attempt drift|original historical Apply job end changed|production execution step unbound|historical step window|historical Apply step window changed|historical production attempt missing|production run provenance unavailable/u,
 			);

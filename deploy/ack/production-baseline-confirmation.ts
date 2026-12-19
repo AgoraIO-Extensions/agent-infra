@@ -264,6 +264,18 @@ function touchesWriter(event: AuditEvent, resources: ReadonlySet<string>) {
 		event.verb === "deletecollection" && resources.has(route[2] ?? ""));
 }
 
+function unfencedStagingWrite(event: AuditEvent, snapshot: BaselineSnapshot) {
+	const namespace = "agent-infra-helm-history";
+	if (snapshot.historyNamespace === namespace) return;
+	const name = event.objectRef?.name;
+	if (!name || !sameObject(event, namespace, name)) return;
+	const revision = Number(/^sh\.helm\.release\.v1\.agent-infra\.v([0-9]+)$/u.exec(name)?.[1]);
+	const operation = revision >= 161 && revision <= 166 ? "delete" :
+		revision === 170 ? "update" : revision >= 171 && revision <= 176 ? "create" : undefined;
+	if (operation === event.verb)
+		return `${name} ${operation}`;
+}
+
 function namedRunAudit(events: AuditEvent[], run: number, from: string, to: string, source?: HistoricalLog) {
 	const name = `deploy-log-${run}-1-apply`;
 	const candidates = events.filter(event => isMutation(event) && !!source &&
@@ -514,8 +526,11 @@ export function proveHistoricalBaseline(events: AuditEvent[], snapshot: Baseline
 		successful.some(event => event.objectRef?.uid === snapshot.helm.uid &&
 			event.objectRef?.resourceVersion === snapshot.helm.version && event.responseStatus!.code >= 200 && event.responseStatus!.code < 300),
 		"original successful Apply is not bound to the installed Helm object");
-	assert(!liveWrites.some(unsettledOrAfterAnchor),
-		"Helm history changed after the original Apply");
+	for (const event of liveWrites.filter(unsettledOrAfterAnchor)) {
+		const staging = unfencedStagingWrite(terminals.get(event.auditID) ?? event, snapshot);
+		assert(!staging, `staging history ${staging} approval, source continuity and adoption exclusion unproven`);
+		throw new Error("Helm history changed after the original Apply");
+	}
 	assert(!relevant.some(event => event.verb === "deletecollection" &&
 		new URL(event.requestURI, inClusterKubernetesServer).pathname === `/api/v1/namespaces/${snapshot.historyNamespace}/secrets` &&
 		Date.parse(event.requestReceivedTimestamp) >= Date.parse(successfulRunStart)), "Helm history collections may have been removed");
@@ -574,7 +589,10 @@ export function proveHistoricalBaseline(events: AuditEvent[], snapshot: Baseline
 		// Reuse never writes the measurement ledger. A failed publication PATCH
 		// exits before another gate or deploy. A successful PATCH needs another
 		// outer gate, and its adopted result would require independent proof.
-		assert(!applies.some(resultObject), "historical preflight result mutation is unproven or contradicts the terminal command");
+		const resultMutations = applies.filter(resultObject);
+		if (run === 49489674128 && logged.results === "failed-gate" && resultMutations.some(event => event.verb === "patch"))
+			throw new Error("historical preflight result mutation remains ambiguous before the first failed history gate");
+		assert(resultMutations.length === 0, "historical preflight result mutation contradicts the terminal command");
 		assert(applies.every(event => event.auditID === save.auditID),
 			"historical Apply reached an unclosed operation");
 		// With the anchored version held from preparation through comparison,
