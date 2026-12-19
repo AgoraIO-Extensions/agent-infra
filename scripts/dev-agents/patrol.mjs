@@ -12,7 +12,7 @@
 // never triggers deploys.
 
 import { execFileSync, spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
 	existsSync,
 	mkdirSync,
@@ -1466,6 +1466,7 @@ export function deliver(
 	// When each external party's task first reached the user (#5347).
 	const asksPath = join(folder, "asks.json");
 	const asks = readJson(asksPath, {});
+	const occurrencesPath = join(folder, "human-occurrences.json");
 	// A PR blocker used to have its own finding; what was delivered under it
 	// and under the PR scan counts for the PR's one finding, in its terms: the
 	// diagnosis' conflict and behind are the finding's `base`.
@@ -1555,6 +1556,36 @@ export function deliver(
 			);
 		}
 	}
+	const done = new Set(evaluated);
+	const pending = new Set(unsettled);
+	const disappeared = (id) => {
+		const key = id.slice(id.indexOf("|") + 1);
+		return !seen.has(id) && done.has(scopeOf(key)) && !pending.has(key);
+	};
+	const occurrences = readJson(occurrencesPath, {});
+	let occurrencesChanged = false;
+	for (const id of Object.keys(occurrences)) {
+		if (!disappeared(id)) continue;
+		delete occurrences[id];
+		occurrencesChanged = true;
+	}
+	if (notify) {
+		for (const { id, finding } of human) {
+			const state = createHash("sha256")
+				.update(String(finding.state))
+				.digest("hex");
+			if (occurrences[id]?.state === state) continue;
+			occurrences[id] = { state, id: randomUUID() };
+			occurrencesChanged = true;
+		}
+	}
+	if (occurrencesChanged) {
+		// A failed call can still leave a notice for the local hook. Persist
+		// the occurrence before calling the notifier so that a retry can
+		// recognize it, even if the human has already seen the notice.
+		mkdirSync(folder, { recursive: true, mode: 0o700 });
+		writeJson(occurrencesPath, occurrences);
+	}
 	if (human.length > 0) {
 		if (!notify) result.humanError = "没有配置 --notify，未发送";
 		else {
@@ -1572,13 +1603,7 @@ export function deliver(
 			} else result.humanError = String(outcome);
 		}
 	}
-	const done = new Set(evaluated);
-	const pending = new Set(unsettled);
-	for (const id of Object.keys(sent)) {
-		const key = id.slice(id.indexOf("|") + 1);
-		if (!seen.has(id) && done.has(scopeOf(key)) && !pending.has(key))
-			delete sent[id];
-	}
+	for (const id of Object.keys(sent)) if (disappeared(id)) delete sent[id];
 	// Tasks no longer open forget when they reached the user.
 	if (done.has("asks"))
 		for (const key of Object.keys(asks))

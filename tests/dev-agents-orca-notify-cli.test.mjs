@@ -103,3 +103,38 @@ test("stdin, --message and --file share filtering and accept a stable --action",
 	assert.doesNotMatch(action.stderr, /fixture-1|确认示例资料/);
 	assert.deepEqual(readdirSync(folder), ["ordinary.txt"]);
 });
+
+test("an installed entry through a symlinked checkout runs help and returns real check and send errors", (t) => {
+	const folder = mkdtempSync(join(tmpdir(), "notify-checkout-link-"));
+	t.after(() => rmSync(folder, { recursive: true, force: true }));
+	symlinkSync(
+		fileURLToPath(new URL("..", import.meta.url)),
+		join(folder, "checkout"),
+	);
+	symlinkSync(
+		"checkout/scripts/dev-agents/orca-notify",
+		join(folder, "orca-notify"),
+	);
+	const run = (args) =>
+		spawnSync("orca-notify", args, {
+			encoding: "utf8",
+			env: {
+				HOME: folder,
+				PATH: `${folder}:/usr/bin:/bin:/usr/sbin:/sbin`,
+				ORCA_NOTIFY_NODE: process.execPath,
+				DEV_AGENTS_STATE_DIR: folder,
+			},
+		});
+	const help = run(["--help"]);
+	assert.equal(help.status, 0);
+	assert.match(help.stdout, /orca-notify.*--check/);
+	for (const args of [
+		["--check"],
+		["--action", "fixture-1", "--message", "需要你：确认示例资料"],
+	]) {
+		const result = run(args);
+		assert.equal(result.status, 1, result.stderr);
+		assert.match(result.stderr, /RECEIVER_MISSING/);
+	}
+	assert.deepEqual(readdirSync(folder).sort(), ["checkout", "orca-notify"]);
+});

@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -8,6 +8,7 @@ import {
 	heldCount,
 	selectActions,
 	unseen,
+	validActionId,
 } from "./orca-notify-actions.mjs";
 import { receiver } from "./orca-notify-receiver.mjs";
 import {
@@ -245,7 +246,7 @@ function main(argv) {
 	let action;
 	if (args[0] === "--action") {
 		action = args[1];
-		if (!action || !/^[a-z0-9][a-z0-9._-]{0,80}$/u.test(action))
+		if (!validActionId(action))
 			throw new NotificationError("INVALID_ACTION", "待办编号格式无效");
 		args = args.slice(2);
 	}
@@ -263,7 +264,8 @@ function main(argv) {
 
 if (
 	process.argv[1] &&
-	pathToFileURL(process.argv[1]).href === import.meta.url
+	existsSync(process.argv[1]) &&
+	pathToFileURL(realpathSync(process.argv[1])).href === import.meta.url
 ) {
 	try {
 		main(process.argv.slice(2));

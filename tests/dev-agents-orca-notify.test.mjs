@@ -13,7 +13,10 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { handle } from "../scripts/dev-agents/hook.mjs";
 import { deliver } from "../scripts/dev-agents/orca-notify.mjs";
-import { deliver as patrol } from "../scripts/dev-agents/patrol.mjs";
+import {
+	deliver as patrol,
+	evaluate as patrolEvaluate,
+} from "../scripts/dev-agents/patrol.mjs";
 import {
 	answerAsk,
 	notifyOwner,
@@ -254,7 +257,7 @@ test("offline with verified original binding preserves a single notice for the n
 	assert.match(h.hookSpecificOutput.additionalContext, /offline message/);
 	assert.equal(f.inbox().length, 0);
 	assert.equal(
-		request(f, "offline", "offline message").reason,
+		request(f, "offline", "updated after receipt").reason,
 		"already-notified",
 	);
 	assert.equal(f.inbox().length, 0);
@@ -839,4 +842,109 @@ test("--check returns device counts from the isolated home without changing the 
 	assert.equal(readFileSync(path, "utf8"), devices);
 	assert.deepEqual(f.sent, []);
 	assert.deepEqual(f.inbox(), []);
+});
+
+test("an offline patrol occurrence consumed by the hook stays quiet until its state changes or it recurs", async (t) => {
+	const f = fixture(t);
+	const locate = f.opt.orca.locate;
+	const round = (disk) =>
+		patrol(patrolEvaluate({ disk }), {
+			dir: f.dir,
+			notify(body) {
+				try {
+					deliver(body, f.opt);
+					return true;
+				} catch (error) {
+					return error.message;
+				}
+			},
+		});
+	const gib = 1024 ** 3;
+	const first = { freeBytes: 30 * gib, cleanup: { error: "fixture failure" } };
+	f.opt.orca.locate = () => null;
+	assert.equal(round(first).humanSent, false);
+	const received = await f.hook("UserPromptSubmit", "查看本机通知");
+	assert.match(
+		received.hookSpecificOutput.additionalContext,
+		/fixture failure/,
+	);
+	assert.deepEqual(f.inbox(), []);
+
+	f.opt.orca.locate = locate;
+	const changedBody = {
+		freeBytes: 31 * gib,
+		cleanup: { error: "different fixture detail" },
+	};
+	assert.equal(round(changedBody).humanSent, true);
+	assert.deepEqual(f.sent, []);
+	assert.deepEqual(f.inbox(), []);
+
+	// A distinct evaluated state in the same finding can notify again.
+	const cleaned = {
+		freeBytes: 31 * gib,
+		cleanup: { items: [], freeBefore: 30 * gib },
+	};
+	assert.equal(round(cleaned).humanSent, true);
+	assert.equal(f.sent.length, 1);
+	const changed = await f.hook("UserPromptSubmit", f.sent[0].prompt);
+	assert.match(
+		changed.hookSpecificOutput.additionalContext,
+		/确认磁盘清理清单/,
+	);
+
+	// Even if the first attempt was consumed before patrol could confirm it,
+	// an evaluated disappearance gives the recurring state a fresh delivery.
+	f.opt.orca.locate = () => null;
+	assert.equal(round(first).humanSent, false);
+	await f.hook("UserPromptSubmit", "查看本机通知");
+	assert.equal(round({ freeBytes: 60 * gib }).humanSent, false);
+	f.opt.orca.locate = locate;
+	assert.equal(round(first).humanSent, true);
+	assert.equal(f.sent.length, 2);
+	const recurring = await f.hook("UserPromptSubmit", f.sent[1].prompt);
+	assert.match(
+		recurring.hookSpecificOutput.additionalContext,
+		/fixture failure/,
+	);
+	assert.deepEqual(f.inbox(), []);
+});
+
+test("a fresh explicit action replaces unread wording after an outage and remains silent after consumption", async (t) => {
+	const f = fixture(t);
+	const locate = f.opt.orca.locate;
+	f.opt.orca.locate = () => null;
+	assert.throws(() => request(f, "fixture-day", "确认周五"), /已保留/);
+	assert.equal(f.inbox().length, 1);
+	f.opt.orca.locate = locate;
+	assert.equal(request(f, "fixture-day", "改到周六确认").accepted, "orca");
+	assert.equal(f.sent.length, 1);
+	const result = await f.hook("UserPromptSubmit", f.sent[0].prompt);
+	assert.match(result.hookSpecificOutput.additionalContext, /改到周六确认/);
+	assert.doesNotMatch(result.hookSpecificOutput.additionalContext, /确认周五/);
+	assert.equal(
+		request(f, "fixture-day", "改到周日确认").reason,
+		"already-notified",
+	);
+	assert.deepEqual(f.inbox(), []);
+	assert.equal(f.sent.length, 1);
+});
+
+test("a fixed receipt from the previous notifier suppresses the same stable action", (t) => {
+	const f = fixture(t);
+	const folder = join(f.dir, "orca-mobile");
+	mkdirSync(folder);
+	const legacyHash =
+		"43afb411af4d3c9766898b4ffb20a1d28e2b283760b5e7995f3f8a1811f9bf7b";
+	writeFileSync(
+		join(folder, "action-receipts.json"),
+		JSON.stringify({
+			[`personal|orca|${legacyHash}`]: { state: legacyHash },
+		}),
+	);
+	assert.equal(
+		request(f, "fixture-legacy", "这次用了新措辞").reason,
+		"already-notified",
+	);
+	assert.deepEqual(f.inbox(), []);
+	assert.deepEqual(f.sent, []);
 });

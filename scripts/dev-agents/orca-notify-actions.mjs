@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+	ASK_REASONS,
 	addNotice,
 	assertRedacted,
 	peekNotices,
@@ -21,6 +22,8 @@ const read = (path) => {
 	}
 };
 const askKey = /^human-[a-z0-9._-]{1,75}$/;
+export const validActionId = (value) =>
+	typeof value === "string" && /^[a-z0-9][a-z0-9._-]{0,80}$/u.test(value);
 const patrolHeader = /^agent-infra 巡检(?:（[^）\r\n]+）)?需要你处理：?\r?\n/u;
 
 // A summary can quote an outdated request. Render only the current task, never
@@ -55,6 +58,7 @@ function human(dir, key, now) {
 	const deadline = ask.deadline ? `期限 ${ask.deadline}` : "无答复期限";
 	const body = [
 		[issues, key, request].filter(Boolean).join(" "),
+		`原因 ${ASK_REASONS[ask.reason]}`,
 		`建议 ${ask.recommend}`,
 		`未处理的影响 ${ask.ifNot}`,
 		[
@@ -81,40 +85,47 @@ function human(dir, key, now) {
 
 // These findings have no human-* record. Patrol already tracks each incident
 // through recovery and recurrence. An informational finding has no such route.
-function incident(line) {
+function incident(line, occurrences) {
 	let id;
+	let finding;
 	if (
 		/^需要你：(?:确认磁盘清理清单里剩下的项能否删除|查看巡检的磁盘清理为何失败)（/u.test(
 			line,
 		)
 	)
-		id = "disk";
-	else if (line.startsWith("需要你：让停着的会话收到唤醒（")) id = "resume";
-	else if (
+		id = finding = "disk";
+	else if (line.startsWith("需要你：让停着的会话收到唤醒（")) {
+		id = "resume";
+		finding = "codex-wake";
+	} else if (
 		line.startsWith("GitHub：gh 返回 401") &&
 		line.includes("由用户执行")
-	)
+	) {
 		id = "github-login";
-	else if (
+		finding = "github";
+	} else if (
 		line.startsWith("Codex Desktop：") &&
 		line.includes("由用户确认来源")
-	)
+	) {
 		id = "desktop";
-	else if (/^会话 [\w.:-]+：已失效，.*由用户在一个主会话中/u.test(line))
+		finding = "codex-bridge";
+	} else if (/^会话 [\w.:-]+：已失效，.*由用户在一个主会话中/u.test(line)) {
 		id = line.split("：")[0];
-	if (id)
-		return {
-			key: topic(`patrol/${id}`),
-			state: hash(line),
-			body: line,
-			incident: true,
-		};
+		finding = `takeover-${id.slice("会话 ".length)}`;
+	}
+	if (!id) return null;
+	const occurrence = occurrences?.[`human|${finding}`]?.id;
+	return {
+		key: topic(`patrol/${id}`),
+		state: hash(occurrence ?? line),
+		body: line,
+		track: occurrence !== undefined,
+	};
 }
 
 export function selectActions(text, { dir, now, action }) {
 	if (action !== undefined) {
-		if (!/^[a-z0-9][a-z0-9._-]{0,80}$/.test(action))
-			throw Error("待办编号格式无效");
+		if (!validActionId(action)) throw Error("待办编号格式无效");
 		if (action.startsWith("human-"))
 			return [human(dir, action, now)].filter(Boolean);
 		// A one-off, non-blocking task (e.g. participation in a field check).
@@ -126,10 +137,11 @@ export function selectActions(text, { dir, now, action }) {
 		return [{ key: topic(action), state: hash(action), body: text }];
 	}
 	if (!patrolHeader.test(text)) return [];
+	const occurrences = read(join(dir, "patrol", "human-occurrences.json"));
 	const entries = new Map();
 	for (const raw of text.replace(patrolHeader, "").split(/\r?\n-\s+/u)) {
 		const line = raw.replace(/^-\s+/u, "").trim();
-		const finding = incident(line.split(/\r?\n/u, 1)[0]);
+		const finding = incident(line.split(/\r?\n/u, 1)[0], occurrences);
 		if (finding) {
 			entries.set(finding.key, finding);
 			continue;
@@ -148,7 +160,7 @@ export function selectActions(text, { dir, now, action }) {
 const receipts = (dir) => join(dir, "orca-mobile", "action-receipts.json");
 const previous = (dir) => read(receipts(dir)) ?? {};
 const known = (seen, item) =>
-	!item.incident && seen[item.key]?.state === item.state;
+	item.track !== false && seen[item.key]?.state === item.state;
 export function heldCount(dir) {
 	return Object.values(previous(dir)).filter((x) => x.pending && x.held).length;
 }
@@ -181,7 +193,7 @@ export function enqueue(items, { thread, dir, now, prefix }) {
 		let unread = current.length;
 		for (const item of items) {
 			const { key, state, body, expiresAt } = item;
-			const waiting = current.some((n) => n.key === key && n.state === state);
+			const waiting = current.find((n) => n.key === key && n.state === state);
 			// The one-time recovery set aside unconfirmed historic actions before
 			// restoring this inbox. Only a fresh request from their source can
 			// queue the current wording. Never replay a saved message body.
@@ -192,13 +204,20 @@ export function enqueue(items, { thread, dir, now, prefix }) {
 				seen[key] = { state };
 				continue;
 			}
-			if (!waiting || (known(seen, item) && seen[key].held))
-				unread = addNotice(
+			const text = `${prefix}\n${body}`;
+			if (waiting?.text !== text) {
+				const remaining = addNotice(
 					thread,
-					{ key, state, expiresAt, text: `${prefix}\n${body}` },
-					{ dir, now },
+					{ key, state, expiresAt, text },
+					{ dir, now, replaceUnread: Boolean(waiting) },
 				);
-			if (!item.incident) seen[key] = { state, pending: true };
+				if (remaining === null) {
+					if (item.track !== false) seen[key] = { state };
+					continue;
+				}
+				unread = remaining;
+			}
+			if (item.track !== false) seen[key] = { state, pending: true };
 			batch.push(item);
 		}
 		return { batch, unread };

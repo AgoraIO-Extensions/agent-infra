@@ -1587,13 +1587,23 @@ function appendNotice(inbox, notice, now) {
 export function addNotice(
 	session,
 	{ key, state, text, expiresAt, issues },
-	{ dir = stateDir(), now = new Date() } = {},
+	{ dir = stateDir(), now = new Date(), replaceUnread = false } = {},
 ) {
 	assertRedacted(text);
 	const path = noticePath(dir, session);
 	ensureDir(join(dir, "notices"));
 	return withLock(dir, `notices-${session}`, () => {
 		const inbox = { notices: readJson(path, []) };
+		// Retrying a notice with new wording must not requeue a notice taken
+		// by the hook after the caller read its inbox.
+		if (
+			replaceUnread &&
+			!inbox.notices.some(
+				(notice) =>
+					notice.key === key && notice.state === state && current(now)(notice),
+			)
+		)
+			return null;
 		appendNotice(
 			inbox,
 			{
