@@ -105,6 +105,8 @@ test("a successful consumption stops before deployment when the native evidence 
 		"acceptance-before-claim",
 		"acceptance-after-claim",
 		"acceptance-log-deletion",
+		"acceptance-audit-multivalue",
+		"acceptance-template-missing",
 	]) {
 		await t.test(change, (check) => runProtectedConfirmation(check, change));
 	}
@@ -166,6 +168,8 @@ test("the fixed history preserves the distinct native run list and attempt times
 		},
 		startedAt: "2026-12-17T02:10:11Z",
 		completedAt: "2026-12-17T02:23:51Z",
+		subjectCount: 1,
+		passedTemplates: ["claude", "pi"],
 		log: "deploy-log-49956852088-1-plan",
 		logNamespace: "agent-infra-deploy-logs",
 	});

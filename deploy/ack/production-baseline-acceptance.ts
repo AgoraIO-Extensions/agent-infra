@@ -9,8 +9,10 @@ type Acceptance = ReturnType<typeof readBaselineHistory>["acceptanceHistory"][nu
 const protectedLogs = ["agent-infra-deploy-logs", "agent-infra-deployer"];
 const sources = ["task-api", "platform-db", "directory-db", "worker", "protected-logs"] as const;
 type Source = typeof sources[number];
+type Template = Acceptance["passedTemplates"][number];
 type Operation = { id: string; parent: string; source: Source; installationId: string; namespaceUid: string;
-	startedAt: string; completedAt: string; terminal: "rejected" | "rolled-back" | "cleaned"; children: string[] };
+	startedAt: string; completedAt: string; terminal: "rejected" | "rolled-back" | "cleaned"; children: string[];
+	subjectRef?: string; template?: Template; result?: "passed" | "failed" };
 type Request = Omit<Operation, "parent" | "source"> & { origin: "production-acceptance"; status: number };
 type RunRecords = {
 	run: number; attempt: number; artifact: Acceptance["plan"]; executor: string;
@@ -19,7 +21,7 @@ type RunRecords = {
 	log: { save: string; lists: string[]; deletions: string[] };
 };
 
-const requestRun = (event: AuditEvent) => event.user.extra?.["agent-infra.agora.io/github-run-id"]?.[0];
+const requestRuns = (event: AuditEvent) => event.user.extra?.["agent-infra.agora.io/github-run-id"];
 const occurred = (event: AuditEvent, attempt: Acceptance) => {
 	const start = receiverTime(event.requestReceivedTimestamp);
 	const end = receiverTime(event.stageTimestamp);
@@ -35,9 +37,14 @@ const actorIsProduction = (event: AuditEvent) =>
 
 export function observeAcceptanceAudit(attempts: Acceptance[], events: AuditEvent[]) {
 	return attempts.map(attempt => {
-		const attributable = events.filter(event => requestRun(event) === String(attempt.run));
+		const run = String(attempt.run);
+		const attributable = events.filter(event => {
+			const runs = requestRuns(event);
+			return Array.isArray(runs) && runs.includes(run);
+		});
 		const extension = `historical acceptance ${attempt.run}/1`;
 		assert(attributable.every(event => actorIsProduction(event) && !event.impersonatedUser &&
+			isDeepStrictEqual(requestRuns(event), [run]) &&
 			isDeepStrictEqual(event.user.extra?.["agent-infra.agora.io/github-run-attempt"], ["1"])),
 			`${extension} audit identity conflicts with the Plan`);
 		const ids = [...new Set(attributable.map(event => event.auditID))];
@@ -60,13 +67,19 @@ export function observeAcceptanceAudit(attempts: Acceptance[], events: AuditEven
 			return event.verb === "patch" && path.pathname === savePath &&
 				isDeepStrictEqual(path.searchParams.getAll("fieldManager"), ["deploy-executor"]) &&
 				[200, 201].includes(event.responseStatus?.code ?? 0) &&
+				event.objectRef?.resource === "secrets" && event.objectRef.name === attempt.log &&
+				event.objectRef.namespace === attempt.logNamespace &&
 				event.objectResponse?.name === attempt.log && event.objectResponse?.namespace === attempt.logNamespace &&
-				event.objectResponse?.uid && event.objectResponse.resourceVersion;
+				event.objectResponse?.uid && event.objectResponse.resourceVersion &&
+				(!event.objectRef.uid || event.objectRef.uid === event.objectResponse.uid) &&
+				(!event.objectRef.resourceVersion || event.objectRef.resourceVersion === event.objectResponse.resourceVersion);
 		});
 		const lists = terminals.filter(event => {
 			const path = route(event);
 			return event.verb === "list" && protectedLogs.some(namespace => path.pathname === logCollection(namespace)) &&
-				path.searchParams.get("labelSelector") === "agent-infra.agora.io/deploy-log=true" &&
+				isDeepStrictEqual(path.searchParams.getAll("labelSelector"), ["agent-infra.agora.io/deploy-log=true"]) &&
+				event.objectRef?.resource === "secrets" && !event.objectRef.name &&
+				path.pathname === logCollection(event.objectRef.namespace ?? "") &&
 				event.responseStatus?.code === 200;
 		});
 		const deletions = terminals.filter(event => event.verb === "delete");
@@ -111,6 +124,8 @@ export function confirmAcceptanceEffects(
 		const ops = new Map(row.operations.map(op => [op.id, op]));
 		assert(ops.size === row.operations.length, `${extension} duplicates a downstream terminal record`);
 		const visited = new Set<string>();
+		const subjects = new Set<string>();
+		const passedTemplates = new Set<Template>();
 		const bound = (op: Pick<Operation, "installationId" | "namespaceUid" | "startedAt" | "completedAt" | "children">) =>
 			op.installationId === snapshot.installationId && op.namespaceUid === snapshot.namespaceUid &&
 			Date.parse(op.startedAt) >= Date.parse(attempt.startedAt) &&
@@ -121,9 +136,12 @@ export function confirmAcceptanceEffects(
 			assert(op && typeof id === "string" && id && !visited.has(id) && op.parent === parent.id &&
 				op.source !== "protected-logs" && op.source !== "task-api" && sources.includes(op.source) &&
 				["rejected", "rolled-back", "cleaned"].includes(op.terminal) && bound(op) &&
+				op.subjectRef === parent.subjectRef && op.template === parent.template &&
 				Date.parse(op.startedAt) >= Date.parse(parent.startedAt),
 				`${extension} has a late, replaced or unfinished downstream operation`);
 			visited.add(id);
+			if (op.source === "worker" && op.result === "passed" && op.template && op.terminal === "cleaned")
+				passedTemplates.add(op.template);
 			domains.add(op.source);
 			op.children.forEach(child => visit(child, op, domains));
 		};
@@ -132,16 +150,21 @@ export function confirmAcceptanceEffects(
 			assert(typeof request.id === "string" && request.id && !requests.has(request.id) && !ops.has(request.id) &&
 				request.origin === "production-acceptance" && bound(request) &&
 				Date.parse(request.startedAt) <= Date.parse(attempt.completedAt) &&
-				(request.status >= 200 && request.status < 300 ? request.children.length && request.terminal === "cleaned" :
+				(request.status >= 200 && request.status < 300 ? request.children.length && request.terminal === "cleaned" &&
+					typeof request.subjectRef === "string" && request.subjectRef &&
+					["claude", "codex", "opencode", "pi"].includes(request.template ?? "") :
 					request.status >= 400 && request.status < 500 && request.terminal === "rejected" && !request.children.length),
 				`${extension} has an accepted request without a closed terminal outcome`);
 			requests.add(request.id);
+			if (request.status >= 200 && request.status < 300) subjects.add(request.subjectRef!);
 			const domains = new Set<Source>();
 			request.children.forEach(child => visit(child, request, domains));
 			assert(!request.children.length || (domains.has("platform-db") && domains.has("directory-db") && domains.has("worker")),
 				`${extension} accepted request lacks independent downstream terminal coverage`);
 		}
 		assert(visited.size === ops.size, `${extension} has unattributed downstream records`);
+		assert(subjects.size >= attempt.subjectCount && attempt.passedTemplates.every(template => passedTemplates.has(template)),
+			`${extension} downstream evidence conflicts with the Plan's observed subjects or templates`);
 		return { row, saves, lists, reads };
 	});
 }

@@ -12,6 +12,7 @@ const workflow = ".github/workflows/deploy-production.yml";
 const workflowId = 430114487;
 const sha = /^[0-9a-f]{40}$/u;
 const runId = /^[1-9][0-9]{0,14}$/u;
+const acceptanceTemplates = ["claude", "codex", "opencode", "pi"] as const;
 
 type Api = (path: string, flags?: string[]) => any;
 type Reader = Pick<ReturnType<typeof previewArtifactReader>, "readVerified">;
@@ -94,11 +95,17 @@ function originalAttempt(expected: Expected, listed: any, api: Api, reader: Read
 	const plan = readReceipt(run, command, "plan", expectedPlan === "success", reader, planArchive);
 	if (command === "accept") {
 		const { receipt } = plan;
+		const { accept } = receipt;
 		assert(receipt.revisionBefore === historicalProductionBaseline.revision && receipt.revisionAfter === undefined &&
 			receipt.version === historicalProductionBaseline.version && receipt.sourceSha === historicalProductionBaseline.sourceSha &&
 			isDeepStrictEqual(receipt.publication, historicalProductionBaseline.publication) &&
 			Array.isArray(receipt.steps) && receipt.steps.length === 1 && receipt.steps[0]?.name === "accept" && receipt.steps[0].exitCode === 1 &&
-			receipt.log === `deploy-log-${id}-1-plan` && receipt.logNamespace === "agent-infra-deploy-logs",
+			receipt.log === `deploy-log-${id}-1-plan` && receipt.logNamespace === "agent-infra-deploy-logs" &&
+			accept?.passed === false && Number.isSafeInteger(accept.subjectCount) && accept.subjectCount >= 0 &&
+			accept.templates && Object.keys(accept.templates).length === acceptanceTemplates.length &&
+			acceptanceTemplates.every(template => typeof accept.templates[template] === "boolean") &&
+			accept.passedTemplateCount === acceptanceTemplates.filter(template => accept.templates[template]).length &&
+			(accept.subjectCount > 0 || accept.passedTemplateCount === 0),
 			"historical acceptance did not execute the original production command");
 	}
 	if (id === additionalHistoricalAcceptance.attempt[0]) {
@@ -267,6 +274,8 @@ export function readBaselineHistory(
 		acceptanceHistory: attempts.filter(({ plan }) => plan.receipt.command === "accept").map(({ run, planStep, plan }) => ({
 			run: run.id as number, executor: run.head_sha as string, plan: plan.artifact,
 			startedAt: planStep.started_at as string, completedAt: planStep.completed_at as string,
+			subjectCount: plan.receipt.accept.subjectCount as number,
+			passedTemplates: acceptanceTemplates.filter(template => plan.receipt.accept.templates[template]),
 			...(plan.receipt.log && { log: plan.receipt.log as string, logNamespace: plan.receipt.logNamespace as string }),
 		})),
 		...(designatedRun && { anchorCommands, anchorMeasurement, latestPlan: {

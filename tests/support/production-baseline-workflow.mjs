@@ -1197,6 +1197,15 @@ if (postClaimDrift) {
 					user: { username: "another-writer" },
 				});
 			}
+			if (postClaimDrift === "acceptance-audit-multivalue") {
+				observation.events
+					.find(
+						(event) => event.auditID === "event-acceptance-49956852088-save",
+					)
+					.user.extra["agent-infra.agora.io/github-run-id"].unshift(
+						"49956777777",
+					);
+			}
 			return observation;
 		},
 		readRedemptions() {
@@ -1208,6 +1217,13 @@ if (postClaimDrift) {
 			if (postClaimDrift === "acceptance-after-claim" && claimed())
 				records.acceptance.at(-1).operations[0].completedAt =
 					"2026-12-17T07:00:00Z";
+			if (postClaimDrift === "acceptance-template-missing")
+				records.acceptance
+					.at(-1)
+					.operations.find(
+						(operation) =>
+							operation.source === "worker" && operation.template === "claude",
+					).result = "failed";
 			return records;
 		},
 	});
@@ -1215,11 +1231,16 @@ if (postClaimDrift) {
 		applyAction,
 		postClaimDrift === "late-migration"
 			? /Job creation/u
-			: /changed after (?:consumption|initial confirmation)|native production Plan|production original artifact|independent post-Plan production Verify|audit source changed|consumption audit unavailable|downstream operation|protected log changed/u,
+			: /changed after (?:consumption|initial confirmation)|native production Plan|production original artifact|independent post-Plan production Verify|audit source changed|consumption audit unavailable|downstream operation|protected log changed|audit identity conflicts|observed subjects or templates/u,
 	);
+	const stoppedBeforeClaim = [
+		"acceptance-before-claim",
+		"acceptance-audit-multivalue",
+		"acceptance-template-missing",
+	].includes(postClaimDrift);
 	assert.equal(
 		apply.baselineConsumption?.state,
-		["audit-split", "acceptance-before-claim"].includes(postClaimDrift)
+		postClaimDrift === "audit-split" || stoppedBeforeClaim
 			? undefined
 			: "consumed",
 	);
@@ -1229,7 +1250,7 @@ if (postClaimDrift) {
 				event.verb === "patch" &&
 				event.requestURI.includes("fieldManager=production-baseline"),
 		).length,
-		postClaimDrift === "acceptance-before-claim" ? 0 : 1,
+		stoppedBeforeClaim ? 0 : 1,
 	);
 	process.exit(0);
 }

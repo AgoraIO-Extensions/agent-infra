@@ -22,6 +22,17 @@ function acceptanceRecords(archives, installationId, namespaceUid) {
 		if (!archive) return [];
 		const at = (seconds) =>
 			new Date(Date.parse(start) + seconds * 1_000).toISOString();
+		const passed = Object.entries(JSON.parse(archive.text).accept.templates)
+			.filter(([, result]) => result)
+			.map(([template]) => template);
+		const templates = passed.length ? passed : ["codex"];
+		const ids = (template) => ({
+			request: `request-${run}-${template}`,
+			platform: `platform-${run}-${template}`,
+			directory: `directory-${run}-${template}`,
+			worker: `worker-${run}-${template}`,
+		});
+		const subjectRef = `synthetic-subject-${run}`;
 		const records = {
 			run,
 			attempt: 1,
@@ -47,30 +58,41 @@ function acceptanceRecords(archives, installationId, namespaceUid) {
 				from: start,
 				through: "2026-12-17T06:17:00Z",
 			})),
-			requests: [
-				{
-					id: `request-${run}`,
-					origin: "production-acceptance",
-					status: 201,
-					installationId,
-					namespaceUid,
-					startedAt: at(2),
-					completedAt: at(3),
-					terminal: "cleaned",
-					children: [`platform-${run}`, `directory-${run}`, `worker-${run}`],
-				},
-			],
-			operations: ["platform-db", "directory-db", "worker"].map((source) => ({
-				id: `${source.replace("-db", "")}-${run}`,
-				source,
-				parent: `request-${run}`,
+			requests: templates.map((template) => ({
+				id: ids(template).request,
+				origin: "production-acceptance",
+				status: 201,
 				installationId,
 				namespaceUid,
-				startedAt: at(2.1),
-				completedAt: at(4),
-				terminal: "rolled-back",
-				children: [],
+				subjectRef,
+				template,
+				startedAt: at(2),
+				completedAt: at(3),
+				terminal: "cleaned",
+				children: [
+					ids(template).platform,
+					ids(template).directory,
+					ids(template).worker,
+				],
 			})),
+			operations: templates.flatMap((template) =>
+				["platform-db", "directory-db", "worker"].map((source) => ({
+					id: ids(template)[source.replace("-db", "")],
+					source,
+					parent: ids(template).request,
+					installationId,
+					namespaceUid,
+					subjectRef,
+					template,
+					startedAt: at(2.1),
+					completedAt: at(4),
+					terminal: source === "worker" ? "cleaned" : "rolled-back",
+					...(source === "worker" && {
+						result: passed.includes(template) ? "passed" : "failed",
+					}),
+					children: [],
+				})),
+			),
 		};
 		return [records];
 	});

@@ -583,6 +583,12 @@ export function actionsFixture() {
 		for (const [name, artifact, digest] of entries) {
 			const phase = name.includes("-apply-") ? "apply" : "plan";
 			const command = title.split(" | ").at(-1);
+			const passedTemplates =
+				id === 49478174823
+					? ["claude", "opencode", "pi"]
+					: id === 49699318331 || id === 49956852088
+						? ["claude", "pi"]
+						: [];
 			const passed =
 				jobs.get(id).find((job) => job.name.toLowerCase() === phase)
 					.conclusion === "success";
@@ -607,6 +613,17 @@ export function actionsFixture() {
 						steps: [{ name: "accept", exitCode: 1 }],
 						log: `deploy-log-${id}-1-plan`,
 						logNamespace: "agent-infra-deploy-logs",
+						accept: {
+							passed: false,
+							subjectCount: Number(passedTemplates.length > 0),
+							passedTemplateCount: passedTemplates.length,
+							templates: Object.fromEntries(
+								["claude", "codex", "opencode", "pi"].map((template) => [
+									template,
+									passedTemplates.includes(template),
+								]),
+							),
+						},
 					}),
 					...(id === 49325066018 &&
 						phase === "apply" && {

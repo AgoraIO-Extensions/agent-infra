@@ -290,6 +290,7 @@ const evidence = () =>
 					{ verb: "list" },
 				);
 				list.requestURI = `/api/v1/namespaces/${namespace}/secrets?labelSelector=agent-infra.agora.io%2Fdeploy-log%3Dtrue`;
+				delete list.objectRef.name;
 				const fallback = audit(
 					run,
 					`acceptance-${run}-list-fallback`,
@@ -300,6 +301,7 @@ const evidence = () =>
 				);
 				fallback.requestURI =
 					"/api/v1/namespaces/agent-infra-deployer/secrets?labelSelector=agent-infra.agora.io%2Fdeploy-log%3Dtrue";
+				delete fallback.objectRef.name;
 				return [save, list, fallback];
 			}),
 		)
