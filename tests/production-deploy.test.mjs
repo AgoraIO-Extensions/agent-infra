@@ -13973,7 +13973,9 @@ test("#5443 a deploy or diff Plan lists the offline checks it completed", (t) =>
 		if (input.DEPLOY_COMMAND === "diff") {
 			const privateCommand = options.preflightReady === false ? "gate" : "diff";
 			assert.ok(
-				h.calls().some((call) => call.startsWith(`deploy.sh prod ${privateCommand}`)),
+				h
+					.calls()
+					.some((call) => call.startsWith(`deploy.sh prod ${privateCommand}`)),
 			);
 		}
 		assert.ok(
