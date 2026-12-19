@@ -105,6 +105,10 @@ type MeasurementRecord = {
 type Ledger = Record<string, MeasurementRecord>;
 type SecretData = Record<string, string>;
 type ArchiveWrite = { snapshot: ResultSnapshot; active?: ResultSnapshot };
+export type RecoveryPreflightStore = {
+	metadata: { uid: string; resourceVersion: string; annotations?: Record<string, string> };
+	data: SecretData;
+};
 type Adoption = { tuple: MeasurementTuple; attemptId: string };
 type KubeCommand = (args: string[]) => Promise<string> | string;
 
@@ -276,7 +280,7 @@ function decode(value: string | undefined): Ledger {
 }
 
 /** Projects the original execution and fingerprints all ledger records it did not own. */
-export function historicalMeasurementAttempts(encoded: string, run: string, attempt: string) {
+export function historicalMeasurementAttempts(encoded: string | undefined, run: string, attempt: string) {
 	const records = decode(encoded);
 	const owns = (entry: MeasurementAttempt) => entry.origin.run === run && entry.origin.attempt === attempt;
 	const fingerprint = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -353,10 +357,13 @@ export function createPreflightAttemptStore(kubectl: KubeCommand, { now = Date.n
 
 	async function mutateRecords<T>(update: (records: Ledger, data: SecretData) => {
 		result: T; next?: Ledger; archive?: ArchiveWrite;
-	}, expected?: { uid: string }): Promise<T> {
+	}, expected?: { uid: string }, recovery?: { expected: RecoveryPreflightStore; accept: (value: RecoveryPreflightStore) => void }): Promise<T> {
 		let observed = await load();
 		const uid = observed.metadata.uid;
 		assert(!expected || uid === expected.uid, "PREFLIGHT_ATTEMPT_STORE_MOVED");
+		assert(!recovery || (uid === recovery.expected.metadata.uid &&
+			observed.metadata.resourceVersion === recovery.expected.metadata.resourceVersion &&
+			isDeepStrictEqual(observed.data, recovery.expected.data)), "PREFLIGHT_ATTEMPT_STORE_MOVED");
 		for (let remaining = 3; remaining > 0; remaining--) {
 			const { result, next, archive } = update(observed.records, observed.data);
 			if (!next && !archive) return result;
@@ -365,7 +372,7 @@ export function createPreflightAttemptStore(kubectl: KubeCommand, { now = Date.n
 			assert(body.length <= maxUncompressedBytes, "PREFLIGHT_ATTEMPT_STORE_FULL");
 			const data: SecretData = { ...observed.data, [attemptsDataField]: gzipSync(body).toString("base64") };
 			const room = preflightResultByteLimit(data);
-			if (archive) data["results.gz"] = pack(archive.snapshot, unpack(data["results.gz"]), archive.active, room);
+			if (archive) data["results.gz"] = pack(archive.snapshot, recovery ? [] : unpack(data["results.gz"]), archive.active, room);
 			assert(Buffer.from(data["results.gz"] ?? "", "base64").length <= room,
 				"PREFLIGHT_ATTEMPT_STORE_FULL");
 			const patch = [
@@ -373,13 +380,15 @@ export function createPreflightAttemptStore(kubectl: KubeCommand, { now = Date.n
 				{ op: "test", path: "/metadata/resourceVersion", value: observed.metadata.resourceVersion },
 				{ op: "add", path: "/data", value: data },
 			];
+			let committed: RecoveryPreflightStore | undefined;
 			try {
 				// kubectl reopens the path and Node child stdin on Linux is a socket.
 				const directory = await mkdtemp(join(tmpdir(), "preflight-attempt-patch-"));
 				try {
 					const file = join(directory, "patch.json");
 					await writeFile(file, JSON.stringify(patch), { mode: 0o600, flag: "wx" });
-					await kubectl(["patch", "secret", preflightResultSecret, "--type=json", "--patch-file", file, "-o", "name"]);
+					const output = await kubectl(["patch", "secret", preflightResultSecret, "--type=json", "--patch-file", file, "-o", recovery ? "json" : "name"]);
+					if (recovery) committed = JSON.parse(output);
 				} finally {
 					await rm(directory, { recursive: true, force: true });
 				}
@@ -388,6 +397,15 @@ export function createPreflightAttemptStore(kubectl: KubeCommand, { now = Date.n
 			}
 			observed = await load();
 			assert(observed.metadata.uid === uid, "PREFLIGHT_ATTEMPT_STORE_MOVED");
+			if (recovery) {
+				assert(committed?.metadata?.uid === uid &&
+					committed.metadata.resourceVersion !== recovery.expected.metadata.resourceVersion &&
+					committed.metadata.resourceVersion === observed.metadata.resourceVersion &&
+					isDeepStrictEqual(committed.data, data) && isDeepStrictEqual(observed.data, data),
+					"PREFLIGHT_ATTEMPT_STORE_MOVED");
+				recovery.accept(committed);
+				return result;
+			}
 			if (Object.entries(next ?? {}).every(([key, value]) => isDeepStrictEqual(observed.records[key], value)) &&
 				(!archive || hasArchive(observed.data, archive.snapshot))) return result;
 		}
@@ -457,7 +475,8 @@ export function createPreflightAttemptStore(kubectl: KubeCommand, { now = Date.n
 		 * hold the exact capacity receipt the attempt recorded, and a candidate it adopts must still be valid at each write;
 		 * image digest and configuration are bound by the tuple key.
 		 */
-		async completeMeasurements(bindings: Adoption[], snapshot: ResultSnapshot, run: { run: string; attempt: string }, active?: ResultSnapshot) {
+		async completeMeasurements(bindings: Adoption[], snapshot: ResultSnapshot, run: { run: string; attempt: string },
+			active?: ResultSnapshot, recovery?: RecoveryPreflightStore) {
 			assert(bindings.length > 0 && bindings.length <= maxPreflightMeasurementBatch, "PREFLIGHT_ATTEMPT_ARCHIVE_UNCONFIRMED");
 			const entries = bindings.map(({ tuple, attemptId }) => {
 				assert(snapshot.source === tuple.appSource, "PREFLIGHT_ATTEMPT_ARCHIVE_SOURCE_MISMATCH");
@@ -466,6 +485,7 @@ export function createPreflightAttemptStore(kubectl: KubeCommand, { now = Date.n
 			});
 			assert(new Set(entries.map(([key]) => key)).size === entries.length, "PREFLIGHT_ATTEMPT_ARCHIVE_UNCONFIRMED");
 			const archiveSha256 = preflightArchiveSha256(snapshot);
+			let committed: RecoveryPreflightStore | undefined;
 			await mutateRecords((records, data) => {
 				const next: Ledger = {};
 				const at = now();
@@ -487,9 +507,13 @@ export function createPreflightAttemptStore(kubectl: KubeCommand, { now = Date.n
 					next[key] = { ...record, attempts: attempts.map(candidate =>
 						candidate.attemptId === attemptId ? { ...candidate, adoptedArchiveSha256: archiveSha256 } : candidate) };
 				}
-				if (Object.keys(next).length === 0 && hasArchive(data, snapshot)) return { result: undefined };
+				if (Object.keys(next).length === 0 && hasArchive(data, snapshot)) {
+					assert(!recovery, "PREFLIGHT_ATTEMPT_EVIDENCE_MOVED");
+					return { result: undefined };
+				}
 				return { result: undefined, next, archive: { snapshot, active } };
-			});
+			}, undefined, recovery && { expected: recovery, accept: value => { committed = value; } });
+			return committed;
 		},
 	};
 }

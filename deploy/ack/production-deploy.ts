@@ -8,7 +8,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { kubernetesRunnerCaFile, oidcKubeconfig } from "./github-oidc-credential.ts";
 import { composeAppChart, dispatchSha, loadAppSourceModule, loadAppSourceScripts, requireAppSourceChart } from "./app-executor.ts";
 import { exportSnapshot, pack, parseStatus, preflightCapacityInputSha256, profileKey, readMountedInputs, restore, snapshotAdoptionKeys, unpack, type ResultSnapshot } from "./preflight-results.ts";
-import { createPreflightAttemptStore, measurementAttemptLimit, measurementTupleKey, preflightResultByteLimit, productionMeasurementAuthorizationRevision, type MeasurementTuple } from "./preflight-attempts.ts";
+import { createPreflightAttemptStore, measurementAttemptLimit, measurementTupleKey, preflightResultByteLimit, productionMeasurementAuthorizationRevision, type MeasurementTuple, type RecoveryPreflightStore } from "./preflight-attempts.ts";
+import { readRecoveryPreflightStore, recoveryResultPatch, verifyPreparedRecoveryResults, verifyRecoveryMeasurementChanges, verifyRecoveryResultCommit } from "./production-baseline-preflight.ts";
 import { deploymentRepositoryHistory } from "./deployment-repository-history.ts";
 import type { CachePreparationReceipt } from "./production-image-cache.ts";
 import { adoptedProductionRelease, productionAdoptionHistoryLimit, type FailedApply, type ProductionAdoption } from "./production-adoption.ts";
@@ -2178,7 +2179,7 @@ function bindProductionMeasurement(context: Context, verified: Awaited<ReturnTyp
 	context.env.AGENT_INFRA_PREFLIGHT_PROTECTION_FILE = file;
 }
 
-async function completeProductionMeasurements(context: Context, snapshot: ResultSnapshot, active?: ResultSnapshot) {
+async function completeProductionMeasurements(context: Context, snapshot: ResultSnapshot, active?: ResultSnapshot, recovery?: RecoveryPreflightStore) {
 	const directory = join(context.work, "preflight-adoptions");
 	const store = createPreflightAttemptStore(baselineKubectl(context));
 	const bindings = readdirSync(directory).map(name => {
@@ -2191,7 +2192,7 @@ async function completeProductionMeasurements(context: Context, snapshot: Result
 	});
 	try {
 		const run = context.receipt.run!;
-		await store.completeMeasurements(bindings, snapshot, { run: run.id, attempt: run.attempt }, active);
+		return await store.completeMeasurements(bindings, snapshot, { run: run.id, attempt: run.attempt }, active, recovery);
 	} catch (error) {
 		appendFileSync(context.log, `\nPreflight result adoption: ${error instanceof Error ? error.message : "unknown"}\n`);
 		throw new DeployError("DEPLOY_PREFLIGHT_ADOPTION_UNCONFIRMED", "this run's measurements could not be confirmed in the result archive");
@@ -2412,11 +2413,13 @@ async function preparation(context: Context, renderedCandidate?: string) {
 	const root = join(laneRoot, ".secrets", "prod");
 	const source = context.receipt.sourceSha!;
 	const kubectl = ["--request-timeout=30s", "-n", secretNamespace];
-	const secret = JSON.parse(capture(context, "kubectl", [...kubectl, "get", "secret", resultSecret, "-o", "json"], { secret: true }));
+	const readResults = () => JSON.parse(capture(context, "kubectl", [...kubectl, "get", "secret", resultSecret, "-o", "json"], { secret: true }));
+	const secret = readResults();
+	const recovery = context.inputs.baselineConfirmation ? readRecoveryPreflightStore(secret) : undefined;
 	const version = secret.metadata?.resourceVersion;
 	if (typeof version !== "string" || !version) throw new DeployError("DEPLOY_PREFLIGHT_STORE_INVALID", "missing result Secret version");
 	const encoded = secret.data?.["results.gz"];
-	const stored = unpack(encoded);
+	const stored = recovery ? [] : unpack(encoded);
 
 	// Use the selected release's actual Worker manifest for both cache selection and measurement.
 	const manifest = renderedCandidate ?? join(context.work, "preflight-worker.yaml");
@@ -2450,6 +2453,8 @@ async function preparation(context: Context, renderedCandidate?: string) {
 		matchesLive(snapshot.files, [profileKey, ...snapshotAdoptionKeys(snapshot)]);
 	if (context.livePreflightArchive && (archived.length !== 1 || !matchesActive(archived[0]!)))
 		throw new DeployError("DEPLOY_PREFLIGHT_ARCHIVE_INVALID", "current Helm revision does not match its archived results");
+	if (recovery && (context.selectedRevision !== historicalProductionBaseline.revision || !archived[0]))
+		throw new DeployError("DEPLOY_PREFLIGHT_ARCHIVE_INVALID", "recovery requires the mounted original r176 archive");
 	const active = archived[0] ?? stored.find(matchesActive);
 	if (verifying && context.liveBaselineHash) {
 		restoreSecretBaseline(root, source, context.liveBaselineScoped === true, context.liveBaselineHash, baselineKubectl(context), !!active);
@@ -2457,7 +2462,7 @@ async function preparation(context: Context, renderedCandidate?: string) {
 	}
 	let checked = status();
 	const isSelected = (item: ResultSnapshot) => item.source === source && item.capacity === checked.capacityInputSha256;
-	const candidates = verifying ? (active ? [active] : []) : [
+	const candidates = verifying || recovery ? (active ? [active] : []) : [
 		...[...archived, ...stored].filter(isSelected), ...[...archived, ...stored].filter(item => !isSelected(item)),
 	];
 	let selected: ResultSnapshot | undefined;
@@ -2468,12 +2473,12 @@ async function preparation(context: Context, renderedCandidate?: string) {
 		restore(root, source, checked.releaseScoped, candidate, checked.codexOnly);
 		checked = status();
 		selected = candidate;
-		matchingCapacity = candidate.capacity === checked.capacityInputSha256;
+		matchingCapacity = candidate.capacity === checked.capacityInputSha256 && (!recovery || candidate.source === source);
 		if (matchingCapacity && checked.current && checked.retained) break;
 	}
 	let profilesMatch = matchingCapacity && checked.sameInstallation;
 	let adoptionsMatch = matchingCapacity;
-	if (!selected) {
+	if (!selected && !recovery) {
 		// The one-time legacy import requires a byte match to this revision for each reusable part.
 		const mounted = readMountedInputs(root, source, checked);
 		profilesMatch = matchingCapacity && checked.sameInstallation && matchesLive(mounted, [profileKey]);
@@ -2520,12 +2525,36 @@ async function preparation(context: Context, renderedCandidate?: string) {
 			throw new DeployError("DEPLOY_PREFLIGHT_PROTECTION_UNAVAILABLE", "the measurement projection changed the ordinary selection");
 		context.receipt.preflightMeasurementKeys = keys;
 	}
+	let committed: RecoveryPreflightStore | undefined;
+	const readRecoveryResults = (measured = false) => {
+		const observed = readRecoveryPreflightStore(readResults());
+		if (!measured) {
+			if (!isDeepStrictEqual(observed, committed ?? recovery))
+				throw new DeployError("DEPLOY_PREFLIGHT_STORE_INVALID", "the bound recovery results changed");
+		} else {
+			const run = context.receipt.run!;
+			verifyRecoveryMeasurementChanges(recovery!, observed, {
+				run: run.id, attempt: run.attempt, plan: context.env.PLANNED_ARTIFACT_DIGEST!.replace(/^sha256:/u, ""),
+				keys: context.receipt.preflightMeasurementKeys!, tool: context.receipt.preflightTool,
+			});
+		}
+		return observed;
+	};
 	return {
 		ready: current && retained,
 		manifest,
 		measurementTuples,
 		snapshot: () => exportSnapshot(root, source, checked),
 		releaseScoped: checked.releaseScoped,
+		verifyPreparedResults(baseline: BaselineObject) {
+			if (recovery) {
+				verifyPreparedRecoveryResults(recovery, baseline);
+				readRecoveryResults();
+			}
+		},
+		verifyCommittedResults() {
+			if (committed) readRecoveryResults();
+		},
 		finish(admitMeasurement: () => void) {
 			if (!current || !retained) {
 				startStage(context, "preflight measurement");
@@ -2543,6 +2572,7 @@ async function preparation(context: Context, renderedCandidate?: string) {
 					codes.some(code => /^TEMPLATE_REAL_MODEL_[A-Z_]+$|^ACK_TEMPLATE_PREFLIGHT_[A-Z_]+_(RENEWAL_TIMEOUT|ABORTED)$/u.test(code));
 				const measure = (name: string, command: string) => {
 					for (let round = 1; ; round++) {
+						if (recovery) readRecoveryResults(true);
 						admitMeasurement();
 						// Current preflight also uses this flag when replacing same-key capacity evidence.
 						const env = { ...context.env, AGENT_INFRA_PREFLIGHT_FORCE_RETAINED: remeasureRetained && round === 1 ? "1" : "0" };
@@ -2570,7 +2600,7 @@ async function preparation(context: Context, renderedCandidate?: string) {
 				context.receipt.preflight = "measured";
 			}
 		},
-		async publish(checkDiff: (snapshot: ResultSnapshot) => void, admitResultWrite: () => void): Promise<boolean> {
+		async publish(checkDiff: (snapshot: ResultSnapshot) => void, admitResultWrite: () => void, consumed?: BaselineObject): Promise<boolean> {
 			startStage(context, "result publication");
 			const snapshot = exportSnapshot(root, source, checked);
 			const archiveFile = join(context.work, "revision-preflight-results");
@@ -2585,6 +2615,30 @@ async function preparation(context: Context, renderedCandidate?: string) {
 			}
 			admitResultWrite();
 			startStage(context, "result publication");
+			if (recovery) {
+				const measured = context.receipt.preflight === "measured";
+				const observed = readRecoveryResults(measured);
+				if (measured) {
+					const adopted = await completeProductionMeasurements(context, snapshot, active, observed);
+					committed = adopted && readRecoveryPreflightStore(adopted);
+				} else {
+					if (!isDeepStrictEqual(snapshot, active))
+						throw new DeployError("DEPLOY_PREFLIGHT_ARCHIVE_INVALID", "recovery reuse did not export the original archive");
+					const { patch, data, annotations } = recoveryResultPatch(observed, snapshot, active!, consumed?.marker ?? "");
+					const file = join(context.work, "recovery-preflight-results.patch");
+					writeFileSync(file, JSON.stringify(patch), { mode: 0o600, flag: "wx" });
+					try {
+						committed = readRecoveryPreflightStore(JSON.parse(capture(context, "kubectl",
+							[...kubectl, "patch", "secret", resultSecret, "--type=json", "--patch-file", file, "-o", "json"], { secret: true })));
+						verifyRecoveryResultCommit(observed, committed, { data });
+						if (!isDeepStrictEqual(committed.metadata.annotations, annotations))
+							throw new DeployError("DEPLOY_PREFLIGHT_STORE_INVALID", "the result commit did not bind the consumed baseline");
+					} finally { rmSync(file, { force: true }); }
+				}
+				if (!committed) throw new DeployError("DEPLOY_PREFLIGHT_ADOPTION_UNCONFIRMED", "recovery result publication was not committed");
+				readRecoveryResults();
+				return true;
+			}
 			if (context.receipt.preflight === "measured") await completeProductionMeasurements(context, snapshot, archived.length ? undefined : active);
 			const current = JSON.parse(capture(context, "kubectl", [...kubectl, "get", "secret", resultSecret, "-o", "json"], { secret: true }));
 			if (current.metadata?.uid !== secret.metadata?.uid || typeof current.metadata?.resourceVersion !== "string" ||
@@ -3265,6 +3319,7 @@ async function plan(context: Context): Promise<void> {
 		if (history) output(context, "history_receipt_plan", history.binding);
 		if (context.inputs.baselineConfirmation) {
 			await requireBaselineConfirmation(context);
+			preflight!.verifyPreparedResults(context.receipt.baselinePlan!.snapshot.results);
 			reasons.push(baselineApproval);
 		}
 	}
@@ -3395,6 +3450,8 @@ async function apply(context: Context): Promise<void> {
 			const history = await historyReceiptVerifier(context, preflight.manifest);
 			sessionRecovery = await prepareDeploySessionRecovery(context, preflight.manifest, preflight.ready ? preflight.snapshot : undefined);
 			if (context.inputs.baselineConfirmation) {
+				if (!verifiedPlan?.baselinePlan) throw planMoved();
+				preflight.verifyPreparedResults(verifiedPlan.baselinePlan.snapshot.results);
 				if (!preflight.ready) await validateProductionMeasurement(context, preflight.measurementTuples, verifiedPlan);
 				admitWrite(!preflight.ready);
 				consumedBaseline = await requireBaselineConfirmation(context, verifiedPlan);
@@ -3468,12 +3525,13 @@ async function apply(context: Context): Promise<void> {
 			const resultPublished = await preflight.publish(diff, () => {
 				beforeWrite(measured);
 				effects.preflightAdoption = "unknown";
-			});
+			}, consumedBaseline);
 			if (history) {
 				startStage(context, "recovery evidence");
 				if (!fullManifest) throw invalidHistoryReceipt();
 				const current = history.verify(fullManifest);
 				beforeWrite();
+				preflight.verifyCommittedResults();
 				startStage(context, "result publication");
 				try {
 					if (current.create) {
@@ -3500,6 +3558,7 @@ async function apply(context: Context): Promise<void> {
 			{ env: context.env, stdio: ["ignore", watchFd, watchFd] });
 			try {
 				cache.confirm?.();
+				preflight.verifyCommittedResults();
 				effects.helm = effects.templatePublication = "unknown";
 				required(context, "deploy", ["deploy"]);
 			} finally {

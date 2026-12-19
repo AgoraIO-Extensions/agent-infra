@@ -2112,3 +2112,70 @@ test("the actual Runtime verifier rejects a stale writer even when its service t
 	assert.equal((await submit(request(trustedKey))).status, 200);
 	assert.equal(authorizedSubmissions, 1);
 });
+
+test("#5785 recovery does not adopt measurements after a late results PATCH", async () => {
+	const fixture = secret();
+	let lateWrite;
+	const request = async (args) => {
+		if (args[0] === "patch" && lateWrite) {
+			const patch = lateWrite;
+			lateWrite = undefined;
+			await fixture.request(patch);
+		}
+		return fixture.request(args);
+	};
+	const store = createPreflightAttemptStore(request);
+	const measured = await passedMeasurement(store, tuple);
+	const snapshot = adoptionSnapshot([measured]);
+	const expected = JSON.parse(
+		await request(["get", "secret", preflightResultSecret, "-o", "json"]),
+	);
+	const stale = { ...snapshot, capacity: "7".repeat(64) };
+	const directory = mkdtempSync(join(tmpdir(), "late-results-"));
+	try {
+		const file = join(directory, "patch.json");
+		writeFileSync(
+			file,
+			JSON.stringify([
+				{ op: "test", path: "/metadata/uid", value: expected.metadata.uid },
+				{
+					op: "test",
+					path: "/metadata/resourceVersion",
+					value: expected.metadata.resourceVersion,
+				},
+				{
+					op: "add",
+					path: "/data",
+					value: {
+						...expected.data,
+						"results.gz": gzipSync(JSON.stringify([stale])).toString("base64"),
+					},
+				},
+			]),
+		);
+		lateWrite = [
+			"patch",
+			"secret",
+			preflightResultSecret,
+			"--type=json",
+			"--patch-file",
+			file,
+		];
+		const patches = fixture.patchCount();
+		await assert.rejects(
+			store.completeMeasurements(
+				[{ tuple, attemptId: measured.attemptId }],
+				snapshot,
+				measuringRun,
+				undefined,
+				expected,
+			),
+			/PREFLIGHT_ATTEMPT_STORE_MOVED/u,
+		);
+		assert.equal(fixture.patchCount() - patches, 2);
+		assert.deepEqual(fixture.archive(), [stale]);
+		assert.equal((await store.read(tuple))[0].adoptedArchiveSha256, undefined);
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
