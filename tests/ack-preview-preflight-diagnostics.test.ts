@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { type StdioOptions, spawnSync } from "node:child_process";
 import {
 	closeSync,
+	fchmodSync,
 	linkSync,
 	mkdtempSync,
 	openSync,
@@ -37,8 +38,10 @@ function commandLog(t: TestContext, mode = 0o600) {
 	);
 	t.after(() => rmSync(directory, { recursive: true, force: true }));
 	const file = join(directory, "command.log");
-	const fd = openSync(file, "wx", mode);
+	const fd = openSync(file, "wx", 0o600);
 	t.after(() => closeSync(fd));
+	// Exercise the requested permissions regardless of the test runner's umask.
+	fchmodSync(fd, mode);
 	return { directory, file, fd };
 }
 
