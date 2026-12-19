@@ -7,12 +7,15 @@ import { parseArgs } from "node:util";
 import { prefixPattern } from "../release/image-mirror.ts";
 import { loadPreviewLane } from "./preview-installation.ts";
 import { previewImagePullContext } from "./preview-render-values.ts";
-import { isPreviewSlot } from "./preview-slot.ts";
+import { isPreviewSlot, matchesInstalledPreviewSlot } from "./preview-slot.ts";
 import { WarmError, warmImagePattern, warmNodes } from "./warm-nodes.ts";
 
 const publicRepository = "AgoraIO-Extensions/agent-infra";
 const publishedPrefix = `ghcr.io/${publicRepository.toLowerCase()}`;
 const families = ["platform-amd64", "templates-amd64", "runtime-host"] as const;
+// Fixed target checks, not environment defaults (workflow Spec §10.3).
+const productionNamespace = "agent-infra";
+const dedicatedProductionHistory = "agent-infra-helm-history";
 const nodeRoles = { web: "web", enterpriseDirectorySync: "enterprise-directory-sync" } as const;
 type Manifest = { commitSha?: string; platform?: string; images?: Record<string, { repository: string; digest: string }> };
 type Source = { sha: string; repository?: string; previewSlot?: string };
@@ -39,12 +42,11 @@ function candidateImages(lane: Lane, manifests: Release["manifests"]) {
 	const images = manifests["platform-amd64"].images;
 	if (prefix && Object.values(images ?? {}).some(image => typeof image?.repository !== "string" || !image.repository.startsWith(`${publishedPrefix}/`)))
 		throw new WarmError("WARM_IMAGE_REPOSITORY_NOT_PUBLISHED");
-	return Object.keys(nodeRoles).map(role => {
+	return Object.entries(nodeRoles).map(([role, name]) => {
 		const image = images?.[role];
-		if (typeof image?.repository !== "string" || typeof image.digest !== "string")
-			throw new WarmError("WARM_IMAGE_DIGEST_INVALID");
-		const repository = prefix ? prefix + image.repository.slice(publishedPrefix.length) : image.repository;
-		const reference = `${repository}@${image.digest}`;
+		if (!image || typeof image.digest !== "string") throw new WarmError("WARM_IMAGE_DIGEST_INVALID");
+		if (image.repository !== `${publishedPrefix}/${name}`) throw new WarmError("WARM_IMAGE_REPOSITORY_NOT_PUBLISHED");
+		const reference = `${prefix ?? publishedPrefix}/${name}@${image.digest}`;
 		if (!warmImagePattern.test(reference)) throw new WarmError("WARM_IMAGE_DIGEST_INVALID");
 		return reference;
 	});
@@ -63,6 +65,8 @@ async function readTarget(root: string, environment: string, kubeconfig: string,
 	const source = releaseFile ? release?.source : lane.source;
 	if (!source || typeof source.sha !== "string" || !/^[a-f0-9]{40}$/u.test(source.sha) ||
 		(release && source.repository !== publicRepository)) throw new WarmError("WARM_RELEASE_SOURCE_MISMATCH");
+	if (slot ? !matchesInstalledPreviewSlot(source.previewSlot, slot.id) : source.previewSlot !== undefined)
+		throw new WarmError("WARM_RELEASE_SOURCE_MISMATCH");
 	const manifests = release ? release.manifests : {
 		"platform-amd64": readJson<Manifest>(join(root, "releases", "platform-amd64.json")),
 		"templates-amd64": readJson<Manifest>(join(root, "releases", "templates-amd64.json")),
@@ -74,7 +78,7 @@ async function readTarget(root: string, environment: string, kubeconfig: string,
 	// Reuse the preview renderer's release and slot registry validation for scoped publications.
 	let images: string[];
 	if (source.previewSlot !== undefined) {
-		if (!release || !slot || source.previewSlot !== slot.id)
+		if (!release || !slot)
 			throw new WarmError("WARM_RELEASE_SOURCE_MISMATCH");
 		const pull = await previewImagePullContext(slot, release);
 		lane = pull.lane;
@@ -85,13 +89,19 @@ async function readTarget(root: string, environment: string, kubeconfig: string,
 	const { namespaceUid, installationId } = readJson<{ namespaceUid: string; installationId: string }>(
 		join(root, ".secrets", environment, "material", "installation.json"));
 	if (typeof namespaceUid !== "string" || typeof installationId !== "string") throw new WarmError("WARM_TARGET_INVALID");
-	// The protected executor supplies the current history namespace for older lane inputs.
-	const installedHistory = slot ? undefined : installedHistoryNamespace;
-	if (installedHistory !== undefined && lane.helmHistoryNamespace !== undefined && installedHistory !== lane.helmHistoryNamespace)
+	const production = environment === "prod";
+	if (production && (lane.namespace !== productionNamespace || lane.release !== productionNamespace))
+		throw new WarmError("WARM_TARGET_INVALID");
+	// The protected executor supplies the current history namespace for older production inputs.
+	const installedHistory = production ? installedHistoryNamespace : undefined;
+	const configuredHistory = lane.helmHistoryNamespace;
+	if (installedHistory !== undefined && configuredHistory !== undefined && installedHistory !== configuredHistory)
 		throw new WarmError("WARM_HISTORY_NAMESPACE_CONFLICT");
+	const historyNamespace = installedHistory ?? (configuredHistory === undefined ? lane.namespace : configuredHistory);
+	if (historyNamespace !== lane.namespace && !(production && historyNamespace === dedicatedProductionHistory))
+		throw new WarmError("WARM_HISTORY_NAMESPACE_INVALID");
 	return {
-		environment, namespace: lane.namespace, release: lane.release,
-		historyNamespace: installedHistory ?? lane.helmHistoryNamespace ?? lane.namespace,
+		environment, namespace: lane.namespace, release: lane.release, historyNamespace,
 		clusterUid: lane.cluster.kubeSystemUid, namespaceUid, installationId, sourceSha: source.sha,
 		pullSecret: lane.images?.pullSecret, candidateImages: images,
 	};

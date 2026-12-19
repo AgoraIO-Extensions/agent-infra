@@ -426,13 +426,13 @@ test("mutable image and stale target remain fatal before any write", async () =>
 });
 
 test("the manual entry loads deployment data and writes a private receipt", (t) => {
-	const { root, env, run, receipt, commandLog } = manualFixture(t);
+	const { root, env, run, receipt, commandLog, lane } = manualFixture(t);
 	const result = run();
 	assert.equal(result.status, 0, result.stderr);
 	assert.match(result.stdout, /ECS warm complete: 0 misses/u);
 	assert.equal(statSync(receipt).mode & 0o777, 0o600);
 	const report = JSON.parse(readFileSync(receipt, "utf8"));
-	assert.equal(report.namespace, target.namespace);
+	assert.equal(report.namespace, lane.namespace);
 	assert.equal(report.sourceSha, target.sourceSha);
 	assert.deepEqual(report.images, [
 		`registry.example.test/team/enterprise-directory-sync@sha256:${"c".repeat(64)}`,
@@ -442,13 +442,16 @@ test("the manual entry loads deployment data and writes a private receipt", (t) 
 	]);
 	assert.equal(report.nodes[0].cleanup, "requested");
 	const calls = readFileSync(commandLog, "utf8");
-	assert.match(calls, /history platform -n history --max 10 -o json/u);
+	assert.match(
+		calls,
+		/history agent-infra -n agent-infra-helm-history --max 10 -o json/u,
+	);
 	assert.match(calls, /get deployments agent-infra-web agent-infra-directory/u);
 	assert.ok(!readFileSync(receipt, "utf8").includes(root));
 	assert.ok(!JSON.stringify(report).includes(env.AGENT_INFRA_KUBECONFIG));
 });
 
-function manualFixture(t: TestContext, environment = target.environment) {
+function manualFixture(t: TestContext, environment = "prod") {
 	const root = mkdtempSync(join(tmpdir(), "warm-nodes-fixture-"));
 	t.after(() => rmSync(root, { recursive: true, force: true }));
 	const bin = join(root, "bin");
@@ -471,9 +474,12 @@ function manualFixture(t: TestContext, environment = target.environment) {
 	};
 	const lane = {
 		environment,
-		namespace: target.namespace,
-		release: target.release,
-		helmHistoryNamespace: target.historyNamespace,
+		namespace: environment === "prod" ? "agent-infra" : target.namespace,
+		release: environment === "prod" ? "agent-infra" : target.release,
+		helmHistoryNamespace:
+			environment === "prod"
+				? "agent-infra-helm-history"
+				: target.historyNamespace,
 		cluster: { kubeSystemUid: target.clusterUid },
 		images: {
 			pullPrefix: "registry.example.test/team",
@@ -601,65 +607,80 @@ test("the entry rejects mixed manifest sources before Kubernetes access", (t) =>
 	assert.throws(() => statSync(f.commandLog), { code: "ENOENT" });
 });
 
+function scopedPreviewFixture(
+	t: TestContext,
+	slot: string,
+	historyNamespace = `agent-infra-preview-${slot}`,
+) {
+	const f = manualFixture(t, slot);
+	const releasePrefix = `registry.example.test/team/preview/${slot}`;
+	f.write(`environments/${slot}/lane.json`, {
+		...f.lane,
+		namespace: `agent-infra-preview-${slot}`,
+		release: "agent-infra",
+		helmHistoryNamespace: historyNamespace,
+		images: {
+			...f.lane.images,
+			releasePullPrefix: releasePrefix,
+			retainedTemplateReleases: [],
+		},
+		standardTemplateRegistry: {
+			repositories: ["team/agent-runtime-codex"],
+		},
+	});
+	const publication = (repository: string) => ({
+		repository: `ghcr.io/agoraio-extensions/agent-infra/${repository}`,
+		digest: `sha256:${"f".repeat(64)}`,
+	});
+	const manifest = (images: Record<string, unknown>) => ({
+		schemaVersion: 1,
+		commitSha: target.sourceSha,
+		platform: "linux/amd64",
+		images,
+	});
+	f.write("scoped.json", {
+		source: {
+			repository: "AgoraIO-Extensions/agent-infra",
+			sha: target.sourceSha,
+			previewSlot: slot,
+		},
+		manifests: {
+			"platform-amd64": manifest({
+				...f.platformImages,
+				platformApi: publication("platform-api"),
+				platformWorker: publication("platform-worker"),
+			}),
+			"runtime-host": manifest({
+				runtimeHost: publication("agent-runtime-host"),
+				customBase: publication("custom-agent-base"),
+			}),
+			"templates-amd64": manifest(
+				Object.fromEntries(
+					["codex", "claude", "opencode", "pi"].map((name) => [
+						name,
+						publication(`agent-runtime-${name}`),
+					]),
+				),
+			),
+		},
+	});
+	return {
+		...f,
+		releasePrefix,
+		runScoped: () =>
+			f.run({
+				AGENT_INFRA_RELEASE_FILE: join(f.root, "scoped.json"),
+				WARM_FIXTURE_NO_NODES: "yes",
+			}),
+	};
+}
+
 test("each preview slot loads its own scoped publication and registry prefix", async (t) => {
 	for (const slot of ["p1", "p2", "p3", "p4", "p5"]) {
 		await t.test(slot, (t) => {
-			const f = manualFixture(t, slot);
-			const releasePrefix = `registry.example.test/team/preview/${slot}`;
-			f.write(`environments/${slot}/lane.json`, {
-				...f.lane,
-				namespace: `agent-infra-preview-${slot}`,
-				release: "agent-infra",
-				helmHistoryNamespace: `agent-infra-preview-${slot}`,
-				images: {
-					...f.lane.images,
-					releasePullPrefix: releasePrefix,
-					retainedTemplateReleases: [],
-				},
-				standardTemplateRegistry: {
-					repositories: ["team/agent-runtime-codex"],
-				},
-			});
-			const publication = (repository: string) => ({
-				repository: `ghcr.io/agoraio-extensions/agent-infra/${repository}`,
-				digest: `sha256:${"f".repeat(64)}`,
-			});
-			const manifest = (images: Record<string, unknown>) => ({
-				schemaVersion: 1,
-				commitSha: target.sourceSha,
-				platform: "linux/amd64",
-				images,
-			});
-			f.write("scoped.json", {
-				source: {
-					repository: "AgoraIO-Extensions/agent-infra",
-					sha: target.sourceSha,
-					previewSlot: slot,
-				},
-				manifests: {
-					"platform-amd64": manifest({
-						...f.platformImages,
-						platformApi: publication("platform-api"),
-						platformWorker: publication("platform-worker"),
-					}),
-					"runtime-host": manifest({
-						runtimeHost: publication("agent-runtime-host"),
-						customBase: publication("custom-agent-base"),
-					}),
-					"templates-amd64": manifest(
-						Object.fromEntries(
-							["codex", "claude", "opencode", "pi"].map((name) => [
-								name,
-								publication(`agent-runtime-${name}`),
-							]),
-						),
-					),
-				},
-			});
-			const result = f.run({
-				AGENT_INFRA_RELEASE_FILE: join(f.root, "scoped.json"),
-				WARM_FIXTURE_NO_NODES: "yes",
-			});
+			const f = scopedPreviewFixture(t, slot);
+			const { releasePrefix } = f;
+			const result = f.runScoped();
 			assert.equal(result.status, 0, result.stderr);
 			const receipt = JSON.parse(readFileSync(f.receipt, "utf8"));
 			assert.equal(receipt.namespace, `agent-infra-preview-${slot}`);
@@ -679,18 +700,18 @@ test("each preview slot loads its own scoped publication and registry prefix", a
 
 test("a legacy installation uses the supplied migrated history location", (t) => {
 	const f = manualFixture(t);
-	f.write("environments/test/lane.json", {
+	f.write("environments/prod/lane.json", {
 		...f.lane,
 		helmHistoryNamespace: undefined,
 	});
 	const result = f.run({
-		AGENT_INFRA_HELM_HISTORY_NAMESPACE: "migrated-history",
+		AGENT_INFRA_HELM_HISTORY_NAMESPACE: "agent-infra-helm-history",
 		WARM_FIXTURE_HISTORY: "failed",
 	});
 	assert.equal(result.status, 1);
 	assert.equal(result.stderr.trim(), "WARM_HISTORY_UNREADABLE");
 	const calls = readFileSync(f.commandLog, "utf8");
-	assert.match(calls, /history platform -n migrated-history/u);
+	assert.match(calls, /history agent-infra -n agent-infra-helm-history/u);
 	assert.doesNotMatch(calls, /create|delete/u);
 });
 
@@ -724,4 +745,150 @@ test("a failed migrated history read omits raw Helm errors and stops before writ
 	assert.equal(result.status, 1);
 	assert.equal(result.stderr.trim(), "WARM_HISTORY_UNREADABLE");
 	assert.doesNotMatch(readFileSync(f.commandLog, "utf8"), /create|delete/u);
+});
+
+test("preview history cannot query another slot", (t) => {
+	const f = scopedPreviewFixture(t, "p2", "agent-infra-preview-p3");
+	const result = f.runScoped();
+	assert.equal(result.status, 1);
+	assert.equal(result.stderr.trim(), "WARM_HISTORY_NAMESPACE_INVALID");
+	assert.throws(() => statSync(f.commandLog), { code: "ENOENT" });
+});
+
+test("production history cannot query an unrelated namespace", async (t) => {
+	for (const input of ["lane", "override"]) {
+		await t.test(input, (t) => {
+			const f = manualFixture(t, "prod");
+			f.write("environments/prod/lane.json", {
+				...f.lane,
+				namespace: "agent-infra",
+				release: "agent-infra",
+				helmHistoryNamespace: input === "lane" ? "test-foreign" : undefined,
+			});
+			const result = f.run({
+				WARM_FIXTURE_NO_NODES: "yes",
+				...(input === "override"
+					? { AGENT_INFRA_HELM_HISTORY_NAMESPACE: "test-foreign" }
+					: {}),
+			});
+			assert.equal(result.status, 1);
+			assert.equal(result.stderr.trim(), "WARM_HISTORY_NAMESPACE_INVALID");
+			assert.throws(() => statSync(f.commandLog), { code: "ENOENT" });
+		});
+	}
+});
+
+test("production accepts history in the verified workload namespace without a separate history query", (t) => {
+	const f = manualFixture(t);
+	f.write("environments/prod/lane.json", {
+		...f.lane,
+		helmHistoryNamespace: f.lane.namespace,
+	});
+	const result = f.run({ WARM_FIXTURE_NO_NODES: "yes" });
+	assert.equal(result.status, 0, result.stderr);
+	assert.doesNotMatch(readFileSync(f.commandLog, "utf8"), / history /u);
+});
+
+test("production rejects a different workload namespace even with history at the same location", (t) => {
+	const f = manualFixture(t);
+	f.write("environments/prod/lane.json", {
+		...f.lane,
+		namespace: "test-foreign",
+		release: "test-foreign",
+		helmHistoryNamespace: "test-foreign",
+	});
+	const result = f.run({ WARM_FIXTURE_NO_NODES: "yes" });
+	assert.equal(result.status, 1);
+	assert.equal(result.stderr.trim(), "WARM_TARGET_INVALID");
+	assert.throws(() => statSync(f.commandLog), { code: "ENOENT" });
+});
+
+function unscopedPreviewFixture(t: TestContext, slot: string) {
+	const f = manualFixture(t, slot);
+	const namespace = `agent-infra-preview-${slot}`;
+	f.write(`environments/${slot}/lane.json`, {
+		...f.lane,
+		environment: slot === "p1" ? undefined : slot,
+		namespace,
+		release: "agent-infra",
+		helmHistoryNamespace: namespace,
+	});
+	const manifests = Object.fromEntries(
+		["platform-amd64", "templates-amd64", "runtime-host"].map((name) => [
+			name,
+			{
+				commitSha: target.sourceSha,
+				platform: "linux/amd64",
+				images: name === "platform-amd64" ? f.platformImages : {},
+			},
+		]),
+	);
+	f.write("legacy-release.json", {
+		source: {
+			repository: "AgoraIO-Extensions/agent-infra",
+			sha: target.sourceSha,
+		},
+		manifests,
+	});
+	return {
+		...f,
+		runUnscoped: () =>
+			f.run({
+				AGENT_INFRA_RELEASE_FILE: join(f.root, "legacy-release.json"),
+				WARM_FIXTURE_NO_NODES: "yes",
+			}),
+	};
+}
+
+test("p2 through p5 reject a release file with no preview slot before any command", async (t) => {
+	for (const slot of ["p2", "p3", "p4", "p5"]) {
+		await t.test(slot, (t) => {
+			const f = unscopedPreviewFixture(t, slot);
+			const result = f.runUnscoped();
+			assert.equal(result.status, 1);
+			assert.equal(result.stderr.trim(), "WARM_RELEASE_SOURCE_MISMATCH");
+			assert.throws(() => statSync(f.commandLog), { code: "ENOENT" });
+		});
+	}
+});
+
+test("historical p1 release files still use their configured shared mirror", (t) => {
+	const f = unscopedPreviewFixture(t, "p1");
+	const result = f.runUnscoped();
+	assert.equal(result.status, 0, result.stderr);
+	const receipt = JSON.parse(readFileSync(f.receipt, "utf8"));
+	assert.equal(receipt.namespace, "agent-infra-preview-p1");
+	assert.ok(receipt.images.includes(image));
+	assert.doesNotMatch(readFileSync(f.commandLog, "utf8"), / history /u);
+});
+
+test("a digest from the wrong published repository cannot substitute for the web candidate", (t) => {
+	const f = manualFixture(t);
+	f.write("releases/platform-amd64.json", {
+		commitSha: target.sourceSha,
+		images: {
+			...f.platformImages,
+			web: f.platformImages.enterpriseDirectorySync,
+		},
+	});
+	const swapped = f.run({ WARM_FIXTURE_NO_NODES: "yes" });
+	assert.equal(swapped.status, 1);
+	assert.equal(swapped.stderr.trim(), "WARM_IMAGE_REPOSITORY_NOT_PUBLISHED");
+	assert.throws(() => statSync(f.commandLog), { code: "ENOENT" });
+
+	f.write("environments/prod/lane.json", { ...f.lane, images: undefined });
+	f.write("releases/platform-amd64.json", {
+		commitSha: target.sourceSha,
+		images: {
+			...f.platformImages,
+			web: {
+				...f.platformImages.web,
+				repository: "foreign.example.test/team/web",
+			},
+		},
+	});
+	const foreign = f.run({ WARM_FIXTURE_NO_NODES: "yes" });
+	assert.equal(foreign.status, 1);
+	assert.equal(foreign.stderr.trim(), "WARM_IMAGE_REPOSITORY_NOT_PUBLISHED");
+	assert.throws(() => statSync(f.commandLog), { code: "ENOENT" });
 });
