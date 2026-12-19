@@ -1,0 +1,67 @@
+import { type Dirent, lstatSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+
+const appDirectory = "agent-infra";
+const slot = "(?:prod|p[1-5])";
+const environment = new RegExp(`^${slot}$`, "u");
+const directorySource = new RegExp(`^agent-infra/environments/${slot}/directory-source/`, "u");
+const appConfigurationModule = new RegExp(
+	`^agent-infra/\\.secrets/${slot}/config/(?:api|worker)/[^/]+\\.[cm]?[jt]s$`,
+	"u",
+);
+const scriptExtension = /\.(?:sh|bash|zsh|ksh|fish|[cm]?[jt]s|py|rb|pl|lua|ps1)$/iu;
+const environments = new Set(["agent-infra/environments", "agent-infra/.secrets"]);
+
+/** Returns receipt paths without reading file contents or following symbolic links. */
+export function deploymentRepositoryLayout(root: string): string[] {
+	const outside: string[] = [];
+	const entries = (path: string): Dirent[] => {
+		try {
+			return readdirSync(join(root, path), { withFileTypes: true });
+		} catch {
+			outside.push(`${path} (unreadable)`);
+			return [];
+		}
+	};
+
+	const visit = (parent: string) => {
+		for (const entry of entries(parent)) {
+			const path = `${parent}/${entry.name}`;
+			if (entry.isSymbolicLink() || (environments.has(path) && !entry.isDirectory())) {
+				outside.push(path);
+			} else if (
+				environments.has(parent) &&
+				!(entry.isDirectory() && environment.test(entry.name))
+			) {
+				outside.push(path);
+			} else if (entry.isDirectory()) {
+				if (entry.name === "templates") outside.push(`${path}/`);
+				else visit(path);
+			} else if (
+				entry.isFile() &&
+				!directorySource.test(path) &&
+				!appConfigurationModule.test(path)
+			) {
+				try {
+					const executable = (lstatSync(join(root, path)).mode & 0o111) !== 0;
+					if (scriptExtension.test(entry.name) || executable) outside.push(path);
+				} catch {
+					outside.push(`${path} (unreadable)`);
+				}
+			}
+		}
+	};
+
+	try {
+		if (!lstatSync(root).isDirectory()) return [". (unreadable)"];
+	} catch {
+		return [". (unreadable)"];
+	}
+	for (const entry of entries(".")) {
+		if (entry.name === appDirectory && entry.isDirectory()) visit(appDirectory);
+		else if (entry.name.startsWith(appDirectory)) {
+			outside.push(entry.isDirectory() ? `${entry.name}/` : entry.name);
+		}
+	}
+	return outside.sort();
+}
