@@ -37,6 +37,7 @@ import {
 	runtimeModelInjectionV4,
 } from "@agent-infra/model-catalog";
 import {
+	createWorkloadReconciliationV1,
 	decideSessionSandboxDrainObservationV1,
 	openCodeCompanionResourceProfileRefV1,
 	type SessionSandboxDeletionProgressV1,
@@ -105,6 +106,7 @@ import {
 } from "./workload-deployment.js";
 import { workloadEgressRulesV1 } from "./workload-network.js";
 import {
+	createWorkloadRuntimeV1,
 	type SessionOwnerSecretSourceV1,
 	type WorkloadRuntimeOptionsV1,
 	workloadResourceConfigurationHashV1,
@@ -714,17 +716,18 @@ it.each(["codex", "claude", "pi", "opencode"] as const)(
 			failureCode: null,
 			attempts: 0,
 		};
+		const modelCatalog = createFakeModelCatalogAdapterV1({
+			schemaVersion: 1,
+			revision: projection.catalogRevision,
+			validUntil: time + 600_000,
+			endpoints: projection.options.map((option) => option.endpoint),
+		});
 		const route = (worker: WorkloadRuntimeOptionsV1) =>
 			createProductionConversationRuntimeResolverV2({
 				workload: {
 					...worker,
 					fetch: async () => new Response("ok"),
-					modelCatalog: createFakeModelCatalogAdapterV1({
-						schemaVersion: 1,
-						revision: projection.catalogRevision,
-						validUntil: time + 600_000,
-						endpoints: projection.options.map((option) => option.endpoint),
-					}),
+					modelCatalog: modelCatalog,
 				},
 				signing,
 				serviceToken: sessionSandboxDeploymentTokenFixture,
@@ -960,27 +963,175 @@ it.each(["codex", "claude", "pi", "opencode"] as const)(
 				.toBe(true);
 		}
 
+		const original = {
+			...request,
+			registeredRuntime: { hostPodUid, sessionPodUid: podUid },
+			workload: null,
+			sandboxResource: {
+				...sandboxResource,
+				retainedPaseoSource: {
+					...sandboxResource,
+					deployment,
+					modelProjection: projection,
+				},
+			},
+		};
+		const withdrawnApprovals: readonly Partial<WorkloadRuntimeOptionsV1>[] = [
+			{ templateModelBindings: [] },
+			{ executionCapacityProfiles: [] },
+			{
+				readStandardTemplateReleaseAuthority: async () => ({
+					...authority,
+					runtimeRevision: authority.runtimeRevision + 1,
+				}),
+			},
+			{
+				readStandardTemplateReleaseAuthority: async () => ({
+					...authority,
+					source: {
+						...authority.source,
+						imageDigest: `sha256:${"f".repeat(64)}`,
+					},
+				}),
+			},
+		];
+		const monitorRuntime = createWorkloadRuntimeV1({
+			...options,
+			fetch: async () => new Response("ok"),
+			modelCatalog,
+		});
+		const observeWorkload = vi.spyOn(monitorRuntime, "observe");
+		const promoteWorkload = vi.spyOn(monitorRuntime, "promote");
+		let monitored = workload;
+		const monitor = createWorkloadReconciliationV1({
+			runtime: monitorRuntime,
+			store: {
+				async runNext(_workerId, step) {
+					monitored = await monitorRuntime.runReconciliationStep(
+						monitored,
+						() =>
+							step({
+								state: monitored,
+								configuration,
+								management: {
+									schemaVersion: 1,
+									agentId: deployment.agentId,
+									applicationId: "application-a",
+									applicantId: "owner-a",
+									ownerIds: ["owner-a"],
+									availability: [],
+									decisionReason: null,
+									revision: 1,
+									workloadRevision: 1,
+									fence: 1,
+									status: "available",
+									desiredState: "running",
+									serviceAvailability: "ready",
+									approvalRevision: 1,
+									failureCode: null,
+								},
+								traceId: "expiry-monitor-trace",
+								requestId: "expiry-monitor-request",
+							}),
+					);
+					return "advanced";
+				},
+			},
+		});
+		const resolveMonitoredCandidate = route({
+			...options,
+			readStandardBrowserRelease: async () => ({
+				...(await readBrowserRelease()),
+				validUntil: identity.validUntil,
+			}),
+		});
 		const wallClock = vi
 			.spyOn(Date, "now")
-			.mockReturnValue(identity.validUntil + 1);
+			.mockReturnValue(identity.validUntil - 1);
 		try {
-			await expect(resolve(request)).rejects.toMatchObject({
-				code: "RUNTIME_CANDIDATE_RENEWAL_REVOKED",
-				notSent: true,
-			});
-			for (const command of [
-				"turn.submit",
-				"execution.renew",
-				"session.status",
-			] as const) {
-				const original = await resolve({
-					...registered,
-					command,
-					reuseSignedReadiness: undefined,
+			for (const offset of [-1, 1, 2, 3]) {
+				wallClock.mockReturnValue(identity.validUntil + offset);
+				await expect(monitor.tick("worker-a")).resolves.toBe("advanced");
+				expect(
+					monitored,
+					`Workload at ${offset} ms relative to candidate expiry`,
+				).toMatchObject({
+					phase: "ready",
+					identity: agentIdentity,
+					verified: version,
 				});
-				expect(original.baseUrl).toContain(oldSandbox.resourceName);
-				expect(original).not.toHaveProperty("originalStatusOnly");
+				for (const command of [
+					"turn.submit",
+					"execution.renew",
+					"session.status",
+				] as const) {
+					const original = await resolve({
+						...registered,
+						workload: monitored,
+						command,
+						reuseSignedReadiness: undefined,
+					});
+					expect(original.baseUrl).toContain(oldSandbox.resourceName);
+					expect(original).not.toHaveProperty("originalStatusOnly");
+				}
+				const submitCandidate = resolveMonitoredCandidate({
+					...request,
+					workload: monitored,
+				});
+				const renewCandidate = () =>
+					resolveMonitoredCandidate({
+						...original,
+						workload: monitored,
+						command: "execution.renew",
+					});
+				if (offset < 0) {
+					await expect(submitCandidate).resolves.toMatchObject({
+						baseUrl: acceptedRoute.baseUrl,
+					});
+					await expect(renewCandidate()).resolves.toMatchObject({
+						businessRenewalValidUntil: identity.validUntil,
+					});
+				} else {
+					await expect(submitCandidate).rejects.toMatchObject({
+						code: "RUNTIME_CANDIDATE_RENEWAL_REVOKED",
+						notSent: true,
+					});
+					await expect(renewCandidate()).rejects.toMatchObject({
+						code: "RUNTIME_CANDIDATE_RENEWAL_REVOKED",
+					});
+				}
 			}
+			for (const invalid of withdrawnApprovals) {
+				const denyOrdinary = route({ ...options, ...invalid });
+				for (const command of ["turn.submit", "execution.renew"] as const)
+					await expect(
+						denyOrdinary({
+							...registered,
+							workload: monitored,
+							command,
+							reuseSignedReadiness: undefined,
+						}),
+					).rejects.toMatchObject({
+						code: "RUNTIME_CANDIDATE_RENEWAL_REVOKED",
+					});
+				await expect(
+					denyOrdinary({
+						...registered,
+						workload: monitored,
+						command: "session.status",
+						reuseSignedReadiness: undefined,
+					}),
+				).resolves.toMatchObject({ originalStatusOnly: true });
+			}
+			await expect(
+				createWorkloadRuntimeV1({ ...options, modelCatalog }).promote({
+					...monitored,
+					phase: "promoting",
+				}),
+			).rejects.toThrow("MODEL_CONFIGURATION_UNAVAILABLE");
+
+			expect(observeWorkload).toHaveBeenCalledTimes(4);
+			expect(promoteWorkload).toHaveBeenCalledTimes(4);
 		} finally {
 			wallClock.mockRestore();
 		}
@@ -1021,14 +1172,15 @@ it.each(["codex", "claude", "pi", "opencode"] as const)(
 			},
 		};
 		const writesBeforeResume = f.writes.length;
-		await expect(
-			receiver({ ...options, executionCapacityProfiles: [] })(resume, signal),
-		).rejects.toMatchObject({ code: "policy" });
-		expect(f.writes).toHaveLength(writesBeforeResume);
 		const resumeClock = vi
 			.spyOn(Date, "now")
 			.mockReturnValue(identity.validUntil + 1);
 		try {
+			for (const invalid of withdrawnApprovals)
+				await expect(
+					receiver({ ...options, ...invalid })(resume, signal),
+				).rejects.toMatchObject({ code: "policy" });
+			expect(f.writes).toHaveLength(writesBeforeResume);
 			const resumed = await receiver(options)(resume, signal);
 			expect(resumed).toMatchObject({
 				status: "observed",
@@ -1071,19 +1223,6 @@ it.each(["codex", "claude", "pi", "opencode"] as const)(
 				notSent: true,
 			});
 
-		const original = {
-			...request,
-			registeredRuntime: { hostPodUid, sessionPodUid: podUid },
-			workload: null,
-			sandboxResource: {
-				...sandboxResource,
-				retainedPaseoSource: {
-					...sandboxResource,
-					deployment,
-					modelProjection: projection,
-				},
-			},
-		};
 		await expect(
 			resolve({ ...original, command: "execution.renew" }),
 		).resolves.toMatchObject({

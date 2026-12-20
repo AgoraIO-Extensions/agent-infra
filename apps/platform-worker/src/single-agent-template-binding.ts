@@ -258,6 +258,7 @@ export async function readStdioWorkloadBindingForOrdinarySessionV1(
 	agentId: string,
 	runtimeRevision: number,
 	ordinary: StandardTemplateModelBindingV1,
+	expectedConfigurationRevision?: number,
 ) {
 	const active = source.paseoStdioCandidate;
 	if (
@@ -275,6 +276,8 @@ export async function readStdioWorkloadBindingForOrdinarySessionV1(
 		if (
 			current?.outcome !== "found" ||
 			current.runtimeRevision !== runtimeRevision ||
+			(expectedConfigurationRevision !== undefined &&
+				current.configurationRevision !== expectedConfigurationRevision) ||
 			current.source.imageDigest !== ordinary.imageDigest
 		)
 			return undefined;

@@ -101,6 +101,7 @@ import { runtimeFetch } from "./runtime-transport.js";
 import { matchesSigCoreSdkTrialBinding } from "./sig-core-sdk-trial.js";
 import {
 	readNamedPaseoConfigurationRevisionV1,
+	readStdioWorkloadBindingForOrdinarySessionV1,
 	type WorkerSingleAgentTemplateReleaseV1,
 	type WorkerTemplateBindingSourceV1,
 	workerTemplateBindingsForAgentV1,
@@ -2141,6 +2142,56 @@ export function createWorkloadRuntimeV1(
 		return true;
 	}
 
+	/** The ready route may serve ordinary Sessions after the candidate's business admission expires. */
+	async function readReadyStdioWorkload(state: WorkloadReconciliationStateV1) {
+		const installed = options.paseoStdioCandidate;
+		const { verified, candidate } = state;
+		const capacity = verified?.executionCapacity;
+		if (
+			state.phase !== "ready" ||
+			!state.identity ||
+			state.verifiedRevision === null ||
+			installed?.target.agentId !== state.agentId ||
+			!verified?.deployment ||
+			!capacity ||
+			verified.configuration.source.kind !== "standard" ||
+			!isDeepStrictEqual(candidate.configuration, verified.configuration) ||
+			!isDeepStrictEqual(candidate.deployment, verified.deployment) ||
+			!isDeepStrictEqual(candidate.modelProjection, verified.modelProjection)
+		)
+			return undefined;
+
+		const policy = originalSessionResourcePolicy(
+			options.policy,
+			capacity.resourceConfigurationHash,
+		);
+		if (!policy) return undefined;
+		try {
+			const formal = standardTemplateModelBindingV1(
+				verified.configuration.source,
+				templateModelBindings,
+			);
+			const binding = await readStdioWorkloadBindingForOrdinarySessionV1(
+				catalog,
+				state.agentId,
+				state.sourceConfigurationRevision,
+				formal,
+				installed.target.configurationRevision,
+			);
+			return binding &&
+				verifiedWorkloadCapacityMatchesV1(
+					{ ...options, policy },
+					state,
+					binding,
+				)
+				? binding
+				: undefined;
+		} catch {
+			// Missing formal or installed authority must take the usual reconciliation path.
+			return undefined;
+		}
+	}
+
 	async function observe(
 		state: WorkloadReconciliationStateV1,
 		browserBinding?: SessionBrowserScope,
@@ -2163,8 +2214,13 @@ export function createWorkloadRuntimeV1(
 			observedCapabilities.delete(state);
 			assertTrialSourceAllowed(state);
 			if (!state.identity) return "pending" as const;
+			const readback =
+				installedStdioReadback ??
+				(reconciliationObservation
+					? await readReadyStdioWorkload(state)
+					: undefined);
 			await restoreSnapshotProjection(state);
-			if (!(await observeRecoveryBindings(state, installedStdioReadback)))
+			if (!(await observeRecoveryBindings(state, readback)))
 				return "drifted" as const;
 			const snapshotProjection = snapshotProjections.get(state);
 			if (
@@ -2200,7 +2256,7 @@ export function createWorkloadRuntimeV1(
 					);
 				return health;
 			}
-			const currentConfigurationRevision = installedStdioReadback
+			const currentConfigurationRevision = readback
 				? undefined
 				: await currentNamedPaseoRevision(state.agentId);
 			if (state.phase === "ready" && candidateKeyless(state))
@@ -2208,7 +2264,7 @@ export function createWorkloadRuntimeV1(
 					state,
 					currentConfigurationRevision,
 					true,
-					installedStdioReadback,
+					readback,
 				);
 			let capabilities: WorkloadCapabilitiesV1 | undefined;
 			let passedPodUid: string | undefined;
@@ -2222,7 +2278,7 @@ export function createWorkloadRuntimeV1(
 				false,
 				browserBinding,
 				{
-					installedStdioReadback,
+					installedStdioReadback: readback,
 					passed(podUid, podResourceVersion) {
 						passedPodUid = podUid;
 						if (podResourceVersion)
@@ -3623,9 +3679,10 @@ export function createWorkloadRuntimeV1(
 				return;
 			}
 			// 只在本次晋升的短窗口内复用未变化 Pod 的证明；仍核对资源与 HTTP health。
-			const currentConfigurationRevision = await currentNamedPaseoRevision(
-				state.agentId,
-			);
+			const installedStdioReadback = await readReadyStdioWorkload(state);
+			const currentConfigurationRevision = installedStdioReadback
+				? undefined
+				: await currentNamedPaseoRevision(state.agentId);
 			const adapter = createAdapter(
 				undefined,
 				state,
@@ -3633,6 +3690,7 @@ export function createWorkloadRuntimeV1(
 				false,
 				undefined,
 				{
+					installedStdioReadback,
 					reuse(podUid, podResourceVersion) {
 						const age = pass ? performance.now() - pass.passedAt : -1;
 						return (
@@ -3656,8 +3714,16 @@ export function createWorkloadRuntimeV1(
 				},
 				currentConfigurationRevision,
 			);
-			await revalidateCandidateCatalog(state, currentConfigurationRevision);
-			if (!state.identity || !(await observeRecoveryBindings(state)))
+			await revalidateCandidateCatalog(
+				state,
+				currentConfigurationRevision,
+				false,
+				installedStdioReadback,
+			);
+			if (
+				!state.identity ||
+				!(await observeRecoveryBindings(state, installedStdioReadback))
+			)
 				throw new WorkloadKubernetesError("conflict");
 			if (
 				state.phase === "promoting" &&
