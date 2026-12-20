@@ -63,6 +63,7 @@ export class AcceptanceSseError extends Error {
 }
 
 const causeCodes = new Set(["ECONNRESET", "ETIMEDOUT", "EPIPE", "ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN"]);
+const submissionStops = new Set(["SSE_AUTHORIZATION_REVOKED", "SSE_CURSOR_EXPIRED", "SSE_RELOAD_REQUIRED"]);
 const maxReconnects = 3;
 const reference = (value: unknown): value is string => typeof value === "string" && value.length > 0 && !/[\r\n\0]/u.test(value);
 const trace = (value: unknown) => typeof value === "string" &&
@@ -229,8 +230,14 @@ export function openAcceptanceEventStream(open: AcceptanceEventConnect, conversa
 		});
 	}
 
+	function throwIfSubmissionBlocked(submissionTime?: number) {
+		if (!failure || (submissionTime === undefined && !submissionStops.has(failure.code))) return;
+		sentAt = submissionTime;
+		throw error(failure.code);
+	}
+
 	connect();
-	return { events: events as readonly ObservedEvent[], wait, diagnostics,
+	return { events: events as readonly ObservedEvent[], wait, diagnostics, throwIfSubmissionBlocked,
 		get closed() { return closed; },
 		close: () => fail("SSE_CLIENT_CLOSED"),
 	};

@@ -47,6 +47,7 @@ export async function withAcceptanceCredential<Credential>({
 	exercise(credential: Credential): Promise<void>;
 	release(credential: Credential): Promise<void>;
 }) {
+	cancellation.signal.throwIfAborted();
 	const credential = await issue();
 	try {
 		await cancellation.untilCancelled(() => exercise(credential));
@@ -85,16 +86,21 @@ export async function releaseAcceptanceResources({
 		templates: Record<string, { agentId?: string }>;
 	};
 }) {
+	let revoked = false;
 	try {
-		receipt.apiCredentialRevoked = await revoke();
-		if (!receipt.apiCredentialRevoked) throw new Error("ACCEPTANCE_CREDENTIAL_REVOCATION_FAILED");
-	} finally {
-		try {
-			if (stop) receipt.stoppedAgents = await stop();
-			if (receipt.stoppedAgents?.some(entry => !("status" in entry) || entry.status !== 202))
-				receipt.error ??= "ACCEPTANCE_AGENT_CLEANUP_PENDING";
-		} finally {
-			for (const result of Object.values(receipt.templates)) delete result.agentId;
-		}
+		revoked = receipt.apiCredentialRevoked = await revoke();
+	} catch {
+		// The release receipt must never contain transport exception text.
 	}
+	try {
+		if (stop) receipt.stoppedAgents = await stop();
+		if (receipt.stoppedAgents?.some(entry => !("status" in entry) || entry.status !== 202))
+			receipt.error ??= "ACCEPTANCE_AGENT_CLEANUP_PENDING";
+	} catch {
+		receipt.error ??= "ACCEPTANCE_AGENT_CLEANUP_FAILED";
+		if (revoked) throw new Error("ACCEPTANCE_AGENT_CLEANUP_FAILED");
+	} finally {
+		for (const result of Object.values(receipt.templates)) delete result.agentId;
+	}
+	if (!revoked) throw new Error("ACCEPTANCE_CREDENTIAL_REVOCATION_FAILED");
 }

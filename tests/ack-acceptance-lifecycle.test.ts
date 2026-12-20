@@ -139,3 +139,63 @@ test("release revokes before stopping Agents and removes private receipt identit
 	assert.equal(receipt.error, "ACCEPTANCE_AGENT_CLEANUP_PENDING");
 	assert.deepEqual(receipt.templates, { fixture: {} });
 });
+
+test("a cancelled acceptance does not start credential issuance", async () => {
+	const cancellation = acceptanceCancellation();
+	const actions: string[] = [];
+	cancellation.cancel();
+	await assert.rejects(
+		withAcceptanceCredential({
+			cancellation,
+			issue: async () => {
+				actions.push("issue");
+				return "fixture";
+			},
+			exercise: async () => {
+				actions.push("exercise");
+			},
+			release: async () => {
+				actions.push("release");
+			},
+		}),
+		{ message: "ACCEPTANCE_CANCELLED" },
+	);
+	assert.deepEqual(actions, []);
+});
+
+test("credential revocation remains the primary error if Agent cleanup also fails", async () => {
+	for (const revoke of [
+		async () => false,
+		async () => {
+			throw new Error("SYNTHETIC_PRIVATE_REVOCATION");
+		},
+	]) {
+		const receipt: {
+			templates: Record<string, { agentId?: string }>;
+			error?: string;
+		} = { templates: { fixture: { agentId: "synthetic-private-agent" } } };
+		await assert.rejects(
+			releaseAcceptanceResources({
+				receipt,
+				revoke,
+				stop: async () => {
+					throw new Error("SYNTHETIC_PRIVATE_CLEANUP");
+				},
+			}),
+			{ message: "ACCEPTANCE_CREDENTIAL_REVOCATION_FAILED" },
+		);
+		assert.equal(receipt.error, "ACCEPTANCE_AGENT_CLEANUP_FAILED");
+		assert.deepEqual(receipt.templates, { fixture: {} });
+	}
+	const receipt = { templates: {} };
+	await assert.rejects(
+		releaseAcceptanceResources({
+			receipt,
+			revoke: async () => true,
+			stop: async () => {
+				throw new Error("SYNTHETIC_PRIVATE_CLEANUP");
+			},
+		}),
+		{ message: "ACCEPTANCE_AGENT_CLEANUP_FAILED" },
+	);
+});

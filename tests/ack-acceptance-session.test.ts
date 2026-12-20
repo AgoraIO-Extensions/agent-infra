@@ -657,3 +657,158 @@ test("cancelling during Agent provisioning drains the existing write before rele
 		"release",
 	]);
 });
+
+test("a late persisted reply cannot republish success or an Agent ID after cancellation and release", async () => {
+	const cancellation = acceptanceCancellation();
+	const { response, emit } = fakeEvents();
+	const readStarted = Promise.withResolvers<void>();
+	const reply = Promise.withResolvers<{ status: number; json: unknown }>();
+	const exerciseFinished = Promise.withResolvers<void>();
+	const templates: Record<string, TemplateAcceptanceReceipt> = {};
+	const receipt = { templates, apiCredentialRevoked: false };
+	const flow = createAcceptanceSessionFlow({
+		cancellation,
+		authenticatedHeaders: () => ownerHeaders,
+		ownedHeaders: () => writeHeaders,
+		openEvents: (_user, _path, _options, receive) =>
+			Object.assign(new EventEmitter(), {
+				end: () => receive(response),
+				destroy() {},
+			}),
+		request: async (_method, path) => {
+			if (path.endsWith("model-candidates"))
+				return {
+					status: 200,
+					json: {
+						candidates: [
+							{
+								endpointId: "fixture",
+								modelId: "fixture",
+								reasoningLevels: ["low"],
+							},
+						],
+					},
+				};
+			if (path === "/api/v2/agents/private-agent") return { status: 200 };
+			if (path.endsWith("/conversations"))
+				return { status: 201, json: { conversationId: "original" } };
+			if (path.endsWith("/messages")) {
+				emit("terminal", "execution", "execution.status", {
+					status: "completed",
+				});
+				return { status: 202, json: { executionId: "execution" } };
+			}
+			assert.equal(path, conversationPath);
+			if (!response.listenerCount("data"))
+				return { status: 200, json: { sessionAvailability: "ready" } };
+			readStarted.resolve();
+			return reply.promise;
+		},
+	});
+	const run = withAcceptanceCredential({
+		cancellation,
+		issue: async () => "fixture",
+		exercise: async () => {
+			try {
+				templates.fixture = await flow.runTemplateJourney(owner, {
+					templateId: "fixture",
+					relayKey: "synthetic-relay",
+					settings: {
+						modelId: "fixture",
+						preferredModelId: "fixture",
+						reasoningLevel: "low",
+					},
+					createAgent: async () => "private-agent",
+					waitAgentReady: async () => undefined,
+				});
+			} finally {
+				exerciseFinished.resolve();
+			}
+		},
+		release: () =>
+			releaseAcceptanceResources({ receipt, revoke: async () => true }),
+	});
+	const rejected = assert.rejects(run, { message: "ACCEPTANCE_CANCELLED" });
+	await readStarted.promise;
+	cancellation.cancel();
+	await rejected;
+	assert.equal(receipt.apiCredentialRevoked, true);
+	assert.deepEqual(templates, {});
+	reply.resolve({
+		status: 200,
+		json: {
+			messages: [
+				{
+					role: "assistant",
+					executionId: "execution",
+					status: "completed",
+					text: "READY",
+				},
+			],
+		},
+	});
+	await exerciseFinished.promise;
+	assert.deepEqual(templates, {});
+});
+
+test("authorization revocation or timeline reload during startup backoff forbids another submission", async () => {
+	for (const [control, code] of [
+		[{ type: "authorization.revoked" }, "SSE_AUTHORIZATION_REVOKED"],
+		[
+			{
+				type: "timeline.reload",
+				reason: "cursor_expired",
+				resumeCursor: "SYNTHETIC_PRIVATE_RESET",
+			},
+			"SSE_CURSOR_EXPIRED",
+		],
+		[{ type: "timeline.reload", reason: "uncertain" }, "SSE_RELOAD_REQUIRED"],
+	] as const) {
+		const { response, emit } = fakeEvents();
+		const requests: string[] = [];
+		const flow = createAcceptanceSessionFlow({
+			authenticatedHeaders: () => ownerHeaders,
+			ownedHeaders: () => writeHeaders,
+			openEvents: (_user, _path, _options, receive) =>
+				Object.assign(new EventEmitter(), {
+					end: () => receive(response),
+					destroy() {},
+				}),
+			sleep: async () => {
+				response.emit(
+					"data",
+					`data: ${JSON.stringify({ kind: "control", ...control })}\n\n`,
+				);
+			},
+			request: async (method) => {
+				requests.push(method);
+				if (requests.length === 1) {
+					emit("confirmed", "prior-execution", "text.delta", {
+						text: "SYNTHETIC_PRIVATE_TEXT",
+					});
+					return { status: 409, code: "AGENT_STARTING" };
+				}
+				return { status: 202, json: { executionId: "unexpected" } };
+			},
+		});
+		const failure = await flow
+			.sendAndWait(
+				owner,
+				{ conversationId: "original", detailPath: conversationPath },
+				"fixture",
+			)
+			.catch((error: unknown) => error);
+		assert.deepEqual(requests, ["POST"]);
+		assert.ok(failure instanceof Error && "sse" in failure);
+		assert.equal(failure.message, code);
+		assert.equal(
+			(failure.sse as { executionId: string | null }).executionId,
+			null,
+		);
+		assert.equal(
+			(failure.sse as { confirmedCursor: string | null }).confirmedCursor,
+			"confirmed",
+		);
+		assert.doesNotMatch(JSON.stringify(failure), /SYNTHETIC_PRIVATE/u);
+	}
+});

@@ -84,7 +84,9 @@ export function createAcceptanceSessionFlow<User extends Owner>({
 	async function call(method: "GET" | "POST", path: string, options: RequestOptions) {
 		try {
 			const send = () => request(method, path, options);
-			return await (cancellation ? cancellation.request(method, send) : send());
+			const result = await (cancellation ? cancellation.request(method, send) : send());
+			cancellation?.signal.throwIfAborted();
+			return result;
 		} catch {
 			cancellation?.signal.throwIfAborted();
 			throw new AcceptanceFailure("ACCEPTANCE_REQUEST_FAILED");
@@ -152,14 +154,19 @@ export function createAcceptanceSessionFlow<User extends Owner>({
 			const sentAt = now();
 			const deadline = sentAt + 300_000;
 			let accepted: ApiResponse;
+			stream.throwIfSubmissionBlocked();
 			for (;;) {
 				accepted = await call("POST", `/api/v1/conversations/${encodeURIComponent(conversation.conversationId)}/messages`, {
 					headers: { ...ownedHeaders(user), "idempotency-key": randomUUID() },
 					body: { schemaVersion: 1, text, ...(attachments.length ? { attachments } : {}) },
 				});
 				// An explicit starting response is a rejection. Every other response ends submission.
-				if (accepted.status !== 409 || accepted.code !== "AGENT_STARTING" || now() >= deadline) break;
-				await wait(Math.min(3_000, deadline - now()));
+				if (accepted.status !== 409 || accepted.code !== "AGENT_STARTING") break;
+				stream.throwIfSubmissionBlocked(sentAt);
+				const remaining = deadline - now();
+				if (remaining <= 0) break;
+				await wait(Math.min(3_000, remaining));
+				stream.throwIfSubmissionBlocked(sentAt);
 				if (now() >= deadline) break;
 			}
 			const executionId = record(accepted.json)?.executionId;
@@ -225,19 +232,20 @@ export function createAcceptanceSessionFlow<User extends Owner>({
 			result.stage = "message";
 			const reply = await sendAndWait(user, conversation, "Reply with exactly the single word READY and nothing else.", [],
 				sse => { result.sse = sse; });
+			cancellation?.signal.throwIfAborted();
 			result.replyMatched = /\bREADY\b/u.test(reply.text);
 			if (!result.replyMatched) throw new AcceptanceFailure("persisted reply does not contain READY");
 			result.agentId = agentId;
 			result.stage = "passed";
 			result.passed = true;
 		} catch (error) {
+			cancellation?.signal.throwIfAborted();
 			result.passed = false;
 			if (error instanceof AcceptanceSseError) {
 				result.error = error.message;
 				result.sse = error.sse;
 			} else {
-				result.error = error instanceof AcceptanceFailure ? error.message
-					: cancellation?.signal.aborted ? "ACCEPTANCE_CANCELLED" : "ACCEPTANCE_TEMPLATE_FAILED";
+				result.error = error instanceof AcceptanceFailure ? error.message : "ACCEPTANCE_TEMPLATE_FAILED";
 			}
 		}
 		result.seconds = seconds(now() - started);
