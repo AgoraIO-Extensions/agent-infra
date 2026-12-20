@@ -1,0 +1,96 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata: {name: agent-infra-production-helm-history}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        resources: [secrets]
+        operations: [CREATE, UPDATE, DELETE]
+  matchConditions:
+    - name: dedicated-namespace
+      expression: "request.namespace == 'agent-infra-helm-history'"
+  variables:
+    - name: executor
+      expression: "request.userInfo.username == 'system:serviceaccount:agent-infra-deployer:production-deployer'"
+    - name: secret
+      expression: "request.operation == 'DELETE' ? oldObject : object"
+    # Copying requires pre-existing permission to list the source's release Secrets.
+    # The daily executor has no source collection read. Admission grants no RBAC.
+    - name: operator
+      expression: >-
+        !variables.executor &&
+        authorizer.group('').resource('secrets').namespace('agent-infra').check('list').allowed()
+    - name: marked
+      expression: >-
+        has(variables.secret.metadata.annotations) &&
+        'agent-infra.agora.io/helm-history-copy' in variables.secret.metadata.annotations
+    - name: reservation
+      expression: >-
+        variables.marked &&
+        variables.secret.metadata.annotations['agent-infra.agora.io/helm-history-copy'].matches('^[0-9a-f]{64}$') &&
+        (!has(variables.secret.metadata.labels) || size(variables.secret.metadata.labels) == 0) &&
+        (!has(variables.secret.data) || size(variables.secret.data) == 0)
+    - name: record
+      # The API exposes Secret.data as base64. Helm stores a second base64 layer beginning with the gzip header H4sIA.
+      expression: >-
+        !variables.marked && has(variables.secret.metadata.labels) &&
+        variables.secret.metadata.labels['owner'] == 'helm' &&
+        variables.secret.metadata.labels['name'] == 'agent-infra' &&
+        variables.secret.metadata.labels['status'] in ['unknown', 'deployed', 'uninstalled', 'superseded', 'failed', 'uninstalling', 'pending-install', 'pending-upgrade', 'pending-rollback'] &&
+        variables.secret.metadata.name == 'sh.helm.release.v1.agent-infra.v' + variables.secret.metadata.labels['version'] &&
+        has(variables.secret.data) && size(variables.secret.data) == 1 && 'release' in variables.secret.data &&
+        string(variables.secret.data['release']).startsWith('SDRzSU')
+  validations:
+    - expression: >-
+        (request.operation == 'DELETE' && !variables.executor) ||
+        (variables.secret.metadata.name.matches('^sh[.]helm[.]release[.]v1[.]agent-infra[.]v[1-9][0-9]*$') &&
+        variables.secret.type == 'helm.sh/release.v1' &&
+        (!has(variables.secret.immutable) || !variables.secret.immutable) &&
+        ((variables.record && (variables.executor || variables.operator)) || (variables.operator && variables.reservation)) &&
+        (!variables.executor || oldObject == null || !has(oldObject.metadata.annotations) ||
+         !('agent-infra.agora.io/helm-history-copy' in oldObject.metadata.annotations)))
+      message: "This namespace accepts only production Helm history and operator copy reservations."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata: {name: agent-infra-production-helm-history}
+spec:
+  policyName: agent-infra-production-helm-history
+  validationActions: [Deny]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: agent-infra-session-network-compute
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    matchPolicy: Equivalent
+    namespaceSelector:
+      matchLabels: {kubernetes.io/metadata.name: "agent-infra"}
+    objectSelector:
+      matchExpressions: [{key: agent-infra.agora.io/sandbox-id, operator: Exists}]
+    resourceRules:
+      - {apiGroups: [""], apiVersions: [v1], operations: [CREATE], resources: [pods], scope: "*"}
+  validations:
+    - expression: >-
+        (("alibabacloud.com/acs" in object.metadata.labels && object.metadata.labels["alibabacloud.com/acs"] == "true") ? "acs" : "eci") in ["eci"]
+      reason: Forbidden
+      message: "Session compute requires NetworkPolicy evidence for this release"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: agent-infra-session-network-compute
+spec:
+  policyName: agent-infra-session-network-compute
+  validationActions: [Deny]
+  matchResources:
+    matchPolicy: Equivalent
+    namespaceSelector:
+      matchLabels: {kubernetes.io/metadata.name: "agent-infra"}
+    objectSelector:
+      matchExpressions: [{key: agent-infra.agora.io/sandbox-id, operator: Exists}]

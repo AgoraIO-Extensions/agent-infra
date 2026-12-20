@@ -1,0 +1,99 @@
+{{- if not .Values.nodes }}{{ fail "at least one verified node target is required" }}{{ end }}
+{{- $names := dict }}{{- $addresses := dict }}
+{{- range .Values.nodes }}
+{{- if or (hasKey $names .name) (hasKey $addresses .address) }}{{ fail "node names and addresses must be unique" }}{{ end }}
+{{- $_ := set $names .name true }}{{- $_ := set $addresses .address true }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}
+data:
+  web.yml: |
+    tls_server_config:
+      cert_file: /etc/metrics-tls/tls.crt
+      key_file: /etc/metrics-tls/tls.key
+      client_ca_file: /etc/metrics-tls/ca.crt
+      client_auth_type: RequireAndVerifyClientCert
+      min_version: TLS12
+  prometheus.yml: |
+    global:
+      scrape_interval: 20s
+      scrape_timeout: 8s
+    scrape_configs:
+{{- if .Values.includeAcceptanceFixture }}
+{{- if eq .Values.cluster "acceptance" }}{{ fail "the fixture and sampled ACK must use different cluster labels" }}{{ end }}
+      - job_name: acceptance-fixture
+        scrape_interval: 5s
+        static_configs:
+          - targets: [accept-metrics:8080]
+        metric_relabel_configs:
+          - source_labels: [cluster_id]
+            regex: acceptance
+            action: keep
+{{- end }}
+      - job_name: ack-inventory
+        static_configs:
+          - targets: [{{ if .Values.selfHostedExportersNamespace }}{{ printf "ops-inventory.%s.svc:8080" .Values.selfHostedExportersNamespace | quote }}{{ else }}{{ required "managedInventoryTarget is required for managed exporters" .Values.managedInventoryTarget }}{{ end }}]
+            labels: {cluster_id: {{ .Values.cluster | quote }}}
+        metric_relabel_configs:
+          - source_labels: [__name__, namespace]
+            regex: {{ printf "kube_node_info;|(kube_pod_info|kube_pod_status_ready|kube_pod_container_status_restarts_total|kube_persistentvolumeclaim_(info|status_phase|resource_requests_storage_bytes));%s" .Values.targetNamespace | quote }}
+            action: keep
+          - action: labelkeep
+            regex: __name__|cluster_id|namespace|node|pod|uid|condition|container|phase|persistentvolumeclaim|instance|job
+{{- range $i, $node := .Values.nodes }}
+      - job_name: ack-resource-node-{{ $i }}
+        scheme: https
+        follow_redirects: false
+        authorization:
+          credentials_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+        tls_config:
+          ca_file: /etc/metrics/exporter-{{ $i }}.crt
+          server_name: {{ if $.Values.selfHostedExportersNamespace }}{{ printf "ops-nodes.%s.svc" $.Values.selfHostedExportersNamespace | quote }}{{ else }}{{ $node.exporterServerName | quote }}{{ end }}
+        static_configs:
+          - targets: [{{ printf "%s:%d" $node.address (ternary 19100 9100 (not (empty $.Values.selfHostedExportersNamespace))) | quote }}]
+            labels: {cluster_id: {{ $.Values.cluster | quote }}, node: {{ $node.name | quote }}}
+        metric_relabel_configs:
+          - source_labels: [__name__]
+            regex: node_cpu_seconds_total|node_memory_MemTotal_bytes|node_memory_MemAvailable_bytes
+            action: keep
+          - action: labelkeep
+            regex: __name__|cluster_id|node|cpu|mode|job|instance
+{{- end }}
+{{- range $job, $settings := dict "containers" (dict "path" "/metrics/cadvisor" "names" "container_cpu_usage_seconds_total|container_memory_working_set_bytes") "volumes" (dict "path" "/metrics" "names" "kubelet_volume_stats_used_bytes") }}
+      - job_name: ack-resource-{{ $job }}
+        metrics_path: {{ $settings.path }}
+        scheme: https
+        follow_redirects: false
+        authorization:
+          credentials_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+        tls_config:
+          ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+        static_configs:
+{{- range $.Values.nodes }}
+          - targets: [{{ printf "%s:10250" .address | quote }}]
+            labels: {cluster_id: {{ $.Values.cluster | quote }}, node: {{ .name | quote }}}
+{{- end }}
+        metric_relabel_configs:
+          - source_labels: [namespace]
+            regex: {{ $.Values.targetNamespace | quote }}
+            action: keep
+          - source_labels: [__name__]
+            regex: {{ $settings.names | quote }}
+            action: keep
+{{- if eq $job "containers" }}
+          - source_labels: [pod, container]
+            regex: ".+;.+"
+            action: keep
+          - source_labels: [container]
+            regex: POD
+            action: drop
+{{- end }}
+          - action: labelkeep
+            regex: __name__|cluster_id|node|namespace|pod|uid|pod_uid|container|id|cpu|persistentvolumeclaim|job|instance
+{{- end }}
+{{- range $i, $node := .Values.nodes }}
+  exporter-{{ $i }}.crt: |
+{{ $node.exporterTrust | trim | indent 4 }}
+{{- end }}

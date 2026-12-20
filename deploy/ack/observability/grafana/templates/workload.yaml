@@ -1,0 +1,124 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}
+spec:
+  replicas: 1
+  {{- if .Values.queryObserver.configJson }}
+  strategy: {type: Recreate}
+  {{- end }}
+  selector:
+    matchLabels: {app.kubernetes.io/instance: {{ .Release.Name }}}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/instance: {{ .Release.Name }}}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/config.yaml") . | sha256sum }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        fsGroup: 472
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: dashboard
+          image: {{ .Values.grafanaImage | quote }}
+          securityContext:
+            runAsUser: 472
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          envFrom: [{secretRef: {name: {{ .Values.databaseSecret }}}}]
+          env:
+            - {name: GF_PLUGINS_PREINSTALL_DISABLED, value: "true"}
+            {{- with .Values.armsCredentialsSecret }}
+            - name: OPS_ARMS_USER
+              valueFrom:
+                secretKeyRef: {name: {{ . | quote }}, key: OPS_ARMS_USER}
+            - name: OPS_ARMS_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: {{ . | quote }}, key: OPS_ARMS_PASSWORD}
+            {{- end }}
+            {{- with .Values.metricsClientTLSSecret }}
+            - name: OPS_METRICS_CA
+              valueFrom: {secretKeyRef: {name: {{ . | quote }}, key: ca.crt}}
+            - name: OPS_METRICS_CLIENT_CERT
+              valueFrom: {secretKeyRef: {name: {{ . | quote }}, key: tls.crt}}
+            - name: OPS_METRICS_CLIENT_KEY
+              valueFrom: {secretKeyRef: {name: {{ . | quote }}, key: tls.key}}
+            {{- end }}
+          readinessProbe:
+            exec: {command: [sh, -ec, 'wget -q -O /dev/null http://127.0.0.1:3000/ops-grafana/api/health']}
+          resources: {requests: {cpu: 50m, memory: 128Mi}, limits: {cpu: 1, memory: 512Mi}}
+          volumeMounts:
+            - {name: config, mountPath: /etc/grafana/grafana.ini, subPath: grafana.ini}
+            - {name: config, mountPath: /etc/grafana/provisioning/datasources/platform.yaml, subPath: datasource.yaml}
+            - {name: config, mountPath: /etc/grafana/provisioning/dashboards/platform.yaml, subPath: provider.yaml}
+            - {name: config, mountPath: /etc/grafana/platform-dashboards/execution-impact.json, subPath: dashboard.json}
+            - {name: ca, mountPath: /etc/grafana/platform-ca, readOnly: true}
+            - {name: data, mountPath: /var/lib/grafana}
+            - {name: tmp, mountPath: /tmp}
+        {{- if .Values.queryObserver.configJson }}
+        - name: query-observer
+          image: {{ required "queryObserver.image is required" .Values.queryObserver.image | quote }}
+          command: [node, /app/dist/grafanaQueryObserver.mjs]
+          envFrom: [{secretRef: {name: {{ required "queryObserver.databaseSecret is required" .Values.queryObserver.databaseSecret | quote }}}}]
+          securityContext:
+            runAsUser: 1000
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources: {requests: {cpu: 5m, memory: 32Mi}, limits: {cpu: 100m, memory: 128Mi}}
+          volumeMounts:
+            - {name: config, mountPath: /etc/grafana-query-observer/query-observer.json, subPath: query-observer.json, readOnly: true}
+            - {name: ca, mountPath: /etc/grafana/platform-ca, readOnly: true}
+        {{- end }}
+        - name: gateway
+          image: {{ .Values.gatewayImage | quote }}
+          command: [nginx, -c, /etc/nginx/gateway.conf, -g, "daemon off;"]
+          securityContext:
+            runAsUser: 101
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          ports: [{name: http, containerPort: 8080}]
+          readinessProbe: {httpGet: {path: /ready, port: http}}
+          resources: {requests: {cpu: 10m, memory: 16Mi}, limits: {cpu: 200m, memory: 64Mi}}
+          volumeMounts:
+            - {name: config, mountPath: /etc/nginx/gateway.conf, subPath: nginx.conf}
+            - {name: gateway-tmp, mountPath: /tmp}
+      volumes:
+        - {name: config, configMap: {name: {{ .Release.Name }}-config}}
+        - {name: ca, secret: {secretName: {{ .Values.databaseCA }}}}
+        - {name: data, emptyDir: {}}
+        - {name: tmp, emptyDir: {}}
+        - {name: gateway-tmp, emptyDir: {}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: {{ .Release.Name }}}
+spec:
+  selector: {app.kubernetes.io/instance: {{ .Release.Name }}}
+  ports: [{port: 8080, targetPort: http}]
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ .Release.Name }}
+  annotations: {nginx.ingress.kubernetes.io/force-ssl-redirect: "true"}
+spec:
+  ingressClassName: {{ .Values.ingressClassName | quote }}
+  tls:
+    - hosts: [{{ .Values.host | quote }}]
+      secretName: {{ .Values.tlsSecret }}
+  rules:
+    - host: {{ .Values.host | quote }}
+      http:
+        paths:
+          - path: /ops-grafana/
+            pathType: Prefix
+            backend:
+              service: {name: {{ .Release.Name }}, port: {number: 8080}}

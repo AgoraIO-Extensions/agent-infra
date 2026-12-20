@@ -1,0 +1,61 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app.kubernetes.io/instance: {{ .Release.Name }}}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/instance: {{ .Release.Name }}}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/config.yaml") . | sha256sum }}
+    spec:
+      serviceAccountName: {{ .Release.Name }}
+      automountServiceAccountToken: true
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: prometheus
+          image: {{ .Values.image | quote }}
+          args:
+            - --config.file=/etc/metrics/prometheus.yml
+            - --web.config.file=/etc/metrics/web.yml
+            - --storage.tsdb.path=/prometheus
+            - --storage.tsdb.retention.time={{ .Values.historyRetentionHours }}h
+            - --storage.tsdb.retention.size={{ .Values.historyRetentionSizeGB }}GB
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+          ports: [{name: metrics, containerPort: 9090}]
+          readinessProbe:
+            tcpSocket: {port: metrics}
+          resources:
+            requests: {cpu: 20m, memory: 64Mi}
+            limits: {cpu: 300m, memory: 256Mi}
+          volumeMounts:
+            - {name: config, mountPath: /etc/metrics, readOnly: true}
+            - {name: tls, mountPath: /etc/metrics-tls, readOnly: true}
+            - {name: tsdb, mountPath: /prometheus}
+      volumes:
+        - name: config
+          configMap: {name: {{ .Release.Name }}}
+        - name: tls
+          secret: {secretName: {{ .Values.servingSecret | quote }}, defaultMode: 0440}
+        - name: tsdb
+          persistentVolumeClaim: {claimName: {{ .Values.historyClaim | quote }}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}
+spec:
+  selector: {app.kubernetes.io/instance: {{ .Release.Name }}}
+  ports: [{name: metrics, port: 9090, targetPort: metrics}]

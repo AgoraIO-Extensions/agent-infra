@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { isDeepStrictEqual } from "node:util";
@@ -11,7 +12,9 @@ import { exportSnapshot, pack, parseStatus, preflightCapacityInputSha256, profil
 import { createPreflightAttemptStore, measurementAttemptLimit, measurementTupleKey, preflightResultByteLimit, productionMeasurementAuthorizationRevision, type MeasurementTuple, type RecoveryPreflightStore } from "./preflight-attempts.ts";
 import { readRecoveryPreflightStore, recoveryResultPatch, verifyPreparedRecoveryResults, verifyRecoveryMeasurementChanges, verifyRecoveryResultCommit } from "./production-baseline-preflight.ts";
 import { deploymentRepositoryHistory } from "./deployment-repository-history.ts";
-import { deployDiff, deployPendingDiff, deployReadyGate } from "./deploy-diff.ts";
+import { deployDiff, deployPendingDiff, deployReadyGate, prepareDeployWrite } from "./deploy-diff.ts";
+import { deployOrdinaryWrite } from "./deploy-ordinary-write.ts";
+import { bootstrapRegistryPull } from "./registry-bootstrap.ts";
 import { deployStatus } from "./deploy-status.ts";
 import { readVerifyManifest, verifyWorkerReadback } from "./deploy-verify.ts";
 import type { CachePreparationReceipt } from "./production-image-cache.ts";
@@ -3672,9 +3675,11 @@ async function requireBaselineConfirmation(context: Context, plan?: Receipt) {
 	}
 }
 
-/** Formal production diff and gate, using the selected and verified render inputs. */
-function productionRead(context: Context, gate?: { output: string; pending: boolean }): string {
-	const stepName = gate ? "gate" : "diff";
+/** Ordinary production commands using the selected and verified render inputs. */
+function productionCommand(context: Context, operation?: { output: string; pending: boolean } | "deploy"): string {
+	const write = operation === "deploy";
+	const gate = typeof operation === "object" ? operation : undefined;
+	const stepName = write ? "deploy" : gate ? "gate" : "diff";
 	const checksImages = !gate || gate.pending;
 	startStage(context, stepName);
 	requireSelectedProductionConsumer(context);
@@ -3710,14 +3715,14 @@ function productionRead(context: Context, gate?: { output: string; pending: bool
 		let artifact: number | undefined;
 		try {
 			if (context.artifactEnvironment &&
-				((gate && env.AGENT_INFRA_ORDINARY_READBACK_ENTRY) ||
+				(((gate || write) && env.AGENT_INFRA_ORDINARY_READBACK_ENTRY) ||
 					((gate || context.inputs.command === "deploy") && env.AGENT_INFRA_NETWORK_MOUNTS_COMMAND)))
 				artifact = openArtifactEnvironment(context.work, context.artifactEnvironment);
 			const run = (command: string, args: string[], display: "stdout" | "stderr" | "none" = "stderr",
-				options: { env?: NodeJS.ProcessEnv; artifact?: number } = {}) => {
+				options: { env?: NodeJS.ProcessEnv; artifact?: number; input?: string } = {}) => {
 				const result = spawnSync(command, args, {
-					cwd: context.helm, env: options.env ?? env, encoding: "utf8", maxBuffer: 64 * 1024 * 1024,
-					stdio: ["ignore", "pipe", "pipe", ...(options.artifact === undefined ? [] : [options.artifact])],
+					cwd: context.helm, env: options.env ?? env, input: options.input, encoding: "utf8", maxBuffer: 64 * 1024 * 1024,
+					stdio: [options.input === undefined ? "ignore" : "pipe", "pipe", "pipe", ...(options.artifact === undefined ? [] : [options.artifact])],
 				});
 				const stdout = result.stdout ?? "";
 				if (display !== "none")
@@ -3730,7 +3735,13 @@ function productionRead(context: Context, gate?: { output: string; pending: bool
 			const deployment = JSON.parse(readFileSync(join(root, "environments/prod/lane.json"), "utf8"));
 			const imageCheck = join(temporary, "image-check.json");
 			env.AGENT_INFRA_IMAGE_CHECK_OUTPUT = imageCheck;
+			const readImages = () => existsSync(imageCheck) ? imageSummary(JSON.parse(readFileSync(imageCheck, "utf8"))) : undefined;
+			let invalidWriteImages = false;
+			let writeImages: ImageCheck | undefined;
 			const script = (name: string, ...args: string[]) => run("node", [join(root, "scripts", name), ...args], "stdout").status === 0;
+			const location = ["-n", lane.helmHistoryNamespace];
+			const helm = (args: string[], display: "stdout" | "stderr" | "none" = "stderr") =>
+				run("helm", ["--kubeconfig", kubeconfig, ...args], display);
 			const target = {
 				...lane, chart, kubeSystemUid: deployment.cluster.kubeSystemUid,
 				cutover: env.CUTOVER === "1", productionHosts: deployment.productionHosts,
@@ -3742,7 +3753,7 @@ function productionRead(context: Context, gate?: { output: string; pending: bool
 					const [command] = args;
 					const pinned = !["lint", "template"].includes(command!);
 					const display = command === "diff" ? "stdout" : command === "plugin" ? "none" : "stderr";
-					return run("helm", pinned ? ["--kubeconfig", kubeconfig, ...args] : args, display);
+					return pinned ? helm(args, display) : run("helm", args, display);
 				},
 				readInstallation: () => JSON.parse(readFileSync(join(root, ".secrets/prod/material/installation.json"), "utf8")),
 				readEnvironmentValues: () => readFileSync(environmentFile, "utf8"),
@@ -3765,31 +3776,41 @@ function productionRead(context: Context, gate?: { output: string; pending: bool
 				},
 				checkPlacement: manifest => script("template-placement.mjs", manifest, lane.namespace),
 				checkStandardTemplateRegistry: manifest => script("standard-template-registry-gate.mjs", "prod", manifest, kubeconfig),
-				checkImageRegistry: manifest => script("image-registry.mjs", "--env", "prod", "--rendered", manifest, "--output", imageCheck),
+				checkImageRegistry: manifest => {
+					const passed = script("image-registry.mjs", "--env", "prod", "--rendered", manifest, "--output", imageCheck);
+					if (!write) return passed;
+					try {
+						const summary = readImages();
+						if (passed || !summary?.passed) writeImages = summary;
+					} catch { /* An unreadable receipt cannot replace the command's failure. */ }
+					invalidWriteImages = passed && (!writeImages?.passed || writeImages.checked === 0);
+					return passed && !invalidWriteImages;
+				},
+			};
+			const planPublication = (manifest: string) => {
+				const installed = helm(["list", ...location, "--all", "--filter", `^${lane.release}$`, "--short"]);
+				if (installed.status !== 0) return installed;
+				const current = installed.stdout.replace(/\n+$/u, "")
+					? helm(["get", "values", lane.release, ...location, "-o", "json"])
+					: { status: 0, stdout: "null\n" };
+				if (current.status !== 0) return current;
+				const currentValues = join(temporary, "current-values.json");
+				writeFileSync(currentValues, current.stdout, { mode: 0o600, flag: "wx" });
+				const planner = join(chart, "../template-publication-deploy.ts");
+				return existsSync(planner) ? run("node", [planner, currentValues, join(temporary, "values.json"), "deploy", manifest]) : { status: 2, stdout: "" };
+			};
+			const publicationPhase = (phase: "check" | "activate", plan: string, manifest: string) => {
+				const transport = join(chart, "../template-publication-run.ts");
+				if (!existsSync(transport)) return 2;
+				return run("node", [transport, phase, kubeconfig, lane.helmHistoryNamespace, plan, manifest], "stdout").status === 0 ? 0 : 2;
 			};
 			const gateReads: Parameters<typeof deployReadyGate>[1] = {
 				...reads,
 				checkPublication: manifest => {
-					const location = ["-n", lane.helmHistoryNamespace];
-					const installed = run("helm", ["--kubeconfig", kubeconfig, "list", ...location,
-						"--all", "--filter", `^${lane.release}$`, "--short"]);
-					if (installed.status !== 0) return installed.status;
-					const current = installed.stdout.replace(/\n+$/u, "")
-						? run("helm", ["--kubeconfig", kubeconfig, "get", "values", lane.release, ...location, "-o", "json"])
-						: { status: 0, stdout: "null\n" };
-					if (current.status !== 0) return current.status;
-					const currentValues = join(temporary, "current-values.json");
-					writeFileSync(currentValues, current.stdout, { mode: 0o600, flag: "wx" });
-					const planner = join(chart, "../template-publication-deploy.ts");
-					if (!existsSync(planner)) return 2;
-					const plan = run("node", [planner, currentValues, join(temporary, "values.json"), "deploy", manifest]);
+					const plan = planPublication(manifest);
 					if (plan.status !== 0) return plan.status;
 					const publication = plan.stdout.replace(/\n+$/u, "");
-					if (publication === "[]") return 0;
-					const transport = join(chart, "../template-publication-run.ts");
-					if (!existsSync(transport)) return 2;
-					return run("node", [transport, "check", kubeconfig, lane.helmHistoryNamespace,
-						publication, manifest], "stdout").status === 0 ? 0 : 2;
+					return publication === "[]" ? 0 : publicationPhase("check", publication, manifest);
 				},
 				stageAtomicManifest: manifest => {
 					const path = join(temporary, "atomic.yaml");
@@ -3810,7 +3831,76 @@ function productionRead(context: Context, gate?: { output: string; pending: bool
 				readGate: manifest => run("node", [join(root, "scripts/deploy-gate.mjs"), "--env", "prod",
 					"--rendered", manifest, ...(gate?.pending ? ["--preflight-pending"] : []), "--output", gate!.output], "stdout", { artifact }).status,
 			};
-			const result = !gate ? deployDiff(target, reads) : gate.pending ? deployPendingDiff(target, {
+			const writeRelease = (): ReturnType<typeof deployDiff> => {
+				const selected = prepareDeployWrite(target, {
+					...gateReads,
+					confirm: () => env.ASSUME_YES === "1",
+					verifyCapacity: manifest => script("template-preflight.mjs", "--env", "prod", "--verify-capacity-mount", "--rendered", manifest),
+				});
+				if ("exitCode" in selected) return selected;
+				if (!writeImages?.passed) {
+					invalidWriteImages = true;
+					return { exitCode: 2 };
+				}
+				const { manifest, values } = selected;
+				const exitCode = deployOrdinaryWrite(target, values, env.AGENT_INFRA_PREFLIGHT_ARCHIVE_FILE, {
+					helm: (...args) => helm(args, ["upgrade", "test"].includes(args[0]!) ? "stdout" : "none"),
+					singleAgent: phase => run("node", [join(root, "scripts/single-agent-release-deploy.mjs"), "prod", phase, temporary], "stdout").status,
+					planPublication: () => planPublication(manifest),
+					publication: (phase, plan) => {
+						if (phase === "activate") {
+							const status = helm(["status", lane.release, ...location, "-o", "json"]);
+							if (status.status !== 0) return 2;
+							let revision: number;
+							try {
+								const release = JSON.parse(status.stdout);
+								if (release.info?.status !== "deployed" || !Number.isSafeInteger(release.version)) return 2;
+								revision = release.version;
+							} catch { return 2; }
+							const deployed = helm(["get", "values", lane.release, ...location, "--revision", String(revision), "-o", "json"]);
+							if (deployed.status !== 0) return deployed.status;
+							const deployedValues = join(temporary, "deployed-values.json");
+							writeFileSync(deployedValues, deployed.stdout, { mode: 0o600, flag: "wx" });
+							const verified = run("node", [join(chart, "../template-publication-deploy.ts"), "verify-live", deployedValues, plan], "stdout");
+							if (verified.status !== 0) return verified.status;
+						}
+						return publicationPhase(phase, plan, manifest);
+					},
+					confirmApproval: () => {
+						const approval = env.AGENT_INFRA_DEPLOY_APPROVAL_FILE;
+						if (!approval || run("node", [join(root, "scripts/deploy-gate.mjs"), "--env", "prod", "--rendered", manifest,
+							"--approval-file", approval], "stderr", { artifact }).status !== 0) return 2;
+						staged.confirm();
+						staged.validateSelection();
+						return 0;
+					},
+					bootstrapRegistry: () => {
+						try {
+							if (!deployment.images?.pullPrefix) return 0;
+							prepareExecutorYaml(context);
+							const { parseAllDocuments }: typeof import("yaml") = createRequire(import.meta.url)("yaml");
+							const docs = parseAllDocuments(readFileSync(manifest, "utf8"), { logLevel: "silent" }).map(doc => {
+								if (doc.errors.length) throw new Error("REGISTRY_BOOTSTRAP_INPUT_INVALID");
+								return doc.toJSON();
+							});
+							bootstrapRegistryPull({ ...lane, images: deployment.images }, docs, (args, input) => {
+								const result = run("kubectl", ["--kubeconfig", kubeconfig, "--request-timeout=30s", ...args], "none", { input });
+								if (result.status !== 0) throw new Error("REGISTRY_BOOTSTRAP_COMMAND_FAILED");
+								return result.stdout;
+							});
+							return 0;
+						} catch (error) {
+							const message = error instanceof Error ? error.message : "";
+							output += `\n${/^REGISTRY_BOOTSTRAP_[A-Z_]+$/u.test(message) ? message : "REGISTRY_BOOTSTRAP_FAILED"}\n`;
+							return 2;
+						}
+					},
+					prewarm: () => script("prewarm-rollout-caches.mjs", "--rendered", manifest,
+						"--release", lane.release, "--release-namespace", lane.helmHistoryNamespace) ? 0 : 2,
+				});
+				return { exitCode, message: selected.message };
+			};
+			const result = write ? writeRelease() : !gate ? deployDiff(target, reads) : gate.pending ? deployPendingDiff(target, {
 				...gateReads,
 				pendingValues: layers => {
 					if (!env.AGENT_INFRA_PRODUCTION_PENDING_RENDER) return "disabled";
@@ -3823,13 +3913,14 @@ function productionRead(context: Context, gate?: { output: string; pending: bool
 				staged.confirm();
 				staged.validateSelection();
 			}
-			const images = existsSync(imageCheck) ? imageSummary(JSON.parse(readFileSync(imageCheck, "utf8"))) : undefined;
+			const images = write ? writeImages : readImages();
 			if (images) context.receipt.images = images;
 			else if (checksImages) delete context.receipt.images;
 			if (result.message) output += `\n${result.message}\n`;
 			recordStep(context, stepName, result.exitCode, started, result.errorCode ?? output);
 			if (result.exitCode !== 0 && checksImages && images && !images.passed && images.counts.missing)
 				throw new DeployError("DEPLOY_IMAGE_REGISTRY_MISSING", `${images.counts.missing} rendered digest(s) are missing from the internal registry; mirror them first`);
+			if (invalidWriteImages) throw new DeployError("DEPLOY_IMAGE_CHECK_REQUIRED", "a successful internal registry check is required");
 			if (result.exitCode !== 0) throw new DeployError("DEPLOY_STEP_FAILED", `${stepName} failed; see the command output Secret`);
 			if (checksImages) {
 				if (!images?.passed || images.checked === 0)
@@ -3848,6 +3939,10 @@ function productionRead(context: Context, gate?: { output: string; pending: bool
 			`production deploy ${stepName}${gate?.pending ? " pending" : ""}`;
 		appendFileSync(context.log, `\n$ ${label}\n${output}`);
 	}
+}
+
+function productionRead(context: Context, gate?: { output: string; pending: boolean }): string {
+	return productionCommand(context, gate);
 }
 
 async function plan(context: Context): Promise<void> {
@@ -4236,7 +4331,8 @@ async function apply(context: Context): Promise<void> {
 				cache.confirm?.();
 				preflight.verifyCommittedResults();
 				effects.helm = effects.templatePublication = "unknown";
-				required(context, "deploy", ["deploy"]);
+				if (ordinaryReads && context.selectedProductionRenderer) productionCommand(context, "deploy");
+				else required(context, "deploy", ["deploy"]);
 			} finally {
 				watcher.kill("SIGTERM");
 				closeSync(watchFd);

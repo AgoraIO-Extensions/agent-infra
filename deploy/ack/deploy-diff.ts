@@ -75,16 +75,17 @@ function releaseHostsRetained(target: DiffTarget, ingress: CommandResult, values
 	}
 }
 
-type GateReads = DiffReads & {
+type UpgradeChecks = Pick<DiffReads, "helm"> & {
 	stageAtomicManifest: (rendered: string) => string;
 	checkNetwork: (
 		manifest: string,
 		direction: "upgrade" | "atomic-recovery",
-		rollout: "check" | "rollback",
+		rollout: "check" | "deploy" | "rollback",
 		atomicPeer?: string,
 	) => boolean;
-	readGate: (manifest: string) => number;
 };
+type GateReads = DiffReads & UpgradeChecks & { readGate: (manifest: string) => number };
+type WriteReads = DiffReads & UpgradeChecks & { confirm: () => boolean; verifyCapacity: (manifest: string) => boolean };
 
 type PendingDiffReads = GateReads & { pendingValues: (layers: string[]) => string | undefined };
 type ReadyGateReads = GateReads & { checkPublication: (manifest: string) => number };
@@ -101,30 +102,33 @@ function recoveryRevision(history: CommandResult): number | undefined {
 	} catch { return; }
 }
 
-function checkGate(target: DiffTarget, gate: Gate, manifest: string): DiffResult {
-	const { helm, checkNetwork, readGate, stageAtomicManifest } = gate.reads;
+function checkUpgradeNetwork(target: DiffTarget, reads: UpgradeChecks, manifest: string, rollout: "check" | "deploy"): boolean {
+	const { helm, checkNetwork, stageAtomicManifest } = reads;
 	const { release, helmHistoryNamespace } = target;
 	const location = ["-n", helmHistoryNamespace];
-	const refused = { exitCode: 2 };
 	const installed = helm("list", ...location, "--all", "--filter", `^${release}$`, "--short");
-	if (installed.status !== 0) return refused;
+	if (installed.status !== 0) return false;
 	let atomic: string | undefined;
 	if (installed.stdout.replace(/\n+$/u, "")) {
 		const revision = recoveryRevision(helm("history", release, ...location, "--max", "2147483647", "-o", "json"));
-		if (revision === undefined) return refused;
+		if (revision === undefined) return false;
 		if (revision > 0) {
 			const recovery = helm("get", "manifest", release, ...location, "--revision", String(revision));
-			if (recovery.status !== 0) return refused;
+			if (recovery.status !== 0) return false;
 			atomic = stageAtomicManifest(recovery.stdout);
 		}
 	}
-	if (!checkNetwork(manifest, "upgrade", "check", atomic)) return refused;
-	if (atomic && !checkNetwork(atomic, "atomic-recovery", "rollback", manifest)) return refused;
+	return checkNetwork(manifest, "upgrade", rollout, atomic) &&
+		(!atomic || checkNetwork(atomic, "atomic-recovery", "rollback", manifest));
+}
+
+function checkGate(target: DiffTarget, gate: Gate, manifest: string): DiffResult {
+	if (!checkUpgradeNetwork(target, gate.reads, manifest, "check")) return { exitCode: 2 };
 	if (!gate.pending) {
 		const status = gate.reads.checkPublication(manifest);
 		if (status !== 0) return { exitCode: status };
 	}
-	return { exitCode: readGate(manifest) };
+	return { exitCode: gate.reads.readGate(manifest) };
 }
 
 /** Runs formal diff using the protected caller's already bound tools and inputs. */
@@ -142,7 +146,29 @@ export function deployReadyGate(target: DiffTarget, reads: ReadyGateReads): Diff
 	return runDiff(target, reads, { pending: false, reads });
 }
 
+type RenderedCandidate = { manifest: string; values: string[] };
+
+/** Prepare the final ordinary write using the same checked layers as the formal diff. */
+export function prepareDeployWrite(target: DiffTarget, reads: WriteReads): DiffResult | (RenderedCandidate & { message?: string }) {
+	const rendered = renderCandidate(target, reads, { protectLiveHosts: true, checkImages: true });
+	if ("exitCode" in rendered) return rendered;
+	const diff = showDiff(target, reads.helm, rendered.values);
+	if (diff.exitCode !== 0) return diff;
+	if (!reads.confirm() || !reads.verifyCapacity(rendered.manifest) || !checkUpgradeNetwork(target, reads, rendered.manifest, "deploy"))
+		return { exitCode: 2, message: diff.message };
+	return { ...rendered, message: diff.message };
+}
+
 function runDiff(target: DiffTarget, reads: DiffReads, gate?: Gate): DiffResult {
+	const rendered = renderCandidate(target, reads, { protectLiveHosts: !!gate, checkImages: !gate || gate.pending,
+		pendingValues: gate?.pending ? gate.reads.pendingValues : undefined });
+	if ("exitCode" in rendered) return rendered;
+	return gate ? checkGate(target, gate, rendered.manifest) : showDiff(target, reads.helm, rendered.values);
+}
+
+function renderCandidate(target: DiffTarget, reads: DiffReads, options: {
+	protectLiveHosts: boolean; checkImages: boolean; pendingValues?: (layers: string[]) => string | undefined;
+}): RenderedCandidate | DiffResult {
 	const { release, namespace, helmHistoryNamespace, chart } = target;
 	const { kubectl, helm } = reads;
 	const split = helmHistoryNamespace !== namespace;
@@ -158,7 +184,7 @@ function runDiff(target: DiffTarget, reads: DiffReads, gate?: Gate): DiffResult 
 	try {
 		const environmentValues = reads.readEnvironmentValues();
 		if (!hostsAllowed(target, environmentValues)) return refused;
-		if (gate && !releaseHostsRetained(target, kubectl("-n", namespace, "get", "ingress", "-o", "json"), environmentValues))
+		if (options.protectLiveHosts && !releaseHostsRetained(target, kubectl("-n", namespace, "get", "ingress", "-o", "json"), environmentValues))
 			return refused;
 		const keys = [...environmentValues.matchAll(/^([A-Za-z_][A-Za-z0-9_]*):/gmu)].map(([, key]) => key);
 		if (new Set(keys).size !== keys.length) return refused;
@@ -171,8 +197,8 @@ function runDiff(target: DiffTarget, reads: DiffReads, gate?: Gate): DiffResult 
 		if (!reads.supportsWorkloadNamespace()) return refused;
 		values.push("--set-string", `workloadNamespace=${namespace}`);
 	}
-	if (gate?.pending) {
-		const publication = gate.reads.pendingValues(copied.layers);
+	if (options.pendingValues) {
+		const publication = options.pendingValues(copied.layers);
 		if (publication !== "enabled" && publication !== "disabled") return refused;
 		values.push("--set-json", publication === "enabled" ? "automaticTemplatePublication.publicationIds={}" :
 			'automaticTemplatePublication={"enabled":false}', "--set-json", "publicationAdminIngress=null");
@@ -190,10 +216,13 @@ function runDiff(target: DiffTarget, reads: DiffReads, gate?: Gate): DiffResult 
 	const manifest = reads.stageManifest(rendered.stdout);
 	if (copied.hasMissingValidations && !reads.checkPlacement(manifest)) return refused;
 	if (!reads.checkStandardTemplateRegistry(manifest)) return refused;
-	if ((!gate || gate.pending) && target.checkImages && !reads.checkImageRegistry(manifest)) return refused;
+	if (options.checkImages && target.checkImages && !reads.checkImageRegistry(manifest)) return refused;
+	return { manifest, values };
+}
 
-	if (gate) return checkGate(target, gate, manifest);
-
+function showDiff({ release, namespace, helmHistoryNamespace, chart }: DiffTarget, helm: DiffReads["helm"], values: string[]): DiffResult {
+	const location = ["-n", helmHistoryNamespace];
+	const refused = { exitCode: 2 };
 	const plugins = helm("plugin", "list");
 	if (plugins.status !== 0) return { ...refused, errorCode: "DEPLOY_DIFF_PLUGIN_LIST_FAILED" };
 	if (/^diff/mu.test(plugins.stdout)) {
@@ -202,7 +231,7 @@ function runDiff(target: DiffTarget, reads: DiffReads, gate?: Gate): DiffResult 
 		if (result.status === 2) return { exitCode: 0, message: "helm diff: changes above" };
 		return refused;
 	}
-	const upgrade = split ? ["upgrade"] : ["upgrade", "--install"];
+	const upgrade = helmHistoryNamespace !== namespace ? ["upgrade"] : ["upgrade", "--install"];
 	return {
 		exitCode: helm(...upgrade, release, chart, ...location, ...values, "--dry-run=server").status,
 		message: "helm-diff plugin not installed; running a server-side dry run instead",
