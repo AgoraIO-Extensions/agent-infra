@@ -1,11 +1,12 @@
 import { check } from "./cache-plan-input.ts";
+import { configurationMount } from "./configuration-mount.ts";
 import { planHash, type ConsumptionContext, type ConsumptionPod, type ConsumptionRow } from "./consumption-plan.ts";
 import { classifyPlacement, type SchedulingNode, type SchedulingSpec } from "./consumption-scheduling.ts";
 
 type Mount = { name: string; mountPath: string; readOnly?: boolean; [key: string]: unknown };
 type Volume = {
 	name: string;
-	secret?: { secretName: string; defaultMode?: number };
+	secret?: { secretName: string; defaultMode?: number; optional?: boolean; items?: unknown };
 	configMap?: { defaultMode?: number };
 	projected?: { defaultMode?: number; sources: Record<string, any>[] };
 	downwardAPI?: { defaultMode?: number };
@@ -21,12 +22,78 @@ type Metadata = { name: string; namespace?: string; uid: string; resourceVersion
 	labels?: Record<string, string>; annotations?: Record<string, string>; ownerReferences?: { uid: string; controller?: boolean }[] };
 type Template = { spec: PodSpec; metadata?: Metadata };
 export type ManifestObject = {
-	kind: string; metadata: Metadata; spec: PodSpec & { replicas?: number; template?: Template;
+	apiVersion?: string; kind: string; metadata: Metadata; type?: string; immutable?: boolean;
+	data?: unknown; stringData?: unknown; spec: PodSpec & { replicas?: number; template?: Template;
 		jobTemplate?: { spec?: { template?: Template } }; rules?: { host: string }[]; images?: string[];
 		mutations?: { jsonPatch?: { expression?: string } }[] };
 	status?: { phase?: string; active?: number; conditions?: { type: string; status: string }[];
 		containerStatuses?: { name: string; ready?: boolean; imageID?: string }[] };
 };
+
+const configurationChanged = "CACHE_WORKER_CONFIGURATION_CHANGED";
+const configurationDirectory = "/var/run/agent-infra/deployment";
+const publicationCompanion = "template-publication.mjs";
+
+/** The collector reads the entire Secret directory and loads configuration.mjs from that same projection. */
+export function workerConfigurationSecret(spec: PodSpec) {
+	try {
+		const name = configurationMount(spec, "worker").name;
+		const worker = spec.containers.find(container => container.name === "platform-worker");
+		const directoryMounts = worker?.volumeMounts?.filter(({ mountPath }) => {
+			const path = mountPath.replace(/\/$/u, "");
+			return path === configurationDirectory || path.startsWith(configurationDirectory + "/") ||
+				configurationDirectory.startsWith(path + "/");
+		});
+		const [directory] = directoryMounts ?? [];
+		check(directoryMounts?.length === 1 && directory?.mountPath === configurationDirectory &&
+			directory.readOnly === true && !directory.subPath && !directory.subPathExpr, configurationChanged);
+		const volumes = spec.volumes?.filter(volume => volume.name === directory.name);
+		const [volume] = volumes ?? [];
+		check(volumes?.length === 1 && volume?.secret?.secretName === name && volume.secret.optional !== true &&
+			volume.secret.items === undefined && Object.keys(volume).every(key => key === "name" || key === "secret"), configurationChanged);
+		const publicationMounts = worker?.volumeMounts?.filter(mount => mount.subPath === publicationCompanion ||
+			mount.mountPath.endsWith("/" + publicationCompanion)) ?? [];
+		check(publicationMounts.length <= 1 && publicationMounts.every(mount => mount.name === directory.name &&
+			mount.readOnly === true && mount.subPath === publicationCompanion && !mount.subPathExpr), configurationChanged);
+		return { name, requiresCompanion: publicationMounts.length === 1 };
+	} catch {
+		throw new Error(configurationChanged);
+	}
+}
+
+export function configurationDataHash(data: unknown, requiresCompanion: boolean) {
+	check(data && typeof data === "object" && !Array.isArray(data), configurationChanged);
+	const files = data as Record<string, unknown>;
+	check(typeof files["configuration.mjs"] === "string" && files["configuration.mjs"].length > 0 &&
+		(!requiresCompanion || (typeof files[publicationCompanion] === "string" && files[publicationCompanion].length > 0)),
+		configurationChanged);
+	for (const [name, bytes] of Object.entries(files)) {
+		check(/^[a-zA-Z0-9._-]+$/u.test(name) && name !== "." && !name.startsWith("..") && typeof bytes === "string" &&
+			Buffer.from(bytes, "base64").toString("base64") === bytes, configurationChanged);
+	}
+	// The live Secret must match all bytes. The native sampler skips dot-prefixed entries.
+	return { complete: planHash(files), visible: planHash(Object.fromEntries(
+		Object.entries(files).filter(([name]) => !name.startsWith(".")),
+	)) };
+}
+
+export function renderedConfigurationHash(
+	documents: readonly ManifestObject[],
+	mount: ReturnType<typeof workerConfigurationSecret>,
+	namespace: string,
+	renderNamespace: string,
+	legacy?: { name: string; data: unknown },
+) {
+	const named = documents.filter(document => document.kind === "Secret" && document.metadata?.name === mount.name);
+	const selected = named.filter(document => (document.metadata.namespace ?? renderNamespace) === namespace);
+	const external = legacy?.name === mount.name && !mount.requiresCompanion ? legacy : undefined;
+	if (!named.length && external)
+		return { hash: configurationDataHash(external.data, false), immutable: false };
+	const [secret] = selected;
+	check(selected.length === 1 && secret?.apiVersion === "v1" && secret.type === "Opaque" &&
+		(secret.immutable === true || external) && secret.stringData === undefined, configurationChanged);
+	return { hash: configurationDataHash(secret.data, mount.requiresCompanion), immutable: secret.immutable === true };
+}
 
 export const workloadKinds = new Set(["Pod", "Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob"]);
 

@@ -62,3 +62,8 @@ p1 的部署 checkout 允许原 bootstrap 写入的单个 namespace UID，须与
 App 源码复核通过后，才以 `0600` 排他发布计划。输出路径须在工具、App 和部署 checkout 之外，
 已有文件保持原样。`--diagnostics` 增加固定阶段和错误类别。命令输出计划摘要，私有计划只供部署
 负责人使用。
+
+采集摘要来自 Helm 渲染后 Worker 实际挂载的配置 Secret，包含 Helm 生成或转换的文件。宿主核对
+同一 namespace 下活动 Worker 的挂载，以及现场 Secret 的完整数据、UID 和版本。采集器的摘要
+只计入它实际读取的非隐藏文件。显式由旧配置指定外部 Secret 时，只有生成的 Worker 数据与现场
+完整数据一致才可使用。

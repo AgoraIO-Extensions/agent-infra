@@ -6,7 +6,10 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { parseAllDocuments } from "yaml";
 import { cachePlanInputs, check, contentHash, renderCacheInputs } from "./cache-plan-input.ts";
-import { chartEvidence, liveRows, type ManifestObject, workerConfiguration, workloadKinds } from "./cache-plan-inventory.ts";
+import {
+	chartEvidence, configurationDataHash, liveRows, type ManifestObject, renderedConfigurationHash,
+	workerConfiguration, workerConfigurationSecret, workloadKinds,
+} from "./cache-plan-inventory.ts";
 import { withCollector } from "./consumption-collector.ts";
 import { parseInventoryDetail } from "./consumption-diagnostics.ts";
 import { projectLiveConsumers } from "./consumption-live.ts";
@@ -212,12 +215,13 @@ export async function main(argv = process.argv.slice(2)) {
 		const expectedContainer = workerTemplate.spec.containers.find(item => item.name === "platform-worker");
 		const worker = selected.manifests.platform.images.platformWorker;
 		check(worker && expectedContainer?.image === `${worker.repository}@${worker.digest}`, "CACHE_WORKER_SOURCE_MISMATCH");
-		const generated = JSON.parse(render.generated);
-		const expectedConfig = render.installer?.cachePlanWorkerConfiguration(
+		const mount = workerConfigurationSecret(workerTemplate.spec);
+		const expectedConfig = renderedConfigurationHash(documents, mount, selected.namespace, selected.history, render.legacyConfiguration);
+		const companion = render.installer?.cachePlanWorkerConfiguration(
 			documents as Parameters<NonNullable<typeof render.installer>["cachePlanWorkerConfiguration"]>[0], deployments[0], selected.namespace,
-		) ?? generated.configuration?.worker;
-		check(expectedConfig && typeof expectedConfig === "object" && !Array.isArray(expectedConfig), "CACHE_WORKER_CONFIGURATION_CHANGED");
-		const workerConfigurationHash = planHash(expectedConfig);
+		);
+		const workerConfigurationHash = expectedConfig.hash.visible;
+		check(!companion || configurationDataHash(companion, true).complete === expectedConfig.hash.complete, "CACHE_WORKER_CONFIGURATION_CHANGED");
 		const workers = get<{ items: ManifestObject[] }>(["-n", selected.namespace, "get", "pods", "-l", "app.kubernetes.io/component=platform-worker"]).items
 			.filter(pod => !pod.metadata.deletionTimestamp && pod.status?.phase === "Running" &&
 				pod.spec.containers.some(container => container.name === expectedContainer.name && container.image === expectedContainer.image));
@@ -226,6 +230,7 @@ export async function main(argv = process.argv.slice(2)) {
 			running.metadata.namespace === selected.namespace, "CACHE_WORKER_IDENTITY_UNAVAILABLE");
 		const liveContainer = running.spec.containers.find(container => container.name === expectedContainer.name);
 		check(liveContainer && running.spec.serviceAccountName === workerTemplate.spec.serviceAccountName &&
+			workerConfigurationSecret(running.spec).name === mount.name &&
 			planHash(workerConfiguration(liveContainer, running.spec, workerTemplate.spec)) ===
 				planHash(workerConfiguration(expectedContainer, workerTemplate.spec, workerTemplate.spec)),
 			"CACHE_WORKER_CONFIGURATION_CHANGED");
@@ -237,10 +242,29 @@ export async function main(argv = process.argv.slice(2)) {
 		});
 		const preparedCount = new Set(preparation.map(group => planHash([...new Set(group)].sort()))).size;
 		if (preparedCount > 48) throw Object.assign(new Error("CACHE_GROUP_BUDGET_EXCEEDED"), { requiredGroups: preparedCount, limit: 48 });
+		const readConfiguration = () => {
+			try {
+				const secret = get<ManifestObject>(["-n", selected.namespace, "get", "secret", mount.name]);
+				const { metadata } = secret;
+				check(secret.apiVersion === "v1" && secret.kind === "Secret" && secret.type === "Opaque" &&
+					(!expectedConfig.immutable || secret.immutable === true) && secret.stringData === undefined &&
+					metadata.name === mount.name && metadata.namespace === selected.namespace && metadata.uid && metadata.resourceVersion &&
+					configurationDataHash(secret.data, mount.requiresCompanion).complete === expectedConfig.hash.complete, "CACHE_WORKER_CONFIGURATION_CHANGED");
+				return { uid: metadata.uid, version: metadata.resourceVersion };
+			} catch {
+				throw new Error("CACHE_WORKER_CONFIGURATION_CHANGED");
+			}
+		};
+		const configuration = readConfiguration();
 		const verifyWorker = () => {
 			const current = get<ManifestObject>(["-n", selected.namespace, "get", "pod", running.metadata.name]);
 			check(current.metadata.name === running.metadata.name && current.metadata.uid === running.metadata.uid &&
+				current.metadata.namespace === selected.namespace &&
 				current.metadata.resourceVersion === running.metadata.resourceVersion, "CACHE_WORKER_CHANGED");
+			const currentMount = workerConfigurationSecret(current.spec);
+			check(currentMount.name === mount.name && currentMount.requiresCompanion === mount.requiresCompanion, "CACHE_WORKER_CONFIGURATION_CHANGED");
+			const observed = readConfiguration();
+			check(observed.uid === configuration.uid && observed.version === configuration.version, "CACHE_WORKER_CONFIGURATION_CHANGED");
 		};
 		render.requireUnchanged();
 		producer.requireUnchanged();

@@ -273,11 +273,32 @@ export async function renderCacheInputs(
 		const schema = checkedJson<{ properties?: { workloadNamespace?: { type?: string } } }>(readFileSync(join(renderChart, "values.schema.json")));
 		check(schema.properties?.workloadNamespace?.type === "string", "CACHE_CHART_WORKLOAD_NAMESPACE_UNSUPPORTED");
 	}
-	const layers = [...inputs.layers, Buffer.from(generated), ...(inputs.certificate ? [inputs.certificate] : [])].flatMap((bytes, i) => {
+	const valueLayers = [...inputs.layers, Buffer.from(generated), ...(inputs.certificate ? [inputs.certificate] : [])];
+	// Only chart configurations that explicitly use an external Worker Secret support legacy generated values.
+	let enabled: unknown;
+	let externalName: unknown;
+	const settings = [readFileSync(join(renderChart, "values.yaml")), ...valueLayers];
+	for (const bytes of settings) {
+		const document = parseDocument(bytes.toString("utf8"), { version: "1.1", merge: true, uniqueKeys: true });
+		check(!document.errors.length, "CACHE_VALUES_INVALID");
+		const values = document.toJS({ maxAliasCount: 100 });
+		if (values && Object.hasOwn(values, "configuration")) {
+			if (values.configuration === null || typeof values.configuration !== "object") enabled = undefined;
+			else if (Object.hasOwn(values.configuration, "enabled")) enabled = values.configuration.enabled;
+		}
+		if (values && Object.hasOwn(values, "secrets")) {
+			if (values.secrets === null || typeof values.secrets !== "object") externalName = undefined;
+			else if (Object.hasOwn(values.secrets, "workerConfiguration")) externalName = values.secrets.workerConfiguration;
+		}
+	}
+	const legacyConfiguration = enabled === false && typeof externalName === "string"
+		? { name: externalName, data: checkedJson<{ configuration?: { worker?: unknown } }>(generated).configuration?.worker }
+		: undefined;
+	const layers = valueLayers.flatMap((bytes, i) => {
 		const path = join(temporary, `values-${i}.yaml`);
 		writeFileSync(path, bytes, { mode: 0o600, flag: "wx" });
 		return ["-f", path];
 	});
 	if (inputs.history !== inputs.namespace) layers.push("--set-string", `workloadNamespace=${inputs.namespace}`);
-	return { renderChart, layers, generated, installer, requireUnchanged };
+	return { renderChart, layers, generated, installer, legacyConfiguration, requireUnchanged };
 }
