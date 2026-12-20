@@ -331,16 +331,70 @@ function harness(
 						imageCacheSize: 20,
 					},
 				});
+				const policy = approved.policy.metadata.name;
+				const denial = "PRODUCTION_CACHE_NAME_" + revision;
+				const probeName =
+					mode === "probe-generated-prefix"
+						? "production-cache-probe-"
+						: "production-cache-probe-x8fmp";
+				const serverDenial = (name, binding, message) =>
+					'The imagecaches "' +
+					probeName +
+					'" is invalid: : ' +
+					"ValidatingAdmissionPolicy '" +
+					name +
+					"' with binding '" +
+					binding +
+					"' denied request: " +
+					message;
 				if (mode === "probe-not-ready") return result();
 				if (mode === "probe-stale")
-					return reject("PRODUCTION_CACHE_NAME_other");
+					return reject(
+						serverDenial(policy, policy, "PRODUCTION_CACHE_NAME_other"),
+					);
+				if (mode === "probe-similar-revision")
+					return reject(serverDenial(policy, policy, denial + "0"));
+				if (mode === "probe-other-policy")
+					return reject(
+						serverDenial(policy + "-other", policy + "-other", denial),
+					);
+				if (mode === "probe-other-binding")
+					return reject(serverDenial(policy, policy + "-other", denial));
+				if (mode === "probe-warning-with-other-denial")
+					return reject(
+						"Warning: Validation failed for ValidatingAdmissionPolicy '" +
+							policy +
+							"' with binding '" +
+							policy +
+							"': " +
+							denial +
+							"\n" +
+							serverDenial(
+								"fixture-policy",
+								"fixture-binding",
+								"OTHER_FAILURE",
+							),
+					);
 				if (mode === "probe-missing-inputs")
 					return reject(
-						`PRODUCTION_CACHE_NAME_${revision} PRODUCTION_CACHE_INPUTS_UNAVAILABLE`,
+						"Warning: " +
+							denial +
+							"\n" +
+							serverDenial(
+								policy,
+								policy,
+								"PRODUCTION_CACHE_INPUTS_UNAVAILABLE",
+							),
 					);
 				if (mode === "probe-retry" && probes === 1)
-					return reject("PRODUCTION_CACHE_NAME_old");
-				return reject(`PRODUCTION_CACHE_NAME_${revision}`);
+					return reject(
+						serverDenial(policy, policy, "PRODUCTION_CACHE_NAME_old"),
+					);
+				return reject(
+					"Warning: an unrelated synthetic warning\n" +
+						serverDenial(policy, policy, denial) +
+						"\n",
+				);
 			}
 			const command = args[0] === "-n" ? args.slice(2) : args;
 			const [verb, kind, name] = command;
@@ -479,6 +533,7 @@ test("the installer authorizes the target plus every retained revision using the
 		["new", release],
 		["reinstall", historyNamespace],
 		["probe-retry", historyNamespace],
+		["probe-generated-prefix", historyNamespace],
 	]) {
 		await t.test(`${mode} / ${history}`, async (subtest) => {
 			const fixture = harness(subtest, mode, history);
@@ -550,6 +605,10 @@ test("only an exact policy denial and stable state permit the grant to survive",
 		"foreign-policy",
 		"probe-not-ready",
 		"probe-stale",
+		"probe-similar-revision",
+		"probe-other-policy",
+		"probe-other-binding",
+		"probe-warning-with-other-denial",
 		"probe-missing-inputs",
 		"overbroad-readback",
 		"uid-changed-before-grant",

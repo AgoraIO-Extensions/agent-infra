@@ -88,13 +88,21 @@ async function confirmAdmission(io: Installer, revision: string) {
 			imageCacheSize: 20,
 		},
 	});
+	// The APIStatus Invalid cause may identify the generateName prefix or the generated object.
+	const expected = "ValidatingAdmissionPolicy '" + roleName + "' with binding '" + roleName +
+		"' denied request: PRODUCTION_CACHE_NAME_" + revision;
 	for (let attempt = 0; attempt < 20; attempt += 1) {
 		const result = await io.kubectl([
 			"--request-timeout=10s", "create", "--dry-run=server", "-f", "-", "-o", "name",
 		], probe).catch(() => undefined);
-		if (result && result.status !== 0 &&
-			result.stderr.includes("PRODUCTION_CACHE_NAME_" + revision) &&
-			!result.stderr.includes("PRODUCTION_CACHE_INPUTS_UNAVAILABLE")) return;
+		if (result && result.status !== 0 && !result.stderr.includes("PRODUCTION_CACHE_INPUTS_UNAVAILABLE")) {
+			const diagnostics = result.stderr.trimEnd().split(/\r?\n/u)
+				.filter(line => line && !line.startsWith("Warning: "));
+			if (diagnostics.length === 1) {
+				const cause = /^The imagecaches "production-cache-probe-(?:[a-z0-9]{5})?" is invalid: : (.+)$/u.exec(diagnostics[0]);
+				if (cause?.[1] === expected) return;
+			}
+		}
 		await (io.delay ?? setTimeout)(500);
 	}
 	throw new Error("RUNNER_CACHE_ADMISSION_UNCONFIRMED");
