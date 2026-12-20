@@ -1,6 +1,7 @@
 name: PR-Agent Review
 run-name: >-
   ${{
+    github.event_name == 'workflow_dispatch' && 'PR-Agent Review | Verify isolated containers' ||
     github.event_name == 'issue_comment' &&
     format('PR #{0} | pr-agent-review | created | comment:{1}', github.event.issue.number, github.event.comment.id) ||
     format('PR #{0} | pr-agent-review | {1} | head:{2}', github.event.pull_request.number, github.event.action, github.event.pull_request.head.sha)
@@ -11,6 +12,7 @@ on:
     types: [opened, reopened, ready_for_review]
   issue_comment:
     types: [created]
+  workflow_dispatch:
 
 permissions: {}
 
@@ -26,10 +28,18 @@ jobs:
         github.event.issue.pull_request &&
         github.event.issue.state == 'open' &&
         contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association) &&
-        (github.event.comment.body == '/review' || github.event.comment.body == '/improve')))
+        (github.event.comment.body == '/review' || github.event.comment.body == '/improve'))) &&
+      !(
+        vars.PR_AGENT_ISOLATED_RUNNER == '1' &&
+        github.event.sender.type == 'User' &&
+        github.ref_protected == true &&
+        github.ref == 'refs/heads/main' &&
+        github.workflow_ref == 'AgoraIO-Extensions/agent-infra/.github/workflows/pr-agent-review.yml@refs/heads/main' &&
+        (github.event_name != 'pull_request_target' || github.event.pull_request.base.ref == 'main')
+      )
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    permissions:
+    permissions: &review-permissions
       contents: read
       issues: write
       pull-requests: write
@@ -38,7 +48,7 @@ jobs:
       # https://docs.pr-agent.ai/installation/github/#run-as-a-github-action
       - name: Review and suggest with PR-Agent
         uses: docker://pragent/pr-agent@sha256:31b9aac6ab067bada9a0c1b001d30ebc500ea4487e00a93c18c59b9ef5fa66db
-        env:
+        env: &review-env
           GITHUB_TOKEN: ${{ github.token }}
           OPENAI_KEY: ${{ secrets.PR_AGENT_API_KEY }}
           OPENAI__API_BASE: ${{ secrets.PR_AGENT_API_BASE }}
@@ -63,3 +73,56 @@ jobs:
           GITHUB_ACTION_CONFIG__AUTO_IMPROVE: "true"
           GITHUB_ACTION_CONFIG__FAIL_ON_TOOL_ERRORS: "false"
           GITHUB_ACTION_CONFIG__PR_ACTIONS: '["opened", "reopened", "ready_for_review"]'
+
+  review-isolated:
+    if: >-
+      github.event.sender.type != 'Bot' &&
+      ((github.event_name == 'pull_request_target' &&
+        github.event.pull_request.draft == false &&
+        github.event.pull_request.state == 'open' &&
+        github.event.pull_request.head.repo.full_name == github.repository) ||
+       (github.event_name == 'issue_comment' &&
+        github.event.issue.pull_request &&
+        github.event.issue.state == 'open' &&
+        contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association) &&
+        (github.event.comment.body == '/review' || github.event.comment.body == '/improve'))) &&
+      vars.PR_AGENT_ISOLATED_RUNNER == '1' &&
+      github.event.sender.type == 'User' &&
+      github.ref_protected == true &&
+      github.ref == 'refs/heads/main' &&
+      github.workflow_ref == 'AgoraIO-Extensions/agent-infra/.github/workflows/pr-agent-review.yml@refs/heads/main' &&
+      (github.event_name != 'pull_request_target' || github.event.pull_request.base.ref == 'main')
+    runs-on: &isolated-runner
+      group: agent-infra-pr-review
+    container: &job-container
+      image: pragent/pr-agent@sha256:31b9aac6ab067bada9a0c1b001d30ebc500ea4487e00a93c18c59b9ef5fa66db
+    timeout-minutes: 15
+    permissions: *review-permissions
+    steps:
+      - name: Review and suggest with PR-Agent
+        uses: docker://pragent/pr-agent@sha256:31b9aac6ab067bada9a0c1b001d30ebc500ea4487e00a93c18c59b9ef5fa66db
+        with:
+          # The Kubernetes hook overrides the image entrypoint when staging the action pod.
+          entrypoint: /entrypoint.sh
+        env: *review-env
+
+  verify-isolated:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      vars.PR_AGENT_ISOLATED_RUNNER == '2' &&
+      github.event.sender.type == 'User' &&
+      github.ref_protected == true &&
+      github.ref == 'refs/heads/main' &&
+      github.workflow_ref == 'AgoraIO-Extensions/agent-infra/.github/workflows/pr-agent-review.yml@refs/heads/main'
+    runs-on: *isolated-runner
+    container: *job-container
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Verify job container
+        run: test -x /entrypoint.sh
+      - name: Verify pinned Docker Action container
+        uses: docker://pragent/pr-agent@sha256:31b9aac6ab067bada9a0c1b001d30ebc500ea4487e00a93c18c59b9ef5fa66db
+        with:
+          entrypoint: /usr/bin/test
+          args: -x /entrypoint.sh

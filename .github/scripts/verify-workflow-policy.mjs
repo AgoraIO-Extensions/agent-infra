@@ -13,6 +13,7 @@ import { mirrorMinutes, previewPrepareMinutes } from "../../deploy/release/image
 import { assemblyEnvironment, assemblyWorkflow, validAssemblyWorkflow } from "./ack-publication-assembly-policy.mjs";
 
 const PR_AGENT_RUN_NAME = `\${{
+  github.event_name == 'workflow_dispatch' && 'PR-Agent Review | Verify isolated containers' ||
   github.event_name == 'issue_comment' &&
   format('PR #{0} | pr-agent-review | created | comment:{1}', github.event.issue.number, github.event.comment.id) ||
   format('PR #{0} | pr-agent-review | {1} | head:{2}', github.event.pull_request.number, github.event.action, github.event.pull_request.head.sha)
@@ -149,6 +150,97 @@ const PR_AGENT_SECRETS = [
   "PR_AGENT_MODEL",
 ];
 
+const PR_AGENT_GROUP = "agent-infra-pr-review";
+const PR_AGENT_RUNNER = { group: PR_AGENT_GROUP };
+const PR_AGENT_CONTAINER = { image: PR_AGENT_ACTION.slice("docker://".length) };
+const PR_AGENT_TRUSTED_REF = [
+  "github.event.sender.type == 'User'",
+  "github.ref_protected == true",
+  "github.ref == 'refs/heads/main'",
+  "github.workflow_ref == 'AgoraIO-Extensions/agent-infra/.github/workflows/pr-agent-review.yml@refs/heads/main'",
+];
+const PR_AGENT_ISOLATED_ROUTE = [
+  "vars.PR_AGENT_ISOLATED_RUNNER == '1'",
+  ...PR_AGENT_TRUSTED_REF,
+  "(github.event_name != 'pull_request_target' || github.event.pull_request.base.ref == 'main')",
+];
+const PR_AGENT_REVIEW_EVENT = `github.event.sender.type != 'Bot' &&
+((github.event_name == 'pull_request_target' &&
+  github.event.pull_request.draft == false &&
+  github.event.pull_request.state == 'open' &&
+  github.event.pull_request.head.repo.full_name == github.repository) ||
+ (github.event_name == 'issue_comment' &&
+  github.event.issue.pull_request &&
+  github.event.issue.state == 'open' &&
+  contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association) &&
+  (github.event.comment.body == '/review' || github.event.comment.body == '/improve')))`;
+const PR_AGENT_REVIEW_PERMISSIONS = { contents: "read", issues: "write", "pull-requests": "write" };
+const PR_AGENT_REVIEW_ENV = {
+  GITHUB_TOKEN: "${{ github.token }}",
+  OPENAI_KEY: "${{ secrets.PR_AGENT_API_KEY }}",
+  OPENAI__API_BASE: "${{ secrets.PR_AGENT_API_BASE }}",
+  CONFIG__MODEL: "${{ secrets.PR_AGENT_MODEL }}",
+  CONFIG__NO_TEMPERATURE_MODELS: "${{ format('[{0}]', toJSON(secrets.PR_AGENT_MODEL)) }}",
+  CONFIG__FALLBACK_MODELS: "[]",
+  CONFIG__AI_TIMEOUT: "${{ vars.PR_AGENT_AI_TIMEOUT_SECONDS || '120' }}",
+  CONFIG__CUSTOM_MODEL_MAX_TOKENS: "${{ vars.PR_AGENT_MODEL_MAX_TOKENS || '128000' }}",
+  CONFIG__MAX_MODEL_TOKENS: "${{ vars.PR_AGENT_MODEL_MAX_TOKENS || '128000' }}",
+  CONFIG__RESTRICTED_MODE: "true",
+  CONFIG__USE_REPO_SETTINGS_FILE: "false",
+  CONFIG__USE_WIKI_SETTINGS_FILE: "false",
+  PR_REVIEWER__ENABLE_REVIEW_LABELS_EFFORT: "false",
+  PR_REVIEWER__ENABLE_REVIEW_LABELS_SECURITY: "false",
+  PR_CODE_SUGGESTIONS__COMMITABLE_CODE_SUGGESTIONS: "true",
+  LITELLM_ROUTE_ALL_CHAT_OPENAI_TO_RESPONSES: "true",
+  LITELLM__CUSTOM_LLM_PROVIDER: "openai",
+  LITELLM__FORCE_STREAMING_CUSTOM_LLM_PROVIDER: "openai",
+  LITELLM__FORCE_STREAMING_API_BASE_SUBSTRINGS: "[\"https://\"]",
+  GITHUB_ACTION_CONFIG__AUTO_REVIEW: "true",
+  GITHUB_ACTION_CONFIG__AUTO_DESCRIBE: "false",
+  GITHUB_ACTION_CONFIG__AUTO_IMPROVE: "true",
+  GITHUB_ACTION_CONFIG__FAIL_ON_TOOL_ERRORS: "false",
+  GITHUB_ACTION_CONFIG__PR_ACTIONS: "[\"opened\", \"reopened\", \"ready_for_review\"]",
+};
+const PR_AGENT_REVIEW_STEP = {
+  name: "Review and suggest with PR-Agent",
+  uses: PR_AGENT_ACTION,
+  env: PR_AGENT_REVIEW_ENV,
+};
+const PR_AGENT_HOSTED_REVIEW_JOB = {
+  if: `${PR_AGENT_REVIEW_EVENT} && !( ${PR_AGENT_ISOLATED_ROUTE.join(" && ")} )`,
+  "runs-on": "ubuntu-24.04",
+  "timeout-minutes": 15,
+  permissions: PR_AGENT_REVIEW_PERMISSIONS,
+  steps: [PR_AGENT_REVIEW_STEP],
+};
+const PR_AGENT_ISOLATED_REVIEW_JOB = {
+  if: [PR_AGENT_REVIEW_EVENT, ...PR_AGENT_ISOLATED_ROUTE].join(" && "),
+  "runs-on": PR_AGENT_RUNNER,
+  container: PR_AGENT_CONTAINER,
+  "timeout-minutes": 15,
+  permissions: PR_AGENT_REVIEW_PERMISSIONS,
+  steps: [{ ...PR_AGENT_REVIEW_STEP, with: { entrypoint: "/entrypoint.sh" } }],
+};
+const PR_AGENT_VERIFICATION_JOB = {
+  if: [
+    "github.event_name == 'workflow_dispatch'",
+    "vars.PR_AGENT_ISOLATED_RUNNER == '2'",
+    ...PR_AGENT_TRUSTED_REF,
+  ].join(" && "),
+  "runs-on": PR_AGENT_RUNNER,
+  container: PR_AGENT_CONTAINER,
+  "timeout-minutes": 5,
+  permissions: {},
+  steps: [
+    { name: "Verify job container", run: "test -x /entrypoint.sh" },
+    {
+      name: "Verify pinned Docker Action container",
+      uses: PR_AGENT_ACTION,
+      with: { entrypoint: "/usr/bin/test", args: "-x /entrypoint.sh" },
+    },
+  ],
+};
+
 const MIRROR_SECRETS = [
   "MIRROR_REPOSITORY_PREFIX",
   "MIRROR_REGISTRY_USERNAME",
@@ -257,38 +349,59 @@ function prAgentSecretKeys(value, condition = false) {
   });
 }
 
-function validatePrAgentModelBindings(errors, workflows) {
-  const reviewSteps = workflows["pr-agent-review.yml"]?.jobs?.review?.steps ?? [];
-  const pinnedSteps = Object.values(workflows)
-    .flatMap((workflow) => Object.values(workflow.jobs ?? {}))
-    .flatMap((job) => job.steps ?? [])
-    .filter((step) => step.uses === PR_AGENT_ACTION);
-  const [step] = pinnedSteps;
-  if (pinnedSteps.length !== 1 || !reviewSteps.includes(step)) {
-    errors.push("PR-Agent must use exactly one pinned Action step in the review job");
+function matchesPrAgentJob(actual, expected) {
+  return isDeepStrictEqual(
+    { ...actual, if: typeof actual?.if === "string" ? actual.if.replaceAll(/\s+/g, " ") : actual?.if },
+    { ...expected, if: expected.if.replaceAll(/\s+/g, " ") },
+  );
+}
+
+function validatePrAgentWorkflow(errors, workflows) {
+  const review = workflows["pr-agent-review.yml"];
+  const { jobs, ...workflow } = review ?? {};
+  if (!isDeepStrictEqual(workflow, {
+    name: "PR-Agent Review",
+    "run-name": PR_AGENT_RUN_NAME,
+    on: {
+      pull_request_target: { types: ["opened", "reopened", "ready_for_review"] },
+      issue_comment: { types: ["created"] },
+      workflow_dispatch: null,
+    },
+    permissions: {},
+  }) || !sameObjectKeys(jobs, ["review", "review-isolated", "verify-isolated"])) {
+    errors.push("PR-Agent workflow must keep the fixed review triggers and protected container verification entry");
   }
-  if (
-    step?.env?.CONFIG__MODEL !== "${{ secrets.PR_AGENT_MODEL }}" ||
-    step?.env?.CONFIG__NO_TEMPERATURE_MODELS !==
-      "${{ format('[{0}]', toJSON(secrets.PR_AGENT_MODEL)) }}"
-  ) {
-    errors.push("PR_AGENT_MODEL must use the two approved environment bindings");
+
+  const authorizedGroupJobs = new Set();
+  for (const [name, contract] of [
+    ["review", PR_AGENT_HOSTED_REVIEW_JOB],
+    ["review-isolated", PR_AGENT_ISOLATED_REVIEW_JOB],
+    ["verify-isolated", PR_AGENT_VERIFICATION_JOB],
+  ]) {
+    if (!matchesPrAgentJob(jobs?.[name], contract)) {
+      errors.push(`PR-Agent workflow/${name}: expected the fixed runner, event guard, permissions and container steps`);
+    } else if (contract["runs-on"] === PR_AGENT_RUNNER) {
+      authorizedGroupJobs.add(name);
+    }
   }
 
   const keys = prAgentSecretKeys(workflows);
   if (keys.includes(undefined)) {
-    errors.push("Secret access must use a static key to verify PR_AGENT_MODEL bindings");
+    errors.push("Secret access must use a static key to verify PR-Agent Secret bindings");
   }
-  if (keys.filter((key) => key?.toUpperCase() === "PR_AGENT_MODEL").length !== 2) {
-    errors.push("PR_AGENT_MODEL must have exactly two references across workflows");
+  for (const [key, count] of [["PR_AGENT_API_KEY", 2], ["PR_AGENT_API_BASE", 2], ["PR_AGENT_MODEL", 4]]) {
+    if (keys.filter((reference) => reference?.toUpperCase() === key).length !== count) {
+      errors.push(`${key} must have exactly ${count} references across workflows`);
+    }
   }
+  return authorizedGroupJobs;
 }
 
 function validateStepSecrets(errors, workflowName, jobName, step) {
   const secrets = referencedSecrets(step);
   const isPrAgentReviewStep =
     workflowName === "pr-agent-review.yml" &&
-    jobName === "review" &&
+    ["review", "review-isolated"].includes(jobName) &&
     step.uses === PR_AGENT_ACTION;
   for (const secret of secrets) {
     const occurrences = secrets.filter(
@@ -745,7 +858,7 @@ export function validateWorkflowDocuments(workflows, deployRunnerDockerfile = re
   if (Object.keys(workflows).sort().join("\0") !== REQUIRED_WORKFLOWS.join("\0")) {
     errors.push(`Expected workflows: ${REQUIRED_WORKFLOWS.join(", ")}`);
   }
-  validatePrAgentModelBindings(errors, workflows);
+  const prAgentGroupJobs = validatePrAgentWorkflow(errors, workflows);
   const ci = workflows["ci.yml"];
   if (ci?.name !== "CI" || ci.jobs?.ci?.name !== "CI") {
     errors.push("CI workflow and required check must keep the fixed CI name");
@@ -863,18 +976,32 @@ export function validateWorkflowDocuments(workflows, deployRunnerDockerfile = re
     if (referencedSecrets(workflow.env).length) {
       errors.push(`${name}: Secrets require step scope`);
     }
+    const events = Array.isArray(workflow.on) ? workflow.on
+      : typeof workflow.on === "string" ? [workflow.on]
+      : Object.keys(workflow.on ?? {});
+    const privilegedPrEvents = events.includes("pull_request_target") || events.includes("issue_comment");
     for (const [jobName, job] of Object.entries(workflow.jobs ?? {})) {
       if (referencedSecrets(job.env).length) {
         errors.push(`${name}/${jobName}: Secrets require step scope`);
       }
-      if (workflow.on?.pull_request_target && /pull_request\.head\.(?:ref|sha)/.test(JSON.stringify(job))) {
+      if (events.includes("pull_request_target") && /pull_request\.head\.(?:ref|sha)/.test(JSON.stringify(job))) {
         errors.push(`${name}/${jobName}: pull_request_target jobs must not execute PR head`);
       }
-      // PR code may run on the shared ECI pool, so privileged PR jobs stay on fresh hosted runners.
-      if (workflow.on?.pull_request_target && job["runs-on"] !== "ubuntu-24.04") {
-        errors.push(`${name}/${jobName}: pull_request_target jobs must run on GitHub-hosted ubuntu-24.04`);
+      const authorizedPrAgentGroup = name === "pr-agent-review.yml" && prAgentGroupJobs.has(jobName);
+      if (!authorizedPrAgentGroup &&
+          JSON.stringify(job["runs-on"] ?? "").toLowerCase().includes(PR_AGENT_GROUP)) {
+        errors.push(`${name}/${jobName}: only the fixed PR-Agent jobs may select the isolated runner group`);
+      }
+      // PR code can run on the shared ECI pool. Privileged PR jobs use fresh hosted runners
+      // except for the two checked jobs explicitly bound to the isolated PR-Agent group.
+      if (privilegedPrEvents && job["runs-on"] !== "ubuntu-24.04" && !authorizedPrAgentGroup) {
+        errors.push(`${name}/${jobName}: privileged PR jobs must run on GitHub-hosted ubuntu-24.04`);
       }
       for (const step of job.steps ?? []) {
+        if (step.uses === PR_AGENT_ACTION && !authorizedPrAgentGroup &&
+            !(name === "pr-agent-review.yml" && jobName === "review")) {
+          errors.push(`${name}/${jobName}: only the fixed PR-Agent jobs may use the pinned PR-Agent Action`);
+        }
         const trustedProductionAction = name === "deploy-production.yml" &&
           ["plan", "apply"].includes(jobName) && step.uses === "./deploy/ack/production-action";
         const sealedLogAction = name === "production-ops.yml" && jobName === "ops" &&
@@ -883,7 +1010,7 @@ export function validateWorkflowDocuments(workflows, deployRunnerDockerfile = re
           errors.push(`${name}: third-party Actions must use a full commit SHA`);
         }
         validateStepSecrets(errors, name, jobName, step);
-        if (workflow.on?.pull_request_target && step.uses?.startsWith("actions/checkout@") &&
+        if (events.includes("pull_request_target") && step.uses?.startsWith("actions/checkout@") &&
             (step.with?.ref !== "${{ github.event.repository.default_branch }}" || step.with?.["persist-credentials"] !== false)) {
           errors.push(`${name}/${jobName}: checkout must use the trusted default branch without credentials`);
         }
@@ -1273,7 +1400,7 @@ export function validateWorkflowDocuments(workflows, deployRunnerDockerfile = re
 
 async function main() {
   const directory = path.resolve(".github/workflows");
-  const names = (await fs.readdir(directory)).filter((name) => name.endsWith(".yml"));
+  const names = (await fs.readdir(directory)).filter((name) => /\.ya?ml$/.test(name));
   const workflows = Object.fromEntries(await Promise.all(names.map(async (name) => [
     name, YAML.parse(await fs.readFile(path.join(directory, name), "utf8")),
   ])));
