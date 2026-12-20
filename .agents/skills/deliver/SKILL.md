@@ -109,15 +109,11 @@ GitHub 是 Issue 状态、原生依赖与在途 PR 的唯一事实源。`state.m
    按下方「接续已确认的交付事件」处理已核实的合入或关闭。
    reviewer 第 2 轮后仍不通过时，主会话自己决定：剩余问题在本 Issue 的 AC 内就再派 implementer 修；PR 过大时按第 6 步
    拆出子 Issue，本 PR 缩到已通过的部分。只有需要改 AC 或产品范围时才问用户。
-   在等 PR 必需检查时复用已在途的通知或订阅。没有在途通知且本机 `gh` 支持订阅时，可以在当前回合订阅一次检查或提交变化。
-   先启动订阅再回读，收到事件后按 PR 当前完整 head 核对必需检查。检查结果以回读为准。
-
-   ```bash
-   gh event listen --resource '<本仓库 PR 完整 URL>' --timeout 10m \
-     --event com.github.pull_request.check_suite.status.changed.v1,com.github.pull_request.head.changed.v1
-   ```
-
-   不支持订阅或订阅超时时，保留该 PR 的等待并按「本轮如何继续」复核其他动作。检查在本会话最后一次 hook 之后结束时，巡检把结果通知本会话。
+   等 CI 或 PR-Agent 时，主会话与评审 Agent 复用同一份
+   [PR 等待](../../../docs/agents/development-harness.md#共享-pr-等待)。从最新 main checkout 执行
+   `node scripts/dev-agents/pr-wait.mjs <Issue> <PR> <完整 head> <ci|review> <run:ID:attempt|comment:ID>`。
+   当前回合有空等一次事件时可加 `--listen`。已有监听、未到复查时间或当前回合可以推进独立动作时，使用共享结果并交回。
+   按通知上的完整 head 和当前运行回读原生状态，再交回原评审 Agent 继续。必需检查与评审结果仍按工作流确认。
    在等部署或其他运行结果时，按第 5 步登记各动作的等待条件，再推进本轮其余独立动作。运行结果由巡检复查并通知负责会话。
 3. 第 2 步算不出 frontier 时：有待关闭地图或入口地图的子 Issue 全部关闭，进入第 7 步；入口是单个 Issue 且已关闭，
    回读关闭后执行接续命令并更新本机 Orca 卡片。其余进入第 5 步。汇报前按「本轮如何继续」确认授权范围内均已完成或确有等待。

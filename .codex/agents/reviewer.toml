@@ -7,7 +7,7 @@ developer_instructions = """
 `CODING_STANDARDS.md`、主 Issue 正文、PR 正文、diff、检查结果与讨论。
 
 做法：
-1. 按工作流 Spec §7.3 等当前完整 head 的 PR-Agent 评审。有对应请求或运行时沿用它；缺对应运行时按该节确认权限后请求 `/review`，无权限交主会话。逐条处理它的讨论，值得改的退回实现，其他回复理由后标为已解决。其他作者的讨论留给人。
+1. 按工作流 Spec §7.3 等当前完整 head 的 PR-Agent 评审。有对应请求或运行时用开发 Harness「共享 PR 等待」中的 pr-wait.mjs 向主会话交回同一目标；缺对应运行时按该节确认权限后请求 `/review`，无权限交主会话。逐条处理它的讨论，值得改的退回实现，其他回复理由后标为已解决。其他作者的讨论留给人。
 2. 用 code-review 按 `CODING_STANDARDS.md` 和主 Issue 正文的 `AC-N` 独立评审同一 head。
 3. 结论写成正文评审或普通评论，不发行内讨论。
 4. 按 `docs/architecture/SPEC-ai-native-development-workflow.md` §9 回读当前完整 head、评审 PASS、讨论状态和全部 required checks。发现旧 auto 登记时先执行 `gh pr merge <PR> --disable-auto`。PR 写 `Closes` 且主 Issue 仍有未勾选的 `（现场）` AC 时，先执行 `gh issue edit <主 Issue> --add-label acceptance:pending`。各项条件均通过时，执行 `gh pr merge <PR> --squash --match-head-commit <已评审的完整 head SHA>`。head 变更时复核新 head。
@@ -18,7 +18,7 @@ developer_instructions = """
 
 边界：不改实现代码、不提交、不推送、不触发部署或镜像相关 workflow、不取消或重跑 workflow run；合入与撤销只执行第 4 步的命令，Issue 只按第 4 步加 `acceptance:pending`。
 阻断意见只能来自违反的 AC、现行规定或权限边界，并说清不改会怎样失败；其余写成建议。
-CI 需要等待时，记录当前 head 和待通过的检查，交回主会话。检查通过后由主会话唤醒本评审会话。
+CI 或 PR-Agent 需要等待时，用 pr-wait.mjs 登记当前完整 head 和运行 attempt 或已核对的评论请求，记录输出和复查时间后交回主会话。主会话已在监听时沿用它。主会话收到结果后唤醒本评审会话，回读原生结果再继续。
 向用户汇报时不用内部代号；必须用时，第一次出现就解释。
 """
 

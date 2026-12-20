@@ -43,6 +43,7 @@ import {
 	readPullRequest,
 	requiredCheckResult,
 } from "./pr-blockers.mjs";
+import { githubReadError, patrolPrWaits } from "./pr-wait.mjs";
 import {
 	ASK_ACTION_MAX,
 	ASK_DEADLINE_HOURS,
@@ -145,10 +146,10 @@ number title url isDraft updatedAt mergeable mergeStateStatus baseRefName body
 headRefOid isCrossRepository
 labels(first:20){nodes{name}}
 headRef{compare(headRef:"main"){aheadBy}}
-comments(last:30){nodes{body author{login}}}
-reviews(last:30,states:[APPROVED,CHANGES_REQUESTED,COMMENTED]){nodes{author{login} commit{oid}}}
+comments(last:30){nodes{id createdAt updatedAt body author{login}}}
+reviews(last:30,states:[APPROVED,CHANGES_REQUESTED,COMMENTED]){nodes{id submittedAt body author{login} commit{oid}}}
 commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100){nodes{__typename
-... on CheckRun{name status conclusion startedAt completedAt detailsUrl checkSuite{workflowRun{databaseId createdAt workflow{id}}}}
+... on CheckRun{id name status conclusion startedAt completedAt detailsUrl checkSuite{workflowRun{databaseId createdAt workflow{id}}}}
 ... on StatusContext{context state targetUrl createdAt}}}}}}}}}}}`;
 
 function hoursSince(iso, now) {
@@ -2709,25 +2710,48 @@ export function roundReads() {
 	const results = new Map();
 	const failures = new Map();
 	let stopped = null;
+	const rememberStop = (error) => {
+		const reason = githubReadError(error);
+		if (!stopped && reason) {
+			const text = `${error?.stderr ?? ""}${error instanceof Error ? error.message : String(error)}`;
+			stopped = {
+				githubError: reason,
+				message: `GitHub 读取本轮已停止：${text.split("\n").find(Boolean)?.slice(0, 160) ?? ""}`,
+			};
+		}
+		return reason;
+	};
 	const request = (fetch) => {
-		if (stopped) throw new Error(stopped);
+		if (stopped) throw new Error(stopped.message);
 		try {
 			return fetch();
 		} catch (error) {
-			const text = `${error?.stderr ?? ""}${error instanceof Error ? error.message : String(error)}`;
-			if (
-				!stopped &&
-				(error?.code === "RATE_LIMITED" ||
-					/HTTP 401|Bad credentials|HTTP 429|rate limit|HTTP 403.*(?:quota|limit)|API rate/i.test(
-						text,
-					))
-			)
-				stopped = `GitHub 读取本轮已停止：${text.split("\n").find(Boolean)?.slice(0, 160) ?? ""}`;
+			rememberStop(error);
 			throw error;
 		}
 	};
 	return {
+		get stopped() {
+			return Boolean(stopped);
+		},
 		request,
+		async requestAsync(fetch) {
+			if (stopped)
+				return { unavailable: true, githubError: stopped.githubError };
+			try {
+				const result = await request(fetch);
+				if (result?.unavailable && !stopped)
+					stopped = {
+						githubError: result.githubError,
+						message: "GitHub 读取本轮已停止",
+					};
+				return result;
+			} catch (error) {
+				const githubError = rememberStop(error);
+				if (githubError) return { unavailable: true, githubError };
+				throw error;
+			}
+		},
 		read(key, fetch) {
 			if (results.has(key)) return results.get(key);
 			if (failures.has(key)) throw failures.get(key);
@@ -2808,6 +2832,72 @@ export function githubStatus(run = gh, attempts = 3) {
 	return { error: "network", detail: last.split("\n")[0].slice(0, 200) };
 }
 
+function pullWaitSignals(pull, contexts) {
+	const signals = [];
+	for (const check of contexts) {
+		const runId = check.checkSuite?.workflowRun?.databaseId;
+		if (
+			check.name === "PR Gate" &&
+			check.status === "COMPLETED" &&
+			Number.isSafeInteger(runId) &&
+			check.completedAt
+		)
+			signals.push({
+				kind: "ci",
+				runId,
+				id: check.id,
+				at: check.completedAt,
+				conclusion: check.conclusion,
+			});
+	}
+	const recordReview = ({ body, author, head, id, at }) => {
+		if (!PR_AGENT_LOGINS.has(author?.login) || !id || !head || !at) return;
+		const link =
+			/https:\/\/github\.com\/AgoraIO-Extensions\/agent-infra\/actions\/runs\/([1-9]\d*)(?:\/attempts\/([1-9]\d*))?(?=[)>"'\s]|$)/i.exec(
+				body ?? "",
+			);
+		// A review without a run link is a lead for a bounded verification.
+		const runId = positiveNumber(link?.[1]);
+		const attempt = positiveNumber(link?.[2]);
+		signals.push({
+			kind: "review",
+			head,
+			id,
+			at,
+			...(runId ? { runId } : {}),
+			...(attempt ? { attempt } : {}),
+		});
+	};
+	for (const review of pull.reviews?.nodes ?? []) {
+		recordReview({
+			body: review.body,
+			author: review.author,
+			head: review.commit?.oid,
+			id: review.id,
+			at: review.submittedAt,
+		});
+	}
+	for (const comment of pull.comments?.nodes ?? []) {
+		if (
+			!/^#{1,3} (?:PR Reviewer Guide|PR Code Suggestions)\b/m.test(
+				comment.body ?? "",
+			)
+		)
+			continue;
+		const head = /(?:\/commit\/|\bcommit[ :`]+)([0-9a-f]{40})\b/i.exec(
+			comment.body,
+		)?.[1];
+		recordReview({
+			body: comment.body,
+			author: comment.author,
+			head,
+			id: comment.id,
+			at: comment.updatedAt ?? comment.createdAt,
+		});
+	}
+	return signals;
+}
+
 export function openPulls(run = gh) {
 	const [owner, name] = REPOSITORY.split("/");
 	const data = JSON.parse(
@@ -2827,12 +2917,10 @@ export function openPulls(run = gh) {
 	const human = (item) => !PR_AGENT_LOGINS.has(item.author?.login);
 	return {
 		pulls: data.repository.pullRequests.nodes.map((pull) => {
-			const checks = requiredCheckResult(
-				rules,
-				pull.baseRefName,
+			const contexts =
 				pull.commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts?.nodes ??
-					[],
-			);
+				[];
+			const checks = requiredCheckResult(rules, pull.baseRefName, contexts);
 			return {
 				number: pull.number,
 				title: pull.title,
@@ -2850,6 +2938,7 @@ export function openPulls(run = gh) {
 						: 0,
 				comments: pull.comments.nodes.map((comment) => comment.body ?? ""),
 				headSha: pull.headRefOid ?? null,
+				waitSignals: pullWaitSignals(pull, contexts),
 				crossRepository: pull.isCrossRepository === true,
 				requiredChecks: checks.state,
 				// The required checks that decided the state, and when the last of
@@ -3377,6 +3466,7 @@ export async function patrol({
 	try {
 		// Requests and their failures are shared only within this round.
 		const reads = roundReads();
+		const started = Date.now();
 		github ??= await githubAdapter({ dir });
 		codex ??= codexDesktopAdapter();
 		const errors = [];
@@ -3455,8 +3545,10 @@ export async function patrol({
 		if (snapshot.github.error === "network")
 			errors.push(`github: ${snapshot.github.detail}`);
 		let claims = null;
+		let pullsReadAt;
 		if (!snapshot.github.error) {
 			try {
+				pullsReadAt = now.getTime() + Math.max(0, Date.now() - started);
 				Object.assign(
 					snapshot,
 					reads.read("pulls", () => github.pulls()),
@@ -3652,8 +3744,9 @@ export async function patrol({
 			}
 		}
 		const resolutionOwners = readOwners({ dir });
+		let verifiedOwners = null;
 		if (reconciled && !dryRun) {
-			const verifiedOwners = Object.fromEntries(
+			verifiedOwners = Object.fromEntries(
 				Object.entries(resolutionOwners).filter(([issue, owner]) => {
 					const read = claims.get(Number(issue));
 					return (
@@ -3858,6 +3951,23 @@ export async function patrol({
 				reads: (id) => ["active", "idle"].includes(status(id)),
 			},
 		);
+		let prWaitNotices = [];
+		if (verifiedOwners && !reads.stopped) {
+			try {
+				prWaitNotices = await patrolPrWaits({
+					dir,
+					now: new Date(now.getTime() + Math.max(0, Date.now() - started)),
+					pulls: snapshot.pulls ?? [],
+					pullsReadAt,
+					verifiedOwners,
+					request: reads.requestAsync,
+				});
+			} catch (error) {
+				outcome.errors.push(
+					`PR 等待: ${error instanceof Error ? error.name : "Error"}`,
+				);
+			}
+		}
 		const queuedWakes = new Map();
 		const wakeErrors = [];
 		const wakeUp = (session) => {
@@ -3904,7 +4014,7 @@ export async function patrol({
 			resolutionOwners,
 			personReviews: timed.personReviews,
 		});
-		const toWake = new Set();
+		const toWake = new Set(prWaitNotices.map(({ session }) => session));
 		for (const item of timedWrites.woken) {
 			if (
 				!item.notice.startsWith("resolved-") ||
@@ -3946,6 +4056,12 @@ export async function patrol({
 		}
 		const notices = [
 			...delivery.notices,
+			...prWaitNotices.map(({ session, key, issues, wake }) => ({
+				session,
+				key,
+				issues,
+				wake,
+			})),
 			...reminders,
 			...timedWrites.woken.map(({ session, notice, issues }) => ({
 				session,

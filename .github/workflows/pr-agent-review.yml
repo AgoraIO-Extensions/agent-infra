@@ -1,6 +1,10 @@
 name: PR-Agent Review
 run-name: >-
-  ${{ format('PR #{0} | pr-agent-review | {1}', github.event.pull_request.number || github.event.issue.number, github.event.action) }}
+  ${{
+    github.event_name == 'issue_comment' &&
+    format('PR #{0} | pr-agent-review | created | comment:{1}', github.event.issue.number, github.event.comment.id) ||
+    format('PR #{0} | pr-agent-review | {1} | head:{2}', github.event.pull_request.number, github.event.action, github.event.pull_request.head.sha)
+  }}
 
 on:
   pull_request_target:
