@@ -1747,6 +1747,15 @@ export class PostgresConversationDispatchStoreV1
 						} catch {
 							throw new DispatchCapacityUnavailable("capacity_unavailable");
 						}
+						if (!sandboxCurrent && binding && this.#sandboxPolicy) {
+							const originalSession = await readSessionSandboxRuntimeState(
+								transaction,
+								binding,
+								this.#sandboxPolicy,
+							);
+							sandboxCurrent =
+								originalSession?.retainedOrdinaryBusiness === true;
+						}
 						if (!sandboxCurrent || !policy || !allocation?.pod_uid)
 							throw new DispatchCapacityUnavailable("sandbox_wait");
 						if (input.claim.channelId === "eval") {

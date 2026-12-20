@@ -1,6 +1,7 @@
 import { z } from "zod";
 
 import { RuntimeModelProtocolV1Schema } from "./configuration.ts";
+import { PaseoStdioCandidateIdentityV1Schema } from "./paseo-stdio-candidate.ts";
 
 const identifier = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/);
 const reasoning = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/);
@@ -48,6 +49,7 @@ const option = {
 export const RuntimeModelConfigurationV4Schema = z
 	.strictObject({
 		schemaVersion: z.literal(4),
+		paseoStdioCandidate: PaseoStdioCandidateIdentityV1Schema.optional(),
 		configVersion: identifier,
 		defaultModelOptionId: identifier,
 		defaultReasoningLevel: reasoning,
