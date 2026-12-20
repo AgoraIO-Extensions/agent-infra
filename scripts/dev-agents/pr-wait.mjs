@@ -15,6 +15,7 @@ import {
 	ownershipStamp,
 	peekNotices,
 	positiveNumber,
+	readOwners,
 	stateDir,
 	withLock,
 } from "./state.mjs";
@@ -445,6 +446,7 @@ async function check(
 					if (terminal(duplicate.observation?.state))
 						observed = duplicate.observation;
 					row.notice ||= duplicate.notice;
+					row.resultNotice ??= duplicate.resultNotice;
 					row.keepUntil = Math.min(row.keepUntil, duplicate.keepUntil);
 					delete state.targets[alias];
 				}
@@ -641,6 +643,12 @@ function recordPullHead(
 				row.observation.currentHead === next.currentHead
 			)
 				continue;
+			if (
+				next.state === "head-changed" &&
+				row.notice &&
+				["completed", "attempt-changed"].includes(row.observation?.state)
+			)
+				row.resultNotice = row.observation;
 			delete row.read;
 			delete row.event;
 			row.due = null;
@@ -920,6 +928,90 @@ function markPatrolSignal(entry, signals, clock, dir) {
 	});
 }
 
+function publishWaitNotice({
+	dir,
+	now,
+	target,
+	key,
+	claim,
+	pull,
+	pullsReadAt,
+}) {
+	return withLock(dir, "owners", () =>
+		changeState(dir, (state) => {
+			const row = state.targets[key];
+			const owners = readOwners({ dir });
+			const current = owners[target.issue];
+			if (
+				(!row?.notice && !row?.resultNotice) ||
+				row.registeredAt >= pullsReadAt ||
+				current?.session !== claim.session ||
+				ownershipStamp(claim) !== row.stamp ||
+				ownershipStamp(current) !== row.stamp
+			)
+				return null;
+			const field = row.resultNotice ? "resultNotice" : "notice";
+			const observation = row.resultNotice ?? row.observation;
+			const more = field === "resultNotice" && row.notice;
+			const headChange = observation.state === "head-changed";
+			const headKey = `${target.pr}/${observation.currentHead}`;
+			const headNotices = state.headNotices?.[target.issue];
+			// Keep delivery proof for the ownership period, even after the inbox
+			// is read or additional waits are registered for an older head.
+			if (
+				headChange &&
+				headNotices?.stamp === row.stamp &&
+				headNotices.heads[headKey]
+			) {
+				delete row[field];
+				return { more };
+			}
+			if (
+				!headChange &&
+				coveredByCheckNotice({
+					target,
+					pull,
+					observation,
+					notices: peekNotices(claim.session, { dir, now }),
+				})
+			) {
+				delete row[field];
+				return { more };
+			}
+			const noticeKey = createHash("sha256")
+				.update(headChange ? `${row.stamp}/${headKey}` : key)
+				.digest("hex")
+				.slice(0, 16);
+			const detail = headChange
+				? `PR #${target.pr} 的旧提交等待已失效（head-changed）。当前 head ${observation.currentHead}。`
+				: `PR #${target.pr} 的 ${target.workflow === "ci" ? "CI" : "PR-Agent"} 等待有变化。目标 head ${target.head}，${observation.state}${observation.conclusion ? ` (${observation.conclusion})` : ""}。${observation.reason === "comment-runs-incomplete" ? "有限页内未能核对评论对应的运行，请检查 GitHub 的完整运行列表。" : ""}`;
+			const item = {
+				session: claim.session,
+				key: `notify|pr-wait|#${target.issue}|${headChange ? "head-" : ""}${noticeKey}`,
+				state: "notify",
+				text: `${detail}按原分工交还正在负责的角色，并回读当前提交及原生结果。`,
+				issues: [target.issue],
+				wake: true,
+			};
+			addNotice(item.session, item, { dir, now });
+			if (headChange) {
+				state.headNotices ??= {};
+				for (const [issue, record] of Object.entries(state.headNotices))
+					if (ownershipStamp(owners[issue]) !== record.stamp)
+						delete state.headNotices[issue];
+				state.headNotices[target.issue] ??= { stamp: row.stamp, heads: {} };
+				state.headNotices[target.issue].heads[headKey] = true;
+			}
+			delete row[field];
+			return {
+				item,
+				more,
+				unavailable: observation.state === "github-unavailable",
+			};
+		}),
+	);
+}
+
 // Existing patrol supplies the current open PR snapshots and the claim proof required by §5.3.
 // Unread notices are handed back through its usual wake and inbox path.
 export async function patrolPrWaits({
@@ -980,49 +1072,20 @@ export async function patrolPrWaits({
 					register: false,
 				});
 		}
-		const result = withLock(dir, "owners", () =>
-			changeState(dir, (state) => {
-				const row = state.targets[key];
-				const current = owner(target.issue, { dir });
-				if (
-					!row?.notice ||
-					row.registeredAt >= pullsReadAt ||
-					current?.session !== claim.session ||
-					ownershipStamp(current) !== row.stamp
-				)
-					return null;
-				const observation = row.observation;
-				if (
-					coveredByCheckNotice({
-						target,
-						pull,
-						observation,
-						notices: peekNotices(claim.session, { dir, now }),
-					})
-				) {
-					delete row.notice;
-					return null;
-				}
-				const item = {
-					session: claim.session,
-					key: `notify|pr-wait|#${target.issue}|${createHash("sha256").update(key).digest("hex").slice(0, 16)}`,
-					state: "notify",
-					text: `PR #${target.pr} 的 ${target.workflow === "ci" ? "CI" : "PR-Agent"} 等待有变化。目标 head ${target.head}，${row.observation.state}${row.observation.conclusion ? ` (${row.observation.conclusion})` : ""}${row.observation.currentHead ? `，当前 head ${row.observation.currentHead}` : ""}。${row.observation.reason === "comment-runs-incomplete" ? "有限页内未能核对评论对应的运行，请检查 GitHub 的完整运行列表。" : ""}按原分工交还正在负责的角色，并回读当前提交及原生结果。`,
-					issues: [target.issue],
-					wake: true,
-				};
-				addNotice(item.session, item, { dir, now });
-				delete row.notice;
-				return {
-					item,
-					unavailable: row.observation.state === "github-unavailable",
-				};
-			}),
-		);
-		if (result) {
-			notices.push(result.item);
-			if (result.unavailable) break;
-		}
+		let result;
+		do {
+			result = publishWaitNotice({
+				dir,
+				now,
+				target,
+				key,
+				claim,
+				pull,
+				pullsReadAt,
+			});
+			if (result?.item) notices.push(result.item);
+		} while (result?.more);
+		if (result?.unavailable) break;
 	}
 	return notices;
 }
