@@ -168,8 +168,8 @@ async function readForWait(path, flags, { dir, clock, read }) {
 
 async function githubRead(path, { fresh = false } = {}) {
 	const args = ["api", "--cache", "5m", "--hostname", "github.com", path];
-	// An exact event may arrive within the TTL. Keep the normal CLI cache
-	// enabled, but require a current response for this one shared reread.
+	// An event or an earlier verification may have written the cache just
+	// before the deadline. Require a current response for shared rereads.
 	if (fresh) args.push("-H", "X-GH-CACHE-TTL: 1ns");
 	try {
 		const { stdout } = await promisify(execFile)("gh", args, {
@@ -392,9 +392,10 @@ async function check(
 			until: now + requests * READ_TIMEOUT + 5_000,
 		};
 		const event = row.event;
+		const fresh = Boolean(event || row.observation || row.read);
 		row.read = work;
 		delete row.event;
-		return { key, row, work, event };
+		return { key, row, work, event, fresh };
 	});
 	if (!selected.row) return { state: "inactive" };
 	if (selected.unavailable)
@@ -412,7 +413,7 @@ async function check(
 		observed = await observe(
 			selected.row,
 			(path, flags) => readForWait(path, flags, { dir, clock, read }),
-			Boolean(selected.event),
+			selected.fresh,
 		);
 	} catch {
 		observed = { state: "read-error" };
@@ -582,9 +583,7 @@ function followEvent(pr, lease, signal, { dir, clock }) {
 		const now = clock();
 		const rows = activeRows(state, pr, now);
 		if (!signal.suite) {
-			const targets = rows.filter(
-				(row) => !["head-changed", "closed"].includes(row.observation?.state),
-			);
+			const targets = rows.filter((row) => row.observation?.state !== "closed");
 			if (targets.length)
 				listener.events = [...listener.events.slice(-63), signal.id];
 			return targets.map((row) => row.target);
@@ -609,11 +608,12 @@ function followEvent(pr, lease, signal, { dir, clock }) {
 	});
 }
 
-function invalidateHead(
+function recordPullHead(
 	targets,
 	pull,
 	dir,
-	pullsReadAt = Number.POSITIVE_INFINITY,
+	readStartedAt,
+	beforeSnapshot = false,
 ) {
 	if (!["open", "closed"].includes(pull?.state) || !HEAD.test(pull?.head?.sha))
 		return;
@@ -623,10 +623,15 @@ function invalidateHead(
 			const row = state.targets[keyOf(target)];
 			if (
 				!row ||
-				row.registeredAt >= pullsReadAt ||
-				(pull.state === "open" && target.head === pull.head.sha)
+				row.registeredAt > readStartedAt ||
+				(beforeSnapshot && row.registeredAt === readStartedAt) ||
+				row.headReadAt >= readStartedAt
 			)
 				continue;
+			// Compare when the authoritative read started. A slower response can
+			// arrive after a later observation has already updated the same row.
+			row.headReadAt = readStartedAt;
+			if (pull.state === "open" && target.head === pull.head.sha) continue;
 			const next =
 				pull.state === "closed"
 					? { state: "closed" }
@@ -648,7 +653,9 @@ function recordObservation(row, value) {
 	const previous = row.observation;
 	row.observation = value;
 	if (
-		(terminal(value.state) && previous?.state !== value.state) ||
+		(terminal(value.state) &&
+			(previous?.state !== value.state ||
+				previous?.currentHead !== value.currentHead)) ||
 		(["read-error", "github-unavailable", "unknown"].includes(value.state) &&
 			(previous?.state !== value.state || previous?.reason !== value.reason))
 	)
@@ -711,15 +718,13 @@ async function watch(
 					for (const candidate of targets)
 						await check(candidate, { ...opts, register: false });
 				} else {
-					invalidateHead(
-						targets,
-						await readForWait(
-							`${API}/pulls/${target.pr}`,
-							{ fresh: true },
-							opts,
-						),
-						dir,
+					const readStartedAt = clock();
+					const pull = await readForWait(
+						`${API}/pulls/${target.pr}`,
+						{ fresh: true },
+						opts,
 					);
+					recordPullHead(targets, pull, dir, readStartedAt);
 				}
 			},
 		});
@@ -952,18 +957,14 @@ export async function patrolPrWaits({
 			primary[0] !== target.issue
 		)
 			continue;
-		if (target.head !== pull.headSha) {
-			invalidateHead(
-				[target],
-				{
-					number: target.pr,
-					state: "open",
-					head: { sha: pull.headSha },
-				},
-				dir,
-				pullsReadAt,
-			);
-		} else {
+		recordPullHead(
+			[target],
+			{ number: target.pr, state: "open", head: { sha: pull.headSha } },
+			dir,
+			pullsReadAt,
+			true,
+		);
+		if (target.head === pull.headSha) {
 			const signalled = markPatrolSignal(entry, pull.waitSignals, clock, dir);
 			if (
 				signalled ||
@@ -1006,7 +1007,7 @@ export async function patrolPrWaits({
 					session: claim.session,
 					key: `notify|pr-wait|#${target.issue}|${createHash("sha256").update(key).digest("hex").slice(0, 16)}`,
 					state: "notify",
-					text: `PR #${target.pr} 的 ${target.workflow === "ci" ? "CI" : "PR-Agent"} 等待有变化。目标 head ${target.head}，${row.observation.state}${row.observation.conclusion ? ` (${row.observation.conclusion})` : ""}。${row.observation.reason === "comment-runs-incomplete" ? "有限页内未能核对评论对应的运行，请检查 GitHub 的完整运行列表。" : ""}按原分工交还正在负责的角色，并回读当前提交及原生结果。`,
+					text: `PR #${target.pr} 的 ${target.workflow === "ci" ? "CI" : "PR-Agent"} 等待有变化。目标 head ${target.head}，${row.observation.state}${row.observation.conclusion ? ` (${row.observation.conclusion})` : ""}${row.observation.currentHead ? `，当前 head ${row.observation.currentHead}` : ""}。${row.observation.reason === "comment-runs-incomplete" ? "有限页内未能核对评论对应的运行，请检查 GitHub 的完整运行列表。" : ""}按原分工交还正在负责的角色，并回读当前提交及原生结果。`,
 					issues: [target.issue],
 					wake: true,
 				};

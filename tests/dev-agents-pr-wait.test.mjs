@@ -1085,7 +1085,7 @@ test("an exact early signal that still reads queued preserves the original deadl
 	assert.deepEqual(calls, [false, true]);
 	now += 1000;
 	await wait();
-	assert.deepEqual(calls, [false, true, false]);
+	assert.deepEqual(calls, [false, true, true]);
 });
 
 test("CLI authentication and quota responses pause independent waits", async (t) => {
@@ -1216,5 +1216,176 @@ test("real-shaped same-head review leads share one early verification and never 
 	assert.equal(result.state, "pending");
 	now += 1000;
 	assert.equal((await sample([comment])).length, 1);
-	assert.deepEqual(calls, [false, true, false]);
+	assert.deepEqual(calls, [false, true, true]);
+});
+
+test("the due read bypasses a CLI cache refreshed by an early review lead", async (t) => {
+	const { main, patrolPrWaits } = await import(
+		"../scripts/dev-agents/pr-wait.mjs"
+	);
+	const { owner } = await import("../scripts/dev-agents/state.mjs");
+	const h = fixture(t);
+	const wire = join(h.dir, "wire");
+	const cache = join(h.dir, "http-cache");
+	const reply = join(h.dir, "reply");
+	writeFileSync(wire, "");
+	// Match gh's write-back behavior: even the request overriding the cache
+	// lifetime replaces the entry that an ordinary request can subsequently hit.
+	writeFileSync(
+		join(h.dir, "gh"),
+		`#!${process.execPath}
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+const cache = ${JSON.stringify(cache)};
+const cached = args.includes("5m") && fs.existsSync(cache) &&
+  !args.includes("X-GH-CACHE-TTL: 1ns");
+if (cached) { process.stdout.write(fs.readFileSync(cache)); }
+else {
+  fs.appendFileSync(${JSON.stringify(wire)}, JSON.stringify(args) + "\\n");
+  const reply = fs.readFileSync(${JSON.stringify(reply)});
+  fs.writeFileSync(cache, reply);
+  process.stdout.write(reply);
+}
+`,
+	);
+	const tracked = {
+		...run,
+		id: 190,
+		path: ".github/workflows/pr-agent-review.yml",
+		event: "issue_comment",
+		display_title: "PR #43 | pr-agent-review | created",
+		head_sha: "b".repeat(40),
+	};
+	h.set(tracked);
+	const start = Date.parse("2026-12-20T12:00:00Z");
+	let now = start;
+	let result;
+	const argv = [issue, pr, head, "review", "run:190:1"];
+	const wait = () =>
+		main(argv, {
+			dir: h.dir,
+			clock: () => now,
+			out: (value) => {
+				result = JSON.parse(value);
+			},
+		});
+	const claimed = { [issue]: owner(issue, { dir: h.dir }) };
+	const at = (ms) => new Date(ms).toISOString();
+	const poll = () =>
+		patrolPrWaits({
+			dir: h.dir,
+			now: new Date(now),
+			verifiedOwners: claimed,
+			pulls: [
+				{
+					number: pr,
+					headSha: head,
+					body: "Refs #42",
+					waitSignals: [
+						{
+							kind: "review",
+							id: "early-review",
+							head,
+							at: at(start + 1_199_000),
+						},
+					],
+				},
+			],
+		});
+	const originalPath = process.env.PATH;
+	process.env.PATH = `${h.dir}:${originalPath}`;
+	try {
+		await wait();
+		const deadline = result.checkAt;
+		now += 1_199_000;
+		assert.deepEqual(await poll(), []);
+		assert.equal(JSON.parse(readFileSync(cache, "utf8")).status, "queued");
+		await wait();
+		assert.equal(result.checkAt, deadline);
+		h.set({ ...tracked, status: "completed", conclusion: "failure" });
+		now += 1000;
+		const [notices] = await Promise.all([poll(), wait()]);
+		assert.equal(notices.length, 1);
+		assert.match(notices[0].text, /failure/);
+		await wait();
+		assert.equal(result.state, "completed");
+	} finally {
+		process.env.PATH = originalPath;
+	}
+	const reads = readFileSync(wire, "utf8").trim().split("\n").map(JSON.parse);
+	assert.deepEqual(
+		reads.map((args) => args.includes("X-GH-CACHE-TTL: 1ns")),
+		[false, true, true],
+	);
+});
+
+test("an older patrol head snapshot cannot replace a newer event observation", async (t) => {
+	const { main, patrolPrWaits } = await import(
+		"../scripts/dev-agents/pr-wait.mjs"
+	);
+	const { owner } = await import("../scripts/dev-agents/state.mjs");
+	const h = fixture(t);
+	const start = Date.parse("2026-12-20T12:00:00Z");
+	let now = start;
+	let result;
+	const older = "b".repeat(40);
+	const newer = "c".repeat(40);
+	const latest = "d".repeat(40);
+	const paths = [];
+	const argv = [issue, pr, head, "ci", "run:123:1"];
+	const opts = {
+		dir: h.dir,
+		clock: () => now,
+		read: async (path) => {
+			paths.push(path);
+			return paths.length === 1
+				? run
+				: { number: pr, state: "open", head: { sha: newer } };
+		},
+		out: (value) => {
+			result = JSON.parse(value);
+		},
+	};
+	const poll = (sha, readAt) =>
+		patrolPrWaits({
+			dir: h.dir,
+			now: new Date(now),
+			pullsReadAt: readAt,
+			pulls: [{ number: pr, headSha: sha, body: "Refs #42" }],
+			verifiedOwners: { [issue]: owner(issue, { dir: h.dir }) },
+			read: async () => assert.fail("a head move must not query an old run"),
+		});
+	await main(argv, opts);
+	now += 2000;
+	await main([...argv, "--listen"], {
+		...opts,
+		listen: async (_pr, handler) => {
+			await handler.ready();
+			await handler.event({
+				id: "new-head",
+				type: "com.github.pull_request.head.changed.v1",
+				data: {
+					api_url: `https://api.github.com/repositories/1316991471/pulls/${pr}`,
+				},
+			});
+		},
+	});
+	assert.equal(result.currentHead, newer);
+	now += 1000;
+	const priorNotices = await poll(older, start + 1000);
+	assert.equal(priorNotices.length, 1);
+	assert.match(priorNotices[0].text, new RegExp(newer));
+	assert.doesNotMatch(priorNotices[0].text, new RegExp(older));
+	await main(argv, opts);
+	assert.equal(result.currentHead, newer);
+	now += 1000;
+	const currentNotices = await poll(latest, now - 1);
+	assert.equal(currentNotices.length, 1);
+	assert.match(currentNotices[0].text, new RegExp(latest));
+	await main(argv, opts);
+	assert.equal(result.currentHead, latest);
+	assert.deepEqual(paths, [
+		`repos/${repo}/actions/runs/123`,
+		`repos/${repo}/pulls/${pr}`,
+	]);
 });
