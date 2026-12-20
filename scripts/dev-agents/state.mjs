@@ -1825,6 +1825,7 @@ const isPersonNotice = (notice) =>
 function activeInboxEntries(inbox, session, dir, now) {
 	let occurrences;
 	let resolutionOwners;
+	let superseded;
 	const active = (notice) => {
 		if (notice.patrolOccurrence) {
 			try {
@@ -1846,6 +1847,8 @@ function activeInboxEntries(inbox, session, dir, now) {
 		}
 		const ordinaryIssue = ordinaryNoticeIssue(notice);
 		if (ordinaryIssue) {
+			superseded ??= ordinarySupersessions(dir, now);
+			if (superseded.has(ordinarySupersessionId(notice))) return null;
 			resolutionOwners ??= readOwners({ dir });
 			if (pendingScopedHandoff(notice, session, resolutionOwners, now).length)
 				return null;
@@ -1985,17 +1988,17 @@ export function addNotice(
 		const contents = `${JSON.stringify(inbox.notices, null, 2)}\n`;
 		const issue = ordinaryNoticeIssue(notice);
 		const claim = issue && owner(issue, { dir });
-		const period = claim?.session === session && ownershipStamp(claim);
-		if (period) {
+		const superseded =
+			claim?.session === session
+				? supersededOrdinaryNotices(notice, dir, now)
+				: [];
+		if (superseded.length) {
 			finishNoticeTake(dir, session);
 			const receipts = Object.fromEntries(
 				currentTransferEntries(session, dir, now),
 			);
-			// A direct publication to the successor is newer than an incoming
-			// copy from a prior owner. Keep evidence even after it is taken.
-			receipts[directNoticeReceipt(issue, period, key)] = utcNow(
-				new Date(now.getTime() + NOTIFY_MAX_TTL_HOURS * 3_600_000),
-			);
+			for (const previous of superseded)
+				receipts[ordinarySupersessionId(previous)] = previous.expiresAt ?? null;
 			stageTransferEntries(session, dir, receipts);
 			commitPreparedInbox(dir, session, contents, "transfer");
 		} else writeAtomic(path, contents);
@@ -2186,9 +2189,6 @@ function ordinaryNoticeIssue(notice) {
 		: null;
 }
 
-const directNoticeReceipt = (issue, period, key) =>
-	transferReceipt(issue, period, `direct:${key}`);
-
 function ordinaryNoticeVersion(notice) {
 	return (
 		notice.revision ??
@@ -2200,6 +2200,35 @@ function ordinaryNoticeVersion(notice) {
 	);
 }
 
+const ordinarySupersessionId = (notice) =>
+	`superseded:${JSON.stringify([notice.key, ordinaryNoticeVersion(notice)])}`;
+
+// Record only concrete predecessors observed before the new publication.
+// The evidence follows the version regardless of which session later owns it.
+function supersededOrdinaryNotices(notice, dir, now) {
+	const issue = ordinaryNoticeIssue(notice);
+	return noticeSessions({ dir }).flatMap((session) =>
+		readJson(noticePath(dir, session), []).filter(
+			(previous) =>
+				previous.key === notice.key &&
+				ordinaryNoticeIssue(previous) === issue &&
+				current(now)(previous),
+		),
+	);
+}
+
+function ordinarySupersessions(dir, now) {
+	const sessions = new Set([
+		...noticeSessions({ dir }),
+		...sessionFiles(join(dir, "notice-transfers")),
+	]);
+	const ids = new Set();
+	for (const session of sessions)
+		for (const [id] of currentTransferEntries(session, dir, now))
+			if (id.startsWith("superseded:")) ids.add(id);
+	return ids;
+}
+
 function transferOrdinaryNotice(session, notice, issue, dir, now) {
 	const path = noticePath(dir, session);
 	ensureDir(join(dir, "notices"));
@@ -2208,31 +2237,31 @@ function transferOrdinaryNotice(session, notice, issue, dir, now) {
 		const period = claim?.session === session && ownershipStamp(claim);
 		if (!period) return false;
 		const inbox = readInbox(dir, session, { locked: true });
-		const receipts = Object.fromEntries(
-			currentTransferEntries(session, dir, now),
-		);
+		const receipts = readTransferReceipts(session, { dir, now });
 		const version = ordinaryNoticeVersion(notice);
-		const receipt = transferReceipt(
-			issue,
-			period,
-			`notify:${notice.key}:${version}`,
-		);
+		const fact = JSON.stringify(["notify", notice.key, version]);
+		const superseded = ordinarySupersessions(dir, now);
 		if (
-			receipts[receipt] ||
-			receipts[directNoticeReceipt(issue, period, notice.key)]
+			transferredResolution(receipts, issue, claim, fact) ||
+			superseded.has(ordinarySupersessionId(notice))
 		)
 			return true;
 		const pending = inbox.notices.find(
 			(entry) => entry.key === notice.key && current(now)(entry),
 		);
-		// Without publication evidence an older checkout may have left an
-		// unread version here. Keep both sources until there is a proven order.
-		if (pending && ordinaryNoticeVersion(pending) !== version) return false;
-		if (!pending) appendNotice(inbox, notice, now);
-		receipts[receipt] =
-			notice.expiresAt ??
-			utcNow(new Date(now.getTime() + NOTIFY_MAX_TTL_HOURS * 3_600_000));
-		stageTransferEntries(session, dir, receipts);
+		// A different version is replaced only with concrete evidence that
+		// it has been superseded, including a version stranded in this inbox.
+		if (
+			pending &&
+			ordinaryNoticeVersion(pending) !== version &&
+			!superseded.has(ordinarySupersessionId(pending))
+		)
+			return false;
+		if (!pending || ordinaryNoticeVersion(pending) !== version)
+			appendNotice(inbox, notice, now);
+		const evidence = { ...notice, resolutionFacts: { [issue]: [fact] } };
+		if (!stageNoticeTransfer(session, dir, evidence, [issue], now))
+			return false;
 		commitPreparedInbox(
 			dir,
 			session,
@@ -2255,10 +2284,8 @@ function stageNoticeTransfer(session, dir, notice, issues, now) {
 		const period = ownershipStamp(owner);
 		if (owner?.session !== session || !period) continue;
 		for (const fact of notice.resolutionFacts?.[issue] ?? []) {
-			receipts[transferReceipt(issue, period, fact)] = deliveryIssueExpiry(
-				notice,
-				issue,
-			);
+			receipts[transferReceipt(issue, period, fact)] =
+				deliveryIssueExpiry(notice, issue) ?? null;
 			changed = true;
 		}
 	}
@@ -2595,26 +2622,43 @@ function transferEventNotice(item, check, session, scope, dir, now) {
 		);
 		if (issues.length === 0) return false;
 		const key = item.eventTransfer ? item.key : `event-transfer-${check.id}`;
-		const inbox = { notices: readJson(path, []) };
+		const inbox = readInbox(dir, session, { locked: true });
+		const fact = JSON.stringify([
+			"event-check",
+			key,
+			check.key,
+			check.registration,
+		]);
+		const receipts = readTransferReceipts(session, { dir, now });
+		const pending = issues.filter(
+			(issue) => !transferredResolution(receipts, issue, owners[issue], fact),
+		);
+		if (!pending.length) return true;
 		const previous = inbox.notices.find(
 			(notice) => notice.key === key && current(now)(notice),
 		);
 		const waiting = [
-			...new Set([...(previous?.issues ?? []).filter(owned), ...issues]),
+			...new Set([...(previous?.issues ?? []).filter(owned), ...pending]),
 		];
 		const notice = eventNoticeWithIssues(item, waiting);
 		delete notice.eventCheckId;
-		appendNotice(
-			inbox,
-			{
-				...notice,
-				key,
-				at: utcNow(now),
-				eventTransfer: { key: check.key, registration: check.registration },
-			},
-			now,
-		);
-		writeAtomic(path, `${JSON.stringify(inbox.notices, null, 2)}\n`);
+		const transferred = {
+			...notice,
+			key,
+			at: utcNow(now),
+			eventTransfer: { key: check.key, registration: check.registration },
+		};
+		appendNotice(inbox, transferred, now);
+		const contents = `${JSON.stringify(inbox.notices, null, 2)}\n`;
+		const evidence = {
+			...transferred,
+			resolutionFacts: Object.fromEntries(
+				pending.map((issue) => [issue, [fact]]),
+			),
+		};
+		if (stageNoticeTransfer(session, dir, evidence, pending, now))
+			commitPreparedInbox(dir, session, contents, "transfer");
+		else writeAtomic(path, contents);
 		return true;
 	});
 }

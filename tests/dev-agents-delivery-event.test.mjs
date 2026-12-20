@@ -19,6 +19,7 @@ import {
 	openBlocker,
 	own,
 	peekNotices,
+	readEventChecks,
 	renewLease,
 	takeNotices,
 	toolInbox,
@@ -2020,4 +2021,136 @@ test("the successor's own handoff message remains for the prior owner", (t) => {
 		inbox.map(({ text }) => text),
 		["handoff"],
 	);
+});
+
+test("an observed ordinary correction remains newer across consecutive handoffs", async (t) => {
+	for (const [failure, successor, correction] of [
+		["target", "third", "unread"],
+		["source", "third", "unread"],
+		["target", "original", "unread"],
+		["source", "original", "unread"],
+		["target", "third", "received"],
+		["source", "original", "received"],
+		["none", "third", "unread"],
+		["none", "original", "unread"],
+		["none", "third", "received"],
+		["target", "third", "absent"],
+		["target", "third", "independent"],
+	]) {
+		await t.test(`${failure}, ${successor}, ${correction}`, async (t) => {
+			const h = setup(t);
+			const third = "55555555-5555-4555-8555-555555555555";
+			const destination = successor === "original" ? OWNER : third;
+			for (const id of [OTHER, third])
+				h.world.sessions[id] = { mtimeMs: h.now.getTime() - HOUR };
+			const key = "notify|33333333-3333-4333-8333-333333333333|#42|correction";
+			const notice = (session, text) =>
+				addNotice(
+					session,
+					{ key, state: "notify", text, issues: [42] },
+					{ dir: h.dir, now: h.now },
+				);
+			h.wait("shared", 42);
+			h.wait("shared", 43);
+			await h.round(h.now);
+			notice(OWNER, "old");
+			const obstacle = join(
+				h.dir,
+				"notices",
+				`${failure === "source" ? OWNER : OTHER}.json.${process.pid}.tmp`,
+			);
+			if (failure !== "none") mkdirSync(obstacle);
+			const first = own(42, OTHER, { dir: h.dir, now: h.now, force: true });
+			assert.equal(Boolean(first.moveError), failure !== "none");
+			if (failure !== "none") rmSync(obstacle, { recursive: true });
+			if (correction === "independent")
+				addNotice(
+					OTHER,
+					{
+						key: key.replace(/correction$/, "independent"),
+						state: "notify",
+						text: "independent",
+						issues: [42],
+					},
+					{ dir: h.dir, now: h.now },
+				);
+			else if (correction !== "absent") notice(OTHER, "correction");
+			if (correction === "received")
+				takeNotices(OTHER, { dir: h.dir, now: h.now });
+			h.world.issues[42] = issue(OTHER, destination);
+			own(42, destination, { dir: h.dir, now: h.now, force: true });
+			const delivered = takeNotices(destination, { dir: h.dir, now: h.now });
+			if (correction === "independent")
+				assert.ok(delivered.some(({ text }) => text === "independent"));
+			const initial = delivered.filter((notice) => notice.key === key);
+			assert.deepEqual(
+				initial.map(({ text }) => text),
+				correction === "unread" ? ["correction"] : [],
+			);
+			await h.round(new Date(h.now.getTime() + 1000));
+			const remaining = takeNotices(destination, {
+				dir: h.dir,
+				now: h.now,
+			}).filter((notice) => notice.key === key);
+			assert.deepEqual(
+				remaining.map(({ text }) => text),
+				["absent", "independent"].includes(correction) ? ["old"] : [],
+			);
+		});
+	}
+});
+
+test("an independent review transfer acknowledged during source cleanup failure is not replayed", async (t) => {
+	for (const failure of [false, true]) {
+		await t.test(
+			failure ? "source cleanup failed" : "normal handoff",
+			async (t) => {
+				const h = setup(t);
+				h.world.sessions[OTHER] = { mtimeMs: h.now.getTime() - HOUR };
+				openBlocker("independent-natural-event", {
+					agent: "main",
+					issue: 42,
+					wait: "event",
+					conclusion: "等待样本",
+					checkAt: h.now.toISOString(),
+					dir: h.dir,
+					now: h.now,
+				});
+				await h.round(h.now);
+				const obstacle = join(
+					h.dir,
+					"event-checks",
+					`${OWNER}.json.${process.pid}.tmp`,
+				);
+				if (failure) mkdirSync(obstacle);
+				h.world.issues[42] = issue(OWNER, OTHER);
+				const handoff = own(42, OTHER, { dir: h.dir, now: h.now, force: true });
+				assert.equal(Boolean(handoff.moveError), failure);
+				const turn = "44444444-4444-4444-8444-444444444444";
+				const read = (receipt) =>
+					toolInbox(OTHER, turn, {
+						dir: h.dir,
+						now: h.now,
+						receive: true,
+						receipt,
+					});
+				const batch = read();
+				const inner = batch.match(/中间回执 ([0-9a-f]+)/)?.[1];
+				const tail = batch.match(/末尾回执 ([0-9a-f-]+)/)?.[1];
+				assert.ok(inner && tail);
+				read(`${inner} ${tail}`);
+				if (failure) rmSync(obstacle, { recursive: true });
+				await h.round(new Date(h.now.getTime() + 1000));
+				assert.ok(
+					!takeNotices(OTHER, { dir: h.dir, now: h.now }).some(({ key }) =>
+						key.startsWith("event-transfer-"),
+					),
+				);
+				assert.deepEqual(
+					readEventChecks(OTHER, { dir: h.dir, now: h.now }),
+					[],
+				);
+			},
+		);
+	}
 });
