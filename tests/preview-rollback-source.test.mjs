@@ -16,10 +16,14 @@ import {
 	rollbackFixtureCommand,
 } from "./support/deploy-rollback-fixture.mjs";
 
-function fixture(t, archive) {
+function fixture(t, archive, additionalFiles) {
 	const base = realpathSync(mkdtempSync(join(tmpdir(), "p1-rollback-source-")));
 	t.after(() => rmSync(base, { recursive: true, force: true }));
-	const source = prepareRollbackExecutor(join(base, "executor"), archive);
+	const source = prepareRollbackExecutor(
+		join(base, "executor"),
+		archive,
+		additionalFiles,
+	);
 	const target = {
 		environment: "p1",
 		release: "agent-infra",
@@ -326,6 +330,63 @@ test("a genuine protected archive uses its dispatch tree and clean index", async
 			if (ok) accepted(f);
 			else rejected(f);
 		});
+});
+
+test("rollback rejects hidden network gate source drift before any calls or confirmation", async (t) => {
+	const consumedFiles = [
+		"deploy/ack/networkpolicy-enforcement.mjs",
+		"deploy/ack/networkpolicy-evidence.ts",
+		"deploy/ack/configuration-binding-guard.ts",
+		"packages/contracts/src/workload/public-network-ranges.ts",
+	];
+	for (const archive of [false, true]) {
+		for (const file of consumedFiles) {
+			await t.test(`${archive ? "archive" : "checkout"} ${file}`, (tt) => {
+				const { source, target, trace } = fixture(tt, archive, consumedFiles);
+				source.git("update-index", "--assume-unchanged", file);
+				writeFileSync(join(source.root, file), "altered");
+				assert.equal(source.git("diff-files", "--name-only"), "");
+
+				const commandFixture = {
+					...target,
+					root: target.deploymentRoot,
+					history: target.namespace,
+					revision: "19",
+					failure: "network",
+				};
+				assert.throws(
+					() =>
+						deployRollback(target, ["19"], {
+							executorEnvironment: source.env,
+							run: (tool, args, opts) =>
+								rollbackFixtureCommand(
+									commandFixture,
+									([event]) => trace.push(event),
+									tool,
+									args,
+									opts?.env,
+								),
+							confirm: () => {
+								trace.push("confirm");
+								return true;
+							},
+						}),
+					(error) => {
+						assert.deepEqual(
+							[error.message, error.cause?.message, error.exitCode, trace],
+							[
+								"DEPLOY_ROLLBACK_PREVIEW_EXECUTOR_UNVERIFIED",
+								"P1_EXECUTOR_CHECKOUT_MISMATCH",
+								2,
+								[],
+							],
+						);
+						return true;
+					},
+				);
+			});
+		}
+	}
 });
 
 test("an unreadable or hidden protected code file and wrong slot stop before cluster work", (t) => {

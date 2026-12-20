@@ -15,12 +15,19 @@ export const rollbackCurrentManifest = "kind: Deployment\n";
 export const rollbackCommit = "a".repeat(40);
 export const rollbackPublication = '[{"id":"fixture"}]';
 
-export function prepareRollbackExecutor(root, archive = false) {
+export function prepareRollbackExecutor(
+	root,
+	archive = false,
+	additionalFiles = [],
+) {
 	const chart = join(root, "deploy/ack/chart");
 	mkdirSync(chart, { recursive: true });
 	writeFileSync(join(chart, "Chart.yaml"), "apiVersion: v2\n");
 	writeFileSync(join(root, ".gitignore"), "ignored.ts\nignored.yaml\n");
-	for (const file of previewRollbackSourceFiles) {
+	for (const file of new Set([
+		...previewRollbackSourceFiles,
+		...additionalFiles,
+	])) {
 		const path = join(root, file);
 		mkdirSync(dirname(path), { recursive: true });
 		writeFileSync(path, "export {};\n");

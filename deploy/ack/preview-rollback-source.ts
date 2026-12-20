@@ -11,7 +11,7 @@ const untrusted = "P1_EXECUTOR_UNTRUSTED";
 const chartMismatch = "P1_EXECUTOR_CHART_MISMATCH";
 const checkoutMismatch = "P1_EXECUTOR_CHECKOUT_MISMATCH";
 
-// The rollback, mark/reconcile, publication plan and publication check read or execute these App files.
+// App files read or executed by the p1 rollback and its checks.
 export const previewRollbackSourceFiles = [
 	"package.json",
 	"deploy/ack/deploy-rollback.ts",
@@ -33,6 +33,25 @@ export const previewRollbackSourceFiles = [
 	"deploy/release/preview-artifact.ts",
 	"packages/model-catalog/package.json",
 	"packages/model-catalog/src/preview-candidate-adoption.ts",
+	// The deployment gate imports this entry for p1 admission and runs it for ACS or file credentials.
+	"deploy/ack/networkpolicy-enforcement.mjs",
+	"deploy/ack/networkpolicy-evidence.ts",
+	"deploy/ack/active-codex-trial.ts",
+	"deploy/ack/configuration-binding-guard.ts",
+	"deploy/ack/configuration-mount.ts",
+	"deploy/ack/configuration-source-preflight.ts",
+	"deploy/ack/file-storage-secret.ts",
+	"deploy/ack/postgres-hba.ts",
+	"deploy/ack/preview-agent-admission.ts",
+	"deploy/ack/private-input.ts",
+	"deploy/ack/worker-network-source.ts",
+	"deploy/ack/worker-secret-references.ts",
+	"packages/contracts/package.json",
+	"packages/contracts/src/workload/public-network-ranges.ts",
+	"packages/platform-core/package.json",
+	"packages/platform-core/src/maintenance-network-evidence.ts",
+	"packages/platform-core/src/workload-network-policy.ts",
+	"packages/platform-core/src/workload-resource-configuration.ts",
 ] as const;
 
 function regularBytes(path: string, limit = 8 * 1024 * 1024) {
