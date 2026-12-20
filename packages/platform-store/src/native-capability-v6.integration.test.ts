@@ -1030,6 +1030,10 @@ it.each([
 	"codex-lost",
 	"codex-terminal-ack-lost",
 	"skill-terminal-ack-lost",
+	"skill-missing-session-host-terminal-ack-lost",
+	"skill-wrong-session-host-terminal-ack-lost",
+	"codex-missing-session-host-terminal-ack-lost",
+	"codex-wrong-session-host-terminal-ack-lost",
 	"skill-cancelled-terminal-ack-lost",
 	"codex-unknown-terminal-ack-lost",
 	"codex-missing-cursor-terminal-ack-lost",
@@ -1688,6 +1692,7 @@ it.each([
 				const read = async () => {
 					const [row] = await client`
 						select e.status, e.delivery_fence as execution_fence, e.last_runtime_cursor,
+							e.original_submit_host_session_ref, e.accepted_original_host_session_ref,
 							o.delivery_fence as outbox_fence, o.status as outbox_status, o.lease_owner,
 							(select count(*)::int from platform.conversation_events v where v.execution_id=e.execution_id) as events
 						from platform.conversation_executions e
@@ -1701,6 +1706,8 @@ it.each([
 					status: finalStatus,
 					outbox_status: "retry_scheduled",
 					last_runtime_cursor: lostAckCursor,
+					original_submit_host_session_ref: input.hostSessionRef,
+					accepted_original_host_session_ref: input.hostSessionRef,
 					execution_fence: "1",
 					outbox_fence: "1",
 					lease_owner: null,
@@ -1724,11 +1731,22 @@ it.each([
 				await client`update platform.outbox_items set available_at=clock_timestamp()-interval '1 second' where id=${admitted.plan.outbox.id}`;
 				if (missingCursor)
 					await client`delete from platform.conversation_events where execution_id=${input.executionId} and runtime_cursor=${lostAckCursor}`;
-				const recovery = await worker.dispatch({
-					schemaVersion: 1,
+				const dispatchItem = {
+					schemaVersion: 1 as const,
 					itemId: admitted.plan.outbox.id,
 					workerId: "v6-worker",
-				});
+				};
+				if (mode.endsWith("-session-host-terminal-ack-lost")) {
+					const sessionHost = mode.includes("-missing-") ? null : "other-host";
+					await client`update platform.conversations set host_session_ref=${sessionHost} where id=${input.conversationId}`;
+					expect(await worker.dispatch(dispatchItem)).toMatchObject({
+						outcome: "stale",
+					});
+					expect(recoveredCalls).toEqual([]);
+					expect(await read()).toEqual(before);
+					await client`update platform.conversations set host_session_ref=${input.hostSessionRef} where id=${input.conversationId}`;
+				}
+				const recovery = await worker.dispatch(dispatchItem);
 				if (missingCursor || unknownProof || wrongHostProof) {
 					expect(recovery.outcome).toBe(missingCursor ? "stale" : "retry");
 					expect(recoveredCalls.map(({ path }) => path)).toEqual(

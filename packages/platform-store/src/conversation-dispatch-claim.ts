@@ -34,6 +34,7 @@ import {
 	bindingMatches,
 	cancelNeverSentNativeForStoppedAgent,
 	cancelStoppedTurn,
+	executionUnsent,
 	failUnsentTurn,
 	isolationProjection,
 	lockConversation,
@@ -413,10 +414,12 @@ export async function claimWork(
 	// 墙钟恢复预算继续计时（Runtime HLD §7.3）。#4266：可靠终态的原 Turn 仍须排空事件/ACK，
 	// 只豁免同一原操作的控制工作；首次投递与重提仍须 Sandbox 就绪。原生能力调用
 	// 只有记录了 Host Session Ref 时才沿原操作查询，否则恢复会重放投递，仍须 Sandbox 就绪。
-	const acceptedNativeTerminal =
+	const nativeTerminal =
 		(selectedOperation === "conversation.native-capability.invoke.v1" ||
 			selectedOperation === "conversation.native-capability.invoke.v2") &&
-		terminal(execution.status) &&
+		terminal(execution.status);
+	const acceptedNativeTerminal =
+		nativeTerminal &&
 		execution.runtime_submit_protocol === "v4" &&
 		conversation.host_session_ref !== null &&
 		conversation.host_session_ref ===
@@ -424,6 +427,16 @@ export async function claimWork(
 		conversation.host_session_ref ===
 			execution.accepted_original_host_session_ref &&
 		(safeCounter(execution.delivery_fence) ?? 0) > 0;
+	// A missing or replaced Conversation Host does not erase the original
+	// acceptance, send pin or committed cursor. Keep that Outbox recoverable.
+	if (
+		nativeTerminal &&
+		!acceptedNativeTerminal &&
+		(conversation.host_session_ref === null ||
+			execution.runtime_submit_protocol === "v4") &&
+		!executionUnsent(execution, conversation)
+	)
+		return { outcome: "stale" };
 	const terminalControlDrain =
 		!payload.metadataRecovery &&
 		!isolationWork &&
