@@ -781,17 +781,15 @@ export function createConversationRuntimeV2(
 		request: Request,
 		command: Command,
 		signal: AbortSignal,
-		checks?: { skipControlReadiness: true },
 	) {
 		return observeDrainStage(request, "drain.prepare", signal, () =>
-			prepareCore(request, command, signal, checks),
+			prepareCore(request, command, signal),
 		);
 	}
 	async function prepareCore(
 		request: Request,
 		command: Command,
 		signal: AbortSignal,
-		checks?: { skipControlReadiness: true },
 	) {
 		const context = contextFor(request);
 		let state = await stateFor(context, signal);
@@ -822,7 +820,6 @@ export function createConversationRuntimeV2(
 					: {}),
 				purpose: authority.purpose,
 				command,
-				...checks,
 				// 签名 readiness 只要求在发送前最后一次解析执行（#2134）：通常是 postTarget，
 				// Session Sandbox 复用分支是 finalTarget（#3966）。
 				reuseSignedReadiness: true,
@@ -891,7 +888,6 @@ export function createConversationRuntimeV2(
 					: {}),
 				purpose: finalRoute.authority.purpose,
 				command,
-				...checks,
 				...(reusableFinalTarget ? {} : { reuseSignedReadiness: true as const }),
 				...(finalRoute.authority.purpose === "control"
 					? { skipControlReadiness: true as const }
@@ -965,7 +961,6 @@ export function createConversationRuntimeV2(
 						: {}),
 					purpose: postTargetRoute.authority.purpose,
 					command,
-					...checks,
 				}),
 				signal,
 			);
@@ -1901,9 +1896,7 @@ export function createConversationRuntimeV2(
 			AbortSignal.timeout(runtimeGrantLifetimeMs),
 		]);
 		try {
-			const prepared = await prepare(request, "session.status", active, {
-				skipControlReadiness: true,
-			});
+			const prepared = await prepare(request, "session.status", active);
 			if (
 				prepared.state.executionStatus !==
 					acknowledgement.state.executionStatus ||

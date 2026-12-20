@@ -415,6 +415,8 @@ describe("Execution-bound V4 in the production conversation adapter", () => {
 	it.each([
 		"immediately terminal",
 		"confirmed",
+		"readiness denied",
+		"closed while running",
 		"unknown",
 		"unavailable",
 		"busy",
@@ -480,17 +482,49 @@ describe("Execution-bound V4 in the production conversation adapter", () => {
 				selection: undefined,
 			});
 			let statusReads = 0;
-			const runtimeFetch: typeof fetch = async (url) => {
+			let acknowledgements = 0;
+			const statusPreparationPhases: string[] = [];
+			const statusGrantIds = new Set<string>();
+			const resolveRuntimeHost = h.resolveRuntimeHost.getMockImplementation();
+			if (!resolveRuntimeHost) throw new Error("missing Runtime route fixture");
+			h.resolveRuntimeHost.mockImplementation(async (input) => {
+				if (
+					acknowledgements === 1 &&
+					statusReads === 1 &&
+					input.command === "session.status"
+				) {
+					const signed =
+						input.skipControlReadiness !== true &&
+						input.reuseSignedReadiness !== true;
+					statusPreparationPhases.push(signed ? "signed" : "route");
+					if (mode === "readiness denied")
+						expect(input.purpose).toBe("control");
+					if (signed && mode === "readiness denied")
+						throw new ConversationRuntimeHostError(
+							"RUNTIME_WORKLOAD_UNAVAILABLE",
+							true,
+						);
+				}
+				return resolveRuntimeHost(input);
+			});
+			const runtimeFetch: typeof fetch = async (url, init) => {
 				const path = String(url);
 				if (path.endsWith("/v4/native-capability"))
 					throw new Error("Skill response lost");
-				if (path.endsWith("/v4/events/ack"))
+				if (path.endsWith("/v4/events/ack")) {
+					acknowledgements++;
 					return Response.json({
 						schemaVersion: 4,
 						executionId: "execution",
 						confirmedCursor: "terminal",
 					});
+				}
 				expect(path).toMatch(/\/v3\/status$/);
+				if (typeof init?.body !== "string")
+					throw new Error("missing status request");
+				const { claims } = verifyControl(JSON.parse(init.body).grant);
+				expect(claims.allowedCommands).toEqual(["session.status"]);
+				statusGrantIds.add(claims.grantId);
 				statusReads++;
 				if (statusReads === 2) {
 					if (mode === "unavailable")
@@ -539,7 +573,21 @@ describe("Execution-bound V4 in the production conversation adapter", () => {
 					outcome: "found",
 					status: mode === "immediately terminal" ? "completed" : "running",
 				});
-				if (mode !== "immediately terminal") {
+				if (mode === "closed while running") {
+					await expect(
+						h.runtime.runtimeHost.renewAuthorization?.(h.events(runtimeGrant)),
+					).rejects.toMatchObject({ code: "RUNTIME_WORKLOAD_UNAVAILABLE" });
+					expect(h.fetcher).toHaveBeenCalledTimes(2);
+					expect(fixture.decisions).toHaveLength(1);
+					expect(() => fixture.retire()).toThrow();
+					await expect(
+						h.runtime.runtimeHost.recoverOriginalStatus?.({
+							...h.events(runtimeGrant),
+							schemaVersion: 2,
+						}),
+					).resolves.toMatchObject({ outcome: "found", status: "completed" });
+					expect(h.fetcher).toHaveBeenCalledTimes(3);
+				} else if (mode !== "immediately terminal") {
 					expect(fixture.decisions).toHaveLength(1);
 					const worker = mode === "replacement" ? runtimeV4Harness() : h;
 					if (worker !== h) {
@@ -551,6 +599,7 @@ describe("Execution-bound V4 in the production conversation adapter", () => {
 						Object.assign(worker.state, {
 							executionStatus: "completed",
 							runtimeCursor: "terminal",
+							stopPending: mode === "readiness denied",
 						});
 						await expect(
 							worker.runtime.runtimeHost.acknowledge?.({
@@ -563,18 +612,35 @@ describe("Execution-bound V4 in the production conversation adapter", () => {
 						if (worker !== h) await worker.runtime.close();
 					}
 				}
-				const settled = mode === "immediately terminal" || mode === "confirmed";
+				const settled =
+					mode === "immediately terminal" ||
+					mode === "confirmed" ||
+					mode === "closed while running";
 				expect(fixture.decisions).toHaveLength(settled ? 0 : 1);
 				if (settled) expect(() => fixture.retire()).not.toThrow();
 				else expect(() => fixture.retire()).toThrow();
 				expect(statusReads).toBe(
-					mode === "immediately terminal" || mode === "replacement" ? 1 : 2,
+					mode === "immediately terminal" ||
+						mode === "replacement" ||
+						mode === "readiness denied"
+						? 1
+						: 2,
 				);
 				expect(
 					h.fetcher.mock.calls.filter(([url]) =>
 						String(url).endsWith("/v4/native-capability"),
 					),
 				).toHaveLength(1);
+				expect(statusGrantIds.size).toBe(statusReads);
+				expect(acknowledgements).toBe(
+					mode === "immediately terminal" || mode === "closed while running"
+						? 0
+						: 1,
+				);
+				if (mode === "confirmed" || mode === "readiness denied") {
+					expect(statusPreparationPhases).toEqual(["route", "route", "signed"]);
+					expect(h.fetcher).toHaveBeenCalledTimes(mode === "confirmed" ? 4 : 3);
+				}
 				expect(h.executionKeys.readCiphertext).toHaveBeenCalledOnce();
 			} finally {
 				await h.runtime.close();
