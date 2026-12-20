@@ -129,14 +129,9 @@ Host 只消费 Worker 已验证的
 [Connection](../prd/PRD-agent-platform-M1.md#9-connection-集成) 沿用各自的产品合同。
 选择与撤下遵循[工程 Spec §10.4](SPEC-agent-infra-M1-engineering-architecture.md#四模板-paseo-stdio-预览绑定)，
 原生工具入口遵循[工程 Spec §13.5.4](SPEC-agent-infra-M1-engineering-architecture.md#1354-runtime-driver-直接消费标准-mcp)。
-下表规定候选要验证的行为，原路径的回执只作对照。
-
-| 固定 Harness | Paseo 0.17.4 内置 Provider | 原会话的命令效果与 Skill 核对 |
-| --- | --- | --- |
-| Codex 0.153.0 | `codex` | 对原 thread 核对目录中的 `/compact`、本次手动压缩完成事件与模型事实。按 §5.3 核对结构化 Skill 选择，当前版本加载显示“未核实”及原因。M1 拒绝独立的 `/goal`（含带参），保留草稿。已选 Skill 时按其参数处理 |
-| Claude Code 2.1.246 | `claude` | 在原 Query 的目录区分命令与 Skill，核对无参数 `/compact` 的手动压缩完成和对应模型回执。仅将能匹配受控只读来源的 Skill 供选择，不以同名斜杠命令替代 |
-| Pi 0.99.0 | `pi` | 在会话专用 companion 上核对 `/autocompact off` 提交前游标、本次请求及紧邻的原生关闭确认，无模型调用。仅发现的 `/compact` 不可调用。核对固定 Skill 路径及原生展开，不启用任意扩展 |
-| OpenCode 1.19.6 | `opencode` | 从内置入口的真实目录选择一项可调用命令，核对本次原生操作标识、终态与效果。若为 `/review`，须能关联原生评审结果。核对 Skill 来源和原生选择，不能沿用旧 ACP 的目录、命令映射或回执 |
+候选固定使用 Paseo 0.17.4 的内置 Provider。Codex、Claude Code、Pi 和 OpenCode 依次对应
+`codex`、`claude`、`pi`、`opencode`。固定版本、命令与 Skill 见
+[§5.3 候选矩阵](#paseo-stdio-候选的命令与-skill)，验收见 [§5.4](#54-独立验收与实施交接)。
 
 - Platform 沿 §2 的身份、授权、受理及读回路径工作。Worker 仍为唯一投递方，装配已验证的镜像、
   工作区与受控 Skill，签发原执行授权并按 fence 保存规范化事件。RuntimeHost 用固定的
@@ -150,12 +145,6 @@ Host 只消费 Worker 已验证的
   和直接 Generic ACP Driver。Claude 保留具名候选的准入，现有文本、压缩或浏览器证据不能开通
   Connection。各模板均须验证真正启动了受控 stdio 程序、完成发现和请求往返，不能只检查 SDK
   类型或能力标志。缺少必要接缝时保留具体缺口，不修改上游、不回落到其他 Provider。
-- 首条业务执行后才沿 §5.1–5.2 授权读取原会话目录。将实际发现与固定映射、当前受控装配取交集，
-  区分仅展示、可调用、空目录和读取失败。调用前重验能力 ID、目录修订、来源、参数及权限。
-  命令须验证其原生效果。无可调用命令或无法确认操作时标明原因，本项未通过，禁止发送同名普通消息。
-  Skill 按[工程 Spec §11.4](SPEC-agent-infra-M1-engineering-architecture.md#114-原生命令与已安装-skill-边界)
-  冻结版本与资源，Hub 包另核 Agent Version 和 Worker Applied。没有可信来源或原生提交方式时拒绝。
-  加载与执行分开判定，见 [§11.2.1](#1121-paseo-stdio-候选验证)。
 
 ### 3.2 自定义 Agent
 
@@ -409,7 +398,7 @@ finalizer 不得返回 Promise/thenable、执行工具/模型/业务或写持久
 
 ### 5.3 固定官方能力矩阵
 
-下表记录所列版本的接口核查结果。正式验收以当前模板实际镜像里的发行版本、有效配置及正负向运行结果为准。版本升级须重新核对原生目录。OpenCode 与 Pi 当前构建分别使用仓内的 [OpenCode 发行清单](../../packages/agent-runtime/src/opencode-release.json)和 [Pi 发行清单](../../packages/agent-runtime/src/pi-release.json)。
+下表记录所列版本在原有接入路径的接口核查结果。Paseo stdio 预览候选使用[本节的候选矩阵](#paseo-stdio-候选的命令与-skill)。正式验收以当前模板实际镜像里的发行版本、有效配置及正负向运行结果为准。版本升级须重新核对原生目录。OpenCode 与 Pi 当前构建分别使用仓内的 [OpenCode 发行清单](../../packages/agent-runtime/src/opencode-release.json)和 [Pi 发行清单](../../packages/agent-runtime/src/pi-release.json)。
 
 | Runtime 与固定版本 | 公开发现及真实调用路径 | 当前接入差额与验收边界 |
 | --- | --- | --- |
@@ -424,7 +413,7 @@ finalizer 不得返回 Promise/thenable、执行工具/模型/业务或写持久
 | --- | --- | --- |
 | Codex app-server | `thread/read`（查看原生会话状态）、`thread/compact/start`（压缩） | 原线程未装载时，目录说明压缩不可用，保留只读状态查询。已装载时按执行授权与原 Session 的模型配置复核 |
 | Claude Native | `compact`（有状态，无参数） | 只接受原 SDK 发现的条目。复用 V6 冻结的模型选择和 Key，经已授权的原会话 resume 发送 SDK 原生命令。缺少逐次模型授权时显示协议限制 |
-| OpenCode ACP | 无 V2 命令 | ACP 有命令目录通知和原生调用路径，默认 Driver 尚缺 V2 目录及受限操作映射。Paseo 的 `review` 映射独立保留 |
+| OpenCode ACP | 无 V2 命令 | ACP 有命令目录通知和原生调用路径，默认 Driver 尚缺 V2 目录及受限操作映射。原 Paseo 自定义 ACP 的 `review` 映射仅用于原绑定 |
 | Pi RPC | 无 V2 命令 | `get_commands` 发现扩展、模板与 Skill，`compact` 是独立 RPC。默认 Driver 尚缺 V2 目录及有状态准入。Paseo 的仅展示发现独立保留 |
 
 两种尚未接入 V2 的默认协议继续使用相同原会话，Web 显示协议限制。Skill Hub 目录另外读取。
@@ -474,22 +463,44 @@ Codex 的 workspace-summary 仍是当前固定安装 Skill 的兼容验收包，
 
 本节源码与官方 SDK 声明属于静态证据；上游测试属于上游证据。运行证据须另列原生版本及发行摘要、受控 Skill 摘要、实际发现/调用、加载及工具事实、平台持久结果与浏览器回读。没有这些证据不得写“支持已验收”；本节不授权新增隔离探针或修改上游实现。
 
+#### Paseo stdio 候选的命令与 Skill
+
+本表仅用于 [§3.1.1](#311-paseo-stdio-预览候选) 的预览绑定。首条业务执行后才沿 §5.1–5.2
+授权读取原会话目录。将实际发现与固定映射、当前受控装配取交集，区分仅展示、可调用、空目录
+和读取失败。调用前重验能力 ID、目录修订、来源、参数及权限。Skill 按
+[工程 Spec §11.4](SPEC-agent-infra-M1-engineering-architecture.md#114-原生命令与已安装-skill-边界)
+冻结版本与资源，Hub 包另核 Agent Version 和 Worker Applied。没有可信来源或原生提交方式时拒绝。
+原路径的目录、调用和回执只作对照，即使发行版本相同也不能用于验收候选。
+
+| 固定 Harness | 原会话的命令与效果 | 受控 Skill |
+| --- | --- | --- |
+| Codex 0.153.0 | 对原 thread 核对目录中的 `/compact`、本次手动压缩完成事件与模型事实。M1 拒绝独立的 `/goal`（含带参），保留草稿 | 核对结构化 Skill 选择。已选 Skill 时将 `/goal` 作为参数。当前版本加载显示“未核实”及原因 |
+| Claude Code 2.1.246 | 在原 Query 的目录区分命令与 Skill，核对无参数 `/compact` 的手动压缩完成和对应模型回执 | 仅将能匹配受控只读来源的 Skill 供选择，不以同名斜杠命令替代 |
+| Pi 0.99.0 | 在会话专用 companion 上核对 `/autocompact off` 提交前游标、本次请求及紧邻的原生关闭确认，无模型调用。仅发现的 `/compact` 不可调用 | 核对固定 Skill 路径及原生展开，不启用任意扩展 |
+| OpenCode 1.19.6 | 从内置 `opencode` 的真实目录选择一项可调用命令，核对本次原生操作标识、终态与效果。若为 `/review`，须能关联原生评审结果 | 核对内置入口实际发现的 Skill 来源与原生选择。命令与 Skill 均不得沿用直接或自定义 ACP 的目录、映射及回执 |
+
 ### 5.4 独立验收与实施交接
+
+以下通用条件适用于原绑定和预览候选。模板专属的发现、调用和效果按实际绑定选择对应行。
 
 | 场景 | 通过条件 |
 | --- | --- |
 | 发现与 UI | 固定四模板逐项核对目录、说明、来源/版本、搜索/键盘/输入法/参数/清除与移动布局；目录读取失败区别空目录。真实浏览器使用唯一会话输入框及时间线 |
-| Codex 正向 | 真实 `thread/read` 状态命令、原生压缩及一个确定版本 Skill 各有真实调用与结果；Skill 必含实际工具操作及加载证据。压缩模型/Key/屏障缺口单列未完成，不以只读命令通过抹去 |
+| Codex 原绑定 | 真实 `thread/read` 状态命令、原生压缩及一个确定版本 Skill 各有真实调用与结果；Skill 必含实际工具操作及加载证据。压缩模型/Key/屏障缺口单列未完成，不以只读命令通过抹去 |
 | 有状态命令版本链路 | 受理时冻结的模型/Key/配置与 Native V6、Driver V2、真实模型事实一致；旧 V4、同键异参、配置/Key 变化、跨主体和会话、过期授权及活跃占用在副作用前拒绝。命令超过 metadata 读取期限、HTTP 断开、原 ACK 丢失、停止和重启均回读原操作，不产生第二次压缩 |
 | 参数与变化 | 未知命令、缺参、旧目录、禁用/删除/同名替换包、协议不支持均明确拒绝且零新副作用；普通消息回归，不能静默降级 |
 | 授权与来源 | 两个独立主体、跨 Agent/Conversation/能力 ID 替换、撤权、依赖不可确认、Owner 越权、来源越界均拒绝；个人 HOME 不参与装配，目录/错误/遥测不泄露内容或凭据 |
 | 串行与恢复 | 活跃/等待/unknown 时不发新 Turn；同键重投/异参冲突、受理响应丢失、原生 ACK 后失败、停止竞态、重启和 SSE 重连保持原操作及结果；不重复模型/工具副作用，不提前释放占用 |
-| 其余模板 | Claude/OpenCode/Pi 各按上表真实 SDK/ACP/RPC 路径核对发现、调用、加载/工具及终态；缺口绑定版本、原因、原 owner 与实施 AC，不能以四行 unsupported 结案 |
+| Claude、OpenCode、Pi 原绑定 | 各按 [§5.3](#53-固定官方能力矩阵) 的原 SDK、ACP、RPC 路径核对发现、调用、加载、工具及终态。缺口绑定版本、原因、原 owner 与实施 AC，不能以四行 unsupported 结案 |
+| 四模板 Paseo stdio 预览候选 | 逐模板按 [§5.3 候选矩阵](#paseo-stdio-候选的命令与-skill) 核对发现、提交与原生命令效果。无可调用命令或无法确认效果时标明原因，本项未通过，禁止转发同名普通消息。显式选择受控 Skill 并带新参数提交，按下文核对加载与调用结果 |
 | Skill Hub 挂载 | 真实控制面完成发布/审核/安装/Agent Version 绑定后，Worker Applied 与 Runtime 目录修订、按需读取和真实工具结果均绑定同一 Skill Version；同步、撤销、升级、回滚、重启和重复提交均保留可回读状态 |
 
 显式 Skill 调用的加载回执验收使用同一浏览器会话。选择一个固定版本并正常调用后，在调用详情核对三种事实、
 原 Execution 的实际加载回执及至少一次同一 Execution 的真实工具结果。刷新后从已持久证据恢复，检查重连
 不会新建 Turn、重复模型或工具调用，也不会把证据缺失显示为通过。
+对预览候选分别核对字节校验、原生接受、实际加载、Turn 终态和同次真实工具结果。缺少原生注入及
+模型发送的可信关联时显示加载“未核实”及原因，保留已确认的调用结果。菜单、模型回复或平台完成
+均不能代签加载、工具执行或外部效果。外部调用按 [§11.2.1](#1121-paseo-stdio-候选验证) 独立核实。
 
 负例覆盖选错或过期版本、跨用户/会话/代次、在途撤销、摘要漂移、历史上下文或调用方同形文本冒用，以及事件
 丢失、Runtime 重启与重连。发送负例分别模拟 `started` 已持久化但出站请求前中断，以及传输中断且缺少
@@ -1939,19 +1950,17 @@ Connection 结果均须拒绝且不泄漏存在性。同主体不同 Session 也
 | `deploy/ack`、API 与 Worker 的 `preview-candidate-adoption.ts`，`tests/preview-candidate-adoption.test.mjs`、`tests/ack-standard-template-registry.test.mjs` | 拒绝错槽、错误主体、版本漂移、缺失或过期回执、撤下竞态与旧配置复用。核对新绑定和旧会话对照，生产默认及 Claude 正式门禁不变 |
 | `apps/platform-worker/src/session-workload-adapter.test.ts`、`tests/runtime-image-evidence.test.mjs`、`deploy/runtime/paseo` 与 `packages/agent-runtime/src/paseo-pod.ts` | 核对实际 Pod、镜像、固定程序、专用 daemon 及挂载。拒绝工作区替换程序或配置、伪造启动、错误 Provider 和跨会话控制。覆盖独立 PID namespace 下的 companion 核验、旧启动许可与字节流错配 |
 | `apps/agent-runtime-host/src` 的 `configuration`、`standard-mcp-protection`、`standard-mcp-input` 与安装测试 | 最终镜像在目标放置上执行工程 Spec §13.5.4 的 Linux 负例。用非可信工具进程验证直连 socket、重启同一程序、借用或重开协议管道和控制 FD 均不能获得访问。检查配置、环境、日志和进程不可泄密。保护失败时不读材料、不发送 |
-| `packages/agent-runtime/src` 的 `paseo-transport`、`paseo-native-session`、`native-metadata-projection`、`skill-hub-directory` 及同名测试 | 按 §3.1.1 逐项核对真实目录和参数、命令效果、受控 Skill、旧选择失效、跨身份拒绝、原会话恢复和缺证状态。拒绝以自定义 ACP 冒充内置入口 |
+| `packages/agent-runtime/src` 的 `paseo-transport`、`paseo-native-session`、`native-metadata-projection`、`skill-hub-directory` 及同名测试 | 按 [§5.3 候选矩阵](#paseo-stdio-候选的命令与-skill) 和 [§5.4](#54-独立验收与实施交接) 验证命令与 Skill，拒绝以自定义 ACP 冒充内置入口 |
 | 同目录的 `standard-mcp-client`、`dynamic-connection`、`session-runtime-driver` 及同名测试 | 覆盖授权前拒绝、同会话授权后可用、撤权、安装变更、跨主体、Agent、Connection 或执行替换、伪造及超限帧。注入重复、迟到、断连、丢响应、确认失败和重启，逐次核对实际发送次数、持久事实、封闭与原操作只读恢复 |
 | `apps/web/src/features/conversation/conversation-capability-receipt.test.tsx`、`tests/ack-native-command-readback.test.mjs` | 分开回读操作、加载与业务结果。刷新、重连及重复提交不产生第二次执行。证据缺失不显示为成功 |
 
 预览使用专用测试身份，从员工 Web 逐模板在同一会话执行以下检查。只使用受控只读外部操作。
 
 1. 核对实际部署回执、模板与运行镜像摘要、Provider、原生版本、Session 和真实模型。逐次从
-   Web 提交关联到 API、Worker、Host、SDK、私有 daemon、Harness 与持久事件。命令按 §3.1.1
-   核对发现、提交和可读回的原生效果。每次操作沿自己的 Execution 取证，不跨执行拼接。
-2. 显式选择受控 Skill，带新参数提交。按 [§5.4](#54-独立验收与实施交接) 分别核对版本与
-   字节校验、原生接受、实际加载、Turn 终态和同次真实工具结果。缺少原生注入及模型发送的
-   可信关联时显示加载“未核实”及原因，保留可确认的调用结果。菜单、模型回复或平台完成
-   均不能代签加载、工具执行或外部效果。
+   Web 提交关联到 API、Worker、Host、SDK、私有 daemon、Harness 与持久事件。每次操作沿自己的 Execution
+   取证，不跨执行拼接。
+2. 命令与 Skill 均按 [§5.3 候选矩阵](#paseo-stdio-候选的命令与-skill) 和
+   [§5.4](#54-独立验收与实施交接) 在原会话验收。
 3. 对真实 Connection 调用核对本次原执行、操作和尝试、发送与确认、同次认证响应的原调用引用，
    在 Connection 的独立授权下核对原主体、Action、请求摘要和结果。缺证保留未核实。
    只记录脱敏关联与结论，禁止公开参数、凭据或会话正文。

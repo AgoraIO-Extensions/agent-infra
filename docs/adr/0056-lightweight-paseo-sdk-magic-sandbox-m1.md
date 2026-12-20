@@ -28,7 +28,9 @@
 [ADR-0025](0025-propose-runtime-host-acp-protected-mcp-bridge.md) 的原 ACP 适配分别验证。
 这项选择要求在实际镜像上证明控制通道隔离，不能从普通对话推断工具可用。
 选择与撤下见[工程 Spec §10.4](../architecture/SPEC-agent-infra-M1-engineering-architecture.md#四模板-paseo-stdio-预览绑定)，
-固定版本和验证范围见 [Runtime HLD §3.1.1](../architecture/HLD-agent-runtime-M1.md#311-paseo-stdio-预览候选)。
+Provider 与分工见 [Runtime HLD §3.1.1](../architecture/HLD-agent-runtime-M1.md#311-paseo-stdio-预览候选)，
+固定版本和命令、Skill 验收见 [§5.3 候选矩阵](../architecture/HLD-agent-runtime-M1.md#paseo-stdio-候选的命令与-skill)
+和 [§5.4](../architecture/HLD-agent-runtime-M1.md#54-独立验收与实施交接)。
 
 ## 备选
 
