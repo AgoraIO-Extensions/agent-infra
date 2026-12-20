@@ -108,6 +108,42 @@ export function previewPlatformAdmission(namespace) {
 	);
 }
 
+export function previewAdmissionResponses(slot, namespaceUid, installationId) {
+	const namespace = "agent-infra-preview-" + slot;
+	const responses = {};
+	if (slot !== "p1")
+		responses[`namespace/${namespace}`] = {
+			kind: "Namespace",
+			apiVersion: "v1",
+			metadata: {
+				name: namespace,
+				uid: namespaceUid,
+				labels: {
+					"agent-infra.agora.io/environment": slot,
+					"agent-infra.agora.io/preview-status": "ready",
+					"agent-infra.agora.io/bootstrap-id": installationId,
+				},
+			},
+		};
+	for (const object of previewPlatformAdmission(namespace)) {
+		if (slot !== "p1") {
+			object.metadata.annotations = {
+				[`agent-infra.agora.io/${slot}-platform`]: slot,
+			};
+			if (object.kind.startsWith("Validating"))
+				Object.assign(object.metadata.annotations, {
+					"agent-infra.agora.io/namespace-uid": namespaceUid,
+					"agent-infra.agora.io/bootstrap-id": installationId,
+					"agent-infra.agora.io/agent-eci-plan": "a".repeat(64),
+				});
+		}
+		const resource =
+			object.kind.toLowerCase().replace(/policy$/u, "policie") + "s";
+		responses[`${resource}/${object.metadata.name}`] = object;
+	}
+	return responses;
+}
+
 /** Platform-owned p1 admission objects as read from the API server. */
 function platformAdmission(namespace, placementValues, ...templates) {
 	const rendered = execFileSync(
