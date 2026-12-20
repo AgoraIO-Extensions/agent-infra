@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { constants } from "node:fs";
-import { open } from "node:fs/promises";
-import { isAbsolute } from "node:path";
+import { lstat, open, readlink, realpath } from "node:fs/promises";
+import { isAbsolute, resolve } from "node:path";
 import { previewInputRepositoryHost } from "../preview-input-guards.ts";
 import { requireRunnerCluster, runnerKubectl, runnerSecretTargets, type RunnerKubectl } from "./runner-status.ts";
 
 const maxSecretBytes = 1024 * 1024;
 const invalidMaterial = "RUNNER_SECRET_MATERIAL_INVALID";
+// Preserve a leading BOM for JSON.parse, matching the deployed reader's UTF-8 decoding.
+const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 type Input = {
 	kubeSystemUid: string;
@@ -24,9 +26,24 @@ type Installer = RunnerKubectl & {
 	prepareLogStorage(): Promise<void>;
 };
 
+async function sourcePath(path: string) {
+	assert(isAbsolute(path) && !path.split("/").includes("..") && !path.endsWith("/"));
+	const absolute = resolve(path);
+	const canonical = await realpath(path);
+	if (canonical !== absolute) {
+		const alias = /^\/(?:etc|tmp|var)(?=\/)/u.exec(absolute)?.[0];
+		assert(process.platform === "darwin" && alias && canonical === "/private" + absolute);
+		// Darwin exposes these root-owned directories under both paths.
+		const stat = await lstat(alias);
+		assert(stat.uid === 0 && stat.isSymbolicLink() && resolve("/", await readlink(alias)) === "/private" + alias);
+	}
+	return canonical;
+}
+
 async function sourceBytes(path: string, privateFile = true) {
-	assert(isAbsolute(path) && typeof constants.O_NOFOLLOW === "number");
-	const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+	assert(typeof constants.O_NOFOLLOW === "number");
+	const canonical = await sourcePath(path);
+	const handle = await open(canonical, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
 	try {
 		const stat = await handle.stat();
 		assert(stat.isFile() && stat.size > 0 && stat.size <= maxSecretBytes &&
@@ -40,8 +57,10 @@ async function sourceBytes(path: string, privateFile = true) {
 			offset += bytesRead;
 		}
 		const current = await handle.stat();
+		const named = await lstat(canonical);
 		assert(offset === stat.size && current.size === stat.size && current.mode === stat.mode &&
-			current.mtimeMs === stat.mtimeMs && current.ctimeMs === stat.ctimeMs);
+			current.mtimeMs === stat.mtimeMs && current.ctimeMs === stat.ctimeMs &&
+			named.dev === stat.dev && named.ino === stat.ino && await sourcePath(path) === canonical);
 		return buffer.subarray(0, offset);
 	} finally {
 		await handle.close();
@@ -51,8 +70,13 @@ async function sourceBytes(path: string, privateFile = true) {
 function record(value: unknown): value is Record<string, unknown> {
 	return value !== null && typeof value === "object" && !Array.isArray(value);
 }
+function materialText(bytes: Buffer) {
+	const text = utf8.decode(bytes);
+	assert(text.trim() && !text.includes("\0"));
+	return text;
+}
 function json(bytes: Buffer): unknown {
-	return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as unknown;
+	return JSON.parse(materialText(bytes)) as unknown;
 }
 function account(value: unknown) {
 	return record(value) && typeof value.username === "string" && typeof value.password === "string";
@@ -75,6 +99,7 @@ async function prepare(input: Input) {
 		const githubAppKey = await sourceBytes(input.githubAppKey);
 		const deployerKey = await sourceBytes(input.deployerKey);
 		const knownHosts = await sourceBytes(input.knownHosts, false);
+		for (const bytes of [githubAppKey, deployerKey, knownHosts]) materialText(bytes);
 		const acceptance = input.acceptanceJson ? await sourceBytes(input.acceptanceJson) : undefined;
 		if (acceptance) {
 			const value = json(acceptance);

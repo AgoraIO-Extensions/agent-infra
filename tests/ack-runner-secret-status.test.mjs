@@ -35,7 +35,8 @@ const keysTrace = [
 	"keys:agent-infra-deployer/production-deployer",
 ];
 function fixture(t, mode) {
-	const dir = mkdtempSync(join(tmpdir(), "runner-secrets-fixture-"));
+	const root = mode === "readOnlyHosts" ? "/tmp" : tmpdir();
+	const dir = mkdtempSync(join(root, "runner-secrets-fixture-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const trace = [];
 	const attempted = [];
@@ -74,24 +75,31 @@ function fixture(t, mode) {
 		unusedField: privateMarker,
 	});
 	const key = privateMarker + "\n";
-	const githubAppKey = file("app-key", key, mode === "mode" ? 0o644 : 0o600);
+	const appKey = mode === "appKeyNul" ? "\0" : key;
+	const deployerKey = mode === "deployerKeyUtf8" ? Buffer.of(0xfe) : key;
+	const hostKey = mode === "blankHosts" ? "\t \r\n" : publicHosts;
+	const hostMode =
+		mode === "writableHosts" ? 0o666 : mode === "readOnlyHosts" ? 0o444 : 0o644;
+	const acceptance =
+		mode === "badOptionalBom" ? "\uFEFF" + validAcceptance : validAcceptance;
+	const githubAppKey = file("app-key", appKey, mode === "mode" ? 0o644 : 0o600);
 	const input = {
 		kubeSystemUid: uid,
 		repository:
 			mode === "bad-repository"
 				? "ssh://token:password@repository.invalid/ai/helm.git"
 				: repository,
-		githubAppJson: file("app-json", githubAppJson),
+		githubAppJson: file(
+			"app-json",
+			mode === "appJsonBom" ? "\uFEFF" + githubAppJson : githubAppJson,
+		),
 		githubAppKey,
-		deployerKey: mode === "relative" ? "relative" : file("deployer-key", key),
+		deployerKey:
+			mode === "relative" ? "relative" : file("deployer-key", deployerKey),
 		knownHosts:
 			mode === "missingHosts"
 				? join(dir, "absent")
-				: file(
-						"known-hosts",
-						publicHosts,
-						mode === "writableHosts" ? 0o666 : 0o644,
-					),
+				: file("known-hosts", hostKey, hostMode),
 	};
 	if (mode === "link" || mode === "hosts-link") {
 		const field = mode === "link" ? "githubAppKey" : "knownHosts";
@@ -99,10 +107,15 @@ function fixture(t, mode) {
 		symlinkSync(input[field], path);
 		input[field] = path;
 	}
+	if (mode === "parentLink") {
+		const path = join(dir, "parent-link");
+		symlinkSync(dir, path);
+		input.githubAppKey = join(path, "app-key");
+	}
 	if (mode === "optional" || mode.startsWith("badOptional"))
 		input.acceptanceJson = file(
 			"acceptance",
-			validAcceptance,
+			acceptance,
 			mode === "badOptionalMode" ? 0o644 : 0o600,
 		);
 
@@ -173,14 +186,14 @@ function fixture(t, mode) {
 						? {
 								github_app_id: b64("12"),
 								github_app_installation_id: b64("34"),
-								github_app_private_key: b64(key),
+								github_app_private_key: b64(appKey),
 							}
 						: {
 								"helm-repository": b64(repository),
-								"helm-deploy-key": b64(key),
-								"known-hosts": b64(publicHosts),
-								...(mode === "optional" && {
-									"acceptance.json": b64(validAcceptance),
+								"helm-deploy-key": b64(deployerKey),
+								"known-hosts": b64(hostKey),
+								...((mode === "optional" || mode === "badOptionalBom") && {
+									"acceptance.json": b64(acceptance),
 								}),
 							},
 				);
@@ -268,7 +281,7 @@ function fixture(t, mode) {
 }
 
 test("runner installation writes the two original Opaque Secret contracts in order through stdin", async (t) => {
-	for (const mode of ["normal", "optional", "rotation"]) {
+	for (const mode of ["normal", "optional", "rotation", "readOnlyHosts"]) {
 		await t.test(mode, async (t) => {
 			const h = fixture(t, mode);
 			assert.equal(await installRunnerSecrets(h.input, h.io), undefined);
@@ -294,13 +307,19 @@ test("all local validation completes before cluster preparation and unsupported 
 		"missingHosts",
 		"link",
 		"hosts-link",
+		"parentLink",
 		"mode",
 		"relative",
 		"writableHosts",
 		"invalidApp",
+		"appJsonBom",
+		"appKeyNul",
+		"deployerKeyUtf8",
+		"blankHosts",
 		"unsafeApp",
 		"badOptional",
 		"badOptionalMode",
+		"badOptionalBom",
 		"bad-repository",
 	]) {
 		await t.test(mode, async (t) => {

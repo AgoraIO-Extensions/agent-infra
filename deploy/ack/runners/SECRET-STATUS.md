@@ -6,7 +6,9 @@
 
 安装入口从原路径读取 GitHub App JSON、App 私钥、部署私钥、`known_hosts` 与可选验收 JSON。
 私有文件须为调用者持有的 0600 普通文件。公开的 `known_hosts` 由获准来源提供，不接受组或其他用户可写的文件。
-所有材料均须使用绝对路径，不跟随文件符号链接。App JSON 只投影两个安全整数 ID，可选验收 JSON 保留已知结构及原字节。
+所有材料均须使用绝对路径。仅 macOS 的系统目录 `/etc`、`/tmp` 和 `/var` 可通过标准别名访问。
+材料须为有效 UTF-8 文本，且含非空白内容，无 NUL 字节。App JSON 和可选验收 JSON 拒绝 BOM。App JSON 只投影两个安全整数 ID，
+可选验收 JSON 保留已知结构及原字节。
 
 两个具名 Opaque Secret 的完整材料先在内存中验证和构造。集群清单和日志存储准备由原安装步骤完成，
 随后用原 field manager 与冲突处理顺序写入 `arc-github-app` 和 `production-deployer`。材料只通过 stdin 交给 Kubernetes，
