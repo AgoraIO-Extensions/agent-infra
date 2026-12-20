@@ -1,0 +1,6 @@
+apiVersion: v2
+name: agent-infra-ack-resource-metrics
+description: Scoped ACK resource collection for the independent operations dashboard
+type: application
+version: 0.2.1
+appVersion: "3.5.0"

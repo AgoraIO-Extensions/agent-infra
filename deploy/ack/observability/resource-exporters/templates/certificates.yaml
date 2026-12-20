@@ -1,0 +1,29 @@
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata: {name: {{ .Release.Name }}-bootstrap}
+spec: {selfSigned: {}}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata: {name: {{ .Release.Name }}-ca}
+spec:
+  isCA: true
+  commonName: {{ .Release.Name }}-ca
+  secretName: {{ .Release.Name }}-ca
+  duration: 43800h
+  privateKey: {rotationPolicy: Never}
+  issuerRef: {name: {{ .Release.Name }}-bootstrap}
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata: {name: {{ .Release.Name }}-ca}
+spec: {ca: {secretName: {{ .Release.Name }}-ca}}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata: {name: {{ .Values.nodes.tlsSecret.secretName }}}
+spec:
+  secretName: {{ .Values.nodes.tlsSecret.secretName }}
+  dnsNames: [{{ printf "%s.%s.svc" .Values.nodes.fullnameOverride .Release.Namespace }}]
+  usages: [server auth]
+  issuerRef: {name: {{ .Release.Name }}-ca}
