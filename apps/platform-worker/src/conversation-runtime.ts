@@ -781,15 +781,17 @@ export function createConversationRuntimeV2(
 		request: Request,
 		command: Command,
 		signal: AbortSignal,
+		checks?: { skipControlReadiness: true },
 	) {
 		return observeDrainStage(request, "drain.prepare", signal, () =>
-			prepareCore(request, command, signal),
+			prepareCore(request, command, signal, checks),
 		);
 	}
 	async function prepareCore(
 		request: Request,
 		command: Command,
 		signal: AbortSignal,
+		checks?: { skipControlReadiness: true },
 	) {
 		const context = contextFor(request);
 		let state = await stateFor(context, signal);
@@ -820,6 +822,7 @@ export function createConversationRuntimeV2(
 					: {}),
 				purpose: authority.purpose,
 				command,
+				...checks,
 				// 签名 readiness 只要求在发送前最后一次解析执行（#2134）：通常是 postTarget，
 				// Session Sandbox 复用分支是 finalTarget（#3966）。
 				reuseSignedReadiness: true,
@@ -888,6 +891,7 @@ export function createConversationRuntimeV2(
 					: {}),
 				purpose: finalRoute.authority.purpose,
 				command,
+				...checks,
 				...(reusableFinalTarget ? {} : { reuseSignedReadiness: true as const }),
 				...(finalRoute.authority.purpose === "control"
 					? { skipControlReadiness: true as const }
@@ -961,6 +965,7 @@ export function createConversationRuntimeV2(
 						: {}),
 					purpose: postTargetRoute.authority.purpose,
 					command,
+					...checks,
 				}),
 				signal,
 			);
@@ -1662,7 +1667,7 @@ export function createConversationRuntimeV2(
 	}
 	async function acknowledgePrepared(
 		prepared: Awaited<ReturnType<typeof prepare>>,
-		confirmedCursor: string,
+		request: ConversationRuntimeEventRequestV1 & { confirmedCursor: string },
 		signal: AbortSignal,
 		assertCurrent?: () => Promise<void>,
 	) {
@@ -1671,7 +1676,7 @@ export function createConversationRuntimeV2(
 		try {
 			await acknowledgePreparedCore(
 				prepared,
-				confirmedCursor,
+				request.confirmedCursor,
 				signal,
 				assertCurrent,
 			);
@@ -1681,6 +1686,12 @@ export function createConversationRuntimeV2(
 		} finally {
 			recordDrainStage(prepared.context.claim, "drain.ack", startedAt, outcome);
 		}
+		if (prepared.state.runtimeCursor === request.confirmedCursor)
+			await recheckNativeCandidateAfterAcknowledgement(
+				prepared,
+				request,
+				signal,
+			);
 	}
 	async function acknowledgePreparedCore(
 		prepared: Awaited<ReturnType<typeof prepare>>,
@@ -1793,11 +1804,8 @@ export function createConversationRuntimeV2(
 			nativeCandidateDispatches.delete(itemId);
 	}
 
-	async function settleNativeCandidateDispatch(
+	function pendingNativeCandidateDispatch(
 		prepared: Awaited<ReturnType<typeof prepare>>,
-		response: RuntimeStatusResponseV3,
-		statusStartedAt: number,
-		signal: AbortSignal,
 	) {
 		const { claim } = prepared.context;
 		const original = nativeCandidateDispatches.get(claim.itemId);
@@ -1814,11 +1822,41 @@ export function createConversationRuntimeV2(
 			claim.deliveryFence < original.deliveryFence ||
 			claim.executionDeliveryFence < original.executionDeliveryFence ||
 			claim.deliveryFence < claim.executionDeliveryFence ||
-			!isDeepStrictEqual(nativeCandidateBinding(prepared), original.binding) ||
+			!isDeepStrictEqual(nativeCandidateBinding(prepared), original.binding)
+		)
+			return;
+		return original;
+	}
+
+	function queryOriginalStatus(
+		prepared: Awaited<ReturnType<typeof prepare>>,
+		signal: AbortSignal,
+	) {
+		const body = originalStatusBody(prepared);
+		return prepared.client.recoverStatus(
+			{
+				...body,
+				grant: signRequest(body, prepared.authority, "session.status"),
+			},
+			signal,
+		);
+	}
+
+	async function settleNativeCandidateDispatch(
+		prepared: Awaited<ReturnType<typeof prepare>>,
+		response: RuntimeStatusResponseV3,
+		statusStartedAt: number,
+		signal: AbortSignal,
+	) {
+		const original = pendingNativeCandidateDispatch(prepared);
+		if (
+			!original ||
 			response.outcome !== "found" ||
 			response.operationOutcome === "busy" ||
 			!executionStatusTerminal(response.status) ||
-			response.executionId !== claim.executionId ||
+			(executionStatusTerminal(prepared.state.executionStatus) &&
+				response.status !== prepared.state.executionStatus) ||
+			response.executionId !== prepared.context.claim.executionId ||
 			response.hostSessionRef !== original.binding.scope.hostSessionRef
 		)
 			return;
@@ -1846,18 +1884,52 @@ export function createConversationRuntimeV2(
 		}
 	}
 
+	async function recheckNativeCandidateAfterAcknowledgement(
+		acknowledgement: Awaited<ReturnType<typeof prepare>>,
+		request: ConversationRuntimeEventRequestV1,
+		signal: AbortSignal,
+	) {
+		if (
+			!executionStatusTerminal(acknowledgement.state.executionStatus) ||
+			!nativeCandidateDispatches.has(acknowledgement.context.claim.itemId)
+		)
+			return;
+		// The committed cursor only prompts an independent Host read. The ACK is
+		// already complete and must remain so if the original proof is unavailable.
+		const active = AbortSignal.any([
+			signal,
+			AbortSignal.timeout(runtimeGrantLifetimeMs),
+		]);
+		try {
+			const prepared = await prepare(request, "session.status", active, {
+				skipControlReadiness: true,
+			});
+			if (
+				prepared.state.executionStatus !==
+					acknowledgement.state.executionStatus ||
+				prepared.state.runtimeCursor !== acknowledgement.state.runtimeCursor ||
+				!pendingNativeCandidateDispatch(prepared)
+			)
+				return;
+			const startedAt = now();
+			const status = await bounded(
+				queryOriginalStatus(prepared, active),
+				active,
+			);
+			await bounded(
+				settleNativeCandidateDispatch(prepared, status, startedAt, active),
+				active,
+			);
+		} catch {
+			// Keep the registration for a later verified read by its original owner.
+		}
+	}
+
 	async function latch(
 		prepared: Awaited<ReturnType<typeof prepare>>,
 		signal: AbortSignal,
 	) {
-		const body = originalStatusBody(prepared);
-		await prepared.client.recoverStatus(
-			{
-				...body,
-				grant: signRequest(body, prepared.authority, "session.status"),
-			},
-			signal,
-		);
+		await queryOriginalStatus(prepared, signal);
 	}
 	async function recover(
 		request: OriginalStatusRequest | ConversationRuntimeStatusRequestV2,
@@ -2107,11 +2179,7 @@ export function createConversationRuntimeV2(
 		}
 		const statusStartedAt = now();
 		const response =
-			confirmedStatus ??
-			(await client.recoverStatus(
-				{ ...body, grant: signRequest(body, authority, "session.status") },
-				active,
-			));
+			confirmedStatus ?? (await queryOriginalStatus(prepared, active));
 		if (context.claim.archiveRecovery?.preflightFence !== undefined) {
 			// Match the original signed route and durable operation again after the remote wait.
 			const afterProof = await prepare(request, "session.status", active);
@@ -2640,17 +2708,13 @@ export function createConversationRuntimeV2(
 				const reusing = prepared.routeProof === proven.routeProof;
 				let reuseRejected = false;
 				try {
-					await acknowledgePrepared(
-						prepared,
-						request.confirmedCursor,
-						active,
-						() =>
-							assertCurrentPrepared(prepared, "events.ack", active).catch(
-								(error: unknown) => {
-									reuseRejected = reusing;
-									throw error;
-								},
-							),
+					await acknowledgePrepared(prepared, request, active, () =>
+						assertCurrentPrepared(prepared, "events.ack", active).catch(
+							(error: unknown) => {
+								reuseRejected = reusing;
+								throw error;
+							},
+						),
 					);
 					drains.set(prepared.context, prepared);
 					if (prepared.context.claim.archiveRecovery)
@@ -2674,7 +2738,7 @@ export function createConversationRuntimeV2(
 				const prepared = await prepareEventStep(request, "events.ack", active);
 				drains.set(prepared.context, prepared);
 				try {
-					await acknowledgePrepared(prepared, request.confirmedCursor, active);
+					await acknowledgePrepared(prepared, request, active);
 					if (prepared.context.claim.archiveRecovery)
 						await assertCurrentPrepared(prepared, "events.ack", active);
 					if (prepared.target.archiveTarget)

@@ -412,94 +412,175 @@ describe("Execution-bound V4 in the production conversation adapter", () => {
 		},
 	);
 
-	it("settles a lost stdio V4 Skill handoff without restoring its Key", async () => {
-		const fixture = await previewCandidateAdoptionFixtureV1({
-			stdioProvider: "pi",
-			agentId: "agent",
-			userId: "user",
-		});
-		if (!fixture.stdio) throw new Error("missing stdio fixture");
-		const h = runtimeV4Harness("submit", {
-			holdCandidateDecision: async ({ operation }) => {
-				const owner = fixture.adoption.localOwner(operation);
-				await fixture.adoption.acquire(owner);
-				return Object.assign(
-					(assertReleaseCurrent?: () => Promise<void>) =>
-						fixture.adoption.release(owner, undefined, assertReleaseCurrent),
-					{ assertCurrent() {} },
-				);
-			},
-		});
-		const capability = {
-			agentId: "agent",
-			actorId: "user",
-			channelId: "web",
-			turnId: "turn",
-			capabilityId: "a".repeat(64),
-			capabilityKind: "skill" as const,
-			directoryRevision: "b".repeat(64),
-			capabilitySourceVersion: "1.0.0",
-			parameters: "{}",
-			parametersDigest: createHash("sha256").update("{}").digest("hex"),
-		};
-		Object.assign(h.claim, {
-			operation: "conversation.native-capability.invoke.v1",
-			input: null,
-			nativeCapability: capability,
-		});
-		Object.assign(h.state, {
-			hostSessionRef: "host",
-			originalSubmitHostSessionRef: "host",
-			sandboxResource: {
-				...sandboxResource(),
-				paseoStdioCandidate: paseoStdioCandidateIdentityV1(fixture.stdio),
-			},
-		});
-		const accepted = h.accepted();
-		if (!accepted) throw new Error("missing accepted execution");
-		h.setAccepted({
-			...accepted,
-			trustedHostSessionRef: "host",
-			scope: { ...accepted.scope, hostSessionRef: "host" },
-			selection: undefined,
-		});
-		h.fetcher.mockImplementation(async (url) => {
-			if (String(url).endsWith("/v4/native-capability"))
-				throw new Error("Skill response lost");
-			expect(String(url)).toMatch(/\/v3\/status$/);
-			return Response.json({
-				schemaVersion: 3,
-				outcome: "found",
-				executionId: "execution",
-				hostSessionRef: "host",
-				status: "completed",
+	it.each([
+		"immediately terminal",
+		"confirmed",
+		"unknown",
+		"unavailable",
+		"busy",
+		"expired",
+		"stale lease",
+		"replacement",
+	] as const)(
+		"settles the original stdio V4 Skill handoff only with current proof (%s)",
+		async (mode) => {
+			const fixture = await previewCandidateAdoptionFixtureV1({
+				stdioProvider: "pi",
+				agentId: "agent",
+				userId: "user",
 			});
-		});
-		try {
-			const runtimeGrant = await h.authorize();
-			await expect(
-				h.runtime.runtimeHost.dispatch({
-					...h.events(runtimeGrant),
-					operation: "native-capability.invoke",
-					nativeCapability: capability,
-				}),
-			).rejects.toThrow();
-			expect(fixture.decisions).toHaveLength(1);
-			expect(() => fixture.retire()).toThrow();
-			await expect(
-				h.runtime.runtimeHost.recoverOriginalStatus?.({
-					...h.events(runtimeGrant),
-					schemaVersion: 2,
-				}),
-			).resolves.toMatchObject({ outcome: "found", status: "completed" });
-			expect(fixture.decisions).toHaveLength(0);
-			expect(() => fixture.retire()).not.toThrow();
-			expect(h.fetcher).toHaveBeenCalledTimes(2);
-			expect(h.executionKeys.readCiphertext).toHaveBeenCalledOnce();
-		} finally {
-			await h.runtime.close();
-		}
-	});
+			if (!fixture.stdio) throw new Error("missing stdio fixture");
+			const h = runtimeV4Harness("submit", {
+				holdCandidateDecision: async ({ operation }) => {
+					const owner = fixture.adoption.localOwner(operation);
+					const { receipt } = await fixture.adoption.acquire(owner);
+					return Object.assign(
+						(assertReleaseCurrent?: () => Promise<void>) =>
+							fixture.adoption.release(owner, undefined, assertReleaseCurrent),
+						{
+							assertCurrent() {
+								if (fixture.assumptions.time >= receipt.validUntil)
+									throw new Error("candidate receipt expired");
+							},
+						},
+					);
+				},
+			});
+			const capability = {
+				agentId: "agent",
+				actorId: "user",
+				channelId: "web",
+				turnId: "turn",
+				capabilityId: "a".repeat(64),
+				capabilityKind: "skill" as const,
+				directoryRevision: "b".repeat(64),
+				capabilitySourceVersion: "1.0.0",
+				parameters: "{}",
+				parametersDigest: createHash("sha256").update("{}").digest("hex"),
+			};
+			Object.assign(h.claim, {
+				operation: "conversation.native-capability.invoke.v1",
+				input: null,
+				nativeCapability: capability,
+			});
+			Object.assign(h.state, {
+				hostSessionRef: "host",
+				originalSubmitHostSessionRef: "host",
+				sandboxResource: {
+					...sandboxResource(),
+					paseoStdioCandidate: paseoStdioCandidateIdentityV1(fixture.stdio),
+				},
+			});
+			const accepted = h.accepted();
+			if (!accepted) throw new Error("missing accepted execution");
+			h.setAccepted({
+				...accepted,
+				trustedHostSessionRef: "host",
+				scope: { ...accepted.scope, hostSessionRef: "host" },
+				selection: undefined,
+			});
+			let statusReads = 0;
+			const runtimeFetch: typeof fetch = async (url) => {
+				const path = String(url);
+				if (path.endsWith("/v4/native-capability"))
+					throw new Error("Skill response lost");
+				if (path.endsWith("/v4/events/ack"))
+					return Response.json({
+						schemaVersion: 4,
+						executionId: "execution",
+						confirmedCursor: "terminal",
+					});
+				expect(path).toMatch(/\/v3\/status$/);
+				statusReads++;
+				if (statusReads === 2) {
+					if (mode === "unavailable")
+						throw new Error("original Host unavailable");
+					if (mode === "expired")
+						fixture.assumptions.time = fixture.receipt.validUntil;
+					if (mode === "stale lease")
+						h.dispatchStore.readRuntimeState.mockResolvedValue(null);
+				}
+				return Response.json({
+					schemaVersion: 3,
+					outcome: "found",
+					executionId: "execution",
+					hostSessionRef: "host",
+					status:
+						mode === "immediately terminal"
+							? "completed"
+							: statusReads === 1
+								? "running"
+								: mode === "unknown" || mode === "busy"
+									? "unknown"
+									: "completed",
+					...(statusReads === 2 && mode === "busy"
+						? { operationOutcome: "busy" }
+						: {}),
+				});
+			};
+			h.fetcher.mockImplementation(runtimeFetch);
+			try {
+				const runtimeGrant = await h.authorize();
+				await expect(
+					h.runtime.runtimeHost.dispatch({
+						...h.events(runtimeGrant),
+						operation: "native-capability.invoke",
+						nativeCapability: capability,
+					}),
+				).rejects.toThrow();
+				expect(fixture.decisions).toHaveLength(1);
+				expect(() => fixture.retire()).toThrow();
+				await expect(
+					h.runtime.runtimeHost.recoverOriginalStatus?.({
+						...h.events(runtimeGrant),
+						schemaVersion: 2,
+					}),
+				).resolves.toMatchObject({
+					outcome: "found",
+					status: mode === "immediately terminal" ? "completed" : "running",
+				});
+				if (mode !== "immediately terminal") {
+					expect(fixture.decisions).toHaveLength(1);
+					const worker = mode === "replacement" ? runtimeV4Harness() : h;
+					if (worker !== h) {
+						Object.assign(worker.claim, h.claim);
+						Object.assign(worker.state, h.state);
+						worker.fetcher.mockImplementation(runtimeFetch);
+					}
+					try {
+						Object.assign(worker.state, {
+							executionStatus: "completed",
+							runtimeCursor: "terminal",
+						});
+						await expect(
+							worker.runtime.runtimeHost.acknowledge?.({
+								...worker.events(await worker.authorize()),
+								confirmedCursor: "terminal",
+							}),
+						).resolves.toBeUndefined();
+						if (worker !== h) expect(worker.fetcher).toHaveBeenCalledTimes(1);
+					} finally {
+						if (worker !== h) await worker.runtime.close();
+					}
+				}
+				const settled = mode === "immediately terminal" || mode === "confirmed";
+				expect(fixture.decisions).toHaveLength(settled ? 0 : 1);
+				if (settled) expect(() => fixture.retire()).not.toThrow();
+				else expect(() => fixture.retire()).toThrow();
+				expect(statusReads).toBe(
+					mode === "immediately terminal" || mode === "replacement" ? 1 : 2,
+				);
+				expect(
+					h.fetcher.mock.calls.filter(([url]) =>
+						String(url).endsWith("/v4/native-capability"),
+					),
+				).toHaveLength(1);
+				expect(h.executionKeys.readCiphertext).toHaveBeenCalledOnce();
+			} finally {
+				await h.runtime.close();
+			}
+		},
+	);
 
 	it("fails closed on a mismatched V4 native response without retrying the operation", async () => {
 		const h = runtimeV4Harness();

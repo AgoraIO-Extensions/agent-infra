@@ -826,6 +826,11 @@ it.each([
 	["processing", "restarted-authorized-dispatch-native-browser-lost"],
 	["processing", "restarted-authorized-dispatch-native-replied", "pi"],
 	["processing", "restarted-authorized-dispatch-native-unverified", "pi"],
+	[
+		"processing",
+		"restarted-authorized-dispatch-native-running-mismatch-lost",
+		"pi",
+	],
 	...stdioProviders.flatMap((provider) => [
 		["unknown", "unknown", provider] as const,
 		["processing", "restarted-authorized", provider] as const,
@@ -835,6 +840,11 @@ it.each([
 		[
 			"processing",
 			"restarted-authorized-dispatch-native-lost",
+			provider,
+		] as const,
+		[
+			"processing",
+			"restarted-authorized-dispatch-native-running-lost",
 			provider,
 		] as const,
 	]),
@@ -865,6 +875,9 @@ it.each([
 			(hostStatus.endsWith("lost") || hostStatus.endsWith("unverified"));
 		const verifyNative =
 			dispatchNative && dispatchLost && stdioProvider !== undefined;
+		const delayedNative = hostStatus.includes("-native-running-");
+		const inconsistentNative = hostStatus.endsWith("mismatch-lost");
+		const finalHostStatus = inconsistentNative ? "failed" : "completed";
 		const verifyNativeRaces = verifyNative && hostStatus.endsWith("unverified");
 		const sentDispatch = Promise.withResolvers<void>();
 		const completeDispatch = Promise.withResolvers<void>();
@@ -919,6 +932,48 @@ it.each([
 		const storePath = join(directory, "host.json");
 		let runtimeStore = await FileRuntimeStore.open(storePath);
 		const driver = await FakeRuntimeDriver.open(join(directory, "driver.json"));
+		let nativeCompleted = false;
+		if (delayedNative) {
+			const execute = driver.execute.bind(driver);
+			const lookup = driver.lookupOperation.bind(driver);
+			vi.spyOn(driver, "execute").mockImplementation(async (...args) => {
+				const response = await execute(...args);
+				if (args[0].kind !== "native-command") return response;
+				await driver.setOperationStatus(args[0].operationId, "running");
+				return {
+					...response,
+					result: { outcome: "accepted", status: "running" },
+				};
+			});
+			vi.spyOn(driver, "lookupOperation").mockImplementation(
+				async (...args) => {
+					const lookupResult = await lookup(...args);
+					if (
+						args[0].kind !== "native-command" ||
+						lookupResult.state !== "found"
+					)
+						return lookupResult;
+					return {
+						...lookupResult,
+						record: {
+							...lookupResult.record,
+							result: {
+								outcome: "accepted",
+								status: nativeCompleted ? finalHostStatus : "running",
+							},
+						},
+					};
+				},
+			);
+			const getStatus = driver.getStatus.bind(driver);
+			vi.spyOn(driver, "getStatus").mockImplementation(async (...args) =>
+				args[1] === "native-execution"
+					? nativeCompleted
+						? finalHostStatus
+						: "running"
+					: getStatus(...args),
+			);
+		}
 		const publicKeys = new Map([["signing", keys.publicKey]]);
 		let clock = now - 60_000;
 		const validation = {
@@ -1225,7 +1280,7 @@ it.each([
 			}
 			const resolved = h.resolver.getMockImplementation()!;
 			h.resolver.mockImplementation(async (input) => {
-				if (input.command === "execution.renew")
+				if (input.command === "execution.renew" && !delayedNative)
 					throw new ConversationRuntimeHostError(
 						"RUNTIME_CANDIDATE_RENEWAL_REVOKED",
 						true,
@@ -1242,6 +1297,7 @@ it.each([
 			let statusFault: "lost" | "wrong-session" | "wrong-execution" | undefined;
 			const paths: string[] = [];
 			const restoreStatuses: number[] = [];
+			const nativeStatusReads: string[] = [];
 			const app = createRuntimeHostApp({
 				host,
 				runtimeWorkerId: "transport",
@@ -1268,7 +1324,21 @@ it.each([
 					if (dispatchLost) throw new Error("dispatch reply lost");
 					return response;
 				}
-				expect(path).not.toMatch(/\/authorizations\/renew$|\/turns$/u);
+				expect(path).not.toMatch(
+					delayedNative ? /\/turns$/u : /\/authorizations\/renew$|\/turns$/u,
+				);
+				if (
+					delayedNative &&
+					path.endsWith("/events/read") &&
+					!nativeCompleted
+				) {
+					nativeCompleted = true;
+					await driver.setOperationStatus(h.claim.executionId, finalHostStatus);
+					expect(decision?.decisions).toHaveLength(1);
+					expect(() => decision?.retire()).toThrow(
+						"PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE",
+					);
+				}
 				if (!scopeCurrent) expect(path).not.toMatch(/\/restore$/u);
 				if (path.includes("/events/") && !dispatchNative)
 					expect(
@@ -1287,6 +1357,10 @@ it.each([
 				const response = await app.fetch(request);
 				if (dispatchNative && path.includes("/events/"))
 					expect(response.status).toBe(200);
+				if (delayedNative && path.endsWith("/status")) {
+					const body = (await response.clone().json()) as { status?: string };
+					nativeStatusReads.push(body.status ?? "unavailable");
+				}
 				if (path.endsWith("/status") && statusFault) {
 					if (statusFault === "lost") throw new Error("status reply lost");
 					const body: unknown = await response.json();
@@ -1332,12 +1406,14 @@ it.each([
 					expect(decision.decisions).toHaveLength(1);
 					if (verifyNativeRaces)
 						await decision.adoption.acquire(concurrentOwner);
-					expect(() => decision.retire()).toThrow();
-					await expect(
-						decision.adoption.acquire(
-							decision.adoption.localOwner("turn.submit"),
-						),
-					).rejects.toThrow();
+					if (!delayedNative) {
+						expect(() => decision.retire()).toThrow();
+						await expect(
+							decision.adoption.acquire(
+								decision.adoption.localOwner("turn.submit"),
+							),
+						).rejects.toThrow();
+					}
 					expect(await driver.sideEffectCount()).toBe(dispatchNative ? 2 : 1);
 					if (verifyNativeRaces) {
 						await driver.setOperationStatus(h.claim.executionId, "completed");
@@ -1365,6 +1441,112 @@ it.each([
 						executionDeliveryFence: h.claim.executionDeliveryFence + 1,
 					});
 					Object.assign(h.state, { executionStatus: "unknown" });
+					if (delayedNative) {
+						vi.spyOn(driver, "replayEvents").mockImplementation(
+							async (_ref, executionId, cursor) =>
+								cursor === "native-terminal"
+									? []
+									: [
+											{
+												schemaVersion: 1,
+												cursor: "native-terminal",
+												adapterEventKey: "native-terminal",
+												executionId,
+												occurredAt: new Date(now).toISOString(),
+												type: "completed",
+												payload: { status: "completed" },
+											},
+										],
+						);
+						const committed: string[] = [];
+						const dispatch = createConversationDispatchUseCaseV1({
+							store: {
+								claim: async () => ({
+									outcome: "claimed",
+									claim: { ...h.claim },
+								}),
+								prepareRuntimeDispatch: async () => true,
+								renew: async () => true,
+								recordRuntimeResponse: async ({ transition }) => {
+									Object.assign(h.state, {
+										executionStatus: transition.executionStatus,
+									});
+									committed.push(String(transition.executionStatus));
+									return true;
+								},
+								cancelUnaccepted: async () => {
+									throw new Error("the original command was accepted");
+								},
+								retry: async () => {
+									throw new Error("the original command should finish");
+								},
+								finish: async ({ status }) => {
+									expect(nativeStatusReads).toEqual([
+										"running",
+										finalHostStatus,
+									]);
+									committed.push(status);
+									return true;
+								},
+							},
+							events: {
+								persist: async ({
+									adapterEventKey,
+									event,
+									occurredAt,
+									runtimeCursor,
+									transition,
+								}) => {
+									Object.assign(h.state, { runtimeCursor, ...transition });
+									committed.push(runtimeCursor);
+									return {
+										outcome: "accepted",
+										event: {
+											schemaVersion: 1,
+											eventId: adapterEventKey,
+											conversationId: h.claim.conversationId,
+											executionId: h.claim.executionId,
+											sequence: 1,
+											conversationCursor: 1,
+											occurredAt,
+											event,
+										},
+									};
+								},
+							},
+							runtimeHost: h.runtime.runtimeHost,
+							authorization: h.runtime.authorization,
+						});
+						expect(
+							await dispatch.dispatch({
+								schemaVersion: 1,
+								itemId: h.claim.itemId,
+								workerId: h.claim.leaseOwner,
+							}),
+						).toMatchObject({ outcome: "accepted" });
+						expect(committed).toEqual([
+							"processing",
+							"native-terminal",
+							"succeeded",
+						]);
+						const saved = runtimeStore.getSessionForQuery(
+							hostSessionRef,
+							binding,
+							operation.executionDeliveryFence,
+						).executionAuthorities?.[h.claim.executionId];
+						expect(saved?.acknowledgedCursors).toContain("native-terminal");
+						expect(nativeStatusReads[0]).toBe("running");
+						expect(readCiphertext).toHaveBeenCalledOnce();
+						expect(await driver.sideEffectCount()).toBe(2);
+						expect(
+							paths.filter((path) => path.endsWith("/native-capability")),
+						).toHaveLength(1);
+						expect(nativeStatusReads).toEqual(["running", finalHostStatus]);
+						expect(decision.decisions).toHaveLength(inconsistentNative ? 1 : 0);
+						if (inconsistentNative) expect(() => decision.retire()).toThrow();
+						else expect(() => decision.retire()).not.toThrow();
+						return;
+					}
 					await driver.setOperationStatus(h.claim.executionId, "completed");
 					const recover = async () =>
 						h.runtime.runtimeHost.recoverOriginalStatus?.({
