@@ -1,5 +1,6 @@
 import { expect, it, vi } from "vitest";
-import { openPiRuntime, piNativeSkillArguments } from "./pi-bootstrap.js";
+import { openPaseoRuntime } from "./paseo-runtime.js";
+import { piNativeSkillArguments } from "./pi-bootstrap.js";
 import type { RuntimeFilesystemSkillDirectoryV1 } from "./skill-hub-directory.js";
 
 it("keeps Pi Skills disabled without a trusted directory", () => {
@@ -119,13 +120,11 @@ it("prepares text-only Pi SDK companion", async () => {
 			await response.text();
 			throw new Error("stopped before daemon creation");
 		});
-	const { PiRuntimeDriver } = await import("./pi-runtime-driver.js");
-	const factory = vi.spyOn(PiRuntimeDriver, "open");
+	const { SessionRuntimeDriver } = await import("./session-runtime-driver.js");
+	const factory = vi.spyOn(SessionRuntimeDriver, "open");
 	try {
-		const runtime = await openPiRuntime({
+		const runtime = await openPaseoRuntime("pi", {
 			path: root,
-			paseoSdk: true,
-			paseoCompanion: true,
 			configVersion: "c",
 			defaultModelOptionId: "m",
 			defaultReasoningLevel: "high",
@@ -148,9 +147,9 @@ it("prepares text-only Pi SDK companion", async () => {
 			},
 		});
 		try {
-			const open = factory.mock.calls[0]?.[0].openPaseoSession;
+			const open = factory.mock.calls[0]?.[0].openSession;
 			if (!open) throw new Error("Pi SDK session factory missing");
-			for (const nativeId of [undefined, "paseo:existing"]) {
+			for (const nativeId of [undefined, "paseo:ref"]) {
 				const session = {
 					nativeId,
 					directory: root,
@@ -226,13 +225,11 @@ it("launches the Pi SDK with only the browser operations verified for this execu
 			expect(input.piWorkspaceFiles).toBe(false);
 			throw new Error("verified SDK launch");
 		});
-	const { PiRuntimeDriver } = await import("./pi-runtime-driver.js");
-	const factory = vi.spyOn(PiRuntimeDriver, "open");
+	const { SessionRuntimeDriver } = await import("./session-runtime-driver.js");
+	const factory = vi.spyOn(SessionRuntimeDriver, "open");
 	let current: typeof capability | undefined = capability;
-	const runtime = await openPiRuntime({
+	const runtime = await openPaseoRuntime("pi", {
 		path: root,
-		paseoSdk: true,
-		paseoCompanion: true,
 		configVersion: "c",
 		defaultModelOptionId: "m",
 		defaultReasoningLevel: "high",
@@ -250,7 +247,7 @@ it("launches the Pi SDK with only the browser operations verified for this execu
 		browserCapability: () => current,
 	});
 	try {
-		const open = factory.mock.calls[0]?.[0].openPaseoSession;
+		const open = factory.mock.calls[0]?.[0].openSession;
 		if (!open) throw new Error("Pi SDK session factory missing");
 		const session = {
 			directory: root,

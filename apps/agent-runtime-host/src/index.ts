@@ -39,8 +39,7 @@ import {
 	FileRuntimeStore,
 	openCodexSessionExecutorAdmissionV1,
 	openOpenCodeRuntime,
-	openPaseoClaudeRuntime,
-	openPaseoCodexRuntime,
+	openPaseoRuntime,
 	openPiRuntime,
 	pinCodexSessionExecutorEpochV1,
 	providerEvidenceEnv,
@@ -1053,243 +1052,262 @@ export async function assembleRuntimeHost(
 			? dynamicConnectionClientForReaderV1(dynamicReader)
 			: undefined;
 		await sessionExecutor?.assertCurrent();
-		const driver = configuration
-			? await CodexRuntimeDriver.open({
-					observeModelTransportFailure: (event) => {
-						modelTelemetry ??= startObservability({
-							service: "agent-runtime-host",
-							...(environment.AGENT_INFRA_OBSERVABILITY_OTLP_ENDPOINT
-								? {
-										otlpEndpoint:
-											environment.AGENT_INFRA_OBSERVABILITY_OTLP_ENDPOINT,
-									}
-								: {}),
-						});
-						modelTelemetry.record({
-							stage: "model",
-							outcome: "unknown",
-							code: "OPERATION_UNKNOWN",
-							modelTransport: event,
-							operationRef: event.operationRef,
-							attemptRef: event.attemptRef,
-							agentId: event.agentId,
-							conversationId: event.conversationId,
-							executionId: event.executionId,
-						});
-					},
-					observeNativeCompactStage: (event) => {
-						modelTelemetry ??= startObservability({
-							service: "agent-runtime-host",
-							...(environment.AGENT_INFRA_OBSERVABILITY_OTLP_ENDPOINT
-								? {
-										otlpEndpoint:
-											environment.AGENT_INFRA_OBSERVABILITY_OTLP_ENDPOINT,
-									}
-								: {}),
-						});
-						modelTelemetry.record({
-							stage: "runtime",
-							outcome: event.outcome,
-							protocolCode: `NATIVE_COMPACT_${event.stage.toUpperCase()}${
-								event.code ? `_${event.code.toUpperCase()}` : ""
-							}`,
-							...(event.durationMs === undefined
-								? {}
-								: { durationMs: event.durationMs }),
-							operationRef: event.operationRef,
-							agentId: event.agentId,
-							conversationId: event.conversationId,
-							executionId: event.executionId,
-						});
-					},
-					isolationMode: codexIsolationMode,
-					...(codexIsolation?.containerBoundary
-						? { containerBoundary: codexIsolation.containerBoundary }
-						: {}),
-					...(sessionExecutor ? { sessionExecutor } : {}),
-					browserCapability: verifiedBrowserCapability,
-					...(skillDirectory ? { skillDirectory } : {}),
-					...(standardConnectionClient ? { standardConnectionClient } : {}),
-					...(dynamicConnectionClient ? { dynamicConnectionClient } : {}),
-					authorizeExternalAction: async (action) => {
-						if (!assembledHost)
-							throw new RuntimeHostError(
-								"RUNTIME_GRANT_INVALID",
-								"Runtime authorization is not ready",
-								403,
-							);
-						const authorized =
-							await assembledHost.authorizeExternalAction(action);
-						if (
-							action.kind !== "tool" ||
-							// The Driver binds this local reader to its durable tool fact.
-							action.toolId === "workspace.read_text_file" ||
-							connectionConsumer?.status !== "available"
-						)
-							return authorized;
-						return {
-							...authorized,
-							revalidate: () => {
-								assertStandardMcpProcessProtection();
-								store.assertExternalActionCurrent(action, Date.now);
-							},
-						};
-					},
-					launchPath: "/opt/codex/bin:/usr/local/bin:/usr/bin:/bin",
-					path: join(dataDirectory, "codex-driver.json"),
-					configVersion: configuration.configVersion,
-					...(installedSkill ? { installedSkill } : {}),
-					defaultModelOptionId: configuration.defaultModelOptionId,
-					defaultReasoningLevel: configuration.defaultReasoningLevel,
-					modelOptions: configuration.modelOptions,
-				})
-			: messagesConfiguration
-				? binding === "acp"
-					? await openOpenCodeRuntime({
-							...(openCodeScope &&
-							environment.AGENT_INFRA_OPENCODE_PROJECT_INSTRUCTIONS === "true"
-								? { deploymentInstructions: { scope: openCodeScope } }
-								: {}),
-							...(transport === "paseo-sdk-pod"
-								? {
-										paseoCompanion: true as const,
-										workspaceScope: openCodeScope,
-									}
-								: {}),
-							...messagesConfiguration,
-							browserCapability: verifiedBrowserCapability,
-							...(standardConnectionClient ? { standardConnectionClient } : {}),
-							...(dynamicConnectionClient ? { dynamicConnectionClient } : {}),
-							...(skillDirectory ? { skillDirectory } : {}),
-							modelOptions: messagesRuntimeOptions ?? [],
-							...(messagesConfiguration.schemaVersion === 4
-								? {
-										authorizeInitialModelAction,
-										authorizeModelAction: async (
-											action: RuntimeExternalActionAuthorization,
-										) => {
-											if (!assembledHost)
-												throw new Error("RUNTIME_AUTHORIZATION_UNAVAILABLE");
-											return assembledHost.authorizeExternalAction(action);
-										},
-										authorizeToolAction: async (
-											action: RuntimeExternalActionAuthorization,
-										) => {
-											if (!assembledHost)
-												throw new Error("RUNTIME_AUTHORIZATION_UNAVAILABLE");
-											return assembledHost.authorizeExternalAction(action);
-										},
-									}
-								: {}),
-							path: join(dataDirectory, "acp-driver"),
-							executable:
-								environment.AGENT_INFRA_OPENCODE_EXECUTABLE ??
-								"/opt/opencode/bin/opencode",
-						})
-					: binding === "claude" && transport === "paseo-sdk-pod"
-						? await openPaseoClaudeRuntime({
-								paseoCompanion: true as const,
+		const openNativeDriver = async () =>
+			configuration
+				? await CodexRuntimeDriver.open({
+						observeModelTransportFailure: (event) => {
+							modelTelemetry ??= startObservability({
+								service: "agent-runtime-host",
+								...(environment.AGENT_INFRA_OBSERVABILITY_OTLP_ENDPOINT
+									? {
+											otlpEndpoint:
+												environment.AGENT_INFRA_OBSERVABILITY_OTLP_ENDPOINT,
+										}
+									: {}),
+							});
+							modelTelemetry.record({
+								stage: "model",
+								outcome: "unknown",
+								code: "OPERATION_UNKNOWN",
+								modelTransport: event,
+								operationRef: event.operationRef,
+								attemptRef: event.attemptRef,
+								agentId: event.agentId,
+								conversationId: event.conversationId,
+								executionId: event.executionId,
+							});
+						},
+						observeNativeCompactStage: (event) => {
+							modelTelemetry ??= startObservability({
+								service: "agent-runtime-host",
+								...(environment.AGENT_INFRA_OBSERVABILITY_OTLP_ENDPOINT
+									? {
+											otlpEndpoint:
+												environment.AGENT_INFRA_OBSERVABILITY_OTLP_ENDPOINT,
+										}
+									: {}),
+							});
+							modelTelemetry.record({
+								stage: "runtime",
+								outcome: event.outcome,
+								protocolCode: `NATIVE_COMPACT_${event.stage.toUpperCase()}${
+									event.code ? `_${event.code.toUpperCase()}` : ""
+								}`,
+								...(event.durationMs === undefined
+									? {}
+									: { durationMs: event.durationMs }),
+								operationRef: event.operationRef,
+								agentId: event.agentId,
+								conversationId: event.conversationId,
+								executionId: event.executionId,
+							});
+						},
+						isolationMode: codexIsolationMode,
+						...(codexIsolation?.containerBoundary
+							? { containerBoundary: codexIsolation.containerBoundary }
+							: {}),
+						...(sessionExecutor ? { sessionExecutor } : {}),
+						browserCapability: verifiedBrowserCapability,
+						...(skillDirectory ? { skillDirectory } : {}),
+						...(standardConnectionClient ? { standardConnectionClient } : {}),
+						...(dynamicConnectionClient ? { dynamicConnectionClient } : {}),
+						authorizeExternalAction: async (action) => {
+							if (!assembledHost)
+								throw new RuntimeHostError(
+									"RUNTIME_GRANT_INVALID",
+									"Runtime authorization is not ready",
+									403,
+								);
+							const authorized =
+								await assembledHost.authorizeExternalAction(action);
+							if (
+								action.kind !== "tool" ||
+								// The Driver binds this local reader to its durable tool fact.
+								action.toolId === "workspace.read_text_file" ||
+								connectionConsumer?.status !== "available"
+							)
+								return authorized;
+							return {
+								...authorized,
+								revalidate: () => {
+									assertStandardMcpProcessProtection();
+									store.assertExternalActionCurrent(action, Date.now);
+								},
+							};
+						},
+						launchPath: "/opt/codex/bin:/usr/local/bin:/usr/bin:/bin",
+						path: join(dataDirectory, "codex-driver.json"),
+						configVersion: configuration.configVersion,
+						...(installedSkill ? { installedSkill } : {}),
+						defaultModelOptionId: configuration.defaultModelOptionId,
+						defaultReasoningLevel: configuration.defaultReasoningLevel,
+						modelOptions: configuration.modelOptions,
+					})
+				: messagesConfiguration
+					? binding === "acp"
+						? await openOpenCodeRuntime({
+								...(openCodeScope &&
+								environment.AGENT_INFRA_OPENCODE_PROJECT_INSTRUCTIONS === "true"
+									? { deploymentInstructions: { scope: openCodeScope } }
+									: {}),
 								...messagesConfiguration,
-								modelOptions: messagesRuntimeOptions ?? [],
-								authorizeInitialModelAction,
 								browserCapability: verifiedBrowserCapability,
-								authorizeModelAction: authorizeExternalAction,
-								authorizeToolAction: authorizeExternalAction,
-								path: join(dataDirectory, "claude-paseo-driver"),
+								...(standardConnectionClient
+									? { standardConnectionClient }
+									: {}),
+								...(dynamicConnectionClient ? { dynamicConnectionClient } : {}),
+								...(skillDirectory ? { skillDirectory } : {}),
+								modelOptions: messagesRuntimeOptions ?? [],
+								...(messagesConfiguration.schemaVersion === 4
+									? {
+											authorizeInitialModelAction,
+											authorizeModelAction: async (
+												action: RuntimeExternalActionAuthorization,
+											) => {
+												if (!assembledHost)
+													throw new Error("RUNTIME_AUTHORIZATION_UNAVAILABLE");
+												return assembledHost.authorizeExternalAction(action);
+											},
+											authorizeToolAction: async (
+												action: RuntimeExternalActionAuthorization,
+											) => {
+												if (!assembledHost)
+													throw new Error("RUNTIME_AUTHORIZATION_UNAVAILABLE");
+												return assembledHost.authorizeExternalAction(action);
+											},
+										}
+									: {}),
+								path: join(dataDirectory, "acp-driver"),
+								executable:
+									environment.AGENT_INFRA_OPENCODE_EXECUTABLE ??
+									"/opt/opencode/bin/opencode",
 							})
-						: binding === "codex"
-							? await openPaseoCodexRuntime({
+						: binding === "pi"
+							? await openPiRuntime({
+									...(transport === undefined &&
+									sessionScope &&
+									environment.AGENT_INFRA_PI_PROJECT_INSTRUCTIONS === "true"
+										? { deploymentInstructions: { scope: sessionScope } }
+										: {}),
+									...messagesConfiguration,
+									browserCapability: verifiedBrowserCapability,
+									...(standardConnectionClient
+										? { standardConnectionClient }
+										: {}),
+									...(dynamicConnectionClient
+										? { dynamicConnectionClient }
+										: {}),
+									...(skillDirectory ? { skillDirectory } : {}),
+									modelOptions: messagesRuntimeOptions ?? [],
+									...(messagesConfiguration.schemaVersion === 4
+										? {
+												authorizeInitialModelAction,
+												authorizeModelAction: async (
+													action: RuntimeExternalActionAuthorization,
+												) => {
+													if (!assembledHost)
+														throw new Error(
+															"RUNTIME_AUTHORIZATION_UNAVAILABLE",
+														);
+													return assembledHost.authorizeExternalAction(action);
+												},
+												authorizeToolAction: async (
+													action: RuntimeExternalActionAuthorization,
+												) => {
+													if (!assembledHost)
+														throw new Error(
+															"RUNTIME_AUTHORIZATION_UNAVAILABLE",
+														);
+													return assembledHost.authorizeExternalAction(action);
+												},
+											}
+										: {}),
+									path: join(dataDirectory, "pi-driver"),
+								})
+							: await ClaudeRuntimeDriver.open({
+									...messagesConfiguration,
+									...(sessionScope &&
+									environment.AGENT_INFRA_CLAUDE_PROJECT_INSTRUCTIONS === "true"
+										? { deploymentInstructions: { scope: sessionScope } }
+										: {}),
+									browserCapability: verifiedBrowserCapability,
+									...(skillDirectory ? { skillDirectory } : {}),
+									...(standardConnectionClient
+										? { standardConnectionClient }
+										: {}),
+									...(dynamicConnectionClient
+										? { dynamicConnectionClient }
+										: {}),
+									modelOptions: messagesRuntimeOptions ?? [],
+									...(messagesConfiguration.schemaVersion === 4
+										? {
+												authorizeModelAction: authorizeExternalAction,
+												authorizeToolAction: authorizeExternalAction,
+											}
+										: {}),
+									path: join(dataDirectory, "claude-driver"),
+								})
+					: await FakeRuntimeDriver.open(
+							join(dataDirectory, "fake-driver.json"),
+						);
+		const sdkTemplate =
+			runtimeDriverBinding?.path === "paseo-sdk"
+				? runtimeDriverBinding.template
+				: undefined;
+		const driver =
+			sdkTemplate && messagesConfiguration
+				? await openPaseoRuntime(sdkTemplate, {
+						...messagesConfiguration,
+						modelOptions: messagesRuntimeOptions ?? [],
+						authorizeInitialModelAction,
+						authorizeModelAction: authorizeExternalAction,
+						path: join(
+							dataDirectory,
+							{
+								codex: "codex-paseo-driver",
+								claude: "claude-paseo-driver",
+								opencode: "acp-driver",
+								pi: "pi-driver",
+							}[sdkTemplate],
+						),
+						...(sdkTemplate === "codex"
+							? {
+									textOnly:
+										environment.AGENT_INFRA_RUNTIME_TEXT_ONLY === "true",
 									...(sessionScope &&
 									environment.AGENT_INFRA_CODEX_PROJECT_INSTRUCTIONS === "true"
 										? { deploymentSkillScope: sessionScope, skillDirectory }
 										: {}),
-									textOnly:
-										environment.AGENT_INFRA_RUNTIME_TEXT_ONLY === "true",
-									...messagesConfiguration,
-									authorizeInitialModelAction,
-									modelOptions: messagesRuntimeOptions ?? [],
-									authorizeModelAction: authorizeExternalAction,
-									path: join(dataDirectory, "codex-paseo-driver"),
-								})
-							: binding === "pi"
-								? await openPiRuntime({
-										...(transport === undefined &&
-										sessionScope &&
-										environment.AGENT_INFRA_PI_PROJECT_INSTRUCTIONS === "true"
-											? { deploymentInstructions: { scope: sessionScope } }
-											: {}),
-										deploymentSkillScope:
-											environment.AGENT_INFRA_RUNTIME_TEXT_ONLY === "true"
-												? undefined
-												: sessionScope,
-										...(paseoSdk ? { paseoSdk: true as const } : {}),
-										...(transport === "paseo-sdk-pod"
-											? { paseoCompanion: true as const }
-											: {}),
-										...messagesConfiguration,
-										browserCapability: verifiedBrowserCapability,
-										...(standardConnectionClient
-											? { standardConnectionClient }
-											: {}),
-										...(dynamicConnectionClient
-											? { dynamicConnectionClient }
-											: {}),
-										...(skillDirectory ? { skillDirectory } : {}),
-										modelOptions: messagesRuntimeOptions ?? [],
-										...(messagesConfiguration.schemaVersion === 4
-											? {
-													authorizeInitialModelAction,
-													authorizeModelAction: async (
-														action: RuntimeExternalActionAuthorization,
-													) => {
-														if (!assembledHost)
-															throw new Error(
-																"RUNTIME_AUTHORIZATION_UNAVAILABLE",
-															);
-														return assembledHost.authorizeExternalAction(
-															action,
-														);
-													},
-													authorizeToolAction: async (
-														action: RuntimeExternalActionAuthorization,
-													) => {
-														if (!assembledHost)
-															throw new Error(
-																"RUNTIME_AUTHORIZATION_UNAVAILABLE",
-															);
-														return assembledHost.authorizeExternalAction(
-															action,
-														);
-													},
-												}
-											: {}),
-										path: join(dataDirectory, "pi-driver"),
-									})
-								: await ClaudeRuntimeDriver.open({
-										...messagesConfiguration,
-										...(sessionScope &&
-										environment.AGENT_INFRA_CLAUDE_PROJECT_INSTRUCTIONS ===
-											"true"
-											? { deploymentInstructions: { scope: sessionScope } }
-											: {}),
-										browserCapability: verifiedBrowserCapability,
-										...(skillDirectory ? { skillDirectory } : {}),
-										...(standardConnectionClient
-											? { standardConnectionClient }
-											: {}),
-										...(dynamicConnectionClient
-											? { dynamicConnectionClient }
-											: {}),
-										modelOptions: messagesRuntimeOptions ?? [],
-										...(messagesConfiguration.schemaVersion === 4
-											? {
-													authorizeModelAction: authorizeExternalAction,
-													authorizeToolAction: authorizeExternalAction,
-												}
-											: {}),
-										path: join(dataDirectory, "claude-driver"),
-									})
-				: await FakeRuntimeDriver.open(join(dataDirectory, "fake-driver.json"));
+								}
+							: {
+									browserCapability: verifiedBrowserCapability,
+									authorizeToolAction: authorizeExternalAction,
+								}),
+						...(sdkTemplate === "opencode"
+							? {
+									workspaceScope: openCodeScope,
+									...(openCodeScope &&
+									environment.AGENT_INFRA_OPENCODE_PROJECT_INSTRUCTIONS ===
+										"true"
+										? { deploymentInstructions: { scope: openCodeScope } }
+										: {}),
+									skillDirectory,
+									executable: environment.AGENT_INFRA_OPENCODE_EXECUTABLE,
+								}
+							: {}),
+						...(sdkTemplate === "pi"
+							? {
+									deploymentSkillScope:
+										environment.AGENT_INFRA_RUNTIME_TEXT_ONLY === "true"
+											? undefined
+											: sessionScope,
+									skillDirectory,
+									standardConnectionClient,
+									dynamicConnectionClient,
+								}
+							: {}),
+					})
+				: await openNativeDriver();
 		let closingDriver: Promise<void> | undefined;
 		closeDriver = () => {
 			closingDriver ??= (async () => {

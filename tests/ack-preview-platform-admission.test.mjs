@@ -29,7 +29,7 @@ const render = (namespace) =>
 		{ encoding: "utf8" },
 	);
 
-for (const slot of ["p2", "p5"]) {
+for (const slot of ["p2", "p3", "p5"]) {
 	test(
 		"platform-owned Session Admission is tied to the " +
 			slot +
@@ -81,6 +81,7 @@ test("preview platform access checks only the installed contracts selected by th
 	for (const [id, session, operations, clusterReads] of [
 		["p2", false, false, false],
 		["p2", true, false, false],
+		["p3", true, false, false],
 		["p2", false, true, false],
 		["p2", false, true, true],
 		["p1", true, true, true],

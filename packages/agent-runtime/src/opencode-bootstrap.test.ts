@@ -19,11 +19,16 @@ import {
 	OPENCODE_NATIVE_PROVENANCE,
 	supportsProtectedOpenCodeMcpTransport,
 } from "./opencode-installation.js";
-import { openOpenCodePaseoRuntime } from "./opencode-paseo.js";
 import { createPaseoModelAuthorizer } from "./paseo-model-request.js";
 import * as native from "./paseo-native-session.js";
 import * as pod from "./paseo-pod.js";
+import { openPaseoRuntime } from "./paseo-runtime.js";
 import { SessionRuntimeDriver } from "./session-runtime-driver.js";
+
+vi.mock("./opencode-installation.js", async (importOriginal) => ({
+	...(await importOriginal<typeof import("./opencode-installation.js")>()),
+	verifyOpenCodeInstallation: vi.fn(async () => undefined),
+}));
 
 const option = {
 	modelOptionId: "primary",
@@ -218,7 +223,8 @@ it.each([true, false])(
 				},
 			}));
 		const closeBrowser = vi.fn(async () => {});
-		const driver = await openOpenCodePaseoRuntime(
+		const driver = await openPaseoRuntime(
+			"opencode",
 			options({
 				path: root,
 				authorizeModelAction: async () => ({
@@ -309,7 +315,8 @@ it("uses the first-request authorization when reopening an OpenCode companion", 
 	const transport = vi
 		.spyOn(messages, "openRuntimeMessagesTransport")
 		.mockRejectedValueOnce(boundary);
-	const driver = await openOpenCodePaseoRuntime(
+	const driver = await openPaseoRuntime(
+		"opencode",
 		options({
 			path: root,
 			authorizeInitialModelAction: initial,

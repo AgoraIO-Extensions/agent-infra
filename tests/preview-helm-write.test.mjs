@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { parseAllDocuments, stringify } from "yaml";
+import { readPlatformAgentAdmissionV1 } from "../deploy/ack/networkpolicy-enforcement.mjs";
 import { pack } from "../deploy/ack/preflight-results.ts";
 import { watchClaudePaseoSignerExit } from "../deploy/ack/preview-claude-paseo-withdrawal.ts";
 import { previewStepErrorCodes } from "../deploy/ack/preview-deploy.ts";
@@ -28,7 +29,7 @@ import { verifyPreviewWorkers } from "../deploy/ack/preview-verify.ts";
 import { workloadResourceConfigurationHashV1 } from "../packages/platform-core/src/workload-resource-configuration.ts";
 import {
 	networkPolicyDeploymentConfig,
-	previewPlatformAdmission,
+	previewAdmissionResponses,
 	workerConfigurationSource,
 	writeNetworkPolicyEvidence,
 } from "./support/networkpolicy-evidence.mjs";
@@ -162,7 +163,12 @@ function fixture(
 	const state = (event) => phase.push(event);
 	const io = {
 		verifyPreviewPlatformAccess(target) {
-			assert.deepEqual(target, { id, namespace, laneRoot: work });
+			assert.deepEqual(target, {
+				id,
+				namespace,
+				laneRoot: work,
+				namespaceUid: uid,
+			});
 			state("platform access");
 		},
 		renderPreviewChart({
@@ -1021,7 +1027,7 @@ test("pending Claude Paseo withdrawal resumes only the installed revision and se
 	assert.equal(pending.exit, record.exit);
 });
 
-for (const slot of ["p1", "p2"]) {
+for (const slot of ["p1", "p2", "p3"]) {
 	test(`${slot} external Agent ECI candidate and rollback clear the read-only gate before Helm upgrade`, async (t) => {
 		const f = fixture(t, slot, "fixture upgrade failure", undefined, "omitted");
 		const directory = mkdtempSync(join(tmpdir(), "preview-eci-gate-"));
@@ -1108,36 +1114,10 @@ for (const slot of ["p1", "p2"]) {
 		});
 		const installationId = "33333333-3333-4333-8333-333333333333";
 		const namespaceUid = "11111111-1111-4111-8111-111111111111";
-		if (slot === "p2")
-			evidence.responses[`namespace/${namespace}`] = {
-				kind: "Namespace",
-				apiVersion: "v1",
-				metadata: {
-					name: namespace,
-					uid: namespaceUid,
-					labels: {
-						"agent-infra.agora.io/environment": slot,
-						"agent-infra.agora.io/preview-status": "ready",
-						"agent-infra.agora.io/bootstrap-id": installationId,
-					},
-				},
-			};
-		for (const object of previewPlatformAdmission(namespace)) {
-			if (slot === "p2") {
-				object.metadata.annotations = {
-					"agent-infra.agora.io/p2-platform": slot,
-				};
-				if (object.kind.startsWith("Validating"))
-					Object.assign(object.metadata.annotations, {
-						"agent-infra.agora.io/namespace-uid": namespaceUid,
-						"agent-infra.agora.io/bootstrap-id": installationId,
-						"agent-infra.agora.io/agent-eci-plan": "a".repeat(64),
-					});
-			}
-			const resource =
-				object.kind.toLowerCase().replace(/policy$/u, "policie") + "s";
-			evidence.responses[`${resource}/${object.metadata.name}`] = object;
-		}
+		Object.assign(
+			evidence.responses,
+			previewAdmissionResponses(slot, namespaceUid, installationId),
+		);
 		const reads = join(directory, "reads.log");
 		writeFileSync(reads, "");
 		const bin = join(directory, "bin");
@@ -1153,7 +1133,9 @@ const i = args.indexOf("get");
 if (i < 0) process.exit(1);
 const key = args[i + 1] + "/" + args[i + 2];
 fs.appendFileSync(${JSON.stringify(reads)}, JSON.stringify([require("node:path").basename(process.env.ACK_RENDERED_MANIFEST_FILE), key]) + "\\n");
-const result = JSON.parse(fs.readFileSync(${JSON.stringify(responses)}, "utf8"))[key];
+const objects = JSON.parse(fs.readFileSync(${JSON.stringify(responses)}, "utf8"));
+const peer = require("node:path").basename(process.env.ACK_RENDERED_MANIFEST_FILE) === "atomic-peer.yaml";
+const result = (peer ? objects["peer/" + key] : undefined) ?? objects[key];
 if (result) process.stdout.write(JSON.stringify(result));
 else if (!args.includes("--ignore-not-found")) process.exit(1);
 `,
@@ -1199,7 +1181,7 @@ process.exitCode = result.status ?? 1;
 			"fixture",
 		);
 
-		const apply = (externalAgentAdmission = true) =>
+		const apply = (externalAgentAdmission = true, withEvidence = true) =>
 			f.run({
 				verifyPreviewPlatformAccess: () => externalAgentAdmission,
 				renderPreviewChart: ({ release }) => ({
@@ -1217,8 +1199,9 @@ process.exitCode = result.status ?? 1;
 							...args.env,
 							GITHUB_SHA: git("rev-parse", "HEAD").trim(),
 							PATH: `${bin}:${process.env.PATH}`,
-							AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE:
-								evidence.env.ACK_NETWORKPOLICY_EVIDENCE_FILE,
+							AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE: withEvidence
+								? evidence.env.ACK_NETWORKPOLICY_EVIDENCE_FILE
+								: undefined,
 							AGENT_INFRA_NETWORKPOLICY_ENFORCER_CONFIG_FILE: undefined,
 						},
 						helm([verb]) {
@@ -1247,7 +1230,71 @@ process.exitCode = result.status ?? 1;
 		assert.match(readFileSync(diagnostic, "utf8"), /AGENT_ADMISSION_UNPROVEN/);
 		assert(!f.phase.includes("upgrade workload"));
 		writeFileSync(responses, JSON.stringify(evidence.responses));
-		if (slot === "p2") {
+		if (slot === "p3") {
+			await assert.rejects(
+				() => apply(true, false),
+				/PREVIEW_NETWORKPOLICY_VALIDATION_FAILED/u,
+			);
+			assert.match(readFileSync(diagnostic, "utf8"), /EVIDENCE_REQUIRED/u);
+			// An old receipt without object identity must not authorize this installation.
+			const file = evidence.env.ACK_NETWORKPOLICY_EVIDENCE_FILE;
+			const recorded = JSON.parse(readFileSync(file, "utf8"));
+			await assert.rejects(apply, /PREVIEW_NETWORKPOLICY_VALIDATION_FAILED/u);
+			const admission = (manifest) =>
+				readPlatformAgentAdmissionV1(
+					manifest,
+					namespace,
+					([, kind, name]) =>
+						JSON.stringify(evidence.responses[kind + "/" + name]),
+					slot,
+				);
+			const wrongSlot = structuredClone(documents);
+			wrongSlot.find(
+				(doc) =>
+					doc.kind === "Deployment" &&
+					doc.metadata.name === "agent-infra-worker",
+			).metadata.namespace = "agent-infra-preview-p2";
+			assert.throws(
+				() => admission(wrongSlot.map((doc) => stringify(doc)).join("---\n")),
+				{
+					code: "RENDERED_MANIFEST_INVALID",
+				},
+			);
+			recorded.namespace.platformAgentAdmissionSha256 =
+				admission(candidate).installationSha256;
+			writeFileSync(file, JSON.stringify(recorded));
+			for (const mutate of [
+				(objects) => {
+					objects[binding].metadata.uid =
+						"77777777-7777-4777-8777-777777777777";
+				},
+				(objects) => {
+					objects[
+						`validatingadmissionpolicies/${namespace}-agent-workload-eci`
+					].metadata.annotations["agent-infra.agora.io/agent-eci-plan"] =
+						"b".repeat(64);
+				},
+				(objects) => {
+					objects["peer/" + binding] = structuredClone(objects[binding]);
+					objects["peer/" + binding].metadata.uid =
+						"88888888-8888-4888-8888-888888888888";
+				},
+			]) {
+				const changed = structuredClone(evidence.responses);
+				mutate(changed);
+				writeFileSync(responses, JSON.stringify(changed));
+				writeFileSync(diagnostic, "");
+				await assert.rejects(apply, /PREVIEW_NETWORKPOLICY_VALIDATION_FAILED/u);
+				assert.match(
+					readFileSync(diagnostic, "utf8"),
+					/AGENT_ADMISSION_UNPROVEN/u,
+				);
+			}
+			writeFileSync(responses, JSON.stringify(evidence.responses));
+			assert(!f.phase.includes("upgrade workload"));
+			assert(!f.phase.includes("pull secret"));
+		}
+		if (slot !== "p1") {
 			peer =
 				rollback +
 				"\n---\n" +

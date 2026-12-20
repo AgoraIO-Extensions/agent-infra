@@ -414,11 +414,12 @@ Helm revision。预览验收记录槽位、本仓库分支的 source SHA 与该�
 随后由部署负责人按现有网络探针流程采集该 UID 的新鲜证据，提供给正常 `deploy`。
 部署重新校验集群、namespace UID、证据有效期及适用的网络行为。证据缺失、过期或绑定不符时停止业务写入。
 
-p2 启用 Agent Workload ECI 时，私有 Helm 配置须显式声明 `agentWorkloadScheduling.manageAdmissionPolicy: false`。
-既有集群安装者按[预览准入供应](../../deploy/ack/PREVIEW-SESSION-ECI.md#p2-agent-workload-eci)供应
-`agent-infra-preview-p2-agent-workload-eci` 的验证 Policy 和 Binding。发布身份只读核对同一安装的外置归属和候选要求的完整定义，
-核对失败发生在数据库迁移和业务 Helm 写入前。已验证的数据库专用 revision 可作为原地升级的回滚目标。
-p1 沿用原安装者归属合同。p3–p5 和生产各自保留原准入合同。
+p2 或 p3 启用 Agent Workload ECI 时，私有 Helm 配置须显式声明 `agentWorkloadScheduling.manageAdmissionPolicy: false`，
+p3 还须显式声明 `agentWorkloadScheduling.compute: eci`。既有集群安装者按[预览准入供应](../../deploy/ack/PREVIEW-SESSION-ECI.md#p2-与-p3-agent-workload-eci)
+为明确选择的槽位独立供应 `agent-infra-preview-<slot>-agent-workload-eci` 的验证 Policy 和 Binding。
+发布身份只读核对同一安装的外置归属和候选要求的完整定义，核对失败在数据库迁移和业务 Helm 写入前停止。
+实际网络行为证据仍须独立核验。已验证的数据库专用 revision 可作为原地升级的回滚目标。
+p1 沿用原安装者归属合同。p4、p5 和生产各自保留原准入合同。
 
 已完成引导的槽位遇到失败首装并且 Helm 历史已为空时，维护者可在同一受保护 `deploy` 填写 `recovery_target`。
 该输入固定 namespace UID、原状态 Secret UID 和 resourceVersion，且不能与 `replace` 同用。
@@ -1002,7 +1003,8 @@ Apply 不重做执行器在 Plan 完成的第 3、5–7 项，按顺序执行：
 
 预览槽位的写入没有 Plan 与审批，按同一划分：写入 job 在创建 registry pull Secret、补测与 Helm 写入之前完成预检渲染
 及其中的镜像绑定、缓存组与内部 Registry 核对，补测后的正式渲染按正式清单门禁再核对一次。槽位初始化先于这次渲染，
-因为渲染绑定槽位的 namespace UID。
+因为渲染绑定槽位的 namespace UID。p2、p3 采用[§10.2](#102-现场-ac-签收与版本回归)的外置 Agent Workload ECI 准入时，
+安装者的独立计划先于槽位部署，部署执行器在引导和 Helm 写入前只读验证所选安装，不能代为供应或修复准入对象。
 
 `deploy` 的续做另有「部署后发布续做」的规则，与本节不同之处以它为准。
 

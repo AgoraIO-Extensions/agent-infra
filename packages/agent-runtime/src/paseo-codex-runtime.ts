@@ -9,12 +9,9 @@ import {
 	createPaseoModelAuthorizer,
 	paseoModelRequest,
 } from "./paseo-model-request.js";
-import { openPaseoNativeSession } from "./paseo-native-session.js";
-import { openPiPodDaemon, piPodPaths } from "./paseo-pod.js";
-import type { PaseoTransport } from "./paseo-transport.js";
+import type { PaseoDriverProfile } from "./paseo-session-runtime.js";
 import { piDeploymentFiles } from "./pi-tools.js";
 import { openPublishedDeploymentSkills } from "./published-deployment-skills.js";
-import { SessionRuntimeDriver } from "./session-runtime-driver.js";
 import type { RuntimeFilesystemSkillDirectoryV1 } from "./skill-hub-directory.js";
 
 export interface PaseoCodexRuntimeOption {
@@ -30,7 +27,7 @@ export interface PaseoCodexRuntimeOptions {
 	readonly deploymentSkillScope?: string;
 	readonly skillDirectory?: RuntimeFilesystemSkillDirectoryV1;
 	readonly authorizeInitialModelAction?: RuntimeExternalActionAuthorizer;
-	readonly authorizeModelAction: RuntimeExternalActionAuthorizer;
+	readonly authorizeModelAction?: RuntimeExternalActionAuthorizer;
 	readonly path: string;
 	readonly configVersion: string;
 	readonly defaultModelOptionId: string;
@@ -39,17 +36,19 @@ export interface PaseoCodexRuntimeOptions {
 }
 
 /** One Session Pod owns the SDK daemon; only its loopback proxy receives execution credentials. */
-export async function openPaseoCodexRuntime(options: PaseoCodexRuntimeOptions) {
+export function configurePaseoCodex(
+	options: PaseoCodexRuntimeOptions,
+): PaseoDriverProfile {
+	const authorizeAction = options.authorizeModelAction;
 	if (
-		!options.authorizeModelAction ||
+		!authorizeAction ||
 		options.modelOptions.some(
 			(option) => option.authentication !== "bearer" || "credential" in option,
 		)
 	)
 		throw new Error("RUNTIME_CONFIGURATION_INVALID");
-	return SessionRuntimeDriver.open({
+	return {
 		path: options.path,
-		workspaceRoot: piPodPaths.workspaces,
 		configVersion: options.configVersion,
 		defaultModelOptionId: options.defaultModelOptionId,
 		defaultReasoningLevel: options.defaultReasoningLevel,
@@ -58,10 +57,6 @@ export async function openPaseoCodexRuntime(options: PaseoCodexRuntimeOptions) {
 			nativeModelId: option.model,
 			reasoningLevels: option.reasoningLevels,
 		})),
-		supportsAttachments: true,
-		workspaceAttachments: true,
-		supportsResultFiles: true,
-		sandboxReferences: true,
 		supportsInput: (input) => {
 			const text = "text" in input ? input.text : "";
 			return (
@@ -71,18 +66,7 @@ export async function openPaseoCodexRuntime(options: PaseoCodexRuntimeOptions) {
 		},
 		cursorPrefix: "codex",
 		nativeCommandSourceVersion: "0.153.0",
-		paseoCommandDiscovery: true,
-		// The companion retires the original process tree when the Host pipe closes.
-		retireSession: async () => {},
-		completionStatus: (reason) =>
-			reason === "stop"
-				? "completed"
-				: reason === "aborted"
-					? "cancelled"
-					: reason === "error"
-						? "failed"
-						: "unknown",
-		openSession: async (session) => {
+		prepareSession: async (session, startup) => {
 			let submission: { session: typeof session } | undefined;
 			const option = options.modelOptions.find(
 				(value) => value.modelOptionId === session.selection.modelOptionId,
@@ -92,27 +76,15 @@ export async function openPaseoCodexRuntime(options: PaseoCodexRuntimeOptions) {
 			await mkdir(session.directory, { recursive: true, mode: 0o700 });
 			if ((await realpath(session.directory)) !== session.directory)
 				throw new Error("RUNTIME_CONFIGURATION_INVALID");
-			let confirmed = false;
-			const modelUnknown = Promise.withResolvers<void>();
-			let markingUnknown: Promise<void> | undefined;
-			const markUnknown = (source: typeof session) =>
-				(markingUnknown ??= source.markUnknown?.() ?? Promise.resolve());
 			const authorize = createPaseoModelAuthorizer(
 				options.authorizeInitialModelAction,
-				options.authorizeModelAction,
+				authorizeAction,
 			);
 			const openRequest = (source: typeof session) =>
-				paseoModelRequest(
-					source,
-					authorize,
-					() => {
-						confirmed = true;
-					},
-					async () => {
-						modelUnknown.resolve();
-						await markUnknown(source);
-					},
+				paseoModelRequest(source, authorize, startup.confirmModelTurn, () =>
+					startup.loseModelStream(source),
 				);
+
 			const model = option.model;
 			const proxy = await openCodexModelTransport(
 				[
@@ -135,17 +107,16 @@ export async function openPaseoCodexRuntime(options: PaseoCodexRuntimeOptions) {
 								throw new Error("RUNTIME_AUTHORIZATION_DENIED");
 						};
 						signal.throwIfAborted();
-						confirmed = false;
+						startup.clearModelConfirmation();
 						await source.admit();
 						assertSubmitted();
-						if (!transport)
+						if (!startup.transport)
 							throw new Error("RUNTIME_NATIVE_SESSION_UNAVAILABLE");
 						try {
-							await transport.bindCodexModelThread(context.threadId);
+							await startup.transport.bindCodexModelThread(context.threadId);
 						} catch (error) {
 							assertSubmitted();
-							modelUnknown.resolve();
-							await markUnknown(source);
+							await startup.loseModelStream(source);
 							throw error;
 						}
 						assertSubmitted();
@@ -197,44 +168,35 @@ export async function openPaseoCodexRuntime(options: PaseoCodexRuntimeOptions) {
 					},
 				},
 			);
+			startup.onClose(async () => {
+				submission = undefined;
+				await proxy.close();
+			});
 			const access = proxy.modelAccessFor(
 				createHash("sha256").update(session.runtimeSessionRef).digest("hex"),
 			);
-			let daemon: Awaited<ReturnType<typeof openPiPodDaemon>> | undefined;
-			let transport: PaseoTransport | undefined;
-			const close = async () => {
-				submission = undefined;
-				try {
-					await proxy.close();
-				} finally {
-					try {
-						await transport?.close();
-					} finally {
-						await daemon?.close();
-					}
-				}
-			};
-			try {
-				const reference = session.connectionReference;
-				const selected =
-					options.deploymentSkillScope && reference && !options.textOnly
-						? await openPublishedDeploymentSkills({
-								root: piDeploymentFiles,
-								scope: options.deploymentSkillScope,
-								sessionScope: `${reference.agentId}:${reference.conversationId}`,
-								hub: options.skillDirectory,
-								// System entries shipped by the pinned Codex 0.153.0 binary (skills/list).
-								bundledNames: [
-									"imagegen",
-									"openai-docs",
-									"plugin-creator",
-									"review-agent",
-									"skill-creator",
-									"skill-installer",
-								],
-							})
-						: undefined;
-				daemon = await openPiPodDaemon({
+			const reference = session.connectionReference;
+			const selected =
+				options.deploymentSkillScope && reference && !options.textOnly
+					? await openPublishedDeploymentSkills({
+							root: piDeploymentFiles,
+							scope: options.deploymentSkillScope,
+							sessionScope: `${reference.agentId}:${reference.conversationId}`,
+							hub: options.skillDirectory,
+							// System entries shipped by the pinned Codex 0.153.0 binary (skills/list).
+							bundledNames: [
+								"imagegen",
+								"openai-docs",
+								"plugin-creator",
+								"review-agent",
+								"skill-creator",
+								"skill-installer",
+							],
+						})
+					: undefined;
+			return {
+				model,
+				permit: {
 					...(selected &&
 					(selected.entries.length || selected.conflictingNames.length)
 						? {
@@ -245,38 +207,16 @@ export async function openPaseoCodexRuntime(options: PaseoCodexRuntimeOptions) {
 							}
 						: {}),
 					textOnly: options.textOnly,
-					sessionRef: session.runtimeSessionRef,
 					model,
-					effort: session.selection.reasoningLevel,
 					levels: option.reasoningLevels,
 					endpoint: access.endpoint,
 					proxyToken: access.credential,
-				});
-				const { PaseoTransport } = await import("./paseo-transport.js");
-				transport = new PaseoTransport({
-					socketPath: daemon.socketPath,
-					password: daemon.password,
-					template: "codex",
-					codexThread: session.codexThread,
-					model,
-					cwd: session.cwd,
-					thinkingOptionId: session.selection.reasoningLevel,
-				});
-				return await openPaseoNativeSession({
-					session: { ...session, markUnknown: () => markUnknown(session) },
-					model,
-					transport,
-					close,
-					exited: daemon.exited,
-					turnInterrupted: modelUnknown.promise,
-					hasConfirmedModelTurn: () => confirmed,
+				},
+				nativeOptions: (transport) => ({
 					...(session.executionId
 						? {
 								prepareSelection: () =>
-									transport?.selectAgent(session.runtimeSessionRef) ??
-									Promise.reject(
-										new Error("RUNTIME_NATIVE_SESSION_UNAVAILABLE"),
-									),
+									transport.selectAgent(session.runtimeSessionRef),
 							}
 						: {}),
 					assertModelIdle: proxy.assertSessionIdle,
@@ -284,17 +224,13 @@ export async function openPaseoCodexRuntime(options: PaseoCodexRuntimeOptions) {
 						proxy.assertSessionIdle();
 						const original = { session: next };
 						submission = original;
-						confirmed = false;
-						markingUnknown = undefined;
+						startup.resetModelTurn();
 						return () => {
 							if (submission === original) submission = undefined;
 						};
 					},
-				});
-			} catch (error) {
-				await close().catch(() => {});
-				throw error;
-			}
+				}),
+			};
 		},
-	});
+	};
 }

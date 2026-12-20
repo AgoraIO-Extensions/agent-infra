@@ -90,7 +90,9 @@ export function parseNetworkPolicyEvidence(value: unknown) {
 	);
 	text(evidence.cluster.kubeSystemNamespaceUid, uidPattern, "EVIDENCE_INVALID");
 	text(evidence.cluster.clusterId, /^[A-Za-z0-9-]{1,64}$/, "EVIDENCE_INVALID");
-	record(evidence.namespace, ["name", "uid"], "EVIDENCE_INVALID");
+	const p3 = evidence.namespace?.name === "agent-infra-preview-p3";
+	record(evidence.namespace, ["name", "uid", ...(p3 ? ["platformAgentAdmissionSha256"] : [])], "EVIDENCE_INVALID");
+	if (p3) text(evidence.namespace.platformAgentAdmissionSha256, hex64, "EVIDENCE_INVALID");
 	text(
 		evidence.namespace.name,
 		/^[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?$/,
