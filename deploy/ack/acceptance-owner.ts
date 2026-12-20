@@ -1,4 +1,5 @@
 import { isIP } from "node:net";
+import { createAcceptanceHttpTransport } from "./acceptance-http.ts";
 import type { AcceptanceCancellation } from "./acceptance-lifecycle.ts";
 import type { AcceptanceEventConnect } from "./acceptance-session-stream.ts";
 import { browserSession, oidcAcceptanceTransport, signInEmployee } from "./oidc-acceptance.ts";
@@ -8,6 +9,8 @@ type BrowserInputs = Pick<Parameters<typeof signInEmployee>[0], "chromium" | "br
 type CompatibilityOwner = Readonly<{ name: "owner"; userId: string; cookie: string; raw: string }>;
 type Owner = CompatibilityOwner | Employee;
 type Login = { mode: "compatibility"; user: CompatibilityOwner } | { mode: "oidc"; user: Employee };
+type BindingLogin = Readonly<{ mode: "compatibility-binding"; binding: object }>;
+type BindingRun = { origin: string; cancellation: AcceptanceCancellation };
 type Headers = Readonly<Record<PropertyKey, unknown>>;
 type Method = "GET" | "HEAD" | "POST" | "PUT" | "DELETE";
 type Options = { headers: Headers; body?: object; raw?: Uint8Array; signal?: AbortSignal; timeoutMs?: number };
@@ -16,10 +19,17 @@ type Request = (method: Method, path: string, options: Options) => Promise<Respo
 type EventOptions = { method: "GET"; lastEventId?: string };
 type OpenEvents<User> = (user: User, path: string, options: EventOptions, receive: Parameters<AcceptanceEventConnect>[1]) => ReturnType<AcceptanceEventConnect>;
 type NativeTransport = { request: Request; releaseRequest: Request; openEvents: OpenEvents<CompatibilityOwner> };
-type LoginOptions = { origin: string; boundOwnerId?: string } & (
-	{ mode: "compatibility"; account?: { username: string; password: string }; http: NativeTransport } |
+type CompatibilityOptions = { mode: "compatibility"; account?: { username: string; password: string } } &
+	({ http: NativeTransport } | { bindIdentities: true; stopAgents?: false; http?: NativeTransport });
+type LoginOptions = { origin: string; boundOwnerId?: string; bindIdentities?: boolean; stopAgents?: boolean } & (
+	CompatibilityOptions |
 	({ mode: "oidc"; resolveHost: () => Promise<readonly string[]> } & BrowserInputs)
 );
+
+type OrdinaryOptions = LoginOptions & ({ mode: "oidc" } | { bindIdentities?: false } | { stopAgents: true });
+type OwnerAdapter<Result> = Omit<ReturnType<typeof ownerAdapter>, "loginOwner"> & {
+	loginOwner(cancellation: AcceptanceCancellation): Promise<Result>;
+};
 
 const originError = "ACCEPTANCE_ORIGIN_INVALID";
 const cancelled = "ACCEPTANCE_CANCELLED";
@@ -50,9 +60,8 @@ function compatibilityOwner(expectedId: string, raw: string, cookie: string): Co
 	})) as CompatibilityOwner;
 }
 
-async function compatibilityLogin(origin: string, expectedId: string, mode: Extract<LoginOptions, { mode: "compatibility" }>,
+async function compatibilityLogin(origin: string, account: CompatibilityOptions["account"], http: NativeTransport,
 	cancellation: AcceptanceCancellation) {
-	const { account, http } = mode;
 	if (typeof account?.username !== "string" || !account.username || typeof account.password !== "string" || !account.password)
 		throw new Error(accountError);
 	let response: Response;
@@ -83,35 +92,56 @@ async function compatibilityLogin(origin: string, expectedId: string, mode: Extr
 	requireActive(cancellation.signal);
 	const verifiedId = (checked?.json as { user?: { userId?: unknown } } | undefined)?.user?.userId;
 	if (checked?.status !== 200 || typeof verifiedId !== "string" || !ownerId.test(verifiedId)) throw new Error(sessionError);
-	if (verifiedId !== expectedId) throw new Error(identityError);
 	return compatibilityOwner(verifiedId, raw, cookie);
 }
 
 /** Adapt the preselected Owner login and keep its verified request channel for the current run. */
+export function createAcceptanceOwner(selection: OrdinaryOptions): OwnerAdapter<Login>;
+export function createAcceptanceOwner(selection: LoginOptions): OwnerAdapter<Login | BindingLogin>;
 export function createAcceptanceOwner(selection: LoginOptions) {
+	return ownerAdapter(selection);
+}
+
+function ownerAdapter(selection: LoginOptions) {
 	const config = { ...selection };
 	const { origin, boundOwnerId, mode } = config;
 	const selected = URL.parse(origin);
 	if (!selected || selected.protocol !== "https:" || origin !== selected.origin) throw new Error(originError);
 	if (mode !== "compatibility" && mode !== "oidc") throw new Error(ownerError);
+	const { bindIdentities, stopAgents } = config;
+	if ((bindIdentities !== undefined && typeof bindIdentities !== "boolean") ||
+		(stopAgents !== undefined && typeof stopAgents !== "boolean")) throw new Error(ownerError);
+	const bindingSelected = mode === "compatibility" && bindIdentities === true && stopAgents !== true;
+	// A binding grant must come from the actual selected HTTPS origin, even when a caller provides a different transport.
+	const http = config.mode === "compatibility"
+		? (bindingSelected ? createAcceptanceHttpTransport(origin) : config.http)
+		: undefined;
 	const oidcRelease = mode === "oidc" ? oidcAcceptanceTransport(origin) : undefined;
 	let login: Login | undefined;
 	let active: AcceptanceCancellation | undefined;
+	let pendingBinding: { binding: object; userId: string } | undefined;
 
-	async function loginOwner(cancellation: AcceptanceCancellation): Promise<Login> {
+	async function loginOwner(cancellation: AcceptanceCancellation): Promise<Login | BindingLogin> {
 		requireActive(cancellation.signal);
-		if (active || typeof boundOwnerId !== "string" || !ownerId.test(boundOwnerId)) throw new Error(ownerError);
+		const boundId = typeof boundOwnerId === "string" && ownerId.test(boundOwnerId) ? boundOwnerId : undefined;
+		if (active || (!boundId && !(bindingSelected && boundOwnerId === undefined))) throw new Error(ownerError);
 		// Keep the attempt single-use even when an already-dispatched login has an unknown outcome.
 		active = cancellation;
 		if (config.mode === "compatibility") {
-			const user = await compatibilityLogin(origin, boundOwnerId, config, cancellation);
-			return login = Object.freeze({ mode: "compatibility", user });
+			if (!http) throw new Error(ownerError);
+			const user = await compatibilityLogin(origin, config.account, http, cancellation);
+			requireActive(cancellation.signal);
+			if (user.userId === boundId) return login = Object.freeze({ mode: "compatibility", user });
+			if (!bindingSelected) throw new Error(identityError);
+			const binding = Object.freeze({});
+			pendingBinding = { binding, userId: user.userId };
+			return Object.freeze({ mode: "compatibility-binding", binding });
 		}
 		try {
 			const [address] = await cancellation.untilCancelled(config.resolveHost);
 			if (!address || !isIP(address)) throw new Error(oidcError);
 			const user = await cancellation.untilCancelled(() => signInEmployee({
-				origin, name: "owner", expectedUserId: boundOwnerId, address, chromium: config.chromium,
+				origin, name: "owner", expectedUserId: boundId!, address, chromium: config.chromium,
 				browsers: config.browsers, desktop: config.desktop, signal: cancellation.signal,
 			}));
 			requireActive(cancellation.signal);
@@ -121,6 +151,15 @@ export function createAcceptanceOwner(selection: LoginOptions) {
 			requireActive(cancellation.signal);
 			throw new Error(oidcError);
 		}
+	}
+
+	function consumeCompatibilityBinding(binding: unknown, run: BindingRun) {
+		if (!active || run?.origin !== origin || run.cancellation !== active) throw new Error(ownerError);
+		requireActive(active.signal);
+		if (!pendingBinding || pendingBinding.binding !== binding) throw new Error(ownerError);
+		const { userId } = pendingBinding;
+		pendingBinding = undefined;
+		return userId;
 	}
 
 	function authenticatedHeaders(user: Owner): Headers {
@@ -139,7 +178,7 @@ export function createAcceptanceOwner(selection: LoginOptions) {
 		try {
 			const request = (): Promise<Response> => config.mode === "oidc"
 				? (release ? oidcRelease! : oidcAcceptanceTransport(origin, active)).request(method, path, options)
-				: (release ? config.http.releaseRequest(method, path, options) : config.http.request(method, path, options));
+				: (release ? http!.releaseRequest(method, path, options) : http!.request(method, path, options));
 			return !release && active && (method === "GET" || method === "HEAD") ? await active.untilCancelled(request) : await request();
 		} catch {
 			if (!release) requireActive(active?.signal);
@@ -153,13 +192,12 @@ export function createAcceptanceOwner(selection: LoginOptions) {
 		if (!login || login.user !== user || options.method !== "GET") throw new Error(ownerError);
 		try {
 			if (login.mode === "oidc") return oidcAcceptanceTransport(origin, active).openEvents(login.user, path, options, receive);
-			if (config.mode === "compatibility") return config.http.openEvents(login.user, path, options, receive);
-			throw new Error(requestError);
+			return http!.openEvents(login.user, path, options, receive);
 		} catch { throw new Error(requestError); }
 	};
 
 	return {
-		loginOwner, authenticatedHeaders, openEvents,
+		loginOwner, consumeCompatibilityBinding, authenticatedHeaders, openEvents,
 		ownedHeaders: (user: Owner) => ({ ...authenticatedHeaders(user), origin }),
 		request: (method: Method, path: string, options: Options) => send(false, method, path, options),
 		releaseRequest: (method: Method, path: string, options: Options) => send(true, method, path, options),
