@@ -41,10 +41,12 @@ import { renderAckChart } from "./support/ack-chart.ts";
 import {
 	networkPolicyDeploymentConfig,
 	platformSessionAdmission,
+	previewAdmissionResponses,
 	renderedEnforcementManifest,
 	workerConfigurationInputs,
 	workerConfigurationSource,
 	workerPodLabels,
+	writeNetworkPolicyEvidence,
 } from "./support/networkpolicy-evidence.mjs";
 import {
 	cluster,
@@ -757,6 +759,102 @@ process.stdout.write(JSON.stringify(object ?? { items: process.argv.includes("no
 		{ encoding: "utf8", env: { ...env, NP_PROBE_IMAGE: "node:24" } },
 	);
 	assert.equal(JSON.parse(unpinned.stderr).code, "PROBE_IMAGE_NOT_PINNED");
+});
+
+test("p3 probe verifies the selected Agent pair and pins its installation across render and assemble", async (t) => {
+	const namespace = "agent-infra-preview-p3";
+	const namespaceUid = "11111111-1111-4111-8111-111111111111";
+	const installationId = "33333333-3333-4333-8333-333333333333";
+	const directory = await mkdtemp(join(tmpdir(), "np-p3-probe-"));
+	t.after(() => rm(directory, { recursive: true, force: true }));
+	const fixture = await writeNetworkPolicyEvidence(directory, {
+		namespace,
+		namespaceUid,
+		kubeSystemNamespaceUid: "22222222-2222-4222-8222-222222222222",
+	});
+	const manifest = parseAllDocuments(fixture.rendered)
+		.map((doc) => doc.toJS())
+		.filter((item) => !item.kind.includes("AdmissionPolicy"))
+		.map((item) => stringify(item))
+		.join("---\n");
+	const rendered = join(directory, "rendered.yaml");
+	await writeFile(rendered, manifest);
+	const responses = join(directory, "responses.json");
+	const setInstallation = async (id) =>
+		writeFile(
+			responses,
+			JSON.stringify({
+				...fixture.responses,
+				...previewAdmissionResponses("p3", namespaceUid, id),
+				"nodes/-o": { items: [virtualNode(nodeNames[0], 1), ecsNode] },
+			}),
+		);
+	await setInstallation(installationId);
+	const kubectl = join(directory, "kubectl.cjs");
+	await writeFile(
+		kubectl,
+		`#!${process.execPath}
+const args = process.argv.slice(2);
+const i = args.indexOf("get");
+if (i < 0) process.exit(1);
+const objects = JSON.parse(require("node:fs").readFileSync(${JSON.stringify(responses)}, "utf8"));
+const object = objects[args[i + 1] + "/" + args[i + 2]];
+if (object) process.stdout.write(JSON.stringify(object));
+else if (!args.includes("--ignore-not-found")) process.exit(1);
+`,
+		{ mode: 0o700 },
+	);
+	const dir = join(directory, "out");
+	const run = (command, slot, target = namespace) =>
+		spawnSync(
+			process.execPath,
+			[
+				join(import.meta.dirname, "../deploy/ack/networkpolicy-probe.mjs"),
+				command,
+				"--dir",
+				dir,
+				"--run-id",
+				"abc123",
+			],
+			{
+				encoding: "utf8",
+				env: {
+					...process.env,
+					ACK_NAMESPACE: target,
+					ACK_PREVIEW_EXTERNAL_AGENT_ADMISSION: slot,
+					ACK_BOOTSTRAP_INPUTS_FILE: fixture.env.ACK_BOOTSTRAP_INPUTS_FILE,
+					ACK_RENDERED_MANIFEST_FILE: rendered,
+					KUBECTL_BIN: kubectl,
+					NP_PROBE_IMAGE: image,
+				},
+			},
+		);
+	for (const [slot, target] of [
+		["p4", "agent-infra-preview-p4"],
+		["p5", "agent-infra-preview-p5"],
+		["p3", "agent-infra"],
+		["p3", "agent-infra-preview-p2"],
+		[undefined],
+		["p2"],
+		["p4"],
+		["p3 "],
+	]) {
+		const rejected = run("render", slot, target);
+		assert.equal(rejected.status, 2, rejected.stdout);
+		assert.equal(JSON.parse(rejected.stderr).code, "AGENT_ADMISSION_UNPROVEN");
+	}
+	const prepared = run("render", "p3");
+	assert.equal(prepared.status, 0, prepared.stderr);
+	assert.equal(JSON.parse(prepared.stdout).files, 5);
+	await setInstallation("44444444-4444-4444-8444-444444444444");
+	for (const command of ["probe", "assemble"]) {
+		const rejected = run(command, "p3");
+		assert.equal(rejected.status, 2);
+		assert.equal(
+			JSON.parse(rejected.stderr).code,
+			"INPUTS_CHANGED_SINCE_RENDER",
+		);
+	}
 });
 
 async function atomicProbeCliFixture(t, namespace, databaseOnly = false) {

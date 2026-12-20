@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { copyFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { p2AgentAdmissionTarget, p2OwnsAgentAdmission } from "./preview-agent-admission.ts";
+import { agentAdmissionDefaults, agentAdmissionTarget, isAgentAdmissionSlot, ownsAgentAdmission } from "./preview-agent-admission.ts";
 import { readPreviewInput } from "./preview-render-values.ts";
 import { previewNamespace, type PreviewSlot } from "./preview-slot.ts";
 
@@ -41,7 +41,7 @@ function contents(object: PlatformObject) {
 }
 
 export async function verifyPreviewPlatformAccess(
-	target: { id: PreviewSlot; namespace: string; laneRoot: string },
+	target: { id: PreviewSlot; namespace: string; laneRoot: string; namespaceUid?: string },
 	chart: string,
 	work: string,
 	env: NodeJS.ProcessEnv,
@@ -50,7 +50,7 @@ export async function verifyPreviewPlatformAccess(
 	const { id, namespace, laneRoot } = target;
 	const operationsName = namespace + "-operations";
 	const agentAdmissionName = namespace + "-agent-workload-eci";
-	const externalSlot = id === "p1" || id === "p2";
+	const externalSlot = id === "p1" || isAgentAdmissionSlot(id);
 	if (externalSlot) assert(namespace === previewNamespace(id), "PREVIEW_PLATFORM_TEMPLATE_INVALID");
 	const expected = new Map([
 		["MutatingAdmissionPolicy", namespace + "-session-eci"],
@@ -80,9 +80,10 @@ data:
   manageAdmissionPolicy: {{ .Values.agentWorkloadScheduling.manageAdmissionPolicy | toJson | quote }}
 `);
 		}
+		const defaults = agentAdmissionDefaults(id, projection);
 		const render = (renderClusterRoles: boolean): PlatformObject[] => {
 			const rendered = execFileSync("helm", [
-				"template", "agent-infra", projection, "-n", namespace, "--kube-version", "1.36.0",
+				"template", "agent-infra", projection, "-n", namespace, "--kube-version", "1.36.0", ...defaults,
 				"-f", join(laneRoot, `values-${id}.yaml`), "-f", join(laneRoot, `values-generic-chart-${id}.yaml`),
 				"-f", join(laneRoot, "environments", id, "certificate.json"),
 				"--set", "sessionRuntimeScheduling.manageAdmissionPolicy=true",
@@ -99,7 +100,7 @@ data:
 				object.kind === "ConfigMap" && object.metadata?.name === "preview-agent-admission-ownership");
 			assert(typeof ownership?.data?.manageAdmissionPolicy === "string", "PREVIEW_PLATFORM_TEMPLATE_INVALID");
 			externalAgentAdmission = ownership.data.manageAdmissionPolicy === "false";
-			if (id === "p2") {
+			if (isAgentAdmissionSlot(id)) {
 				assert(ownership.data.enabled === "true" || ownership.data.enabled === "false", "PREVIEW_PLATFORM_TEMPLATE_INVALID");
 				assert(externalAgentAdmission === (ownership.data.enabled === "true") &&
 					(!externalAgentAdmission || ownership.data.compute === '"eci"'), "PREVIEW_PLATFORM_AGENT_OWNERSHIP_INVALID");
@@ -134,8 +135,15 @@ data:
 	} finally {
 		rmSync(projection, { recursive: true, force: true });
 	}
-	const agentTarget = externalAgentAdmission && id === "p2"
-		? p2AgentAdmissionTarget(kube, "PREVIEW_PLATFORM_ACCESS_INVALID") : undefined;
+	const agentTarget = externalAgentAdmission && isAgentAdmissionSlot(id)
+		? agentAdmissionTarget(id, kube, "PREVIEW_PLATFORM_ACCESS_INVALID") : undefined;
+	if (agentTarget?.slot === "p3") {
+		const secrets = join(realpathSync(laneRoot), ".secrets", id);
+		const installed = JSON.parse((await readPreviewInput(secrets, "material/installation.json")).toString("utf8"));
+		assert(installed?.schemaVersion === 1 && installed.environment === id && installed.namespace === namespace &&
+			installed.installationId === agentTarget.installationId && target.namespaceUid === agentTarget.namespaceUid &&
+			(installed.namespaceUid === undefined || installed.namespaceUid === agentTarget.namespaceUid), "PREVIEW_PLATFORM_ACCESS_INVALID");
+	}
 	const resources = objects.filter(object => expected.has(object.kind));
 	const kinds = new Set(resources.map(object => object.kind));
 	assert(resources.length === kinds.size &&
@@ -159,7 +167,7 @@ data:
 			assert(live?.apiVersion === object.apiVersion &&
 				live.metadata?.annotations?.["meta.helm.sh/release-name"] === undefined &&
 				live.metadata?.annotations?.["meta.helm.sh/release-namespace"] === undefined &&
-				(!agentTarget || p2OwnsAgentAdmission(live.metadata, agentTarget)), "PREVIEW_PLATFORM_ACCESS_INVALID");
+				(!agentTarget || ownsAgentAdmission(live.metadata, agentTarget)), "PREVIEW_PLATFORM_ACCESS_INVALID");
 		}
 		assert(live?.kind === object.kind && live.metadata?.name === object.metadata.name &&
 			!live.metadata.namespace && !live.metadata.deletionTimestamp &&

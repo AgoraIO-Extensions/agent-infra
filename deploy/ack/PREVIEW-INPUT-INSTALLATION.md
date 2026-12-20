@@ -117,8 +117,8 @@ DaemonSet、CronJob 和 ReplicationController 的 `list`。已预装的 deployer
 `Deploy preview` 的 `prepare-namespace` 读取真实工作负载 namespace UID，再按候选计划供应
 Session ECI、网络证据和业务材料。迁移的离线验证覆盖计划、条件写入、准入对象回读和具名读取。原发布 Agent 执行现场 plan、apply、readback 与授权核对，
 并将实际安装证据与候选部署回执关联到实际发布 Issue。
-p2 启用 Agent Workload ECI 时，另由原安装者沿[有限准入入口](PREVIEW-SESSION-ECI.md#p2-agent-workload-eci)
-供应该槽位的验证策略和绑定。所选 p2 writer 沿用现有具名读取规则。
+p2 或 p3 启用 Agent Workload ECI 时，另由原安装者沿[有限准入入口](PREVIEW-SESSION-ECI.md#p2-与-p3-agent-workload-eci)
+供应该槽位的验证策略和绑定。所选槽位的 writer 沿用现有具名读取规则。
 
 ## 空历史失败首装恢复
 

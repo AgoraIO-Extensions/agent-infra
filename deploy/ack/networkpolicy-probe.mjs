@@ -35,10 +35,12 @@ import {
 	matchesComputeLabelsV1,
 	maxEvidenceAgeMs,
 	placementSelectorSha256V1,
+	readPlatformAgentAdmissionV1,
 	readPlatformSessionAdmissionV1,
 	readProductionProbeWorkerSourceV1,
 	renderedWorkloadPlacementV1,
 	validateNetworkPolicyEnforcementV1,
+	verifyAgentAdmissionSlot,
 	verifyRolloutWorkerRenderersV1,
 } from "./networkpolicy-enforcement.mjs";
 
@@ -326,6 +328,7 @@ export function probePlanV1({
 	workerConfigurationSha256,
 	renderedManifest,
 	platformSessionAdmission,
+	platformAgentAdmissionSha256,
 	atomicPeer,
 	nodes,
 	controllers = [],
@@ -401,6 +404,7 @@ export function probePlanV1({
 			workerConfigurationSha256,
 			renderedManifestSha256: sha256(renderedManifest),
 			...(platformSessionAdmissionSha256 && { platformSessionAdmissionSha256 }),
+			...(platformAgentAdmissionSha256 && { platformAgentAdmissionSha256 }),
 			...(atomicPeer && { atomicPeerManifestSha256: atomicPeer.renderedManifestSha256 }),
 			createdAt: new Date(now).toISOString(),
 			nodes: plans.map((plan) => plan.entry),
@@ -913,6 +917,10 @@ function option(argv, name) {
 	return index === -1 ? undefined : argv[index + 1];
 }
 
+function checksAgentAdmission(namespace) {
+	return verifyAgentAdmissionSlot(namespace, process.env.ACK_PREVIEW_EXTERNAL_AGENT_ADMISSION) === "p3";
+}
+
 async function inputs(namespace, kubectl, command) {
 	const rendered = process.env.ACK_RENDERED_MANIFEST_FILE;
 	if (!rendered) fail("RENDERED_MANIFEST_REQUIRED");
@@ -925,9 +933,21 @@ async function inputs(namespace, kubectl, command) {
 	} catch {
 		fail("RENDERED_MANIFEST_REQUIRED");
 	}
+	let platformAgentAdmissionSha256;
+	if (checksAgentAdmission(namespace)) {
+		const slot = process.env.ACK_PREVIEW_EXTERNAL_AGENT_ADMISSION;
+		const agent = readPlatformAgentAdmissionV1(renderedManifest, namespace, kubectl, slot);
+		if (!agent?.installationSha256) fail("AGENT_ADMISSION_UNPROVEN");
+		platformAgentAdmissionSha256 = agent.installationSha256;
+		if (command === "probe") return { renderedManifest, platformAgentAdmissionSha256 };
+	}
 	const platformSessionAdmission = readPlatformSessionAdmissionV1(renderedManifest, namespace, kubectl);
 	const target = renderedWorkloadPlacementV1(renderedManifest, namespace, platformSessionAdmission);
 	const atomicPeer = atomicRolloutPeerV1(peerManifest, namespace, kubectl);
+	if (platformAgentAdmissionSha256 && atomicPeer?.worker) {
+		const peer = readPlatformAgentAdmissionV1(peerManifest, namespace, kubectl, process.env.ACK_PREVIEW_EXTERNAL_AGENT_ADMISSION);
+		if (peer?.installationSha256 !== platformAgentAdmissionSha256) fail("AGENT_ADMISSION_UNPROVEN");
+	}
 	const workerSource = readProductionProbeWorkerSourceV1(namespace, target, atomicPeer, command);
 	const derived = await deriveNetworkPolicyDeploymentConfigV1({
 		bootstrapInputsFile: process.env.ACK_BOOTSTRAP_INPUTS_FILE,
@@ -937,7 +957,7 @@ async function inputs(namespace, kubectl, command) {
 		publicationCompanionForImage: workerSource?.publicationCompanionForImage,
 	});
 	return {
-		...derived, renderedManifest, platformSessionAdmission, workerSource, peerManifest, atomicPeer,
+		...derived, renderedManifest, platformSessionAdmission, platformAgentAdmissionSha256, workerSource, peerManifest, atomicPeer,
 	};
 }
 
@@ -951,7 +971,7 @@ export async function main(argv) {
 	const kubectl = makeKubectl(namespace);
 	if (command === "render") {
 		if (existsSync(join(dir, "run.json"))) fail("RUN_EXISTS");
-		const { config, workerConfigurationSha256, renderedManifest, platformSessionAdmission, atomicPeer } =
+		const { config, workerConfigurationSha256, renderedManifest, platformSessionAdmission, platformAgentAdmissionSha256, atomicPeer } =
 			await inputs(namespace, kubectl, command);
 		const observed = collectNetworkPolicyObservedV1(namespace, kubectl, renderedWorkloadPlacementV1(renderedManifest, namespace, platformSessionAdmission), false, atomicPeer);
 		const nodes = observed.nodes;
@@ -962,6 +982,7 @@ export async function main(argv) {
 			workerConfigurationSha256,
 			renderedManifest,
 			platformSessionAdmission,
+			platformAgentAdmissionSha256,
 			atomicPeer,
 			nodes,
 			controllers: observed.controllers,
@@ -989,6 +1010,12 @@ export async function main(argv) {
 		};
 	}
 	if (command === "probe") {
+		if (checksAgentAdmission(namespace)) {
+			const run = loadRun(dir, namespace);
+			const current = await inputs(namespace, kubectl, command);
+			if (run.platformAgentAdmissionSha256 !== current.platformAgentAdmissionSha256 ||
+				run.renderedManifestSha256 !== sha256(current.renderedManifest)) fail("INPUTS_CHANGED_SINCE_RENDER");
+		}
 		const index = Number(option(argv, "node"));
 		const step = option(argv, "step");
 		const result = await recordProbeStepV1({
@@ -1056,7 +1083,7 @@ function collectValidatedEvidence({
 	dir,
 	kubectl,
 	namespace,
-	inputs: { config, workerConfigurationSha256, renderedManifest, platformSessionAdmission, atomicPeer, workerSource },
+	inputs: { config, workerConfigurationSha256, renderedManifest, platformSessionAdmission, platformAgentAdmissionSha256, atomicPeer, workerSource },
 	clusterId,
 	validForMs,
 	now = Date.now(),
@@ -1066,6 +1093,7 @@ function collectValidatedEvidence({
 		workerConfigurationSha256 !== run.workerConfigurationSha256 ||
 		sha256(renderedManifest) !== run.renderedManifestSha256 ||
 		platformAdmissionDigest(platformSessionAdmission, atomicPeer) !== run.platformSessionAdmissionSha256 ||
+		platformAgentAdmissionSha256 !== run.platformAgentAdmissionSha256 ||
 		atomicPeer?.renderedManifestSha256 !== run.atomicPeerManifestSha256
 	)
 		fail("INPUTS_CHANGED_SINCE_RENDER");
