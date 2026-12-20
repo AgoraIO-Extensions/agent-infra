@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, constants, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
@@ -16,6 +16,7 @@ import { deploymentRepositoryLayout } from "./deployment-repository-layout.ts";
 import { deployDiff, deployPendingDiff, deployReadyGate, prepareDeployWrite, runDeployPreflight } from "./deploy-diff.ts";
 import { deployOrdinaryWrite } from "./deploy-ordinary-write.ts";
 import { bootstrapRegistryPull } from "./registry-bootstrap.ts";
+import { runProductionSingleAgent } from "./production-single-agent.ts";
 import { deployStatus } from "./deploy-status.ts";
 import { readVerifyManifest, verifyWorkerReadback } from "./deploy-verify.ts";
 import { deployRollback, RollbackError } from "./deploy-rollback.ts";
@@ -3681,6 +3682,39 @@ const measurementStep = { preflight: "template preflight", "preflight-retained":
 type PreflightCommand = keyof typeof measurementStep;
 type ProductionGate = { output: string; pending: boolean };
 
+// The production workflow verifies the dispatch archive against this tree before launching the executor.
+function requireProductionSingleAgentStatement(context: Context, statement: string) {
+	const workspace = context.env.GITHUB_WORKSPACE!;
+	const path = "deploy/ack/operator/single-agent-release-compat.sql";
+	try {
+		const metadata = JSON.parse(readFileSync(join(context.env.RUNNER_TEMP!, "executor-commit.json"), "utf8"));
+		const tree = metadata.tree?.sha;
+		const git = (...args: string[]) => capture(context, "git", ["--no-replace-objects", "-C", workspace, ...args], { secret: true });
+		if (!sha40.test(context.env.GITHUB_SHA ?? "") || metadata.sha !== context.env.GITHUB_SHA ||
+			typeof tree !== "string" || !sha40.test(tree) || git("write-tree").trim() !== tree ||
+			!statement.length || git("show", tree + ":" + path) !== statement)
+			throw new Error();
+	} catch {
+		throw new DeployError("DEPLOY_EXECUTOR_SOURCE_INVALID", "the single Agent transaction differs from the protected executor source");
+	}
+}
+
+function productionActionFile(file: string) {
+	try {
+		const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+		try {
+			const entry = fstatSync(fd);
+			if (!entry.isFile() || entry.nlink !== 1 || entry.uid !== process.getuid?.() || (entry.mode & 0o777) !== 0o600)
+				throw new Error();
+			return { dev: entry.dev, ino: entry.ino, digest: productionRenderSha(readFileSync(fd)) };
+		} finally {
+			closeSync(fd);
+		}
+	} catch {
+		throw productionRenderInputsChanged();
+	}
+}
+
 /** Ordinary production commands using the selected and verified render inputs. */
 function productionCommand(context: Context, operation: PreflightCommand): { exitCode: number; output: string };
 function productionCommand(context: Context, operation?: ProductionGate | "deploy"): string;
@@ -3734,18 +3768,41 @@ function productionCommand(context: Context, operation?: ProductionGate | "deplo
 					((gate || context.inputs.command === "deploy") && env.AGENT_INFRA_NETWORK_MOUNTS_COMMAND)))
 				artifact = openArtifactEnvironment(context.work, context.artifactEnvironment);
 			const run = (command: string, args: string[], display: "stdout" | "stderr" | "none" = "stderr",
-				options: { env?: NodeJS.ProcessEnv; artifact?: number; input?: string } = {}) => {
+				options: { env?: NodeJS.ProcessEnv; artifact?: number; input?: string; timeout?: number } = {}) => {
 				const result = spawnSync(command, args, {
-					cwd: context.helm, env: options.env ?? env, input: options.input, encoding: "utf8", maxBuffer: 64 * 1024 * 1024,
+					cwd: context.helm, env: options.env ?? env, input: options.input, timeout: options.timeout, encoding: "utf8", maxBuffer: 64 * 1024 * 1024,
 					stdio: [options.input === undefined ? "ignore" : "pipe", "pipe", "pipe", ...(options.artifact === undefined ? [] : [options.artifact])],
 				});
 				const stdout = result.stdout ?? "";
+				const stderr = result.stderr ?? "";
 				if (display !== "none")
-					output += redactEvaluationOutput(context, (display === "stdout" ? stdout : "") + (result.stderr ?? ""));
-				return { status: result.error ? 1 : result.status ?? 1, stdout };
+					output += redactEvaluationOutput(context, (display === "stdout" ? stdout : "") + stderr);
+				return { status: result.error ? 1 : result.status ?? 1, stdout, stderr };
 			};
 			const kubeconfig = env.AGENT_INFRA_KUBECONFIG!;
 			const chart = env.AGENT_INFRA_CHART_DIR!;
+			const directory = lstatSync(temporary);
+			const actionFiles = new Map<string, ReturnType<typeof productionActionFile>>();
+			const sealActionFile = (file: string) => actionFiles.set(file, productionActionFile(file));
+			if (write || preflight) sealActionFile(kubeconfig);
+			const confirmAction = () => {
+				const release = staged!.validateSelection();
+				staged!.confirm();
+				requireSelectedProductionConsumer(context);
+				try {
+					const current = lstatSync(temporary);
+					if (!current.isDirectory() || current.dev !== directory.dev || current.ino !== directory.ino ||
+						current.uid !== process.getuid?.() || (current.mode & 0o777) !== 0o700 ||
+						realpathSync(temporary) !== temporary || realpathSync(join(context.helm, "agent-infra")) !== root ||
+						kubeconfig !== env.KUBECONFIG || kubeconfig !== join(context.work, "kubeconfig"))
+						throw new Error();
+					for (const [file, expected] of actionFiles)
+						if (!isDeepStrictEqual(productionActionFile(file), expected)) throw new Error();
+				} catch {
+					throw productionRenderInputsChanged();
+				}
+				return release;
+			};
 			const environmentFile = join(root, "values-prod.yaml");
 			const deployment = JSON.parse(readFileSync(join(root, "environments/prod/lane.json"), "utf8"));
 			const imageCheck = join(temporary, "image-check.json");
@@ -3780,7 +3837,17 @@ function productionCommand(context: Context, operation?: ProductionGate | "deplo
 					if (run("node", [fileURLToPath(new URL("./production-render-protocol.ts", import.meta.url)), generated, missing]).status !== 0)
 						return;
 					const layers = ["values-environment.yaml", "values-generic.yaml", "values.json", "values-worker.json"];
-					return { layers: layers.map(name => join(temporary, name)), hasMissingValidations: statSync(missing).size > 0 };
+					const paths = layers.map(name => join(temporary, name));
+					if (write || preflight) {
+						const originals = [environmentFile, join(root, "values-generic-chart-prod.yaml"),
+							staged!.generated, env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE!];
+						for (const [index, path] of paths.entries()) {
+							sealActionFile(path);
+							if (actionFiles.get(path)?.digest !== productionRenderSha(readFileSync(originals[index]!)))
+								throw productionRenderInputsChanged();
+						}
+					}
+					return { layers: paths, hasMissingValidations: statSync(missing).size > 0 };
 				},
 				supportsWorkloadNamespace: () => {
 					try { return JSON.parse(readFileSync(join(chart, "values.schema.json"), "utf8")).properties?.workloadNamespace?.type === "string"; }
@@ -3789,6 +3856,7 @@ function productionCommand(context: Context, operation?: ProductionGate | "deplo
 				stageManifest: rendered => {
 					const manifest = join(temporary, "rendered.yaml");
 					writeFileSync(manifest, rendered, { mode: 0o600, flag: "wx" });
+					if (write || preflight) sealActionFile(manifest);
 					return manifest;
 				},
 				checkPlacement: manifest => script("template-placement.mjs", manifest, lane.namespace),
@@ -3818,6 +3886,7 @@ function productionCommand(context: Context, operation?: ProductionGate | "deplo
 				if (current.status !== 0) return current;
 				const currentValues = join(temporary, "current-values.json");
 				writeFileSync(currentValues, current.stdout, { mode: 0o600, flag: "wx" });
+				if (write) sealActionFile(currentValues);
 				const planner = join(chart, "../template-publication-deploy.ts");
 				return existsSync(planner) ? run("node", [planner, currentValues, join(temporary, "values.json"), "deploy", manifest]) : { status: 2, stdout: "" };
 			};
@@ -3853,6 +3922,36 @@ function productionCommand(context: Context, operation?: ProductionGate | "deplo
 				readGate: manifest => run("node", [join(root, "scripts/deploy-gate.mjs"), "--env", "prod",
 					"--rendered", manifest, ...(gate?.pending ? ["--preflight-pending"] : []), "--output", gate!.output], "stdout", { artifact }).status,
 			};
+			const bootstrapRegistry = (manifest: string) => {
+				if (!deployment.images?.pullPrefix) return 0;
+				confirmAction();
+				let inputFailure: unknown;
+				try {
+					prepareExecutorYaml(context);
+					const { parseAllDocuments }: typeof import("yaml") = createRequire(import.meta.url)("yaml");
+					const docs = parseAllDocuments(readFileSync(manifest, "utf8"), { logLevel: "silent" }).map(doc => {
+						if (doc.errors.length) throw new Error("REGISTRY_BOOTSTRAP_INPUT_INVALID");
+						return doc.toJSON();
+					});
+					bootstrapRegistryPull({ ...lane, images: deployment.images }, docs, (args, input) => {
+						if (input !== undefined) {
+							try { confirmAction(); }
+							catch (error) { inputFailure = error; throw error; }
+						}
+						const result = run("kubectl", ["--kubeconfig", kubeconfig, "--request-timeout=30s", ...args], "none", { input });
+						if (result.status !== 0) throw new Error("REGISTRY_BOOTSTRAP_COMMAND_FAILED");
+						return result.stdout;
+					});
+				} catch (error) {
+					if (inputFailure) throw inputFailure;
+					const message = error instanceof Error ? error.message : "";
+					output += `\n${/^REGISTRY_BOOTSTRAP_[A-Z_]+$/u.test(message) ? message : "REGISTRY_BOOTSTRAP_FAILED"}\n`;
+					return 2;
+				}
+				if (inputFailure) throw inputFailure;
+				confirmAction();
+				return 0;
+			};
 			if (preflight) {
 				const { exitCode } = runDeployPreflight(target, {
 					...gateReads,
@@ -3865,7 +3964,7 @@ function productionCommand(context: Context, operation?: ProductionGate | "deplo
 						staged!.validateSelection();
 						return true;
 					},
-					bootstrapRegistry: manifest => script("bootstrap-registry-pull.mjs", join(root, "environments/prod/lane.json"), manifest, kubeconfig),
+					bootstrapRegistry: manifest => bootstrapRegistry(manifest) === 0,
 					measure: manifest => {
 						const args = [join(root, "scripts/template-preflight.mjs"), "--env", "prod",
 							...(preflight === "preflight-retained" ? ["--retained"] : []), "--rendered", manifest];
@@ -3901,9 +4000,55 @@ function productionCommand(context: Context, operation?: ProductionGate | "deplo
 					return { exitCode: 2 };
 				}
 				const { manifest, values } = selected;
+				const relativePrewarm = "deploy/ack/prewarm-rollout-caches.ts";
+				const prewarmTool = join(work, "source", relativePrewarm);
+				const release = confirmAction();
+				const prewarmChanged = () => new DeployError("DEPLOY_PRODUCTION_RENDER_APP_CHANGED",
+					"the rollout cache tool differs from the App selected for the chart");
+				let committedPrewarm: string;
+				try {
+					committedPrewarm = capture(context, "git", ["--no-replace-objects", "-C", context.source,
+						"show", release.source.sha + ":" + relativePrewarm], { secret: true });
+				} catch {
+					throw prewarmChanged();
+				}
+				const confirmPrewarm = () => {
+					try {
+						if (committedPrewarm && realpathSync(prewarmTool) === prewarmTool && lstatSync(prewarmTool).isFile() &&
+							readFileSync(prewarmTool).equals(Buffer.from(committedPrewarm))) return;
+					} catch { /* Do not disclose checkout details. */ }
+					throw prewarmChanged();
+				};
+				const planFile = join(temporary, "single-agent-release-plan.json");
+				const singleAgent = (phase: "check" | "prepare" | "publish") => {
+					confirmAction();
+					confirmPrewarm();
+					if (phase !== "publish" && lstatSync(planFile, { throwIfNoEntry: false }))
+						throw productionRenderInputsChanged();
+					let inputFailure: unknown;
+					const result = runProductionSingleAgent({ root, ...lane, kubeconfig }, {
+						phase, work: temporary, readSelectedRelease: confirmAction,
+					}, (tool, args, input) => {
+						if (tool === "kubectl") {
+							try {
+								confirmAction();
+								if (input !== undefined) requireProductionSingleAgentStatement(context, input);
+							} catch (error) { inputFailure = error; throw error; }
+						}
+						return run(tool, args, "none", { input, timeout: 45_000 });
+					});
+					if (inputFailure) throw inputFailure;
+					if (result.status !== 0) {
+						output += `\n${result.errorCode}\n`;
+						return result.status;
+					}
+					if (phase === "prepare") sealActionFile(planFile);
+					confirmAction();
+					return 0;
+				};
 				const exitCode = deployOrdinaryWrite(target, values, env.AGENT_INFRA_PREFLIGHT_ARCHIVE_FILE, {
 					helm: (...args) => helm(args, ["upgrade", "test"].includes(args[0]!) ? "stdout" : "none"),
-					singleAgent: phase => run("node", [join(root, "scripts/single-agent-release-deploy.mjs"), "prod", phase, temporary], "stdout").status,
+					singleAgent,
 					planPublication: () => planPublication(manifest),
 					publication: (phase, plan) => {
 						if (phase === "activate") {
@@ -3932,29 +4077,22 @@ function productionCommand(context: Context, operation?: ProductionGate | "deplo
 						staged!.validateSelection();
 						return 0;
 					},
-					bootstrapRegistry: () => {
-						try {
-							if (!deployment.images?.pullPrefix) return 0;
-							prepareExecutorYaml(context);
-							const { parseAllDocuments }: typeof import("yaml") = createRequire(import.meta.url)("yaml");
-							const docs = parseAllDocuments(readFileSync(manifest, "utf8"), { logLevel: "silent" }).map(doc => {
-								if (doc.errors.length) throw new Error("REGISTRY_BOOTSTRAP_INPUT_INVALID");
-								return doc.toJSON();
-							});
-							bootstrapRegistryPull({ ...lane, images: deployment.images }, docs, (args, input) => {
-								const result = run("kubectl", ["--kubeconfig", kubeconfig, "--request-timeout=30s", ...args], "none", { input });
-								if (result.status !== 0) throw new Error("REGISTRY_BOOTSTRAP_COMMAND_FAILED");
-								return result.stdout;
-							});
-							return 0;
-						} catch (error) {
-							const message = error instanceof Error ? error.message : "";
-							output += `\n${/^REGISTRY_BOOTSTRAP_[A-Z_]+$/u.test(message) ? message : "REGISTRY_BOOTSTRAP_FAILED"}\n`;
+					bootstrapRegistry: () => bootstrapRegistry(manifest),
+					prewarm: () => {
+						confirmAction();
+						confirmPrewarm();
+						const result = run("node", [prewarmTool, "--rendered", manifest,
+							"--release", lane.release, "--release-namespace", lane.helmHistoryNamespace], "none");
+						output += redactEvaluationOutput(context, result.stdout);
+						if (result.status !== 0) {
+							const code = /^prewarm-rollout-caches: (PREWARM_CACHE_[A-Z_]+)(?:[ \t]|$)/mu.exec(result.stderr)?.[1];
+							output += `\n${code ?? "PREWARM_CACHE_FAILED"}\n`;
 							return 2;
 						}
+						confirmAction();
+						confirmPrewarm();
+						return 0;
 					},
-					prewarm: () => script("prewarm-rollout-caches.mjs", "--rendered", manifest,
-						"--release", lane.release, "--release-namespace", lane.helmHistoryNamespace) ? 0 : 2,
 				});
 				return { exitCode, message: selected.message };
 			};
