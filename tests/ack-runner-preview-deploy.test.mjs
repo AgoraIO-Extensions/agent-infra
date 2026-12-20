@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+	chmodSync,
 	cpSync,
+	lstatSync,
 	mkdirSync,
 	mkdtempSync,
 	readdirSync,
@@ -144,7 +146,7 @@ function fixture(t, mode = "normal", caseStep = null) {
 	if (mode === "wrongSha") input.sourceSha = "4".repeat(40);
 	if (mode === "shortSha") input.sourceSha = input.sourceSha.slice(0, 12);
 	if (mode === "wrongLaneRoot") input.platform.laneRoot = join(root, "absent");
-	if (mode === "wrongWork") input.platform.work = laneRoot;
+	if (mode === "wrongWork") chmodSync(work, 0o750);
 	if (mode === "wrongSlot") input.admission.slot = "p2";
 	if (mode === "badInput")
 		input.admission.imagePrefix = "registry.example.invalid/not a project";
@@ -355,6 +357,7 @@ function fixture(t, mode = "normal", caseStep = null) {
 
 test("uses the original p1 probes, configured admission policies and exact grants, in order", async (t) => {
 	const h = fixture(t);
+	assert.equal(lstatSync(h.work).mode & 0o777, 0o700);
 	await installPreviewDeploy(h.input, h.io);
 	assert.deepEqual(h.calls, steps);
 	assert.deepEqual(
@@ -412,11 +415,26 @@ test("checks every approval and file before applying admission", async (t) => {
 	]) {
 		await t.test(mode, async (t) => {
 			const h = fixture(t, mode);
+			if (mode === "wrongWork") {
+				const work = lstatSync(h.input.platform.work);
+				assert(work.isDirectory());
+				assert.equal(work.uid, process.getuid());
+				assert.equal(work.mode & 0o777, 0o750);
+			}
 			await assert.rejects(installPreviewDeploy(h.input, h.io), {
 				message:
-					/^RUNNER_PREVIEW_DEPLOY_(SOURCE_INVALID|INPUT_INVALID|CLUSTER_UID_INVALID)$/u,
+					mode === "wrongWork"
+						? "RUNNER_PREVIEW_DEPLOY_SOURCE_INVALID"
+						: /^RUNNER_PREVIEW_DEPLOY_(SOURCE_INVALID|INPUT_INVALID|CLUSTER_UID_INVALID)$/u,
 			});
 			assert.ok(h.calls.every((step) => step === "uid"));
+			if (mode === "wrongWork") {
+				assert.deepEqual(h.calls, []);
+				assert.deepEqual(h.bodies, []);
+				assert.deepEqual(h.platformCalls, []);
+				assert.equal(h.stored.size, 0);
+				assert.deepEqual(readdirSync(h.input.platform.work), []);
+			}
 		});
 	}
 });
