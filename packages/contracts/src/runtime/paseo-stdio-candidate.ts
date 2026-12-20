@@ -2,6 +2,9 @@ import { z } from "zod";
 import { ClaudePaseoCandidateTargetV1Schema } from "./browser-release-adoption.ts";
 
 const sha256 = z.string().regex(/^[a-f0-9]{64}$/u);
+export const PaseoStdioSourceCommitV1Schema = z
+	.string()
+	.regex(/^(?!0{40}$)[a-f0-9]{40}$/u);
 const revision = z.number().int().positive().safe();
 
 const provider = z.enum(["codex", "claude", "pi", "opencode"]);
@@ -33,6 +36,8 @@ export const PaseoStdioCandidateIdentityV1Schema = z.strictObject({
 	sha256,
 	validUntil: revision,
 	provider,
+	// Older allocations can be read for control and reconciliation.
+	sourceCommit: PaseoStdioSourceCommitV1Schema.optional(),
 });
 
 export type PaseoStdioCandidateIdentityV1 = z.infer<
