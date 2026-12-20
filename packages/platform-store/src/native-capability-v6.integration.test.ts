@@ -1671,14 +1671,10 @@ it.each([
 					return;
 				}
 			} else if (loseTerminalAck) {
-				expect(
-					lostAckCursor,
-					JSON.stringify({
-						decision,
-						httpPaths,
-						invocationCount: skill?.nativeInvocations(),
-					}),
-				).toEqual(expect.any(String));
+				if (!lostAckCursor)
+					throw new Error(
+						`Terminal ACK was not reached: ${JSON.stringify({ decision, httpPaths })}`,
+					);
 				expect(decision).toMatchObject({
 					outcome: "retry",
 					retryScheduled: true,
