@@ -1,8 +1,8 @@
 # 生产 ImageCache 授权安装步骤
 
 `installProductionImageCacheAccess` 供已核对集群身份、API 端点和安装身份的入口调用。调用方提供同一端点的 Kubernetes 与 Helm 命令，
-以及[受保护安装器](../EVALUATION-STORAGE.md)加载的工作负载模块与准备结果。程序使用原来的生产工作负载候选渲染，并复查已批准的
-chart、工具和环境输入。Helm 命令只在选定的历史 namespace 使用 `HELM_DRIVER=secret`。允许同址和分址读取历史，
+以及[受保护安装器](../EVALUATION-STORAGE.md)加载的工作负载模块、部署根和已选生产发布的输入。步骤等待 `renderSelectedProductionWorkloadCandidate`
+按待部署模式渲染，随后复查已批准的 chart、工具和环境输入。Helm 命令只在选定的历史 namespace 使用 `HELM_DRIVER=secret`。允许同址和分址读取历史，
 分址历史必须带现有的安装标记。ImageCache 的 Helm 归属仍按原准入中的受保护目标核对。
 
 步骤读取全部留存的 Helm revision，并把它们与目标候选声明合并。相同名称必须有完全相同的批准内容。
