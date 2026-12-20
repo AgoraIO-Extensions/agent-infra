@@ -21,6 +21,12 @@ const releaseVersions = {
 const sha256 = (bytes: Buffer | string) =>
 	createHash("sha256").update(bytes).digest("hex");
 
+// Pin the raw reviewed manifest independently of the image's build receipt.
+const reviewedManifest = {
+	sizeBytes: 637,
+	sha256: "0a03e4dd889759bd23e449fbb3665c328715c6591a19ea16691042536d6627e8",
+};
+
 function requireValid(condition: unknown): asserts condition {
 	if (!condition) throw new Error();
 }
@@ -130,14 +136,18 @@ export async function verifyPaseoFixedSkill(
 		);
 		requireValid(isDeepStrictEqual(await readdir(packageRoot), ["SKILL.md"]));
 
-		const expectedManifest = Buffer.from(
-			`${JSON.stringify(manifest, null, "\t")}\n`,
-		);
 		const installedManifest = await readProtectedFile(
 			`${root}/manifest.json`,
-			expectedManifest.length,
+			reviewedManifest.sizeBytes,
 		);
-		requireValid(installedManifest.equals(expectedManifest));
+		const manifestSha256 = sha256(installedManifest);
+		requireValid(
+			manifestSha256 === reviewedManifest.sha256 &&
+				isDeepStrictEqual(
+					JSON.parse(installedManifest.toString("utf8")),
+					manifest,
+				),
+		);
 
 		const [file] = manifest.files;
 		requireValid(
@@ -159,7 +169,6 @@ export async function verifyPaseoFixedSkill(
 		);
 		requireValid(packageSha256 === manifest.packageSha256);
 
-		const manifestSha256 = sha256(installedManifest);
 		const expectedBuild = Buffer.from(
 			`${JSON.stringify({
 				schemaVersion: 1,

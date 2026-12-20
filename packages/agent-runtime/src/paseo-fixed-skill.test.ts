@@ -230,6 +230,31 @@ it.each([
 		},
 	],
 	[
+		"a reformatted manifest with a matching build digest",
+		async (manifest: Buffer) => {
+			const altered = Buffer.from(
+				manifest
+					.toString()
+					.replace('"brief", "bullets"', '"brief",\t"bullets"'),
+			);
+			expect(altered.length).toBe(manifest.length);
+			expect(sha256(altered)).not.toBe(sha256(manifest));
+			const buildPath = `${fixture.root}${installed}/build.json`;
+			const build = (await readFile(buildPath, "utf8")).replace(
+				sha256(manifest),
+				sha256(altered),
+			);
+			for (const [path, bytes] of [
+				[`${fixture.root}${installed}/manifest.json`, altered],
+				[buildPath, build],
+			] as const) {
+				await chmod(path, 0o644);
+				await writeFile(path, bytes);
+				await chmod(path, 0o444);
+			}
+		},
+	],
+	[
 		"a mismatched manifest source",
 		async (manifest: Buffer) => {
 			const path = `${fixture.root}${installed}/manifest.json`;

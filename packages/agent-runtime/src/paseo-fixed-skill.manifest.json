@@ -9,10 +9,7 @@
 	},
 	"parameter": {
 		"name": "format",
-		"values": [
-			"brief",
-			"bullets"
-		]
+		"values": ["brief", "bullets"]
 	},
 	"runtimes": {
 		"codex": "0.153.0",
