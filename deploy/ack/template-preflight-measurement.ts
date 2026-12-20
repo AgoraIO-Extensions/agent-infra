@@ -117,6 +117,13 @@ function candidateJob(app: JobApp, candidate: Candidate, expectedHash: string) {
 	return prepared.job;
 }
 
+const retainedTransportUnsupported = "RETAINED_SDK_TRANSPORT_UNSUPPORTED";
+
+function checkRetainedTransport(mode: PreparedMeasurement["mode"], binding: Pick<Binding, "templateId" | "transport">) {
+	assert(mode !== "retained" || binding.templateId === "codex" || binding.transport === undefined,
+		retainedTransportUnsupported);
+}
+
 /** Prepare one job from the selected App and environment bindings, without starting a measurement. */
 export function prepareProductionMeasurement(input: JobInput, app: JobApp, pull: Pull): PreparedMeasurement {
 	const { target, settings, context, policy, material, outputDirectory, workerBindings, mode } = input;
@@ -131,6 +138,7 @@ export function prepareProductionMeasurement(input: JobInput, app: JobApp, pull:
 		"PREFLIGHT_TEMPLATE_BINDING_INVALID");
 	const bindings = workerBindings.filter(row => row.templateId === id && row.imageDigest === imageDigest);
 	assert(bindings.length === 1 && isDeepStrictEqual(bindings[0], target.binding), "PREFLIGHT_TEMPLATE_BINDING_INVALID");
+	checkRetainedTransport(mode, target.binding);
 	const placement = target.compute ? target.policy.sessionRuntimePlacement : policy.sessionRuntimePlacement;
 	const job: MeasurementJob = {
 		...policy, ...model, ...paths,
@@ -212,7 +220,7 @@ function protectedFailure(log: string, fallback: string) {
 
 const preparationFailures = new Set([
 	"PREFLIGHT_OUTPUT_NOT_PRIVATE", "PREFLIGHT_OUTPUT_INSIDE_WORKTREE", "PREFLIGHT_CANDIDATE_JOB_DRIFT", "PREFLIGHT_CAPACITY_POLICY_DRIFT",
-	"TEMPLATE_PREPARATION_REJECTED", "RETAINED_CAPACITY_PORT_RANGE_EXHAUSTED",
+	"TEMPLATE_PREPARATION_REJECTED", "RETAINED_CAPACITY_PORT_RANGE_EXHAUSTED", retainedTransportUnsupported,
 ]);
 
 function invokeProtected(args: string[], cwd: string, env: NodeJS.ProcessEnv, file: string, start: typeof spawn) {
@@ -241,10 +249,12 @@ export async function runProductionMeasurement({
 	const { job: original, candidate, target } = measurement;
 	let launched = false;
 	try {
+		checkRetainedTransport(measurement.mode, target.binding);
 		const evidence = privateEvidence(evidenceDirectory);
 		if (jobFile !== undefined)
 			assert(privatePath(jobFile) && inside(evidence, realpathSync(jobFile)), "PREFLIGHT_OUTPUT_NOT_PRIVATE");
 		const job = jobFile === undefined ? clean(original) : app.validateTemplatePreflightJob(await privateJson(jobFile));
+		checkRetainedTransport(measurement.mode, job);
 		const folder = privateDirectory(dirname(job.outputDirectory));
 		assert(privatePath(job.outputDirectory) && inside(evidence, folder) &&
 			!existsSync(job.outputDirectory), "PREFLIGHT_OUTPUT_NOT_PRIVATE");

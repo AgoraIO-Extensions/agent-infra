@@ -455,6 +455,101 @@ test("failure closes admission and a zero exit cannot authorize absent, drifted 
 	}
 });
 
+function sdkBinding(input) {
+	const original = input.target.binding;
+	const binding = { ...original, transport: "paseo-sdk-pod" };
+	input.workerBindings = input.workerBindings.map((row) =>
+		row === original ? binding : row,
+	);
+	input.target = { ...input.target, binding };
+	return input;
+}
+
+test("historical SDK bindings for Claude, Pi and OpenCode stop before starting the protected runner", async (t) => {
+	const f = fixture(t);
+	const calls = [];
+	const results = [];
+	for (const id of ["claude", "pi", "opencode"]) {
+		const input = sdkBinding(
+			f.input(id, { retained: true, output: `sdk-${id}` }),
+		);
+		let measurement;
+		try {
+			measurement = prepareProductionMeasurement(input, app, pull);
+		} catch (error) {
+			results.push([id, error.message]);
+			continue;
+		}
+		const result = await runProductionMeasurement({
+			...f,
+			app,
+			measurement,
+			start: startFixture("no-receipt", calls),
+		});
+		results.push([id, result.code]);
+	}
+	assert.deepEqual(
+		{ starts: calls.length, results },
+		{
+			starts: 0,
+			results: ["claude", "pi", "opencode"].map((id) => [
+				id,
+				"RETAINED_SDK_TRANSPORT_UNSUPPORTED",
+			]),
+		},
+	);
+});
+
+test("the historical Codex SDK binding still admits one protected job", async (t) => {
+	const f = fixture(t);
+	const input = sdkBinding(
+		f.input("codex", { retained: true, output: "sdk-codex" }),
+	);
+	const measurement = prepareProductionMeasurement(input, app, pull);
+	assert.equal(measurement.job.transport, "paseo-sdk-pod");
+	const calls = [];
+	const result = await runProductionMeasurement({
+		...f,
+		app,
+		measurement,
+		start: startFixture("no-receipt", calls),
+	});
+	assert.equal(calls.length, 1);
+	assert.deepEqual(result, {
+		ok: false,
+		attempts: 1,
+		stopAdmission: true,
+		code: "RETAINED_CAPACITY_MEASUREMENT_INVALID",
+	});
+});
+
+test("a prepared historical job from an older caller is rejected before protected startup", async (t) => {
+	const f = fixture(t);
+	const valid = prepareProductionMeasurement(
+		f.input("claude", { retained: true }),
+		app,
+		pull,
+	);
+	const measurement = {
+		...valid,
+		job: { ...valid.job, transport: "paseo-sdk-pod" },
+	};
+	const calls = [];
+	const result = await runProductionMeasurement({
+		...f,
+		app,
+		measurement,
+		start: startFixture("no-receipt", calls),
+	});
+	assert.deepEqual(result, {
+		ok: false,
+		attempts: 0,
+		stopAdmission: true,
+		code: "RETAINED_SDK_TRANSPORT_UNSUPPORTED",
+	});
+	assert.equal(calls.length, 0);
+});
+
 test("the selected App prepares the Codex SDK compute and rejects a changed candidate before launch", async (t) => {
 	const f = fixture(t);
 	const input = f.input("codex");
