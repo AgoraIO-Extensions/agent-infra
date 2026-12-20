@@ -1,14 +1,19 @@
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { WebSocketServer } from "ws";
+import { GenericAcpRuntimeDriver } from "./acp-runtime-driver.js";
+import * as openCode from "./opencode-installation.js";
 import { openPaseoNativeSession } from "./paseo-native-session.js";
+import * as pod from "./paseo-pod.js";
+import { openPaseoRuntime } from "./paseo-runtime.js";
 import { PaseoTransport } from "./paseo-transport.js";
 import { PiRuntimeDriver } from "./pi-runtime-driver.js";
+import { SessionRuntimeDriver } from "./session-runtime-driver.js";
 
 const options = {
 	url: "ws://127.0.0.1:6767/ws",
@@ -33,6 +38,7 @@ const messageId = "client-turn-1";
 async function sdkServer(
 	template: "pi" | "codex" | "opencode" | "claude",
 	beforeReply?: (requestType: string) => void | Promise<void>,
+	expectedModel = options.model,
 ) {
 	const http = createServer();
 	const server = new WebSocketServer({ server: http });
@@ -58,10 +64,13 @@ async function sdkServer(
 		id: "",
 		provider,
 		cwd: options.cwd,
-		model: options.model,
+		model: expectedModel,
 		thinkingOptionId: "high",
 		status: "idle",
-		activeTurn: null as null | undefined,
+		activeTurn: null as
+			| null
+			| undefined
+			| { turnId: string; startedAt: string },
 		createdAt: "2026-11-24T00:00:00Z",
 		updatedAt: "2026-11-24T00:00:00Z",
 		lastUserMessageAt: null,
@@ -82,6 +91,9 @@ async function sdkServer(
 	};
 
 	let snapshots = 0;
+	let subscriptionId: string | undefined;
+	let current: { text: string; clientMessageId: string } | undefined;
+	const currentTurnId = "sdk-current-turn";
 	server.on("connection", (socket) =>
 		socket.on("message", async (bytes) => {
 			const frame = JSON.parse(bytes.toString());
@@ -109,9 +121,10 @@ async function sdkServer(
 			const payload = { requestId: msg.requestId, agentId, error: null };
 			switch (msg.type) {
 				case "agent.timeline.set_subscription.request":
+					subscriptionId = msg.subscriptionId ?? "sub";
 					return reply("agent.timeline.set_subscription.response", {
 						...payload,
-						subscriptionId: msg.subscriptionId ?? "sub",
+						subscriptionId,
 						agentIds: [agentId],
 					});
 				case "subscription.release.request":
@@ -129,7 +142,7 @@ async function sdkServer(
 								provider,
 								source: template === "opencode" ? "custom" : "builtin",
 								status: snapshots++ === 0 ? "loading" : "ready",
-								models: [{ provider, id: options.model, label: "model" }],
+								models: [{ provider, id: expectedModel, label: "model" }],
 							},
 						],
 					});
@@ -141,9 +154,49 @@ async function sdkServer(
 					});
 				case "agent.create.request":
 					agent.id = msg.agentId;
+					agent.cwd = msg.config.cwd;
 					return reply("agent.create.response", { ...payload, agent });
-				case "fetch_agent_timeline_request":
-					return socket.terminate();
+				case "fetch_agent_timeline_request": {
+					if (!current) return socket.terminate();
+					const rows = [
+						{
+							turnId: "older-turn",
+							item: { type: "assistant_message", text: "old response" },
+						},
+						{
+							turnId: currentTurnId,
+							item: { type: "user_message", ...current },
+						},
+						{
+							turnId: currentTurnId,
+							item: { type: "assistant_message", text: "current response" },
+						},
+					];
+					return reply("fetch_agent_timeline_response", {
+						...payload,
+						agent,
+						direction: "tail",
+						projection: "projected",
+						epoch: "test-epoch",
+						reset: false,
+						staleCursor: false,
+						gap: false,
+						window: { minSeq: 1, maxSeq: 3, nextSeq: 4 },
+						startCursor: null,
+						endCursor: null,
+						hasOlder: false,
+						hasNewer: false,
+						entries: rows.map((row, index) => ({
+							...row,
+							provider,
+							timestamp: agent.createdAt,
+							seqStart: index + 1,
+							seqEnd: index + 1,
+							sourceSeqRanges: [],
+							collapsed: [],
+						})),
+					});
+				}
 				case "list_commands_request":
 					return reply("list_commands_response", {
 						...payload,
@@ -164,6 +217,13 @@ async function sdkServer(
 						accepted: true,
 					});
 				case "send_agent_message_request":
+					if (msg.text === "cancel this turn") {
+						current = { text: msg.text, clientMessageId: msg.messageId };
+						agent.activeTurn = {
+							turnId: currentTurnId,
+							startedAt: agent.createdAt,
+						};
+					}
 					if (msg.text === "drop after ACK")
 						setTimeout(() => socket.close(), 30);
 					if (msg.text === "disconnect") return socket.terminate();
@@ -172,11 +232,27 @@ async function sdkServer(
 						accepted: true,
 					});
 				case "cancel_agent_request":
-					return reply("cancel_agent_response", { ...payload, agent });
+					reply("cancel_agent_response", { ...payload, agent });
+					if (current) {
+						agent.activeTurn = null;
+						reply("agent_stream", {
+							subscriptionId,
+							agentId,
+							timestamp: agent.createdAt,
+							event: {
+								type: "turn_canceled",
+								provider,
+								turnId: currentTurnId,
+								reason: "cancelled",
+							},
+						});
+					}
+					return;
 			}
 		}),
 	);
 	return {
+		socketPath,
 		connect,
 		requests,
 		agent,
@@ -688,94 +764,212 @@ it.each(["codex", "claude", "pi", "opencode"] as const)(
 		}
 	},
 );
-it("rejects unsupported Pi input before submission and retains an acknowledged turn as unknown after socket loss", async () => {
-	const { connect, requests, close } = await sdkServer("pi");
-	const path = await mkdtemp(join(tmpdir(), "paseo-sdk-driver-"));
-	const openDriver = () =>
-		PiRuntimeDriver.open({
-			path,
-			configVersion: "configuration-a",
-			defaultModelOptionId: "primary",
-			defaultReasoningLevel: "high",
-			modelOptions: [
-				{
-					modelOptionId: "primary",
-					nativeModelId: options.model,
-					reasoningLevels: ["high"],
-				},
-			],
-			paseoSdk: true,
-			launch: vi.fn(async () => {
-				throw new Error("unexpected fallback");
+const sdkProfiles = [
+	["codex", "model-id"],
+	["claude", "model-id"],
+	["pi", "configured/model-id"],
+	["opencode", "anthropic/model-id"],
+] as const;
+
+it.each(
+	sdkProfiles.flatMap(([template, model]) => [
+		[template, "drop after ACK", model, "unknown"] as const,
+		[template, "cancel this turn", model, "cancelled"] as const,
+	]),
+)(
+	"submits a %s turn once and preserves %s across recovery",
+	async (template, text, expectedModel, status) => {
+		const { socketPath, requests, close } = await sdkServer(
+			template,
+			undefined,
+			expectedModel,
+		);
+		const path = await realpath(
+			await mkdtemp(join(tmpdir(), "paseo-sdk-driver-")),
+		);
+		const originalWorkspaceRoot = pod.piPodPaths.workspaces;
+		Reflect.set(pod.piPodPaths, "workspaces", join(path, "workspaces"));
+		vi.spyOn(openCode, "verifyOpenCodeInstallation").mockImplementation(
+			async (executable) => ({
+				...openCode.OPENCODE_NATIVE_PROVENANCE,
+				executable,
+				executableSha256: "fixture",
 			}),
-			openPaseoSession: async (session) => {
-				const transport = connect();
-				return openPaseoNativeSession({
-					session,
-					transport,
-					model: options.model,
-					hasConfirmedModelTurn: () => false,
-					close: () => transport.close(),
-				});
-			},
+		);
+		const nativePi = vi
+			.spyOn(PiRuntimeDriver, "open")
+			.mockRejectedValue(new Error("unexpected Pi startup"));
+		const nativeAcp = vi
+			.spyOn(GenericAcpRuntimeDriver, "open")
+			.mockRejectedValue(new Error("unexpected ACP startup"));
+		const closeDaemon = vi.fn(async () => {});
+		const companion = vi.spyOn(pod, "openPiPodDaemon").mockResolvedValue({
+			socketPath,
+			password: "test",
+			exited: new Promise<void>(() => {}),
+			close: closeDaemon,
+			writeOpenCodeInstructions: async () => {},
 		});
-	let driver = await openDriver();
-	const command = {
-		schemaVersion: 2 as const,
-		kind: "submit-turn" as const,
-		agentId: "pi",
-		conversationId: "conv",
-		sessionGeneration: 1,
-		executionId: "acked",
-		turnId: "turn-a",
-		operationId: "op-a",
-		input: { text: "drop after ACK", attachments: [] },
-		selection: {
-			schemaVersion: 1 as const,
-			modelOptionId: "primary",
-			reasoningLevel: "high",
-		},
-	};
-	try {
-		for (const input of [
-			{ text: "   /clear", attachments: [] },
-			{ text: "text", attachments: ["file-input"] },
-		]) {
-			const unsupported = { ...command, input };
+		const openDriver = () =>
+			openPaseoRuntime(template, {
+				path: join(path, "driver"),
+				configVersion: "configuration-a",
+				defaultModelOptionId: "primary",
+				defaultReasoningLevel: "high",
+				authorizeModelAction: vi.fn(),
+				modelOptions: [
+					{
+						modelOptionId: "primary",
+						model: "model-id",
+						reasoningLevels: ["high"],
+						endpoint: "https://models.example.test/v1",
+						authentication: "bearer",
+					},
+				],
+			});
+		const sessionDriver = vi.spyOn(SessionRuntimeDriver, "open");
+		let driver: Awaited<ReturnType<typeof openDriver>> | undefined;
+		const command = {
+			schemaVersion: 2 as const,
+			kind: "submit-turn" as const,
+			agentId: "pi",
+			conversationId: "conv",
+			sessionGeneration: 1,
+			executionId: "acked",
+			turnId: "turn-a",
+			operationId: "op-a",
+			input: { text, attachments: [] },
+			selection: {
+				schemaVersion: 1 as const,
+				modelOptionId: "primary",
+				reasoningLevel: "high",
+			},
+		};
+		try {
+			driver = await openDriver();
+			if (status === "cancelled") {
+				const openSession = sessionDriver.mock.calls[0]?.[0].openSession;
+				if (!openSession) throw new Error("missing SDK session");
+				const ref = randomUUID();
+				const update = vi.fn();
+				const session = {
+					directory: path,
+					cwd: path,
+					runtimeSessionRef: ref,
+					executionId: "cancelled-execution",
+					selection: command.selection,
+					admit: async () => {},
+					update,
+					codexThread: { bind: async () => {} },
+				};
+				const native = await openSession(session);
+				try {
+					const prompt = native.prompt(text);
+					void prompt.catch(() => {});
+					await vi.waitFor(() =>
+						expect(
+							requests.filter(
+								(request) => request.type === "send_agent_message_request",
+							),
+						).toMatchObject([
+							{ agentId: ref, messageId: "cancelled-execution", text },
+						]),
+					);
+					await native.cancel();
+					await expect(prompt).resolves.toMatchObject({
+						stopReason: "aborted",
+					});
+					expect(update).toHaveBeenCalledExactlyOnceWith({
+						type: "text",
+						payload: { delta: "current response" },
+					});
+					expect(
+						requests.filter(
+							(request) => request.type === "cancel_agent_request",
+						),
+					).toHaveLength(1);
+				} finally {
+					await native.close();
+				}
+				await expect(
+					openSession({ ...session, nativeId: `paseo:${randomUUID()}` }),
+				).rejects.toThrow("RUNTIME_NATIVE_SESSION_UNAVAILABLE");
+				const reopened = await openSession({
+					...session,
+					executionId: undefined,
+					nativeId: native.nativeId,
+				});
+				try {
+					expect(reopened.nativeId).toBe(native.nativeId);
+					expect(
+						requests.filter(
+							(request) => request.type === "agent.create.request",
+						),
+					).toHaveLength(1);
+					expect(
+						requests.filter(
+							(request) => request.type === "send_agent_message_request",
+						),
+					).toHaveLength(1);
+				} finally {
+					await reopened.close();
+				}
+				expect(companion).toHaveBeenCalledTimes(2);
+				expect(closeDaemon).toHaveBeenCalledTimes(2);
+				expect(nativePi).not.toHaveBeenCalled();
+				expect(nativeAcp).not.toHaveBeenCalled();
+				return;
+			}
+			const unsupported = {
+				...command,
+				input: { text: "   /clear", attachments: [] },
+			};
 			await expect(driver.execute(unsupported)).rejects.toMatchObject({
 				code: "RUNTIME_TURN_NOT_SUBMITTED",
 			});
 			expect(await driver.lookupOperation(unsupported)).toEqual({
 				state: "missing",
 			});
+			expect(requests).toHaveLength(0);
+			const result = await driver.execute(command);
+			expect(result.result.outcome).toBe("unknown");
+			expect(
+				await driver.replayEvents(result.nativeSessionRef, command.executionId),
+			).toMatchObject([{ type: "status", payload: { status: "unknown" } }]);
+			await driver.close();
+			driver = await openDriver();
+			expect(
+				await driver.getStatus(result.nativeSessionRef, command.executionId),
+			).toBe(status);
+			expect((await driver.execute(command)).result.outcome).toBe(
+				result.result.outcome,
+			);
+			expect(
+				requests.filter((request) => request.type === "agent.create.request"),
+			).toHaveLength(1);
+			expect(
+				requests.filter(
+					(request) => request.type === "send_agent_message_request",
+				),
+			).toMatchObject([{ messageId: "acked", text }]);
+			expect(
+				requests
+					.filter((request) => request.type === "fetch_agent_request")
+					.every((request) => request.agentId === result.nativeSessionRef),
+			).toBe(true);
+			await driver.close();
+			expect(closeDaemon).toHaveBeenCalled();
+			expect(nativePi).not.toHaveBeenCalled();
+			expect(nativeAcp).not.toHaveBeenCalled();
+		} finally {
+			await driver?.close();
+			close();
+			vi.restoreAllMocks();
+			Reflect.set(pod.piPodPaths, "workspaces", originalWorkspaceRoot);
+			await rm(path, { recursive: true, force: true });
 		}
-		const { selection: _selection, ...legacy } = command;
-		await expect(
-			driver.execute({
-				...legacy,
-				schemaVersion: 1,
-				input: { text: "/clear", attachments: [] },
-			}),
-		).rejects.toMatchObject({ code: "RUNTIME_NATIVE_SESSION_UNAVAILABLE" });
-		expect(requests).toHaveLength(0);
-		const result = await driver.execute(command);
-		expect(result.result.outcome).toBe("unknown");
-		expect(
-			await driver.replayEvents(result.nativeSessionRef, command.executionId),
-		).toMatchObject([{ type: "status", payload: { status: "unknown" } }]);
-		await driver.close();
-		driver = await openDriver();
-		expect(
-			await driver.getStatus(result.nativeSessionRef, command.executionId),
-		).toBe("unknown");
-		expect((await driver.execute(command)).result.outcome).toBe("unknown");
-		expect(requests.filter((r) => r.messageId === "acked")).toHaveLength(1);
-	} finally {
-		await driver.close();
-		close();
-		await rm(path, { recursive: true, force: true });
-	}
-});
+	},
+);
 
 it.each([
 	["fetch_agent_request", 0],

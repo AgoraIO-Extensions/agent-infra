@@ -12,7 +12,6 @@ export {
 	CLAUDE_NATIVE_PROVENANCE,
 	verifyClaudeInstallation,
 } from "./claude-installation.js";
-export * from "./claude-paseo.js";
 export * from "./claude-runtime-driver.js";
 export {
 	codexConversationKey,
@@ -53,16 +52,29 @@ export {
 	sealConnectionHostSupplyV1,
 } from "./host-supply-crypto.js";
 export * from "./native-metadata-telemetry.js";
-export * from "./opencode-bootstrap.js";
+export {
+	type OpenCodeRuntimeOptions,
+	openCodeNativeSkillPrompt,
+	openCodeSearchAllowed,
+	openCodeSnapshotPermissionRules,
+	openOpenCodeRuntime,
+	resolveOpenCodeSkillHome,
+	validateOpenCodeRuntimeOptions,
+	writeOpenCodePlatformInstructions,
+} from "./opencode-bootstrap.js";
 export * from "./opencode-installation.js";
-export * from "./paseo-codex-runtime.js";
 export {
 	assertPiCompanionQuiescentV1,
 	piPodPaths,
 	runPaseoPodCompanion,
 	runPiPodCompanion,
 } from "./paseo-pod.js";
-export * from "./pi-bootstrap.js";
+export { openPaseoRuntime } from "./paseo-runtime.js";
+export {
+	openPiRuntime,
+	type PiRuntimeOptions,
+	piNativeSkillArguments,
+} from "./pi-bootstrap.js";
 export * from "./pi-installation.js";
 export * from "./pi-native-command.js";
 export * from "./provider-registry.js";

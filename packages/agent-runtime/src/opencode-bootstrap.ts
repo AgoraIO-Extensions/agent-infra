@@ -34,7 +34,6 @@ import {
 	supportsProtectedOpenCodeMcpTransport,
 	verifyOpenCodeInstallation,
 } from "./opencode-installation.js";
-import { openOpenCodePaseoRuntime } from "./opencode-paseo.js";
 import {
 	openCodeFetchAllowed,
 	openCodeNativeToolInputAllowed,
@@ -136,7 +135,6 @@ export function openCodeNativeSkillPrompt(name: string, parameters: string) {
 }
 
 export interface OpenCodeRuntimeOptions {
-	readonly paseoCompanion?: true;
 	/** Worker-attested owner of the Companion's private conversation workspace. */
 	readonly workspaceScope?: string;
 	/** Worker-attested Session owning the single read-only project file. */
@@ -239,9 +237,9 @@ export function validateOpenCodeRuntimeOptions(
 	}
 }
 
-/** Static OpenCode bootstrap for the single Generic ACP driver. */
-export async function openOpenCodeRuntime(options: OpenCodeRuntimeOptions) {
-	assertProviderRegistration("opencode", "paseo-derived", "generic-acp");
+export async function validateInstalledOpenCodeRuntime(
+	options: OpenCodeRuntimeOptions,
+) {
 	validateOpenCodeRuntimeOptions(options);
 	// OpenCode is admitted only through the reviewed Generic ACP loopback seam.
 	// A release without that explicit transport gate must never start with the
@@ -267,7 +265,12 @@ export async function openOpenCodeRuntime(options: OpenCodeRuntimeOptions) {
 		throw new Error("RUNTIME_CONFIGURATION_INVALID");
 	}
 	await verifyOpenCodeInstallation(options.executable);
-	if (options.paseoCompanion) return openOpenCodePaseoRuntime(options);
+}
+
+/** Static OpenCode bootstrap for the single Generic ACP driver. */
+export async function openOpenCodeRuntime(options: OpenCodeRuntimeOptions) {
+	assertProviderRegistration("opencode", "paseo-derived", "generic-acp");
+	await validateInstalledOpenCodeRuntime(options);
 	return GenericAcpRuntimeDriver.open({
 		...options,
 		nativeSkillPrompt: openCodeNativeSkillPrompt,

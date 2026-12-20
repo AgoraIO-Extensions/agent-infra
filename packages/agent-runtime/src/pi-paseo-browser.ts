@@ -50,6 +50,20 @@ export function paseoBrowserAcceptsAttachments(
 	);
 }
 
+export function paseoMessagesSupportsInput(
+	input: Parameters<
+		NonNullable<SessionRuntimeDriverOptions["supportsInput"]>
+	>[0],
+	browser: NativeSessionOptions["browser"],
+	projection: SessionRuntimeDriverOptions["browserCapability"],
+): boolean {
+	const text = "text" in input ? input.text.trim() : "";
+	if (text.startsWith("/")) return false;
+	return input.attachments.length
+		? paseoBrowserAcceptsAttachments(browser, projection)
+		: text.length > 0;
+}
+
 export function piPaseoBrowserTools(
 	operations: readonly PiPaseoBrowserOperation[],
 ) {

@@ -15,9 +15,9 @@ import {
 	completeClaudeToolUses,
 	readClaudeFixtureMessage,
 } from "./claude-native.test-support.js";
-import { openPaseoClaudeRuntime } from "./claude-paseo.js";
 import { openRuntimeMessagesTransport } from "./messages-model-transport.js";
 import { claudePodBrowserLaunch, parsePaseoPodPermit } from "./paseo-pod.js";
+import { openPaseoRuntime } from "./paseo-runtime.js";
 import { openPiPaseoBrowser, piPaseoBrowserTools } from "./pi-paseo-browser.js";
 import { SessionRuntimeDriver } from "./session-runtime-driver.js";
 
@@ -230,8 +230,7 @@ it("checks the actual Claude execution files grant before accepting attachments"
 	const sessions = vi.spyOn(SessionRuntimeDriver, "open");
 	let current = true;
 	const capability = { ...browserConformanceCapability };
-	const driver = await openPaseoClaudeRuntime({
-		paseoCompanion: true,
+	const driver = await openPaseoRuntime("claude", {
 		path: home,
 		configVersion: "v1",
 		defaultReasoningLevel: "high",
