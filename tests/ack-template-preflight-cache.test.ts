@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { checkTemplatePreflightCaches } from "../deploy/ack/template-preflight-cache.ts";
+import {
+	admitTemplatePreflightImages,
+	checkTemplatePreflightCaches,
+} from "../deploy/ack/template-preflight-cache.ts";
 
 const namespace = "fixture";
 const image = `registry.example/agent-runtime-pi@sha256:${"a".repeat(64)}`;
@@ -201,4 +204,113 @@ test("redacts malformed cache policy expressions", () => {
 	assert.throws(() => check([ready], [invalid]), {
 		message: "TEMPLATE_PREFLIGHT_CACHE_POLICY_INVALID",
 	});
+});
+
+test("admission reads the active policy first and validates all matching rendered policies against one list", () => {
+	const targetImage = image.replace("agent-runtime-pi", "agent-runtime-codex");
+	const target = {
+		...policy,
+		spec: {
+			...policy.spec,
+			variables: [
+				{
+					name: "caches",
+					expression: JSON.stringify({ "imc-456": [targetImage] }),
+				},
+			],
+		},
+	};
+	const inventory = [
+		ready,
+		{
+			...ready,
+			status: { ...ready.status, imageCacheId: "imc-456" },
+			spec: { images: [targetImage] },
+		},
+	];
+	const foreign = JSON.stringify({ ...policy, metadata: { name: "foreign" } });
+	const renderedManifest = [foreign, JSON.stringify(target)].join("\n---\n");
+	const run = (images: string[], caches: typeof inventory) => {
+		const reads: string[] = [];
+		const action = () =>
+			admitTemplatePreflightImages({
+				namespace,
+				images,
+				renderedManifest,
+				now,
+				readActivePolicy: (name) => {
+					reads.push(name);
+					return JSON.stringify(policy);
+				},
+				readCaches: () => {
+					reads.push("inventory");
+					return caches;
+				},
+			});
+		return { action, reads };
+	};
+	const good = run([targetImage], inventory);
+	good.action();
+	assert.deepEqual(good.reads, [policy.metadata.name, "inventory"]);
+	const onlyActive = run([image], inventory);
+	assert.throws(onlyActive.action, {
+		message: "TEMPLATE_PREFLIGHT_CACHE_GROUP_MISSING",
+	});
+	assert.deepEqual(onlyActive.reads, good.reads);
+	const staleActive = run([targetImage], inventory.slice(1));
+	assert.throws(staleActive.action, {
+		message: "TEMPLATE_PREFLIGHT_CACHE_NOT_READY",
+	});
+	assert.deepEqual(staleActive.reads, good.reads);
+});
+
+test("cache admission returns fixed errors for malformed policy, render and read failures", () => {
+	const options = {
+		namespace,
+		images: [image],
+		now,
+		readActivePolicy: () => "",
+		readCaches: () => assert.fail("inventory read"),
+	};
+	assert.throws(
+		() =>
+			admitTemplatePreflightImages({
+				...options,
+				readActivePolicy: () => "unparseable fixture",
+			}),
+		{
+			message: "TEMPLATE_PREFLIGHT_CACHE_POLICY_INVALID",
+		},
+	);
+	assert.throws(
+		() =>
+			admitTemplatePreflightImages({
+				...options,
+				renderedManifest: "broken: [",
+			}),
+		{
+			message: "TEMPLATE_PREFLIGHT_RENDER_INVALID",
+		},
+	);
+	const failure = () => {
+		throw new Error("SYNTHETIC_PRIVATE_CANARY");
+	};
+	assert.throws(
+		() =>
+			admitTemplatePreflightImages({ ...options, readActivePolicy: failure }),
+		{
+			message: "TEMPLATE_PREFLIGHT_CACHE_READ_FAILED",
+		},
+	);
+	assert.throws(
+		() =>
+			admitTemplatePreflightImages({
+				...options,
+				readActivePolicy: () => JSON.stringify(policy),
+				readCaches: failure,
+			}),
+		{
+			message: "TEMPLATE_PREFLIGHT_CACHE_READ_FAILED",
+		},
+	);
 });
