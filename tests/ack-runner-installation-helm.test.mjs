@@ -77,9 +77,9 @@ function bind(selection, runHelm = async () => ok(), overrides = {}) {
 		signal: abort.signal,
 		requireUnchanged() {},
 		...overrides,
-		async runHelm(args, input) {
+		async runHelm(args, input, requireUnchanged) {
 			calls.push([args, input]);
-			return runHelm(args, input);
+			return runHelm(args, input, requireUnchanged);
 		},
 	});
 	return { helm, calls, abort };
@@ -743,4 +743,27 @@ test("the process channel retains bound flags, secret driver, working directory 
 			input: generated,
 		},
 	);
+});
+
+test("staged chart substitution in the process handoff is rejected before spawning", async (t) => {
+	const { chart, selection, template } = secretPaths(t);
+	let current = chart;
+	const foreign = directory(t);
+	let spawns = 0;
+	const { helm } = bind(
+		{ ...selection, selectedChart: () => current },
+		async (_args, _stdin, verify) => {
+			current = foreign;
+			verify();
+			spawns++;
+			return ok();
+		},
+	);
+	await assert.rejects(helm(template, driver, generated), {
+		message: "RUNNER_INSTALL_HELM_SOURCE_CHANGED",
+	});
+	await assert.rejects(helm(template, driver, generated), {
+		message: "RUNNER_INSTALL_HELM_SOURCE_CHANGED",
+	});
+	assert.equal(spawns, 0);
 });
