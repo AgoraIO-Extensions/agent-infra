@@ -63,6 +63,7 @@ test("compatibility login leaves cookie material out of Owner serialization and 
 	});
 	const login = await adapter.loginOwner(cancellation);
 	assert.equal(login.mode, "compatibility");
+	assert.ok(Object.isFrozen(login));
 	assert.deepEqual(JSON.parse(JSON.stringify(login.user)), {
 		name: "owner",
 		userId: boundOwnerId,
@@ -324,6 +325,7 @@ test("local and hosted Owner login retain the original verified browser and neve
 		const adapter = createAcceptanceOwner(f.inputs);
 		const login = await adapter.loginOwner(cancellation);
 		assert.equal(login.mode, "oidc");
+		assert.ok(Object.isFrozen(login));
 		assert.equal(login.user.name, "owner");
 		const headers = adapter.ownedHeaders(login.user);
 		assert.ok(

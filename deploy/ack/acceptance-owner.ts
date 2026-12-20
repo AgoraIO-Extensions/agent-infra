@@ -105,7 +105,7 @@ export function createAcceptanceOwner(selection: LoginOptions) {
 		active = cancellation;
 		if (config.mode === "compatibility") {
 			const user = await compatibilityLogin(origin, boundOwnerId, config, cancellation);
-			return login = { mode: "compatibility", user };
+			return login = Object.freeze({ mode: "compatibility", user });
 		}
 		try {
 			const [address] = await cancellation.untilCancelled(config.resolveHost);
@@ -116,7 +116,7 @@ export function createAcceptanceOwner(selection: LoginOptions) {
 			}));
 			requireActive(cancellation.signal);
 			oidcRelease!.authenticatedHeaders(user);
-			return login = { mode: "oidc", user };
+			return login = Object.freeze({ mode: "oidc", user });
 		} catch {
 			requireActive(cancellation.signal);
 			throw new Error(oidcError);
