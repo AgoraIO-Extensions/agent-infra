@@ -1,0 +1,15 @@
+cluster: ""
+targetNamespace: ""
+nodes: []
+image: ""
+servingSecret: ""
+historyClaim: ""
+historyRetentionHours: 2
+historyRetentionSizeGB: 1
+dnsNamespace: ""
+managedExportersNamespace: ""
+managedInventoryTarget: ""
+selfHostedExportersNamespace: ""
+platformClientIssuer: ""
+grafanaRelease: ""
+includeAcceptanceFixture: false

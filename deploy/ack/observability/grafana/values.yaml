@@ -1,0 +1,17 @@
+host: ""
+ingressClassName: ""
+tlsSecret: ""
+databaseSecret: ""
+armsCredentialsSecret: ""
+metricsClientTLSSecret: ""
+databaseCA: ""
+grafanaImage: ""
+gatewayImage: ""
+dashboardJson: ""
+datasourceYaml: ""
+providerYaml: ""
+imagePullSecrets: []
+queryObserver:
+  configJson: ""
+  image: ""
+  databaseSecret: ""

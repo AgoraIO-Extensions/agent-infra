@@ -1,0 +1,14 @@
+apiVersion: v2
+name: agent-infra-resource-exporters
+description: Kubernetes inventory and Linux host metrics for the operations collector
+type: application
+version: 0.1.0
+dependencies:
+  - name: kube-state-metrics
+    alias: inventory
+    version: 9.1.0
+    repository: https://prometheus-community.github.io/helm-charts
+  - name: prometheus-node-exporter
+    alias: nodes
+    version: 6.0.0
+    repository: https://prometheus-community.github.io/helm-charts
