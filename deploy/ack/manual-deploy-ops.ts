@@ -4,6 +4,7 @@ import { constants } from "node:os";
 import { dirname, join, sep } from "node:path";
 import { parseArgs } from "node:util";
 import { loadPreviewLane } from "./preview-installation.ts";
+import { skillPolicyPath } from "./preview-skill-hub.ts";
 import { isPreviewSlot } from "./preview-slot.ts";
 
 // Protected target checks from workflow Spec §10.3. The lane supplies the actual values.
@@ -114,7 +115,7 @@ function guardInstallation(root: string, { namespace, environment }: Target, kub
 function readScannerPolicy(environmentRoot: string) {
 	const invalid = new OperationError("MANUAL_SCANNER_POLICY_INVALID", 1);
 	try {
-		const path = realpathSync(join(environmentRoot, "config/worker/skill-admission-policy.json"));
+		const path = realpathSync(join(environmentRoot, skillPolicyPath));
 		if (!path.startsWith(environmentRoot + sep)) throw invalid;
 		const stat = statSync(path);
 		if (!stat.isFile()) throw invalid;

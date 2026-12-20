@@ -99,6 +99,37 @@ export const skillMaterialization = {
 `runtimeUid` 必须与 Worker UID 不同，并匹配实际 Runtime 文件主体。
 `resolveCurrentOwnerActor` 每次物化均查询当前 Directory/Platform 权威，不能返回固定测试用户。
 
+## p3 受保护预览输入
+
+p3 使用已有的预览发布、材料来源与安装回读。批准的槽位 values 显式设置
+`skillHub.enabled: true`、`skillHub.objectStorage.enabled: true` 和固定 `agentVersion`。
+启用时使用本次应用发布绑定的 Platform API 镜像。扫描器和存储镜像使用该发布的固定镜像。
+同一设置只在一层 values 中声明一次。证书叠加层不能覆盖 Skill Hub 或 Agent Version。
+
+- `.secrets/p3/config/worker/skill-admission-policy.json` 是扫描策略的唯一维护文件。预览输入发布归档
+  收集此文件。渲染把它和 `material/skill-signer-public.pem` 投影到 API、Worker 的
+  `/app/deployment/`。公钥可以来自获准 Git 输入或同槽受保护材料，二者只选一处。
+- 仅在受保护的 `deploy-materials.json` 声明 `material/skill-signer.pem` 为 `pem`，由
+  `secrets.json` 中专用具名 Secret 的唯一键引用该路径。例如 `agent-infra-skill-signer` 的
+  `private.pem`。本次预览渲染验证公私钥配对，API 通过只读文件
+  `/var/run/agent-infra/skill-hub/signer-private.pem` 读取私钥。
+- API 和 Worker 在同一个只读目录读取 `access-key-id`、`secret-access-key`。两键来自
+  `skillHub.objectStorage` 所选版本化存储的现有专用 Secret，均映射到同槽受保护的 `material/`
+  文本材料。配置模块读取 `AGENT_INFRA_SKILL_OBJECT_STORAGE_ENDPOINT`、
+  `AGENT_INFRA_SKILL_OBJECT_STORAGE_BUCKET` 及既有 `AGENT_INFRA_AGENT_VERSION`。File Exchange
+  继续使用其自身批准的凭据引用。
+- 发布前回读实际模板中的 API、Worker 固定版本、扫描策略、公钥、具名挂载与存储 bucket。
+  继续使用原 bucket Job 的 versioning 启用和状态回读。读取安装时核对槽位、命名空间 UID 与
+  安装标识，变更受保护材料后沿既有入口重新准备和回读。
+
+首装从本次 source-bound API 镜像读取真实扫描器的 `describe()`。使用已有
+`createClamAvSkillPackageScannerV1` 和镜像内 `/usr/bin/clamscan`、`/var/lib/clamav`，核对
+已批准的 `scannerId`、`policyRevision`、`maximumReceiptAgeMs`，把实际 `engineVersion`
+和 `rulesetDigest` 写回同一维护文件。若需要从运行 Pod 取数，可先安装同源 p3 基线，
+从该 API 镜像内置的扫描器和规则库回读。启用时 API 的扫描器 init container 对实际投影
+再次计算版本和摘要，匹配后 API 才启动。运行中使用 [Scanner 维护入口](MANUAL-DEPLOY-OPS.md) 回读。
+固定版本绑定、Worker Applied 和实际 Runtime 交付继续按下文验收。
+
 ## 字节与挂载
 
 此交付方式用于 Worker、Agent 与 Session 不在同一节点、不能共同挂载 RWO 云盘的部署。

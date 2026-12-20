@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import childProcess, { execFileSync, spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync } from "node:crypto";
 import { once } from "node:events";
 import {
 	mkdirSync,
@@ -193,6 +193,274 @@ function fixture(t, id, base = "registry.example/preview-project/agent-infra") {
 		target,
 	};
 }
+
+test("actual p3 Helm render isolates Skill signing and mounts the selected store for only the serving roles", async (t) => {
+	const f = fixture(t, "p3");
+	f.setLane({
+		...f.lane,
+		productionHosts: ["prod.example.test"],
+		standardTemplateRegistry: {
+			...f.lane.standardTemplateRegistry,
+			endpoint: "https://registry.example",
+			imageReferencePrefix: "registry.example",
+			authentication: {
+				realm: "https://registry.example/service/token",
+				service: "fixture",
+			},
+			credentialsSecretRef: {
+				name: "standard-registry",
+				key: "credentials.json",
+			},
+		},
+	});
+	const host = "p3.example.test";
+	const certificate = {
+		publicOrigin: "https://" + host,
+		ingress: {
+			host,
+			enabled: true,
+			className: "nginx",
+			tlsSecret: "preview-tls",
+		},
+		certificates: [
+			{
+				name: "fixture",
+				secretName: "preview-tls",
+				dnsNames: [host],
+				clusterIssuer: "fixture",
+			},
+		],
+	};
+	f.config("environments/p3/certificate.json", certificate);
+	f.config("values-generic-chart-p3.yaml", {});
+	const values = {
+		configuration: { enabled: true },
+		chartSecrets: { enabled: true },
+		agentVersion: "preview-p3-v1",
+		files: {
+			enabled: true,
+			storageCredentialsSecretRef: { name: "fixture-file-exchange-storage" },
+		},
+		skillHub: { enabled: true, objectStorage: { enabled: true } },
+	};
+	f.config("values-p3.yaml", values);
+	const pem = "material/skill-signer.pem";
+	const publicPem = "material/skill-signer-public.pem";
+	const policyFile = "skill-admission-policy.json";
+	const workerPolicy = "config/worker/" + policyFile;
+	const access = "material/object-storage-access-key-id";
+	const secret = "material/object-storage-secret-access-key";
+	const policy = {
+		scannerId: "clamav",
+		policyRevision: "preview-v1",
+		maximumReceiptAgeMs: 86400000,
+		engineVersion: "ClamAV 1.4.6/27000/fixture",
+		rulesetDigest: "a".repeat(64),
+	};
+	const descriptor = {
+		schemaVersion: 1,
+		slot: "p3",
+		namespace: f.namespace,
+		installationId,
+		namespaceUid: uid,
+		version: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+		files: { [pem]: "pem", [access]: "text", [secret]: "text" },
+	};
+	f.config("environments/p3/deploy-materials.json", descriptor);
+	const materialItems = {
+		"fixture-signer": { keys: { "private.pem": pem } },
+		"agent-infra-skill-store": {
+			keys: { accessKeyId: access, secretAccessKey: secret },
+		},
+	};
+	f.material("secrets.json", { items: materialItems });
+	const pair = generateKeyPairSync("ed25519");
+	f.material(pem, pair.privateKey.export({ type: "pkcs8", format: "pem" }));
+	f.material(publicPem, pair.publicKey.export({ type: "spki", format: "pem" }));
+	f.material(access, "fixture-minio-access");
+	f.material(secret, "fixture-minio-secret");
+	f.material(workerPolicy, policy);
+	const fileConfigPath = "config/api/file-deployment.json";
+	const files = {
+		storage: { credentialsFile: "/var/run/agent-infra/file-storage/s3.json" },
+	};
+	f.material(fileConfigPath, files);
+	const helm = (args) =>
+		execFileSync("helm", args, {
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+	const render = (overrides = {}) =>
+		renderPreviewChart({
+			slot: f.slot,
+			release: f.release,
+			chart,
+			work: f.root,
+			ingressClassName: "nginx",
+			skillHubEnabled: true,
+			options: { pending: true, expectedUid: uid },
+			helm,
+			kube: () => JSON.stringify({ serverVersion: { gitVersion: "v1.36.0" } }),
+			...overrides,
+		});
+	const { documents } = await render();
+	const get = (kind, name) =>
+		documents.find(
+			(object) => object.kind === kind && object.metadata.name === name,
+		);
+	for (const role of ["api", "worker"]) {
+		const pod = get("Deployment", "agent-infra-" + role).spec.template.spec;
+		const app = pod.containers.find(
+			(container) => container.name === "platform-" + role,
+		);
+		const mount = app.volumeMounts.find(
+			(mount) => mount.name === "preview-skill-hub",
+		);
+		assert.deepEqual(mount, {
+			name: "preview-skill-hub",
+			mountPath: "/var/run/agent-infra/skill-hub",
+			readOnly: true,
+		});
+		assert.equal(
+			app.env.find((entry) => entry.name === "AGENT_INFRA_AGENT_VERSION").value,
+			"preview-p3-v1",
+		);
+		assert.equal(
+			app.env.find(
+				(entry) => entry.name === "AGENT_INFRA_SKILL_OBJECT_STORAGE_BUCKET",
+			).value,
+			"agent-infra-skill-packages",
+		);
+		const volumes = pod.volumes.find((entry) => entry.name === mount.name)
+			.projected.sources;
+		assert.deepEqual(
+			volumes.map((source) => source.secret.name),
+			role === "api"
+				? ["agent-infra-skill-store", "fixture-signer"]
+				: ["agent-infra-skill-store"],
+		);
+		for (const container of pod.initContainers ?? [])
+			assert.ok(
+				!container.volumeMounts?.some((entry) => entry.name === mount.name),
+			);
+		const roleSecret = get(
+			"Secret",
+			pod.volumes.find((entry) => entry.name === role + "-configuration").secret
+				.secretName,
+		);
+		assert.deepEqual(
+			JSON.parse(Buffer.from(roleSecret.data[policyFile], "base64")),
+			policy,
+		);
+		assert.equal(
+			roleSecret.data["skill-signer-public.pem"],
+			Buffer.from(
+				pair.publicKey.export({ type: "spki", format: "pem" }),
+			).toString("base64"),
+		);
+		assert.equal(roleSecret.data["skill-signer.pem"], undefined);
+	}
+	assert.ok(get("Service", "agent-infra-minio"));
+	assert.ok(get("Job", "agent-infra-minio-bucket"));
+	assert.ok(
+		get(
+			"Deployment",
+			"agent-infra-api",
+		).spec.template.spec.containers[0].env.some(
+			(entry) =>
+				entry.name === "PLATFORM_API_FILE_DEPLOYMENT_CONFIGURATION_FILE",
+		),
+	);
+	const rejectBeforeHelm = (changes = {}) =>
+		assert.rejects(
+			render({ helm: () => assert.fail("Unexpected Helm call"), ...changes }),
+			/PREVIEW_SKILL_HUB_INPUT_INVALID|PREVIEW_RENDER_PATH_INVALID|PREVIEW_RENDER_SOURCE_INVALID/u,
+		);
+	await rejectBeforeHelm({
+		release: {
+			...f.release,
+			source: { ...f.release.source, previewSlot: "p2" },
+		},
+	});
+	f.config("environments/p3/deploy-materials.json", {
+		...descriptor,
+		installationId: uid,
+	});
+	await rejectBeforeHelm();
+	f.config("environments/p3/deploy-materials.json", descriptor);
+	f.config("environments/p3/certificate.json", {
+		...certificate,
+		agentVersion: "overwritten",
+	});
+	await rejectBeforeHelm();
+	f.config("environments/p3/certificate.json", certificate);
+	f.material(
+		publicPem,
+		generateKeyPairSync("ed25519").publicKey.export({
+			type: "spki",
+			format: "pem",
+		}),
+	);
+	await rejectBeforeHelm();
+	f.material(publicPem, pair.publicKey.export({ type: "spki", format: "pem" }));
+	f.material("secrets.json", {
+		items: { ...materialItems, "duplicate-storage": { keys: { access } } },
+	});
+	await rejectBeforeHelm();
+	f.material("secrets.json", { items: materialItems });
+	const misplaced = f.material("config/api/" + policyFile, policy);
+	await rejectBeforeHelm();
+	unlinkSync(misplaced);
+	f.material(workerPolicy, { ...policy, rulesetDigest: "not-a-ruleset" });
+	await rejectBeforeHelm();
+	unlinkSync(join(f.root, ".secrets/p3", workerPolicy));
+	await rejectBeforeHelm();
+	f.material(workerPolicy, policy);
+	await assert.rejects(
+		render({
+			helm: (args) => {
+				const result = helm(args);
+				return args[0] === "template"
+					? result.replaceAll('value: "preview-p3-v1"', 'value: "unexpected"')
+					: result;
+			},
+		}),
+		/PREVIEW_SKILL_HUB_INPUT_INVALID/u,
+	);
+
+	f.material(fileConfigPath, {
+		storage: {
+			credentialsFile: "/var/run/agent-infra/skill-hub/access-key-id",
+		},
+	});
+	await assert.rejects(render(), /PREVIEW_SKILL_HUB_INPUT_INVALID/u);
+	f.material(fileConfigPath, files);
+
+	// File Exchange can keep using the original chart storage wiring while the role mounts are disabled.
+	f.config("values-p3.yaml", {
+		...values,
+		skillHub: { ...values.skillHub, enabled: false },
+	});
+	const disabled = await render({ skillHubEnabled: false });
+	assert.ok(
+		disabled.documents.some(
+			(object) =>
+				object.kind === "Job" &&
+				object.metadata.name === "agent-infra-minio-bucket",
+		),
+	);
+	assert.ok(!disabled.manifest.includes("preview-skill-hub"));
+	assert.ok(
+		!disabled.manifest.includes("AGENT_INFRA_SKILL_OBJECT_STORAGE_ENDPOINT"),
+	);
+	assert.ok(!disabled.manifest.includes(policyFile));
+	assert.ok(
+		!disabled.documents.some(
+			(object) =>
+				object.kind === "Secret" && object.metadata.name === "fixture-signer",
+		),
+	);
+});
 
 function roleInitializationFixture(f) {
 	const postgresInitializationSecret = "approved-postgres-init";

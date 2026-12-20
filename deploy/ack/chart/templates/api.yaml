@@ -71,6 +71,7 @@ spec:
         {{- include "ack.securityContext" . | nindent 8 }}
       {{- include "ack.scheduling" .Values.scheduling.api | nindent 6 }}
       {{- $skillHub := .Values.skillHub | default dict }}
+      {{- include "ack.validatePreviewSkillHub" . }}
       {{- $callbackAuth := $platformApi.connectionCallbackAuthSecretRef }}
       {{- $manualInstall := .Values.connectionManualInstallation | default dict }}
       {{- $callbackHostCa := and $callbackAuth $manualInstall.enabled $manualInstall.hostCaSecretRef }}
@@ -133,6 +134,27 @@ spec:
               exec /opt/agent-infra/skill-scanner/bin/clamscan "$@"
               EOF
               chmod 0755 /scanner/bin/clamscan-wrapper
+              {{- if $skillHub.previewMaterials }}
+              node --input-type=module <<'EOF'
+              import { readFileSync } from "node:fs";
+              import { createClamAvSkillPackageScannerV1 } from "@agent-infra/object-storage";
+              try {
+                const policy = JSON.parse(readFileSync("/scanner-policy.json", "utf8"));
+                process.env.LD_LIBRARY_PATH = "/scanner/lib:/scanner/usr-lib";
+                const scanner = createClamAvSkillPackageScannerV1({
+                  scannerId: policy.scannerId, policyRevision: policy.policyRevision,
+                  maximumReceiptAgeMs: policy.maximumReceiptAgeMs, timeoutMs: 60_000,
+                  executable: "/scanner/bin/clamscan", databaseDirectory: "/scanner/db",
+                });
+                const actual = await scanner.describe();
+                if (actual.engineVersion !== policy.engineVersion || actual.rulesetDigest !== policy.rulesetDigest)
+                  throw new Error();
+              } catch {
+                console.error("PREVIEW_SKILL_SCANNER_POLICY_MISMATCH");
+                process.exitCode = 1;
+              }
+              EOF
+              {{- end }}
           securityContext:
             runAsNonRoot: false
             runAsUser: 0
@@ -142,6 +164,9 @@ spec:
           resources: {{ toYaml .Values.resources.api | nindent 12 }}
           volumeMounts:
             - {name: skill-scanner, mountPath: /scanner}
+            {{- if $skillHub.previewMaterials }}
+            - {name: api-configuration, mountPath: /scanner-policy.json, subPath: skill-admission-policy.json, readOnly: true}
+            {{- end }}
         {{- end }}
       {{- end }}
       containers:
@@ -237,6 +262,9 @@ spec:
             {{- with .Values.agentVersion }}
             - {name: AGENT_INFRA_AGENT_VERSION, value: {{ . | quote }}}
             {{- end }}
+            {{- if $skillHub.previewMaterials }}
+            {{- include "ack.previewSkillHubEnv" . | nindent 12 }}
+            {{- end }}
             - name: PLATFORM_DATABASE_URL
               valueFrom: {secretKeyRef: {name: {{ .Values.secrets.database }}, key: url}}
             - {name: AGENT_INFRA_ENCRYPTION_PUBLIC_KEY_FILE, value: /var/run/agent-infra/encryption-public-key/public.pem}
@@ -324,6 +352,9 @@ spec:
             {{- end }}
             {{- if $skillHub.enabled }}
             - {name: skill-scanner, mountPath: /opt/agent-infra/skill-scanner, readOnly: true}
+            {{- if $skillHub.previewMaterials }}
+            - {name: preview-skill-hub, mountPath: /var/run/agent-infra/skill-hub, readOnly: true}
+            {{- end }}
             {{- end }}
         {{- if and .Values.automaticTemplatePublication.enabled .Values.automaticTemplatePublication.clusterTLS }}
         - name: publication-tls
@@ -390,6 +421,9 @@ spec:
             items: [{key: service-token, path: service-token}]
         {{- end }}
         - {name: api-configuration, secret: {secretName: {{ include "agentInfra.apiConfigurationSecret" . }}}}
+        {{- if $skillHub.previewMaterials }}
+        {{- include "ack.previewSkillHubVolume" (dict "root" . "api" true) | nindent 8 }}
+        {{- end }}
         {{- with $fileStorageCredentials }}
         - name: file-storage-credentials
           secret:

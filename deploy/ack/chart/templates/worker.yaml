@@ -8,6 +8,7 @@
 {{- fail "ACS does not support sigCorePilot; keep sigCorePilot=off" }}
 {{- end }}
 {{- $skillHub := .Values.skillHub | default dict }}
+{{- include "ack.validatePreviewSkillHub" . }}
 {{- $hostnameCertificates := .Values.worker.hostnameCertificates | default dict }}
 {{- $nativeMetadata := .Values.worker.nativeMetadataGateway | default dict }}
 {{- $nativeMetadataApiOrigin := $nativeMetadata.platformApiOrigin | default (printf "http://agent-infra-api.%s.svc:3000" (include "ack.workloadNamespace" .)) }}
@@ -213,6 +214,9 @@ spec:
             {{- with .Values.agentVersion }}
             - {name: AGENT_INFRA_AGENT_VERSION, value: {{ . | quote }}}
             {{- end }}
+            {{- if $skillHub.previewMaterials }}
+            {{- include "ack.previewSkillHubEnv" . | nindent 12 }}
+            {{- end }}
             {{- with .Values.sessionRuntimeScheduling.sdkWritePhase }}
             - {name: AGENT_INFRA_SDK_SESSION_WRITE_PHASE, value: {{ . | quote }}}
             {{- end }}
@@ -302,6 +306,9 @@ spec:
             {{- end }}
             {{- if $skillHub.enabled }}
             - {name: worker-configuration, mountPath: /app/deployment, readOnly: true}
+            {{- if $skillHub.previewMaterials }}
+            - {name: preview-skill-hub, mountPath: /var/run/agent-infra/skill-hub, readOnly: true}
+            {{- end }}
             - {name: skill-assembly, mountPath: /var/lib/agent-infra/skill-assembly}
             {{- end }}
       volumes:
@@ -325,6 +332,9 @@ spec:
         - {name: skill-assembly, emptyDir: {medium: Memory, sizeLimit: 128Mi}}
         {{- end }}
         - {name: worker-configuration, secret: {secretName: {{ include "agentInfra.workerConfigurationSecret" . }}, defaultMode: 288}}
+        {{- if $skillHub.previewMaterials }}
+        {{- include "ack.previewSkillHubVolume" (dict "root" . "api" false) | nindent 8 }}
+        {{- end }}
         {{- with .Values.personalRelayKeyMetadataSecretRef }}
         {{- include "agentInfra.personalRelayKeyMetadataVolume" . | nindent 8 }}
         {{- end }}

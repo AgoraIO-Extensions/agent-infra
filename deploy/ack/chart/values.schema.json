@@ -572,6 +572,13 @@
       "properties": {
         "enabled": {"type": "boolean"},
         "scannerImage": {"type": "string", "pattern": "^(?:|[a-z0-9./:_-]+@sha256:[0-9a-f]{64})$"},
+        "previewMaterials": {
+          "type": "object", "additionalProperties": false, "required": ["name", "key"],
+          "properties": {
+            "name": {"type": "string", "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"},
+            "key": {"type": "string", "pattern": "^[A-Za-z0-9._-]+$"}
+          }
+        },
         "objectStorage": {
           "type": "object", "additionalProperties": false, "required": ["enabled", "image", "secretName", "accessKeyKey", "secretKeyKey", "bucket", "storageClass", "storageSize"],
           "properties": {

@@ -19,6 +19,10 @@ import { piCheckpointSqlKey, piCheckpointSqlPath } from "./pi-checkpoint-readonl
 import { parsePreviewBrowserSite, precheckBrowserSite } from "./preview-browser-acceptance-site.ts";
 import { browserOperatorKeyIdentity } from "./preview-browser-operator.ts";
 import { previewRecoveryBinding } from "./preview-recovery-input.ts";
+import {
+	previewSkillHubInvalid, skillPolicyPath,
+	skillPublicKeyPath, skillReservedRolePaths, verifyPreviewSkillPolicy, verifyPreviewSkillSigner,
+} from "./preview-skill-hub.ts";
 import { matchesPreviewCandidateInstallation, previewNamespace, previewSlot, type PreviewSlot } from "./preview-slot.ts";
 
 const repository = "AgoraIO-Extensions/agent-infra";
@@ -573,6 +577,22 @@ function publishableInputs(data: ReturnType<typeof previewData>, slot: PreviewSl
 			check(keys && typeof keys === "object" && !Array.isArray(keys));
 			for (const path of Object.values(keys)) required.add(path);
 		}
+		if (slot === "p3") {
+			// The publisher has no Helm or workspace dependencies. The writer evaluates the
+			// approved values and requires this policy before an enabled release can render.
+			check(!Object.hasOwn(descriptor.files, skillPolicyPath));
+			const policy = read(paths.secrets + skillPolicyPath);
+			if (policy) {
+				for (const path of skillReservedRolePaths)
+					check(!Object.hasOwn(descriptor.files, path) && !data.contains(paths.secrets + path));
+				verifyPreviewSkillPolicy(policy);
+				if (!Object.hasOwn(descriptor.files, skillPublicKeyPath)) {
+					const publicKey = read(paths.secrets + skillPublicKeyPath);
+					if (publicKey) verifyPreviewSkillSigner(publicKey);
+				}
+			}
+		}
+
 		const identities = "config/api/deployment-identities.json";
 		check(!Object.hasOwn(descriptor.files, identities));
 		read(paths.secrets + identities);
@@ -803,7 +823,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 				(registryBinding ? "registry_binding=" + JSON.stringify(registryBinding) + "\n" : ""), { flag:"a" });
 		}
 	} catch (error) {
-		console.error(error instanceof Error && ["PREVIEW_DESTROY_CONFIRMATION_REQUIRED", "PREVIEW_SLOT_REGISTRY_NOT_CONFIGURED", "PREVIEW_SLOT_CONFIGURATION_NOT_READY", "PREVIEW_BROWSER_SITE_INVALID", "PREVIEW_PRIVATE_MAIN_MOVED"].includes(error.message)
+		console.error(error instanceof Error && ["PREVIEW_DESTROY_CONFIRMATION_REQUIRED", "PREVIEW_SLOT_REGISTRY_NOT_CONFIGURED", "PREVIEW_SLOT_CONFIGURATION_NOT_READY", "PREVIEW_BROWSER_SITE_INVALID", "PREVIEW_PRIVATE_MAIN_MOVED", previewSkillHubInvalid].includes(error.message)
 			? error.message : "PREVIEW_INPUT_PUBLICATION_FAILED");
 		process.exitCode = 1;
 	}

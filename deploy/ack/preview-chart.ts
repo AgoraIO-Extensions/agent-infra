@@ -1,12 +1,16 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import { join, posix } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { parseAllDocuments, parseDocument } from "yaml";
 import { initializationFromResources, previewDatabaseInitializationScript } from "./database-initialization.ts";
 import { browserSiteName, validateBrowserSiteIngress, type BrowserSiteProjection } from "./preview-browser-acceptance-site.ts";
 import { privateBytes } from "./private-input.ts";
 import { loadPreviewLane, type PreviewInstallationSlot } from "./preview-installation.ts";
 import { renderPreviewValues } from "./preview-render-values.ts";
+import {
+	previewSkillHubInvalid, skillMount, skillPolicyFile, skillPublicKeyFile, skillStoreEndpoint,
+} from "./preview-skill-hub.ts";
 import { previewSlot } from "./preview-slot.ts";
 
 type Render = {
@@ -71,6 +75,117 @@ export function verifyClaudePaseoRoleProjection(
 	}
 }
 
+function verifyPreviewSkillHubProjection(
+	documents: Record<string, any>[], values: Awaited<ReturnType<typeof renderPreviewValues>>,
+) {
+	const invalid = previewSkillHubInvalid;
+	const expected = values.previewSkillHub;
+	if (!expected) return;
+	const { agentVersion, store, signer, policy, publicKey } = expected;
+	const { secretName, accessKeyKey, secretKeyKey, bucket } = store;
+	const get = (kind: string, name: string) => documents.find(object => object.kind === kind && object.metadata.name === name);
+	const deployment = (role: string) => get("Deployment", "agent-infra-" + role)?.spec?.template?.spec;
+	const refs = new Set([secretName, signer.name]);
+	const storageSource = { secret: { name: secretName, items: [
+		{ key: accessKeyKey, path: "access-key-id" }, { key: secretKeyKey, path: "secret-access-key" },
+	] } };
+	const privateSource = { secret: { name: signer.name, items: [{ key: signer.key, path: "signer-private.pem" }] } };
+	for (const [name, keys] of [[secretName, [accessKeyKey, secretKeyKey]], [signer.name, [signer.key]]] as const) {
+		const data = get("Secret", name)?.data;
+		assert(data && Object.keys(data).length === keys.length &&
+			keys.every(key => data[key] && data[key] === values.values.chartSecrets.items[name]?.data[key]), invalid);
+	}
+	for (const role of ["api", "worker"] as const) {
+		const pod = deployment(role);
+		const containers = pod?.containers?.filter((entry: any) => entry.name === "platform-" + role);
+		const container = containers?.[0];
+		const mounts = container?.volumeMounts ?? [];
+		const mount = (name: string) => mounts.filter((entry: any) => entry.name === name);
+		const volumes = pod?.volumes?.filter((entry: any) => entry.name === "preview-skill-hub");
+		const source = role === "api" ? [storageSource, privateSource] : [storageSource];
+		assert(containers?.length === 1 && container.image === values.values.images[role] && volumes?.length === 1 &&
+			isDeepStrictEqual(volumes[0].projected, { defaultMode: 288, sources: source }) &&
+			isDeepStrictEqual(mount("preview-skill-hub"), [{ name: "preview-skill-hub", mountPath: skillMount, readOnly: true }]), invalid);
+		for (const [name, value] of Object.entries({
+			AGENT_INFRA_AGENT_VERSION: agentVersion,
+			AGENT_INFRA_SKILL_OBJECT_STORAGE_ENDPOINT: skillStoreEndpoint,
+			AGENT_INFRA_SKILL_OBJECT_STORAGE_BUCKET: bucket,
+		})) {
+			const matching = container.env?.filter((entry: any) => entry.name === name);
+			assert(isDeepStrictEqual(matching, [{ name, value }]), invalid);
+		}
+		const name = role + "-configuration";
+		const config = pod.volumes.find((entry: any) => entry.name === name)?.secret;
+		const body = get("Secret", config?.secretName)?.data;
+		assert(config && !config.items && body?.[skillPolicyFile] === policy && body?.[skillPublicKeyFile] === publicKey &&
+			mount(name).some((entry: any) => entry.mountPath === "/app/deployment" && entry.readOnly && !entry.subPath && !entry.subPathExpr), invalid);
+		if (role === "api") {
+			const fileConfigVar = container.env?.find((entry: any) => entry.name === "PLATFORM_API_FILE_DEPLOYMENT_CONFIGURATION_FILE");
+			const file = fileConfigVar?.value;
+			if (typeof file === "string" && file.startsWith("/app/deployment/")) {
+				const configData = body[file.slice("/app/deployment/".length)];
+				if (configData) {
+					try {
+						JSON.parse(Buffer.from(configData, "base64").toString("utf8"), (_key, entry) => {
+							if (typeof entry === "string" && posix.isAbsolute(entry)) {
+								const path = posix.normalize(entry);
+								assert(path !== skillMount && !path.startsWith(skillMount + "/"));
+							}
+							return entry;
+						});
+					} catch { throw new Error(invalid); }
+				}
+			}
+			const scanners = pod.initContainers?.filter((entry: any) => entry.name === "skill-scanner-runtime");
+			assert(scanners?.length === 1 && scanners[0].image === values.values.images.api &&
+				scanners[0].volumeMounts?.some((entry: any) => entry.name === name && entry.mountPath === "/scanner-policy.json" &&
+					entry.subPath === skillPolicyFile && entry.readOnly === true), invalid);
+		}
+	}
+	const site = get("Service", "agent-infra-minio");
+	const job = get("Job", "agent-infra-minio-bucket");
+	const minio = deployment("minio")?.containers?.find((entry: any) => entry.name === "minio");
+	const bucketJob = job?.spec?.template?.spec?.containers?.find((entry: any) => entry.name === "bucket");
+	assert(site?.spec?.ports?.some((port: any) => port.name === "s3" && port.port === 9000) &&
+		bucketJob?.env?.some((entry: any) => entry.name === "MINIO_BUCKET" && entry.value === bucket), invalid);
+	for (const container of [minio, bucketJob]) {
+		for (const [name, key] of [["MINIO_ROOT_USER", accessKeyKey], ["MINIO_ROOT_PASSWORD", secretKeyKey]]) {
+			assert(isDeepStrictEqual(container?.env?.filter((entry: any) => entry.name === name),
+				[{ name, valueFrom: { secretKeyRef: { name: secretName, key } } }]), invalid);
+		}
+	}
+
+	// Reject any additional consumer introduced by higher-precedence chart inputs.
+	for (const object of documents) {
+		const name = object.metadata.name;
+		const pod = object.kind === "Pod" ? object.spec :
+			object.spec?.template?.spec ?? object.spec?.jobTemplate?.spec?.template?.spec;
+		if (object.kind === "Certificate") assert(!refs.has(object.spec?.secretName), invalid);
+		if (object.kind === "Ingress") assert(!object.spec?.tls?.some((entry: any) => refs.has(entry.secretName)), invalid);
+		if (object.kind === "ServiceAccount")
+			assert(![...(object.secrets ?? []), ...(object.imagePullSecrets ?? [])].some(entry => refs.has(entry.name)), invalid);
+		if (!pod) continue;
+		const role = object.kind === "Deployment" && ["agent-infra-api", "agent-infra-worker"].includes(name) ? name.slice("agent-infra-".length) : undefined;
+		assert(!pod.imagePullSecrets?.some((entry: any) => refs.has(entry.name)), invalid);
+		for (const volume of pod.volumes ?? []) {
+			if (volume.name === "preview-skill-hub" && role) continue;
+			assert(!refs.has(volume.secret?.secretName) &&
+				!volume.projected?.sources?.some((entry: any) => refs.has(entry.secret?.name)), invalid);
+		}
+		for (const container of [...(pod.containers ?? []), ...(pod.initContainers ?? []), ...(pod.ephemeralContainers ?? [])]) {
+			assert(!container.envFrom?.some((entry: any) => refs.has(entry.secretRef?.name)) &&
+				!container.volumeMounts?.some((entry: any) => entry.name === "preview-skill-hub" &&
+					(!role || !pod.containers?.includes(container) || container.name !== "platform-" + role)), invalid);
+			for (const variable of container.env ?? []) {
+				const ref = variable.valueFrom?.secretKeyRef;
+				if (!ref || !refs.has(ref.name)) continue;
+				assert(ref.name === secretName && (container === minio || container === bucketJob) &&
+					["MINIO_ROOT_USER", "MINIO_ROOT_PASSWORD"].includes(variable.name), invalid);
+			}
+		}
+	}
+}
+
 export async function renderPreviewChart({ slot, release, chart, work, ingressClassName, skillHubEnabled, postgresInitializationSecret, options, provenance, browserSite, browserSiteRevision, helm, kube }: Render) {
 	const selected = previewSlot(slot.id);
 	const root = realpathSync(slot.laneRoot);
@@ -94,6 +209,11 @@ export async function renderPreviewChart({ slot, release, chart, work, ingressCl
 	// The overlay outranks the generated values in Helm, so it must not replace the checked ImageCache groups (engineering Spec §10.1).
 	assert(!Object.hasOwn(overlay, "imageCaches") && !Object.hasOwn(overlay, "deploymentRelease"), invalid);
 	const values = await renderPreviewValues(slot, release, options);
+	if (selected === "p3") {
+		assert(skillHubEnabled === Boolean(values.previewSkillHub) &&
+			!Object.hasOwn(overlay, "skillHub") && !Object.hasOwn(overlay, "agentVersion"), previewSkillHubInvalid);
+	}
+
 	const provenanceJson = provenance && JSON.stringify(provenance);
 	const invalidInitialization = "PREVIEW_POSTGRES_INITIALIZATION_INVALID";
 	if (postgresInitializationSecret && values.values.postgres.requireRoleInitialization) {
@@ -130,6 +250,7 @@ export async function renderPreviewChart({ slot, release, chart, work, ingressCl
 	const args = [...targetArgs, ...valuesArgs];
 	const manifest = helm(["template", name, chart, ...args]);
 	const documents = previewChartDocuments(manifest, namespace);
+	verifyPreviewSkillHubProjection(documents, values);
 	verifyClaudePaseoRoleProjection(documents, options?.candidateBinding,
 		values.claudePaseoCandidate ? values.values.configuration.worker?.["browser-conformance-candidate.json"] : undefined);
 	const ingresses = documents.filter(object => object.kind === "Ingress");

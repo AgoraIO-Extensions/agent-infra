@@ -1298,6 +1298,74 @@ test("a Web-only p2 publishes, projects and validates without optional signing m
 	await assert.rejects(project, /PREVIEW_SLOT_CONFIGURATION_NOT_READY/);
 });
 
+test("p3 Skill Hub archives the maintained Worker policy and keeps signing and storage credentials protected", (t) => {
+	const f = publisher(t, "p3", "deploy");
+	const base = ".secrets/p3/";
+	writeFileSync(
+		f.event,
+		JSON.stringify({
+			inputs: { command: "deploy", slot: "p3", source_sha: "c".repeat(40) },
+		}),
+	);
+	const descriptorPath = f.file("environments/p3/deploy-materials.json");
+	const descriptor = JSON.parse(readFileSync(descriptorPath));
+	const signer = "material/skill-signer.pem";
+	const access = "material/object-storage-access-key-id";
+	const secret = "material/object-storage-secret-access-key";
+	Object.assign(descriptor.files, { [access]: "text", [secret]: "text" });
+	writeFileSync(descriptorPath, JSON.stringify(descriptor));
+	writeFileSync(
+		f.file(base + "secrets.json"),
+		JSON.stringify({
+			items: {
+				oidc: { keys: { secret: "material/oidc-client-secret" } },
+				"p3-skill-signer": { keys: { "private.pem": signer } },
+				"p3-skill-store": {
+					keys: { accessKeyId: access, secretAccessKey: secret },
+				},
+			},
+		}),
+	);
+	writeFileSync(f.file("values-generic-chart-p3.yaml"), "{}");
+	const values = {
+		agentVersion: "preview-p3-v1",
+		skillHub: {
+			enabled: true,
+			objectStorage: {
+				enabled: true,
+				secretName: "p3-skill-store",
+				accessKeyKey: "accessKeyId",
+				secretKeyKey: "secretAccessKey",
+				bucket: "p3-skill-packages",
+			},
+		},
+	};
+	writeFileSync(f.file("values-p3.yaml"), JSON.stringify(values));
+	const policy = JSON.stringify({
+		scannerId: "clamav",
+		policyRevision: "preview-v1",
+		maximumReceiptAgeMs: 86400000,
+		engineVersion: "ClamAV 1.4.6/27000/fixture",
+		rulesetDigest: "a".repeat(64),
+	});
+	const policyPath = "config/worker/skill-admission-policy.json";
+	mkdirSync(dirname(f.file(base + policyPath)), { recursive: true });
+	writeFileSync(f.file(base + policyPath), policy);
+	const { publicKey } = generateKeyPairSync("ed25519");
+	writeFileSync(
+		f.file(base + "material/skill-signer-public.pem"),
+		publicKey.export({ type: "spki", format: "pem" }),
+	);
+	const sha = f.commit();
+	publishInputs(f.env);
+	const work = join(f.dir, "skill-hub");
+	mkdirSync(work);
+	const root = readInputs(work, "fake", sha, f.env, "p3");
+	assert.equal(readFileSync(join(root, base + policyPath), "utf8"), policy);
+	for (const path of [signer, access, secret])
+		assert.ok(!existsSync(join(root, base + path)));
+});
+
 test("non-p1 publication archives structured database input and refuses a Git SQL initializer", (t) => {
 	const f = publisher(t, "p2", "deploy");
 	const directory = "environments/p2/";

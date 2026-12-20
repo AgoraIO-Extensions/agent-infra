@@ -5,6 +5,11 @@ import { join, sep } from "node:path";
 import { privateBytes } from "./private-input.ts";
 import { loadPreviewLane, type PreviewInstallationSlot } from "./preview-installation.ts";
 import { installedManifestImages } from "./preview-release.ts";
+import {
+	previewSkillHubInvalid, previewSkillHubSignerReference, previewSkillHubSettings, skillPolicyFile,
+	skillPrivateKeyPath, skillPublicKeyFile, skillPublicKeyPath, skillReservedRolePaths,
+	verifyPreviewSkillPolicy, verifyPreviewSkillSigner,
+} from "./preview-skill-hub.ts";
 import { matchesInstalledPreviewSlot, matchesPreviewCandidateInstallation, previewSlot } from "./preview-slot.ts";
 import { inlineWorkerNetworkCapacity } from "./production-evaluation-input.ts";
 
@@ -243,9 +248,25 @@ export async function renderPreviewValues(slot: PreviewInstallationSlot, release
 		return Buffer.from(result).toString("base64");
 	};
 
-	const manifest = json<{ items: Record<string, { type?: string; keep?: boolean; keys: Record<string, string> }> }>(await readPreviewInput(secrets, "secrets.json"));
+	const materialDescriptor = existsSync(join(environment, "deploy-materials.json"))
+		? await readPreviewInput(environment, "deploy-materials.json") : undefined;
+	const materials = materialDescriptor && json(materialDescriptor);
+	const parseDocument = selected === "p3" && existsSync(join(root, "values-p3.yaml"))
+		? (await import("yaml")).parseDocument : undefined;
+	const skillHub = parseDocument ? previewSkillHubSettings(selected, await Promise.all(["values-p3.yaml", "values-generic-chart-p3.yaml"]
+			.map(async path => {
+				const content = await readPreviewInput(root, path);
+				const doc = parseDocument(content.toString("utf8"), { uniqueKeys: true, logLevel: "silent" });
+				assert(!doc.errors.length, previewSkillHubInvalid);
+				return doc.toJS({ maxAliasCount: 20 });
+			}))) : undefined;
+
+	const manifestBytes = await readPreviewInput(secrets, "secrets.json");
+	const manifest = json<{ items: Record<string, { type?: string; keep?: boolean; keys: Record<string, string> }> }>(manifestBytes);
 	assert(manifest?.items && typeof manifest.items === "object" && !Array.isArray(manifest.items), "PREVIEW_RENDER_SECRETS_INVALID");
-	const items = Object.fromEntries(await Promise.all(Object.entries(manifest.items).map(async ([name, item]) => {
+	const secretItems = Object.entries(manifest.items).filter(([, item]) =>
+		selected !== "p3" || skillHub || !item?.keys || !Object.values(item.keys).includes(skillPrivateKeyPath));
+	const items = Object.fromEntries(await Promise.all(secretItems.map(async ([name, item]) => {
 		assert(safeName.test(name) && item?.keys && typeof item.keys === "object" && !Array.isArray(item.keys), "PREVIEW_RENDER_SECRETS_INVALID");
 		const data = Object.fromEntries(await Promise.all(Object.entries(item.keys).map(async ([key, path]) => {
 			assert(safeName.test(key) || /^\.[a-zA-Z0-9_-]+$/u.test(key), "PREVIEW_RENDER_SECRETS_INVALID");
@@ -253,6 +274,34 @@ export async function renderPreviewValues(slot: PreviewInstallationSlot, release
 		})));
 		return [name, { ...(item.type ? { type: item.type } : {}), ...(item.keep === false ? { keep: false } : {}), data }];
 	})));
+
+	let previewSkillHub;
+	if (skillHub) {
+		assert(materials?.schemaVersion === 1 && materials.slot === selected && materials.namespace === lane.namespace &&
+			materials.installationId === installed.installationId &&
+			(materials.namespaceUid === undefined || materials.namespaceUid === installed.namespaceUid) &&
+			release.source?.previewSlot === selected, previewSkillHubInvalid);
+		const signer = previewSkillHubSignerReference(skillHub, materials.files, manifest.items);
+		assert(skillReservedRolePaths.every(path => !existsSync(join(secrets, path))), previewSkillHubInvalid);
+		const [policy, publicKey] = await Promise.all([
+			readPreviewInput(secrets, "config/worker/" + skillPolicyFile), readPreviewInput(secrets, skillPublicKeyPath),
+		]);
+		assert(parseDocument && materialDescriptor, previewSkillHubInvalid);
+		for (const bytes of [policy, manifestBytes, materialDescriptor])
+			assert(!parseDocument(bytes.toString("utf8"), { uniqueKeys: true, logLevel: "silent" }).errors.length,
+				previewSkillHubInvalid);
+		verifyPreviewSkillPolicy(policy);
+		const material = (name: string, key: string) => {
+			const bytes = items[name]?.data[key];
+			assert(bytes, previewSkillHubInvalid);
+			return Buffer.from(bytes, "base64");
+		};
+		verifyPreviewSkillSigner(publicKey, material(signer.name, signer.key));
+		const { secretName, accessKeyKey, secretKeyKey } = skillHub.store;
+		for (const key of [accessKeyKey, secretKeyKey])
+			assert(/^[!-~]{1,4096}$/u.test(material(secretName, key).toString("utf8")), previewSkillHubInvalid);
+		previewSkillHub = { ...skillHub, signer, policy: policy.toString("base64"), publicKey: publicKey.toString("base64") };
+	}
 
 	const missing: string[] = [];
 	const releaseConfiguration = "release-config/" + sourceSha;
@@ -277,6 +326,14 @@ export async function renderPreviewValues(slot: PreviewInstallationSlot, release
 	const worker = configuration.worker!;
 	if (expiredCandidateScopeSha256) delete worker[scopeFile];
 	const api = configuration.api!;
+	if (previewSkillHub) {
+		assert(worker[skillPolicyFile] === previewSkillHub.policy, previewSkillHubInvalid);
+		api[skillPolicyFile] = previewSkillHub.policy;
+		api[skillPublicKeyFile] = worker[skillPublicKeyFile] = previewSkillHub.publicKey;
+	} else if (selected === "p3") {
+		delete worker[skillPolicyFile];
+	}
+
 	const plain = (value?: string) => Buffer.from(value ?? "", "base64").toString("utf8");
 	const candidateFile = "claude-paseo-candidate-binding.json";
 	const tokenFile = "claude-paseo-adoption-token";
@@ -332,14 +389,12 @@ export async function renderPreviewValues(slot: PreviewInstallationSlot, release
 	assert(typeof corpId === "string" && corpId.trim() && json(plain(worker["oidc.json"])).corporationId === corpId, "PREVIEW_RENDER_CORPORATION_INVALID");
 	const operations = await directory(secrets, "config/operations", (_, bytes) => encode(bytes));
 	const configuredOperations = Object.keys(operations).length > 0;
-	const materials = existsSync(join(environment, "deploy-materials.json"))
-		? json(await readPreviewInput(environment, "deploy-materials.json"))
-		: undefined;
 	if (configuredOperations) configuration.operations = operations;
-	return { prefix, releaseReferences: rows.map(image => reference(image.name)), missing, claudePaseoCandidate, values: {
+	return { prefix, previewSkillHub, releaseReferences: rows.map(image => reference(image.name)), missing, claudePaseoCandidate, values: {
 		directory: { corpId }, ...(registry ? { standardTemplateRegistry: registry } : {}), deploymentRelease: release, images,
 		imageCaches: { pullSecret: lane.images.pullSecret, images: [...templateIds.map(id => reference("agent-runtime-" + id)),
 			reference("agent-runtime-host"), images.api, images.worker], groups: [...templates].map(image => [image, images.worker]) },
+		...(previewSkillHub ? { skillHub: { previewMaterials: previewSkillHub.signer } } : {}),
 		postgres: {
 			bootstrapInstallationId: installed.installationId,
 			requireRoleInitialization: materials?.files?.["material/postgres-initialization.sql"] === "role-passwords",
