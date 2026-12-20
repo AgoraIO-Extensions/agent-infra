@@ -1,11 +1,18 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { deliveryEvent } from "../scripts/dev-agents/delivery-event.mjs";
 import {
+	addNotice,
 	consumeWake,
 	openBlocker,
 	own,
@@ -972,4 +979,99 @@ test("patrol defers if the source registration changes before it writes", async 
 		h.notices(OWNER).filter((item) => item.issues.includes(42)),
 		[],
 	);
+});
+
+test("an exact publication receipt deduplicates only its wait registration and owner", async (t) => {
+	const h = setup(t);
+	h.wait("first", 42);
+	assert.equal(h.event().notices, 1);
+	assert.deepEqual(
+		h.read(OWNER).map((notice) => notice.issues),
+		[[42]],
+	);
+
+	// The identical receipt is shared by patrol and direct delivery.
+	await h.round(new Date(h.now.getTime() + 1_000));
+	assert.deepEqual(h.notices(OWNER), []);
+
+	// A new wait for the same Issue, action and target still needs its result.
+	h.wait("first", 42);
+	assert.equal(h.event().notices, 1);
+	assert.deepEqual(
+		h.read(OWNER).map((notice) => notice.issues),
+		[[42]],
+	);
+
+	h.wait("independent", 43);
+	assert.equal(h.event().notices, 1);
+	assert.deepEqual(
+		h.read(OWNER).map((notice) => notice.issues),
+		[[43]],
+	);
+});
+
+test("a verified merge withdraws only the obsolete review for the same head and ownership", async (t) => {
+	const head = "a".repeat(40);
+	const pull = `${repo}/pull/51`;
+	for (const [name, options] of [
+		["exact", {}],
+		["unknown head", { verifiedHead: null }],
+		["different head", { verifiedHead: "b".repeat(40) }],
+		[
+			"mixed review and failure",
+			{ reviewState: `checks:${head}:failed,review:${head}` },
+		],
+		["different issue", { number: 43 }],
+		["different session", { session: OTHER }],
+		["ownership changed", { changedOwner: true }],
+		["preview", { dryRun: true }],
+		["inbox write interrupted", { interrupted: true }],
+		["failed verification", { merged: false }],
+	]) {
+		await t.test(name, (t) => {
+			const h = setup(t);
+			const {
+				verifiedHead = head,
+				reviewState = `review:${head}`,
+				number = 42,
+				session = OWNER,
+				changedOwner,
+				dryRun,
+				interrupted,
+				merged = true,
+			} = options;
+			h.wait("merge-dependency", 42, "pr:51");
+			const notice = (target, key, state, issues) =>
+				addNotice(
+					target,
+					{ key, state, text: key, issues },
+					{ dir: h.dir, now: h.now },
+				);
+			notice(session, "pr-51", reviewState, [number]);
+			notice(OWNER, "notify|sample|#42|handoff", "notify", [42]);
+			if (changedOwner) {
+				const path = join(h.dir, "owners.json");
+				const owners = h.owners();
+				owners[42].since = "2026-11-30T00:00:00Z";
+				writeFileSync(path, JSON.stringify(owners));
+			}
+			const github = {
+				...h.github,
+				pull: () => ({ number: 51, url: pull, merged, headSha: verifiedHead }),
+			};
+			if (interrupted)
+				mkdirSync(join(h.dir, "notices", `${OWNER}.json.${process.pid}.tmp`));
+			const result = h.event("pr-merged", pull, { github, dryRun });
+			if (interrupted) assert.equal(result.noticeFailures, 1);
+			assert.equal(
+				h.notices(session).some(({ key }) => key === "pr-51"),
+				name !== "exact",
+			);
+			assert.ok(h.notices(OWNER).some(({ state }) => state === "notify"));
+			assert.equal(
+				h.notices(OWNER).some(({ key }) => key === "resolved-delivery:pr:51"),
+				!dryRun && !interrupted && merged,
+			);
+		});
+	}
 });

@@ -1245,7 +1245,7 @@ const HEAD_CHUNK = 64 * 1024;
 const HEAD_MAX_BYTES = 4 * 1024 * 1024;
 
 // The first line names the client and, for subagents, their parent.
-function rootThreadMeta(path) {
+export function rootThreadMeta(path) {
 	if (!path?.endsWith(".jsonl")) return null;
 	let fd;
 	try {
@@ -1719,9 +1719,9 @@ const isPersonNotice = (notice) =>
 
 // The inbox keeps transferred checks tied to their original schedule.
 // Only checks written directly to this session can record its receipt.
-function activeInboxNotices(inbox, session, dir, now) {
+function activeInboxEntries(inbox, session, dir, now) {
 	let occurrences;
-	return inbox.notices.filter(current(now)).flatMap((notice) => {
+	const active = (notice) => {
 		if (notice.patrolOccurrence) {
 			try {
 				occurrences ??= readPatrolHumanOccurrences(dir);
@@ -1730,21 +1730,21 @@ function activeInboxNotices(inbox, session, dir, now) {
 				occurrences = {};
 			}
 			const { key, id } = notice.patrolOccurrence;
-			if (!id || occurrences[key]?.id !== id) return [];
+			if (!id || occurrences[key]?.id !== id) return null;
 		}
 		if (notice.key.startsWith(DELIVERY_NOTICE_PREFIX)) {
 			const issues = liveDeliveryIssues(notice, now);
-			return issues.length ? [deliveryNoticeWithIssues(notice, issues)] : [];
+			return issues.length ? deliveryNoticeWithIssues(notice, issues) : null;
 		}
 		if (isPersonNotice(notice)) {
 			const live = currentPersonNotice(notice, session, dir, now);
-			return live ? [live] : [];
+			return live;
 		}
-		if (!notice.eventCheckId && !notice.eventTransfer) return [notice];
+		if (!notice.eventCheckId && !notice.eventTransfer) return notice;
 		const check =
 			notice.eventTransfer ??
 			inbox.eventChecks.find((row) => row.id === notice.eventCheckId);
-		if (!check) return [];
+		if (!check) return null;
 		const blocker = readJson(blockerPath(dir, check.key), null);
 		const owners = readOwners({ dir });
 		const issues = notice.issues.filter((issue) => {
@@ -1756,8 +1756,18 @@ function activeInboxNotices(inbox, session, dir, now) {
 						owners[issue]?.session === session
 				: eventNoticeCurrent(check, issue, session, blocker, owners);
 		});
-		return issues.length > 0 ? [eventNoticeWithIssues(notice, issues)] : [];
+		return issues.length > 0 ? eventNoticeWithIssues(notice, issues) : null;
+	};
+	return inbox.notices.filter(current(now)).flatMap((raw) => {
+		const notice = active(raw);
+		return notice ? [{ raw, notice }] : [];
 	});
+}
+
+function activeInboxNotices(inbox, session, dir, now) {
+	return activeInboxEntries(inbox, session, dir, now).map(
+		({ notice }) => notice,
+	);
 }
 
 export function eventCheckSessions({ dir = stateDir() } = {}) {
@@ -1832,6 +1842,12 @@ export function addNotice(
 			)
 		)
 			return null;
+		const reviewOwner =
+			/^pr-[1-9]\d*$/.test(key) &&
+			/^review:[0-9a-f]{40}$/.test(state) &&
+			issues?.length === 1
+				? owner(issues[0], { dir })
+				: null;
 		const append = isPersonNotice({ key, state, issues })
 			? appendCheckNotice
 			: appendNotice;
@@ -1842,6 +1858,11 @@ export function addNotice(
 				state,
 				text,
 				at: utcNow(now),
+				revision: randomUUID(),
+				...(reviewOwner?.session === session &&
+				typeof reviewOwner.since === "string"
+					? { reviewOwnerSince: reviewOwner.since }
+					: {}),
 				...(expiresAt ? { expiresAt } : {}),
 				...(issues?.length ? { issues } : {}),
 				...(patrolOccurrence ? { patrolOccurrence } : {}),
@@ -2008,6 +2029,7 @@ export function reconcileDeliveryNotice(
 		due = [],
 		expiresAt,
 		issueExpiresAt = {},
+		mergedPull,
 		dir = stateDir(),
 		now = new Date(),
 	},
@@ -2025,7 +2047,10 @@ export function reconcileDeliveryNotice(
 					expiries[issue] = deliveryIssueExpiry(previous, issue);
 		}
 		for (const issue of due)
-			expiries[issue] ??= issueExpiresAt[issue] ?? expiresAt;
+			expiries[issue] = [expiries[issue], issueExpiresAt[issue] ?? expiresAt]
+				.filter(Boolean)
+				.sort()
+				.at(-1);
 		const issues = Object.keys(expiries)
 			.map(Number)
 			.sort((a, b) => a - b);
@@ -2034,7 +2059,33 @@ export function reconcileDeliveryNotice(
 			(!previous || JSON.stringify(previous.issues) === JSON.stringify(issues))
 		)
 			return;
-		const next = notices.filter((item) => item.key !== key);
+		// Replace the exact obsolete review together with the necessary merge
+		// notification. A failed write leaves both prior inbox entries intact.
+		const obsoleteReview =
+			due.length &&
+			mergedPull &&
+			key === `${DELIVERY_NOTICE_PREFIX}pr:${mergedPull.number}` &&
+			/^[0-9a-f]{40}$/.test(mergedPull.headSha ?? "")
+				? notices.find((notice) => {
+						const [issue] = notice.issues ?? [];
+						if (
+							notice.key !== `pr-${mergedPull.number}` ||
+							notice.state !== `review:${mergedPull.headSha}` ||
+							notice.issues?.length !== 1 ||
+							!due.includes(issue) ||
+							!notice.reviewOwnerSince
+						)
+							return false;
+						const claim = owner(issue, { dir });
+						return (
+							claim?.session === session &&
+							claim.since === notice.reviewOwnerSince
+						);
+					})
+				: null;
+		const next = notices.filter(
+			(item) => item.key !== key && item !== obsoleteReview,
+		);
 		if (issues.length)
 			next.push(
 				deliveryNoticeWithIssues(
@@ -2042,6 +2093,7 @@ export function reconcileDeliveryNotice(
 						key,
 						state: "resolved",
 						at: previous?.at ?? utcNow(now),
+						revision: due.length ? randomUUID() : previous?.revision,
 						issueExpiresAt: expiries,
 					},
 					issues,
@@ -2245,6 +2297,159 @@ export function moveNotices(
 	});
 }
 
+function recordEventReceipts(inbox, notices, session, dir, now) {
+	let received = false;
+	for (const notice of notices) {
+		if (notice.state !== "check" || !notice.eventCheckId) continue;
+		const row = inbox.eventChecks.find(
+			(check) => check.id === notice.eventCheckId,
+		);
+		row.received ??= {};
+		for (const issue of notice.issues) row.received[issue] = now.toISOString();
+		received = true;
+	}
+	if (received) writeEventChecks(dir, session, inbox.eventChecks, now);
+}
+
+export const TOOL_INBOX_COMMAND = "true # agent-infra inbox";
+
+function toolInboxEntries(inbox, session, dir, now) {
+	const owners = readOwners({ dir });
+	return activeInboxEntries(inbox, session, dir, now).flatMap((entry) => {
+		const issues = (entry.raw.issues ?? []).map((issue) => owners[issue]);
+		// A notice with a relation in flight is left for the ordinary handoff.
+		if (issues.some((claim) => claim?.session !== session)) return [];
+		return [
+			{
+				...entry,
+				version: createHash("sha256")
+					.update(JSON.stringify([entry.raw, entry.notice, issues]))
+					.digest("hex"),
+			},
+		];
+	});
+}
+
+const NOTICE_BATCH_BYTES = 1200;
+const NOTICE_BATCH_COUNT = 5;
+
+function noticeBatch(entries, progress) {
+	const batch = [];
+	let bytes = 0;
+	for (const entry of entries) {
+		const offset = progress?.version === entry.version ? progress.offset : 0;
+		const text = entry.notice.text.slice(offset);
+		bytes += Buffer.byteLength(text) + 4;
+		if (bytes > NOTICE_BATCH_BYTES) {
+			if (batch.length) break;
+			// Leave room for the receipt following the last byte of the context.
+			let end = offset + 390;
+			if (/^[\uD800-\uDBFF]$/.test(entry.notice.text[end - 1])) end -= 1;
+			return {
+				batch: [
+					{
+						...entry,
+						notice: {
+							...entry.notice,
+							text: `（分段）${entry.notice.text.slice(offset, end)}`,
+						},
+					},
+				],
+				progress: { version: entry.version, offset: end },
+			};
+		}
+		batch.push({ ...entry, notice: { ...entry.notice, text } });
+		if (batch.length === NOTICE_BATCH_COUNT) break;
+	}
+	return { batch };
+}
+
+// The command itself is a no-op. Only the guarded Hook can issue or accept a
+// receipt, and the receipt appears after the complete bounded response.
+export function toolInbox(session, turn, { dir, now, receive, receipt }) {
+	const path = noticePath(dir, session);
+	if (!existsSync(path) || statSync(path).size <= 3) return "";
+	if (!ownedBy(session, { dir }).length) return "";
+	const ledgerPath = join(dir, "notice-tool-receipts", `${session}.json`);
+	return withLock(dir, "owners", () =>
+		withLock(dir, `notices-${session}`, () => {
+			const inbox = readInbox(dir, session);
+			let entries = toolInboxEntries(inbox, session, dir, now);
+			const saved = readJson(ledgerPath, null);
+			const ledger = saved?.turn === turn ? saved : { turn };
+			const save = () => {
+				ensureDir(join(dir, "notice-tool-receipts"));
+				writeAtomic(ledgerPath, `${JSON.stringify(ledger)}\n`);
+			};
+			if (receive && receipt && receipt !== ledger.batch?.receipt) return "";
+			if (receive && receipt) {
+				const previous = ledger.batch;
+				if (previous.progress) {
+					ledger.progress = previous.progress;
+				} else {
+					const acknowledged = entries.filter(({ version }) =>
+						previous.versions.includes(version),
+					);
+					if (acknowledged.length) {
+						const removed = new Set(acknowledged.map(({ raw }) => raw));
+						recordEventReceipts(
+							inbox,
+							acknowledged.map(({ notice }) => notice),
+							session,
+							dir,
+							now,
+						);
+						const unread = inbox.notices.filter((raw) => !removed.has(raw));
+						writeAtomic(path, `${JSON.stringify(unread, null, 2)}\n`);
+						entries = entries.filter(({ raw }) => !removed.has(raw));
+					}
+					delete ledger.progress;
+				}
+				delete ledger.batch;
+				save();
+			}
+			if (!entries.length) return "";
+			if (!receive) {
+				const alreadyHinted = new Set(ledger.hinted);
+				const versions = entries.map(({ version }) => version);
+				if (versions.every((version) => alreadyHinted.has(version))) return "";
+				ledger.hinted = versions;
+				save();
+				return `本会话有未读通知。用 Bash 执行 \`${TOOL_INBOX_COMMAND}\` 取件，按回执提示确认后继续核对。`;
+			}
+			const { batch, progress } = noticeBatch(entries, ledger.progress);
+			const versions = batch.map(({ version }) => version);
+			if (
+				JSON.stringify([ledger.batch?.versions, ledger.batch?.progress]) !==
+				JSON.stringify([versions, progress])
+			) {
+				ledger.hinted = entries.map(({ version }) => version);
+				ledger.batch = {
+					receipt: `${randomUUID().slice(-12)} ${randomUUID()}`,
+					versions,
+					progress,
+				};
+				save();
+			}
+			const body = batch.map(({ notice }) => `- ${notice.text}`).join("\n");
+			let middle = Math.floor(body.length / 2);
+			if (/^[\uD800-\uDBFF]$/.test(body[middle - 1])) middle -= 1;
+			const [inner, tail] = ledger.batch.receipt.split(" ");
+			return [
+				"本会话未读通知",
+				body.slice(0, middle),
+				`中间回执 ${inner}`,
+				body.slice(middle),
+				progress ? "本条还有后续分段，收齐后核对。" : "",
+				`末尾回执 ${tail}`,
+				`正文完整时用 Bash 执行 \`${TOOL_INBOX_COMMAND} <中间回执> <末尾回执>\` 确认收件并取下一批。若只收到预览，沿原命令重新取件。确认只表示收件，按当前交付授权核对并继续。`,
+			]
+				.filter(Boolean)
+				.join("\n");
+		}),
+	);
+}
+
 // takeNotices() hands a session its unread notices once. It leaves a queued
 // wake-up marked: the wake-up is still in the Codex queue until consumeWake()
 // sees it start a turn. A Stop hook that lets the turn end passes `ending`:
@@ -2266,18 +2471,7 @@ export function takeNotices(
 		// the actual removal, so interruption cannot turn a pending notice into
 		// a positive receipt.
 		if (inbox.notices.length > 0) writeAtomic(path, "[]\n");
-		let received = false;
-		for (const notice of unread) {
-			if (notice.state !== "check" || !notice.eventCheckId) continue;
-			const row = inbox.eventChecks.find(
-				(check) => check.id === notice.eventCheckId,
-			);
-			row.received ??= {};
-			for (const issue of notice.issues)
-				row.received[issue] = now.toISOString();
-			received = true;
-		}
-		if (received) writeEventChecks(dir, session, inbox.eventChecks, now);
+		recordEventReceipts(inbox, unread, session, dir, now);
 		if (ending && unread.length === 0) {
 			ensureDir(join(dir, "notice-stops"));
 			writeAtomic(stopped, `${JSON.stringify({ at: now.toISOString() })}\n`);

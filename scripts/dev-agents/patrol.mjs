@@ -70,6 +70,7 @@ import {
 	moveNotices,
 	NOTIFY_TTL_HOURS,
 	noticeSessions,
+	ordinaryDeliveryBlocker,
 	patrolHumanOccurrencesPath,
 	peekNotices,
 	personCheckSchedule,
@@ -1719,7 +1720,7 @@ export function wakeups(
 		for (const issue of record.waiting ?? []) {
 			const session = owners[issue]?.session;
 			if (!wakeable(session, sessionStatus)) continue;
-			if (lastActive(session) >= at) continue;
+			if (!record.resolutionEvent && lastActive(session) >= at) continue;
 			issues.set(session, [...(issues.get(session) ?? []), issue]);
 		}
 		for (const [session, waited] of issues) {
@@ -1733,7 +1734,7 @@ export function wakeups(
 				...(registration ? [registration] : []),
 				record.updatedAt,
 			].join("|");
-			if (woken[id]) continue;
+			if (!record.resolutionEvent && woken[id]) continue;
 			const conclusion = String(record.conclusion ?? "").slice(0, 200);
 			due.push({
 				id,
@@ -1747,12 +1748,38 @@ export function wakeups(
 	return due;
 }
 
-const deliveryReceiptId = (session, event, issue) =>
-	`delivery|${session}|${event}|${issue}`;
+function deliveryReceiptId(record, event, owner, issue) {
+	// A publication covers this particular wait and ownership period. The
+	// event alone is shared by distinct registrations, including a re-open.
+	const version = createHash("sha256")
+		.update(
+			JSON.stringify([
+				record.key,
+				record.wait ?? null,
+				record.registration ?? [record.claimedAt, record.updatedAt],
+				owner.since ?? null,
+			]),
+		)
+		.digest("hex");
+	return `delivery|${owner.session}|${event}|${issue}|${version}`;
+}
 
-function deliveredIssue(woken, session, event, issue, now) {
-	const at = woken?.[deliveryReceiptId(session, event, issue)];
+function deliveredIssue(woken, id, now) {
+	const at = woken?.[id];
 	return Boolean(at) && hoursSince(at, now) <= WAKE_WINDOW_HOURS;
+}
+
+function waitingForDelivery(record, event) {
+	if (record.status === "resolved") return record.resolutionEvent === event;
+	const wait = record.wait;
+	if (ordinaryDeliveryBlocker(record)) {
+		if (wait.kind === "issue") return event === `issue:${wait.issue}`;
+		if (wait.kind === "pr") return event === `pr:${wait.pr}`;
+		return event.startsWith(`blocker:${wait.key}:`);
+	}
+	return (
+		record.kind === "pr" && !wait && event === record.key.replace(/^pr-/, "pr:")
+	);
 }
 
 // Several declared waits can be satisfied by one confirmed delivery event.
@@ -1772,20 +1799,38 @@ function resolutionNotices(blockers, options) {
 			record.eventResolution?.session === item.session
 		)
 			continue;
+		const receipts = {};
 		if (event) {
-			item.issues = item.issues.filter(
-				(issue) =>
-					(!options.deliveryOwner ||
-						options.deliveryOwner(issue, item.session, options.fresh)) &&
-					(!options.fresh ||
-						!deliveredIssue(
-							options.woken,
-							item.session,
-							event,
-							issue,
-							options.now,
-						)),
-			);
+			item.issues = item.issues.filter((issue) => {
+				if (
+					options.deliveryOwner &&
+					!options.deliveryOwner(issue, item.session, options.fresh)
+				)
+					return false;
+				const owner = options.owners[issue];
+				const receipt = deliveryReceiptId(record, event, owner, issue);
+				if (
+					options.fresh &&
+					deliveredIssue(options.woken, receipt, options.now)
+				)
+					return false;
+				// This verified Issue already receives the source fact. Include
+				// matching registrations known at publication, even if another
+				// Issue kept their shared wait from being resolved this round.
+				receipts[issue] = [receipt];
+				for (const candidate of options.deliveryWaits ?? blockers) {
+					if (
+						!candidate.registration ||
+						!candidate.waiting?.includes(issue) ||
+						!waitingForDelivery(candidate, event)
+					)
+						continue;
+					receipts[issue].push(
+						deliveryReceiptId(candidate, event, owner, issue),
+					);
+				}
+				return true;
+			});
 			if (!item.issues.length) continue;
 		}
 		const notice = event
@@ -1793,14 +1838,19 @@ function resolutionNotices(blockers, options) {
 			: `resolved-${item.key}`;
 		const identity = `${item.session}|${notice}`;
 		const existing = notices.get(identity);
-		if (existing)
+		if (existing) {
 			existing.issues = [...new Set([...existing.issues, ...item.issues])];
-		else
+			if (event)
+				for (const issue of item.issues) {
+					existing.receipts[issue] ??= [];
+					existing.receipts[issue].push(...receipts[issue]);
+				}
+		} else
 			notices.set(identity, {
 				...item,
 				kind: "resolved",
 				notice,
-				...(event && { event }),
+				...(event && { event, receipts }),
 			});
 	}
 	return [...notices.values()];
@@ -1871,9 +1921,7 @@ export function wake(
 							),
 						)
 					: item.event
-						? item.issues.map((issue) =>
-								deliveryReceiptId(item.session, item.event, issue),
-							)
+						? item.issues.flatMap((issue) => item.receipts[issue])
 						: item.checkPrefix
 							? [
 									`${item.checkPrefix}${item.session}|${item.issues.join(",")}|${utcNow(now)}`,
@@ -1915,7 +1963,15 @@ function currentResolutionIssues(item, expected, current) {
 
 export function writeWakeNotices(
 	due,
-	{ dir, now, dryRun, liveDelivery = [], resolutionOwners, personReviews },
+	{
+		dir,
+		now,
+		dryRun,
+		liveDelivery = [],
+		resolutionOwners,
+		personReviews,
+		mergedPull,
+	},
 ) {
 	const id = (item) => `${item.session}|${item.notice}`;
 	const live = new Map(liveDelivery.map((item) => [id(item), item]));
@@ -2003,6 +2059,7 @@ export function writeWakeNotices(
 							expiresAt,
 							due: issues,
 							live: stillLive,
+							mergedPull,
 						});
 					} else {
 						addNotice(

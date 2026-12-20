@@ -39,10 +39,14 @@ import {
 	ownedBy,
 	renderNotices,
 	renewLease,
+	rootThreadMeta,
 	startWakeReview,
 	stateDir,
+	TOOL_INBOX_COMMAND,
 	takeNotices,
 	taskCard,
+	toolInbox,
+	UUID,
 	utcNow,
 } from "./state.mjs";
 
@@ -497,6 +501,47 @@ export function waitingOnUser(payload, { dir = stateDir() } = {}) {
 	].join("\n");
 }
 
+function preToolInbox(payload, dir, now) {
+	if (
+		payload.tool_name !== "Bash" ||
+		typeof payload.tool_input?.command !== "string" ||
+		typeof payload.tool_use_id !== "string" ||
+		!payload.tool_use_id ||
+		Object.hasOwn(payload, "agent_type") ||
+		Object.hasOwn(payload, "agent_id") ||
+		payload.parent_tool_use_id ||
+		payload.tool_target_is_remote === true ||
+		typeof payload.session_id !== "string" ||
+		!UUID.test(payload.session_id) ||
+		typeof payload.turn_id !== "string" ||
+		!UUID.test(payload.turn_id) ||
+		typeof payload.transcript_path !== "string" ||
+		typeof payload.cwd !== "string"
+	)
+		return null;
+	const transcript = rootThreadMeta(payload.transcript_path);
+	if (
+		transcript?.id !== payload.session_id ||
+		!["cli", "vscode", "app-server", "appServer"].includes(transcript?.source)
+	)
+		return null;
+	const command = payload.tool_input.command.trim();
+	const receipt = command.startsWith(`${TOOL_INBOX_COMMAND} `)
+		? command.slice(TOOL_INBOX_COMMAND.length + 1)
+		: "";
+	const additionalContext = toolInbox(payload.session_id, payload.turn_id, {
+		dir,
+		now,
+		receive:
+			command === TOOL_INBOX_COMMAND ||
+			/^[a-f0-9]{12} [a-f0-9-]{36}$/.test(receipt),
+		receipt,
+	});
+	return additionalContext
+		? { hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext } }
+		: null;
+}
+
 export async function handle(
 	payload,
 	{
@@ -551,7 +596,7 @@ export async function handle(
 						permissionDecisionReason: reason,
 					},
 				}
-			: null;
+			: preToolInbox(payload, dir, now);
 	}
 	if (event === "SessionStart") {
 		if (payload.source === "startup") refreshDetachedCheckout(root);

@@ -55,7 +55,7 @@ function readPull(number) {
 			"api",
 			`repos/${REPOSITORY}/pulls/${number}`,
 			"--jq",
-			"{number, merged, url: .html_url}",
+			"{number, merged, url: .html_url, headSha: .head.sha}",
 		],
 		{ encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 15_000 },
 	);
@@ -105,11 +105,13 @@ function parseEvent(kind, target) {
 		return {
 			id: `pr:${number}`,
 			matches: (record) => waitsForPull(record, number),
-			verified: ({ github }) => {
+			mergedPull: ({ github }) => {
 				const pull = github.pull(number);
-				return (
-					pull?.merged === true && pull.number === number && pull.url === target
-				);
+				return pull?.merged === true &&
+					pull.number === number &&
+					pull.url === target
+					? pull
+					: null;
 			},
 			conclusion: `PR #${number} 已合入`,
 		};
@@ -169,7 +171,8 @@ export function deliveryEvent(
 		];
 		if (!waiters.some((issue) => local[issue]?.session)) return report;
 
-		if (!event.sourceIssue && event.verified && !event.verified({ github }))
+		const mergedPull = event.mergedPull?.({ github });
+		if (event.mergedPull && !mergedPull)
 			return { ...report, status: "unverified" };
 		const numbers = [
 			...(event.sourceIssue ? [event.sourceIssue] : []),
@@ -231,7 +234,12 @@ export function deliveryEvent(
 				records.push(resolved);
 				for (const issue of open) verifiedOwners[issue] = current[issue];
 			}
-			const options = { owners: verifiedOwners, sessionStatus: status, now };
+			const options = {
+				owners: verifiedOwners,
+				sessionStatus: status,
+				deliveryWaits: listBlockers({ dir }),
+				now,
+			};
 			const { due } = wakeNotices(records, [], {
 				...options,
 				woken: readWakeReceipts(dir),
@@ -266,7 +274,13 @@ export function deliveryEvent(
 			return {
 				count: records.length,
 				...(due.length
-					? writeWakeNotices(due, { dir, now, dryRun, liveDelivery })
+					? writeWakeNotices(due, {
+							dir,
+							now,
+							dryRun,
+							liveDelivery,
+							mergedPull,
+						})
 					: { woken: [], errors: [] }),
 			};
 		};
