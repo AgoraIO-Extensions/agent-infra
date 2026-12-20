@@ -1875,6 +1875,8 @@ Registry 准入，并通过既有发布服务身份签署本次就绪回执。AP
 #### 具名 Claude Paseo 浏览器隔离候选
 
 获准的隔离预览槽位可为一个具名标准 Claude Agent 装配 `paseo-sdk-pod`，用于浏览器首次验收或复验。
+[四模板 stdio 预览](#四模板-paseo-stdio-预览绑定) 只可在同一获准具名范围内显式选择该 Claude 绑定，
+仍执行本节的选择与撤销规则，不扩展浏览器授权用途。
 授权来自同槽受保护部署输入中的有限期候选 Scope。原始 `browser-conformance-candidate.json`
 只挂载给 Worker。现有部署 writer 核对同一 Scope 与正式采用材料后，为 API 和 Worker
 装配只读的具名绑定投影。该投影绑定槽位、集群与安装 ID、namespace 及其 UID、具名
@@ -2044,6 +2046,32 @@ Session generation 与 resource fence。
 之间。关闭登记须拒绝后来请求，原决定结束前须阻止发布进入 `changing`。在原决定
 已被围栏并完成结清后，恢复原路径也不得提交或发出授权。另测提交响应丢失、进程失联、
 协调对象替换及释放重试，核对没有以超时或未明状态代替排空证明。
+
+#### 四模板 Paseo stdio 预览绑定
+
+[Runtime HLD §3.1.1](HLD-agent-runtime-M1.md#311-paseo-stdio-预览候选) 的候选只用于受控预览的新会话。
+生产默认、正式目录的唯一绑定和已有会话保持原样。部署方沿同槽预览发布和标准模板验证流程，
+在原绑定中明确选择候选，固定预览安装与 namespace UID、测试主体、Agent 与配置修订、期限、
+模板、应用提交、镜像摘要、传输、Provider 及 Session 布局。核对正式镜像来源、实际模型、
+容量、网络与隔离，沿原部署回执回读 Helm 修订、API 与 Worker 的有效装配。
+候选须有独立可辨的绑定，不能凭同一 `paseo-sdk-pod` 字样、镜像中存在程序或历史回执启用。
+
+API 在受理时核实范围，Worker 在分配、投递和业务授权时核实同一当前部署与原绑定，
+Host 按受信作用域、generation、fence 与原执行授权复核实际装配。仅在首次绑定时选择路径。
+未选择候选的目标沿正式目录。已指定候选而声明缺失、歧义、过期、撤销、装配或证据不符时，
+拒绝该候选的新业务，不能改走原 Driver 或另一个 Provider。单项能力缺失按 §11.4、§13.5.4
+拒绝该操作并显示原因。请求、Owner 配置、工作区与模型无权选择或改变路径。
+
+同一槽位先按正式四模板规则验证目录，保留 Claude Native 默认和拒绝 Claude Paseo 的检查。
+仅在该目录之外为[获准的具名 Claude Agent](#具名-claude-paseo-浏览器隔离候选)沿原单 Agent
+测量和采用路径核对同一候选，保留当前完成回执、在途决定登记、停签与原 Host 失效核实。
+只有浏览器候选而没有 stdio 选择时维持原行为，缺具名准入时拒绝 Claude stdio。
+浏览器授权不能授权 Connection，后者仍按 §13.5 独立校验。
+
+撤下沿原发布流程关闭候选新准入、停止签发和续签，核实在途决定收口及原授权失效。
+只有回读已恢复的正式装配后，新会话才按原规则选择。候选历史、原卷和在途操作沿冻结绑定
+读取、停止或核实，原绑定不可用时保留事实、占用及 `unknown`，不得换绑或重放。
+撤下候选不撤销外部效果，也不等于已撤销 Connection 授权。退役旧 Driver 须另行决定。
 
 #### 10.4.1 标准模板验证生命周期
 
@@ -3962,22 +3990,22 @@ Host 内的 `StandardMcpClient` 中，native 只收到单 Execution 的本地 be
 access/refresh Token、PKCE verifier 或 Consumer secret 进入控制面。产品边界与 token 选择以
 §13.5.3 为准。本路径的取舍见 [ADR 0019](../adr/0019-run-standard-mcp-in-protected-runtime-driver.md)。
 
-固定官方 Codex 通过 `thread/start.dynamicTools` 安装有界工具定义，由 `item/tool/call`
+原 Codex Native 路径通过 `thread/start.dynamicTools` 安装有界工具定义，由 `item/tool/call`
 向 Driver 请求操作并等待工具响应。此字段属于固定版本的 experimental API，须显式 opt-in，
 固定协议/schema，并在最终产物验证；不修改原生 release。定义只来自当前受信 MCP 发现快照
 （§13.5.6 动态手工安装例外：Thread 开始时按部署批准的工具声明定义，安装可用后的发现快照须与之
 完全一致，见该节“动态安装的 reader 与可见起点”）；
 每个工具名、输入 schema 和修订绑定原 Conversation/generation；它是会话内的客户端元数据，
 不成为平台工具目录或 Grant 权威。原生只取得工具定义及按业务权限可见的脱敏结果，token、
-SecretRef 内容、服务认证头与客户端对象均不交给原生。原生 Connection MCP 配置保持空：不向原生进程的
-配置文件、用户级 MCP 设置或环境写入任何 Connection MCP server、URL 或 token；ACP adapter 的本地 URL 不是
-Connection endpoint，也不能读取 Connection token、SecretRef 或服务认证 header。同一会话不同时启用另一
-native MCP、private bootstrap 或 token helper 路径。
+SecretRef 内容、服务认证头与客户端对象均不交给原生。原生 Connection MCP 配置保持空。
+不向原生进程的配置文件、用户级 MCP 设置或环境写入外部 Connection server、URL 或 token。
+下述本地声明点只连接受保护的 Driver，不能读取 Connection token、SecretRef 或服务认证 header。
+同一会话只用一个 Connection 声明点，禁止经其他 native MCP、private bootstrap 或 token helper 并行接入 Connection。
 
 M1 四个标准模板都经本节路径接入 Connection。用户 2026-11-23 决定：只要模板支持 MCP 就能用
 Connection，不为各模板另设流程门禁（[#4349 评论](https://github.com/AgoraIO-Extensions/agent-infra/issues/4349#issuecomment-7088476261)、
 [评论](https://github.com/AgoraIO-Extensions/agent-infra/issues/4349#issuecomment-7088568400)）。
-各 Driver 的会话级声明点只在此列出：
+原有 Driver 的会话级声明点如下。预览候选的声明点见本节下文。
 
 - Codex：`thread/start.dynamicTools`。
 - Claude：随原生 query 传入的 SDK 进程内 MCP server（`mcpServers.connection`），见下一段。
@@ -4014,6 +4042,44 @@ bearer 校验。每次 call 由 Driver/Host 生成 `operationRef`/`attemptRef`�
 JSON-RPC id 或 native 字段推导；调用必须按 `prepare → started → confirm/block`
 屏障，响应丢失、重复发送、确认失败或 close 不确定都封闭当前 native Session，
 unknown WRITE 不得让原生继续推理。缺少任一门禁时能力保持关闭。
+
+**Paseo 原生 stdio 声明点。** 仅对[已选用候选的新绑定](#四模板-paseo-stdio-预览绑定)，
+Host 通过固定 Paseo SDK 的会话级 `mcpServers` 声明一个本地 `stdio` 入口，沿用
+[§13.5.6](#1356-标准-oauth-安装供应) 的声明时点和原工具快照。原生 MCP 客户端只启动
+镜像内固定、只读、按摘要核验的字节转接程序。它只在标准输入输出与本会话唯一受保护的
+本地通道间双向复制字节。启动不经 shell、PATH 搜索或工作区配置。无可选目标、任意参数、
+网络请求、凭据、安装选择、协议改写、缓存或重试。只给最小环境和必要句柄，禁止继承
+模型或浏览器代理材料。SDK、daemon、Harness 和转接程序均不取得 Connection 凭据或远端地址。
+
+- **通道归属。** 控制通道位于工作区外，工具进程不能访问其挂载、控制进程或句柄。
+  保持 Pod 的 PID namespace 隔离。转接程序连接本地 Unix socket 时，由同一 PID namespace
+  的受信 companion 就地核对内核提供的对端进程实例、固定程序与原 Harness 启动链，
+  防止进程号复用、替换与重复接入。沿 Host 与 companion 的受保护控制通道，将核验结果和
+  本次字节流一同绑定到 Host 签发的本次启动许可、原会话和连接实例。Host 复核原授权与绑定，
+  不依赖跨容器读取对端 PID。companion 不签发业务授权，不持有 Connection 材料。
+  地址、路径、UID、程序名或自报身份均不能独立授权。工作区、Skill 与工具子进程不能改写
+  启动配置、冒启程序取得权限、接管 daemon 或借原生协议管道伪造调用。下文的 Host 保护仍须满足，
+  [§10.14](#1014-标准模板-session-sandbox-原生工具) 的 Codex 限定例外不适用于此控制通道。
+  无法证明隔离时在读取材料和发送前关闭该能力。
+- **请求归属。** Host 内的 Driver 只接受有界的 MCP 初始化、发现及获准工具调用，按固定协议
+  校验帧、工具名、参数 schema、大小、数量与超时。发现只投影批准的声明。每次调用须能从受信
+  会话和本次原生请求唯一定位活动的 `RuntimeOriginalExecutionRef`、Paseo Agent、Turn 和
+  原操作，逐次复核原主体、Agent、Session、generation、fence 与当前业务授权。
+  RPC id 仅作通道内关联。重复、迟到、跨执行及无法唯一归属的帧不得产生新发送。
+  终态、取消、失联或撤权时封闭该次准入并清退旧请求，未核实排空及新归属前禁止接纳下一执行。
+- **唯一发送方。** 复用受保护的 `StandardMcpClient`，每次沿原安装 `resolveInput` 和
+  `assertCurrent` 重读当前许可、已提交材料与修订，发现须与声明相符。安装刷新只按
+  §13.5.5–§13.5.6 的原合同执行，先持久确认再采用，M1 动态安装不续期，到期须重新授权。
+  原安装缺失、漂移、授权过期或不可核实时按 §13.5.6 在发送前拒绝，不尝试其他安装。
+  Connection 按 [Connection PRD §4](../prd/PRD-connection-M1.md#4-direct-mcpapi-入口)
+  和 [Connection HLD §7](HLD-connection-M1.md#7-mcpapi-调用流程) 独立鉴权。
+  不复用浏览器网关、旧 loopback bearer 或平台代理，不另设凭据服务或审批。
+- **交付结果。** Driver 生成并持久绑定 `operationRef`、`attemptRef`，按下文“执行与确认”
+  在实际发送前完成 `prepare`、复核和 `started`，最多发送一次。沿原 journal 完成
+  `confirm` 与 ACK 后才向原生交付已确认的脱敏结果。可能已发送而结果不明、持久确认失败或
+  断连后不能核实的操作立即 `block`，封闭后续模型和工具准入，保留原事实，只读核实，不重投。
+  按 [§13.2](#132-调用与审计关联) 另核原调用与外部结果。
+  逐模板负例及现场证据见 [Runtime HLD §11.2.1](HLD-agent-runtime-M1.md#1121-paseo-stdio-候选验证)。
 
 **受保护输入。** Host 从当前经过验证且已持久接受的原执行解析 principal、Agent、
 Conversation、Sandbox、generation 与授权修订，再定位获准安装的 SecretRef。安装的
@@ -4111,7 +4177,7 @@ Runtime 不修改节点 sysctl、不提升权限、不接受 env 的保护声明
    边界；无法阻断隐藏重试时不启用该操作。响应丢失或提交不确定的 WRITE 保持 unknown，
    不重发。初始化/发现只做固定目标下的有界协议读取，不代替业务工具意图或授权。
 4. 实际结果或 unknown、必要事实与审计沿原 journal 和原 ACK 可靠保存。只有可确认终态
-   才回答原生 `item/tool/call`；unknown WRITE 即使已保存，也须封闭原 Turn 的新模型/工具
+   才回答原生工具请求（Codex Native 为 `item/tool/call`）。unknown WRITE 即使已保存，也须封闭原 Turn 的新模型/工具
    动作，保留 Conversation 占用并停止或隔离原生，不能用普通工具错误让推理继续。不能
    确认副作用类别的 unknown 同样处理。Connection 引用仅从同次认证响应采集，并按已发布
    的原记录合同核对；缺失或不能核实保持 unverified，MCP success 不等于外部效果已核实。
@@ -4680,7 +4746,7 @@ refresh/revoke 开始前先持久封闭旧 publication；仅在远端 revoke 确
 会话中完成本人授权并写入许可后，该会话后续的 Connection 调用即可使用，不要求新开会话。工具在
 Thread 开始时就已声明，此后只有可用性随许可变化，所以不热改已有 Thread 工具快照。取舍见
 [ADR-0048](../adr/0048-declare-dynamic-connection-tools-at-thread-start.md)。本段以 Codex
-Driver（`thread/start`、`item/tool/call`）为写法基准；Claude、OpenCode、Pi 在各自会话级声明点
+Driver（`thread/start`、`item/tool/call`）为写法基准。其余 Driver 和四模板预览候选在各自会话级声明点
 （见 §13.5.4）按同一规则在会话开始时声明部署批准的工具，之后只有可用性随许可变化，并复用同一
 reader 接缝、固定的“需要授权/暂不可用”结果和撤销规则。Pilot 范围见
 [Platform PRD §9](../prd/PRD-agent-platform-M1.md#9-connection-集成)，其余三个模板各自按本节验收。
