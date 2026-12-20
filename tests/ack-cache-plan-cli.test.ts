@@ -103,7 +103,11 @@ const previewProjectors: Record<string, string> = {
 		"export const workloadResourceConfigurationHashV1 = () => '';",
 };
 
-function fixture(t: TestContext, renderChart = false) {
+function fixture(
+	t: TestContext,
+	renderChart = false,
+	{ p1Scoped = false, legacyRenderer = true, registerP1Uid = false } = {},
+) {
 	const workspace = fileURLToPath(new URL("../", import.meta.url));
 	const dir = realpathSync(mkdtempSync(join(tmpdir(), "cache-plan-cli-")));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -204,7 +208,7 @@ function fixture(t: TestContext, renderChart = false) {
 	const ref = (
 		env: string,
 		name: string,
-		scoped = env !== "p1" && env !== "prod",
+		scoped = env === "p1" ? p1Scoped : env !== "prod",
 	) => `${prefix}${scoped ? `/preview/${env}` : ""}/${name}@${digest(name)}`;
 	const workerData = (env: string) => {
 		const templates = properties["templates-amd64"];
@@ -215,7 +219,7 @@ function fixture(t: TestContext, renderChart = false) {
 		}));
 		const role = {
 			"configuration.mjs": Buffer.from(
-				`const templateModelBindings=${JSON.stringify(bindings)};\n// ${digest("agent-runtime-host")}\nexport const workloadInput={policy:{namespace:${JSON.stringify(namespace(env))}}};`,
+				`const templateModelBindings=${JSON.stringify(bindings)};\n// ${digest("agent-runtime-host")}\nexport const workloadInput={policy:{namespace:${JSON.stringify(namespace(env))}}};${env === "p1" ? `\nexport const installedNamespaceUid=${JSON.stringify(uid)};` : ""}`,
 			).toString("base64"),
 			"oidc.json": Buffer.from('{"corporationId":"fixture"}').toString(
 				"base64",
@@ -251,20 +255,36 @@ function fixture(t: TestContext, renderChart = false) {
 				credentialsSecretRef: { name: "fixture-registry", key: "creds" },
 			},
 		});
-		json(installPath(env), {
+		const installed = {
 			schemaVersion: 1,
 			environment: env,
 			namespace: ns,
-			namespaceUid: uid,
 			installationId: installation,
-		});
+		};
+		json(
+			installPath(env),
+			env === "p1" && registerP1Uid
+				? installed
+				: { ...installed, namespaceUid: uid },
+		);
 		json(join(root, ".secrets", env, "secrets.json"), { items: {} });
 		for (const role of ["api", "worker"]) {
-			for (const [name, value] of Object.entries(workerData(env)))
-				put(
-					join(root, ".secrets", env, "config", role, name),
-					Buffer.from(value, "base64").toString("utf8"),
-				);
+			for (const [name, value] of Object.entries(workerData(env))) {
+				let text = Buffer.from(value, "base64").toString("utf8");
+				if (env === "p1" && name === "configuration.mjs") {
+					text = text
+						.replaceAll(
+							prefix + (p1Scoped ? "/preview/p1" : ""),
+							`${prefix}@@IMAGE_PREVIEW_PATH@@`,
+						)
+						.replace(
+							digest("agent-runtime-host"),
+							"@@IMAGE_RUNTIME_HOST_DIGEST@@",
+						)
+						.replace(uid, "@@AGENT_INFRA_NAMESPACE_UID@@");
+				}
+				put(join(root, ".secrets", env, "config", role, name), text);
+			}
 		}
 		if (renderChart && env === "p2") {
 			put(
@@ -287,7 +307,7 @@ function fixture(t: TestContext, renderChart = false) {
 			});
 		for (const stem of ["values", "values-generic-chart"])
 			put(join(root, `${stem}-${env}.yaml`), "{}\n");
-		if (renderChart && ["p2", "p3", "p4"].includes(env)) {
+		if (renderChart && ["p1", "p2", "p3", "p4"].includes(env)) {
 			json(join(root, `values-generic-chart-${env}.yaml`), {
 				configuration: { enabled: true },
 				...(env === "p4" && {
@@ -304,11 +324,25 @@ function fixture(t: TestContext, renderChart = false) {
 	});
 	for (const [name, value] of Object.entries(manifests))
 		json(join(root, "releases", `${name}.json`), value);
-	put(
-		join(root, "scripts/render-values.mjs"),
-		`process.stdout.write(process.env.FIXTURE_GENERATED + "\\n");\n`,
-	);
+	const legacyProbe = join(dir, "legacy-renderer-called");
+	if (legacyRenderer)
+		put(
+			join(root, "scripts/render-values.mjs"),
+			`import { writeFileSync } from "node:fs";
+if (process.argv.at(-1) !== "prod") {
+	writeFileSync(process.env.FIXTURE_LEGACY_PROBE, "");
+	throw new Error("synthetic private renderer rejection");
+}
+process.stdout.write(process.env.FIXTURE_GENERATED + "\\n");\n`,
+		);
 	const deploymentCommit = commit(deployed);
+	if (registerP1Uid) {
+		const registered = JSON.parse(readFileSync(installPath("p1"), "utf8"));
+		put(
+			installPath("p1"),
+			`${JSON.stringify({ ...registered, namespaceUid: uid }, null, 2)}\n`,
+		);
+	}
 	const marker = "synthetic-diagnostic-never-publish";
 	const calls = join(dir, "calls");
 	const collected = join(dir, "collector");
@@ -334,7 +368,16 @@ if(binary==="helm"){
 	assert.ok(values.every(file=>(fs.statSync(file).mode&0o777)===0o600));
 	if(data.history!==data.namespace)assert.ok(args.includes("workloadNamespace="+data.namespace));
 	if(data.env==="prod")assert.ok(args[2].includes("/cache-plan-") && args[2].endsWith("/chart"));
-	if(data.env!=="prod")assert.equal(JSON.parse(fs.readFileSync(values.at(-1))).ingress.host,data.host);
+	if(data.env!=="prod") {
+		assert.equal(args[2],env.AGENT_INFRA_CHART_DIR);
+		assert.equal(JSON.parse(fs.readFileSync(values.at(-1))).ingress.host,data.host);
+	}
+	if(data.env==="p1") {
+		const computed=JSON.parse(fs.readFileSync(values[2]));
+		assert.equal(computed.images.worker,data.worker);
+		assert.deepEqual(computed.configuration.worker,markerConfig());
+		assert.equal(computed.deploymentRelease.source.previewSlot,data.releaseSlot);
+	}
 	let docs=data.documents;
 	let secret={apiVersion:"v1",kind:"Secret",metadata:{name:configName,namespace:data.namespace},type:"Opaque",data:markerConfig()};
 	if(env.FIXTURE_REAL_HELM){
@@ -346,7 +389,7 @@ if(binary==="helm"){
 		secret=parsed.find(row=>row.kind==="Secret"&&row.metadata.name===volume.secret.secretName);
 		assert.ok(secret);
 		const generated=JSON.parse(fs.readFileSync(values[2])).configuration.worker;
-		assert.equal(hash(secret.data)===hash(generated),data.env==="p3","expected rendered data variance");
+		assert.equal(hash(secret.data)===hash(generated),["p1","p3"].includes(data.env),"expected rendered data variance");
 		docs=[worker,...docs.slice(1),secret];
 		if(scenario==="missing-secret")docs.pop();
 		if(scenario==="wrong-secret-namespace")docs[docs.length-1]={...secret,metadata:{...secret.metadata,namespace:"foreign-fixture"}};
@@ -363,7 +406,7 @@ assert.equal(args[1],env.AGENT_INFRA_KUBECONFIG);
 if(matches("version"))return send({serverVersion:{gitVersion:"v1.36.1"}});
 if(matches("get","namespace")){
 	const system=matches("kube-system");
-	return send({metadata:{uid:system?(scenario==="wrong-cluster"?"other":"fixture-system"):data.uid,
+	return send({metadata:{uid:system?(scenario==="wrong-cluster"?"other":"fixture-system"):(scenario==="wrong-namespace-uid"?"foreign-uid":data.uid),
 		labels:{"agent-infra.agora.io/environment":data.env,"agent-infra.agora.io/bootstrap-id":data.installation,"kubernetes.io/metadata.name":data.namespace}}});
 }
 if(matches("get","ingress"))return send({kind:"Ingress",metadata:{name:"web",namespace:data.namespace,uid:"ingress",resourceVersion:"1",
@@ -415,6 +458,10 @@ if(matches("exec")){
 			process.exitCode = 99;
 		});
 	}
+	if(scenario==="release-drift"&&!fs.existsSync(env.FIXTURE_COLLECTOR+".changed")){
+		fs.writeFileSync(env.FIXTURE_COLLECTOR+".changed","");
+		fs.appendFileSync(env.AGENT_INFRA_RELEASE_FILE,"\\n");
+	}
 	if(scenario==="partial"){
 		process.stderr.write(${JSON.stringify(marker)}+"\\nCACHE_NORMAL_DIAGNOSTIC_INVENTORY_DATABASE_SCHEMA\\nCACHE_NORMAL_ENUMERATION_UNAVAILABLE\\n");
 		process.exit(1);
@@ -453,11 +500,19 @@ process.exit(98);
 			split = false,
 			extra = [],
 			changes = {},
+			releaseSlot = env === "p1"
+				? p1Scoped
+					? "p1"
+					: undefined
+				: env === "prod"
+					? undefined
+					: env,
 		}: {
 			scenario?: string;
 			split?: boolean;
 			extra?: string[];
 			changes?: Record<string, string>;
+			releaseSlot?: string;
 		} = {},
 	) {
 		const ns = namespace(env);
@@ -465,6 +520,7 @@ process.exit(98);
 		const target = join(dir, "plan.json");
 		rmSync(target, { force: true });
 		rmSync(calls, { force: true });
+		rmSync(legacyProbe, { force: true });
 		rmSync(collected, { force: true });
 		rmSync(`${collected}.changed`, { force: true });
 		rmSync(`${rendered}.error`, { force: true });
@@ -529,9 +585,11 @@ process.exit(98);
 				})),
 		];
 		const releasePath = join(dir, "runtime.json");
-		const modern = env !== "prod" && env !== "p1";
-		if (modern)
-			json(releasePath, { source: { ...source, previewSlot: env }, manifests });
+		if (releaseSlot)
+			json(releasePath, {
+				source: { ...source, previewSlot: releaseSlot },
+				manifests,
+			});
 		const result = spawnSync(
 			process.execPath,
 			[
@@ -556,7 +614,7 @@ process.exit(98);
 					AGENT_INFRA_CHART_DIR: join(tools, "deploy/ack/chart"),
 					AGENT_INFRA_SOURCE_WORKTREE: tools,
 					AGENT_INFRA_PRODUCTION_EXECUTOR_SHA: sha,
-					...(modern && { AGENT_INFRA_RELEASE_FILE: releasePath }),
+					...(releaseSlot && { AGENT_INFRA_RELEASE_FILE: releasePath }),
 					...(split && {
 						AGENT_INFRA_HELM_HISTORY_NAMESPACE: "agent-infra-helm-history",
 					}),
@@ -566,6 +624,7 @@ process.exit(98);
 					GITHUB_SHA: sha,
 					GITHUB_WORKSPACE: tools,
 					FIXTURE_CALLS: calls,
+					FIXTURE_LEGACY_PROBE: legacyProbe,
 					FIXTURE_COLLECTOR: collected,
 					FIXTURE_RENDERED: rendered,
 					...(renderChart && {
@@ -592,6 +651,7 @@ process.exit(98);
 						uid,
 						installation,
 						worker: imageWorker(env),
+						releaseSlot,
 						documents,
 						laneFile: join(lanePath(env), "lane.json"),
 					}),
@@ -606,6 +666,7 @@ process.exit(98);
 				? readFileSync(`${rendered}.error`, "utf8")
 				: "",
 			target,
+			legacyRan: existsSync(legacyProbe),
 			readCalls: () =>
 				existsSync(calls)
 					? readFileSync(calls, "utf8")
@@ -616,6 +677,70 @@ process.exit(98);
 		};
 	}
 	return { run, root };
+}
+
+test("cache-plan renders historical p1 inputs when the deployment renderer is absent", (t) => {
+	const { run } = fixture(t, true, {
+		legacyRenderer: false,
+		registerP1Uid: true,
+	});
+	assertP1Plan(run("p1"), false);
+	const replacement = run("p1", { scenario: "wrong-namespace-uid" });
+	assert.equal(replacement.status, 1);
+	assert.equal(replacement.stderr, "CACHE_TARGET_MISMATCH\n");
+	assert.ok(replacement.readCalls().every((call) => !call.includes("create")));
+	assert.equal(existsSync(replacement.target), false);
+});
+
+test("cache-plan renders explicit p1 publication without executing the deployment renderer", (t) => {
+	const { run } = fixture(t, true, { p1Scoped: true });
+	assertP1Plan(run("p1"), true);
+	const foreign = run("p1", { releaseSlot: "p2" });
+	assert.equal(foreign.status, 1);
+	assert.equal(foreign.stderr, "CACHE_RELEASE_PROVENANCE_MISMATCH\n");
+	assert.deepEqual(foreign.readCalls(), []);
+	assert.equal(foreign.legacyRan, false);
+	assert.equal(existsSync(foreign.target), false);
+	const drift = run("p1", { scenario: "release-drift" });
+	assert.equal(drift.status, 1);
+	assert.equal(drift.stderr, "CACHE_RELEASE_CHANGED\n");
+	assert.equal(drift.legacyRan, false);
+	assert.equal(existsSync(drift.target), false);
+	assertNoSecretReads(drift.readCalls());
+	assert.equal(
+		drift.readCalls().filter((call) => call.includes("exec")).length,
+		2,
+	);
+	assert.equal(
+		drift.readCalls().filter((call) => call.includes("delete")).length,
+		1,
+	);
+});
+
+function assertP1Plan(
+	result: ReturnType<ReturnType<typeof fixture>["run"]>,
+	scoped: boolean,
+) {
+	assert.equal(result.legacyRan, false, "deployment renderer ran");
+	assert.equal(result.status, 0, `${result.stderr} ${result.fixtureError}`);
+	const plan = JSON.parse(readFileSync(result.target, "utf8"));
+	const image = `${prefix}${scoped ? "/preview/p1" : ""}/platform-worker@${digest("platform-worker")}`;
+	assert.ok(
+		plan.consumers.some((entry: { images: string[] }) =>
+			entry.images.includes(image),
+		),
+	);
+	assert.equal(plan.context.namespace, "agent-infra-preview-p1");
+	assert.equal(plan.context.namespaceUid, uid);
+	assert.equal(JSON.parse(result.stdout).planHash, plan.planHash);
+	const calls = result.readCalls();
+	assertNoSecretReads(calls);
+	for (const [verb, count] of [
+		["create", 1],
+		["exec", 2],
+		["delete", 1],
+	] as const)
+		assert.equal(calls.filter((call) => call.includes(verb)).length, count);
 }
 
 test("cache-plan binds the complete Worker configuration from the real preview chart", (t) => {
