@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomInt } from "node:crypto";
-import { readFileSync, realpathSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import { setTimeout } from "node:timers/promises";
 import { parseAllDocuments } from "yaml";
+import { installP1PreviewPlatformAccess } from "../preview-platform-access.ts";
 import { renderRunnerAdmission } from "./render-admission.ts";
 
 const namespace = "agent-infra-preview-p1";
@@ -13,12 +14,15 @@ const probeAnnotation = { "agent-infra.agora.io/p1-access-probe": "true" };
 const chartPath = "deploy/ack/chart";
 const invalidInput = "RUNNER_PREVIEW_DEPLOY_INPUT_INVALID";
 const invalidSource = "RUNNER_PREVIEW_DEPLOY_SOURCE_INVALID";
+const interrupted = "RUNNER_PREVIEW_DEPLOY_INTERRUPTED";
+const platformValues = ["values-p1.yaml", "values-generic-chart-p1.yaml"];
 
 type Input = {
 	kubeSystemUid: string;
 	/** The App main commit and chart are taken from the caller's protected approval. */
 	sourceSha: string;
 	chart: string;
+	platform: { laneRoot: string; work: string; env: NodeJS.ProcessEnv };
 	admission: {
 		slot: "p1";
 		host: string;
@@ -29,11 +33,53 @@ type Input = {
 };
 type Result = { status: number | null; stdout: string; stderr: string };
 type Installer = {
-	/** Both operations use the caller's verified cluster endpoint and installer identity. */
+	/** All commands use the caller's verified cluster endpoint and installer identity. */
 	kubectl(args: string[], input?: string): Promise<Result>;
-	installPlatform(chart: string): void | Promise<void>;
+	/** Rechecks the approved deployment input, endpoint and installer identity. */
+	requireUnchanged(): void;
+	signal: AbortSignal;
 	delay?(ms: number): Promise<void>;
 };
+type BoundInstaller = Pick<Installer, "kubectl" | "delay"> & { requireCurrent(): void };
+
+function platformSource({ laneRoot, work }: Input["platform"]) {
+	const identity = (path: string) => {
+		assert(isAbsolute(path) && realpathSync(path) === path);
+		return lstatSync(path, { bigint: true });
+	};
+	const workIdentity = () => {
+		const stat = identity(work);
+		assert(stat.isDirectory() && stat.uid === BigInt(process.getuid!()) && !(stat.mode & 0o077n));
+		return [stat.dev, stat.ino, stat.mode].join("/");
+	};
+	const value = (name: string) => {
+		const path = join(laneRoot, name);
+		const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+		try {
+			const stat = fstatSync(fd, { bigint: true });
+			assert(stat.isFile());
+			const bytes = readFileSync(fd);
+			const after = identity(path);
+			assert(after.dev === stat.dev && after.ino === stat.ino && after.ctimeNs === stat.ctimeNs && after.size === BigInt(bytes.length));
+			return { identity: [stat.dev, stat.ino, stat.ctimeNs].join("/"), bytes };
+		} finally {
+			closeSync(fd);
+		}
+	};
+	assert(identity(laneRoot).isDirectory());
+	const directory = workIdentity();
+	const files = platformValues.map(value);
+	return {
+		files,
+		requireUnchanged() {
+			assert(workIdentity() === directory);
+			for (const [index, name] of platformValues.entries()) {
+				const current = value(name);
+				assert(current.identity === files[index]!.identity && current.bytes.equals(files[index]!.bytes));
+			}
+		},
+	};
+}
 
 function requireChart(approved: Pick<Input, "chart" | "sourceSha">) {
 	try {
@@ -89,22 +135,25 @@ function prepare(input: Input) {
 	}
 }
 
-async function command(io: Installer, args: string[], input?: string) {
+async function command(io: BoundInstaller, args: string[], input?: string) {
+	io.requireCurrent();
 	try {
 		return await io.kubectl(["--request-timeout=30s", ...args], input);
 	} catch {
 		return undefined;
+	} finally {
+		io.requireCurrent();
 	}
 }
 
-async function apply(io: Installer, manifest: string, error: string) {
+async function apply(io: BoundInstaller, manifest: string, error: string) {
 	const reply = await command(io, [
 		"apply", "--server-side", "--field-manager=agent-infra-preview-installer", "-f", "-",
 	], manifest);
 	assert(reply?.status === 0, error);
 }
 
-function probe(io: Installer, object: object) {
+function probe(io: BoundInstaller, object: object) {
 	return command(io, ["create", "--dry-run=server", "-f", "-"], JSON.stringify({ apiVersion: "v1", ...object }));
 }
 
@@ -127,7 +176,7 @@ function service(type: "ClusterIP" | "NodePort") {
 	};
 }
 
-async function observed(io: Installer) {
+async function observed(io: BoundInstaller) {
 	const ns = await probe(io, { kind: "Namespace", metadata: { name: probeName, annotations: probeAnnotation } });
 	if (!denied(ns, "namespaces", /^agent-infra-preview-access-probe$/u, `${namespace}-deploy-scope`, "P1_NAMESPACE_SCOPE"))
 		return false;
@@ -152,28 +201,93 @@ async function observed(io: Installer) {
 	return denied(receipt, "secrets", new RegExp(`^${receiptName}$`, "u"), `${namespace}-resource-scope`, "P1_ACCEPT_RECEIPT_WRITER");
 }
 
-async function confirmAdmission(io: Installer) {
+async function confirmAdmission(io: BoundInstaller) {
 	const unconfirmed = "RUNNER_PREVIEW_DEPLOY_ADMISSION_UNCONFIRMED";
 	for (let attempt = 0; attempt < 30; attempt += 1) {
 		if (await observed(io)) return;
-		try { await (io.delay ?? setTimeout)(1000); } catch { throw new Error(unconfirmed); }
+		try { await (io.delay ?? setTimeout)(1000); } catch {
+			io.requireCurrent();
+			throw new Error(unconfirmed);
+		}
+		io.requireCurrent();
 	}
 	throw new Error(unconfirmed);
 }
 
 /** Install the existing p1 admission and grants through the bound installation client. */
 export async function installPreviewDeploy(input: Input, io: Installer): Promise<void> {
-	const approved = { ...input };
+	const approved = { ...input, platform: { ...input.platform, env: { ...input.platform?.env } } };
 	const { admission, roles, binding } = prepare(approved);
 	const chart = requireChart(approved);
-	const uid = await command(io, ["get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}"]);
+	const { signal } = io;
+	const checkSignal = () => {
+		if (signal.aborted) throw new Error(interrupted);
+	};
+	checkSignal();
+	let source: ReturnType<typeof platformSource>;
+	try {
+		io.requireUnchanged();
+		source = platformSource(approved.platform);
+	} catch {
+		throw new Error(invalidSource);
+	}
+	let sourceChanged = false;
+	const requireCurrent = () => {
+		checkSignal();
+		assert(!sourceChanged, invalidSource);
+		try {
+			io.requireUnchanged();
+			source.requireUnchanged();
+		} catch {
+			sourceChanged = true;
+			throw new Error(invalidSource);
+		}
+		checkSignal();
+	};
+	const verifyChart = () => {
+		try { assert(requireChart(approved) === chart, invalidSource); } catch {
+			sourceChanged = true;
+			throw new Error(invalidSource);
+		}
+	};
+	const bound = {
+		kubectl: io.kubectl.bind(io),
+		delay: io.delay?.bind(io) ?? (ms => setTimeout(ms, undefined, { signal })),
+		requireCurrent,
+	} satisfies BoundInstaller;
+	const uid = await command(bound, ["get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}"]);
 	assert(uid?.status === 0 && uid.stdout.replace(/\n+$/u, "") === approved.kubeSystemUid,
 		"RUNNER_PREVIEW_DEPLOY_CLUSTER_UID_INVALID");
 
-	await apply(io, admission, "RUNNER_PREVIEW_DEPLOY_ADMISSION_FAILED");
-	await confirmAdmission(io);
-	assert(requireChart(approved) === chart, invalidSource);
-	try { await io.installPlatform(chart); } catch { throw new Error("RUNNER_PREVIEW_DEPLOY_PLATFORM_FAILED"); }
-	await apply(io, roles, "RUNNER_PREVIEW_DEPLOY_ROLES_FAILED");
-	await apply(io, binding, "RUNNER_PREVIEW_DEPLOY_BINDING_FAILED");
+	await apply(bound, admission, "RUNNER_PREVIEW_DEPLOY_ADMISSION_FAILED");
+	await confirmAdmission(bound);
+	verifyChart();
+	requireCurrent();
+	const { work, env } = approved.platform;
+	const platformFailed = "RUNNER_PREVIEW_DEPLOY_PLATFORM_FAILED";
+	try {
+		const laneRoot = mkdtempSync(join(work, "p1-platform-values-"));
+		try {
+			for (const [index, name] of platformValues.entries())
+				writeFileSync(join(laneRoot, name), source.files[index]!.bytes, { flag: "wx", mode: 0o600 });
+			await installP1PreviewPlatformAccess({ id: "p1", namespace, laneRoot }, chart, work, env, async (args, body) => {
+				const writes = args[1] === "--field-manager=agent-infra-preview-installer";
+				if (writes) verifyChart();
+				const reply = await command(bound, args, body);
+				if (writes) verifyChart();
+				assert(reply?.status === 0 && typeof reply.stdout === "string", platformFailed);
+				return reply.stdout;
+			});
+		} finally {
+			rmSync(laneRoot, { recursive: true, force: true });
+		}
+	} catch {
+		requireCurrent();
+		throw new Error(platformFailed);
+	}
+	verifyChart();
+	await apply(bound, roles, "RUNNER_PREVIEW_DEPLOY_ROLES_FAILED");
+	verifyChart();
+	await apply(bound, binding, "RUNNER_PREVIEW_DEPLOY_BINDING_FAILED");
+	verifyChart();
 }

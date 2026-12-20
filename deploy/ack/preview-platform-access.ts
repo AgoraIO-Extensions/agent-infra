@@ -51,7 +51,10 @@ const agentAdmissionTemplate = "templates/agent-workload-eci.yaml";
 const platformManager = "agent-infra-preview-installer";
 const managerLabel = "app.kubernetes.io/managed-by";
 const p1Marker = "agent-infra.agora.io/p1-platform";
-type Client = (args: string[], input?: string) => string;
+type Command = [args: string[], input?: string];
+type Client = (...command: Command) => string;
+type AsyncClient = (...command: Command) => Promise<string>;
+type PlatformCommands = Generator<Command, void, string>;
 type P1Target = { id: "p1"; namespace: string; laneRoot: string };
 
 function copyPlatformChart(chart: string, projection: string, includeAgentAdmission = false) {
@@ -64,17 +67,25 @@ function platformValues(laneRoot: string, id: PreviewSlot) {
 	return ["-f", join(laneRoot, `values-${id}.yaml`), "-f", join(laneRoot, `values-generic-chart-${id}.yaml`)];
 }
 
-function renderPlatformChart(projection: string, namespace: string, args: string[], env: NodeJS.ProcessEnv, kube: Client): PlatformObject[] {
+function renderPlatformDocuments(projection: string, namespace: string, args: string[], env: NodeJS.ProcessEnv) {
 	const rendered = execFileSync("helm", [
 		"template", "agent-infra", projection, "-n", namespace, "--kube-version", "1.36.0", ...args,
 	], { env, encoding: "utf8", timeout: 60_000, maxBuffer: 2 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] });
-	return rendered.split(/^---[ \t]*$/mu).filter(part => part.trim()).map(part =>
-		JSON.parse(kube(["create", "--dry-run=client", "--validate=false", "-f", "-", "-o", "json"], part)));
+	return rendered.split(/^---[ \t]*$/mu).filter(part => part.trim());
 }
 
-function platformObjectRead(object: PlatformObject, kube: Client) {
+function parsePlatformDocument(input: string): Command {
+	return [["create", "--dry-run=client", "--validate=false", "-f", "-", "-o", "json"], input];
+}
+
+function renderPlatformChart(projection: string, namespace: string, args: string[], env: NodeJS.ProcessEnv, kube: Client): PlatformObject[] {
+	return renderPlatformDocuments(projection, namespace, args, env).map(part =>
+		JSON.parse(kube(...parsePlatformDocument(part))));
+}
+
+function platformObjectRead(object: PlatformObject): Command {
 	const api = object.apiVersion.split("/")[0];
-	return kube(["get", object.kind + "." + api, object.metadata.name, "--ignore-not-found", "-o", "json"]);
+	return [["get", object.kind + "." + api, object.metadata.name, "--ignore-not-found", "-o", "json"]];
 }
 
 const p1TemplateInvalid = "P1_PLATFORM_TEMPLATE_INVALID";
@@ -82,7 +93,7 @@ const p1OwnershipMismatch = "P1_PLATFORM_OWNERSHIP_MISMATCH";
 const p1ContentMismatch = "P1_PLATFORM_CONTENT_MISMATCH";
 const p1AccessFailed = "P1_PLATFORM_ACCESS_FAILED";
 
-function expectedP1PlatformObjects(target: P1Target, chart: string, work: string, env: NodeJS.ProcessEnv, kube: Client) {
+function* expectedP1PlatformObjects(target: P1Target, chart: string, work: string, env: NodeJS.ProcessEnv): Generator<Command, PlatformObject[], string> {
 	const { id, namespace, laneRoot } = target;
 	assert(id === "p1" && namespace === previewNamespace("p1"), p1TemplateInvalid);
 	const expected = new Map([
@@ -97,12 +108,17 @@ function expectedP1PlatformObjects(target: P1Target, chart: string, work: string
 	try {
 		copyPlatformChart(chart, projection, true);
 		// The legacy installer owns exactly these six objects, separate from the deployment overlays.
-		const resources = renderPlatformChart(projection, namespace, [
+		const documents = renderPlatformDocuments(projection, namespace, [
 			...platformValues(laneRoot, id),
 			"--set", "agentWorkloadScheduling.manageAdmissionPolicy=true",
 			"--set", "sessionRuntimeScheduling.manageAdmissionPolicy=true",
 			"--set", "operations.clusterReads=true,operations.configurationSecret=unused",
-		], env, kube).filter(object => expected.has(object.kind));
+		], env);
+		const resources: PlatformObject[] = [];
+		for (const part of documents) {
+			const object: PlatformObject = JSON.parse(yield parsePlatformDocument(part));
+			if (expected.has(object.kind)) resources.push(object);
+		}
 		assert(resources.length === expected.size && new Set(resources.map(object => object.kind)).size === expected.size,
 			p1TemplateInvalid);
 		return resources.map(object => {
@@ -132,48 +148,80 @@ function requireOwnedP1PlatformObject(live: PlatformObject, expected: PlatformOb
 		meta.annotations["meta.helm.sh/release-namespace"] === undefined, p1OwnershipMismatch);
 }
 
-function reconcileP1PlatformAccess(target: P1Target, chart: string, work: string, env: NodeJS.ProcessEnv, kube: Client, write: boolean) {
-	try {
-		for (const object of expectedP1PlatformObjects(target, chart, work, env, kube)) {
-			const read = (): PlatformObject | undefined => {
-				const raw = platformObjectRead(object, kube).trim();
-				if (!raw) return undefined;
-				const live = JSON.parse(raw);
-				assert(live && typeof live === "object" && !Array.isArray(live), p1AccessFailed);
-				return live;
-			};
-			const before = read();
-			if (before) requireOwnedP1PlatformObject(before, object);
-			if (write) {
-				const mutationArgs = ["--field-manager=" + platformManager, "-f", "-"];
-				if (!before) kube(["create", ...mutationArgs], JSON.stringify(object));
-				else if (!isDeepStrictEqual(contents(before), contents(object))) {
-					const resourceVersion = before.metadata.resourceVersion;
-					assert(typeof resourceVersion === "string" && resourceVersion, p1OwnershipMismatch);
-					kube(["replace", ...mutationArgs], JSON.stringify({ ...object, metadata: { ...object.metadata, resourceVersion } }));
-				}
+function* p1PlatformCommands(target: P1Target, chart: string, work: string, env: NodeJS.ProcessEnv, write: boolean): PlatformCommands {
+	for (const object of yield* expectedP1PlatformObjects(target, chart, work, env)) {
+		const read = platformObjectRead(object);
+		const before = readP1PlatformObject(yield read);
+		if (before) requireOwnedP1PlatformObject(before, object);
+		if (write) {
+			const mutationArgs = ["--field-manager=" + platformManager, "-f", "-"];
+			if (!before) yield [["create", ...mutationArgs], JSON.stringify(object)];
+			else if (!isDeepStrictEqual(contents(before), contents(object))) {
+				const resourceVersion = before.metadata.resourceVersion;
+				assert(typeof resourceVersion === "string" && resourceVersion, p1OwnershipMismatch);
+				yield [["replace", ...mutationArgs], JSON.stringify({ ...object, metadata: { ...object.metadata, resourceVersion } })];
 			}
-			const installed = write ? read() : before;
-			assert(installed, p1ContentMismatch);
-			requireOwnedP1PlatformObject(installed, object);
-			assert((!before || installed.metadata.uid === before.metadata.uid) &&
-				isDeepStrictEqual(contents(installed), contents(object)), p1ContentMismatch);
+		}
+		const installed = write ? readP1PlatformObject(yield read) : before;
+		assert(installed, p1ContentMismatch);
+		requireOwnedP1PlatformObject(installed, object);
+		assert((!before || installed.metadata.uid === before.metadata.uid) &&
+			isDeepStrictEqual(contents(installed), contents(object)), p1ContentMismatch);
+	}
+}
+
+function readP1PlatformObject(raw: string): PlatformObject | undefined {
+	if (!raw.trim()) return undefined;
+	const live = JSON.parse(raw);
+	assert(live && typeof live === "object" && !Array.isArray(live), p1AccessFailed);
+	return live;
+}
+
+function platformFailure(error: unknown): never {
+	// Process output can include deployment data. A failed write ends this invocation.
+	if (error instanceof Error && [p1TemplateInvalid, p1OwnershipMismatch, p1ContentMismatch].includes(error.message)) throw error;
+	throw new Error(p1AccessFailed);
+}
+
+function runP1Platform(commands: PlatformCommands, kube: Client | AsyncClient): void | Promise<void> {
+	const close = () => {
+		try { commands.return(); } catch { throw new Error(p1AccessFailed); }
+	};
+	async function finish(result: Promise<string>) {
+		try {
+			let next = commands.next(await result);
+			while (!next.done) next = commands.next(await kube(...next.value));
+		} catch (error) {
+			close();
+			platformFailure(error);
+		}
+	}
+
+	try {
+		let next = commands.next();
+		while (!next.done) {
+			const result = kube(...next.value);
+			if (typeof result !== "string") return finish(result);
+			next = commands.next(result);
 		}
 	} catch (error) {
-		// Process output can include deployment data. A failed write ends this invocation.
-		if (error instanceof Error && [p1TemplateInvalid, p1OwnershipMismatch, p1ContentMismatch].includes(error.message)) throw error;
-		throw new Error(p1AccessFailed);
+		close();
+		platformFailure(error);
 	}
 }
 
 /** Install the fixed p1 platform objects after the installer has verified the protected source and cluster identity. */
-export function installP1PreviewPlatformAccess(target: P1Target, chart: string, work: string, env: NodeJS.ProcessEnv, kube: Client) {
-	reconcileP1PlatformAccess(target, chart, work, env, kube, true);
+export function installP1PreviewPlatformAccess(target: P1Target, chart: string, work: string, env: NodeJS.ProcessEnv, kube: Client): void;
+export function installP1PreviewPlatformAccess(target: P1Target, chart: string, work: string, env: NodeJS.ProcessEnv, kube: AsyncClient): Promise<void>;
+export function installP1PreviewPlatformAccess(target: P1Target, chart: string, work: string, env: NodeJS.ProcessEnv, kube: Client | AsyncClient) {
+	return runP1Platform(p1PlatformCommands(target, chart, work, env, true), kube);
 }
 
 /** Read-only verification of the six objects managed by the p1 installer. */
-export function verifyP1PreviewPlatformAccess(target: P1Target, chart: string, work: string, env: NodeJS.ProcessEnv, kube: Client) {
-	reconcileP1PlatformAccess(target, chart, work, env, kube, false);
+export function verifyP1PreviewPlatformAccess(target: P1Target, chart: string, work: string, env: NodeJS.ProcessEnv, kube: Client): void;
+export function verifyP1PreviewPlatformAccess(target: P1Target, chart: string, work: string, env: NodeJS.ProcessEnv, kube: AsyncClient): Promise<void>;
+export function verifyP1PreviewPlatformAccess(target: P1Target, chart: string, work: string, env: NodeJS.ProcessEnv, kube: Client | AsyncClient) {
+	return runP1Platform(p1PlatformCommands(target, chart, work, env, false), kube);
 }
 
 export async function verifyPreviewPlatformAccess(
@@ -287,7 +335,7 @@ data:
 		assert(object.metadata.name === expected.get(object.kind) && !object.metadata.namespace, "PREVIEW_PLATFORM_TEMPLATE_INVALID");
 		const isAgentAdmission = object.metadata.name === agentAdmissionName;
 		if (isAgentAdmission) assert(object.apiVersion === "admissionregistration.k8s.io/v1", "PREVIEW_PLATFORM_TEMPLATE_INVALID");
-		const raw = platformObjectRead(object, kube);
+		const raw = kube(...platformObjectRead(object));
 		const live: PlatformObject | undefined = raw ? JSON.parse(raw) : undefined;
 		if (isAgentAdmission) {
 			assert(live?.apiVersion === object.apiVersion &&
