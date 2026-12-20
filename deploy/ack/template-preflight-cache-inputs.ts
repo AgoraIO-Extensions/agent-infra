@@ -137,7 +137,7 @@ export async function readCacheInputs(root: string, environment: string, rendere
 	const executorFile = environment === "prod" && tree ? protectedDispatch(executor, tree, process.env.GITHUB_SHA ?? "") : undefined;
 	const measurement = executorFile?.("deploy/ack/production-template-measurement.ts", false);
 	const runner = executorFile?.("deploy/ack/template-model-preflight.mjs", false);
-	if (Boolean(measurement) !== Boolean(runner)) fail("PREFLIGHT_PROTECTED_TOOL_DRIFT");
+	if (measurement && !runner) fail("PREFLIGHT_PROTECTED_TOOL_DRIFT");
 	if (manifest !== undefined) {
 		const { templatePlacement } = await importFile<{ templatePlacement(worktree: string): Promise<Placement> }>(
 			join(root, "scripts/template-placement.mjs"));
