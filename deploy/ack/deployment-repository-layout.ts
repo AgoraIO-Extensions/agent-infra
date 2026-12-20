@@ -12,6 +12,12 @@ const appConfigurationModule = new RegExp(
 const scriptExtension = /\.(?:sh|bash|zsh|ksh|fish|[cm]?[jt]s|py|rb|pl|lua|ps1)$/iu;
 const environments = new Set(["agent-infra/environments", "agent-infra/.secrets"]);
 
+/** Classifies file paths beneath agent-infra from either checkout or Git metadata. */
+export function deploymentScriptOutsideAdapters(path: string, executable: () => boolean): boolean {
+	return !directorySource.test(path) && !appConfigurationModule.test(path) &&
+		(executable() || scriptExtension.test(path));
+}
+
 /** Returns receipt paths without reading file contents or following symbolic links. */
 export function deploymentRepositoryLayout(root: string): string[] {
 	const outside: string[] = [];
@@ -36,15 +42,10 @@ export function deploymentRepositoryLayout(root: string): string[] {
 			if (directory) {
 				if (!misplaced && entry.name === "templates") outside.push(`${path}/`);
 				visit(path);
-			} else if (
-				!misplaced &&
-				entry.isFile() &&
-				!directorySource.test(path) &&
-				!appConfigurationModule.test(path)
-			) {
+			} else if (!misplaced && entry.isFile()) {
 				try {
-					const executable = (lstatSync(join(root, path)).mode & 0o111) !== 0;
-					if (scriptExtension.test(entry.name) || executable) outside.push(path);
+					if (deploymentScriptOutsideAdapters(path, () => (lstatSync(join(root, path)).mode & 0o111) !== 0))
+						outside.push(path);
 				} catch {
 					outside.push(`${path} (unreadable)`);
 				}
