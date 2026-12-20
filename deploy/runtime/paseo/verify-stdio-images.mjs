@@ -16,6 +16,14 @@ export function passedStdioTests(output) {
 	return counts.pass;
 }
 
+export function codexDaemonRunArgs(run) {
+	const entrypoint = run.indexOf("--entrypoint");
+	assert.ok(entrypoint >= 0 && run[entrypoint + 1] === "/usr/local/bin/node");
+	const args = [...run];
+	args[entrypoint + 1] = "/opt/paseo/bin/node";
+	return args;
+}
+
 function runLinuxTests(context, args) {
 	const result = spawnSync("docker", ["--context", context, ...args], {
 		encoding: "utf8",
@@ -93,9 +101,8 @@ export function verifyPaseoStdioImages(context, sourceRevision, imageIds) {
 			]);
 			if (target === "codex") {
 				const file = "codex-candidate.linux.mjs";
-				const entrypoint = run.indexOf("--entrypoint");
 				proof.passedTests += runLinuxTests(context, [
-					...run.slice(0, entrypoint), "--entrypoint", "/opt/paseo/bin/node",
+					...codexDaemonRunArgs(run),
 					"--mount", `type=bind,src=${join(import.meta.dirname, file)},dst=/tmp/${file},readonly`,
 					imageId, "--disable-sigusr1", "--test", "--test-reporter=tap", `/tmp/${file}`,
 				]);
