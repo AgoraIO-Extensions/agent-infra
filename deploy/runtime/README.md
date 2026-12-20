@@ -456,3 +456,29 @@ Connection capability 保持关闭；本项交付不代表完整模板整装通�
 `opencode-native.test.ts` 使用真实 Pi CLI 和合成 Messages 服务，不能替代真实模型验收。
 CI 在固定 Linux 镜像中运行同一 conformance，并沿用 non-root、只读根文件系统和明确
 可写挂载；完整验收须绑定干净源码、镜像 Digest、实际模型及双用户/重启证据。
+
+## Paseo stdio 镜像组件
+
+四模板从 `paseo-stdio` 阶段复制同一只读程序。运行命令为
+`/usr/local/bin/node --disable-sigusr1 /opt/paseo/stdio/relay.mjs`，启动方传空环境、
+工作目录 `/` 和原生 stdin/stdout 管道。镜像构建固化源码 revision 与程序 SHA-256。
+候选入口核对两者及文件权限后才可监听 `/run/paseo-stdio/mcp.sock`。
+
+候选接线位于 `runPaseoPodCompanion` 的 `launch`。受信启动方须在原 Harness 派生
+relay 时取得两者的 pidfd，并在 relay 连接前将句柄交给 companion。companion 在 pidfd
+仍存活时创建本次许可独占的 listener，再放行启动。之后只认来自该 listener、匹配活进程
+及直接父进程的内核 `SO_PEERCRED`。原 Host 控制连接关闭、原进程退出和原许可撤销均须终止
+listener 与该次字节流。接线还须先证明工具无法访问通道挂载、daemon 和原生 stdio 句柄。
+当前镜像的普通 companion 启动入口没有候选挂载、listener 或 relay 启动分支。
+
+构建四个最终目标并取得本地镜像 ID 后，用同一架构的四个 ID 执行：
+
+```bash
+node deploy/runtime/paseo/verify-stdio-images.mjs \
+  <docker-context> <source-sha> <codex-iid> <claude-iid> <opencode-iid> <pi-iid>
+```
+
+验证从各最终目标回读来源和摘要，在独立 Linux PID namespace 中以 UID/GID 1000、
+只读 rootfs、drop ALL、no-new-privileges 和默认 seccomp 跑组件测试。固定程序覆盖双向
+字节、半关闭、背压及异常退出。进程归属用受信测试 Harness 验证，真实 Provider 的启动和
+工具边界须在候选接线后验证。
