@@ -183,7 +183,10 @@ export async function openPaseoNativeSession({
 	finalAnswerFiles,
 	piWorkspaceRead,
 }: SessionInput): Promise<
-	NativeSession & { handleCancellationStreamLoss(): Promise<boolean> }
+	NativeSession & {
+		handleCancellationStreamLoss(): Promise<boolean>;
+		hasConfirmedCodexStop(executionId: string | undefined): boolean;
+	}
 > {
 	// Claude lists skills alongside commands. A skill's free-form help may include
 	// newlines and is outside the command directory and its revision.
@@ -229,9 +232,21 @@ export async function openPaseoNativeSession({
 	};
 	void exited?.then(disconnected, disconnected);
 	void turnInterrupted?.then(stopObserving, stopObserving);
-	let active: { messageId: string; text: string } | undefined;
+	let active:
+		| {
+				messageId: string;
+				text: string;
+				codexCompaction?: {
+					thread: string;
+					epoch: string;
+					stopRequested: boolean;
+					settled: PromiseWithResolvers<void>;
+				};
+		  }
+		| undefined;
 	// A model connection may close before the daemon publishes the requested stop.
 	let cancellation: "requested" | "interrupted" | "confirmed" | undefined;
+	let confirmedCodexStop: string | undefined;
 	function recordCancellationTerminal(reason: string) {
 		if (reason === "aborted" && cancellation) cancellation = "confirmed";
 		else if (cancellation === "interrupted") throw unknown();
@@ -309,7 +324,17 @@ export async function openPaseoNativeSession({
 						)
 							throw unknown();
 						const witness = await observeCodexCompaction(thread, signal);
-						const request = { messageId: executionId, text: "/compact" };
+						const compaction = {
+							thread,
+							epoch: before.epoch,
+							stopRequested: false,
+							settled: Promise.withResolvers<void>(),
+						};
+						const request = {
+							messageId: executionId,
+							text: "/compact",
+							codexCompaction: compaction,
+						};
 						active = request;
 						let submitted = false;
 						let end: (() => void) | undefined;
@@ -341,8 +366,15 @@ export async function openPaseoNativeSession({
 								bound,
 								witness.terminal,
 							]);
-							assertCurrent();
+							signal.throwIfAborted();
 							if (!binding || !status) throw unknown();
+							// A verified Stop revokes business authority. The interrupt receipt
+							// settles only the already bound operation through its control path.
+							if (status === "interrupted" && compaction.stopRequested) {
+								confirmedCodexStop = executionId;
+								return { stopReason: "aborted" };
+							}
+							assertCurrent();
 							if (status === "failed" || status === "interrupted")
 								return {
 									stopReason: status === "failed" ? "error" : "aborted",
@@ -365,9 +397,13 @@ export async function openPaseoNativeSession({
 							}
 							throw error;
 						} finally {
-							end?.();
-							witness.close();
-							if (active === request) active = undefined;
+							try {
+								end?.();
+								witness.close();
+							} finally {
+								if (active === request) active = undefined;
+								compaction.settled.resolve();
+							}
 						}
 					},
 				} satisfies Pick<NativeSession, "compact" | "codexCompactObserved">)
@@ -612,6 +648,9 @@ export async function openPaseoNativeSession({
 				await session.notePendingCancellation?.();
 			}
 			return true;
+		},
+		hasConfirmedCodexStop(executionId) {
+			return executionId !== undefined && confirmedCodexStop === executionId;
 		},
 		async select(requested, effort) {
 			if (
@@ -1276,6 +1315,8 @@ export async function openPaseoNativeSession({
 						}
 						if (await piReads?.close()) throw unknown();
 						recordCancellationTerminal(status);
+						if (skill && cancellation === "confirmed")
+							confirmedCodexStop = messageId;
 						if ((session.browser || finalAnswerFiles) && status === "stop") {
 							// Pre-tool progress is streamed to Web but cannot publish workspace files.
 							const lastTool = items.findLastIndex(
@@ -1346,6 +1387,7 @@ export async function openPaseoNativeSession({
 				throw unknown();
 			}
 			if (operation.text === "/compact") {
+				const compaction = operation.codexCompaction;
 				const page = await transport.timeline(id, {
 					direction: "tail",
 					limit: 8,
@@ -1357,6 +1399,12 @@ export async function openPaseoNativeSession({
 					page.staleCursor ||
 					page.reset ||
 					page.hasNewer ||
+					(compaction &&
+						(compaction.stopRequested ||
+							page.epoch !== compaction.epoch ||
+							page.agent?.provider !== "codex" ||
+							page.agent.persistence?.provider !== "codex" ||
+							page.agent.persistence.sessionId !== compaction.thread)) ||
 					!page.entries.some(
 						({ item }) =>
 							item.type === "user_message" &&
@@ -1365,9 +1413,16 @@ export async function openPaseoNativeSession({
 					)
 				)
 					throw unknown();
+				if (compaction) compaction.stopRequested = true;
 				try {
 					await transport.cancel(id);
 				} finally {
+					// The native terminal can arrive after the SDK interrupt response.
+					if (compaction)
+						await Promise.race([
+							compaction.settled.promise,
+							delay(2000, undefined, { ref: false }),
+						]);
 					lifetime.abort();
 					await retire();
 				}

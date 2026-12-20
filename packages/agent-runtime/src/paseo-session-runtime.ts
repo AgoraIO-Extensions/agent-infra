@@ -178,8 +178,9 @@ export function openPaseoSessionDriver(
 					},
 					loseModelStream: async (source = session) => {
 						if (
-							template !== "codex" &&
-							(await native?.handleCancellationStreamLoss())
+							template === "codex"
+								? native?.hasConfirmedCodexStop(source.executionId)
+								: await native?.handleCancellationStreamLoss()
 						)
 							return;
 						lost.resolve();

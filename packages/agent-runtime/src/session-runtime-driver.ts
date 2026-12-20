@@ -3715,10 +3715,20 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 					this.options.completionStatus(nativeStopReason) !== status
 				)
 					unavailable();
+				const stoppedCodexCandidate =
+					status === "cancelled" &&
+					this.options.paseoStdioCandidate &&
+					this.options.cursorPrefix === "codex" &&
+					(turn.codexCompaction !== undefined ||
+						turn.paseoSkill?.acceptance !== undefined);
 				appendUnknownOperationFacts(
 					turn,
 					uncertainOperationFacts(turn).filter(
-						(fact) => sandboxLocalToolId(fact) === "TodoWrite",
+						(fact) =>
+							sandboxLocalToolId(fact) === "TodoWrite" ||
+							(stoppedCodexCandidate &&
+								fact.kind === "model" &&
+								fact.phase === "started"),
 					),
 					state,
 					this.options.cursorPrefix,

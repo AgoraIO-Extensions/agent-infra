@@ -1492,107 +1492,176 @@ it.each([
 	},
 );
 
-it("keeps the original candidate Codex compaction binding across unresolved recovery", async () => {
-	const path = await mkdtemp(join(tmpdir(), "codex-candidate-compact-"));
-	const proof = {
-		process: randomUUID(),
-		thread: randomUUID(),
-		turn: randomUUID(),
-		item: randomUUID(),
-	};
-	const finish = Promise.withResolvers<void>();
-	const submit = vi.fn();
-	const open = () =>
-		driver(
-			path,
-			async (session) => {
-				const nativeId = `paseo:${session.runtimeSessionRef}`;
-				return {
-					nativeId,
-					codexCompactObserved: true,
-					select: async () => {},
-					prompt: async () => {
-						await session.codexThread?.bind(proof.thread);
-						return { stopReason: "stop" };
-					},
-					discoverCommands: async () => ({
+it.each(["unknown", "cancelled"])(
+	"keeps the original candidate Codex compaction binding across %s recovery",
+	async (expected) => {
+		const path = await mkdtemp(join(tmpdir(), "codex-candidate-compact-"));
+		const proof = {
+			process: randomUUID(),
+			thread: randomUUID(),
+			turn: randomUUID(),
+			item: randomUUID(),
+		};
+		const finish = Promise.withResolvers<void>();
+		const modelStarted = Promise.withResolvers<void>();
+		const submit = vi.fn();
+		const cancel = vi.fn(async () => {
+			finish.resolve();
+		});
+		const open = () =>
+			driver(
+				path,
+				async (session) => {
+					const nativeId = `paseo:${session.runtimeSessionRef}`;
+					return {
 						nativeId,
-						commands: [
-							{
-								name: "compact",
-								description: "Compact",
-								argumentHint: "",
-								kind: "command",
-							},
-						],
-					}),
-					compact: async (commandSession, _authority, onSubmit) => {
-						const bind = commandSession.recordCodexCompaction;
-						if (!bind) throw new Error("Missing compaction journal");
-						onSubmit();
-						submit();
-						await expect(
-							bind({ ...proof, thread: randomUUID() }),
-						).rejects.toMatchObject({
-							code: "RUNTIME_OPERATION_CONFLICT",
-						});
-						await bind(proof);
-						await commandSession.admit();
-						await finish.promise;
-						await commandSession.markUnknown?.();
-						throw new Error("Compaction proof channel disappeared");
-					},
-					cancel: async () => {},
-					close: async () => {},
-				};
-			},
-			{
-				cursorPrefix: "codex",
-				paseoCommandDiscovery: true,
-				paseoStdioCandidate: true,
-			},
-		);
-	let runtime = await open();
-	try {
-		const { nativeSessionRef } = await runtime.execute(command([]));
-		await vi.waitFor(async () =>
-			expect(await runtime.getStatus(nativeSessionRef, "execution-a")).toBe(
-				"completed",
-			),
-		);
-		const { read, request } = await compactInvocation(
-			runtime,
-			nativeSessionRef,
-			"primary",
-		);
-		expect(
-			(await runtime.execute(request, { nativeCommand: read })).result,
-		).toEqual({ outcome: "accepted", status: "running" });
-		const state = JSON.parse(
-			await readFile(join(path, nativeSessionRef, "state.json"), "utf8"),
-		);
-		expect(state.turns).toContainEqual(
-			expect.objectContaining({
+						codexCompactObserved: true,
+						select: async () => {},
+						prompt: async () => {
+							await session.codexThread?.bind(proof.thread);
+							return { stopReason: "stop" };
+						},
+						discoverCommands: async () => ({
+							nativeId,
+							commands: [
+								{
+									name: "compact",
+									description: "Compact",
+									argumentHint: "",
+									kind: "command",
+								},
+							],
+						}),
+						compact: async (commandSession, _authority, onSubmit) => {
+							const bind = commandSession.recordCodexCompaction;
+							if (!bind) throw new Error("Missing compaction journal");
+							onSubmit();
+							submit();
+							await expect(
+								bind({ ...proof, thread: randomUUID() }),
+							).rejects.toMatchObject({
+								code: "RUNTIME_OPERATION_CONFLICT",
+							});
+							await bind(proof);
+							await commandSession.admit();
+							const model = {
+								kind: "model" as const,
+								operationRef: randomUUID(),
+								attemptRef: randomUUID(),
+								model: {
+									configVersion: "test-v1",
+									modelOptionId: "primary",
+									modelId: "model-a",
+								},
+							};
+							await commandSession.recordOperationFact?.({
+								...model,
+								phase: "intent",
+							});
+							await commandSession.recordOperationFact?.({
+								...model,
+								phase: "started",
+								startedAt: new Date().toISOString(),
+							});
+							modelStarted.resolve();
+							await finish.promise;
+							if (expected === "cancelled") return { stopReason: "aborted" };
+							await commandSession.markUnknown?.();
+							throw new Error("Compaction proof channel disappeared");
+						},
+						cancel,
+						close: async () => {},
+					};
+				},
+				{
+					cursorPrefix: "codex",
+					paseoCommandDiscovery: true,
+					paseoStdioCandidate: true,
+					completionStatus: (reason) =>
+						reason === "aborted" ? "cancelled" : "completed",
+				},
+			);
+		let runtime = await open();
+		try {
+			const { nativeSessionRef } = await runtime.execute(command([]));
+			await vi.waitFor(async () =>
+				expect(await runtime.getStatus(nativeSessionRef, "execution-a")).toBe(
+					"completed",
+				),
+			);
+			const { read, request } = await compactInvocation(
+				runtime,
+				nativeSessionRef,
+				"primary",
+			);
+			expect(
+				(await runtime.execute(request, { nativeCommand: read })).result,
+			).toEqual({ outcome: "accepted", status: "running" });
+			await modelStarted.promise;
+			const state = JSON.parse(
+				await readFile(join(path, nativeSessionRef, "state.json"), "utf8"),
+			);
+			expect(state.turns).toContainEqual(
+				expect.objectContaining({
+					executionId: request.executionId,
+					codexCompaction: proof,
+				}),
+			);
+			const stop = {
+				schemaVersion: 1 as const,
+				kind: "stop" as const,
+				operationId: "compact-stop",
 				executionId: request.executionId,
-				codexCompaction: proof,
-			}),
-		);
-		finish.resolve();
-		await runtime.close();
-		runtime = await open();
-		expect(await runtime.getStatus(nativeSessionRef, request.executionId)).toBe(
-			"unknown",
-		);
-		expect(
-			(await runtime.execute(request, { nativeCommand: read })).result.outcome,
-		).toBe("unknown");
-		expect(submit).toHaveBeenCalledOnce();
-	} finally {
-		finish.resolve();
-		await runtime.close();
-		await rm(path, { recursive: true, force: true });
-	}
-});
+				turnId: request.turnId,
+				agentId: request.agentId,
+				conversationId: request.conversationId,
+				sessionGeneration: request.sessionGeneration,
+				nativeSessionRef,
+			};
+			if (expected === "cancelled") {
+				expect((await runtime.execute(stop)).result).toEqual({
+					outcome: "accepted",
+					status: "cancelled",
+				});
+			} else finish.resolve();
+			await runtime.close();
+			runtime = await open();
+			expect(
+				await runtime.getStatus(nativeSessionRef, request.executionId),
+			).toBe(expected);
+			const replay = await runtime.execute(request, { nativeCommand: read });
+			if (expected === "cancelled") {
+				expect(replay.result).toEqual({
+					outcome: "accepted",
+					status: "cancelled",
+				});
+				expect((await runtime.execute(stop)).result).toEqual({
+					outcome: "accepted",
+					status: "cancelled",
+				});
+				const events = await runtime.replayEvents(
+					nativeSessionRef,
+					request.executionId,
+				);
+				expect(
+					events
+						.filter((event) => event.type === "operation")
+						.map((event) => event.payload.phase),
+				).toEqual(["intent", "started", "unknown"]);
+				expect(events.at(-1)).toMatchObject({
+					type: "completed",
+					payload: { status: "cancelled" },
+				});
+				expect(cancel).toHaveBeenCalledOnce();
+			} else expect(replay.result.outcome).toBe("unknown");
+			expect(submit).toHaveBeenCalledOnce();
+		} finally {
+			finish.resolve();
+			await runtime.close();
+			await rm(path, { recursive: true, force: true });
+		}
+	},
+);
 
 it("admits the renewed Claude model request only after its compact is submitted", async () => {
 	const path = await mkdtemp(join(tmpdir(), "claude-sdk-compact-"));

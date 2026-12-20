@@ -143,13 +143,14 @@ it("does not promote a late disarmed Skill receipt or close the original read-on
 });
 
 it.each([
-	["completed", true, "stop"],
-	["interrupted", true, "aborted"],
-	["failed", true, "error"],
-	[undefined, false, undefined],
+	["completed", true, "stop", false],
+	["interrupted", true, "aborted", false],
+	["interrupted", true, "aborted", true],
+	["failed", true, "error", false],
+	[undefined, false, undefined, false],
 ] as const)(
-	"uses the original native Skill receipt independently from SDK completion (%s)",
-	async (terminal, accepted, stopReason) => {
+	"uses the original native Skill receipt independently from SDK completion (%s, %s, %s, stopped %s)",
+	async (terminal, accepted, stopReason, stopped) => {
 		const id = "8a09d2ce-a488-44f8-999f-431117a1d900";
 		const executionId = "execution-skill";
 		const expiresAt = Date.now() + 30000;
@@ -171,6 +172,7 @@ it.each([
 		const update = vi.fn();
 		const recordNativeAcceptance = vi.fn();
 		const markUnknown = vi.fn();
+		const cancel = vi.fn(async () => {});
 		const close = vi.fn();
 		const revalidate = vi.fn();
 		let notify = (_: unknown) => {};
@@ -220,6 +222,7 @@ it.each([
 			close: vi.fn(),
 			transport: {
 				ensureAgent: vi.fn(),
+				cancel,
 				commands: async () => [{ name: selection.name, kind: "skill" }],
 				send,
 				subscribe: async (_: string, callback: (message: unknown) => void) => {
@@ -228,7 +231,13 @@ it.each([
 				},
 				timeline: async () => ({
 					epoch: "same-daemon",
-					agent: { provider: "codex", activeTurn: null },
+					agent: {
+						provider: "codex",
+						activeTurn:
+							stopped && send.mock.calls.length && !cancel.mock.calls.length
+								? { turnId: "sdk-current" }
+								: null,
+					},
 					entries: [
 						{
 							turnId: "sdk-current",
@@ -262,6 +271,11 @@ it.each([
 			);
 			expect(recordNativeAcceptance).not.toHaveBeenCalled();
 			binding.resolve(accepted ? original : undefined);
+			if (stopped) {
+				expect(native.hasConfirmedCodexStop(executionId)).toBe(false);
+				await native.cancel();
+				expect(cancel).toHaveBeenCalledExactlyOnceWith(id);
+			}
 			nativeTerminal.resolve(terminal);
 			if (accepted) {
 				await expect(observed).resolves.toMatchObject({ stopReason });
@@ -278,6 +292,8 @@ it.each([
 				expect(markUnknown).toHaveBeenCalledOnce();
 				expect(update).not.toHaveBeenCalled();
 			}
+			expect(native.hasConfirmedCodexStop(executionId)).toBe(stopped);
+			expect(native.hasConfirmedCodexStop("other-execution")).toBe(false);
 			expect(send).toHaveBeenCalledExactlyOnceWith(
 				id,
 				executionId,
@@ -428,6 +444,193 @@ it.each([
 			expect(timeline).toHaveBeenCalledOnce();
 			expect(end).toHaveBeenCalledOnce();
 		} finally {
+			await native.close();
+		}
+	},
+);
+
+it.each([
+	["before ACK", "interrupted", "aborted"],
+	["after ACK", "interrupted", "aborted"],
+	["missing", undefined, undefined],
+	["RPC only", undefined, undefined],
+	["after ACK", "completed", undefined],
+	["after ACK", "failed", undefined],
+	["no stop", "interrupted", undefined],
+	["wrong epoch", "interrupted", undefined],
+] as const)(
+	"settles a revoked Codex compact only with its stopped original terminal (%s, %s)",
+	async (timing, terminal, stopReason) => {
+		const id = "8a09d2ce-a488-44f8-999f-431117a1d900";
+		const nativeId = `paseo:${id}`;
+		const binding = {
+			thread: "original-thread",
+			turn: "original-turn",
+			item: "original-item",
+			process: "1205cf8c-fa96-4ccb-ac6f-d5a928383fdd",
+		};
+		const entries = [
+			{
+				name: "compact",
+				description: "Compact",
+				argumentHint: "",
+				kind: "command",
+			},
+		];
+		const original = Promise.withResolvers<typeof binding>();
+		const interrupted = Promise.withResolvers<typeof terminal>();
+		const sent = Promise.withResolvers<void>();
+		const canceled = Promise.withResolvers<void>();
+		const ack = Promise.withResolvers<void>();
+		let revoked = false;
+		let submitted = false;
+		let modelPermit: PaseoCodexCompactModelPermit | undefined;
+		const close = vi.fn(async () => {});
+		const cancel = vi.fn(async () => {
+			canceled.resolve();
+			await ack.promise;
+		});
+		const assertCurrent = vi.fn(() => {
+			if (revoked) throw new Error("RUNTIME_AUTHORIZATION_DENIED");
+		});
+		const options = {
+			runtimeSessionRef: id,
+			nativeId,
+			executionId: "compact-operation",
+			codexThread: { expected: binding.thread },
+			modelFact: () => ({ configVersion: "configuration-a" }),
+			recordCodexCompaction: vi.fn(async () => {}),
+			admit: vi.fn(async () => {}),
+			update: vi.fn(),
+			markUnknown: vi.fn(async () => {}),
+		};
+		const native = await openPaseoNativeSession({
+			session: options,
+			model: "configured",
+			stdioCandidate: true,
+			observeCodexCompaction: async (_thread: string, signal: AbortSignal) => {
+				signal.addEventListener("abort", () => interrupted.resolve(undefined), {
+					once: true,
+				});
+				return {
+					binding: original.promise,
+					terminal: interrupted.promise,
+					assertCurrent: vi.fn(),
+					close: vi.fn(),
+				};
+			},
+			close,
+			beginModelExecution: (
+				_session: unknown,
+				permit: PaseoCodexCompactModelPermit,
+			) => {
+				modelPermit = permit;
+			},
+			hasConfirmedModelTurn: () => true,
+			transport: {
+				refetchAgent: async () => true,
+				commands: async () => entries,
+				timeline: async () => ({
+					agent: {
+						provider: "codex",
+						activeTurn: null,
+						status: "idle",
+						persistence: { provider: "codex", sessionId: binding.thread },
+					},
+					epoch:
+						submitted && timing === "wrong epoch"
+							? "other-epoch"
+							: "original-epoch",
+					endCursor: { epoch: "original-epoch", seq: 3 },
+					entries: submitted
+						? [
+								{
+									item: {
+										type: "user_message",
+										text: "/compact",
+										clientMessageId: options.executionId,
+									},
+								},
+							]
+						: [],
+				}),
+				send: async (
+					_id: string,
+					_operation: string,
+					_input: string,
+					before: () => void,
+				) => {
+					before();
+					submitted = true;
+					sent.resolve();
+				},
+				cancel,
+			},
+		} as never);
+		const catalog = projectDiscoveredPaseoCommands({
+			nativeSessionRef: id,
+			nativeId,
+			configVersion: "configuration-a",
+			directory: { nativeId, commands: entries },
+			stdioCandidate: true,
+			codexCompactObserved: true,
+			compactVersion: "0.153.0",
+		});
+		try {
+			const pending = native.compact?.(
+				options as never,
+				{
+					signal: AbortSignal.timeout(5000),
+					assertCurrent,
+					revalidate: vi.fn(),
+				} as never,
+				() => {},
+				{
+					executionId: options.executionId,
+					nativeSessionRef: id,
+					capabilityId: catalog.capabilities[0]?.id,
+					directoryRevision: catalog.revision,
+					capabilitySourceVersion: "0.153.0",
+				} as never,
+			);
+			const result = pending?.then(
+				(value) => value.stopReason,
+				() => undefined,
+			);
+			await sent.promise;
+			original.resolve(binding);
+			await expect(modelPermit?.binding).resolves.toEqual(binding);
+			revoked = true;
+			expect(() => modelPermit?.assertCurrent()).toThrow(
+				"RUNTIME_AUTHORIZATION_DENIED",
+			);
+			if (timing === "no stop" || timing === "wrong epoch") {
+				if (timing === "wrong epoch") {
+					await expect(native.cancel()).rejects.toThrow(
+						"RUNTIME_ACCEPTANCE_UNKNOWN",
+					);
+					expect(cancel).not.toHaveBeenCalled();
+				}
+				interrupted.resolve(terminal);
+			} else {
+				const stopped = native.cancel();
+				await canceled.promise;
+				if (timing === "after ACK") {
+					ack.resolve();
+					await new Promise<void>((resolve) => setTimeout(resolve, 5));
+				}
+				if (timing !== "RPC only") interrupted.resolve(terminal);
+				ack.resolve();
+				await stopped;
+			}
+			await expect(result).resolves.toBe(stopReason);
+			expect(options.markUnknown).toHaveBeenCalledTimes(stopReason ? 0 : 1);
+			expect(options.update).not.toHaveBeenCalled();
+			expect(options.recordCodexCompaction).toHaveBeenCalledExactlyOnceWith(
+				binding,
+			);
+		} finally {
+			ack.resolve();
 			await native.close();
 		}
 	},
