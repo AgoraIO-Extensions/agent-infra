@@ -39,6 +39,20 @@ URL 必须指向工作负载 namespace 对应的 Chart PostgreSQL Service 和原
 两份生产 values 必须都是原位普通文件，并在核对完成及发出 SQL 前确认未被替换或修改。
 没有受管绑定的历史与首次安装阶段无需该材料。
 
+## p1 回滚适配
+
+`runPreviewSingleAgentRollback(target, action, start)` 接收原执行器锁定的 p1 部署根、release、namespace、集群 UID、
+安装 ID、namespace UID、kubeconfig 及目标 revision。两个阶段各自核对 p1 lane、私有安装标记和实时身份，
+撤权前再次核对集群和安装。回滚约束、审批和正式入口由原执行器继续负责。
+
+只有发现受管历史时，适配才打开 p1 的数据库输入。按 Chart 默认值、p1 环境值、通用覆盖及最后的证书配置
+核对数据库与管理员配置。数据库 URL 来自受保护 Secret 清单指定的材料文件。历史值只核对数据库目标，
+不能改写 SQL 的数据库或角色。URL、values、映射、安装标记和 kubeconfig 在使用前后复核。
+证书覆盖不得以内联值替换受保护的数据库或管理员 Secret。
+
+回滚检查阶段无 SQL。需要撤权时，兼容事务只走私有 stdin，标准输出和标准错误由调用边界捕获。公开结果返回
+固定错误码及空标准输出。命令异常、输入漂移和未知结果均中止，已尝试的撤权不会重放。
+
 ## 阶段顺序
 
 | 阶段 | 判定和动作 |

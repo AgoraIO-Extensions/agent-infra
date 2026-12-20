@@ -13,15 +13,17 @@
 `AGENT_INFRA_SOURCE_WORKTREE` 和 `AGENT_INFRA_RELEASE_FILE` 绑定已选业务 App。它与工具检出各自校验。
 调用方另传只作数据来源的部署目录。选源渲染仅通过异步 `installer.renderSelectedValues`。
 
-三个现有安装步骤分别改接异步接口后再使用本加载器。
+入口按用途选择需要的接口。
 
 | 安装步骤 | 加载方式 | 接线接口 |
 | --- | --- | --- |
 | 生产 Cache | `{ workloadAdoption: true }` | `workload.renderSelectedProductionWorkloadCandidate` |
 | 生产工作负载 | `{ workloadAdoption: true }` | `workload.prepareSelectedProductionWorkloadAdoption` |
 | 生产发布 Secret | 默认渲染路径 | `installer.renderSelectedValues` |
+| 手工生产 Cache Plan | `{ cachePlan: true }` | `installer.renderSelectedValues` 与 `installer.cachePlanWorkerConfiguration` |
 
-加载器将两个工作负载方法绑定到同一渲染器。安装步骤继续负责已选值、模板输入层、历史、集群和授权验证。
+加载器将两个工作负载方法绑定到同一渲染器。手工模式独立提供 Worker 实际挂载配置的校验，并在调用前后复核工具与 App。
+安装步骤继续负责已选值、模板输入层、历史、集群和授权验证。
 
 ```sh
 node --test tests/ack-runner-production-installer-source.test.mjs

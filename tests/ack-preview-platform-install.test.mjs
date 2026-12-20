@@ -37,7 +37,7 @@ const expectedOrder = [
 const ownership = { message: "P1_PLATFORM_OWNERSHIP_MISMATCH" };
 const mismatch = { message: "P1_PLATFORM_CONTENT_MISMATCH" };
 
-function fixture(t) {
+function fixture(t, asynchronous = false) {
 	const work = mkdtempSync(join(tmpdir(), "p1-platform-install-"));
 	t.after(() => rmSync(work, { recursive: true, force: true }));
 	const target = { id: "p1", namespace, laneRoot: work };
@@ -116,6 +116,19 @@ function fixture(t) {
 		if (faults.lost) throw new Error("private synthetic lost response");
 		return "";
 	};
+	let pending = false;
+	const client = asynchronous
+		? async (...args) => {
+				assert.equal(pending, false, "platform commands must be sequential");
+				pending = true;
+				try {
+					await new Promise((resolve) => setImmediate(resolve));
+					return kube(...args);
+				} finally {
+					pending = false;
+				}
+			}
+		: kube;
 	return {
 		target,
 		store,
@@ -123,9 +136,15 @@ function fixture(t) {
 		writes,
 		faults,
 		install: (selected = target) =>
-			installP1PreviewPlatformAccess(selected, chart, work, process.env, kube),
+			installP1PreviewPlatformAccess(
+				selected,
+				chart,
+				work,
+				process.env,
+				client,
+			),
 		verify: () =>
-			verifyP1PreviewPlatformAccess(target, chart, work, process.env, kube),
+			verifyP1PreviewPlatformAccess(target, chart, work, process.env, client),
 		clear() {
 			events.length = 0;
 			writes.length = 0;
@@ -339,4 +358,33 @@ test("p1 accepts API admission defaults and rejects an ambiguous lookup or post-
 	f.verify();
 	f.install();
 	assert.deepEqual(f.writes, []);
+});
+
+test("the six-object install accepts a delayed client and never repeats a lost write", async (t) => {
+	const f = fixture(t, true);
+	await f.install();
+	assert.deepEqual(
+		f.events,
+		expectedOrder.flatMap((kind) => [
+			"get " + kind,
+			"create " + kind,
+			"get " + kind,
+		]),
+	);
+	f.clear();
+	await f.verify();
+	assert.deepEqual(
+		f.events,
+		expectedOrder.map((kind) => "get " + kind),
+	);
+	assert.deepEqual(f.writes, []);
+
+	const lost = fixture(t, true);
+	lost.faults.lost = true;
+	await assert.rejects(lost.install(), {
+		message: "P1_PLATFORM_ACCESS_FAILED",
+	});
+	assert.deepEqual(lost.events, ["get ClusterRole", "create ClusterRole"]);
+	assert.equal(lost.writes.length, 1);
+	assert.ok(lost.store.ClusterRole);
 });
