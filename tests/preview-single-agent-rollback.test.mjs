@@ -13,9 +13,13 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
+import { deployRollback } from "../deploy/ack/deploy-rollback.ts";
 import { runPreviewSingleAgentRollback } from "../deploy/ack/preview-single-agent-rollback.ts";
 
 const release = "agent-infra";
+
+import { prepareRollbackExecutor } from "./support/deploy-rollback-fixture.mjs";
+
 const namespace = "agent-infra-preview-p1";
 const service = "agent-infra-postgres";
 const revision = "10";
@@ -219,7 +223,7 @@ function fixture(t, { database = true } = {}) {
 			{ phase, revision },
 			start,
 		);
-	return { run, save, root, calls, writes, state, target };
+	return { run, start, save, root, calls, writes, state, target };
 }
 
 test("p1 validates and revokes a managed current release, using the full SQL through private stdin once", (t) => {
@@ -454,4 +458,287 @@ test("a p1 material byte-order mark cannot change how the protected URL is inter
 		errorCode: "SINGLE_AGENT_RELEASE_DATABASE_UNSUPPORTED",
 	});
 	assert.deepEqual(f.writes, []);
+});
+
+test("formal p1 rollback uses the bound single Agent stages in both executor forms", async (t) => {
+	for (const archive of [false, true]) {
+		for (const [scenario, code, cause] of [
+			["check"],
+			[
+				"historical binding",
+				"DEPLOY_ROLLBACK_AGENT_CHECK_FAILED",
+				"SINGLE_AGENT_RELEASE_LEGACY_BINDING",
+			],
+			["unmanaged"],
+			["bound target"],
+			["failed upgrade"],
+			["approval refusal", "DEPLOY_ROLLBACK_APPROVAL_CHANGED"],
+			[
+				"installation drift",
+				"DEPLOY_ROLLBACK_AGENT_REVOKE_FAILED",
+				"SINGLE_AGENT_RELEASE_PREVIEW_TARGET_INVALID",
+			],
+			[
+				"source drift",
+				"DEPLOY_ROLLBACK_PREVIEW_EXECUTOR_UNVERIFIED",
+				"P1_EXECUTOR_CHECKOUT_MISMATCH",
+			],
+			[
+				"replacement tree",
+				"DEPLOY_ROLLBACK_PREVIEW_EXECUTOR_UNVERIFIED",
+				"P1_EXECUTOR_CHECKOUT_MISMATCH",
+			],
+			[
+				"late SQL drift",
+				"DEPLOY_ROLLBACK_PREVIEW_EXECUTOR_UNVERIFIED",
+				"P1_EXECUTOR_CHECKOUT_MISMATCH",
+			],
+			[
+				"unknown and cleanup failure",
+				"DEPLOY_ROLLBACK_AGENT_REVOKE_FAILED",
+				"SINGLE_AGENT_RELEASE_KUBECTL_FAILED",
+			],
+		]) {
+			await t.test(`${archive ? "archive" : "checkout"} ${scenario}`, (tt) => {
+				const f = fixture(tt, { database: scenario !== "unmanaged" });
+				const source = prepareRollbackExecutor(
+					join(f.root, "executor"),
+					archive,
+				);
+				const commit = "a".repeat(40);
+				const trace = [];
+				const sqlPath = "deploy/ack/operator/single-agent-release-compat.sql";
+				const changeSql = () => {
+					source.git("update-index", "--assume-unchanged", sqlPath);
+					writeFileSync(join(source.root, sqlPath), "altered");
+					assert.equal(source.git("diff-files", "--name-only"), "");
+				};
+				if (scenario === "late SQL drift") {
+					let namespaceReads = 0;
+					f.state.drift = (name) => {
+						if (name === namespace && ++namespaceReads === 3) changeSql();
+					};
+				}
+				if (scenario === "unmanaged") f.state.rows[11] = plain;
+				if (scenario === "historical binding") {
+					f.state.rows[10] = {
+						configuration: { api: { [embeddedFile]: canary } },
+					};
+				}
+				const failed = scenario === "failed upgrade";
+				if (failed) {
+					f.state.history[1].status = "superseded";
+					f.state.history.push({ revision: 12, status: "failed" });
+					f.state.rows[12] = plain;
+				}
+				if (scenario === "unknown and cleanup failure")
+					f.state.failure = "unknown";
+				const current = failed ? 12 : 11;
+				const selected = {
+					...f.target,
+					installation: { ...f.target.installation },
+					chart: source.chart,
+					productionHosts: [],
+					approval: { deploymentCommit: commit, fromRevision: String(current) },
+				};
+				const act = (name, stdout = "", status = 0) => {
+					trace.push(name);
+					return { status, stdout };
+				};
+				const run = (tool, args, options) => {
+					if (tool === "kubectl") {
+						assert.deepEqual(args.slice(0, 2), [
+							"--kubeconfig",
+							f.target.kubeconfig,
+						]);
+						if (args.includes("kube-system")) return act("cluster", clusterUid);
+						if (args.includes("ingress")) return act("ingress", '{"items":[]}');
+						assert.ok(args.includes(namespace));
+						return act(
+							"namespace",
+							JSON.stringify({
+								metadata: {
+									uid: install.namespaceUid,
+									labels: {
+										"agent-infra.agora.io/environment": "p1",
+										[bootstrap]: install.installationId,
+									},
+								},
+							}),
+						);
+					}
+					if (tool === "helm") {
+						assert.deepEqual(args.slice(0, 2), [
+							"--kubeconfig",
+							f.target.kubeconfig,
+						]);
+						assert.equal(args[args.indexOf("-n") + 1], namespace);
+						if (args[2] === "history")
+							return act("history", JSON.stringify(f.state.history));
+						if (args[3] === "manifest")
+							return act("manifest", "kind: Deployment\n");
+						if (args[3] === "values") return act("publication-values", "{}");
+						if (args[2] === "rollback") {
+							assert.deepEqual(args.slice(3, 5), [release, revision]);
+							return act("helm-rollback");
+						}
+						assert.equal(args[2], "test");
+						assert.equal(args[3], release);
+						return act("helm-test");
+					}
+					switch (args[0].split("/").at(-1)) {
+						case "preview-slot-writer.ts":
+							if (args[1] === "changing") return act("changing", "42\n");
+							assert.deepEqual(args.slice(1), [
+								"reconcile",
+								namespace,
+								release,
+								"42",
+							]);
+							return act(
+								"reconcile",
+								canary,
+								scenario === "unknown and cleanup failure" ? 7 : 0,
+							);
+						case "networkpolicy-gate.mjs":
+							return act("network");
+						case "template-publication-deploy.ts":
+							return act("publication-plan", '[{"id":"fixture"}]');
+						case "template-publication-run.ts":
+							return act("publication-check");
+						case "deploy-gate.mjs":
+							assert.deepEqual(args.slice(1), [
+								"--env",
+								"p1",
+								"--rollback-from",
+								String(current),
+							]);
+							assert.equal(options.env.PLANNED_HELM_COMMIT, commit);
+							if (scenario === "installation drift")
+								f.state.namespaceUid = "different";
+							if (scenario === "bound target") {
+								selected.kubeconfig = f.save("other-kubeconfig", canary);
+								selected.installation.namespaceUid = "different";
+							}
+							if (scenario === "source drift") changeSql();
+							if (scenario === "replacement tree") {
+								const file = "deploy/ack/database-initialization.ts";
+								writeFileSync(join(source.root, file), "replacement");
+								source.git("add", file);
+								if (archive) {
+									writeFileSync(
+										source.metadata,
+										JSON.stringify({
+											sha: source.env.GITHUB_SHA,
+											tree: { sha: source.git("write-tree") },
+										}),
+									);
+								} else {
+									source.git("commit", "--amend", "--no-edit", "--no-gpg-sign");
+									source.env.GITHUB_SHA = source.git("rev-parse", "HEAD");
+								}
+							}
+							return act(
+								"approval",
+								"",
+								scenario === "approval refusal" ? 7 : 0,
+							);
+						default:
+							assert.fail(`Unexpected rollback command: ${args[0]}`);
+					}
+				};
+				const invoke = () =>
+					deployRollback(
+						selected,
+						scenario === "check" ? [revision, "--check"] : [revision],
+						{
+							executorEnvironment: source.env,
+							confirm: () => {
+								trace.push("confirm");
+								return true;
+							},
+							run,
+							singleAgentStart: (tool, args, options) => {
+								const result = f.start(tool, args, options);
+								trace.push(`agent:${f.calls.at(-1)}`);
+								return result;
+							},
+						},
+					);
+				if (code) {
+					assert.throws(invoke, (error) => {
+						assert.equal(error.message, code);
+						assert.equal(error.cause?.message, cause);
+						assert.equal(
+							error.exitCode,
+							cause?.startsWith("SINGLE_AGENT_") ? 1 : 2,
+						);
+						assert.doesNotMatch(String(error.stack), new RegExp(canary, "u"));
+						return true;
+					});
+				} else {
+					assert.deepEqual(invoke(), {
+						checkOnly: scenario === "check",
+						targetRevision: revision,
+						currentRevision: current,
+					});
+				}
+
+				const numeric = trace.filter((step) => /^agent:\d+$/u.test(step));
+				const revisions = failed ? ["10", "12", "11"] : ["10", "11"];
+				const writes =
+					failed ||
+					["bound target", "unknown and cleanup failure"].includes(scenario);
+				assert.deepEqual(
+					numeric,
+					(scenario === "historical binding"
+						? ["10"]
+						: writes || ["unmanaged", "late SQL drift"].includes(scenario)
+							? [...revisions, ...revisions]
+							: revisions
+					).map((item) => `agent:${item}`),
+				);
+				assert.equal(f.writes.length, Number(writes));
+				if (writes) {
+					assert.equal(f.writes[0].bytes, `${sql.length}:${hash(sql)}`);
+					assert.ok(f.writes[0].args.includes(adminRole));
+				}
+				const ordered =
+					scenario === "check"
+						? ["network", "agent:10", "publication-plan", "publication-check"]
+						: scenario === "historical binding"
+							? ["confirm", "changing", "network", "agent:10", "reconcile"]
+							: [
+									"confirm",
+									"changing",
+									"network",
+									"agent:10",
+									"publication-plan",
+									"publication-check",
+									"approval",
+									...(writes ? ["agent:write"] : []),
+									...(!code ? ["helm-rollback", "helm-test"] : []),
+									"reconcile",
+								];
+				const gateNames = new Set([
+					...ordered,
+					"confirm",
+					"changing",
+					"approval",
+					"agent:write",
+					"helm-rollback",
+					"helm-test",
+					"reconcile",
+				]);
+				assert.deepEqual(
+					trace.filter(
+						(name, index) =>
+							(gateNames.has(name) && name !== "agent:10") ||
+							(name === "agent:10" && index === trace.indexOf(name)),
+					),
+					ordered,
+				);
+			});
+		}
+	}
 });

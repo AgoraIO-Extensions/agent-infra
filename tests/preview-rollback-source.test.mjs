@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { deployRollback } from "../deploy/ack/deploy-rollback.ts";
 import {
+	preparePreviewRollbackAgent,
 	prepareRollbackExecutor,
 	rollbackFixtureCommand,
 } from "./support/deploy-rollback-fixture.mjs";
@@ -231,24 +232,30 @@ test("same-target chart aliases cannot redirect the protected rollback modules",
 	cases.find(([name]) => name === "symlink")[1](f);
 	const { environment, namespace, release, deploymentRoot, kubeconfig } =
 		f.target;
-	const result = f.check(["19", "--check"], (tool, args, opts) =>
-		rollbackFixtureCommand(
-			{
-				environment,
-				namespace,
-				release,
-				root: deploymentRoot,
-				kubeconfig,
-				chart: f.source.chart,
-				history: namespace,
-				revision: "19",
-			},
-			(entry) => f.trace.push(entry),
-			tool,
-			args,
-			opts?.env,
-		),
+	const commandFixture = {
+		environment,
+		namespace,
+		release,
+		root: deploymentRoot,
+		kubeconfig,
+		chart: f.source.chart,
+		history: namespace,
+		revision: "19",
+	};
+	const trace = (entry) => f.trace.push(entry);
+	const singleAgentStart = preparePreviewRollbackAgent(commandFixture)(trace);
+	const result = deployRollback(
+		{ ...f.target, installation: commandFixture.installation },
+		["19", "--check"],
+		{
+			executorEnvironment: f.source.env,
+			confirm: () => assert.fail("check-only cannot prompt"),
+			singleAgentStart,
+			run: (tool, args, opts) =>
+				rollbackFixtureCommand(commandFixture, trace, tool, args, opts?.env),
+		},
 	);
+
 	assert.deepEqual(result, {
 		checkOnly: true,
 		targetRevision: "19",
@@ -386,6 +393,59 @@ test("rollback rejects hidden network gate source drift before any calls or conf
 				);
 			});
 		}
+	}
+});
+
+test("both p1 executor forms reject hidden changes to the single Agent sources and SQL", async (t) => {
+	const consumedFiles = [
+		"deploy/ack/preview-single-agent-rollback.ts",
+		"deploy/ack/single-agent-input.ts",
+		"deploy/ack/production-evaluation-input.ts",
+		"deploy/ack/single-agent-release-deploy.ts",
+		"deploy/ack/database-initialization.ts",
+		"deploy/ack/operator/single-agent-release-compat.sql",
+	];
+	for (const archive of [false, true]) {
+		for (const file of consumedFiles) {
+			await t.test(`${archive ? "archive" : "checkout"} ${file}`, (tt) => {
+				const f = fixture(tt, archive, consumedFiles);
+				f.source.git("update-index", "--assume-unchanged", file);
+				writeFileSync(join(f.source.root, file), "altered");
+				assert.equal(f.source.git("diff-files", "--name-only"), "");
+				rejected(f);
+			});
+		}
+		await t.test(
+			`${archive ? "archive" : "checkout"} ignored SQL substitute`,
+			(tt) => {
+				const file = consumedFiles.at(-1);
+				const f = fixture(tt, archive);
+				const replacement = readFileSync(join(f.source.root, file), "utf8");
+				f.source.git("rm", "--cached", "--", file);
+				writeFileSync(join(f.source.root, ".gitignore"), `${file}\n`, {
+					flag: "a",
+				});
+				f.source.git("add", ".gitignore");
+				if (archive) {
+					writeFileSync(
+						f.source.metadata,
+						JSON.stringify({
+							sha: f.source.env.GITHUB_SHA,
+							tree: { sha: f.source.git("write-tree") },
+						}),
+					);
+				} else {
+					f.source.git("commit", "--amend", "--no-edit", "--no-gpg-sign");
+					f.source.env.GITHUB_SHA = f.source.git("rev-parse", "HEAD");
+				}
+				assert.equal(
+					readFileSync(join(f.source.root, file), "utf8"),
+					replacement,
+				);
+				assert.equal(f.source.git("check-ignore", file), file);
+				rejected(f);
+			},
+		);
 	}
 });
 

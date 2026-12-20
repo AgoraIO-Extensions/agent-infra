@@ -7,6 +7,7 @@ import { isAbsolute, join, resolve } from "node:path";
 const repository = "AgoraIO-Extensions/agent-infra";
 const sha40 = /^[a-f0-9]{40}$/u;
 const chartPath = "deploy/ack/chart";
+const compatibleSql = "deploy/ack/operator/single-agent-release-compat.sql";
 const untrusted = "P1_EXECUTOR_UNTRUSTED";
 const chartMismatch = "P1_EXECUTOR_CHART_MISMATCH";
 const checkoutMismatch = "P1_EXECUTOR_CHECKOUT_MISMATCH";
@@ -16,6 +17,12 @@ export const previewRollbackSourceFiles = [
 	"package.json",
 	"deploy/ack/deploy-rollback.ts",
 	"deploy/ack/deploy-rollback-preflight.ts",
+	"deploy/ack/preview-single-agent-rollback.ts",
+	"deploy/ack/single-agent-input.ts",
+	"deploy/ack/production-evaluation-input.ts",
+	"deploy/ack/single-agent-release-deploy.ts",
+	"deploy/ack/database-initialization.ts",
+	compatibleSql,
 	"deploy/ack/preview-rollback-source.ts",
 	"deploy/ack/preview-slot-writer.ts",
 	"deploy/ack/preview-slot.ts",
@@ -101,8 +108,7 @@ function verifyTreeFiles(root: string, listing: string) {
 	assert(chartFiles.size === 0, checkoutMismatch);
 }
 
-/** Bind the chart and rollback helpers to the protected dispatch's checkout or verified archive. */
-export function verifyPreviewRollbackSource(requestedChart: string, env: NodeJS.ProcessEnv) {
+function inspectSource(requestedChart: string, env: NodeJS.ProcessEnv) {
 	assert(env.GITHUB_REPOSITORY === repository && env.GITHUB_REF === "refs/heads/main" &&
 		env.GITHUB_REF_PROTECTED === "true" && sha40.test(env.GITHUB_SHA ?? "") &&
 		isAbsolute(env.GITHUB_WORKSPACE ?? ""), untrusted);
@@ -156,8 +162,29 @@ export function verifyPreviewRollbackSource(requestedChart: string, env: NodeJS.
 			assert(git("ls-files", "--others", "--exclude-standard", "-z") === "", checkoutMismatch);
 		}
 		verifyTreeFiles(root, git("ls-tree", "-r", "-z", "--full-tree", tree, "--", chartPath, ...previewRollbackSourceFiles));
+		return { root, chart, tree, checkout: head.status === 0 };
 	} catch {
 		throw new Error(checkoutMismatch);
 	}
-	return chart;
+}
+
+/** Keep the chart and rollback helpers bound to the first verified dispatch tree. */
+export function verifyPreviewRollbackSource(requestedChart: string, dispatch: NodeJS.ProcessEnv) {
+	const env = { ...dispatch };
+	const source = inspectSource(requestedChart, env);
+	const confirm = () => {
+		const current = inspectSource(source.chart, env);
+		assert(current.root === source.root && current.checkout === source.checkout &&
+			current.tree === source.tree, checkoutMismatch);
+	};
+	return {
+		chart: source.chart,
+		confirm,
+		confirmSql(input: string) {
+			confirm();
+			try {
+				assert(regularBytes(join(source.root, compatibleSql)).equals(Buffer.from(input)), checkoutMismatch);
+			} catch { throw new Error(checkoutMismatch); }
+		},
+	};
 }
