@@ -967,6 +967,44 @@ it("checks the retained Codex permissions before command discovery may restore t
 });
 
 it.each(["codex", "claude", "pi", "opencode"] as const)(
+	"does not return a %s directory after the candidate expires during the read",
+	async (template) => {
+		const realNow = Date.now;
+		const now = vi.spyOn(Date, "now");
+		const server = await sdkServer(
+			template,
+			(type) => {
+				if (type === "list_commands_request")
+					now.mockReturnValue(realNow() + 120_000);
+			},
+			options.model,
+			{ source: "builtin" },
+		);
+		const transport = server.connect();
+		const id = randomUUID();
+		try {
+			await transport.ensureAgent(id);
+			await expect(transport.commands(id)).rejects.toMatchObject({
+				code: "unavailable",
+			});
+			await expect(
+				transport.send(id, messageId, "hello"),
+			).rejects.toMatchObject({ code: "unavailable" });
+			expect(
+				server.requests.filter((r) => r.type === "list_commands_request"),
+			).toHaveLength(1);
+			expect(
+				server.requests.filter((r) => r.type === "send_agent_message_request"),
+			).toHaveLength(0);
+		} finally {
+			now.mockRestore();
+			await transport.close();
+			server.close();
+		}
+	},
+);
+
+it.each(["codex", "claude", "pi", "opencode"] as const)(
 	"uses the public SDK to create and reattach the selected %s agent",
 	async (template) => {
 		const agentId = "81a25b60-63c2-47b1-9007-fa867c1daba9";

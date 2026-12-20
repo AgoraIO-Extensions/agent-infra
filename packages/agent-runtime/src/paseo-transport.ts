@@ -448,6 +448,10 @@ export class PaseoTransport {
 			"unavailable",
 			needsRestore ? this.startupTimeoutMs : undefined,
 		);
+		if (this.stdioCandidate) {
+			signal?.throwIfAborted();
+			this.assertCandidateCurrent();
+		}
 		if (result.agentId !== agentId)
 			throw new PaseoTransportError("binding_mismatch");
 		if (result.error) throw new PaseoTransportError("unavailable");
