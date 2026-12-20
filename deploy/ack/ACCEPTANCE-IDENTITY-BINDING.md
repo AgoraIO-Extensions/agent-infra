@@ -6,7 +6,8 @@ OIDC 路径在登录前调用 `prepareAcceptanceIdentityBinding`，传入本次�
 兼容对象由 OIDC 回调拒绝。
 
 显式兼容路径调用 `withAcceptanceCompatibilityBinding`，传入相同的选定目标、原 Owner、兼容登录输入和外层 signal。
-它在登录前锁定文件和目录状态，在选定 HTTPS 源 POST 登录、GET Session，一次性消费本次原生适配器的绑定结果。
+它在首次异步复查前固定 HTTPS 源、账号、文件和目录状态。在同一 HTTPS 源 POST 登录、GET Session，
+一次性消费本次原生适配器的绑定结果。
 已绑定且身份相同时，回调获得原已登录的能力与同次取消控制。原运行器从回调传入的
 `cancellation` 调用 `loginOwner` 一次，复用该登录，无需再次请求登录或写入身份文件。
 普通兼容登录和停机模式继续走现有入口。

@@ -81,7 +81,12 @@ const forbidden = () =>
 
 async function fixture(
 	t,
-	{ environment = "p1", prior = previousId, beforeSession = () => {} } = {},
+	{
+		environment = "p1",
+		prior = previousId,
+		beforeSession = () => {},
+		onLogin = () => {},
+	} = {},
 ) {
 	const trace = [];
 	let origin;
@@ -89,8 +94,12 @@ async function fixture(
 		const route = request.method + " " + request.url;
 		trace.push(route);
 		if (route === loginCalls[0] && request.headers.origin === origin) {
-			for await (const _ of request) {
+			let body = "";
+			request.setEncoding("utf8");
+			for await (const chunk of request) {
+				body += chunk;
 			}
+			onLogin(JSON.parse(body));
 			response.writeHead(204, {
 				"set-cookie": cookie + "; Secure; HttpOnly; Path=/",
 			});
@@ -629,3 +638,81 @@ test("cancellation during the source recheck cannot produce an adopted binding o
 	assert.deepEqual(f.trace, loginCalls);
 	assert.equal(readFileSync(f.file, "utf8"), JSON.stringify(f.old));
 });
+
+for (const [label, prior] of [
+	["replacement", previousId],
+	["unchanged", ownerId],
+]) {
+	test(`the ${label} Owner keeps the same selected HTTPS origin and account across the first source check`, async (t) => {
+		for (const change of ["none", "origin", "account"]) {
+			await t.test(change, async (sub) => {
+				const received = [];
+				const f = await fixture(sub, {
+					prior,
+					onLogin(body) {
+						received.push(
+							body.login === account.username &&
+								body.password === account.password,
+						);
+					},
+				});
+				const other = await fixture(sub, { prior });
+				const auth = { ...account };
+				const before = readFileSync(f.file);
+				const { ino } = statSync(f.file);
+				const started = Promise.withResolvers();
+				const proceed = Promise.withResolvers();
+				let checks = 0;
+				let handoffs = 0;
+				const result = withAcceptanceCompatibilityBinding(
+					{
+						...f.options,
+						login: { mode: "compatibility", account: auth },
+						async verifyCurrent() {
+							if (++checks === 1) {
+								started.resolve();
+								await proceed.promise;
+							}
+						},
+					},
+					async (access) => {
+						handoffs += 1;
+						const login = await access.loginOwner(access.cancellation);
+						return login.user.userId;
+					},
+				).catch((error) => error);
+				const early = await Promise.race([
+					started.promise.then(() => false),
+					result.then(() => true),
+				]);
+				assert.equal(early, false);
+				if (change === "origin") f.options.selection.origin = other.origin;
+				if (change === "account")
+					Object.assign(auth, {
+						username: "another-fixture",
+						password: "another-fixture-pass",
+					});
+				proceed.resolve();
+				const outcome = await result;
+				assert.deepEqual(other.trace, []);
+				assert.deepEqual(f.trace, loginCalls);
+				assert.deepEqual(received, [true]);
+				if (prior === ownerId) {
+					assert.equal(outcome, ownerId);
+					assert.equal(checks, 3);
+					assert.equal(handoffs, 1);
+					assert.deepEqual(readFileSync(f.file), before);
+					assert.equal(statSync(f.file).ino, ino);
+				} else {
+					assert.equal(outcome.message, updatedMessage);
+					assert.ok(verifiedBindingChange(outcome));
+					assert.equal(checks, 2);
+					assert.equal(handoffs, 0);
+					const updated = JSON.parse(readFileSync(f.file, "utf8"));
+					assert.equal(updated.origin, f.origin);
+					assert.equal(updated.subjects.owner.userId, ownerId);
+				}
+			});
+		}
+	});
+}

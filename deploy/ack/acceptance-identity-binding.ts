@@ -251,13 +251,19 @@ export function prepareAcceptanceIdentityBinding(options: Options) {
 export async function withAcceptanceCompatibilityBinding<Result>(options: CompatibilityOptions,
 	use: (owner: CompatibilityAccess) => Promise<Result>,
 ): Promise<Result> {
-	const { signal, selection, previousOwnerId, login, verifyCurrent } = options;
+	const { deploymentRoot, environment, sourceSha, now, signal, previousOwnerId, login, verifyCurrent } = options;
 	if (!(signal instanceof AbortSignal) || login?.mode !== "compatibility") throw new BindingFailure(invalidTarget);
 	if (signal.aborted) throw new BindingFailure(cancelled);
-	if (selection.bindIdentities !== true || selection.stopAgents !== false) throw new BindingFailure(unbound);
+	const { origin, env, bindIdentities, stopAgents } = options.selection;
+	if (bindIdentities !== true || stopAgents !== false) throw new BindingFailure(unbound);
 	if (typeof verifyCurrent !== "function") throw new BindingFailure(invalidTarget);
 
-	const pinned = pinAcceptanceIdentityBinding(options);
+	const pinned = pinAcceptanceIdentityBinding({
+		deploymentRoot, environment, sourceSha, now, signal, previousOwnerId,
+		selection: { origin, env, bindIdentities, stopAgents },
+	});
+	const account = login.account;
+	const credentials = { username: account?.username, password: account?.password };
 	const cancellation = acceptanceCancellation();
 	const cancel = addAbortListener(signal, cancellation.cancel);
 	const checkActive = () => {
@@ -276,9 +282,8 @@ export async function withAcceptanceCompatibilityBinding<Result>(options: Compat
 	try {
 		await checkSource();
 		pinned.checkUnchanged();
-		const origin = selection.origin;
 		const { loginOwner, consumeCompatibilityBinding, ...access } = createAcceptanceOwner({
-			mode: "compatibility", origin, boundOwnerId: previousOwnerId, account: login.account, bindIdentities: true,
+			mode: "compatibility", origin, boundOwnerId: previousOwnerId, account: credentials, bindIdentities: true,
 		});
 		const verified = await loginOwner(cancellation);
 		await checkSource();
