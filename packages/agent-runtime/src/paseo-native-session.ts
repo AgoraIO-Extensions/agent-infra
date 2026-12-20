@@ -110,6 +110,7 @@ type CodexStop = {
 	controlStarted: PromiseWithResolvers<void>;
 	terminalObserved: PromiseWithResolvers<void>;
 	hasPreparedStop?(): boolean;
+	nativeTerminal?: "stop" | "error" | "aborted";
 	originalTerminal?: "stop" | "error" | "aborted";
 	control?: {
 		binding: CodexTurnBinding | undefined;
@@ -143,6 +144,14 @@ async function awaitPreparedCodexStop(stop: CodexStop, signal: AbortSignal) {
 		]);
 		if (!stop.control) throw unknown();
 	}
+}
+
+function awaitCodexTerminalObservation(stop: CodexStop) {
+	return Promise.race([
+		stop.terminalObserved.promise.then(() => true),
+		stop.settled.promise.then(() => false),
+		delay(codexStopObservationMs, false, { ref: false }),
+	]);
 }
 
 function readIdleCodexSkillTurn(
@@ -344,14 +353,7 @@ export async function openPaseoNativeSession({
 		} finally {
 			// Wait briefly for independent terminal evidence. Once seen, allow the
 			// bounded native execution window for model drain and local settlement.
-			if (
-				stop &&
-				(await Promise.race([
-					stop.terminalObserved.promise.then(() => true),
-					stop.settled.promise.then(() => false),
-					delay(codexStopObservationMs, false, { ref: false }),
-				]))
-			) {
+			if (stop && (await awaitCodexTerminalObservation(stop))) {
 				const settled = await Promise.race([
 					stop.settled.promise.then(() => true),
 					delay(codexNativeExecutionMs, false, { ref: false }),
@@ -475,7 +477,7 @@ export async function openPaseoNativeSession({
 						]).then(([binding, status]) => {
 							signal.throwIfAborted();
 							if (!binding || !status) throw unknown();
-							codexStop.originalTerminal = codexTerminalStopReason[status];
+							codexStop.nativeTerminal = codexTerminalStopReason[status];
 							codexStop.terminalObserved.resolve();
 							return status;
 						});
@@ -787,8 +789,8 @@ export async function openPaseoNativeSession({
 			if (!stop) return false;
 			return stop.control
 				? stop.control.binding !== undefined
-				: stop.originalTerminal !== undefined &&
-						(stop.originalTerminal !== "stop" || hasConfirmedModelTurn()) &&
+				: stop.nativeTerminal !== undefined &&
+						(stop.nativeTerminal !== "stop" || hasConfirmedModelTurn()) &&
 						hasPreparedCodexStop(stop);
 		},
 		async select(requested, effort) {
@@ -1172,8 +1174,11 @@ export async function openPaseoNativeSession({
 						else {
 							void binding.then(
 								(accepted) => {
-									if (accepted && !signal.aborted)
+									if (accepted && !signal.aborted) {
+										codexStop.nativeTerminal =
+											codexTerminalStopReason[terminal];
 										codexStop.terminalObserved.resolve();
+									}
 								},
 								() => {},
 							);
@@ -1400,6 +1405,8 @@ export async function openPaseoNativeSession({
 						codexStop.idleSkillTerminal?.resolve(
 							idle?.status === "error" && status !== "error" ? undefined : idle,
 						);
+						if (!codexStop.originalTerminal && hasPreparedCodexStop(codexStop))
+							throw unknown();
 					}
 					if (page.agent?.provider === "codex") {
 						for (const row of page.entries) {
@@ -1630,10 +1637,16 @@ export async function openPaseoNativeSession({
 						control.binding.thread,
 						matches[0]?.turnId,
 					);
-					if (!idle) throw unknown();
+					if (!idle || !(await awaitCodexTerminalObservation(stop)))
+						throw unknown();
+					// The original native terminal can precede the SDK send response.
+					// Wait for the independent projection without interrupting an idle Agent.
 					const terminal = await Promise.race([
 						stop.idleSkillTerminal.promise,
-						delay(codexStopObservationMs, undefined, { ref: false }),
+						delay(codexNativeExecutionMs, undefined, {
+							ref: false,
+							signal: lifetime.signal,
+						}),
 					]);
 					if (
 						active !== operation ||

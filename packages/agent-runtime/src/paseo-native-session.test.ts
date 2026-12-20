@@ -153,6 +153,10 @@ it.each([
 	["interrupted", true, "aborted", true, "prepared model loss"],
 	["failed", true, "error", true, "prepared model loss"],
 	["completed", true, "stop", true, "prepared model loss"],
+	["interrupted", true, "aborted", true, "prepared delayed projection"],
+	["interrupted", true, "aborted", true, "prepared delayed send"],
+	["interrupted", true, "aborted", true, "slow idle send"],
+	["interrupted", true, undefined, true, "slow conflicting idle projection"],
 	["completed", true, "stop", true, "slow text"],
 	["failed", true, "error", true, "sdk failure"],
 	["completed", true, undefined, true, "wrong turn"],
@@ -194,6 +198,12 @@ it.each([
 		const drain = Promise.withResolvers<void>();
 		const idlePage = Promise.withResolvers<void>();
 		const stopPage = Promise.withResolvers<void>();
+		const promptPage = Promise.withResolvers<void>();
+		const sendAcknowledgement = Promise.withResolvers<void>();
+		const sendPending =
+			stopPageState === "prepared delayed send" ||
+			stopPageState === "slow idle send" ||
+			stopPageState === "slow conflicting idle projection";
 		const modelLoss = Promise.withResolvers<void>();
 		const invalidStopPage = stopped && stopReason === undefined;
 		const interruptExpected =
@@ -224,6 +234,7 @@ it.each([
 				notify({ event: { type: "turn_completed", turnId: "sdk-current" } });
 				notify({ event: { type: "turn_completed" } });
 				submitted.resolve();
+				if (sendPending) await sendAcknowledgement.promise;
 			},
 		);
 		const native = await openPaseoNativeSession({
@@ -267,6 +278,11 @@ it.each([
 					const stopping = nextPageIsStop;
 					nextPageIsStop = false;
 					if (stopping) await stopPage.promise;
+					else if (
+						stopPageState === "prepared delayed projection" &&
+						terminalSent
+					)
+						await promptPage.promise;
 					if (stopped && cancel.mock.calls.length) await idlePage.promise;
 					const turnId =
 						stopping && stopPageState === "wrong turn"
@@ -282,7 +298,9 @@ it.each([
 					};
 					return {
 						epoch:
-							stopping && stopPageState === "wrong epoch"
+							(stopping && stopPageState === "wrong epoch") ||
+							(!stopping &&
+								stopPageState === "slow conflicting idle projection")
 								? "other-daemon"
 								: "same-daemon",
 						agent: {
@@ -364,7 +382,7 @@ it.each([
 				await vi.waitFor(() =>
 					expect(recordNativeAcceptance).toHaveBeenCalled(),
 				);
-				if (stopPageState === "prepared model loss") {
+				if (stopPageState?.startsWith("prepared")) {
 					preparedStop = true;
 					terminalSent = true;
 					nativeTerminal.resolve(terminal);
@@ -375,6 +393,7 @@ it.each([
 					expect(native.isObservingCodexStop("other-execution")).toBe(false);
 					expect(cancelCodexModelTurn).not.toHaveBeenCalled();
 					expect(cancel).not.toHaveBeenCalled();
+					promptPage.resolve();
 				}
 				nextPageIsStop = stopPageState !== undefined;
 				stopping = native.cancel();
@@ -388,6 +407,11 @@ it.each([
 					expect(markUnknown).not.toHaveBeenCalled();
 					expect(cancel).not.toHaveBeenCalled();
 					stopPage.resolve();
+				}
+				if (sendPending) {
+					if (stopPageState !== "prepared delayed send")
+						await new Promise<void>((resolve) => setTimeout(resolve, 2350));
+					sendAcknowledgement.resolve();
 				}
 				if (!invalidStopPage) {
 					await vi.waitFor(() =>
@@ -445,6 +469,8 @@ it.each([
 			expect(close).toHaveBeenCalledOnce();
 		} finally {
 			stopPage.resolve();
+			promptPage.resolve();
+			sendAcknowledgement.resolve();
 			idlePage.resolve();
 			drain.resolve();
 			await native.close();
