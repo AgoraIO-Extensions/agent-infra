@@ -121,6 +121,99 @@ async function fixture() {
 	};
 }
 
+it.each(["fixed Skill", "ordinary Turn"] as const)(
+	"only observes a prepared Stop for the bound V4 %s with an explicit Skill",
+	async (invocation) => {
+		const f = await fixture();
+		const request = input();
+		const { keyScopeV4, ...original } = request;
+		if (!keyScopeV4) throw new Error("Missing test Key scope");
+		const nativeSessionRef = "native-session-1";
+		const { selection: _selection, ...turn } = request.command();
+		const prepared = await f.store.prepareOperation({
+			...request,
+			command: () => ({
+				...turn,
+				schemaVersion: 1,
+				nativeSessionRef,
+				...(invocation === "fixed Skill" && {
+					nativeSkill: {
+						capabilityId: "a".repeat(64),
+						directoryRevision: "b".repeat(64),
+						name: "connection-result",
+						version: "test",
+						packageDigest: "c".repeat(64),
+						manifestDigest: "d".repeat(64),
+					},
+				}),
+			}),
+		});
+		const hostSessionRef = prepared.session.hostSessionRef;
+		const {
+			authorizationRecordId,
+			attachments: _attachments,
+			...claims
+		} = request.authorization;
+		const observes = (
+			record = authorizationRecordId,
+			nativeRef = nativeSessionRef,
+		) =>
+			f.store.hasPreparedPaseoStop(
+				"skill",
+				keyScopeV4,
+				hostSessionRef,
+				nativeRef,
+				record,
+			);
+		await f.store.resolveOperation(
+			hostSessionRef,
+			request.operationId,
+			{ outcome: "accepted", status: "running" },
+			nativeSessionRef,
+		);
+		expect(observes()).toBe(false);
+		const operationId = "control-operation-1";
+		await f.store.prepareOperation({
+			...original,
+			authorization: RuntimeControlGrantClaimsV2Schema.parse({
+				...claims,
+				hostSessionRef,
+				purpose: "control",
+				reason: "stop",
+				controlRecordId: "control-1",
+				allowedCommands: ["turn.stop"],
+				operation: { ...claims.operation, kind: "stop", id: operationId },
+			}),
+			requestedHostSessionRef: hostSessionRef,
+			operationId,
+			kind: "stop",
+			scope: `stop:${operationId}`,
+			requestDigest: requestDigest({ operationId }),
+			command: () => ({
+				schemaVersion: 1,
+				kind: "stop",
+				operationId,
+				agentId: turn.agentId,
+				conversationId: turn.conversationId,
+				executionId: turn.executionId,
+				turnId: turn.turnId,
+				sessionGeneration: turn.sessionGeneration,
+				nativeSessionRef,
+			}),
+		});
+		expect(observes()).toBe(invocation === "fixed Skill");
+		expect(observes("other-authorization")).toBe(false);
+		expect(observes(authorizationRecordId, "other-session")).toBe(false);
+		await f.store.resolveOperation(
+			hostSessionRef,
+			operationId,
+			{ outcome: "accepted", status: "cancelled" },
+			nativeSessionRef,
+		);
+		expect(observes()).toBe(false);
+	},
+);
+
 async function supplementFixture(v4 = true) {
 	const f = await fixture();
 	const request = input(v4);
