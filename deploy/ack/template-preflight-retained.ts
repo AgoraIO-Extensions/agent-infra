@@ -19,7 +19,7 @@ type ReceiptWrite = { suffix: string; runFileName: string; receipt: Receipt; byt
 type Outcome =
 	| { status: "failed"; attempts: 0 | 1; code: string }
 	| { status: "measured"; attempts: 1; conformanceEvidenceHash: string };
-type Options<Measurement extends PreparedMeasurement> = Pick<RunOptions, "app" | "env" | "evidenceDirectory" | "start"> & {
+type Options<Measurement extends PreparedMeasurement> = Pick<RunOptions, "app" | "env" | "evidenceDirectory" | "start" | "launchChecks"> & {
 	measurements: readonly Measurement[];
 	context: PreparedMeasurement["job"]["validationContext"];
 	resourceProfileRef: string;
@@ -226,7 +226,7 @@ function failure(code: string, attempts: 0 | 1): Extract<Outcome, { status: "fai
 /** Measure and save the already selected retained jobs once, under the caller's production lease and private run. */
 export async function runRetainedPreflight<Measurement extends PreparedMeasurement>(options: Options<Measurement>) {
 	const { measurements, context, resourceProfileRef, networkPolicy, requestedConcurrency, preflightLocalPort,
-		evidenceDirectory, env, app, start, store, writeReceipt, now = () => new Date() } = options;
+		evidenceDirectory, env, app, start, launchChecks, store, writeReceipt, now = () => new Date() } = options;
 	const receipts: ReceiptWrite[] = [];
 	const writtenReceipts: string[] = [];
 	if (measurements.length === 0) return { ok: true, code: null, receipts, writtenReceipts };
@@ -253,7 +253,7 @@ export async function runRetainedPreflight<Measurement extends PreparedMeasureme
 	const { results } = await runRetainedTasks<Measurement, { outcome: Outcome }>(
 		batch, concurrency, async (measurement, index) => {
 			const result = await runProductionMeasurement({
-				measurement, evidenceDirectory, env: childEnv, app, start,
+				measurement, evidenceDirectory, env: childEnv, app, start, launchChecks,
 				portSlot: concurrency > 1 ? index : undefined,
 			}).catch(() => undefined);
 			if (!result) return { outcome: failure(unknownFailureCode, 0), stopAdmission: true };

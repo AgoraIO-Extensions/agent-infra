@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { spawn, type SpawnOptions } from "node:child_process";
 import { lstatSync, realpathSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -92,7 +91,7 @@ function pinPath(path: string, kind: "directory" | "privateDirectory" | "file", 
 export async function runPreparedRetainedPreflight(options: Options) {
 	const {
 		app, pull, worktree, kubeconfig, relayKeyFile, environment, stateRoot, now,
-		readRenderedManifest, renderedManifest, caches, start = spawn, store, writeReceipt,
+		readRenderedManifest, renderedManifest, caches, start, store, writeReceipt,
 	} = options;
 	assert(environment === "prod", "PREFLIGHT_TARGET_INVALID");
 	const { templatesManifest, lane, workerBindings, context, capacity, policy, compute } = structuredClone({
@@ -174,14 +173,14 @@ export async function runPreparedRetainedPreflight(options: Options) {
 			checkLayout(renderedManifest, readRenderedManifest);
 			for (const verify of pins) verify();
 		} catch (error) {
-			drift = error instanceof Error ? error : new Error(layoutDrift);
+			drift ??= error instanceof Error ? error : new Error(layoutDrift);
 			throw drift;
 		}
 	}
 	async function recheck() {
 		checkPinned();
 		try { await checkTemplatePreflightTarget(targetInput); }
-		catch (error) { drift = error instanceof Error ? error : new Error(layoutDrift); throw drift; }
+		catch (error) { drift ??= error instanceof Error ? error : new Error(layoutDrift); throw drift; }
 		checkPinned();
 	}
 	await recheck();
@@ -203,15 +202,17 @@ export async function runPreparedRetainedPreflight(options: Options) {
 			return join(run.evidenceDirectory, `${templateId}-${imageDigest.slice(7)}${suffix}`);
 		});
 		assert(isDeepStrictEqual(measurements.map(({ job }) => job.imageReference), images), planDrift);
-		const guardedStart = ((command: string, args: readonly string[], launchOptions: SpawnOptions) => {
-			checkPinned();
-			confirmRun();
-			return start(command, args, launchOptions);
-		}) as typeof spawn;
 		return runRetainedPreflight({
 			measurements, context: checked.context, app, env, now, requestedConcurrency, preflightLocalPort,
 			resourceProfileRef: policy.resourceProfileRef, networkPolicy: checked.networkPolicy,
-			evidenceDirectory: run.evidenceDirectory, start: guardedStart,
+			evidenceDirectory: run.evidenceDirectory, start,
+			launchChecks: {
+				verify: recheck,
+				confirm() {
+					checkPinned();
+					confirmRun();
+				},
+			},
 			async store(measurement, result) {
 				await recheck();
 				confirmRun();

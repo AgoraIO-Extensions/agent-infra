@@ -919,3 +919,92 @@ test("replacement of the private evidence directory blocks storage and receipt w
 	assert.deepEqual(result.writtenReceipts, []);
 	checkReclaimed(f.starts);
 });
+
+test("the final prepared batch and each admission after storage recheck source and installation", async (t) => {
+	for (const stage of ["prepare", "save"]) {
+		for (const boundary of ["source", "installation"]) {
+			await t.test(`${stage} ${boundary}`, async (sub) => {
+				const f = fixture(sub);
+				f.settings.retainedConcurrency = 1;
+				let drifted = false;
+				let pulls = 0;
+				const stored = [];
+				const expected =
+					boundary === "source"
+						? "PREFLIGHT_SOURCE_INVALID"
+						: "PREFLIGHT_NAMESPACE_MISMATCH";
+				const { pull, start, readNamespace, verifySource } = f.options;
+				f.options.verifySource = async (source) => {
+					await verifySource(source);
+					if (drifted && boundary === "source")
+						throw new Error("SYNTHETIC_SOURCE_NOT_FOR_OUTPUT");
+				};
+				f.options.readNamespace = async (name) => {
+					const namespace = await readNamespace(name);
+					if (
+						drifted &&
+						boundary === "installation" &&
+						name === context.namespace
+					) {
+						namespace.metadata.uid = "changed-uid";
+					}
+					return namespace;
+				};
+				f.options.pull = (...args) => {
+					const image = pull(...args);
+					if (
+						++pulls === f.options.workerBindings.length * 2 &&
+						stage === "prepare"
+					)
+						drifted = true;
+					return image;
+				};
+				f.options.store = async (measurement) => {
+					stored.push(measurement.target.binding.templateId);
+					await new Promise((resolve) => setImmediate(resolve));
+					if (stage === "save") drifted = true;
+					return true;
+				};
+				f.options.start = (...args) => {
+					const child = start(...args);
+					const { job } = f.starts.at(-1);
+					setImmediate(() => {
+						writeEvidence(job);
+						child.emit("close", 0);
+					});
+					return child;
+				};
+
+				const result = await runPreparedRetainedPreflight(f.options);
+				assert.equal(drifted, true);
+				assert.equal(result.code, "RETAINED_CAPACITY_INCOMPLETE");
+				const launched = stage === "save" ? 1 : 0;
+				assert.equal(f.starts.length, launched);
+				assert.deepEqual(stored, launched ? ["codex"] : []);
+				const entries = result.receipts[0].receipt.entries;
+				assert.equal(
+					entries.filter((entry) => entry.status === "measured").length,
+					launched,
+				);
+				assert.deepEqual(
+					entries.slice(launched).map((entry) => [entry.attempts, entry.code]),
+					[
+						[0, expected],
+						...Array.from({ length: 3 - launched }, () => [
+							0,
+							"RETAINED_CAPACITY_NOT_RUN",
+						]),
+					],
+				);
+				const inputs = join(
+					f.options.stateRoot,
+					"template-preflight",
+					"prod-20261220T120000Z-retained",
+					"inputs",
+				);
+				assert.deepEqual(readdirSync(inputs), []);
+				checkReclaimed(f.starts);
+			});
+		}
+	}
+});
