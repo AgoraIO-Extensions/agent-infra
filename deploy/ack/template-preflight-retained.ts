@@ -12,6 +12,7 @@ type RunOptions = Parameters<typeof runProductionMeasurement>[0];
 type Target = PreparedMeasurement["target"] & { sourceSha?: string };
 type App = RunOptions["app"];
 type Policy = Target["policy"];
+type NetworkPolicy = Pick<Policy, typeof networkFields[number]>;
 type MeasurementSuccess = Extract<Awaited<ReturnType<typeof runProductionMeasurement>>, { ok: true }>;
 type Receipt = ReturnType<typeof retainedCapacityReceipt>;
 type ReceiptWrite = { suffix: string; runFileName: string; receipt: Receipt; bytes: Buffer };
@@ -22,6 +23,8 @@ type Options<Measurement extends PreparedMeasurement> = Pick<RunOptions, "app" |
 	measurements: readonly Measurement[];
 	context: PreparedMeasurement["job"]["validationContext"];
 	resourceProfileRef: string;
+	/** Network fields resolved from the protected inputs for this run. */
+	networkPolicy: NetworkPolicy;
 	requestedConcurrency?: number;
 	preflightLocalPort?: unknown;
 	now?: () => Date;
@@ -41,6 +44,7 @@ const maxConcurrent = 4;
 const portSlots = 125;
 const sdk = "paseo-sdk-pod";
 const computes = new Set(["eci", "acs"]);
+const networkFields = ["modelEgress", "dnsEgress", "allowedPodTopologyLabelValues"] as const;
 
 function privateDirectory(path: string) {
 	try {
@@ -81,11 +85,13 @@ function sharedRunInputs(job: PreparedMeasurement["job"]) {
 	return { worktree, kubeconfig, relayKeyFile, grantPrivateKeyFile, runtimeServiceTokenFile, operatorApprovalRef };
 }
 
-function samePolicy(left: Policy, right: Policy) {
-	const { storageSize: leftSize, ...leftPolicy } = left;
-	const { storageSize: rightSize, ...rightPolicy } = right;
-	return (leftSize === rightSize || resourceQuantityEqualsV1(leftSize, rightSize)) &&
-		isDeepStrictEqual(leftPolicy, rightPolicy);
+function capacityFields({ modelEgress, dnsEgress, allowedPodTopologyLabelValues, storageSize, ...capacity }: Policy) {
+	return capacity;
+}
+
+function sameCapacity(left: Policy, right: Policy) {
+	return (left.storageSize === right.storageSize || resourceQuantityEqualsV1(left.storageSize, right.storageSize)) &&
+		isDeepStrictEqual(capacityFields(left), capacityFields(right));
 }
 
 function sameJob(left: PreparedMeasurement["job"], right: PreparedMeasurement["job"]) {
@@ -96,6 +102,7 @@ function validatePreparedTarget(
 	{ job, target, candidate }: PreparedMeasurement,
 	selectedSource: string,
 	app: App,
+	trustedNetwork: NetworkPolicy,
 ) {
 	const { binding, releaseBinding, compute, sessionCompute, resourceConfigurationHash, sourceSha } = target as Target;
 	const jobPolicy = app.templatePreflightJobCapacityPolicy(job);
@@ -108,7 +115,9 @@ function validatePreparedTarget(
 		(job.transport !== undefined && (job.templateId !== "codex" || job.transport !== sdk)) ||
 		(sessionCompute !== undefined && sessionCompute !== jobSession) ||
 		(policySource !== undefined && policySource !== selectedSource) ||
-		!samePolicy(policy, jobPolicy) ||
+		!sameCapacity(policy, jobPolicy) ||
+		!networkFields.every(field => isDeepStrictEqual(jobPolicy[field], trustedNetwork[field]) &&
+			(policy[field] === undefined || isDeepStrictEqual(policy[field], trustedNetwork[field]))) ||
 		app.workloadResourceConfigurationHashV1(jobPolicy) !== resourceConfigurationHash
 	) {
 		throw new Error(invalidBatch);
@@ -129,6 +138,7 @@ function validatePreparedTarget(
 	const workerBindings = candidate.workerBindings.filter(
 		(row) => row.templateId === binding.templateId && row.imageDigest === binding.imageDigest,
 	);
+	const candidatePolicy = app.projectTemplatePreflightWorkerPolicy(candidate.trustedPolicy);
 	if (
 		!computes.has(candidate.compute.agent) || !computes.has(candidate.compute.session) ||
 		(compute && !isDeepStrictEqual(compute, candidate.compute)) ||
@@ -136,13 +146,14 @@ function validatePreparedTarget(
 		!releaseBinding || releaseBinding.templateId !== binding.templateId || !digest.test(releaseBinding.imageDigest) ||
 		!matchesTemplateDriverProtocol(releaseBinding) || !isDeepStrictEqual(releaseBinding, candidate.releaseBinding) ||
 		workerBindings.length !== 1 || !isDeepStrictEqual(binding, workerBindings[0]) ||
-		!samePolicy(
+		!sameCapacity(
 			policy,
 			{
-				...app.projectTemplatePreflightWorkerPolicy(candidate.trustedPolicy),
+				...candidatePolicy,
 				...(nativeEci && { sessionRuntimePlacement: jobPolicy.sessionRuntimePlacement }),
 			},
-		)
+		) ||
+		!networkFields.every(field => isDeepStrictEqual(candidatePolicy[field], trustedNetwork[field]))
 	) {
 		throw new Error(invalidBatch);
 	}
@@ -153,7 +164,7 @@ function validatePreparedTarget(
 
 function validateBatch<Measurement extends PreparedMeasurement>(
 	measurements: readonly Measurement[],
-	{ context, resourceProfileRef, evidenceDirectory, env, app }: Pick<Options<Measurement>, "context" | "resourceProfileRef" | "evidenceDirectory" | "env" | "app">,
+	{ context, resourceProfileRef, evidenceDirectory, env, app, networkPolicy }: Pick<Options<Measurement>, "context" | "resourceProfileRef" | "evidenceDirectory" | "env" | "app" | "networkPolicy">,
 ) {
 	const first = measurements[0]?.job;
 	if (!first) throw new Error(invalidBatch);
@@ -201,7 +212,7 @@ function validateBatch<Measurement extends PreparedMeasurement>(
 		groupDigests.add(groupDigest);
 		reserveOutput(root, job.outputDirectory, reserved);
 		try {
-			validatePreparedTarget({ job, target, mode, candidate }, context.sourceCommit, app);
+			validatePreparedTarget({ job, target, mode, candidate }, context.sourceCommit, app, networkPolicy);
 		} catch {
 			throw new Error(invalidBatch);
 		}
@@ -214,11 +225,12 @@ function failure(code: string, attempts: 0 | 1): Extract<Outcome, { status: "fai
 
 /** Measure and save the already selected retained jobs once, under the caller's production lease and private run. */
 export async function runRetainedPreflight<Measurement extends PreparedMeasurement>(options: Options<Measurement>) {
-	const { measurements, context, resourceProfileRef, requestedConcurrency, preflightLocalPort,
+	const { measurements, context, resourceProfileRef, networkPolicy, requestedConcurrency, preflightLocalPort,
 		evidenceDirectory, env, app, start, store, writeReceipt, now = () => new Date() } = options;
 	const receipts: ReceiptWrite[] = [];
 	const writtenReceipts: string[] = [];
 	if (measurements.length === 0) return { ok: true, code: null, receipts, writtenReceipts };
+	if (!networkPolicy || typeof networkPolicy !== "object" || Array.isArray(networkPolicy)) throw new Error(invalidBatch);
 	if (requestedConcurrency !== undefined && (
 		!Number.isSafeInteger(requestedConcurrency) || requestedConcurrency < 1 || requestedConcurrency > maxConcurrent
 	)) {
@@ -230,7 +242,10 @@ export async function runRetainedPreflight<Measurement extends PreparedMeasureme
 	const batch = structuredClone(measurements);
 	const selectedContext = structuredClone(context);
 	const childEnv = { ...env };
-	validateBatch(batch, { context: selectedContext, resourceProfileRef, evidenceDirectory, env: childEnv, app });
+	validateBatch(batch, {
+		context: selectedContext, resourceProfileRef, evidenceDirectory, env: childEnv, app,
+		networkPolicy: structuredClone(networkPolicy),
+	});
 	const targets = batch.map(({ target: { binding, resourceConfigurationHash } }) =>
 		({ binding: { ...binding }, resourceConfigurationHash }));
 	const startedAt = now().toISOString();

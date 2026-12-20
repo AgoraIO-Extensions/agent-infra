@@ -30,18 +30,31 @@ const context = {
 const timestamp = "2026-12-20T12:00:00.000Z";
 const digest = (digit) => `sha256:${digit.toString(16).padStart(64, "0")}`;
 const sdk = "paseo-sdk-pod";
+const networkPolicy = {
+	modelEgress: [{ destination: { ip: "192.0.2.1" }, port: 443 }],
+	dnsEgress: [{ namespace: "fixture-dns", podLabels: { "k8s-app": "dns" } }],
+	allowedPodTopologyLabelValues: {
+		"topology.kubernetes.io/zone": ["fixture-zone"],
+	},
+};
 
 function fixturePolicy({
 	resourceProfileRef,
 	fixtureHash,
 	storageClassName,
 	sessionRuntimePlacement,
+	modelEgress,
+	dnsEgress,
+	allowedPodTopologyLabelValues,
 }) {
 	return {
 		resourceProfileRef,
 		fixtureHash,
 		storageClassName,
 		sessionRuntimePlacement,
+		modelEgress,
+		dnsEgress,
+		allowedPodTopologyLabelValues,
 	};
 }
 
@@ -64,6 +77,7 @@ function fixture(t) {
 	const options = {
 		context,
 		resourceProfileRef,
+		networkPolicy: structuredClone(networkPolicy),
 		evidenceDirectory,
 		env,
 		now: () => new Date(timestamp),
@@ -125,6 +139,7 @@ function fixture(t) {
 			},
 			job: {
 				...binding,
+				...structuredClone(networkPolicy),
 				schemaVersion: 1,
 				scope: "isolated-template-real-model",
 				worktree,
@@ -172,7 +187,7 @@ function historicalSdk(measurement, session = "acs") {
 		compute: { ...compute },
 		releaseBinding: { ...releaseBinding },
 		workerBindings: [{ ...binding }, { ...releaseBinding }],
-		trustedPolicy: structuredClone(target.policy),
+		trustedPolicy: structuredClone({ ...target.policy, ...networkPolicy }),
 	};
 	retained.job.transport = sdk;
 	return retained;
@@ -575,6 +590,18 @@ test("ordinary and historical SDK drift are rejected before the first otherwise 
 		"target-policy": (row) => {
 			row.target.policy.storageClassName = "wrong-storage";
 		},
+		"model-egress": (row) => {
+			row.job.modelEgress = [];
+		},
+		"dns-egress": (row) => {
+			row.job.dnsEgress = [];
+		},
+		topology: (row) => {
+			row.job.allowedPodTopologyLabelValues = {};
+		},
+		"declared-network": (row) => {
+			row.target.policy.dnsEgress = [];
+		},
 		"policy-hash": (row) => {
 			row.target.resourceConfigurationHash = "d".repeat(64);
 		},
@@ -606,6 +633,15 @@ test("ordinary and historical SDK drift are rejected before the first otherwise 
 		},
 		"candidate-policy": (row) => {
 			row.candidate.trustedPolicy.storageClassName = "wrong-storage";
+		},
+		"candidate-network": (row) => {
+			row.candidate.trustedPolicy.dnsEgress = [];
+		},
+		"coordinated-network": (row) => {
+			row.job.modelEgress = [];
+			row.candidate.job.modelEgress = [];
+			row.candidate.trustedPolicy.modelEgress = [];
+			row.target.policy.modelEgress = [];
 		},
 		"candidate-worker-binding": (row) => {
 			row.candidate.workerBindings[0].transport = undefined;
@@ -644,6 +680,21 @@ test("ordinary and historical SDK drift are rejected before the first otherwise 
 	}
 });
 
+test("a nonempty batch requires an independently supplied network policy", async (t) => {
+	const { options, measurement, traces, receipts } = fixture(t);
+	delete options.networkPolicy;
+	await assert.rejects(
+		runRetainedPreflight({
+			...options,
+			measurements: [measurement("claude", 30)],
+			start: substitute(traces),
+		}),
+		/^(?:Error: )?RETAINED_CAPACITY_BATCH_INVALID$/,
+	);
+	assert.deepEqual(traces, []);
+	assert.deepEqual(receipts, []);
+});
+
 for (const route of ["eci", "acs", "legacy-eci"]) {
 	test(`valid Codex SDK ${route} starts and stores under the selected resource hash`, async (t) => {
 		const { options, measurement, traces, receipts } = fixture(t);
@@ -654,6 +705,7 @@ for (const route of ["eci", "acs", "legacy-eci"]) {
 		if (route === "legacy-eci") {
 			delete prepared.target.sourceSha;
 			delete prepared.target.compute;
+			Object.assign(prepared.target.policy, structuredClone(networkPolicy));
 		}
 		const result = await runRetainedPreflight({
 			...options,
