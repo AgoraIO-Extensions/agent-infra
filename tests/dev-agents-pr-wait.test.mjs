@@ -38,7 +38,14 @@ function fixture(t) {
 		`#!${process.execPath}
 const fs = require("node:fs");
 fs.appendFileSync(${JSON.stringify(count)}, JSON.stringify(process.argv.slice(2)) + "\\n");
-setTimeout(() => process.stdout.write(fs.readFileSync(${JSON.stringify(reply)})), 150);
+setTimeout(() => {
+  const response = fs.readFileSync(${JSON.stringify(reply)}, "utf8");
+  const error = JSON.parse(response).fixtureError;
+  if (error) {
+    process.stderr.write(error);
+    process.exitCode = 1;
+  } else process.stdout.write(response);
+}, 150);
 `,
 		{ mode: 0o700 },
 	);
@@ -95,7 +102,10 @@ test("only a known, pending legacy standalone poll is replaced by a hook explana
 			},
 			{ dir: h.dir, queued: [] },
 		);
-	assert.equal(await tool(command), null);
+	assert.match(
+		(await tool(command)).hookSpecificOutput.additionalContext,
+		/pr-wait\.mjs/,
+	);
 	await h.cli(session);
 	const decision = (result) => result?.hookSpecificOutput?.permissionDecision;
 	assert.equal(decision(await tool(command)), "deny");
@@ -108,7 +118,11 @@ test("only a known, pending legacy standalone poll is replaced by a hook explana
 		null,
 	);
 	assert.equal(await tool(command, { tool_target_is_remote: true }), null);
-	assert.equal(await tool(command.replace("/123", "/124")), null);
+	assert.equal(
+		(await tool(command.replace("/123", "/124")))?.hookSpecificOutput
+			.permissionDecision,
+		undefined,
+	);
 	assert.equal(decision(await tool(`${command} && git push --force`)), "deny");
 	assert.equal(h.reads().length, 1);
 });
@@ -357,6 +371,8 @@ test("patrol uses a new PR-Agent signal on the exact head before expiry and igno
 		kind: "review",
 		id: "r_99",
 		head,
+		runId: 190,
+		attempt: 1,
 		at: "2026-12-20T12:01:00Z",
 	};
 	const sample = (signal) =>
@@ -375,6 +391,8 @@ test("patrol uses a new PR-Agent signal on the exact head before expiry and igno
 		});
 	assert.deepEqual(await sample({ ...signal, head: "b".repeat(40) }), []);
 	assert.deepEqual(await sample({ ...signal, at: "2026-12-20T11:59:59Z" }), []);
+	assert.deepEqual(await sample({ ...signal, runId: 191 }), []);
+	assert.deepEqual(await sample({ ...signal, attempt: 2 }), []);
 	assert.equal(reads, 1);
 	assert.equal((await sample(signal)).length, 1);
 	assert.deepEqual(await sample(signal), []);
@@ -571,7 +589,7 @@ test("native CI notices cover only the same result from the same run attempt", a
 			};
 			await main([issue, pr, head, "ci", "run:123:2"], {
 				dir: h.dir,
-				clock: () => Number(now),
+				clock: () => Number(now) - 1,
 				read: async () => actual,
 				out() {},
 			});
@@ -750,4 +768,453 @@ test("numeric GitHub event links match only this repository and the tracked obje
 			assert.equal(reads.length, 2);
 			if (kind === "head") assert.equal(result.currentHead, newHead);
 		});
+});
+
+test("a patrol snapshot started before a registration cannot invalidate it", async (t) => {
+	const { main, patrolPrWaits } = await import(
+		"../scripts/dev-agents/pr-wait.mjs"
+	);
+	const { owner } = await import("../scripts/dev-agents/state.mjs");
+	const h = fixture(t);
+	const start = Date.parse("2026-12-20T12:00:00Z");
+	let time = start + 30_000;
+	let result;
+	let reads = 0;
+	const wait = () =>
+		main([issue, pr, head, "ci", "run:123:1"], {
+			dir: h.dir,
+			clock: () => time,
+			read: async () => {
+				reads++;
+				return run;
+			},
+			out: (output) => {
+				result = JSON.parse(output);
+			},
+		});
+	await wait();
+	const notices = await patrolPrWaits({
+		dir: h.dir,
+		now: new Date(start + 60_000),
+		pullsReadAt: start,
+		pulls: [{ number: pr, headSha: "b".repeat(40), body: "Refs #42" }],
+		verifiedOwners: { [issue]: owner(issue, { dir: h.dir }) },
+		read: async () => assert.fail("a stale PR snapshot must not cause a read"),
+	});
+	assert.deepEqual(notices, []);
+	time += 20 * 60_000;
+	await wait();
+	assert.equal(result.state, "pending");
+	assert.equal(reads, 2);
+});
+
+test("suite completion during another process's first read is matched after the read returns", async (t) => {
+	const { main } = await import("../scripts/dev-agents/pr-wait.mjs");
+	for (const suite of [456, 457])
+		await t.test(String(suite), async (t) => {
+			const h = fixture(t);
+			const time = Date.parse("2026-12-20T12:00:00Z");
+			const argv = [issue, pr, head, "ci", "run:123:1"];
+			let begin;
+			let release;
+			let result;
+			const entered = new Promise((resolve) => {
+				begin = resolve;
+			});
+			const first = new Promise((resolve) => {
+				release = resolve;
+			});
+			const requests = [];
+			const read = async (_path, flags) => {
+				requests.push(flags.fresh);
+				if (requests.length === 1) {
+					begin();
+					return first;
+				}
+				return { ...run, status: "completed", conclusion: "success" };
+			};
+			const opts = { dir: h.dir, clock: () => time, read };
+			const holding = main(argv, {
+				...opts,
+				out: (value) => {
+					result = JSON.parse(value);
+				},
+			});
+			await entered;
+			const event = {
+				id: "early-suite",
+				type: "com.github.pull_request.check_suite.status.changed.v1",
+				data: {
+					api_url: `https://api.github.com/repos/${repo}/check-suites/${suite}`,
+					conclusion: "success",
+				},
+			};
+			try {
+				await main([...argv, "--listen"], {
+					...opts,
+					out() {},
+					listen: async (_pr, handler) => {
+						await handler.ready();
+						await handler.event(event);
+						await handler.event(event);
+					},
+				});
+				assert.deepEqual(requests, [false]);
+			} finally {
+				release(run);
+			}
+			await holding;
+			assert.equal(result.state, suite === 456 ? "completed" : "pending");
+			assert.deepEqual(requests, suite === 456 ? [false, true] : [false]);
+		});
+});
+
+test("a bounded comment search checks the next page and reports a still-incomplete result", async (t) => {
+	const { main } = await import("../scripts/dev-agents/pr-wait.mjs");
+	for (const found of [true, false])
+		await t.test(found ? "page two" : "incomplete", async (t) => {
+			const h = fixture(t);
+			const calls = [];
+			const now = Date.parse("2026-12-20T12:00:00Z");
+			let result;
+			await main([issue, pr, head, "review", "comment:777"], {
+				dir: h.dir,
+				clock: () => now,
+				read: async (path) => {
+					if (path.includes("/issues/comments/"))
+						return {
+							id: 777,
+							issue_url: `https://api.github.com/repos/${repo}/issues/43`,
+							body: "/review",
+							user: { type: "User" },
+							author_association: "MEMBER",
+							created_at: "2026-12-20T11:59:00Z",
+						};
+					const page = Number(
+						new URLSearchParams(path.split("?")[1]).get("page") ?? "1",
+					);
+					calls.push(page);
+					const other = Array.from({ length: 100 }, (_, i) => ({
+						...run,
+						id: i + 500,
+					}));
+					return {
+						total_count: found ? 101 : 301,
+						workflow_runs:
+							found && page === 2
+								? [
+										{
+											...run,
+											event: "issue_comment",
+											path: ".github/workflows/pr-agent-review.yml",
+											display_title:
+												"PR #43 | pr-agent-review | created | comment:777",
+											status: "completed",
+											conclusion: "failure",
+										},
+									]
+								: other,
+					};
+				},
+				out: (value) => {
+					result = JSON.parse(value);
+				},
+			});
+			assert.deepEqual(calls, found ? [1, 2] : [1, 2, 3]);
+			assert.equal(result.state, found ? "completed" : "unknown");
+			if (found) assert.equal(result.conclusion, "failure");
+			else assert.equal(result.reason, "comment-runs-incomplete");
+		});
+});
+
+test("an unregistered standalone poll receives one hint and an evidence read remains untouched", async (t) => {
+	const { handle } = await import("../scripts/dev-agents/hook.mjs");
+	const h = fixture(t);
+	const command = `gh api --cache 5m repos/${repo}/actions/runs/123`;
+	const call = (description, source = command) =>
+		handle(
+			{
+				hook_event_name: "PreToolUse",
+				tool_name: "Bash",
+				session_id: session,
+				cwd: process.cwd(),
+				tool_input: { command: source, description },
+			},
+			{ dir: h.dir, queued: [] },
+		);
+	assert.equal(await call("Read evidence"), null);
+	assert.equal(
+		await call("Poll queued workflow", `${command} --method GET`),
+		null,
+	);
+	const result = await call("Poll queued workflow");
+	assert.match(
+		result?.hookSpecificOutput?.additionalContext ?? "",
+		/pr-wait\.mjs/,
+	);
+	assert.equal(result.hookSpecificOutput.permissionDecision, undefined);
+	assert.equal(await call("Poll queued workflow"), null);
+	assert.equal(h.reads().length, 0);
+});
+
+test("a prior fatal read stops the patrol's due PR wait without changing its deadline", async (t) => {
+	const { patrol } = await import("../scripts/dev-agents/patrol.mjs");
+	const { main } = await import("../scripts/dev-agents/pr-wait.mjs");
+	const { fakeDesktop } = await import("./dev-agents-patrol-harness.mjs");
+	for (const error of ["HTTP 429", "Bad credentials", "transient transport"])
+		await t.test(error, async (t) => {
+			const h = fixture(t);
+			const start = Date.parse("2026-12-20T12:00:00Z");
+			await main([issue, pr, head, "ci", "run:123:1"], {
+				dir: h.dir,
+				clock: () => start,
+				read: async () => run,
+				out() {},
+			});
+			const previousPath = process.env.PATH;
+			process.env.PATH = `${h.dir}:${previousPath}`;
+			try {
+				await patrol({
+					dir: h.dir,
+					now: new Date(start + 20 * 60_000),
+					targets: [],
+					codex: fakeDesktop({}),
+					github: {
+						status: () => ({}),
+						pulls: () => ({
+							pulls: [
+								{
+									number: pr,
+									headSha: head,
+									body: "Refs #42",
+									labels: [],
+									comments: [],
+								},
+							],
+						}),
+						issues: (_numbers, { request }) => {
+							assert.throws(() =>
+								request(() => {
+									throw new Error(error);
+								}),
+							);
+							return new Map([
+								[
+									issue,
+									{
+										type: "Issue",
+										open: true,
+										comments: [],
+										issue: {
+											user: { id: 1, type: "User" },
+											created_at: "2026-12-20T11:50:00Z",
+											body: `<!-- agent-provenance:start -->\nAgent: codex\nAgent-Session-ID: ${session}\n<!-- agent-provenance:end -->`,
+										},
+									},
+								],
+							]);
+						},
+					},
+				});
+			} finally {
+				process.env.PATH = previousPath;
+			}
+			const fatal = error !== "transient transport";
+			assert.equal(h.reads().length, fatal ? 0 : 1);
+			if (fatal) {
+				let calls = 0;
+				await main([issue, pr, head, "ci", "run:123:1"], {
+					dir: h.dir,
+					clock: () => start + 20 * 60_000,
+					read: async () => {
+						calls++;
+						return run;
+					},
+					out() {},
+				});
+				assert.equal(calls, 1);
+			}
+		});
+});
+
+test("an exact early signal that still reads queued preserves the original deadline", async (t) => {
+	const { main, patrolPrWaits } = await import(
+		"../scripts/dev-agents/pr-wait.mjs"
+	);
+	const { owner } = await import("../scripts/dev-agents/state.mjs");
+	const h = fixture(t);
+	let now = Date.parse("2026-12-20T12:00:00Z");
+	const calls = [];
+	let result;
+	const read = async (_path, flags) => {
+		calls.push(flags.fresh);
+		return run;
+	};
+	const wait = () =>
+		main([issue, pr, head, "ci", "run:123:1"], {
+			dir: h.dir,
+			clock: () => now,
+			read,
+			out: (value) => {
+				result = JSON.parse(value);
+			},
+		});
+	await wait();
+	const original = result.checkAt;
+	now += 20 * 60_000 - 1000;
+	const signals = [
+		{
+			kind: "ci",
+			runId: 123,
+			attempt: 1,
+			id: "finished-job",
+			at: new Date(now).toISOString(),
+		},
+	];
+	await patrolPrWaits({
+		dir: h.dir,
+		now: new Date(now),
+		pulls: [
+			{ number: pr, headSha: head, body: "Refs #42", waitSignals: signals },
+		],
+		verifiedOwners: { [issue]: owner(issue, { dir: h.dir }) },
+		read,
+	});
+	await wait();
+	assert.equal(result.checkAt, original);
+	assert.deepEqual(calls, [false, true]);
+	now += 1000;
+	await wait();
+	assert.deepEqual(calls, [false, true, false]);
+});
+
+test("CLI authentication and quota responses pause independent waits", async (t) => {
+	const { main } = await import("../scripts/dev-agents/pr-wait.mjs");
+	for (const [error, category] of [
+		["gh: Bad credentials", "auth"],
+		["gh: request rejected (HTTP 429)", "rate-limit"],
+	])
+		await t.test(category, async (t) => {
+			const h = fixture(t);
+			h.set({ fixtureError: error });
+			assert.equal((await h.cli(session)).githubError, category);
+			let result;
+			await main([issue, pr, head, "ci", "run:124:1"], {
+				dir: h.dir,
+				read: async () => assert.fail("a paused wait must not read"),
+				out: (value) => {
+					result = JSON.parse(value);
+				},
+			});
+			assert.equal(result.state, "github-unavailable");
+			assert.equal(result.githubError, category);
+			assert.equal(h.reads().length, 1);
+		});
+});
+
+test("real-shaped same-head review leads share one early verification and never move the deadline", async (t) => {
+	const { main, patrolPrWaits } = await import(
+		"../scripts/dev-agents/pr-wait.mjs"
+	);
+	const { openPulls } = await import("../scripts/dev-agents/patrol.mjs");
+	const { owner } = await import("../scripts/dev-agents/state.mjs");
+	const h = fixture(t);
+	const start = Date.parse("2026-12-20T12:00:00Z");
+	let now = start;
+	let result;
+	const calls = [];
+	const tracked = {
+		...run,
+		id: 190,
+		path: ".github/workflows/pr-agent-review.yml",
+		event: "issue_comment",
+		display_title: "PR #43 | pr-agent-review | created",
+		head_sha: "b".repeat(40),
+	};
+	const read = async (_path, flags) => {
+		calls.push(flags.fresh);
+		return now < start + 20 * 60_000
+			? tracked
+			: { ...tracked, status: "completed", conclusion: "failure" };
+	};
+	const wait = () =>
+		main([issue, pr, head, "review", "run:190:1"], {
+			dir: h.dir,
+			clock: () => now,
+			read,
+			out: (value) => {
+				result = JSON.parse(value);
+			},
+		});
+	await wait();
+	const deadline = result.checkAt;
+	now += 20 * 60_000 - 1000;
+	const author = { login: "github-actions" };
+	const at = new Date(now).toISOString();
+	const nativeReview = {
+		id: "r1",
+		submittedAt: at,
+		commit: { oid: head },
+		author,
+		body: "",
+	};
+	const comment = {
+		id: "c1",
+		createdAt: at,
+		updatedAt: at,
+		author,
+		body: `## PR Reviewer Guide\n Reviewed commit: ${head}`,
+	};
+	const otherRun = {
+		...comment,
+		id: "c2",
+		body: `${comment.body}\n https://github.com/${repo}/actions/runs/191/attempts/1`,
+	};
+	const otherAttempt = {
+		...comment,
+		id: "c3",
+		body: `${comment.body}\n https://github.com/${repo}/actions/runs/190/attempts/2`,
+	};
+	const sample = (comments, reviews = []) => {
+		const { pulls } = openPulls(() =>
+			JSON.stringify({
+				data: {
+					repository: {
+						pullRequests: {
+							nodes: [
+								{
+									number: pr,
+									body: "Refs #42",
+									headRefOid: head,
+									baseRefName: "main",
+									labels: { nodes: [] },
+									comments: { nodes: comments },
+									reviews: { nodes: reviews },
+								},
+							],
+						},
+					},
+				},
+			}),
+		);
+		return patrolPrWaits({
+			dir: h.dir,
+			now: new Date(now),
+			pulls,
+			verifiedOwners: { [issue]: owner(issue, { dir: h.dir }) },
+			read,
+		});
+	};
+	assert.deepEqual(await sample([otherRun, otherAttempt]), []);
+	assert.deepEqual(calls, [false]);
+	assert.deepEqual(await sample([comment], [nativeReview]), []);
+	assert.deepEqual(await sample([comment], [nativeReview]), []);
+	assert.deepEqual(await sample([{ ...comment, id: "c4" }]), []);
+	assert.deepEqual(calls, [false, true]);
+	await wait();
+	assert.equal(result.checkAt, deadline);
+	assert.equal(result.state, "pending");
+	now += 1000;
+	assert.equal((await sample([comment])).length, 1);
+	assert.deepEqual(calls, [false, true, false]);
 });

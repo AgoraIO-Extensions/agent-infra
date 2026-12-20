@@ -43,7 +43,7 @@ import {
 	readPullRequest,
 	requiredCheckResult,
 } from "./pr-blockers.mjs";
-import { patrolPrWaits } from "./pr-wait.mjs";
+import { githubReadError, patrolPrWaits } from "./pr-wait.mjs";
 import {
 	ASK_ACTION_MAX,
 	ASK_DEADLINE_HOURS,
@@ -147,7 +147,7 @@ headRefOid isCrossRepository
 labels(first:20){nodes{name}}
 headRef{compare(headRef:"main"){aheadBy}}
 comments(last:30){nodes{id createdAt updatedAt body author{login}}}
-reviews(last:30,states:[APPROVED,CHANGES_REQUESTED,COMMENTED]){nodes{id submittedAt author{login} commit{oid}}}
+reviews(last:30,states:[APPROVED,CHANGES_REQUESTED,COMMENTED]){nodes{id submittedAt body author{login} commit{oid}}}
 commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100){nodes{__typename
 ... on CheckRun{id name status conclusion startedAt completedAt detailsUrl checkSuite{workflowRun{databaseId createdAt workflow{id}}}}
 ... on StatusContext{context state targetUrl createdAt}}}}}}}}}}}`;
@@ -2710,25 +2710,48 @@ export function roundReads() {
 	const results = new Map();
 	const failures = new Map();
 	let stopped = null;
+	const rememberStop = (error) => {
+		const reason = githubReadError(error);
+		if (!stopped && reason) {
+			const text = `${error?.stderr ?? ""}${error instanceof Error ? error.message : String(error)}`;
+			stopped = {
+				githubError: reason,
+				message: `GitHub 读取本轮已停止：${text.split("\n").find(Boolean)?.slice(0, 160) ?? ""}`,
+			};
+		}
+		return reason;
+	};
 	const request = (fetch) => {
-		if (stopped) throw new Error(stopped);
+		if (stopped) throw new Error(stopped.message);
 		try {
 			return fetch();
 		} catch (error) {
-			const text = `${error?.stderr ?? ""}${error instanceof Error ? error.message : String(error)}`;
-			if (
-				!stopped &&
-				(error?.code === "RATE_LIMITED" ||
-					/HTTP 401|Bad credentials|HTTP 429|rate limit|HTTP 403.*(?:quota|limit)|API rate/i.test(
-						text,
-					))
-			)
-				stopped = `GitHub 读取本轮已停止：${text.split("\n").find(Boolean)?.slice(0, 160) ?? ""}`;
+			rememberStop(error);
 			throw error;
 		}
 	};
 	return {
+		get stopped() {
+			return Boolean(stopped);
+		},
 		request,
+		async requestAsync(fetch) {
+			if (stopped)
+				return { unavailable: true, githubError: stopped.githubError };
+			try {
+				const result = await request(fetch);
+				if (result?.unavailable && !stopped)
+					stopped = {
+						githubError: result.githubError,
+						message: "GitHub 读取本轮已停止",
+					};
+				return result;
+			} catch (error) {
+				const githubError = rememberStop(error);
+				if (githubError) return { unavailable: true, githubError };
+				throw error;
+			}
+		},
 		read(key, fetch) {
 			if (results.has(key)) return results.get(key);
 			if (failures.has(key)) throw failures.get(key);
@@ -2827,38 +2850,50 @@ function pullWaitSignals(pull, contexts) {
 				conclusion: check.conclusion,
 			});
 	}
+	const recordReview = ({ body, author, head, id, at }) => {
+		if (!PR_AGENT_LOGINS.has(author?.login) || !id || !head || !at) return;
+		const link =
+			/https:\/\/github\.com\/AgoraIO-Extensions\/agent-infra\/actions\/runs\/([1-9]\d*)(?:\/attempts\/([1-9]\d*))?(?=[)>"'\s]|$)/i.exec(
+				body ?? "",
+			);
+		// A review without a run link is a lead for a bounded verification.
+		const runId = positiveNumber(link?.[1]);
+		const attempt = positiveNumber(link?.[2]);
+		signals.push({
+			kind: "review",
+			head,
+			id,
+			at,
+			...(runId ? { runId } : {}),
+			...(attempt ? { attempt } : {}),
+		});
+	};
 	for (const review of pull.reviews?.nodes ?? []) {
-		if (
-			PR_AGENT_LOGINS.has(review.author?.login) &&
-			review.commit?.oid &&
-			review.submittedAt
-		)
-			signals.push({
-				kind: "review",
-				head: review.commit.oid,
-				id: review.id,
-				at: review.submittedAt,
-			});
+		recordReview({
+			body: review.body,
+			author: review.author,
+			head: review.commit?.oid,
+			id: review.id,
+			at: review.submittedAt,
+		});
 	}
 	for (const comment of pull.comments?.nodes ?? []) {
 		if (
-			!PR_AGENT_LOGINS.has(comment.author?.login) ||
-			!(comment.updatedAt ?? comment.createdAt) ||
 			!/^#{1,3} (?:PR Reviewer Guide|PR Code Suggestions)\b/m.test(
 				comment.body ?? "",
 			)
 		)
 			continue;
-		const sha = /(?:\/commit\/|\bcommit[ :`]+)([0-9a-f]{40})\b/i.exec(
+		const head = /(?:\/commit\/|\bcommit[ :`]+)([0-9a-f]{40})\b/i.exec(
 			comment.body,
 		)?.[1];
-		if (sha)
-			signals.push({
-				kind: "review",
-				head: sha,
-				id: comment.id,
-				at: comment.updatedAt ?? comment.createdAt,
-			});
+		recordReview({
+			body: comment.body,
+			author: comment.author,
+			head,
+			id: comment.id,
+			at: comment.updatedAt ?? comment.createdAt,
+		});
 	}
 	return signals;
 }
@@ -3431,6 +3466,7 @@ export async function patrol({
 	try {
 		// Requests and their failures are shared only within this round.
 		const reads = roundReads();
+		const started = Date.now();
 		github ??= await githubAdapter({ dir });
 		codex ??= codexDesktopAdapter();
 		const errors = [];
@@ -3509,8 +3545,10 @@ export async function patrol({
 		if (snapshot.github.error === "network")
 			errors.push(`github: ${snapshot.github.detail}`);
 		let claims = null;
+		let pullsReadAt;
 		if (!snapshot.github.error) {
 			try {
+				pullsReadAt = now.getTime() + Math.max(0, Date.now() - started);
 				Object.assign(
 					snapshot,
 					reads.read("pulls", () => github.pulls()),
@@ -3914,13 +3952,15 @@ export async function patrol({
 			},
 		);
 		let prWaitNotices = [];
-		if (verifiedOwners) {
+		if (verifiedOwners && !reads.stopped) {
 			try {
 				prWaitNotices = await patrolPrWaits({
 					dir,
-					now,
+					now: new Date(now.getTime() + Math.max(0, Date.now() - started)),
 					pulls: snapshot.pulls ?? [],
+					pullsReadAt,
 					verifiedOwners,
+					request: reads.requestAsync,
 				});
 			} catch (error) {
 				outcome.errors.push(

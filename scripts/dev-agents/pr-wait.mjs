@@ -23,6 +23,8 @@ const REPOSITORY = "AgoraIO-Extensions/agent-infra";
 const API = `repos/${REPOSITORY}`;
 const HEAD = /^[a-f0-9]{40}$/;
 const READ_TIMEOUT = 20_000;
+const COMMENT_RUN_PAGES = 3;
+const COMMENT_RUN_PAGE_SIZE = 100;
 const CHECK_INTERVAL = 20 * 60_000;
 const KEEP_FOR = 24 * 60 * 60_000;
 const WORKFLOWS = { ci: "ci.yml", review: "pr-agent-review.yml" };
@@ -124,10 +126,15 @@ function changeState(dir, update) {
 	});
 }
 
-function githubReadError(stderr) {
-	if (/HTTP 401/i.test(stderr)) return "auth";
+export function githubReadError(error) {
+	const text =
+		typeof error === "string"
+			? error
+			: `${error?.stderr ?? ""}\n${error?.message ?? error ?? ""}`;
+	if (/HTTP 401|Bad credentials/i.test(text)) return "auth";
 	if (
-		/rate limit exceeded|rate limit.*exhaust|secondary rate limit/i.test(stderr)
+		error?.code === "RATE_LIMITED" ||
+		/HTTP 429|rate limit|HTTP 403[^\n]*(?:quota|limit)|API rate/i.test(text)
 	)
 		return "rate-limit";
 	return null;
@@ -172,7 +179,7 @@ async function githubRead(path, { fresh = false } = {}) {
 		});
 		return JSON.parse(stdout);
 	} catch (error) {
-		const githubError = githubReadError(error.stderr ?? "");
+		const githubError = githubReadError(error);
 		if (githubError) return { unavailable: true, githubError };
 		throw error;
 	}
@@ -293,25 +300,34 @@ async function observe(row, read, fresh) {
 			return { state: "unknown" };
 		requestedAt = new Date(Date.parse(comment.created_at)).toISOString();
 	}
-	const result = await read(
-		`${API}/actions/workflows/${WORKFLOWS.review}/runs?event=issue_comment&per_page=100&created=${encodeURIComponent(`>=${requestedAt}`)}`,
-		{ fresh },
-	);
-	if (result?.unavailable)
-		return {
-			state: "github-unavailable",
-			githubError: result.githubError,
-			requestedAt,
-		};
-	if (!Array.isArray(result?.workflow_runs))
-		return { state: "unknown", requestedAt };
-	const matches = result.workflow_runs.filter((run) => identity(run, target));
-	return {
-		...(matches.length === 1
-			? observation(matches[0], target)
-			: { state: matches.length ? "unknown" : "request-pending" }),
-		requestedAt,
-	};
+	const list = `${API}/actions/workflows/${WORKFLOWS.review}/runs?event=issue_comment&per_page=${COMMENT_RUN_PAGE_SIZE}&created=${encodeURIComponent(`>=${requestedAt}`)}`;
+	for (let page = 1; page <= COMMENT_RUN_PAGES; page++) {
+		const result = await read(page === 1 ? list : `${list}&page=${page}`, {
+			fresh,
+		});
+		if (result?.unavailable)
+			return {
+				state: "github-unavailable",
+				githubError: result.githubError,
+				requestedAt,
+			};
+		if (!Array.isArray(result?.workflow_runs)) break;
+		const matches = result.workflow_runs.filter((run) => identity(run, target));
+		if (matches.length === 1)
+			return { ...observation(matches[0], target), requestedAt };
+		if (matches.length > 1) break;
+		const count = result.total_count;
+		const seen =
+			(page - 1) * COMMENT_RUN_PAGE_SIZE + result.workflow_runs.length;
+		if (
+			Number.isSafeInteger(count)
+				? seen >= count
+				: result.workflow_runs.length < COMMENT_RUN_PAGE_SIZE
+		)
+			return { state: "request-pending", requestedAt };
+		if (result.workflow_runs.length < COMMENT_RUN_PAGE_SIZE) break;
+	}
+	return { state: "unknown", reason: "comment-runs-incomplete", requestedAt };
 }
 
 function view(row, now) {
@@ -363,15 +379,22 @@ async function check(
 			return { row, starting: true };
 		if (
 			terminal(row.observation?.state) ||
-			row.due > now ||
+			(row.due > now && !row.event) ||
 			row.read?.until > now
 		)
 			return { row };
-		const work = { id: randomUUID(), until: now + 2 * READ_TIMEOUT + 5_000 };
-		const fresh = Boolean(row.event);
+		const requests =
+			row.target.runId || row.binding
+				? 1
+				: COMMENT_RUN_PAGES + Number(!row.requestedAt);
+		const work = {
+			id: randomUUID(),
+			until: now + requests * READ_TIMEOUT + 5_000,
+		};
+		const event = row.event;
 		row.read = work;
 		delete row.event;
-		return { key, row, work, fresh };
+		return { key, row, work, event };
 	});
 	if (!selected.row) return { state: "inactive" };
 	if (selected.unavailable)
@@ -389,7 +412,7 @@ async function check(
 		observed = await observe(
 			selected.row,
 			(path, flags) => readForWait(path, flags, { dir, clock, read }),
-			selected.fresh,
+			Boolean(selected.event),
 		);
 	} catch {
 		observed = { state: "read-error" };
@@ -399,7 +422,13 @@ async function check(
 		const row = state.targets[selected.key];
 		if (!row || row.stamp !== stamp) return { state: "inactive" };
 		if (row.read?.id !== selected.work.id) return view(row, finished);
+		const earlySuites = row.read.suites ?? [];
 		delete row.read;
+		if (
+			selected.event === "review-hint" &&
+			["unknown", "read-error"].includes(observed.state)
+		)
+			observed = row.observation ?? observed;
 		if (observed.requestedAt) row.requestedAt = observed.requestedAt;
 		delete observed.requestedAt;
 		if (observed.runId && observed.state !== "attempt-changed") {
@@ -420,13 +449,15 @@ async function check(
 				}
 			}
 		}
+		if (observed.state === "pending" && earlySuites.includes(observed.suite))
+			row.event = true;
 		recordObservation(row, observed);
 		row.due = terminal(observed.state)
 			? null
 			: observed.state === "github-unavailable"
 				? state.githubUnavailableUntil
-				: row.event
-					? finished
+				: row.due > now
+					? row.due
 					: finished + CHECK_INTERVAL;
 		return {
 			...view(row, finished),
@@ -548,32 +579,53 @@ function followEvent(pr, lease, signal, { dir, clock }) {
 			listener.events.includes(signal.id)
 		)
 			return [];
-		const rows = activeRows(state, pr, clock()).filter((row) =>
-			signal.suite
-				? !terminal(row.observation?.state) &&
-					row.observation?.suite === signal.suite
-				: row.observation?.state !== "head-changed" &&
-					row.observation?.state !== "closed",
-		);
-		if (!rows.length) return [];
-		listener.events = [...listener.events.slice(-63), signal.id];
-		if (signal.suite)
-			for (const row of rows) {
+		const now = clock();
+		const rows = activeRows(state, pr, now);
+		if (!signal.suite) {
+			const targets = rows.filter(
+				(row) => !["head-changed", "closed"].includes(row.observation?.state),
+			);
+			if (targets.length)
+				listener.events = [...listener.events.slice(-63), signal.id];
+			return targets.map((row) => row.target);
+		}
+		const targets = [];
+		let matched = false;
+		for (const row of rows) {
+			if (terminal(row.observation?.state)) continue;
+			if (row.observation?.suite === signal.suite) {
 				row.event = true;
-				row.due = clock();
+				targets.push(row.target);
+				matched = true;
+			} else if (!row.observation?.suite && row.read?.until > now) {
+				const suites = row.read.suites ?? [];
+				if (!suites.includes(signal.suite))
+					row.read.suites = [...suites.slice(-63), signal.suite];
+				matched = true;
 			}
-		return rows.map((row) => row.target);
+		}
+		if (matched) listener.events = [...listener.events.slice(-63), signal.id];
+		return targets;
 	});
 }
 
-function invalidateHead(targets, pull, dir) {
+function invalidateHead(
+	targets,
+	pull,
+	dir,
+	pullsReadAt = Number.POSITIVE_INFINITY,
+) {
 	if (!["open", "closed"].includes(pull?.state) || !HEAD.test(pull?.head?.sha))
 		return;
 	changeState(dir, (state) => {
 		for (const target of targets) {
 			if (pull.number !== target.pr) continue;
 			const row = state.targets[keyOf(target)];
-			if (!row || (pull.state === "open" && target.head === pull.head.sha))
+			if (
+				!row ||
+				row.registeredAt >= pullsReadAt ||
+				(pull.state === "open" && target.head === pull.head.sha)
+			)
 				continue;
 			const next =
 				pull.state === "closed"
@@ -598,7 +650,7 @@ function recordObservation(row, value) {
 	if (
 		(terminal(value.state) && previous?.state !== value.state) ||
 		(["read-error", "github-unavailable", "unknown"].includes(value.state) &&
-			previous?.state !== value.state)
+			(previous?.state !== value.state || previous?.reason !== value.reason))
 	)
 		row.notice = true;
 }
@@ -698,7 +750,7 @@ async function watch(
 const LEGACY_RUN =
 	/^gh[ \t]+api[ \t]+--cache(?:[ \t]+|=)5m[ \t]+(?:"|')?\/?repos\/AgoraIO-Extensions\/agent-infra\/actions\/runs\/([1-9]\d*)(?:\/attempts\/([1-9]\d*))?(?:"|')?(?:[ \t]+--jq[ \t]+(['"])(\.status|\.conclusion|\{status, ?conclusion\})\3)?$/i;
 
-export function legacyRunWait(payload, { dir, now }) {
+function legacyPoll(payload) {
 	if (payload.tool_name !== "Bash" || payload.tool_target_is_remote === true)
 		return null;
 	const input = payload.tool_input;
@@ -721,7 +773,13 @@ export function legacyRunWait(payload, { dir, now }) {
 	if (typeof description === "string" ? !waitDescription : !match[4])
 		return null;
 	const run = positiveNumber(match[1]);
-	const attempt = positiveNumber(match[2]);
+	return run ? { run, attempt: positiveNumber(match[2]) } : null;
+}
+
+export function legacyRunWait(payload, { dir, now }) {
+	const poll = legacyPoll(payload);
+	if (!poll) return null;
+	const { run, attempt } = poll;
 	const matching = Object.values(readState(dir).targets).filter((row) => {
 		const claim = owner(row.target.issue, { dir });
 		return (
@@ -788,10 +846,17 @@ function markPatrolSignal(entry, signals, clock, dir) {
 	const now = clock();
 	return changeState(dir, (state) => {
 		const row = state.targets[keyOf(entry.target)];
-		if (!row || row.stamp !== entry.stamp || terminal(row.observation?.state))
+		if (
+			!row ||
+			row.stamp !== entry.stamp ||
+			row.registeredAt !== entry.registeredAt ||
+			terminal(row.observation?.state)
+		)
 			return false;
 		const { target } = row;
 		const binding = row.binding ?? target;
+
+		const seen = row.signals ?? [];
 		const singleReview =
 			target.workflow === "review" &&
 			activeRows(state, target.pr, now).filter(
@@ -800,38 +865,52 @@ function markPatrolSignal(entry, signals, clock, dir) {
 					candidate.target.head === target.head &&
 					!terminal(candidate.observation?.state),
 			).length === 1;
-		const seen = row.signals ?? [];
-		const matched = signals
-			.filter((signal) => {
-				const time = Date.parse(signal.at);
-				if (
-					!Number.isFinite(time) ||
-					time < Math.floor(row.registeredAt / 1000) * 1000 ||
-					time > now
-				)
-					return false;
-				if (signal.kind === "ci")
-					return (
-						target.workflow === "ci" &&
-						matchingCiSignal(signal, {
-							...binding,
-							startedAt: row.observation?.startedAt,
-						})
-					);
-				return (
-					singleReview &&
-					signal.kind === "review" &&
-					signal.head === target.head
-				);
-			})
-			.map((signal) =>
-				createHash("sha256").update(JSON.stringify(signal)).digest("hex"),
+		const matched = [];
+		let exact = false;
+		let hint = false;
+		for (const signal of signals) {
+			const time = Date.parse(signal.at);
+			if (
+				!Number.isFinite(time) ||
+				time < Math.floor(row.registeredAt / 1000) * 1000 ||
+				time > now
 			)
-			.filter((id) => !seen.includes(id));
+				continue;
+			const id = createHash("sha256")
+				.update(JSON.stringify(signal))
+				.digest("hex");
+			if (seen.includes(id)) continue;
+			if (
+				signal.kind === "ci" &&
+				target.workflow === "ci" &&
+				matchingCiSignal(signal, {
+					...binding,
+					startedAt: row.observation?.startedAt,
+				})
+			) {
+				exact = true;
+			} else if (
+				signal.kind === "review" &&
+				target.workflow === "review" &&
+				signal.head === target.head
+			) {
+				if (
+					(signal.runId && signal.runId !== binding.runId) ||
+					(signal.attempt && signal.attempt !== binding.attempt)
+				)
+					continue;
+				if (signal.runId && signal.attempt) exact = true;
+				else if (singleReview && row.due > now && row.reviewHintDue !== row.due)
+					hint = true;
+			} else continue;
+			matched.push(id);
+		}
 		if (!matched.length) return false;
 		row.signals = [...seen, ...matched].slice(-64);
-		row.event = true;
-		row.due = now;
+		if (!exact && !hint) return false;
+		if (hint) row.reviewHintDue = row.due;
+		if (exact) row.event = true;
+		else row.event ??= "review-hint";
 		return true;
 	});
 }
@@ -843,7 +922,9 @@ export async function patrolPrWaits({
 	now,
 	pulls,
 	verifiedOwners,
+	pullsReadAt = Number.POSITIVE_INFINITY,
 	read = githubRead,
+	request = (fetch) => fetch(),
 }) {
 	const started = Date.now();
 	const clock = () => now.getTime() + Math.max(0, Date.now() - started);
@@ -859,6 +940,7 @@ export async function patrolPrWaits({
 			});
 			continue;
 		}
+		if (entry.registeredAt >= pullsReadAt) continue;
 		const claim = verifiedOwners[target.issue];
 		const pull = byNumber.get(target.pr);
 		const primary = extractPrimaryIssueNumbers(pull?.body ?? "");
@@ -879,16 +961,23 @@ export async function patrolPrWaits({
 					head: { sha: pull.headSha },
 				},
 				dir,
+				pullsReadAt,
 			);
 		} else {
 			const signalled = markPatrolSignal(entry, pull.waitSignals, clock, dir);
 			if (
 				signalled ||
+				entry.event ||
 				(entry.due !== null &&
 					entry.due <= clock() &&
 					!(entry.read?.until > clock()))
 			)
-				await check(target, { dir, clock, read, register: false });
+				await check(target, {
+					dir,
+					clock,
+					read: (path, flags) => request(() => read(path, flags)),
+					register: false,
+				});
 		}
 		const result = withLock(dir, "owners", () =>
 			changeState(dir, (state) => {
@@ -896,6 +985,7 @@ export async function patrolPrWaits({
 				const current = owner(target.issue, { dir });
 				if (
 					!row?.notice ||
+					row.registeredAt >= pullsReadAt ||
 					current?.session !== claim.session ||
 					ownershipStamp(current) !== row.stamp
 				)
@@ -916,7 +1006,7 @@ export async function patrolPrWaits({
 					session: claim.session,
 					key: `notify|pr-wait|#${target.issue}|${createHash("sha256").update(key).digest("hex").slice(0, 16)}`,
 					state: "notify",
-					text: `PR #${target.pr} 的 ${target.workflow === "ci" ? "CI" : "PR-Agent"} 等待有变化。目标 head ${target.head}，${row.observation.state}${row.observation.conclusion ? ` (${row.observation.conclusion})` : ""}。按原分工交还正在负责的角色，并回读当前提交及原生结果。`,
+					text: `PR #${target.pr} 的 ${target.workflow === "ci" ? "CI" : "PR-Agent"} 等待有变化。目标 head ${target.head}，${row.observation.state}${row.observation.conclusion ? ` (${row.observation.conclusion})` : ""}。${row.observation.reason === "comment-runs-incomplete" ? "有限页内未能核对评论对应的运行，请检查 GitHub 的完整运行列表。" : ""}按原分工交还正在负责的角色，并回读当前提交及原生结果。`,
 					issues: [target.issue],
 					wake: true,
 				};
@@ -995,6 +1085,9 @@ export function legacyWaitHint(payload, { dir, now }) {
 	)
 		return null;
 	const runs = statusReads(payload.tool_input.command);
+	const standalone = legacyPoll(payload);
+	if (standalone && !runs.includes(String(standalone.run)))
+		runs.push(String(standalone.run));
 	if (!runs.length) return null;
 	const active = readState(dir);
 	if (runs.every((run) => active.hints?.[run] > now)) return null;
